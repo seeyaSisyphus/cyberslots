@@ -971,4 +971,85 @@ describe('RaceLaneSheet 单角色操作', () => {
     expect(loadOlderRaceMessages).toHaveBeenCalledTimes(1);
     expect(host.querySelector('[data-testid="stream-pane-load-older"]')).not.toBeNull();
   });
+
+  it('二次审计进行中（repairRound=1 首轮复审起）：抽屉头显示「复审中」且离场动画不闪回「等待中」，开放停止与补充指令', async () => {
+    const reauditRace: RemoteRaceGroup = {
+      ...AUDITOR_RACE,
+      repairRound: 1,
+      audit: { passed: false, issues: ['历史问题'], hasBody: true },
+      roleViews: { auditor: { status: 'running', finished: false, active: true } },
+    };
+    const { root: renderedRoot, host } = await renderSheet(RUNNING_MSGS, {
+      race: reauditRace,
+      role: 'auditor',
+    });
+    root = renderedRoot;
+
+    const text = host.textContent ?? '';
+    expect(text).toContain('复审中');
+    expect(text).not.toContain('已冲线');
+    expect(text).not.toContain('🏁');
+    expect(text).not.toContain('Worked for');
+    expect(text).toContain('继续搜索');
+    expect(host.querySelector('button[aria-label="停止此角色"]')).not.toBeNull();
+    expect(host.querySelector('button[aria-label="补充指令"]')).not.toBeNull();
+
+    // 抽屉关闭 240ms 离场动画期间（role=null）必须沿用 shownRole 保持「复审中」，不得闪回「等待中」
+    await act(async () => {
+      renderedRoot.render(<RaceLaneSheet raceId="r1" race={reauditRace} role={null} onClose={() => undefined} />);
+    });
+    expect(host.textContent).toContain('复审中');
+    expect(host.textContent).not.toContain('等待中');
+  });
+
+  it('闭环三态抽屉校验：pending_review（待审阅 + 中性灰点无🏁）/ repairing（修复中）/ pending_reaudit（待复审且无按钮）', async () => {
+    // 1) auditing 阶段执行者已交卷 → 「待审阅」+ 中性灰点 var(--line)、无 🏁、已结束过程折叠为 Worked for
+    const pendingReviewRace: RemoteRaceGroup = {
+      ...BUILDER_RACE,
+      stage: 'auditing',
+      repairRound: 1,
+      audit: { passed: false, issues: ['历史问题'], hasBody: true },
+      roleViews: { builder: { status: 'idle', finished: true, active: false } },
+    };
+    const r1 = await renderSheet(CLOSED_MSGS, { race: pendingReviewRace, role: 'builder' });
+    root = r1.root;
+    expect(r1.host.textContent).toContain('待审阅');
+    expect(r1.host.textContent).not.toContain('🏁');
+    expect(r1.host.textContent).toContain('Worked for');
+    const reviewDot = r1.host.querySelector("span[style*='border-radius: 99']") as HTMLElement | null;
+    expect(reviewDot).not.toBeNull();
+    expect(reviewDot?.style.background).toBe('var(--line)');
+
+    // 2) repairing 阶段执行者运行中 → 「修复中」+ 停止与补充指令
+    const repairingRace: RemoteRaceGroup = {
+      ...BUILDER_RACE,
+      stage: 'repairing',
+      repairRound: 1,
+      roleViews: { builder: { status: 'running', finished: false, active: true } },
+    };
+    await act(async () => {
+      seedLane('builder', RUNNING_MSGS);
+      r1.root.render(<RaceLaneSheet raceId="r1" race={repairingRace} role="builder" onClose={() => undefined} />);
+    });
+    expect(r1.host.textContent).toContain('修复中');
+    expect(r1.host.querySelector('button[aria-label="停止此角色"]')).not.toBeNull();
+    expect(r1.host.querySelector('button[aria-label="补充指令"]')).not.toBeNull();
+
+    // 3) repairing / 二审 preparing 期间审计员 → 「待复审」，无停止/补充指令/重试按钮
+    const pendingReauditRace: RemoteRaceGroup = {
+      ...AUDITOR_RACE,
+      stage: 'auditing',
+      repairRound: 1,
+      roleViews: { auditor: { status: 'idle', finished: false, active: true, preparing: true } },
+    };
+    await act(async () => {
+      seedLane('auditor', CLOSED_MSGS);
+      r1.root.render(<RaceLaneSheet raceId="r1" race={pendingReauditRace} role="auditor" onClose={() => undefined} />);
+    });
+    expect(r1.host.textContent).toContain('待复审');
+    expect(r1.host.textContent).not.toContain('已停止');
+    expect(r1.host.querySelector('button[aria-label="停止此角色"]')).toBeNull();
+    expect(r1.host.querySelector('button[aria-label="补充指令"]')).toBeNull();
+    expect(r1.host.querySelector('button[aria-label="重试"]')).toBeNull();
+  });
 });

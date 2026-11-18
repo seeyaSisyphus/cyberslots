@@ -49,6 +49,8 @@ export interface RaceMemberStatusInput {
   status?: SessionStatus;
   /** 角色会话虽已回 idle，但引擎仍在跑后台任务或主进程 awaitingBgDrain 等待接续。 */
   backgroundPending?: boolean;
+  /** 当前阶段链正在前置准备该角色回合（尚未发 prompt）：非打断态下按 waiting 处理，避免复用上轮 idle 会话时误闪「已停止」。 */
+  preparing?: boolean;
   /** 整场处于打断态：已停止/未水合/后台挂起成员收敛为停止态；真实在飞（starting/running/awaiting）仍按运行中处理（isRaceRoleLiveBusy）。 */
   interrupted?: boolean;
 }
@@ -114,5 +116,6 @@ export function raceMemberStatus(s: RaceMemberStatusInput): RaceMemberStatus {
   if (!s.active) return 'waiting';
   if (!s.hasSession) return 'waiting';
   if (isRaceRoleLiveBusy(s.status, s.backgroundPending === true, s.interrupted === true)) return 'running';
+  if (s.preparing && !s.interrupted) return 'waiting';
   return 'stopped';
 }

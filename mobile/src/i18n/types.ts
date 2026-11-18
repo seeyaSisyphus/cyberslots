@@ -1213,6 +1213,10 @@ export interface MobileTranslations {
     /** 当前阶段无 AI 在跑（等你决策/审核、或故障待处理）—— 计时已停表。 */
     raceStatsPaused: string;
     racePillStopped: string;
+    raceRoleRepairing: string;
+    raceRoleReauditing: string;
+    raceRolePendingReview: string;
+    raceRolePendingReaudit: string;
     raceStageConfig: string;
     raceStagePlanning: string;
     raceStagePlanningThree: string;

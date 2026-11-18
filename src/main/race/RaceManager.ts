@@ -622,11 +622,11 @@ export class RaceManager implements RaceSessionHost {
   }
 
   persist(groups: RaceGroup[]): void {
-    // bgDrainSessions / roleAt 是进程内实时等待与计时账本，绝不写进 races.json 造成重启后假活。
-    const cleaned = groups.some((g) => g.bgDrainSessions !== undefined || g.roleAt !== undefined)
+    // bgDrainSessions / roleAt / preparingRoles 是进程内实时等待与计时账本，绝不写进 races.json 造成重启后假活。
+    const cleaned = groups.some((g) => g.bgDrainSessions !== undefined || g.roleAt !== undefined || g.preparingRoles !== undefined)
       ? groups.map((g) => {
-          if (g.bgDrainSessions === undefined && g.roleAt === undefined) return g;
-          const { bgDrainSessions: _dropBg, roleAt: _dropRoleAt, ...rest } = g;
+          if (g.bgDrainSessions === undefined && g.roleAt === undefined && g.preparingRoles === undefined) return g;
+          const { bgDrainSessions: _dropBg, roleAt: _dropRoleAt, preparingRoles: _dropPrep, ...rest } = g;
           return rest;
         })
       : groups;

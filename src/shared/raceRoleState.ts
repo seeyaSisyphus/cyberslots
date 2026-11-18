@@ -16,6 +16,7 @@
 
 import type { RaceGroup, RaceRole, RaceRoleConfig, RaceRoleConfigs, RaceStage, RacerRole } from './race';
 import { RACER_ROLES, preJudgeFailed } from './race';
+import type { RaceMemberStatus } from './raceMemberStatus';
 import { truncateOneLine } from './text';
 import type { UnifiedMessage } from './types';
 
@@ -117,10 +118,11 @@ export function raceRoleActive(g: RaceRoleActiveLike, role: RaceRole, stage: Rac
   }
   if (stage === 'building') return role === 'builder';
   if (stage === 'auditing') return role === 'auditor';
-  // 修复回环：执行者修 + 审计员随后重审，二者都算环节相关角色（与
-  // RaceView 修复阶段同时呈现执行者/审计两栏同口径）。此前只认 builder，
-  // 会让「修复中调整审计员」在角色行被标成非活跃。
-  if (stage === 'repairing') return role === 'builder' || role === 'auditor';
+  // 修复回环期间实际跑回合的只有 builder；auditor 虽同列于态势区（racePitRolesForStage），
+  // 但处于等待执行者修完后复审的状态（active=false → 机械态 waiting → 展示态 pending_reaudit「待复审」）。
+  // 若置 true，在 finished=false 且复用首轮空闲会话（status='idle'）时会被 raceMemberStatus
+  // 误判为 stopped（「已停止」）。角色调参准入由独立的 tuneableRolesForStage / tuneRolePhase 负责。
+  if (stage === 'repairing') return role === 'builder';
   return false;
 }
 
@@ -167,8 +169,13 @@ export function raceRoleFinished(
       if (stage === 'repairing' && actualStage === 'repairing') return false;
       return actualStage === 'done' || raceStageRank(actualStage) > raceStageRank('building');
     }
-    case 'auditor':
-      return !!g.audit;
+    case 'auditor': {
+      // 编排器处于 auditing（首次或修复后重审）或 repairing（上轮未通过、等修完复审）期间，
+      // 审计闭环尚未收束（g.audit 只是最近一轮已出炉的历史报告快照），绝不算冲线；
+      // 一旦本轮产出有效通过或修复配额耗尽，编排器在同一同步帧内即切入 done。
+      if (actualStage === 'auditing' || actualStage === 'repairing') return false;
+      return actualStage === 'done' || !!g.audit;
+    }
     default:
       return false;
   }
@@ -222,4 +229,67 @@ export function raceLatestActivity(messages: readonly UnifiedMessage[] | undefin
 export function raceRoleConfigOf(roles: RaceRoleConfigs, role: RaceRole): RaceRoleConfig | undefined {
   if (role === 'preJudge') return roles.preJudge ?? roles.judge;
   return roles[role];
+}
+
+/** 赛马角色展示态（双端单一真源，契约 202）。 */
+export type RaceRoleDisplayStatus =
+  | 'running'
+  | 'repairing'
+  | 'reauditing'
+  | 'pending_review'
+  | 'pending_reaudit'
+  | 'waiting'
+  | 'stopped'
+  | 'finished';
+
+export interface RaceRoleDisplayStatusInput {
+  role: RaceRole;
+  stage: RaceStage;
+  repairRound?: number;
+  status: RaceMemberStatus;
+}
+
+/**
+ * 赛马角色展示态派生（方案 B：执行 ⇄ 审计闭环内去「🏁」化，细分回环专属文案）：
+ * - running：修复回环中的执行者 → repairing（修复中）；repairRound > 0 重审中的审计员 → reauditing（复审中）；其余 → running（进行中）；
+ * - waiting：修复回环中的审计员 → pending_reaudit（待复审）；其余 → waiting（等待中）；
+ * - finished：处于 auditing / repairing 闭环未收束期间的执行者 → pending_review（待审阅，不挂 🏁）；其余 → finished（已冲线 🏁）；
+ * - stopped：一律保持 stopped（已停止）。
+ */
+export function resolveRaceRoleDisplayStatus(input: RaceRoleDisplayStatusInput): RaceRoleDisplayStatus {
+  const { role, stage, repairRound = 0, status } = input;
+  if (status === 'stopped') return 'stopped';
+  if (status === 'running') {
+    if (role === 'builder' && stage === 'repairing') return 'repairing';
+    if (role === 'auditor' && stage === 'auditing' && repairRound > 0) return 'reauditing';
+    return 'running';
+  }
+  if (status === 'waiting') {
+    if (role === 'auditor' && (stage === 'repairing' || (stage === 'auditing' && repairRound > 0))) {
+      return 'pending_reaudit';
+    }
+    return 'waiting';
+  }
+  // status === 'finished'：闭环未收束（auditing / repairing）时，builder 仅是本轮已交卷待审阅，不挂冲线旗
+  if (role === 'builder' && (stage === 'auditing' || stage === 'repairing')) {
+    return 'pending_review';
+  }
+  return 'finished';
+}
+
+/**
+ * 不可变维护 `preparingRoles`（当前阶段已切入但尚未向引擎发出 prompt 的角色列表）。
+ * 无变化时返回原引用，空列表收敛为 `undefined`。
+ */
+export function updatePreparingRoles(
+  prev: readonly RaceRole[] | undefined,
+  role: RaceRole,
+  preparing: boolean,
+): RaceRole[] | undefined {
+  const list = prev ?? [];
+  const has = list.includes(role);
+  if (preparing) return has ? (prev as RaceRole[]) : [...list, role];
+  if (!has) return prev as RaceRole[] | undefined;
+  const next = list.filter((r) => r !== role);
+  return next.length > 0 ? next : undefined;
 }

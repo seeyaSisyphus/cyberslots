@@ -165,6 +165,10 @@ export const zh = {
   racePreJudgeAutoWorking: "AI 已自动采纳「{strategy}」，正在生成方案…",
   raceLaneFinished: "已冲线 🏁",
   raceLaneRunning: "进行中",
+  raceRoleRepairing: "修复中",
+  raceRoleReauditing: "复审中",
+  raceRolePendingReview: "待审阅",
+  raceRolePendingReaudit: "待复审",
   /** 当前阶段没有 AI 在跑（等你决策/批注/审核、或故障待处理）—— 计时已停表。
    *  与 raceLaneRunning 严格区分：那时显示「进行中」会让人以为 AI 还在跑。 */
   raceStatsPaused: "已暂停",
@@ -450,6 +454,10 @@ export const en: Record<keyof typeof zh, string> = {
   racePreJudgeAutoWorking: "AI auto-adopted “{strategy}”, drafting plan…",
   raceLaneFinished: "Finished 🏁",
   raceLaneRunning: "Running",
+  raceRoleRepairing: "Repairing",
+  raceRoleReauditing: "Re-auditing",
+  raceRolePendingReview: "Pending review",
+  raceRolePendingReaudit: "Pending re-audit",
   /** 当前阶段没有 AI 在跑（等你决策/批注/审核、或故障待处理）—— 计时已停表。 */
   raceStatsPaused: "Paused",
   raceLaneStopTitle: "Stop this racer’s current turn (then adjust config and retry, only this racer re-runs)",

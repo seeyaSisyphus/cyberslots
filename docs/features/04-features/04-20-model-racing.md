@@ -728,4 +728,36 @@
 
 **行为口诀**：**「宽屏吃满、分道靠留白；型号独占第二行，长指令先收一行；冲线标记从外层带进弹层，同一角色不给第二种状态」**。
 
+## 赛马「执行 ⇄ 审计」闭环角色展示态收口（2026-11-18 追加，契约 600）
+
+**用户诉求**：用户附两张手机端赛马截图报「**赛马审计一次后二次审计，状态就不应该显示为已冲线吧？怎么设计**」；确认选 **方案 B（闭环内去 🏁 化，细分回环专属文案，完赛才挂 🏁）** 后落地，并在子代理对抗审核后补齐二审前置窗口与回看双阶段判据。
+
+**判据**：**功能设计遗漏收口** ——
+
+- **冲线判据只规划了「单向产物落盘」** —— `raceRoleFinished` 对 `auditor` 只写 `!!g.audit`，而审计打回后 `g.audit` 会保留最近一次 FAIL 快照；「执行 ⇄ 审计」本是**可返场闭环**（审计不通过 → 执行者返场修复 → 审计员返场复审），设计未为返场建模，历史快照被当成本轮已完结，导致二审期间审计员挂「已冲线 🏁」并连锁吞掉运行态（计时冻结、星轨消失、单角色停止 / 补充指令入口消失、在飞过程流被折叠）。
+- **修复回环的角色态两侧不对称** —— `raceRoleActive('repairing')` 同时把 `builder` 与 `auditor` 标为工作态；而此时实际跑回合的只有执行者，审计员在等待复审。一旦 `finished` 修正为 `false`，复用首轮空闲审计会话（`status='idle'`）会被 `raceMemberStatus` 误判为「已停止」并冒假重试钮。
+- **未规划「阶段已切入、prompt 尚未发出」的准备窗口** —— 二审 `runAuditing` 先广播 `stage: 'auditing'`，再异步 `changesDigest`（空 diff 还会复查 5s）后才发 `prompt`；此窗口复用首轮 `idle` 会话，在无宽限的成员态判定下闪「已停止」，点「重试」会绕过守卫重开第二条阶段链，对同一会话双发。
+- **回看执行阶段的阶段参数错用** —— 后台已进 `repairing` 时只读回看 `building`，`BuilderSection` 把当前阶段当作被查看阶段传给 `raceRoleFinished`，泳道与放大弹层双双落进「已停止」，与回看横幅「仍在后台继续」矛盾。
+
+**落地**：
+
+- **① 展示态单一真源（`src/shared/raceRoleState.ts`）** —— 新增 `RaceRoleDisplayStatus`（`running` / `repairing` / `reauditing` / `pending_review` / `pending_reaudit` / `waiting` / `stopped` / `finished`）与 `resolveRaceRoleDisplayStatus({ role, stage, repairRound, status })`：
+  - `repairing` → 执行者「修复中」、审计「待复审」；
+  - `auditing` → 执行者「待审阅」、审计首轮「进行中」、`repairRound > 0` 时「复审中」；
+  - 异常停摆恒为「已停止」；**只有 `done` 收束为「已冲线 🏁」**；
+  - `raceRoleFinished` 在 `auditing` / `repairing` 期间对 `auditor` 恒 `false`；`raceRoleActive('repairing')` 收窄为仅 `builder`（调参准入仍走独立的 `tuneableRolesForStage` / `tuneRolePhase`，不受影响）。
+- **② 二审前置准备窗口（`src/shared/race.ts` / `RaceOrchestrator.ts` / `RaceManager.ts` / `raceProjection.ts` / `raceStore.ts`）** —— 新增进程内瞬态 `RaceGroup.preparingRoles` 与 `race.preparing` 事件（`persist` 剔除、载入清理、切阶段 / 收官清空）；`runAuditing` 用 `setRolePreparing('auditor', true/false)` 包裹 `changesDigest`（含 5s 复查）与 `ensureRole`，发 `prompt` 前解除；`resume` 在该窗口直接让位；`updateAuditor` 递增代际作废旧摘要链后按新引擎重跑；投影新增 `RemoteRaceRoleView.preparing`。
+- **③ 成员态接入（`src/shared/raceMemberStatus.ts`）** —— 新增 `preparing` 入参：真实忙态仍优先判 `running`，非打断态下 `preparing` 按 `waiting` 处理，打断态仍收敛为 `stopped`。
+- **④ 双端消费（契约 202 / 206 / 591）** ——
+  - 桌面：`RacePitWall` 的 `live` 态改用 `raceMemberStatus` 接管（根治 `live=true && !sessionId` 谎报已停止），`RaceStatusPill` / `RaceView.AuditCard` / `RepairRoundView` / `BuilderSection` 全部委托 `resolveRaceRoleDisplayStatus` + `raceDisplayStatusKey`；`RaceLane` 增 `runningLabel` / `finishedLabel` 覆盖位，`LaneZoom` 同口径透传；`BuilderSection` 回看时把被查看阶段（`review ? 'building' : race.stage`）传给冲线判据。
+  - 手机：`mobileMemberStatus` 透传 `preparing`；`RaceStatusPill` 导出 `mobileRoleDisplayText`，`RacePage` 角色卡与 `RaceLaneSheet` 抽屉头共用；「待审阅」在抽屉头补中性灰点（无 🏁 也无金点）。
+  - i18n 四键（`raceRoleRepairing` / `raceRoleReauditing` / `raceRolePendingReview` / `raceRolePendingReaudit`）中英双端齐备。
+- **⑤ 关键文件**：`src/shared/raceRoleState.ts`、`src/shared/race.ts`、`src/shared/remote.ts`、`src/shared/raceMemberStatus.ts`、`src/main/race/RaceOrchestrator.ts`、`src/main/race/RaceManager.ts`、`src/main/remote/raceProjection.ts`、`src/renderer/src/store/raceStore.ts`、`src/renderer/src/i18n.ts`、`src/renderer/src/i18n/domains/race.ts`、`src/renderer/src/components/race/{RaceLane,RaceView,RacePitWall,RaceStatusPill}.tsx`、`mobile/src/components/{RaceStatusPill,RaceLaneSheet}.tsx`、`mobile/src/pages/RacePage.tsx`、`mobile/src/i18n/{types,zh,en}.ts`。
+
+**验证**：定向 `npx vitest run` **17 文件 / 289 例全绿**（锚点：展示态全矩阵与首轮复审真实边界 `repairRound: 1`、`preparing` 的 `waiting/stopped/running` 三路、`preparingRoles` 投影仅健康态下发、二审前置窗口 `resume` 让位与换引擎作废旧链、双端态势条 / 状态横条 / 审计卡 / 修复回看 / 抽屉渲染）；契约 203 可失败性自检（临时注释 `raceMemberStatus` 的 `preparing` 守卫 → 5 个套件转红，还原复绿）；`npm run typecheck` 四段与静态门禁（`hooks-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `contract-verify` 等）全绿；改动文件 `oxlint --type-aware` 0 error（`src/shared/remote.ts` 2 条存量未使用类型 import warning）；`npm run scope:check` 31 个文件全部在允许面内。按契约 417 **未跑全量**。
+
+**待用户实测**：① 一审 FAIL 进入修复第 1 轮：双端执行者显「修复中」、审计显「待复审」，不显示「已冲线 / 已停止」，不出假重试钮。② 修复完成切入二次审计的准备阶段（`changesDigest` 窗口）：审计显「待复审」，不闪「已停止」；进入回合后变「复审中」并恢复星轨、单角色停止与补充指令，角色计时从首轮累计时长继续走针（与统计卡一致）。③ 二审进行中点赛程电路「执行」节点回看、再点 `⤢` 放大：泳道与弹层均显「待审阅」而非「已停止」。④ 二审 PASS 收官后双端统一「已冲线 🏁」。
+
+**行为口诀**：**「闭环未收束，谁都不挂 🏁；审阅、修复、复审各有名，准备窗里先等一等」**。
+
 > [← 返回总览](../index.md)

@@ -15,7 +15,15 @@ import type { EngineId } from '@shared/types';
 import type { RaceGroup, RaceStage, RacerRole } from '@shared/race';
 import { RACER_ROLES, raceOutcome, tuneableRolesForStage } from '@shared/race';
 import { raceCommandAllowed } from '@shared/raceMachine';
-import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
+import {
+  raceDisplayStatusKey,
+  raceRoleKey,
+  raceRoleShortKey,
+  raceStageKey,
+  useT,
+  type MsgKey,
+  type TParams,
+} from '../../i18n';
 import { repairReviewRound } from '@shared/raceTranscript';
 import { countSeedEntries } from '@shared/raceSeed';
 import { useChatStore } from '../../store/chatStore';
@@ -30,7 +38,7 @@ import JudgePanel from './JudgePanel';
 import RaceCircuit from './RaceCircuit';
 import RaceLane from './RaceLane';
 import { isRaceRoleBackgroundPending, isRaceRoleLiveBusy } from '@shared/raceMemberStatus';
-import { raceRoleFinished } from '@shared/raceRoleState';
+import { raceRoleFinished, resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
 import RaceStatsCard from './RaceStatsCard';
 import RaceTrajectory from './RaceTrajectory';
 import RoleTuneDialog from './RoleTuneDialog';
@@ -547,6 +555,16 @@ export function RepairRoundView({
       ? 'raceRepairDecisionNone'
       : undefined;
   const subtitle = roleSubtitle(t, race, 'builder', modelLabel);
+  const repairFinishedLabel = t(
+    raceDisplayStatusKey(
+      resolveRaceRoleDisplayStatus({
+        role: 'builder',
+        stage: race.stage,
+        repairRound: race.repairRound,
+        status: 'finished',
+      }),
+    ),
+  );
   return (
     <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
       {/* 轮次选择条：只有一轮时退化为一行说明，不摆无意义的 pager */}
@@ -589,6 +607,7 @@ export function RepairRoundView({
           tone="neutral"
           running={false}
           finished
+          finishedLabel={repairFinishedLabel}
           fill
           anchorMessageId={entry?.builderMessageId}
           onZoom={() => setZoomed(true)}
@@ -604,6 +623,7 @@ export function RepairRoundView({
           sessionId={race.sessions.builder}
           running={false}
           finished
+          finishedLabel={repairFinishedLabel}
           onClose={() => setZoomed(false)}
         />
       )}
@@ -614,7 +634,7 @@ export function RepairRoundView({
 /** 泳道放大弹层：ArtifactZoom 同款遮罩壳；body 双页签 ——
  *  「直播」复用 RaceLane 实时流，「轨迹」复用 RaceTrajectory 事件时间线。
  *  只读观看 —— 不传中止/重试/剔除，操作仍在原位泳道；Esc/点遮罩/✕ 关闭。 */
-export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', running, finished, onClose }: {
+export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', running, finished, runningLabel, finishedLabel, onClose }: {
   title: string;
   subtitle: string;
   /** 角色徽标短名（缺省时 RaceLane 会退回取标题末字 —— 中文名会得到「者」这类残片，
@@ -625,6 +645,8 @@ export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', 
   running: boolean;
   /** 与外层泳道同口径的冲线标记：本角色已交卷但其余选手仍在跑时为 true，避免展开后误报「已停止」。 */
   finished?: boolean;
+  runningLabel?: string;
+  finishedLabel?: string;
   onClose: () => void;
 }): JSX.Element {
   const t = useT();
@@ -675,7 +697,18 @@ export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', 
         </div>
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-3">
           {tab === 'live' ? (
-            <RaceLane title={title} badge={badge} subtitle={subtitle} sessionId={sessionId} tone={tone} running={running} finished={finished} fill />
+            <RaceLane
+              title={title}
+              badge={badge}
+              subtitle={subtitle}
+              sessionId={sessionId}
+              tone={tone}
+              running={running}
+              finished={finished}
+              runningLabel={runningLabel}
+              finishedLabel={finishedLabel}
+              fill
+            />
           ) : (
             <RaceTrajectory sessionId={sessionId} />
           )}
@@ -758,6 +791,8 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
     }
     return undefined;
   });
+  const auditorPreparing =
+    !review && !race.interrupted && race.stage === 'auditing' && !!race.preparingRoles?.includes('auditor');
   const auditorRunning =
     !review &&
     // 若会话在本进程仍真实在飞（starting/running/awaiting），即使 race.interrupted=true
@@ -770,6 +805,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
   // 用户 ■ 中止（stopReason=cancelled）不进宽限，立即如实显示已停止。
   const auditorSettling =
     !review &&
+    !auditorPreparing &&
     !race.interrupted &&
     race.stage === 'auditing' &&
     !!auditorSessionId &&
@@ -797,7 +833,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
   }
   // 非忙碌即「已停止」（含 idle 宽限后 / error / closed）：与 RaceLane 的落点一致，
   // 状态未知（undefined）由 auditorRunning 兜住，不会误报。
-  const auditorStopped = !review && race.stage === 'auditing' && !!auditorSessionId && !auditorBusy;
+  const auditorStopped = !review && !auditorPreparing && race.stage === 'auditing' && !!auditorSessionId && !auditorBusy;
 
   // 放大按钮：有结果且（未通过 或 回看全高）时可用；通过的一行卡没东西可放大。
   // `review ||` 是必需的：回看时正文恒走 audit 分支（见下方 `!review &&` 现场门），
@@ -806,7 +842,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
   const zoomable = !!audit && (review || race.stage !== 'auditing') && (!audit.passed || layout === 'full');
   // 现场实时泳道的 ⤢：审计进行中（含等待会话建立前无会话窗口外的全窗口）可放大
   // 观看直播/轨迹。与报告 ⤢ 互斥（现场审计中 `zoomable` 恒 false）。
-  const laneZoomable = !review && race.stage === 'auditing' && !!auditorSessionId;
+  const laneZoomable = !review && !auditorPreparing && race.stage === 'auditing' && !!auditorSessionId;
   const shell =
     layout === 'full' || (layout === 'done' && !!audit && !audit.passed)
       ? 'flex min-h-0 flex-1 flex-col rounded-2xl border border-line bg-bg-panel p-4 overflow-hidden'
@@ -821,6 +857,16 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
         ? 'flex min-h-0 max-h-[50%] shrink flex-col rounded-2xl border border-line bg-bg-panel p-4 overflow-hidden'
         : 'flex shrink-0 flex-col rounded-2xl border border-line bg-bg-panel p-4 overflow-hidden';
   const subtitle = roleSubtitle(t, race, 'auditor', modelLabel);
+  const auditorRunningLabel = t(
+    raceDisplayStatusKey(
+      resolveRaceRoleDisplayStatus({
+        role: 'auditor',
+        stage: 'auditing',
+        repairRound: race.repairRound,
+        status: 'running',
+      }),
+    ),
+  );
   return (
     <div className={shell}>
       <div className="mb-2 flex shrink-0 items-center gap-2 text-[13px] font-semibold text-ink">
@@ -836,7 +882,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
               {auditorBusy ? (
                 <>
                   <BrandSpinner size={11} color="var(--accent)" />
-                  <span>{t('raceLaneRunning')}</span>
+                  <span>{auditorRunningLabel}</span>
                   <StageElapsed race={race} stage="auditing" />
                   {auditorSessionId && (
                     <Tip content={auditorCancelling ? t('stopping') : t('raceLaneStopTitle')}>
@@ -887,9 +933,40 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
                   </Tip>
                 </>
               ) : (
-                <StageElapsed race={race} stage="auditing" />
+                <>
+                  {auditorPreparing && (
+                    <span>
+                      {t(
+                        raceDisplayStatusKey(
+                          resolveRaceRoleDisplayStatus({
+                            role: 'auditor',
+                            stage: 'auditing',
+                            repairRound: race.repairRound,
+                            status: 'waiting',
+                          }),
+                        ),
+                      )}
+                    </span>
+                  )}
+                  <StageElapsed race={race} stage="auditing" />
+                </>
               )}
             </>
+          )}
+          {/* 修复回环中：审计员等待执行者修完后复审 */}
+          {!review && race.stage === 'repairing' && (
+            <span>
+              {t(
+                raceDisplayStatusKey(
+                  resolveRaceRoleDisplayStatus({
+                    role: 'auditor',
+                    stage: 'repairing',
+                    repairRound: race.repairRound,
+                    status: 'waiting',
+                  }),
+                ),
+              )}
+            </span>
           )}
           {/* 审计角色调整（审计/修复环节，健康运行中也可用）：保存即停旧回合、
               按新配置重跑审计 —— 审计员卡住/跑偏时不必等报错横幅。打断态由页面级
@@ -996,6 +1073,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
           // 避免把已停止误判为已冲线；真实运行/停止由会话 status 判定（与卡内泳道同口径）。
           running
           finished={false}
+          runningLabel={auditorRunningLabel}
           onClose={() => setZoomedLane(false)}
         />
       )}
@@ -1009,7 +1087,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
  *  审计长文走卡内滚动或 ⤢ 放大弹窗。
  *  review=回看只读：泳道不当作运行中，不重复展示完成横幅/统计；
  *  hideAudit=回看执行/修复阶段时只看泳道。 */
-function BuilderSection({ race, review = false, hideAudit = false }: { race: RaceGroup; review?: boolean; hideAudit?: boolean }): JSX.Element {
+export function BuilderSection({ race, review = false, hideAudit = false }: { race: RaceGroup; review?: boolean; hideAudit?: boolean }): JSX.Element {
   const t = useT();
   const modelLabel = useEngineModelLabel();
   const openTune = useRaceStore((s) => s.openTune);
@@ -1023,9 +1101,29 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
     [race.id, builderSessionId],
   );
   // 冲线口径必须与 @shared/raceRoleState.raceRoleFinished 一致（live repairing 时
-  // Builder 重新上场，不算冲线）。缺这一位时 RaceLane 会按 `!running` 兜底
-  // → 回看/现场都显示「已冲线 🏁」，而横幅同时说「仍在后台继续」，自相矛盾。
-  const builderFinished = raceRoleFinished(race, 'builder', race.stage, race.stage);
+  // Builder 重新上场，不算冲线；回看「执行」而后台进入 repairing 时第 3 参传 'building'，
+  // 保持「待审阅」而不谎报已停止）。
+  const builderFinished = raceRoleFinished(race, 'builder', review ? 'building' : race.stage, race.stage);
+  const builderRunningLabel = t(
+    raceDisplayStatusKey(
+      resolveRaceRoleDisplayStatus({
+        role: 'builder',
+        stage: race.stage,
+        repairRound: race.repairRound,
+        status: 'running',
+      }),
+    ),
+  );
+  const builderFinishedLabel = t(
+    raceDisplayStatusKey(
+      resolveRaceRoleDisplayStatus({
+        role: 'builder',
+        stage: race.stage,
+        repairRound: race.repairRound,
+        status: 'finished',
+      }),
+    ),
+  );
   const lane = (
     <RaceLane
       title={t('raceRoleBuilder')}
@@ -1035,6 +1133,8 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
       tone="neutral"
       running={building}
       finished={builderFinished}
+      runningLabel={builderRunningLabel}
+      finishedLabel={builderFinishedLabel}
       fill
       onStop={
         race.sessions.builder ? () => void useChatStore.getState().cancelSession(race.sessions.builder!) : undefined
@@ -1067,6 +1167,8 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
       sessionId={race.sessions.builder}
       running={building}
       finished={builderFinished}
+      runningLabel={builderRunningLabel}
+      finishedLabel={builderFinishedLabel}
       onClose={() => setZoomed(false)}
     />
   );

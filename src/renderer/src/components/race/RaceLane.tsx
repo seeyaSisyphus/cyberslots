@@ -57,6 +57,8 @@ export default function RaceLane({
   /** 提供则在头部显示 ⚙ 调整角色（引擎/模型/思考档；保存即停当前回合并按新配置重跑）。 */
   onTune,
   finished,
+  runningLabel,
+  finishedLabel,
   onZoom,
   steeringOpen,
   onSteeringOpenChange,
@@ -87,6 +89,10 @@ export default function RaceLane({
   onTune?: () => void;
   /** 本阶段产物已落盘 = 真冲线（缺省：!running 视为已冲线，兼容对照区/执行道）。 */
   finished?: boolean;
+  /** 覆盖运行中状态文案（如「修复中 / 复审中」）。 */
+  runningLabel?: string;
+  /** 覆盖已交卷状态文案（如未完赛闭环中的「待审阅」）。 */
+  finishedLabel?: string;
   /** 提供则在头部显示 ⤢ 放大按钮（父层挂 LaneZoom 弹层）；不传零影响。 */
   onZoom?: () => void;
   /** 内嵌追加指令输入框是否展开（受控；hideHeader 泳道由父层按钮控制，如审计卡）。 */
@@ -307,10 +313,10 @@ export default function RaceLane({
                 首行只留简短角色名与状态/控制按钮，永不互相挤压换行 */}
             <div className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-ink-faint">
             {done ? (
-              t('raceLaneFinished')
+              finishedLabel ?? t('raceLaneFinished')
             ) : showBusy ? (
               <>
-                <BrandSpinner size={11} color="var(--accent)" /> {t('raceLaneRunning')}
+                <BrandSpinner size={11} color="var(--accent)" /> {runningLabel ?? t('raceLaneRunning')}
                 {elapsedMs !== undefined && (
                   <span className="tabular-nums">· {fmtElapsed(elapsedMs)}</span>
                 )}

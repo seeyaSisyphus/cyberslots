@@ -2177,6 +2177,20 @@
         "src/renderer/src/components/UsageQuota.tsx",
         "src/shared/antigravity.ts"
       ]
+    },
+    "600": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/raceRoleState.test.ts",
+        "src/main/remote/raceProjection.test.ts"
+      ],
+      "owner": [
+        "src/shared/raceRoleState.ts",
+        "src/shared/raceMemberStatus.ts",
+        "src/main/remote/raceProjection.ts",
+        "src/renderer/src/components/race/RacePitWall.tsx",
+        "mobile/src/pages/RacePage.tsx"
+      ]
     }
   }
 }

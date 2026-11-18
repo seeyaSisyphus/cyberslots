@@ -855,6 +855,9 @@ export interface RaceGroup {
    *  覆盖整轮 `runTurn`（含引擎启动、`turn.ended(backgroundPending=true)` 后台挂起等 drain、
    *  接续子回合与防抖收口窗），关窗落账 `roleDurations` 时原子清除。 */
   roleAt?: Partial<Record<RaceRole, number>>;
+  /** 进程内瞬态：当前阶段已切入但尚未向引擎发出 prompt 的角色（如二审前置 changesDigest 窗口），
+   *  用于避免复用上轮空闲会话时在派发前被误判为「已停止」或被并发 resume 双发。落盘时剔除。 */
+  preparingRoles?: RaceRole[];
   createdAt: number;
   updatedAt: number;
 }
@@ -939,6 +942,8 @@ export type RaceEvent =
   | { type: 'race.stats'; stats: RaceStats; roleAt?: Partial<Record<RaceRole, number>> }
   /** 角色级计时窗起停（单角色开始/结束本阶段运行窗，不含阶段飘字副作用）。 */
   | { type: 'race.roleTimer'; roleAt?: Partial<Record<RaceRole, number>> }
+  /** 角色回合前置准备状态变更（如二审 changesDigest 窗口，尚未发 prompt）。 */
+  | { type: 'race.preparing'; preparingRoles?: RaceRole[] }
   /** 角色回合后台挂起等待 drain 状态变化（awaiting=true 时客户端应维持「运行中」）。 */
   | { type: 'race.bgDrain'; sessionId: string; awaiting: boolean }
   /** Recoverable orchestration error (a role failed, etc.). */

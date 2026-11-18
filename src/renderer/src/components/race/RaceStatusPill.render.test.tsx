@@ -729,3 +729,127 @@ describe('RaceStatusPill · 手动隐藏、TopRails 空壳守卫与复活接线'
     expect(container.textContent).toContain('下一场赛马任务');
   });
 });
+
+describe('RaceStatusPill · 执行⇄审计闭环细分展示（方案 B）', () => {
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    resetRaceRailDismissed();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+  });
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    document.body.innerHTML = '';
+  });
+
+  it('二次审计（auditing, repairRound=1, 带旧 FAIL）：执行者显「待审阅」（无 FinishFlag）、审计显「复审中」', async () => {
+    const race = makeRace({
+      stage: 'auditing',
+      repairRound: 1,
+      audit: { passed: false, issues: ['历史问题'] },
+      sessions: { builder: 'sess-bd', auditor: 'sess-au' },
+    });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    useChatStore.setState({
+      sessions: [
+        { id: 'sess-bd', engine: 'codex', title: 'B', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: false, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false },
+        { id: 'sess-au', engine: 'kimi', title: 'A', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: true, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
+      ],
+      ui: {},
+    });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+
+    // 折叠态无冲线旗（待审阅与复审中均不挂 FinishFlag）
+    expect(container.querySelectorAll('svg line[stroke="currentColor"]').length).toBe(0);
+    const toggleBtn = container.querySelector('button');
+    await act(async () => {
+      toggleBtn?.click();
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('待审阅');
+    expect(text).toContain('复审中');
+    expect(text).not.toContain('已冲线');
+    expect(container.querySelectorAll('svg line[stroke="currentColor"]').length).toBe(0);
+  });
+
+  it('二次审计前置 changesDigest 窗口（preparingRoles 含 auditor + 会话空闲）：审计显「待复审」而非「已停止」', async () => {
+    const race = makeRace({
+      stage: 'auditing',
+      repairRound: 1,
+      preparingRoles: ['auditor'],
+      audit: { passed: false, issues: ['历史问题'] },
+      sessions: { builder: 'sess-bd', auditor: 'sess-au' },
+    });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    useChatStore.setState({
+      sessions: [
+        { id: 'sess-bd', engine: 'codex', title: 'B', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: false, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false },
+        { id: 'sess-au', engine: 'kimi', title: 'A', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: true, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false },
+      ],
+      ui: {},
+    });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+    const toggleBtn = container.querySelector('button');
+    await act(async () => {
+      toggleBtn?.click();
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('待审阅');
+    expect(text).toContain('待复审');
+    expect(text).not.toContain('已停止');
+    expect(text).not.toContain('已冲线');
+  });
+
+  it('修复回环（repairing, repairRound=1, 带旧 FAIL）：执行者显「修复中」、审计显「待复审」（不误显已停止或 FinishFlag）', async () => {
+    const race = makeRace({
+      stage: 'repairing',
+      repairRound: 1,
+      audit: { passed: false, issues: ['历史问题'] },
+      sessions: { builder: 'sess-bd', auditor: 'sess-au' },
+    });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    useChatStore.setState({
+      sessions: [
+        { id: 'sess-bd', engine: 'codex', title: 'B', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: false, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
+        { id: 'sess-au', engine: 'kimi', title: 'A', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: true, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false },
+      ],
+      ui: {},
+    });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+
+    const toggleBtn = container.querySelector('button');
+    await act(async () => {
+      toggleBtn?.click();
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('修复中');
+    expect(text).toContain('待复审');
+    expect(text).not.toContain('已冲线');
+    expect(text).not.toContain('已停止');
+    expect(container.querySelectorAll('svg line[stroke="currentColor"]').length).toBe(0);
+  });
+});

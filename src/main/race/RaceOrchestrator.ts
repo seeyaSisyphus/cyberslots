@@ -36,6 +36,7 @@ import type {
 } from '@shared/race';
 import { RACE_ROLES, RACER_ROLES, isWorkStage, raceOutcome, readOnlyMode, resolveRoleMode } from '@shared/race';
 import { raceCommandAllowed, raceTerminalPatch } from '@shared/raceMachine';
+import { updatePreparingRoles } from '@shared/raceRoleState';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { log } from '../log/logger';
 import { automatedPromptBlockedDisplayText } from '../infra/automatedPromptGuard';
@@ -167,7 +168,10 @@ export class RaceOrchestrator {
   private readonly tracker: RaceStatsTracker;
 
   constructor(private readonly host: RaceSessionHost, persisted?: RaceGroup[]) {
-    for (const g of persisted ?? []) this.groups.set(g.id, g);
+    for (const g of persisted ?? []) {
+      delete g.preparingRoles;
+      this.groups.set(g.id, g);
+    }
     this.tracker = new RaceStatsTracker({
       emit: (raceId, event) => this.host.emit(raceId, event),
       touch: (g) => this.touch(g),
@@ -614,7 +618,8 @@ export class RaceOrchestrator {
     this.touch(g);
     if (g.stage !== 'auditing' && g.stage !== 'repairing') return; // 审计/修复环节之外只落配置
     const auditorId = g.sessions.auditor;
-    const running = this.isRoleSessionBusy(auditorId);
+    const preparing = Boolean(g.preparingRoles?.includes('auditor'));
+    const running = this.isRoleSessionBusy(auditorId) || preparing;
     if (!respawn && running) return;
     // 并发 resume 在跑，或**别的**角色回合在飞 → 不重跑本回合（避免对在飞会话
     // 双发）。但换引擎/模型且目标会话**空闲**时仍弃用它 —— 否则下一轮
@@ -634,6 +639,10 @@ export class RaceOrchestrator {
       this.pendingTurns.delete(auditorId);
       this.retryWaits.get(auditorId)?.();
       delete g.sessions.auditor;
+    }
+    if (preparing) {
+      this.gen.set(g.id, (this.gen.get(g.id) ?? 0) + 1);
+      this.setRolePreparing(g, 'auditor', false);
     }
     this.resume(g.id);
   }
@@ -898,7 +907,7 @@ export class RaceOrchestrator {
     // RaceManager.prompt 的 busy-guard 同步抛出 → safe() 通用分支把
     // `interrupted`/`error` 写回 —— 第一条链明明在正常跑，界面却被标成
     // 「已打断」并弹错误横幅。这里早退即根除。
-    if (this.resuming.has(raceId)) {
+    if (this.resuming.has(raceId) || g.preparingRoles?.length) {
       g.interrupted = false;
       return;
     }
@@ -1387,19 +1396,26 @@ export class RaceOrchestrator {
     const myGen = this.gen.get(g.id) ?? 0;
     this.setStage(g, 'auditing');
     const builderId = g.sessions.builder!;
-    let digest = await this.host.changesDigest(builderId);
-    if (this.stale(g, myGen)) return;
-    if (!digest.trim()) {
-      // 执行者用 shell 写文件没有 fileChange 事件，归属靠回合末影子快照扫描
-      // （有耗时），先宽限一拍再取一次，避免把采集延迟误当成未实施。
-      log.info('race', 'empty changes digest before audit; rechecking after a settle window', { raceId: g.id });
-      await new Promise((r) => setTimeout(r, 5000));
-      if (this.stale(g, myGen)) return;
+    let digest = '';
+    let auditorId = '';
+    this.setRolePreparing(g, 'auditor', true);
+    try {
       digest = await this.host.changesDigest(builderId);
       if (this.stale(g, myGen)) return;
+      if (!digest.trim()) {
+        // 执行者用 shell 写文件没有 fileChange 事件，归属靠回合末影子快照扫描
+        // （有耗时），先宽限一拍再取一次，避免把采集延迟误当成未实施。
+        log.info('race', 'empty changes digest before audit; rechecking after a settle window', { raceId: g.id });
+        await new Promise((r) => setTimeout(r, 5000));
+        if (this.stale(g, myGen)) return;
+        digest = await this.host.changesDigest(builderId);
+        if (this.stale(g, myGen)) return;
+      }
+      auditorId = await this.ensureRole(g, 'auditor');
+      if (this.stale(g, myGen)) return;
+    } finally {
+      if (!this.stale(g, myGen)) this.setRolePreparing(g, 'auditor', false);
     }
-    const auditorId = await this.ensureRole(g, 'auditor');
-    if (this.stale(g, myGen)) return;
     const cfg = g.roles.auditor;
     const out = await this.runTurnWithRetry(
       g,
@@ -1766,6 +1782,13 @@ export class RaceOrchestrator {
     return role !== 'builder' && readOnlyMode(cfg.engine).planMode === false;
   }
 
+  private setRolePreparing(g: RaceGroup, role: RaceRole, preparing: boolean): void {
+    const next = updatePreparingRoles(g.preparingRoles, role, preparing);
+    if (next === g.preparingRoles) return;
+    g.preparingRoles = next;
+    this.host.emit(g.id, { type: 'race.preparing', preparingRoles: next });
+  }
+
   private setStage(g: RaceGroup, stage: RaceStage): void {
     // done 是**硬终态**：赛马一旦收官，任何在途阶段链都不许把它推回工作阶段
     // （否则「用户中止」会被在途回合翻案成「已交付」，见 cancel() 注释）。
@@ -1788,6 +1811,7 @@ export class RaceOrchestrator {
     // 选手/调参自动重跑等旁路拉活链条时也能自愈，不留假横幅）。
     g.interrupted = false;
     g.error = undefined;
+    g.preparingRoles = undefined;
     // 跨阶段时旧阶段的在飞窗口作废（本进程内不该有；防御阶段被外部推走时
     // 留下永不合拢的窗，让计时虚增）。开新阶段时没有 AI 在跑 → stageAt 为空，
     // 计时由随后开窗的角色回合起表（窗口/忙区间清理口径见 tracker.beginStage）。

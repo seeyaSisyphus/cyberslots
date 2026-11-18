@@ -316,16 +316,82 @@ describe('raceProjection · toRemoteRaceGroup', () => {
     expect(building.roleViews.auditor?.active).toBe(false);
   });
 
-  it('repairing：执行者与审计员同为环节相关角色（active 同口径，与桌面 RacePitWall 一致）', () => {
-    // 2026-10-04：修复回环里审计员随后要重审，也属本环节角色。此前只认
-    // builder，会让「修复中调整审计员」在手机端角色行被标成非活跃。
+  it('repairing：执行者活跃、审计员进入等待复审（active=false, finished=false），不因历史 FAIL 假冲线或误报已停止', () => {
     const g = makeRace({
       stage: 'repairing',
+      repairRound: 1,
+      audit: { passed: false, issues: ['x'] },
       sessions: { builder: 'sBld', auditor: 'sAud' },
     });
-    const r = toRemoteRaceGroup(g, sessionsMock({}, []));
+    const r = toRemoteRaceGroup(g, sessionsMock({}, [meta('sBld', 'running'), meta('sAud', 'idle')]));
     expect(r.roleViews.builder?.active).toBe(true);
+    expect(r.roleViews.builder?.finished).toBe(false);
+    expect(r.roleViews.auditor?.active).toBe(false);
+    expect(r.roleViews.auditor?.finished).toBe(false);
+  });
+
+  it('二次审计（stage=auditing, repairRound=1, 保留旧 FAIL audit）：auditor finished=false 且 active=true，继续实时计时', () => {
+    const now = Date.now();
+    const g = makeRace({
+      stage: 'auditing',
+      repairRound: 1,
+      audit: { passed: false, issues: ['历史问题'], body: '# 一审报告' },
+      sessions: { builder: 'sBld', auditor: 'sAud' },
+      stats: {
+        auditing: { durationMs: 874_000, inputTokens: 100, outputTokens: 20, roleDurations: { auditor: 874_000 } },
+      },
+      stageAt: now - 54_000,
+      roleAt: { auditor: now - 54_000 },
+    });
+    const sessions = {
+      ...sessionsMock({}, [meta('sBld', 'idle'), meta('sAud', 'running')]),
+      turnElapsedFor: (sid: string) => (sid === 'sAud' ? { id: 'sAud:2', ms: 54_000 } : undefined),
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+
+    const r = toRemoteRaceGroup(g, sessions);
+    expect(r.roleViews.builder?.finished).toBe(true);
+    expect(r.roleViews.builder?.active).toBe(false);
+    expect(r.roleViews.auditor?.finished).toBe(false);
     expect(r.roleViews.auditor?.active).toBe(true);
+    expect(r.roleViews.auditor?.turnElapsedMs).toBeGreaterThanOrEqual(53_000);
+    expect(r.roleViews.auditor?.stageRoleDurationMs).toBeGreaterThanOrEqual(927_000);
+  });
+
+  it('preparingRoles 在健康 auditing 下投影 roleViews.auditor.preparing=true；打断与 done 终态不投影', () => {
+    const sessions = sessionsMock({}, [meta('sBld', 'idle'), meta('sAud', 'idle')]);
+    const livePrep = toRemoteRaceGroup(
+      makeRace({
+        stage: 'auditing',
+        repairRound: 1,
+        preparingRoles: ['auditor'],
+        sessions: { builder: 'sBld', auditor: 'sAud' },
+      }),
+      sessions,
+    );
+    expect(livePrep.roleViews.auditor?.preparing).toBe(true);
+    expect(livePrep.roleViews.builder?.preparing).toBeUndefined();
+
+    const interruptedPrep = toRemoteRaceGroup(
+      makeRace({
+        stage: 'auditing',
+        repairRound: 1,
+        interrupted: true,
+        preparingRoles: ['auditor'],
+        sessions: { builder: 'sBld', auditor: 'sAud' },
+      }),
+      sessions,
+    );
+    expect(interruptedPrep.roleViews.auditor?.preparing).toBeUndefined();
+
+    const donePrep = toRemoteRaceGroup(
+      makeRace({
+        stage: 'done',
+        preparingRoles: ['auditor'],
+        sessions: { builder: 'sBld', auditor: 'sAud' },
+      }),
+      sessions,
+    );
+    expect(donePrep.roleViews.auditor?.preparing).toBeUndefined();
   });
 
   it('forkSeedCount 后的角色产出才进入活动与 token，交接回执原样投影', () => {
