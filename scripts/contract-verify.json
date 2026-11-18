@@ -2221,6 +2221,17 @@
         "mobile/src/pages/RacePage.tsx"
       ]
     },
+    "603": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/WorktreeMergePanel.test.tsx",
+        "mobile/src/components/WorktreeMergeSheet.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/WorktreeMergePanel.tsx",
+        "mobile/src/components/WorktreeMergeSheet.tsx"
+      ]
+    },
     "604": {
       "kind": "invariant",
       "verify": [

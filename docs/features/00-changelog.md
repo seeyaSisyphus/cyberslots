@@ -9,6 +9,14 @@
 >
 > 最后更新：2026-11-18（**Pi 延迟落盘会话锚点与恢复预检收口** —— 未落盘不冒充可恢复 · 缺失目标启动前清死 id · 补种按真实轮次与交接种子去重 · fork 不丢未投递种子 · 定向 370 例全绿，待用户实测）
 
+> 🆕 **2026-11-18 追加（桌面端 Worktree 合流成功自动收场 —— 成功态定格 600ms · 自动关闭 · 全局 success Toast 承接，双端一致性收口，详见 [index.md](index.md) 与 [04-features/04-122-git-worktree-isolation-and-safe-merge.md](04-features/04-122-git-worktree-isolation-and-safe-merge.md) §3）**：桌面端合流成功后仍停在成功视图、必须再点「完成」，而手机端同一终态已自动离场（契约 83）。判据：**功能设计遗漏收口（双端交互不一致）**。落地：
+> - **① 自动离场（`WorktreeMergePanel.tsx`）** —— finalize `ok` → 成功视图定格 600ms → `closeWorktreeMerge()`；结果文案（已回主目录 / 隔离区保留）在关闭同时经全局 `showToast({ kind: 'success' })` 承接，与 `WorktreeMergeSheet` 同口径。
+> - **② 定时器防误关** —— 手动关闭 / 切会话 / 卸载时清理；触发时校验目标 `sessionId`；finalize 失败仍留面板显示常驻失败卡。
+> - **③ 验证** —— 定向 `npx vitest run src/renderer/src/components/WorktreeMergePanel.test.tsx` **15/15 全绿**；`npm run typecheck` 四段 **exit 0**；按契约 417 **未跑全量**；桌面端**待用户实测**（隔离会话 → 合流行条 → 「合并回 main」→ 约 0.6s 自动关闭 + success Toast）。
+> - **行为口诀**：**「合流一成功，看一眼就自己走；旧定时器认会话，不关后来重开的面板」**（契约 603）。
+>
+> 最后更新：2026-11-18（**桌面端 Worktree 合流成功自动收场** —— 600ms 定格 · 自动关闭 · success Toast 承接 · 定时器防误关 · 双端一致性收口 · 定向 15 例全绿，待用户实测）
+
 > 🆕 **2026-11-18 追加（赛马「执行 ⇄ 审计」闭环角色展示态收口 —— 闭环内去 🏁 化 · 待审阅 / 修复中 / 待复审 / 复审中四档细分 · 二审前置 `preparingRoles` 窗口 · 回看执行阶段双阶段判据，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md)）**：首轮审计 FAIL 后进入修复回环 / 二次审计，审计员仍挂「已冲线 🏁 · 14m 34s」，角色计时冻在首轮（统计卡已 15m 28s）、星轨与停止 / 补充指令入口消失、在飞过程流被折叠。判据：**功能设计遗漏收口** —— 只把「产物落盘」当冲线，未把「执行 ⇄ 审计」建模成可返场闭环（`g.audit` 只是最近一次结论），也未规划「阶段已切入、prompt 未发出」的准备窗口。落地：
 > - **① 闭环展示态单一真源**：`raceRoleState.ts` 新增 `RaceRoleDisplayStatus` 与 `resolveRaceRoleDisplayStatus`；`auditing` / `repairing` 期间 `raceRoleFinished(auditor)` 恒 `false`（不被历史 FAIL 短路）；`raceRoleActive('repairing')` 只认 `builder`（审计员落 `waiting` → 「待复审」）；闭环内 builder 显「待审阅」，**仅 `done` 收束为「已冲线 🏁」**。
 > - **② 二审前置准备窗口**：`RaceGroup.preparingRoles` + `race.preparing` 事件（落盘剔除）；`runAuditing` 用 `setRolePreparing` 包裹 `changesDigest` 与 `ensureRole`；`resume` 在该窗口让位、`updateAuditor` 递增代际作废旧链；`raceProjection` 投影 `RemoteRaceRoleView.preparing`，`raceStore` 消费并切阶段 / 收官清理。

@@ -8,6 +8,8 @@
  * 状态机按 precheck 数据驱动（逐仓条目行 + 汇总按钮区）：
  *   loading → 冲突解决中（mergeInProgress）→ 脏阻断（dirty）→ 无新增提交（nothingToMerge）
  *   → 硬阻断（baseMissing/branchSwitched/checkoutMissing）→ 可合流（mergeable）。
+ * 合流成功（finalize ok）→ 成功态定格 600ms 后自动关闭，结果文案移交全局 Toast
+ * （与移动端 WorktreeMergeSheet 同口径，不需要用户二次点击「完成」）。
  * dirty 态带提交标题输入框 → 编辑类弹窗：主面板禁 click-outside（Esc/关闭钮仍可关）；
  * 嵌套的中止确认框是纯按钮选择，保留 click-outside 关闭。
  */
@@ -27,6 +29,7 @@ import { useChatStore } from '../store/chatStore';
 import { isLastWorktreeRef } from '../workspaceContext';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
+import { showToast } from '../store/toastStore';
 import { BrandHero, BrandSpinner } from './brand';
 import DialogFrame, { COLUMN_DIALOG_WIDTH } from './DialogFrame';
 import { Tip } from './Tip';
@@ -166,6 +169,8 @@ export default function WorktreeMergePanel(): JSX.Element | null {
   const confirmAbortRef = useRef(false);
   confirmAbortRef.current = confirmAbort;
   const prevStatus = useRef(meta?.status);
+  /** 合流成功的自动离场定时器（600ms 定格，与移动端 WorktreeMergeSheet 同口径）。 */
+  const autoCloseTimer = useRef<number | null>(null);
 
   const refresh = useCallback(async (sid: string) => {
     setChecking(true);
@@ -190,8 +195,20 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     if (sessionId) void refresh(sessionId);
   }, [sessionId, refresh]);
 
+  /** 取消尚未触发的成功自动离场：关面板/换会话/重开时旧的定时器不得关掉新目标。 */
+  const clearAutoClose = useCallback((): void => {
+    if (autoCloseTimer.current !== null) {
+      window.clearTimeout(autoCloseTimer.current);
+      autoCloseTimer.current = null;
+    }
+  }, []);
+
+  // 卸载时清理定时器（组件常挂载，测试或热重载下会真正卸载）。
+  useEffect(() => () => clearAutoClose(), [clearAutoClose]);
+
   // 打开/换目标会话：重置全部面板态并拉首次 precheck。
   useEffect(() => {
+    clearAutoClose();
     if (!sessionId) return;
     setData(null);
     setResult(null);
@@ -201,7 +218,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     setConfirmAbort(false);
     setCleanup(true);
     void refresh(sessionId);
-  }, [sessionId, refresh]);
+  }, [sessionId, refresh, clearAutoClose]);
 
   // 会话回合收尾（running/awaiting/starting → 其它）自动重拉 precheck：
   // AI 解决冲突/提交完成后面板无需手动刷新即呈现最新 git 状态。
@@ -283,6 +300,17 @@ export default function WorktreeMergePanel(): JSX.Element | null {
       if (r.ok) {
         clearActionError();
         setResult(r);
+        // 合流完成即动作闭环：成功态定格 600ms 让用户看到逐仓结果，随后自动离场，
+        // 由全局 Toast 承接结果文案（与移动端 WorktreeMergeSheet 同口径），不再
+        // 强迫用户二次点击「完成」。定格期内面板被关闭/切走则不弹 Toast。
+        clearAutoClose();
+        const message = r.returned ? t('worktreeMergeSuccessReturned') : t('worktreeMergeSuccessKept');
+        autoCloseTimer.current = window.setTimeout(() => {
+          autoCloseTimer.current = null;
+          if (useChatStore.getState().worktreeMergeSessionId !== sessionId) return;
+          showToast({ message, kind: 'success' });
+          useChatStore.getState().closeWorktreeMerge();
+        }, 600);
       } else {
         const errs: Record<string, string> = {};
         for (const e of r.entries) if (e.status === 'error' && e.error) errs[entryKey(e)] = e.error;
@@ -433,6 +461,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
 
   const close = (): void => {
     if (confirmAbortRef.current) return; // 嵌套确认框的 Esc/backdrop 已由它自己消费
+    clearAutoClose();
     useChatStore.getState().closeWorktreeMerge();
   };
 
