@@ -129,12 +129,12 @@ export const DESKTOP_RAIL_ALIGNMENT: RailAlignmentSpec[] = [
     note: '等待发送队列（自 Composer 抽出独立成文件）：清单行走 railRowClass 复用同一行壳 class',
   },
   {
-    file: 'Composer.tsx',
+    file: 'composer/GoalBar.tsx',
     headerRows: 1,
     interactive: false,
     subRows: false,
     dismissible: false,
     trail: 'none',
-    note: 'Goal 行条：动作用 actions、计时器在 metrics 恒落 R-56、尾标留空占位（无折叠语义）',
+    note: 'Goal 行条（自 Composer 抽出独立成文件）：动作用 actions、计时器在 metrics 恒落 R-56、尾标留空占位（无折叠语义）',
   },
 ];

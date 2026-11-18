@@ -286,7 +286,7 @@ const DESKTOP_RAIL_FILES = [
   'src/renderer/src/components/ShadowGitRail.tsx',
   'src/renderer/src/components/BackgroundRail.tsx',
   'src/renderer/src/components/QueuePanel.tsx',
-  'src/renderer/src/components/Composer.tsx',
+  'src/renderer/src/components/composer/GoalBar.tsx',
   'src/renderer/src/components/race/RaceStatusPill.tsx',
   'src/renderer/src/components/TowerRail.tsx',
   'src/renderer/src/components/ContextOverflowRail.tsx',
@@ -316,12 +316,11 @@ const SHELL_LITERALS = [
  * 行条文件禁止直接引的图标符号：折叠箭头只能由行壳渲染
  * （`RailChevron` 出壳即「死箭头」风险），`ChevronRight/Down` 一律禁止。
  *
- * 豁免两处，都是「非行条主行」的真实需要（显式决策，不是静默放行）：
+ * 豁免一处，是「非行条主行」的真实需要（显式决策，不是静默放行）：
  *   · `WorkflowRail.tsx` —— 大窗顶栏的「‹ 1/7 ▾ ›」分页导航；
- *   · `Composer.tsx` —— 巨型文件，含模型选择器 / 底栏菜单等下拉箭头（不在行条区）。
  * 新增豁免必须改本表。
  */
-const CHEVRON_ICON_ALLOW = new Set(['WorkflowRail.tsx', 'Composer.tsx']) as ReadonlySet<string>;
+const CHEVRON_ICON_ALLOW = new Set(['WorkflowRail.tsx']) as ReadonlySet<string>;
 
 /**
  * 判据 A：每个桌面行条都必须经行壳原语渲染主行。

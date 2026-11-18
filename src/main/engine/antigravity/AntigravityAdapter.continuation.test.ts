@@ -1518,3 +1518,31 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     expect(of(h.events, 'text.delta').some((e) => e.text.includes('"q0":"continue"'))).toBe(true);
   });
 });
+
+describe('AntigravityAdapter · turnFlowHost live getters across self-resume', () => {
+  it('自起内容帧在 adoptSelfResumedTurn 后立即切到新 turnId（绝不回吐上一回合 turnId）', async () => {
+    const h = createAntigravityHarness({
+      adapter: { selfResumedQuietMs: 40 },
+      promptHandler: `
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'RESUMED' } }), 10);
+      `,
+    });
+    cleanups.push(h.cleanup);
+    await h.adapter.start();
+    await h.adapter.prompt('run in background');
+    h.events.length = 0;
+
+    await waitFor(() => of(h.events, 'turn.ended').length === 1);
+    const started = of(h.events, 'turn.started');
+    expect(started).toHaveLength(1);
+    expect(started[0]!.turnId).toBe(2);
+    expect(of(h.events, 'text.delta')).toMatchObject([{ turnId: 2, text: 'RESUMED' }]);
+    expect(of(h.events, 'turn.ended')[0]).toMatchObject({
+      turnId: 2,
+      stopReason: 'background',
+      backgroundKind: 'task',
+      backgroundPending: false,
+    });
+  });
+});

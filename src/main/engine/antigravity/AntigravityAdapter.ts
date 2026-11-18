@@ -492,6 +492,7 @@ export class AntigravityAdapter
   }
 
   private turnFlowHost(): AntigravityTurnFlowHost {
+    const adapter = this;
     return {
       core: this.core,
       kernel: this.kernel,
@@ -504,12 +505,24 @@ export class AntigravityAdapter
       transcriptWatcher: this.transcriptWatcher,
       quota: this.quota,
       seenToolCallIds: this.seenToolCallIds,
-      disposed: this.disposed,
-      sessionId: this.sessionId,
-      turnId: this.turnId,
-      turnActive: this.turnActive,
-      selfResumed: this.selfResumed,
-      hasTurnResponse: this.turnResponse !== undefined,
+      get disposed(): boolean {
+        return adapter.disposed;
+      },
+      get sessionId(): string {
+        return adapter.sessionId;
+      },
+      get turnId(): number {
+        return adapter.turnId;
+      },
+      get turnActive(): boolean {
+        return adapter.turnActive;
+      },
+      get selfResumed(): boolean {
+        return adapter.selfResumed;
+      },
+      get hasTurnResponse(): boolean {
+        return adapter.turnResponse !== undefined;
+      },
       getModel: () => this.model,
       setModelValue: (model) => {
         this.model = model;
