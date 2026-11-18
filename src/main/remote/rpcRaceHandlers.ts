@@ -28,7 +28,7 @@ function projectRace(
   readAliases?: () => ReturnType<typeof readClaudeAliasModelMap>,
 ): RemoteRaceGroup {
   const race = host.deps.race;
-  const head = race?.viewHead?.(group.id) ?? undefined;
+  const head = race?.remoteViewHead?.(group.id) ?? race?.viewHead?.(group.id) ?? undefined;
   return toRemoteRaceGroup(
     group,
     host.deps.sessions,

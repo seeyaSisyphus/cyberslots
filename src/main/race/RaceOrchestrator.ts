@@ -466,14 +466,18 @@ export class RaceOrchestrator {
       const stillProblems = finalPlanProblems(retried);
       if (stillProblems.length) {
         log.warn('race', 'judge produced non-auditable final plan', { raceId: g.id, problems: stillProblems });
-        this.host.emit(g.id, {
-          type: 'race.error',
-          role: 'judge',
-          message: L(
-            `裁判产出的最终方案不可审计：${stillProblems.join('；')}。已停在裁判环节，请重跑裁判或提供方案原文。`,
-            `Judge final plan is not auditable: ${stillProblems.join('; ')}. Stopped at judging; rerun the judge or provide the plan text.`,
-          ),
-        });
+        this.commitTransition(
+          g,
+          {
+            type: 'error.set',
+            role: 'judge',
+            message: L(
+              `裁判产出的最终方案不可审计：${stillProblems.join('；')}。已停在裁判环节，请重跑裁判或提供方案原文。`,
+              `Judge final plan is not auditable: ${stillProblems.join('; ')}. Stopped at judging; rerun the judge or provide the plan text.`,
+            ),
+          },
+          { generation: myGen },
+        );
         return;
       }
       plan = retried;
@@ -526,14 +530,18 @@ export class RaceOrchestrator {
     const problems = finalPlanProblems(plan);
     if (problems.length) {
       log.warn('race', 'judge revision not auditable, keeping previous plan', { raceId: g.id, problems });
-      this.host.emit(g.id, {
-        type: 'race.error',
-        role: 'judge',
-        message: L(
-          `裁判修订后的最终方案不可审计：${problems.join('；')}。已保留上一版，请重跑裁判或再次批注。`,
-          `Revised final plan is not auditable: ${problems.join('; ')}. Previous version kept; rerun the judge or annotate again.`,
-        ),
-      });
+      this.commitTransition(
+        g,
+        {
+          type: 'error.set',
+          role: 'judge',
+          message: L(
+            `裁判修订后的最终方案不可审计：${problems.join('；')}。已保留上一版，请重跑裁判或再次批注。`,
+            `Revised final plan is not auditable: ${problems.join('; ')}. Previous version kept; rerun the judge or annotate again.`,
+          ),
+        },
+        { generation: myGen },
+      );
       return;
     }
     this.commitTransition(g, { type: 'finalPlan.set', plan }, { generation: myGen });
@@ -559,8 +567,8 @@ export class RaceOrchestrator {
     // 入口再拦一次：防旧数据/被篡改的 race 携带占位方案直接进实施。
     const problems = finalPlanProblems(g.finalPlan);
     if (problems.length) {
-      this.host.emit(g.id, {
-        type: 'race.error',
+      this.commitTransition(g, {
+        type: 'error.set',
         role: 'judge',
         message: L(
           `最终方案不可审计，无法进入实施：${problems.join('；')}。请重跑裁判或先补充方案内容。`,
@@ -1784,13 +1792,15 @@ export class RaceOrchestrator {
         }
         return;
       }
-      // 执行者拒绝全部审计意见 → 按"待人工介入"记录，而不是普通阶段失败。
+      // 执行者拒绝全部审计意见 → 按"待人工介入"落盘（契约 250 第 5 条：双端均需看到错误横幅与恢复入口）。
       if (kind === 'builder-rejected-all') {
         log.warn('race', 'repair stopped for manual review', { raceId }, err);
-        this.host.emit(raceId, {
-          type: 'race.error',
-          message,
-        });
+        const g = this.groups.get(raceId);
+        if (g) {
+          this.commitTransition(g, { type: 'halt.markInterrupted', message });
+        } else {
+          this.host.emit(raceId, { type: 'race.error', message });
+        }
         return;
       }
       if (kind === 'audit-stalled') {

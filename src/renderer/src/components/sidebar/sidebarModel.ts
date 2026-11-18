@@ -485,7 +485,7 @@ export function hostRaceState(list: RaceViewModel[] | undefined): HostRaceState 
   for (const g of list) {
     if (isRaceViewModelActive(g)) busy = true;
     if (g.interrupted && g.stage !== 'done') awaiting = true;
-    else if (g.awaitingDecision || (g.stage === 'judging' && g.hasFinalPlan)) awaiting = true;
+    else if (g.awaitingDecision || g.awaitingFinalize) awaiting = true;
     else if (isRaceViewModelActive(g)) running = true;
     if (!latest || g.updatedAt > latest.updatedAt) latest = g;
   }

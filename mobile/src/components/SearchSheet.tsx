@@ -86,7 +86,8 @@ export function SearchSheet({
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
   const sessions = archivedOnly ? archivedSessions : visibleSessions;
   const connState = useRemoteStore((s) => s.connState);
-  const races = useRemoteStore((s) => s.races);
+  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
+  const races = useMemo(() => Object.values(raceViewModels ?? {}), [raceViewModels]);
   const digests = useRemoteStore((s) => s.digests);
   const xagentLiveSignals = useMobileXAgentStore((s) => s.parentSignals);
 

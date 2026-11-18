@@ -54,16 +54,26 @@
         "src/shared/race*",
         "src/main/race/**",
         "src/main/remote/*race*",
+        "src/main/remote/*Race*",
         "src/main/remote/raceProjection*",
         "src/renderer/src/store/raceStore*",
         "src/renderer/src/components/race/**",
-        "mobile/src/**Race*"
+        "src/renderer/src/components/mission/MissionControl*",
+        "src/renderer/src/components/sidebar/sidebarModel*",
+        "mobile/src/**Race*",
+        "mobile/src/**race*",
+        "mobile/src/pages/HomePage*"
       ],
       "vitest": [
         "test/scenario/race.journey.test.ts",
         "src/shared/race.test.ts",
         "src/shared/raceMachine.test.ts",
+        "src/shared/raceViewModel.test.ts",
+        "src/shared/raceSnapshotSync.test.ts",
         "src/main/race/raceReducer.property.test.ts",
+        "src/main/race/raceViewModel.test.ts",
+        "src/main/race/RoleTurnRunner.test.ts",
+        "src/main/race/RaceManager.bgDrain.test.ts",
         "src/shared/raceMemberStatus.test.ts",
         "src/shared/raceRoleState.test.ts",
         "src/shared/raceNotice.test.ts",
@@ -74,8 +84,12 @@
         "src/main/race/RaceOrchestrator.outcome.test.ts",
         "src/main/race/RaceManager.commandGate.test.ts",
         "src/main/remote/raceProjection.test.ts",
+        "src/renderer/src/store/raceStore.errorSync.test.ts",
+        "mobile/src/store/remoteStore.raceSync.test.ts",
         "src/renderer/src/components/race/RaceStatusPill.render.test.tsx",
-        "mobile/src/components/RaceStatusPill.render.test.tsx"
+        "mobile/src/components/RaceStatusPill.render.test.tsx",
+        "src/renderer/src/components/race/RaceView.auditCard.test.tsx",
+        "mobile/src/components/RaceAuditCard.test.tsx"
       ],
       "scripts": []
     },

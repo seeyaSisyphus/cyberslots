@@ -11,9 +11,9 @@ import type { MobileMsgKey } from '../i18n/types';
 import { useMonotonicElapsed } from '../hooks/useMonotonicElapsed';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
-import type { RemoteRaceGroup } from '../rpc/protocol';
 import { fmtDurationPadded, fmtTokens } from '@shared/format';
 import { formatRaceStatsCost, resolveRaceStats, stageAccumulatedMs, type RaceWorkStage } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
 
 const STAGE_KEY: Record<RaceWorkStage, MobileMsgKey> = {
   planning: 'raceStagePlanning',
@@ -24,18 +24,16 @@ const STAGE_KEY: Record<RaceWorkStage, MobileMsgKey> = {
   repairing: 'raceStageRepairing',
 };
 
-export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.Element | null {
+export default function RaceStatsCard({ race }: { race: RaceViewModel<string> }): JSX.Element | null {
   const t = useT();
   const settings = useRemoteStore((s) => s.settings);
   const currency = (settings?.displayCurrency ?? 'usd') as 'usd' | 'cny';
   const cnyRate = settings?.cnyRate ?? 7.2;
-  // 走针只在「本阶段有 AI 在跑」时启动（stageAt 为空 = 等人工/无在飞回合）。
-  const ticking = race.stage !== 'done' && !race.interrupted && race.stageAt != null;
-  // 优先消费主进程采样的 stageElapsedMs + stageClockId 走契约 347 单调锚点外推，
-  // 老桌面/单测夹具缺省 stageElapsedMs 时退回 stageAccumulatedMs + (now - stageAt)。
+  // 走针只在「本阶段有 AI 在跑」时启动（权威时钟由主进程预计算 stageClock）。
+  const ticking = race.stageClock.running;
   const currentStageElapsedMs = useMonotonicElapsed({
-    elapsedMs: race.stageElapsedMs,
-    clockId: race.stageClockId,
+    elapsedMs: race.stageClock.elapsedMs,
+    clockId: race.stageClock.clockId,
     ticking,
     fallbackBaseMs: stageAccumulatedMs(race.stats, race.stage),
     fallbackSinceMs: race.stageAt,

@@ -25,26 +25,46 @@ import RaceLaneSheet from "./RaceLaneSheet";
 import { buildRenderItems } from "./StreamItems";
 import { client, useRemoteStore } from "../store/remoteStore";
 import { useI18nStore } from "../i18n";
-import type { RemoteMessage, RemoteRaceGroup, RemoteRaceRole } from "../rpc/protocol";
+import type { RemoteMessage } from "../rpc/protocol";
+import type { RaceRole } from "@shared/race";
+import type { RaceViewModel } from "@shared/raceViewModel";
+import {
+  makeTestRaceViewModel,
+  type MakeTestRaceViewModelOptions,
+  type TestRaceGroupOverrides,
+} from "@test/raceViewModelFixture";
 import { RpcError } from "../rpc/client";
 
 const callMock = vi.spyOn(client, "call");
-const RACE: RemoteRaceGroup = {
-  id: "r1",
-  prompt: "race prompt",
-  stage: "planning",
-  repairRound: 0,
-  roles: { racerB: { engine: "kimi", modelId: "kimi-k2" } },
-  sessions: { racerB: "sess-race-b" },
-  roleViews: { racerB: { status: "running", finished: false, active: true, inputTokens: 1234, outputTokens: 567 } },
-  finalPlanVersion: 0,
-  hasFinalPlan: false,
-  awaitingDecision: false,
-  awaitingFinalize: false,
-  preJudgeReviewing: false,
-  maxRepairRounds: 3,
-  createdAt: 1,
-  updatedAt: 2,
+
+function makeLaneRace(
+  overrides: TestRaceGroupOverrides = {},
+  vmOverrides: Partial<RaceViewModel<string>> = {},
+  options: MakeTestRaceViewModelOptions = {},
+): RaceViewModel<string> {
+  return makeTestRaceViewModel(
+    {
+      id: "r1",
+      prompt: "race prompt",
+      stage: "planning",
+      roles: { racerB: { engine: "kimi", modelId: "kimi-k2" } },
+      sessions: { racerB: "sess-race-b" },
+      createdAt: 1,
+      updatedAt: 2,
+      ...overrides,
+    },
+    vmOverrides as Partial<RaceViewModel>,
+    { includeBodies: false, ...options },
+  );
+}
+
+const RACE_BASE = makeLaneRace({}, {}, { sessionStatuses: { racerB: "running" } });
+const RACE: RaceViewModel<string> = {
+  ...RACE_BASE,
+  roleViews: {
+    ...RACE_BASE.roleViews,
+    racerB: { ...RACE_BASE.roleViews.racerB!, inputTokens: 1234, outputTokens: 567 },
+  },
 };
 
 /** 已结束回合：user -> thinking -> Bash -> 正文 -> turn_end。 */
@@ -125,40 +145,56 @@ const RUNNING_MSGS: RemoteMessage[] = [
 ];
 
 /** 执行环节：执行者会话运行中 —— 人工补充指令入口开放的基准场景。 */
-const BUILDER_RACE: RemoteRaceGroup = {
-  ...RACE,
-  stage: "building",
-  roles: { builder: { engine: "claude", modelId: "claude-sonnet-4-5" } },
-  sessions: { builder: "sess-builder" },
-  roleViews: { builder: { status: "running", finished: false, active: true, inputTokens: 800, outputTokens: 120 } },
+const BUILDER_BASE = makeLaneRace(
+  {
+    stage: "building",
+    roles: { builder: { engine: "claude", modelId: "claude-sonnet-4-5" } },
+    sessions: { builder: "sess-builder" },
+  },
+  {},
+  { sessionStatuses: { builder: "running" } },
+);
+const BUILDER_RACE: RaceViewModel<string> = {
+  ...BUILDER_BASE,
+  roleViews: {
+    ...BUILDER_BASE.roleViews,
+    builder: { ...BUILDER_BASE.roleViews.builder!, inputTokens: 800, outputTokens: 120 },
+  },
 };
 
 /** 审计环节：审计员会话运行中。 */
-const AUDITOR_RACE: RemoteRaceGroup = {
-  ...RACE,
-  stage: "auditing",
-  roles: { auditor: { engine: "codex", modelId: "gpt-5" } },
-  sessions: { auditor: "sess-auditor" },
-  roleViews: { auditor: { status: "running", finished: false, active: true } },
-};
+const AUDITOR_RACE: RaceViewModel<string> = makeLaneRace(
+  {
+    stage: "auditing",
+    roles: { auditor: { engine: "codex", modelId: "gpt-5" } },
+    sessions: { auditor: "sess-auditor" },
+  },
+  {},
+  { sessionStatuses: { auditor: "running" } },
+);
 
 /** 执行者已停跑（会话已关闭）：泳道「已停止」，不应再有人工插话入口。 */
-const STOPPED_BUILDER_RACE: RemoteRaceGroup = {
-  ...BUILDER_RACE,
-  roleViews: { builder: { status: "closed", finished: false, active: true } },
-};
+const STOPPED_BUILDER_RACE: RaceViewModel<string> = makeLaneRace(
+  {
+    stage: "building",
+    roles: { builder: { engine: "claude", modelId: "claude-sonnet-4-5" } },
+    sessions: { builder: "sess-builder" },
+  },
+  {},
+  { sessionStatuses: { builder: "closed" } },
+);
 
 /** race.steer 实参（组件下发形状：文本与图片/文档至少其一）。 */
 interface SteerParams {
   raceId: string;
-  role: RemoteRaceRole;
+  role: RaceRole;
   text: string;
   images?: { mime: string; dataBase64: string }[];
   attachments?: { name?: string; mime: string; dataBase64: string }[];
 }
 
 function seedLane(
-  role: RemoteRaceRole,
+  role: RaceRole,
   items: RemoteMessage[],
   steer?: (params: SteerParams) => Promise<unknown>,
 ): void {
@@ -176,7 +212,7 @@ function seedLane(
 
 async function renderSheet(
   items: RemoteMessage[],
-  opts: { race?: RemoteRaceGroup; role?: RemoteRaceRole; steer?: (params: SteerParams) => Promise<unknown>; onTune?: (role: RemoteRaceRole) => void } = {},
+  opts: { race?: RaceViewModel<string>; role?: RaceRole; steer?: (params: SteerParams) => Promise<unknown>; onTune?: (role: RaceRole) => void } = {},
 ): Promise<{ root: Root; host: HTMLDivElement }> {
   const race = opts.race ?? RACE;
   const role = opts.role ?? "racerB";
@@ -269,9 +305,15 @@ describe("RaceLaneSheet 执行过程渲染", () => {
   });
 
   it("完整对话脉络：继承消息不进入过程流，顶部显示文本重放回执", async () => {
-    const race: RemoteRaceGroup = {
+    const race: RaceViewModel<string> = {
       ...RACE,
-      roleViews: { racerB: { finished: false, active: true, contextHandover: { channel: 'text', turns: 1, seedCount: 2, chars: 80, droppedToolOutputs: 2 } } },
+      roleViews: {
+        ...RACE.roleViews,
+        racerB: {
+          ...RACE.roleViews.racerB!,
+          contextHandover: { channel: 'text', turns: 1, seedCount: 2, chars: 80, droppedToolOutputs: 2 },
+        },
+      },
     };
     // 真实 wire 已由 race.messages 切片，不再含宿主历史；客户端不得二次切片。
     const r = await renderSheet(RUNNING_MSGS, { race });
@@ -283,9 +325,15 @@ describe("RaceLaneSheet 执行过程渲染", () => {
   });
 
   it("协议级仅排定注入时显示待注入，不提前宣称已完成", async () => {
-    const race: RemoteRaceGroup = {
+    const race: RaceViewModel<string> = {
       ...RACE,
-      roleViews: { racerB: { finished: false, active: true, contextHandover: { channel: 'native', turns: 2, seedCount: 2, chars: 0, pending: true } } },
+      roleViews: {
+        ...RACE.roleViews,
+        racerB: {
+          ...RACE.roleViews.racerB!,
+          contextHandover: { channel: 'native', turns: 2, seedCount: 2, chars: 0, pending: true },
+        },
+      },
     };
     const r = await renderSheet(RUNNING_MSGS, { race });
     root = r.root;
@@ -321,10 +369,16 @@ describe("RaceLaneSheet 执行过程渲染", () => {
   });
 
   it("抽屉头部：已冲线角色展示“已冲线 🏁”，且前面不渲染黄点图标", async () => {
-    const finishedRace: RemoteRaceGroup = {
-      ...RACE,
+    const finishedRaceBase = makeLaneRace(
+      { artifacts: { planB: "plan B" } },
+      {},
+      { sessionStatuses: { racerB: "idle" } },
+    );
+    const finishedRace: RaceViewModel<string> = {
+      ...finishedRaceBase,
       roleViews: {
-        racerB: { status: "idle", finished: true, active: false, inputTokens: 1234, outputTokens: 567 },
+        ...finishedRaceBase.roleViews,
+        racerB: { ...finishedRaceBase.roleViews.racerB!, inputTokens: 1234, outputTokens: 567 },
       },
     };
     seedLane("racerB", CLOSED_MSGS);
@@ -352,19 +406,16 @@ describe("RaceLaneSheet 执行过程渲染", () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(100_000);
-      const runningTimedRace: RemoteRaceGroup = {
-        ...RACE,
-        roleViews: {
-          racerB: {
-            status: "running",
-            finished: false,
-            active: true,
-            turnElapsedMs: 65_000,
-            turnClockId: "sb:1",
-            stageRoleDurationMs: 65_000,
-          },
+      const runningTimedRace = makeLaneRace(
+        {
+          roleAt: { racerB: 100_000 - 65_000 },
         },
-      };
+        {},
+        {
+          now: 100_000,
+          sessionStatuses: { racerB: "running" },
+        },
+      );
       seedLane("racerB", RUNNING_MSGS);
       const host = document.createElement("div");
       document.body.appendChild(host);
@@ -383,12 +434,21 @@ describe("RaceLaneSheet 执行过程渲染", () => {
       expect(host.querySelector('[data-testid="race-role-elapsed"]')?.textContent).toBe("· 1m 07s");
 
       // 同角色停表时若收到较小的滞后样本，按高水位冻结在 1m 07s 不倒退
-      const stoppedSameRace: RemoteRaceGroup = {
-        ...RACE,
-        roleViews: {
-          racerB: { status: "idle", finished: true, active: false, stageRoleDurationMs: 64_000 },
+      const stoppedSameRace = makeLaneRace(
+        {
+          artifacts: { planB: "done" },
+          stats: {
+            planning: {
+              durationMs: 64_000,
+              inputTokens: 0,
+              outputTokens: 0,
+              roleDurations: { racerB: 64_000 },
+            },
+          },
         },
-      };
+        {},
+        { sessionStatuses: { racerB: "idle" } },
+      );
       await act(async () => {
         r.render(<RaceLaneSheet raceId="r1" race={stoppedSameRace} role="racerB" onClose={() => undefined} />);
       });
@@ -398,13 +458,22 @@ describe("RaceLaneSheet 执行过程渲染", () => {
       expect(host.querySelector('[data-testid="race-role-elapsed"]')?.textContent).toBe("· 1m 07s");
 
       // 新场次已冲线保留本阶段用时；无计时字段则不渲染占位
-      const finishedTimedRace: RemoteRaceGroup = {
-        ...RACE,
-        id: "r2",
-        roleViews: {
-          racerB: { status: "idle", finished: true, active: false, stageRoleDurationMs: 45_000 },
+      const finishedTimedRace = makeLaneRace(
+        {
+          id: "r2",
+          artifacts: { planB: "done" },
+          stats: {
+            planning: {
+              durationMs: 45_000,
+              inputTokens: 0,
+              outputTokens: 0,
+              roleDurations: { racerB: 45_000 },
+            },
+          },
         },
-      };
+        {},
+        { sessionStatuses: { racerB: "idle" } },
+      );
       await act(async () => {
         r.render(<RaceLaneSheet raceId="r2" race={finishedTimedRace} role="racerB" onClose={() => undefined} />);
       });
@@ -772,8 +841,19 @@ describe('RaceLaneSheet 单角色操作', () => {
   });
 
   it('打断态：抽屉内不出现 ⚙（页面级横幅独占入口，契约 352），且会话真在飞（running）时仍显示「停止此角色」与展开流、禁重试禁 steer', async () => {
+    const interruptedRunning = makeLaneRace(
+      {
+        stage: 'building',
+        roles: { builder: { engine: 'claude', modelId: 'claude-sonnet-4-5' } },
+        sessions: { builder: 'sess-builder' },
+        interrupted: true,
+        error: '自动发送已拦截（会话正忙（running））',
+      },
+      {},
+      { sessionStatuses: { builder: 'running' } },
+    );
     const r = await renderSheet(RUNNING_MSGS, {
-      race: { ...BUILDER_RACE, interrupted: true, error: '自动发送已拦截（会话正忙（running））' },
+      race: interruptedRunning,
       role: 'builder',
       onTune: vi.fn(),
     });
@@ -828,7 +908,7 @@ describe('RaceLaneSheet 单角色操作', () => {
     });
 
     useRemoteStore.setState({
-      races: [BUILDER_RACE],
+      raceViewModels: { [BUILDER_RACE.id]: BUILDER_RACE },
       raceMessages: {},
       raceMessageWindows: {},
       loadRaceMessages,
@@ -897,7 +977,7 @@ describe('RaceLaneSheet 单角色操作', () => {
       () => new Promise<boolean>((resolve) => { resolveFetch = resolve; }),
     );
     useRemoteStore.setState({
-      races: [stoppedRace],
+      raceViewModels: { [stoppedRace.id]: stoppedRace },
       raceMessages: { 'r1:builder': win.items },
       raceMessageWindows: { 'r1:builder': win },
       loadRaceMessages,
@@ -949,7 +1029,7 @@ describe('RaceLaneSheet 单角色操作', () => {
     const loadRaceMessages = vi.fn().mockResolvedValue(true);
     const loadOlderRaceMessages = vi.fn().mockResolvedValue('failed');
     useRemoteStore.setState({
-      races: [BUILDER_RACE],
+      raceViewModels: { [BUILDER_RACE.id]: BUILDER_RACE },
       raceMessages: { 'r1:builder': gapped.items },
       raceMessageWindows: { 'r1:builder': gapped },
       loadRaceMessages,

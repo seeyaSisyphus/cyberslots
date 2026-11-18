@@ -114,9 +114,10 @@ export function SessionCard({
   const xagentActive = useMobileXAgentStore((s) => !!s.parentSignals[session.id]?.active);
   // 赛马寄生会话：宿主自身无回合（idle），但赛马在进行 → 与桌面侧栏 RowIndicator
   // 同口径，用轨道环/黄问号表达赛马状态（raceHint 仅在同名自身无状态时生效）。
-  const races = useRemoteStore((s) => s.races);
+  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
+  const races = useMemo(() => Object.values(raceViewModels ?? {}), [raceViewModels]);
   const sessionRace = useMemo(
-    () => (races ?? []).find((r) => r.parentSessionId === session.id || Object.values(r.sessions).includes(session.id)),
+    () => races.find((r) => r.parentSessionId === session.id || Object.values(r.sessions).includes(session.id)),
     [races, session.id],
   );
   const hasRace = sessionRace != null;

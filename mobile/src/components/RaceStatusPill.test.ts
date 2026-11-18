@@ -9,11 +9,16 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { raceNoticeSignature } from '@shared/raceNotice';
-import type { RemoteRaceGroup, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
+import type { RaceRole, RaceStage } from '@shared/race';
+import { raceMemberStatus } from '@shared/raceMemberStatus';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import {
+  makeTestRaceViewModel,
+  type MakeTestRaceViewModelOptions,
+  type TestRaceGroupOverrides,
+} from '@test/raceViewModelFixture';
 import {
   activeMobileRace,
-  mobileMemberStatus,
   mobileRaceHintForSession,
   mobileRaceRolesForStage,
   mobileRaceTitleKey,
@@ -22,42 +27,47 @@ import {
   resolveVisibleMobileRace,
 } from './RaceStatusPill';
 
-function makeRace(overrides: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
-  return {
-    id: 'r1',
-    prompt: 'build a thing',
-    stage: 'planning',
-    repairRound: 0,
-    roles: {
-      racerA: { engine: 'codex' },
-      racerB: { engine: 'kimi' },
-      judge: { engine: 'codex' },
-      builder: { engine: 'codex' },
-      auditor: { engine: 'omp' },
+function makeRace(
+  overrides: TestRaceGroupOverrides = {},
+  vmOverrides: Partial<RaceViewModel<string>> = {},
+  options: MakeTestRaceViewModelOptions = {},
+): RaceViewModel<string> {
+  return makeTestRaceViewModel(
+    {
+      id: 'r1',
+      prompt: 'build a thing',
+      stage: 'planning',
+      repairRound: 0,
+      roles: {
+        racerA: { engine: 'codex' },
+        racerB: { engine: 'kimi' },
+        judge: { engine: 'codex' },
+        builder: { engine: 'codex' },
+        auditor: { engine: 'omp' },
+      },
+      sessions: { racerA: 'sA', racerB: 'sB' },
+      artifacts: { planA: '1' },
+      finalPlanVersion: 0,
+      maxRepairRounds: 3,
+      createdAt: 1,
+      updatedAt: 2,
+      ...overrides,
     },
-    sessions: { racerA: 'sA', racerB: 'sB' },
-    roleViews: {
-      racerA: { active: true, finished: false, status: 'running', activity: '⚙ glob' },
-      racerB: { active: true, finished: false, status: 'idle', activity: '方案起草中' },
+    vmOverrides as Partial<RaceViewModel>,
+    {
+      includeBodies: false,
+      sessionStatuses: { racerA: 'running', racerB: 'idle' },
+      activities: { racerA: '⚙ glob', racerB: '方案起草中' },
+      ...options,
     },
-    artifacts: { planA: true },
-    finalPlanVersion: 0,
-    hasFinalPlan: false,
-    awaitingDecision: false,
-    awaitingFinalize: false,
-    preJudgeReviewing: false,
-    maxRepairRounds: 3,
-    createdAt: 1,
-    updatedAt: 2,
-    ...overrides,
-  };
+  );
 }
 
 describe('MobileRaceStatusPill · activeMobileRace', () => {
   it('宿主/角色会话归属 + updatedAt 排序 + 跳过 done/config', () => {
     const a = makeRace({ id: 'a', parentSessionId: 'host', updatedAt: 3 });
     const b = makeRace({ id: 'b', sessions: { racerA: 'role-session' }, updatedAt: 9 });
-    const done = makeRace({ id: 'done', parentSessionId: 'host', stage: 'done', updatedAt: 99 });
+    const done = makeRace({ id: 'done', parentSessionId: 'host', stage: 'done', delivered: true, updatedAt: 99 });
     expect(activeMobileRace([a, b, done], 'host')?.id).toBe('a');
     expect(activeMobileRace([a, b], 'role-session')?.id).toBe('b');
     const newest = makeRace({ id: 'newest', parentSessionId: 'host', stage: 'building', updatedAt: 10 });
@@ -77,7 +87,7 @@ describe('MobileRaceStatusPill · activeMobileRace', () => {
 
 describe('MobileRaceStatusPill · tone / title', () => {
   it('角色 status=error 优先级最高', () => {
-    const race = makeRace({ roleViews: { racerA: { active: true, finished: false, status: 'error' } } });
+    const race = makeRace({}, {}, { sessionStatuses: { racerA: 'error' } });
     expect(mobileRaceTone(race)).toBe('error');
     expect(mobileRaceTitleKey(race)).toBe('racePillError');
   });
@@ -85,12 +95,12 @@ describe('MobileRaceStatusPill · tone / title', () => {
   it('interrupted / awaitingDecision / awaitingFinalize → attention', () => {
     expect(mobileRaceTone(makeRace({ interrupted: true }))).toBe('attention');
     expect(mobileRaceTitleKey(makeRace({ interrupted: true }))).toBe('racePillInterrupted');
-    expect(mobileRaceTone(makeRace({ stage: 'judging', awaitingDecision: true }))).toBe('attention');
-    expect(mobileRaceTitleKey(makeRace({ stage: 'judging', awaitingDecision: true }))).toBe('racePillDecision');
-    expect(mobileRaceTone(makeRace({ stage: 'judging', hasFinalPlan: true, awaitingFinalize: true }))).toBe(
+    expect(mobileRaceTone(makeRace({ stage: 'judging' }))).toBe('attention');
+    expect(mobileRaceTitleKey(makeRace({ stage: 'judging' }))).toBe('racePillDecision');
+    expect(mobileRaceTone(makeRace({ stage: 'judging', adopt: { strategy: 'adoptA' }, finalPlan: 'plan' }))).toBe(
       'attention',
     );
-    expect(mobileRaceTitleKey(makeRace({ stage: 'judging', hasFinalPlan: true, awaitingFinalize: true }))).toBe(
+    expect(mobileRaceTitleKey(makeRace({ stage: 'judging', adopt: { strategy: 'adoptA' }, finalPlan: 'plan' }))).toBe(
       'racePillFinalize',
     );
   });
@@ -116,7 +126,7 @@ describe('MobileRaceStatusPill · tone / title', () => {
     const race = makeRace({
       stage: 'done',
       delivered: false,
-      audit: { passed: false, issues: ['x'], hasBody: false },
+      audit: { passed: false, issues: ['x'] },
       repairRound: 3,
       maxRepairRounds: 3,
     });
@@ -141,50 +151,47 @@ describe('MobileRaceStatusPill · roles & member status', () => {
       'judge',
       'builder',
       'auditor',
-    ] as RemoteRaceRole[]);
+    ] as RaceRole[]);
   });
 
   it('成员状态：finished > waiting > running > stopped', () => {
-    expect(mobileMemberStatus({ active: true, finished: true, status: 'idle' }, true)).toBe('finished');
-    expect(mobileMemberStatus({ active: false, finished: false }, true)).toBe('waiting');
-    expect(mobileMemberStatus(undefined, false)).toBe('waiting');
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'running' }, true)).toBe('running');
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'idle' }, true)).toBe('stopped');
+    expect(raceMemberStatus({ active: true, finished: true, hasSession: true, status: 'idle' })).toBe('finished');
+    expect(raceMemberStatus({ active: false, finished: false, hasSession: true })).toBe('waiting');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: false })).toBe('waiting');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, status: 'running' })).toBe('running');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, status: 'idle' })).toBe('stopped');
   });
 
   it('初审降级（failed）→ stopped，优先于 !active / 无会话', () => {
     // failed 必须先于 !active 判：降级后 view.active=false，若先判 inactive 会
     // 显示成「等待中」，与桌面泳道/手机泳道的「已停止」相反。
-    expect(mobileMemberStatus({ active: true, finished: false, failed: true, status: 'running' }, true)).toBe('stopped');
-    expect(mobileMemberStatus({ active: false, finished: false, failed: true }, false)).toBe('stopped');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, failed: true, status: 'running' })).toBe('stopped');
+    expect(raceMemberStatus({ active: false, finished: false, hasSession: false, failed: true })).toBe('stopped');
   });
 
   it('整场被打断（interrupted）：重启已关闭/空闲/未水合收敛为 stopped，本进程仍在飞的三态保持 running，已冲线/等待不被翻案', () => {
-    // SessionManager 启动期会把历史会话统一重置为 closed（不会残留 running）；
-    // 故 interrupted + closed/idle/undefined 必须收敛为 stopped，而本进程仍在跑的
-    // running/starting/awaiting 则如实保留 running 以便用户点单角色停止。
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'closed' }, true, true)).toBe('stopped');
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'idle' }, true, true)).toBe('stopped');
-    expect(mobileMemberStatus({ active: true, finished: false, status: undefined }, true, true)).toBe('stopped');
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'running' }, true, true)).toBe('running');
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'starting' }, true, true)).toBe('running');
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'awaiting' }, true, true)).toBe('running');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, status: 'closed', interrupted: true })).toBe('stopped');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, status: 'idle', interrupted: true })).toBe('stopped');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, status: undefined, interrupted: true })).toBe('stopped');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, status: 'running', interrupted: true })).toBe('running');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, status: 'starting', interrupted: true })).toBe('running');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, status: 'awaiting', interrupted: true })).toBe('running');
     // 判定顺序不变：finished / waiting 先于忙碌判定。
-    expect(mobileMemberStatus({ active: true, finished: true, status: 'running' }, true, true)).toBe('finished');
-    expect(mobileMemberStatus({ active: false, finished: false, status: 'running' }, true, true)).toBe('waiting');
+    expect(raceMemberStatus({ active: true, finished: true, hasSession: true, status: 'running', interrupted: true })).toBe('finished');
+    expect(raceMemberStatus({ active: false, finished: false, hasSession: true, status: 'running', interrupted: true })).toBe('waiting');
     // 未打断时 running 照旧（第三参缺省 = 不改变旧行为）。
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'running' }, true)).toBe('running');
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'running' }, true, false)).toBe('running');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, status: 'running' })).toBe('running');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, status: 'running', interrupted: false })).toBe('running');
   });
 
   it('★ 后台挂起等 drain（idle + backgroundPending=true）→ 保持 running，不误报「已停止」', () => {
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'idle', backgroundPending: true }, true)).toBe('running');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, status: 'idle', backgroundPending: true })).toBe('running');
     // error / closed / interrupted / finished / !active 优先级高于后台挂起。
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'error', backgroundPending: true }, true)).toBe('stopped');
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'closed', backgroundPending: true }, true)).toBe('stopped');
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'idle', backgroundPending: true }, true, true)).toBe('stopped');
-    expect(mobileMemberStatus({ active: true, finished: true, status: 'idle', backgroundPending: true }, true)).toBe('finished');
-    expect(mobileMemberStatus({ active: false, finished: false, status: 'idle', backgroundPending: true }, true)).toBe('waiting');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, status: 'error', backgroundPending: true })).toBe('stopped');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, status: 'closed', backgroundPending: true })).toBe('stopped');
+    expect(raceMemberStatus({ active: true, finished: false, hasSession: true, status: 'idle', backgroundPending: true, interrupted: true })).toBe('stopped');
+    expect(raceMemberStatus({ active: true, finished: true, hasSession: true, status: 'idle', backgroundPending: true })).toBe('finished');
+    expect(raceMemberStatus({ active: false, finished: false, hasSession: true, status: 'idle', backgroundPending: true })).toBe('waiting');
   });
 });
 
@@ -193,16 +200,16 @@ describe('MobileRaceStatusPill · mobileRaceHintForSession（首页卡片状态�
     const race = makeRace({ parentSessionId: 'host' });
     expect(mobileRaceHintForSession([race], 'host')).toBe('running');
     expect(
-      mobileRaceHintForSession([race, makeRace({ id: 'r2', parentSessionId: 'host', stage: 'judging', awaitingDecision: true })], 'host'),
+      mobileRaceHintForSession([race, makeRace({ id: 'r2', parentSessionId: 'host', stage: 'judging' })], 'host'),
     ).toBe('awaiting');
     expect(
-      mobileRaceHintForSession([makeRace({ parentSessionId: 'host', stage: 'judging', hasFinalPlan: true, awaitingFinalize: true })], 'host'),
+      mobileRaceHintForSession([makeRace({ parentSessionId: 'host', stage: 'judging', adopt: { strategy: 'adoptA' }, finalPlan: 'plan' })], 'host'),
     ).toBe('awaiting');
   });
 
   it('done/config/interrupted/非宿主 → null；空列表安全', () => {
     expect(mobileRaceHintForSession([makeRace({ parentSessionId: 'host', stage: 'done' })], 'host')).toBeNull();
-    expect(mobileRaceHintForSession([makeRace({ parentSessionId: 'host', stage: 'config' as RemoteRaceStage })], 'host')).toBeNull();
+    expect(mobileRaceHintForSession([makeRace({ parentSessionId: 'host', stage: 'config' as RaceStage })], 'host')).toBeNull();
     expect(mobileRaceHintForSession([makeRace({ parentSessionId: 'host', interrupted: true })], 'host')).toBeNull();
     expect(mobileRaceHintForSession([makeRace({ parentSessionId: 'other' })], 'host')).toBeNull();
     expect(mobileRaceHintForSession(undefined, 'host')).toBeNull();
@@ -211,14 +218,14 @@ describe('MobileRaceStatusPill · mobileRaceHintForSession（首页卡片状态�
 
 describe('MobileRaceStatusPill · raceHostSignals（首页排序信号）', () => {
   it('宿主信号：hint 与 mobileRaceHintForSession 同口径，activeAt 取名下赛马最大值', () => {
-    const running = makeRace({ id: 'r1', parentSessionId: 'host', updatedAt: 300, activeAt: 900 });
+    const running = makeRace({ id: 'r1', parentSessionId: 'host', updatedAt: 300 }, { activeAt: 900 });
     const other = makeRace({ id: 'r2', parentSessionId: 'host', updatedAt: 500 });
     const signals = raceHostSignals([running, other]);
     expect(signals.get('host')?.hint).toBe('running');
     // activeAt 缺省回落 updatedAt（旧桌面不下发 activeAt 的兼容路径）
     expect(signals.get('host')?.activeAt).toBe(900);
 
-    const deciding = makeRace({ parentSessionId: 'host', stage: 'judging', awaitingDecision: true });
+    const deciding = makeRace({ parentSessionId: 'host', stage: 'judging' });
     expect(raceHostSignals([deciding]).get('host')?.hint).toBe('awaiting');
   });
 
@@ -236,16 +243,16 @@ describe('MobileRaceStatusPill · resolveVisibleMobileRace（会话隐藏与复�
     expect(resolveVisibleMobileRace([r1], 'host', '')?.id).toBe('r1');
     expect(resolveVisibleMobileRace([r1], 'host', 'stale-sig')?.id).toBe('r1');
 
-    const sig1 = raceNoticeSignature(r1);
+    const sig1 = r1.noticeSignature;
     expect(resolveVisibleMobileRace([r1], 'host', sig1)).toBeNull();
 
     // 阶段推进 / updatedAt 推进 → 新签名 → 重新浮现
-    const advanced = { ...r1, stage: 'judging' as RemoteRaceStage, awaitingDecision: true, updatedAt: 200 };
+    const advanced = makeRace({ id: 'r1', parentSessionId: 'host', stage: 'judging', updatedAt: 200 });
     expect(resolveVisibleMobileRace([advanced], 'host', sig1)?.id).toBe('r1');
 
     // 完赛带最终方案也可隐藏并在新赛马开跑时重现
-    const donePlan = makeRace({ id: 'r1', parentSessionId: 'host', stage: 'done', hasFinalPlan: true, finalPlanVersion: 1, updatedAt: 300 });
-    const doneSig = raceNoticeSignature(donePlan);
+    const donePlan = makeRace({ id: 'r1', parentSessionId: 'host', stage: 'done', delivered: true, finalPlan: 'plan', finalPlanVersion: 1, updatedAt: 300 });
+    const doneSig = donePlan.noticeSignature;
     expect(resolveVisibleMobileRace([donePlan], 'host', doneSig)).toBeNull();
 
     const r2 = makeRace({ id: 'r2', parentSessionId: 'host', stage: 'planning', updatedAt: 400 });

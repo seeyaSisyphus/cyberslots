@@ -10,17 +10,18 @@
 
 import { useEffect, useState } from 'react';
 
+import { resolveRaceSurfaceActions, type RaceViewModel } from '@shared/raceViewModel';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import { MdInline } from './MdBody';
-import type { RemoteRaceArtifactKind, RemoteRaceGroup } from '../rpc/protocol';
+import type { RemoteRaceArtifactKind } from '../rpc/protocol';
 
 export default function RaceAuditCard({
   race,
   onViewArtifact,
 }: {
-  race: RemoteRaceGroup;
+  race: RaceViewModel<string>;
   onViewArtifact: (kind: RemoteRaceArtifactKind, title: string) => void;
 }): JSX.Element | null {
   const t = useT();
@@ -38,12 +39,10 @@ export default function RaceAuditCard({
 
   const audit = race.audit;
   const stage = race.stage;
-  // 审计进行中：实时进展**由审计角色卡（裁决与实施区）承载**（活动行 + 点开
-  // RaceLaneSheet），本卡只负责结论与动作。这里直接让位，杜绝同屏两张卡播同一
-  // 会话（2026-10-27 用户裁决，与 AI 初审同构）。重审窗口同样让位：旧 FAIL 报告
-  // 经产物区「审计报告」芯片直达，现场只看角色卡。
-  if (stage === 'auditing') return null;
-  if (stage !== 'repairing' && !audit && !race.auditOverridden) return null;
+  const surface = resolveRaceSurfaceActions(race, { platform: 'mobile' });
+  // 契约 271 平台不对称：手机 `auditing` 阶段 auditCardMode === 'hidden'（让位给审计角色卡）；
+  // 修复回环即便尚未写入结论/豁免也在 resolveRaceSurfaceActions 中保持 'verdict' 呈现头部徽标。
+  if (surface.stageBody.auditCardMode === 'hidden') return null;
 
   const submitOverride = async (): Promise<void> => {
     if (sending) return;
@@ -109,11 +108,8 @@ export default function RaceAuditCard({
               )}
             </div>
           )}
-          {/* 人工放行（条件与桌面同：未通过 && 未收官 && 未交付）；二段确认防误触 */}
-          {/* 放行门卫：按终局性质放行 —— 「修复预算耗尽未交付」在终态也要能放行
-              （旧实现被 stage !== 'done' 挡住，用户点进来零动作）。中止的场次
-              在服务端会被同口径门卫拒绝，这里不必重复判。 */}
-          {!audit.passed && !race.delivered && (
+          {/* 人工放行（条件与桌面同：未通过 && 未收官 && 未交付）；二段确认防误触（契约 74/516） */}
+          {surface.stageBody.canOverrideAudit && (
             <button
               type="button"
               disabled={sending}

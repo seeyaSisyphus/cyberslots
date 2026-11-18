@@ -62,6 +62,14 @@ describe('main raceViewModel · buildRaceViewModel', () => {
   it('includeBodies=false（远程口径）严格剥离正文与本地 cwd，includeBodies=true（桌面口径）完整保留', () => {
     const g = makeGroup({
       preJudgeRecommendation: { strategy: 'adoptA', summary: 'A is safer', detail: 'TOP_SECRET_PREJUDGE_DETAIL' },
+      repairHistory: [
+        {
+          round: 1,
+          trigger: { passed: false, issues: ['issue-1'], body: 'TOP_SECRET_TRIGGER_BODY' },
+          outcome: { passed: true, issues: [], body: 'TOP_SECRET_OUTCOME_BODY' },
+          startedAt: 150,
+        },
+      ],
     });
     const sessions: Partial<SessionQueryPort> = {
       metaOf: (id) => (id === 'sa' ? meta('sa', 'running', 50) : undefined),
@@ -76,6 +84,9 @@ describe('main raceViewModel · buildRaceViewModel', () => {
     expect(serialized).not.toContain('TOP_SECRET');
     expect(serialized).not.toContain('/secret/worktree');
     expect(remoteVm.bodies).toBeUndefined();
+    expect(remoteVm.repairHistory?.[0]?.trigger.issues).toEqual(['issue-1']);
+    expect(remoteVm.repairHistory?.[0]?.trigger.body).toBeUndefined();
+    expect(remoteVm.repairHistory?.[0]?.outcome?.body).toBeUndefined();
     expect(remoteVm.artifacts.planA).toBe(true);
     expect(remoteVm.roleViews.racerC?.displayModelLabel).toBe('Claude 4 Gateway');
     expect(remoteVm.activeAt).toBe(50);
@@ -87,6 +98,8 @@ describe('main raceViewModel · buildRaceViewModel', () => {
     expect(desktopVm.bodies?.auditBody).toBe('TOP_SECRET_AUDIT_BODY');
     expect(desktopVm.bodies?.preJudgeDetail).toBe('TOP_SECRET_PREJUDGE_DETAIL');
     expect(desktopVm.bodies?.contextSeed).toBe('TOP_SECRET_CONTEXT_SEED');
+    expect(desktopVm.repairHistory?.[0]?.trigger.body).toBe('TOP_SECRET_TRIGGER_BODY');
+    expect(desktopVm.repairHistory?.[0]?.outcome?.body).toBe('TOP_SECRET_OUTCOME_BODY');
   });
 
   it('主进程算价门卫：进行期或 interrupted+liveBusy 不调用 sessionUsageCost；done / 定格 interrupted 调用', () => {
@@ -202,5 +215,67 @@ describe('main raceViewModel · buildRaceViewModel', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('forkSeedCount 剔除继承自宿主的种子气泡与 token；三源 backgroundPending 正交融合并在 interrupted/done 下抑制', () => {
+    clearRaceViewModelCacheForTest();
+    const seededMeta: SessionMeta = {
+      ...meta('sa', 'idle'),
+      forkSeedCount: 2,
+      raceHandoverReceipt: { channel: 'native', turns: 2, seedCount: 2, chars: 120 },
+    };
+    const messages: UnifiedMessage[] = [
+      { kind: 'text', id: 's1', turnId: 0, text: 'inherited seed text', streaming: false, createdAt: 1 },
+      { kind: 'turn_end', id: 's2', turnId: 0, stopReason: 'end_turn', usage: { inputTokens: 999, outputTokens: 888 }, createdAt: 2 },
+      { kind: 'text', id: 'r1', turnId: 1, text: 'role real output', streaming: false, createdAt: 3 },
+      { kind: 'turn_end', id: 'r2', turnId: 1, stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 20 }, createdAt: 4 },
+    ];
+    const sessions: Partial<SessionQueryPort> = {
+      metaOf: (id) => (id === 'sa' ? seededMeta : id === 'sb' ? meta('sb', 'idle') : undefined),
+      getMessages: (id) => (id === 'sa' ? messages : []),
+      remoteBackgroundCounts: (id) => (id === 'sb' ? { alive: 1, pending: 0 } : undefined),
+      turnElapsedFor: (id) => (id === 'sa' ? { ms: 4200, id: 'sa:turn-1' } : undefined),
+    };
+
+    const g = makeGroup({
+      stage: 'planning',
+      sessions: { racerA: 'sa', racerB: 'sb' },
+      artifacts: {},
+    });
+    const vm = buildRaceViewModel(g, sessions, {
+      isAwaitingBgDrain: (sid) => sid === 'sa',
+    });
+
+    // forkSeedCount 之后的消息与 token 才计入角色视图
+    expect(vm.roleViews.racerA?.activity).toBe('role real output');
+    expect(vm.roleViews.racerA?.inputTokens).toBe(10);
+    expect(vm.roleViews.racerA?.outputTokens).toBe(20);
+    expect(vm.roleViews.racerA?.contextHandover).toEqual({
+      channel: 'native',
+      turns: 2,
+      seedCount: 2,
+      chars: 120,
+    });
+    // turnElapsedFor 回落
+    expect(vm.roleViews.racerA?.turnElapsedMs).toBe(4200);
+    expect(vm.roleViews.racerA?.turnClockId).toBe('sa:turn-1');
+    // isAwaitingBgDrain 与 remoteBackgroundCounts 均置 backgroundPending=true 且 memberStatus='running'
+    expect(vm.roleViews.racerA?.backgroundPending).toBe(true);
+    expect(vm.roleViews.racerA?.memberStatus).toBe('running');
+    expect(vm.roleViews.racerB?.backgroundPending).toBe(true);
+    expect(vm.roleViews.racerB?.memberStatus).toBe('running');
+
+    // interrupted 或 done 下抑制 backgroundPending
+    const haltedVm = buildRaceViewModel({ ...g, interrupted: true }, sessions, {
+      isAwaitingBgDrain: () => true,
+    });
+    expect(haltedVm.roleViews.racerA?.backgroundPending).toBeUndefined();
+    expect(haltedVm.roleViews.racerA?.memberStatus).toBe('stopped');
+
+    const doneVm = buildRaceViewModel({ ...g, stage: 'done' }, sessions, {
+      isAwaitingBgDrain: () => true,
+    });
+    expect(doneVm.roleViews.racerA?.backgroundPending).toBeUndefined();
+    expect(doneVm.roleViews.racerA?.memberStatus).toBe('finished');
   });
 });

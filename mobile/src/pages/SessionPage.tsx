@@ -37,7 +37,7 @@ import { dshPresetLabel } from '@shared/dshPresets';
 import { engineDefaultsToGoalSupported, engineSupportsAgentPreset, engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { imageLimitForEngine } from '@shared/mobileImagePolicy';
 import { resolveVisiblePlan } from '@shared/planVisibility';
-import { racesForSession } from '@shared/raceSelect';
+import { raceViewModelsForSession } from '@shared/raceViewModel';
 import { shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { planModeSupported, type EngineId } from '@shared/types';
@@ -99,7 +99,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const isZh = locale === 'zh';
 
   const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
-  const races = useRemoteStore((s) => (Array.isArray(s.races) ? s.races : (EMPTY_ARR as never)));
+  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
   const archivedLoaded = useRemoteStore((s) => s.archivedLoaded ?? false);
   const restoreArchivedSession = useRemoteStore((s) => s.restoreArchivedSession);
@@ -145,7 +145,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const livePillLinger = useLinger(liveActingNow, LIVE_PILL_LINGER_MS);
   const showLivePill = liveCapable && livePillLinger;
 
-  const sessionRaces = useMemo(() => racesForSession(races ?? [], sessionId), [races, sessionId]);
+  const sessionRaces = useMemo(
+    () => raceViewModelsForSession(Object.values(raceViewModels ?? {}), sessionId),
+    [raceViewModels, sessionId],
+  );
   const unfinishedRace = useMemo(
     () => sessionRaces.find((r) => r.stage !== 'done' && r.stage !== 'config'),
     [sessionRaces],

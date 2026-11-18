@@ -8,7 +8,6 @@
 import {
   RACE_ROLES,
   RACER_ROLES,
-  allTuneableRoles,
   isTerminalStage,
   isWorkStage,
   raceOutcome,
@@ -92,7 +91,10 @@ export function classifyRaceSnapshotPull(
   if (producerEpoch < cursor.producerEpoch) {
     return { apply: false };
   }
-  if (producerEpoch === cursor.producerEpoch && seq < cursor.seq) {
+  if (
+    producerEpoch === cursor.producerEpoch &&
+    (seq < cursor.seq || (seq === cursor.seq && revision < cursor.revision))
+  ) {
     return { apply: false };
   }
   return { apply: true, nextCursor };
@@ -147,7 +149,7 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
   const availableCommands = raceAvailableCommands(pseudoGroup);
   const canRevokeAdopt =
     r.stage === 'judging' && Boolean(r.adoptStrategy) && !r.hasFinalPlan && availableCommands.includes('revokeAdopt');
-  const haltedAvailable = Boolean(r.interrupted && (canResumeDirectly || tuneableRoles.length > 0));
+  const haltedAvailable = Boolean(r.interrupted && !isTerminalStage(r.stage));
   const bannerKind = r.error ? 'error' : haltedAvailable ? 'halted' : canRevokeAdopt ? 'restarted' : 'none';
 
   const roles: Partial<Record<RaceRole, RaceViewRoleConfig<string>>> = {};
@@ -220,9 +222,10 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
       canTune:
         !isTerminalStage(r.stage) &&
         !eliminated &&
-        !liveBusy &&
+        !r.interrupted &&
+        tuneableRolesForStage(r.stage, pseudoGroup.eliminated).includes(role) &&
         (role === 'preJudge'
-          ? Boolean(cfg) && allTuneableRoles(r.stage, pseudoGroup.eliminated).includes(role)
+          ? Boolean(cfg)
           : raceCommandAllowed(pseudoGroup, { type: 'updateRole', role }).ok),
       canEliminate:
         isRacer &&

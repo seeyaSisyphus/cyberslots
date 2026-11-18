@@ -287,8 +287,8 @@ export interface RaceStageBodySurfaceActions {
   canOverrideAudit: boolean;
   canAcceptPreJudge: boolean;
   canDismissPreJudge: boolean;
-  /** 契约 74/516：手机双步 3s 武装确认，桌面弹窗确认。 */
-  abortConfirmMode: 'modal' | 'two-step-3s';
+  /** 契约 74/516：手机双步 3s 武装确认，桌面即时取消。 */
+  abortConfirmMode: 'direct' | 'modal' | 'two-step-3s';
   /** 契约 74/516：手机人工放行/剔除保持双步 3s 武装确认。 */
   overrideConfirmMode: 'direct' | 'two-step-3s';
   eliminateConfirmMode: 'direct' | 'two-step-3s';
@@ -331,9 +331,13 @@ export function resolveRaceSurfaceActions<TEngine extends string>(
     const isSteerableRole =
       (role === 'builder' && (vm.stage === 'building' || vm.stage === 'repairing')) ||
       (role === 'auditor' && vm.stage === 'auditing');
+    const isRacer = (RACER_ROLES as readonly string[]).includes(role);
+    const showRetry = isRacer
+      ? rv.canRetry && (rv.memberStatus === 'stopped' || rv.status === 'error')
+      : platform === 'mobile' && !done && rv.memberStatus === 'stopped';
     laneHeader[role] = {
       showStop: rv.canStop,
-      showRetry: rv.canRetry,
+      showRetry,
       showTune: rv.canTune,
       showEliminate: rv.canEliminate,
       showSteer:
@@ -347,7 +351,7 @@ export function resolveRaceSurfaceActions<TEngine extends string>(
   let auditCardMode: RaceStageBodySurfaceActions['auditCardMode'] = 'hidden';
   if (vm.stage === 'auditing') {
     auditCardMode = platform === 'mobile' ? 'hidden' : 'embedded-lane';
-  } else if (vm.audit || vm.auditOverridden) {
+  } else if (vm.stage === 'repairing' || vm.audit || vm.auditOverridden) {
     auditCardMode = 'verdict';
   }
 
@@ -398,9 +402,9 @@ export function resolveRaceSurfaceActions<TEngine extends string>(
       canOverrideAudit: cmds.has('overrideAudit'),
       canAcceptPreJudge: cmds.has('acceptPreJudge'),
       canDismissPreJudge: cmds.has('dismissPreJudge'),
-      abortConfirmMode: platform === 'mobile' ? 'two-step-3s' : 'modal',
+      abortConfirmMode: platform === 'mobile' ? 'two-step-3s' : 'direct',
       overrideConfirmMode: platform === 'mobile' ? 'two-step-3s' : 'direct',
-      eliminateConfirmMode: platform === 'mobile' ? 'two-step-3s' : 'direct',
+      eliminateConfirmMode: 'two-step-3s',
     },
     pill: {
       visible: pillVisible,
@@ -426,16 +430,55 @@ export function activeRaceViewModelForSession<
     RaceViewModel<string>,
     'id' | 'parentSessionId' | 'sessions' | 'updatedAt' | 'stage' | 'needsAttention' | 'hasFinalPlan'
   >,
->(vms: readonly T[], sessionId: string, opts?: { includeDeliveredWithPlan?: boolean }): T | undefined {
+>(
+  vms: readonly T[],
+  sessionId: string,
+  opts?: { includeDeliveredWithPlan?: boolean; includeRoleSession?: boolean },
+): T | undefined {
   const mine = racesForSession(vms, sessionId);
   const unfinished = mine.find((r) => r.stage !== 'config' && r.stage !== 'done');
   if (unfinished) return unfinished;
+  if (opts?.includeRoleSession) {
+    const asRole = mine.find((r) => Object.values(r.sessions).includes(sessionId));
+    if (asRole) return asRole;
+  }
   const needsAttention = mine.find((r) => r.stage === 'done' && r.needsAttention);
   if (needsAttention) return needsAttention;
   if (opts?.includeDeliveredWithPlan) {
     return mine.find((r) => r.stage === 'done' && r.hasFinalPlan);
   }
   return undefined;
+}
+
+/** 在赛马视图的 `sessions` 映射中反查某会话担任的角色（未担任则 undefined）。 */
+export function findSessionRaceRole(
+  vm: Pick<RaceViewModel<string>, 'sessions'> | undefined,
+  sessionId: string,
+): RaceRole | undefined {
+  if (!vm) return undefined;
+  for (const [role, sid] of Object.entries(vm.sessions)) {
+    if (sid === sessionId) return role as RaceRole;
+  }
+  return undefined;
+}
+
+/** 从采纳策略反查被采纳选手角色（`adoptA`/`preferA` → `'racerA'` 等）。 */
+export function resolveRaceAdoptRacer(
+  vm: Pick<RaceViewModel<string>, 'adoptStrategy'> | undefined,
+): RacerRole | null {
+  switch (vm?.adoptStrategy) {
+    case 'adoptA':
+    case 'preferA':
+      return 'racerA';
+    case 'adoptB':
+    case 'preferB':
+      return 'racerB';
+    case 'adoptC':
+    case 'preferC':
+      return 'racerC';
+    default:
+      return null;
+  }
 }
 
 /** 手机/桌面首页排序优先级（待决策 3 > 异常/待处理/打断 2 > 运行中 1）。 */
@@ -515,13 +558,15 @@ export function resolveRaceStageElapsedMs(
   return Math.max(vm.stageClock.elapsedMs, settled);
 }
 
-/** 角色调校弹窗/抽屉的可调角色列表（环节快捷 vs 顶栏全角色总控）。 */
+/** 角色调校弹窗/抽屉的可调角色列表（环节快捷 vs 顶栏全角色总控，可选预聚焦单角色）。 */
 export function resolveTuneDialogRoles(
   vm: Pick<RaceViewModel<string>, 'stage' | 'eliminated' | 'roles' | 'banner'>,
   overall: boolean,
+  focusRole?: RaceRole,
 ): RaceRole[] {
   const candidates = overall ? allTuneableRoles(vm.stage, vm.eliminated) : vm.banner.tuneableRoles;
-  return candidates.filter((r) => Boolean(vm.roles[r]));
+  const allowed = candidates.filter((r) => Boolean(vm.roles[r]));
+  return focusRole && allowed.includes(focusRole) ? [focusRole] : allowed;
 }
 
 /** 总控调校面板中单角色的阶段归属标签。 */
@@ -633,8 +678,10 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
     awaitingDecision: raceAwaitingDecision(g),
     awaitingFinalize: g.stage === 'judging' && Boolean(g.finalPlan) && !g.delivered,
     preJudgeReviewing:
+      g.stage === 'judging' &&
       Boolean(g.preJudgeMode) &&
       g.preJudgeMode !== 'off' &&
+      g.preJudgeMode !== 'designate' &&
       !g.preJudgeSettled &&
       !g.preJudgeRecommendation &&
       !g.adopt,

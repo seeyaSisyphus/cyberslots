@@ -125,7 +125,7 @@ export function reduceRaceUpdatedPush(
   const { raceId } = payload;
   const race = payload.race;
   const vm = payload.viewModel as RaceViewModel<string> | undefined;
-  const hasSnapshot = Boolean(race);
+  const hasSnapshot = Boolean(race || vm);
   const head = {
     producerEpoch: payload.producerEpoch ?? race?.producerEpoch ?? vm?.head.producerEpoch,
     seq: payload.seq ?? race?.seq ?? vm?.head.seq,
@@ -137,9 +137,32 @@ export function reduceRaceUpdatedPush(
   if (decision.kind === 'discard') return {};
   if (decision.kind === 'refetchAll') return { refetchAll: true };
   if (decision.kind === 'gap') return { fetchRaceId: raceId };
-  if (!race) return { refetchAll: true };
+  if (!race && !vm) return { refetchAll: true };
 
-  const resolvedVm = (vm ?? fallbackRemoteGroupToViewModel(race)) as RaceViewModel<string>;
+  const resolvedVm = (vm ?? fallbackRemoteGroupToViewModel(race!)) as RaceViewModel<string>;
+  const resolvedRace: RemoteRaceGroup =
+    race ?? {
+      id: resolvedVm.id,
+      prompt: resolvedVm.prompt,
+      stage: resolvedVm.stage,
+      repairRound: resolvedVm.repairRound,
+      parentSessionId: resolvedVm.parentSessionId,
+      roles: resolvedVm.roles as RemoteRaceGroup['roles'],
+      sessions: { ...resolvedVm.sessions },
+      roleViews: resolvedVm.roleViews as RemoteRaceGroup['roleViews'],
+      finalPlanVersion: resolvedVm.finalPlanVersion,
+      hasFinalPlan: resolvedVm.hasFinalPlan,
+      awaitingDecision: resolvedVm.awaitingDecision,
+      awaitingFinalize: resolvedVm.awaitingFinalize,
+      preJudgeReviewing: resolvedVm.preJudgeReviewing,
+      maxRepairRounds: resolvedVm.maxRepairRounds,
+      createdAt: resolvedVm.createdAt,
+      updatedAt: resolvedVm.updatedAt,
+      producerEpoch: resolvedVm.head.producerEpoch,
+      seq: resolvedVm.head.seq,
+      revision: resolvedVm.head.revision,
+      viewModel: resolvedVm as RemoteRaceGroup['viewModel'],
+    };
   const nextCursors = { ...state.raceCursors };
   if (decision.nextCursor) {
     nextCursors[raceId] = decision.nextCursor;
@@ -148,7 +171,7 @@ export function reduceRaceUpdatedPush(
   }
   return {
     nextState: {
-      races: upsertOrdered(state.races, race),
+      races: upsertOrdered(state.races, resolvedRace),
       raceViewModels: { ...state.raceViewModels, [raceId]: resolvedVm },
       raceCursors: nextCursors,
     },

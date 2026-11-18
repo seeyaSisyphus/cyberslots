@@ -30,7 +30,9 @@ vi.mock('../rpc/client', async (importOriginal) =>
 );
 
 import { client, useRemoteStore } from './remoteStore';
+import { raceWindowSessionId } from './raceMessageWindow';
 import type { RemoteRaceGroup } from '../rpc/protocol';
+import { makeTestRaceViewModel } from '@test/raceViewModelFixture';
 
 const callMock = vi.mocked(client.call);
 
@@ -161,5 +163,59 @@ describe('remoteStore · 赛马单调快照同步', () => {
     emit?.('race.updated', { raceId: 'r1', event: { type: 'race.stage', stage: 'auditing' } });
     expect(callMock).toHaveBeenCalledWith('race.list', undefined, 15_000);
     await vi.waitFor(() => expect(useRemoteStore.getState().races[0]?.stage).toBe('auditing'));
+  });
+
+  it('raceWindowSessionId 优先读取权威 raceViewModels 中的角色会话 ID', () => {
+    const vm = makeTestRaceViewModel(
+      { id: 'r-win', sessions: { racerA: 'sess-from-vm' } },
+      {},
+      { includeBodies: false },
+    );
+    expect(raceWindowSessionId([], 'r-win', 'racerA', { 'r-win': vm })).toBe('r-win:racerA:sess-from-vm');
+    expect(
+      raceWindowSessionId([makeGroup('r-win', { sessions: { racerA: 'sess-legacy' } })], 'r-win', 'racerA'),
+    ).toBe('r-win:racerA:sess-legacy');
+  });
+
+  it('producerEpoch 前进时首帧重锚；viewModel-only 推送直接应用；按 sessionId 局刷精准裁剪并保留其它会话赛马', async () => {
+    const emit = getEventHandler();
+    emit?.('race.updated', {
+      raceId: 'r1',
+      producerEpoch: 10,
+      seq: 3,
+      revision: 3,
+      race: makeGroup('r1', { stage: 'planning', parentSessionId: 's-host-1', producerEpoch: 10, seq: 3, revision: 3 }),
+    });
+    // 新代际 producerEpoch=11, seq=1 直接重锚覆盖
+    const vmEpoch11 = makeTestRaceViewModel(
+      { id: 'r1', stage: 'rebuttal', parentSessionId: 's-host-1', revision: 1 },
+      {},
+      { includeBodies: false, head: { producerEpoch: 11, seq: 1, revision: 1 } },
+    );
+    emit?.('race.updated', {
+      raceId: 'r1',
+      producerEpoch: 11,
+      seq: 1,
+      revision: 1,
+      viewModel: vmEpoch11,
+    });
+    expect(useRemoteStore.getState().raceViewModels['r1']?.stage).toBe('rebuttal');
+    expect(useRemoteStore.getState().raceCursors['r1']).toEqual({ producerEpoch: 11, seq: 1, revision: 1 });
+
+    // 另一宿主会话的赛马 r2
+    emit?.('race.updated', {
+      raceId: 'r2',
+      producerEpoch: 11,
+      seq: 1,
+      revision: 1,
+      race: makeGroup('r2', { stage: 'building', parentSessionId: 's-host-2', producerEpoch: 11, seq: 1, revision: 1 }),
+    });
+    expect(Object.keys(useRemoteStore.getState().raceViewModels).sort()).toEqual(['r1', 'r2']);
+
+    // 按 s-host-1 局部刷新返回空列表 → 仅移除 r1，保留 s-host-2 的 r2
+    callMock.mockResolvedValueOnce([]);
+    await useRemoteStore.getState().refreshRaces('s-host-1');
+    expect(useRemoteStore.getState().raceViewModels['r1']).toBeUndefined();
+    expect(useRemoteStore.getState().raceViewModels['r2']?.stage).toBe('building');
   });
 });

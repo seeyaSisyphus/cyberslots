@@ -30,6 +30,7 @@ import {
   type RaceViewModel,
   type RaceViewRoleConfig,
 } from '@shared/raceViewModel';
+import type { RemoteRaceGroup } from '@shared/remote';
 import type { EngineId, SessionStatus } from '@shared/types';
 
 export interface MakeTestRaceViewModelOptions {
@@ -124,7 +125,7 @@ export function makeTestRaceViewModel(
       sid && !g.interrupted && !isTerminalStage(g.stage)
         ? Boolean(options.backgroundPendingRoles?.includes(role)) ||
           isRaceRoleBackgroundPending(sid, g.bgDrainSessions)
-        : Boolean(options.backgroundPendingRoles?.includes(role));
+        : false;
     const finished = raceRoleFinished(g, role, g.stage);
     const active = raceRoleActive(g, role, g.stage);
     const canTick =
@@ -278,7 +279,19 @@ export function makeTestRaceViewModel(
     ...(g.auditOverridden ? { auditOverridden: true } : {}),
     repairRound: g.repairRound,
     maxRepairRounds: g.maxRepairRounds,
-    ...(g.repairHistory ? { repairHistory: g.repairHistory } : {}),
+    ...(g.repairHistory
+      ? {
+          repairHistory: includeBodies
+            ? g.repairHistory
+            : g.repairHistory.map((r) => ({
+                ...r,
+                trigger: { passed: r.trigger.passed, issues: r.trigger.issues },
+                ...(r.outcome
+                  ? { outcome: { passed: r.outcome.passed, issues: r.outcome.issues } }
+                  : {}),
+              })),
+        }
+      : {}),
     ...(staticMeta.repairReviewRound !== undefined ? { repairReviewRound: staticMeta.repairReviewRound } : {}),
     roles,
     sessions: { ...g.sessions },
@@ -314,5 +327,49 @@ export function makeTestRaceViewModel(
     createdAt: g.createdAt,
     updatedAt: g.updatedAt,
     ...vmOverrides,
+  };
+}
+
+/** 将 `RaceViewModel` 包装为带权威 `viewModel` 的 `RemoteRaceGroup` wire 投影（供单测 RPC mock 使用）。 */
+export function toTestRemoteRaceGroup(vm: RaceViewModel<string>): RemoteRaceGroup {
+  return {
+    id: vm.id,
+    prompt: vm.prompt,
+    stage: vm.stage,
+    stageAt: vm.stageAt,
+    ...(vm.stageElapsedMs !== undefined ? { stageElapsedMs: vm.stageElapsedMs, stageClockId: vm.stageClockId } : {}),
+    interrupted: vm.interrupted,
+    error: vm.error,
+    repairRound: vm.repairRound,
+    parentSessionId: vm.parentSessionId,
+    eliminated: vm.eliminated.length > 0 ? vm.eliminated : undefined,
+    roles: vm.roles as RemoteRaceGroup['roles'],
+    sessions: { ...vm.sessions },
+    roleViews: vm.roleViews as RemoteRaceGroup['roleViews'],
+    artifacts: { ...vm.artifacts },
+    finalPlanVersion: vm.finalPlanVersion,
+    hasFinalPlan: vm.hasFinalPlan,
+    awaitingDecision: vm.awaitingDecision,
+    awaitingFinalize: vm.awaitingFinalize,
+    preJudgeReviewing: vm.preJudgeReviewing,
+    adoptStrategy: vm.adoptStrategy,
+    lastAnnotation: vm.lastAnnotation,
+    audit: vm.audit,
+    auditOverridden: vm.auditOverridden,
+    ...(vm.modelLabels ? { modelLabels: vm.modelLabels } : {}),
+    stats: vm.stats,
+    preJudgeRecommendation: vm.preJudgeRecommendation
+      ? { strategy: vm.preJudgeRecommendation.strategy, summary: vm.preJudgeRecommendation.summary }
+      : undefined,
+    maxRepairRounds: vm.maxRepairRounds,
+    delivered: vm.delivered,
+    outcome: vm.outcomeKind,
+    createdAt: vm.createdAt,
+    updatedAt: vm.updatedAt,
+    activeAt: vm.activeAt,
+    producerEpoch: vm.head.producerEpoch,
+    seq: vm.head.seq,
+    revision: vm.head.revision,
+    viewModel: vm as RemoteRaceGroup['viewModel'],
   };
 }

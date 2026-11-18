@@ -101,6 +101,7 @@ export type RaceTransition =
   | { type: 'racer.eliminate'; role: RacerRole; clearInterrupted?: boolean }
   | { type: 'racer.artifactStored'; key: keyof RaceArtifacts; value: string }
   | { type: 'planning.restart' }
+  | { type: 'error.set'; message: string; role?: RaceRole }
   | { type: 'halt.markInterrupted'; message: string; clearChain?: boolean; pairError?: boolean }
   | { type: 'resume.clearInterrupted'; clearError?: boolean }
   | { type: 'resume.begin' }
@@ -292,13 +293,19 @@ export function applyRaceTransition(
       if (!raceCommandAllowed(record, { type: 'adopt' }).ok) return reject('invalid_state');
       const nextRec = nextRevision(record, ctx.now, {
         adopt: { strategy: transition.strategy, comment: transition.comment },
+        error: undefined,
+        interrupted: false,
       });
       return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
     }
 
     case 'adopt.revoke': {
       if (!raceCommandAllowed(record, { type: 'revokeAdopt' }).ok) return reject('invalid_state');
-      const nextRec = nextRevision(record, ctx.now, { adopt: undefined });
+      const nextRec = nextRevision(record, ctx.now, {
+        adopt: undefined,
+        error: undefined,
+        interrupted: false,
+      });
       return {
         record: nextRec,
         runtime,
@@ -355,10 +362,12 @@ export function applyRaceTransition(
 
     case 'finalPlan.invalidateForRerun': {
       if (!raceCommandAllowed(record, { type: 'rerunJudge' }).ok) return reject('invalid_state');
-      if (!record.finalPlan) return reject('noop');
+      if (!record.finalPlan && !record.error && !record.interrupted) return reject('noop');
       const nextRec = nextRevision(record, ctx.now, {
         finalPlan: undefined,
-        finalPlanVersion: record.finalPlanVersion + 1,
+        error: undefined,
+        interrupted: false,
+        ...(record.finalPlan ? { finalPlanVersion: record.finalPlanVersion + 1 } : {}),
       });
       return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
     }
@@ -369,6 +378,8 @@ export function applyRaceTransition(
       const nextRec = nextRevision(record, ctx.now, {
         finalPlan: transition.plan,
         finalPlanVersion: version,
+        error: undefined,
+        interrupted: false,
       });
       return {
         record: nextRec,
@@ -383,6 +394,8 @@ export function applyRaceTransition(
       if (!raceCommandAllowed(record, { type: 'revise' }).ok) return reject('invalid_state');
       const nextRec = nextRevision(record, ctx.now, {
         annotations: [...record.annotations, transition.annotation],
+        error: undefined,
+        interrupted: false,
       });
       return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
     }
@@ -510,6 +523,24 @@ export function applyRaceTransition(
       };
     }
 
+    case 'error.set': {
+      if (record.stage === 'done') return reject('terminal_stage_locked');
+      const nextRec = nextRevision(record, ctx.now, { error: transition.message });
+      return {
+        record: nextRec,
+        runtime,
+        events: [
+          {
+            type: 'race.error',
+            message: transition.message,
+            ...(transition.role ? { role: transition.role } : {}),
+          },
+        ],
+        changed: true,
+        runtimeChanged: false,
+      };
+    }
+
     case 'halt.markInterrupted': {
       if (record.stage === 'done') return reject('terminal_stage_locked');
       const pairError = transition.pairError !== false;
@@ -538,15 +569,16 @@ export function applyRaceTransition(
 
     case 'resume.begin': {
       if (!raceCommandAllowed(record, { type: 'resume' }).ok) return reject('invalid_state');
-      const nextRec = record.interrupted
-        ? nextRevision(record, ctx.now, { interrupted: false })
+      const shouldClear = Boolean(record.interrupted || record.error);
+      const nextRec = shouldClear
+        ? nextRevision(record, ctx.now, { interrupted: false, error: undefined })
         : record;
       const nextRuntime: RaceRuntimeState = { ...runtime, resuming: true };
       return {
         record: nextRec,
         runtime: nextRuntime,
         events: [],
-        changed: record.interrupted === true,
+        changed: shouldClear,
         runtimeChanged: !runtime.resuming,
       };
     }

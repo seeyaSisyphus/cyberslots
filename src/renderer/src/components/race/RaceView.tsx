@@ -1082,9 +1082,9 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
         {openLink}
         {race.audit && <AuditCard race={race} layout="done" />}
         <div className="shrink-0 rounded-2xl border border-line bg-bg-panel p-4 text-[13px] text-ink">
-          {race.auditOverridden || (race.delivered && !!race.audit && !race.audit.passed)
+          {race.outcomeKind === 'overridden' || race.auditOverridden || (race.delivered && !!race.audit && !race.audit.passed)
             ? t('raceDoneDeliveredOverride')
-            : race.delivered
+            : race.outcomeKind === 'delivered' || race.delivered
               ? t('raceDoneDelivered')
               : race.outcomeKind === 'undelivered'
                 // 修复预算耗尽：与「用户中止」必须分开说 —— 前者可放行/可回看，

@@ -51,8 +51,10 @@ vi.mock('../engine/session/steerEchoTracker', () => ({
 import { SessionManager } from '../engine/SessionManager';
 import type { EngineAdapter } from '../engine/EngineAdapter';
 import type { RaceEvent, RaceGroup } from '@shared/race';
+import { classifyRaceSnapshotPush, type RaceSnapshotCursor } from '@shared/raceSnapshotSync';
 import type { EngineEvent, SessionMeta } from '@shared/types';
 import { RaceManager } from './RaceManager';
+import { RaceViewPushCoalescer } from './raceViewModel';
 
 const dirs: string[] = [];
 const managers: SessionManager[] = [];
@@ -350,5 +352,72 @@ describe('RaceManager · awaitingBgDrain 运行态同步与清理', () => {
     const journaledStamp = sm.messageStampForRemote(meta.id);
     expect(journaledStamp).toContain('+j');
     expect(journaledStamp).not.toBe(coldStamp);
+  });
+
+  it('远程合并推送通过 nextRemoteViewHead 保持 (producerEpoch, seq) 连续，不因 250ms 合并吞帧触发假 gap', () => {
+    vi.useFakeTimers();
+    const { raceManager } = createHarness();
+    const race: RaceGroup = {
+      id: 'race-seq',
+      prompt: 'seq check',
+      cwd: state.dir,
+      roles: {
+        racerA: { engine: 'kimi', modelId: 'k3.1-pro' },
+        racerB: { engine: 'codex', modelId: 'gpt-5' },
+        judge: { engine: 'kimi', modelId: 'k3.1-pro' },
+        builder: { engine: 'kimi', modelId: 'k3.1-pro' },
+        auditor: { engine: 'codex', modelId: 'gpt-5' },
+      },
+      stage: 'planning',
+      sessions: {},
+      finalPlanVersion: 0,
+      annotations: [],
+      repairRound: 0,
+      maxRepairRounds: 3,
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    registerRace(raceManager, race);
+
+    let cursor: RaceSnapshotCursor | undefined;
+    const decisions: string[] = [];
+    const pushedSeqs: number[] = [];
+    const coalescer = new RaceViewPushCoalescer({
+      windowMs: 250,
+      onFlush: (raceId) => {
+        const g = raceManager.get(raceId)!;
+        const head = raceManager.nextRemoteViewHead(raceId, g.revision ?? 0);
+        pushedSeqs.push(head.seq);
+        const res = classifyRaceSnapshotPush(cursor, { ...head, hasSnapshot: true });
+        decisions.push(res.kind);
+        if (res.kind === 'apply' && res.nextCursor) cursor = res.nextCursor;
+      },
+    });
+    raceManager.setRemoteEmitter((raceId, event) => coalescer.schedule(raceId, event));
+
+    expect(raceManager.remoteViewHead('race-seq')?.seq).toBe(0);
+
+    // 多个非即时事件在 250ms 窗口内合并
+    raceManager.emit('race-seq', { type: 'race.timer', stageAt: 100 });
+    raceManager.emit('race-seq', { type: 'race.roleTimer', roleAt: { racerA: 101 } });
+    raceManager.emit('race-seq', { type: 'race.sync' });
+    expect(pushedSeqs).toEqual([]);
+    expect(raceManager.viewHead('race-seq')?.seq).toBe(3);
+    expect(raceManager.remoteViewHead('race-seq')?.seq).toBe(0);
+
+    vi.advanceTimersByTime(250);
+    expect(pushedSeqs).toEqual([1]);
+    expect(raceManager.remoteViewHead('race-seq')?.seq).toBe(1);
+
+    // 再来一个非即时事件被紧随其后的即时事件抢占合并，仍应连续分配 seq=2
+    raceManager.emit('race-seq', { type: 'race.timer', stageAt: 200 });
+    raceManager.emit('race-seq', { type: 'race.stage', stage: 'judging' });
+    expect(raceManager.viewHead('race-seq')?.seq).toBe(5);
+    expect(pushedSeqs).toEqual([1, 2]);
+    expect(decisions).toEqual(['apply', 'apply']);
+    expect(raceManager.remoteViewHead('race-seq')?.seq).toBe(2);
+
+    coalescer.dispose();
   });
 });

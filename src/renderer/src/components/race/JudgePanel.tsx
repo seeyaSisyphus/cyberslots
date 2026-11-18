@@ -88,14 +88,13 @@ function AdoptStep({ race }: { race: RaceViewModel }): JSX.Element {
   const [comment, setComment] = useState('');
 
   const preJudge = race.preJudgeRecommendation;
-  const hasPreJudge = !!preJudge;
   // AI 初审推荐到达时自动选中推荐策略（用户可改）。
   useEffect(() => {
     if (preJudge && !strategy) setStrategy(preJudge.strategy);
   }, [preJudge, strategy]);
 
   // AI 初审评审中：显示等待态 + 3 行滚动区播放最新 streaming 输出（可观测性）。
-  const preJudgeActive = race.preJudgeReviewing || (race.preJudgeMode != null && race.preJudgeMode !== 'off' && !hasPreJudge && !race.adoptStrategy);
+  const preJudgeActive = race.preJudgeReviewing;
   const preJudgeSessionId = race.sessions?.preJudge;
   const preJudgeTurnStart = useChatStore((s) =>
     preJudgeSessionId ? s.ui[preJudgeSessionId]?.turnStartedAt : undefined,

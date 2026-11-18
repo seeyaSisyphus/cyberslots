@@ -160,4 +160,68 @@ describe('raceStore 单调权威视图模型同步', () => {
     expect(useRaceStore.getState().races[RID]!.stage).toBe('repairing');
     expect(raceGetCalls).toBe(0);
   });
+
+  it('高频 race.timer 信封直接按 viewModel 单调消费，不触发二次 raceGet；缺 viewModel 时补拉且旧 raceGet 不倒退游标', async () => {
+    const timerVm = vm({ stage: 'planning', stageAt: 500 }, { producerEpoch: 1, seq: 2, revision: 2 });
+    emit({
+      raceId: RID,
+      ts: 21,
+      producerEpoch: 1,
+      seq: 2,
+      revision: 2,
+      event: { type: 'race.timer', stageAt: 500 },
+      viewModel: timerVm,
+    });
+    expect(useRaceStore.getState().races[RID]!.stageAt).toBe(500);
+    expect(raceGetCalls).toBe(0);
+
+    // 缺 viewModel 触发 raceGet 补拉（authoritative 为 seq=4）
+    emit({
+      raceId: RID,
+      ts: 22,
+      producerEpoch: 1,
+      seq: 3,
+      revision: 3,
+      event: { type: 'race.sync' },
+    });
+    await vi.waitFor(() => expect(raceGetCalls).toBe(1));
+    expect(useRaceStore.getState().raceCursors[RID]?.seq).toBe(4);
+
+    // 若迟到的旧 raceGet 返回 seq=2，不得覆盖已推进到 seq=4 的快照
+    authoritative = vm({ stage: 'config' }, { producerEpoch: 1, seq: 2, revision: 2 });
+    useRaceStore.getState().openRace(RID);
+    await vi.waitFor(() => expect(raceGetCalls).toBe(2));
+    expect(useRaceStore.getState().races[RID]!.stage).toBe('auditing');
+    expect(useRaceStore.getState().raceCursors[RID]?.seq).toBe(4);
+  });
+
+  it('errorDismissed 签名在收到新 race.error 或错误消除时自动清除；瞬态命令拒绝 race.error 可就地浮现', () => {
+    const errVm = vm({ interrupted: true, error: '首次报错' }, { producerEpoch: 1, seq: 2, revision: 2 });
+    emit({
+      raceId: RID,
+      ts: 30,
+      producerEpoch: 1,
+      seq: 2,
+      revision: 2,
+      event: { type: 'race.error', message: '首次报错' },
+      viewModel: errVm,
+    });
+    useRaceStore.setState({ activeRaceId: RID });
+    useRaceStore.getState().dismissError();
+    expect(useRaceStore.getState().errorDismissed[RID]).toBeDefined();
+
+    // 收到瞬态 race.error（如 done 场次命令准入拒绝，viewModel.error 为 undefined）仍浮现 message 并清除 dismiss
+    const cleanVm = vm({ stage: 'done', error: undefined }, { producerEpoch: 1, seq: 3, revision: 3 });
+    emit({
+      raceId: RID,
+      ts: 31,
+      producerEpoch: 1,
+      seq: 3,
+      revision: 3,
+      event: { type: 'race.error', message: '命令在当前阶段不可用' },
+      viewModel: cleanVm,
+    });
+    expect(useRaceStore.getState().errorDismissed[RID]).toBeUndefined();
+    expect(useRaceStore.getState().races[RID]!.error).toBe('命令在当前阶段不可用');
+  });
 });

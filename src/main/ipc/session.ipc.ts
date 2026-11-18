@@ -15,7 +15,7 @@ import { trustService } from '../trust/trustService';
 import { handleIpc as handle } from '../util/ipcHandle';
 import type { IpcRegisterContext } from './types';
 
-export function registerSessionIpc({ sessions, settings, cron, apps, xagent }: IpcRegisterContext): void {
+export function registerSessionIpc({ sessions, settings, cron, race, apps, xagent }: IpcRegisterContext): void {
   handle(IPC.sessionCreate, (_e, req: SessionCreateRequest) => sessions.create(req));
   handle(IPC.trustCheck, (_e, req: TrustCheckRequest) => trustService.isTrusted(req.engine, req.cwd));
   handle(IPC.trustConfirm, (_e, req: TrustConfirmRequest) => trustService.confirm(req.engine, req.cwd));
@@ -29,7 +29,10 @@ export function registerSessionIpc({ sessions, settings, cron, apps, xagent }: I
       displayText: req.displayText,
     }, req.ack, undefined, req.commandId);
   });
-  handle(IPC.sessionCancel, (_e, sessionId: string) => sessions.cancel(sessionId));
+  handle(IPC.sessionCancel, (_e, sessionId: string) => {
+    if (race.consumeIdleBgDrainCancel(sessionId)) return;
+    return sessions.cancel(sessionId);
+  });
   handle(IPC.sessionCancelSubagents, (_e, sessionId: string, subagentIds: string[]) =>
     sessions.cancelSubagents(sessionId, subagentIds),
   );

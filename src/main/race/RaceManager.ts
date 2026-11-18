@@ -119,6 +119,8 @@ export class RaceManager implements RaceSessionHost {
   private remoteEmitter: ((raceId: string, event: RaceEvent, envelope: RaceEventEnvelope) => void) | undefined;
   private readonly orchestrator: RaceOrchestrator;
   private readonly projector: RaceViewModelProjector;
+  /** 远程 WS 推送经 250ms 合并后出队，独立分配单调序号以免被合并的帧制造假 gap。 */
+  private readonly remoteProjector: RaceViewModelProjector;
   private readonly syncCoalescer: RaceViewPushCoalescer;
   private readonly offDomainSync: (() => void) | undefined;
   /** 已做过开局账号预检的赛马（每场仅一次，内存态）。 */
@@ -169,6 +171,12 @@ export class RaceManager implements RaceSessionHost {
       isAwaitingBgDrain: (sid) => this.isAwaitingBgDrain(sid),
       readClaudeAliases: options.readClaudeAliases,
       initialEpoch: options.initialEpoch,
+      now: this.nowMs,
+    });
+    this.remoteProjector = new RaceViewModelProjector(sessions, {
+      isAwaitingBgDrain: (sid) => this.isAwaitingBgDrain(sid),
+      readClaudeAliases: options.readClaudeAliases,
+      initialEpoch: this.projector.currentEpoch,
       now: this.nowMs,
     });
     this.syncCoalescer = new RaceViewPushCoalescer({
@@ -279,6 +287,18 @@ export class RaceManager implements RaceSessionHost {
     return g ? this.projector.currentHead(g.id, g.revision ?? 0) : null;
   }
 
+  /** 读取远程传输层最近已发布的序列头（供 race.list / race.get / 命令回执对齐，不跳号）。 */
+  remoteViewHead(raceId: string): RaceViewEnvelopeHead | null {
+    const g = this.orchestrator.get(raceId);
+    return g ? this.remoteProjector.currentHead(g.id, g.revision ?? 0) : null;
+  }
+
+  /** 远程合并推送出队时分配下一连续 `(producerEpoch, seq)`。 */
+  nextRemoteViewHead(raceId: string, revision?: number): RaceViewEnvelopeHead {
+    const rev = revision ?? this.orchestrator.get(raceId)?.revision ?? 0;
+    return this.remoteProjector.nextHead(raceId, rev);
+  }
+
   /** 该角色会话是否正处于后台挂起等 drain 窗口（供测试/投影查询）。 */
   isAwaitingBgDrain(sessionId: string): boolean {
     return this.orchestrator.roleRunner.isAwaitingBgDrain(sessionId);
@@ -372,12 +392,20 @@ export class RaceManager implements RaceSessionHost {
     this.runSynchronizedCommand(raceId, () => this.orchestrator.eliminateRacer(raceId, role));
   }
 
+  /** 若角色会话正处于前台空闲的 awaitingBgDrain 窗口，直接摘除挂起并按 cancelled 结算，不触发底层适配器 cancel。 */
+  consumeIdleBgDrainCancel(sessionId: string): boolean {
+    return this.orchestrator.roleRunner.consumeIdleBgDrainCancel(
+      sessionId,
+      Boolean(this.sessions.isSessionBusy?.(sessionId)),
+    );
+  }
+
   /** 取消会话当前回合（剔除选手/单角色停止时就地叫停；区别于整场 cancel）。
    *  仅处于 `awaitingBgDrain` 且前台适配层已空闲时，直接摘除挂起并异步按
    *  `cancelled` 结算 —— 绝不透传空转的 `sessions.cancel`，避免让 Claude 等适配器
    *  把 `cancelRequested` 污染到下一回合或挂死 15 分钟等待窗。 */
   cancelTurn(sessionId: string): void {
-    if (this.orchestrator.roleRunner.consumeIdleBgDrainCancel(sessionId, Boolean(this.sessions.isSessionBusy?.(sessionId)))) {
+    if (this.consumeIdleBgDrainCancel(sessionId)) {
       return;
     }
     void this.sessions.cancel(sessionId);

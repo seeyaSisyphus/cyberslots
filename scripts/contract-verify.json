@@ -34,6 +34,28 @@
         "mobile/src/store/remoteStore.ts"
       ]
     },
+    "73": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/raceViewModel.test.ts",
+        "src/main/remote/raceProjection.test.ts",
+        "src/main/remote/rpcHandler.raceStopRole.test.ts",
+        "mobile/src/components/RaceDecisionCard.test.tsx",
+        "mobile/src/components/RaceLaneSheet.test.tsx",
+        "mobile/src/store/remoteStore.raceFire.test.ts",
+        "mobile/src/pages/RacePage.test.tsx"
+      ],
+      "owner": [
+        "src/shared/raceViewModel.ts",
+        "src/main/race/raceViewModel.ts",
+        "src/main/remote/raceProjection.ts",
+        "src/main/remote/rpcRaceHandlers.ts",
+        "mobile/src/store/remoteStore.ts",
+        "mobile/src/components/RaceDecisionCard.tsx",
+        "mobile/src/components/RaceLaneSheet.tsx",
+        "mobile/src/pages/RacePage.tsx"
+      ]
+    },
     "79": {
       "kind": "visual",
       "verify": [

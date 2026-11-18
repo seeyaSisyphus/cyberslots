@@ -6,8 +6,11 @@ import {
   buildRaceRoleViewModelFields,
   compareRaceViewModelPriority,
   computeRaceViewStaticMeta,
+  findSessionRaceRole,
   raceViewModelsForSession,
+  resolveRaceAdoptRacer,
   resolveRaceSurfaceActions,
+  resolveTuneDialogRoles,
   type RaceViewModel,
 } from './raceViewModel';
 
@@ -185,16 +188,37 @@ describe('raceViewModel · resolveRaceSurfaceActions', () => {
     expect(after.banner.showHalted).toBe(true);
   });
 
-  it('契约 74/516：手机维持两步 3s 武装确认，桌面直连/弹窗', () => {
+  it('契约 74/516：手机维持两步 3s 武装确认，桌面中止/放行直连、剔除共守 3s 武装确认', () => {
     const vm = makeViewModel();
     const d = resolveRaceSurfaceActions(vm, { platform: 'desktop' }).stageBody;
     const m = resolveRaceSurfaceActions(vm, { platform: 'mobile' }).stageBody;
-    expect(d.abortConfirmMode).toBe('modal');
+    expect(d.abortConfirmMode).toBe('direct');
     expect(d.overrideConfirmMode).toBe('direct');
-    expect(d.eliminateConfirmMode).toBe('direct');
+    expect(d.eliminateConfirmMode).toBe('two-step-3s');
     expect(m.abortConfirmMode).toBe('two-step-3s');
     expect(m.overrideConfirmMode).toBe('two-step-3s');
     expect(m.eliminateConfirmMode).toBe('two-step-3s');
+  });
+
+  it('契约 73/271：preJudgeReviewing 仅在 judging 且非 off/designate 时生效；repairing 阶段 auditCardMode 为 verdict', () => {
+    const planningWithPreJudge = computeRaceViewStaticMeta(
+      makeGroup({ stage: 'planning', preJudgeMode: 'suggest' }),
+    );
+    expect(planningWithPreJudge.preJudgeReviewing).toBe(false);
+
+    const designateJudging = computeRaceViewStaticMeta(
+      makeGroup({ stage: 'judging', preJudgeMode: 'designate' }),
+    );
+    expect(designateJudging.preJudgeReviewing).toBe(false);
+
+    const suggestJudging = computeRaceViewStaticMeta(
+      makeGroup({ stage: 'judging', preJudgeMode: 'suggest' }),
+    );
+    expect(suggestJudging.preJudgeReviewing).toBe(true);
+
+    const repairingVm = makeViewModel({ stage: 'repairing', audit: undefined });
+    expect(resolveRaceSurfaceActions(repairingVm, { platform: 'mobile' }).stageBody.auditCardMode).toBe('verdict');
+    expect(resolveRaceSurfaceActions(repairingVm, { platform: 'desktop' }).stageBody.auditCardMode).toBe('verdict');
   });
 
   it('正交状态与权限字段：backgroundPending 保持 running 且 builder 有会话即锁定 preset', () => {
@@ -253,5 +277,55 @@ describe('raceViewModel · resolveRaceSurfaceActions', () => {
         { includeDeliveredWithPlan: true },
       )?.id,
     ).toBe('done-plan');
+    expect(
+      activeRaceViewModelForSession(
+        [makeViewModel({ id: 'done-role', stage: 'done', delivered: true, sessions: { racerA: 'sa' } })],
+        'sa',
+        { includeRoleSession: true },
+      )?.id,
+    ).toBe('done-role');
+  });
+
+  it('findSessionRaceRole / resolveRaceAdoptRacer / resolveTuneDialogRoles(focusRole) 与非选手手机端重试', () => {
+    const vm = makeViewModel({
+      stage: 'auditing',
+      adopt: { strategy: 'preferB' },
+      sessions: { racerA: 'sa', auditor: 'saud' },
+      roleAt: {},
+    });
+    expect(findSessionRaceRole(vm, 'saud')).toBe('auditor');
+    expect(findSessionRaceRole(vm, 'host-1')).toBeUndefined();
+    expect(findSessionRaceRole(undefined, 'sa')).toBeUndefined();
+
+    expect(resolveRaceAdoptRacer(vm)).toBe('racerB');
+    expect(resolveRaceAdoptRacer({ adoptStrategy: 'adoptA' })).toBe('racerA');
+    expect(resolveRaceAdoptRacer({ adoptStrategy: 'adoptC' })).toBe('racerC');
+    expect(resolveRaceAdoptRacer(undefined)).toBeNull();
+
+    // 环节快捷 vs 预聚焦单角色（非法聚焦回落可调列表）
+    expect(resolveTuneDialogRoles(vm, false)).toEqual(['auditor']);
+    expect(resolveTuneDialogRoles(vm, true, 'builder')).toEqual(['builder']);
+    expect(resolveTuneDialogRoles(vm, false, 'racerA')).toEqual(['auditor']);
+
+    // 非选手停跑在手机端暴露 showRetry，桌面泳道不经此路径；运行中不暴露
+    const stoppedAuditor = makeViewModel(
+      { stage: 'auditing', interrupted: true, sessions: { auditor: 'saud' } },
+      {
+        roleViews: {
+          auditor: buildRaceRoleViewModelFields({
+            group: makeGroup({ stage: 'auditing', interrupted: true, sessions: { auditor: 'saud' } }),
+            role: 'auditor',
+            sessionId: 'saud',
+            status: 'idle',
+            backgroundPending: false,
+            activity: undefined,
+            finished: false,
+            active: true,
+          }),
+        },
+      },
+    );
+    expect(resolveRaceSurfaceActions(stoppedAuditor, { platform: 'mobile' }).laneHeader.auditor?.showRetry).toBe(true);
+    expect(resolveRaceSurfaceActions(stoppedAuditor, { platform: 'desktop' }).laneHeader.auditor?.showRetry).toBe(false);
   });
 });

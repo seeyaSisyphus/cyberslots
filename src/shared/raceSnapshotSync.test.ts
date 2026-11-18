@@ -37,6 +37,7 @@ describe('raceSnapshotSync · 单调序列判定', () => {
     const cur = { producerEpoch: 2, seq: 4, revision: 2 };
     expect(classifyRaceSnapshotPull(cur, { producerEpoch: 1, seq: 10 })).toEqual({ apply: false });
     expect(classifyRaceSnapshotPull(cur, { producerEpoch: 2, seq: 3 })).toEqual({ apply: false });
+    expect(classifyRaceSnapshotPull(cur, { producerEpoch: 2, seq: 4, revision: 1 })).toEqual({ apply: false });
     expect(classifyRaceSnapshotPull(cur, { producerEpoch: 2, seq: 4, revision: 3 })).toEqual({
       apply: true,
       nextCursor: { producerEpoch: 2, seq: 4, revision: 3 },
@@ -77,5 +78,40 @@ describe('raceSnapshotSync · 单调序列判定', () => {
     expect(vm.roleViews.builder?.presetLocked).toBe(true);
     expect(vm.roleViews.preJudge?.memberStatus).toBe('stopped');
     expect(vm.roleViews.preJudge?.failed).toBe(true);
+  });
+
+  it('fallbackRemoteGroupToViewModel：打断态开放 haltedBanner 并抑制单角色 canTune；正常审计态仅审计可调', () => {
+    const auditing: RemoteRaceGroup = {
+      id: 'r-audit',
+      prompt: 'audit race',
+      stage: 'auditing',
+      repairRound: 0,
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5' },
+        racerB: { engine: 'kimi', modelId: 'k3' },
+        builder: { engine: 'codex', modelId: 'gpt-5' },
+        auditor: { engine: 'omp', modelId: 'deepseek' },
+      },
+      sessions: { builder: 'sb', auditor: 'saud' },
+      roleViews: {
+        auditor: { status: 'running', active: true, finished: false },
+      },
+      finalPlanVersion: 1,
+      hasFinalPlan: true,
+      awaitingDecision: false,
+      awaitingFinalize: false,
+      preJudgeReviewing: false,
+      maxRepairRounds: 3,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const liveVm = fallbackRemoteGroupToViewModel(auditing);
+    expect(liveVm.banner.haltedAvailable).toBe(false);
+    expect(liveVm.roleViews.auditor?.canTune).toBe(true);
+    expect(liveVm.roleViews.builder?.canTune).toBe(false);
+
+    const haltedVm = fallbackRemoteGroupToViewModel({ ...auditing, interrupted: true });
+    expect(haltedVm.banner.haltedAvailable).toBe(true);
+    expect(haltedVm.roleViews.auditor?.canTune).toBe(false);
   });
 });

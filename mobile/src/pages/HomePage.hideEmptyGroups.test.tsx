@@ -14,6 +14,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
   (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
 );
 
+import { toTestRemoteRaceGroup } from '@test/raceViewModelFixture';
 import HomePage, { clearCreateCacheForTest } from './HomePage';
 import { useRemoteStore, client } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
@@ -95,6 +96,7 @@ describe('HomePage 隐藏无对话的工作区与项目', () => {
       approvals: [],
       crons: [],
       races: [],
+      raceViewModels: {},
       dispatching: {},
       settings: makeSettings(),
       sessionsLoaded: true,
@@ -108,7 +110,10 @@ describe('HomePage 隐藏无对话的工作区与项目', () => {
       if (method === 'project.list') return [];
       if (method === 'workspace.list') return [WS_LIVE, WS_EMPTY];
       if (method === 'worktree.pendingSummary') return {};
-      if (method === 'race.list') return useRemoteStore.getState().races ?? [];
+      if (method === 'race.list') {
+        const vms = Object.values(useRemoteStore.getState().raceViewModels ?? {});
+        return vms.length > 0 ? vms.map(toTestRemoteRaceGroup) : (useRemoteStore.getState().races ?? []);
+      }
       return {};
     });
   });

@@ -23,7 +23,6 @@ import { RaceManager } from './race/RaceManager';
 import { RaceViewPushCoalescer } from './race/raceViewModel';
 import { readClaudeAliasModelMap } from './engine/claude/resolveClaude';
 import { toRemoteRaceGroup } from './remote/raceProjection';
-import type { RaceViewEnvelopeHead } from '@shared/raceViewModel';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import { OpencodeEventHub } from './engine/opencode/OpencodeEventHub';
 import { KapServerHost } from './engine/kimi/KapServerHost';
@@ -1007,7 +1006,6 @@ function startApp(): void {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.antigravityWarmupUpdated, status);
       remote?.push('antigravity.warmup', status);
     });
-    const latestRemoteRaceHead = new Map<string, RaceViewEnvelopeHead>();
     remoteRacePushCoalescer?.dispose();
     remoteRacePushCoalescer = new RaceViewPushCoalescer({
       onFlush: (raceId, event) => {
@@ -1016,7 +1014,7 @@ function startApp(): void {
           remote?.push('race.updated', { raceId, event });
           return;
         }
-        const head = latestRemoteRaceHead.get(raceId) ?? race?.viewHead(raceId) ?? undefined;
+        const head = race?.nextRemoteViewHead(raceId, group.revision ?? 0);
         const projected = toRemoteRaceGroup(
           group,
           sessions,
@@ -1035,15 +1033,8 @@ function startApp(): void {
         });
       },
     });
-    race.setRemoteEmitter((raceId, event, envelope) => {
-      if (envelope.producerEpoch !== undefined && envelope.seq !== undefined) {
-        latestRemoteRaceHead.set(raceId, {
-          producerEpoch: envelope.producerEpoch,
-          seq: envelope.seq,
-          revision: envelope.revision ?? 0,
-        });
-      }
-      remoteRacePushCoalescer?.schedule(raceId, event);
+    race.setRemoteEmitter((raceId, event) => {
+      remoteRacePushCoalescer?.schedule(raceId, event, event.type === 'race.sync');
     });
     // engine:event tap：恢复远程审批同步，并在任何事件路径（桌面审批 / 自动
     // resolved / turn.ended / contextLost）把源头上已消费的 question 通知置已读，

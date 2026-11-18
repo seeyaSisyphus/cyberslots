@@ -172,9 +172,17 @@ function applyRaceEnvelope(set: SetFn, envelope: RaceEventEnvelope): void {
       delete nextCursors[raceId];
     }
 
-    const clearDismiss = event.type === 'race.error' || !viewModel.error;
+    const resolvedVm =
+      event.type === 'race.error' && event.message && !viewModel.error
+        ? {
+            ...viewModel,
+            error: event.message,
+            banner: { ...viewModel.banner, kind: 'error' as const, message: event.message },
+          }
+        : viewModel;
+    const clearDismiss = event.type === 'race.error' || !resolvedVm.error;
     return {
-      races: { ...s.races, [raceId]: viewModel },
+      races: { ...s.races, [raceId]: resolvedVm },
       raceCursors: nextCursors,
       ...(clearDismiss ? { errorDismissed: { ...s.errorDismissed, [raceId]: undefined } } : {}),
     };

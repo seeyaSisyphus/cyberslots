@@ -39,7 +39,9 @@ vi.mock('../rpc/client', async (importOriginal) =>
 import HomePage from './HomePage';
 import { useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
-import type { RemoteRaceGroup, SessionSummary } from '../rpc/protocol';
+import type { SessionSummary } from '../rpc/protocol';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import { makeTestRaceViewModel, type TestRaceGroupOverrides } from '@test/raceViewModelFixture';
 
 function mk(id: string, title: string, updatedAt: number, status: SessionSummary['status'] = 'idle'): SessionSummary {
   return {
@@ -58,29 +60,22 @@ function mk(id: string, title: string, updatedAt: number, status: SessionSummary
 }
 
 /** 宿主自身 1000（很旧），角色会话跑到 9000（activeAt）—— 修复前宿主沉底。 */
-function makeRace(overrides: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
-  return {
-    id: 'race-sort-1',
-    prompt: '重构排序模块',
-    stage: 'building',
-    repairRound: 0,
-    roles: { racerA: { engine: 'codex' }, racerB: { engine: 'kimi' }, judge: { engine: 'codex' }, builder: { engine: 'codex' } },
-    sessions: { racerA: 'sA', builder: 'sB' },
-    roleViews: {},
-    artifacts: {},
-    finalPlanVersion: 0,
-    hasFinalPlan: false,
-    awaitingDecision: false,
-    awaitingFinalize: false,
-    preJudgeReviewing: false,
-    maxRepairRounds: 3,
-    interrupted: false,
-    parentSessionId: 'H',
-    activeAt: 9000,
-    createdAt: 900,
-    updatedAt: 1000,
-    ...overrides,
-  };
+function makeRace(overrides: TestRaceGroupOverrides = {}): RaceViewModel<string> {
+  return makeTestRaceViewModel(
+    {
+      id: 'race-sort-1',
+      prompt: '重构排序模块',
+      stage: 'building',
+      roles: { racerA: { engine: 'codex' }, racerB: { engine: 'kimi' }, judge: { engine: 'codex' }, builder: { engine: 'codex' } },
+      sessions: { racerA: 'sA', builder: 'sB' },
+      parentSessionId: 'H',
+      createdAt: 900,
+      updatedAt: 1000,
+      ...overrides,
+    },
+    { activeAt: 9000 },
+    { includeBodies: false },
+  );
 }
 
 const HOST = mk('H', '赛马宿主对话', 1000);
@@ -113,7 +108,8 @@ describe('HomePage · 赛马宿主排序（进行中优先/最近更新）', () 
       approvals: [],
       notifications: [],
       crons: [],
-      races: [makeRace()],
+      races: [],
+      raceViewModels: { 'race-sort-1': makeRace() },
       racesLoaded: true,
       toast: null,
       sessionsLoaded: true,
@@ -157,7 +153,7 @@ describe('HomePage · 赛马宿主排序（进行中优先/最近更新）', () 
 
   it('对照：无赛马信号的同场景，宿主按自身旧时间排在已完成对话之后（修复只补家族边）', async () => {
     await act(async () => {
-      useRemoteStore.setState({ races: [] });
+      useRemoteStore.setState({ races: [], raceViewModels: {} });
     });
     await renderHome();
     expect(rowIndexOf('普通已完成对话')).toBeLessThan(rowIndexOf('赛马宿主对话'));

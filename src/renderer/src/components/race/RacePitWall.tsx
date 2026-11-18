@@ -17,6 +17,7 @@ import { useEffect } from 'react';
 import { isWorkStage, stageAccumulatedMs, type RaceRole, type RaceStage, type RacerRole } from '@shared/race';
 import {
   pitRolesForStageView,
+  resolveRaceStageElapsedMs,
   roleStatusForStageView,
   type RaceViewModel,
 } from '@shared/raceViewModel';
@@ -129,16 +130,21 @@ function RacePitChip({
 
 /** 阶段计时：已落账累计 + 在飞窗实时增量（停表/回看保留累计值，不闪 0）。 */
 function PitStageElapsed({
-  accumulatedMs,
-  since,
+  race,
+  stage,
   live,
 }: {
-  accumulatedMs: number;
-  since?: number;
+  race: RaceViewModel;
+  stage: RaceStage;
   live: boolean;
 }): JSX.Element | null {
-  const now = useRaceNow(live && since != null);
-  const totalMs = accumulatedMs + (since != null ? Math.max(0, now - since) : 0);
+  const ticking = live && race.stage === stage && race.stageClock.running && race.stageClock.startedAt != null;
+  const now = useRaceNow(ticking);
+  const totalMs = live && race.stage === stage
+    ? resolveRaceStageElapsedMs(race, stage, now)
+    : isWorkStage(stage)
+      ? stageAccumulatedMs(race.stats, stage)
+      : 0;
   if (totalMs <= 0) return null;
   return <span className="tabular-nums">{fmtElapsed(totalMs)}</span>;
 }
@@ -157,7 +163,7 @@ function RacePitMeta({ race, stage, live }: { race: RaceViewModel; stage: RaceSt
       {(since != null || accumulatedMs > 0) && (
         <span className="flex items-center gap-1">
           <span className="text-ink-faint">{t('racePitStageElapsed')}</span>
-          <PitStageElapsed accumulatedMs={accumulatedMs} since={since} live={live} />
+          <PitStageElapsed race={race} stage={stage} live={live} />
         </span>
       )}
       {stats && (

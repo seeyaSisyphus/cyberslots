@@ -413,7 +413,19 @@ export function buildRaceViewModel(
     ...(g.auditOverridden ? { auditOverridden: true } : {}),
     repairRound: g.repairRound,
     maxRepairRounds: g.maxRepairRounds,
-    ...(g.repairHistory ? { repairHistory: g.repairHistory } : {}),
+    ...(g.repairHistory
+      ? {
+          repairHistory: includeBodies
+            ? g.repairHistory
+            : g.repairHistory.map((r) => ({
+                ...r,
+                trigger: { passed: r.trigger.passed, issues: r.trigger.issues },
+                ...(r.outcome
+                  ? { outcome: { passed: r.outcome.passed, issues: r.outcome.issues } }
+                  : {}),
+              })),
+        }
+      : {}),
     ...(staticMeta.repairReviewRound !== undefined ? { repairReviewRound: staticMeta.repairReviewRound } : {}),
     roles,
     sessions: { ...g.sessions },
