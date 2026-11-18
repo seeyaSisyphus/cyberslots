@@ -110,17 +110,20 @@ function createHarness() {
     ) => Promise<EngineAdapter>;
   };
 
-  vi.spyOn(smInternal, 'buildAdapter').mockImplementation(
+    const cancels = new Map<string, ReturnType<typeof vi.fn>>();
+    vi.spyOn(smInternal, 'buildAdapter').mockImplementation(
     async (meta: SessionMeta, _resumeSessionId?: string, _startupFacts?: unknown, adapterEpoch = 0) => {
       const sink = smInternal.adapterEventSink(meta.id, adapterEpoch);
       sinks.set(meta.id, sink);
+      const cancelSpy = vi.fn(async () => undefined);
+      cancels.set(meta.id, cancelSpy);
       return {
         commandsReady: Promise.resolve(),
         start: async () => ({ engineSessionId: `kimi-${meta.id}` }),
         prompt: async () => {
           sink({ type: 'turn.started', turnId: 1 });
         },
-        cancel: async () => undefined,
+        cancel: cancelSpy,
         setModel: async () => undefined,
         setMode: async () => undefined,
         setPlanMode: async () => undefined,
@@ -135,7 +138,7 @@ function createHarness() {
   raceManager.setRemoteEmitter((raceId, event) => {
     events.push({ raceId, event });
   });
-  return { sm, raceManager, sinks, events };
+  return { sm, raceManager, sinks, events, cancels };
 }
 
 function registerRace(raceManager: RaceManager, group: RaceGroup): void {
@@ -257,5 +260,93 @@ describe('RaceManager · awaitingBgDrain 运行态同步与清理', () => {
     expect(raceManager.get('race-2')?.bgDrainSessions).toBeUndefined();
     expect(events.filter((e) => e.event.type === 'race.bgDrain' && !e.event.awaiting)).toHaveLength(0);
     unsub();
+  });
+
+  it('空闲会话在 awaitingBgDrain 期间调 cancelTurn：立刻按 cancelled 结算且不透传 adapter.cancel 污染下一回合', async () => {
+    const { sm, raceManager, sinks, cancels } = createHarness();
+    const meta = await sm.createRaceRole({
+      raceId: 'race-cancel-bg',
+      title: 'builder',
+      engine: 'claude',
+      cwd: state.dir,
+      modelId: 'sonnet',
+    });
+
+    const race = {
+      id: 'race-cancel-bg',
+      prompt: 'fix bug',
+      cwd: state.dir,
+      roles: {
+        racerA: { engine: 'claude', modelId: 'sonnet' },
+        racerB: { engine: 'codex', modelId: 'gpt-5' },
+        judge: { engine: 'claude', modelId: 'sonnet' },
+        builder: { engine: 'claude', modelId: 'sonnet' },
+        auditor: { engine: 'codex', modelId: 'gpt-5' },
+      },
+      stage: 'building',
+      sessions: { builder: meta.id },
+      finalPlanVersion: 1,
+      annotations: [],
+      repairRound: 0,
+      maxRepairRounds: 3,
+      createdAt: 1,
+      updatedAt: 1,
+    } as unknown as RaceGroup;
+    registerRace(raceManager, race);
+
+    const settled = vi.fn();
+    const unsub = raceManager.onTurnEnded(meta.id, settled);
+    await raceManager.prompt(meta.id, 'implement');
+    sinks.get(meta.id)!({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true });
+    sinks.get(meta.id)!({ type: 'session.status', status: 'idle' });
+    expect(sm.isSessionBusy(meta.id)).toBe(false);
+    expect(raceManager.isAwaitingBgDrain(meta.id)).toBe(true);
+
+    raceManager.cancelTurn(meta.id);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(cancels.get(meta.id)).not.toHaveBeenCalled();
+    expect(raceManager.isAwaitingBgDrain(meta.id)).toBe(false);
+    expect(settled).toHaveBeenCalledTimes(1);
+    expect(settled.mock.calls[0]?.[0]).toBe('cancelled');
+    unsub();
+  });
+
+  it('SessionManager.messageStampForRemote 在 pendingEvict 异步落盘窗口期间返回权威 rev 且覆盖 cold journal', async () => {
+    const { sm } = createHarness();
+    const meta = await sm.createRaceRole({
+      raceId: 'race-stamp',
+      title: 'auditor',
+      engine: 'kimi',
+      cwd: state.dir,
+      modelId: 'k3.1-pro',
+    });
+    const store = (sm as unknown as {
+      messageStore: {
+        fold(id: string, ev: EngineEvent): unknown;
+        evict(id: string): Promise<void>;
+      };
+    }).messageStore;
+    store.fold(meta.id, { type: 'turn.started', turnId: 1 });
+    store.fold(meta.id, { type: 'text.delta', turnId: 1, text: 'working' });
+    const residentStamp = sm.messageStampForRemote(meta.id);
+    expect(residentStamp).toMatch(/^r\d+$/);
+
+    const evictPromise = store.evict(meta.id);
+    // While async disk write is in flight, stamp stays authoritative rev rather than regressing to '0'/stale file
+    expect(sm.messageStampForRemote(meta.id)).toBe(residentStamp);
+    await evictPromise;
+
+    const coldStamp = sm.messageStampForRemote(meta.id);
+    expect(coldStamp).toBeDefined();
+    expect(coldStamp).not.toBe('0');
+
+    // Appending a journal file in cold state changes the stamp immediately
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(join(state.dir, 'messages', `${meta.id}.journal.jsonl`), '{"op":"noop"}\n', 'utf8');
+    const journaledStamp = sm.messageStampForRemote(meta.id);
+    expect(journaledStamp).toContain('+j');
+    expect(journaledStamp).not.toBe(coldStamp);
   });
 });
