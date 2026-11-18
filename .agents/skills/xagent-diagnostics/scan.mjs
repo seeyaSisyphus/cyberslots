@@ -9,9 +9,10 @@
  *   node scan.mjs [--dir <userData或logs目录>] [--days N] [--all] [--json] [--selftest]
  */
 
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const KNOWN_EVENTS = [
   'task.spawned',
@@ -57,6 +58,8 @@ const KNOWN_EVENT_SET = new Set(KNOWN_EVENTS);
 const FORBIDDEN_KEY_SET = new Set(FORBIDDEN_KEYS);
 const RELEASE_SLA_MS = 5 * 60_000;
 
+const SLOT_HOME_RE = /^(.*?[\\/]+CyberSlots)(?:[\\/]+[^\\/]+[\\/]+accounts[\\/]+slot-[^\\/]+)(?:[\\/]|$)/;
+
 function readPointer(file) {
   try {
     if (!existsSync(file)) return undefined;
@@ -68,28 +71,89 @@ function readPointer(file) {
   }
 }
 
-function resolveLogsDir(explicitDir) {
+function safeHomedir() {
+  try {
+    return homedir();
+  } catch {
+    return '';
+  }
+}
+
+function safeRealHomedir() {
+  try {
+    return userInfo().homedir || '';
+  } catch {
+    return '';
+  }
+}
+
+function platformUserDataDir(platform, targetHome, env) {
+  if (platform === 'linux') {
+    const cfg = env?.XDG_CONFIG_HOME || (targetHome ? join(targetHome, '.config') : '');
+    return cfg ? join(cfg, 'CyberSlots') : undefined;
+  }
+  if (platform === 'darwin') {
+    return targetHome ? join(targetHome, 'Library', 'Application Support', 'CyberSlots') : undefined;
+  }
+  const appData = env?.APPDATA || (targetHome ? join(targetHome, 'AppData', 'Roaming') : '');
+  return appData ? join(appData, 'CyberSlots') : undefined;
+}
+
+function buildDataDirCandidates(opts = {}) {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const home = opts.home ?? (opts.env ? ((platform === 'win32' ? (env.USERPROFILE || env.HOME) : env.HOME) || '') : safeHomedir());
+  const realHome = opts.realHome !== undefined ? opts.realHome : safeRealHomedir();
+  const cwd = opts.cwd ?? process.cwd();
+
+  const candidates = [];
+  const seen = new Set();
+  const add = (dir) => {
+    if (!dir || seen.has(dir)) return;
+    seen.add(dir);
+    candidates.push(dir);
+  };
+  const addWithPointer = (baseDir) => {
+    if (!baseDir) return;
+    add(readPointer(join(baseDir, 'data-path.json')));
+    add(baseDir);
+  };
+
+  // a) Slot-isolated HOME / XDG_CONFIG_HOME / APPDATA ancestor extraction
+  for (const raw of [env.XDG_CONFIG_HOME, env.APPDATA, env.HOME, home]) {
+    if (typeof raw !== 'string' || !raw) continue;
+    const m = SLOT_HOME_RE.exec(raw);
+    if (m) addWithPointer(m[1]);
+  }
+
+  // b) Current env platform userData
+  addWithPointer(platformUserDataDir(platform, home, env));
+
+  // c) OS passwd real home fallback
+  if (typeof realHome === 'string' && realHome && realHome !== home) {
+    addWithPointer(platformUserDataDir(platform, realHome, undefined));
+  }
+
+  // d) Repo dev fallback
+  if (cwd) {
+    add(readPointer(join(cwd, '.data-path.json')));
+    add(cwd);
+  }
+
+  return candidates;
+}
+
+function resolveLogsDir(explicitDir, opts = {}) {
   if (explicitDir) {
     if (!existsSync(explicitDir)) throw new Error(`--dir 目录不存在: ${explicitDir}`);
     return basename(explicitDir).toLowerCase() === 'logs' ? explicitDir : join(explicitDir, 'logs');
   }
-  let def;
-  if (process.platform === 'linux') {
-    def = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'CyberSlots');
-  } else if (process.platform === 'darwin') {
-    def = join(homedir(), 'Library', 'Application Support', 'CyberSlots');
-  } else {
-    def = join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'CyberSlots');
+  const candidates = buildDataDirCandidates(opts);
+  for (const c of candidates) {
+    const logs = join(c, 'logs');
+    if (existsSync(logs)) return logs;
   }
-  const candidates = [];
-  const p1 = readPointer(join(def, 'data-path.json'));
-  if (p1) candidates.push(join(p1, 'logs'));
-  candidates.push(join(def, 'logs'));
-  const p2 = readPointer(join(process.cwd(), '.data-path.json'));
-  if (p2) candidates.push(join(p2, 'logs'));
-  candidates.push(join(process.cwd(), 'logs'));
-  for (const c of candidates) if (existsSync(c)) return c;
-  throw new Error(`未找到 CyberSlots 日志目录（已探测 ${def} 等），请用 --dir 显式指定`);
+  throw new Error(`未找到 CyberSlots 日志目录（已探测 ${candidates[0] ?? '未知路径'} 等），请用 --dir 显式指定`);
 }
 
 function parseTimestampMs(raw) {
@@ -322,7 +386,83 @@ function runSelftest() {
       throw new Error(`selftest expected invariant ${inv} violation to trigger, got [${[...hitInvariants].join(',')}]`);
     }
   }
-  console.log('[xagent-diagnostics] selftest passed (clean=0 violations, bad caught I2,I3,I4,I5,I6,I7,I8,I9,I10)');
+
+  // 3. Slot-isolated HOME / XDG_CONFIG_HOME & cross-platform logsDir resolution
+  const tmp = mkdtempSync(join(tmpdir(), 'cs-xagent-selftest-'));
+  try {
+    const slotRoot = join(tmp, 'host', '.config', 'CyberSlots');
+    const slotLogs = join(slotRoot, 'logs');
+    const slotHome = join(slotRoot, 'antigravity', 'accounts', 'slot-8', 'home');
+    const slotXdg = join(slotHome, '.config');
+    const decoyCwd = join(tmp, 'decoy-repo');
+    mkdirSync(slotLogs, { recursive: true });
+    mkdirSync(slotXdg, { recursive: true });
+    mkdirSync(join(decoyCwd, 'logs'), { recursive: true });
+
+    const resolvedSlot = resolveLogsDir(undefined, {
+      platform: 'linux',
+      env: { HOME: slotHome, XDG_CONFIG_HOME: slotXdg },
+      home: slotHome,
+      realHome: join(tmp, 'unused-real'),
+      cwd: decoyCwd,
+    });
+    if (resolvedSlot !== slotLogs) {
+      throw new Error(`selftest expected slot-isolated HOME to resolve ${slotLogs}, got ${resolvedSlot}`);
+    }
+
+    const slotRootMigrated = join(tmp, 'host-migrated', '.config', 'CyberSlots');
+    const migratedLogs = join(tmp, 'migrated-data', 'logs');
+    const slotHomeMigrated = join(slotRootMigrated, 'antigravity', 'accounts', 'slot-3', 'home');
+    mkdirSync(join(slotRootMigrated, 'logs'), { recursive: true });
+    mkdirSync(migratedLogs, { recursive: true });
+    mkdirSync(slotHomeMigrated, { recursive: true });
+    writeFileSync(join(slotRootMigrated, 'data-path.json'), JSON.stringify({ dataDir: join(tmp, 'migrated-data') }));
+    const resolvedMigrated = resolveLogsDir(undefined, {
+      platform: 'linux',
+      env: { HOME: slotHomeMigrated },
+      home: slotHomeMigrated,
+      realHome: '',
+      cwd: decoyCwd,
+    });
+    if (resolvedMigrated !== migratedLogs) {
+      throw new Error(`selftest expected slot pointer to resolve ${migratedLogs}, got ${resolvedMigrated}`);
+    }
+
+    const customHome = join(tmp, 'custom-home');
+    const realHome = join(tmp, 'passwd-home');
+    const realLogs = join(realHome, '.config', 'CyberSlots', 'logs');
+    mkdirSync(customHome, { recursive: true });
+    mkdirSync(realLogs, { recursive: true });
+    const resolvedReal = resolveLogsDir(undefined, {
+      platform: 'linux',
+      env: { HOME: customHome },
+      home: customHome,
+      realHome,
+      cwd: decoyCwd,
+    });
+    if (resolvedReal !== realLogs) {
+      throw new Error(`selftest expected realHome fallback to resolve ${realLogs}, got ${resolvedReal}`);
+    }
+
+    const macHome = join(tmp, 'mac-home');
+    const macLogs = join(macHome, 'Library', 'Application Support', 'CyberSlots', 'logs');
+    const winAppData = join(tmp, 'win-appdata');
+    const winLogs = join(winAppData, 'CyberSlots', 'logs');
+    mkdirSync(macLogs, { recursive: true });
+    mkdirSync(winLogs, { recursive: true });
+    const resolvedMac = resolveLogsDir(undefined, { platform: 'darwin', env: {}, home: macHome, realHome: '', cwd: decoyCwd });
+    if (resolvedMac !== macLogs) {
+      throw new Error(`selftest expected darwin logsDir ${macLogs}, got ${resolvedMac}`);
+    }
+    const resolvedWin = resolveLogsDir(undefined, { platform: 'win32', env: { APPDATA: winAppData }, home: join(tmp, 'win-home'), realHome: '', cwd: decoyCwd });
+    if (resolvedWin !== winLogs) {
+      throw new Error(`selftest expected win32 logsDir ${winLogs}, got ${resolvedWin}`);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  console.log('[xagent-diagnostics] selftest passed (clean=0 violations, bad caught I2,I3,I4,I5,I6,I7,I8,I9,I10, slot-home resolved)');
 }
 
 function main() {
@@ -376,7 +516,15 @@ function main() {
   if (!report.ok) process.exit(1);
 }
 
-const isEntry = import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('scan.mjs');
-if (isEntry) {
+function isMainEntry() {
+  try {
+    if (!process.argv[1]) return false;
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainEntry()) {
   main();
 }
