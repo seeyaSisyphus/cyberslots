@@ -1,5 +1,16 @@
 # 更新记录
 
+> 🆕 **2026-11-18 追加（browser / computer 工具层错误扫描 5 项根因收口 —— 友好键名补 OEM 标点与末尾 `++` · xdotool 同坐标死等 · 侧车停机误报与并发启动竞态 · 导航期 CDP 错误分级 · 诊断脚本槽位隔离定位，功能设计遗漏补齐 + 纯 bug 修复，详见 [index.md](index.md) 与 [04-features/04-32-computer-use.md](04-features/04-32-computer-use.md) 同日条目）**：用户先跑 `/browser-computer-errors` 扫描两层工具日志，再要求「全部处理好」。保留期全量日志（15 个分片，2026-11-04 ~ 2026-11-18）命中 77 条，补查 `web.*` / `renderer-*` 盲区后定位 5 项。判据：键名表只按字母 / 数字 / `f1`–`f24` / 编辑键规划属**功能设计遗漏**（补 12 组 OEM 标点 + 小键盘键名 + 剥离下划线 + 末尾 `++` 归一，双端同批）；其余 4 项为**纯 bug**。落地：
+> - **① 双端友好键名同表**：`DesktopSidecar.py` / `DesktopSidecar.cs` 补标点与小键盘键、查表剥离下划线（`Page_Down` ≡ `pagedown`）、`_split_friendly_tokens` / `SplitFriendlyTokens` 归一末尾 `++`（`ctrl+` 仍报空键、`ctrl++a` 仍是 `Ctrl+Shift+A`）。
+> - **② 去 `--sync`**：`xdotool mousemove --sync` 等的是指针**离开**原坐标，指针已在目标点即死等 4s（13 次超时全部同坐标），改 `_mousemove_argv` 去 `--sync` 且负坐标插 `--`。
+> - **③ 侧车生命周期**：`exit` 回调先判 `this.child === child`，主动 `stop()` 只记 debug、不 `rejectAll` / 不调 `exitHook`（9 次正常退出此前被当崩溃）；`ensure()` 用 `ensureInFlight` 合并并发启动等待（根除「受管桌面未就绪：starting」）+ `lifecycleGen` 防跨代回写。
+> - **④ 导航期 CDP 分级**：`benignNavigationCdpError()` 白名单识别上下文销毁类错误，降 `debug` 并回固定协议常量（零 `err.message` / URL / token 透传），消除 13 条跳转噪音。
+> - **⑤ 诊断脚本**：三个 `scan.mjs` 按「槽位祖先（含 `data-path.json`）→ 平台 userData → OS realHome → 仓库兜底」定位数据目录，根除槽位隔离下回落陈旧 `./logs` 假报 0 命中；另补 `method=` 明细与 `--selftest`。
+> - **⑥ 验证**：定向 7 文件 **173 例全绿**、三个 `--selftest` 9 / 23 / 23 项全绿、`arch-budget-guard` OK、`oxlint` 定向 0 error、`npm run typecheck` 四段 exit 0；按契约 417 **未跑全量**；真机桌面键鼠与 Windows 侧车**待用户实测**。
+> - **行为口诀**：**「键名双端同表、查表先剥下划线；指针已到位就别 `--sync`；自己停的不算崩；导航炸上下文只降噪；脚本先问宿主在哪」**（避坑模式见 [bug-patterns](../bug-patterns/index.md) BP-COMPUTER-001/002、BP-BROWSER-008、BP-PROC-009）。
+>
+> 最后更新：2026-11-18（**browser / computer 工具层 5 项根因收口** —— 标点键与 `++` 组合键双端对齐 · xdotool 去 `--sync` · 停机误报与启动竞态根治 · 导航期 CDP 错误分级 · 诊断脚本槽位隔离定位 · 定向 7 文件 173 例全绿，待用户实测）
+
 > 🆕 **2026-11-18 追加（手机端「添加文件」选到图片不再报格式不支持 —— 文档入口按类型自动分流进图片草稿桶 · 五处入口同源接线 · 伪装媒体仍拒收，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-68-mobile-image-attachments.md](04-features/04-68-mobile-image-attachments.md)）**：手机端 ＋ 菜单「添加文件」（系统文件管理器）里选到图片被提示「不支持该文件类型」，同一张图走「相册图片」通道正常。判据：**功能设计遗漏** —— 「添加文件」的 `DRAFT_DOCUMENT_ACCEPT` 为防 Android 把文档选择器劫持成 Photo Picker 而只列非媒体 MIME（契约 468），但文件管理器里仍能选到图片，`addDocumentFiles` 又只放行 `'document'`；桌面端单入口内部按 `IMAGE_RE` 自动分流，手机端漏了对齐。与引擎无关（拦在入草稿阶段，任何引擎都到不了）。
 > - **① 共享判据**：`isRoutableImageFile`（`mobile/src/services/images.ts`）—— 白名单 `'image'` 放行、`'document'` 不放行，其余只认可转码图片扩展名或无扩展名 `image/*`，伪装成 `image/*` 的 `.exe` / `.zip` 一律拒收。
 > - **② 入口分流**：`addDocumentFiles` 新增可选 `imageTarget`，先拆图片整批交 `addImageFiles`（canvas 压缩 + 引擎感知配额），其余仍走文档白名单 / 张数 / 体积判据；只选图片时不再误报也不占文档额度。
