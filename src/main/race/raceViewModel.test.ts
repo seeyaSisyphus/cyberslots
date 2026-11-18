@@ -1,0 +1,206 @@
+import { describe, expect, it, vi } from 'vitest';
+
+import type { RaceGroup } from '@shared/race';
+import type { SessionMeta, UnifiedMessage } from '@shared/types';
+import type { SessionQueryPort } from '../app/sessionPort';
+import {
+  RaceViewModelProjector,
+  RaceViewPushCoalescer,
+  buildRaceViewModel,
+  clearRaceViewModelCacheForTest,
+} from './raceViewModel';
+
+function makeGroup(overrides: Partial<RaceGroup> = {}): RaceGroup {
+  return {
+    id: 'r1',
+    prompt: 'implement feature',
+    cwd: '/secret/worktree',
+    parentSessionId: 'host-1',
+    roles: {
+      racerA: { engine: 'codex', modelId: 'gpt-5' },
+      racerB: { engine: 'kimi', modelId: 'k3' },
+      racerC: { engine: 'claude', modelId: 'sonnet' },
+      judge: { engine: 'codex', modelId: 'gpt-5' },
+      builder: { engine: 'dsh', modelId: 'm1', agentPreset: 'minimal' },
+      auditor: { engine: 'omp', modelId: 'deepseek' },
+    },
+    stage: 'planning',
+    sessions: { racerA: 'sa', racerB: 'sb' },
+    artifacts: { planA: 'TOP_SECRET_PLAN_BODY' },
+    finalPlan: 'TOP_SECRET_FINAL_PLAN',
+    finalPlanVersion: 1,
+    annotations: ['annotation body'],
+    audit: { passed: true, issues: [], body: 'TOP_SECRET_AUDIT_BODY' },
+    contextSeed: 'TOP_SECRET_CONTEXT_SEED',
+    repairRound: 0,
+    maxRepairRounds: 3,
+    revision: 2,
+    createdAt: 100,
+    updatedAt: 200,
+    ...overrides,
+  };
+}
+
+function meta(id: string, status: SessionMeta['status'], updatedAt = 10): SessionMeta {
+  return {
+    id,
+    engine: 'codex',
+    title: id,
+    cwd: '/secret/worktree',
+    chatMode: 'work',
+    modelId: 'gpt-5',
+    permissionMode: 'default',
+    planMode: true,
+    status,
+    createdAt: 1,
+    updatedAt,
+    pinned: false,
+  };
+}
+
+describe('main raceViewModel · buildRaceViewModel', () => {
+  it('includeBodies=false（远程口径）严格剥离正文与本地 cwd，includeBodies=true（桌面口径）完整保留', () => {
+    const g = makeGroup({
+      preJudgeRecommendation: { strategy: 'adoptA', summary: 'A is safer', detail: 'TOP_SECRET_PREJUDGE_DETAIL' },
+    });
+    const sessions: Partial<SessionQueryPort> = {
+      metaOf: (id) => (id === 'sa' ? meta('sa', 'running', 50) : undefined),
+      getMessages: () => [],
+    };
+
+    const remoteVm = buildRaceViewModel(g, sessions, {
+      includeBodies: false,
+      readClaudeAliases: () => ({ sonnet: { actualId: 'claude-4', label: 'Claude 4 Gateway' } }),
+    });
+    const serialized = JSON.stringify(remoteVm);
+    expect(serialized).not.toContain('TOP_SECRET');
+    expect(serialized).not.toContain('/secret/worktree');
+    expect(remoteVm.bodies).toBeUndefined();
+    expect(remoteVm.artifacts.planA).toBe(true);
+    expect(remoteVm.roleViews.racerC?.displayModelLabel).toBe('Claude 4 Gateway');
+    expect(remoteVm.activeAt).toBe(50);
+
+    const desktopVm = buildRaceViewModel(g, sessions, { includeBodies: true });
+    expect(desktopVm.cwd).toBe('/secret/worktree');
+    expect(desktopVm.bodies?.artifacts?.planA).toBe('TOP_SECRET_PLAN_BODY');
+    expect(desktopVm.bodies?.finalPlan).toBe('TOP_SECRET_FINAL_PLAN');
+    expect(desktopVm.bodies?.auditBody).toBe('TOP_SECRET_AUDIT_BODY');
+    expect(desktopVm.bodies?.preJudgeDetail).toBe('TOP_SECRET_PREJUDGE_DETAIL');
+    expect(desktopVm.bodies?.contextSeed).toBe('TOP_SECRET_CONTEXT_SEED');
+  });
+
+  it('主进程算价门卫：进行期或 interrupted+liveBusy 不调用 sessionUsageCost；done / 定格 interrupted 调用', () => {
+    const sessionUsageCost = vi.fn(() => ({
+      costUsd: 1.5,
+      costPartial: false,
+      byModel: [],
+      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0 },
+      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
+    }));
+    const sessions: Partial<SessionQueryPort> = {
+      metaOf: (id) => (id === 'sa' ? meta('sa', 'running') : id === 'sb' ? meta('sb', 'idle') : undefined),
+      getMessages: () => [],
+      sessionUsageCost,
+    };
+
+    // 进行期不调用算价
+    buildRaceViewModel(makeGroup({ stage: 'building' }), sessions);
+    expect(sessionUsageCost).not.toHaveBeenCalled();
+
+    // interrupted 但 sa 仍在 running → sa 跳过算价，sb（非 liveBusy）允许算价
+    const halted = buildRaceViewModel(makeGroup({ stage: 'planning', interrupted: true }), sessions);
+    expect(halted.roleViews.racerA?.costUsd).toBeUndefined();
+    expect(halted.roleViews.racerB?.costUsd).toBe(1.5);
+    expect(sessionUsageCost).toHaveBeenCalledTimes(1);
+    expect(sessionUsageCost).toHaveBeenCalledWith('sb');
+
+    // done 终态全部结算
+    sessionUsageCost.mockClear();
+    const done = buildRaceViewModel(makeGroup({ stage: 'done' }), sessions);
+    expect(done.roleViews.racerA?.costUsd).toBe(1.5);
+    expect(done.roleViews.racerB?.costUsd).toBe(1.5);
+  });
+
+  it('LRU 摘要缓存命中相同 stamp 时跳过重复消息扫描，cleanup 后重新扫描', () => {
+    clearRaceViewModelCacheForTest();
+    let stamp = 'r1';
+    const getMessages = vi.fn(
+      () => [{ kind: 'text', id: 'm1', turnId: 1, text: 'hello', streaming: false, createdAt: 10 }] as UnifiedMessage[],
+    );
+    const sessions: Partial<SessionQueryPort> = {
+      metaOf: () => meta('sa', 'running'),
+      messageStampForRemote: () => stamp,
+      getMessages,
+    };
+    const g = makeGroup({ sessions: { racerA: 'sa' } });
+    const v1 = buildRaceViewModel(g, sessions);
+    const v2 = buildRaceViewModel(g, sessions);
+    expect(v1.roleViews.racerA?.activity).toBe('hello');
+    expect(v2.roleViews.racerA?.activity).toBe('hello');
+    expect(getMessages).toHaveBeenCalledTimes(1);
+
+    stamp = 'r2';
+    buildRaceViewModel(g, sessions);
+    expect(getMessages).toHaveBeenCalledTimes(2);
+
+    clearRaceViewModelCacheForTest();
+    buildRaceViewModel(g, sessions);
+    expect(getMessages).toHaveBeenCalledTimes(3);
+  });
+
+  it('projector 严格单调递增 seq，currentHead 查询不跳号，bumpEpoch 切换代际', () => {
+    let now = 5000;
+    const projector = new RaceViewModelProjector({ getMessages: () => [] }, { initialEpoch: 10, now: () => now });
+    const g = makeGroup({ revision: 3 });
+
+    const q0 = projector.projectCurrent(g);
+    expect(q0.head).toEqual({ producerEpoch: 10, seq: 0, revision: 3 });
+
+    const p1 = projector.projectNext(g);
+    const p2 = projector.projectNext(g);
+    expect(p1.head).toEqual({ producerEpoch: 10, seq: 1, revision: 3 });
+    expect(p2.head).toEqual({ producerEpoch: 10, seq: 2, revision: 3 });
+
+    const q2 = projector.projectCurrent(g);
+    expect(q2.head).toEqual({ producerEpoch: 10, seq: 2, revision: 3 });
+
+    now = 9999;
+    projector.bumpEpoch();
+    const p3 = projector.projectNext(g);
+    expect(p3.head).toEqual({ producerEpoch: 9999, seq: 1, revision: 3 });
+  });
+
+  it('push coalescer 对高频事件做 250ms 尾沿合并，关键事件零延迟冲刷并取消挂起定时器', () => {
+    vi.useFakeTimers();
+    try {
+      const flushed: Array<{ raceId: string; type: string }> = [];
+      const coalescer = new RaceViewPushCoalescer({
+        windowMs: 250,
+        onFlush: (raceId, event) => flushed.push({ raceId, type: event.type }),
+      });
+
+      coalescer.schedule('r1', { type: 'race.timer', stageAt: 10 });
+      coalescer.schedule('r1', { type: 'race.sync' });
+      coalescer.schedule('r1', { type: 'race.roleTimer', roleAt: { racerA: 12 } });
+      expect(flushed).toEqual([]);
+
+      vi.advanceTimersByTime(249);
+      expect(flushed).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(flushed).toEqual([{ raceId: 'r1', type: 'race.roleTimer' }]);
+
+      // 关键事件立即冲刷并清窗，避免后续重复定时冲刷
+      coalescer.schedule('r1', { type: 'race.timer', stageAt: 20 });
+      coalescer.schedule('r1', { type: 'race.stage', stage: 'judging' });
+      expect(flushed).toEqual([
+        { raceId: 'r1', type: 'race.roleTimer' },
+        { raceId: 'r1', type: 'race.stage' },
+      ]);
+      vi.advanceTimersByTime(300);
+      expect(flushed).toHaveLength(2);
+      coalescer.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

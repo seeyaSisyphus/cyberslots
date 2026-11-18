@@ -1,0 +1,641 @@
+/**
+ * raceViewModel — 赛马跨端只读权威投影（RaceViewModel）与界面动作表（单一真源）。
+ *
+ * 设计目标：
+ *  1. 主进程按当前 `RaceGroup` + `SessionQueryPort` + 时钟与防抖序列构建 `RaceViewModel`，
+ *     桌面渲染层（raceStore）与手机 PWA（remoteStore）仅做单调快照消费与视图呈现；
+ *  2. `status` 与 `backgroundPending` 严格正交（契约 569/339）：后台挂起时 `memberStatus`
+ *     恒为 `'running'` 并保持 `backgroundPending: true`；`failed`（初审降级）保持 `'stopped'`；
+ *  3. `resolveRaceSurfaceActions` 纯表收敛 `topbar / banner / laneHeader / stageBody / pill`
+ *     跨端显隐与让位语义，同时完整保留平台既有刻意差异（契约 94/271/516/74）。
+ *
+ * 依赖纪律（R2 / D1）：只依赖 `@shared/*` 类型与纯函数，绝不引入 electron / react /
+ * zustand / DOM / 主进程模块。
+ */
+
+import type { RaceHandoverReceipt } from './raceContext';
+import { raceAvailableCommands, raceCommandAllowed, type RaceCommand } from './raceMachine';
+import { isRaceRoleLiveBusy, raceMemberStatus, type RaceMemberStatus } from './raceMemberStatus';
+import {
+  RACE_ROLES,
+  RACER_ROLES,
+  allTuneableRoles,
+  isTerminalStage,
+  preJudgeFailed,
+  raceAwaitingDecision,
+  raceOutcome,
+  raceResumeDirectly,
+  raceTerminalNeedsAttention,
+  tuneableRolesForStage,
+  type RaceAdoptStrategy,
+  type RaceArtifacts,
+  type RaceGroup,
+  type RaceOutcome,
+  type RacePreJudgeMode,
+  type RaceRepairRound,
+  type RaceRole,
+  type RaceStage,
+  type RaceStats,
+  type RacerRole,
+} from './race';
+import { raceNoticeSignature } from './raceNotice';
+import { raceCircuitRank, racePitRolesForStage, raceStageRank } from './raceRoleState';
+import { racesForSession } from './raceSelect';
+import { repairReviewRound } from './raceTranscript';
+import { deriveRacePill, type RacePillActionKind, type RacePillKind } from './raceView';
+import type { EngineId, SessionStatus } from './types';
+
+export type RaceSurfacePlatform = 'desktop' | 'mobile';
+
+/** 单调有序快照信封头（主进程生成；客户端严格按 `(producerEpoch, seq)` 单调应用）。 */
+export interface RaceViewEnvelopeHead {
+  /** 主进程生产代际；主进程重启或重建投影器时递增，客户端发现新代际即重锚。 */
+  producerEpoch: number;
+  /** 本场赛马内的严格递增序列号（1, 2, 3...）。 */
+  seq: number;
+  /** 来自 `raceReducer` 持久状态的单调版本号。 */
+  revision: number;
+}
+
+/** 阶段级权威时钟状态。 */
+export interface RaceViewStageClock {
+  /** 当前是否有活跃 AI 在跑（未打断且无错误且处于工作环节）。 */
+  running: boolean;
+  /** 当前忙区间的墙钟起点（ms epoch）；停表时缺省。 */
+  startedAt?: number;
+  /** 主进程采样时刻本阶段已累计的总耗时（ms = 历史已落账 + 当前在飞）。 */
+  elapsedMs: number;
+  /** 跨端单调时钟身份键（`raceId:stage`）；切环节即换键重锚。 */
+  clockId: string;
+}
+
+/** 投影角色配置（不含主进程私有/路径明细；可按需要宽化 `TEngine`）。 */
+export interface RaceViewRoleConfig<TEngine extends string = EngineId> {
+  engine: TEngine;
+  modelId?: string;
+  effort?: string;
+  agentPreset?: string;
+  /** builder 会话一旦建立即锁定 dsh preset。 */
+  presetLocked?: boolean;
+}
+
+/** 角色实时只读视图（兼容 `RemoteRaceRoleView` 全部字段 + 权威动作/状态位）。 */
+export interface RaceRoleViewModel {
+  role: RaceRole;
+  /** 权威成员 4 态：`'running' | 'finished' | 'stopped' | 'waiting'`。
+   *  `backgroundPending` 下仍为 `'running'`；`failed`（初审降级）保持 `'stopped'`。 */
+  memberStatus: RaceMemberStatus;
+  /** 底层会话原始状态（如 `'error' | 'idle' | 'running' | 'closed'`）；无会话时缺省。 */
+  status?: SessionStatus;
+  /** 正交后台挂起标记（契约 569/339）：UI 据此维持星轨与停表保护。 */
+  backgroundPending?: boolean;
+  /** 最新活动一行摘要（在飞工具自带 `…`，已排除 turn_end 与宿主继承消息）。 */
+  activity?: string;
+  /** 当前实际阶段产物已落盘或整场已入终态（done）。 */
+  finished: boolean;
+  /** 当前实际阶段是否属于工作角色。 */
+  active: boolean;
+  /** 以失败降级收场（目前仅 AI 初审失败），UI 显示停止而非冲线/等待。 */
+  failed?: boolean;
+  /** 该选手是否已被剔除。 */
+  eliminated?: boolean;
+  /** 该角色是否已创建底层会话。 */
+  hasSession: boolean;
+  /** preset 是否因会话已创建而锁定。 */
+  presetLocked: boolean;
+  /** claude 别名展平后的模型展示名（无自定义映射时回落 modelId）。 */
+  displayModelLabel?: string;
+  /** 历史回合累计 token。 */
+  inputTokens?: number;
+  outputTokens?: number;
+  /** 主进程算价累计费用（仅终态或真定格打断后计算；未匹配费率时缺省）。 */
+  costUsd?: number;
+  /** 费用为下限（存在未匹配费率回合）。 */
+  costPartial?: boolean;
+  /** 上下文交接回执。 */
+  contextHandover?: RaceHandoverReceipt;
+  /** 角色当前在飞回合起点（主进程 `roleAt[role]`）。 */
+  turnStartedAt?: number;
+  /** 角色当前在飞回合已流逝时长（ms）。 */
+  turnElapsedMs?: number;
+  /** 跨端单调时钟身份键。 */
+  turnClockId?: string;
+  /** 角色在当前工作阶段累计 AI 用时（ms = 已落账 + 当前在飞）。 */
+  stageRoleDurationMs?: number;
+  /** 权威角色级动作许可（客户端不再自写判断）。 */
+  canStop: boolean;
+  canRetry: boolean;
+  canTune: boolean;
+  canEliminate: boolean;
+}
+
+/** 顶部横幅语义投影（错误 / 中断可恢复 / 反悔等）。 */
+export interface RaceBannerViewModel {
+  kind: 'none' | 'error' | 'halted' | 'restarted';
+  /** 即使当前优先展示错误横幅，底层仍存在可接管展示的中断/可调停横幅。 */
+  haltedAvailable: boolean;
+  message?: string;
+  canResumeDirectly: boolean;
+  canRevokeAdopt: boolean;
+  tuneableRoles: RaceRole[];
+}
+
+/** Pill 状态条权威语义（含跨端一致事实与 `roleError` 标记）。 */
+export interface RacePillViewModel {
+  kind: RacePillKind;
+  action: RacePillActionKind;
+  shortAction?: RacePillActionKind;
+  roleError: boolean;
+}
+
+/** 仅桌面本机 IPC 下发的完整 markdown/批注正文；远程中继一律省略。 */
+export interface RaceViewBodies {
+  artifacts?: RaceArtifacts;
+  finalPlan?: string;
+  annotations?: string[];
+  auditBody?: string;
+  preJudgeDetail?: string;
+  contextSeed?: string;
+}
+
+/** 赛马主只读视图模型（桌面与手机共用唯一结构源）。 */
+export interface RaceViewModel<TEngine extends string = EngineId> {
+  head: RaceViewEnvelopeHead;
+  id: string;
+  prompt: string;
+  /** 仅桌面本机投影附带工作目录；远程投影省略。 */
+  cwd?: string;
+  /** 仅桌面侧栏过滤所需工作区名；远程投影省略。 */
+  workspace?: string;
+  parentSessionId?: string;
+  stage: RaceStage;
+  circuitRank: number;
+  fillRank: number;
+  stageClock: RaceViewStageClock;
+  /** 兼容既有字段：与 `stageClock` 同源。 */
+  stageAt?: number;
+  stageElapsedMs?: number;
+  stageClockId?: string;
+  interrupted?: boolean;
+  error?: string;
+  outcomeKind?: RaceOutcome;
+  delivered?: boolean;
+  /** 是否处于真实无人阻塞运行态（用于双端首页/侧栏/总控台运行指示）。 */
+  running: boolean;
+  /** 终局需人工处理（修复预算耗尽未交付）。 */
+  needsAttention: boolean;
+  /** 被打断且可一键续跑。 */
+  canResumeDirectly: boolean;
+  /** judging 且等待人工选采纳策略（不含 AI 初审运行态；auto 模式若仍在评审按需让位）。 */
+  awaitingDecision: boolean;
+  /** judging 且已有最终方案等待定稿。 */
+  awaitingFinalize: boolean;
+  /** AI 初审是否正在运行中。 */
+  preJudgeReviewing: boolean;
+  preJudgeMode?: RacePreJudgeMode;
+  preJudgeRecommendation?: {
+    strategy: RaceAdoptStrategy;
+    summary: string;
+    hasDetail: boolean;
+  };
+  adoptStrategy?: RaceAdoptStrategy;
+  adoptComment?: string;
+  lastAnnotation?: string;
+  annotationsCount: number;
+  artifacts: Partial<Record<'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC', boolean>>;
+  finalPlanVersion: number;
+  hasFinalPlan: boolean;
+  audit?: {
+    passed: boolean;
+    issues: string[];
+    hasBody: boolean;
+  };
+  auditOverridden?: boolean;
+  repairRound: number;
+  maxRepairRounds: number;
+  repairHistory?: RaceRepairRound[];
+  /** 可点击回看的最近一轮已结束修复轮次号（`@shared/raceTranscript#repairReviewRound`）。 */
+  repairReviewRound?: number;
+  roles: Partial<Record<RaceRole, RaceViewRoleConfig<TEngine>>>;
+  sessions: Partial<Record<RaceRole, string>>;
+  eliminated: RaceRole[];
+  /** 当前赛马实际配置的角色有序列表（不含未启用的 racerC，含 preJudge 若启用）。 */
+  availableRoles: RaceRole[];
+  /** 当前实际阶段在赛场态势条上场的所有角色。 */
+  pitRoles: RaceRole[];
+  roleViews: Partial<Record<RaceRole, RaceRoleViewModel>>;
+  availableCommands: RaceCommand['type'][];
+  banner: RaceBannerViewModel;
+  pill: RacePillViewModel;
+  noticeSignature: string;
+  stats?: RaceStats;
+  modelLabels?: Record<string, string>;
+  /** 桌面本机按需直读的正文负载（远程投影禁止下发）。 */
+  bodies?: RaceViewBodies;
+  createdAt: number;
+  updatedAt: number;
+  activeAt?: number;
+}
+
+export interface ResolveRaceSurfaceOptions {
+  platform: RaceSurfacePlatform;
+  /** 是否已在当前视图手动关闭顶栏错误横幅（让中断可恢复横幅接管）。 */
+  errorDismissed?: boolean;
+}
+
+export interface RaceTopbarSurfaceActions {
+  canStopRace: boolean;
+  canTuneOverall: boolean;
+  showResume: boolean;
+  canRestartPlanning: boolean;
+}
+
+export interface RaceBannerSurfaceActions {
+  /** 是否展示错误横幅（`!!vm.error && !errorDismissed`）。 */
+  showError: boolean;
+  /** 是否展示打断恢复横幅（让位于错误横幅直至用户手动关闭错误横幅）。 */
+  showHalted: boolean;
+  showRevokeAdopt: boolean;
+  showResume: boolean;
+  showTuneStage: boolean;
+  openTuneViaModal: boolean;
+  tuneableRoles: RaceRole[];
+}
+
+export interface RaceLaneHeaderSurfaceActions {
+  showStop: boolean;
+  showRetry: boolean;
+  showTune: boolean;
+  showEliminate: boolean;
+  showSteer: boolean;
+}
+
+export interface RaceStageBodySurfaceActions {
+  primaryStage: RaceStage;
+  /** 契约 271 平台不对称：手机 `auditing` 阶段由 AuditCard 让位，桌面嵌入审计泳道。 */
+  auditCardMode: 'hidden' | 'embedded-lane' | 'verdict';
+  canAdopt: boolean;
+  canRevise: boolean;
+  canFinalize: boolean;
+  canRevokeAdopt: boolean;
+  canRestartPlanning: boolean;
+  canRerunJudge: boolean;
+  canOverrideAudit: boolean;
+  canAcceptPreJudge: boolean;
+  canDismissPreJudge: boolean;
+  /** 契约 74/516：手机双步 3s 武装确认，桌面弹窗确认。 */
+  abortConfirmMode: 'modal' | 'two-step-3s';
+  /** 契约 74/516：手机人工放行/剔除保持双步 3s 武装确认。 */
+  overrideConfirmMode: 'direct' | 'two-step-3s';
+  eliminateConfirmMode: 'direct' | 'two-step-3s';
+}
+
+export interface RacePillSurfaceActions {
+  visible: boolean;
+  kind: RacePillKind;
+  primaryAction: RacePillActionKind;
+  shortAction?: RacePillActionKind;
+  /** 契约 94 平台刻意差异：手机错误态下独立「继续」按钮仍可点；桌面单槽让位给「去处理」。 */
+  showIndependentResume: boolean;
+}
+
+export interface RaceSurfaceActions {
+  topbar: RaceTopbarSurfaceActions;
+  banner: RaceBannerSurfaceActions;
+  laneHeader: Partial<Record<RaceRole, RaceLaneHeaderSurfaceActions>>;
+  stageBody: RaceStageBodySurfaceActions;
+  pill: RacePillSurfaceActions;
+}
+
+const ROLE_ORDER: readonly RaceRole[] = [...RACE_ROLES, 'preJudge'];
+
+/** 纯表决策：根据权威 `RaceViewModel` 与平台/本地暂态计算各区域动作与让位关系。 */
+export function resolveRaceSurfaceActions<TEngine extends string>(
+  vm: RaceViewModel<TEngine>,
+  options: ResolveRaceSurfaceOptions,
+): RaceSurfaceActions {
+  const { platform, errorDismissed = false } = options;
+  const cmds = new Set(vm.availableCommands);
+  const done = isTerminalStage(vm.stage);
+  const showError = Boolean(vm.error && !errorDismissed);
+  const showHalted = (vm.banner.kind === 'halted' || vm.banner.haltedAvailable) && !showError;
+
+  const laneHeader: Partial<Record<RaceRole, RaceLaneHeaderSurfaceActions>> = {};
+  for (const role of ROLE_ORDER) {
+    const rv = vm.roleViews[role];
+    if (!rv) continue;
+    const isSteerableRole =
+      (role === 'builder' && (vm.stage === 'building' || vm.stage === 'repairing')) ||
+      (role === 'auditor' && vm.stage === 'auditing');
+    laneHeader[role] = {
+      showStop: rv.canStop,
+      showRetry: rv.canRetry,
+      showTune: rv.canTune,
+      showEliminate: rv.canEliminate,
+      showSteer:
+        isSteerableRole &&
+        !vm.interrupted &&
+        rv.hasSession &&
+        (rv.memberStatus === 'running' || Boolean(rv.backgroundPending)),
+    };
+  }
+
+  let auditCardMode: RaceStageBodySurfaceActions['auditCardMode'] = 'hidden';
+  if (vm.stage === 'auditing') {
+    auditCardMode = platform === 'mobile' ? 'hidden' : 'embedded-lane';
+  } else if (vm.audit || vm.auditOverridden) {
+    auditCardMode = 'verdict';
+  }
+
+  // 契约 94：桌面端角色会话 error 仍仅以编排错误/中断/决策口径决定 pill（不因单个在飞回合子误停覆盖主色）；
+  // 移动端因无桌面全泳道错误态可见性，`roleError` 升为 error 档，且额外保留独立可点的 `继续` 按钮。
+  const pillFacts =
+    platform === 'mobile'
+      ? vm.pill
+      : deriveRacePill({
+          stage: vm.stage,
+          error: vm.error,
+          interrupted: vm.interrupted,
+          awaitingDecision: vm.awaitingDecision,
+          awaitingFinalize: vm.awaitingFinalize,
+          terminalNeedsAttention: vm.needsAttention,
+          hasFinalPlan: vm.hasFinalPlan,
+          delivered: vm.delivered,
+        });
+
+  const pillVisible = vm.stage !== 'config' && (!done || vm.needsAttention);
+
+  return {
+    topbar: {
+      canStopRace: cmds.has('cancel'),
+      canTuneOverall: cmds.has('updateRole'),
+      showResume: vm.canResumeDirectly,
+      canRestartPlanning: cmds.has('restartPlanning'),
+    },
+    banner: {
+      showError,
+      showHalted,
+      showRevokeAdopt: vm.banner.canRevokeAdopt,
+      showResume: vm.banner.canResumeDirectly,
+      showTuneStage: vm.banner.tuneableRoles.length > 0 && Boolean(vm.interrupted || vm.error),
+      openTuneViaModal: platform === 'desktop',
+      tuneableRoles: vm.banner.tuneableRoles,
+    },
+    laneHeader,
+    stageBody: {
+      primaryStage: vm.stage,
+      auditCardMode,
+      canAdopt: cmds.has('adopt'),
+      canRevise: cmds.has('revise'),
+      canFinalize: cmds.has('finalize'),
+      canRevokeAdopt: cmds.has('revokeAdopt'),
+      canRestartPlanning: cmds.has('restartPlanning'),
+      canRerunJudge: cmds.has('rerunJudge'),
+      canOverrideAudit: cmds.has('overrideAudit'),
+      canAcceptPreJudge: cmds.has('acceptPreJudge'),
+      canDismissPreJudge: cmds.has('dismissPreJudge'),
+      abortConfirmMode: platform === 'mobile' ? 'two-step-3s' : 'modal',
+      overrideConfirmMode: platform === 'mobile' ? 'two-step-3s' : 'direct',
+      eliminateConfirmMode: platform === 'mobile' ? 'two-step-3s' : 'direct',
+    },
+    pill: {
+      visible: pillVisible,
+      kind: pillFacts.kind,
+      primaryAction: pillFacts.action,
+      shortAction: pillFacts.shortAction,
+      showIndependentResume: platform === 'mobile' && vm.canResumeDirectly,
+    },
+  };
+}
+
+/** 属于某宿主/角色会话的全部 `RaceViewModel`（按 `updatedAt` 降序）。 */
+export function raceViewModelsForSession<T extends Pick<RaceViewModel<string>, 'parentSessionId' | 'sessions' | 'updatedAt'>>(
+  vms: readonly T[],
+  sessionId: string,
+): T[] {
+  return racesForSession(vms, sessionId);
+}
+
+/** 某宿主/角色会话当前应浮现在输入框上方的唯一活跃赛马（跳过 config / 普通 done，保留 needsAttention 与完赛带方案）。 */
+export function activeRaceViewModelForSession<
+  T extends Pick<
+    RaceViewModel<string>,
+    'id' | 'parentSessionId' | 'sessions' | 'updatedAt' | 'stage' | 'needsAttention' | 'hasFinalPlan'
+  >,
+>(vms: readonly T[], sessionId: string, opts?: { includeDeliveredWithPlan?: boolean }): T | undefined {
+  const mine = racesForSession(vms, sessionId);
+  const live = mine.find((r) => r.stage !== 'config' && (r.stage !== 'done' || r.needsAttention));
+  if (live) return live;
+  if (opts?.includeDeliveredWithPlan) {
+    return mine.find((r) => r.stage === 'done' && r.hasFinalPlan);
+  }
+  return undefined;
+}
+
+/** 手机/桌面首页排序优先级（待决策 3 > 异常/待处理/打断 2 > 运行中 1）。 */
+export function raceViewModelPriorityScore(
+  vm: Pick<RaceViewModel<string>, 'awaitingDecision' | 'awaitingFinalize' | 'error' | 'needsAttention' | 'interrupted'>,
+): number {
+  if (vm.awaitingDecision || vm.awaitingFinalize) return 3;
+  if (vm.error || vm.needsAttention || vm.interrupted) return 2;
+  return 1;
+}
+
+/** 首页赛马列表同口径排序比较器。 */
+export function compareRaceViewModelPriority(
+  a: Pick<RaceViewModel<string>, 'awaitingDecision' | 'awaitingFinalize' | 'error' | 'needsAttention' | 'interrupted' | 'updatedAt'>,
+  b: Pick<RaceViewModel<string>, 'awaitingDecision' | 'awaitingFinalize' | 'error' | 'needsAttention' | 'interrupted' | 'updatedAt'>,
+): number {
+  const diff = raceViewModelPriorityScore(b) - raceViewModelPriorityScore(a);
+  if (diff !== 0) return diff;
+  return b.updatedAt - a.updatedAt;
+}
+
+/** 按宿主的赛马通知签名过滤可见性（与 `@shared/raceNotice` 同源）。 */
+export function isRaceViewModelDismissed(
+  vm: Pick<RaceViewModel<string>, 'noticeSignature'>,
+  dismissedSignature: string | undefined,
+): boolean {
+  return Boolean(dismissedSignature && dismissedSignature === vm.noticeSignature);
+}
+
+/** 根据 `RaceGroup` 与静态字段计算 `RaceViewModel` 共享不变骨架（供主进程与纯函数单测复用）。 */
+export function computeRaceViewStaticMeta(g: RaceGroup): {
+  circuitRank: number;
+  fillRank: number;
+  outcomeKind: RaceOutcome | undefined;
+  needsAttention: boolean;
+  canResumeDirectly: boolean;
+  awaitingDecision: boolean;
+  awaitingFinalize: boolean;
+  preJudgeReviewing: boolean;
+  hasFinalPlan: boolean;
+  repairReviewRound: number | undefined;
+  noticeSignature: string;
+  availableCommands: RaceCommand['type'][];
+  banner: RaceBannerViewModel;
+  pitRoles: RaceRole[];
+  availableRoles: RaceRole[];
+  artifacts: RaceViewModel['artifacts'];
+} {
+  const art = g.artifacts ?? {};
+  const availableCommands = raceAvailableCommands(g);
+  const canRevokeAdopt =
+    g.stage === 'judging' &&
+    Boolean(g.adopt) &&
+    !g.finalPlan &&
+    g.preJudgeMode !== 'auto' &&
+    g.preJudgeMode !== 'designate' &&
+    availableCommands.includes('revokeAdopt');
+  const canResumeDirectly = raceResumeDirectly(g);
+  const tuneableRoles = isTerminalStage(g.stage) ? [] : tuneableRolesForStage(g.stage, g.eliminated);
+  const haltedAvailable = Boolean(g.interrupted && (canResumeDirectly || tuneableRoles.length > 0));
+  let bannerKind: RaceBannerViewModel['kind'] = 'none';
+  if (g.error) {
+    bannerKind = 'error';
+  } else if (haltedAvailable) {
+    bannerKind = 'halted';
+  } else if (canRevokeAdopt) {
+    bannerKind = 'restarted';
+  }
+
+  const availableRoles: RaceRole[] = [];
+  for (const role of RACE_ROLES) {
+    if (g.roles[role]) availableRoles.push(role);
+  }
+  if (g.roles.preJudge || g.sessions.preJudge || (g.preJudgeMode && g.preJudgeMode !== 'off')) {
+    if (!availableRoles.includes('preJudge')) availableRoles.push('preJudge');
+  }
+
+  return {
+    circuitRank: raceCircuitRank(g.stage),
+    fillRank: raceStageRank(g.stage),
+    outcomeKind: raceOutcome(g),
+    needsAttention: raceTerminalNeedsAttention(g),
+    canResumeDirectly,
+    awaitingDecision: raceAwaitingDecision(g),
+    awaitingFinalize: g.stage === 'judging' && Boolean(g.finalPlan) && !g.delivered,
+    preJudgeReviewing:
+      Boolean(g.preJudgeMode) &&
+      g.preJudgeMode !== 'off' &&
+      !g.preJudgeSettled &&
+      !g.preJudgeRecommendation &&
+      !g.adopt,
+    hasFinalPlan: Boolean(g.finalPlan),
+    repairReviewRound: repairReviewRound(g),
+    noticeSignature: raceNoticeSignature(g),
+    availableCommands,
+    banner: {
+      kind: bannerKind,
+      haltedAvailable,
+      message: g.error,
+      canResumeDirectly,
+      canRevokeAdopt,
+      tuneableRoles,
+    },
+    pitRoles: racePitRolesForStage(g, g.stage),
+    availableRoles,
+    artifacts: {
+      planA: Boolean(art.planA),
+      planB: Boolean(art.planB),
+      planC: Boolean(art.planC),
+      rebuttalA: Boolean(art.rebuttalA),
+      rebuttalB: Boolean(art.rebuttalB),
+      rebuttalC: Boolean(art.rebuttalC),
+    },
+  };
+}
+
+/** 根据成员静态参数和底层会话状态推导主只读 `RaceRoleViewModel` 字段（主进程唯一消费入口）。 */
+export function buildRaceRoleViewModelFields(params: {
+  group: RaceGroup;
+  role: RaceRole;
+  sessionId: string | undefined;
+  status: SessionStatus | undefined;
+  backgroundPending: boolean;
+  activity: string | undefined;
+  finished: boolean;
+  active: boolean;
+  displayModelLabel?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  costUsd?: number;
+  costPartial?: boolean;
+  contextHandover?: RaceHandoverReceipt;
+  turnStartedAt?: number;
+  turnElapsedMs?: number;
+  turnClockId?: string;
+  stageRoleDurationMs?: number;
+}): RaceRoleViewModel {
+  const { group: g, role, sessionId, status, backgroundPending } = params;
+  const failed = role === 'preJudge' && preJudgeFailed(g);
+  const isRacer = (RACER_ROLES as readonly string[]).includes(role);
+  const eliminated = isRacer && Boolean(g.eliminated?.includes(role as RacerRole));
+  const hasSession = Boolean(sessionId);
+  const cfg = g.roles[role];
+  const liveBusy = hasSession && isRaceRoleLiveBusy(status, backgroundPending, g.interrupted);
+  const memberStatus = raceMemberStatus({
+    finished: params.finished,
+    failed,
+    active: params.active,
+    hasSession,
+    status,
+    backgroundPending,
+    interrupted: g.interrupted,
+  });
+
+  const canStop =
+    !isTerminalStage(g.stage) &&
+    !eliminated &&
+    hasSession &&
+    liveBusy &&
+    raceCommandAllowed(g, { type: 'stopRole', role }).ok;
+
+  const canRetry =
+    isRacer &&
+    !eliminated &&
+    !params.finished &&
+    !liveBusy &&
+    raceCommandAllowed(g, { type: 'retryRacer', role: role as RacerRole }).ok;
+
+  const canTune =
+    !isTerminalStage(g.stage) &&
+    !eliminated &&
+    !liveBusy &&
+    (role === 'preJudge'
+      ? Boolean(cfg) && allTuneableRoles(g.stage, g.eliminated).includes(role)
+      : raceCommandAllowed(g, { type: 'updateRole', role }).ok);
+
+  const canEliminate =
+    isRacer &&
+    !eliminated &&
+    raceCommandAllowed(g, { type: 'eliminateRacer', role: role as RacerRole }).ok;
+
+  return {
+    role,
+    memberStatus,
+    ...(status !== undefined ? { status } : {}),
+    ...(backgroundPending ? { backgroundPending: true } : {}),
+    ...(params.activity !== undefined ? { activity: params.activity } : {}),
+    finished: params.finished,
+    active: params.active,
+    ...(failed ? { failed: true } : {}),
+    ...(eliminated ? { eliminated: true } : {}),
+    hasSession,
+    presetLocked: role === 'builder' && Boolean(g.sessions.builder),
+    ...(params.displayModelLabel !== undefined ? { displayModelLabel: params.displayModelLabel } : {}),
+    ...(params.inputTokens !== undefined ? { inputTokens: params.inputTokens } : {}),
+    ...(params.outputTokens !== undefined ? { outputTokens: params.outputTokens } : {}),
+    ...(params.costUsd !== undefined ? { costUsd: params.costUsd } : {}),
+    ...(params.costPartial ? { costPartial: true } : {}),
+    ...(params.contextHandover !== undefined ? { contextHandover: params.contextHandover } : {}),
+    ...(params.turnStartedAt !== undefined ? { turnStartedAt: params.turnStartedAt } : {}),
+    ...(params.turnElapsedMs !== undefined ? { turnElapsedMs: params.turnElapsedMs } : {}),
+    ...(params.turnClockId !== undefined ? { turnClockId: params.turnClockId } : {}),
+    ...(params.stageRoleDurationMs !== undefined ? { stageRoleDurationMs: params.stageRoleDurationMs } : {}),
+    canStop,
+    canRetry,
+    canTune,
+    canEliminate,
+  };
+}

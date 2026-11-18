@@ -1404,6 +1404,23 @@ export interface RemoteRaceGroup {
    *  节点补全链路，口径与桌面「角色会话挂接宿主」的冒泡严格同源（契约 250：
    *  只用真实活动时间，不改写任何会话的 updatedAt）。无角色会话时缺省。 */
   activeAt?: number;
+  /** 主进程权威只读视图模型（远程口径：`includeBodies: false`）。 */
+  viewModel?: import('./raceViewModel').RaceViewModel;
+  /** 单调有序快照信封元信息（旧版桌面不下发，手机端兼容回落）。 */
+  producerEpoch?: number;
+  seq?: number;
+  revision?: number;
+}
+
+/** `race.updated` 推送负载：含可选版本化投影，缺省时手机端自动回落全量拉取。 */
+export interface RemoteRaceUpdatedEvent {
+  raceId: string;
+  event?: import('./race').RaceEvent;
+  producerEpoch?: number;
+  seq?: number;
+  revision?: number;
+  viewModel?: import('./raceViewModel').RaceViewModel;
+  race?: RemoteRaceGroup;
 }
 
 /** 手机端赛马默认配置（race.defaults 响应与 settings 公开投影共用）。 */

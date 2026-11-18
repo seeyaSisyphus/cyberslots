@@ -960,10 +960,18 @@ export type RaceEvent =
   /** AI 初审不可用（失败/超时/解析失败），降级为纯人工 4 选 1。 */
   | { type: 'race.preJudgeUnavailable'; reason: string }
   /** 全自动模式：裁判出方案后自动定稿，跳过批注环节直接进 builder。 */
-  | { type: 'race.autoFinalized'; version: number };
+  | { type: 'race.autoFinalized'; version: number }
+  /** 角色会话状态/后台任务/活动摘要变化触发的节流视图同步（无字段级结构负载）。 */
+  | { type: 'race.sync' };
 
 export interface RaceEventEnvelope {
   raceId: string;
   event: RaceEvent;
   ts: number;
+  /** 单调有序快照元信息（与 `viewModel.head` 同源；兼容旧测试可缺省）。 */
+  producerEpoch?: number;
+  seq?: number;
+  revision?: number;
+  /** 主进程权威只读视图模型（客户端直接按 `(producerEpoch, seq)` 单调覆盖消费）。 */
+  viewModel?: import('./raceViewModel').RaceViewModel;
 }

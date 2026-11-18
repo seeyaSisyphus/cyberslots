@@ -479,6 +479,19 @@
         "src/shared/dshPresets.ts"
       ]
     },
+    "271": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/raceViewModel.test.ts",
+        "src/renderer/src/components/race/RaceView.auditCard.test.tsx",
+        "mobile/src/components/RaceAuditCard.test.tsx"
+      ],
+      "owner": [
+        "src/shared/raceViewModel.ts",
+        "src/renderer/src/components/race/RaceView.tsx",
+        "mobile/src/components/RaceAuditCard.tsx"
+      ]
+    },
     "282": {
       "kind": "invariant",
       "verify": [

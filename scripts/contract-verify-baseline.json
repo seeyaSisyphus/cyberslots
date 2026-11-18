@@ -176,7 +176,6 @@
     264,
     267,
     269,
-    271,
     272,
     274,
     275,
@@ -840,6 +839,14 @@
       "unbound": 266,
       "weakLegacy": 109,
       "newlyBound": 0,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-18",
+      "reason": "P2.1: bind contract 271 to raceViewModel surface actions & cross-end audit tests",
+      "unbound": 265,
+      "weakLegacy": 109,
+      "newlyBound": 1,
       "regressed": 0
     }
   ]

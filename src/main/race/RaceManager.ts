@@ -17,7 +17,8 @@ import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineEventEnvelope, EngineId, UsageInfo } from '@shared/types';
 import { engineManifest } from '@shared/engines';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceOutcome, RaceRole, RaceRoleConfig } from '@shared/race';
-import { raceOutcome } from '@shared/race';
+import { isTerminalStage, raceOutcome } from '@shared/race';
+import type { RaceViewEnvelopeHead, RaceViewModel } from '@shared/raceViewModel';
 import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
 import { buildRaceResultReport } from '@shared/raceResultReport';
 import { RaceNotDeliveredError } from './raceChainError';
@@ -31,6 +32,7 @@ import { log } from '../log/logger';
 import { estimateRowCostUsd, findPricingWithGatewayFallback, pricingTable } from '../usage/pricing';
 import { RaceOrchestrator, type RaceClock, type RaceOrchestratorOptions, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
 import { RaceRepository } from './RaceRepository';
+import { RaceViewModelProjector, RaceViewPushCoalescer, type ReadClaudeAliasesFn } from './raceViewModel';
 import { inlineOmpLocalArtifacts } from './engineArtifacts';
 import { buildRaceContextSnapshot, isPlanningRole, parseRaceContextRecipe, rebindRaceContextSnapshot, sliceInheritedHistory } from '@shared/raceContext';
 import { RaceHistoryStore } from './raceHistoryStore';
@@ -42,6 +44,8 @@ export interface RaceManagerOptions extends RaceOrchestratorOptions {
   settleMsOverride?: number;
   verifyMsOverride?: number;
   bgDrainMaxWaitMs?: number;
+  readClaudeAliases?: ReadClaudeAliasesFn;
+  initialEpoch?: number;
 }
 
 /** omp 家族（本地工件内联桥）的**工件目录键**（= `engineArtifacts` 匹配的引擎会话 id）：
@@ -112,8 +116,11 @@ function assertRaceImageLimit(count: number, roles: RaceGroup['roles']): void {
 export class RaceManager implements RaceSessionHost {
   private target: WebContents | undefined;
   /** 远程手机端事件出口（index.ts 装配；缺省仅桌面渲染层收事件）。 */
-  private remoteEmitter: ((raceId: string, event: RaceEvent) => void) | undefined;
+  private remoteEmitter: ((raceId: string, event: RaceEvent, envelope: RaceEventEnvelope) => void) | undefined;
   private readonly orchestrator: RaceOrchestrator;
+  private readonly projector: RaceViewModelProjector;
+  private readonly syncCoalescer: RaceViewPushCoalescer;
+  private readonly offDomainSync: (() => void) | undefined;
   /** 已做过开局账号预检的赛马（每场仅一次，内存态）。 */
 
   private readonly historyStore = new RaceHistoryStore(join(app.getPath('userData'), 'raceContext'));
@@ -157,6 +164,18 @@ export class RaceManager implements RaceSessionHost {
     // 载入期归一（引擎归一 / 旧形态升级）一次性落盘，避免每次启动重复迁移；
     // 与 sessions.json / cron-tasks.json 的「幂等迁移 + 立即落盘」同纪律。
     if (needsWrite) this.persist(persisted);
+    this.projector = new RaceViewModelProjector(sessions, {
+      isAwaitingBgDrain: (sid) => this.isAwaitingBgDrain(sid),
+      readClaudeAliases: options.readClaudeAliases,
+      initialEpoch: options.initialEpoch,
+      now: this.nowMs,
+    });
+    this.syncCoalescer = new RaceViewPushCoalescer({
+      onFlush: (raceId, event) => this.emit(raceId, event),
+    });
+    this.offDomainSync = this.sessions.domainEvents?.onEnvelopeBatch((batch) => {
+      this.handleRoleSessionDomainBatch(batch);
+    });
   }
 
   /** Renderer webContents that receives race events. */
@@ -165,8 +184,13 @@ export class RaceManager implements RaceSessionHost {
   }
 
   /** 装配远程推送出口：每个 race event 同时广播到手机端。 */
-  setRemoteEmitter(emitter: (raceId: string, event: RaceEvent) => void): void {
+  setRemoteEmitter(emitter: (raceId: string, event: RaceEvent, envelope: RaceEventEnvelope) => void): void {
     this.remoteEmitter = emitter;
+  }
+
+  dispose(): void {
+    this.offDomainSync?.();
+    this.syncCoalescer.dispose();
   }
 
   // ---------------------------------------------------- public API (IPC)
@@ -238,6 +262,20 @@ export class RaceManager implements RaceSessionHost {
 
   get(raceId: string): RaceGroup | null {
     return this.orchestrator.get(raceId) ?? null;
+  }
+
+  viewModels(opts: { includeBodies?: boolean } = { includeBodies: true }): RaceViewModel[] {
+    return this.orchestrator.list().map((g) => this.projector.projectCurrent(g, opts));
+  }
+
+  viewModel(raceId: string, opts: { includeBodies?: boolean } = { includeBodies: true }): RaceViewModel | null {
+    const g = this.orchestrator.get(raceId);
+    return g ? this.projector.projectCurrent(g, opts) : null;
+  }
+
+  viewHead(raceId: string): RaceViewEnvelopeHead | null {
+    const g = this.orchestrator.get(raceId);
+    return g ? this.projector.currentHead(g.id, g.revision ?? 0) : null;
   }
 
   /** 该角色会话是否正处于后台挂起等 drain 窗口（供测试/投影查询）。 */
@@ -653,6 +691,7 @@ export class RaceManager implements RaceSessionHost {
   }
 
   emit(raceId: string, event: RaceEvent): void {
+    if (event.type !== 'race.sync') this.syncCoalescer.cancel(raceId);
     // Builder 会话创建/赛马收官时，把它的变更台账挂到主对话 —— 主对话的
     // 「文件变更」面板从此可看到并直接接受/回退赛马写入（同 cwd 才挂接）。
     if (event.type === 'race.role' && event.role === 'builder') this.linkBuilderToHost(raceId);
@@ -660,15 +699,70 @@ export class RaceManager implements RaceSessionHost {
     // 赛马收官（完成/取消/人工放行统一发 race.done）：清掉本场角色会话
     // 可能残留的后台挂起标记；兜底补一次挂接并由主进程幂等交付结果卡与公告。
     if (event.type === 'race.done') {
+      this.syncCoalescer.cancel(raceId);
       this.clearAwaitingBgDrain(raceId);
       this.linkBuilderToHost(raceId);
       this.deliverRaceDoneToHost(raceId, event);
     }
-    const envelope: RaceEventEnvelope = { raceId, event, ts: this.nowMs() };
-    if (this.target && !this.target.isDestroyed()) {
+    const hasTarget = Boolean(this.target && !this.target.isDestroyed());
+    const hasSubscribers = hasTarget || this.remoteEmitter !== undefined;
+    const g = this.orchestrator.get(raceId);
+    const viewModel = hasSubscribers && g ? this.projector.projectNext(g, { includeBodies: true }) : undefined;
+    const head = viewModel?.head ?? this.projector.nextHead(raceId, g?.revision ?? 0);
+    const envelope: RaceEventEnvelope = {
+      raceId,
+      event,
+      ts: this.nowMs(),
+      producerEpoch: head.producerEpoch,
+      seq: head.seq,
+      revision: head.revision,
+      ...(viewModel ? { viewModel } : {}),
+    };
+    if (hasTarget && this.target) {
       this.target.send(IPC.raceEvent, envelope);
     }
-    this.remoteEmitter?.(raceId, event);
+    this.remoteEmitter?.(raceId, event, envelope);
+  }
+
+  private handleRoleSessionDomainBatch(batch: readonly EngineEventEnvelope[]): void {
+    if (batch.length === 0) return;
+    let roleRaceBySession: Map<string, string> | undefined;
+    for (const env of batch) {
+      const t = env.event.type;
+      const relevant =
+        t === 'session.status' ||
+        t === 'turn.started' ||
+        t === 'turn.ended' ||
+        t === 'text.delta' ||
+        t === 'thinking.delta' ||
+        t === 'tool.upsert' ||
+        t === 'background.status' ||
+        t === 'background.task.upsert' ||
+        t === 'background.task.settled' ||
+        t === 'background.task.lost' ||
+        t === 'background.task.reset' ||
+        t === 'background.tasks' ||
+        t === 'error' ||
+        t === 'session.contextLost';
+      if (!relevant) continue;
+      if (!roleRaceBySession) {
+        roleRaceBySession = new Map<string, string>();
+        for (const g of this.orchestrator.list()) {
+          if (isTerminalStage(g.stage)) continue;
+          for (const sid of Object.values(g.sessions)) {
+            if (sid) roleRaceBySession.set(sid, g.id);
+          }
+        }
+      }
+      if (roleRaceBySession.size === 0) return;
+      const raceId = roleRaceBySession.get(env.sessionId);
+      if (!raceId) continue;
+      const immediate =
+        t === 'error' ||
+        t === 'session.contextLost' ||
+        (env.event.type === 'session.status' && env.event.status === 'error');
+      this.syncCoalescer.schedule(raceId, { type: 'race.sync' }, immediate);
+    }
   }
 
   private enqueueHostDelivery(raceId: string, task: () => Promise<void>): void {

@@ -846,7 +846,27 @@ export type {
   RemoteRaceResult,
   RemoteRaceRoleDefault,
   RemoteRaceRoleView,
+  RemoteRaceUpdatedEvent,
 } from '@shared/remote';
+
+export type {
+  RaceBannerViewModel,
+  RaceBannerSurfaceActions,
+  RaceLaneHeaderSurfaceActions,
+  RacePillSurfaceActions,
+  RacePillViewModel,
+  RaceRoleViewModel,
+  RaceStageBodySurfaceActions,
+  RaceSurfaceActions,
+  RaceSurfacePlatform,
+  RaceTopbarSurfaceActions,
+  RaceViewEnvelopeHead,
+  RaceViewModel,
+  RaceViewRoleConfig,
+  RaceViewStageClock,
+  ResolveRaceSurfaceOptions,
+} from '@shared/raceViewModel';
+export { resolveRaceSurfaceActions } from '@shared/raceViewModel';
 
 /** 赛马角色配置投影：canonical 的 engine 是 EngineId 联合，移端按 string 放宽。 */
 export type RemoteRaceRoleConfig = Omit<SharedRemoteRaceRoleConfig, 'engine'> & { engine: EngineId };

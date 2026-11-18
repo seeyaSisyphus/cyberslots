@@ -37,6 +37,8 @@ export type SessionQueryPort = Pick<
   | 'towerSnapshotFor'
   | 'towerRunningFor'
   | 'turnElapsedFor'
+  | 'messageStampForRemote'
+  | 'sessionUsageCost'
 >;
 
 /** 会话命令与订阅端口。 */

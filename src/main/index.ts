@@ -20,6 +20,10 @@ import { compatAudit } from './engine/compatAudit';
 import { enableObservability } from './engine/shadowGitObserver';
 import { CronService } from './cron/CronService';
 import { RaceManager } from './race/RaceManager';
+import { RaceViewPushCoalescer } from './race/raceViewModel';
+import { readClaudeAliasModelMap } from './engine/claude/resolveClaude';
+import { toRemoteRaceGroup } from './remote/raceProjection';
+import type { RaceViewEnvelopeHead } from '@shared/raceViewModel';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import { OpencodeEventHub } from './engine/opencode/OpencodeEventHub';
 import { KapServerHost } from './engine/kimi/KapServerHost';
@@ -166,6 +170,7 @@ let kapHost: KapServerHost | undefined;
 let dshHost: DshServerHost | undefined;
 let terminal: TerminalService | undefined;
 let race: RaceManager | undefined;
+let remoteRacePushCoalescer: RaceViewPushCoalescer | undefined;
 let browser: BrowserService | undefined;
 let webBrowser: WebBrowserService | undefined;
 let computer: ComputerService | undefined;
@@ -767,7 +772,7 @@ function startApp(): void {
       });
     };
     cron = new CronService(sessions, settings, directUsage);
-    race = new RaceManager(sessions, settings);
+    race = new RaceManager(sessions, settings, { readClaudeAliases: readClaudeAliasModelMap });
     // 会话用量面板的赛马归并：按宿主会话解析其全部赛马的角色会话 id
     // （展示层归并；全局 usageStats 按会话各自聚合不受影响）。
     const raceForUsage = race;
@@ -1002,7 +1007,44 @@ function startApp(): void {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.antigravityWarmupUpdated, status);
       remote?.push('antigravity.warmup', status);
     });
-    race.setRemoteEmitter((raceId, event) => remote?.push('race.updated', { raceId, event }));
+    const latestRemoteRaceHead = new Map<string, RaceViewEnvelopeHead>();
+    remoteRacePushCoalescer?.dispose();
+    remoteRacePushCoalescer = new RaceViewPushCoalescer({
+      onFlush: (raceId, event) => {
+        const group = race?.get(raceId);
+        if (!group || !sessions) {
+          remote?.push('race.updated', { raceId, event });
+          return;
+        }
+        const head = latestRemoteRaceHead.get(raceId) ?? race?.viewHead(raceId) ?? undefined;
+        const projected = toRemoteRaceGroup(
+          group,
+          sessions,
+          (sid) => race?.isAwaitingBgDrain(sid) ?? false,
+          readClaudeAliasModelMap,
+          head,
+        );
+        remote?.push('race.updated', {
+          raceId,
+          event,
+          producerEpoch: projected.producerEpoch,
+          seq: projected.seq,
+          revision: projected.revision,
+          viewModel: projected.viewModel,
+          race: projected,
+        });
+      },
+    });
+    race.setRemoteEmitter((raceId, event, envelope) => {
+      if (envelope.producerEpoch !== undefined && envelope.seq !== undefined) {
+        latestRemoteRaceHead.set(raceId, {
+          producerEpoch: envelope.producerEpoch,
+          seq: envelope.seq,
+          revision: envelope.revision ?? 0,
+        });
+      }
+      remoteRacePushCoalescer?.schedule(raceId, event);
+    });
     // engine:event tap：恢复远程审批同步，并在任何事件路径（桌面审批 / 自动
     // resolved / turn.ended / contextLost）把源头上已消费的 question 通知置已读，
     // NotificationCenter.push 会同时回显桌面铃铛与手机通知 tab。
@@ -1252,6 +1294,8 @@ function startApp(): void {
         })
         .catch((err) => log.warn('app.shutdown', 'mark interrupted sessions failed', undefined, err));
       remote?.dispose();
+      remoteRacePushCoalescer?.dispose();
+      race?.dispose();
       cron?.stop();
       disposeAntigravityWarmupService();
       opencodeHost?.stop();
