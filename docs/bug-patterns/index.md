@@ -30,7 +30,7 @@
 | BP-ENG-020 | 重叠回合共享单槽回合态/账本，续跑被吞且正文与用量串账 | 2 | engine | 回合态与用量按 localTurn/engineTurnId 分槽（K2 `spontaneousTurns` / K3 `turnSlots`）；settled 槽不再认领；后到样本进 background 池 | ✅ 单测锚点 | 2026-11-18 |
 | BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 7 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 | ✅ 单测锚点 | 2026-11-10 |
 | BP-BROWSER-006 | 截断 JSON/正文进 URLSearchParams 编码或缺右引号绕过行内脱敏 | 1 | browser | 先全量脱敏再裁尾；`{`/`[` 或无 `=` 禁转 URLSearchParams；行内正则兜底未闭合尾部引号 | ✅ 单测锚点 | 2026-11-17 |
-| BP-BROWSER-007 | 证据/挂起工具用调用意图或完成时刻代替权威状态，假截图、假当前文档、真网回退 | 1 | browser | 文档双阶段+请求时归属；截图目标页/实际 surface/clip 裁剪；hold 独立取消 | ✅ 契约 595/596 + 单测锚点 | 2026-11-17 |
+| BP-BROWSER-007 | 证据/挂起工具用调用意图或完成时刻代替权威状态，假截图、假当前文档、真网回退 | 2 | browser | 文档双阶段+请求时归属；截图绑目标页与真实 surface/物理可见性；hold 独立取消 | ✅ 契约 595/596/605 + 单测锚点 | 2026-11-18 |
 | BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 4 | process | run-gates 派生式可达性判据 + 摘除反例 | ✅ 静态守卫 | 2026-11-10 |
 | BP-PROC-005 | 指定跑的单测文件不存在时 vitest 静默跳过，验收命令整体 exit 0 假绿 | 1 | process | 验收命令逐个文件跑或先断言文件存在；新判定层必须有消费方与 CLI 退出码用例 | ✅ 单测锚点 | 2026-11-11 |
 | BP-UI-005 | 弹窗遮罩手写 bg-black/*，浅色模式呈水泥灰/泥浆黑脏块 | 6 | ui | LayerSurface 作用域默认遮罩 + ui-guard U8 静态零容忍门禁 | ✅ 静态守卫 | 2026-10-29 |
@@ -54,6 +54,7 @@
 | BP-ENG-024 | 回合收尾/进程退出后微任务补发 `idle`，把 `running`/`error`/`closed` 终态覆写成假空闲 | 7 | engine | 收尾一律 `emitIdle:false` + `shouldEmitIdleOnFinally` 守卫；仅无开回合且非 error/closed 才回 idle | ✅ 单测锚点（8 引擎退出/销毁） | 2026-11-18 |
 | BP-ENG-025 | 新增专属通道顺手改通用路径，非目标场景回放基线漂移 | 2 | engine | 专属镜像按 profile 白名单开闸、通用帧零字段回写；改动后必跑全场景回放 | ✅ 回放 + 单测锚点 | 2026-11-18 |
 | BP-ENG-026 | 登录态探测遇 OAuth 刷新 TLS 超时被当终态失效，写粘性标记并永久暂停探测 | 2 | engine | 回读本次探测窗口 CLI 日志：真拒收（`invalid_grant`）才锁号，纯网络错误判 `unavailable` 且不写粘性标记 | ✅ 单测锚点（`accountCliLog` / `accountPool` / `antigravityWarmup`） | 2026-11-18 |
+| BP-ENG-027 | 一次性预热只认 RPC 成功与 `end_turn`，额度耗尽与 403 藏在正文里被记成功 | 1 | engine | 成功判据累积正文尾部并校验 stopReason / 配额通知 / 终止日志；异常附 `stderrTail` 与可判别标记 | ✅ 单测锚点（`antigravityWarmup.test.ts`） | 2026-11-18 |
 | BP-COMPUTER-001 | `xdotool mousemove --sync` 指针已在目标点时死等，同坐标连点/连滚必 4s 超时且动作未发出 | 13 | computer | 坐标注入禁用 `--sync`（XTest 同连接天然 FIFO）；负坐标经 `--` 分隔防被当选项 | ✅ 单测锚点（`DesktopSidecar.test.ts`） | 2026-11-18 |
 | BP-COMPUTER-002 | 侧车门把主动停机当崩溃：正常退出误报 warn 并污染服务态；并发启动未合并等待致假报未就绪 | 2 | computer | exit 回调先判子进程归属分流；`ensure` 用 `ensureInFlight` 合并等待 + `lifecycleGen` 防跨代回写 | ✅ 单测锚点（`ComputerHost.test.ts` / `ComputerService.test.ts`） | 2026-11-18 |
 | BP-BROWSER-008 | 导航期 CDP 上下文销毁被当致命错误：每次跨文档跳转刷 warn 且错误文案误导排查 | 13 | browser | 白名单常量识别 `Execution context was destroyed` / `Cannot find context …`，降 debug 并回固定协议错误 | ✅ 单测锚点（`builtinCdpBridge.test.ts`） | 2026-11-18 |
