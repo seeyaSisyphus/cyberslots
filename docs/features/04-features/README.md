@@ -12,7 +12,7 @@
 | 4.8 sidechat / 分支（＋2026-10-28 Codex 原生分叉 rollout 路径自愈与 0.165 配置警告收口） | [04-08-sidechat.md](04-08-sidechat.md) |
 | 4.9 定时任务（Cron） | [04-09-cron.md](04-09-cron.md) |
 | 4.10 设置（全页，按类别分栏） | [04-10-settings.md](04-10-settings.md) |
-| 4.11 主题与窗口 | [04-11-theme-window.md](04-11-theme-window.md) |
+| 4.11 主题与窗口（四档明暗与启动防闪烁 · 白色模式色彩阶梯 · **分段胶囊 `.seg-track` / `.seg-pill` 三肤材质与未选中图标降噪**） | [04-11-theme-window.md](04-11-theme-window.md) |
 | 4.12 引擎层（含 2026-11-10 `turnEnvelope` 自起回合能力面） | [04-12-engine-layer.md](04-12-engine-layer.md) |
 | 4.13 打包与分发（NSIS 安装包 + 免安装 zip，PE 品牌版本资源注入 · 产物完整性双闸口：破坏性步骤前置占用探测 + asarUnpack 判据 · 契约 340 · 桌面-only 构建剖面 `--profile=desktop-only`（跳过移动端构建与中继依赖安装）） | [04-13-packaging.md](04-13-packaging.md) |
 | 4.14 opencode 引擎（第三引擎，HTTP + SSE） | [04-14-opencode.md](04-14-opencode.md) |
