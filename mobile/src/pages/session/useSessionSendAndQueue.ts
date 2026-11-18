@@ -1,21 +1,18 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from 'react';
-import { composeWithFileChips, extractFileChips } from '@shared/fileChips';
+import { composeWithFileChips } from '@shared/fileChips';
 import { MOBILE_IMAGE_BASE64_MAX, imageDraftIssue, imageLimitForEngine } from '@shared/mobileImagePolicy';
 import {
   composeWithSelections,
   extractSelections,
-  fromSelectionArtifactKind,
-  parseRaceArtifactRefPath,
   selectionChipLabeler,
   toRemoteSelectionRefs,
 } from '@shared/selectionChips';
-import type { RaceArtifactSelection, SteerCancelResult } from '@shared/types';
+import type { RaceArtifactSelection } from '@shared/types';
 import { useT } from '../../i18n';
 import { RpcError } from '../../rpc/client';
 import type {
   RemoteMessage,
   RemoteQueuedItem,
-  RemoteSteerQueuedResult,
   RemoteUserAttachment,
   SessionRuntimeView,
   SessionSummary,
@@ -25,22 +22,25 @@ import {
   attachmentTotalIssue,
   blockOnAttachmentTotal,
   blockOnDocumentIssue,
-  documentDraftIssue,
-  draftDocumentsFromPayload,
   mergeAttachmentPayload,
 } from '../../services/attachments';
-import { restoreQueuedDocuments } from '../../hooks/useDocumentDrafts';
 import { haptics } from '../../services/haptics';
 import { sendTimeoutMs } from '../../services/images';
 import {
   client,
   useRemoteStore,
-  workspaceFileRefs,
   type DraftDocument,
   type DraftFileRef,
   type LocalImage as DraftImage,
   type QueuedMessage,
 } from '../../store/remoteStore';
+import {
+  cancelQueuedItemAction,
+  dispatchLocalQueuedAction,
+  editQueuedItemAction,
+  steerQueuedItemAction,
+  type SessionQueueActionsHost,
+} from './sessionQueueActions';
 import { LOCAL_QUEUE_RETRY_MAX_MS, LOCAL_QUEUE_TICK_MS } from './sessionScrollHelpers';
 
 export interface UseSessionSendAndQueueParams {
@@ -199,36 +199,6 @@ export function useSessionSendAndQueue({
     sels?: RaceArtifactSelection[],
   ): void => {
     restoreDrafts(stripSelMarkers(msgText, sels), imgs, files, docList, sels);
-  };
-
-  const resolveQueueRaceSelections = (
-    q: Pick<QueuedMessage, 'localSelections' | 'selections'>,
-  ): RaceArtifactSelection[] => {
-    if (q.localSelections?.length) return q.localSelections;
-    if (!q.selections?.length) return [];
-    const out: RaceArtifactSelection[] = [];
-    const artifacts = useRemoteStore.getState().raceArtifacts;
-    const loadRaceArtifact = useRemoteStore.getState().loadRaceArtifact;
-    for (const ref of q.selections) {
-      if (ref.kind !== 'race_artifact') continue;
-      const parsed = parseRaceArtifactRefPath(ref.path);
-      if (!parsed) continue;
-      const remoteKind = fromSelectionArtifactKind(parsed.artifactKind);
-      const cached = artifacts[`${parsed.raceId}:${remoteKind}`] ?? '';
-      if (!cached) void loadRaceArtifact(parsed.raceId, remoteKind);
-      const rawRange = ref.rangeLabel?.trim() ?? '';
-      const roleLabel = rawRange.startsWith('(') && rawRange.endsWith(')') ? rawRange.slice(1, -1) : rawRange || undefined;
-      out.push({
-        id: ref.id,
-        kind: 'race_artifact',
-        raceId: parsed.raceId,
-        artifactKind: parsed.artifactKind,
-        title: ref.name,
-        ...(roleLabel ? { roleLabel } : {}),
-        text: cached,
-      });
-    }
-    return out;
   };
 
   /** 桌面权威队列补拉（按显式 targetSessionId）：远端操作失败或 4005 兜底失败时重新对齐，不靠乐观残留硬撑。 */
@@ -653,136 +623,47 @@ export function useSessionSendAndQueue({
   const clearLocalDispatchInFlight = (id: string): void => {
     if (localDispatchInFlightRef.current === id) localDispatchInFlightRef.current = null;
   };
+  const queueActionHost = (): SessionQueueActionsHost => ({
+    sessionId,
+    session,
+    runtime,
+    connState,
+    turnBusy,
+    goalCapable,
+    selLabelT,
+    t,
+    showToast,
+    removeQueued,
+    moveQueued,
+    setQueuedSteering,
+    setInput,
+    setImages,
+    setDraftFiles,
+    setDraftSelections,
+    setDocs,
+    setGoalMode,
+    inputRef,
+    steeringId,
+    setSteeringId,
+    cancellingId,
+    setCancellingId,
+    localDispatchInFlightRef,
+    localRetryRef,
+    activeSessionIdRef,
+    dispatchedIdsRef,
+    steerBridgeSkipRef,
+    stillQueued,
+    clearLocalDispatchInFlight,
+    restoreFailedLocalQueueItem,
+    refreshQueuedSnapshot: () => refreshQueuedSnapshotFor(sessionId),
+    refreshQueuedSnapshotFor,
+    deleteQueuedItem,
+    refetch,
+    doSend,
+  });
+
   const dispatchLocalQueued = (head: QueuedMessage): void => {
-    if (localDispatchInFlightRef.current === head.id) return;
-    const headSels = resolveQueueRaceSelections(head);
-    if ((head.documentCount ?? 0) > 0 && !head.documentDatas?.length) {
-      const restored = extractFileChips(head.text, head.fileAttachments ?? []);
-      const restoredSels = extractSelections(restored.text, headSels, selLabelT);
-      setInput(restoredSels.text);
-      if (restored.chips.length) setDraftFiles(sessionId, restored.chips);
-      if (restoredSels.selections.length) setDraftSelections?.(sessionId, restoredSels.selections);
-      if (head.imageDatas?.length) {
-        setImages(
-          head.imageDatas.map((im) => ({
-            mime: im.mime,
-            dataBase64: im.dataBase64,
-            previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
-          })),
-        );
-      }
-      removeQueued(sessionId, head.id);
-      showToast(t('attachmentQueueDocsLost'));
-      return;
-    }
-    localDispatchInFlightRef.current = head.id;
-    const resendGoal = async (): Promise<{ ok: boolean; code?: number }> => {
-      const merged = mergeAttachmentPayload(head.imageDatas, head.documentDatas);
-      if (
-        imageDraftIssue(head.imageDatas ?? [], session?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX }) ||
-        documentDraftIssue(head.documentDatas ?? []) ||
-        attachmentTotalIssue(head.imageDatas, head.documentDatas)
-      ) {
-        return { ok: false, code: -32602 };
-      }
-      try {
-        await client.call(
-          'session.goalSet',
-          {
-            sessionId,
-            text: head.text,
-            nonce: head.retryNonce ?? crypto.randomUUID(),
-            ...(merged ? { attachments: merged } : {}),
-            ...(head.fileAttachments?.length ? { fileAttachments: head.fileAttachments } : {}),
-            ...(headSels.length ? { selections: headSels } : {}),
-          },
-          sendTimeoutMs(merged, 15_000, head.text),
-        );
-        return { ok: true };
-      } catch (err) {
-        return { ok: false, code: err instanceof RpcError ? err.code : undefined };
-      }
-    };
-    const sendHead = (): void => {
-      const reqSessionId = sessionId;
-      if (!stillQueued(head.id)) {
-        clearLocalDispatchInFlight(head.id);
-        return;
-      }
-      dispatchedIdsRef.current.add(head.id);
-      removeQueued(reqSessionId, head.id);
-      clearLocalDispatchInFlight(head.id);
-      const attempt = head.goal
-        ? resendGoal()
-        : doSend(head.text, head.imageDatas, undefined, true, head.retryNonce, true, head.fileAttachments, head.documentDatas, headSels.length ? headSels : undefined);
-      void attempt.then((r) => {
-        if (r.ok) return;
-        const attempts = localRetryRef.current.get(head.id)?.attempts ?? 0;
-        if (r.code === 4003 || r.code === -32602) {
-          const restored = extractFileChips(head.text, head.fileAttachments ?? []);
-          const restoredSels = extractSelections(restored.text, headSels, selLabelT);
-          const st = useRemoteStore.getState();
-          if (activeSessionIdRef.current === reqSessionId) {
-            setInput(restoredSels.text);
-            if (restored.chips.length) setDraftFiles(reqSessionId, restored.chips);
-            if (restoredSels.selections.length) setDraftSelections?.(reqSessionId, restoredSels.selections);
-            if (head.imageDatas?.length) {
-              setImages(
-                head.imageDatas.map((im) => ({
-                  mime: im.mime,
-                  dataBase64: im.dataBase64,
-                  previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
-                })),
-              );
-            }
-            if (head.documentDatas?.length) setDocs(draftDocumentsFromPayload(head.documentDatas));
-          } else {
-            st.setDraft(reqSessionId, restoredSels.text);
-            if (restored.chips.length) setDraftFiles(reqSessionId, restored.chips);
-            if (restoredSels.selections.length) st.setDraftSelections(reqSessionId, restoredSels.selections);
-            if (head.imageDatas?.length) {
-              st.setDraftImages(
-                reqSessionId,
-                head.imageDatas.map((im) => ({
-                  mime: im.mime,
-                  dataBase64: im.dataBase64,
-                  previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
-                })),
-              );
-            }
-          }
-          showToast(r.code === 4003 ? '会话已关闭，内容已回填输入框' : t('attachmentResendBlocked'));
-          return;
-        }
-        if (head.synced) {
-          void refreshQueuedSnapshotFor(reqSessionId);
-        } else {
-          restoreFailedLocalQueueItem(reqSessionId, head);
-        }
-        if (r.code !== 4009 && attempts <= 1) showToast('队首发送失败，稍后重试');
-      });
-    };
-    if (!head.retryNonce) {
-      sendHead();
-      return;
-    }
-    void (async () => {
-      try {
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 700));
-          if (!stillQueued(head.id)) return;
-          const ok = await refetch(undefined);
-          if (!stillQueued(head.id)) return;
-          if (ok) {
-            sendHead();
-            return;
-          }
-        }
-        sendHead();
-      } finally {
-        clearLocalDispatchInFlight(head.id);
-      }
-    })();
+    dispatchLocalQueuedAction(queueActionHost(), head);
   };
 
   // 用户刚点过停止 → 跳过一次自动派发（同桌面语义），标记消费即清。
@@ -852,163 +733,17 @@ export function useSessionSendAndQueue({
 
   /** 编辑队列项：回填输入框并移出队列。 */
   const editQueuedItem = (q: QueuedMessage): void => {
-    haptics.impact('light');
-    if (q.synced && connState !== 'ready') {
-      showToast('未连接，无法同步编辑');
-      return;
-    }
-    const fileRefs = workspaceFileRefs(q.fileAttachments) ?? [];
-    const restored = extractFileChips(q.text, fileRefs);
-    const raceSels = resolveQueueRaceSelections(q);
-    const restoredSels = extractSelections(restored.text, raceSels, selLabelT);
-    setInput(restoredSels.text);
-    setDraftFiles(sessionId, restored.chips);
-    setDraftSelections?.(sessionId, restoredSels.selections);
-    if (fileRefs.length > restored.chips.length) showToast(t('documentsQueuedOnDesktop'));
-    if (q.goal && goalCapable) setGoalMode(true);
-    if (q.imageDatas?.length) {
-      setImages(
-        q.imageDatas.map((im) => ({
-          mime: im.mime,
-          dataBase64: im.dataBase64,
-          previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
-        })),
-      );
-    } else {
-      setImages([]);
-      if (q.imageCount) showToast('图片附件保留在桌面队列中，仅回填了正文');
-    }
-    restoreQueuedDocuments(q.documentDatas, q.documentCount, setDocs, showToast);
-    void deleteQueuedItem(q);
-    inputRef.current?.focus();
+    editQueuedItemAction(queueActionHost(), q);
   };
 
   /** Steer：synced 项转发桌面 QueuePanel 同款全语义；本机项走 session.steerQueued。 */
   const steerQueuedItem = async (q: QueuedMessage): Promise<void> => {
-    if (steeringId || q.steering || !session) return;
-    haptics.impact('light');
-    const steerCapable = runtime?.capabilities?.steer ?? true;
-    if (!steerCapable && (turnBusy || session.status === 'starting')) {
-      const list = useRemoteStore.getState().queues[sessionId] ?? [];
-      const from = list.findIndex((x) => x.id === q.id);
-      if (from <= 0) {
-        showToast('当前引擎不支持即时引导；已在队首，本轮结束后自动发送');
-        return;
-      }
-      moveQueued(sessionId, from, 0);
-      if (q.synced && connState === 'ready') {
-        try {
-          await client.call('session.moveQueued', { sessionId, id: q.id, to: 0 }, 30_000);
-        } catch {
-          void refreshQueuedSnapshot();
-        }
-      }
-      showToast(connState === 'ready' ? '已插队到队首，本轮结束后自动发送' : '未连接 · 已插队到队首');
-      return;
-    }
-    setSteeringId(q.id);
-    setQueuedSteering(sessionId, q.id, true, false);
-    try {
-      if (q.synced) {
-        await client.call<RemoteSteerQueuedResult>('session.steerQueued', { sessionId, id: q.id, text: q.text, synced: true }, 120_000);
-        showToast('已请求引导');
-        void refreshQueuedSnapshot();
-        return;
-      }
-      if (connState !== 'ready') {
-        const list = useRemoteStore.getState().queues[sessionId] ?? [];
-        const from = list.findIndex((x) => x.id === q.id);
-        if (from > 0) moveQueued(sessionId, from, 0);
-        setQueuedSteering(sessionId, q.id, false, false);
-        showToast('未连接 · 已插队到队首');
-        return;
-      }
-      const attachments = mergeAttachmentPayload(q.imageDatas, q.documentDatas);
-      const fileRefs = workspaceFileRefs(q.fileAttachments);
-      const steerSels = resolveQueueRaceSelections(q);
-      const r = await client.call<RemoteSteerQueuedResult>(
-        'session.steerQueued',
-        { sessionId, id: q.id, text: q.text, ...(attachments ? { attachments } : {}), ...(fileRefs?.length ? { fileAttachments: fileRefs } : {}), ...(steerSels.length ? { selections: steerSels } : {}) },
-        120_000,
-      );
-      if (r?.steered) {
-        dispatchedIdsRef.current.add(q.id);
-        removeQueued(sessionId, q.id);
-        showToast('已注入当前任务');
-      } else {
-        setQueuedSteering(sessionId, q.id, false, false);
-        const list = useRemoteStore.getState().queues[sessionId] ?? [];
-        const from = list.findIndex((x) => x.id === q.id);
-        if (from > 0) {
-          moveQueued(sessionId, from, 0);
-          showToast('已插队到队首，本轮结束后自动发送');
-        } else {
-          showToast('当前引擎不支持即时引导；已在队首，本轮结束后自动发送');
-        }
-      }
-    } catch (err) {
-      const rpcPending = q.synced && err instanceof RpcError && err.code === -32000 && err.message === 'timeout';
-      if (!rpcPending) setQueuedSteering(sessionId, q.id, false);
-      if (rpcPending) {
-        showToast('已请求引导');
-        void refreshQueuedSnapshot();
-      } else if (err instanceof RpcError && err.code === 4005) {
-        const reqSessionId = sessionId;
-        steerBridgeSkipRef.current.add(q.id);
-        dispatchedIdsRef.current.add(q.id);
-        removeQueued(reqSessionId, q.id);
-        void doSend(q.text, q.imageDatas, undefined, true, q.retryNonce, undefined, q.fileAttachments, q.documentDatas).then((r) => {
-          if (r.ok) return;
-          if (q.synced) {
-            void refreshQueuedSnapshotFor(reqSessionId);
-          } else {
-            restoreFailedLocalQueueItem(reqSessionId, q);
-          }
-        });
-        showToast('会话空闲 · 已直接发送');
-      } else if (err instanceof RpcError && err.code === 4009) {
-        showToast('会话正在回退，请稍候再试');
-      } else {
-        showToast('引导失败，请重试');
-        void refreshQueuedSnapshot();
-      }
-    } finally {
-      setSteeringId(null);
-    }
+    await steerQueuedItemAction(queueActionHost(), q);
   };
 
   /** 撤回一条「引导中」的 steer。 */
   const cancelQueuedItem = async (q: QueuedMessage): Promise<void> => {
-    if (!session || cancellingId || steeringId === q.id || !q.steering || q.steerAcked === false) return;
-    if (runtime?.capabilities?.steerCancel !== true) return;
-    haptics.impact('light');
-    setCancellingId(q.id);
-    try {
-      const r = await client.call<{ ok: true; result: SteerCancelResult }>(
-        'session.cancelSteer',
-        { sessionId, messageId: q.id },
-        30_000,
-      );
-      const result = r?.result;
-      if (result === 'cancelled') {
-        setQueuedSteering(sessionId, q.id, false, false);
-        showToast('已撤回引导，已回到队列');
-      } else if (result === 'consumed') {
-        showToast('已进入当前回合，无法撤回');
-      } else if (result === 'unsupported') {
-        showToast('当前引擎不支持撤回引导');
-        void refreshQueuedSnapshot();
-      } else {
-        showToast('撤回失败，请稍后重试');
-        void refreshQueuedSnapshot();
-      }
-    } catch (err) {
-      if (err instanceof RpcError && err.code === 4009) showToast('会话正在回退，请稍候再试');
-      else showToast('撤回失败，请稍后重试');
-      void refreshQueuedSnapshot();
-    } finally {
-      setCancellingId(null);
-    }
+    await cancelQueuedItemAction(queueActionHost(), q);
   };
 
   return {

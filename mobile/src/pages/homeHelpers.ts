@@ -1,0 +1,133 @@
+import { raceTerminalNeedsAttention } from '@shared/race';
+
+import { TREE_ALL_STEP } from '../components/SessionListRows';
+import type { SessionSortKey } from '../components/sessionTree';
+import type { MobileMsgKey } from '../i18n';
+import type { RemoteRaceGroup, SessionSummary } from '../rpc/protocol';
+import { appendEmptyPositionGroups, groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
+
+export const STAGE_KEYS: Record<string, MobileMsgKey> = {
+  planning: 'raceStagePlanning',
+  rebuttal: 'raceStageRebuttal',
+  judging: 'raceStageJudging',
+  building: 'raceStageBuilding',
+  auditing: 'raceStageAuditing',
+  repairing: 'raceStageRepairing',
+  done: 'raceStageDone',
+};
+
+/** 赛马是否处于「正在跑」：未终结且无任何需人工介入的状态。 */
+export function isRaceRunning(r: RemoteRaceGroup): boolean {
+  return (
+    r.stage !== 'done' &&
+    !r.interrupted &&
+    !r.error &&
+    !r.awaitingDecision &&
+    !r.awaitingFinalize
+  );
+}
+
+/** 赛马紧急度评分（排序优先级 SSOT）：待决策(3) > 异常/未交付(2) > 进行中(1) */
+export function racePriorityScore(r: RemoteRaceGroup): number {
+  if (r.awaitingDecision || r.awaitingFinalize) return 3;
+  if (r.error || raceTerminalNeedsAttention(r) || r.interrupted) return 2;
+  return 1;
+}
+
+export function compareHomeRace(a: RemoteRaceGroup, b: RemoteRaceGroup): number {
+  const diff = racePriorityScore(b) - racePriorityScore(a);
+  if (diff !== 0) return diff;
+  return b.updatedAt - a.updatedAt;
+}
+
+export function stageLabelForRace(
+  race: RemoteRaceGroup,
+  t: (key: MobileMsgKey) => string,
+): string {
+  if (race.error || raceTerminalNeedsAttention(race)) {
+    return t('raceHomeStripError');
+  }
+  if (race.interrupted) {
+    return t('racePillStopped');
+  }
+  if (race.awaitingDecision || race.awaitingFinalize) {
+    return t('raceStageJudging');
+  }
+  if (race.stage === 'planning') {
+    return race.roles?.racerC ? t('raceStagePlanningThree') : t('raceStagePlanning');
+  }
+  if (race.stage === 'building' && race.repairRound) {
+    return t('raceStageRepairing');
+  }
+  return t(STAGE_KEYS[race.stage] ?? 'raceStagePlanning');
+}
+
+export const COLLAPSED_STORAGE_KEY = 'cs.mobile.home.collapsedProjects';
+/** 大组阶梯展开阶段（组 key → step）。 */
+export const GROUP_STEPS_STORAGE_KEY = 'cs.mobile.home.groupSteps';
+export const GROUP_STEPS_MAX_KEYS = 200;
+export const PINNED_GROUP_KEY = '__pinned__';
+
+export function readStoredCollapsed(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeStoredCollapsed(value: Record<string, boolean>): void {
+  try {
+    localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(value));
+  } catch {
+    /* 隐私模式等不可写场景静默忽略 */
+  }
+}
+
+/** 读展开阶段：逐项钳到 `[0, TREE_ALL_STEP]`（旧版本阶段表或脏数据不得越界）。 */
+export function readStoredGroupSteps(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(GROUP_STEPS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        out[k] = Math.max(0, Math.min(TREE_ALL_STEP, Math.floor(v)));
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function writeStoredGroupSteps(value: Record<string, number>): void {
+  try {
+    const entries = Object.entries(value);
+    const capped = entries.length > GROUP_STEPS_MAX_KEYS ? Object.fromEntries(entries.slice(-GROUP_STEPS_MAX_KEYS)) : value;
+    localStorage.setItem(GROUP_STEPS_STORAGE_KEY, JSON.stringify(capped));
+  } catch {
+    /* 隐私模式等不可写场景静默忽略 */
+  }
+}
+
+/** 按位置分组；命名工作区优先于 cwd 项目（worktree 会话归源项目组），纯聊天归「聊天」组。 */
+export function groupSessions(
+  sorted: SessionSummary[],
+  workspaces: ReadonlyArray<WorkspaceRef>,
+  sortKey: SessionSortKey,
+  chatLabel = '聊天',
+  emptyUniverse?: ReadonlyArray<SessionSummary>,
+): ProjectGroup<SessionSummary>[] {
+  let result = groupSessionsByProject(sorted, workspaces, chatLabel);
+  if (emptyUniverse) result = appendEmptyPositionGroups(result, emptyUniverse, workspaces);
+  if (sortKey === 'title') {
+    result.sort((a, b) => a.label.localeCompare(b.label, 'zh') || (b.sessions[0]?.updatedAt ?? 0) - (a.sessions[0]?.updatedAt ?? 0));
+  }
+  return result;
+}

@@ -1,0 +1,358 @@
+import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
+import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
+import { isRemoteUploadPath } from '@shared/mobileAttachmentPolicy';
+import {
+  SUBAGENT_APPLY_EVENT,
+  normalizeSubagentApplyStatus,
+} from '@shared/subagentApply';
+import type { RaceArtifactSelection } from '@shared/types';
+
+import { approvalPushTag, dismissPushNotifications, reconcileActivePushNotifications } from '../pushDismiss';
+import { RpcError } from '../rpc/client';
+import type {
+  CronRun,
+  PendingApproval,
+  PublicSettings,
+  RemoteCronTask,
+  RemoteNotificationItem,
+  RemoteQueuedItem,
+  RemoteQueueConsumedItem,
+  RemoteSelectionRef,
+  RemoteUserAttachment,
+  SessionDigest,
+  SessionSummary,
+  SubagentApplyStatus,
+} from '../rpc/protocol';
+import { normalizeDispatchAborted } from './dispatchAborted';
+import { archivedPatchFor, mergeVisibleSessions, upsertSession } from './sessionListReconcile';
+import { applyTaskProgressEvent, applyToolActivityEvent, pruneTaskProgressForSession } from './taskProgressOverlay';
+import type { RemoteStore } from './remoteStore';
+
+/** 排队消息（手机端 outbox 镜像）。桌面队列是唯一权威：busy 时发送经
+ *  session.enqueue RPC 委托给桌面（synced:true = 已委托，仅展示不本地派发）。 */
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  createdAt: number;
+  imageCount?: number;
+  imageDatas?: RemoteUserAttachment[];
+  /** 非图片附件张数（持久化保留；本体在 documentDatas，纯内存）。 */
+  documentCount?: number;
+  /** 非图片附件载荷（纯内存；编辑回填/补发时与 imageDatas 合并上送）。 */
+  documentDatas?: RemoteUserAttachment[];
+  /** 文件引用魔法贴路径（非图片附件）。 */
+  fileAttachments?: string[];
+  /** 选区/赛马产物魔法贴投影（气泡/队列行预览与编辑重建用）。 */
+  selections?: RemoteSelectionRef[];
+  /** 仅内存：手机本机创建的赛马产物完整选区快照（重发/引导/编辑用，持久化时剥离）。 */
+  localSelections?: RaceArtifactSelection[];
+  /** 已委托桌面队列。 */
+  synced?: boolean;
+  /** 引导已注入运行中回合、等待引擎消费（桌面快照推送的瞬态标记）。 */
+  steering?: boolean;
+  /** steer 是否已被引擎受理：false = 仍在途/尚未受理。 */
+  steerAcked?: boolean;
+  /** 不确定是否送达的超时兜底项。 */
+  retryNonce?: string;
+  /** 最近一次派发尝试时间戳。 */
+  retryAt?: number;
+  /** session.enqueue 超时兜底项关联的原 clientId。 */
+  fallbackForClientId?: string;
+  /** 目标模式提交的队列项。 */
+  goal?: boolean;
+}
+
+/** 队列项 `fileAttachments` 清洗：只保留真正的工作区文件引用，排除上传文档。 */
+export function workspaceFileRefs(paths: string[] | undefined): string[] | undefined {
+  if (!paths?.length) return undefined;
+  const kept = paths.filter((p) => !isRemoteUploadPath(p));
+  return kept.length > 0 ? kept : undefined;
+}
+
+/** 全量刷新兜底清理：会话已回 idle/error/closed，清掉遗留的 dispatching/stream 标。 */
+export function stripStaleActivity(
+  summaries: SessionSummary[],
+  dispatching: Record<string, boolean>,
+  streamBySession: Record<string, { turnId: number; text: string; ended?: boolean }>,
+): Partial<Pick<RemoteStore, 'dispatching' | 'streamBySession'>> {
+  let touched = false;
+  const d = { ...dispatching };
+  const s = { ...streamBySession };
+  for (const sum of summaries) {
+    if (sum.status === 'idle' || sum.status === 'error' || sum.status === 'closed') {
+      if (d[sum.id] !== undefined) {
+        delete d[sum.id];
+        touched = true;
+      }
+      if (s[sum.id] !== undefined) {
+        delete s[sum.id];
+        touched = true;
+      }
+    }
+  }
+  return touched ? { dispatching: d, streamBySession: s } : {};
+}
+
+export type SettledRpc<T> = { ok: true; v: T } | { ok: false; err: unknown };
+
+/** 归并 `refreshAll` 的六路并发行情并生成安全 store patch（异常形状保持现值）。 */
+export function resolveRefreshAllPatch(
+  params: {
+    epoch: number;
+    currentEpoch: number;
+    archivedEpoch: number;
+    results: [
+      SettledRpc<SessionSummary[]>,
+      SettledRpc<SessionSummary[]>,
+      SettledRpc<PendingApproval[]>,
+      SettledRpc<RemoteNotificationItem[]>,
+      SettledRpc<RemoteCronTask[]>,
+      SettledRpc<PublicSettings>,
+    ];
+    isBuried: (id: string) => boolean;
+  },
+  current: RemoteStore,
+): {
+  patch?: Partial<RemoteStore>;
+  safeNotifications: RemoteNotificationItem[];
+  safeApprovals: PendingApproval[];
+  ok: boolean;
+  linkDown: boolean;
+} {
+  const [sR, aR, apR, nR, cR, stR] = params.results;
+  const linkLevel = (err: unknown): boolean =>
+    err instanceof RpcError ? err.code === 4029 || err.code === -32000 : true;
+  const linkDown = params.results.some((r) => !r.ok && linkLevel(r.err));
+  const safeCrons = cR.ok && Array.isArray(cR.v) ? cR.v : current.crons;
+  const safeApprovals = apR.ok && Array.isArray(apR.v) ? apR.v : current.approvals;
+  const safeNotifications = nR.ok && Array.isArray(nR.v) ? nR.v : current.notifications;
+  const safeArchived = aR.ok && Array.isArray(aR.v) ? aR.v : current.archivedSessions;
+  const safeSettings =
+    stR.ok && stR.v && Array.isArray(stR.v.engineOrder) ? stR.v : current.settings;
+  const archivedPatch = archivedPatchFor(params.archivedEpoch, current.archivedSessions, safeArchived);
+  let patch: Partial<RemoteStore> | undefined;
+  if (params.epoch !== params.currentEpoch) {
+    patch = { ...archivedPatch, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings };
+  } else if (sR.ok && Array.isArray(sR.v)) {
+    const visible = mergeVisibleSessions(current.sessions, sR.v.filter((s) => !params.isBuried(s.id)));
+    patch = {
+      ...archivedPatch,
+      sessions: visible,
+      approvals: safeApprovals,
+      notifications: safeNotifications,
+      crons: safeCrons,
+      settings: safeSettings,
+      sessionsLoaded: true,
+      ...stripStaleActivity(visible, current.dispatching, current.streamBySession),
+    };
+  }
+  return {
+    patch,
+    safeNotifications,
+    safeApprovals,
+    ok: params.results.every((r) => r.ok),
+    linkDown,
+  };
+}
+
+/** 合入桌面权威队列快照，同时保留本机未委托条目与暂存媒体负载。 */
+export function buildQueuedSnapshotList(prev: QueuedMessage[], items: RemoteQueuedItem[]): QueuedMessage[] {
+  const projectedIds = new Set(items.map((it) => it.id));
+  const locals = prev.filter(
+    (q) => !q.synced && !projectedIds.has(q.id) && !(q.fallbackForClientId && projectedIds.has(q.fallbackForClientId)),
+  );
+  const projected: QueuedMessage[] = items.map((it) => {
+    const old = prev.find((q) => q.id === it.id) ?? prev.find((q) => q.fallbackForClientId === it.id);
+    return {
+      id: it.id,
+      text: it.text,
+      createdAt: old?.createdAt ?? Date.now(),
+      imageCount: it.imageCount ?? old?.imageDatas?.length,
+      imageDatas: old?.imageDatas,
+      documentCount: it.documentCount ?? old?.documentDatas?.length ?? old?.documentCount,
+      documentDatas: old?.documentDatas,
+      fileAttachments: workspaceFileRefs(it.fileAttachments) ?? workspaceFileRefs(old?.fileAttachments),
+      ...(it.selections?.length ? { selections: it.selections } : old?.selections?.length ? { selections: old.selections } : {}),
+      ...(old?.localSelections?.length ? { localSelections: old.localSelections } : {}),
+      steering: it.steering,
+      steerAcked: it.steerAcked === false ? false : undefined,
+      goal: it.goal || undefined,
+      synced: true,
+    };
+  });
+  return [...locals, ...projected];
+}
+
+export interface RemoteEventDeps {
+  scheduleListRefresh: () => void;
+  scheduleDigestRefresh: () => void;
+  isSessionBuried: (sessionId: string) => boolean;
+  clearCtxOverflow: (sessionId: string, usage: { used: number; size: number } | undefined) => void;
+  foldRuntimePush: (p: Record<string, unknown>, cur: RemoteStore['runtimeBySession'][string]) => { sessionId: string; merged: RemoteStore['runtimeBySession'][string]; usage?: { used: number; size: number } } | undefined;
+  foldUsagePush: (p: Record<string, unknown>, cur: RemoteStore['runtimeBySession'][string]) => { sessionId: string; merged: RemoteStore['runtimeBySession'][string] } | undefined;
+}
+
+/** 处理单条 relay 推送事件并更新 remoteStore 状态。 */
+export function applyRemoteStoreEvent(
+  method: string,
+  paramsRaw: unknown,
+  set: (partial: Partial<RemoteStore>) => void,
+  get: () => RemoteStore,
+  deps: RemoteEventDeps,
+): void {
+  const p = (paramsRaw ?? {}) as Record<string, unknown>;
+  switch (method) {
+    case 'device.metrics': {
+      set({ deviceMetrics: p as unknown as DevicePerformanceMetrics });
+      break;
+    }
+    case 'antigravity.warmup': {
+      set({ antigravityWarmupStatus: p as unknown as AntigravityWarmupStatus });
+      break;
+    }
+    case 'settings.updated': {
+      if (Array.isArray(p.engineOrder)) set({ settings: p as unknown as PublicSettings });
+      break;
+    }
+    case SUBAGENT_APPLY_EVENT: {
+      const status = normalizeSubagentApplyStatus(paramsRaw);
+      if (status) get().setSubagentApplyStatus(status);
+      break;
+    }
+    case 'race.updated':
+      void get().refreshRaces();
+      break;
+    case 'session.listChanged':
+      deps.scheduleListRefresh();
+      break;
+    case 'session.updated': {
+      const summary = p as unknown as SessionSummary;
+      if (deps.isSessionBuried(summary.id)) break;
+      set({
+        sessions: upsertSession(get().sessions, summary),
+      });
+      deps.scheduleDigestRefresh();
+      if (
+        summary.status === 'idle' ||
+        summary.status === 'error' ||
+        summary.status === 'closed'
+      ) {
+        const d = { ...get().dispatching };
+        const s = { ...get().streamBySession };
+        const hadD = d[summary.id] !== undefined;
+        const cur = s[summary.id];
+        if (hadD) delete d[summary.id];
+        if (cur && !cur.ended) s[summary.id] = { ...cur, ended: true };
+        if (hadD || (cur && !cur.ended)) set({ dispatching: d, streamBySession: s });
+      }
+      break;
+    }
+    case 'session.dispatchAborted': {
+      const sid = String(p.sessionId);
+      set({ dispatchAborted: { ...get().dispatchAborted, [sid]: normalizeDispatchAborted(p) } });
+      break;
+    }
+    case 'session.dispatching': {
+      const dispatching = { ...get().dispatching, [String(p.sessionId)]: !!p.active };
+      set({ dispatching });
+      deps.scheduleDigestRefresh();
+      break;
+    }
+    case 'session.turnEnded': {
+      const sid = String(p.sessionId);
+      const cur = get().streamBySession[sid];
+      const streamBySession = { ...get().streamBySession };
+      if (cur) streamBySession[sid] = { ...cur, ended: true };
+      const dispatching = { ...get().dispatching };
+      delete dispatching[sid];
+      set({ streamBySession, dispatching });
+      get().invalidateMessages(sid);
+      deps.scheduleDigestRefresh();
+      break;
+    }
+    case 'session.invalidate': {
+      const sid = String(p.sessionId);
+      if (p.reason === 'undo') get().clearStream(sid);
+      if (p.reason === 'undo') set({ taskProgressByKey: pruneTaskProgressForSession(get().taskProgressByKey, sid) });
+      get().invalidateMessages(sid);
+      break;
+    }
+    case 'session.stream': {
+      const sid = String(p.sessionId);
+      const cur = get().streamBySession[sid];
+      if (document.hidden) break;
+      const sameTurn = cur && cur.turnId === Number(p.turnId);
+      set({
+        streamBySession: {
+          ...get().streamBySession,
+          [sid]: { turnId: Number(p.turnId), text: (sameTurn ? cur.text : '') + String(p.append ?? '') },
+        },
+      });
+      break;
+    }
+    case 'session.runtime': {
+      const next = deps.foldRuntimePush(p, get().runtimeBySession[String(p.sessionId)]);
+      if (!next) break;
+      set({ runtimeBySession: { ...get().runtimeBySession, [next.sessionId]: next.merged } });
+      deps.clearCtxOverflow(next.sessionId, next.usage);
+      break;
+    }
+    case 'usage.update': {
+      const next = deps.foldUsagePush(p, get().runtimeBySession[String(p.sessionId)]);
+      if (next) get().setRuntime(next.sessionId, next.merged);
+      break;
+    }
+    case 'approval.new': {
+      const card = p as unknown as PendingApproval;
+      set({ approvals: [...get().approvals.filter((a) => !(a.sessionId === card.sessionId && a.requestId === card.requestId)), card] });
+      break;
+    }
+    case 'approval.resolved': {
+      const sid = String(p.sessionId);
+      const rid = String(p.requestId);
+      const approvals = get().approvals.filter((a) => !(a.sessionId === sid && a.requestId === rid));
+      set({ approvals });
+      void dismissPushNotifications([approvalPushTag(rid)]);
+      reconcileActivePushNotifications(get().notifications, approvals);
+      break;
+    }
+    case 'notification.updated': {
+      const next = Array.isArray(p.items) ? (p.items as RemoteNotificationItem[]) : [];
+      set({ notifications: next });
+      reconcileActivePushNotifications(next, get().approvals);
+      break;
+    }
+    case 'cron.updated':
+      set({ crons: Array.isArray(p.items) ? (p.items as RemoteCronTask[]) : get().crons });
+      break;
+    case 'cron.runsUpdated':
+      set({ cronRuns: Array.isArray(p.runs) ? (p.runs as CronRun[]) : get().cronRuns });
+      break;
+    case 'session.queued': {
+      const qsid = typeof p.sessionId === 'string' ? p.sessionId : '';
+      const qitems = Array.isArray(p.items) ? (p.items as RemoteQueuedItem[]) : [];
+      if (qsid) get().applyQueuedSnapshot(qsid, qitems);
+      break;
+    }
+    case 'session.queueConsumed': {
+      const csid = typeof p.sessionId === 'string' ? p.sessionId : '';
+      const citem = p.item as RemoteQueueConsumedItem | undefined;
+      if (csid && citem && typeof citem.id === 'string' && typeof citem.text === 'string') {
+        get().noteQueueConsumed(csid, citem);
+      }
+      break;
+    }
+    case 'session.toolActivity': {
+      set({ toolActivity: applyToolActivityEvent(get().toolActivity, p) });
+      break;
+    }
+    case 'session.taskProgress': {
+      set({ taskProgressByKey: applyTaskProgressEvent(get().taskProgressByKey, p) });
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+export type { SessionDigest, SubagentApplyStatus };

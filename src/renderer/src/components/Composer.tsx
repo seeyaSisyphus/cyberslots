@@ -6,30 +6,23 @@
  * status line, and click-to-compact context ring.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ColumnOverlay from './ColumnOverlay';
 import {
   CircleAlert,
-  Pause,
-  Pencil,
-  Play,
   Plus,
   Target,
-  Trash2,
 } from 'lucide-react';
 
 import { antigravityAccountPoolSupported } from '@shared/antigravity';
-import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported, type ChatSelection, type GoalControlAction, type McpToolSupport, type OpencodeModelEntry, type PermissionMode, type SubagentRole, type TowerBranchList } from '@shared/types';
+import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported, type ChatSelection, type McpToolSupport, type PermissionMode, type TowerBranchList } from '@shared/types';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
 import { COMPOSER_BAR_PL, COMPOSER_TOP_RAILS_MX } from './chatColumnLayout';
-import { engineDefaultsToGoalSupported, engineGoalBlockedIsTerminal, engineSupportsGoalLiveEdit, engineSupportsMagicKeywords } from '@shared/engineCapabilities';
-import { engineEffortControl, engineUsesOmpCatalog, engineUsesOpencodeCatalog, type EffortControlVariant } from '@shared/engines';
-import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
-import { mergedSubagentRoles } from '@shared/subagentPresets';
+import { engineDefaultsToGoalSupported, engineSupportsGoalLiveEdit, engineSupportsMagicKeywords } from '@shared/engineCapabilities';
+import { engineEffortControl, engineUsesOmpCatalog, type EffortControlVariant } from '@shared/engines';
 import { dshPresetLabel } from '@shared/dshPresets';
-import { cleanGoalObjective } from '@shared/goal';
-import { fmtElapsedClock, fmtTokens } from '@shared/format';
+import { fmtTokens } from '@shared/format';
 import { requestFilePreviewWithFeedback } from '../linkActions';
 import { useRaceStore } from '../store/raceStore';
 import { useT, useLang, raceStageKey } from '../i18n';
@@ -39,8 +32,6 @@ import { DESKTOP_INPUT_OVERFLOW_HEIGHT, useComposerExpand } from '../hooks/useCo
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { usePermissionModes } from './permissionModes';
-import { hiddenModelSlugs, modelPickerFallback } from './modelPickerFallback';
-import { needsPiCatalog } from '../store/piCatalogLoader';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { showToast } from '../store/toastStore';
@@ -61,10 +52,9 @@ import { resolveAddMenuCollapsedState, useComposerBarLayout } from './composerBa
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
 import AtFileMenu from './AtFileMenu';
-import { resolveEffectiveEffort, resolvePickedModelEfforts } from '../effort';
-import { modelDisplayLabel, engineUsesDshCatalog } from '@shared/engineModelCatalog';
+import { resolveEffectiveEffort } from '../effort';
+import { engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { activeFirstRoots } from '../workspaceContext';
-import { type ModelOption } from '@shared/modelCatalog';
 import PlanWidget from './PlanWidget';
 import { resolveVisiblePlan } from '@shared/planVisibility';
 import ChangesBar from './ChangesBar';
@@ -77,11 +67,8 @@ import TowerRail, { useTowerRailState } from './TowerRail';
 import { WorkflowRail, useWorkflowRailState } from './WorkflowRail';
 import { BackgroundRail, useBackgroundRailData } from './BackgroundRail';
 import { anyRailSlotActive, RailStack, type RailSlot } from './RailStack';
-import { RailHeaderRow, RailHint } from './railRow';
 import { QueuePanel } from './QueuePanel';
 import {
-  advanceGoalBarClock,
-  clearGoalClockLedger,
   composerPlaceholderText,
   EFFORT_LABEL_KEYS,
   MAGIC_KEYWORD_RE,
@@ -102,14 +89,12 @@ import {
   ComposerSendButton,
   DropdownItem,
   EffortSlider,
-  GoalDeleteDialog,
-  IconBtn,
   PlanToggle,
   SwarmToggle,
   TowerBasePickerBody,
 } from './composer/ComposerBars';
 import { executeComposerSend } from './composer/composerSendAction';
-import { buildModelChoices } from './composer/modelPickerHelpers';
+import { GoalBar } from './composer/GoalBar';
 import {
   ModelCatalogView,
   ModelPickerDashboard,
@@ -118,8 +103,9 @@ import {
 } from './composer/ModelPickerViews';
 import { useComposerMediaAndDrafts } from './composer/useComposerMediaAndDrafts';
 import { useComposerMenusAndHotkeys } from './composer/useComposerMenusAndHotkeys';
+import { useModelPickerState } from './composer/useModelPicker';
 
-export { PlanToggle };
+export { GoalBar, PlanToggle };
 
 export default function Composer({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
@@ -1179,122 +1165,51 @@ export function ModelPicker({
   hideEffort?: boolean;
   compact?: boolean;
 }): JSX.Element | null {
-  const t = useT();
-  const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
-  const uiModels = useChatStore((s) => s.ui[sessionId]?.models);
-  // 只有真正在跑/等待操作时才提示生效说明；引擎启动/投递在途不弹。
-  const effectBusy = useChatStore((s) => {
-    const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting';
-  });
-  const setModel = useChatStore((s) => s.setModel);
-  const setSubagentModel = useChatStore((s) => s.setSubagentModel);
-  const saveSettings = useChatStore((s) => s.saveSettings);
-  const kimiUnified = useChatStore((s) => s.settings?.kimiSubagentModel);
-  const subagentEngine = meta?.engine;
-  const subagentRoles = useChatStore((s): SubagentRole[] | undefined => (subagentEngine ? s.settings?.subagentRoles?.[subagentEngine] : undefined));
-  const subagentUi = useChatStore((s) => s.ui[sessionId]?.subagents);
-  const subagentRows = useMemo(() => {
-    const cap = subagentCapability(subagentEngine);
-    const overrides = subagentEngine && meta && cap?.scope !== 'global' ? (meta.subagentOverrides?.[subagentEngine] ?? {}) : {};
-    return mergedSubagentRoles(subagentEngine, subagentRoles).map((role) => ({ ...role, effective: overrides[role.slug] ?? role.model }));
-  }, [subagentRoles, meta, subagentEngine]);
-
-  const catalog = useChatStore((s) => s.codexCatalog);
-  const kimiModels = useChatStore((s) => s.kimiModels);
-  const claudeLabels = useChatStore((s) => s.claudeModelLabels);
-  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
-  const settings = useChatStore((s) => s.settings);
-  const maybeRefreshEngineConfigs = useChatStore((s) => s.maybeRefreshEngineConfigs);
-  const ompCatalog = useChatStore((s) => s.ompCatalog);
-  const dshCatalog = useChatStore((s) => s.dshCatalog);
-  const piModels = useChatStore((s) => s.piModels);
-  const ocCatalog = useChatStore((s) => s.opencodeCatalog);
-  const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
-  const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
-  const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
-  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
-  const usesOmpCatalog = engineUsesOmpCatalog(meta?.engine);
-  const usesDshCatalog = engineUsesDshCatalog(meta?.engine);
-  const usesOpencodeCatalog = engineUsesOpencodeCatalog(meta?.engine);
-  const piCatalogEngine = needsPiCatalog(meta?.engine);
-  const agyCatalogEngine = antigravityAccountPoolSupported(meta?.engine);
-  const agyAccountSlot = meta?.antigravityAccountSlot;
-  const loadAntigravityCatalog = useChatStore((s) => s.loadAntigravityCatalog);
-  useEffect(() => {
-    if (usesOmpCatalog) void loadOmpCatalog();
-  }, [usesOmpCatalog, loadOmpCatalog]);
-  useEffect(() => {
-    if (usesDshCatalog) void loadDshCatalog();
-  }, [usesDshCatalog, loadDshCatalog]);
-  useEffect(() => {
-    if (usesOpencodeCatalog) void loadOpencodeCatalog();
-  }, [usesOpencodeCatalog, loadOpencodeCatalog]);
-  // Pi 目录：活会话启动时会写主进程缓存；恢复的会话/未启动会话走一次性只读探针。
-  useEffect(() => {
-    if (piCatalogEngine) void loadPiCatalog();
-  }, [piCatalogEngine, loadPiCatalog]);
-  // Antigravity 目录按会话绑定槽位刷新，切槽或切会话后避免沿用上一账号目录。
-  useEffect(() => {
-    if (agyCatalogEngine && agyAccountSlot !== undefined) {
-      void loadAntigravityCatalog(false, agyAccountSlot);
-    }
-  }, [agyCatalogEngine, agyAccountSlot, loadAntigravityCatalog]);
-  const ompLoading =
-    usesOmpCatalog && (!ompCatalog || (!uiModels?.available?.length && meta?.status !== 'closed' && meta?.status !== 'error'));
-  const ocLoading =
-    usesOpencodeCatalog && (!ocCatalog || (!uiModels?.available?.length && meta?.status !== 'closed' && meta?.status !== 'error'));
-  // 思考深度（Effort）状态与数据源
-  const override = useChatStore((s) => s.efforts[sessionId]);
-  const cfgDefault = useChatStore((s) => s.codexDefaultEffort);
-  const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
-  const antigravityModels = useChatStore((s) => s.antigravityModels);
-
-  const catalogSlugs = catalog.map((c) => c.slug);
-  // 与 Ctrl+M 共用同一目录 fallback（R2 P2）：runtime → 引擎目录 → current，
-  // 含 Pi 一次性探针目录与 omp 运行时 provider 合并。
-  const { current, available } = modelPickerFallback({
-    engine: meta?.engine,
-    current: uiModels?.current || meta?.modelId || '',
-    runtimeAvailable: uiModels?.available ?? [],
-    codexSlugs: catalogSlugs,
-    ompCatalog,
-    opencodeCatalog: ocCatalog,
-    piModels,
-    antigravityModels,
-    hidden: hiddenModelSlugs(settings, meta?.engine),
-  });
-  const [open, setOpen] = useState(false);
-  const [cardView, setCardView] = useState<'dashboard' | 'models' | 'subagents'>('dashboard');
-  const [expandedSlug, setExpandedSlug] = useState<string | null>(null);
-  const [hoveredSlug, setHoveredSlug] = useState<string | null>(null);
-  const [modelQuery, setModelQuery] = useState('');
-
-  const btnRef = useRef<HTMLButtonElement>(null);
-  const { menuOpen, leaving } = useMenuAnimation(open);
-  // 外部请求展开（超窗行条「换大模型」快捷入口）：nonce 驱动，重复点击重开。
-  const pickerRequest = useChatStore((s) => s.modelPickerRequests[sessionId]);
-  const consumedPickerRequest = useRef(pickerRequest);
-  useEffect(() => {
-    if (pickerRequest === undefined || pickerRequest === consumedPickerRequest.current) return;
-    consumedPickerRequest.current = pickerRequest;
-    setOpen(true);
-  }, [pickerRequest]);
-
-  // 重置子视图
-  useEffect(() => {
-    if (!open) {
-      setCardView('dashboard');
-      setExpandedSlug(null);
-      setHoveredSlug(null);
-      setModelQuery('');
-    }
-  }, [open]);
-
-  const effortNotified = useRef(false);
-  useEffect(() => {
-    if (open) effortNotified.current = false;
-  }, [open]);
+  const {
+    t,
+    current,
+    available,
+    ompLoading,
+    ocLoading,
+    open,
+    setOpen,
+    cardView,
+    setCardView,
+    expandedSlug,
+    setExpandedSlug,
+    hoveredSlug,
+    setHoveredSlug,
+    modelQuery,
+    setModelQuery,
+    btnRef,
+    menuOpen,
+    leaving,
+    maybeRefreshEngineConfigs,
+    activeId,
+    ocEntryOf,
+    labelFor,
+    resolved,
+    effortDisplay,
+    effortItemLabel,
+    handleEffortSelect,
+    subagentCap,
+    subagentEngine,
+    subagentEntryVisible,
+    kimiUnifiedVisible,
+    kimiUnified,
+    kimiModels,
+    subagentRows,
+    subagentSpecificCount,
+    subagentConflict,
+    subagentUi,
+    subagentOptions,
+    effectBusy,
+    saveSettings,
+    setSubagentModel,
+    pick,
+    closeMenu,
+    modelChoices,
+  } = useModelPickerState(sessionId);
 
   if (!current && !available.length) {
     if (ompLoading || ocLoading) {
@@ -1308,133 +1223,6 @@ export function ModelPicker({
     }
     return null;
   }
-
-  const ocEntryOf = (id: string): OpencodeModelEntry | undefined => (usesOpencodeCatalog ? ocCatalog?.models.find((c) => c.slug === id) : undefined);
-  const labelFor = (id: string, short?: boolean): string =>
-    modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, piModels, kimiCatalog: uiModels?.catalog, kimiModels, claudeLabels, lang, short });
-  const activeId = current || available[0]!;
-
-  const subagentCap = subagentCapability(meta?.engine);
-  const subagentEntryVisible = subagentCap?.level === 'per-role' && subagentRows.length > 0;
-  const kimiUnifiedVisible = subagentCap?.level === 'unified';
-  const subagentSpecificCount = subagentRows.filter((r) => r.effective !== 'inherit').length;
-  const subagentConflict = subagentUi?.conflictActive === true && !!subagentUi?.conflictEnv;
-
-  // 生效思考深度解析
-  const resolved = resolveEffectiveEffort({
-    engine: meta?.engine,
-    override,
-    activeModel: activeId,
-    kimiModels,
-    kimiCatalog: uiModels?.catalog,
-    codexCatalog: catalog,
-    codexDefaultEffort: cfgDefault,
-    opencodeCatalog: ocCatalog,
-    ompCatalog,
-    dshCatalog,
-    piModels,
-    antigravityModels,
-    ompThinking,
-  });
-
-  const notifyEffortIfBusy = (changed: boolean): void => {
-    if (!changed || effortNotified.current) return;
-    effortNotified.current = true;
-    if (effectBusy) useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'effort');
-  };
-
-  const handleEffortSelect = (i: number): void => {
-    if (!resolved) return;
-    const value = resolved.options[Math.max(0, Math.min(resolved.options.length - 1, i))]!;
-    notifyEffortIfBusy(value !== resolved.value);
-    useChatStore.getState().setSessionEffort(sessionId, value);
-  };
-
-  const effortItemLabel = (e: string): string => (EFFORT_LABEL_KEYS[e] ? t(EFFORT_LABEL_KEYS[e]!) : e);
-  const showFollowDefault = resolved ? !resolved.explicit : false;
-  const effortDisplay = resolved
-    ? showFollowDefault
-      ? t('effortFollowDefault')
-      : effortItemLabel(resolved.value)
-    : '';
-
-  const pick = (id: string): void => {
-    if (effectBusy && id !== activeId) {
-      useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'model');
-    }
-    void setModel(id, sessionId);
-
-    // 档位值域与默认档由当前引擎的 manifest 策略 + 运行时声明与目录共同决定；未知时保留用户选择。
-    const { newOptions, defaultEffort, domainKnown } = resolvePickedModelEfforts({
-      engine: meta?.engine,
-      modelId: id,
-      codexCatalog: catalog,
-      codexDefaultEffort: cfgDefault,
-      ompCatalog,
-      opencodeCatalog: ocCatalog,
-      dshCatalog,
-      piModels,
-      antigravityModels,
-      kimiCatalog: uiModels?.catalog,
-      kimiModels,
-      ompThinking,
-    });
-
-    const cur = useChatStore.getState().efforts[sessionId];
-    if (!domainKnown) {
-      // 值域未知：保留现有 override 交给解析期兜底。
-    } else if (newOptions.length < 2) {
-      // 新模型不支持思考：清除显式 override，避免残留脏配置
-      if (cur) {
-        useChatStore.getState().setSessionEffort(sessionId, null);
-      }
-    } else if (cur && !newOptions.includes(cur)) {
-      // 之前选过深度但新模型不支持该档：安全回落到新模型默认档或末档
-      const next = defaultEffort && newOptions.includes(defaultEffort)
-        ? defaultEffort
-        : newOptions[newOptions.length - 1]!;
-      useChatStore.getState().setSessionEffort(sessionId, next);
-    }
-  };
-
-  const closeMenu = (): void => {
-    if (expandedSlug) {
-      setExpandedSlug(null);
-    } else if (cardView !== 'dashboard') {
-      setCardView('dashboard');
-      setModelQuery('');
-    } else {
-      setOpen(false);
-    }
-  };
-
-  const claudeSubagentOptions: string[] =
-    subagentCapability(meta?.engine)?.usesStaticModelSlots
-      ? [
-          ...(uiModels?.available?.length
-            ? CLAUDE_SUBAGENT_MODEL_SLUGS.filter((m) => uiModels.available.includes(m))
-            : [...CLAUDE_SUBAGENT_MODEL_SLUGS]),
-          ...(uiModels?.available?.includes('custom') ? ['custom'] : []),
-        ]
-      : available.filter((m) => m !== 'default');
-  const subagentOptions = claudeSubagentOptions;
-
-  /** 「模型 & 思考深度」二级列表的候选项：运行时 `available`（顺序与可见集真源）
-   *  + 各引擎目录的短名 / provider 分组 / 行尾能力元数据。行渲染统一交给共享
-   *  `ModelList`（本文件不再自己画模型行）。 */
-  const modelChoices = (): ModelOption[] =>
-    buildModelChoices({
-      engine: meta?.engine,
-      available,
-      piCatalogEngine,
-      codexCatalog: catalog,
-      ompCatalog,
-      opencodeCatalog: ocCatalog,
-      dshCatalog,
-      piModels,
-      kimiCatalog: uiModels?.catalog,
-      labelFor: (slug) => labelFor(slug),
-    });
 
   return (
     <div className="relative flex min-w-0 max-w-[min(280px,44vw)]">
@@ -1951,177 +1739,7 @@ function CtxFullDialog({
 }
 
 // ------------------------------------------------------------------ goal
-
-/** Goal 状态行 —— 内嵌输入框顶部的一体行条（引擎真实 goal 状态，
- *  codex thread/goal/updated 推 objective/status/usage，无客户端伪造）。 */
-export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: string) => void }): JSX.Element | null {
-  const t = useT();
-  const goal = useChatStore((s) => s.goals[sessionId]);
-  const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
-  const isPlan = useChatStore((s) => s.ui[sessionId]?.modes.planMode === true);
-  const controlGoal = useChatStore((s) => s.controlGoal);
-  const [deleteOpen, setDeleteOpen] = useState(false);
-  // 暂停/继续的在途闩（与移动端 `GoalStatusPill.control` 的 `pendingAction` 同口径）：
-  // `controlGoal` 不做乐观更新（goal 只由引擎 `goal.update` 事件喂），故首次点击到
-  // 事件回推之间按钮仍显示旧态 —— 双击会发两次 `session.goalControl`。dsh 走斜杠命令
-  // 面（`runSlashCommand('/goal pause')`，引擎可拒绝）→ 第二次失败经 store 的
-  // announceSystem 落一条「⚠ Goal 操作失败」噪声（与压缩连点同型）。
-  const [pendingAction, setPendingAction] = useState<GoalControlAction | null>(null);
-  const runControl = (action: GoalControlAction): void => {
-    if (pendingAction) return;
-    setPendingAction(action);
-    // controlGoal 内部已吞错（失败走 announceSystem），不会 reject → finally 必达。
-    void controlGoal(action).finally(() => setPendingAction(null));
-  };
-  // 执行中（含投递在途）时删除确认弹窗给「同时停止当前回合」选项。
-  const busy = useChatStore((s) => {
-    const m = s.sessions.find((x) => x.id === sessionId);
-    return m?.status === 'running' || m?.status === 'awaiting' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
-  });
-  const [, tick] = useState(0);
-
-  // Local ticker so the elapsed display moves between engine pushes.
-  useEffect(() => {
-    if (!goal || goal.status !== 'active') return;
-    const timer = setInterval(() => tick((n) => n + 1), 1000);
-    return () => clearInterval(timer);
-  }, [goal]);
-
-  // goal 清掉后回收台账条目（complete / clear 后 GoalBar 消失）。
-  useEffect(() => {
-    if (!goal) clearGoalClockLedger(sessionId);
-  }, [sessionId, goal]);
-
-  // codex 同款：plan 模式激活时隐藏 goal 状态（二者互斥）。
-  if (!goal || isPlan) return null;
-
-  const displaySeconds = advanceGoalBarClock(sessionId, goal);
-
-  const paused = goal.status === 'paused';
-  // 轮次进度（dsh / claude）：引擎侧自动续跑的**第几轮**。
-  //   · dsh 有 maxGoalRounds → 主行「第 N 轮」、上限进 tip；
-  //   · claude 来自 active_goal.iterations（通常无上限）→ 同样显示当前轮；
-  //   · codex/kimi 无此字段 → null，展示退回 tokens 口径。
-  // 任一字段在场即渲染（maxGoalRounds 单独在场时按 0 起算，保持旧数据兼容）。
-  const goalRounds =
-    goal.roundsStarted === undefined && goal.maxGoalRounds === undefined
-      ? null
-      : {
-          started: goal.roundsStarted ?? 0,
-          max: goal.maxGoalRounds,
-          label: t('goalRoundCurrent', { n: goal.roundsStarted ?? 0 }),
-        };
-  // 仅 Claude 的 blocked 是「Stop hook 结构性失效」且其 resume 只改本地状态、
-  // 不会真正重启引擎 —— 这种情况下 resume 按钮是误导，只保留 edit/delete。
-  // 其它引擎的 blocked/usageLimited/budgetLimited 仍可能通过 resume 恢复
-  // （如充值/重新登录后 relaunch），沿用原控制面。
-  const claudeBlockedTerminal = engineGoalBlockedIsTerminal(meta?.engine) && goal.status === 'blocked';
-  // 中途替换能力（与 Composer 底栏同口径：能力快照优先、未启动按引擎能力表兜底）。
-  const goalLiveEdit = meta?.capabilities?.goalLiveEdit ?? engineSupportsGoalLiveEdit(meta?.engine);
-  const terminalGoal = claudeBlockedTerminal;
-  const statusKey =
-    goal.status === 'blocked'
-      ? ('goalStatusBlocked' as const)
-      : goal.status === 'usageLimited'
-        ? ('goalStatusUsageLimited' as const)
-        : goal.status === 'budgetLimited'
-          ? ('goalStatusBudgetLimited' as const)
-          : null;
-  const statusLabel =
-    goal.status === 'active'
-      ? t('goalRunning')
-      : goal.status === 'paused'
-        ? `${t('goal')} · ${t('goalPause')}`
-        : statusKey
-          ? `${t('goal')} · ${t(statusKey)}`
-          : `${t('goal')} · ${goal.status}`;
-
-  // 计数 tip：有轮次上限（dsh）时走轮次口径；无上限（claude 的 active_goal.iterations）
-  // 时主行已显示「第 N 轮」，tip 留给 token/预算 —— 否则 claude 的 tokensUsed 在整个
-  // GoalBar 里没有任何出口（旧实现挂 token tip，接轮次后不能把它挤掉）。
-  const goalTokenTip = `${t('goalTokensTitle', { n: fmtTokens(goal.tokensUsed) })}${goal.tokenBudget ? t('goalTokensBudget', { n: fmtTokens(goal.tokenBudget) }) : ''}`;
-
-  return (
-    <div className="border-b border-line bg-bg-panel/60">
-      {/* 行条网格五槽（契约 542）：Goal 无手动隐藏，但隐藏槽 32px **仍然保留**，
-          使本行右缘与其它行条贯通（旧实现用 px-3，右缘比同类向外凸出 20px）。 */}
-      <RailHeaderRow
-        icon={
-          /* 计数 tip 按引擎口径：dsh 只给轮次（不给 token 计量），其余引擎给 tokens/预算。
-              两者互斥——dsh 的 tokensUsed 恒 0，挂 token tip 会显示「已用 0 tokens」。 */
-          <Tip
-            content={goalRounds && goalRounds.max !== undefined ? t('goalRoundTip', { n: goalRounds.started, m: goalRounds.max }) : goalTokenTip}
-            side="bottom"
-          >
-            <span className="inline-flex">
-              <Target size={13} strokeWidth={2} />
-            </span>
-          </Tip>
-        }
-        iconTone={goal.status === 'active' ? 'text-accent' : 'text-ink-faint'}
-        title={statusLabel}
-        badge={
-          /* 轮次进度（dsh）：续跑轮次是它的唯一进度语义，直接进主行。 */
-          goalRounds ? (
-            <span className="shrink-0 font-sans text-[11px] leading-[19px] tabular-nums text-ink-soft">
-              {goalRounds.label}
-            </span>
-          ) : undefined
-        }
-        summary={
-          <Tip content={cleanGoalObjective(goal.objective)} side="bottom">
-            <span className="min-w-0 flex-1 truncate leading-[19px]">{cleanGoalObjective(goal.objective)}</span>
-          </Tip>
-        }
-        actions={
-          /* 动作簇在指标列**左侧**：Goal 计时器因此恒落 R-56，与后台任务的耗时同一条垂线
-              （上一版把动作放尾标槽，把计时器推到 R-84~R-108，实测与 BackgroundRail 错开 28~52px）。 */
-          <>
-            {!terminalGoal &&
-              (paused ? (
-                <IconBtn title={t('goalResume')} disabled={pendingAction !== null} onClick={() => runControl('resume')}>
-                  {pendingAction === 'resume' ? <BrandSpinner size={11} /> : <Play size={11} />}
-                </IconBtn>
-              ) : (
-                <IconBtn title={t('goalPause')} disabled={pendingAction !== null} onClick={() => runControl('pause')}>
-                  {pendingAction === 'pause' ? <BrandSpinner size={11} /> : <Pause size={11} />}
-                </IconBtn>
-              ))}
-            {(!busy || goalLiveEdit) && (
-              <IconBtn title={t('goalEdit')} onClick={() => onEdit(cleanGoalObjective(goal.objective))}>
-                <Pencil size={11} />
-              </IconBtn>
-            )}
-            <IconBtn title={t('goalDelete')} onClick={() => setDeleteOpen(true)}>
-              <Trash2 size={11} />
-            </IconBtn>
-          </>
-        }
-        metrics={<span className="min-w-[4.2rem] text-right text-[11px] text-ink-faint">{fmtElapsedClock(displaySeconds * 1000)}</span>}
-        trail="none"
-      />
-      {/* 引擎自报的「上次评估未通过」原因（claude active_goal.last_reason）：
-          只在 active 时存在，属于「还在推进」的状态说明，不是 blocked 终态。
-          单行截断 + Tip 看全文，避免长原因把输入区顶高。 */}
-      {goal.lastReason && (
-        <RailHint className="flex items-center gap-1 pb-1.5 text-[11px] leading-[16px] text-ink-faint">
-          <CircleAlert size={11} className="shrink-0" />
-          <span className="shrink-0">{t('goalLastReasonLabel')}</span>
-          <Tip content={goal.lastReason} side="bottom" onlyOverflow delay={500}>
-            <span className="min-w-0 flex-1 truncate">{goal.lastReason}</span>
-          </Tip>
-        </RailHint>
-      )}
-      <GoalDeleteDialog
-        open={deleteOpen}
-        sessionId={sessionId}
-        objective={cleanGoalObjective(goal.objective)}
-        busy={busy}
-        onClose={() => setDeleteOpen(false)}
-      />
-    </div>
-  );
-}
+// GoalBar 已拆至 ./composer/GoalBar（上方 re-export 保持导入面兼容）。
 
 // ----------------------------------------------------------- add (+) menu
 

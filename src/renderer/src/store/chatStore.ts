@@ -17,20 +17,16 @@ import { clearXAgentAskReturn } from './xagentStore';
 import { translate } from '../i18n';
 
 import { AUTOMATED_PROMPT_BLOCKED, planModeSupported } from '@shared/types';
-import type { EngineSwitchPlan, UnifiedMessage } from '@shared/types';
+import type { UnifiedMessage } from '@shared/types';
 import type { SessionWorkspaceUpdateRequest } from '@shared/ipc';
 import { mergeSessionListTitles, mergeSessionTitle } from '@shared/remote';
-import { subagentCapability } from '@shared/subagentCapabilities';
 import { shouldAnnounceSubagentApply } from '@shared/subagentApply';
-import { usageSeedFromMessages } from '@shared/usageSeed';
-import { fullHandoverBlocked } from '@shared/engineSwitch';
 import { stripIpcError } from '@shared/ipcError';
 import { liveProjectKeys, pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { isAnnotationSelection, isCodeSelection, isRaceArtifactSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
-import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap, readDismissMap } from './dismissMap';
-import { appendPendingMessage, confirmPendingMessages } from './pendingMessages';
+import { appendPendingMessage } from './pendingMessages';
 import { buildRaceResultReport } from '@shared/raceResultReport';
 import { rlog } from '../log/logger';
 import { useTrustStore } from './trustStore';
@@ -38,6 +34,7 @@ import { useTrustStore } from './trustStore';
 import { createChatCatalogInitActions } from './chatStoreCatalogInit';
 import { createChatManageActions } from './chatStoreManageActions';
 import { createChatQueueActions } from './chatStoreQueueActions';
+import { createChatSessionActions } from './chatStoreSessionActions';
 import { createChatWebActions } from './chatStoreWebActions';
 import {
   announceSystem,
@@ -46,7 +43,6 @@ import {
   CHANGES_DISMISS_KEY,
   COLLAPSED_PROJECTS_KEY,
   COLLAPSED_WORKSPACES_KEY,
-  emptyUi,
   HIDE_EMPTY_GROUPS_STORAGE_KEY,
   isDefaultTitle,
   mergeHydratedMessages,
@@ -522,123 +518,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
 
   /** Lazy-hydrate persisted history the first time a session is rendered.
    *  force = digest 对账不一致时的自愈重水合（视图与主进程库已分叉，强拉对齐）。 */
-  hydrateSession(id, opts) {
-    if (!opts?.force && get().ui[id]?.hydrated) return;
-    const meta = get().sessions.find((m) => m.id === id);
-    // 影子 git 判拒补拉：事件只在状态变化时下发，切会话/重启后必须主动取一次
-    // 才能保证行条正确（判拒是工作区级能力状态，与消息历史无关，故独立于
-    // sessionMessagesGet 的成功与否）。
-    void window.cyberslots.sessionShadowRefusal(id).then((refusal) => {
-      if (!get().sessions.some((m) => m.id === id)) return; // 会话已删：丢弃迟到结果
-      mutateUi(set, id, (ui) => ({ ...ui, shadowRefusal: refusal ?? undefined }));
-    });
-    // 后台任务台账补拉（同影子 git 判拒的教训）：`background.tasks` 只在台账变化
-    // 时下发，切会话/冷启动/重连后必须主动取一次，否则行条丢失。null = 会话已
-    // 不存在（删除/关闭），按清空处理。事件帧可能先于补拉返回，revision 更旧的
-    // 结果不得覆盖更新的快照。**调用可缺省**：旧 preload / 不完整测试替身没有
-    // 该方法时静默跳过（同步抛错会让整个 hydrateSession 失败）。
-    void window.cyberslots?.sessionBackgroundTasks?.(id)
-      ?.then((snapshot) => {
-        if (!get().sessions.some((m) => m.id === id)) return; // 会话已删：丢弃迟到结果
-        mutateUi(set, id, (ui) => {
-          if (!snapshot) return ui.backgroundTasks ? { ...ui, backgroundTasks: undefined } : ui;
-          const prev = ui.backgroundTasks;
-          // 跨注册表实例的 revision 不可比：close/undo 重建注册表后 revision 从 0
-          // 重来，必须按 (generation, revision) 比较，否则旧实例的高 revision 会
-          // 永久拒绝新实例的权威空快照（幽灵任务清不掉）。
-          if (
-            prev &&
-            (prev.generation > snapshot.generation ||
-              (prev.generation === snapshot.generation && prev.revision > snapshot.revision))
-          ) {
-            return ui;
-          }
-          return { ...ui, backgroundTasks: snapshot };
-        });
-      })
-      ?.catch(() => undefined);
-    // 塔快照补拉（同影子 git 判拒的教训）：tower.update / tower.snapshot 只在状态
-    // 变化时下发，切会话/冷启动/重连后必须主动取一次，否则行条与看板丢失。
-    // 只在能力面支持时拉（其余引擎不会开塔，白拉一次 IPC 无意义）。
-    if (meta?.capabilities?.tower) void get().refreshTower(id);
-    void window.cyberslots.sessionMessagesGet(id).then((persisted) => {
-      // 水合是**纯读视图合并**：一律原样采用主进程消息库送来的状态，绝不在此改判
-      // 终态。曾经这里把「非 running 会话」的进行态工具卡归一为 canceled —— 判据
-      // 只有会话状态，而后台子代理/后台命令跨回合在跑时状态本就是 idle，于是
-      // 「后台还在跑」被当成「进程已死」，点进会话就把仍在运行的卡涂成 Canceled
-      // （omp 2026-09-22 实测：6 张 fan-out 子卡在磁盘上恒为 in_progress，一水合
-      // 全变 canceled）；改判产物还会并入 live 列表、按 id 覆盖持久化真值，此后连
-      // force 重水合也拿不回真态（不可逆）。
-      // 终态收敛的唯一真源在主进程消息库（SessionManager.reconcilePersistedMessages
-      // 的加载期收敛）：只有它知道引擎是否真的死了，且它与磁盘/手机端同口径；引擎
-      // 真死时由适配器自己发终态事件（如 OmpAdapter.cancelOpenSubagentCards）。
-      const messages = persisted;
-      // 旧会话迁移：sessions.json 尚无 effort 字段时，用最后一条回合盖章回填
-      // 已选档并落盘（此前 per-session effort 只存在内存，重启即丢）。仅限
-      // 非分支主会话 —— 分支继承的历史 stamp 属于父会话/旧引擎，不算分支自己选的。
-      // 赛马角色会话虽自 2026-09-25 起带 parentId（宿主家族挂接），但它不是
-      // fork 分支：历史全由赛马提示词自产，stamp 就是它自己选的档，应当回填。
-      const liveMeta = get().sessions.find((m) => m.id === id);
-      if (liveMeta && !liveMeta.effort && !get().efforts[id] && (!liveMeta.parentId || !!liveMeta.raceId)) {
-        for (let i = persisted.length - 1; i >= 0; i--) {
-          const stampEffort = (persisted[i] as { effort?: string }).effort;
-          if (stampEffort) {
-            get().setSessionEffort(id, stampEffort);
-            break;
-          }
-        }
-      }
-      // 水合前已到达的实时消息（引擎事件早于磁盘读取返回）需要合并；
-      // 持久化由主进程 messageStore 承载，水合是纯读视图合并、不写盘。
-      // 合并口径见 mergeHydratedMessages：库是权威，视图里的陈旧幽灵段丢弃，
-      // 未确认的本地乐观消息（turnId -1）保留 —— 旧实现简单拼接，会把主进程
-      // 早已截断/删除的消息拼回尾部（手机端回退后桌面仍显示幽灵提问的直接成因）。
-      const commit = (list: UnifiedMessage[]): number => {
-        const live = get().ui[id]?.messages ?? [];
-        const { messages: merged, dropped } = mergeHydratedMessages(list, live);
-        const persistedIds = new Set(list.map((m) => m.id));
-        set((s) => ({
-          ...confirmPendingMessages(s, id, persistedIds),
-          ui: {
-            ...s.ui,
-            [id]: {
-              ...seedMetaMode(s.ui[id], meta),
-              messages: merged,
-              hydrated: true,
-            },
-          },
-          efforts: seedEffortsFromMetas(s.efforts, s.sessions),
-        }));
-        return dropped;
-      };
-      const dropped = commit(messages);
-      // 上下文环种子：渲染层重载/冷启动时主进程可能已无启动种子可发（引擎已在跑、
-      // 快照在册），这里从持久化消息尾部推导同一口径初值（共享实现
-      //  usageSeedFromMessages）；已有实时值（引擎事件先到）不覆盖。
-      if (!get().ui[id]?.usage) {
-        const seed = usageSeedFromMessages(get().ui[id]?.messages ?? [], liveMeta?.contextWindow, liveMeta?.branchSeedTokens);
-        if (seed && seed.size > 0) {
-          mutateUi(set, id, (ui) => ({ ...ui, usage: { used: seed.used, size: seed.size } }));
-          clearOverflowDismissIfResolved(set, get, id, seed);
-        }
-      }
-      touchHistory(id);
-      // 若本次水合把常驻历史推到上限以上，立即按 LRU 卸下闲置会话。
-      evictSessionHistories(set, get);
-      // 丢弃过「库中已无」的消息：两种可能 —— 本端视图确实陈旧（幽灵，重读无用），
-      // 或该消息在本次读取期间刚折叠落库（视图已收到 ops、快照还没它，重读即可
-      // 找回）。补一次读取收口；只补一次，不递归（避免陈旧视图反复重读）。
-      if (dropped > 0) {
-        void window.cyberslots
-          .sessionMessagesGet(id)
-          .then((again) => {
-            if (!get().sessions.some((m) => m.id === id)) return; // 会话已删：丢弃迟到结果
-            commit(again);
-          })
-          .catch(() => undefined);
-      }
-    });
-  },
+  ...createChatSessionActions(set, get),
 
   /** 组件持有消息引用期间 pin 住历史，防止 LRU 淘汰后被组件重新水合。 */
   pinHistory(id) {
@@ -1029,145 +909,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   },
 
   ...createChatManageActions(set, get),
-
-  /** 换引擎继续聊：history-replay branch onto the other engine。
-   *  空白会话主进程原地换引擎（返回同 id，不产生分支）— 此时重置该会话
-   *  的 per-session ui：旧引擎推过的模型/模式/命令残留会在新引擎首次推送前
-   *  误显示；消息本为空（主进程以 messages.length===0 判定），无历史可丢。 */
-  async forkToEngine(id, engine, opts) {
-    // 单飞防重复：切换引擎要回放/转写历史，可能耗时数秒。在途期间后续点击
-    // 直接忽略（EngineBadge 同步禁用并显示进行中），否则每次点击都会在主进程
-    // fork 出一个新引擎分支——主进程虽有同键汇合兜底，渲染层必须先挡住。
-    // 预检在途同样挡：预检还没结论就 fork 会绕过超窗闸门（正是 beginEngineSwitch
-    // 要消除的行为）——beginEngineSwitch 交棒时已同步清掉该标记，不会自锁。
-    if (get().engineSwitch || get().engineSwitchPlanning) return;
-    set({ engineSwitch: { sessionId: id, engine } });
-    // 切换引擎同样过 workspaceTrust：目标引擎在该目录未信任 → 先弹确认框，
-    // 确认后 resume 重试本动作（主进程 startRuntime 仍有硬卡口兜底）。
-    const forkMeta = get().sessions.find((m) => m.id === id);
-    const forkWs = forkMeta?.workspaceId
-      ? get().settings?.workspaces.find((w) => w.id === forkMeta.workspaceId)
-      : undefined;
-    const forkCwd = forkWs?.folders[0] ?? forkMeta?.cwd ?? '';
-    if (forkCwd && !get().settings?.workspaceAutoTrust) {
-      const chk = await window.cyberslots.trustCheck({ engine, cwd: forkCwd }).catch(() => undefined);
-      if (chk && !chk.trusted) {
-        // 释放在途锁：本动作尚未真正开始（只是先问信任）。不释放的话，resume
-        // 回调重入 forkToEngine 会被上面那把锁吞掉 —— 用户确认信任后切换静默
-        // 不发生、引擎徽章永久转圈且禁用（此前只能重载窗口）。
-        set({ engineSwitch: null });
-        useTrustStore.getState().requestTrust({ engine, cwd: forkCwd, resume: () => get().forkToEngine(id, engine, opts) });
-        return;
-      }
-    }
-    set({ creating: true, creatingEngine: engine });
-    try {
-      const meta = await withIpcTimeout(window.cyberslots.sessionForkEngine(id, engine, opts), '切换引擎');
-      const inPlace = meta.id === id;
-      set((s) => {
-        // 输入框草稿（正文/附件/图片）随切换带到新会话：原地换引擎同 id
-        // 无需迁移；fork 分支则复制一份，切回原分支草稿仍保留。
-        const draft = s.drafts[id];
-        const draftAttachments = s.draftAttachments[id];
-        const draftSegments = s.draftSegments[id];
-        return {
-          sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
-          ui: inPlace
-            ? { ...s.ui, [id]: emptyUi(meta) }
-            : { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
-          drafts: inPlace || draft === undefined ? s.drafts : { ...s.drafts, [meta.id]: draft },
-          draftSegments: inPlace || !draftSegments ? s.draftSegments : { ...s.draftSegments, [meta.id]: draftSegments },
-          draftAttachments:
-            inPlace || draftAttachments === undefined
-              ? s.draftAttachments
-              : { ...s.draftAttachments, [meta.id]: draftAttachments },
-        };
-      });
-      // 引擎切换后旧引擎的思考深度档不再适用（各引擎档位值域/默认链不同）
-      // → 新会话 override 清除，走新引擎默认解析链（原地换引擎时旧档会
-      //  残留在这个 id 上，不清会跨引擎错误沿用）。opencode 目录无默认档
-      //  字段，设置里配的默认思考深度（engineDefaults.effort，同
-      //  createSession/openSidechat）显式注入为 override，否则切引擎后只会
-      //  显示「跟随默认」而非配置的档位。
-      const engineDef = get().settings?.engineDefaults?.[engine];
-      if (engineDef?.effort) get().setSessionEffort(meta.id, engineDef.effort);
-      else       if (get().efforts[meta.id] || meta.effort) get().setSessionEffort(meta.id, null);
-      get().selectSession(meta.id);
-      // 切引擎产生新分支（有历史）时主进程会挂「定时任务去向」rail；原地换引擎
-      // （同 id）任务随会话天然跟随，不挂也不打扰。补拉任务列表保鲜候选清单。
-      if (!inPlace) void get().loadCron();
-    } catch (err) {
-      rlog.error('chat', 'sessionForkEngine ipc failed', { sessionId: id, engine }, err);
-      showToast({ message: `⚠ 切换引擎失败：${stripIpcError(err)}`, kind: 'warn' });
-    } finally {
-      set({ creating: false, creatingEngine: null, engineSwitch: null });
-    }
-  },
-
-  /** 切引擎统一入口：先预检（纯测量），再决定「直接切」还是「让用户决策」。
-   *  桌面所有切引擎入口都应走这里，不要直接调 forkToEngine —— 直接调会绕过
-   *  超窗闸门，让主进程静默压成有损种子（这正是本次要消除的行为）。
-   *
-   *  预检必须在**任何副作用之前**：tier==='over' 时用户取消，原会话分毫未动
-   *  （不 fork、不建 worktree、不写盘）。tier 是测量，交互出口由
-   *  `@shared/engineSwitch.fullHandoverBlocked` 决定：
-   *   - 'ok' / 'tight'：全量装得下 → 直接全量切（tight 不再提示「接近上限」）；
-   *   - 'unknown'：目标窗口解析不到（契约要求不猜值）→ 按 ok 处理；
-   *   - 'over'：原生交接估算**超过模型窗口本身**时直接全量 fork（切后由目标会话
-   *     行条兜底，契约 272）；其余 over 置 engineSwitchOver 交决策框。
-   *  预检自身失败（IPC 报错/超时）不挡路：公告说明后按 ok 继续全量切 —— 主
-   *  进程侧仍有硬闸门兜底，不能因为一次测量失败就把用户锁死在原引擎。
-   *
-   *  单飞：整段（含预检 await）占 `engineSwitchPlanning`。预检本身无副作用，但它
-   *  是**决策的输入** —— 预检在途时放第二次点击进来，会出现「A 弹决策框 + B 直接
-   *  fork」的并发，或决策框载荷被后一次覆盖（fork 出的分支与用户看到的数字不符）。 */
-  async beginEngineSwitch(id, engine, opts) {
-    // 单飞闸口：engineSwitch（fork 在途）与 engineSwitchPlanning（预检在途）任一
-    // 非空即拒绝。在途期间重复点击直接忽略（EngineBadge 同步禁用）。
-    if (get().engineSwitch || get().engineSwitchPlanning) return;
-    set({ engineSwitchPlanning: { sessionId: id, engine } });
-    let plan: EngineSwitchPlan | null = null;
-    try {
-      try {
-        plan = await withIpcTimeout(window.cyberslots.sessionEngineSwitchPlan(id, engine, opts), '切换引擎预检');
-      } catch (err) {
-        rlog.error('chat', 'sessionEngineSwitchPlan ipc failed', { sessionId: id, engine }, err);
-        // 走 i18n（契约 206）：与移动端同键同占位符（无占位符），细节换行附在第二行。
-        showToast({ message: `${translate('engineSwitchPrecheckFailed')}\n${stripIpcError(err)}`, kind: 'warn' });
-      }
-      // 目标模型明确不在目录：这不是「装不下」，换档位也救不了 —— 直接给出
-      // 可行动提示，绝不把它混进 over 决策框（否则用户会以为选「正文全留」就能过）。
-      if (plan?.targetModelIssue === 'not-in-catalog') {
-        showToast({
-          message: translate('engineSwitchTargetModelMissing', { model: plan.targetModelId }),
-          kind: 'warn',
-        });
-        return;
-      }
-      // 全量档是否必须被拒 = 共享谓词唯一判据（原生超窗 > 模型窗口时放行，切后由
-      // 行条兜底；原生预留带 / 非原生 over 仍交决策框）。见 @shared/engineSwitch。
-      if (fullHandoverBlocked(plan)) {
-        // 谓词对 null 恒 false；这里只为类型收窄（决策框载荷需要完整 plan）。
-        if (!plan) return;
-        // 不创建任何会话：把「有损裁剪」这个决定交还用户。**预检锁由 finally 释放** ——
-        // 用户可能点取消，也可能转去点别的引擎；锁留到决策框期，取消后入口就永久
-        // 禁用了（EngineBadge 一直转圈）。决策框期不持锁是有意为之：它不是「在途
-        // 动作」而是一个等待人输入的静止态，占锁只会把用户锁死。真正的互斥在
-        // fork 真正发起时由 forkToEngine 的 engineSwitch 接管。
-        set({ engineSwitchOver: { sessionId: id, engine, plan, opts } });
-        return;
-      }
-    } finally {
-      // 三条出口（over / 继续 fork / 预检抛错）都经这里放锁，含「公告本身抛错」这类
-      // 意外路径 —— 漏放一次入口就永久禁用，故不放逐分支手写释放。
-      set({ engineSwitchPlanning: null });
-    }
-    // tier≠over（含预检抛错）：交棒给 forkToEngine 的单飞锁。finally 刚同步清掉预检
-    // 标记，紧接着调用 forkToEngine —— 后者首行同步置 engineSwitch，两把锁首尾相接，
-    // 不存在「谁都没锁」的窗口期。中途释放（先 await 再 fork）才会留下窗口：那正是
-    // 这次要堵的洞。
-    await get().forkToEngine(id, engine, { ...opts, handover: { mode: 'full' } });
-  },
 
   /** 关闭「历史超出目标窗口」决策框（取消）：不 fork、不建会话，原会话不变。 */
   closeEngineSwitchOver() {
@@ -1600,117 +1341,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       set((s) => ({ undoing: { ...s.undoing, [sessionId]: false } }));
     }
   },
-
-  async setModel(modelId, targetSessionId) {
-    const { activeSessionId } = get();
-    // 显式目标优先 — sidechat 面板挂载时主会话仍是 activeSessionId，
-    // 不传会把模型切到主会话、分支永远收不到（「切了没反应」根因）。
-    const sessionId = targetSessionId ?? activeSessionId;
-    if (!sessionId) return;
-    const prevModel = get().ui[sessionId]?.models.current ?? '';
-    const prevMetaModel = get().sessions.find((m) => m.id === sessionId)?.modelId;
-    // 乐观更新 — 引擎侧 models.update 未必即时回推，不先更新的话选择器按钮
-    // 文字要等一轮 IPC + 事件回推才变（主进程忙时体感就是「点一下卡一下」）。
-    if (modelId !== prevModel) {
-      mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: modelId } }));
-    }
-    if (modelId !== prevMetaModel) {
-      set((s) => ({
-        sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId } : m)),
-      }));
-    }
-    try {
-      await window.cyberslots.sessionSetModel(sessionId, modelId);
-      // 引擎确认后立刻同步上下文窗口大小——乐观更新只改了选择器文字，
-      // 圆圈占比不该等到下个回合 usage.update 才刷新。
-      syncUsageContextWindow(get, set, sessionId, modelId);
-    } catch (err) {
-      // 失败回滚 — 仅当当前仍等于本次目标时回滚，避免快速连点 A→B 时
-      // A 的失败把 B 的成功回滚掉。
-      const st = get();
-      const uiCur = st.ui[sessionId]?.models.current;
-      const metaCur = st.sessions.find((m) => m.id === sessionId)?.modelId;
-      if (uiCur === modelId) {
-        mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: prevModel } }));
-      }
-      if (metaCur === modelId) {
-        set((s) => ({
-          sessions: s.sessions.map((m) =>
-            m.id === sessionId ? { ...m, modelId: prevMetaModel ?? '' } : m,
-          ),
-        }));
-      }
-      // 引擎拒绝/请求失败必须显性化 — 静默吞掉的话「切模型没反应」无从排查。
-      // 但它是**一次性操作反馈**（非会话事实），走瞬态 Toast 而非消息流落盘（契约 306）。
-      showToast({ message: `⚠ 切换模型失败（${modelId}）：${stripIpcError(err)}`, kind: 'warn' });
-    }
-  },
-
-    async setSubagentModel(sessionId, slug, model) {
-      const meta = get().sessions.find((m) => m.id === sessionId);
-      if (!meta) return;
-      const engine = meta.engine;
-      if (subagentCapability(engine)?.scope === 'global') {
-        // 引擎级作用域（opencode/kimi）不走会话覆盖：UI 已把入口改成只读 + 引导去
-        // 设置页，主进程同口径也会抛错。这里**不再**替用户写 settings.subagentRoles
-        // ——那把「会话内选一个模型」放大成整引擎角色表写入（跨端并发还会回滚另一端），
-        // 且内置角色未存过时 map 不到任何行、整表原样写回等于静默无操作。
-        showToast({ message: '该引擎的子代理模型是引擎级设置，请在设置页「子代理角色」中修改', kind: 'warn' });
-        return;
-      }
-      const prev = meta.subagentOverrides?.[engine]?.[slug];
-      const prevEngineOverrides = meta.subagentOverrides?.[engine] ?? {};
-      // 乐观更新会话覆盖：菜单行立即切到新值 + 待生效标记点亮。
-      set((s) => ({
-        sessions: s.sessions.map((m) =>
-          m.id === sessionId
-            ? {
-                ...m,
-                subagentOverrides: {
-                  ...(m.subagentOverrides ?? {}),
-                  [engine]: { ...prevEngineOverrides, [slug]: model },
-                },
-              }
-            : m,
-        ),
-        ui: {
-          ...s.ui,
-          [sessionId]: {
-            ...(s.ui[sessionId] ?? emptyUi()),
-            subagents: { ...(s.ui[sessionId]?.subagents ?? {}), pendingKey: 'pending' },
-          },
-        },
-      }));
-      try {
-        await window.cyberslots.sessionSetSubagentModel(sessionId, engine, slug, model);
-      } catch (err) {
-        const cur = get().sessions.find((m) => m.id === sessionId);
-        if (cur?.subagentOverrides?.[engine]?.[slug] === model) {
-          set((s) => ({
-            sessions: s.sessions.map((m) =>
-              m.id === sessionId
-                ? {
-                    ...m,
-                    subagentOverrides: {
-                      ...(m.subagentOverrides ?? {}),
-                      [engine]: { ...(m.subagentOverrides?.[engine] ?? {}), [slug]: prev ?? 'inherit' },
-                    },
-                  }
-                : m,
-            ),
-            ui: {
-              ...s.ui,
-              [sessionId]: {
-                ...(s.ui[sessionId] ?? emptyUi()),
-                subagents: { ...(s.ui[sessionId]?.subagents ?? {}), pendingKey: undefined },
-              },
-            },
-          }));
-        }
-        showToast({ message: `⚠ 设置子代理模型失败（${slug}）：${stripIpcError(err)}`, kind: 'warn' });
-      }
-    },
-
 
   async setMode(mode) {
     const { activeSessionId } = get();
