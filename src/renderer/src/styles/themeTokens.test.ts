@@ -79,34 +79,34 @@ describe('主题语义色 token 完备性', () => {
     expect(effectiveVars(DESKTOP_CSS, [':root']).has('--warn')).toBe(true);
   });
 
-  it('桌面浅色（米色与白色）下 --bg-active 与 --bg-canvas 具有显著可视对比度（≥1.2:1，杜绝高亮不可辨）', () => {
-    const parseHex = (hex: string): [number, number, number] => {
-      const h = hex.replace('#', '').trim();
-      return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
-    };
-    const relLum = ([r, g, b]: [number, number, number]): number => {
-      const sRGB = [r, g, b].map((v) => {
-        const c = v / 255;
-        return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-      });
-      return 0.2126 * sRGB[0]! + 0.7152 * sRGB[1]! + 0.0722 * sRGB[2]!;
-    };
-    const contrastRatio = (hex1: string, hex2: string): number => {
-      const l1 = relLum(parseHex(hex1));
-      const l2 = relLum(parseHex(hex2));
-      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-    };
-    const extractVar = (layer: string, varName: string): string => {
-      const all = blocks(DESKTOP_CSS);
-      for (const b of all) {
-        if (b.selectors.includes(layer)) {
-          const m = new RegExp(`${varName}\\s*:\\s*([^;]+);`).exec(b.body);
-          if (m) return m[1]!.trim();
-        }
+  const parseHex = (hex: string): [number, number, number] => {
+    const h = hex.replace('#', '').trim();
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+  };
+  const relLum = ([r, g, b]: [number, number, number]): number => {
+    const sRGB = [r, g, b].map((v) => {
+      const c = v / 255;
+      return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * sRGB[0]! + 0.7152 * sRGB[1]! + 0.0722 * sRGB[2]!;
+  };
+  const contrastRatio = (hex1: string, hex2: string): number => {
+    const l1 = relLum(parseHex(hex1));
+    const l2 = relLum(parseHex(hex2));
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+  const extractVar = (layer: string, varName: string): string => {
+    const all = blocks(DESKTOP_CSS);
+    for (const b of all) {
+      if (b.selectors.includes(layer)) {
+        const m = new RegExp(`${varName}\\s*:\\s*([^;]+);`).exec(b.body);
+        if (m) return m[1]!.trim();
       }
-      throw new Error(`missing ${varName} in ${layer}`);
-    };
+    }
+    throw new Error(`missing ${varName} in ${layer}`);
+  };
 
+  it('桌面浅色（米色与白色）下 --bg-active 与 --bg-canvas 具有显著可视对比度（≥1.2:1，杜绝高亮不可辨）', () => {
     // 米色浅色
     const rootCanvas = extractVar(':root', '--bg-canvas');
     const rootActive = extractVar(':root', '--bg-active');
@@ -116,5 +116,33 @@ describe('主题语义色 token 完备性', () => {
     const whiteCanvas = extractVar("[data-mode='white']", '--bg-canvas');
     const whiteActive = extractVar("[data-mode='white']", '--bg-active');
     expect(contrastRatio(whiteCanvas, whiteActive)).toBeGreaterThanOrEqual(1.2);
+  });
+
+  it('桌面三肤分段胶囊（.seg-track / .seg-pill）均定义材质 token 且滑块与轨道对比度 ≥1.15:1 并带 1px 微描边环', () => {
+    const layers = [':root', "[data-mode='white']", "[data-mode='dark']"] as const;
+    for (const layer of layers) {
+      const trackBg = extractVar(layer, '--seg-track-bg');
+      const pillBg = extractVar(layer, '--seg-pill-bg');
+      const pillShadow = extractVar(layer, '--seg-pill-shadow');
+      expect(contrastRatio(pillBg, trackBg), `${layer} 滑块与轨道对比度不足`).toBeGreaterThanOrEqual(1.15);
+      expect(pillShadow, `${layer} 滑块必须带 0 0 0 1px 微描边环`).toContain('0 0 0 1px');
+    }
+
+    // 米色浅色禁止混入纯冷白 #ffffff（保持暖米色明度阶梯）
+    expect(extractVar(':root', '--seg-pill-bg').toLowerCase()).not.toBe('#ffffff');
+    // 白色模式轨道必须深于 --bg-panel，确保嵌于面板卡片内时凹槽依然可辨
+    expect(extractVar("[data-mode='white']", '--seg-track-bg').toLowerCase()).not.toBe(
+      extractVar("[data-mode='white']", '--bg-panel').toLowerCase(),
+    );
+
+    // 校验 .seg-track / .seg-pill 必须位于 @tailwind utilities 之后且不在 @layer 内（防源序被 bg-bg-panel / shadow-sm 覆写）
+    const cleanCss = DESKTOP_CSS.replace(/\/\*[\s\S]*?\*\//g, '');
+    const utilMatch = [...cleanCss.matchAll(/@tailwind\s+utilities\s*;/g)].at(-1);
+    expect(utilMatch, '缺少 @tailwind utilities;').toBeTruthy();
+    const afterUtilities = cleanCss.slice(utilMatch!.index! + utilMatch![0].length);
+    const noLayers = afterUtilities.replace(/@layer\s+[^{]+\{[^}]*\}/g, '');
+    expect(noLayers).toMatch(/(?:^|[\r\n}])\s*\.seg-track\s*\{/);
+    expect(noLayers).toMatch(/(?:^|[\r\n}])\s*\.seg-pill\s*\{/);
+    expect(noLayers).toContain(".seg-track button:not([data-active='true']):not([aria-disabled='true']):not(:disabled) > svg");
   });
 });

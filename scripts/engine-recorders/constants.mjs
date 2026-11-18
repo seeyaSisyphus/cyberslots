@@ -47,17 +47,29 @@ export class EngineWireRecorderError extends Error {
  * 敏感键照旧脱敏。dsh/omp 必须是**空集**——白名单只为新增量协议补结构键，
  * 不改旧引擎的录制产物（本次改动前/后逐字节一致）。
  */
+/** `background` 场景生命周期契约枚举（与 `src/main/engine/plugins/*.plugin.ts` 的 `protocolProfile.background.scenarioLifecycle` 一一对应）。 */
+export const BACKGROUND_SCENARIO_LIFECYCLES = Object.freeze([
+  'spontaneous-two-turn',
+  'intra-or-spontaneous',
+  'held-single-turn',
+  'dispatch-pending',
+  'subagent-intra-turn',
+  'unsupported',
+]);
+
 export const ENGINE_DEFAULTS = Object.freeze({
   dsh: Object.freeze({
     normalizer: 'dsh.normalizeFollowItem',
     protocolGen: 'dsh.follow.v1',
     driverType: 'adapter',
+    backgroundScenarioLifecycle: 'intra-or-spontaneous',
     preserveKeys: Object.freeze([]),
   }),
   kimi: Object.freeze({
     normalizer: 'kimi.kap.wire',
     protocolGen: 'kimi.kap.conv.v1',
     driverType: 'adapter',
+    backgroundScenarioLifecycle: 'spontaneous-two-turn',
     preserveKeys: Object.freeze([
       'item_id',
       'outcome',
@@ -87,24 +99,28 @@ export const ENGINE_DEFAULTS = Object.freeze({
     normalizer: 'omp.rpc.frame',
     protocolGen: 'omp.rpc.v2',
     driverType: 'adapter',
+    backgroundScenarioLifecycle: 'spontaneous-two-turn',
     preserveKeys: Object.freeze([]),
   }),
   pi: Object.freeze({
     normalizer: 'pi.replayEvents',
     protocolGen: 'pi.rpc.v1',
     driverType: 'adapter',
+    backgroundScenarioLifecycle: 'unsupported',
     preserveKeys: Object.freeze(['id', 'toolCallId', 'sessionId']),
   }),
   opencode: Object.freeze({
     normalizer: 'opencode.onSse',
     protocolGen: 'opencode.sse.v2',
     driverType: 'adapter',
+    backgroundScenarioLifecycle: 'spontaneous-two-turn',
     preserveKeys: Object.freeze(['sessionID', 'assistantMessageID', 'messageID', 'id', 'callID']),
   }),
   claude: Object.freeze({
     normalizer: 'claude.streamJson',
     protocolGen: 'claude.stream.v1',
     driverType: 'adapter',
+    backgroundScenarioLifecycle: 'held-single-turn',
     preserveKeys: Object.freeze([
       'subtype',
       'terminal_reason',
@@ -127,6 +143,7 @@ export const ENGINE_DEFAULTS = Object.freeze({
     normalizer: 'codex.appServer',
     protocolGen: 'codex.appserver.v1',
     driverType: 'adapter',
+    backgroundScenarioLifecycle: 'subagent-intra-turn',
     preserveKeys: Object.freeze([
       'threadId',
       'itemId',
@@ -145,6 +162,7 @@ export const ENGINE_DEFAULTS = Object.freeze({
     normalizer: 'antigravity.acp',
     protocolGen: 'antigravity.acp.v1',
     driverType: 'adapter',
+    backgroundScenarioLifecycle: 'dispatch-pending',
     preserveKeys: Object.freeze([
       'jsonrpc',
       'sessionUpdate',
@@ -171,6 +189,10 @@ export function engineDefaults(engine) {
     );
   }
   return defaults;
+}
+
+export function backgroundScenarioLifecycle(engine) {
+  return engineDefaults(engine).backgroundScenarioLifecycle;
 }
 
 /**

@@ -18,7 +18,7 @@ export const CLAUDE_PLUGIN: MainEnginePlugin<'claude'> = {
   certification: ENGINE_CERTIFIED_VERSIONS.claude,
   protocolProfile: defineProtocolProfile({
     kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
-    background: { keyed: true, pendingChannel: true, pendingTtlMs: 30_000, retiredMax: 64, underflowPolicy: 'compensate', survivableAcrossTurnKinds: ['subagent', 'monitor', 'local_bash'] },
+    background: { keyed: true, pendingChannel: true, pendingTtlMs: 30_000, retiredMax: 64, underflowPolicy: 'compensate', survivableAcrossTurnKinds: ['subagent', 'monitor', 'local_bash'], scenarioLifecycle: 'held-single-turn' },
     turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'held', supportsNoOpReplayGuard: true, settleOpenQuestionsOnTurnEnd: true },
     usage: { accountingSource: 'cumulative', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: true, contextResetOnCompaction: true, supportsNegativeResetDetection: true },
     compaction: { mode: 'prompt-command', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: false, openCardMode: 'snapshot', settleCardMode: 'patch', reuseCardWithinTurn: true },

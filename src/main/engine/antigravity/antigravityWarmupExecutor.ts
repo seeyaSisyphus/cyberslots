@@ -3,6 +3,9 @@
  * 切换目标模型与思考深度后发送极简预热词，触发服务端周限额计时器开始滚动，然后立即销毁会话。
  */
 
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
 import { type SessionConfigOption } from '@agentclientprotocol/sdk';
 
 import {
@@ -15,6 +18,7 @@ import { isWarmupModelCompatibleWithChannel } from '@shared/antigravityWarmup';
 
 import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
+import { detectTransientAuthNetworkError } from '../../providers/antigravity/accountCliLog';
 import type { AntigravityAccountEnvironment } from '../../providers/antigravity/accountEnvironment';
 import type { AntigravityQuotaClassifier } from '../../providers/antigravity/ports';
 import {
@@ -290,9 +294,26 @@ export async function runAntigravityWarmupPrompt(
     });
     return { outcome: 'ok', modelId: chosenModel, ...(appliedEffort ? { effort: appliedEffort } : {}) };
   } catch (error) {
-    const message = diagnostic(error);
-    const kind = options.quota?.classifyAccountError(message);
-    const authRequired = isAntigravityAuthRequired(error) || kind === 'auth-required';
+    const rawMessage = diagnostic(error);
+    const kind = options.quota?.classifyAccountError(rawMessage);
+    let authRequired = isAntigravityAuthRequired(error) || kind === 'auth-required';
+    let message = rawMessage;
+    if (authRequired && !options.createProcess) {
+      const geminiHome = options.account.slot === 1
+        ? join(homedir(), '.gemini')
+        : options.account.env?.GEMINI_HOME;
+      if (geminiHome) {
+        const networkDetail = detectTransientAuthNetworkError(
+          join(geminiHome, 'antigravity-cli', 'log'),
+          startedAt,
+          'acp-server-',
+        );
+        if (networkDetail) {
+          authRequired = false;
+          message = `刷新登录态网络超时（凭据可能仍有效），请稍后重试：${networkDetail}`;
+        }
+      }
+    }
     const restricted = !authRequired && kind === 'restricted';
     log.warn('engine.antigravity', 'warmup prompt failed', {
       slot: options.account.slot,

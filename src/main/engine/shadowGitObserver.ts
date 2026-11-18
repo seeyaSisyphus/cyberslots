@@ -34,11 +34,15 @@ interface ShadowGitEvent {
   timestamp: number;
   traceId: string;
   root: string;
-  scope: 'snapshot' | 'diff' | 'gc' | 'refuse' | 'heal' | 'maintain';
-  phase: string; // init/ensure/snapshot/diffStat/gc/refuse/heal 等
+  scope: 'snapshot' | 'diff' | 'gc' | 'refuse' | 'heal' | 'maintain' | 'ledger' | 'verify' | 'metrics';
+  phase: string; // init/ensure/snapshot/diffStat/gc/refuse/heal/ledger/verify/metrics 等
   status: 'start' | 'success' | 'error' | 'warn';
   /** 耗时（毫秒）：各变体共用，故放基类 —— 事件总线要按 phase 统计耗时。 */
   durationMs?: number;
+  /** 触发该操作的会话 ID（若调用方能确定），用于故障归因。 */
+  sessionId?: string;
+  /** 触发该操作的上层调用点标签（如 onTurnStart / worktreeRebind / revert）。 */
+  caller?: string;
 }
 
 /** Snapshot 事件。 */
@@ -54,7 +58,7 @@ interface SnapshotEvent extends ShadowGitEvent {
 /** Diff 事件。 */
 interface DiffEvent extends ShadowGitEvent {
   scope: 'diff';
-  phase: 'diffStat' | 'diffNames' | 'merge3' | 'revert';
+  phase: 'diffStat' | 'diffNames' | 'diffRaw' | 'diffNumstat' | 'diffPatch' | 'show' | 'merge3' | 'revert';
   baselineHash?: string;
   paths?: number;
   resultsCount?: number;
@@ -114,12 +118,60 @@ interface MaintainEvent extends ShadowGitEvent {
   durationMs?: number;
 }
 
+/** 台账读写异常事件（解析损坏保留备份 / 原子写失败）。 */
+interface LedgerEvent extends ShadowGitEvent {
+  scope: 'ledger';
+  phase: 'load' | 'persist';
+  backup?: string;
+  error?: string;
+}
+
+/** 回合末 E2 回执链路核验汇总事件。 */
+interface VerifyEvent extends ShadowGitEvent {
+  scope: 'verify';
+  phase: 'turnScan';
+  verifiedCount?: number;
+  mismatchCount?: number;
+  unknownCount?: number;
+  unknownByReason?: Record<string, number>;
+}
+
+/** 周期性全局指标快照事件（补齐 `<2000ms` 快速 diff 的全局分母）。 */
+interface MetricsEvent extends ShadowGitEvent {
+  scope: 'metrics';
+  phase: 'summary';
+  periodMs?: number;
+  totalOps?: number;
+  okOps?: number;
+  errorOps?: number;
+  diffTotalOps?: number;
+  diffOkOps?: number;
+  diffErrorOps?: number;
+  diffSlowOps?: number;
+  errorsByPhase?: Record<string, number>;
+}
+
 /** Union type. */
-export type ShadowGitAllEvent = SnapshotEvent | DiffEvent | GcEvent | RefuseEvent | HealEvent | MaintainEvent;
+export type ShadowGitAllEvent =
+  | SnapshotEvent
+  | DiffEvent
+  | GcEvent
+  | RefuseEvent
+  | HealEvent
+  | MaintainEvent
+  | LedgerEvent
+  | VerifyEvent
+  | MetricsEvent;
 
 /** 指标聚合形态。 */
 interface ShadowGitMetrics {
   totalOperations: number;
+  okOps: number;
+  errorOps: number;
+  diffTotalOps: number;
+  diffOkOps: number;
+  diffErrorOps: number;
+  diffSlowOps: number;
   errorsByPhase: Map<string, number>;
   durationsByPhase: Map<string, number[]>;
   gcKeptRefsTotal: number;
@@ -143,11 +195,28 @@ const SKIPPED_HASH_SAMPLES_MAX = 20;
 class EventHub extends EventEmitter {
   private metrics: ShadowGitMetrics = {
     totalOperations: 0,
+    okOps: 0,
+    errorOps: 0,
+    diffTotalOps: 0,
+    diffOkOps: 0,
+    diffErrorOps: 0,
+    diffSlowOps: 0,
     errorsByPhase: new Map(),
     durationsByPhase: new Map(),
     gcKeptRefsTotal: 0,
     refusedRootsCount: 0,
     healedBaselinesCount: 0,
+  };
+
+  private watermark = {
+    at: Date.now(),
+    okOps: 0,
+    errorOps: 0,
+    diffTotalOps: 0,
+    diffOkOps: 0,
+    diffErrorOps: 0,
+    diffSlowOps: 0,
+    errorsByPhase: new Map<string, number>(),
   };
 
   constructor() {
@@ -156,14 +225,32 @@ class EventHub extends EventEmitter {
   }
 
   emitEvent(event: ShadowGitAllEvent): void {
-    this.metrics.totalOperations++;
-    
-    // 统计错误
-    if (event.status === 'error') {
-      const count = this.metrics.errorsByPhase.get(event.phase) ?? 0;
-      this.metrics.errorsByPhase.set(event.phase, count + 1);
+    // metrics 快照事件本身不计入操作分母，避免空转期自举写盘。
+    if (event.scope === 'metrics') {
+      super.emit('shadow-git-event', event);
+      return;
     }
-    
+
+    this.metrics.totalOperations++;
+
+    const isError = event.status === 'error' || (event.scope === 'diff' && event.ok === false);
+    if (event.status !== 'start') {
+      if (isError) {
+        this.metrics.errorOps++;
+        const count = this.metrics.errorsByPhase.get(event.phase) ?? 0;
+        this.metrics.errorsByPhase.set(event.phase, count + 1);
+      } else if (event.status === 'success') {
+        this.metrics.okOps++;
+      }
+
+      if (event.scope === 'diff') {
+        this.metrics.diffTotalOps++;
+        if (isError) this.metrics.diffErrorOps++;
+        else this.metrics.diffOkOps++;
+        if ((event.durationMs ?? 0) >= SLOW_DIFF_MS) this.metrics.diffSlowOps++;
+      }
+    }
+
     // 统计耗时（只保留近窗样本：长驻进程里无界累积即内存泄漏）
     if (event.durationMs !== undefined) {
       const arr = this.metrics.durationsByPhase.get(event.phase) ?? [];
@@ -171,24 +258,75 @@ class EventHub extends EventEmitter {
       if (arr.length > DURATION_SAMPLES_MAX) arr.splice(0, arr.length - DURATION_SAMPLES_MAX);
       this.metrics.durationsByPhase.set(event.phase, arr);
     }
-    
+
     // GC 特有统计
     if (event.scope === 'gc' && event.phase === 'finish' && event.keptRefs !== undefined) {
       this.metrics.gcKeptRefsTotal += event.keptRefs;
     }
-    
+
     // Refusal 统计
     if (event.scope === 'refuse') {
       this.metrics.refusedRootsCount++;
     }
-    
+
     // Heal 统计
     if (event.scope === 'heal') {
       this.metrics.healedBaselinesCount++;
     }
-    
+
     // 发布事件（供观察者订阅）
     super.emit('shadow-git-event', event);
+  }
+
+  /** 采样上一统计窗以来的操作增量快照；若无操作且未强制，返回 null。 */
+  consumeMetricsSnapshot(now = Date.now(), opts?: { force?: boolean }): MetricsEvent | null {
+    const okOps = this.metrics.okOps - this.watermark.okOps;
+    const errorOps = this.metrics.errorOps - this.watermark.errorOps;
+    const diffTotalOps = this.metrics.diffTotalOps - this.watermark.diffTotalOps;
+    const diffOkOps = this.metrics.diffOkOps - this.watermark.diffOkOps;
+    const diffErrorOps = this.metrics.diffErrorOps - this.watermark.diffErrorOps;
+    const diffSlowOps = this.metrics.diffSlowOps - this.watermark.diffSlowOps;
+    const totalOps = okOps + errorOps;
+
+    if (totalOps === 0 && diffTotalOps === 0 && !opts?.force) {
+      return null;
+    }
+
+    const errorsByPhase: Record<string, number> = {};
+    for (const [phase, totalCount] of this.metrics.errorsByPhase.entries()) {
+      const delta = totalCount - (this.watermark.errorsByPhase.get(phase) ?? 0);
+      if (delta > 0) errorsByPhase[phase] = delta;
+    }
+
+    const periodMs = Math.max(0, now - this.watermark.at);
+    this.watermark = {
+      at: now,
+      okOps: this.metrics.okOps,
+      errorOps: this.metrics.errorOps,
+      diffTotalOps: this.metrics.diffTotalOps,
+      diffOkOps: this.metrics.diffOkOps,
+      diffErrorOps: this.metrics.diffErrorOps,
+      diffSlowOps: this.metrics.diffSlowOps,
+      errorsByPhase: new Map(this.metrics.errorsByPhase),
+    };
+
+    return {
+      timestamp: now,
+      traceId: generateTraceId(),
+      root: '',
+      scope: 'metrics',
+      phase: 'summary',
+      status: errorOps > 0 ? 'warn' : 'success',
+      periodMs,
+      totalOps,
+      okOps,
+      errorOps,
+      diffTotalOps,
+      diffOkOps,
+      diffErrorOps,
+      diffSlowOps,
+      ...(Object.keys(errorsByPhase).length > 0 ? { errorsByPhase } : {}),
+    };
   }
 
   getMetrics(): ShadowGitMetrics {
@@ -208,6 +346,8 @@ const eventHub = new EventHub();
  *  诊断脚本读到的恒为空。显式白名单让「落盘字段 = 事件变体上真实存在的字段」可核对。 */
 const LOG_DETAIL_FIELDS = [
   'durationMs',
+  'sessionId',
+  'caller',
   'hash',
   'files',
   'bytes',
@@ -232,6 +372,20 @@ const LOG_DETAIL_FIELDS = [
   'removedTmpPacks',
   'removedRepoNames',
   'freedBytes',
+  'backup',
+  'verifiedCount',
+  'mismatchCount',
+  'unknownCount',
+  'unknownByReason',
+  'periodMs',
+  'totalOps',
+  'okOps',
+  'errorOps',
+  'diffTotalOps',
+  'diffOkOps',
+  'diffErrorOps',
+  'diffSlowOps',
+  'errorsByPhase',
   'error',
 ] as const;
 
@@ -311,6 +465,9 @@ export function projectShadowLogLine(event: ShadowGitAllEvent): Record<string, u
       line[key] = value.slice(0, SKIPPED_HASH_SAMPLES_MAX);
       continue;
     }
+    if (typeof value === 'object' && Object.keys(value as Record<string, unknown>).length === 0) {
+      continue;
+    }
     line[key] = value;
   }
   return line;
@@ -341,18 +498,31 @@ class PerformanceMonitor {
   private report(): void {
     const metrics = this.eventHub.getMetrics();
     const now = Date.now();
-    
+
     log.info('shadow-git', 'performance summary', {
       periodMs: now - this.lastReportAt,
       totalOps: metrics.totalOperations,
+      okOps: metrics.okOps,
+      errorOps: metrics.errorOps,
+      diffTotalOps: metrics.diffTotalOps,
+      diffErrorOps: metrics.diffErrorOps,
       errorCount: Array.from(metrics.errorsByPhase.entries()).map(([phase, count]) => `${phase}:${count}`),
       gcKeptRefs: metrics.gcKeptRefsTotal,
       refusedRoots: metrics.refusedRootsCount,
       healedBaselines: metrics.healedBaselinesCount,
     });
-    
+
+    emitShadowMetricsReport(now);
     this.lastReportAt = now;
   }
+}
+
+/** 立即输出并广播上一窗口的影子 git 全局操作计数（供周期监控与单测使用）。 */
+export function emitShadowMetricsReport(now = Date.now(), opts?: { force?: boolean }): MetricsEvent | null {
+  const snapshot = eventHub.consumeMetricsSnapshot(now, opts);
+  if (!snapshot) return null;
+  shadowEventBus.emitEvent(snapshot);
+  return snapshot;
 }
 
 // ------------------------------------------------------------ Public API
@@ -398,10 +568,15 @@ export function withTracing<T>(
   scope: ShadowGitEvent['scope'],
   phase: string,
   fn: (traceId: string) => Promise<T>,
+  ctx?: { sessionId?: string; caller?: string },
 ): Promise<T> {
   const traceId = generateTraceId();
   const startTime = Date.now();
-  
+  const ctxFields = {
+    ...(ctx?.sessionId ? { sessionId: ctx.sessionId } : {}),
+    ...(ctx?.caller ? { caller: ctx.caller } : {}),
+  };
+
   // withTracing 是通用包装：scope/phase 的合法配对由调用点保证，事件变体的收窄
   // 类型只约束「谁消费」，故这里按总事件类型断言一次（变体消费者仍按收窄类型解析）。
   // 发送 start 事件
@@ -412,8 +587,9 @@ export function withTracing<T>(
     scope,
     phase,
     status: 'start',
+    ...ctxFields,
   } as ShadowGitAllEvent);
-  
+
   return fn(traceId)
     .then((result) => {
       const duration = Date.now() - startTime;
@@ -425,6 +601,7 @@ export function withTracing<T>(
         phase,
         status: 'success',
         durationMs: duration,
+        ...ctxFields,
       } as ShadowGitAllEvent);
       return result;
     })
@@ -438,6 +615,7 @@ export function withTracing<T>(
         status: 'error',
         error: error instanceof Error ? error.message : String(error),
         durationMs: Date.now() - startTime,
+        ...ctxFields,
       } as ShadowGitAllEvent);
       throw error;
     });

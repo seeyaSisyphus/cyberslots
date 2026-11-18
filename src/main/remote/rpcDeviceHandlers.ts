@@ -3,7 +3,7 @@
  */
 import { type SessionUsageCost, type UsageStatsQuery, type UsageStatsResult, type TurnUsageCostRequest, coerceEngineId } from '@shared/types';
 import { inferDeathHypothesis } from '@shared/bootTrace';
-import type { RemoteTerminalOpenResult, RemoteTerminalEntry, RemoteTurnUsageCost, RemotePushDeviceView, WebPushConfig, WebPushPayload, RemoteScreencastSubscribeResult, RemoteScreencastSnapshotResult, RemoteScreencastUnlockResult } from '@shared/remote';
+import type { RemoteTerminalOpenResult, RemoteTerminalEntry, RemoteTurnUsageCost, RemotePushDeviceView, RemoteVisibilityResult, WebPushConfig, WebPushPayload, RemoteScreencastSubscribeResult, RemoteScreencastSnapshotResult, RemoteScreencastUnlockResult } from '@shared/remote';
 import { log, writeMobileLogs, type LogData, type RendererLogEntry } from '../log/logger';
 import { RemoteError } from './deviceRegistry';
 import { buildTencentAsrWsUrl, generateTencentVoiceId } from '../stt/tencent/TencentAsrAuth';
@@ -198,6 +198,17 @@ export function deviceReport(host: RpcDeviceHost, params: Record<string, unknown
     reasons,
   });
   return { ok: true };
+}
+
+/** 手机端前后台切换同步（device.setVisibility）：
+ *  hidden=true 时暂停该连接的高频流式推送并记录 dirtySessionIds；
+ *  hidden=false 时恢复推送并一次性返还后台期间有流式进展的会话 id 与最新游标。 */
+export function deviceSetVisibility(
+  host: RpcDeviceHost,
+  params: Record<string, unknown>,
+  ctx: RpcCtx,
+): RemoteVisibilityResult {
+  return host.deps.service.resume.setConnHidden(ctx.connId, params.hidden === true);
 }
 
 /** 手机端日志回传（device.logs）：运行期 warn/error 批量 + 上次异常启动的面包屑。

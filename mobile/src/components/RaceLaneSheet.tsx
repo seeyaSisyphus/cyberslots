@@ -628,7 +628,16 @@ export default function RaceLaneSheet({
               <HiddenAttachmentInput
                 inputRef={steerDocRef}
                 accept={DRAFT_DOCUMENT_ACCEPT}
-                onFiles={(files) => addDocumentFiles(files, steerDocs, setSteerDocs, showToast)}
+                onFiles={(files) =>
+                  addDocumentFiles(files, steerDocs, setSteerDocs, showToast, {
+                    imageTarget: {
+                      images: steerImages,
+                      setImages: setSteerImages,
+                      limit: steerImageLimit,
+                      byteLimit: MOBILE_IMAGE_BASE64_MAX,
+                    },
+                  })
+                }
               />
               <button
                 type="button"

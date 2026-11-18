@@ -16,15 +16,17 @@
 
 ## 声明式收敛主入口（优先进 Manifest / Plugin，禁止散落硬编码）
 
-- `src/shared/engines/<id>.manifest.ts`（`ENGINE_MANIFESTS`，仅允许 `import type`，受 R2 纯净性守卫）—— 引擎显示名、层级、权限/模型/思考深度策略、斜杠策略、子代理语法、能力文案键的**单一声明契约**。
-- `src/main/engine/plugins/<id>.plugin.ts`（`ENGINE_PLUGINS`）—— 主进程适配器构造、CLI 更新规格、effort provider、trust 驱动、原生压缩/文件级 fork 处理器。
-- UI 与共享路由消费 `ENGINE_MANIFESTS`（`check-engine-literals` 守卫 UI 字面量归零，`npm run engine:onboard:inventory` 守卫 `Record<EngineId>` 注册面不扩张）。
+- `src/shared/engines/<id>.manifest.ts`（`ENGINE_MANIFESTS`，仅允许 `import type`，受 R2 纯净性守卫）—— 引擎显示名、层级、权限/切档生效时机/模型/思考深度策略、斜杠策略、子代理语法、能力文案键的**单一声明契约**。
+- `src/main/engine/plugins/<id>.plugin.ts`（`ENGINE_PLUGINS`）—— 主进程适配器构造、必填 `protocolProfile: ProtocolProfile`（K1–K7 内核策略与 `background.scenarioLifecycle`，支持 `versionOverrides`）、CLI 更新规格、effort provider、trust 驱动、原生压缩/文件级 fork 处理器；`protocolProfile.background.scenarioLifecycle` 须同步在 `scripts/engine-recorders/constants.mjs`（`ENGINE_DEFAULTS`）1:1 登记。
+- UI 与共享路由消费 `ENGINE_MANIFESTS` 及 `@shared` 具名谓词（契约 450/489：`check-engine-literals` 守卫 UI 字面量归零，`npm run engine:onboard:inventory` 守卫 `Record<EngineId>` 注册面不扩张）；矩阵多项探针已升级为 `manifest-field` / `plugin-field`。
 
 ## 编译期已强制的面
 
-- `ENGINE_MANIFESTS` / `ENGINE_PLUGINS` / `ENGINE_CAPABILITIES` —— 漏增引擎即 `npm run typecheck` 编译报错。
+- `ENGINE_MANIFESTS` / `ENGINE_PLUGINS` / `ENGINE_CAPABILITIES` / `SUBAGENT_CARD_FIELDS` —— 漏增引擎或漏面/漏字段即 `npm run typecheck` 编译报错。
+- `ENGINE_PROCESS_OWNERSHIP`（`src/shared/types.ts`）—— 逐引擎声明 `'local-child' | 'shared-server'`，决定 `BackgroundLivenessReconciler` 在进程退出/巡检时立即核销孤儿后台任务还是仅做断连告警。
+- `ENGINE_TIER`（`@shared/engineTiers`）、`ENGINE_TURN_SETTLE_QUIET_MS`（`@shared/engineCapabilities`，对应矩阵 `registry.turnSettleQuietMs`）、`AGENT_PRESET_ENGINES`、`TOOL_TERMINAL_SEMANTICS`。
 - `ENGINE_LABELS`（`src/shared/types.ts`，由 manifest 投影）—— 显示名单一真源，**双端共用**。
-- `MCP_TOOL_SUPPORT` / `PLAN_MODE_SUPPORT` / `EngineConfigsSnapshot` / `engineAvailability` / `ENGINE_HINT_KEYS` —— 与 `buildAdapter` 的 `logDegraded` 分支保持同步。
+- 适配器装配与 `builtinMcp.logDegraded(...)` 已收敛到各 `ENGINE_PLUGINS[id].createAdapter`（`SessionManager.buildAdapter` 委派 `buildEngineAdapterFromRegistry`），不再在单点写巨型 `switch` 分支。
 ## 靠门禁兜住的面（漏了不报错，是**静默兜底**的高发区）
 
 ### 注册层
@@ -32,7 +34,8 @@
 |---|---|
 | `DEFAULT_ENGINE_ORDER`（`EngineIcon.tsx`） | ★ **引擎从整个 UI 消失**（`useEngineOrder` 把不在名单里的当脏值剔除）——全仓唯一「整个不见了」的点 |
 | `ENGINE_IDS`（`main/config/settings.ts`） | 该引擎的默认配置存不进 settings |
-| `SUBAGENT_CAPABILITIES` | 设置页无「子代理模型」入口，`setSubagentModels` 永不下发 |
+| `ENGINE_TURN_SETTLE_QUIET_MS`（矩阵 `registry.turnSettleQuietMs`） | 回合结算静默等待窗口缺项，退化为默认 2s 节拍 |
+| `SUBAGENT_CAPABILITIES` / `engineBuiltinAgents` | 设置页无「子代理模型」入口或内置代理槽位标注与实际行为不符（`registry.engineBuiltinAgents`） |
 | `BUILTIN_SUBAGENT_ROLES` / `BUILTIN_ROLE_INHERIT_PATTERN` | 读不到出厂角色 / inherit 别名语义落空 |
 | `CWD_BOUND_SESSION_ENGINES` | ★ 服务端「会话 id ↔ cwd 焊死」的引擎漏登记 → 换目录后 resume 必败、会话永久卡死 |
 | `CONTEXT_SEED_SYSTEM_PROMPT_ENGINES` | ★ 有真 system 注入面的误入 → 双份重复注入；无注入面的漏入 → 系统提示词静默丢失 |
@@ -41,25 +44,25 @@
 | `ENGINE_PSEUDO_WS_KEYS` | 「伪工作区」提示缺项（有原生多根的引擎不需要） |
 | `McpEngineId` / `MCP_ENGINE_IDS` | 扩展注册表条目不会投影到该引擎 |
 | `OVERRIDE_ENGINES`（文档附件覆盖开关） | 无法被单独覆盖原生/提取策略 |
-| `buildAdapter` 分发 | ★ 抛「未知引擎」，引擎完全不可用 |
+| `ENGINE_PLUGINS[id].createAdapter`（矩阵 `registry.buildAdapter`） | ★ 建会话时抛「未知引擎」，引擎完全不可用 |
 | 移动端引擎名 | 见 `ENGINE_LABELS`：**不要新增手写拷贝** |
 
-### 兜底层（`switch` / if 链的缺省分支 —— 新引擎会**静默落到别家语义**）
-| 面 | 缺省落到哪 | 用户可见后果 |
+### 兜底层（原 `switch default` 已迁入 `EngineManifest` / `MainEnginePlugin` 字段表，以下列出对应语义与旧兜底风险）
+| 面 | 原缺省语义 / 现声明字段 | 用户可见后果 |
 |---|---|---|
-| `chatStore.contextWindowForModel` | codex 目录 | ★ ContextRing 占比全错且无报错 |
-| `Composer` 思考档链 | codex 语义 | ★ 档位名与档数全错 |
-| `@shared/engineModelCatalog` `enumerateEngineModelOptions`/`engineModelDefault` | **opencode**（具名常量 `OPENCODE_ENGINE`；末尾 `return []` 兜底） | 选单出现别家模型 |
-| `SettingEffectToast` | codex 权限文案 | 误导用户 |
-| `SettingsSubagents` 模型源 | omp 目录 | 列出别家模型 |
-| `SettingsView` 系统提示说明 | 「有真注入面」 | 文案说谎 |
-| `race.readOnlyMode` | plan 沙箱组 | 无 Plan 面的引擎误配权限 |
-| `@shared/engineModelCatalog.engineDefaultEfforts` | `[]` | 手机端档位选择器隐藏 |
-| `SessionManager.engineEffortsFor` | `undefined` | 手机端档位值域无法回填 |
-| `planDoc.planStreamsAsText` | （已改为显式表） | 普通回复被提升成「计划卡」 |
-| `TrustDialog.TRUST_CONSEQUENCE_KEY` | （已改为显式表） | 信任弹窗后果文案为空 |
+| `contextWindowForModel` | 原落 codex 目录 → 现 manifest `modelCatalogSource` | ★ ContextRing 占比全错且无报错 |
+| `thinkingTier` | 原落 codex 语义 → 现 manifest `effortStrategy` | ★ 档位名与档数全错 |
+| `engineModelCatalog` | 原落 opencode 列表 → 现 manifest `modelCatalogSource` | 选单出现别家模型 |
+| `SettingEffectToast` | 原落 codex 权限文案 → 现 manifest `permissionEffectKey` | 误导用户 |
+| `SettingsSubagents` 模型源 | 原落 omp 目录 → 现 manifest `subagentModelCatalog` | 列出别家模型 |
+| `SettingsView` 系统提示说明 | 原落「有真注入面」→ 现 manifest `systemPromptInjection` | 文案说谎 |
+| `race.readOnlyMode` | 原落 plan 沙箱组 → 现 manifest `raceReadOnlyMode` | 无 Plan 面的引擎误配权限 |
+| `@shared/engineModelCatalog.engineDefaultEfforts` | `[]` / 现 manifest `defaultEfforts` | 手机端档位选择器隐藏 |
+| `SessionManager.engineEffortsFor` | `undefined` / 现 plugin `effortsFor` | 手机端档位值域无法回填 |
+| `planDoc.planStreamsAsText` | 现 manifest `planStreamsAsText` 显式表 | 普通回复被提升成「计划卡」 |
+| `TrustDialog.TRUST_CONSEQUENCE_KEY` | 现 manifest `trustConsequenceKey` 显式表 | 信任弹窗后果文案为空 |
 
-> **走默认分支也可能是正确的**（例：qoder 的静态档位表就落到 `return []`，矩阵登记为 waived）。
+> **走默认分支也可能是正确的**（例：`kimi` / `opencode` / `dsh` 的 `engineDefaultEfforts` 走末尾 `return []`，因为其思考档另有静态表或运行时目录源，矩阵登记为 waived）。
 > 门禁要求的不是「必须具名」，而是**必须表态**：要么具名，要么写 `waived` 说明
 > 「走默认即预期」——**沉默不算表态**。
 

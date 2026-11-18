@@ -32,7 +32,9 @@ const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
 const dirs: string[] = [];
-afterEach(() => {
+const managers: SessionManager[] = [];
+afterEach(async () => {
+  for (const sm of managers.splice(0)) await sm.disposeAll();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 beforeEach(() => {
@@ -42,6 +44,7 @@ beforeEach(() => {
 
 function makeSM(): SessionManager {
   const { sm } = createTestSessionManager(state.dir);
+  managers.push(sm);
   return sm;
 }
 
@@ -123,5 +126,25 @@ describe('SessionManager.compact 在途互斥（主进程权威）', () => {
     expect(b).toBe(1);
     releaseA();
     await pa;
+  });
+
+  it('★ 会话处于 running 状态时 compact 被 HostControlKernel 拒绝，不触达 adapter', async () => {
+    const sm = makeSM();
+    let calls = 0;
+    const adapter = makeFakeEngineAdapter({
+      compact: async () => {
+        calls += 1;
+      },
+      dispose: async () => undefined,
+    });
+    sessionManagerSeam(sm).sessions.set(
+      's-busy',
+      createTestLiveSession(makeTestSessionMeta('s-busy', 'dsh', { modelId: 'deepseek-chat', status: 'running' }), {
+        adapter,
+      }),
+    );
+
+    await expect(sm.compact('s-busy')).rejects.toThrow(/忙碌|busy/);
+    expect(calls).toBe(0);
   });
 });

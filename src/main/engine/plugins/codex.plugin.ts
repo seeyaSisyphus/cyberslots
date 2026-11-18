@@ -17,7 +17,7 @@ export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
   certification: ENGINE_CERTIFIED_VERSIONS.codex,
   protocolProfile: defineProtocolProfile({
     kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
-    background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 0, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent'] },
+    background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 0, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent'], scenarioLifecycle: 'subagent-intra-turn' },
     turnSettlement: { quietWindowMs: 8_000, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
     usage: { accountingSource: 'delta', rawInputIncludesCache: true, foldSubagentIntoParent: true, allowApproxFallback: false, supportsNegativeResetDetection: true },
     compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: false, requiresProjectionRefreshAfter: false, openCardMode: 'snapshot', settleCardMode: 'patch', requestPendingWindowMs: 120_000, enrichTitleOnTokenDrop: true },
@@ -29,6 +29,7 @@ export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,
   supportsModelNotFoundHeal: false,
+  usesRuntimeForkSource: true,
   stripsImplausibleContextUsed: false,
   supportsHostSubagentTranscript: false,
   isResumeBlockedByCwd: defaultCwdResumeBlocked,

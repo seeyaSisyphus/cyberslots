@@ -52,6 +52,7 @@ import { SessionManager } from '../engine/SessionManager';
 import type { EngineAdapter } from '../engine/EngineAdapter';
 import type { RaceEvent, RaceGroup } from '@shared/race';
 import type { EngineEvent, SessionMeta } from '@shared/types';
+import { BG_DRAIN_MAX_WAIT_MS } from '../infra/turnSettle';
 import { RaceManager } from './RaceManager';
 
 const dirs: string[] = [];
@@ -352,5 +353,91 @@ describe('RaceManager · awaitingBgDrain 运行态同步与清理', () => {
     const journaledStamp = sm.messageStampForRemote(meta.id);
     expect(journaledStamp).toContain('+j');
     expect(journaledStamp).not.toBe(coldStamp);
+  });
+
+  it('BG_DRAIN_MAX_WAIT_MS 超时时：非 monitor 引擎后台仍活跃按 interrupted 收束；仅 host/monitor 任务不阻塞 end_turn', async () => {
+    vi.useFakeTimers();
+    const { sm, raceManager, sinks } = createHarness();
+
+    // 1) 仍有活跃非 monitor 引擎后台计数（alive=1）→ 15m 超时必须结算为 interrupted，绝不按 end_turn 送审
+    const mActive = await sm.createRaceRole({
+      raceId: 'race-bg-timeout-1',
+      title: 'builder',
+      engine: 'antigravity',
+      cwd: state.dir,
+      modelId: 'gemini-pro-orchestrator',
+    });
+    registerRace(raceManager, {
+      id: 'race-bg-timeout-1',
+      prompt: 'fix bug',
+      cwd: state.dir,
+      roles: {
+        racerA: { engine: 'antigravity', modelId: 'm' },
+        racerB: { engine: 'antigravity', modelId: 'm' },
+        judge: { engine: 'antigravity', modelId: 'm' },
+        builder: { engine: 'antigravity', modelId: 'm' },
+        auditor: { engine: 'antigravity', modelId: 'm' },
+      },
+      stage: 'building',
+      sessions: { builder: mActive.id },
+      finalPlanVersion: 1,
+      annotations: [],
+      repairRound: 0,
+      maxRepairRounds: 3,
+      createdAt: 1,
+      updatedAt: 1,
+    } as unknown as RaceGroup);
+
+    const settledActive = vi.fn();
+    const unsub1 = raceManager.onTurnEnded(mActive.id, settledActive);
+    await raceManager.prompt(mActive.id, 'build');
+    const sink1 = sinks.get(mActive.id)!;
+    sink1({ type: 'background.status', alive: 1, pending: 0, change: 'started' });
+    sink1({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true });
+    sink1({ type: 'session.status', status: 'idle' });
+
+    await vi.advanceTimersByTimeAsync(BG_DRAIN_MAX_WAIT_MS + 100);
+    expect(settledActive).toHaveBeenCalledTimes(1);
+    expect(settledActive.mock.calls[0]?.[0]).toBe('interrupted');
+    expect(raceManager.isAwaitingBgDrain(mActive.id)).toBe(false);
+    expect(raceManager.get('race-bg-timeout-1')?.bgDrainSessions).toBeUndefined();
+    unsub1();
+
+    // 2) 仅含 monitor / host(xagent) 后台任务且无阻塞计数 → 超时仍按 end_turn 正常收尾
+    const mExempt = await sm.createRaceRole({
+      raceId: 'race-bg-timeout-2',
+      title: 'builder',
+      engine: 'codex',
+      cwd: state.dir,
+      modelId: 'gpt-5',
+    });
+    vi.spyOn(sm, 'backgroundTasksSnapshot').mockImplementation((sid) => {
+      if (sid === mExempt.id) {
+        return {
+          sessionId: mExempt.id,
+          revision: 1,
+          structuralRevision: 1,
+          generation: 1,
+          activeCount: 2,
+          updatedAt: Date.now(),
+          tasks: [
+            { id: 'mon-1', engine: 'codex', title: 'monitor', status: 'running', kind: 'monitor', cancellable: false, tracking: 'live', source: 'engine', updatedAt: Date.now() },
+            { id: 'xag-1', engine: 'codex', title: 'xagent', status: 'running', kind: 'subagent', owner: 'host', cancellable: true, tracking: 'live', source: 'derived', updatedAt: Date.now() },
+          ],
+        };
+      }
+      return { sessionId: sid, revision: 0, structuralRevision: 0, generation: 1, activeCount: 0, tasks: [], updatedAt: 0 };
+    });
+    const settledExempt = vi.fn();
+    const unsub2 = raceManager.onTurnEnded(mExempt.id, settledExempt);
+    await raceManager.prompt(mExempt.id, 'build');
+    const sink2 = sinks.get(mExempt.id)!;
+    sink2({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true, durationMs: 1200 });
+    sink2({ type: 'session.status', status: 'idle' });
+
+    await vi.advanceTimersByTimeAsync(BG_DRAIN_MAX_WAIT_MS + 9_000);
+    expect(settledExempt).toHaveBeenCalledTimes(1);
+    expect(settledExempt.mock.calls[0]?.[0]).toBe('end_turn');
+    unsub2();
   });
 });

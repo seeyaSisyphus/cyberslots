@@ -30,7 +30,7 @@
 
 import { readdirSync, readFileSync, existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, basename, isAbsolute, dirname } from 'node:path';
-import { homedir, tmpdir, cpus, totalmem } from 'node:os';
+import { homedir, tmpdir, cpus, totalmem, userInfo } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
@@ -66,6 +66,8 @@ function fail(msg) {
 
 // ------------------------------------------------------------ 数据目录探测
 
+const SLOT_HOME_RE = /^(.*?[\\/]+CyberSlots)(?:[\\/]+[^\\/]+[\\/]+accounts[\\/]+slot-[^\\/]+)(?:[\\/]|$)/;
+
 /** 读数据目录指针文件（JSON，形如 {"dataDir": "D:/…"}，BOM 容忍）。 */
 function readPointer(file) {
   try {
@@ -78,23 +80,90 @@ function readPointer(file) {
   }
 }
 
-/** 解析数据目录（不是 logs 目录 —— 诊断报告也挂在它下面）。 */
-function resolveDataDir() {
-  if (explicitDir) {
-    if (!existsSync(explicitDir)) fail('--dir 目录不存在: ' + explicitDir);
-    return basename(explicitDir).toLowerCase() === 'logs' ? dirname(explicitDir) : explicitDir;
+function safeHomedir() {
+  try {
+    return homedir();
+  } catch {
+    return '';
   }
-  const appData = process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming');
-  const def = join(appData, 'CyberSlots');
+}
+
+function safeRealHomedir() {
+  try {
+    return userInfo().homedir || '';
+  } catch {
+    return '';
+  }
+}
+
+function platformUserDataDir(platform, targetHome, env) {
+  if (platform === 'linux') {
+    const cfg = env?.XDG_CONFIG_HOME || (targetHome ? join(targetHome, '.config') : '');
+    return cfg ? join(cfg, 'CyberSlots') : undefined;
+  }
+  if (platform === 'darwin') {
+    return targetHome ? join(targetHome, 'Library', 'Application Support', 'CyberSlots') : undefined;
+  }
+  const appData = env?.APPDATA || (targetHome ? join(targetHome, 'AppData', 'Roaming') : '');
+  return appData ? join(appData, 'CyberSlots') : undefined;
+}
+
+/** 按优先级生成候选数据目录（可注入参数供 --selftest 隔离环境）。 */
+function buildDataDirCandidates(opts = {}) {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const home = opts.home ?? (opts.env ? ((platform === 'win32' ? (env.USERPROFILE || env.HOME) : env.HOME) || '') : safeHomedir());
+  const realHome = opts.realHome !== undefined ? opts.realHome : safeRealHomedir();
+  const cwd = opts.cwd ?? process.cwd();
+
   const candidates = [];
-  const p1 = readPointer(join(def, 'data-path.json'));
-  if (p1) candidates.push(p1);
-  candidates.push(def);
-  const p2 = readPointer(join(process.cwd(), '.data-path.json'));
-  if (p2) candidates.push(p2);
-  candidates.push(process.cwd());
-  for (const c of candidates) if (existsSync(join(c, 'logs'))) return c;
-  fail('未找到 CyberSlots 数据目录，请用 --dir <数据目录> 显式指定');
+  const seen = new Set();
+  const add = (dir) => {
+    if (!dir || seen.has(dir)) return;
+    seen.add(dir);
+    candidates.push(dir);
+  };
+  const addWithPointer = (baseDir) => {
+    if (!baseDir) return;
+    add(readPointer(join(baseDir, 'data-path.json')));
+    add(baseDir);
+  };
+
+  // a) 槽位隔离环境（slot-N）祖先提取：优先取宿主 CyberSlots 根及迁移指针
+  for (const raw of [env.XDG_CONFIG_HOME, env.APPDATA, env.HOME, home]) {
+    if (typeof raw !== 'string' || !raw) continue;
+    const m = SLOT_HOME_RE.exec(raw);
+    if (m) addWithPointer(m[1]);
+  }
+
+  // b) 当前环境对应平台 userData（打包版切换数据目录后的兜底指针优先）
+  addWithPointer(platformUserDataDir(platform, home, env));
+
+  // c) OS passwd 真实 home（应对非槽位方式改写 HOME/XDG_CONFIG_HOME/APPDATA）
+  if (typeof realHome === 'string' && realHome && realHome !== home) {
+    addWithPointer(platformUserDataDir(platform, realHome, undefined));
+  }
+
+  // d) 仓库 dev 兜底（.data-path.json 在 repo 根）
+  if (cwd) {
+    add(readPointer(join(cwd, '.data-path.json')));
+    add(cwd);
+  }
+
+  return candidates;
+}
+
+/** 解析数据目录（不是 logs 目录 —— 诊断报告也挂在它下面）。 */
+function resolveDataDir(explicitDirArg = explicitDir, opts = {}) {
+  if (explicitDirArg) {
+    if (!existsSync(explicitDirArg)) fail('--dir 目录不存在: ' + explicitDirArg);
+    return basename(explicitDirArg).toLowerCase() === 'logs' ? dirname(explicitDirArg) : explicitDirArg;
+  }
+  const candidates = buildDataDirCandidates(opts);
+  for (const c of candidates) {
+    if (existsSync(join(c, 'logs'))) return c;
+  }
+  fail('未找到 CyberSlots 数据目录（已探测 ' + (candidates[0] ?? '未知路径') + ' 等），请用 --dir <数据目录> 显式指定');
 }
 
 /** 本地时区日期串（YYYY-MM-DD），offsetDays 为相对今天的偏移。 */
@@ -681,8 +750,10 @@ async function runSelftest() {
   ];
 
   let failed = 0;
+  let totalChecks = 0;
   process.stdout.write('\nperf-diagnostics 自检（合成数据 → 同一条 analyze 路径）\n');
   const runCheck = (cond, label) => {
+    totalChecks++;
     let ok = false;
     try {
       ok = typeof cond === 'function' ? !!cond() : !!cond;
@@ -711,6 +782,79 @@ async function runSelftest() {
     return lone.alerts.length === 0 && lone.unfinishedAlert !== null;
   }, '只有 detected 无 recovered → 留作「进行中」，不凭空配成完整告警');
 
+  // 槽位隔离 HOME / 跨平台数据目录解析检查
+  const resRoot = join(tmp, 'resolve-tests');
+  const slotRoot = join(resRoot, 'host', '.config', 'CyberSlots');
+  const slotHome = join(slotRoot, 'antigravity', 'accounts', 'slot-8', 'home');
+  const slotXdg = join(slotHome, '.config');
+  const decoyCwd = join(resRoot, 'decoy-repo');
+  mkdirSync(join(slotRoot, 'logs'), { recursive: true });
+  mkdirSync(slotXdg, { recursive: true });
+  mkdirSync(join(decoyCwd, 'logs'), { recursive: true });
+
+  runCheck(
+    () =>
+      resolveDataDir(undefined, {
+        platform: 'linux',
+        env: { HOME: slotHome, XDG_CONFIG_HOME: slotXdg },
+        home: slotHome,
+        realHome: join(resRoot, 'unused-real'),
+        cwd: decoyCwd,
+      }) === slotRoot,
+    '槽位隔离 HOME/XDG_CONFIG_HOME 解析命中宿主 CyberSlots 数据目录（不回落 cwd 诱饵）',
+  );
+
+  const slotRootMigrated = join(resRoot, 'host-migrated', '.config', 'CyberSlots');
+  const migratedData = join(resRoot, 'migrated-data');
+  const slotHomeMigrated = join(slotRootMigrated, 'antigravity', 'accounts', 'slot-3', 'home');
+  mkdirSync(join(slotRootMigrated, 'logs'), { recursive: true });
+  mkdirSync(join(migratedData, 'logs'), { recursive: true });
+  mkdirSync(slotHomeMigrated, { recursive: true });
+  writeFileSync(join(slotRootMigrated, 'data-path.json'), JSON.stringify({ dataDir: migratedData }));
+  runCheck(
+    () =>
+      resolveDataDir(undefined, {
+        platform: 'linux',
+        env: { HOME: slotHomeMigrated },
+        home: slotHomeMigrated,
+        realHome: '',
+        cwd: decoyCwd,
+      }) === migratedData,
+    '槽位根 data-path.json 迁移指针优先于槽位根本身',
+  );
+
+  const customHome = join(resRoot, 'custom-home');
+  const realHome = join(resRoot, 'passwd-home');
+  const realData = join(realHome, '.config', 'CyberSlots');
+  mkdirSync(customHome, { recursive: true });
+  mkdirSync(join(realData, 'logs'), { recursive: true });
+  runCheck(
+    () =>
+      resolveDataDir(undefined, {
+        platform: 'linux',
+        env: { HOME: customHome },
+        home: customHome,
+        realHome,
+        cwd: decoyCwd,
+      }) === realData,
+    '非槽位隔离 HOME 时 OS realHome/.config/CyberSlots 优先于 cwd',
+  );
+
+  const macHome = join(resRoot, 'mac-home');
+  const macData = join(macHome, 'Library', 'Application Support', 'CyberSlots');
+  const winAppData = join(resRoot, 'win-appdata');
+  const winData = join(winAppData, 'CyberSlots');
+  mkdirSync(join(macData, 'logs'), { recursive: true });
+  mkdirSync(join(winData, 'logs'), { recursive: true });
+  runCheck(
+    () => resolveDataDir(undefined, { platform: 'darwin', env: {}, home: macHome, realHome: '', cwd: decoyCwd }) === macData,
+    'darwin 平台解析 ~/Library/Application Support/CyberSlots',
+  );
+  runCheck(
+    () => resolveDataDir(undefined, { platform: 'win32', env: { APPDATA: winAppData }, home: join(resRoot, 'win-home'), realHome: '', cwd: decoyCwd }) === winData,
+    'win32 平台解析 %APPDATA%/CyberSlots',
+  );
+
   // `--live` 的打包入口**不在任何 tsconfig 的 include 里**（tsconfig.node 只收
   // src/main|preload|shared），所以路径写错、导入改名都不会被 typecheck 拦住，
   // 只会在用户真跑 --live 时才炸。这里补一道编译期守卫：能打包才算通过。
@@ -719,7 +863,7 @@ async function runSelftest() {
   runCheck(bundleCheck.ok, bundleCheck.label);
 
   rmSync(tmp, { recursive: true, force: true });
-  process.stdout.write('\n' + (failed === 0 ? '自检通过（' + (checks.length + 4) + ' 项）\n' : '自检失败 ' + failed + ' 项\n'));
+  process.stdout.write('\n' + (failed === 0 ? '自检通过（' + totalChecks + ' 项）\n' : '自检失败 ' + failed + ' 项\n'));
   process.exit(failed === 0 ? 0 : 1);
 }
 

@@ -333,6 +333,12 @@ export interface MobileTranslations {
   subagentTaskPromptMissing: string;
   subagentBackground: string;
   subagentBackgroundTip: string;
+  shellDispatched: string;
+  shellDispatchedTip: string;
+  shellBgRunningNote: string;
+  shellBgReceiptEmpty: string;
+  shellLogLabel: string;
+  shellCopyLog: string;
   subagentDetached: string;
   subagentDetachedTip: string;
   subagentDetachedNote: string;
@@ -1434,6 +1440,14 @@ export interface MobileTranslations {
     raceRerunJudge: string;
     raceRevokeAdopt: string;
     raceRetryStage: string;
+    raceRebuttalTab: string;
+    raceJudgeAutoAdoptedBadge: string;
+    raceJudgeRevisingBadge: string;
+    raceRacerRefLabel: string;
+    raceRacerPlanChip: string;
+    raceCompareToggleOpen: string;
+    raceCompareToggleClose: string;
+    raceViewPrevPlan: string;
   // Export
   exportChat: string;
   exportLocation: string;
@@ -1667,6 +1681,8 @@ export interface MobileTranslations {
   antigravityAccountError: string;
   antigravityAccountUnknown: string;
   antigravityAccountVerifying: string;
+  antigravityAccountLoggingIn: string;
+  antigravityAccountLoggingInFinishing: string;
   antigravityAccountUnverified: string;
   antigravityRefreshQuotas: string;
   antigravityLogin: string;
@@ -1759,6 +1775,44 @@ export interface MobileTranslations {
   engineCompatBannerUncertified: string;
   engineCompatOpenDiagnostics: string;
   engineCompatDismiss: string;
+
+  // 魔法贴全量同构（调试报告 / 页面批注 / 选区预览 / @ 文件引用 / 文件树 / 变更 / 终端引用）
+  dbgConsole: string;
+  dbgNetwork: string;
+  dbgStorage: string;
+  dbgMixed: string;
+  dbgMagicTitle: string;
+  dbgRaw: string;
+  dbgAnnotation: string;
+  annChipLabel: string;
+  annInstruction: string;
+  annScreenshot: string;
+  annMetaTitle: string;
+  annMetaTarget: string;
+  annMetaComponent: string;
+  annMetaSource: string;
+  annMetaPage: string;
+  annMetaBox: string;
+  annSnapshotTip: string;
+  annCharCount: string;
+  selPrev: string;
+  selNext: string;
+  selSnapshotTip: string;
+  selLinesAndChars: string;
+  selEmpty: string;
+  termSel: string;
+  selRefs: string;
+  mobileAtNoMatches: string;
+  mobileAtBottomHint: string;
+  mobileAtQuoteDir: string;
+  mobileTreeAddRef: string;
+  mobileDiffAddSelection: string;
+  mobileTermQuoteOutput: string;
+  mobileTermQuoteRecent: string;
+  mobileTermQuoteAll: string;
+  mobileTermQuoteEmpty: string;
+  mobileTermQuoteConfirm: string;
+  mobileSelLimit: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

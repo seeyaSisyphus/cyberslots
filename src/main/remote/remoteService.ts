@@ -36,6 +36,7 @@ import {
 } from '@shared/envelopeSequence';
 import {
   applyRuntimeFoldPatch,
+  decodeRuntimeFoldWirePatch,
   foldSessionRuntime,
   type SessionRuntimeFoldState,
 } from '@shared/sessionRuntimeFold';
@@ -95,6 +96,7 @@ import type { ComputerService } from '../computer/ComputerService';
 import { InputUnlockManager } from './inputUnlock';
 import { ScreencastHub } from './screencastHub';
 import { TaskProgressCoalescer } from './taskProgressCoalescer';
+import { RemoteSessionResume } from './remoteSessionResume';
 const SCOPE = 'remote';
 
 /**
@@ -227,6 +229,8 @@ export class RemoteService {
   readonly inputUnlock: InputUnlockManager;
   /** 画面观测/接管枢纽（screencast.* RPC 委托；acting 投影源）。 */
   readonly hub: ScreencastHub;
+  /** 1-RTT 游标增量恢复 + 后台连接流式抑制（独立叶子模块）。 */
+  readonly resume = new RemoteSessionResume();
 
   /** 多归腿表：key = relay URL；每条腿一条出站连接（生命周期/重连自理，relayLeg.ts）。 */
   private legs = new Map<string, RelayLeg>();
@@ -494,6 +498,7 @@ export class RemoteService {
     this.runtimePushedJson.clear();
     this.envelopeCursors.clear();
     this.runtimePushSequencer.bumpEpoch();
+    this.resume.resetEpoch();
     for (const t of this.turnEndedTimers.values()) clearTimeout(t);
     this.turnEndedTimers.clear();
     this.taskProgress.resetTimers();
@@ -555,6 +560,7 @@ export class RemoteService {
       if (conn.unauthTimer) clearTimeout(conn.unauthTimer);
     }
     this.conns.clear();
+    this.resume.clearAllConns();
     this.clearTerminalBuffers();
   }
 
@@ -564,6 +570,7 @@ export class RemoteService {
       if (conn.leg === leg) {
         if (conn.unauthTimer) clearTimeout(conn.unauthTimer);
         this.conns.delete(key);
+        this.resume.clearConn(key);
         this.hub.detachConn(key);
       }
     }
@@ -612,6 +619,7 @@ export class RemoteService {
     const conn = this.conns.get(connId);
     if (conn?.unauthTimer) clearTimeout(conn.unauthTimer);
     this.conns.delete(connId);
+    this.resume.clearConn(connId);
     this.hub.detachConn(connId);
     if (conn?.leg && conn.rawConnId !== undefined) {
       conn.leg.sendRaw({
@@ -670,6 +678,7 @@ export class RemoteService {
         const conn = this.conns.get(key);
         if (conn?.unauthTimer) clearTimeout(conn.unauthTimer);
         this.conns.delete(key);
+        this.resume.clearConn(key);
         this.hub.detachConn(key);
         log.info(SCOPE, 'client gone', { leg: leg.tag, conn: p.conn });
       }
@@ -847,6 +856,7 @@ export class RemoteService {
     conn.lastSeenAt = Date.now();
     if (conn.unauthTimer) clearTimeout(conn.unauthTimer);
     conn.unauthTimer = undefined;
+    this.resume.clearConn(conn.connId);
     this.registry.touchLastSeen(deviceId);
     // 同一设备允许并存的多个页签/连接（按 deviceId 信任，不再互踢）。
     log.info(SCOPE, 'auth ok', { conn: conn.connId, deviceId, invite: type === 'invite', tokenFp: tokenFingerprint(token) });
@@ -860,6 +870,7 @@ export class RemoteService {
       ...(deviceToken ? { deviceToken } : {}),
       // 多归候选列表：手机端每次认证成功即刷新地址切换列表（含主地址与 LAN 地址）。
       relays: this.advertisedRelayUrls(),
+      resume: this.resume.negotiate(params.resume),
     });
     const latestMetrics = getDeviceMonitor().getLatestMetrics();
     if (latestMetrics) {
@@ -886,8 +897,10 @@ export class RemoteService {
    *  conn=undefined 广播（那会把业务事件漏给未认证 conn、且随在线 conn 数重复
    *  送达；多归下各腿 client 也需各自精确送达）。 */
   push(method: string, params: unknown): void {
+    this.resume.recordBroadcast(method, params);
     for (const conn of this.conns.values()) {
       if (!conn.authed || !conn.leg || conn.rawConnId === undefined) continue;
+      if (this.resume.shouldSuppressForHiddenConn(conn.connId, method, params)) continue;
       conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc: { jsonrpc: '2.0', method, params } });
     }
   }
@@ -989,7 +1002,7 @@ export class RemoteService {
         this.invalidateRuntime(meta.id);
       } else if (env.runtimePatch) {
         const rt = this.runtimeFor(meta);
-        this.runtimeCache.set(meta.id, applyRuntimeFoldPatch(rt, env.runtimePatch));
+        this.runtimeCache.set(meta.id, applyRuntimeFoldPatch(rt, decodeRuntimeFoldWirePatch(env.runtimePatch)));
       } else {
         const cachedEngine = this.runtimeCacheEngine.get(meta.id);
         const cur = cachedEngine !== undefined && cachedEngine !== meta.engine
@@ -1045,7 +1058,7 @@ export class RemoteService {
         this.markUpdated(meta.id);
         const engineChanged = typeof ev.patch.engine === 'string';
         if (engineChanged) this.markUpdated(meta.id);
-        const keys = ['modelId', 'effort', 'capabilities', 'kimiChannel'] as const;
+        const keys = ['modelId', 'effort', 'capabilities', 'kimiChannel', 'antigravityAccountSlot'] as const;
         if (engineChanged || keys.some((k) => k in ev.patch)) {
           this.pushRuntime(meta);
         }

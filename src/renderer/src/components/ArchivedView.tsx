@@ -1,12 +1,13 @@
 /**
  * ArchivedView —— 「已归档会话」viewer modal。归档会话从侧栏隐藏但数据
  * 全保留（消息 + 引擎会话），在这里可打开查看、还原到侧栏、或彻底删除
- * （两步确认，与侧栏同一套交互 idiom）。列表按 workspace / project / chats
- * 分组（谓词与侧栏 groupSessions 同源），组头可折叠；支持更新时间/创建
- * 时间/标题排序；搜索走主进程 sessionSearch 做标题 + 正文全文检索（与
- * GlobalSearchDialog 同一后端、命中结构与提交口径：打字零请求、回车提交，
- * 结果按会话聚合、可直达命中消息）；
- * 另有按天批量清理（默认 30 天前，手动触发，无自动删除）。
+ * （两步确认，与侧栏同一套交互 idiom）。支持「分组 / 平铺」双视图：分组模式
+ * 复用 `@shared/sessionTree` 的 `groupSessionsByPosition` 将 workspace /
+ * project / chats 平级按所选排序混排（组头可折叠），平铺模式按全局排序一维展示；
+ * 支持归档时间/更新时间/创建时间/标题排序；搜索走主进程 sessionSearch 做标题 +
+ * 正文全文检索（与 GlobalSearchDialog 同一后端、命中结构与提交口径：打字零请求、
+ * 回车提交，结果按会话聚合、可直达命中消息）；另有按天批量清理（默认 30 天前，
+ * 手动触发，无自动删除）。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -25,6 +26,7 @@ import {
   FileText,
   Folder,
   Layers,
+  List,
   MessageCircle,
   Minus,
   Search,
@@ -38,10 +40,18 @@ import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { timeAgo } from '@shared/format';
 import { isStaleSearch, searchEnterIntent } from '@shared/searchIntent';
+import {
+  archivedDisplayTimestamp,
+  groupSessionsByPosition,
+  matchesPositionGroup,
+  type ArchiveTimestampBasis,
+  type PositionGroupKind,
+  type PositionSessionGroup,
+} from '@shared/sessionTree';
 import { useChatStore } from '../store/chatStore';
 import { useAirspaceLayer } from '../store/airspaceStore';
 import { useT } from '../i18n';
-import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
+import { pathBaseName, sessionProjectKey } from '../workspaceContext';
 import { ENGINE_SHORT_LABELS } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
@@ -85,6 +95,8 @@ function SelectionCircle({
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 const SEARCH_LIMIT = 200;
+const FLAT_PAGE_SIZE = 50;
+const GROUP_PAGE_SIZE = 50;
 let searchNonce = 0;
 
 type ArchiveSearchMode = 'all' | 'titles' | 'messages';
@@ -252,16 +264,23 @@ export default function ArchivedView(): JSX.Element | null {
     }
     return { filtered: baseSessions.filter((s) => map.has(s.id)), hitsBySession: map };
   }, [q, rawHits, searchMode, baseSessions, baseSessionIds]);
-  const groups = useMemo(() => groupArchived(filtered, workspaces), [filtered, workspaces]);
+  const [groupByPosition, setGroupByPosition] = useState(true);
+  const [flatLimit, setFlatLimit] = useState(FLAT_PAGE_SIZE);
+  useEffect(() => {
+    setFlatLimit(FLAT_PAGE_SIZE);
+  }, [committedQuery, preview]);
+  const chatLabel = t('chats');
+  const wsById = useMemo(() => new Map(workspaces.map((w) => [w.id, w] as const)), [workspaces]);
+  const groups = useMemo(
+    () => buildArchivedGroups(filtered, workspaces, chatLabel, sortMode),
+    [filtered, workspaces, chatLabel, sortMode],
+  );
+  const timestampBasis = archiveTimestampBasis(sortMode);
+  const displayedFlat = useMemo(() => filtered.slice(0, flatLimit), [filtered, flatLimit]);
+  const flatRemaining = filtered.length - displayedFlat.length;
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
-  const allGroupKeys = useMemo(() => {
-    const keys: string[] = [];
-    for (const w of groups.workspaces) keys.push(w.workspace.id);
-    for (const p of groups.projects) keys.push(p.cwd);
-    if (groups.chats.length > 0) keys.push('__chats__');
-    return keys;
-  }, [groups]);
+  const allGroupKeys = useMemo(() => groups.map(positionGroupFlowKey), [groups]);
 
   const allCollapsed = allGroupKeys.length > 0 && allGroupKeys.every((k) => !!collapsedGroups[k]);
 
@@ -714,38 +733,59 @@ export default function ArchivedView(): JSX.Element | null {
                   </div>
                 </div>
 
-                <div className="mt-2 flex items-center justify-between">
-                  {allGroupKeys.length > 1 ? (
-                    <IconButton
-                      onClick={toggleCollapseAll}
-                      className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                      bare
-                      label={allCollapsed ? t('expandAll') : t('collapseAll')}
-                    >
-                      <ChevronsUpDown size={13} className="shrink-0" />
-                      <span>{allCollapsed ? t('expandAll') : t('collapseAll')}</span>
-                    </IconButton>
-                  ) : (
-                    <div />
-                  )}
-                  <div className="relative flex items-center">
-                    <Select
-                      value={sortMode}
-                      onChange={(v) => setSortMode(v as ArchiveSortMode)}
-                      className="h-[26px] shrink-0 appearance-none cursor-pointer rounded-lg border border-line bg-bg-input pl-2 pr-6 text-[11.5px] text-ink-soft outline-none transition hover:border-line/80 hover:text-ink focus:border-accent"
-                      aria-label={t('archivedSort')}
-                    >
-                      <option value="archived-desc">{t('archivedSortRecent')}</option>
-                      <option value="archived-asc">{t('archivedSortOldest')}</option>
-                      <option value="updated-desc">{t('archivedSortUpdatedDesc')}</option>
-                      <option value="updated-asc">{t('archivedSortUpdatedAsc')}</option>
-                      <option value="created-desc">{t('archivedSortCreatedDesc')}</option>
-                      <option value="created-asc">{t('archivedSortCreatedAsc')}</option>
-                      <option value="title-asc">{t('archivedSortTitleAsc')}</option>
-                      <option value="title-desc">{t('archivedSortTitleDesc')}</option>
-                    </Select>
-                    <ChevronDown size={11} className="pointer-events-none absolute right-1.5 text-ink-faint" />
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <div className="flex items-center rounded-lg border border-line/60 bg-bg-input p-0.5">
+                      <button
+                        type="button"
+                        aria-pressed={groupByPosition}
+                        onClick={() => setGroupByPosition(true)}
+                        className={`flex h-[22px] items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
+                          groupByPosition ? 'bg-bg-active text-ink shadow-xs' : 'text-ink-faint hover:text-ink-soft'
+                        }`}
+                      >
+                        <Folder size={11} className="shrink-0" />
+                        <span>{t('viewFolders')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={!groupByPosition}
+                        onClick={() => setGroupByPosition(false)}
+                        className={`flex h-[22px] items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
+                          !groupByPosition ? 'bg-bg-active text-ink shadow-xs' : 'text-ink-faint hover:text-ink-soft'
+                        }`}
+                      >
+                        <List size={11} className="shrink-0" />
+                        <span>{t('viewFlat')}</span>
+                      </button>
+                    </div>
+                    {groupByPosition && allGroupKeys.length > 1 && (
+                      <IconButton
+                        onClick={toggleCollapseAll}
+                        className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                        bare
+                        label={allCollapsed ? t('expandAll') : t('collapseAll')}
+                      >
+                        <ChevronsUpDown size={13} className="shrink-0" />
+                        <span>{allCollapsed ? t('expandAll') : t('collapseAll')}</span>
+                      </IconButton>
+                    )}
                   </div>
+                  <Select
+                    value={sortMode}
+                    onChange={(v) => setSortMode(v as ArchiveSortMode)}
+                    className="h-[26px] shrink-0 cursor-pointer rounded-lg border border-line bg-bg-input px-2.5 text-[11.5px] text-ink-soft outline-none transition hover:border-line/80 hover:text-ink focus:border-accent"
+                    aria-label={t('archivedSort')}
+                  >
+                    <option value="archived-desc">{t('archivedSortRecent')}</option>
+                    <option value="archived-asc">{t('archivedSortOldest')}</option>
+                    <option value="updated-desc">{t('archivedSortUpdatedDesc')}</option>
+                    <option value="updated-asc">{t('archivedSortUpdatedAsc')}</option>
+                    <option value="created-desc">{t('archivedSortCreatedDesc')}</option>
+                    <option value="created-asc">{t('archivedSortCreatedAsc')}</option>
+                    <option value="title-asc">{t('archivedSortTitleAsc')}</option>
+                    <option value="title-desc">{t('archivedSortTitleDesc')}</option>
+                  </Select>
                 </div>
                 {batchMode && (
                   <div className="mt-2 flex items-center justify-between rounded-xl border border-accent/30 bg-accent/5 px-3 py-1.5 shadow-xs">
@@ -918,7 +958,18 @@ export default function ArchivedView(): JSX.Element | null {
 
             {outcome && <DeleteOutcomeBanner outcome={outcome} onDismiss={() => setOutcome(null)} />}
 
-            <div ref={listRef} className={`min-h-0 flex-1 overflow-y-auto px-3.5 pb-3 transition-opacity ${stale ? 'opacity-55' : ''}`}>
+            <div
+              ref={listRef}
+              onScroll={(e) => {
+                if (!groupByPosition && flatLimit < filtered.length) {
+                  const el = e.currentTarget;
+                  if (el.scrollHeight - el.scrollTop - el.clientHeight < 300) {
+                    setFlatLimit((prev) => Math.min(prev + FLAT_PAGE_SIZE, filtered.length));
+                  }
+                }
+              }}
+              className={`min-h-0 flex-1 overflow-y-auto px-3.5 pb-3 transition-opacity ${stale ? 'opacity-55' : ''}`}
+            >
               {q && searching && (
                 <div className="flex items-center justify-center gap-2 py-3 text-[11px] text-ink-faint">
                   <BrandSpinner size={13} color="var(--accent)" />
@@ -945,112 +996,98 @@ export default function ArchivedView(): JSX.Element | null {
                 </div>
               ) : filtered.length === 0 ? (
                 <div className="flex h-full items-center justify-center text-ui text-ink-faint">{t('searchNoResults')}</div>
-              ) : (
+              ) : groupByPosition ? (
                 <>
-                  {groups.workspaces.map(({ workspace, sessions: list }) => (
-                    <GroupBlock
-                      key={workspace.id}
-                      icon={<Layers size={12} />}
-                      label={workspace.name}
-                      hint={t('workspaces')}
-                      sessions={list}
-                      searchResults={hitsBySession}
-                      searchMode={searchMode}
-                      searchQuery={committedQuery}
-                      onOpenHit={openHit}
-                      collect={() =>
-                        useChatStore.getState().sessions.filter((s) => s.archived && s.workspaceId === workspace.id)
-                      }
-                      flowKey={workspace.id}
-                      locked={deletingAny}
-                      activeFlow={activeFlow}
-                      abortPending={abortPending}
-                      onAbort={requestAbort}
-                      onClearGroup={(collect) => void runGroupClear(workspace.id, collect)}
-                      onDeleteRow={(id) => void runRowDelete(id)}
-                      collapsed={!!collapsedGroups[workspace.id]}
-                      onToggleCollapse={() => toggleGroup(workspace.id)}
-                      onOpen={closeModal}
-                      batchMode={batchMode}
-                      selectedIds={selectedIds}
-                      onToggleSelect={toggleSelectOne}
-                      onSelectMultiple={selectMultiple}
-                    />
-                  ))}
-                  {groups.projects.map(({ cwd, name, sessions: list }) => (
-                    <GroupBlock
-                      key={cwd}
-                      icon={<Folder size={12} />}
-                      label={name}
-                      hint={cwd}
-                      sessions={list}
-                      searchResults={hitsBySession}
-                      searchMode={searchMode}
-                      searchQuery={committedQuery}
-                      onOpenHit={openHit}
-                      collect={() => {
-                        // 谓词与 groupArchived 的项目分组规则一致：无 workspaceId
-                        // 或其 workspaceId 不在现有工作区集内（孤儿）才算本项目成员；
-                        // 分组键经 sessionProjectKey + pathKey（worktree 归源仓库组）。
-                        const wsIds = new Set((useChatStore.getState().settings?.workspaces ?? []).map((w) => w.id));
-                        return useChatStore
-                          .getState()
-                          .sessions.filter(
-                            (s) =>
-                              s.archived &&
-                              s.chatMode === 'work' &&
-                              pathKey(sessionProjectKey(s)) === pathKey(cwd) &&
-                              (!s.workspaceId || !wsIds.has(s.workspaceId)),
+                  {groups.map((group) => {
+                    const flowKey = positionGroupFlowKey(group);
+                    const ws = group.workspaceId ? wsById.get(group.workspaceId) : undefined;
+                    const hint =
+                      group.kind === 'workspace'
+                        ? ws && ws.folders.length > 0
+                          ? ws.folders.join('\n')
+                          : t('workspaces')
+                        : group.kind === 'project'
+                          ? group.cwd
+                          : undefined;
+                    const icon =
+                      group.kind === 'workspace' ? (
+                        <Layers size={12} />
+                      ) : group.kind === 'project' ? (
+                        <Folder size={12} />
+                      ) : (
+                        <MessageCircle size={12} />
+                      );
+                    return (
+                      <GroupBlock
+                        key={flowKey}
+                        icon={icon}
+                        label={group.label}
+                        hint={hint}
+                        sessions={group.sessions}
+                        timestampBasis={timestampBasis}
+                        searchResults={hitsBySession}
+                        searchMode={searchMode}
+                        searchQuery={committedQuery}
+                        onOpenHit={openHit}
+                        collect={() => {
+                          const validWsIds = new Set(
+                            (useChatStore.getState().settings?.workspaces ?? []).map((w) => w.id),
                           );
-                      }}
-                      flowKey={cwd}
-                      locked={deletingAny}
-                      activeFlow={activeFlow}
-                      abortPending={abortPending}
-                      onAbort={requestAbort}
-                      onClearGroup={(collect) => void runGroupClear(cwd, collect)}
-                      onDeleteRow={(id) => void runRowDelete(id)}
-                      collapsed={!!collapsedGroups[cwd]}
-                      onToggleCollapse={() => toggleGroup(cwd)}
-                      onOpen={closeModal}
-                      batchMode={batchMode}
-                      selectedIds={selectedIds}
-                      onToggleSelect={toggleSelectOne}
-                      onSelectMultiple={selectMultiple}
-                    />
-                  ))}
-                  {groups.chats.length > 0 && (
-                    <GroupBlock
-                      icon={<MessageCircle size={12} />}
-                      label={t('chats')}
-                      sessions={groups.chats}
-                      searchResults={hitsBySession}
+                          return useChatStore
+                            .getState()
+                            .sessions.filter(
+                              (s) => s.archived && matchesPositionGroup(s, group, validWsIds, sessionProjectKey),
+                            );
+                        }}
+                        flowKey={flowKey}
+                        locked={deletingAny}
+                        activeFlow={activeFlow}
+                        abortPending={abortPending}
+                        onAbort={requestAbort}
+                        onClearGroup={(collect) => void runGroupClear(flowKey, collect)}
+                        onDeleteRow={(id) => void runRowDelete(id)}
+                        collapsed={!!collapsedGroups[flowKey]}
+                        onToggleCollapse={() => toggleGroup(flowKey)}
+                        onOpen={closeModal}
+                        batchMode={batchMode}
+                        selectedIds={selectedIds}
+                        onToggleSelect={toggleSelectOne}
+                        onSelectMultiple={selectMultiple}
+                      />
+                    );
+                  })}
+                </>
+              ) : (
+                <div className="pt-1">
+                  {displayedFlat.map((meta) => (
+                    <ArchivedRow
+                      key={meta.id}
+                      meta={meta}
+                      timestampBasis={timestampBasis}
+                      positionBadge={resolveFlatPositionBadge(meta, wsById, chatLabel)}
+                      result={hitsBySession.get(meta.id)}
                       searchMode={searchMode}
                       searchQuery={committedQuery}
-                      onOpenHit={openHit}
-                      collect={() => {
-                        const wsIds = new Set((useChatStore.getState().settings?.workspaces ?? []).map((w) => w.id));
-                        return useChatStore
-                          .getState()
-                          .sessions.filter((s) => s.archived && s.chatMode !== 'work' && !(s.workspaceId && wsIds.has(s.workspaceId)));
-                      }}
-                      flowKey="__chats__"
-                      locked={deletingAny}
-                      activeFlow={activeFlow}
-                      abortPending={abortPending}
-                      onAbort={requestAbort}
-                      onClearGroup={(collect) => void runGroupClear('__chats__', collect)}
-                      onDeleteRow={(id) => void runRowDelete(id)}
-                      collapsed={!!collapsedGroups['__chats__']}
-                      onToggleCollapse={() => toggleGroup('__chats__')}
                       onOpen={closeModal}
+                      onOpenHit={openHit}
                       batchMode={batchMode}
-                      selectedIds={selectedIds}
+                      selected={selectedIds.has(meta.id)}
                       onToggleSelect={toggleSelectOne}
-                      onSelectMultiple={selectMultiple}
+                      locked={deletingAny}
+                      busy={activeFlow?.kind === 'row' && activeFlow.key === meta.id}
+                      onDelete={(id) => void runRowDelete(id)}
                     />
+                  ))}
+                  {flatRemaining > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setFlatLimit((prev) => prev + FLAT_PAGE_SIZE)}
+                      className="mt-1 flex w-full items-center justify-center rounded-xl py-2 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      {t('sidebarShowMoreRest', { n: flatRemaining })}
+                    </button>
                   )}
-                </>
+                </div>
               )}
             </div>
           </div>
@@ -1278,8 +1315,15 @@ function DeleteOutcomeBanner({
 
 // ------------------------------------------------------------- sorting
 
+function archiveTimestampBasis(mode: ArchiveSortMode): ArchiveTimestampBasis {
+  if (mode.startsWith('title')) return 'title';
+  if (mode.startsWith('created')) return 'created';
+  if (mode.startsWith('archived')) return 'archived';
+  return 'updated';
+}
+
 function sortArchived(list: SessionMeta[], mode: ArchiveSortMode): SessionMeta[] {
-  const base = mode.startsWith('title') ? 'title' : mode.startsWith('created') ? 'created' : mode.startsWith('archived') ? 'archived' : 'updated';
+  const base = archiveTimestampBasis(mode);
   const ascending = mode.endsWith('-asc');
   return [...list].sort((a, b) => {
     let diff = 0;
@@ -1293,64 +1337,63 @@ function sortArchived(list: SessionMeta[], mode: ArchiveSortMode): SessionMeta[]
     return ascending ? diff : -diff;
   });
 }
+
 // ------------------------------------------------------------- grouping
 
-interface ArchivedGroups {
-  workspaces: Array<{ workspace: WorkspaceInfo; sessions: SessionMeta[] }>;
-  projects: Array<{ cwd: string; name: string; sessions: SessionMeta[] }>;
-  chats: SessionMeta[];
+function positionGroupFlowKey(group: Pick<PositionSessionGroup<unknown>, 'key'>): string {
+  return group.key || '__chats__';
 }
 
-/** 分组谓词与侧栏 groupSessions 同源：有效 workspaceId → workspace 组（按
- *  设置里的工作区顺序）；其余 chatMode=work → 按项目分组键归 project 组
- *  （worktree 会话 = 源仓库主工作区根，pathKey 归一化表示差；组顺序跟随
- *  入参排序，入参已按用户选择的排序条件排好）；剩下的纯聊天进 chats 组。
- *  空组不渲染。 */
-function groupArchived(archived: SessionMeta[], workspaces: WorkspaceInfo[]): ArchivedGroups {
-  const wsIds = new Set(workspaces.map((w) => w.id));
-  const chats: SessionMeta[] = [];
-  const byWs = new Map<string, SessionMeta[]>();
-  const byCwd = new Map<string, { raw: string; list: SessionMeta[] }>();
-
-  for (const s of archived) {
-    if (s.workspaceId && wsIds.has(s.workspaceId)) {
-      byWs.set(s.workspaceId, [...(byWs.get(s.workspaceId) ?? []), s]);
-    } else if (s.chatMode === 'work') {
-      const raw = sessionProjectKey(s);
-      const k = pathKey(raw);
-      const slot = byCwd.get(k) ?? { raw, list: [] };
-      slot.list.push(s);
-      byCwd.set(k, slot);
-    } else {
-      chats.push(s);
-    }
+/** 复用 `@shared/sessionTree` 的 `groupSessionsByPosition`：workspace / project /
+ *  chat 平级按入参已排好的顺序自然生成组序（「最近归档」下谁最新谁排第一组，不再让
+ *  静态工作区压过近期项目）；标题正/倒序时组间同步按组名排序（与手机端 ArchivePage 同构）。 */
+function buildArchivedGroups(
+  sorted: SessionMeta[],
+  workspaces: WorkspaceInfo[],
+  chatLabel: string,
+  sortMode: ArchiveSortMode,
+): PositionSessionGroup<SessionMeta>[] {
+  const result = groupSessionsByPosition(sorted, workspaces, {
+    chatLabel,
+    projectKeyOf: sessionProjectKey,
+  });
+  if (sortMode === 'title-asc') {
+    result.sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' }));
+  } else if (sortMode === 'title-desc') {
+    result.sort((a, b) => b.label.localeCompare(a.label, undefined, { numeric: true, sensitivity: 'base' }));
   }
+  return result;
+}
 
-  return {
-    workspaces: workspaces
-      .map((workspace) => ({ workspace, sessions: byWs.get(workspace.id) ?? [] }))
-      .filter((g) => g.sessions.length > 0),
-    // 项目组顺序跟随入参排序：Map 按首个插入顺序，即组内排在第一的会话所
-    // 在的 cwd；默认 updatedAt 降序时与旧的「组内最新活跃」排序完全一致。
-    projects: [...byCwd.values()].map(({ raw, list }) => ({
-      cwd: raw,
-      name: pathBaseName(raw),
-      sessions: list,
-    })),
-    chats,
-  };
+interface FlatPositionBadge {
+  kind: PositionGroupKind;
+  label: string;
+}
+
+/** 平铺模式下单行的归属标识（与 `groupSessionsByPosition` 同口径，且遵循契约 47 严禁泄露 chat 临时目录）。 */
+function resolveFlatPositionBadge(
+  meta: SessionMeta,
+  wsById: ReadonlyMap<string, WorkspaceInfo>,
+  chatLabel: string,
+): FlatPositionBadge {
+  const ws = meta.workspaceId ? wsById.get(meta.workspaceId) : undefined;
+  if (ws) return { kind: 'workspace', label: ws.name };
+  const raw = meta.chatMode === 'work' ? sessionProjectKey(meta) : '';
+  if (raw) return { kind: 'project', label: pathBaseName(raw) };
+  return { kind: 'chat', label: chatLabel };
 }
 
 // ------------------------------------------------------------- blocks
 
 /** 单个分组块：组头（点击整行折叠/展开 + 图标 + 名称 + 计数 + hover 显示的
- *  「清空本组」）+ 可折叠会话行。搜索命中详情直接挂在对应会话行下方。 */
+ *  「清空本组」）+ 可折叠会话行（超 50 条支持渐进展开）。搜索命中详情直接挂在对应会话行下方。 */
 function GroupBlock({
   icon,
   label,
   hint,
   flowKey,
   sessions: list,
+  timestampBasis,
   searchResults,
   searchMode,
   searchQuery,
@@ -1372,11 +1415,12 @@ function GroupBlock({
 }: {
   icon: React.ReactNode;
   label: string;
-  /** 悬浮提示（project 组传完整 cwd）。 */
+  /** 悬浮提示（project 组传完整 cwd，workspace 组传成员目录）。 */
   hint?: string;
-  /** 删除流程归属键（workspace id / cwd / __chats__），与 activeFlow.key 对齐。 */
+  /** 删除流程归属键（ws:<id> / pathKey(cwd) / __chats__），与 activeFlow.key 对齐。 */
   flowKey: string;
   sessions: SessionMeta[];
+  timestampBasis: ArchiveTimestampBasis;
   searchResults: Map<string, SessionSearchResult>;
   searchMode: ArchiveSearchMode;
   searchQuery: string;
@@ -1403,11 +1447,15 @@ function GroupBlock({
 }): JSX.Element {
   const t = useT();
   const [localCollapsed, setLocalCollapsed] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(GROUP_PAGE_SIZE);
   const isCollapsed = collapsed !== undefined ? collapsed : localCollapsed;
   const handleToggle = (): void => {
     if (onToggleCollapse) onToggleCollapse();
     else setLocalCollapsed((c) => !c);
   };
+
+  const visibleSessions = list.slice(0, visibleLimit);
+  const remaining = list.length - visibleSessions.length;
 
   const groupSessionIds = useMemo(() => list.map((s) => s.id), [list]);
   const groupAllSelected = groupSessionIds.length > 0 && groupSessionIds.every((id) => selectedIds?.has(id));
@@ -1461,10 +1509,11 @@ function GroupBlock({
       </div>
       <CollapsibleGroup expanded={!isCollapsed}>
         <div className="pl-[18px]">
-          {list.map((meta) => (
+          {visibleSessions.map((meta) => (
             <ArchivedRow
               key={meta.id}
               meta={meta}
+              timestampBasis={timestampBasis}
               result={searchResults.get(meta.id)}
               searchMode={searchMode}
               searchQuery={searchQuery}
@@ -1478,6 +1527,15 @@ function GroupBlock({
               onDelete={onDeleteRow}
             />
           ))}
+          {remaining > 0 && (
+            <button
+              type="button"
+              onClick={() => setVisibleLimit((prev) => prev + 100)}
+              className="mt-0.5 flex w-full items-center justify-center rounded-xl py-1.5 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              {t('sidebarShowMoreRest', { n: remaining })}
+            </button>
+          )}
         </div>
       </CollapsibleGroup>
     </div>
@@ -1486,6 +1544,8 @@ function GroupBlock({
 
 function ArchivedRow({
   meta,
+  timestampBasis,
+  positionBadge,
   result,
   searchMode,
   searchQuery,
@@ -1499,6 +1559,8 @@ function ArchivedRow({
   onDelete,
 }: {
   meta: SessionMeta;
+  timestampBasis: ArchiveTimestampBasis;
+  positionBadge?: FlatPositionBadge;
   result?: SessionSearchResult;
   searchMode: ArchiveSearchMode;
   searchQuery: string;
@@ -1596,9 +1658,27 @@ function ArchivedRow({
               {result.totalMatches}
             </span>
           ))}
-          {/* 非响应式读语言：本视图随 settings 变更重渲染，相对时间随之刷新。 */}
+          {positionBadge && (
+            <span
+              data-position-badge={positionBadge.kind}
+              className="flex max-w-[140px] shrink-0 items-center gap-1 truncate text-[10.5px] text-ink-faint"
+            >
+              {positionBadge.kind === 'workspace' ? (
+                <Layers size={10} className="shrink-0" />
+              ) : positionBadge.kind === 'project' ? (
+                <Folder size={10} className="shrink-0" />
+              ) : (
+                <MessageCircle size={10} className="shrink-0" />
+              )}
+              <span className="truncate">{positionBadge.label}</span>
+            </span>
+          )}
+          {/* 非响应式读语言：本视图随 settings 变更重渲染，相对时间随当前排序基准刷新。 */}
           <span className="shrink-0 text-[10.5px] tabular-nums text-ink-faint">
-            {timeAgo(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}
+            {timeAgo(
+              archivedDisplayTimestamp(meta, timestampBasis),
+              useChatStore.getState().settings?.language ?? 'zh',
+            )}
           </span>
           {!batchMode && (
             <>

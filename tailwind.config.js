@@ -43,6 +43,7 @@ export default {
       },
       fontFamily: {
         sans: [
+          '"Noto Sans CJK SC"',
           '"Noto Sans SC"',
           '-apple-system',
           'BlinkMacSystemFont',

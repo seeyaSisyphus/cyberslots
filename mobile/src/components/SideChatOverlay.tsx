@@ -216,9 +216,9 @@ export default function SideChatOverlay({
   const draftImages = useRemoteStore((s) => s.draftImages[sessionId]);
   const setDraftImages = useRemoteStore((s) => s.setDraftImages);
   const images = draftImages ?? [];
-  // 文档草稿走共享 hook（状态/选择器/读取/发送前判据收口，SideChat 只做接线）。
+  // 文档草稿走共享 hook（状态/选择器/读取/发送前判据收口，SideChat 只做接线；传入分支引擎以对齐图片张数配额）。
   const { docs, setDocs, docInputRef, pickDocuments, addFiles, removeDocument, ensureDocsSendable } =
-    useDocumentDrafts(sessionId, toast);
+    useDocumentDrafts(sessionId, toast, branch?.engine);
   /** 分支会话引擎的图片张数额度（omp=5，其余=10；与主会话同一真源）。 */
   const imageLimit = imageLimitForEngine(branch?.engine);
   const setImages = useCallback(
@@ -891,7 +891,7 @@ export default function SideChatOverlay({
     if (missingUserImageIds.length === 0) return;
     void loadUserImages(missingUserImageIds);
   }, [missingUserImageIds, loadUserImages]);
-  const taskRunSettled = !!branch && !running && !(runtime?.bg && runtime.bg.alive + runtime.bg.pending > 0);
+  const taskRunSettled = !!branch && !running && !hasActiveBackgroundWork(runtime?.bg, runtime?.backgroundTasks);
   // 流尾驻留的宿主信号：`running` 含 starting，冷启动不算真实在途（同 SessionPage）。
   const turnActive = running && branch?.status !== 'starting';
   // 渲染管线唯一真源：@shared/streamItems.buildRenderItems（分组 → 回合折叠），

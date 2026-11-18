@@ -350,12 +350,12 @@ export default function NewSessionView(): JSX.Element {
       <div className="flex flex-col items-center gap-1">
         <div
           ref={engineRowRef}
-          className="relative flex items-center gap-1 rounded-full border border-line/70 bg-bg-panel p-1"
+          className="seg-track relative flex items-center gap-1 rounded-full border border-line/70 bg-bg-panel p-1"
         >
           {/* 滑动高亮胶囊：跟随选中项平移，替代逐按钮背景的瞬移切换 */}
           {pill && (
             <div
-              className="pointer-events-none absolute rounded-full bg-bg shadow-sm transition-all duration-300 ease-out"
+              className="seg-pill pointer-events-none absolute rounded-full bg-bg shadow-sm transition-all duration-200 ease-spring"
               style={{ left: pill.left, top: pill.top, width: pill.width, height: pill.height }}
             />
           )}
@@ -367,6 +367,7 @@ export default function NewSessionView(): JSX.Element {
               <Tip key={id} content={tipText}>
                 <button
                   ref={(el) => { tabRefs.current[id] = el; }}
+                  data-active={engine === id}
                   aria-disabled={unavailable}
                   onClick={() => {
                     if (!unavailable) setEngine(id);
@@ -374,14 +375,14 @@ export default function NewSessionView(): JSX.Element {
                   className={`relative flex items-center gap-1.5 rounded-full px-4 py-1.5 text-ui transition ${unavailable
                     ? 'cursor-not-allowed text-ink-faint opacity-40'
                     : engine === id
-                      ? 'font-medium text-ink'
+                      ? 'font-semibold text-ink'
                       : 'text-ink-soft hover:text-ink'
                     }`}
                 >
                   <EngineIcon engine={id} size={14} />
-                  {/* 隐形加粗占位：预留 font-medium 宽度，选中变粗时不再挤动相邻按钮 */}
+                  {/* 隐形加粗占位：预留 font-semibold 宽度，选中变粗时不再挤动相邻按钮 */}
                   <span className="grid">
-                    <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">{ENGINE_LABELS[id]}</span>
+                    <span aria-hidden className="invisible whitespace-nowrap font-semibold [grid-area:1/1]">{ENGINE_LABELS[id]}</span>
                     <span className="whitespace-nowrap [grid-area:1/1]">{ENGINE_LABELS[id]}</span>
                   </span>
                 </button>
@@ -433,10 +434,10 @@ export default function NewSessionView(): JSX.Element {
                         </div>
                       }
                     >
-                      <div className="relative flex items-center gap-1 rounded-full border border-line/70 bg-bg-panel p-1">
+                      <div className="seg-track relative flex items-center gap-1 rounded-full border border-line/70 bg-bg-panel p-1">
                         {presetPill && (
                           <div
-                            className="pointer-events-none absolute rounded-full bg-bg shadow-sm transition-all duration-300 ease-out"
+                            className="seg-pill pointer-events-none absolute rounded-full bg-bg shadow-sm transition-all duration-200 ease-spring"
                             style={{ left: presetPill.left, top: presetPill.top, width: presetPill.width, height: presetPill.height }}
                           />
                         )}
@@ -444,17 +445,18 @@ export default function NewSessionView(): JSX.Element {
                           <button
                             key={p.id}
                             ref={(el) => { presetRefs.current[p.id] = el; }}
+                            data-active={agentPreset === p.id}
                             onClick={() => {
                               presetTouched.current = true;
                               setAgentPreset(p.id);
                             }}
                             className={`relative rounded-full px-3 py-1 text-[12px] transition ${
-                              agentPreset === p.id ? 'font-medium text-ink' : 'text-ink-soft hover:text-ink'
+                              agentPreset === p.id ? 'font-semibold text-ink' : 'text-ink-soft hover:text-ink'
                             }`}
                           >
                             {/* 隐形加粗占位（同引擎段）：选中变粗时不挤动相邻项 */}
                             <span className="grid">
-                              <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">{dshPresetLabel(p, lang)}</span>
+                              <span aria-hidden className="invisible whitespace-nowrap font-semibold [grid-area:1/1]">{dshPresetLabel(p, lang)}</span>
                               <span className="whitespace-nowrap [grid-area:1/1]">{dshPresetLabel(p, lang)}</span>
                             </span>
                           </button>
@@ -492,7 +494,7 @@ export default function NewSessionView(): JSX.Element {
             className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition ${
               worktreeOn
                 ? 'bg-accent/15 text-accent'
-                : 'bg-bg-input text-ink-faint group-hover:text-ink-soft'
+                : 'border border-line/80 bg-bg-input text-ink-faint group-hover:text-ink-soft'
             }`}
           >
             <GitBranch size={16} />

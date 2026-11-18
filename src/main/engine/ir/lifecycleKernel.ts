@@ -82,7 +82,7 @@ export class CanonicalLifecycleKernel {
 
   private epoch: number;
   private state: SessionStatus = 'idle';
-  private activeTurnId: number | undefined;
+  private readonly openTurnIds = new Set<number>();
   private readonly retiredTurnIds = new Set<number>();
   private disposed = false;
 
@@ -112,7 +112,13 @@ export class CanonicalLifecycleKernel {
   }
 
   openTurnId(): number | undefined {
-    return this.activeTurnId;
+    let last: number | undefined;
+    for (const id of this.openTurnIds) last = id;
+    return last;
+  }
+
+  hasOpenTurn(): boolean {
+    return this.openTurnIds.size > 0;
   }
 
   isDisposed(): boolean {
@@ -177,14 +183,18 @@ export class CanonicalLifecycleKernel {
         return;
       }
       this.retiredTurnIds.add(frame.turnId);
-      if (this.activeTurnId === frame.turnId) {
-        this.activeTurnId = undefined;
-      }
-      if (this.state === 'running' || this.state === 'awaiting') {
+      this.openTurnIds.delete(frame.turnId);
+      if ((this.state === 'running' || this.state === 'awaiting') && this.openTurnIds.size === 0) {
         this.state = 'idle';
       }
     } else if (frame.kind === 'turn.started') {
-      this.activeTurnId = frame.turnId;
+      this.openTurnIds.delete(frame.turnId);
+      this.openTurnIds.add(frame.turnId);
+      while (this.openTurnIds.size > 64) {
+        const oldest = this.openTurnIds.values().next().value;
+        if (oldest === undefined) break;
+        this.openTurnIds.delete(oldest);
+      }
       this.state = 'running';
     } else if (frame.kind === 'session.status') {
       this.state = frame.status;
@@ -193,7 +203,7 @@ export class CanonicalLifecycleKernel {
         this.state = 'awaiting';
       }
     } else if (frame.kind === 'permission.resolved') {
-      if (this.state === 'awaiting' && this.activeTurnId !== undefined) {
+      if (this.state === 'awaiting' && this.openTurnIds.size > 0) {
         this.state = 'running';
       }
     }
@@ -238,16 +248,18 @@ export class CanonicalLifecycleKernel {
       this.toolCards.sweepOpen(sweepReason);
     }
 
-    if (opts.settleOpenTurn !== false && this.activeTurnId !== undefined && !this.retiredTurnIds.has(this.activeTurnId)) {
-      const turnId = this.activeTurnId;
-      this.ingest({
-        kind: 'turn.ended',
-        turnId,
-        stopReason: opts.stopReason ?? 'cancelled',
-        usage: undefined,
-        durationMs: undefined,
-        ...(opts.errorMessage !== undefined ? { error: opts.errorMessage } : {}),
-      });
+    if (opts.settleOpenTurn !== false) {
+      for (const turnId of [...this.openTurnIds]) {
+        if (this.retiredTurnIds.has(turnId)) continue;
+        this.ingest({
+          kind: 'turn.ended',
+          turnId,
+          stopReason: opts.stopReason ?? 'cancelled',
+          usage: undefined,
+          durationMs: undefined,
+          ...(opts.errorMessage !== undefined ? { error: opts.errorMessage } : {}),
+        });
+      }
     }
 
     if (opts.emitClosedStatus && this.state !== 'closed') {

@@ -1456,3 +1456,10 @@ mobile nav result:   0（未在版）   mobile asset result: 0（未在版）
 ### 行为口诀
 
 **「静默的切换等于没有交代生效时机」**。
+
+## 49. 1-RTT 游标增量回放、后台流抑制与三端状态门禁收口（2026-11-18，功能设计遗漏补齐 + 纯 bug 修复，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）
+
+- **① 1-RTT 断线游标增量回放与后台高频流抑制（`src/main/remote/remoteSessionResume.ts`）**：为所有经 `RemoteService.push()` 广播的业务事件维护单调递增游标 `(hostEpoch, seq)` 与有界环形缓冲（条数 256 / 总字节 512KB / 年龄 10 分钟三重封顶）；`session.stream` / `session.taskProgress` 高频增量不入环，仅折合为轻量 `session.invalidate { sessionId }` 占位；`auth` 携 `resume` 握手时判 `up-to-date` / `replayed`（尾部幂等快照去重） / `stale`；手机切入后台（`device.setVisibility { hidden: true }`）后跳过该连接的高频流式推送并记录 `dirtySessionIds`，切回前台时一次性交还，避免中继慢消费者积压判死与后台耗电。
+- **② `session.runtime` 增量补丁清键语义修正（`src/shared/remoteRuntimePatch.ts`）**：`mergeRemoteRuntimeView` 处理 `partial: true` 增量更新时，将除 `goal` 之外所有 `null` 值属性删除（`JSON` 无法传 `undefined`，清除字段以 `null` 编码），同时保留 `goal: null` 合法清零语义。
+- **③ 忙闲 / 压缩 / 归档门禁单一真源（`src/shared/sessionActivity.ts`）**：主进程与桌面/手机双端共用 `isSessionTurnActive`、`isConversationBusy`、`isSessionArchiveBlocked`、`canCompactSession`，消除三端状态判定分叉。
+- **④ 验证**：`src/main/remote/remoteSessionResume.test.ts`、`src/shared/remoteRuntimePatch.test.ts`、`src/shared/sessionActivity.test.ts`、`test/snapshot/projectionParity.test.ts` 通过；`npm run typecheck` 通过。按契约 417 **未跑全量**；真机前后台切换与断线重连**待用户实测**。

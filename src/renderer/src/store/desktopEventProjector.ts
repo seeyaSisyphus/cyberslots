@@ -14,7 +14,12 @@ import {
   type EnvelopeCursor,
 } from '@shared/envelopeSequence';
 import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
-import { foldSessionRuntime, type SessionRuntimeFoldState } from '@shared/sessionRuntimeFold';
+import {
+  decodeRuntimeFoldWirePatch,
+  foldSessionRuntime,
+  type RuntimeFoldWirePatch,
+  type SessionRuntimeFoldState,
+} from '@shared/sessionRuntimeFold';
 import {
   planModeSupported,
   type EngineEvent,
@@ -113,10 +118,10 @@ function uiFoldSlice(ui: SessionUiState): SessionRuntimeFoldState {
 function resolveRuntimePatch(
   ui: SessionUiState,
   event: EngineEvent,
-  runtimePatch: Partial<SessionRuntimeFoldState> | undefined,
+  runtimePatch: RuntimeFoldWirePatch | undefined,
   planModeAllowed: boolean,
 ): Partial<SessionRuntimeFoldState> | undefined {
-  if (runtimePatch) return runtimePatch;
+  if (runtimePatch) return decodeRuntimeFoldWirePatch(runtimePatch);
   const folded = foldSessionRuntime(uiFoldSlice(ui), event, { planModeAllowed });
   return folded.changed ? folded.patch : undefined;
 }

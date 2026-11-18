@@ -58,14 +58,14 @@ export function SlideTabs({
 
   return (
     <div
-      className={`relative items-center gap-0.5 rounded-lg border border-line bg-bg-panel ${small ? 'p-0.5' : 'p-1'} ${
+      className={`seg-track relative items-center gap-0.5 rounded-lg border border-line bg-bg-panel ${small ? 'p-0.5' : 'p-1'} ${
         scrollable ? 'flex w-full overflow-x-auto scroll-quiet no-scrollbar' : 'inline-flex'
       } ${className}`}
     >
       {/* 滑动高亮胶囊：跟随选中项平移；无选中（value=''）时不渲染 */}
       {pill && (
         <div
-          className="pointer-events-none absolute rounded-md bg-bg shadow-sm transition-all duration-300 ease-out"
+          className="seg-pill pointer-events-none absolute rounded-md bg-bg shadow-sm transition-all duration-200 ease-spring"
           style={{ left: pill.left, top: pill.top, width: pill.width, height: pill.height }}
         />
       )}
@@ -77,18 +77,19 @@ export function SlideTabs({
             ref={(el) => {
               btnRefs.current[o.id] = el;
             }}
+            data-active={selected}
             aria-disabled={o.disabled}
             onClick={() => {
               if (!o.disabled) onChange(o.id);
             }}
             className={`relative flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md transition ${
               small ? 'px-2 py-0.5 text-[11px]' : 'px-2.5 py-1 text-[12px]'
-            } ${o.disabled ? 'cursor-not-allowed text-ink-faint opacity-40' : selected ? 'font-medium text-ink' : 'text-ink-soft hover:text-ink'}`}
+            } ${o.disabled ? 'cursor-not-allowed text-ink-faint opacity-40' : selected ? 'font-semibold text-ink' : 'text-ink-soft hover:text-ink'}`}
           >
             {o.icon}
-            {/* 隐形加粗占位：预留 font-medium 宽度，选中变粗时不再挤动相邻按钮 */}
+            {/* 隐形加粗占位：预留 font-semibold 宽度，选中变粗时不再挤动相邻按钮 */}
             <span className="grid">
-              <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">
+              <span aria-hidden className="invisible whitespace-nowrap font-semibold [grid-area:1/1]">
                 {o.label}
               </span>
               <span className="whitespace-nowrap [grid-area:1/1]">{o.label}</span>

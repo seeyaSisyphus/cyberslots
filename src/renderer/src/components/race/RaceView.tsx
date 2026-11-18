@@ -40,12 +40,13 @@ import RaceLane from './RaceLane';
 import { isRaceRoleBackgroundPending, isRaceRoleLiveBusy } from '@shared/raceMemberStatus';
 import { raceRoleFinished, resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
 import RaceStatsCard from './RaceStatsCard';
-import RaceTrajectory from './RaceTrajectory';
+import { LaneZoom } from './LaneZoom';
 import RoleTuneDialog from './RoleTuneDialog';
+
+export { LaneZoom };
 import { SpanElapsed, StageElapsed } from './StageElapsed';
 import TuneEntryButton from './TuneEntryButton';
 import { useEscClose } from '../../hooks/useEscClose';
-import { IconButton } from '../IconButton';
 
 /** 角色副标题 = 「引擎 · 模型 · 思考档」。模型位走 useEngineModelLabel —— claude
  *  别名槽位被第三方网关转接时显示实际模型名，不把 sonnet 这类槽位名当模型名。 */
@@ -387,17 +388,23 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
             {racing && <DualLanes race={race} running fill zoomRole={zoomRacer} onZoomRole={setZoomRacer} />}
 
             {stage === 'judging' && (
-              <>
-                {/* 冻结产物干净预览 —— 占上部弹性空间，每栏各自内滚 */}
-                <div className="min-h-0 flex-1 overflow-hidden">
-                  <ArtifactsPreview race={race} fill />
-                </div>
-                {/* 裁判台固定下部，始终可见；不给容器级滚动条 —— 评审态
-                    头/尾固定、方案内容区内滚（JudgePanel 内部分区滚动） */}
-                <div className="flex max-h-[56vh] min-h-0 shrink-0 flex-col overflow-hidden pt-3">
+              race.adopt ? (
+                <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
                   <JudgePanel race={race} />
                 </div>
-              </>
+              ) : (
+                <>
+                  {/* 未采纳：冻结产物干净预览 —— 占上部弹性空间，每栏各自内滚 */}
+                  <div className="min-h-0 flex-1 overflow-hidden">
+                    <ArtifactsPreview race={race} fill />
+                  </div>
+                  {/* 裁判台固定下部，始终可见；不给容器级滚动条 —— 评审态
+                      头/尾固定、方案内容区内滚（JudgePanel 内部分区滚动） */}
+                  <div className="flex max-h-[56vh] min-h-0 shrink-0 flex-col overflow-hidden pt-3">
+                    <JudgePanel race={race} />
+                  </div>
+                </>
+              )
             )}
 
             {buildish && <BuilderSection race={race} />}
@@ -630,94 +637,6 @@ export function RepairRoundView({
     </div>
   );
 }
-
-/** 泳道放大弹层：ArtifactZoom 同款遮罩壳；body 双页签 ——
- *  「直播」复用 RaceLane 实时流，「轨迹」复用 RaceTrajectory 事件时间线。
- *  只读观看 —— 不传中止/重试/剔除，操作仍在原位泳道；Esc/点遮罩/✕ 关闭。 */
-export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', running, finished, runningLabel, finishedLabel, onClose }: {
-  title: string;
-  subtitle: string;
-  /** 角色徽标短名（缺省时 RaceLane 会退回取标题末字 —— 中文名会得到「者」这类残片，
-   *  故所有调用点都应显式传）。 */
-  badge?: string;
-  sessionId?: string;
-  tone?: 'a' | 'b' | 'c' | 'neutral';
-  running: boolean;
-  /** 与外层泳道同口径的冲线标记：本角色已交卷但其余选手仍在跑时为 true，避免展开后误报「已停止」。 */
-  finished?: boolean;
-  runningLabel?: string;
-  finishedLabel?: string;
-  onClose: () => void;
-}): JSX.Element {
-  const t = useT();
-  const [tab, setTab] = useState<'live' | 'trajectory'>('live');
-  // 弹层复用到不同角色时回到「直播」；同一个 session 内用户可自由切页签。
-  useEffect(() => {
-    setTab('live');
-  }, [sessionId]);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-  return (
-    <div data-airspace-safe="race-view-overlay" className="fixed inset-0 z-50 flex items-center justify-center modal-backdrop p-8" onClick={onClose}>
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="flex h-full w-full max-w-4xl flex-col rounded-2xl border border-line bg-bg shadow-2xl"
-      >
-        <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-2.5">
-          <span className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{title}</span>
-          <div className="flex shrink-0 items-center gap-0.5 rounded-lg border border-line bg-bg-input p-0.5">
-            <button
-              type="button"
-              onClick={() => setTab('live')}
-              className={`rounded-md px-2.5 py-1 text-[12px] transition ${tab === 'live' ? 'bg-bg-active font-medium text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
-            >
-              {t('raceTrajLive')}
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab('trajectory')}
-              className={`rounded-md px-2.5 py-1 text-[12px] transition ${tab === 'trajectory' ? 'bg-bg-active font-medium text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
-            >
-              {t('raceTrajTimeline')}
-            </button>
-          </div>
-          <IconButton
-            bare
-            label={t('raceZoomClose')}
-            onClick={onClose}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
-          >
-            <X size={16} />
-          </IconButton>
-        </div>
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-3">
-          {tab === 'live' ? (
-            <RaceLane
-              title={title}
-              badge={badge}
-              subtitle={subtitle}
-              sessionId={sessionId}
-              tone={tone}
-              running={running}
-              finished={finished}
-              runningLabel={runningLabel}
-              finishedLabel={finishedLabel}
-              fill
-            />
-          ) : (
-            <RaceTrajectory sessionId={sessionId} />
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 
 /** 打开 Builder 会话（先刷新会话列表 —— 角色会话由主进程创建，
  *  renderer 列表未必已收录）；selectSession 会自动退出赛马视图。 */

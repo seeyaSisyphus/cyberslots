@@ -1,6 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { basename } from 'node:path';
 
 import { log } from '../log/logger';
+import { retainCorruptCopy, reportPersistError, writeFileAtomicSync } from '../util/atomicFile';
+import { generateTraceId, shadowEventBus } from './shadowGitObserver';
 import { normalizeTurnStats } from './changeTrackerSemantic';
 import {
   positiveSeq,
@@ -226,7 +229,21 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
       host.markLedgerDirty();
     }
   } catch (err) {
-    log.warn('changes', 'change ledger corrupted, treating as empty', { sessionId }, err);
+    const file = host.file(sessionId);
+    const backup = existsSync(file) ? retainCorruptCopy(file) : undefined;
+    const error = err instanceof Error ? err.message : String(err);
+    log.warn('changes', 'change ledger corrupted, retained copy and treating as empty', { sessionId, backup }, err);
+    shadowEventBus.emitEvent({
+      timestamp: Date.now(),
+      traceId: generateTraceId(),
+      root: '',
+      scope: 'ledger',
+      phase: 'load',
+      status: 'error',
+      sessionId,
+      backup: backup ? basename(backup) : undefined,
+      error,
+    });
   }
 }
 
@@ -250,7 +267,7 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
       return;
     }
     mkdirSync(host.dir, { recursive: true });
-    writeFileSync(
+    writeFileAtomicSync(
       host.file(sessionId),
       JSON.stringify({
         baselineHash: s.baselineHash,
@@ -267,9 +284,19 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
         linked: Object.fromEntries(s.linked),
         nextTurnSeq: s.nextTurnSeq,
       }),
-      'utf8',
     );
   } catch (err) {
-    log.error('changes', 'change ledger persist failed', { sessionId }, err);
+    const file = host.file(sessionId);
+    reportPersistError('changes', file, err);
+    shadowEventBus.emitEvent({
+      timestamp: Date.now(),
+      traceId: generateTraceId(),
+      root: '',
+      scope: 'ledger',
+      phase: 'persist',
+      status: 'error',
+      sessionId,
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 }

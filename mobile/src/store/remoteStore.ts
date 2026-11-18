@@ -861,6 +861,7 @@ export const useRemoteStore = create<RemoteStore>()(
         const relayCandidates = [...new Set([relayUrl, ...(relays ?? [])].filter((u) => !!u))];
         set({ deviceToken: '', deviceId: '', relayUrl, hostId, relayCandidates });
         client.clearToken();
+        client.resetResumeCursor();
         client.configure(relayUrl, hostId, '');
         resetMobileRuntimeCursors();
         client.disconnect();
@@ -904,6 +905,7 @@ export const useRemoteStore = create<RemoteStore>()(
           void client.call('push.unregister', undefined, 5_000).catch(() => undefined);
         }
         client.clearToken();
+        client.resetResumeCursor();
         client.disconnect();
         resetMobileRuntimeCursors();
         bumpRaceWindowEpoch();
@@ -911,6 +913,7 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       refreshAll: async (reason?: string) => {
+        if (reason !== 'manual' && reason !== 'paired') autoRefreshLastAt = Date.now();
         const epoch = ++sessionListEpoch;
         const archivedEpoch = nextArchivedListEpoch();
         // 触发源归因（2026-10-08 补）：真机只测得到「有突发」（单窗 76 次被限流 ≈ 5.3/s），
@@ -2220,7 +2223,11 @@ let failover: RelayFailover | null = null;
 
 /** 隐藏页不探测的唯一信号源（不新增第二套三通道监听，见契约 18/§6 第 25 条）。 */
 function subscribeRelayVisibility(cb: (visible: boolean) => void): () => void {
-  const onVisibilityChange = (): void => cb(document.visibilityState === 'visible');
+  const onVisibilityChange = (): void => {
+    const visible = document.visibilityState === 'visible';
+    client.setPageVisible(visible);
+    cb(visible);
+  };
   document.addEventListener('visibilitychange', onVisibilityChange);
   return () => document.removeEventListener('visibilitychange', onVisibilityChange);
 }
@@ -2303,6 +2310,8 @@ function ensureClientWiring(): void {
       location.hash = '#pair';
     });
     client.onEvent((method, params) => useRemoteStore.getState().handleEvent(method, params));
+    client.setCanResume(() => useRemoteStore.getState().sessionsLoaded);
+    client.onProbeDead(() => failover?.onProbeDead());
     // store 层唯一决策者：状态机只经 deps 触达 client/store，便于 fake deps 单测（§5.3）。
     failover = createRelayFailover({
       snapshot: () => {
@@ -2335,12 +2344,59 @@ function ensureClientWiring(): void {
       client.ensureForegroundConnection();
       // 锁屏/切后台期间 supervisor 的计时器可能停摆：回前台按墙钟重算并接管（E8/E9）。
       failover?.onForeground();
-      // 锁屏/切后台期间定时器停摆、事件推送可能已错过：回前台立即补一次
-      // 赛马投影，避免 RacePage 停在「不存在或尚未同步」空态。
-      void useRemoteStore.getState().refreshRaces();
+      if (client.isConnected() && client.state === 'ready') {
+        void client.probeAlive(client.foregroundProbeTimeoutMs()).then((alive) => {
+          if (!alive || document.visibilityState !== 'visible') return;
+          const st = useRemoteStore.getState();
+          // 锁屏/切后台期间定时器停摆、事件推送可能已错过：按需补赛马或审批对账，避免无谓 RPC 扇出。
+          if (
+            !st.racesLoaded ||
+            st.races.some((r) => r.stage !== 'done' && r.stage !== 'config') ||
+            location.hash.startsWith('#race')
+          ) {
+            void st.refreshRaces();
+          }
+          if (st.approvals.length > 0) {
+            void st.reconcileApprovals();
+          }
+        });
+      }
     };
     // 三通道回前台对账的唯一实现（与 rpc/client 契约同源，见 hooks/useForeground）。
     subscribeForeground(onForeground);
+    const netConn = (
+      navigator as Navigator & {
+        connection?: { type?: string; addEventListener?: (t: string, cb: () => void) => void };
+      }
+    ).connection;
+    if (netConn && typeof netConn.addEventListener === 'function') {
+      let lastNetType = netConn.type;
+      netConn.addEventListener('change', () => {
+        const nextType = netConn.type;
+        if (typeof nextType !== 'string' || !nextType || nextType === 'none') return;
+        const prevType = lastNetType;
+        lastNetType = nextType;
+        if (!prevType || prevType === 'none' || nextType === prevType) return;
+        if (document.visibilityState !== 'visible') return;
+        const st = useRemoteStore.getState();
+        if (![st.relayUrl, st.hostId, st.deviceToken].every(Boolean)) return;
+        if (client.isConnected() && client.state === 'ready') {
+          void client.probeAlive(800).then((alive) => {
+            if (!alive && client.state === 'ready') {
+              failover?.onProbeDead();
+              client.forceReconnect('probe-dead');
+            }
+          });
+        } else if (
+          client.state === 'connecting' ||
+          client.state === 'authenticating' ||
+          client.state === 'reconnecting'
+        ) {
+          failover?.onProbeDead();
+          client.forceReconnect('probe-dead');
+        }
+      });
+    }
   }
   const s = useRemoteStore.getState();
   if (![s.relayUrl, s.hostId, s.deviceToken].every(Boolean)) return;

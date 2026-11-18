@@ -41,7 +41,7 @@ const multiPool: AntigravityAccountPoolSnapshot = {
       isolated: true,
       configured: true,
       status: 'ready',
-      email: 'pro@example.com',
+      email: 'pro.member@gmail.com',
       quota: {
         queriedAt: 1_700_000_000_000,
         windows: [
@@ -200,6 +200,17 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
     expect(slot4Btn?.disabled).toBe(true);
     expect(slot4Btn?.textContent).toContain('当前模型需要 Pro 会员');
     expect(slot3Btn?.disabled).toBe(false);
+    // 去掉 @gmail.com 后缀并展示各通道剩余额度，不再在首行堆叠 Pro/免费版 标签
+    expect(slot3Btn?.textContent).toContain('pro.member');
+    expect(slot3Btn?.textContent).not.toContain('@gmail.com');
+    expect(slot3Btn?.textContent).toContain('Claude');
+    expect(slot3Btn?.textContent).toContain('90%');
+    expect(slot3Btn?.textContent).toContain('Gemini');
+    expect(slot3Btn?.textContent).toContain('100%');
+    expect(slot3Btn?.textContent).not.toMatch(/\bPro\b/);
+    // 非 gmail.com 邮箱保留完整地址
+    const slot1Btn = buttons.find((b) => (b.textContent ?? '').includes('账号 1'));
+    expect(slot1Btn?.textContent).toContain('current-free@example.com');
 
     await act(async () => {
       slot3Btn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));

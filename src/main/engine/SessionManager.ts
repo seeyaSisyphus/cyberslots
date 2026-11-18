@@ -78,7 +78,6 @@ import type {
 } from '@shared/ipc';
 import { IPC, type OutboxMutationResult, type SessionCreateRequest, type SessionRaceResultPatchRequest } from '@shared/ipc';
 import {
-  asCompactable,
   asSteerBoundaryNotifying,
   asTowerable,
   type FacetedEngineAdapter,
@@ -91,6 +90,7 @@ import { OutboxStore, type OutboxEnqueueInput, type OutboxMoveDirection } from '
 import { CommandCausalityTracker, type CommandSettlement } from './session/commandCausality';
 import { SessionQueueCoordinator } from './session/sessionQueueCoordinator';
 import { TurnClock } from './session/turnClock';
+import { InFlightTurnTracker } from './session/inFlightTurnTracker';
 import { SteerEchoTracker } from './session/steerEchoTracker';
 import { hasOpenToolCards as messagesHaveOpenToolCards, TurnOrdering } from './session/turnOrdering';
 import { sessionCatalogReadyFromFile, ShadowGitGuard } from './session/shadowGitGuard';
@@ -101,7 +101,6 @@ import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { TurnOutputDurationTracker } from './outputDuration';
 import { compatAudit } from './compatAudit';
 import { TurnInvariantMonitor } from './turnInvariantMonitor';
-import { capabilityOf } from '@shared/engineCapabilities';
 import { readTowerSnapshot } from '../tower/towerSnapshot';
 import { readTowerInbox } from '../tower/towerInbox';
 import { readTowerBranches } from '../tower/towerBranches';
@@ -135,7 +134,6 @@ import type { DshServerHost } from './dsh/DshServerHost';
 import type { DshCatalogService } from './dsh/DshCatalog';
 import { kimiHomeDir } from '../config/engineConfigs';
 import type { SettingsStore } from '../config/settings';
-import { L } from '../i18n';
 import { dirKey, trustService, UntrustedWorkspaceError } from '../trust/trustService';
 import { resolveModelContextWindow } from './modelContextWindow';
 import { notifyWithSession } from '../notify';
@@ -434,6 +432,7 @@ export class SessionManager {
       if (rec.meta.status === 'closed' && !this.agyRecovery.isHandovering(sessionId)) return undefined;
       rec.bgTasks = new BackgroundTaskRegistry(sessionId, (snapshot) => {
         this.forward(sessionId, { type: 'background.tasks', snapshot });
+        this.usageRuntimeCoordinator.onBackgroundTasksSnapshot(sessionId, snapshot);
       });
     }
     return rec.bgTasks;
@@ -532,6 +531,9 @@ export class SessionManager {
   isUndoing(sessionId: string): boolean {
     return this.undoingSessions.has(sessionId);
   }
+  isCompacting(sessionId: string): boolean {
+    return this.compactingSessions.has(sessionId);
+  }
   private batchTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly BATCH_WINDOW_MS = 16;
   /** 空闲扫描周期：低频兜底，正常路径由「adapter 就绪/会话回 idle」即时触发。 */
@@ -617,10 +619,7 @@ export class SessionManager {
   /** 在途兜底记账：sessionId → 当前回合（引擎 / 模型 / 上次写入指纹）。
    *  turn.started 登记、turn.ended 收口；周期 sweep 与 disposeAll 冲账据此抓
    *  adapter 的 snapshotInFlightUsage 快照。 */
-  private readonly inFlightTurn = new Map<
-    string,
-    { turnId: number; engine: EngineId; model: string; lastWritten?: { calls: number; input: number; output: number; cached: number } }
-  >();
+  private readonly inFlightTurn = new InFlightTurnTracker();
   /** 每会话最近一次 error 事件（turn.ended(error) 时作为重试判定输入）。 */
   private readonly turnError = new Map<string, TurnErrorEntry>();
   /** 每会话进行中的回合级自动重试链（懒创建；状态机在 RetryChain，本类只留判断与事件）。 */
@@ -750,6 +749,9 @@ export class SessionManager {
       commandCausality: this.commandCausality,
       isDispatching: (sessionId) => this.isDispatching(sessionId),
       isUndoing: (sessionId) => this.isUndoing(sessionId),
+      isCompacting: (sessionId) => this.compactingSessions.has(sessionId),
+      isCancelling: (sessionId) =>
+        (this.steerCancelInFlight.get(sessionId)?.refs ?? 0) > 0 || this.userStopPending.has(sessionId),
       isClosing: (sessionId) => this.closingSessions.has(sessionId),
       isAccountHandovering: (sessionId) => this.agyRecovery.isHandovering(sessionId),
       worktreeOpBlocking: (sessionId) => this.worktreeOpBlocking(sessionId),
@@ -857,6 +859,7 @@ export class SessionManager {
         this.commandCausality.flushDeferredSettlement(sessionId);
         this.queueCoordinator.onBackgroundIdleTimeout(sessionId);
       },
+      onBackgroundTasksDrained: (sid) => this.queueCoordinator.onBackgroundIdleTimeout(sid),
     });
     this.eventRouter = new SessionEventRouter({
       notify: (opts) => notifyWithSession(opts),
@@ -971,6 +974,9 @@ export class SessionManager {
       forkEngineInflight: this.forkEngineInflight,
       compactingSessions: this.compactingSessions,
       worktree: worktreeService,
+      supportsRuntimeFork: (engine) =>
+        ENGINE_REGISTRY[engine]?.capability.fork.state === 'native' ||
+        ENGINE_REGISTRY[engine]?.usesRuntimeForkSource === true,
       supportsAgentPreset: (engine) => ENGINE_REGISTRY[engine]?.supportsAgentPreset === true,
       checkTargetModelIssue: (engine, modelId) =>
         ENGINE_REGISTRY[engine]?.checkTargetModelIssue?.(modelId, {
@@ -1013,6 +1019,7 @@ export class SessionManager {
       pendingDispatchMeta: this.pendingDispatchMeta,
       retiredPromptMarks: this.retiredPromptMarks,
       undoingSessions: this.undoingSessions,
+      compactingSessions: this.compactingSessions,
       userStopPending: this.userStopPending,
       turnOpen: this.turnOpen,
       seedInflight: this.seedInflight,
@@ -1049,6 +1056,7 @@ export class SessionManager {
       touch: (meta) => this.touch(meta),
       refreshTowerSnapshot: (sessionId) => this.refreshTowerSnapshot(sessionId),
       commandCausality: this.commandCausality,
+      isCancelling: (id) => (this.steerCancelInFlight.get(id)?.refs ?? 0) > 0 || this.userStopPending.has(id),
       onUserPromptDispatched: (sessionId) => this.queueCoordinator.onUserPromptDispatched(sessionId),
       onUserCancel: (sessionId) => this.queueCoordinator.onUserCancel(sessionId),
       onDispatchingEnded: (sessionId) => this.queueCoordinator.onDispatchingEnded(sessionId),
@@ -1113,8 +1121,8 @@ export class SessionManager {
         startupFacts ? this.sessionMaxTurnId(sessionId, startupFacts) : 0,
       flushBackgroundUsage: (...args) => this.flushBackgroundUsage(...args),
       checkpointInFlightUsage: (sessionId, adapter) => this.checkpointInFlightUsage(sessionId, adapter),
-      checkpointRow: (turnId, model, apiCalls, input, output, cached, contextUsed, ts, engine, byModel, durationMs, toolCalls) =>
-        this.checkpointRow(turnId, model, apiCalls, input, output, cached, contextUsed, ts, engine, byModel, durationMs, toolCalls),
+      checkpointRow: (turnId, model, apiCalls, input, output, cached, contextUsed, ts, engine, byModel, durationMs, toolCalls, outputDurationMs, checkpointSource) =>
+        this.checkpointRow(turnId, model, apiCalls, input, output, cached, contextUsed, ts, engine, byModel, durationMs, toolCalls, outputDurationMs, checkpointSource),
       flushBatch: () => this.flushBatch(),
       persistMetas: () => this.persistMetas(),
       persistMetasNow: () => this.persistMetasNow(),
@@ -1143,6 +1151,12 @@ export class SessionManager {
         this.runtimeSnaps.set(sessionId, next);
       },
       onRuntimeIdle: (sessionId) => this.queueCoordinator.onSessionStatus(sessionId, 'idle'),
+      onBackgroundCleared: (sessionId) => {
+        if (this.deferredCompletion.has(sessionId) && !this.turnOpen.has(sessionId)) {
+          this.scheduleDeferredRealize(sessionId);
+        }
+        this.queueCoordinator.onBackgroundIdleTimeout(sessionId);
+      },
       bumpOrderingEpoch: (sessionId) => this.turnOrdering.bumpEpoch(sessionId),
       hasPendingSteer: (sessionId) => this.turnOrdering.hasPendingSteer(sessionId),
       clearTurnOrdering: () => this.turnOrdering.clearAll(),
@@ -1211,6 +1225,7 @@ export class SessionManager {
       isWorktreeError: (err): err is WorktreeError => err instanceof WorktreeError,
       createWorktreeError: (code, message) => new WorktreeError(code, message),
       messageStore: this.messageStore,
+      get changes() { return smRef.changes; },
       dispatchingCount: this.dispatchingCount,
       worktreeOpsBusy: this.worktreeOpsBusy,
       rehomeTrimCache: this.rehomeTrimCache,
@@ -1254,6 +1269,8 @@ export class SessionManager {
       closingSessions: this.closingSessions,
       closingInFlight: this.closingInFlight,
       undoingSessions: this.undoingSessions,
+      compactingSessions: this.compactingSessions,
+      worktreeOpsBusy: this.worktreeOpsBusy,
       retiredPromptMarks: this.retiredPromptMarks,
       recoveredChangeSessions: this.recoveredChangeSessions,
       queueCoordinator: this.queueCoordinator,
@@ -1267,6 +1284,7 @@ export class SessionManager {
       nativeHandover: (codec, dir, model, history, preset) =>
         this.nativeHandover(codec, dir, model, history, preset),
       startRuntime: (s) => this.startRuntime(s),
+      ensureRuntime: (s) => this.ensureRuntime(s),
       trackStarting: (s, p) => this.trackStarting(s, p),
       saveMessages: (sessionId, messages) => this.saveMessages(sessionId, messages),
       getMessages: (sessionId) => this.getMessages(sessionId),
@@ -1305,6 +1323,7 @@ export class SessionManager {
       prepareRaceContextHandover: (snapshot, engine, modelId, cwd, agentPreset) =>
         this.prepareRaceContextHandover(snapshot, engine, modelId, cwd, agentPreset),
       forgetSessionRuntimeStateOnClose: (sessionId) => this.forgetSessionRuntimeStateOnClose(sessionId),
+      isCancelling: (id) => (this.steerCancelInFlight.get(id)?.refs ?? 0) > 0 || this.userStopPending.has(id),
       resetSessionMetaOnUndo: (sessionId) => {
         this.goalClocks.delete(sessionId);
         if (this.goalStatus.delete(sessionId)) this.forward(sessionId, { type: 'goal.update', goal: null });
@@ -2223,34 +2242,7 @@ export class SessionManager {
   }
 
   async compact(sessionId: string): Promise<void> {
-    const s = this.require(sessionId);
-    // 能力声明前置拒绝（**在 ensureRuntime 之前**）：不支持的引擎不为此冷启动
-    // 一个引擎进程。声明来源 = descriptor（单一真源），与快照同层；
-    // 实例版本门（如未来某引擎旧版摘 compact）仍由下面的 adapter 检查兜底。
-    if (capabilityOf(s.meta.engine, 'compact')?.state === 'unsupported') {
-      throw new Error(L(`引擎 ${s.meta.engine} 不支持上下文压缩`, `Engine ${s.meta.engine} does not support context compaction`));
-    }
-    // **在途互斥（主进程权威）**：压缩是长动作（180s 量级），且**未必是回合** ——
-    // dsh 走 `commands/execute` 的阻塞式 `/compact`，全程不置 session.status，
-    // 故 UI 侧的 `busy` 挡不住连点。渲染层的在途闩只在组件挂载期有效（切会话
-    // 重挂载即丢），故必须在此兜底。与远端路径 `rpcHandler.sessionCompact` 的
-    // `compactingSessions` 守卫**同口径**（2026-10-01：桌面 IPC 路径此前漏配，
-    // 用户连点第二次命中引擎 "this process has an active compaction" 拒绝）。
-    // 抛错文案**原样上抛**（chatStore.compactSession 剥壳后落对话流），
-    // 与「引擎不支持」同一条显性通道，不静默吞。
-    if (this.compactingSessions.has(sessionId)) {
-      throw new Error(L('压缩已在进行中，请等它完成', 'A compaction is already in progress — wait for it to finish'));
-    }
-    this.compactingSessions.add(sessionId);
-    try {
-      await this.ensureRuntime(s);
-      const compactable = asCompactable(s.adapter);
-      if (!compactable) throw new Error(L(`引擎 ${s.meta.engine} 不支持上下文压缩`, `Engine ${s.meta.engine} does not support context compaction`));
-      log.info('session', 'context compaction requested', { sessionId, engine: s.meta.engine });
-      await compactable.compact();
-    } finally {
-      this.compactingSessions.delete(sessionId);
-    }
+    return this.lifecycleOpsCoordinator.compact(sessionId);
   }
 
   /** 原生「继续生成」：调用实现了 `Continuable` facet 的适配器，以空 prompt 续跑 上一回合失败且可续的请求（dsh `conversationContinuation`）。 */
@@ -3471,8 +3463,9 @@ export class SessionManager {
      *  严禁进 merge 键/内容指纹。 */
     toolCalls?: number,
     outputDurationMs?: number,
+    checkpointSource?: UsageRow['checkpointSource'],
   ): UsageRow {
-    return this.usageRuntimeCoordinator.checkpointRow(turnId, model, calls, input, output, cached, contextUsed, ts, engine, byModel, genMs, toolCalls, outputDurationMs);
+    return this.usageRuntimeCoordinator.checkpointRow(turnId, model, calls, input, output, cached, contextUsed, ts, engine, byModel, genMs, toolCalls, outputDurationMs, checkpointSource);
   }
 
   /** **冲账**：把「引擎已发生、但不属于任何在途回合」的用量落成兜底台账行。 */

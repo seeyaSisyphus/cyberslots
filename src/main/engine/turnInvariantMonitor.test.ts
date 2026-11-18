@@ -878,4 +878,48 @@ describe('TurnInvariantLedger（有界与语义细节）', () => {
     feedToolStructureDrop(foldMergedOnKimi, 'kimi');
     expect(foldMergedOnKimi.violations(SESSION)).toEqual([]);
   });
+
+  it('background.task.reset 仅清理引擎拥有任务，保留 owner=host 宿主任务', () => {
+    const ledger = createInvariantLedger();
+    ledger.observe(SESSION, {
+      type: 'background.task.upsert',
+      task: {
+        id: 'eng-1',
+        engine: 'kimi',
+        kind: 'shell',
+        status: 'running',
+        title: 'engine job',
+        updatedAt: 1,
+        cancellable: true,
+        tracking: 'live',
+        source: 'engine',
+      },
+    });
+    ledger.observe(SESSION, {
+      type: 'background.task.upsert',
+      task: {
+        id: 'xagent:h-1',
+        engine: 'kimi',
+        kind: 'subagent',
+        status: 'running',
+        title: 'host task',
+        updatedAt: 2,
+        cancellable: true,
+        tracking: 'live',
+        owner: 'host',
+        source: 'derived',
+      },
+    });
+    ledger.observe(SESSION, { type: 'background.task.reset' });
+    expect(ledger.finalize(SESSION).background.openTaskIds).toEqual(['xagent:h-1']);
+
+    ledger.observe(SESSION, {
+      type: 'background.task.settled',
+      taskId: 'xagent:h-1',
+      status: 'completed',
+      endedAt: 3,
+    });
+    expect(ledger.finalize(SESSION).background.openTaskIds).toEqual([]);
+    expect(ledger.violations(SESSION)).toEqual([]);
+  });
 });

@@ -155,6 +155,7 @@ export class OmpRuntimeSync {
   engineContextWindow = 0;
   fallbackContextWindow = 0;
   lastUsage: { used: number; size: number } | undefined;
+  manualCompactInFlight = false;
   private contextUsageReadSeq = 0;
   private contextUsageAppliedSeq = 0;
   private directoryRefreshInFlight = false;
@@ -277,37 +278,42 @@ export class OmpRuntimeSync {
     const closeTurn = (): void => {
       if (!existing) this.host.settleTurn('background', { backgroundKind: 'compact', backgroundPending: false });
     };
-    const res = await transport.request({ type: 'compact' }, { timeoutMs: OMP_NO_TIMEOUT }).catch((err: unknown) => {
-      const detail = err instanceof Error ? err.message : String(err);
-      if (!this.host.isDisposed()) {
-        this.host.compactCards.settleManualFailure(turnId, cardId, 'failed', detail);
+    this.manualCompactInFlight = true;
+    try {
+      const res = await transport.request({ type: 'compact' }, { timeoutMs: OMP_NO_TIMEOUT }).catch((err: unknown) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        if (!this.host.isDisposed()) {
+          this.host.compactCards.settleManualFailure(turnId, cardId, 'failed', detail);
+          closeTurn();
+        }
+        throw err instanceof Error ? err : new Error(detail);
+      });
+      if (res.success !== true) {
+        const detail = str(res.error) ?? L('压缩失败', 'Compaction failed');
+        const rejection = classifyOmpCompactRejection(detail);
+        if (rejection.kind !== 'failed') {
+          this.host.compactCards.settleManualFailure(
+            turnId,
+            cardId,
+            rejection.kind === 'noop' ? 'noop' : 'canceled',
+            L(...rejection.card),
+          );
+          closeTurn();
+          if (rejection.kind === 'noop') throw new Error(L(...rejection.neutral));
+          return;
+        }
+        ompAudit('protocol-mismatch', 'compact-rejected', rejection.detail);
+        this.host.compactCards.settleManualFailure(turnId, cardId, 'failed', rejection.detail);
         closeTurn();
-      }
-      throw err instanceof Error ? err : new Error(detail);
-    });
-    if (res.success !== true) {
-      const detail = str(res.error) ?? L('压缩失败', 'Compaction failed');
-      const rejection = classifyOmpCompactRejection(detail);
-      if (rejection.kind !== 'failed') {
-        this.host.compactCards.settleManualFailure(
-          turnId,
-          cardId,
-          rejection.kind === 'noop' ? 'noop' : 'canceled',
-          L(...rejection.card),
-        );
-        closeTurn();
-        if (rejection.kind === 'noop') throw new Error(L(...rejection.neutral));
         return;
       }
-      ompAudit('protocol-mismatch', 'compact-rejected', rejection.detail);
-      this.host.compactCards.settleManualFailure(turnId, cardId, 'failed', rejection.detail);
+      const before = num(isRecord(res.data) ? res.data.tokensBefore : undefined);
+      const after = await this.host.compactCards.readAfter();
+      this.host.compactCards.completeManual(turnId, cardId, before, after);
       closeTurn();
-      return;
+    } finally {
+      this.manualCompactInFlight = false;
     }
-    const before = num(isRecord(res.data) ? res.data.tokensBefore : undefined);
-    const after = await this.host.compactCards.readAfter();
-    this.host.compactCards.completeManual(turnId, cardId, before, after);
-    closeTurn();
   }
 
   async setGoal(objective: string): Promise<void> {

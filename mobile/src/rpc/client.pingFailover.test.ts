@@ -6,7 +6,12 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { RpcClient } from './client';
+import {
+  PROBE_ALIVE_TIMEOUT_MS,
+  PROBE_STALE_INBOUND_MS,
+  PROBE_STALE_TIMEOUT_MS,
+  RpcClient,
+} from './client';
 
 /** 假 WebSocket：readyState 停在 CONNECTING → call() 立刻以「未连接」拒绝，模拟 ping 连续失败。 */
 class FakeWS {
@@ -411,5 +416,238 @@ describe('RpcClient 回前台探活判死的观测可见性', () => {
     void client.probeAlive(50); // 新链路上的一次失败探测 → 触发上报闸门
     await vi.advanceTimersByTimeAsync(80);
     expect(lastReport(fresh)?.causes).toContain('probe-dead');
+  });
+});
+
+interface ParsedRpcReq {
+  id: number;
+  method: string;
+  params: unknown;
+}
+
+function sentRpcs(ws: FakeWS): ParsedRpcReq[] {
+  const out: ParsedRpcReq[] = [];
+  for (const raw of ws.sent) {
+    const frame: unknown = JSON.parse(raw);
+    if (!frame || typeof frame !== 'object') continue;
+    const rpc: unknown = Reflect.get(frame, 'rpc');
+    if (!rpc || typeof rpc !== 'object') continue;
+    const id = Reflect.get(rpc, 'id');
+    const method = Reflect.get(rpc, 'method');
+    if (typeof id === 'number' && typeof method === 'string') {
+      out.push({ id, method, params: Reflect.get(rpc, 'params') });
+    }
+  }
+  return out;
+}
+
+function replyRpc(ws: FakeWS, id: number, result: unknown): void {
+  ws.onmessage?.({ data: JSON.stringify({ v: 1, rpc: { jsonrpc: '2.0', id, result } }) });
+}
+
+describe('RpcClient 前台探活自适应超时、单飞与游标恢复', () => {
+  it('距上次服务端入站帧 >= 45s 时探活超时自动收窄为 1.5s，收到消息即回退 6s', async () => {
+    const client = makeClient();
+    const ws = live();
+    ws.readyState = 1;
+    // 未 open 时 lastInboundAt=0 → 保持 6s
+    expect(client.foregroundProbeTimeoutMs()).toBe(PROBE_ALIVE_TIMEOUT_MS);
+
+    ws.onopen?.();
+    client.state = 'ready';
+    expect(client.foregroundProbeTimeoutMs()).toBe(PROBE_ALIVE_TIMEOUT_MS);
+
+    await vi.advanceTimersByTimeAsync(PROBE_STALE_INBOUND_MS);
+    expect(client.foregroundProbeTimeoutMs()).toBe(PROBE_STALE_TIMEOUT_MS);
+
+    // 收到服务端入站帧刷新 lastInboundAt → 回到 6s
+    ws.onmessage?.({ data: JSON.stringify({ v: 1, rpc: { jsonrpc: '2.0', method: 'noop', params: {} } }) });
+    expect(client.foregroundProbeTimeoutMs()).toBe(PROBE_ALIVE_TIMEOUT_MS);
+
+    // 再次沉默 >=45s 后回前台 → 1.6s 内即可判死重连（无需等到 6s）
+    await vi.advanceTimersByTimeAsync(PROBE_STALE_INBOUND_MS);
+    client.ensureForegroundConnection();
+    await vi.advanceTimersByTimeAsync(PROBE_STALE_TIMEOUT_MS + 100);
+    expect(live()).not.toBe(ws);
+    expect(obsDisconnectsOf(client).at(-1)?.cause).toBe('probe-dead');
+  });
+
+  it('同 socket 并发 probeAlive 共享单飞探针；探死仅触发一次 onProbeDead + forceReconnect', async () => {
+    const client = makeClient();
+    const ws = live();
+    ws.readyState = 1;
+    ws.onopen?.();
+    client.state = 'ready';
+
+    const deadSpy = vi.fn();
+    client.onProbeDead(deadSpy);
+
+    const p1 = client.probeAlive(1_500);
+    client.ensureForegroundConnection();
+    const p2 = client.probeAlive(1_500);
+
+    const pings = sentRpcs(ws).filter((r) => r.method === 'device.ping');
+    expect(pings).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(1_600);
+    expect(await p1).toBe(false);
+    expect(await p2).toBe(false);
+    expect(deadSpy).toHaveBeenCalledTimes(1);
+    expect(FakeWS.instances).toHaveLength(2);
+    expect(live()).not.toBe(ws);
+  });
+
+  it('后台期建立且仍停在 CONNECTING(0) 的半死握手，回前台立即 connect-timeout 重建', () => {
+    const hidden = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden' as never);
+    const client = makeClient();
+    const stuck = live();
+    expect(stuck.readyState).toBe(0);
+    hidden.mockRestore();
+
+    client.ensureForegroundConnection();
+    expect(FakeWS.instances).toHaveLength(2);
+    expect(live()).not.toBe(stuck);
+    expect(obsDisconnectsOf(client).at(-1)?.cause).toBe('connect-timeout');
+  });
+
+  it('1-RTT 游标恢复：up-to-date/replayed 跳过 onRefresh 并补放事件，stale 退回 onRefresh', async () => {
+    const client = makeClient();
+    client.setCanResume(() => true);
+    const refreshes = vi.fn();
+    const events: { method: string; params: unknown }[] = [];
+    client.onRefresh(refreshes);
+    client.onEvent((method, params) => events.push({ method, params }));
+
+    // 首次 auth：尚无游标 → 不带 resume，返回游标后仍触发首次全量刷新
+    let ws = live();
+    ws.readyState = 1;
+    ws.onopen?.();
+    let authReq = sentRpcs(ws).find((r) => r.method === 'auth')!;
+    expect(Reflect.get(authReq.params as object, 'resume')).toBeUndefined();
+    replyRpc(ws, authReq.id, {
+      ok: true,
+      protocolVersion: 1,
+      deviceId: 'd1',
+      deviceName: 'iPhone',
+      hostName: 'Host',
+      appVersion: '1.0.0',
+      resume: { status: 'stale', hostEpoch: 'ep-1', seq: 10 },
+    });
+    await Promise.resolve();
+    expect(refreshes).toHaveBeenCalledTimes(1);
+
+    // 断线重连 1：带游标 { ep-1, 10 }，服务端返回 replayed → 跳过 onRefresh 且补放事件
+    client.forceReconnect();
+    ws = live();
+    ws.readyState = 1;
+    ws.onopen?.();
+    authReq = sentRpcs(ws).find((r) => r.method === 'auth')!;
+    expect(Reflect.get(authReq.params as object, 'resume')).toEqual({ hostEpoch: 'ep-1', seq: 10 });
+    replyRpc(ws, authReq.id, {
+      ok: true,
+      protocolVersion: 1,
+      deviceId: 'd1',
+      deviceName: 'iPhone',
+      hostName: 'Host',
+      appVersion: '1.0.0',
+      resume: {
+        status: 'replayed',
+        hostEpoch: 'ep-1',
+        seq: 12,
+        events: [{ method: 'session.updated', params: { id: 's-1' } }],
+      },
+    });
+    await Promise.resolve();
+    expect(refreshes).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([{ method: 'session.updated', params: { id: 's-1' } }]);
+
+    // 断线重连 2：带更新后游标 { ep-1, 12 }，返回 up-to-date → 仍跳过 onRefresh
+    client.forceReconnect();
+    ws = live();
+    ws.readyState = 1;
+    ws.onopen?.();
+    authReq = sentRpcs(ws).find((r) => r.method === 'auth')!;
+    expect(Reflect.get(authReq.params as object, 'resume')).toEqual({ hostEpoch: 'ep-1', seq: 12 });
+    replyRpc(ws, authReq.id, {
+      ok: true,
+      protocolVersion: 1,
+      deviceId: 'd1',
+      deviceName: 'iPhone',
+      hostName: 'Host',
+      appVersion: '1.0.0',
+      resume: { status: 'up-to-date', hostEpoch: 'ep-1', seq: 12 },
+    });
+    await Promise.resolve();
+    expect(refreshes).toHaveBeenCalledTimes(1);
+
+    // 断线重连 3：服务端 epoch 变更返回 stale → 触发全量 onRefresh
+    client.forceReconnect();
+    ws = live();
+    ws.readyState = 1;
+    ws.onopen?.();
+    authReq = sentRpcs(ws).find((r) => r.method === 'auth')!;
+    replyRpc(ws, authReq.id, {
+      ok: true,
+      protocolVersion: 1,
+      deviceId: 'd1',
+      deviceName: 'iPhone',
+      hostName: 'Host',
+      appVersion: '1.0.0',
+      resume: { status: 'stale', hostEpoch: 'ep-2', seq: 1 },
+    });
+    await Promise.resolve();
+    expect(refreshes).toHaveBeenCalledTimes(2);
+  });
+
+  it('setPageVisible(false) 停 ping 并下发 hidden:true；短后台回前台仅消费 dirtySessionIds 而不全量 onRefresh', async () => {
+    const client = makeClient();
+    client.setCanResume(() => true);
+    const refreshes = vi.fn();
+    const events: { method: string; params: unknown }[] = [];
+    client.onRefresh(refreshes);
+    client.onEvent((method, params) => events.push({ method, params }));
+
+    const ws = live();
+    ws.readyState = 1;
+    ws.onopen?.();
+    const authReq = sentRpcs(ws).find((r) => r.method === 'auth')!;
+    replyRpc(ws, authReq.id, {
+      ok: true,
+      protocolVersion: 1,
+      deviceId: 'd1',
+      deviceName: 'iPhone',
+      hostName: 'Host',
+      appVersion: '1.0.0',
+      resume: { status: 'stale', hostEpoch: 'ep-1', seq: 4 },
+    });
+    await Promise.resolve();
+    expect(refreshes).toHaveBeenCalledTimes(1);
+
+    // 进入后台：停 pingTimer 并发 device.setVisibility { hidden: true }
+    client.setPageVisible(false);
+    const visHide = sentRpcs(ws).filter((r) => r.method === 'device.setVisibility').at(-1);
+    expect(visHide?.params).toEqual({ hidden: true });
+    replyRpc(ws, visHide!.id, { ok: true, hostEpoch: 'ep-1', seq: 4, dirtySessionIds: [] });
+
+    const pingCountBeforeSleep = sentRpcs(ws).filter((r) => r.method === 'device.ping').length;
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(sentRpcs(ws).filter((r) => r.method === 'device.ping')).toHaveLength(pingCountBeforeSleep);
+
+    // 回到前台：探活 device.ping 成功（带 hostEpoch/seq）→ 调 hidden:false 取回 dirtySessionIds，零 onRefresh
+    client.ensureForegroundConnection();
+    const probePing = sentRpcs(ws).filter((r) => r.method === 'device.ping').at(-1)!;
+    replyRpc(ws, probePing.id, { ok: true, time: Date.now(), hostEpoch: 'ep-1', seq: 5 });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const visShow = sentRpcs(ws).filter((r) => r.method === 'device.setVisibility').at(-1)!;
+    expect(visShow.params).toEqual({ hidden: false });
+    replyRpc(ws, visShow.id, { ok: true, hostEpoch: 'ep-1', seq: 5, dirtySessionIds: ['sess-a', 'sess-b'] });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(refreshes).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([
+      { method: 'session.invalidate', params: { sessionId: 'sess-a' } },
+      { method: 'session.invalidate', params: { sessionId: 'sess-b' } },
+    ]);
   });
 });

@@ -3,7 +3,9 @@ import { describe, expect, it } from 'vitest';
 import {
   backgroundTaskSignature,
   isActiveBackgroundTask,
+  isGenericBackgroundTask,
   isTerminalBackgroundTaskStatus,
+  projectBackgroundActivity,
   visibleBackgroundTasks,
   type BackgroundTaskStatus,
   type BackgroundTaskView,
@@ -70,8 +72,20 @@ describe('backgroundTaskSignature', () => {
     );
   });
 
-  it('空数组 → 空串', () => {
+  it('空数组与全终态任务 → 空串，终态任务不计入混合签名', () => {
+    const running = task({ id: 'a', kind: 'shell', status: 'running' });
+    const done = task({ id: 'b', kind: 'subagent', status: 'completed' });
     expect(backgroundTaskSignature([])).toBe('');
+    expect(backgroundTaskSignature([done])).toBe('');
+    expect(backgroundTaskSignature([running, done])).toBe(backgroundTaskSignature([running]));
+  });
+});
+
+describe('isGenericBackgroundTask', () => {
+  it('排除 workflow 与 tower_worker，其余归通用 rail', () => {
+    expect(isGenericBackgroundTask(task({ id: '1', kind: 'shell' }))).toBe(true);
+    expect(isGenericBackgroundTask(task({ id: '2', kind: 'workflow' }))).toBe(false);
+    expect(isGenericBackgroundTask(task({ id: '3', kind: 'subagent', detail: { agentType: 'tower-worker' } }))).toBe(false);
   });
 });
 
@@ -103,5 +117,88 @@ describe('visibleBackgroundTasks', () => {
     const a = task({ id: 'a', status: 'running' });
     const b = task({ id: 'b', status: 'running' });
     expect(visibleBackgroundTasks([b, a], 0).map((t) => t.id)).toEqual(['b', 'a']);
+  });
+});
+
+describe('projectBackgroundActivity', () => {
+  it('区分 Monitor / 阻塞引擎任务 / 接续 pending / 宿主任务四路信号', () => {
+    expect(
+      projectBackgroundActivity({
+        bgAlive: 1,
+        bgPending: 0,
+        aliveMonitors: 1,
+      }),
+    ).toEqual({
+      engineActive: 1,
+      engineTurnBlocking: 0,
+      continuationPending: 0,
+      hostActive: 0,
+      anyActive: true,
+      blocksTurnCompletion: false,
+    });
+
+    expect(
+      projectBackgroundActivity({
+        bgAlive: 2,
+        bgPending: 0,
+        aliveMonitors: 1,
+        tasks: [task({ id: 'm1', kind: 'monitor', status: 'running' }), task({ id: 's1', kind: 'shell', status: 'running' })],
+      }),
+    ).toEqual({
+      engineActive: 2,
+      engineTurnBlocking: 1,
+      continuationPending: 0,
+      hostActive: 0,
+      anyActive: true,
+      blocksTurnCompletion: true,
+    });
+
+    expect(
+      projectBackgroundActivity({
+        bgAlive: 0,
+        bgPending: 0,
+        tasks: [task({ id: 'x1', kind: 'subagent', status: 'running', owner: 'host', source: 'derived' })],
+      }),
+    ).toEqual({
+      engineActive: 0,
+      engineTurnBlocking: 0,
+      continuationPending: 0,
+      hostActive: 1,
+      anyActive: true,
+      blocksTurnCompletion: false,
+    });
+  });
+
+  it('契约 502 counts-only 回退：tasks 为空、缺失或 null 时仍以 bgAlive/bgPending 阻塞回合，bgAlive > knownMonitorCount 不漏报', () => {
+    expect(
+      projectBackgroundActivity({
+        bgAlive: 1,
+        bgPending: 1,
+        tasks: [],
+      }),
+    ).toEqual({
+      engineActive: 1,
+      engineTurnBlocking: 1,
+      continuationPending: 1,
+      hostActive: 0,
+      anyActive: true,
+      blocksTurnCompletion: true,
+    });
+
+    expect(
+      projectBackgroundActivity({
+        bgAlive: 3,
+        bgPending: 0,
+        aliveMonitors: 1,
+        tasks: null,
+      }),
+    ).toEqual({
+      engineActive: 3,
+      engineTurnBlocking: 2,
+      continuationPending: 0,
+      hostActive: 0,
+      anyActive: true,
+      blocksTurnCompletion: true,
+    });
   });
 });

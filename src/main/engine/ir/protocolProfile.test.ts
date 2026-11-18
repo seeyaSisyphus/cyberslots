@@ -45,6 +45,23 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
     expect(kimiLegacy?.versionGates?.supportsConversationV1).toBe(false);
   });
 
+  it('declares background.scenarioLifecycle across all 8 MainEnginePlugins', () => {
+    const ids = Object.keys(ENGINE_PLUGINS) as EngineId[];
+    const valid = new Set([
+      'spontaneous-two-turn',
+      'intra-or-spontaneous',
+      'held-single-turn',
+      'dispatch-pending',
+      'subagent-intra-turn',
+      'unsupported',
+    ]);
+    for (const id of ids) {
+      const profileLifecycle = resolvePluginProtocolProfile(id)?.background.scenarioLifecycle;
+      expect(profileLifecycle, `${id} missing background.scenarioLifecycle`).toBeTruthy();
+      expect(valid.has(profileLifecycle!)).toBe(true);
+    }
+  });
+
   it('validates all Evidence IR kinds and rejects malformed frames', () => {
     const samples = [
       { kind: 'bg.evidence', action: 'dispatched', key: 'bg-1', atMs: 100 },

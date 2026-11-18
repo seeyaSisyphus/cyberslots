@@ -610,4 +610,463 @@ describe('antigravityTranscriptWatch', () => {
     expect(watcher.isWaitingOnStall).toBe(false);
     expect(events.at(-1)).toBe('stall');
   });
+
+  it('SYSTEM CHECKPOINT 只贡献用量与活性信号，不泄露压缩恢复正文且不覆盖 contextUsed', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-checkpoint');
+    const events: string[] = [];
+    const completions: Array<{ contextUsed?: number; usage?: unknown }> = [];
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => false,
+      hasBackgroundPending: () => true,
+      onTaskCompletion: () => {},
+      onSubagentMessage: () => {},
+      onOpenTurn: () => events.push('open'),
+      onThinking: (t) => events.push(`thinking:${t}`),
+      onText: (t) => events.push(`text:${t}`),
+      onToolCall: () => events.push('tool'),
+      onTurnComplete: (summary) => completions.push(summary),
+      onInteractionStall: () => {},
+      onCheckpoint: () => events.push('checkpoint'),
+    });
+    watcher.markPromptTurnStart();
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 10,
+        source: 'SYSTEM',
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        input_tokens: 10220,
+        cache_read_tokens: 504829,
+        output_tokens: 15287,
+        content: '# Resuming from a compaction\nsecret prose should not leak',
+      }) + '\n',
+      'utf8',
+    );
+    watcher.pollOnce(1_000);
+    expect(events).toEqual(['open', 'checkpoint']);
+    expect(completions).toEqual([]);
+
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 11,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        input_tokens: 1000,
+        cache_read_tokens: 2000,
+        output_tokens: 500,
+        content: 'AFTER_COMPACT',
+        tool_calls: [],
+      }) + '\n',
+      'utf8',
+    );
+    watcher.pollOnce(2_000);
+    expect(events).toEqual(['open', 'checkpoint', 'text:AFTER_COMPACT']);
+    expect(completions).toHaveLength(1);
+    expect(completions[0]!.contextUsed).toBe(3000);
+    expect(completions[0]!.usage).toMatchObject({
+      inputTokens: 518049,
+      outputTokens: 15787,
+      apiCalls: 2,
+    });
+  });
+
+  it('syncAfterAcpSpontaneousTurn 推进游标与步号并抽取用量，同时停在未消费子代理通知前', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-spontaneous-sync');
+    const child1 = '50000000-0000-4000-8000-000000000001';
+    const child2 = '50000000-0000-4000-8000-000000000002';
+    const events: string[] = [];
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => false,
+      hasBackgroundPending: () => true,
+      isSubagentMessageConsumed: (id) => id === child1,
+      onTaskCompletion: () => events.push('task'),
+      onSubagentMessage: (msg) => events.push(`subagent:${msg.childId}`),
+      onOpenTurn: () => events.push('open'),
+      onThinking: () => {},
+      onText: (t) => events.push(`text:${t}`),
+      onToolCall: () => events.push('tool'),
+      onTurnComplete: () => events.push('done'),
+      onInteractionStall: () => {},
+    });
+    watcher.markPromptTurnStart();
+    appendFileSync(
+      file,
+      [
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [
+            { name: 'invoke_subagent', args: { Prompt: 'a', Role: 'A', TypeName: 'research' } },
+            { name: 'invoke_subagent', args: { Prompt: 'b', Role: 'B', TypeName: 'research' } },
+          ],
+        },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `{"conversationId":"${child1}"}` },
+        { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `{"conversationId":"${child2}"}` },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+    watcher.collectTurnEndRunningTaskIds();
+
+    watcher.markSpontaneousTurnStart();
+    appendFileSync(
+      file,
+      [
+        {
+          step_index: 4,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${child1} content=c1 done\n</SYSTEM_MESSAGE>`,
+        },
+        {
+          step_index: 5,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          input_tokens: 400,
+          cache_read_tokens: 600,
+          output_tokens: 80,
+          content: 'ACP_SPOKEN_ALREADY',
+          tool_calls: [],
+        },
+        {
+          step_index: 6,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${child2} content=c2 trailing\n</SYSTEM_MESSAGE>`,
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    const synced = watcher.syncAfterAcpSpontaneousTurn();
+    expect(synced.contextUsed).toBe(1000);
+    expect(synced.usage).toMatchObject({ inputTokens: 1000, outputTokens: 80, apiCalls: 1 });
+
+    // 下次轮询从第 6 步（未消费的 child2）开始，不会回放第 5 步 ACP_SPOKEN_ALREADY。
+    watcher.pollOnce(1_000);
+    expect(events).toEqual([`subagent:${child2}`]);
+  });
+
+  it('peekSpontaneousTurnTranscriptState 保持只读且精准区分运行中工具/思考隙/半行与已完成', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-peek-readonly');
+    const child2 = '50000000-0000-4000-8000-000000000009';
+    const events: string[] = [];
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => false,
+      hasBackgroundPending: () => true,
+      isSubagentMessageConsumed: () => false,
+      onTaskCompletion: () => events.push('task'),
+      onSubagentMessage: (msg) => events.push(`subagent:${msg.childId}`),
+      onOpenTurn: () => events.push('open'),
+      onThinking: () => {},
+      onText: () => {},
+      onToolCall: () => {},
+      onTurnComplete: () => {},
+      onInteractionStall: () => {},
+    });
+
+    watcher.markSpontaneousTurnStart();
+    // 1) 回合刚开启、尚无任何新步骤 → active（模型还在首步思考/生成工具参数）
+    expect(watcher.peekSpontaneousTurnTranscriptState().phase).toBe('active');
+
+    // 2) 落盘 PLANNER_RESPONSE(write_file × 2)，GENERIC 均未落盘 → active
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [
+          { name: 'write_file', args: { Path: '/repo/a.ts', Content: 'a' } },
+          { name: 'write_file', args: { Path: '/repo/b.ts', Content: 'b' } },
+        ],
+      }) + '\n',
+      'utf8',
+    );
+    const p1 = watcher.peekSpontaneousTurnTranscriptState();
+    expect(p1.phase).toBe('active');
+
+    // 3) 首步 GENERIC 落盘、第 2 个 write_file 仍缺 → active，且 watermark 推进
+    appendFileSync(
+      file,
+      JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'ok1' }) + '\n',
+      'utf8',
+    );
+    const p2 = watcher.peekSpontaneousTurnTranscriptState();
+    expect(p2.phase).toBe('active');
+    expect(p2.watermark).not.toBe(p1.watermark);
+
+    // 4) 第 2 步 GENERIC 也落盘（当前末步是 GENERIC，模型进入下一轮思考）→ 仍为 active
+    appendFileSync(
+      file,
+      JSON.stringify({ step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'ok2' }) + '\n',
+      'utf8',
+    );
+    expect(watcher.peekSpontaneousTurnTranscriptState().phase).toBe('active');
+
+    // 5) 写入未闭合半行 → 必须视为 active，绝不跳过在写中的步
+    appendFileSync(file, '{"step_index":4,"type":"PLANNER_RESPONSE"', 'utf8');
+    expect(watcher.peekSpontaneousTurnTranscriptState().phase).toBe('active');
+
+    // 6) 闭合该 PLANNER_RESPONSE(tool_calls: []) 并追加未消费尾随子代理通知（step 5）→ 识别为 completed
+    appendFileSync(
+      file,
+      ',"source":"MODEL","status":"DONE","input_tokens":200,"output_tokens":40,"tool_calls":[]}\n' +
+        JSON.stringify({
+          step_index: 5,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${child2} content=late trailing\n</SYSTEM_MESSAGE>`,
+        }) +
+        '\n',
+      'utf8',
+    );
+    expect(watcher.peekSpontaneousTurnTranscriptState().phase).toBe('completed');
+
+    // 只读断言：之前的反复 peek 绝不推进 watchOffset/maxSeenStepIndex，结算仍能取全用量并保留尾随通知。
+    const synced = watcher.syncAfterAcpSpontaneousTurn();
+    expect(synced.usage).toMatchObject({ inputTokens: 200, outputTokens: 40, apiCalls: 1 });
+    watcher.pollOnce(2_000);
+    expect(events).toEqual([`subagent:${child2}`]);
+  });
+
+  it('peekSpontaneousTurnTranscriptState 对非后台 RUNNING 判 active，对已转后台 task-<n> 且后接空工具 PLANNER 判 completed', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-peek-running');
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => false,
+      hasBackgroundPending: () => true,
+      onTaskCompletion: () => {},
+      onSubagentMessage: () => {},
+      onOpenTurn: () => {},
+      onThinking: () => {},
+      onText: () => {},
+      onToolCall: () => {},
+      onTurnComplete: () => {},
+      onInteractionStall: () => {},
+    });
+
+    watcher.markSpontaneousTurnStart();
+    // 有后台 taskId 的 RUNNING + 后续明确 PLANNER(tool_calls: []) → completed（转由后台挂起等通知）
+    appendFileSync(
+      file,
+      [
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }],
+        },
+        {
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: `Tool is running as a background task with task id: ${sessionId}/task-9`,
+        },
+        {
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Waiting for task-9.',
+          tool_calls: [],
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+    expect(watcher.peekSpontaneousTurnTranscriptState().phase).toBe('completed');
+    watcher.syncAfterAcpSpontaneousTurn();
+
+    // 无 backgroundTaskId 的 RUNNING（前台长命令仍在跑），即便随后出现错误顺序也不误判 completed
+    watcher.markSpontaneousTurnStart();
+    appendFileSync(
+      file,
+      [
+        {
+          step_index: 4,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm run build' } }],
+        },
+        {
+          step_index: 5,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: 'Running...',
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+    expect(watcher.peekSpontaneousTurnTranscriptState().phase).toBe('active');
+  });
+
+  it('onOpenTurn 返回 false 拒绝开回合时不置 projectingTurn、不推进游标也不空放帧，解禁后正常补放并完成', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-defer-open');
+    const events: string[] = [];
+    let allowOpen = false;
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => false,
+      hasBackgroundPending: () => true,
+      onTaskCompletion: () => {},
+      onSubagentMessage: () => {},
+      onOpenTurn: () => {
+        if (!allowOpen) return false;
+        events.push('open');
+        return true;
+      },
+      onThinking: (t) => events.push(`think:${t}`),
+      onText: (t) => events.push(`text:${t}`),
+      onToolCall: () => events.push('tool'),
+      onTurnComplete: () => events.push('done'),
+      onInteractionStall: () => {},
+    });
+
+    watcher.markPromptTurnStart();
+    appendFileSync(
+      file,
+      [
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          thinking: 'deferred think',
+          content: 'DEFERRED_OK',
+          tool_calls: [],
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    watcher.pollOnce(100);
+    expect(watcher.isProjectingTurn).toBe(false);
+    expect(watcher.hasConsumedUnseenSteps()).toBe(false);
+    expect(events).toEqual([]);
+
+    allowOpen = true;
+    watcher.pollOnce(200);
+    expect(watcher.isProjectingTurn).toBe(false);
+    expect(events).toEqual(['open', 'think:deferred think', 'text:DEFERRED_OK', 'done']);
+  });
+
+  it('finishProjectedTurn 结清累计用量并复位 projectingTurn/stalledPlanner，确保下一回合重新触发 onOpenTurn', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-finish-projected');
+    const events: string[] = [];
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => false,
+      isBusyOnAcp: () => false,
+      hasBackgroundPending: () => true,
+      onTaskCompletion: () => {},
+      onSubagentMessage: () => {},
+      onOpenTurn: () => {
+        events.push('open');
+        return true;
+      },
+      onThinking: (t) => events.push(`think:${t}`),
+      onText: (t) => events.push(`text:${t}`),
+      onToolCall: () => events.push('tool'),
+      onTurnComplete: () => events.push('done'),
+      onInteractionStall: () => {},
+    });
+
+    watcher.markPromptTurnStart();
+    appendFileSync(
+      file,
+      [
+        {
+          step_index: 1,
+          source: 'SYSTEM',
+          type: 'CHECKPOINT',
+          status: 'DONE',
+          input_tokens: 400,
+          cache_read_tokens: 600,
+          output_tokens: 100,
+          content: '# checkpoint',
+        },
+        {
+          step_index: 2,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          thought: 'step2',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo ok' } }],
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    watcher.pollOnce(100);
+    expect(watcher.isProjectingTurn).toBe(true);
+    expect(watcher.isWaitingOnStall).toBe(true);
+    expect(events).toEqual(['open']);
+
+    const summary = watcher.finishProjectedTurn();
+    expect(summary).toMatchObject({
+      usage: { inputTokens: 1000, cachedInputTokens: 600, outputTokens: 100, apiCalls: 1 },
+    });
+    expect(watcher.isProjectingTurn).toBe(false);
+    expect(watcher.isWaitingOnStall).toBe(false);
+
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'NEXT_TURN_OK',
+        tool_calls: [],
+      }) + '\n',
+      'utf8',
+    );
+    watcher.pollOnce(200);
+    expect(events).toEqual(['open', 'open', 'text:NEXT_TURN_OK', 'done']);
+  });
 });

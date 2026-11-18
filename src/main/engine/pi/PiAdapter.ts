@@ -242,6 +242,8 @@ export class PiAdapter
   private readonly turnWatchdog: TurnWatchdog;
   /** 本回合是否已提示过「正文对不上」（一次/回合，防刷屏）。 */
   private streamRepairNoticed = false;
+  /** 手动 compact RPC 在途期间阻断中间 agent_settled 误收口压缩回合。 */
+  private compactInFlight = false;
   /** 自动重试的「延迟期暂停」定时器：官方 `auto_retry_end` 只在重试**结束**后到达，
    *  只靠它恢复会让真正的重试 attempt 全程无超时保护 —— 故按 `auto_retry_start.delayMs`
    *  定时恢复（见 handleEvent）。 */
@@ -803,8 +805,9 @@ export class PiAdapter
     if (this.turnActive) {
       throw new Error(L('Pi 引擎正忙（回合进行中）', 'Pi engine is busy (a turn is already running)'));
     }
-    this.startTurn(true);
+    this.startTurn(true, { origin: 'compaction', backgroundKind: 'compact' });
     this.compaction.submit({ kind: 'compaction.signal', phase: 'started', isAuto: false, turnId: this.turnId });
+    this.compactInFlight = true;
     try {
       const res = await channel.request({ type: 'compact' }, { timeoutMs: PI_NO_TIMEOUT });
       if (!res.success) throw new Error(res.error ?? 'compact failed');
@@ -860,6 +863,8 @@ export class PiAdapter
       );
       await this.waitTurnDone();
       throw err;
+    } finally {
+      this.compactInFlight = false;
     }
   }
 
@@ -942,11 +947,11 @@ export class PiAdapter
     this.pauseReasons.clear();
     this.clearRetryTimer();
     this.toolCards.clear({ keepSettled: true });
-    // 未完成回合的账必须收尾（红线 2：终态减记）。
-    this.failTurn(new Error('pi adapter disposed'));
+    // 未完成回合的账必须收尾（红线 2：终态减记；不发 error 帧，也不覆写 closed 为 idle）。
+    this.settleCurrentTurn('cancelled', undefined, false);
     if (channel) await channel.dispose();
     this.kernel.ingest(decodePiSessionStatusFrame('closed', 'disposed'));
-    this.kernel.dispose({ settleOpenTurn: true, sweepReason: false, clearToolCards: false });
+    this.kernel.dispose({ settleOpenTurn: false, sweepReason: false, clearToolCards: false });
   }
 
   setContextWindow(size: number): void {
@@ -1116,7 +1121,10 @@ export class PiAdapter
 
   // ---------------------------------------------------------------- 回合状态机
 
-  private startTurn(spontaneous: boolean): void {
+  private startTurn(
+    spontaneous: boolean,
+    opts?: { origin?: 'background' | 'compaction'; backgroundKind?: 'compact' | 'goal-idle' | 'task' },
+  ): void {
     this.turnError = undefined;
     this.streamText = '';
     this.streamThinking = '';
@@ -1133,7 +1141,8 @@ export class PiAdapter
       this.turnSettlement.submit({
         kind: 'turn.settlement',
         op: 'spontaneous-started',
-        origin: 'background',
+        origin: opts?.origin ?? 'background',
+        ...(opts?.backgroundKind ? { backgroundKind: opts.backgroundKind } : {}),
       });
     } else {
       this.turnSettlement.submit({
@@ -1160,7 +1169,11 @@ export class PiAdapter
     this.settleCurrentTurn('error');
   }
 
-  private settleCurrentTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {
+  private settleCurrentTurn(
+    stopReason: string,
+    backgroundKind?: 'compact' | 'goal-idle' | 'task',
+    emitIdle = true,
+  ): void {
     if (!this.turnActive) return;
     this.turnWatchdog.disarm();
     this.clearRetryTimer();
@@ -1184,7 +1197,7 @@ export class PiAdapter
             errorTransient: error.transient,
           }
         : {}),
-      emitIdle: true,
+      emitIdle,
     });
     this.streamText = '';
     this.streamThinking = '';
@@ -1205,7 +1218,7 @@ export class PiAdapter
     this.kernel.ingest(decodePiSessionStatusFrame('closed', 'engine-exited'));
     if (this.turnActive) {
       this.turnError = { message: error.message, code: 'pi-process-exited', transient: true };
-      this.settleCurrentTurn('error');
+      this.settleCurrentTurn('error', undefined, false);
     }
   }
 
@@ -1385,7 +1398,7 @@ export class PiAdapter
         return;
       case 'agent_settled':
         this.clearRetryTimer();
-        if (!this.turnActive) return;
+        if (this.compactInFlight || !this.turnActive) return;
         this.settleCurrentTurn(
           this.turnCancelRequested || e.aborted ? 'cancelled' : this.turnError ? 'error' : this.spontaneous ? 'background' : 'end_turn',
           this.spontaneous && !(this.turnCancelRequested || e.aborted || this.turnError) ? 'task' : undefined,

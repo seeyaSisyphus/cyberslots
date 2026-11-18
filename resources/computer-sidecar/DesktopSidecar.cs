@@ -971,17 +971,11 @@ internal static class DesktopSidecar
         if (GetBool(p, "bg", false)) return HotkeyBg(p, text, keys);
 
         // 友好语法：'+' 分隔 token；多 token 且首 token 是修饰键别名，或单 token 本身就是键名。
-        if (text.IndexOf('{') < 0)
+        KeyStroke friendlyStroke = TryParseFriendlyStroke(text);
+        if (friendlyStroke != null)
         {
-            string[] tokens = text.Split('+');
-            bool friendly = tokens.Length == 1
-                ? LookupFriendlyKey(tokens[0]) != 0
-                : ModifierAliasBits(tokens[0]) != 0;
-            if (friendly)
-            {
-                SendStrokes(new List<KeyStroke> { ParseFriendlyStroke(tokens) });
-                return "hotkey " + keys;
-            }
+            SendStrokes(new List<KeyStroke> { friendlyStroke });
+            return "hotkey " + keys;
         }
 
         // SendKeys 兼容：含 {WIN} → 子集解析器走 SendInput；其余原样 SendKeys（与旧版一致）。
@@ -1027,14 +1021,8 @@ internal static class DesktopSidecar
 
         // 解析为笔画序列（友好语法或 {WIN} 子集），再逐键 WM_KEYDOWN/UP 投递。
         List<KeyStroke> strokes = null;
-        if (text.IndexOf('{') < 0)
-        {
-            string[] tokens = text.Split('+');
-            bool friendly = tokens.Length == 1
-                ? LookupFriendlyKey(tokens[0]) != 0
-                : ModifierAliasBits(tokens[0]) != 0;
-            if (friendly) strokes = new List<KeyStroke> { ParseFriendlyStroke(tokens) };
-        }
+        KeyStroke friendlyStroke = TryParseFriendlyStroke(text);
+        if (friendlyStroke != null) strokes = new List<KeyStroke> { friendlyStroke };
         if (strokes == null && text.IndexOf("{win}", StringComparison.OrdinalIgnoreCase) >= 0)
             strokes = new LegacyKeysParser(text).Parse();
         if (strokes == null || strokes.Count == 0)
@@ -1069,6 +1057,33 @@ internal static class DesktopSidecar
         public bool Win;
         public ushort Vk;
         public int Count;
+    }
+
+    /// <summary>按 '+' 拆分友好组合键；末尾连续 '++'（如 "ctrl++"、"ctrl+shift++"）
+    /// 归一为末尾 'plus'，同时保留 "ctrl+"（空键报非法）与 "ctrl++a"（中间空 = shift）。</summary>
+    private static string[] SplitFriendlyTokens(string text)
+    {
+        string[] tokens = text.Split('+');
+        int len = tokens.Length;
+        if (len >= 3 && tokens[0].Trim().Length > 0
+            && tokens[len - 1].Trim().Length == 0 && tokens[len - 2].Trim().Length == 0)
+        {
+            var normalized = new string[len - 1];
+            Array.Copy(tokens, 0, normalized, 0, len - 2);
+            normalized[len - 2] = "plus";
+            return normalized;
+        }
+        return tokens;
+    }
+
+    private static KeyStroke TryParseFriendlyStroke(string text)
+    {
+        if (text.IndexOf('{') >= 0) return null;
+        string[] tokens = SplitFriendlyTokens(text);
+        bool friendly = tokens.Length == 1
+            ? LookupFriendlyKey(tokens[0]) != 0
+            : ModifierAliasBits(tokens[0]) != 0;
+        return friendly ? ParseFriendlyStroke(tokens) : null;
     }
 
     /// <summary>友好语法严格解析：除末位键名外每个 token 必须是修饰键别名
@@ -1116,12 +1131,12 @@ internal static class DesktopSidecar
     private static ushort LookupFriendlyKey(string name)
     {
         string k = (name ?? string.Empty).Trim().ToLowerInvariant();
+        if (k.Length > 1) k = k.Replace("_", "");
         if (k.Length == 1)
         {
             char c = k[0];
             if (c >= 'a' && c <= 'z') return (ushort)(0x41 + (c - 'a'));
             if (c >= '0' && c <= '9') return (ushort)(0x30 + (c - '0'));
-            return 0;
         }
         if (k.Length >= 2 && k.Length <= 3 && k[0] == 'f')
         {
@@ -1173,6 +1188,37 @@ internal static class DesktopSidecar
             case "multiply": return 0x6A;
             case "divide": return 0x6F;
             case "decimal": return 0x6E;
+            case "-":
+            case "minus":
+            case "hyphen": return 0xBD;
+            case "=":
+            case "equal":
+            case "equals":
+            case "plus": return 0xBB;
+            case ",":
+            case "comma": return 0xBC;
+            case ".":
+            case "period":
+            case "dot": return 0xBE;
+            case "/":
+            case "slash": return 0xBF;
+            case ";":
+            case "semicolon": return 0xBA;
+            case "'":
+            case "quote":
+            case "apostrophe": return 0xDE;
+            case "[":
+            case "bracketleft":
+            case "lbracket": return 0xDB;
+            case "]":
+            case "bracketright":
+            case "rbracket": return 0xDD;
+            case "\\":
+            case "backslash": return 0xDC;
+            case "`":
+            case "grave":
+            case "backquote":
+            case "backtick": return 0xC0;
             default: return 0;
         }
     }

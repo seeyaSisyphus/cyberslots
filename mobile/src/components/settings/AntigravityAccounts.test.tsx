@@ -414,4 +414,58 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
     expect([...singleContainer.querySelectorAll('button')].filter((b) => b.textContent?.includes('添加槽位'))).toHaveLength(0);
     expect(singleContainer.querySelectorAll('button[aria-label="移除槽位"]')).toHaveLength(0);
   });
+
+  it('带旧邮箱的失效槽位发起登录后，未完成前不得显示「已登录，额度查询中…」或「切换」按钮', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    const expiredPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'slot1@example.com' },
+        { slot: 3, isolated: true, configured: true, status: 'auth-required', email: 'slot3@example.com' },
+      ],
+    };
+    const waitingPool: AntigravityAccountPoolSnapshot = {
+      ...expiredPool,
+      accounts: [
+        expiredPool.accounts[0]!,
+        { slot: 3, isolated: true, configured: true, status: 'unknown', email: 'slot3@example.com', login: { status: 'waiting-for-code', authorizationUrl: url } },
+      ],
+    };
+    const finishingPool: AntigravityAccountPoolSnapshot = {
+      ...expiredPool,
+      accounts: [
+        expiredPool.accounts[0]!,
+        { slot: 3, isolated: true, configured: true, status: 'auth-required', email: 'slot3@example.com', login: { status: 'finishing', authorizationUrl: url } },
+      ],
+    };
+    callMock.mockImplementation(async (method) => {
+      if (method === 'antigravity.accountLogin') return waitingPool;
+      if (method === 'antigravity.accountAuthSubmit') return finishingPool;
+      return expiredPool;
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<AntigravityAccounts />);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+
+    await click(container, '登录', 0);
+    expect(container.textContent).toContain('等待完成登录');
+    expect(container.textContent).not.toContain('已登录，额度查询中');
+    expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '切换')).toHaveLength(0);
+    expect(container.querySelectorAll('button[aria-label="账号更多操作"]')).toHaveLength(0);
+
+    const input = container.querySelector<HTMLInputElement>('input[placeholder*="localhost"]')!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'http://localhost:1456/callback?code=FAKE_CODE');
+    await act(async () => input.dispatchEvent(new Event('input', { bubbles: true })));
+    await click(container, '提交登录');
+    expect(container.textContent).toContain('正在完成登录');
+    expect(container.textContent).not.toContain('已登录，额度查询中');
+    expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '切换')).toHaveLength(0);
+  });
 });

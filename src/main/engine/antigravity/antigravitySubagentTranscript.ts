@@ -132,6 +132,7 @@ export function pushAntigravityStepToStream(
     }
     return;
   }
+  if (step.kind === 'checkpoint') return;
 
   const toolCallId = options.openedTools.get(step.stepIndex);
   if (!toolCallId) return;
@@ -437,7 +438,7 @@ export function antigravitySlotTranscriptContext(
   const appDataDir = 'antigravity-cli';
   return {
     acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', appDataDir],
-    env: { ...process.env, HOME: home, USERPROFILE: home, GEMINI_HOME: geminiDir },
+    env: { HOME: home, USERPROFILE: home, GEMINI_HOME: geminiDir },
   };
 }
 
@@ -646,7 +647,7 @@ export async function readAntigravitySubagentTranscriptFile(
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
     const step = parseAntigravityTranscriptStep(trimmed);
-    if (!step || step.kind === 'system') continue;
+    if (!step || step.kind === 'system' || step.kind === 'checkpoint') continue;
 
     if (step.kind === 'planner') {
       if (step.thinking) {

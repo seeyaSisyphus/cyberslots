@@ -23,7 +23,7 @@ interface ChromeColors {
 export const THEME_CHROME: Record<ResolvedMode, ChromeColors> = {
   light: { bg: '#F0ECDF', symbol: '#37352F' },
   white: { bg: '#F8F9FA', symbol: '#1F2328' },
-  dark: { bg: '#0F0E0E', symbol: '#CECDC3' },
+  dark: { bg: '#0F0E0E', symbol: '#ECEAE3' },
 };
 
 export const TITLEBAR_HEIGHT = 40;

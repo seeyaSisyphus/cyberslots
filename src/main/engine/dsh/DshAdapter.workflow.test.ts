@@ -705,4 +705,24 @@ describe('dsh 后台任务 rail 台账镜像（background.task.* 明细）', () 
     h.feed(wire('tool-workflow/run-end', 2, { runId: 'ghost-rail', stopReason: 'completed' }));
     expect(detailSettles(h.events)).toHaveLength(0);
   });
+
+  it('★ T1 打开的 workflow 跨越到 T2 后才收 agent-end / run-end：工具卡保留 T1 turnId', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-wf-t1', 'cross-turn'));
+    h.feed(wire('tool-workflow/run-start', 3, { runId: 'R-cross', name: 'cross-turn' }));
+    h.feed(wire('tool-workflow/agent-start', 4, { runId: 'R-cross', seq: 1, childId: 'child-x', label: 'A', phase: 'P1' }));
+    h.feed(wire('turn/end', 5, { turn: 1, reason: 'completed' }));
+
+    const t1Id = (h.events.find((e) => e.type === 'turn.started') as Extract<EngineEvent, { type: 'turn.started' }>).turnId;
+
+    h.feed(wire('turn/start', 6, { turn: 2 }));
+    h.feed(wire('tool-workflow/agent-end', 7, { runId: 'R-cross', seq: 1, outcome: 'completed' }));
+    h.feed(wire('tool-workflow/run-end', 8, { runId: 'R-cross', stopReason: 'completed' }));
+
+    const wfFrames = upserts(h.events).filter((e) => e.toolCallId === 'call-wf-t1');
+    expect(wfFrames.length).toBeGreaterThanOrEqual(4);
+    expect(wfFrames.every((e) => e.turnId === t1Id)).toBe(true);
+    expect(wfFrames.at(-1)?.status).toBe('completed');
+  });
 });

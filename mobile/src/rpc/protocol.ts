@@ -31,7 +31,20 @@ import type {
   RemoteVisibilityRow,
   HiddenModelsDelta,
 } from '@shared/remote';
-import type { PermissionMode, SessionCapabilities, ToolCallStatus, PlanEntry, SubagentRole, SkillTargetId, DeviceMonitorSettings, UsageBucket, ModelUsageRow, ShadowRefusal as RemoteShadowRefusal, RaceArtifactSelection } from '@shared/types';
+import type {
+  DeviceMonitorSettings,
+  ModelUsageRow,
+  PermissionMode,
+  PlanEntry,
+  RaceArtifactSelection,
+  SessionCapabilities,
+  ShadowRefusal as RemoteShadowRefusal,
+  SubagentRole,
+  SkillTargetId,
+  ToolCallStatus,
+  UsageBucket,
+  WebDebugCard,
+} from '@shared/types';
 import type { STTProviderType, PublicSTTSettings } from '@shared/stt';
 import type { CronRailSkipReason } from '@shared/ipc';
 import type { ReviewFindings } from '@shared/types';
@@ -107,6 +120,8 @@ export type {
   RemoteSkillProposalsView,
   RemoteMessageBody,
   RemoteSelectionRef,
+  RemoteSelectionSnapshotResult,
+  RemoteRemoveQueuedResult,
   RemoteUndoResult,
   RemoteTowerSnapshot,
   RemoteBackgroundTask,
@@ -169,6 +184,10 @@ export type {
   OmpQuota,
   ModelUsageRow,
   ShadowRefusal as RemoteShadowRefusal,
+  WebDebugCard,
+  CodeSelection,
+  TerminalSelection,
+  AnnotationSelection,
   ChatSelection,
   RaceArtifactSelection,
 } from '@shared/types';
@@ -542,7 +561,7 @@ export interface RemoteAnnotationSelection {
 export type RemoteChatSelection = RemoteCodeSelection | RemoteTerminalSelection | RemoteAnnotationSelection | RaceArtifactSelection;
 
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; raceResult?: RemoteRaceResult }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; webDebugCard?: WebDebugCard; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
