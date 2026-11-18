@@ -10,10 +10,9 @@
 import { Flag, Paperclip, X } from 'lucide-react';
 
 import { BrandSpinner } from '../brand';
-import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from '../attachments';
+import { ImageThumb, Lightbox, draftLightboxSlots } from '../attachments';
 import { FileTypeIcon } from '../MessageItem';
 import { RaceHorse } from '../RaceHorse';
-import { TREE_NODE_MIME } from '../workspace/FileTree';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import type { EngineId } from '@shared/types';
@@ -29,7 +28,7 @@ import {
 import { useRaceSeedController } from '@shared-ui/hooks/useRaceSeedController';
 import { buildRaceContextRecipe } from '@shared/raceContext';
 import { adoptStrategyLabel, useT } from '../../i18n';
-import { useChatStore, type DraftAttachment } from '../../store/chatStore';
+import { useChatStore } from '../../store/chatStore';
 import { showToast } from '../../store/toastStore';
 import { needsPiCatalog } from '../../store/piCatalogLoader';
 import { useRaceStore } from '../../store/raceStore';
@@ -37,6 +36,7 @@ import { useEngineOrder } from '../EngineIcon';
 import ContextSeedEditor from './ContextSeedEditor';
 import { RaceRoleColumns, RaceRoleRows, type RaceRoleRowValue } from './RaceRoleRows';
 import { maxEffort } from '@shared/engineModelCatalog';
+import { useAttachmentDraftPipeline } from '../../hooks/useAttachmentDraftPipeline';
 import { useEngineCatalogs } from '../../hooks/useEngineCatalogs';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
@@ -112,7 +112,17 @@ export default function RaceSetup(): JSX.Element | null {
   const [starting, setStarting] = useState(false);
   // 任务附件（图片缩略图 + 文件胶囊）：粘贴/拖放/系统选文件三条链路，
   // 与 Composer 同款；发令时随双选手规划回合发给引擎。
-  const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
+  const {
+    attachments,
+    addFiles,
+    onDrop,
+    onPaste,
+    removeAttachment,
+    clear: clearAttachments,
+  } = useAttachmentDraftPipeline({
+    revokeOnUnmount: true,
+    pastedImageLabel: t('pastedImage'),
+  });
   const [lightbox, setLightbox] = useState<number | null>(null);
   // 图片附件（画廊顺序与缩略图一致）。
   const imageAtts = attachments.filter((a) => a.isImage);
@@ -135,7 +145,7 @@ export default function RaceSetup(): JSX.Element | null {
     setDesignateStrategy(raceDefaults?.defaultDesignateStrategy);
     setDesignateComment('');
     // 每场赛马任务不同 —— 重开面板时清空上一场的附件草稿。
-    setAttachments([]);
+    clearAttachments();
     const rs = raceDefaults?.roles ?? {};
     setRoles(() => {
       const next = { ...DEFAULT_ROLES };
@@ -219,66 +229,6 @@ export default function RaceSetup(): JSX.Element | null {
     setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...p } }));
   };
 
-  const addAttachments = (items: DraftAttachment[]): void =>
-    setAttachments((prev) => {
-      const fresh = items.filter((a) => !prev.some((p) => p.path === a.path));
-      return fresh.length ? [...prev, ...fresh] : prev;
-    });
-
-  const addFiles = (fileList: File[]): void => {
-    const next: DraftAttachment[] = [];
-    for (const file of fileList) {
-      const path = window.cyberslots.getPathForFile(file);
-      if (!path) continue;
-      // 图片给缩略图预览；其余文件以胶囊列出，发令时同样作附件发出。
-      next.push(IMAGE_RE.test(path)
-        ? { path, name: file.name, isImage: true, preview: URL.createObjectURL(file) }
-        : { path, name: file.name, isImage: false });
-    }
-    if (next.length) addAttachments(next);
-  };
-
-  const onDrop = (e: React.DragEvent): void => {
-    e.preventDefault();
-    // 右侧文件树内部拖拽 → 没有 File 对象，读自定义 MIME（只收文件，目录忽略）。
-    const rawNode = e.dataTransfer.getData(TREE_NODE_MIME);
-    if (rawNode) {
-      try {
-        const node = JSON.parse(rawNode) as { name: string; path: string; dir: boolean };
-        if (!node.dir) addAttachments([{ path: node.path, name: node.name, isImage: IMAGE_RE.test(node.path) }]);
-      } catch {
-        // 损坏的拖拽数据 → 忽略。
-      }
-      return;
-    }
-    addFiles(Array.from(e.dataTransfer.files));
-  };
-
-  // 粘贴图片（Ctrl+V）：剪贴板里是原始图像数据（无文件路径），写临时
-  // 文件拿到路径再当附件加入；预览直接用 File 生成 object URL。
-  const onPaste = (e: React.ClipboardEvent): void => {
-    const imageItems = Array.from(e.clipboardData.items).filter((it) => it.type.startsWith('image/'));
-    if (!imageItems.length) return;
-    e.preventDefault();
-    for (const item of imageItems) {
-      const file = item.getAsFile();
-      if (!file) continue;
-      const preview = URL.createObjectURL(file);
-      void file.arrayBuffer().then(async (buf) => {
-        const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-        const path = await window.cyberslots.attachmentSaveTemp(new Uint8Array(buf), ext);
-        addAttachments([{ path, name: `${t('pastedImage')}.${ext}`, isImage: true, preview }]);
-      });
-    }
-  };
-
-  const removeAttachment = (path: string): void =>
-    setAttachments((prev) => {
-      const hit = prev.find((a) => a.path === path);
-      if (hit?.preview) URL.revokeObjectURL(hit.preview);
-      return prev.filter((a) => a.path !== path);
-    });
-
   const fire = async (): Promise<void> => {
     const text = prompt.trim();
     if (!text || starting) return;
@@ -311,10 +261,7 @@ export default function RaceSetup(): JSX.Element | null {
       const paths = attachments.map((a) => a.path);
       await startRace(text, cwd, cfg, activeMeta?.id, seed || undefined, preJudgeMode, preJudgeMode === 'designate' ? designateStrategy : undefined, preJudgeMode === 'designate' ? designateComment || undefined : undefined, paths.length ? paths : undefined, contextRecipe);
       setPrompt('');
-      setAttachments((prev) => {
-        for (const a of prev) if (a.preview) URL.revokeObjectURL(a.preview);
-        return [];
-      });
+      clearAttachments();
     } catch (err) {
       // 主进程拒绝（选择失效/快照不可用等）必须可见，不能只剩一次按钮闪烁。
       showToast(err instanceof Error ? err.message : String(err));

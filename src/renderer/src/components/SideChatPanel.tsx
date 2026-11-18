@@ -10,13 +10,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUp, GitFork, Image as ImageIcon, Square } from 'lucide-react';
 
-import { useChatStore, type DraftAttachment } from '../store/chatStore';
+import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import MessageList from './MessageList';
 import PermissionSheet from './PermissionSheet';
-import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
+import { ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
+import { useAttachmentDraftPipeline } from '../hooks/useAttachmentDraftPipeline';
 import { useComposerDraft } from '../hooks/useComposerDraft';
 import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import { useStickToBottom } from '../hooks/useStickToBottom';
@@ -95,47 +96,19 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
     void useChatStore.getState().sendPromptTo(sessionId, value, paths);
   };
 
-  /** 粘贴图片（Ctrl+V）：剪贴板里是原始图像数据（无文件路径），写临时
-   *  文件拿到路径再当附件加入；预览直接用 File 生成 object URL（同主 Composer）。 */
-  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>): void => {
-    const imageItems = Array.from(e.clipboardData.items).filter((it) => it.type.startsWith('image/'));
-    if (imageItems.length === 0) return; // 纯文本走默认粘贴
-    e.preventDefault();
-    for (const item of imageItems) {
-      const file = item.getAsFile();
-      if (!file) continue;
-      const preview = URL.createObjectURL(file);
-      void file.arrayBuffer().then(async (buf) => {
-        const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-        const path = await window.cyberslots.attachmentSaveTemp(new Uint8Array(buf), ext);
-        setAttachments((prev) =>
-          prev.some((a) => a.path === path)
-            ? prev
-            : [...prev, { path, name: `${t('pastedImage')}.${ext}`, isImage: true, preview }],
-        );
-      });
-    }
-  };
-
   const fileInputRef = useRef<HTMLInputElement>(null);
-  /** 系统文件选择器选图（仅图片）：引用原文件绝对路径，不复制。 */
-  const addImageFiles = (fileList: File[]): void => {
-    const imgs: DraftAttachment[] = [];
-    for (const file of fileList) {
-      const path = window.cyberslots.getPathForFile(file);
-      if (!path || !IMAGE_RE.test(path)) continue;
-      if (attachments.some((a) => a.path === path)) continue;
-      imgs.push({ path, name: file.name, isImage: true, preview: URL.createObjectURL(file) });
-    }
-    if (imgs.length) setAttachments((prev) => [...prev, ...imgs]);
-  };
-
-  const removeAttachment = (path: string): void =>
-    setAttachments((prev) => {
-      const hit = prev.find((a) => a.path === path);
-      if (hit?.preview) URL.revokeObjectURL(hit.preview);
-      return prev.filter((a) => a.path !== path);
-    });
+  const {
+    addFiles: addImageFiles,
+    onPaste,
+    removeAttachment,
+  } = useAttachmentDraftPipeline({
+    attachments,
+    setAttachments,
+    imagesOnly: true,
+    revokeOnUnmount: false,
+    scopeKey: sessionId,
+    pastedImageLabel: t('pastedImage'),
+  });
 
   const onKeyDown = useSendKeyHandler<HTMLTextAreaElement>({
     mode: sendKey,

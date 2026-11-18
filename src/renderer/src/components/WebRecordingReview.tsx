@@ -10,13 +10,14 @@
  * 交付闸（工程环境脱敏确认）与裁图脱离登记仍在 chatStore.deliverWebRecording 内完成。
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { ChevronDown, ChevronUp, Circle, Send, Trash2, X } from 'lucide-react';
 
 import type { WebRecordingStep } from '@shared/webBrowser';
 import type { MsgKey } from '../i18n';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
+import { usePasteImages } from '../hooks/usePasteImages';
 import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
@@ -35,12 +36,6 @@ const REC_ACTION_KEY: Record<WebRecordingStep['action'], MsgKey> = {
   navigate: 'webRecNavigate',
 };
 
-interface PasteShot {
-  id: string;
-  path: string;
-  preview?: string;
-}
-
 export default function WebRecordingReview({ sessionId, steps, archived = false, onClose }: {
   sessionId: string;
   steps: WebRecordingStep[];
@@ -53,68 +48,18 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
   const deliver = useChatStore((s) => s.deliverWebRecording);
   const discard = useChatStore((s) => s.discardWebRecording);
   const [note, setNote] = useState('');
-  const [shots, setShots] = useState<PasteShot[]>([]);
+  const paste = usePasteImages();
   // 网络明细默认**不附**：它把整轮请求/响应体（脱敏后）落到本机临时文件，属于显式选择
   const [includeNet, setIncludeNet] = useState(false);
   const [busy, setBusy] = useState<'send' | 'tochat' | null>(null);
-  // objectURL 预览随弹层卸载统一回收（裁图临时文件的生命周期由交付/丢弃流程管理）。
-  const shotsRef = useRef<PasteShot[]>([]);
-  shotsRef.current = shots;
-  // 落盘中的预览 URL 也要登记：弹层在 attachmentSaveTemp 期间卸载（稍后处理/丢弃/Esc）
-  // 时，只扫 shotsRef 会漏掉这条 in-flight URL（渲染进程常驻泄漏）。
-  const inFlightPreviews = useRef<Set<string>>(new Set());
-  const aliveRef = useRef(true);
-  useEffect(() => {
-    // StrictMode 开发态会 setup→cleanup→setup 复跑：必须复位，否则复活后恒 false
-    //（粘贴图片会被静默丢弃）。
-    aliveRef.current = true;
-    return () => {
-      aliveRef.current = false;
-      for (const s of shotsRef.current) if (s.preview) URL.revokeObjectURL(s.preview);
-      for (const p of inFlightPreviews.current) URL.revokeObjectURL(p);
-      inFlightPreviews.current.clear();
-    };
-  }, []);
 
   useEscClose(true, () => { if (!busy) onClose(); });
-
-  /** 剪贴板图片 → 临时文件路径（与输入框粘贴管线同源：attachmentSaveTemp）。 */
-  const addPasted = (items: DataTransferItemList): void => {
-    for (const item of Array.from(items)) {
-      if (!item.type.startsWith('image/')) continue;
-      const file = item.getAsFile();
-      if (!file) continue;
-      const preview = URL.createObjectURL(file);
-      inFlightPreviews.current.add(preview);
-      void file.arrayBuffer().then(async (buf) => {
-        const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-        const path = await window.cyberslots.attachmentSaveTemp(new Uint8Array(buf), ext);
-        inFlightPreviews.current.delete(preview);
-        if (!aliveRef.current) {
-          URL.revokeObjectURL(preview);
-          return;
-        }
-        setShots((prev) => (prev.some((x) => x.path === path) ? prev : [...prev, { id: crypto.randomUUID(), path, preview }]));
-      }).catch(() => {
-        inFlightPreviews.current.delete(preview);
-        URL.revokeObjectURL(preview);
-      });
-    }
-  };
-
-  const removeShot = (id: string): void => {
-    setShots((prev) => {
-      const hit = prev.find((x) => x.id === id);
-      if (hit?.preview) URL.revokeObjectURL(hit.preview);
-      return prev.filter((x) => x.id !== id);
-    });
-  };
 
   const submit = async (mode: 'send' | 'tochat'): Promise<void> => {
     if (busy || archived || steps.length === 0) return;
     setBusy(mode);
     try {
-      await deliver(sessionId, mode, { note, attachments: shots.map((s) => s.path), includeNetwork: includeNet });
+      await deliver(sessionId, mode, { note, attachments: paste.paths, includeNetwork: includeNet });
     } finally {
       setBusy(null);
     }
@@ -200,14 +145,14 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
       {/* mini composer：与主输入框同规格（圆角/字号/内距/按钮尺寸），pb-5 与底缘对齐，无顶部分隔线 */}
       <div className="shrink-0 px-3 pb-5 pt-2">
         <div className="relative rounded-modal border border-line/70 bg-bg-input shadow-sm transition-colors focus-within:border-accent/60">
-          {shots.length > 0 && (
+          {paste.images.length > 0 && (
             <div className="flex flex-wrap gap-2 px-3 pb-1 pt-3">
-              {shots.map((s) => (
+              {paste.images.map((s) => (
                 <div key={s.id} className="group/shot relative">
                   <img src={s.preview} alt="" className="h-12 w-12 rounded-md border border-line object-cover" />
                   <button
                     className="absolute -right-1 -top-1 hidden rounded-full bg-err p-0.5 text-white group-hover/shot:block"
-                    onClick={() => removeShot(s.id)}
+                    onClick={() => paste.remove(s.id)}
                   >
                     <X size={10} />
                   </button>
@@ -232,12 +177,7 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
             placeholder={t('webRecordNotePlaceholder')}
             className="no-scrollbar block max-h-32 min-h-[3.25rem] w-full resize-none overflow-y-auto bg-transparent px-3.5 pb-1 pt-2.5 text-body outline-none placeholder:text-ink-faint"
             onChange={(e) => setNote(e.target.value)}
-            onPaste={(e) => {
-              const hasImage = Array.from(e.clipboardData.items).some((it) => it.type.startsWith('image/'));
-              if (!hasImage) return;
-              e.preventDefault();
-              addPasted(e.clipboardData.items);
-            }}
+            onPaste={paste.paste}
             onKeyDown={onKeyDown}
           />
           <div className="flex items-center gap-1.5 px-2 pb-2">

@@ -12,7 +12,7 @@ import { CalendarClock, CalendarOff, Check, File, FolderOpen, ListChecks, Messag
 
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
 import { effortLabel, timeAgo } from '@shared/format';
-import { useChatStore, type DraftAttachment } from '../store/chatStore';
+import { useChatStore } from '../store/chatStore';
 import { needsPiCatalog } from '../store/piCatalogLoader';
 import { rlog } from '../log/logger';
 import { useT } from '../i18n';
@@ -20,7 +20,7 @@ import { BrandHero, BrandSpinner } from './brand';
 import { useLayerTransition } from '../layers/useLayerTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
-import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
+import { ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
 import { Tip } from './Tip';
 import { SlideTabs } from './SlideTabs';
 import { CronBuilder } from './cron/CronBuilder';
@@ -32,6 +32,7 @@ import { CronBoundTargetsTree } from './cron/CronSessionTreeRows';
 import { RunDetailModal } from './cron/RunDetailModal';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
 import { modelDisplayLabel } from '@shared/engineModelCatalog';
+import { useAttachmentDraftPipeline } from '../hooks/useAttachmentDraftPipeline';
 import { useEngineCatalogs } from '../hooks/useEngineCatalogs';
 import { withCurrent } from '@shared/modelCatalog';
 import { dshPresetLabel } from '@shared/dshPresets';
@@ -616,92 +617,22 @@ function TaskForm({
   const saveBlockTip = onceInvalid ? t('cronOncePast') : targetsInvalid ? t('cronNeedTargets') : switchInvalid ? t('cronNeedSwitchEngine') : undefined;
 
   // 附件（含图片预览）：从 task.attachments 恢复 + 新选文件。
-  const [atts, setAtts] = useState<DraftAttachment[]>(() =>
-    (task.attachments ?? []).map((p) => ({
-      path: p,
-      name: p.split(/[\\/]/).pop() ?? p,
-      isImage: IMAGE_RE.test(p),
-    })),
-  );
+  const {
+    attachments: atts,
+    addFiles,
+    onPaste: onPasteImages,
+    removeAttachment: removeAtt,
+  } = useAttachmentDraftPipeline({
+    initialPaths: task.attachments,
+    hydrateInitialPreviews: true,
+    revokeOnUnmount: true,
+    pastedImageLabel: t('pastedImage'),
+    onCommitPaths: (paths) => onChange({ ...task, attachments: paths }),
+  });
   const [lightbox, setLightbox] = useState<number | null>(null);
   // 图片附件（画廊顺序与缩略图一致）。
   const imageAtts = atts.filter((a) => a.isImage);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // atts 的可变镜像：异步粘贴落定后据此追加，避免闭包拿到过期列表。
-  const attsRef = useRef(atts);
-  attsRef.current = atts;
-  // 为已恢复的图片异步加载预览（磁盘路径 → data URL，同 Composer restorePaths）。
-  useEffect(() => {
-    for (const a of atts) {
-      if (!a.isImage || a.preview) continue;
-      // 读盘失败登记 previewFailed（灯箱显「不可用」而非永久占位）。
-      window.cyberslots
-        .attachmentDataUrl(a.path)
-        .then((dataUrl) => {
-          setAtts((prev) =>
-            prev.map((x) => {
-              if (x.path !== a.path || x.preview) return x;
-              return dataUrl ? { ...x, preview: dataUrl, previewFailed: false } : { ...x, previewFailed: true };
-            }),
-          );
-        })
-        .catch(() => {
-          setAtts((prev) => prev.map((x) => (x.path === a.path && !x.preview ? { ...x, previewFailed: true } : x)));
-        });
-    }
-    // 仅挂载时跑一次（form 每次打开重建）。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const commitAtts = (next: DraftAttachment[]): void => {
-    setAtts(next);
-    onChange({ ...task, attachments: next.map((a) => a.path) });
-  };
-  const addFiles = (fileList: File[]): void => {
-    const next = [...atts];
-    for (const file of fileList) {
-      const path = window.cyberslots.getPathForFile(file);
-      if (!path) continue;
-      if (next.some((a) => a.path === path)) continue;
-      const isImage = IMAGE_RE.test(path);
-      next.push({ path, name: file.name, isImage, preview: isImage ? URL.createObjectURL(file) : undefined });
-    }
-    commitAtts(next);
-  };
-  // 粘贴图片（Ctrl+V，同 Composer handleImagePaste）：剪贴板原始图像无文件
-  // 路径，写临时文件拿路径再入附件；命中图片时阻止默认粘贴进正文。
-  const addPastedImage = (file: File): void => {
-    const preview = URL.createObjectURL(file);
-    void file.arrayBuffer().then(async (buf) => {
-      const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-      const path = await window.cyberslots.attachmentSaveTemp(new Uint8Array(buf), ext);
-      if (!path) {
-        URL.revokeObjectURL(preview);
-        return;
-      }
-      const cur = attsRef.current;
-      if (cur.some((a) => a.path === path)) {
-        URL.revokeObjectURL(preview);
-        return;
-      }
-      commitAtts([...cur, { path, name: `${t('pastedImage')}.${ext}`, isImage: true, preview }]);
-    });
-  };
-  const onPasteImages = (e: React.ClipboardEvent): void => {
-    const items = Array.from(e.clipboardData?.items ?? []);
-    const imageItems = items.filter((it) => it.type.startsWith('image/'));
-    if (!imageItems.length) return;
-    e.preventDefault();
-    for (const item of imageItems) {
-      const file = item.getAsFile();
-      if (file) addPastedImage(file);
-    }
-  };
-  const removeAtt = (path: string): void => {
-    const hit = atts.find((a) => a.path === path);
-    if (hit?.preview) URL.revokeObjectURL(hit.preview);
-    commitAtts(atts.filter((a) => a.path !== path));
-  };
 
   // 目标引擎：无头模式为 task.engine，绑定模式切换引擎时为 task.switchEngine。
   const piModels = useChatStore((s) => s.piModels);
