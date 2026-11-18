@@ -135,6 +135,7 @@ export class RaceManager implements RaceSessionHost {
   private readonly nowMs: () => number;
   private readonly nextId: () => string;
   private readonly deliveryChains = new Map<string, Promise<void>>();
+  private readonly lastRevisionSent = new Map<string, number>();
 
   constructor(
     private readonly sessions: SessionPort,
@@ -287,76 +288,76 @@ export class RaceManager implements RaceSessionHost {
   adopt(raceId: string, strategy: RaceAdoptStrategy, comment?: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'adopt' })) return;
     log.info('race', 'adopt strategy', { raceId, strategy, hasComment: !!comment });
-    this.orchestrator.adoptStrategy(raceId, strategy, comment);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.adoptStrategy(raceId, strategy, comment));
   }
 
   revise(raceId: string, annotation: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'revise' })) return;
-    this.orchestrator.reviseJudge(raceId, annotation);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.reviseJudge(raceId, annotation));
   }
 
   finalize(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'finalize' })) return;
     log.info('race', 'finalize plan → building', { raceId });
-    this.orchestrator.finalize(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.finalize(raceId));
   }
 
   /** 重启后继续被打断的赛马（重跑当前阶段）。 */
   resume(raceId: string): void {
     log.info('race', 'resume requested', { raceId });
-    this.orchestrator.resume(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.resume(raceId));
   }
 
   /** 审计未通过时由用户人工放行：接受当前实现并交付。 */
   overrideAudit(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'overrideAudit' })) return;
     log.info('race', 'override audit requested', { raceId });
-    this.orchestrator.overrideAudit(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.overrideAudit(raceId));
   }
 
   /** 重试前调整角色配置（选手 A/B/C、裁判、执行者、审计）。 */
   updateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'updateRole', role })) return;
-    this.orchestrator.updateRole(raceId, role, cfg);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.updateRole(raceId, role, cfg));
   }
 
   /** 单选手重试：只补跑该选手当前阶段回合。 */
   retryRacer(raceId: string, role: RaceRole): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'retryRacer', role })) return;
-    this.orchestrator.retryRacer(raceId, role);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.retryRacer(raceId, role));
   }
 
   /** 单角色停止：只中止该角色当前回合（不终止整场赛马）。返回是否真有在飞回合被停。 */
   stopRole(raceId: string, role: RaceRole): boolean {
     if (!this.rejectIfNotAllowed(raceId, { type: 'stopRole', role })) return false;
-    return this.orchestrator.stopRole(raceId, role);
+    return this.runSynchronizedCommand(raceId, () => this.orchestrator.stopRole(raceId, role));
   }
 
   /** ④a 反悔：撤回采纳决策，回到选策略关口（约束在编排器）。 */
   revokeAdopt(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'revokeAdopt' })) return;
     log.info('race', 'adopt revoked', { raceId });
-    this.orchestrator.revokeAdopt(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.revokeAdopt(raceId));
   }
 
   /** 让裁判按既定策略重新出方案（换裁判引擎后手动重跑）。 */
   rerunJudge(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'rerunJudge' })) return;
-    this.orchestrator.rerunJudge(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.rerunJudge(raceId));
   }
 
   /** 采纳 AI 初审的推荐策略（等同于用推荐策略调 adopt）。 */
   acceptPreJudge(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'acceptPreJudge' })) return;
     log.info('race', 'accept pre-judge requested', { raceId });
-    this.orchestrator.acceptPreJudge(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.acceptPreJudge(raceId));
   }
 
   /** 忽略 AI 初审推荐，回到纯人工 4 选 1。 */
   dismissPreJudge(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'dismissPreJudge' })) return;
     log.info('race', 'dismiss pre-judge requested', { raceId });
-    this.orchestrator.dismissPreJudge(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.dismissPreJudge(raceId));
   }
 
   /** Inject into the current builder/auditor turn; resolve only after actual steer acceptance. */
@@ -368,7 +369,7 @@ export class RaceManager implements RaceSessionHost {
   eliminateRacer(raceId: string, role: RaceRole): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'eliminateRacer', role })) return;
     log.info('race', 'racer eliminated', { raceId, role });
-    this.orchestrator.eliminateRacer(raceId, role);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.eliminateRacer(raceId, role));
   }
 
   /** 取消会话当前回合（剔除选手/单角色停止时就地叫停；区别于整场 cancel）。
@@ -385,12 +386,24 @@ export class RaceManager implements RaceSessionHost {
   /** 裁判选策略前回退：清空产物重跑双规划。 */
   restartPlanning(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'restartPlanning' })) return;
-    this.orchestrator.restartPlanning(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.restartPlanning(raceId));
   }
 
   cancel(raceId: string): void {
     log.info('race', 'race cancelled', { raceId });
-    this.orchestrator.cancel(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.cancel(raceId));
+  }
+
+  private runSynchronizedCommand<T>(raceId: string, fn: () => T): T {
+    const result = fn();
+    const after = this.orchestrator.get(raceId);
+    if (after) {
+      const rev = after.revision ?? 0;
+      if (this.lastRevisionSent.get(raceId) !== rev) {
+        this.emit(raceId, { type: 'race.sync' });
+      }
+    }
+    return result;
   }
 
   // ------------------------------------------------ RaceSessionHost impl
@@ -707,6 +720,7 @@ export class RaceManager implements RaceSessionHost {
     const hasTarget = Boolean(this.target && !this.target.isDestroyed());
     const hasSubscribers = hasTarget || this.remoteEmitter !== undefined;
     const g = this.orchestrator.get(raceId);
+    if (g) this.lastRevisionSent.set(raceId, g.revision ?? 0);
     const viewModel = hasSubscribers && g ? this.projector.projectNext(g, { includeBodies: true }) : undefined;
     const head = viewModel?.head ?? this.projector.nextHead(raceId, g?.revision ?? 0);
     const envelope: RaceEventEnvelope = {

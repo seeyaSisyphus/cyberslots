@@ -46,6 +46,8 @@ import {
   RemoteRacePreJudgeMode,
   RemoteRaceRole,
   RemoteRaceRoleConfig,
+  RemoteRaceUpdatedEvent,
+  RaceViewModel,
   RemoteToolActivity,
   RemoteUserAttachment,
   SafeSessionMeta,
@@ -65,6 +67,12 @@ import {
   renameSessionAction,
   upsertSession,
 } from './sessionListReconcile';
+import {
+  applyRacePullList,
+  applyRacePullSingle,
+  reduceRaceUpdatedPush,
+} from './raceSnapshotReducer';
+import type { RaceSnapshotCursor } from '@shared/raceSnapshotSync';
 import {
   RpcClient,
   RpcError,
@@ -287,6 +295,10 @@ interface RemoteStore extends PersistedState {
   runtimeBySession: Record<string, SessionRuntimeView>;
   /** 赛马组投影（race.list）：手机端 RaceStatusPill 数据源；普通会话列表不含角色会话。 */
   races: RemoteRaceGroup[];
+  /** 主进程权威只读 `RaceViewModel` 索引（按 `(producerEpoch, seq)` 单调更新；老桌面缺省时同源兜底）。 */
+  raceViewModels: Record<string, RaceViewModel<string>>;
+  /** 赛马版本游标（raceId → `{ producerEpoch, seq, revision }`）。 */
+  raceCursors: Record<string, RaceSnapshotCursor>;
   /** race.list 至少成功拉取过一次：RacePage 据此区分「同步中」与「真不存在」。 */
   racesLoaded: boolean;
   /** 赛马角色消息缓存（key = raceId:role；按需拉取）。 */
@@ -799,6 +811,8 @@ export const useRemoteStore = create<RemoteStore>()(
       engines: [],
       runtimeBySession: {},
       races: [],
+      raceViewModels: {},
+      raceCursors: {},
       racesLoaded: false,
       raceDefaults: null,
       antigravityWarmupStatus: null,
@@ -907,7 +921,7 @@ export const useRemoteStore = create<RemoteStore>()(
         client.disconnect();
         resetMobileRuntimeCursors();
         bumpRaceWindowEpoch();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceMessageWindows: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, draftSelections: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], raceViewModels: {}, raceCursors: {}, racesLoaded: false, raceDefaults: null, raceMessages: {}, raceMessageWindows: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, draftSelections: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
       },
 
       refreshAll: async (reason?: string) => {
@@ -1102,17 +1116,18 @@ export const useRemoteStore = create<RemoteStore>()(
             15_000,
           );
           const list = Array.isArray(result) ? (result as RemoteRaceGroup[]) : [];
-          if (!sessionId) {
-            set({ races: list, racesLoaded: true });
-          } else {
-            const newIds = new Set(list.map((r) => r.id));
-            const prev = get().races ?? [];
-            const remaining = prev.filter((r) => {
-              const belongs = r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId);
-              return !belongs && !newIds.has(r.id);
-            });
-            set({ races: [...list, ...remaining].sort((a, b) => b.updatedAt - a.updatedAt), racesLoaded: true });
-          }
+          set((s) => ({
+            ...applyRacePullList(
+              {
+                races: s.races ?? [],
+                raceViewModels: s.raceViewModels ?? {},
+                raceCursors: s.raceCursors ?? {},
+              },
+              list,
+              sessionId,
+            ),
+            racesLoaded: true,
+          }));
         } catch (err) {
           // 锁屏/断连（-32000）保留上一次列表：RacePage 回前台仍能渲染；
           // 带 sessionId 的局部刷新失败时也必须保留其它会话的赛马。
@@ -1157,14 +1172,26 @@ export const useRemoteStore = create<RemoteStore>()(
           timeout,
         );
         // 就地插入返回投影，RaceStatusPill 立即出现，无需等下一轮 5s 轮询。
-        set({ races: [result.race, ...(get().races ?? []).filter((r) => r.id !== result.race.id)], racesLoaded: true });
+        set((s) => ({
+          ...applyRacePullSingle(
+            { races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} },
+            result.race,
+          ),
+          racesLoaded: true,
+        }));
         return result;
       },
 
       loadRace: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.get', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)], racesLoaded: true });
+          set((s) => ({
+            ...applyRacePullSingle(
+              { races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} },
+              race,
+            ),
+            racesLoaded: true,
+          }));
         } catch {
           // 页面仍可用本地 races 缓存；无缓存时页面自行展示空态。
         }
@@ -1181,7 +1208,7 @@ export const useRemoteStore = create<RemoteStore>()(
       stopRaceRole: async (raceId, role) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.stopRole', { raceId, role }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           // 无在飞回合 / 旧桌面无此方法：如实返回失败，卡片据此报错而不是装成功。
@@ -1198,7 +1225,7 @@ export const useRemoteStore = create<RemoteStore>()(
       adoptRace: async (raceId, strategy, comment) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.adopt', { raceId, strategy, comment }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1208,7 +1235,7 @@ export const useRemoteStore = create<RemoteStore>()(
       reviseRace: async (raceId, annotation) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.revise', { raceId, annotation }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1218,7 +1245,7 @@ export const useRemoteStore = create<RemoteStore>()(
       finalizeRace: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.finalize', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1282,7 +1309,7 @@ export const useRemoteStore = create<RemoteStore>()(
       overrideRaceAudit: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.overrideAudit', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1292,7 +1319,7 @@ export const useRemoteStore = create<RemoteStore>()(
       eliminateRacer: async (raceId, role) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.eliminateRacer', { raceId, role }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1302,7 +1329,7 @@ export const useRemoteStore = create<RemoteStore>()(
       retryRacer: async (raceId, role) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.retryRacer', { raceId, role }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1312,7 +1339,7 @@ export const useRemoteStore = create<RemoteStore>()(
       acceptPreJudge: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.acceptPreJudge', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1322,7 +1349,7 @@ export const useRemoteStore = create<RemoteStore>()(
       dismissPreJudge: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.dismissPreJudge', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1332,7 +1359,7 @@ export const useRemoteStore = create<RemoteStore>()(
       updateRaceRole: async (raceId, role, cfg) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.updateRole', { raceId, role, cfg }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1342,7 +1369,7 @@ export const useRemoteStore = create<RemoteStore>()(
       restartRacePlanning: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.restartPlanning', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1352,7 +1379,7 @@ export const useRemoteStore = create<RemoteStore>()(
       rerunRaceJudge: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.rerunJudge', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1362,7 +1389,7 @@ export const useRemoteStore = create<RemoteStore>()(
       revokeRaceAdopt: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.revokeAdopt', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1681,10 +1708,26 @@ export const useRemoteStore = create<RemoteStore>()(
             if (status) get().setSubagentApplyStatus(status);
             break;
           }
-          case 'race.updated':
-            // 编排器事件到达：刷新赛马投影。RacePage 也保留低频轮询兜底。
-            void get().refreshRaces();
+          case 'race.updated': {
+            const payload = p as unknown as RemoteRaceUpdatedEvent;
+            const cur = get();
+            const res = reduceRaceUpdatedPush(
+              {
+                races: cur.races ?? [],
+                raceViewModels: cur.raceViewModels ?? {},
+                raceCursors: cur.raceCursors ?? {},
+              },
+              payload,
+            );
+            if (res.nextState) {
+              set(res.nextState);
+            } else if (res.fetchRaceId) {
+              void get().loadRace(res.fetchRaceId);
+            } else if (res.refetchAll) {
+              void get().refreshRaces();
+            }
             break;
+          }
           case 'session.listChanged':
             scheduleListRefresh();
             break;
