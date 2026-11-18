@@ -36,7 +36,7 @@ vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import type { RaceGroup, RaceRoleConfigs } from '@shared/race';
+import type { RaceEvent, RaceGroup, RaceRoleConfigs } from '@shared/race';
 import { RaceOrchestrator, type RaceSessionHost } from './RaceOrchestrator';
 
 const dirs: string[] = [];
@@ -68,6 +68,7 @@ interface Sent {
 interface Harness {
   host: RaceSessionHost;
   sent: Sent[];
+  events: RaceEvent[];
   endTurn: (sessionId: string, stopReason?: string) => void;
 }
 
@@ -75,6 +76,7 @@ function makeHarness(opts: { failPromptFor?: (sessionId: string, text: string) =
   const listeners = new Map<string, (stopReason: string, usage?: unknown, quotaExhausted?: boolean, costUsd?: number) => void>();
   const transcript = new Map<string, string>();
   const sent: Sent[] = [];
+  const events: RaceEvent[] = [];
   let seq = 0;
   const host: RaceSessionHost = {
     spawn: async () => {
@@ -96,12 +98,15 @@ function makeHarness(opts: { failPromptFor?: (sessionId: string, text: string) =
       listeners.set(sessionId, cb as never);
       return () => listeners.delete(sessionId);
     },
-    emit: () => undefined,
+    emit: (_raceId, event) => {
+      events.push(event);
+    },
     persist: () => undefined,
   };
   return {
     host,
     sent,
+    events,
     endTurn: (sessionId, stopReason = 'end_turn') => listeners.get(sessionId)?.(stopReason, undefined, false, undefined),
   };
 }
@@ -303,5 +308,75 @@ describe('赛马中断恢复的提示词口径', () => {
     expect(builderTexts(h)).toHaveLength(0); // 首发被拦
     // 首发被拦 = 清单从未送达 → 必须撤回（否则下次发「继续」而模型没清单）
     expect(g.repairHistory![0]!.builderStartedFor).toBeUndefined();
+  });
+
+  it('T9 repairing 带旧错恢复：resume() 立即清 g.error / g.interrupted 并复播 race.stage', async () => {
+    const h = makeHarness();
+    const g = makeGroup({
+      stage: 'repairing',
+      repairRound: 2,
+      interrupted: true,
+      error: '会话正在运行，自动发送已拦截（避免打断当前回合）',
+      audit: { passed: false, issues: ['改 b.ts 未完成'], body: AUDIT_FAIL },
+      repairHistory: [
+        {
+          round: 2,
+          trigger: { passed: false, issues: ['改 b.ts 未完成'], body: AUDIT_FAIL },
+          startedAt: 1,
+          builderStartedFor: 'b1',
+        },
+      ],
+    });
+    const orch = new RaceOrchestrator(h.host, [g]);
+
+    orch.resume(g.id);
+    await flush();
+
+    // Builder 回合仍在跑（未 endTurn），但残留旧错与打断态必须已清除，不该悬在手机/桌面横幅上。
+    expect(g.interrupted).toBe(false);
+    expect(g.error).toBeUndefined();
+    expect(h.events.some((e) => e.type === 'race.stage' && e.stage === 'repairing')).toBe(true);
+    expect(builderTexts(h)).toHaveLength(1);
+    expect(builderTexts(h)[0]).toContain('从中断点继续');
+  });
+
+  it('T10 planning 带旧错恢复：resume() 立即清 g.error / g.interrupted 并复播 race.stage', async () => {
+    const h = makeHarness();
+    const g = makeGroup({
+      stage: 'planning',
+      sessions: { racerA: 'a1', racerB: 'b1' },
+      interrupted: true,
+      error: '角色回合异常结束（error）',
+    });
+    const orch = new RaceOrchestrator(h.host, [g]);
+
+    orch.resume(g.id);
+    await flush();
+
+    expect(g.interrupted).toBe(false);
+    expect(g.error).toBeUndefined();
+    expect(h.events.some((e) => e.type === 'race.stage' && e.stage === 'planning')).toBe(true);
+  });
+
+  it('T11 repairing 换执行者模型自动重跑时同样清掉残留 g.error', async () => {
+    const h = makeHarness();
+    const g = makeGroup({
+      stage: 'repairing',
+      repairRound: 1,
+      interrupted: true,
+      error: '上次修复失败',
+      audit: { passed: false, issues: ['改 b.ts 未完成'], body: AUDIT_FAIL },
+      repairHistory: [
+        { round: 1, trigger: { passed: false, issues: ['改 b.ts 未完成'], body: AUDIT_FAIL }, startedAt: 1 },
+      ],
+    });
+    const orch = new RaceOrchestrator(h.host, [g]);
+
+    orch.updateRole(g.id, 'builder', { engine: 'kimi', modelId: 'k3' });
+    await flush();
+
+    expect(g.error).toBeUndefined();
+    expect(g.interrupted).toBe(false);
+    expect(h.events.some((e) => e.type === 'race.stage' && e.stage === 'repairing')).toBe(true);
   });
 });

@@ -54,7 +54,7 @@ export interface ClaudeSubagentsHost {
   backgroundProfile?: BackgroundKernelProfile;
   usageProfile?: UsageKernelProfile;
   subagentCardProfile?: SubagentCardKernelProfile;
-  finishTurn: (stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number) => void;
+  finishTurn: (stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number, emitIdle?: boolean) => void;
 }
 
 export class ClaudeSubagents {
@@ -72,6 +72,7 @@ export class ClaudeSubagents {
   readonly taskIdToToolUse = new Map<string, string>();
   readonly bgSniffedToolUses = new Set<string>();
   readonly bgTaskToolUses = new Set<string>();
+  readonly bgToolTurnIds = new Map<string, number>();
   readonly bgTaskTitles = new Map<string, string>();
   readonly bgReceiptTombstones = new Set<string>();
   readonly pendingClose = new Map<
@@ -153,6 +154,20 @@ export class ClaudeSubagents {
 
   // -------------------------------------------------------- background ledger
 
+  recordBgToolTurn(id: string, turnId = this.host.getTurnId()): void {
+    if (!id || this.bgToolTurnIds.has(id)) return;
+    this.bgToolTurnIds.set(id, turnId);
+  }
+
+  ownerTurnOf(toolUseId: string): number {
+    return (
+      this.subagentCards.get(toolUseId)?.turnId ??
+      this.bgToolTurnIds.get(toolUseId) ??
+      this.cardKernel.getTurnId(toolUseId) ??
+      this.host.getTurnId()
+    );
+  }
+
   /** 后台任务启动嗅探（started 支路）：主线程 Bash / Agent（Task）入参 run_in_background 或 Monitor。 */
   sniffBackgroundToolUse(id: string, name: string, input: Record<string, unknown>, title: string): void {
     const isMonitor = name.toLowerCase() === 'monitor';
@@ -161,6 +176,7 @@ export class ClaudeSubagents {
     if (!this.bg.register(id, { title })) return;
     this.bgSniffedToolUses.add(id);
     this.bgTaskToolUses.add(id);
+    this.recordBgToolTurn(id);
     this.bgTaskTitles.set(id, title);
     log.info('engine.claude', 'background task start sniffed from tool args', {
       alive: this.bg.alive,
@@ -210,6 +226,8 @@ export class ClaudeSubagents {
     this.bgTaskTitles.delete(toolUseId);
     this.stopOutputPolling(toolUseId);
     const card = this.subagentCards.get(toolUseId);
+    const ownerTurn = card?.turnId ?? this.ownerTurnOf(toolUseId);
+    this.bgToolTurnIds.delete(toolUseId);
     if (card) {
       const pc = this.pendingClose.get(toolUseId);
       if (pc) {
@@ -236,7 +254,7 @@ export class ClaudeSubagents {
         kind: 'subagent.signal',
         phase: 'settled',
         toolCallId: toolUseId,
-        turnId: this.host.getTurnId(),
+        turnId: ownerTurn,
         status: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'canceled',
         summary,
         isBackground: false,
@@ -252,7 +270,7 @@ export class ClaudeSubagents {
       const status = ev.status;
       const summary = ev.summary;
       this.host.toolCards.emitSingle({
-        turnId: this.host.getTurnId(),
+        turnId: ownerTurn,
         toolCallId: toolUseId,
         mode: 'patch',
         status: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'canceled',
@@ -324,7 +342,7 @@ export class ClaudeSubagents {
     for (const id of this.bgSniffedToolUses) {
       if (canceledByKernel.has(id)) continue;
       this.host.toolCards.emitSingle({
-        turnId: this.host.getTurnId(),
+        turnId: this.ownerTurnOf(id),
         toolCallId: id,
         mode: 'patch',
         status: 'canceled',
@@ -333,6 +351,7 @@ export class ClaudeSubagents {
     }
     this.bgSniffedToolUses.clear();
     this.bgTaskTitles.clear();
+    this.bgToolTurnIds.clear();
     this.bgReceiptTombstones.clear();
     for (const pc of this.pendingClose.values()) clearTimeout(pc.timer);
     this.pendingClose.clear();
@@ -380,7 +399,9 @@ export class ClaudeSubagents {
   subagentCard(taskToolUseId: string): ClaudeSubagentCard {
     let card = this.subagentCards.get(taskToolUseId);
     if (card) return card;
+    const birthTurn = this.bgToolTurnIds.get(taskToolUseId) ?? this.host.getTurnId();
     card = {
+      turnId: birthTurn,
       textBuf: '',
       thinkBuf: '',
       tail: [],
@@ -392,7 +413,7 @@ export class ClaudeSubagents {
       kind: 'subagent.signal',
       phase: 'opened',
       toolCallId: taskToolUseId,
-      turnId: this.host.getTurnId(),
+      turnId: birthTurn,
       emitFrame: false,
     });
     return card;
@@ -449,12 +470,13 @@ export class ClaudeSubagents {
   private emitSubagentFrame(taskToolUseId: string, frame: SubagentProgressFrame): void {
     const card = this.subagentCards.get(taskToolUseId);
     if (!card) return;
+    const ownerTurn = card.turnId ?? this.ownerTurnOf(taskToolUseId);
     const meta = frame.transcript ? undefined : toSubagentMeta(card);
     this.cardKernel.submit({
       kind: 'subagent.signal',
       phase: 'progress',
       toolCallId: taskToolUseId,
-      turnId: this.host.getTurnId(),
+      turnId: ownerTurn,
       ...(frame.line !== undefined ? { line: frame.line } : {}),
       ...(frame.transcript ? { transcript: frame.transcript } : {}),
       ...(meta?.agentType !== undefined ? { agentType: meta.agentType } : {}),
@@ -464,7 +486,7 @@ export class ClaudeSubagents {
       emitFrame: false,
     });
     this.host.toolCards.emitOpen({
-      turnId: this.host.getTurnId(),
+      turnId: ownerTurn,
       toolCallId: taskToolUseId,
       mode: 'patch',
       content: buildToolContent({

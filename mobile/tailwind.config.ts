@@ -33,6 +33,17 @@ export default {
         err: withAlpha('--err'),
         info: withAlpha('--info'),
       },
+      fontFamily: {
+        sans: [
+          '"Noto Sans CJK SC"',
+          'ui-sans-serif',
+          'system-ui',
+          '-apple-system',
+          '"PingFang SC"',
+          '"Microsoft YaHei"',
+          'sans-serif',
+        ],
+      },
       /**
        * 圆角三级尺度阶梯（与根 tailwind.config.js 同款，AGENTS.md 圆角同心契约）：
        * 外框 24 → 抽屉 20 → 卡片 16 → 条目 12。**两端配置必须同时定义** ——

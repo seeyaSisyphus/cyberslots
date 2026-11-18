@@ -491,5 +491,20 @@ describe('AntigravityRecovery · pendingOutcome / isHandovering / activateSlot',
     await recovery.pending('s-cron');
     expect(host.markRestricted).toHaveBeenCalledWith(1);
     expect(host.handover).not.toHaveBeenCalled();
+
+    // Goal 路径同样支持 unattendedAuto：额度耗尽不切号，403 仍执行熔断
+    recovery.noteGoal('s-cron', 'scheduled goal', undefined, { unattendedAuto: true });
+    recovery.observe('s-cron', quotaError);
+    recovery.observe('s-cron', quotaEnded);
+    await recovery.pending('s-cron');
+    expect(host.findFailover).not.toHaveBeenCalled();
+    expect(host.resumeGoal).not.toHaveBeenCalled();
+
+    recovery.noteGoal('s-cron', 'scheduled goal 2', undefined, { unattendedAuto: true });
+    recovery.observe('s-cron', { ...quotaError, code: 'antigravity-account-restricted', quotaExhausted: false });
+    recovery.observe('s-cron', quotaEnded);
+    await recovery.pending('s-cron');
+    expect(host.markRestricted).toHaveBeenCalledTimes(2);
+    expect(host.handover).not.toHaveBeenCalled();
   });
 });

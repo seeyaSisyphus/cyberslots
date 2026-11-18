@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  archivedDisplayTimestamp,
   arrangeSessionTree,
   computeMobileRailProps,
   computeTreeRailLines,
   filterCollapsedTree,
   groupSessionsByPosition,
+  matchesPositionGroup,
   mergeSessionUniverse,
   RAIL_BASE_X,
   RAIL_LEAD_W,
@@ -173,5 +175,29 @@ describe('groupSessionsByPosition', () => {
     expect(groups[0]?.cwd).toBe('D:\\Repo\\Alpha');
     expect(groups[1]?.folderCount).toBe(2);
     expect('cwd' in groups[3]!).toBe(false);
+
+    // matchesPositionGroup 与 groupSessionsByPosition 成员口径逐组同源（含孤儿 workspaceId 降级与 worktreeSource 归源）
+    const validWsIds = new Set([ws.id]);
+    const item6: PosItem = { id: '6', chatMode: 'work', cwd: 'C:/wt/branch', worktreeSource: 'D:\\Repo\\Alpha' };
+    const all = [...items, item6];
+    const keyOf = (s: PosItem) => s.worktreeSource ?? s.cwd ?? '';
+    expect(all.filter((s) => matchesPositionGroup(s, groups[0]!, validWsIds, keyOf)).map((s) => s.id)).toEqual(['1', '2', '6']);
+    expect(all.filter((s) => matchesPositionGroup(s, groups[1]!, validWsIds, keyOf)).map((s) => s.id)).toEqual(['3']);
+    expect(all.filter((s) => matchesPositionGroup(s, groups[2]!, validWsIds, keyOf)).map((s) => s.id)).toEqual(['4']);
+    expect(all.filter((s) => matchesPositionGroup(s, groups[3]!, validWsIds, keyOf)).map((s) => s.id)).toEqual(['5']);
+  });
+});
+
+describe('archivedDisplayTimestamp', () => {
+  it('按排序基准返回对应时间戳，缺省字段安全回退 updatedAt', () => {
+    const full = { createdAt: 100, updatedAt: 200, archivedAt: 300 };
+    expect(archivedDisplayTimestamp(full, 'archived')).toBe(300);
+    expect(archivedDisplayTimestamp(full, 'created')).toBe(100);
+    expect(archivedDisplayTimestamp(full, 'updated')).toBe(200);
+    expect(archivedDisplayTimestamp(full, 'title')).toBe(200);
+
+    const legacy = { updatedAt: 200 };
+    expect(archivedDisplayTimestamp(legacy, 'archived')).toBe(200);
+    expect(archivedDisplayTimestamp(legacy, 'created')).toBe(200);
   });
 });

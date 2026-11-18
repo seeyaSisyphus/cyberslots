@@ -14,6 +14,7 @@ import { mobileRaceHintForSession } from './RaceStatusPill';
 import { haptics } from '../services/haptics';
 import { baseName, splitPrefixEmoji } from '@shared/format';
 import { isBackgroundRunning } from '@shared/boardSessions';
+import { isSessionArchiveBlocked } from '@shared/sessionActivity';
 import { useI18nStore, useT } from '../i18n';
 
 /**
@@ -140,7 +141,11 @@ export function SessionCard({
   // 归档拦截口径与桌面一致（archiveBlockedRace）：赛马在进行即算在档（含等决策/定稿），
   // 与会话自身忙碌同等对待；引擎启动中同样不归档，但它是引擎态、不并入对话 busy；
   // locked 走独立分支，勿并入。
-  const archiveBlocked = busy || engineStarting || raceHint !== null;
+  const archiveBlocked = isSessionArchiveBlocked({
+    status: session.status,
+    dispatching,
+    raceActive: raceHint !== null,
+  });
   const locallyReadAt = useRemoteStore((s) => s.locallyRead[session.id]);
   // 未读是会话自身状态：只有本体 unread 且未被本地已读压制才亮黄点；子孙未读
   // 不冒泡到父行（家族聚合仅用于排序期时间推导）。

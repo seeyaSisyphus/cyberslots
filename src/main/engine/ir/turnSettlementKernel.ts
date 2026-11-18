@@ -31,6 +31,7 @@ export interface TurnSettlementState {
   readonly nextTurnId: number;
   readonly activeTurn: ActiveTurnRecord | undefined;
   readonly activeSpontaneousTurn?: ActiveTurnRecord | undefined;
+  readonly spontaneousTurns?: readonly ActiveTurnRecord[];
   readonly settledTurnIds: readonly number[];
   readonly cancelRequested: boolean;
   readonly turnHadError: boolean;
@@ -56,6 +57,8 @@ export type TurnSettlementEvidence =
       readonly kind: 'turn.settlement';
       readonly op: 'spontaneous-started';
       readonly turnId?: number;
+      readonly exactTurnId?: boolean;
+      readonly allowOverlap?: boolean;
       readonly origin?: SharedTurnOrigin;
       readonly backgroundKind?: TurnBackgroundKind;
       readonly watchdogMs?: number;
@@ -154,17 +157,34 @@ export interface TurnSettlementStepResult {
 }
 
 const MAX_SETTLED_TURNS = 256;
+const MAX_SPONTANEOUS_TURNS = 16;
 
 export function createInitialTurnSettlementState(initialTurnId = 0): TurnSettlementState {
   return {
     nextTurnId: initialTurnId,
     activeTurn: undefined,
     activeSpontaneousTurn: undefined,
+    spontaneousTurns: undefined,
     settledTurnIds: [],
     cancelRequested: false,
     turnHadError: false,
     pendingBackgroundKind: undefined,
     disposed: false,
+  };
+}
+
+function allSpontaneous(state: TurnSettlementState): readonly ActiveTurnRecord[] {
+  if (state.spontaneousTurns && state.spontaneousTurns.length > 0) return state.spontaneousTurns;
+  return state.activeSpontaneousTurn ? [state.activeSpontaneousTurn] : [];
+}
+
+function withSpontaneousList(
+  state: TurnSettlementState,
+  list: readonly ActiveTurnRecord[],
+): Pick<TurnSettlementState, 'activeSpontaneousTurn' | 'spontaneousTurns'> {
+  return {
+    activeSpontaneousTurn: list[0],
+    spontaneousTurns: list.length > 0 ? list : undefined,
   };
 }
 
@@ -177,13 +197,15 @@ function recordSettledTurnId(settled: readonly number[], turnId: number): readon
 
 function computeNextDeadline(
   active: ActiveTurnRecord | undefined,
-  spontaneous?: ActiveTurnRecord | undefined,
+  spontaneousList: readonly ActiveTurnRecord[] = [],
 ): number | null {
   const candidates: number[] = [];
   if (active?.quietDeadlineMs !== undefined) candidates.push(active.quietDeadlineMs);
   if (active?.watchdogDeadlineMs !== undefined) candidates.push(active.watchdogDeadlineMs);
-  if (spontaneous?.quietDeadlineMs !== undefined) candidates.push(spontaneous.quietDeadlineMs);
-  if (spontaneous?.watchdogDeadlineMs !== undefined) candidates.push(spontaneous.watchdogDeadlineMs);
+  for (const sp of spontaneousList) {
+    if (sp.quietDeadlineMs !== undefined) candidates.push(sp.quietDeadlineMs);
+    if (sp.watchdogDeadlineMs !== undefined) candidates.push(sp.watchdogDeadlineMs);
+  }
   return candidates.length > 0 ? Math.min(...candidates) : null;
 }
 
@@ -231,7 +253,11 @@ function settleTurnSlot(
   nowMs: number,
   opts: SettleActiveTurnOpts,
 ): { state: TurnSettlementState; frames: IrCanonicalFrame[] } {
-  const active = slot === 'activeSpontaneousTurn' ? state.activeSpontaneousTurn : state.activeTurn;
+  const spList = allSpontaneous(state);
+  const active =
+    slot === 'activeSpontaneousTurn'
+      ? (opts.turnId !== undefined ? spList.find((t) => t.turnId === opts.turnId) : spList[0])
+      : state.activeTurn;
   if (!active) {
     return { state, frames: [] };
   }
@@ -307,7 +333,11 @@ function settleTurnSlot(
     ...(opts.userStopped !== undefined ? { userStopped: opts.userStopped } : {}),
   };
   frames.push(turnEndedFrame);
-  const otherOpen = slot === 'activeSpontaneousTurn' ? state.activeTurn !== undefined : state.activeSpontaneousTurn !== undefined;
+  const remainingSp = slot === 'activeSpontaneousTurn' ? spList.filter((t) => t.turnId !== active.turnId) : spList;
+  const otherOpen =
+    slot === 'activeSpontaneousTurn'
+      ? state.activeTurn !== undefined || remainingSp.length > 0
+      : remainingSp.length > 0;
   if (opts.emitIdle !== false && !state.disposed && !otherOpen) {
     frames.push({ kind: 'session.status', status: 'idle' });
   }
@@ -316,7 +346,7 @@ function settleTurnSlot(
     slot === 'activeSpontaneousTurn'
       ? {
           ...state,
-          activeSpontaneousTurn: undefined,
+          ...withSpontaneousList(state, remainingSp),
           settledTurnIds: recordSettledTurnId(state.settledTurnIds, targetTurnId),
         }
       : {
@@ -352,13 +382,12 @@ export function reduceTurnSettlement(
 
   switch (signal.op) {
     case 'pending-background-kind': {
-      const sp = state.activeSpontaneousTurn;
-      if (sp) {
+      const spList = allSpontaneous(state);
+      if (spList.length > 0) {
+        const lastIdx = spList.length - 1;
+        const nextSp = spList.map((rec, i) => (i === lastIdx ? { ...rec, backgroundKind: signal.backgroundKind } : rec));
         return {
-          state: {
-            ...state,
-            activeSpontaneousTurn: { ...sp, backgroundKind: signal.backgroundKind },
-          },
+          state: { ...state, ...withSpontaneousList(state, nextSp) },
           frames: [],
           nextDeadlineMs: undefined,
         };
@@ -385,26 +414,42 @@ export function reduceTurnSettlement(
       const frames: IrCanonicalFrame[] = [];
       if (cur.activeTurn && cur.activeTurn.origin !== 'user') {
         if (signal.preemptSpontaneous === false) {
-          if (cur.activeSpontaneousTurn) {
+          let spList = allSpontaneous(cur);
+          if (spList.length >= MAX_SPONTANEOUS_TURNS) {
             const oldSp = settleTurnSlot(cur, 'activeSpontaneousTurn', profile, nowMs, {
+              turnId: spList[0]!.turnId,
               stopReason: profile.spontaneousStopReason,
-              backgroundKind: cur.activeSpontaneousTurn.backgroundKind ?? 'task',
+              backgroundKind: spList[0]!.backgroundKind ?? 'task',
               activeGoal: signal.activeGoal,
               backgroundPending: signal.backgroundPending,
               emitIdle: false,
             });
             cur = oldSp.state;
             frames.push(...oldSp.frames);
+            spList = allSpontaneous(cur);
           }
+          const nextSp = cur.activeTurn ? [...spList, cur.activeTurn] : spList;
           cur = {
             ...cur,
-            activeSpontaneousTurn: cur.activeTurn,
+            ...withSpontaneousList(cur, nextSp),
             activeTurn: undefined,
           };
         } else {
+          for (const sp of [...allSpontaneous(cur)]) {
+            const closedSp = settleTurnSlot(cur, 'activeSpontaneousTurn', profile, nowMs, {
+              turnId: sp.turnId,
+              stopReason: profile.spontaneousStopReason,
+              backgroundKind: sp.backgroundKind ?? 'task',
+              activeGoal: signal.activeGoal,
+              backgroundPending: signal.backgroundPending,
+              emitIdle: false,
+            });
+            cur = closedSp.state;
+            frames.push(...closedSp.frames);
+          }
           const closed = settleActiveTurn(cur, profile, nowMs, {
             stopReason: profile.spontaneousStopReason,
-            backgroundKind: cur.activeTurn.backgroundKind ?? 'task',
+            backgroundKind: cur.activeTurn!.backgroundKind ?? 'task',
             activeGoal: signal.activeGoal,
             backgroundPending: signal.backgroundPending,
             emitIdle: false,
@@ -415,7 +460,7 @@ export function reduceTurnSettlement(
       }
       if (cur.activeTurn) {
         // 已有活跃 prompt 回合时不重复建回合，保持单活跃回合不变量。
-        return { state: cur, frames, nextDeadlineMs: computeNextDeadline(cur.activeTurn, cur.activeSpontaneousTurn) };
+        return { state: cur, frames, nextDeadlineMs: computeNextDeadline(cur.activeTurn, allSpontaneous(cur)) };
       }
       const turnId =
         signal.exactTurnId && signal.turnId !== undefined
@@ -445,21 +490,36 @@ export function reduceTurnSettlement(
       return {
         state: nextState,
         frames,
-        nextDeadlineMs: computeNextDeadline(activeTurn, cur.activeSpontaneousTurn),
+        nextDeadlineMs: computeNextDeadline(activeTurn, allSpontaneous(cur)),
       };
     }
 
     case 'spontaneous-started': {
-      if (!profile.supportsSpontaneousTurns || state.activeTurn || state.activeSpontaneousTurn) {
+      const spList = allSpontaneous(state);
+      const duplicateTurnId =
+        signal.turnId !== undefined &&
+        (state.activeTurn?.turnId === signal.turnId ||
+          spList.some((t) => t.turnId === signal.turnId) ||
+          state.settledTurnIds.includes(signal.turnId));
+      if (!profile.supportsSpontaneousTurns || duplicateTurnId) {
         return { state, frames: [], nextDeadlineMs: undefined };
       }
-      const turnId = signal.turnId !== undefined ? Math.max(state.nextTurnId + 1, signal.turnId) : state.nextTurnId + 1;
+      const hasOpen = state.activeTurn !== undefined || spList.length > 0;
+      if (hasOpen && signal.allowOverlap !== true) {
+        return { state, frames: [], nextDeadlineMs: undefined };
+      }
+      const turnId =
+        signal.exactTurnId && signal.turnId !== undefined
+          ? signal.turnId
+          : signal.turnId !== undefined
+            ? Math.max(state.nextTurnId + 1, signal.turnId)
+            : state.nextTurnId + 1;
       const origin: SharedTurnOrigin =
         signal.origin ?? (signal.backgroundKind === 'compact' ? 'compaction' : 'continuation');
       const backgroundKind = signal.backgroundKind ?? state.pendingBackgroundKind ?? 'task';
       const quietDeadlineMs = profile.selfResumedQuietMs > 0 ? nowMs + profile.selfResumedQuietMs : undefined;
       const watchdogDeadlineMs = signal.watchdogMs && signal.watchdogMs > 0 ? nowMs + signal.watchdogMs : undefined;
-      const activeTurn: ActiveTurnRecord = {
+      const rec: ActiveTurnRecord = {
         turnId,
         origin,
         startedAtMs: nowMs,
@@ -467,13 +527,30 @@ export function reduceTurnSettlement(
         ...(quietDeadlineMs !== undefined ? { quietDeadlineMs } : {}),
         ...(watchdogDeadlineMs !== undefined ? { watchdogDeadlineMs } : {}),
       };
+      if (!hasOpen) {
+        const nextState: TurnSettlementState = {
+          ...state,
+          nextTurnId: Math.max(state.nextTurnId, turnId),
+          activeTurn: rec,
+          pendingBackgroundKind: undefined,
+          cancelRequested: false,
+          turnHadError: false,
+        };
+        return {
+          state: nextState,
+          frames: [
+            { kind: 'turn.started', turnId, origin },
+            { kind: 'session.status', status: 'running' },
+          ],
+          nextDeadlineMs: computeNextDeadline(rec),
+        };
+      }
+      const nextSp = spList.length >= MAX_SPONTANEOUS_TURNS ? [...spList.slice(1), rec] : [...spList, rec];
       const nextState: TurnSettlementState = {
         ...state,
-        nextTurnId: turnId,
-        activeTurn,
+        nextTurnId: Math.max(state.nextTurnId, turnId),
+        ...withSpontaneousList(state, nextSp),
         pendingBackgroundKind: undefined,
-        cancelRequested: false,
-        turnHadError: false,
       };
       return {
         state: nextState,
@@ -481,16 +558,15 @@ export function reduceTurnSettlement(
           { kind: 'turn.started', turnId, origin },
           { kind: 'session.status', status: 'running' },
         ],
-        nextDeadlineMs: computeNextDeadline(activeTurn),
+        nextDeadlineMs: computeNextDeadline(nextState.activeTurn, nextSp),
       };
     }
 
     case 'activity': {
       const active = state.activeTurn;
-      const sp = state.activeSpontaneousTurn;
-      if (!active && !sp) return { state, frames: [], nextDeadlineMs: undefined };
-      const updateRec = (rec: ActiveTurnRecord | undefined): ActiveTurnRecord | undefined => {
-        if (!rec) return undefined;
+      const spList = allSpontaneous(state);
+      if (!active && spList.length === 0) return { state, frames: [], nextDeadlineMs: undefined };
+      const updateRec = (rec: ActiveTurnRecord): ActiveTurnRecord => {
         const quietDeadlineMs =
           rec.origin !== 'user' && profile.selfResumedQuietMs > 0 ? nowMs + profile.selfResumedQuietMs : rec.quietDeadlineMs;
         const watchdogDeadlineMs =
@@ -501,10 +577,10 @@ export function reduceTurnSettlement(
           ...(watchdogDeadlineMs !== undefined ? { watchdogDeadlineMs } : {}),
         };
       };
-      const nextActive = updateRec(active);
-      const nextSp = updateRec(sp);
+      const nextActive = active ? updateRec(active) : undefined;
+      const nextSp = spList.map(updateRec);
       return {
-        state: { ...state, activeTurn: nextActive, activeSpontaneousTurn: nextSp },
+        state: { ...state, activeTurn: nextActive, ...withSpontaneousList(state, nextSp) },
         frames: [],
         nextDeadlineMs: computeNextDeadline(nextActive, nextSp),
       };
@@ -532,7 +608,7 @@ export function reduceTurnSettlement(
       };
 
     case 'watchdog-fired': {
-      const active = state.activeTurn ?? state.activeSpontaneousTurn;
+      const active = state.activeTurn ?? allSpontaneous(state)[0];
       if (!active) return { state, frames: [], nextDeadlineMs: undefined };
       return {
         state,
@@ -551,13 +627,15 @@ export function reduceTurnSettlement(
     }
 
     case 'watchdog-killed': {
+      const spList = allSpontaneous(state);
       const targetSlot: 'activeTurn' | 'activeSpontaneousTurn' | undefined = state.activeTurn
         ? 'activeTurn'
-        : state.activeSpontaneousTurn
+        : spList.length > 0
           ? 'activeSpontaneousTurn'
           : undefined;
       if (!targetSlot) return { state, frames: [], nextDeadlineMs: undefined };
       const killed = settleTurnSlot(state, targetSlot, profile, nowMs, {
+        ...(targetSlot === 'activeSpontaneousTurn' ? { turnId: spList[0]!.turnId } : {}),
         stopReason: profile.watchdogKillStopReason,
         userStopped: false,
         backgroundPending: signal.backgroundPending,
@@ -568,33 +646,58 @@ export function reduceTurnSettlement(
       return {
         state: killed.state,
         frames: killed.frames,
-        nextDeadlineMs: computeNextDeadline(killed.state.activeTurn, killed.state.activeSpontaneousTurn),
+        nextDeadlineMs: computeNextDeadline(killed.state.activeTurn, allSpontaneous(killed.state)),
       };
     }
 
     case 'turn-finished': {
-      const targetSlot: 'activeTurn' | 'activeSpontaneousTurn' =
-        signal.turnId !== undefined && state.activeSpontaneousTurn?.turnId === signal.turnId
+      const spList = allSpontaneous(state);
+      if (signal.turnId !== undefined) {
+        if (state.activeTurn?.turnId === signal.turnId) {
+          const settled = settleTurnSlot(state, 'activeTurn', profile, nowMs, signal);
+          return {
+            state: settled.state,
+            frames: settled.frames,
+            nextDeadlineMs: computeNextDeadline(settled.state.activeTurn, allSpontaneous(settled.state)),
+          };
+        }
+        if (spList.some((t) => t.turnId === signal.turnId)) {
+          const settled = settleTurnSlot(state, 'activeSpontaneousTurn', profile, nowMs, signal);
+          return {
+            state: settled.state,
+            frames: settled.frames,
+            nextDeadlineMs: computeNextDeadline(settled.state.activeTurn, allSpontaneous(settled.state)),
+          };
+        }
+        return {
+          state,
+          frames: [],
+          nextDeadlineMs: computeNextDeadline(state.activeTurn, spList),
+        };
+      }
+      const targetSlot: 'activeTurn' | 'activeSpontaneousTurn' | undefined = state.activeTurn
+        ? 'activeTurn'
+        : spList.length > 0
           ? 'activeSpontaneousTurn'
-          : !state.activeTurn && state.activeSpontaneousTurn
-            ? 'activeSpontaneousTurn'
-            : 'activeTurn';
+          : undefined;
+      if (!targetSlot) {
+        return { state, frames: [], nextDeadlineMs: undefined };
+      }
       const settled = settleTurnSlot(state, targetSlot, profile, nowMs, signal);
       return {
         state: settled.state,
         frames: settled.frames,
-        nextDeadlineMs: computeNextDeadline(settled.state.activeTurn, settled.state.activeSpontaneousTurn),
+        nextDeadlineMs: computeNextDeadline(settled.state.activeTurn, allSpontaneous(settled.state)),
       };
     }
 
     case 'clock-tick': {
       let cur = state;
       const frames: IrCanonicalFrame[] = [];
-      for (const slot of ['activeSpontaneousTurn', 'activeTurn'] as const) {
-        const rec = slot === 'activeSpontaneousTurn' ? cur.activeSpontaneousTurn : cur.activeTurn;
-        if (!rec) continue;
+      for (const rec of [...allSpontaneous(cur)]) {
         if (rec.quietDeadlineMs !== undefined && nowMs >= rec.quietDeadlineMs) {
-          const quietSettled = settleTurnSlot(cur, slot, profile, nowMs, {
+          const quietSettled = settleTurnSlot(cur, 'activeSpontaneousTurn', profile, nowMs, {
+            turnId: rec.turnId,
             stopReason: profile.spontaneousStopReason,
             backgroundKind: rec.backgroundKind ?? 'task',
             backgroundPending: signal.backgroundPending,
@@ -604,7 +707,31 @@ export function reduceTurnSettlement(
           continue;
         }
         if (rec.watchdogDeadlineMs !== undefined && nowMs >= rec.watchdogDeadlineMs) {
-          const wdSettled = settleTurnSlot(cur, slot, profile, nowMs, {
+          const wdSettled = settleTurnSlot(cur, 'activeSpontaneousTurn', profile, nowMs, {
+            turnId: rec.turnId,
+            stopReason: profile.watchdogKillStopReason,
+            userStopped: false,
+            backgroundPending: signal.backgroundPending,
+            errorMessage: 'Turn watchdog ceiling exceeded',
+            errorCode: 'watchdog-kill-escalated',
+            errorTransient: true,
+          });
+          cur = wdSettled.state;
+          frames.push(...wdSettled.frames);
+        }
+      }
+      if (cur.activeTurn) {
+        const rec = cur.activeTurn;
+        if (rec.quietDeadlineMs !== undefined && nowMs >= rec.quietDeadlineMs) {
+          const quietSettled = settleTurnSlot(cur, 'activeTurn', profile, nowMs, {
+            stopReason: profile.spontaneousStopReason,
+            backgroundKind: rec.backgroundKind ?? 'task',
+            backgroundPending: signal.backgroundPending,
+          });
+          cur = quietSettled.state;
+          frames.push(...quietSettled.frames);
+        } else if (rec.watchdogDeadlineMs !== undefined && nowMs >= rec.watchdogDeadlineMs) {
+          const wdSettled = settleTurnSlot(cur, 'activeTurn', profile, nowMs, {
             stopReason: profile.watchdogKillStopReason,
             userStopped: false,
             backgroundPending: signal.backgroundPending,
@@ -619,7 +746,7 @@ export function reduceTurnSettlement(
       return {
         state: cur,
         frames,
-        nextDeadlineMs: computeNextDeadline(cur.activeTurn, cur.activeSpontaneousTurn),
+        nextDeadlineMs: computeNextDeadline(cur.activeTurn, allSpontaneous(cur)),
       };
     }
 
@@ -627,10 +754,19 @@ export function reduceTurnSettlement(
       let cur: TurnSettlementState = { ...state, disposed: true };
       const frames: IrCanonicalFrame[] = [];
       if (signal.settleOpenTurn !== false) {
-        for (const slot of ['activeSpontaneousTurn', 'activeTurn'] as const) {
-          const rec = slot === 'activeSpontaneousTurn' ? cur.activeSpontaneousTurn : cur.activeTurn;
-          if (!rec) continue;
-          const closed = settleTurnSlot(cur, slot, profile, nowMs, {
+        for (const sp of [...allSpontaneous(cur)]) {
+          const closed = settleTurnSlot(cur, 'activeSpontaneousTurn', profile, nowMs, {
+            turnId: sp.turnId,
+            stopReason: signal.stopReason ?? 'cancelled',
+            backgroundPending: signal.backgroundPending,
+            usage: signal.usage,
+            emitIdle: false,
+          });
+          cur = closed.state;
+          frames.push(...closed.frames);
+        }
+        if (cur.activeTurn) {
+          const closed = settleTurnSlot(cur, 'activeTurn', profile, nowMs, {
             stopReason: signal.stopReason ?? 'cancelled',
             backgroundPending: signal.backgroundPending,
             usage: signal.usage,
@@ -644,6 +780,7 @@ export function reduceTurnSettlement(
           ...cur,
           activeTurn: undefined,
           activeSpontaneousTurn: undefined,
+          spontaneousTurns: undefined,
           cancelRequested: false,
           turnHadError: false,
         };
@@ -657,6 +794,7 @@ export function reduceTurnSettlement(
           ...state,
           activeTurn: undefined,
           activeSpontaneousTurn: undefined,
+          spontaneousTurns: undefined,
           cancelRequested: false,
           turnHadError: false,
         },
@@ -757,16 +895,24 @@ export class TurnSettlementController {
   }
 
   get startedAtMs(): number {
-    return (this.state.activeTurn ?? this.state.activeSpontaneousTurn)?.startedAtMs ?? 0;
+    return (this.state.activeTurn ?? allSpontaneous(this.state)[0])?.startedAtMs ?? 0;
   }
 
   isTurnActive(): boolean {
-    return this.state.activeTurn !== undefined || this.state.activeSpontaneousTurn !== undefined;
+    return this.state.activeTurn !== undefined || allSpontaneous(this.state).length > 0;
+  }
+
+  hasOpenTurn(turnId?: number): boolean {
+    if (turnId === undefined) return this.isTurnActive();
+    return (
+      this.state.activeTurn?.turnId === turnId ||
+      allSpontaneous(this.state).some((t) => t.turnId === turnId)
+    );
   }
 
   isSpontaneous(): boolean {
     return (
-      this.state.activeSpontaneousTurn !== undefined ||
+      allSpontaneous(this.state).length > 0 ||
       (this.state.activeTurn !== undefined && this.state.activeTurn.origin !== 'user')
     );
   }

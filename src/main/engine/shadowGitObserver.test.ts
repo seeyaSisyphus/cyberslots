@@ -14,7 +14,14 @@
 import { describe, expect, it } from 'vitest';
 
 import type { ShadowGitAllEvent } from './shadowGitObserver';
-import { projectShadowLogLine, shouldPersistShadowLog, SLOW_DIFF_MS } from './shadowGitObserver';
+import {
+  emitShadowMetricsReport,
+  projectShadowLogLine,
+  shadowEventBus,
+  shouldPersistShadowLog,
+  SLOW_DIFF_MS,
+  withTracing,
+} from './shadowGitObserver';
 
 const base = {
   timestamp: 1_700_000_000_000,
@@ -145,5 +152,156 @@ describe('shouldPersistShadowLog', () => {
     for (const scope of ['gc', 'snapshot', 'refuse', 'heal', 'maintain'] as const) {
       expect(shouldPersistShadowLog({ ...base, scope, phase: 'finish' } as ShadowGitAllEvent)).toBe(true);
     }
+  });
+
+  it('⑦ sessionId / caller / verify / ledger / metrics 字段正确投影且一律落盘', () => {
+    const verifyEvent: ShadowGitAllEvent = {
+      timestamp: 1_700_000_000_000,
+      traceId: 'trace-v',
+      root: '/work/proj',
+      scope: 'verify',
+      phase: 'turnScan',
+      status: 'warn',
+      sessionId: 'sess-123',
+      caller: 'scanTurnEnd',
+      verifiedCount: 3,
+      mismatchCount: 1,
+      unknownCount: 2,
+      unknownByReason: { 'patch-apply-failed': 2 },
+    };
+    const ledgerEvent: ShadowGitAllEvent = {
+      timestamp: 1_700_000_000_001,
+      traceId: 'trace-l',
+      root: '',
+      scope: 'ledger',
+      phase: 'load',
+      status: 'error',
+      sessionId: 'sess-bad',
+      backup: '/data/changes/sess-bad.json.corrupt.bak.1',
+      error: 'Unexpected token',
+    };
+    const metricsEvent: ShadowGitAllEvent = {
+      timestamp: 1_700_000_000_002,
+      traceId: 'trace-m',
+      root: '',
+      scope: 'metrics',
+      phase: 'summary',
+      status: 'warn',
+      periodMs: 60_000,
+      totalOps: 10,
+      okOps: 8,
+      errorOps: 2,
+      diffTotalOps: 6,
+      diffOkOps: 4,
+      diffErrorOps: 2,
+      diffSlowOps: 1,
+      errorsByPhase: { diffRaw: 2 },
+    };
+
+    expect(shouldPersistShadowLog(verifyEvent)).toBe(true);
+    expect(shouldPersistShadowLog(ledgerEvent)).toBe(true);
+    expect(shouldPersistShadowLog(metricsEvent)).toBe(true);
+
+    expect(lineOf(verifyEvent)).toMatchObject({
+      sessionId: 'sess-123',
+      caller: 'scanTurnEnd',
+      verifiedCount: 3,
+      mismatchCount: 1,
+      unknownCount: 2,
+      unknownByReason: { 'patch-apply-failed': 2 },
+    });
+    expect(lineOf(ledgerEvent)).toMatchObject({
+      sessionId: 'sess-bad',
+      backup: '/data/changes/sess-bad.json.corrupt.bak.1',
+      error: 'Unexpected token',
+    });
+    expect(lineOf(metricsEvent)).toMatchObject({
+      periodMs: 60_000,
+      totalOps: 10,
+      okOps: 8,
+      errorOps: 2,
+      diffTotalOps: 6,
+      diffOkOps: 4,
+      diffErrorOps: 2,
+      diffSlowOps: 1,
+      errorsByPhase: { diffRaw: 2 },
+    });
+  });
+});
+
+describe('emitShadowMetricsReport & withTracing', () => {
+  it('按窗口汇总全量分母（含 <2000ms 快速 diff），空转期返回 null', async () => {
+    // 先清零此前事件留下的水位增量。
+    emitShadowMetricsReport(1_700_000_000_000, { force: true });
+    expect(emitShadowMetricsReport(1_700_000_010_000)).toBeNull();
+
+    // 1. 快速 diff（不写 JSONL 但必须计入 diffTotalOps / diffOkOps）
+    shadowEventBus.emitEvent({
+      timestamp: 1_700_000_020_000,
+      traceId: 'd-fast',
+      root: '/work/proj',
+      scope: 'diff',
+      phase: 'diffStat',
+      status: 'success',
+      ok: true,
+      durationMs: 12,
+    });
+    // 2. 失败 + 慢 diff
+    shadowEventBus.emitEvent({
+      timestamp: 1_700_000_020_100,
+      traceId: 'd-err',
+      root: '/work/proj',
+      scope: 'diff',
+      phase: 'diffNames',
+      status: 'error',
+      ok: false,
+      durationMs: SLOW_DIFF_MS + 50,
+      error: 'bad object',
+    });
+    // 3. 普通 snapshot 成功 + 上下文透传
+    const observed: ShadowGitAllEvent[] = [];
+    const onEv = (e: ShadowGitAllEvent): void => {
+      observed.push(e);
+    };
+    shadowEventBus.on('shadow-git-event', onEv);
+    try {
+      await withTracing(
+        '/work/proj',
+        'snapshot',
+        'writeTree',
+        async () => 'ok',
+        { sessionId: 'sess-ctx', caller: 'unitTestCaller' },
+      );
+    } finally {
+      shadowEventBus.off('shadow-git-event', onEv);
+    }
+
+    expect(observed.find((e) => e.status === 'start')).toMatchObject({
+      sessionId: 'sess-ctx',
+      caller: 'unitTestCaller',
+    });
+    expect(observed.find((e) => e.status === 'success')).toMatchObject({
+      sessionId: 'sess-ctx',
+      caller: 'unitTestCaller',
+    });
+
+    const summary = emitShadowMetricsReport(1_700_000_030_000);
+    expect(summary).toMatchObject({
+      scope: 'metrics',
+      phase: 'summary',
+      status: 'warn',
+      periodMs: 30_000,
+      totalOps: 3, // d-fast + d-err + withTracing finish（start 与 metrics 自身不计入分母）
+      okOps: 2,
+      errorOps: 1,
+      diffTotalOps: 2,
+      diffOkOps: 1,
+      diffErrorOps: 1,
+      diffSlowOps: 1,
+      errorsByPhase: { diffNames: 1 },
+    });
+
+    // 紧接着无新事件再消费应返回 null（metrics 事件自身未触发新计数）
+    expect(emitShadowMetricsReport(1_700_000_040_000)).toBeNull();
   });
 });

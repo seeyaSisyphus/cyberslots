@@ -14,13 +14,7 @@
     "metricVersion": "ts-ast-cf-bytes-v1",
     "parserVersion": "5.7.2"
   },
-  "grandfathered": {
-    "src/main/engine/SessionManager.ts": {
-      "branches": 188,
-      "statements": 963,
-      "bytes": 200236
-    }
-  },
+  "grandfathered": {},
   "history": [
     {
       "date": "2026-10-21",
@@ -8725,6 +8719,38 @@
         "bytes": 200236
       },
       "reason": "合并 main 时两侧独立新增的会话协调代码叠加，SessionManager.ts 字节 200236 超 200KB 上限 236 字节；拆分需独立重构任务，本次合并按最小改动显式接受"
+    },
+    {
+      "date": "2026-11-18",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 188,
+        "statements": 963,
+        "bytes": 200236
+      },
+      "to": {
+        "branches": 194,
+        "statements": 954,
+        "bytes": 199683
+      },
+      "reason": "合并 main 后会话协调分支增至 194（字节反降至 199683，低于上次基线 200236）；拆分需独立重构任务，本次合并显式接受分支上涨"
+    },
+    {
+      "date": "2026-11-18",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "prune",
+      "from": {
+        "branches": 194,
+        "statements": 954,
+        "bytes": 199683
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
     }
   ],
   "policyHistory": []

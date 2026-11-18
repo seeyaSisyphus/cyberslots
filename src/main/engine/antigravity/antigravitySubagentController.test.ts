@@ -23,6 +23,7 @@ interface CardFrame {
   isUpdate: boolean;
   extra: Parameters<AntigravitySubagentControllerHost['upsertTool']>[2];
   forcedStatus: Parameters<AntigravitySubagentControllerHost['upsertTool']>[3];
+  turnId: Parameters<AntigravitySubagentControllerHost['upsertTool']>[4];
 }
 
 const controllers: AntigravitySubagentController[] = [];
@@ -40,6 +41,7 @@ function createHost(opts?: { sessionId?: string; env?: NodeJS.ProcessEnv }) {
   let watchable = false;
   let collectCalls = 0;
   let watchStarts = 0;
+  let currentTurnId = 1;
 
   const background: AntigravitySubagentControllerHost['background'] = {
     register(key, opts) {
@@ -80,8 +82,8 @@ function createHost(opts?: { sessionId?: string; env?: NodeJS.ProcessEnv }) {
     transcript,
     // 模拟父代理 `upsertTool → trackSubagentDispatch` 的回流：绑定帧里的 rawOutput
     // 会再次进入 dispatch；完成结果帧按 receipt=false 透传 isResult。
-    upsertTool(update, isUpdate, extraContent, forcedStatus) {
-      cards.push({ update, isUpdate, extra: extraContent, forcedStatus });
+    upsertTool(update, isUpdate, extraContent, forcedStatus, turnId) {
+      cards.push({ update, isUpdate, extra: extraContent, forcedStatus, turnId });
       const rawInput = isRecord(update.rawInput) ? update.rawInput : undefined;
       const title = typeof update.title === 'string' ? update.title : '';
       const isResult = extraContent?.receipt === false;
@@ -98,6 +100,7 @@ function createHost(opts?: { sessionId?: string; env?: NodeJS.ProcessEnv }) {
     isDisposed: () => false,
     ...(opts?.sessionId ? { sessionId: () => opts.sessionId! } : {}),
     ...(opts?.env ? { env: () => opts.env } : {}),
+    getTurnId: () => currentTurnId,
     pollMs: 10,
     bindTimeoutMs: 30,
   };
@@ -113,6 +116,9 @@ function createHost(opts?: { sessionId?: string; env?: NodeJS.ProcessEnv }) {
     settleCalls,
     setWatchable: (value: boolean) => {
       watchable = value;
+    },
+    setTurnId: (value: number) => {
+      currentTurnId = value;
     },
     aliveKeys: () => [...alive],
     collectCalls: () => collectCalls,
@@ -982,6 +988,85 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
       );
       vi.advanceTimersByTime(500);
       expect(h.cards).toHaveLength(countAfterInt);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('T1 开卡的子代理在 T2 收到转录进度与完成结算时，仍锁定出生 turnId=1 写卡', async () => {
+    const { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+
+    const tempHome = mkdtempSync(join(tmpdir(), 'agy-ctrl-birth-'));
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    process.env.HOME = tempHome;
+    process.env.USERPROFILE = tempHome;
+    vi.useFakeTimers();
+
+    try {
+      const childA = '21111111-1111-4111-8111-111111111111';
+      const childB = '22222222-2222-4222-8222-222222222222';
+      const txDirA = join(tempHome, '.gemini', 'antigravity-cli', 'brain', childA, '.system_generated', 'logs');
+      mkdirSync(txDirA, { recursive: true });
+      const txFileA = join(txDirA, 'transcript.jsonl');
+      writeFileSync(
+        txFileA,
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          thought: 't1-progress',
+        }) + '\n',
+        'utf8',
+      );
+
+      const h = createHost();
+      h.setTurnId(1);
+      h.setWatchable(true);
+      h.controller.dispatch(
+        { toolCallId: 'task-a', status: 'in_progress', rawOutput: [{ conversationId: childA }] },
+        brief(1),
+        'in_progress',
+        'Auditor A',
+      );
+      h.controller.dispatch(
+        { toolCallId: 'task-b', status: 'in_progress', rawOutput: [{ conversationId: childB }] },
+        brief(2),
+        'in_progress',
+        'Auditor B',
+      );
+
+      // 父会话推进到第 2 回合后，子代理转录增量、complete、interrupt 均不得漂移到 turnId=2。
+      h.setTurnId(2);
+      appendFileSync(
+        txFileA,
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 't2-progress',
+        }) + '\n',
+        'utf8',
+      );
+      vi.advanceTimersByTime(10);
+      expect(h.controller.complete({ childId: childA, text: 'done-a' })).toBe(true);
+      h.controller.interrupt();
+
+      const cardsA = h.cards.filter((c) => c.update.toolCallId === 'task-a');
+      const cardsB = h.cards.filter((c) => c.update.toolCallId === 'task-b');
+      expect(cardsA.length).toBeGreaterThanOrEqual(2);
+      expect(cardsB.length).toBeGreaterThanOrEqual(1);
+      for (const card of [...cardsA, ...cardsB]) {
+        expect(card.turnId).toBe(1);
+      }
     } finally {
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;

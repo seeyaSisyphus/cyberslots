@@ -4,6 +4,7 @@ import { Check, LogOut, MoreHorizontal, Plus, RefreshCw, Trash2 } from 'lucide-r
 import {
   antigravityAccountQuotaSummary,
   antigravityAccountRowActions,
+  antigravityLoginInProgress,
   antigravityMultiAccountSupported,
   antigravityVisibleAccounts,
   type AntigravityAccountPoolSnapshot,
@@ -37,9 +38,10 @@ const TONE_TEXT_CLASS: Record<AntigravityQuotaTone, string> = {
   err: 'text-err',
 };
 
-function statusDotClass(status: AntigravityAccountView['status']): string {
-  if (status === 'ready') return 'bg-ok';
-  if (status === 'restricted' || status === 'error') return 'bg-err';
+function statusDotClass(account: AntigravityAccountView): string {
+  if (antigravityLoginInProgress(account)) return 'bg-warn';
+  if (account.status === 'ready') return 'bg-ok';
+  if (account.status === 'restricted' || account.status === 'error') return 'bg-err';
   return 'bg-warn';
 }
 
@@ -233,13 +235,20 @@ export function AntigravityAccountsCard({
   const visibleAccounts = antigravityVisibleAccounts(pool);
 
   const statusLabel = (account: AntigravityAccountView): string => {
+    if (antigravityLoginInProgress(account)) {
+      return t(account.login?.status === 'finishing' ? 'antigravityAccountLoggingInFinishing' : 'antigravityAccountLoggingIn');
+    }
     switch (account.status) {
       case 'ready': return t('antigravityAccountReady');
       case 'auth-required': return t('antigravityAccountAuthRequired');
       case 'restricted': return t(multiAccount ? 'antigravityAccountRestricted' : 'antigravityAccountRestrictedSingle');
       case 'unverified': return t('antigravityAccountUnverified');
       case 'error': return account.error ?? t('antigravityAccountError');
-      default: return account.email ? t('antigravityAccountVerifying') : pool?.refreshing ? t('quotaLoading') : t('antigravityAccountUnknown');
+      default: return account.email && account.login?.status !== 'error'
+        ? t('antigravityAccountVerifying')
+        : pool?.refreshing
+          ? t('quotaLoading')
+          : t('antigravityAccountUnknown');
     }
   };
 
@@ -282,6 +291,7 @@ export function AntigravityAccountsCard({
         <SettingGroup className={visibleAccounts.length > 6 ? 'max-h-[420px] overflow-y-auto' : ''}>
           {visibleAccounts.map((account) => {
             const { active, configured, needsLogin, showSelect, showAuthAction, showRemove } = antigravityAccountRowActions(account, pool?.activeSlot, multiAccount);
+            const loggingIn = antigravityLoginInProgress(account);
             const login = account.login;
             const loginReady = login?.status === 'ready';
             const showLogin = !loginReady && (loginSlot === account.slot || login !== undefined);
@@ -374,8 +384,8 @@ export function AntigravityAccountsCard({
                     </div>
                   )}
                 </div>
-                <div className={`mt-0.5 flex items-center gap-1.5 text-[10.5px] leading-4 ${account.status === 'restricted' || account.status === 'error' ? 'text-err' : 'text-ink-faint'}`}>
-                  <span aria-hidden="true" className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${statusDotClass(account.status)}`} />
+                <div className={`mt-0.5 flex items-center gap-1.5 text-[10.5px] leading-4 ${!loggingIn && (account.status === 'restricted' || account.status === 'error') ? 'text-err' : 'text-ink-faint'}`}>
+                  <span aria-hidden="true" className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${statusDotClass(account)}`} />
                   <span className="truncate">
                     {multiAccount && account.email ? `${t('antigravityAccountN', { n: account.slot })} · ` : ''}
                     {statusLabel(account)}

@@ -1,14 +1,14 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-17",
-  "reason": "tighten kapSubagentEvents directIngest (11->10) by routing model/progress via SubagentCardKernelController",
+  "updatedAt": "2026-11-18",
+  "reason": "refresh 3 unchanged-count direct-kernel-ingest site fingerprints after birth/prompt turnId attribution fixes in AntigravityAdapter, codexTurnStream, and opencodeSubagents",
   "files": {
     "src/main/engine/antigravity/AntigravityAdapter.ts": {
       "raw": 0,
       "terminal": 0,
       "directIngest": 30,
       "rawWireRead": 1,
-      "fingerprint": "7dbf9bd189ae190f"
+      "fingerprint": "d50e74faa5530ddd"
     },
     "src/main/engine/antigravity/antigravityAcp.ts": {
       "raw": 0,
@@ -172,7 +172,7 @@
       "raw": 0,
       "terminal": 0,
       "directIngest": 4,
-      "fingerprint": "6b554832843aa204"
+      "fingerprint": "f7b02cca0f02375b"
     },
     "src/main/engine/codex/codexWire.ts": {
       "raw": 0,
@@ -455,7 +455,7 @@
       "raw": 0,
       "terminal": 0,
       "directIngest": 1,
-      "fingerprint": "4759b7a042d332eb"
+      "fingerprint": "9f26c4d947b750f6"
     },
     "src/main/engine/opencode/subagentConfig.ts": {
       "raw": 0,

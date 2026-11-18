@@ -190,6 +190,60 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(host.textContent).toContain('额度查询中');
   });
 
+  it('多账号刷新期间（含 ready 无额度占位与旧值保留）首屏齐出全部账号卡，不一个个蹦出', async () => {
+    const fullQuota = accountPool(NOW, 0.72).accounts[0]!.quota!;
+    const firstSnap: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: NOW,
+      multiAccountSupported: true,
+      refreshing: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'a1@example.com', quota: fullQuota },
+        { slot: 2, isolated: true, configured: true, status: 'ready', email: 'a2@example.com' },
+        { slot: 3, isolated: true, configured: true, status: 'unknown', email: 'a3@example.com' },
+      ],
+    };
+    const finalSnap: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: NOW + 5000,
+      multiAccountSupported: true,
+      refreshing: false,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'a1@example.com', quota: fullQuota },
+        { slot: 2, isolated: true, configured: true, status: 'ready', email: 'a2@example.com', quota: accountPool(NOW, 0.35).accounts[0]!.quota! },
+        { slot: 3, isolated: true, configured: true, status: 'ready', email: 'a3@example.com', quota: accountPool(NOW, 0.91).accounts[0]!.quota! },
+      ],
+    };
+
+    let accountCalls = 0;
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return EMPTY_STATS;
+      if (method === 'usage.providerQuota') return [];
+      if (method === 'antigravity.accounts') {
+        accountCalls += 1;
+        return accountCalls === 1 ? firstSnap : finalSnap;
+      }
+      return null;
+    });
+
+    await renderTab();
+
+    // 首屏瞬间 3 个账号全部在位：1 号先显旧读数，2/3 号先出「额度查询中…」
+    expect(host.textContent).toContain('a1@example.com');
+    expect(host.textContent).toContain('a2@example.com');
+    expect(host.textContent).toContain('a3@example.com');
+    expect(host.textContent).toContain('72%');
+    expect(host.textContent).toContain('额度查询中');
+
+    // 1.5s 轮询拿回最终快照后原地补齐全部真实百分比
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 1_600));
+    });
+    expect(host.textContent).toContain('35%');
+    expect(host.textContent).toContain('91%');
+    expect(host.textContent).not.toContain('额度查询中');
+  });
+
   it('刷新按钮只刷新账号池，刷新中显示 BrandSpinner 并保留旧快照', async () => {
     const calls: string[] = [];
     let resolveRefresh: ((snapshot: AntigravityAccountPoolSnapshot) => void) | undefined;

@@ -14,8 +14,10 @@ import {
 } from '@shared/antigravity';
 
 import { log } from '../../log/logger';
-import { getAntigravityCatalog } from '../../engine/antigravity/antigravityCatalog';
-import { antigravityCliIdentity } from '../../engine/antigravity/resolveAntigravity';
+import {
+  antigravityCatalogKeyForSlot,
+  antigravityCatalogSupportsModel,
+} from '../../engine/antigravity/antigravityCatalog';
 import {
   antigravityChannelForModel,
   antigravityQuotaResetAt,
@@ -67,19 +69,6 @@ export interface AccountFailoverHost {
   isModelKnownUnavailable(slot: AntigravityAccountSlotId, modelId: string): boolean;
 }
 
-function catalogSupportsModel(
-  cliPath: string | undefined,
-  slot: AntigravityAccountSlotId,
-  modelId: string,
-): 'yes' | 'no' | 'unknown' {
-  const key = `${antigravityCliIdentity(cliPath)}#account-${slot}`;
-  const models = getAntigravityCatalog(key)?.models;
-  if (!models || models.length === 0) return 'unknown';
-  const targetKey = antigravityModelKey(modelId);
-  if (!targetKey) return 'unknown';
-  return models.some((m) => antigravityModelKey(m.slug) === targetKey) ? 'yes' : 'no';
-}
-
 export function pickUsableAntigravitySlot(
   host: AccountFailoverHost,
   options?: { excludeSlot?: AntigravityAccountSlotId; modelId?: string },
@@ -99,7 +88,9 @@ export function pickUsableAntigravitySlot(
   for (const slot of host.managedSlots()) {
     if (slot === options?.excludeSlot || !host.isSlotUsable(slot)) continue;
     const knownQuota = host.knownQuota(slot);
-    const catalogSupport = modelId ? catalogSupportsModel(host.cliPath(), slot, modelId) : 'unknown';
+    const catalogSupport = modelId
+      ? antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId)
+      : 'unknown';
     candidates.push({
       slot,
       unavailableRank: modelId && host.isModelKnownUnavailable(slot, modelId) ? 1 : 0,
@@ -233,7 +224,7 @@ export async function evaluateAntigravityFailover(
       else continue;
     }
     if (host.isModelKnownUnavailable(slot, modelId)) continue;
-    const catalogSupport = catalogSupportsModel(host.cliPath(), slot, modelId);
+    const catalogSupport = antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId);
     if (catalogSupport === 'no') continue;
     const knownQuota = host.knownQuota(slot);
     if (antigravityQuotaLacksChannel(knownQuota, channel)) continue;
@@ -268,7 +259,7 @@ export async function evaluateAntigravityFailover(
   for (const { slot } of candidates) {
     if (host.isDisposed()) return { kind: 'unconfirmed' };
     if (host.restricted(slot)) return { kind: 'restricted' };
-    const catalogSupport = catalogSupportsModel(host.cliPath(), slot, modelId);
+    const catalogSupport = antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId);
     const cacheSupportsModel =
       !requiresPro ||
       catalogSupport === 'yes' ||

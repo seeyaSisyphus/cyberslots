@@ -518,4 +518,29 @@ describe('WorktreeManager 空态', () => {
     });
     expect(document.body.textContent).toContain('当前筛选下没有检出');
   });
+
+  it('顶部 Segmented 筛选条挂载 seg-track / seg-pill，切项带隐形 font-semibold 占位防跳宽', async () => {
+    mockList.mockResolvedValue(listOf([checkout()]));
+    await mount();
+
+    const track = document.querySelector('.seg-track');
+    expect(track).toBeTruthy();
+    const pill = track!.querySelector('.seg-pill');
+    expect(pill).toBeTruthy();
+    expect(pill!.className).toContain('ease-spring');
+
+    const allBtn = findButton('全部');
+    const orphanBtn = findButton('只看孤儿');
+    expect(allBtn.getAttribute('data-active')).toBe('true');
+    expect(allBtn.className).toContain('font-semibold');
+    expect(allBtn.querySelector('span[aria-hidden]')?.className).toContain('font-semibold');
+    expect(orphanBtn.getAttribute('data-active')).toBe('false');
+
+    await act(async () => {
+      orphanBtn.click();
+    });
+    expect(orphanBtn.getAttribute('data-active')).toBe('true');
+    expect(orphanBtn.className).toContain('font-semibold');
+    expect(allBtn.getAttribute('data-active')).toBe('false');
+  });
 });

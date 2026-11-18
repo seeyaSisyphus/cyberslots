@@ -6,6 +6,7 @@
  */
 
 import { advanceEnvelopeCursor, type EnvelopeCursor } from '@shared/envelopeSequence';
+import { mergeRemoteRuntimeView } from '@shared/remoteRuntimePatch';
 
 import type { SessionRuntimeView } from '../rpc/protocol';
 
@@ -41,8 +42,7 @@ export function foldMobileRuntimePush(
   // `partial`（会话销毁时的 retry 清除帧）只是**半帧**：整帧替换会把该会话
   // 缓存的 models / usage 抹空，直到下次懒唤醒才有完整投影。半帧一律合并，
   // 完整投影仍整帧替换（保持既有的「缺键即清空」语义）。
-  const base = payload.partial === true ? { ...(prevView ?? ({} as SessionRuntimeView)), ...view } : view;
-  const normalized = base.retry === null ? (({ retry: _dropped, ...rest }) => rest)(base) : base;
+  const normalized = mergeRemoteRuntimeView(prevView, view, payload.partial === true);
   const merged: SessionRuntimeView =
     producerEpoch !== undefined && runtimeSeq !== undefined
       ? { ...normalized, producerEpoch, runtimeSeq }

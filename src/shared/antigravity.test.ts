@@ -10,6 +10,7 @@ import {
   antigravityCanonicalModelId,
   antigravityEffectiveQuotaChannel,
   antigravityEffortFromModelId,
+  antigravityLoginInProgress,
   antigravityModelKey,
   antigravityModelRequiresPro,
   antigravityMultiAccountSupported,
@@ -173,22 +174,37 @@ describe('antigravityAccountPoolToOmpQuota', () => {
     expect(quota.accounts[0]?.label).toBe('account1@example.com');
   });
 
-  it('已配置但额度未返回的槽先投影为 pending 卡；已失败的槽不伪装查询中', () => {
+  it('已配置但额度未返回的槽（含旧读数超期但后台正在重刷的 ready 槽）统一投影为 pending 卡；非刷新结束或已失败的槽不伪装查询中', () => {
     const quota = antigravityAccountPoolToOmpQuota({
       activeSlot: 1,
       queriedAt: 5,
       refreshing: true,
       accounts: [
         { slot: 1, isolated: false, status: 'unknown', configured: true },
-        { slot: 2, isolated: true, status: 'unknown', configured: true },
+        { slot: 2, isolated: true, status: 'ready', configured: true, email: 'slot2@example.com' },
         { slot: 3, isolated: true, status: 'auth-required', configured: true },
         { slot: 4, isolated: true, status: 'unknown', configured: false },
+        { slot: 5, isolated: true, status: 'error', configured: true, error: 'boom' },
+        { slot: 6, isolated: true, status: 'restricted', configured: true },
+        { slot: 7, isolated: true, status: 'unknown', configured: true, login: { status: 'waiting-for-code' } },
       ],
     }, { slotLabel: (slot) => `账号 ${slot}` });
     expect(quota.accounts).toEqual([
       { label: '账号 1', windows: [], pending: true },
-      { label: '账号 2', windows: [], pending: true },
+      { label: 'slot2@example.com', windows: [], pending: true },
     ]);
+
+    // refreshing 明确收尾后不再挂出无止境的「查询中」占位卡
+    const settled = antigravityAccountPoolToOmpQuota({
+      activeSlot: 1,
+      queriedAt: 5,
+      refreshing: false,
+      accounts: [
+        { slot: 1, isolated: false, status: 'unknown', configured: true },
+        { slot: 2, isolated: true, status: 'ready', configured: true },
+      ],
+    });
+    expect(settled.accounts).toEqual([]);
   });
 
   it('非隔离平台（multiAccountSupported=false）即使槽 2–4 存在快照也只投影默认账号', () => {
@@ -326,6 +342,33 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       showSelect: false,
       showAuthAction: true,
       showRemove: true,
+    });
+
+    const slot3LoggingIn = {
+      slot: 3,
+      isolated: true,
+      configured: true,
+      email: 'slot3@example.com',
+      status: 'unknown' as const,
+      login: { status: 'waiting-for-code' as const, authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?client_id=FAKE' },
+    };
+    expect(antigravityLoginInProgress(slot3LoggingIn)).toBe(true);
+    expect(antigravityAccountRowActions(slot3LoggingIn, 1, true)).toEqual({
+      active: false,
+      configured: true,
+      needsLogin: true,
+      showSelect: false,
+      showAuthAction: true,
+      showRemove: true,
+    });
+    expect(antigravitySessionSwitchOptions({
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: true,
+      accounts: [slot1Ready, slot3LoggingIn],
+    }, 1, 'gemini-3-flash').find((o) => o.slot === 3)).toMatchObject({
+      selectable: false,
+      disabledReason: 'auth-required',
     });
   });
 
@@ -827,6 +870,25 @@ describe('antigravityPoolQuotaSummary · 用量小窗通道总油箱聚合', () 
       ),
     ).toEqual({
       multiAccount: false,
+      pending: true,
+      channels: [],
+    });
+    expect(
+      antigravityPoolQuotaSummary(
+        {
+          activeSlot: 1,
+          queriedAt: 0,
+          multiAccountSupported: true,
+          refreshing: true,
+          accounts: [
+            { slot: 1, isolated: false, configured: true, status: 'ready' },
+            { slot: 2, isolated: true, configured: true, status: 'ready' },
+          ],
+        },
+        NOW,
+      ),
+    ).toEqual({
+      multiAccount: true,
       pending: true,
       channels: [],
     });

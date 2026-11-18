@@ -14,6 +14,8 @@ import { join } from 'node:path';
 import type { EngineEvent } from '@shared/types';
 
 import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from '../../../providers/antigravity/antigravityQuota';
+import { resolveProtocolProfile } from '../../ir';
+import { ANTIGRAVITY_PLUGIN } from '../../plugins/antigravity.plugin';
 import { AntigravityAdapter, type AntigravityAdapterOptions } from '../AntigravityAdapter';
 
 export const FAKE_AGENT_SESSION_ID = 'session-new';
@@ -206,6 +208,7 @@ export function createAntigravityHarness(options: AntigravityHarnessOptions): An
       probeVersion: () => '1.5.3',
       resolveSpawn: () => ({ command: process.execPath, args: [script], label: 'fake agy', installType: 'native' }),
       quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
+      protocolProfile: resolveProtocolProfile(ANTIGRAVITY_PLUGIN.protocolProfile),
       ...options.adapter,
     },
     sink,

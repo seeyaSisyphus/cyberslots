@@ -27,7 +27,7 @@
 | BP-ENG-015 | 宽松正则从任意输出嗅出 task id，前台命令被误标后台并卡死 rail | 1 | engine | 回执只认输出头锚定的 `<session>/task-<id>`、仅 execute 入账；终态/取消同源清账 | ✅ 单测锚点 | 2026-11-14 |
 | BP-ENG-016 | 后台自动任务用 force 查询绕过粘性暂停，周期性弹 OAuth 并重复触发同周期动作 | 1 | engine | 后台路径只走非 force 查询；鉴权失效回报粘性暂停；同资源串行队列去重 | ✅ 单测锚点 | 2026-11-15 |
 | BP-ENG-017 | 取消终态通知未识别，后台账本永挂、等待队列不自动发出 | 1 | engine | 终态回执枚举 finished / was canceled 全变体并与发送者同源校验；取消态不期待接续回合 | ⚠️ 观察中 | 2026-11-15 |
-| BP-ENG-020 | 重叠回合共享单槽回合态/账本，续跑被吞且正文与用量串账 | 1 | engine | 回合态与用量按 localTurn/engineTurnId 分槽；settled 槽不再认领；迟到帧归创建回合 | ✅ 单测锚点 | 2026-11-17 |
+| BP-ENG-020 | 重叠回合共享单槽回合态/账本，续跑被吞且正文与用量串账 | 2 | engine | 回合态与用量按 localTurn/engineTurnId 分槽（K2 `spontaneousTurns` / K3 `turnSlots`）；settled 槽不再认领；后到样本进 background 池 | ✅ 单测锚点 | 2026-11-18 |
 | BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 7 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 | ✅ 单测锚点 | 2026-11-10 |
 | BP-BROWSER-006 | 截断 JSON/正文进 URLSearchParams 编码或缺右引号绕过行内脱敏 | 1 | browser | 先全量脱敏再裁尾；`{`/`[` 或无 `=` 禁转 URLSearchParams；行内正则兜底未闭合尾部引号 | ✅ 单测锚点 | 2026-11-17 |
 | BP-BROWSER-007 | 证据/挂起工具用调用意图或完成时刻代替权威状态，假截图、假当前文档、真网回退 | 1 | browser | 文档双阶段+请求时归属；截图目标页/实际 surface/clip 裁剪；hold 独立取消 | ✅ 契约 595/596 + 单测锚点 | 2026-11-17 |
@@ -50,7 +50,8 @@
 | BP-ENG-021 | 适配器启动期间服务端默认模型广播覆盖用户请求模型，setModel 失败后 failover 用错 modelId | 1 | engine | `adapter.start()` 期间缓冲 `models.update`/`thinking.update`，成功后刷新，失败后丢弃；`config_option_update` 检测 `droppedModelExpected` 跳过广播 | ✅ 单测锚点（`SessionManager.antigravity.test.ts` 冷启动 / 运行中掉级） | 2026-11-18 |
 | BP-ENG-022 | `closeSession` 无条件调用 `abortPendingDispatches`，交接切号期间中断在途 dispatch 导致第二发无法发出 | 1 | engine | `closeSession` 中先判 `handovering`，有交接意图时跳过 `abortPendingDispatches` | ✅ 单测锚点（`SessionManager.antigravity.test.ts` 运行中掉级） | 2026-11-18 |
 | BP-ENG-023 | `noteModelUnavailable` 在 `/usage` 额度查询前调用，quota check 发现 Pro 频道后清空刚记录的不可用信息 | 1 | engine | `noteModelUnavailable` 移至 `verifyFailoverSource()` 之后调用，确保额度验证不干扰模型可用性状态 | ✅ 单测锚点（`SessionManager.antigravity.test.ts` 冷启动） | 2026-11-18 |
-| BP-ENG-024 | 新增专属通道顺手改通用路径，非目标场景回放基线漂移 | 2 | engine | 专属镜像按 profile 白名单开闸、通用帧零字段回写；改动后必跑全场景回放 | ✅ 回放 + 单测锚点 | 2026-11-18 |
+| BP-ENG-024 | 回合收尾/进程退出后微任务补发 `idle`，把 `running`/`error`/`closed` 终态覆写成假空闲 | 7 | engine | 收尾一律 `emitIdle:false` + `shouldEmitIdleOnFinally` 守卫；仅无开回合且非 error/closed 才回 idle | ✅ 单测锚点（8 引擎退出/销毁） | 2026-11-18 |
+| BP-ENG-025 | 新增专属通道顺手改通用路径，非目标场景回放基线漂移 | 2 | engine | 专属镜像按 profile 白名单开闸、通用帧零字段回写；改动后必跑全场景回放 | ✅ 回放 + 单测锚点 | 2026-11-18 |
 
 ## 归档
 

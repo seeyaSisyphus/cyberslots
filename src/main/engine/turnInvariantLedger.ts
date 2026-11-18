@@ -240,6 +240,7 @@ interface SessionState {
   permissionAnswers: Map<string, PermissionAnswerRef>;
   settledTaskIds: Set<string>;
   openTaskIds: Set<string>;
+  hostTaskIds: Set<string>;
   backgroundAlive: number;
   backgroundPending: number;
   idle: boolean;
@@ -314,6 +315,7 @@ function emptySessionState(): SessionState {
     permissionAnswers: new Map(),
     settledTaskIds: new Set(),
     openTaskIds: new Set(),
+    hostTaskIds: new Set(),
     backgroundAlive: 0,
     backgroundPending: 0,
     idle: false,
@@ -704,25 +706,34 @@ export class TurnInvariantLedger {
         }
         addBounded(state.settledTaskIds, event.taskId, INVARIANT_MAX_BACKGROUND_TASKS);
         state.openTaskIds.delete(event.taskId);
+        state.hostTaskIds.delete(event.taskId);
         return;
       }
 
       case 'background.task.reset': {
         state.settledTaskIds.clear();
-        state.openTaskIds.clear();
+        // 引擎代际 reset 只清引擎拥有任务，保留 owner === 'host'（如 XAgent）活跃台账（对齐 BackgroundTaskRegistry.reset({ keepHost: true })）。
+        for (const id of [...state.openTaskIds]) {
+          if (!state.hostTaskIds.has(id)) state.openTaskIds.delete(id);
+        }
         return;
       }
 
       case 'background.task.lost': {
-        state.openTaskIds.clear();
+        for (const id of [...state.openTaskIds]) {
+          if (!state.hostTaskIds.has(id)) state.openTaskIds.delete(id);
+        }
         return;
       }
 
       case 'background.task.upsert': {
         if (isActiveBackgroundTask(event.task)) {
           addBounded(state.openTaskIds, event.task.id, INVARIANT_MAX_BACKGROUND_TASKS);
+          if (event.task.owner === 'host') state.hostTaskIds.add(event.task.id);
+          else state.hostTaskIds.delete(event.task.id);
         } else {
           state.openTaskIds.delete(event.task.id);
+          state.hostTaskIds.delete(event.task.id);
         }
         return;
       }
@@ -730,13 +741,17 @@ export class TurnInvariantLedger {
       case 'background.tasks': {
         // 先解析成新集合再替换：畸形快照不得把已有台账清空（fail-open 由 observe 兜底）。
         const nextOpenTaskIds = new Set<string>();
+        const nextHostTaskIds = new Set<string>();
         for (const task of event.snapshot.tasks) {
           if (isActiveBackgroundTask(task)) {
             addBounded(nextOpenTaskIds, task.id, INVARIANT_MAX_BACKGROUND_TASKS);
+            if (task.owner === 'host') nextHostTaskIds.add(task.id);
           }
         }
         state.openTaskIds.clear();
+        state.hostTaskIds.clear();
         for (const taskId of nextOpenTaskIds) state.openTaskIds.add(taskId);
+        for (const taskId of nextHostTaskIds) state.hostTaskIds.add(taskId);
         return;
       }
     }

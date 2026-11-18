@@ -341,6 +341,53 @@ describe('SessionPage 文档附件发送', () => {
     await act(async () => root.unmount());
   });
 
+  it('agy 会话下从「添加文件」选中图片：自动分流至图片草稿缩略图并正常发送（不报格式不支持）', async () => {
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((f: Blob) => `blob:agy-${f instanceof File ? f.name : 'img'}`);
+    URL.revokeObjectURL = vi.fn();
+    try {
+      seedDocsState();
+      useRemoteStore.setState((prev) => ({
+        sessions: prev.sessions.map((s) => (s.id === SID ? { ...s, engine: 'antigravity' } : s)),
+      }));
+      const root = createRoot(host);
+      await act(async () => {
+        root.render(<SessionPage sessionId={SID} />);
+      });
+
+      const docInput = host.querySelector('input[type="file"][accept*="application/pdf"]') as HTMLInputElement | null;
+      expect(docInput).not.toBeNull();
+
+      const imgFile = new File(['GIF89a-agy'], 'screen.gif', { type: 'image/gif' });
+      await act(async () => {
+        Object.defineProperty(docInput, 'files', { value: [imgFile], configurable: true });
+        docInput!.dispatchEvent(new Event('change', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 80));
+      });
+
+      expect(useRemoteStore.getState().toast).toBeNull();
+      expect(useRemoteStore.getState().draftDocs[SID] ?? []).toEqual([]);
+      expect(useRemoteStore.getState().draftImages[SID]).toHaveLength(1);
+      expect(useRemoteStore.getState().draftImages[SID]?.[0]?.mime).toBe('image/gif');
+
+      const sendBtn = host.querySelector('button[aria-label="发送"]') as HTMLButtonElement | null;
+      await act(async () => {
+        sendBtn?.click();
+      });
+      const sendCalls = callSpy.mock.calls.filter(([m]) => m === 'session.send');
+      expect(sendCalls.length).toBe(1);
+      const payload = sendCalls[0][1] as { attachments?: Array<{ name?: string; mime?: string; dataBase64?: string }> };
+      expect(payload.attachments?.[0]).toMatchObject({ name: 'photo-1', mime: 'image/gif' });
+      expect(payload.attachments?.[0]?.dataBase64).toBeTruthy();
+
+      await act(async () => root.unmount());
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+
   it('文档仍在读取（dataBase64 为空）时阻止发送并保留草稿', async () => {
     seedDocsState({
       draftDocs: {

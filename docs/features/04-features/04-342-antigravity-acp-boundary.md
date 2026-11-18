@@ -282,6 +282,11 @@
    - 后台自动定时任务标记 `unattendedAuto`，阻断额度耗尽与模型不可用时的自动跨账号切换（403/ToS 仍正常执行 `markRestricted` 熔断）。
    - `xagent` 派生的 Antigravity 子会话继承父会话 `antigravityAccountSlot`（经 `antigravityAccountPoolSupported` 能力谓词判定）。
 
+## 19. 统计行闭环与自起接续稳定性收口（2026-11-18）
+
+- **① 统计行按可见产出统一标记（`src/main/engine/antigravity/antigravityTurnEnd.ts`、`AntigravityAdapter.ts`）**：按「本回合是否产出可见内容」统一标记 `showStats: true`（`prepareAntigravityTurnEndMeta`），在插件 `spontaneousShowStats: false` 基线下，既修复自起接续与报错回合漏掉末尾统计行的问题，又避免空回写产生孤立空统计行。
+- **② 自起接续动态延窗与转录交接修复（`src/main/engine/antigravity/antigravityContinuation.ts`、`antigravityTranscriptWatch.ts`）**：`SelfResumedQuietMonitor` 结合本地转录水位动态延窗（`xhigh` 长思考与多步工具不再 30s 被腰斩）；修复 `CHECKPOINT` 转录回合转 ACP 静默收尾卡死、抑制期丢步及 `finishTranscriptTurn` 误吞同批后续步骤的问题。
+
 ## 行为口诀
 
 **「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**

@@ -1,5 +1,5 @@
 import { closeSync, constants, existsSync, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 import type {
   SessionMeta,
@@ -7,11 +7,10 @@ import type {
   ToolCallContent,
   WorkflowAgentTranscript,
 } from '@shared/types';
-import type { AntigravityAccountSlotId } from '@shared/antigravity';
+import { isAntigravityAccountSlot, type AntigravityAccountSlotId } from '@shared/antigravity';
 
 import { log } from '../../log/logger';
 import {
-  antigravityReadOnlySlotContext,
   collectAntigravityReadOnlySlotContexts,
   realDescendantPath,
 } from '../../swarm/swarmPath';
@@ -143,6 +142,7 @@ export function pushAntigravityStepToStream(
     }
     return;
   }
+  if (step.kind === 'checkpoint') return;
 
   const toolCallId = options.openedTools.get(step.stepIndex);
   if (!toolCallId) return;
@@ -449,7 +449,16 @@ export function antigravitySlotTranscriptContext(
   slot: AntigravityAccountSlotId | number | undefined,
   userDataDir: string | undefined,
 ): { acpArgs: string[]; env?: NodeJS.ProcessEnv } {
-  return antigravityReadOnlySlotContext(slot, userDataDir);
+  if (!isAntigravityAccountSlot(slot) || slot === 1 || !userDataDir) {
+    return { acpArgs: ['acp'] };
+  }
+  const home = join(userDataDir, 'antigravity', 'accounts', `slot-${slot}`, 'home');
+  const geminiDir = join(home, '.gemini');
+  const appDataDir = 'antigravity-cli';
+  return {
+    acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', appDataDir],
+    env: { HOME: home, USERPROFILE: home, GEMINI_HOME: geminiDir },
+  };
 }
 
 /** 枚举当前工作区及历史已初始化槽位的只读上下文（首选槽位优先，再按槽位号升序含默认槽 1）。 */
@@ -640,7 +649,7 @@ export async function readAntigravitySubagentTranscriptFile(
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
     const step = parseAntigravityTranscriptStep(trimmed);
-    if (!step || step.kind === 'system') continue;
+    if (!step || step.kind === 'system' || step.kind === 'checkpoint') continue;
 
     if (step.kind === 'planner') {
       if (step.thinking) {

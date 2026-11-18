@@ -138,6 +138,38 @@ describe('RaceAuditCard · 问题条目行内 markdown', () => {
     expect(container.querySelector('code')).toBeNull();
     expect(container.textContent).not.toContain('·');
   });
+
+  it('问题超过 5 条时仅保留右上角单一「查看报告」入口，不再在人工放行上方重复渲染', async () => {
+    const onViewArtifact = vi.fn();
+    await act(async () => {
+      root.render(
+        <RaceAuditCard
+          race={makeRace({
+            audit: {
+              passed: false,
+              issues: ['问题 1', '问题 2', '问题 3', '问题 4', '问题 5', '问题 6', '问题 7'],
+              hasBody: true,
+            },
+          })}
+          onViewArtifact={onViewArtifact}
+        />,
+      );
+    });
+
+    const viewButtons = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent?.includes('查看报告'),
+    );
+    expect(viewButtons).toHaveLength(1);
+    expect(viewButtons[0]?.textContent?.trim()).toBe('查看报告');
+    expect(container.textContent).not.toContain('查看报告 →');
+    expect(container.textContent).toContain('人工放行');
+
+    await act(async () => {
+      viewButtons[0]?.click();
+    });
+    expect(onViewArtifact).toHaveBeenCalledTimes(1);
+    expect(onViewArtifact).toHaveBeenCalledWith('audit', '审计报告');
+  });
 });
 
 /**

@@ -136,29 +136,30 @@ export default function ContextSeedEditor({
       {hasAssistantContext && (
         <div className="px-2.5 pb-2">
           <Tip content={t('raceContextModeHint')} maxWidth={320}>
-            <div className="flex items-center gap-1 rounded-lg border border-line bg-bg-panel p-0.5">
-              <button
-                type="button"
-                aria-pressed={mode === 'user-only'}
-                disabled={!enabled || !onModeChange}
-                onClick={() => onModeChange?.('user-only')}
-                className={`flex-1 rounded-md px-2 py-1 text-[11px] transition disabled:opacity-40 ${
-                  mode === 'user-only' ? 'bg-bg font-medium text-ink shadow-sm' : 'text-ink-faint hover:text-ink'
-                }`}
-              >
-                {t('raceContextModeUserOnly')}
-              </button>
-              <button
-                type="button"
-                aria-pressed={mode === 'conversation'}
-                disabled={!enabled || !onModeChange}
-                onClick={() => onModeChange?.('conversation')}
-                className={`flex-1 rounded-md px-2 py-1 text-[11px] transition disabled:opacity-40 ${
-                  mode === 'conversation' ? 'bg-bg font-medium text-ink shadow-sm' : 'text-ink-faint hover:text-ink'
-                }`}
-              >
-                {t('raceContextModeConversation')}
-              </button>
+            <div className="seg-track flex items-center gap-1 rounded-lg border border-line bg-bg-panel p-0.5">
+              {(
+                [
+                  ['user-only', 'raceContextModeUserOnly'],
+                  ['conversation', 'raceContextModeConversation'],
+                ] as const
+              ).map(([id, key]) => {
+                const active = mode === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    data-active={active}
+                    aria-pressed={active}
+                    disabled={!enabled || !onModeChange}
+                    onClick={() => onModeChange?.(id)}
+                    className={`flex-1 whitespace-nowrap rounded-md px-2 py-1 text-[11px] transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                      active ? 'seg-pill bg-bg font-semibold text-ink shadow-sm' : 'text-ink-soft enabled:hover:text-ink'
+                    }`}
+                  >
+                    {t(key)}
+                  </button>
+                );
+              })}
             </div>
           </Tip>
         </div>

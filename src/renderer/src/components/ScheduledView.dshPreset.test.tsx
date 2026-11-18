@@ -209,9 +209,9 @@ describe('ScheduledView · dsh 模式配置与保存', () => {
     fillRequired(body, '无头模式任务');
 
     await clickByText(body, 'DeepSeek Harness');
-    // 设置默认在 roster 内 → 该档高亮（选中态用 font-medium）
-    expect(presetButton(body, '极简模式').className).toContain('font-medium');
-    expect(presetButton(body, '标准模式').className).not.toContain('font-medium');
+    // 设置默认在 roster 内 → 该档高亮（选中态用 font-semibold）
+    expect(presetButton(body, '极简模式').className).toContain('font-semibold');
+    expect(presetButton(body, '标准模式').className).not.toContain('font-semibold');
 
     await clickByText(body, '保存任务');
     expect(saved).toHaveLength(1);
@@ -236,7 +236,7 @@ describe('ScheduledView · dsh 模式配置与保存', () => {
     await clickByText(body, '统一切换到');
     await clickByText(body, 'DeepSeek Harness');
     await clickByText(body, 'PTC 模式');
-    expect(presetButton(body, 'PTC 模式').className).toContain('font-medium');
+    expect(presetButton(body, 'PTC 模式').className).toContain('font-semibold');
 
     await clickByText(body, '保存任务');
     expect(saved).toHaveLength(1);
@@ -249,8 +249,8 @@ describe('ScheduledView · dsh 模式配置与保存', () => {
     setSettings({ dsh: { agentPreset: 'standard' } });
     const body = await mountEditing(task({ sessionIds: ['s1'], switchEngine: 'dsh', agentPreset: 'minimal' }));
 
-    expect(presetButton(body, '极简模式').className).toContain('font-medium');
-    expect(presetButton(body, '标准模式').className).not.toContain('font-medium');
+    expect(presetButton(body, '极简模式').className).toContain('font-semibold');
+    expect(presetButton(body, '标准模式').className).not.toContain('font-semibold');
 
     await clickByText(body, '保存任务');
     expect(saved).toHaveLength(1);
@@ -260,7 +260,7 @@ describe('ScheduledView · dsh 模式配置与保存', () => {
 
   it('编辑既有 dsh 无头任务后切离 dsh：保存载荷清除 agentPreset', async () => {
     const body = await mountEditing(task({ engine: 'dsh', agentPreset: 'minimal' }));
-    expect(presetButton(body, '极简模式').className).toContain('font-medium');
+    expect(presetButton(body, '极简模式').className).toContain('font-semibold');
 
     await clickByText(body, 'Codex');
     await clickByText(body, '保存任务');
@@ -353,5 +353,39 @@ describe('ScheduledView · 引擎选择器紧凑同构与无横向滚动条（�
     expect(shell, '必须找到定时任务表单外框').toBeTruthy();
     // 窄视口下的呼吸留白：max-w 必须扣掉 32px（左右各 16px），而不是裸 w-[800px]。
     expect(shell!.className).toContain('max-w-[calc(100vw-32px)]');
+  });
+
+  it('★ 引擎 SlideTabs 挂载 seg-track / seg-pill，选中项 data-active="true" + font-semibold 且切换时精确迁移', async () => {
+    useChatStore.setState({ cronOpen: true, cronEditTask: null, cronAttachSessionId: null });
+    const body = await mount(<ScheduledView />);
+    await clickByText(body, '新建自动任务');
+
+    const engineTrack = slideTabContainers(body).find((el) => (el.textContent ?? '').includes('Codex'));
+    expect(engineTrack, '必须找到无头任务的引擎 SlideTabs 容器').toBeTruthy();
+    expect(engineTrack!.className).toContain('seg-track');
+
+    const pill = engineTrack!.querySelector('.seg-pill');
+    expect(pill).toBeTruthy();
+    expect(pill!.className).toContain('ease-spring');
+
+    const codexBtn = [...engineTrack!.querySelectorAll('button')].find((b) =>
+      (b.textContent ?? '').includes('Codex'),
+    );
+    const dshBtn = [...engineTrack!.querySelectorAll('button')].find((b) =>
+      (b.textContent ?? '').includes('DeepSeek Harness'),
+    );
+    expect(codexBtn?.getAttribute('data-active')).toBe('true');
+    expect(codexBtn?.className).toContain('font-semibold');
+    expect(codexBtn?.querySelector('span[aria-hidden]')?.className).toContain('font-semibold');
+    expect(dshBtn?.getAttribute('data-active')).toBe('false');
+
+    await act(async () => {
+      dshBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush(2);
+
+    expect(dshBtn?.getAttribute('data-active')).toBe('true');
+    expect(dshBtn?.className).toContain('font-semibold');
+    expect(codexBtn?.getAttribute('data-active')).toBe('false');
   });
 });

@@ -91,6 +91,9 @@ export interface XAgentTaskRecord {
   error?: string;
   usage?: UsageInfo;
   costUsd?: number;
+  genMs?: number;
+  rateMs?: number;
+  rateOutput?: number;
   /** 是否已通过 Auto-Return 回传给父会话，避免重复回灌。 */
   returnedToParent?: boolean;
 }

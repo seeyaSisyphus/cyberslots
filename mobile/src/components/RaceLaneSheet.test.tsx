@@ -665,6 +665,40 @@ describe("RaceLaneSheet 人工补充指令（执行者/审计员运行中）", (
     expect(r.host.textContent ?? "").not.toContain("补充材料.pdf");
   });
 
+  it("从「添加文件」选中图片：自动分流至引导图片草稿并随 race.steer 的 images 上送", async () => {
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((f: Blob) => `blob:lane-${f instanceof File ? f.name : "img"}`);
+    URL.revokeObjectURL = vi.fn();
+    try {
+      const r = await renderSheet(RUNNING_MSGS, { race: BUILDER_RACE, role: "builder" });
+      root = r.root;
+      await clickEl(r.host.querySelector('button[aria-label="补充指令"]'));
+
+      await pickDoc(r.host, new File(["GIF89a-steer"], "参考图.gif", { type: "image/gif" }));
+      await act(async () => {
+        await new Promise((res) => setTimeout(res, 40));
+      });
+
+      expect(useRemoteStore.getState().toast).toBeNull();
+      expect(findSendButton(r.host)?.disabled).toBe(false);
+
+      await clickEl(findSendButton(r.host));
+      await act(async () => {
+        await new Promise((res) => setTimeout(res, 0));
+      });
+
+      const steerArgs = callMock.mock.calls.find(([method]) => method === "race.steer")?.[1] as SteerParams;
+      expect(steerArgs?.images).toHaveLength(1);
+      expect(steerArgs?.images?.[0]).toMatchObject({ mime: "image/gif" });
+      expect((steerArgs?.images?.[0]?.dataBase64 ?? "").length).toBeGreaterThan(0);
+      expect(steerArgs?.attachments).toBeUndefined();
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+
   it("文档附件：引擎拒绝注入时草稿保留，重试仍带同一文档", async () => {
     let failing = true;
     const r = await renderSheet(RUNNING_MSGS, {

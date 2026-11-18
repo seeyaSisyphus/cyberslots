@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -1041,6 +1041,100 @@ describe('AntigravityWarmupService', () => {
     expect(execRes).toEqual({ outcome: 'ok', modelId: 'gemini-3-flash', effort: 'high' });
     expect(loadCalls).toBe(0);
     expect(initClientInfo).toEqual({ name: 'CyberSlots', version: '0.1.0' });
+  });
+
+  it('预热 ACP 遭遇 token 刷新 TLS 握手超时报 -32000 时，不标记 authRequired', async () => {
+    const root = tempDir();
+    const account = fakeAccount(2, root);
+    const cliScript = join(root, 'fake-agy-acp.cjs');
+    writeFileSync(
+      cliScript,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const logDir = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log');
+fs.mkdirSync(logDir, { recursive: true });
+fs.writeFileSync(
+  path.join(logDir, 'acp-server-test.log'),
+  'W1118 12:43:45.919964 192 browser.go:256] token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": net/http: TLS handshake timeout\\n',
+);
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, authMethods: [] } }) + '\\n');
+  } else if (msg.method === 'session/new') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } }) + '\\n');
+  }
+});
+`,
+    );
+    chmodSync(cliScript, 0o755);
+
+    const res = await runAntigravityWarmupPrompt({
+      account,
+      cwd: root,
+      prompt: 'hi',
+      channel: 'gemini',
+      resolveSpawn: () => ({ command: process.execPath, args: [cliScript], label: 'agy', installType: 'native' }),
+    });
+    expect(res.outcome).toBe('error');
+    if (res.outcome === 'error') {
+      expect(res.authRequired).toBeUndefined();
+      expect(res.error).toContain('刷新登录态网络超时');
+    }
+  });
+
+  it('已处于 restricted 熔断态的账号槽，自动巡检与手动 runNow 均直接跳过（0 次额度探测与预热）', async () => {
+    const root = tempDir();
+    const now = 1_800_000_000_000;
+    const credDir = join(root, 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli');
+    mkdirSync(credDir, { recursive: true });
+    writeFileSync(join(credDir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'slot-2@example.com' }));
+    let usageCalls = 0;
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async () => {
+        usageCalls += 1;
+        return {
+          queriedAt: now,
+          windows: [
+            { channel: 'gemini', window: '5h', remainingFraction: 1 },
+            { channel: 'gemini', window: 'weekly', remainingFraction: 1 },
+          ],
+        };
+      },
+    });
+    pools.push(pool);
+    pool.markRestricted(2);
+
+    let warmupExecCalls = 0;
+    const svc = new AntigravityWarmupService({
+      rootDir: root,
+      getSettings: () =>
+        mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+          enabled: true,
+          slots: [2],
+          channels: { thirdParty: { enabled: false }, gemini: { enabled: true }, argon: { enabled: false } },
+        }),
+      getCliPath: () => 'agy',
+      getPool: () => pool,
+      now: () => now,
+      warmCatalog: async () => ({ ok: true, models: 0 }),
+      executePrompt: async () => {
+        warmupExecCalls += 1;
+        return { outcome: 'ok', modelId: 'gemini-3-flash' };
+      },
+    });
+    services.push(svc);
+
+    await svc.tickAuto(true);
+    await svc.runNow([2]);
+    expect(usageCalls).toBe(0);
+    expect(warmupExecCalls).toBe(0);
   });
 
 });

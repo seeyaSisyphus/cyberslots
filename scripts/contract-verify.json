@@ -2177,6 +2177,35 @@
         "src/renderer/src/components/UsageQuota.tsx",
         "src/shared/antigravity.ts"
       ]
+    },
+    "600": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/ir/turnSettlementKernel.model.test.ts",
+        "src/main/engine/ir/usageKernel.model.test.ts",
+        "src/main/engine/ir/subagentCardKernel.model.test.ts",
+        "src/main/engine/ir/ir.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/turnSettlementKernel.ts",
+        "src/main/engine/ir/usageKernel.ts",
+        "src/main/engine/turnUsage.ts",
+        "src/main/engine/ir/subagentCardKernel.ts",
+        "src/main/engine/ir/turnLifecycleKernel.ts",
+        "src/main/engine/ir/lifecycleKernel.ts"
+      ]
+    },
+    "601": {
+      "kind": "process",
+      "verify": [
+        "scripts/engine-wire-recorder.test.ts",
+        "test/conformance/engineCompatibilityBackground.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/protocolProfile.ts",
+        "scripts/engine-recorders/observer.mjs",
+        "scripts/engine-recorders/constants.mjs"
+      ]
     }
   }
 }

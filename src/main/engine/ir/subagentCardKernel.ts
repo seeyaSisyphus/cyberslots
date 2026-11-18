@@ -74,6 +74,7 @@ export interface SubagentCardKernelState {
   readonly cards: Readonly<Record<string, SubagentCardRecord>>;
   readonly settledOrder: readonly string[];
   readonly closedMeta: Readonly<Record<string, NonNullable<ToolCallContent['subagent']>>>;
+  readonly closedTurnIds: Readonly<Record<string, number>>;
   readonly lastTransitionAtMs: number;
 }
 
@@ -128,6 +129,7 @@ export function createInitialSubagentCardState(): SubagentCardKernelState {
     cards: {},
     settledOrder: [],
     closedMeta: {},
+    closedTurnIds: {},
     lastTransitionAtMs: 0,
   };
 }
@@ -301,13 +303,16 @@ function appendBoundedClosed(
   cards: Record<string, SubagentCardRecord>,
   settledOrder: readonly string[],
   closedMeta: Readonly<Record<string, NonNullable<ToolCallContent['subagent']>>>,
+  closedTurnIds: Readonly<Record<string, number>>,
   id: string,
   meta: NonNullable<ToolCallContent['subagent']> | undefined,
+  turnId: number,
   maxClosed: number,
 ): {
   cards: Record<string, SubagentCardRecord>;
   settledOrder: readonly string[];
   closedMeta: Readonly<Record<string, NonNullable<ToolCallContent['subagent']>>>;
+  closedTurnIds: Readonly<Record<string, number>>;
 } {
   const nextOrder = settledOrder.includes(id)
     ? [...settledOrder.filter((x) => x !== id), id]
@@ -315,8 +320,10 @@ function appendBoundedClosed(
   const nextClosedMeta: Record<string, NonNullable<ToolCallContent['subagent']>> = meta
     ? { ...closedMeta, [id]: meta }
     : { ...closedMeta };
+  const nextClosedTurnIds: Record<string, number> =
+    turnId > 0 ? { ...closedTurnIds, [id]: turnId } : { ...closedTurnIds };
   if (nextOrder.length <= maxClosed) {
-    return { cards, settledOrder: nextOrder, closedMeta: nextClosedMeta };
+    return { cards, settledOrder: nextOrder, closedMeta: nextClosedMeta, closedTurnIds: nextClosedTurnIds };
   }
   const excess = nextOrder.length - maxClosed;
   const evicted = nextOrder.slice(0, excess);
@@ -327,8 +334,9 @@ function appendBoundedClosed(
       delete nextCards[oldId];
     }
     delete nextClosedMeta[oldId];
+    delete nextClosedTurnIds[oldId];
   }
-  return { cards: nextCards, settledOrder: kept, closedMeta: nextClosedMeta };
+  return { cards: nextCards, settledOrder: kept, closedMeta: nextClosedMeta, closedTurnIds: nextClosedTurnIds };
 }
 
 export function reduceSubagentCardKernel(
@@ -356,6 +364,7 @@ export function reduceSubagentCardKernel(
         const nextCards = { ...state.cards };
         let nextOrder = state.settledOrder;
         let nextMeta = state.closedMeta;
+        let nextTurnIds = state.closedTurnIds;
         const frames: CanonicalFrame[] = [];
         const settledIds: string[] = [];
 
@@ -392,12 +401,15 @@ export function reduceSubagentCardKernel(
             nextCards,
             nextOrder,
             nextMeta,
+            nextTurnIds,
             id,
             meta,
+            settledRec.turnId,
             p.boundedClosedMax,
           );
           nextOrder = bounded.settledOrder;
           nextMeta = bounded.closedMeta;
+          nextTurnIds = bounded.closedTurnIds;
         }
 
         if (!changed) return noopSubagentResult(state);
@@ -406,6 +418,7 @@ export function reduceSubagentCardKernel(
             cards: nextCards,
             settledOrder: nextOrder,
             closedMeta: nextMeta,
+            closedTurnIds: nextTurnIds,
             lastTransitionAtMs: atMs,
           },
           frames,
@@ -419,6 +432,7 @@ export function reduceSubagentCardKernel(
         let nextCards = { ...state.cards };
         let nextOrder = state.settledOrder;
         let nextMeta = state.closedMeta;
+        let nextTurnIds = state.closedTurnIds;
         const frames: CanonicalFrame[] = [];
         const settledIds: string[] = [];
         const shouldEmit = signal.forceEmit ?? p.emitCancelOnInterrupt;
@@ -427,7 +441,7 @@ export function reduceSubagentCardKernel(
           if (isTerminalStatus(rec.status)) continue;
           const settledRec: SubagentCardRecord = {
             ...rec,
-            ...(signal.turnId !== undefined ? { turnId: signal.turnId } : {}),
+            turnId: rec.turnId > 0 ? rec.turnId : (signal.turnId ?? 0),
             status: 'canceled',
             isBackground: false,
             pendingCloseUntilMs: undefined,
@@ -451,13 +465,16 @@ export function reduceSubagentCardKernel(
             nextCards,
             nextOrder,
             nextMeta,
+            nextTurnIds,
             id,
             meta,
+            settledRec.turnId,
             p.boundedClosedMax,
           );
           nextCards = bounded.cards;
           nextOrder = bounded.settledOrder;
           nextMeta = bounded.closedMeta;
+          nextTurnIds = bounded.closedTurnIds;
         }
 
         if (settledIds.length === 0) return noopSubagentResult(state);
@@ -466,6 +483,7 @@ export function reduceSubagentCardKernel(
             cards: nextCards,
             settledOrder: nextOrder,
             closedMeta: nextMeta,
+            closedTurnIds: nextTurnIds,
             lastTransitionAtMs: atMs,
           },
           frames,
@@ -648,7 +666,7 @@ export function reduceSubagentCardKernel(
       const nextLine = incomingLine ?? existing.line;
       const nextRec: SubagentCardRecord = {
         ...existing,
-        ...(signal.turnId !== undefined ? { turnId: signal.turnId } : {}),
+        turnId: existing.turnId > 0 ? existing.turnId : (signal.turnId ?? existing.turnId),
         ...(signal.isBackground !== undefined ? { isBackground: signal.isBackground } : {}),
         ...(nextLine !== undefined ? { line: nextLine } : {}),
       };
@@ -710,7 +728,7 @@ export function reduceSubagentCardKernel(
       const mergedModel = mergeModelField(base, signal.model, signal.modelSource);
       const mergedRec: SubagentCardRecord = {
         ...base,
-        ...(signal.turnId !== undefined ? { turnId: signal.turnId } : {}),
+        turnId: base.turnId > 0 ? base.turnId : (signal.turnId ?? 0),
         ...(signal.title !== undefined ? { title: signal.title } : {}),
         ...(signal.agentType !== undefined ? { agentType: signal.agentType } : {}),
         ...mergedModel,
@@ -768,8 +786,10 @@ export function reduceSubagentCardKernel(
         nextCards,
         state.settledOrder,
         state.closedMeta,
+        state.closedTurnIds,
         id,
         meta,
+        settledRec.turnId,
         p.boundedClosedMax,
       );
       const frames: CanonicalFrame[] = shouldEmit
@@ -786,6 +806,7 @@ export function reduceSubagentCardKernel(
           cards: bounded.cards,
           settledOrder: bounded.settledOrder,
           closedMeta: bounded.closedMeta,
+          closedTurnIds: bounded.closedTurnIds,
           lastTransitionAtMs: atMs,
         },
         frames,
@@ -837,6 +858,11 @@ export class SubagentCardKernelController {
 
   getClosedMeta(toolCallId: string): NonNullable<ToolCallContent['subagent']> | undefined {
     return this.state.closedMeta[toolCallId];
+  }
+
+  getTurnId(toolCallId: string): number | undefined {
+    const id = this.state.cards[toolCallId]?.turnId ?? this.state.closedTurnIds[toolCallId];
+    return id !== undefined && id > 0 ? id : undefined;
   }
 
   activeCardIds(): string[] {

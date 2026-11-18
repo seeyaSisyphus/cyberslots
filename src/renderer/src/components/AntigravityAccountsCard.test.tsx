@@ -447,6 +447,65 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     expect([...singleContainer.querySelectorAll('button')].filter((b) => b.textContent?.includes('添加槽位'))).toHaveLength(0);
     expect(singleContainer.querySelectorAll('button[aria-label="移除槽位"]')).toHaveLength(0);
   });
+
+  it('带旧邮箱的失效槽位发起登录后，未完成前不得显示「已登录，额度查询中…」或「切换」按钮', async () => {
+    const expiredPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'slot1@example.com' },
+        { slot: 3, isolated: true, configured: true, status: 'auth-required', email: 'slot3@example.com' },
+      ],
+    };
+    const waitingPool: AntigravityAccountPoolSnapshot = {
+      ...expiredPool,
+      accounts: [
+        expiredPool.accounts[0]!,
+        // 即使后端或远端快照带上 status='unknown' + 旧邮箱，只要 login 在途也绝不能误报已登录
+        { slot: 3, isolated: true, configured: true, status: 'unknown', email: 'slot3@example.com', login: { status: 'waiting-for-code', authorizationUrl: url } },
+      ],
+    };
+    const finishingPool: AntigravityAccountPoolSnapshot = {
+      ...expiredPool,
+      accounts: [
+        expiredPool.accounts[0]!,
+        { slot: 3, isolated: true, configured: true, status: 'auth-required', email: 'slot3@example.com', login: { status: 'finishing', authorizationUrl: url } },
+      ],
+    };
+    const postLoginVerifyingPool: AntigravityAccountPoolSnapshot = {
+      ...expiredPool,
+      accounts: [
+        expiredPool.accounts[0]!,
+        { slot: 3, isolated: true, configured: true, status: 'unknown', email: 'slot3@example.com' },
+      ],
+    };
+    const api = mockApi({
+      antigravityAccountsGet: vi.fn(async () => expiredPool),
+      antigravityAccountLogin: vi.fn(async () => waitingPool),
+      antigravityAccountAuthSubmit: vi.fn(async () => finishingPool),
+    });
+    const container = await mount();
+    expect(container.textContent).toContain('未登录或登录已失效');
+    expect(container.textContent).not.toContain('已登录，额度查询中');
+
+    await click(container, '登录', 0);
+    expect(container.textContent).toContain('等待完成登录');
+    expect(container.textContent).not.toContain('已登录，额度查询中');
+    expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '切换')).toHaveLength(0);
+    expect(container.querySelectorAll('button[aria-label="账号更多操作"]')).toHaveLength(0);
+
+    await pasteCallback(container, 'http://localhost:1456/callback?code=FAKE_CODE');
+    await click(container, '提交登录');
+    expect(container.textContent).toContain('正在完成登录');
+    expect(container.textContent).not.toContain('已登录，额度查询中');
+    expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '切换')).toHaveLength(0);
+
+    // 真正完成 OAuth 登录并开始查询额度时，才显示「已登录，额度查询中…」
+    api.antigravityAccountsGet.mockResolvedValueOnce(postLoginVerifyingPool);
+    await clickRefresh(container);
+    expect(container.textContent).toContain('已登录，额度查询中');
+  });
 });
 
 describe('AntigravityConfigCard · 自动切号开关按平台能力显隐', () => {

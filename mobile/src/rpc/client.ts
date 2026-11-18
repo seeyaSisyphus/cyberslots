@@ -8,6 +8,7 @@
  */
 
 import type { AuthResult, Envelope, RemoteScreencastFrame } from './protocol';
+import type { RemoteResumeCursor, RemoteVisibilityResult } from '@shared/remote';
 import { REMOTE_PROTOCOL_VERSION } from './protocol';
 import { parseScreencastBinary } from './screencastBinary';
 import { BOOT_MARKS } from '@shared/bootTrace';
@@ -66,6 +67,12 @@ const HIGH_RTT_STRIKES_SLOW = 6;
  *  否则同一语义两套阈值。注意 SessionPage 另有一处 `probeAlive(1500)` 是**首屏
  *  低延迟采样**，语义不同（决定走不走整段加载），不要跟着改。 */
 const PROBE_ALIVE_TIMEOUT_MS = 6_000;
+/** 距上次收到任何服务端入站帧达到该静默时长后，僵尸 socket 概率极高，回前台探活
+ *  收窄至 1.5s，砍掉锁屏回前台面对黑洞干等 6s 的体验落差（误杀由单飞 + 1-RTT 兜底）。 */
+export const PROBE_STALE_INBOUND_MS = 45_000;
+export const PROBE_STALE_TIMEOUT_MS = 1_500;
+/** 隐藏期发起（或持续超过 2.5s 仍卡在 CONNECTING）的握手视作半唤醒期坏连接，回前台直接重开。 */
+export const HIDDEN_CONNECTING_STALE_MS = 2_500;
 export { PROBE_ALIVE_TIMEOUT_MS };
 const TIMEOUT_OVERRIDES: Record<string, number> = {
   // session.send 桌面已即时应答（prompt 后台投递、状态走事件推送）：只覆盖
@@ -398,6 +405,8 @@ interface Listeners {
   latency: Set<(ms: number | null) => void>;
   /** auth 成功响应携带的桌面中继候选列表（多归地址切换数据源）。 */
   relays: Set<(relays: string[]) => void>;
+  /** 回前台探活判死通知（用于联动 RelayFailover，避免 probe-dead 绕过 onLost 被 12s 预算扣留）。 */
+  probeDead: Set<() => void>;
 }
 
 function deviceNameFromUA(): string {
@@ -412,7 +421,7 @@ export class RpcClient {
   private ws: WebSocket | null = null;
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
-  private listeners: Listeners = { state: new Set(), refresh: new Set(), replaced: new Set(), revoked: new Set(), event: new Set(), latency: new Set(), relays: new Set() };
+  private listeners: Listeners = { state: new Set(), refresh: new Set(), replaced: new Set(), revoked: new Set(), event: new Set(), latency: new Set(), relays: new Set(), probeDead: new Set() };
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private backoffMs = 1000;
   private pingTimer: ReturnType<typeof setInterval> | undefined;
@@ -441,6 +450,13 @@ export class RpcClient {
   /** 当前 socket 建立时刻（观测：断线时算存活时长；0 = 尚未 open）。 */
   private connectedAt = 0;
   private authGeneration = 0;
+  private lastInboundAt = 0;
+  private wsCreatedAt = 0;
+  private wsCreatedWhileHidden = false;
+  private probeInFlight: { ws: WebSocket; promise: Promise<boolean> } | null = null;
+  private resumeCursor: RemoteResumeCursor | null = null;
+  private lastPingHasResume = false;
+  private canResumePred: (() => boolean) | null = null;
 
   state: ClientState = 'disconnected';
   /** 最近一次 device.ping 往返延迟（ms）；断线即 null。首页「已连接」旁显示。 */
@@ -484,6 +500,59 @@ export class RpcClient {
     this.listeners.relays.add(cb);
     return () => this.listeners.relays.delete(cb);
   }
+  /** 回前台探活判死通知（供 RelayFailover 同步置位失败态，避免滞留在老腿 12s）。 */
+  onProbeDead(cb: () => void): () => void {
+    this.listeners.probeDead.add(cb);
+    return () => this.listeners.probeDead.delete(cb);
+  }
+  /** 注入「允许走 1-RTT 游标恢复（跳过全量刷新）」判据（通常绑定 sessionsLoaded）。 */
+  setCanResume(pred: (() => boolean) | null): void {
+    this.canResumePred = pred;
+  }
+  /** 清空增量恢复游标（配对 / 解绑 / 切主机时调用）。 */
+  resetResumeCursor(): void {
+    this.resumeCursor = null;
+    this.lastPingHasResume = false;
+  }
+  /** 通知客户端页面可见性变更：隐藏时停 ping 定时器并通知桌面暂停高频流推送；
+   *  回到可见时恢复定时心跳（即时探活由 ensureForegroundConnection 承担）。 */
+  setPageVisible(visible: boolean): void {
+    if (!visible) {
+      this.stopPing();
+      if (this.isConnected() && this.state === 'ready') {
+        void this.call<RemoteVisibilityResult>('device.setVisibility', { hidden: true }, 4_000)
+          .then((res) => this.captureResumeCursor(res))
+          .catch(() => undefined);
+      }
+      return;
+    }
+    if (this.isConnected() && this.state === 'ready' && !this.pingTimer) {
+      this.pingTimer = setInterval(() => void this.pingOnce(), PING_INTERVAL_MS);
+    }
+  }
+  /** 回前台探活超时自适应：距上次收到服务端帧 ≥45s 时缩至 1.5s，否则维持 6s（契约 18）。 */
+  foregroundProbeTimeoutMs(): number {
+    if (this.lastInboundAt > 0 && Date.now() - this.lastInboundAt >= PROBE_STALE_INBOUND_MS) {
+      return PROBE_STALE_TIMEOUT_MS;
+    }
+    return PROBE_ALIVE_TIMEOUT_MS;
+  }
+  private captureResumeCursor(res: unknown): boolean {
+    if (!res || typeof res !== 'object') return false;
+    const rec = res as { hostEpoch?: unknown; seq?: unknown };
+    if (
+      typeof rec.hostEpoch === 'string' &&
+      rec.hostEpoch.length > 0 &&
+      typeof rec.seq === 'number' &&
+      Number.isInteger(rec.seq) &&
+      rec.seq >= 0
+    ) {
+      this.resumeCursor = { hostEpoch: rec.hostEpoch, seq: rec.seq };
+      return true;
+    }
+    return false;
+  }
+
   private emitRelays(relays: string[] | undefined): void {
     if (!relays || relays.length === 0) return;
     const clean = [...new Set(relays.filter((u) => typeof u === 'string' && !!u.trim()))];
@@ -511,6 +580,9 @@ export class RpcClient {
       // 行会被新腿的 host 标注 —— 自动换腿后把「VPS 的断开」记成「LAN 断开」，
       // 观测里就再也分不清是哪条腿断的（契约 224 / 方案 §2.9）。
       this.obsDisconnects = [];
+    }
+    if (hostId !== this.hostId) {
+      this.resetResumeCursor();
     }
     this.relayUrl = next;
     this.hostId = hostId;
@@ -545,6 +617,8 @@ export class RpcClient {
       this.setState('disconnected');
       return;
     }
+    this.wsCreatedAt = Date.now();
+    this.wsCreatedWhileHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
     this.ws = ws;
     // 二进制帧（screencast 画面，去 base64 税）：要求 ArrayBuffer 交付（默认 Blob 会多一次异步读）。
     ws.binaryType = 'arraybuffer';
@@ -554,16 +628,23 @@ export class RpcClient {
       this.highRttStrikes = 0;
       this.highRttSevere = false;
       this.connectedAt = Date.now();
+      this.lastInboundAt = this.connectedAt;
+      this.wsCreatedWhileHidden = false;
       mark(BOOT_MARKS.wsOpen);
       if (this.token) void this.authenticate();
       else this.setState('connecting'); // 配对页等用户提交 invite
     };
     ws.onmessage = (ev) => {
+      this.lastInboundAt = Date.now();
       if (typeof ev.data === 'string') this.handleMessage(ev.data);
       else if (ev.data instanceof ArrayBuffer) this.handleBinary(ev.data);
     };
     ws.onclose = (ev) => {
       this.ws = null;
+      this.lastInboundAt = 0;
+      this.wsCreatedAt = 0;
+      this.wsCreatedWhileHidden = false;
+      this.probeInFlight = null;
       this.stopPing();
       this.rejectAllPending('connection closed');
       this.setLatency(null);
@@ -590,6 +671,10 @@ export class RpcClient {
     this.setLatency(null);
     const ws = this.ws;
     this.ws = null;
+    this.lastInboundAt = 0;
+    this.wsCreatedAt = 0;
+    this.wsCreatedWhileHidden = false;
+    this.probeInFlight = null;
     if (ws) {
       ws.onclose = null;
       ws.onmessage = null;
@@ -625,17 +710,45 @@ export class RpcClient {
       // 回前台 ready 态可能是僵尸 socket：系统挂起期间链路已被掐死但浏览器
       // 未派发 onclose（state 仍停在 ready）。直接广播刷新会让全部 RPC 在
       // 黑洞里各耗 20s 超时，ping 要 3 次失败（约 60s）才判死重连。先短超时
-      // 探活：活着才广播全量刷新；死了立即重建连接。
-      void this.probeAlive(PROBE_ALIVE_TIMEOUT_MS).then((alive) => {
+      // 探活：活着才广播刷新或增量同步；死了立即通知 failover 并重建连接。
+      const probedWs = this.ws;
+      void this.probeAlive(this.foregroundProbeTimeoutMs()).then((alive) => {
+        if (this.ws !== probedWs) return;
         if (!alive) {
+          for (const cb of this.listeners.probeDead) cb();
           this.forceReconnect('probe-dead');
           return;
         }
-        this.emitRefresh();
+        if ((typeof document === 'undefined' || document.visibilityState === 'visible') && !this.pingTimer) {
+          this.pingTimer = setInterval(() => void this.pingOnce(), PING_INTERVAL_MS);
+        }
+        if (this.lastPingHasResume && this.canResumePred?.() === true) {
+          void this.call<RemoteVisibilityResult>('device.setVisibility', { hidden: false }, 5_000)
+            .then((res) => {
+              this.captureResumeCursor(res);
+              for (const sid of res?.dirtySessionIds ?? []) {
+                for (const cb of this.listeners.event) cb('session.invalidate', { sessionId: sid });
+              }
+            })
+            .catch(() => {
+              this.emitRefresh();
+            });
+        } else {
+          this.emitRefresh();
+        }
       });
       return;
     }
-    if (this.ws) return; // connecting/authenticating 中
+    if (this.ws) {
+      // 后台期间建连卡在 CONNECTING(0) 的半吊子握手：回前台立即作废重连，不再傻等系统握手超时。
+      if (
+        this.ws.readyState === 0 &&
+        (this.wsCreatedWhileHidden || (this.wsCreatedAt > 0 && Date.now() - this.wsCreatedAt >= HIDDEN_CONNECTING_STALE_MS))
+      ) {
+        this.forceReconnect('connect-timeout');
+      }
+      return;
+    }
     this.backoffMs = 1000;
     this.connect();
   }
@@ -675,6 +788,10 @@ export class RpcClient {
     this.backoffMs = 1000;
     const ws = this.ws;
     this.ws = null;
+    this.lastInboundAt = 0;
+    this.wsCreatedAt = 0;
+    this.wsCreatedWhileHidden = false;
+    this.probeInFlight = null;
     if (ws) {
       if (cause) this.noteDisconnect(undefined, this.connectedAt ? Date.now() - this.connectedAt : 0, cause);
       // 先摘 handlers 再 close：旧 socket 的 onclose 会异步派发，不摘会把
@@ -725,19 +842,34 @@ export class RpcClient {
   private async authenticate(): Promise<void> {
     const gen = ++this.authGeneration;
     this.setState('authenticating');
+    const canResume = !!this.resumeCursor && this.canResumePred?.() === true;
     try {
       const res = (await this.call(
         'auth',
-        { token: this.token, type: 'device', deviceName: deviceNameFromUA(), protocolVersion: REMOTE_PROTOCOL_VERSION },
+        {
+          token: this.token,
+          type: 'device',
+          deviceName: deviceNameFromUA(),
+          protocolVersion: REMOTE_PROTOCOL_VERSION,
+          ...(canResume && this.resumeCursor ? { resume: this.resumeCursor } : {}),
+        },
         DEFAULT_TIMEOUT_MS,
       )) as AuthResult;
       if (gen !== this.authGeneration) return; // 已被 peerConnected 作废
+      const hasResume = this.captureResumeCursor(res.resume);
+      this.lastPingHasResume = hasResume;
       this.deviceId = res.deviceId;
       this.emitRelays(res.relays);
       this.setState('ready');
       mark(BOOT_MARKS.authOk);
       this.startPing();
       mark(BOOT_MARKS.ready);
+      if (canResume && (res.resume?.status === 'up-to-date' || res.resume?.status === 'replayed')) {
+        for (const ev of res.resume.events ?? []) {
+          for (const cb of this.listeners.event) cb(ev.method, ev.params);
+        }
+        return;
+      }
       this.emitRefresh();
     } catch (err) {
       const code = err instanceof RpcError ? err.code : 0;
@@ -754,6 +886,7 @@ export class RpcClient {
   clearToken(): void {
     this.token = '';
     this.deviceId = '';
+    this.resetResumeCursor();
   }
 
   private rejectAllPending(msg: string): void {
@@ -962,9 +1095,13 @@ export class RpcClient {
    *  失败仍计入观测窗口：探活是「客户端自己判死」的另一条入口，漏记会让上报
    *  里的 ping 超时数与实际不符（回前台判死是锁屏场景的典型形态）。 */
   probeAlive(timeoutMs: number): Promise<boolean> {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.resolve(false);
+    if (this.probeInFlight && this.probeInFlight.ws === ws) return this.probeInFlight.promise;
     const t0 = performance.now();
-    return this.call('device.ping', undefined, timeoutMs)
-      .then(() => {
+    const promise = this.call('device.ping', undefined, timeoutMs)
+      .then((res) => {
+        this.lastPingHasResume = this.captureResumeCursor(res);
         this.pingFailures = 0;
         const rtt = Math.round(performance.now() - t0);
         this.setLatency(rtt);
@@ -977,17 +1114,25 @@ export class RpcClient {
         return true;
       })
       .catch(() => {
-        this.obsPingTimeouts += 1;
-        this.maybeReportObs();
+        if (this.ws === ws) {
+          this.obsPingTimeouts += 1;
+          this.maybeReportObs();
+        }
         return false;
+      })
+      .finally(() => {
+        if (this.probeInFlight?.promise === promise) this.probeInFlight = null;
       });
+    this.probeInFlight = { ws, promise };
+    return promise;
   }
 
   /** 单次探测兼延迟测量：RTT 记入 latencyMs（首页「已连接 · Nms」数据源）。 */
   pingOnce(): Promise<void> {
     const t0 = performance.now();
     return this.call('device.ping')
-      .then(() => {
+      .then((res) => {
+        this.lastPingHasResume = this.captureResumeCursor(res);
         this.pingFailures = 0;
         const rtt = Math.round(performance.now() - t0);
         this.setLatency(rtt);
@@ -1056,7 +1201,9 @@ export class RpcClient {
   private startPing(): void {
     this.stopPing();
     void this.pingOnce(); // 连接即测一次，首页立刻有数（不等首个间隔）
-    this.pingTimer = setInterval(() => void this.pingOnce(), PING_INTERVAL_MS);
+    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+      this.pingTimer = setInterval(() => void this.pingOnce(), PING_INTERVAL_MS);
+    }
   }
 
   private stopPing(): void {

@@ -9,7 +9,12 @@ import {
   type HostSessionEvent,
   type ProductFeatureEvent,
 } from '@shared/engineEventOwnership';
-import { foldSessionRuntime, type SessionRuntimeFoldState } from '@shared/sessionRuntimeFold';
+import {
+  encodeRuntimeFoldWirePatch,
+  foldSessionRuntime,
+  type RuntimeFoldWirePatch,
+  type SessionRuntimeFoldState,
+} from '@shared/sessionRuntimeFold';
 import type {
   AppSettings,
   EngineEvent,
@@ -34,6 +39,7 @@ import type { FoldCtx } from '@shared/messageFold';
 import type { MessageOp } from '@shared/messageOps';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { L } from '../../i18n';
+import { reconcileEngineExited } from './backgroundLivenessReconciler';
 import { log } from '../../log/logger';
 import type { NotifyOptions } from '../../notify';
 import { asCancelableEngineRetry, asContextWindowAware } from '../EngineAdapter';
@@ -602,6 +608,7 @@ export class SessionEventRouter {
 
   private handleBackgroundTaskLedgerFrame(sessionId: string, event: EngineEvent): boolean {
     if (!isBackgroundTaskEvent(event)) return false;
+    this.host.turnInvariants.observe(sessionId, this.host.sessions.get(sessionId)?.meta.engine, event);
     this.host.bgTasksFor(sessionId)?.applyEvent(event);
     return true;
   }
@@ -799,7 +806,15 @@ export class SessionEventRouter {
           this.host.bumpAdapterEpoch(s);
         }
       });
-      s.bgTasks?.markLost(L('引擎已退出，任务结果未知', 'Engine exited before the task reported a result'));
+      reconcileEngineExited(s, {
+        forward: (sid, ev) => this.host.forward(sid, ev),
+        onBackgroundCleared: (sid) => {
+          if (!this.host.turnOpen.has(sid) && this.host.deferredCompletion.has(sid)) {
+            this.host.scheduleDeferredRealize(sid);
+          }
+          this.host.queueCoordinator?.onBackgroundIdleTimeout(sid);
+        },
+      });
     }
     if (event.status === 'error' && (event.detail === 'engine-exited' || event.detail === 'spawn-failed')) {
       this.host.onIncidentTrigger?.(sessionId, 'adapter-exit', event.detail);
@@ -1340,7 +1355,7 @@ export class SessionEventRouter {
       this.host.queueCoordinator?.onUserEcho(sessionId, event.messageId);
     }
     const stamp = this.sequencer.next(sessionId, 'session');
-    let runtimePatch: Partial<SessionRuntimeFoldState> | undefined;
+    let runtimePatch: RuntimeFoldWirePatch | undefined;
     if (!foldFailed) {
       try {
         runtimePatch = this.nextRuntimePatch(sessionId, event);
@@ -1435,14 +1450,14 @@ export class SessionEventRouter {
     return envelope;
   }
 
-  private nextRuntimePatch(sessionId: string, event: EngineEvent): Partial<SessionRuntimeFoldState> | undefined {
+  private nextRuntimePatch(sessionId: string, event: EngineEvent): RuntimeFoldWirePatch | undefined {
     const meta = this.host.sessions.get(sessionId)?.meta;
     const planModeAllowed = meta ? planModeSupported(meta.engine, meta.agentPreset) : true;
     const prev = this.runtimeFolds.get(sessionId) ?? {};
     const folded = foldSessionRuntime(prev, event, { planModeAllowed });
     if (!folded.changed) return undefined;
     this.runtimeFolds.set(sessionId, folded.state);
-    return folded.patch;
+    return folded.patch ? encodeRuntimeFoldWirePatch(folded.patch) : undefined;
   }
 
   flushBatchNow(): void {

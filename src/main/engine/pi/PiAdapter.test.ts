@@ -277,9 +277,13 @@ describe('PiAdapter · 回合状态机', () => {
     const err = of(h.events, 'error').at(-1);
     expect(err?.code).toBe('pi-process-exited');
     expect(err?.transient).toBe(true);
+    const statuses = of(h.events, 'session.status');
+    const closedIdx = statuses.findIndex((event) => event.status === 'closed' && event.detail === 'engine-exited');
+    expect(closedIdx).toBeGreaterThanOrEqual(0);
+    expect(statuses.slice(closedIdx).some((event) => event.status === 'idle')).toBe(false);
   });
 
-  it('dispose：在途回合收尾（pending 不悬挂）', async () => {
+  it('dispose：在途回合收尾（pending 不悬挂，不发 error 且 closed 后不覆写 idle）', async () => {
     const h = makeAdapter();
     await h.adapter.start();
     h.events.length = 0;
@@ -289,6 +293,9 @@ describe('PiAdapter · 回合状态机', () => {
     await h.adapter.dispose();
     await done;
     expect(of(h.events, 'turn.ended')).toHaveLength(1);
+    expect(of(h.events, 'turn.ended')[0]?.stopReason).toBe('cancelled');
+    expect(of(h.events, 'error')).toHaveLength(0);
+    expect(of(h.events, 'session.status').at(-1)).toMatchObject({ status: 'closed', detail: 'disposed' });
     expect(h.channel.exited).toBe(true);
   });
 });
@@ -571,6 +578,57 @@ describe('PiAdapter · fork / 压缩 / 命令', () => {
     expect(ended[0]?.stopReason).toBe('background');
     expect(ended[0]?.backgroundKind).toBe('compact');
     expect(ended[0]?.usage?.inputTokens).toBe(30_000);
+  });
+
+  it('★ compact：RPC 在途期间收到 agent_settled 不得抢先关闭压缩回合', async () => {
+    const baseChannel = new FakePiChannel();
+    let releaseCompact!: (value: {
+      type: 'response';
+      command: string;
+      success: boolean;
+      data: Record<string, unknown>;
+    }) => void;
+    let compactStarted!: () => void;
+    const compactInFlightPromise = new Promise<void>((resolve) => {
+      compactStarted = resolve;
+    });
+    const h = makeAdapter({
+      createChannel: (opts) => {
+        const ch = baseChannel.attach(opts);
+        const origRequest = ch.request.bind(ch);
+        ch.request = (cmd, reqOpts) => {
+          if (cmd.type === 'compact') {
+            compactStarted();
+            return new Promise((resolve) => {
+              releaseCompact = resolve;
+            });
+          }
+          return origRequest(cmd, reqOpts);
+        };
+        return ch;
+      },
+    }, baseChannel);
+
+    await h.adapter.start();
+    h.events.length = 0;
+    const compactPromise = h.adapter.compact();
+    await compactInFlightPromise;
+
+    baseChannel.emit({ type: 'agent_settled', aborted: false });
+    await Promise.resolve();
+    expect(of(h.events, 'turn.ended')).toHaveLength(0);
+
+    releaseCompact({
+      type: 'response',
+      command: 'compact',
+      success: true,
+      data: { tokensBefore: 40_000, estimatedTokensAfter: 4_000 },
+    });
+    await compactPromise;
+
+    const ended = of(h.events, 'turn.ended');
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({ stopReason: 'background', backgroundKind: 'compact' });
   });
 
   it('★ compact：contextUsed 取 estimatedTokensAfter，不把 summarization 的 usage.totalTokens 当上下文占用', async () => {

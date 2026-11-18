@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
+import { useDisplayConnState } from '../hooks/useConnStateGrace';
 import { useRemoteStore } from '../store/remoteStore';
 import { useT, t, type MobileMsgKey } from '../i18n';
 import { haptics } from '../services/haptics';
@@ -33,7 +34,7 @@ export function connDotView(
  */
 export function ConnIndicator({ compact }: { compact?: boolean }): JSX.Element {
   const tLocal = useT();
-  const connState = useRemoteStore((s) => s.connState);
+  const connState = useDisplayConnState();
   const latencyMs = useRemoteStore((s) => s.latencyMs);
   const relayUrl = useRemoteStore((s) => s.relayUrl);
   const relayCandidates = useRemoteStore((s) => s.relayCandidates);

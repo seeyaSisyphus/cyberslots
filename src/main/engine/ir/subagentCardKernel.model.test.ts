@@ -177,5 +177,29 @@ describe('SubagentCardKernel (K7) model property tests', () => {
     const reopened = ctrl.submit({ kind: 'subagent.signal', phase: 'opened', toolCallId: 'split-1', turnId: 2, runEpoch: 2 });
     expect(reopened.duplicateIgnored).toBe(false);
     expect(reopened.frames).toHaveLength(1);
+    expect(ctrl.getTurnId('split-1')).toBe(2);
+  });
+
+  it('preserves birth turnId across progress, settled, and cancel-all and exposes getTurnId after close', () => {
+    const emitted: Array<{ toolCallId: string; turnId: number; status: string }> = [];
+    const ctrl = new SubagentCardKernelController(
+      { cardMode: 'patch', closeDebounceMs: 0, splitCardsSupported: false, emitCancelOnInterrupt: true },
+      (f) => {
+        if (f.kind === 'tool.upsert') {
+          emitted.push({ toolCallId: f.toolCallId, turnId: f.turnId, status: f.status ?? '' });
+        }
+      },
+    );
+
+    ctrl.submit({ kind: 'subagent.signal', phase: 'opened', toolCallId: 'bg-1', turnId: 1, title: 'Worker' });
+    ctrl.submit({ kind: 'subagent.signal', phase: 'progress', toolCallId: 'bg-1', turnId: 2, line: 'running' });
+    ctrl.submit({ kind: 'subagent.signal', phase: 'settled', toolCallId: 'bg-1', turnId: 2, status: 'completed', summary: 'done' });
+    expect(ctrl.getTurnId('bg-1')).toBe(1);
+    expect(emitted.every((f) => f.turnId === 1)).toBe(true);
+
+    ctrl.submit({ kind: 'subagent.signal', phase: 'opened', toolCallId: 'bg-2', turnId: 3, title: 'Worker 2' });
+    ctrl.submit({ kind: 'subagent.control', op: 'cancel-all', turnId: 4, cancelText: 'Interrupted' });
+    expect(ctrl.getTurnId('bg-2')).toBe(3);
+    expect(emitted.filter((f) => f.toolCallId === 'bg-2').every((f) => f.turnId === 3)).toBe(true);
   });
 });

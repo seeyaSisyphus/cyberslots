@@ -6,7 +6,7 @@
  */
 import { GitFork, ImagePlus, Maximize2, MessageCircle, RotateCcw, SlidersHorizontal, Square } from 'lucide-react';
 import { Tip } from '../Tip';
-import { type ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { type ChangeEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 
 import { BrandHero, BrandSpinner } from '../brand';
 
@@ -20,7 +20,6 @@ import EliminateButton from './EliminateButton';
 import { IconButton } from '../IconButton';
 import MessageList from '../MessageList';
 import { PastedImageTray } from '../PastedImageTray';
-import { UserBubbleCompactContext } from '../stream/leaves/userBubbleCompactContext';
 import { sliceRepairRound } from '@shared/raceTranscript';
 import { sliceInheritedHistory, type RaceHandoverReceipt } from '@shared/raceContext';
 import { isWorkStage, roleStageAccumulatedMs, type RaceRole } from '@shared/race';
@@ -64,6 +63,8 @@ export default function RaceLane({
   anchorMessageId,
   hideHeader = false,
   borderless = false,
+  headerTag,
+  headerExtra,
 }: {
   title: string;
   subtitle: string;
@@ -103,6 +104,10 @@ export default function RaceLane({
   hideHeader?: boolean;
   /** 无边框与无独立底衬（直接融入宿主卡片面板背景，避免嵌套框与内边距叠加）。 */
   borderless?: boolean;
+  /** 泳道头标题右侧轻量标签（如裁判采纳策略胶囊）；传入时由该槽位承担窄屏截断收缩。 */
+  headerTag?: ReactNode;
+  /** 右侧控制簇内的附加动作按钮位（无视忙碌与否均可达，如「重新选择策略」）。 */
+  headerExtra?: ReactNode;
 }): JSX.Element {
   const t = useT();
   const messages = useChatStore((s) => (sessionId ? s.ui[sessionId]?.messages : undefined));
@@ -302,7 +307,14 @@ export default function RaceLane({
             >
               {badge ?? title.slice(-1)}
             </span>
-            <div className="min-w-0 flex-1 truncate text-[13px] font-semibold text-ink">{title}</div>
+            {headerTag ? (
+              <>
+                <div className="shrink-0 text-[13px] font-semibold text-ink">{title}</div>
+                <div className="min-w-0 flex-1 truncate">{headerTag}</div>
+              </>
+            ) : (
+              <div className="min-w-0 flex-1 truncate text-[13px] font-semibold text-ink">{title}</div>
+            )}
             {/* 右侧状态区 shrink-0 + nowrap：长型号名下移至第二行占满整道宽度，
                 首行只留简短角色名与状态/控制按钮，永不互相挤压换行 */}
             <div className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-ink-faint">
@@ -357,6 +369,7 @@ export default function RaceLane({
                 )}
               </>
             )}
+            {headerExtra}
             {onEliminate && <EliminateButton label={title} onConfirm={onEliminate} />}
             {onTune && (
               <Tip content={t('raceTuneRoleTitle')}>
@@ -373,6 +386,7 @@ export default function RaceLane({
               <Tip content={t('raceZoom')}>
                 <button
                   onClick={onZoom}
+                  aria-label={t('raceZoom')}
                   className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                 >
                   <Maximize2 size={13} />
@@ -510,9 +524,7 @@ export default function RaceLane({
         ) : (
           <div ref={contentRef} className={`flex min-w-0 flex-col gap-3 ${borderless ? 'px-0 pt-1' : 'px-3 pt-3'} pb-6 text-[13px]`} style={{ overflowWrap: 'anywhere' }}>
             {handover && <HandoverHint handover={handover} />}
-            <UserBubbleCompactContext.Provider value={true}>
-              <MessageList sessionId={sessionId} messages={visible} />
-            </UserBubbleCompactContext.Provider>
+            <MessageList sessionId={sessionId} messages={visible} />
           </div>
         )}
       </div>

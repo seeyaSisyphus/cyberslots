@@ -10,6 +10,7 @@ import type { XAgentSettings, XAgentTaskPublicView } from '@shared/xagent';
 import { DEFAULT_XAGENT_SETTINGS } from '@shared/xagent';
 import { log } from '../log/logger';
 import { AgentsMcpProvider } from './agentsMcpProvider';
+import { buildHostBackgroundEvent, toHostBackgroundTask } from './projections';
 import { SubagentStream } from '../engine/subagentStream';
 import type {
   XAgentCatalogPort,
@@ -1070,6 +1071,10 @@ describe('XAgentService', () => {
     expect(harness.lifecycleOps).toEqual([`cancel:${child2}`, `delete:${child2}`]);
     const timedOut = store.get(task2.id)!;
     expect(timedOut.status).toBe('timed_out');
+    const hostBg = toHostBackgroundTask(timedOut);
+    expect(hostBg.status).toBe('timed_out');
+    const hostEv = buildHostBackgroundEvent(timedOut);
+    expect(hostEv).toMatchObject({ type: 'background.task.settled', status: 'timed_out', timedOut: true });
     expect(timedOut.usage).toEqual({
       inputTokens: 50_000,
       outputTokens: 2_000,
@@ -1077,6 +1082,51 @@ describe('XAgentService', () => {
       apiCalls: 5,
     });
     expect(timedOut.costUsd).toBe(0.42);
+
+    const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+    expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('propagates genMs/rateMs/rateOutput in getDerivedUsageSnapshots and picks authoritative snapshot whole-source over partial turn result', async () => {
+    harness.addParent('p-1', 'codex', 'yolo');
+    const spawned = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'kimi', prompt: 'rate check' }));
+    expect(spawned.ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    const taskId = spawned.taskId as string;
+    const childId = store.get(taskId)!.childSessionId!;
+
+    harness.usageSnapshots.set(childId, {
+      usage: { inputTokens: 800, outputTokens: 200, apiCalls: 2 },
+      costUsd: 0.12,
+      resolvedModel: 'kimi/k3.1-pro',
+      genMs: 4_000,
+      rateMs: 2_500,
+      rateOutput: 200,
+    });
+    // turn.ended 只有更小总量但带 cachedInputTokens=99；整源胜出时不得把 cachedInputTokens=99 混拼进 snapshot 源
+    harness.completeChildTurn(childId, 'done', { inputTokens: 100, outputTokens: 50, cachedInputTokens: 99, apiCalls: 1 });
+    await vi.advanceTimersByTimeAsync(3_100);
+
+    const rec = store.get(taskId)!;
+    expect(rec.status).toBe('completed');
+    expect(rec.usage).toEqual({ inputTokens: 800, outputTokens: 200, apiCalls: 2 });
+    expect(rec.usage?.cachedInputTokens).toBeUndefined();
+    expect(service.getDerivedUsageSnapshots('p-1')).toEqual([
+      {
+        derivedSessionId: childId,
+        model: 'kimi/k3.1-pro',
+        engine: 'kimi',
+        input: 800,
+        output: 200,
+        cached: 0,
+        calls: 2,
+        genMs: 4_000,
+        rateMs: 2_500,
+        rateOutput: 200,
+        costUsd: 0.12,
+        ts: rec.endedAt,
+      },
+    ]);
 
     const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
     expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);

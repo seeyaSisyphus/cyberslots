@@ -365,10 +365,13 @@ export const useRaceStore = create<RaceState>((set, get) => ({
   async adopt(strategy, comment) {
     const raceId = get().activeRaceId;
     if (!raceId) return;
-    // 乐观标记 adopt，UI 立即切到「裁判出方案中」；权威快照随事件到达。
+    // 乐观标记 adopt，UI 立即切到「裁判出方案中」并清掉上一轮裁判瞬态错误。
     set((s) => {
       const g = s.races[raceId];
-      return g ? { races: { ...s.races, [raceId]: { ...g, adopt: { strategy, comment } } } } : {};
+      return {
+        ...(g ? { races: { ...s.races, [raceId]: { ...g, adopt: { strategy, comment } } } } : {}),
+        errors: { ...s.errors, [raceId]: undefined },
+      };
     });
     await window.cyberslots.raceAdopt(raceId, strategy, comment).catch((err) => {
       rlog.error('race', 'raceAdopt ipc failed', { raceId, strategy }, err);
@@ -381,7 +384,10 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     if (!raceId) return;
     set((s) => {
       const g = s.races[raceId];
-      return g ? { races: { ...s.races, [raceId]: { ...g, annotations: [...g.annotations, annotation] } } } : {};
+      return {
+        ...(g ? { races: { ...s.races, [raceId]: { ...g, annotations: [...g.annotations, annotation] } } } : {}),
+        errors: { ...s.errors, [raceId]: undefined },
+      };
     });
     await window.cyberslots.raceRevise(raceId, annotation);
   },
@@ -524,6 +530,7 @@ export const useRaceStore = create<RaceState>((set, get) => ({
   async acceptPreJudge() {
     const raceId = get().activeRaceId;
     if (!raceId) return;
+    set((s) => ({ errors: { ...s.errors, [raceId]: undefined } }));
     await window.cyberslots.raceAcceptPreJudge(raceId).catch((err) => {
       rlog.error('race', 'raceAcceptPreJudge ipc failed', { raceId }, err);
       throw err;

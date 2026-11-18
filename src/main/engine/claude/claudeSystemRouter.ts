@@ -408,7 +408,10 @@ export class ClaudeSystemRouter {
     const isForeground = ev.isBackgrounded === false;
     if (toolUseId && !isForeground) this.host.subagents.asyncTaskIds.add(toolUseId);
     if (toolUseId && taskId) this.host.subagents.taskIdToToolUse.set(taskId, toolUseId);
-    if (toolUseId && ev.isBackgrounded === true) this.host.subagents.bgTaskToolUses.add(toolUseId);
+    if (toolUseId && ev.isBackgrounded === true) {
+      this.host.subagents.bgTaskToolUses.add(toolUseId);
+      this.host.subagents.recordBgToolTurn(toolUseId);
+    }
     if (
       toolUseId &&
       ev.isBackgrounded === true &&
@@ -417,7 +420,7 @@ export class ClaudeSystemRouter {
     ) {
       const description = ev.description;
       this.host.toolCards.emitOpen({
-        turnId: this.host.getTurnId(),
+        turnId: this.host.subagents.ownerTurnOf(toolUseId),
         toolCallId: toolUseId,
         mode: 'patch',
         ...(description && !this.host.messageRouter.emittedToolIds.has(toolUseId)

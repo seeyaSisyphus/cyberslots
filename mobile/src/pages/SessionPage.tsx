@@ -48,6 +48,7 @@ import { imageLimitForEngine } from '@shared/mobileImagePolicy';
 import { resolveVisiblePlan } from '@shared/planVisibility';
 import { racesForSession } from '@shared/raceSelect';
 import { shadowRefusalSignature } from '@shared/shadowGitNotice';
+import { isSessionArchiveBlocked } from '@shared/sessionActivity';
 import { isSwarmSnapshot } from '@shared/swarmRail';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { planModeSupported, type EngineId } from '@shared/types';
@@ -494,8 +495,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   });
 
   const bg = runtime?.bg;
-  const bgRunning = !busy && !isStarting && !!bg && bg.alive + bg.pending > 0;
-  const taskRunSettled = !!session && !busy && !(bg && bg.alive + bg.pending > 0);
+  const bgRunning = !busy && !isStarting && hasActiveBackgroundWork(bg, runtime?.backgroundTasks);
+  const taskRunSettled = !!session && !busy && !hasActiveBackgroundWork(bg, runtime?.backgroundTasks);
   const engineStarting =
     sending ||
     (!!session &&
@@ -1861,6 +1862,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         onArchiveSession={() => {
           if (session?.locked) {
             showToast(t('archiveLockedToast'));
+            return;
+          }
+          if (
+            isSessionArchiveBlocked({
+              status: session?.status ?? 'idle',
+              dispatching: Boolean(dispatching[sessionId]),
+            })
+          ) {
+            showToast(session?.status === 'starting' ? t('archiveStartingToast') : t('archiveBusyToast'));
             return;
           }
           haptics.impact('light');
