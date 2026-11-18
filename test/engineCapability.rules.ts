@@ -124,6 +124,7 @@ export const CAPABILITY_CONSUMER_FILES: readonly string[] = [
   'src/renderer/src/components/Composer.tsx',
   'src/renderer/src/store/chatStore.ts',
   'src/main/remote/rpcHandler.ts',
+  'src/main/remote/rpcSessionRoutes.ts',
   'mobile/src/pages/SessionPage.tsx',
   'mobile/src/components/SessionToolbar.tsx',
   'mobile/src/components/GoalStatusPill.tsx',
