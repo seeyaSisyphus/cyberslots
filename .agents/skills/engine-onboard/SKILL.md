@@ -69,7 +69,7 @@ description: 仅斜线命令触发（禁止 AI 自动触发）。把一个新引
     依赖**，不是同仓代码；改它 = 私自 fork，上游一升级即冲突 / 失效。官方接口（ACP 的
     `newSession.mcpServers` / profile 全局 `mcp-client`）对 cyberslots 的 web 通道都用不上
    → 正解是保持 `unsupported` + 等上游给 web 通道加官方面（**本地有源码树 ≠ 可以改它**）。
-15. **禁旁路生命周期/纯解码契约/测试私有缝**：工具与回合生命周期走 `TurnLifecycleKernel` + `ToolCardRegistry`（`npm run engine:lifecycle:guard`），Wire 解码实现 `PureWireDecoder<TRaw, TCtx> -> { intents, issues }`（`src/main/engine/ir/decoderContract.ts`），单测复用 `test/helpers/engineCompatibility/adapterTestSeams.ts`（零 `as unknown as` / `as any` / `as never` / `@ts-ignore` / `["private"]` 绕过，`npm run engine:compat:guard`）。
+15. **禁旁路生命周期/纯解码契约/测试私有缝**：入站帧必须经方言目录（`defineDialectCatalog`）全分类，方言目录外禁 `asRecord`/`isRecord`/`JSON.parse` 解析 raw wire；引擎策略差异声明在 `<id>.plugin.ts` 的 `protocolProfile: ProtocolProfile`（K1–K7 语义内核零引擎字面量分支）；工具与回合生命周期走 `TurnLifecycleKernel` + K1–K7 纯语义内核（`npm run engine:lifecycle:guard` 九项棘轮，新核驱引擎要求零存量旁路）；Wire 解码实现 `PureWireDecoder<TRaw, TCtx> -> { intents, issues }`（`src/main/engine/ir/decoderContract.ts`）；单测复用 `test/helpers/engineCompatibility/adapterTestSeams.ts`（零 `as unknown as` / `as any` / `as never` / `@ts-ignore` / `["private"]` 绕过，`npm run engine:compat:guard`）。
 ## 提取 / 收敛纪律（把「各写一遍」收敛成共享件时用）
 
 **差异三分类**（迁移前逐字段摊平，见 `references/06` 的现状快照）：
@@ -78,7 +78,7 @@ description: 仅斜线命令触发（禁止 AI 自动触发）。把一个新引
 |---|---|---|
 | **协议知识**（跑哪条命令 / 超时 / stdout 格式 / 引擎自己的 env 表 / 源码树捷径） | **参数化注入**，留在适配器 | 超时 claude 10s、omp·dsh 8s、opencode 5s；`claudeSpawnEnv`；dsh 读 package.json |
 | **真缺陷**（同一件事各写对又写错） | **顺手修掉**，写清理由 + 补测试 | omp/opencode 改 CLI 路径不作废缓存；三家异步去重不带输入键（会把 A 的结果回给问 B 的人） |
-| **刻意分叉**（产品/协议上就该不同） | **登记**（矩阵 `waived` + 机制理由，或代码注释） | omp 按设计不并入 `BackgroundLedger`；已退役引擎不保留副本 |
+| **刻意分叉**（产品/协议上就该不同） | **登记**（矩阵 `waived` + 机制理由，或 `ProtocolProfile` / 代码注释） | 早期标量账本阶段 omp 独立，现由 `ProtocolProfile.background`（`keyed` / `exemptTaskKinds` / `perJobCeilingMs`）数据化表达分叉；已退役引擎不保留副本 |
 
 **禁止沉默统一**：等价性靠「**既有测试一行不改全绿**」证明；把某家的超时/语义顺手"统一"掉，
 这份证明就没了。
@@ -104,13 +104,14 @@ grep 证据与日期。实测一句错注释（声称转录上限各家不同，
 ## 怎么跑（每阶段开始与结束都跑这三条）
 
 ```bash
-npx vitest run test/engineParity.test.ts   # 门禁：矩阵 × 源码逐面核对（硬违例必须为 0）
-npm run typecheck                          # node + web + mobile + tests 全套配置（含 AST 守卫）
-npm run test:full                          # 全量（含 mobile；日常改用 npx vitest run <file> 定向）
-npm run engine:compat:guard                # 测试私有旁路零新增守卫
-npm run engine:lifecycle:guard             # 生命周期/工具卡旁路守卫
-npm run engine:onboard:inventory           # 引擎注册面棘轮盘点
-npm run scope:check                        # 改动面边界（需先 --init 声明 allowed）
+npx vitest run test/engineParity.test.ts                         # 门禁：矩阵 × 源码逐面核对（硬违例必须为 0）
+npm run typecheck                                                # node + web + mobile + tests 全套配置（含 AST 守卫）
+npm run test:full                                                # 全量（含 mobile；日常改用 npx vitest run <file> 定向）
+npm run engine:compat:guard                                      # 测试私有旁路零新增守卫
+npm run engine:lifecycle:guard                                   # 生命周期/工具卡/IR 字面量九项旁路守卫
+npm run engine:onboard:inventory                                 # 引擎注册面棘轮盘点
+node scripts/engine-scenario-coverage.mjs --check --fail-on-drift # 场景覆盖矩阵防漂移
+npm run scope:check                                              # 改动面边界（需先 --init 声明 allowed）
 ```
 
 逐面看某个引擎对齐到哪了（新引擎接入时的填空视图）：
@@ -134,14 +135,14 @@ node .agents/skills/engine-onboard/reuse-audit.mjs                  # 复用审�
 | 阶段 | 结束时可用 | 必须产出 | 必须过的门 | 可并行子代理 |
 |---|---|---|---|---|
 | **P0 侦察** | 拿到协议事实，不写生产代码 | 协议探针（帧样本 / 能力清单 / **缺席面清单**） | **凡「引擎报了什么 / 含不含谁 / 数字是什么口径」的判断都要原始帧**（不止缺席面）：读代码与看历史落盘都会推错 —— 实测 `result.usage` 被推断为「回合累计（应含子代理）」，真机帧证明**只含主线程**；子代理卡上的 `totalTokens` 是**上下文大小**不是消费量（实测 13436 vs 真实消耗 38646）。探针输出末尾给**判定行**（假设 A / 假设 B / INCONCLUSIVE + 差额），别只堆帧让人自己看 | ✅ 每通道一个 |
-| **P1 协议层** | 能起进程、发一轮、收一轮 | `node scripts/gen-engine-template.mjs <Name>` 起骨架；`<id>WireDecoder.ts`（`PureWireDecoder`）+ `<X>Adapter.ts` + `resolve<X>.ts` + 零旁路单测（`adapterTestSeams.ts`） | 8 个必需方法全实现；`start/prompt/cancel/dispose` 单测绿；`npm run engine:lifecycle:guard` 与 `npm run engine:compat:guard` 绿 | ❌ 独占 |
-| **P2a 能力面表态** | 能力面**三态穷举**（先于注册层：能力面是注册层的语义前提） | `src/shared/engines/<id>.manifest.ts`（纯 `import type`）+ `src/shared/engineCapabilities.ts` 的 `ENGINE_CAPABILITIES` **逐面三态表态**（native + 锚点 / emulated + via+负锚点+路径锚点 / unsupported + 机制理由 + 双端 UI 收敛）；命令型面**真实现**（严禁 no-op / 静默 return） | `npm run typecheck` 绿（漏面即 `Record` / `ENGINE_MANIFESTS` 穷举红）+ `npx vitest run test/engineCapabilities.test.ts` 绿（声明↔实况 + 锚点存在性） | ❌ 独占（单文件集中） |
-| **P2b 注册层** | 引擎在选择器/设置页可见、可开会话 | `src/main/engine/plugins/<id>.plugin.ts`（`ENGINE_PLUGINS`）+ 矩阵 **33 面**（31 既有 + `capability.matrix` / `capability.consumed`）**逐格填值**（`registered` / `waived`+理由）；能读取 `EngineManifest` 的一律走 manifest，严禁新增 UI 硬编码引擎字面量 | `npm run typecheck` 绿 + `check-engine-literals` 为 0 + 门禁无硬违例（零静默漏配） | ⚠️ 仅填格子可并行 |
-| **P3 事件与兜底层** | 事件投影正确，UI 不再显示别家语义 | 39 个 `EngineEvent` 映射（经 `PureWireDecoder` + `TurnLifecycleKernel`）；**所有 fallback 面显式表态**（走默认也必须说明） | 门禁 `FACE_UNREGISTERED` / `WAIVER_STALE` 为 0；`engine-lifecycle:guard` 绿 | ✅ 事件层 / 兜底层可拆 |
-| **P4 子代理层** | 任务卡 / 过程流 / 结果三件套correct | 见 `references/03-subagent.md`：任务书捕获、过程流治理、结果落点、`receipt` vs `background` 二分；**字段级保真逐格表态**（`SUBAGENT_CARD_FIELDS`，8 字段 × 引擎，见 `@shared/engineCapabilities`） | 三件套在桌面端验过；缺席面在矩阵写 `waived` + 机制理由；字段级 native 格在 `test/conformance/capability.subagentCard.test.ts` 跑通 | ✅ 任务卡 / 过程流 / 结果 三路 |
+| **P1 协议与方言层** | 能起进程、发一轮、收一轮 | `node scripts/gen-engine-template.mjs <Name>` 起骨架 + 建 `dialect` 目录（`defineDialectCatalog`）+ `<id>WireDecoder.ts`（`PureWireDecoder`）+ `<X>Adapter.ts`（可选能力按契约 486 实现独立 Facet 接口，禁平铺回 `EngineAdapter` 主接口）+ `resolve<X>.ts` + 零旁路单测（`adapterTestSeams.ts`） | 8 个必需方法全实现；`start/prompt/cancel/dispose` 单测绿；`npm run engine:lifecycle:guard`（新核驱引擎零旁路）与 `npm run engine:compat:guard` 绿 | ❌ 独占 |
+| **P2a 能力面表态** | 能力面**三态穷举**（先于注册层：能力面是注册层的语义前提） | `src/shared/engines/<id>.manifest.ts`（纯 `import type`）+ `src/shared/engineCapabilities.ts` 的 `ENGINE_CAPABILITIES` **逐面三态表态**（native + 锚点 / emulated + via+负锚点+路径锚点 / unsupported + 机制理由 + 双端 UI 收敛）；命令型项**真实现**（严禁 no-op / 静默 return） | `npm run typecheck` 绿（漏一项即 `Record` / `ENGINE_MANIFESTS` 穷举红）+ `npx vitest run test/engineCapabilities.test.ts` 绿（声明↔实况 + 锚点存在性） | ❌ 独占（单文件集中） |
+| **P2b 注册与策略层** | 引擎在选择器/设置页可见、可开会话 | `src/main/engine/plugins/<id>.plugin.ts`（`ENGINE_PLUGINS`，含必填 `protocolProfile: ProtocolProfile` 声明 K1–K7 策略与 `background.scenarioLifecycle`，同步登记 `scripts/engine-recorders/constants.mjs`）+ 补齐 `ENGINE_PROCESS_OWNERSHIP` / `ENGINE_TURN_SETTLE_QUIET_MS` 等 `Record<EngineId,…>` 表 + 矩阵 **33 面**（30 既有注册与兜底项 + `capability.matrix` / `capability.consumed` + `registry.turnSettleQuietMs`）**逐格填值**（`registered` / `waived`+理由）；能读取 `EngineManifest` 的一律走 manifest，严禁新增 UI 硬编码引擎字面量 | `npm run typecheck` 绿 + `check-engine-literals` 为 0 + 门禁无硬违例（零静默漏配） | ⚠️ 仅填格子可并行 |
+| **P3 事件、内核与兜底层** | 事件投影正确，UI 不再显示别家语义 | `EngineStreamEvent` 映射（契约 487 三层所有权：共 51 种事件，适配器只发引擎流事件与归属自己的产品特性事件，经 K1–K7 纯语义内核与 `TurnLifecycleKernel` 收敛；多自发回合分槽、退出/销毁传 `emitIdle:false` 防覆盖终态）；**所有 fallback 项显式表态**（走默认也必须说明） | 门禁 `FACE_UNREGISTERED` / `WAIVER_STALE` 为 0；`engine:lifecycle:guard` 绿 | ✅ 事件层 / 兜底层可拆 |
+| **P4 子代理层** | 任务卡 / 过程流 / 结果三件套正确 | 见 `references/03-subagent.md`：任务书捕获、过程流治理、结果落点、`receipt` vs `background` 二分、K7 `SubagentCardKernel` 出生回合 `turnId` 锁定与契约 442 `toolPresentationOf` 判据；**字段级保真逐格表态**（`SUBAGENT_CARD_FIELDS`，9 字段 × 8 引擎，见 `@shared/engineCapabilities`） | 三件套在桌面端验过；缺席项在矩阵写 `waived` + 机制理由；字段级 native 格在 `test/conformance/capability.subagentCard.test.ts` 跑通 | ✅ 任务卡 / 过程流 / 结果 三路 |
 | **P5 双端 UI** | 移动端与桌面一致 | 卡片字段、i18n 双键、引擎名与能力统一消费 `EngineManifest` / `ENGINE_LABELS` 单一真源 | 移动端不新增手写引擎名表与引擎分支字面量；`npm run build:mobile` 绿 | ✅ 桌面 / 移动 |
-| **P6 契约锚点** | 老坑不会重演 | 见 `references/04-pitfalls.md` 的坑位清单，逐条在**该引擎测试目录内**写紧贴用例的锚点注释；**能力面锚点集中登记在 `test/conformance/capability.anchors.test.ts`**（descriptor 的 `anchor` 指向它，门禁按「文件 + 用例标题」字面量核对）；**唯一例外**：子代理卡字段面（`subagentCardFields` 与 `SUBAGENT_CARD_FIELDS`）的锚点在 `test/conformance/capability.subagentCard.test.ts`（该面按字段横切 + 按引擎纵切两条线，集中登记会让该文件职责混杂）；另在 `test/snapshot/productionComposition.smoke.test.ts` 接入 `production-composition` 装配冒烟 | 门禁锚点检查命中且未被 skip（`NATIVE_ANCHOR_MISSING` / `EMULATED_ANCHOR_MISSING` 为 0）；`engine-contract-binding` 与 `productionComposition.smoke` 绿 | ✅ 按坑位分派 |
-| **P7 收尾** | 全量强制、可提交 | 按需补文档（若用户要求）；scope 声明完整 | `typecheck` + `test` + 门禁全绿（含 `engine:compat:guard` / `engine:lifecycle:guard` / `engine:onboard:inventory`）；**无新 `legacy` 格子** | ❌ |
+| **P6 契约锚点与全链回归** | 老坑不会重演 | 见 `references/04-pitfalls.md` 的坑位清单，逐条在**该引擎测试目录内**写紧贴用例的锚点注释；**能力面锚点集中登记在 `test/conformance/capability.anchors.test.ts`**（descriptor 的 `anchor` 指向它，门禁按「文件 + 用例标题」字面量核对）；**唯一例外**：子代理卡字段（`subagentCardFields` 与 `SUBAGENT_CARD_FIELDS`）的锚点在 `test/conformance/capability.subagentCard.test.ts`（该项按字段横切 + 按引擎纵切两条线，集中登记会让该文件职责混杂）；另接入 `test/snapshot/productionComposition.smoke.test.ts`、`test/snapshot/journey.test.ts`（复合阶段回归）与 `test/snapshot/projectionParity.test.ts`（三端同构），回放断言只钉语义不变量（契约 598） | 门禁锚点检查命中且未被 skip（`NATIVE_ANCHOR_MISSING` / `EMULATED_ANCHOR_MISSING` 为 0）；`engine-contract-binding`、`productionComposition.smoke`、`journey` 与 `projectionParity` 绿 | ✅ 按坑位分派 |
+| **P7 收尾** | 全量强制、可提交 | 按需补文档（若用户要求）；scope 声明完整 | `typecheck` + `test` + 门禁全绿（含 `engine:compat:guard` / `engine:lifecycle:guard` / `engine:onboard:inventory` / `engine-scenario-coverage`）；**无新 `legacy` 格子** | ❌ |
 
 **阶段可截断**：P2 结束即「能用」（引擎可见、可开会话、无静默漏配）；
 P3 结束即「好用」；P4/P5 是「对齐」；P6 是「不返工」。
@@ -163,7 +164,7 @@ P3 结束即「好用」；P4/P5 是「对齐」；P6 是「不返工」。
 - [ ] `npm run build:mobile` 绿（移动端有独立 tsconfig，不在根 typecheck 覆盖内）
 - [ ] **能力面三态表逐面表态**（`ENGINE_CAPABILITIES`）：native 有可执行锚点、emulated 三件套齐备、unsupported 有机制理由 + 双端 UI 收敛；**命令型面无 no-op / 静默 return**（`SILENT_STUB` 门禁为 0）
 - [ ] **能力面行为 conformance**：本引擎声明 `native` 的六个先行面（用量口径 / 后台账本 / 压缩 / 提问表单 / 思考档 / 计划文档）在 `test/conformance/` 里跑通同一 fixture；`emulated` 跑通降级路径；`unsupported` 过负锚点
-- [ ] **子代理卡字段级表态**（`SUBAGENT_CARD_FIELDS`）：8 字段逐格三态（native 有锚点 / unsupported 有机制理由 + UI 收敛）；**如实断言「不产」**（`test/conformance/capability.subagentCard.test.ts`）—— 字段的「不产」多为合法态（`statsMissing` / `bgTracking` 缺省即 live），但必须**写死在表里**，防下个接入者把「协议写错」伪装成「引擎不支持」
+- [ ] **子代理卡字段级表态**（`SUBAGENT_CARD_FIELDS`）：9 字段逐格三态（native 有锚点 / unsupported 有机制理由 + UI 收敛）；**如实断言「不产」**（`test/conformance/capability.subagentCard.test.ts`）—— 字段的「不产」多为合法态（`statsMissing` / `bgTracking` 缺省即 live），但必须**写死在表里**，防下个接入者把「协议写错」伪装成「引擎不支持」
 - [ ] **假引擎演练复核**：`npx vitest run test/engineCapabilities.typecheck.test.ts` 绿（证明「新增引擎/新增面必须逐面表态」这条强制仍生效）
 - [ ] 矩阵 33 面逐格有值；每个 `waived` 都有**机制级**理由；**本引擎没有 `legacy` 格子**（已机制化：不在 `LEGACY_BASELINE_ENGINES` 基线名单里的引擎出现 legacy 格 = 硬违例 `LEGACY_NOT_FOR_NEW_ENGINE`）
 - [ ] P6 坑位锚点在该引擎测试目录内命中，且紧贴真实用例（未被 skip）
@@ -173,8 +174,8 @@ P3 结束即「好用」；P4/P5 是「对齐」；P6 是「不返工」。
 - [ ] **探针脚本收尾复跑过一次**（不是只写不跑）
 - [ ] 子代理三件套在双端验过（或矩阵 `waived` + 证据）
 - [ ] 15 条核心红线逐条自查，无一条「先欠着」
-- [ ] `src/shared/engines/<id>.manifest.ts` 与 `src/main/engine/plugins/<id>.plugin.ts` 已接入并过 `npm run engine:onboard:inventory`、`npm run engine:compat:guard`、`npm run engine:lifecycle:guard`
-- [ ] `test/snapshot/productionComposition.smoke.test.ts` 已覆盖新引擎 `basic-turn` 与交互场景
+- [ ] `src/shared/engines/<id>.manifest.ts` 与 `src/main/engine/plugins/<id>.plugin.ts`（含 `protocolProfile` 与 `background.scenarioLifecycle`）已接入并与 `scripts/engine-recorders/constants.mjs` 1:1 对齐；通过 `npm run engine:onboard:inventory`、`npm run engine:compat:guard`、`npm run engine:lifecycle:guard`（新核驱引擎零旁路）与 `node scripts/engine-scenario-coverage.mjs --check --fail-on-drift`
+- [ ] `test/snapshot/productionComposition.smoke.test.ts`、`test/snapshot/journey.test.ts` 与 `test/snapshot/projectionParity.test.ts` 已覆盖新引擎与三端同构校验
 - [ ] `npm run scope:check` 绿
 
 ## 相关分册
@@ -182,26 +183,28 @@ P3 结束即「好用」；P4/P5 是「对齐」；P6 是「不返工」。
 | 文件 | 内容 |
 |---|---|
 | `references/01-registries.md` | 待登记面清单与「有无编译期强制」 |
-| `references/02-contract.md` | `EngineAdapter` 全成员 + `EngineEvent` 全量 + 降级矩阵 |
+| `references/02-contract.md` | `EngineAdapter` 与 Facets + `EngineEvent` 三层所有权 + 降级矩阵 |
 | `references/03-subagent.md` | 子代理三件套逐字段要求（任务卡 / 过程流 / 结果） |
 | `references/04-pitfalls.md` | 13 类元坑 + 逐引擎坑索引（含 file:line 证据） |
 | `references/05-ui-parity.md` | 双端卡片字段要求 + 静默兜底点 + engineId 硬编码白名单 |
-| `references/06-current-status-semantics.md` | 七引擎逐字段**现状快照**（用量/账本/子代理流/工具卡/错误面的差异矩阵）+ **S1–S5 各批的实施结果与未做项** —— **设计新提取物前必读**；快照非契约，代码变了以代码为准 |
+| `references/06-current-status-semantics.md` | 2026-09 提取前置历史快照（S1–S5 提取物现已演进为 `src/main/engine/ir/` K1–K7 内核 + `ProtocolProfile`，仅作设计考古） |
 
 ## 已提取的共享件（新引擎接入时**直接用**，不要重写）
 
 | 模块 | 覆盖什么 | 谁在用 |
 |---|---|---|
-| `src/main/engine/toolCard.ts` | 工具卡构造（标题清洗策略 / 有值才建键 / 补算 +N−N / 虚拟路径过滤 / 空 id 守卫 / 终态防回退） | 全部 6 家 |
-| `src/main/engine/turnUsage.ts` | 三桶 → 总上行、缓存语义归一（**幂等**，但对加法不成立）、`totalTokens` 重算、`chars÷1.7`、`snapshot ≡ finish` 同源 | 全部 6 家（codex 只用纯函数层，见其导入处的说明） |
-| `src/main/engine/backgroundLedger.ts` | 后台任务账本（语义化动词 / key 幂等 / tombstone / pending TTL / **清零与登记必发快照**） | claude / codex / KAP / opencode（**omp 按设计不并入**） |
-| `src/main/engine/subagentStream.ts` | 子代理过程流组装（续写游标 / 环形窗口 / 尾沿现场读值 / 结构事件先冲刷 / 进度行 / 按 id 修补） | claude / codex / KAP / opencode |
+| `src/main/engine/toolCard.ts` | 工具卡构造（标题清洗策略 / 有值才建键 / 补算 +N−N / 虚拟路径过滤 / 空 id 守卫 / 终态防回退） | 全 8 引擎 + `ir` 内核 |
+| `src/main/engine/turnUsage.ts` | 三桶 → 总上行、缓存语义归一（**幂等**，但对加法不成立）、分回合独立账槽 `openTurn(turnId)`/`finishTurn(turnId)`/`takeBackground()`、`totalTokens` 重算、`chars÷1.7`、`snapshot ≡ finish` 同源（K3 `usageKernel` 数学核心） | 全 8 引擎 |
+| `src/main/engine/backgroundLedger.ts` | 后台任务账本（v2 —— 由 K1 `ir/backgroundKernel.ts` 纯归约器驱动；键控/豁免 kind/per-job 上限/pending TTL/tombstone 全部由 `BackgroundKernelProfile` 声明） | 全 8 引擎 |
+| `src/main/engine/subagentStream.ts` | 子代理过程流组装（续写游标 / 环形窗口 / 尾沿现场读值 / 结构事件先冲刷 / 进度行 / 按 id 修补） | `claude` / `codex` / `kimi` / `opencode` / `omp` / `dsh` / `antigravity`（仅 `pi` 无子代理） |
 | `src/shared/virtualPath.ts` | 虚拟命名空间路径判据 | 适配器 / SessionManager / changeTracker / 渲染层 |
 | `src/shared/usageSummary.ts` | 读时归一（存量行安全网）+ **渲染层/移动端可用的** `normalizeInputTokens` | 统计聚合 / 移动端 |
-| `src/main/engine/cliVersionProbe.ts` | CLI 版本探测状态机（缓存 / 失败 TTL / **输入与二进制 stat 指纹作废** / **同键 in-flight 去重** / `peek` 只读） | claude / omp / opencode / dsh / pi / kimi / qoder |
-| `src/main/engine/ir/{decoderContract,turnLifecycleKernel,protocolIssue}.ts` | 纯 Wire Decoder 契约、`TurnLifecycleKernel`（6 态 + epoch 隔离）、`ProtocolIssue` 分级上报 | 主流引擎 / ACP |
-| `src/shared/engines/*.manifest.ts` + `src/main/engine/plugins/*.plugin.ts` | 引擎静态元数据 Manifest 与主进程插件装配注册表（取代零散字面量分支） | 全引擎 |
-| `src/shared/subagentTranscript.ts` | 子代理转录文本口径：`truncateMiddle`（头+…+尾）、正文 8KB 上限、**工具入参与输出上限（2000 / 4000）**、任务书捕获与 `TASK_PROMPT_MAX` | 适配器 / 远端投影 / SessionManager |
-| `src/main/engine/turnRetry.ts` | 回合错误分类与可重试判定（**声明位 `error.code` / `error.transient` 优先于文本嗅探**） | SessionManager 唯一入口 |
+| `src/main/engine/cliVersionProbe.ts` | CLI 版本探测状态机（缓存 / 失败 TTL / **输入与二进制 stat 指纹作废** / **同键 in-flight 去重** / `peek` 只读） | `claude` / `omp` / `opencode` / `dsh` / `pi` / `antigravity` |
+| `src/main/engine/ir/index.ts` | 证据-内核全链：`dialectCatalog`（入站帧全分类）、`decoderContract`（`PureWireDecoder`）、`protocolIssue`（分级审计）、`protocolProfile`（含 `versionOverrides`）、`TurnLifecycleKernel` 与 K1–K7 纯语义内核（`backgroundKernel` / `turnSettlementKernel` 多自发槽与 `emitIdle` 抑制 / `usageKernel` / `compactionKernel` / `retryKernel` / `questionKernel` / `subagentCardKernel` 出生回合 `turnId` 锁定） | 全 8 引擎 |
+| `src/shared/engines/*.manifest.ts` + `src/main/engine/plugins/*.plugin.ts` | 引擎静态元数据 Manifest 与主进程插件装配注册表（含 `protocolProfile`，取代零散字面量分支） | 全 8 引擎 |
+| `src/main/usage/effectiveUsageCore.ts` | 四出口（`ownUsageCost` / `snapshotSessionUsage` / `turnUsageCosts` / `usageStats`）用量行归一、模型分账/计价与跨源去重唯一真源 | 用量/统计全出口 |
+| `src/main/engine/session/backgroundLivenessReconciler.ts` | 按 `ENGINE_PROCESS_OWNERSHIP`（`local-child` / `shared-server`）执行进程退出与周期性孤儿后台任务核销（不依赖手写引擎分支） | SessionManager 后台对账 |
+| `src/shared/subagentTranscript.ts` | 子代理转录文本口径：`truncateMiddle`（头+…+尾）、正文 8KB 上限、**工具入参与输出上限（2000 / 4000）**、任务书捕获（`captureTaskPrompt`）与冗余回执判据（`isReceiptRowRedundant`） | 适配器 / 远端投影 / SessionManager / 双端 UI |
+| `src/main/engine/turnRetry.ts` | 回合错误分类与可重试判定（**声明位 `error.code` / `error.transient` 与结构化瞬时码白名单优先于文本嗅探**） | SessionManager 唯一入口 |
 
 配套强制：`test/engineParity.guard.ts` 的 `DENY_RULES`（**17** 条，见红线 11）+ `test/engineParity.test.ts` 的自检（注入合成样本断言 17 条规则真会拦、正例零误报）+ `scripts/check-reuse.mjs` 的 R1（跨端/基础设施唯一真源）与 R3（移动端投影 parity）+ `test/skillDocCounts.test.ts`（**本册与 references 的活计数对账**：门禁条数 / 红线数 / 元坑数 / 矩阵面数 / 转录上限 —— 改规则或加面时它会替你发现文档里的旧数字；**只对账「数字与清单长度」**，删条目/改结论不在其覆盖内）。

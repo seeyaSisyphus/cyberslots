@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 145828,
-      "updatedAt": "2026-11-16",
-      "reason": "契约 587：ACP 会话恢复重放收敛（resume 优先 + 静默收敛后才派发 + 旁路游标补齐）"
+      "max": 147951,
+      "updatedAt": "2026-11-18",
+      "reason": "engine 域新增契约 600（回合级状态/用量分槽与收尾不覆写终态）与 601（background 场景生命周期声明与 lost 不算完成）"
     }
   },
   "history": [
@@ -56,6 +56,13 @@
       "from": 144909,
       "to": 145828,
       "reason": "契约 587：ACP 会话恢复重放收敛（resume 优先 + 静默收敛后才派发 + 旁路游标补齐）"
+    },
+    {
+      "at": "2026-11-18",
+      "file": "engine.md",
+      "from": 145828,
+      "to": 147951,
+      "reason": "engine 域新增契约 600（回合级状态/用量分槽与收尾不覆写终态）与 601（background 场景生命周期声明与 lost 不算完成）"
     }
   ]
 }
