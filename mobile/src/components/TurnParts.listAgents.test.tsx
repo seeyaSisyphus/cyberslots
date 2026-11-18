@@ -311,8 +311,7 @@ describe('手机端 ListAgents 工具行（流级）', () => {
       turnEnd(),
     ]);
 
-    const text = host.textContent ?? '';
-    expect(text).toContain('in background');
+    expect(host.querySelector('[data-badge="shell-bg"]')).toBeTruthy();
     const worked = buttonWithText('Worked');
     expect(worked, '同回合过程块必须折进 Worked for').toBeTruthy();
     await click(worked!);
