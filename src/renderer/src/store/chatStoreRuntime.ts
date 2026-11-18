@@ -16,6 +16,7 @@ import { projectQueuedAttachments } from './queueAttachments';
 import { logQueueDispatchDecision, queueDispatchBlockReason } from './queueDispatchDiagnostics';
 import {
   bumpSessionUpdatedAt,
+  clearSwarmRefreshSeq,
   isBusyStatus,
   mutateUi,
   removePendingMessage,
@@ -422,4 +423,5 @@ export function cleanupSessionRuntime(sessionId: string): void {
   clearActivityThrottle(sessionId);
   activityTerminalSessions.delete(sessionId);
   activityLatestTurn.delete(sessionId);
+  clearSwarmRefreshSeq(sessionId);
 }

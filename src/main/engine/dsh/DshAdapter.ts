@@ -1119,16 +1119,19 @@ export class DshAdapter
         // 无 prompt 在途的回合 = 引擎自发（队列里的 followup 起跑 / 他端驱动）
         // —— 合成回合包络，UI 不装死（opencode/kimi 同族处理）。
         if (!this.turnActive) this.openSpontaneousTurn();
-        this.engineTurn = evt.turn;
+        if (!this.engineTurn && evt.turn) this.engineTurn = evt.turn;
         return;
       case 'turnEnd': {
+        if (evt.turn && this.engineTurn && evt.turn !== this.engineTurn) return;
         if (evt.errorMessage) {
           this.turnSettlement.submit({ kind: 'turn.settlement', op: 'error-flagged' });
           this.kernel.ingest(decodeDshErrorFrame({ turnId: this.turnId, source: 'provider', message: evt.errorMessage }));
         }
         if (this.turnSettlement.isSpontaneous()) {
           this.finishTurn(this.cancelRequested ? 'cancelled' : this.turnHadError ? 'error' : 'background', 'task');
-          if (!this.disposed) this.kernel.ingest(decodeDshSessionStatusFrame('idle'));
+          if (this.kernel.shouldEmitIdleOnFinally(this.disposed, this.turnSettlement.isTurnActive())) {
+            this.kernel.ingest(decodeDshSessionStatusFrame('idle'));
+          }
           return;
         }
         this.finishTurn(this.stopReasonOf(evt));
@@ -1163,7 +1166,7 @@ export class DshAdapter
       }
       case 'assistantSettled': {
         // step 级 settlement（assistant/message）：实时帧丢档时的正文/usage 兜底。
-        if (evt.usage && !this.liveUsageSeen) this.applyUsage(evt.usage);
+        if (evt.usage && !this.liveUsageSeen) this.applyUsage(evt.usage, evt.turn);
         this.liveUsageSeen = false;
         if (!this.turnActive || this.cancelRequested) return;
         if (!this.liveAttempt) {
@@ -1887,7 +1890,9 @@ export class DshAdapter
         pending.wake?.();
       }
       this.pendingSteer.clear();
-      if (!this.disposed) this.kernel.ingest(decodeDshSessionStatusFrame('idle'));
+      if (this.kernel.shouldEmitIdleOnFinally(this.disposed, this.turnSettlement.isTurnActive())) {
+        this.kernel.ingest(decodeDshSessionStatusFrame('idle'));
+      }
     }
   }
 
@@ -2325,11 +2330,13 @@ export class DshAdapter
 
   /** 一次真实 API 调用的计量入账（三 input 字段互斥计数；reasoning 是
    *  output 的子集明细，不参与累加 —— 累加会重复计数）。 */
-  private applyUsage(u: DshTokenUsage): void {
-    this.turnUsage.addRaw(
-      { input: u.input, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite, output: u.output },
-      { calls: 1 },
-    );
+  private applyUsage(u: DshTokenUsage, turn?: number): void {
+    const raw = { input: u.input, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite, output: u.output };
+    if (turn && this.engineTurn && turn !== this.engineTurn) {
+      this.backgroundUsage.addRaw(raw, { calls: 1 });
+      return;
+    }
+    this.turnUsage.addRaw(raw, { calls: 1 });
     this.lastCallTotal = u.input + u.output + u.cacheRead + u.cacheWrite;
     if (this.lastCallTotal > 0) this.kernel.ingest(decodeDshUsageFrame(this.lastCallTotal, this.contextMax));
   }

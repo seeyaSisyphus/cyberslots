@@ -440,4 +440,33 @@ describe('TurnLifecycleKernel · WireDecodeResult · ShadowDualRunComparator', (
     expect(sum.mismatched).toBe(1);
     expect(mismatches).toEqual(['stopReason:error!=end_turn']);
   });
+
+  it('CanonicalLifecycleKernel 与 TurnLifecycleKernel 在多回合重叠时仅在末回合结束后回到 idle，且 shouldEmitIdleOnFinally 守住非正常终态', () => {
+    const emitted: EngineEvent[] = [];
+    const tk = new TurnLifecycleKernel({
+      sessionId: 'sess-overlap',
+      engine: 'codex',
+      emit: (e) => emitted.push(e),
+    });
+
+    tk.emitTurnStarted(1, 'user');
+    tk.emitTurnStarted(2, 'background');
+    expect(tk.hasOpenTurn()).toBe(true);
+    expect(tk.shouldEmitIdleOnFinally(false, false)).toBe(false);
+
+    tk.emitTurnEnded({ turnId: 1, stopReason: 'end_turn' });
+    expect(tk.state()).toBe('running');
+    expect(tk.hasOpenTurn()).toBe(true);
+    expect(tk.shouldEmitIdleOnFinally(false, false)).toBe(false);
+
+    tk.emitTurnEnded({ turnId: 2, stopReason: 'background' });
+    expect(tk.state()).toBe('idle');
+    expect(tk.hasOpenTurn()).toBe(false);
+    expect(tk.shouldEmitIdleOnFinally(false, false)).toBe(true);
+    expect(tk.shouldEmitIdleOnFinally(true, false)).toBe(false);
+    expect(tk.shouldEmitIdleOnFinally(false, true)).toBe(false);
+
+    tk.setStatus('error', 'boom');
+    expect(tk.shouldEmitIdleOnFinally(false, false)).toBe(false);
+  });
 });

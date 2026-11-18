@@ -38,6 +38,7 @@ export interface FileChipSegment {
   type: 'file';
   name: string;
   path: string;
+  dir?: boolean;
 }
 
 /**
@@ -78,6 +79,7 @@ export function splitFileChipMarkers(text: string, filePaths: readonly string[])
 export interface DraftFileChip {
   name: string;
   path: string;
+  dir?: boolean;
 }
 
 /**

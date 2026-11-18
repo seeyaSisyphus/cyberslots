@@ -63,6 +63,7 @@ import { PiTestDriver } from '../helpers/engineCompatibility/piDriver';
 import { createEngineEventSource, EngineTestDriver } from '../helpers/engineCompatibility/driver';
 import { createAntigravityHarness } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
 import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
+import { assertScenarioOutcome } from '../../scripts/engine-recorders/observer.mjs';
 import { asyncResultEnvelope, promptResultOk } from '../../src/main/engine/omp/fixtures/rpcSamples';
 import { OpencodeTestDriver } from '../helpers/engineCompatibility/opencodeDriver';
 
@@ -319,6 +320,15 @@ describe('omp 后台任务生命周期（真实 RPC 帧 → fold → ChangeTrack
     expect(backgroundStatus(harness.driver.events)).toHaveLength(statusesAfterSettle);
     expect(backgroundStatus(harness.driver.events).every((event) => event.alive >= 0 && event.pending >= 0)).toBe(true);
 
+    assertScenarioOutcome('background', {
+      scenario: 'background',
+      errors: 0,
+      answerErrors: [],
+      backgroundTasks: 2,
+      backgroundActive: 1,
+      lifecycleEvents: harness.driver.events,
+    }, '/tmp', 'omp');
+
     await harness.driver.settleChanges();
     const report = harness.driver.finalize();
     expect(report.violations).toEqual([]);
@@ -566,6 +576,11 @@ describe('opencode 后台任务生命周期（真实 v2 SSE → fold → ChangeT
       content: { text: 'background result body' },
     });
 
+    driver.pushEvent('session.text.delta', {
+      assistantMessageID: 'msg_fake_2',
+      ordinal: 0,
+      delta: 'background summary',
+    });
     driver.succeedTurn();
     await driver.settleChanges();
     const resumeEnd = eventsOf(driver.events, 'turn.ended').at(-1);
@@ -598,6 +613,15 @@ describe('opencode 后台任务生命周期（真实 v2 SSE → fold → ChangeT
     });
     expect(backgroundStatus(driver.events)).toHaveLength(statusesAfterSettle);
     expect(backgroundStatus(driver.events).every((event) => event.alive >= 0 && event.pending >= 0)).toBe(true);
+
+    assertScenarioOutcome('background', {
+      scenario: 'background',
+      errors: 0,
+      answerErrors: [],
+      backgroundTasks: 2,
+      backgroundActive: 1,
+      lifecycleEvents: driver.events,
+    }, '/tmp', 'opencode');
 
     await driver.settleChanges();
     const report = driver.finalize();

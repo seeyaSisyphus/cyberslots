@@ -66,4 +66,36 @@ describe('raceStore race.error 同步权威快照', () => {
     emit({ raceId: RID, ts: 2, event: { type: 'race.timer', stageAt: 5 } } as RaceEventEnvelope);
     expect(raceGetCalls).toBe(0);
   });
+
+  it('同阶段复播 race.stage 与裁判采纳/批注/初审采纳动作会清除本地 errors[raceId]', async () => {
+    useRaceStore.setState({
+      activeRaceId: RID,
+      races: { [RID]: race({ stage: 'repairing', error: '旧拦截报错' }) },
+      errors: { [RID]: '旧拦截报错' },
+    });
+    emit({ raceId: RID, ts: 3, event: { type: 'race.stage', stage: 'repairing', stageAt: 10 } });
+    expect(useRaceStore.getState().errors[RID]).toBeUndefined();
+    expect(useRaceStore.getState().stageFlash).toBeNull();
+
+    Object.assign(window.cyberslots, {
+      raceAdopt: vi.fn().mockResolvedValue(undefined),
+      raceRevise: vi.fn().mockResolvedValue(undefined),
+      raceAcceptPreJudge: vi.fn().mockResolvedValue(undefined),
+    });
+
+    useRaceStore.setState({
+      races: { [RID]: race({ stage: 'judging', finalPlan: 'p', finalPlanVersion: 1, annotations: [] }) },
+      errors: { [RID]: '裁判瞬态错误' },
+    });
+    await useRaceStore.getState().adopt('adoptA');
+    expect(useRaceStore.getState().errors[RID]).toBeUndefined();
+
+    useRaceStore.setState({ errors: { [RID]: '修订瞬态错误' } });
+    await useRaceStore.getState().revise('再改一点');
+    expect(useRaceStore.getState().errors[RID]).toBeUndefined();
+
+    useRaceStore.setState({ errors: { [RID]: '初审前错误' } });
+    await useRaceStore.getState().acceptPreJudge();
+    expect(useRaceStore.getState().errors[RID]).toBeUndefined();
+  });
 });

@@ -8,7 +8,10 @@
  *   · pending 请求在进程退出/dispose 时全部兑现（不靠重启清账）。
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { COMPACT_TOO_SMALL_ZH, PI_COMPACT_TOO_SMALL_OFFICIAL } from '@shared/compaction';
@@ -95,11 +98,26 @@ function assistantMessage(opts: {
   };
 }
 
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function makeTempSessionFile(name = 'sess-1.jsonl'): string {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-adapter-test-'));
+  tempDirs.push(dir);
+  const file = join(dir, name);
+  writeFileSync(file, '');
+  return file;
+}
+
 describe('PiAdapter · 启动与注册面', () => {
-  it('start：以 get_state 的 sessionFile 作为 engineSessionId，并投影模型/档位/命令/用量', async () => {
+  it('start：以 get_state 的已落盘 sessionFile 作为 engineSessionId，并投影模型/档位/命令/用量', async () => {
+    const sessionFile = makeTempSessionFile();
     const h = makeAdapter();
+    h.channel.stateOverride = { sessionFile };
     const { engineSessionId } = await h.adapter.start();
-    expect(engineSessionId).toBe('/tmp/pi-sessions/-work/sess-1.jsonl');
+    expect(engineSessionId).toBe(sessionFile);
     // 启动序列（无握手帧；先取状态再拉目录）。
     expect(h.channel.types()).toEqual(
       expect.arrayContaining(['get_state', 'get_available_models', 'get_available_thinking_levels', 'get_commands', 'get_session_stats']),
@@ -111,6 +129,32 @@ describe('PiAdapter · 启动与注册面', () => {
     expect(of(h.events, 'session.status').at(-1)?.status).toBe('idle');
     // 用户口径「默认 max」：未给档位时 spawn 参数即 --thinking max（Pi 按模型 clamp）。
     expect(h.channel.transportOptions?.args).toEqual(expect.arrayContaining(['--mode', 'rpc', '--thinking', 'max']));
+  });
+
+  it('★ start：get_state.sessionFile 未落盘时不返回 engineSessionId；首轮写盘后补发 session.meta', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-unflushed-'));
+    tempDirs.push(dir);
+    const sessionFile = join(dir, 'lazy-sess.jsonl');
+    const h = makeAdapter({ sessionDir: dir });
+    h.channel.stateOverride = { sessionFile };
+
+    const { engineSessionId } = await h.adapter.start();
+    expect(engineSessionId).toBe('');
+    expect(await h.adapter.forkSource()).toBeNull();
+    expect(of(h.events, 'session.meta')).toEqual([]);
+
+    const done = h.adapter.prompt('first turn');
+    await waitFor(() => h.channel.sent.some((c) => c.type === 'prompt'));
+    // 模拟 Pi 在收到首条消息时首次把会话头写入 .jsonl。
+    writeFileSync(sessionFile, '{"type":"session","id":"lazy-sess"}\n');
+    h.channel.emit({ type: 'message_start', message: { role: 'user' } });
+    h.channel.emit({ type: 'message_end', message: assistantMessage({ text: 'ok' }) });
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+
+    expect(of(h.events, 'session.meta').map((e) => e.patch.engineSessionId)).toEqual([sessionFile]);
+    expect(await h.adapter.start()).toEqual({ engineSessionId: sessionFile });
+    expect(await h.adapter.forkSource()).toEqual({ threadId: sessionFile });
   });
 
   it('默认 max：模型不支持 max 时向下收敛到最高可用档（不是硬发 max 让引擎静默 clamp）', async () => {
@@ -277,9 +321,13 @@ describe('PiAdapter · 回合状态机', () => {
     const err = of(h.events, 'error').at(-1);
     expect(err?.code).toBe('pi-process-exited');
     expect(err?.transient).toBe(true);
+    const statuses = of(h.events, 'session.status');
+    const closedIdx = statuses.findIndex((event) => event.status === 'closed' && event.detail === 'engine-exited');
+    expect(closedIdx).toBeGreaterThanOrEqual(0);
+    expect(statuses.slice(closedIdx).some((event) => event.status === 'idle')).toBe(false);
   });
 
-  it('dispose：在途回合收尾（pending 不悬挂）', async () => {
+  it('dispose：在途回合收尾（pending 不悬挂，不发 error 且 closed 后不覆写 idle）', async () => {
     const h = makeAdapter();
     await h.adapter.start();
     h.events.length = 0;
@@ -289,6 +337,9 @@ describe('PiAdapter · 回合状态机', () => {
     await h.adapter.dispose();
     await done;
     expect(of(h.events, 'turn.ended')).toHaveLength(1);
+    expect(of(h.events, 'turn.ended')[0]?.stopReason).toBe('cancelled');
+    expect(of(h.events, 'error')).toHaveLength(0);
+    expect(of(h.events, 'session.status').at(-1)).toMatchObject({ status: 'closed', detail: 'disposed' });
     expect(h.channel.exited).toBe(true);
   });
 });
@@ -573,6 +624,57 @@ describe('PiAdapter · fork / 压缩 / 命令', () => {
     expect(ended[0]?.usage?.inputTokens).toBe(30_000);
   });
 
+  it('★ compact：RPC 在途期间收到 agent_settled 不得抢先关闭压缩回合', async () => {
+    const baseChannel = new FakePiChannel();
+    let releaseCompact!: (value: {
+      type: 'response';
+      command: string;
+      success: boolean;
+      data: Record<string, unknown>;
+    }) => void;
+    let compactStarted!: () => void;
+    const compactInFlightPromise = new Promise<void>((resolve) => {
+      compactStarted = resolve;
+    });
+    const h = makeAdapter({
+      createChannel: (opts) => {
+        const ch = baseChannel.attach(opts);
+        const origRequest = ch.request.bind(ch);
+        ch.request = (cmd, reqOpts) => {
+          if (cmd.type === 'compact') {
+            compactStarted();
+            return new Promise((resolve) => {
+              releaseCompact = resolve;
+            });
+          }
+          return origRequest(cmd, reqOpts);
+        };
+        return ch;
+      },
+    }, baseChannel);
+
+    await h.adapter.start();
+    h.events.length = 0;
+    const compactPromise = h.adapter.compact();
+    await compactInFlightPromise;
+
+    baseChannel.emit({ type: 'agent_settled', aborted: false });
+    await Promise.resolve();
+    expect(of(h.events, 'turn.ended')).toHaveLength(0);
+
+    releaseCompact({
+      type: 'response',
+      command: 'compact',
+      success: true,
+      data: { tokensBefore: 40_000, estimatedTokensAfter: 4_000 },
+    });
+    await compactPromise;
+
+    const ended = of(h.events, 'turn.ended');
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({ stopReason: 'background', backgroundKind: 'compact' });
+  });
+
   it('★ compact：contextUsed 取 estimatedTokensAfter，不把 summarization 的 usage.totalTokens 当上下文占用', async () => {
     // 真实 Pi 1.4 探针：estimatedTokensAfter 与 usage.totalTokens 是两个量。
     // 旧实现拿后者当 contextUsed（912/1824 这类错水位），压缩后 get_session_stats
@@ -767,7 +869,7 @@ describe('PiAdapter · R1 回归（官方帧序）', () => {
     await h.adapter.start();
     h.events.length = 0;
     const sourcePath = '/tmp/pi-sessions/-work/sess-1.jsonl';
-    const clonePath = '/tmp/pi-sessions/-work/sess-clone.jsonl';
+    const clonePath = makeTempSessionFile('sess-clone.jsonl');
     let current = sourcePath;
     const original = h.channel.request.bind(h.channel);
     h.channel.request = (cmd, opts) => {

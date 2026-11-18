@@ -122,6 +122,23 @@ describe('computeBackgroundRailState', () => {
       },
       {
         kind: 'tool_call',
+        id: 'swarm-desktop',
+        title: 'backend-rpc',
+        toolKind: 'task',
+        status: 'in_progress',
+        content: { background: true, subagent: { agentType: 'swarm-worker' } },
+      },
+      {
+        kind: 'tool_call',
+        id: 'swarm-mobile',
+        title: 'i18n-dict',
+        toolKind: 'task',
+        status: 'in_progress',
+        background: true,
+        task: { subagent: { agentType: 'swarm-worker' } },
+      },
+      {
+        kind: 'tool_call',
         id: 'ordinary',
         title: '普通子代理',
         toolKind: 'task',

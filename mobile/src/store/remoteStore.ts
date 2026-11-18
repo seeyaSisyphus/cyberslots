@@ -506,6 +506,9 @@ interface RemoteStore extends PersistedState {
   /** 会话 → 被手动关闭的塔（Tower）行条签名（塔状态快照，见 @shared/towerRail）；
    *  塔真推进（mission 状态跃迁 / 新评审轮次）即自动恢复显示。localStorage 持久。 */
   towerDismissed: Record<string, string | undefined>;
+  /** 会话 → 被手动左滑隐藏的 Antigravity Swarm 行条签名（见 @shared/swarmRail）；
+   *  成员状态或消息板推进后自动恢复显示。localStorage 持久。 */
+  swarmDismissed: Record<string, string | undefined>;
   /** 会话 → 「打开模型选择抽屉」请求 nonce（超窗行条「换大模型」快捷入口驱动
    *  ModelEffortPicker 展开；消费即停在当前值，重复点击 +1 重开）。 */
   modelPickerRequests: Record<string, number | undefined>;
@@ -514,6 +517,8 @@ interface RemoteStore extends PersistedState {
   dismissContextOverflow: (sessionId: string, signature: string) => void;
   /** 手动关闭塔（Tower）行条（记录塔状态签名；塔真推进后自动恢复显示）。 */
   dismissTower: (sessionId: string, signature: string) => void;
+  /** 手动关闭 Swarm 行条（signature 传空串 = 撤销隐藏，清掉该会话的签名）。 */
+  dismissSwarm: (sessionId: string, signature: string) => void;
   /** 会话 → 被手动左滑隐藏的 Workflow 行条签名（工作流态势快照，见
    *  @shared/workflowRailState 的 `workflowRailSignature`）；任一工作流有真进展
    *  （成员完成 / 状态跃迁 / 新跑完一场）即自动恢复显示。localStorage 持久。 */
@@ -579,6 +584,8 @@ const SHADOW_DISMISS_KEY = 'cs.shadowRefusalDismissed';
 const CTX_OVERFLOW_DISMISS_KEY = 'cs.contextOverflowDismissed';
 /** 手动关闭塔（Tower）行条的 localStorage 键（同构于桌面端 cs.towerDismissed）。 */
 const TOWER_DISMISS_KEY = 'cs.towerDismissed';
+/** 手动关闭 Swarm 行条的 localStorage 键（同构于桌面端 cs.swarmDismissed）。 */
+const SWARM_DISMISS_KEY = 'cs.swarmDismissed';
 /** 手动关闭 Workflow 行条的 localStorage 键（同构于桌面端 cs.workflowDismissed）。 */
 const WORKFLOW_DISMISS_KEY = 'cs.workflowDismissed';
 /** 手动关闭首页赛马提示条的 localStorage 键（按赛马 id 键控，重启保留）。 */
@@ -754,6 +761,14 @@ export const useRemoteStore = create<RemoteStore>()(
         persistDismissedMap(TOWER_DISMISS_KEY, next);
         set({ towerDismissed: next });
       },
+      swarmDismissed: readDismissedMap(SWARM_DISMISS_KEY),
+      dismissSwarm: (sessionId, signature) => {
+        const next = { ...get().swarmDismissed };
+        if (signature) next[sessionId] = signature;
+        else delete next[sessionId];
+        persistDismissedMap(SWARM_DISMISS_KEY, next);
+        set({ swarmDismissed: next });
+      },
       workflowDismissed: readDismissedMap(WORKFLOW_DISMISS_KEY),
       dismissWorkflowRail: (sessionId, signature) => {
         const next = { ...get().workflowDismissed };
@@ -861,6 +876,7 @@ export const useRemoteStore = create<RemoteStore>()(
         const relayCandidates = [...new Set([relayUrl, ...(relays ?? [])].filter((u) => !!u))];
         set({ deviceToken: '', deviceId: '', relayUrl, hostId, relayCandidates });
         client.clearToken();
+        client.resetResumeCursor();
         client.configure(relayUrl, hostId, '');
         resetMobileRuntimeCursors();
         client.disconnect();
@@ -904,6 +920,7 @@ export const useRemoteStore = create<RemoteStore>()(
           void client.call('push.unregister', undefined, 5_000).catch(() => undefined);
         }
         client.clearToken();
+        client.resetResumeCursor();
         client.disconnect();
         resetMobileRuntimeCursors();
         bumpRaceWindowEpoch();
@@ -911,6 +928,7 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       refreshAll: async (reason?: string) => {
+        if (reason !== 'manual' && reason !== 'paired') autoRefreshLastAt = Date.now();
         const epoch = ++sessionListEpoch;
         const archivedEpoch = nextArchivedListEpoch();
         // 触发源归因（2026-10-08 补）：真机只测得到「有突发」（单窗 76 次被限流 ≈ 5.3/s），
@@ -1748,9 +1766,23 @@ export const useRemoteStore = create<RemoteStore>()(
             // 执行过程可见性：桌面在 tool/plan/thinking 活动时节流推送，
             // 触发三段式 refetch 拉最新消息（工具行、计划卡、思考卡）。
             const sid = String(p.sessionId);
-            if (p.reason === 'undo') get().clearStream(sid);
-            // undo 回退：清掉该会话的子代理叠加层（回退后卡内容已变，旧增量不得留存）。
-            if (p.reason === 'undo') set({ taskProgressByKey: pruneTaskProgressForSession(get().taskProgressByKey, sid) });
+            if (p.reason === 'undo') {
+              get().clearStream(sid);
+              const rt = get().runtimeBySession[sid];
+              // undo 回退：清掉该会话的子代理叠加层与 Swarm 旧快照/隐藏签名（回退后旧状态不得留存）。
+              set({
+                taskProgressByKey: pruneTaskProgressForSession(get().taskProgressByKey, sid),
+                ...(rt
+                  ? {
+                      runtimeBySession: {
+                        ...get().runtimeBySession,
+                        [sid]: { ...rt, swarmSnapshot: undefined, swarmRunning: 0 },
+                      },
+                    }
+                  : {}),
+              });
+              if (sid in get().swarmDismissed) get().dismissSwarm(sid, '');
+            }
             get().invalidateMessages(sid);
             break;
           }
@@ -1772,6 +1804,12 @@ export const useRemoteStore = create<RemoteStore>()(
             const next = foldMobileRuntimePush(p, get().runtimeBySession[String(p.sessionId)]);
             if (!next) break;
             set({ runtimeBySession: { ...get().runtimeBySession, [next.sessionId]: next.merged } });
+            if (
+              (!next.merged.swarmSnapshot || next.merged.swarmSnapshot.status === 'not-initialized') &&
+              next.sessionId in get().swarmDismissed
+            ) {
+              get().dismissSwarm(next.sessionId, '');
+            }
             clearCtxOverflowDismissIfResolved(set, get, next.sessionId, next.usage);
             break;
           }
@@ -2220,7 +2258,11 @@ let failover: RelayFailover | null = null;
 
 /** 隐藏页不探测的唯一信号源（不新增第二套三通道监听，见契约 18/§6 第 25 条）。 */
 function subscribeRelayVisibility(cb: (visible: boolean) => void): () => void {
-  const onVisibilityChange = (): void => cb(document.visibilityState === 'visible');
+  const onVisibilityChange = (): void => {
+    const visible = document.visibilityState === 'visible';
+    client.setPageVisible(visible);
+    cb(visible);
+  };
   document.addEventListener('visibilitychange', onVisibilityChange);
   return () => document.removeEventListener('visibilitychange', onVisibilityChange);
 }
@@ -2303,6 +2345,8 @@ function ensureClientWiring(): void {
       location.hash = '#pair';
     });
     client.onEvent((method, params) => useRemoteStore.getState().handleEvent(method, params));
+    client.setCanResume(() => useRemoteStore.getState().sessionsLoaded);
+    client.onProbeDead(() => failover?.onProbeDead());
     // store 层唯一决策者：状态机只经 deps 触达 client/store，便于 fake deps 单测（§5.3）。
     failover = createRelayFailover({
       snapshot: () => {
@@ -2335,12 +2379,59 @@ function ensureClientWiring(): void {
       client.ensureForegroundConnection();
       // 锁屏/切后台期间 supervisor 的计时器可能停摆：回前台按墙钟重算并接管（E8/E9）。
       failover?.onForeground();
-      // 锁屏/切后台期间定时器停摆、事件推送可能已错过：回前台立即补一次
-      // 赛马投影，避免 RacePage 停在「不存在或尚未同步」空态。
-      void useRemoteStore.getState().refreshRaces();
+      if (client.isConnected() && client.state === 'ready') {
+        void client.probeAlive(client.foregroundProbeTimeoutMs()).then((alive) => {
+          if (!alive || document.visibilityState !== 'visible') return;
+          const st = useRemoteStore.getState();
+          // 锁屏/切后台期间定时器停摆、事件推送可能已错过：按需补赛马或审批对账，避免无谓 RPC 扇出。
+          if (
+            !st.racesLoaded ||
+            st.races.some((r) => r.stage !== 'done' && r.stage !== 'config') ||
+            location.hash.startsWith('#race')
+          ) {
+            void st.refreshRaces();
+          }
+          if (st.approvals.length > 0) {
+            void st.reconcileApprovals();
+          }
+        });
+      }
     };
     // 三通道回前台对账的唯一实现（与 rpc/client 契约同源，见 hooks/useForeground）。
     subscribeForeground(onForeground);
+    const netConn = (
+      navigator as Navigator & {
+        connection?: { type?: string; addEventListener?: (t: string, cb: () => void) => void };
+      }
+    ).connection;
+    if (netConn && typeof netConn.addEventListener === 'function') {
+      let lastNetType = netConn.type;
+      netConn.addEventListener('change', () => {
+        const nextType = netConn.type;
+        if (typeof nextType !== 'string' || !nextType || nextType === 'none') return;
+        const prevType = lastNetType;
+        lastNetType = nextType;
+        if (!prevType || prevType === 'none' || nextType === prevType) return;
+        if (document.visibilityState !== 'visible') return;
+        const st = useRemoteStore.getState();
+        if (![st.relayUrl, st.hostId, st.deviceToken].every(Boolean)) return;
+        if (client.isConnected() && client.state === 'ready') {
+          void client.probeAlive(800).then((alive) => {
+            if (!alive && client.state === 'ready') {
+              failover?.onProbeDead();
+              client.forceReconnect('probe-dead');
+            }
+          });
+        } else if (
+          client.state === 'connecting' ||
+          client.state === 'authenticating' ||
+          client.state === 'reconnecting'
+        ) {
+          failover?.onProbeDead();
+          client.forceReconnect('probe-dead');
+        }
+      });
+    }
   }
   const s = useRemoteStore.getState();
   if (![s.relayUrl, s.hostId, s.deviceToken].every(Boolean)) return;

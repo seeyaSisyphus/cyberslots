@@ -22,12 +22,20 @@ import { useLinger } from '../hooks/useLinger';
 import type {
   EngineInfo,
   RemoteSessionChangeEntry,
+  RemoteSwarmBoardView,
   RemoteTowerInboxView,
   RemoteTowerSnapshot,
   SessionLocateResult,
+  WorkflowAgentTranscript,
   WorktreeMergePrecheckRpcResult,
 } from '../rpc/protocol';
-import { client, useRemoteStore, type DraftFileRef, type LocalImage as DraftImage } from '../store/remoteStore';
+import { getRuntimePushGen } from '../store/remoteRuntimePush';
+import {
+  client,
+  useRemoteStore,
+  type DraftFileRef,
+  type LocalImage as DraftImage,
+} from '../store/remoteStore';
 import { DRAFT_DOCUMENT_ACCEPT, draftDocumentsToPayload } from '../services/attachments';
 import { haptics } from '../services/haptics';
 import { addImageFiles } from '../services/images';
@@ -40,6 +48,8 @@ import { imageLimitForEngine } from '@shared/mobileImagePolicy';
 import { resolveVisiblePlan } from '@shared/planVisibility';
 import { racesForSession } from '@shared/raceSelect';
 import { shadowRefusalSignature } from '@shared/shadowGitNotice';
+import { isSessionArchiveBlocked } from '@shared/sessionActivity';
+import { isSwarmSnapshot } from '@shared/swarmRail';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { planModeSupported, type EngineId } from '@shared/types';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
@@ -66,6 +76,7 @@ import { RowIconSlot } from '../components/RowIconSlot';
 import { SessionIdContext } from '../components/sessionScope';
 import { ShadowGitPill } from '../components/ShadowGitPill';
 import { RenderItemNode, buildRenderItems, type StreamRenderContext } from '../components/StreamItems';
+import { SwarmPill, SwarmPillSheets, useSwarmPillView } from '../components/SwarmPill';
 import { TowerPill, useTowerPillView } from '../components/TowerPill';
 import { renderToolStandalone, useTurnTexts } from '../components/TurnParts';
 import WorkflowRailPill from '../components/WorkflowRailPill';
@@ -484,8 +495,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   });
 
   const bg = runtime?.bg;
-  const bgRunning = !busy && !isStarting && !!bg && bg.alive + bg.pending > 0;
-  const taskRunSettled = !!session && !busy && !(bg && bg.alive + bg.pending > 0);
+  const bgRunning = !busy && !isStarting && hasActiveBackgroundWork(bg, runtime?.backgroundTasks);
+  const taskRunSettled = !!session && !busy && !hasActiveBackgroundWork(bg, runtime?.backgroundTasks);
   const engineStarting =
     sending ||
     (!!session &&
@@ -887,6 +898,37 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const towerCapable = runtime?.capabilities?.tower === true;
   const towerView = useTowerPillView(sessionId, towerActive, towerSnapshot, runtime?.towerRunning ?? 0);
   const showTowerPill = !!towerView && !effectiveArchivedView;
+
+  const swarmSnapshot = runtime?.swarmSnapshot;
+  const swarmView = useSwarmPillView(sessionId, swarmSnapshot, runtime?.swarmRunning ?? 0);
+  const showSwarmPill = !!swarmView && !effectiveArchivedView;
+  const swarmRefreshSeqRef = useRef(0);
+  useEffect(() => {
+    swarmRefreshSeqRef.current += 1;
+  }, [sessionId]);
+  const refreshSwarmSnapshot = useCallback(async () => {
+    const reqSeq = ++swarmRefreshSeqRef.current;
+    const reqSessionId = sessionId;
+    const expectedPushGen = getRuntimePushGen(reqSessionId);
+    const startMeta = useRemoteStore.getState().sessions.find((s) => s.id === reqSessionId);
+    const startEngine = startMeta?.engine;
+    const startSlot = startMeta?.antigravityAccountSlot;
+    const snap = await client.call<unknown>('session.swarmSnapshot', { sessionId: reqSessionId }, 30_000);
+    if (!isSwarmSnapshot(snap)) return;
+    if (swarmRefreshSeqRef.current !== reqSeq) return;
+    if (getRuntimePushGen(reqSessionId) !== expectedPushGen) return;
+    const state = useRemoteStore.getState();
+    const curMeta = state.sessions.find((s) => s.id === reqSessionId);
+    if (!curMeta || curMeta.engine !== startEngine || curMeta.antigravityAccountSlot !== startSlot) return;
+    const cur = state.runtimeBySession[reqSessionId];
+    if (!cur) return;
+    if (snap.status === 'not-initialized') {
+      if (reqSessionId in state.swarmDismissed) state.dismissSwarm(reqSessionId, '');
+      if (!cur.swarmSnapshot) return;
+    }
+    if (cur.swarmSnapshot && snap.readAt < cur.swarmSnapshot.readAt) return;
+    setRuntime(reqSessionId, { ...cur, swarmSnapshot: snap }, { expectedPushGen });
+  }, [sessionId, setRuntime]);
 
   const ctxOverflow = useContextOverflowView(sessionId, runtime?.usage);
   const showCtxOverflowPill = !!ctxOverflow && !effectiveArchivedView;
@@ -1346,6 +1388,28 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       ),
     },
     {
+      id: 'swarm',
+      active: showSwarmPill,
+      render: (separator) => (
+        <SwarmPill
+          sessionId={sessionId}
+          snapshot={swarmSnapshot}
+          runningMembers={runtime?.swarmRunning ?? 0}
+          onRefresh={refreshSwarmSnapshot}
+          onLoadBoard={() => client.call<RemoteSwarmBoardView>('session.swarmBoard', { sessionId }, 30_000)}
+          onLoadTranscript={(agentId) =>
+            client.call<WorkflowAgentTranscript>(
+              'session.workflowTranscript',
+              { sessionId, messageId: 'swarm-board', agentId },
+              30_000,
+            )
+          }
+          onOpenFileRef={canOpenFileRef}
+          separator={separator}
+        />
+      ),
+    },
+    {
       id: 'shadow',
       active: showShadowRefusalPill && !!shadowRefusal,
       render: (separator) =>
@@ -1800,6 +1864,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             showToast(t('archiveLockedToast'));
             return;
           }
+          if (
+            isSessionArchiveBlocked({
+              status: session?.status ?? 'idle',
+              dispatching: Boolean(dispatching[sessionId]),
+            })
+          ) {
+            showToast(session?.status === 'starting' ? t('archiveStartingToast') : t('archiveBusyToast'));
+            return;
+          }
           haptics.impact('light');
           setShowTitleMenu(false);
           void archiveSession(sessionId).then(() => {
@@ -1883,6 +1956,21 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         engineSwitchOverOpen={engineSwitchOverOpen}
         setEngineSwitchOverOpen={setEngineSwitchOverOpen}
         onForkToEngine={forkToEngine}
+      />
+      <SwarmPillSheets
+        sessionId={sessionId}
+        snapshot={swarmSnapshot}
+        runningMembers={runtime?.swarmRunning ?? 0}
+        onRefresh={refreshSwarmSnapshot}
+        onLoadBoard={() => client.call<RemoteSwarmBoardView>('session.swarmBoard', { sessionId }, 30_000)}
+        onLoadTranscript={(agentId) =>
+          client.call<WorkflowAgentTranscript>(
+            'session.workflowTranscript',
+            { sessionId, messageId: 'swarm-board', agentId },
+            30_000,
+          )
+        }
+        onOpenFileRef={canOpenFileRef}
       />
     </div>
   );

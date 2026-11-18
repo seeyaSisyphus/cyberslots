@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-15.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-18.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -8696,6 +8696,54 @@
         "branches": 363,
         "statements": 1078,
         "bytes": 94953
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-18",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 188,
+        "statements": 963,
+        "bytes": 200236
+      },
+      "reason": "合并 main 时两侧独立新增的会话协调代码叠加，SessionManager.ts 字节 200236 超 200KB 上限 236 字节；拆分需独立重构任务，本次合并按最小改动显式接受"
+    },
+    {
+      "date": "2026-11-18",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 188,
+        "statements": 963,
+        "bytes": 200236
+      },
+      "to": {
+        "branches": 194,
+        "statements": 954,
+        "bytes": 199683
+      },
+      "reason": "合并 main 后会话协调分支增至 194（字节反降至 199683，低于上次基线 200236）；拆分需独立重构任务，本次合并显式接受分支上涨"
+    },
+    {
+      "date": "2026-11-18",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "prune",
+      "from": {
+        "branches": 194,
+        "statements": 954,
+        "bytes": 199683
       },
       "to": {
         "branches": 0,

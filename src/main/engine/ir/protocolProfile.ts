@@ -18,6 +18,15 @@ export type KernelId =
 
 export type KernelMode = 'legacy' | 'shadow' | 'authoritative';
 
+/** `background` 场景与多回合后台接续契约分类（声明式真源，供录制器 / eval 共用）。 */
+export type BackgroundScenarioLifecycle =
+  | 'spontaneous-two-turn'
+  | 'intra-or-spontaneous'
+  | 'held-single-turn'
+  | 'dispatch-pending'
+  | 'subagent-intra-turn'
+  | 'unsupported';
+
 export interface BackgroundKernelProfile {
   /** 是否按 key 去重/索引（true = keyed + tombstone/live 校验）。 */
   readonly keyed: boolean;
@@ -35,6 +44,8 @@ export interface BackgroundKernelProfile {
   readonly perJobCeilingMs?: number;
   /** 模型化测试与不变量白名单：声明允许合法跨回合存活的任务种类。 */
   readonly survivableAcrossTurnKinds: readonly string[];
+  /** `background` 场景生命周期契约分类。 */
+  readonly scenarioLifecycle?: BackgroundScenarioLifecycle;
 }
 
 export interface TurnSettlementKernelProfile {

@@ -42,6 +42,11 @@ export function isRaceArtifactSelection(sel: ChatSelection): sel is RaceArtifact
   return 'kind' in sel && sel.kind === 'race_artifact';
 }
 
+/** 选区文本是否超 MAX_SELECTION_CHARS 截断阈值（仅代码/终端选区适用）。 */
+export function isSelectionTruncated(sel: ChatSelection): boolean {
+  return (isCodeSelection(sel) || isTerminalSelection(sel)) && sel.text.length > MAX_SELECTION_CHARS;
+}
+
 /** 卡片上的行号标签：单行 `#L460`，跨行 `#L460-467`。 */
 export function selectionRangeLabel(sel: Pick<CodeSelection, 'startLine' | 'endLine'>): string {
   return sel.endLine > sel.startLine ? `#L${sel.startLine}-${sel.endLine}` : `#L${sel.startLine}`;
@@ -76,6 +81,12 @@ export interface SelectionChipRef {
   rangeLabel?: string;
   /** 出处：code=文件绝对路径；terminal=cwd；annotation=页面 url。 */
   path: string;
+  /** 代码/终端选区正文超 MAX_SELECTION_CHARS 截断时的标记（仅截断为 true 时附带）。 */
+  truncated?: boolean;
+  /** 批注指令原文（仅 annotation 选区附带）。 */
+  instruction?: string;
+  /** 批注元素选择器（仅 annotation 且存在 selector 时附带）。 */
+  selector?: string;
 }
 
 /**
@@ -88,11 +99,27 @@ export interface SelectionChipRef {
 export function selectionChipMarker(sel: ChatSelection, t: SelectionChipLabelT): SelectionChipRef {
   if (isAnnotationSelection(sel)) {
     const name = t('annChipLabel', { text: sel.instruction });
-    return { id: sel.id, kind: 'annotation', marker: `${name}(${sel.url})`, name, path: sel.url };
+    return {
+      id: sel.id,
+      kind: 'annotation',
+      marker: `${name}(${sel.url})`,
+      name,
+      path: sel.url,
+      instruction: sel.instruction,
+      ...(sel.selector ? { selector: sel.selector } : {}),
+    };
   }
   if (isTerminalSelection(sel)) {
     const rangeLabel = ` ${t('selLineCount', { n: selectionLineCount(sel) })}`;
-    return { id: sel.id, kind: 'terminal', marker: `${sel.fileName}${rangeLabel}(${sel.cwd})`, name: sel.fileName, rangeLabel, path: sel.cwd };
+    return {
+      id: sel.id,
+      kind: 'terminal',
+      marker: `${sel.fileName}${rangeLabel}(${sel.cwd})`,
+      name: sel.fileName,
+      rangeLabel,
+      path: sel.cwd,
+      ...(isSelectionTruncated(sel) ? { truncated: true } : {}),
+    };
   }
   if (isRaceArtifactSelection(sel)) {
     const rangeLabel = sel.roleLabel ? ` (${sel.roleLabel})` : '';
@@ -100,7 +127,15 @@ export function selectionChipMarker(sel: ChatSelection, t: SelectionChipLabelT):
     return { id: sel.id, kind: 'race_artifact', marker: `${sel.title}${rangeLabel}(${refPath})`, name: sel.title, rangeLabel, path: refPath };
   }
   const rangeLabel = selectionRangeLabel(sel);
-  return { id: sel.id, kind: 'code', marker: `${sel.fileName}${rangeLabel}(${sel.path})`, name: sel.fileName, rangeLabel, path: sel.path };
+  return {
+    id: sel.id,
+    kind: 'code',
+    marker: `${sel.fileName}${rangeLabel}(${sel.path})`,
+    name: sel.fileName,
+    rangeLabel,
+    path: sel.path,
+    ...(isSelectionTruncated(sel) ? { truncated: true } : {}),
+  };
 }
 
 /** 单条 ref 的 selector 字符上限（进消息前压缩；权威选择器在步骤对象里）。 */
@@ -555,6 +590,110 @@ export function parseRaceArtifactRefPath(path: string): { raceId: string; artifa
 /** 赛马产物引用去重判据（契约 302：同 raceId + artifactKind + 文本快照视为同一张卡片）。 */
 export function isSameRaceArtifactSelection(a: RaceArtifactSelection, b: RaceArtifactSelection): boolean {
   return a.raceId === b.raceId && a.artifactKind === b.artifactKind && a.text === b.text;
+}
+
+/** 4 类 ChatSelection 跨端统一去重判据（草稿追加 / 回填恢复共用）。 */
+export function isSameChatSelection(a: ChatSelection, b: ChatSelection): boolean {
+  if (isRaceArtifactSelection(a) || isRaceArtifactSelection(b)) {
+    return isRaceArtifactSelection(a) && isRaceArtifactSelection(b) && isSameRaceArtifactSelection(a, b);
+  }
+  if (isAnnotationSelection(a) || isAnnotationSelection(b)) {
+    return (
+      isAnnotationSelection(a) &&
+      isAnnotationSelection(b) &&
+      a.url === b.url &&
+      a.instruction === b.instruction &&
+      (a.selector ?? '') === (b.selector ?? '')
+    );
+  }
+  if (isTerminalSelection(a) || isTerminalSelection(b)) {
+    return (
+      isTerminalSelection(a) &&
+      isTerminalSelection(b) &&
+      a.termId === b.termId &&
+      a.cwd === b.cwd &&
+      a.text === b.text
+    );
+  }
+  if (isCodeSelection(a) && isCodeSelection(b)) {
+    return a.path === b.path && a.startLine === b.startLine && a.endLine === b.endLine && a.text === b.text;
+  }
+  return false;
+}
+
+function isFiniteBox(v: unknown): boolean {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const b = v as Record<string, unknown>;
+  return (
+    typeof b.x === 'number' &&
+    Number.isFinite(b.x) &&
+    typeof b.y === 'number' &&
+    Number.isFinite(b.y) &&
+    typeof b.width === 'number' &&
+    Number.isFinite(b.width) &&
+    typeof b.height === 'number' &&
+    Number.isFinite(b.height)
+  );
+}
+
+/** 纯类型守卫：严格校验 4 类 ChatSelection 各自必需字段形状（供双端回退/恢复共用）。 */
+export function isChatSelection(v: unknown): v is ChatSelection {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  if (typeof o.id !== 'string' || !o.id) return false;
+  if (o.kind === 'race_artifact') {
+    return (
+      typeof o.raceId === 'string' &&
+      o.raceId.length > 0 &&
+      typeof o.artifactKind === 'string' &&
+      SELECTION_ARTIFACT_KINDS.has(o.artifactKind as RaceArtifactSelection['artifactKind']) &&
+      typeof o.title === 'string' &&
+      (o.roleLabel === undefined || typeof o.roleLabel === 'string') &&
+      typeof o.text === 'string'
+    );
+  }
+  if (o.kind === 'annotation') {
+    return (
+      typeof o.instruction === 'string' &&
+      typeof o.url === 'string' &&
+      (o.selector === undefined || typeof o.selector === 'string') &&
+      (o.componentPath === undefined || typeof o.componentPath === 'string') &&
+      (o.componentSource === undefined || typeof o.componentSource === 'string') &&
+      (o.box === undefined || isFiniteBox(o.box)) &&
+      (o.attachmentPath === undefined || typeof o.attachmentPath === 'string') &&
+      (o.attachmentPaths === undefined ||
+        (Array.isArray(o.attachmentPaths) && o.attachmentPaths.every((p) => typeof p === 'string'))) &&
+      (o.recording === undefined || Array.isArray(o.recording)) &&
+      (o.evidence === undefined || (!!o.evidence && typeof o.evidence === 'object' && !Array.isArray(o.evidence)))
+    );
+  }
+  if (o.kind !== undefined) return false;
+  if ('termId' in o) {
+    return (
+      !('startLine' in o) &&
+      typeof o.termId === 'string' &&
+      o.termId.length > 0 &&
+      typeof o.cwd === 'string' &&
+      typeof o.fileName === 'string' &&
+      typeof o.text === 'string'
+    );
+  }
+  if ('path' in o && 'startLine' in o) {
+    return (
+      typeof o.path === 'string' &&
+      o.path.length > 0 &&
+      typeof o.fileName === 'string' &&
+      typeof o.ext === 'string' &&
+      typeof o.startLine === 'number' &&
+      Number.isInteger(o.startLine) &&
+      o.startLine >= 1 &&
+      typeof o.endLine === 'number' &&
+      Number.isInteger(o.endLine) &&
+      o.endLine >= o.startLine &&
+      typeof o.text === 'string'
+    );
+  }
+  return false;
 }
 
 /** 赛马产物标题 + 可选角色后缀（纯文本展示，不带 `(race:...)` 机器出处）。 */

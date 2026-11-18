@@ -77,7 +77,7 @@ import { isVirtualPath } from '@shared/virtualPath';
 import { log } from '../log/logger';
 import { pathKeyOf, pathOpsForPaths } from '../util/pathFlavor';
 import { applyEvidence, mergeChanges, pathsFor, statForAttribution, type EditReceipt } from './fileMutationRisk';
-import { ShadowGit } from './shadowGit';
+import { ShadowGit, type ShadowOpContext } from './shadowGit';
 import { generateTraceId, shadowEventBus } from './shadowGitObserver';
 import { absorbInTracker, linkInTracker } from './changeTrackerAbsorb';
 import {
@@ -201,7 +201,7 @@ export class ChangeTracker {
     const seq = s.nextTurnSeq;
     s.nextTurnSeq = seq + 1;
     dirty = true;
-    const hash = await this.shadow.snapshot(root);
+    const hash = await this.shadow.snapshot(root, { sessionId, caller: 'onTurnStart' });
     // 快照期间换根（rebind 已 clearState + 安装自己的新 pending）或会话被删除：
     // 本次回合属于旧根，绝不能覆盖新 pending / 写旧基线。
     if (this.sessions.get(sessionId) !== s || this.sessionRoots.get(sessionId) !== root) {
@@ -249,6 +249,8 @@ export class ChangeTracker {
           scope: 'heal',
           phase: 'detect',
           status: staleBaseline ? 'warn' : 'success',
+          sessionId,
+          caller: 'onTurnStart',
           staleBaseline,
           newBaseline,
         });
@@ -270,6 +272,8 @@ export class ChangeTracker {
           scope: 'heal',
           phase: 'reset',
           status: 'success',
+          sessionId,
+          caller: 'onTurnStart',
           staleBaseline,
           newBaseline,
         });
@@ -433,7 +437,9 @@ export class ChangeTracker {
     await this.awaitRebind(sessionId);
     this.ensureLoaded(sessionId);
     this.ensureCanonicalPaths(sessionId, root);
-    return pathsFor(this.state(sessionId).baselineHash, root, (r, h) => this.diffStatShared(r, h));
+    return pathsFor(this.state(sessionId).baselineHash, root, (r, h) =>
+      this.diffStatShared(r, h, undefined, { sessionId, caller: 'baselineChangedPaths' }),
+    );
   }
 
   noteShellEvidence(sessionId: string, rawPath: string, root: string, candidates?: readonly string[]): string[] {
@@ -690,7 +696,12 @@ export class ChangeTracker {
 
   /** diffStat 单飞 + 5s TTL：多端/轮询重复调用只跑一次整仓 add+diff。
    *  paths 给定时按路径限定（缓存键含路径集合，与整树口径分开）—— 见 shadowGit.diffStat。 */
-  private diffStatShared(root: string, hash: string, paths?: readonly string[]): Promise<Map<string, DiffEntry>> {
+  private diffStatShared(
+    root: string,
+    hash: string,
+    paths?: readonly string[],
+    ctx?: ShadowOpContext,
+  ): Promise<Map<string, DiffEntry>> {
     // 契约：paths 未传**或为空数组** = 整树口径（见 shadowGit 的 diffStat 测试）。
     // 「空域 = 本根无物可比」不走这里 —— 调用方 list() 直接跳过，不把空数组透传进来，
     // 否则会为「零条目」白付一次整树扫描（线上曾观测到零条目却耗时 10.6s）。
@@ -700,7 +711,7 @@ export class ChangeTracker {
     if (hit && Date.now() - hit.at < 5_000) return Promise.resolve(hit.value);
     const run = this.diffStatInflight.get(key);
     if (run) return run;
-    const p = this.shadow.diffStat(root, hash, scoped ? paths : undefined).then((value) => {
+    const p = this.shadow.diffStat(root, hash, scoped ? paths : undefined, ctx).then((value) => {
       this.diffStatCache.set(key, { at: Date.now(), value });
       return value;
     }).finally(() => this.diffStatInflight.delete(key));
@@ -716,9 +727,10 @@ export class ChangeTracker {
     root: string,
     hash: string,
     scope: string[] | undefined,
+    ctx?: ShadowOpContext,
   ): Promise<Map<string, DiffEntry>> {
     if (scope !== undefined && scope.length === 0) return Promise.resolve(new Map<string, DiffEntry>());
-    return this.diffStatShared(root, hash, scope);
+    return this.diffStatShared(root, hash, scope, ctx);
   }
 
   /** diffStatDetailed 的 5s TTL + 单飞缓存（键/口径与 diffStatShared 一致）。
@@ -731,6 +743,7 @@ export class ChangeTracker {
     root: string,
     hash: string,
     paths?: readonly string[],
+    ctx?: ShadowOpContext,
   ): Promise<Map<string, DetailedDiffEntry>> {
     const scoped = !!paths && paths.length > 0;
     const key = scoped
@@ -743,7 +756,7 @@ export class ChangeTracker {
     // 签名换键会留下旧键：粗粒度封顶（清空整表），避免长跑无界增长。
     if (this.diffStatDetailedCache.size >= 64) this.diffStatDetailedCache.clear();
     const p = this.shadow
-      .diffStatDetailed(root, hash, scoped ? paths : undefined)
+      .diffStatDetailed(root, hash, scoped ? paths : undefined, ctx)
       .then((value) => {
         this.diffStatDetailedCache.set(key, { at: Date.now(), value });
         return value;
@@ -838,8 +851,8 @@ export class ChangeTracker {
       scope,
       touchedSize: s.touched.size,
       needsDetailed: s.touched.size > 0 && this.hasTurnStats(root, sessionId, s.touched.keys()),
-      loadDetailed: (hash) => this.diffStatDetailedShared(root, hash, scope),
-      loadPlain: (hash) => this.diffStatScoped(root, hash, scope),
+      loadDetailed: (hash) => this.diffStatDetailedShared(root, hash, scope, { sessionId, caller: 'list' }),
+      loadPlain: (hash) => this.diffStatScoped(root, hash, scope, { sessionId, caller: 'list' }),
     });
     const index = this.pathIndexFor(root); // 建表一次，替代逐文件全表扫描
     const out: SessionChangeEntry[] = [];
@@ -970,7 +983,10 @@ export class ChangeTracker {
     // 看到的是「相对本会话基线」的现态净变化 —— 已被后续回合还原到基线的文件
     // 自然落空跳过（无净变化 = 无可审计内容），正是想要的口径。
     const stat = s.baselineHash
-      ? await this.diffStatScoped(root, s.baselineHash, this.diffScopeFor(root, absPaths))
+      ? await this.diffStatScoped(root, s.baselineHash, this.diffScopeFor(root, absPaths), {
+          sessionId,
+          caller: 'auditList',
+        })
       : new Map<string, DiffEntry>();
     let widened = 0;
     for (const rel of extra) {
@@ -1075,7 +1091,7 @@ export class ChangeTracker {
     this.ensureLoaded(sessionId);
     this.ensureCanonicalPaths(sessionId, root);
     const s = this.state(sessionId);
-    const before = s.baselineHash ? await this.shadow.show(root, s.baselineHash, abs) : null;
+    const before = s.baselineHash ? await this.shadow.show(root, s.baselineHash, abs, { sessionId, caller: 'diff' }) : null;
     const after = existsSync(abs) ? safeRead(abs) : null;
     return { path: abs, before, after };
   }
@@ -1126,7 +1142,7 @@ export class ChangeTracker {
       pending !== undefined &&
       pending.closed !== true &&
       pending.seq !== undefined;
-    const hash = await this.shadow.snapshot(root);
+    const hash = await this.shadow.snapshot(root, { sessionId, caller: 'markPrompt' });
     if (!hash) return;
     if (opts?.signal?.aborted) return;
     if (opts?.isMessageAlive && !opts.isMessageAlive()) return;
@@ -1301,7 +1317,7 @@ export class ChangeTracker {
         // 回合内 (a) 失败编辑的 E2 回收被 `if (root)` 门控整段跳过（乐观归属
         // 冻结进清单），(b) shell 写窗口一个都不登记（同根并发会话无从避让）。
         this.sessionRoots.set(sessionId, root);
-        const hash = await this.shadow.snapshot(root);
+        const hash = await this.shadow.snapshot(root, { sessionId, caller: 'rebindRoot' });
         if (!hash) return;
         // 快照期间会话被删除 → 不重建孤儿台账。
         if (this.deleted.has(sessionId)) return;
@@ -1331,17 +1347,42 @@ export class ChangeTracker {
 
   // ---------------------------------------------------- shadow repo 维护
 
-  /** 该会话台账引用的全部快照 tree hash —— 安全 gc 的保活集。 */
-  keepHashes(sessionId: string): string[] {
+  /** 该会话台账（含进行中回合、未扫回合与同根挂接子会话）引用的全部快照 tree hash —— 安全 gc 的保活集。 */
+  keepHashes(sessionId: string, opts?: { root?: string; visited?: Set<string> }): string[] {
+    const visited = opts?.visited ?? new Set<string>();
+    if (visited.has(sessionId)) return [];
+    visited.add(sessionId);
     this.ensureLoaded(sessionId);
+    const out = new Set<string>();
+    const targetRootKey = opts?.root ? pathKeyOf(opts.root) : undefined;
+    const knownRoot = this.sessionRoots.get(sessionId);
+    const sameRoot = !targetRootKey || !knownRoot || pathKeyOf(knownRoot) === targetRootKey;
     const s = this.sessions.get(sessionId);
-    if (!s) return [];
-    const out: string[] = [];
-    if (s.baselineHash) out.push(s.baselineHash);
-    for (const m of s.marks) out.push(m.hash);
-    for (const t of s.turns) out.push(t.before, t.after);
-    if (s.lastUndoSafety) out.push(s.lastUndoSafety.hash);
-    return out;
+    if (s && sameRoot) {
+      if (s.baselineHash) out.add(s.baselineHash);
+      for (const m of s.marks) out.add(m.hash);
+      for (const t of s.turns) {
+        out.add(t.before);
+        out.add(t.after);
+      }
+      if (s.lastUndoSafety) out.add(s.lastUndoSafety.hash);
+    }
+    if (sameRoot) {
+      const pending = this.pendingTurns.get(sessionId);
+      if (pending?.hash) out.add(pending.hash);
+      for (const p of this.closedPendings.get(sessionId) ?? []) {
+        if (p.hash) out.add(p.hash);
+      }
+    }
+    if (s) {
+      for (const [sourceId, sourceRoot] of s.linked) {
+        if (targetRootKey && (!sourceRoot || pathKeyOf(sourceRoot) !== targetRootKey)) continue;
+        for (const h of this.keepHashes(sourceId, { root: opts?.root ?? sourceRoot, visited })) {
+          out.add(h);
+        }
+      }
+    }
+    return [...out];
   }
 
   /** 最后一个同 root 会话删除后整仓销毁（引用计数判定在调用方）。 */
@@ -1382,11 +1423,11 @@ export class ChangeTracker {
   async gcShadow(root: string, keepSessionIds: string[]): Promise<{ beforeBytes: number; afterBytes: number } | null> {
     const hashSet = new Set<string>();
     for (const id of keepSessionIds) {
-      const hashes = this.keepHashes(id);
+      const hashes = this.keepHashes(id, { root });
       for (const h of hashes) hashSet.add(h);
     }
     const hashes = [...hashSet];
-    const result = await this.shadow.gc(root, hashes);
+    const result = await this.shadow.gc(root, hashes, { caller: 'gcShadow' });
     log.info('changes', 'shadow git gc done', {
       root,
       sessionIds: keepSessionIds.length,
@@ -1778,7 +1819,7 @@ export class ChangeTracker {
   }
 }
 
-/** 诊断方法：返回给定会话的基线健康状态（供调试用）。 */
+/** 诊断方法：返回给定会话的基线与全台账引用链健康状态（供调试与闭环核验用）。 */
 export async function diagnoseSessionBaseline(
   tracker: ChangeTracker,
   sessionId: string,
@@ -1790,12 +1831,20 @@ export async function diagnoseSessionBaseline(
   touchedCount: number;
   turnsCount: number;
   marksCount: number;
+  allRefsCount: number;
+  connectivityOk: boolean;
+  missingObjects: string[];
+  invariantIssues: string[];
 }> {
   // 诊断面必须能读私有台账与影子仓库：集中成一处窄口，避免逐字段断言散落。
   const internals = tracker as unknown as {
     sessions: Map<string, SessionState>;
-    shadow: Pick<ShadowGit, 'hasSnapshot'>;
+    ensureLoaded?: (sessionId: string) => void;
+    keepHashes?: (sessionId: string) => string[];
+    relOf?: (root: string, abs: string) => string;
+    shadow: Pick<ShadowGit, 'hasSnapshot' | 'verifyTreesConnectivity'>;
   };
+  internals.ensureLoaded?.(sessionId);
   const s = internals.sessions.get(sessionId);
   if (!s) {
     return {
@@ -1805,9 +1854,48 @@ export async function diagnoseSessionBaseline(
       touchedCount: 0,
       turnsCount: 0,
       marksCount: 0,
+      allRefsCount: 0,
+      connectivityOk: true,
+      missingObjects: [],
+      invariantIssues: [],
     };
   }
+  const refs = internals.keepHashes ? internals.keepHashes(sessionId) : [
+    ...(s.baselineHash ? [s.baselineHash] : []),
+    ...s.marks.map((m) => m.hash),
+    ...s.turns.flatMap((t) => [t.before, t.after]),
+    ...(s.lastUndoSafety ? [s.lastUndoSafety.hash] : []),
+  ];
+  const validHex = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+  const invariantIssues: string[] = [];
+  for (const h of refs) {
+    if (!validHex.test(h)) invariantIssues.push(`invalid-ref-hash:${h.slice(0, 16)}`);
+  }
+  for (const [abs, blobHash] of s.lastWriteHash) {
+    if (!/^[0-9a-f]{7,64}$/i.test(blobHash)) invariantIssues.push(`invalid-lastWriteHash:${abs}`);
+  }
+  if (root) {
+    const covered = new Set<string>();
+    const relOfFn = internals.relOf ? (p: string) => internals.relOf!(root, p) : (p: string) => normRel(root, p);
+    for (const abs of s.touched.keys()) covered.add(relOfFn(abs));
+    for (const abs of s.accepted.keys()) covered.add(relOfFn(abs));
+    for (let i = 0; i < s.turns.length; i += 1) {
+      const t = s.turns[i]!;
+      for (const rel of t.files) {
+        if (!covered.has(rel)) invariantIssues.push(`orphan-turn-file:t${i}:${rel}`);
+      }
+      if (t.stats) {
+        for (const [rel, st] of Object.entries(t.stats)) {
+          if (st.afterHashKnown === false) invariantIssues.push(`degraded-afterHash:t${i}:${rel}`);
+        }
+      }
+    }
+  }
   const baselineAlive = s.baselineHash && root ? await internals.shadow.hasSnapshot(root, s.baselineHash) : false;
+  const conn =
+    root && refs.length > 0
+      ? await internals.shadow.verifyTreesConnectivity(root, refs)
+      : { ok: refs.length === 0, missingObjects: [] as string[] };
   return {
     sessionId,
     baselineHash: s.baselineHash ?? null,
@@ -1815,5 +1903,9 @@ export async function diagnoseSessionBaseline(
     touchedCount: s.touched.size,
     turnsCount: s.turns.length,
     marksCount: s.marks.length,
+    allRefsCount: refs.length,
+    connectivityOk: conn.ok,
+    missingObjects: conn.missingObjects,
+    invariantIssues,
   };
 }

@@ -340,8 +340,16 @@ export class RpcHandler {
         return await deviceHandlers.sttGetVertexToken(this.deviceHost());
       case 'device.ping': {
         this.deps.registry.touchLastSeen(ctx.deviceId);
-        return { version: app.getVersion(), uptime: Math.round(process.uptime()), hostname: hostname(), now: Date.now() };
+        return {
+          version: app.getVersion(),
+          uptime: Math.round(process.uptime()),
+          hostname: hostname(),
+          now: Date.now(),
+          ...(this.deps.service?.resume?.currentCursor() ?? {}),
+        };
       }
+      case 'device.setVisibility':
+        return deviceHandlers.deviceSetVisibility(this.deviceHost(), params, ctx);
       /** 手机侧观测上报（RTT 分布 / ping 超时 / 断开原因）。
        *  手机才知道自己的 RTT 曲线与断开原因，桌面只能看到连接消失 —— 这条把两端
        *  的观测并到同一个日志文件，让「局域网延迟高/不稳」的归因不再靠反推。
@@ -425,6 +433,10 @@ export class RpcHandler {
         return sessionControlHandlers.sessionTowerInbox(this.sessionControlHost(), params);
       case 'session.towerSnapshot':
         return sessionControlHandlers.sessionTowerSnapshot(this.sessionControlHost(), params);
+      case 'session.swarmSnapshot':
+        return sessionControlHandlers.sessionSwarmSnapshot(this.sessionControlHost(), params);
+      case 'session.swarmBoard':
+        return sessionControlHandlers.sessionSwarmBoard(this.sessionControlHost(), params);
       case 'session.fork':
         return sessionControlHandlers.sessionFork(this.sessionControlHost(), params);
       case 'session.forkToEngine':
@@ -493,10 +505,6 @@ export class RpcHandler {
   /** 摘要缓存：key = `${sessionId}`，值带消息文件签名（mtimeMs:size）——
    *  签名未变直接复用，避免每次 refreshAll 都整读+JSON.parse 全部历史。 */
   private digestCache = new Map<string, { stamp: string; digest: SessionDigest }>();
-
-  /** 远端发起中的压缩会话：防重入 —— codex/KAP 提交即返回，状态尚未翻到
-   *  running 的窗口里仅靠 meta.status 拦不住连点/多设备重复触发。 */
-  private readonly compactingSessions = new Set<string>();
 
   private publicSettings(): PublicSettings {
     return toPublicSettings(this.deps.settings.get());
@@ -572,7 +580,7 @@ export class RpcHandler {
     const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
     const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
     const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
-    const selections = ingestSelections(this.deps, params.selections);
+    const selections = ingestSelections(this.deps, params.selections, meta);
     if (!text.trim() && !hasAttachments && !selections.length) throw new RemoteError(-32602, 'invalid_params: text');
     const nonce = str(params.nonce, 'nonce', 64);
     if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
@@ -658,7 +666,7 @@ export class RpcHandler {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
     const objective = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
-    const goalSelections = ingestSelections(this.deps, params.selections);
+    const goalSelections = ingestSelections(this.deps, params.selections, meta);
     if (!objective.trim() && !goalSelections.length) throw new RemoteError(-32602, 'invalid_params: text');
     const nonce = str(params.nonce, 'nonce', 64);
     if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
@@ -939,6 +947,7 @@ export class RpcHandler {
         meta.status === 'awaiting' ||
         sessions.isDispatching(meta.id) ||
         sessions.isUndoing(meta.id) ||
+        sessions.isCompacting?.(meta.id) === true ||
         raceActive
       ) {
         throw new RemoteError(4009, 'busy');
@@ -1031,7 +1040,6 @@ export class RpcHandler {
     return {
       deps: this.deps,
       digestCache: this.digestCache,
-      compactingSessions: this.compactingSessions,
       hydrateEngineCatalog: (m) => this.hydrateEngineCatalog(m),
     };
   }
@@ -1039,7 +1047,6 @@ export class RpcHandler {
   private sessionControlHost(): sessionControlHandlers.RpcSessionControlHost {
     return {
       deps: this.deps,
-      compactingSessions: this.compactingSessions,
       engineList: (f) => this.engineList(f),
       hydrateEngineCatalog: (m) => this.hydrateEngineCatalog(m),
       pushRuntime: (id) => this.pushRuntime(id),

@@ -6,7 +6,8 @@ import { L } from '../../i18n';
 import { antigravityDiagnostic } from './antigravityProtocol';
 import { isAntigravityModelUnavailableDetail } from './antigravityTurnError';
 
-const TERMINAL_FAILURE_PATTERN = /(?:^|\n)\s*⚠?\s*(?:Agent execution terminated due to error\.|NOT_FOUND \(code 404\): Requested entity was not found\.)\s*$/i;
+const TERMINAL_FAILURE_PATTERN =
+  /(?:^|\n)\s*(?:⚠?\s*(?:Agent execution terminated due to error\.|NOT_FOUND \(code 404\): Requested entity was not found\.)|⚠\s+(?:agent executor error|failed to construct executor):[^\n]+)\s*$/i;
 const LOG_TAIL_BYTES = 128 * 1024;
 
 export type AntigravityFailureKind = 'location' | 'quota' | 'auth' | 'model-unavailable' | 'upstream';
@@ -96,12 +97,20 @@ export function parseAntigravityFailureLog(text: string): AntigravityFailureDeta
   });
   // 只看 errorreport / agent executor 行；后台 FetchConfig / ListExperiments 的 403
   // 与当前回合失败无关，不能拿来冒充真实原因。
-  const lines = text.split(/\r?\n/).filter((line) => /agent executor error|generating and executing|errorreport\.go/i.test(line));
+  const lines = text
+    .split(/\r?\n/)
+    .filter((line) => /agent executor error|failed to construct executor|generating and executing|errorreport\.go/i.test(line));
   for (const line of lines.reverse()) {
     const locationPhrase = /User location is not supported for the API use\.|Your location is not eligible for this service at this time\./i.exec(line);
     if (locationPhrase) return locationError(locationPhrase[0]);
     const match = /((?:FAILED_PRECONDITION|PERMISSION_DENIED|RESOURCE_EXHAUSTED|UNAUTHENTICATED|INVALID_ARGUMENT|NOT_FOUND|INTERNAL|UNAVAILABLE)\b.*)$/i.exec(line);
-    if (!match?.[1]) continue;
+    if (!match?.[1]) {
+      const executorMatch = /((?:failed to construct executor|agent executor error):\s*.+)$/i.exec(line);
+      if (!executorMatch?.[1]) continue;
+      const detail = antigravityDiagnostic(executorMatch[1]);
+      if (isAntigravityModelUnavailableDetail(detail)) return { kind: 'model-unavailable', detail };
+      return { kind: 'upstream', detail };
+    }
     const raw = match[1];
     if (/LOCATION_NOT_ELIGIBLE/i.test(raw)) return locationError(raw);
     const detail = antigravityDiagnostic(raw);

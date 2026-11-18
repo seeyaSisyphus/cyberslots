@@ -12,6 +12,7 @@ import { ensureZstdReady, zstdBackend, zstdDecompressFrame } from '../codec/zstd
 import {
   applyCompactContextGuardWithProfile,
   settleUsageFromSnapshotsWithProfile,
+  type CumulativeUsageSnapshot,
   type ResolvedProtocolProfile,
   type UsageBreakdown,
 } from '../ir';
@@ -318,9 +319,9 @@ export const buildPlanEntries = buildCodexPlanEntries;
 
 /** 由 `total` 差值与引擎单次快照（`last`）构造结算行（委托 K3 UsageKernel）。 */
 export function settleUsageFromSnapshots(
-  latestTotalUsage: UsageBreakdown | undefined,
+  latestTotalUsage: CumulativeUsageSnapshot | undefined,
   lastTurnUsage: UsageInfo | undefined,
-  baseline: UsageBreakdown | undefined,
+  baseline: CumulativeUsageSnapshot | undefined,
   apiCalls: number,
   profile?: { supportsNegativeResetDetection?: boolean },
 ): UsageInfo | undefined {

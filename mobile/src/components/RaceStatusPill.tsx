@@ -30,6 +30,7 @@ import { fmtElapsedClock } from '@shared/format';
 import { isTerminalStage, raceResumeDirectly, raceTerminalNeedsAttention, stageAccumulatedMs as stageElapsedMs } from '@shared/race';
 import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
 import { raceMemberStatus, type RaceMemberStatus } from '@shared/raceMemberStatus';
+import type { RaceRoleDisplayStatus } from '@shared/raceRoleState';
 import { deriveRacePill, type RacePillFacts, type RacePillKind } from '@shared/raceView';
 import { toSelectionArtifactKind } from '@shared/selectionChips';
 import type { RaceArtifactSelection } from '@shared/types';
@@ -342,8 +343,29 @@ export function mobileMemberStatus(
     hasSession,
     status: view?.status,
     backgroundPending: view?.backgroundPending,
+    preparing: view?.preparing,
     interrupted,
   });
+}
+
+const MOBILE_DISPLAY_STATUS_KEYS: Record<RaceRoleDisplayStatus, MobileMsgKey> = {
+  running: 'racePillRunningShort',
+  repairing: 'raceRoleRepairing',
+  reauditing: 'raceRoleReauditing',
+  pending_review: 'raceRolePendingReview',
+  pending_reaudit: 'raceRolePendingReaudit',
+  waiting: 'racePillWaiting',
+  stopped: 'racePillStopped',
+  finished: 'racePillFinished',
+};
+
+/** 手机端角色展示文案（RacePage / RaceLaneSheet 共用单一真源，契约 202）。 */
+export function mobileRoleDisplayText(
+  t: (key: MobileMsgKey) => string,
+  displayStatus: RaceRoleDisplayStatus,
+): string {
+  const text = t(MOBILE_DISPLAY_STATUS_KEYS[displayStatus]);
+  return displayStatus === 'finished' ? `${text} 🏁` : text;
 }
 
 /** 首页会话卡的赛马状态提示（与桌面侧栏 RowIndicator 同口径）：

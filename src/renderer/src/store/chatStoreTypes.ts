@@ -45,6 +45,7 @@ import type {
   SteerCancelResult,
   SubagentApplyStatus,
   SubagentRole,
+  SwarmSnapshot,
   TowerSnapshot,
   TurnRetryViewState,
   UnifiedMessage,
@@ -112,6 +113,8 @@ export interface SessionUiState {
    *  不用卡标题字面量判（标题经主进程 L() 本地化，按中文字面量匹配在英文界面
    *  下恒为 0，等于向用户撒谎）。 */
   towerRunning?: number;
+  /** Antigravity 原生 Swarm 只读看板快照（swarm.snapshot 推送 + 补拉）。易失运行态，不落盘。 */
+  swarmSnapshot?: SwarmSnapshot;
   /** omp 运行时推送的 thinking 配置选项值域（off/auto + 精细档）；model = 该值域
    *  所属模型（omp 的 thinking[] 随模型变化，切模型后旧值域作废）。 */
   thinking?: { current: string; available: string[]; model?: string };
@@ -327,6 +330,9 @@ export interface ChatState {
    *  塔真推进（mission 状态跃迁 / 新评审轮次 / 在跑数变化）即自动恢复显示。
    *  按 **sessionId** 键控 —— 每个对话都有独立塔，行条和关闭记忆也按对话隔离。 */
   dismissedTower: Record<string, string | undefined>;
+  /** 会话 → 被手动关闭的 Antigravity Swarm 行条签名（见 @shared/swarmRail）；
+   *  成员状态或消息板推进后自动恢复显示。localStorage 持久。 */
+  dismissedSwarm: Record<string, string | undefined>;
   /** 会话 → 被手动关闭的 Workflow 行条签名（工作流态势快照，见
    *  @shared/workflowRailState 的 `workflowRailSignature`）；任一工作流有真进展
    *  （成员完成 / 状态跃迁 / 新跑完一场）即自动恢复显示。localStorage 持久。 */
@@ -573,6 +579,8 @@ export interface ChatState {
   dismissContextOverflow(sessionId: string, signature: string): void;
   /** 手动关闭输入框上方的塔（Tower）行条（记录塔状态签名；塔真推进后自动恢复显示）。 */
   dismissTower(sessionId: string, signature: string): void;
+  /** 手动关闭输入框上方的 Swarm 行条（记录 Swarm 态势签名；状态或消息推进后自动恢复显示）。 */
+  dismissSwarm(sessionId: string, signature: string): void;
   /** 手动关闭输入框上方的后台任务行条（记录任务结构签名；任务集合/状态真变化后自动恢复显示）。 */
   dismissBackgroundRail(sessionId: string, signature: string): void;
   /** 手动关闭输入框上方的 Workflow 行条（记录工作流态势签名；任一工作流有真进展后
@@ -735,6 +743,8 @@ export interface ChatState {
   setTower(sessionId: string, active: boolean, base?: string): Promise<void>;
   /** 塔快照补拉（会话水合 / 切会话 / 展开看板）。返回最新快照并落 store。 */
   refreshTower(sessionId: string): Promise<void>;
+  /** Antigravity Swarm 快照补拉（会话水合 / 切会话 / 展开看板）。返回最新快照并落 store。 */
+  refreshSwarm(sessionId: string, opts?: { surfaceError?: boolean }): Promise<void>;
   renameSession(id: string, title: string): Promise<void>;
   /** 置顶/取消置顶：置顶到侧栏「置顶对话」分组（纯展示态）。 */
   pinSession(id: string, pinned: boolean): Promise<void>;

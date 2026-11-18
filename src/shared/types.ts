@@ -1008,6 +1008,18 @@ export interface TowerReviewGateView {
   merge: string;
 }
 
+export type {
+  SwarmBoardPost,
+  SwarmBoardView,
+  SwarmMemberDisplayState,
+  SwarmMemberState,
+  SwarmMemberView,
+  SwarmPlanThreadView,
+  SwarmPlanView,
+  SwarmSnapshot,
+  SwarmSnapshotStatus,
+} from './swarmRail';
+
 /**
  * 文件选区引用 —— 「添加到对话」卡片背后真正的 payload。
  * 卡片上只显示 `{EXT} 文件名#L起-止`；发送时把快照文本+出处
@@ -2240,8 +2252,8 @@ export interface EngineEventEnvelope {
   producerEpoch?: number;
   /** 同一 `(producerEpoch, sessionId, lane)` 下严格递增序列号（1 起步）。 */
   seq?: number;
-  /** 宿主经统一纯归约器 `foldSessionRuntime` 算出的运行态增量补丁（显式 `undefined` 表示清零）。 */
-  runtimePatch?: Partial<import('./sessionRuntimeFold').SessionRuntimeFoldState>;
+  /** 宿主经统一纯归约器 `foldSessionRuntime` 算出的运行态增量补丁（wire 上以 `null` 表达显式清零）。 */
+  runtimePatch?: import('./sessionRuntimeFold').RuntimeFoldWirePatch;
   /** 主进程权威折叠（messageStore）对本事件产出的消息变更 ops —— 渲染层
    *  据此增量更新消息视图（不再自行折叠/落盘）。缺省 = 消息列表无变化。 */
   ops?: import('./messageOps').MessageOp[];
@@ -2252,6 +2264,20 @@ export interface EngineEventEnvelope {
    *  避免单次异常演变为桌面与手机端持久分叉。 */
   resync?: true;
 }
+
+/** 引擎运行态进程归属：区分随会话子进程同死的本地子进程与跨会话共享服务端（opencode）。 */
+export type EngineProcessOwnership = 'local-child' | 'shared-server';
+
+export const ENGINE_PROCESS_OWNERSHIP = {
+  kimi: 'local-child',
+  codex: 'local-child',
+  opencode: 'shared-server',
+  omp: 'local-child',
+  antigravity: 'local-child',
+  claude: 'local-child',
+  dsh: 'local-child',
+  pi: 'local-child',
+} as const satisfies Record<EngineId, EngineProcessOwnership>;
 
 // ------------------------------------------------------------ compat audit
 

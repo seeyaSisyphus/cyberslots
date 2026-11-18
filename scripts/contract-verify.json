@@ -2177,6 +2177,72 @@
         "src/renderer/src/components/UsageQuota.tsx",
         "src/shared/antigravity.ts"
       ]
+    },
+    "600": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/ir/turnSettlementKernel.model.test.ts",
+        "src/main/engine/ir/usageKernel.model.test.ts",
+        "src/main/engine/ir/subagentCardKernel.model.test.ts",
+        "src/main/engine/ir/ir.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/turnSettlementKernel.ts",
+        "src/main/engine/ir/usageKernel.ts",
+        "src/main/engine/turnUsage.ts",
+        "src/main/engine/ir/subagentCardKernel.ts",
+        "src/main/engine/ir/turnLifecycleKernel.ts",
+        "src/main/engine/ir/lifecycleKernel.ts"
+      ]
+    },
+    "601": {
+      "kind": "process",
+      "verify": [
+        "scripts/engine-wire-recorder.test.ts",
+        "test/conformance/engineCompatibilityBackground.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/protocolProfile.ts",
+        "scripts/engine-recorders/observer.mjs",
+        "scripts/engine-recorders/constants.mjs"
+      ]
+    },
+    "602": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/raceRoleState.test.ts",
+        "src/main/remote/raceProjection.test.ts"
+      ],
+      "owner": [
+        "src/shared/raceRoleState.ts",
+        "src/shared/raceMemberStatus.ts",
+        "src/main/remote/raceProjection.ts",
+        "src/renderer/src/components/race/RacePitWall.tsx",
+        "mobile/src/pages/RacePage.tsx"
+      ]
+    },
+    "603": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/WorktreeMergePanel.test.tsx",
+        "mobile/src/components/WorktreeMergeSheet.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/WorktreeMergePanel.tsx",
+        "mobile/src/components/WorktreeMergeSheet.tsx"
+      ]
+    },
+    "604": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/pi/PiAdapter.test.ts",
+        "src/main/engine/SessionManager.seedDowngrade.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/pi/PiAdapter.ts",
+        "src/main/engine/plugins/pi.plugin.ts",
+        "src/main/engine/session/sessionRuntimeLifecycle.ts"
+      ]
     }
   }
 }

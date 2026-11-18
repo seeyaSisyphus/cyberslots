@@ -47,10 +47,16 @@ function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
 
 describe('RaceStatusPill · 图标状态与三规划渲染', () => {
   let container: HTMLDivElement;
+  let prevCyberslots: unknown;
 
   beforeEach(() => {
     container = document.createElement('div');
     document.body.appendChild(container);
+    prevCyberslots = window.cyberslots;
+    window.cyberslots = {
+      ...window.cyberslots,
+      raceGet: vi.fn().mockResolvedValue(null),
+    };
   });
 
   afterEach(async () => {
@@ -59,7 +65,9 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
         root.unmount();
       });
     }
+    window.cyberslots = prevCyberslots as typeof window.cyberslots;
     document.body.innerHTML = '';
+    vi.restoreAllMocks();
   });
 
   it('运行中的赛马展示 loading 图标与三规划标题，已冲线选手展示冲线图标，无未读金点', async () => {
@@ -142,11 +150,12 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
     expect(flags.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('展开后列表行中，运行中的选手渲染 BrandSpinner，冲线选手渲染 FinishFlag', async () => {
+  it('未完赛态：主行与尾标直达赛马页且无 ↗ 小图标；点成员芯片组原地展开态势，渲染单一 BrandSpinner 与 FinishFlag', async () => {
     const race = makeRace();
     useRaceStore.setState({
       races: { [race.id]: race },
       errors: {},
+      activeRaceId: null,
     });
     useChatStore.setState({
       sessions: [
@@ -163,9 +172,11 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
       root.render(<RaceStatusPill sessionId="parent-1" />);
     });
 
-    // 点击展开按钮
-    const button = container.querySelector('button');
+    // 无 20px ↗ 小图标
+    expect(container.querySelector('[data-rail-header] .lucide-arrow-up-right')).toBeNull();
+
     // 契约 542：折叠箭头统一在**行尾尾标槽**且本身是可点按钮（不再挂行首、也不是死图标）。
+    const button = container.querySelector('button');
     const trailToggle = container.querySelector('[data-rail-trail-toggle]') as HTMLButtonElement;
     expect(trailToggle).not.toBeNull();
     expect(trailToggle.tagName).toBe('BUTTON');
@@ -173,11 +184,18 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
     // 行内 CTA / 导航按钮在指标列左侧的动作簇里
     expect(container.querySelector('[data-rail-trail-actions]')).not.toBeNull();
     expect(button?.firstElementChild?.hasAttribute('data-rail-lead')).toBe(true);
-    expect(button?.getAttribute('aria-expanded')).toBe('false');
+    // 未完赛态主行是直接进赛马视图入口，不再挂 aria-expanded
+    expect(button?.getAttribute('aria-expanded')).toBeNull();
+
+    // 点击成员芯片组（[A][B][C ▾]）原地展开成员态势网格，不触发跳转
+    const membersToggle = container.querySelector('[data-race-members-toggle]') as HTMLButtonElement;
+    expect(membersToggle).not.toBeNull();
+    expect(membersToggle.getAttribute('aria-expanded')).toBe('false');
     await act(async () => {
-      button?.click();
+      membersToggle.click();
     });
-    expect(button?.getAttribute('aria-expanded')).toBe('true');
+    expect(membersToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(useRaceStore.getState().activeRaceId).toBeNull();
 
     // 展开区域应包含选手 A、B、C 的行
     expect(container.textContent).toContain('选手 A');
@@ -188,6 +206,47 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
     // （2026-09-30 用户报障「rail 行怎么两个 loading」）。
     const sparkles = container.querySelectorAll('.brand-sparkle');
     expect(sparkles.length).toBe(3); // BrandSpinner 恒为 3 星芒 = 1 个 spinner
+
+    // 点击主行或尾标按钮直接进入赛马视图
+    await act(async () => {
+      button?.click();
+    });
+    expect(useRaceStore.getState().activeRaceId).toBe(race.id);
+
+    useRaceStore.setState({ activeRaceId: null });
+    await act(async () => {
+      trailToggle.click();
+    });
+    expect(useRaceStore.getState().activeRaceId).toBe(race.id);
+
+    // 展开的成员行自身也支持直达赛马页；当赛马正常完赛交付时，自动收起避免产物面板突兀弹出
+    useRaceStore.setState({ activeRaceId: null });
+    const memberRowBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('选手 A'),
+    );
+    expect(memberRowBtn).toBeTruthy();
+    await act(async () => {
+      memberRowBtn?.click();
+    });
+    expect(useRaceStore.getState().activeRaceId).toBe(race.id);
+
+    await act(async () => {
+      useRaceStore.setState({
+        races: {
+          [race.id]: {
+            ...race,
+            stage: 'done',
+            delivered: true,
+            outcome: 'delivered',
+            finalPlan: '# 最终方案',
+            finalPlanVersion: 1,
+            updatedAt: 500,
+          },
+        },
+      });
+    });
+    const doneMainBtn = container.querySelector('button');
+    expect(doneMainBtn?.getAttribute('aria-expanded')).toBe('false');
   });
 
   it('只有两个选手时，标题呈现「双规划」', async () => {
@@ -296,8 +355,9 @@ describe('RaceStatusPill · 徽标短名 / loading 去重 / 阶段累积计时',
       root.render(<RaceStatusPill sessionId="parent-1" />);
     });
 
-    // 点击展开
-    const toggleBtn = container.querySelector('button');
+    // 点击成员芯片组展开
+    const toggleBtn = container.querySelector('[data-race-members-toggle]') as HTMLButtonElement | null;
+    expect(toggleBtn).not.toBeNull();
     await act(async () => {
       toggleBtn?.click();
     });
@@ -441,6 +501,21 @@ describe('RaceStatusPill · 「继续」一键直达', () => {
     expect(resumeMock).toHaveBeenCalledWith(race.id);
     // 2. **没有**打开赛马页 —— 否则用户又要面对第二次点击
     expect(useRaceStore.getState().activeRaceId).toBeNull();
+
+    // 3. 打断态下成员芯片组仍可原地展开，点击主行则直达赛马页
+    const membersToggle = container.querySelector('[data-race-members-toggle]') as HTMLButtonElement | null;
+    expect(membersToggle).not.toBeNull();
+    await act(async () => {
+      membersToggle?.click();
+    });
+    expect(membersToggle?.getAttribute('aria-expanded')).toBe('true');
+    expect(useRaceStore.getState().activeRaceId).toBeNull();
+
+    const mainBtn = container.querySelector('button');
+    await act(async () => {
+      mainBtn?.click();
+    });
+    expect(useRaceStore.getState().activeRaceId).toBe(race.id);
   });
 
   it('错误档在场时按钮是「去处理」，点击仍只导航不 resume（标签与行为不许分叉）', async () => {
@@ -517,12 +592,18 @@ describe('RaceStatusPill · 「继续」一键直达', () => {
     expect(useRaceStore.getState().races[race.id]?.interrupted).toBe(true);
   });
 });
-describe('RaceStatusPill · 完赛态极简交互（方案 B：去除假按钮 chip 与金色按钮）', () => {
+describe('RaceStatusPill · 完赛态极简交互与入口收口（主行删 ↗ · 完赛展开底部给全览入口）', () => {
   let container: HTMLDivElement;
+  let prevCyberslots: unknown;
 
   beforeEach(() => {
     container = document.createElement('div');
     document.body.appendChild(container);
+    prevCyberslots = window.cyberslots;
+    window.cyberslots = {
+      ...window.cyberslots,
+      raceGet: vi.fn().mockResolvedValue(null),
+    };
   });
 
   afterEach(async () => {
@@ -531,10 +612,12 @@ describe('RaceStatusPill · 完赛态极简交互（方案 B：去除假按钮 c
         root.unmount();
       });
     }
+    window.cyberslots = prevCyberslots as typeof window.cyberslots;
     document.body.innerHTML = '';
+    vi.restoreAllMocks();
   });
 
-  it('完赛正常交付时，头部不渲染产物假按钮 chip 与金色按钮，仅渲染打开赛马视图 ↗ 按钮', async () => {
+  it('完赛正常交付时，头部无 ↗ 小图标与金色按钮；点击整行原地展开产物且底部提供「打开赛马视图」通栏入口', async () => {
     const race = makeRace({
       stage: 'done',
       delivered: true,
@@ -556,22 +639,60 @@ describe('RaceStatusPill · 完赛态极简交互（方案 B：去除假按钮 c
     // 彻底无「全部环节产物」假按钮 chip
     expect(text).not.toContain('全部环节产物');
 
-    // 右侧无金按钮「产物」
+    // 头部无金按钮「产物」，也无 20px ↗ 小图标
     const buttons = Array.from(container.querySelectorAll('button'));
     const goldBtn = buttons.find((b) => b.textContent?.trim() === '产物');
     expect(goldBtn).toBeUndefined();
+    expect(container.querySelector('[data-rail-header] .lucide-arrow-up-right')).toBeNull();
 
-    // 右侧渲染轻量图标按钮「打开赛马视图」
-    const openBtn = buttons.find((b) => b.getAttribute('aria-label') === '打开赛马视图');
-    expect(openBtn).toBeTruthy();
-
-    // 点击整行展开后，清单内能看到产物行
+    // 点击整行展开后，清单内能看到产物行与底部「打开赛马视图」通栏入口
     const toggleBtn = buttons[0];
+    expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
     await act(async () => {
       toggleBtn?.click();
     });
+    expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true');
     expect(container.textContent).toContain('最终方案 v1');
     expect(container.textContent).toContain('选手 A · 方案');
+
+    const openRowBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('打开赛马视图'),
+    );
+    expect(openRowBtn).toBeTruthy();
+    await act(async () => {
+      openRowBtn?.click();
+    });
+    expect(useRaceStore.getState().activeRaceId).toBe(race.id);
+  });
+
+  it('终态未交付（需人工处理）不走原地展开，点击主行直达赛马视图', async () => {
+    const race = makeRace({
+      stage: 'done',
+      delivered: false,
+      outcome: 'undelivered',
+      finalPlan: '# 最终方案正文',
+      finalPlanVersion: 1,
+      audit: { passed: false, issues: ['问题'], body: '# 报告' },
+      repairRound: 3,
+      maxRepairRounds: 3,
+    });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {}, activeRaceId: null });
+    useChatStore.setState({ sessions: [], ui: {} });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+
+    const mainBtn = container.querySelector('button');
+    expect(mainBtn?.getAttribute('aria-expanded')).toBeNull();
+    expect(container.querySelector('[data-rail-header] .lucide-arrow-up-right')).toBeNull();
+
+    await act(async () => {
+      mainBtn?.click();
+    });
+    expect(useRaceStore.getState().activeRaceId).toBe(race.id);
   });
 });
 
@@ -727,5 +848,129 @@ describe('RaceStatusPill · 手动隐藏、TopRails 空壳守卫与复活接线'
       });
     });
     expect(container.textContent).toContain('下一场赛马任务');
+  });
+});
+
+describe('RaceStatusPill · 执行⇄审计闭环细分展示（方案 B）', () => {
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    resetRaceRailDismissed();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+  });
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    document.body.innerHTML = '';
+  });
+
+  it('二次审计（auditing, repairRound=1, 带旧 FAIL）：执行者显「待审阅」（无 FinishFlag）、审计显「复审中」', async () => {
+    const race = makeRace({
+      stage: 'auditing',
+      repairRound: 1,
+      audit: { passed: false, issues: ['历史问题'] },
+      sessions: { builder: 'sess-bd', auditor: 'sess-au' },
+    });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    useChatStore.setState({
+      sessions: [
+        { id: 'sess-bd', engine: 'codex', title: 'B', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: false, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false },
+        { id: 'sess-au', engine: 'kimi', title: 'A', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: true, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
+      ],
+      ui: {},
+    });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+
+    // 折叠态无冲线旗（待审阅与复审中均不挂 FinishFlag）
+    expect(container.querySelectorAll('svg line[stroke="currentColor"]').length).toBe(0);
+    const toggleBtn = container.querySelector('[data-race-members-toggle]') as HTMLButtonElement | null;
+    await act(async () => {
+      toggleBtn?.click();
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('待审阅');
+    expect(text).toContain('复审中');
+    expect(text).not.toContain('已冲线');
+    expect(container.querySelectorAll('svg line[stroke="currentColor"]').length).toBe(0);
+  });
+
+  it('二次审计前置 changesDigest 窗口（preparingRoles 含 auditor + 会话空闲）：审计显「待复审」而非「已停止」', async () => {
+    const race = makeRace({
+      stage: 'auditing',
+      repairRound: 1,
+      preparingRoles: ['auditor'],
+      audit: { passed: false, issues: ['历史问题'] },
+      sessions: { builder: 'sess-bd', auditor: 'sess-au' },
+    });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    useChatStore.setState({
+      sessions: [
+        { id: 'sess-bd', engine: 'codex', title: 'B', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: false, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false },
+        { id: 'sess-au', engine: 'kimi', title: 'A', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: true, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false },
+      ],
+      ui: {},
+    });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+    const toggleBtn = container.querySelector('[data-race-members-toggle]') as HTMLButtonElement | null;
+    await act(async () => {
+      toggleBtn?.click();
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('待审阅');
+    expect(text).toContain('待复审');
+    expect(text).not.toContain('已停止');
+    expect(text).not.toContain('已冲线');
+  });
+
+  it('修复回环（repairing, repairRound=1, 带旧 FAIL）：执行者显「修复中」、审计显「待复审」（不误显已停止或 FinishFlag）', async () => {
+    const race = makeRace({
+      stage: 'repairing',
+      repairRound: 1,
+      audit: { passed: false, issues: ['历史问题'] },
+      sessions: { builder: 'sess-bd', auditor: 'sess-au' },
+    });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    useChatStore.setState({
+      sessions: [
+        { id: 'sess-bd', engine: 'codex', title: 'B', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: false, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
+        { id: 'sess-au', engine: 'kimi', title: 'A', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: true, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false },
+      ],
+      ui: {},
+    });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+
+    const toggleBtn = container.querySelector('[data-race-members-toggle]') as HTMLButtonElement | null;
+    await act(async () => {
+      toggleBtn?.click();
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('修复中');
+    expect(text).toContain('待复审');
+    expect(text).not.toContain('已冲线');
+    expect(text).not.toContain('已停止');
+    expect(container.querySelectorAll('svg line[stroke="currentColor"]').length).toBe(0);
   });
 });

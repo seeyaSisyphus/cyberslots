@@ -17,13 +17,16 @@ import { buildToolContent } from '../toolCard';
 import {
   acpSubagentIsDetached,
   acpSubagentTitle,
+  acpSwarmAuxiliaryAction,
   acpSwarmWorkerAction,
   acpToolContent,
   acpToolKind,
   acpToolOutputText,
+  isExplicitNonSwarmTool,
 } from './antigravityAcp';
 import { antigravityBackgroundTaskId } from './antigravityBackgroundTask';
 import { str } from './antigravityProtocol';
+import { canonicalSwarmToolName } from './dialect';
 
 type ToolContentInput = Parameters<typeof buildToolContent>[0];
 type SubagentView = NonNullable<ToolContentInput['subagent']>;
@@ -39,6 +42,8 @@ export interface ToolPatchInput {
   hasExisting?: boolean;
   /** 已有卡记录的工具种类（update 帧缺 kind 时避免把非 execute 卡误当命令卡处理）。 */
   existingKind?: string;
+  /** 已有卡记录的工具原名（update 帧缺 update.name/title 时保留 swarm 工具身份）。 */
+  existingToolName?: string;
   /** 已合并的历史入参（调用方负责累积 `rawInput`）。 */
   rawInput?: Record<string, unknown>;
   /** 附加上下文（如后台派发注入的 content 片段）。 */
@@ -80,11 +85,11 @@ export function buildAntigravityToolPatch(input: ToolPatchInput): ToolPatchResul
     contentInput.background = true;
   }
   if (acpSubagentIsDetached(update, rawInput, status) && input.extraContent?.receipt !== false) {
-    if (acpSwarmWorkerAction(update, rawInput) || input.extraContent?.bgTracking === 'detached') {
+    if (acpSwarmAuxiliaryAction(update, rawInput) || input.extraContent?.bgTracking === 'detached') {
       contentInput.bgTracking = 'detached';
       if (status === 'completed') contentInput.receipt = true;
     } else {
-      // invoke_subagent 的 completed 只是派发回执；子会话 SYSTEM_MESSAGE 才结算任务。
+      // invoke_subagent 与业务 swarm 成员的 completed 只是派发回执；子会话通知/板上 [done] 才结算任务。
       contentInput.bgTracking = 'live';
       if (status === 'completed') status = 'in_progress';
       if (status === 'in_progress' || status === 'pending') contentInput.background = true;
@@ -100,7 +105,16 @@ export function buildAntigravityToolPatch(input: ToolPatchInput): ToolPatchResul
   }
   const content = buildToolContent(contentInput);
   const planText = rawInput ? str(rawInput.plan) ?? str(rawInput.planText) : undefined;
-  const toolName = str(rawInput?.name) ?? str(rawInput?.toolName) ?? str(update.title);
+  const swarmTool = !isExplicitNonSwarmTool(update, rawInput)
+    ? canonicalSwarmToolName(str(update.name)) ??
+      canonicalSwarmToolName(str(rawInput?.toolName)) ??
+      canonicalSwarmToolName(str(rawInput?.name)) ??
+      canonicalSwarmToolName(str(update.title)) ??
+      canonicalSwarmToolName(input.existingToolName) ??
+      (acpSwarmWorkerAction(update, rawInput) ? 'swarm' : undefined)
+    : undefined;
+  const toolName =
+    swarmTool ?? (str(rawInput?.name) ?? str(rawInput?.toolName) ?? str(update.title));
   const rawTitle = str(update.title);
   // 已有卡的 update 帧若未携带 title/kind，绝不用兜底 `id`/`'other'` 把开卡时的可读标题与种类洗掉。
   const resolvedTitle = acpSubagentTitle(

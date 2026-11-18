@@ -21,7 +21,7 @@ import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   addBreakdown,
   breakdownOf,
-  bucketsToBreakdown,
+  bucketsToCumulative,
   diffCumulative,
   snapshotFromBreakdown,
   TurnUsageAccumulator,
@@ -196,12 +196,19 @@ export class OpencodeCompactionUsage {
     if (this.hasStepUsage || !t) return base;
     const cum = this.turnBaseCumulative;
     if (!cum) return base;
-    const fallback = bucketsToBreakdown({
-      input: Math.max(0, t.input - cum.input),
-      cacheRead: Math.max(0, t.cacheRead - cum.cacheRead),
-      cacheWrite: Math.max(0, t.cacheWrite - cum.cacheWrite),
-      output: Math.max(0, t.output + t.reasoning - (cum.output + cum.reasoning)),
+    const baseB = bucketsToCumulative({
+      input: cum.input,
+      cacheRead: cum.cacheRead,
+      cacheWrite: cum.cacheWrite,
+      output: cum.output + cum.reasoning,
     });
+    const curB = bucketsToCumulative({
+      input: t.input,
+      cacheRead: t.cacheRead,
+      cacheWrite: t.cacheWrite,
+      output: t.output + t.reasoning,
+    });
+    const fallback = diffCumulative(baseB, curB, this.host.usageProfile?.supportsNegativeResetDetection ?? true);
     const cur = base ? breakdownOf(base.inputTokens, base.cachedInputTokens, base.outputTokens) : undefined;
     return snapshotFromBreakdown(addBreakdown(cur, fallback), base?.apiCalls ?? 0, base?.contextUsed);
   }
@@ -316,13 +323,13 @@ export class OpencodeCompactionUsage {
     if (this.hasStepUsage || !t) return;
     const base = this.turnBaseCumulative;
     if (!base) return;
-    const baseB = bucketsToBreakdown({
+    const baseB = bucketsToCumulative({
       input: base.input,
       cacheRead: base.cacheRead,
       cacheWrite: base.cacheWrite,
       output: base.output + base.reasoning,
     });
-    const curB = bucketsToBreakdown({
+    const curB = bucketsToCumulative({
       input: t.input,
       cacheRead: t.cacheRead,
       cacheWrite: t.cacheWrite,

@@ -11,6 +11,7 @@
 
 import { useCallback, useRef, type RefObject } from 'react';
 
+import { imageLimitForEngine } from '@shared/mobileImagePolicy';
 import type { RaceArtifactSelection } from '@shared/types';
 import type { RemoteUserAttachment } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
@@ -189,7 +190,11 @@ export interface DocumentDraftsApi {
   ensureDocsSendable: () => boolean;
 }
 
-export function useDocumentDrafts(sessionId: string, toast: (msg: string) => void): DocumentDraftsApi {
+export function useDocumentDrafts(
+  sessionId: string,
+  toast: (msg: string) => void,
+  engine?: string,
+): DocumentDraftsApi {
   const docs = useRemoteStore((s) => s.draftDocs[sessionId] ?? EMPTY_DOCS);
   const docInputRef = useRef<HTMLInputElement>(null);
 
@@ -209,10 +214,22 @@ export function useDocumentDrafts(sessionId: string, toast: (msg: string) => voi
   const addFiles = useCallback(
     (files: FileList | File[] | null) => {
       // 读取当前草稿而不是渲染闭包：连续两次选择时第二次必须看到第一次的结果。
-      const current = useRemoteStore.getState().draftDocs[sessionId] ?? [];
-      addDocumentFiles(files, current, setDocs, toast);
+      const state = useRemoteStore.getState();
+      const current = state.draftDocs[sessionId] ?? [];
+      const currentImages = state.draftImages[sessionId] ?? [];
+      const resolvedEngine =
+        engine ??
+        state.sessions.find((s) => s.id === sessionId)?.engine ??
+        state.archivedSessions.find((s) => s.id === sessionId)?.engine;
+      addDocumentFiles(files, current, setDocs, toast, {
+        imageTarget: {
+          images: currentImages,
+          setImages: (update) => useRemoteStore.getState().setDraftImages(sessionId, update),
+          limit: imageLimitForEngine(resolvedEngine),
+        },
+      });
     },
-    [sessionId, setDocs, toast],
+    [sessionId, setDocs, toast, engine],
   );
 
   const removeDocument = useCallback(

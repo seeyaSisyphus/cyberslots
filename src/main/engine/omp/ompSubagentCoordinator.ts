@@ -250,7 +250,7 @@ export class OmpSubagentCoordinator {
       if (existing.agentType === undefined && str(payload.agent) !== undefined) existing.agentType = str(payload.agent)!;
       if (existing.sessionFile === undefined && str(payload.sessionFile) !== undefined) {
         existing.sessionFile = str(payload.sessionFile)!;
-        batch.subagentUsage.observe(existing.sessionFile);
+        batch.subagentUsage.observe(existing.sessionFile, existing.turnId);
       }
       if (typeof payload.detached === 'boolean') existing.detached = payload.detached;
       if (existing.title === undefined) {
@@ -293,7 +293,7 @@ export class OmpSubagentCoordinator {
     };
     batch.subagents.set(viewKey, view);
     batch.setViewId(view, id);
-    batch.subagentUsage.observe(view.sessionFile);
+    batch.subagentUsage.observe(view.sessionFile, view.turnId);
     return view;
   }
 
@@ -359,7 +359,7 @@ export class OmpSubagentCoordinator {
         ...(toolCount !== undefined ? { totalToolUseCount: toolCount } : {}),
       };
     }
-    this.host.batch.subagentUsage.observe(str(view.sessionFile) ?? str(progress.sessionFile));
+    this.host.batch.subagentUsage.observe(str(view.sessionFile) ?? str(progress.sessionFile), view.turnId);
     const intent = str(progress.lastIntent);
     if (intent) {
       view.lineLockedToEngine = true;

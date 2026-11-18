@@ -8,11 +8,18 @@ import type {
 
 import type { UnifiedMessage } from '@shared/types';
 import { antigravityCanonicalModelId } from '@shared/antigravity';
+import { isSwarmAuxiliaryMember } from '@shared/swarmRail';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 
 import { log } from '../../log/logger';
 import { acpText } from '../acp/acpWire';
 import { isRecord, num, str } from './antigravityProtocol';
+import {
+  acpRecordProp,
+  canonicalSwarmToolName,
+  decodeAntigravitySwarmTasks,
+  stripOuterQuotes,
+} from './dialect';
 import type { AntigravitySessionParams } from './antigravitySessionInput';
 import type { AntigravityTurnSuppression } from './antigravityTurnSuppression';
 
@@ -43,11 +50,59 @@ export function antigravityArg(
 const SUBAGENT_TOOL = /invoke_subagent|start_subagent|define_subagent|subagent/;
 const EXECUTE_TOOL = /run_command|send_command_input|command_status|notebook_execution/;
 const EDIT_TOOL = /write_to_file|replace_file_content|multi_replace_file_content|notebook_edit|sed_file/;
-const READ_TOOL = /view_file|list_dir|grep_search|find_by_name|search_web|read_url_content|read_resource|list_resources/;
+const READ_TOOL = /view_file|list_dir|grep_search|find_by_name|search_web|read_url_content|read_resource|list_resources|read_board/;
 const EXACT_SUBAGENT_TOOL = new RegExp(`^(?:${SUBAGENT_TOOL.source})$`);
 const EXACT_EXECUTE_TOOL = new RegExp(`^(?:${EXECUTE_TOOL.source})$`);
 const EXACT_EDIT_TOOL = new RegExp(`^(?:${EDIT_TOOL.source})$`);
 const EXACT_READ_TOOL = new RegExp(`^(?:${READ_TOOL.source})$`);
+
+function unquoteArg(val: string | undefined): string | undefined {
+  return stripOuterQuotes(val);
+}
+
+export function acpSwarmAction(rawInput?: Record<string, unknown>): string | undefined {
+  return unquoteArg(antigravityArg(rawInput, 'action'))?.toLowerCase();
+}
+
+export function acpSwarmTasksSignature(rawInput?: Record<string, unknown>): string | undefined {
+  return decodeAntigravitySwarmTasks(acpRecordProp(rawInput, 'tasks'))?.signature;
+}
+
+export function acpSwarmPromptText(rawInput?: Record<string, unknown>): string | undefined {
+  const brief = antigravityArg(rawInput, 'brief');
+  const decoded = decodeAntigravitySwarmTasks(acpRecordProp(rawInput, 'tasks'));
+  if (!decoded) return brief;
+  return brief ? `${brief}\n\n${decoded.lines.join('\n')}` : decoded.lines.join('\n');
+}
+
+export function acpSwarmWorkerName(rawInput?: Record<string, unknown>): string | undefined {
+  const candidate = unquoteArg(antigravityArg(rawInput, 'name'));
+  if (candidate && candidate.toLowerCase() !== 'swarm') return candidate;
+  const decoded = decodeAntigravitySwarmTasks(acpRecordProp(rawInput, 'tasks'));
+  if (!decoded) return undefined;
+  return decoded.firstWorkerName ?? 'workers';
+}
+
+/** 显式识别带非 Swarm 工具身份/执行证据的 ACP 帧，防止标题或泛字段 collide 进 Swarm 工具分类。 */
+export function isExplicitNonSwarmTool(
+  update: Record<string, unknown>,
+  rawInput?: Record<string, unknown>,
+): boolean {
+  if (update.kind === 'execute' || antigravityArg(rawInput, 'CommandLine') !== undefined) return true;
+  if (
+    typeof update.kind === 'string' &&
+    update.kind !== '' &&
+    update.kind !== 'other' &&
+    update.kind !== 'switch_mode'
+  ) {
+    return true;
+  }
+  const explicitName = str(update.name) ?? antigravityArg(rawInput, 'toolName');
+  if (explicitName && canonicalSwarmToolName(explicitName) === undefined) return true;
+  const title = str(update.title)?.trim();
+  if (title && /^run\s+\S+/i.test(title) && canonicalSwarmToolName(title) === undefined) return true;
+  return false;
+}
 
 /** ACP 工具分类。`rawInput.name` 与 `rawInput.toolName` **各自**参与子代理判定
  *  （agy 会把其中一个填成泛名、另一个才是真实工具名，取第一个命中即 task）；
@@ -55,13 +110,54 @@ const EXACT_READ_TOOL = new RegExp(`^(?:${READ_TOOL.source})$`);
  *  等于**已知工具名时兜底 —— 命令原文里出现 `subagent` / `write_to_file` 是内容，
  *  不是工具身份（2026-11-09 误判回归）。 */
 export function acpSwarmWorkerAction(update: Record<string, unknown>, rawInput?: Record<string, unknown>): boolean {
-  if (antigravityArg(rawInput, 'action')?.toLowerCase() !== 'add') return false;
-  if (str(update.name)?.toLowerCase() === 'swarm') return true;
-  return antigravityArg(rawInput, 'brief') !== undefined && antigravityArg(rawInput, 'name') !== undefined;
+  if (isExplicitNonSwarmTool(update, rawInput)) return false;
+  if (acpSwarmAction(rawInput) !== 'add') return false;
+  if (canonicalSwarmToolName(str(update.name) ?? str(update.title)) === 'swarm') return true;
+  if (canonicalSwarmToolName(antigravityArg(rawInput, 'toolName')) === 'swarm') return true;
+  const topName = unquoteArg(antigravityArg(rawInput, 'name'));
+  const explicitWorkerName = topName && topName.toLowerCase() !== 'swarm' ? topName : undefined;
+  if (antigravityArg(rawInput, 'brief') !== undefined && explicitWorkerName !== undefined) return true;
+  const decodedTasks = decodeAntigravitySwarmTasks(acpRecordProp(rawInput, 'tasks'));
+  return Boolean(
+    decodedTasks &&
+      ((decodedTasks.workerNames?.length ?? 0) > 0 || explicitWorkerName !== undefined) &&
+      acpSwarmWorkerName(rawInput) !== undefined,
+  );
+}
+
+/** `monitor` / `narrator` 属常驻守护成员，不持有交付终态，绑定会话路径后立即收为回执卡。 */
+export function acpSwarmAuxiliaryAction(update: Record<string, unknown>, rawInput?: Record<string, unknown>): boolean {
+  if (!acpSwarmWorkerAction(update, rawInput)) return false;
+  const rawTasks = acpRecordProp(rawInput, 'tasks');
+  if (Array.isArray(rawTasks) && rawTasks.length > 0) {
+    const decoded = decodeAntigravitySwarmTasks(rawTasks);
+    if (!decoded) return false;
+    const named = decoded.workerNames ?? [];
+    if (named.length === rawTasks.length) {
+      return named.every((name) => isSwarmAuxiliaryMember(name));
+    }
+    if (named.length > 0 && !named.every((name) => isSwarmAuxiliaryMember(name))) {
+      return false;
+    }
+    const topName = unquoteArg(antigravityArg(rawInput, 'name'));
+    return Boolean(topName && topName.toLowerCase() !== 'swarm' && isSwarmAuxiliaryMember(topName));
+  }
+  const workerName = acpSwarmWorkerName(rawInput);
+  return Boolean(workerName && isSwarmAuxiliaryMember(workerName));
 }
 
 export function acpToolKind(kind: unknown, rawInput?: Record<string, unknown>, title?: string, updateName?: string): string {
-  if (acpSwarmWorkerAction({ name: updateName }, rawInput)) return 'task';
+  if (kind === 'execute' || antigravityArg(rawInput, 'CommandLine')) return 'execute';
+  if (acpSwarmWorkerAction({ kind, name: updateName, title }, rawInput)) return 'task';
+  const swarmAct = acpSwarmAction(rawInput);
+  const swarmTool = !isExplicitNonSwarmTool({ kind, name: updateName, title }, rawInput)
+    ? canonicalSwarmToolName(updateName) ??
+      canonicalSwarmToolName(antigravityArg(rawInput, 'toolName', 'name')) ??
+      canonicalSwarmToolName(str(title))
+    : undefined;
+  if (swarmTool === 'swarm' && (swarmAct === 'status' || swarmAct === 'models')) return 'read';
+  if (swarmTool === 'read_board') return 'read';
+  if (swarmTool !== undefined) return 'other';
   const name = antigravityArg(rawInput, 'name');
   const toolName = antigravityArg(rawInput, 'toolName');
   if (name && SUBAGENT_TOOL.test(name.toLowerCase())) return 'task';
@@ -69,7 +165,6 @@ export function acpToolKind(kind: unknown, rawInput?: Record<string, unknown>, t
   // 真实 agy 的 invoke_subagent 不带 name/toolName，只有 `Prompt` + `TypeName`
   // （Go 导出字段）；这是子代理派发的结构化硬证据，不能只靠 title 是否恰好等于工具名。
   if (antigravityArg(rawInput, 'TypeName') && antigravityArg(rawInput, 'Prompt')) return 'task';
-  if (kind === 'execute' || antigravityArg(rawInput, 'CommandLine')) return 'execute';
   switch (kind) {
     case 'read':
     case 'search':
@@ -163,12 +258,24 @@ export function acpToolOutputText(update: Record<string, unknown>): string | und
 }
 
 /** 角色名是用户/模型给这次派发的人写身份；TypeName 往往是 self/code-auditor
- * 这类技术类型。卡片标题优先取 Role，再回退到协议的角色字段与原始标题。 */
+ * 这类技术类型。Swarm 成员优先取 roster `name`；其余优先取 Role，再回退到协议的角色字段与原始标题。 */
 export function acpSubagentTitle(
   rawInput: Record<string, unknown> | undefined,
   fallback: string,
   toolKind: string,
 ): string {
+  if (toolKind === 'task' && acpSwarmAction(rawInput) === 'add') {
+    const worker = acpSwarmWorkerName(rawInput);
+    if (worker) {
+      const rawN = acpRecordProp(rawInput, 'n');
+      const nVal =
+        num(rawN) ??
+        (typeof rawN === 'string' && /^\d+$/.test(rawN.trim()) ? Number(rawN.trim()) : undefined);
+      const rawTasks = acpRecordProp(rawInput, 'tasks');
+      const count = nVal ?? (Array.isArray(rawTasks) ? rawTasks.length : undefined);
+      return count && count > 1 ? `${worker} (×${count})` : worker;
+    }
+  }
   const role = toolKind === 'task'
     ? antigravityArg(rawInput, 'role', 'subagent_type', 'type_name')
     : undefined;
@@ -177,8 +284,17 @@ export function acpSubagentTitle(
 }
 
 const CONVERSATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const CONVERSATION_TEXT_RE = /["']?conversation(?:_id|Id)["']?\s*[:=]\s*["']([0-9a-f-]{36})["']/gi;
+const CONVERSATION_UUID_GLOBAL_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/gi;
+const CONVERSATION_TEXT_RE = /["']?conversation(?:_id|Id)["']?\s*[:=]\s*["']?([0-9a-f-]{36})["']?/gi;
+const CONVERSATION_ARRAY_TEXT_RE = /["']?conversation(?:_ids?|Ids?)["']?\s*[:=]\s*\[([^\]]+)\]/gi;
 const DISPATCH_RECEIPT_RE = /(?:^|\n)Created the following subagents?:|The subagents? will send you a message/i;
+
+function addStructuredConversationId(candidate: unknown, out: Set<string>): void {
+  const id = str(candidate);
+  // 结构字段由引擎明确命名为 conversationId(s)，兼容测试/旧版本的非 UUID id；
+  // 正文回执仍只认 UUID，避免把普通文本里的同名字段误认领成子会话。
+  if (id && id.length <= 128 && !/\s/.test(id)) out.add(id);
+}
 
 function collectConversationIds(value: unknown, out: Set<string>): void {
   if (Array.isArray(value)) {
@@ -187,11 +303,15 @@ function collectConversationIds(value: unknown, out: Set<string>): void {
   }
   if (!isRecord(value)) return;
   for (const [key, child] of Object.entries(value)) {
-    if (/^conversation_?id$/i.test(key)) {
-      const id = str(child);
-      // 结构字段由引擎明确命名为 conversationId，兼容测试/旧版本的非 UUID id；
-      // 正文回执仍只认 UUID，避免把普通文本里的同名字段误认领成子会话。
-      if (id && id.length <= 128 && !/\s/.test(id)) out.add(id);
+    if (/^conversation_?ids?$/i.test(key)) {
+      if (Array.isArray(child)) {
+        for (const item of child) {
+          if (typeof item === 'string') addStructuredConversationId(item, out);
+          else collectConversationIds(item, out);
+        }
+      } else {
+        addStructuredConversationId(child, out);
+      }
     } else {
       collectConversationIds(child, out);
     }
@@ -207,6 +327,13 @@ export function acpSubagentConversationIds(update: Record<string, unknown>): str
     for (const match of text.matchAll(CONVERSATION_TEXT_RE)) {
       const id = match[1];
       if (id && CONVERSATION_ID_RE.test(id)) out.add(id);
+    }
+    for (const match of text.matchAll(CONVERSATION_ARRAY_TEXT_RE)) {
+      const inner = match[1];
+      if (!inner) continue;
+      for (const uuidMatch of inner.matchAll(CONVERSATION_UUID_GLOBAL_RE)) {
+        if (CONVERSATION_ID_RE.test(uuidMatch[0])) out.add(uuidMatch[0]);
+      }
     }
   }
   return [...out];
@@ -275,7 +402,11 @@ export function acpToolContent(
   // 任务书只在**确认是子代理卡**时捕获：普通命令的 `description` 是命令说明，
   // 不是派发任务书（把它当子代理证据会让命令卡永久逃过历史收敛）。
   if (toolKind === 'task') {
-    const task = captureTaskPrompt(antigravityArg(input, 'prompt', 'task', 'objective', 'description', 'brief'));
+    const rawPrompt =
+      acpSwarmAction(input) === 'add'
+        ? acpSwarmPromptText(input)
+        : antigravityArg(input, 'prompt', 'task', 'objective', 'description', 'brief');
+    const task = captureTaskPrompt(rawPrompt);
     if (task) {
       out.taskPrompt = task.taskPrompt;
       out.taskPromptTruncated = task.taskPromptTruncated;

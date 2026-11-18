@@ -64,6 +64,8 @@ export interface TurnSettleOptions {
   runningMaxWaitMs?: number;
   /** Cap for waiting on `backgroundPending: true` drain (default `BG_DRAIN_MAX_WAIT_MS`). */
   bgDrainMaxWaitMs?: number;
+  /** Optional probe returning true while blocking engine background work or continuation remains active. */
+  isBackgroundActive?: (sessionId: string) => boolean;
   /** Logger scope label (e.g. `'race'`, `'xagent'`, `'session'`). */
   logScope?: string;
   /** Optional external bg-drain ledger hooks (e.g. RaceManager tracks `RaceGroup.bgDrainSessions`). */
@@ -182,6 +184,7 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
   let active = true;
   let recoveryToken = 0;
   let bgPending = false;
+  let bgDrainTimedOut = false;
   let bgToken = 0;
 
   const clearSettle = (): void => {
@@ -224,6 +227,7 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
 
   const unmarkBgDrain = (): boolean => {
     bgPending = false;
+    bgDrainTimedOut = false;
     bgToken += 1;
     if (opts.onUnmarkBgDrain) return opts.onUnmarkBgDrain(sessionId);
     if (!internalBgActive) return false;
@@ -236,10 +240,12 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
   const markBgDrain = (onTimeout: () => void): void => {
     if (bgPending) return;
     bgPending = true;
+    bgDrainTimedOut = false;
     const token = ++bgToken;
     const handleTimeout = () => {
       if (!active || token !== bgToken) return;
       bgPending = false;
+      bgDrainTimedOut = true;
       onTimeout();
     };
     const handleCancel = () => {
@@ -283,6 +289,14 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
         if (!active) return;
         const blocking = opts.automatedPromptBlockingStatus(sessionId);
         if (!blocking) {
+          if (bgDrainTimedOut && opts.isBackgroundActive?.(sessionId)) {
+            log.warn(scope, 'background drain remained active after settle wait; settling as interrupted', {
+              sessionId,
+              waitMs: bgDrainMaxWaitMs,
+            });
+            finish('interrupted');
+            return;
+          }
           finish('end_turn');
           return;
         }
@@ -368,6 +382,15 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
       clearSettle();
       markBgDrain(() => {
         if (!active) return;
+        const blocking = opts.automatedPromptBlockingStatus(sessionId);
+        if (!blocking && opts.isBackgroundActive?.(sessionId)) {
+          log.warn(scope, 'background drain wait exceeded while background work still active; settling as interrupted', {
+            sessionId,
+            waitMs: bgDrainMaxWaitMs,
+          });
+          finish('interrupted');
+          return;
+        }
         log.warn(scope, 'background drain wait exceeded; settling withheld role turn with current transcript', {
           sessionId,
           waitMs: bgDrainMaxWaitMs,

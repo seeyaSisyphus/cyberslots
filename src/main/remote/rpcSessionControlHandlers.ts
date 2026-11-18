@@ -2,8 +2,9 @@
  * rpcSessionControlHandlers — 队列、打断、压缩、预热、分叉、引擎切换与审批控制 RPC。
  */
 import { isAntigravityAccountSlot } from '@shared/antigravity';
-import { type EngineSwitchPlan, type GoalControlAction, type SessionMeta, type SteerCancelResult, type TowerInboxView, type TowerSnapshot, coerceEngineId } from '@shared/types';
-import { isRemoteVisible, type EngineInfo, type RemoteQueuedItem, type RemoteSteerQueuedResult, type SidechatOpenResult, type SessionSummary, type SessionRuntimeView } from '@shared/remote';
+import { canCompactSession } from '@shared/sessionActivity';
+import { type EngineSwitchPlan, type GoalControlAction, type SessionMeta, type SteerCancelResult, type SwarmBoardView, type SwarmSnapshot, type TowerInboxView, type TowerSnapshot, coerceEngineId } from '@shared/types';
+import { isRemoteVisible, type EngineInfo, type RemoteQueuedItem, type RemoteRemoveQueuedResult, type RemoteSteerQueuedResult, type SidechatOpenResult, type SessionSummary, type SessionRuntimeView } from '@shared/remote';
 import { attachCronRail } from '../cron/rail';
 import { log } from '../log/logger';
 import { trustService } from '../trust/trustService';
@@ -11,11 +12,11 @@ import { RemoteError } from './deviceRegistry';
 import { sessionAttachmentLimits } from './attachmentStore';
 import { serializeSelections } from '@shared/selectionChips';
 import { toSafeMeta, toSessionSummary } from './settingsProjection';
-import { SCOPE, type RpcCtx, requireRemoteSession, requireRemoteSessionOrSidechat, assertNotUndoing, str, MAX_SEND_TEXT_CHARS, MAX_APPROVAL_NOTE_CHARS, optStr, parseHandover, META_FLAG_OPS, type RpcDeps, ingestAttachments, ingestFileAttachments, ingestSelections } from './rpcShared';
+import { SCOPE, type RpcCtx, requireRemoteSession, requireRemoteSessionOrSidechat, requireRemoteSessionOrSidechatAllowArchived, assertNotUndoing, str, MAX_SEND_TEXT_CHARS, MAX_APPROVAL_NOTE_CHARS, optStr, parseHandover, META_FLAG_OPS, type RpcDeps, ingestAttachments, ingestFileAttachments, ingestSelections } from './rpcShared';
 
 export interface RpcSessionControlHost {
   readonly deps: RpcDeps;
-  readonly compactingSessions: Set<string>;
+  readonly compactingSessions?: Set<string>;
   engineList(force: boolean): Promise<EngineInfo[]>;
   hydrateEngineCatalog(meta: SessionMeta): Promise<void>;
   pushRuntime(sessionId: string): void;
@@ -52,7 +53,7 @@ export async function sessionEnqueue(host: RpcSessionControlHost, params: Record
   const meta = requireRemoteSession(sessions, params.sessionId);
   const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
   const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
-  const selections = ingestSelections(host.deps, params.selections);
+  const selections = ingestSelections(host.deps, params.selections, meta);
   if (!text.trim() && !hasAttachments && !selections.length) throw new RemoteError(-32602, 'invalid_params: text');
   if (sessions.isUndoing(meta.id)) throw new RemoteError(4009, 'undoing');
   const busy = meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting';
@@ -99,7 +100,7 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
   const meta = requireRemoteSession(sessions, params.sessionId);
   const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
   const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
-  const selections = params.synced === true ? [] : ingestSelections(host.deps, params.selections);
+  const selections = params.synced === true ? [] : ingestSelections(host.deps, params.selections, meta);
   // synced 项本身已在桌面队列中携带附件，手机端 guide 时不需重传附件；
   // 因此图片-only 的排队项也允许以空文本引导。
   if (!text.trim() && !hasAttachments && !selections.length && params.synced !== true) throw new RemoteError(-32602, 'invalid_params: text');
@@ -150,10 +151,14 @@ export async function sessionCancelSteer(host: RpcSessionControlHost, params: Re
 /** session.removeQueued：手机端删除排队项（含已委托桌面的 synced 项）——转发
  *  渲染层按 id 出队桌面队列；未命中（本机项桌面本无对应）幂等视为已删。
  *  等渲染层应用回执后才返回 ok，失败抛错由手机端拉权威快照回滚。 */
-export async function sessionRemoveQueued(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<{ ok: true }> {
+export async function sessionRemoveQueued(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<RemoteRemoveQueuedResult> {
   const sessions = host.deps.sessions;
   const meta = requireRemoteSession(sessions, params.sessionId);
   const id = str(params.id, 'id', 64);
+  const existing =
+    typeof sessions.outboxList === 'function'
+      ? sessions.outboxList(meta.id)?.find((q) => q.id === id)
+      : undefined;
   try {
     await sessions.removeRemoteQueued(meta.id, id);
   } catch (err) {
@@ -161,7 +166,7 @@ export async function sessionRemoveQueued(host: RpcSessionControlHost, params: R
     throw new RemoteError(-32000, 'desktop_queue_unavailable');
   }
   log.info(SCOPE, 'queued item removed via remote', { sessionId: meta.id });
-  return { ok: true };
+  return existing?.selections?.length ? { ok: true, selections: existing.selections } : { ok: true };
 }
 
 /** session.moveQueued：手机端拖拽排序（含 synced 项）——转发渲染层按 id 移到
@@ -239,15 +244,20 @@ export async function sessionCompact(host: RpcSessionControlHost, params: Record
   const sessions = host.deps.sessions;
   const meta = requireRemoteSession(sessions, params.sessionId);
   assertNotUndoing(sessions, meta);
-  if (host.compactingSessions.has(meta.id)) throw new RemoteError(4009, 'busy');
+  const hostCompacting = typeof sessions.isCompacting === 'function';
+  const alreadyCompacting = (hostCompacting ? sessions.isCompacting(meta.id) : false) || host.compactingSessions?.has(meta.id) === true;
   if (
-    meta.status === 'running' ||
-    meta.status === 'awaiting' ||
-    sessions.isDispatching(meta.id)
+    !canCompactSession({
+      archived: meta.archived,
+      status: meta.status,
+      dispatching: sessions.isDispatching(meta.id),
+      undoing: sessions.isUndoing(meta.id),
+      compacting: alreadyCompacting,
+    })
   ) {
     throw new RemoteError(4009, 'busy');
   }
-  host.compactingSessions.add(meta.id);
+  if (!hostCompacting) host.compactingSessions?.add(meta.id);
   try {
     await sessions.compact(meta.id);
     log.info(SCOPE, 'context compaction requested via remote', { sessionId: meta.id, engine: meta.engine });
@@ -259,7 +269,7 @@ export async function sessionCompact(host: RpcSessionControlHost, params: Record
     const msg = err instanceof Error ? err.message : String(err);
     throw new RemoteError(4000, msg.slice(0, 200));
   } finally {
-    host.compactingSessions.delete(meta.id);
+    if (!hostCompacting) host.compactingSessions?.delete(meta.id);
   }
 }
 
@@ -433,6 +443,26 @@ export async function sessionTowerSnapshot(host: RpcSessionControlHost, params: 
   // 会话在读盘期间被删：如实报错，绝不回一个编造的空快照。
   if (!snap) throw new RemoteError(4004, 'session not found');
   return snap;
+}
+
+/**
+ * session.swarmSnapshot — 手机端手动刷新当前对话的 Antigravity Swarm 看板快照（纯只读）。
+ */
+export async function sessionSwarmSnapshot(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<SwarmSnapshot> {
+  const sessions = host.deps.sessions;
+  const meta = requireRemoteSessionOrSidechatAllowArchived(sessions, params.sessionId);
+  const snap = await sessions.refreshSwarmSnapshot(meta.id, { force: true });
+  if (!snap) throw new RemoteError(4004, 'session not found');
+  return snap;
+}
+
+/**
+ * session.swarmBoard — 手机端读取当前对话的完整 Swarm 消息板（纯只读，不推进已读游标）。
+ */
+export async function sessionSwarmBoard(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<SwarmBoardView> {
+  const sessions = host.deps.sessions;
+  const meta = requireRemoteSessionOrSidechatAllowArchived(sessions, params.sessionId);
+  return sessions.swarmBoardFor(meta.id);
 }
 
 /** sidechat.open — 手机端打开（或复用）某会话的只读分支。幂等：同父已有活

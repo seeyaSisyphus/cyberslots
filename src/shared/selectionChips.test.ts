@@ -10,13 +10,17 @@
 
 import { describe, expect, it } from 'vitest';
 
-import type { AnnotationSelection, ChatSelection, CodeSelection, TerminalSelection } from './types';
+import type { AnnotationSelection, ChatSelection, CodeSelection, RaceArtifactSelection, TerminalSelection } from './types';
 import type { WebRecordingStep } from './webBrowser';
 import {
+  MAX_SELECTION_CHARS,
   buildRecordingSelectionText,
   compactSelector,
   isAnnotationSelection,
+  isChatSelection,
   isCodeSelection,
+  isSameChatSelection,
+  isSelectionTruncated,
   isTerminalSelection,
   recordStepText,
   selectionChipMarker,
@@ -591,5 +595,120 @@ describe('RaceArtifactSelection 赛马产物魔法贴', () => {
     const refs = toRemoteSelectionRefs([raceSel], 'zh');
     expect(refs).toHaveLength(1);
     expect(formatSelectionQueuePreview(composed, refs)).toBe('选手 A 规划方案 (DeepSeek V3) 你看看方案处理好');
+  });
+});
+
+describe('isSelectionTruncated / isSameChatSelection / isChatSelection 与 SelectionChipRef 扩展字段', () => {
+  const raceSel2: RaceArtifactSelection = {
+    id: 'r-1',
+    kind: 'race_artifact',
+    raceId: 'race-1',
+    artifactKind: 'finalPlan',
+    title: '最终方案',
+    roleLabel: '裁判',
+    text: 'a'.repeat(MAX_SELECTION_CHARS + 50),
+  };
+
+  it('isSelectionTruncated：仅 code / terminal 且超过 MAX_SELECTION_CHARS 时为 true', () => {
+    const exactCode: CodeSelection = { ...codeSel, text: 'a'.repeat(MAX_SELECTION_CHARS) };
+    const overCode: CodeSelection = { ...codeSel, text: 'a'.repeat(MAX_SELECTION_CHARS + 1) };
+    const exactTerm: TerminalSelection = { ...termSel, text: 'b'.repeat(MAX_SELECTION_CHARS) };
+    const overTerm: TerminalSelection = { ...termSel, text: 'b'.repeat(MAX_SELECTION_CHARS + 1) };
+    const longAnn: AnnotationSelection = { ...annSel, instruction: 'c'.repeat(MAX_SELECTION_CHARS + 50) };
+
+    expect(isSelectionTruncated(exactCode)).toBe(false);
+    expect(isSelectionTruncated(overCode)).toBe(true);
+    expect(isSelectionTruncated(exactTerm)).toBe(false);
+    expect(isSelectionTruncated(overTerm)).toBe(true);
+    expect(isSelectionTruncated(longAnn)).toBe(false);
+    expect(isSelectionTruncated(raceSel2)).toBe(false);
+  });
+
+  it('selectionChipMarker / toRemoteSelectionRefs：按条件附带 truncated / instruction / selector，不写多余键', () => {
+    const shortCodeRef = selectionChipMarker(codeSel, zhT);
+    expect('truncated' in shortCodeRef).toBe(false);
+    expect('instruction' in shortCodeRef).toBe(false);
+    expect('selector' in shortCodeRef).toBe(false);
+
+    const overCodeRef = selectionChipMarker({ ...codeSel, text: 'x'.repeat(MAX_SELECTION_CHARS + 1) }, zhT);
+    expect(overCodeRef.truncated).toBe(true);
+
+    const overTermRef = selectionChipMarker({ ...termSel, text: 'x'.repeat(MAX_SELECTION_CHARS + 1) }, enT);
+    expect(overTermRef.truncated).toBe(true);
+
+    const annWithSel = selectionChipMarker(annSel, zhT);
+    expect(annWithSel.instruction).toBe('改这个按钮');
+    expect(annWithSel.selector).toBe('#btn');
+    expect('truncated' in annWithSel).toBe(false);
+
+    const annNoSel = selectionChipMarker({ id: 'a2', kind: 'annotation', instruction: '看这里', url: 'https://x.y' }, zhT);
+    expect(annNoSel.instruction).toBe('看这里');
+    expect('selector' in annNoSel).toBe(false);
+
+    const raceRefs = toRemoteSelectionRefs([raceSel2], 'zh');
+    expect(raceRefs?.[0]).toEqual({
+      id: 'r-1',
+      kind: 'race_artifact',
+      marker: '最终方案 (裁判)(race:race-1:finalPlan)',
+      name: '最终方案',
+      rangeLabel: ' (裁判)',
+      path: 'race:race-1:finalPlan',
+    });
+  });
+
+  it('isSameChatSelection：四类选区各自按语义去重且跨类恒 false', () => {
+    expect(isSameChatSelection(codeSel, { ...codeSel, id: 'other-id' })).toBe(true);
+    expect(isSameChatSelection(codeSel, { ...codeSel, endLine: 21 })).toBe(false);
+    expect(isSameChatSelection(codeSel, { ...codeSel, text: 'y' })).toBe(false);
+
+    expect(isSameChatSelection(termSel, { ...termSel, id: 'other-id' })).toBe(true);
+    expect(isSameChatSelection(termSel, { ...termSel, cwd: 'D:/other' })).toBe(false);
+    expect(isSameChatSelection(termSel, { ...termSel, text: 'changed' })).toBe(false);
+
+    expect(isSameChatSelection(annSel, { ...annSel, id: 'other-id' })).toBe(true);
+    expect(
+      isSameChatSelection(
+        { id: 'a1', kind: 'annotation', instruction: '看', url: 'https://a.b' },
+        { id: 'a2', kind: 'annotation', instruction: '看', url: 'https://a.b', selector: '' },
+      ),
+    ).toBe(true);
+    expect(isSameChatSelection(annSel, { ...annSel, selector: '#other' })).toBe(false);
+
+    expect(isSameChatSelection(raceSel2, { ...raceSel2, id: 'other-id' })).toBe(true);
+    expect(isSameChatSelection(raceSel2, { ...raceSel2, text: 'changed' })).toBe(false);
+
+    expect(isSameChatSelection(codeSel, termSel)).toBe(false);
+    expect(isSameChatSelection(annSel, raceSel2)).toBe(false);
+  });
+
+  it('isChatSelection：严格校验 4 类选区必需字段并拒收非选区/缺字段/非法值', () => {
+    expect(isChatSelection(codeSel)).toBe(true);
+    expect(isChatSelection(termSel)).toBe(true);
+    expect(isChatSelection({ ...annSel, box: { x: 1, y: 2, width: 30, height: 40 } })).toBe(true);
+    expect(isChatSelection(raceSel2)).toBe(true);
+
+    // 非对象 / 缺 id
+    expect(isChatSelection(null)).toBe(false);
+    expect(isChatSelection('code')).toBe(false);
+    expect(isChatSelection([])).toBe(false);
+    expect(isChatSelection({ ...codeSel, id: '' })).toBe(false);
+
+    // RemoteSelectionRef（包括带 kind: 'code'）不得通过
+    expect(isChatSelection(selectionChipMarker(codeSel, zhT))).toBe(false);
+    expect(isChatSelection(selectionChipMarker(termSel, zhT))).toBe(false);
+    expect(isChatSelection(selectionChipMarker(annSel, zhT))).toBe(false);
+    expect(isChatSelection(selectionChipMarker(raceSel2, zhT))).toBe(false);
+
+    // 各分支必填/边界校验
+    expect(isChatSelection({ ...codeSel, kind: 'code' })).toBe(false);
+    expect(isChatSelection({ ...codeSel, startLine: 0 })).toBe(false);
+    expect(isChatSelection({ ...codeSel, startLine: 20, endLine: 10 })).toBe(false);
+    expect(isChatSelection({ ...codeSel, ext: undefined })).toBe(false);
+    expect(isChatSelection({ ...termSel, termId: '' })).toBe(false);
+    expect(isChatSelection({ ...termSel, cwd: 123 })).toBe(false);
+    expect(isChatSelection({ ...annSel, url: undefined })).toBe(false);
+    expect(isChatSelection({ ...annSel, box: { x: 0, y: 0, width: Number.NaN, height: 10 } })).toBe(false);
+    expect(isChatSelection({ ...raceSel2, artifactKind: 'preJudgeDetail' })).toBe(false);
+    expect(isChatSelection({ ...raceSel2, text: undefined })).toBe(false);
   });
 });

@@ -161,4 +161,60 @@ describe('TurnSettlementKernel (K2) fast-check properties across all 8 profiles'
       }
     }
   });
+
+  it('supports overlapping spontaneous + compact turns, emits idle only when last open turn closes, and ignores mismatched turnId', () => {
+    const profile = ENGINE_PLUGINS.codex.protocolProfile.turnSettlement;
+    let state = createInitialTurnSettlementState();
+
+    // 1. User prompt turn 1 opens
+    const p1 = reduceTurnSettlement(state, { kind: 'turn.settlement', op: 'prompt-dispatched', origin: 'user' }, profile, 1_000);
+    state = p1.state;
+    expect(state.activeTurn?.turnId).toBe(1);
+
+    // 2. Overlapping spontaneous turn 2 + compact turn 3 open while turn 1 is still open
+    const s2 = reduceTurnSettlement(
+      state,
+      { kind: 'turn.settlement', op: 'spontaneous-started', allowOverlap: true, origin: 'background', backgroundKind: 'task' },
+      profile,
+      1_100,
+    );
+    state = s2.state;
+    expect(s2.frames.map((f) => f.kind)).toEqual(['turn.started', 'session.status']);
+    expect(state.spontaneousTurns?.map((t) => t.turnId)).toEqual([2]);
+
+    const s3 = reduceTurnSettlement(
+      state,
+      { kind: 'turn.settlement', op: 'spontaneous-started', allowOverlap: true, origin: 'compaction', backgroundKind: 'compact' },
+      profile,
+      1_200,
+    );
+    state = s3.state;
+    expect(state.spontaneousTurns?.map((t) => t.turnId)).toEqual([2, 3]);
+
+    // 3. Mismatched turnId on turn-finished MUST be a no-op (never wipes activeTurn 1)
+    const mismatch = reduceTurnSettlement(state, { kind: 'turn.settlement', op: 'turn-finished', turnId: 999 }, profile, 1_250);
+    expect(mismatch.frames).toEqual([]);
+    expect(mismatch.state.activeTurn?.turnId).toBe(1);
+    expect(mismatch.state.spontaneousTurns?.map((t) => t.turnId)).toEqual([2, 3]);
+
+    // 4. Settling turn 1 while turns 2 & 3 remain open MUST NOT emit idle
+    const end1 = reduceTurnSettlement(state, { kind: 'turn.settlement', op: 'turn-finished', turnId: 1, stopReason: 'end_turn' }, profile, 1_300);
+    state = end1.state;
+    expect(end1.frames.some((f) => f.kind === 'session.status' && f.status === 'idle')).toBe(false);
+    expect(end1.frames.some((f) => f.kind === 'turn.ended' && f.turnId === 1)).toBe(true);
+
+    // 5. Settling turn 3 while turn 2 remains open MUST NOT emit idle
+    const end3 = reduceTurnSettlement(state, { kind: 'turn.settlement', op: 'turn-finished', turnId: 3, stopReason: 'background', backgroundKind: 'compact' }, profile, 1_400);
+    state = end3.state;
+    expect(end3.frames.some((f) => f.kind === 'session.status' && f.status === 'idle')).toBe(false);
+    expect(state.spontaneousTurns?.map((t) => t.turnId)).toEqual([2]);
+
+    // 6. Settling the final turn 2 emits idle
+    const end2 = reduceTurnSettlement(state, { kind: 'turn.settlement', op: 'turn-finished', turnId: 2, stopReason: 'background', backgroundKind: 'task' }, profile, 1_500);
+    state = end2.state;
+    expect(end2.frames.some((f) => f.kind === 'session.status' && f.status === 'idle')).toBe(true);
+    expect(state.activeTurn).toBeUndefined();
+    expect(state.spontaneousTurns).toBeUndefined();
+    expect(state.activeSpontaneousTurn).toBeUndefined();
+  });
 });

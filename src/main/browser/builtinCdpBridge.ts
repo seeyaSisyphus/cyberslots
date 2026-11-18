@@ -134,6 +134,20 @@ const ERR_TARGET_CLOSED = 'Target closed';
 const ERR_SESSION_DETACHED = 'Session detached';
 const ERR_DISPOSED = 'Bridge disposed';
 const ERR_COMMAND_FAILED = 'Command failed';
+const ERR_CONTEXT_DESTROYED = 'Execution context was destroyed.';
+const ERR_CANNOT_FIND_CONTEXT = 'Cannot find context with specified id';
+
+/** 导航期上下文销毁错误分级（只返回固定协议常量，绝不透传 err.message / URL / token）。 */
+function benignNavigationCdpError(err: unknown): string | undefined {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (/Cannot find context with specified id|Cannot find default execution context/i.test(msg)) {
+    return ERR_CANNOT_FIND_CONTEXT;
+  }
+  if (/Execution context was destroyed|Inspected target navigated or closed/i.test(msg)) {
+    return ERR_CONTEXT_DESTROYED;
+  }
+  return undefined;
+}
 
 /** 工具级预算（BrowserService 的 TOOL_TIMEOUT_MS = 30s）：单条 CDP 命令不得比工具本身活得久。 */
 const TOOL_BUDGET_MS = 30_000;
@@ -536,9 +550,8 @@ class BridgeConn {
           const result = await this.bridge.forward(target.webContentsId, 'Runtime.enable', params);
           this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
         }
-      } catch {
-        log.warn('browser.host', 'cdp command failed', { method: 'Runtime.enable' });
-        this.respond(id, undefined, { code: -32000, message: ERR_COMMAND_FAILED }, ses.id);
+      } catch (err) {
+        this.respondForwardError(id, ses.id, 'Runtime.enable', err);
       }
       return;
     }
@@ -571,11 +584,22 @@ class BridgeConn {
       const result = await this.bridge.forward(target.webContentsId, method, params);
       this.stateLedger.recordCommand(ses.id, method, params);
       this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
-    } catch {
-      // 细节（method）只进桥自身日志；回包一律白名单文案（不透传 err.message）。
-      log.warn('browser.host', 'cdp command failed', { method });
-      this.respond(id, undefined, { code: -32000, message: ERR_COMMAND_FAILED }, ses.id);
+    } catch (err) {
+      this.respondForwardError(id, ses.id, method, err);
     }
+  }
+
+  /** 转发失败分级回包：导航期上下文销毁只记 debug 并回固定协议常量，其余记 warn 并回通用白名单。 */
+  private respondForwardError(id: number, sessionId: string, method: string, err: unknown): void {
+    const benign = benignNavigationCdpError(err);
+    if (benign) {
+      log.debug('browser.host', 'cdp context gone during navigation', { method });
+      this.respond(id, undefined, { code: -32000, message: benign }, sessionId);
+      return;
+    }
+    // 细节（method）只进桥自身日志；回包一律白名单文案（不透传 err.message）。
+    log.warn('browser.host', 'cdp command failed', { method });
+    this.respond(id, undefined, { code: -32000, message: ERR_COMMAND_FAILED }, sessionId);
   }
 
   // ------------------------------------------------------------ 会话/目标管理

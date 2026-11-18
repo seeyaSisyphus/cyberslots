@@ -58,6 +58,7 @@ export class OmpSubagentBatch {
   readonly recentRuns = new Map<string, Array<{ startedAt: number; completedAt?: number }>>();
   readonly cardMemberSeq = new Map<string, number>();
   readonly subagentUsage = new OmpSubagentUsage();
+  private backgroundDurationMs = 0;
 
   constructor(private readonly host: OmpSubagentBatchHost) {}
 
@@ -437,7 +438,7 @@ export class OmpSubagentBatch {
     const sessionFile = str(payload.sessionFile);
     if (sessionFile !== undefined) {
       view.sessionFile = sessionFile;
-      this.subagentUsage.observe(sessionFile);
+      this.subagentUsage.observe(sessionFile, view.turnId);
     }
     if (typeof payload.detached === 'boolean') view.detached = payload.detached;
     return view;
@@ -544,16 +545,29 @@ export class OmpSubagentBatch {
   }
 
   harvestSubagentUsage(): void {
-    const { samples, durationMs } = this.subagentUsage.harvest();
-    for (const sample of samples) {
-      this.host.turnUsage.add(sample.breakdown, {
-        calls: sample.calls,
-        ...(sample.model ? { model: sample.model } : {}),
-      });
+    for (const entry of this.subagentUsage.harvestByTurn()) {
+      for (const sample of entry.samples) {
+        this.host.turnUsage.addSubagent(sample.breakdown, {
+          calls: sample.calls,
+          ...(sample.model ? { model: sample.model } : {}),
+          ...(entry.turnId !== undefined ? { turnId: entry.turnId } : {}),
+        });
+      }
+      if (entry.durationMs > 0) {
+        const ownerTurn = entry.turnId ?? this.host.getActiveTurnId();
+        if (ownerTurn !== undefined && (entry.turnId === undefined || this.host.turnUsage.hasOpenTurn(ownerTurn))) {
+          this.host.emitSubagentDuration(ownerTurn, entry.durationMs);
+        } else {
+          this.backgroundDurationMs += entry.durationMs;
+        }
+      }
     }
-    if (durationMs > 0) {
-      this.host.emitSubagentDuration(this.host.getActiveTurnId(), durationMs);
-    }
+  }
+
+  takeBackgroundDurationMs(): number {
+    const ms = this.backgroundDurationMs;
+    this.backgroundDurationMs = 0;
+    return ms;
   }
 
   onSessionSettled(): void {
@@ -573,5 +587,6 @@ export class OmpSubagentBatch {
     this.recentRuns.clear();
     this.cardMemberSeq.clear();
     this.subagentUsage.clear();
+    this.backgroundDurationMs = 0;
   }
 }

@@ -19,14 +19,20 @@
  * 日志只记 step/id 计数摘要（绝不落正文）。
  */
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
 
 import type { UsageInfo } from '@shared/types';
 
+import { isValidSwarmSessionId, resolveSwarmAppDataPath } from '../../swarm/swarmPath';
+
 import { acpCumulativeBreakdown } from '../acp/acpWire';
 import { ZERO_BREAKDOWN, addBreakdown, usageFromBreakdown, type UsageBreakdown } from '../turnUsage';
-import { acpSubagentConversationIds } from './antigravityAcp';
+import {
+  acpSubagentConversationIds,
+  acpSwarmAction,
+  acpSwarmWorkerName,
+  antigravityArg,
+} from './antigravityAcp';
 import type { AntigravitySubagentDispatchEvidence } from './antigravitySubagentLifecycle';
 import {
   antigravityBackgroundTaskId,
@@ -36,9 +42,12 @@ import {
 import {
   parseAntigravitySubagentMessage,
   type AntigravitySubagentMessage,
+  type SelfResumedTranscriptPeek,
+  type SelfResumedTranscriptPhase,
 } from './antigravityContinuation';
 import type { AntigravityFailureDetail } from './antigravityFailure';
 import { isRecord, num, str } from './antigravityProtocol';
+import { canonicalSwarmToolName, stripOuterQuotes } from './dialect';
 
 const INITIAL_TAIL_BYTES = 128 * 1024;
 const READ_CHUNK_BYTES = 256 * 1024;
@@ -60,8 +69,16 @@ export type AntigravityTranscriptStep =
       subagentMessage?: AntigravitySubagentMessage;
     }
   | {
+      kind: 'checkpoint';
+      stepIndex: number;
+      inputTokens?: number;
+      cacheReadTokens?: number;
+      outputTokens?: number;
+    }
+  | {
       kind: 'planner';
       stepIndex: number;
+      incomplete?: true;
       thinking?: string;
       content?: string;
       toolCalls: TranscriptToolCall[];
@@ -78,7 +95,7 @@ export type AntigravityTranscriptStep =
       backgroundTaskId?: string;
     };
 
-/** 原生工具结果步骤与 invoke_subagent 回执一一对应；只从该位置认领取决于后续结算的 conversationId。 */
+/** 原生工具结果步骤与 invoke_subagent / swarm(add) 回执一一对应；只从该位置认领取决于后续结算的 conversationId。 */
 export function antigravitySubagentDispatchEvidence(
   steps: readonly AntigravityTranscriptStep[],
 ): AntigravitySubagentDispatchEvidence[] {
@@ -89,7 +106,10 @@ export function antigravitySubagentDispatchEvidence(
   for (const step of steps) {
     if (step.kind !== 'planner') continue;
     for (const call of step.toolCalls) {
-      if (!/^(?:invoke|start)_subagent$/i.test(call.name)) continue;
+      const swarmTool = canonicalSwarmToolName(call.name);
+      const isSubagent = /^(?:invoke|start)_subagent$/i.test(call.name);
+      const isSwarmAdd = swarmTool === 'swarm' && acpSwarmAction(call.args) === 'add';
+      if (!isSubagent && !isSwarmAdd) continue;
       const content = generic.get(call.resultStepIndex);
       if (!content) continue;
       const childIds = acpSubagentConversationIds({
@@ -98,7 +118,7 @@ export function antigravitySubagentDispatchEvidence(
       if (childIds.length === 0) continue;
       out.push({
         resultStepIndex: call.resultStepIndex,
-        rawInput: { name: call.name, ...call.args },
+        rawInput: isSwarmAdd ? { toolName: swarmTool, ...call.args } : { name: call.name, ...call.args },
         childIds,
       });
     }
@@ -106,39 +126,16 @@ export function antigravitySubagentDispatchEvidence(
   return out;
 }
 
-function readFlagValue(args: readonly string[], names: readonly string[]): string | undefined {
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (!arg) continue;
-    for (const name of names) {
-      if (arg === name) {
-        const next = args[i + 1];
-        if (next && !next.startsWith('-')) return next;
-      } else if (arg.startsWith(`${name}=`)) {
-        const val = arg.slice(name.length + 1);
-        if (val) return val;
-      }
-    }
-  }
-  return undefined;
-}
-
 /** 解析当前会话对应的 `transcript_full.jsonl` 与兜底 `transcript.jsonl` 候选路径。 */
 export function isValidAntigravitySessionId(sessionId: string): boolean {
-  return Boolean(sessionId && sessionId !== '.' && sessionId !== '..' && !/[/\\]/.test(sessionId));
+  return isValidSwarmSessionId(sessionId);
 }
 
 export function antigravityAppDataPath(
   acpArgs: readonly string[] = [],
   env?: NodeJS.ProcessEnv,
 ): string {
-  const home = env?.HOME?.trim() || env?.USERPROFILE?.trim() || homedir();
-  const geminiDir =
-    readFlagValue(acpArgs, ['--gemini-dir', '--gemini_dir']) ??
-    (env?.GEMINI_HOME?.trim() || join(home, '.gemini'));
-  const appDataDir =
-    readFlagValue(acpArgs, ['--app-data-dir', '--app_data_dir']) ?? 'antigravity-cli';
-  return isAbsolute(appDataDir) ? appDataDir : join(geminiDir, appDataDir);
+  return resolveSwarmAppDataPath(acpArgs, env);
 }
 
 export function antigravityTranscriptCandidates(
@@ -162,7 +159,56 @@ export function resolveAntigravityTranscriptFile(
   return undefined;
 }
 
-/** 单行 JSONL → 归一化步骤；无关行（USER_INPUT / CHECKPOINT 等）返回 undefined。 */
+function readStepTokenFields(parsed: Record<string, unknown>): {
+  inputTokens?: number;
+  cacheReadTokens?: number;
+  outputTokens?: number;
+} {
+  const inputTokens = num(parsed.input_tokens);
+  const cacheReadTokens = num(parsed.cache_read_tokens);
+  const outputTokens = num(parsed.output_tokens);
+  return {
+    ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
+    ...(outputTokens === undefined ? {} : { outputTokens }),
+  };
+}
+
+interface UsageAccumulator {
+  usageTotal: UsageBreakdown;
+  plannerCalls: number;
+  contextUsed: number | undefined;
+}
+
+function accumulateStepUsage(
+  acc: UsageAccumulator,
+  step: { inputTokens?: number; cacheReadTokens?: number; outputTokens?: number },
+  updateContextUsed: boolean,
+): void {
+  if (
+    step.inputTokens === undefined &&
+    step.cacheReadTokens === undefined &&
+    step.outputTokens === undefined
+  ) {
+    return;
+  }
+  const breakdown = acpCumulativeBreakdown({
+    usage: {
+      inputTokens: step.inputTokens ?? 0,
+      cachedReadTokens: step.cacheReadTokens ?? 0,
+      outputTokens: step.outputTokens ?? 0,
+    },
+  });
+  if (!breakdown) return;
+  acc.usageTotal = addBreakdown(acc.usageTotal, breakdown);
+  acc.plannerCalls += 1;
+  if (updateContextUsed) {
+    const ctx = (step.inputTokens ?? 0) + (step.cacheReadTokens ?? 0);
+    if (ctx > 0) acc.contextUsed = Math.round(ctx);
+  }
+}
+
+/** 单行 JSONL → 归一化步骤；无关行（USER_INPUT 等）返回 undefined。 */
 export function parseAntigravityTranscriptStep(line: string): AntigravityTranscriptStep | undefined {
   const trimmed = line.trim();
   if (!trimmed.startsWith('{')) return undefined;
@@ -190,6 +236,14 @@ export function parseAntigravityTranscriptStep(line: string): AntigravityTranscr
     };
   }
 
+  if (source === 'SYSTEM' && type === 'CHECKPOINT') {
+    return {
+      kind: 'checkpoint',
+      stepIndex,
+      ...readStepTokenFields(parsed),
+    };
+  }
+
   if (source === 'MODEL' && type === 'PLANNER_RESPONSE') {
     const rawCalls = Array.isArray(parsed.tool_calls) ? parsed.tool_calls : [];
     const toolCalls: TranscriptToolCall[] = [];
@@ -209,20 +263,17 @@ export function parseAntigravityTranscriptStep(line: string): AntigravityTranscr
         args: rawArgs,
       });
     });
+    const plannerStatus = str(parsed.status);
     const thinking = str(parsed.thinking);
     const content = str(parsed.content);
-    const inputTokens = num(parsed.input_tokens);
-    const cacheReadTokens = num(parsed.cache_read_tokens);
-    const outputTokens = num(parsed.output_tokens);
     return {
       kind: 'planner',
       stepIndex,
+      ...(plannerStatus && plannerStatus !== 'DONE' ? { incomplete: true as const } : {}),
       ...(thinking ? { thinking } : {}),
       ...(content ? { content } : {}),
       toolCalls,
-      ...(inputTokens === undefined ? {} : { inputTokens }),
-      ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
-      ...(outputTokens === undefined ? {} : { outputTokens }),
+      ...readStepTokenFields(parsed),
     };
   }
 
@@ -251,6 +302,7 @@ export function buildTranscriptToolCallUpdate(
 ): Record<string, unknown> {
   const toolCallId = `tx_step_${call.resultStepIndex}`;
   const lower = call.name.toLowerCase();
+  const swarmTool = canonicalSwarmToolName(call.name);
   const rawPath =
     str(call.args.Path) ??
     str(call.args.path) ??
@@ -261,7 +313,64 @@ export function buildTranscriptToolCallUpdate(
     rawPath && cwd && isAbsolute(rawPath)
       ? relative(cwd, rawPath) || rawPath
       : rawPath;
-  const rawInput: Record<string, unknown> = { name: call.name, ...call.args };
+  const rawInput: Record<string, unknown> =
+    swarmTool === 'swarm' ? { toolName: swarmTool, ...call.args } : { name: call.name, ...call.args };
+
+  if (swarmTool === 'swarm') {
+    const action = acpSwarmAction(call.args);
+    const worker = acpSwarmWorkerName(call.args);
+    const swarmTitle = stripOuterQuotes(antigravityArg(call.args, 'title'));
+    const title =
+      action === 'add' && worker
+        ? worker
+        : action === 'title' && swarmTitle
+          ? `Swarm: ${swarmTitle}`
+          : action === 'kill' && worker
+            ? `Stop swarm worker ${worker}`
+            : action
+              ? `Swarm ${action}`
+              : 'Swarm';
+    return {
+      toolCallId,
+      name: 'swarm',
+      kind: action === 'status' || action === 'models' ? 'read' : 'other',
+      status: 'in_progress',
+      title,
+      rawInput,
+    };
+  }
+  if (swarmTool === 'read_board') {
+    const since = antigravityArg(call.args, 'since');
+    return {
+      toolCallId,
+      name: 'read_board',
+      kind: 'read',
+      status: 'in_progress',
+      title: since !== undefined ? `Read swarm board #${since}+` : 'Read swarm board',
+      rawInput,
+    };
+  }
+  if (swarmTool === 'post_message') {
+    return {
+      toolCallId,
+      name: 'post_message',
+      kind: 'other',
+      status: 'in_progress',
+      title: 'Post to swarm board',
+      rawInput,
+    };
+  }
+  if (swarmTool === 'swarm_wait') {
+    const since = antigravityArg(call.args, 'since');
+    return {
+      toolCallId,
+      name: 'swarm_wait',
+      kind: 'other',
+      status: 'in_progress',
+      title: since !== undefined ? `Wait on swarm board #${since}+` : 'Wait on swarm board',
+      rawInput,
+    };
+  }
 
   if (lower === 'run_command') {
     const cmd = str(call.args.CommandLine) ?? str(call.args.command) ?? call.name;
@@ -450,11 +559,12 @@ export interface TranscriptWatcherCallbacks {
   isBusyOnAcp: () => boolean;
   /** 是否仍有未结清后台工作（alive 或 pending）。 */
   hasBackgroundPending: () => boolean;
-  /** ACP 已消费或已缓冲的子代理通知；只有这些 id 才允许越过游标，不能重复投影父回复。 */
-  isSubagentMessageConsumed?: (childId: string) => boolean;
+  /** ACP 已消费或已缓冲的子代理通知；只有这些通知才允许越过游标，不能重复投影父回复。 */
+  isSubagentMessageConsumed?: (childId: string, msg?: AntigravitySubagentMessage) => boolean;
   onTaskCompletion: (task: AntigravityTaskCompletion) => void;
   onSubagentMessage: (msg: AntigravitySubagentMessage) => void;
-  onOpenTurn: () => void;
+  /** 开起转录投影回合；若被适配器抑制闸门拒绝必须返回 false，避免在已退役 turnId 上空放帧。 */
+  onOpenTurn: () => boolean | number | void;
   onThinking: (text: string) => void;
   onText: (text: string) => void;
   onToolCall: (update: Record<string, unknown>, isUpdate: boolean) => void;
@@ -467,6 +577,118 @@ export interface TranscriptWatcherCallbacks {
   pollExecutorFailure?: () => AntigravityFailureDetail | undefined;
   /** 进程执行器日志出现终态错误且尚未通过转录步骤收尾时的兜底结清回调。 */
   onExecutorFailure?: (detail: AntigravityFailureDetail) => void;
+  /** 压缩 CHECKPOINT 落盘的活性信号，用于重置超时看门狗而不泄露恢复文案。 */
+  onCheckpoint?: () => void;
+}
+
+export interface SpontaneousTurnTranscriptSync {
+  readonly runningTaskIds: string[];
+  readonly taskState: TurnEndTaskState;
+  readonly dispatches: readonly AntigravitySubagentDispatchEvidence[];
+  readonly contextUsed?: number;
+  readonly usage?: UsageInfo;
+}
+
+export type { SelfResumedTranscriptPeek, SelfResumedTranscriptPhase };
+
+interface TurnWindowEvent {
+  endOffset: number;
+  step: AntigravityTranscriptStep | undefined;
+  stepIndex: number;
+  runningTaskId: string | undefined;
+  completionTaskId: string | undefined;
+  taskCompletion: AntigravityTaskCompletion | undefined;
+  isSystemNotify: boolean;
+  isSubagentNotify: boolean;
+}
+
+interface CollectedTurnWindow {
+  startOffset: number;
+  consumedOffset: number;
+  fileSize: number;
+  events: TurnWindowEvent[];
+  lastPlannerIdx: number;
+  lastRunningIdx: number;
+}
+
+function collectTurnWindowEvents(
+  file: string,
+  scanStartOffset: number,
+  isSubagentMessageConsumed?: (childId: string) => boolean,
+  isTaskActive?: (taskId: string) => boolean,
+): CollectedTurnWindow {
+  const events: TurnWindowEvent[] = [];
+  let lastPlannerIdx = -1;
+  let lastRunningIdx = -1;
+
+  const { startOffset, consumedOffset, fileSize } = streamCompleteLines(
+    file,
+    scanStartOffset,
+    (line, _lineStart, lineEnd) => {
+      if (!line) return;
+      const step = parseAntigravityTranscriptStep(line);
+      const idx = events.length;
+      const runningTaskId =
+        step?.kind === 'generic' && step.status === 'RUNNING' ? step.backgroundTaskId : undefined;
+      const taskCompletion = step?.kind === 'system' ? step.taskCompletion : undefined;
+      const completionTaskId = taskCompletion?.taskId;
+      const subagentPending =
+        step?.kind === 'system' &&
+        step.subagentMessage !== undefined &&
+        !(isSubagentMessageConsumed?.(step.subagentMessage.childId) ?? false);
+      const taskNotifyPending =
+        taskCompletion !== undefined &&
+        (isTaskActive === undefined || (completionTaskId !== undefined && isTaskActive(completionTaskId)));
+      const isSystemNotify = step?.kind === 'system' && Boolean(taskNotifyPending || subagentPending);
+      if (step?.kind === 'planner') lastPlannerIdx = idx;
+      if (runningTaskId) lastRunningIdx = idx;
+      events.push({
+        endOffset: lineEnd,
+        step,
+        stepIndex: step?.stepIndex ?? -1,
+        runningTaskId,
+        completionTaskId,
+        taskCompletion,
+        isSystemNotify,
+        isSubagentNotify: subagentPending,
+      });
+    },
+  );
+  return { startOffset, consumedOffset, fileSize, events, lastPlannerIdx, lastRunningIdx };
+}
+
+/** 判定自起回合转录窗口内 agy 是否仍在执行或思考，还是已落盘末步 `PLANNER_RESPONSE(toolCalls: [])`。 */
+export function classifySelfResumedTranscriptWindow(
+  window: Pick<CollectedTurnWindow, 'events' | 'lastPlannerIdx' | 'lastRunningIdx'> & { hasPartialTail: boolean },
+): SelfResumedTranscriptPhase {
+  if (window.hasPartialTail || window.lastPlannerIdx < 0) return 'active';
+  const tailBoundary = Math.max(window.lastPlannerIdx, window.lastRunningIdx);
+  let turnEndCount = window.events.length;
+  while (turnEndCount > tailBoundary + 1) {
+    const ev = window.events[turnEndCount - 1]!;
+    if (!ev.isSubagentNotify && !ev.isSystemNotify) break;
+    turnEndCount -= 1;
+  }
+  if (window.lastPlannerIdx !== turnEndCount - 1) return 'active';
+
+  const genericByStep = new Map<number, Extract<AntigravityTranscriptStep, { kind: 'generic' }>>();
+  for (let i = 0; i < turnEndCount; i += 1) {
+    const step = window.events[i]!.step;
+    if (step?.kind === 'generic') genericByStep.set(step.stepIndex, step);
+  }
+  for (let i = 0; i < turnEndCount; i += 1) {
+    const step = window.events[i]!.step;
+    if (step?.kind !== 'planner') continue;
+    if (step.incomplete) return 'active';
+    for (const call of step.toolCalls) {
+      const result = genericByStep.get(call.resultStepIndex);
+      if (!result) return 'active';
+      if (result.status === 'RUNNING' && !result.backgroundTaskId) return 'active';
+    }
+  }
+  const lastPlanner = window.events[window.lastPlannerIdx]!.step;
+  if (lastPlanner?.kind !== 'planner' || lastPlanner.toolCalls.length > 0) return 'active';
+  return 'completed';
 }
 
 export interface TranscriptWatcherOptions {
@@ -500,9 +722,11 @@ export class AntigravityTranscriptWatcher {
   private projectingTurn = false;
   private consumedUnseenSteps = false;
   private openedTools = new Map<number, string>();
-  private usageTotal: UsageBreakdown = { ...ZERO_BREAKDOWN };
-  private plannerCalls = 0;
-  private contextUsed: number | undefined;
+  private readonly usageAcc: UsageAccumulator = {
+    usageTotal: { ...ZERO_BREAKDOWN },
+    plannerCalls: 0,
+    contextUsed: undefined,
+  };
   private tailText = '';
   private stalledPlanner:
     | { step: Extract<AntigravityTranscriptStep, { kind: 'planner' }>; since: number }
@@ -559,6 +783,21 @@ export class AntigravityTranscriptWatcher {
    *   2. 把尾随游标停在最后一个非终局系统通知之前（若完成通知在极窄竞态窗内已落盘，
    *      留给随后的 `startWatching()` 第一拍消费，绝不吞掉）。
    */
+  /** 自起接续回合起跑时：只停止空闲轮询并按需首次锚定游标，不回卷或跳过先期步骤。 */
+  markSpontaneousTurnStart(): void {
+    this.stopTimer();
+    this.resetTurnState();
+    const resolved = this.resolveFile();
+    if (!resolved) return;
+    this.file = resolved;
+    if (this.watchOffset === 0 && this.maxSeenStepIndex < 0) {
+      const { size, maxStepIndex } = tailMaxStepIndex(resolved);
+      this.turnStartOffset = size;
+      this.watchOffset = size;
+      this.maxSeenStepIndex = maxStepIndex;
+    }
+  }
+
   turnEndSubagentDispatches(): readonly AntigravitySubagentDispatchEvidence[] {
     return this.lastSubagentDispatches;
   }
@@ -568,55 +807,69 @@ export class AntigravityTranscriptWatcher {
   }
 
   collectTurnEndRunningTaskIds(): string[] {
+    return this.scanTurnWindow(this.turnStartOffset).runningTaskIds;
+  }
+
+  /** ACP 侧静默收口的自起接续回合结束后：推进游标与步号、抽取遗漏的用量/上下文并保留尾随未消费通知。 */
+  syncAfterAcpSpontaneousTurn(isTaskActive?: (taskId: string) => boolean): SpontaneousTurnTranscriptSync {
+    return this.scanTurnWindow(this.watchOffset, { isTaskActive, collectUsage: true });
+  }
+
+  /** 收口未由 `toolCalls=[]` 终结的转录投影回合（ACP 静默/报错/被抢占结束时调用），结清累计用量并复位 `projectingTurn`。 */
+  finishProjectedTurn(): { contextUsed?: number; usage?: UsageInfo } | undefined {
+    const hasPendingUsage =
+      this.usageAcc.contextUsed !== undefined || this.usageAcc.plannerCalls > 0;
+    if (!this.projectingTurn && !this.stalledPlanner && !hasPendingUsage) {
+      return undefined;
+    }
+    const summary = this.readAccumulatedUsageSummary();
+    this.resetTurnState();
+    return summary.contextUsed === undefined && summary.usage === undefined ? undefined : summary;
+  }
+
+  /** 只读探针：供 ACP 自起回合在静默期到点时检测转录是否仍在运行/思考，绝不推进游标或改写内部账本。 */
+  peekSpontaneousTurnTranscriptState(isTaskActive?: (taskId: string) => boolean): SelfResumedTranscriptPeek {
+    const resolved = this.resolveFile();
+    if (!resolved) return { phase: 'no-transcript', watermark: 'none' };
+    const collected = collectTurnWindowEvents(
+      resolved,
+      this.watchOffset,
+      this.cb.isSubagentMessageConsumed,
+      isTaskActive,
+    );
+    const hasPartialTail = collected.fileSize > Math.max(collected.startOffset, collected.consumedOffset);
+    const lastStepIndex = collected.events.at(-1)?.stepIndex ?? -1;
+    const watermark = `${collected.fileSize}:${collected.events.length}:${lastStepIndex}:${hasPartialTail ? 1 : 0}`;
+    const phase = classifySelfResumedTranscriptWindow({
+      events: collected.events,
+      lastPlannerIdx: collected.lastPlannerIdx,
+      lastRunningIdx: collected.lastRunningIdx,
+      hasPartialTail,
+    });
+    return { phase, watermark };
+  }
+
+  private scanTurnWindow(
+    scanStartOffset: number,
+    opts?: { isTaskActive?: (taskId: string) => boolean; collectUsage?: boolean },
+  ): SpontaneousTurnTranscriptSync {
     this.lastSubagentDispatches = [];
     this.lastTurnEndTaskState = { startedTaskIds: [], completions: [] };
     const resolved = this.resolveFile();
-    if (!resolved) return [];
+    if (!resolved) {
+      return { runningTaskIds: [], taskState: this.lastTurnEndTaskState, dispatches: [] };
+    }
+    if (this.file && this.file !== resolved) {
+      this.turnStartOffset = 0;
+    }
     this.file = resolved;
 
-    const events: Array<{
-      endOffset: number;
-      stepIndex: number;
-      runningTaskId: string | undefined;
-      completionTaskId: string | undefined;
-      taskCompletion: AntigravityTaskCompletion | undefined;
-      isSystemNotify: boolean;
-      isSubagentNotify: boolean;
-    }> = [];
-    const steps: AntigravityTranscriptStep[] = [];
-    let lastPlannerIdx = -1;
-    let lastRunningIdx = -1;
-
-    const { startOffset, fileSize } = streamCompleteLines(
+    const { startOffset, fileSize, events, lastPlannerIdx, lastRunningIdx } = collectTurnWindowEvents(
       resolved,
-      this.turnStartOffset,
-      (line, _lineStart, lineEnd) => {
-        if (!line) return;
-        const step = parseAntigravityTranscriptStep(line);
-        if (step) steps.push(step);
-        const idx = events.length;
-        const runningTaskId =
-          step?.kind === 'generic' && step.status === 'RUNNING' ? step.backgroundTaskId : undefined;
-        const taskCompletion = step?.kind === 'system' ? step.taskCompletion : undefined;
-        const completionTaskId = taskCompletion?.taskId;
-        const subagentPending = step?.kind === 'system' && step.subagentMessage !== undefined &&
-          !(this.cb.isSubagentMessageConsumed?.(step.subagentMessage.childId) ?? false);
-        const isSystemNotify =
-          step?.kind === 'system' && Boolean(taskCompletion || subagentPending);
-        if (step?.kind === 'planner') lastPlannerIdx = idx;
-        if (runningTaskId) lastRunningIdx = idx;
-        events.push({
-          endOffset: lineEnd,
-          stepIndex: step?.stepIndex ?? -1,
-          runningTaskId,
-          completionTaskId,
-          taskCompletion,
-          isSystemNotify,
-          isSubagentNotify: subagentPending,
-        });
-      },
+      scanStartOffset,
+      this.cb.isSubagentMessageConsumed,
+      opts?.isTaskActive,
     );
-    this.lastSubagentDispatches = antigravitySubagentDispatchEvidence(steps);
 
     if (events.length === 0) {
       if (fileSize <= startOffset) {
@@ -627,39 +880,59 @@ export class AntigravityTranscriptWatcher {
         // 文件末尾仅存在尚未闭合换行的半行：游标停在起点等待完整行，避免吞掉首行。
         this.watchOffset = startOffset;
       }
-      return [];
-    }
-
-    const running = new Set<string>();
-    for (let i = 0; i < events.length; i += 1) {
-      const ev = events[i]!;
-      if (ev.runningTaskId) {
-        running.add(ev.runningTaskId);
-      } else if (ev.completionTaskId && i < lastPlannerIdx) {
-        // 只在本回合后续还有模型动作（该完成已在回合内消费）时从集合移除；
-        // 若它排在最后一个 RUNNING 之后且其后尚无已消费回合，则留给尾随器结算。
-        running.delete(ev.completionTaskId);
-      }
+      return { runningTaskIds: [], taskState: this.lastTurnEndTaskState, dispatches: [] };
     }
 
     // 游标只推进到「尚未被 ACP 消费的 SYSTEM_MESSAGE」之前；其余步骤按完整行真实字节结尾推进并同步最大步号。
     let safeOffset = startOffset;
+    let safeCount = 0;
     const startedTaskIds: string[] = [];
     const completions: AntigravityTaskCompletion[] = [];
+    const safeSteps: AntigravityTranscriptStep[] = [];
+    const usageAcc: UsageAccumulator = { usageTotal: { ...ZERO_BREAKDOWN }, plannerCalls: 0, contextUsed: undefined };
+
     for (let i = 0; i < events.length; i += 1) {
       const ev = events[i]!;
       // 子代理通知必须留给尾随器结算；即使父回复已落盘，迟到绑定也不能把通知跳过去。
       const isTrailingCompletion = ev.isSubagentNotify ||
         (i > lastRunningIdx && ev.isSystemNotify && i > lastPlannerIdx);
       if (isTrailingCompletion) break;
+      safeCount = i + 1;
       safeOffset = ev.endOffset;
+      if (ev.step) safeSteps.push(ev.step);
       if (ev.stepIndex > this.maxSeenStepIndex) this.maxSeenStepIndex = ev.stepIndex;
       if (ev.runningTaskId) startedTaskIds.push(ev.runningTaskId);
       if (ev.taskCompletion) completions.push(ev.taskCompletion);
+      if (opts?.collectUsage && (ev.step?.kind === 'planner' || ev.step?.kind === 'checkpoint')) {
+        accumulateStepUsage(usageAcc, ev.step, ev.step.kind === 'planner');
+      }
     }
+
+    const running = new Set<string>();
+    for (let i = 0; i < safeCount; i += 1) {
+      const ev = events[i]!;
+      if (ev.runningTaskId) {
+        running.add(ev.runningTaskId);
+      } else if (ev.completionTaskId && i < lastPlannerIdx) {
+        running.delete(ev.completionTaskId);
+      }
+    }
+
+    const dispatches = antigravitySubagentDispatchEvidence(safeSteps);
+    this.lastSubagentDispatches = dispatches;
     this.lastTurnEndTaskState = { startedTaskIds, completions };
     this.watchOffset = safeOffset;
-    return [...running];
+    const usage =
+      opts?.collectUsage && usageAcc.plannerCalls > 0
+        ? usageFromBreakdown(usageAcc.usageTotal, { apiCalls: usageAcc.plannerCalls })
+        : undefined;
+    return {
+      runningTaskIds: [...running],
+      taskState: this.lastTurnEndTaskState,
+      dispatches,
+      ...(usageAcc.contextUsed === undefined ? {} : { contextUsed: usageAcc.contextUsed }),
+      ...(usage === undefined ? {} : { usage }),
+    };
   }
 
   /** 存在未结清后台工作时启动尾随轮询（幂等）。 */
@@ -698,7 +971,7 @@ export class AntigravityTranscriptWatcher {
       const { startOffset, consumedOffset } = streamCompleteLines(
         resolved,
         prevOffset,
-        (line, _lineStart, lineEnd) => {
+        (line, lineStart, lineEnd) => {
           this.watchOffset = lineEnd;
           if (!line) return true;
           const step = parseAntigravityTranscriptStep(line);
@@ -708,8 +981,13 @@ export class AntigravityTranscriptWatcher {
           const isPendingToolResult =
             step.kind === 'generic' && this.openedTools.has(step.stepIndex);
           if (!isPendingToolResult && step.stepIndex <= this.maxSeenStepIndex) return true;
+          const prevMaxStep = this.maxSeenStepIndex;
           if (step.stepIndex > this.maxSeenStepIndex) this.maxSeenStepIndex = step.stepIndex;
-          this.consumeStep(step, now);
+          if (!this.consumeStep(step, now)) {
+            this.watchOffset = lineStart;
+            this.maxSeenStepIndex = prevMaxStep;
+            return false;
+          }
           if (this.cb.isBusyOnAcp()) return false;
           return true;
         },
@@ -739,65 +1017,74 @@ export class AntigravityTranscriptWatcher {
     }
   }
 
-  private consumeStep(step: AntigravityTranscriptStep, now: number): void {
-    this.consumedUnseenSteps = true;
+  private consumeStep(step: AntigravityTranscriptStep, now: number): boolean {
     if (step.kind === 'system') {
+      this.consumedUnseenSteps = true;
       if (step.taskCompletion) this.cb.onTaskCompletion(step.taskCompletion);
       else if (step.subagentMessage) this.cb.onSubagentMessage(step.subagentMessage);
-      return;
+      return true;
+    }
+
+    if (step.kind === 'checkpoint') {
+      if (!this.ensureTurnOpen()) return false;
+      this.consumedUnseenSteps = true;
+      accumulateStepUsage(this.usageAcc, step, false);
+      this.cb.onCheckpoint?.();
+      return true;
     }
 
     if (step.kind === 'planner') {
       if (this.stalledPlanner) {
-        this.emitPlannerStep(this.stalledPlanner.step);
+        if (!this.emitPlannerStep(this.stalledPlanner.step)) return false;
         this.stalledPlanner = undefined;
       }
+      const hasSwarmWait = step.toolCalls.some((tool) => canonicalSwarmToolName(tool.name) === 'swarm_wait');
       const mayAwaitInteraction =
         step.toolCalls.length > 0 &&
-        (!this.cb.skipPermissions() || step.toolCalls.some((tool) => isInteractiveQuestionTool(tool.name)));
+        step.toolCalls.some((tool) => {
+          const swarmTool = canonicalSwarmToolName(tool.name);
+          if (swarmTool === 'swarm_wait') return false;
+          if (hasSwarmWait && (swarmTool === 'read_board' || swarmTool === 'post_message')) return false;
+          return isInteractiveQuestionTool(tool.name) || !this.cb.skipPermissions();
+        });
       if (mayAwaitInteraction) {
+        this.consumedUnseenSteps = true;
         this.stalledPlanner = { step, since: now };
-        return;
+        return true;
       }
-      this.emitPlannerStep(step);
-      return;
+      return this.emitPlannerStep(step);
     }
 
     // GENERIC 到来证明上一条挂起观测的 PLANNER_RESPONSE 已获准执行。
     if (this.stalledPlanner) {
-      this.emitPlannerStep(this.stalledPlanner.step);
+      if (!this.emitPlannerStep(this.stalledPlanner.step)) return false;
       this.stalledPlanner = undefined;
     }
-    this.emitGenericStep(step);
+    return this.emitGenericStep(step);
   }
 
-  private ensureTurnOpen(): void {
-    if (this.projectingTurn) return;
+  private ensureTurnOpen(): boolean {
+    if (this.projectingTurn) return true;
+    if (this.cb.onOpenTurn() === false) return false;
     this.projectingTurn = true;
-    this.cb.onOpenTurn();
+    return true;
   }
 
-  private emitPlannerStep(step: Extract<AntigravityTranscriptStep, { kind: 'planner' }>): void {
-    this.ensureTurnOpen();
-    if (
-      step.inputTokens !== undefined ||
-      step.cacheReadTokens !== undefined ||
-      step.outputTokens !== undefined
-    ) {
-      const breakdown = acpCumulativeBreakdown({
-        usage: {
-          inputTokens: step.inputTokens ?? 0,
-          cachedReadTokens: step.cacheReadTokens ?? 0,
-          outputTokens: step.outputTokens ?? 0,
-        },
-      });
-      if (breakdown) {
-        this.usageTotal = addBreakdown(this.usageTotal, breakdown);
-        this.plannerCalls += 1;
-        const ctx = (step.inputTokens ?? 0) + (step.cacheReadTokens ?? 0);
-        if (ctx > 0) this.contextUsed = Math.round(ctx);
-      }
-    }
+  private readAccumulatedUsageSummary(): { contextUsed?: number; usage?: UsageInfo } {
+    const usage =
+      this.usageAcc.plannerCalls > 0
+        ? usageFromBreakdown(this.usageAcc.usageTotal, { apiCalls: this.usageAcc.plannerCalls })
+        : undefined;
+    return {
+      ...(this.usageAcc.contextUsed === undefined ? {} : { contextUsed: this.usageAcc.contextUsed }),
+      ...(usage === undefined ? {} : { usage }),
+    };
+  }
+
+  private emitPlannerStep(step: Extract<AntigravityTranscriptStep, { kind: 'planner' }>): boolean {
+    if (!this.ensureTurnOpen()) return false;
+    this.consumedUnseenSteps = true;
+    accumulateStepUsage(this.usageAcc, step, true);
     if (step.thinking) this.cb.onThinking(step.thinking);
     for (const call of step.toolCalls) {
       const update = buildTranscriptToolCallUpdate(call, this.cb.cwd);
@@ -810,29 +1097,27 @@ export class AntigravityTranscriptWatcher {
       this.cb.onText(step.content);
     }
     if (step.toolCalls.length === 0) {
-      const usage =
-        this.plannerCalls > 0
-          ? usageFromBreakdown(this.usageTotal, { apiCalls: this.plannerCalls })
-          : undefined;
       const summary = {
-        ...(this.contextUsed === undefined ? {} : { contextUsed: this.contextUsed }),
-        ...(usage === undefined ? {} : { usage }),
+        ...this.readAccumulatedUsageSummary(),
         tailText: this.tailText,
       };
       this.resetTurnState();
       this.cb.onTurnComplete(summary);
     }
+    return true;
   }
 
-  private emitGenericStep(step: Extract<AntigravityTranscriptStep, { kind: 'generic' }>): void {
+  private emitGenericStep(step: Extract<AntigravityTranscriptStep, { kind: 'generic' }>): boolean {
     const toolCallId = this.openedTools.get(step.stepIndex);
     if (!toolCallId) {
+      this.consumedUnseenSteps = true;
       if (step.status === 'RUNNING' && step.backgroundTaskId) {
         this.cb.onBackgroundTaskStarted?.(step.backgroundTaskId);
       }
-      return;
+      return true;
     }
-    this.ensureTurnOpen();
+    if (!this.ensureTurnOpen()) return false;
+    this.consumedUnseenSteps = true;
     if (step.status === 'RUNNING') {
       const text = step.content;
       this.cb.onToolCall(
@@ -845,7 +1130,7 @@ export class AntigravityTranscriptWatcher {
         },
         true,
       );
-      return;
+      return true;
     }
     this.openedTools.delete(step.stepIndex);
     const failed = step.status === 'ERROR' || step.status === 'INVALID';
@@ -860,6 +1145,7 @@ export class AntigravityTranscriptWatcher {
       },
       true,
     );
+    return true;
   }
 
   private resolveFile(): string | undefined {
@@ -892,9 +1178,9 @@ export class AntigravityTranscriptWatcher {
     this.projectingTurn = false;
     this.lastSubagentDispatches = [];
     this.openedTools.clear();
-    this.usageTotal = { ...ZERO_BREAKDOWN };
-    this.plannerCalls = 0;
-    this.contextUsed = undefined;
+    this.usageAcc.usageTotal = { ...ZERO_BREAKDOWN };
+    this.usageAcc.plannerCalls = 0;
+    this.usageAcc.contextUsed = undefined;
     this.tailText = '';
     this.stalledPlanner = undefined;
   }
