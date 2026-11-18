@@ -139,6 +139,10 @@ export async function loadEngineConfigsSnap(
   return enginesCache.snap;
 }
 
+export function refreshOmpCatalog(): ReturnType<typeof fetchOmpCatalogCached> {
+  return fetchOmpCatalogCached(true);
+}
+
 /** 引擎可用性列表（顺序跟随 settings.engineOrder）。 */
 export async function listAvailableEngines(
   force: boolean,

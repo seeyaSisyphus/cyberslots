@@ -29,6 +29,7 @@ import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from '../sessionCwdB
 import { emitRehomeOutcome, type CwdRehomeHost } from '../sessionRehome';
 import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import type { SeedStats } from '../historySeed';
+import { resetTurnTransientState } from './sessionLifecycleReset';
 import type { TurnErrorEntry } from './sessionTypes';
 import type { TurnClock } from './turnClock';
 import type { SteerEchoTracker } from './steerEchoTracker';
@@ -769,14 +770,7 @@ export class SessionRuntimeLifecycle {
       });
       return;
     }
-    this.host.turnInvariants.reset(s.meta.id);
-    this.host.inFlightTurn.delete(s.meta.id);
-    this.host.turnOpen.delete(s.meta.id);
-    this.host.turnFresh.delete(s.meta.id);
-    this.host.liveSnippets.delete(s.meta.id);
-    this.host.turnClock.forgetSession(s.meta.id);
-    this.host.turnError.delete(s.meta.id);
-    this.host.userStopPending.delete(s.meta.id);
+    resetTurnTransientState(this.host, s.meta.id);
     this.bumpAdapterEpoch(s);
     await this.host.startRuntime(s);
   }
