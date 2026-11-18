@@ -126,11 +126,14 @@ export class ComputerHost {
     child.stdout!.setEncoding('utf8');
     child.stdout!.on('data', (d: string) => this.onStdout(d));
     child.once('exit', (code) => {
-      log.warn(SCOPE, 'sidecar exited', { code, pid: child.pid });
-      if (this.child === child) {
-        this.child = undefined;
-        this.crashed = true;
+      const owned = this.child === child;
+      if (!owned) {
+        log.debug(SCOPE, 'sidecar stopped', { code, pid: child.pid });
+        return;
       }
+      this.child = undefined;
+      this.crashed = true;
+      log.warn(SCOPE, 'sidecar exited', { code, pid: child.pid });
       this.rejectAll(new Error(`桌面侧车已退出（code=${code ?? '?'}）${stderrTail ? `：${stderrTail.slice(-300)}` : ''}`));
       this.exitHook?.();
     });
