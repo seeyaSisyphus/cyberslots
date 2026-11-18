@@ -36,6 +36,20 @@ export const ANTIGRAVITY_WARMUP_CHANNELS: readonly AntigravityQuotaChannel[] = A
 const FULL_WEEKLY_FRACTION = 0.999;
 const DORMANT_WARM_COOLDOWN_MS = 12 * 3_600_000;
 const JUST_WARMED_GUARD_MS = 5 * 60_000;
+const WEEKLY_CYCLE_MATCH_WINDOW_MS = 7 * 86_400_000 + 3_600_000;
+const RESET_TIMESTAMP_JITTER_TOLERANCE_MS = 5 * 60_000;
+const DORMANT_PLAN_STALE_MS = 24 * 3_600_000;
+const STALE_QUOTA_MS = 6 * 3_600_000;
+
+export const ANTIGRAVITY_WARMUP_DORMANT_COOLDOWN_MS = DORMANT_WARM_COOLDOWN_MS;
+export const ANTIGRAVITY_WARMUP_DORMANT_PLAN_STALE_MS = DORMANT_PLAN_STALE_MS;
+export const ANTIGRAVITY_WARMUP_STALE_QUOTA_MS = STALE_QUOTA_MS;
+export const ANTIGRAVITY_WARMUP_STAGGER_MIN_MS = 30 * 60_000;
+export const ANTIGRAVITY_WARMUP_STAGGER_MAX_MS = 3 * 3_600_000;
+export const ANTIGRAVITY_WARMUP_CROSS_SLOT_GAP_MIN_MS = 20 * 60_000;
+export const ANTIGRAVITY_WARMUP_CROSS_SLOT_GAP_MAX_MS = 40 * 60_000;
+export const ANTIGRAVITY_WARMUP_STARTUP_DELAY_MIN_MS = 2 * 60_000;
+export const ANTIGRAVITY_WARMUP_STARTUP_DELAY_MAX_MS = 8 * 60_000;
 
 export interface AntigravityWarmupChannelConfig {
   enabled: boolean;
@@ -103,6 +117,8 @@ export interface AntigravityWarmupChannelLedger {
   lastWarmedResetsAt?: number;
   lastObservedResetsAt?: number;
   lastObservedRemaining?: number;
+  plannedResetAt?: number;
+  plannedWakeAt?: number;
   lastResult?: AntigravityWarmupChannelResult;
 }
 
@@ -302,13 +318,38 @@ export type ChannelWarmupEvaluation =
   | { action: 'skip'; outcome: 'skipped-tier' | 'skipped-cooldown'; nextWakeAt?: number };
 
 /**
+ * 判断观测到的未来 `weekly.resetsAt` 是否归属于上次预热/真实对话已经开启的 7 天周期。
+ * - 精准命中 `lastWarmedResetsAt`（含 ±5m 服务端动态计算抖动容差）时直接返回 true；
+ * - 若预热或真实对话发生在尚未拿到新 `resetsAt` 的休眠/过期阶段，此后 7 天窗口内
+ *   （允许 1h 容差）首次观测到的未来 `resetsAt` 也归属该次起表，免去立即强查 `/usage`。
+ */
+export function isWarmedInObservedCycle(
+  ledger: AntigravityWarmupChannelLedger | undefined,
+  weeklyResetsAt: number,
+): boolean {
+  if (!ledger) return false;
+  if (
+    ledger.lastWarmedResetsAt !== undefined &&
+    Math.abs(ledger.lastWarmedResetsAt - weeklyResetsAt) <= RESET_TIMESTAMP_JITTER_TOLERANCE_MS
+  ) {
+    return true;
+  }
+  return (
+    ledger.lastWarmedAt !== undefined &&
+    (ledger.lastWarmedResetsAt === undefined || ledger.lastWarmedResetsAt <= ledger.lastWarmedAt) &&
+    ledger.lastWarmedAt < weeklyResetsAt &&
+    weeklyResetsAt - ledger.lastWarmedAt <= WEEKLY_CYCLE_MATCH_WINDOW_MS
+  );
+}
+
+/**
  * 判断某账号的单个额度通道是否满足「周限额刷新后触发一次预热」条件。
  * - 先检查账号 `/usage` 是否实际拥有该通道（处理谷歌账号分级）；
  * - 若 5h/weekly 任一必需窗口耗尽且未到 reset，记 `skipped-cooldown`；
  * - 若周桶未满（< 99.9%），说明已在滚动消耗中，不重复预热，并预约 `resetsAt` 到期醒来；
  * - 若周桶已满（>= 99.9%）：
  *   - `resetsAt` 缺失或已过期（<= now）：周计时器尚未开始或旧周期刚过 → 触发一次预热
- *     （若缺 `resetsAt` 且无 `lastWarmedResetsAt` 且近期已预热，受 12h 冷却保护防死循环）；
+ *     （若缺 `resetsAt` 且无有效 `lastWarmedResetsAt` 且近期已预热，受 12h 冷却保护防死循环）；
  *   - `resetsAt > now`：仅当尚未为这个新 `resetsAt` 预热过、且不在刚预热保护窗内才触发。
  */
 export function evaluateChannelWarmupNeed(
@@ -341,14 +382,20 @@ export function evaluateChannelWarmupNeed(
     return { action: 'skip', outcome: 'skipped-cooldown', ...(futureWeeklyReset ? { nextWakeAt: futureWeeklyReset } : {}) };
   }
 
+  if (futureWeeklyReset !== undefined && isWarmedInObservedCycle(ledger, futureWeeklyReset)) {
+    return { action: 'skip', outcome: 'skipped-cooldown', nextWakeAt: futureWeeklyReset };
+  }
+
   if (ledger?.lastWarmedAt !== undefined && now - ledger.lastWarmedAt < JUST_WARMED_GUARD_MS) {
-    return { action: 'skip', outcome: 'skipped-cooldown', ...(futureWeeklyReset ? { nextWakeAt: futureWeeklyReset } : {}) };
+    const guardWakeAt = ledger.lastWarmedAt + JUST_WARMED_GUARD_MS;
+    const nextWakeAt = futureWeeklyReset !== undefined ? Math.min(futureWeeklyReset, guardWakeAt) : guardWakeAt;
+    return { action: 'skip', outcome: 'skipped-cooldown', nextWakeAt };
   }
 
   if (weekly.resetsAt === undefined || weekly.resetsAt <= now) {
     const dormantAlreadyWarmed =
       ledger?.lastWarmedAt !== undefined &&
-      ledger.lastWarmedResetsAt === undefined &&
+      (ledger.lastWarmedResetsAt === undefined || ledger.lastWarmedResetsAt <= ledger.lastWarmedAt) &&
       (weekly.resetsAt === undefined || ledger.lastWarmedAt >= weekly.resetsAt);
     if (dormantAlreadyWarmed && now - ledger!.lastWarmedAt! < DORMANT_WARM_COOLDOWN_MS) {
       return { action: 'skip', outcome: 'skipped-cooldown', nextWakeAt: ledger!.lastWarmedAt! + DORMANT_WARM_COOLDOWN_MS };
@@ -356,11 +403,167 @@ export function evaluateChannelWarmupNeed(
     return { action: 'warm' };
   }
 
-  if (ledger?.lastWarmedResetsAt === weekly.resetsAt) {
-    return { action: 'skip', outcome: 'skipped-cooldown', nextWakeAt: weekly.resetsAt };
+  return { action: 'warm', nextWakeAt: weekly.resetsAt };
+}
+
+/** 为单个额度通道写入或维持错峰唤醒计划，返回台账是否发生变更。 */
+export function planAntigravityChannelWake(
+  chLedger: AntigravityWarmupChannelLedger,
+  evalResult: ChannelWarmupEvaluation,
+  weeklyResetsAt: number | undefined,
+  now: number,
+  rollStaggerMs: () => number,
+): boolean {
+  if (evalResult.action === 'skip') {
+    if (evalResult.outcome === 'skipped-tier') {
+      if (chLedger.plannedResetAt === undefined && chLedger.plannedWakeAt === undefined) return false;
+      delete chLedger.plannedResetAt;
+      delete chLedger.plannedWakeAt;
+      return true;
+    }
+    if (evalResult.nextWakeAt !== undefined) {
+      const valid =
+        chLedger.plannedResetAt === evalResult.nextWakeAt &&
+        chLedger.plannedWakeAt !== undefined &&
+        chLedger.plannedWakeAt >= evalResult.nextWakeAt;
+      if (valid) return false;
+      chLedger.plannedResetAt = evalResult.nextWakeAt;
+      chLedger.plannedWakeAt = evalResult.nextWakeAt + rollStaggerMs();
+      return true;
+    }
+    if (chLedger.plannedWakeAt !== undefined && chLedger.plannedWakeAt > now) return false;
+    delete chLedger.plannedResetAt;
+    chLedger.plannedWakeAt = now + rollStaggerMs();
+    return true;
   }
 
-  return { action: 'warm', nextWakeAt: weekly.resetsAt };
+  const matchingResetPlan =
+    weeklyResetsAt !== undefined &&
+    chLedger.plannedResetAt === weeklyResetsAt &&
+    chLedger.plannedWakeAt !== undefined &&
+    (chLedger.lastWarmedAt === undefined || chLedger.lastWarmedAt < weeklyResetsAt);
+  const matchingDormantPlan =
+    weeklyResetsAt === undefined &&
+    chLedger.plannedResetAt === undefined &&
+    chLedger.plannedWakeAt !== undefined &&
+    chLedger.plannedWakeAt > now - DORMANT_PLAN_STALE_MS &&
+    (chLedger.lastWarmedAt === undefined || chLedger.lastWarmedAt < chLedger.plannedWakeAt);
+  if (matchingResetPlan || matchingDormantPlan) return false;
+
+  if (weeklyResetsAt !== undefined) chLedger.plannedResetAt = weeklyResetsAt;
+  else delete chLedger.plannedResetAt;
+  chLedger.plannedWakeAt = now + rollStaggerMs();
+  return true;
+}
+
+/** 判断某槽位所有已启用通道是否已在未来 `resetsAt` 周期内滚动（无需周期拉 `/usage`）。 */
+export function areAllEnabledWarmupChannelsRolling(
+  channelsLedger: Partial<Record<AntigravityQuotaChannel, AntigravityWarmupChannelLedger>> | undefined,
+  quota: AntigravityAccountQuotaView | undefined,
+  settings: AntigravityWarmupSettings,
+  now: number,
+): boolean {
+  const enabledChannels = ANTIGRAVITY_WARMUP_CHANNELS.filter((ch) => settings.channels[ch]?.enabled !== false);
+  if (enabledChannels.length === 0) return true;
+  if (quota && quota.windows.length > 0) {
+    for (const ch of enabledChannels) {
+      const res = evaluateChannelWarmupNeed(ch, quota, channelsLedger?.[ch], now);
+      if (res.action === 'warm') return false;
+      if (res.outcome === 'skipped-tier') continue;
+      const weekly = quota.windows.find((w) => w.channel === ch && w.window === 'weekly');
+      if (!weekly?.resetsAt || weekly.resetsAt <= now) return false;
+    }
+    return true;
+  }
+  if (!channelsLedger) return false;
+  for (const ch of enabledChannels) {
+    const chLedger = channelsLedger[ch];
+    if (!chLedger) return false;
+    if (chLedger.lastResult?.outcome === 'skipped-tier') continue;
+    const knownReset = chLedger.lastObservedResetsAt ?? chLedger.lastWarmedResetsAt;
+    if (knownReset === undefined || knownReset <= now) return false;
+    const rolling =
+      isWarmedInObservedCycle(chLedger, knownReset) ||
+      (chLedger.lastObservedResetsAt === knownReset &&
+        chLedger.lastObservedRemaining !== undefined &&
+        chLedger.lastObservedRemaining < FULL_WEEKLY_FRACTION);
+    if (!rolling) return false;
+  }
+  return true;
+}
+
+/** 判断某槽位是否存在已到期的周重置（需强刷 `/usage`）。 */
+export function hasDueWarmupChannelReset(
+  channelsLedger: Partial<Record<AntigravityQuotaChannel, AntigravityWarmupChannelLedger>> | undefined,
+  quota: AntigravityAccountQuotaView | undefined,
+  settings: AntigravityWarmupSettings,
+  now: number,
+): boolean {
+  for (const ch of ANTIGRAVITY_WARMUP_CHANNELS) {
+    if (settings.channels[ch]?.enabled === false) continue;
+    const chLedger = channelsLedger?.[ch];
+    const weekly = quota?.windows.find((w) => w.channel === ch && w.window === 'weekly');
+    const resetAt = weekly?.resetsAt ?? chLedger?.lastObservedResetsAt;
+    if (resetAt !== undefined && resetAt <= now) {
+      if (chLedger?.lastWarmedAt !== undefined && chLedger.lastWarmedAt >= resetAt) continue;
+      if (
+        quota &&
+        quota.queriedAt >= resetAt &&
+        (weekly === undefined || weekly.remainingFraction >= FULL_WEEKLY_FRACTION) &&
+        now - quota.queriedAt < STALE_QUOTA_MS
+      ) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 计算单个账号槽位的最早自动唤醒时间点。 */
+export function computeWarmupSlotAutoWakeAt(
+  channelsLedger: Partial<Record<AntigravityQuotaChannel, AntigravityWarmupChannelLedger>> | undefined,
+  nextAutoAt: number | undefined,
+  view: AntigravityAccountView | undefined,
+  settings: AntigravityWarmupSettings,
+  now: number,
+  authRecheckAt: number | undefined,
+  intervalMs: number,
+): number | undefined {
+  const enabledChannels = ANTIGRAVITY_WARMUP_CHANNELS.filter((ch) => settings.channels[ch]?.enabled !== false);
+  if (enabledChannels.length === 0) return undefined;
+  if (view?.status === 'auth-required') {
+    return authRecheckAt ?? now + intervalMs;
+  }
+  if (view?.status === 'ready' && view.quota) {
+    const wakes: number[] = [];
+    for (const ch of enabledChannels) {
+      const evalRes = evaluateChannelWarmupNeed(ch, view.quota, channelsLedger?.[ch], now);
+      if (evalRes.action === 'skip' && evalRes.outcome === 'skipped-tier') continue;
+      const wake = channelsLedger?.[ch]?.plannedWakeAt;
+      if (wake !== undefined) wakes.push(wake);
+    }
+    return wakes.length > 0 ? Math.min(...wakes) : undefined;
+  }
+  const wakes: number[] = [];
+  let anyUnplanned = false;
+  for (const ch of enabledChannels) {
+    const chLedger = channelsLedger?.[ch];
+    if (chLedger?.lastResult?.outcome === 'skipped-tier') continue;
+    const resetAt = chLedger?.lastObservedResetsAt ?? chLedger?.lastWarmedResetsAt;
+    const validFutureResetPlan =
+      resetAt !== undefined && resetAt > now && chLedger?.plannedResetAt === resetAt && chLedger?.plannedWakeAt !== undefined;
+    const validDormantPlan =
+      chLedger?.plannedWakeAt !== undefined && chLedger.plannedWakeAt > now - DORMANT_PLAN_STALE_MS;
+    if ((validFutureResetPlan || validDormantPlan) && chLedger?.plannedWakeAt !== undefined) {
+      wakes.push(chLedger.plannedWakeAt);
+    } else {
+      anyUnplanned = true;
+    }
+  }
+  if (anyUnplanned && nextAutoAt !== undefined) wakes.push(nextAutoAt);
+  if (wakes.length > 0) return Math.min(...wakes);
+  return nextAutoAt;
 }
 
 /** 将远端 wire 模型条目转为共享 Antigravity 目录视图，供移动端直接复用分桶与默认档位解析。 */

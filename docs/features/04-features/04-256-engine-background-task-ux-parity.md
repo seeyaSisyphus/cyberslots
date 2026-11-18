@@ -410,3 +410,60 @@
    - `mobile/src/components/TurnParts.taskCard.test.tsx` 补充等待卡垂直居中单测；
    - 临时回退至 `self-start` 精准红灯拦截（`expected '... self-start' to contain 'self-center'`），还原即全绿（65/65 tests PASS）；
    - `npm run typecheck:mobile` 编译通过。
+
+## 十三、2026-11-18 追加：后台命令卡双行任务卡化（回执清洗 · 复制仅图标 · 左侧星芒环绕）
+
+### 13.1 问题事实
+
+用户附手机端截图指出同一张卡（Antigravity `run_command` 转入后台）「又笨重又混乱」：
+
+- **命令复读三遍、回执原文占满半屏** —— 卡头截断显第 1 遍、`COMMAND` 区显第 2 遍、`OUTPUT` 区又由 `Task Description:` 原样贴第 3 遍；
+  `Created At: 2026-11-14T23:25:33+08:00` 与 `Tool is running as a background task with task id: 476f1918-…-8f9f285282c6/task-221`
+  这类 36 位 UUID 对用户零阅读价值，却撑出半屏并触发内层滚动。
+- **单行卡头被挤碎、语种割裂** —— 右侧 `in background` + `BrandSpinner` + chevron 同挤一行，手机端标题只剩约 20 个字符；
+  卡内英文 `in background` / `COMMAND` / `OUTPUT` 与同屏中文（`后台任务` / `复制代码` / `后台任务运行中`）及子代理卡的「后台」金标割裂。
+- **Box-in-Box** —— 外框 + `COMMAND` 顶线 + 代码块自身实线框 + `OUTPUT` 顶线，一张卡叠 4 层边框线（违背契约 2 去嵌套框）。
+- **与底部 `BackgroundRailPill` 信息割裂** —— 行条已在实时走针（`46s`），流内卡片既无运行摘要也无短任务标识，
+  点开只能看到静态回执原文。
+
+判据：**功能设计遗漏** —— 卡片只按「前台单行命令」一种形态规划，后台派发回执被当成真实执行输出渲染（与 §2「派发态识别」只做了标记、
+没做卡面形态是同一处规划缺口）。后续追加一条同族体验要求：进行态 loading 由**左侧图标圆槽的星芒环绕**承载，而不是右下角另挂 `BrandSpinner`。
+
+### 13.2 改法
+
+1. **共享回执投影（新增 `src/shared/shellBackground.ts`，纯函数零平台依赖）**
+   - `parseShellBackgroundReceipt(text)` 识别 Antigravity（`Created At:` 前缀行 + `Tool is running as a background task with task id:` +
+     `Task logs are available at:` + `Task Description:`）与 Claude（`Command running in background with ID: … . Output is being written to: …`、
+     以及适配器归一后的「已在后台运行，完成后自动汇报…」）两类回执，提取 `shortTaskId`（剥掉前置会话 UUID，只留 `task-221` / `b1`）、
+     `logPath`（剥 `file://`，兼容 `file:///C:/…`）、`descriptionCommand`（仅当消息缺 `command` 时回落），并**只保留剥噪后的真实输出** `outputText`；
+     正常命令输出（含恰好命中关键词的 grep 结果）原样透传 `isReceipt: false`。
+   - `resolveShellBackgroundState({ active, background, receipt })` 归约三态：`active ∧ background` ⇒ 运行中、`receipt` ⇒ 派发态，
+     两者取或 ⇒ 走双行任务卡；终态自动清标（与 `taskExecBadge` 的结束清标口径一致，契约 212）。
+2. **双行卡头（双端 `ShellCard` 同构：桌面 `src/renderer/src/components/stream/leaves/ShellCard.tsx` / 手机 `mobile/src/components/activityLeaves.tsx`）**
+   —— 向 `TaskCard` 家族对齐：左侧 24px 圆槽（`relative` 定位锚 + `terminalSquare` 12px，进行态淡金描边底衬）替代裸图标；
+   标题独占首行（`min-h-5`，右端只留 chevron）；次行承载 i18n 微标「后台」（`bg-accent/10` + `ring-inset` 淡金，Tip 说明后台线程语义）
+   或「已派发」（中性 `bg-bg-hover`，Tip 说明卡上是回执而非结果）、`#短任务号`（mono `text-ink-faint`）与右端 `≥2s` 耗时。
+3. **进行态星芒环绕（后续反馈收口）** —— 圆槽内进行态挂 `AgentOrbitRing`（`engine-orbit-ring` + 3 颗 `brand-sparkle`），
+   与子代理卡 / Workflow 卡同一动效家族；**后台卡不再在次行右端叠 `BrandSpinner`**（保留 `≥2s` 耗时数字），
+   普通前景命令卡保持行内 `BrandSpinner` 不变 —— 同一会话里两种卡形态由「是否后台」二分，绝不混用。
+4. **展开区去噪 + 去 Box-in-Box** —— 纯回执态不再渲染巨型 `Output` 段，改为单行状态摘要（`shellBgRunningNote` 进行中 /
+   `shellBgReceiptEmpty` 已派发无输出）+ 单行「日志 <path>」行（可复制）；`Command` 段去掉内层实线框，改无框浅底圆角
+   （桌面 `rounded-lg bg-bg/85`、手机 `bg-bg` 圆角）并保留 `.scroll-quiet` 限高，命令与输出靠 `border-t` 分割线区分材质。
+5. **复制按钮仅图标** —— `Command` / `Output` / 日志路径三处复制按钮统一为 6×6 纯图标钮（`Copy` / `Check` 12px，
+   文案由 `aria-label`（手机）与 `Tip`（桌面）承载），根除「复制代码」文字占位；日志路径复制新增 `shellCopyLog` 口径。
+6. **i18n 双端补齐** —— `shellDispatched` / `shellDispatchedTip` / `shellBgRunningNote` / `shellBgReceiptEmpty` /
+   `shellLogLabel` / `shellCopyLog`（桌面 `src/renderer/src/i18n/domains/misc.ts`，手机 `mobile/src/i18n/{types,zh,en}.ts`），
+   卡面微标由旧的内联英文 `in background` / `dispatched` 改为中文同源词面。
+
+### 13.3 验证与边界
+
+- **定向单测 8 文件 84 例全绿**：`src/shared/shellBackground.test.ts`、`mobile/src/components/TurnParts.shellBg.test.tsx`（后台/派发微标、
+  回执清洗、去嵌套框、复制仅图标、星芒环绕与前景卡对照）、`TurnParts.shellCard.test.tsx`、`TurnParts.deferredBody.test.tsx`、
+  `TurnParts.listAgents.test.tsx`、`src/renderer/src/components/MessageItem.bgNotice.test.tsx`、`MessageItem.shellCard.test.tsx`、
+  `MessageList.thinkingFold.test.tsx`。
+- **静态检查**：`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0；`npx oxlint --type-aware` 对改动文件 0 warning / 0 error；
+  `node scripts/scope-guard.mjs` 改动面校验通过。按契约 417 **未跑全量**。
+- **行为口诀**：**「后台卡双行站，星芒绕图标转；回执只留短号与日志，复制只剩一枚图标」**。
+- **视觉规范**已回写 `docs/agents/ui.md` 契约 290（③ 去内层实线框与复制仅图标，新增 ④ 后台任务形态）。
+- **待用户实测**：真机 PWA / 桌面实窗触发一条转入后台的命令，确认折叠态为「圆槽图标 + 星芒环绕 + 宽标题 + 次行微标与短号」、
+  展开态无 `Created At` / UUID / `Task Description` 复读、命令结束（`background` 翻回 `false`）后星轨与金标一并撤除、`Output` 显示真实输出。

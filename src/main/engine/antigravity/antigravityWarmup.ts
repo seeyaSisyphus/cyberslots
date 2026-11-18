@@ -1,7 +1,9 @@
 /**
- * Antigravity (agy) 周限额自动预热调度服务 — 监听额度快照与定期/到期唤醒时钟，
- * 按「用户开启通道 ∩ 账号实际拥有通道」交集在周限额刷新后触发一次预热（使 7d 滚动作数计时开始），
- * 台账原子落盘防重复触发，并支持手动立即预热与双端实时状态订阅。
+ * Antigravity (agy) 周限额自动预热调度服务 — 采用「单槽随机错峰 + 全局跨槽冷却 + 真实对话抵扣 + 单进程复用」：
+ * - 7d 重置/休眠到期后按 30 分钟 ~ 3 小时随机错峰延迟触发，每次自动唤醒至多处理 1 个随机候选槽，
+ *   相邻不同账号间隔 20 ~ 40 分钟，冷启动静默 2 ~ 8 分钟，避免同机多号同步探测；
+ * - 同槽多通道复用单个 `agy acp` 进程并顺带刷新目录缓存，且不再在预热后立即强刷 `/usage`；
+ * - 真实对话回合完成时自动抵扣对应额度通道本周期预热，台账原子落盘防重复触发。
  */
 
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -9,6 +11,8 @@ import { join } from 'node:path';
 
 import {
   antigravityAccountAvailableChannels,
+  antigravityChannelForModel,
+  antigravityEffectiveQuotaChannel,
   antigravityMultiAccountSupported,
   isAntigravityAccountSlot,
   type AntigravityAccountPoolSnapshot,
@@ -18,10 +22,23 @@ import {
 } from '@shared/antigravity';
 import {
   ANTIGRAVITY_WARMUP_CHANNELS,
+  ANTIGRAVITY_WARMUP_CROSS_SLOT_GAP_MAX_MS,
+  ANTIGRAVITY_WARMUP_CROSS_SLOT_GAP_MIN_MS,
+  ANTIGRAVITY_WARMUP_DORMANT_COOLDOWN_MS,
   ANTIGRAVITY_WARMUP_INTERVAL_MS,
+  ANTIGRAVITY_WARMUP_STAGGER_MAX_MS,
+  ANTIGRAVITY_WARMUP_STAGGER_MIN_MS,
+  ANTIGRAVITY_WARMUP_STARTUP_DELAY_MAX_MS,
+  ANTIGRAVITY_WARMUP_STARTUP_DELAY_MIN_MS,
+  DEFAULT_ANTIGRAVITY_WARMUP_PROMPT,
+  areAllEnabledWarmupChannelsRolling,
+  computeWarmupSlotAutoWakeAt,
   effectiveWarmupPrompt,
   evaluateChannelWarmupNeed,
+  hasDueWarmupChannelReset,
+  isWarmedInObservedCycle,
   isWarmupModelCompatibleWithChannel,
+  planAntigravityChannelWake,
   resolveWarmupChannelSelection,
   sanitizeAntigravityWarmup,
   type AntigravityWarmupAccountStatus,
@@ -32,31 +49,38 @@ import {
 } from '@shared/antigravityWarmup';
 
 import { log } from '../../log/logger';
-import { retainCorruptCopy, writeJsonAtomicSync } from '../../util/atomicFile';
+import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../../util/atomicFile';
 import { getAntigravityCatalog } from './antigravityCatalog';
 import { warmAntigravityCatalog } from './antigravityCatalogProbe';
 import type { AntigravityAccountPool } from '../../providers/antigravity/accountPool';
 import type { AntigravityQuotaClassifier } from '../../providers/antigravity/ports';
 import {
-  runAntigravityWarmupPrompt,
+  runAntigravityWarmupBatch,
+  type AntigravityWarmupBatchExecuteOptions,
+  type AntigravityWarmupBatchExecuteResult,
+  type AntigravityWarmupChannelRequest,
   type AntigravityWarmupExecuteOptions,
   type AntigravityWarmupExecuteResult,
 } from './antigravityWarmupExecutor';
 
 const MIN_WAKE_DELAY_MS = 60_000;
-const RESET_WAKE_JITTER_MS = 5_000;
 const STALE_QUOTA_MS = 6 * 3_600_000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+const DORMANT_PLAN_STALE_MS = 24 * 3_600_000;
+const DEFAULT_INTER_CHANNEL_DELAY_RANGE_MS: readonly [number, number] = [1_500, 4_000];
+const DEFAULT_WARMUP_PROMPT_VARIANTS = ['hi', 'hello', 'hey', 'hi there', 'ok'] as const;
 
 interface AccountLedger {
   lastAttemptAt?: number;
   lastSuccessAt?: number;
+  nextAutoAt?: number;
   channels: Partial<Record<AntigravityQuotaChannel, AntigravityWarmupChannelLedger>>;
 }
 
 interface PersistedWarmupLedger {
   version: 1;
   lastRunAt?: number;
+  nextGlobalAutoAt?: number;
   accounts: Partial<Record<AntigravityAccountSlotId, AccountLedger>>;
 }
 
@@ -67,7 +91,13 @@ export interface AntigravityWarmupServiceDeps {
   getPool: () => AntigravityAccountPool;
   now?: () => number;
   intervalMs?: number;
+  random?: () => number;
+  staggerRangeMs?: readonly [number, number];
+  crossSlotGapRangeMs?: readonly [number, number];
+  startupDelayRangeMs?: readonly [number, number];
+  interChannelDelayRangeMs?: readonly [number, number];
   executePrompt?: (options: AntigravityWarmupExecuteOptions) => Promise<AntigravityWarmupExecuteResult>;
+  executeBatch?: (options: AntigravityWarmupBatchExecuteOptions) => Promise<AntigravityWarmupBatchExecuteResult>;
   warmCatalog?: typeof warmAntigravityCatalog;
   /** 只读账号错误分类端口（provider 层注入，解耦具体账号池实现）。 */
   quota?: AntigravityQuotaClassifier;
@@ -111,6 +141,8 @@ function restoreChannelLedger(raw: unknown): AntigravityWarmupChannelLedger | un
     ...(num(raw.lastWarmedResetsAt) !== undefined ? { lastWarmedResetsAt: num(raw.lastWarmedResetsAt) } : {}),
     ...(num(raw.lastObservedResetsAt) !== undefined ? { lastObservedResetsAt: num(raw.lastObservedResetsAt) } : {}),
     ...(num(raw.lastObservedRemaining) !== undefined ? { lastObservedRemaining: num(raw.lastObservedRemaining) } : {}),
+    ...(num(raw.plannedResetAt) !== undefined ? { plannedResetAt: num(raw.plannedResetAt) } : {}),
+    ...(num(raw.plannedWakeAt) !== undefined ? { plannedWakeAt: num(raw.plannedWakeAt) } : {}),
     ...(lastResult ? { lastResult } : {}),
   };
 }
@@ -123,7 +155,11 @@ export class AntigravityWarmupService {
   private queryingSlots = new Set<AntigravityAccountSlotId>();
   /** 在途预热的 AbortController → 所属槽位（槽位被移除/退出登录时要按槽中止）。 */
   private activeAborts = new Map<AbortController, AntigravityAccountSlotId>();
+  private slotGenerations = new Map<AntigravityAccountSlotId, number>();
   private lastSettingsSig: string | undefined;
+  private wasEnabled = false;
+  private startupEarliestAt: number | undefined;
+  private authRecheckAt = new Map<AntigravityAccountSlotId, number>();
   private listeners = new Set<(status: AntigravityWarmupStatus) => void>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private nextCheckAt: number | undefined;
@@ -142,6 +178,56 @@ export class AntigravityWarmupService {
 
   private intervalMs(): number {
     return this.deps.intervalMs ?? ANTIGRAVITY_WARMUP_INTERVAL_MS;
+  }
+
+  private rand(): number {
+    const raw = this.deps.random ? this.deps.random() : Math.random();
+    if (!Number.isFinite(raw)) return 0;
+    return Math.min(0.999999999, Math.max(0, raw));
+  }
+
+  private randomBetween(range: readonly [number, number]): number {
+    const min = Math.max(0, Math.min(range[0], range[1]));
+    const max = Math.max(min, range[1]);
+    if (min === max) return min;
+    return min + Math.floor(this.rand() * (max - min + 1));
+  }
+
+  private rollStaggerMs(): number {
+    return this.randomBetween(
+      this.deps.staggerRangeMs ?? [ANTIGRAVITY_WARMUP_STAGGER_MIN_MS, ANTIGRAVITY_WARMUP_STAGGER_MAX_MS],
+    );
+  }
+
+  private rollCrossSlotGapMs(): number {
+    return this.randomBetween(
+      this.deps.crossSlotGapRangeMs ?? [
+        ANTIGRAVITY_WARMUP_CROSS_SLOT_GAP_MIN_MS,
+        ANTIGRAVITY_WARMUP_CROSS_SLOT_GAP_MAX_MS,
+      ],
+    );
+  }
+
+  private rollStartupDelayMs(): number {
+    return this.randomBetween(
+      this.deps.startupDelayRangeMs ?? [
+        ANTIGRAVITY_WARMUP_STARTUP_DELAY_MIN_MS,
+        ANTIGRAVITY_WARMUP_STARTUP_DELAY_MAX_MS,
+      ],
+    );
+  }
+
+  private rollInterChannelDelayMs(): number {
+    return this.randomBetween(this.deps.interChannelDelayRangeMs ?? DEFAULT_INTER_CHANNEL_DELAY_RANGE_MS);
+  }
+
+  private resolveWarmupPrompt(settings: AntigravityWarmupSettings): string {
+    const trimmed = settings.prompt.trim();
+    if (!trimmed || trimmed === DEFAULT_ANTIGRAVITY_WARMUP_PROMPT) {
+      const idx = Math.floor(this.rand() * DEFAULT_WARMUP_PROMPT_VARIANTS.length);
+      return DEFAULT_WARMUP_PROMPT_VARIANTS[idx] ?? DEFAULT_ANTIGRAVITY_WARMUP_PROMPT;
+    }
+    return effectiveWarmupPrompt(settings);
   }
 
   private ledgerFile(): string {
@@ -168,12 +254,16 @@ export class AntigravityWarmupService {
         accounts[slot] = {
           ...(typeof value.lastAttemptAt === 'number' && Number.isFinite(value.lastAttemptAt) ? { lastAttemptAt: value.lastAttemptAt } : {}),
           ...(typeof value.lastSuccessAt === 'number' && Number.isFinite(value.lastSuccessAt) ? { lastSuccessAt: value.lastSuccessAt } : {}),
+          ...(typeof value.nextAutoAt === 'number' && Number.isFinite(value.nextAutoAt) ? { nextAutoAt: value.nextAutoAt } : {}),
           channels,
         };
       }
       this.ledger = {
         version: 1,
         ...(typeof raw.lastRunAt === 'number' && Number.isFinite(raw.lastRunAt) ? { lastRunAt: raw.lastRunAt } : {}),
+        ...(typeof raw.nextGlobalAutoAt === 'number' && Number.isFinite(raw.nextGlobalAutoAt)
+          ? { nextGlobalAutoAt: raw.nextGlobalAutoAt }
+          : {}),
         accounts,
       };
     } catch (error) {
@@ -187,6 +277,7 @@ export class AntigravityWarmupService {
       mkdirSync(this.deps.rootDir, { recursive: true, mode: 0o700 });
       writeJsonAtomicSync(this.ledgerFile(), this.ledger);
     } catch (error) {
+      reportPersistError('engine.antigravity', this.ledgerFile(), error);
       log.warn('engine.antigravity', 'warmup ledger write failed', { error: error instanceof Error ? error.message : String(error) });
     }
   }
@@ -242,6 +333,12 @@ export class AntigravityWarmupService {
           if (r) results[ch] = { ...r };
         }
       }
+      const hasVisibleState =
+        running ||
+        entry?.lastAttemptAt !== undefined ||
+        entry?.lastSuccessAt !== undefined ||
+        Object.keys(results).length > 0;
+      if (!hasVisibleState) continue;
       accounts.push({
         slot,
         ...(entry?.lastAttemptAt !== undefined ? { lastAttemptAt: entry.lastAttemptAt } : {}),
@@ -270,11 +367,12 @@ export class AntigravityWarmupService {
     this.unsubQuota = pool.onQuotaUpdated((slot, view) => {
       if (this.disposed || this.queryingSlots.has(slot)) return;
       const settings = sanitizeAntigravityWarmup(this.deps.getSettings());
-      if (!settings.enabled) return;
-      const snap = pool.snapshot();
-      const targetSlots = this.targetSlots(settings, snap);
-      if (!targetSlots.includes(slot) || view.status !== 'ready' || !view.quota) return;
-      void this.enqueueSlotTask(slot, false).then(() => this.reschedule());
+      const changed = this.reconcileSlotQuota(slot, view, settings, this.now(), settings.enabled);
+      if (changed) {
+        this.persistLedger();
+        this.notifyStatus();
+      }
+      if (settings.enabled) this.reschedule();
     });
     this.onSettingsUpdated();
   }
@@ -286,13 +384,85 @@ export class AntigravityWarmupService {
     if (sig === this.lastSettingsSig) return;
     this.lastSettingsSig = sig;
     if (!settings.enabled) {
+      this.wasEnabled = false;
+      this.startupEarliestAt = undefined;
       this.clearTimer();
       this.nextCheckAt = undefined;
       this.notifyStatus();
       return;
     }
-    this.reschedule(5_000);
-    void this.tickAuto(false);
+    const now = this.now();
+    if (!this.wasEnabled) {
+      this.wasEnabled = true;
+      this.startupEarliestAt = now + this.rollStartupDelayMs();
+    }
+    this.ensurePlansForSnapshot(settings, this.deps.getPool().snapshot(), now);
+    this.reschedule();
+  }
+
+  /**
+   * 真实对话（主会话 / 赛马 / 定时任务 / XAgent）成功完成一回合后调用：
+   * 将对应账号通道记为本周期已启动，避免闲置预热再对已用通道发多余提示词。
+   */
+  noteSlotModelUsed(slot: AntigravityAccountSlotId, modelId?: string, at?: number): void {
+    if (this.disposed || !isAntigravityAccountSlot(slot) || !modelId || !this.managedSlots().has(slot)) return;
+    const rawChannel = antigravityChannelForModel(modelId);
+    if (rawChannel === 'unknown') return;
+    const snap = this.deps.getPool().snapshot();
+    const view = snap.accounts.find((a) => a.slot === slot);
+    if (!view || view.configured === false || view.status === 'unverified' || view.status === 'restricted') return;
+
+    const entry = this.ensureAccountLedger(slot);
+    const channel =
+      !view.quota &&
+      rawChannel === 'argon' &&
+      entry.channels.argon?.lastResult?.outcome === 'skipped-tier' &&
+      entry.channels.gemini !== undefined
+        ? 'gemini'
+        : antigravityEffectiveQuotaChannel(view.quota, rawChannel);
+    const ts = at ?? this.now();
+    const prev = entry.channels[channel] ?? {};
+    const weekly = view.quota?.windows.find((w) => w.channel === channel && w.window === 'weekly');
+    const persistedReset = [prev.plannedResetAt, prev.lastObservedResetsAt, prev.lastWarmedResetsAt].find(
+      (t): t is number => t !== undefined && t > ts,
+    );
+    const futureReset = weekly
+      ? (weekly.resetsAt !== undefined && weekly.resetsAt > ts ? weekly.resetsAt : undefined)
+      : persistedReset;
+
+    const next: AntigravityWarmupChannelLedger = {
+      ...prev,
+      lastWarmedAt: ts,
+    };
+    if (futureReset !== undefined) {
+      next.lastWarmedResetsAt = futureReset;
+      next.plannedResetAt = futureReset;
+      next.plannedWakeAt =
+        prev.plannedResetAt === futureReset && prev.plannedWakeAt !== undefined && prev.plannedWakeAt >= futureReset
+          ? prev.plannedWakeAt
+          : futureReset + this.rollStaggerMs();
+    } else {
+      delete next.lastWarmedResetsAt;
+      delete next.plannedResetAt;
+      next.plannedWakeAt = ts + ANTIGRAVITY_WARMUP_DORMANT_COOLDOWN_MS + this.rollStaggerMs();
+    }
+    entry.channels[channel] = next;
+
+    const settings = sanitizeAntigravityWarmup(this.deps.getSettings());
+    const enabledChannels = ANTIGRAVITY_WARMUP_CHANNELS.filter((ch) => settings.channels[ch]?.enabled !== false);
+    if (
+      entry.nextAutoAt !== undefined &&
+      enabledChannels.length > 0 &&
+      enabledChannels.every((ch) => {
+        const wake = entry.channels[ch]?.plannedWakeAt;
+        return wake !== undefined && wake > ts;
+      })
+    ) {
+      delete entry.nextAutoAt;
+    }
+
+    this.persistLedger();
+    if (settings.enabled && this.started) this.reschedule();
   }
 
   async runNow(onlySlots?: AntigravityAccountSlotId[]): Promise<AntigravityWarmupStatus> {
@@ -300,12 +470,20 @@ export class AntigravityWarmupService {
     const settings = sanitizeAntigravityWarmup(this.deps.getSettings());
     const pool = this.deps.getPool();
     const snap = pool.snapshot();
-    const requested = onlySlots !== undefined ? onlySlots : this.targetSlots(settings, snap);
+    const validTargets = new Set(this.targetSlots(settings, snap));
+    const requested = onlySlots !== undefined ? onlySlots : [...validTargets];
     const slots = [...new Set(requested.filter((s) => isAntigravityAccountSlot(s)))];
-    for (const slot of slots) {
-      await this.enqueueSlotTask(slot, true);
+    if (settings.enabled && slots.some((s) => validTargets.has(s))) {
+      this.ledger.nextGlobalAutoAt = this.now() + this.rollCrossSlotGapMs();
+      this.persistLedger();
     }
-    this.reschedule();
+    try {
+      for (const slot of slots) {
+        await this.enqueueSlotTask(slot, true);
+      }
+    } finally {
+      this.reschedule();
+    }
     return this.status();
   }
 
@@ -321,17 +499,58 @@ export class AntigravityWarmupService {
       const pool = this.deps.getPool();
       const snap = pool.snapshot();
       const slots = this.targetSlots(settings, snap);
-      for (const slot of slots) {
-        if (this.disposed) break;
-        try {
-          await this.enqueueSlotTask(slot, false, forceQuotaRefresh);
-        } catch (error) {
-          log.warn('engine.antigravity', 'warmup tick slot failed', {
-            slot,
-            error: error instanceof Error ? error.message : String(error),
-          });
+      if (forceQuotaRefresh) {
+        for (const slot of slots) {
+          if (this.disposed) break;
+          try {
+            await this.enqueueSlotTask(slot, false, true);
+          } catch (error) {
+            log.warn('engine.antigravity', 'warmup tick slot failed', {
+              slot,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
         }
+        return;
       }
+
+      const now = this.now();
+      if (
+        this.ledger.nextGlobalAutoAt !== undefined &&
+        this.ledger.nextGlobalAutoAt > now + ANTIGRAVITY_WARMUP_CROSS_SLOT_GAP_MAX_MS * 2
+      ) {
+        this.ledger.nextGlobalAutoAt = now + this.rollCrossSlotGapMs();
+        this.persistLedger();
+      }
+      this.ensurePlansForSnapshot(settings, snap, now);
+      if (
+        (this.startupEarliestAt !== undefined && now < this.startupEarliestAt) ||
+        (this.ledger.nextGlobalAutoAt !== undefined && now < this.ledger.nextGlobalAutoAt)
+      ) {
+        return;
+      }
+
+      const dueSlots = slots.filter((slot) => {
+        const view = snap.accounts.find((a) => a.slot === slot);
+        const wakeAt = this.slotAutoWakeAt(slot, view, settings, now);
+        return wakeAt !== undefined && wakeAt <= now;
+      });
+      if (dueSlots.length === 0) return;
+
+      // 错峰单槽滴灌：每次唤醒随机抽 1 个到期槽位执行，并立下全局跨槽冷却期
+      const chosen = dueSlots[Math.floor(this.rand() * dueSlots.length)]!;
+      this.ledger.nextGlobalAutoAt = now + this.rollCrossSlotGapMs();
+      this.persistLedger();
+
+      try {
+        await this.enqueueSlotTask(chosen, false, false);
+      } catch (error) {
+        log.warn('engine.antigravity', 'warmup tick slot failed', {
+          slot: chosen,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      this.bumpSlotIfStillDue(chosen, settings, this.now());
     } finally {
       this.reschedule();
     }
@@ -339,6 +558,15 @@ export class AntigravityWarmupService {
 
   private managedSlots(): Set<AntigravityAccountSlotId> {
     return new Set(this.deps.getPool().getSlots());
+  }
+
+  private isSlotGenerationCurrent(slot: AntigravityAccountSlotId, expectedGen: number, abortCtrl?: AbortController): boolean {
+    return (
+      !this.disposed &&
+      this.managedSlots().has(slot) &&
+      (this.slotGenerations.get(slot) ?? 0) === expectedGen &&
+      !abortCtrl?.signal.aborted
+    );
   }
 
   /**
@@ -351,7 +579,9 @@ export class AntigravityWarmupService {
    */
   private handleSlotInvalidated(slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out'): void {
     if (this.disposed) return;
+    this.slotGenerations.set(slot, (this.slotGenerations.get(slot) ?? 0) + 1);
     this.pendingAutoSlots.delete(slot);
+    this.authRecheckAt.delete(slot);
     for (const [ctrl, owner] of this.activeAborts) {
       if (owner === slot) ctrl.abort();
     }
@@ -382,8 +612,8 @@ export class AntigravityWarmupService {
   }
 
   private targetSlots(settings: AntigravityWarmupSettings, snap: AntigravityAccountPoolSnapshot): AntigravityAccountSlotId[] {
-    if (!antigravityMultiAccountSupported(snap)) return [1];
-    return settings.slots.filter((slot) => {
+    const candidates: readonly AntigravityAccountSlotId[] = antigravityMultiAccountSupported(snap) ? settings.slots : [1];
+    return candidates.filter((slot) => {
       const account = snap.accounts.find((item) => item.slot === slot);
       return (
         account !== undefined &&
@@ -394,8 +624,9 @@ export class AntigravityWarmupService {
     });
   }
 
-  private warmupCwd(): string {
-    const dir = join(this.deps.rootDir, 'warmup-scratch');
+  private warmupCwd(slot: AntigravityAccountSlotId): string {
+    const safeSlot = isAntigravityAccountSlot(slot) ? slot : 1;
+    const dir = join(this.deps.rootDir, 'warmup-scratch', `slot-${safeSlot}`);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     return dir;
   }
@@ -461,6 +692,7 @@ export class AntigravityWarmupService {
       return;
     }
 
+    const slotGen = this.slotGenerations.get(slot) ?? 0;
     const now = this.now();
     let view: AntigravityAccountView;
     if (manual) {
@@ -469,7 +701,7 @@ export class AntigravityWarmupService {
       // 严守 accountPool 粘性暂停（不强行 force 弹登录页），仍可在外部 CLI 重登时自动恢复。
       view = await this.querySlotAccount(pool, slot, false);
     } else {
-      const dueReset = cachedView.status === 'ready' && this.hasDueReset(slot, cachedView, now);
+      const dueReset = cachedView.status === 'ready' && this.hasDueReset(slot, cachedView, settings, now);
       const settledUntilFutureReset =
         !dueReset &&
         !forceQuotaRefresh &&
@@ -491,8 +723,8 @@ export class AntigravityWarmupService {
     }
     if (this.disposed || view.status !== 'ready' || !view.quota) return;
     // 额度查询是异步的：期间槽位可能已被移除/退出登录，回来时不能再用旧账号继续预热
-    if (!this.managedSlots().has(slot)) return;
-    await this.processSlot(slot, view, settings, manual);
+    if (!this.isSlotGenerationCurrent(slot, slotGen)) return;
+    await this.processSlot(slot, view, settings, manual, slotGen);
   }
 
   /** 所有已启用通道要么该账号无此桶，要么已有明确的未来 `weekly.resetsAt` 且本周期无需预热：直接休眠到 `resetsAt`，不再周期拉起 `/usage`。 */
@@ -502,48 +734,258 @@ export class AntigravityWarmupService {
     settings: AntigravityWarmupSettings,
     now: number,
   ): boolean {
-    const enabledChannels = ANTIGRAVITY_WARMUP_CHANNELS.filter((ch) => settings.channels[ch]?.enabled !== false);
-    if (enabledChannels.length === 0) return true;
-    const ledger = this.ledger.accounts[slot];
-    if (view.quota && view.quota.windows.length > 0) {
-      for (const ch of enabledChannels) {
-        const res = evaluateChannelWarmupNeed(ch, view.quota, ledger?.channels[ch], now);
-        if (res.action === 'warm') return false;
-        if (res.outcome === 'skipped-tier') continue;
-        const weekly = view.quota.windows.find((w) => w.channel === ch && w.window === 'weekly');
-        if (!weekly?.resetsAt || weekly.resetsAt <= now) return false;
-      }
-      return true;
-    }
-    if (!ledger) return false;
-    for (const ch of enabledChannels) {
-      const chLedger = ledger.channels[ch];
-      if (!chLedger) return false;
-      if (chLedger.lastResult?.outcome === 'skipped-tier') continue;
-      const knownReset = chLedger.lastObservedResetsAt ?? chLedger.lastWarmedResetsAt;
-      if (knownReset === undefined || knownReset <= now) return false;
-      const rolling =
-        chLedger.lastWarmedResetsAt === knownReset ||
-        (chLedger.lastObservedResetsAt === knownReset &&
-          chLedger.lastObservedRemaining !== undefined &&
-          chLedger.lastObservedRemaining < 0.999);
-      if (!rolling) return false;
-    }
-    return true;
+    return areAllEnabledWarmupChannelsRolling(this.ledger.accounts[slot]?.channels, view.quota, settings, now);
   }
 
-  private hasDueReset(slot: AntigravityAccountSlotId, view: AntigravityAccountView, now: number): boolean {
-    const entry = this.ledger.accounts[slot];
+  private hasDueReset(
+    slot: AntigravityAccountSlotId,
+    view: AntigravityAccountView,
+    settings: AntigravityWarmupSettings,
+    now: number,
+  ): boolean {
+    return hasDueWarmupChannelReset(this.ledger.accounts[slot]?.channels, view.quota, settings, now);
+  }
+
+  private reconcileSlotQuota(
+    slot: AntigravityAccountSlotId,
+    view: AntigravityAccountView,
+    settings: AntigravityWarmupSettings,
+    now: number,
+    assignPlan: boolean,
+  ): boolean {
+    if (this.disposed || !this.managedSlots().has(slot)) return false;
+    if (view.status !== 'ready' || !view.quota) return false;
+    const snap = this.deps.getPool().snapshot();
+    const isTarget = this.targetSlots(settings, snap).includes(slot);
+    let entry = this.ledger.accounts[slot];
+    if (!entry) {
+      if (!assignPlan || !isTarget) return false;
+      entry = this.ensureAccountLedger(slot);
+    }
+
+    let changed = false;
+    const availableChannels = antigravityAccountAvailableChannels(view);
     for (const ch of ANTIGRAVITY_WARMUP_CHANNELS) {
-      const chLedger = entry?.channels[ch];
-      const weekly = view.quota?.windows.find((w) => w.channel === ch && w.window === 'weekly');
-      const resetAt = weekly?.resetsAt ?? chLedger?.lastObservedResetsAt;
-      if (resetAt !== undefined && resetAt <= now) {
-        if (chLedger?.lastWarmedAt !== undefined && chLedger.lastWarmedAt >= resetAt) continue;
-        return true;
+      const weekly = view.quota.windows.find((w) => w.channel === ch && w.window === 'weekly');
+      const prev = entry.channels[ch];
+      let cur = prev ? { ...prev } : undefined;
+      if (!weekly || !(availableChannels?.has(ch) ?? false)) {
+        if (cur && (cur.plannedResetAt !== undefined || cur.plannedWakeAt !== undefined)) {
+          delete cur.plannedResetAt;
+          delete cur.plannedWakeAt;
+          entry.channels[ch] = cur;
+          changed = true;
+        }
+        continue;
+      }
+      if (!cur) cur = {};
+      if (cur.lastObservedResetsAt !== weekly.resetsAt || cur.lastObservedRemaining !== weekly.remainingFraction) {
+        cur.lastObservedResetsAt = weekly.resetsAt;
+        cur.lastObservedRemaining = weekly.remainingFraction;
+        changed = true;
+      }
+      if (weekly.resetsAt !== undefined && weekly.resetsAt > now && isWarmedInObservedCycle(cur, weekly.resetsAt)) {
+        if (cur.lastWarmedResetsAt !== weekly.resetsAt) {
+          cur.lastWarmedResetsAt = weekly.resetsAt;
+          changed = true;
+        }
+        if (cur.lastResult?.outcome === 'ok' && cur.lastResult.weeklyResetsAt !== weekly.resetsAt) {
+          cur.lastResult = { ...cur.lastResult, weeklyResetsAt: weekly.resetsAt };
+          changed = true;
+        }
+      }
+      if (assignPlan && isTarget && settings.channels[ch]?.enabled !== false) {
+        const evalResult = evaluateChannelWarmupNeed(ch, view.quota, cur, now);
+        if (this.planChannelWake(cur, evalResult, weekly.resetsAt, now)) {
+          changed = true;
+        }
+      }
+      if (changed || prev) entry.channels[ch] = cur;
+    }
+
+    if (assignPlan && isTarget && entry.nextAutoAt !== undefined) {
+      delete entry.nextAutoAt;
+      changed = true;
+    }
+    return changed;
+  }
+
+  private planChannelWake(
+    chLedger: AntigravityWarmupChannelLedger,
+    evalResult: ReturnType<typeof evaluateChannelWarmupNeed>,
+    weeklyResetsAt: number | undefined,
+    now: number,
+  ): boolean {
+    return planAntigravityChannelWake(chLedger, evalResult, weeklyResetsAt, now, () => this.rollStaggerMs());
+  }
+
+  private ensurePlansForSnapshot(
+    settings: AntigravityWarmupSettings,
+    snap: AntigravityAccountPoolSnapshot,
+    now: number,
+  ): void {
+    const slots = this.targetSlots(settings, snap);
+    let changed = false;
+    for (const slot of slots) {
+      const view = snap.accounts.find((a) => a.slot === slot);
+      if (view?.status === 'auth-required') {
+        if (!this.authRecheckAt.has(slot)) this.authRecheckAt.set(slot, now + this.intervalMs());
+        continue;
+      }
+      this.authRecheckAt.delete(slot);
+      if (view?.status === 'ready' && view.quota) {
+        if (this.reconcileSlotQuota(slot, view, settings, now, true)) changed = true;
+        continue;
+      }
+      const entry = this.ensureAccountLedger(slot);
+      if (entry.nextAutoAt !== undefined && entry.nextAutoAt > now + ANTIGRAVITY_WARMUP_STAGGER_MAX_MS * 2) {
+        entry.nextAutoAt = now + this.rollStaggerMs();
+        changed = true;
+      }
+      const enabledChannels = ANTIGRAVITY_WARMUP_CHANNELS.filter((ch) => settings.channels[ch]?.enabled !== false);
+      if (enabledChannels.length === 0) continue;
+      for (const ch of enabledChannels) {
+        const chLedger = entry.channels[ch];
+        if (!chLedger || chLedger.lastResult?.outcome === 'skipped-tier') continue;
+        const resetAt = chLedger.lastObservedResetsAt ?? chLedger.lastWarmedResetsAt;
+        const hasFutureResetPlan =
+          resetAt !== undefined && resetAt > now && chLedger.plannedResetAt === resetAt && chLedger.plannedWakeAt !== undefined;
+        if (!hasFutureResetPlan && chLedger.plannedWakeAt !== undefined && chLedger.plannedWakeAt <= now - DORMANT_PLAN_STALE_MS) {
+          delete chLedger.plannedResetAt;
+          delete chLedger.plannedWakeAt;
+          changed = true;
+        }
+      }
+      const hasChannelPlan = enabledChannels.every((ch) => {
+        const chLedger = entry.channels[ch];
+        if (!chLedger) return false;
+        if (chLedger.lastResult?.outcome === 'skipped-tier') return true;
+        const resetAt = chLedger.lastObservedResetsAt ?? chLedger.lastWarmedResetsAt;
+        if (resetAt !== undefined && resetAt > now && chLedger.plannedResetAt === resetAt && chLedger.plannedWakeAt !== undefined) {
+          return true;
+        }
+        return (
+          chLedger.plannedWakeAt !== undefined &&
+          chLedger.plannedWakeAt > now - DORMANT_PLAN_STALE_MS &&
+          (chLedger.lastWarmedAt === undefined || chLedger.lastWarmedAt < chLedger.plannedWakeAt)
+        );
+      });
+      if (!hasChannelPlan && entry.nextAutoAt === undefined) {
+        entry.nextAutoAt = now + this.rollStaggerMs();
+        changed = true;
       }
     }
-    return false;
+    if (changed) this.persistLedger();
+  }
+
+  private slotAutoWakeAt(
+    slot: AntigravityAccountSlotId,
+    view: AntigravityAccountView | undefined,
+    settings: AntigravityWarmupSettings,
+    now: number,
+  ): number | undefined {
+    const entry = this.ledger.accounts[slot];
+    return computeWarmupSlotAutoWakeAt(
+      entry?.channels,
+      entry?.nextAutoAt,
+      view,
+      settings,
+      now,
+      this.authRecheckAt.get(slot),
+      this.intervalMs(),
+    );
+  }
+
+  private bumpSlotIfStillDue(slot: AntigravityAccountSlotId, settings: AntigravityWarmupSettings, now: number): void {
+    if (this.disposed || !this.managedSlots().has(slot)) return;
+    const snap = this.deps.getPool().snapshot();
+    const view = snap.accounts.find((a) => a.slot === slot);
+    if (view?.status === 'auth-required') {
+      this.authRecheckAt.set(slot, now + this.intervalMs());
+      return;
+    }
+    const entry = this.ledger.accounts[slot];
+    if (!entry) return;
+    let changed = false;
+    for (const ch of ANTIGRAVITY_WARMUP_CHANNELS) {
+      if (settings.channels[ch]?.enabled === false) continue;
+      const chLedger = entry.channels[ch];
+      if (chLedger?.plannedWakeAt !== undefined && chLedger.plannedWakeAt <= now) {
+        chLedger.plannedWakeAt = now + this.rollStaggerMs();
+        changed = true;
+      }
+    }
+    if (entry.nextAutoAt !== undefined && entry.nextAutoAt <= now) {
+      entry.nextAutoAt = now + this.rollStaggerMs();
+      changed = true;
+    }
+    if (changed) this.persistLedger();
+  }
+
+  private recordChannelOutcome(
+    pool: AntigravityAccountPool,
+    slot: AntigravityAccountSlotId,
+    entry: AccountLedger,
+    ch: AntigravityQuotaChannel,
+    quota: NonNullable<AntigravityAccountView['quota']>,
+    requestedModel: string | undefined,
+    requestedEffort: string | undefined,
+    outcome: AntigravityWarmupExecuteResult,
+    finishAt: number,
+  ): void {
+    const weekly = quota.windows.find((w) => w.channel === ch && w.window === 'weekly');
+    const prevResetsAt = weekly?.resetsAt;
+    if (outcome.outcome === 'ok') {
+      entry.lastSuccessAt = finishAt;
+      const nextChLedger: AntigravityWarmupChannelLedger = {
+        ...entry.channels[ch],
+        lastWarmedAt: finishAt,
+        lastResult: {
+          channel: ch,
+          outcome: 'ok',
+          modelId: outcome.modelId,
+          ...(outcome.effort ? { effort: outcome.effort } : {}),
+          ...(prevResetsAt && prevResetsAt > finishAt ? { weeklyResetsAt: prevResetsAt } : {}),
+          at: finishAt,
+        },
+      };
+      if (prevResetsAt && prevResetsAt > finishAt) {
+        nextChLedger.lastWarmedResetsAt = prevResetsAt;
+        nextChLedger.plannedResetAt = prevResetsAt;
+        nextChLedger.plannedWakeAt = prevResetsAt + this.rollStaggerMs();
+      } else {
+        delete nextChLedger.lastWarmedResetsAt;
+        delete nextChLedger.plannedResetAt;
+        nextChLedger.plannedWakeAt = finishAt + ANTIGRAVITY_WARMUP_DORMANT_COOLDOWN_MS + this.rollStaggerMs();
+      }
+      entry.channels[ch] = nextChLedger;
+    } else if (outcome.outcome === 'skipped-no-model') {
+      entry.channels[ch] = {
+        ...entry.channels[ch],
+        lastResult: { channel: ch, outcome: 'skipped-no-model', at: finishAt },
+        plannedWakeAt: finishAt + this.rollStaggerMs(),
+      };
+    } else {
+      if (outcome.authRequired) pool.noteAuthRequired?.(slot);
+      if (outcome.restricted) pool.markRestricted?.(slot);
+      const baseCooldown = outcome.quotaExhausted
+        ? (prevResetsAt && prevResetsAt > finishAt ? prevResetsAt : finishAt + ANTIGRAVITY_WARMUP_DORMANT_COOLDOWN_MS)
+        : finishAt;
+      entry.channels[ch] = {
+        ...entry.channels[ch],
+        lastResult: {
+          channel: ch,
+          outcome: 'error',
+          ...(requestedModel ? { modelId: requestedModel } : {}),
+          ...(requestedEffort ? { effort: requestedEffort } : {}),
+          at: finishAt,
+          error: outcome.error,
+        },
+        plannedWakeAt: baseCooldown + this.rollStaggerMs(),
+      };
+    }
+    this.persistLedger();
+    this.notifyStatus();
   }
 
   private async processSlot(
@@ -551,10 +993,11 @@ export class AntigravityWarmupService {
     view: AntigravityAccountView,
     settings: AntigravityWarmupSettings,
     manual: boolean,
+    slotGen = this.slotGenerations.get(slot) ?? 0,
   ): Promise<void> {
     if (this.disposed || !view.quota) return;
     // 槽位已失效时绝不能 ensureAccountLedger：那会把刚清掉的台账重新写回（残迹复活）。
-    if (!this.managedSlots().has(slot)) return;
+    if (!this.isSlotGenerationCurrent(slot, slotGen)) return;
     const pool = this.deps.getPool();
     const accountEnv = pool.account(slot);
     if (!accountEnv.credentialIsolated) return;
@@ -567,22 +1010,11 @@ export class AntigravityWarmupService {
     const entry = this.ensureAccountLedger(slot);
 
     const toRun: AntigravityQuotaChannel[] = [];
-    let ledgerChanged = false;
+    let ledgerChanged = this.reconcileSlotQuota(slot, view, settings, now, !manual);
     for (const ch of enabledChannels) {
       const chCfg = settings.channels[ch];
       const hasChannel = availableChannels?.has(ch) ?? false;
       const weekly = view.quota.windows.find((w) => w.channel === ch && w.window === 'weekly');
-      const chLedger = entry.channels[ch] ?? {};
-      if (weekly) {
-        if (chLedger.lastObservedResetsAt !== weekly.resetsAt || chLedger.lastObservedRemaining !== weekly.remainingFraction) {
-          entry.channels[ch] = {
-            ...chLedger,
-            lastObservedResetsAt: weekly.resetsAt,
-            lastObservedRemaining: weekly.remainingFraction,
-          };
-          ledgerChanged = true;
-        }
-      }
       if (!hasChannel || !weekly) {
         entry.channels[ch] = {
           ...entry.channels[ch],
@@ -591,168 +1023,165 @@ export class AntigravityWarmupService {
         ledgerChanged = true;
         continue;
       }
-      if (manual) {
-        // 手动触发也受「账号无此桶」或「5h/weekly 窗口正硬耗尽」保护（避免明知无权或 0 额度仍硬发请求）
-        const evalResult = evaluateChannelWarmupNeed(ch, view.quota, entry.channels[ch], now);
-        const blockedByQuota =
-          evalResult.action === 'skip' &&
-          (evalResult.outcome === 'skipped-tier' ||
-            (evalResult.outcome === 'skipped-cooldown' &&
-              view.quota.windows.some(
-                (w) => w.channel === ch && w.remainingFraction <= 0 && (w.resetsAt === undefined || w.resetsAt > now),
-              )));
-        if (blockedByQuota) {
-          entry.channels[ch] = {
-            ...entry.channels[ch],
-            lastResult: { channel: ch, outcome: evalResult.outcome, at: now },
-          };
-          ledgerChanged = true;
-          continue;
-        }
+      const evalResult = evaluateChannelWarmupNeed(ch, view.quota, entry.channels[ch], now);
+      if (evalResult.action === 'warm') {
         toRun.push(ch);
-      } else {
-        const evalResult = evaluateChannelWarmupNeed(ch, view.quota, entry.channels[ch], now);
-        if (evalResult.action === 'warm') {
-          toRun.push(ch);
-        } else if (
-          chCfg?.enabled &&
-          (!entry.channels[ch]?.lastResult || entry.channels[ch]!.lastResult!.outcome !== evalResult.outcome)
-        ) {
-          entry.channels[ch] = {
-            ...entry.channels[ch],
-            lastResult: { channel: ch, outcome: evalResult.outcome, ...(weekly.resetsAt ? { weeklyResetsAt: weekly.resetsAt } : {}), at: now },
-          };
-          ledgerChanged = true;
-        }
+      } else if (
+        manual ||
+        (chCfg?.enabled &&
+          (!entry.channels[ch]?.lastResult || entry.channels[ch]!.lastResult!.outcome !== evalResult.outcome))
+      ) {
+        entry.channels[ch] = {
+          ...entry.channels[ch],
+          lastResult: {
+            channel: ch,
+            outcome: evalResult.outcome,
+            ...(weekly.resetsAt ? { weeklyResetsAt: weekly.resetsAt } : {}),
+            at: now,
+          },
+        };
+        ledgerChanged = true;
       }
     }
 
-    if (ledgerChanged) this.persistLedger();
     if (toRun.length === 0) {
+      if (manual) {
+        entry.lastAttemptAt = now;
+        this.ledger.lastRunAt = now;
+        ledgerChanged = true;
+      }
+      if (ledgerChanged) this.persistLedger();
       if (manual) this.notifyStatus();
       return;
     }
+    if (ledgerChanged) this.persistLedger();
 
     this.runningSlots.add(slot);
     this.notifyStatus();
 
-    const execute = this.deps.executePrompt ?? runAntigravityWarmupPrompt;
+    const useBatch = this.deps.executeBatch !== undefined || this.deps.executePrompt === undefined;
     const warmCatalogFn = this.deps.warmCatalog ?? warmAntigravityCatalog;
     const cliPath = this.deps.getCliPath();
-    const promptText = effectiveWarmupPrompt(settings);
-    let anySuccess = false;
+    const promptText = this.resolveWarmupPrompt(settings);
 
     try {
-      const cwd = this.warmupCwd();
+      const cwd = this.warmupCwd(slot);
       let catalogModels = getAntigravityCatalog(accountEnv.catalogKey)?.models ?? [];
-      if (toRun.some((ch) => !resolveWarmupChannelSelection(settings.channels[ch], catalogModels, ch))) {
+      if (!useBatch && toRun.some((ch) => !resolveWarmupChannelSelection(settings.channels[ch], catalogModels, ch))) {
         await warmCatalogFn({ cliPath, account: accountEnv, cwd });
         catalogModels = getAntigravityCatalog(accountEnv.catalogKey)?.models ?? catalogModels;
       }
 
+      const resolvedByChannel = new Map<
+        AntigravityQuotaChannel,
+        { requestedModel?: string; requestedEffort?: string }
+      >();
       for (const ch of toRun) {
-        if (this.disposed || !this.managedSlots().has(slot)) break;
         const selection = resolveWarmupChannelSelection(settings.channels[ch], catalogModels, ch);
         const chCfg = settings.channels[ch];
         const compatibleModel =
           chCfg?.modelId && isWarmupModelCompatibleWithChannel(chCfg.modelId, ch) ? chCfg.modelId : undefined;
-        const requestedModel = selection?.modelId ?? compatibleModel;
-        const requestedEffort = selection ? selection.effort : chCfg?.effort;
+        resolvedByChannel.set(ch, {
+          requestedModel: selection?.modelId ?? compatibleModel,
+          requestedEffort: selection ? selection.effort : chCfg?.effort,
+        });
+      }
+
+      if (useBatch) {
+        const requests: AntigravityWarmupChannelRequest[] = toRun.map((ch) => {
+          const resolved = resolvedByChannel.get(ch)!;
+          return {
+            channel: ch,
+            ...(resolved.requestedModel ? { requestedModelId: resolved.requestedModel } : {}),
+            ...(resolved.requestedEffort ? { requestedEffort: resolved.requestedEffort } : {}),
+          };
+        });
         const execAt = this.now();
         entry.lastAttemptAt = execAt;
         this.ledger.lastRunAt = execAt;
-
         const abortCtrl = new AbortController();
         this.activeAborts.set(abortCtrl, slot);
-        let outcome: AntigravityWarmupExecuteResult;
+        const recorded = new Set<AntigravityQuotaChannel>();
+        const recordIfValid = (ch: AntigravityQuotaChannel, outcome: AntigravityWarmupExecuteResult): void => {
+          if (!this.isSlotGenerationCurrent(slot, slotGen, abortCtrl) || recorded.has(ch)) return;
+          recorded.add(ch);
+          const resolved = resolvedByChannel.get(ch);
+          this.recordChannelOutcome(
+            pool,
+            slot,
+            entry,
+            ch,
+            view.quota!,
+            resolved?.requestedModel,
+            resolved?.requestedEffort,
+            outcome,
+            this.now(),
+          );
+        };
+        const executeBatch = this.deps.executeBatch ?? runAntigravityWarmupBatch;
+        let batchRes: AntigravityWarmupBatchExecuteResult;
         try {
-          outcome = await execute({
+          batchRes = await executeBatch({
             account: accountEnv,
             cliPath,
             cwd,
             prompt: promptText,
-            channel: ch,
-            requestedModelId: requestedModel,
-            requestedEffort,
+            channels: requests,
+            interChannelDelayMs: () => this.rollInterChannelDelayMs(),
             signal: abortCtrl.signal,
             ...(this.deps.quota ? { quota: this.deps.quota } : {}),
+            onChannelComplete: recordIfValid,
           });
         } finally {
           this.activeAborts.delete(abortCtrl);
         }
+        for (const ch of toRun) {
+          const outcome = batchRes[ch];
+          if (outcome) recordIfValid(ch, outcome);
+        }
+      } else {
+        const execute = this.deps.executePrompt!;
+        for (const ch of toRun) {
+          if (!this.isSlotGenerationCurrent(slot, slotGen)) break;
+          const resolved = resolvedByChannel.get(ch)!;
+          const execAt = this.now();
+          entry.lastAttemptAt = execAt;
+          this.ledger.lastRunAt = execAt;
 
-        const finishAt = this.now();
-        if (outcome.outcome === 'ok') {
-          anySuccess = true;
-          entry.lastSuccessAt = finishAt;
-          const prevResetsAt = view.quota.windows.find((w) => w.channel === ch && w.window === 'weekly')?.resetsAt;
-          const nextChLedger: AntigravityWarmupChannelLedger = {
-            ...entry.channels[ch],
-            lastWarmedAt: finishAt,
-            lastResult: {
+          const abortCtrl = new AbortController();
+          this.activeAborts.set(abortCtrl, slot);
+          let outcome: AntigravityWarmupExecuteResult;
+          try {
+            outcome = await execute({
+              account: accountEnv,
+              cliPath,
+              cwd,
+              prompt: promptText,
               channel: ch,
-              outcome: 'ok',
-              modelId: outcome.modelId,
-              ...(outcome.effort ? { effort: outcome.effort } : {}),
-              at: finishAt,
-            },
-          };
-          if (prevResetsAt && prevResetsAt > finishAt) nextChLedger.lastWarmedResetsAt = prevResetsAt;
-          else delete nextChLedger.lastWarmedResetsAt;
-          entry.channels[ch] = nextChLedger;
-        } else if (outcome.outcome === 'skipped-no-model') {
-          entry.channels[ch] = {
-            ...entry.channels[ch],
-            lastResult: { channel: ch, outcome: 'skipped-no-model', at: finishAt },
-          };
-        } else {
-          if (outcome.authRequired) pool.noteAuthRequired?.(slot);
-          if (outcome.restricted) pool.markRestricted?.(slot);
-          entry.channels[ch] = {
-            ...entry.channels[ch],
-            lastResult: {
-              channel: ch,
-              outcome: 'error',
-              ...(requestedModel ? { modelId: requestedModel } : {}),
-              ...(requestedEffort ? { effort: requestedEffort } : {}),
-              at: finishAt,
-              error: outcome.error,
-            },
-          };
-          if (outcome.restricted) {
-            this.persistLedger();
-            this.notifyStatus();
+              requestedModelId: resolved.requestedModel,
+              requestedEffort: resolved.requestedEffort,
+              signal: abortCtrl.signal,
+              ...(this.deps.quota ? { quota: this.deps.quota } : {}),
+            });
+          } finally {
+            this.activeAborts.delete(abortCtrl);
+          }
+
+          if (!this.isSlotGenerationCurrent(slot, slotGen, abortCtrl)) break;
+          this.recordChannelOutcome(
+            pool,
+            slot,
+            entry,
+            ch,
+            view.quota,
+            resolved.requestedModel,
+            resolved.requestedEffort,
+            outcome,
+            this.now(),
+          );
+          if (outcome.outcome === 'error' && (outcome.restricted || outcome.authRequired)) {
             break;
           }
-        }
-        this.persistLedger();
-        this.notifyStatus();
-      }
-
-      if (anySuccess && !this.disposed) {
-        // 预热完成后立即查一次 /usage：拿回最新 started 的 7d resetsAt 并写进台账，防止同周期再误触发
-        const refreshed = await this.querySlotAccount(pool, slot, true);
-        if (refreshed.status === 'ready' && refreshed.quota) {
-          const checkNow = this.now();
-          for (const ch of toRun) {
-            const chEntry = entry.channels[ch];
-            if (!chEntry || chEntry.lastResult?.outcome !== 'ok') continue;
-            const weekly = refreshed.quota.windows.find((w) => w.channel === ch && w.window === 'weekly');
-            if (!weekly) continue;
-            const updated: AntigravityWarmupChannelLedger = {
-              ...chEntry,
-              lastObservedResetsAt: weekly.resetsAt,
-              lastObservedRemaining: weekly.remainingFraction,
-              lastResult: {
-                ...chEntry.lastResult,
-                ...(weekly.resetsAt && weekly.resetsAt > checkNow ? { weeklyResetsAt: weekly.resetsAt } : {}),
-              },
-            };
-            if (weekly.resetsAt && weekly.resetsAt > checkNow) updated.lastWarmedResetsAt = weekly.resetsAt;
-            else delete updated.lastWarmedResetsAt;
-            entry.channels[ch] = updated;
-          }
-          this.persistLedger();
         }
       }
     } finally {
@@ -783,31 +1212,24 @@ export class AntigravityWarmupService {
     if (explicitDelayMs === undefined) {
       const pool = this.deps.getPool();
       const snap = pool.snapshot();
+      this.ensurePlansForSnapshot(settings, snap, now);
       const slots = this.targetSlots(settings, snap);
+      let earliestSlotAt: number | undefined;
       for (const slot of slots) {
         const view = snap.accounts.find((a) => a.slot === slot);
-        if (!view?.quota) {
-          const entry = this.ledger.accounts[slot];
-          if (!entry) continue;
-          for (const ch of ANTIGRAVITY_WARMUP_CHANNELS) {
-            if (settings.channels[ch]?.enabled === false) continue;
-            const chLedger = entry.channels[ch];
-            const knownReset = chLedger?.lastObservedResetsAt ?? chLedger?.lastWarmedResetsAt;
-            if (knownReset !== undefined && knownReset > now) {
-              const wake = Math.max(now + MIN_WAKE_DELAY_MS, knownReset + RESET_WAKE_JITTER_MS);
-              if (wake < targetAt) targetAt = wake;
-            }
-          }
-          continue;
+        const wake = this.slotAutoWakeAt(slot, view, settings, now);
+        if (wake !== undefined && (earliestSlotAt === undefined || wake < earliestSlotAt)) {
+          earliestSlotAt = wake;
         }
-        for (const ch of ANTIGRAVITY_WARMUP_CHANNELS) {
-          if (settings.channels[ch]?.enabled === false) continue;
-          const res = evaluateChannelWarmupNeed(ch, view.quota, this.ledger.accounts[slot]?.channels[ch], now);
-          if (res.nextWakeAt !== undefined) {
-            const wake = Math.max(now + MIN_WAKE_DELAY_MS, res.nextWakeAt + RESET_WAKE_JITTER_MS);
-            if (wake < targetAt) targetAt = wake;
-          }
-        }
+      }
+      if (earliestSlotAt !== undefined) {
+        const gatedWake = Math.max(
+          earliestSlotAt,
+          this.startupEarliestAt ?? 0,
+          this.ledger.nextGlobalAutoAt ?? 0,
+        );
+        const clamped = Math.max(now + MIN_WAKE_DELAY_MS, gatedWake);
+        if (clamped < targetAt) targetAt = clamped;
       }
     }
 
@@ -828,6 +1250,7 @@ export class AntigravityWarmupService {
     for (const ctrl of this.activeAborts.keys()) ctrl.abort();
     this.activeAborts.clear();
     this.pendingAutoSlots.clear();
+    this.authRecheckAt.clear();
     this.queryingSlots.clear();
     this.queueBySlot.clear();
     this.listeners.clear();

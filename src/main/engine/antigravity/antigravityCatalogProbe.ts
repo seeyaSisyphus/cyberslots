@@ -1,6 +1,10 @@
 import type { SessionConfigOption } from '@agentclientprotocol/sdk';
 
-import { antigravityCanonicalModelId, antigravityEffortFromModelId } from '@shared/antigravity';
+import {
+  antigravityCanonicalModelId,
+  antigravityEffortFromModelId,
+  type AntigravityCatalogModelView,
+} from '@shared/antigravity';
 
 import { log } from '../../log/logger';
 import { sleep } from '../../util/async';
@@ -123,8 +127,8 @@ function variantEffortsForModel(
   let firstEffort: string | undefined;
   let displayName: string | undefined;
   for (const item of advertised) {
-    if (!item.modelId || antigravityCanonicalModelId(item.modelId, sourceIds) !== slug) continue;
-    if (!displayName && item.name) displayName = modelNameWithoutEffort(item.name);
+    if (!item || typeof item.modelId !== 'string' || !item.modelId || antigravityCanonicalModelId(item.modelId, sourceIds) !== slug) continue;
+    if (!displayName && typeof item.name === 'string' && item.name) displayName = modelNameWithoutEffort(item.name);
     const effort = antigravityEffortFromModelId(item.modelId, sourceIds);
     if (!effort) continue;
     if (!firstEffort) firstEffort = effort;
@@ -139,17 +143,74 @@ function variantEffortsForModel(
 
 /** 没有 model configOptions 时的兜底：把 availableModels 的 variant 矩阵按基名折叠。 */
 export function fallbackModelOptions(availableModels: ReadonlyArray<{ modelId: string; name?: string }>): Array<{ slug: string; name?: string }> {
-  const ids = availableModels.map((model) => model.modelId).filter(Boolean);
+  const ids = availableModels
+    .map((model) => (model && typeof model.modelId === 'string' ? model.modelId : ''))
+    .filter(Boolean);
   const seen = new Set<string>();
   const out: Array<{ slug: string; name?: string }> = [];
   for (const model of availableModels) {
-    if (!model.modelId) continue;
+    if (!model || typeof model.modelId !== 'string' || !model.modelId) continue;
     const slug = antigravityCanonicalModelId(model.modelId, ids);
     if (seen.has(slug)) continue;
     seen.add(slug);
-    out.push({ slug, ...(model.name ? { name: model.name } : {}) });
+    out.push({ slug, ...(typeof model.name === 'string' && model.name ? { name: model.name } : {}) });
   }
   return out;
+}
+
+/** 从 ACP `session/new` 响应中直接提取标准化模型目录（供目录探针与单进程预热共用）。 */
+export function extractAntigravityCatalogFromSession(session: {
+  configOptions?: SessionConfigOption[] | null;
+  models?: { availableModels?: ReadonlyArray<{ modelId: string; name?: string }> | null; currentModelId?: string | null } | null;
+}): {
+  models: AntigravityCatalogModelView[];
+  hasVariantMatrix: boolean;
+  initialModel: string;
+} {
+  const configOptions = Array.isArray(session?.configOptions) ? session.configOptions : [];
+  const configModels = canonicalModelOptions(configOptions);
+  const advertised = Array.isArray(session?.models?.availableModels) ? session.models.availableModels : [];
+  const sourceModels: Array<{ slug: string; name?: string; description?: string }> =
+    configModels.length ? configModels : fallbackModelOptions(advertised);
+  const sourceIds = sourceModels.map((model) => model.slug);
+  const initialModel = antigravityCanonicalModelId(
+    str(configOption(configOptions, 'model')?.currentValue) ?? str(session?.models?.currentModelId) ?? '',
+    sourceIds,
+  );
+  const initialThinking = thinkingOf(configOptions);
+  const hasVariantMatrix = advertised.some(
+    (item) =>
+      Boolean(item && typeof item.modelId === 'string' && item.modelId) &&
+      antigravityEffortFromModelId(item.modelId, sourceIds) !== undefined,
+  );
+  const models: AntigravityCatalogModelView[] = sourceModels.slice(0, MAX_MODELS).map((model) => {
+    const variant = hasVariantMatrix ? variantEffortsForModel(model.slug, advertised, sourceIds) : undefined;
+    const hasVariantEfforts = Boolean(variant && variant.efforts.length > 0);
+    const displayName = model.name ? modelNameWithoutEffort(model.name) : variant?.displayName;
+    const efforts = hasVariantEfforts
+      ? variant!.efforts
+      : model.slug === initialModel
+        ? [...initialThinking.efforts]
+        : [];
+    const defaultEffort = hasVariantEfforts
+      ? (variant!.firstEffort ??
+        (model.slug === initialModel &&
+        initialThinking.defaultEffort &&
+        variant!.efforts.includes(initialThinking.defaultEffort)
+          ? initialThinking.defaultEffort
+          : undefined))
+      : model.slug === initialModel
+        ? initialThinking.defaultEffort
+        : undefined;
+    return {
+      slug: model.slug,
+      ...(displayName ? { displayName } : {}),
+      ...(model.description ? { description: model.description } : {}),
+      efforts,
+      ...(defaultEffort ? { defaultEffort } : {}),
+    };
+  });
+  return { models, hasVariantMatrix, initialModel };
 }
 
 export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions = {}): Promise<AntigravityCatalogProbeResult> {
@@ -209,52 +270,12 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
         clientInfo: { name: 'CyberSlots', version: '0.1.0' },
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       }), 'initialize');
-      const initVersion =
-        (isRecord(initResult) && isRecord(initResult.agentInfo) ? str(initResult.agentInfo.version) : undefined) ??
-        knownVersion;
+      const initVersion = str(initResult?.agentInfo?.version) ?? knownVersion;
       const session = await deadline(acpProcess.connection.newSession({ cwd: options.cwd ?? process.cwd(), mcpServers: [] }), 'session/new');
       // 模型身份取 configOptions.model 的 canonical 基名；availableModels 是
       // 「基名 × 深度」矩阵：一旦矩阵已带 variant 后缀（agy 1.5.x 常态），直接从中提取
       // 全部模型的 efforts 与默认档，免去逐模型 set_model + loadSession 的高频空转风暴。
-      const configModels = canonicalModelOptions(session.configOptions ?? []);
-      const advertised = session.models?.availableModels ?? [];
-      const sourceModels: Array<{ slug: string; name?: string; description?: string }> =
-        configModels.length ? configModels : fallbackModelOptions(advertised);
-      const sourceIds = sourceModels.map((model) => model.slug);
-      const initialModel = antigravityCanonicalModelId(
-        str(configOption(session.configOptions ?? [], 'model')?.currentValue) ?? session.models?.currentModelId ?? '',
-        sourceIds,
-      );
-      const initialThinking = thinkingOf(session.configOptions ?? []);
-      const hasVariantMatrix = advertised.some(
-        (item) => Boolean(item.modelId) && antigravityEffortFromModelId(item.modelId, sourceIds) !== undefined,
-      );
-      const models = sourceModels.slice(0, MAX_MODELS).map((model) => {
-        const variant = hasVariantMatrix ? variantEffortsForModel(model.slug, advertised, sourceIds) : undefined;
-        const displayName = model.name ? modelNameWithoutEffort(model.name) : variant?.displayName;
-        const efforts = variant
-          ? variant.efforts
-          : model.slug === initialModel
-            ? [...initialThinking.efforts]
-            : [];
-        const defaultEffort = variant
-          ? (variant.firstEffort ??
-            (model.slug === initialModel &&
-            initialThinking.defaultEffort &&
-            variant.efforts.includes(initialThinking.defaultEffort)
-              ? initialThinking.defaultEffort
-              : undefined))
-          : model.slug === initialModel
-            ? initialThinking.defaultEffort
-            : undefined;
-        return {
-          slug: model.slug,
-          ...(displayName ? { displayName } : {}),
-          ...(model.description ? { description: model.description } : {}),
-          efforts,
-          ...(defaultEffort ? { defaultEffort } : {}),
-        };
-      });
+      const { models, hasVariantMatrix, initialModel } = extractAntigravityCatalogFromSession(session);
       if (!hasVariantMatrix) {
         for (const model of models) {
           try {
@@ -297,7 +318,9 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
         compatAudit.record('antigravity', 'rejected-method', 'catalog session/close failed', error instanceof Error ? error.message : String(error));
       });
       if (generations.get(cliIdentity) === currentGeneration) {
-        rememberAntigravityCatalog(models, cliIdentity, initVersion);
+        if (models.length > 0 || !getAntigravityCatalog(cliIdentity)) {
+          rememberAntigravityCatalog(models, cliIdentity, initVersion);
+        }
         failedAt.delete(cliIdentity);
       }
       log.info('engine.antigravity', 'catalog probe ok', { cliIdentity, models: models.length });

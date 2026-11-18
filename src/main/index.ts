@@ -53,6 +53,7 @@ import {
 } from './quitGuard';
 import { QuitFlow, mainWindowCloseAction } from './quitFlow';
 import { engineCliUpdateQueued, engineCliUpdateRunning } from './engine/engineCliUpdate';
+import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { defaultAntigravityWarmupSettings } from '@shared/antigravityWarmup';
 import { isBackgroundRunning } from '@shared/boardSessions';
 import { projectQueuedAttachments } from '@shared/mobileAttachmentPolicy';
@@ -1014,7 +1015,20 @@ function startApp(): void {
             notificationCenter().markReadForRequest(env.sessionId, ev.requestId);
           } else if (ev.type === 'turn.ended' || ev.type === 'session.contextLost') {
             notificationCenter().markReadForKind(env.sessionId, 'question');
-            if (ev.type === 'turn.ended') xagent?.onParentTurnEnded(env.sessionId);
+            if (ev.type === 'turn.ended') {
+              xagent?.onParentTurnEnded(env.sessionId);
+              if (
+                ev.stopReason !== 'error' &&
+                ev.stopReason !== 'cancelled' &&
+                ev.stopReason !== 'interrupted' &&
+                ev.userStopped !== true
+              ) {
+                const meta = sessions?.metaOf(env.sessionId);
+                if (meta && antigravityAccountPoolSupported(meta.engine)) {
+                  antigravityWarmup.noteSlotModelUsed(meta.antigravityAccountSlot ?? 1, ev.resolvedModel ?? meta.modelId);
+                }
+              }
+            }
           }
         } catch (err) {
           log.warn('remote', 'notification tap event failed', { sessionId: env?.sessionId, type: env?.event?.type }, err instanceof Error ? err : undefined);

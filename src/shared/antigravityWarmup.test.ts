@@ -12,9 +12,12 @@ import {
   antigravityWarmupConfiguredAccounts,
   antigravityWarmupOutcomeMeta,
   antigravityWarmupTargetSlots,
+  computeWarmupSlotAutoWakeAt,
   defaultAntigravityWarmupSettings,
   effectiveWarmupPrompt,
   evaluateChannelWarmupNeed,
+  hasDueWarmupChannelReset,
+  isWarmedInObservedCycle,
   mergeAntigravityWarmupPatch,
   resolveWarmupChannelSelection,
   sanitizeAntigravityWarmup,
@@ -210,6 +213,88 @@ describe('antigravityWarmup shared helpers', () => {
       outcome: 'skipped-cooldown',
       nextWakeAt: NOW + 3_600_000,
     });
+
+    // 无立即回查场景：休眠预热只记 lastWarmedAt，随后 7d 窗口内首次观测到 resetsAt 归属本周期并跳过重复预热
+    const full7dReset = NOW + 7 * 86_400_000;
+    const delayedCheckQuota = {
+      queriedAt: NOW + 3_600_000,
+      windows: [
+        { channel: 'gemini' as const, window: '5h' as const, remainingFraction: 1 },
+        { channel: 'gemini' as const, window: 'weekly' as const, remainingFraction: 1, resetsAt: full7dReset },
+      ],
+    };
+    expect(isWarmedInObservedCycle({ lastWarmedAt: NOW }, full7dReset)).toBe(true);
+    expect(evaluateChannelWarmupNeed('gemini', delayedCheckQuota, { lastWarmedAt: NOW }, NOW + 3_600_000)).toEqual({
+      action: 'skip',
+      outcome: 'skipped-cooldown',
+      nextWakeAt: full7dReset,
+    });
+    // 若跨过 7d+1h 到了下一周的新周期，则不再归属旧次预热
+    const nextCycleReset = NOW + 14 * 86_400_000;
+    expect(isWarmedInObservedCycle({ lastWarmedAt: NOW }, nextCycleReset)).toBe(false);
+    expect(isWarmedInObservedCycle({ lastWarmedAt: NOW, lastWarmedResetsAt: full7dReset }, nextCycleReset)).toBe(false);
+
+    // 7d+1h 精确边界、服务端 ±5m 动态抖动容差与已绑定不同周期（lastWarmedResetsAt > lastWarmedAt）隔离
+    const exactWindowEdge = NOW + 7 * 86_400_000 + 3_600_000;
+    expect(isWarmedInObservedCycle({ lastWarmedAt: NOW }, exactWindowEdge)).toBe(true);
+    expect(isWarmedInObservedCycle({ lastWarmedAt: NOW }, exactWindowEdge + 1)).toBe(false);
+    expect(isWarmedInObservedCycle({ lastWarmedAt: NOW, lastWarmedResetsAt: NOW - 1_000 }, full7dReset)).toBe(true);
+    expect(isWarmedInObservedCycle({ lastWarmedAt: NOW, lastWarmedResetsAt: full7dReset }, NOW + 5 * 86_400_000)).toBe(false);
+    expect(isWarmedInObservedCycle({ lastWarmedAt: NOW, lastWarmedResetsAt: full7dReset }, full7dReset + 60_000)).toBe(true);
+
+    // 跨周期边缘：旧周期结束前 2 分钟刚用过（命中 5m JUST_WARMED_GUARD_MS），新周期 resetsAt 已推进到 7d 后时，
+    // nextWakeAt 只能延迟到 5m 保护窗结束，绝不能直接推到 7d 后跳过整个新周期
+    const newCycleQuota = {
+      queriedAt: NOW,
+      windows: [
+        { channel: 'gemini' as const, window: '5h' as const, remainingFraction: 1 },
+        { channel: 'gemini' as const, window: 'weekly' as const, remainingFraction: 1, resetsAt: full7dReset },
+      ],
+    };
+    expect(
+      evaluateChannelWarmupNeed(
+        'gemini',
+        newCycleQuota,
+        { lastWarmedAt: NOW - 2 * 60_000, lastWarmedResetsAt: NOW - 60_000 },
+        NOW,
+      ),
+    ).toEqual({
+      action: 'skip',
+      outcome: 'skipped-cooldown',
+      nextWakeAt: NOW - 2 * 60_000 + 5 * 60_000,
+    });
+
+    // hasDueWarmupChannelReset：若过 resetAt 后查到的 weekly 仍 < 99.9%（上游未翻新），不阻塞重刷；满额则 6h 内免强刷
+    const defSettings = defaultAntigravityWarmupSettings();
+    expect(
+      hasDueWarmupChannelReset(
+        { gemini: { lastObservedResetsAt: NOW - 60_000 } },
+        { queriedAt: NOW - 10_000, windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 0.5, resetsAt: NOW - 60_000 }] },
+        defSettings,
+        NOW,
+      ),
+    ).toBe(true);
+    expect(
+      hasDueWarmupChannelReset(
+        { gemini: { lastObservedResetsAt: NOW - 60_000 } },
+        { queriedAt: NOW - 10_000, windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 1, resetsAt: NOW - 60_000 }] },
+        defSettings,
+        NOW,
+      ),
+    ).toBe(false);
+
+    // computeWarmupSlotAutoWakeAt：离线 >24h 的陈旧 plannedWakeAt 让位于新掷的 nextAutoAt
+    expect(
+      computeWarmupSlotAutoWakeAt(
+        { gemini: { plannedWakeAt: NOW - 30 * 3_600_000 } },
+        NOW + 45 * 60_000,
+        { slot: 1, isolated: false, status: 'unknown' },
+        defSettings,
+        NOW,
+        undefined,
+        6 * 3_600_000,
+      ),
+    ).toBe(NOW + 45 * 60_000);
   });
 
   it('派生 wire 目录、目标账号交集与结果标签口径在双端一致', () => {
