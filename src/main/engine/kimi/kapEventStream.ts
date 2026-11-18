@@ -2,7 +2,7 @@
  * Kimi KAP 主线程事件路由、工具卡派发、压缩合成回合、goal 状态同步与用量账本。
  */
 
-import type { GoalInfo, KimiCatalogModel, PermissionMode } from '@shared/types';
+import type { GoalInfo, KimiCatalogModel, PermissionMode, UsageInfo } from '@shared/types';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
 import { L } from '../../i18n';
 import {
@@ -43,7 +43,7 @@ import {
   resolveKapContextUpdate,
   type KapContextUpdateInput,
 } from './kapCommon';
-import { TurnUsageAccumulator } from '../turnUsage';
+import { TurnUsageAccumulator, bucketsToBreakdown } from '../turnUsage';
 import { BG_WAIT_TITLE_RE, KAP_MAIN_AGENT_ID, type KapSubagentEvents } from './kapSubagentEvents';
 import { type KapToolView } from './kapToolView';
 import {
@@ -128,6 +128,8 @@ export class KapEventStream {
   lastCtx: { used: number; size: number } | undefined;
 
   private readonly turnUsages = new Map<number, TurnUsageAccumulator>();
+  private readonly settledUsageTurns = new Set<number>();
+  private readonly backgroundUsage: TurnUsageAccumulator;
   private readonly knownEngineTurns = new Map<number, number>();
   private readonly planToolCalls = new Set<string>();
   private readonly notifyToolCalls = new Set<string>();
@@ -145,6 +147,7 @@ export class KapEventStream {
   ) {
     this.dialectCensus = dialectCensus;
     this.usageProfile = usageProfile;
+    this.backgroundUsage = new TurnUsageAccumulator({ profile: this.usageProfile });
     this.turnSettlement =
       turnSettlement ?? new TurnSettlementController(DEFAULT_KIMI_TURN_SETTLEMENT_PROFILE, kernel);
     this.compaction = new CompactionKernelController(
@@ -157,6 +160,7 @@ export class KapEventStream {
     this.planToolCalls.clear();
     this.notifyToolCalls.clear();
     this.turnUsages.clear();
+    this.settledUsageTurns.clear();
     this.knownEngineTurns.clear();
     this.compaction.submit({ kind: 'compaction.control', op: 'reset' });
   }
@@ -166,6 +170,7 @@ export class KapEventStream {
   }
 
   resetTurnUsage(turnId: number): void {
+    this.settledUsageTurns.delete(turnId);
     const usage = new TurnUsageAccumulator({ profile: this.usageProfile });
     this.turnUsages.set(turnId, usage);
     this.setUsageContext(usage);
@@ -175,13 +180,29 @@ export class KapEventStream {
     this.syncUsageContext(undefined, turnId);
     const usage = this.usageForTurn(turnId).finish();
     this.turnUsages.delete(turnId);
+    this.settledUsageTurns.add(turnId);
+    while (this.settledUsageTurns.size > 128) {
+      const oldest = this.settledUsageTurns.values().next().value;
+      if (oldest === undefined) break;
+      this.settledUsageTurns.delete(oldest);
+    }
     return usage;
   }
 
-  snapshotInFlightUsage(): InFlightUsageSnapshot | null {
-    const turnId = this.latestOpenTurn() ?? this.host.getTurnId();
-    this.syncUsageContext(undefined, turnId);
-    return this.usageForTurn(turnId).snapshot();
+  takeBackgroundUsage(): UsageInfo | undefined {
+    return this.backgroundUsage.takeBackground();
+  }
+
+  snapshotInFlightUsage(turnId?: number): InFlightUsageSnapshot | null {
+    if (turnId !== undefined && turnId > 0) {
+      const acc = this.turnUsages.get(turnId);
+      if (!acc) return null;
+      this.syncUsageContext(undefined, turnId);
+      return acc.snapshot();
+    }
+    const targetTurnId = this.latestOpenTurn() ?? this.host.getTurnId();
+    this.syncUsageContext(undefined, targetTurnId);
+    return this.usageForTurn(targetTurnId).snapshot();
   }
 
   syncUsageContext(input?: KapContextUpdateInput, turnId = this.currentTurn()): void {
@@ -199,15 +220,18 @@ export class KapEventStream {
 
   addStepUsage(u: Json | undefined, opts?: { calls?: number; model?: string }, turnId = this.currentTurn()): void {
     if (!u) return;
-    this.usageForTurn(turnId).addRaw(
-      {
-        input: Number(u.inputOther ?? 0),
-        cacheRead: Number(u.inputCacheRead ?? 0),
-        cacheWrite: Number(u.inputCacheCreation ?? 0),
-        output: Number(u.output ?? 0),
-      },
-      opts,
-    );
+    const raw = {
+      input: Number(u.inputOther ?? 0),
+      cacheRead: Number(u.inputCacheRead ?? 0),
+      cacheWrite: Number(u.inputCacheCreation ?? 0),
+      output: Number(u.output ?? 0),
+    };
+    if (!this.turnUsages.has(turnId) && this.settledUsageTurns.has(turnId)) {
+      const b = bucketsToBreakdown(raw, this.backgroundUsage.controller.currentProfile.rawInputIncludesCache);
+      this.backgroundUsage.addBackground(b, opts);
+      return;
+    }
+    this.usageForTurn(turnId).addRaw(raw, opts);
   }
 
   emitGoal(raw: Json | null | undefined): void {

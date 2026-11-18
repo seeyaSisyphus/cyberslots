@@ -15,8 +15,9 @@ import {
   type TurnFileStat,
   type WriteIntent,
 } from './changeTrackerTypes';
-import { shellPathMatches, type EditReceipt } from './fileMutationRisk';
-import { gitBlobHashHex, type ShadowGit } from './shadowGit';
+import { shellPathMatches, applyPatchReceipt, type EditReceipt } from './fileMutationRisk';
+import { gitBlobHashHex, type ShadowGit, type ShadowOpContext } from './shadowGit';
+import { generateTraceId, shadowEventBus } from './shadowGitObserver';
 
 export interface TurnScanHost {
   shadow: ShadowGit;
@@ -42,6 +43,18 @@ export interface TurnScanHost {
   isGitInvisible(root: string, abs: string): boolean;
 }
 
+type VerifyVerdict =
+  | { verdict: 'match' }
+  | { verdict: 'mismatch' }
+  | { verdict: 'unknown'; reason: string };
+
+interface VerifySummary {
+  verifiedCount: number;
+  mismatchCount: number;
+  unknownCount: number;
+  unknownByReason: Record<string, number>;
+}
+
 /** E2 内容回执链的「预测-实际」精确校验。 */
 async function verifyReceiptChain(
   host: TurnScanHost,
@@ -49,49 +62,94 @@ async function verifyReceiptChain(
   before: string,
   rel: string,
   afterHash: string | null,
+  rawStatus: 'added' | 'modified' | 'deleted' | undefined,
+  oldHashNull: boolean,
   pending: PendingTurn | undefined,
   fileToolWindows: Array<{ start: number; end: number }>,
   budget: { used: number },
-): Promise<'match' | 'mismatch' | 'unknown'> {
-  if (!pending || pending.opaqueWrites) return 'unknown';
-  if (!afterHash || (afterHash.length !== 40 && afterHash.length !== 64)) return 'unknown';
-  if (pending.receiptless?.has(rel)) return 'unknown';
-  if (pending.receiptDropped?.has(rel)) return 'unknown';
+): Promise<VerifyVerdict> {
+  if (!pending) return { verdict: 'unknown', reason: 'no-pending' };
+  if (pending.opaqueWrites) return { verdict: 'unknown', reason: 'opaque-writes' };
+  if (!afterHash || (afterHash.length !== 40 && afterHash.length !== 64)) {
+    return { verdict: 'unknown', reason: 'missing-after-hash' };
+  }
+  if (pending.receiptless?.has(rel)) return { verdict: 'unknown', reason: 'no-receipt' };
+  if (pending.receiptDropped?.has(rel)) return { verdict: 'unknown', reason: 'receipt-dropped' };
   const all = pending.receipts?.get(rel);
-  if (!all || all.length === 0) return 'unknown';
+  if (!all || all.length === 0) return { verdict: 'unknown', reason: 'no-receipt' };
   const times = host.changedInFileToolWindow(root, rel, fileToolWindows);
-  if (times && !shellPathMatches(pending.shellNamed ?? new Set<string>(), rel)) return 'unknown';
+  if (times && !shellPathMatches(pending.shellNamed ?? new Set<string>(), rel)) {
+    return { verdict: 'unknown', reason: 'shell-window-overlap' };
+  }
   const healthy = (list: EditReceipt[]): EditReceipt[] =>
     list.filter((r) => (pending.toolStatus?.get(r.toolCallId) ?? 'success') !== 'failed');
   const receipts = healthy(all);
-  if (receipts.length !== all.length || receipts.length === 0) return 'unknown';
+  if (receipts.length !== all.length || receipts.length === 0) {
+    return { verdict: 'unknown', reason: 'failed-tool' };
+  }
   let content: string | null = null;
+  let deterministic = true;
+  let allowNoTrailingNewline = false;
   for (const receipt of receipts) {
     if (receipt.kind === 'full') {
       content = receipt.newText;
+      allowNoTrailingNewline = !!receipt.allowNoTrailingNewline;
       continue;
     }
     if (content === null) {
-      if (budget.used >= MAX_RECEIPT_BASE_READS) return 'unknown';
+      if (budget.used >= MAX_RECEIPT_BASE_READS) return { verdict: 'unknown', reason: 'read-budget' };
       budget.used += 1;
       const base = await host.shadow.showBytes(root, before, join(root, rel));
-      if (!base) return 'unknown';
-      const decoded = base.toString('utf8');
-      if (!Buffer.from(decoded, 'utf8').equals(base)) return 'unknown';
-      content = decoded;
+      if (!base) {
+        if (receipt.kind === 'patch' && rawStatus === 'added' && oldHashNull) {
+          content = '';
+        } else {
+          return { verdict: 'unknown', reason: 'base-unreadable' };
+        }
+      } else {
+        const decoded = base.toString('utf8');
+        if (!Buffer.from(decoded, 'utf8').equals(base)) return { verdict: 'unknown', reason: 'non-utf8' };
+        content = decoded;
+      }
     }
-    if (!receipt.oldText || countOccurrences(content, receipt.oldText) !== 1) return 'unknown';
-    content = content.replace(receipt.oldText, () => receipt.newText);
+    if (receipt.kind === 'patch') {
+      if (!receipt.patch) return { verdict: 'unknown', reason: 'patch-unapplicable' };
+      const patched = applyPatchReceipt(content, receipt.patch);
+      if (patched === null) return { verdict: 'unknown', reason: 'patch-unapplicable' };
+      content = patched;
+      if (receipt.allowNoTrailingNewline) allowNoTrailingNewline = true;
+      continue;
+    }
+    if (!receipt.oldText) return { verdict: 'unknown', reason: 'replay-unapplicable' };
+    const count = countOccurrences(content, receipt.oldText);
+    if (count === 0) return { verdict: 'unknown', reason: 'replay-unapplicable' };
+    if (receipt.kind === 'replaceAll') {
+      content = content.split(receipt.oldText).join(receipt.newText);
+    } else if (count === 1) {
+      content = content.replace(receipt.oldText, () => receipt.newText);
+    } else {
+      // 未显式声明 replace_all 但出现多次：尝试全量替换，仅 hash 命中才认可，不命中保守退回 unknown。
+      deterministic = false;
+      content = content.split(receipt.oldText).join(receipt.newText);
+    }
   }
-  if (content === null) return 'unknown';
-  if (pending.opaqueWrites || pending.receiptless?.has(rel)) return 'unknown';
+  if (content === null) return { verdict: 'unknown', reason: 'no-receipt' };
+  if (pending.opaqueWrites) return { verdict: 'unknown', reason: 'opaque-writes' };
+  if (pending.receiptless?.has(rel)) return { verdict: 'unknown', reason: 'no-receipt' };
   const latest = pending.receipts?.get(rel) ?? [];
-  if (latest.length !== all.length || healthy(latest).length !== latest.length) return 'unknown';
-  const algo = afterHash.length === 64 ? 'sha256' : 'sha1';
-  for (const candidate of blobHashCandidates(content)) {
-    if (gitBlobHashHex(Buffer.from(candidate, 'utf8'), algo) === afterHash) return 'match';
+  if (latest.length !== all.length || healthy(latest).length !== latest.length) {
+    return { verdict: 'unknown', reason: 'concurrent-change' };
   }
-  return 'mismatch';
+  const algo = afterHash.length === 64 ? 'sha256' : 'sha1';
+  const candidates = new Set(blobHashCandidates(content));
+  if (allowNoTrailingNewline && content.endsWith('\n')) {
+    for (const alt of blobHashCandidates(content.slice(0, -1))) candidates.add(alt);
+  }
+  for (const candidate of candidates) {
+    if (gitBlobHashHex(Buffer.from(candidate, 'utf8'), algo) === afterHash) return { verdict: 'match' };
+  }
+  if (!deterministic) return { verdict: 'unknown', reason: 'ambiguous-replace' };
+  return { verdict: 'mismatch' };
 }
 
 /** 回合统计（冻结「本回合」口径）。 */
@@ -104,21 +162,30 @@ async function collectTurnStats(
   tiers: Map<string, EvidenceLevel>,
   pending: PendingTurn | undefined,
   fileToolWindows: Array<{ start: number; end: number }>,
-): Promise<{ stats: Record<string, TurnFileStat>; mismatch: Set<string> }> {
-  const raw = await host.shadow.diffRawBetween(root, before, after, files);
-  const numChecked = await host.shadow.diffNumstatBetweenChecked(root, before, after, files, {
-    ignoreCrAtEol: true,
-  });
+  ctx?: ShadowOpContext,
+): Promise<{ stats: Record<string, TurnFileStat>; mismatch: Set<string>; verify: VerifySummary }> {
+  const raw = await host.shadow.diffRawBetween(root, before, after, files, ctx);
+  const numChecked = await host.shadow.diffNumstatBetweenChecked(
+    root,
+    before,
+    after,
+    files,
+    { ignoreCrAtEol: true },
+    ctx,
+  );
   const num = numChecked.changes;
   const numOk = numChecked.ok;
   const safe = files.filter((rel) => !UNSAFE_FORMAT_EXTENSIONS.has(extname(rel).toLowerCase()));
   const semChecked =
     safe.length > 0
-      ? await host.shadow.diffNumstatBetweenChecked(root, before, after, safe, {
-          ignoreWhitespace: true,
-          ignoreBlankLines: true,
-          ignoreCrAtEol: true,
-        })
+      ? await host.shadow.diffNumstatBetweenChecked(
+          root,
+          before,
+          after,
+          safe,
+          { ignoreWhitespace: true, ignoreBlankLines: true, ignoreCrAtEol: true },
+          ctx,
+        )
       : { ok: true, changes: new Map<string, { adds: number; dels: number }>() };
   const sem = semChecked.changes;
   const semOk = safe.length === 0 ? true : semChecked.ok;
@@ -129,7 +196,7 @@ async function collectTurnStats(
   const fmtCandidateSet = new Set(fmtCandidates);
   const fmtPatch =
     fmtCandidates.length > 0
-      ? await host.shadow.diffPatchBetween(root, before, after, fmtCandidates)
+      ? await host.shadow.diffPatchBetween(root, before, after, fmtCandidates, ctx)
       : { ok: true, patches: new Map<string, string>() };
   const fmtTexts = new Map<string, { from: string | null; to: string | null }>();
   if (fmtCandidates.length > 0 && fmtPatch.ok) {
@@ -144,8 +211,8 @@ async function collectTurnStats(
       targets.map(async (rel) => {
         const abs = join(root, rel);
         const [fromText, toText] = await Promise.all([
-          host.shadow.show(root, before, abs),
-          host.shadow.show(root, after, abs),
+          host.shadow.show(root, before, abs, ctx),
+          host.shadow.show(root, after, abs, ctx),
         ]);
         fmtTexts.set(rel, { from: fromText, to: toText });
       }),
@@ -153,6 +220,12 @@ async function collectTurnStats(
   }
   const stats: Record<string, TurnFileStat> = {};
   const mismatch = new Set<string>();
+  const verify: VerifySummary = {
+    verifiedCount: 0,
+    mismatchCount: 0,
+    unknownCount: 0,
+    unknownByReason: {},
+  };
   const budget = { used: 0 };
   for (const rel of files) {
     const n = num.get(rel);
@@ -177,14 +250,33 @@ async function collectTurnStats(
       }
     }
     if (entry.tier === 'E2') {
-      const verdict = await verifyReceiptChain(host, root, before, rel, entry.afterHash, pending, fileToolWindows, budget);
-      if (verdict === 'match') entry.verified = true;
-      else if (verdict === 'mismatch') mismatch.add(rel);
-      else entry.verified = false;
+      const res = await verifyReceiptChain(
+        host,
+        root,
+        before,
+        rel,
+        entry.afterHash,
+        r?.status,
+        r ? r.oldHash === null : false,
+        pending,
+        fileToolWindows,
+        budget,
+      );
+      if (res.verdict === 'match') {
+        entry.verified = true;
+        verify.verifiedCount += 1;
+      } else if (res.verdict === 'mismatch') {
+        mismatch.add(rel);
+        verify.mismatchCount += 1;
+      } else {
+        entry.verified = false;
+        verify.unknownCount += 1;
+        verify.unknownByReason[res.reason] = (verify.unknownByReason[res.reason] ?? 0) + 1;
+      }
     }
     stats[rel] = entry;
   }
-  return { stats, mismatch };
+  return { stats, mismatch, verify };
 }
 
 /** 回合结束：拍结束快照，对本回合「开始→结束」之间改过且属于本会话的文件落归因账。 */
@@ -209,12 +301,21 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
     host.releaseWriteIntents(settledIntents);
     if (host.pendingTurns.get(sessionId) === pending) host.pendingTurns.delete(sessionId);
   };
+  const scanCtx: ShadowOpContext = { sessionId, caller: 'scanTurnEnd' };
   if (pending) {
-    const after = await host.shadow.snapshot(root);
+    const after = await host.shadow.snapshot(root, scanCtx);
     if (after) {
       attributed = new Set();
       if (after !== pending.hash) {
-        const changed = await host.shadow.diffNames(root, pending.hash, after);
+        const { ok: namesOk, files: changed } = await host.shadow.diffNamesChecked(root, pending.hash, after, scanCtx);
+        if (!namesOk) {
+          log.warn('changes', 'scanTurnEnd skipped turn diff: diffNames failed', {
+            sessionId,
+            root,
+            before: pending.hash.slice(0, 8),
+            after: after.slice(0, 8),
+          });
+        } else {
         const shellNamed = pending.shellNamed ?? new Set<string>();
         const candidate: string[] = [];
         const windowSuppressed: string[] = [];
@@ -249,7 +350,7 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
           }
         }
         if (mine.length > 0) {
-          const { stats, mismatch } = await collectTurnStats(
+          const { stats, mismatch, verify } = await collectTurnStats(
             host,
             root,
             pending.hash,
@@ -258,7 +359,24 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
             tiers,
             pending,
             fileToolWindows,
+            scanCtx,
           );
+          if (verify.verifiedCount + verify.mismatchCount + verify.unknownCount > 0) {
+            shadowEventBus.emitEvent({
+              timestamp: Date.now(),
+              traceId: generateTraceId(),
+              root,
+              scope: 'verify',
+              phase: 'turnScan',
+              status: verify.mismatchCount > 0 ? 'warn' : 'success',
+              sessionId,
+              caller: 'scanTurnEnd',
+              verifiedCount: verify.verifiedCount,
+              mismatchCount: verify.mismatchCount,
+              unknownCount: verify.unknownCount,
+              ...(Object.keys(verify.unknownByReason).length > 0 ? { unknownByReason: verify.unknownByReason } : {}),
+            });
+          }
           for (const rel of mismatch) {
             pending.files.delete(rel);
             pending.successOwners?.delete(rel);
@@ -341,6 +459,7 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
             dirty = true;
           }
         }
+        }
       }
     }
   }
@@ -349,7 +468,7 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
     if (dirty) host.persist(sessionId);
     return;
   }
-  const { ok: statOk, changes: stat } = await host.shadow.diffStatChecked(root, s.baselineHash);
+  const { ok: statOk, changes: stat } = await host.shadow.diffStatChecked(root, s.baselineHash, undefined, scanCtx);
   if (!statOk) {
     log.warn('changes', 'diffStat failed — session change list may be incomplete', {
       sessionId,

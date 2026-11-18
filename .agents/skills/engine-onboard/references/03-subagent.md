@@ -3,35 +3,37 @@
 用户能看到的「子代理」就是一张卡：**任务书 + 过程流 + 结果**。新引擎接入时按本册逐项对齐；
 拿不到的必须写成 `waived` + 机制理由，**不许假装有**（会造出永远转圈的卡）。
 
-## 1. 三条硬锚点：让卡被识别为「子代理卡」
+## 1. 权威锚点：让卡被识别为「子代理卡」
 
-渲染层三处同口径拷贝判定（改一处必漏其余，故判据要靠适配器侧锚点）：
+呈现分类已收口到双端唯一真源 `@shared/toolPresentation` 的 `toolPresentationOf`（契约 442）：
 
 ```
-toolName.toLowerCase() === 'task'  ||  toolKind === 'task'  ||  !!content.progress
+toolKind === 'task' || toolName.toLowerCase() === 'task' || content.bgWait
+  || progress.transcript/events/tail 非空 || progress.activity != null
 ```
 
-**三选一即可**：omp 走 `toolName='task'`，claude/kimi/opencode/dsh 走 `toolKind='task'`，
-codex/KAP 走 `toolName='subagent' + toolKind='task'`。
+**严禁把裸 `progress.line`（含空串）或空数组当子代理卡判据**：kimi 等引擎的 `tool.progress` 会给普通命令卡写流式末行，认 `progress.line` 会把命令卡误判成子代理大卡。
+常见编码：`omp` 走 `toolName='task'`，`claude`/`kimi`/`opencode`/`dsh`/`antigravity` 走 `toolKind='task'`，`codex`/`kimi` 后台子代理走 `toolName='subagent' + toolKind='task'`。
 
-> ⚠️ **终态 upsert 必须原样保留 `progress`**：否则卡会从 TaskCard 掉回普通工具行
-> （omp 的源码注释专门警告过这一点）。同理 `toolKind='task'` 不能在收卡帧丢失。
+> ⚠️ **终态 upsert 必须原样保留 `progress` 与 `toolKind='task'`**（K7 `SubagentCardKernel` 统一兜住）：否则卡会从 TaskCard 掉回普通工具行；且 K7 通过 `getTurnId(toolCallId)` **锁定首次 `opened` 时的出生回合 `turnId`**，跨回合后台子代理的 `progress` / `settled` / `cancel-all` 恒归属该回合，严禁冲入 Turn 2。
 
-## 2. 任务卡逐字段
+## 2. 任务卡逐字段（9 字段，对应 `SUBAGENT_CARD_FIELDS`）
 
 | 字段 | 要求 |
 |---|---|
 | `content.taskPrompt` | 引擎线网上**真实派发入参**。经 `@shared/subagentTranscript` 的 `captureTaskPrompt()` 统一捕获：只认字面字符串且 trim 非空（绝不 `String(v)` 造 `[object Object]`）。**不计大小全文产出**（2026-09-23 数据层整体去截断后，`TASK_PROMPT_MAX` 与 `truncateMiddle` 的调用点已从共享件删除），`taskPromptTruncated` 恒 `false` —— 该旗标置真的唯一来源是**引擎侧 preview 兜底**（如 codex `thread/started` 的不完整摘要） |
 | `content.taskPromptTruncated` | **显式布尔**恒与任务书一起给出 —— 消费端据此提示「已截断」，不靠正文省略号反推 |
-| `content.subagent.agentType` | 角色/类型名（claude `subagent_type`、KAP `agent_name`、omp `agent`）。**必须保活**：只带 model 的增量帧不得把它顶掉 |
-| `content.subagent.{model,modelsUsed,stats}` | 模型徽标与统计（tok / 耗时 / 工具数） |
-| `content.progress.line` | 卡内进度行（≤160 字符）。转录帧**必须随行携带当前真值**（空串会被渲染层浅合并冲空） |
+| `content.subagent.agentType` | 角色/类型名（claude `subagent_type`、KAP `agent_name`、omp `agent`、antigravity `type_name`/`role`）。**必须保活**：只带 model 的增量帧不得把它顶掉 |
+| `content.subagent.name` | **逐子代理实例名**（区别于 `agentType` 角色类别，如 dsh v3 `subagent/catalog` 的 `name`）；协议无实例名时须显式登记 `unsupported`，不得拿 `agentType` 或线程通知昵称冒充 |
+| `content.subagent.{model,modelsUsed,stats}` | 模型徽标与统计（tok / 耗时 / 工具数）；模型来源须如实标 `modelSource`（`'engine' | 'configured' | 'inherited'`） |
+| `content.progress.line` | 卡内进度行（≤160 字符）。转录帧**必须随行携带当前真值**（空串会被渲染层浅合并冲空）；同一槽位只允许**单一写者**（契约 512：适配器自供行源时 `pushText`/`pushThink` 必须传 `line: false`） |
 | `content.progress.tail` / `.events` | 旧口径的摘要回落（新引擎优先实现 `transcript`） |
 | `content.progress.transcript` | 精细过程流，见 §3 |
-| `content.receipt` | 该卡文本是**派发回执**而非执行结果 |
-| `content.background` | 子代理跨回合在引擎侧后台运行（**有真终态事件**的通道才许打） |
+| `content.receipt` | 该卡文本是**派发回执**而非执行结果；有 `taskPrompt` 时呈现层经 `@shared/subagentTranscript` 的 `isReceiptRowRedundant` 自动隐藏冗余回执行（契约 371） |
+| `content.background` / `bgTracking` | 子代理跨回合在引擎侧后台运行（**有真终态事件**的通道才许打 `background: true`）；无终态通道按契约在 `bgTracking` 标 `'detached'` |
 | `content.bgWait` | 这张卡在**等**后台任务（不是子代理本身），卡头换沙漏 |
 | `content.autoApproved` | 免审批标（仅 omp headless） |
+| **批量派发拆卡**（契约 463） | 单次派发携带多个子代理（如 omp `args.tasks[]`）时按成员拆成 N 张独立卡，卡号取稳定槽位键 `subagent-card:<parentToolCallId>:<slotIndex>` |
 
 **`receipt` vs `background` 二分（契约 199，强制）**：
 
@@ -76,9 +78,8 @@ kimi KAP = `subagent.completed/failed`（id 取 `subagentId ?? agentId`）+ 事�
 6. **尾沿 flush 必须现场读回当前全文**，不能发「调度时抓的快照」（那会下发中间态）。
 7. **工具调用与结果**：自足式（结果写回同一条目、`kind` 保持 `tool_call`）或分离式（另发 `tool_result`）都可，但 `kind` 改成 `tool_result` 会让重建式消费方失去与工具名的配对（工具卡退化成无名卡）。**配不上时单独成卡，绝不静默丢内容。**
 
-**环形上限 2000 条**；自足式实现**必须同步平移 `toolAt` 下标**（否则结果回填到错的条目）。
-（2026-09-23：400 → 2000，用户原则「能不截断则不截断」；这是滚动窗口不是内容刀口。
- 另注意 `@shared/messageFold` 的合并侧仍有一个 400 条窗口，见交付报告「遗留风险」。）
+**环形上限 2000 条**；自足式实现由共享件 `SubagentStream.patchTool` 按 id 检索（不再手写 `toolAt` 下标平移）。
+按需查看**完整历史**（契约 440）时走「直接增量读转写文件（4MB / 20000 条有界 + realpath 双锚校验）为主，引擎 `readSubagentTranscript` RPC 仅作一次性兜底」。
 
 ## 4. 结果
 
@@ -91,43 +92,42 @@ kimi KAP = `subagent.completed/failed`（id 取 `subagentId ?? agentId`）+ 事�
 - **不要**把任务书原文当结果（KAP 刻意让 `content.text === taskPrompt` 同源同规范化，靠全等去重；
   写成未经 trim 的原文会让任务书重复显示一遍）。
 
-## 4.5 子代理**用量**必须并入父回合（2026-09-21 立的契约）
+## 4.5 子代理**用量与生成时长**必须并入父回合（契约 412）
 
-- **一条铁律**：子代理烧掉的 token 属于**它所在的那个回合** —— 必须并入 `turn.ended.usage`，
-  并按模型分账（`byModel`，各段之和 ≡ 总量；引擎未自报模型的部分由统计侧按残差归行模型）。
-  实测口径差：claude / opencode 都**只把子代理用量留在卡上或干脆丢掉**（opencode 连卡上都没有
-  —— 子会话 `step-finish` 落进了 `default: return`，代码注释声称的「子代理自己的 token 账」
-  全仓并不存在），codex / KAP 并入了总量但**记在主模型名下**。
+- **两条铁律**：
+  1. 子代理烧掉的 token 属于**它所在的那个回合** —— 必须并入 `turn.ended.usage`，
+     并按模型分账（`byModel`，各段之和 ≡ 总量；引擎未自报模型的部分由统计侧按残差归行模型）。
+  2. **派生流生成时长必须与 token 同批次、同入口入账**（契约 412）：子代理输出并入父回合账本时，
+     适配器必须通过 `usage.subagent-duration`（父回合 `turnId` + 实测时长 `durationMs`）同批上报，
+     禁止只把 token 并入父回合而分母只量父级流（会把 t/s 放大 7~20 倍）；拿不到时间戳真值就只向少计容错、不上报、不拿父卡墙钟兜底。
+  实测口径差：claude / opencode 都曾**只把子代理用量留在卡上或干脆丢掉**（opencode 连卡上都没有
+  —— 子会话 `step-finish` 落进了 `default: return`），codex / KAP 曾并入了总量但**记在主模型名下**。
 - **卡上的数字不是消费量**：claude 子代理卡的 `stats.totalTokens` 是**上下文大小**
   （实测 13436 vs 该子代理真实消耗 38646，差 3 倍），**不能**拿它当用量并入统计。
 - **拿一次真机回合自证**：Σ各模型 ≡ 回合总量；子代理模型在 `byModel` 里有名有姓。
   探针见 `scripts/probe-claude-usage-split.mjs`（真适配器 + 真 CLI，8 条断言）。
-- 统计侧实现：`UsageRow.byModel` → `SessionManager.rowSegments`（含残差）→ `usageStats`
-  按模型桶 / `ownUsageCost` / `turnUsageCosts`（四个出口，见 04-pitfalls 元坑 11）。
+- 统计侧实现：`UsageRow.byModel` / `UsageRow.genMs` → 四出口唯一真源 `src/main/usage/effectiveUsageCore.ts`（`computeRowSegments` / `computePricedRowSegments` / `collectEffectiveSessionRows` 统一处理残差归段、费率分摊与跨源去重；`SessionManager.rowSegments` 仅作兼容委派）→ `usageStats` 按模型桶 / `ownUsageCost` / `snapshotSessionUsage` / `turnUsageCosts`（四个出口，见 `04-pitfalls.md` 元坑 11）。
 
-## 5. 引擎能力矩阵（「完整」长什么样，以及对齐的现状）
+## 5. 引擎能力矩阵（现行 8 引擎真况）
 
-> 历史列说明：`antigravity` 已于 2026-11-03 退役，下表该列仅作历史对照，不得作为新引擎模板。
+> 历史对照说明：`kimi ACP` 已于 2026-09 移除（引擎只剩 KAP 通道），`qoder` 已于 2026-11 退役删除，`antigravity` 已重接并认证为现行 8 引擎之一。
 
-| 维度 | claude | codex | kimi KAP | opencode | omp | kimi ACP† | dsh | antigravity（冻结） |
+| 维度 | claude | codex | kimi KAP | opencode | omp（RPC） | dsh | antigravity | pi |
 |---|---|---|---|---|---|---|---|---|
-| 任务书全文 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ 自建 2000 字截断，不走 `captureTaskPrompt` |
-| 角色/类型名 | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ 协议无此入参 | ✅ |
-| 过程流 transcript | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ 父流不转发 → **运行中实时流**（`session/follow` subagent 地址 + `assistantStream`，openChild 同款）＋ 结算兜底（流未覆盖时 `turnOutline` 预览补齐） | ❌ |
-| 摘要进度行 | ✅ | ⚠️ 仅 line | ✅ | ⚠️ 仅 line | ⚠️ 仅 line | ❌ | ✅ 同上（末回合产出的首行） | ⚠️ 固定文案 |
-| 结果 | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ | ✅ 结算通知的收尾正文 | ❌ 回合末统一收卡 |
-| 子会话 id | ⚠️ 内部 | ✅ 内部 | ✅ 内部 | ✅ 内部 | ⚠️ jobId | ❌ | ✅ `subagent/catalog` 的 `childId` | ✅ `conversation_id` |
-| transcript **落盘路径** | ⚠️ 异步子代理 outputFile 轮询（只进进度行） | ❌ | ❌ | ❌ | ❌ | ❌ | ⚠️ 子会话自有 `session.v*.jsonl.zstd`（**父流不可达**；本端另经**子会话 follow 实时流** + 一次性 `session/projections`，不直读日志） | ❌ `log_uri` 未读 |
-| 可回放 / 导出 | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| 状态机完整性 | ✅ | ✅ | ✅ | ✅ | ⚠️ 文本回执嗅探 | ❌ | ✅ 派发（catalog）+ 终态（结算通知） | ⚠️ 派发 + 回合末收卡 |
-| 用量并入父回合 + 按模型分账 | ✅ 2026-09-21 | ✅ 分账 2026-09-21 | ✅ 分账 2026-09-21 | ✅ 2026-09-21（此前**全丢**） | ⚠️ 引擎会话级增量隐含（协议无子代理用量字段，无法分账） | — | ❌ 父流无该通道（卡面用量另经子会话 `tokenUsage` 只读补齐，**不并入**父回合账） | ❌ 冻结 |
+| 任务书全文 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅（`captureTaskPrompt`） | ❌（无子代理面） |
+| 角色/类型名 `agentType` | ✅ | ✅（`agentRole`） | ✅ | ✅ | ✅ | ❌ 协议无此入参 | ✅（`type_name`/`role`） | ❌ |
+| 实例名 `name` | ❌ | ❌ | ❌ | ❌ | ❌（入参自选名不作权威身份） | ✅（v3 `catalog.name`） | ❌ | ❌ |
+| 过程流 `transcript` | ✅ | ✅ | ✅ | ✅ | ✅（`set_subagent_subscription('events')` + `SubagentStream`） | ✅（子会话 `follow` 实时流 + `turnOutline` 兜底） | ✅（brain `transcript_full.jsonl` 增量尾随 + `SubagentStream`） | ❌ |
+| 摘要进度行 | ✅ | ⚠️ 仅 line | ✅ | ⚠️ 仅 line | ✅ | ✅（末回合产出首行） | ✅ | ❌ |
+| 结果 `resultText` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ 结算通知收尾正文 | ✅（子会话完成消息收卡；回执标 `receipt`） | ❌ |
+| 卡面统计 `stats` | ✅ | ❌ | ❌ | ✅ | ✅（`progress.tokens` 等，不含 cacheRead） | ✅（子会话 `projections`） | ❌ | ❌ |
+| transcript 落盘读取 | ⚠️ `outputFile` | ❌ | ❌ | ❌ | ✅ `sessionFile` 同目录 `<agentId>.jsonl` | ⚠️ 子会话自存（实时走 follow） | ✅ `sessionFile` 直读 brain `transcript_full.jsonl` | ❌ |
+| 状态机完整性 | ✅ | ✅ | ✅ | ✅ | ✅（`subagent_lifecycle` + `agent_end`/`session_settled`） | ✅（`catalog` + 结算通知） | ✅（异步子会话完成收卡 + `bgTracking` 按可控性标 `live`/`detached`） | ❌（9 字段全标 `unsupported`） |
+| 用量并入父回合 + 按模型分账 | ✅ | ✅ | ✅ | ✅（含 `genMs`） | ✅（转写增量全桶 + `SubagentGenClock` 时长） | ❌ 父流无该通道（子会话只读补卡面） | ❌ | — |
 | 角色模型配置 | ✅ hotApply | ✅ spawn 级 | ✅ unified | ✅ 全局 env | ✅ config overlay | ❌ | ❌ | ❌ |
-| 并发 / 嵌套 | 并发✅ 嵌套只留一行 | 并发✅ 孙代理静默丢 | 并发✅ | 并发✅ 孙代不订阅 | fanout 拆 N 卡 | — | 并发✅（每 child 一条 catalog + 一条结算通知） | 多卡 / 嵌套无表达 |
-
-> † kimi ACP 已于 2026-09 移除（引擎只剩 KAP 通道），此列仅作历史对照。
+| 并发 / 嵌套 | 并发✅ 嵌套只留一行 | 并发✅ 孙代理静默丢 | 并发✅ | 并发✅ 孙代不订阅 | 并发✅ fanout 按槽位拆 N 卡 | 并发✅（每 child 一条 catalog + 结算通知） | 并发✅ | — |
 >
-> **没有任何引擎暴露可回放的子会话 transcript 路径** —— 子代理过程只活在该卡的内容里
-> （随消息落盘），没有独立文件。新引擎不必为此努力，但要如实登记。
+> **完整历史与磁盘路径**：卡内实时过程流随消息落盘；暴露 `sessionFile` 的引擎（`omp` / `antigravity`）按契约 440 由主进程增量直读转写文件补全完整历史，其余未暴露可直读文件系统的引擎如实不伪造独立回放路径。
 >
 > **dsh 的父流子代理面**（与「引擎无此概念」的写法区分开）：跟随父会话的那一条
 > `session/follow` 流上，关于一个子代理只有三样东西 ——

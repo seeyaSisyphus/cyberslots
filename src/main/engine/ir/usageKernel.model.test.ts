@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import * as fc from 'fast-check';
 import type { EngineId } from '@shared/types';
 
@@ -8,14 +8,19 @@ vi.mock('electron', () => ({
 
 import { ENGINE_PLUGINS } from '../plugins';
 import {
+  addBreakdown,
+  breakdownOf,
   bucketsToBreakdown,
   createInitialUsageState,
+  cumulativeOf,
   diffCumulative,
   normalizeBreakdown,
   reduceUsageKernel,
   selectBackgroundPoolUsage,
   selectFinishTurnUsage,
   selectInFlightUsageSnapshot,
+  type CumulativeUsageSnapshot,
+  type NormalizedUsageDelta,
   type UsageKernelSignal,
 } from './usageKernel';
 
@@ -217,12 +222,12 @@ describe('UsageKernel (K3) model properties', () => {
     expect(selectFinishTurnUsage(sChars, ENGINE_PLUGINS.codex.protocolProfile.usage)).toBeUndefined();
 
     // supportsNegativeResetDetection=true vs false
-    expect(diffCumulative({ inputTokens: 10_000, cachedInputTokens: 0, outputTokens: 500 }, { inputTokens: 800, cachedInputTokens: 0, outputTokens: 40 }, true)).toEqual({
+    expect(diffCumulative(cumulativeOf(10_000, 0, 500), cumulativeOf(800, 0, 40), true)).toEqual({
       inputTokens: 800,
       cachedInputTokens: 0,
       outputTokens: 40,
     });
-    expect(diffCumulative({ inputTokens: 10_000, cachedInputTokens: 0, outputTokens: 500 }, { inputTokens: 800, cachedInputTokens: 0, outputTokens: 40 }, false)).toEqual({
+    expect(diffCumulative(cumulativeOf(10_000, 0, 500), cumulativeOf(800, 0, 40), false)).toEqual({
       inputTokens: 0,
       cachedInputTokens: 0,
       outputTokens: 0,
@@ -238,6 +243,70 @@ describe('UsageKernel (K3) model properties', () => {
       inputTokens: 1100,
       cachedInputTokens: 400,
       outputTokens: 50,
+    });
+  });
+
+  it('isolates overlapping turnId slots, preserves cumulative baselines across turns, and routes post-settle subagent usage to background pool', () => {
+    const profile = ENGINE_PLUGINS.claude.protocolProfile.usage;
+    let state = createInitialUsageState();
+
+    // Open two overlapping turns 1 and 2
+    state = reduceUsageKernel(state, { kind: 'usage.control', op: 'turn-started', turnId: 1 }, profile, 100).state;
+    state = reduceUsageKernel(state, { kind: 'usage.control', op: 'turn-started', turnId: 2 }, profile, 110).state;
+
+    // Seed cumulative baseline, then credit turn 1 then turn 2
+    state = reduceUsageKernel(
+      state,
+      { kind: 'usage.sample', lane: 'main-cumulative', turnId: 1, model: 'claude-main', breakdown: { inputTokens: 1000, cachedInputTokens: 200, outputTokens: 100 }, origin: 'resume-seed' },
+      profile,
+      120,
+    ).state;
+    state = reduceUsageKernel(
+      state,
+      { kind: 'usage.sample', lane: 'main-cumulative', turnId: 1, model: 'claude-main', breakdown: { inputTokens: 1500, cachedInputTokens: 300, outputTokens: 180 }, calls: 1 },
+      profile,
+      130,
+    ).state;
+    state = reduceUsageKernel(
+      state,
+      { kind: 'usage.sample', lane: 'main-cumulative', turnId: 2, model: 'claude-main', breakdown: { inputTokens: 1900, cachedInputTokens: 350, outputTokens: 220 }, calls: 1 },
+      profile,
+      140,
+    ).state;
+
+    const end1 = reduceUsageKernel(state, { kind: 'usage.control', op: 'turn-settled', turnId: 1 }, profile, 150);
+    state = end1.state;
+    expect(end1.settledUsage).toMatchObject({ inputTokens: 500, cachedInputTokens: 100, outputTokens: 80, apiCalls: 1 });
+
+    // Late subagent usage for settled turn 1 while turn 2 is open -> MUST go to background pool, NOT pollute turn 2
+    state = reduceUsageKernel(
+      state,
+      { kind: 'usage.sample', lane: 'subagent', turnId: 1, raw: { input: 300, cacheRead: 50, output: 40 }, calls: 1, model: 'sub-m' },
+      profile,
+      160,
+    ).state;
+
+    const end2 = reduceUsageKernel(state, { kind: 'usage.control', op: 'turn-settled', turnId: 2 }, profile, 170);
+    state = end2.state;
+    expect(end2.settledUsage).toMatchObject({ inputTokens: 400, cachedInputTokens: 50, outputTokens: 40, apiCalls: 1 });
+    expect(end2.settledUsage?.byModel?.some((m) => m.model === 'sub-m')).toBe(false);
+
+    const bg = reduceUsageKernel(state, { kind: 'usage.control', op: 'background-flushed' }, profile, 180);
+    expect(bg.backgroundFlushed).toMatchObject({ inputTokens: 350, cachedInputTokens: 50, outputTokens: 40, apiCalls: 1 });
+  });
+
+  it('enforces compile-time brand separation between CumulativeUsageSnapshot and NormalizedUsageDelta', () => {
+    const cum = cumulativeOf(1_000, 200, 50);
+    const delta = breakdownOf(100, 20, 10);
+
+    expectTypeOf<CumulativeUsageSnapshot>().not.toMatchTypeOf<Parameters<typeof addBreakdown>[1]>();
+    expectTypeOf<NormalizedUsageDelta>().not.toMatchTypeOf<Parameters<typeof diffCumulative>[1]>();
+
+    const diffed = diffCumulative(cum, cumulativeOf(1_250, 250, 75));
+    expect(addBreakdown(delta, diffed)).toEqual({
+      inputTokens: 350,
+      cachedInputTokens: 70,
+      outputTokens: 35,
     });
   });
 });

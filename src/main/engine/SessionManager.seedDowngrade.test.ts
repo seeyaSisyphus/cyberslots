@@ -12,7 +12,7 @@
  * 本文件锁四件事：预检清死 id、窗口持久化、窗口感知预算 + keep-prose 档、降级披露。
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -23,11 +23,15 @@ vi.mock('./modelContextWindow', () => ({
   resolveModelContextWindow: async () => state.resolved,
 }));
 
-import type { SessionMeta, UnifiedMessage } from '@shared/types';
+import type { EngineEvent, SessionMeta, UnifiedMessage } from '@shared/types';
+import { PiAdapter } from './pi/PiAdapter';
+import { FakePiChannel } from './pi/fixtures/fakeChannel';
+import { PI_PLUGIN } from './plugins/pi.plugin';
 import { SessionManager } from './SessionManager';
 import {
   createTestLiveSession,
   createTestSessionManager,
+  makeFakeEngineAdapter,
   makeTestSessionMeta,
   sessionManagerSeam,
 } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
@@ -179,5 +183,224 @@ describe('claude 毒 id：预检与反应式降级', () => {
     const it = inject(sm, metaOf('s1', { engine: 'claude', modelId: 'sonnet' }));
     it.onEngineEvent('s1', { type: 'session.meta', patch: { engineSessionId: 'new-id', resumeDowngraded: true } });
     expect(it.sessions.get('s1')!.meta.contextSeed).toBeUndefined();
+  });
+});
+
+describe('Pi 延迟建档与毒 id 防重播 / 防双重种子', () => {
+  function attachPiFakeRuntime(sm: SessionManager, resolveSessionFile: () => string) {
+    const it = sessionManagerSeam(sm);
+    const seenResumeIds: Array<string | undefined> = [];
+    it.setBuildAdapter(async (meta, resumeSessionId) => {
+      seenResumeIds.push(resumeSessionId);
+      const sessionDir = join(state.dir, 'pi-sessions');
+      mkdirSync(sessionDir, { recursive: true });
+      const ch = new FakePiChannel();
+      ch.stateOverride = { sessionFile: resolveSessionFile() };
+      return new PiAdapter(
+        {
+          cwd: meta.cwd || state.dir,
+          sessionDir,
+          permissionMode: meta.permissionMode,
+          resumeSessionId,
+          quietResumeFallback: !meta.contextSeed,
+          turnTimeoutMin: 0,
+          createChannel: (opts) => ch.attach(opts),
+          probeVersion: () => '1.4.0',
+          resolveSpawn: (args) => ({ command: 'pi', args }),
+        },
+        it.adapterEventSink(meta.id, it.sessions.get(meta.id)?.adapterEpoch ?? 0),
+      );
+    });
+    return { it, seenResumeIds };
+  }
+
+  it('★ PI_PLUGIN.isMissingResumeTarget：仅真实落盘文件放行，空串或缺失文件均判定缺失', () => {
+    const existing = join(state.dir, 'real-pi.jsonl');
+    writeFileSync(existing, '{"type":"session"}\n');
+    expect(PI_PLUGIN.isMissingResumeTarget?.('')).toBe(true);
+    expect(PI_PLUGIN.isMissingResumeTarget?.('   ')).toBe(true);
+    expect(PI_PLUGIN.isMissingResumeTarget?.(join(state.dir, 'missing-pi.jsonl'))).toBe(true);
+    expect(PI_PLUGIN.isMissingResumeTarget?.(existing)).toBe(false);
+  });
+
+  it('★ 切入 Pi → 休眠回收 → 再次 warmUp（未发首条消息前）：绝不落假 engineSessionId、绝不报 pi-resume-missing、种子不翻倍', async () => {
+    const sm = makeSM();
+    const events: EngineEvent[] = [];
+    let spawnCount = 0;
+    const { it, seenResumeIds } = attachPiFakeRuntime(sm, () => {
+      spawnCount += 1;
+      return join(state.dir, 'pi-sessions', `unflushed-${spawnCount}.jsonl`);
+    });
+    const srcMeta = metaOf('src', { cwd: state.dir, contextWindow: 200_000 });
+    inject(sm, srcMeta, history());
+
+    const switched = await sm.forkToEngine('src', 'pi', { handover: { mode: 'full' } });
+    const initialSeed = switched.contextSeed;
+    expect(initialSeed).toBeTruthy();
+    expect(switched.contextSeedIsHandover).toBe(true);
+    sm.subscribe(switched.id, (ev) => events.push(ev));
+
+    await sm.warmUp(switched.id);
+    expect(switched.engineSessionId).toBeUndefined();
+    expect(switched.contextSeed).toBe(initialSeed);
+
+    it.suspendAdapter(it.sessions.get(switched.id)!, 'idle-sweep');
+    await sm.warmUp(switched.id);
+
+    expect(seenResumeIds).toEqual([undefined, undefined]);
+    expect(switched.engineSessionId).toBeUndefined();
+    expect(switched.contextSeed).toBe(initialSeed);
+    expect(events.filter((e) => e.type === 'error')).toEqual([]);
+    expect(sm.getMessages(switched.id).some((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toBe(false);
+  });
+
+  it('★ 历史遗留死 engineSessionId + 交接种子：启动前清死 id，绝不重复报恢复失败也不把交接种子翻倍', async () => {
+    const sm = makeSM();
+    const { it, seenResumeIds } = attachPiFakeRuntime(sm, () => join(state.dir, 'pi-sessions', 'fresh-unflushed.jsonl'));
+    const handoverSeed = '<history>HANDOVER_SEED</history>';
+    const meta = metaOf('legacy-handover', {
+      engine: 'pi',
+      cwd: state.dir,
+      chained: true,
+      parentId: 'src',
+      engineSessionId: join(state.dir, 'pi-sessions', 'never-flushed.jsonl'),
+      contextSeed: handoverSeed,
+      contextSeedIsHandover: true,
+      contextWindow: 200_000,
+    });
+    inject(sm, meta, history());
+
+    await it.startRuntime(it.sessions.get(meta.id)!);
+
+    expect(seenResumeIds).toEqual([undefined]);
+    expect(meta.engineSessionId).toBeUndefined();
+    expect(meta.contextSeed).toBe(handoverSeed);
+    expect(sm.getMessages(meta.id).some((m) => m.kind === 'error')).toBe(false);
+    expect(sm.getMessages(meta.id).some((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toBe(false);
+  });
+
+  it('★ 仅报错卡无对话轮次（0 轮）时缺失 resume 目标：清死 id 且不发「0/0 轮历史已重播」警示', async () => {
+    const sm = makeSM();
+    const { it, seenResumeIds } = attachPiFakeRuntime(sm, () => join(state.dir, 'pi-sessions', 'fresh-err.jsonl'));
+    const meta = metaOf('err-only', {
+      engine: 'pi',
+      cwd: state.dir,
+      engineSessionId: join(state.dir, 'pi-sessions', 'never-flushed-err.jsonl'),
+      contextWindow: 200_000,
+    });
+    inject(sm, meta, [{ kind: 'error', id: 'e1', turnId: -1, message: 'Pi 模型切换失败', createdAt: 1 }]);
+
+    await it.startRuntime(it.sessions.get(meta.id)!);
+
+    expect(seenResumeIds).toEqual([undefined]);
+    expect(meta.engineSessionId).toBeUndefined();
+    expect(meta.contextSeed).toBeUndefined();
+    expect(sm.getMessages(meta.id).some((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toBe(false);
+  });
+
+  it('★ 持有 contextSeedIsHandover 的会话收到 resumeDowngraded：绝不把交接种子拼成双份', async () => {
+    const sm = makeSM();
+    const it = inject(
+      sm,
+      metaOf('handover-pi', {
+        engine: 'pi',
+        modelId: 'anthropic/claude-sonnet-4',
+        contextSeed: 'HANDOVER_SEED_ONLY',
+        contextSeedIsHandover: true,
+      }),
+      history(),
+    );
+
+    it.onEngineEvent('handover-pi', { type: 'session.meta', patch: { resumeDowngraded: true } });
+    await it.seedInflight.get('handover-pi');
+
+    expect(it.sessions.get('handover-pi')!.meta.contextSeed).toBe('HANDOVER_SEED_ONLY');
+  });
+
+  it('★ 持有未投递 contextSeed 的空闲会话 fork：走种子分支而非原生 fork/forkSource（不丢上下文）', async () => {
+    const sm = makeSM();
+    const calls: string[] = [];
+    const it = inject(
+      sm,
+      metaOf('pi-with-seed', {
+        engine: 'pi',
+        cwd: state.dir,
+        contextSeed: '<history>PENDING</history>',
+        contextSeedIsHandover: true,
+        contextWindow: 200_000,
+      }),
+      history(),
+    );
+    it.sessions.get('pi-with-seed')!.adapter = makeFakeEngineAdapter({
+      fork: async () => {
+        calls.push('fork');
+        return { engineSessionId: 'should-not-run' };
+      },
+      forkSource: async () => {
+        calls.push('forkSource');
+        return { threadId: 'should-not-run' };
+      },
+      dispose: async () => undefined,
+    });
+
+    const branch = await sm.fork('pi-with-seed');
+
+    expect(calls).toEqual([]);
+    expect(branch.engineSessionId).toBeUndefined();
+    expect(branch.forkPendingFromId).toBeUndefined();
+    expect(branch.contextSeed).toContain('提问 1');
+    expect(branch.contextSeedIsHandover).toBe(true);
+  });
+
+  it('★ Pi forkPendingFromId 缺失并在启动降级返回空 id 后立即清标记，二次 warmUp 不重复报分叉源缺失', async () => {
+    const sm = makeSM();
+    const events: EngineEvent[] = [];
+    const missingSrc = join(state.dir, 'pi-sessions', 'deleted-parent.jsonl');
+    const seenForkFrom: Array<string | undefined> = [];
+    const it = sessionManagerSeam(sm);
+    let idx = 0;
+    it.setBuildAdapter(async (meta, resumeSessionId) => {
+      seenForkFrom.push(resumeSessionId ? undefined : meta.forkPendingFromId);
+      idx += 1;
+      const sessionDir = join(state.dir, 'pi-sessions');
+      mkdirSync(sessionDir, { recursive: true });
+      const ch = new FakePiChannel();
+      ch.stateOverride = { sessionFile: join(sessionDir, `fork-child-${idx}.jsonl`) };
+      return new PiAdapter(
+        {
+          cwd: meta.cwd || state.dir,
+          sessionDir,
+          permissionMode: meta.permissionMode,
+          resumeSessionId,
+          forkFromSessionPath: resumeSessionId ? undefined : meta.forkPendingFromId,
+          turnTimeoutMin: 0,
+          createChannel: (opts) => ch.attach(opts),
+          probeVersion: () => '1.4.0',
+          resolveSpawn: (args) => ({ command: 'pi', args }),
+        },
+        it.adapterEventSink(meta.id, it.sessions.get(meta.id)?.adapterEpoch ?? 0),
+      );
+    });
+
+    const child = metaOf('fork-child', {
+      engine: 'pi',
+      cwd: state.dir,
+      parentId: 'src',
+      forkPendingFromId: missingSrc,
+      contextWindow: 200_000,
+    });
+    inject(sm, child, history());
+    sm.subscribe(child.id, (ev) => events.push(ev));
+
+    await sm.warmUp(child.id);
+    expect(child.forkPendingFromId).toBeUndefined();
+    expect(child.engineSessionId).toBeUndefined();
+
+    it.suspendAdapter(it.sessions.get(child.id)!, 'idle-sweep');
+    await sm.warmUp(child.id);
+
+    expect(seenForkFrom).toEqual([missingSrc, undefined]);
+    const forkMissingErrors = events.filter((e) => e.type === 'error' && e.code === 'pi-fork-source-missing');
+    expect(forkMissingErrors).toHaveLength(1);
   });
 });

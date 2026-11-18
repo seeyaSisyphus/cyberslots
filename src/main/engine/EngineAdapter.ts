@@ -280,7 +280,7 @@ export interface TelemetryReadable {
    * UsageInfo 的口径逐字段一致；纯只读——不得清空/消费任何累计槽；无可靠中途
    * 累计时返回 null。
    */
-  snapshotInFlightUsage?(): InFlightUsageSnapshot | null;
+  snapshotInFlightUsage?(turnId?: number): InFlightUsageSnapshot | null;
   /**
    * **取出并清空**「引擎已发生、但不属于任何在途回合」的用量（可选）。
    * 与 `snapshotInFlightUsage` 的关键差异：本方法是**消费型**（取出即清空，

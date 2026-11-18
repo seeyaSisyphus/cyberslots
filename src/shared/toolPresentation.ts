@@ -23,7 +23,11 @@
  * 三方包（守门脚本 R2 强制）。
  */
 
-import { isActiveBackgroundTask, type BackgroundTaskStatus } from './backgroundTask';
+import {
+  projectBackgroundActivity,
+  type BackgroundTaskStatus,
+  type BackgroundTaskView,
+} from './backgroundTask';
 import { isCompactionTitle } from './compaction';
 import { extractXAgentToolName } from './mcpToolName';
 
@@ -419,10 +423,13 @@ export function activityLeadKind(counts: ActivityCounts): 'shell' | 'explore' {
 /** 会话是否仍有后台工作在跑：引擎挂起计数（alive + pending > 0）或台账存在非终态任务。 */
 export function hasActiveBackgroundWork(
   bg?: { alive: number; pending: number } | null,
-  tasks?: readonly { status: BackgroundTaskStatus }[] | null,
+  tasks?: readonly (Pick<BackgroundTaskView, 'status'> & Partial<Pick<BackgroundTaskView, 'kind' | 'owner'>>)[] | null,
 ): boolean {
-  if (bg && bg.alive + bg.pending > 0) return true;
-  return tasks?.some((t) => isActiveBackgroundTask(t)) ?? false;
+  return projectBackgroundActivity({
+    bgAlive: bg?.alive,
+    bgPending: bg?.pending,
+    tasks,
+  }).anyActive;
 }
 
 /** 阻塞等待型工具名（不是命令执行、也不是文件探索；用于把活动窗头从 Running/Exploring 切到 Waiting…）。 */

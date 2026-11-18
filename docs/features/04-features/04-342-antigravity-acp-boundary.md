@@ -108,7 +108,7 @@
 - **compact**：需 ACP 正式压缩入口、完成状态与压缩后水位回流；四项齐全后再恢复适配器方法、native 声明、压缩卡、双端入口与 conformance 正锚点。
 - **Goal**：需创建/暂停/恢复/清除、active/paused/complete/blocked 状态事件、用量与续跑语义；齐全后再恢复 `setGoal` / `controlGoal` / `goal.update` 与双端 GoalBar。
 - **后台任务与异步子代理**：当前身份/终态依赖本地 `transcript_full.jsonl` 的 `GENERIC`/`SYSTEM_MESSAGE`；ACP 仍没有 task_started/task_notification 直连事件。每次升级必须复核转录路径、回执文案、`plannerStep + 1 + callIndex` 关系与 `conversationId` 字段，缺失时只允许有界降级，不得把回执当终态。
-- **原生 fork/delete 与逐子代理用量**：ACP 尚无对应通道，保持 `unsupported`；swarm 只有成员卡，没有 Roster/Posts 事件流，不虚构 board。**（逐子代理「过程流」已于 2026-11-15 由本地 brain 转录补齐，见 §13，不再属本条待办。）**
+- **原生 fork/delete 与逐子代理用量**：ACP 尚无对应通道，保持 `unsupported`；swarm 仍无 ACP 级 Roster/Posts 事件流，会话级 `setSwarm` 能力面因此保持 `unsupported`、双端不渲染 ⚡ 开关；成员状态与消息板改由宿主**只读**投影 `brain/<engineSessionId>/.system_generated/swarm/` 补齐（见 [04-358](04-358-antigravity-native-swarm-live-board.md)），不虚构任何协议帧。**（逐子代理「过程流」已于 2026-11-15 由本地 brain 转录补齐，见 §13，不再属本条待办。）**
 - **费用字段**：`usage_update.cost` 已归一并有模拟测试，但真机 1.5.8 录制未出现；上游补字段后重录再宣称真机费用。
 - **额度**：ACP 需提供账号级剩余量、窗口、重置时间与模型池分项，才能替换 `/usage` 的 stream-json 例外。
 - 每次恢复能力必须同步 `src/shared/engineCapabilities.ts`、适配器、双端入口、能力锚点与 conformance；不得只恢复实现而漏声明，也不得只改声明而假报支持。
@@ -281,6 +281,11 @@
 7. **Cron 无人值守禁自动切号 & XAgent 同槽继承（`antigravityRecovery.ts`、`sessionPromptCoordinator.ts`、`sessionLifecycleOpsCoordinator.ts`）**：
    - 后台自动定时任务标记 `unattendedAuto`，阻断额度耗尽与模型不可用时的自动跨账号切换（403/ToS 仍正常执行 `markRestricted` 熔断）。
    - `xagent` 派生的 Antigravity 子会话继承父会话 `antigravityAccountSlot`（经 `antigravityAccountPoolSupported` 能力谓词判定）。
+
+## 19. 统计行闭环与自起接续稳定性收口（2026-11-18）
+
+- **① 统计行按可见产出统一标记（`src/main/engine/antigravity/antigravityTurnEnd.ts`、`AntigravityAdapter.ts`）**：按「本回合是否产出可见内容」统一标记 `showStats: true`（`prepareAntigravityTurnEndMeta`），在插件 `spontaneousShowStats: false` 基线下，既修复自起接续与报错回合漏掉末尾统计行的问题，又避免空回写产生孤立空统计行。
+- **② 自起接续动态延窗与转录交接修复（`src/main/engine/antigravity/antigravityContinuation.ts`、`antigravityTranscriptWatch.ts`）**：`SelfResumedQuietMonitor` 结合本地转录水位动态延窗（`xhigh` 长思考与多步工具不再 30s 被腰斩）；修复 `CHECKPOINT` 转录回合转 ACP 静默收尾卡死、抑制期丢步及 `finishTranscriptTurn` 误吞同批后续步骤的问题。
 
 ## 行为口诀
 

@@ -23,8 +23,16 @@ import {
 } from '@shared/mobileAttachmentPolicy';
 import { translate } from '../i18n';
 import type { RemoteUserAttachment } from '../rpc/protocol';
-import type { DraftDocument } from '../store/remoteStore';
-import { triggerPickerInput } from './images';
+import type { DraftDocument, LocalImage } from '../store/remoteStore';
+import { addImageFiles, isRoutableImageFile, triggerPickerInput, type SetImages } from './images';
+
+/** 「添加文件」入口选中图片时的自动分流目标（复用图片压缩与引擎感知图片配额通道）。 */
+export interface ImageRouteTarget {
+  images: LocalImage[];
+  setImages: SetImages;
+  limit?: number;
+  byteLimit?: number;
+}
 
 /** 发送前判据（转发共享策略，UI 只从这里取，避免端内再写一份）。 */
 export { attachmentDraftIssue, documentDraftIssue } from '@shared/mobileAttachmentPolicy';
@@ -121,13 +129,36 @@ export function addDocumentFiles(
   docs: DraftDocument[],
   setDocs: SetDocuments,
   toast: (msg: string) => void,
-  options: { limit?: number; byteLimit?: number; singleMaxBytes?: number } = {},
+  options: {
+    limit?: number;
+    byteLimit?: number;
+    singleMaxBytes?: number;
+    imageTarget?: ImageRouteTarget;
+  } = {},
 ): void {
   if (!files?.length) return;
+  const allPicked = [...files];
+  let picked = allPicked;
+  if (options.imageTarget) {
+    const imageFiles: File[] = [];
+    const nonImageFiles: File[] = [];
+    for (const file of allPicked) {
+      if (isRoutableImageFile(file)) imageFiles.push(file);
+      else nonImageFiles.push(file);
+    }
+    if (imageFiles.length > 0) {
+      const { images, setImages, limit: imageLimit, byteLimit: imageByteLimit } = options.imageTarget;
+      addImageFiles(imageFiles, images, setImages, toast, {
+        ...(imageLimit !== undefined ? { limit: imageLimit } : {}),
+        ...(imageByteLimit !== undefined ? { byteLimit: imageByteLimit } : {}),
+      });
+    }
+    if (nonImageFiles.length === 0) return;
+    picked = nonImageFiles;
+  }
   const limit = options.limit ?? MOBILE_DOCUMENT_COUNT_DEFAULT;
   const byteLimit = options.byteLimit ?? MOBILE_DOCUMENT_BASE64_MAX;
   const singleMax = options.singleMaxBytes ?? MOBILE_DOCUMENT_SINGLE_MAX_BYTES;
-  const picked = [...files];
   const room = Math.max(0, limit - docs.length);
   if (room === 0) {
     toast(translate('attachmentCountLimit', { n: limit }));

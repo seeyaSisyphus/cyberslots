@@ -14,12 +14,13 @@
 import { act } from 'react';
 import type { Root } from 'react-dom/client';
 import { createRoot } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import JudgePanel from './JudgePanel';
+import RaceView from './RaceView';
 
 function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
   return {
@@ -119,7 +120,8 @@ describe('JudgePanel · 回看态初审意见可见性', () => {
       root.render(<JudgePanel race={race} />);
     });
     expect(container.textContent).toContain('A 的边界处理更稳');
-    expect(container.textContent).toContain('裁判正在按');
+    expect(container.textContent).toContain('策略：采纳 A');
+    expect(container.textContent).toContain('裁判会话创建中');
   });
 });
 
@@ -197,5 +199,203 @@ describe('JudgePanel · 初审评审中卡片高度稳定', () => {
       root.render(<JudgePanel race={race} />);
     });
     expect(container.textContent).toContain('25s');
+  });
+});
+
+describe('JudgePanel · 方案一结构收敛（单主轴聚焦 + 参考条）', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    window.cyberslots = {
+      ...window.cyberslots,
+      raceGet: vi.fn().mockResolvedValue(null),
+      sessionShadowRefusal: vi.fn().mockResolvedValue(null),
+      sessionMessagesGet: vi.fn().mockResolvedValue([]),
+      sessionWarmUp: vi.fn().mockResolvedValue(undefined),
+      engineConfigsGet: vi.fn().mockResolvedValue({
+        codex: { catalogModels: [], reasoningEffort: '', model: '', multiAgentV2: false, multiAgent: false, agentsEnabled: false },
+        kimi: { providers: [], exists: false },
+        claude: { modelLabels: null, installed: false },
+        opencode: { installed: false },
+        omp: { installed: false },
+        dsh: { installed: false },
+        pi: { installed: false, models: [] },
+      }),
+      opencodeCatalogGet: vi.fn().mockResolvedValue({ models: [], defaults: {} }),
+      ompCatalogGet: vi.fn().mockResolvedValue({ models: [] }),
+      dshCatalogGet: vi.fn().mockResolvedValue({ models: [], presets: [] }),
+    };
+    useChatStore.setState({
+      settings: { language: 'zh' } as never,
+      sessions: [
+        {
+          id: 'sess-judge',
+          engine: 'antigravity',
+          title: '裁判',
+          cwd: 'C:/work',
+          chatMode: 'work',
+          modelId: 'gemini-4-carbon',
+          permissionMode: 'default',
+          planMode: true,
+          status: 'running',
+          forkSeedCount: 0,
+          createdAt: 1,
+          updatedAt: 1,
+          pinned: false,
+        } as never,
+      ],
+      ui: {
+        'sess-judge': {
+          hydrated: true,
+          turnStartedAt: Date.now() - 10_000,
+          messages: [
+            { kind: 'user', id: 'u1', turnId: 1, text: '裁判任务', createdAt: 10 },
+            { kind: 'text', id: 't1', turnId: 1, text: '裁判思考输出中', streaming: true, createdAt: 20 },
+          ],
+          models: { current: 'gemini-4-carbon', available: ['gemini-4-carbon'] },
+          modes: { current: 'default', available: ['default'], planMode: true },
+          commands: [],
+        } as never,
+      },
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    document.body.innerHTML = '';
+    useRaceStore.setState({ races: {}, activeRaceId: null, preJudging: {}, errors: {} });
+    useChatStore.setState({ sessions: [], activeSessionId: null, ui: {} } as never);
+  });
+
+  it('已采纳且裁判会话运行中：单条 RaceLane 头部承载策略胶囊，无独立白卡且可放大 LaneZoom', async () => {
+    const race = makeRace({
+      preJudgeMode: 'auto',
+      preJudgeRecommendation: REC,
+      adopt: { strategy: 'preferA' },
+      sessions: { racerA: 'sess-a', racerB: 'sess-b', judge: 'sess-judge' },
+    });
+    await act(async () => {
+      root.render(<JudgePanel race={race} />);
+    });
+
+    // 策略胶囊合入裁判泳道头，旧独立状态条消失
+    expect(container.textContent).toContain('AI 自动采纳：以 A 为准，结合其余');
+    expect(container.textContent).not.toContain('AI 已自动采纳');
+    expect(container.textContent).not.toContain('正在生成方案');
+    expect(container.textContent).toContain('裁判思考输出中');
+
+    // 页面内仅存在唯一一个 BrandSpinner（消除双重 loading）
+    const spinners = Array.from(container.querySelectorAll('svg')).filter((svg) =>
+      Boolean(svg.querySelector('.brand-sparkle')),
+    );
+    expect(spinners).toHaveLength(1);
+
+    // 泳道头 ⤢ 放大可打开 LaneZoom（含直播/轨迹页签）
+    const zoomBtn = Array.from(container.querySelectorAll('button[aria-label="放大查看"]')).find(
+      (b) => !b.closest('.group-collapse'),
+    ) as HTMLButtonElement | undefined;
+    expect(zoomBtn).toBeTruthy();
+    await act(async () => {
+      zoomBtn!.click();
+    });
+    const overlay = container.querySelector('[data-airspace-safe="race-view-overlay"]');
+    expect(overlay).not.toBeNull();
+    expect(overlay!.textContent).toContain('直播');
+    expect(overlay!.textContent).toContain('轨迹');
+    expect(overlay!.textContent).toContain('裁判思考输出中');
+  });
+
+  it('前序方案与初审参考条：快捷芯片打开 A 方案弹窗，对比按钮展开内联双栏并可切反驳页签', async () => {
+    const race = makeRace({
+      artifacts: {
+        planA: '# 方案 A 全文',
+        rebuttalA: '# 反驳 A 内容',
+        planB: '# 方案 B 全文',
+        rebuttalB: '# 反驳 B 内容',
+      },
+      preJudgeRecommendation: REC,
+      adopt: { strategy: 'adoptA' },
+      sessions: { racerA: 'sess-a', racerB: 'sess-b', judge: 'sess-judge' },
+    });
+    await act(async () => {
+      root.render(<JudgePanel race={race} />);
+    });
+
+    // 1. 点击 [A 方案] 快捷芯片直接弹出方案 A 全文
+    const chipA = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'A 方案');
+    expect(chipA).toBeTruthy();
+    await act(async () => {
+      chipA!.click();
+    });
+    expect(document.body.textContent).toContain('方案 A 全文');
+    const closeZoom = document.body.querySelector('button[aria-label="关闭（Esc）"]') as HTMLButtonElement | null;
+    expect(closeZoom).not.toBeNull();
+    await act(async () => {
+      closeZoom!.click();
+    });
+
+    // 2. 默认对比抽屉收起，点击 [对比] 后展开并支持切换 [⚔ 反驳·辩护]
+    const collapseBox = container.querySelector('.group-collapse');
+    expect(collapseBox).not.toBeNull();
+    expect(collapseBox!.className).not.toContain('expanded');
+
+    const compareBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('对比'),
+    );
+    expect(compareBtn).toBeTruthy();
+    expect(compareBtn!.getAttribute('aria-expanded')).toBe('false');
+    await act(async () => {
+      compareBtn!.click();
+    });
+    expect(collapseBox!.className).toContain('expanded');
+    expect(compareBtn!.getAttribute('aria-expanded')).toBe('true');
+    expect(collapseBox!.textContent).toContain('方案 A 全文');
+    expect(collapseBox!.textContent).toContain('方案 B 全文');
+
+    const rebuttalTab = Array.from(collapseBox!.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('反驳·辩护'),
+    );
+    expect(rebuttalTab).toBeTruthy();
+    await act(async () => {
+      rebuttalTab!.click();
+    });
+    expect(collapseBox!.textContent).toContain('反驳 A 内容');
+  });
+
+  it('RaceView 阶段焦点自动收拢：未采纳展示顶层双栏对比，采纳后自动收起为单主轴', async () => {
+    const base = makeRace({
+      stage: 'judging',
+      adopt: undefined,
+      preJudgeRecommendation: REC,
+      artifacts: { planA: '# 方案 A 标题', planB: '# 方案 B 标题' },
+      sessions: { racerA: 'sess-a', racerB: 'sess-b', judge: 'sess-judge' },
+    });
+    useRaceStore.setState({ races: { r1: base }, activeRaceId: 'r1' });
+
+    await act(async () => {
+      root.render(<RaceView raceId="r1" />);
+    });
+    // 未采纳：顶层 max-w-[1320px] 双栏对比在场，且不出现参考条对比钮
+    expect(container.querySelector('.max-w-\\[1320px\\]')).not.toBeNull();
+    expect(container.textContent).toContain('提交决策，让裁判出方案');
+
+    // 采纳后：顶层双栏收起，全页收敛为单主轴（参考条 + 裁判泳道）
+    await act(async () => {
+      useRaceStore.setState({
+        races: { r1: { ...base, adopt: { strategy: 'preferA' }, preJudgeMode: 'auto' } },
+      });
+    });
+    expect(container.querySelector('.max-w-\\[1320px\\]')).toBeNull();
+    expect(container.textContent).toContain('A 方案');
+    expect(container.textContent).toContain('B 方案');
+    expect(container.textContent).toContain('AI 自动采纳：以 A 为准，结合其余');
+    expect(container.textContent).toContain('裁判思考输出中');
   });
 });

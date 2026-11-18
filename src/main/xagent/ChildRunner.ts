@@ -570,6 +570,9 @@ export class ChildRunner {
       chosen = {
         usage: usageWithCtx,
         ...(model ? { resolvedModel: model } : {}),
+        ...(settleResult.usage.durationMs !== undefined && settleResult.usage.durationMs > 0
+          ? { genMs: settleResult.usage.durationMs }
+          : {}),
       };
     }
     if (!chosen) return undefined;
@@ -651,6 +654,9 @@ export class ChildRunner {
         ...(picked?.usage ? { usage: picked.usage } : {}),
         ...(picked?.costUsd !== undefined ? { costUsd: picked.costUsd } : {}),
         ...(picked?.resolvedModel ? { resolvedModel: picked.resolvedModel } : {}),
+        ...(picked?.genMs !== undefined ? { genMs: picked.genMs } : {}),
+        ...(picked?.rateMs !== undefined ? { rateMs: picked.rateMs } : {}),
+        ...(picked?.rateOutput !== undefined ? { rateOutput: picked.rateOutput } : {}),
         skipTerminalXlog: true,
       });
     } finally {
@@ -683,12 +689,19 @@ export class ChildRunner {
       mapped.closeReason = 'failed';
     }
     const snap = run.childSessionId ? this.sessions.captureUsageSnapshot?.(run.childSessionId) : undefined;
+    const snapTok = totalUsageTokens(snap?.usage);
+    const resTok = totalUsageTokens(result.usage);
     const useSnapshot =
-      snap &&
-      hasPositiveUsageTokens(snap.usage) &&
-      (!hasPositiveUsageTokens(result.usage) || (result.usage.approx === true && snap.usage.approx !== true));
+      snap != null &&
+      snapTok > 0 &&
+      (resTok <= 0 ||
+        (result.usage.approx === true && snap.usage.approx !== true) ||
+        (snap.usage.approx !== true && snapTok >= resTok));
     const effectiveUsage = useSnapshot ? snap.usage : result.usage;
     const effectiveModel = useSnapshot ? (snap.resolvedModel ?? result.resolvedModel) : result.resolvedModel;
+    const genMs = useSnapshot ? (snap.genMs ?? result.usage?.durationMs) : (result.usage?.durationMs ?? snap?.genMs);
+    const rateMs = useSnapshot ? snap.rateMs : undefined;
+    const rateOutput = useSnapshot ? snap.rateOutput : undefined;
     const costUsd = useSnapshot && snap.costUsd !== undefined
       ? snap.costUsd
       : run.childSessionId
@@ -711,6 +724,9 @@ export class ChildRunner {
       error,
       usage: effectiveUsage,
       costUsd,
+      ...(genMs !== undefined && genMs > 0 ? { genMs } : {}),
+      ...(rateMs !== undefined && rateMs > 0 ? { rateMs } : {}),
+      ...(rateOutput !== undefined && rateOutput > 0 ? { rateOutput } : {}),
       resolvedModel: effectiveModel,
       stopReason: result.stopReason,
     });
@@ -742,6 +758,9 @@ export class ChildRunner {
       error?: string;
       usage?: XAgentTaskRecord['usage'];
       costUsd?: number;
+      genMs?: number;
+      rateMs?: number;
+      rateOutput?: number;
       resolvedModel?: string;
       stopReason?: string;
       skipTerminalXlog?: boolean;
@@ -786,6 +805,9 @@ export class ChildRunner {
       ...(outcome.error !== undefined ? { error: outcome.error } : {}),
       ...(outcome.usage ? { usage: outcome.usage } : {}),
       ...(outcome.costUsd !== undefined ? { costUsd: outcome.costUsd } : {}),
+      ...(outcome.genMs !== undefined ? { genMs: outcome.genMs } : {}),
+      ...(outcome.rateMs !== undefined ? { rateMs: outcome.rateMs } : {}),
+      ...(outcome.rateOutput !== undefined ? { rateOutput: outcome.rateOutput } : {}),
     });
 
     if (!outcome.skipTerminalXlog) {
@@ -898,6 +920,9 @@ export class ChildRunner {
           this.store.update(run.taskId, {
             usage: snap.usage,
             ...(costUsd !== undefined ? { costUsd } : {}),
+            ...(snap.genMs !== undefined ? { genMs: snap.genMs } : {}),
+            ...(snap.rateMs !== undefined ? { rateMs: snap.rateMs } : {}),
+            ...(snap.rateOutput !== undefined ? { rateOutput: snap.rateOutput } : {}),
             ...(fallbackModel ? { resolvedModel: fallbackModel } : {}),
           });
         }

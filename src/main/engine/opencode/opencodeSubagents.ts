@@ -537,34 +537,46 @@ export class OpencodeSubagents {
     this.cardKernel.submit({ kind: 'subagent.control', op: 'reset' });
   }
 
+  private ownerTurnOf(toolCallId: string): number {
+    return (
+      this.bgTaskCards.get(toolCallId)?.turnId ??
+      this.childCardTurn.get(toolCallId) ??
+      this.cardKernel.getTurnId(toolCallId) ??
+      this.host.getTurnId()
+    );
+  }
+
   private addChildStepUsage(view: ChildSubagentView, t: OpencodeTokenBucket): void {
     const raw = { input: t.input, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, output: t.output + t.reasoning };
+    const ownerTurn = this.ownerTurnOf(view.toolCallId);
+    const isCurrentOwner = Boolean(this.host.getTurnStartedAt()) && ownerTurn > 0 && ownerTurn === this.host.getTurnId();
     if (raw.input || raw.cacheRead || raw.cacheWrite || raw.output) {
       view.sawStepUsage = true;
       const now = Date.now();
       let stepDuration = 0;
       if (view.stepStartMs) {
         stepDuration = now - view.stepStartMs;
-        if (stepDuration > 0) {
+        if (stepDuration > 0 && isCurrentOwner) {
           this.host.ingest({
             kind: 'usage.subagent-duration',
-            turnId: this.host.getTurnId(),
+            turnId: ownerTurn,
             durationMs: stepDuration,
           });
         }
       }
       view.stepStartMs = now;
-      this.bookChildUsage(view, raw, stepDuration);
+      this.bookChildUsage(view, raw, stepDuration, isCurrentOwner);
       return;
     }
-    this.bookChildUsage(view, raw);
+    this.bookChildUsage(view, raw, 0, isCurrentOwner);
   }
   private bookChildUsage(
     view: ChildSubagentView,
     raw: { input: number; cacheRead: number; cacheWrite: number; output: number },
     stepDurationMs = 0,
+    isCurrentOwner = Boolean(this.host.getTurnStartedAt()) && this.ownerTurnOf(view.toolCallId) === this.host.getTurnId(),
   ): void {
-    if (this.host.getTurnStartedAt()) {
+    if (isCurrentOwner) {
       this.host.addTurnUsage(raw, { calls: 1, model: view.model });
       this.host.markStepUsage();
     } else {
@@ -615,17 +627,18 @@ export class OpencodeSubagents {
   }
 
   private emitChildProgress(toolCallId: string, frame: SubagentProgressFrame): void {
+    const ownerTurn = this.ownerTurnOf(toolCallId);
     this.cardKernel.submit({
       kind: 'subagent.signal',
       phase: 'progress',
       toolCallId,
-      turnId: this.host.getTurnId(),
+      turnId: ownerTurn,
       ...(frame.line !== undefined ? { line: frame.line } : {}),
       ...(frame.transcript ? { transcript: frame.transcript } : {}),
       emitFrame: false,
     });
     this.host.toolCards.emitOpen({
-      turnId: this.host.getTurnId(),
+      turnId: ownerTurn,
       toolCallId,
       mode: 'patch',
       content: buildToolContent({ progress: frame }),

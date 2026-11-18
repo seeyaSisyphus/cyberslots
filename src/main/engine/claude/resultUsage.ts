@@ -16,14 +16,19 @@ import { stripGatewaySegments } from '@shared/modelName';
 
 import {
   addBreakdown,
+  addCumulativeDelta,
   breakdownOf,
   bucketsToBreakdown,
+  bucketsToCumulative,
+  cumulativeOf,
   diffCumulative,
   isZeroBreakdown,
+  isZeroCumulative,
   modelSegments,
   TurnUsageAccumulator,
   usageFromBreakdown,
   ZERO_BREAKDOWN,
+  type CumulativeUsageSnapshot,
   type UsageBreakdown,
 } from '../turnUsage';
 import { claudeModelBaseId } from './resolveClaude';
@@ -48,6 +53,17 @@ export function readModelBreakdown(mu: Record<string, unknown> | undefined): Usa
   });
 }
 
+/** 读出进程累计型号用量快照（只可进差分/水位推进，禁止混入增量求和）。 */
+export function readModelCumulative(mu: Record<string, unknown> | undefined): CumulativeUsageSnapshot {
+  const n = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  return bucketsToCumulative({
+    input: n(mu?.inputTokens),
+    cacheRead: n(mu?.cacheReadInputTokens),
+    cacheWrite: n(mu?.cacheCreationInputTokens),
+    output: n(mu?.outputTokens),
+  });
+}
+
 /**
  * 一次 `result` 的逐模型增量条目。
  *
@@ -60,7 +76,7 @@ export function collectUsageEntries(opts: {
   modelUsage: ModelUsageMap;
   usageDelta: ModelUsageMap;
   hasDelta: boolean;
-  baseline: Map<string, UsageBreakdown>;
+  baseline: Map<string, CumulativeUsageSnapshot>;
   resumeBaselinePending: boolean;
   resultHasUsage: boolean;
   supportsNegativeResetDetection?: boolean;
@@ -73,17 +89,17 @@ export function collectUsageEntries(opts: {
     const ids = new Set([...Object.keys(opts.modelUsage), ...Object.keys(opts.usageDelta)]);
     for (const id of ids) {
       const delta = readModelBreakdown(opts.usageDelta[id]);
-      const cumulative = id in opts.modelUsage ? readModelBreakdown(opts.modelUsage[id]) : undefined;
+      const cumulative = id in opts.modelUsage ? readModelCumulative(opts.modelUsage[id]) : undefined;
       if (!isZeroBreakdown(delta)) entries.push({ model: id, breakdown: delta });
-      const synthetic = addBreakdown(opts.baseline.get(id), delta);
-      const next = cumulative ? maxBreakdown(cumulative, synthetic) : synthetic;
-      if (!isZeroBreakdown(next)) opts.baseline.set(id, next);
+      const synthetic = addCumulativeDelta(opts.baseline.get(id), delta);
+      const next = cumulative ? maxCumulative(cumulative, synthetic) : synthetic;
+      if (!isZeroCumulative(next)) opts.baseline.set(id, next);
     }
     return { entries, emptyDeltaWithUsage: entries.length === 0 && opts.resultHasUsage };
   }
   const allowReset = opts.supportsNegativeResetDetection ?? true;
   for (const [id, mu] of Object.entries(opts.modelUsage)) {
-    const cur = readModelBreakdown(mu);
+    const cur = readModelCumulative(mu);
     const breakdown = opts.resumeBaselinePending ? ZERO_BREAKDOWN : diffCumulative(opts.baseline.get(id), cur, allowReset);
     opts.baseline.set(id, cur);
     if (!isZeroBreakdown(breakdown)) entries.push({ model: id, breakdown });
@@ -193,12 +209,12 @@ export function computeTurnUsage(input: ComputeTurnUsageInput): { usage: UsageIn
 }
 
 /** 逐字段取大（水位只许前进；用于「累计停更 vs 增量已入账」的对账）。 */
-function maxBreakdown(a: UsageBreakdown, b: UsageBreakdown): UsageBreakdown {
-  return {
-    inputTokens: Math.max(a.inputTokens, b.inputTokens),
-    cachedInputTokens: Math.max(a.cachedInputTokens, b.cachedInputTokens),
-    outputTokens: Math.max(a.outputTokens, b.outputTokens),
-  };
+function maxCumulative(a: CumulativeUsageSnapshot, b: CumulativeUsageSnapshot): CumulativeUsageSnapshot {
+  return cumulativeOf(
+    Math.max(a.inputTokens, b.inputTokens),
+    Math.max(a.cachedInputTokens, b.cachedInputTokens),
+    Math.max(a.outputTokens, b.outputTokens),
+  );
 }
 
 /**

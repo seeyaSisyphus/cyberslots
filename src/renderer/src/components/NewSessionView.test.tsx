@@ -485,3 +485,87 @@ describe('NewSessionView dsh 模式选择器居中对齐与非顶起行为', () 
     expect(accordion?.classList.contains('pointer-events-none')).toBe(true);
   });
 });
+
+describe('NewSessionView 引擎胶囊材质与选中态', () => {
+  it('引擎主胶囊条与 dsh 模式条挂载 seg-track / seg-pill、不可用项置灰禁点，worktree 关闭态图标盒带边框', async () => {
+    localStorage.setItem('cyberslots:new-session-worktree', 'false');
+    useChatStore.setState({
+      settings: {
+        workspaces: [],
+        engineOrder: ['codex', 'kimi', 'dsh', 'pi'],
+        language: 'zh',
+      } as unknown as AppSettings,
+      engineAvailability: { codex: true, kimi: true, dsh: true, pi: false } as EngineMap<boolean>,
+      dshCatalog: {
+        models: [],
+        presets: [{ id: 'standard', isDefault: true }, { id: 'minimal' }],
+      },
+    });
+    const { container } = await mount();
+
+    const tracks = Array.from(container.querySelectorAll('.seg-track'));
+    expect(tracks.length).toBeGreaterThanOrEqual(2); // 主引擎条 + dsh 模式条
+    const mainTrack = tracks[0]!;
+    const presetTrack = tracks[1]!;
+
+    const pill = mainTrack.querySelector('.seg-pill');
+    expect(pill).toBeTruthy();
+    expect(pill!.className).toContain('ease-spring');
+
+    const codexBtn = Array.from(mainTrack.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('Codex'),
+    );
+    const kimiBtn = Array.from(mainTrack.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('Kimi Code'),
+    );
+    const dshBtn = Array.from(mainTrack.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('DeepSeek Harness'),
+    );
+    const piBtn = Array.from(mainTrack.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('Pi'),
+    );
+    expect(codexBtn?.getAttribute('data-active')).toBe('true');
+    expect(codexBtn?.className).toContain('font-semibold');
+    expect(codexBtn?.querySelector('span[aria-hidden]')?.className).toContain('font-semibold');
+    expect(kimiBtn?.getAttribute('data-active')).toBe('false');
+
+    // 未安装引擎保持 aria-disabled 且点击不激活
+    expect(piBtn?.getAttribute('aria-disabled')).toBe('true');
+    expect(piBtn?.className).toContain('opacity-40');
+    expect(piBtn?.className).toContain('cursor-not-allowed');
+    await act(async () => {
+      piBtn?.click();
+    });
+    expect(piBtn?.getAttribute('data-active')).toBe('false');
+    expect(codexBtn?.getAttribute('data-active')).toBe('true');
+
+    await act(async () => {
+      kimiBtn?.click();
+    });
+    expect(kimiBtn?.getAttribute('data-active')).toBe('true');
+    expect(kimiBtn?.className).toContain('font-semibold');
+    expect(codexBtn?.getAttribute('data-active')).toBe('false');
+
+    // 切到 DeepSeek Harness 后校验 dsh 模式子胶囊材质与选中态
+    await act(async () => {
+      dshBtn?.click();
+    });
+    expect(dshBtn?.getAttribute('data-active')).toBe('true');
+    expect(presetTrack.querySelector('.seg-pill')?.className).toContain('ease-spring');
+    const stdPresetBtn = Array.from(presetTrack.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('标准模式'),
+    );
+    const minPresetBtn = Array.from(presetTrack.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('极简模式'),
+    );
+    expect(stdPresetBtn?.getAttribute('data-active')).toBe('true');
+    expect(stdPresetBtn?.className).toContain('font-semibold');
+    expect(stdPresetBtn?.querySelector('span[aria-hidden]')?.className).toContain('font-semibold');
+    expect(minPresetBtn?.getAttribute('data-active')).toBe('false');
+
+    const row = container.querySelector('[data-testid="worktree-toggle-row"]') as HTMLDivElement | null;
+    const iconBox = row?.querySelector('div.h-8.w-8');
+    expect(iconBox?.className).toContain('border');
+    expect(iconBox?.className).toContain('border-line/80');
+  });
+});

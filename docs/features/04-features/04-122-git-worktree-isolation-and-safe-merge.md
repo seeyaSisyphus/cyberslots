@@ -174,10 +174,14 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
    - **分支胶囊三色待处理高亮与懒拉预检（`WorktreeBranchChip.tsx`，2026-09-11 演进）**：胶囊已拆为独立组件，按隔离区状态着色——冲突解决中琥珀（warn）/ 有待提交改动（dirty）或待合流提交（ahead）金色（accent）/ 干净中性灰，与移动端头部徽标同口径；高亮数据为组件自懒拉 precheck（进入/切换会话 + 回合收尾 + 程序化提交 nonce 三触发，token 丢弃切会话后迟到响应），刻意不读 `worktreePending` 汇总表（无 dirty 维度，表达不了「代码待提交」）；Tip 悬浮层同步展示状态行（「冲突解决中…」/「隔离区有 N 个提交待合流 · 未提交改动」）；
    - 点击唤出通透毛玻璃合流面板，展示预演结果（无冲突 / 待合并 / 冲突中）；
    - 发生冲突时，提供「让 AI 解决冲突」专属动作，自动组装冲突文件路径与上下文提示词发送至输入流，由 Agent 在隔离区内解决冲突并验证；
-   - 合流成功后提示同步完成，支持一键将当前会话切回源主目录或保留隔离；
+   - 合流成功后成功视图定格 600ms 即自动关闭并浮出全局 success Toast（详见下方第 4 条），仍支持合流时勾选「合并后删除隔离区并回到主目录」或保留隔离；
 3. **删除与迁移弹窗**：
    - `WorktreeDeleteDialog`：直观展示未提交文件列表与提交数，提供保留分支安全删除选项；
    - `WorktreeMigrateDialog`：普通会话一键安全迁移至隔离工作区。
+4. **桌面端合流成功自动收场（`src/renderer/src/components/WorktreeMergePanel.tsx`，2026-11-18 收口，契约 603）**：
+   - **痛点与判据**：`worktreeMergeFinalize` 成功后桌面端停在成功视图、必须再点「完成」才关窗，而移动端同一终态早已按契约 83 定格 600ms 自动收起抽屉并弹全局 Toast——同一交互只规划了移动端，属**功能设计遗漏收口（双端交互不一致）**；
+   - **改法**：成功视图（逐仓绿勾 + `→` 基线短哈希）保留 600ms 后自动 `closeWorktreeMerge()`；结果文案（`worktreeMergeSuccessReturned` / `worktreeMergeSuccessKept`）在关闭同时经全局 `showToast({ message, kind: 'success' })` 承接；自动离场定时器在手动关闭（X / Esc / 完成）、切会话、面板卸载时清理，触发时校验 `worktreeMergeSessionId` 仍指向原目标，避免旧定时器关掉定格期内重开的同会话面板；finalize 失败仍留在面板并上常驻失败卡；
+   - **回归锚点**：`WorktreeMergePanel.test.tsx` 新增「合流成功：定格 600ms 后自动关闭面板，结果文案改由全局 Toast 承接」（fake timers 只接管倒计时；断言定格期内成功视图仍在、推进 600ms 后 store 面板归 null 且 Toast 为 success），15/15 PASS；
 
 ### 移动端体验
 1. **首页新建抽屉同构（`mobile/src/pages/HomePage.tsx`，2026-09-11 演进，详见 §4.150）**：
@@ -264,8 +268,8 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 | `mobile/src/components/WorktreeMergeSheet.test.tsx`（2026-10-05 收口） | 新增「dirty 态键盘抬起」回归锚点：铺设 `visualViewport` 键盘几何环境，断言输入与两枚动作钮不在滚动容器内、其容器为卡片直接子节点且 `shrink-0`（对旧结构可红；现 17/17 PASS） |
 | `src/renderer/src/components/WorktreeToggle.tsx` | 桌面端 Worktree 隔离开发开关组件 |
 | `src/renderer/src/components/WorktreeBranchPicker.tsx` | 桌面端已有任务分支附着选择器 |
-| `src/renderer/src/components/WorktreeMergePanel.tsx` | 桌面端合流状态机面板、冲突展示、dirty 提交标题 hover/focus 浮现 clear 清空按钮及 Tip 悬浮提示、dirty 快速提交（done/noop 反馈）与一键合流控制；清单全量展示 + 56 行独立滚动。**（2026-10-06）** 动作失败上常驻失败卡（`chatStore.worktreeMergeActionError`）、错误文案按 shared 解构为描述 + 逐行文件清单、finalize 失败与 apply 失败去复读 |
-| `src/renderer/src/components/WorktreeMergePanel.test.tsx` | 桌面端合流面板单元测试（覆盖无冲突 finalize / dispatch 失败 / 非末引用禁用 / dirty 快速提交 / noop 提示 / blocked 展示 / 标题输入框 hover 与 focus 显隐 clear 按钮及点击清空并保留 focus，**含常驻失败卡用例**，12/12 PASS） |
+| `src/renderer/src/components/WorktreeMergePanel.tsx` | 桌面端合流状态机面板、冲突展示、dirty 提交标题 hover/focus 浮现 clear 清空按钮及 Tip 悬浮提示、dirty 快速提交（done/noop 反馈）与一键合流控制；清单全量展示 + 56 行独立滚动。**（2026-10-06）** 动作失败上常驻失败卡（`chatStore.worktreeMergeActionError`）、错误文案按 shared 解构为描述 + 逐行文件清单、finalize 失败与 apply 失败去复读。**（2026-11-18）** finalize 成功后成功视图定格 600ms 自动关闭，并交由全局 success Toast 承接结果（与移动端同口径，契约 603）；离场定时器在手动关闭 / 切会话 / 卸载时清理，触发时校验目标 sessionId 防误关 |
+| `src/renderer/src/components/WorktreeMergePanel.test.tsx` | 桌面端合流面板单元测试（覆盖无冲突 finalize / dispatch 失败 / 非末引用禁用 / dirty 快速提交 / noop 提示 / blocked 展示 / 标题输入框 hover 与 focus 显隐 clear 按钮及点击清空并保留 focus / **合流成功定格 600ms 自动关闭并派发 success Toast**，**含常驻失败卡用例**，15/15 PASS） |
 | `src/renderer/src/components/WorktreeMergeBar.tsx` | 桌面端会话内合流行条，busy 时 BrandSpinner 与真实合流状态解耦展示（含单测） |
 | `src/renderer/src/components/WorktreeDeleteDialog.tsx` | 桌面端会话删除未合流数据安全阻断与确认弹窗 |
 | `src/renderer/src/components/WorktreeMigrateDialog.tsx` | 桌面端中途迁移至隔离工作区确认弹窗 |
@@ -353,10 +357,16 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
     - 运行 `npx vitest run src/shared/worktreeMergeError.test.ts mobile/src/components/WorktreeMergeSheet.test.tsx src/renderer/src/components/WorktreeMergePanel.test.tsx test/i18nParity.test.ts`，全量 45 项通过（shared 7 + Sheet 20 + Panel 12 + i18n 6）；
     - 实施契约 203 可失败性自检：双端各一次——回退旧实现（失败走本地 `setError`）→ 新用例精准变红（卡被 refresh 清掉）；去掉文件清单逐行渲染 → 文件清单节点数断言变红；
     - 双端 `typecheck`（Node + Web 双配置）与 `tsc --noEmit -p mobile/tsconfig.json` 零错误；`hooks-guard` / `ui-guard` 通过；`scope:check` 本次文件零越界。
-15. **XAgent 嵌套隔离检出从父叉与降级提示回传（2026-11-18 收口，契约 601）**：
+
+15. **桌面端合流成功自动收场验证（2026-11-18 收口，契约 603）**：
+    - 运行 `npx vitest run src/renderer/src/components/WorktreeMergePanel.test.tsx`，15 项用例全量通过（15/15 PASS，新增「合流成功：定格 600ms 后自动关闭面板，结果文案改由全局 Toast 承接」：fake timers 只接管 600ms 倒计时，先断言定格期内成功视图与短哈希仍在、`worktreeMergeSessionId` 未清，推进 600ms 后断言面板归 null 且全局 Toast 为 `success` 并含「已合并回源仓库」）；
+    - `npm run typecheck`（node / web / mobile / tests）四段 exit 0；按契约 417 未跑全量；桌面端真机待用户实测：打开有待合流提交的隔离会话 → 点输入框上方合流行条 → 「合并回 main」→ 成功态约 0.6s 自动关闭并浮出 success Toast，无需再点「完成」；
+    - `docs/agents/worktree.md` 沉淀第 603 条契约「双端合流成功自动收场契约（强制）」。
+16. **XAgent 嵌套隔离检出从父叉与降级提示回传（2026-11-18 收口，契约 606）**：
     - 子代理 `access:'worktree'` 且父会话已在隔离检出时，`SessionLifecycleOpsCoordinator` 优先 `worktree.forkFrom(parentMeta.worktree, engine)`，用返回的 `pathMap` 换算 `cwd` 与多根（无父检出才退回 `worktree.create`）；`shared` 模式继承父 `cwd` / `workspaceId` / `effectiveWorkspaceRoots`，不再被 `settings.workspaces[0].folders[0]` 拉回源仓。
     - 纯聊天父会话（`chatMode:'chat'`）不继承 scratch / workspace / worktree，子会话走独立 `makeScratchDir` 并保持 `chat` 模式；跨引擎信任只在检出建成后对非托管（直通）目录补写，托管检出由 `WorktreeService` 的 `inheritTrusted` 负责，建 worktree 失败不会提前污染源仓信任。
     - `forkFrom` / `create` 的降级 `warnings` 同时写入父会话消息流（`⚠ [<子任务名>] …`，契约 369），XAgent 子会话销毁后提示仍可见；`absorbChanges` 改为 async 并等待子会话扫描落定，父会话切到同工作区其他有效根也能吸纳。
     - 验证：`npx vitest run src/main/engine/session/sessionCoordinators.unit.test.ts` **17 例全绿**（shared 继承、嵌套 forkFrom、chat 隔离、信任边界、警告透传、删除清理）；按契约 417 **未跑全量**。
+
 ---
 > [← 返回功能索引](../index.md)

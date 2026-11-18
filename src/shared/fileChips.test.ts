@@ -17,6 +17,8 @@ import {
   fileChipName,
   splitFileChipMarkers,
   splitTextByMarkers,
+  type DraftFileChip,
+  type FileChipSegment,
 } from './fileChips';
 
 describe('fileChipName / fileChipMarker', () => {
@@ -115,5 +117,21 @@ describe('composeWithFileChips', () => {
     const { text, chips: restored } = extractFileChips(composed, chips.map((c) => c.path));
     expect(text).toBe('问题');
     expect(restored).toEqual(chips);
+  });
+
+  it('DraftFileChip 与 FileChipSegment 支持可选 dir 字段且保持向后兼容', () => {
+    const dirChip: DraftFileChip = { name: 'src', path: '/r/src', dir: true };
+    const seg: FileChipSegment = { type: 'file', name: 'src', path: '/r/src', dir: true };
+    expect(dirChip.dir).toBe(true);
+    expect(seg.dir).toBe(true);
+
+    const composed = composeWithFileChips('看看这个目录', [dirChip]);
+    expect(composed).toBe('src(/r/src)\n\n看看这个目录');
+    const restored = extractFileChips(composed, ['/r/src']);
+    expect(restored).toEqual({ text: '看看这个目录', chips: [{ name: 'src', path: '/r/src' }] });
+    expect(splitFileChipMarkers(composed, ['/r/src'])).toEqual([
+      { type: 'file', name: 'src', path: '/r/src' },
+      { type: 'text', text: '\n\n看看这个目录' },
+    ]);
   });
 });

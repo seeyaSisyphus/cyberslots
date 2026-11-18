@@ -21,9 +21,11 @@ import type { EngineSwitchPlan, UnifiedMessage } from '@shared/types';
 import type { SessionWorkspaceUpdateRequest } from '@shared/ipc';
 import { mergeSessionListTitles, mergeSessionTitle } from '@shared/remote';
 import { subagentCapability } from '@shared/subagentCapabilities';
+import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
 import { shouldAnnounceSubagentApply } from '@shared/subagentApply';
 import { usageSeedFromMessages } from '@shared/usageSeed';
 import { fullHandoverBlocked } from '@shared/engineSwitch';
+import { isSwarmSnapshot } from '@shared/swarmRail';
 import { liveProjectKeys, pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { isAnnotationSelection, isCodeSelection, isRaceArtifactSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
@@ -42,14 +44,18 @@ import {
   announceSystem,
   autoTitleSession,
   bumpSessionUpdatedAt,
+  bumpSwarmRefreshSeq,
   CHANGES_DISMISS_KEY,
+  clearSessionSwarmDismiss,
   COLLAPSED_PROJECTS_KEY,
   COLLAPSED_WORKSPACES_KEY,
+  currentSwarmRefreshSeq,
   emptyUi,
   HIDE_EMPTY_GROUPS_STORAGE_KEY,
   isDefaultTitle,
   mergeHydratedMessages,
   mutateUi,
+  nextSwarmRefreshSeq,
   normPath,
   pathKeyEq,
   isSameOrUnder,
@@ -68,6 +74,7 @@ import {
   sessionMetasEqual,
   SHADOW_DISMISS_KEY,
   stampTurnStart,
+  SWARM_DISMISS_KEY,
   TOWER_DISMISS_KEY,
   turnErrorRetryInFlight,
   withIpcTimeout,
@@ -228,6 +235,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   dismissedShadowRefusal: readDismissMap(SHADOW_DISMISS_KEY),
   dismissedContextOverflow: readDismissMap(CTX_OVERFLOW_DISMISS_KEY),
   dismissedTower: readDismissMap(TOWER_DISMISS_KEY),
+  dismissedSwarm: readDismissMap(SWARM_DISMISS_KEY),
   workflowDismissed: readDismissMap(WORKFLOW_DISMISS_KEY),
   modelPickerRequests: {},
   changesRefreshTick: {},
@@ -563,6 +571,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     // 变化时下发，切会话/冷启动/重连后必须主动取一次，否则行条与看板丢失。
     // 只在能力面支持时拉（其余引擎不会开塔，白拉一次 IPC 无意义）。
     if (meta?.capabilities?.tower) void get().refreshTower(id);
+    if (meta && subagentTranscriptFileLayoutOf(meta.engine) === 'antigravity-brain') {
+      void get().refreshSwarm(id);
+    }
     void window.cyberslots.sessionMessagesGet(id).then((persisted) => {
       // 水合是**纯读视图合并**：一律原样采用主进程消息库送来的状态，绝不在此改判
       // 终态。曾经这里把「非 running 会话」的进行态工具卡归一为 canceled —— 判据
@@ -1004,6 +1015,14 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     const next = { ...get().dismissedTower, [sessionId]: signature };
     persistDismissMap(TOWER_DISMISS_KEY, next);
     set({ dismissedTower: next });
+  },
+
+  dismissSwarm(sessionId, signature) {
+    const next = { ...get().dismissedSwarm };
+    if (signature) next[sessionId] = signature;
+    else delete next[sessionId];
+    persistDismissMap(SWARM_DISMISS_KEY, next);
+    set({ dismissedSwarm: next });
   },
 
   dismissWorkflowRail(sessionId, signature) {
@@ -1574,9 +1593,13 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     let completed = false;
     try {
       const removed = await window.cyberslots.sessionUndo(sessionId, messageId);
+      bumpSwarmRefreshSeq(sessionId);
+      clearSessionSwarmDismiss(set, get, sessionId);
       mutateUi(set, sessionId, (ui) => {
         const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
-        return idx < 0 ? ui : { ...ui, messages: ui.messages.slice(0, idx) };
+        return idx < 0
+          ? { ...ui, swarmSnapshot: undefined }
+          : { ...ui, swarmSnapshot: undefined, messages: ui.messages.slice(0, idx) };
       });
       set((s) => ({
         composerDrafts: {
@@ -1918,6 +1941,40 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         sessionId,
         detail: err instanceof Error ? err.message : String(err),
       });
+    }
+  },
+
+  async refreshSwarm(sessionId, opts) {
+    const seq = nextSwarmRefreshSeq(sessionId);
+    const startSession = get().sessions.find((m) => m.id === sessionId);
+    const startEngineSessionId = startSession?.engineSessionId;
+    const startEngine = startSession?.engine;
+    const startSlot = startSession?.antigravityAccountSlot;
+    try {
+      const snap = await window.cyberslots?.sessionSwarmSnapshot?.(sessionId);
+      if (currentSwarmRefreshSeq(sessionId) !== seq) return;
+      const currentSession = get().sessions.find((m) => m.id === sessionId);
+      if (!isSwarmSnapshot(snap) || !currentSession) return;
+      if (
+        currentSession.engine !== startEngine ||
+        currentSession.antigravityAccountSlot !== startSlot ||
+        currentSession.engineSessionId !== startEngineSessionId
+      ) {
+        return;
+      }
+      const prevSnap = get().ui[sessionId]?.swarmSnapshot;
+      if (prevSnap && snap.readAt < prevSnap.readAt) return;
+      if (snap.status === 'not-initialized' && !prevSnap) return;
+      mutateUi(set, sessionId, (ui) => ({ ...ui, swarmSnapshot: snap }));
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      rlog.warn('chat', 'swarm snapshot refresh failed', {
+        sessionId,
+        detail,
+      });
+      if (opts?.surfaceError && currentSwarmRefreshSeq(sessionId) === seq) {
+        showToast({ message: detail, kind: 'warn' });
+      }
     }
   },
 

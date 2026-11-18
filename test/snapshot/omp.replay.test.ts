@@ -50,6 +50,10 @@ import {
   writeExpected,
   type ScenarioRef,
 } from './replay';
+import {
+  assertScenarioOutcome,
+  backgroundLifecycleProblems,
+} from '../../scripts/engine-recorders/observer.mjs';
 
 interface WireEnvelope {
   channel: string;
@@ -1003,6 +1007,7 @@ describe('omp 真实录制回放', () => {
     harness.driver.answerPermission(approval.requestId, approval.options[0]!.optionId);
     await promptPromise;
     assertPromptCorrespondence(harness, plan);
+    const preDisposeEvents = [...harness.driver.events];
     await settleAndDispose(harness);
 
     const events = harness.driver.events;
@@ -1015,6 +1020,18 @@ describe('omp 真实录制回放', () => {
       upserts.length > 0 || statuses.length > 0,
       'background 场景没有点亮后台台账（无 task.upsert 也无 status{alive>0}）',
     ).toBe(true);
+    if (mode === 'eval' || eventsOf(preDisposeEvents, 'turn.started').length > 1) {
+      assertScenarioOutcome('background', {
+        scenario: 'background',
+        errors: 0,
+        answerErrors: [],
+        backgroundTasks: upserts.length + statuses.length,
+        backgroundActive: upserts.length + statuses.length > 0 ? 1 : 0,
+        lifecycleEvents: preDisposeEvents,
+      }, env.cwd, 'omp');
+    } else {
+      expect(backgroundLifecycleProblems('dispatch-pending', preDisposeEvents)).toEqual([]);
+    }
 
     const ends = eventsOf(events, 'turn.ended');
     expect(ends.length).toBeGreaterThanOrEqual(1);

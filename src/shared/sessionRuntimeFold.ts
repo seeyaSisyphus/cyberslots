@@ -21,6 +21,7 @@ import type {
   SessionStatus,
   ShadowRefusal,
   SlashCommandInfo,
+  SwarmSnapshot,
   TowerSnapshot,
 } from './types';
 
@@ -50,6 +51,7 @@ export interface SessionRuntimeFoldState {
   modes?: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
   commands?: SlashCommandInfo[];
   swarm?: boolean;
+  swarmSnapshot?: SwarmSnapshot;
   tower?: boolean;
   towerSnapshot?: TowerSnapshot;
   towerRunning?: number;
@@ -149,6 +151,9 @@ export function foldSessionRuntime(
 
     case 'swarm.update':
       return withPatch(state, { swarm: event.active });
+
+    case 'swarm.snapshot':
+      return withPatch(state, { swarmSnapshot: event.snapshot });
 
     case 'tower.update':
       return withPatch(
@@ -290,10 +295,12 @@ export function foldSessionRuntime(
         patch.models = undefined;
         patch.thinking = undefined;
         patch.modes = undefined;
+        patch.swarmSnapshot = undefined;
         dirty = true;
       } else if ('antigravityAccountSlot' in event.patch) {
         patch.models = undefined;
         patch.thinking = undefined;
+        patch.swarmSnapshot = undefined;
         dirty = true;
       } else if (state.models && typeof event.patch.modelId === 'string') {
         patch.models = { ...state.models, current: event.patch.modelId };
@@ -306,4 +313,38 @@ export function foldSessionRuntime(
     default:
       return { state, changed: false };
   }
+}
+
+/** Wire-safe patch representation for IPC / JSON transport.
+ *  `undefined` keys meaning "explicitly clear" do not survive `JSON.stringify`, so
+ *  `encodeRuntimeFoldWirePatch` serializes them as `null` (and `decodeRuntimeFoldWirePatch`
+ *  converts `null` back to `undefined`, except `goal` whose native cleared state is `null`). */
+export type RuntimeFoldWirePatch = {
+  [K in keyof SessionRuntimeFoldState]?: SessionRuntimeFoldState[K] | null;
+};
+
+export function encodeRuntimeFoldWirePatch(
+  patch: Partial<SessionRuntimeFoldState>,
+): RuntimeFoldWirePatch {
+  const wire: Record<string, unknown> = {};
+  for (const key of Object.keys(patch) as (keyof SessionRuntimeFoldState)[]) {
+    const value = patch[key];
+    wire[key] = value === undefined ? null : value;
+  }
+  return wire as RuntimeFoldWirePatch;
+}
+
+export function decodeRuntimeFoldWirePatch(
+  wire: RuntimeFoldWirePatch,
+): Partial<SessionRuntimeFoldState> {
+  const patch: Record<string, unknown> = {};
+  for (const key of Object.keys(wire) as (keyof SessionRuntimeFoldState)[]) {
+    const value = wire[key];
+    if (key === 'goal') {
+      patch[key] = value;
+    } else {
+      patch[key] = value === null ? undefined : value;
+    }
+  }
+  return patch as Partial<SessionRuntimeFoldState>;
 }

@@ -18,6 +18,7 @@ import {
   approxUsage,
   breakdownOf,
   bucketsToBreakdown,
+  cumulativeOf,
   diffBreakdown,
   diffCumulative,
   estimateApiCalls,
@@ -515,12 +516,12 @@ describe('turnUsage 分账评审修复（S4/S5）', () => {
  */
 describe('diffCumulative（累计口径差分）', () => {
   it('首帧（无上一帧）整份计入 —— 该模型累计从进程起跑归零', () => {
-    expect(diffCumulative(undefined, breakdownOf(19_136, 0, 92))).toEqual({ inputTokens: 19_136, cachedInputTokens: 0, outputTokens: 92 });
+    expect(diffCumulative(undefined, cumulativeOf(19_136, 0, 92))).toEqual({ inputTokens: 19_136, cachedInputTokens: 0, outputTokens: 92 });
   });
 
   it('★ 逐帧差分：帧2 只留自身增量（累计值相减）', () => {
     // 实测：帧1 in:19136 out:92 → 帧2 in:19332 out:95（帧2 自身 196/3）
-    expect(diffCumulative(breakdownOf(19_136, 0, 92), breakdownOf(19_332, 0, 95))).toEqual({
+    expect(diffCumulative(cumulativeOf(19_136, 0, 92), cumulativeOf(19_332, 0, 95))).toEqual({
       inputTokens: 196,
       cachedInputTokens: 0,
       outputTokens: 3,
@@ -529,13 +530,13 @@ describe('diffCumulative（累计口径差分）', () => {
 
   it('缓存桶同样差分，且不参与「重置」判定（它是 input 的子集，会自然波动）', () => {
     // 缓存从 19_072 涨到 19_300、input/output 都在涨 ⇒ 正常增量，不判重置
-    const d = diffCumulative(breakdownOf(19_000, 18_000, 50), breakdownOf(19_500, 19_300, 60));
+    const d = diffCumulative(cumulativeOf(19_000, 18_000, 50), cumulativeOf(19_500, 19_300, 60));
     expect(d).toEqual({ inputTokens: 500, cachedInputTokens: 1_300, outputTokens: 10 });
   });
 
   it('★ 计数器回退（input 与 output 同时变小）= 进程内重置 → 整份计入，不夹成 0', () => {
     // 若按普通差分会被夹成 0（少计整段）；重置语义下必须整份入账
-    expect(diffCumulative(breakdownOf(500_000, 0, 2_000), breakdownOf(1_200, 0, 30))).toEqual({
+    expect(diffCumulative(cumulativeOf(500_000, 0, 2_000), cumulativeOf(1_200, 0, 30))).toEqual({
       inputTokens: 1_200,
       cachedInputTokens: 0,
       outputTokens: 30,
@@ -544,7 +545,7 @@ describe('diffCumulative（累计口径差分）', () => {
 
   it('单桶回退（乱序/重放）仍走普通差分 —— 不误判成重置', () => {
     // output 回退但 input 前进：属噪声，按下限 0 收敛
-    const d = diffCumulative(breakdownOf(19_000, 0, 92), breakdownOf(19_500, 0, 40));
+    const d = diffCumulative(cumulativeOf(19_000, 0, 92), cumulativeOf(19_500, 0, 40));
     expect(d).toEqual({ inputTokens: 500, cachedInputTokens: 0, outputTokens: 0 });
   });
 });

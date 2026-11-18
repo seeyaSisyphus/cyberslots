@@ -27,6 +27,7 @@ import type { RaceContextSnapshot, RaceSessionHandover } from '@shared/raceConte
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
+import { resolveAntigravitySlotModelFallback } from '../antigravity/antigravityCatalog';
 import type { AntigravityRecovery } from '../antigravity/antigravityRecovery';
 import {
   asDocumentCapable,
@@ -96,6 +97,7 @@ export interface SwitchHost {
     markOwnership: (wt: SessionWorktree, owner: { sessionId: string; engine: EngineId }) => Promise<void>;
     cleanup: (wt: SessionWorktree) => Promise<void>;
   };
+  supportsRuntimeFork?: (engine: EngineId) => boolean;
   supportsAgentPreset: (engine: EngineId) => boolean;
   checkTargetModelIssue: (engine: EngineId, modelId: string) => Promise<EngineSwitchPlan['targetModelIssue']>;
   require: (sessionId: string) => LiveSession;
@@ -112,7 +114,10 @@ export interface SwitchHost {
   forward: (sessionId: string, event: EngineEvent) => void;
   forwardPatchedMessage: (sessionId: string, message: UnifiedMessage, afterId: string | null) => void;
   documentPlan: (s: LiveSession) => { nativeExtensions: Set<string>; forcedExtractExtensions: Set<string> };
-  readonly agyRecovery?: Partial<Pick<AntigravityRecovery, 'hasSlot' | 'isLoggedOut' | 'pickUsableSlot'>>;
+  resetSwarmOnSwitch?: (sessionId: string) => void;
+  readonly agyRecovery?: Partial<
+    Pick<AntigravityRecovery, 'hasSlot' | 'isLoggedOut' | 'pickUsableSlot' | 'isSlotModelUnavailable'>
+  >;
 }
 
 /** 分叉、切引擎预检与原生/文本历史交接、种子生成/升级与 cwd rehome 协调器。 */
@@ -188,9 +193,42 @@ export class SessionSwitchCoordinator {
   async fork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta> {
     const src = this.host.require(sessionId);
     const sourceBusyAtEntry = this.handoverSourceBusy(sessionId);
-    if (!sourceBusyAtEntry) await this.host.ensureRuntime(src);
+    let runtimeEnsureFailed = false;
+    const needsRuntimeForFork =
+      !sourceBusyAtEntry && (this.host.supportsRuntimeFork?.(src.meta.engine) ?? true);
+    if (needsRuntimeForFork) {
+      try {
+        await this.host.ensureRuntime(src);
+      } catch (err) {
+        runtimeEnsureFailed = true;
+        log.warn(
+          'session',
+          'ensureRuntime failed during fork; degrading to seed handover',
+          { sessionId, engine: src.meta.engine },
+          err instanceof Error ? err : undefined,
+        );
+      }
+    }
     const id = randomUUID();
-    const { raw: rawHistory, recovered: history } = this.handoverHistorySnapshot(sessionId, src.meta.modelId);
+    const inheritedSlot = this.resolveInheritedAntigravitySlot(src.meta, src.meta.engine, src.meta.modelId);
+    let branchFallback: ReturnType<typeof resolveAntigravitySlotModelFallback>;
+    if (antigravityAccountPoolSupported(src.meta.engine) && inheritedSlot.slot !== undefined && src.meta.modelId) {
+      const recovery = this.host.agyRecovery;
+      const cliPath = this.host.settings.get().antigravityCliPath;
+      branchFallback = resolveAntigravitySlotModelFallback({
+        cliPath,
+        targetSlot: inheritedSlot.slot,
+        modelId: src.meta.modelId,
+        effort: src.meta.effort,
+        preferredModelId: this.host.settings.get().engineDefaults?.[src.meta.engine]?.modelId,
+        isSlotModelUnavailable: recovery?.isSlotModelUnavailable
+          ? (target, model) => recovery.isSlotModelUnavailable!(target, model)
+          : undefined,
+      });
+    }
+    const branchModel = branchFallback?.toModelId ?? src.meta.modelId;
+    const branchEffort = branchFallback?.toEffort ?? src.meta.effort;
+    const { raw: rawHistory, recovered: history } = this.handoverHistorySnapshot(sessionId, branchModel);
     const historyRecovered = history !== rawHistory;
 
     let forkedWorktree: SessionWorktree | undefined;
@@ -209,9 +247,8 @@ export class SessionSwitchCoordinator {
       workspaceRoots = workspaceRoots?.map(translate);
     }
 
-    const inheritedSlot = this.resolveInheritedAntigravitySlot(src.meta, src.meta.engine, src.meta.modelId);
     const sourceBusy = sourceBusyAtEntry || this.handoverSourceBusy(sessionId);
-    const seedOnly = sourceBusy || historyRecovered || inheritedSlot.changed;
+    const seedOnly = sourceBusy || historyRecovered || inheritedSlot.changed || runtimeEnsureFailed || !!src.meta.contextSeed;
     const fileFork = seedOnly ? undefined : prepareFileLevelFork(src.meta, cwd, this.host.usageSnapshotFor(sessionId));
     const hasFileFork = !!(fileFork?.engineSessionId || fileFork?.forkPendingFromId);
     const cwdChanged = !isSameWorkspacePath(cwd, src.meta.cwd);
@@ -230,7 +267,7 @@ export class SessionSwitchCoordinator {
     const effectiveHistory = useSeed
       ? (await resolveCompactedHistory(src.meta, history, (sid) => this.host.sessions.get(sid)?.meta)).messages
       : history;
-    const forkWindow = useSeed ? await this.forkWindowFor(src.meta.engine, src.meta.modelId, src.meta.contextWindow) : undefined;
+    const forkWindow = useSeed ? await this.forkWindowFor(src.meta.engine, branchModel, src.meta.contextWindow) : undefined;
     const forkBudget = useSeed ? handoverSeedBudget(forkWindow, src.meta.engine) : 0;
     const forkSeedHistory = useSeed
       ? (await prepareHandoverDocuments(effectiveHistory, new Set())).messages
@@ -240,6 +277,9 @@ export class SessionSwitchCoordinator {
       | { id: string; text: string }
       | undefined;
 
+    const contextWindow = branchFallback
+      ? ((await this.host.resolveModelContextWindow(src.meta.engine, branchModel)) ?? forkWindow ?? src.meta.contextWindow)
+      : (src.meta.contextWindow ?? forkWindow);
     const meta: SessionMeta = {
       id,
       engine: src.meta.engine,
@@ -249,8 +289,8 @@ export class SessionSwitchCoordinator {
       workspaceId: src.meta.workspaceId,
       workspaceRoots,
       worktree: forkedWorktree ?? src.meta.worktree,
-      modelId: src.meta.modelId,
-      effort: src.meta.effort,
+      modelId: branchModel,
+      effort: branchEffort,
       agentPreset: src.meta.agentPreset,
       subagentOverrides: src.meta.subagentOverrides,
       permissionMode: normalizePermissionMode(src.meta.engine, src.meta.permissionMode),
@@ -267,7 +307,7 @@ export class SessionSwitchCoordinator {
       forkSeedCount: history.length,
       forkAnchorId: forkAnchor?.id,
       forkAnchorText: forkAnchor?.text.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined,
-      contextWindow: src.meta.contextWindow ?? forkWindow,
+      contextWindow,
       status: 'closed',
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -286,6 +326,19 @@ export class SessionSwitchCoordinator {
     this.host.persistMetas();
     await this.host.saveMessages(id, history);
     if (sourceBusy) await this.appendBusyHandoverNote(id, !!forkedWorktree);
+    if (branchFallback && history.length > 0) {
+      const note: UnifiedMessage = {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: L(
+          `⚠ Antigravity 账号 ${inheritedSlot.slot} 不支持原模型 ${branchFallback.fromModelId}，分支已自动切换为 ${branchFallback.toModelId}。`,
+          `⚠ Antigravity account ${inheritedSlot.slot} does not support model ${branchFallback.fromModelId}; this branch switched to ${branchFallback.toModelId}.`,
+        ),
+        createdAt: Date.now(),
+      };
+      await this.host.appendSystemNote(id, note);
+    }
     if (forkedWarnings.length > 0) {
       const note: UnifiedMessage = {
         kind: 'system',
@@ -611,7 +664,7 @@ export class SessionSwitchCoordinator {
     const seed = stats.text;
     const existing = opts?.replayOriginal !== undefined ? undefined : s.meta.contextSeed;
     const raceHandover = !!s.meta.raceHandoverReceipt;
-    if (raceHandover && existing && s.meta.contextSeedIsHandover) return { wrote: false, stats, budget };
+    if (existing && s.meta.contextSeedIsHandover) return { wrote: false, stats, budget };
     if (!raceHandover && existing?.startsWith(seed)) return { wrote: false, stats, budget };
     if (raceHandover) {
       s.meta.contextSeed = raceSeedWithInitial(s.meta, seed, this.host.settings.get());
@@ -683,6 +736,7 @@ export class SessionSwitchCoordinator {
     src.meta.engineSessionId = undefined;
     src.meta.engineSessionCwd = undefined;
     src.meta.towerRetainFromEngineSessionId = undefined;
+    this.host.resetSwarmOnSwitch?.(src.meta.id);
     if (target.engineChanged || opts?.modelId || opts?.effort !== undefined) {
       src.meta.modelId = target.targetModel;
       src.meta.effort = target.targetEffort;

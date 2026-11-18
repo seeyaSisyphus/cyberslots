@@ -779,6 +779,43 @@ describe('toRemoteMessages 用户消息附件投影', () => {
     ]);
     expect(JSON.stringify(out)).not.toContain('SECRET_RACE_BODY_SHOULD_NOT_LEAK');
   });
+
+  it('webDebugCard 按需透传且缺省不写键；code/terminal 截断标记与 annotation 元信息随选区投影', () => {
+    const longText = 'x'.repeat(2500);
+    const withCard: Extract<UnifiedMessage, { kind: 'user' }> = {
+      kind: 'user',
+      id: 'u-dbg',
+      turnId: 3,
+      text: 'raw debug text',
+      createdAt: 3,
+      webDebugCard: {
+        kind: 'console',
+        prompt: '排查报错',
+        url: 'https://example.test/app',
+        n: 2,
+        summary: ['err 1', 'err 2'],
+      },
+      selections: [
+        { id: 'c1', path: '/repo/a.ts', fileName: 'a.ts', ext: 'ts', startLine: 1, endLine: 10, text: longText },
+        { id: 't1', termId: 'term-1', cwd: '/repo', fileName: 'repo', text: longText },
+        { id: 'a1', kind: 'annotation', instruction: '修对齐', url: 'https://example.test/app', selector: '#hero', attachmentPath: '/tmp/secret.png' },
+      ],
+    };
+    const projected = toRemoteMessages([withCard])[0];
+    if (!projected || projected.kind !== 'user') throw new Error('kind mismatch');
+    expect(projected.webDebugCard).toEqual(withCard.webDebugCard);
+    expect(projected.selections).toEqual([
+      { id: 'c1', kind: 'code', marker: 'a.ts#L1-10(/repo/a.ts)', name: 'a.ts', rangeLabel: '#L1-10', path: '/repo/a.ts', truncated: true },
+      { id: 't1', kind: 'terminal', marker: 'repo 1 行(/repo)', name: 'repo', rangeLabel: ' 1 行', path: '/repo', truncated: true },
+      { id: 'a1', kind: 'annotation', marker: '页面批注：修对齐(https://example.test/app)', name: '页面批注：修对齐', path: 'https://example.test/app', instruction: '修对齐', selector: '#hero' },
+    ]);
+    expect(JSON.stringify(projected)).not.toContain(longText);
+    expect(JSON.stringify(projected)).not.toContain('/tmp/secret.png');
+
+    const plain = toRemoteMessages([{ kind: 'user', id: 'u-plain', turnId: 4, text: 'hello', createdAt: 4 }])[0];
+    if (!plain || plain.kind !== 'user') throw new Error('kind mismatch');
+    expect('webDebugCard' in plain).toBe(false);
+  });
 });
 
 /**

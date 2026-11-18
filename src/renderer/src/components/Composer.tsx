@@ -73,6 +73,7 @@ import ShadowGitRail from './ShadowGitRail';
 import ContextOverflowRail, { useContextOverflowRailState } from './ContextOverflowRail';
 import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
 import CronRail, { useCronRailState } from './CronRail';
+import SwarmRail, { SwarmBoardModalHost, useSwarmRailState } from './SwarmRail';
 import TowerRail, { useTowerRailState } from './TowerRail';
 import { WorkflowRail, useWorkflowRailState } from './WorkflowRail';
 import { BackgroundRail, useBackgroundRailData } from './BackgroundRail';
@@ -646,6 +647,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       {/* 切引擎预检判「全量装不下」时的决策框。常挂载（DialogFrame 契约：
           open 驱动 + 离场动画），自身读 store，不占 Composer 的本地 state。 */}
       <EngineSwitchOverDialog />
+      <SwarmBoardModalHost sessionId={sessionId} />
     </>
   );
 }
@@ -693,6 +695,7 @@ export function TopRails({
   // 它既不是「需要你动手」（不压过合流/定时任务），也不是「你改了文件」
   //（不沉到变更条后），与赛马态势同级（见 AGENTS.md 契约 80 的顺序串）。
   const tower = useTowerRailState(sessionId);
+  const swarm = useSwarmRailState(sessionId);
   // Workflow rail: after race, before tower (契约 80: 赛马 → Workflow → 塔)
   const workflowRail = useWorkflowRailState(sessionId);
   // 后台任务 rail：原生台账快照优先，缺省回落到消息流派生（Monitor / 后台 Bash /
@@ -711,6 +714,7 @@ export function TopRails({
     slot('workflow', workflowRail && <WorkflowRail sessionId={sessionId} />),
     slot('background', backgroundRail && <BackgroundRail sessionId={sessionId} data={backgroundRail} />),
     slot('tower', tower && <TowerRail sessionId={sessionId} />),
+    slot('swarm', swarm && <SwarmRail sessionId={sessionId} />),
     slot('shadow', shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />),
     slot('ctx', ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />),
     slot('changes', visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} dismissKey={changesRail.dismissKey} />),

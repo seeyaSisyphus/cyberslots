@@ -385,7 +385,12 @@ export class AntigravityWarmupService {
     if (!antigravityMultiAccountSupported(snap)) return [1];
     return settings.slots.filter((slot) => {
       const account = snap.accounts.find((item) => item.slot === slot);
-      return account !== undefined && account.configured !== false && account.status !== 'unverified';
+      return (
+        account !== undefined &&
+        account.configured !== false &&
+        account.status !== 'unverified' &&
+        account.status !== 'restricted'
+      );
     });
   }
 
@@ -447,14 +452,19 @@ export class AntigravityWarmupService {
     const pool = this.deps.getPool();
     const snap = pool.snapshot();
     const cachedView = snap.accounts.find((a) => a.slot === slot);
-    if (!cachedView || cachedView.configured === false || cachedView.status === 'unverified') return;
+    if (
+      !cachedView ||
+      cachedView.configured === false ||
+      cachedView.status === 'unverified' ||
+      cachedView.status === 'restricted'
+    ) {
+      return;
+    }
 
     const now = this.now();
     let view: AntigravityAccountView;
     if (manual) {
       view = await this.querySlotAccount(pool, slot, true);
-    } else if (cachedView.status === 'restricted') {
-      return;
     } else if (cachedView.status === 'auth-required') {
       // 严守 accountPool 粘性暂停（不强行 force 弹登录页），仍可在外部 CLI 重登时自动恢复。
       view = await this.querySlotAccount(pool, slot, false);

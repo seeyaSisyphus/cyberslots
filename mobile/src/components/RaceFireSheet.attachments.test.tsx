@@ -190,6 +190,36 @@ describe('RaceFireSheet 任务附件（文档）', () => {
     expect(raceCreateCall()?.attachments).toBeUndefined();
   });
 
+  it('从「添加文件」选中图片时自动转入赛马图片草稿并随 images 上送（不报格式不支持）', async () => {
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((f: Blob) => `blob:race-${f instanceof File ? f.name : 'img'}`);
+    URL.revokeObjectURL = vi.fn();
+    try {
+      await render();
+      await pickFiles(docInput(host)!, [new File(['GIF89a-race'], '架构图.gif', { type: 'image/gif' })]);
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 40));
+      });
+
+      expect(useRemoteStore.getState().toast).toBeNull();
+      type(host.querySelector('textarea')!, '按图施工');
+      click(fireButton(host));
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+      });
+
+      const params = raceCreateCall();
+      expect(params).toBeTruthy();
+      expect(params!.images).toHaveLength(1);
+      expect(params!.images![0]).toMatchObject({ mime: 'image/gif' });
+      expect((params!.images![0]!.dataBase64 ?? '').length).toBeGreaterThan(0);
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+
   it('文档仍在读取中（base64 未就绪）时拦截发令并如实提示，不上送空文档', async () => {
     const original = FileReader.prototype.readAsDataURL;
     // 读取永不完成：模拟大文档仍在 FileReader 中（占位 dataBase64 === ''）

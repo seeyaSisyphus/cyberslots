@@ -1,16 +1,20 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
+  applyPatchReceipt,
   attributionWindowKind,
   commandMayWrite,
   editReceiptFor,
+  editReceiptsFor,
+  isReadOnlySubagent,
   mayMutateWorkspaceFiles,
   mayOpenAttributionWindow,
   shellNamedPaths,
   shellPathMatches,
+  trackToolUpsertAttribution,
   withSubagentAttribution,
 } from './fileMutationRisk';
-import type { ToolUpsertEvent } from './fileMutationRisk';
+import type { ToolAttributionSink, ToolUpsertEvent } from './fileMutationRisk';
 
 const toolEvent = (over: Partial<ToolUpsertEvent>): ToolUpsertEvent => ({
   type: 'tool.upsert',
@@ -502,5 +506,202 @@ describe('withSubagentAttribution', () => {
       },
     }));
     expect(events[1]?.content?.diff).toEqual({ path: 'src/empty.ts', newText: '' });
+  });
+});
+
+describe('isReadOnlySubagent & trackToolUpsertAttribution', () => {
+  const makeSink = (): ToolAttributionSink & {
+    opaqueCount: number;
+    edits: Array<{ sessionId: string; path: string; toolCallId?: string; kind?: string }>;
+  } => {
+    const sink = {
+      opaqueCount: 0,
+      edits: [] as Array<{ sessionId: string; path: string; toolCallId?: string; kind?: string }>,
+      noteFileCapable: vi.fn(),
+      noteShellPaths: vi.fn(),
+      noteOpaqueWrite: vi.fn(() => {
+        sink.opaqueCount += 1;
+      }),
+      noteEdit: vi.fn((sessionId: string, path: string, _root: string, opts?: { toolCallId?: string; receipt?: { kind?: string } }) => {
+        sink.edits.push({ sessionId, path, toolCallId: opts?.toolCallId, kind: opts?.receipt?.kind });
+      }),
+      noteToolTerminal: vi.fn(),
+    };
+    return sink;
+  };
+
+  it('只读子代理（Explore/research/Plan/scout/reviewer）不触发 noteOpaqueWrite，写入/未知子代理仍触发', () => {
+    for (const agentType of ['Explore', 'research', 'Plan', 'builtin:reviewer', 'code-auditor', 'read-only']) {
+      expect(
+        isReadOnlySubagent({ toolKind: 'task', content: { subagent: { agentType } } }),
+        agentType,
+      ).toBe(true);
+    }
+    for (const agentType of ['coder', 'builder', 'developer', 'general-purpose', '']) {
+      expect(
+        isReadOnlySubagent({ toolKind: 'task', content: { subagent: { agentType } } }),
+        agentType,
+      ).toBe(false);
+    }
+    expect(isReadOnlySubagent({ toolKind: 'edit', content: { subagent: { agentType: 'Explore' } } })).toBe(false);
+
+    const roSink = makeSink();
+    trackToolUpsertAttribution(
+      roSink,
+      's1',
+      '/repo',
+      toolEvent({
+        toolKind: 'task',
+        status: 'completed',
+        content: { subagent: { agentType: 'Explore' } },
+      }),
+    );
+    expect(roSink.opaqueCount).toBe(0);
+
+    const rwSink = makeSink();
+    trackToolUpsertAttribution(
+      rwSink,
+      's1',
+      '/repo',
+      toolEvent({
+        toolKind: 'task',
+        status: 'completed',
+        content: { subagent: { agentType: 'coder' } },
+      }),
+    );
+    expect(rwSink.opaqueCount).toBe(1);
+  });
+
+  it('只读子代理若过程流中真出现 edit 帧，仍记录子工具路径与回执', () => {
+    const sink = makeSink();
+    trackToolUpsertAttribution(
+      sink,
+      's1',
+      '/repo',
+      toolEvent({
+        toolCallId: 'task-ro',
+        toolKind: 'task',
+        status: 'in_progress',
+        content: {
+          subagent: { agentType: 'research' },
+          progress: {
+            transcript: [
+              {
+                kind: 'tool_call',
+                seq: 1,
+                ts: 1,
+                toolCallId: 'unexpected-edit',
+                toolKind: 'edit',
+                input: JSON.stringify({ path: 'src/oops.ts', old_string: 'a', new_string: 'b' }),
+              },
+            ],
+          },
+        },
+      }),
+    );
+    expect(sink.opaqueCount).toBe(0);
+    expect(sink.edits).toEqual([
+      { sessionId: 's1', path: 'src/oops.ts', toolCallId: 'task-ro:subagent:unexpected-edit', kind: 'replace' },
+    ]);
+  });
+});
+
+describe('applyPatchReceipt & editReceiptsFor (apply_patch / unified diff / replaceAll)', () => {
+  it('applyPatchReceipt 支持标准 unified diff 与 *** Begin Patch hunk，歧义或失配返回 null', () => {
+    const unified = [
+      '@@ -1,3 +1,3 @@',
+      ' alpha',
+      '-beta',
+      '+BETA',
+      ' gamma',
+    ].join('\n');
+    expect(applyPatchReceipt('alpha\nbeta\ngamma\n', unified)).toBe('alpha\nBETA\ngamma\n');
+
+    const codexHunk = [
+      '@@',
+      ' line1',
+      '-oldLine',
+      '+newLine',
+      ' line3',
+    ].join('\n');
+    expect(applyPatchReceipt('line1\noldLine\nline3\n', codexHunk)).toBe('line1\nnewLine\nline3\n');
+
+    // 上下文多次匹配（歧义）或不存在（失配）必须返回 null
+    expect(applyPatchReceipt('dup\nx\ndup\nx\n', '@@\n dup\n-x\n+y\n')).toBeNull();
+    expect(applyPatchReceipt('completely different\n', codexHunk)).toBeNull();
+  });
+
+  it('editReceiptsFor 解析 *** Begin Patch 多文件/新增/删除，忽略 Move to 与截断 JSON', () => {
+    const patchBody = [
+      '*** Begin Patch',
+      '*** Add File: src/new.ts',
+      '+export const created = 1;',
+      '*** Update File: src/mod.ts',
+      '@@',
+      ' const a = 1;',
+      '-const b = 2;',
+      '+const b = 3;',
+      '*** Update File: src/moved.ts',
+      '*** Move to: src/moved2.ts',
+      '@@',
+      '-x',
+      '+y',
+      '*** Delete File: src/old.ts',
+      '*** End Patch',
+    ].join('\n');
+
+    const receipts = editReceiptsFor(
+      toolEvent({
+        toolKind: 'edit',
+        toolName: 'apply_patch',
+        content: { text: JSON.stringify({ input: patchBody }) },
+      }),
+    );
+    expect(receipts).toHaveLength(3);
+    expect(receipts[0]).toMatchObject({ path: 'src/new.ts', kind: 'full', newText: 'export const created = 1;\n' });
+    expect(receipts[1]).toMatchObject({ path: 'src/mod.ts', kind: 'patch', allowNoTrailingNewline: true });
+    expect(receipts[2]).toMatchObject({ path: 'src/old.ts', kind: 'full', newText: '' });
+
+    // 截断 JSON 不报错也不伪造回执
+    expect(
+      editReceiptsFor(
+        toolEvent({
+          toolKind: 'edit',
+          toolName: 'apply_patch',
+          content: { text: '{"input":"*** Begin Patch\n*** Update File: a.ts' },
+        }),
+      ),
+    ).toEqual([]);
+  });
+
+  it('支持 content.patch unified diff，不破坏 MultiEdit 安全退化规则', () => {
+    const unified = [
+      '--- a/src/u.ts',
+      '+++ b/src/u.ts',
+      '@@ -1,2 +1,2 @@',
+      '-const oldV = 1;',
+      '+const newV = 2;',
+      ' export {};',
+    ].join('\n');
+    expect(
+      editReceiptFor(
+        toolEvent({
+          toolKind: 'edit',
+          toolName: 'Edit',
+          content: { patch: unified },
+        }),
+      ),
+    ).toMatchObject({ kind: 'patch', path: 'src/u.ts', patch: expect.stringContaining('@@ -1,2 +1,2 @@') });
+
+    // MultiEdit 无结构化 patch 必须继续返回 undefined
+    expect(
+      editReceiptFor(
+        toolEvent({
+          toolKind: 'edit',
+          toolName: 'MultiEdit',
+          content: { diff: { path: 'src/m.ts', oldText: 'a', newText: 'b' } },
+        }),
+      ),
+    ).toBeUndefined();
   });
 });

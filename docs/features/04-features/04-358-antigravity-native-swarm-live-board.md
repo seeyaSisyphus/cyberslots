@@ -1,0 +1,119 @@
+# 4.358 Antigravity 原生 `/swarm` 协作全链路接入双端（只读 Live Board · 成员过程流 · 后台保活）
+
+> 2026-11-18 落地 · `agy` 的原生 `/swarm` 技能把协作状态实时落在 `brain/<engineSessionId>/.system_generated/swarm/`（`swarm.json` / `members.json` / `board.jsonl` / `plan.json`），但宿主此前只把 `swarm{action:"add"}` 投影成一张 `detached` 回执卡：成员一派出即变灰、看不到实时状态与过程流、没有消息板，Coordinator 在 `swarm_wait` 挂起时界面假空闲，成员还没进后台账本、甚至会被 10 分钟空闲回收连引擎进程一起杀掉。本次把「只读态势投影 + 成员过程下钻 + 后台保活 + 终态语义」整条链接通，桌面 `SwarmRail` 与手机 `SwarmPill` 同构。
+
+## 1. 概述与设计背景
+
+用户诉求：贴出 `agy` 会话截图问「agy 引擎的 swarm 模式没对接吗」。截图现场是 `/swarm 全部实现` 已经派出 3 个成员、`Used 3 tools` 后停在「输入消息…」，看起来任务已经结束。
+
+核对实证（该会话本地 `brain` 目录）：
+
+- 成员仍在后台改代码、跑类型检查；Coordinator 只是调了 `swarm_wait` 休眠等待，30 秒静默窗后回合被收口为 `idle`；
+- `members.json` 里 `backend-rpc` 仍是 `working`，`board.jsonl` 已有 `#2` 中间汇报；
+- 回复末尾的 `Run /swarm board (default shortcut alt+s)` 是终端 TUI 提示，在 GUI / 手机端无法执行。
+
+判据：**新功能（原生协作看板）+ 功能设计遗漏补齐**——原设计只规划了「派发回执卡」，漏掉了「原生 Swarm 的只读态势投影、后台保活、成员过程流、结项语义」四件事。因此本次不是修一张卡的显示问题，而是补一整层「宿主侧只读协作看板」。
+
+> 能力面口径：`agy` ACP **没有会话级 swarm 模式位**（`initialize` / `session/new` 无该配置项），所以 `engineCapabilities` 的 `swarm` 面（`setSwarm` 开关 + `swarm.update` 回声）**仍为 `unsupported`**，双端**不渲染 ⚡ Swarm 开关**；本次接入的是 `/swarm` 斜杠技能 + 磁盘状态的**只读投影通道**，与原能力面互不冒充。
+
+## 2. 数据源与只读安全边界（`src/main/swarm/`）
+
+### 2.1 路径锚定（`swarmPath.ts`）
+
+- `resolveSwarmLocation(opts)` 逐层锚定：`<appDataDir>` → `brain` → `<engineSessionId>` → `.system_generated/swarm`，每层用 `realpathSync.native` + `pathIdentity`（`stripExtendedPathPrefix` / `pathKeyOf` / `isWithinDir` 同源原语）确认仍在上一级真实目录内；`SAFE_BRAIN_SESSION_ID_RE` 拦空字节、路径分隔符、`..` 与超长 ID。
+- 数据目录候选按会话显式上下文收敛：会话显式 `accountSlot` 且无 `acpArgs` / `env` 覆盖时**只**探测该槽位（Slot N 绝不读 Slot M 的 Swarm 目录）；兼容 `--gemini-dir` / `GEMINI_HOME` / `HOME` 等 `agy` 目录变体；多账号槽位 `slot-1..8`。
+- 打开文件一律 `O_RDONLY | O_NOFOLLOW`（`realDescendantPath` 校验后短持句柄、`fstat` 定长有界读取），拒绝符号链接替换与越界读取。
+- 本层**只 import 读 API**（`open/read/stat` 系列），零写盘、零建目录、零删锁、零唤醒引擎进程。
+
+### 2.2 快照与消息板（`swarmSnapshot.ts`）
+
+- 有界读取：`swarm.json` / `members.json` / `plan.json` ≤ 512KB，`board.jsonl` 只读尾部 4MB 并整行对齐（按 `0x0A` 切，首行残片丢弃），超限与坏行都按「跳过而非崩溃」处理；UTF-8 BOM 统一剥离。
+- 状态四分：`not-initialized`（目录/文件未创建）、`ok`、`malformed`（JSON 结构损坏，双端提示「等待下次写入恢复」）、`unreadable`（权限/IO 失败，提示「无法读取状态目录」）。坏包不与「空看板」混为一谈。
+- 成员视图：`name` / `conversation_id` / `role` / `model` / `wake_mode` / `state` / `auxiliary` / `completed` / `killed` / 已读与发帖游标；排序 `working → waiting/done → auxiliary → coordinator`。
+- **存活态对账（`runtimeLive`）**：宿主侧引擎进程不在运行（冷启动 / 已挂起 / 异常退出）时，磁盘残留的 `wake_mode === 'working'` 如实折算为 `stopped`（「已停止」），绝不把死进程遗留状态谎报为运行中。
+- **多波次结项语义**：按 `seq` 顺序扫描消息板——协调者非 `brief` 的 `[done]` 置结项；后续 `brief` / `@成员` 复派自动**复位**该成员与协调者的结项态。最终 `swarmDone` 只在「协调者已读完全部帖子 + 无业务成员在跑 + 协调者已发 `[done]` 或全员已结项/退役」时成立。
+- **任务书提取**：`inspectSwarmMemberAccess` 先用 `members.json` 校验 `conversation_id` 归属，再从消息板回溯该成员最近一条 `@name` 任务书（`brief`），并返回严格锚定到同一槽位 `brain` 的 `sessionFile`（`transcript_full.jsonl`）。
+- 消息板读取 `readSwarmBoard`：默认最近 200 条（上限 500），返回 `omitted` 与 `headSeq`；单条正文与整体响应均按 512KB 预算截断（超长帖 `cutText` 收口，不整条丢弃）；非有限 `limit` 回落默认值；未初始化时明确 `not-initialized`。
+
+## 3. 主进程会话协调与跨端投影
+
+### 3.1 `SessionSwarmCoordinator`（`src/main/engine/session/sessionSwarmCoordinator.ts`）
+
+- **事件驱动 + 单飞重读**：`isSwarmSnapshotTriggerEvent` 覆盖 `turn.started` / `turn.ended` / `background.status` / `session.meta(engineSessionId|antigravityAccountSlot)` / `session.status(closed|idle|running|engine-exited)` / swarm 工具与 `swarm-worker` 卡；读数在途时的后续触发进 `pendingRerun`，读完用最新 `meta` 与 `runtimeLive` 再读一趟，合并窗口不吞更新。
+- **代次守卫**：`undo` / `drop` / `clearAll` 自增会话代次与全局 epoch；在途读盘返回后若代次失效或会话上下文（`engineSessionId` / 账号槽 / 进程存活态）已变，结果直接丢弃，不把回退前的旧快照写回缓存再广播。
+- **`force` 不丢**：手动刷新（IPC / RPC）与在途自动刷新合流时，`force` 只在无尾随重读时消费；尾随那趟仍带 `force` 广播，避免「点了刷新但帧没发」。
+- **`engineSessionId` / 槽位跃迁即时清场**：`refresh()` 入口比对上次快照的元信息，一旦换了引擎会话或账号槽，先同步 `onUndo` 发 `not-initialized`，再异步读新目录（切号 / 换 CWD 重建会话 / 冷启动不会把旧槽的看板顶给新上下文）。
+- **空闲回收护栏 `hasActiveSwarm`**：有业务成员在跑即 `true`；仅有未读帖时给 60s 宽限窗（`SWARM_UNREAD_SUSPEND_GRACE_MS`），既护住 `swarm_wait` 唤醒间隙，也不让被取消 / 冷读的残留未读永久阻塞挂起。
+- 严格只读：本类不调用 `ensureRuntime`，不写引擎文件，不推进已读游标。
+
+### 3.2 会话接线（`SessionManager` / session 协同器）
+
+- `SessionManager` 暴露 `swarmSnapshotFor` / `swarmBoardFor` / `refreshSwarmSnapshot`，把 `hasActiveSwarm` 注入 `sessionRuntimeLifecycle`：`canSuspendAdapter` 命中活跃 Swarm 时**不**做 10 分钟 TTL / 6 个常驻上限的空闲挂起。
+- `suspendAdapter` 置空适配器后立即 `refreshSwarmSnapshot`（成员 `working → stopped` 如实落地）；`startRuntime` 换 `engineSessionId` 与 `idle` 就绪、三条 Antigravity 换号路径（交接 / 手动切号 / 自动迁槽）都补一次刷新。
+- `undo` / 切引擎就地复用 / 删除会话分别走 `onUndo` / `resetSwarmOnSwitch` / `drop`，清缓存与隐藏签名，绝不把旧看板留在新上下文。
+- 运行时投影：`swarm.snapshot` 归 `host` 所有权（`engineEventOwnership`），`sessionRuntimeFold` 折进 `swarmSnapshot`，`sessionRuntimeSelect` 透出 `swarmSnapshot` 与 `swarmRunning`（`countRunningSwarmTasks` 按 `swarm-worker` 统计），换引擎 / 换槽时清空该字段。
+
+### 3.3 通道
+
+- 桌面 IPC：`session:swarm-snapshot`（force 刷新）、`session:swarm-board`（完整消息板）。
+- 手机 RPC：`session.swarmSnapshot`（带形状与上下文校验后回写运行时）、`session.swarmBoard`；`session.getRuntime` 冷启动若缺 `swarmSnapshot` 会补拉一次。
+- 成员过程流复用既有 `session.workflowTranscript(sessionId, 'swarm-board', conversationId)`：主进程按 `members.json` 鉴权、跨槽隔离、并在文件缺失时保留派发任务书（`brief`）作为 `taskPrompt`。
+
+## 4. 适配器层：成员卡、后台保活与终态语义（`src/main/engine/antigravity/`）
+
+- **成员身份与工具识别**（`antigravityAcp.ts` / `antigravityToolPatch.ts` / `antigravityWireDecoder.ts` / `dialect.ts`）：`swarm{action:"add"}` 支持单成员与分片批派，`conversation_id` 与 `conversation_ids`（含输出文本里的 UUID 数组 / 区间）全部提取；`swarm` / `read_board` / `post_message` / `swarm_wait` 归一到规范工具名，且**显式非 Swarm 工具**（`execute` / `CommandLine` / 其他具名工具）一律不误判；`tool_call_update` 保留已有 `toolName: 'swarm'`，不被 rawInput 的成员名洗掉。
+- **成员卡**（`antigravityToolViews.ts` / `antigravitySubagentController.ts`）：业务成员卡以 roster `name` 为标题、`agentType: 'swarm-worker'`、绑定 `conversation_id` 作为 `transcriptIds`（可点开过程流）；`monitor` / `narrator` 守护成员保持 `detached` 回执卡（不占业务分母），只补 `transcriptIds` 供巡检。
+- **后台账本**：业务成员按 `swarm-worker` 登记 `BackgroundLedger`（`swarm:live:<wave>:<child>` 单调键防 tombstone 复活），混合 `[monitor, coder]` 批派立即结算守护成员、不泄漏；非本轮 `add` 新建但 roster 里 `working` 的成员按对账补登记；成员交回 lifecycle 时撤回/结算对应账本项。专属成员从通用后台行条去重（`isGenericBackgroundTask`），但仍进后台计数与保活。
+- **唤醒与结项去重**：父会话收到 `[swarm] new board message #N`（含合并区间 `#N...#M`）按 `${engineSessionId}#swarm:<seq>` 精确去重；回查 `board.jsonl`——非结项进度帖放行接续但不关卡，`[done]` 帖 / `swarm{action:"kill"}` / 整组结项时用**真实板正文**收卡，并支持同一成员多波次 `@mention` 复醒。真实 `agy` 的 `sender` 是协调者会话 ID 也能正确归属。
+- **不假空闲**：`swarm_wait` + `read_board` / `post_message` 同帧时不算「等待用户交互」；回合末未绑定的成员经转录补绑；空闲无回合时按 2s 节奏对账，连续两拍全员停转且无未读时把滞留成员 detach，避免永久挂账。
+- **空闲取消**（`antigravityContinuation.ts` / `AntigravityAdapter.ts`）：`cancel()` 在 `turnActive === false` 但仍有 Swarm / 后台工作时，回滚账本、取消在途请求并保持 `alive/pending` 归零，且**不**把 `postCancel` 锁存到下一次提问。
+- **转录监听**（`antigravitySubagentTranscript.ts` / `antigravityTranscriptWatch.ts`）：成员转录文件切换时偏移复位，`brain` 根锚定 + `O_NOFOLLOW` 拒绝父级符号链接逃逸；Swarm 工具在过程流里显示为 `Swarm: <title>` / `Read swarm board #N+` / `Post to swarm board` / `Wait on swarm board #N+`。
+
+## 5. 双端 UI（`src/shared/swarmRail.ts` 为唯一真源）
+
+- **共享纯逻辑**：`SwarmMemberView` / `SwarmSnapshot` / `SwarmBoardView` 类型、`swarmRailVisible`、`swarmRailSignature`（关闭签名）、`countSwarmWorkers`、`swarmRailSummary`（运行 / 已停止 / 已完成 / 进度）、`swarmMemberDisplayState` 与 i18n key、降级原因、`isSwarmSnapshot` / `isSwarmBoardView` 形态守卫；两端组件零重复判据。
+- **桌面 `SwarmRail.tsx`**（`Composer` 的 `swarm` 槽位，顺序见 `rails.conformance`）：折叠态一行「Swarm 协作 · N 在跑 / K 已停止 / done/total 完成 / N 条消息」；展开显示协作计划、成员（状态符号 + 角色徽标，守护成员标「守护」）、最近消息；成员 `⤢` 打开执行过程，底部「打开消息板」。
+- **消息板大窗**：`SwarmBoardModalHost` 常驻 `Composer` 根部（把弹窗从可收起行条提起，行条 snooze/卸载不会硬切关闭），`DialogFrame` 承载、Markdown 渲染、`#seq` 排序、`omitted` 提示、刷新按钮；打开期间按 3s（仅可见标签页）刷新，看板不在可见条件时自动收起。
+- **成员过程流**：复用 `ExecTranscriptModalHost`（`kind: 'swarm'`）——顶栏模型 / 状态徽标，顶部置顶该成员的任务书（`brief`），下方完整工具 / 思考 / 回复流，运行中轮询、`waiting → working` 复醒继续拉；`undo`、整组清空或成员移出时自动关闭。
+- **手机 `SwarmPill.tsx` + `SwarmPillSheets`**：胶囊显示同一摘要，左滑 snooze（Toast 提示「有新进展会自动出现」）；消息板走 `Sheet`、成员过程走 `SubagentTranscriptSheet`，两者互斥、支持系统返回键；`SwarmPillSheetHost` 随会话切换清理，抽屉打开期间同样 3s 刷新；推送换代（`expectedPushGen`）与 `readAt` 单调校验防止旧快照倒灌。
+- **snooze 语义**：关闭签名只含标题 / 结项 / 成员状态 / `headSeq` / `postCount` / 实时在跑数，不含 `readAt`——同一态势保持隐藏，成员增减、新帖上板或整组结项自动重现；`undo` / 引擎或槽位切换时清隐藏记忆。
+- **降级诚实**：`malformed` / `unreadable` 显示对应提示而不是空看板；`killed` / `stopped` 成员即使 `swarmDone` 也不显示绿色「已完成」；中文界面不残留裸 `worker`（角色徽标「协调者 / 守护」）。
+
+## 6. 行为口诀
+
+**「磁盘只读投影、宿主发事件；一个真源两端口径，专属成员去重但仍保活；结项看板不看单帖，多波次必须复位」**。
+
+## 7. 验证
+
+- 定向 `CS_SNAPSHOT=replay npx vitest run --maxWorkers=4 ...`：**68 文件 / 795 例全绿**（含 `swarmRail` / `backgroundTask` / `backgroundRailState` / `sessionRuntimeFold`、`swarmSnapshot`、`antigravity` 全目录（含 `antigravitySwarm.test.ts`）、`SessionManager.swarmSnapshot.test.ts`、`SessionManager.contract448/antigravity/antigravityHardening`、`engineEventOwnership`、Remote/RPC、`SwarmRail.test.tsx`、`SwarmPill.test.tsx`、`desktopEventProjector*`、`chatStore.subagent`、`i18nParity`、`rails/capability/lifecycle/invariantMonitor/publicPipeline.antigravity/engineCompatibility*` 与 `antigravity.replay` / `productionComposition.smoke` / `engineParity` / `streamKernel` / `transcriptCrossEnd.parity` / `rpcClientMock.parity` / `crossEndApplication.contract` / `mobileGuard`）。
+- `node scripts/test-platform.mjs`：**44 文件 / 817 通过 | 1 跳过（818）**。
+- `npm run typecheck` 四段 + 全链静态守卫通过：`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard`（`SessionManager.ts` 仍 199928/200000 字节、`AntigravityAdapter.ts` 394/400 分支，均未涨越限）/ `agents-md` / `notes-guard` / `check-deps` / `engine-literals` / `contract-verify` / `test-policy-guard` / `xagent-boundary-guard` / `rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `pricing-check`。
+- `engine:compat:guard`（470 文件 `added=0`）、`engine:lifecycle:guard`、`engine:contract-binding`、`verify:artifacts`、`conformance-provenance`、`engine-coverage-truth`、`engine-scenario-coverage --check --fail-on-drift`、`engine-onboard-inventory` 全部通过。
+- 目标 66 个改动 `.ts/.tsx` 跑 `npx oxlint --deny no-unused-vars --deny typescript/no-floating-promises`：**0 警告 0 错误**；生产代码与新测试红线扫描（`as any` / `as unknown as` / `@ts-ignore` / `@ts-expect-error` / `console.*`）**0 命中**。
+- 按契约 417 **未跑全量** `test:full`。
+
+## 8. 关键文件
+
+| 层 | 文件 | 职责 |
+|---|---|---|
+| 共享真源 | `src/shared/swarmRail.ts` | 类型、可见性 / 关闭签名 / 汇总 / 成员状态映射 / 形态守卫 |
+| 共享投影 | `src/shared/backgroundTask.ts`、`src/shared/backgroundRailState.ts`、`src/shared/sessionRuntimeFold.ts`、`src/shared/sessionRuntimeSelect.ts`、`src/shared/engineEventOwnership.ts`、`src/shared/types.ts`、`src/shared/remote.ts`、`src/shared/ipc.ts` | 专属成员去重与在跑计数、运行时折叠与透出、`swarm.snapshot` host 归属、IPC/RPC 类型 |
+| 只读读取 | `src/main/swarm/swarmPath.ts`、`src/main/swarm/swarmSnapshot.ts` | 锚定与有界只读、快照 / 消息板解析、任务书提取 |
+| 会话协调 | `src/main/engine/session/sessionSwarmCoordinator.ts`、`SessionManager.ts`、`sessionRuntimeLifecycle.ts`、`sessionLifecycleOpsCoordinator.ts`、`sessionSwitchCoordinator.ts`、`sessionEventRouter.ts`、`sessionPersistenceHelpers.ts` | 单飞重读 / 代次守卫 / 保活护栏 / 挂起与换号刷新 / 成员转录 |
+| 适配器 | `src/main/engine/antigravity/antigravityAcp.ts`、`antigravityToolPatch.ts`、`antigravityToolViews.ts`、`antigravityWireDecoder.ts`、`antigravitySubagentLifecycle.ts`、`antigravitySubagentController.ts`、`antigravitySubagentTranscript.ts`、`antigravityTranscriptWatch.ts`、`antigravityContinuation.ts`、`AntigravityAdapter.ts`、`dialect.ts` | 成员识别 / 账本保活 / 唤醒去重 / 空闲对账 / 过程流 / 工具语义标题 |
+| 桌面端 | `src/renderer/src/components/SwarmRail.tsx`、`Composer.tsx`、`ExecTranscriptModalHost.tsx`、`store/chatStore*.ts`、`store/desktopEventProjector.ts`、`store/execTranscriptStore.ts`、`i18n/domains/antigravity.ts` | 行条 / 消息板大窗 / 成员过程流 / snooze / 轮询 |
+| 手机端 | `mobile/src/components/SwarmPill.tsx`、`pages/SessionPage.tsx`、`store/remoteStore.ts`、`rpc/protocol.ts`、`rpc/client.ts`、i18n | 胶囊 / 抽屉 / 左滑 snooze / 推送护栏 |
+| 门禁 | `test/conformance/rails.conformance.test.ts`、`src/renderer/src/test-utils/railAlignment.ts`、`scripts/ui-guard.mjs` | 双端行条顺序 / 同轴 / 图标纯净化 / EyeOff 唯一 |
+
+## 9. 待用户实测
+
+1. **复现截图会话（冷读）**：桌面端与手机端打开同一条跑过 `/swarm` 的会话。
+   - 期望：输入框上方自动出现「Swarm 协作 · <标题>」行条（无需再输入 `/swarm board`）；显示完成计数与消息条数；已退出的遗留 `working` 成员显示「已停止」而非「运行中」。
+2. **原地展开 + 消息板 + 成员过程下钻**：点行条展开 → 点成员 `⤢` → 点「打开消息板」。
+   - 期望：展开区显示协作计划 / 成员（守护标注）/ 最近消息；`⤢` 弹出成员执行过程并以任务书置顶；消息板大窗按 `#seq` 渲染完整 Markdown，支持刷新，`undo` 或成员移出时自动关闭。
+3. **新发起 `/swarm` 实时协作与保活**：发送 `/swarm <多模块任务>`，让 Coordinator 进入 `swarm_wait` 等待超过 10 分钟。
+   - 期望：成员卡实时滚动进展行，通用后台行条不重复报数；等待期间引擎不被空闲回收杀掉、消息板计数随落盘实时推进；成员卡与行条状态不长期停在旧快照。
+4. **snooze 与重现**：桌面点眼睛隐藏 / 手机左滑隐藏。
+   - 期望：同一态势保持隐藏（手动刷新不顶回），有新帖上板或成员状态跃迁时自动重现。
+5. **多波次续派**：第一波全员 `[done]` 后再复派同一成员。
+   - 期望：第一波结项态被复位，进度回到进行中；第二波全员结束才出现绿色「已完成」。

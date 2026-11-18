@@ -577,4 +577,173 @@ describe('ArchivedView', () => {
     const badge = document.body.querySelector<HTMLElement>('[data-session-id="s-dsh"] .w-\\[74px\\]');
     expect(badge?.textContent?.trim()).toBe('DSH');
   });
+
+  it('ranks workspaces, projects, and chats equally by sort order instead of pinning static workspaces first', async () => {
+    const now = Date.now();
+    const DAY = 86_400_000;
+    useChatStore.setState({
+      settings: {
+        ...useChatStore.getState().settings!,
+        workspaces: [
+          // 静态配置里 ws-old 在前、ws-mid 在后 —— 验证组序不再被静态配置顺序锁死
+          { id: 'ws-old', name: 'slots + demo-cli', folders: ['/repo/slots', '/repo/demo-cli'], createdAt: 1 },
+          { id: 'ws-mid', name: 'slots + kimi-code', folders: ['/repo/slots', '/repo/kimi'], createdAt: 2 },
+        ],
+      },
+      sessions: [
+        baseSession({
+          id: 's-ws-old',
+          title: '旧工作区会话',
+          chatMode: 'work',
+          cwd: '/repo/slots',
+          workspaceId: 'ws-old',
+          updatedAt: now - 22 * DAY,
+          archivedAt: now - 22 * DAY,
+        }),
+        baseSession({
+          id: 's-ws-mid',
+          title: '近一周工作区会话',
+          chatMode: 'work',
+          cwd: '/repo/slots',
+          workspaceId: 'ws-mid',
+          updatedAt: now - 7 * DAY,
+          archivedAt: now - 7 * DAY,
+        }),
+        baseSession({
+          id: 's-proj-recent',
+          title: '刚归档的项目会话',
+          chatMode: 'work',
+          cwd: '/repo/cyberslots',
+          updatedAt: now - 10 * DAY,
+          archivedAt: now - 3_600_000, // 1h 前归档（updatedAt 是 10d 前）
+        }),
+        baseSession({
+          id: 's-proj-older',
+          title: '同项目更早归档会话',
+          chatMode: 'work',
+          cwd: '/repo/cyberslots',
+          updatedAt: now - 15 * DAY,
+          archivedAt: now - 15 * DAY,
+        }),
+        baseSession({
+          id: 's-chat-mid',
+          title: '两天前归档的聊天',
+          chatMode: 'chat',
+          cwd: '/tmp/scratch/uuid-secret',
+          updatedAt: now - 2 * DAY,
+          archivedAt: now - 2 * DAY,
+        }),
+      ],
+    });
+
+    await mount(<ArchivedView />);
+
+    const groupLabels = (): string[] =>
+      [...document.body.querySelectorAll<HTMLButtonElement>('.group button[aria-expanded]')].map(
+        (btn) => btn.querySelector('span.truncate')?.textContent ?? '',
+      );
+    const rowIds = (): string[] =>
+      [...document.body.querySelectorAll<HTMLElement>('[data-session-id]')].map((el) => el.dataset.sessionId!);
+
+    // 默认「最近归档」分组模式：1h 前的 cyberslots 项目组排第一，随后 2d Chats → 7d ws-mid → 22d ws-old
+    expect(groupLabels()).toEqual(['cyberslots', 'Chats', 'slots + kimi-code', 'slots + demo-cli']);
+    expect(rowIds()).toEqual(['s-proj-recent', 's-proj-older', 's-chat-mid', 's-ws-mid', 's-ws-old']);
+
+    // 排序下拉框只渲染一个下拉箭头（消除外层遗留的第二枚 ChevronDown）
+    const sortCombo = document.body.querySelector<HTMLButtonElement>('button[role="combobox"]')!;
+    expect(sortCombo.parentElement?.querySelectorAll('.lucide-chevron-down').length).toBe(1);
+
+    // 标题正序 / 倒序：组间也同步按组名排序
+    await pickSort('title-asc');
+    expect(groupLabels()).toEqual(['Chats', 'cyberslots', 'slots + demo-cli', 'slots + kimi-code']);
+    await pickSort('title-desc');
+    expect(groupLabels()).toEqual(['slots + kimi-code', 'slots + demo-cli', 'cyberslots', 'Chats']);
+
+    // 切回「最近归档」并切换到「平铺」视图：取消分组聚拢，严格按全局归档时间顺排，且展示归属徽标（不泄露 scratch 路径）
+    await pickSort('archived-desc');
+    const flatBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')].find((b) =>
+      b.textContent?.includes('平铺'),
+    )!;
+    const groupedBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')].find((b) =>
+      b.textContent?.includes('分组'),
+    )!;
+    expect(groupedBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(flatBtn.getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      flatBtn.click();
+    });
+    expect(flatBtn.getAttribute('aria-pressed')).toBe('true');
+    // 平铺下 s-proj-older (15d) 不再粘在 s-proj-recent (1h) 后面，排在 2d 与 7d 之后
+    expect(rowIds()).toEqual(['s-proj-recent', 's-chat-mid', 's-ws-mid', 's-proj-older', 's-ws-old']);
+    // 平铺下无分组折叠头，也不展示「全部折叠」
+    expect(document.body.querySelector('.group button[aria-expanded]')).toBeNull();
+    expect(document.body.textContent).not.toContain('全部折叠');
+    // 归属徽标准确且绝不暴露普通聊天的内部临时目录
+    const chatBadge = document.body.querySelector('[data-session-id="s-chat-mid"] [data-position-badge="chat"]');
+    expect(chatBadge?.textContent).toBe('Chats');
+    expect(document.body.textContent).not.toContain('uuid-secret');
+  });
+
+  it('displays relative timestamp matching active sort basis and paginates large groups without shrinking group select-all', async () => {
+    const now = Date.now();
+    const DAY = 86_400_000;
+    useChatStore.setState({
+      sessions: [
+        baseSession({
+          id: 's-basis',
+          title: '时间戳基准校验',
+          createdAt: now - 25 * DAY,
+          updatedAt: now - 8 * DAY,
+          archivedAt: now - 2 * 3_600_000, // 2h 前归档
+        }),
+      ],
+    });
+
+    await mount(<ArchivedView />);
+    const rowText = () => document.body.querySelector<HTMLElement>('[data-session-id="s-basis"]')?.textContent ?? '';
+
+    // 最近归档 → 显示 2h（而非旧 updatedAt 的 8d）
+    expect(rowText()).toContain('2h');
+    // 最近更新 → 显示 8d
+    await pickSort('updated-desc');
+    expect(rowText()).toContain('8d');
+    // 最近创建 → 显示 25d
+    await pickSort('created-desc');
+    expect(rowText()).toContain('25d');
+
+    // 大组渐进展开（60 条会话）：首屏只挂 50 行，但按组全选仍覆盖整组 60 条，点「展开剩余 10 条」补齐全部
+    const many = Array.from({ length: 60 }, (_, i) =>
+      baseSession({
+        id: `m-${i}`,
+        title: `批量归档 ${i}`,
+        chatMode: 'work',
+        cwd: '/repo/big',
+        archivedAt: now - i * 1000,
+      }),
+    );
+    await act(async () => {
+      useChatStore.setState({ sessions: many });
+    });
+    expect(document.body.querySelectorAll('[data-session-id]').length).toBe(50);
+
+    const batchToggleBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="批量选择"]')!;
+    await act(async () => {
+      batchToggleBtn.click();
+    });
+    const groupCheckbox = document.body.querySelector<HTMLButtonElement>('.group button[aria-checked]')!;
+    await act(async () => {
+      groupCheckbox.click();
+    });
+    expect(document.body.textContent).toContain('已选 60 项');
+
+    const showMoreBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('展开剩余 10 条'),
+    )!;
+    expect(showMoreBtn).toBeDefined();
+    await act(async () => {
+      showMoreBtn.click();
+    });
+    expect(document.body.querySelectorAll('[data-session-id]').length).toBe(60);
+  });
 });

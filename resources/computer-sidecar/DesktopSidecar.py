@@ -30,8 +30,8 @@
 #   click / double_click / right_click {id} 或 {x,y}：
 #                   id 优先 AT-SPI Action（press/click/activate，等价 UIA
 #                   Invoke——不移动鼠标不抢焦点），不支持则取组件 bbox 中心
-#                   走坐标点击兜底；x,y 走 XTest（mousemove --sync + click
-#                   --clearmodifiers）。
+#                   走坐标点击兜底；x,y 走 XTest（mousemove + click
+#                   --clearmodifiers；不加 --sync 防同坐标阻塞）。
 #   type            {text, id} | {text, x, y} | {text, focused:true}：
 #                   id 优先 AT-SPI EditableText.setTextContents（等价
 #                   ValuePattern.SetValue，不经键盘不碰剪贴板），失败回退
@@ -375,9 +375,14 @@ def resolve_element(eid):
 
 # ------------------------------------------------------------ 键鼠注入（XTest via xdotool）
 
+def _mousemove_argv(x, y):
+    # 多屏负坐标需加 '--' 防 xdotool 把负数当选项解析；不加 --sync 防同坐标死等。
+    return ["xdotool", "mousemove", *(["--"] if (x < 0 or y < 0) else []), str(x), str(y)]
+
+
 def click_at(x, y, count=1, right=False):
     button = 3 if right else 1
-    run_tool(["xdotool", "mousemove", "--sync", str(x), str(y)])
+    run_tool(_mousemove_argv(x, y))
     run_tool(["xdotool", "click", "--clearmodifiers", "--repeat", str(count), "--delay", "60", str(button)])
 
 
@@ -518,7 +523,7 @@ def scroll(params):
     delta = int(params.get("delta") or 0)
     x = int(params.get("x") or 0)
     y = int(params.get("y") or 0)
-    run_tool(["xdotool", "mousemove", "--sync", str(x), str(y)])
+    run_tool(_mousemove_argv(x, y))
     time.sleep(0.02)
     notches = max(1, round(abs(delta) / 120))
     button = 4 if delta > 0 else 5
@@ -541,6 +546,22 @@ XKEYS = {
     "capslock": "Caps_Lock", "numlock": "Num_Lock", "scrolllock": "Scroll_Lock",
     "pause": "Pause", "break": "Pause", "printscreen": "Print", "prtsc": "Print",
     "apps": "Menu", "menu": "Menu",
+    # 小键盘（与 C# LookupFriendlyKey 同集）
+    "add": "KP_Add", "subtract": "KP_Subtract", "multiply": "KP_Multiply",
+    "divide": "KP_Divide", "decimal": "KP_Decimal",
+    # OEM 标点（与 C# LookupFriendlyKey 同集）
+    "-": "minus", "minus": "minus", "hyphen": "minus",
+    "=": "equal", "equal": "equal", "equals": "equal",
+    "plus": "plus",
+    ",": "comma", "comma": "comma",
+    ".": "period", "period": "period", "dot": "period",
+    "/": "slash", "slash": "slash",
+    ";": "semicolon", "semicolon": "semicolon",
+    "'": "apostrophe", "quote": "apostrophe", "apostrophe": "apostrophe",
+    "[": "bracketleft", "bracketleft": "bracketleft", "lbracket": "bracketleft",
+    "]": "bracketright", "bracketright": "bracketright", "rbracket": "bracketright",
+    "\\": "backslash", "backslash": "backslash",
+    "`": "grave", "grave": "grave", "backquote": "grave", "backtick": "grave",
 }
 MOD_ALIASES = {
     "ctrl": "ctrl", "control": "ctrl", "^": "ctrl",
@@ -553,6 +574,8 @@ SENDKEYS_MARKS = set("^%+~{}()[]")
 
 def _friendly_key(name):
     k = (name or "").strip().lower()
+    if len(k) > 1:
+        k = k.replace("_", "")
     # 仅 ASCII 字母/数字：str.isalpha() 对 CJK 字符也返回 True（会把非法键名
     # 原样交给 xdotool——与 C# 版「裸词闸口」同语义的事故防线）。
     if len(k) == 1 and (("a" <= k <= "z") or ("0" <= k <= "9")):
@@ -562,9 +585,17 @@ def _friendly_key(name):
     return XKEYS.get(k)
 
 
+def _split_friendly_tokens(text):
+    """按 '+' 拆分友好组合键；末尾连续 '++'（如 'ctrl++'）归一为末尾 'plus'。"""
+    tokens = text.split("+")
+    if len(tokens) >= 3 and tokens[0].strip() != "" and tokens[-1].strip() == "" and tokens[-2].strip() == "":
+        return tokens[:-2] + ["plus"]
+    return tokens
+
+
 def _parse_friendly(text):
     """友好语法 → xdotool key 参数串（如 'ctrl+shift+Escape'）；非法抛 ToolError。"""
-    tokens = text.split("+")
+    tokens = text if isinstance(text, (list, tuple)) else _split_friendly_tokens(text)
     mods = []
     for tok in tokens[:-1]:
         t = tok.strip().lower()
@@ -634,10 +665,10 @@ def hotkey(params):
     text = keys.strip()
     combo = None
     if "{" not in text:
-        tokens = text.split("+")
+        tokens = _split_friendly_tokens(text)
         friendly = _friendly_key(tokens[0]) is not None if len(tokens) == 1 else tokens[0].strip().lower() in MOD_ALIASES
         if friendly:
-            combo = _parse_friendly(text)
+            combo = _parse_friendly(tokens)
     if combo is None and any(m in text for m in SENDKEYS_MARKS):
         combo = _parse_legacy(text)
     if combo is None:

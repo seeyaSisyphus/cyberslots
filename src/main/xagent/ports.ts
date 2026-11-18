@@ -46,6 +46,9 @@ export interface XAgentSessionUsageSnapshot {
   usage: UsageInfo;
   costUsd?: number;
   resolvedModel?: string;
+  genMs?: number;
+  rateMs?: number;
+  rateOutput?: number;
 }
 
 export interface XAgentCreateDerivedRequest {

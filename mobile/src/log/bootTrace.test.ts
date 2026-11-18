@@ -400,4 +400,49 @@ describe('bootTrace 采集层', () => {
   it('clearNavTrail 在无 IndexedDB 环境静默完成、不外抛', async () => {
     await expect(clearNavTrail()).resolves.toBeUndefined();
   });
+
+  it('页面退入后台时先补写一次终态镜像随后停表，回前台恢复心跳镜像', () => {
+    vi.useFakeTimers();
+    let vis: 'visible' | 'hidden' = 'visible';
+    const visSpy = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => vis);
+    try {
+      localStorage.setItem(
+        'cs_mobile_boot0',
+        JSON.stringify({ at: 111, navType: 'navigate', heartbeatAt: 1000, heartbeats: 4 }),
+      );
+      startBoot();
+      expect(readCur()!.heartbeatAt).toBe(1000);
+
+      // 进入后台：先抄一次当前心跳，之后停表（即使有写入也不再周期刷 localStorage）
+      localStorage.setItem(
+        'cs_mobile_boot0',
+        JSON.stringify({ at: 111, navType: 'navigate', heartbeatAt: 1500, heartbeats: 5 }),
+      );
+      vis = 'hidden';
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(readCur()!.heartbeatAt).toBe(1500);
+
+      localStorage.setItem(
+        'cs_mobile_boot0',
+        JSON.stringify({ at: 111, navType: 'navigate', heartbeatAt: 9999, heartbeats: 9 }),
+      );
+      vi.advanceTimersByTime(10_000);
+      expect(readCur()!.heartbeatAt, '后台停表期间不得继续写 CUR_KEY').toBe(1500);
+
+      // 回到前台：立即补抄并恢复周期镜像
+      vis = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(readCur()!.heartbeatAt).toBe(9999);
+
+      localStorage.setItem(
+        'cs_mobile_boot0',
+        JSON.stringify({ at: 111, navType: 'navigate', heartbeatAt: 12000, heartbeats: 12 }),
+      );
+      vi.advanceTimersByTime(3_000);
+      expect(readCur()!.heartbeatAt).toBe(12000);
+    } finally {
+      visSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });

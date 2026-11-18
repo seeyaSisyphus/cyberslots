@@ -23,6 +23,7 @@ import type {
   RemoteMonitorView,
   RemoteSkillProposalsView,
   RemoteSelectionRef,
+  RemoteSwarmSnapshot,
   RemoteTowerSnapshot,
   RemoteBackgroundTask,
   RemoteWorkspaceEntry,
@@ -31,7 +32,20 @@ import type {
   RemoteVisibilityRow,
   HiddenModelsDelta,
 } from '@shared/remote';
-import type { PermissionMode, SessionCapabilities, ToolCallStatus, PlanEntry, SubagentRole, SkillTargetId, DeviceMonitorSettings, UsageBucket, ModelUsageRow, ShadowRefusal as RemoteShadowRefusal, RaceArtifactSelection } from '@shared/types';
+import type {
+  DeviceMonitorSettings,
+  ModelUsageRow,
+  PermissionMode,
+  PlanEntry,
+  RaceArtifactSelection,
+  SessionCapabilities,
+  ShadowRefusal as RemoteShadowRefusal,
+  SubagentRole,
+  SkillTargetId,
+  ToolCallStatus,
+  UsageBucket,
+  WebDebugCard,
+} from '@shared/types';
 import type { STTProviderType, PublicSTTSettings } from '@shared/stt';
 import type { CronRailSkipReason } from '@shared/ipc';
 import type { ReviewFindings } from '@shared/types';
@@ -107,7 +121,15 @@ export type {
   RemoteSkillProposalsView,
   RemoteMessageBody,
   RemoteSelectionRef,
+  RemoteSelectionSnapshotResult,
+  RemoteRemoveQueuedResult,
   RemoteUndoResult,
+  RemoteSwarmBoardPost,
+  RemoteSwarmBoardView,
+  RemoteSwarmMemberView,
+  RemoteSwarmPlanThreadView,
+  RemoteSwarmPlanView,
+  RemoteSwarmSnapshot,
   RemoteTowerSnapshot,
   RemoteBackgroundTask,
   SessionDigest,
@@ -169,8 +191,13 @@ export type {
   OmpQuota,
   ModelUsageRow,
   ShadowRefusal as RemoteShadowRefusal,
+  WebDebugCard,
+  CodeSelection,
+  TerminalSelection,
+  AnnotationSelection,
   ChatSelection,
   RaceArtifactSelection,
+  WorkflowAgentTranscript,
 } from '@shared/types';
 export type {
   STTProviderType,
@@ -542,7 +569,7 @@ export interface RemoteAnnotationSelection {
 export type RemoteChatSelection = RemoteCodeSelection | RemoteTerminalSelection | RemoteAnnotationSelection | RaceArtifactSelection;
 
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; raceResult?: RemoteRaceResult }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; webDebugCard?: WebDebugCard; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -789,6 +816,10 @@ export interface SessionRuntimeView {
   towerSnapshot?: RemoteTowerSnapshot;
   /** 塔的实时在跑成员数（tower.members 事件喂值）。语言无关的计数真源。缺省 = 0。 */
   towerRunning?: number;
+  /** Antigravity 原生 Swarm 只读看板快照（swarm.snapshot 事件喂值 + 冷启动补拉）。 */
+  swarmSnapshot?: RemoteSwarmSnapshot;
+  /** Swarm 后台台账中的实时在跑业务成员数（缺省 = 0）。 */
+  swarmRunning?: number;
   /** 思考档位值域；model = 值域所属模型（omp 随模型变化，服务端已按此作废旧模型值域）。 */
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };

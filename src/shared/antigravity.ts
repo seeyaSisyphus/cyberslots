@@ -293,6 +293,14 @@ export interface AntigravityAccountRowActionState {
   showRemove: boolean;
 }
 
+/** 账号槽是否正处于未完成的交互式登录流程（starting / waiting-for-code / finishing）。 */
+export function antigravityLoginInProgress(
+  account: Pick<AntigravityAccountView, 'status' | 'login'> | undefined,
+): boolean {
+  const loginStatus = account?.login?.status;
+  return account?.status !== 'ready' && loginStatus !== undefined && loginStatus !== 'ready' && loginStatus !== 'error';
+}
+
 /** 统一计算账号行在不同平台能力下的「激活/切换/登录/退出/移除」按钮显隐口径（双端共用）。 */
 export function antigravityAccountRowActions(
   account: AntigravityAccountView,
@@ -300,11 +308,12 @@ export function antigravityAccountRowActions(
   multiAccount: boolean,
 ): AntigravityAccountRowActionState {
   const configured = account.configured ?? account.status === 'ready';
+  const loggingIn = antigravityLoginInProgress(account);
   // 槽 1 在冷启动/刷新阶段（unknown）正在校验额度，不闪出「登录」按钮或隐藏当前高亮；
-  // 任意槽命中 restricted（永久粘性熔断）均隐藏「切换」并暴露「登录」，仅手动重登可解除。
-  const needsLogin = account.slot === 1
+  // 任意槽处于登录中或命中 restricted（永久粘性熔断）均隐藏「切换」并暴露「登录」。
+  const needsLogin = loggingIn || (account.slot === 1
     ? account.status === 'auth-required' || account.status === 'restricted' || account.status === 'error'
-    : !configured || account.status === 'auth-required' || account.status === 'restricted';
+    : !configured || account.status === 'auth-required' || account.status === 'restricted');
   const active = multiAccount && activeSlot === account.slot;
   const showSelect = multiAccount && configured && !needsLogin;
   const showAuthAction = (multiAccount && account.slot !== 1) || needsLogin;
@@ -370,9 +379,14 @@ export function antigravityAccountPoolToOmpQuota(
     if (account.configured === false) continue;
     const windows = account.quota?.windows;
     if (!windows || windows.length === 0) {
-      // 已配置但尚未查回额度的槽先出一张 pending 卡：账号名立即可见，
-      // 额度由后续轮询补齐。已失败/受限的槽不伪装成「查询中」，交给错误条。
-      if (account.configured === true && account.status === 'unknown' && !account.login) {
+      // 已配置但尚未查回额度的槽先出一张 pending 卡（含后台正在重刷且旧读数已超时的 ready 槽）：
+      // 账号名立即可见，额度由后续轮询补齐，避免串行逐槽完成时卡片一个个往外蹦。
+      // 已失败/受限/待登录或交互登录中的槽不伪装成「查询中」，交给错误条/设置卡。
+      const pendingStatus =
+        account.status === 'unknown'
+          ? snapshot.refreshing !== false
+          : snapshot.refreshing === true && account.status === 'ready';
+      if (account.configured === true && !account.login && pendingStatus) {
         accounts.push({
           label: account.email ?? options.slotLabel?.(account.slot) ?? `Account ${account.slot}`,
           windows: [],
@@ -549,7 +563,9 @@ export function antigravityPoolQuotaSummary(
   const multiAccount = antigravityMultiAccountSupported(pool) && visible.length > 1;
   const withQuota = visible.filter((a) => (a.quota?.windows.length ?? 0) > 0);
   if (withQuota.length === 0) {
-    const pending = Boolean(pool.refreshing) && visible.some((a) => a.status === 'unknown' && !a.login);
+    const pending =
+      Boolean(pool.refreshing) &&
+      visible.some((a) => (a.status === 'unknown' || a.status === 'ready') && !a.login);
     return { multiAccount, pending, channels: [] };
   }
 
@@ -820,7 +836,11 @@ export function antigravitySessionSwitchOptions(
     if (current) disabledReason = 'current';
     else if (account.status === 'unverified') disabledReason = 'unverified';
     else if (account.status === 'restricted') disabledReason = 'restricted';
-    else if (account.status === 'auth-required' || (account.slot > 1 && account.configured === false)) {
+    else if (
+      antigravityLoginInProgress(account) ||
+      account.status === 'auth-required' ||
+      (account.slot > 1 && account.configured === false)
+    ) {
       disabledReason = 'auth-required';
     } else if (proMissingForModel) {
       disabledReason = 'pro-missing';
