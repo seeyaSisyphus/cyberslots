@@ -84,13 +84,13 @@ export async function runNetworkTool(
     ? (args.resourceTypes as unknown[]).filter((t): t is string => typeof t === "string" && !!t.trim()).map((t) => t.trim())
     : undefined;
   const filter: NetworkFilter | undefined =
-    since !== undefined || method !== undefined || urlPattern !== undefined || resourceTypes?.length || args.includePreviousDocument === false
+    since !== undefined || method !== undefined || urlPattern !== undefined || resourceTypes?.length || args.includePreviousDocument !== true
       ? {
           since,
           method,
           urlPattern,
           ...(resourceTypes?.length ? { resourceTypes } : {}),
-          includePreviousDocument: args.includePreviousDocument !== false,
+          includePreviousDocument: args.includePreviousDocument === true,
         }
       : undefined;
   const readStartedAt = Date.now();
@@ -137,6 +137,15 @@ export async function runNetworkTool(
   if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
     return textResult(INSPECT_ORIGIN_CHANGED_TEXT, true);
   }
+  const activeOnCurrent = (ref.mockRoutes ?? []).some(
+    (m) => m.active !== false && m.enabled && (m.scope === "session" || m.page === page),
+  );
+  const inactiveFromEntries = (ref.mockRoutes ?? []).filter(
+    (m) => m.active !== false && m.enabled && m.scope !== "session" && m.page !== page,
+  ).length;
+  const inactivePageMockCount = activeOnCurrent
+    ? 0
+    : Math.max(inactiveFromEntries, ref.droppedPageMockCount ?? 0);
   const out = formatNetworkResult(
     scopedSnap,
     limit,
@@ -144,8 +153,11 @@ export async function runNetworkTool(
     bodies,
     ref.mockHits,
     filter,
-    crossOriginFilteredCount > 0
-      ? { crossOriginFilteredCount, crossOriginFilteredHosts }
+    crossOriginFilteredCount > 0 || inactivePageMockCount > 0
+      ? {
+          ...(crossOriginFilteredCount > 0 ? { crossOriginFilteredCount, crossOriginFilteredHosts } : {}),
+          ...(inactivePageMockCount > 0 ? { inactivePageMockCount } : {}),
+        }
       : undefined,
   );
   if (args.clear === true) {
