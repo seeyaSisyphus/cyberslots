@@ -35,8 +35,8 @@
  *     `const { handle } = ipcMain` 不在采集面内；namespace import 会显式报 problem。
  *
  * 命令：
- *   node scripts/ipc-surface-parity-guard.mjs               门禁（exit 1 on violation）
- *   node scripts/ipc-surface-parity-guard.mjs --warn        只告警（exit 0，typecheck:web 用）
+ *   node scripts/ipc-surface-parity-guard.mjs               门禁（exit 1 on violation，typecheck:web / ci-static 用）
+ *   node scripts/ipc-surface-parity-guard.mjs --warn        只告警（exit 0）
  *   node scripts/ipc-surface-parity-guard.mjs --report      只读清单（含分类计数）
  *   node scripts/ipc-surface-parity-guard.mjs --json        机器可读（有违规仍 exit 1）
  *   node scripts/ipc-surface-parity-guard.mjs --selftest    合成反例自检（含接线不变量）
@@ -679,7 +679,7 @@ function findConstObject(sourceFile, name) {
   return null;
 }
 
-/** 接线不变量：硬门禁 + selftest 都在 ci-static、硬门禁 args 精确、不得 allowFailure、typecheck:web 有 --warn 段。 */
+/** 接线不变量：硬门禁 + selftest 都在 ci-static、硬门禁 args 精确、不得 allowFailure、typecheck:web 硬门禁调用（不带 --warn）。 */
 export function checkWiring({ pkgText, gatesText }) {
   const problems = [];
   let pkg = null;
@@ -695,9 +695,9 @@ export function checkWiring({ pkgText, gatesText }) {
     } else {
       const segments = command.split('&&').map((s) => s.trim()).filter(Boolean);
       const any = segments.filter((s) => s.startsWith(`node ${SELF_REL}`));
-      const exact = any.filter((s) => s === `node ${SELF_REL} --warn`);
+      const exact = any.filter((s) => s === `node ${SELF_REL}`);
       if (any.length !== 1) problems.push(`typecheck:web 的 ipc-surface-parity-guard 段应恰好 1 次，实际 ${any.length} 次`);
-      if (exact.length !== 1) problems.push('typecheck:web 的 ipc-surface-parity-guard 段必须是 --warn 调用');
+      if (exact.length !== 1) problems.push('typecheck:web 的 ipc-surface-parity-guard 段必须是硬门禁调用（不得带 --warn/--report）');
     }
   }
 
@@ -956,7 +956,7 @@ this.target.send(IPC.gamma);
     assert(r.problems.some((p) => p.includes('语法错误')), r.problems.join('; '));
   });
 
-  const pkgGood = JSON.stringify({ scripts: { 'typecheck:web': 'tsc --noEmit && node scripts/ipc-surface-parity-guard.mjs --warn' } });
+  const pkgGood = JSON.stringify({ scripts: { 'typecheck:web': 'tsc --noEmit && node scripts/ipc-surface-parity-guard.mjs' } });
   const gatesGood = `
 const GATES = {
   'ipc-parity': { label: 'x', cmd: process.execPath, args: ['scripts/ipc-surface-parity-guard.mjs'] },
@@ -993,8 +993,13 @@ const AGGREGATES = {
     const p = checkWiring({ pkgText: pkgGood, gatesText: bad });
     assert(p.some((x) => x.includes("未包含 'ipc-parity:selftest'")), p.join('; '));
   });
-  check('typecheck:web 缺 --warn 段必红', () => {
+  check('typecheck:web 缺硬门禁段必红', () => {
     const badPkg = JSON.stringify({ scripts: { 'typecheck:web': 'tsc --noEmit' } });
+    const p = checkWiring({ pkgText: badPkg, gatesText: gatesGood });
+    assert(p.some((x) => x.includes('typecheck:web')), p.join('; '));
+  });
+  check('typecheck:web 退回 --warn 必红', () => {
+    const badPkg = JSON.stringify({ scripts: { 'typecheck:web': 'tsc --noEmit && node scripts/ipc-surface-parity-guard.mjs --warn' } });
     const p = checkWiring({ pkgText: badPkg, gatesText: gatesGood });
     assert(p.some((x) => x.includes('typecheck:web')), p.join('; '));
   });
@@ -1147,7 +1152,7 @@ const AGGREGATES = {
   check('CLI 退出码：违规 exit 1 / --warn exit 0', () => {
     setup();
     writeFixture(tmp, 'src/main/index.ts', main.replace('handle(IPC.alpha, () => {});', ''));
-    writeFixture(tmp, 'package.json', JSON.stringify({ scripts: { 'typecheck:web': 'node scripts/ipc-surface-parity-guard.mjs --warn' } }));
+    writeFixture(tmp, 'package.json', JSON.stringify({ scripts: { 'typecheck:web': 'node scripts/ipc-surface-parity-guard.mjs' } }));
     writeFixture(tmp, 'scripts/run-gates.mjs', "const GATES = { 'ipc-parity': { cmd: process.execPath, args: ['scripts/ipc-surface-parity-guard.mjs'] }, 'ipc-parity:selftest': { cmd: process.execPath, args: ['scripts/ipc-surface-parity-guard.mjs', '--selftest'] } };\nconst AGGREGATES = { 'ci-static': ['ipc-parity', 'ipc-parity:selftest'] };\n");
     try {
       execFileSync('git', ['init'], { cwd: tmp, stdio: 'ignore' });

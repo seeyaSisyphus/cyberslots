@@ -595,7 +595,7 @@ const GATES = {
   },
   // 跨端 RPC/事件 wire parity（契约 205/344）：手机调用面 ⊆ 桌面方法面、事件面、
   // TIMEOUT_OVERRIDES 键、基线地板。纯静态 AST 读取，不启动 Electron/relay。
-  // 硬门禁不带 --warn（--warn 只属于 typecheck:web 的告警接线）。
+  // 硬门禁不带 --warn（typecheck:web 与 ci-static 同口径硬阻断）。
   'rpc-parity': {
     label: '跨端 RPC/事件 wire parity（方法面 / 事件面 / 超时键 / 基线棘轮）',
     cmd: process.execPath,
@@ -608,7 +608,7 @@ const GATES = {
   },
   // Electron IPC 面单一真源（契约 205/344）：shared IPC 常量 ↔ preload 暴露面 ↔ main
   // handler/sender 注册面的包含关系。纯静态 AST，只扫 git 已跟踪文件（共享脏树里
-  // 他人未跟踪草稿不参与，契约 359）。硬门禁不带 --warn（--warn 只属于 typecheck:web）。
+  // 他人未跟踪草稿不参与，契约 359）。硬门禁不带 --warn（typecheck:web 与 ci-static 同口径硬阻断）。
   'ipc-parity': {
     label: 'Electron IPC 面单一真源（invoke⊆handler / send⊆on / on⊆sender / channel 唯一 / 地板）',
     cmd: process.execPath,

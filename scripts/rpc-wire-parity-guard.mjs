@@ -18,8 +18,8 @@
  * （只打印 INFO）。纯静态读取，不启动 Electron、不连 relay、不调手机。
  *
  * 命令：
- *   node scripts/rpc-wire-parity-guard.mjs                 # 硬门禁（ci-static）；失败 exit 1
- *   node scripts/rpc-wire-parity-guard.mjs --warn          # 只告警（typecheck:web）；失败 exit 0
+ *   node scripts/rpc-wire-parity-guard.mjs                 # 硬门禁（typecheck:web / ci-static）；失败 exit 1
+ *   node scripts/rpc-wire-parity-guard.mjs --warn          # 只告警；失败 exit 0
  *   node scripts/rpc-wire-parity-guard.mjs --report        # 只读清单；exit 0
  *   node scripts/rpc-wire-parity-guard.mjs --json          # 机器可读；exit 0
  *   node scripts/rpc-wire-parity-guard.mjs --selftest      # 封闭夹具 + 接线不变量；失败 exit 1
@@ -1117,7 +1117,7 @@ function extractAggregateList(text, name) {
  */
 export function checkWiring({ pkgText, gatesText }) {
   const problems = [];
-  const targetSegment = `node ${SELF_REL} --warn`;
+  const targetSegment = `node ${SELF_REL}`;
 
   let pkg = null;
   try {
@@ -1134,13 +1134,13 @@ export function checkWiring({ pkgText, gatesText }) {
       const exact = segments.filter((s) => s === targetSegment);
       const any = segments.filter((s) => s.startsWith(`node ${SELF_REL}`));
       if (exact.length !== 1) {
-        problems.push(`typecheck:web 的 rpc-wire --warn 段应恰好 1 次，实际 ${exact.length} 次`);
+        problems.push(`typecheck:web 的 rpc-wire 硬门禁段应恰好 1 次，实际 ${exact.length} 次`);
       }
       if (any.length !== 1) {
         problems.push(`typecheck:web 的 rpc-wire 段应恰好 1 次（任何模式），实际 ${any.length} 次`);
       }
       for (const segment of any) {
-        if (segment !== targetSegment) problems.push(`typecheck:web 的 rpc-wire 段必须是 --warn 调用，实际：${segment}`);
+        if (segment !== targetSegment) problems.push(`typecheck:web 的 rpc-wire 段必须是硬门禁调用（不得带 --warn/--report），实际：${segment}`);
       }
     }
   }
@@ -1681,12 +1681,17 @@ const FIXTURES = [
     const gatesText = readFileSync(path.join(ROOT, 'scripts', 'run-gates.mjs'), 'utf8');
     expect(checkWiring({ pkgText, gatesText }).length === 0, `真实接线不变量失败：${checkWiring({ pkgText, gatesText }).join('; ')}`);
 
-    const removedWarn = pkgText.replace(' && node scripts/rpc-wire-parity-guard.mjs --warn', '');
-    expect(removedWarn !== pkgText, '反例构造失败：package.json 未摘掉 --warn 段');
-    expect(checkWiring({ pkgText: removedWarn, gatesText }).length > 0, '摘掉 typecheck:web 的 --warn 段未被检出');
+    const removedHard = pkgText.replace(' && node scripts/rpc-wire-parity-guard.mjs', '');
+    expect(removedHard !== pkgText, '反例构造失败：package.json 未摘掉 rpc-wire 硬门禁段');
+    expect(checkWiring({ pkgText: removedHard, gatesText }).length > 0, '摘掉 typecheck:web 的 rpc-wire 硬门禁段未被检出');
 
-    const wrongMode = pkgText.replace('node scripts/rpc-wire-parity-guard.mjs --warn', 'node scripts/rpc-wire-parity-guard.mjs --report');
-    expect(checkWiring({ pkgText: wrongMode, gatesText }).length > 0, '把 --warn 换成 --report 未被检出');
+    const wrongModeWarn = pkgText.replace('node scripts/rpc-wire-parity-guard.mjs', 'node scripts/rpc-wire-parity-guard.mjs --warn');
+    expect(wrongModeWarn !== pkgText, '反例构造失败：package.json 未替换成 --warn');
+    expect(checkWiring({ pkgText: wrongModeWarn, gatesText }).length > 0, '退回 --warn 未被检出');
+
+    const wrongMode = pkgText.replace('node scripts/rpc-wire-parity-guard.mjs', 'node scripts/rpc-wire-parity-guard.mjs --report');
+    expect(wrongMode !== pkgText, '反例构造失败：package.json 未替换成 --report');
+    expect(checkWiring({ pkgText: wrongMode, gatesText }).length > 0, '把硬门禁换成 --report 未被检出');
 
     const prunedAggregate = gatesText.replace(/\n\s*'rpc-parity',/, '');
     expect(prunedAggregate !== gatesText, '反例构造失败：run-gates 未摘掉 ci-static 的 rpc-parity');
