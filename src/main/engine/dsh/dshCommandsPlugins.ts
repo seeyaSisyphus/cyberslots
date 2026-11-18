@@ -31,7 +31,7 @@ export interface DshCommandsPluginsHost {
   conn: () => DshConnection | undefined;
   isDisposed: () => boolean;
   getSessionId: () => string;
-  ingest: CanonicalFrameSink;
+  emitFrame: CanonicalFrameSink;
   onCommandsChanged: DshServerHost['onCommandsChanged'];
   onPluginsChanged: DshServerHost['onPluginsChanged'];
   runCompact: () => Promise<void>;
@@ -130,7 +130,7 @@ export class DshCommandsPlugins {
           log.warn('dsh', 'commands/list dropped malformed descriptors', { sessionId: sid, dropped: parsed.dropped });
         }
         this.commandRegistry = parsed.commands;
-        this.host.ingest({ kind: 'commands.update', commands: parsed.commands });
+        this.host.emitFrame({ kind: 'commands.update', commands: parsed.commands });
         log.info('dsh', 'command registry fetched', { sessionId: sid, commands: parsed.commands.length });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -190,7 +190,7 @@ export class DshCommandsPlugins {
       this.reportedBundleFailures = signature;
       if (!signature) return false;
       const names = parsed.failed.map((b) => b.name).join('、');
-      this.host.ingest({
+      this.host.emitFrame({
         kind: 'system.notice',
         turnId: -1,
         text: L(
@@ -265,7 +265,7 @@ export class DshCommandsPlugins {
     }
     const receipt = (exec.text ?? '').trim();
     if (opts.receipt && receipt) {
-      this.host.ingest({ kind: 'system.notice', turnId: -1, text: receipt });
+      this.host.emitFrame({ kind: 'system.notice', turnId: -1, text: receipt });
     }
     return receipt;
   }
@@ -274,7 +274,7 @@ export class DshCommandsPlugins {
   private noticePluginsChanged(): void {
     if (this.host.isDisposed() || this.pluginsChangeNoticed) return;
     this.pluginsChangeNoticed = true;
-    this.host.ingest({
+    this.host.emitFrame({
       kind: 'system.notice',
       turnId: -1,
       text: L(

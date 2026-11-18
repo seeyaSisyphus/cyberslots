@@ -1,7 +1,7 @@
 {
   "version": 1,
   "updatedAt": "2026-11-19",
-  "reason": "P3.2: wire kimi onto EngineSessionPipeline and isolate wire parsing into dialect/wireParse.ts",
+  "reason": "P3.2: wire dsh onto EngineSessionPipeline and isolate wire parsing into dialect/wireParse.ts",
   "files": {
     "src/main/engine/antigravity/antigravityAcp.ts": {
       "raw": 0,
@@ -70,54 +70,6 @@
       "terminal": 0,
       "rawWireRead": 1,
       "fingerprint": "91a87500d8aa1499"
-    },
-    "src/main/engine/dsh/DshAdapter.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 64,
-      "fingerprint": "66518934c1317659"
-    },
-    "src/main/engine/dsh/dshCommandsPlugins.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 4,
-      "fingerprint": "5ef04272012fc9eb"
-    },
-    "src/main/engine/dsh/dshFileEdit.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "eee226a6c0ca38e1"
-    },
-    "src/main/engine/dsh/dshHostRegistry.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "12ce4510008aff22"
-    },
-    "src/main/engine/dsh/dshRailTasks.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 3,
-      "fingerprint": "5e3776f3376425dd"
-    },
-    "src/main/engine/dsh/dshRepair.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 2,
-      "fingerprint": "342a9a5ad083010c"
-    },
-    "src/main/engine/dsh/DshServerHost.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 2,
-      "fingerprint": "23ad87c85fbbce2e"
-    },
-    "src/main/engine/dsh/resolveDsh.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "e91296d26ff7cd34"
     },
     "src/main/engine/omp/rpcTransport.ts": {
       "raw": 0,

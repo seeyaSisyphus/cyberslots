@@ -38,7 +38,7 @@ export class DshRailTasks {
   /** 已上报过的明细 id：只结算自己造过的（迟到/重复终态不得凭空补一条）。 */
   private readonly live = new Set<string>();
 
-  constructor(private readonly ingest: CanonicalFrameSink) {}
+  constructor(private readonly emitFrame: CanonicalFrameSink) {}
 
   /** `tool-workflow/run-start`：workflow run 入账（专属 rail 承载，通用 rail 会过滤）。 */
   workflowStart(runId: string, title: string): void {
@@ -64,7 +64,7 @@ export class DshRailTasks {
   reset(): void {
     if (this.live.size === 0) return;
     this.live.clear();
-    this.ingest({ kind: 'background.task.reset' });
+    this.emitFrame({ kind: 'background.task.reset' });
   }
 
   /** 静默清空（dispose 期，与 `BackgroundLedger.quietReset()` 同语义：不广播）。 */
@@ -90,11 +90,11 @@ export class DshRailTasks {
       source: 'engine',
     };
     this.live.add(id);
-    this.ingest({ kind: 'background.task.upsert', task });
+    this.emitFrame({ kind: 'background.task.upsert', task });
   }
 
   private settle(id: string, status: BackgroundTaskStatus): void {
     if (!this.live.delete(id)) return;
-    this.ingest({ kind: 'background.task.settled', taskId: id, status });
+    this.emitFrame({ kind: 'background.task.settled', taskId: id, status });
   }
 }

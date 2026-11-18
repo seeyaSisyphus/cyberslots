@@ -3,7 +3,14 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
-import { TurnLifecycleKernel, validateCanonicalFrame, type PureWireDecoder } from '../ir';
+import {
+  EngineSessionPipeline,
+  ShadowDualRunComparator,
+  TurnLifecycleKernel,
+  validateCanonicalFrame,
+  type PureWireDecoder,
+} from '../ir';
+import { DEFAULT_DSH_FALLBACK_PROFILE } from './DshAdapter';
 import {
   decodeDshDefaultPermissionOptions,
   decodeDshNormalizedEvent,
@@ -240,5 +247,40 @@ describe('dshWireDecoder live wire.jsonl corpus replay', () => {
       }
     }
     expect(decodedFrames.length).toBeGreaterThan(0);
+  });
+
+  it('matches legacy TurnLifecycleKernel path with zero ShadowDualRunComparator mismatches across recorded dsh snapshots', () => {
+    for (const scenario of scenarios) {
+      const comparator = new ShadowDualRunComparator({
+        sessionId: `dsh-shadow-${scenario}`,
+        engine: 'dsh',
+        kernel: 'turnSettlement',
+      });
+      const legacyKernel = new TurnLifecycleKernel({
+        sessionId: `dsh-shadow-legacy-${scenario}`,
+        engine: 'dsh',
+        emit: (ev) => comparator.recordLegacy(ev),
+      });
+      const pipeline = new EngineSessionPipeline({
+        engine: 'dsh',
+        sessionId: `dsh-shadow-pipe-${scenario}`,
+        profile: DEFAULT_DSH_FALLBACK_PROFILE,
+        emit: () => undefined,
+        shadowComparator: comparator,
+      });
+
+      legacyKernel.beginPrompt({ turnId: 1 });
+      pipeline.beginPrompt({ turnId: 1 });
+      const raw = readFileSync(join(fixtureRoot, scenario, 'wire.jsonl'), 'utf8');
+      for (const line of raw.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('//')) continue;
+        const parsed: unknown = JSON.parse(trimmed);
+        const res = decodeDshWireResult(parsed, { turnId: 1 });
+        legacyKernel.applyDecodeResult(res);
+        pipeline.applyDecodeResult(res);
+      }
+      expect(comparator.summary().mismatched, `scenario ${scenario}`).toBe(0);
+    }
   });
 });

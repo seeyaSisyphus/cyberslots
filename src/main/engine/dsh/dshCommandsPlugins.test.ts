@@ -30,7 +30,7 @@ function createHarness() {
     conn: () => ({ origin: 'http://127.0.0.1:9999', cookie: 'dsh-auth=test' }),
     isDisposed: () => disposed,
     getSessionId: () => sessionId,
-    ingest: (f) => kernel.ingest(f),
+    emitFrame: (f) => kernel.applyIntent(f),
     onCommandsChanged: (cb) => {
       cmdListeners.add(cb);
       return () => cmdListeners.delete(cb);
