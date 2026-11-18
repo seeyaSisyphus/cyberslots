@@ -682,6 +682,16 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/health-report.mjs', '--selftest'],
   },
+  'seam:validate': {
+    label: '接缝路径表物理存在性校验（seam-packs）',
+    cmd: process.execPath,
+    args: ['scripts/run-seam-tests.mjs', '--validate-only'],
+  },
+  'seam:selftest': {
+    label: '接缝感知门禁自检（run-seam-tests.mjs）',
+    cmd: process.execPath,
+    args: ['scripts/run-seam-tests.mjs', '--selftest'],
+  },
 };
 
 /** 命名聚合：本地与 CI 共用同一份声明。 */
@@ -753,6 +763,8 @@ const AGGREGATES = {
     'commit-msg:selftest',
     'install-hooks:selftest',
     'health-report:selftest',
+    'seam:validate',
+    'seam:selftest',
   ],
   'ci-behavior': ['test'],
   'ci-coverage': ['test:coverage', 'coverage:guard', 'coverage:selftest'],

@@ -13,8 +13,7 @@
     "src/main/engine/shadowGitLock.test.ts",
     "src/main/engine/shadowGitObserver.test.ts",
     "src/main/engine/session/shadowGitGuard.test.ts",
-    "src/main/browser/performanceTool.test.ts",
-    "test/scenario/race.journey.test.ts"
+    "src/main/browser/performanceTool.test.ts"
   ],
   "rules": [
     {
@@ -45,10 +44,6 @@
     {
       "patterns": ["src/main/browser/**"],
       "tests": ["src/main/browser/performanceTool.test.ts"]
-    },
-    {
-      "patterns": ["src/main/race/**", "test/scenario/race*"],
-      "tests": ["test/scenario/race.journey.test.ts"]
     }
   ]
 }

@@ -134,7 +134,7 @@ function siteLabel(sites) {
  * 双向 method 比较，跳过的文件数由 summaryLine 自陈，避免再次出现「静默丢文件」。
  */
 const PREFILTER_RE =
-  /\.\s*(?:call|pushAll|pushTo|push|handle)\b|\bcase\b|\bmethod\s*[!=]=|[!=]==?\s*method\b|TIMEOUT_OVERRIDES|export const/;
+  /\.\s*(?:call|pushAll|pushTo|push|handle)\b|\bcase\b|\bmethod\s*[!=]=|[!=]==?\s*method\b|TIMEOUT_OVERRIDES|defineRpcRoutes|export const/;
 
 function needsParse(text) {
   return PREFILTER_RE.test(text);
@@ -325,11 +325,10 @@ export function collectDesktopMethods(files) {
     if (!handle) {
       errors.push(`${rpcEntry.rel} 找不到 handle 方法（采集面 fail-closed）`);
     } else {
+      let collectedInHandler = 0;
       const body = handle.body;
       const sw = body && ts.isBlock(body) ? body.statements.find((s) => ts.isSwitchStatement(s)) : null;
-      if (!sw) {
-        errors.push(`${rpcEntry.rel} 的 handle 方法体内找不到 switch(method)（采集面 fail-closed）`);
-      } else {
+      if (sw) {
         for (const clause of sw.caseBlock.clauses) {
           if (!ts.isCaseClause(clause)) continue;
           const value = resolver.resolve(clause.expression);
@@ -338,7 +337,71 @@ export function collectDesktopMethods(files) {
             continue;
           }
           addSite(methods, value, siteOf(rpcEntry, sf, clause));
+          collectedInHandler += 1;
         }
+      }
+
+      // 路由字典模式采集（defineRpcRoutes({ 'method': handler })）：支持 rpcHandler.ts 本身及
+      // 其从 src/main/remote/** 相对导入的分域路由模块。
+      const filesByRel = new Map(files.map((f) => [f.rel, f]));
+      const visitedRouteFiles = new Set();
+      const collectFromRouteObject = (objLit, curEntry, curSf, curResolver) => {
+        for (const prop of objLit.properties) {
+          if (ts.isSpreadAssignment(prop)) continue;
+          if (!ts.isPropertyAssignment(prop) && !ts.isMethodDeclaration(prop)) continue;
+          let keyVal = null;
+          if (ts.isStringLiteral(prop.name) || ts.isNoSubstitutionTemplateLiteral(prop.name)) {
+            keyVal = prop.name.text;
+          } else if (ts.isComputedPropertyName(prop.name)) {
+            keyVal = curResolver.resolve(prop.name.expression);
+            if (keyVal == null) {
+              errors.push(`${siteLabel([siteOf(curEntry, curSf, prop.name)])} 的路由键表达式无法解析（fail-closed）`);
+              continue;
+            }
+          }
+          if (keyVal != null) {
+            addSite(methods, keyVal, siteOf(curEntry, curSf, prop));
+            collectedInHandler += 1;
+          }
+        }
+      };
+      const scanRouteModule = (curEntry) => {
+        if (!curEntry || visitedRouteFiles.has(curEntry.rel)) return;
+        visitedRouteFiles.add(curEntry.rel);
+        const curSf = ensureParsed(curEntry);
+        const curResolver = makeResolver(curEntry);
+        walk(curSf, (node) => {
+          if (
+            ts.isCallExpression(node) &&
+            ts.isIdentifier(node.expression) &&
+            node.expression.text === 'defineRpcRoutes'
+          ) {
+            for (const arg of node.arguments) {
+              const unwrapped = unwrapExpression(arg);
+              if (ts.isObjectLiteralExpression(unwrapped)) {
+                collectFromRouteObject(unwrapped, curEntry, curSf, curResolver);
+              }
+            }
+          }
+        });
+        for (const stmt of curSf.statements) {
+          if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+          const spec = stmt.moduleSpecifier.text;
+          if (!spec.startsWith('.')) continue;
+          const dir = path.posix.dirname(curEntry.rel);
+          const normBase = path.posix.normalize(path.posix.join(dir, spec));
+          for (const cand of [normBase, `${normBase}.ts`, `${normBase}/index.ts`]) {
+            if (cand.startsWith('src/main/remote/') && filesByRel.has(cand)) {
+              scanRouteModule(filesByRel.get(cand));
+              break;
+            }
+          }
+        }
+      };
+      scanRouteModule(rpcEntry);
+
+      if (!sw && collectedInHandler === 0) {
+        errors.push(`${rpcEntry.rel} 的 handle 方法体内找不到 switch(method) 或路由表注册（采集面 fail-closed）`);
       }
     }
   }
@@ -2325,6 +2388,33 @@ function makeUnsubscribe(): () => void {
     );
     expect(legacy.some((f) => f.details.some((d) => d.includes('缺少'))), '旧非零基线缺身份清单时必须 fail-closed');
   }),
+  fixture('30. 路由字典分域分发（defineRpcRoutes）可采集并保持 fail-closed', () =>
+    withUniverse(
+      baseFiles({
+        'src/main/remote/rpcHandler.ts': `import { sessionRoutes } from './rpcSessionRoutes';
+class Handler {
+  private readonly routes = { ...sessionRoutes };
+  async handle(method: string, params: unknown): Promise<unknown> {
+    const route = this.routes[method];
+    if (!route) throw new Error('unknown');
+    return route(params);
+  }
+}
+`,
+        'src/main/remote/rpcSessionRoutes.ts': `export function defineRpcRoutes<T extends Record<string, (p: unknown) => unknown>>(r: T): T { return r; }
+export const sessionRoutes = defineRpcRoutes({
+  'a.ok': () => ({ ok: true }),
+});
+`,
+      }),
+      (root) => {
+        const analysis = analyzeRpcWire(root, { floor: 0 });
+        expect(analysis.structuralErrors.length === 0, `路由字典正例不应报错：${analysis.structuralErrors.join('; ')}`);
+        expect(analysis.desktopMethods.has('a.ok'), '路由字典方法 a.ok 未被采集');
+        expect(failuresOf(analysis).length === 0, '路由字典正例不应有失败');
+      },
+    ),
+  ),
 ];
 
 function cmdSelftest(log = console.log, errorLog = console.error) {

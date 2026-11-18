@@ -185,12 +185,13 @@ const isClient = (p) => under(p, 'src/renderer') || under(p, 'mobile/src') || un
 const isBrowser = (p) => under(p, 'src/main/browser');
 const isWebBrowser = (p) => under(p, 'src/main/webbrowser');
 const FEATURES = ['src/main/race', 'src/main/cron'];
-const FEATURE_ALLOWED_IMPORTERS = ['src/main/index.ts', 'src/main/ipc.ts', 'src/main/remote'];
-const CORE_FORBIDDEN = ['src/main/race', 'src/main/cron', 'src/main/remote', 'src/main/ipc.ts', 'src/main/index.ts'];
+const FEATURE_ALLOWED_IMPORTERS = ['src/main/index.ts', 'src/main/ipc.ts', 'src/main/ipc', 'src/main/remote'];
+const CORE_FORBIDDEN = ['src/main/race', 'src/main/cron', 'src/main/remote', 'src/main/ipc.ts', 'src/main/ipc', 'src/main/index.ts'];
 /** D9：应用服务层的反向禁入面（传输层 + 客户端 + 宿主装配/进程入口）。 */
 const APP_FORBIDDEN = [
   'src/main/remote',
   'src/main/ipc.ts',
+  'src/main/ipc',
   'src/main/composition',
   'src/main/index.ts',
   'src/preload',

@@ -895,6 +895,90 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
   const allowed = (symbol, relPath) =>
     DIVERGENCE_ALLOWLIST.some((e) => e.symbol === symbol && e.file === relPath);
 
+  const sourcesByPath = new Map(sources.map((s) => [s.path, s.text]));
+  const parsedParityCache = new Map();
+  const resolveParityTarget = (fromPath, spec) => {
+    const base = resolveModuleTarget(fromPath, spec);
+    if (!base) return null;
+    for (const cand of [base, `${base}.ts`, `${base}.tsx`, `${base}/index.ts`]) {
+      if (sourcesByPath.has(cand)) return cand;
+    }
+    return null;
+  };
+  const extractFileParityInfo = (filePath, sfText, preParsedSf) => {
+    const cached = parsedParityCache.get(filePath);
+    if (cached) return cached;
+    const sf =
+      preParsedSf ??
+      ts.createSourceFile(filePath, sfText, ts.ScriptTarget.Latest, /* setParentNodes */ true, scriptKindOf(filePath));
+    const decls = new Map();
+    const local = new Set();
+    const imported = new Set();
+    const reexports = [];
+    for (const st of sf.statements) {
+      if (ts.isImportDeclaration(st)) {
+        const cl = st.importClause;
+        if (!cl) continue;
+        if (cl.name) imported.add(cl.name.text);
+        if (cl.namedBindings && ts.isNamedImports(cl.namedBindings)) {
+          for (const el of cl.namedBindings.elements) imported.add((el.name ?? el.propertyName).text);
+        }
+        continue;
+      }
+      if (ts.isExportDeclaration(st) && st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier)) {
+        reexports.push({
+          spec: st.moduleSpecifier.text,
+          names:
+            st.exportClause && ts.isNamedExports(st.exportClause)
+              ? st.exportClause.elements.map((el) => ({ orig: (el.propertyName ?? el.name).text, alias: el.name.text }))
+              : null,
+        });
+        continue;
+      }
+      const nm = st.name && st.name.text;
+      if (!nm) continue;
+      const mods = ts.canHaveModifiers(st) ? ts.getModifiers(st) : undefined;
+      if (!mods || !mods.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+        local.add(nm);
+        continue;
+      }
+      decls.set(nm, {
+        norm: st
+          .getText(sf)
+          .replace(/\/\*[\s\S]*?\*\//g, '')
+          .replace(/\/\/[^\n]*/g, '')
+          .replace(/\s+/g, ' ')
+          .trim(),
+        line: sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1,
+      });
+    }
+    const info = { decls, local, imported, reexports };
+    parsedParityCache.set(filePath, info);
+    return info;
+  };
+  const collectRecursiveParityInfo = (filePath, visited = new Set()) => {
+    if (visited.has(filePath)) return { decls: new Map(), local: new Set(), imported: new Set() };
+    visited.add(filePath);
+    const text = sourcesByPath.get(filePath);
+    if (text == null) return { decls: new Map(), local: new Set(), imported: new Set() };
+    const own = extractFileParityInfo(filePath, text);
+    const decls = new Map(own.decls);
+    const local = new Set(own.local);
+    const imported = new Set(own.imported);
+    for (const re of own.reexports) {
+      // Only traverse star barrel domain re-exports (`export * from './domain/...'`), so domain splits
+      // keep R3 parity intact without unexpectedly changing pre-existing cross-module `export *` in remote.ts.
+      if (re.names !== null || !re.spec.startsWith('./domain/')) continue;
+      const target = resolveParityTarget(filePath, re.spec);
+      if (!target) continue;
+      const child = collectRecursiveParityInfo(target, visited);
+      for (const [k, v] of child.decls) if (!decls.has(k)) decls.set(k, v);
+      for (const l of child.local) local.add(l);
+      for (const imp of child.imported) imported.add(imp);
+    }
+    return { decls, local, imported };
+  };
+
   /** R3 用：成对协议文件的导出声明（relPath → Map<name, { norm, line }>）。 */
   const parityDecls = new Map();
 
@@ -1047,40 +1131,9 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
       r6visit(sf);
     }
 
-    // 收集 R3 协议 parity 样本（仅成对文件）：导出声明 + 该文件的「已知名字」集合。
-    // 后两者用于前缀配对的安全判定（见 R3 段的 canonKnowsBare）。
+    // 收集 R3 协议 parity 样本（仅成对文件）：递归跟随相对 re-export 导出声明 + 「已知名字」集合。
     if (PARITY_PAIRS.some((p) => p.canonical === relPath || p.projection === relPath)) {
-      const decls = new Map();
-      const local = new Set(); // 本文件自己声明的**非导出**名
-      const imported = new Set(); // 本文件 import 进来的名字
-      for (const st of sf.statements) {
-        if (ts.isImportDeclaration(st)) {
-          const cl = st.importClause;
-          if (!cl) continue;
-          if (cl.name) imported.add(cl.name.text);
-          if (cl.namedBindings && ts.isNamedImports(cl.namedBindings)) {
-            for (const el of cl.namedBindings.elements) imported.add((el.name ?? el.propertyName).text);
-          }
-          continue;
-        }
-        const nm = st.name && st.name.text;
-        if (!nm) continue;
-        const mods = ts.canHaveModifiers(st) ? ts.getModifiers(st) : undefined;
-        if (!mods || !mods.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
-          local.add(nm);
-          continue;
-        }
-        decls.set(nm, {
-          norm: st
-            .getText(sf)
-            .replace(/\/\*[\s\S]*?\*\//g, '')
-            .replace(/\/\/[^\n]*/g, '')
-            .replace(/\s+/g, ' ')
-            .trim(),
-          line: sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1,
-        });
-      }
-      parityDecls.set(relPath, { decls, local, imported });
+      parityDecls.set(relPath, collectRecursiveParityInfo(relPath));
     }
 
     const visit = (node) => {
@@ -4885,6 +4938,33 @@ function selftest() {
   // 覆盖面对账必须把前缀配对的那条算进「已比对」，否则统计会谎报跳过数
   if (parityStats.compared !== 1) {
     failures.push(`R3 覆盖面对账：前缀配对正例应记「已比对 1 条」，实际 ${parityStats.compared} 条`);
+  }
+
+  // R3 barrel 重导出：canonical 拆成 export * from './domain/...' 时仍应捕捉分叉且正例通过
+  const REMOTE_STUB = { path: 'src/shared/remote.ts', text: 'export const ok = 1;\n' };
+  const parityBarrelBad = checkSources(
+    [
+      REMOTE_STUB,
+      { path: 'src/shared/types.ts', text: "export * from './domain/sample';\n" },
+      { path: 'src/shared/domain/sample.ts', text: 'export interface BarrelFoo { a: string; b: number }\n' },
+      { path: 'mobile/src/rpc/protocol.ts', text: 'export interface BarrelFoo { a: string }\n' },
+    ],
+    { requireParityPairs: true },
+  );
+  if (parityBarrelBad.length !== 1) {
+    failures.push(`R3 barrel 重导出分叉应命中 1 条，实际 ${parityBarrelBad.length} 条：\n${parityBarrelBad.join('\n')}`);
+  }
+  const parityBarrelGood = checkSources(
+    [
+      REMOTE_STUB,
+      { path: 'src/shared/types.ts', text: "export * from './domain/sample';\n" },
+      { path: 'src/shared/domain/sample.ts', text: 'export interface BarrelFoo { a: string }\n' },
+      { path: 'mobile/src/rpc/protocol.ts', text: 'export interface BarrelFoo { a: string }\n' },
+    ],
+    { requireParityPairs: true },
+  );
+  if (parityBarrelGood.length) {
+    failures.push(`R3 barrel 重导出正例不应报错：\n${parityBarrelGood.join('\n')}`);
   }
 
   // ---- R7-P shared-ui 纯净性（逐条反例单独断言；总数相等但漏项也算失败）

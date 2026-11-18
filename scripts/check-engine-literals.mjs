@@ -63,11 +63,13 @@ function walk(root, rel, out) {
 }
 
 export function parseEngineIds(root = ROOT) {
-  const f = path.join(root, 'src/shared/types.ts');
-  if (!existsSync(f)) return [];
-  const m = /export type EngineId\s*=\s*([^;]+);/.exec(readFileSync(f, 'utf8'));
-  if (!m) return [];
-  return [...m[1].matchAll(/'([a-z][\w-]*)'/g)].map((x) => x[1]);
+  for (const rel of ['src/shared/domain/engine.ts', 'src/shared/types.ts']) {
+    const f = path.join(root, rel);
+    if (!existsSync(f)) continue;
+    const m = /export type EngineId\s*=\s*([^;]+);/.exec(readFileSync(f, 'utf8'));
+    if (m) return [...m[1].matchAll(/'([a-z][\w-]*)'/g)].map((x) => x[1]);
+  }
+  return [];
 }
 
 /** 表达式的「末段名字」：a.b.engine → engine；foo → foo；其余 → ''。 */
