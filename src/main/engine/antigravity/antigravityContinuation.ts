@@ -1,8 +1,19 @@
 import type { PromptResponse } from '@agentclientprotocol/sdk';
 
 import { log } from '../../log/logger';
-import type { AntigravityFailureDetail } from './antigravityFailure';
+import type { AntigravityQuotaClassifier } from '../../providers/antigravity/ports';
+import { compatAudit } from '../compatAudit';
+import {
+  antigravityFailureError,
+  antigravityTerminalFailure,
+  parseAntigravityFailureLog,
+  readAntigravityFailureLog,
+  type AntigravityFailureDetail,
+  type AntigravityFailureLogMark,
+} from './antigravityFailure';
 import type { SelfResumedWaitOutcome } from './antigravitySelfResumedQuiet';
+import { decidePromptStop } from './antigravityStopPolicy';
+import type { AntigravityTurnError } from './antigravityTurnError';
 
 /** 后台任务/子代理全结清后，等待 agy 将接续 PLANNER_RESPONSE 写入转录的保鲜期限。
  *  不同于 claude/KAP 在唤醒瞬间即播 turn.started（30s 足够），agy 只在整步 DONE 后
@@ -11,6 +22,8 @@ import type { SelfResumedWaitOutcome } from './antigravitySelfResumedQuiet';
 export const ANTIGRAVITY_BG_PENDING_TIMEOUT_MS = 5 * 60_000;
 /** 自起回合 ACP 静默期若检测到转录仍在进行中，转入短周期复检间隔，避免干等整轮 30s。 */
 export const SELF_RESUMED_TRANSCRIPT_RECHECK_MS = 2_000;
+/** 自起回合已收到官方配额/终态通知文本时的短静默确认窗：既避免后续仍有正常帧时误截断，又不必干等整轮 30s~5min。 */
+export const SELF_RESUMED_STOP_NOTICE_CONFIRM_MS = 1_500;
 
 export type SelfResumedTranscriptPhase = 'no-transcript' | 'active' | 'completed';
 
@@ -174,6 +187,64 @@ export async function runAntigravityInteractionContinuation(host: AntigravityCon
   }
 }
 
+export function hasAntigravitySpontaneousStopNotice(tail: string, quota: AntigravityQuotaClassifier): boolean {
+  return Boolean(quota.quotaNotice(tail) || antigravityTerminalFailure(tail));
+}
+
+export function computeSelfResumedStopNoticeDelay(
+  selfResumed: boolean,
+  hasTurnResponse: boolean,
+  tail: string,
+  quota: AntigravityQuotaClassifier,
+  quietMs: number,
+): number | undefined {
+  if (!selfResumed || hasTurnResponse || !hasAntigravitySpontaneousStopNotice(tail, quota)) {
+    return undefined;
+  }
+  return Math.min(quietMs, SELF_RESUMED_STOP_NOTICE_CONFIRM_MS);
+}
+
+export interface SpontaneousTurnStopHost {
+  readonly tail: string;
+  readonly model: string;
+  readonly quota: AntigravityQuotaClassifier;
+  readonly failureLogMark?: AntigravityFailureLogMark;
+  readonly stderrTail?: readonly string[];
+  readonly classifyTurnError: (notice: string) => AntigravityTurnError;
+  readonly setTurnError: (error: AntigravityTurnError) => void;
+  readonly finishTurn: (stopReason: 'error' | 'background') => void;
+  readonly onNormalEnd?: () => void;
+}
+
+export function settleAntigravitySpontaneousTurnStop(host: SpontaneousTurnStopHost): void {
+  const decision = decidePromptStop({
+    stopReason: 'end_turn',
+    tail: host.tail,
+    quotaNotice: host.quota.quotaNotice(host.tail) ?? undefined,
+    terminalFailure: antigravityTerminalFailure(host.tail),
+  });
+  if (decision.kind === 'quota') {
+    compatAudit.record('antigravity', 'protocol-mismatch', 'quota notice returned as assistant text', host.model);
+    host.setTurnError(host.classifyTurnError(decision.notice));
+    host.finishTurn('error');
+    return;
+  }
+  if (decision.kind === 'terminal') {
+    const detail =
+      (host.failureLogMark ? readAntigravityFailureLog(host.failureLogMark) : undefined) ??
+      parseAntigravityFailureLog((host.stderrTail ?? []).slice(-12).join('\n'));
+    compatAudit.record('antigravity', 'protocol-mismatch', 'agent terminated notice', detail?.kind ?? 'unknown');
+    host.setTurnError(antigravityFailureError(detail));
+    host.finishTurn('error');
+    return;
+  }
+  if (decision.kind === 'end' && decision.unrecognizedQuota) {
+    compatAudit.record('antigravity', 'protocol-mismatch', 'unrecognized quota notice suffix', host.tail.length);
+  }
+  host.onNormalEnd?.();
+  host.finishTurn('background');
+}
+
 export interface SelfResumedQuietEvaluateContext {
   readonly processAlive: boolean;
   readonly acpBusy: boolean;
@@ -181,6 +252,7 @@ export interface SelfResumedQuietEvaluateContext {
   readonly peekTranscript: () => SelfResumedTranscriptPeek;
   readonly pollExecutorFailure: () => AntigravityFailureDetail | undefined;
   readonly onExecutorFailure: (detail: AntigravityFailureDetail) => void;
+  readonly hasStopNotice?: () => boolean;
   readonly onProgress?: () => void;
   readonly onMaxWaitExceeded?: (silentMs: number) => void;
 }
@@ -251,6 +323,7 @@ export class SelfResumedQuietMonitor {
       ctx.onExecutorFailure(failure);
       return 'abort';
     }
+    if (ctx.hasStopNotice?.()) return 'settle';
     const tx = ctx.peekTranscript();
     if (tx.phase === 'no-transcript') return 'settle';
     if (this.lastWatermark !== undefined && tx.watermark !== this.lastWatermark) {

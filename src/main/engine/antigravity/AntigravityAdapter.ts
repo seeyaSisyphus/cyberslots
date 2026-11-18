@@ -89,9 +89,12 @@ import {
   ANTIGRAVITY_BG_PENDING_TIMEOUT_MS,
   SelfResumedQuietMonitor,
   canResumeIdleTranscriptWatch,
+  computeSelfResumedStopNoticeDelay,
+  hasAntigravitySpontaneousStopNotice,
   isSelfResumedTurnBusy,
   parseAntigravitySubagentMessage,
   runAntigravityInteractionContinuation,
+  settleAntigravitySpontaneousTurnStop,
   type AntigravitySubagentMessage,
   type SelfResumedTranscriptPeek,
 } from './antigravityContinuation';
@@ -1405,6 +1408,8 @@ export class AntigravityAdapter
       return;
     }
     if (this.disposed || this.turnActive || !this.started) return;
+    this.backgroundFailureLatched = false;
+    this.preserveNextFailureLogMark = true;
     this.transcriptWatcher.markSpontaneousTurnStart();
     this.turnDriver.startTurn({ selfResumed: true, adoptReason: reason });
     this.selfResumedMonitor.start(this.peekSelfResumedTranscript().watermark);
@@ -1420,7 +1425,26 @@ export class AntigravityAdapter
     }
   }
 
-  private armSelfResumedQuiet(): void {
+  private settleSpontaneousTurnStop(
+    tail: string,
+    opts?: { skipTranscriptSync?: boolean; onNormalEnd?: () => void },
+  ): void {
+    settleAntigravitySpontaneousTurnStop({
+      tail,
+      model: this.model,
+      quota: this.quota,
+      failureLogMark: this.turnFailureLogMark,
+      stderrTail: this.process?.stderrTail,
+      classifyTurnError: (notice) => this.classifyTurnError(notice),
+      setTurnError: (error) => {
+        this.turnError = error;
+      },
+      finishTurn: (stopReason) => this.finishTurn(stopReason, opts),
+      onNormalEnd: opts?.onNormalEnd,
+    });
+  }
+
+  private armSelfResumedQuiet(initialDelayMs?: number): void {
     // 静默窗口与转录复核协同：ACP 无帧期间核验本地转录是否仍在执行工具/思考，避免长耗时工具被误切收尾。
     const quietMs = this.opts.selfResumedQuietMs ?? SELF_RESUMED_QUIET_MS;
     this.selfResumedQuiet.arm(
@@ -1438,6 +1462,7 @@ export class AntigravityAdapter
           peekTranscript: () => this.peekSelfResumedTranscript(),
           pollExecutorFailure: () => this.pollExecutorFailure(),
           onExecutorFailure: (detail) => this.finishTranscriptFailure(detail),
+          hasStopNotice: () => hasAntigravitySpontaneousStopNotice(this.turnTextTail, this.quota),
           onProgress: () => this.turnWatchdog.feed(),
           onMaxWaitExceeded: (silentMs) =>
             log.warn('engine.antigravity', 'self-resumed turn settled at quiet ceiling without transcript completion', {
@@ -1447,8 +1472,9 @@ export class AntigravityAdapter
         }),
       () => {
         log.info('engine.antigravity', 'self-resumed turn settled after quiet window', { turnId: this.turnId });
-        this.finishTurn('background');
+        this.settleSpontaneousTurnStop(this.turnTextTail);
       },
+      initialDelayMs,
     );
   }
 
@@ -1539,6 +1565,14 @@ export class AntigravityAdapter
         this.turnHasVisibleOutput = true;
         this.turnTextTail = (this.turnTextTail + text).slice(-2048);
         this.kernel.ingest({ kind: 'text.delta', turnId: this.turnId, text });
+        const noticeDelay = computeSelfResumedStopNoticeDelay(
+          this.selfResumed,
+          Boolean(this.turnResponse),
+          this.turnTextTail,
+          this.quota,
+          this.opts.selfResumedQuietMs ?? SELF_RESUMED_QUIET_MS,
+        );
+        if (noticeDelay !== undefined) this.armSelfResumedQuiet(noticeDelay);
       },
       onAgentThought: (text) => {
         this.turnHasVisibleOutput = true;
@@ -1730,28 +1764,13 @@ export class AntigravityAdapter
   }): void {
     this.needsTranscriptCursorSync = true;
     this.applyTurnSummaryUsage(summary);
-    const decision = decidePromptStop({
-      stopReason: 'end_turn',
-      tail: summary.tailText,
-      quotaNotice: this.quota.quotaNotice(summary.tailText) ?? undefined,
-      terminalFailure: antigravityTerminalFailure(summary.tailText),
+    this.settleSpontaneousTurnStop(summary.tailText, {
+      skipTranscriptSync: true,
+      onNormalEnd: () => {
+        this.bgCommands.promoteAtTurnEnd([]);
+        this.subagents.onTurnFinished(true);
+      },
     });
-    if (decision.kind === 'quota') {
-      compatAudit.record('antigravity', 'protocol-mismatch', 'quota notice returned as assistant text', this.model);
-      this.turnError = this.classifyTurnError(decision.notice);
-      this.finishTurn('error', { skipTranscriptSync: true });
-      return;
-    }
-    if (decision.kind === 'terminal') {
-      const detail = this.turnFailureLogMark ? readAntigravityFailureLog(this.turnFailureLogMark) : undefined;
-      compatAudit.record('antigravity', 'protocol-mismatch', 'agent terminated notice', detail?.kind ?? 'unknown');
-      this.turnError = antigravityFailureError(detail);
-      this.finishTurn('error', { skipTranscriptSync: true });
-      return;
-    }
-    this.bgCommands.promoteAtTurnEnd([]);
-    this.subagents.onTurnFinished(true);
-    this.finishTurn('background', { skipTranscriptSync: true });
   }
 
   private resetFailureLogMark(): void {

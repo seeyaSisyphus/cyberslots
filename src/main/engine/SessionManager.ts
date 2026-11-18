@@ -137,7 +137,7 @@ import type { DshCatalogService } from './dsh/DshCatalog';
 import { kimiHomeDir } from '../config/engineConfigs';
 import type { SettingsStore } from '../config/settings';
 import { dirKey, trustService, UntrustedWorkspaceError } from '../trust/trustService';
-import { resolveModelContextWindow } from './modelContextWindow';
+import { resolveMaxEngineContextWindow, resolveModelContextWindow } from './modelContextWindow';
 import { notifyWithSession } from '../notify';
 import {
   mapRootToWorktree,
@@ -976,6 +976,15 @@ export class SessionManager {
           opencodeHost: this.opencodeHost,
           dshCatalog: this.dshCatalog,
         }),
+      resolveMaxEngineContextWindow: (engine, hiddenSlugs) =>
+        resolveMaxEngineContextWindow(
+          engine,
+          {
+            opencodeHost: this.opencodeHost,
+            dshCatalog: this.dshCatalog,
+          },
+          hiddenSlugs,
+        ),
       handoverReceipts: this.handoverReceipts,
       forkEngineInflight: this.forkEngineInflight,
       compactingSessions: this.compactingSessions,
@@ -1002,7 +1011,7 @@ export class SessionManager {
       getMessages: (sessionId) => this.getMessages(sessionId),
       saveMessages: (sessionId, messages) => this.saveMessages(sessionId, messages),
       deliverSessionSystemNote: (sessionId, note) => this.deliverSessionSystemNote(sessionId, note),
-      appendSystemNote: (sessionId, note) => this.appendSystemNote(sessionId, note),
+      appendSystemNote: (id, n) => this.appendSystemNote(id, n),
       applySidechatDefaults: (meta) => this.applySidechatDefaults(meta),
       close: (sessionId) => this.close(sessionId),
       forward: (sessionId, event) => this.forward(sessionId, event),
@@ -1256,7 +1265,7 @@ export class SessionManager {
       replaySeedBudgetFor: (sessionId) => this.replaySeedBudgetFor(sessionId),
       forward: (sessionId, event) => this.forward(sessionId, event),
       persistMetas: () => this.persistMetas(),
-      appendSystemNote: (sessionId, note) => this.appendSystemNote(sessionId, note),
+      appendSystemNote: (id, n) => this.appendSystemNote(id, n),
     });
     this.lifecycleOpsCoordinator = new SessionLifecycleOpsCoordinator({
       sessions: this.sessions,
@@ -1296,7 +1305,7 @@ export class SessionManager {
       ensureRuntime: (s) => this.ensureRuntime(s),
       trackStarting: (s, p) => this.trackStarting(s, p),
       saveMessages: (sessionId, messages) => this.saveMessages(sessionId, messages),
-      appendSystemNote: (sessionId, note) => this.appendSystemNote(sessionId, note),
+      appendSystemNote: (id, n) => this.appendSystemNote(id, n),
       getMessages: (sessionId) => this.getMessages(sessionId),
       messagesFile: (sessionId) => this.messagesFile(sessionId),
       isDispatching: (sessionId) => this.isDispatching(sessionId),
@@ -2301,9 +2310,9 @@ export class SessionManager {
     this.lifecycleOpsCoordinator.linkChanges(hostSessionId, builderSessionId);
   }
 
-  /** 把同工作区派生子会话（XAgent `'shared'`）的变更台账吸纳进宿主台账（子会话即将删除时保账用）。 */
-  absorbChanges(hostSessionId: string, sourceSessionId: string): Promise<void> | void {
-    return this.lifecycleOpsCoordinator.absorbChanges(hostSessionId, sourceSessionId);
+  /** XAgent shared 子会话删除前吸纳台账。 */
+  absorbChanges(host: string, source: string) {
+    return this.lifecycleOpsCoordinator.absorbChanges(host, source);
   }
 
   /** 补齐历史赛马角色会话的宿主家族挂接（幂等；旧数据迁移用）。

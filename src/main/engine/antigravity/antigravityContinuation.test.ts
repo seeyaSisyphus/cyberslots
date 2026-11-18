@@ -178,4 +178,23 @@ describe('SelfResumedQuietMonitor', () => {
     monitor.onAcpFrame(readWatermark);
     expect(readWatermark).toHaveBeenCalledTimes(1);
   });
+
+  it('hasStopNotice 为真时，即使转录仍处 active 中间态也立即 settle 而不干等 maxWaitMs', () => {
+    const monitor = new SelfResumedQuietMonitor(300_000, 2_000, 2_000, () => 1_000);
+    monitor.start('100:2:0:1');
+    const peekTranscript = vi.fn(() => ({ phase: 'active' as const, watermark: '150:3:0:1' }));
+
+    expect(
+      monitor.evaluate({
+        processAlive: true,
+        acpBusy: false,
+        quietMs: 30_000,
+        peekTranscript,
+        pollExecutorFailure: () => undefined,
+        onExecutorFailure: () => undefined,
+        hasStopNotice: () => true,
+      }),
+    ).toBe('settle');
+    expect(peekTranscript).not.toHaveBeenCalled();
+  });
 });

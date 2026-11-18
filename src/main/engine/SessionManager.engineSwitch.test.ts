@@ -18,21 +18,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ dir: '', window: 0 }));
+const state = vi.hoisted(() => ({ dir: '', window: 0, maxWindow: undefined as number | undefined }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 // 窗口真源整模块替换：tier 的 four-way 判定全由 state.window 驱动。
 // 其余导出（catalogEntryBySlug 等）保留真实实现 —— targetModelIssue 的目录匹配
 // 与窗口解析共用同一口径，mock 掉会让「模型是否存在」的判定失真。
 vi.mock('./modelContextWindow', async (importOriginal) => {
   const actual = await importOriginal<typeof ModelContextWindowModule>();
-  return { ...actual, resolveModelContextWindow: async () => state.window };
+  return {
+    ...actual,
+    resolveModelContextWindow: async () => state.window,
+    resolveMaxEngineContextWindow: async () => state.maxWindow,
+  };
 });
 
 import type * as ModelContextWindowModule from './modelContextWindow';
 import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import { fullHandoverBlocked } from '@shared/engineSwitch';
 import { handoverSeedBudget } from './historySeed';
 import { isContextOverflow } from '@shared/contextWindowNotice';
 import { claudeProjectSlug } from './codec/claudeCodec';
+import { dshNativeCodec } from './codec/dshCodec';
 import { ompSessionFileName, ompSessionSlug, uuidv7At } from './codec/ompCodec';
 import { worktreeService } from '../worktree/WorktreeService';
 import { SessionManager } from './SessionManager';
@@ -83,6 +89,7 @@ beforeEach(() => {
   state.dir = mkdtempSync(join(tmpdir(), 'sm-engswitch-'));
   dirs.push(state.dir);
   state.window = 0;
+  state.maxWindow = undefined;
   forkSpy = vi.spyOn(worktreeService, 'forkFrom').mockImplementation(async () => {
     throw new Error('worktreeService.forkFrom 不该被调用（拒绝必须发生在副作用之前）');
   });
@@ -1374,11 +1381,7 @@ describe('多轮已压缩会话 1M→1M 切引擎 / fork 与原生交接超窗�
     expect(rescued.branchSeedTokens!).toBeLessThanOrEqual(rescued.contextWindow!);
   });
 
-  it('★ 原生转录估算超过模型窗口本身：交互 full 放行，新会话 branchSeedTokens/contextWindow 让行条按 used>size 兜底', async () => {
-    // 2026-10-23 用户口径：先切过去，rail 提示「超出上下文、换更大模型」。
-    // 与上一条的区别：上一条是 (0.75W, W] 预留带（行条不会出现 → 仍拒）；
-    // 本条是估算 > W（行条必现 → 放行）。删掉 fullHandoverBlocked 的 >W 豁免，
-    // 此用例即红（fork 抛「正文全留」）。
+  it('★ 原生转录估算超过模型窗口本身：须目标引擎存在更大模型（或支持超窗压缩）才放行并由行条兜底，否则拦截进「正文全留」', async () => {
     const cwd = join(fakeHome, 'proj-over-model');
     mkdirSync(cwd, { recursive: true });
     const sm = makeSM({ claude: { modelId: 'sonnet' } });
@@ -1404,10 +1407,26 @@ describe('多轮已压缩会话 1M→1M 切引擎 / fork 与原生交接超窗�
     // 目标窗口 200k：原生估算 ≈937k > 200k（真超窗，不是预留带）
     state.window = 200_000;
 
+    // 1) 目标引擎无更大可用模型（maxWindow = 200k < 937k）且 claude 不支持超窗压缩 → 拦截
+    // 即使历史旧会话中残留 1M contextWindow，只要权威目录已声明最大仅 200k，也不被旧会话虚抬。
+    injectSession(sm, metaOf('s-stale-claude-1m', 'claude', { cwd, modelId: 'opus', contextWindow: 1_000_000 }));
+    state.maxWindow = 200_000;
+    const planBlocked = await sm.planEngineSwitch('s-over-w', 'claude');
+    expect(planBlocked.nativeCapable).toBe(true);
+    expect(planBlocked.tier).toBe('over');
+    expect(planBlocked.estTokens).toBeGreaterThan(planBlocked.window!);
+    expect(planBlocked.maxModelWindow).toBe(200_000);
+    expect(fullHandoverBlocked(planBlocked)).toBe(true);
+    await expect(sm.forkToEngine('s-over-w', 'claude')).rejects.toThrow(/正文全留|keep all prose/);
+
+    // 2) 目标引擎存在 1M 模型（> ≈937k）：放行原生交接，新会话行条按 used>size 兜底提示换模型
+    state.maxWindow = 1_000_000;
     const plan = await sm.planEngineSwitch('s-over-w', 'claude');
     expect(plan.nativeCapable).toBe(true);
     expect(plan.tier).toBe('over');
     expect(plan.estTokens).toBeGreaterThan(plan.window!);
+    expect(plan.maxModelWindow).toBe(1_000_000);
+    expect(fullHandoverBlocked(plan)).toBe(false);
 
     const created = await sm.forkToEngine('s-over-w', 'claude');
     expect(created.id).not.toBe('s-over-w');
@@ -1419,6 +1438,74 @@ describe('多轮已压缩会话 1M→1M 切引擎 / fork 与原生交接超窗�
     expect(isContextOverflow(usage.used, usage.size)).toBe(true);
     // 原生档不写文本种子（否则历史进两遍）
     expect(created.contextSeed).toBeUndefined();
+  });
+
+  it('★ DSH 实测事故回归：1.8M 原生历史切 dsh（最大 1M 且不支持超窗压缩）→ 拦截进「正文全留」；选 omp（支持超窗分片压缩）→ 放行原生交接', async () => {
+    const cwd = join(fakeHome, 'proj-dsh-1m8');
+    mkdirSync(cwd, { recursive: true });
+    const sm = makeSM({
+      dsh: { modelId: 'wb/deepseek-flash' },
+      omp: { modelId: 'wb/g:deepseek-flash' },
+    });
+    injectSession(sm, metaOf('s-src-1m8', 'antigravity', { cwd, modelId: 'gemini-pro', contextWindow: 1_000_000 }));
+    // 先前 dsh 会话已习得 1M 窗口（目录本身无 contextWindow 声明）
+    injectSession(sm, metaOf('s-dsh-1m', 'dsh', { cwd, modelId: 'wb/deepseek-flash', contextWindow: 1_000_000 }));
+    seedMessages(sm, 's-src-1m8', [
+      userMsg(1),
+      textMsg(1, '开始深度排查'),
+      ...Array.from({ length: 12 }, (_, i) => ({
+        kind: 'tool_call' as const,
+        id: `huge-dsh-${i}`,
+        turnId: 1,
+        toolCallId: `call_dsh_${i}`,
+        title: `src/part-${i}.ts`,
+        toolKind: 'read',
+        status: 'completed' as const,
+        content: { text: `PART_${i}_` + 'x'.repeat(500_000) },
+        createdAt: i + 2,
+      })),
+      userMsg(2),
+      textMsg(2, '总结保留'),
+    ]);
+    state.window = 1_000_000;
+
+    // 1) 切 dsh：> 1M 且 maxModelWindow === 1M、overflowCompactable 假 → 必拦并给出 keep-prose 预算
+    const dshAvailSpy = vi.spyOn(dshNativeCodec, 'available').mockReturnValue(true);
+    try {
+      const dshPlan = await sm.planEngineSwitch('s-src-1m8', 'dsh');
+      expect(dshPlan.nativeCapable).toBe(true);
+      expect(dshPlan.tier).toBe('over');
+      expect(dshPlan.estTokens).toBeGreaterThan(1_000_000);
+      expect(dshPlan.overflowCompactable).toBeUndefined();
+      expect(dshPlan.maxModelWindow).toBe(1_000_000);
+      expect(dshPlan.keepProseFit).toBeDefined();
+      expect(dshPlan.keepProseFit!.budgetChars).toBeLessThanOrEqual(750_000);
+      expect(fullHandoverBlocked(dshPlan)).toBe(true);
+
+      const beforeDsh = liveSessions(sm).size;
+      await expect(sm.forkToEngine('s-src-1m8', 'dsh')).rejects.toThrow(/正文全留|keep all prose/);
+      expect(liveSessions(sm).size).toBe(beforeDsh);
+
+      // 用户在弹窗改选「正文全留」→ 成功按 1M 可用预算裁早期工具输出后交接
+      const keepProseDsh = await sm.forkToEngine('s-src-1m8', 'dsh', { handover: { mode: 'keep-prose' } });
+      expect(keepProseDsh.engine).toBe('dsh');
+      expect(keepProseDsh.contextSeed).toBeDefined();
+      expect(keepProseDsh.contextSeed!.length).toBeLessThanOrEqual(750_000);
+    } finally {
+      dshAvailSpy.mockRestore();
+    }
+
+    // 2) 同等历史切 omp：manifest 声明支持超窗分片压缩 → 允许原生交接，切过去点压缩不 400
+    const ompPlan = await sm.planEngineSwitch('s-src-1m8', 'omp');
+    expect(ompPlan.nativeCapable).toBe(true);
+    expect(ompPlan.tier).toBe('over');
+    expect(ompPlan.overflowCompactable).toBe(true);
+    expect(fullHandoverBlocked(ompPlan)).toBe(false);
+
+    const createdOmp = await sm.forkToEngine('s-src-1m8', 'omp');
+    expect(createdOmp.engine).toBe('omp');
+    expect(createdOmp.contextSeed).toBeUndefined();
+    expect(createdOmp.branchSeedTokens).toBe(ompPlan.estTokens);
   });
 
   it('★ 同引擎 fork：OMP 正常会话走文件级复制保留压缩条目；父会话已超窗时自动降级 fitted 种子自愈', async () => {

@@ -2144,4 +2144,79 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     }
     expect(messages.filter((m) => m.kind === 'turn_end').map((m) => m.turnId)).toEqual([1, 2]);
   });
+
+  it('ACP self-resumed 回合在工具执行后吐出配额通知且转录未写终态 PLANNER_RESPONSE 时，按 error(antigravity-quota-exhausted) 收口而非 background', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-self-resumed-quota-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        selfResumedQuietMs: 40,
+        transcriptPollMs: 20,
+      },
+      promptHandler: `
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'edit-sr-1', kind: 'edit', title: 'dshNormalize.ts', status: 'in_progress' });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'edit-sr-1', status: 'completed' });
+          update({
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: '\\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h45m7s.\\n',
+            },
+          });
+        }, 15);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('start');
+    // 模拟真实事故（会话 6da478d6）：self-resumed 回合里工具已写 PLANNER_RESPONSE(tool_calls) + GENERIC(DONE)，
+    // 随后下一步请求模型命中额度限制，agy 直接通过 ACP 吐出 ⚠ Individual quota reached... 且不落盘终态 PLANNER_RESPONSE。
+    appendFileSync(
+      transcriptFile,
+      [
+        {
+          step_index: 161,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ id: 'edit-sr-1', name: 'edit_file' }],
+        },
+        {
+          step_index: 162,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Made 1 replacement',
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    await waitFor(() => of(h.events, 'turn.ended').length === 2, 2_000);
+    expect(of(h.events, 'error')).toHaveLength(1);
+    expect(of(h.events, 'error')[0]).toMatchObject({
+      turnId: 2,
+      code: 'antigravity-quota-exhausted',
+      quotaExhausted: true,
+    });
+    expect(of(h.events, 'turn.ended')[1]).toMatchObject({
+      turnId: 2,
+      stopReason: 'error',
+      quotaExhausted: true,
+    });
+  });
 });

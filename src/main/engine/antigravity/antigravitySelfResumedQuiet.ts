@@ -36,8 +36,8 @@ export class SelfResumedQuiet {
   ) {}
 
   /** 重新起表：每次有帧/进入挂账都调用（旧的计时器被撤销，保证只有一个在飞）。 */
-  arm(stillWaiting: () => SelfResumedWaitOutcome, onQuiet: () => void): void {
-    this.schedule(this.quietMs, stillWaiting, onQuiet);
+  arm(stillWaiting: () => SelfResumedWaitOutcome, onQuiet: () => void, initialDelayMs?: number): void {
+    this.schedule(initialDelayMs ?? this.quietMs, stillWaiting, onQuiet);
   }
 
   private schedule(delayMs: number, stillWaiting: () => SelfResumedWaitOutcome, onQuiet: () => void): void {

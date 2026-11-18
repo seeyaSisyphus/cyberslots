@@ -816,4 +816,18 @@
 
 **行为口诀**：**「谁在飞认 `roleAt`，回合清表不丢表；接续子回合只累加，双端只认毫秒键」**。
 
+## 赛马恢复/重跑清错双端同源 · 未交付收官叫停解耦在飞角色 · drain 超时遇活跃后台收敛（2026-11-18 追加，契约 612）
+
+**诉求与判据**：用户两次报障同一直观矛盾 ——「赛马提示需要处理，执行者其实还在跑」「赛马已经终结 · 未交付，执行者还在继续改」。逐条落主进程日志对账后确认是**三处功能设计遗漏**（恢复入口只规划了「进入阶段」，没规划「进入前把上一轮失败态收干净」；终局只规划了「盖章结局」，没规划「把解耦的在飞回合收掉」；后台排空只规划了「超时就交卷」，没规划「后台仍活跃时不能交卷」）：
+
+- **① 恢复/重跑入口只清打断不清错误，双端结论分裂** —— `RaceOrchestrator.resume()` 只清 `interrupted`，`g.error` 靠后续 `setStage()` 顺带清；而 `repairing` / `judging` 的不经 `setStage()` 的恢复路径（`runRepairTurn`、`runFuse`、`runRevise`、`adoptStrategy`、`rerunJudge`、`reviseJudge`、`revokeAdopt`、`updateJudge` 的重跑分支）都漏清，于是重启或点「继续/重试当前阶段」后：桌面读内存 `errors[raceId]` 看起来正常，手机端横幅由投影 `g.error` 驱动 → 红框与「赛马需要处理」常驻。**修法**：`clearInterrupted(g, emitStage, persist)` 扩为同时清 `g.error`；`resume()` 过 `busyStageSession` 守卫后统一清错，并在 `planning` / `judging` / `repairing` 复播 `race.stage`（同阶段复播不改变阶段语义，只让消费端清本地横幅并触发远端同步）；上述重跑入口同口径清错。注意**不得**在 `refreshRace` 里按「快照没有 `error`」抹除本地 `errors[raceId]` —— 快照可能早于瞬态 `race.error` 事件，那样会误杀正在提示的错误。
+- **② 未交付收官留下解耦在跑的执行者/审计员** —— `finish(g, 'undelivered')` 只 `setStage('done')` 并盖章 `outcome`，已与 `pendingTurns` 解耦（回合仍在引擎侧真实运行）的 `builder` / `auditor` 无人收束：界面「已终结 · 未交付 + 已冲线 🏁」，执行者却继续改工作区、烧额度，且这些改动永远不会再进审计（现场实测该场收官后执行者仍自起跑了 5 个回合，直到用户人工放行才被 `cancelTurn` 打停）。**修法**：抽出 `RaceOrchestrator.cancelRoleSessions(g, roles)` 供 `overrideAudit` 与 `finish` 共用 —— 先唤醒并解绑 `pendingTurns`（防同步 `cancelled` 回调被 `safe()` 落成 user-abort 把 `interrupted` 写回），再 `cancelTurn` + 唤醒 `retryWaits`；`finish` 在 `setStage('done')` 之后、`emit('race.done')` 清 `bgDrain` **之前**调用（清 `bgDrain` 后再查 `isRoleSessionBusy` 会漏判「仅等 drain」的会话）。会话本身保留，事后仍可人工放行。
+- **③ 后台排空超时把半成品当正常交卷** —— `settleEngineTurn` 的 `bgDrain` 15 分钟超时只看前台阻塞态（`automatedPromptBlockingStatus` 只认 `running` / `awaiting`）；前台已回 `idle`、引擎后台子代理仍活着时它会直接 `finish('end_turn')`，把没跑完的改动送去审计。**修法**：`TurnSettleOptions` 新增可选 `isBackgroundActive(sessionId)`，`bgDrain` 超时（及 `settleAfter` 前台忙等结束后仍 `bgDrainTimedOut`）时若后台仍活跃改判 `interrupted`；`RaceManager` 以 `@shared/backgroundTask` 的 `projectBackgroundActivity(...).blocksTurnCompletion` 注入，`owner:'host'` 与 `monitor` 类长驻观察任务豁免（它们本不该阻塞交卷）。
+
+**验证**：改动 9 文件（4 实现 + 5 测试）。定向 `npx vitest run src/main/infra/turnSettle.test.ts src/main/race/ src/renderer/src/store/raceStore.errorSync.test.ts src/shared/race.test.ts src/shared/raceMemberStatus.test.ts src/main/remote/raceProjection.test.ts mobile/src/pages/RacePage.test.tsx src/renderer/src/components/race/RaceView.auditCard.test.tsx src/renderer/src/components/race/RaceStatusPill.render.test.tsx` → **34 文件 / 428 例全绿**，其中新增 `RaceOrchestrator.roleTune.test.ts T14`（预算耗尽收官自动 `cancelTurn` 解耦在跑的 builder/auditor，且事后 `overrideAudit` 仍可放行）、`RaceOrchestrator.resumePrompt.test.ts` T9–T11（`repairing` / `planning` 带旧错 `resume`、换执行者模型重跑均清 `g.error`）、`RaceOrchestrator.rerunJudge.test.ts` R4（`judging` 各重跑入口清错边界）、`turnSettle.test.ts`（`bgDrain` 超时遇活跃后台收束 `interrupted`、无活跃后台仍 `end_turn`）、`RaceManager.bgDrain.test.ts`（非 monitor 引擎后台活跃 → `interrupted`；仅 host/monitor → `end_turn`）、`raceStore.errorSync.test.ts`（同阶段 `race.stage` 复播与 `adopt` / `revise` / `acceptPreJudge` 清本地 `errors[raceId]`）。`npm run typecheck` 四段 + 全链静态门禁通过、`oxlint --type-aware` 0 error、`arch-budget-guard` 新增越界 0。按契约 417 **未跑全量**。
+
+**待用户实测**：① 找一场处于 `repairing` / `judging` 且带错误横幅（含重启后的旧拦截报错）的赛马，点「继续 / 重试当前阶段」或改角色模型保存 → 双端横幅与「赛马需要处理」应即刻消失并回到正常进行中。② 人为压出「修复预算耗尽」终局 → 若后台执行者仍在跑应立即停转，且「人工放行」入口仍在。③ 执行者触发后台子代理等待超过 15 分钟仍未归零 → 应收束为打断待重试，而不是把半成品送审。
+
+**行为口诀**：**「恢复先清旧横幅；收官先收在飞人；drain 超时看后台，活着就打断不交卷」**。
+
 > [← 返回总览](../index.md)

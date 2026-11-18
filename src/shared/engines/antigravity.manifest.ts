@@ -42,6 +42,7 @@ export const ANTIGRAVITY_MANIFEST = {
   glyphScale: 0.935,
   defaultCliChannel: 'native',
   handoverSinglePromptLimit: 57_600,
+  overflowCompactSupported: false,
   cwdBoundResume: true,
   hydratesRemoteCatalog: true,
   hydratesThinkingFallback: true,

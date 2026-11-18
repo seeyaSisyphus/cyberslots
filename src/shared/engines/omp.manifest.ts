@@ -52,6 +52,7 @@ export const OMP_MANIFEST = {
   hidesApproxTokens: false,
   glyphScale: 1.303,
   defaultCliChannel: 'npm',
+  overflowCompactSupported: true,
   cwdBoundResume: true,
   hydratesRemoteCatalog: true,
   hydratesThinkingFallback: true,

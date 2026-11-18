@@ -8,6 +8,29 @@
 > - **行为口诀**：**「工具清单先算注入预算，Schema 只用宿主认的形；派生会话跟父走，隔离分支从父叉；reset 要清就清到底，pin 过必须能解」**。
 >
 > 最后更新：2026-11-18（**内置 MCP 清单预算与 XAgent 派生会话继承收口** —— 20k token 预算与 Gemini Schema 门禁 · `emulate({ reset })` 与 builtin 视口清除 · 派生会话继承父 worktree/多根/跨引擎信任 · 降级告警回传父会话 · 定向 597 + 152 + 65 例全绿，待用户实测）
+> 🆕 **2026-11-18 追加（Antigravity 自起续跑的配额/终态通知收尾与后台恢复承接 —— 配额伪装文本不再冒充正常完成 · 通知到达 1.5s 短确认窗 · 终态细节回落 stderr · 自起回合失败可自动切号并按原思考档「继续」，详见 [index.md](index.md) 同日条目与 [04-342](04-features/04-342-antigravity-acp-boundary.md) §21）**：实测事故（会话 `6da478d6`）—— 自起接续回合里工具已走完一步，下一步请求命中额度限制，agy 直接把 `⚠ Individual quota reached…` 当 assistant 文本经 ACP 吐出且不落盘终态 `PLANNER_RESPONSE`；静默窗到期按 `background` 收尾，界面显示完成、无 quota 错误也不自动切号。判据：**功能设计遗漏** —— 终态判据只覆盖用户 prompt 收尾，漏了自起/转录静默窗出口；恢复器也只在显式 prompt 时持有 attempt。落地：
+> - **① 收尾同源**：`antigravityContinuation.ts` 新增 `settleAntigravitySpontaneousTurnStop` / `hasAntigravitySpontaneousStopNotice` / `computeSelfResumedStopNoticeDelay`，quota → `antigravity-quota-exhausted` 错误、终态 → failure log 或 stderr 尾行解析、正常 → `background`；`finishTranscriptTurn` 与静默窗统一走该 helper。
+> - **② 短确认窗**：自起回合尾部已见配额/终态通知时静默窗压到 `min(quietMs, 1500ms)`，`SelfResumedQuietMonitor` 见 `hasStopNotice` 直接 settle，不再干等转录终态行。
+> - **③ 恢复承接**：`AntigravityRecovery` 以 `lastContext` 保留 `effort` / `unattendedAuto`，`turn.started` 无 attempt 时合成 `TURN_RETRY_TEXT` 重试；`antigravitySessionRecovery` 透出 `meta.effort` 且只对账号池引擎生效。
+> - **④ 失败锁存**：自起/转录回合起手清 `backgroundFailureLatched` 并保留 failure log mark，避免幽灵失败锁存与同帧日志漏读。
+> - **⑤ 验证**：定向 `npx vitest run` **3 文件 / 67 例全绿**；`npm run typecheck` 四段 + 全链静态门禁 exit 0；按契约 417 **未跑全量**。**待用户实测**。
+>
+> 最后更新：2026-11-18（**Antigravity 自起续跑配额/终态收尾与后台恢复承接**
+
+> 🆕 **2026-11-18 追加（切引擎原生超窗放行必须存在自救出路 —— 「超窗行条兜底」升级为「先查活路：能超窗分片压缩，或有更大窗口模型」，引擎能力位 `overflowCompactSupported` + 目录最大可用窗口 `maxModelWindow` 进预检，契约 469 修订，详见 [index.md](index.md) 同日条目与 [04-12](04-features/04-12-engine-layer.md)）**：用户贴会话日志报「从 agy 切到 dsh，超出上下文但没法压缩」。核对主进程日志与 dsh 会话日志坐实死锁：1.8M 原生历史（`branchSeedTokens` 1,795,138 / 目标窗口 1,000,000）切入后，`/compact` 把整段超窗历史一次性塞进单个 `messages` 请求被上游 400 拒回（被包装成「Compaction could not produce a useful summary」），随后发送同样 400；行条提示「换更大模型」，而该引擎目录最大只有 1M —— 两条自救出路同时不存在。判据：**功能设计遗漏** —— 2026-10-23 只规划了「切后超窗行条提示」，漏了「行条指出的自救路径必须真实存在」。落地：
+> - **① 能力位（`src/shared/engines/manifest.ts` / 8 个 `*.manifest.ts` / `index.ts`）**：`EngineManifest.overflowCompactSupported` 编译期必填，仅 `omp` 为 `true`（`/compact` 可对超窗活跃上下文分片 / 降预算压缩），其余 7 引擎 `false`；`engineSupportsOverflowCompact()` 单一谓词。
+> - **② 出口判据（`src/shared/engineSwitch.ts` / `src/main/engine/compactionHistory.ts`）**：`planSwitchMeasurement` 透出 `overflowCompactable`；`fullHandoverBlocked` 放行条件收为「`estTokens > window` 且（`overflowCompactable` 或 `maxModelWindow > estTokens`）」，预留带与「两样都没有」一律拦截交「正文全留」框；四端（主进程硬闸 / 桌面 / 手机 / 赛马）仍只消费这一个判据。
+> - **③ 目录最大可用窗口（`src/main/engine/modelContextWindow.ts` / `sessionSwitchCoordinator.ts` / `SessionManager.ts`）**：新增 `resolveMaxEngineContextWindow` 按 `modelCatalogSource` 覆盖 8 类目录源并排除隐藏模型，`NaN` / `≤0` / `Infinity` 与读取异常不采信；`planEngineSwitch` 仅在「原生 over 且 `estTokens > window`」时补 `maxModelWindow`，权威目录有值即采信，目录不报窗口才回退同引擎已学最大窗口。
+> - **④ 双端协议与文案**：`EngineSwitchPlan` / `RemoteEngineSwitchPlan` 同步新字段；`forkToEngineInner` 报错区分「超出窗口且无自救出路」与「落进预留带」，前者明确「目标引擎不支持超窗压缩，也没有比当前历史更大的可用模型」。
+> - **⑤ 验证**：`npm run typecheck`（node / web / mobile / tests + 全链静态门禁）exit 0；改动面 24 文件 `oxlint` 0 错误；定向 `npx vitest run` **14 文件 / 266 例** + 关联回归 **8 文件 / 105 例全绿**；独立只读评审复核 **Pass**；按契约 417 **未跑全量**。**待用户实测**：1.8M 会话切 dsh 应弹「正文全留」框而非切后死锁；同历史切 omp 应直接原生交接；300k 历史切默认 200k 但目录另有 1M 模型的引擎应可直接切入并换模型解除超窗。
+> - **行为口诀**：**「超窗能切，先看有没有活路：能分片压缩，或有更大模型；两样都没有，就回正文全留」**。
+>
+> 最后更新：2026-11-18（**切引擎原生超窗放行必须存在自救出路** —— 引擎能力位 + 目录最大可用窗口进预检 · 契约 469 修订 · 定向 371 例全绿，待用户实测）
+
+> 🆕 **2026-11-18 追加（今日用量小窗倒计时尾列加宽 —— 两位数小时 `18h16m` 不再压撞中列百分比 · 尾列 54→62px、中列 50→48px 并补 `gap-x-2` · 小窗 276→292px · 契约 599 修订（尾列按最长倒计时取值），详见 [index.md](index.md) 同日条目与 [04-16](04-features/04-16-usage-stats.md)「今日用量悬浮小窗接入 Antigravity 通道余量」）**：Kimi 周窗同时出现 `95%` 与 `⏱18h16m` 时，倒计时左端压到中列 `%` 右缘 —— 尾列 `54px` 只按 `2h15m` 量级规划。判据：**功能设计遗漏**，三列同轴未规划两位数小时文案。落地：`FLYOUT_QUOTA_GRID_CLS` 改 `grid grid-cols-[1fr_48px_62px] gap-x-2 items-center whitespace-nowrap` 并导出，单账号收拢列同步补 `gap-x-2`，小窗 `276px → 292px`；契约 599 同步改为 `[1fr_48px_62px] + gap-x-2`，并新增「尾列宽度按最长倒计时文案取值、严禁照短文案估算」与「共享网格类须导出常量供测试同源断言」；`UsageQuota.antigravity.test.tsx` 增补 `95%` + `18h16m` 与 5 行共享网格锚点。验证：定向 **1 文件 / 7 例全绿**；`npm run typecheck` 四段 + 全链静态门禁 exit 0（含 `contract-verify` 572 条）；按契约 417 **未跑全量**；**待用户实测**。
+>
+> 最后更新：2026-11-18（**今日用量小窗倒计时尾列加宽** —— 尾列 62px + `gap-x-2` · 小窗 292px · `18h16m` 不再撞百分比 · 定向 7 例全绿）
+
 > 🆕 **2026-11-18 追加（Antigravity 独占模型账号退号后的迁槽模型回落 · 启动途中切模型不再被旧启动失败打回 · 种子分叉不再被死运行时堵死 · 槽位目录缓存随删号清理，详见 [index.md](index.md) 同日条目与 [04-352](04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md) §8）**：用户报「账号 8 独占模型，账号 8 会员到期了，我退出了账号 8，然后对话就卡住，非要说什么模型不存在，切了模型又自动切回去了，好几个对话报错」。判据：**功能设计遗漏（三处）+ 台账卫生** —— ① §7.6 的失效槽迁移只规划「换槽 + 本地种子」，漏了「模型权限随账号走」（独占 `gemini-4-carbon` / `gemini-pro-orchestrator` 的号退号后，会话迁到别的槽却仍挂原模型，点开/发送/建分支都撞 `Unknown model ID`）；② 模型切换只规划「适配器已在跑」一个时钟（`setModel` 记 `desiredModel` 后 `await s.starting`，启动器不看 `desiredModel` 仍拿旧模型撞墙，旧启动失败抛回渲染层把 UI 回滚成 `prevModel`）；③ 分叉只规划「需要活运行时分叉」（`fork()` 无条件 `ensureRuntime`，Antigravity 只走文本种子，源模型一死分支也死）。另修删号后 `catalog-cache.json` 残留与批量迁槽串行 63 秒阻塞。落地：
 > - **① 目录真源回落（`src/main/engine/antigravity/antigravityCatalog.ts` / `providers/antigravity/accountFailover.ts`）**：`antigravityCatalogKeyForSlot` / `antigravityCatalogSupportsModel`（`yes` / `no` / `unknown`，未知不猜）/ `pickAntigravityFallbackModel`（同族优先 → 分词相似度 → `engineDefaults` 偏好 → 校正思考档）/ `resolveAntigravitySlotModelFallback`（仅目标槽目录明确 `no` 或已标记不可用时回落）；选号剪枝与失效复核复用同一判据。
 > - **② 迁槽统一提交 + 公告（`src/main/engine/session/sessionRuntimeLifecycle.ts`）**：`maybeFallbackAntigravityModel` + `commitAntigravitySlotMigration` 收口「写槽 / 清引擎会话与 tower 接管标记 / 清失败计数与运行时模型快照 / 落盘 / 推 `session.meta` + `models.update` / 公告」；三条自动入路共用（手动切号仍以「目标槽不支持即拒绝」为前置校验），公告写明「因原模型 X 不可用，已自动回退为 Y」。

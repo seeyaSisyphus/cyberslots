@@ -1,4 +1,4 @@
-import type { AntigravityAccountSlotId } from '@shared/antigravity';
+import { antigravityAccountPoolSupported, type AntigravityAccountSlotId } from '@shared/antigravity';
 import type { SessionMeta } from '@shared/types';
 
 import type { AntigravityRecoveryPoolPort } from '../../providers/antigravity/ports';
@@ -16,7 +16,13 @@ export function createAntigravitySessionRecovery(deps: {
   return new AntigravityRecovery({
     session: (sessionId) => {
       const meta = deps.meta(sessionId);
-      return meta ? { slot: meta.antigravityAccountSlot, modelId: meta.modelId } : undefined;
+      return meta && antigravityAccountPoolSupported(meta.engine)
+        ? {
+            slot: meta.antigravityAccountSlot,
+            modelId: meta.modelId,
+            ...(meta.effort !== undefined ? { effort: meta.effort } : {}),
+          }
+        : undefined;
     },
     autoSwitchEnabled: (sessionId) => {
       const meta = deps.meta(sessionId);

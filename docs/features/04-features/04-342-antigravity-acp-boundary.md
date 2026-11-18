@@ -287,6 +287,28 @@
 - **① 统计行按可见产出统一标记（`src/main/engine/antigravity/antigravityTurnEnd.ts`、`AntigravityAdapter.ts`）**：按「本回合是否产出可见内容」统一标记 `showStats: true`（`prepareAntigravityTurnEndMeta`），在插件 `spontaneousShowStats: false` 基线下，既修复自起接续与报错回合漏掉末尾统计行的问题，又避免空回写产生孤立空统计行。
 - **② 自起接续动态延窗与转录交接修复（`src/main/engine/antigravity/antigravityContinuation.ts`、`antigravityTranscriptWatch.ts`）**：`SelfResumedQuietMonitor` 结合本地转录水位动态延窗（`xhigh` 长思考与多步工具不再 30s 被腰斩）；修复 `CHECKPOINT` 转录回合转 ACP 静默收尾卡死、抑制期丢步及 `finishTranscriptTurn` 误吞同批后续步骤的问题。
 
+## 21. 自起续跑的配额/终态通知收尾与后台恢复承接（2026-11-18）
+
+### 21.1 背景与判据
+
+实测事故（会话 `6da478d6`）：自起接续回合里工具已写入 `PLANNER_RESPONSE(tool_calls)` + `GENERIC(DONE)`，下一步请求模型命中额度限制，agy 直接将 `⚠ Individual quota reached… Resets in 3h45m7s` 当 assistant 文本经 ACP 吐出，且**不再落盘终态 `PLANNER_RESPONSE`**。本端 `armSelfResumedQuiet` 静默窗到期后一律 `finishTurn('background')`，界面显示正常完成、无 quota 错误，也不会触发账号自动切换。
+
+判据：**功能设计遗漏** —— 配额/终态通知的识别（`antigravityStopPolicy.decidePromptStop`）只规划了「用户 prompt 的 `PromptResponse` 收尾」与转录收尾里的一份旧拷贝，漏了「自起 transcript / 静默窗」出口；同时 `AntigravityRecovery` 只在 `notePrompt` / `noteGoal` 时持有 attempt，自起回合开始时没有 attempt，`effort` / `unattendedAuto` 也不跨回合保留，额度错误即使上报也没有可续跑的上下文。
+
+### 21.2 改法
+
+- **① 收尾判据同源（`src/main/engine/antigravity/antigravityContinuation.ts`、`AntigravityAdapter.ts`）** —— 新增 `hasAntigravitySpontaneousStopNotice(tail, quota)`、`computeSelfResumedStopNoticeDelay(...)` 与 `settleAntigravitySpontaneousTurnStop(host)`：quota 通知 → `compatAudit.record('antigravity', 'protocol-mismatch', …)` 后按 `antigravity-quota-exhausted` 错误收尾；终态通知 → 先读 failure log mark，读不到再解析 `stderrTail` 最近 12 行；正常结束才 `bgCommands.promoteAtTurnEnd([])` + `subagents.onTurnFinished(true)` 并落 `background`。`finishTranscriptTurn` 与静默窗 `armSelfResumedQuiet` 全部改走该 helper，不再各自维护判定。
+- **② 通知到达即短窗确认（`antigravityContinuation.ts`、`antigravitySelfResumedQuiet.ts`）** —— 自起回合文本里已出现配额/终态通知且尚无 `turnResponse` 时，`SelfResumedQuiet.arm` 接受 `initialDelayMs`，静默窗压到 `min(quietMs, SELF_RESUMED_STOP_NOTICE_CONFIRM_MS = 1500)`；`SelfResumedQuietMonitor.evaluate` 在 `hasStopNotice()` 为真时直接返回 `settle`（先于转录 `peek`），即使本地转录仍处 `active` 中间态也不再干等整轮 30s～5min（事故里转录永远等不到终态行）。
+- **③ 恢复上下文跨回合承接（`antigravityRecovery.ts`、`antigravitySessionRecovery.ts`）** —— 新增 `lastContext: Map<sessionId, { effort?, unattendedAuto? }>`，由 `notePrompt` / `noteSteer` / `noteGoal` 维护；`observe('turn.started')` 在无 attempt 且非在飞/非已取消时，按 `TURN_RETRY_TEXT`（「继续」）合成重试 attempt，`toolSeen: true`、带最近 `effort`，并继承 `unattendedAuto`（cron 等无人值守任务不自动切号，403 仍熔断）；`antigravitySessionRecovery` 的 `session()` 透出 `meta.effort`，且仅在 `antigravityAccountPoolSupported(meta.engine)` 时返回上下文。
+- **④ 起回合前失败锁存清理（`AntigravityAdapter.ts`）** —— 自起 / 转录采纳回合启动前 `backgroundFailureLatched = false`、`preserveNextFailureLogMark = true`：解除上一轮幽灵失败锁存，同时保留错误日志游标，避免同帧 executor 报错被漏读。
+
+### 21.3 验证
+
+- 定向 `npx vitest run src/main/engine/antigravity/antigravityContinuation.test.ts src/main/engine/antigravity/antigravityRecovery.test.ts src/main/engine/antigravity/AntigravityAdapter.continuation.test.ts` → **3 文件 / 67 例全绿**（含 `hasStopNotice` 直接 settle、自起配额文本→`error` 且 `quotaExhausted`、自起第 3 回合配额耗尽→自动切号并以 `xhigh` 发「继续」、cron 无人值守不自动切号但 403 仍熔断）。
+- `npm run typecheck`（node / web / mobile / tests）与全链静态门禁 exit 0；按契约 417 **未跑全量**。
+- **待用户实测**：后台自起回合命中配额时，界面应出现 quota 错误而非「完成」，随后自动切号并继续跑。
+
+
 ## 行为口诀
 
 **「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**
