@@ -1,5 +1,16 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-18 追加（桌面端赛马横条入口热区重塑 —— 删除行尾 20px `↗` 小图标 · 未完赛整行直达赛马视图 · 点击成员芯片簇原地展开态势 · 完赛展开区底部给全览入口，功能设计遗漏收口，详见 [04-features/04-178-race-bar-toprails-in-place-accordion-parity.md](04-features/04-178-race-bar-toprails-in-place-accordion-parity.md) §6 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附桌面端输入框上方赛马横条截图报「赛马 rail 想进入赛马，点击那个小图标，这入口也太小了，很麻烦，怎么设计」。核对后判为**功能设计遗漏**（手机端已于 2026-11-15 同型收口，桌面端漏了对齐）：行尾 `↗`（`ArrowUpRight`，`h-5 w-5` 即 20×20px 热区）是进赛马视图的**唯一**入口，却夹在成员芯片簇与耗时 / 尾标 `>` 之间，两个箭头视觉撞脸；而整行 700px+ 的**最大**热区点击只做「原地展开各角色一行状态」，正常完赛的展开区里连全览入口都没有，只能硬点那 20px 图标。落地：
+> - **① 删小图标 + 按状态分流（`src/renderer/src/components/race/RaceStatusPill.tsx`）** —— 删掉行尾 20px `↗`；未完赛与需人工处理终态（进行中 / 待决策 / 待定稿 / 打断 / 报错 / 未交付）主行与尾标 `>` 同源 `goRace()` **直达赛马视图**、不再挂 `aria-expanded`；仅 `canExpandInline`（正常完赛且已交付最终方案）主行原地展开产物清单。
+> - **② 成员芯片簇升级为展开开关** —— 行内 `[● A][● B][● C]` 由不可点的静态标签收成**单一按钮**（`data-race-members-toggle` + `raceStatusMembersToggle` 提示 + `aria-expanded`，展开时底色高亮、8×5 折角箭头 180° 翻转），点击就地展开 / 收起成员态势网格；展开行本身仍可点进赛马视图，`sm` 断点以下隐藏以免挤掉 Prompt 摘要。
+> - **③ 完赛展开区底部常驻「打开赛马视图」通栏入口** —— `raceStatusActionOpen` 整行按钮（`ArrowUpRight` 图标 + `RailTrail`），头部小图标删除后仍有显式全览入口。
+> - **④ 状态切变自动收敛** —— `useEffect` 在赛马 id / 会话切换、`canExpandInline` 变化或展开条件失效（`!canExpand`）时 `setOpen(false)`，不留半开的陈旧面板。
+> - **⑤ 不变项** —— 打断态实心「继续」仍是独立按钮、只调 `raceResume` 不跳转（契约 94）；五槽网格、指标列与隐藏钮照旧（契约 542）；新增契约 610 守桌面端入口热区分流。
+> - **⑥ 验证** —— 定向 `npx vitest run src/renderer/src/components/race/RaceStatusPill.render.test.tsx src/renderer/src/components/race/RaceStatusPill.test.ts test/conformance/rails.conformance.test.ts src/renderer/src/components/RailAlignment.test.tsx` → **4 文件 / 71 例全绿**；`npx oxlint` 定向 0 error；按契约 417 **未跑全量**。**待用户实测**：未完赛横条点主行或 `>` 直接进赛马视图；点成员芯片簇原地展开态势；完赛横条展开产物后底部「打开赛马视图」进全览。
+> - **行为口诀**：**「整行即入口，芯片管展开；完赛看产物，底部留全览」**。
+>
+> 最后更新：2026-11-18（**桌面端赛马横条入口热区重塑** —— 删行尾 20px `↗` · 未完赛整行直达 · 成员芯片簇原地展开 · 完赛底部全览入口 · 契约 610 · 定向 4 文件 71 例全绿，待用户实测）
+
 > 🆕 **2026-11-18 追加（赛马角色在飞耗时真源收口 —— 后台挂起等 drain 与接续子回合不再断表 · 主进程 `roleAt` 单一真源 · 双端同源走针，功能设计遗漏补齐，详见 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附手机端赛马截图问「选手 A 的进行中怎么没有时间，选手 B 有」—— 交叉反驳已跑 16m 42s，`claude-opus-5-5`（选手 B）状态行是「进行中 16m 42s」，`gemini-4-carbon`（选手 A）只有「进行中」。核证后判为**功能设计遗漏**：角色级用时只有「单引擎回合 `TurnClock`」与「已落账 `roleDurations`」两段真源 —— ① 选手 A 的前台子回合先收尾进入 `awaitingBgDrain`（会话回 `idle` 时主进程 `clearTurnClock` 把 `turnElapsedFor` 清成 `undefined`），而整轮 `runTurn` 尚未关窗落账、`settledRoleMs` 仍为 0，两段同时为空 → 投影既无 `turnElapsedMs` 也拼不出 `stageRoleDurationMs`，手机 `RaceRoleElapsed` 返回 `null`、桌面 `RaceLane` 直接断表；② 后台子代理回传自起接续子回合时 `TurnClock` 从 0 重新盖章，前段耗时被整段吞掉；③ 编排器整轮 `runTurn` 的完整生命周期（引擎冷启动、`turn.ended(backgroundPending=true)` 等 drain、接续子回合、防抖收口窗）从来没有可投影的在飞表针。落地：
 > - **① 共享契约（`src/shared/race.ts`）** —— `RaceGroup` 增进程内瞬态 `roleAt?: Partial<Record<RaceRole, number>>`（各角色当前在飞回合起点，**绝不落盘**）；`RaceEvent` 增 `race.roleTimer`，并让 `race.stats` 携带同一次快照的 `roleAt` 原子同步（不留「统计已更新、表针还停在旧值」的中间态）。
 > - **② 主进程唯一写者（`src/main/race/raceStatsTracker.ts`）** —— `openRoleTurn` 开窗即按 `roleForSession` 反查角色写 `g.roleAt[role]`（含 `preJudge`），关窗把本次时长累加进 `roleDurations[role]` 后再清表针；`settleStage` / `beginStage` / `resetAll` / 窗口重建四路联动清理；`roleAt` 与 `stageAt` / `stats` 同源收在 tracker，编排器不得直接赋值（门面 parity 测试守）。
