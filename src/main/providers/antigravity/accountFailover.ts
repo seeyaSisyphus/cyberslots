@@ -205,11 +205,11 @@ export async function evaluateAntigravityFailover(
   if (host.isDisposed()) return { kind: 'unconfirmed' };
   if (host.restricted(current)) return { kind: 'restricted' };
   let isModelUnavailable = (context?.reason ?? 'quota') === 'model-unavailable';
-  if (isModelUnavailable) host.noteModelUnavailable(current, modelId);
 
   const channel = antigravityChannelForModel(modelId);
   const requiresPro = antigravityModelRequiresPro(modelId);
   const sourceStatus = await verifyFailoverSource(host, current, modelId, channel, isModelUnavailable, context);
+  if (isModelUnavailable) host.noteModelUnavailable(current, modelId);
   if (sourceStatus !== 'ok') return sourceStatus;
   // 额度类失败在 /usage 复检时坐实 Pro 掉级（免费 Gemini 仍有余额）：改按模型不可用选号，避免切到免费号后再失败。
   if (

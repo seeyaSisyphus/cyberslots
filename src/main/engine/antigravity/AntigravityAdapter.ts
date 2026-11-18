@@ -758,7 +758,7 @@ export class AntigravityAdapter
     });
   }
 
-  private applySessionState(session: AntigravitySessionState, fallbackId?: string): void {
+  private applySessionState(session: AntigravitySessionState, fallbackId?: string, deferModelAnnounce = false): void {
     // 投影解析下沉为纯函数（`antigravitySessionState`）：模型基名列表优先取
     // `configOptions.model` 的枚举值、plan 粘性只置真 —— 都在那里有单测。
     const resolved = resolveSessionState({
@@ -772,8 +772,10 @@ export class AntigravityAdapter
     this.models = resolved.models;
     this.model = resolved.model;
     this.planActive = resolved.planActive;
-    this.announceModels();
-    this.announceThinking();
+    if (!deferModelAnnounce) {
+      this.announceModels();
+      this.announceThinking();
+    }
     this.announceModes();
   }
 
@@ -859,6 +861,8 @@ export class AntigravityAdapter
     try {
       await this.connection().unstable_setSessionModel({ sessionId: this.sessionId, modelId: expectedModel });
       this.model = expectedModel;
+      this.announceModels();
+      this.announceThinking();
     } catch (error) {
       throw this.tagModelUnavailableError(error);
     }
@@ -1461,8 +1465,10 @@ export class AntigravityAdapter
           this.droppedModelExpected = undefined;
         }
         this.model = resolved;
-        this.announceModels();
-        this.announceThinking();
+        if (!this.droppedModelExpected) {
+          this.announceModels();
+          this.announceThinking();
+        }
         this.announceModes();
       },
       onUsage: (usage) => {
@@ -1765,9 +1771,17 @@ export class AntigravityAdapter
           new Error(L(`不支持的 Antigravity ACP 协议版本：${String(actual)}`, `Unsupported Antigravity ACP protocol version: ${String(actual)}`)),
       });
       this.applyInitializeCapabilities(initialize.raw);
+      const expectedModel = this.droppedModelExpected ?? this.model;
       const session = await this.resumeOrLoadExistingSession();
-      this.applySessionState(session, this.sessionId);
-      if (this.model) await this.setModel(this.model);
+      this.applySessionState(session, this.sessionId, Boolean(expectedModel));
+      if (expectedModel) {
+        if (expectedModel !== this.model) await this.setModel(expectedModel);
+        else {
+          this.droppedModelExpected = undefined;
+          this.announceModels();
+          this.announceThinking();
+        }
+      }
       if (this.opts.effort) await this.applyEffort(this.opts.effort);
       await this.applyMode();
     } finally {

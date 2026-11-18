@@ -47,6 +47,9 @@
 | BP-PROC-007 | 晋级门禁无条件拒结构变化，自检喂 CLEAN 假行使该闸假绿 | 2 | process | 接受标记三处同源放行（只降级 REVIEW，INCONCLUSIVE 不可接受）；自检必须喂真实评估的行级 BLOCKING | ✅ 单测锚点（`scripts/engine-candidate-eval.test.ts` + doctor selftest） | 2026-11-16 |
 | BP-ENG-019 | 回放断言钉了非语义不变量（录制值/版本/事件顺序），重录重放必假红 | 3 | engine | 断言只钉语义不变量：用量/版本从录制或认证清单取，notice 位置比对前归一；禁字面录制值 | ✅ 单测锚点（codex replay） | 2026-11-17 |
 | BP-PROC-008 | 重试函数写着「带退避」实现零等待，连续撞同一限流窗口全败 | 2 | process | 退避 5/10/20/40s（上限 60s）+ 可注入 sleep；selftest 钉退避序列与快慢路径 | ✅ selftest + 单测锚点 | 2026-11-17 |
+| BP-ENG-021 | 适配器启动期间服务端默认模型广播覆盖用户请求模型，setModel 失败后 failover 用错 modelId | 1 | engine | `adapter.start()` 期间缓冲 `models.update`/`thinking.update`，成功后刷新，失败后丢弃；`config_option_update` 检测 `droppedModelExpected` 跳过广播 | ✅ 单测锚点（`SessionManager.antigravity.test.ts` 冷启动 / 运行中掉级） | 2026-11-18 |
+| BP-ENG-022 | `closeSession` 无条件调用 `abortPendingDispatches`，交接切号期间中断在途 dispatch 导致第二发无法发出 | 1 | engine | `closeSession` 中先判 `handovering`，有交接意图时跳过 `abortPendingDispatches` | ✅ 单测锚点（`SessionManager.antigravity.test.ts` 运行中掉级） | 2026-11-18 |
+| BP-ENG-023 | `noteModelUnavailable` 在 `/usage` 额度查询前调用，quota check 发现 Pro 频道后清空刚记录的不可用信息 | 1 | engine | `noteModelUnavailable` 移至 `verifyFailoverSource()` 之后调用，确保额度验证不干扰模型可用性状态 | ✅ 单测锚点（`SessionManager.antigravity.test.ts` 冷启动） | 2026-11-18 |
 
 ## 归档
 

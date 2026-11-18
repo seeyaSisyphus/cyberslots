@@ -54,7 +54,7 @@ import { formatLiveTextSnippet, formatToolUpsert, isTowerToolEvent } from './ses
 import type { CommandCausalityTracker } from './commandCausality';
 import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
 import type { TurnOrdering } from './turnOrdering';
-import type { LiveSession, RenderTarget, TurnErrorEntry } from './sessionTypes';
+import { captureDeferredStartEvent, type LiveSession, type RenderTarget, type TurnErrorEntry } from './sessionTypes';
 
 export interface RuntimeSnap {
   models?: { current: string; available: string[] };
@@ -605,6 +605,7 @@ export class SessionEventRouter {
 
   onEngineEvent(sessionId: string, event: EngineEvent, adapterEpoch?: number): void {
     if (this.shouldDropStaleEvent(sessionId, event, adapterEpoch)) return;
+    if (captureDeferredStartEvent(this.host.sessions.get(sessionId), event, adapterEpoch)) return;
     if (this.handleBackgroundTaskLedgerFrame(sessionId, event)) return;
 
     event = this.host.withSessionTurnId(sessionId, event);
