@@ -30,7 +30,6 @@ import type { PermissionMode } from '@shared/types';
 import { isPlainRecord as isRecord } from '@shared/jsonNarrow';
 import { COMPACT_TOO_SMALL_EN, COMPACT_TOO_SMALL_ZH, isPiCompactTooSmallError } from '@shared/compaction';
 import { L } from '../../i18n';
-import { buildPiUiCard } from './piUiCard';
 import { buildPiLaunchArgs } from './piAdapterInputs';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
@@ -67,21 +66,16 @@ import {
   QuestionFlowController,
   type QuestionSettleReason,
 } from '../lifecycle/questionFlowController';
-import { TurnUsageAccumulator, bucketsToBreakdown, diffBreakdown } from '../turnUsage';
+import { TurnUsageAccumulator, bucketsToBreakdown } from '../turnUsage';
 import { TurnWatchdog } from '../turnWatchdog';
 import { rememberPiCatalog, setPiCatalogAuthority } from './piCatalog';
 import {
   clampPiThinkingLevel,
-  isPiExtensionUIRequest,
-  isPiResponse,
   piModelSlug,
   piThinkingLevels,
   piUsageBuckets,
   parsePiModelSlug,
-  type PiEventFrame,
-  type PiExtensionUIRequest,
   type PiExtensionUIResponse,
-  type PiFrame,
   type PiModel,
   type PiSessionState,
   type PiSessionStats,
@@ -91,27 +85,24 @@ import {
 import {
   decodePiCommandsFrame,
   decodePiErrorFrame,
-  decodePiEventInbound,
   decodePiModesFrame,
   decodePiModelsFrame,
   decodePiNoticeFrame,
   decodePiPermissionResolvedFrame,
   decodePiSessionMetaFrame,
   decodePiSessionStatusFrame,
-  decodePiStreamDeltaFrame,
   decodePiThinkingFrame,
-  decodePiToolEndFrame,
-  decodePiToolStartFrame,
-  decodePiToolUpdateFrame,
-  decodePiUiCardToCanonical,
-  decodePiUiInbound,
   decodePiUsageFrame,
-  type PiDecodedEventInbound,
 } from './piWireDecoder';
+import {
+  handlePiFrame,
+  type PiEventHost,
+  type PiPendingUi,
+  type PiStreamBuffer,
+  type PiTurnErrorState,
+} from './piAdapterEvents';
 import { PI_NO_TIMEOUT, createPiProcessChannel, type PiChannel, type PiTransportOptions } from './PiTransport';
 import { inlinePiImages, piAttachmentLeftover, type PiInlineResult } from './piAttachments';
-import { decidePiStreamRepair } from './piStreamRepair';
-import { piMessageUsage } from './piTurnAccounting';
 import {
   PI_MCP_ENV,
   assertPiProtocolVersion,
@@ -122,9 +113,6 @@ import {
   writePiMcpExtension,
   type PiMcpServerSpec,
 } from './resolvePi';
-
-/** 工具进度帧最小间隔（同一 toolCallId）。**只限频率、不截断数据**（契约 225）。 */
-const TOOL_PROGRESS_MIN_INTERVAL_MS = 200;
 
 export interface PiAdapterOptions {
   cwd: string;
@@ -160,17 +148,6 @@ export interface PiAdapterOptions {
    *  返回形态恒为「node + cli.js / 原生二进制」，**不经 shell**（契约 408）。 */
   resolveSpawn?: (args: string[], cliPath?: string) => { command: string; args: string[]; entry?: string };
   protocolProfile?: ResolvedProtocolProfile;
-}
-
-/** 本端对 Pi 的会话级思考档台账（`thinking.update` 的 `model` 字段用同一 slug）。 */
-interface PiPendingUi {
-  method: PiExtensionUIRequest['method'];
-  requestId: string;
-  options?: string[];
-  /** 引擎声明的 timeout（ms）：到期由引擎按默认值 resolve、**不发取消帧** ——
-   *  本端必须同步本地结算（删 pending + 发 permission.resolved），否则卡片悬挂、
-   *  看门狗永久 pause、迟到作答还会回喂一个已不存在的引擎请求。 */
-  timer?: ReturnType<typeof setTimeout>;
 }
 
 export class PiAdapter
@@ -209,7 +186,7 @@ export class PiAdapter
   private readonly compaction: CompactionKernelController;
   private readonly retryKernel: RetryKernelController;
   private readonly turnSettlement: TurnSettlementController;
-  private turnError: { message: string; code?: string; transient?: boolean } | undefined;
+  private turnError: PiTurnErrorState | undefined;
   private get turnId(): number {
     return this.turnSettlement.turnId;
   }
@@ -230,9 +207,7 @@ export class PiAdapter
   private readonly toolCards: ToolCardController;
   readonly dialectCensus = new DialectCensusTracker('pi');
   private readonly toolProgressAt = new Map<string, number>();
-  private streamText = '';
-  private streamThinking = '';
-  private streamUsage: ReturnType<typeof bucketsToBreakdown> | undefined;
+  private readonly stream: PiStreamBuffer = { text: '', thinking: '', usage: undefined, repairNoticed: false };
   private readonly pendingUi = new Map<string, PiPendingUi>();
   /** 提问卡控制器（内核件 `lifecycle/questionFlowController`）：开卡 / 作答 / 收卡唯一真源。
    *  pi 的扩展 UI 是单对话框，应答同步回写引擎，控制器保证终态出口不擦答案。 */
@@ -240,8 +215,6 @@ export class PiAdapter
   /** Pi 无原生子代理卡片（`supportsCards: false`），由共享内核统一显式宣告能力缺失。 */
   private readonly subagentCards: SubagentCardKernelController;
   private readonly turnWatchdog: TurnWatchdog;
-  /** 本回合是否已提示过「正文对不上」（一次/回合，防刷屏）。 */
-  private streamRepairNoticed = false;
   /** 自动重试的「延迟期暂停」定时器：官方 `auto_retry_end` 只在重试**结束**后到达，
    *  只靠它恢复会让真正的重试 attempt 全程无超时保护 —— 故按 `auto_retry_start.delayMs`
    *  定时恢复（见 handleEvent）。 */
@@ -1118,11 +1091,11 @@ export class PiAdapter
 
   private startTurn(spontaneous: boolean): void {
     this.turnError = undefined;
-    this.streamText = '';
-    this.streamThinking = '';
-    this.streamUsage = undefined;
+    this.stream.text = '';
+    this.stream.thinking = '';
+    this.stream.usage = undefined;
     this.turnUsage.reset();
-    this.streamRepairNoticed = false;
+    this.stream.repairNoticed = false;
     this.retryKernel.submit({ kind: 'retry.control', op: 'turn-started', clearActive: true });
     this.toolCards.clear();
     this.settlePendingUi('cancel');
@@ -1186,9 +1159,9 @@ export class PiAdapter
         : {}),
       emitIdle: true,
     });
-    this.streamText = '';
-    this.streamThinking = '';
-    this.streamUsage = undefined;
+    this.stream.text = '';
+    this.stream.thinking = '';
+    this.stream.usage = undefined;
     void this.refreshSessionStats().catch(() => undefined);
   }
 
@@ -1298,460 +1271,68 @@ export class PiAdapter
 
   // ---------------------------------------------------------------- 事件投影
 
-  private handleFrame(frame: PiFrame): void {
-    // 旧代隔离：terminate/dispose 之后到达的帧一律丢弃（进程树可能尚未死透，
-    // 迟到 delta/工具帧不得写进已结束或新回合）。
-    if (this.disposed) return;
-    if (isPiResponse(frame)) {
-      // 无主响应（无 id 的 parse 失败帧 / 迟到的已超时响应）：留痕不崩。
-      compatAudit.record('pi', 'protocol-mismatch', `unsolicited-response:${frame.command}`, frame.error);
-      return;
-    }
-    if (isPiExtensionUIRequest(frame)) {
-      this.handleUiRequest(frame);
-      return;
-    }
-    this.handleEvent(frame);
+  private handleFrame(frame: Parameters<typeof handlePiFrame>[1]): void {
+    handlePiFrame(this.eventHost(), frame);
   }
 
-  getDialectCensus(): DialectCensusSnapshot {
-    return this.dialectCensus.snapshot();
-  }
-
-  private handleUiRequest(req: PiExtensionUIRequest): void {
-    const decoded = decodePiUiInbound(req, { census: this.dialectCensus });
-    this.kernel.applyDecodeResult(decoded.result);
-    const e = decoded.event;
-    switch (e.kind) {
-      case 'prompt': {
-        const requestId = e.requestId;
-        const prior = this.pendingUi.get(requestId);
-        if (prior?.timer) clearTimeout(prior.timer);
-        const pending: PiPendingUi = { method: e.method, requestId, options: e.options };
-        this.pendingUi.set(requestId, pending);
-        if (e.timeout !== undefined) {
-          pending.timer = setTimeout(() => {
-            pending.timer = undefined;
-            if (!this.pendingUi.has(requestId)) return;
-            this.pendingUi.delete(requestId);
-            this.questions.settle(requestId, 'skipped');
-            this.kernel.ingest(decodePiPermissionResolvedFrame(requestId));
-            if (this.pendingUi.size === 0) this.resumeWatchdog('ui');
-            if (this.turnActive) {
-              this.kernel.ingest(decodePiSessionStatusFrame('running'));
-              this.turnWatchdog.feed();
-            }
-          }, e.timeout);
-          pending.timer.unref?.();
-        }
-        const card = buildPiUiCard(e.req, this.turnId)!;
-        this.questions.openQuestion(requestId, {
-          options: card.options,
-          turnId: this.turnId,
-          ...(e.title ? { header: e.title } : {}),
-        });
-        this.kernel.ingest(decodePiUiCardToCanonical(card.event));
-        if (this.turnActive) this.kernel.ingest(decodePiSessionStatusFrame('awaiting'));
-        this.pauseWatchdog('ui');
-        return;
-      }
-      case 'notify':
-        this.kernel.ingest(decodePiNoticeFrame(this.turnId, e.message));
-        return;
-      case 'ignored':
-        log.debug('engine.pi', 'extension ui display request ignored', { method: e.method });
-        return;
-      default:
-        return;
-    }
-  }
-
-  private handleEvent(frame: PiEventFrame): void {
-    const decoded = decodePiEventInbound(frame, { census: this.dialectCensus, fallbackModel: this.modelSlug || undefined });
-    this.kernel.applyDecodeResult(decoded.result);
-    const e = decoded.event;
-    switch (e.kind) {
-      case 'agent_start':
-        this.ensureSpontaneousTurn();
-        this.turnWatchdog.feed();
-        return;
-      case 'agent_end':
-        if (e.willRetry && this.turnActive) {
-          this.kernel.ingest(
-            decodePiNoticeFrame(this.turnId, L('Pi 将自动重试本次调用', 'Pi will retry this call automatically')),
-          );
-        }
-        this.turnWatchdog.feed();
-        return;
-      case 'agent_settled':
-        this.clearRetryTimer();
-        if (!this.turnActive) return;
-        this.settleCurrentTurn(
-          this.turnCancelRequested || e.aborted ? 'cancelled' : this.turnError ? 'error' : this.spontaneous ? 'background' : 'end_turn',
-          this.spontaneous && !(this.turnCancelRequested || e.aborted || this.turnError) ? 'task' : undefined,
-        );
-        return;
-      case 'turn_start':
-        this.resumeWatchdog('retry');
-        this.turnWatchdog.feed();
-        return;
-      case 'turn_end':
-        if (!this.turnActive) return;
-        for (const r of e.toolResults) this.settleToolFromResult(r);
-        this.turnWatchdog.feed();
-        this.steerBoundaryListener?.();
-        return;
-      case 'message_start':
-        this.resumeWatchdog('retry');
-        this.turnWatchdog.feed();
-        if (e.role === 'assistant') {
-          this.streamText = '';
-          this.streamThinking = '';
-          this.streamUsage = undefined;
-        } else if (this.turnActive && e.role === 'user') {
-          this.steerBoundaryListener?.();
-        }
-        return;
-      case 'message_update':
-        this.handleMessageUpdate(e);
-        return;
-      case 'message_end':
-        this.handleMessageEnd(e);
-        return;
-      case 'tool_execution_start':
-        this.handleToolStart(e);
-        return;
-      case 'tool_execution_update':
-        this.handleToolUpdate(e);
-        return;
-      case 'tool_execution_end':
-        this.handleToolEnd(e);
-        return;
-      case 'queue_update':
-        this.turnWatchdog.feed();
-        return;
-      case 'thinking_level_changed':
-        if (e.level !== undefined) {
-          this.thinkingLevel = e.level as PiThinkingLevel;
-          this.emitThinking();
-        }
-        return;
-      case 'compaction_start':
-        if (this.turnActive) {
-          this.compaction.submit({
-            kind: 'compaction.signal',
-            phase: 'started',
-            isAuto: e.reason !== 'manual',
-            turnId: this.turnId,
-          });
-          this.kernel.ingest(
-            decodePiNoticeFrame(this.turnId, L(`Pi 正在压缩上下文（${e.reason}）`, `Pi is compacting context (${e.reason})`)),
-          );
-          this.pauseWatchdog('compaction');
-        }
-        return;
-      case 'compaction_end': {
-        const isAuto = e.reason !== 'manual';
-        if (e.errorMessage) {
-          this.compaction.submit({ kind: 'compaction.signal', phase: 'failed', isAuto, turnId: this.turnId, reason: e.errorMessage });
-          if (e.willRetry) {
-            this.kernel.ingest(
-              decodePiNoticeFrame(
-                this.turnId,
-                L(`Pi 压缩失败，将自动重试：${e.errorMessage}`, `Pi compaction failed and will retry: ${e.errorMessage}`),
-              ),
-            );
-          } else {
-            this.kernel.ingest(
-              decodePiErrorFrame({
-                turnId: this.turnId,
-                message: L(`Pi 压缩失败：${e.errorMessage}`, `Pi compaction failed: ${e.errorMessage}`),
-                code: e.errorMessage,
-              }),
-            );
-          }
-        } else if (e.aborted) {
-          this.compaction.submit({ kind: 'compaction.signal', phase: 'canceled', isAuto, turnId: this.turnId });
-          this.kernel.ingest(
-            decodePiNoticeFrame(this.turnId, L('Pi 上下文压缩已中止', 'Pi compaction was aborted')),
-          );
-        } else {
-          const validAfter =
-            e.usageTotals && typeof e.estimatedTokensAfter === 'number' && Number.isFinite(e.estimatedTokensAfter) && e.estimatedTokensAfter >= 0
-              ? e.estimatedTokensAfter
-              : undefined;
-          const settled = this.compaction.submit({
-            kind: 'compaction.signal',
-            phase: 'completed',
-            isAuto,
-            turnId: this.turnId,
-            ...(validAfter !== undefined ? { tokensAfter: validAfter } : {}),
-          });
-          if (this.turnActive && isAuto && e.usageBuckets && settled.contextResetUsed !== undefined) {
-            this.contextUsed = settled.contextResetUsed;
-          }
-        }
-        this.resumeWatchdog('compaction');
-        if (this.turnActive) {
-          if (e.reason !== 'manual' && e.usageBuckets) {
-            this.turnUsage.add(bucketsToBreakdown(e.usageBuckets), { calls: 1, model: this.modelSlug || undefined });
-            if (e.usageCost !== undefined) this.sessionCostUsd += e.usageCost;
-          }
-          this.turnWatchdog.feed();
-          void this.refreshSessionStats().catch(() => undefined);
-        }
-        return;
-      }
-      case 'auto_retry_start': {
-        this.retryKernel.submit({
-          kind: 'retry.signal',
-          phase: 'scheduled',
-          turnId: this.turnId,
-          retryId: `pi-retry-${this.turnId}`,
-          attempt: e.attempt,
-          maxAttempts: e.maxAttempts,
-          delayMs: e.delayMs,
-          message: e.message,
-          source: 'engine',
-        });
-        this.clearRetryTimer();
-        this.pauseWatchdog('retry');
+  private eventHost(): PiEventHost {
+    return {
+      isDisposed: () => this.disposed,
+      kernel: this.kernel,
+      dialectCensus: this.dialectCensus,
+      turnWatchdog: this.turnWatchdog,
+      compaction: this.compaction,
+      retryKernel: this.retryKernel,
+      turnSettlement: this.turnSettlement,
+      turnUsage: this.turnUsage,
+      questions: this.questions,
+      pendingUi: this.pendingUi,
+      toolArgs: this.toolArgs,
+      toolProgressAt: this.toolProgressAt,
+      stream: this.stream,
+      getTurnId: () => this.turnId,
+      isTurnActive: () => this.turnActive,
+      isTurnCancelRequested: () => this.turnCancelRequested,
+      isSpontaneous: () => this.spontaneous,
+      getTurnError: () => this.turnError,
+      setTurnError: (err) => {
+        this.turnError = err;
+      },
+      getModelSlug: () => this.modelSlug,
+      setThinkingLevelAndEmit: (level) => {
+        this.thinkingLevel = level;
+        this.emitThinking();
+      },
+      getContextUsed: () => this.contextUsed,
+      setContextUsed: (used) => {
+        this.contextUsed = used;
+      },
+      getContextMax: () => this.contextMax,
+      getSessionCostUsd: () => this.sessionCostUsd,
+      addSessionCostUsd: (delta) => {
+        this.sessionCostUsd += delta;
+      },
+      pauseWatchdog: (reason) => this.pauseWatchdog(reason),
+      resumeWatchdog: (reason) => this.resumeWatchdog(reason),
+      clearRetryTimer: () => this.clearRetryTimer(),
+      scheduleRetryResume: (delayMs) => {
         this.retryResumeTimer = setTimeout(() => {
           this.retryResumeTimer = undefined;
           if (this.disposed || !this.turnActive) return;
           this.resumeWatchdog('retry');
           this.turnWatchdog.feed();
-        }, Math.max(0, e.delayMs) + 250);
+        }, Math.max(0, delayMs) + 250);
         this.retryResumeTimer.unref?.();
-        return;
-      }
-      case 'auto_retry_end':
-        this.clearRetryTimer();
-        if (e.success) {
-          this.turnError = undefined;
-          this.retryKernel.submit({
-            kind: 'retry.signal',
-            phase: 'recovered',
-            turnId: this.turnId,
-            retryId: `pi-retry-${this.turnId}`,
-            attempt: e.attempt,
-            source: 'engine',
-          });
-        } else {
-          this.retryKernel.submit({
-            kind: 'retry.signal',
-            phase: 'exhausted',
-            turnId: this.turnId,
-            retryId: `pi-retry-${this.turnId}`,
-            attempt: e.attempt,
-            ...(e.finalError !== undefined ? { message: e.finalError } : {}),
-            source: 'engine',
-          });
-        }
-        this.resumeWatchdog('retry');
-        this.turnWatchdog.feed();
-        return;
-      case 'summarization_retry_scheduled': {
-        this.retryKernel.submit({
-          kind: 'retry.signal',
-          phase: 'scheduled',
-          turnId: this.turnId,
-          noticeOnly: true,
-          noticeKey: `summarization:${e.attempt}|${e.message}`,
-          noticeText: L(
-            `Pi 摘要重试 ${e.attempt}/${e.maxAttempts}：${e.message}（${Math.round(e.delayMs / 1000)}s 后）`,
-            `Pi summarization retry ${e.attempt}/${e.maxAttempts}: ${e.message} (in ${Math.round(e.delayMs / 1000)}s)`,
-          ),
-        });
-        this.turnWatchdog.feed();
-        return;
-      }
-      case 'summarization_retry_attempt_start':
-      case 'summarization_retry_finished':
-        this.turnWatchdog.feed();
-        return;
-      case 'extension_error':
-        this.kernel.ingest(
-          decodePiNoticeFrame(
-            this.turnId,
-            L(`Pi 扩展报错（${e.extensionPath ?? 'unknown'}）：${e.detail}`, `Pi extension error (${e.extensionPath ?? 'unknown'}): ${e.detail}`),
-          ),
-        );
-        return;
-      default:
-        return;
-    }
+      },
+      ensureSpontaneousTurn: () => this.ensureSpontaneousTurn(),
+      settleCurrentTurn: (stopReason, backgroundKind) => this.settleCurrentTurn(stopReason, backgroundKind),
+      refreshSessionStats: () => void this.refreshSessionStats().catch(() => undefined),
+      onSteerBoundary: () => this.steerBoundaryListener?.(),
+    };
   }
 
-  private handleMessageUpdate(e: Extract<PiDecodedEventInbound, { kind: 'message_update' }>): void {
-    if (!this.turnActive) return;
-    if (e.usageBuckets) {
-      const breakdown = bucketsToBreakdown(e.usageBuckets);
-      const delta = this.streamUsage ? diffBreakdown(breakdown, this.streamUsage) : breakdown;
-      this.streamUsage = breakdown;
-      if (delta.inputTokens || delta.outputTokens) {
-        this.turnUsage.addInFlight(delta, { model: this.modelSlug || undefined });
-      }
-    }
-    if (e.deltaKind === 'text' && e.content) {
-      this.streamText += e.content;
-      this.kernel.ingest(decodePiStreamDeltaFrame(this.turnId, 'text', e.content));
-      this.turnWatchdog.feed();
-      return;
-    }
-    if (e.deltaKind === 'thinking' && e.content) {
-      this.streamThinking += e.content;
-      this.kernel.ingest(decodePiStreamDeltaFrame(this.turnId, 'thinking', e.content));
-      this.turnWatchdog.feed();
-      return;
-    }
-    if (e.deltaKind === 'text_end' && e.content !== undefined) {
-      this.repairStream('text', e.content);
-      return;
-    }
-    if (e.deltaKind === 'thinking_end' && e.content !== undefined) {
-      this.repairStream('thinking', e.content);
-      return;
-    }
-    if (e.deltaKind === 'error') {
-      this.turnWatchdog.feed();
-    }
-  }
-  /** 权威全文到达时补发缺口（漏收 delta 时的自愈；**只发确定的前缀后缀**）。
-   *
-   *  权威全文不以已见文本为前缀 = 两段内容对不上（乱序/丢帧/上游改语义）。此时
-   *  **绝不**按已见长度切一段后缀拼上去 —— `abc` + `xyz123` 会拼成 `abc123`
-   *  （错字且不可回溯）。
-   *
-   *  **诚实降级（不承诺修正）**：本端没有「替换整段正文」的事件通道，无法把已显示
-   *  的错文本换成权威全文；这里只留痕 + 一次可见提示（保留已显示内容），并停止追加。
-   *  真正的修正需要引擎侧重发或协议提供替换语义。 */
-  private repairStream(kind: 'text' | 'thinking', authoritative: string): void {
-    const seen = kind === 'text' ? this.streamText : this.streamThinking;
-    // 判定（相等 / 非前缀 / 只补尾巴）落在 piStreamRepair.ts —— 「不拼接错字」那条
-    // 反例在那边有对应用例，适配器只负责留痕与落状态。
-    const decision = decidePiStreamRepair(seen, authoritative);
-    if (decision.kind === 'noop') return;
-    if (decision.kind === 'mismatch') {
-      compatAudit.record('pi', 'protocol-mismatch', `${kind}-end-not-prefix`, {
-        seen: decision.seenLength,
-        authoritative: decision.authoritativeLength,
-      });
-      if (!this.streamRepairNoticed) {
-        this.streamRepairNoticed = true;
-        this.kernel.ingest(
-          decodePiNoticeFrame(
-            this.turnId,
-            L(
-              'Pi 返回的正文与已显示内容不一致，已保留已显示内容（不拼接错字）',
-              'Pi returned text that does not match what was shown; keeping the displayed text (no fabricated splice)',
-            ),
-          ),
-        );
-      }
-      if (kind === 'text') this.streamText = authoritative;
-      else this.streamThinking = authoritative;
-      return;
-    }
-    if (kind === 'text') this.streamText = authoritative;
-    else this.streamThinking = authoritative;
-    this.kernel.ingest(decodePiStreamDeltaFrame(this.turnId, kind, decision.tail));
-  }
-
-  private handleMessageEnd(e: Extract<PiDecodedEventInbound, { kind: 'message_end' }>): void {
-    if (!this.turnActive || !e.isAssistant) return;
-    const accounted = piMessageUsage(
-      e.usageBuckets
-        ? {
-            input: e.usageBuckets.input,
-            output: e.usageBuckets.output,
-            cacheRead: e.usageBuckets.cacheRead,
-            cacheWrite: e.usageBuckets.cacheWrite,
-            totalTokens: e.usageTotals?.total,
-            cost: e.usageCost !== undefined ? { total: e.usageCost } : undefined,
-          }
-        : undefined,
-    );
-    if (accounted.countable && accounted.breakdown) {
-      this.turnUsage.add(accounted.breakdown, { calls: 1, model: e.messageModel });
-      this.turnUsage.clearInFlight();
-      this.streamUsage = undefined;
-      if (accounted.totals) this.contextUsed = accounted.totals.total;
-      if (accounted.costUsd !== undefined) this.sessionCostUsd += accounted.costUsd;
-      this.kernel.ingest(decodePiUsageFrame(this.contextUsed, this.contextMax, this.sessionCostUsd));
-    }
-    if (e.text) this.repairStream('text', e.text);
-    if (e.thinking) this.repairStream('thinking', e.thinking);
-    for (const call of e.toolCalls) {
-      if (this.toolArgs.has(call.id)) continue;
-      this.emitToolStart(call.id, call.name, call.args);
-    }
-    if (e.stopReason === 'error') {
-      this.turnError = { message: e.errorMessage ?? 'provider error', code: e.rawStopReason };
-    } else {
-      this.turnError = undefined;
-      if (e.stopReason === 'aborted') this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-requested' });
-    }
-  }
-
-  private handleToolStart(e: Extract<PiDecodedEventInbound, { kind: 'tool_execution_start' }>): void {
-    if (!this.turnActive || !e.toolCallId || !e.toolName) return;
-    this.emitToolStart(e.toolCallId, e.toolName, e.args, e.parentToolCallId);
-    this.turnWatchdog.holdTool(e.toolCallId);
-  }
-
-  private emitToolStart(id: string, name: string, args: Record<string, unknown>, _parentToolCallId?: string): void {
-    this.toolArgs.set(id, args);
-    this.kernel.ingest(decodePiToolStartFrame({ turnId: this.turnId, toolCallId: id, toolName: name, args }));
-  }
-
-  private handleToolUpdate(e: Extract<PiDecodedEventInbound, { kind: 'tool_execution_update' }>): void {
-    if (!this.turnActive || !e.toolCallId) return;
-    const now = Date.now();
-    const last = this.toolProgressAt.get(e.toolCallId) ?? 0;
-    if (now - last < TOOL_PROGRESS_MIN_INTERVAL_MS) return;
-    this.toolProgressAt.set(e.toolCallId, now);
-    const updateFrame = decodePiToolUpdateFrame({
-      turnId: this.turnId,
-      toolCallId: e.toolCallId,
-      toolName: e.toolName,
-      partialResult: e.partialResult,
-    });
-    if (!updateFrame) return;
-    this.kernel.ingest(updateFrame);
-    this.turnWatchdog.feed();
-  }
-
-  private handleToolEnd(e: Extract<PiDecodedEventInbound, { kind: 'tool_execution_end' }>): void {
-    if (!this.turnActive || !e.toolCallId) return;
-    this.turnWatchdog.releaseTool(e.toolCallId);
-    this.toolProgressAt.delete(e.toolCallId);
-    this.kernel.ingest(
-      decodePiToolEndFrame({
-        turnId: this.turnId,
-        toolCallId: e.toolCallId,
-        toolName: e.toolName,
-        isError: e.isError,
-        result: e.result,
-      }),
-    );
-    this.turnWatchdog.feed();
-  }
-  private settleToolFromResult(result: unknown): void {
-    if (!isRecord(result)) return;
-    const id = typeof result.toolCallId === 'string' ? result.toolCallId : '';
-    if (!id) return;
-    this.turnWatchdog.releaseTool(id);
-    const name = typeof result.toolName === 'string' ? result.toolName : undefined;
-    this.kernel.ingest(
-      decodePiToolEndFrame({
-        turnId: this.turnId,
-        toolCallId: id,
-        toolName: name,
-        isError: result.isError === true,
-        result,
-      }),
-    );
+  getDialectCensus(): DialectCensusSnapshot {
+    return this.dialectCensus.snapshot();
   }
 
   // ---------------------------------------------------------------- 附件
