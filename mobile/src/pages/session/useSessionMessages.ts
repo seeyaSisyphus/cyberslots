@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { useForeground } from '../../hooks/useForeground';
-import { PROBE_ALIVE_TIMEOUT_MS } from '../../rpc/client';
 import type { EngineInfo, RemoteMessage, RemoteQueuedItem } from '../../rpc/protocol';
 import { useDispatchAbortedEffect } from '../../store/dispatchAborted';
 import {
@@ -53,6 +52,7 @@ import {
   OLDER_CHUNK,
   REFETCH_DELAYS,
   REFRESH_TAIL,
+  SYNC_PILL_DELAY_MS,
   TIMEOUT_FALLBACK_MATCH_AFTER_MS,
   TIMEOUT_FALLBACK_MATCH_BEFORE_MS,
   scrollCache,
@@ -92,7 +92,7 @@ export interface UseSessionMessagesResult {
   loadAllOlder: (opts?: { auto?: boolean }) => Promise<void>;
   startInitialLoad: () => Promise<void>;
   refetch: (expectId?: string) => Promise<boolean>;
-  syncForeground: () => Promise<boolean>;
+  syncForeground: (opts?: { silentGrace?: boolean }) => Promise<boolean>;
   refetchLadder: (expectId: string) => Promise<void>;
   loadUserImages: (ids: string[]) => Promise<void>;
 }
@@ -557,12 +557,22 @@ export function useSessionMessages({
   /** 锁屏/后台回前台对账：先等连接恢复，再重拉当前会话尾部窗口。
    *  成功后静默更新（贴底态继续贴底，离底态保持原位置）；超时/失败把顶部
    *  同步胶囊切换成可点击重试，不弹窗打断用户。 */
-  const syncForeground = useCallback(async (): Promise<boolean> => {
+  const syncForeground = useCallback(async (opts?: { silentGrace?: boolean }): Promise<boolean> => {
     if (foregroundSyncBusyRef.current) return false;
     foregroundSyncBusyRef.current = true;
     const runId = ++foregroundSyncRunRef.current;
     const gen = sessionGenRef.current;
-    setSyncState('syncing');
+    let pillTimer: ReturnType<typeof setTimeout> | undefined;
+    if (opts?.silentGrace) {
+      pillTimer = setTimeout(() => {
+        if (runId !== foregroundSyncRunRef.current || gen !== sessionGenRef.current || document.visibilityState !== 'visible') {
+          return;
+        }
+        setSyncState('syncing');
+      }, SYNC_PILL_DELAY_MS);
+    } else {
+      setSyncState('syncing');
+    }
     let kickedInitial = false;
     try {
       for (let attempt = 0; attempt < FOREGROUND_SYNC_MAX_ATTEMPTS; attempt++) {
@@ -577,13 +587,15 @@ export function useSessionMessages({
           continue;
         }
         // ready 也可能是僵尸 socket（锁屏挂起后常见）：先短探活再拉尾窗，
-        // 避免请求在黑洞里耗满 20s；探死立即重建，下一轮等 ready 重试。
-        const alive = await client.probeAlive(PROBE_ALIVE_TIMEOUT_MS);
+        // 避免请求在黑洞里耗满 20s；探死立即重建（若仍处于 ready 才由本环补踢），下一轮等 ready 重试。
+        const alive = await client.probeAlive(client.foregroundProbeTimeoutMs());
         if (runId !== foregroundSyncRunRef.current || gen !== sessionGenRef.current || document.visibilityState !== 'visible') {
           return false;
         }
         if (!alive) {
-          client.forceReconnect();
+          if (useRemoteStore.getState().connState === 'ready') {
+            client.forceReconnect('probe-dead');
+          }
           await new Promise((r) => setTimeout(r, FOREGROUND_SYNC_RETRY_MS));
           continue;
         }
@@ -597,17 +609,20 @@ export function useSessionMessages({
         }
         const ok = await refetch();
         if (ok) {
+          clearTimeout(pillTimer);
           setSyncState('idle');
           return true;
         }
         await new Promise((r) => setTimeout(r, FOREGROUND_SYNC_RETRY_MS));
       }
       if (runId === foregroundSyncRunRef.current && gen === sessionGenRef.current && document.visibilityState === 'visible') {
+        clearTimeout(pillTimer);
         foregroundAutoRetryAtRef.current = Date.now();
         setSyncState('error');
       }
       return false;
     } finally {
+      clearTimeout(pillTimer);
       if (runId === foregroundSyncRunRef.current) foregroundSyncBusyRef.current = false;
     }
   }, [foregroundAutoRetryAtRef, foregroundSyncBusyRef, foregroundSyncRunRef, refetch, sessionGenRef, startInitialLoad, tailLoadedRef]);
@@ -833,7 +848,9 @@ export function useSessionMessages({
   // 后不会因为 WebSocket 还在重连而漏掉最新内容。
   // 回前台三通道对账（含飞行模式恢复的 online —— 此前缺这一通道）；
   // 切后台则就地取消在途对账。
-  useForeground(syncForeground, {
+  useForeground(() => {
+    void syncForeground({ silentGrace: true });
+  }, {
     onHidden: () => {
       foregroundSyncRunRef.current += 1;
       foregroundSyncBusyRef.current = false;
