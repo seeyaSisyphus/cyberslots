@@ -155,18 +155,19 @@ describe('RaceStatsTracker 抽取后的门面 parity', () => {
   });
 });
 
-/** 写权唯一：编排器源码不得直接赋值 stageAt / stats（唯一写者在 raceStatsTracker）。 */
-const STATE_ASSIGN = /(\bstageAt|\bstats)\s*=(?!=)/;
+/** 写权唯一：编排器源码不得直接赋值 stageAt / roleAt / stats（唯一写者在 raceStatsTracker）。 */
+const STATE_ASSIGN = /(\bstageAt|\broleAt|\bstats)\s*=(?!=)/;
 const ORCHESTRATOR_SRC = readFileSync(new URL('./RaceOrchestrator.ts', import.meta.url), 'utf8');
 
 describe('状态写权唯一（契约 448）', () => {
-  it('RaceOrchestrator.ts 不含 stageAt / stats 直接赋值', () => {
+  it('RaceOrchestrator.ts 不含 stageAt / roleAt / stats 直接赋值', () => {
     expect(ORCHESTRATOR_SRC).not.toMatch(STATE_ASSIGN);
   });
 
   it('静态断言自带反例（能红）', () => {
     expect(STATE_ASSIGN.test('g.stats = {};')).toBe(true);
     expect(STATE_ASSIGN.test('g.stageAt = Date.now();')).toBe(true);
+    expect(STATE_ASSIGN.test('g.roleAt = {};')).toBe(true);
     // 读路径与事件载荷不是赋值：不得误报。
     expect(STATE_ASSIGN.test("this.host.emit(g.id, { type: 'race.stats', stats: g.stats });")).toBe(false);
     expect(STATE_ASSIGN.test('const startedAt = g.stageAt;')).toBe(false);

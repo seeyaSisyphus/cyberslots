@@ -1,8 +1,8 @@
 /**
  * RaceStatsTracker — 赛马计时/用量记账叶子模块（契约 448：状态所有权唯一）。
  *
- * 它是 `RaceGroup.stageAt` 与 `RaceGroup.stats` 的**唯一写入者**：编排器只保留
- * 同名的单行委托，服务内不得再出现 `g.stageAt =` / `g.stats =` 赋值（门面测试
+ * 它是 `RaceGroup.stageAt`、`RaceGroup.roleAt` 与 `RaceGroup.stats` 的**唯一写入者**：编排器只保留
+ * 同名的单行委托，服务内不得再出现 `g.stageAt =` / `g.roleAt =` / `g.stats =` 赋值（门面测试
  * 有静态断言）。叶子纪律：只依赖 `@shared` 类型与纯工具，不 import electron /
  * SessionManager / 具体引擎适配器 —— 宿主能力经 {@link RaceStatsHost} 注入。
  *
@@ -34,6 +34,7 @@ function mergeRoleDurations(
 }
 
 function roleForSession(g: RaceGroup, sessionId: string): RaceRole | undefined {
+  if (g.sessions.preJudge === sessionId) return 'preJudge';
   for (const role of RACE_ROLES) {
     if (g.sessions[role] === sessionId) return role;
   }
@@ -74,6 +75,7 @@ export class RaceStatsTracker {
       this.roleWindows.delete(g.id);
       this.busySince.delete(g.id);
       g.stageAt = undefined;
+      delete g.roleAt;
     }
   }
 
@@ -123,8 +125,9 @@ export class RaceStatsTracker {
     };
   }
 
-  /** 开一个角色级回合耗时窗：回合结束/中止时将该角色在本阶段本次运行的时长
-   *  累加进 `g.stats[stage].roleDurations[role]`（阶段并集 `durationMs` 不重复计）。 */
+  /** 开一个角色级回合耗时窗：在飞期间维护 `g.roleAt[role]` 供双端实时走针
+   *  （覆盖后台挂起等 drain、接续子回合与防抖收口窗），回合结束/中止时将该角色
+   *  在本阶段本次运行的时长累加进 `g.stats[stage].roleDurations[role]`（阶段并集 `durationMs` 不重复计）。 */
   openRoleTurn(g: RaceGroup, sessionId: string): () => void {
     const stage = g.stage;
     const role = roleForSession(g, sessionId);
@@ -136,6 +139,9 @@ export class RaceStatsTracker {
       this.roleWindows.set(g.id, windows);
     }
     windows.set(id, { startedAt: Date.now(), stage, role });
+    if (this.syncRoleAt(g)) {
+      this.host.emit(g.id, { type: 'race.roleTimer', roleAt: g.roleAt });
+    }
     let closed = false;
     return () => {
       if (closed) return;
@@ -145,8 +151,13 @@ export class RaceStatsTracker {
       if (!cur || !win) return;
       cur.delete(id);
       if (cur.size === 0) this.roleWindows.delete(g.id);
+      const changed = this.syncRoleAt(g);
       const ms = Math.max(0, Date.now() - win.startedAt);
-      if (ms > 0) this.bump(g, win.stage, { roleDurations: { [win.role]: ms } });
+      if (ms > 0) {
+        this.bump(g, win.stage, { roleDurations: { [win.role]: ms } });
+      } else if (changed) {
+        this.host.emit(g.id, { type: 'race.roleTimer', roleAt: g.roleAt });
+      }
     };
   }
 
@@ -157,6 +168,7 @@ export class RaceStatsTracker {
     this.closeWindows(g);
     this.closeRoleWindows(g);
     if (!this.turnWindows.has(g.id) && g.stageAt !== undefined) g.stageAt = undefined;
+    if (!this.roleWindows.has(g.id) && g.roleAt !== undefined) delete g.roleAt;
   }
 
   /** 进入新阶段：作废旧阶段的在飞窗口与忙区间，落空 stageAt —— 开新阶段时
@@ -167,6 +179,7 @@ export class RaceStatsTracker {
     this.roleWindows.delete(g.id);
     this.busySince.delete(g.id);
     g.stageAt = undefined;
+    delete g.roleAt;
   }
 
   /** 恢复续跑时清表针。**不动在飞窗口**：本进程正在跑的回合归窗口自己所有，
@@ -233,7 +246,29 @@ export class RaceStatsTracker {
       },
     };
     this.host.touch(g);
-    this.host.emit(g.id, { type: 'race.stats', stats: g.stats });
+    this.host.emit(g.id, { type: 'race.stats', stats: g.stats, roleAt: g.roleAt });
+  }
+
+  /** 根据当前在飞 roleWindows 重建 `g.roleAt`（返回是否发生变更）。 */
+  private syncRoleAt(g: RaceGroup): boolean {
+    const prev = g.roleAt;
+    const windows = this.roleWindows.get(g.id);
+    if (!windows || !isWorkStage(g.stage)) {
+      delete g.roleAt;
+      return prev !== undefined;
+    }
+    const next: Partial<Record<RaceRole, number>> = {};
+    for (const win of windows.values()) {
+      if (win.stage !== g.stage) continue;
+      const cur = next[win.role];
+      if (cur === undefined || win.startedAt < cur) next[win.role] = win.startedAt;
+    }
+    if (Object.keys(next).length > 0) {
+      g.roleAt = next;
+      return true;
+    }
+    delete g.roleAt;
+    return prev !== undefined;
   }
 
   /** 关并结算所有在飞的角色耗时窗（settleStage 调用）。 */
@@ -241,6 +276,8 @@ export class RaceStatsTracker {
     const windows = this.roleWindows.get(g.id);
     if (!windows) return;
     this.roleWindows.delete(g.id);
+    const hadRoleAt = g.roleAt !== undefined;
+    delete g.roleAt;
     const now = Date.now();
     const byStage = new Map<RaceWorkStage, Partial<Record<RaceRole, number>>>();
     for (const win of windows.values()) {
@@ -252,6 +289,10 @@ export class RaceStatsTracker {
         byStage.set(win.stage, bucket);
       }
       bucket[win.role] = (bucket[win.role] ?? 0) + ms;
+    }
+    if (byStage.size === 0) {
+      if (hadRoleAt) this.host.emit(g.id, { type: 'race.roleTimer', roleAt: undefined });
+      return;
     }
     for (const [stage, roleDurations] of byStage) {
       this.bump(g, stage, { roleDurations });

@@ -23,6 +23,7 @@ import { PastedImageTray } from '../PastedImageTray';
 import { UserBubbleCompactContext } from '../stream/leaves/userBubbleCompactContext';
 import { sliceRepairRound } from '@shared/raceTranscript';
 import { sliceInheritedHistory, type RaceHandoverReceipt } from '@shared/raceContext';
+import { isWorkStage, roleStageAccumulatedMs, type RaceRole } from '@shared/race';
 import { isRaceRoleBackgroundPending, isRaceSessionBusy } from '@shared/raceMemberStatus';
 import { fmtElapsed } from '@shared/format';
 import { findPendingRequest } from '../mission/SessionCard';
@@ -149,6 +150,26 @@ export default function RaceLane({
       ? Object.values(s.races).some((r) => !r.interrupted && r.stage !== 'done' && r.bgDrainSessions?.includes(sessionId))
       : false,
   );
+  const roleSettledMs = useRaceStore((s) => {
+    if (!sessionId) return 0;
+    for (const r of Object.values(s.races)) {
+      if (!isWorkStage(r.stage)) continue;
+      for (const [role, sid] of Object.entries(r.sessions) as [RaceRole, string | undefined][]) {
+        if (sid === sessionId) return roleStageAccumulatedMs(r.stats, r.stage, role);
+      }
+    }
+    return 0;
+  });
+  const roleLiveStart = useRaceStore((s) => {
+    if (!sessionId) return undefined;
+    for (const r of Object.values(s.races)) {
+      if (r.interrupted || !isWorkStage(r.stage)) continue;
+      for (const [role, sid] of Object.entries(r.sessions) as [RaceRole, string | undefined][]) {
+        if (sid === sessionId) return r.roleAt?.[role];
+      }
+    }
+    return undefined;
+  });
   const backgroundPending = bgDrain || isRaceRoleBackgroundPending(sessionId, undefined, bgPending, bgTasks);
   const busy = running && !!sessionId && isRaceSessionBusy(status, backgroundPending);
   const done = finished ?? !running;
@@ -175,17 +196,25 @@ export default function RaceLane({
     return () => window.clearTimeout(t);
   }, [settling]);
   const showBusy = busy || graceBusy;
-  // 当前回合实时用时：优先消费 chatStore idle→busy 盖章的 turnStartedAt（启动/首字节前
-  // 空窗期即刻起步）；若缺失（回看/单测未种入 turnStartedAt），再回落到消息组起点。
+  // 当前角色实时用时：优先取 RaceStatsTracker 的阶段角色累计 + roleAt 在飞窗（覆盖后台挂起等 drain 与接续子回合）；
+  // 单测独立挂载无 raceStore 记录时，回落 chatStore.turnStartedAt 或消息组起点（跳过尾部已落盘的中间 turn_end）。
   const messageTurnStart = useMemo(() => {
-    for (let i = scopedMessages.length - 1; i >= 0; i--) {
+    let end = scopedMessages.length - 1;
+    while (end >= 0 && scopedMessages[end]?.kind === 'turn_end') end--;
+    for (let i = end; i >= 0; i--) {
       if (scopedMessages[i]?.kind === 'turn_end') return scopedMessages[i + 1]?.createdAt;
     }
     // 首个真实回合还没有边界时，从该回合首条新消息起算；绝不回落宿主时间。
-    return scopedMessages[0]?.createdAt;
+    return end >= 0 ? scopedMessages[0]?.createdAt : undefined;
   }, [scopedMessages]);
   const turnStart = storeTurnStart ?? messageTurnStart;
   const [now, setNow] = useState(() => Date.now());
+  const elapsedMs =
+    roleLiveStart !== undefined || roleSettledMs > 0
+      ? roleSettledMs + (roleLiveStart !== undefined ? Math.max(0, now - roleLiveStart) : 0)
+      : turnStart !== undefined
+        ? Math.max(0, now - turnStart)
+        : undefined;
   useEffect(() => {
     if (!showBusy) return;
     setNow(Date.now());
@@ -277,8 +306,8 @@ export default function RaceLane({
             ) : showBusy ? (
               <>
                 <BrandSpinner size={11} color="var(--accent)" /> {t('raceLaneRunning')}
-                {turnStart !== undefined && (
-                  <span className="tabular-nums">· {fmtElapsed(now - turnStart)}</span>
+                {elapsedMs !== undefined && (
+                  <span className="tabular-nums">· {fmtElapsed(elapsedMs)}</span>
                 )}
                 {onStop && sessionId && (
                   <Tip content={cancelling ? t('stopping') : t('raceLaneStopTitle')}>

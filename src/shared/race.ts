@@ -804,6 +804,10 @@ export interface RaceGroup {
   designateComment?: string;
   /** 运行时（不落盘）：主进程 `RaceManager.awaitingBgDrain` 正在等后台任务 drain 收尾的角色会话 id。 */
   bgDrainSessions?: string[];
+  /** 运行时（不落盘）：当前阶段在飞角色回合的起点时间戳（ms epoch），由 `RaceStatsTracker` 唯一维护，
+   *  覆盖整轮 `runTurn`（含引擎启动、`turn.ended(backgroundPending=true)` 后台挂起等 drain、
+   *  接续子回合与防抖收口窗），关窗落账 `roleDurations` 时原子清除。 */
+  roleAt?: Partial<Record<RaceRole, number>>;
   createdAt: number;
   updatedAt: number;
 }
@@ -884,8 +888,10 @@ export type RaceEvent =
   /** 修复回环台账更新（整表替换 —— 每轮修复起止/表态/重审都会改表，
    *  逐字段增量事件会让渲染层重复实现一遍合并规则，得不偿失）。 */
   | { type: 'race.repair'; repairHistory: RaceRepairRound[] }
-  /** 阶段用时/token 统计更新（阶段收尾或角色回合记账时推送）。 */
-  | { type: 'race.stats'; stats: RaceStats }
+  /** 阶段用时/token 统计更新（阶段收尾或角色回合记账时推送；伴随 `roleAt` 原子同步角色在飞表针）。 */
+  | { type: 'race.stats'; stats: RaceStats; roleAt?: Partial<Record<RaceRole, number>> }
+  /** 角色级计时窗起停（单角色开始/结束本阶段运行窗，不含阶段飘字副作用）。 */
+  | { type: 'race.roleTimer'; roleAt?: Partial<Record<RaceRole, number>> }
   /** 角色回合后台挂起等待 drain 状态变化（awaiting=true 时客户端应维持「运行中」）。 */
   | { type: 'race.bgDrain'; sessionId: string; awaiting: boolean }
   /** Recoverable orchestration error (a role failed, etc.). */

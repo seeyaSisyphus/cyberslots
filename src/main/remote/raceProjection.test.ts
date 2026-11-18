@@ -520,4 +520,47 @@ describe('raceProjection · 角色与阶段单调计时投影', () => {
     // interrupted 停表，stageElapsedMs 只保留已结算值
     expect(r.stageElapsedMs).toBe(45_000);
   });
+
+  it('★ 后台挂起等 drain（session idle + TurnClock 已清空）与自起接续回合期间，优先按 g.roleAt 持续投影角色级用时（不丢表、不归零）', () => {
+    const now = Date.now();
+    // 复现真实故障：交叉反驳已跑 16m42s（1_002_000ms），选手 A（antigravity）前台子回合先收尾
+    // 进入 bgDrainSessions（session.status='idle'，TurnClock 已清空返回 undefined），
+    // 选手 B（claude）仍在单回合运行中。两名选手都必须持续投影 16m42s 耗时。
+    const gDrain = makeRace({
+      stage: 'rebuttal',
+      sessions: { racerA: 'sA', racerB: 'sB' },
+      bgDrainSessions: ['sA'],
+      stageAt: now - 1_002_000,
+      roleAt: { racerA: now - 1_002_000, racerB: now - 1_002_000 },
+    });
+    const sessionsDrain = {
+      ...sessionsMock({}, [meta('sA', 'idle'), meta('sB', 'running')]),
+      turnElapsedFor: (sid: string) => (sid === 'sB' ? { id: 'sB:1', ms: 1_002_000 } : undefined),
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+
+    const rDrain = toRemoteRaceGroup(gDrain, sessionsDrain);
+    expect(rDrain.roleViews.racerA?.backgroundPending).toBe(true);
+    expect(rDrain.roleViews.racerA?.stageRoleDurationMs).toBeGreaterThanOrEqual(1_002_000);
+    expect(rDrain.roleViews.racerA?.stageRoleDurationMs).toBeLessThan(1_005_000);
+    expect(rDrain.roleViews.racerA?.turnElapsedMs).toBeGreaterThanOrEqual(1_002_000);
+    expect(rDrain.roleViews.racerA?.turnClockId).toContain('racerA:');
+    expect(rDrain.roleViews.racerB?.stageRoleDurationMs).toBeGreaterThanOrEqual(1_002_000);
+
+    // 子代理回传后自起接续第 2 子回合：TurnClock 从 5s 重新盖章，而 runTurn 尚未落账 roleDurations；
+    // 投影必须保持 roleAt 整轮时长（~10m05s），绝不能跌回 5s。
+    const gCont = makeRace({
+      stage: 'rebuttal',
+      sessions: { racerA: 'sA', racerB: 'sB' },
+      stageAt: now - 605_000,
+      roleAt: { racerA: now - 605_000, racerB: now - 605_000 },
+    });
+    const sessionsCont = {
+      ...sessionsMock({}, [meta('sA', 'running'), meta('sB', 'running')]),
+      turnElapsedFor: (sid: string) =>
+        sid === 'sA' ? { id: 'sA:cont-2', ms: 5_000 } : { id: 'sB:1', ms: 605_000 },
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+
+    const rCont = toRemoteRaceGroup(gCont, sessionsCont);
+    expect(rCont.roleViews.racerA?.stageRoleDurationMs).toBeGreaterThanOrEqual(605_000);
+  });
 });

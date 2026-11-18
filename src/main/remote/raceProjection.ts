@@ -63,8 +63,19 @@ function roleView(
           sessions.backgroundTasksSnapshot?.(sessionId)?.tasks,
         )
       : false;
+  const finished = raceRoleFinished(g, role, g.stage);
   const active = raceRoleActive(g, role, g.stage);
-  const turnClock = active && !g.interrupted && sessionId ? sessions.turnElapsedFor?.(sessionId) : undefined;
+  // 角色级在飞时长真源优先取 RaceStatsTracker 的 roleAt（覆盖整轮 runTurn：含冷启动、
+  // turn.ended(backgroundPending=true) 后台挂起等 drain、接续子回合与防抖收口窗，
+  // 不会因前台子回合落 idle 清空 TurnClock 而丢表或归零）；未开 roleAt 窗（如单测直调）回落 TurnClock。
+  const canTick = active && !finished && !g.interrupted && meta?.status !== 'error' && meta?.status !== 'closed';
+  const roleStartedAt = canTick ? g.roleAt?.[role] : undefined;
+  const roleClock =
+    roleStartedAt != null
+      ? { ms: Math.max(0, Date.now() - roleStartedAt), id: `${g.id}:${g.stage}:${role}:${roleStartedAt}` }
+      : undefined;
+  const sessionTurnClock = canTick && sessionId ? sessions.turnElapsedFor?.(sessionId) : undefined;
+  const turnClock = roleClock ?? sessionTurnClock;
   const settledRoleMs = roleStageAccumulatedMs(g.stats, g.stage, role);
   const stageRoleDurationMs =
     turnClock || settledRoleMs > 0 ? settledRoleMs + (turnClock?.ms ?? 0) : undefined;
@@ -74,7 +85,7 @@ function roleView(
     // 态势判据一律走 @shared/raceRoleState（与桌面 RacePitWall/RaceStatusPill
     // 同源）：done 恒冲线、在飞工具补「…」都只在那里定义一次。
     activity: raceLatestActivity(messages) ?? undefined,
-    finished: raceRoleFinished(g, role, g.stage),
+    finished,
     active,
     failed: role === 'preJudge' && preJudgeFailed(g) ? true : undefined,
     contextHandover: handover,
