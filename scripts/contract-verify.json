@@ -2256,6 +2256,22 @@
         "mobile/src/pages/ArchivePage.tsx",
         "src/shared/sessionTree.ts"
       ]
+    },
+    "609": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/services/attachments.test.ts",
+        "mobile/src/services/images.test.ts",
+        "mobile/src/pages/SessionPage.fileChips.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/services/attachments.ts",
+        "mobile/src/services/images.ts",
+        "mobile/src/hooks/useDocumentDrafts.ts",
+        "mobile/src/components/SideChatOverlay.tsx",
+        "mobile/src/components/RaceFireSheet.tsx",
+        "mobile/src/components/RaceLaneSheet.tsx"
+      ]
     }
   }
 }

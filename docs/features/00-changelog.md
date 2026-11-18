@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-18 追加（手机端「添加文件」选到图片不再报格式不支持 —— 文档入口按类型自动分流进图片草稿桶 · 五处入口同源接线 · 伪装媒体仍拒收，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-68-mobile-image-attachments.md](04-features/04-68-mobile-image-attachments.md)）**：手机端 ＋ 菜单「添加文件」（系统文件管理器）里选到图片被提示「不支持该文件类型」，同一张图走「相册图片」通道正常。判据：**功能设计遗漏** —— 「添加文件」的 `DRAFT_DOCUMENT_ACCEPT` 为防 Android 把文档选择器劫持成 Photo Picker 而只列非媒体 MIME（契约 468），但文件管理器里仍能选到图片，`addDocumentFiles` 又只放行 `'document'`；桌面端单入口内部按 `IMAGE_RE` 自动分流，手机端漏了对齐。与引擎无关（拦在入草稿阶段，任何引擎都到不了）。
+> - **① 共享判据**：`isRoutableImageFile`（`mobile/src/services/images.ts`）—— 白名单 `'image'` 放行、`'document'` 不放行，其余只认可转码图片扩展名或无扩展名 `image/*`，伪装成 `image/*` 的 `.exe` / `.zip` 一律拒收。
+> - **② 入口分流**：`addDocumentFiles` 新增可选 `imageTarget`，先拆图片整批交 `addImageFiles`（canvas 压缩 + 引擎感知配额），其余仍走文档白名单 / 张数 / 体积判据；只选图片时不再误报也不占文档额度。
+> - **③ 五处接线**：主会话 ＋ 菜单与长文放大框（`useDocumentDrafts`）、分支对话 `SideChatOverlay`、赛马发起 `RaceFireSheet`（6 张 / ≤5MiB）、赛马泳道引导 `RaceLaneSheet`（按泳道引擎配额）各接自己的图片草稿。
+> - **④ 解码兜底**：`img.onerror` 原字节直读只对 png/jpeg/gif/webp 开放，`heic` / `bmp` 等解不出 JPEG 就撤下并提示；临时 `blob:` 预览同帧回收。
+> - **⑤ 验证**：定向 5 文件 **86 例全绿**；`npm run typecheck` 四段 + 全链静态门禁 exit 0；按契约 417 **未跑全量**；真机 PWA **待用户实测**。
+> - **行为口诀**：**「文件管理器选到图，自动换桶去压缩；伪装的媒体照样拒，解不出的格式不留痕」**（契约 609）。
+>
+> 最后更新：2026-11-18（**手机端「添加文件」图片自动分流** —— 五处入口同源接线 · 伪装媒体仍拒收 · 定向 5 文件 86 例全绿，待用户实测）
+
 > 🆕 **2026-11-18 追加（双端归档页分组与排序基准统一 —— 位置组平级按序混排不再静态置顶工作区 · 分组 / 平铺双视图 · 大列表渐进分页不缩水组全选 · 行末相对时间随排序基准联动，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-137-mobile-and-desktop-archived-sessions-management-and-performance-parity.md](04-features/04-137-mobile-and-desktop-archived-sessions-management-and-performance-parity.md) §3.10）**：用户截图反馈桌面「已归档会话」在「最近归档」下，近期归档的项目组却排在几批 22 天前的 Workspace 组之后，组内还出现 `8d` 排在 `7d` 之前、排序下拉两个箭头。判据：**功能设计遗漏（收口补齐）** —— 桌面 `ArchivedView` 的 `groupArchived` 把组切成 Workspace → Project → Chats 三段硬拼，Workspace 组按 `settings.workspaces` 静态配置顺序遍历、无视 `sortMode`，而手机端 `ArchivePage` 早已复用 `@shared/sessionTree` 的 `groupSessionsByPosition`；排序只对齐了组内会话、没对齐组间容器，行末时间也恒取 `updatedAt` 与排序基准脱钩。落地：
 > - **① 分组收口**：`buildArchivedGroups` 直接调 `groupSessionsByPosition`（`projectKeyOf: sessionProjectKey`），组序由组内排首位的会话决定，标题正 / 倒序时组间同步按组名（`numeric` + `base`）；新增共享 `matchesPositionGroup`，让「清空本组」实时快照、批量勾选与分组渲染共用同一成员谓词（孤儿 `workspaceId` 降级 cwd、worktree 归源仓库）。
 > - **② 分组 / 平铺双视图**：工具栏 Folder / List 分段按钮（i18n `viewFolders` / `viewFlat`），默认分组；平铺按所选排序全局一维顺排并在行首挂归属徽标（workspace 名 / 项目基名 / 聊天，遵守契约 47 不外泄 chat 临时 scratch 目录）；「全部折叠 / 展开」只在分组且组数 > 1 时出现。
