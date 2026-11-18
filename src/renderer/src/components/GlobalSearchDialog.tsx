@@ -656,7 +656,7 @@ export default function GlobalSearchDialog({
                   className="flex flex-col rounded-2xl border border-line/40 bg-bg-panel/30 p-2.5 transition"
                 >
                   {/* 会话卡片头部：可折叠分组是折叠/展开开关；只有标题命中的分组即打开对话 */}
-                  <Tip content={foldable ? groupAction : `${meta.title}：${groupAction}`}>
+                  <Tip content={foldable ? groupAction : `${meta.title}${t('punctColon')}${groupAction}`}>
                     <button
                       type="button"
                       data-hit-index={groupItemIndex}
@@ -665,7 +665,7 @@ export default function GlobalSearchDialog({
                         : handleOpenHit(selectableItems[groupItemIndex]!))}
                       onMouseEnter={() => moveCursorByUser(groupItemIndex)}
                       aria-expanded={foldable ? !collapsed : undefined}
-                      aria-label={`${meta.title}：${groupAction}`}
+                      aria-label={`${meta.title}${t('punctColon')}${groupAction}`}
                       className={`mb-1.5 flex w-full items-center justify-between rounded-lg px-1.5 py-1 text-left transition ${
                         isGroupSelected ? 'bg-bg-hover' : 'hover:bg-bg-hover/60'
                       }`}

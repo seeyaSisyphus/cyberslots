@@ -1728,9 +1728,11 @@ rl.on('line', (line) => {
     services.push(svc1);
     svc1.start();
 
-    // 先手动预热一次，使台账记录 lastWarmedResetsAt = resetAt, plannedWakeAt = resetAt + 1h
+    // 先手动预热一次，使台账记录 lastWarmedResetsAt = resetAt, plannedWakeAt = resetAt + 1h，并标脏槽 2
+    const dirtySpy = vi.spyOn(pool1, 'markSlotDirty');
     await svc1.runNow([2]);
     expect(batchCount).toBe(1);
+    expect(dirtySpy).toHaveBeenCalledWith(2);
 
     // 再次手动点击 runNow：全部通道处于 skipped-cooldown，但 lastRunAt 必须刷新且不重跑 executeBatch
     now += 60_000;

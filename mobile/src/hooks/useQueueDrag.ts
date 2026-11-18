@@ -14,6 +14,7 @@
  * - touchcancel 是手势中止：清态且**不**提交远端；若中途已本地换位，回拉快照复位。
  */
 import { useRef, useState, type MutableRefObject, type TouchEvent } from 'react';
+import { translate } from '../i18n';
 import { haptics } from '../services/haptics';
 import type { QueuedMessage } from '../store/remoteStore';
 
@@ -138,7 +139,7 @@ export function useQueueDrag({
     const item = finalIndex >= 0 ? syncedList[finalIndex] : undefined;
     if (!item || connState !== 'ready' || finalIndex === d.from) return;
     void call('session.moveQueued', { sessionId, id: item.id, to: finalIndex }).catch(() => {
-      showToast('排序未能同步到桌面');
+      showToast(translate('queueReorderUnsynced'));
       void refreshQueuedSnapshot();
     });
   };

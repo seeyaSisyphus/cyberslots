@@ -188,7 +188,7 @@ export function MobileCronTargetTree({
                         <button
                           type="button"
                           onClick={(e) => toggleBranch(m.id, e)}
-                          aria-label={row.childrenCollapsed ? '展开分支' : '折叠分支'}
+                          aria-label={row.childrenCollapsed ? t('expandBranches') : t('collapseBranches')}
                           className="relative flex h-4 w-4 shrink-0 items-center justify-center self-center text-ink-faint transition active:text-ink before:absolute before:-inset-2 before:content-['']"
                         >
                           <ChevronRight
@@ -224,7 +224,7 @@ export function MobileCronTargetTree({
                       <button
                         type="button"
                         onClick={() => onRemove(m.id)}
-                        aria-label="移除"
+                        aria-label={t('remove')}
                         className="relative flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint transition active:opacity-60 before:absolute before:-inset-2 before:content-['']"
                       >
                         <X size={12} />

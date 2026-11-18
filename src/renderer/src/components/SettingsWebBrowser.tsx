@@ -151,7 +151,7 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
         ].filter(Boolean);
         const text = r.ok
           ? (parts.length ? parts.join(' · ') : t('webChromeImportNothing'))
-          : [parts.join(' · '), r.errors.join('；')].filter(Boolean).join(' · ');
+          : [parts.join(' · '), r.errors.join(t('punctSemicolon'))].filter(Boolean).join(' · ');
         setImportMsg({ ok: r.ok, text });
       })
       .catch(() => setImportMsg({ ok: false, text: t('webChromeImportFail') }))

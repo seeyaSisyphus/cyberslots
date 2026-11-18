@@ -164,6 +164,7 @@ export function ContextRing({
 }
 
 function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {
+  const t = useT();
   const trackRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -171,7 +172,7 @@ function EffortSlider({ index, count, onSelect }: { index: number; count: number
   if (count <= 1) {
     return (
       <p className="py-1 text-[11px] text-ink-faint">
-        该模型只有一个思考深度
+        {t('singleEffortLevel')}
       </p>
     );
   }

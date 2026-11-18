@@ -37,6 +37,7 @@ const GLOBAL_IDEMPOTENT_METHODS = new Set([
   'session.listChanged',
   'race.updated',
   'antigravity.warmup',
+  'antigravity.accountsUpdated',
   'xagent.tasksChanged',
 ]);
 

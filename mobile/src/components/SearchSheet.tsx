@@ -374,7 +374,7 @@ export function SearchSheet({
                 inputRef.current?.focus();
               }}
               className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-ink/10 text-ink-soft active:scale-90"
-              aria-label="清空"
+              aria-label={t('clear')}
             >
               <X size={11} />
             </button>
@@ -537,7 +537,7 @@ export function SearchSheet({
               <Search size={20} />
             </div>
             <p className="text-sm font-medium text-ink-soft">{t('noSessionsFound')}</p>
-            <p className="text-xs text-ink-faint">请检查关键词拼写或尝试其他词汇</p>
+            <p className="text-xs text-ink-faint">{t('searchNoResultsHint')}</p>
           </div>
         )}
 
@@ -568,8 +568,8 @@ export function SearchSheet({
                     aria-expanded={foldable ? !collapsed : undefined}
                     aria-label={
                       foldable
-                        ? `${title}：${collapsed ? t('searchGroupExpand') : t('searchGroupCollapse')}`
-                        : `${title}：${t('searchGroupOpen')}`
+                        ? `${title}${t('punctColon')}${collapsed ? t('searchGroupExpand') : t('searchGroupCollapse')}`
+                        : `${title}${t('punctColon')}${t('searchGroupOpen')}`
                     }
                     className="flex w-full items-center justify-between text-left active:opacity-70"
                   >

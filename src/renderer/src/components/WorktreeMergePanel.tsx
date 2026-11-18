@@ -731,7 +731,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
                 <Check size={13} className="shrink-0 self-center text-ok" />
                 <span className="min-w-0 flex-1 truncate text-ui leading-[20px] text-ink">
                   {t('worktreeMergeCommitted', { title: commitOutcome.title })}
-                  <span className="text-ink-faint">（{commitOutcome.hashes}）</span>
+                  <span className="text-ink-faint">{t('punctParenOpen')}{commitOutcome.hashes}{t('punctParenClose')}</span>
                 </span>
               </div>
             )}

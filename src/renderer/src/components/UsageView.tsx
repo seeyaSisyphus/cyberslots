@@ -33,7 +33,7 @@ import {
   Zap,
 } from 'lucide-react';
 
-import { antigravityAccountPoolToOmpQuota, antigravityUsageAccountErrors } from '@shared/antigravity';
+import { antigravityAccountPoolToOmpQuota, antigravityUsageAccountErrors, isAntigravityAccountSlot } from '@shared/antigravity';
 import { formatTrendTickLabel, hourLabel, sameDay, two } from '@shared/dates';
 import type { EngineId, ModelUsageRow, OffpeakTimezone, PricingTier, UsageBucket, UsageStatsResult } from '@shared/types';
 import { windowToDisplay } from '@shared/offpeakWindow';
@@ -141,8 +141,10 @@ export default function UsageView(): JSX.Element | null {
   const {
     pool: antigravityPool,
     refreshing: antigravityRefreshing,
+    refreshingSlot: antigravityRefreshingSlot,
     error: antigravityError,
     refresh: refreshAntigravity,
+    refreshAccount: refreshAntigravityAccount,
   } = useAntigravityAccountPool(open);
 
   const load = useCallback(async (): Promise<void> => {
@@ -373,11 +375,17 @@ export default function UsageView(): JSX.Element | null {
               )}
               {antigravityAccountErrors.length > 0 && (
                 <div role="alert" className="mb-2 text-[11px] text-err">
-                  {antigravityAccountErrors.map((account) => `${antigravitySlotLabel(account.slot)} · ${account.error}`).join('；')}
+                  {antigravityAccountErrors.map((account) => `${antigravitySlotLabel(account.slot)} · ${account.error}`).join(t('punctSemicolon'))}
                 </div>
               )}
               {antigravityQuota && antigravityQuota.accounts.length > 0 && (
-                <OmpAccountsGrid data={antigravityQuota} />
+                <OmpAccountsGrid
+                  data={antigravityQuota}
+                  refreshingSlot={antigravityRefreshingSlot}
+                  onRefreshSlot={(slot) => {
+                    if (isAntigravityAccountSlot(slot)) refreshAntigravityAccount(slot);
+                  }}
+                />
               )}
             </div>
           )}

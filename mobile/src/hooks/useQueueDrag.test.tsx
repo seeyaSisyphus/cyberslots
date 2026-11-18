@@ -10,7 +10,8 @@
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock, beforeAll } from 'vitest';
+import { useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import type { QueuedMessage } from '../store/remoteStore';
 import { useQueueDrag, type QueueDragOptions, type QueueDragState } from './useQueueDrag';
@@ -112,6 +113,11 @@ afterEach(() => {
   api = null;
   host.remove();
   vi.restoreAllMocks();
+});
+
+// 组件/服务文案已接入 i18n：jsdom 的 navigator.language 是 en-US，先把词典钉在中文再断言中文文案。
+beforeAll(() => {
+  useI18nStore.setState({ locale: 'zh' });
 });
 
 describe('useQueueDrag 状态机', () => {

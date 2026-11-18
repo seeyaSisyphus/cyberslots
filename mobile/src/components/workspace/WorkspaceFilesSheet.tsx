@@ -213,7 +213,7 @@ export function WorkspaceFilesSheet({
       });
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
-      setDirErrors((prev) => ({ ...prev, [dir]: rpcErrorMessage(err, '读取目录失败') }));
+      setDirErrors((prev) => ({ ...prev, [dir]: rpcErrorMessage(err, translate('readDirFailed')) }));
     }
   };
 
@@ -248,10 +248,10 @@ export function WorkspaceFilesSheet({
       setGitTruncated(!!gitRes.truncated);
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
-      setTreeError(rpcErrorMessage(err, '读取文件树失败'));
+      setTreeError(rpcErrorMessage(err, translate('readTreeFailed')));
       setDirErrors((prev) => {
         const next = { ...prev };
-        for (const r of roots) if (children[r] === undefined) next[r] = rpcErrorMessage(err, '读取目录失败');
+        for (const r of roots) if (children[r] === undefined) next[r] = rpcErrorMessage(err, translate('readDirFailed'));
         return next;
       });
     } finally {
@@ -360,11 +360,11 @@ export function WorkspaceFilesSheet({
         <div key={`${dir}-loading`} className="flex items-center gap-2 py-1.5 text-[11px]" style={{ paddingLeft: 8 + depth * 14, color: 'var(--ink-faint)' }}>
           {err ? (
             <button onClick={() => void (dirErrors[dir] ? loadDir(dir) : refreshTree())} className="rounded px-1.5 py-0.5" style={{ border: '1px solid var(--line)', color: 'var(--err)' }}>
-              {err}  重试
+              {err}  {translate('retry')}
             </button>
           ) : (
             <>
-              <BrandSpinner size={11} color="var(--accent)" /> 正在读取
+              <BrandSpinner size={11} color="var(--accent)" /> {translate('reading')}
             </>
           )}
         </div>,
@@ -373,7 +373,7 @@ export function WorkspaceFilesSheet({
     if (nodes.length === 0) {
       return [
         <div key={`${dir}-empty`} className="py-1 text-[11px]" style={{ paddingLeft: 8 + depth * 14, color: 'var(--ink-faint)' }}>
-          空目录
+          {translate('emptyDir')}
         </div>,
       ];
     }
@@ -454,7 +454,7 @@ export function WorkspaceFilesSheet({
         setChangesError('');
       } catch (err) {
         if (seq !== changesSeqRef.current) return;
-        setChangesError(rpcErrorMessage(err, '读取变更清单失败'));
+        setChangesError(rpcErrorMessage(err, translate('readChangesFailed')));
       } finally {
         if (seq === changesSeqRef.current) setChangesLoading(false);
       }
@@ -487,17 +487,17 @@ export function WorkspaceFilesSheet({
     return (
       <Sheet open={open} onClose={close} dock dismissable={false} cardClassName="h-[82vh]">
         <div className="flex items-center justify-between px-4 pb-2 pt-3">
-          <span className="text-[13px] font-medium">工作区文件</span>
+          <span className="text-[13px] font-medium">{translate('workspaceFilesTitle')}</span>
           <button
             onClick={close}
             className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
-            aria-label="关闭"
+            aria-label={translate('close')}
           >
             <X size={16} />
           </button>
         </div>
         <div className="flex flex-1 items-center justify-center px-6 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-          当前会话没有绑定工作目录（纯聊天会话不可浏览文件）。
+          {translate('noWorkspaceRoot')}
         </div>
       </Sheet>
     );
@@ -512,12 +512,12 @@ export function WorkspaceFilesSheet({
               onClick={() => requestLeave(() => setDetail(null))}
               className="flex items-center gap-1 rounded-xl bg-bg-panel px-3 py-1.5 text-[12px] font-medium text-ink transition active:scale-95 active:bg-bg-hover"
             >
-              ← 返回
+              {translate('backArrow')}
             </button>
             <button
               onClick={close}
               className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
-              aria-label="关闭"
+              aria-label={translate('close')}
             >
               <X size={16} />
             </button>
@@ -559,7 +559,7 @@ export function WorkspaceFilesSheet({
                   color: tab === 'files' ? 'var(--ink)' : 'var(--ink-faint)',
                 }}
               >
-                文件
+                {translate('tabFiles')}
               </button>
               <button
                 onClick={() => {
@@ -572,7 +572,7 @@ export function WorkspaceFilesSheet({
                   color: tab === 'changes' ? 'var(--ink)' : 'var(--ink-faint)',
                 }}
               >
-                变更{changes.length > 0 ? ` ${changes.length}` : ''}
+                {translate('tabChanges')}{changes.length > 0 ? ` ${changes.length}` : ''}
               </button>
             </div>
             <div className="flex-1" />
@@ -582,14 +582,14 @@ export function WorkspaceFilesSheet({
                 doRefresh();
               }}
               className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
-              aria-label="刷新"
+              aria-label={translate('refresh')}
             >
               <RefreshCw size={14} />
             </button>
             <button
               onClick={close}
               className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
-              aria-label="关闭"
+              aria-label={translate('close')}
             >
               <X size={16} />
             </button>
@@ -599,10 +599,10 @@ export function WorkspaceFilesSheet({
             <div className="flex min-h-0 flex-1 flex-col">
               <div className="flex shrink-0 items-center justify-between px-3 py-1.5">
                 <span className="truncate font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }} title={roots.join('\n')}>
-                  {roots.length > 1 ? `${roots.length} 个项目` : baseName(roots[0] ?? '')}
+                  {roots.length > 1 ? translate('projectsCount', { n: roots.length }) : baseName(roots[0] ?? '')}
                 </span>
-                {gitTruncated && <span className="text-[10px]" style={{ color: 'var(--warn)' }}>git 状态已截断</span>}
-                {treeTruncatedDirs.size > 0 && <span className="text-[10px]" style={{ color: 'var(--warn)' }}>部分目录超 5000 项已截断</span>}
+                {gitTruncated && <span className="text-[10px]" style={{ color: 'var(--warn)' }}>{translate('gitStatusTruncated')}</span>}
+                {treeTruncatedDirs.size > 0 && <span className="text-[10px]" style={{ color: 'var(--warn)' }}>{translate('treeTruncated')}</span>}
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
                 {treeError && (
@@ -612,7 +612,7 @@ export function WorkspaceFilesSheet({
                 )}
                 {treeLoading && children[roots[0]!] === undefined && !treeError ? (
                   <div className="flex items-center gap-2 px-2 py-3 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-                    <BrandSpinner size={12} color="var(--accent)" /> 正在读取目录
+                    <BrandSpinner size={12} color="var(--accent)" /> {translate('readingDir')}
                   </div>
                 ) : roots.length > 1 ? (
                   roots.map((r) => {
@@ -654,18 +654,18 @@ export function WorkspaceFilesSheet({
             <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-4">
               {changesLoading && changes.length === 0 ? (
                 <div className="flex items-center justify-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-                  <BrandSpinner size={13} color="var(--accent)" /> 正在读取变更清单
+                  <BrandSpinner size={13} color="var(--accent)" /> {translate('readingChanges')}
                 </div>
               ) : changesError ? (
                 <div className="py-8 text-center">
                   <div className="mb-3 text-[12px]" style={{ color: 'var(--ink-faint)' }}>{changesError}</div>
                   <button onClick={doRefresh} className="rounded-lg px-3 py-1.5 text-[12px]" style={{ border: '1px solid var(--line)' }}>
-                    重试
+                    {translate('retry')}
                   </button>
                 </div>
               ) : changes.length === 0 ? (
                 <div className="py-8 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-                  暂无 AI 文件变更
+                  {translate('noAiChanges')}
                 </div>
               ) : (
                 <div className="space-y-1.5">
@@ -688,7 +688,7 @@ export function WorkspaceFilesSheet({
                         </span>
                         {c.tracked === false && (
                           <span className="shrink-0 text-[9px]" style={{ color: 'var(--warn)' }}>
-                            无基线
+                            {translate('noBaseline')}
                           </span>
                         )}
                         <DiffStat adds={c.adds} dels={c.dels} ch={statCh} />

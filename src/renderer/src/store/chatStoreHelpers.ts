@@ -5,6 +5,7 @@ import { mergedSubagentRoles } from '@shared/subagentPresets';
 import type { DiffComment, SessionMeta, TurnRetryViewState, UnifiedMessage } from '@shared/types';
 import type { WebAnnotation, WebErrorReport, WebExternalAnnotationPayload } from '@shared/webBrowser';
 
+import { translate } from '../i18n';
 import { removePendingMessage as removePendingMessageFromState } from './pendingMessages';
 import { persistDismissMap } from './dismissMap';
 import type {
@@ -200,7 +201,7 @@ export async function withIpcTimeout<T>(p: Promise<T>, label: string, ms: number
     return await Promise.race([
       p,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label}执行超时，请重试`)), ms);
+        timer = setTimeout(() => reject(new Error(translate('ipcTimeout', { label }))), ms);
       }),
     ]);
   } finally {

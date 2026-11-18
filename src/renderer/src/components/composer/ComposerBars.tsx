@@ -124,13 +124,14 @@ export function EffortSlider({
   onSelect: (i: number) => void;
   value?: string;
 }): JSX.Element {
+  const t = useT();
   const trackRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   if (count <= 1) {
     return (
       <p className="py-1 text-[11px] text-ink-faint">
-        该模型只有一个思考深度
+        {t('singleEffortLevel')}
       </p>
     );
   }

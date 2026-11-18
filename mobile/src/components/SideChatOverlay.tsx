@@ -209,7 +209,7 @@ export default function SideChatOverlay({
       return el ? { start: el.selectionStart, end: el.selectionEnd } : null;
     },
     onError: (message) => {
-      toast(message || '语音识别出错');
+      toast(message || translate('sttError'));
     },
   });
   // 图片附件草稿按分支 id 存 store（切出/重开覆盖层不丢；同 SessionPage 机制）。

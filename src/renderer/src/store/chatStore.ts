@@ -366,7 +366,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     let meta: Awaited<ReturnType<typeof window.cyberslots.sessionCreate>> | undefined;
     try {
       const engineDef = get().settings?.engineDefaults?.[req.engine];
-      meta = await withIpcTimeout(window.cyberslots.sessionCreate(engineDef?.effort ? { ...req, effort: engineDef.effort } : req), '创建会话').catch((err) => {
+      meta = await withIpcTimeout(window.cyberslots.sessionCreate(engineDef?.effort ? { ...req, effort: engineDef.effort } : req), translate('opCreateSession')).catch((err) => {
         // 主进程卡口兜底（预查后被撤信/竞态）：弹信任框重试，不当错误上抛。
         if (String(err?.message ?? err).includes('UNTRUSTED_WORKSPACE')) {
           useTrustStore.getState().requestTrust({ engine: req.engine, cwd: trustCwd, resume: () => get().createSession(req) });
@@ -667,7 +667,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   async forkSession(id) {
     set({ creating: true, creatingEngine: get().sessions.find((s) => s.id === id)?.engine ?? null });
     try {
-      const meta = await withIpcTimeout(window.cyberslots.sessionFork(id), '创建分支');
+      const meta = await withIpcTimeout(window.cyberslots.sessionFork(id), translate('opForkSession'));
       set((s) => ({
         sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
         ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
@@ -691,7 +691,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       // 分支的 plan 隔离与引擎默认思考档由主进程 fork 的 sidechat 路径统一落定
       //（与手机端 sidechat.open 同一条链，见 SessionManager.applySidechatDefaults），
       // 这里只采用返回的最终 meta，不再本地补写 —— 两端各写一份必然漂移。
-      const meta = await withIpcTimeout(window.cyberslots.sessionFork(parentId, { sidechat: true }), '打开侧边对话');
+      const meta = await withIpcTimeout(window.cyberslots.sessionFork(parentId, { sidechat: true }), translate('opOpenSidechat'));
       set((s) => ({
         sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
         ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
@@ -1083,7 +1083,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     }
     set({ creating: true, creatingEngine: engine });
     try {
-      const meta = await withIpcTimeout(window.cyberslots.sessionForkEngine(id, engine, opts), '切换引擎');
+      const meta = await withIpcTimeout(window.cyberslots.sessionForkEngine(id, engine, opts), translate('opSwitchEngine'));
       const inPlace = meta.id === id;
       set((s) => {
         // 输入框草稿（正文/附件/图片）随切换带到新会话：原地换引擎同 id
@@ -1121,7 +1121,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       rlog.error('chat', 'sessionForkEngine ipc failed', { sessionId: id, engine }, err);
       const raw = err instanceof Error ? err.message : String(err);
       const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
-      showToast({ message: `⚠ 切换引擎失败：${(m?.[1] || raw).trim()}`, kind: 'warn' });
+      showToast({ message: translate('switchEngineFailed', { msg: (m?.[1] || raw).trim() }), kind: 'warn' });
     } finally {
       set({ creating: false, creatingEngine: null, engineSwitch: null });
     }
@@ -1152,7 +1152,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     let plan: EngineSwitchPlan | null = null;
     try {
       try {
-        plan = await withIpcTimeout(window.cyberslots.sessionEngineSwitchPlan(id, engine, opts), '切换引擎预检');
+        plan = await withIpcTimeout(window.cyberslots.sessionEngineSwitchPlan(id, engine, opts), translate('opEngineSwitchPrecheck'));
       } catch (err) {
         rlog.error('chat', 'sessionEngineSwitchPlan ipc failed', { sessionId: id, engine }, err);
         const raw = err instanceof Error ? err.message : String(err);
@@ -1687,7 +1687,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       }
       // 引擎拒绝/请求失败必须显性化 — 静默吞掉的话「切模型没反应」无从排查。
       // 但它是**一次性操作反馈**（非会话事实），走瞬态 Toast 而非消息流落盘（契约 306）。
-      showToast({ message: `⚠ 切换模型失败（${modelId}）：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
+      showToast({ message: translate('switchModelFailed', { model: modelId, msg: err instanceof Error ? err.message : String(err) }), kind: 'warn' });
     }
   },
 
@@ -1700,7 +1700,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         // 设置页，主进程同口径也会抛错。这里**不再**替用户写 settings.subagentRoles
         // ——那把「会话内选一个模型」放大成整引擎角色表写入（跨端并发还会回滚另一端），
         // 且内置角色未存过时 map 不到任何行、整表原样写回等于静默无操作。
-        showToast({ message: '该引擎的子代理模型是引擎级设置，请在设置页「子代理角色」中修改', kind: 'warn' });
+        showToast({ message: translate('subagentModelEngineLevel'), kind: 'warn' });
         return;
       }
       const prev = meta.subagentOverrides?.[engine]?.[slug];
@@ -1752,7 +1752,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
             },
           }));
         }
-        showToast({ message: `⚠ 设置子代理模型失败（${slug}）：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
+        showToast({ message: translate('setSubagentModelFailed', { slug, msg: err instanceof Error ? err.message : String(err) }), kind: 'warn' });
       }
     },
 
@@ -1771,7 +1771,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       mutateUi(set, activeSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, current: effective } }));
     } catch (err) {
       // Same as setModel: surface failures without optimistic UI updates.
-      showToast({ message: `⚠ 切换权限模式失败：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
+      showToast({ message: translate('switchModeFailed', { msg: err instanceof Error ? err.message : String(err) }), kind: 'warn' });
       return;
     }
   },
@@ -1794,7 +1794,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       mutateUi(set, activeSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, planMode: effective } }));
     } catch (err) {
       // Same as setMode: surface failures without optimistic UI updates.
-      showToast({ message: `⚠ 切换计划模式失败：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
+      showToast({ message: translate('switchPlanModeFailed', { msg: err instanceof Error ? err.message : String(err) }), kind: 'warn' });
       return;
     }
   },
@@ -1897,7 +1897,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     return runContinueTurn({
       archived: get().sessions.find((m) => m.id === sessionId)?.archived === true,
       native: () => window.cyberslots.sessionContinue(sessionId),
-      fallback: () => get().sendPromptTo(sessionId, '继续'),
+      fallback: () => get().sendPromptTo(sessionId, translate('continuePrompt')),
       onError: (err) =>
         rlog.warn('chat', 'sessionContinue ipc failed', { sessionId, err: String(err) }),
     });

@@ -180,6 +180,7 @@ let pet: PetWindow | undefined;
 let tray: Tray | undefined;
 let settingsStore: SettingsStore | undefined;
 let remote: RemoteService | undefined;
+let unsubAgyPool: (() => void) | undefined;
 /** 真实退出路径标记：用户确认退出或系统关机后置位，窗口 close 不再走「缩到托盘」拦截。 */
 let quitting = false;
 /** 系统关机/重启路径：不再阻塞操作系统，也不弹任务确认。 */
@@ -792,11 +793,16 @@ function startApp(): void {
       settings, sessions, cron: cron!, race, notifications: notificationCenter(),
     });
     const agyRoot = join(app.getPath('userData'), 'antigravity');
+    const agyPool = antigravityAccountPool({ rootDir: agyRoot, cliPath: settings.get().antigravityCliPath });
+    unsubAgyPool = agyPool.onPoolUpdated((snapshot) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.antigravityAccountsUpdated, snapshot);
+      remote?.push('antigravity.accountsUpdated', snapshot);
+    });
     const antigravityWarmup = initAntigravityWarmupService({
       rootDir: agyRoot,
       getSettings: () => settings.get().antigravityWarmup ?? defaultAntigravityWarmupSettings(),
       getCliPath: () => settings.get().antigravityCliPath,
-      getPool: () => antigravityAccountPool({ rootDir: agyRoot, cliPath: settings.get().antigravityCliPath }),
+      getPool: () => agyPool,
       quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
     });
     webBrowser = new WebBrowserService(settings);
@@ -1050,15 +1056,17 @@ function startApp(): void {
             notificationCenter().markReadForKind(env.sessionId, 'question');
             if (ev.type === 'turn.ended') {
               xagent?.onParentTurnEnded(env.sessionId);
-              if (
-                ev.stopReason !== 'error' &&
-                ev.stopReason !== 'cancelled' &&
-                ev.stopReason !== 'interrupted' &&
-                ev.userStopped !== true
-              ) {
-                const meta = sessions?.metaOf(env.sessionId);
-                if (meta && antigravityAccountPoolSupported(meta.engine)) {
-                  antigravityWarmup.noteSlotModelUsed(meta.antigravityAccountSlot ?? 1, ev.resolvedModel ?? meta.modelId);
+              const meta = sessions?.metaOf(env.sessionId);
+              if (meta && antigravityAccountPoolSupported(meta.engine)) {
+                const usedSlot = meta.antigravityAccountSlot ?? 1;
+                agyPool.markSlotDirty(usedSlot);
+                if (
+                  ev.stopReason !== 'error' &&
+                  ev.stopReason !== 'cancelled' &&
+                  ev.stopReason !== 'interrupted' &&
+                  ev.userStopped !== true
+                ) {
+                  antigravityWarmup.noteSlotModelUsed(usedSlot, ev.resolvedModel ?? meta.modelId);
                 }
               }
             }
@@ -1303,6 +1311,8 @@ function startApp(): void {
       race?.dispose();
       cron?.stop();
       disposeAntigravityWarmupService();
+      unsubAgyPool?.();
+      unsubAgyPool = undefined;
       opencodeHost?.stop();
       kapHost?.stop();
       dshHost?.stop();

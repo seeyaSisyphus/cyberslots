@@ -8,6 +8,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { RemoteSessionChangeDiff } from '../../rpc/protocol';
 import { client } from '../../store/remoteStore';
 import { rpcErrorMessage } from '../../rpc/errors';
+import { translate } from '../../i18n';
 import { BrandSpinner } from '../BrandSpinner';
 import { DiffStat } from '../changeStats';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
@@ -34,7 +35,7 @@ export function ChangeDiffView({ sessionId, path, refreshKey }: { sessionId: str
       })
       .catch((err) => {
         if (!alive) return;
-        setError(rpcErrorMessage(err, '读取 diff 失败'));
+        setError(rpcErrorMessage(err, translate('readDiffFailed')));
       })
       .finally(() => {
         if (alive) setLoading(false);
@@ -96,13 +97,13 @@ export function ChangeDiffView({ sessionId, path, refreshKey }: { sessionId: str
       </div>
       {data?.truncated && (
         <div className="shrink-0 bg-warn/10 px-4 py-1.5 text-[11px] text-warn">
-          diff 内容过大，仅显示前后各 512KB。
+          {translate('diffTooLarge')}
         </div>
       )}
       <div className="pv-diff-scroll min-h-0 flex-1 overflow-auto" style={{ background: 'var(--bg-panel)', overscrollBehavior: 'contain' }}>
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-            <BrandSpinner size={14} color="var(--accent)" /> 正在读取 diff
+            <BrandSpinner size={14} color="var(--accent)" /> {translate('readingDiff')}
           </div>
         ) : error ? (
           <div className="px-4 py-8 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>
@@ -110,7 +111,7 @@ export function ChangeDiffView({ sessionId, path, refreshKey }: { sessionId: str
           </div>
         ) : segments && segments.length === 0 ? (
           <div className="px-4 py-8 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-            没有内容差异
+            {translate('noDiff')}
           </div>
         ) : (
           segments?.map((seg, si) =>
@@ -126,7 +127,7 @@ export function ChangeDiffView({ sessionId, path, refreshKey }: { sessionId: str
                   style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}
                 >
                   <span className={`inline-block transition-transform ${expanded.has(si) ? 'rotate-90' : ''}`}></span>
-                  {seg.rows.length} 行未改动
+                  {translate('unchangedLines', { n: seg.rows.length })}
                 </button>
                 {expanded.has(si) && renderRows(seg.rows)}
               </div>

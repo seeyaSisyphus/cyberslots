@@ -50,7 +50,7 @@ import { BrandMark } from '../components/BrandMark';
 import { Ic } from '../components/TurnParts';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
-import { useI18nStore, useT, type MobileMsgKey } from '../i18n';
+import { translate, useI18nStore, useT, type MobileMsgKey } from '../i18n';
 import { resolveEffectiveDshPreset } from '@shared/dshPresets';
 import { haptics } from '../services/haptics';
 
@@ -154,7 +154,7 @@ function groupSessions(
   sorted: SessionSummary[],
   workspaces: ReadonlyArray<WorkspaceRef>,
   sortKey: SessionSortKey,
-  chatLabel = '聊天',
+  chatLabel = translate('groupChatLabel'),
   /** 传全量会话宇宙 = 补齐空组（开关关闭时）；缺省只显示有可见会话的组。 */
   emptyUniverse?: ReadonlyArray<SessionSummary>,
 ): ProjectGroup<SessionSummary>[] {
@@ -788,16 +788,16 @@ export default function HomePage(): JSX.Element {
           setNonGitConfirm({
             cwd: opts.cwd,
             workspaceId: opts.workspaceId,
-            label: targetLabel || opts.cwd?.split(/[\\/]/).filter(Boolean).pop() || '当前目录',
+            label: targetLabel || opts.cwd?.split(/[\\/]/).filter(Boolean).pop() || t('currentFolder'),
           });
         }
         // 其余 worktree 类型化错误（WORKTREE_* 前缀）；旧桌面内部错误码被掩码为
         // -32603 internal_error，此时仅凭本次请求带 worktree 归因到隔离创建失败。
         else if (err.message.startsWith('WORKTREE_') || (opts.worktree && err.code === -32603)) showToast(t('worktreeCreateFailed'));
-        else if (err.code === -32602) showToast('参数无效（工作区可能已被删除）');
-        else showToast('新建失败（引擎可能未安装）');
+        else if (err.code === -32602) showToast(t('createInvalidWorkspace'));
+        else showToast(t('createFailedEngine'));
       } else {
-        showToast('新建失败（连接可能已断开）');
+        showToast(t('createFailedConnection'));
       }
       return false;
     } finally {
@@ -829,7 +829,7 @@ export default function HomePage(): JSX.Element {
       setTrustAsk(null);
       await createSession(opts, targetLabel);
     } catch {
-      showToast('信任确认失败，请重试');
+      showToast(t('trustFailed'));
       setCreatingTarget(null);
     }
   };
@@ -920,7 +920,7 @@ export default function HomePage(): JSX.Element {
             regularSessions,
             workspaces,
             sortKey,
-            isZh ? '聊天' : 'Chats',
+            t('groupChatLabel'),
             hideEmptyGroups ? undefined : treeUniverse,
           )
         : [],
@@ -1393,7 +1393,7 @@ export default function HomePage(): JSX.Element {
                           }}
                         >
                           <span className="min-w-0 flex-1 truncate font-medium">
-                            {sess?.title || a.title || '待审批操作'}
+                            {sess?.title || a.title || t('pendingApprovalItem')}
                           </span>
                           <span className="shrink-0 font-mono text-[10px] text-ink-faint">
                             {a.isQuestion ? (isZh ? '向你提问' : 'Question') : (isZh ? '等待授权' : 'Approval')}
@@ -1546,7 +1546,7 @@ export default function HomePage(): JSX.Element {
     {/* 🔍 搜索按钮 */}
     <button
       onClick={toggleSearch}
-      aria-label="搜索会话"
+      aria-label={t('searchSessions')}
       aria-expanded={searchOpen}
       className="flex h-9 w-9 items-center justify-center rounded-full transition-transform active:scale-90"
       style={{
@@ -1585,7 +1585,7 @@ export default function HomePage(): JSX.Element {
     {/* ✦ 新建对话按钮：金色高光圆钮 */}
     <button
       onClick={openCreate}
-      aria-label="新建对话"
+      aria-label={t('newChat')}
       className="flex h-9 w-9 items-center justify-center rounded-full text-white transition-transform active:scale-90"
       style={{
         background: 'var(--accent)',
@@ -1684,7 +1684,7 @@ export default function HomePage(): JSX.Element {
               className="flex items-center justify-center gap-2 rounded-xl px-3 py-3 text-[12px]"
               style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}
             >
-              {enginesLoading && <BrandSpinner size={13} color="var(--accent)" />} 正在获取引擎…
+              {enginesLoading && <BrandSpinner size={13} color="var(--accent)" />} {t('loadingEngines')}
             </div>
           ) : (
             <EnginePicker
@@ -1704,7 +1704,7 @@ export default function HomePage(): JSX.Element {
         )}
         {trustAsk && (
           <div className="mx-4 mb-3 rounded-xl px-3 py-2.5" style={{ border: '1px solid var(--warn, #d97706)', background: 'var(--bg-input)' }}>
-            <div className="text-[12px] font-medium">目录尚未受信任</div>
+            <div className="text-[12px] font-medium">{t('folderNotTrusted')}</div>
             <div className="mb-2 mt-0.5 break-all font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
               {trustAsk.cwd}
             </div>
@@ -1749,7 +1749,7 @@ export default function HomePage(): JSX.Element {
           >
             {creating ? <BrandSpinner size={14} color="#fff" /> : <StarGlyph size={14} />}
             {creating
-              ? (creatingTarget?.name ? `正在创建「${creatingTarget.name}」…` : '正在创建…')
+              ? (creatingTarget?.name ? t('creatingNamed', { name: creatingTarget.name }) : t('creating'))
               : t('startChat')}
           </button>
         </div>
@@ -1884,7 +1884,7 @@ export default function HomePage(): JSX.Element {
               className="flex items-center justify-center gap-2 rounded-xl px-3 py-3 text-[12px]"
               style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}
             >
-              {enginesLoading && <BrandSpinner size={13} color="var(--accent)" />} 正在获取引擎…
+              {enginesLoading && <BrandSpinner size={13} color="var(--accent)" />} {t('loadingEngines')}
             </div>
           ) : (
             <EnginePicker
@@ -1929,7 +1929,7 @@ export default function HomePage(): JSX.Element {
               )}
               <span className="text-[13px] font-medium">Chat</span>
               <span className="text-center text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-                {creatingTarget?.kind === 'chat' ? '正在创建…' : '不绑定目录的普通聊天'}
+                {creatingTarget?.kind === 'chat' ? t('creating') : t('chatNoFolder')}
               </span>
             </button>
             <button
@@ -1941,7 +1941,7 @@ export default function HomePage(): JSX.Element {
               <Ic name="folder" size={20} />
               <span className="text-[13px] font-medium">Project</span>
               <span className="text-center text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-                浏览并选择一个项目目录
+                {t('browseProjectFolder')}
               </span>
             </button>
             <button
@@ -1968,7 +1968,7 @@ export default function HomePage(): JSX.Element {
             </div>
             {projects.length === 0 ? (
               <div className="rounded-xl px-3 py-2 text-[11.5px]" style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}>
-                暂无项目 — 可用上方 Project 卡浏览电脑文件夹，或等桌面端打开过的项目出现在这里
+                {t('noProjectsHint')}
               </div>
             ) : (
               <div className="grid grid-cols-3 gap-1.5">
@@ -2029,7 +2029,7 @@ export default function HomePage(): JSX.Element {
                         {w.name}
                       </span>
                       <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                        {isThisCreating ? '正在创建…' : `${w.folderCount} 目录`}
+                        {isThisCreating ? t('creating') : t('workspaceFolderCount', { n: w.folderCount })}
                       </span>
                     </button>
                   );
@@ -2040,7 +2040,7 @@ export default function HomePage(): JSX.Element {
 
           {trustAsk && (
             <div className="view-enter rounded-xl px-3 py-2.5" style={{ border: '1px solid var(--warn, #d97706)', background: 'var(--bg-input)' }}>
-              <div className="text-[12px] font-medium">目录尚未受信任</div>
+              <div className="text-[12px] font-medium">{t('folderNotTrusted')}</div>
               <div className="mb-2 mt-0.5 break-all font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
                 {trustAsk.cwd}
               </div>
@@ -2079,8 +2079,8 @@ export default function HomePage(): JSX.Element {
             <BrandSpinner size={13} color="var(--accent)" />{' '}
             <span className="truncate">
               {worktreeOn
-                ? (creatingTarget?.name ? `正在为「${creatingTarget.name}」准备隔离工作区…` : t('worktreePreparing'))
-                : (creatingTarget?.name ? `正在创建「${creatingTarget.name}」…` : '正在创建…')}
+                ? (creatingTarget?.name ? t('preparingWorktreeNamed', { name: creatingTarget.name }) : t('worktreePreparing'))
+                : (creatingTarget?.name ? t('creatingNamed', { name: creatingTarget.name }) : t('creating'))}
             </span>
           </div>
         )}

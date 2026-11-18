@@ -1,5 +1,24 @@
 # 更新记录
 
+> 🆕 **2026-11-19 追加（Antigravity 额度查询与手动切号体验 A+B 平衡 —— 24 小时内参考读数秒先出且只作展示 · 手动/自动刷新改非阻塞逐槽推送 · 脏槽才短周期重查 · 双端单槽刷新与共享快照，详见 [index.md](index.md) 同日条目与 [04-352](04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md) §10）**：用户报「用量里查额度、手动切号时显示额度太慢，体验很差」，选 **A+B 结合**：展示层放宽、探测层更克制。判据：**功能设计遗漏** —— 额度只有「实时 / 空白」两态（>30m 读数不进投影，打开就得等串行 `agy -p /usage`），手动刷新 `wait=true` 阻塞整轮（手机端 60s RPC 超时），且全池 5 分钟无差别重查、双端菜单无共享快照与单槽刷新。落地：
+> - **① 展示与判定分离**：`src/shared/antigravity.ts` 新增 `ANTIGRAVITY_QUOTA_TTL_MS`（30m）/ `ANTIGRAVITY_QUOTA_DISPLAY_MAX_MS`（24h）/ `AntigravityAccountView.staleQuota` / `antigravityDisplayQuota()`；`accountQuotaCache.ts` 的 `resolveSnapshotQuotas()` 产出「实时 `quota` + 参考 `staleQuota`」两态，时钟超前按 `QUOTA_CLOCK_SKEW_MS` 拒绝；自动切号 / failover / Pro 判定仍只认实时 `quota`，`antigravitySessionSwitchOptions()` 对 `quotaStale` 不锁死切号。
+> - **② 非阻塞渐推进**：`queryAll()` 的桌面 IPC 与手机 RPC 调用一律传 `wait=false`（非阻塞）；`accountPool.onPoolUpdated` → IPC `antigravity:accounts-updated` / RPC `antigravity.accountsUpdated`（进 `GLOBAL_IDEMPOTENT_METHODS`）逐槽推送，前端 1.5s 轮询降为兜底。
+> - **③ 单槽刷新**：新增 `refreshSlot()`、IPC `antigravity:account-refresh`、RPC `antigravity.accountRefresh`，目标槽插队串行探针前沿；桌面小窗 / 用量页 / 设置账号卡 / `+` 切号菜单与手机端用量页 / 账号设置 / 切号抽屉均支持按行刷新。
+> - **④ 脏槽探测**：`markSlotDirty()` 由 `turn.ended`（任意终态）与预热收尾触发；`CLEAN_AUTO_FRESH_MS`（30m 干净宽限）/ `DIRTY_RETRY_MIN_MS`（60s 脏防抖）/ `windowCrossedReset()` + `sortProbeSlotsByPriority()`（`prioritySlot` → 非冷却 → 冷却，组内脏槽优先）。
+> - **⑤ 双端共享快照**：新增 `src/shared/antigravityPoolCache.ts`（WeakMap 分桶 + 订阅 + 推送注册），断开 / 切换设备时清桶。
+> - **⑥ 验证**：定向 `npx vitest run` **15 文件 / 231 例全绿**（提交后复跑 8 文件 156 例）；`npm run typecheck` 四段 + 全链静态门禁 exit 0；`rpc-wire` / `ipc-surface` parity 与 `verify:artifacts` 通过；按契约 417 **未跑全量**；**待用户实测**。
+>
+> 最后更新：2026-11-19（**Antigravity 额度查询与手动切号体验 A+B** —— 24h 参考读数先出 · 逐槽渐进推送 · 单槽刷新 · 脏槽 30m/60s 分层探测 · 双端共享快照 · 定向 231 例全绿，待用户实测）
+
+> 🆕 **2026-11-19 追加（英文版界面零中文：双端硬编码中文地毯式清理 + 英文纯净门禁，详见 [index.md](index.md) 与 [04-features/04-101-mobile-i18n-and-light-theme.md](04-features/04-101-mobile-i18n-and-light-theme.md) §5）**：用户贴手机端会话标题菜单截图报「英文版里菜单一半英文一半中文」（`Rename` / `Live view` 英文，`工作区与目录` / `文件与变更` / `终端` / `新建定时任务` / `查看定时任务` / `用量统计` 中文），要求「中文版可以有英文、中文版不改；英文版里不能有中文，地毯式排查清理」。判据：**功能设计遗漏** —— 双端 i18n 只规划了「新增文案走词典」，漏了「存量入口与异常/系统提示一律不得硬编码中文」，且没有任何门禁能发现英文界面里的中文（中文界面看不出来、不报错、不崩）。
+> - **手机端 258 键**（`mobile/src/i18n/{zh,en,types}.ts` + 32 个组件/页面）：会话标题菜单、目录浏览器、定时任务弹层、输入框与队列、终端面板、工作区文件与预览编辑、归档清理、用量统计、工作流行条、各页 toast 与 aria-label。
+> - **桌面渲染层 71 键**（`src/renderer/src/i18n/domains/{files,misc}.ts` + 29 个组件/仓库模块）：文件夹选择器、工作流 Rail、设置页、全局搜索、权限与合流面板、`chatStore` 系统提示（含 `withIpcTimeout` 超时与「继续」发送文案）。
+> - **en 词典残留与标点分流**：`raceSeedTipWhy` 的「约束与不做的事」改英文小节名；`langZh` 英文界面显示 `Chinese (Simplified)`；`composerNewRace` 全角 `＋` 改 ASCII `+`；新增 `punctColon` / `punctParenOpen` / `punctParenClose` / `punctQuoteOpen` / `punctQuoteClose` / `punctListSep` / `punctSemicolon` 按语言分流全角标点。
+> - **门禁**（`test/i18nEnglishPurity.test.ts`，5 例）：en 词典零 CJK、双端 JSX 文本与可见属性零硬编码中文、命令式 DOM 写入同口径、popup 内置小词典 en 分支零 CJK；只放行 `lang === 'zh' ? … : …` 显式语言分支。
+> - **验证**：手机端全量 300 文件 / 2274 例全绿；桌面改动面定向 64 文件 / 377 例全绿；i18n parity + 纯净门禁 11 例全绿；`typecheck:web`（含全链守卫）/ `typecheck:mobile` / `typecheck:tests` 通过；复扫两目录用户可见位置 0 命中；按契约 417 **未跑全量**；**待用户实测**（English 下会话标题菜单应全英文，中文界面文案逐字不变）。
+>
+> 最后更新：2026-11-19（**英文版界面零中文** —— 双端 329 个新键接入 i18n · en 词典残留与全角标点分流 · 新增英文纯净门禁 · 手机端 2274 例 + 桌面定向 377 例全绿，待用户实测）
+
 > 🆕 **2026-11-18 追加（Antigravity 自起续跑的配额/终态通知收尾与后台恢复承接 —— 配额伪装文本不再冒充正常完成 · 通知到达 1.5s 短确认窗 · 终态细节回落 stderr · 自起回合失败可自动切号并按原思考档「继续」，详见 [index.md](index.md) 同日条目与 [04-342](04-features/04-342-antigravity-acp-boundary.md) §21）**：实测事故（会话 `6da478d6`）—— 自起接续回合里工具已走完一步，下一步请求命中额度限制，agy 直接把 `⚠ Individual quota reached…` 当 assistant 文本经 ACP 吐出且不落盘终态 `PLANNER_RESPONSE`；静默窗到期按 `background` 收尾，界面显示完成、无 quota 错误也不自动切号。判据：**功能设计遗漏** —— 终态判据只覆盖用户 prompt 收尾，漏了自起/转录静默窗出口；恢复器也只在显式 prompt 时持有 attempt。落地：
 > - **① 收尾同源**：`antigravityContinuation.ts` 新增 `settleAntigravitySpontaneousTurnStop` / `hasAntigravitySpontaneousStopNotice` / `computeSelfResumedStopNoticeDelay`，quota → `antigravity-quota-exhausted` 错误、终态 → failure log 或 stderr 尾行解析、正常 → `background`；`finishTranscriptTurn` 与静默窗统一走该 helper。
 > - **② 短确认窗**：自起回合尾部已见配额/终态通知时静默窗压到 `min(quietMs, 1500ms)`，`SelfResumedQuietMonitor` 见 `hasStopNotice` 直接 settle，不再干等转录终态行。

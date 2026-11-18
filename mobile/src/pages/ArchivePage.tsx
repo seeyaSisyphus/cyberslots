@@ -25,7 +25,7 @@ import { useSearchReturnStore } from '../services/searchReturn';
 import { ArchiveCleanupSheet } from '../components/ArchiveCleanupSheet';
 import { Ic } from '../components/TurnParts';
 import { haptics } from '../services/haptics';
-import { useI18nStore, useT } from '../i18n';
+import { translate, useI18nStore, useT } from '../i18n';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useScrollRestore } from '../hooks/useScrollRestore';
 
@@ -110,7 +110,7 @@ function readStoredCollapsed(): Record<string, boolean> {
 }
 
 function groupSessions(sorted: SessionSummary[], workspaces: ReadonlyArray<WorkspaceRef>, sortKey: ArchiveSortKey): ProjectGroup<SessionSummary>[] {
-  const result = groupSessionsByProject(sorted, workspaces, '聊天');
+  const result = groupSessionsByProject(sorted, workspaces, translate('groupChatLabel'));
   if (sortKey === 'title') {
     result.sort((a, b) => a.label.localeCompare(b.label, 'zh') || b.sessions[0].updatedAt - a.sessions[0].updatedAt);
   } else if (sortKey === 'titleDesc') {
@@ -746,7 +746,7 @@ function GroupSessionList({
           className="flex w-full items-center justify-center gap-1.5 rounded-xl py-2 text-[12px] text-ink-faint transition active:scale-[0.98] active:bg-bg-hover active:text-ink"
           style={{ background: 'color-mix(in srgb, var(--bg-hover) 65%, transparent)' }}
         >
-          <span>显示剩余 {remaining} 个会话…</span>
+          <span>{translate('showingRemaining', { n: remaining })}</span>
         </button>
       )}
     </div>
@@ -1565,7 +1565,7 @@ export default function ArchivePage(): JSX.Element {
         {!archivedLoaded ? (
           <div className="flex h-full flex-col items-center justify-center gap-2" style={{ color: 'var(--ink-faint)' }}>
             <BrandSpinner size={32} color="var(--brand-star)" />
-            <span className="text-[12px]">{connState === 'ready' ? '正在同步归档会话…' : '正在连接桌面…'}</span>
+            <span className="text-[12px]">{connState === 'ready' ? t('syncingArchive') : t('connWaitingDesktop')}</span>
           </div>
         ) : preview && cleanupMatches.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 py-16 text-ink-faint">
@@ -1694,7 +1694,7 @@ export default function ArchivePage(): JSX.Element {
             {flatLimit < sortedArchived.length && (
               <div className="flex items-center justify-center py-2 text-[11px] text-ink-faint">
                 <BrandSpinner size={13} color="var(--accent)" />
-                <span className="ml-1.5">已加载 {displayedFlat.length} / {sortedArchived.length}，滑动加载更多…</span>
+                <span className="ml-1.5">{t('loadedProgress', { loaded: displayedFlat.length, total: sortedArchived.length })}</span>
               </div>
             )}
           </>

@@ -4,6 +4,7 @@
 
 import type { MutableRefObject, TouchEvent } from 'react';
 import { Clock } from 'lucide-react';
+import { useT } from '../i18n';
 import { SessionQueueRows } from '../pages/session/SessionQueueRows';
 import type { QueuedMessage } from '../store/remoteStore';
 import { RAIL_TOP_LINE, RailChevron, RailIconSlot, RailRow, RailRowButton } from './RailRow';
@@ -61,6 +62,7 @@ export function QueueRailPill({
   onEditQueuedItem,
   onDeleteQueuedItem,
 }: QueueRailPillProps): JSX.Element {
+  const t = useT();
   return (
     <div
       className={leaving ? 'rail-row-out' : ''}
@@ -79,7 +81,7 @@ export function QueueRailPill({
             <Clock size={12} />
           </RailIconSlot>
           <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-            等待发送 {shownQueue.length}
+            {t('waitingToSend', { n: shownQueue.length })}
           </span>
           {!queueExpanded && shownQueue[0] && (
             <span className="min-w-0 max-w-[50%] truncate text-ink-soft">{shownQueue[0].text}</span>

@@ -485,7 +485,7 @@ export default function WorktreeMergeSheet(props: {
             <Check size={13} className="shrink-0" style={{ color: 'var(--ok)' }} />
             <span className="min-w-0 flex-1 truncate text-[12px]" style={{ color: 'var(--ink)' }}>
               {t('worktreeMergeCommitted', { title: commitOutcome.title })}
-              <span style={{ color: 'var(--ink-faint)' }}>（{commitOutcome.hashes}）</span>
+              <span style={{ color: 'var(--ink-faint)' }}>{t('punctParenOpen')}{commitOutcome.hashes}{t('punctParenClose')}</span>
             </span>
           </div>
         )}

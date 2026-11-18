@@ -1354,7 +1354,7 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
             extra={
               explain ? (
                 <div className="rounded-md bg-warn/10 px-2.5 py-1 text-[11px] text-warn">
-                  {ENGINE_LABELS[explain]}：{t('mcpToolUnsupported')}
+                  {ENGINE_LABELS[explain]}{t('punctColon')}{t('mcpToolUnsupported')}
                 </div>
               ) : undefined
             }

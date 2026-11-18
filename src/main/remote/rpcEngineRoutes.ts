@@ -33,6 +33,7 @@ export function createEngineRoutes(host: RpcEngineRouteHost): RpcRouteTable {
     'usage.providerQuota': (params) => getProviderQuotas(params.force === true),
     'usage.ompQuota': (params) => queryOmpQuota(params.force === true),
     'antigravity.accounts': accountRpc('antigravity.accounts'),
+    'antigravity.accountRefresh': accountRpc('antigravity.accountRefresh'),
     'antigravity.accountAdd': accountRpc('antigravity.accountAdd'),
     'antigravity.accountRemove': accountRpc('antigravity.accountRemove'),
     'antigravity.accountSelect': accountRpc('antigravity.accountSelect'),

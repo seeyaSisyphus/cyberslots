@@ -2188,7 +2188,11 @@ export function AddMenu({
   const browserUse = useChatStore((s) => s.settings?.browserUse.enabled ?? false);
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
-  const agyPool = useAntigravityMenuPool(antigravityAccountPoolSupported(meta?.engine), open && !disabled);
+  const agyPool = useAntigravityMenuPool(
+    antigravityAccountPoolSupported(meta?.engine),
+    open && !disabled,
+    meta?.antigravityAccountSlot,
+  );
   // browser/computer 的引擎支持矩阵（每会话 MCP 注入面，MCP_TOOL_SUPPORT）：
   // kimi 走唯一的 KAP 通道（无注入面）；meta 瞬态缺失不置灰。
   const toolSupport: McpToolSupport = !meta ? 'supported' : MCP_TOOL_SUPPORT[meta.engine];

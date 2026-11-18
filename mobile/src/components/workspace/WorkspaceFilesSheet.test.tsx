@@ -3,10 +3,16 @@
  */
 import { createRoot } from 'react-dom/client';
 import { act } from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
+import { useI18nStore } from '../../i18n';
 import { WorkspaceFilesSheet } from './WorkspaceFilesSheet';
 import { client, useRemoteStore } from '../../store/remoteStore';
 import type { SafeSessionMeta } from '../../rpc/protocol';
+
+// 组件/服务文案已接入 i18n：jsdom 的 navigator.language 是 en-US，先把词典钉在中文再断言中文文案。
+beforeAll(() => {
+  useI18nStore.setState({ locale: 'zh' });
+});
 
 describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
   beforeEach(() => {

@@ -366,7 +366,7 @@ export function useSessionActions({
     if (forkingEngine || engineSwitchPlanningRef.current) return;
     setForkingEngine(engineId);
     setShowEnginePicker(false);
-    showToast(progressMsg ?? `正在分叉到 ${engineDisplayLabel(engineId)}…`);
+    showToast(progressMsg ?? t('forkingTo', { name: engineDisplayLabel(engineId) }));
     try {
       const r = await client.call<SessionForkResult>(
         'session.forkToEngine',
@@ -497,7 +497,7 @@ export function useSessionActions({
       setWsMeta(m);
       setShowWs(true);
     } catch {
-      showToast('读取会话信息失败');
+      showToast(t('readSessionInfoFailed'));
     }
   };
 
@@ -509,7 +509,7 @@ export function useSessionActions({
       setWsMeta(m);
       setShowFiles(true);
     } catch {
-      showToast('读取会话信息失败');
+      showToast(t('readSessionInfoFailed'));
     }
   };
 
@@ -524,7 +524,7 @@ export function useSessionActions({
       setWsMeta(m);
       setShowFiles(true);
     } catch {
-      showToast('读取会话信息失败');
+      showToast(t('readSessionInfoFailed'));
     }
   };
 
@@ -542,7 +542,7 @@ export function useSessionActions({
         setWsMeta(m);
         setShowFiles(true);
       } catch {
-        showToast('读取会话信息失败');
+        showToast(t('readSessionInfoFailed'));
       }
     },
     [wsMeta, sessionId, showToast],

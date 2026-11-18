@@ -15,6 +15,7 @@ vi.mock('../../rpc/client', async (importOriginal) =>
 );
 
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import { clearAntigravityPoolCache } from '@shared/antigravityPoolCache';
 import type { SessionSummary } from '../../rpc/protocol';
 import { client, useRemoteStore } from '../../store/remoteStore';
 import { useI18nStore } from '../../i18n';
@@ -203,6 +204,7 @@ async function flushMicrotasks(): Promise<void> {
 
 describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
   beforeEach(() => {
+    clearAntigravityPoolCache(client.call);
     useI18nStore.getState().setLocale('zh');
     useRemoteStore.setState({
       connState: 'ready',
@@ -218,6 +220,7 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
   });
 
   afterEach(() => {
+    clearAntigravityPoolCache(client.call);
     for (const root of roots.splice(0)) act(() => root.unmount());
     document.body.innerHTML = '';
     callMock.mockReset();
@@ -236,7 +239,7 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     const container = renderFooter(makeSession(), { showToast, setShowMore });
     await flushMicrotasks();
 
-    expect(callMock).toHaveBeenCalledWith('antigravity.accounts', { refresh: false }, 60_000);
+    expect(callMock).toHaveBeenCalledWith('antigravity.accounts', { refresh: false, prioritySlot: 1 }, 60_000);
     expect(container.textContent ?? '').toContain('切换账号');
     const triggerBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       (b.textContent ?? '').includes('账号 1'),
@@ -283,5 +286,105 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
 
     expect(showToast).toHaveBeenCalledWith('当前回合进行中，请等待结束或停止后再切换账号');
     expect(document.body.textContent ?? '').not.toContain('pro3@example.com');
+  });
+
+  it('切号抽屉支持全量刷新、单槽刷新、staleQuota 标记与 antigravity.accountsUpdated 推送实时同步', async () => {
+    const now = Date.now();
+    const staleAt = now - 2 * 3_600_000;
+    const stalePool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: staleAt,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          email: 'slot1@example.com',
+          quota: { queriedAt: now, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }] },
+        },
+        {
+          slot: 3,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'stale3@example.com',
+          staleQuota: { queriedAt: staleAt, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.6 }] },
+        },
+      ],
+    };
+    callMock.mockImplementation(async (method, params) => {
+      if (method === 'antigravity.accounts') return stalePool;
+      if (method === 'antigravity.accountRefresh') {
+        const slot = (params as { slot: number }).slot;
+        return { ...stalePool, refreshing: true, refreshingSlots: [slot] };
+      }
+      return {};
+    });
+
+    const container = renderFooter(makeSession());
+    await flushMicrotasks();
+
+    const triggerBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('账号 1'),
+    );
+    act(() => { triggerBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    await flushMicrotasks();
+
+    expect(document.body.textContent).toContain('参考 · 2h');
+    // staleQuota 不禁选 Pro 切号
+    const stale3Btn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('stale3@example.com'),
+    );
+    expect(stale3Btn?.disabled).toBe(false);
+
+    // 标题栏全量刷新钮
+    const refreshAllBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="刷新账号状态"]');
+    expect(refreshAllBtn).toBeTruthy();
+    await act(async () => {
+      refreshAllBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(callMock).toHaveBeenCalledWith('antigravity.accounts', { refresh: true, prioritySlot: 1 }, 60_000);
+
+    // 单槽刷新钮（槽 3 排序在可切组最前）
+    const slotRefreshBtns = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[aria-label="刷新此账号额度"]'));
+    expect(slotRefreshBtns).toHaveLength(2);
+    await act(async () => {
+      slotRefreshBtns[0]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(callMock).toHaveBeenCalledWith('antigravity.accountRefresh', { slot: 3 }, 60_000);
+
+    // 收到 antigravity.accountsUpdated 推送后抽屉内立即更新实时额度
+    await act(async () => {
+      useRemoteStore.getState().handleEvent('antigravity.accountsUpdated', {
+        activeSlot: 1,
+        queriedAt: now,
+        multiAccountSupported: true,
+        refreshing: false,
+        accounts: [
+          stalePool.accounts[0]!,
+          {
+            slot: 3,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            email: 'stale3@example.com',
+            quota: {
+              queriedAt: now,
+              windows: [
+                { channel: 'thirdParty', window: '5h', remainingFraction: 0.85 },
+                { channel: 'gemini', window: '5h', remainingFraction: 1 },
+              ],
+            },
+          },
+        ],
+      });
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).toContain('85%');
+    expect(document.body.textContent).not.toContain('参考 · 2h');
   });
 });

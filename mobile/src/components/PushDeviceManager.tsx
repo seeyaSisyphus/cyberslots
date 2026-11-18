@@ -77,7 +77,7 @@ export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JS
           disabled={loading || connState !== 'ready'}
           className="shrink-0 rounded-full p-1.5 transition active:scale-90 active:bg-bg-hover"
           style={{ opacity: loading || connState !== 'ready' ? 0.45 : 1 }}
-          aria-label="刷新"
+          aria-label={t('refresh')}
         >
           <RefreshCw size={13} className={loading ? 'opacity-40' : ''} style={{ color: 'var(--ink-soft)' }} />
         </button>

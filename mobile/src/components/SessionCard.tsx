@@ -629,8 +629,8 @@ export function SessionCard({
                                 color: 'var(--ink-faint)',
                               }
                         }
-                        title={childrenCollapsed ? '展开分支' : '折叠分支'}
-                        aria-label={childrenCollapsed ? '展开分支' : '折叠分支'}
+                        title={childrenCollapsed ? t('expandBranches') : t('collapseBranches')}
+                        aria-label={childrenCollapsed ? t('expandBranches') : t('collapseBranches')}
                       >
                         <span className="text-[10px]">⑂</span>
                         <span>{childrenCount}</span>
@@ -667,7 +667,7 @@ export function SessionCard({
                       <span
                         className="shrink-0 self-center text-[12px]"
                         style={{ color: raceActive ? 'var(--accent)' : 'var(--ink-faint)' }}
-                        title="赛马"
+                        title={t('raceBadge')}
                       >
                         🏇
                       </span>

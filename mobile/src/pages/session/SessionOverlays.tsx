@@ -416,7 +416,7 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
       />
 
       <Sheet open={showRename} onClose={() => setShowRename(false)} dismissable={false}>
-        <div className="text-[13px] font-medium">重命名对话</div>
+        <div className="text-[13px] font-medium">{t('renameChat')}</div>
         <input
           ref={renameInputRef}
           value={renameDraft}
@@ -430,7 +430,7 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
           style={{ border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)', background: 'var(--bg-input)', color: 'var(--ink)' }}
         />
         <p className="mt-1.5 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-          最长 80 字；桌面端会话列表同步更新。
+          {t('renameHint')}
         </p>
         <div className="mt-3 flex justify-end gap-2">
           <button
@@ -438,7 +438,7 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
             className="rounded-full px-3.5 py-1.5 text-[12px]"
             style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
           >
-            取消
+            {t('cancel')}
           </button>
           <button
             onClick={onSubmitRename}
@@ -452,10 +452,10 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
           >
             {renaming ? (
               <>
-                <BrandSpinner size={12} color="#fff" /> 保存中…
+                <BrandSpinner size={12} color="#fff" /> {t('savingDots')}
               </>
             ) : (
-              '确定'
+              t('ok')
             )}
           </button>
         </div>

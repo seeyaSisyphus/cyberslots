@@ -12,6 +12,8 @@
 
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
+import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import { clearAntigravityPoolCache, writeAntigravityPoolCache } from '@shared/antigravityPoolCache';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import {
   acceptRuntimeSnapshot,
@@ -807,6 +809,7 @@ export const useRemoteStore = create<RemoteStore>()(
         client.resetResumeCursor();
         client.configure(relayUrl, hostId, '');
         resetMobileRuntimeCursors();
+        clearAntigravityPoolCache(client.call);
         client.disconnect();
         client.connect();
       },
@@ -851,6 +854,7 @@ export const useRemoteStore = create<RemoteStore>()(
         client.resetResumeCursor();
         client.disconnect();
         resetMobileRuntimeCursors();
+        clearAntigravityPoolCache(client.call);
         bumpRaceWindowEpoch();
         set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], raceViewModels: {}, raceCursors: {}, racesLoaded: false, raceDefaults: null, raceMessages: {}, raceMessageWindows: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, draftSelections: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
       },
@@ -1366,8 +1370,8 @@ export const useRemoteStore = create<RemoteStore>()(
         } catch (err) {
           const code = err instanceof RpcError ? err.code : 0;
           if (code === 4011) get().showToast(translate('archiveLockedToast'));
-          else if (code === 4009) get().showToast('会话进行中，无法归档');
-          else get().showToast('归档失败');
+          else if (code === 4009) get().showToast(translate('archiveBusyToast'));
+          else get().showToast(translate('archiveFailed'));
           // 回滚前先解除墓碑：否则回滚用的 refreshSessions 回包同样被滤掉，卡片回不来。
           reviveSession(sessionId);
           void get().refreshSessions(); // 回滚乐观移除并与桌面对齐
@@ -1377,8 +1381,8 @@ export const useRemoteStore = create<RemoteStore>()(
 
         // 归档成功：弹出带「撤销」动作的 Toast
         get().showToast({
-          message: '已归档对话',
-          actionLabel: '撤销',
+          message: translate('archivedChatToast'),
+          actionLabel: translate('undo'),
           onAction: async () => {
             // 撤销 = 收回归档意图，先解除墓碑：随后 listChanged → refreshAll 的对账
             // 回包才能把会话带回首页（否则被墓碑滤掉，撤销后卡片要等下轮刷新才回来）。
@@ -1399,9 +1403,9 @@ export const useRemoteStore = create<RemoteStore>()(
             });
             try {
               await client.call('session.setArchived', { sessionId, archived: false });
-              get().showToast('已恢复对话');
+              get().showToast(translate('restoredChatToast'));
             } catch {
-              get().showToast('恢复失败');
+              get().showToast(translate('restoreFailed'));
               void get().refreshSessions();
               void get().refreshArchivedSessions();
             }
@@ -1536,7 +1540,7 @@ export const useRemoteStore = create<RemoteStore>()(
           // 与 cron.updated 推送路径（Array.isArray 守卫）同口径。
           set({ crons: Array.isArray(crons) ? crons : get().crons });
         } catch (err) {
-          get().showToast(err instanceof RpcError ? err.message : '定时任务保存失败');
+          get().showToast(err instanceof RpcError ? err.message : translate('cronSaveFailed'));
           throw err;
         }
       },
@@ -1546,7 +1550,7 @@ export const useRemoteStore = create<RemoteStore>()(
           const crons = await client.call<RemoteCronTask[]>('cron.delete', { id }, 60_000);
           set({ crons: Array.isArray(crons) ? crons : get().crons });
         } catch (err) {
-          get().showToast(err instanceof RpcError ? err.message : '定时任务删除失败');
+          get().showToast(err instanceof RpcError ? err.message : translate('cronDeleteFailed'));
           throw err;
         }
       },
@@ -1625,6 +1629,12 @@ export const useRemoteStore = create<RemoteStore>()(
           }
           case 'antigravity.warmup': {
             set({ antigravityWarmupStatus: p as unknown as AntigravityWarmupStatus });
+            break;
+          }
+          case 'antigravity.accountsUpdated': {
+            if (Array.isArray(p.accounts)) {
+              writeAntigravityPoolCache(client.call, p as unknown as AntigravityAccountPoolSnapshot);
+            }
             break;
           }
           case 'settings.updated': {
@@ -1857,7 +1867,7 @@ export const useRemoteStore = create<RemoteStore>()(
         // 上限拒绝必须让调用方感知（返回 false）——否则调用方继续清输入框/
         // 发 RPC，用户文本从输入框消失却不在任何队列里（静默丢失）。
         if (list.length >= 10) {
-          get().showToast('队列已满（最多 10 条）');
+          get().showToast(translate('queueFull'));
           return false;
         }
         set({ queues: { ...get().queues, [sessionId]: [...list, item] } });

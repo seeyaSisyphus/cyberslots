@@ -178,7 +178,7 @@ export default function RaceFireSheet({
       return el ? { start: el.selectionStart, end: el.selectionEnd } : null;
     },
     onError: (message) => {
-      showToast(message || '语音识别出错');
+      showToast(message || t('sttError'));
     },
     // 常驻挂载（只靠 open 控显隐）：会话切换不复位，关闭时由下面的 open 效应结算。
     resetOnSessionChange: false,
@@ -548,7 +548,7 @@ export default function RaceFireSheet({
                       }}
                       className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full text-white shadow-sm transition active:scale-90"
                       style={{ background: 'var(--err)' }}
-                      aria-label="移除图片"
+                      aria-label={t('removeImage')}
                     >
                       <X size={10} strokeWidth={2.5} />
                     </button>
