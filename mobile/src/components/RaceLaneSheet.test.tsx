@@ -771,14 +771,21 @@ describe('RaceLaneSheet 单角色操作', () => {
     expect(onTune).toHaveBeenCalledWith('builder');
   });
 
-  it('打断态：抽屉内不出现 ⚙（页面级横幅独占入口，契约 352）', async () => {
+  it('打断态：抽屉内不出现 ⚙（页面级横幅独占入口，契约 352），且会话真在飞（running）时仍显示「停止此角色」与展开流、禁重试禁 steer', async () => {
     const r = await renderSheet(RUNNING_MSGS, {
-      race: { ...BUILDER_RACE, interrupted: true },
+      race: { ...BUILDER_RACE, interrupted: true, error: '自动发送已拦截（会话正忙（running））' },
       role: 'builder',
       onTune: vi.fn(),
     });
     root = r.root;
     expect(btn(r.host, '调整角色')).toBeNull();
+    // 真正在飞的会话即使带 interrupted 也如实显示进行中与停止入口，不折叠为 Worked for，不误出重试/steer。
+    expect(r.host.textContent).toContain('进行中');
+    expect(r.host.textContent).not.toContain('已停止');
+    expect(btn(r.host, '停止此角色')).not.toBeNull();
+    expect(btn(r.host, '重试')).toBeNull();
+    expect(r.host.querySelector('button[aria-label="补充指令"]')).toBeNull();
+    expect(r.host.textContent).not.toContain('Worked for');
   });
 
   it('长回合超过 120 条时：展示顶部加载更早入口，点击后前插最早历史且后续轮询保留前缀', async () => {

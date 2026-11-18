@@ -448,18 +448,20 @@ export class SessionManager {
     }
   }
 
-  /** 远程摘要签名：驻留会话用 store rev（内存权威，快照有滞后）；未驻留用文件
-   *  mtimeMs:size（淘汰必先快照 = 磁盘完整）。比整读+JSON.parse 便宜几个量级；
-   *  文件不存在返回 '0'（空会话），读取异常返回 undefined（调用方按无签名处理）。 */
+  /** 远程摘要签名：驻留或 pendingEvict 在飞写链期间用 store rev（内存权威）；
+   *  未驻留合并快照 `.json` 与 `.journal.jsonl` 的 mtimeMs:size（防 journal 增量写或
+   *  pendingEvict 延迟落地窗口内滑回旧盘戳）；文件都不存在返回 '0'，读取异常返回 undefined。 */
   messageStampForRemote(sessionId: string): string | undefined {
-    if (this.messageStore.isResident(sessionId)) {
-      return `r${this.messageStore.revOf(sessionId)}`;
-    }
+    const rev = this.messageStore.revOfIfResident(sessionId) ?? this.messageStore.pendingEvictRev?.(sessionId);
+    if (rev !== undefined) return `r${rev}`;
     try {
       const f = this.messagesFile(sessionId);
-      if (!existsSync(f)) return '0';
-      const st = statSync(f);
-      return `${Math.floor(st.mtimeMs)}:${st.size}`;
+      const jf = f.replace(/\.json$/, '.journal.jsonl');
+      const sStat = existsSync(f) ? statSync(f) : undefined;
+      const jStat = existsSync(jf) ? statSync(jf) : undefined;
+      if (!sStat && !jStat) return '0';
+      const base = sStat ? `${Math.floor(sStat.mtimeMs)}:${sStat.size}` : '0';
+      return jStat ? `${base}+j${Math.floor(jStat.mtimeMs)}:${jStat.size}` : base;
     } catch {
       return undefined;
     }

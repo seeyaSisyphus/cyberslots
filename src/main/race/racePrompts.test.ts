@@ -35,6 +35,7 @@ describe('parseAuditVerdict', () => {
     const verdict = parseAuditVerdict(transcript);
     expect(verdict.passed).toBe(false);
     expect(verdict.issues).toHaveLength(3);
+    expect(verdict.issues[0]?.startsWith('**最终方案不是方案。**')).toBe(true);
     expect(verdict.issues[0]).toContain('最终方案不是方案');
     expect(verdict.issues[1]).toContain('零改动');
     expect(verdict.issues[2]).toContain('原始计划文件');
@@ -68,6 +69,33 @@ describe('parseAuditVerdict', () => {
     ].join('\n');
     const verdict = parseAuditVerdict(transcript);
     expect(verdict.issues).toEqual(['issue one', 'issue two']);
+  });
+
+  it('支持 `+ ` 列表项，并防止兜底模式把 `0.1ms` / `1.5倍` 小数点误拆成待修复问题', () => {
+    const plusHeader = parseAuditVerdict([
+      '### Must-fix issues',
+      '+ **First item**: fix the unhandled timeout.',
+      '+ **Second item**: repair missing retry guard.',
+      'VERDICT: FAIL',
+    ].join('\n'));
+    expect(plusHeader.issues).toEqual([
+      '**First item**: fix the unhandled timeout.',
+      '**Second item**: repair missing retry guard.',
+    ]);
+
+    const fallbackDecimals = parseAuditVerdict([
+      '0.1ms overhead regression in hot path needs attention.',
+      '1.5倍内存增长出现在轮询期间。',
+      '1. **Fix hot cache miss**: check stamp generation.',
+      '2、修复日志脱敏边界。',
+      '+ Handle trailing cleanup properly.',
+      'VERDICT: FAIL',
+    ].join('\n'));
+    expect(fallbackDecimals.issues).toEqual([
+      '**Fix hot cache miss**: check stamp generation.',
+      '修复日志脱敏边界。',
+      'Handle trailing cleanup properly.',
+    ]);
   });
 
   it('重复条目去重；PASS 时无问题列表', () => {
@@ -112,6 +140,39 @@ describe('parseAuditVerdict', () => {
     expect(fail.hasVerdict).toBe(true);
     expect(fail.passed).toBe(false);
     expect(fail.issues).toHaveLength(1);
+  });
+
+  it('保留条目开头的多重星号（**加粗** / *斜体*），绝不被当作列表符号吞掉首字符', () => {
+    const transcript = [
+      '### 必须修复的问题',
+      '1. **【现存破坏性缺陷】foo** — 详述问题',
+      '- **加粗问题**：说明正文',
+      '* **星号列表加粗**：说明正文',
+      '1. - **复合列表加粗**：说明正文',
+      '*斜体开头* 的问题条目应当原样保留',
+      'VERDICT: FAIL',
+    ].join('\n');
+    const verdict = parseAuditVerdict(transcript);
+    expect(verdict.passed).toBe(false);
+    expect(verdict.issues).toEqual([
+      '**【现存破坏性缺陷】foo** — 详述问题',
+      '**加粗问题**：说明正文',
+      '**星号列表加粗**：说明正文',
+      '**复合列表加粗**：说明正文',
+      '*斜体开头* 的问题条目应当原样保留',
+    ]);
+
+    // 兜底模式（无小节标题）：纯加粗段落不误收为列表项，列表项开头的加粗原样保留
+    const fallback = parseAuditVerdict([
+      '**普通加粗段落说明，不应被当成列表项**',
+      '1. **【阻塞项】缺少校验** — 必须补齐',
+      '- **第二条阻塞项**：详述',
+      'VERDICT: FAIL',
+    ].join('\n'));
+    expect(fallback.issues).toEqual([
+      '**【阻塞项】缺少校验** — 必须补齐',
+      '**第二条阻塞项**：详述',
+    ]);
   });
 });
 

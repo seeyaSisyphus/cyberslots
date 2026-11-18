@@ -168,6 +168,7 @@ const BUILTIN_PRICING: PricingEntry[] = [
   { model: 'gpt-5.4', input: 2.5, output: 15, cacheRead: 0.25 },
   { model: 'gpt-5', input: 1.25, output: 10, cacheRead: 0.125 },
   // Google Gemini
+  { model: 'gemini-4-carbon', input: 2, output: 10, cacheRead: 0.1 },
   { model: 'gemini-3.1-pro', input: 2, output: 12, cacheRead: 0.2 },
   { model: 'gemini-3-pro', input: 2, output: 12, cacheRead: 0.2 },
   { model: 'gemini-3.6-flash', input: 1.5, output: 7.5, cacheRead: 0.15 },
@@ -206,6 +207,7 @@ function queryVariants(model: string): string[] {
   for (const v of [...out]) {
     if (v === 'k3' || v.startsWith('k3-')) out.push(`kimi-${v}`);
     if (v === 'kimi-k3' || v.startsWith('kimi-k3-')) out.push(v.slice('kimi-'.length));
+    if (v === 'gemini-pro-orchestrator') out.push('gemini-4-carbon');
   }
   return [...new Set(out)];
 }

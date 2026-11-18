@@ -340,6 +340,23 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
       (el) => el.textContent?.includes('43.1k') && el.textContent?.includes('¥0.36'),
     );
     expect(row).toBeTruthy();
+
+    // 极小额（<¥0.07）但 costPartial=true 时仍保留「≥」下限符号，不得误标成精确上限
+    const smallPartial = makeRace({
+      stage: 'done',
+      interrupted: false,
+      roleViews: {
+        racerA: { active: false, finished: true, status: 'idle', inputTokens: 100, outputTokens: 10, costUsd: 0.0001, costPartial: true },
+      },
+    });
+    useRemoteStore.setState({ races: [smallPartial] });
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    const smallTexts = Array.from(container.querySelectorAll('[data-testid="race-role-cost"]')).map(
+      (el) => el.textContent?.trim() ?? '',
+    );
+    expect(smallTexts).toContain('≥<¥0.07');
     expect(row?.textContent).toContain('↓');
 
     // 复位展示币种，避免影响同文件后续用例（store 是单例）。挂载后的 store 写入
@@ -882,6 +899,32 @@ describe('RacePage · 打断态调整角色入口', () => {
     });
     // 走 race.stopRole（不是整场 race.stop）。
     expect(stopRaceRole).toHaveBeenCalledWith('race-test-1', 'auditor');
+  });
+
+  it('整场 interrupted=true 且角色会话仍在飞（running）：卡面如实显示运行中与「停止此角色」，不出「重试」', async () => {
+    const stopRaceRole = vi.fn().mockResolvedValue(true);
+    useRemoteStore.setState({ stopRaceRole });
+    setRace(
+      makeRace({
+        stage: 'building',
+        interrupted: true,
+        error: '自动发送已拦截（会话正忙（running））',
+        roles: { builder: { engine: 'antigravity', modelId: 'gemini-pro-orchestrator' } },
+        sessions: { builder: 'sess-builder' },
+        roleViews: { builder: { active: true, finished: false, status: 'running', activity: '⚙ Read' } },
+      }),
+    );
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    expect(container.textContent).toContain('自动发送已拦截');
+    expect(container.querySelector('button[aria-label="停止此角色"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="重试"]')).toBeNull();
+    // 状态文本为进行中，而非已停止
+    expect(container.textContent).toContain('进行中');
+    expect(container.textContent).not.toContain('已停止');
   });
 
   it('审计停摆（interrupted + error）→ 全页恰一个（由错误横幅同一入口覆盖）', async () => {

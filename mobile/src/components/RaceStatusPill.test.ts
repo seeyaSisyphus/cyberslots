@@ -159,12 +159,17 @@ describe('MobileRaceStatusPill · roles & member status', () => {
     expect(mobileMemberStatus({ active: false, finished: false, failed: true }, false)).toBe('stopped');
   });
 
-  it('整场被打断（interrupted）：运行中成员收敛为 stopped，已冲线/等待不被翻案', () => {
-    // 应用重启后投影仍带上一进程的 roleViews.status（running）—— 不传 interrupted
-    // 时手机端会一直显示「运行中」，而桌面 rail 早已按同一判据停表。
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'running' }, true, true)).toBe('stopped');
-    expect(mobileMemberStatus({ active: true, finished: false, status: 'starting' }, true, true)).toBe('stopped');
-    // 判定顺序不变：finished / waiting 先于 interrupted。
+  it('整场被打断（interrupted）：重启已关闭/空闲/未水合收敛为 stopped，本进程仍在飞的三态保持 running，已冲线/等待不被翻案', () => {
+    // SessionManager 启动期会把历史会话统一重置为 closed（不会残留 running）；
+    // 故 interrupted + closed/idle/undefined 必须收敛为 stopped，而本进程仍在跑的
+    // running/starting/awaiting 则如实保留 running 以便用户点单角色停止。
+    expect(mobileMemberStatus({ active: true, finished: false, status: 'closed' }, true, true)).toBe('stopped');
+    expect(mobileMemberStatus({ active: true, finished: false, status: 'idle' }, true, true)).toBe('stopped');
+    expect(mobileMemberStatus({ active: true, finished: false, status: undefined }, true, true)).toBe('stopped');
+    expect(mobileMemberStatus({ active: true, finished: false, status: 'running' }, true, true)).toBe('running');
+    expect(mobileMemberStatus({ active: true, finished: false, status: 'starting' }, true, true)).toBe('running');
+    expect(mobileMemberStatus({ active: true, finished: false, status: 'awaiting' }, true, true)).toBe('running');
+    // 判定顺序不变：finished / waiting 先于忙碌判定。
     expect(mobileMemberStatus({ active: true, finished: true, status: 'running' }, true, true)).toBe('finished');
     expect(mobileMemberStatus({ active: false, finished: false, status: 'running' }, true, true)).toBe('waiting');
     // 未打断时 running 照旧（第三参缺省 = 不改变旧行为）。

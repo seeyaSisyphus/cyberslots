@@ -13,6 +13,7 @@
  */
 
 import { engineManifest } from './engines';
+import { fmtCost } from './format';
 import type { EngineId, PermissionMode } from './types';
 import { engineSupportsAgentPreset } from './engineCapabilities';
 import type { RaceContextRecipe } from './raceContext';
@@ -619,6 +620,8 @@ export interface RaceStageStats {
   /** 估算费用（USD，官方名义价折算；未匹配费率的回合不计入，
    *  缺省 = 该阶段尚无费用数据）。 */
   costUsd?: number;
+  /** 本阶段既有已计价回合、又含未匹配费率的非零 token 回合（费用仅代表下限）。 */
+  costPartial?: boolean;
   /** 本阶段内各角色已落账的累计 AI 运行时长（ms）。 */
   roleDurations?: Partial<Record<RaceRole, number>>;
 }
@@ -639,6 +642,24 @@ export interface ResolvedRaceStats {
   rows: ResolvedRaceStatsRow[];
   total: RaceStageStats;
   liveStage: RaceWorkStage | null;
+  /** 存在至少一个正费用阶段，同时另有已落账非零 token 阶段缺费用（总计仅代表下限）。 */
+  costPartial?: boolean;
+}
+
+/**
+ * 赛马统计卡费用格式化（双端共用单一真源）：
+ * - 费用未知或 0（未匹配费率 / 首回合未落账 / 历史 0 值残余）一律返回 `'—'`，绝不展示 `¥0` / `$0.00`；
+ * - 部分阶段/回合未计价（`partial=true`）且未退化为极小额 `<...` 时，前缀 `'≥'` 标明仅报下限。
+ */
+export function formatRaceStatsCost(
+  costUsd: number | undefined,
+  partial: boolean | undefined,
+  currency: 'usd' | 'cny',
+  cnyRate: number,
+): string {
+  if (costUsd === undefined || !(costUsd > 0)) return '—';
+  const text = fmtCost(costUsd, currency, cnyRate);
+  return partial ? `≥${text}` : text;
 }
 
 /**
@@ -675,18 +696,44 @@ export function resolveRaceStats(
 
   if (rows.length === 0) return null;
 
-  const total = rows.reduce<RaceStageStats>(
-    (acc, row) => ({
-      durationMs: acc.durationMs + row.durationMs,
-      inputTokens: acc.inputTokens + row.stats.inputTokens,
-      outputTokens: acc.outputTokens + row.stats.outputTokens,
-      cachedTokens: (acc.cachedTokens ?? 0) + (row.stats.cachedTokens ?? 0),
-      costUsd: (acc.costUsd ?? 0) + (row.stats.costUsd ?? 0),
-    }),
-    { durationMs: 0, inputTokens: 0, outputTokens: 0 },
-  );
+  let durationMs = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cachedTokens = 0;
+  let totalCostUsd = 0;
+  let hasAnyPositiveCost = false;
+  let anyRowPartial = false;
+  let hasUnpricedTokens = false;
 
-  return { rows, total, liveStage };
+  for (const row of rows) {
+    durationMs += row.durationMs;
+    inputTokens += row.stats.inputTokens;
+    outputTokens += row.stats.outputTokens;
+    cachedTokens += row.stats.cachedTokens ?? 0;
+    const rowCost = row.stats.costUsd;
+    const rowPositive = rowCost !== undefined && rowCost > 0;
+    if (rowPositive) {
+      totalCostUsd += rowCost;
+      hasAnyPositiveCost = true;
+    }
+    if (row.settled) {
+      if (row.stats.costPartial) anyRowPartial = true;
+      if (row.stats.inputTokens + row.stats.outputTokens > 0 && !rowPositive) {
+        hasUnpricedTokens = true;
+      }
+    }
+  }
+
+  const total: RaceStageStats = {
+    durationMs,
+    inputTokens,
+    outputTokens,
+    cachedTokens,
+    ...(hasAnyPositiveCost ? { costUsd: totalCostUsd } : {}),
+  };
+  const costPartial = hasAnyPositiveCost && (anyRowPartial || hasUnpricedTokens);
+
+  return { rows, total, liveStage, ...(costPartial ? { costPartial: true } : {}) };
 }
 
 /**
