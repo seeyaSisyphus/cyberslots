@@ -202,6 +202,21 @@
     3. 右侧状态文字（`statusText`）声明 `ml-auto shrink-0 self-center whitespace-nowrap text-[10.5px]`，确保「进行中」、「已冲线 🏁」等状态始终单行居右对齐，绝不被压成多行；
     4. 剔除（`EliminateLaneButton`）与重试（`RetryLaneButton`）按钮已自带 `shrink-0`，整行弹性收缩预算由型号名 $100\%$ 独占吸收。
   - **双位置对齐同步**：参赛选手区（`racerRoles`）与裁决实施区（`executionRoles`）两处完全一致收口。
+
+### 8. 移动端审计卡「查看报告」重复入口收敛为卡头右上角单一真源（`RaceAuditCard.tsx`，2026-11-18 收口）
+
+- **背景与痛点**：
+  - 用户截图手机端赛马「🛡 独立审计」卡（审计未通过 20 项）指出：卡头右上角已有一枚「查看报告」，而「人工放行」按钮上方又出现一条蓝字「查看报告 →」，两处点开的是**同一份**审计报告抽屉，同屏出现两个长相与行为都一样的入口。
+- **根因分析（功能设计遗漏 / 重复入口收口）**：
+  - 审计卡早期把「issues 被硬截断到前 5 项」这件事交给「查看报告 →」承担 —— 即让「还有更多问题没列出来」的截断提示**复用了全文入口的文案与动作**，于是同一产物在同一张卡内被规划出两条跳转路径（卡头入口管全文、列表尾入口管「还有更多」），与全应用「卡内只露摘要、全文统一走单一入口」的既有心智不一致。
+- **具体落地方案**：
+  - **删除 issues 列表下方的「查看报告 →」按钮**（原条件 `audit.issues.length > 5 && audit.hasBody`），`RaceAuditCard.tsx` 内的审计报告入口只剩卡头右上角一枚（`audit?.hasBody` 时显示，触发 `onViewArtifact('audit', t('raceAuditReport'))` 打开 `RaceArtifactSheet` 全文抽屉）。
+  - **issues 仍只列前 5 项**：看齐全部 20 条摘要与阅读完整正文都走这同一枚入口，不再为列表截断单独挂第二个跳转。
+  - **不变项**：「人工放行」按钮及其 3s 武装二段确认、审计进行中整卡让位给「裁决与实施」区的审计角色卡、`race.auditOverridden` 提示行、审计通过态（`hasBody` 时同样只留卡头入口）一律原样保留。
+- **验证**：
+  - `mobile/src/components/RaceAuditCard.test.tsx` 新增 1 例：7 条 issues + `hasBody` 下断言卡片只渲染 1 枚「查看报告」、不再出现「查看报告 →」、「人工放行」仍在，点击命中 `onViewArtifact('audit', '审计报告')`；
+  - 定向 `npx vitest run mobile/src/components/RaceAuditCard.test.tsx mobile/src/components/RaceArtifactSheet.test.tsx` → **2 文件 21 例全绿**；
+  - `npm run typecheck:mobile` 与 `npm run typecheck:tests` 通过；按契约 417 **未跑全量**；真机 PWA **待用户实测**。
 ---
 
 ## 三、研发与设计契约（`AGENTS.md` 沉淀）

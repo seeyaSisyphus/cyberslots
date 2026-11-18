@@ -169,3 +169,30 @@
 ---
 
 > [← 返回功能列表总指引](../index.md) · [查阅变更日志](../00-changelog.md)
+
+---
+
+## 6. 桌面端入口收口：删 20px `↗` + 成员芯片簇管展开（2026-11-18 追加，契约 610）
+
+**用户诉求**：实拍桌面端输入框上方赛马横条报「赛马 rail 想进入赛马，点击那个小图标，这入口也太小了，很麻烦，怎么设计」。用户先确认「还是想保留不离开对话、原地瞄一眼各选手进度」的能力，随后裁决采用**方案 A · 做法 1**（未完赛整行直达赛马 + 盘活成员芯片簇当展开开关）。
+
+**判据：功能设计遗漏收口** —— 与手机端 2026-11-15（§5）同型问题在桌面端漏了对齐：行尾 `↗`（`ArrowUpRight`，`h-5 w-5` 即 20×20px 热区）是进赛马视图的**唯一**入口，却夹在成员芯片簇与耗时 / 尾标 `>` 之间，两个箭头视觉撞脸；而整行 700px+ 的**最大**热区点击只做「原地展开各角色一行状态」，正常完赛的展开区里连全览入口都没有，只能硬点那 20px 图标。
+
+**落地（`src/renderer/src/components/race/RaceStatusPill.tsx`）**：
+
+- **① 删 `↗` + 按状态分流** —— 头部主行 `onClick` 改为 `canExpandInline ? 展开/收起 : goRace()`，`expanded` 仅在 `canExpandInline` 时下发；删掉 20×20px 的 `ArrowUpRight` 按钮，双箭头撞脸与「最小热区承担最高频动作」一并消除。判据 `canExpandInline = isDonePlan && !raceTerminalNeedsAttention(race) && !error`（与契约 576 同一口径，语义以 `@shared/race` 为单一真源）：
+  - **未完赛与需人工处理终态**（进行中 / 待决策 / 待定稿 / 打断 / 报错 / 未交付）：主行与尾标 `>` 同源 `goRace()` **直达赛马视图**，不再挂 `aria-expanded`；
+  - **正常完赛且已交付最终方案**：主行保持原地展开产物清单（查看 / 引用到对话）。
+- **② 成员芯片簇升级为「展开开关」** —— 行内 `[● A][● B][● C]` 原本是放进 `actions` 槽的**不可点静态标签**（点它既不展开也不跳转），现收成**单一按钮**：`data-race-members-toggle` + `aria-expanded` + `raceStatusMembersToggle` 提示（`Tip`），展开时底色高亮、末端 8×5 折角箭头 `rotate-180`，点击就地 `setOpen` 展开 / 收起成员态势网格（不跳转）；展开行本身仍可点进赛马视图。挂载判据 `hasMemberToggle = !isDone && memberRows.length > 0`，`sm` 断点以下隐藏（`hidden sm:flex`）避免挤掉 Prompt 摘要。
+- **③ 完赛展开区底部常驻「打开赛马视图」通栏入口** —— 产物清单末尾追加 `t('raceStatusActionOpen')` 整行按钮（`RailLeadIcon` 内 `ArrowUpRight` + `RailTrail`）；头部小图标删除后，完赛态仍有显式全览入口，回看不依赖点进某个产物行。
+- **④ 状态切变自动收敛** —— `useEffect` 在赛马 id / `sessionId` / `canExpandInline` 变化时 `setOpen(false)`，并在 `!canExpand` 时收起，避免「横条已切到别的赛马 / 已进入需处理态，面板还是上一次的展开态」。
+- **⑤ 不变项** —— 打断态实心「继续」仍是动作簇里的独立按钮、只调 `raceResume` 不跳转、失败降级为「需要处理」档（契约 94 / 88）；五槽同轴网格、指标列走针与右上角隐藏钮照旧（契约 542 / 441）。
+- **⑥ i18n** —— 新增 `raceStatusMembersToggle`（中文「展开/折叠赛马成员状态」/ 英文 `Toggle race member status`），供芯片簇 `Tip` 与 `aria-label` 共用同一文案。
+
+**行为口诀**：**「整行即入口，芯片管展开；完赛看产物，底部留全览」**。
+
+**验证**：定向 `npx vitest run src/renderer/src/components/race/RaceStatusPill.render.test.tsx src/renderer/src/components/race/RaceStatusPill.test.ts test/conformance/rails.conformance.test.ts src/renderer/src/components/RailAlignment.test.tsx` → **4 文件 / 71 例全绿**（含「未完赛态主行与尾标直达赛马页且无 `↗` 小图标 · 点成员芯片组原地展开态势」「完赛正常交付时头部无 `↗` 与金色按钮 · 点击整行原地展开产物且底部提供『打开赛马视图』通栏入口」「终态未交付不走原地展开、点击主行直达赛马视图」三组断言）；`npx oxlint` 定向 0 error；按契约 417 **未跑全量**。**待用户实测**：未完赛横条点主行（含最右 `>`）直接进赛马视图；点成员芯片簇原地展开各选手态势且不跳页；完赛横条展开产物后底部「打开赛马视图」进全览。
+
+---
+
+> [← 返回功能列表总指引](../index.md) · [查阅变更日志](../00-changelog.md)

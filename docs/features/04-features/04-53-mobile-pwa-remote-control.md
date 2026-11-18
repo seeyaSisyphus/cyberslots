@@ -1463,3 +1463,32 @@ mobile nav result:   0（未在版）   mobile asset result: 0（未在版）
 - **② `session.runtime` 增量补丁清键语义修正（`src/shared/remoteRuntimePatch.ts`）**：`mergeRemoteRuntimeView` 处理 `partial: true` 增量更新时，将除 `goal` 之外所有 `null` 值属性删除（`JSON` 无法传 `undefined`，清除字段以 `null` 编码），同时保留 `goal: null` 合法清零语义。
 - **③ 忙闲 / 压缩 / 归档门禁单一真源（`src/shared/sessionActivity.ts`）**：主进程与桌面/手机双端共用 `isSessionTurnActive`、`isConversationBusy`、`isSessionArchiveBlocked`、`canCompactSession`，消除三端状态判定分叉。
 - **④ 验证**：`src/main/remote/remoteSessionResume.test.ts`、`src/shared/remoteRuntimePatch.test.ts`、`src/shared/sessionActivity.test.ts`、`test/snapshot/projectionParity.test.ts` 通过；`npm run typecheck` 通过。按契约 417 **未跑全量**；真机前后台切换与断线重连**待用户实测**。
+
+## 50. 手机 PWA 回前台无感恢复：中继心跳宽限、自适应探活、探死秒级换腿与 UI 宽限（2026-11-18，功能设计遗漏补齐 + 纯 bug 修复，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）
+
+用户报「PWA 退回后台，再回来就要重连」。全链路走查确认不是错觉，而是五层叠加：**中继 30s 单拍未回 pong 即 `terminate`**（比 NAT 先杀掉被系统挂起的手机连接）、桌面不知道手机在后台仍每 300ms 推 `session.stream` / `session.taskProgress`（中继慢消费者 `2MiB` 两拍强杀）、客户端僵尸 socket 探活固定盲等 `6s`、`probe-dead` 重建绕过 `onLost` 把已探通的备用腿扣在 `pendingWinner` 里干等 `12s`（最坏 `6s + 12.4s = 18.4s`）、回前台三处监听各自抢跑裸发全量刷新（约 20 个 RPC）且 UI 零宽限把毫秒级自愈渲染成断线焦虑。判据：中继心跳 / 探活超时 / 回前台协调 / UI 宽限 / 后台写盘五处都属**功能设计遗漏**（只按「前台最坏网络」规划，没规划移动 OS 挂起这一常态），`probe-dead` 未置 `legFailed` 属**纯 bug**（状态机漏置失败位）。
+
+- **① 中继心跳按角色分档（`resources/relay-server/relay.js`）**：`host` 连续 **2 拍**（约 60s）无响应才终止、`client` 放宽到 **4 拍**（约 120s），`pong` 与**任意业务帧**（`message`）都复位 `missedPings`；心跳周期可经 `RELAY_HEARTBEAT_MS` 注入（真子进程回归用），默认仍 30s。慢消费者 `2MiB` 两拍终止的既有防线保留不动。
+- **② 客户端自适应探活与单飞（`mobile/src/rpc/client.ts`）**：`RpcClient` 追踪 `lastInboundAt`，`foregroundProbeTimeoutMs()` 在「距上次服务端入站帧 ≥ `PROBE_STALE_INBOUND_MS`（45s）」时把回前台探活超时从 `PROBE_ALIVE_TIMEOUT_MS`（6s）收窄到 `PROBE_STALE_TIMEOUT_MS`（1.5s），否则维持 6s（契约 18）；同 socket 并发 `probeAlive` **单飞**复用同一条 `device.ping`，探死只记一次超时；探死路径先广播 `onProbeDead` 再 `forceReconnect('probe-dead')`；存活且服务端支持游标时改走 `device.setVisibility { hidden: false }`，只对回传的 `dirtySessionIds` 逐个派发 `session.invalidate`，**不再全量刷新**（§49 的 1-RTT 回放消费侧）。
+- **③ 隐藏停表与半死握手作废（`mobile/src/rpc/client.ts` / `mobile/src/store/remoteStore.ts`）**：`setPageVisible(false)` 停掉 `pingTimer` 并向桌面发 `device.setVisibility { hidden: true }`（4s 超时、失败静默），回可见且已 `ready` 时恢复 20s 心跳；后台期间创建、仍停在 `CONNECTING(0)` 的 socket（隐藏期创建或已陈旧 ≥ `HIDDEN_CONNECTING_STALE_MS` 2.5s）回前台立即 `forceReconnect('connect-timeout')`，不再傻等系统握手超时。
+- **④ 探死秒级换腿（`mobile/src/store/relayFailover.ts`）**：新增 `onProbeDead()` —— 已在跑一轮且有 `pendingWinner` 时置 `legFailed` 并立即兑现胜者，否则置 `probeDeadPending`；紧随其后的 `onConnecting()` 消费该标记：`legFailed = fromProbeDead`（不再无条件写死 `false`），head start 由 400ms 收窄到 **200ms**，首个 `reachable` 候选立即切腿而不再等满 12s 单地址预算；200ms 内同腿恢复 `ready` 则标记作废、不换腿。`onReady` / `stop` / `onManualSwitch` / `retryNow` 复位该标记。
+- **⑤ 物理网卡切换快路（`mobile/src/store/remoteStore.ts`）**：监听 `navigator.connection.type` 的**真实传输类型**变化（忽略 `none`、未变与 `effectiveType` 波动），页面可见且凭据齐全时：已 `ready` 走 `probeAlive(800)` 快探，失败即 `onProbeDead` + `forceReconnect('probe-dead')`；正卡在 `connecting` / `authenticating` / `reconnecting` 直接判死重建（Wi-Fi ↔ 蜂窝切换源 IP 必变，旧连接 100% 必死）。
+- **⑥ 回前台请求收敛（`mobile/src/store/remoteStore.ts` / `mobile/src/pages/HomePage.tsx`）**：全局 `onForeground` 先 `ensureForegroundConnection()` + `failover.onForeground()`，**探活通过后**才按需补 `refreshRaces()`（仅未加载 / 存在未收尾赛马 / 位于 `#race`）与 `reconcileApprovals()`（仅有待审批）；首页回前台先 `waitReady(6_000)` 再 `fetchPendingMerge()`，`sessionsLoaded` 已同步时不再整轮 `refreshAll`；`refreshAll` 的非手动非配对入口同步刷新 `autoRefreshLastAt` 节流锚点，根除「裸发 `refreshAll` 绕过 1.5s 节流 → 探活回来再刷一遍」的双刷风暴。
+- **⑦ 连接态 UI 宽限（`mobile/src/hooks/useConnStateGrace.ts` 新建 / `ConnIndicator.tsx` / `HomePage.tsx`）**：新增 `useDisplayConnState()`（`RECONNECT_UI_GRACE_MS = 1_500`）—— 本次已就绪过、又跌入 `reconnecting` / `authenticating` / `connecting` 的瞬态时，1.5s 内保持展示 `ready`，超窗或 `disconnected` 立即如实透传；冷启动（从未就绪）不延迟，首屏反馈零延误。底栏圆点与首页拉霸动效改读该状态，`<1.5s` 快速重连不再闪黄灯。
+- **⑧ 会话页无感对账（`mobile/src/pages/session/sessionScrollHelpers.ts` / `useSessionMessages.ts`）**：`FOREGROUND_SYNC_MAX_ATTEMPTS` 8 → **16**（约 11.2s 预算，覆盖切网换腿耗时），新增 `SYNC_PILL_DELAY_MS = 450` 静默窗 —— 自动回前台传 `silentGrace`，450ms 内对账完成则顶部同步胶囊与 Header 转圈**零闪现**（手动刷新仍立即显示，守住 `HeaderRefresh` 语义）；探活复用 `foregroundProbeTimeoutMs()`，且**只有仍处 `ready` 时**才补踢 `probe-dead`，避免把 `ensureForegroundConnection` 刚建好的新 socket 二次掐死（纯 bug）。
+- **⑨ 后台存储静默（`mobile/index.html` / `mobile/src/log/bootTrace.ts`）**：内联心跳前 15s 保持 250ms 高精度，之后降频到 3000ms（写盘开销降 12 倍）；`visibilitychange → hidden` 先补写一次终态快照再停表、回可见恢复（`pagehide` 停表，bfcache 的 `persisted` 除外）；`bootTrace` 的 `localStorage` 镜像同口径（hidden 一次终态 + 停表，visible 恢复），降低后台进程 I/O 唤醒权重、减少被系统强杀。
+
+### 涉及文件
+
+`resources/relay-server/relay.js` / `src/main/remote/relayHeartbeat.test.ts`（新建）/ `mobile/src/rpc/client.ts` / `mobile/src/rpc/client.pingFailover.test.ts` / `mobile/src/store/relayFailover.ts` / `mobile/src/store/remoteStore.ts` / `mobile/src/store/remoteStore.relayFailover.test.ts` / `mobile/src/hooks/useConnStateGrace.ts`（新建）/ `mobile/src/hooks/useConnStateGrace.test.tsx`（新建）/ `mobile/src/components/ConnIndicator.tsx` / `mobile/src/pages/HomePage.tsx` / `mobile/src/pages/session/sessionScrollHelpers.ts` / `mobile/src/pages/session/useSessionMessages.ts` / `mobile/index.html` / `mobile/src/log/bootTrace.ts` / `mobile/src/log/bootTrace.test.ts`；桌面侧游标与 `device.setVisibility` 见 §49（`src/main/remote/remoteSessionResume.ts` / `rpcDeviceHandlers.ts` / `rpcHandler.ts`）。
+
+### 验证
+
+- 定向 **14 文件 173 例全绿**：`relayHeartbeat`、`remoteSessionResume`、`remoteService.multiConn`、`remoteService.auditFixes`、`rpcClientMock.parity`、`client.pingFailover`、`client.relayFailover`、`remoteStore.relayFailover`、`useConnStateGrace`、`ConnIndicator`、`HeaderRefresh`、`HomePage.relayFailover`、`useForeground`、`bootTrace`（`relayHeartbeat` 为真子进程 + 注入 `RELAY_HEARTBEAT_MS` 驱动，验 host 2 拍 / client 4 拍 / 业务帧续命）。
+- **契约 203 能红自检**：把 `relayFailover` 的 `legFailed = fromProbeDead` 改回 `false`，`T2-24` 立刻转红（`expected [] to deeply equal [ { url, cause: 'relay-rotate' } ]`），恢复后复绿。
+- `npm run typecheck:node` / `tsc -p tsconfig.web.json` / `typecheck:mobile` / `typecheck:tests`、`hooks-guard`、`arch-budget-guard`（新增越界 0）、`rpc-wire-parity-guard`（missing 0 / stale-timeout 0）、`npm run build:mobile` 均通过；按契约 417 **未跑全量**。
+- **待用户实测**：① 短切后台 30–90s 回来底栏不闪「重连中」、顶部不闪同步胶囊；② 锁屏 3 分钟以上回来约 1.5s 内判死并 1-RTT 增量补齐；③ 家庭 Wi-Fi（局域网中继）切 5G 后 1–2s 内自动换腿（不再 18s 卡死）。公网自建中继需同步更新重启 `relay.js` 才生效（内置局域网中继随桌面端生效）。
+
+### 行为口诀
+
+**「入站静默过半分钟就短探，探死先告知换腿再重建；隐藏停表不推流，回来只补脏会话；宽限一秒半，灯不闪」**。

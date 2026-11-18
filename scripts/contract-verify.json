@@ -2296,6 +2296,33 @@
         "mobile/src/components/RaceFireSheet.tsx",
         "mobile/src/components/RaceLaneSheet.tsx"
       ]
+    },
+    "610": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/race/RaceStatusPill.render.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/RaceStatusPill.tsx"
+      ]
+    },
+    "611": {
+      "kind": "invariant",
+      "verify": [
+        "test/typography.test.ts",
+        "src/shared/appScrollbar.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/styles/index.css",
+        "mobile/src/styles/index.css",
+        "tailwind.config.js",
+        "mobile/tailwind.config.ts",
+        "src/main/windowTheme.ts",
+        "src/main/webbrowser/annotationLayer.ts",
+        "src/renderer/popup.html",
+        "resources/notify-popup/notify-popup.html",
+        "src/shared/appScrollbar.ts"
+      ]
     }
   }
 }
