@@ -44,6 +44,7 @@ import {
   workspacePathKey,
 } from '../../workspace/workspacePaths';
 import type { WorktreeError, worktreeService } from '../../worktree/WorktreeService';
+import type { ChangeTracker } from '../changeTracker';
 import { resolveCompactedHistory } from '../compactionHistory';
 import type { FacetedEngineAdapter } from '../EngineAdapter';
 import type { MessageStore } from '../messageStore';
@@ -61,6 +62,7 @@ export interface WorktreeHost {
   readonly sessions: Map<string, LiveSession>;
   readonly settings: { get: () => AppSettings; set: (patch: Partial<AppSettings>) => AppSettings };
   readonly messageStore: Pick<MessageStore, 'stamp'>;
+  readonly changes: Pick<ChangeTracker, 'rebindRoot' | 'destroyRoot'>;
   readonly dispatchingCount: Map<string, number>;
   readonly worktreeOpsBusy: Set<string>;
   readonly rehomeTrimCache: Map<string, { signature: string; value: boolean }>;
@@ -464,6 +466,9 @@ export class SessionWorktreeCoordinator {
     s.meta.cwd = activeCwd;
     s.meta.chatMode = 'work';
     this.host.persistMetas();
+    if (activeChanged) {
+      await this.rebindChangesRoot(s.meta.id, prevCwd, activeCwd, 'workspace active folder switch');
+    }
     this.host.forward(s.meta.id, {
       type: 'session.meta',
       patch: { cwd: activeCwd, workspaceId, workspaceRoots: members, chatMode: 'work' },
@@ -676,7 +681,61 @@ export class SessionWorktreeCoordinator {
         ),
       );
     }
-    return this.host.worktree.manageRemoveCheckout(req.path, { force: req.force, keepBranch: !!holder });
+    const res = await this.host.worktree.manageRemoveCheckout(req.path, { force: req.force, keepBranch: !!holder });
+    if (!holder) {
+      this.destroyUnreferencedWorktreeShadowRoots([req.path]);
+    }
+    return res;
+  }
+
+  private destroyUnreferencedWorktreeShadowRoots(
+    removedCheckouts: readonly string[],
+    extraCandidates: readonly string[] = [],
+  ): void {
+    const removedKeys = removedCheckouts.filter(Boolean).map((p) => workspacePathKey(p));
+    if (removedKeys.length === 0) return;
+    const seen = new Set<string>();
+    for (const candidate of [...removedCheckouts, ...extraCandidates]) {
+      if (!candidate) continue;
+      const key = workspacePathKey(candidate);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (!removedKeys.some((rk) => key === rk || key.startsWith(rk + '/'))) continue;
+      const referenced = [...this.host.sessions.values()].some((x) => {
+        if (x.meta.cwd && workspacePathKey(x.meta.cwd) === key) return true;
+        if (x.meta.workspaceRoots?.some((r) => workspacePathKey(r) === key)) return true;
+        if (
+          x.meta.worktree &&
+          this.host.uniqueWorktreeEntries(x.meta.worktree).some((e) => {
+            const ek = workspacePathKey(e.path);
+            return key === ek || key.startsWith(ek + '/');
+          })
+        ) {
+          return true;
+        }
+        return false;
+      });
+      if (!referenced) {
+        void this.host.changes.destroyRoot(candidate).catch(() => undefined);
+      }
+    }
+  }
+
+  private async rebindChangesRoot(
+    sessionId: string,
+    prevCwd: string,
+    nextCwd: string,
+    context: string,
+  ): Promise<void> {
+    if (isSameWorkspacePath(prevCwd, nextCwd)) return;
+    await this.host.changes.rebindRoot(sessionId, nextCwd, false).catch((err) => {
+      log.warn(
+        'changes',
+        `rebindRoot failed on ${context}`,
+        { sessionId, cwd: nextCwd },
+        err instanceof Error ? err : undefined,
+      );
+    });
   }
 
   async worktreeManageDeleteBranch(req: {
@@ -819,6 +878,9 @@ export class SessionWorktreeCoordinator {
             )
           : '';
       let mergeNote: { id: string; text: string } | undefined;
+      const prevCwd = s.meta.cwd;
+      const prevRoots = s.meta.workspaceRoots ? [...s.meta.workspaceRoots] : [];
+      const removedCheckouts: string[] = [];
       if (ok && req.cleanup) {
         const kept: string[] = [];
         for (const e of this.host.uniqueWorktreeEntries(wt)) {
@@ -832,6 +894,7 @@ export class SessionWorktreeCoordinator {
             return 'failed' as const;
           });
           if (r === 'kept') kept.push(e.path);
+          else if (r === 'removed') removedCheckouts.push(e.path);
         }
         const text = buildWorktreeMergeSummaryTextCompat(rows, kept, stashNote);
         const note: UnifiedMessage = {
@@ -856,6 +919,9 @@ export class SessionWorktreeCoordinator {
         await this.rebindFromWorktree(s, wt, mergeNote);
         returned = true;
       }
+      if (removedCheckouts.length > 0) {
+        this.destroyUnreferencedWorktreeShadowRoots(removedCheckouts, [prevCwd, ...prevRoots]);
+      }
       log.info('worktree', 'merge finalized', {
         sessionId: s.meta.id,
         ok,
@@ -872,6 +938,7 @@ export class SessionWorktreeCoordinator {
     wt: SessionWorktree,
     mergeNote?: { id: string; text: string },
   ): Promise<void> {
+    const prevCwd = s.meta.cwd;
     this.host.pinEngineSessionCwd(s);
     s.meta.cwd = this.host.mapWorktreeToRoot(wt, s.meta.cwd);
     if (s.meta.workspaceRoots) {
@@ -879,6 +946,7 @@ export class SessionWorktreeCoordinator {
     }
     s.meta.worktree = undefined;
     this.host.persistMetas();
+    await this.rebindChangesRoot(s.meta.id, prevCwd, s.meta.cwd, 'return from worktree');
     this.host.forward(s.meta.id, {
       type: 'session.meta',
       patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: undefined },
@@ -921,6 +989,7 @@ export class SessionWorktreeCoordinator {
             err instanceof Error ? err : undefined,
           );
         });
+      const prevCwd = s.meta.cwd;
       this.host.pinEngineSessionCwd(s);
       s.meta.cwd = this.host.mapRootToWorktree(created.worktree, s.meta.cwd);
       if (s.meta.workspaceRoots) {
@@ -928,6 +997,7 @@ export class SessionWorktreeCoordinator {
       }
       s.meta.worktree = created.worktree;
       this.host.persistMetas();
+      await this.rebindChangesRoot(s.meta.id, prevCwd, s.meta.cwd, 'migrate to worktree');
       this.host.forward(s.meta.id, {
         type: 'session.meta',
         patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: created.worktree },

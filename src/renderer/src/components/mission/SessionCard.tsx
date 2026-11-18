@@ -25,6 +25,7 @@ import {
 import type { GoalInfo, SessionMeta, UnifiedMessage } from '@shared/types';
 import { cleanGoalObjective } from '@shared/goal';
 import { isBackgroundRunning } from '@shared/boardSessions';
+import { isSessionTurnActive } from '@shared/sessionActivity';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { useChatStore } from '../../store/chatStore';
 import { useXAgentStore } from '../../store/xagentStore';
@@ -299,7 +300,9 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
     dispatching,
     hasActiveBackgroundWork(undefined, ui?.backgroundTasks?.tasks) || xagentActive,
   );
-  const style = STATUS_STYLE[bgRunning ? 'bgRunning' : meta.interrupted ? 'interrupted' : dispatching ? 'starting' : meta.status] ?? STATUS_STYLE.idle!;
+  const showInterrupted =
+    Boolean(meta.interrupted) && !isSessionTurnActive(meta.status) && !dispatching && !bgRunning;
+  const style = STATUS_STYLE[bgRunning ? 'bgRunning' : showInterrupted ? 'interrupted' : dispatching ? 'starting' : meta.status] ?? STATUS_STYLE.idle!;
   // 对话进行中 = running / awaiting / 发送或主进程投递在途；starting 不在此列。
   const live = meta.status === 'running' || meta.status === 'awaiting' || dispatching;
   // 状态图标源：对话进行中用品牌三星动效；等待操作用黄问号；
@@ -353,7 +356,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
 
   const statusLabel = bgRunning
     ? t('statusBgRunning')
-    : meta.interrupted
+    : showInterrupted
       ? t('interrupted')
       : meta.status === 'running'
         ? t('running')
@@ -392,7 +395,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
               : 'group-hover:pointer-events-none group-hover:opacity-0 group-focus-within:pointer-events-none group-focus-within:opacity-0'
           }`}
         >
-          {meta.unread && !meta.interrupted && (
+          {meta.unread && !showInterrupted && (
             <Tip content={t('unreadOnly')}>
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
             </Tip>
@@ -402,9 +405,9 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
                 等待操作=黄问号，其余状态=静态圆点（interrupted 优先走琥珀点）。 */}
             {bgRunning ? (
               <BrandSpinner size={12} color="var(--accent)" className="shrink-0" />
-            ) : !meta.interrupted && meta.status === 'awaiting' ? (
+            ) : !showInterrupted && meta.status === 'awaiting' ? (
               <CircleHelp size={13} className="shrink-0 animate-pulse" />
-            ) : !meta.interrupted && busyUi ? (
+            ) : !showInterrupted && busyUi ? (
               <BrandSpinner size={12} color="var(--accent)" className="shrink-0" />
             ) : (
               <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
