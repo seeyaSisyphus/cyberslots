@@ -18,7 +18,11 @@ import { ompAudit } from './identity';
 import { OmpSubagentUsage } from './subagentUsage';
 import { resultText } from './toolResult';
 import {
-  isRecord,
+  extractOmpBatchAckProgress,
+  extractOmpBatchJobEntries,
+  extractOmpDispatchMembers,
+} from './dialect/wireParse';
+import {
   num,
   parseTaskResultEnvelopes,
   str,
@@ -318,44 +322,18 @@ export class OmpSubagentBatch {
   }
 
   applyJobSnapshots(envelope: unknown): void {
-    if (!isRecord(envelope)) return;
-    const details = isRecord(envelope.details) ? envelope.details : undefined;
-    if (!details) return;
     const receivedAt = Date.now();
-    for (const key of ['jobs', 'results'] as const) {
-      const list = details[key];
-      if (!Array.isArray(list)) continue;
-      for (const entry of list) {
-        if (!isRecord(entry)) continue;
-        const id = str(entry.id) ?? str(entry.jobId);
-        if (!id) continue;
-        const view = this.findViewByEngineId(id);
-        if (!view) continue;
-        this.applySubagentJobResult(view, entry, receivedAt);
-      }
+    for (const { id, raw } of extractOmpBatchJobEntries(envelope)) {
+      const view = this.findViewByEngineId(id);
+      if (!view) continue;
+      this.applySubagentJobResult(view, raw, receivedAt);
     }
   }
 
   dispatchMembersFromArgs(
     args: Record<string, unknown> | undefined,
   ): Array<{ id: string; title?: string; agent?: string; taskPrompt?: string }> {
-    const tasks = args?.tasks;
-    if (!Array.isArray(tasks) || tasks.length <= 1) return [];
-    const out: Array<{ id: string; title?: string; agent?: string; taskPrompt?: string }> = [];
-    tasks.forEach((entry, index) => {
-      if (!isRecord(entry)) return;
-      const name = str(entry.name);
-      const id = name ?? str(entry.id) ?? `slot:${index}`;
-      const agent = str(entry.agent);
-      const taskPrompt = str(entry.task);
-      out.push({
-        id,
-        ...(name ? { title: name } : {}),
-        ...(agent ? { agent } : {}),
-        ...(taskPrompt ? { taskPrompt } : {}),
-      });
-    });
-    return out;
+    return extractOmpDispatchMembers(args);
   }
 
   ensureSplitView(
@@ -445,58 +423,46 @@ export class OmpSubagentBatch {
   }
 
   syncBatchMembersFromAck(toolCallId: string, frame: OmpFrame): void {
-    const result = isRecord(frame.result) ? frame.result : undefined;
-    const details = result && isRecord(result.details) ? result.details : undefined;
-    const progressList = details && Array.isArray(details.progress) ? details.progress : undefined;
-    const asyncRunning = str(isRecord(result?.details) && isRecord(result.details.async) ? result.details.async.state : undefined) === 'running';
+    const { asyncRunning, items } = extractOmpBatchAckProgress(frame);
     const cardIds = this.batchTaskMembers.get(toolCallId) ?? [];
-    if (progressList && progressList.length > 0) {
-      progressList.forEach((entry, fallbackIndex) => {
-        if (!isRecord(entry)) return;
-        const index = num(entry.index) ?? fallbackIndex;
-        const id = str(entry.id) ?? str(entry.name) ?? `slot:${index}`;
-        const captured = captureTaskPrompt(entry.task) ?? captureTaskPrompt(entry.assignment);
-        let view = this.subagents.get(this.splitCardId(toolCallId, index));
+    if (items.length > 0) {
+      for (const item of items) {
+        let view = this.subagents.get(this.splitCardId(toolCallId, item.index));
         if (!view) {
-          view = this.ensureSplitView(toolCallId, index, {
-            id,
-            ...(str(entry.agent) !== undefined ? { agent: str(entry.agent)! } : {}),
-            ...(captured !== undefined ? { taskPrompt: captured.taskPrompt } : {}),
+          view = this.ensureSplitView(toolCallId, item.index, {
+            id: item.id,
+            ...(item.agent !== undefined ? { agent: item.agent } : {}),
+            ...(item.taskPrompt !== undefined ? { taskPrompt: item.taskPrompt } : {}),
           });
         } else {
           if (view.terminated) {
             view._emitSig = undefined;
             view.lineLockedToEngine = undefined;
           }
-          this.setViewId(view, id);
-          const agent = str(entry.agent);
-          if (agent !== undefined && (view.agentType === undefined || view.agentType === 'task')) {
-            view.agentType = agent;
+          this.setViewId(view, item.id);
+          if (item.agent !== undefined && (view.agentType === undefined || view.agentType === 'task')) {
+            view.agentType = item.agent;
           }
-          if (view.taskPrompt === undefined && captured !== undefined) {
-            view.taskPrompt = captured.taskPrompt;
-            view.taskPromptTruncated = captured.taskPromptTruncated;
+          if (view.taskPrompt === undefined && item.taskPrompt !== undefined) {
+            view.taskPrompt = item.taskPrompt;
+            view.taskPromptTruncated = item.taskPromptTruncated;
           }
         }
         if (!cardIds.includes(view.cardId)) cardIds.push(view.cardId);
         view.confirmed = true;
         if (asyncRunning) view.detached = true;
-        const tokens = num(entry.tokens);
-        const durationMs = num(entry.durationMs);
-        const toolCount = num(entry.toolCount);
-        if (tokens !== undefined || durationMs !== undefined || toolCount !== undefined) {
+        if (item.tokens !== undefined || item.durationMs !== undefined || item.toolCount !== undefined) {
           view.stats = {
-            ...(tokens !== undefined ? { totalTokens: tokens } : {}),
-            ...(durationMs !== undefined ? { totalDurationMs: durationMs } : {}),
-            ...(toolCount !== undefined ? { totalToolUseCount: toolCount } : {}),
+            ...(item.tokens !== undefined ? { totalTokens: item.tokens } : {}),
+            ...(item.durationMs !== undefined ? { totalDurationMs: item.durationMs } : {}),
+            ...(item.toolCount !== undefined ? { totalToolUseCount: item.toolCount } : {}),
           };
         }
-        const model = str(entry.resolvedModel) ?? str(entry.resolvedModelIdentity);
-        if (model !== undefined) {
-          view.model = model;
+        if (item.model !== undefined) {
+          view.model = item.model;
           view.modelSource = 'engine';
         }
-        const entryStatus = str(entry.status);
+        const entryStatus = item.status;
         const toolStatus: ToolCallStatus =
           entryStatus === 'failed'
             ? 'failed'
@@ -522,7 +488,7 @@ export class OmpSubagentBatch {
           background: toolStatus === 'in_progress' && view.detached === true,
           receipt: false,
         });
-      });
+      }
     } else if (frame.isError !== true) {
       ompAudit('protocol-mismatch', 'batch-ack-without-progress', { toolCallId });
     }

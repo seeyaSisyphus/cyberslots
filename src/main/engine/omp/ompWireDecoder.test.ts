@@ -2,7 +2,15 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { CanonicalLifecycleKernel, validateCanonicalFrame, type CanonicalFrame } from '../ir';
+import {
+  CanonicalLifecycleKernel,
+  EngineSessionPipeline,
+  ShadowDualRunComparator,
+  TurnLifecycleKernel,
+  validateCanonicalFrame,
+  type CanonicalFrame,
+} from '../ir';
+import { DEFAULT_OMP_FALLBACK_PROFILE } from './OmpAdapter';
 import {
   decodeOmpCompactCardFrame,
   decodeOmpErrorFrame,
@@ -19,6 +27,7 @@ import {
   decodeOmpTurnStartedFrame,
   decodeOmpUsageFrame,
   decodeOmpWireRecord,
+  decodeOmpWireResult,
 } from './ompWireDecoder';
 
 const OMP_SNAPSHOT_ROOT = join(process.cwd(), 'test', 'snapshots', 'omp');
@@ -127,6 +136,45 @@ describe('ompWireDecoder (pure wire -> CanonicalFrame)', () => {
       }
       expect(frames.some((f) => f.kind === 'turn.started'), `${scenario} should decode turn.started`).toBe(true);
       expect(frames.some((f) => f.kind === 'turn.ended'), `${scenario} should decode turn.ended`).toBe(true);
+    }
+  });
+
+  it('matches legacy TurnLifecycleKernel path with zero ShadowDualRunComparator mismatches across recorded omp snapshots', () => {
+    expect(existsSync(OMP_SNAPSHOT_ROOT)).toBe(true);
+    const scenarios = readdirSync(OMP_SNAPSHOT_ROOT, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && existsSync(join(OMP_SNAPSHOT_ROOT, entry.name, 'wire.jsonl')))
+      .map((entry) => entry.name)
+      .sort();
+    expect(scenarios.length).toBeGreaterThanOrEqual(12);
+
+    for (const scenario of scenarios) {
+      const comparator = new ShadowDualRunComparator({
+        sessionId: `omp-shadow-${scenario}`,
+        engine: 'omp',
+        kernel: 'turnSettlement',
+      });
+      const legacyKernel = new TurnLifecycleKernel({
+        sessionId: `omp-shadow-legacy-${scenario}`,
+        engine: 'omp',
+        emit: (ev) => comparator.recordLegacy(ev),
+      });
+      const pipeline = new EngineSessionPipeline({
+        engine: 'omp',
+        sessionId: `omp-shadow-pipe-${scenario}`,
+        profile: DEFAULT_OMP_FALLBACK_PROFILE,
+        emit: () => undefined,
+        shadowComparator: comparator,
+      });
+
+      legacyKernel.beginPrompt({ turnId: 1 });
+      pipeline.beginPrompt({ turnId: 1 });
+      const records = readWireLines(scenario);
+      for (const rec of records) {
+        const res = decodeOmpWireResult(rec, { turnId: 1, cwd: '/repo', availableModels: ['claude'] });
+        legacyKernel.applyDecodeResult(res);
+        pipeline.applyDecodeResult(res);
+      }
+      expect(comparator.summary().mismatched, `scenario ${scenario}`).toBe(0);
     }
   });
 });

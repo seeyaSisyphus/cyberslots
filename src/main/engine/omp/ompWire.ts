@@ -15,8 +15,6 @@ import type {
   GoalInfo,
   PermissionMode,
   PermissionOptionView,
-  PlanEntry,
-  SlashCommandInfo,
   ToolCallStatus,
 } from '@shared/types';
 import type { BackgroundTaskStatus } from '@shared/backgroundTask';
@@ -36,6 +34,37 @@ import type { AskQuestion, GenericQuestion } from './askForm';
 import { approvalBucket } from './approvalMode';
 import type { HostMcpServerSpec } from './hostToolsBridge';
 import type { OmpFrame, OmpTransportFactory } from './rpcTransport';
+
+import {
+  asyncJobOf,
+  batchTaskOf,
+  commandInfoFrom,
+  engineProgressLine,
+  errorTextOf,
+  firstNonEmptyLine,
+  isRecord,
+  mapOmpTodoPhases,
+  mapOmpTodos,
+  num,
+  outputTailLines,
+  resolvedToolLocationsFor,
+  str,
+} from './dialect/wireParse';
+export {
+  asyncJobOf,
+  batchTaskOf,
+  commandInfoFrom,
+  engineProgressLine,
+  errorTextOf,
+  firstNonEmptyLine,
+  isRecord,
+  mapOmpTodoPhases,
+  mapOmpTodos,
+  num,
+  outputTailLines,
+  resolvedToolLocationsFor,
+  str,
+};
 
 /** 权限轴档位全集（与旧 omp 同构）：plan 已拆为独立开关、不进此列。 */
 export const AVAILABLE_MODES: PermissionMode[] = ['default', 'auto', 'yolo'];
@@ -197,41 +226,6 @@ export function buildOmpArgs(opts: OmpAdapterOptions): string[] {
   return args;
 }
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-export function str(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
-export function num(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-}
-
-/** 批量 task（`args.tasks[]`）首个槽位的任务书（RPC 实测派发恒走批量形态）。 */
-export function batchTaskOf(args: Record<string, unknown>): unknown {
-  const tasks = args.tasks;
-  if (!Array.isArray(tasks) || tasks.length === 0) return undefined;
-  const first = tasks[0];
-  return isRecord(first) ? first.task : undefined;
-}
-
-/** 工具结果/进度信封里的后台任务结构（`details.async`）。 */
-export function asyncJobOf(envelope: unknown): Record<string, unknown> | undefined {
-  if (!isRecord(envelope)) return undefined;
-  const details = isRecord(envelope.details) ? envelope.details : undefined;
-  return details && isRecord(details.async) ? details.async : undefined;
-}
-
-/** 文件工具终态的 `details.resolvedPath` → locations。 */
-export function resolvedToolLocationsFor(toolName: string, value: unknown): string[] | undefined {
-  if (toolName !== 'edit' && toolName !== 'write') return undefined;
-  if (!isRecord(value) || !isRecord(value.details)) return undefined;
-  const path = str(value.details.resolvedPath);
-  return path ? [path] : undefined;
-}
-
 /** 后台任务 rail 的 taskId 命名空间。 */
 export function subagentBackgroundTaskId(view: { id: string; parentToolCallId?: string }): string {
   return view.parentToolCallId !== undefined
@@ -244,16 +238,6 @@ export function asyncBackgroundTaskId(spawnGen: number, jobId: string): string {
   return `async:${spawnGen}:${jobId}`;
 }
 
-/** 取文本首个非空行（子代理标题/进度摘要只显示一行）。 */
-export function firstNonEmptyLine(text: string | undefined): string | undefined {
-  if (!text) return undefined;
-  for (const line of text.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed) return trimmed;
-  }
-  return undefined;
-}
-
 /** 子代理 rail 标题：模型自选 name（= 帧 `id`）→ 任务书首行（不用 `agent`）。 */
 export function subagentBackgroundTitle(payload: Record<string, unknown>): string | undefined {
   return (
@@ -262,26 +246,6 @@ export function subagentBackgroundTitle(payload: Record<string, unknown>): strin
     firstNonEmptyLine(str(payload.description)) ??
     firstNonEmptyLine(str(payload.assignment) ?? str(payload.task))
   );
-}
-
-/** `recentOutput` 是字符串数组；对象形态按 text/line 兜底。 */
-export function outputTailLines(raw: unknown): string[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const lines: string[] = [];
-  for (const item of raw) {
-    const line = str(item) ?? (isRecord(item) ? (str(item.text) ?? str(item.line)) : undefined);
-    if (line !== undefined) lines.push(line);
-  }
-  return lines.length > 0 ? lines.slice(-20) : undefined;
-}
-
-/** 进度帧的引擎原生当前行：`lastIntent` → 最近工具的 intent/tool。 */
-export function engineProgressLine(progress: Record<string, unknown>): string | undefined {
-  const intent = str(progress.lastIntent);
-  if (intent !== undefined) return intent;
-  const recentTools = Array.isArray(progress.recentTools) ? progress.recentTools : undefined;
-  const lastTool = recentTools && recentTools.length > 0 ? recentTools[recentTools.length - 1] : undefined;
-  return isRecord(lastTool) ? (str(lastTool.intent) ?? str(lastTool.tool)) : undefined;
 }
 
 /** 子代理终态（lifecycle / progress / async-result）→ 后台任务终态。 */
@@ -319,47 +283,6 @@ export function backgroundStatusFromAsyncState(raw: string | undefined): Backgro
     default:
       return 'lost';
   }
-}
-
-/** 终态帧上的错误正文（`error` 可为字符串或 `{message}`；`errorMessage` 兜底）。 */
-export function errorTextOf(detail: Record<string, unknown> | undefined): string | undefined {
-  if (!detail) return undefined;
-  const error = detail.error;
-  if (typeof error === 'string' && error.length > 0) return error;
-  if (isRecord(error)) {
-    const message = str(error.message);
-    if (message) return message;
-  }
-  return str(detail.errorMessage);
-}
-
-/** omp 待办 → CyberSlots 计划条目。 */
-export function mapOmpTodos(raw: unknown): PlanEntry[] | undefined {
-  if (!Array.isArray(raw) || raw.length === 0) return undefined;
-  const out: PlanEntry[] = [];
-  for (const item of raw) {
-    if (!isRecord(item)) continue;
-    const content = str(item.content);
-    if (!content) continue;
-    const status = str(item.status) ?? 'pending';
-    if (status === 'abandoned') continue;
-    out.push({
-      content,
-      status: status === 'completed' ? 'completed' : status === 'in_progress' ? 'in_progress' : 'pending',
-    });
-  }
-  return out.length > 0 ? out : undefined;
-}
-
-/** `TodoPhase[]` 拍平为计划条目。 */
-export function mapOmpTodoPhases(raw: unknown): PlanEntry[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const flat: unknown[] = [];
-  for (const phase of raw) {
-    if (!isRecord(phase) || !Array.isArray(phase.tasks)) continue;
-    flat.push(...phase.tasks);
-  }
-  return mapOmpTodos(flat);
 }
 
 /** 异步投递信封里的 `<task-result>` 块。 */
@@ -607,20 +530,6 @@ export const COMMAND_BLACKLIST = new Set<string>([
   'quit',
   'exit',
 ]);
-
-/** RPC 命令目录项 → CS 斜杠菜单项。 */
-export function commandInfoFrom(item: Record<string, unknown>): SlashCommandInfo | undefined {
-  const name = str(item.name);
-  if (!name || COMMAND_BLACKLIST.has(name)) return undefined;
-  const description = str(item.description);
-  const input = isRecord(item.input) ? item.input : undefined;
-  const hint = input ? str(input.hint) : undefined;
-  return {
-    name,
-    ...(description !== undefined ? { description } : {}),
-    ...(hint !== undefined ? { hint } : {}),
-  };
-}
 
 /** RPC `goal_updated.goal.status` → CS `GoalInfo.status`。 */
 export function goalStatusFor(raw: string | undefined): GoalInfo['status'] | null {

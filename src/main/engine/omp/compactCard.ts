@@ -7,6 +7,7 @@ import {
   type CanonicalFrame,
   type CompactionKernelProfile,
 } from '../ir';
+import { extractOmpCompactionTokensBefore, str } from './dialect/wireParse';
 import type { OmpFrame } from './rpcTransport';
 
 const COMPACT_AFTER_READ_TIMEOUT_MS = 10_000;
@@ -22,7 +23,7 @@ const DEFAULT_OMP_COMPACTION_PROFILE: CompactionKernelProfile = {
 
 export interface CompactCardHooks {
   /** 规范帧入口：压缩卡经 CanonicalLifecycleKernel 显式 mode 出卡。 */
-  ingest: (frame: CanonicalFrame) => void;
+  emitFrame: (frame: CanonicalFrame) => void;
   /** 卡片归属回合：无在途回合时先开一个（有副作用，原 compactionTurnId 语义）。 */
   turnId(): number;
   /** 窗口口径原始值（0 = 未知）：engine 自报优先、fallback 主进程下发兜底。 */
@@ -41,7 +42,7 @@ export class OmpCompactCards {
   constructor(private readonly hooks: CompactCardHooks) {
     this.compaction = new CompactionKernelController(
       hooks.compactionProfile ?? DEFAULT_OMP_COMPACTION_PROFILE,
-      hooks.ingest,
+      hooks.emitFrame,
       { cardPrefix: 'compact' },
     );
   }
@@ -122,8 +123,7 @@ export class OmpCompactCards {
   onAutoEnd(frame: OmpFrame): void {
     const turnId = this.hooks.turnId();
     const tracked = this.cardByTurn?.turnId === turnId ? this.cardByTurn.id : undefined;
-    const result = isRecord(frame.result) ? frame.result : undefined;
-    const before = result ? num(result.tokensBefore) : undefined;
+    const before = extractOmpCompactionTokensBefore(frame);
     if (frame.aborted === true) {
       this.compaction.submit({
         kind: 'compaction.signal',
@@ -179,16 +179,4 @@ export class OmpCompactCards {
       });
     })();
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function str(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
-function num(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }

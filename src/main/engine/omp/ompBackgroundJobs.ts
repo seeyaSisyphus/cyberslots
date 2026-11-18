@@ -15,6 +15,7 @@ import type { CanonicalFrameSink } from '../ir';
 import type { BackgroundLedger } from '../backgroundLedger';
 import { SUBAGENT_LINE_MAX } from '../subagentStream';
 import { OMP_ENGINE_ID } from './identity';
+import { extractOmpDetailsJobs } from './dialect/wireParse';
 import {
   ASYNC_WORK_CEILING_MS,
   asyncBackgroundTaskId,
@@ -23,7 +24,6 @@ import {
   backgroundStatusFromTerminal,
   engineProgressLine,
   errorTextOf,
-  isRecord,
   num,
   outputTailLines,
   str,
@@ -33,7 +33,7 @@ import {
 
 export interface OmpBackgroundJobsHost {
   readonly bgLedger: BackgroundLedger;
-  ingest: CanonicalFrameSink;
+  emitFrame: CanonicalFrameSink;
   getSpawnGen: () => number;
   getToolTitle: (toolCallId: string) => string | undefined;
   findViewByEngineId: (id: string) => SubagentView | undefined;
@@ -109,32 +109,17 @@ export class OmpBackgroundJobs {
   }
 
   settleAsyncJobSnapshots(envelope: unknown): void {
-    if (!isRecord(envelope)) return;
-    const details = isRecord(envelope.details) ? envelope.details : undefined;
-    if (!details) return;
-    const jobs = details.jobs;
-    if (Array.isArray(jobs)) {
-      for (const job of jobs) {
-        if (!isRecord(job)) continue;
-        const id = str(job.id);
-        if (!id) continue;
-        const type = str(job.type);
-        if (this.host.bgLedger.isKindExempt(type) || this.host.findViewByEngineId(id)) continue;
-        const status = str(job.status);
-        if (status === undefined || status === 'running') continue;
-        this.settleBackgroundJob(this.asyncTaskId(id), type, type);
-        this.settleAsyncBackgroundTask(id, status);
-      }
+    const { jobs, cancelled } = extractOmpDetailsJobs(envelope);
+    for (const job of jobs) {
+      if (this.host.bgLedger.isKindExempt(job.type) || this.host.findViewByEngineId(job.id)) continue;
+      if (job.status === undefined || job.status === 'running') continue;
+      this.settleBackgroundJob(this.asyncTaskId(job.id), job.type, job.type);
+      this.settleAsyncBackgroundTask(job.id, job.status);
     }
-    const cancelled = details.cancelled;
-    if (Array.isArray(cancelled)) {
-      for (const item of cancelled) {
-        if (!isRecord(item)) continue;
-        const id = str(item.id);
-        if (!id || this.host.findViewByEngineId(id)) continue;
-        this.settleBackgroundJob(this.asyncTaskId(id), 'cancelled');
-        this.settleAsyncBackgroundTask(id, str(item.status) ?? 'cancelled');
-      }
+    for (const item of cancelled) {
+      if (this.host.findViewByEngineId(item.id)) continue;
+      this.settleBackgroundJob(this.asyncTaskId(item.id), 'cancelled');
+      this.settleAsyncBackgroundTask(item.id, item.status ?? 'cancelled');
     }
   }
 
@@ -212,7 +197,7 @@ export class OmpBackgroundJobs {
       ...(view.agentType !== undefined ? { agentType: view.agentType } : {}),
       ...(view.model !== undefined ? { model: view.model } : {}),
     };
-    this.host.ingest({
+    this.host.emitFrame({
       kind: 'background.task.upsert',
       task: {
         id: taskId,
@@ -269,7 +254,7 @@ export class OmpBackgroundJobs {
       ...(eventCount !== undefined ? { toolCount: eventCount } : {}),
     };
     const toolCallId = this.subagentLinkToolCallId(view);
-    this.host.ingest({
+    this.host.emitFrame({
       kind: 'background.task.upsert',
       task: {
         id: taskId,
@@ -303,7 +288,7 @@ export class OmpBackgroundJobs {
     if (!this.bgTaskSigs.delete(taskId)) return;
     const error = errorTextOf(detail);
     const exitCode = detail ? num(detail.exitCode) : undefined;
-    this.host.ingest({
+    this.host.emitFrame({
       kind: 'background.task.settled',
       taskId,
       status: backgroundStatusFromTerminal(rawStatus),
@@ -322,7 +307,7 @@ export class OmpBackgroundJobs {
     if (this.bgAsyncTaskIds.has(taskId)) return;
     this.bgAsyncTaskIds.add(taskId);
     const kind: BackgroundTaskKind = type === 'bash' ? 'shell' : 'job';
-    this.host.ingest({
+    this.host.emitFrame({
       kind: 'background.task.upsert',
       task: {
         id: taskId,
@@ -343,7 +328,7 @@ export class OmpBackgroundJobs {
   settleAsyncBackgroundTask(jobId: string, rawState: string | undefined): void {
     const taskId = this.asyncTaskId(jobId);
     if (!this.bgAsyncTaskIds.delete(taskId)) return;
-    this.host.ingest({ kind: 'background.task.settled', taskId, status: backgroundStatusFromAsyncState(rawState) });
+    this.host.emitFrame({ kind: 'background.task.settled', taskId, status: backgroundStatusFromAsyncState(rawState) });
   }
 
   settleLostBackgroundTasks(reason?: string): void {
@@ -352,7 +337,7 @@ export class OmpBackgroundJobs {
     for (const view of this.host.getSubagents()) {
       const taskId = this.subagentTaskId(view);
       const reported = this.bgTaskSigs.delete(taskId);
-      if (reported) this.host.ingest({ kind: 'background.task.settled', taskId, status: 'lost', error });
+      if (reported) this.host.emitFrame({ kind: 'background.task.settled', taskId, status: 'lost', error });
       if (view.terminated) continue;
       const shouldSettle = view.splitCard ? !view.resultSettled : view.detached === true;
       if (!shouldSettle) continue;
@@ -380,7 +365,7 @@ export class OmpBackgroundJobs {
     }
     for (const taskId of [...this.bgAsyncTaskIds]) {
       this.bgAsyncTaskIds.delete(taskId);
-      this.host.ingest({ kind: 'background.task.settled', taskId, status: 'lost', error });
+      this.host.emitFrame({ kind: 'background.task.settled', taskId, status: 'lost', error });
     }
     if (lostViews.length > 0) this.host.harvestSubagentUsage();
   }

@@ -1,20 +1,20 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-18",
-  "reason": "refresh 3 unchanged-count direct-kernel-ingest site fingerprints after birth/prompt turnId attribution fixes in AntigravityAdapter, codexTurnStream, and opencodeSubagents",
+  "updatedAt": "2026-11-19",
+  "reason": "P3.2: wire omp onto EngineSessionPipeline and isolate wire parsing into dialect/wireParse.ts",
   "files": {
+    "src/main/engine/antigravity/antigravityAcp.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 7,
+      "fingerprint": "9893bc7038191815"
+    },
     "src/main/engine/antigravity/AntigravityAdapter.ts": {
       "raw": 0,
       "terminal": 0,
       "directIngest": 30,
       "rawWireRead": 1,
       "fingerprint": "d50e74faa5530ddd"
-    },
-    "src/main/engine/antigravity/antigravityAcp.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 7,
-      "fingerprint": "9893bc7038191815"
     },
     "src/main/engine/antigravity/antigravityBackgroundCommandTracker.ts": {
       "raw": 0,
@@ -204,12 +204,6 @@
       "directIngest": 64,
       "fingerprint": "66518934c1317659"
     },
-    "src/main/engine/dsh/DshServerHost.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 2,
-      "fingerprint": "23ad87c85fbbce2e"
-    },
     "src/main/engine/dsh/dshCommandsPlugins.ts": {
       "raw": 0,
       "terminal": 0,
@@ -240,24 +234,17 @@
       "rawWireRead": 2,
       "fingerprint": "342a9a5ad083010c"
     },
+    "src/main/engine/dsh/DshServerHost.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 2,
+      "fingerprint": "23ad87c85fbbce2e"
+    },
     "src/main/engine/dsh/resolveDsh.ts": {
       "raw": 0,
       "terminal": 0,
       "rawWireRead": 1,
       "fingerprint": "e91296d26ff7cd34"
-    },
-    "src/main/engine/kimi/KapServerHost.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 8,
-      "fingerprint": "5305dee6e66be649"
-    },
-    "src/main/engine/kimi/KimiKapAdapter.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 37,
-      "rawWireRead": 5,
-      "fingerprint": "90f655afd6b148e3"
     },
     "src/main/engine/kimi/kapApprovalDisplay.ts": {
       "raw": 0,
@@ -295,6 +282,12 @@
       "rawWireRead": 5,
       "fingerprint": "0d5d2f162339cdc1"
     },
+    "src/main/engine/kimi/KapServerHost.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 8,
+      "fingerprint": "5305dee6e66be649"
+    },
     "src/main/engine/kimi/kapSubagentEvents.ts": {
       "raw": 0,
       "terminal": 0,
@@ -326,93 +319,18 @@
       "rawWireRead": 3,
       "fingerprint": "a97b0b8fc960e35f"
     },
-    "src/main/engine/omp/OmpAdapter.ts": {
+    "src/main/engine/kimi/KimiKapAdapter.ts": {
       "raw": 0,
       "terminal": 0,
-      "directIngest": 18,
-      "fingerprint": "5fc184607d8e0e74"
-    },
-    "src/main/engine/omp/askForm.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 2,
-      "fingerprint": "5ba36b405543885a"
-    },
-    "src/main/engine/omp/compactCard.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "d29abc3698abc743"
-    },
-    "src/main/engine/omp/hostToolsBridge.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 13,
-      "fingerprint": "4f03d8c1b526d6f6"
-    },
-    "src/main/engine/omp/ompBackgroundJobs.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 7,
-      "rawWireRead": 4,
-      "fingerprint": "bf5aeb7ae4ee2920"
-    },
-    "src/main/engine/omp/ompControlPlane.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 15,
-      "rawWireRead": 1,
-      "fingerprint": "823ade0ca7316cb5"
-    },
-    "src/main/engine/omp/ompRuntimeSync.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 7,
-      "rawWireRead": 19,
-      "fingerprint": "d1a38f79f7733947"
-    },
-    "src/main/engine/omp/ompSubagentBatch.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 9,
-      "fingerprint": "595842b176305720"
-    },
-    "src/main/engine/omp/ompSubagentCoordinator.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 9,
-      "fingerprint": "c90dc51f6e14c730"
-    },
-    "src/main/engine/omp/ompTurnLifecycle.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 3,
-      "rawWireRead": 9,
-      "fingerprint": "501bec6dd3c2d167"
-    },
-    "src/main/engine/omp/ompWire.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 12,
-      "fingerprint": "c36b5b9bdfbf8358"
+      "directIngest": 37,
+      "rawWireRead": 5,
+      "fingerprint": "90f655afd6b148e3"
     },
     "src/main/engine/omp/rpcTransport.ts": {
       "raw": 0,
       "terminal": 0,
       "rawWireRead": 6,
       "fingerprint": "348867eaa595336c"
-    },
-    "src/main/engine/omp/subagentTranscript.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 6,
-      "fingerprint": "b417fe97fe148be7"
-    },
-    "src/main/engine/omp/toolResult.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 4,
-      "fingerprint": "e1541593eff0dcb4"
     },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
       "raw": 0,
@@ -427,12 +345,6 @@
       "rawWireRead": 1,
       "fingerprint": "9a6fbc3e9828c51f"
     },
-    "src/main/engine/opencode/OpencodeServerHost.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 3,
-      "fingerprint": "ce3af33ddd26ca67"
-    },
     "src/main/engine/opencode/opencodeFormFlow.ts": {
       "raw": 0,
       "terminal": 0,
@@ -444,6 +356,12 @@
       "terminal": 0,
       "rawWireRead": 2,
       "fingerprint": "1bd688fb28c5bb6c"
+    },
+    "src/main/engine/opencode/OpencodeServerHost.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 3,
+      "fingerprint": "ce3af33ddd26ca67"
     },
     "src/main/engine/opencode/opencodeSteer.ts": {
       "raw": 0,

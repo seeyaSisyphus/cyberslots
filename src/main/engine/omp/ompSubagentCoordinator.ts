@@ -28,9 +28,13 @@ import type { OmpFrame, OmpTransport } from './rpcTransport';
 import type { OmpBackgroundJobs } from './ompBackgroundJobs';
 import type { OmpSubagentBatch } from './ompSubagentBatch';
 import {
+  extractOmpDataRecord,
+  extractOmpSubRecord,
+  extractOmpSubagentItemsList,
+} from './dialect/wireParse';
+import {
   CONTROL_REQUEST_TIMEOUT_MS,
   engineProgressLine,
-  isRecord,
   num,
   str,
   subagentCardSig,
@@ -78,7 +82,7 @@ export class OmpSubagentCoordinator {
     if (res.success !== true) {
       throw new Error(str(res.error) ?? L('取消子代理被引擎拒绝', 'Subagent cancel rejected by the engine'));
     }
-    const data = isRecord(res.data) ? res.data : undefined;
+    const data = extractOmpDataRecord(res.data);
     return data?.cancelled === true;
   }
 
@@ -97,7 +101,7 @@ export class OmpSubagentCoordinator {
       { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS },
     );
     if (res.success !== true) return { entries: [], unavailable: true, source: 'rpc-fallback' };
-    const data = isRecord(res.data) ? res.data : undefined;
+    const data = extractOmpDataRecord(res.data);
     const rawEntries = Array.isArray(data?.entries) ? data.entries : [];
     const parsed = parseOmpSubagentEntries(rawEntries, { cwd: this.host.getCwd() });
     const nextByte = num(data?.nextByte);
@@ -115,31 +119,16 @@ export class OmpSubagentCoordinator {
     const transport = this.host.requireTransport();
     const res = await transport.request({ type: 'get_subagents' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS });
     if (res.success !== true) return [];
-    const data = isRecord(res.data) ? res.data : undefined;
-    const list = Array.isArray(data?.subagents) ? data.subagents : [];
-    const out: Array<{ id: string; parentToolCallId?: string; sessionFile?: string }> = [];
-    for (const item of list) {
-      if (!isRecord(item)) continue;
-      const id = str(item.id);
-      if (id === undefined) continue;
-      const parentToolCallId = str(item.parentToolCallId);
-      const sessionFile = str(item.sessionFile);
-      out.push({
-        id,
-        ...(parentToolCallId !== undefined ? { parentToolCallId } : {}),
-        ...(sessionFile !== undefined ? { sessionFile } : {}),
-      });
-    }
-    return out;
+    return extractOmpSubagentItemsList(res.data);
   }
 
   onSubagentFrame(type: string, frame: OmpFrame): void {
-    const payload = isRecord(frame.payload) ? frame.payload : undefined;
+    const payload = extractOmpDataRecord(frame.payload);
     if (!payload) {
       ompAudit('parse-error', `subagent-frame:${type}`, frame);
       return;
     }
-    const progress = isRecord(payload.progress) ? payload.progress : undefined;
+    const progress = extractOmpDataRecord(payload.progress);
     const id = str(payload.id) ?? (progress ? str(progress.id) : undefined);
     if (!id) return;
     const view = this.resolveSubagentView(id, payload, progress);
@@ -152,7 +141,7 @@ export class OmpSubagentCoordinator {
       this.onSubagentProgress(view, progress);
       return;
     }
-    const event = isRecord(payload.event) ? payload.event : undefined;
+    const event = extractOmpDataRecord(payload.event);
     if (event) this.onSubagentEvent(view, event);
   }
 
@@ -396,7 +385,7 @@ export class OmpSubagentCoordinator {
     switch (eventType) {
       case 'message_start':
       case 'message_update': {
-        const inner = isRecord(event.assistantMessageEvent) ? event.assistantMessageEvent : undefined;
+        const inner = extractOmpSubRecord(event, 'assistantMessageEvent');
         const innerType = str(inner?.type);
         const delta = inner ? str(inner.delta) : undefined;
         if (delta !== undefined) {
@@ -409,7 +398,7 @@ export class OmpSubagentCoordinator {
       case 'tool_execution_start': {
         const toolCallId = str(event.toolCallId);
         const toolName = str(event.toolName);
-        const args = isRecord(event.args) ? event.args : undefined;
+        const args = extractOmpSubRecord(event, 'args');
         const target = toolName !== undefined ? ompToolTarget(toolName, args, this.host.getCwd()) : undefined;
         const toolKind = toolName !== undefined ? ompToolKind(toolName) : undefined;
         view.stream.clearLineSource();
