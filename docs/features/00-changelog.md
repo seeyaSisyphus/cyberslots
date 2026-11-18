@@ -1,5 +1,17 @@
 # 更新记录
 
+> 🆕 **2026-11-18 追加（移动端魔法贴同构第一阶段：跨端魔法贴通道与共享判据，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-226-mobile-magic-chips-flow-and-snapshot-viewer.md](04-features/04-226-mobile-magic-chips-flow-and-snapshot-viewer.md) §3.9）**：用户追问「桌面端魔法贴效果丰富，移动端还欠缺哪些、能否一致」。盘点后先收付通道层 —— 远程 `ingestSelections` 当年只放行 `race_artifact`，代码 / 终端 / 页面批注选区一旦从手机端发出即被拒，队列编辑与回退只能还原赛马引用；`toRemoteMessages` 又剥掉了 `webDebugCard`。本轮：
+> - **① 四类选区准入**：`rpcShared.ts` 的 `ingestSelections(deps, raw, meta?)` 按 `race_artifact` / `annotation` / `TerminalSelection` / `CodeSelection` 分流，总数 ≤ `MAX_FILE_ATTACHMENTS`、正文 ≤ `MAX_SEND_TEXT_CHARS`；代码选区 `path` 经 `resolveSessionReadFs` 收敛到会话工作区根（越界 `invalid_params: selection_path`）；批注剥离客户端 `attachmentPath` / `attachmentPaths`；四处调用点（`send` / `goalSet` / `enqueue` / `steerQueued`）传 `meta`。
+> - **② 共享判据**：`selectionChips.ts` 新增 `isSelectionTruncated` / `isSameChatSelection` / `isChatSelection`，`SelectionChipRef` 补 `truncated` / `instruction` / `selector`；`fileChips.ts` 的 `DraftFileChip` / `FileChipSegment` 补 `dir?`。
+> - **③ 队列与快照**：`session.removeQueued` 回带被删项 `selections`（`RemoteRemoveQueuedResult`）；`session.selectionSnapshot` 支持 `queue:<id>` 锚点，批注在字节上限内附 `screenshotDataUrl`。
+> - **④ 投影与协议**：`toRemoteMessages` 透传 `webDebugCard`；`src/shared/remote.ts` 与 `mobile/src/rpc/protocol.ts` 同步导出四类选区与调试卡类型；`autoTitleRemote` 纯引用按首个选区回退标题。
+> - **⑤ 词条预置**：`mobile/src/i18n/` 三档预置 36 条（暂无消费方）。
+> - **⑥ 边界**：手机端 UI 层（气泡调试卡 / 批注详情与截图 / `@` 补全 / 文件树快捷引用 / 划选转胶囊 / 终端引用 / 非赛马选区回退与队列编辑）均未实现，本轮无用户可见变化。
+> - **⑦ 验证**：`typecheck:node` / `typecheck:mobile` 零报错；定向 `vitest` **4 文件 / 144 例**、`i18nParity` **6 例**全绿；按契约 417 **未跑全量**。
+> - **行为口诀**：**「四类选区一律走结构化通道，代码路径必回工作区；批注附件只认主机，队列删除先取快照」**。
+>
+> 最后更新：2026-11-18（**移动端魔法贴同构第一阶段：跨端通道与共享判据** —— 四类选区 RPC 准入 · 代码选区工作区边界 · 批注附件剥离 · 队列删除回带快照 · `queue:` 锚点与批注截图 · `webDebugCard` 透传 · 词条预置 · 定向 144 + 6 例全绿，UI 层待接线）
+
 > 🆕 **2026-11-18 追加（全引擎多回合隔离与 `background` 场景门禁收口 —— K2 多自发回合分槽 · K3 按回合独立用账 · K7 子代理出生回合 `turnId` 锁定 · 收尾后不再用 `idle` 覆写 `error`/`closed` · 声明式 `background.scenarioLifecycle` 六档与 `lost` 不算完成，门禁设计遗漏补齐 + 纯 bug 修复，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md)）**：上一轮把 `kimi` 的重叠回合 / 后台续跑机制收敛到 2.6.2，本轮把同一套语义推广到其余 7 引擎（`codex` / `opencode` / `dsh` / `claude` / `omp` / `antigravity` / `pi`），并把「后台任务结束后有没有自动续跑」从「录制端只检查 `kimi` 一家」升级为 8 引擎统一契约。判据：**门禁与机制设计遗漏补齐**（`background` 场景门禁硬编码 `engine === 'kimi'`、把 `status: 'lost'` 当合法完成终态；K2 单非用户回合槽；K3 单实例账槽；K7 `turnId` 被后续帧覆盖）+ **纯 bug 修复**（`runTurn` `finally` 微任务覆写 `running`/`error`/`closed`、`omp` 丢 `async-result`、`claude` `conversation_reset` 留下开口、`pi` `compact` 被抢收）。落地：
 > - **① K2 多自发回合分槽**：`turnSettlementKernel.ts` 新增 `spontaneousTurns`（`activeSpontaneousTurn` 恒等于首项）+ `allowOverlap` / `exactTurnId`；`turn-finished` 严格按 `turnId` 定点结算，不匹配即 no-op；新增 `hasOpenTurn(turnId?)`；`idle` 只在两个槽全空时发。
 > - **② K3 按回合独立用账**：`usageKernel.ts` 新增 `turnSlots` / `settledTurnIds` 与 `UsageSampleEvidence.turnId`；`cumulativeBaselines` / `latestTotalCumulative` / `contextUsed` / `background*` 留在会话层不随回合重置（`BP-ENG-002` 陷阱）；已结算或未知槽位的子代理样本自动进 `background` 池；`turnUsage.ts` 补 `openTurn` / `finishTurn` / `hasOpenTurn` / `snapshotTurnInFlight` / `takeBackground`（旧调用零改动）。
