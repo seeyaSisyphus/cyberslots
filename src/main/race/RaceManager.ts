@@ -584,21 +584,7 @@ export class RaceManager implements RaceSessionHost {
    *  超时回调由登记处的订阅闭包提供（拿得到 settle/acc/cb），标记清除即
    *  定时器清除，绝不会过期误火。 */
   private syncBgDrainOnGroup(sessionId: string, awaiting: boolean, emitEvent = true): void {
-    for (const g of this.orchestrator.list()) {
-      if (!Object.values(g.sessions).includes(sessionId)) continue;
-      const prev = g.bgDrainSessions ?? [];
-      const has = prev.includes(sessionId);
-      if (awaiting && !has) g.bgDrainSessions = [...prev, sessionId];
-      else if (!awaiting && has) {
-        const next = prev.filter((id) => id !== sessionId);
-        if (next.length) g.bgDrainSessions = next;
-        else delete g.bgDrainSessions;
-      }
-      if (emitEvent && g.stage !== 'done' && !g.interrupted) {
-        this.emit(g.id, { type: 'race.bgDrain', sessionId, awaiting });
-      }
-      return;
-    }
+    this.orchestrator.syncBgDrain(sessionId, awaiting, emitEvent);
   }
 
   private markBgDrain(sessionId: string, onTimeout: () => void, onCancel?: () => void): void {
@@ -716,9 +702,7 @@ export class RaceManager implements RaceSessionHost {
     if (!g || !parentSessionId) return;
     const outcome: RaceOutcome = raceOutcome(g) ?? (event.overridden ? 'overridden' : event.delivered ? 'delivered' : 'aborted');
     const receiptKey = `${g.id}:${g.finalPlanVersion}:${outcome}`;
-    if (g.deliveredReceiptKey === receiptKey) return;
-    g.deliveredReceiptKey = receiptKey;
-    this.persist(this.orchestrator.list());
+    if (!this.orchestrator.recordDeliveryReceipt(raceId, receiptKey)) return;
 
     const lang = mainLang();
     const finalPlan = g.finalPlan;
@@ -790,15 +774,7 @@ export class RaceManager implements RaceSessionHost {
   }
 
   persist(groups: RaceGroup[]): void {
-    // bgDrainSessions / roleAt 是进程内实时等待与计时账本，绝不写进 races.json 造成重启后假活。
-    const cleaned = groups.some((g) => g.bgDrainSessions !== undefined || g.roleAt !== undefined)
-      ? groups.map((g) => {
-          if (g.bgDrainSessions === undefined && g.roleAt === undefined) return g;
-          const { bgDrainSessions: _dropBg, roleAt: _dropRoleAt, ...rest } = g;
-          return rest;
-        })
-      : groups;
-    this.repo.save(cleaned);
+    this.repo.save(groups);
   }
 
   // ---------------------------------------------------------------- private

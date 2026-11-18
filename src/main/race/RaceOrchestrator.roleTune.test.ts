@@ -445,13 +445,13 @@ describe('赛马按环节调整角色（roleTune）', () => {
     const g = makeGroup({ stage: 'auditing' });
     const orch = new RaceOrchestrator(host, [g]);
     const internals = orch as unknown as {
-      resuming: Set<string>;
+      runtimes: Map<string, { resuming: boolean }>;
       runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
     };
     const inFlight = internals.runTurn(g, 'role-auditor-old', 'audit', ROLES.auditor);
     inFlight.catch(() => undefined);
     prompts.length = 0;
-    internals.resuming.add(g.id); // 另一条 resume 链正在跑（如另一端点了「重试当前阶段」）
+    internals.runtimes.get(g.id)!.resuming = true; // 另一条 resume 链正在跑（如另一端点了「重试当前阶段」）
 
     orch.updateRole(g.id, 'auditor', NEW_CFG);
     await flush();

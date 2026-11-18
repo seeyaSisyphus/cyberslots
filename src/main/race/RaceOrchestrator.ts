@@ -35,7 +35,14 @@ import type {
   RacerRole,
 } from '@shared/race';
 import { RACE_ROLES, RACER_ROLES, raceOutcome, readOnlyMode, resolveRoleMode } from '@shared/race';
-import { raceCommandAllowed, raceTerminalPatch } from '@shared/raceMachine';
+import {
+  applyRaceTransition,
+  createInitialRaceRuntimeState,
+  raceCommandAllowed,
+  type RaceRuntimeState,
+  type RaceTransition,
+  type RaceTransitionResult,
+} from '@shared/raceReducer';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { log } from '../log/logger';
 import { automatedPromptBlockedDisplayText } from '../infra/automatedPromptGuard';
@@ -160,20 +167,27 @@ export interface RaceOrchestratorOptions {
  *  而不是修复配额。 */
 const MAX_AUDIT_ATTEMPTS = 2;
 
+const RUNTIME_VIEW_KEYS: ReadonlySet<string> = new Set(['stageAt', 'roleAt', 'bgDrainSessions', 'stats']);
+
+/** 将纯 reducer 返回的持久化快照同步回内存 RaceGroup 引用（保留仅内存计时视图键）。 */
+function syncPersistedRecord(target: RaceGroup, next: RaceGroup): void {
+  const mut = target as unknown as Record<string, unknown>;
+  const nxt = next as unknown as Record<string, unknown>;
+  for (const key of Object.keys(mut)) {
+    if (RUNTIME_VIEW_KEYS.has(key)) continue;
+    if (!(key in nxt) || nxt[key] === undefined) delete mut[key];
+  }
+  for (const [key, value] of Object.entries(nxt)) {
+    if (RUNTIME_VIEW_KEYS.has(key)) continue;
+    if (value === undefined) delete mut[key];
+    else mut[key] = value;
+  }
+}
+
 export class RaceOrchestrator {
   private readonly groups = new Map<string, RaceGroup>();
-  /** 选手阶段链（规划/反驳）存活标记：链活着时单选手重试不代为推进阶段。 */
-  private readonly chainActive = new Set<string>();
-  /** 恢复链在途标记（raceId）：`resume` 重入早退。双端各有入口（对话页
-   *  横条 / 赛马页横幅），同一窗口期各点一次会让第二条链撞 busy-guard 并
-   *  把「已打断 + 错误」写回正常运行的场次。链 settle 时删除。 */
-  private readonly resuming = new Set<string>();
-  /** 进行中的泳道级重试（`raceId:role`）：链收尾时若缺产物的选手正被
-   *  重试接管，链让位退出而非抛旧错（防"重试在跑却弹异常横幅"）。 */
-  private readonly retrying = new Set<string>();
-  /** 代际计数：重跑规划（restartPlanning）会 bump，旧阶段链收尾时
-   *  发现代际不符 → 静默退出，不报错不推进（防旧链尸变干扰新链）。 */
-  private readonly gen = new Map<string, number>();
+  /** 赛马内存运行态（彻底脱离持久化 Record：chainActive / resuming / retrying / generation / bgDrain / clocks）。 */
+  private readonly runtimes = new Map<string, RaceRuntimeState>();
   /** 赛马计时/用量记账叶子（契约 448：状态所有权唯一）：`g.stageAt` 与
    *  `g.stats` 的写权只在 tracker，本类不得再直接赋值。 */
   private readonly tracker: RaceStatsTracker;
@@ -198,7 +212,10 @@ export class RaceOrchestrator {
     this.emptyTextRetryDelayMs = emptyTextRetryDelayMs;
     this.auditEmptyDiffRecheckMs = auditEmptyDiffRecheckMs;
     this.retryBackoffBaseMs = retryBackoffBaseMs;
-    for (const g of persisted ?? []) this.groups.set(g.id, g);
+    for (const g of persisted ?? []) {
+      this.groups.set(g.id, g);
+      this.runtimes.set(g.id, createInitialRaceRuntimeState(g));
+    }
     this.tracker = new RaceStatsTracker(
       {
         emit: (raceId, event) => this.host.emit(raceId, event),
@@ -221,13 +238,13 @@ export class RaceOrchestrator {
         openTurnWindow: (g) => this.openTurnWindow(g),
         openRoleTurnWindow: (g, sid) => this.openRoleTurnWindow(g, sid),
         recordUsage: (g, usage, costUsd, stage, costPartial) => this.recordUsage(g, usage, costUsd, stage, costPartial),
-        currentGeneration: (raceId) => this.gen.get(raceId) ?? 0,
+        currentGeneration: (raceId) => this.generationOf(raceId),
         isTerminal: (raceId) => this.groups.get(raceId)?.stage === 'done',
         resolveSessionId: (raceId, role) => this.groups.get(raceId)?.sessions[role],
         onRetireSession: (raceId, role, sessionId) => {
           const group = this.groups.get(raceId);
-          if (group && group.sessions[role] === sessionId) {
-            delete group.sessions[role];
+          if (group) {
+            this.commitTransition(group, { type: 'role.sessionUnlinked', role, expectedSessionId: sessionId }, { persist: false });
           }
         },
       },
@@ -241,6 +258,68 @@ export class RaceOrchestrator {
     // 持久化的 stageAt 属于上一进程的计时窗，重启后本进程没有在飞回合 → 一律清空
     // （口径：只算 AI 跑的时间，停机与人工处理时段都不计）。理由详见 tracker.resetAll。
     this.tracker.resetAll(this.groups.values());
+  }
+
+  private runtimeOf(raceId: string): RaceRuntimeState {
+    let rt = this.runtimes.get(raceId);
+    if (!rt) {
+      rt = createInitialRaceRuntimeState(this.groups.get(raceId));
+      this.runtimes.set(raceId, rt);
+    }
+    return rt;
+  }
+
+  private generationOf(raceId: string): number {
+    return this.runtimes.get(raceId)?.generation ?? 0;
+  }
+
+  private commitTransition(
+    g: RaceGroup,
+    transition: RaceTransition,
+    opts: { generation?: number; persist?: boolean; emit?: boolean; forceTouch?: boolean } = {},
+  ): RaceTransitionResult {
+    const rt = this.runtimeOf(g.id);
+    const res = applyRaceTransition(g, rt, transition, {
+      now: this.nowMs(),
+      ...(opts.generation !== undefined ? { generation: opts.generation } : {}),
+    });
+    this.runtimes.set(g.id, res.runtime);
+    if (res.changed) {
+      syncPersistedRecord(g, res.record);
+      if (opts.persist !== false) this.host.persist(this.list());
+    } else if (opts.forceTouch) {
+      this.host.persist(this.list());
+    }
+    if (opts.emit !== false) {
+      for (const ev of res.events) this.host.emit(g.id, ev);
+    }
+    return res;
+  }
+
+  recordDeliveryReceipt(raceId: string, receiptKey: string): boolean {
+    const g = this.groups.get(raceId);
+    if (!g) return false;
+    return this.commitTransition(g, { type: 'receipt.recorded', receiptKey }).changed;
+  }
+
+  syncBgDrain(sessionId: string, awaiting: boolean, emitEvent = true): void {
+    for (const g of this.list()) {
+      if (!Object.values(g.sessions).includes(sessionId)) continue;
+      const res = this.commitTransition(
+        g,
+        { type: 'runtime.setBgDrain', sessionId, awaiting },
+        { persist: false, emit: false },
+      );
+      if (res.runtime.bgDrainSessions.length) {
+        g.bgDrainSessions = [...res.runtime.bgDrainSessions];
+      } else {
+        delete g.bgDrainSessions;
+      }
+      if (emitEvent && g.stage !== 'done' && !g.interrupted) {
+        this.host.emit(g.id, { type: 'race.bgDrain', sessionId, awaiting });
+      }
+      return;
+    }
   }
 
   getRoleLiveState(raceId: string, role: RaceRole): RoleTurnLiveState | undefined {
@@ -315,10 +394,12 @@ export class RaceOrchestrator {
       preJudgeMode: req.preJudgeMode ?? 'off',
       designateStrategy: req.designateStrategy,
       designateComment: req.designateComment,
+      revision: 0,
       createdAt: now,
       updatedAt: now,
     };
     this.groups.set(g.id, g);
+    this.runtimes.set(g.id, createInitialRaceRuntimeState(g));
     this.touch(g);
     log.info('race', 'race created', {
       raceId: g.id,
@@ -337,9 +418,7 @@ export class RaceOrchestrator {
   /** 用户选定采纳策略（4 选 1 + 可选评语）→ 裁判据此产出最终方案 v1。 */
   adoptStrategy(raceId: string, strategy: RaceAdoptStrategy, comment?: string): void {
     const g = this.groups.get(raceId);
-    if (!g || !raceCommandAllowed(g, { type: 'adopt' }).ok) return;
-    g.adopt = { strategy, comment };
-    this.touch(g);
+    if (!g || !this.commitTransition(g, { type: 'adopt.set', strategy, comment }).changed) return;
     void this.safe(raceId, () => this.runFuse(g));
   }
 
@@ -347,6 +426,7 @@ export class RaceOrchestrator {
   private async runFuse(g: RaceGroup): Promise<void> {
     const adopt = g.adopt;
     if (!adopt) return;
+    const myGen = this.generationOf(g.id);
     const judgeId = await this.ensureRole(g, 'judge');
     const cfg = g.roles.judge;
     const art = g.artifacts ?? {};
@@ -398,17 +478,11 @@ export class RaceOrchestrator {
       }
       plan = retried;
     }
-    // 首次出方案为 v1；手动重新出方案（rerunJudge）在作废旧方案时已把
-    // 版本号进位（见 rerunJudge），这里落盘即为 v+1（旧方案文本在弃用的
-    // 旧裁判会话历史中仍可回看）。
-    const version = g.finalPlan ? g.finalPlanVersion + 1 : g.finalPlanVersion;
-    g.finalPlan = plan;
-    g.finalPlanVersion = version;
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.finalPlan', version, text: plan });
+    const res = this.commitTransition(g, { type: 'finalPlan.set', plan }, { generation: myGen });
+    if (!res.changed) return;
     // 全自动 / 指定选手模式：跳过批注定稿，直接进 builder（审计兜底）。
     if (g.preJudgeMode === 'auto' || g.preJudgeMode === 'designate') {
-      this.host.emit(g.id, { type: 'race.autoFinalized', version });
+      this.host.emit(g.id, { type: 'race.autoFinalized', version: g.finalPlanVersion });
       this.finalize(g.id);
     }
   }
@@ -424,30 +498,20 @@ export class RaceOrchestrator {
       // 白纸重来：先停在飞/退避与计时窗，再弃用旧裁判会话。
       this.roleRunner.abortRoleTurn(raceId, 'judge', 'retire-session');
     }
-    // 旧方案即时作废（版本号进位，新方案到达即 v+1）：重出期间双端回到
-    // 「裁判出方案」等待窗口（桌面 JudgePanel Working / 手机决策卡收起、
-    // 裁判卡按 raceRoleActive 回到运行态），而不是「旧方案常驻 + 裁判卡
-    // 已冲线」的自相矛盾；等待信号落在主进程权威库（契约 280），重新进入
-    // 赛马视图仍是同一状态，不再依赖视图本地 pending 标记。
-    if (g.finalPlan) {
-      g.finalPlan = undefined;
-      g.finalPlanVersion += 1;
-    }
-    this.touch(g);
+    this.commitTransition(g, { type: 'finalPlan.invalidateForRerun' }, { forceTouch: true });
     void this.safe(g.id, () => this.runFuse(g));
   }
 
   /** Judge revision loop: apply a user annotation and re-fuse. */
   reviseJudge(raceId: string, annotation: string): void {
     const g = this.groups.get(raceId);
-    if (!g || !raceCommandAllowed(g, { type: 'revise' }).ok) return;
-    g.annotations.push(annotation);
-    this.touch(g);
+    if (!g || !this.commitTransition(g, { type: 'annotation.push', annotation }).changed) return;
     void this.safe(raceId, () => this.runRevise(g, annotation));
   }
 
   /** 按批注修订方案（reviseJudge 与重启恢复共用）。 */
   private async runRevise(g: RaceGroup, annotation: string): Promise<void> {
+    const myGen = this.generationOf(g.id);
     const judgeId = await this.ensureRole(g, 'judge');
     const cfg = g.roles.judge;
     const plan = await this.runTurnWithRetry(
@@ -472,10 +536,7 @@ export class RaceOrchestrator {
       });
       return;
     }
-    g.finalPlan = plan;
-    g.finalPlanVersion += 1;
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.finalPlan', version: g.finalPlanVersion, text: plan });
+    this.commitTransition(g, { type: 'finalPlan.set', plan }, { generation: myGen });
   }
 
   /** ④a 反悔：撤回采纳决策（仅裁判尚未出方案时）—— 叫停裁判进行中
@@ -488,10 +549,7 @@ export class RaceOrchestrator {
       // 先同步唤醒（superseded 静默路径），后到的 cancelled 事件无人监听 → 不会误弹错误横幅。
       this.roleRunner.abortRoleTurn(raceId, 'judge', 'supersede');
     }
-    g.adopt = undefined;
-    this.touch(g);
-    // 复播阶段事件：前端顺带清错误横幅；快照由 store 动作 refresh。
-    this.host.emit(g.id, { type: 'race.stage', stage: 'judging', stageAt: g.stageAt });
+    this.commitTransition(g, { type: 'adopt.revoke' });
   }
 
   /** User approved the final plan → hand off to the Builder. */
@@ -565,22 +623,18 @@ export class RaceOrchestrator {
     this.roleRunner.wakeRetryWait(raceId, racer);
     const wasRunning = prevSession ? this.isRoleSessionBusy(prevSession) : false;
     const racerStage = g.stage === 'planning' || g.stage === 'rebuttal';
-    g.roles = { ...g.roles, [racer]: cfg };
     // 引擎/模型变更要弃用旧会话，但选手阶段的**在飞回合必须先叫停再弃用**：
     // 先删 id 会让 retryRacer 失去叫停入口，旧回合以旧配置跑完后照样落盘，
     // 与新配置的重跑产物互相覆盖（下面对 racerStage 一律交给 retryRacer 收口）。
     if (respawn && !racerStage) this.roleRunner.abortRoleTurn(raceId, racer, 'retire-session');
     // 调整了谁，谁当前阶段的产物作废 → 重试时只重跑该选手（其余产物保留跳过）。
-    const art = { ...g.artifacts };
-    if (g.stage === 'planning') {
-      delete art[this.planKeyOf(racer)];
-      delete art[this.rebutKeyOf(racer)];
-    } else if (g.stage === 'rebuttal') {
-      delete art[this.rebutKeyOf(racer)];
-    }
-    g.artifacts = art;
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.artifacts', artifacts: art });
+    this.commitTransition(g, {
+      type: 'role.updateConfig',
+      role: racer,
+      config: cfg,
+      invalidateStageArtifacts: racerStage,
+      retireSession: respawn && !racerStage,
+    });
     // 符合直觉：改完配置就是为了让它跑。选手阶段一律就地重跑该选手当前回合
     // （retryRacer 负责叫停旧回合 → 弃用旧会话 → 按新配置重建白纸会话）：
     //  - 链已停摆（错误态）→ 直接补跑；
@@ -601,14 +655,13 @@ export class RaceOrchestrator {
     const prev = g.roles.judge;
     if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
     const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
-    g.roles = { ...g.roles, judge: cfg };
     const judgeId = g.sessions.judge;
     const running = judgeId ? this.isRoleSessionBusy(judgeId) : false;
     if (respawn && judgeId) {
       // 换引擎/模型：叫停旧回合并按 retire-session 顺序关计时窗与解绑旧会话。
       this.roleRunner.abortRoleTurn(g.id, 'judge', 'retire-session');
     }
-    this.touch(g);
+    this.commitTransition(g, { type: 'role.updateConfig', role: 'judge', config: cfg, retireSession: respawn });
     if (g.stage !== 'judging') return; // 裁判环节之外只落配置
     // 仅思考档变更且旧回合还在跑 → 不打断，新档位下一回合生效。
     if (!respawn && running) return;
@@ -640,8 +693,7 @@ export class RaceOrchestrator {
     }
     const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
     // 先落配置：即便因守卫不动回合，配置也已生效（ensureRole 现读 g.roles）。
-    g.roles = { ...g.roles, builder: cfg };
-    this.touch(g);
+    this.commitTransition(g, { type: 'role.updateConfig', role: 'builder', config: cfg });
     if (g.stage !== 'building' && g.stage !== 'repairing') return; // 执行/修复环节之外只落配置
     const builderId = g.sessions.builder;
     const running = this.isRoleSessionBusy(builderId);
@@ -650,7 +702,7 @@ export class RaceOrchestrator {
     // 仅在「本链能立刻接管舞台」时才动旧回合：并发 resume 在跑，或**别的**角色
     // 回合在飞（修复回环里 builder 正在修、此刻改 auditor）→ 只落配置，等它收尾。
     // 排除 builder 自己的在飞回合 —— 那正是本次要叫停并替换的目标。
-    if (this.resuming.has(g.id)) return;
+    if (this.runtimeOf(g.id).resuming) return;
     if (Object.entries(g.sessions).some(([r, sid]) => r !== 'builder' && this.isRoleSessionBusy(sid))) return;
     if (respawn && builderId) {
       this.roleRunner.abortRoleTurn(g.id, 'builder', 'retire-session');
@@ -666,8 +718,7 @@ export class RaceOrchestrator {
     const prev = g.roles.auditor;
     if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
     const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
-    g.roles = { ...g.roles, auditor: cfg };
-    this.touch(g);
+    this.commitTransition(g, { type: 'role.updateConfig', role: 'auditor', config: cfg });
     if (g.stage !== 'auditing' && g.stage !== 'repairing') return; // 审计/修复环节之外只落配置
     const auditorId = g.sessions.auditor;
     const running = this.isRoleSessionBusy(auditorId);
@@ -676,7 +727,7 @@ export class RaceOrchestrator {
     // 双发）。但换引擎/模型且目标会话**空闲**时仍弃用它 —— 否则下一轮
     // ensureRole 复用旧引擎会话，更换本场静默不生效，与 `raceTuneHintRespawn`
     // 文案「改引擎或模型会重建会话」矛盾。**绝不动在飞的目标会话**。
-    if (this.resuming.has(g.id)) return;
+    if (this.runtimeOf(g.id).resuming) return;
     if (Object.entries(g.sessions).some(([r, sid]) => r !== 'auditor' && this.isRoleSessionBusy(sid))) {
       if (respawn && !running && auditorId) {
         this.roleRunner.abortRoleTurn(g.id, 'auditor', 'retire-session', { cancelHost: false });
@@ -702,9 +753,8 @@ export class RaceOrchestrator {
     if (!g.roles[racer] || g.eliminated?.includes(racer)) return;
     const key = g.stage === 'planning' ? this.planKeyOf(racer) : this.rebutKeyOf(racer);
     if (g.artifacts?.[key]) return;
-    const tag = `${raceId}:${racer}`;
-    if (this.retrying.has(tag)) return; // 防重复点击双发
-    this.retrying.add(tag);
+    if (this.runtimeOf(raceId).retryingRoles.includes(racer)) return; // 防重复点击双发
+    this.commitTransition(g, { type: 'runtime.setRetrying', role: racer, active: true }, { persist: false, emit: false });
     // 弃用旧会话清历史：stage prompt 自包含任务+对手产物，不依赖旧对话记忆。
     if (g.sessions[racer]) {
       this.roleRunner.abortRoleTurn(raceId, racer, 'retire-session');
@@ -715,22 +765,21 @@ export class RaceOrchestrator {
       // 白纸重跑 = 全新会话：规划阶段的任务附件（图片）需随指令重发。
       await this.runRacerTurn(g, racer, sessionId, key, this.racerStagePrompt(g, racer), g.stage === 'planning' ? g.attachments : undefined);
       this.advanceIfChainDead(g);
-    }, racer).finally(() => this.retrying.delete(tag));
+    }, racer).finally(() => {
+      const cur = this.groups.get(raceId);
+      if (cur) this.commitTransition(cur, { type: 'runtime.setRetrying', role: racer, active: false }, { persist: false, emit: false });
+    });
   }
 
   /** 摘掉打断标记（重试/续跑 = 恢复运行），免得链被此路径拉活后
    *  「继续赛马」横幅卡死（resume 的防双发守卫会早退不再清它）。 */
   private clearInterrupted(g: RaceGroup): void {
-    if (g.interrupted || g.error) {
-      g.interrupted = false;
-      g.error = undefined;
-      this.touch(g);
-    }
+    this.commitTransition(g, { type: 'resume.clearInterrupted' });
   }
 
   /** 阶段链已死且当前阶段产物已齐 → 代为推进下一阶段（链活着则由它推进）。 */
   private advanceIfChainDead(g: RaceGroup): void {
-    if (this.chainActive.has(g.id)) return;
+    if (this.runtimeOf(g.id).chainActive) return;
     if (g.stage === 'planning' && this.stageComplete(g, 'plan')) {
       void this.runRebuttal(g);
     } else if (g.stage === 'rebuttal' && this.stageComplete(g, 'rebuttal')) {
@@ -746,21 +795,14 @@ export class RaceOrchestrator {
     const g = this.groups.get(raceId);
     if (!g) return;
     if (!raceCommandAllowed(g, { type: 'restartPlanning' }).ok) return;
-    // 开新代：旧阶段链（若还活着）收尾时会因代际不符静默退出；
-    // 同时叫停各在场选手的运行中回合并唤醒僵死等待，避免旧回合
-    // 的产出污染新一轮（产物已清空，旧回合落盘也无害，但白烧 token）。
-    this.gen.set(g.id, (this.gen.get(g.id) ?? 0) + 1);
     for (const r of this.racersOf(g)) {
       if (!g.sessions[r]) continue;
       // 严格按 retire-session 顺序清理：叫停在飞/清等待 → 关计时窗 → 解绑旧会话引用。
       this.roleRunner.abortRoleTurn(g.id, r, 'retire-session');
     }
-    this.chainActive.delete(g.id);
-    g.artifacts = {};
-    g.interrupted = false;
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.artifacts', artifacts: g.artifacts });
-    this.setStage(g, 'planning');
+    this.settleStageTimer(g);
+    this.tracker.beginStage(g);
+    if (!this.commitTransition(g, { type: 'planning.restart' }).changed) return;
     void this.safe(g.id, () => this.runPlanning(g));
   }
 
@@ -779,15 +821,12 @@ export class RaceOrchestrator {
     if (!g || !raceCommandAllowed(g, { type: 'stopRole', role }).ok) return false;
     const res = this.roleRunner.abortRoleTurn(raceId, role, 'user-stop');
     if (!res.stopped) return false;
-    if (!res.hadActiveAttempt && !g.interrupted && !this.chainActive.has(g.id) && g.stage !== 'done') {
+    if (!res.hadActiveAttempt && !g.interrupted && !this.runtimeOf(g.id).chainActive && g.stage !== 'done') {
       const text = L(
         '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）',
         'Role turn stopped manually — retry the current stage (optionally adjust the role config first)',
       );
-      g.error = text;
-      g.interrupted = true;
-      this.touch(g);
-      this.host.emit(g.id, { type: 'race.error', message: text });
+      this.commitTransition(g, { type: 'halt.markInterrupted', message: text });
     }
     log.info('race', 'role turn stop requested', { raceId, role });
     return true;
@@ -797,7 +836,7 @@ export class RaceOrchestrator {
   cancel(raceId: string): void {
     const g = this.groups.get(raceId);
     if (!g) return;
-    this.gen.set(g.id, (this.gen.get(g.id) ?? 0) + 1);
+    this.commitTransition(g, { type: 'runtime.bumpGeneration' }, { persist: false, emit: false });
     this.roleRunner.abortRaceTurns(raceId, 'supersede', { cancelIfIdle: false });
     this.finish(g, 'aborted');
   }
@@ -826,13 +865,14 @@ export class RaceOrchestrator {
     for (const role of ['builder', 'auditor'] as const) {
       this.roleRunner.abortRoleTurn(raceId, role, 'supersede', { cancelIfIdle: false });
     }
-    g.auditOverridden = true;
+    this.settleStageTimer(g);
+    this.tracker.beginStage(g);
     log.info('race', 'audit overridden by user', { raceId, from: outcome ?? 'running' });
-    this.finish(g, 'overridden');
+    this.commitTransition(g, { type: 'audit.override' });
   }
 
   private stale(g: RaceGroup, myGen: number): boolean {
-    return g.stage === 'done' || (this.gen.get(g.id) ?? 0) !== myGen;
+    return g.stage === 'done' || this.generationOf(g.id) !== myGen;
   }
 
   private busyStageSession(g: RaceGroup): boolean {
@@ -860,12 +900,8 @@ export class RaceOrchestrator {
     // 选手阶段链还活着（回合在跑）时重入会对同一会话双发 prompt ——
     // 此时无需恢复，只消横幅（防误点/重启横幅残留的重复触发）。
     // 错误横幅一并消：链活着说明阶段并未失败，残留 error 只会诱导再点一次。
-    if ((g.stage === 'planning' || g.stage === 'rebuttal') && this.chainActive.has(g.id)) {
-      g.interrupted = false;
-      if (hadBanner) {
-        g.error = undefined;
-        this.touch(g);
-      }
+    if ((g.stage === 'planning' || g.stage === 'rebuttal') && this.runtimeOf(g.id).chainActive) {
+      this.commitTransition(g, { type: 'resume.clearInterrupted', clearError: hadBanner });
       return;
     }
     // 恢复链在途守卫（**所有阶段**，不只 planning/rebuttal）：双端各有入口
@@ -873,8 +909,8 @@ export class RaceOrchestrator {
     // RaceManager.prompt 的 busy-guard 同步抛出 → safe() 通用分支把
     // `interrupted`/`error` 写回 —— 第一条链明明在正常跑，界面却被标成
     // 「已打断」并弹错误横幅。这里早退即根除。
-    if (this.resuming.has(raceId)) {
-      g.interrupted = false;
+    if (this.runtimeOf(raceId).resuming) {
+      this.commitTransition(g, { type: 'resume.clearInterrupted', clearError: false });
       return;
     }
     // 链已脱离但当前阶段角色会话仍在引擎侧真实运行/等 drain：
@@ -884,14 +920,10 @@ export class RaceOrchestrator {
         '当前阶段仍有角色回合在运行或等待后台任务收尾，请先停止该角色回合后再继续',
         'A role turn in the current stage is still active or awaiting background tasks — stop it first before resuming',
       );
-      g.interrupted = true;
-      g.error = msg;
-      this.touch(g);
-      this.host.emit(g.id, { type: 'race.error', message: msg });
+      this.commitTransition(g, { type: 'halt.markInterrupted', message: msg });
       return;
     }
-    g.interrupted = false;
-    this.resuming.add(raceId);
+    this.commitTransition(g, { type: 'resume.begin' }, { persist: false, emit: false });
     // 计时表是内存态：重启后没有在飞回合，停机时段天然不计（口径 = 只算 AI
     // 在跑）。恢复动作本身也不计时 —— 真正起表的是随后开窗的角色回合；清表针
     // 的细节（在飞窗归窗口自己所有）见 tracker.clearStageClock。
@@ -954,15 +986,18 @@ export class RaceOrchestrator {
         default:
           return;
       }
-    }).finally(() => this.resuming.delete(raceId));
+    }).finally(() => {
+      const cur = this.groups.get(raceId);
+      if (cur) this.commitTransition(cur, { type: 'resume.end' }, { persist: false, emit: false });
+    });
   }
 
   // ------------------------------------------------------------- stages
 
   private async runPlanning(g: RaceGroup): Promise<void> {
-    this.chainActive.add(g.id);
+    this.commitTransition(g, { type: 'runtime.setChainActive', active: true }, { persist: false, emit: false });
     // 开局统一预检（首个 prompt 发出前）：cache-only，失败/无锁直接起跑。
-    const myGen = this.gen.get(g.id) ?? 0;
+    const myGen = this.generationOf(g.id);
     const racers = this.racersOf(g);
     const ids = await Promise.all(racers.map((r) => this.ensureRole(g, r)));
     // 逐选手落盘：一方失败/被中止不影响其余产物，重试只补跑缺失方。
@@ -970,16 +1005,17 @@ export class RaceOrchestrator {
       racers.map((r, i) => this.runRacerTurn(g, r, ids[i]!, this.planKeyOf(r), this.racerStagePrompt(g, r), g.attachments)),
     );
     // 重跑规划已开新代 → 本链是旧代尸变，静默退出（新链自行推进）。
-    if ((this.gen.get(g.id) ?? 0) !== myGen) return;
+    if (this.generationOf(g.id) !== myGen) return;
     // 泳道级重试可能已并行补齐产物 —— 产物齐就静默推进，不报旧错。
     if (!this.stageComplete(g, 'plan')) {
       // 缺产物的选手正被泳道级重试补跑 → 链让位退出（删存活标记，
       // 使重试收尾时接棒推进），不把上一回合的旧错抛成新横幅。
+      const retryingRoles = this.runtimeOf(g.id).retryingRoles;
       const pendingRetry = this.racersOf(g).some(
-        (r) => !g.artifacts?.[this.planKeyOf(r)] && this.retrying.has(`${g.id}:${r}`),
+        (r) => !g.artifacts?.[this.planKeyOf(r)] && retryingRoles.includes(r),
       );
       if (pendingRetry) {
-        this.chainActive.delete(g.id);
+        this.commitTransition(g, { type: 'runtime.setChainActive', active: false }, { persist: false, emit: false });
         return;
       }
       // 重试恰在两次检查的缝隙间完成 → 复查一次再决定抛错。
@@ -995,20 +1031,21 @@ export class RaceOrchestrator {
 
   private async runRebuttal(g: RaceGroup): Promise<void> {
     this.setStage(g, 'rebuttal');
-    this.chainActive.add(g.id);
-    const myGen = this.gen.get(g.id) ?? 0;
+    this.commitTransition(g, { type: 'runtime.setChainActive', active: true }, { persist: false, emit: false });
+    const myGen = this.generationOf(g.id);
     const racers = this.racersOf(g);
     const ids = await Promise.all(racers.map((r) => this.ensureRole(g, r)));
     const failures = await this.settleRacers(
       racers.map((r, i) => this.runRacerTurn(g, r, ids[i]!, this.rebutKeyOf(r), this.racerStagePrompt(g, r))),
     );
-    if ((this.gen.get(g.id) ?? 0) !== myGen) return; // 旧代链静默退出
+    if (this.generationOf(g.id) !== myGen) return; // 旧代链静默退出
     if (!this.stageComplete(g, 'rebuttal')) {
+      const retryingRoles = this.runtimeOf(g.id).retryingRoles;
       const pendingRetry = this.racersOf(g).some(
-        (r) => !g.artifacts?.[this.rebutKeyOf(r)] && this.retrying.has(`${g.id}:${r}`),
+        (r) => !g.artifacts?.[this.rebutKeyOf(r)] && retryingRoles.includes(r),
       );
       if (pendingRetry) {
-        this.chainActive.delete(g.id);
+        this.commitTransition(g, { type: 'runtime.setChainActive', active: false }, { persist: false, emit: false });
         return;
       }
       if (this.stageComplete(g, 'rebuttal')) {
@@ -1044,16 +1081,14 @@ export class RaceOrchestrator {
     if (!g) return;
     if (!raceCommandAllowed(g, { type: 'eliminateRacer', role }).ok) return; // 窗口 + 参赛资格 + 铁规「剩余 ≥2」
     const racer = role as RacerRole;
-    g.eliminated = [...(g.eliminated ?? []), racer];
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.eliminated', role: racer });
+    if (!this.commitTransition(g, { type: 'racer.eliminate', role: racer }).changed) return;
     const sessionId = g.sessions[racer];
     if (sessionId) {
       this.roleRunner.abortRoleTurn(g.id, racer, 'supersede');
     }
     // 阶段链活着 → 由它自己收尾（stageComplete 已按新参赛集判定）；
     // 链已死（错误横幅态）且剩余产物齐 → 代为推进，与泳道级重试同款。
-    if (this.chainActive.has(g.id)) {
+    if (this.runtimeOf(g.id).chainActive) {
       // 链还活着：此前挂着的错误/打断横幅必然是被剔者（或其泳道重试）留下的旧账 ——
       // 剔除就是对它的处置，横幅继续挂着会表现为「剔除后仍提示赛马失败」。
       // 若剩余选手真有失败，链收尾时会重新抛出并落新横幅，不会丢失真实错误。
@@ -1079,6 +1114,7 @@ export class RaceOrchestrator {
     if (g.artifacts?.[key]) return;
     const cfg = g.roles[role];
     if (!cfg) return;
+    const myGen = this.generationOf(g.id);
     let out: string;
     try {
       // 自动重试发「继续」断点续跑而非重发整段指令：选手阶段提示词还在
@@ -1109,9 +1145,7 @@ export class RaceOrchestrator {
     }
     // 即使刚被剔除也照常落盘（数据只增不减）：racersOf 已不含它，
     // 产物不会进裁判输入，仅作历史可查。
-    g.artifacts = { ...g.artifacts, [key]: out };
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.artifacts', artifacts: g.artifacts });
+    this.commitTransition(g, { type: 'racer.artifactStored', key, value: out }, { generation: myGen });
   }
 
   /** 等各方都收尾（健康选手不被其它选手的失败中断），返回失败信息。 */
@@ -1152,7 +1186,7 @@ export class RaceOrchestrator {
   }
 
   private async runJudging(g: RaceGroup): Promise<void> {
-    this.chainActive.delete(g.id); // 选手阶段链结束
+    this.commitTransition(g, { type: 'runtime.setChainActive', active: false }, { persist: false, emit: false });
     this.setStage(g, 'judging');
     // 只预热裁判会话，不出方案 —— 等用户先选定采纳策略（adoptStrategy），
     // 再按策略 + 评语产出最终方案；之后进入批注/修订循环直到定稿。
@@ -1185,9 +1219,8 @@ export class RaceOrchestrator {
    */
   private async runPreJudge(g: RaceGroup): Promise<void> {
     if (g.preJudgeRecommendation || g.adopt) return; // 已有推荐或已采纳 → 跳过
-    g.preJudgeSettled = false; // 恢复重跑时复位收场标记，评审中窗口重新打开
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.preJudgeReviewing' });
+    const myGen = this.generationOf(g.id);
+    if (!this.commitTransition(g, { type: 'preJudge.reviewing' }).changed) return;
     const cfg = g.roles.judge;
     const sessionId = await this.ensurePreJudgeSession(g);
     const art = g.artifacts ?? {};
@@ -1210,18 +1243,16 @@ export class RaceOrchestrator {
         continuePrompt(),
       );
     } catch (err) {
-      this.fallBackFromPreJudge(g, err instanceof Error ? err.message : String(err));
+      this.fallBackFromPreJudge(g, err instanceof Error ? err.message : String(err), myGen);
       return;
     }
     const parsed = parsePreJudgeRecommendation(out);
     if (!parsed) {
-      this.fallBackFromPreJudge(g, L('AI 初审输出无法解析', 'AI pre-judge output unparseable'));
+      this.fallBackFromPreJudge(g, L('AI 初审输出无法解析', 'AI pre-judge output unparseable'), myGen);
       return;
     }
-    g.preJudgeRecommendation = parsed;
-    g.preJudgeSettled = true;
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.preJudgeRecommendation', recommendation: parsed });
+    const recRes = this.commitTransition(g, { type: 'preJudge.recommend', recommendation: parsed }, { generation: myGen });
+    if (!recRes.changed) return;
     // auto 模式：自动采纳 → runFuse → autoFinalize（链式推进）。
     if (g.preJudgeMode === 'auto') {
       this.host.emit(g.id, { type: 'race.preJudgeAutoAdopted', strategy: parsed.strategy });
@@ -1231,11 +1262,13 @@ export class RaceOrchestrator {
   }
 
   /** AI 初审失败/降级：记日志、emit 事件、不阻塞（回到纯人工 4 选 1）。 */
-  private fallBackFromPreJudge(g: RaceGroup, reason: string): void {
-    g.preJudgeSettled = true; // 降级收场：评审中窗口关闭，回到纯人工 4 选 1（等决策）
-    this.touch(g);
+  private fallBackFromPreJudge(g: RaceGroup, reason: string, myGen?: number): void {
+    this.commitTransition(
+      g,
+      { type: 'preJudge.fallback', reason },
+      myGen !== undefined ? { generation: myGen } : {},
+    );
     log.warn('race', 'pre-judge unavailable, falling back to manual', { raceId: g.id, reason });
-    this.host.emit(g.id, { type: 'race.preJudgeUnavailable', reason });
   }
 
   /** 确保 AI 初审会话存在（独立于裁判会话，避免上下文污染）。
@@ -1247,10 +1280,11 @@ export class RaceOrchestrator {
     if (existing && (this.host.isSessionAlive?.(existing) ?? true)) return existing;
     if (existing) {
       log.warn('race', 'preJudge session gone; respawning', { raceId: g.id, sessionId: existing });
-      delete g.sessions.preJudge;
+      this.commitTransition(g, { type: 'role.sessionUnlinked', role: 'preJudge', expectedSessionId: existing });
     }
     const cfg = g.roles.preJudge ?? g.roles.judge;
     if (!cfg) throw new Error(L('裁判角色未配置', 'Judge role not configured'));
+    const myGen = this.generationOf(g.id);
     const id = await this.host.spawn({
       role: 'preJudge',
       engine: cfg.engine,
@@ -1263,9 +1297,7 @@ export class RaceOrchestrator {
       // 赛马进行中的宿主行顶到「最近更新」前列。
       parentSessionId: g.parentSessionId,
     });
-    g.sessions.preJudge = id;
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.role', role: 'preJudge', sessionId: id });
+    this.commitTransition(g, { type: 'role.sessionAssigned', role: 'preJudge', sessionId: id }, { generation: myGen });
     return id;
   }
 
@@ -1283,8 +1315,7 @@ export class RaceOrchestrator {
     const g = this.groups.get(raceId);
     if (!g || !raceCommandAllowed(g, { type: 'dismissPreJudge' }).ok) return;
     log.info('race', 'dismiss pre-judge recommendation', { raceId });
-    g.preJudgeRecommendation = undefined;
-    this.touch(g);
+    this.commitTransition(g, { type: 'preJudge.dismiss' });
   }
 
   /** Only the live builder or auditor may receive an intervention. A rejected steer
@@ -1309,7 +1340,7 @@ export class RaceOrchestrator {
   }
 
   private async runBuilding(g: RaceGroup): Promise<void> {
-    const myGen = this.gen.get(g.id) ?? 0;
+    const myGen = this.generationOf(g.id);
     this.setStage(g, 'building');
     const builderId = await this.ensureRole(g, 'builder');
     if (this.stale(g, myGen)) return;
@@ -1322,8 +1353,7 @@ export class RaceOrchestrator {
     // 那种情况下发「继续」等于让模型接着干一件它没见过的活。
     // （resume 会清 stageAt，不能拿计时当判据。）
     const resuming = g.buildingStartedFor === builderId;
-    g.buildingStartedFor = builderId;
-    this.touch(g);
+    this.commitTransition(g, { type: 'building.markStarted', sessionId: builderId }, { generation: myGen });
     // 瞬时错误续跑用 continueBuildPrompt（产物是文件改动，不能套「不要写入
     // 任何文件」的文本交卷口径）；它与上面的「恢复」共用同一份文案。
     try {
@@ -1341,7 +1371,7 @@ export class RaceOrchestrator {
       // 说明方案此前已送达该会话，本次被拦的只是那句「继续」—— 此时抹掉标记会
       // 让下次恢复重发整份方案，正好退回本次要修的原始 bug。
       if (!resuming && err instanceof Error && err.message.includes(AUTOMATED_PROMPT_BLOCKED)) {
-        g.buildingStartedFor = undefined;
+        this.commitTransition(g, { type: 'building.rollbackStarted', sessionId: builderId }, { persist: false, emit: false });
       }
       throw err;
     }
@@ -1356,7 +1386,7 @@ export class RaceOrchestrator {
    *  比重开白纸会话省一整轮「重新读代码」的成本；代价是上下文更满，二次收笔
    *  概率略高 —— 故上限只给 2 次，之后交人工并明示「可更换审计角色」。 */
   private async runAuditing(g: RaceGroup, auditAttempt = 1): Promise<void> {
-    const myGen = this.gen.get(g.id) ?? 0;
+    const myGen = this.generationOf(g.id);
     this.setStage(g, 'auditing');
     const builderId = g.sessions.builder!;
     let digest = await this.host.changesDigest(builderId);
@@ -1432,34 +1462,31 @@ export class RaceOrchestrator {
         ),
       );
     }
-    // 显式挑字段：hasVerdict 是解析期元信息，不进持久化的审计结论。
-    g.audit = { passed: verdict.passed, issues: verdict.issues, body: verdict.body };
-    // 本轮审计若是「某轮修复的重审」，把结论回填进该轮台账（回看逐轮用）。
-    this.recordRepairOutcome(g, g.audit);
-    this.touch(g);
-    this.host.emit(g.id, {
-      type: 'race.audit',
-      passed: verdict.passed,
-      issues: verdict.issues,
-      body: verdict.body,
-      repairRound: g.repairRound,
-    });
+    // 显式挑字段：hasVerdict 是解析期元信息，不进持久化的审计结论（同时回填未收笔修复轮次重审结果）。
+    const audit: RaceAuditResult = { passed: verdict.passed, issues: verdict.issues, body: verdict.body };
+    const res = this.commitTransition(g, { type: 'audit.record', audit }, { generation: myGen });
+    if (!res.changed) return;
     if (verdict.passed) return this.finish(g, 'delivered');
     if (g.repairRound >= g.maxRepairRounds) return this.finish(g, 'undelivered');
-    await this.runRepair(g, g.audit);
+    await this.runRepair(g, audit);
   }
 
   /** 一轮修复回环：开台账 → 执行者表态修复 → 重审。
    *  `trigger` 是打回本轮的审计结论（存进台账，回看时作为「本轮为什么被退回」）。 */
   private async runRepair(g: RaceGroup, trigger: RaceAuditResult): Promise<void> {
-    const myGen = this.gen.get(g.id) ?? 0;
-    g.repairRound += 1;
-    const entry: RaceRepairRound = { round: g.repairRound, trigger, startedAt: this.nowMs() };
-    g.repairHistory = [...(g.repairHistory ?? []), entry];
-    // setStage 内部会 touch 持久化（含刚落的台账）并广播 race.stage。
-    this.setStage(g, 'repairing');
-    this.host.emit(g.id, { type: 'race.repair', repairHistory: g.repairHistory });
-    const decision = await this.runRepairTurn(g, entry);
+    const myGen = this.generationOf(g.id);
+    this.settleStageTimer(g);
+    log.info('race', 'stage transition', { raceId: g.id, from: g.stage, to: 'repairing', repairRound: g.repairRound + 1 });
+    this.tracker.beginStage(g);
+    const openRes = this.commitTransition(
+      g,
+      { type: 'repair.openRound', trigger, startedAt: this.nowMs() },
+      { generation: myGen },
+    );
+    if (!openRes.changed) return;
+    const entry = g.repairHistory?.[g.repairHistory.length - 1];
+    if (!entry) return;
+    const decision = await this.runRepairTurn(g, entry, myGen);
     if (this.stale(g, myGen)) return;
     if (decision.rejectedAll) this.stopForHuman(g);
     await this.runAuditing(g);
@@ -1467,10 +1494,11 @@ export class RaceOrchestrator {
 
   /** 单独跑一轮 Builder 修复（不重复 +1 repairRound）：resume/换配置重试
    *  同一轮修复时使用；执行者必须表态，全部拒绝时由调用方停止回合。
-   *  台账 entry 就地更新（表态 / 消息锚点 / 收笔时刻）并即时外发。 */
+   *  台账 entry 通过 reducer 不可变更新并即时外发。 */
   private async runRepairTurn(
     g: RaceGroup,
     entry: RaceRepairRound,
+    myGen = this.generationOf(g.id),
   ): Promise<{ rejectedAll: boolean; decision?: RaceRepairDecision }> {
     const builderId = await this.ensureRole(g, 'builder');
     const cfg = g.roles.builder;
@@ -1478,22 +1506,23 @@ export class RaceOrchestrator {
     // 重试改发「↻ 已按相同指令重试」标记，不该复用同一 id —— 消息 id 在
     // 主进程按 put 折叠，同 id 二次到达会落成两条同 id 消息）。
     const echoId = this.nextId();
-    entry.builderMessageId = echoId;
-    entry.decision = undefined;
-    entry.endedAt = undefined;
     // 与 building 同口径：本轮修复指令已发给**这个**会话（中断恢复）→ 发
     // 「从中断点继续」，而不是把整份问题清单再发一遍让执行者从头再修一遍。
+    const round = entry.round;
+    const triggerIssues = entry.trigger.issues;
     const resuming = entry.builderStartedFor === builderId;
-    entry.builderStartedFor = builderId;
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.repair', repairHistory: g.repairHistory! });
+    this.commitTransition(
+      g,
+      { type: 'repair.startTurn', round, builderMessageId: echoId, builderSessionId: builderId },
+      { generation: myGen },
+    );
     let out: string;
     try {
       out = await this.runTurnWithRetry(
         g,
         'builder',
         builderId,
-        resuming ? continueBuildPrompt() : repairPrompt(entry.trigger.issues),
+        resuming ? continueBuildPrompt() : repairPrompt(triggerIssues),
         cfg,
         continueBuildPrompt(),
         undefined,
@@ -1503,26 +1532,21 @@ export class RaceOrchestrator {
       // 同 runBuilding：只有**本次是该轮清单的首发**（`!resuming`）才撤回 ——
       // resuming=true 说明清单已送达该会话，本次被拦的只是「继续」。
       if (!resuming && err instanceof Error && err.message.includes(AUTOMATED_PROMPT_BLOCKED)) {
-        entry.builderStartedFor = undefined;
+        this.commitTransition(
+          g,
+          { type: 'repair.rollbackStart', round, builderSessionId: builderId },
+          { persist: false, emit: false },
+        );
       }
       throw err;
     }
     const parsed = parseRepairDecision(out);
-    entry.decision = parsed.decision;
-    entry.endedAt = this.nowMs();
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.repair', repairHistory: g.repairHistory! });
+    this.commitTransition(
+      g,
+      { type: 'repair.finishTurn', round, decision: parsed.decision, endedAt: this.nowMs() },
+      { generation: myGen },
+    );
     return parsed;
-  }
-
-  /** 把一次审计结论回填为「未收笔修复轮次的重审结果」。初始审计（尚无任何
-   *  修复轮次）与已回填过的轮次都是 no-op。 */
-  private recordRepairOutcome(g: RaceGroup, audit: RaceAuditResult): void {
-    const hist = g.repairHistory;
-    const last = hist?.[hist.length - 1];
-    if (!last || last.outcome) return;
-    last.outcome = audit;
-    this.host.emit(g.id, { type: 'race.repair', repairHistory: hist! });
   }
 
   /** 当前尚未收笔的修复轮次（恢复用）：有台账取末项，无台账按旧持久化数据
@@ -1531,15 +1555,9 @@ export class RaceOrchestrator {
     const hist = g.repairHistory;
     const last = hist?.[hist.length - 1];
     if (last) return last.decision ? undefined : last;
-    // 台账缺失（升级前的持久化数据停在 repairing 被打断）：用 g.audit 现补
-    // 一条，使恢复与回看都拿得到触发报告。issues 为空说明不是真 FAIL。
-    const audit = g.audit;
-    if (!audit || audit.passed || audit.issues.length === 0) return undefined;
-    const entry: RaceRepairRound = { round: g.repairRound, trigger: audit, startedAt: this.nowMs() };
-    g.repairHistory = [entry];
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.repair', repairHistory: g.repairHistory });
-    return entry;
+    const res = this.commitTransition(g, { type: 'repair.ensureRoundFromAudit', startedAt: this.nowMs() });
+    if (!res.changed) return undefined;
+    return g.repairHistory?.[0];
   }
 
   /** 执行者拒绝全部审计意见：作为"待人工介入"停下，不自动进入下一轮。 */
@@ -1564,11 +1582,10 @@ export class RaceOrchestrator {
     // done 是硬终态：仅允许「修复预算耗尽未交付 (undelivered) → 人工放行 (overridden)」这一次终态翻案，
     // 其余重复 cancel / 迟到 delivered 一律幂等跳过（防用户中止被迟到回调改写或连击 cancel 覆盖 delivered）。
     if (g.stage === 'done' && !(outcome === 'overridden' && g.outcome === 'undelivered')) return;
-    const terminal = raceTerminalPatch(outcome);
-    g.outcome = terminal.outcome;
-    g.delivered = terminal.delivered;
-    this.setStage(g, terminal.stage);
-    this.host.emit(g.id, { type: 'race.done', delivered: g.delivered, overridden: g.auditOverridden });
+    this.settleStageTimer(g);
+    this.tracker.beginStage(g);
+    log.info('race', 'stage transition', { raceId: g.id, from: g.stage, to: 'done', repairRound: g.repairRound });
+    this.commitTransition(g, { type: 'finish', outcome });
   }
 
   // ------------------------------------------------------------- helpers
@@ -1584,7 +1601,7 @@ export class RaceOrchestrator {
     if (existing && (this.host.isSessionAlive?.(existing) ?? true)) return existing;
     if (existing) {
       log.warn('race', 'role session gone; respawning', { raceId: g.id, role, sessionId: existing });
-      delete g.sessions[role];
+      this.commitTransition(g, { type: 'role.sessionUnlinked', role, expectedSessionId: existing });
     }
     return this.spawnRole(g, role);
   }
@@ -1593,6 +1610,7 @@ export class RaceOrchestrator {
   private async spawnRole(g: RaceGroup, role: Exclude<RaceRole, 'preJudge'>): Promise<string> {
     const cfg = g.roles[role];
     if (!cfg) throw new Error(L(`角色未配置：${role}`, `Role not configured: ${role}`));
+    const myGen = this.generationOf(g.id);
     const id = await this.host.spawn({
       role,
       engine: cfg.engine,
@@ -1604,9 +1622,7 @@ export class RaceOrchestrator {
       // 家族挂接（同 preJudge）：角色会话是宿主对话的后代。
       parentSessionId: g.parentSessionId,
     });
-    g.sessions[role] = id;
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.role', role, sessionId: id });
+    this.commitTransition(g, { type: 'role.sessionAssigned', role, sessionId: id }, { generation: myGen });
     return id;
   }
 
@@ -1691,22 +1707,12 @@ export class RaceOrchestrator {
     }
     this.settleStageTimer(g); // 先结转上一阶段的 AI 用时增量
     log.info('race', 'stage transition', { raceId: g.id, from: g.stage, to: stage, repairRound: g.repairRound });
-    g.stage = stage;
-    // 阶段被编排器驱动 = 本进程已在实际运行 —— 打断标记随之失效（剔除
-    // 选手/调参自动重跑等旁路拉活链条时也能自愈，不留假横幅）。
-    g.interrupted = false;
-    g.error = undefined;
     // 跨阶段时旧阶段的在飞窗口作废（本进程内不该有；防御阶段被外部推走时
     // 留下永不合拢的窗，让计时虚增）。开新阶段时没有 AI 在跑 → stageAt 为空，
     // 计时由随后开窗的角色回合起表（窗口/忙区间清理口径见 tracker.beginStage）。
     this.tracker.beginStage(g);
-    // 执行阶段的「方案已发给哪个会话」标记**随阶段切换作废**：它只在 building
-    // 内部区分「首次实施 / 中断恢复」。不清的话，审计打回后再次进入 building
-    // （或回炉重跑后再进）会被误判成「已开跑过」而只发「继续」，执行者手里
-    // 没有方案、无从下手。
-    if (stage !== 'building') g.buildingStartedFor = undefined;
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.stage', stage, stageAt: g.stageAt });
+    // buildingStartedFor 仅在 building 内区分首次/续跑；阶段变更及 Stage 落库交纯 reducer 统一迁移。
+    this.commitTransition(g, { type: 'stage.set', stage });
   }
 
   // ------------------------------------------------------ stats bookkeeping
@@ -1756,11 +1762,14 @@ export class RaceOrchestrator {
     try {
       await fn();
     } catch (err) {
-      if (lane && this.chainActive.has(raceId)) {
+      if (lane && this.runtimeOf(raceId).chainActive) {
         log.warn('race', 'lane retry failed while stage chain alive', { raceId, role: lane }, err);
         return;
       }
-      this.chainActive.delete(raceId); // 链已死 —— 单选手重试成功后可代为推进
+      const cur = this.groups.get(raceId);
+      if (cur) {
+        this.commitTransition(cur, { type: 'runtime.setChainActive', active: false }, { persist: false, emit: false });
+      }
       const message = (err instanceof Error ? err.message : String(err)).trim();
       // 被主动打断（撤回决策/重跑规划/剔除唤醒）不是错误，不弹横幅。
       if (isSupersededError(err)) return;
@@ -1769,11 +1778,10 @@ export class RaceOrchestrator {
         log.warn('race', 'stage chain stopped by user', { raceId }, err);
         const g = this.groups.get(raceId);
         if (g) {
-          g.error = message;
-          g.interrupted = true;
-          this.touch(g);
+          this.commitTransition(g, { type: 'halt.markInterrupted', message });
+        } else {
+          this.host.emit(raceId, { type: 'race.error', message });
         }
-        this.host.emit(raceId, { type: 'race.error', message });
         return;
       }
       // 执行者拒绝全部审计意见 → 按"待人工介入"记录，而不是普通阶段失败。
@@ -1789,27 +1797,22 @@ export class RaceOrchestrator {
         log.warn('race', 'audit stalled for manual review', { raceId }, err);
         const g = this.groups.get(raceId);
         if (g) {
-          g.error = message;
-          g.interrupted = true;
-          this.touch(g);
+          this.commitTransition(g, { type: 'halt.markInterrupted', message });
+        } else {
+          this.host.emit(raceId, { type: 'race.error', message });
         }
-        this.host.emit(raceId, { type: 'race.error', message });
         return;
       }
       log.error('race', 'stage chain failed', { raceId }, err);
       const g = this.groups.get(raceId);
       // 自动发送门拦截：落库/上屏前剥掉哨兵与内部会话 UUID（它们是程序协议，
       // 出现在横幅里像故障）。判定用分类结果，不再重复 includes。
-      const blocked = kind === 'automated-blocked';
+      const errText = kind === 'automated-blocked' ? automatedPromptBlockedDisplayText(message) : message;
       if (g) {
-        g.interrupted = true;
-        g.error = blocked ? automatedPromptBlockedDisplayText(message) : message;
-        this.touch(g);
+        this.commitTransition(g, { type: 'halt.markInterrupted', message: errText });
+      } else {
+        this.host.emit(raceId, { type: 'race.error', message: errText });
       }
-      this.host.emit(raceId, {
-        type: 'race.error',
-        message: blocked ? automatedPromptBlockedDisplayText(message) : message,
-      });
     }
   }
 }

@@ -857,6 +857,8 @@ export interface RaceGroup {
    *  覆盖整轮 `runTurn`（含引擎启动、`turn.ended(backgroundPending=true)` 后台挂起等 drain、
    *  接续子回合与防抖收口窗），关窗落账 `roleDurations` 时原子清除。 */
   roleAt?: Partial<Record<RaceRole, number>>;
+  /** 主进程纯状态机 `raceReducer` 每次持久化业务迁移递增的单调版本号。 */
+  revision?: number;
   createdAt: number;
   updatedAt: number;
 }

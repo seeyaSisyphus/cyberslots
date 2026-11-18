@@ -63,6 +63,7 @@
         "test/scenario/race.journey.test.ts",
         "src/shared/race.test.ts",
         "src/shared/raceMachine.test.ts",
+        "src/main/race/raceReducer.property.test.ts",
         "src/shared/raceMemberStatus.test.ts",
         "src/shared/raceRoleState.test.ts",
         "src/shared/raceNotice.test.ts",

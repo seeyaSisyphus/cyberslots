@@ -18,7 +18,7 @@
  * 副作用只在 {@link RaceRepository} 的 load / save。
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { raceTerminalPatch } from '@shared/raceMachine';
+import { raceTerminalPatch, toPersistedRaceGroup } from '@shared/raceReducer';
 import { raceWaitingForUser, type RaceGroup } from '@shared/race';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineId } from '@shared/types';
@@ -53,7 +53,7 @@ export function parseRacesFile(raw: unknown): ParsedRacesFile {
 }
 
 export function serializeRaces(races: RaceGroup[]): RacesFile {
-  return { schemaVersion: RACES_FILE_VERSION, races };
+  return { schemaVersion: RACES_FILE_VERSION, races: races.map(toPersistedRaceGroup) };
 }
 
 /**
@@ -104,7 +104,8 @@ export function normalizeLoadedRoles(
  * 否则永远定格在「初审评审中」且无恢复入口（2026-09-11 死锁事故）。
  */
 export function reconcileLoaded(groups: RaceGroup[], aliveSessionIds: ReadonlySet<string>): RaceGroup[] {
-  return groups.map((g) => {
+  return groups.map((raw) => {
+    const g = toPersistedRaceGroup(raw);
     if (g.stage === 'done') return g;
     if (!g.parentSessionId || !aliveSessionIds.has(g.parentSessionId)) return { ...g, ...raceTerminalPatch('aborted') };
     return { ...g, interrupted: !raceWaitingForUser(g) };
