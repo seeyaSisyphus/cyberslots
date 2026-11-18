@@ -484,7 +484,7 @@ export class DshAdapter
       conn: () => this.host.conn(),
       isDisposed: () => this.disposed,
       getSessionId: () => this.sessionID,
-      ingest: (frame) => this.kernel.ingest(frame),
+      ingest: this.kernel.ingest.bind(this.kernel),
       onCommandsChanged: (cb) => this.host.onCommandsChanged(cb),
       onPluginsChanged: (cb) => this.host.onPluginsChanged(cb),
       runCompact: () => this.compact(),
@@ -978,7 +978,7 @@ export class DshAdapter
       getMode: () => this.mode,
       isUnattended: () => this.opts.unattended === true,
       respondEvent: (eventId, payload) => this.host.respondEvent(eventId, payload),
-      ingest: (frame) => this.kernel.ingest(frame),
+      ingest: this.kernel.ingest.bind(this.kernel),
       pauseWatchdog: () => this.turnWatchdog.pause(),
       resumeWatchdog: () => this.turnWatchdog.resume(),
     };
@@ -1080,7 +1080,7 @@ export class DshAdapter
       accountDroppedImages: (dropped, callId) => this.accountDroppedImages(dropped, callId),
       cardImageDataUrls: (refs, callId) => this.cardImageDataUrls(refs, callId),
       questionHost: this.questionHost(),
-      ingest: (frame) => this.kernel.ingest(frame),
+      ingest: this.kernel.ingest.bind(this.kernel),
       applyDecodeResult: (result) => this.kernel.applyDecodeResult(result),
     };
   }

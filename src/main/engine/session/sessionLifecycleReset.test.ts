@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { GoalClock } from '@shared/goalDuration';
 import type { EngineId, SessionMeta } from '@shared/types';
+import { RetryChain } from '../lifecycle/retryChain';
+import { TurnOutputDurationTracker } from '../outputDuration';
+import { RuntimeWireRecorder } from '../runtimeWire/recorder';
 import {
   clearBgNoticeTimers,
   clearDeferredRealizeTimers,
@@ -10,7 +14,7 @@ import {
   resetTurnTransientState,
   type ManagerDisposeStateHost,
 } from './sessionLifecycleReset';
-import type { LiveSession } from './sessionTypes';
+import type { EngineHandoverReceipt, LiveSession } from './sessionTypes';
 
 function makeHost(sessionId = 's1', engine: EngineId = 'codex') {
   const calls: string[] = [];
@@ -28,7 +32,12 @@ function makeHost(sessionId = 's1', engine: EngineId = 'codex') {
     createdAt: 1,
     updatedAt: 2,
   };
-  const retryDispose = vi.fn();
+  const retryChain = new RetryChain({
+    now: () => 0,
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (handle) => { clearTimeout(handle as ReturnType<typeof setTimeout>); },
+  });
+  const retryDispose = vi.spyOn(retryChain, 'dispose');
   let idleSweep: ReturnType<typeof setInterval> | null = setInterval(() => undefined, 60_000);
   let usageSweep: ReturnType<typeof setInterval> | null = setInterval(() => undefined, 60_000);
   let persistTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => undefined, 60_000);
@@ -66,18 +75,25 @@ function makeHost(sessionId = 's1', engine: EngineId = 'codex') {
       clearAll: () => { calls.push('clearRouter'); },
     },
     flightRecorder: { forgetSession: (sid) => { calls.push(`forgetFlight:${sid}`); } },
-    runtimeWireRecorders: new Map([[sessionId, {} as never]]),
+    runtimeWireRecorders: new Map([[sessionId, new RuntimeWireRecorder({ engine })]]),
     goalStatus: new Map([[sessionId, 'active']]),
-    goalClocks: new Map([[sessionId, { activeElapsedMs: 10, state: 'paused' } as never]]),
+    goalClocks: new Map([[sessionId, { created: 1, baseAt: 1, baseSec: 0, shownSec: 0, wasActive: false } satisfies GoalClock]]),
     goalDispatchInFlight: new Set([sessionId]),
-    handoverReceipts: new Map([[sessionId, {} as never]]),
+    handoverReceipts: new Map([[sessionId, {
+      mode: 'full',
+      turns: 1,
+      droppedTurns: 0,
+      truncated: false,
+      seedChars: 0,
+      native: false,
+    } satisfies EngineHandoverReceipt]]),
     changes: { clear: (sid) => { calls.push(`changesClear:${sid}`); } },
     turnFallback: new Map([[sessionId, 'fallback']]),
     turnPlanDoc: new Map([[sessionId, 'plan']]),
     lastUsageSnapshot: new Map([[sessionId, { used: 10, size: 100 }]]),
     usageSeedCache: new Map([[sessionId, { stamp: 'r1', used: 10 }]]),
     rehomeTrimCache: new Map([[sessionId, { signature: 'sig', value: false }]]),
-    turnOutputDuration: new Map([[sessionId, {} as never]]),
+    turnOutputDuration: new Map([[sessionId, new TurnOutputDurationTracker()]]),
     turnIdBase: new Map([[sessionId, 2]]),
     maxSessionTurnId: new Map([[sessionId, 5]]),
     bgFlushTs: new Map([[sessionId, 123]]),
@@ -86,7 +102,7 @@ function makeHost(sessionId = 's1', engine: EngineId = 'codex') {
     pendingDispatchAborts: new Map([[sessionId, new Set([new AbortController()])]]),
     recoveredChangeSessions: new Set([sessionId]),
     scanSettle: new Map([[sessionId, Promise.resolve()]]),
-    retryChains: new Map([[sessionId, { dispose: retryDispose } as never]]),
+    retryChains: new Map([[sessionId, retryChain]]),
     retryPromptMarkers: new Map([[sessionId, 'm1']]),
     steerCancelInFlight: new Map([[`${sessionId}\u0000m1`, { forwarded: false, refs: 1 }], ['other\u0000m2', { forwarded: false, refs: 1 }]]),
     seedPreserve: new Set([sessionId]),

@@ -1,20 +1,32 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-17",
-  "reason": "tighten kapSubagentEvents directIngest (11->10) by routing model/progress via SubagentCardKernelController",
+  "updatedAt": "2026-11-18",
+  "reason": "Phase 5.3/5.4 file split moved existing directIngest/rawWireRead sites into split modules (net repo directIngest 407->406)",
   "files": {
     "src/main/engine/antigravity/AntigravityAdapter.ts": {
       "raw": 0,
       "terminal": 0,
-      "directIngest": 30,
-      "rawWireRead": 1,
-      "fingerprint": "7dbf9bd189ae190f"
+      "directIngest": 18,
+      "fingerprint": "81ad8ef9b55ca340"
     },
     "src/main/engine/antigravity/antigravityAcp.ts": {
       "raw": 0,
       "terminal": 0,
       "rawWireRead": 7,
       "fingerprint": "9893bc7038191815"
+    },
+    "src/main/engine/antigravity/antigravityAdapterInteractions.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 7,
+      "rawWireRead": 1,
+      "fingerprint": "296537b0207bba09"
+    },
+    "src/main/engine/antigravity/antigravityAdapterTurnFlow.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 5,
+      "fingerprint": "97b4a2a3a779471f"
     },
     "src/main/engine/antigravity/antigravityBackgroundCommandTracker.ts": {
       "raw": 0,
@@ -201,14 +213,26 @@
     "src/main/engine/dsh/DshAdapter.ts": {
       "raw": 0,
       "terminal": 0,
-      "directIngest": 64,
-      "fingerprint": "66518934c1317659"
+      "directIngest": 37,
+      "fingerprint": "4d7809d21801b477"
     },
     "src/main/engine/dsh/DshServerHost.ts": {
       "raw": 0,
       "terminal": 0,
       "rawWireRead": 2,
       "fingerprint": "23ad87c85fbbce2e"
+    },
+    "src/main/engine/dsh/dshAdapterEvents.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 13,
+      "fingerprint": "1ecb1f4857d869f5"
+    },
+    "src/main/engine/dsh/dshAdapterQuestions.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 13,
+      "fingerprint": "a1bee44e73d471cb"
     },
     "src/main/engine/dsh/dshCommandsPlugins.ts": {
       "raw": 0,
@@ -313,11 +337,17 @@
       "rawWireRead": 1,
       "fingerprint": "40ee2f64f1a81e1a"
     },
-    "src/main/engine/kimi/kapTranscriptIngressBase.ts": {
+    "src/main/engine/kimi/kapTranscriptHelpers.ts": {
       "raw": 0,
       "terminal": 0,
-      "rawWireRead": 7,
-      "fingerprint": "7bf215b7b2770cb2"
+      "rawWireRead": 1,
+      "fingerprint": "478c67914c299840"
+    },
+    "src/main/engine/kimi/kapTranscriptItemProjector.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 6,
+      "fingerprint": "39e7764070d2d9ab"
     },
     "src/main/engine/kimi/kapWsClient.ts": {
       "raw": 0,
@@ -466,9 +496,16 @@
     "src/main/engine/pi/PiAdapter.ts": {
       "raw": 0,
       "terminal": 0,
-      "directIngest": 47,
-      "rawWireRead": 2,
-      "fingerprint": "4c488207ef583147"
+      "directIngest": 27,
+      "rawWireRead": 1,
+      "fingerprint": "db94d56f803a57a9"
+    },
+    "src/main/engine/pi/piAdapterEvents.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 20,
+      "rawWireRead": 1,
+      "fingerprint": "55c0221674da2111"
     },
     "src/main/engine/pi/piProtocol.ts": {
       "raw": 0,
