@@ -23,10 +23,11 @@ import type { Page } from "playwright-core";
 import { pathBaseName } from "@shared/remote";
 import { BrowserScreencast, jpegSize, redactUrlForMeta, type ScreencastProfile } from "./browserScreencast";
 import type { BrowserToolDef } from "./policy";
+import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
 import { textResult, writeAtomicBinary, type PageToolResult } from "./toolResult";
 import type { PageRef } from "./pageRef";
 
-export type RecordingFormat = "html" | "mjpeg" | "mp4" | "webm" | "frames";
+export type RecordingFormat = "html" | "mjpeg" | "mp4" | "webm" | "frames" | "png";
 
 const MAX_RECORDING_FRAMES = 600;
 const MAX_RECORDING_BYTES = 64 * 1024 * 1024;
@@ -51,6 +52,7 @@ export interface AgentRecordingSession {
   defaultFilePath?: string;
   defaultFormat: RecordingFormat;
   explicitStartFormat?: boolean;
+  captureImage?: ScreencastToolHost["captureImage"];
   activeChild?: ChildProcess;
   disposed?: boolean;
   stopping?: boolean;
@@ -71,6 +73,11 @@ export interface ScreencastToolHost {
     uid: number,
   ) => Promise<{ x: number; y: number; width: number; height: number } | undefined>;
   pointerCoords: (ref: PageRef, args: Record<string, unknown>) => { x: number; y: number };
+  captureImage?: (
+    ref: PageRef,
+    page: Page,
+    opts?: ScreenshotCaptureOptions,
+  ) => Promise<CapturedImageResult>;
 }
 
 export const SCREENCAST_START_TOOL_DEF: BrowserToolDef = {
@@ -83,9 +90,9 @@ export const SCREENCAST_START_TOOL_DEF: BrowserToolDef = {
     properties: {
       format: {
         type: "string",
-        enum: ["html", "mjpeg", "mp4", "webm", "frames"],
+        enum: ["html", "mjpeg", "mp4", "webm", "frames", "png"],
         description:
-          "Export format: 'frames' is recommended for agent visual assertions (individual JPEGs + manifest); 'html' is an offline player (default); 'mjpeg', 'mp4'/'webm' are also available. Every stop returns firstFramePath/lastFramePath/sampleFramePath.",
+          "Export format: 'frames' is recommended for agent visual assertions (individual JPEGs + framePaths[] + manifest); 'png' exports a direct lossless snapshot frame; 'html' is an offline player (default); 'mjpeg', 'mp4'/'webm' are also available. Every stop returns firstFramePath/lastFramePath/sampleFramePath.",
       },
       filePath: {
         type: "string",
@@ -114,15 +121,33 @@ export const SCREENCAST_STOP_TOOL_DEF: BrowserToolDef = {
       },
       format: {
         type: "string",
-        enum: ["html", "mjpeg", "mp4", "webm", "frames"],
+        enum: ["html", "mjpeg", "mp4", "webm", "frames", "png"],
         description: "Override export format (defaults to format inferred from filePath or screencast_start).",
       },
     },
   },
 };
 
+function isPngBuffer(buf: Buffer): boolean {
+  return buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+}
+
+function pngOrJpegSize(buf: Buffer): { width: number; height: number } | undefined {
+  if (isPngBuffer(buf) && buf.length >= 24) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  return jpegSize(buf);
+}
+
 function isRecordingFormat(raw: unknown): raw is RecordingFormat {
-  return raw === "html" || raw === "mjpeg" || raw === "mp4" || raw === "webm" || raw === "frames";
+  return (
+    raw === "html" ||
+    raw === "mjpeg" ||
+    raw === "mp4" ||
+    raw === "webm" ||
+    raw === "frames" ||
+    raw === "png"
+  );
 }
 
 export function inferRecordingFormat(filePath: string | undefined, explicitFormat: unknown): RecordingFormat {
@@ -131,6 +156,7 @@ export function inferRecordingFormat(filePath: string | undefined, explicitForma
     const ext = extname(filePath).toLowerCase();
     if (ext === ".mp4") return "mp4";
     if (ext === ".webm") return "webm";
+    if (ext === ".png") return "png";
     if (ext === ".mjpeg" || ext === ".mjpg") return "mjpeg";
     if (ext === ".html" || ext === ".htm") return "html";
     if (!ext) return "frames";
@@ -140,7 +166,7 @@ export function inferRecordingFormat(filePath: string | undefined, explicitForma
 
 export function validateScreencastStartArgs(args: Record<string, unknown>): string | undefined {
   if (args.format !== undefined && !isRecordingFormat(args.format)) {
-    return "screencast_start 的 format 需为 html/mjpeg/mp4/webm/frames";
+    return "screencast_start 的 format 需为 html/mjpeg/mp4/webm/frames/png";
   }
   if (
     args.filePath !== undefined &&
@@ -168,7 +194,7 @@ export function validateScreencastStartArgs(args: Record<string, unknown>): stri
 
 export function validateScreencastStopArgs(args: Record<string, unknown>): string | undefined {
   if (args.format !== undefined && !isRecordingFormat(args.format)) {
-    return "screencast_stop 的 format 需为 html/mjpeg/mp4/webm/frames";
+    return "screencast_stop 的 format 需为 html/mjpeg/mp4/webm/frames/png";
   }
   if (
     args.filePath !== undefined &&
@@ -509,6 +535,7 @@ export async function runScreencastStart(
     defaultFilePath: approvedSavePath,
     defaultFormat: format,
     explicitStartFormat,
+    captureImage: host.captureImage,
     stop: async () => undefined,
   };
 
@@ -587,18 +614,44 @@ export async function runScreencastStop(
       return textResult("录制导出已因会话回收或页签关闭而中止", true);
     }
 
+    const chosenPath = approvedSavePath ?? session.defaultFilePath;
+    let format: RecordingFormat = isRecordingFormat(args.format)
+      ? args.format
+      : approvedSavePath
+        ? inferRecordingFormat(approvedSavePath, undefined)
+        : session.explicitStartFormat
+          ? session.defaultFormat
+          : chosenPath
+            ? inferRecordingFormat(chosenPath, undefined)
+            : session.defaultFormat;
+
     if (session.frames.length === 0 && !session.page.isClosed()) {
       try {
-        const buf = await (
-          session.page as unknown as {
-            screenshot?: (opts: { type: "jpeg"; quality: number }) => Promise<Buffer>;
+        const wantPng = format === "png";
+        let buf: Buffer | undefined;
+        if (session.captureImage) {
+          try {
+            const captured = await session.captureImage(ref, session.page, {
+              format: wantPng ? "png" : "jpeg",
+              ...(wantPng ? {} : { quality: session.profile.quality }),
+            });
+            buf = captured.buffer;
+          } catch {
+            /* 非 builtin 环境允许回落 page.screenshot 兜底 */
           }
-        ).screenshot?.({ type: "jpeg", quality: session.profile.quality });
+        }
+        if (!buf && ref.origin !== "builtin") {
+          buf = await (
+            session.page as unknown as {
+              screenshot?: (opts: { type: "jpeg" | "png"; quality?: number }) => Promise<Buffer>;
+            }
+          ).screenshot?.(wantPng ? { type: "png" } : { type: "jpeg", quality: session.profile.quality });
+        }
         if (session.disposed) {
           return textResult("录制导出已因会话回收或页签关闭而中止", true);
         }
         if (buf && buf.byteLength > 0) {
-          const size = jpegSize(buf);
+          const size = pngOrJpegSize(buf);
           session.frames.push({
             data: buf,
             ts: Date.now(),
@@ -617,17 +670,6 @@ export async function runScreencastStop(
     if (session.frames.length === 0) {
       return textResult("录制结束，但未捕获到任何画面帧", true);
     }
-
-    const chosenPath = approvedSavePath ?? session.defaultFilePath;
-    let format: RecordingFormat = isRecordingFormat(args.format)
-      ? args.format
-      : approvedSavePath
-        ? inferRecordingFormat(approvedSavePath, undefined)
-        : session.explicitStartFormat
-          ? session.defaultFormat
-          : chosenPath
-            ? inferRecordingFormat(chosenPath, undefined)
-            : session.defaultFormat;
 
     const admitOrFallback = (
       candidate: string,
@@ -678,12 +720,39 @@ export async function runScreencastStop(
       return textResult("录制导出已因会话回收或页签关闭而中止", true);
     }
 
+    let writtenFramePaths: string[] | undefined;
+    let exportedManifestPath: string | undefined;
+    let pngSizeOverride: { width: number; height: number } | undefined;
+
     if (format === "html") {
       writeAtomicBinary(outPath, Buffer.from(renderHtmlReplay(session.frames, session.startedAt), "utf8"));
     } else if (format === "mjpeg") {
       writeAtomicBinary(outPath, buildMjpegBuffer(session.frames));
+    } else if (format === "png") {
+      const lastCandidate = session.frames[session.frames.length - 1]!;
+      let pngBuf: Buffer = lastCandidate.data;
+      if (!isPngBuffer(pngBuf) && !session.page.isClosed()) {
+        try {
+          if (session.captureImage) {
+            pngBuf = (await session.captureImage(ref, session.page, { format: "png" })).buffer;
+          } else {
+            const shot = await (
+              session.page as unknown as { screenshot?: (opts: { type: "png" }) => Promise<Buffer> }
+            ).screenshot?.({ type: "png" });
+            if (shot && shot.byteLength > 0) pngBuf = shot;
+          }
+        } catch {
+          /* 若实时 PNG 补抓失败，保留已有末帧字节 */
+        }
+      }
+      if (session.disposed) {
+        return textResult("录制导出已因会话回收或页签关闭而中止", true);
+      }
+      pngSizeOverride = pngOrJpegSize(pngBuf);
+      writeAtomicBinary(outPath, pngBuf);
     } else if (format === "frames") {
       mkdirSync(outPath, { recursive: true });
+      writtenFramePaths = [];
       const manifest: Array<{ file: string; ts: number; width: number; height: number; url?: string }> = [];
       for (let i = 0; i < session.frames.length; i++) {
         const f = session.frames[i]!;
@@ -695,6 +764,7 @@ export async function runScreencastStop(
           framePath = v.path;
         }
         writeAtomicBinary(framePath, f.data);
+        writtenFramePaths.push(framePath);
         manifest.push({ file: name, ts: f.ts, width: f.width, height: f.height, ...(f.url ? { url: f.url } : {}) });
       }
       let manifestPath = join(outPath, "manifest.json");
@@ -703,6 +773,7 @@ export async function runScreencastStop(
         if (!mv.ok) return textResult(`保存录制清单被拒绝（${mv.reason}）`, true);
         manifestPath = mv.path;
       }
+      exportedManifestPath = manifestPath;
       writeAtomicBinary(
         manifestPath,
         Buffer.from(
@@ -717,8 +788,13 @@ export async function runScreencastStop(
     let firstFramePath: string;
     let lastFramePath: string;
     if (format === "frames") {
-      firstFramePath = join(outPath, "frame-0001.jpg");
-      lastFramePath = join(outPath, `frame-${String(session.frames.length).padStart(4, "0")}.jpg`);
+      firstFramePath = writtenFramePaths?.[0] ?? join(outPath, "frame-0001.jpg");
+      lastFramePath =
+        writtenFramePaths?.[writtenFramePaths.length - 1] ??
+        join(outPath, `frame-${String(session.frames.length).padStart(4, "0")}.jpg`);
+    } else if (format === "png") {
+      firstFramePath = outPath;
+      lastFramePath = outPath;
     } else {
       const base = join(dirname(outPath), basename(outPath).replace(/\.[^.]+$/, ""));
       firstFramePath = `${base}.first.jpg`;
@@ -741,19 +817,27 @@ export async function runScreencastStop(
         }
       }
     }
+    const maxListedFrames = 100;
     return textResult(
       JSON.stringify({
         ok: true,
         filePath: outPath,
         format,
-        frameCount: session.frames.length,
+        frameCount: format === "png" ? 1 : session.frames.length,
         droppedFrames: session.droppedFrames,
         durationMs,
-        width: last.width,
-        height: last.height,
+        width: pngSizeOverride?.width ?? last.width,
+        height: pngSizeOverride?.height ?? last.height,
         firstFramePath,
         lastFramePath,
         sampleFramePath: lastFramePath,
+        ...(writtenFramePaths
+          ? {
+              framePaths: writtenFramePaths.slice(0, maxListedFrames),
+              ...(writtenFramePaths.length > maxListedFrames ? { framePathsTruncated: true } : {}),
+            }
+          : {}),
+        ...(exportedManifestPath ? { manifestPath: exportedManifestPath } : {}),
         ...(fallbackReason ? { fallbackReason } : {}),
       }),
     );

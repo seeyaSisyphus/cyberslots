@@ -37,6 +37,8 @@ export interface BuiltinAgentTabTarget {
   title: string;
   owner: 'user' | 'agent';
   active: boolean;
+  /** 物理视图当前是否真正上屏可见（非零 bounds 且宿主窗未最小化/遮罩）。 */
+  visible?: boolean;
 }
 
 export interface BuiltinBrowserHostLike extends BrowserHostLike {

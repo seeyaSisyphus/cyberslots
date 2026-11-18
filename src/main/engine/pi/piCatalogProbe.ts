@@ -29,7 +29,7 @@ import { compatAudit } from '../compatAudit';
 import { compareVersions } from '../npmGlobal';
 import type { PiCatalogSnapshot } from '@shared/ipc';
 import { getPiCatalog, rememberPiCatalog, setPiCatalogAuthority } from './piCatalog';
-import type { PiModel } from './piProtocol';
+import { isAllowedPiModel, type PiModel } from './piProtocol';
 import { PiProcessTransport, type PiChannel, type PiTransportOptions } from './PiTransport';
 import {
   NodeVersionProbeTimeout,
@@ -297,8 +297,8 @@ async function probeOnce(
       compatAudit.record('pi', 'protocol-mismatch', 'catalog probe: get_available_models malformed');
       return { ok: false, models: 0, error: 'get_available_models returned malformed data' };
     }
-    // 与 PiAdapter.refreshModels 同一过滤口径（只认 provider/id 都合法的条目）。
-    const valid = models.filter((m) => typeof m?.id === 'string' && typeof m?.provider === 'string');
+    // 与 PiAdapter.refreshModels 同一过滤口径（只认 provider/id 合法且排除 google-antigravity 旁路）。
+    const valid = models.filter(isAllowedPiModel);
     if (valid.length === 0) {
       // 未配置凭据时可能合法地返回空目录：不写缓存（否则会把一次空读数钉成
       // 「没有模型」），但按失败计冷却，避免设置页每次重开都白 spawn。

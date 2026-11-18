@@ -7,16 +7,91 @@
 
 import type { RaceGroup, RaceRole } from '@shared/race';
 import { RACE_ROLES, isTerminalStage, isWorkStage, preJudgeFailed, raceAwaitingDecision, roleStageAccumulatedMs, stageAccumulatedMs } from '@shared/race';
-import { isRaceRoleBackgroundPending } from '@shared/raceMemberStatus';
+import { RACE_MEMBER_BUSY_STATUSES, isRaceRoleBackgroundPending } from '@shared/raceMemberStatus';
 import { raceLatestActivity, raceRoleActive, raceRoleFinished } from '@shared/raceRoleState';
 import { buildSeedItems, serializeContextSeed } from '@shared/raceSeed';
-import { sliceInheritedHistory } from '@shared/raceContext';
+import { sliceInheritedHistory, type RaceHandoverReceipt } from '@shared/raceContext';
 import type { RemoteRaceGroup, RemoteRaceRoleView } from '@shared/remote';
 import { usesClaudeModelLabels } from '@shared/claudeModelLabels';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 
 import type { SessionManager } from '../engine/SessionManager';
 import { readClaudeAliasModelMap } from '../engine/claude/resolveClaude';
+
+const ROLE_SUMMARY_CACHE_MAX = 512;
+
+interface RoleMessageSummaryCacheEntry {
+  stampA: string;
+  stampB: string;
+  forkSeedCount: number | undefined;
+  inputTokens?: number;
+  outputTokens?: number;
+  activity?: string;
+}
+
+const roleSummaryCaches = new WeakMap<SessionManager, { epoch: number; map: Map<string, RoleMessageSummaryCacheEntry> }>();
+let roleSummaryCacheEpoch = 0;
+
+export function clearRaceProjectionCacheForTest(): void {
+  roleSummaryCacheEpoch += 1;
+}
+
+function cacheForManager(sessions: SessionManager): Map<string, RoleMessageSummaryCacheEntry> {
+  const existing = roleSummaryCaches.get(sessions);
+  if (existing && existing.epoch === roleSummaryCacheEpoch) return existing.map;
+  const fresh = new Map<string, RoleMessageSummaryCacheEntry>();
+  roleSummaryCaches.set(sessions, { epoch: roleSummaryCacheEpoch, map: fresh });
+  return fresh;
+}
+
+function readRoleMessageSummary(
+  sessions: SessionManager,
+  sessionId: string | undefined,
+  meta: SessionMeta | undefined,
+): { inputTokens?: number; outputTokens?: number; activity?: string; handover?: RaceHandoverReceipt } {
+  const handover = meta?.raceHandoverReceipt;
+  if (!sessionId) return { handover };
+  const cache = cacheForManager(sessions);
+  const preStamp = sessions.messageStampForRemote?.(sessionId);
+  if (preStamp !== undefined) {
+    const hit = cache.get(sessionId);
+    if (hit && (hit.stampA === preStamp || hit.stampB === preStamp) && hit.forkSeedCount === meta?.forkSeedCount) {
+      cache.delete(sessionId);
+      cache.set(sessionId, hit);
+      return {
+        inputTokens: hit.inputTokens,
+        outputTokens: hit.outputTokens,
+        activity: hit.activity,
+        handover,
+      };
+    }
+  }
+  const { messages, handover: resolvedHandover } = raceRoleMessages(sessions, sessionId, meta);
+  const tokens = roleTokens(messages);
+  const activity = raceLatestActivity(messages) ?? undefined;
+  if (preStamp !== undefined) {
+    const postStamp = sessions.messageStampForRemote?.(sessionId) ?? preStamp;
+    if (cache.has(sessionId)) cache.delete(sessionId);
+    else if (cache.size >= ROLE_SUMMARY_CACHE_MAX) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(sessionId, {
+      stampA: preStamp,
+      stampB: postStamp,
+      forkSeedCount: meta?.forkSeedCount,
+      inputTokens: tokens.inputTokens,
+      outputTokens: tokens.outputTokens,
+      activity,
+    });
+  }
+  return {
+    inputTokens: tokens.inputTokens,
+    outputTokens: tokens.outputTokens,
+    activity,
+    handover: resolvedHandover,
+  };
+}
 
 function roleTokens(messages: readonly UnifiedMessage[]): { inputTokens?: number; outputTokens?: number } {
   let input: number | undefined;
@@ -37,20 +112,18 @@ function roleView(
 ): RemoteRaceRoleView {
   const sessionId = g.sessions[role];
   const meta = sessionId ? sessions.metaOf(sessionId) : undefined;
-  const { messages, handover } = raceRoleMessages(sessions, sessionId, meta);
-  const tokens = roleTokens(messages);
+  const { inputTokens, outputTokens, activity, handover } = readRoleMessageSummary(sessions, sessionId, meta);
+  const liveBusy = meta?.status !== undefined && RACE_MEMBER_BUSY_STATUSES.has(meta.status);
   // 角色卡 token 行尾的预估费用：**必须走主进程算价**（费率表恒不外发，
   // 契约 376），且与「本对话累计用量」/宿主赛马归并同一出口 `sessionUsageCost`
   //（同一份 usageRowCache + 台账兜底 + 缓存/错峰折扣）。只投影 >0 的金额：
   // 未匹配费率的角色模型 costUsd=0，展示 ¥0 会被读成「免费」而非「价目未知」。
   //
-  // **只在收场后取数**（done / 被中断的定格态）：需求就是「赛马环节结束后」看
-  // 费用；同时这是一条热路径 —— 角色流式输出每拍都会改 rev，`usageRowCache`
-  // 随之失配并重算，且 miss 路径会 `schedulePersistUsageRowCache`（整表原子写）。
-  // 若在生成期每轮 race.list 都取，等于每 2.5–5s 全量重算 + 防抖落盘一次。
-  // 收场后角色会话不再变化，缓存稳定，费用也只在这之后才有展示意义。
+  // **只在收场后且非 liveBusy 时取数**（done / 真定格的 interrupted）：
+  // 若 interrupted=true 而底层会话仍在飞（liveBusy=true），跳过费用计算以免
+  // 在热轮询路径里随每次流式 delta 重算 + 落盘 usageRowCache。
   const cost =
-    sessionId && (isTerminalStage(g.stage) || g.interrupted === true)
+    sessionId && (isTerminalStage(g.stage) || (g.interrupted === true && !liveBusy))
       ? sessions.sessionUsageCost(sessionId)
       : undefined;
   const backgroundPending =
@@ -63,8 +136,20 @@ function roleView(
           sessions.backgroundTasksSnapshot?.(sessionId)?.tasks,
         )
       : false;
+  const finished = raceRoleFinished(g, role, g.stage);
   const active = raceRoleActive(g, role, g.stage);
-  const turnClock = active && !g.interrupted && sessionId ? sessions.turnElapsedFor?.(sessionId) : undefined;
+  // 角色级在飞时长真源优先取 RaceStatsTracker 的 roleAt（覆盖整轮 runTurn：含冷启动、
+  // turn.ended(backgroundPending=true) 后台挂起等 drain、接续子回合与防抖收口窗，
+  // 不会因前台子回合落 idle 清空 TurnClock 而丢表或归零）；未开 roleAt 窗（如单测直调）回落 TurnClock。
+  // 若 interrupted=true 但底层会话仍真实在飞（liveBusy=true），同样允许继续计时走针。
+  const canTick = active && !finished && (!g.interrupted || liveBusy) && meta?.status !== 'error' && meta?.status !== 'closed';
+  const roleStartedAt = canTick ? g.roleAt?.[role] : undefined;
+  const roleClock =
+    roleStartedAt != null
+      ? { ms: Math.max(0, Date.now() - roleStartedAt), id: `${g.id}:${g.stage}:${role}:${roleStartedAt}` }
+      : undefined;
+  const sessionTurnClock = canTick && sessionId ? sessions.turnElapsedFor?.(sessionId) : undefined;
+  const turnClock = roleClock ?? sessionTurnClock;
   const settledRoleMs = roleStageAccumulatedMs(g.stats, g.stage, role);
   const stageRoleDurationMs =
     turnClock || settledRoleMs > 0 ? settledRoleMs + (turnClock?.ms ?? 0) : undefined;
@@ -73,14 +158,15 @@ function roleView(
     ...(backgroundPending ? { backgroundPending: true } : {}),
     // 态势判据一律走 @shared/raceRoleState（与桌面 RacePitWall/RaceStatusPill
     // 同源）：done 恒冲线、在飞工具补「…」都只在那里定义一次。
-    activity: raceLatestActivity(messages) ?? undefined,
-    finished: raceRoleFinished(g, role, g.stage),
+    activity,
+    finished,
     active,
     failed: role === 'preJudge' && preJudgeFailed(g) ? true : undefined,
     contextHandover: handover,
     ...(turnClock ? { turnElapsedMs: turnClock.ms, turnClockId: turnClock.id } : {}),
     ...(stageRoleDurationMs !== undefined ? { stageRoleDurationMs } : {}),
-    ...tokens,
+    inputTokens,
+    outputTokens,
     ...(cost && cost.costUsd > 0 ? { costUsd: cost.costUsd, ...(cost.costPartial ? { costPartial: true } : {}) } : {}),
   };
 }
@@ -109,11 +195,14 @@ export function buildRaceContextSeed(messages: readonly UnifiedMessage[]): strin
 /** 赛马角色里出现 claude 时返回「别名槽位 → 展示名」表（无映射 = undefined，
  *  客户端回落内置友好名）。惰性求值：非 claude 赛马不读盘（readClaudeAliasModelMap
  *  每次都要 stat settings.json）。 */
-function claudeRaceLabels(roles: RaceGroup['roles']): Record<string, string> | undefined {
+function claudeRaceLabels(
+  roles: RaceGroup['roles'],
+  readAliases: () => ReturnType<typeof readClaudeAliasModelMap> = readClaudeAliasModelMap,
+): Record<string, string> | undefined {
   const hasClaude = Object.values(roles).some((c) => usesClaudeModelLabels(c?.engine));
   if (!hasClaude) return undefined;
   const labels: Record<string, string> = {};
-  for (const [alias, mapping] of Object.entries(readClaudeAliasModelMap())) {
+  for (const [alias, mapping] of Object.entries(readAliases())) {
     if (mapping.label) labels[alias] = mapping.label;
   }
   return Object.keys(labels).length ? labels : undefined;
@@ -123,13 +212,14 @@ export function toRemoteRaceGroup(
   g: RaceGroup,
   sessions: SessionManager,
   isAwaitingBgDrain?: (sessionId: string) => boolean,
+  readAliases?: () => ReturnType<typeof readClaudeAliasModelMap>,
 ): RemoteRaceGroup {
   // claude 别名槽位 → 展示名：与桌面 claudeModelLabels / 手机端 SessionToolbar
   // 同源（同一个 readClaudeAliasModelMap）。角色行与产物芯片的「引擎 · 模型」位
   // 据此把 sonnet 等槽位别名显示为转接后的真实模型名 —— 少了这份投影，手机端
   // 只能显示裸别名（桌面显示真实模型名），正是本轮要消灭的跨端口径分叉。
   // 单次求值：readClaudeAliasModelMap 每次都要 stat settings.json，别读两遍。
-  const claudeLabels = claudeRaceLabels(g.roles);
+  const claudeLabels = claudeRaceLabels(g.roles, readAliases);
   const roles: RemoteRaceGroup['roles'] = {};
   const roleViews: RemoteRaceGroup['roleViews'] = {};
   for (const role of RACE_ROLES) {

@@ -982,4 +982,25 @@ describe('手动刷新（force 跳过节流）与未定价补价刷新', () => {
       resetPricingRuntimeForTest();
     }
   });
+
+  it('内置表含 gemini-4-carbon 费率且 gemini-pro-orchestrator 统一映射至它（无重复内置行）', () => {
+    const carbon = findPricing('gemini-4-carbon', BUILTIN_TABLE_FOR_TEST);
+    const orch = findPricing('gemini-pro-orchestrator', BUILTIN_TABLE_FOR_TEST);
+    expect(carbon).toBeDefined();
+    expect([carbon!.input, carbon!.output, carbon!.cacheRead]).toEqual([2, 10, 0.1]);
+    expect(orch).toBe(carbon);
+    expect(BUILTIN_TABLE_FOR_TEST.filter((e) => e.model === 'gemini-pro-orchestrator')).toHaveLength(0);
+    expect(
+      findPricingWithGatewayFallback('antigravity/gemini-pro-orchestrator', BUILTIN_TABLE_FOR_TEST)?.model,
+    ).toBe('gemini-4-carbon');
+
+    setUserPricing([{ model: 'gemini-4-carbon', input: 5, output: 20, cacheRead: 0.5 }]);
+    try {
+      const overridden = findPricingWithGatewayFallback('antigravity/gemini-pro-orchestrator', pricingTable());
+      expect(overridden?.input).toBe(5);
+      expect(overridden?.output).toBe(20);
+    } finally {
+      setUserPricing([]);
+    }
+  });
 });

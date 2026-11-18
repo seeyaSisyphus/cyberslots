@@ -274,7 +274,16 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     useChatStore.setState((state) => ({
       ui: {
         ...state.ui,
-        'sess-builder': { ...state.ui['sess-builder']!, bgPending: undefined },
+        'sess-builder': {
+          ...state.ui['sess-builder']!,
+          bgPending: undefined,
+          turnStartedAt: undefined,
+          messages: [
+            { kind: 'user', id: 'u1', turnId: 1, text: '反驳对手方案', createdAt: Date.now() - 42_000 },
+            { kind: 'text', id: 'a1', turnId: 1, text: '反驳正文', createdAt: Date.now() - 10_000, streaming: false },
+            { kind: 'turn_end', id: 'te1', turnId: 1, stopReason: 'end_turn', createdAt: Date.now() - 5_000 },
+          ],
+        },
       },
     }));
     useRaceStore.setState({
@@ -284,6 +293,7 @@ describe('RaceLane · 泳道内容区底部留白', () => {
           stage: 'building',
           sessions: { builder: 'sess-builder' },
           bgDrainSessions: ['sess-builder'],
+          roleAt: { builder: Date.now() - 95_000 },
         } as never,
       },
     });
@@ -302,6 +312,8 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     });
     expect(container.textContent).toContain('进行中');
     expect(container.textContent).not.toContain('已停止');
+    // 前台子回合已落 turn_end 且 turnStartedAt 已清空时，仍按 roleAt 显示本阶段角色用时（1m 35s），不断表
+    expect(container.textContent).toMatch(/1m 3[45]s/);
 
     useRaceStore.setState({ races: {} });
   });

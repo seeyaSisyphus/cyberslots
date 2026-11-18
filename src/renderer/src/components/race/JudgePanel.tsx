@@ -97,7 +97,7 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
   const preJudgeTurnStart = useChatStore((s) =>
     preJudgeSessionId ? s.ui[preJudgeSessionId]?.turnStartedAt : undefined,
   );
-  const preJudgeSince = !race.interrupted ? (preJudgeTurnStart ?? race.stageAt) : undefined;
+  const preJudgeSince = !race.interrupted ? (race.roleAt?.preJudge ?? preJudgeTurnStart ?? race.stageAt) : undefined;
   const preJudgeMeta = useChatStore((s) => s.sessions.find((m) => m.id === preJudgeSessionId));
   const preJudgeMessages = useChatStore((s) =>
     preJudgeSessionId ? s.ui[preJudgeSessionId]?.messages : undefined,

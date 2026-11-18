@@ -13,6 +13,7 @@
  */
 
 import { engineManifest } from './engines';
+import { fmtCost } from './format';
 import type { EngineId, PermissionMode } from './types';
 import { engineSupportsAgentPreset } from './engineCapabilities';
 import type { RaceContextRecipe } from './raceContext';
@@ -619,6 +620,8 @@ export interface RaceStageStats {
   /** 估算费用（USD，官方名义价折算；未匹配费率的回合不计入，
    *  缺省 = 该阶段尚无费用数据）。 */
   costUsd?: number;
+  /** 本阶段既有已计价回合、又含未匹配费率的非零 token 回合（费用仅代表下限）。 */
+  costPartial?: boolean;
   /** 本阶段内各角色已落账的累计 AI 运行时长（ms）。 */
   roleDurations?: Partial<Record<RaceRole, number>>;
 }
@@ -639,6 +642,24 @@ export interface ResolvedRaceStats {
   rows: ResolvedRaceStatsRow[];
   total: RaceStageStats;
   liveStage: RaceWorkStage | null;
+  /** 存在至少一个正费用阶段，同时另有已落账非零 token 阶段缺费用（总计仅代表下限）。 */
+  costPartial?: boolean;
+}
+
+/**
+ * 赛马统计卡费用格式化（双端共用单一真源）：
+ * - 费用未知或 0（未匹配费率 / 首回合未落账 / 历史 0 值残余）一律返回 `'—'`，绝不展示 `¥0` / `$0.00`；
+ * - 部分阶段/回合未计价（`partial=true`）且未退化为极小额 `<...` 时，前缀 `'≥'` 标明仅报下限。
+ */
+export function formatRaceStatsCost(
+  costUsd: number | undefined,
+  partial: boolean | undefined,
+  currency: 'usd' | 'cny',
+  cnyRate: number,
+): string {
+  if (costUsd === undefined || !(costUsd > 0)) return '—';
+  const text = fmtCost(costUsd, currency, cnyRate);
+  return partial ? `≥${text}` : text;
 }
 
 /**
@@ -675,18 +696,44 @@ export function resolveRaceStats(
 
   if (rows.length === 0) return null;
 
-  const total = rows.reduce<RaceStageStats>(
-    (acc, row) => ({
-      durationMs: acc.durationMs + row.durationMs,
-      inputTokens: acc.inputTokens + row.stats.inputTokens,
-      outputTokens: acc.outputTokens + row.stats.outputTokens,
-      cachedTokens: (acc.cachedTokens ?? 0) + (row.stats.cachedTokens ?? 0),
-      costUsd: (acc.costUsd ?? 0) + (row.stats.costUsd ?? 0),
-    }),
-    { durationMs: 0, inputTokens: 0, outputTokens: 0 },
-  );
+  let durationMs = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cachedTokens = 0;
+  let totalCostUsd = 0;
+  let hasAnyPositiveCost = false;
+  let anyRowPartial = false;
+  let hasUnpricedTokens = false;
 
-  return { rows, total, liveStage };
+  for (const row of rows) {
+    durationMs += row.durationMs;
+    inputTokens += row.stats.inputTokens;
+    outputTokens += row.stats.outputTokens;
+    cachedTokens += row.stats.cachedTokens ?? 0;
+    const rowCost = row.stats.costUsd;
+    const rowPositive = rowCost !== undefined && rowCost > 0;
+    if (rowPositive) {
+      totalCostUsd += rowCost;
+      hasAnyPositiveCost = true;
+    }
+    if (row.settled) {
+      if (row.stats.costPartial) anyRowPartial = true;
+      if (row.stats.inputTokens + row.stats.outputTokens > 0 && !rowPositive) {
+        hasUnpricedTokens = true;
+      }
+    }
+  }
+
+  const total: RaceStageStats = {
+    durationMs,
+    inputTokens,
+    outputTokens,
+    cachedTokens,
+    ...(hasAnyPositiveCost ? { costUsd: totalCostUsd } : {}),
+  };
+  const costPartial = hasAnyPositiveCost && (anyRowPartial || hasUnpricedTokens);
+
+  return { rows, total, liveStage, ...(costPartial ? { costPartial: true } : {}) };
 }
 
 /**
@@ -804,6 +851,10 @@ export interface RaceGroup {
   designateComment?: string;
   /** 运行时（不落盘）：主进程 `RaceManager.awaitingBgDrain` 正在等后台任务 drain 收尾的角色会话 id。 */
   bgDrainSessions?: string[];
+  /** 运行时（不落盘）：当前阶段在飞角色回合的起点时间戳（ms epoch），由 `RaceStatsTracker` 唯一维护，
+   *  覆盖整轮 `runTurn`（含引擎启动、`turn.ended(backgroundPending=true)` 后台挂起等 drain、
+   *  接续子回合与防抖收口窗），关窗落账 `roleDurations` 时原子清除。 */
+  roleAt?: Partial<Record<RaceRole, number>>;
   createdAt: number;
   updatedAt: number;
 }
@@ -884,8 +935,10 @@ export type RaceEvent =
   /** 修复回环台账更新（整表替换 —— 每轮修复起止/表态/重审都会改表，
    *  逐字段增量事件会让渲染层重复实现一遍合并规则，得不偿失）。 */
   | { type: 'race.repair'; repairHistory: RaceRepairRound[] }
-  /** 阶段用时/token 统计更新（阶段收尾或角色回合记账时推送）。 */
-  | { type: 'race.stats'; stats: RaceStats }
+  /** 阶段用时/token 统计更新（阶段收尾或角色回合记账时推送；伴随 `roleAt` 原子同步角色在飞表针）。 */
+  | { type: 'race.stats'; stats: RaceStats; roleAt?: Partial<Record<RaceRole, number>> }
+  /** 角色级计时窗起停（单角色开始/结束本阶段运行窗，不含阶段飘字副作用）。 */
+  | { type: 'race.roleTimer'; roleAt?: Partial<Record<RaceRole, number>> }
   /** 角色回合后台挂起等待 drain 状态变化（awaiting=true 时客户端应维持「运行中」）。 */
   | { type: 'race.bgDrain'; sessionId: string; awaiting: boolean }
   /** Recoverable orchestration error (a role failed, etc.). */

@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { extractOmpErrorLine, resolveOmpCli } from './resolveOmp';
+import { extractOmpErrorLine, isBlockedOmpProvider, resolveOmpCli } from './resolveOmp';
 
 describe('resolveOmpCli — 安装形态（升级定位用）', () => {
   const original = {
@@ -96,5 +96,15 @@ describe('extractOmpErrorLine — Bun 源码噪声中提取根因', () => {
     expect(extractOmpErrorLine('a\n    at foo (file:///x)\nWarning: models.yml validation failed')).toBe(
       'Warning: models.yml validation failed',
     );
+  });
+});
+
+describe('isBlockedOmpProvider — 切断 google-antigravity 旁路', () => {
+  it('拦截 google-antigravity provider 与 slug 前缀，放行常规供应商', () => {
+    expect(isBlockedOmpProvider('google-antigravity')).toBe(true);
+    expect(isBlockedOmpProvider('GOOGLE-ANTIGRAVITY')).toBe(true);
+    expect(isBlockedOmpProvider(undefined, 'google-antigravity/gemini-4-argon')).toBe(true);
+    expect(isBlockedOmpProvider('openrouter', 'openrouter/anthropic/claude-sonnet-4')).toBe(false);
+    expect(isBlockedOmpProvider('wb', 'wb/kimi-k3.1-pro')).toBe(false);
   });
 });

@@ -296,44 +296,127 @@ async function resolveUidElementClip(
     const res = (await cdp.send("Runtime.callFunctionOn", {
       objectId,
       functionDeclaration: `function () {
-        if (!this || !this.isConnected) return { ok: false, reason: "element detached" };
-        var st = typeof getComputedStyle === "function" ? getComputedStyle(this) : null;
-        if (st && (st.display === "none" || st.visibility === "hidden")) {
-          return { ok: false, reason: "element hidden" };
-        }
         try {
-          this.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
-        } catch (e) {
-          if (typeof this.scrollIntoView === "function") this.scrollIntoView();
-        }
-        var r = this.getBoundingClientRect();
-        if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
-          return { ok: false, reason: "zero-size element" };
-        }
-        var vw = window.innerWidth || 0;
-        var vh = window.innerHeight || 0;
-        var inViewport = r.left >= 0 && r.top >= 0 && r.right <= vw && r.bottom <= vh;
-        if (inViewport) {
+          var node = this;
+          if (!node || node.isConnected === false) return { ok: false, reason: "元素已脱离文档（element detached）" };
+          var isText = node.nodeType === 3;
+          var el = isText ? node.parentElement : (node.nodeType === 1 ? node : null);
+          if (!el) return { ok: false, reason: "节点不是可测量 DOM 元素（nodeType=" + String(node.nodeType) + "）" };
+          var doc = el.ownerDocument || document;
+          var win = doc.defaultView || window;
+          var vw = win.innerWidth || 0;
+          var vh = win.innerHeight || 0;
+          if (vw <= 0 || vh <= 0) {
+            return { ok: false, reason: "当前页面视口为 0（innerWidth=" + vw + ", innerHeight=" + vh + "），请先调用 set_viewport 或 show_page" };
+          }
+          var st = typeof win.getComputedStyle === "function" ? win.getComputedStyle(el) : null;
+          if (st && (st.display === "none" || st.visibility === "hidden")) {
+            return { ok: false, reason: "元素不可见（" + (st.display === "none" ? "display:none" : "visibility:hidden") + "）" };
+          }
+          var ox = 0, oy = 0;
+          try {
+            var ancestors = [];
+            var curWin = win;
+            while (curWin && curWin !== curWin.parent) {
+              var fe = curWin.frameElement;
+              if (!fe) break;
+              ancestors.push({ fe: fe, pwin: curWin.parent });
+              curWin = curWin.parent;
+            }
+            for (var ai = ancestors.length - 1; ai >= 0; ai--) {
+              try { ancestors[ai].fe.scrollIntoView({ behavior: "instant", block: "center", inline: "center" }); } catch (e0) {}
+            }
+            try { el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" }); } catch (e1) {
+              if (typeof el.scrollIntoView === "function") el.scrollIntoView();
+            }
+            for (var bi = 0; bi < ancestors.length; bi++) {
+              var fr = ancestors[bi].fe.getBoundingClientRect();
+              var fs = ancestors[bi].pwin.getComputedStyle ? ancestors[bi].pwin.getComputedStyle(ancestors[bi].fe) : null;
+              ox += fr.left + (fs ? (parseFloat(fs.borderLeftWidth) || 0) + (parseFloat(fs.paddingLeft) || 0) : 0);
+              oy += fr.top + (fs ? (parseFloat(fs.borderTopWidth) || 0) + (parseFloat(fs.paddingTop) || 0) : 0);
+            }
+          } catch (e2) {}
+          var r = null;
+          if (isText && typeof doc.createRange === "function") {
+            var range = doc.createRange();
+            range.selectNodeContents(node);
+            r = range.getBoundingClientRect();
+          } else if (typeof el.getBoundingClientRect === "function") {
+            r = el.getBoundingClientRect();
+          }
+          if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
+            // display:contents 或 micro-app/WebComponent 宿主自身矩形为 0 时，合并子元素与 shadowRoot 可见矩形。
+            var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+            var stack = [];
+            if (el.shadowRoot && el.shadowRoot.children) {
+              for (var si = 0; si < el.shadowRoot.children.length; si++) stack.push(el.shadowRoot.children[si]);
+            }
+            if (el.children) {
+              for (var ci = 0; ci < el.children.length; ci++) stack.push(el.children[ci]);
+            }
+            var visited = 0;
+            while (stack.length > 0 && visited < 120) {
+              var child = stack.shift();
+              visited++;
+              if (!child || typeof child.getBoundingClientRect !== "function") continue;
+              var cr = child.getBoundingClientRect();
+              if (cr && cr.width > 0 && cr.height > 0) {
+                if (cr.left < minX) minX = cr.left;
+                if (cr.top < minY) minY = cr.top;
+                if (cr.right > maxX) maxX = cr.right;
+                if (cr.bottom > maxY) maxY = cr.bottom;
+              } else {
+                if (child.shadowRoot && child.shadowRoot.children) {
+                  for (var s2 = 0; s2 < child.shadowRoot.children.length; s2++) stack.push(child.shadowRoot.children[s2]);
+                }
+                if (child.children) {
+                  for (var c2 = 0; c2 < child.children.length; c2++) stack.push(child.children[c2]);
+                }
+              }
+            }
+            if (minX < maxX && minY < maxY) {
+              r = { left: minX, top: minY, right: maxX, bottom: maxY, width: maxX - minX, height: maxY - minY };
+            }
+          }
+          if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
+            var tag = el.tagName ? el.tagName.toLowerCase() : "node";
+            var disp = st ? st.display : "unknown";
+            return { ok: false, reason: "元素几何尺寸为 0×0（<" + tag + "> display=" + disp + "，视口 " + vw + "×" + vh + "）" };
+          }
+          var topWin = window;
+          var topVw = topWin.innerWidth || vw;
+          var topVh = topWin.innerHeight || vh;
+          var left = r.left + ox;
+          var top = r.top + oy;
+          var right = left + r.width;
+          var bottom = top + r.height;
+          var inViewport = left >= 0 && top >= 0 && right <= topVw && bottom <= topVh;
+          if (inViewport) {
+            return {
+              ok: true,
+              beyondViewport: false,
+              clip: { x: Math.floor(left), y: Math.floor(top), width: Math.ceil(r.width), height: Math.ceil(r.height) },
+            };
+          }
           return {
             ok: true,
-            beyondViewport: false,
-            clip: { x: Math.floor(r.left), y: Math.floor(r.top), width: Math.ceil(r.width), height: Math.ceil(r.height) },
+            beyondViewport: true,
+            clip: {
+              x: Math.max(0, Math.floor(left + (topWin.scrollX || 0))),
+              y: Math.max(0, Math.floor(top + (topWin.scrollY || 0))),
+              width: Math.ceil(r.width),
+              height: Math.ceil(r.height),
+            },
           };
+        } catch (err) {
+          return { ok: false, reason: "测量异常：" + String(err && err.message ? err.message : err) };
         }
-        return {
-          ok: true,
-          beyondViewport: true,
-          clip: {
-            x: Math.max(0, Math.floor(r.left + (window.scrollX || 0))),
-            y: Math.max(0, Math.floor(r.top + (window.scrollY || 0))),
-            width: Math.ceil(r.width),
-            height: Math.ceil(r.height),
-          },
-        };
       }`,
       returnByValue: true,
-    })) as { result?: { value?: ElementClipProbe } };
-    return res.result?.value ?? { ok: false, reason: "无法读取元素矩形" };
+    })) as { result?: { value?: ElementClipProbe }; exceptionDetails?: { text?: string } };
+    if (res.result?.value) return res.result.value;
+    const exc = res.exceptionDetails?.text ? `（${res.exceptionDetails.text}）` : "";
+    return { ok: false, reason: `无法读取元素矩形${exc}` };
   } finally {
     await cdp.send("Runtime.releaseObject", { objectId }).catch(() => undefined);
   }
@@ -443,7 +526,12 @@ export async function runTakeScreenshotTool(
   const surface = captured.surface ?? ref.lastScreenshotSurface ?? "unknown";
   const env = await probePageEnvironment(page);
   const capturedUrl = captured.pageUrl ?? (typeof page.url === "function" ? page.url() : "");
-  const evidence = `surface=${surface} url=${redactUrlForTool(capturedUrl)} capturedAt=${captured.capturedAt ?? Date.now()} envProbeTiming=after${env ? ` ${pageEnvironmentNote(env)}` : ""}`;
+  const builtinTargetId = ref.builtinPageMeta?.get(page)?.targetId;
+  const evidence = `surface=${surface}${builtinTargetId ? ` targetId=${builtinTargetId}` : ""} url=${redactUrlForTool(capturedUrl)} capturedAt=${captured.capturedAt ?? Date.now()} envProbeTiming=after${env ? ` ${pageEnvironmentNote(env)}` : ""}`;
+
+  const clipCoordHint = ref.shotClipMap
+    ? `click_at/hover 默认按本裁剪图坐标自动换算回页面视口坐标；若使用页面 CSS 坐标请传 space:"css"`
+    : `已清除默认截图点击坐标系，点击请用 uid、click_at({ selector, offsetX, offsetY }) 或 space:"css"`;
 
   if (approvedSavePath) {
     writeAtomicBinary(approvedSavePath, captured.buffer);
@@ -461,7 +549,7 @@ export async function runTakeScreenshotTool(
     const sc = ref.shotScale;
     const note =
       typeof args.uid === "number" || fullPage || clip || captureBeyondViewport
-        ? `[screenshot] 已保存${typeof args.uid === "number" ? `元素 uid=${args.uid}` : fullPage ? "整页" : "区域"}截图 [${captured.format}, ${captured.buffer.byteLength} bytes] 至 ${approvedSavePath}（已清除默认截图点击坐标系，点击请用 uid、click_at({ selector, offsetX, offsetY }) 或 space:"css"）。`
+        ? `[screenshot] 已保存${typeof args.uid === "number" ? `元素 uid=${args.uid}` : fullPage ? "整页" : "区域"}截图 [${captured.format}, ${captured.buffer.byteLength} bytes] 至 ${approvedSavePath}（${clipCoordHint}）。`
         : sc
           ? `[screenshot] 已保存截图 [${captured.format}, ${captured.buffer.byteLength} bytes] 至 ${approvedSavePath}（像素 ${sc.shotW}x${sc.shotH}，CSS 视口 ${sc.cssW}x${sc.cssH}）。`
           : `[screenshot] 已保存截图 [${captured.format}, ${captured.buffer.byteLength} bytes] 至 ${approvedSavePath}`;
@@ -494,7 +582,7 @@ export async function runTakeScreenshotTool(
   const sc = ref.shotScale;
   const note =
     typeof args.uid === "number" || fullPage || clip || captureBeyondViewport
-      ? `[screenshot] 已捕获${typeof args.uid === "number" ? `元素 uid=${args.uid}` : fullPage ? "整页" : clip ? `裁剪区域 (${clip.x},${clip.y} ${clip.width}x${clip.height})` : "超视口页面"}（${captured.format}；已清除默认截图点击坐标系，点击请用 uid、click_at({ selector, offsetX, offsetY }) 或 space:"css"）。`
+      ? `[screenshot] 已捕获${typeof args.uid === "number" ? `元素 uid=${args.uid}` : fullPage ? "整页" : clip ? `裁剪区域 (${clip.x},${clip.y} ${clip.width}x${clip.height})` : "超视口页面"}（${captured.format}；${clipCoordHint}）。`
       : sc
         ? `[screenshot] 截图像素 ${sc.shotW}x${sc.shotH}，页面 CSS 视口 ${sc.cssW}x${sc.cssH}（${captured.format}）。click_at/hover 的 x/y 默认按本图坐标（自动换算为 CSS 坐标）；若使用 CSS 视口坐标请传 space:"css"。`
         : `[screenshot] 已捕获当前页面视口（${captured.format}）`;

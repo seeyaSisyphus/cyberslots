@@ -17,6 +17,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { CanonicalFrameSink } from '../ir';
 import type { OmpCompactCards } from './compactCard';
+import { isBlockedOmpProvider } from '../ompShared/resolveOmp';
 import { fetchOmpCatalogCached, ompAudit } from './identity';
 import { decodeOmpModelsFrame, decodeOmpNoticeFrame } from './ompWireDecoder';
 import { OMP_NO_TIMEOUT, type OmpFrame, type OmpTransport } from './rpcTransport';
@@ -523,8 +524,8 @@ export class OmpRuntimeSync {
         if (!isRecord(m)) continue;
         const provider = str(m.provider);
         const id = str(m.id);
-        if (provider && id) values.push(`${provider}/${id}`);
-        else if (id) values.push(id);
+        const slug = provider && id ? `${provider}/${id}` : id;
+        if (slug && !isBlockedOmpProvider(provider, slug)) values.push(slug);
       }
       if (values.length > 0) {
         this.modelValues = values;

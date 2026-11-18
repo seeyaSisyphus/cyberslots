@@ -39,6 +39,7 @@ import {
   classifyAntigravityAccountError,
   parseAntigravityUsage,
 } from './antigravityQuota';
+import { configureAntigravityCatalogCache } from '../../engine/antigravity/antigravityCatalog';
 import { antigravityDiagnostic as diagnostic, isRecord, num, str } from '../../engine/antigravity/antigravityProtocol';
 import { antigravityCliMissing, antigravityCliMissingMessage, invalidateAntigravityCliPresence } from '../../engine/antigravity/resolveAntigravity';
 import type {
@@ -97,9 +98,7 @@ function initialState(): PoolState {
  */
 const AUTO_REFRESH_FLOOR_MS = 60_000;
 
-/** `refreshAll` 最大并发 CLI `/usage` 探测数：兼顾大舰队刷新速度与系统负载。 */
-const MAX_CONCURRENT_USAGE_QUERIES = 4;
-/** `refreshAll` 每批并发槽位的截止预算，总截止至少 45s，防止多号舰队在 45s 硬截止处被截断。 */
+/** `refreshAll` 严格单路串行探测：每槽预算 25s、总截止至少 45s，避免同毫秒并发拉起多个 `agy -p /usage` 进程暴露批量舰队特征。 */
 const PER_BATCH_DEADLINE_MS = 25_000;
 const MIN_REFRESH_ALL_DEADLINE_MS = 45_000;
 /** 候选槽近期已取得可用状态且余量高于阈值时，直接命中内存视图实现 0ms 秒切。 */
@@ -182,6 +181,10 @@ function quotaIsCurrent(quota: AntigravityAccountQuotaView | undefined, now: num
   return age <= ANTIGRAVITY_QUOTA_CACHE_TTL_MS && age >= -QUOTA_CLOCK_SKEW_MS;
 }
 
+function currentQuota(quota: AntigravityAccountQuotaView | undefined, now: number): AntigravityAccountQuotaView | undefined {
+  return quota && quotaIsCurrent(quota, now) ? quota : undefined;
+}
+
 interface DisagreedCooldownPin {
   until: number;
   minFraction: number;
@@ -232,6 +235,7 @@ export class AntigravityAccountPool {
 
   constructor(options: AntigravityAccountPoolOptions) {
     this.options = options;
+    configureAntigravityCatalogCache(options.rootDir);
     this.load();
     this.loadQuotaCache();
     this.pruneUnconfiguredAccounts();
@@ -364,6 +368,7 @@ export class AntigravityAccountPool {
     this.state = initialState();
     this.managedSlots = [...ANTIGRAVITY_DEFAULT_SLOTS];
     this.disposed = false;
+    configureAntigravityCatalogCache(options.rootDir);
     this.load();
     this.loadQuotaCache();
     this.pruneUnconfiguredAccounts();
@@ -656,7 +661,7 @@ export class AntigravityAccountPool {
   }
 
   private shouldQuery(slot: AntigravityAccountSlotId): boolean {
-    if (this.loggedOut.has(slot)) return false;
+    if (this.loggedOut.has(slot) || this.restricted(slot)) return false;
     // CLI 不在（且没有显式配置）：不为它 spawn 无意义的 `/usage` 探测 ——
     // 每轮刷新只会换来一条 ENOENT/EINVAL，白白污染日志与账号错误视图。
     if (antigravityCliMissing(this.options.cliPath)) return false;
@@ -725,9 +730,14 @@ export class AntigravityAccountPool {
     }
   }
 
+  /**
+   * 账号是否命中 403 / ToS / suspended 受限熔断（永久粘性落盘，不按固定时长自动解封）。
+   *
+   * 自动解封会让后台探测与切号反复拿已受限账号撞击上游接口，把单号异常放大为关联风控；
+   * 仅在用户确认账号恢复并手动完成重新登录（或退出登录/移除槽位）时清除 `restrictedAt`。
+   */
   private restricted(slot: AntigravityAccountSlotId): boolean {
-    const at = this.state.accounts[slot]?.restrictedAt;
-    return at !== undefined && this.now() - at < 10 * 60_000;
+    return this.state.accounts[slot]?.restrictedAt !== undefined;
   }
 
   /**
@@ -860,7 +870,7 @@ export class AntigravityAccountPool {
     if (this.isModelKnownUnavailable(slot, modelId)) return true;
     if (!modelId) return false;
     const cached = this.views.get(slot)?.quota ?? this.quotaCache.get(slot);
-    return antigravityQuotaLacksModelAccess(cached && quotaIsCurrent(cached, this.now()) ? cached : undefined, modelId);
+    return antigravityQuotaLacksModelAccess(currentQuota(cached, this.now()), modelId);
   }
 
   slotEmail(slot: AntigravityAccountSlotId): string | undefined {
@@ -889,7 +899,7 @@ export class AntigravityAccountPool {
       knownQuota: (slot) => {
         const cached = this.views.get(slot)?.quota ?? this.quotaCache.get(slot);
         // 过期读数不参与选号/Pro 降级判定：降级为「未知」比拿旧额度当真更安全。
-        return cached && quotaIsCurrent(cached, this.now()) ? cached : undefined;
+        return currentQuota(cached, this.now());
       },
       candidateCacheFreshAvailable: (slot, channel) => this.candidateCacheFreshAvailable(slot, channel),
       channelWindowMetrics: (quota, channel) => this.channelWindowMetrics(quota, channel),
@@ -918,7 +928,6 @@ export class AntigravityAccountPool {
     if (this.loggedOut.has(slot)) return 'auth-required';
     if (this.restricted(slot)) return 'restricted';
     if (missingCliError) return 'error';
-    if (view?.status === 'restricted') return 'unknown';
     return view?.status ?? (configured ? 'unknown' : 'auth-required');
   }
 
@@ -937,8 +946,7 @@ export class AntigravityAccountPool {
         const view = this.views.get(slot);
         const email = configured ? this.accountEmail(slot) : undefined;
         // 只投影仍在新鲜度内的读数：过期额度降级为「未知」，绝不画成当前额度。
-        const storedQuota = view?.quota;
-        const quota = storedQuota && quotaIsCurrent(storedQuota, now) ? storedQuota : undefined;
+        const quota = currentQuota(view?.quota, now);
         // 有账号但没有可投影的读数、且 CLI 不在：给可读的「未找到 agy」，而不是永久 pending 卡
         // （`shouldQuery` 已不再为它发查询，靠 view.status 永远等不到 ready）。
         // 未配置的隔离槽不受影响（保持 `auth-required`，登录入口才不会被这条错误顶掉）。
@@ -1022,6 +1030,7 @@ export class AntigravityAccountPool {
   setActiveSlot(slot: AntigravityAccountSlotId): AntigravityAccountPoolSnapshot {
     if (!this.credentialIsolated(slot)) throw new Error('当前 agy 使用系统共享凭据，备用槽不是已验证的独立账号，已阻止选择');
     if (!this.hasStoredCredentials(slot)) throw new Error('该账号槽尚未登录，请先完成登录再选择');
+    if (this.restricted(slot)) throw new Error('该账号已受限（403 / ToS），请确认账号恢复并重新登录后再选择');
     this.ensureSlot(slot);
     this.state.activeSlot = slot;
     this.persist();
@@ -1044,6 +1053,16 @@ export class AntigravityAccountPool {
     }
     const cached = this.views.get(slot);
     if (this.logins.has(slot)) return cached ?? { slot, isolated: slot !== 1, status: 'unknown', login: { ...this.logins.get(slot)!.state } };
+    if (this.restricted(slot)) {
+      const blocked: AntigravityAccountView = {
+        slot,
+        isolated: slot !== 1,
+        status: 'restricted',
+        ...(cached?.error ? { error: cached.error } : {}),
+      };
+      this.views.set(slot, blocked);
+      return blocked;
+    }
     // 已知需要登录：后台探测不 spawn（agy 会拉浏览器弹 OAuth 并等 60s）。
     // force（用户点刷新/登录）可立即绕过，以便登录后立刻恢复额度。
     let fresh = force;
@@ -1072,17 +1091,11 @@ export class AntigravityAccountPool {
     }
     if (!fresh && cached?.quota && this.now() - cached.quota.queriedAt < 60_000) return cached;
     if (!fresh && cached && cached.status !== 'unknown' && this.now() - (this.lastAttemptAt.get(slot) ?? 0) < 30_000) return cached;
+    const shared = this.reusableInFlight(slot, fresh);
+    if (shared) return shared;
     const generation = this.generation;
     const credVersion = this.credVersions.get(slot) ?? 0;
     const pending = this.inFlight.get(slot);
-    if (
-      pending &&
-      pending.generation === generation &&
-      pending.credVersion === credVersion &&
-      (!fresh || pending.fresh)
-    ) {
-      return pending.promise;
-    }
     const version = (this.queryVersions.get(slot) ?? 0) + 1;
     this.queryVersions.set(slot, version);
     this.lastAttemptAt.set(slot, this.now());
@@ -1164,6 +1177,7 @@ export class AntigravityAccountPool {
       const kind = classifyAntigravityAccountError(diagnostic(error));
       if (kind === 'restricted') {
         this.state.accounts[slot] = { ...this.state.accounts[slot], restrictedAt: this.now() };
+        this.persist();
         log.warn('engine.antigravity', 'account restricted', { slot });
       }
       const unconfiguredIsolatedAuth = kind === 'auth-required' && slot > 1 && !this.hasStoredCredentials(slot);
@@ -1181,17 +1195,15 @@ export class AntigravityAccountPool {
       const previous = this.views.get(slot);
       // 刷新失败沿用旧额度只为「不闪空」：读数已过 TTL 就降级为「额度未知」，
       // 否则一次失败就等于把这份旧额度冻结成永久的「当前额度」。
-      const previousQuota = previous?.quota;
-      const retainedQuota = previousQuota && quotaIsCurrent(previousQuota, this.now()) ? previousQuota : undefined;
+      const retainedQuota = currentQuota(previous?.quota, this.now());
       const view: AntigravityAccountView = {
         slot,
         isolated: slot !== 1,
-        status: kind === 'restricted' ? 'restricted' : kind === 'auth-required' ? 'auth-required' : 'error',
+        status: kind === 'restricted' || kind === 'auth-required' ? kind : 'error',
         ...(!unconfiguredIsolatedAuth ? { error: diagnostic(error) } : {}),
         ...(retainedQuota ? { quota: retainedQuota } : {}),
       };
       this.views.set(slot, view);
-      if (kind === 'restricted') this.persist();
       return view;
     }
   }
@@ -1265,23 +1277,28 @@ export class AntigravityAccountPool {
     });
   }
 
+  private reusableInFlight(slot: AntigravityAccountSlotId, fresh: boolean): Promise<AntigravityAccountView> | undefined {
+    const pending = this.inFlight.get(slot);
+    if (!pending) return undefined;
+    const sameContext = pending.generation === this.generation && pending.credVersion === (this.credVersions.get(slot) ?? 0);
+    return sameContext && (!fresh || pending.fresh) ? pending.promise : undefined;
+  }
+
   private async refreshAll(force: boolean): Promise<void> {
     // 无凭据且从未初始化的槽直接跳过：force 也不为它 mkdir / spawn CLI，
     // 否则显式刷新会被空槽拖到截止。
     const slots = this.managedSlots.filter((slot) => this.shouldQuery(slot));
     if (slots.length === 0) return;
+    // 先锁定启动瞬间已在途的兼容查询（如 findFailover 正在跑的 fresh 探测），避免串行排在后面的槽位在对方刚收尾后重复拉起第二次 `/usage`。
+    const reused = new Map(slots.map((slot) => [slot, this.reusableInFlight(slot, force)] as const));
     let timedOut = false;
-    let cursor = 0;
-    const workerCount = Math.min(MAX_CONCURRENT_USAGE_QUERIES, slots.length);
-    const worker = async (): Promise<void> => {
-      while (!this.disposed && !timedOut) {
-        const slot = slots[cursor++];
-        if (slot === undefined) return;
-        await this.queryAccount(slot, force);
+    const task = (async (): Promise<void> => {
+      for (const slot of slots) {
+        if (this.disposed || timedOut) return;
+        await (reused.get(slot) ?? this.queryAccount(slot, force));
       }
-    };
-    const task = Promise.all(Array.from({ length: workerCount }, () => worker()));
-    const deadlineMs = Math.max(MIN_REFRESH_ALL_DEADLINE_MS, Math.ceil(slots.length / workerCount) * PER_BATCH_DEADLINE_MS);
+    })();
+    const deadlineMs = Math.max(MIN_REFRESH_ALL_DEADLINE_MS, slots.length * PER_BATCH_DEADLINE_MS);
     try {
       await withDeadline(task, deadlineMs, () => {
         timedOut = true;

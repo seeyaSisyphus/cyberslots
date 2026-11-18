@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import type {
   AppSettings,
   ChatSelection,
@@ -230,6 +231,10 @@ export class SessionLifecycleOpsCoordinator {
         )
       : undefined;
     const initialContextSeed = buildInitialContextSeed(settings.engineDefaults, req.engine);
+    const inheritedAgySlot =
+      req.derivedKind === 'xagent' && req.parentSessionId && antigravityAccountPoolSupported(req.engine)
+        ? this.host.sessions.get(req.parentSessionId)?.meta.antigravityAccountSlot
+        : undefined;
     const meta: SessionMeta = {
       id,
       engine: req.engine,
@@ -242,6 +247,7 @@ export class SessionLifecycleOpsCoordinator {
       derivedKind: req.raceId ? 'raceRole' : req.derivedKind,
       raceId: req.raceId,
       parentId: req.raceId || req.derivedKind === 'xagent' ? req.parentSessionId : undefined,
+      ...(inheritedAgySlot !== undefined ? { antigravityAccountSlot: inheritedAgySlot } : {}),
       ...raceHandoverMetaFields(handover, initialContextSeed, req.engine),
       modelId,
       effort: req.effort || settings.engineDefaults?.[req.engine]?.effort || undefined,

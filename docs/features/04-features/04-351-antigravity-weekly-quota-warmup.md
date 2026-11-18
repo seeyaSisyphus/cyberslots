@@ -48,6 +48,11 @@
 - **测试**：`src/main/engine/antigravity/antigravityWarmup.test.ts` 新增 3 例（移除 / 退出登录清台账且 `runNow` 不复活；`status` 不报孤儿槽位 + `start()` 剪旧台账；执行中被移除即 `abort` 且台账不写回）。定向 4 文件 / 91 例全绿；真实数据**副本**回归（台账 `1..7` + 管理槽 `1,3,4,6` → 状态与台账均收敛为 `1,3,4,6`）。
 - **行为口诀**：**「台账只认池内的槽：槽没了台账就没，池外的槽一个都不报」**。
 
+### 2.6 合规降噪收口（2026-11-18，详见 4.342 §18）
+
+- **轮询降频与滚动期休眠**：`ANTIGRAVITY_WARMUP_INTERVAL_MS` 与 `STALE_QUOTA_MS` 从 `5m / 4m` 收敛至 **6 小时**；新增 `allEnabledChannelsRollingUntilFutureReset`（支持快照过 10 分钟 TTL 后的持久化台账回退），只要全部启用通道均已知未来 `weekly.resetsAt > now`，后台到点前 **0 次**拉起 `/usage`。
+- **执行器与目录零切模**：`antigravityWarmupExecutor.ts` 在 `session.models.availableModels` 已带 variant 矩阵时跳过冗余 `loadSession` RPC，并与 `antigravityCatalogProbe.ts` 统一上报 `clientInfo: { name: 'CyberSlots', version: '0.1.0' }`；桌面 `AntigravityWarmupSection.tsx` 与远程 `antigravityAccounts.ts` 移除后台自动唤醒备用就绪槽探测目录。
+
 ## 3. 涉及文件
 
 - **共享层**：`src/shared/antigravityWarmup.ts`（新建）、`src/shared/antigravityWarmup.test.ts`（新建）、`src/shared/antigravity.ts`（跨桶真源上提 + 账号实有桶判定 + 目录合并）、`src/shared/types.ts`（`AppSettings.antigravityWarmup`）、`src/shared/remote.ts`（公开投影类型）、`src/shared/ipc.ts`（IPC 通道与 API 面）。

@@ -140,11 +140,15 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
         if (g.stage !== event.stage) entered = event.stage;
         next.stage = event.stage;
         next.stageAt = event.stageAt;
+        next.roleAt = undefined;
         return { races: { ...s.races, [raceId]: next }, errors: { ...s.errors, [raceId]: undefined } };
       case 'race.timer':
         // 计时窗起停（AI 开始/结束跑）：只动 stageAt，不带阶段飘字与错误横幅
         // 副作用 —— 等人工期间 stageAt 为空即停表。
         next.stageAt = event.stageAt;
+        break;
+      case 'race.roleTimer':
+        next.roleAt = event.roleAt;
         break;
       case 'race.role': {
         next.sessions = { ...next.sessions, [event.role]: event.sessionId };
@@ -180,6 +184,7 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
         break;
       case 'race.stats':
         next.stats = event.stats;
+        if ('roleAt' in event) next.roleAt = event.roleAt;
         break;
       case 'race.bgDrain': {
         const cur = g.bgDrainSessions ?? [];
@@ -194,6 +199,7 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
         if (g.stage !== 'done') entered = 'done';
         next.stage = 'done';
         next.bgDrainSessions = undefined;
+        next.roleAt = undefined;
         next.delivered = event.delivered;
         next.auditOverridden = event.overridden;
         // 产出回流宿主对话：把最终方案 + 执行结果发给宿主对话的引擎，

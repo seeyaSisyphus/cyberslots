@@ -371,4 +371,62 @@ describe("runNetworkErrorsTool 四态出口", () => {
     expect(out.crossOriginFilteredCount).toBe(1);
     expect(out.crossOriginFilteredHosts).toEqual(["thirdparty.evil"]);
   });
+
+  it("BVT #4/#13：get_network 默认仅返回当前主帧文档请求（防跨导航伪重复），且当其他页存在失效 scope='page' Mock 时在 evidenceWarnings 告警", async () => {
+    const { page, ref } = pageAndRef();
+    const otherPage = { isClosed: () => false, url: () => "https://a.example/old-tab" } as unknown as Page;
+    ref.mockRoutes = [
+      {
+        id: "old-tab-mock",
+        page: otherPage,
+        active: true,
+        scope: "page",
+        enabled: true,
+        urlPattern: "/api/stats",
+        matcher: () => true,
+        config: { match: { headers: {} }, steps: [{ body: "{}", headers: {}, delayMs: 0 }], fetchReal: false },
+        sequenceIndex: 0,
+        hitCount: 1,
+      },
+    ];
+    const wb = {
+      agentDebugSnapshot: vi.fn(async () => ({
+        url: "https://a.example/current",
+        title: "cur",
+        navigationId: 2,
+        network: [
+          { id: "prev-doc", method: "GET", url: "https://a.example/api/stats", type: "Fetch", status: 200, reqHeaders: {}, resHeaders: {}, ts: 10, navigationId: 1 },
+          { id: "curr-doc", method: "GET", url: "https://a.example/api/stats", type: "Fetch", status: 200, reqHeaders: {}, resHeaders: {}, ts: 20, navigationId: 2 },
+        ],
+        netErrors: [],
+      })),
+    } as unknown as WebBrowserService;
+    const host: NetworkToolHost = {
+      payloadSpill: { spillPayloadResult: () => undefined } as unknown as NetworkToolHost["payloadSpill"],
+      builtinWebBrowser: () => wb,
+      builtinTabIdForPage: async () => "tab-1",
+    };
+
+    // 默认不传 includePreviousDocument → 只返回 navigationId=2 的当前文档请求
+    const defaultRes = await runNetworkTool(host, "s1", ref, page, {});
+    const defaultJson = JSON.parse((defaultRes.content[0] as { text: string }).text) as {
+      count: number;
+      previousDocumentOmittedCount?: number;
+      evidenceWarnings?: string[];
+      entries: Array<{ id: string }>;
+    };
+    expect(defaultJson.count).toBe(1);
+    expect(defaultJson.entries.map((e) => e.id)).toEqual(["curr-doc"]);
+    expect(defaultJson.previousDocumentOmittedCount).toBe(1);
+    expect(defaultJson.evidenceWarnings?.some((w) => w.includes('scope:"session"'))).toBe(true);
+
+    // 显式 includePreviousDocument: true → 返回跨导航全部 2 条并标注 fromPreviousDocument
+    const allRes = await runNetworkTool(host, "s1", ref, page, { includePreviousDocument: true });
+    const allJson = JSON.parse((allRes.content[0] as { text: string }).text) as {
+      count: number;
+      entries: Array<{ id: string; fromPreviousDocument?: boolean }>;
+    };
+    expect(allJson.count).toBe(2);
+    expect(allJson.entries[0]).toMatchObject({ id: "prev-doc", fromPreviousDocument: true });
+  });
 });

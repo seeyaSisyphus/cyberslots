@@ -1045,4 +1045,56 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
     });
     expect(JSON.parse(textOf(secondFailure))).toMatchObject({ completed: 1, failed: 1, failedIndex: 1, unattempted: 0, partialFailure: true, registeredRuleIds: ["accepted"] });
   });
+
+  it("BVT #9/#12：支持 delayMs>5000（最高 30000ms）、bodyPath 本地大文件加载与越界拦截，且未传 waitForHit 时不返回歧义 matched:false", async () => {
+    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { admitSavePath } = await import("./screenshotTool");
+    const { createMockBodyPathReader } = await import("./mockTools");
+
+    expect(validateMockRouteArgs({ urlPattern: "/slow", delayMs: 10_000, body: "ok" })).toBeUndefined();
+    expect(validateMockRouteArgs({ urlPattern: "/too-slow", delayMs: 30_001, body: "ok" })).toContain("delayMs");
+    expect(validateMockRouteArgs({ urlPattern: "/conflict", body: "a", bodyPath: "fixture.json" })).toContain("互斥");
+
+    const ws = mkdtempSync(join(tmpdir(), "cs-mock-bvt-"));
+    const outside = mkdtempSync(join(tmpdir(), "cs-mock-outside-"));
+    try {
+      const bigPayload = JSON.stringify({ rows: Array.from({ length: 1600 }, (_, i) => ({ id: i, label: `item-${i}-padding-text` })) });
+      expect(bigPayload.length).toBeGreaterThan(64 * 1024);
+      const fixturePath = join(ws, "big-list.json");
+      writeFileSync(fixturePath, bigPayload, "utf8");
+      const outsidePath = join(outside, "secret.json");
+      writeFileSync(outsidePath, "{}", "utf8");
+
+      const reader = createMockBodyPathReader((raw) => admitSavePath(raw, { roots: [ws] }));
+      const { fake, page, ref } = harness("bvt-body-path");
+      const denied = await runMockTool("s1", ref, page, "mock_route", { urlPattern: "/api/rows", bodyPath: outsidePath }, () => true, reader);
+      expect(denied.isError).toBe(true);
+      expect(textOf(denied)).toContain("outside-roots");
+
+      const registered = await runMockTool(
+        "s1",
+        ref,
+        page,
+        "mock_route",
+        { ruleId: "rows-1600", urlPattern: "/api/rows", bodyPath: "big-list.json", headers: { "content-type": "application/json" } },
+        () => true,
+        reader,
+      );
+      expect(registered.isError).toBeUndefined();
+      const regJson = JSON.parse(textOf(registered)) as Record<string, unknown>;
+      // #12: 未传 waitForHit 时绝不返回误导性的 matched:false / timedOut:true
+      expect("matched" in regJson).toBe(false);
+      expect("timedOut" in regJson).toBe(false);
+      expect(String(regJson.scopeNote ?? "")).toContain("scope:'session'");
+
+      const hit = await dispatch(fake, { url: "https://example.com/api/rows" });
+      expect(Buffer.isBuffer(hit.calls.fulfill[0]?.body)).toBe(true);
+      expect((hit.calls.fulfill[0]?.body as Buffer).toString("utf8")).toBe(bigPayload);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
 });

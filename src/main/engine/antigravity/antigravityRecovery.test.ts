@@ -462,4 +462,34 @@ describe('AntigravityRecovery · pendingOutcome / isHandovering / activateSlot',
     expect(modelCase.host.handover).not.toHaveBeenCalled();
     expect(String(vi.mocked(modelCase.host.announce).mock.calls[0]?.[1] ?? '')).toContain('部分备用账号探测失败');
   });
+
+  it('无人值守自动任务（unattendedAuto=true）禁止自动跨账号轮换续跑，但遇到 403 / ToS 仍执行粘性熔断', async () => {
+    const { host, recovery } = harness(
+      { kind: 'switch', slot: 2 },
+      { session: vi.fn(() => ({ slot: 1 as const, modelId: 'gemini-4-hydrogen' })) },
+    );
+
+    recovery.notePrompt('s-cron', { text: 'scheduled job', unattendedAuto: true });
+
+    // 首包前预检亦禁止对无人值守定时任务跨号轮换
+    await expect(recovery.recoverModelUnavailableBeforeTurn('s-cron')).resolves.toBe(false);
+    expect(host.findFailover).not.toHaveBeenCalled();
+    expect(host.handover).not.toHaveBeenCalled();
+
+    // 回合内额度耗尽：不查备用号、不切号、不续跑
+    recovery.observe('s-cron', quotaError);
+    recovery.observe('s-cron', quotaEnded);
+    await recovery.pending('s-cron');
+    expect(host.findFailover).not.toHaveBeenCalled();
+    expect(host.handover).not.toHaveBeenCalled();
+    expect(host.resume).not.toHaveBeenCalled();
+
+    // 回合内命中 403 / ToS：仍必须调用 markRestricted(1) 锁死槽位
+    recovery.notePrompt('s-cron', { text: 'scheduled job 2', unattendedAuto: true });
+    recovery.observe('s-cron', { ...quotaError, code: 'antigravity-account-restricted', quotaExhausted: false });
+    recovery.observe('s-cron', quotaEnded);
+    await recovery.pending('s-cron');
+    expect(host.markRestricted).toHaveBeenCalledWith(1);
+    expect(host.handover).not.toHaveBeenCalled();
+  });
 });

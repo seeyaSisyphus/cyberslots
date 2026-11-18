@@ -158,7 +158,7 @@ function RoleCost({
 }): JSX.Element | null {
   if (!((costUsd ?? 0) > 0)) return null;
   const text = fmtCost(costUsd ?? 0, currency, cnyRate);
-  const mark = text.startsWith('<') ? '' : costPartial ? '≥' : '≈';
+  const mark = costPartial ? '≥' : text.startsWith('<') ? '' : '≈';
   return (
     <span data-testid="race-role-cost" className="inline-flex items-center gap-1 whitespace-nowrap">
       {mark && <span className="font-semibold text-ink-soft">{mark}</span>}
@@ -589,7 +589,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
             onClick={() => {
               if (race.interrupted) {
                 setStopArmed(false);
-                void resumeRace(race.id).then(() => showToast(t('racePageResume')));
+                setErrorDismissed(false);
+                void resumeRace(race.id).then(() => {
+                  const latest = useRemoteStore.getState().races?.find((r) => r.id === race.id);
+                  if (!latest || !latest.interrupted) showToast(t('racePageResume'));
+                });
               } else if (stopArmed) {
                 setStopArmed(false);
                 void stopRace(race.id).then(() => showToast(t('racePageStop')));
@@ -801,7 +805,13 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 </button>
                 <button
                   type="button"
-                  onClick={() => void resumeRace(race.id).then(() => showToast(t('racePageResume')))}
+                  onClick={() => {
+                    setErrorDismissed(false);
+                    void resumeRace(race.id).then(() => {
+                      const latest = useRemoteStore.getState().races?.find((r) => r.id === race.id);
+                      if (!latest || !latest.interrupted) showToast(t('racePageResume'));
+                    });
+                  }}
                   className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] font-semibold text-white transition active:scale-[0.98]"
                   style={{ background: 'var(--accent)' }}
                 >

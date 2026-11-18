@@ -107,4 +107,41 @@ describe('accountEnvironment · 凭据隔离事实', () => {
       expect(account.env).toMatchObject({ DBUS_SESSION_BUS_ADDRESS: 'unix:path=/dev/null', BROWSER: '/bin/true' });
     }
   });
+
+  it('备用隔离槽剥离宿主环境残留的 GCP / Gemini 凭据变量并隔离 XDG 缓存与状态目录', () => {
+    const { root, cliPath } = fakeRoot();
+    const keys = [
+      'GOOGLE_APPLICATION_CREDENTIALS',
+      'GOOGLE_CLOUD_PROJECT',
+      'GEMINI_API_KEY',
+      'GOOGLE_API_KEY',
+      'ANTIGRAVITY_SOURCE_METADATA',
+    ] as const;
+    const saved = new Map<string, string | undefined>(keys.map((k) => [k, process.env[k]]));
+    try {
+      process.env.GOOGLE_APPLICATION_CREDENTIALS = '/tmp/host-service-account.json';
+      process.env.GOOGLE_CLOUD_PROJECT = 'host-project-123';
+      process.env.GEMINI_API_KEY = 'host-gemini-key';
+      process.env.GOOGLE_API_KEY = 'host-google-key';
+      process.env.ANTIGRAVITY_SOURCE_METADATA = 'host-meta';
+
+      const account = antigravityAccountEnvironment(2, { rootDir: root, cliPath, isolatedCredentialsSupported: true });
+      const home = join(root, 'accounts', 'slot-2', 'home');
+      for (const k of keys) {
+        expect(account.env?.[k]).toBeUndefined();
+      }
+      expect(account.env).toMatchObject({
+        XDG_CACHE_HOME: join(home, '.cache'),
+        XDG_DATA_HOME: join(home, '.local', 'share'),
+        XDG_STATE_HOME: join(home, '.local', 'state'),
+      });
+      expect(statSync(join(home, '.cache')).mode & 0o777).toBe(0o700);
+      expect(statSync(join(home, '.local', 'state')).mode & 0o777).toBe(0o700);
+    } finally {
+      for (const [k, v] of saved) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });

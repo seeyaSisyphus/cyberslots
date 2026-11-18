@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { RemoteRaceGroup } from '../rpc/protocol';
 import RaceStatsCard from './RaceStatsCard';
 import { useI18nStore } from '../i18n';
+import { useRemoteStore } from '../store/remoteStore';
 
 describe('RaceStatsCard · 赛马统计不换行测试', () => {
   let container: HTMLDivElement;
@@ -185,5 +186,50 @@ describe('RaceStatsCard · 赛马统计不换行测试', () => {
     expect(container.querySelectorAll('.brand-sparkle').length).toBe(0);
     // 已入账的用时照常展示（停表不等于清零）。
     expect(container.textContent).toContain('42s');
+  });
+
+  it('未匹配费率的阶段与总计展示「—」而非 ¥0；混合已计价与未计价阶段总计带「≥」下限符号', async () => {
+    const prevSettings = useRemoteStore.getState().settings;
+    useRemoteStore.setState({ settings: { displayCurrency: 'cny', cnyRate: 7.2 } as never });
+    const partialRace: RemoteRaceGroup = {
+      id: 'race-stats-partial',
+      prompt: '部分未计价测试',
+      stage: 'done',
+      repairRound: 0,
+      roles: { racerA: { engine: 'codex' }, builder: { engine: 'antigravity', modelId: 'custom-unpriced' } },
+      sessions: { racerA: 'sa', builder: 'sb' },
+      roleViews: {},
+      artifacts: {},
+      finalPlanVersion: 0,
+      hasFinalPlan: false,
+      awaitingDecision: false,
+      awaitingFinalize: false,
+      preJudgeReviewing: false,
+      maxRepairRounds: 3,
+      interrupted: false,
+      stats: {
+        planning: { durationMs: 10_000, inputTokens: 10_000, outputTokens: 1_000, costUsd: 1 },
+        building: { durationMs: 20_000, inputTokens: 50_000, outputTokens: 2_000, costUsd: 0 },
+      },
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+
+    try {
+      await act(async () => {
+        root.render(<RaceStatsCard race={partialRace} />);
+      });
+
+      expect(container.textContent).toContain('—');
+      expect(container.textContent).toContain('≥¥7.20');
+      expect(container.textContent).not.toContain('¥0');
+      const grids = Array.from(container.querySelectorAll('div[class*="grid-cols-"]'));
+      expect(grids.length).toBe(4);
+      for (const grid of grids) {
+        expect(grid.className).toContain('grid-cols-[1fr_56px_52px_52px_56px]');
+      }
+    } finally {
+      useRemoteStore.setState({ settings: prevSettings });
+    }
   });
 });

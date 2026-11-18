@@ -6,13 +6,14 @@
  */
 
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { CalendarDays, CircleGauge, Clock } from 'lucide-react';
+import { CalendarDays, CircleGauge, Clock, Users } from 'lucide-react';
 import { QuotaLevelGlyph } from './QuotaLevelGlyph';
 import { Tip } from './Tip';
 
 
 import {
   ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL,
+  antigravityPoolQuotaSummary,
   antigravityQuotaTone,
   groupOmpQuotaWindows,
   isOmpWeeklyWindow,
@@ -22,9 +23,10 @@ import {
   ompChannelShortName,
   ompWindowPercent,
   type AntigravityAccountPoolSnapshot,
+  type AntigravityPoolQuotaSummary,
   type AntigravityQuotaTone,
 } from '@shared/antigravity';
-import type { OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, QuotaProviderId, UsageStatsResult } from '@shared/types';
+import { ENGINE_LABELS, type OmpQuota, type OmpQuotaWindow, type ProviderQuotaInfo, type QuotaProviderId, type UsageStatsResult } from '@shared/types';
 import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
 import { useMenuAnimation, MENU_SWAP_MS } from '../hooks/useMenuAnimation';
@@ -36,6 +38,10 @@ export const QUOTA_LABELS: Record<QuotaProviderId, string> = {
   minimax: 'MiniMax',
   deepseek: 'DeepSeek',
 };
+
+/** 悬浮小窗共享纵轴基准（Kimi / MiniMax / Antigravity / DeepSeek 对齐同一左/中/右边缘）。 */
+const FLYOUT_PROVIDER_COL_CLS = 'w-[70px]';
+const FLYOUT_QUOTA_GRID_CLS = 'grid grid-cols-[1fr_50px_54px] items-center whitespace-nowrap';
 
 // -------------------------------------------------------------- helpers
 
@@ -86,31 +92,6 @@ export function useProviderQuotas(active: boolean): {
     if (active) refresh();
   }, [active, refresh]);
   return { quotas, refreshing, refresh };
-}
-
-/** omp 全部 Google 账号的 Claude 系列余量（`omp usage --json`）。
- *  undefined = 加载中；accounts=[] = 无 omp 凭据或无 Claude quota。 */
-export function useOmpQuota(active: boolean): {
-  quota: OmpQuota | undefined;
-  refreshing: boolean;
-  refresh: (force?: boolean) => void;
-} {
-  const [quota, setQuota] = useState<OmpQuota | undefined>(undefined);
-  const [refreshing, setRefreshing] = useState(false);
-  const refresh = useCallback((force = false): void => {
-    setRefreshing(true);
-    const { promise: minSpin, resolve: spinDone } = Promise.withResolvers<void>();
-    setTimeout(spinDone, 600);
-    const query = window.cyberslots
-      .ompQuota(force)
-      .then(setQuota)
-      .catch(() => setQuota({ ok: false, accounts: [], queriedAt: Date.now() }));
-    void Promise.all([query, minSpin]).finally(() => setRefreshing(false));
-  }, []);
-  useEffect(() => {
-    if (active) refresh();
-  }, [active, refresh]);
-  return { quota, refreshing, refresh };
 }
 
 /** Antigravity 账号池（`antigravityAccountsGet`）只读快照。
@@ -217,7 +198,7 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
   const t = useT();
   return (
     <div className={`flex items-center ${roomy ? 'gap-5 text-ui leading-7' : 'gap-2 text-[11.5px] leading-5'}`}>
-      <span className={`shrink-0 font-medium text-ink-soft ${roomy ? 'w-24' : 'w-[68px]'}`}>Oh My Pi</span>
+      <span className={`shrink-0 font-medium text-ink-soft ${roomy ? 'w-24' : FLYOUT_PROVIDER_COL_CLS}`}>Oh My Pi</span>
       <div className="min-w-0 flex-1">
         {!data.ok ? (
           <div className="truncate text-ink-faint">{t('quotaFailed')}</div>
@@ -454,15 +435,15 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
   const t = useT();
   return (
     <div className={`flex items-center ${roomy ? 'gap-5 text-ui leading-7' : 'gap-2 text-[11.5px] leading-5'}`}>
-      <span className={`shrink-0 font-medium text-ink-soft ${roomy ? 'w-24' : 'w-[68px]'}`}>{QUOTA_LABELS[q.provider]}</span>
+      <span className={`shrink-0 font-medium text-ink-soft ${roomy ? 'w-24' : FLYOUT_PROVIDER_COL_CLS}`}>{QUOTA_LABELS[q.provider]}</span>
       {!q.ok ? (
         <Tip content={q.error} side="bottom">
-          <span className="min-w-0 truncate text-ink-faint">
+          <span className="min-w-0 flex-1 truncate text-ink-faint">
             {t('quotaFailed')}
           </span>
         </Tip>
       ) : q.balances ? (
-        <span className={`flex min-w-0 ${roomy ? 'flex-wrap items-center gap-x-8 gap-y-0.5' : 'flex-col gap-1'}`}>
+        <span className={`flex min-w-0 ${roomy ? 'flex-wrap items-center gap-x-8 gap-y-0.5' : 'flex-1 flex-col gap-1'}`}>
           {q.balances.map((b, bi) =>
             roomy ? (
               /* roomy: 金额从百分比列右边缘起始，¥ 与上方 % 号对齐 */
@@ -473,9 +454,9 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
                 </span>
               </span>
             ) : (
-              /* compact (flyout): 金额从百分比列右边缘起始，¥ 与上方 % 号对齐 */
-              <span key={bi} className="flex items-center whitespace-nowrap">
-                <span className="w-[96px] text-ink-faint">{t('quotaBalance')}</span>
+              /* compact (flyout): 左贴标签列、右贴卡片右缘，与上方「今日用量」/ 倒计时尾列右对齐 */
+              <span key={bi} className="flex w-full items-center justify-between gap-2 whitespace-nowrap">
+                <span className="text-ink-faint">{t('quotaBalance')}</span>
                 <span className="font-semibold tabular-nums text-ink">
                   {currencySymbol(b.currency)}{b.amount.toFixed(2)}
                 </span>
@@ -484,7 +465,7 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
           )}
         </span>
       ) : (
-        <span className={`flex min-w-0 ${roomy ? 'flex-wrap items-center gap-x-8 gap-y-0.5' : 'flex-col gap-1'}`}>
+        <span className={`flex min-w-0 ${roomy ? 'flex-wrap items-center gap-x-8 gap-y-0.5' : 'flex-1 flex-col gap-1'}`}>
           {(q.tiers ?? []).map((tier) => {
             const cd = countdown(tier.resetsAt);
             return roomy ? (
@@ -503,19 +484,20 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
                 )}
               </span>
             ) : (
-              /* 紧凑模式（悬浮小窗）：每个时间窗独占一行，同样定宽成列 —
-                 标签/百分比/倒计时跨供应商纵向对齐（百分比列右对齐）。 */
-              <span key={tier.name} className="flex items-center whitespace-nowrap">
-                <span className="w-[52px] text-ink-faint">{tier.name === 'five_hour' ? t('quota5h') : t('quota7d')}</span>
-                <span className={`w-11 text-right font-semibold tabular-nums ${utilColor(tier.utilization)}`}>
+              /* 紧凑模式（悬浮小窗）：与 Antigravity 共用三列同轴网格，尾列右贴卡片边缘 */
+              <span key={tier.name} className={FLYOUT_QUOTA_GRID_CLS}>
+                <span className="truncate text-ink-faint">{tier.name === 'five_hour' ? t('quota5h') : t('quota7d')}</span>
+                <span className={`text-right font-semibold tabular-nums ${utilColor(tier.utilization)}`}>
                   {Math.round(tier.utilization)}%
                 </span>
-                {cd && (
-                  <span className="ml-1.5 flex items-center gap-0.5 text-ink-faint">
-                    <Clock size={10} className="shrink-0 translate-y-[1.5px] self-center" />
-                    {cd}
-                  </span>
-                )}
+                <span className="flex items-center justify-end gap-0.5 tabular-nums text-ink-faint">
+                  {cd && (
+                    <>
+                      <Clock size={10} className="shrink-0 translate-y-[0.5px]" />
+                      {cd}
+                    </>
+                  )}
+                </span>
               </span>
             );
           })}
@@ -526,10 +508,99 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
   );
 }
 
+/** 今日用量悬浮小窗中的 Antigravity 通道总油箱余量行（方案 B 三行同轴成列）：
+ *  与 Kimi / MiniMax 共用同一三列网格（电池+通道 / 剩X% / 尾列右贴卡片边缘）；
+ *  尾列多账号池展示 `可用/总数`（如 6/6），单账号展示瓶颈窗恢复倒计时。 */
+export function AntigravityFlyoutQuotaRow({
+  summary,
+  hasSiblingTiers = false,
+}: {
+  summary: AntigravityPoolQuotaSummary;
+  /** 同区块上方是否存在 Kimi/MiniMax 等时间窗行（用于单账号无倒计时时保持 % 纵轴对齐）。 */
+  hasSiblingTiers?: boolean;
+}): JSX.Element | null {
+  const t = useT();
+  if (summary.channels.length === 0 && !summary.pending) return null;
+  const hasAnyCd = summary.channels.some((ch) => Boolean(countdown(ch.resetsAt)));
+  const showTailCol = summary.multiAccount || hasAnyCd || hasSiblingTiers;
+  return (
+    <div data-antigravity-flyout-quota className="flex items-center gap-2 text-[11.5px] leading-5">
+      <span className={`${FLYOUT_PROVIDER_COL_CLS} shrink-0 font-medium text-ink-soft`}>{ENGINE_LABELS.antigravity}</span>
+      {summary.channels.length === 0 ? (
+        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-[11px] text-ink-faint">
+          <BrandSpinner size={11} color="var(--accent)" /> {t('quotaLoading')}
+        </span>
+      ) : (
+        <span className="flex min-w-0 flex-1 flex-col gap-1">
+          {summary.channels.map((ch) => {
+            const cd = countdown(ch.resetsAt);
+            const tipParts = [ch.fullLabel];
+            if (!summary.multiAccount && ch.singleAccountWindows && ch.singleAccountWindows.length > 0) {
+              tipParts.push(
+                ch.singleAccountWindows
+                  .map((w) => `${t(w.window === '5h' ? 'quota5h' : 'quota7d')} ${w.percent}%`)
+                  .join(' · '),
+              );
+            } else {
+              tipParts.push(`${t('quotaLeft')} ${ch.percent}%`);
+              if (summary.multiAccount) {
+                tipParts.push(
+                  t('quotaAccountsAvail', {
+                    avail: String(ch.availableAccounts),
+                    total: String(ch.totalAccounts),
+                  }),
+                );
+              }
+            }
+            if (cd) tipParts.push(`${t('quotaResetsIn')} ${cd}`);
+            return (
+              <Tip key={ch.channel} content={tipParts.join(' · ')} side="right" nowrap>
+                <span
+                  data-antigravity-channel={ch.channel}
+                  className={showTailCol ? FLYOUT_QUOTA_GRID_CLS : 'grid grid-cols-[1fr_auto] items-center whitespace-nowrap'}
+                >
+                  <span className="flex min-w-0 items-center gap-1.5 text-ink-soft">
+                    <QuotaLevelGlyph percent={ch.percent} tone={ch.tone} />
+                    <span className="truncate">{ch.label}</span>
+                  </span>
+                  <span className={`text-right font-semibold tabular-nums ${TONE_TEXT_CLS[ch.tone]}`}>
+                    <span className="mr-0.5 text-[0.85em] font-normal text-ink-faint">{t('quotaLeft')}</span>
+                    {ch.percent}%
+                  </span>
+                  {showTailCol && (
+                    <span className="flex items-center justify-end gap-0.5 tabular-nums">
+                      {summary.multiAccount ? (
+                        <span
+                          data-antigravity-accounts={`${ch.availableAccounts}/${ch.totalAccounts}`}
+                          className={`flex items-center gap-0.5 ${ch.availableAccounts === 0 ? 'text-err' : 'text-ink-faint'}`}
+                        >
+                          <Users size={10} className="shrink-0 translate-y-[0.5px]" />
+                          {ch.availableAccounts}/{ch.totalAccounts}
+                        </span>
+                      ) : (
+                        cd && (
+                          <span className="flex items-center gap-0.5 text-ink-faint">
+                            <Clock size={10} className="shrink-0 translate-y-[0.5px]" />
+                            {cd}
+                          </span>
+                        )
+                      )}
+                    </span>
+                  )}
+                </span>
+              </Tip>
+            );
+          })}
+        </span>
+      )}
+    </div>
+  );
+}
+
 // ------------------------------------------------------ sidebar flyout
 
 /** 侧栏底部用量入口：悬浮展示今日用量精简小窗（请求次数 + 总/上行/下行
- *  token + 已配 key 供应商的余量），点击打开用量统计大窗。 */
+ *  token + 已配 key 供应商与 Antigravity 通道余量），点击打开用量统计大窗。 */
 export function UsageQuickButton(): JSX.Element {
   const t = useT();
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
@@ -543,6 +614,11 @@ export function UsageQuickButton(): JSX.Element {
   const lastFetchTs = useRef(0);
   const fetchingRef = useRef(false);
   const { quotas } = useProviderQuotas(open);
+  const { pool: antigravityPool } = useAntigravityAccountPool(open);
+  const antigravitySummary = antigravityPoolQuotaSummary(antigravityPool);
+  const showAntigravity = antigravitySummary.channels.length > 0 || antigravitySummary.pending;
+  const timeTierQuotas = (quotas ?? []).filter((q) => q.provider !== 'deepseek');
+  const balanceQuotas = (quotas ?? []).filter((q) => q.provider === 'deepseek');
   // omp 余量已从小窗移除（账号太多占满空间）——大窗（UsageView）仍展示完整列表
 
   useEffect(() => () => {
@@ -620,7 +696,7 @@ export function UsageQuickButton(): JSX.Element {
         <div
           onMouseEnter={show}
           onMouseLeave={hide}
-          className={`fixed bottom-11 left-2 z-50 w-64 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
+          className={`fixed bottom-11 left-2 z-50 w-[276px] rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
         >
           <button
             onClick={openBig}
@@ -638,23 +714,30 @@ export function UsageQuickButton(): JSX.Element {
             label={t('usageCost')}
             value={totals ? `${totals.costPartial ? '≥ ' : ''}${fmtCost(totals.costUsd, currency, cnyRate)}` : pending}
           />
-          {quotas === undefined ? (
+          {quotas === undefined && !showAntigravity ? (
             <div className="mt-2.5 flex items-center gap-1.5 border-t border-line pt-2.5 text-[11px] text-ink-faint">
               <BrandSpinner size={11} color="var(--accent)" /> {t('quotaLoading')}
             </div>
-          ) : quotas.length > 0 ? (
+          ) : (quotas && quotas.length > 0) || showAntigravity ? (
             <div className="mt-2.5 flex flex-col gap-2 border-t border-line pt-2.5">
-              {/* 排序：时间窗额度类（kimi/minimax）→ 余额类（deepseek）垫底 */}
-              {quotas
-                .filter((q) => q.provider !== 'deepseek')
-                .map((q) => (
-                  <QuotaRow key={q.provider} q={q} />
-                ))}
-              {quotas
-                .filter((q) => q.provider === 'deepseek')
-                .map((q) => (
-                  <QuotaRow key={q.provider} q={q} />
-                ))}
+              {quotas === undefined && (
+                <div className="flex items-center gap-1.5 text-[11px] text-ink-faint">
+                  <BrandSpinner size={11} color="var(--accent)" /> {t('quotaLoading')}
+                </div>
+              )}
+              {/* 排序：时间窗额度类（kimi/minimax → antigravity）→ 余额类（deepseek）垫底 */}
+              {timeTierQuotas.map((q) => (
+                <QuotaRow key={q.provider} q={q} />
+              ))}
+              {showAntigravity && (
+                <AntigravityFlyoutQuotaRow
+                  summary={antigravitySummary}
+                  hasSiblingTiers={timeTierQuotas.some((q) => q.ok && (q.tiers?.length ?? 0) > 0)}
+                />
+              )}
+              {balanceQuotas.map((q) => (
+                <QuotaRow key={q.provider} q={q} />
+              ))}
             </div>
           ) : null}
         </div>

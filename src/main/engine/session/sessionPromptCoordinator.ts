@@ -530,7 +530,14 @@ export class SessionPromptCoordinator {
     await this.abortable(signal, this.host.turnOrdering.waitCancelQuiescence(sessionId));
     throwIfAborted(signal);
     this.guardAutomatedPrompt(s, origin);
-    this.host.agyRecovery.notePrompt(sessionId, { text, attachments, effort });
+    const unattendedAuto =
+      origin === 'auto' && !skipAccountRecoveryWait && !s.meta.raceId && s.meta.derivedKind !== 'xagent';
+    this.host.agyRecovery.notePrompt(sessionId, {
+      text,
+      attachments,
+      effort,
+      ...(unattendedAuto ? { unattendedAuto: true } : {}),
+    });
     const displayText = userMsgExtras?.displayText ?? text;
     const appendUser = (): void => {
       if (userMessageId) {

@@ -37,8 +37,14 @@ import {
   runUploadFileTool,
   type InputToolsHost,
 } from "./inputTools";
-import { runMockTool } from "./mockTools";
-import { gotoResolvingLostLifecycle } from "./navProbe";
+import { createMockBodyPathReader, runMockTool } from "./mockTools";
+import {
+  applyStaticHtmlHarness,
+  gotoResolvingLostLifecycle,
+  isAllowedNavUrl,
+  parseNavWaitUntil,
+  reloadResolvingLostLifecycle,
+} from "./navProbe";
 import type { PageLedger } from "./pageIdentity";
 import { appendEnvironmentToErrorResult } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
@@ -48,6 +54,11 @@ import { BUDGET, toolDef, truncate, type BrowserToolDef } from "./policy";
 import { SensitiveWriteApprovalRequired, sensitiveWriteBlocked } from "./probePage";
 import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
 import { runTakeScreenshotTool } from "./screenshotTool";
+import {
+  formatEvalResultText,
+  runScrollPageTool,
+  waitForLateEvalNavigation,
+} from "./scrollPageTool";
 import { runGetIssuesTool, runMemorySnapshotTool } from "./diagnosticsTool";
 import { runCodeCoverageTool } from "./coverageTool";
 import {
@@ -480,11 +491,13 @@ async function runBrowserToolBodyDispatch(
   switch (def.name) {
     case "navigate_page": {
       const url = String(args.url ?? "");
-      if (!/^https?:\/\//i.test(url))
+      const html = typeof args.html === "string" && args.html.trim() ? args.html : undefined;
+      if ((!html && !isAllowedNavUrl(url)) || (url && !isAllowedNavUrl(url)))
         return textResult(
-          "仅允许 http(s) 导航（file:/javascript: 等被禁止）",
+          "仅允许 http(s)、about:blank 或 data:text/html 导航（file:/javascript: 等被禁止）",
           true,
         );
+      const waitUntil = parseNavWaitUntil(args.waitUntil);
       const scope = h.beginActionScope(
         sessionId,
         ref,
@@ -511,13 +524,28 @@ async function runBrowserToolBodyDispatch(
             ref,
             page,
             { ignoreCache, initScript },
-            () => gotoResolvingLostLifecycle(page, url, timeout),
+            async () => {
+              if (html) {
+                if (url && !/^about:blank$/i.test(url)) {
+                  await gotoResolvingLostLifecycle(page, url, timeout, waitUntil ?? "domcontentloaded");
+                }
+                await applyStaticHtmlHarness((p) => h.cdpSession(ref, p), page, html, timeout);
+                return;
+              }
+              await gotoResolvingLostLifecycle(page, url, timeout, waitUntil ?? "domcontentloaded");
+            },
           ),
         { skipWait: () => true },
       );
-      await settleDomQuiet(page);
+      if (waitUntil !== "commit" && waitUntil !== "domcontentloaded") {
+        await settleDomQuiet(page);
+      }
       h.applyBuiltinBackgroundViewport(sessionId, ref, page);
-      await h.refreshPageInfo(ref, page);
+      if (waitUntil === "commit") {
+        await withTimeout(h.refreshPageInfo(ref, page), 250, "refresh title").catch(() => undefined);
+      } else {
+        await h.refreshPageInfo(ref, page);
+      }
       return textResult(
         actionConfirmationText(
           `已导航到 ${page.url()}（${ref.pageTitle ?? ""}）`,
@@ -684,39 +712,16 @@ async function runBrowserToolBodyDispatch(
       );
     }
     case "scroll_page": {
-      const amount = typeof args.amount === "number" ? args.amount : 600;
-      const dx = args.direction === "left" ? -amount : args.direction === "right" ? amount : 0;
-      const dy = args.direction === "up" ? -amount : args.direction === "down" || !args.direction ? amount : 0;
       const scope = h.beginActionScope(sessionId, ref, page, "scroll", args.includeSnapshot === true);
-      const selector = typeof args.selector === "string" && args.selector.trim() ? args.selector.trim() : undefined;
-      if (selector) {
-        const probe = await h.scoped(sessionId, ref, scope, execution, () => page.evaluate(`(async () => {
-          const el = document.querySelector(${JSON.stringify(selector)});
-          if (!el) return { ok: false, reason: "selector-not-found" };
-          const before = { left: el.scrollLeft, top: el.scrollTop };
-          el.scrollTo({ left: before.left + ${dx}, top: before.top + ${dy}, behavior: "instant" });
-          await new Promise((resolve) => { requestAnimationFrame(() => resolve(undefined)); });
-          const after = { left: el.scrollLeft, top: el.scrollTop };
-          return {
-            ok: true,
-            selector: ${JSON.stringify(selector)},
-            before,
-            after,
-            moved: before.left !== after.left || before.top !== after.top,
-            atEdge: before.left === after.left && before.top === after.top,
-            clientWidth: el.clientWidth,
-            clientHeight: el.clientHeight,
-            scrollWidth: el.scrollWidth,
-            scrollHeight: el.scrollHeight,
-          };
-        })()`)) as { ok: boolean; reason?: string; selector?: string; before?: { left: number; top: number }; after?: { left: number; top: number }; moved?: boolean; atEdge?: boolean; clientWidth?: number; clientHeight?: number; scrollWidth?: number; scrollHeight?: number };
-        if (!probe?.ok) return textResult(`未找到内层滚动容器：${selector}${outcomeSuffix(scope)}`, true);
-        const base = JSON.stringify({ target: "inner-container", ...probe }) + outcomeSuffix(scope);
-        return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
-      }
-      await h.scoped(sessionId, ref, scope, execution, () => page.mouse.wheel(dx, dy));
-      const base = `已滚动 ${String(args.direction ?? "down")} ${amount}px` + outcomeSuffix(scope);
-      return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
+      return runScrollPageTool(
+        {
+          scoped: (act) => h.scoped(sessionId, ref, scope, execution, act),
+          outcomeSuffix: () => outcomeSuffix(scope),
+          maybeAppendSnapshot: (base, a) => h.maybeAppendSnapshot(ref, scope.activePage, base, a),
+        },
+        page,
+        args,
+      );
     }
     case "go_back":
     case "go_forward": {
@@ -758,6 +763,7 @@ async function runBrowserToolBodyDispatch(
       );
     }
     case "reload": {
+      const waitUntil = parseNavWaitUntil(args.waitUntil);
       const scope = h.beginActionScope(
         sessionId,
         ref,
@@ -780,13 +786,19 @@ async function runBrowserToolBodyDispatch(
             ref,
             page,
             { ignoreCache },
-            () => page.reload({ waitUntil: "domcontentloaded", timeout }),
+            () => reloadResolvingLostLifecycle(page, timeout, waitUntil ?? "domcontentloaded"),
           ),
         { skipWait: () => true },
       );
-      await settleDomQuiet(page);
+      if (waitUntil !== "commit" && waitUntil !== "domcontentloaded") {
+        await settleDomQuiet(page);
+      }
       h.applyBuiltinBackgroundViewport(sessionId, ref, page);
-      await h.refreshPageInfo(ref, page);
+      if (waitUntil === "commit") {
+        await withTimeout(h.refreshPageInfo(ref, page), 250, "refresh title").catch(() => undefined);
+      } else {
+        await h.refreshPageInfo(ref, page);
+      }
       return textResult(
         actionConfirmationText(
           `已刷新 ${page.url()}（${ref.pageTitle ?? ""}）`,
@@ -848,7 +860,13 @@ async function runBrowserToolBodyDispatch(
           width,
           height,
           appliedTo,
-          ...(builtinMeta ? { visible: builtinMeta.active } : {}),
+          ...(builtinMeta
+            ? {
+                visible:
+                  builtinMeta.visible ??
+                  (builtinMeta.active && isBuiltinHost(h.host) && h.host.agentViewReady(sessionId)),
+              }
+            : {}),
           ...(probed
             ? {
                 env: {
@@ -1151,8 +1169,18 @@ async function runBrowserToolBodyDispatch(
           }),
         { skipWait: () => actionTimedOut },
       );
-      const navTriggered =
+      let navTriggered =
         scope.outcome.navigated || scope.activePage.url() !== beforeUrl;
+      if (
+        destroyedErr !== undefined &&
+        !navTriggered &&
+        !scope.outcome.pageClosed &&
+        !scope.activePage.isClosed()
+      ) {
+        navTriggered =
+          args.allowNavigation === true ||
+          (await waitForLateEvalNavigation(scope.activePage, beforeUrl, 200));
+      }
       if (destroyedErr !== undefined && !navTriggered) {
         throw destroyedErr;
       }
@@ -1181,11 +1209,17 @@ async function runBrowserToolBodyDispatch(
       }
       const normalized = args.mode === "dom-probe" ? redactDomProbeResult(value) : value;
       const text = typeof normalized === "string" ? normalized : JSON.stringify(normalized ?? null);
+      const formatted = formatEvalResultText(
+        sessionId,
+        text,
+        args.mode === "dom-probe",
+        outcomeSuffix(scope),
+      );
       return textResult(
         await h.maybeAppendSnapshot(
           ref,
           scope.activePage,
-          truncate(text, BUDGET.evalResultMaxChars) + outcomeSuffix(scope),
+          formatted,
           args,
         ),
       );
@@ -1218,8 +1252,14 @@ async function runBrowserToolBodyDispatch(
     case "list_mocks":
     case "clear_mocks":
     case "set_mock_enabled":
-      return runMockTool(sessionId, ref, page, def.name, args, () =>
-        !stale() && h.pages.get(sessionId) === ref,
+      return runMockTool(
+        sessionId,
+        ref,
+        page,
+        def.name,
+        args,
+        () => !stale() && h.pages.get(sessionId) === ref,
+        createMockBodyPathReader(h.admitSavePath ? (p) => h.admitSavePath!(sessionId, p) : undefined),
       );
     case "screencast_start":
       return runScreencastStart(h, sessionId, ref, page, args, uploadRealPath);

@@ -187,9 +187,15 @@ describe('赛马全链旅程（场景）', () => {
     expect(g2.interrupted).toBe(true);
     const ends = bothEnds(world, g2);
     expect(ends.remote.interrupted).toBe(true);
-    // 桌面口径：整场被打断 → 成员一律「已停止」，不再显示运行态
+    const builderMeta = g2.sessions.builder ? world.sessions.metaOf(g2.sessions.builder) : undefined;
+    expect(builderMeta?.status).toBe('closed');
+    expect(ends.remote.roleViews.builder?.status).toBe('closed');
+    // 桌面口径：重启后会话置 closed（或渲染层尚未水合 undefined）+ 整场被打断 → 一律「已停止」
     expect(
-      raceMemberStatus({ finished: ends.desktop.builderFinished, active: ends.desktop.builderActive, hasSession: true, status: 'running', interrupted: g2.interrupted }),
+      raceMemberStatus({ finished: ends.desktop.builderFinished, active: ends.desktop.builderActive, hasSession: true, status: builderMeta?.status, interrupted: g2.interrupted }),
+    ).toBe('stopped');
+    expect(
+      raceMemberStatus({ finished: ends.desktop.builderFinished, active: ends.desktop.builderActive, hasSession: true, status: undefined, interrupted: g2.interrupted }),
     ).toBe('stopped');
     expect(ends.desktop.outcome).not.toBe('delivered');
 

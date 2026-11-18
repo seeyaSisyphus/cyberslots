@@ -19,7 +19,7 @@ const MOCK_CLAUDE_MAP: Record<string, { actualId: string; label?: string }> = {
 };
 
 import type { SessionManager } from '../engine/SessionManager';
-import { buildRaceContextSeed, toRemoteRaceGroup } from './raceProjection';
+import { buildRaceContextSeed, clearRaceProjectionCacheForTest, toRemoteRaceGroup } from './raceProjection';
 
 function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
   return {
@@ -519,5 +519,139 @@ describe('raceProjection · 角色与阶段单调计时投影', () => {
     expect(r.roleViews.builder?.stageRoleDurationMs).toBe(45_000);
     // interrupted 停表，stageElapsedMs 只保留已结算值
     expect(r.stageElapsedMs).toBe(45_000);
+  });
+
+  it('★ 后台挂起等 drain（session idle + TurnClock 已清空）与自起接续回合期间，优先按 g.roleAt 持续投影角色级用时（不丢表、不归零）', () => {
+    const now = Date.now();
+    // 复现真实故障：交叉反驳已跑 16m42s（1_002_000ms），选手 A（antigravity）前台子回合先收尾
+    // 进入 bgDrainSessions（session.status='idle'，TurnClock 已清空返回 undefined），
+    // 选手 B（claude）仍在单回合运行中。两名选手都必须持续投影 16m42s 耗时。
+    const gDrain = makeRace({
+      stage: 'rebuttal',
+      sessions: { racerA: 'sA', racerB: 'sB' },
+      bgDrainSessions: ['sA'],
+      stageAt: now - 1_002_000,
+      roleAt: { racerA: now - 1_002_000, racerB: now - 1_002_000 },
+    });
+    const sessionsDrain = {
+      ...sessionsMock({}, [meta('sA', 'idle'), meta('sB', 'running')]),
+      turnElapsedFor: (sid: string) => (sid === 'sB' ? { id: 'sB:1', ms: 1_002_000 } : undefined),
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+
+    const rDrain = toRemoteRaceGroup(gDrain, sessionsDrain);
+    expect(rDrain.roleViews.racerA?.backgroundPending).toBe(true);
+    expect(rDrain.roleViews.racerA?.stageRoleDurationMs).toBeGreaterThanOrEqual(1_002_000);
+    expect(rDrain.roleViews.racerA?.stageRoleDurationMs).toBeLessThan(1_005_000);
+    expect(rDrain.roleViews.racerA?.turnElapsedMs).toBeGreaterThanOrEqual(1_002_000);
+    expect(rDrain.roleViews.racerA?.turnClockId).toContain('racerA:');
+    expect(rDrain.roleViews.racerB?.stageRoleDurationMs).toBeGreaterThanOrEqual(1_002_000);
+
+    // 子代理回传后自起接续第 2 子回合：TurnClock 从 5s 重新盖章，而 runTurn 尚未落账 roleDurations；
+    // 投影必须保持 roleAt 整轮时长（~10m05s），绝不能跌回 5s。
+    const gCont = makeRace({
+      stage: 'rebuttal',
+      sessions: { racerA: 'sA', racerB: 'sB' },
+      stageAt: now - 605_000,
+      roleAt: { racerA: now - 605_000, racerB: now - 605_000 },
+    });
+    const sessionsCont = {
+      ...sessionsMock({}, [meta('sA', 'running'), meta('sB', 'running')]),
+      turnElapsedFor: (sid: string) =>
+        sid === 'sA' ? { id: 'sA:cont-2', ms: 5_000 } : { id: 'sB:1', ms: 605_000 },
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+
+    const rCont = toRemoteRaceGroup(gCont, sessionsCont);
+    expect(rCont.roleViews.racerA?.stageRoleDurationMs).toBeGreaterThanOrEqual(605_000);
+  });
+
+  it('interrupted=true 但会话真实在飞（running）：保留 live turnElapsedMs，且跳过热路径 sessionUsageCost', () => {
+    const costSpy = vi.fn(() => ({ costUsd: 9.9, costPartial: false }));
+    const g = makeRace({
+      stage: 'building',
+      interrupted: true,
+      sessions: { builder: 'sBuild' },
+      stats: {
+        building: { durationMs: 30_000, inputTokens: 100, outputTokens: 20, roleDurations: { builder: 30_000 } },
+      },
+    });
+    const sessions = {
+      ...sessionsMock({}, [meta('sBuild', 'running')]),
+      sessionUsageCost: costSpy,
+      turnElapsedFor: (sid: string) => (sid === 'sBuild' ? { id: 'sBuild:5', ms: 4_200 } : undefined),
+    } as unknown as Parameters<typeof toRemoteRaceGroup>[1];
+
+    const r = toRemoteRaceGroup(g, sessions);
+    expect(costSpy).not.toHaveBeenCalled();
+    expect(r.roleViews.builder?.turnElapsedMs).toBe(4_200);
+    expect(r.roleViews.builder?.turnClockId).toBe('sBuild:5');
+    expect(r.roleViews.builder?.stageRoleDurationMs).toBe(34_200);
+  });
+});
+
+describe('raceProjection · 角色消息摘要缓存（防 race.list 轮询重复读盘）', () => {
+  it('stamp 未变（含淘汰后从 resident 退回磁盘 mtime:size 的双签名）不重调 getMessages；stamp/forkSeedCount 变化才失效', () => {
+    clearRaceProjectionCacheForTest();
+    let stamp = '1000:4096';
+    let forkSeedCount: number | undefined = 2;
+    let msgs: UnifiedMessage[] = [
+      msg({ kind: 'text', id: 'h1', turnId: 1, text: 'HOST', streaming: false, createdAt: 1 }),
+      msg({ kind: 'turn_end', id: 'e1', turnId: 1, stopReason: 'end_turn', usage: { inputTokens: 99, outputTokens: 9 }, createdAt: 2 }),
+      msg({ kind: 'text', id: 'm1', turnId: 2, text: '初版方案中', streaming: false, createdAt: 3 }),
+      msg({ kind: 'turn_end', id: 'e2', turnId: 2, stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 20 }, createdAt: 4 }),
+    ];
+    const getMessagesSpy = vi.fn(() => {
+      // 模拟 getMessages 触发 MessageStore 驻留加载，签名从磁盘 stamp 切为 resident r0
+      if (stamp === '1000:4096') stamp = 'r0';
+      return msgs;
+    });
+    const g = makeRace({ stage: 'done', sessions: { racerA: 's-cache-1' } });
+    const sessions = {
+      list: () => [{ ...meta('s-cache-1', 'idle'), forkSeedCount }],
+      metaOf: () => ({ ...meta('s-cache-1', 'idle'), forkSeedCount }),
+      messageStampForRemote: () => stamp,
+      getMessages: getMessagesSpy,
+      sessionUsageCost: () => ({ costUsd: 0, costPartial: false }),
+    } as unknown as SessionManager;
+
+    try {
+      // 第 1 次（miss）：读一次盘，缓存记住 stampA='1000:4096' 与 stampB='r0'
+      const first = toRemoteRaceGroup(g, sessions);
+      expect(getMessagesSpy).toHaveBeenCalledTimes(1);
+      expect(first.roleViews.racerA?.activity).toBe('初版方案中');
+      expect(first.roleViews.racerA?.inputTokens).toBe(10);
+      expect(first.roleViews.racerA?.outputTokens).toBe(20);
+
+      // 第 2 次（resident 'r0' 命中）：零读盘
+      const second = toRemoteRaceGroup(g, sessions);
+      expect(getMessagesSpy).toHaveBeenCalledTimes(1);
+      expect(second.roleViews.racerA?.activity).toBe('初版方案中');
+
+      // 第 3 次（模拟被 MessageStore 淘汰回磁盘，stamp 退回 '1000:4096'）：仍命中 stampA，零读盘！
+      stamp = '1000:4096';
+      const third = toRemoteRaceGroup(g, sessions);
+      expect(getMessagesSpy).toHaveBeenCalledTimes(1);
+      expect(third.roleViews.racerA?.inputTokens).toBe(10);
+
+      // 第 4 次（新消息写入，stamp -> 'r1'）：立即失效重算
+      msgs = [
+        ...msgs,
+        msg({ kind: 'text', id: 'm2', turnId: 3, text: '补充优化', streaming: false, createdAt: 5 }),
+        msg({ kind: 'turn_end', id: 'e3', turnId: 3, stopReason: 'end_turn', usage: { inputTokens: 30, outputTokens: 40 }, createdAt: 6 }),
+      ];
+      stamp = 'r1';
+      const fourth = toRemoteRaceGroup(g, sessions);
+      expect(getMessagesSpy).toHaveBeenCalledTimes(2);
+      expect(fourth.roleViews.racerA?.activity).toBe('补充优化');
+      expect(fourth.roleViews.racerA?.inputTokens).toBe(40);
+      expect(fourth.roleViews.racerA?.outputTokens).toBe(60);
+
+      // 第 5 次（forkSeedCount 变化）：立即失效重算
+      forkSeedCount = 0;
+      const fifth = toRemoteRaceGroup(g, sessions);
+      expect(getMessagesSpy).toHaveBeenCalledTimes(3);
+      expect(fifth.roleViews.racerA?.inputTokens).toBe(139);
+    } finally {
+      clearRaceProjectionCacheForTest();
+    }
   });
 });

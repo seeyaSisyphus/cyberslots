@@ -300,10 +300,11 @@ export function antigravityAccountRowActions(
   multiAccount: boolean,
 ): AntigravityAccountRowActionState {
   const configured = account.configured ?? account.status === 'ready';
-  // 槽 1 在冷启动/刷新阶段（unknown）正在校验额度，不闪出「登录」按钮或隐藏当前高亮。
+  // 槽 1 在冷启动/刷新阶段（unknown）正在校验额度，不闪出「登录」按钮或隐藏当前高亮；
+  // 任意槽命中 restricted（永久粘性熔断）均隐藏「切换」并暴露「登录」，仅手动重登可解除。
   const needsLogin = account.slot === 1
     ? account.status === 'auth-required' || account.status === 'restricted' || account.status === 'error'
-    : !configured || account.status === 'auth-required';
+    : !configured || account.status === 'auth-required' || account.status === 'restricted';
   const active = multiAccount && activeSlot === account.slot;
   const showSelect = multiAccount && configured && !needsLogin;
   const showAuthAction = (multiAccount && account.slot !== 1) || needsLogin;
@@ -506,6 +507,149 @@ export function antigravityAccountQuotaSummary(
     });
   }
   return out;
+}
+
+export interface AntigravityPoolChannelItem {
+  channel: AntigravityQuotaChannel;
+  /** 小窗紧凑短名（Claude / Gemini / Argon；全池合并时收拢为 Gemini+）。 */
+  label: string;
+  /** 悬浮提示完整通道名（Claude / GPT / Gemini / Gemini Argon / Gemini + Argon）。 */
+  fullLabel: string;
+  /** 通道总油箱剩余百分比（0–100 整数，拥有该通道的各号木桶余量均值）。 */
+  percent: number;
+  tone: AntigravityQuotaTone;
+  availableAccounts: number;
+  totalAccounts: number;
+  /** 单账号取瓶颈窗恢复时刻；多账号池取最快恢复的已耗尽/冷却槽位时刻。 */
+  resetsAt?: number;
+  /** 单账号保留各时间窗明细供悬浮提示展示。 */
+  singleAccountWindows?: AntigravityChannelQuotaWindowSummary[];
+}
+
+export interface AntigravityPoolQuotaSummary {
+  multiAccount: boolean;
+  pending: boolean;
+  channels: AntigravityPoolChannelItem[];
+}
+
+/**
+ * 聚合整个 Antigravity 账号池在今日用量悬浮小窗中的通道总油箱摘要（方案 B 三行同轴真源）：
+ * - 单号先取木桶余量 `min(5h, 7d)`（受限/未认证或处于该通道 429 冷却的槽有效余量记 0）；
+ * - 多账号按拥有该通道的已配置账号集合取均值（纯免费 Gemini 号不计入 Claude/Argon 分母）；
+ * - 若全池 Gemini 账号均将 Argon 并入主桶且无独立 Argon 桶，收拢为 `Gemini+` 单行免重复。
+ */
+export function antigravityPoolQuotaSummary(
+  pool: AntigravityAccountPoolSnapshot | undefined,
+  now = Date.now(),
+): AntigravityPoolQuotaSummary {
+  if (!pool) return { multiAccount: false, pending: false, channels: [] };
+  const visible = antigravityVisibleAccounts(pool).filter(
+    (a) => a.configured !== false && a.status !== 'unverified',
+  );
+  const multiAccount = antigravityMultiAccountSupported(pool) && visible.length > 1;
+  const withQuota = visible.filter((a) => (a.quota?.windows.length ?? 0) > 0);
+  if (withQuota.length === 0) {
+    const pending = Boolean(pool.refreshing) && visible.some((a) => a.status === 'unknown' && !a.login);
+    return { multiAccount, pending, channels: [] };
+  }
+
+  const hasBucket = (a: AntigravityAccountView, ch: AntigravityQuotaChannel): boolean =>
+    Boolean(a.quota?.windows.some((w) => w.channel === ch && Number.isFinite(w.remainingFraction)));
+  const geminiOwners = withQuota.filter((a) => hasBucket(a, 'gemini'));
+  const hasStandaloneArgon = withQuota.some((a) => hasBucket(a, 'argon'));
+  const collapseMergedArgon =
+    !hasStandaloneArgon &&
+    geminiOwners.length > 0 &&
+    geminiOwners.every((a) => antigravityQuotaMergesArgonIntoGemini(a.quota));
+  const targetChannels: readonly AntigravityQuotaChannel[] = collapseMergedArgon
+    ? ['thirdParty', 'gemini']
+    : ANTIGRAVITY_QUOTA_CHANNELS;
+
+  const channels: AntigravityPoolChannelItem[] = [];
+  for (const channel of targetChannels) {
+    let totalAccounts = 0;
+    let availableAccounts = 0;
+    let sumPercent = 0;
+    let singleActiveResetAt: number | undefined;
+    let singleAccountWindows: AntigravityChannelQuotaWindowSummary[] | undefined;
+    const unavailableRecoveries: number[] = [];
+
+    for (const account of withQuota) {
+      const eff = antigravityEffectiveQuotaChannel(account.quota, channel);
+      const byWin = new Map<AntigravityQuotaWindowId, { percent: number; resetsAt?: number }>();
+      for (const w of account.quota?.windows ?? []) {
+        if (w.channel !== eff || !Number.isFinite(w.remainingFraction)) continue;
+        const pct = Math.max(0, Math.min(100, Math.round(w.remainingFraction * 100)));
+        byWin.set(w.window, { percent: pct, ...(w.resetsAt !== undefined ? { resetsAt: w.resetsAt } : {}) });
+      }
+      if (byWin.size === 0) continue;
+
+      totalAccounts += 1;
+      const entries = [...byWin.entries()].sort(
+        (a, b) => ANTIGRAVITY_WINDOW_ORDER[a[0]] - ANTIGRAVITY_WINDOW_ORDER[b[0]],
+      );
+      const rawMin = Math.min(...entries.map(([, v]) => v.percent));
+      const statusBlocked = account.status === 'restricted' || account.status === 'auth-required';
+      const cdUntil = account.cooldowns ? account.cooldowns[eff] : account.cooldownUntil;
+      const cooldownActive = typeof cdUntil === 'number' && cdUntil > now;
+      const usable = !statusBlocked && !cooldownActive && rawMin > 0;
+
+      if (usable) {
+        availableAccounts += 1;
+        sumPercent += rawMin;
+        const bottleneckResets = entries
+          .filter(([, v]) => v.percent === rawMin && typeof v.resetsAt === 'number' && v.resetsAt > now)
+          .map(([, v]) => v.resetsAt!);
+        const fallbackResets = entries
+          .filter(([, v]) => typeof v.resetsAt === 'number' && v.resetsAt > now)
+          .map(([, v]) => v.resetsAt!);
+        const pick = bottleneckResets.length > 0 ? bottleneckResets : fallbackResets;
+        if (pick.length > 0) singleActiveResetAt = Math.min(...pick);
+      } else if (!statusBlocked) {
+        const blockEnds: number[] = [];
+        if (cooldownActive && cdUntil !== undefined) blockEnds.push(cdUntil);
+        for (const [, v] of entries) {
+          if (v.percent <= 0 && typeof v.resetsAt === 'number' && v.resetsAt > now) blockEnds.push(v.resetsAt);
+        }
+        if (blockEnds.length > 0) unavailableRecoveries.push(Math.max(...blockEnds));
+      }
+
+      if (!multiAccount && !statusBlocked) {
+        singleAccountWindows = entries.map(([windowId, v]) => ({
+          window: windowId,
+          percent: cooldownActive ? 0 : v.percent,
+          tone: antigravityQuotaTone(cooldownActive ? 0 : v.percent),
+        }));
+      }
+    }
+
+    if (totalAccounts === 0) continue;
+    const rawAvg = Math.round(sumPercent / totalAccounts);
+    const percent = availableAccounts > 0 ? Math.max(1, rawAvg) : 0;
+    const meta = ANTIGRAVITY_CHANNEL_META[channel];
+    const isCollapsedGemini = collapseMergedArgon && channel === 'gemini';
+    const resetsAt = multiAccount
+      ? unavailableRecoveries.length > 0
+        ? Math.min(...unavailableRecoveries)
+        : undefined
+      : availableAccounts > 0
+        ? singleActiveResetAt
+        : unavailableRecoveries[0];
+
+    channels.push({
+      channel,
+      label: isCollapsedGemini ? 'Gemini+' : meta.label,
+      fullLabel: isCollapsedGemini ? ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL : meta.fullLabel,
+      percent,
+      tone: antigravityQuotaTone(percent),
+      availableAccounts,
+      totalAccounts,
+      ...(resetsAt !== undefined ? { resetsAt } : {}),
+      ...(!multiAccount && singleAccountWindows ? { singleAccountWindows } : {}),
+    });
+  }
+
+  return { multiAccount, pending: false, channels };
 }
 
 export interface OmpAccountChannelGroup {

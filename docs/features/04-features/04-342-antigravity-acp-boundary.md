@@ -258,6 +258,30 @@
 - **待用户实测**：在 `yolo` 模式下启动 Antigravity 会话并派发后台任务，待首轮转入后台并唤醒续跑中途调用 `ask_question`；等待约 2 秒后桌面端与手机端均应弹出可交互提问卡，作答后模型继续完成该回合而非无限卡在 `Run ask_question`。
 - **行为口诀**：**「yolo 不跳真提问，中段唤醒原回合续流；等待挂载不抢收」**。
 
+## 18. ToS 合规收敛与防风控降噪（2026-11-18）
+
+基于对 Google AI Pro / Antigravity 服务条款与反滥用风控信号的审查，对账号接入、额度查询、目录探测、自动预热与后台自动化路径作以下合规收口（对应风险项 #1/#2/#4/#5/#6/#7/#8）：
+
+1. **单轨官方接入：切断 `omp` / `pi` 的 `google-antigravity` 旁路（`src/main/usage/ompQuota.ts`、`resolveOmp.ts`、`ompRuntimeSync.ts`、`piProtocol.ts`、`piCatalogProbe.ts`、`PiAdapter.ts`、`UsageQuota.tsx`、`UsageView.tsx`、手机 `UsageStatsTab.tsx`）**：
+   - `queryOmpQuota()` 永久返回 `{ ok: false, accounts: [] }`，不再拉起 `omp usage --json --provider google-antigravity`；桌面与手机用量页停止请求并移除 Oh My Pi Google 额度卡片。
+   - `isBlockedOmpProvider` / `isAllowedPiModel` 过滤所有 `google-antigravity` 模型条目，确保 Google 账号 100% 仅经过官方 `agy` 二进制运行。
+2. **`restrictedAt` 改为永久粘性熔断（`src/main/providers/antigravity/accountPool.ts`、`src/shared/antigravity.ts`）**：
+   - 移除 10 分钟定时自动解封（`restricted()` 只看 `restrictedAt !== undefined`）；`shouldQuery()` 跳过受限槽；`fetchAccount()` 捕获 `restricted` 立即 `persist()` 落盘。
+   - `antigravityAccountRowActions` 对任一受限槽禁止选号并暴露「登录」，仅在用户确认账号恢复并手动完成重新登录（或退出登录 / 移除槽位）时清除。
+3. **`/usage` 刷新改为严格单路串行（`accountPool.ts`）**：
+   - 移除 `MAX_CONCURRENT_USAGE_QUERIES = 4` 多并发 worker，改为逐槽串行刷新，并在启动 `refreshAll` 时锁定复用在途同代 `fresh` 探测（`reusableInFlight`），避免同毫秒拉起多进程或重复探测。
+4. **周限额预热降频与零 `loadSession`（`src/shared/antigravityWarmup.ts`、`antigravityWarmup.ts`、`antigravityWarmupExecutor.ts`）**：
+   - `ANTIGRAVITY_WARMUP_INTERVAL_MS` 与 `STALE_QUOTA_MS` 由 `5m / 4m` 调整为 **6 小时**；`allEnabledChannelsRollingUntilFutureReset` 在所有启用通道已处于未来 `weekly.resetsAt`（包括视图过期后由持久化 `ledger` 回退推算）时直接休眠至重置时刻，后台 **0 次** `/usage`。
+   - `antigravityWarmupExecutor` 在 `availableModels` 含 variant 时跳过冗余 `loadSession` RPC，ACP `clientInfo` 统一使用 `{ name: 'CyberSlots', version: '0.1.0' }`。
+5. **模型目录探针零切模、磁盘持久化与停用跨号自动补采（`antigravityCatalogProbe.ts`、`antigravityCatalog.ts`、`remote/antigravityAccounts.ts`、`AntigravityWarmupSection.tsx`）**：
+   - 当 `session/new` 返回的 `availableModels` 含 variant 后缀时直接提取每模型的 `efforts` 与 `defaultEffort`（**0 次 `unstable_setSessionModel`、0 次 `loadSession`**），消除 32 模型循环切模风暴，统一上报 `CyberSlots` `clientInfo`。
+   - 目录写入 `catalog-cache.json` 并记录 `cliVersion`，冷启动优先命中磁盘缓存、仅在 CLI 升级或手动强刷时重探；桌面预热页与手机远端目录接口不再自动遍历备用槽运行目录探针。
+6. **备用槽环境变量净化与 XDG 隔离（`src/main/providers/antigravity/accountEnvironment.ts`）**：
+   - 隔离槽（`slot >= 2`）剥离宿主环境残留的 `GOOGLE_APPLICATION_CREDENTIALS`、`GOOGLE_CLOUD_PROJECT`、`GCLOUD_PROJECT`、`CLOUDSDK_*`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`GOOGLE_GENAI_USE_VERTEXAI`、`ANTIGRAVITY_SOURCE_METADATA`、`ANTIGRAVITY_APP_DATA_DIR`，并在槽独立 `home` 内创建并指向 `XDG_CACHE_HOME` / `XDG_DATA_HOME` / `XDG_STATE_HOME`（`0o700`）。
+7. **Cron 无人值守禁自动切号 & XAgent 同槽继承（`antigravityRecovery.ts`、`sessionPromptCoordinator.ts`、`sessionLifecycleOpsCoordinator.ts`）**：
+   - 后台自动定时任务标记 `unattendedAuto`，阻断额度耗尽与模型不可用时的自动跨账号切换（403/ToS 仍正常执行 `markRestricted` 熔断）。
+   - `xagent` 派生的 Antigravity 子会话继承父会话 `antigravityAccountSlot`（经 `antigravityAccountPoolSupported` 能力谓词判定）。
+
 ## 行为口诀
 
-**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流」**
+**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**
