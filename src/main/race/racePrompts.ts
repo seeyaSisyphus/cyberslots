@@ -304,6 +304,11 @@ const MUST_FIX_HEADER =
 /** Markdown 章节标题行。 */
 const MD_HEADING = /^\s*#{1,6}\s/;
 
+/** 列表项前缀正则：`-`/`*`/`+` 与 ASCII 编号 `1.`/`1)` 后必须跟空白，绝不能吞掉 `**加粗**`、`*斜体*` 或误把 `0.1ms` 小数点当编号列表；中文 `1、` 保留 `\s*` 兼容。 */
+const AUDIT_ISSUE_LIST_LINE = /^\s*(?:[-*+]\s+|[•·]\s*|\d+[.)]\s+|\d+、\s*)/;
+const AUDIT_ISSUE_MARKER_HEAD = /^\s*(?:[-*+]\s+|[•·]\s*|\d+[.)]\s+|\d+、\s*)/;
+const AUDIT_ISSUE_SECONDARY_BULLET = /^(?:[-*+]\s+|[•·]\s*)/;
+
 /** 审计正文 → 可执行问题条目：
  *  - afterHeaderOnly=true：只取「必须修复的问题」小节内的条目；
  *  - afterHeaderOnly=false（兜底）：取全文的列表行（跳过表格行/标题行）。
@@ -328,13 +333,13 @@ function extractAuditIssues(text: string, afterHeaderOnly: boolean): string[] {
     } else {
       if (MD_HEADING.test(line)) continue;
       // 兜底模式只收明确的列表条目，避免把正文段落当问题。
-      if (!/^\s*(?:[-*•·]|\d+[.)、])\s/.test(line)) continue;
+      if (!AUDIT_ISSUE_LIST_LINE.test(line)) continue;
     }
     if (!capturing) continue;
     if (!line || line.startsWith('|')) continue; // 表格行不是问题条目
     const item = line
-      .replace(/^\s*(?:[-*•·]|\d+[.)、])\s*/, '')
-      .replace(/^[-*•·]\s*/, '')
+      .replace(AUDIT_ISSUE_MARKER_HEAD, '')
+      .replace(AUDIT_ISSUE_SECONDARY_BULLET, '')
       .trim();
     if (!item || item.length <= 4) continue;
     if (!issues.includes(item)) issues.push(item);
