@@ -87,6 +87,7 @@ import type { LanRelayService } from './lanRelay';
 import { ApprovalTracker } from './approvalTracker';
 import { toSessionSummary, pickQueueAttachmentFields, pickQueueSelectionFields } from './settingsProjection';
 import { readRemoteBackgroundCounts, readRemoteRuntimeSnapshot } from './sessionRuntimeMirror';
+import { applySettingsChangedProjection } from './RemoteProjectionSubscriber';
 import { RpcHandler, MAX_SEND_TEXT_CHARS, REMOTE_TERMINAL_PREFIX, type RpcCtx } from './rpcHandler';
 import { WebPushService } from './webPushService';
 import type { DirectUsageRecorder } from '../usage/directUsage';
@@ -286,6 +287,8 @@ export class RemoteService {
   private cronChangedUnsubscribe: (() => void) | undefined;
   /** CronService.onRunsChanged 订阅的取消函数（dispose 摘除）。 */
   private cronRunsChangedUnsubscribe: (() => void) | undefined;
+  /** SettingsStore.onChanged 订阅的取消函数（独立构造未挂 DomainEventBus 时使用，dispose 摘除）。 */
+  private settingsChangedUnsubscribe: (() => void) | undefined;
 
   /** terminal.attach RPC 登记附着（幂等）。 */
   attachTerminal(sessionId: string, terminalId: string): void {
@@ -325,6 +328,7 @@ export class RemoteService {
     });
     for (const item of deps.notifications.list?.() ?? []) this.knownNotificationIds.add(item.id);
     this.webPush.pruneToDevices(new Set(this.registry.list().map((d) => d.deviceId)));
+    const managedSettingsBroadcast = Boolean(deps.domainBusAttached || typeof deps.settings.onChanged === 'function');
     this.rpc = new RpcHandler({
       settings: deps.settings,
       sessions: deps.sessions,
@@ -344,7 +348,14 @@ export class RemoteService {
       application: deps.application,
       xagent: deps.xagent,
       hub: this.hub,
+      managedSettingsBroadcast,
     });
+    if (!deps.domainBusAttached && typeof deps.settings.onChanged === 'function') {
+      this.settingsChangedUnsubscribe = deps.settings.onChanged((next, before) => {
+        deps.onSettingsChanged?.(next);
+        applySettingsChangedProjection(this, before, next);
+      });
+    }
     // 远程终端输出 tap：TerminalService 旁路所有 PTY（含桌面 tab），这里按
     // remote: 前缀过滤后攒批推手机；dispose 时摘除。
     deps.terminal?.setRemoteTap((id, data) => this.ingestTerminalData(id, data));
@@ -532,6 +543,8 @@ export class RemoteService {
     this.cronChangedUnsubscribe = undefined;
     this.cronRunsChangedUnsubscribe?.();
     this.cronRunsChangedUnsubscribe = undefined;
+    this.settingsChangedUnsubscribe?.();
+    this.settingsChangedUnsubscribe = undefined;
     this.offDeviceMetrics?.();
     this.offDeviceMetrics = undefined;
     this.attachedTerminals.clear();

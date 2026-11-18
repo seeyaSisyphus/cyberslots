@@ -251,6 +251,8 @@ export interface RpcDeps {
      *  生产入口 `main/index.ts` 显式注入同一实例。 */
     application?: ApplicationServices;
     xagent?: XAgentRemotePort;
+    /** 为 true 时设置广播与隐藏模型派生副作用由 SettingsStore.onChanged 驱动，跳过 handler 手工双推。 */
+    managedSettingsBroadcast?: boolean;
     }
 
 /** 消息投影语言：选区/批注标记按桌面设置语言复原字面量（发送时即以此语言烘焙）。 */

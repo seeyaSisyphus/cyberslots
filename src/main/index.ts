@@ -41,7 +41,6 @@ import { attachRemoteProjectionSubscriber, initRemoteSafely, registerRemoteIpc, 
 import { createApplicationServices } from './composition/application';
 import { bridgeSessionDomainPort, createDomainEventBus } from './app/domainEventBus';
 import { attachDesktopShellSubscriber } from './app/DesktopShellSubscriber';
-import { toPublicSettings } from './remote/settingsProjection';
 import { warmAntigravityAccountCatalog } from './remote/antigravityAccounts';
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
@@ -909,15 +908,6 @@ function startApp(): void {
       xagent,
       domainBusAttached: true,
       getMainWindow: () => mainWindow,
-      // 手机端改公开设置（settings.update）→ 推给桌面渲染层重载 settings：
-      //  否则桌面持有旧快照，下次写设置（如引擎默认卡片）会把手机端改动整表写回。
-      onSettingsChanged: (next) => {
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.settingsChanged, next);
-        // 硬件告警阈值：手机端改的阈值必须与桌面路径同口径回流监控单例，
-        // 否则「显示已生效、判定未生效」会静默分裂到下次重启（或桌面任意一次写设置）。
-        applyDeviceThresholds(next);
-        antigravityWarmup.onSettingsUpdated();
-      },
     }, (err) => {
       // 远程只是可选能力：初始化失败绝不影响窗口/IPC/定时任务/托盘。
       log.error('remote.init', 'remote init failed; continuing without remote', undefined, err);
@@ -957,12 +947,15 @@ function startApp(): void {
       onParentSessionClosed: (sessionId) => {
         void xagent?.onParentSessionClosed(sessionId);
       },
+      applyDeviceThresholds,
+      onAntigravityWarmupSettingsUpdated: () => antigravityWarmup.onSettingsUpdated(),
     });
     attachRemoteProjectionSubscriber(domainBus, {
       getRemote: () => remote,
       settings,
       sessions,
     });
+    settings.onChanged((next, before) => domainBus.emit({ type: 'settings.changed', next, before }));
     seedRemoteInitialQueues(remote, settings, sessions.outboxSnapshot());
     antigravityWarmup.onStatusChange((status) => {
       domainBus.emit({ type: 'antigravity.warmupUpdated', status });
@@ -994,20 +987,7 @@ function startApp(): void {
     registerIpc(
       sessions, directUsage, settings, cron, opencodeHost, dshCatalog, terminal, race,
       browser, computer, skillService, pet, webBrowser,
-      // 桌面改设置 → 与手机 RPC 路径同口径广播（渲染层经 onSettingsChanged 重载，
-      // 在线手机端经 settings.updated 覆盖权威投影）。两条写入路径共用同一真源。
-      // `before` 用于「派生投影是否需重算」的 before/after 判定（模型展示黑名单：
-      // 目录缓存与各会话 runtime 都由它派生，漏了就会出现「桌面改了、手机端不更新」）。
-      (next, before) => {
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.settingsChanged, next);
-        // 派生投影的副作用与手机 RPC 同一条链（remote 未启用时自然 no-op；
-        // `before` 缺省时被调方自身容忍，见 applyHiddenModelsSideEffects 注释）。
-        remote?.onSettingsApplied(before, next);
-        remote?.push('settings.updated', toPublicSettings(next));
-        // 硬件告警阈值：随设置广播回流到监控单例（热更新，下一拍生效）。
-        applyDeviceThresholds(next);
-        antigravityWarmup.onSettingsUpdated();
-      },
+      undefined, // 设置变更广播统一经 SettingsStore.onChanged → domainBus → 平行订阅器下发
       // 排队引擎 CLI 升级的终态 → 渲染层（排队期用户可能已离开设置页，
       // 不能只靠他回来重拉；主窗销毁/未创建时静默丢弃）。
       (outcome) => {

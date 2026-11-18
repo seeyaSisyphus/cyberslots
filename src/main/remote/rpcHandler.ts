@@ -521,8 +521,10 @@ export class RpcHandler {
     // 同一实现；这里只保留 RPC 专属的派生投影副作用（目录缓存作废 + runtime 重推）
     // 与跨端广播。before 必须取服务返回的权威前值，不得用本地快照替代。
     const { before, next } = this.applications().settings.update(sanitized);
-    this.applyHiddenModelsSideEffects(before, next);
-    this.broadcastSettings(next);
+    if (!this.deps.managedSettingsBroadcast) {
+      this.applyHiddenModelsSideEffects(before, next);
+      this.broadcastSettings(next);
+    }
     return toPublicSettings(next);
   }
 
@@ -561,6 +563,7 @@ export class RpcHandler {
    *  会话被降级按 cwd 归进「Projects」，工作区自定义名字随之消失；手机端同样
    *  会拿着旧快照继续渲染 / 回写。 */
   private broadcastSettings(next: AppSettings): void {
+    if (this.deps.managedSettingsBroadcast) return;
     this.deps.onSettingsChanged?.(next);
     this.deps.service.push('settings.updated', toPublicSettings(next));
   }

@@ -561,8 +561,17 @@ export class SettingsStore {
   private identity: RemoteIdentity | undefined;
   private settingsCorrupt = false;
   private identityCorrupt = false;
+  private readonly changeListeners = new Set<(next: AppSettings, before: AppSettings) => void>();
 
   constructor(private readonly dir = app.getPath('userData')) {}
+
+  /** 订阅 settings 持久化变更（仅真实变化时同步触发）。 */
+  onChanged(listener: (next: AppSettings, before: AppSettings) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
 
   private get file(): string {
     return join(this.dir, 'settings.json');
@@ -662,6 +671,7 @@ export class SettingsStore {
   }
 
   set(patch: Partial<AppSettings>): AppSettings {
+    const before = this.get();
     // 退役引擎 id 归一必须**先于**任何 merge/sanitize：后者按 ENGINE_IDS 白名单
     // 丢弃未知引擎，归一晚了就是静默落空（见该函数的注释）。
     patch = normalizeLegacyEngineIdsInPatch(patch);
@@ -743,9 +753,18 @@ export class SettingsStore {
         this.persistIdentity();
       }
     }
-    const next = { ...this.get(), ...clean };
+    const next = { ...before, ...clean };
     this.persist(next);
     this.cached = next;
+    if (this.changeListeners.size > 0 && JSON.stringify(before) !== JSON.stringify(next)) {
+      for (const listener of [...this.changeListeners]) {
+        try {
+          listener(next, before);
+        } catch (err) {
+          log.warn('settings', 'settings onChanged listener failed', undefined, err);
+        }
+      }
+    }
     return next;
   }
 

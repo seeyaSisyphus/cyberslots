@@ -9,10 +9,11 @@
 import { projectQueuedAttachments } from '@shared/mobileAttachmentPolicy';
 import { isRemoteEventVisible, type RemoteQueueConsumedItem, type RemoteQueuedItem } from '@shared/remote';
 import { toRemoteSelectionRefs } from '@shared/selectionChips';
-import type { QueuedMessage, SessionMeta } from '@shared/types';
+import type { AppSettings, QueuedMessage, SessionMeta } from '@shared/types';
 import type { DomainEventBus } from '../app/domainEventBus';
 import type { SettingsStore } from '../config/settings';
 import type { RemoteService } from './remoteService';
+import { toPublicSettings } from './settingsProjection';
 
 export interface RemoteProjectionSessionsPort {
   metaOf(sessionId: string): SessionMeta | undefined;
@@ -46,6 +47,21 @@ export function toRemoteQueueConsumedItem(item: QueuedMessage, lang: 'zh' | 'en'
     ...(selRefs ? { selections: selRefs } : {}),
     ...(item.goal ? { goal: true } : {}),
   };
+}
+
+/** 设置变更的远端白名单差集投影：先触发隐藏模型派生副作用，再以 `toPublicSettings` 差集决定是否广播。 */
+export function applySettingsChangedProjection(
+  remote: RemoteService | undefined,
+  before: AppSettings,
+  next: AppSettings,
+): void {
+  if (!remote) return;
+  remote.onSettingsApplied(before, next);
+  const beforePublic = toPublicSettings(before);
+  const nextPublic = toPublicSettings(next);
+  if (JSON.stringify(beforePublic) !== JSON.stringify(nextPublic)) {
+    remote.push('settings.updated', nextPublic);
+  }
 }
 
 /** 将主进程领域事件同步投影到 RemoteService；remote 未启用时安全退化为 no-op。 */
@@ -120,6 +136,9 @@ export function attachRemoteProjectionSubscriber(
       const remote = deps.getRemote();
       if (!remote) return;
       remote.push('antigravity.warmup', status);
+    }),
+    bus.on('settings.changed', ({ next, before }) => {
+      applySettingsChangedProjection(deps.getRemote(), before, next);
     }),
   ];
   return () => {

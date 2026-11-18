@@ -113,6 +113,10 @@ describe('remoteProjectionIsolation — Phase 0 领域事件与设置投影隔�
     expect(pushed.some((p) => p.method === 'settings.updated')).toBe(true);
 
     pushed.length = 0;
+    await screencastCfg!(null, { enabled: false });
+    expect(pushed.some((p) => p.method === 'settings.updated')).toBe(true);
+
+    pushed.length = 0;
     await screencastCfg!(null, { enabled: true });
     expect(pushed.some((p) => p.method === 'settings.updated')).toBe(true);
   });

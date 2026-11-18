@@ -6,6 +6,9 @@
  *  4) `DesktopShellSubscriber` 与 `RemoteProjectionSubscriber` 平行消费与 XAgent 可见性过滤；
  *  5) `wireClearField` 产生显式 `null` 哨兵（BP-REMOTE-002）。
  */
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const logSpy = vi.hoisted(() => ({
@@ -17,13 +20,15 @@ const logSpy = vi.hoisted(() => ({
 
 vi.mock('electron', () => ({
   app: { getPath: () => '/tmp/cyberslots-bus-test' },
+  safeStorage: { isEncryptionAvailable: () => false },
 }));
 vi.mock('../log/logger', () => ({ log: logSpy }));
 
+import { defaultAntigravityWarmupSettings } from '@shared/antigravityWarmup';
 import { IPC } from '@shared/ipc';
 import type { EngineEventEnvelope, QueuedMessage, SessionMeta, SubagentApplyStatus } from '@shared/types';
 import { createDomainEventPort } from '../engine/session/domainEventPort';
-import type { SettingsStore } from '../config/settings';
+import { SettingsStore } from '../config/settings';
 import type { RemoteService } from '../remote/remoteService';
 import {
   attachRemoteProjectionSubscriber,
@@ -232,5 +237,101 @@ describe('domainEventBus', () => {
     const clearWire = JSON.parse(JSON.stringify(wireClearField('modelLabel'))) as Record<string, unknown>;
     expect(Object.hasOwn(clearWire, 'modelLabel')).toBe(true);
     expect(clearWire.modelLabel).toBeNull();
+  });
+
+  it('settings.changed：DesktopShellSubscriber 过滤内部键与心跳，RemoteProjectionSubscriber 走 toPublicSettings 差集守卫', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-bus-settings-'));
+    try {
+      const store = new SettingsStore(dir);
+      const bus = createDomainEventBus();
+      const desktopSent: unknown[] = [];
+      const thresholdsApplied: number[] = [];
+      const warmupUpdated = vi.fn();
+      const remotePushed: Array<{ method: string; params: unknown }> = [];
+      const onSettingsApplied = vi.fn();
+
+      const desktopPort: DesktopShellPort = {
+        send: (ch, ...args) => desktopSent.push([ch, ...args]),
+        listMetasForBroadcast: () => [],
+        listCronTasks: () => [],
+        listCronRuns: () => [],
+        refreshTrayMenu: vi.fn(),
+        syncPetStatus: vi.fn(),
+        markNotificationReadForRequest: vi.fn(),
+        markNotificationReadForKind: vi.fn(),
+        markNotificationReadForSession: vi.fn(),
+        applyDeviceThresholds: (next) => thresholdsApplied.push(next.deviceMonitor.thresholdPercent),
+        onAntigravityWarmupSettingsUpdated: warmupUpdated,
+      };
+      const fakeRemote = {
+        onSettingsApplied,
+        push: (method: string, params: unknown) => remotePushed.push({ method, params }),
+      } as unknown as RemoteService;
+
+      attachDesktopShellSubscriber(bus, desktopPort);
+      attachRemoteProjectionSubscriber(bus, {
+        getRemote: () => fakeRemote,
+        settings: store,
+        sessions: { metaOf: () => undefined, outboxSnapshot: () => ({}) },
+      });
+
+      const base = store.get();
+      const withBounds = { ...base, windowBounds: { width: 1200, height: 800, x: 5, y: 6 } };
+      const withPet = { ...withBounds, petPos: { x: 100, y: 200 } };
+      const withDev1 = {
+        ...withPet,
+        remote: {
+          enabled: false,
+          relayUrl: '',
+          hostId: '',
+          hostSecretEncrypted: '',
+          deviceTrustHours: 168,
+          devices: [{ deviceId: 'd1', deviceName: 'P', tokenHash: 'h', pairedAt: 1, lastSeenAt: 10 }],
+        },
+      };
+      const withDevHeartbeat = {
+        ...withDev1,
+        remote: {
+          ...withDev1.remote,
+          devices: [{ deviceId: 'd1', deviceName: 'P', tokenHash: 'h', pairedAt: 1, lastSeenAt: 9999 }],
+        },
+      };
+
+      // 纯内部字段与设备心跳变更：桌面与远端均零广播
+      bus.emit({ type: 'settings.changed', before: base, next: withBounds });
+      bus.emit({ type: 'settings.changed', before: withBounds, next: withPet });
+      bus.emit({ type: 'settings.changed', before: withDev1, next: withDevHeartbeat });
+      expect(desktopSent).toEqual([]);
+      expect(thresholdsApplied).toEqual([]);
+      expect(warmupUpdated).not.toHaveBeenCalled();
+      expect(remotePushed).toEqual([]);
+
+      // 桌面内部字段（skills）：桌面收到 IPC.settingsChanged，但不无谓重算阈值/预热，远端不推 settings.updated
+      const withSkill = { ...base, skills: [{ id: 's1', name: 's1', path: '/tmp/s1', targets: [] }] } as unknown as typeof base;
+      bus.emit({ type: 'settings.changed', before: base, next: withSkill });
+      expect(desktopSent).toHaveLength(1);
+      expect(desktopSent[0]).toEqual([IPC.settingsChanged, withSkill]);
+      expect(thresholdsApplied).toEqual([]);
+      expect(warmupUpdated).not.toHaveBeenCalled();
+      expect(remotePushed).toEqual([]);
+
+      // 公开设置变更（deviceMonitor + language + antigravityWarmup）：双端均收到
+      const baseWarmup = base.antigravityWarmup ?? defaultAntigravityWarmupSettings();
+      const withPublic = {
+        ...base,
+        language: 'en' as const,
+        deviceMonitor: { thresholdPercent: 75, minDurationSec: 30 },
+        antigravityWarmup: { ...baseWarmup, enabled: !baseWarmup.enabled },
+      };
+      bus.emit({ type: 'settings.changed', before: base, next: withPublic });
+      expect(desktopSent).toHaveLength(2);
+      expect(thresholdsApplied).toEqual([75]);
+      expect(warmupUpdated).toHaveBeenCalledTimes(1);
+      expect(onSettingsApplied).toHaveBeenCalledWith(base, withPublic);
+      expect(remotePushed).toHaveLength(1);
+      expect(remotePushed[0]!.method).toBe('settings.updated');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

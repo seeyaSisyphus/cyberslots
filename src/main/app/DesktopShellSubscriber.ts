@@ -8,7 +8,7 @@
  * 全部宿主能力经 `DesktopShellPort` 注入。
  */
 import { IPC } from '@shared/ipc';
-import type { CronRun, CronTask, SessionMeta } from '@shared/types';
+import type { AppSettings, CronRun, CronTask, SessionMeta } from '@shared/types';
 import type { DomainEventBus } from './domainEventBus';
 import { log } from '../log/logger';
 
@@ -24,6 +24,22 @@ export interface DesktopShellPort {
   markNotificationReadForSession(sessionId: string): void;
   onParentTurnEnded?(sessionId: string): void;
   onParentSessionClosed?(sessionId: string): void;
+  applyDeviceThresholds?(next: AppSettings): void;
+  onAntigravityWarmupSettingsUpdated?(): void;
+}
+
+/** 剥离纯桌面内部瞬态键（windowBounds / petPos / remote.devices 心跳时间戳），避免高频持久化无谓广播。 */
+function desktopRelevantSettingsJson(s: AppSettings): string {
+  const { windowBounds: _wb, petPos: _pp, remote, ...rest } = s;
+  const remoteCleaned = remote
+    ? {
+        ...remote,
+        devices: Array.isArray(remote.devices)
+          ? remote.devices.map(({ lastSeenAt: _seen, ...device }) => device)
+          : [],
+      }
+    : undefined;
+  return JSON.stringify({ ...rest, remote: remoteCleaned });
 }
 
 /** 订阅领域事件并执行桌面窗口 / 托盘 / 桌宠 / 通知已读同步。 */
@@ -73,6 +89,19 @@ export function attachDesktopShellSubscriber(
     }),
     bus.on('antigravity.warmupUpdated', ({ status }) => {
       port.send(IPC.antigravityWarmupUpdated, status);
+    }),
+    bus.on('settings.changed', ({ next, before }) => {
+      if (desktopRelevantSettingsJson(before) === desktopRelevantSettingsJson(next)) return;
+      port.send(IPC.settingsChanged, next);
+      if (JSON.stringify(before.deviceMonitor) !== JSON.stringify(next.deviceMonitor)) {
+        port.applyDeviceThresholds?.(next);
+      }
+      if (
+        JSON.stringify(before.antigravityWarmup) !== JSON.stringify(next.antigravityWarmup) ||
+        before.antigravityCliPath !== next.antigravityCliPath
+      ) {
+        port.onAntigravityWarmupSettingsUpdated?.();
+      }
     }),
   ];
   return () => {
