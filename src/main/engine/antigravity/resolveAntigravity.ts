@@ -92,7 +92,6 @@ export function antigravityCliMissing(explicitPath?: string): boolean {
 export function invalidateAntigravityCliPresence(): void {
   presenceCache = undefined;
 }
-
 export function findAntigravityBinary(explicitPath?: string): string | undefined {
   const explicit = explicitPath?.trim();
   if (explicit) {

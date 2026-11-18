@@ -1,14 +1,18 @@
 {
   "eventTypes": [
     "session.status",
-    "commands.update",
     "models.update",
+    "modes.update",
+    "swarm.update",
+    "tower.update",
+    "tower.members",
+    "commands.update",
     "turn.started",
+    "plan.update",
     "usage.update",
     "tool.upsert",
     "permission.request",
     "permission.resolved",
-    "thinking.delta",
     "text.delta",
     "turn.ended"
   ],
@@ -31,7 +35,7 @@
     },
     {
       "status": "in_progress",
-      "toolName": "<text:length=4>",
+      "toolName": "Bash",
       "turnId": 1,
       "type": "tool.upsert"
     },
@@ -60,11 +64,7 @@
     {
       "status": "in_progress",
       "toolKind": "execute",
-      "toolName": "<text:length=4>",
-      "turnId": 1,
-      "type": "tool.upsert"
-    },
-    {
+      "toolName": "Bash",
       "turnId": 1,
       "type": "tool.upsert"
     },
@@ -72,17 +72,12 @@
       "status": "completed",
       "text": "<text:length=14>",
       "toolKind": "execute",
-      "toolName": "<text:length=4>",
+      "toolName": "Bash",
       "turnId": 1,
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=501>",
-      "turnId": 1,
-      "type": "thinking.delta"
-    },
-    {
-      "text": "<text:length=52>",
+      "text": "<text:length=31>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -93,12 +88,12 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 22400,
+        "cachedInputTokens": 22272,
         "contextMax": 1048576,
-        "contextUsed": 21166,
-        "inputTokens": 42094,
-        "outputTokens": 192,
-        "totalTokens": 42286
+        "contextUsed": 21106,
+        "inputTokens": 42125,
+        "outputTokens": 56,
+        "totalTokens": 42181
       }
     },
     {
@@ -112,7 +107,7 @@
       "status": "completed",
       "text": "<text:length=14>",
       "toolKind": "execute",
-      "toolName": "<text:length=4>",
+      "toolName": "Bash",
       "turnId": 1
     },
     {
@@ -129,7 +124,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=52>",
+      "text": "<text:length=31>",
       "turnId": 1
     },
     {
@@ -145,19 +140,13 @@
       "kind": "tool_call",
       "status": "completed",
       "toolKind": "execute",
-      "toolName": "<text:length=4>",
-      "turnId": 1
-    },
-    {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=501>",
+      "toolName": "Bash",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=52>",
+      "text": "<text:length=31>",
       "turnId": 1
     },
     {
@@ -178,57 +167,64 @@
   ],
   "wire": {
     "http": {
+      "GET /api/v1/sessions/<sessionId>": 2,
+      "GET /api/v1/sessions/<sessionId>/goal": 2,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
-      "GET /api/v1/sessions/<sessionId>/status": 2,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/interactions/<interactionId>": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,
       "POST /api/v1/sessions/<sessionId>/prompts": 1
     },
     "recorded": {
-      "ops": {
-        "append": 149,
-        "frame.upsert": 25,
-        "interaction.upsert": 2,
-        "marker.upsert": 2,
-        "prompt.upsert": 3,
-        "step.upsert": 4,
-        "turn.upsert": 3
+      "items": {
+        "assistant_message": 2,
+        "reasoning": 2,
+        "tool_call": 2,
+        "user_message": 1
       },
       "wsIn": {
-        "agent": 4,
+        "agent": 3,
         "event.session.work_changed": 4,
         "goal": 1,
         "interaction": 3,
+        "item.delta": 24,
+        "item.ended": 5,
+        "item.started": 2,
+        "item.updated": 6,
         "session.meta.updated": 1,
-        "task": 2,
+        "task": 4,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 180,
-        "transcript.reset": 1,
+        "turn.ended": 1,
+        "turn.started": 1,
+        "turn.updated": 2,
+        "turns": 1,
         "usage": 4
       }
     },
     "replayed": {
-      "ops": {
-        "frame.upsert": 21,
-        "interaction.upsert": 2,
-        "marker.upsert": 2,
-        "prompt.upsert": 3,
-        "step.upsert": 4,
-        "turn.upsert": 3
+      "items": {
+        "assistant_message": 2,
+        "reasoning": 2,
+        "tool_call": 2,
+        "user_message": 1
       },
       "wsIn": {
-        "agent": 4,
+        "agent": 3,
         "event.session.work_changed": 4,
         "goal": 1,
         "interaction": 3,
+        "item.ended": 5,
+        "item.started": 2,
+        "item.updated": 6,
         "session.meta.updated": 1,
-        "task": 2,
+        "task": 4,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 180,
-        "transcript.reset": 1,
+        "turn.ended": 1,
+        "turn.started": 1,
+        "turn.updated": 2,
+        "turns": 1,
         "usage": 4
       }
     }

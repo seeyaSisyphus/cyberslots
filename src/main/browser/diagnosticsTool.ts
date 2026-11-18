@@ -67,7 +67,7 @@ export const GET_ISSUES_TOOL_DEF: BrowserToolDef = {
   name: "get_issues",
   tier: "read",
   description:
-    "Read browser DevTools Audits issues (Cookie issues, MixedContent, CORS errors, CSP violations, Deprecation notices) collected via CDP Audits domain. URLs are redacted.",
+    "Read browser-native DevTools Audits evidence (Cookie, MixedContent, CORS, CSP, deprecations) collected via CDP. Use after failed API/auth flows or audit_page to distinguish platform/security issues from product rendering defects. URLs are redacted.",
   inputSchema: {
     type: "object",
     properties: {

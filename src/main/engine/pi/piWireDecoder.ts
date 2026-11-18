@@ -16,14 +16,18 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import {
+  classifyInboundFrame,
   mergeDecodeResults,
+  reduceTurnSettlement,
   type CanonicalFrame,
   type CanonicalToolUpsertFrame,
   type ProtocolIssue,
   type PureWireDecoder,
+  type TurnBackgroundKind,
   type WireDecodeResult,
 } from '../ir';
 import { piToolStartContent } from './piAdapterInputs';
+import { PI_EVENT_CATALOG, PI_STATELESS_NOOP_TELEMETRY } from './dialect';
 import {
   isPiExtensionUIRequest,
   isPiResponse,
@@ -36,7 +40,6 @@ import {
   type PiExtensionUIRequest,
   type PiFrame,
 } from './piProtocol';
-import { buildPiTurnEnd, type PiBackgroundKind } from './piTurnEnd';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -193,6 +196,8 @@ export function decodePiErrorFrame(input: {
   };
 }
 
+export type PiBackgroundKind = TurnBackgroundKind;
+
 export function decodePiTurnEndFrame(input: {
   turnId: number;
   stopReason: string;
@@ -201,7 +206,52 @@ export function decodePiTurnEndFrame(input: {
   backgroundKind?: PiBackgroundKind;
   now: number;
 }): CanonicalFrame {
-  return buildPiTurnEnd(input);
+  const piTurnProfile = {
+    quietWindowMs: 2_000,
+    selfResumedQuietMs: 0,
+    noOpVerifyMs: 45_000,
+    supportsSpontaneousTurns: true,
+    spontaneousStopReason: 'background' as const,
+    continuationFlagMode: 'spontaneous' as const,
+    supportsNoOpReplayGuard: false,
+    watchdogKillStopReason: 'error' as const,
+    settleOpenQuestionsOnTurnEnd: false,
+    spontaneousShowStats: false,
+    keepDurationKey: true,
+    keepUsageKey: true,
+  };
+  const active = reduceTurnSettlement(
+    {
+      nextTurnId: Math.max(0, input.turnId - 1),
+      activeTurn: {
+        turnId: input.turnId,
+        origin: input.backgroundKind ? 'background' : 'user',
+        startedAtMs: input.turnStartAt ?? 0,
+        keepDurationKey: true,
+        ...(input.backgroundKind !== undefined ? { backgroundKind: input.backgroundKind } : {}),
+      },
+      settledTurnIds: [],
+      cancelRequested: false,
+      turnHadError: false,
+      pendingBackgroundKind: undefined,
+      disposed: false,
+    },
+    {
+      kind: 'turn.settlement',
+      op: 'turn-finished',
+      turnId: input.turnId,
+      stopReason: input.stopReason,
+      usage: input.usage,
+      showStats: false,
+      ...(input.backgroundKind !== undefined ? { backgroundKind: input.backgroundKind } : {}),
+      durationMs: input.turnStartAt ? input.now - input.turnStartAt : undefined,
+      emitIdle: false,
+    },
+    piTurnProfile,
+    input.now,
+  );
+  const turnEnd = active.frames.find((f): f is Extract<CanonicalFrame, { kind: 'turn.ended' }> => f.kind === 'turn.ended');
+  return turnEnd!;
 }
 
 export function decodePiStreamDeltaFrame(
@@ -346,23 +396,6 @@ export function decodePiWireRecord(
   return decodePiWireRecordWithIssues(raw, context).frames;
 }
 
-const PI_SAFE_TELEMETRY_EVENTS = new Set([
-  'agent_start',
-  'turn_start',
-  'message_start',
-  'message_end',
-  'queue_update',
-  'thinking_level_changed',
-  'compaction_start',
-  'compaction_end',
-  'summarization_retry_scheduled',
-  'summarization_retry_attempt_start',
-  'summarization_retry_finished',
-  'entry_appended',
-  'session_info_changed',
-  'bash_execution_update',
-]);
-
 function decodePiEventStatelessWithIssues(
   frame: PiEventFrame,
   context: { turnId: number; now?: number; localize: (zh: string, en: string) => string },
@@ -497,17 +530,22 @@ function decodePiEventStatelessWithIssues(
         ],
       };
     }
-    default:
-      if (PI_SAFE_TELEMETRY_EVENTS.has(frame.type)) {
+    default: {
+      if (PI_STATELESS_NOOP_TELEMETRY.has(frame.type)) {
         return {
           frames: [],
           issues: [{ kind: 'safe-ignore', engine: 'pi', detail: `event:${frame.type}`, raw: frame }],
         };
       }
+      const cls = classifyInboundFrame(PI_EVENT_CATALOG, frame.type, frame, {
+        emitSafeIgnoreIssue: true,
+        issueDetail: `event:${String(frame.type)}`,
+      });
       return {
         frames: [],
-        issues: [{ kind: 'unknown', engine: 'pi', detail: `event:${String(frame.type)}`, raw: frame }],
+        issues: [...cls.result.issues.map((issue) => ({ ...issue, raw: frame }))],
       };
+    }
   }
 }
 
@@ -544,3 +582,10 @@ export const decodePiWireResult: PureWireDecoder<unknown, PiWireDecodeContext> =
   const { frames, issues } = decodePiWireRecordWithIssues(raw, context);
   return { intents: frames, issues };
 };
+
+export {
+  decodePiEventInbound,
+  decodePiUiInbound,
+  type PiDecodedEventInbound,
+  type PiDecodedUiInbound,
+} from './dialectInbound';

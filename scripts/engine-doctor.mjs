@@ -48,8 +48,14 @@ import {
   promote as promoteEvidence,
   readLedger,
 } from './engine-evidence.mjs';
-import { buildReport, formatMarkdown } from './engine-wire-diff.mjs';
-import { buildCoverage, coverageSummary } from './engine-scenario-coverage.mjs';
+import { buildReport, buildWireCensusDiff, formatMarkdown, readWireFrames } from './engine-wire-diff.mjs';
+import {
+  buildCoverage,
+  buildNativeCapabilityGaps,
+  checkCapabilityGapRatchet,
+  coverageSummary,
+} from './engine-scenario-coverage.mjs';
+import { scanText } from './engine-fixture-privacy-guard.mjs';
 import { SCENARIO_NAMES } from './engine-wire-recorder.mjs';
 
 export { DIFF_NOISE_LABELS, diffOptionsFor };
@@ -215,6 +221,11 @@ export function parseArgs(argv) {
     status: false,
     acceptStructuralChange: undefined,
     acceptReview: undefined,
+    incident: undefined,
+    promoteIncident: undefined,
+    confirm: undefined,
+    graduate: false,
+    id: undefined,
     json: false,
     failOnVerdict: false,
     selftest: false,
@@ -278,6 +289,12 @@ export function parseArgs(argv) {
     }
     else if (flag === '--write') args.write = true;
     else if (flag === '--json') args.json = true;
+    else if (flag === '--incident') args.incident = argv[++i];
+    else if (flag === '--promote-incident') args.promoteIncident = argv[++i];
+    else if (flag === '--confirm') args.confirm = argv[++i];
+    else if (flag === '--graduate') args.graduate = true;
+    else if (flag === '--probation') args.graduate = false;
+    else if (flag === '--id') args.id = argv[++i];
     else if (flag === '--fail-on-verdict') args.failOnVerdict = true;
     else if (flag === '--selftest') args.selftest = true;
     else if (flag === '--help' || flag === '-h') args.help = true;
@@ -850,7 +867,13 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
           )
       : [];
   // 解析失败（wire 损坏/非法 JSON）永不接受跳过，强制 fail-closed。
-  const blocking = [...parseErrors, ...diffBlocking];
+  const censusUnclassified = report.censusDiff?.unclassifiedFrames ?? [];
+  const censusBlocking =
+    censusUnclassified.length > 0
+      ? [`存在未分类入站帧，必须先在 dialect 目录分类审阅才能晋级：${censusUnclassified.join(', ')}`]
+      : [];
+   // 解析失败（wire 损坏/非法 JSON）永不接受跳过，强制 fail-closed。
+  const blocking = [...parseErrors, ...diffBlocking, ...censusBlocking];
 
   const viewRoot = mkdtempSync(join(tmpdir(), 'cs-doctor-promote-'));
   try {
@@ -884,6 +907,8 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
         manifestLine,
         structural,
         parseErrors,
+        censusDiff: report.censusDiff ?? null,
+        nativeCapabilityGaps: report.nativeCapabilityGaps ?? null,
         blocking,
         evaluationVerdict: report.evaluation?.verdict ?? null,
         nextSteps: [
@@ -902,6 +927,16 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
 
     if (parseErrors.length > 0) {
       throw new Error(`--promote --write 拒绝（fail-closed）：wire 解析失败 ——\n  ${parseErrors.join('\n  ')}`);
+    }
+    if (censusBlocking.length > 0) {
+      throw new Error(
+        `--promote --write 拒绝（未分类帧未审完不得晋级）：${censusUnclassified.join(', ')}`,
+      );
+    }
+    if (report.nativeCapabilityGaps && report.nativeCapabilityGapsRatchetErrors?.length > 0) {
+      throw new Error(
+        `--promote --write 拒绝（native 能力面场景缺口回升）：${report.nativeCapabilityGapsRatchetErrors.join('; ')}`,
+      );
     }
     if (blocking.length > 0) {
       throw new Error(
@@ -952,6 +987,7 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
         ...(reviewReason === undefined ? {} : { reviewReason }),
         ...(anomalyEntry === undefined ? {} : { anomalies: [anomalyEntry] }),
       },
+      probation: args.graduate !== true,
       timeoutSec: args.timeoutSec,
       ...(io.stageExpected === undefined ? {} : { stageExpected: io.stageExpected }),
       ...(io.evalSpawnSync === undefined ? {} : { evalSpawnSync: io.evalSpawnSync }),
@@ -1277,6 +1313,67 @@ export function runDoctor(args, io = {}) {
       throw new Error(
         `场景 ${unverified.join(', ')} 存在差异/异常但强制 --repeat 1 跳过了方差校验，拒绝晋级（去掉 --repeat 1 或加大 --repeat）`,
       );
+    }
+  }
+  const baseFrames = [];
+  const candFrames = [];
+  const incidentFrames = [];
+  const engineSnapDir = join(snapshotsRoot, engine);
+  if (existsSync(engineSnapDir)) {
+    for (const sc of readdirSync(engineSnapDir, { withFileTypes: true })) {
+      if (!sc.isDirectory() || sc.name.startsWith('_')) continue;
+      const wf = join(engineSnapDir, sc.name, 'wire.jsonl');
+      if (existsSync(wf)) {
+        try {
+          baseFrames.push(...readWireFrames(wf).frames);
+        } catch {
+          /* parse error already caught per-scenario */
+        }
+      }
+    }
+    const incDir = join(engineSnapDir, '_incidents');
+    if (existsSync(incDir)) {
+      for (const inc of readdirSync(incDir, { withFileTypes: true })) {
+        if (!inc.isDirectory()) continue;
+        const wf = join(incDir, inc.name, 'wire.jsonl');
+        if (existsSync(wf)) {
+          try {
+            incidentFrames.push(...readWireFrames(wf).frames);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+  }
+  for (const item of scenarios) {
+    if (item.status !== 'recorded') continue;
+    const cw = join(item.output, 'wire.jsonl');
+    if (existsSync(cw)) {
+      try {
+        candFrames.push(...readWireFrames(cw).frames);
+      } catch {
+        /* parse error handled in scenario diff */
+      }
+    }
+  }
+  report.censusDiff = buildWireCensusDiff({
+    engine,
+    baselineFrames: baseFrames,
+    candidateFrames: candFrames,
+    incidentFrames,
+    ...(io.censusKnownTypes ? { knownTypes: io.censusKnownTypes } : {}),
+  });
+  if (snapshotsRoot === SNAPSHOTS || io.capabilityBaseline !== undefined) {
+    const capGaps = buildNativeCapabilityGaps({ snapshotsRoot });
+    report.nativeCapabilityGaps = capGaps;
+    const baseline =
+      io.capabilityBaseline ??
+      (existsSync(join(HERE, 'engine-capability-scenario-baseline.json'))
+        ? JSON.parse(readFileSync(join(HERE, 'engine-capability-scenario-baseline.json'), 'utf8'))
+        : undefined);
+    if (baseline !== undefined) {
+      report.nativeCapabilityGapsRatchetErrors = checkCapabilityGapRatchet(capGaps, baseline);
     }
   }
   // `--promote` 自动绑定语义评估，禁止绕过 eval 直接晋级。
@@ -1613,6 +1710,36 @@ export function formatDoctorMarkdown(report) {
       lines.push(`- 台账条目数：${promotion.ledgerEntries}`);
     }
   }
+  if (report.censusDiff !== undefined) {
+    const cd = report.censusDiff;
+    lines.push(
+      '',
+      '## 帧普查差异（Census Diff）',
+      `- 新增帧类型：${cd.frameTypesAdded.length > 0 ? cd.frameTypesAdded.join(', ') : '无'}`,
+      `- 消失帧类型：${cd.frameTypesRemoved.length > 0 ? cd.frameTypesRemoved.join(', ') : '无'}`,
+      `- 未分类帧（阻断晋级）：${cd.unclassifiedFrames.length > 0 ? cd.unclassifiedFrames.join(', ') : '无'}`,
+      `- 现场独有未覆盖帧：${cd.fieldOnlyUncoveredFrames.length > 0 ? cd.fieldOnlyUncoveredFrames.join(', ') : '无'}`,
+    );
+    const diffKeys = Object.keys(cd.fieldDiffs ?? {});
+    if (diffKeys.length > 0) {
+      lines.push('- 同帧字段变化：');
+      for (const k of diffKeys.slice(0, 20)) {
+        const fd = cd.fieldDiffs[k];
+        lines.push(`  - \`${k}\`：+${fd.addedFields.join(',') || '-'} / -${fd.removedFields.join(',') || '-'}`);
+      }
+    }
+  }
+  if (report.nativeCapabilityGaps !== undefined) {
+    const ng = report.nativeCapabilityGaps;
+    const engCounts = ng.byEngine?.[report.engine];
+    lines.push(
+      '',
+      '## Native 能力面场景缺口',
+      `- 能力面总计：${ng.faceCount} 面；全引擎 native 声明 ${ng.totalNative} 格，已覆盖 ${ng.coveredNative} 格，缺口 ${ng.totalGaps} 格`,
+      ...(engCounts ? [`- 本引擎（${report.engine}）：native=${engCounts.nativeCount} / 已覆盖=${engCounts.coveredCount} / 缺口=${engCounts.gapCount}`] : []),
+      ...((ng.gaps ?? []).filter((g) => g.engine === report.engine).map((g) => `  - 缺口：\`${g.face}\`（mapped=${String(g.mappedScenario ?? 'none')}, reason=${g.reason}）`)),
+    );
+  }
   lines.push(
     '',
     '## 下一步',
@@ -1781,6 +1908,116 @@ export function formatStatusMarkdown(status) {
     lines.push('', `## ${row.engine} 缺项证据`, ...row.missingEvidence.map((item) => `- ${item}`));
   }
   return lines.join('\n');
+}
+export function runIncidentReplay(
+  { incidentDir, timeoutSec = 120 },
+  io = {},
+) {
+  const dir = resolve(incidentDir);
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+    throw new Error(`--incident 目录不存在：${incidentDir}`);
+  }
+  if (!existsSync(join(dir, 'wire.jsonl'))) {
+    throw new Error(`--incident 目录缺少 wire.jsonl：${dir}`);
+  }
+  const tmpDir = mkdtempSync(join(tmpdir(), 'cs-doctor-incident-'));
+  const outPath = join(tmpDir, 'incident-result.json');
+  try {
+    const runSpawn = io.spawnSync ?? spawnSync;
+    const vitestBin = join(ROOT, 'node_modules', '.bin', process.platform === 'win32' ? 'vitest.cmd' : 'vitest');
+    const command = existsSync(vitestBin) ? vitestBin : 'npx';
+    const baseArgs = existsSync(vitestBin) ? [] : ['vitest'];
+    const res = runSpawn(
+      command,
+      [...baseArgs, 'run', 'test/snapshot/incidentRegression.test.ts', '-t', '定向 --incident 回放'],
+      {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          CS_INCIDENT_DIR: dir,
+          CS_INCIDENT_OUT: outPath,
+        },
+        encoding: 'utf8',
+        timeout: timeoutSec * 1000,
+      },
+    );
+    if (res.error) throw res.error;
+    const payload = existsSync(outPath) ? JSON.parse(readFileSync(outPath, 'utf8')) : undefined;
+    if (payload === undefined) {
+      throw new Error(`--incident 回放未产出结果（exit=${String(res.status)}）：${(res.stderr || res.stdout || '').slice(-400)}`);
+    }
+    return payload;
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+export function promoteIncidentFixture({
+  incidentDir,
+  confirm,
+  id,
+  engineOverride,
+  snapshotsRoot = SNAPSHOTS,
+}) {
+  if (typeof confirm !== 'string' || confirm.trim() === '') {
+    throw new Error('--promote-incident 必须经过人工确认：请传 --confirm "<确认理由>"');
+  }
+  const src = resolve(incidentDir);
+  if (!existsSync(src) || !statSync(src).isDirectory()) {
+    throw new Error(`--promote-incident 目录不存在：${incidentDir}`);
+  }
+  const wirePath = join(src, 'wire.jsonl');
+  if (!existsSync(wirePath)) {
+    throw new Error(`--promote-incident 目录缺少 wire.jsonl：${src}`);
+  }
+  const incidentMeta = existsSync(join(src, 'incident.json'))
+    ? JSON.parse(readFileSync(join(src, 'incident.json'), 'utf8'))
+    : {};
+  const snapshotMeta = existsSync(join(src, 'snapshot.json'))
+    ? JSON.parse(readFileSync(join(src, 'snapshot.json'), 'utf8'))
+    : {};
+  const engine = String(engineOverride ?? incidentMeta?.engine ?? snapshotMeta?.engine ?? '').trim();
+  if (!/^[a-z0-9-]+$/.test(engine)) {
+    throw new Error(`--promote-incident 缺少有效引擎名（收到 ${JSON.stringify(engine)}）`);
+  }
+  for (const file of ['wire.jsonl', 'snapshot.json', 'incident.json', 'expected.json']) {
+    const p = join(src, file);
+    if (!existsSync(p)) continue;
+    const hits = scanText(readFileSync(p, 'utf8'));
+    if (hits.length > 0) {
+      const summary = hits.slice(0, 5).map((h) => `${file}:${h.rule}`).join(', ');
+      throw new Error(`--promote-incident 隐私检查未通过（禁止入库未脱敏夹具）：${summary}`);
+    }
+  }
+  const slug = String(id ?? src.split(/[/\\]/).filter(Boolean).pop() ?? 'incident')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .slice(0, 64) || 'incident';
+  const dest = join(snapshotsRoot, engine, '_incidents', slug);
+  mkdirSync(dest, { recursive: true });
+  const wireText = readFileSync(wirePath, 'utf8');
+  writeFileSync(join(dest, 'wire.jsonl'), wireText, 'utf8');
+  const expectedCodes = [...new Set([
+    ...(Array.isArray(incidentMeta?.codes) ? incidentMeta.codes : []),
+    ...(Array.isArray(snapshotMeta?.expectedCodes) ? snapshotMeta.expectedCodes : []),
+  ].filter((c) => typeof c === 'string' && c.trim() !== ''))];
+  const nextSnapshot = {
+    description: snapshotMeta?.description || `Incident regression fixture (${slug})`,
+    ...(snapshotMeta?.engineVersion ? { engineVersion: snapshotMeta.engineVersion } : {}),
+    protocolGen: snapshotMeta?.protocolGen || `${engine}.incident.v1`,
+    source: 'incident',
+    certified: false,
+    nonCertifiedEvidence: true,
+    normalizer: snapshotMeta?.normalizer || `${engine}.incident`,
+    driverType: 'adapter',
+    confirmedReason: confirm.trim(),
+    expectedCodes,
+    promotedAt: new Date().toISOString(),
+  };
+  writeFileSync(join(dest, 'snapshot.json'), `${JSON.stringify(nextSnapshot, null, 2)}\n`, 'utf8');
+  if (existsSync(join(src, 'incident.json'))) {
+    writeFileSync(join(dest, 'incident.json'), readFileSync(join(src, 'incident.json'), 'utf8'), 'utf8');
+  }
+  return { engine, id: slug, dest, source: 'incident', certified: false, expectedCodes };
 }
 
 function selftest() {
@@ -2100,7 +2337,7 @@ function selftest() {
       `${JSON.stringify({
         channel: 'ws',
         direction: 'in',
-        payload: { type: 'demo', n: 1, ...(extra ? { extra: true } : {}) },
+        payload: { type: 'turn.started', n: 1, ...(extra ? { extra: true } : {}) },
       })}\n`;
     const writeMeta = (output, overrides = {}) => {
       writeFileSync(
@@ -2408,7 +2645,7 @@ function selftest() {
       mkdirSync(output, { recursive: true });
       writeFileSync(
         join(output, 'wire.jsonl'),
-        fixtureWire(true) + `${JSON.stringify({ channel: 'ws', direction: 'in', payload: { type: 'usage', n: 1 } })}\n`,
+        fixtureWire(true) + `${JSON.stringify({ channel: 'ws', direction: 'in', payload: { type: 'turn.step.completed', n: 1 } })}\n`,
       );
       writeMeta(output);
       writeFileSync(join(output, 'expected.json'), '{}\n');
@@ -2606,7 +2843,7 @@ function selftest() {
       writeFileSync(
         join(output, 'wire.jsonl'),
         fixtureWire(true) +
-          `${JSON.stringify({ channel: 'ws', direction: 'in', payload: { type: 'usage', n: 1 } })}\n`,
+          `${JSON.stringify({ channel: 'ws', direction: 'in', payload: { type: 'turn.step.completed', n: 1 } })}\n`,
       );
       writeMeta(output);
       writeFileSync(join(output, 'expected.json'), '{}\n');
@@ -2784,7 +3021,7 @@ function selftest() {
     const realLedgerPath = join(featureDir, 'real-ledger.json');
     writeFileSync(realLedgerPath, JSON.stringify({ version: 1, entries: [] }, null, 2));
     const realCertPath = join(featureDir, 'real-cert.ts');
-    writeFileSync(realCertPath, "export const ENGINE_CERTIFIED_VERSIONS = {\n  kimi: ['1.0.0'],\n};\n");
+    writeFileSync(realCertPath, "export const ENGINE_CERTIFIED_VERSIONS = {\n  kimi: ['1.0.0'],\n};\nexport const ENGINE_PROBATION_VERSIONS = {};\n");
     const realPromoted = runDoctor(
       {
         engine: 'kimi',
@@ -2914,6 +3151,150 @@ function selftest() {
     `覆盖总表存在 missing 格：${coverage.summary.missing}（要求了但没有 recorded 夹具）`,
   );
 
+  // --incident 与 --promote-incident 门禁自检（合成夹具，验证真会红）
+  const incDir = mkdtempSync(join(tmpdir(), 'cs-doctor-inc-st-'));
+  try {
+    const bundle = join(incDir, 'bundle');
+    const snapDest = join(incDir, 'snapshots');
+    mkdirSync(bundle, { recursive: true });
+    writeFileSync(join(bundle, 'wire.jsonl'), '{"channel":"rpc","direction":"in","payload":{"type":"turn_end"}}\n');
+    writeFileSync(
+      join(bundle, 'incident.json'),
+      JSON.stringify({ engine: 'pi', trigger: 'invariant-violation', codes: ['turn.ended.duplicate'] }),
+    );
+    let noConfirmBlocked = false;
+    try {
+      promoteIncidentFixture({ incidentDir: bundle, confirm: '', snapshotsRoot: snapDest });
+    } catch (e) {
+      noConfirmBlocked = /人工确认|--confirm/.test(String(e));
+    }
+    assert(noConfirmBlocked, '--promote-incident 缺少 --confirm 必须拒绝');
+
+    const leakBundle = join(incDir, 'leak-bundle');
+    mkdirSync(leakBundle, { recursive: true });
+    writeFileSync(join(leakBundle, 'wire.jsonl'), '{"token":"Bearer secret_abc_1234567890"}\n');
+    writeFileSync(join(leakBundle, 'incident.json'), JSON.stringify({ engine: 'pi', codes: ['unknown'] }));
+    let leakBlocked = false;
+    try {
+      promoteIncidentFixture({ incidentDir: leakBundle, confirm: 'checked', snapshotsRoot: snapDest });
+    } catch (e) {
+      leakBlocked = /隐私检查未通过/.test(String(e));
+    }
+    assert(leakBlocked, '--promote-incident 存在未脱敏凭据必须拒绝');
+
+    const promoted = promoteIncidentFixture({
+      incidentDir: bundle,
+      confirm: 'verified duplicate turn end fix',
+      id: 'dup-turn-end',
+      snapshotsRoot: snapDest,
+    });
+    assert(promoted.source === 'incident', '固化事故夹具 source 必须为 incident');
+    assert(promoted.certified === false, '固化事故夹具绝不可标记为 certified');
+    assert(
+      existsSync(join(snapDest, 'pi', '_incidents', 'dup-turn-end', 'snapshot.json')),
+      '--promote-incident 未写入 _incidents 目录',
+    );
+
+    const replayed = runIncidentReplay(
+      { incidentDir: bundle },
+      {
+        spawnSync: (_cmd, _args, opts) => {
+          writeFileSync(
+            opts.env.CS_INCIDENT_OUT,
+            JSON.stringify({
+              engine: 'pi',
+              incidentDir: opts.env.CS_INCIDENT_DIR,
+              expectedCodes: ['turn.ended.duplicate'],
+              reproducedCodes: ['turn.ended.duplicate'],
+              matchedCodes: ['turn.ended.duplicate'],
+              missingCodes: [],
+              passed: true,
+              runner: 'real-adapter',
+            }),
+          );
+          return { status: 0, stdout: '', stderr: '' };
+        },
+      },
+    );
+    assert(replayed.passed === true && replayed.matchedCodes.includes('turn.ended.duplicate'), '--incident 回放结果异常');
+  } finally {
+    rmSync(incDir, { recursive: true, force: true });
+  }
+
+  // 未分类帧（unclassifiedFrames）即使带 --accept-structural-change 也必须阻断晋级
+  const unclassRoot = mkdtempSync(join(tmpdir(), 'cs-doctor-unclass-'));
+  try {
+    const baseSnap = join(unclassRoot, 'base');
+    mkdirSync(join(baseSnap, 'kimi', 'basic-turn'), { recursive: true });
+    writeFileSync(
+      join(baseSnap, 'kimi', 'basic-turn', 'wire.jsonl'),
+      `${JSON.stringify({ channel: 'ws', direction: 'in', payload: { type: 'turn.started' } })}\n`,
+    );
+    writeFileSync(
+      join(baseSnap, 'kimi', 'basic-turn', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '1.0.0', protocolGen: 'selftest.v1', source: 'recorded', normalizer: 'demo', driverType: 'adapter' }),
+    );
+    const unclassSpawn = (_cmd, argv) => {
+      const output = argv[argv.indexOf('--output') + 1];
+      mkdirSync(output, { recursive: true });
+      writeFileSync(
+        join(output, 'wire.jsonl'),
+        `${JSON.stringify({ channel: 'ws', direction: 'in', payload: { type: 'brand_new_unclassified_frame' } })}\n`,
+      );
+      writeFileSync(
+        join(output, 'snapshot.json'),
+        JSON.stringify({
+          description: 'unclass',
+          engineVersion: '2.0.0',
+          engineVersionSource: 'probe',
+          protocolGen: 'selftest.v1',
+          source: 'recorded',
+          normalizer: 'demo',
+          driverType: 'adapter',
+          recordedAt: '2026-11-12T00:00:00.000Z',
+          configProfile: 'probe-default',
+        }),
+      );
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    let unclassBlocked = false;
+    try {
+      runDoctor(
+        {
+          engine: 'kimi',
+          scenarios: ['basic-turn'],
+          out: join(unclassRoot, 'out'),
+          timeoutSec: 1,
+          promote: true,
+          write: true,
+          acceptStructuralChange: 'attempting bypass over unclassified frame',
+        },
+        {
+          spawnSync: unclassSpawn,
+          snapshotsRoot: baseSnap,
+          evaluate: (evalArgs) => ({
+            overall: { verdict: 'PASS' },
+            verdict: 'PASS',
+            candidateMeta: {
+              engineVersions: ['2.0.0'],
+              engineVersionSources: ['probe'],
+              modelIds: [],
+              configProfiles: ['probe-default'],
+              scenarios: ['basic-turn'],
+              wireSha256: candidateInputSha256(evalArgs.engine, ['basic-turn'], evalArgs.from),
+            },
+            scenarios: [{ scenario: 'basic-turn', drive: 'ok', structural: { skipped: false, verdict: 'CLEAN' } }],
+          }),
+          log: () => {},
+        },
+      );
+    } catch (err) {
+      unclassBlocked = /未分类帧/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(unclassBlocked, '存在未分类帧时即使带 --accept-structural-change 也必须拒绝 --promote --write');
+  } finally {
+    rmSync(unclassRoot, { recursive: true, force: true });
+  }
   console.log('engine-doctor selftest：全部通过');
 }
 
@@ -2932,6 +3313,31 @@ function main() {
     } catch (err) {
       console.error(`engine-doctor selftest 失败：${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
+    }
+  }
+  if (args.incident !== undefined) {
+    try {
+      const result = runIncidentReplay({ incidentDir: args.incident, timeoutSec: args.timeoutSec });
+      console.log(args.json ? JSON.stringify(result, null, 2) : `incident [${result.engine}]: passed=${String(result.passed)} reproduced=${result.reproducedCodes.join(', ') || '-'}`);
+      process.exit(result.passed ? 0 : 1);
+    } catch (err) {
+      console.error(`engine-doctor: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(2);
+    }
+  }
+  if (args.promoteIncident !== undefined) {
+    try {
+      const res = promoteIncidentFixture({
+        incidentDir: args.promoteIncident,
+        confirm: args.confirm,
+        id: args.id,
+        engineOverride: args.engine,
+      });
+      console.log(args.json ? JSON.stringify(res, null, 2) : `promoted non-certified incident fixture: ${res.dest}`);
+      process.exit(0);
+    } catch (err) {
+      console.error(`engine-doctor: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(2);
     }
   }
   if (args.status) {

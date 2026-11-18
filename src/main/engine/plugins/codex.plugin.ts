@@ -6,6 +6,7 @@ import { codexTrusted, codexTrustWrite } from '../../trust/trustDrivers';
 import { codexNativeCodec } from '../codec/codexCodec';
 import { resolveCodexCli } from '../codex/resolveCodex';
 import { readCodexCompaction } from '../compactionReaders';
+import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
 import { codexSubagentOverrideArgsForDir, defaultCwdResumeBlocked } from './subagentHelpers';
 import type { MainEnginePlugin } from './types';
 
@@ -14,6 +15,16 @@ export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
   tier: ENGINE_TIER.codex,
   capability: ENGINE_CAPABILITIES.codex,
   certification: ENGINE_CERTIFIED_VERSIONS.codex,
+  protocolProfile: defineProtocolProfile({
+    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
+    background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 0, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent'] },
+    turnSettlement: { quietWindowMs: 8_000, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
+    usage: { accountingSource: 'delta', rawInputIncludesCache: true, foldSubagentIntoParent: true, allowApproxFallback: false, supportsNegativeResetDetection: true },
+    compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: false, requiresProjectionRefreshAfter: false, openCardMode: 'snapshot', settleCardMode: 'patch', requestPendingWindowMs: 120_000, enrichTitleOnTokenDrop: true },
+    retry: { ownership: 'hybrid', maxEngineAttempts: 3, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: false, noticeMode: 'first-per-chain', settleOpenOnTurnEnd: false },
+    question: { flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: false, clearFlowsOnSettleOpen: true },
+    subagentCard: { cardMode: 'patch', closeDebounceMs: 0, splitCardsSupported: false, defaultBackground: true },
+  }),
   supportsAgentPreset: false,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,
@@ -112,6 +123,7 @@ export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
         ),
         modelInputModalities: codexModelInputModalities,
         turnTimeoutMin: settings.engineTurnTimeoutMin,
+        protocolProfile: resolveProtocolProfile(CODEX_PLUGIN.protocolProfile),
       },
       sink,
     );

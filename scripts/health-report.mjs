@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseTrailers, resolveGitCommonDir } from './lib/gitTrailers.mjs';
-import { bypassLogPath } from './git-hooks/reference-transaction.mjs';
+import { bypassLogPath } from './lib/gitBypass.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -205,6 +205,10 @@ function selftest() {
     const real = generateHealthReport(ROOT);
     assert(real.windows.commits112d >= 2000, `真实仓库 112 天提交数预期 >= 2000，实际 ${real.windows.commits112d}`);
     assert(real.windows.engineDirFixes120d >= 150, `真实仓库 120 天引擎目录修复数预期 >= 150，实际 ${real.windows.engineDirFixes120d}`);
+    const w41to45 = real.windows.weeklyRows.filter((w) => /^2026-W4[1-5]$/.test(w.week));
+    assert(w41to45.length === 5 && w41to45.every((w) => w.fix >= w.feat), `应复现 2026-W41..W45 连续 fix >= feat，实际 ${JSON.stringify(w41to45)}`);
+    const smHotspot = real.hotspots90.find((h) => h.file === 'src/main/engine/SessionManager.ts');
+    assert(Boolean(smHotspot && smHotspot.scopes >= 25), `真实仓库热点应包含 SessionManager.ts（scopes>=25），实际 ${JSON.stringify(smHotspot)}`);
     assert(real.hotspots90.length > 0, '真实仓库热点表不能为空');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -227,6 +231,13 @@ if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
     console.log(JSON.stringify(report, null, 2));
   } else {
     console.log(`[health-report] 112天提交总数: ${report.windows.commits112d}（fix >= feat 周数: ${report.windows.fixGeFeatWeeks}/${report.windows.weeklyRows.length}）`);
+    const recentWeeks = report.windows.weeklyRows.slice(-8);
+    if (recentWeeks.length > 0) {
+      const formatted = recentWeeks
+        .map((w) => `${w.week}:${w.fix}/${w.feat}${w.fix >= w.feat ? '✓' : '·'}`)
+        .join(' ');
+      console.log(`[health-report] 近期周度 fix/feat: ${formatted}`);
+    }
     console.log(`[health-report] 120天引擎目录 fix (src/main/engine/): ${report.windows.engineDirFixes120d}（约 ${report.windows.engineDirFixesPerWeek120d}/周）`);
     console.log(`[health-report] 120天引擎域全口径 fix (含 scope): ${report.windows.engineDomainFixes120d}（约 ${report.windows.engineDomainFixesPerWeek120d}/周）`);
     console.log(`[health-report] 30天恢复/补回类提交（纯补回/误回退口径）: ${report.windows.reapplyCommits30d}（含业务词全量: ${report.windows.restoreKeywordCommits30d}）`);

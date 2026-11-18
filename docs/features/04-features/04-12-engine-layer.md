@@ -1,5 +1,24 @@
 # 4.12 引擎层
 
+## 证据-内核架构 P1/P2 收口：方言字典 · `ProtocolProfile` · K1–K7 语义内核 · `FlightRecorder` 与全链回归（2026-11-18，架构升级与 `main` 合入收敛）
+
+**背景与目标**：将 8 引擎（claude / codex / opencode / kimi / omp / dsh / pi / antigravity）从适配器各自手写状态机、裸发 `EngineEvent` 升级为「方言解析层 → 数据化 `ProtocolProfile` → K1–K7 纯语义内核 → `TurnLifecycleKernel` → 三端同源折叠」的可证伪流水线，并将成果合入 `main`（`1d474430`）与 `kimi@2.6.2`（`6eae9f52`）收敛。
+
+**落地**：
+
+- **① 方言字典与漂移普查（`src/main/engine/ir/dialectCatalog.ts`）**：8 引擎各自建设方言目录（如 `src/main/engine/codex/dialect/` 与各引擎 `dialect.ts`）及 `DialectCensusTracker` / `diffDialectCensus`；非测试环境遇无效帧走 `defaultOnInvalidMode` 优雅降级记审计，测试环境 fail-closed 报错；`scripts/engine-lifecycle-bypass-guard.mjs` 扩至 IR 字面量与裸审计棘轮守卫。
+- **② 数据化策略 `ProtocolProfile` 与观察期分级（`src/main/engine/ir/protocolProfile.ts` / `src/main/engine/plugins/*.plugin.ts` / `src/main/engine/semver.ts` / `src/shared/engineCertification.ts`）**：7 大内核差异（`background` / `turnSettlement` / `usage` / `compaction` / `retry` / `question` / `subagentCard`）全部数据化为声明式 Profile，支持按 `semver` 区间求值 `versionOverrides`，内核内零引擎字面量分支；`engineCertification.ts` 补 `ENGINE_PROBATION_VERSIONS` / `certificationStatusFor` 观察期三态。
+- **③ 运行期飞行记录仪 `FlightRecorder`（`src/main/engine/runtimeWire/flightRecorder.ts` / `test/snapshot/incidentRegression.test.ts`）**：观察期与开发构建默认启用有界脱敏内存环形缓冲（正常回合零写盘），命中 6 类异常触发器（`invariant-violation` / `finalize-invariant` / `protocol-issue` / `watchdog-kill` / `adapter-exit` / `user-report`）时原子落盘 `<userData>/engine-wire/<session>-<stamp>/`，可由 `incidentRegression.test.ts` 经真实适配器原样复现。
+- **④ K1–K7 七大纯语义内核落位 8 引擎（`src/main/engine/ir/*Kernel.ts` + `*Kernel.model.test.ts` + `*ShadowParity.test.ts`）**：覆盖 K1 `BackgroundLedger` v2（`backgroundKernel.ts`）、K2 `TurnSettlementKernel`（`turnSettlementKernel.ts`）、K3 `UsageKernel`（`usageKernel.ts`，`turnUsage.ts` 收口为唯一数学真源）、K4 `CompactionKernel`（`compactionKernel.ts`）、K5 `RetryKernel`（`retryKernel.ts`）、K6 `QuestionKernel`（`questionKernel.ts`）与 K7 `SubagentCardKernel`（`subagentCardKernel.ts`）；配 `ShadowDualRunComparator` 与 `fast-check` 属性化模型测试。
+- **⑤ 复合 Journey 与三端折叠校验（`test/snapshot/journey.test.ts` / `test/snapshot/projectionParity.test.ts` / `test/snapshot/replay.ts`）**：`runJourneyPhases` 按能力面裁剪 `edit→background→subagent→question→steer→compact→resume` 串起 8 引擎全阶段回归；`assertBuildStreamProjection` 守住主进程 `messages` 与远程 `remoteMessages` 经 `buildStream` / `buildRenderItems` 的三端同构。
+- **⑥ `main` 合入与契约收敛（`1d474430`）**：完整保留 `main`（`6eae9f52`）Kimi 2.6.2 Conversation v1 14 场景、按 `localTurn` 独立用量、多 `bgTurns` 与 `compact` 分槽、`notification` idle 收尾、`view.turnId` 迟到归属、`turnInvariant` `session.status.activity-after-idle` 与豁免及 recorder/replay 统一门禁；修复 K7 `modelSource` 未定义不回填 `'engine'`、OMP `compactCards.settleOpenOnDispose('omp transport disposed')`（`engineCompatibilityCompact.test.ts` 29/29 通过，仍如实记录 `OMP_NO_TIMEOUT` 无回执已知缺口）、`test/engineParity.guard.ts` 迁至 `usageKernel.ts`、消除 22+ 处测试私有旁路并将 `engine-compatibility-guard` 基线收紧为 132（同类拆搬语义缺口计入 `BP-ENG-014`）。
+
+**关键文件**：`src/main/engine/ir/`、`src/main/engine/plugins/`、`src/main/engine/runtimeWire/flightRecorder.ts`、`src/main/engine/semver.ts`、`src/shared/engineCertification.ts`、`src/main/engine/{claude,codex,opencode,kimi,omp,dsh,pi,antigravity}/`、`test/snapshot/{journey,incidentRegression,projectionParity}.test.ts`。
+
+**验证**：合入提交 `1d474430` 在合并工作树跑 `npm run test:full` **1591 通过 | 2 跳过（1593 文件）、17849 通过 | 25 跳过（17874 用例）**，0 失败；合入 `main` 后主仓 `npm run typecheck` 四段 + 14 项静态守卫通过；定向复跑 IR/P1（22 文件 92 例）、Kimi/不变量/OMP compact（7 文件 335 例）、认证与 parity（2 文件 54 例）、`kapSubagentEvents` 与回归套（4 文件 41 例）及 Antigravity/conformance 前导套（10 文件 460 例）全绿；`engine-lifecycle-bypass-guard`、`engine-scenario-coverage --check`、`engine-evidence`/`engine-candidate-eval`/`engine-wire-recorder` `--selftest`（26/26）全绿。真实 Electron GUI 与 Kimi 2.6.2 真实 CLI **待用户实测**。
+
+**行为口诀**：**「差异全写进 Profile，状态全走 K1–K7 内核；异常靠 FlightRecorder 零写盘自证，合入主线先验全量」**。
+
 ## 引擎 CLI 升级排队永不收口：回合收尾收敛补齐 + 忙闸判据解耦 + 排队留痕（2026-11-11，功能设计遗漏收口，契约 336）
 
 **背景与根因**：用户截图反馈引擎设置页 kimi 一直「排队中（2.5.0 → 2.5.2）」并提示「该引擎有对话正在执行 — 已排队，回合结束后自动升级」，但当时没有任何 kimi 对话在跑；取消后重排仍是 `blockers: 1`。主进程实测（对忙闸下断点读 `LiveSession` 与消息库）定位到挡路者是一条**已归档、`status=idle`** 的 kimi 会话：`adapter` 活着，`starting` / `turnOpen` / `dispatching` / `steer` / `undo` / `goal` / `bgAlive` / `bgPending` 全绿，唯一为真的是「消息库里存在未终态工具卡」——该卡是 17:22:55 的 `TowerPlan`（`toolCallId` 全库只出现 1 次：引擎只发 `tool.call.started`、从未发 result 帧），所属回合 17:31:22 正常 `end_turn`，其后又跑完 69 个回合。
@@ -617,5 +636,26 @@
 - **验证**：`npx vitest run src/main/engine/dsh/dshWireDecoder.test.ts src/main/engine/dsh/DshAdapter.toolResult.test.ts test/snapshot/dsh.replay.test.ts` 全绿。
 
 **行为口诀**：**「退役引擎只读不崩，历史正文照常开；工具结果全文保真，数据层不许动刀」**。
+
+## codex 引擎 `0.167.0` → `0.169.0` 认证晋级：Class A 零适配 + 录制裁具与回放断言收口（2026-11-17，引擎版本跃迁与工具链收口）
+
+**背景与判据**：npm `latest` 已到 `0.169.0`（本机原认证 `0.167.0`），用户要求完成 codex 引擎升级适配。按升级 skill 走 S1→S4：先用 `engine:protocol:diff` 判级，再真机录制、语义评估、单写口晋级。判级结论为 **Class A（纯加性）** —— 方法集合删除 0、`required` 删除 0、属性删除 0、类型变化 0；新增 `configWarning` 通知（`codexTurnStream` 已有 `configWarning` / `warning` / `deprecationNotice` 统一通道）与 `item.moderation`、`turn.items[].moderation`、`params.contentTokenCount`、`thread.attachedToThreadId` 四个可空字段（实测均为 `null`），既有回放与能力面零退化 → **生产代码零改动**，落地集中在「录制裁具 + 回放断言 + 晋级事务」。
+
+**改法（六块）**：
+
+- **① 宿主沙箱前提（本机环境，非代码问题）** —— codex 的 `workspace-write` 文件写入（含模型把 `apply_patch` 写进 shell、被引擎拦成 `item/fileChange` 的那条路径）一律经 bubblewrap + 非特权 user namespace 执行。宿主 AppArmor 限制（`kernel.apparmor_restrict_unprivileged_userns=1`）下 `bwrap: setting up uid map` 直接被拒：`shell` / 审批类场景靠命令升级到沙箱外仍能跑，`edit` 则必然 `Failed to write file`，且**与 codex 版本无关**（同机 `0.167.0` 实测同样失败）。放行 unprivileged userns（`kernel.apparmor_restrict_unprivileged_userns=0`，写入 `/etc/sysctl.d/` 留档；回滚＝删该文件并置回 1）后恢复；这同时修好本机 codex **默认权限档**的文件写入（此前只能切「完全访问」档）。
+- **② `edit` 录制裁具点名真实通道（`scripts/engine-wire-recorder.mjs`）** —— codex 没有独立 native edit 工具，通用提示词会诱发模型在「到底有没有编辑工具」上反复自我怀疑（实测单轮 4000+ reasoning 分片），把上游流拖断成 503/429、`edit` 恒失败。改为 `promptByEngine.codex` 点名 `apply_patch`（引擎仍会拦成 `item/fileChange`，编辑卡路径不变），单轮即完成；selftest 反例锚点钉住「退回通用提示词即红」。
+- **③ `approval` 录制裁具改「越界写 + 提权」（同上）** —— 通用 `echo` 之所以能出审批，只是因为沙箱坏了、每条命令都要升级；沙箱修好后它变成普通 `workspace-write` 执行，场景判「引擎未走审批路径」。改为写 workspace 外绝对路径并 `require_escalated`，让审批由**真实 writable-roots 策略**触发；同样补 selftest 反例。
+- **④ 重试真退避 + `engine-doctor --retry`（`scripts/engine-wire-recorder.mjs` / `scripts/engine-doctor.mjs`）** —— `runWithRetry` 注释写着「带退避」但实现零等待，而 429/503 是**窗口级**故障，零延迟重试只会反复撞同一窗口（实测 4 连败全 429，整轮 13 场景体检白跑）。改为 5s/10s/20s/40s 阶梯（上限 60s，`sleep` 可注入以便自检零等待断言）；doctor 新增 `--retry 0-5` 并透传 recorder（三条反例：带值必传、不带时不得凭空加参、越界拒绝）。
+- **⑤ 回放断言去三类非不变量（`test/snapshot/codex.appServer.replay.test.ts`）** —— ① resume 的 `used` 改为**从录制帧取值**（同一版本三次录制分别 13177 / 13261 / 13350，写死必然每次重录假红），只钉映射口径：`used` 取 `tokenUsage.total.totalTokens`（不是 `last`）、`size` 取 `modelContextWindow`；② 夹具版本号不再在回放里钉死，版本一致性交还 `engineCertification.snapshots` 门禁（钉字面版本会同时堵死 staging refresh 与归档回滚回放两条正路）；③ `system.notice`（引擎告警 / 压缩提示）的**相对位置**由 I/O chunk 边界决定（响应帧 resolve 的 microtask 与紧随其后的通知谁先跑），比对前把两侧 notice 统一提前、条数/内容与其余事件顺序照旧严格比对 —— 实测把约 1/8 的假红压到 0/8。
+- **⑥ 13 场景原子晋级（唯一写口 `engine-doctor --promote --write`）** —— 旧 `0.167.0` 全 13 场景归档到 `test/snapshots/_archive/codex/0.167.0/`（回滚校验 `rollbackCompatible: true`）；新 wire / snapshot 落盘、`expected.json` 在隔离 staging 重算；台账 `0.167.0 → superseded`、`0.169.0 live`（含人工接受理由与逐场景结构计数）；认证清单改 `codex: ['0.169.0']`；覆盖总表 13 格版本号同步（112 格 drift=0）。
+
+**关键文件**：`scripts/engine-wire-recorder.mjs`、`scripts/engine-recorders/selftest.mjs`、`scripts/engine-wire-recorder.test.ts`、`scripts/engine-doctor.mjs`、`test/snapshot/codex.appServer.replay.test.ts`、`test/snapshots/codex/**`、`test/snapshots/_archive/codex/0.167.0/**`、`scripts/engine-certification-ledger.json`、`src/shared/engineCertification.ts`、`scripts/engine-scenario-coverage.json`。
+
+**验证**：`npm run typecheck` **exit 0**（node/web/mobile 全链）；codex 回放 **26 例**全绿（连跑 3 轮 0 失败）、`engineCertification.snapshots` **22 例**、`engineCapabilityEmitParity` **11 例**、`engineScenarioCoverage` / `engineTiers`、`productionComposition -t codex` **3 例**全绿；`engine-wire-recorder` / `engine-doctor`（25 例）/ `engine-candidate-eval` / `engine-evidence` 四个 `--selftest` 全绿；`verify:artifacts`、`engine:lifecycle:guard`、夹具隐私守卫与覆盖总表 `--check` 通过。按契约 417 **未跑全量**。**待用户实测**：设置 → 引擎版本与更新 → codex 应显示 `0.169.0` 可升级 → 执行升级 → 普通对话、一次文件编辑、一次审批、一个子代理均正常。
+
+**边界（非本任务）**：`node scripts/run-gates.mjs engine-upgrade --engine codex` 仍有两条红，均属并行会话在途改动 —— `engine-compatibility-guard` 的 22 条新增私有旁路全部落在 `SessionManager.antigravity.test.ts` / `AntigravityAdapter.continuation.test.ts`；`productionComposition` 的 `kimi/basic-turn` 在上一提交即已失败。
+
+**行为口诀**：**「Class A 不碰适配器；录制点名真实通道；断言只钉语义不变量；13 场景零方差才晋级」**。
 
 > [← 返回总览](../index.md)

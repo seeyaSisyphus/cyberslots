@@ -10,9 +10,10 @@
  *  · `user_message(placement='steer')` 与主线 `turn.step.completed` 驱动 steer 边界。
  */
 import type { GoalInfo } from '@shared/types';
-import { StepRetryLedger, type StepRetryPhase } from '../lifecycle/retryChain';
+import { RetryKernelController, type CanonicalFrame, type RetryKernelProfile } from '../ir';
 
 import { asRecord, type KapAuditSummary, type KapLeafLogger } from './kapCommon';
+import { isKapToolInteractionResolved } from './kimiWireDecoder';
 import type {
   KapConvAgentState,
   KapStoredTurn,
@@ -100,7 +101,19 @@ export interface KapTranscriptIngressDeps {
   onChildAgentDiscovered?(agentId: string): void;
   /** 本地前台回合判据：idle/reconnect 差分不得误收前台 active 回合。 */
   isForegroundTurn?(localTurn: number): boolean;
+  retryProfile?: RetryKernelProfile;
 }
+
+const DEFAULT_KIMI_RETRY_PROFILE: RetryKernelProfile = {
+  ownership: 'engine-frames',
+  maxEngineAttempts: 5,
+  supportsCancelRetry: false,
+  retryableStopReasons: ['error'],
+  emitsRetryFrames: true,
+  noticeMode: 'first-per-chain',
+  settleOpenOnTurnEnd: false,
+  defaultMaxAttempts: 5,
+};
 
 // ------------------------------------------------------------------ 常量
 
@@ -265,7 +278,7 @@ export function goalToLegacySnapshot(goal: GoalInfo | null): Record<string, unkn
   };
 }
 
-export type KapRetryPhase = StepRetryPhase;
+export type KapRetryPhase = 'waiting' | 'active' | 'recovered' | 'exhausted' | 'cancelled';
 
 export function mapTurnOutcomeToReason(
   outcome: ConversationTurnHeader['outcome'],
@@ -379,8 +392,7 @@ export interface AgentProjection {
   modes?: { plan: boolean; swarm: boolean; tower: boolean };
   model?: string;
   permission?: string;
-  retries: StepRetryLedger;
-  retryNotices: Set<string>;
+  retryKernel: RetryKernelController;
   turnErrors: Set<string>;
   recentErrors: Set<string>;
   resolvedInteractions: Set<string>;
@@ -395,7 +407,7 @@ export interface AgentProjection {
   compactionActive: boolean;
 }
 
-function newProjection(): AgentProjection {
+function newProjection(retryKernel: RetryKernelController): AgentProjection {
   return {
     startedTurns: new Map(),
     endedTurns: new Set(),
@@ -408,8 +420,7 @@ function newProjection(): AgentProjection {
     toolProgress: new Map(),
     promptTerminal: new Set(),
     steerSeen: new Set(),
-    retries: new StepRetryLedger(),
-    retryNotices: new Set(),
+    retryKernel,
     turnErrors: new Set(),
     recentErrors: new Set(),
     resolvedInteractions: new Set(),
@@ -511,6 +522,7 @@ export abstract class KapTranscriptIngressBase {
     extra: KapSubagentTerminalExtra,
   ): void;
   protected abstract settleIdleTurns(agentId: string): void;
+  protected abstract hasNonUserLiveTurn(agentId: string): boolean;
   protected abstract flushPendingSpawns(now: number, forceDue: boolean): void;
 
   // ---------------------------------------------------------------- Conversation v1 入口
@@ -743,12 +755,12 @@ export abstract class KapTranscriptIngressBase {
         },
         since: isoMs(eventCreatedAt),
       });
-    } else if (proj.retries.hasStep(rStepId)) {
+    } else if (proj.retryKernel.getByStep(rStepId)) {
       this.startRetry(agentId, proj, rStepId);
     }
     if (step) {
       this.emitStepUsage(agentId, proj, turnId, step);
-      if (step.outcome === 'completed' && proj.retries.hasStep(rStepId)) {
+      if (step.outcome === 'completed' && proj.retryKernel.getByStep(rStepId)) {
         this.recoverRetry(agentId, proj, rStepId);
       }
     }
@@ -954,7 +966,7 @@ export abstract class KapTranscriptIngressBase {
       if (Array.isArray(item.agent_refs) && item.agent_refs.length > 0) {
         this.recordToolAgentRefs(agentId, item.item_id, item.agent_refs, asRecord(item.display), discoverChild);
       }
-      if (item.interaction_id && (item.status === 'ended' || item.stage === 'executing')) {
+      if (item.interaction_id && isKapToolInteractionResolved(item)) {
         this.resolveInteractionOnce(agentId, item.interaction_id);
       }
     }
@@ -1149,10 +1161,10 @@ export abstract class KapTranscriptIngressBase {
 
     this.ensureStarted(agentId, turnId);
     const rStepId = retryStepIdOf(turnId);
-    if (proj.retries.hasStep(rStepId)) this.startRetry(agentId, proj, rStepId);
+    if (proj.retryKernel.getByStep(rStepId)) this.startRetry(agentId, proj, rStepId);
 
     if (item.type === 'assistant_message' || item.type === 'reasoning') {
-      this.projectTextItem(agentId, proj, item);
+      this.projectTextItem(agentId, turnId, proj, item);
       return;
     }
     if (item.type === 'tool_call') {
@@ -1209,6 +1221,7 @@ export abstract class KapTranscriptIngressBase {
 
   private projectTextItem(
     agentId: string,
+    turnId: string,
     proj: AgentProjection,
     item: Extract<ConversationItem, { type: 'assistant_message' | 'reasoning' }>,
   ): void {
@@ -1223,6 +1236,7 @@ export abstract class KapTranscriptIngressBase {
         proj.frameLastText.set(item.item_id, committed);
         this.route(agentId, item.type === 'reasoning' ? 'thinking.delta' : 'assistant.delta', {
           agentId,
+          turnId: this.ordinal(agentId, turnId),
           delta,
         });
       }
@@ -1251,7 +1265,7 @@ export abstract class KapTranscriptIngressBase {
     const displayKind = strOf(display?.kind);
     if (item.name === 'TodoList' || displayKind === 'todo_list') return;
 
-    if (item.interaction_id && (item.status === 'ended' || item.stage === 'executing')) {
+    if (item.interaction_id && isKapToolInteractionResolved(item)) {
       this.resolveInteractionOnce(agentId, item.interaction_id);
     }
     const hadRefs = Array.isArray(item.agent_refs) && item.agent_refs.length > 0;
@@ -1379,8 +1393,7 @@ export abstract class KapTranscriptIngressBase {
     if (next.status === 'running') {
       proj.idleGraceAt = undefined;
     } else if (next.status === 'idle') {
-      const hasNonUserLive = [...proj.startedTurns.values()].some((t) => t.originKind !== 'user');
-      if (hasNonUserLive) proj.idleGraceAt = this.now() + IDLE_SETTLE_GRACE_MS;
+      if (this.hasNonUserLiveTurn(agentId)) proj.idleGraceAt = this.now() + IDLE_SETTLE_GRACE_MS;
     }
   }
 
@@ -1536,11 +1549,18 @@ export abstract class KapTranscriptIngressBase {
   protected projection(agentId: string): AgentProjection {
     let proj = this.agents.get(agentId);
     if (!proj) {
-      proj = newProjection();
+      const retryKernel = new RetryKernelController(
+        this.deps.retryProfile ?? DEFAULT_KIMI_RETRY_PROFILE,
+        (frame) => this.handleRetryKernelFrame(frame),
+        { clock: { now: () => this.now() } },
+      );
+      proj = newProjection(retryKernel);
       this.agents.set(agentId, proj);
     }
     return proj;
   }
+
+  protected abstract handleRetryKernelFrame(frame: CanonicalFrame): void;
 
   protected sessionMatches(sessionId: string | undefined): boolean {
     return sessionId !== undefined && sessionId === this.deps.sessionId();

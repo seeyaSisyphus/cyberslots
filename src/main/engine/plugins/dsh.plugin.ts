@@ -6,6 +6,7 @@ import { dshNativeCodec } from '../codec/dshCodec';
 import { readDshCompaction } from '../compactionReaders';
 import { buildDshTranscript } from '../dsh/dshTranscript';
 import { resolveDshCliForUpdate } from '../dsh/resolveDsh';
+import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
 import { catalogEntryBySlug } from '../modelContextWindow';
 import { DSH_TRANSCRIPT_MAX_MESSAGES, DSH_TRANSCRIPT_TAIL_ENTRIES } from '../session/sessionTypes';
 import { defaultCwdResumeBlocked } from './subagentHelpers';
@@ -16,6 +17,21 @@ export const DSH_PLUGIN: MainEnginePlugin<'dsh'> = {
   tier: ENGINE_TIER.dsh,
   capability: ENGINE_CAPABILITIES.dsh,
   certification: ENGINE_CERTIFIED_VERSIONS.dsh,
+  protocolProfile: defineProtocolProfile({
+    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
+    background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'workflow'] },
+    turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
+    usage: { accountingSource: 'step-snapshot', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false, contextResetOnCompaction: true },
+    compaction: { mode: 'slash-execute', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: true, autoCardDedupMax: 16, openCardMode: 'patch', settleCardMode: 'snapshot' },
+    retry: { ownership: 'engine-frames', maxEngineAttempts: 3, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: false, noticeMode: 'first-per-chain', settleOpenOnTurnEnd: false },
+    question: { flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: false, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: false, clearFlowsOnSettleOpen: true },
+    subagentCard: { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false },
+    versionGates: { protocolCompatible: true, nativeHandoverAvailable: true },
+    versionOverrides: [
+      { range: '<0.1.3-alpha.1', patch: { versionGates: { protocolCompatible: false, nativeHandoverAvailable: false } } },
+      { range: '>=0.1.3-alpha.1 <0.1.5-alpha.1', patch: { versionGates: { protocolCompatible: true, nativeHandoverAvailable: false } } },
+    ],
+  }),
   supportsAgentPreset: true,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,
@@ -91,6 +107,7 @@ export const DSH_PLUGIN: MainEnginePlugin<'dsh'> = {
       quietResumeFallback,
       unattended: sessionPolicyFor(meta).unattended,
       turnTimeoutMin: settings.engineTurnTimeoutMin,
+      protocolProfile: resolveProtocolProfile(DSH_PLUGIN.protocolProfile),
     }, hosts.dshHost, sink, hosts.dshCatalog);
   },
 };

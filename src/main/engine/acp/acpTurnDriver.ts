@@ -1,8 +1,35 @@
 import type { UsageInfo } from '@shared/types';
-import type { CanonicalLifecycleKernel, TurnLifecycleKernel } from '../ir';
+import {
+  TurnSettlementController,
+  type CanonicalLifecycleKernel,
+  type TurnLifecycleKernel,
+  type TurnSettlementKernelProfile,
+} from '../ir';
 import type { TurnWatchdog } from '../turnWatchdog';
 import type { AcpConfigOptionLike } from './acpWire';
 import type { AcpSessionCore } from './acpSessionCore';
+
+export interface AcpTurnEndMeta {
+  readonly error?: { message: string; code?: string; transient?: boolean; quotaExhausted?: boolean };
+  readonly backgroundPending?: boolean;
+  readonly resolvedModel?: string;
+}
+
+const DEFAULT_ACP_TURN_SETTLEMENT_PROFILE: TurnSettlementKernelProfile = {
+  quietWindowMs: 2_000,
+  selfResumedQuietMs: 30_000,
+  noOpVerifyMs: 45_000,
+  supportsSpontaneousTurns: true,
+  spontaneousStopReason: 'background',
+  continuationFlagMode: 'spontaneous',
+  supportsNoOpReplayGuard: true,
+  spontaneousShowStats: false,
+  keepDurationKey: true,
+  keepUsageKey: false,
+  errorCodeFallbackToMessage: true,
+  watchdogKillStopReason: 'error',
+  settleOpenQuestionsOnTurnEnd: false,
+};
 
 export interface AcpTurnContext {
   readonly turnId: number;
@@ -49,37 +76,64 @@ export interface AcpTurnDriverOptions<
   core: AcpSessionCore<TPerm, TConfigOpt>;
   kernel: TurnLifecycleKernel | CanonicalLifecycleKernel;
   watchdog: TurnWatchdog;
+  turnSettlement?: TurnSettlementKernelProfile;
   plugins?: readonly AcpTurnPlugin[];
   now?: () => number;
-  /** 业务回合结束载荷构建与广播（如错误前缀规则、backgroundPending / resolvedModel）。 */
-  emitTurnEnd?: (ctx: AcpTurnEndContext) => void;
+  /** 回合结束前准备附加元数据（如错误、backgroundPending、resolvedModel 等）。 */
+  prepareTurnEnd?: (ctx: AcpTurnEndContext) => AcpTurnEndMeta | undefined;
   /** 撤销回合内挂起审批。 */
   onCancelPermissions?: (reason: 'turn-end' | 'cancel' | 'dispose') => void;
   onAdoptSelfResumed?: (reason: string, turnId: number) => void;
 }
 
 /**
- * 组合式 ACP 回合驱动（Stage 3B）：
+ * 组合式 ACP 回合驱动（Stage 3B + K2 TurnSettlementKernel）：
  * 统一托管 AG / Qoder 的回合序号、活跃状态、看门狗租约、`AcpSessionCore` 状态复位、
- * `CanonicalLifecycleKernel` 标准起止事件以及可插拔 `TranscriptSyncPlugin` /
- * `BackgroundCommandPlugin` 钩子。
+ * `TurnSettlementController` + `CanonicalLifecycleKernel` 结算事件以及可插拔插件钩子。
  */
 export class AcpTurnDriver<
   TPerm,
   TConfigOpt extends AcpConfigOptionLike = AcpConfigOptionLike,
 > {
-  turnId = 0;
-  turnActive = false;
-  turnStartAt = 0;
-  selfResumed = false;
+  readonly turnSettlement: TurnSettlementController;
 
   private readonly now: () => number;
   private readonly plugins: readonly AcpTurnPlugin[];
-  private turnDone: (() => void) | undefined;
+  private selfResumedCleared = false;
+  private finishing = false;
+
+  get turnId(): number {
+    return this.turnSettlement.turnId;
+  }
+
+  get turnActive(): boolean {
+    return !this.finishing && this.turnSettlement.isTurnActive();
+  }
+
+  get turnStartAt(): number {
+    return this.turnSettlement.startedAtMs;
+  }
+
+  get selfResumed(): boolean {
+    return !this.selfResumedCleared && this.turnSettlement.isSpontaneous();
+  }
+
+  set selfResumed(value: boolean) {
+    this.selfResumedCleared = !value;
+  }
 
   constructor(private readonly opts: AcpTurnDriverOptions<TPerm, TConfigOpt>) {
     this.now = opts.now ?? (() => Date.now());
     this.plugins = opts.plugins ?? [];
+    this.turnSettlement = new TurnSettlementController(
+      opts.turnSettlement ?? DEFAULT_ACP_TURN_SETTLEMENT_PROFILE,
+      opts.kernel,
+      {
+        now: this.now,
+        setTimeout: () => 0,
+        clearTimeout: () => undefined,
+      },
+    );
   }
 
   startTurn(opts?: { selfResumed?: boolean; adoptReason?: string }): number {
@@ -89,40 +143,52 @@ export class AcpTurnDriver<
         plugin.onBeforeTurnStart?.({ selfResumed: isSelfResumed });
       }
     }
-    this.selfResumed = isSelfResumed;
-    this.turnId += 1;
-    this.turnActive = true;
-    this.turnDone = undefined;
-    this.turnStartAt = this.now();
+    this.selfResumedCleared = false;
     this.opts.core.resetTurnState();
 
-    const ctx: AcpTurnContext = {
-      turnId: this.turnId,
-      startedAt: this.turnStartAt,
-      selfResumed: this.selfResumed,
-    };
-    if ('beginPrompt' in this.opts.kernel) {
-      this.opts.kernel.beginPrompt({ turnId: this.turnId });
+    if (isSelfResumed) {
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'spontaneous-started',
+        origin: 'continuation',
+        backgroundKind: 'task',
+      });
     } else {
-      this.opts.kernel.ingest({ kind: 'turn.started', turnId: this.turnId });
-      this.opts.kernel.ingest({ kind: 'session.status', status: 'running' });
+      const nextTurnId = this.turnSettlement.turnId + 1;
+      if ('beginPrompt' in this.opts.kernel) {
+        this.opts.kernel.beginPrompt({ turnId: nextTurnId, emitFrames: false });
+      }
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'prompt-dispatched',
+        turnId: nextTurnId,
+        exactTurnId: true,
+        origin: 'user',
+        keepDurationKey: true,
+      });
     }
+
+    const ctx: AcpTurnContext = {
+      turnId: this.turnSettlement.turnId,
+      startedAt: this.turnSettlement.startedAtMs,
+      selfResumed: isSelfResumed,
+    };
     this.opts.watchdog.arm();
 
     if (isSelfResumed && opts?.adoptReason) {
-      this.opts.onAdoptSelfResumed?.(opts.adoptReason, this.turnId);
+      this.opts.onAdoptSelfResumed?.(opts.adoptReason, ctx.turnId);
     }
     for (const plugin of this.plugins) {
       plugin.onTurnStart?.(ctx);
     }
-    return this.turnId;
+    return ctx.turnId;
   }
 
   markPromptDispatch(): void {
     if (!this.turnActive) return;
     const ctx: AcpTurnContext = {
-      turnId: this.turnId,
-      startedAt: this.turnStartAt,
+      turnId: this.turnSettlement.turnId,
+      startedAt: this.turnSettlement.startedAtMs,
       selfResumed: this.selfResumed,
     };
     for (const plugin of this.plugins) {
@@ -134,66 +200,72 @@ export class AcpTurnDriver<
 
   waitTurnDone(): Promise<void> {
     if (!this.turnActive) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      this.turnDone = resolve;
-    });
+    return this.turnSettlement.createPromptWaiter();
   }
 
   finishTurn(stopReason: string): AcpTurnEndContext | undefined {
-    if (!this.turnActive) return undefined;
-    const turnId = this.turnId;
-    const startedAt = this.turnStartAt;
-    const selfResumed = this.selfResumed;
-    const durationMs = startedAt ? Math.max(0, this.now() - startedAt) : 0;
+    if (this.finishing || !this.turnSettlement.isTurnActive()) return undefined;
+    const turnId = this.turnSettlement.turnId;
+    const startedAt = this.turnSettlement.startedAtMs;
+    const selfResumed = this.turnSettlement.isSpontaneous();
+    const elapsedMs = startedAt > 0 ? Math.max(0, this.now() - startedAt) : 0;
     const usage = this.opts.core.finishTurnUsage();
     const endCtx: AcpTurnEndContext = {
       turnId,
       startedAt,
       selfResumed,
       stopReason,
-      durationMs,
+      durationMs: elapsedMs,
       ...(usage === undefined ? {} : { usage }),
     };
 
-    for (const plugin of this.plugins) {
-      if (plugin.name === 'background-command') {
-        plugin.onBeforeTurnEnd?.(endCtx);
+    this.finishing = true;
+    try {
+      for (const plugin of this.plugins) {
+        if (plugin.name === 'background-command') {
+          plugin.onBeforeTurnEnd?.(endCtx);
+        }
       }
-    }
 
-    // 状态切换先于任何外部事件，防止回调重入
-    const done = this.turnDone;
-    this.turnDone = undefined;
-    this.turnActive = false;
-    this.selfResumed = false;
-    this.opts.watchdog.disarm();
-    this.opts.onCancelPermissions?.('turn-end');
+      // 状态切换先于任何外部事件，防止回调重入
+      this.opts.watchdog.disarm();
+      this.opts.onCancelPermissions?.('turn-end');
 
-    if (this.opts.emitTurnEnd) {
-      this.opts.emitTurnEnd(endCtx);
-    } else {
-      this.opts.kernel.ingest({
-        kind: 'turn.ended',
+      const meta = this.opts.prepareTurnEnd?.(endCtx);
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'turn-finished',
         turnId,
         stopReason,
+        ...(selfResumed ? {} : { backgroundKind: undefined }),
+        ...(meta?.backgroundPending !== undefined ? { backgroundPending: meta.backgroundPending } : {}),
         ...(usage === undefined ? {} : { usage }),
-        durationMs,
+        ...(startedAt > 0 && elapsedMs > 0 ? { durationMs: elapsedMs } : {}),
+        ...(meta?.resolvedModel ? { resolvedModel: meta.resolvedModel } : {}),
+        ...(meta?.error
+          ? {
+              errorMessage: meta.error.message,
+              ...(meta.error.code !== undefined ? { errorCode: meta.error.code } : {}),
+              ...(meta.error.transient !== undefined ? { errorTransient: meta.error.transient } : {}),
+              ...(meta.error.quotaExhausted ? { quotaExhausted: true } : {}),
+            }
+          : {}),
       });
-      this.opts.kernel.ingest({ kind: 'session.status', status: 'idle' });
-    }
 
-    for (const plugin of this.plugins) {
-      plugin.onTurnEnd?.(endCtx);
+      for (const plugin of this.plugins) {
+        plugin.onTurnEnd?.(endCtx);
+      }
+      return endCtx;
+    } finally {
+      this.finishing = false;
     }
-    done?.();
-    return endCtx;
   }
 
   notifyCancel(): void {
     if (!this.turnActive) return;
     const ctx: AcpTurnContext = {
-      turnId: this.turnId,
-      startedAt: this.turnStartAt,
+      turnId: this.turnSettlement.turnId,
+      startedAt: this.turnSettlement.startedAtMs,
       selfResumed: this.selfResumed,
     };
     this.opts.onCancelPermissions?.('cancel');
@@ -211,14 +283,10 @@ export class AcpTurnDriver<
         this.finishTurn('cancelled');
       } else {
         // 个别引擎（如 Qoder，见契约 529）dispose 只发 session.status=closed，不补 turn.ended。
-        const done = this.turnDone;
-        this.turnDone = undefined;
-        this.turnActive = false;
-        this.selfResumed = false;
         this.opts.core.finishTurnUsage();
-        done?.();
       }
     }
+    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'disposed', settleOpenTurn: false });
     this.opts.watchdog.disarm();
     this.opts.onCancelPermissions?.('dispose');
     for (const plugin of this.plugins) {

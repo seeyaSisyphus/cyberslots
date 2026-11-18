@@ -125,6 +125,13 @@ function assertEntryShape(entry, label) {
   ) {
     throw new Error(`${label} 的 rollbackCompatible 必须是 boolean 或 'unknown'`);
   }
+  if (
+    entry.certificationState !== undefined &&
+    entry.certificationState !== 'certified' &&
+    entry.certificationState !== 'probation'
+  ) {
+    throw new Error(`${label} 的 certificationState 必须是 certified 或 probation`);
+  }
 }
 
 /** 递归收集目录下指定扩展名文件，按相对路径排序。 */
@@ -228,6 +235,35 @@ export function updateCertificationManifestText(source, engine, versions) {
   return source.replace(full, `${prefix}${nextBody}${suffix}`);
 }
 
+/** 原子更新 `src/shared/engineCertification.ts` 中的 `ENGINE_PROBATION_VERSIONS` 条目。 */
+export function updateProbationManifestText(source, engine, versions) {
+  if (!/^[a-z0-9-]+$/.test(engine)) throw new Error(`非法引擎名：${engine}`);
+  const unique = [...new Set(versions.filter((v) => typeof v === 'string' && v.trim() !== ''))];
+  const formattedList = unique.map((v) => `'${v}'`).join(', ');
+  const blockRe =
+    /(export const ENGINE_PROBATION_VERSIONS(?:\s*:[^=]*)?\s*=\s*\{)([\s\S]*?)(\};)/;
+  const blockMatch = source.match(blockRe);
+  if (!blockMatch) {
+    if (unique.length === 0) return source;
+    throw new Error('src/shared/engineCertification.ts 缺少 ENGINE_PROBATION_VERSIONS 对象定义，无法同步观察期清单');
+  }
+  const [full, prefix, rawBody, suffix] = blockMatch;
+  const entryRe = new RegExp(`(^|\\n)([ \\t]*)${engine}:\\s*\\[[^\\]]*\\],?`, 'm');
+  let nextBody = rawBody;
+  if (unique.length === 0) {
+    nextBody = rawBody.replace(entryRe, '');
+    if (/^\s*$/.test(nextBody)) nextBody = '';
+    return source.replace(full, `${prefix}${nextBody}${suffix}`);
+  }
+  if (entryRe.test(rawBody)) {
+    nextBody = rawBody.replace(entryRe, `$1$2${engine}: [${formattedList}],`);
+  } else {
+    const cleanBody = rawBody.replace(/\s+$/, '');
+    nextBody = cleanBody.length > 0 ? `${cleanBody}\n  ${engine}: [${formattedList}],\n` : `\n  ${engine}: [${formattedList}],\n`;
+  }
+  return source.replace(full, `${prefix}${nextBody}${suffix}`);
+}
+
 /** 原子写文本文件（同目录临时文件 + renameSync）。 */
 function writeFileAtomic(targetPath, text) {
   mkdirSync(dirname(targetPath), { recursive: true });
@@ -290,7 +326,8 @@ export function appendLedger(entry, ledgerPath = LEDGER_PATH) {
     existingLive !== undefined &&
     (existingLive.evidenceSha256 ?? existingLive.sha) === (entry.evidenceSha256 ?? entry.sha) &&
     [...existingLive.scenarios].sort().join('\u0000') === scenarios.join('\u0000') &&
-    existingRev === nextRev
+    existingRev === nextRev &&
+    existingLive.certificationState === entry.certificationState
   ) {
     return ledger;
   }
@@ -306,6 +343,7 @@ export function appendLedger(entry, ledgerPath = LEDGER_PATH) {
     ...(entry.revision === undefined ? {} : { revision: entry.revision }),
     ...(entry.rollbackCompatible === undefined ? {} : { rollbackCompatible: entry.rollbackCompatible }),
     evidenceStatus: 'live',
+    ...(entry.certificationState === undefined ? {} : { certificationState: entry.certificationState }),
   };
   ledger.entries = ledger.entries.map((item) =>
     sameKey(item, entry.engine, entry.version) && (item.evidenceStatus ?? 'live') === 'live'
@@ -331,7 +369,7 @@ export function listEvidenceScenarios(root, engine) {
   const dir = join(root, engine);
   if (!existsSync(dir)) return [];
   return readdirSync(dir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && existsSync(join(dir, entry.name, 'wire.jsonl')))
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('_') && existsSync(join(dir, entry.name, 'wire.jsonl')))
     .map((entry) => entry.name)
     .sort();
 }
@@ -780,6 +818,7 @@ export function promote({
   vitestEntry,
   timeoutSec,
   verifyRollback,
+  probation = false,
 }) {
   if (verdict === null || typeof verdict !== 'object' || Array.isArray(verdict)) {
     throw new Error('promote 需要 verdict 报告（禁止无 verdict 晋级）');
@@ -936,6 +975,7 @@ export function promote({
         revision: resolvedRevision,
         rollbackCompatible: resolvedRollbackCompatible,
         evidenceStatus: 'live',
+        certificationState: probation ? 'probation' : 'certified',
       };
       const appended = appendLedger(entry, ledgerPath);
       const archivedVersions = new Set(archived.map((item) => item.version));
@@ -961,16 +1001,39 @@ export function promote({
         if (!existsSync(effectiveCertPath)) {
           throw new Error(`认证清单文件不存在：${effectiveCertPath}`);
         }
-        const liveProbeVersions = ledger.entries
+        const liveProbeCertified = ledger.entries
           .filter(
             (item) =>
               item.engine === engine &&
               (item.evidenceStatus ?? 'live') === 'live' &&
-              item.engineVersionSource === 'probe',
+              item.engineVersionSource === 'probe' &&
+              item.certificationState !== 'probation',
           )
           .map((item) => item.version);
-        const nextVersions = liveProbeVersions.length > 0 ? liveProbeVersions : [version];
-        const nextCertText = updateCertificationManifestText(readFileSync(effectiveCertPath, 'utf8'), engine, nextVersions);
+        const liveProbeProbation = ledger.entries
+          .filter(
+            (item) =>
+              item.engine === engine &&
+              (item.evidenceStatus ?? 'live') === 'live' &&
+              item.engineVersionSource === 'probe' &&
+              item.certificationState === 'probation',
+          )
+          .map((item) => item.version);
+        let nextCertText = readFileSync(effectiveCertPath, 'utf8');
+        if (probation) {
+          nextCertText = updateProbationManifestText(
+            nextCertText,
+            engine,
+            liveProbeProbation.length > 0 ? liveProbeProbation : [version],
+          );
+        } else {
+          nextCertText = updateCertificationManifestText(
+            nextCertText,
+            engine,
+            liveProbeCertified.length > 0 ? liveProbeCertified : [version],
+          );
+          nextCertText = updateProbationManifestText(nextCertText, engine, liveProbeProbation);
+        }
         writeFileAtomic(effectiveCertPath, nextCertText);
         certificationUpdated = true;
       }
@@ -984,6 +1047,7 @@ export function promote({
         rollbackCompatible: resolvedRollbackCompatible,
         rollbackCheck,
         manifestLine: `  ${engine}: ['${version}'],`,
+        certificationState: probation ? 'probation' : 'certified',
         nextSteps: certificationUpdated
           ? ['npx vitest run test/engineCertification.snapshots.test.ts']
           : ['把 manifestLine 同批写进 src/shared/engineCertification.ts', 'npx vitest run test/engineCertification.snapshots.test.ts'],
@@ -1022,6 +1086,90 @@ export function promote({
   } finally {
     if (txBackup !== undefined) rmSync(txBackup, { recursive: true, force: true });
     rmSync(stagedCandidateRoot, { recursive: true, force: true });
+  }
+}
+
+/** 观察期转正：校验无事故记录与异常后，将观察期版本转入 ENGINE_CERTIFIED_VERSIONS。 */
+export function graduateProbation({
+  engine,
+  version,
+  ledgerPath = LEDGER_PATH,
+  certificationPath = DEFAULT_CERTIFICATION_PATH,
+  snapshotsRoot = DEFAULT_SNAPSHOTS_ROOT,
+  incidentsDir,
+}) {
+  if (!/^[a-z0-9-]+$/.test(String(engine ?? ''))) throw new Error(`非法引擎名：${String(engine)}`);
+  if (typeof version !== 'string' || version.trim() === '') throw new Error('转正需要明确指定 version');
+  const ledger = readLedger(ledgerPath);
+  const idx = ledger.entries.findIndex(
+    (e) =>
+      e.engine === engine &&
+      e.version === version &&
+      (e.evidenceStatus ?? 'live') === 'live' &&
+      e.engineVersionSource === 'probe',
+  );
+  if (idx < 0) {
+    throw new Error(`${engine}@${version} 没有 live probe 台账条目，禁止转正`);
+  }
+  const target = ledger.entries[idx];
+  if (target.certificationState !== 'probation') {
+    throw new Error(`${engine}@${version} 当前不是 probation 态（state=${String(target.certificationState ?? 'certified')}）`);
+  }
+  if (Array.isArray(target.anomalies) && target.anomalies.length > 0) {
+    throw new Error(`${engine}@${version} 存在未清异常（${target.anomalies.join('; ')}），禁止转正`);
+  }
+  const checkDirs = [join(snapshotsRoot, engine, '_incidents'), ...(incidentsDir ? [incidentsDir] : [])];
+  for (const dir of checkDirs) {
+    if (!existsSync(dir)) continue;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const incFile = join(dir, entry.name, 'incident.json');
+      if (!existsSync(incFile)) continue;
+      try {
+        const inc = JSON.parse(readFileSync(incFile, 'utf8'));
+        if (inc?.engine === engine && (!inc.engineVersion || inc.engineVersion === version)) {
+          throw new Error(`${engine}@${version} 观察期内存在事故记录（${entry.name}），禁止转正`);
+        }
+      } catch (err) {
+        if (err instanceof Error && /禁止转正/.test(err.message)) throw err;
+      }
+    }
+  }
+  const prevLedgerRaw = readFileSync(ledgerPath, 'utf8');
+  const prevCertRaw = existsSync(certificationPath) ? readFileSync(certificationPath, 'utf8') : undefined;
+  try {
+    const nextEntries = ledger.entries.map((item, i) =>
+      i === idx ? { ...item, certificationState: 'certified' } : item,
+    );
+    const nextLedger = writeLedger({ ...ledger, entries: nextEntries }, ledgerPath);
+    const certifiedVersions = nextEntries
+      .filter(
+        (e) =>
+          e.engine === engine &&
+          (e.evidenceStatus ?? 'live') === 'live' &&
+          e.engineVersionSource === 'probe' &&
+          e.certificationState !== 'probation',
+      )
+      .map((e) => e.version);
+    const probationRemaining = nextEntries
+      .filter(
+        (e) =>
+          e.engine === engine &&
+          (e.evidenceStatus ?? 'live') === 'live' &&
+          e.engineVersionSource === 'probe' &&
+          e.certificationState === 'probation',
+      )
+      .map((e) => e.version);
+    if (prevCertRaw !== undefined) {
+      let text = updateCertificationManifestText(prevCertRaw, engine, certifiedVersions);
+      text = updateProbationManifestText(text, engine, probationRemaining);
+      writeFileAtomic(certificationPath, text);
+    }
+    return { engine, version, certificationState: 'certified', ledger: nextLedger };
+  } catch (err) {
+    writeFileAtomic(ledgerPath, prevLedgerRaw);
+    if (prevCertRaw !== undefined) writeFileAtomic(certificationPath, prevCertRaw);
+    throw err;
   }
 }
 
@@ -1454,6 +1602,60 @@ export function runSelftest() {
     assert(txOk.entry.recordedAt === '2026-11-13T08:00:00.000Z', '晋级条目必须写入真实 recordedAt');
     assert(txOk.entry.revision && 'filesSha256' in txOk.entry.revision, '晋级条目必须写入代码 revision');
     assert(txOk.rollbackCompatible === 'unknown', '未注册 replay 的 demo 引擎回滚兼容度不得伪造 true');
+
+    // 观察期 probation -> 事故阻断转正 -> 零事故转正
+    const probDir = join(temp, 'prob-tx');
+    const probLive = join(probDir, 'live');
+    const probCand = join(probDir, 'cand');
+    const probArch = join(probDir, 'arch');
+    const probLedger = join(probDir, 'ledger.json');
+    const probCert = join(probDir, 'engineCertification.ts');
+    writeFixture(probCand, 'demo', 'turn', {
+      version: '3.0.0',
+      provenance: 'probe',
+      source: 'recorded',
+      recordedAt: '2026-11-15T08:00:00.000Z',
+    });
+    writeLedger({ version: 1, entries: [] }, probLedger);
+    writeFileSync(
+      probCert,
+      "export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<string, readonly string[]>> = {\n  demo: [],\n};\nexport const ENGINE_PROBATION_VERSIONS: Partial<Record<string, readonly string[]>> = {};\n",
+    );
+    const probRes = promote({
+      candidateRoot: probCand,
+      liveRoot: probLive,
+      archiveRoot: probArch,
+      engine: 'demo',
+      probation: true,
+      verdict: {
+        blocking: [],
+        engineVersionSource: 'probe',
+        evaluation: makeEvalForSelftest(probCand, 'demo', ['turn']),
+      },
+      stageExpected: stageStub,
+      ledgerPath: probLedger,
+      certificationPath: probCert,
+    });
+    assert(probRes.certificationState === 'probation', 'probation 晋级必须标为 probation');
+    assert(readFileSync(probCert, 'utf8').includes("demo: ['3.0.0']"), 'probation 版本必须写入 ENGINE_PROBATION_VERSIONS');
+
+    const fakeIncDir = join(probLive, 'demo', '_incidents', 'inc-1');
+    mkdirSync(fakeIncDir, { recursive: true });
+    writeFileSync(join(fakeIncDir, 'incident.json'), JSON.stringify({ engine: 'demo', engineVersion: '3.0.0' }));
+    let gradBlocked = false;
+    try {
+      graduateProbation({ engine: 'demo', version: '3.0.0', ledgerPath: probLedger, certificationPath: probCert, snapshotsRoot: probLive });
+    } catch (e) {
+      gradBlocked = /观察期内存在事故记录/.test(String(e));
+    }
+    assert(gradBlocked, '观察期存在事故记录时必须拒绝转正');
+
+    rmSync(fakeIncDir, { recursive: true, force: true });
+    const gradOk = graduateProbation({ engine: 'demo', version: '3.0.0', ledgerPath: probLedger, certificationPath: probCert, snapshotsRoot: probLive });
+    assert(gradOk.certificationState === 'certified', '零事故后转正必须成功');
+    const finalCertText = readFileSync(probCert, 'utf8');
+    assert(/ENGINE_CERTIFIED_VERSIONS[\s\S]*demo:\s*\['3\.0\.0'\]/.test(finalCertText), '转正后必须进入 ENGINE_CERTIFIED_VERSIONS');
+    assert(!/ENGINE_PROBATION_VERSIONS[\s\S]*3\.0\.0/.test(finalCertText), '转正后必须移出 ENGINE_PROBATION_VERSIONS');
 
     // 归档回滚兼容验证 + staging 走 evalSpawnSync 写 expected.json（不绕过 staging 重算）。
     const rbRoot = join(temp, 'rollback-tx');

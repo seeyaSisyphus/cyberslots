@@ -40,6 +40,7 @@ import {
 } from '../helpers/engineCompatibility/ompDriver';
 import {
   assertRecordAllowed,
+  assertBuildStreamProjection,
   normalizeTokens,
   readExpected,
   readMeta,
@@ -514,6 +515,7 @@ function assertPromptCorrespondence(
 
 async function buildRichSummary(harness: OmpTestHarness, env: ReplayEnv) {
   const events = harness.driver.events;
+  assertBuildStreamProjection(harness.driver.messages, harness.driver.remoteMessages, 'omp');
   const ends = eventsOf(events, 'turn.ended');
   const starts = eventsOf(events, 'turn.started');
   const counts = new Map<string, number>();

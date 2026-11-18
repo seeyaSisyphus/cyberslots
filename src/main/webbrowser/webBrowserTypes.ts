@@ -10,6 +10,7 @@ import type {
   WebViewportPreset,
 } from '../../shared/webBrowser';
 import { POPUP_TABSTRIP_H } from './popupPlacement';
+import type { DocumentScoped } from '../util/documentEvidence';
 
 /** 单 tab（§4 多 tab 数据模型落地）：一个 WebContentsView 实例 + 全部 per-view 状态。
  *  frozen=true 时 view 已销毁（null）只留 url/title，激活时惰性重建并加载 url。 */
@@ -68,17 +69,17 @@ export interface WebTab {
   /** 内存态 console error 环形缓冲（最多 20 条） */
   consoleErrors: string[];
   /** 带时间戳的 console error 缓冲（最多 100 条，供 agent since 过滤） */
-  consoleErrorEntries?: Array<{ text: string; ts: number }>;
+  consoleErrorEntries?: Array<{ text: string; ts: number; navigationId?: number }>;
   /** 内存态网络错误环形缓冲（最多 20 条；4xx/5xx/连接失败，URL 已剥 query/hash） */
   netErrors: string[];
   /** 带时间戳/方法/URL 的网络错误缓冲（最多 100 条，供 agent 过滤） */
-  netErrorEntries?: Array<{ text: string; ts: number; method?: string; url?: string; status?: number | string }>;
+  netErrorEntries?: Array<{ text: string; ts: number; method?: string; url?: string; status?: number | string; navigationId?: number }>;
   /** 全级别 console 环形缓冲（最多 300 条，text 截 1KB；调试抽屉数据源） */
-  consoleLog: WebConsoleEntry[];
+  consoleLog: Array<DocumentScoped<WebConsoleEntry>>;
   /** console 条目 id 自增器 */
   consoleSeq: number;
   /** CDP Network 捕获环形缓冲（最多 100 条；调试抽屉数据源） */
-  netLog: WebNetworkEntry[];
+  netLog: Array<DocumentScoped<WebNetworkEntry>>;
   /** requestId → mimeType（responseReceived 暂存；取体分类要用，交 trim/clear 统一回收）。 */
   netMime: Map<string, string>;
   /** requestId → ExtraInfo 头（**可能在 requestWillBeSent 之前到达**，故先暂存、建条目时合并）。
@@ -94,6 +95,8 @@ export interface WebTab {
   netFinished: Set<string>;
   /** requestId → 重定向 hop 代次（旧跳迟到正文/请求体隔离）。 */
   netHop: Map<string, number>;
+  /** requestId → 请求开始时的文档代次；迟到的 4xx/失败不得改挂到完成时的当前文档。 */
+  netRequestDocuments?: Map<string, number>;
   /** requestId → 分阶段耗时与协议/优先级摘要（与 shared WebNetworkEntry 隔离，不触 C-1）。 */
   netTimings?: Map<string, {
     dnsMs?: number;
@@ -126,10 +129,14 @@ export interface WebTab {
   blankNavIndexes: number[];
   /** 调试抽屉增量推送开关（渲染层打开抽屉时置真；切 tab 跟随到新的活动 tab） */
   debugWatch: boolean;
-  /** F12 preserve log：true = 导航不清 console/network 缓冲；false = 主帧导航时清空。 */
+  /** F12 preserve log：true = 面板保留全部文档；false = 面板只投影当前文档（agent 网络证据仍按代次保留）。 */
   debugPreserve: boolean;
+  /** 已提交的主帧文档代次：agent 证据按它区分当前文档与跳转前历史。 */
+  debugDocumentSeq?: number;
+  /** 已启动但尚未提交的文档代次；失败/取消导航不得把它推进为当前文档。 */
+  debugPendingDocumentSeq?: number;
   /** 调试事件增量待发缓冲（300ms 节流 flush 成 webDebugEvent） */
-  debugPending: { console: WebConsoleEntry[]; network: WebNetworkEntry[] };
+  debugPending: { console: Array<DocumentScoped<WebConsoleEntry>>; network: Array<DocumentScoped<WebNetworkEntry>> };
   debugFlushTimer: ReturnType<typeof setTimeout> | null;
   /** 采集就绪（net 阶段结束 = Network 域已尝试 enable）。**首次导航前的闸门判据**——
    *  未就绪就导航 = 首个页面的请求进不可回收窗口（CDP 不回放已起飞的请求）。

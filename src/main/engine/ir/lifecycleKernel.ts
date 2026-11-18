@@ -1,4 +1,5 @@
 import type { EngineEvent, EngineId, SessionStatus } from '@shared/types';
+import { log } from '../../log/logger';
 import {
   ToolCardController,
   type ToolCardControllerCallOpts,
@@ -9,20 +10,32 @@ import { reportProtocolIssue } from './protocolIssue';
 import type { CanonicalFrame } from './types';
 import { validateCanonicalFrame } from './validator';
 
+export function isIrTestEnvironment(): boolean {
+  return (
+    process.env.NODE_ENV === 'test' ||
+    Boolean(process.env.VITEST) ||
+    Boolean(process.env.VITEST_WORKER_ID)
+  );
+}
+
+export function defaultOnInvalidMode(): 'throw' | 'warn' {
+  return isIrTestEnvironment() ? 'throw' : 'warn';
+}
+
 export type EmittedEventSink = (event: EngineEvent) => void;
 
 export interface CanonicalLifecycleKernelOptions {
   emit: EmittedEventSink;
   /** 可选引擎标识：配置后将在异常状态/校验降级时经 `reportProtocolIssue` 上报。 */
   engine?: EngineId;
-  /** 初始进程代次（断连重起进程时经 `advanceEpoch()` 递增）。缺省 1。 */
+  sessionId?: string;
   initialEpoch?: number;
   /** 可复用现有 ToolCardController（如 AcpSessionCore.toolCards）；缺省则内部自建。 */
   toolCards?: ToolCardController;
   toolCardOptions?: Omit<ToolCardControllerOptions, 'emit'>;
   /** 是否在 ingest 时运行结构化 IR 校验；缺省 true。 */
   validate?: boolean;
-  /** 校验失败处理：'throw'（默认，尽早暴露解码错）或 'warn'。 */
+  /** 校验失败处理：测试态默认 'throw'（尽早暴露解码错），生产/开发态默认 'warn'（告警 + issue + 取证）。 */
   onInvalid?: 'throw' | 'warn';
   onValidationError?: (frame: unknown, errors: readonly string[]) => void;
   /** 生命周期状态机异常回调（如重复 `turn.ended`、dispose 后迟到帧）。 */
@@ -61,6 +74,7 @@ export class CanonicalLifecycleKernel {
   readonly toolCards: ToolCardController;
   private readonly emitSink: EmittedEventSink;
   private readonly engine: EngineId | undefined;
+  private readonly sessionId: string | undefined;
   private readonly shouldValidate: boolean;
   private readonly onInvalid: 'throw' | 'warn';
   private readonly onValidationError: ((frame: unknown, errors: readonly string[]) => void) | undefined;
@@ -75,9 +89,10 @@ export class CanonicalLifecycleKernel {
   constructor(options: CanonicalLifecycleKernelOptions) {
     this.emitSink = options.emit;
     this.engine = options.engine;
+    this.sessionId = options.sessionId;
     this.epoch = options.initialEpoch ?? 1;
     this.shouldValidate = options.validate !== false;
-    this.onInvalid = options.onInvalid ?? 'throw';
+    this.onInvalid = options.onInvalid ?? defaultOnInvalidMode();
     this.onValidationError = options.onValidationError;
     this.onLifecycleAnomaly = options.onLifecycleAnomaly;
     this.toolCards =
@@ -119,12 +134,19 @@ export class CanonicalLifecycleKernel {
       const check = validateCanonicalFrame(frame);
       if (!check.ok) {
         this.onValidationError?.(frame, check.errors);
+        const detail = `invalid-ir:${String(frame?.kind)}:${check.errors[0] ?? 'validation-failed'}`;
         if (this.engine) {
           reportProtocolIssue({
             engine: this.engine,
             kind: 'parse-fail',
-            detail: `invalid-ir:${String(frame?.kind)}:${check.errors[0] ?? 'validation-failed'}`,
+            detail,
+            ...(this.sessionId ? { sessionId: this.sessionId } : {}),
             raw: frame,
+          });
+        } else {
+          log.warn('compat', 'invalid canonical frame degraded', {
+            detail,
+            errorCount: check.errors.length,
           });
         }
         if (this.onInvalid === 'throw') {
@@ -144,7 +166,13 @@ export class CanonicalLifecycleKernel {
         const detail = `duplicate-turn-ended:${frame.turnId}`;
         this.onLifecycleAnomaly?.(detail, frame);
         if (this.engine) {
-          reportProtocolIssue({ engine: this.engine, kind: 'schema-drift', detail, raw: frame });
+          reportProtocolIssue({
+            engine: this.engine,
+            kind: 'schema-drift',
+            detail,
+            ...(this.sessionId ? { sessionId: this.sessionId } : {}),
+            raw: frame,
+          });
         }
         return;
       }

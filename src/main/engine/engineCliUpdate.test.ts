@@ -933,13 +933,13 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     primeLatest('9.9.9');
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
     const stopEngine = vi.fn(async () => undefined);
-    const readCurrent = vi.fn().mockResolvedValueOnce('2.5.0').mockResolvedValue('2.5.2');
+    const readCurrent = vi.fn().mockResolvedValueOnce('2.5.0').mockResolvedValue('2.6.2');
     const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent });
     const res = await runEngineCliUpdate('kimi', settings, d, { enforceCertification: true });
     expect(res.code).not.toBe('uncertified');
-    expect(res.to).toBe('2.5.2');
+    expect(res.to).toBe('2.6.2');
     expect(spawnProbeStub.fn).toHaveBeenCalledWith(
-      expect.objectContaining({ args: expect.arrayContaining(['@moonshot-ai/kimi-code@2.5.2']) }),
+      expect.objectContaining({ args: expect.arrayContaining(['@moonshot-ai/kimi-code@2.6.2']) }),
       expect.any(Number),
     );
 

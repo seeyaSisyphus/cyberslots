@@ -14,8 +14,10 @@ import type { RefObject } from 'react';
 import { Paperclip, X } from 'lucide-react';
 
 import { useT } from '../i18n';
+import type { RaceArtifactSelection } from '@shared/types';
 import type { DraftDocument, DraftFileRef, LocalImage } from '../store/remoteStore';
 import AttachmentChip from './AttachmentChip';
+import { RaceHorse } from './RaceHorse';
 import FileIcon from './workspace/fileIcons';
 
 /** 图片草稿缩略图行（主输入卡与长文放大框共用同一份几何）。 */
@@ -86,6 +88,66 @@ export function FileChipDraftRow({
           <button
             type="button"
             onClick={() => onRemove(i)}
+            className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
+            aria-label={removeLabel}
+          >
+            <X size={10} strokeWidth={2.5} />
+          </button>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/** 赛马产物引用魔法贴草稿行（支持点击预览原文快照，移除只删引用不改输入框正文）。 */
+export function SelectionChipDraftRow({
+  chips,
+  removeLabel,
+  onOpen,
+  onRemove,
+}: {
+  chips: readonly RaceArtifactSelection[];
+  removeLabel: string;
+  onOpen?: (sel: RaceArtifactSelection) => void;
+  onRemove: (id: string) => void;
+}): JSX.Element | null {
+  if (chips.length === 0) return null;
+  return (
+    <div className="view-enter flex gap-1.5 overflow-x-auto px-3.5 pt-1.5 pb-0.5 no-scrollbar">
+      {chips.map((sel) => (
+        <span
+          key={sel.id}
+          className="flex shrink-0 items-center gap-1 rounded-lg bg-bg-panel py-1 pl-1.5 pr-1 text-[11.5px]"
+          style={{ color: 'var(--ink)' }}
+        >
+          {onOpen ? (
+            <button
+              type="button"
+              onClick={() => onOpen(sel)}
+              className="flex min-w-0 items-center gap-1 text-left transition active:opacity-70"
+            >
+              <RaceHorse size={12} className="shrink-0 text-accent" />
+              <span className="max-w-[160px] truncate font-medium">{sel.title}</span>
+              {sel.roleLabel && (
+                <span className="max-w-[100px] shrink-0 truncate text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+                  ({sel.roleLabel})
+                </span>
+              )}
+            </button>
+          ) : (
+            <span className="flex min-w-0 items-center gap-1">
+              <RaceHorse size={12} className="shrink-0 text-accent" />
+              <span className="max-w-[160px] truncate font-medium">{sel.title}</span>
+              {sel.roleLabel && (
+                <span className="max-w-[100px] shrink-0 truncate text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+                  ({sel.roleLabel})
+                </span>
+              )}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => onRemove(sel.id)}
             className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
             aria-label={removeLabel}
           >

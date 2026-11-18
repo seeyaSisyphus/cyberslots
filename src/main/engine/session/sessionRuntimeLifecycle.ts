@@ -45,7 +45,8 @@ export interface RuntimeLifecycleHost {
   readonly settings: { get: () => Pick<AppSettings, 'workspaceAutoTrust' | 'engineDefaults'> };
   readonly userDataDir: string;
   readonly messageStore: Pick<MessageStore, 'readStartupFactsAsync' | 'isResident' | 'evict' | 'flushAll' | 'flush'>;
-  readonly turnInvariants: Pick<TurnInvariantMonitor, 'reset' | 'forget'>;
+  readonly turnInvariants: Pick<TurnInvariantMonitor, 'reset' | 'forget'> &
+    Partial<Pick<TurnInvariantMonitor, 'evaluateSilentFinalize'>>;
   readonly agyRecovery: Pick<AntigravityRecovery, 'pending' | 'dispose'> &
     Partial<
       Pick<
@@ -375,12 +376,36 @@ export class SessionRuntimeLifecycle {
         s.modelFailureCount = new Map<string, number>();
       }
 
-      const { engineSessionId } = await adapter.start();
+      s.deferStartModelsEpoch = epochAtStart;
+      s.pendingStartModelsUpdate = undefined;
+      s.pendingStartThinkingUpdate = undefined;
+      let engineSessionId: string | undefined;
+      let pendingModelsUpdate: Extract<EngineEvent, { type: 'models.update' }> | undefined;
+      let pendingThinkingUpdate: Extract<EngineEvent, { type: 'thinking.update' }> | undefined;
+      try {
+        ({ engineSessionId } = await adapter.start());
+        if (s.deferStartModelsEpoch === epochAtStart) {
+          pendingModelsUpdate = s.pendingStartModelsUpdate;
+          pendingThinkingUpdate = s.pendingStartThinkingUpdate;
+        }
+      } finally {
+        if (s.deferStartModelsEpoch === epochAtStart) {
+          s.deferStartModelsEpoch = undefined;
+          s.pendingStartModelsUpdate = undefined;
+          s.pendingStartThinkingUpdate = undefined;
+        }
+      }
       if (s.adapter !== adapter || !this.runtimeStartStillCurrent(s, genAtStart, epochAtStart)) {
         log.info('session', 'engine runtime start raced close, disposing', { sessionId: s.meta.id, engine: s.meta.engine });
         if (s.adapter === adapter) this.detachAdapter(s);
         await adapter.dispose().catch(() => undefined);
         return;
+      }
+      if (pendingModelsUpdate) {
+        this.host.onEngineEvent(s.meta.id, pendingModelsUpdate, epochAtStart);
+      }
+      if (pendingThinkingUpdate) {
+        this.host.onEngineEvent(s.meta.id, pendingThinkingUpdate, epochAtStart);
       }
       s.meta.engineSessionId = engineSessionId;
       s.meta.towerRetainFromEngineSessionId = undefined;
@@ -722,6 +747,7 @@ export class SessionRuntimeLifecycle {
 
   suspendAdapter(s: LiveSession, reason: string): void {
     const adapter = s.adapter;
+    this.host.turnInvariants.evaluateSilentFinalize?.(s.meta.id, s.meta.engine);
     if (!adapter) return;
     this.markRetiredEpoch(s);
     this.bumpAdapterEpoch(s);
@@ -824,6 +850,7 @@ export class SessionRuntimeLifecycle {
     for (const [sessionId, s] of this.host.sessions) {
       s.adapterEpoch = (s.adapterEpoch ?? 0) + 1;
       s.adapter = undefined;
+      this.host.turnInvariants.evaluateSilentFinalize?.(sessionId, s.meta.engine);
       this.host.turnInvariants.forget(sessionId);
     }
     this.host.runtimeWireRecorders.clear();

@@ -39,10 +39,6 @@
     },
     {
       "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
-      "hash": "16de1c69c755abfdf21f715b19604c1099d522af7b83646f7d758934fe639e33"
-    },
-    {
-      "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
       "hash": "235841bf634e96bad58ff06270c0d32cbfe7c3cdb58e78715b7339fc3f4b943f"
     },
     {
@@ -72,10 +68,6 @@
     {
       "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
       "hash": "40bf96a6dbc4a89977d6a41c964049b99cc762d8dc57b69e354be46dee125978"
-    },
-    {
-      "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
-      "hash": "42fea32568cbf65c6ee6fd3310573851e4eb25960b1f4671f745e19698bb0311"
     },
     {
       "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
@@ -136,10 +128,6 @@
     {
       "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
       "hash": "a3b7c4afaced9a4397324208d5ba6a12a586f5d103d4156c078b9dc383ab8132"
-    },
-    {
-      "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
-      "hash": "a3fdfe38752e7b0e62b62e67aa6f6d4e2c73658bad51a6184556aecbe282fc10"
     },
     {
       "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
@@ -344,10 +332,6 @@
     {
       "file": "src/main/engine/SessionManager.antigravity.test.ts",
       "hash": "094c4627a619d2b96a9c90df8910d75c002816a417c4a2c73b91215657161364"
-    },
-    {
-      "file": "src/main/engine/SessionManager.antigravity.test.ts",
-      "hash": "0a3afcd25089edf256979d7681233fcf1d0370360b6a3f705319f8934879118a"
     },
     {
       "file": "src/main/engine/SessionManager.antigravity.test.ts",

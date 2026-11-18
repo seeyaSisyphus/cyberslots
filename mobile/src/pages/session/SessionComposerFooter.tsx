@@ -17,6 +17,7 @@ import { useT } from '../../i18n';
 import { addImageFiles, triggerImagePicker } from '../../services/images';
 import { haptics } from '../../services/haptics';
 import type { SessionRuntimeView, SessionSummary } from '../../rpc/protocol';
+import type { RaceArtifactSelection } from '@shared/types';
 import type { DraftDocument, DraftFileRef, LocalImage as DraftImage } from '../../store/remoteStore';
 import { engineDisplayLabel } from '@shared/types';
 import {
@@ -24,6 +25,7 @@ import {
   DocumentDraftRow,
   FileChipDraftRow,
   ImageDraftRow,
+  SelectionChipDraftRow,
 } from '../../components/AttachmentDraftRow';
 import { BrandSpinner } from '../../components/BrandSpinner';
 import {
@@ -75,6 +77,9 @@ export interface SessionComposerFooterProps {
   removeDocument: (id: string) => void;
   fileChips: DraftFileRef[];
   onRemoveFileChip: (index: number) => void;
+  selectionChips?: RaceArtifactSelection[];
+  onOpenSelectionChip?: (sel: RaceArtifactSelection) => void;
+  onRemoveSelectionChip?: (id: string) => void;
   hasAttachmentRows: boolean;
   inputRef: RefObject<HTMLTextAreaElement>;
   fileInputRef: RefObject<HTMLInputElement>;
@@ -170,6 +175,9 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     removeDocument,
     fileChips,
     onRemoveFileChip,
+    selectionChips,
+    onOpenSelectionChip,
+    onRemoveSelectionChip,
     hasAttachmentRows,
     inputRef,
     fileInputRef,
@@ -306,6 +314,14 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
             removeLabel={t('removeFileRef')}
             onRemove={onRemoveFileChip}
           />
+          {selectionChips && selectionChips.length > 0 && onRemoveSelectionChip && (
+            <SelectionChipDraftRow
+              chips={selectionChips}
+              removeLabel={t('removeSelectionRef')}
+              onOpen={onOpenSelectionChip}
+              onRemove={onRemoveSelectionChip}
+            />
+          )}
           <textarea
             ref={inputRef}
             value={input}

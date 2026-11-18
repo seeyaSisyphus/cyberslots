@@ -20,8 +20,17 @@ import type {
 import { ompToolKind } from '@shared/ompTool';
 import { shellCommandTitle } from '@shared/shellCommand';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
-import type { CanonicalFrame, CanonicalToolUpsertFrame } from '../ir';
+import {
+  classifyInboundFrame,
+  decodeResult,
+  mergeDecodeResults,
+  type CanonicalFrame,
+  type CanonicalToolUpsertFrame,
+  type PureWireDecoder,
+  type WireDecodeResult,
+} from '../ir';
 import { buildToolContent, syntheticCardId, type ToolCardFrame } from '../toolCard';
+import { OMP_FRAME_CATALOG } from './dialect';
 import {
   AVAILABLE_MODES,
   asyncJobOf,
@@ -499,3 +508,70 @@ export function decodeOmpWireRecord(
       return [];
   }
 }
+
+export interface OmpWireDecodeContext {
+  turnId?: number;
+  cwd?: string;
+  availableModels?: string[];
+  emitSafeIgnoreIssue?: boolean;
+}
+
+function decodeSingleOmpRecordResult(
+  raw: unknown,
+  context: OmpWireDecodeContext = {},
+): WireDecodeResult {
+  if (!isRecord(raw)) {
+    return decodeResult([], [
+      { kind: 'parse-fail', engine: 'omp', detail: 'invalid-omp-wire-record', raw, severity: 'error' },
+    ]);
+  }
+  let frame: OmpFrame | undefined;
+  if (typeof raw.channel === 'string' && 'payload' in raw) {
+    if (raw.channel !== 'rpc') return decodeResult([]);
+    if (raw.direction !== undefined && raw.direction !== 'in') return decodeResult([]);
+    if (!isRecord(raw.payload)) {
+      return decodeResult([], [
+        { kind: 'parse-fail', engine: 'omp', detail: 'invalid-omp-wire-record', raw, severity: 'error' },
+      ]);
+    }
+    frame = raw.payload as OmpFrame;
+  } else {
+    frame = raw as OmpFrame;
+  }
+  const type = str(frame.type);
+  if (!type) {
+    return decodeResult([], [
+      { kind: 'parse-fail', engine: 'omp', detail: 'omp-record:missing-type', raw, severity: 'error' },
+    ]);
+  }
+  const cls = classifyInboundFrame(OMP_FRAME_CATALOG, type, frame, {
+    emitSafeIgnoreIssue: context.emitSafeIgnoreIssue ?? true,
+    issueDetail: `frame:${type}`,
+  });
+  return decodeResult(
+    decodeOmpWireRecord(raw, {
+      turnId: context.turnId ?? 1,
+      cwd: context.cwd,
+      availableModels: context.availableModels,
+    }),
+    cls.result.issues,
+  );
+}
+
+/** `PureWireDecoder` 契约入口：将单条或批量 OMP RPC 录制记录解码为 `{ intents, issues }`。 */
+export const decodeOmpWireResult: PureWireDecoder<unknown, OmpWireDecodeContext> = (
+  raw,
+  context = {},
+): WireDecodeResult => {
+  if (Array.isArray(raw)) {
+    return mergeDecodeResults(...raw.map((entry) => decodeSingleOmpRecordResult(entry, context)));
+  }
+  return decodeSingleOmpRecordResult(raw, context);
+};
+
+export {
+  decodeOmpInboundFrame,
+  type OmpDecodedInboundFrame,
+  type OmpDecodedNarrationBlock,
+  type OmpInboundDecodeOutcome,
+} from './dialectInbound';

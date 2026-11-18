@@ -43,6 +43,7 @@ import type { ChangeTracker } from '../changeTracker';
 import { serializeHandoverHistory } from '../compactionHistory';
 import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from '../contextOverflowError';
 import { trackToolUpsertAttribution } from '../fileMutationRisk';
+import { DEFAULT_RETRY_KERNEL_PROFILE, isStopReasonRetryable } from '../ir';
 import { RetryChain, type RetryCancelReason, type RetryRecord } from '../lifecycle/retryChain';
 import type { MessageStore } from '../messageStore';
 import { createDomainEventPort, type SessionDomainEventPort } from './domainEventPort';
@@ -53,7 +54,7 @@ import { formatLiveTextSnippet, formatToolUpsert, isTowerToolEvent } from './ses
 import type { CommandCausalityTracker } from './commandCausality';
 import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
 import type { TurnOrdering } from './turnOrdering';
-import type { LiveSession, RenderTarget, TurnErrorEntry } from './sessionTypes';
+import { captureDeferredStartEvent, type LiveSession, type RenderTarget, type TurnErrorEntry } from './sessionTypes';
 
 export interface RuntimeSnap {
   models?: { current: string; available: string[] };
@@ -148,6 +149,7 @@ export interface EventRouterHost {
   notifySubagentApply?: (engine: EngineId) => void;
   refreshTowerSnapshot: (sessionId: string) => Promise<TowerSnapshot>;
   dropTowerSnapshot: (sessionId: string) => void;
+  onIncidentTrigger?: (sessionId: string, trigger: 'watchdog-kill' | 'adapter-exit', detail: string) => void;
   emitLiveSnippet: (sessionId: string, snippet: string) => void;
   emitLocal: (sessionId: string, event: EngineEvent) => void;
   forward: (sessionId: string, event: EngineEvent) => void;
@@ -516,8 +518,9 @@ export class SessionEventRouter {
       return;
     }
     const pending = this.turnRetryOf(sessionId);
-    if (event.stopReason !== 'error') this.host.turnError.delete(sessionId);
-    if (event.stopReason === 'error') {
+    const retryableStop = isStopReasonRetryable(event.stopReason, DEFAULT_RETRY_KERNEL_PROFILE);
+    if (!retryableStop) this.host.turnError.delete(sessionId);
+    if (retryableStop) {
       const err = this.takeTurnError(sessionId) ?? {
         turnId: event.turnId,
         source: 'provider' as const,
@@ -602,6 +605,7 @@ export class SessionEventRouter {
 
   onEngineEvent(sessionId: string, event: EngineEvent, adapterEpoch?: number): void {
     if (this.shouldDropStaleEvent(sessionId, event, adapterEpoch)) return;
+    if (captureDeferredStartEvent(this.host.sessions.get(sessionId), event, adapterEpoch)) return;
     if (this.handleBackgroundTaskLedgerFrame(sessionId, event)) return;
 
     event = this.host.withSessionTurnId(sessionId, event);
@@ -792,6 +796,9 @@ export class SessionEventRouter {
         }
       });
       s.bgTasks?.markLost(L('引擎已退出，任务结果未知', 'Engine exited before the task reported a result'));
+    }
+    if (event.status === 'error' && (event.detail === 'engine-exited' || event.detail === 'spawn-failed')) {
+      this.host.onIncidentTrigger?.(sessionId, 'adapter-exit', event.detail);
     }
     if (event.status === 'running') s.meta.updatedAt = Date.now();
     this.host.persistMetas();
@@ -1194,6 +1201,11 @@ export class SessionEventRouter {
       quotaExhausted: event.quotaExhausted,
       message: event.message,
     });
+    if (event.code === 'watchdog-kill-escalated' || event.code === 'watchdog-idle-timeout') {
+      this.host.onIncidentTrigger?.(sessionId, 'watchdog-kill', event.code);
+    } else if (event.code === 'process exited unexpectedly') {
+      this.host.onIncidentTrigger?.(sessionId, 'adapter-exit', event.code);
+    }
   }
 
   // ---------------------------------------------------------- notifications

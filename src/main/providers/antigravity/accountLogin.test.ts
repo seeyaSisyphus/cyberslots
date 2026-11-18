@@ -1,4 +1,6 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -174,4 +176,65 @@ describe('startAntigravityLogin（真实 Node fake CLI 子进程）', () => {
       }
     }
   });
+
+  if (process.platform === 'linux') {
+    it('Linux 登录时屏蔽 CLI 调用 xdg-open 弹出系统默认浏览器错误窗，且结束后清理临时垫片目录', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'agy-login-xdg-'));
+      try {
+        const binDir = join(root, 'bin');
+        mkdirSync(binDir, { recursive: true });
+        const markerFile = join(root, 'xdg-open-called.txt');
+        const failingXdgOpen = join(binDir, 'xdg-open');
+        writeFileSync(failingXdgOpen, `#!/bin/sh\necho "$1" > ${JSON.stringify(markerFile)}\nexit 1\n`, { mode: 0o755 });
+        chmodSync(failingXdgOpen, 0o755);
+
+        const cliPath = join(root, 'cli-calling-xdg.cjs');
+        const pathCaptureFile = join(root, 'path.txt');
+        const url = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=FAKE_CLIENT_ID&state=FAKE_STATE';
+        writeFileSync(
+          cliPath,
+          `#!/usr/bin/env node
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+fs.writeFileSync(${JSON.stringify(pathCaptureFile)}, process.env.PATH || '');
+execFileSync('xdg-open', [${JSON.stringify(url)}]);
+process.stdout.write(${JSON.stringify(url)} + '\\n');
+process.stdin.resume();
+setInterval(() => {}, 1000);
+`,
+          { mode: 0o755 },
+        );
+        chmodSync(cliPath, 0o755);
+
+        const login = startAntigravityLogin({
+          account: {
+            slot: 1,
+            isolated: false,
+            credentialIsolated: true,
+            acpArgs: ['acp'],
+            catalogKey: 'fake#account-1',
+            env: { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` },
+          },
+          cliPath,
+          onState: () => undefined,
+          onSuccess: async () => undefined,
+        });
+        logins.push(login);
+        await login.ready;
+
+        expect(login.state.status).toBe('waiting-for-code');
+        expect(login.state.authorizationUrl).toBe(url);
+        expect(existsSync(markerFile)).toBe(false);
+
+        const capturedFirstPath = readFileSync(pathCaptureFile, 'utf8').split(delimiter)[0]!;
+        expect(capturedFirstPath).not.toBe(binDir);
+        expect(existsSync(capturedFirstPath)).toBe(true);
+
+        await login.cancel();
+        expect(existsSync(capturedFirstPath)).toBe(false);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
 });

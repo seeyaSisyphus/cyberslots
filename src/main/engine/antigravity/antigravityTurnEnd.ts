@@ -11,7 +11,28 @@
  * idle）是编排职责，留在适配器；这里只保证**载荷形状**正确且可单测。
  */
 import type { UsageInfo } from '@shared/types';
-import type { CanonicalFrame } from '../ir';
+import {
+  createInitialTurnSettlementState,
+  reduceTurnSettlement,
+  type CanonicalFrame,
+  type TurnSettlementKernelProfile,
+} from '../ir';
+
+const ANTIGRAVITY_TURN_END_PROFILE: TurnSettlementKernelProfile = {
+  quietWindowMs: 2_000,
+  selfResumedQuietMs: 30_000,
+  noOpVerifyMs: 45_000,
+  supportsSpontaneousTurns: true,
+  spontaneousStopReason: 'background',
+  continuationFlagMode: 'spontaneous',
+  supportsNoOpReplayGuard: true,
+  spontaneousShowStats: false,
+  keepDurationKey: true,
+  keepUsageKey: false,
+  errorCodeFallbackToMessage: true,
+  watchdogKillStopReason: 'error',
+  settleOpenQuestionsOnTurnEnd: false,
+};
 
 export interface AntigravityTurnEndInput {
   turnId: number;
@@ -37,32 +58,53 @@ export interface AntigravityTurnEndFrames {
 
 export function buildAntigravityTurnEnd(input: AntigravityTurnEndInput): AntigravityTurnEndFrames {
   const { turnId, stopReason, error } = input;
-  const errorFrame: AntigravityTurnEndFrames['errorFrame'] = error
-    ? {
-        kind: 'error',
-        turnId,
-        source: 'provider',
-        message: error.message,
-        code: error.code ?? error.message,
-        ...(error.transient !== undefined ? { transient: error.transient } : {}),
-        ...(error.quotaExhausted ? { quotaExhausted: true } : {}),
-      }
-    : undefined;
+  const isSelfResumedBg = input.selfResumed && stopReason === 'background';
+  const includeBgPending = isSelfResumedBg ? input.backgroundPending === true : input.backgroundPending === true ? true : undefined;
+  const openState = {
+    ...createInitialTurnSettlementState(turnId),
+    activeTurn: {
+      turnId,
+      origin: (input.selfResumed ? 'continuation' : 'user') as 'continuation' | 'user',
+      startedAtMs: 0,
+      ...(input.selfResumed ? { backgroundKind: 'task' as const } : {}),
+      keepDurationKey: true,
+    },
+  };
+  const { frames } = reduceTurnSettlement(
+    openState,
+    {
+      kind: 'turn.settlement',
+      op: 'turn-finished',
+      turnId,
+      stopReason,
+      ...(input.selfResumed ? {} : { backgroundKind: undefined }),
+      ...(includeBgPending !== undefined ? { backgroundPending: includeBgPending } : {}),
+      ...(input.usage ? { usage: input.usage } : {}),
+      ...(input.durationMs && input.durationMs > 0 ? { durationMs: input.durationMs } : {}),
+      ...(input.resolvedModel ? { resolvedModel: input.resolvedModel } : {}),
+      ...(error
+        ? {
+            errorMessage: error.message,
+            ...(error.code !== undefined ? { errorCode: error.code } : {}),
+            ...(error.transient !== undefined ? { errorTransient: error.transient } : {}),
+            ...(error.quotaExhausted ? { quotaExhausted: true } : {}),
+          }
+        : {}),
+      emitIdle: false,
+      atMs: 0,
+    },
+    ANTIGRAVITY_TURN_END_PROFILE,
+    0,
+  );
+  const errorFrame = frames.find((f): f is Extract<CanonicalFrame, { kind: 'error' }> => f.kind === 'error');
+  const turnEndedFrame = frames.find((f): f is Extract<CanonicalFrame, { kind: 'turn.ended' }> => f.kind === 'turn.ended');
+  if (!turnEndedFrame) {
+    throw new Error('reduceTurnSettlement did not produce turn.ended for antigravityTurnEnd');
+  }
   return {
     ...(errorFrame ? { errorFrame } : {}),
     turnEndedFrame: {
-      kind: 'turn.ended',
-      turnId,
-      stopReason,
-      // 自起接续回合按引擎自起回合的统一口径收尾（background/task）。
-      ...(input.selfResumed && stopReason === 'background'
-        ? { backgroundKind: 'task' as const, backgroundPending: input.backgroundPending === true }
-        : input.backgroundPending === true
-          ? { backgroundPending: true }
-          : {}),
-      ...(error?.quotaExhausted ? { quotaExhausted: true } : {}),
-      ...(input.usage ? { usage: input.usage } : {}),
-      durationMs: input.durationMs && input.durationMs > 0 ? input.durationMs : undefined,
+      ...turnEndedFrame,
       resolvedModel: input.resolvedModel ? input.resolvedModel : undefined,
     },
   };

@@ -13,6 +13,7 @@
 import type { Page } from "playwright-core";
 
 import { cutText } from "@shared/text";
+import { countCurrentDocumentErrors } from "../util/documentEvidence";
 import { redactUrlForTool } from "../util/urlRedact";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import type { PageRef } from "./pageRef";
@@ -35,7 +36,7 @@ export const AUDIT_PAGE_TOOL_DEF: BrowserToolDef = {
   name: "audit_page",
   tier: "read",
   description:
-    "Audit the current page across Accessibility (WCAG rules), Color Contrast (computed RGBA compositing vs 4.5:1/3:1), Best Practices (HTTPS, mixed content, console/network errors), SEO, and quick Performance/DOM size metrics. Returns category scores (0-100) and actionable violations.",
+    "Run a visual-test quality gate across Accessibility/WCAG contrast, Best Practices (HTTPS/mixed content/console/network errors), SEO and quick Performance/DOM metrics. Returns 0-100 category scores and actionable violations. Pair with visual_compare for pixel regressions and get_issues for browser-native CORS/CSP/MixedContent evidence.",
   inputSchema: {
     type: "object",
     properties: {
@@ -794,14 +795,14 @@ export async function runAuditPageTool(
     if (wb && tabId) {
       const snap = await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null);
       if (snap) {
-        consoleErrors = snap.consoleErrorEntries?.length ?? snap.consoleErrors.length;
-        networkErrors = snap.netErrorEntries?.length ?? snap.netErrors.length;
+        consoleErrors = countCurrentDocumentErrors(snap.consoleErrorEntries, snap.consoleErrors, snap.navigationId);
+        networkErrors = countCurrentDocumentErrors(snap.netErrorEntries, snap.netErrors, snap.navigationId);
       }
     } else if (!wb && host.pwDebug) {
       const conSnap = await host.pwDebug.consoleSnapshot(page).catch(() => null);
       const netSnap = await host.pwDebug.networkSnapshot(page).catch(() => null);
-      consoleErrors = conSnap?.consoleErrorEntries.length ?? 0;
-      networkErrors = netSnap?.netErrorEntries.length ?? 0;
+      consoleErrors = conSnap ? countCurrentDocumentErrors(conSnap.consoleErrorEntries, conSnap.consoleErrors, conSnap.navigationId) : 0;
+      networkErrors = netSnap ? countCurrentDocumentErrors(netSnap.netErrorEntries, netSnap.netErrors, netSnap.navigationId) : 0;
     }
   } catch {
     /* 错误数统计失败不阻塞审计主流程 */

@@ -21,8 +21,6 @@ import {
   type ClaudeSubagentCard,
   isSubagentTool,
   lastLine,
-  num,
-  str,
   SUBAGENT_CLOSE_DELAY_MS,
   SUBAGENT_EVENTS_EMIT,
   SUBAGENT_EVENTS_MAX,
@@ -31,6 +29,13 @@ import {
   SUBAGENT_TAIL_MAX,
   toSubagentMeta,
 } from './claudeWire';
+import type { ClaudeDecodedMonitorNotification, ClaudeDecodedSystemEvent } from './claudeWireDecoder';
+import {
+  SubagentCardKernelController,
+  type BackgroundKernelProfile,
+  type SubagentCardKernelProfile,
+  type UsageKernelProfile,
+} from '../ir';
 
 export interface ClaudeSubagentsHost {
   readonly toolCards: ToolCardController;
@@ -42,16 +47,19 @@ export interface ClaudeSubagentsHost {
   hasInFlightForegroundWork: () => boolean;
   getLastActivityAt: () => number;
   getLastUsage: () => UsageInfo | undefined;
-  tryHandleMonitorNotification: (ev: Record<string, unknown>) => boolean;
+  tryHandleMonitorNotification: (ev: ClaudeDecodedMonitorNotification) => boolean;
   cancelOpenMonitorCards: (onCleanIds: (id: string) => void) => void;
   countAliveMonitors: () => number;
   emitBackgroundStatus: (status: BackgroundStatusSnapshot) => void;
+  backgroundProfile?: BackgroundKernelProfile;
+  usageProfile?: UsageKernelProfile;
+  subagentCardProfile?: SubagentCardKernelProfile;
   finishTurn: (stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number) => void;
 }
 
 export class ClaudeSubagents {
-  readonly turnUsage = new TurnUsageAccumulator();
-  readonly backgroundUsage = new TurnUsageAccumulator();
+  readonly turnUsage: TurnUsageAccumulator;
+  readonly backgroundUsage: TurnUsageAccumulator;
   backgroundDurationMs = 0;
   heldDurationMs = 0;
   turnHeld = false;
@@ -73,14 +81,41 @@ export class ClaudeSubagents {
   readonly outputPollers = new Map<string, { path: string; offset: number; timer: NodeJS.Timeout }>();
 
   readonly bg: BackgroundLedger;
+  readonly cardKernel: SubagentCardKernelController;
 
   constructor(private readonly host: ClaudeSubagentsHost) {
+    this.turnUsage = new TurnUsageAccumulator({ profile: host.usageProfile });
+    this.backgroundUsage = new TurnUsageAccumulator({ profile: host.usageProfile });
     this.bg = new BackgroundLedger(
       {
         emit: (s) => this.host.emitBackgroundStatus(s),
         log: (message, fields) => log.info('engine.claude', message, { sessionId: this.host.getSessionId(), ...fields }),
       },
-      { pendingChannel: true, pendingTtlMs: BG_PENDING_TIMEOUT_MS },
+      this.host.backgroundProfile ?? { pendingChannel: true, pendingTtlMs: BG_PENDING_TIMEOUT_MS },
+    );
+    this.cardKernel = new SubagentCardKernelController(
+      this.host.subagentCardProfile ?? {
+        cardMode: 'patch',
+        closeDebounceMs: SUBAGENT_CLOSE_DELAY_MS,
+        splitCardsSupported: false,
+        boundedClosedMax: 64,
+        emitCancelOnInterrupt: true,
+      },
+      (frame) => {
+        if (frame.kind !== 'tool.upsert') return;
+        const { kind: _kind, toolName, toolKind, ...rest } = frame;
+        const existing = this.host.toolCards.get(frame.toolCallId);
+        const cardFrame = {
+          ...rest,
+          ...(existing ? {} : { toolName, toolKind }),
+          mode: frame.mode ?? 'patch',
+        };
+        if (frame.status === 'in_progress') {
+          this.host.toolCards.emitOpen(cardFrame);
+        } else {
+          this.host.toolCards.emitSingle({ ...cardFrame, status: frame.status ?? 'completed' });
+        }
+      },
     );
   }
 
@@ -163,10 +198,10 @@ export class ClaudeSubagents {
   }
 
   /** system/task_notification → 更新/收掉异步子代理或后台 bash / Monitor 卡。 */
-  handleTaskNotification(ev: Record<string, unknown>): void {
+  handleTaskNotification(ev: Extract<ClaudeDecodedSystemEvent, { subtype: 'task_notification' }>): void {
     if (this.host.tryHandleMonitorNotification(ev)) return;
-    const taskId = str(ev.task_id);
-    const toolUseId = str(ev.tool_use_id) ?? (taskId ? this.taskIdToToolUse.get(taskId) : undefined);
+    const taskId = ev.taskId;
+    const toolUseId = ev.toolUseId ?? (taskId ? this.taskIdToToolUse.get(taskId) : undefined);
     if (!toolUseId) return;
     this.asyncTaskIds.delete(toolUseId);
     if (taskId) this.taskIdToToolUse.delete(taskId);
@@ -181,44 +216,41 @@ export class ClaudeSubagents {
         clearTimeout(pc.timer);
         this.pendingClose.delete(toolUseId);
       }
-      const usage = ev.usage && typeof ev.usage === 'object' ? (ev.usage as Record<string, unknown>) : undefined;
-      if (usage) {
-        const totalTokens = num(usage.total_tokens);
-        const toolUses = num(usage.tool_uses);
-        const durationMs = num(usage.duration_ms);
-        if (totalTokens != null || toolUses != null || durationMs != null) {
-          card.stats = {
-            totalTokens: totalTokens ?? card.stats?.totalTokens,
-            totalToolUseCount: toolUses ?? card.stats?.totalToolUseCount,
-            totalDurationMs: durationMs ?? card.stats?.totalDurationMs,
-          };
-        }
+      if (ev.totalTokens != null || ev.toolUses != null || ev.durationMs != null) {
+        card.stats = {
+          totalTokens: ev.totalTokens ?? card.stats?.totalTokens,
+          totalToolUseCount: ev.toolUses ?? card.stats?.totalToolUseCount,
+          totalDurationMs: ev.durationMs ?? card.stats?.totalDurationMs,
+        };
       }
       const meta = toSubagentMeta(card);
       card.stream.close();
       boundedMapSet(this.closedSubagentToolUses, toolUseId, meta, 64);
       this.subagentCards.delete(toolUseId);
       if (this.bgSniffedToolUses.delete(toolUseId)) boundedSetAdd(this.bgReceiptTombstones, toolUseId, 64);
-      const status = str(ev.status);
-      const engineSummary = str(ev.summary);
+      const status = ev.status;
+      const engineSummary = ev.summary;
       const fallback = card.textBuf.trim();
       const summary = engineSummary ? engineSummary : fallback ? fallback : undefined;
-      this.host.toolCards.emitSingle({
-        turnId: this.host.getTurnId(),
+      this.cardKernel.submit({
+        kind: 'subagent.signal',
+        phase: 'settled',
         toolCallId: toolUseId,
-        mode: 'patch',
+        turnId: this.host.getTurnId(),
         status: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'canceled',
-        content: buildToolContent({
-          background: false,
-          receipt: false,
-          text: summary,
-          subagent: meta,
-        }),
+        summary,
+        isBackground: false,
+        receipt: false,
+        immediate: true,
+        ...(card.agentType !== undefined ? { agentType: card.agentType } : {}),
+        ...(card.model !== undefined ? { model: card.model } : {}),
+        ...(card.modelsUsed ? { modelsUsed: card.modelsUsed } : {}),
+        ...(card.stats ? { stats: card.stats } : {}),
       });
     } else if (this.bgSniffedToolUses.delete(toolUseId)) {
       boundedSetAdd(this.bgReceiptTombstones, toolUseId, 64);
-      const status = str(ev.status);
-      const summary = str(ev.summary);
+      const status = ev.status;
+      const summary = ev.summary;
       this.host.toolCards.emitSingle({
         turnId: this.host.getTurnId(),
         toolCallId: toolUseId,
@@ -279,18 +311,18 @@ export class ClaudeSubagents {
   /** 进程退出/reset/dispose 时收掉所有未收尾子代理卡与后台命令卡。 */
   cancelOpenSubagentCards(): void {
     this.host.cancelOpenMonitorCards((id) => this.cleanMonitorIds(id));
-    for (const [id, card] of this.subagentCards) {
+    for (const card of this.subagentCards.values()) {
       card.stream.close();
-      this.host.toolCards.emitSingle({
-        turnId: this.host.getTurnId(),
-        toolCallId: id,
-        mode: 'patch',
-        status: 'canceled',
-        content: buildToolContent({ background: false }),
-      });
     }
     this.subagentCards.clear();
+    const cancelRes = this.cardKernel.submit({
+      kind: 'subagent.control',
+      op: 'cancel-all',
+      turnId: this.host.getTurnId(),
+    });
+    const canceledByKernel = new Set(cancelRes.settledIds);
     for (const id of this.bgSniffedToolUses) {
+      if (canceledByKernel.has(id)) continue;
       this.host.toolCards.emitSingle({
         turnId: this.host.getTurnId(),
         toolCallId: id,
@@ -321,17 +353,26 @@ export class ClaudeSubagents {
   ): void {
     const prev = this.pendingClose.get(id);
     if (prev) clearTimeout(prev.timer);
+    const delayMs = this.cardKernel.currentProfile.closeDebounceMs;
+    const step = this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'settled',
+      toolCallId: id,
+      turnId,
+      status: isError ? 'failed' : 'completed',
+      summary,
+      immediate: delayMs <= 0,
+      ...(meta?.agentType !== undefined ? { agentType: meta.agentType } : {}),
+      ...(meta?.model !== undefined ? { model: meta.model, ...(meta.modelSource !== undefined ? { modelSource: meta.modelSource } : {}) } : {}),
+      ...(meta?.modelsUsed ? { modelsUsed: meta.modelsUsed } : {}),
+      ...(meta?.stats ? { stats: meta.stats } : {}),
+    });
+    if (!step.debouncedCloseScheduled) return;
+    const deadline = this.cardKernel.getCard(id)?.pendingCloseUntilMs ?? Date.now() + delayMs;
     const timer = setTimeout(() => {
       this.pendingClose.delete(id);
-      const payload = buildToolContent({ text: summary, subagent: meta }) ?? {};
-      this.host.toolCards.emitSingle({
-        turnId,
-        toolCallId: id,
-        mode: 'patch',
-        status: isError ? 'failed' : 'completed',
-        content: payload,
-      });
-    }, SUBAGENT_CLOSE_DELAY_MS);
+      this.cardKernel.submit({ kind: 'subagent.control', op: 'flush-due', atMs: Math.max(Date.now(), deadline) });
+    }, delayMs);
     timer.unref?.();
     this.pendingClose.set(id, { isError, summary, turnId, timer, meta });
   }
@@ -347,6 +388,13 @@ export class ClaudeSubagents {
       stream: new SubagentStream({ emit: (frame) => this.emitSubagentFrame(taskToolUseId, frame) }),
     };
     this.subagentCards.set(taskToolUseId, card);
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'opened',
+      toolCallId: taskToolUseId,
+      turnId: this.host.getTurnId(),
+      emitFrame: false,
+    });
     return card;
   }
 
@@ -401,6 +449,20 @@ export class ClaudeSubagents {
   private emitSubagentFrame(taskToolUseId: string, frame: SubagentProgressFrame): void {
     const card = this.subagentCards.get(taskToolUseId);
     if (!card) return;
+    const meta = frame.transcript ? undefined : toSubagentMeta(card);
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'progress',
+      toolCallId: taskToolUseId,
+      turnId: this.host.getTurnId(),
+      ...(frame.line !== undefined ? { line: frame.line } : {}),
+      ...(frame.transcript ? { transcript: frame.transcript } : {}),
+      ...(meta?.agentType !== undefined ? { agentType: meta.agentType } : {}),
+      ...(meta?.model !== undefined ? { model: meta.model, ...(meta.modelSource !== undefined ? { modelSource: meta.modelSource } : {}) } : {}),
+      ...(meta?.modelsUsed ? { modelsUsed: meta.modelsUsed } : {}),
+      ...(meta?.stats ? { stats: meta.stats } : {}),
+      emitFrame: false,
+    });
     this.host.toolCards.emitOpen({
       turnId: this.host.getTurnId(),
       toolCallId: taskToolUseId,
@@ -409,7 +471,7 @@ export class ClaudeSubagents {
         progress: frame.transcript
           ? frame
           : { ...frame, tail: card.tail.slice(-SUBAGENT_TAIL_EMIT), events: card.events.slice(-SUBAGENT_EVENTS_EMIT) },
-        subagent: frame.transcript ? undefined : toSubagentMeta(card),
+        subagent: meta,
       }),
     });
   }
@@ -473,6 +535,7 @@ export class ClaudeSubagents {
     this.taskIdToToolUse.clear();
     this.closedSubagentToolUses.clear();
     this.bg.quietReset();
+    this.cardKernel.submit({ kind: 'subagent.control', op: 'reset' });
     this.bgSniffedToolUses.clear();
     this.bgTaskTitles.clear();
     this.bgTaskToolUses.clear();

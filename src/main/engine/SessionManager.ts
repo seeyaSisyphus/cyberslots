@@ -115,6 +115,8 @@ import { type DerivedUsageSnapshot } from '../usage/derivedCostRollup';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import { RuntimeWireRecorder, isRuntimeWireRecorderEnabled } from './runtimeWire/recorder';
 import { routeWireFrameBySession } from './runtimeWire/sessionRoute';
+import { FlightRecorder, shouldEnableFlightRecorder, type IncidentBundleResult } from './runtimeWire/flightRecorder';
+import { addProtocolIssueListener } from './ir/protocolIssue';
 import { createAntigravitySessionRecovery } from './antigravity/antigravitySessionRecovery';
 import { createAntigravityRecoveryPoolPort, disposeAntigravityAccountPool } from '../providers/antigravity/accountPool';
 import {
@@ -249,6 +251,15 @@ export class SessionManager {
   private readonly changes = new ChangeTracker();
   /** 运行时回合不变量观测（生产侧；测试期监视器的同源规则，只留痕不拦截）。 */
   private readonly turnInvariants = new TurnInvariantMonitor();
+  private readonly flightRecorder = new FlightRecorder({
+    userDataDir: () => this.userDataDir,
+    getRecorder: (sessionId) => this.runtimeWireRecorders.get(sessionId),
+    getSessionInfo: (sessionId) => {
+      const s = this.sessions.get(sessionId);
+      return s ? { engine: s.meta.engine, cwd: s.meta.cwd } : undefined;
+    },
+  });
+  private readonly offProtocolIssue: () => void;
   private readonly turnOrdering = new TurnOrdering({
     turnOpen: (sessionId) => this.turnOpen.has(sessionId),
     activeTurnId: (sessionId) => this.activeTurnIdForCancel(sessionId),
@@ -437,18 +448,20 @@ export class SessionManager {
     }
   }
 
-  /** 远程摘要签名：驻留会话用 store rev（内存权威，快照有滞后）；未驻留用文件
-   *  mtimeMs:size（淘汰必先快照 = 磁盘完整）。比整读+JSON.parse 便宜几个量级；
-   *  文件不存在返回 '0'（空会话），读取异常返回 undefined（调用方按无签名处理）。 */
+  /** 远程摘要签名：驻留或 pendingEvict 在飞写链期间用 store rev（内存权威）；
+   *  未驻留合并快照 `.json` 与 `.journal.jsonl` 的 mtimeMs:size（防 journal 增量写或
+   *  pendingEvict 延迟落地窗口内滑回旧盘戳）；文件都不存在返回 '0'，读取异常返回 undefined。 */
   messageStampForRemote(sessionId: string): string | undefined {
-    if (this.messageStore.isResident(sessionId)) {
-      return `r${this.messageStore.revOf(sessionId)}`;
-    }
+    const rev = this.messageStore.revOfIfResident(sessionId) ?? this.messageStore.pendingEvictRev?.(sessionId);
+    if (rev !== undefined) return `r${rev}`;
     try {
       const f = this.messagesFile(sessionId);
-      if (!existsSync(f)) return '0';
-      const st = statSync(f);
-      return `${Math.floor(st.mtimeMs)}:${st.size}`;
+      const jf = f.replace(/\.json$/, '.journal.jsonl');
+      const sStat = existsSync(f) ? statSync(f) : undefined;
+      const jStat = existsSync(jf) ? statSync(jf) : undefined;
+      if (!sStat && !jStat) return '0';
+      const base = sStat ? `${Math.floor(sStat.mtimeMs)}:${sStat.size}` : '0';
+      return jStat ? `${base}+j${Math.floor(jStat.mtimeMs)}:${jStat.size}` : base;
     } catch {
       return undefined;
     }
@@ -686,6 +699,35 @@ export class SessionManager {
         onInbound: (frame) => this.routeRuntimeWireFrame('in', frame),
       });
     }
+    this.turnInvariants.setViolationHandlers({
+      onRuntimeViolation: (sessionId, _engine, violation) => {
+        this.flightRecorder.captureIncident({
+          sessionId,
+          trigger: 'invariant-violation',
+          detail: violation.code,
+          codes: [violation.code],
+        });
+      },
+      onSilentInvariant: (sessionId, _engine, violation) => {
+        this.flightRecorder.captureIncident({
+          sessionId,
+          trigger: 'finalize-invariant',
+          detail: violation.code,
+          codes: [violation.code],
+        });
+      },
+    });
+    this.offProtocolIssue = addProtocolIssueListener((issue, severity) => {
+      if (severity !== 'warn' && severity !== 'error') return;
+      const sid = issue.sessionId ?? this.singleActiveSessionForEngine(issue.engine);
+      if (!sid) return;
+      this.flightRecorder.captureIncident({
+        sessionId: sid,
+        trigger: 'protocol-issue',
+        detail: issue.detail,
+        issues: [issue],
+      });
+    });
     // 本轮计时的活跃态判定必须晚绑定：sessions 表与 dispatching 状态都在构造后填充。
     this.turnClock = new TurnClock({
       isActiveTurn: (sessionId) => {
@@ -871,6 +913,9 @@ export class SessionManager {
       stampTurnClock: (sessionId) => this.stampTurnClock(sessionId),
       clearTurnClock: (sessionId) => this.clearTurnClock(sessionId),
       flushBackgroundUsage: (...args) => this.flushBackgroundUsage(...args),
+      onIncidentTrigger: (sessionId, trigger, detail) => {
+        this.flightRecorder.captureIncident({ sessionId, trigger, detail, codes: [detail] });
+      },
       markRetiredEpoch: (s, epoch) => this.markRetiredEpoch(s, epoch),
       bumpAdapterEpoch: (s) => this.bumpAdapterEpoch(s),
       persistMetas: () => this.persistMetas(),
@@ -1275,6 +1320,7 @@ export class SessionManager {
     this.scheduleWarmupUsageRowCache();
     this.idleAdapterSweep = setInterval(() => {
       this.sweepIdleAdapters();
+      this.evaluateLongSilenceInvariants();
       // 常驻预算兜底（放在 sweepIdleAdapters 之外：它内部有 idle.length===0 早退，
       // 而绝大多数无 adapter 的会话恰恰不在 idle 里 —— 放里面等于永不执行）。
       // 用**收敛式**闸：读路径只淘汰干净会话后，脏会话全靠这里回收，而旧版
@@ -2295,8 +2341,15 @@ export class SessionManager {
   }
 
   /** Steer the running turn; false = not supported / not steerable (re-queue). */
-  async steer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string): Promise<boolean> {
-    return this.promptCoordinator.steer(sessionId, text, attachments, messageId, displayText);
+  async steer(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    messageId?: string,
+    displayText?: string,
+    selections?: ChatSelection[],
+  ): Promise<boolean> {
+    return this.promptCoordinator.steer(sessionId, text, attachments, messageId, displayText, selections);
   }
 
   /** 撤回一条已被引擎受理、尚未消费的 steer（「引导中」撤回）。 */
@@ -2337,8 +2390,9 @@ export class SessionManager {
     userMessageId?: string,
     commandId?: string,
     onAccepted?: () => void,
+    extras?: { selections?: ChatSelection[]; displayText?: string },
   ): Promise<void> {
-    return this.promptCoordinator.setGoal(sessionId, objective, attachments, userMessageId, commandId, onAccepted);
+    return this.promptCoordinator.setGoal(sessionId, objective, attachments, userMessageId, commandId, onAccepted, extras);
   }
 
   async controlGoal(sessionId: string, action: GoalControlAction): Promise<void> {
@@ -2592,9 +2646,27 @@ export class SessionManager {
    * 只做两件事：按开关决定是否创建、按会话复用同一实例。路径令牌优先用 home 与
    * 会话 cwd —— 这两处是诊断帧里最常见的泄漏源。
    */
+  private singleActiveSessionForEngine(engine: EngineId): string | undefined {
+    const matches = [...this.sessions.values()].filter((s) => s.adapter && s.meta.engine === engine);
+    return matches.length === 1 ? matches[0]!.meta.id : undefined;
+  }
+
+  private evaluateLongSilenceInvariants(): void {
+    const now = Date.now();
+    for (const s of this.sessions.values()) {
+      if (!s.adapter || s.meta.status !== 'idle') continue;
+      if (now - s.adapterLastUsedAt < 10 * 60_000) continue;
+      this.turnInvariants.evaluateSilentFinalize(s.meta.id, s.meta.engine);
+    }
+  }
+
   private runtimeWireRecorderFor(meta: SessionMeta): RuntimeWireRecorder | undefined {
-    // 两条开启通道：设置页开关（持久、默认关）+ 环境变量（排障/CI 用，不落盘）。
-    if (!isRuntimeWireRecorderEnabled() && this.settings.get().engineWireRuntime !== true) {
+    const s = this.settings.get();
+    if (
+      !isRuntimeWireRecorderEnabled() &&
+      s.engineWireRuntime !== true &&
+      !shouldEnableFlightRecorder({ engine: meta.engine, settings: s })
+    ) {
       return undefined;
     }
     const existing = this.runtimeWireRecorders.get(meta.id);
@@ -2631,6 +2703,14 @@ export class SessionManager {
     return recorder.exportFixture({ scenario });
   }
 
+  /** 用户点「报告问题」或手动触发取证：将内存环形缓冲原子落盘到 userData/engine-wire。 */
+  reportSessionIncident(sessionId: string, note?: string): IncidentBundleResult | undefined {
+    return this.flightRecorder.captureIncident({
+      sessionId,
+      trigger: 'user-report',
+      detail: note?.trim() || 'user-reported',
+    });
+  }
   /** 全局角色表 ⊕ 会话覆盖 ⊖ 最终下发 defs（model='inherit' 折叠为 undefined）。
    *  角色清单取 mergedSubagentRoles（内置 ⊕ 已存）——与 UI 同源：内置角色即便从没
    *  在设置页存过也会出现在列表里，其会话级覆盖必须能一路走到引擎（否则面板可点、
@@ -2668,8 +2748,22 @@ export class SessionManager {
    *  undo-to-prompt 链路完整（cron/race 老调用方不传，行为不变）。
    *  sentAsGoal：远程 goal 提交（session.goalSet）的目标内容回显 —— 引擎 goal
    *  通道不产出用户消息，不落 echo 的话目标文本在两端消息流里都不可见。 */
-  announceUser(sessionId: string, text: string, attachments?: string[], messageId?: string, opts?: { sentAsGoal?: boolean }): void {
-    this.forward(sessionId, { type: 'user.echo', turnId: 0, text, attachments, ...(messageId ? { messageId } : {}), ...(opts?.sentAsGoal ? { sentAsGoal: true } : {}) });
+  announceUser(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    messageId?: string,
+    opts?: { sentAsGoal?: boolean; selections?: ChatSelection[] },
+  ): void {
+    this.forward(sessionId, {
+      type: 'user.echo',
+      turnId: 0,
+      text,
+      attachments,
+      ...(opts?.selections?.length ? { selections: opts.selections } : {}),
+      ...(messageId ? { messageId } : {}),
+      ...(opts?.sentAsGoal ? { sentAsGoal: true } : {}),
+    });
   }
 
   /** 渲染层来源提问的用户消息落库（主进程权威消息库的职责）——仅当携带 */
@@ -2699,8 +2793,15 @@ export class SessionManager {
   private readonly queueCoordinator: SessionQueueCoordinator;
 
   /** 手机端在会话忙碌时排队（session.enqueue RPC）：折进渲染层同一 outbox FIFO */
-  enqueueRemote(sessionId: string, text: string, attachments?: string[], clientId?: string, goal?: boolean): Promise<boolean> {
-    return this.lifecycleOpsCoordinator.enqueueRemote(sessionId, text, attachments, clientId, goal);
+  enqueueRemote(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    clientId?: string,
+    goal?: boolean,
+    extras: { selections?: ChatSelection[] } = {},
+  ): Promise<boolean> {
+    return this.lifecycleOpsCoordinator.enqueueRemote(sessionId, text, attachments, clientId, goal, extras);
   }
 
   /** 手机端引导已委托桌面的排队消息（session.steerQueued RPC）：转发渲染层 */
@@ -3213,6 +3314,7 @@ export class SessionManager {
 
   /** Kill every child process — called on app quit (anti-orphan). */
   async disposeAll(): Promise<void> {
+    this.offProtocolIssue();
     await this.runtimeLifecycle.disposeAll();
     this.persistenceCoordinator.clearAll();
     this.usageLedgerCoordinator.clearAll();
@@ -3644,6 +3746,7 @@ export class SessionManager {
   }
 
   private forgetSessionRuntimeStateOnClose(sessionId: string): void {
+    this.turnInvariants.evaluateSilentFinalize(sessionId, this.sessions.get(sessionId)?.meta.engine);
     this.turnInvariants.reset(sessionId);
     this.inFlightTurn.delete(sessionId);
     this.turnOpen.delete(sessionId);
@@ -3660,6 +3763,8 @@ export class SessionManager {
   }
 
   private onSessionDeletedState(sessionId: string, deletedMeta: SessionMeta): void {
+    this.turnInvariants.evaluateSilentFinalize(sessionId, deletedMeta.engine);
+    this.flightRecorder.forgetSession(sessionId);
     this.runtimeWireRecorders.delete(sessionId);
     this.turnClock.forgetSession(sessionId);
     this.turnInvariants.forget(sessionId);

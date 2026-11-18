@@ -14,24 +14,21 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import type { SteerCancelResult } from '../EngineAdapter';
-import type { TurnLifecycleKernel } from '../ir';
+import { reportProtocolIssue, type QuestionKernelProfile, type TurnLifecycleKernel } from '../ir';
 import { QuestionFlowController, type QuestionSettleReason } from '../lifecycle/questionFlowController';
+import type {
+  ClaudeDecodedCommandLifecycle,
+  ClaudeDecodedControlRequest,
+  ClaudeDecodedQuestionItem,
+} from './claudeWireDecoder';
 import {
-  isGoalProposalTool,
-  isSkillProposalTool,
   MAX_PENDING_STEER_UUIDS,
   type PendingPermission,
   type PendingQuestionFlow,
   type PendingSteerCancel,
   STEER_CANCEL_LIFECYCLE_TIMEOUT_MS,
   STEER_CANCEL_RESPONSE_TIMEOUT_MS,
-  str,
-  summarizeProposalInput,
 } from './claudeWire';
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
-}
 
 export interface ClaudeControlPlaneHost {
   readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus'>;
@@ -59,6 +56,7 @@ export interface ClaudeControlPlaneHost {
   pauseTurnWatchdog: () => void;
   resumeTurnWatchdog: () => void;
   onGoalProposalApproved: () => void;
+  questionProfile?: QuestionKernelProfile;
 }
 
 export class ClaudeControlPlane {
@@ -69,6 +67,7 @@ export class ClaudeControlPlane {
 
   constructor(private readonly host: ClaudeControlPlaneHost) {
     this.questions = new QuestionFlowController<PendingQuestionFlow>({
+      profile: host.questionProfile,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.host.kernel.ingest({
@@ -122,10 +121,9 @@ export class ClaudeControlPlane {
   // ------------------------------------------------ control_request / cancel
 
   /** 引擎撤回在途 control_request（权限/提问卡）。 */
-  handleControlCancelRequest(ev: Record<string, unknown>): void {
-    const requestId = String(ev.request_id ?? ev.requestId ?? '');
+  handleControlCancelRequest(requestId: string, auditRaw?: unknown): void {
     if (!requestId) {
-      compatAudit.record('claude', 'parse-error', 'control_cancel_request:missing-request_id', ev);
+      compatAudit.record('claude', 'parse-error', 'control_cancel_request:missing-request_id', auditRaw ?? {});
       return;
     }
     let closed = false;
@@ -156,7 +154,12 @@ export class ClaudeControlPlane {
       this.emitStatusAfterAnswer();
       log.info('engine.claude', 'control request cancelled by engine', { requestId });
     } else {
-      compatAudit.record('claude', 'unknown-event', 'control_cancel_request:untracked', { requestId, frame: ev });
+      reportProtocolIssue({
+        kind: 'unknown',
+        engine: 'claude',
+        detail: 'control_cancel_request:untracked',
+        raw: auditRaw ?? { requestId },
+      });
     }
   }
 
@@ -197,41 +200,30 @@ export class ClaudeControlPlane {
   }
 
   /** 处理 CLI 下发的 control_request（can_use_tool / request_user_dialog）。 */
-  handleControlRequest(ev: Record<string, unknown>): void {
-    const request = asRecord(ev.request);
-    const requestId = String(ev.request_id ?? '');
-    if (!request) {
-      compatAudit.record('claude', 'unknown-event', 'control_request:?', ev);
+  handleControlRequest(ev: ClaudeDecodedControlRequest): void {
+    const requestId = ev.requestId;
+    if (ev.malformed) return;
+    if (ev.subtype === 'request_user_dialog') {
+      this.handleUserDialog(requestId, ev.userDialog);
       return;
     }
-    const subtype = String(request.subtype ?? '');
-    if (subtype === 'request_user_dialog') {
-      this.handleUserDialog(requestId, request);
-      return;
-    }
-    if (subtype !== 'can_use_tool') {
-      compatAudit.record('claude', 'unknown-event', `control_request:${subtype || '?'}`, ev);
-      return;
-    }
-    const toolName = String(request.tool_name ?? '');
-    const input = request.input;
-    const isExitPlan = /^exit_?plan_?mode$/i.test(toolName);
-    if (isSkillProposalTool(toolName)) {
-      compatAudit.record('claude', 'protocol-mismatch', 'can_use_tool:propose_skills', summarizeProposalInput(input));
-      this.respondPermission(requestId, { behavior: 'allow', updatedInput: input });
+    if (ev.subtype !== 'can_use_tool' || !ev.canUseTool) return;
+    const { toolName, rawInput, isExitPlan, isSkillProposal, isGoalProposal, goalCondition, planText, proposalSummary, questions } =
+      ev.canUseTool;
+    if (isSkillProposal) {
+      compatAudit.record('claude', 'protocol-mismatch', 'can_use_tool:propose_skills', proposalSummary ?? {});
+      this.respondPermission(requestId, { behavior: 'allow', updatedInput: rawInput });
       return;
     }
     if (toolName === 'AskUserQuestion') {
       if (this.host.isUnattended()) {
-        this.respondPermission(requestId, { behavior: 'allow', updatedInput: input });
+        this.respondPermission(requestId, { behavior: 'allow', updatedInput: rawInput });
         return;
       }
-      this.surfaceQuestionFlow(requestId, input);
+      this.surfaceQuestionFlow(requestId, rawInput, questions ?? []);
       return;
     }
-    if (isGoalProposalTool(toolName)) {
-      const inputRec = asRecord(input);
-      const condition = inputRec ? str(inputRec.condition)?.trim() : undefined;
+    if (isGoalProposal) {
       if (this.host.isUnattended()) {
         this.respondPermission(requestId, {
           behavior: 'deny',
@@ -242,48 +234,41 @@ export class ClaudeControlPlane {
       this.surfacePermission(
         requestId,
         toolName,
-        input,
+        rawInput,
         L('模型提议设定目标', 'Model proposed a goal'),
-        condition ? { body: condition } : undefined,
+        goalCondition ? { body: goalCondition } : undefined,
       );
       return;
     }
     if (this.host.isUnattended()) {
-      this.respondPermission(requestId, { behavior: 'allow', updatedInput: input });
+      this.respondPermission(requestId, { behavior: 'allow', updatedInput: rawInput });
       return;
     }
     if (isExitPlan) {
-      const inputRec = asRecord(input);
-      const plan = inputRec ? (str(inputRec.plan) ?? str(inputRec.planText)) : undefined;
-      this.surfacePermission(requestId, toolName, input, L('批准计划并开始执行？', 'Approve the plan and start executing?'), {
-        body: plan,
+      this.surfacePermission(requestId, toolName, rawInput, L('批准计划并开始执行？', 'Approve the plan and start executing?'), {
+        body: planText,
         planReview: true,
       });
       return;
     }
     if (this.host.getMode() !== 'default') {
-      this.respondPermission(requestId, { behavior: 'allow', updatedInput: input });
+      this.respondPermission(requestId, { behavior: 'allow', updatedInput: rawInput });
       return;
     }
-    this.surfacePermission(requestId, toolName, input, L(`请求使用工具：${toolName}`, `Requesting tool: ${toolName}`));
+    this.surfacePermission(requestId, toolName, rawInput, L(`请求使用工具：${toolName}`, `Requesting tool: ${toolName}`));
   }
 
-  private handleUserDialog(requestId: string, request: Record<string, unknown>): void {
-    const kind = String(request.dialog_kind ?? '');
-    const payload = asRecord(request.payload);
-    if (kind !== 'goal_proposal') {
-      compatAudit.record(
-        'claude',
-        'unknown-event',
-        `control_request:dialog:${kind || '?'}`,
-        payload && Array.isArray(payload.proposals) ? summarizeProposalInput(payload) : { dialogKind: kind },
-      );
+  private handleUserDialog(
+    requestId: string,
+    dialog: ClaudeDecodedControlRequest['userDialog'],
+  ): void {
+    if (!dialog || !dialog.handled) {
       this.respondUserDialog(requestId, { approved: false, explicit: true });
       return;
     }
-    const condition = str(payload?.condition)?.trim();
+    const condition = dialog.condition;
     if (!condition) {
-      compatAudit.record('claude', 'parse-error', 'request_user_dialog:goal_proposal:missing-condition', request);
+      compatAudit.record('claude', 'parse-error', 'request_user_dialog:goal_proposal:missing-condition', dialog.auditRaw ?? {});
       this.respondUserDialog(requestId, { approved: false, explicit: true });
       return;
     }
@@ -300,7 +285,7 @@ export class ClaudeControlPlane {
         this.respondUserDialog(requestId, approved ? { approved: true } : { approved: false, explicit: true });
       },
       toolName: 'ProposeGoal',
-      input: payload,
+      input: dialog.auditRaw,
     });
     this.emitApprovalCard(uiId, L('模型提议设定目标', 'Model proposed a goal'), condition);
   }
@@ -357,32 +342,17 @@ export class ClaudeControlPlane {
 
   // ------------------------------------------------------ AskUserQuestion
 
-  private surfaceQuestionFlow(cliRequestId: string, input: unknown): void {
-    const inputRec = asRecord(input);
-    const raw = inputRec?.questions;
-    const questions: PendingQuestionFlow['questions'] = [];
-    for (const item of (Array.isArray(raw) ? raw : []).slice(0, 4)) {
-      const q = asRecord(item);
-      if (!q) continue;
-      const options = (Array.isArray(q.options) ? q.options : [])
-        .slice(0, 4)
-        .map((o) => {
-          const opt = asRecord(o);
-          return {
-            label: String(opt?.label ?? ''),
-            description: opt?.description == null ? undefined : String(opt.description),
-          };
-        })
-        .filter((o) => !!o.label);
-      const question = String(q.question ?? '');
-      if (!question || options.length < 2) continue;
-      questions.push({
-        question,
-        header: q.header == null ? undefined : String(q.header),
-        multiSelect: q.multiSelect === true,
-        options,
-      });
-    }
+  private surfaceQuestionFlow(
+    cliRequestId: string,
+    input: unknown,
+    decodedQuestions: readonly ClaudeDecodedQuestionItem[],
+  ): void {
+    const questions: PendingQuestionFlow['questions'] = decodedQuestions.map((q) => ({
+      question: q.question,
+      header: q.header,
+      multiSelect: q.multiSelect,
+      options: q.options.map((o) => ({ label: o.label, description: o.description })),
+    }));
     if (questions.length === 0) {
       this.surfacePermission(cliRequestId, 'AskUserQuestion', input, L('模型提问', 'Model question'));
       return;
@@ -520,7 +490,10 @@ export class ClaudeControlPlane {
       return;
     }
     this.questions.deleteFlow(flow.uiId);
-    const input = asRecord(flow.input) ?? {};
+    const input =
+      flow.input && typeof flow.input === 'object' && !Array.isArray(flow.input)
+        ? (flow.input as Record<string, unknown>)
+        : {};
     this.respondPermission(flow.cliRequestId, { behavior: 'allow', updatedInput: { ...input, answers: flow.answers } });
     this.emitStatusAfterAnswer();
   }
@@ -528,10 +501,10 @@ export class ClaudeControlPlane {
   // ------------------------------------------------ steer / cancelSteer
 
   /** `command_lifecycle` 命运帧：确认/撤销本端投递的 steer。 */
-  handleCommandLifecycle(ev: Record<string, unknown>): void {
-    this.host.captureSession(ev.session_id);
-    const uuid = str(ev.command_uuid);
-    const state = String(ev.state ?? '');
+  handleCommandLifecycle(ev: ClaudeDecodedCommandLifecycle): void {
+    this.host.captureSession(ev.sessionId);
+    const uuid = ev.commandUuid;
+    const state = ev.state;
     if (!uuid || !state) return;
     const entry = this.pendingSteerUuids.get(uuid);
     if (!entry) return;
@@ -718,15 +691,12 @@ export class ClaudeControlPlane {
   }
 
   /** `control_response`（csc-*）：`{cancelled:boolean}` 判定撤回结果。 */
-  handleSteerCancelResponse(requestId: string, response: Record<string, unknown> | undefined): void {
+  handleSteerCancelResponse(requestId: string, cancelled?: boolean, auditRaw?: unknown): void {
     const rec = [...this.pendingSteerCancels.values()].find((r) => r.requestId === requestId);
     if (!rec) return;
     const uuid = rec.uuid;
-    const payload = asRecord(response?.response) ?? {};
-    const rawCancelled = payload.cancelled ?? response?.cancelled;
-    const cancelled = typeof rawCancelled === 'boolean' ? rawCancelled : undefined;
     if (cancelled === undefined) {
-      compatAudit.record('claude', 'protocol-mismatch', 'cancel_async_message', response ?? {});
+      compatAudit.record('claude', 'protocol-mismatch', 'cancel_async_message', auditRaw ?? {});
       log.warn('engine.claude', 'cancelSteer: response carries no cancelled flag', { messageId: rec.messageId, requestId });
       this.settleSteerCancel(uuid, 'unknown');
       return;

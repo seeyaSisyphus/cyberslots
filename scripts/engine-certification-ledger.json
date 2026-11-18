@@ -129,7 +129,7 @@
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
       "anomalies": [],
-      "evidenceStatus": "live"
+      "evidenceStatus": "superseded"
     },
     {
       "engine": "omp",
@@ -154,7 +154,7 @@
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
       "anomalies": [],
-      "evidenceStatus": "live"
+      "evidenceStatus": "superseded"
     },
     {
       "engine": "opencode",
@@ -273,6 +273,73 @@
       "evidenceStatus": "live"
     },
     {
+      "engine": "kimi",
+      "version": "2.6.2",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "beabbab66f972d03b65104e0d3fc1a6561c5f46a33919c833cb48b11269e27b2",
+      "recordedAt": "2026-11-17T00:21:55.851Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: kimi 2.5.2 -> 2.6.2 upgrades KAP wire to Conversation v1 (subscribe/response handshake replacing client_hello/server_hello/subscribe_v2/ack, turns/turn.*/item.* replacing transcript.ops, GET /sessions/:id replacing /status) (basic-turn:255, edit:304, question:375, question-multi:355, cancel:250, approval:356, shell:352, shell-error:337, subagent:366, plan:376, resume:326, compact:286, background:369, steer:293)"
+      ],
+      "revision": {
+        "gitHead": "d0a0bfcd4094365a6bd1da1e54964997935dcf67",
+        "dirty": true,
+        "filesSha256": "e43cb9bf1d99c10ac864bb96f51fc4c2599bb42667693266d2b419124309a4d5"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "superseded"
+    },
+    {
+      "engine": "omp",
+      "version": "18.20.3",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "69abb7c6db87c98e66349589ae33a59277f2bd6ac49eedf87d571792dce8538d",
+      "recordedAt": "2026-11-17T00:28:39.954Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: S3审阅确认 omp 18.18.6->18.20.3 结构差异均为A类上游演进（model.compat重构、thinkingSignature/responseId->textSignature/thoughtSignature、SelectUiRequest可选UI字段、dumpTools、bash trace、shell单步、subagent内置sonic、background async:true及retry恢复字段），13场景eval回放drive=ok无适配器失明 (basic-turn:318, edit:333, question:365, question-multi:333, cancel:314, approval:387, shell:441, shell-error:362, subagent:432, background:585, compact:309, resume:301, steer:300)"
+      ],
+      "revision": {
+        "gitHead": "d0a0bfcd4094365a6bd1da1e54964997935dcf67",
+        "dirty": true,
+        "filesSha256": "8a2255b8ecf072bdce46c10b419dacaa2f6d932bc966b769f96a67784bb216de"
+      },
+      "rollbackCompatible": true,
+      "evidenceStatus": "superseded"
+    },
+    {
       "engine": "codex",
       "version": "0.169.0",
       "scenarios": [
@@ -303,6 +370,95 @@
         "filesSha256": "603a83571fba118de46b8450e0caef1dae6c70695d599eb3f0d60114a779c420"
       },
       "rollbackCompatible": true,
+      "evidenceStatus": "live"
+    },
+    {
+      "engine": "omp",
+      "version": "18.22.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "670586de5d8b3a6bf221067b9c044782534c058db1591f9d7a9f4528406fe2c2",
+      "recordedAt": "2026-11-17T01:35:32.406Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: S3审阅确认 omp 18.20.3->18.22.0 RPC wire仅BashResult新增可选fork字段(ShellForkOutcome)，其余差异均为模型输出可选元字段(thinking/summary/textSignature/intent/retryState)方差，全部13场景eval回放drive=ok无适配器失明 (question-multi:16, approval:24, shell-error:8, subagent:77, background:8, compact:17)"
+      ],
+      "revision": {
+        "gitHead": "fe98d1b7ac9c77dde78f55d5dbdf14965eb327bd",
+        "dirty": true,
+        "filesSha256": "4ab100f5d4d3932e3345423df59bdf2a47e0f77722fcb66f5a460b08d649d29e"
+      },
+      "rollbackCompatible": true,
+      "evidenceStatus": "live"
+    },
+    {
+      "engine": "kimi",
+      "version": "2.6.2",
+      "scenarios": [
+        "background"
+      ],
+      "evidenceSha256": "2536464277f33fd29274999218841c2119add9ae6a48a23205d813bfbda03719",
+      "recordedAt": "2026-11-17T15:09:34.521Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 后台续跑补齐 task.completed notification 与任务 ended_at/outcome；仅新增终态证据，item.output 扩展为对象或字符串，无字段删除；真实 adapter eval 已通过 (background:13)"
+      ],
+      "revision": {
+        "gitHead": "305c0937ffaaaecfb974b829435f7f9581690c0a",
+        "dirty": true,
+        "filesSha256": "75704bf8d45088707bbebf39044ae1f11c7a97a39b08432e5ddca3fc9e6fe675"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "superseded"
+    },
+    {
+      "engine": "kimi",
+      "version": "2.6.2",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "6dfe0a82a99381ce115c38ef18c71f05cac22c24035571ab80ce2f109524fe22",
+      "recordedAt": "2026-11-17T15:09:34.521Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: kimi 2.5.2 -> 2.6.2 upgrades KAP wire to Conversation v1 (subscribe/response handshake replacing client_hello/server_hello/subscribe_v2/ack, turns/turn.*/item.* replacing transcript.ops, GET /sessions/:id replacing /status) (basic-turn:255, edit:304, question:375, question-multi:355, cancel:250, approval:356, shell:352, shell-error:337, subagent:366, plan:376, resume:326, compact:286, background:369, steer:293)",
+        "accepted-structural-change: 后台续跑补齐 task.completed notification 与任务 ended_at/outcome；仅新增终态证据，item.output 扩展为对象或字符串，无字段删除；真实 adapter eval 已通过 (background:13)"
+      ],
+      "revision": {
+        "gitHead": "9a1b838a42df76d2f4778d62956097277d9da312",
+        "dirty": true,
+        "filesSha256": "3db52d8d301dc3be9d4ec1970fdbc51773e8bb5e7df08962b026b1f0705a771f"
+      },
+      "rollbackCompatible": false,
       "evidenceStatus": "live"
     }
   ]

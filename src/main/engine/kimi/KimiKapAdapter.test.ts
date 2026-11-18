@@ -1515,6 +1515,87 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
     await adapter.dispose();
   });
 
+  it('★ 回归：旧 active 收尾窗口内续跑仍开新回合并保持 running，旧 prompt 不再覆盖为 idle', async () => {
+    const { adapter, as, events } = makeRetryAdapter();
+    vi.stubGlobal('fetch', vi.fn(async () => okEnvelope({ prompt_id: 'msg-old' })));
+    const first = adapter.prompt('hello');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(as.active?.promptId).toBe('msg-old');
+
+    as.onEvent('turn.started', { agentId: 'main', turnId: 0, localTurn: 1, promptId: 'msg-old' });
+    as.onEvent('background.task.started', { info: taskInfo });
+    as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'completed', endedAt: 2 } });
+    // 真机时序：续跑 turn.started 先于旧 prompt 的 finally（旧 active 仍在）。
+    as.onEvent('turn.started', { agentId: 'main', turnId: 1, localTurn: 2, promptId: 'task:bg-1' });
+    as.onEvent('assistant.delta', { agentId: 'main', turnId: 1, delta: 'continued text' });
+    as.active?.resolve('completed');
+    await first;
+
+    expect(events.filter((event) => event.type === 'turn.started').map((event) => event.turnId)).toEqual([1, 2]);
+    expect(events.find((event) => event.type === 'text.delta')?.turnId).toBe(2);
+    expect(events.filter((event) => event.type === 'session.status').at(-1)?.status).toBe('running');
+    expect(bgStatuses(events).at(-1)?.pending).toBe(0);
+
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 1, reason: 'completed' });
+    expect(events.filter((event) => event.type === 'session.status').at(-1)?.status).toBe('idle');
+    await adapter.dispose();
+  });
+
+  it('★ 回归：重叠 prompt 与续跑的 step usage 按 localTurn 独立结算', async () => {
+    const { adapter, as, events } = makeRetryAdapter();
+    vi.stubGlobal('fetch', vi.fn(async () => okEnvelope({ prompt_id: 'msg-usage' })));
+    const first = adapter.prompt('hello');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    as.onEvent('turn.started', { agentId: 'main', turnId: 0, localTurn: 1, promptId: 'msg-usage' });
+    as.onEvent('turn.step.completed', {
+      agentId: 'main', turnId: 0, calls: 1,
+      usage: { inputOther: 10, inputCacheRead: 2, inputCacheCreation: 3, output: 4 },
+    });
+    as.onEvent('background.task.started', { info: taskInfo });
+    as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'completed', endedAt: 2 } });
+    as.onEvent('turn.started', { agentId: 'main', turnId: 1, localTurn: 2, promptId: 'task:bg-usage' });
+    as.onEvent('turn.step.completed', {
+      agentId: 'main', turnId: 1, calls: 1,
+      usage: { inputOther: 100, inputCacheRead: 20, inputCacheCreation: 30, output: 40 },
+    });
+    as.onEvent('error', { message: 'continuation error belongs to the newest open turn' });
+    as.active?.resolve('completed');
+    await first;
+
+    const firstEnd = turnEnds(events).find((event) => event.turnId === 1);
+    expect(firstEnd?.usage).toMatchObject({ inputTokens: 15, cachedInputTokens: 2, outputTokens: 4, apiCalls: 1 });
+    expect(errorEvents(events).at(-1)?.turnId).toBe(2);
+    expect(adapter.snapshotInFlightUsage()).toMatchObject({ inputTokens: 150, cachedInputTokens: 20, outputTokens: 40 });
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 1, reason: 'completed' });
+    expect(turnEnds(events).find((event) => event.turnId === 2)?.usage).toMatchObject({
+      inputTokens: 150, cachedInputTokens: 20, outputTokens: 40, apiCalls: 1,
+    });
+    await adapter.dispose();
+  });
+
+  it('★ 回归：多个续跑与 compact 分槽，收尾只影响自己的回合并保持其余回合 running', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('turn.started', { agentId: 'main', turnId: 1, localTurn: 1 });
+    as.onEvent('turn.started', { agentId: 'main', turnId: 2, localTurn: 2 });
+    as.onEvent('assistant.delta', { agentId: 'main', turnId: 2, localTurn: 2, delta: 'second' });
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 1, localTurn: 1 });
+    expect(events.filter((event) => event.type === 'text.delta').at(-1)?.turnId).toBe(2);
+    expect(events.filter((event) => event.type === 'session.status').at(-1)?.status).toBe('running');
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 2, localTurn: 2 });
+    expect(events.filter((event) => event.type === 'session.status').at(-1)?.status).toBe('idle');
+
+    as.onEvent('compaction.started', {});
+    const compactTurn = 3;
+    as.onEvent('turn.started', { agentId: 'main', turnId: 3, localTurn: compactTurn + 1 });
+    as.onEvent('compaction.completed', { result: { tokensBefore: 100, tokensAfter: 50 } });
+    expect(events.filter((event) => event.type === 'session.status').at(-1)?.status).toBe('running');
+    as.onEvent('assistant.delta', { agentId: 'main', turnId: 3, localTurn: compactTurn + 1, delta: 'after compact' });
+    expect(events.filter((event) => event.type === 'text.delta').at(-1)?.turnId).toBe(compactTurn + 1);
+    as.onEvent('turn.ended', { localTurn: compactTurn + 1, reason: 'completed' });
+    expect(events.filter((event) => event.type === 'session.status').at(-1)?.status).toBe('idle');
+    await adapter.dispose();
+  });
+
   it('compact 合成回合同属自发族：开始即消费 pendingCont，收尾不再挂起', async () => {
     const { adapter, as, events } = makeBgAdapter();
     // 任何 detached 任务终态都会开 pending；compaction 认领的是这唯一的接续账。
@@ -1843,6 +1924,24 @@ describe('KimiKapAdapter 回合用量口径', () => {
     expect(snap.outputTokens).toBe(18); // 10 + 8
     // calls：主 step 1 + 子代理 step 1；终态不补 —— 总计 2。
     expect(snap.apiCalls).toBe(2);
+    void adapter.dispose();
+  });
+
+  it('迟到的子代理 step usage 仍归创建它的回合，不污染后续续跑', () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('turn.started', { agentId: 'main', turnId: 1, localTurn: 1 });
+    as.onEvent('subagent.spawned', { subagentId: 'sa-late', subagentName: 'explore' });
+    as.onEvent('turn.started', { agentId: 'main', turnId: 2, localTurn: 2 });
+    as.onEvent('turn.step.completed', {
+      agentId: 'sa-late', turnId: 1, calls: 1,
+      usage: { inputOther: 40, inputCacheRead: 5, output: 8 },
+    });
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 2, localTurn: 2 });
+    expect(turnEnds(events).find((event) => event.turnId === 2)?.usage).toBeUndefined();
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 1, localTurn: 1 });
+    expect(turnEnds(events).find((event) => event.turnId === 1)?.usage).toMatchObject({
+      inputTokens: 45, cachedInputTokens: 5, outputTokens: 8, apiCalls: 1,
+    });
     void adapter.dispose();
   });
 
@@ -3758,6 +3857,60 @@ describe('KimiKapAdapter Conversation v1 帧（2.6 事件词汇）', () => {
     expect(
       events.filter((e): e is Extract<EngineEvent, { type: 'text.delta' }> => e.type === 'text.delta').map((e) => e.text),
     ).toEqual(['hello v1']);
+    await adapter.dispose();
+  });
+
+  it('★ 全链回归：onWsMessage 重叠续跑 + notification 开头，正文与 running/idle 归正确回合', async () => {
+    const { adapter, as, events } = makeRetryAdapter();
+    Object.assign(as, {
+      wire: { transport: 'v1', events: 'conversation', interaction: 'interaction', source: 'meta', gen: 1 },
+      attachedAt: 0,
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => okEnvelope({ prompt_id: 'msg-old' })));
+    const nowIso = '2026-11-17T00:00:00.000Z';
+    const send = (type: string, payload: Json): void => {
+      as.onWsMessage({ type, session_id: 'sess-1', agent_id: 'main', event_created_at: nowIso, ...payload });
+    };
+    const start = (turnId: string, ordinal: number): void => {
+      send('turn.started', {
+        turn: { turn_id: turnId, ordinal, kind: 'agent', status: 'running', started_at: nowIso, steps: [] },
+      });
+    };
+    const text = (turnId: string, itemId: string, value: string): void => {
+      send('item.started', {
+        turn_id: turnId,
+        item: { type: 'assistant_message', item_id: itemId, status: 'running', created_at: nowIso, text: value },
+      });
+    };
+    const first = adapter.prompt('hello');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    start('t_1', 1);
+    text('t_1', 'a-first', 'first');
+    start('t_2', 2);
+    send('item.ended', {
+      turn_id: 't_2',
+      item: {
+        type: 'notification', item_id: 'task:bg-1:completed', notification_id: 'task:bg-1:completed',
+        status: 'ended', outcome: 'completed', created_at: nowIso, title: 'done', body: 'done',
+        severity: 'info', notification_type: 'task.completed', source: { kind: 'background_task', id: 'bg-1' },
+      },
+    });
+    text('t_2', 'a-continued', 'continued');
+    as.active?.resolve('completed');
+    await first;
+
+    expect(events.filter((event) => event.type === 'turn.started').map((event) => event.turnId)).toEqual([1, 2]);
+    expect(events.filter((event) => event.type === 'text.delta').map((event) => [event.turnId, event.text])).toEqual([
+      [1, 'first'], [2, 'continued'],
+    ]);
+    expect(events.filter((event) => event.type === 'session.status').at(-1)?.status).toBe('running');
+    send('turn.ended', {
+      turn: {
+        turn_id: 't_2', ordinal: 2, kind: 'agent', status: 'ended', outcome: 'completed',
+        started_at: nowIso, ended_at: nowIso, steps: [],
+      },
+    });
+    expect(events.filter((event) => event.type === 'session.status').at(-1)?.status).toBe('idle');
     await adapter.dispose();
   });
 

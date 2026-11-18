@@ -26,6 +26,7 @@ import type { SpawnSpec } from '../cliSpawnSpec';
 import { builtinAgentEnvOverrides } from '@shared/subagentPresets';
 import { stripModelVariantSuffix } from '@shared/modelName';
 import { classifyEntry } from '../cliInstallType';
+import { compareSemverTriplet, parseSemverTriplet } from '../semver';
 import { newestNpmPackage } from '../npmGlobal';
 import { EngineStartError } from '../engineError';
 import { L } from '../../i18n';
@@ -271,12 +272,6 @@ const cliProbe = createCliVersionProbe<string | undefined>({
   cacheKey: (explicitEntry) => explicitEntry?.trim() ?? '',
 });
 
-function parseVersionTriplet(version: string): [number, number, number] {
-  const m = version.match(/(\d+)\.(\d+)\.(\d+)/);
-  if (!m) return [0, 0, 0];
-  return [Number(m[1]) || 0, Number(m[2]) || 0, Number(m[3]) || 0];
-}
-
 function probeVersion(explicitEntry?: string): string | undefined {
   return cliProbe.version(explicitEntry);
 }
@@ -290,7 +285,7 @@ function probeVersion(explicitEntry?: string): string | undefined {
 export function claudeSupportsGoalCommand(explicitEntry?: string): boolean {
   const v = probeVersion(explicitEntry);
   if (!v) return true;
-  const [maj, min] = parseVersionTriplet(v);
+  const [maj, min] = parseSemverTriplet(v);
   return maj > 2 || (maj === 2 && min >= 1);
 }
 
@@ -300,8 +295,7 @@ export function claudeSupportsGoalCommand(explicitEntry?: string): boolean {
 export function claudeSupportsForwardSubagentText(explicitEntry?: string): boolean {
   const v = probeVersion(explicitEntry);
   if (!v) return true;
-  const [maj, min, patch] = parseVersionTriplet(v);
-  return maj > 2 || (maj === 2 && (min > 1 || (min === 1 && patch >= 220)));
+  return compareSemverTriplet(v, '2.1.220') >= 0;
 }
 
 /** CLAUDE_CODE_SUBAGENT_MODEL 语义版本门：2.1.251 起从「覆盖一切子代理模型」
@@ -313,10 +307,8 @@ export function claudeSupportsForwardSubagentText(explicitEntry?: string): boole
 export function claudeSubagentModelOverridesAll(explicitEntry?: string): boolean {
   const v = probeVersion(explicitEntry);
   if (!v) return true;
-  const [maj, min, patch] = parseVersionTriplet(v);
-  return maj < 2 || (maj === 2 && (min < 1 || (min === 1 && patch < 251)));
+  return compareSemverTriplet(v, '2.1.251') < 0;
 }
-
 
 function probeVersionAsync(explicitEntry?: string): Promise<string | undefined> {
   return cliProbe.versionAsync(explicitEntry);

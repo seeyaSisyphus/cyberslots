@@ -23,6 +23,8 @@ import type { BackgroundTaskStatus } from '@shared/backgroundTask';
 
 import { L } from '../../i18n';
 import { DEFAULT_TURN_WATCHDOG_MIN } from '../turnWatchdog';
+import type { ResolvedProtocolProfile } from '../ir';
+import { OMP_FRAME_CATALOG, OMP_UI_REQUEST_CATALOG } from './dialect';
 import type { ToolCardContentInput } from '../toolCard';
 import type { SubagentStream } from '../subagentStream';
 import {
@@ -72,39 +74,12 @@ export const GENERATION_FAILED_RE =
   /Generation failed with finish reason:\s*(MALFORMED_FUNCTION_CALL|UNEXPECTED_TOOL_CALL)\s*$/i;
 
 /**
- * **按设计不投**的已知帧 —— 显式列出，未列出的才进审计。
+ * **按设计不投**的已知帧（从 `OMP_FRAME_CATALOG` 单一真值表派生）—— 显式列出，未列出的才进审计。
  */
-export const DEFERRED_FRAMES = new Set<string>([
-  'todo_auto_clear',
-  'retry_fallback_applied',
-  'retry_fallback_succeeded',
-  'tool_stream_update',
-  'model_changed',
-  'advisor_cost_changed',
-  'advisor_yielded',
-  'ttsr_triggered',
-  'irc_message',
-  'cache_warming_start',
-  'cache_warming_end',
-  'config_warnings_changed',
-  'manual_compaction_start',
-  'manual_compaction_end',
-  'btw_delta',
-  'btw_record',
-  'live_phase',
-  'live_levels',
-  'live_transcript',
-  'live_end',
-]);
+export const DEFERRED_FRAMES = new Set<string>(OMP_FRAME_CATALOG.listKnownTypes().ignored);
 
-/** `extension_ui_request.method` 中 CS 无对应面、已知可忽略的方法（不审计，防刷屏）。 */
-export const IGNORED_UI_METHODS = new Set<string>([
-  'setWidget',
-  'setStatus',
-  'setTitle',
-  'set_editor_text',
-  'open_url',
-]);
+/** `extension_ui_request.method` 中 CS 无对应面、已知可忽略的方法（从 `OMP_UI_REQUEST_CATALOG` 单一真值表派生）。 */
+export const IGNORED_UI_METHODS = new Set<string>(OMP_UI_REQUEST_CATALOG.listKnownTypes().ignored);
 
 /** 本回合从实时帧捕获的致命失败（红线 9）。 */
 export interface TurnFailure {
@@ -186,6 +161,7 @@ export interface OmpAdapterOptions {
   /** 宿主工具（MCP server）清单。 */
   hostMcpServers?: HostMcpServerSpec[];
   createTransport?: OmpTransportFactory;
+  protocolProfile?: ResolvedProtocolProfile;
 }
 
 /** `provider/modelId` → `{provider, modelId}`（首个 `/` 切分）。 */

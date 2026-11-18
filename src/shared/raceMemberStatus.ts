@@ -49,7 +49,7 @@ export interface RaceMemberStatusInput {
   status?: SessionStatus;
   /** 角色会话虽已回 idle，但引擎仍在跑后台任务或主进程 awaitingBgDrain 等待接续。 */
   backgroundPending?: boolean;
-  /** 整场被应用重启打断：成员一律停止，不再显示运行态。 */
+  /** 整场处于打断态：已停止/未水合/后台挂起成员收敛为停止态；真实在飞（starting/running/awaiting）仍按运行中处理（isRaceRoleLiveBusy）。 */
   interrupted?: boolean;
 }
 
@@ -81,9 +81,29 @@ export function isRaceRoleBackgroundPending(
 }
 
 /**
+ * 赛马角色会话是否处于「有效运行中」忙态（结合整场 `interrupted` 标记，双端同口径）：
+ *  - 若会话 `status` 显式为 `starting / running / awaiting`（应用重启会在 SessionManager
+ *    启动期把历史会话全部重置为 `closed`，故该三态只可能代表本进程内的真实在飞回合），
+ *    即使主进程此前因异常分支写入了 `interrupted: true`，角色仍在运行，返回 `true`（UI
+ *    如实显示「进行中」并保留单角色停止入口，防止界面停滞与假死矛盾）；
+ *  - 否则若 `interrupted` 为真（重启恢复、`status === undefined` 未水合、`idle + bgPending`
+ *    残余），一律判非忙（收敛为「已停止」）；
+ *  - 其余走 `isRaceSessionBusy(status, backgroundPending)`。
+ */
+export function isRaceRoleLiveBusy(
+  status: SessionStatus | undefined,
+  backgroundPending = false,
+  interrupted = false,
+): boolean {
+  if (status !== undefined && RACE_MEMBER_BUSY_STATUSES.has(status)) return true;
+  if (interrupted) return false;
+  return isRaceSessionBusy(status, backgroundPending);
+}
+
+/**
  * 成员状态（顺序即优先级，**不要调整**）：
  * `finished` → `failed` → 非本环节 `waiting` → 无会话 `waiting` →
- * `interrupted` 停止 → 忙（含 status 缺省 / idle+backgroundPending）`running` → 其余 `stopped`。
+ * 有效运行忙态（`starting/running/awaiting` 恒算运行中；`interrupted` 仅收束未水合/空闲）`running` → 其余 `stopped`。
  *
  * `failed` 必须排在 `!active` 之前：初审降级后 `raceRoleActive` 已判 false，
  * 若先判 inactive 会把它显示成「等待中」（桌面上正是这个缺口）。
@@ -93,7 +113,6 @@ export function raceMemberStatus(s: RaceMemberStatusInput): RaceMemberStatus {
   if (s.failed) return 'stopped';
   if (!s.active) return 'waiting';
   if (!s.hasSession) return 'waiting';
-  if (s.interrupted) return 'stopped';
-  if (isRaceSessionBusy(s.status, s.backgroundPending === true)) return 'running';
+  if (isRaceRoleLiveBusy(s.status, s.backgroundPending === true, s.interrupted === true)) return 'running';
   return 'stopped';
 }

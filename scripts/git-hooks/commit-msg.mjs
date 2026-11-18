@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveGitCommonDir, validateCommitPolicy } from '../lib/gitTrailers.mjs';
-import { appendBypassRecord, bypassLogPath } from './reference-transaction.mjs';
+import { appendBypassRecord, bypassLogPath } from '../lib/gitBypass.mjs';
 
 function stagedFiles(cwd) {
   try {

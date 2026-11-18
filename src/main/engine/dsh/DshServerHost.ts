@@ -32,6 +32,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { findFreePort } from '../../util/net';
 import { compatAudit } from '../compatAudit';
+import { reportProtocolIssue } from '../ir';
 import { awaitEngineTreeExit, killEngineTree } from '../killTree';
 import { EngineStartError } from '../engineError';
 import { DshHostRegistry } from './dshHostRegistry';
@@ -695,7 +696,7 @@ export class DshServerHost {
       }
       if (!event) return; // 已知静默帧
       if (event.kind === 'unknown') {
-        compatAudit.record('dsh', 'unknown-event', event.frameType, event.raw);
+        reportProtocolIssue({ kind: 'unknown', engine: 'dsh', detail: event.frameType, raw: event.raw });
         return;
       }
       this.deliver(target, event);
@@ -816,7 +817,7 @@ export class DshServerHost {
         this.deliver({ kind: 'session', sessionId: item.sessionId }, item);
         return;
       case 'unknown':
-        compatAudit.record('dsh', 'unknown-event', item.frameType, item.raw);
+        reportProtocolIssue({ kind: 'unknown', engine: 'dsh', detail: item.frameType, raw: item.raw });
         return;
       default:
         return;

@@ -105,4 +105,57 @@ describe('LaneZoom · 泳道放大弹层', () => {
     });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('赛道仍在进行中但该选手已冲线（running=true 且 finished=true）时，展开弹层仍显示「已冲线」而非「已停止」', async () => {
+    useChatStore.setState({
+      sessions: [
+        {
+          id: 'sess-a',
+          engine: 'antigravity',
+          title: '选手 A',
+          cwd: 'C:/work',
+          chatMode: 'work',
+          modelId: 'gemini-4-hydrogen',
+          permissionMode: 'default',
+          planMode: true,
+          status: 'idle',
+          createdAt: 1,
+          updatedAt: 1,
+          pinned: false,
+        },
+      ],
+      ui: {
+        'sess-a': {
+          hydrated: true,
+          messages: [
+            { kind: 'user', id: 'm1', turnId: 1, text: 'hello task', createdAt: 10 },
+            { kind: 'text', id: 'm2', turnId: 1, text: 'final plan', streaming: false, createdAt: 20 },
+          ],
+          models: { current: 'gemini-4-hydrogen', available: ['gemini-4-hydrogen'] },
+          modes: { current: 'default', available: ['default'], planMode: true },
+          commands: [],
+        },
+      },
+    });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <LaneZoom
+          title="选手 A"
+          badge="A"
+          subtitle="Antigravity · gemini-4-hydrogen · xhigh"
+          sessionId="sess-a"
+          tone="a"
+          running
+          finished
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('已冲线');
+    expect(container.textContent).not.toContain('已停止');
+  });
 });

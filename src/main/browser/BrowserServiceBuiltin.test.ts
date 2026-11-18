@@ -920,8 +920,8 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
       screenWidth: 1024,
       screenHeight: 768,
     });
-    const vpParsed = JSON.parse(textOf(vpRes)) as { width: number; height: number; innerWidth: number; innerHeight: number };
-    expect(vpParsed).toMatchObject({ width: 1024, height: 768, innerWidth: 1024, innerHeight: 768 });
+    const vpParsed = JSON.parse(textOf(vpRes)) as { width: number; height: number; innerWidth: number; innerHeight: number; appliedTo: string; visible: boolean; env: { innerWidth: number } };
+    expect(vpParsed).toMatchObject({ width: 1024, height: 768, innerWidth: 1024, innerHeight: 768, appliedTo: "agent", visible: false, env: { innerWidth: 1024 } });
   });
 
   it('new_page({ isolatedContext }) 在 builtin 多页模式下透传隔离分区参数给 agentNewTab', async () => {

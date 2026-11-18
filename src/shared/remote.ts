@@ -1531,6 +1531,8 @@ export interface RemoteQueuedItem {
   documentCount?: number;
   /** 文件引用路径（非图片附件）：手机端魔法贴气泡/编辑回填切分用。 */
   fileAttachments?: string[];
+  /** 选区/赛马产物魔法贴投影（marker 预计算供手机端队列预览与编辑回填，不含快照正文）。 */
+  selections?: RemoteSelectionRef[];
   /** 引导已注入、等待引擎消费（user.echo）——手机行内显示「引导中」。 */
   steering?: boolean;
   /** steer 是否已被引擎受理：false = 仍在途/尚未受理（手机端只显示 spinner，
@@ -1559,6 +1561,8 @@ export interface RemoteQueueConsumedItem {
   documentCount?: number;
   /** 文件引用路径（非图片附件）：桥接 pending 气泡的魔法贴切分用。 */
   fileAttachments?: string[];
+  /** 选区/赛马产物魔法贴投影（桥接 pending 气泡切分胶囊，不出正文）。 */
+  selections?: RemoteSelectionRef[];
   /** 该队列项按 Goal 派发（手机桥接气泡带 sentAsGoal 语义）。 */
   goal?: boolean;
 }

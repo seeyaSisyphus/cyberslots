@@ -320,4 +320,72 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     });
     expect(container.textContent).toMatch(/1[45]s/);
   });
+
+  it('泳道头副标题（引擎/模型）独立占满第二行宽度，不被右侧状态栏挤压', async () => {
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <RaceLane
+          title="选手 C"
+          subtitle="Oh My Pi · provider-b/claude-opus-4-6 · xhigh"
+          badge="C"
+          sessionId="sess-builder"
+          running
+          fill
+        />,
+      );
+    });
+    const sub = container.querySelector('.pl-8.font-mono');
+    expect(sub).not.toBeNull();
+    expect(sub?.textContent).toBe('Oh My Pi · provider-b/claude-opus-4-6 · xhigh');
+    // 确认副标题与右侧状态不在同一行容器里（避免横向挤压）
+    expect(sub?.parentElement?.textContent).toContain('进行中');
+    expect(sub?.previousElementSibling?.textContent).toContain('选手 C');
+  });
+
+  it('长/多行赛马指令在泳道内默认折叠为单行摘要，点击可展开并可再收起', async () => {
+    const prevUi = useChatStore.getState().ui['sess-builder']!;
+    useChatStore.setState({
+      ui: {
+        'sess-builder': {
+          ...prevUi,
+          messages: [
+            {
+              kind: 'user',
+              id: 'm-long',
+              turnId: 1,
+              text: '【只读约束】本轮只做分析与规划。\n第二行详细要求正文内容_EXPANDED_DETAIL',
+              createdAt: 10,
+            },
+            { kind: 'text', id: 'm-ans', turnId: 1, text: '开始分析', streaming: false, createdAt: 20 },
+          ],
+        },
+      },
+    });
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceLane title="选手 B" subtitle="Kimi" badge="B" sessionId="sess-builder" running fill />);
+    });
+
+    const toggle = container.querySelector('[data-testid="race-prompt-collapsed"]') as HTMLButtonElement | null;
+    expect(toggle).not.toBeNull();
+    expect(toggle?.textContent).toContain('【只读约束】本轮只做分析与规划。');
+    expect(container.textContent).not.toContain('第二行详细要求正文内容_EXPANDED_DETAIL');
+    expect(container.textContent).toContain('开始分析');
+
+    await act(async () => {
+      toggle?.click();
+    });
+    expect(container.querySelector('[data-testid="race-prompt-collapsed"]')).toBeNull();
+    expect(container.textContent).toContain('第二行详细要求正文内容_EXPANDED_DETAIL');
+
+    const collapseBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('收起'));
+    expect(collapseBtn).not.toBeNull();
+    await act(async () => {
+      collapseBtn?.click();
+    });
+    expect(container.querySelector('[data-testid="race-prompt-collapsed"]')).not.toBeNull();
+  });
 });

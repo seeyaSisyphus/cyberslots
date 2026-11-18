@@ -11,6 +11,7 @@
 
 import { useCallback, useRef, type RefObject } from 'react';
 
+import type { RaceArtifactSelection } from '@shared/types';
 import type { RemoteUserAttachment } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import type { DraftDocument, DraftFileRef, LocalImage } from '../store/remoteStore';
@@ -40,12 +41,13 @@ const EMPTY_DOCS: DraftDocument[] = [];
 export interface DraftInputActions {
   /** 清空全部输入草稿（发送成功 / 已入队 / 已入本机队列）。 */
   clear: () => void;
-  /** 失败恢复：正文 + 图片 + 文件引用 + 文档（文档由 base64 反算 size）。 */
+  /** 失败恢复：正文 + 图片 + 文件引用 + 文档（文档由 base64 反算 size） + 赛马产物选区。 */
   restore: (
     text: string,
     images: LocalImage[],
     files: DraftFileRef[],
     docs: RemoteUserAttachment[],
+    selections?: RaceArtifactSelection[],
   ) => void;
 }
 
@@ -55,6 +57,7 @@ export function useDraftInputActions(
   setImages: (images: LocalImage[] | ((prev: LocalImage[]) => LocalImage[])) => void,
   setDraftFiles: (sessionId: string, files: DraftFileRef[] | ((prev: DraftFileRef[]) => DraftFileRef[])) => void,
   setDocs: SetDocuments,
+  setDraftSelections?: (sessionId: string, selections: RaceArtifactSelection[]) => void,
 ): DraftInputActions {
   return {
     clear: () => {
@@ -62,12 +65,14 @@ export function useDraftInputActions(
       setImages([]);
       setDraftFiles(sessionId, []);
       setDocs([]);
+      setDraftSelections?.(sessionId, []);
     },
-    restore: (text, images, files, docs) => {
+    restore: (text, images, files, docs, selections) => {
       setInput(text);
       setImages(images);
       setDraftFiles(sessionId, files);
       setDocs(draftDocumentsFromPayload(docs));
+      setDraftSelections?.(sessionId, selections ?? []);
     },
   };
 }

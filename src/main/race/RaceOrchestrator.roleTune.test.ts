@@ -497,4 +497,125 @@ describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
     expect(emitted.some((m) => m.includes('已手动停止'))).toBe(true);
     expect(emitted.some((m) => m.includes('重启'))).toBe(false);
   }, 60000);
+
+  it('T12 与 pendingTurns 解耦但 host.isSessionBusy=true 的在飞回合：stopRole / cancel / overrideAudit 仍可叫停', async () => {
+    const busySet = new Set<string>(['role-builder-1']);
+    const cancels: string[] = [];
+    const host: RaceSessionHost = {
+      spawn: async () => 'role-new',
+      prompt: async () => undefined,
+      cancelTurn: (sid) => {
+        cancels.push(sid);
+        busySet.delete(sid);
+      },
+      isSessionBusy: (sid) => busySet.has(sid),
+      transcript: () => '',
+      changesDigest: async () => '',
+      onTurnEnded: () => () => undefined,
+      emit: () => undefined,
+      persist: () => undefined,
+    };
+
+    // 1) interrupted=true 且未入 pendingTurns，但会话仍在跑 → stopRole 必须命中 cancelTurn
+    const g1 = makeGroup({
+      id: 'race-decoupled-1',
+      stage: 'building',
+      interrupted: true,
+      error: '自动发送已拦截',
+      sessions: { builder: 'role-builder-1' },
+    });
+    const orch1 = new RaceOrchestrator(host, [g1]);
+    expect(orch1.stopRole(g1.id, 'builder')).toBe(true);
+    expect(cancels).toEqual(['role-builder-1']);
+    // 停掉后 busy=false → 再次 stopRole 返回 false
+    expect(orch1.stopRole(g1.id, 'builder')).toBe(false);
+
+    // 2) cancel 整场中止时同样兜底取消解耦忙会话
+    busySet.add('role-builder-1');
+    cancels.length = 0;
+    const g2 = makeGroup({
+      id: 'race-decoupled-2',
+      stage: 'building',
+      interrupted: true,
+      sessions: { builder: 'role-builder-1' },
+    });
+    const orch2 = new RaceOrchestrator(host, [g2]);
+    orch2.cancel(g2.id);
+    expect(cancels).toEqual(['role-builder-1']);
+    expect(g2.stage).toBe('done');
+    expect(g2.outcome).toBe('aborted');
+
+    // 3) overrideAudit 人工放行时同样兜底取消解耦忙会话
+    busySet.add('role-builder-1');
+    cancels.length = 0;
+    const g3 = makeGroup({
+      id: 'race-decoupled-3',
+      stage: 'repairing',
+      interrupted: true,
+      audit: { passed: false, issues: ['问题一'], body: '问题' },
+      sessions: { builder: 'role-builder-1', auditor: 'role-auditor-old' },
+    });
+    const orch3 = new RaceOrchestrator(host, [g3]);
+    orch3.overrideAudit(g3.id);
+    expect(cancels).toEqual(['role-builder-1']);
+    expect(g3.stage).toBe('done');
+    expect(g3.auditOverridden).toBe(true);
+
+    // 4) resume() 遇到本进程仍在跑的阶段会话：保留 interrupted 与实时 stageAt，不双发也不清表针
+    busySet.add('role-auditor-live');
+    const prompts4: string[] = [];
+    const errors4: string[] = [];
+    const stageAt0 = Date.now() - 5000;
+    const g4 = makeGroup({
+      id: 'race-resume-live-1',
+      stage: 'auditing',
+      interrupted: true,
+      sessions: { auditor: 'role-auditor-live' },
+    });
+    const orch4 = new RaceOrchestrator(
+      {
+        ...host,
+        prompt: async (sid) => {
+          prompts4.push(sid);
+        },
+        emit: (_id, e) => {
+          if (e.type === 'race.error') errors4.push(e.message);
+        },
+      },
+      [g4],
+    );
+    g4.stageAt = stageAt0;
+    orch4.resume(g4.id);
+    await flush();
+    expect(prompts4).toHaveLength(0);
+    expect(g4.interrupted).toBe(true);
+    expect(g4.stageAt).toBe(stageAt0);
+    expect(errors4[0]).toContain('回合在运行');
+
+    // 5) runAuditing 在等待改动摘要 settle 窗期间被 cancel 后不再回滚 stage 或继续调用 ensureRole
+    const spawns5: string[] = [];
+    const g5 = makeGroup({
+      id: 'race-audit-cancel-window',
+      stage: 'building',
+      sessions: { builder: 'role-builder-5' },
+    });
+    const orch5 = new RaceOrchestrator(
+      {
+        ...host,
+        spawn: async (spec) => {
+          spawns5.push(spec.role);
+          return `role-${spec.role}-new`;
+        },
+        changesDigest: async () => {
+          orch5.cancel(g5.id);
+          return 'modified src/a.ts';
+        },
+      },
+      [g5],
+    );
+    await (orch5 as unknown as { runAuditing(g: RaceGroup): Promise<void> }).runAuditing(g5);
+    expect(g5.stage).toBe('done');
+    expect(g5.outcome).toBe('aborted');
+    expect(spawns5).toHaveLength(0);
+  });
 });

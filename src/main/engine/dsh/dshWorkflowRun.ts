@@ -7,7 +7,7 @@
 
 import type { WorkflowRunView } from '@shared/types';
 import { settleWorkflowView } from '@shared/workflowSettle';
-import { compatAudit } from '../compatAudit';
+import { reportProtocolIssue } from '../ir';
 import { buildToolContent, type TitleCleanPolicy, type ToolCardFrame } from '../toolCard';
 import {
   mapWorkflowAgentState,
@@ -108,7 +108,7 @@ export class DshWorkflowCoordinator {
     const idx = at >= 0 ? at : 0;
     const pending = this.pendingWorkflows[idx];
     if (!pending) {
-      compatAudit.record('dsh', 'unknown-event', 'workflow-run-start:unclaimed', evt.runId);
+      reportProtocolIssue({ kind: 'unknown', engine: 'dsh', detail: 'workflow-run-start:unclaimed', raw: evt.runId });
       return;
     }
     this.pendingWorkflows.splice(idx, 1);
@@ -164,7 +164,7 @@ export class DshWorkflowCoordinator {
     );
     const callId = this.workflowRunToCallId.get(evt.runId);
     if (!callId) {
-      compatAudit.record('dsh', 'unknown-event', 'workflow-run-end:unmapped', evt.runId);
+      reportProtocolIssue({ kind: 'unknown', engine: 'dsh', detail: 'workflow-run-end:unmapped', raw: evt.runId });
       return;
     }
     const view = this.workflowViews.get(callId);

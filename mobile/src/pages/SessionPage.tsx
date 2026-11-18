@@ -32,6 +32,8 @@ import { DRAFT_DOCUMENT_ACCEPT, draftDocumentsToPayload } from '../services/atta
 import { haptics } from '../services/haptics';
 import { addImageFiles } from '../services/images';
 import { CHANGES_SETTLE_DELAYS_MS, resolveVisibleChanges } from '@shared/changesVisibility';
+import type { RaceArtifactSelection } from '@shared/types';
+import { selectionChipLabeler, selectionChipMarker } from '@shared/selectionChips';
 import { dshPresetLabel } from '@shared/dshPresets';
 import { engineDefaultsToGoalSupported, engineSupportsAgentPreset, engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { imageLimitForEngine } from '@shared/mobileImagePolicy';
@@ -162,6 +164,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const docPayload = draftDocumentsToPayload(docs);
   const draftFiles = useRemoteStore((s) => s.draftFiles[sessionId]);
   const setDraftFiles = useRemoteStore((s) => s.setDraftFiles);
+  const draftSelections = useRemoteStore((s) => s.draftSelections[sessionId]);
+  const setDraftSelections = useRemoteStore((s) => s.setDraftSelections);
+  const removeDraftSelection = useRemoteStore((s) => s.removeDraftSelection);
   const input = draft;
   const setInput = useCallback((v: string): void => setDraft(sessionId, v), [sessionId, setDraft]);
 
@@ -191,6 +196,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const slashOpen = slashQuery !== null && slashDismissed !== input;
   const images = draftImages ?? [];
   const fileChips = useMemo(() => draftFiles ?? [], [draftFiles]);
+  const selectionChips = useMemo(() => draftSelections ?? [], [draftSelections]);
   const setImages = useCallback(
     (update: DraftImage[] | ((prev: DraftImage[]) => DraftImage[])): void => {
       setDraftImages(sessionId, update);
@@ -212,7 +218,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     inputRef,
     disabled: effectiveArchivedView,
   });
-  const { clear: clearDraftStorage, restore: restoreDrafts } = useDraftInputActions(sessionId, setInput, setImages, setDraftFiles, setDocs);
+  const { clear: clearDraftStorage, restore: restoreDrafts } = useDraftInputActions(sessionId, setInput, setImages, setDraftFiles, setDocs, setDraftSelections);
   const clearDrafts = useCallback((): void => {
     clearDraftStorage();
     collapseExpandedInput();
@@ -452,6 +458,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     setImages,
     fileChips,
     setDraftFiles,
+    selectionChips,
+    setDraftSelections,
     docs,
     docPayload,
     setDocs,
@@ -500,7 +508,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           ? '执行中'
           : 'Running';
 
-  const hasAttachmentRows = images.length > 0 || fileChips.length > 0 || docs.length > 0;
+  const hasAttachmentRows = images.length > 0 || fileChips.length > 0 || docs.length > 0 || selectionChips.length > 0;
   const hasDraft = !!(input.trim() || sttActive || hasAttachmentRows);
   const canFlipStop = inFlight && hasDraft && !!(turnBusy && session && (session.status === 'running' || awaiting));
 
@@ -1634,6 +1642,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onRemoveFileChip={(i) => {
             haptics.impact('light');
             setDraftFiles(sessionId, (list) => list.filter((_, j) => j !== i));
+          }}
+          selectionChips={selectionChips}
+          onOpenSelectionChip={(sel: RaceArtifactSelection) => {
+            haptics.impact('light');
+            const ref = selectionChipMarker(sel, selectionChipLabeler(isZh ? 'zh' : 'en'));
+            setSelView({ messageId: 'draft', ref, localSelection: sel });
+          }}
+          onRemoveSelectionChip={(id: string) => {
+            haptics.impact('light');
+            removeDraftSelection(sessionId, id);
           }}
           hasAttachmentRows={hasAttachmentRows}
           inputRef={inputRef}

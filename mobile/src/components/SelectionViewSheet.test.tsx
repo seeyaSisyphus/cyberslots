@@ -104,4 +104,67 @@ describe('SelectionViewSheet', () => {
 
     await cleanup();
   });
+
+  it('赛马产物：按需拉取快照并以 Markdown 渲染（显示角色标签、不显示 WrapText 切换）', async () => {
+    vi.spyOn(client, 'call').mockResolvedValue({
+      selection: {
+        id: 'rs-1',
+        kind: 'race_artifact',
+        raceId: 'race-1',
+        artifactKind: 'finalPlan',
+        title: '最终方案 v1',
+        roleLabel: '裁判',
+        text: '## 核心结论\n\n采用魔法贴通道。',
+      },
+    });
+    const { host, cleanup } = await renderSheet({
+      messageId: 'msg-race-1',
+      ref: {
+        id: 'rs-1',
+        kind: 'race_artifact',
+        marker: '最终方案 v1 (裁判)(race:race-1:finalPlan)',
+        name: '最终方案 v1',
+        rangeLabel: ' (裁判)',
+        path: 'race:race-1:finalPlan',
+      },
+    });
+
+    expect(host.textContent).toContain('最终方案 v1');
+    expect(host.textContent).toContain('(裁判)');
+    expect(host.textContent).toContain('核心结论');
+    expect(host.querySelector('button[aria-label="自动换行"]')).toBeNull();
+
+    await cleanup();
+  });
+
+  it('赛马产物草稿本地预览：携带 localSelection 时直接渲染，不发 session.selectionSnapshot', async () => {
+    const callSpy = vi.spyOn(client, 'call');
+    const { host, cleanup } = await renderSheet({
+      messageId: 'draft',
+      ref: {
+        id: 'rs-draft',
+        kind: 'race_artifact',
+        marker: '独立审计 (审计未通过)(race:race-1:audit)',
+        name: '独立审计',
+        rangeLabel: ' (审计未通过)',
+        path: 'race:race-1:audit',
+      },
+      localSelection: {
+        id: 'rs-draft',
+        kind: 'race_artifact',
+        raceId: 'race-1',
+        artifactKind: 'audit',
+        title: '独立审计',
+        roleLabel: '审计未通过',
+        text: '**问题清单**：需要补充单测。',
+      },
+    });
+
+    expect(callSpy).not.toHaveBeenCalled();
+    expect(host.textContent).toContain('独立审计');
+    expect(host.textContent).toContain('(审计未通过)');
+    expect(host.textContent).toContain('问题清单');
+
+    await cleanup();
+  });
 });

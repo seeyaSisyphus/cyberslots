@@ -7,6 +7,11 @@
  */
 
 import { compatAudit } from '../compatAudit';
+import {
+  reportProtocolIssue,
+  SubagentCardKernelController,
+  type SubagentCardKernelProfile,
+} from '../ir';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent, type ToolCardFrame } from '../toolCard';
 import type { DshServerHost } from './DshServerHost';
@@ -95,6 +100,7 @@ export interface DshSubagentRuntimeHost {
   addTurnUsage: (raw: DshChildUsageBuckets, opts: DshChildUsageAccOpts) => void;
   addBackgroundUsage: (raw: DshChildUsageBuckets, opts: DshChildUsageAccOpts) => void;
   hydrateSubagent: (childId: string, callId: string, opts?: { skipProgress?: boolean; usageOnly?: boolean }) => Promise<void>;
+  subagentCardProfile?: SubagentCardKernelProfile;
 }
 
 /** continuable 派发回执：`started subagent <name>`（或旧版 `<childId>`）。 */
@@ -119,11 +125,43 @@ export class DshSubagentRuntime {
     { input: number; cacheRead: number; cacheWrite: number; output: number; calls: number; toolCalls: number }
   >();
 
-  constructor(private readonly host: DshSubagentRuntimeHost) {}
+  readonly cardKernel: SubagentCardKernelController;
+
+  constructor(private readonly host: DshSubagentRuntimeHost) {
+    this.cardKernel = new SubagentCardKernelController(
+      host.subagentCardProfile ?? {
+        cardMode: 'snapshot',
+        closeDebounceMs: 0,
+        splitCardsSupported: false,
+      },
+      (frame) => {
+        if (frame.kind !== 'tool.upsert' || frame.status === 'in_progress') return;
+        const text = frame.content?.text;
+        this.host.emitToolSettle({
+          turnId: frame.turnId,
+          toolCallId: frame.toolCallId,
+          status: frame.status,
+          content: buildToolContent({
+            background: false,
+            receipt: false,
+            ...(text ? { text } : {}),
+          }),
+        });
+      },
+    );
+  }
 
   /** 记录一张新开的子代理派发卡，等待 `subagent/catalog` 按 label 认领。 */
   recordPending(entry: DshPendingSubagent): void {
     this.pendingSubagents.push(entry);
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'opened',
+      toolCallId: entry.callId,
+      turnId: entry.turnId,
+      title: entry.label,
+      emitFrame: false,
+    });
   }
 
   /** `subagent/catalog` 认领等待队列里的派发卡 + 按 `mode` 开子会话实时流（detached 标记同步补发）。 */
@@ -134,7 +172,7 @@ export class DshSubagentRuntime {
       const auditKey = this.pendingSubagents.length === 0
         ? 'subagent/catalog:no-pending-call'
         : 'subagent/catalog:unclaimed';
-      compatAudit.record('dsh', 'unknown-event', auditKey, { childId, label, mode });
+      reportProtocolIssue({ kind: 'unknown', engine: 'dsh', detail: auditKey, raw: { childId, label, mode } });
       return;
     }
     this.pendingSubagents.splice(at, 1);
@@ -193,7 +231,7 @@ export class DshSubagentRuntime {
     this.host.subagentBg.settle(childId);
     const view = this.subagents.get(childId);
     if (!view) {
-      compatAudit.record('dsh', 'unknown-event', 'subagent-settled:unknown-child', { childId, summary });
+      reportProtocolIssue({ kind: 'unknown', engine: 'dsh', detail: 'subagent-settled:unknown-child', raw: { childId, summary } });
       return;
     }
     const status = subagentSettlementStatus(summary);
@@ -277,6 +315,7 @@ export class DshSubagentRuntime {
   disposeAll(): void {
     for (const childId of [...this.childStreams.keys()]) this.stopChildStream(childId);
     this.childUsageTotals.clear();
+    this.cardKernel.submit({ kind: 'subagent.control', op: 'reset' });
   }
 
   /** 开一个子代理的**子会话实时流**（认领时调用一次）。 */
@@ -325,8 +364,18 @@ export class DshSubagentRuntime {
   private emitChildFrame(childId: string, state: DshChildStreamState, frame: SubagentProgressFrame): void {
     if (state.closed || this.host.isDisposed()) return;
     if (frame.transcript?.length) state.sawEntries = true;
+    const turnId = this.subagents.get(childId)?.turnId ?? this.host.getTurnId();
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'progress',
+      toolCallId: state.callId,
+      turnId,
+      ...(frame.line !== undefined ? { line: frame.line } : {}),
+      ...(frame.transcript ? { transcript: frame.transcript } : {}),
+      emitFrame: false,
+    });
     this.host.emitToolOpen({
-      turnId: this.subagents.get(childId)?.turnId ?? this.host.getTurnId(),
+      turnId,
       toolCallId: state.callId,
       content: buildToolContent({ progress: frame }),
     });
@@ -442,10 +491,19 @@ export class DshSubagentRuntime {
   /** 路由模型早出（子流快照投影 → 卡面模型徽标）。 */
   private emitChildModel(childId: string, state: DshChildStreamState, sel: DshModelSelection): void {
     if (!sel.provider || !sel.model) return;
+    const model = `${sel.provider}/${sel.model}`;
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'meta',
+      toolCallId: state.callId,
+      model,
+      modelSource: 'engine',
+      emitFrame: false,
+    });
     this.host.emitToolOpen({
       turnId: this.subagents.get(childId)?.turnId ?? this.host.getTurnId(),
       toolCallId: state.callId,
-      content: buildToolContent({ subagent: { model: `${sel.provider}/${sel.model}`, modelSource: 'engine' } }),
+      content: buildToolContent({ subagent: { model, modelSource: 'engine' } }),
     });
   }
 
@@ -465,15 +523,16 @@ export class DshSubagentRuntime {
       if (at < 0) return;
       this.pendingSubagents.splice(at, 1);
     }
-    this.host.emitToolSettle({
-      turnId: view?.turnId ?? this.host.getTurnId(),
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: 'settled',
       toolCallId: callId,
+      turnId: view?.turnId ?? this.host.getTurnId(),
       status,
-      content: buildToolContent({
-        background: false,
-        receipt: false,
-        ...(text ? { text } : {}),
-      }),
+      ...(text ? { summary: text } : {}),
+      isBackground: false,
+      receipt: false,
+      immediate: true,
     });
     if (childId) {
       const state = this.childStreams.get(childId);

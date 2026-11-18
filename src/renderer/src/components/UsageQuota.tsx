@@ -12,6 +12,7 @@ import { Tip } from './Tip';
 
 
 import {
+  ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL,
   antigravityQuotaTone,
   groupOmpQuotaWindows,
   isOmpWeeklyWindow,
@@ -172,7 +173,7 @@ function windowLabel(w: OmpQuotaWindow, t: (k: MsgKey) => string): string {
 }
 
 /** 通道 → 徽标样式/名称（供紧凑列表行 OmpQuotaRow 使用）。 */
-function channelTheme(channel?: string): { badge: string; name: string } {
+function channelTheme(channel?: string, channelLabel?: string): { badge: string; name: string } {
   if (channel === 'gemini-argon') {
     return {
       badge: 'border border-violet-500/25 bg-violet-500/10 text-violet-600 dark:text-violet-400',
@@ -182,7 +183,7 @@ function channelTheme(channel?: string): { badge: string; name: string } {
   if (channel === 'gemini') {
     return {
       badge: 'border border-blue-500/25 bg-blue-500/10 text-blue-600 dark:text-blue-400',
-      name: 'Gemini',
+      name: channelLabel === ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL ? ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL : 'Gemini',
     };
   }
   if (channel === 'claude') {
@@ -236,7 +237,7 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
                     const label = windowLabel(w, t);
                     const weekly = isOmpWeeklyWindow(w);
                     const WinIcon = weekly ? CalendarDays : Clock;
-                    const famTheme = channelTheme(w.channel ?? w.family);
+                    const famTheme = channelTheme(w.channel ?? w.family, w.channelLabel);
                     const key = `${w.channel ?? w.family ?? ''}-${w.windowId}`;
                     return roomy ? (
                       <span key={key} className="flex w-64 items-center whitespace-nowrap">
@@ -366,7 +367,12 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
                             style={{ gridColumn: '1 / -1', gridRow: spacerRow }}
                           />
                         )}
-                        <Tip content={fullName} side="top" align="start" disabled={fullName === shortName}>
+                        <Tip
+                          content={fullName}
+                          side="top"
+                          align="start"
+                          disabled={fullName === shortName && shortName !== ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL}
+                        >
                           <div
                             className="flex min-w-0 items-center gap-2 self-center pr-2"
                             style={{

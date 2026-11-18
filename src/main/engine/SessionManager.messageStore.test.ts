@@ -16,6 +16,7 @@ import { serializeSelections } from '@shared/selectionChips';
 
 import { SessionManager } from './SessionManager';
 import { hasUnsettledToolCards } from './historyRecovery';
+import { sessionManagerSeam } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -571,7 +572,7 @@ describe('无逐条确认引擎的 steer 消费边界', () => {
     };
     sessionsOf(sm).set('s1', live);
     adapter.setSteerBoundaryListener(() => {
-      (sm as unknown as { turnOrdering: { noteSteerBoundary: (sid: string) => void } }).turnOrdering.noteSteerBoundary('s1');
+      sessionManagerSeam(sm).turnOrdering.noteSteerBoundary('s1');
     });
 
     fire(sm, 's1', { type: 'turn.started', turnId: 1 });

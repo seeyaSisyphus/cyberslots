@@ -56,13 +56,13 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
-import { normalizeErrorRaw, normalizeErrorStatus } from '@shared/errorDetail';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
+import { DialectCensusTracker, TurnLifecycleKernel, TurnSettlementController, type DialectCensusSnapshot, type EmittedEventSink, type ResolvedProtocolProfile } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type {
   CommandCatalogAware,
   Compactable,
+  DialectCensusAware,
   DocumentCapable,
   EngineAdapter,
   Forkable,
@@ -83,6 +83,7 @@ import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { buildSkillExpansionText, readCommandBody, substituteArgs } from '../../slash/slashService';
 import type { OpencodeEventHub, OpencodeSseEvent } from './OpencodeEventHub';
 import { OC_V2_ROUTES, looksLikeHtml, ocV2SessionRoute } from './opencodeProtocol';
+import { decodeOpencodeInboundSse, type OpencodeDecodedPermissionAsked } from './opencodeWireDecoder';
 import {
   errMsg,
   firstString,
@@ -93,7 +94,7 @@ import { OpencodeSteerController } from './opencodeSteer';
 import { OpencodeSubagents } from './opencodeSubagents';
 import { OpencodeToolEvents } from './opencodeToolEvents';
 import { splitOpencodeAttachments } from './opencodeAttachments';
-import { buildPermissionAskedFrame } from './opencodePermissionCard';
+import { buildPermissionAskedFrameFromDecoded } from './opencodePermissionCard';
 import { opencodeFetchWithTimeoutBody } from './opencodeHttp';
 import { EngineRetryTracker } from './engineRetry';
 import type { OpencodeServerHost } from './OpencodeServerHost';
@@ -134,8 +135,8 @@ export interface OpencodeAdapterOptions {
   turnTimeoutMin?: number;
   /** 多根工作区的其余根目录（走会话级 permission ruleset 预放行）。 */
   extraDirs?: string[];
-  /** 全局子代理配置（OPENCODE_CONFIG_CONTENT 文本 + 指纹）；server 重启生效。 */
   subagentConfig?: { content: string; key: string };
+  protocolProfile?: ResolvedProtocolProfile;
 }
 
 /** plan 开关 → opencode agent（逐消息携带，与权限轴正交）。 */
@@ -144,49 +145,7 @@ function agentFor(plan: boolean): string {
 }
 
 /** 权限选项现用现算 — 标签随当前界面语言（模块级常量会冻结启动时语言）。 */
-
-/**
- * 已知且刻意不渲染的 v2 事件 —— 不进兼容审计（避免正常流量刷爆审计面板）。
- * 不在表内的事件一律进 `compatAudit`（版本漂移防御）。
- */
-const KNOWN_IGNORED_SSE = new Set([
-  // 目录刷新（由 hub 的目录级监听者消费，会话级投影无动作）
-  'agent.updated', 'command.updated', 'skill.updated', 'model.updated', 'provider.updated',
-  'integration.updated', 'plugin.updated', 'reference.updated', 'websearch.updated',
-  'vcs.branch.updated', 'project.updated', 'config.updated', 'models-dev.refreshed',
-  'credential.updated', 'credential.switched', 'lsp.updated',
-  'mcp.status.changed', 'mcp.tools.changed', 'mcp.resources.changed',
-  'experimental.mcp.event', 'experimental.mcp.subscription.changed',
-  // 会话生命周期（本端不消费，属正常流量）
-  'session.renamed', 'session.metadata.updated', 'session.viewed',
-  // 正常流量：压缩增量是真实高频事件；`session.status` 在 ServerDefinitions 内
-  //（当前版本无发布点，留作前向兼容）。v1 的 usage.recorded/command.executed/
-  // session.error 不在 v2 公共流，无需登记。
-  'session.compaction.delta', 'session.status',
-  'session.agent.selected', 'session.model.selected', 'session.permissions', 'session.diff',
-  'session.instructions.updated', 'session.message.content.updated',
-  'session.inbox.delivery.changed', 'session.skill.activated',
-  'session.revert.staged', 'session.revert.cleared', 'session.revert.committed',
-  'session.shell.started', 'session.shell.ended', 'session.compacted', 'session.forked',
-  'session.deleted', 'session.updated',
-  'session.text.started', 'session.text.ended',
-  'session.reasoning.started', 'session.reasoning.ended',
-  'session.tool.input.delta', 'session.tool.input.ended',
-  'session.instructions.updated',
-  // 服务端连接握手 / 全局
-  'server.connected', 'global.disposed', 'location.shutdown',
-  // v2 回合内生命周期（**正常流量**，本端不投影：收尾只认 execution.succeeded/failed/
-  // interrupted，逐步用量只认 step.ended）。缺了这几条会把高频正常事件刷进兼容审计，
-  // 把审计面板淹掉、并让真正的协议漂移看不见（真机 e2e 实测，2026-09-30）。
-  'session.step.started', 'session.step.first-token', 'session.step.streamed',
-  'session.step.failed', 'session.retry.scheduled',
-  // 本端不应答的回执（自己发的 resolved 已就地发过）。
-  // ⚠ `form.cancelled` **不在**此表：它是引擎侧的权威结算（`core/form.ts` 的
-  // `bus.publish(Form.Event.Cancelled)`），承载「用户点 X 后 DELETE 的回声」与
-  // 「引擎自发取消（会话关闭 / 表单被 close）」两条必达路径。放进忽略表会让前端
-  // 永远收不到 `permission.resolved` → 提问卡定格在等待态、点 X 也关不掉。
-  'permission.replied',
-]);
+/** Known SSE event taxonomy lives in `./dialect` (`OPENCODE_SSE_CATALOG`). */
 
 /**
  * 引擎内部目录的 `external_directory` 白名单（镜像 opencode
@@ -231,12 +190,12 @@ export class OpencodeAdapter
     SteerCancellable,
     DocumentCapable,
     TelemetryReadable,
-    NativeInjectable
+    NativeInjectable,
+    DialectCensusAware
 {
   /** v2 的 `capabilities.input` 是模态数组，PDF 以文档块进模型；
    *  Word/Excel 仍退化成路径附注，由客户端本地抽文本兜底。 */
   readonly nativeDocumentExtensions: ReadonlySet<string> = new Set(['.pdf']);
-
   /** catalog 能力元数据：attachment=false 或输入模态明确排除 PDF 时返回空集合。
    *
    * **判据必须与引擎逐字对齐**：opencode 的 `model-request` 用
@@ -262,12 +221,12 @@ export class OpencodeAdapter
     return entry.inputModalities.some((v) => v.startsWith('pdf')) ? new Set(['.pdf']) : new Set();
   }
 
+  readonly dialectCensus = new DialectCensusTracker('opencode');
   private sessionID = '';
   /** 当前工作目录 —— 引擎可通过 `session_move`/worktree 工具把会话搬到别的目录
    *  （`session.moved`）。位置级 HTTP 端点（model/command/form）与新建会话必须跟它走，
    *  不能钉死在构造时的 `opts.cwd`（否则搬走后目录/命令/表单仍打旧 location）。 */
   private currentDirectory: string;
-  private turnId = 0;
   private disposed = false;
   private modelId: string;
   private mode: PermissionMode;
@@ -277,17 +236,9 @@ export class OpencodeAdapter
   private hubUnsub: (() => void) | undefined;
   private dirUnsub: (() => void) | undefined;
   private hostExitUnsub: (() => void) | undefined;
-  private turnDone: (() => void) | undefined;
   private readonly turnWatchdog: TurnWatchdog;
-  private turnHadError = false;
-  private readonly engineRetry = new EngineRetryTracker({
-    turnId: () => this.turnId,
-    ingest: (frame) => this.kernel.ingest(frame),
-    now: () => Date.now(),
-  });
-  /** 用户主动点停止 → cancel() 置 true，finishTurn 据此区分 cancelled vs error。 */
-  private cancelRequested = false;
-  private turnStartedAt = 0;
+  private readonly turnSettlement: TurnSettlementController;
+  private readonly engineRetry: EngineRetryTracker;
   /** MiniMax-M3 等模型把 `<think>` 内联在 text 里（opencode 不拆），二次分流。 */
   private readonly splitter = new ThinkSplitter();
   /** 用量账本、上下文水位回填与压缩卡片状态机。 */
@@ -321,48 +272,26 @@ export class OpencodeAdapter
    * 多问表单（`form.id` → flow）逐问出卡，每个子问题卡按 `${formId}#${idx}`
    * 落账，整单 `Form.Answer` 从账推导（`buildFormAnswer`）。
    */
-  private readonly questions = new QuestionFlowController<PendingFormFlow>({
-    emit: (event) => {
-      if (event.type !== 'permission.resolved') return;
-      this.kernel.ingest({
-        kind: 'permission.resolved',
-        requestId: event.requestId,
-        ...(event.optionId !== undefined ? { optionId: event.optionId } : {}),
-        ...(event.note !== undefined ? { note: event.note } : {}),
-      });
-    },
-  });
+  private readonly questions: QuestionFlowController<PendingFormFlow>;
   /** 服务端命令名拦截表（小写 → 清单原始名）。 */
   private serverCommands = new Map<string, string>();
   /** 后台子代理挂起账本（共享件）。 */
-  private readonly bg = new BackgroundLedger({
-    emit: (s) => this.kernel.ingest({ kind: 'background.status', ...s }),
-    log: (m, f) => log.info('engine.opencode', m, f),
-  });
-  /** 自发回合包络标记 + 细分。
-   *
-   *  `envelopeKind` 决定自发回合收尾时的 `backgroundKind`（压缩 vs 普通任务），
-   *  而「这回合是压缩」的事实由 `session.compaction.started` 给出 —— 它与开络的
-   *  `session.execution.started` **谁先到不确定**：先到就记进 `envelopeKind`，
-   *  后到就落 `envelopeKindPending` 等开络时认领（此前该字段零赋值点，
-   *  压缩类自发回合的 `backgroundKind:'compact'` 语义一直是坏的）。 */
-  private spontaneous = false;
-  private envelopeKind: 'task' | 'compact' | undefined;
-  /** 开络前已知的包络细分（压缩帧先于执行帧到达时暂存）。 */
-  private envelopeKindPending: 'compact' | undefined;
+  private readonly bg: BackgroundLedger;
 
-  /**
-   * 「本回合在途」的**唯一判据**：有 prompt 回合（`turnDone`）**或**自发接续回合
-   * （`spontaneous`）在进行。
-   *
-   * 为什么必须并起来：自发回合没有 prompt 在途，`turnDone` 恒为空。任何 `!turnDone
-   * → 丢弃` 的守卫都会把接续回合的正文/思考/用量/重试信号一起静默吞掉 ——
-   * 真机实证：后台子代理结束后引擎续跑 13 分钟，工具卡落了 97 张而 `text` 与
-   * `thinking` 各 0 行（2026-11-09）。新增「回合在途」判据一律走本 getter，
-   * 不要再各自写 `!this.turnDone`。
-   */
+  private get turnId(): number {
+    return this.turnSettlement.turnId;
+  }
+  private get turnStartedAt(): number {
+    return this.turnSettlement.startedAtMs;
+  }
+  private get cancelRequested(): boolean {
+    return this.turnSettlement.isCancelRequested();
+  }
+  private get turnHadError(): boolean {
+    return this.turnSettlement.isErrorFlagged();
+  }
   private get turnActive(): boolean {
-    return !!this.turnDone || this.spontaneous;
+    return this.turnSettlement.isTurnActive();
   }
   /** 子代理订阅、后台卡台账与子代理卡面用量。 */
   private readonly subagents: OpencodeSubagents;
@@ -411,6 +340,45 @@ export class OpencodeAdapter
       },
     });
     this.toolCards = this.kernel.toolCards;
+    this.bg = new BackgroundLedger(
+      {
+        emit: (s) => this.kernel.ingest({ kind: 'background.status', ...s }),
+        log: (m, f) => log.info('engine.opencode', m, f),
+      },
+      opts.protocolProfile?.background ?? { pendingChannel: false },
+    );
+    this.turnSettlement = new TurnSettlementController(
+      opts.protocolProfile?.turnSettlement ?? {
+        quietWindowMs: 2_000,
+        selfResumedQuietMs: 0,
+        noOpVerifyMs: 45_000,
+        supportsSpontaneousTurns: true,
+        spontaneousStopReason: 'background',
+        continuationFlagMode: 'spontaneous',
+        supportsNoOpReplayGuard: true,
+        watchdogKillStopReason: 'error',
+        settleOpenQuestionsOnTurnEnd: false,
+      },
+      this.kernel,
+    );
+    this.questions = new QuestionFlowController<PendingFormFlow>({
+      profile: opts.protocolProfile?.question,
+      emit: (event) => {
+        if (event.type !== 'permission.resolved') return;
+        this.kernel.ingest({
+          kind: 'permission.resolved',
+          requestId: event.requestId,
+          ...(event.optionId !== undefined ? { optionId: event.optionId } : {}),
+          ...(event.note !== undefined ? { note: event.note } : {}),
+        });
+      },
+    });
+    this.engineRetry = new EngineRetryTracker({
+      turnId: () => this.turnId,
+      ingest: (frame) => this.kernel.ingest(frame),
+      now: () => Date.now(),
+      ...(opts.protocolProfile?.retry ? { retryProfile: opts.protocolProfile.retry } : {}),
+    });
     this.currentDirectory = opts.cwd;
     this.modelId = opts.modelId ?? '';
     this.mode = opts.permissionMode ?? 'default';
@@ -422,6 +390,9 @@ export class OpencodeAdapter
       isTurnActive: () => this.turnActive,
       isDisposed: () => this.disposed,
       getContextWindow: (modelId) => this.entryOf(modelId)?.contextWindow,
+      usageProfile: opts.protocolProfile?.usage,
+      ...(opts.protocolProfile?.compaction ? { compactionProfile: opts.protocolProfile.compaction } : {}),
+      kernelSink: this.kernel,
       toolCards: this.toolCards,
       emitUsageUpdate: (u) => {
         this.kernel.ingest({ kind: 'usage.update', ...u });
@@ -437,6 +408,8 @@ export class OpencodeAdapter
       subscribeHub: (dir, sid, fn) => this.hub.subscribe(dir, sid, fn),
       toolCards: this.toolCards,
       ingest: (frame) => this.kernel.ingest(frame),
+      applyDecodeResult: (res) => this.kernel.applyDecodeResult(res),
+      census: this.dialectCensus,
       emitToolSingle: (frame) => this.toolCards.emitSettle({ ...frame, mode: 'snapshot' }),
       registerBg: (id, bgOpts) => this.bg.register(id, bgOpts),
       settleBg: (bgOpts) => this.bg.settle(bgOpts),
@@ -444,13 +417,14 @@ export class OpencodeAdapter
       addBackgroundUsage: (raw, usageOpts) => this.usage.addChildBackgroundUsage(raw, usageOpts),
       addBackgroundDurationMs: (ms) => this.usage.addBackgroundDurationMs(ms),
       markStepUsage: () => {},
-      onChildPermissionAsked: (childSessionId, d) => this.handlePermissionAsked(childSessionId, d),
-      onChildFormEvent: (childSessionId, type, d) => this.forms.handleSse(childSessionId, type, d),
+      onChildPermissionAsked: (childSessionId, perm) => this.handlePermissionAsked(childSessionId, perm),
+      onChildFormEvent: (childSessionId, event) => this.forms.handleDecodedSse(childSessionId, event),
+      subagentCardProfile: opts.protocolProfile?.subagentCard,
     });
     this.forms = new OpencodeFormFlow({
       getSessionId: () => this.sessionID,
       getTurnId: () => this.turnId,
-      isTurnRunning: () => Boolean(this.turnDone || this.spontaneous),
+      isTurnRunning: () => this.turnActive,
       isDisposed: () => this.disposed,
       isUnattended: () => this.opts.unattended === true,
       questions: this.questions,
@@ -483,12 +457,12 @@ export class OpencodeAdapter
       },
       onSubagentCalled: (callId, turnId, name, input, content) => {
         const childId = this.subagents.childIdFor(callId);
-        this.openChildCard(callId, name, firstString(input.description), input);
-        if (childId) this.subagents.subscribeChild(childId, callId, firstString(input.agent));
+        this.openChildCard(callId, name, input.description, { agent: input.agent });
+        if (childId) this.subagents.subscribeChild(childId, callId, input.agent);
         return this.subagents.emitBackgroundReceiptIfNeeded(callId, turnId, name, input, content);
       },
-      onSubagentSettled: (callId, turnId, name, d, output, failed, fallbackTitle) => {
-        this.subagents.settleToolSubagent(callId, turnId, name, d, output, failed, fallbackTitle);
+      onSubagentSettled: (callId, turnId, name, settled, output, failed, fallbackTitle) => {
+        this.subagents.settleToolSubagent(callId, turnId, name, settled, output, failed, fallbackTitle);
       },
     });
     this.steers = new OpencodeSteerController({
@@ -616,9 +590,7 @@ export class OpencodeAdapter
         message: L('opencode server 进程退出，当前回合中断（下次发送自动重启续接）', 'opencode server exited — current turn interrupted (auto-restarts on next send)'),
       });
       this.kernel.setStatus('error', 'server-exited');
-      // 自发回合 turnDone 为空，占位收尾且保持 error
-      this.turnDone ??= () => undefined;
-      this.finishTurn(this.cancelRequested ? 'cancelled' : 'error');
+      this.settleCurrentTurn(this.cancelRequested ? 'cancelled' : 'error', undefined, false);
     } else {
       this.kernel.setStatus('closed', 'server-stopped');
     }
@@ -650,8 +622,7 @@ export class OpencodeAdapter
     // 释放 = 本代内核与工具卡账作废（对齐其余引擎的 dispose 清账点；此后只可能是迟到帧兜底）。
     this.kernel.dispose({ settleOpenTurn: false });
     this.turnWatchdog.disarm();
-    this.turnDone?.();
-    this.turnDone = undefined;
+    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'disposed', settleOpenTurn: false });
     // 共享 server 不杀 —— host 生命周期由主进程退出流程管理。
   }
 
@@ -835,25 +806,20 @@ export class OpencodeAdapter
    * 回合收尾一律等 `session.execution.*`。
    */
   private async runTurn(path: string, body: Json): Promise<void> {
-    this.closeSpontaneousTurn(false);
-    const turnId = ++this.turnId;
-    this.turnHadError = false;
-    this.cancelRequested = false;
+    if (this.turnSettlement.isSpontaneous()) {
+      this.settleCurrentTurn('background', undefined, false);
+    }
     this.splitter.reset();
     this.usage.onTurnStart();
-    this.turnStartedAt = Date.now();
     this.toolEvents.clear();
-    // 新回合起点清工具卡状态机（对齐 claude/kimi/antigravity）：上一回合的卡若在本回合
-    // 迟到收尾，终态路径走 openAndSettle 单帧兜底（不丢卡）；这里清空只防跨回合
-    // toolCallId 空间与台账无界增长。
     this.toolCards.clear();
+    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'prompt-dispatched', emitFrames: false });
+    const turnId = this.turnId;
     this.kernel.beginPrompt({ turnId });
     this.bg.drain();
 
     try {
-      const done = new Promise<void>((resolve) => {
-        this.turnDone = resolve;
-      });
+      const done = this.turnSettlement.createPromptWaiter();
       this.turnWatchdog.arm();
       void this.api(path, { method: 'POST', body: JSON.stringify(body) })
         .then((res) => {
@@ -867,11 +833,10 @@ export class OpencodeAdapter
       await done;
     } finally {
       this.turnWatchdog.disarm();
-      this.turnDone = undefined;
+      this.turnSettlement.resolvePromptWaiter();
       if (!this.disposed) this.kernel.setStatus('idle');
     }
   }
-
   /** prompt/command 通道失败：回合成败由 `session.execution.*` 单独决定，POST
    *  通道只是错误通道。真失败由 execution.failed / turnWatchdog / host.onExit
    *  三路独立兜底（各自都会 finishTurn）。仅留 debug 日志。 */
@@ -917,8 +882,7 @@ export class OpencodeAdapter
 
   async cancel(): Promise<void> {
     if (!this.sessionID) return;
-    this.cancelRequested = true;
-    // 挂起权限先拒掉：interrupt 停回合后若还挂着 permission，服务端可能继续等应答。
+    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-requested' });
     for (const requestId of [...this.pendingPermissions]) this.answerPermission(requestId);
     // 提问卡同理，但**刻意不走 answerPermission**（对齐 omp 的注释）：那条路会
     // surface 下一问，取消途中反而再挂起一轮。这里直接逐卡定格 + 清账。
@@ -1043,8 +1007,8 @@ export class OpencodeAdapter
    *   · 自动档（auto/yolo/unattended）直接放行，同样经 `answerPermission` 走该路由；
    *   · 其余档位出卡。子会话的卡也走同一 `this.turnId`（父回合），与过程流同流。
    */
-  private handlePermissionAsked(sessionId: string, d: Json): void {
-    const id = String(d.id ?? '');
+  private handlePermissionAsked(sessionId: string, permission: OpencodeDecodedPermissionAsked): void {
+    const id = permission.id;
     if (!id) return;
     if (sessionId !== this.sessionID) this.childSessionByPermission.set(id, sessionId);
     if (this.mode === 'auto' || this.mode === 'yolo' || this.opts.unattended) {
@@ -1053,13 +1017,10 @@ export class OpencodeAdapter
       return;
     }
     this.pendingPermissions.add(id);
-    // 卡片载荷下沉为纯函数（`opencodePermissionCard.buildPermissionAskedFrame`）：
-    // action 作标题、resources 逐行进正文、缺省 body 必须是 undefined。
-    this.kernel.ingest(buildPermissionAskedFrame(d, id, this.turnId));
+    this.kernel.ingest(buildPermissionAskedFrameFromDecoded(permission, this.turnId));
     this.kernel.setStatus('awaiting');
     this.turnWatchdog.pause();
   }
-
   /** Native fork（服务端复制历史）— sidechat 直接续接。
    *  v2 路径同名但**响应换了信封**（`{data:{id}}`，v1 是裸 `{id}`）。 */
   async fork(): Promise<{ engineSessionId: string } | null> {
@@ -1255,6 +1216,10 @@ export class OpencodeAdapter
    * text/reasoning/tool 各有 started/delta/ended，**事件自带 assistantMessageID
    * 与 ordinal**，不需要 role 表。
    */
+  getDialectCensus(): DialectCensusSnapshot {
+    return this.dialectCensus.snapshot();
+  }
+
   private onSse(evt: OpencodeSseEvent): void {
     if (this.disposed) return;
     // 录制器旁路：只读透传解码后的事件（不改 evt、不影响任何分支）。
@@ -1264,190 +1229,154 @@ export class OpencodeAdapter
       /* 采集是旁路：失败不许影响真实事件处理 */
     }
     this.turnWatchdog.feed();
-    const d = (evt.data ?? {}) as Json;
-    switch (evt.type) {
+    const decoded = decodeOpencodeInboundSse(evt, { census: this.dialectCensus });
+    this.kernel.applyDecodeResult(decoded.result);
+    const e = decoded.event;
+    switch (e.kind) {
       // -------------------------------------------- 回合收尾（v2 唯一真源）
       case 'session.execution.succeeded': {
-        // 重试后重新产出成功步骤 = 重试链已恢复（step.started 通常已结算，幂等）。
         this.engineRetry.settle('recovered');
-        this.settleTurn(this.cancelRequested ? 'cancelled' : this.turnHadError ? 'error' : 'end_turn');
+        this.settleViaEnvelope(this.cancelRequested ? 'cancelled' : this.turnHadError ? 'error' : 'end_turn');
         return;
       }
       case 'session.execution.failed': {
-        const err = (d.error ?? {}) as Json;
-        this.turnHadError = true;
-        // 用户主动中止时引擎也会报 failed —— 不落「供应商错误」卡（同 v1 口径）。
+        this.turnSettlement.submit({ kind: 'turn.settlement', op: 'error-flagged' });
         if (!this.cancelRequested) {
-          // v2.0.22 起 `SessionError` 新增可选 `response: { body }`（上游原始响应体，
-          // 见 opencode `c14a1f5acf`）—— 透出它让「400 参数错」从一句话变可见原文。
-          // **必须在适配层出口完成脱敏 + 截断**（errorDetail.normalizeErrorRaw）：
-          // 错误体可能回显 prompt / URL 令牌，而消息随后会落盘并进 RPC，
-          // 一旦原样下去就是「凭据进 RPC」红线（契约 36）。
-          const raw = normalizeErrorRaw((err.response as Json | undefined)?.body);
           this.kernel.ingest({
             kind: 'error',
             turnId: this.turnId,
             source: 'provider',
-            message: String(err.message ?? L('未知引擎错误', 'Unknown engine error')),
-            code: firstString(err.type),
-            ...(normalizeErrorStatus(err.status) !== undefined
-              ? { status: normalizeErrorStatus(err.status) }
-              : {}),
-            ...(raw ? { raw } : {}),
+            message: e.message,
+            code: e.code,
+            ...(e.status !== undefined ? { status: e.status } : {}),
+            ...(e.raw ? { raw: e.raw } : {}),
           });
         }
-        // 重试链终态：**先落错误卡再结算**，脚注才能挂到刚落的这张卡上
-        //（「已自动重试 N 次仍失败」）；用户中止时无卡可挂，只清渲染层状态。
         this.engineRetry.settle(this.cancelRequested ? 'cancelled' : 'exhausted');
-        this.settleTurn(this.cancelRequested ? 'cancelled' : 'error');
+        this.settleViaEnvelope(this.cancelRequested ? 'cancelled' : 'error');
         return;
       }
       case 'session.execution.interrupted': {
-        const reason = String(d.reason ?? 'user');
-        if (reason !== 'user' && !this.cancelRequested) this.turnHadError = true;
+        if (e.reason !== 'user' && !this.cancelRequested) {
+          this.turnSettlement.submit({ kind: 'turn.settlement', op: 'error-flagged' });
+        }
         this.engineRetry.settle(
-          this.cancelRequested || reason === 'user' ? 'cancelled' : 'exhausted',
+          this.cancelRequested || e.reason === 'user' ? 'cancelled' : 'exhausted',
         );
-        this.settleTurn(this.cancelRequested || reason === 'user' ? 'cancelled' : 'error');
+        this.settleViaEnvelope(this.cancelRequested || e.reason === 'user' ? 'cancelled' : 'error');
         return;
       }
-      // 废弃事件（v2 schema 保留定义但**全仓无发布点**）—— 收到即记审计，防协议回退。
       case 'session.idle': {
-        compatAudit.record('opencode', 'deprecated-event', 'sse:session.idle', evt);
+        compatAudit.record('opencode', 'deprecated-event', 'sse:session.idle', e.raw);
         return;
       }
       // -------------------------------------------- 文本 / 推理（真增量）
       case 'session.text.delta': {
-        if (this.cancelRequested || !this.turnActive) return;
-        const delta = String(d.delta ?? '');
-        if (!delta) return;
-        for (const p of this.splitter.push(delta)) {
+        if (this.cancelRequested || !this.turnActive || !e.delta) return;
+        for (const p of this.splitter.push(e.delta)) {
           this.kernel.ingest({ kind: p.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId: this.turnId, text: p.text });
         }
         return;
       }
       case 'session.reasoning.delta': {
         if (this.cancelRequested || !this.turnActive) return;
-        const delta = String(d.delta ?? '');
-        if (delta) this.kernel.ingest({ kind: 'thinking.delta', turnId: this.turnId, text: delta });
+        if (e.delta) this.kernel.ingest({ kind: 'thinking.delta', turnId: this.turnId, text: e.delta });
         return;
       }
       case 'session.inbox.enqueued': {
-        // v2.3.0 起子代理完成通知通过 InboxEnqueued(item.type='synthetic') 派发；
-        // 其他 inbox 入队项仅作控制面正常流量静默忽略。
-        const item = d.item as Json | undefined;
-        if (item && typeof item === 'object' && item.type === 'synthetic') {
-          const payload = item.payload as Json | undefined;
-          if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
-            this.subagents.settleBackgroundOnSynthetic(payload);
-          }
-        }
+        if (e.synthetic) this.subagents.settleBackgroundOnSynthetic(e.synthetic);
         return;
       }
-      // 引擎确认「这条输入真的被消费了」—— steer 的**唯一**确认锚点。
-      // v2 对每条 inbox 条目都会发（普通提问也有），故必须按 id 过滤：只有我们自己
-      // 投过、且还在等确认的 steer 才算 `steer.confirmed`（否则会把普通提问误当确认）。
       case 'session.inbox.delivered': {
-        const inboxId = firstString(d.inboxID);
-        if (inboxId) this.steers.ackSteer(inboxId);
+        if (e.inboxId) this.steers.ackSteer(e.inboxId);
         return;
       }
-      // 引擎取消了该输入（撤回 / 收尾丢弃）—— 必须消掉待确认，否则会被 60s 超时
-      // 兜底当成「已送达」回显一条 user 气泡（模型其实没看到）。
       case 'session.inbox.cancelled': {
-        const inboxId = firstString(d.inboxID);
-        if (inboxId) this.steers.handleInboxCancelled(inboxId);
+        if (e.inboxId) this.steers.handleInboxCancelled(e.inboxId);
         return;
       }
       // -------------------------------------------- 工具生命周期
-      case 'session.tool.input.started':
-      case 'session.tool.called':
-      case 'session.tool.progress':
-      case 'session.tool.success':
-      case 'session.tool.failed':
-        this.toolEvents.onToolEvent(evt.type, d);
+      case 'tool':
+        this.toolEvents.onDecodedToolEvent(e.event);
         return;
       // -------------------------------------------- 用量
       case 'session.step.ended': {
-        this.usage.onStepEnded(d);
+        this.usage.onStepEnded(e.tokens, e.cost);
         return;
       }
       case 'session.usage.updated': {
-        this.usage.onUsageUpdated(d);
+        this.usage.onUsageUpdated(e.tokens);
         return;
       }
       // -------------------------------------------- 压缩（v2 事件族）
       case 'session.compaction.started': {
         this.usage.onCompactionStarted();
-        // 包络细分：压缩帧可能先于/晚于开络帧到达，两种顺序都要认得出「这回合是压缩」。
-        // 有 prompt 在途（用户回合内的 /compact）不登记 —— 那类收尾走 prompt 回合。
-        if (this.spontaneous) this.envelopeKind = 'compact';
-        else if (!this.turnDone) this.envelopeKindPending = 'compact';
+        if (!this.turnSettlement.isPromptPending()) {
+          this.turnSettlement.submit({ kind: 'turn.settlement', op: 'pending-background-kind', backgroundKind: 'compact' });
+        }
         return;
       }
       case 'session.compaction.ended': {
-        this.usage.finishCompaction(true, d);
-        this.closeSpontaneousTurn();
+        this.usage.finishCompaction(true);
+        if (this.turnSettlement.isSpontaneous()) this.settleCurrentTurn('background');
         return;
       }
       case 'session.compaction.failed': {
-        this.usage.finishCompaction(false, d);
-        this.closeSpontaneousTurn();
+        this.usage.finishCompaction(false, e.errorMessage);
+        if (this.turnSettlement.isSpontaneous()) this.settleCurrentTurn('background');
         return;
       }
-      // -------------------------------------------- 权限（v2 形状）
       case 'permission.asked': {
-        this.handlePermissionAsked(this.sessionID, d);
+        this.handlePermissionAsked(this.sessionID, e.permission);
         return;
       }
       // -------------------------------------------- 表单（v2 的 ask 面）
-      case 'form.created':
-      case 'form.replied':
-      case 'form.cancelled': {
-        this.forms.handleSse(this.sessionID, evt.type, d);
+      case 'form': {
+        this.forms.handleDecodedSse(this.sessionID, e.event);
         return;
       }
       // -------------------------------------------- 会话生命周期
       case 'session.moved': {
-        // 引擎在安全边界把会话搬到新目录（session_move / worktree 工具）。
-        // 事件本身经旧 location 的全局 SSE 流送达；后续位置级请求必须跟新目录走。
-        const loc = (d.location ?? {}) as Json;
-        const next = firstString(loc.directory);
-        if (next) this.applyDirectoryMove(next);
+        if (e.directory) this.applyDirectoryMove(e.directory);
         return;
       }
       case 'session.created': {
-        this.subagents.onSessionCreated(d);
+        this.subagents.onSessionCreated(e);
         return;
       }
       case 'session.synthetic': {
-        this.subagents.settleBackgroundOnSynthetic(d);
+        this.subagents.settleBackgroundOnSynthetic(e.synthetic);
         return;
       }
       case 'session.retry.scheduled':
-        // 契约 425：回合外/重放的迟到帧不得公告。
-        if (this.turnActive) this.engineRetry.scheduled(d);
+        if (this.turnActive) {
+          this.engineRetry.scheduled({
+            attempt: e.attempt,
+            nextAt: e.nextAt,
+            message: e.message,
+            assistantMessageId: e.assistantMessageId,
+          });
+        }
         return;
       case 'session.execution.started': {
-        // v2 引擎自起接续（后台子代理结束后的自动续跑）：**唯一触发点**。
-        // 没有它，UI 会在子代理还在跑时宣告完成（busy=false、bgRunning=false、
-        // 输入框回落到空闲态 placeholder），且正文/思考静默丢弃（0 行落库）。
-        // **必须开络**：否则 finishTurn() 会因 turnDone=null 直接 early return。
-        if (!this.turnDone) this.openSpontaneousTurn();
+        if (!this.turnSettlement.isPromptPending() && !this.turnSettlement.isSpontaneous()) {
+          this.splitter.reset();
+          this.usage.onTurnStart();
+          this.toolCards.clear();
+          this.turnSettlement.submit({ kind: 'turn.settlement', op: 'spontaneous-started', origin: 'background' });
+        }
         return;
       }
       case 'session.step.started': {
-        this.engineRetry.stepStarted(d);
+        this.engineRetry.stepStarted(e.assistantMessageId);
         return;
       }
-      default:
-        if (!KNOWN_IGNORED_SSE.has(evt.type)) {
-          compatAudit.record('opencode', 'unknown-event', `sse:${evt.type}`, evt);
-        }
+      case 'session.model.selected':
+      case 'ignored':
+      case 'unknown':
         return;
     }
   }
-
   // ------------------------------------------------------------- usage
 
   takeBackgroundUsage(): UsageInfo | undefined {
@@ -1458,47 +1387,39 @@ export class OpencodeAdapter
     return this.usage.snapshotInFlightUsage();
   }
 
-  private finishTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {
-    const done = this.turnDone;
-    if (!done) return;
-    // 安全网：旁路收尾（server 退出 / 看门狗强杀 / 自发回合）也不能把重试状态
-    // 带进下一回合。execution.* 三条主路径已按成功/失败/中断结算，这里是幂等兜底。
+  private settleViaEnvelope(promptReason: string): void {
+    if (this.turnSettlement.isSpontaneous()) {
+      this.settleCurrentTurn('background');
+    } else {
+      this.settleCurrentTurn(promptReason);
+    }
+  }
+
+  private settleCurrentTurn(
+    stopReason: string,
+    explicitBackgroundKind?: 'compact' | 'goal-idle' | 'task',
+    emitIdle?: boolean,
+  ): void {
+    if (!this.turnSettlement.isTurnActive()) return;
+    const wasSpontaneous = this.turnSettlement.isSpontaneous();
     this.engineRetry.settle(this.cancelRequested ? 'cancelled' : 'exhausted');
-    this.turnDone = undefined;
-    this.spontaneous = false;
-    this.envelopeKind = undefined;
-    // **非中止收尾刻意不清 `pendingSteerAck`**：引擎可能把这条 steer 在**收尾同批**
-    // 或**下一回合起始**才消费（`delivery:"steer"` 只是在下一个步边界 promote；
-    // 收尾边缘投的会被留到下一轮）。在此清空会让那次确认永远丢失、回显退化成 60s
-    // 超时兜底（且 turnId 错记）。登记只在「确认 / 引擎取消 / 用户中止 / dispose」
-    // 几处释放，另有上界 `trimSteerAcks`。
-    // **用户中止是例外（契约 504）**：回合被中止后这些 steer 不会再被消费，必须在
-    // 唯一 `turn.ended` 之前逐条结算，否则 UI 的「引导中」只能等 60s 超时兜底
-    // （把「未送达」冒充成「已送达」）。
     if (stopReason === 'cancelled') this.steers.cancelUnconsumedSteers();
     for (const p of this.splitter.flush()) {
       this.kernel.ingest({ kind: p.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId: this.turnId, text: p.text });
     }
     const usage = this.usage.finishTurnUsage();
-    const durationMs = this.turnStartedAt ? Date.now() - this.turnStartedAt : undefined;
-    this.kernel.emitTurnEnded({
-      turnId: this.turnId,
+    const backgroundKind = explicitBackgroundKind ?? (wasSpontaneous ? (this.turnSettlement.activeTurn?.backgroundKind ?? 'task') : undefined);
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'turn-finished',
       stopReason,
+      ...(backgroundKind !== undefined ? { backgroundKind } : {}),
       usage,
-      durationMs,
-      backgroundKind,
-      // 自发 task/goal-idle 回合是用户可见的阶段回答；必须产 turn_end，
-      // 否则消息层没有阶段边界，多阶段任务链无法收进外层 Worked for。
-      ...(stopReason === 'background' && (backgroundKind === 'task' || backgroundKind === 'goal-idle')
-        ? { showStats: true as const }
-        : {}),
-      // 回合收尾快照：引擎侧仍有未完结的后台工作（存活 / 注入丢失待兜底收账）。
       backgroundPending: this.bg.hasPending(),
+      emitIdle: emitIdle ?? (wasSpontaneous && !this.turnSettlement.isPromptPending() && !this.disposed),
     });
-    this.turnStartedAt = 0;
     this.usage.resetAfterTurnEnd();
     this.toolEvents.clear();
-    done();
   }
 
   // ------------------------------------------------------------ 内部小件
@@ -1506,43 +1427,6 @@ export class OpencodeAdapter
   private resetBackgroundLedger(): void {
     this.bg.quietReset();
   }
-
-  private openSpontaneousTurn(): void {
-    if (this.spontaneous) return;
-    this.spontaneous = true;
-    this.turnHadError = false;
-    this.cancelRequested = false;
-    this.splitter.reset();
-    // 认领开络前已到达的包络细分（压缩帧先到的那一半竞态）。
-    this.envelopeKind = this.envelopeKindPending;
-    this.envelopeKindPending = undefined;
-    const turnId = ++this.turnId;
-    this.turnStartedAt = Date.now();
-    this.usage.onTurnStart();
-    // 自起接续回合同样是新回合起点（对齐 antigravity 的 startTurn）：上一回合的卡迟到
-    // 收尾走 openAndSettle 单帧兜底。工具名/标题缓存刻意不清 —— 接续回合里的同一调用
-    // 仍要靠它们补 name/title。
-    this.toolCards.clear();
-    this.kernel.emitTurnStarted(turnId);
-    this.kernel.setStatus('running');
-  }
-
-  private settleTurn(promptReason: string): void {
-    if (this.spontaneous) this.closeSpontaneousTurn();
-    else this.finishTurn(promptReason);
-  }
-
-  private closeSpontaneousTurn(emitIdle = true): void {
-    if (!this.spontaneous) return;
-    const prev = this.turnDone;
-    // 占位供 finishTurn 消费（其内部同步清 envelopeKind）
-    this.turnDone = () => undefined;
-    this.finishTurn('background', this.envelopeKind ?? 'task');
-    this.turnDone = prev;
-    // 无在途 prompt 且非抢跑代收时补发 idle
-    if (emitIdle && !prev && !this.disposed) this.kernel.setStatus('idle');
-  }
-
   private emitModels(): void {
     this.kernel.ingest({ kind: 'models.update', current: this.modelId, available: this.catalog.models.map((m) => m.slug) });
   }

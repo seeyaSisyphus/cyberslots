@@ -551,9 +551,10 @@ export class SessionLifecycleOpsCoordinator {
     attachments?: string[],
     clientId?: string,
     goal?: boolean,
+    extras: { selections?: ChatSelection[] } = {},
   ): Promise<boolean> {
     if (!this.host.queueCoordinator) return Promise.reject(new Error('queue coordinator unavailable'));
-    return this.host.queueCoordinator.enqueueRemote(sessionId, text, attachments, clientId, goal);
+    return this.host.queueCoordinator.enqueueRemote(sessionId, text, attachments, clientId, goal, extras);
   }
 
   steerRemoteQueued(sessionId: string, id: string, text: string): Promise<boolean> {
@@ -707,9 +708,10 @@ export class SessionLifecycleOpsCoordinator {
     this.host.markRetiredEpoch(s);
     this.host.closeOrderingSession?.(sessionId);
     this.host.bumpAdapterEpoch(s);
+    const handovering = this.host.isHandovering?.(sessionId) ?? false;
     this.host.clearPendingSteerEcho(sessionId);
     this.host.cancelTurnRetry(sessionId, 'closed', false);
-    this.host.abortPendingDispatches(sessionId);
+    if (!handovering) this.host.abortPendingDispatches(sessionId);
     this.host.clearSubagentTranscriptCache(sessionId);
     this.host.recoveredChangeSessions.delete(sessionId);
     const hadAdapter = !!s.adapter;
@@ -718,7 +720,6 @@ export class SessionLifecycleOpsCoordinator {
     s.adapter = undefined;
     await adapter?.dispose().catch(() => undefined);
     this.host.forgetSessionRuntimeStateOnClose(sessionId);
-    const handovering = this.host.isHandovering?.(sessionId) ?? false;
     this.host.releaseBuiltinMcpSession(sessionId);
     try {
       rmSync(join(this.host.userDataDir, 'claude-mcp', `claude-mcp-${sessionId}.json`), {

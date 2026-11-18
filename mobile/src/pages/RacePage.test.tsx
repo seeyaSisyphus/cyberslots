@@ -340,6 +340,23 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
       (el) => el.textContent?.includes('43.1k') && el.textContent?.includes('¥0.36'),
     );
     expect(row).toBeTruthy();
+
+    // 极小额（<¥0.07）但 costPartial=true 时仍保留「≥」下限符号，不得误标成精确上限
+    const smallPartial = makeRace({
+      stage: 'done',
+      interrupted: false,
+      roleViews: {
+        racerA: { active: false, finished: true, status: 'idle', inputTokens: 100, outputTokens: 10, costUsd: 0.0001, costPartial: true },
+      },
+    });
+    useRemoteStore.setState({ races: [smallPartial] });
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    const smallTexts = Array.from(container.querySelectorAll('[data-testid="race-role-cost"]')).map(
+      (el) => el.textContent?.trim() ?? '',
+    );
+    expect(smallTexts).toContain('≥<¥0.07');
     expect(row?.textContent).toContain('↓');
 
     // 复位展示币种，避免影响同文件后续用例（store 是单例）。挂载后的 store 写入
@@ -884,6 +901,32 @@ describe('RacePage · 打断态调整角色入口', () => {
     expect(stopRaceRole).toHaveBeenCalledWith('race-test-1', 'auditor');
   });
 
+  it('整场 interrupted=true 且角色会话仍在飞（running）：卡面如实显示运行中与「停止此角色」，不出「重试」', async () => {
+    const stopRaceRole = vi.fn().mockResolvedValue(true);
+    useRemoteStore.setState({ stopRaceRole });
+    setRace(
+      makeRace({
+        stage: 'building',
+        interrupted: true,
+        error: '自动发送已拦截（会话正忙（running））',
+        roles: { builder: { engine: 'antigravity', modelId: 'gemini-pro-orchestrator' } },
+        sessions: { builder: 'sess-builder' },
+        roleViews: { builder: { active: true, finished: false, status: 'running', activity: '⚙ Read' } },
+      }),
+    );
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    expect(container.textContent).toContain('自动发送已拦截');
+    expect(container.querySelector('button[aria-label="停止此角色"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="重试"]')).toBeNull();
+    // 状态文本为进行中，而非已停止
+    expect(container.textContent).toContain('进行中');
+    expect(container.textContent).not.toContain('已停止');
+  });
+
   it('审计停摆（interrupted + error）→ 全页恰一个（由错误横幅同一入口覆盖）', async () => {
     setRace(
       makeRace({
@@ -1414,5 +1457,61 @@ describe('RacePage · 顶栏中止二段确认', () => {
     });
     expect(resumeRace).toHaveBeenCalledWith('race-test-2');
     expect(stopRace).not.toHaveBeenCalled();
+  });
+
+  it('从 RacePage 引用产物写入 draftSelections 魔法贴并跳回宿主对话，不写入裸 markdown 原文', async () => {
+    const race = makeRace({
+      id: 'race-quote-1',
+      parentSessionId: 'host-sess-1',
+      stage: 'done',
+      hasFinalPlan: true,
+      finalPlanVersion: 2,
+      artifacts: { rebuttalB: true },
+    } as never);
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      sessions: [{ id: 'host-sess-1', engine: 'codex', title: '宿主对话', status: 'idle', updatedAt: 1 }] as never,
+      sessionsLoaded: true,
+      drafts: {},
+      draftSelections: {},
+      raceArtifacts: {
+        'race-quote-1:rebuttalB': '## 选手 B 反驳\n\n细节论证。',
+      },
+    });
+    location.hash = '#race/race-quote-1';
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-quote-1" />);
+    });
+
+    const rebuttalBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('B 的反驳'),
+    );
+    expect(rebuttalBtn).toBeTruthy();
+    await act(async () => {
+      rebuttalBtn!.click();
+    });
+
+    const quoteBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('引用到对话'),
+    );
+    expect(quoteBtn).toBeTruthy();
+    await act(async () => {
+      quoteBtn!.click();
+    });
+
+    expect(useRemoteStore.getState().drafts['host-sess-1'] ?? '').toBe('');
+    expect(useRemoteStore.getState().draftSelections['host-sess-1']).toEqual([
+      expect.objectContaining({
+        kind: 'race_artifact',
+        raceId: 'race-quote-1',
+        artifactKind: 'rebuttalB',
+        title: 'B 的反驳',
+        roleLabel: '选手 B',
+        text: '## 选手 B 反驳\n\n细节论证。',
+      }),
+    ]);
+    expect(location.hash).toBe('#session/host-sess-1');
   });
 });

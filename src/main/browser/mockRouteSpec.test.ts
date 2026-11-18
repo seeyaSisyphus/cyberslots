@@ -260,16 +260,16 @@ describe("mock_route 参数校验", () => {
     expect(validateMockRouteArgs({ urlPattern: "*" + "x".repeat(2_048) })).toContain("2048");
   });
 
-  it("body / bodyBase64 互斥；base64 合法性、解码字节上限钉 16384", () => {
+  it("body / bodyBase64 互斥；base64 合法性、解码字节上限钉 1048576", () => {
     expect(validateMockRouteArgs({ urlPattern: "/x", body: "a", bodyBase64: "YQ==" })).toContain("互斥");
     expect(validateMockRouteArgs({ urlPattern: "/x", bodyBase64: "not-base64" })).toContain("base64");
     expect(validateMockRouteArgs({ urlPattern: "/x", bodyBase64: "AAA" })).toContain("base64"); // 长度非 4 倍数
-    const tooBig = Buffer.alloc(16_385, 0x41).toString("base64");
-    expect(validateMockRouteArgs({ urlPattern: "/x", bodyBase64: tooBig })).toContain("16384");
-    const exact = Buffer.alloc(16_384, 0x41).toString("base64");
+    const tooBig = Buffer.alloc(1_048_577, 0x41).toString("base64");
+    expect(validateMockRouteArgs({ urlPattern: "/x", bodyBase64: tooBig })).toContain("1048576");
+    const exact = Buffer.alloc(1_048_576, 0x41).toString("base64");
     expect(validateMockRouteArgs({ urlPattern: "/x", bodyBase64: exact })).toBeUndefined();
     expect(validateMockRouteArgs({ urlPattern: "/x", bodyBase64: "data:text/plain;base64,YQ==" })).toBeUndefined();
-    expect(validateMockRouteArgs({ urlPattern: "/x", body: "x".repeat(16_385) })).toContain("16384");
+    expect(validateMockRouteArgs({ urlPattern: "/x", body: "x".repeat(1_048_577) })).toContain("1048576");
   });
 
   it("headers：非法头名 / __proto__ / 大小写重复 / 控制字符 / 数量与长度上限", () => {
@@ -344,13 +344,13 @@ describe("mock_route 参数校验", () => {
     expect(parsed.value.config.match.resourceType).toBe("xhr"); // trim + 小写
   });
 
-  it("总配置超过 48000 字符被拒（10 步 × 16384 字符合法 body 仍会超总量）", () => {
-    // 变异点：删掉总大小闸 → 该配置注册成功（主进程驻留 ~164KB×规则）→ 红。
+  it("总配置超过 2113536 字符被拒（3 步 × 1000000 字符合法 body 仍会超总量）", () => {
+    // 变异点：删掉总大小闸 → 该配置注册成功（主进程驻留 ~3MB×规则）→ 红。
     const huge = {
       urlPattern: "/x",
-      sequence: Array.from({ length: 10 }, () => ({ body: "x".repeat(16_384) })),
+      sequence: Array.from({ length: 3 }, () => ({ body: "x".repeat(1_000_000) })),
     };
-    expect(validateMockRouteArgs(huge)).toContain("48000");
+    expect(validateMockRouteArgs(huge)).toContain("2113536");
   });
 
   it("ruleId 形状（1-64 位字母数字下划线连字符）", () => {

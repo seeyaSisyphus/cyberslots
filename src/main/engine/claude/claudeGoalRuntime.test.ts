@@ -55,16 +55,13 @@ describe('ClaudeGoalRuntime', () => {
     const { runtime, events, sent } = setup({ resuming: true });
     await runtime.setMode('yolo');
     const reqId = String(sent.find((m) => m.type === 'control_request')?.request_id ?? '');
-    runtime.handleModeResponse(reqId, { subtype: 'error', error: 'policy denied' });
+    runtime.handleModeResponse(reqId, 'error', 'policy denied');
     expect(runtime.mode).toBe('default');
     expect(events.some((e) => e.type === 'system.notice' && e.text.includes('policy denied'))).toBe(true);
 
     runtime.pullContextUsageOnResume();
     const ctxReqId = String(sent.at(-1)?.request_id ?? '');
-    runtime.handleContextUsageResponse(ctxReqId, {
-      subtype: 'success',
-      response: { totalTokens: 12000, maxTokens: 200000 },
-    });
+    runtime.handleContextUsageResponse(ctxReqId, 'success', undefined, { totalTokens: 12000, maxTokens: 200000 });
     expect(runtime.lastContextSize).toBe(200000);
     expect(events.at(-1)).toEqual({ type: 'usage.update', used: 12000, size: 200000 });
   });
@@ -72,8 +69,12 @@ describe('ClaudeGoalRuntime', () => {
   it('tracks active_goal authoritative snapshots, pause escalation, and delayed /goal clear', () => {
     const { runtime, events, sent, getInterrupts } = setup();
     runtime.handleActiveGoal({
-      type: 'active_goal',
-      value: { condition: 'fix bugs', iterations: 2, last_reason: 'tests failing' },
+      kind: 'active_goal',
+      hasValue: true,
+      valueKind: 'object',
+      condition: 'fix bugs',
+      iterations: 2,
+      lastReason: 'tests failing',
     });
     expect(runtime.goal).toMatchObject({ objective: 'fix bugs', status: 'active', roundsStarted: 2 });
 
@@ -102,7 +103,7 @@ describe('ClaudeGoalRuntime', () => {
     expect(events.at(-1)).toEqual({ type: 'usage.update', used: 4200, size: 100000 });
 
     runtime.staleInternalResults.push(Date.now());
-    expect(runtime.isStaleInternalCommandResult({ type: 'result', num_turns: 0, usage: { input_tokens: 0, output_tokens: 0 } })).toBe(true);
-    expect(runtime.isStaleInternalCommandResult({ type: 'result', num_turns: 1, usage: { input_tokens: 5 } })).toBe(false);
+    expect(runtime.isStaleInternalCommandResult({ isError: false, numTurns: 0, hasUsage: false })).toBe(true);
+    expect(runtime.isStaleInternalCommandResult({ isError: false, numTurns: 1, hasUsage: true })).toBe(false);
   });
 });

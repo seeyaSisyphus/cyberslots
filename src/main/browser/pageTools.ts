@@ -327,6 +327,13 @@ async function runBuiltinListPages(
         owner: t.owner,
         origin: "builtin",
         ready: live !== undefined,
+        evidenceScope: t.active ? "visible-page" : "agent-virtual-viewport",
+        ...(!t.active
+          ? {
+              interactionNote:
+                "后台 agent 页：visible=false（非用户当前活动页）；布局与截图使用虚拟视口，document.visibilityState 需以 env 实测为准，不代表用户当前所见画面。",
+            }
+          : {}),
       };
     }),
   );

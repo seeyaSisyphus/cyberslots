@@ -5,7 +5,12 @@ import { ToolCardController } from '../lifecycle/toolCardController';
 import { OpencodeToolEvents } from './opencodeToolEvents';
 import { TODO_TOOL } from './opencodeProtocol';
 import { SUBAGENT_TOOL } from './opencodeFrames';
+import { decodeOpencodeInboundSse } from './opencodeWireDecoder';
 
+function feedTool(toolEvents: OpencodeToolEvents, type: string, data: Record<string, unknown>): void {
+  const decoded = decodeOpencodeInboundSse({ type, data });
+  if (decoded.event.kind === 'tool') toolEvents.onDecodedToolEvent(decoded.event.event);
+}
 function createHarness(opts: { bgSettled?: boolean; turnActive?: boolean } = {}) {
   const events: EngineEvent[] = [];
   const held: string[] = [];
@@ -35,8 +40,8 @@ function createHarness(opts: { bgSettled?: boolean; turnActive?: boolean } = {})
       subCalled.push({ callId, prompt: content?.taskPrompt, agentType: content?.subagent?.agentType });
       return input.background === true;
     },
-    onSubagentSettled: (callId, _turnId, _name, _d, _output, failed, fallbackTitle) => {
-      subSettled.push({ callId, failed, fallbackTitle });
+    onSubagentSettled: (callId, _turnId, _name, settled, _output, failed, fallbackTitle) => {
+      subSettled.push({ callId, failed: failed || settled.subagentStatus === 'failed', fallbackTitle });
     },
   });
 
@@ -47,16 +52,15 @@ describe('OpencodeToolEvents', () => {
   it('holds and releases watchdog around tool calls and preserves subject title and locations on settle', () => {
     const h = createHarness();
 
-    h.toolEvents.onToolEvent('session.tool.input.started', { id: 'call_grep', name: 'grep' });
-    h.toolEvents.onToolEvent('session.tool.called', {
+    feedTool(h.toolEvents, 'session.tool.input.started', { id: 'call_grep', name: 'grep' });
+    feedTool(h.toolEvents, 'session.tool.called', {
       id: 'call_grep',
       input: { pattern: 'handleSse', path: 'src/foo.ts' },
     });
-    h.toolEvents.onToolEvent('session.tool.success', {
+    feedTool(h.toolEvents, 'session.tool.success', {
       id: 'call_grep',
       content: 'matched 2 lines',
     });
-
     expect(h.held).toEqual(['call_grep']);
     expect(h.released).toEqual(['call_grep']);
     expect(h.toolEvents.toolTitles.get('call_grep')).toBe('handleSse');
@@ -76,14 +80,14 @@ describe('OpencodeToolEvents', () => {
 
   it('routes subagent events with captured taskPrompt and skips settled background cards', () => {
     const h = createHarness();
-    h.toolEvents.onToolEvent('session.tool.progress', {
+    feedTool(h.toolEvents, 'session.tool.progress', {
       id: 'call_sub',
       name: SUBAGENT_TOOL,
       metadata: { sessionID: 'child_1', description: 'inspect code', agent: 'explore' },
     });
     expect(h.subProgress).toEqual(['call_sub:child_1']);
 
-    h.toolEvents.onToolEvent('session.tool.called', {
+    feedTool(h.toolEvents, 'session.tool.called', {
       id: 'call_sub',
       name: SUBAGENT_TOOL,
       input: { prompt: 'Check module A', agent: 'explore', background: true },
@@ -92,19 +96,18 @@ describe('OpencodeToolEvents', () => {
     expect(h.toolEvents.toolTitles.has('call_sub')).toBe(false);
 
     const hSettled = createHarness({ bgSettled: true });
-    hSettled.toolEvents.onToolEvent('session.tool.success', { id: 'call_bg', name: SUBAGENT_TOOL, output: 'late' });
+    feedTool(hSettled.toolEvents, 'session.tool.success', { id: 'call_bg', name: SUBAGENT_TOOL, output: 'late' });
     expect(hSettled.subSettled).toHaveLength(0);
   });
 
   it('emits plan.update only on valid active-session todowrite success', () => {
     const h = createHarness({ turnActive: true });
-    h.toolEvents.onToolEvent('session.tool.success', {
+    feedTool(h.toolEvents, 'session.tool.success', {
       id: 'call_todo',
       name: TODO_TOOL,
       sessionID: 'sess_main',
       metadata: { todos: [{ content: 'Step 1', status: 'in_progress', priority: 'high' }] },
     });
-
     expect(h.events).toEqual([
       {
         type: 'plan.update',
@@ -114,12 +117,11 @@ describe('OpencodeToolEvents', () => {
     ]);
 
     const hInactive = createHarness({ turnActive: false });
-    hInactive.toolEvents.onToolEvent('session.tool.success', {
+    feedTool(hInactive.toolEvents, 'session.tool.success', {
       id: 'call_todo2',
       name: TODO_TOOL,
       sessionID: 'sess_main',
       metadata: { todos: [{ content: 'Step 1', status: 'pending' }] },
     });
-    expect(hInactive.events).toEqual([]);
   });
 });

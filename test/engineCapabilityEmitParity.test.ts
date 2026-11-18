@@ -122,11 +122,7 @@ const ANCHOR_FACE_ASSERTION_GUARDS: Record<CapabilityFace, RegExp> = {
  */
 const SNAPSHOT_UNRECORDED_NATIVE_CELLS: PartialEngineMap<Readonly<Partial<Record<CapabilityFace, string>>>> = {
   kimi: {
-    planStream: 'KAP wire corpus lacks plan tool write_plan frame; covered by executable anchor',
-    turnEnvelope: 'KAP wire corpus has no spontaneous background turn; covered by executable anchor',
     goalState: 'KAP wire corpus lacks goal/profile objective flow; covered by executable anchor',
-    swarmState: 'KAP wire corpus lacks swarm toggle; covered by executable anchor',
-    towerState: 'KAP wire corpus lacks tower toggle; covered by executable anchor',
   },
   codex: {
     planStream: 'codex plan snapshot flips planMode without turn/plan/updated frame; covered by executable anchor',

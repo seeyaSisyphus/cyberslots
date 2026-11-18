@@ -1160,7 +1160,7 @@ describe('W5：销毁信号 / 退出闸门 / detach 世代 / 重试与台账', (
 
     const runtimePush = pushes.filter(([method]) => method === 'session.runtime').at(-1);
     expect(runtimePush).toBeTruthy();
-    expect((runtimePush![1] as { runtime: { retry?: unknown } }).runtime.retry).toBeUndefined();
+    expect((runtimePush![1] as { runtime: { retry?: unknown } }).runtime.retry).toBeNull();
   });
 });
 

@@ -6,13 +6,14 @@
  * - 执行者（Builder）支持预设 DSH 模式（standard / minimal），只读角色配 DSH 时展示只读标准模式锁形附翼（契约 261）。
  */
 
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
 import { RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode, type RaceRole } from '@shared/race';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import type { AppSettings, RaceRoleDefaultSetting } from '@shared/types';
 import { adoptStrategyLabel, useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
+import { needsPiCatalog } from '../store/piCatalogLoader';
 import { DEFAULT_ENGINE_ORDER, useEngineOrder } from './EngineIcon';
 import { useEngineCatalogs } from '../hooks/useEngineCatalogs';
 import { SettingGroup, SettingRow, Toggle } from './SettingRow';
@@ -38,6 +39,8 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
   const t = useT();
   const { modelOptions, effortOptions } = useEngineCatalogs(true);
   const raceAvailability = useChatStore((s) => s.engineAvailability);
+  const piModels = useChatStore((s) => s.piModels);
+  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
   const engineOrder = useEngineOrder();
   const race = settings.race ?? { enableRacerC: false, roles: {} };
 
@@ -65,6 +68,13 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
     acc[role] = race.roles[role] ?? { engine: defaultFallbackEngine, modelId: '', effort: '' };
     return acc;
   }, {});
+  const needsPi =
+    needsPiCatalog(race.roles.preJudge?.engine) ||
+    Object.values(roleValues).some((r) => needsPiCatalog(r?.engine));
+  useEffect(() => {
+    if (piModels.length > 0 || !needsPi) return;
+    void loadPiCatalog();
+  }, [piModels.length, needsPi, loadPiCatalog]);
   /** 设置面：空模型/空档位 = 跟随引擎默认，故换引擎/模型时清空这两项。 */
   const onRowChange = (role: RaceRole, p: Partial<RaceRoleRowValue>): void => {
     if (p.engine !== undefined) {

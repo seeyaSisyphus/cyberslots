@@ -6,6 +6,7 @@ import { claudeTrusted, claudeTrustWrite } from '../../trust/trustDrivers';
 import { resolveClaudeCli } from '../claude/resolveClaude';
 import { claudeNativeCodec } from '../codec/claudeCodec';
 import { findClaudeTranscript, forkClaudeTranscript, readClaudeCompaction } from '../compactionReaders';
+import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
 import { mergeSystemPrompt } from '../systemPromptSeed';
 import { defaultCwdResumeBlocked } from './subagentHelpers';
 import type { MainEnginePlugin } from './types';
@@ -15,6 +16,22 @@ export const CLAUDE_PLUGIN: MainEnginePlugin<'claude'> = {
   tier: ENGINE_TIER.claude,
   capability: ENGINE_CAPABILITIES.claude,
   certification: ENGINE_CERTIFIED_VERSIONS.claude,
+  protocolProfile: defineProtocolProfile({
+    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
+    background: { keyed: true, pendingChannel: true, pendingTtlMs: 30_000, retiredMax: 64, underflowPolicy: 'compensate', survivableAcrossTurnKinds: ['subagent', 'monitor', 'local_bash'] },
+    turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'held', supportsNoOpReplayGuard: true, settleOpenQuestionsOnTurnEnd: true },
+    usage: { accountingSource: 'cumulative', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: true, contextResetOnCompaction: true, supportsNegativeResetDetection: true },
+    compaction: { mode: 'prompt-command', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: false, openCardMode: 'snapshot', settleCardMode: 'patch', reuseCardWithinTurn: true },
+    retry: { ownership: 'hybrid', maxEngineAttempts: 3, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: false, noticeMode: 'threshold', noticeThreshold: 3, settleOpenOnTurnEnd: false },
+    question: { flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: false, clearFlowsOnSettleOpen: true },
+    subagentCard: { cardMode: 'patch', closeDebounceMs: 500, splitCardsSupported: false, emitCancelOnInterrupt: true },
+    versionGates: { goalCommand: true, forwardSubagentText: true, subagentModelOverridesAll: true },
+    versionOverrides: [
+      { range: '<2.1.0', patch: { versionGates: { goalCommand: false } } },
+      { range: '<2.1.220', patch: { versionGates: { forwardSubagentText: false } } },
+      { range: '>=2.1.251', patch: { versionGates: { subagentModelOverridesAll: false } } },
+    ],
+  }),
   supportsAgentPreset: false,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: true,
@@ -87,6 +104,7 @@ export const CLAUDE_PLUGIN: MainEnginePlugin<'claude'> = {
       systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
       cliEntry: settings.claudeCliPath || undefined,
       turnTimeoutMin: settings.engineTurnTimeoutMin,
+      protocolProfile: resolveProtocolProfile(CLAUDE_PLUGIN.protocolProfile),
     }, sink);
   },
 };

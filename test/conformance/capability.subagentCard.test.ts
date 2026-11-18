@@ -110,9 +110,6 @@ const cover = (...cells: string[]): void => {
   for (const c of cells) COVERED.add(c);
 };
 
-const upsertsOf = (events: EngineEvent[]): Extract<EngineEvent, { type: 'tool.upsert' }>[] =>
-  events.filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert');
-
 /**
  * 子代理卡视图：**走渲染层的真实归约管线**（`@shared/messageFold.foldMessages`），
  * 而不是自造浅合并。
@@ -401,8 +398,8 @@ async function drive(engine: CapabilityEngine): Promise<Probe> {
       const p = await makeOpencode();
       // v2 派发序列：input.started（工具名）→ called（任务书 + agentType + background）
       // → progress（**子会话 id 锚点**，v1 是工具 metadata.sessionId）→ 子会话增量。
-      p.feed({ type: 'session.tool.input.started', data: { sessionID: 's1', assistantMessageID: 'm1', id: 'c1', name: 'subagent' } });
-      p.feed({
+      await p.feed({ type: 'session.tool.input.started', data: { sessionID: 's1', assistantMessageID: 'm1', id: 'c1', name: 'subagent' } });
+      await p.feed({
         type: 'session.tool.called',
         data: {
           sessionID: 's1',
@@ -412,7 +409,7 @@ async function drive(engine: CapabilityEngine): Promise<Probe> {
           executed: false,
         },
       });
-      p.feed({
+      await p.feed({
         type: 'session.tool.progress',
         data: { sessionID: 's1', assistantMessageID: 'm1', id: 'c1', metadata: { sessionID: 'child-1', status: 'running' } },
       });
@@ -437,8 +434,8 @@ async function drive(engine: CapabilityEngine): Promise<Probe> {
       const p = await makeOmp();
       // RPC 三档子代理帧（订阅 events 后才发，默认 off —— 适配器 `start()` 里显式开）：
       // lifecycle(started) 归并到父 task 卡 → progress 补任务书/模型/统计/进度行。
-      p.feed(subagentLifecycle({ status: 'started' }));
-      p.feed(subagentProgress());
+      await p.feed(subagentLifecycle({ status: 'started' }));
+      await p.feed(subagentProgress());
       return p;
     }
     default: {
@@ -493,7 +490,7 @@ describe('conformance · 子代理卡字段（taskPrompt）', () => {
     // 任务书取自 `tasks[0].task`（RPC 的 `tool_execution_start.args` 是结构化超集，
     // **不必**再从 `rawInput.name` 反推工具名 —— 那是 omp ACP 的坑）。
     const batch = await makeOmp();
-    batch.feed({ type: 'tool_execution_start', toolCallId: 'call_b', toolName: 'task', args: { tasks: [{ task: '去调查' }] } });
+    await batch.feed({ type: 'tool_execution_start', toolCallId: 'call_b', toolName: 'task', args: { tasks: [{ task: '去调查' }] } });
     expect(cardContent(batch.events)?.taskPrompt).toBe('去调查');
     await batch.dispose();
   });
@@ -578,8 +575,8 @@ describe('conformance · 子代理卡字段（过程流 transcript）', () => {
 
   it('dsh：子会话实时流 —— **收卡前**模型/过程已可见（运行中，官方 openChild 同款通道）', async () => {
     const p = await makeDsh();
-    p.feed(dshWire('turn/start', 1, { turn: 1 }));
-    p.feed(
+    await p.feed(dshWire('turn/start', 1, { turn: 1 }));
+    await p.feed(
       dshWire('tool/call', 2, {
         turn: 1,
         step: 31,
@@ -588,7 +585,7 @@ describe('conformance · 子代理卡字段（过程流 transcript）', () => {
         arguments: JSON.stringify({ description: '调研', prompt: '调研方案' }),
       }),
     );
-    p.feed(dshWire('subagent/catalog', 3, { version: 0, childId: 'child-1', childCreatedAt: 1, mode: 'continuable', label: '调研' }));
+    await p.feed(dshWire('subagent/catalog', 3, { version: 0, childId: 'child-1', childCreatedAt: 1, mode: 'continuable', label: '调研' }));
     // 认领即开子流：打开快照（投影携生效路由）→ 正文增量 ×2 → 工具调用（结构事件冲刷尾条）。
     p.feedChild('child-1', {
       type: 'snapshot',
@@ -616,10 +613,10 @@ describe('conformance · 子代理卡字段（过程流 transcript）', () => {
 
   it('omp.subagentCardFields：卡字段映射逐格钉死', async () => {
     const p = await makeOmp();
-    p.feed(subagentLifecycle({ status: 'started' }));
+    await p.feed(subagentLifecycle({ status: 'started' }));
     // 过程流走共享件 `SubagentStream`（续写游标 / 环形窗口 / 尾沿现场读值全在共享件里）；
     // 条目内容是**当前完整正文**（非 delta），故丢帧不损坏文本、重发幂等。
-    p.feed({
+    await p.feed({
       type: 'subagent_event',
       payload: { id: 'SubOk', event: { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Hello' } } },
     });
@@ -760,10 +757,10 @@ describe('conformance · 子代理卡字段（结果落点 resultText）', () =>
 
   it('omp.subagentCardFields：卡字段映射逐格钉死', async () => {
     const p = await makeOmp();
-    p.feed(subagentLifecycle({ status: 'started' }));
+    await p.feed(subagentLifecycle({ status: 'started' }));
     // 结果落点 = 异步投递信封的 `<output>` 内文；信封的**匹配键是 id**（omp 已知坑：
     // `<task-result>` 的 id 即子代理实例标识，按角色名认会撞槽位、丢一半结果）。
-    p.feed(asyncResultEnvelope('SubOk', 'SLOW_OK'));
+    await p.feed(asyncResultEnvelope('SubOk', 'SLOW_OK'));
     expect(cardContent(p.events)?.text).toBe('SLOW_OK');
     cover('omp.resultText');
     await p.dispose();
@@ -946,8 +943,8 @@ describe('conformance · 子代理卡字段（后台 / 跟踪能力）', () => {
     await p.dispose();
     // 终态帧把两标显式翻回（浅合并语义：只发 text 会让徽标永远挂着）。
     const done = await makeOmp();
-    done.feed(subagentLifecycle({ status: 'started' }));
-    done.feed(subagentLifecycle({ status: 'completed' }));
+    await done.feed(subagentLifecycle({ status: 'started' }));
+    await done.feed(subagentLifecycle({ status: 'completed' }));
     expect(cardContent(done.events)?.background).toBe(false);
     expect(cardContent(done.events)?.receipt).toBe(false);
     await done.dispose();
@@ -1051,7 +1048,7 @@ describe('conformance · 子代理卡字段（角色 agentType / 模型 model）
     const p = await drive('opencode');
     // v2 起子代理跑在真子会话里并有权威自报模型 → 由 unsupported 升为 native。
     p.childSse({ type: 'session.model.selected', data: { sessionID: 'child-1', model: { id: 'gpt-x', providerID: 'p1' } } });
-    p.feed({
+    await p.feed({
       type: 'session.tool.success',
       data: {
         sessionID: 's1',
@@ -1159,7 +1156,7 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
       type: 'session.step.ended',
       data: { sessionID: 'child-1', tokens: { input: 500, output: 20, reasoning: 3, cache: { read: 100, write: 0 } } },
     });
-    p.feed({
+    await p.feed({
       type: 'session.tool.success',
       data: {
         sessionID: 's1',
@@ -1280,8 +1277,8 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
     // 分派判据 `toolKind:'task'` 由本节末的源码级正锚点钉死（content 上没有该键）。
     // `mode:'unknown'` 的子代理无已知终态通道 → 必须如实标「已派发 · 不再跟踪」。
     const legacy = await makeDsh();
-    legacy.feed(dshWire('turn/start', 1, { turn: 1 }));
-    legacy.feed(
+    await legacy.feed(dshWire('turn/start', 1, { turn: 1 }));
+    await legacy.feed(
       dshWire('tool/call', 2, {
         turn: 1,
         step: 31,
@@ -1290,7 +1287,7 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
         arguments: JSON.stringify({ description: 'Legacy child', prompt: 'x' }),
       }),
     );
-    legacy.feed(dshWire('subagent/catalog', 3, { version: 0, childId: 'child-legacy', childCreatedAt: 1, mode: 'unknown', label: 'Legacy child' }));
+    await legacy.feed(dshWire('subagent/catalog', 3, { version: 0, childId: 'child-legacy', childCreatedAt: 1, mode: 'unknown', label: 'Legacy child' }));
     expect(
       (cardContent(legacy.events) as Json | undefined)?.bgTracking,
       'dsh.bgTracking',

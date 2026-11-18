@@ -1,7 +1,9 @@
 import type { MutableRefObject, TouchEvent } from 'react';
 import { ArrowUp, FileText, GripVertical, Paperclip, Pencil, Target, Trash2, X } from 'lucide-react';
+import { formatSelectionQueuePreview } from '@shared/selectionChips';
 import type { QueuedMessage } from '../../store/remoteStore';
 import { BrandSpinner } from '../../components/BrandSpinner';
+import { RaceHorse } from '../../components/RaceHorse';
 
 export interface SessionQueueRowsProps {
   displayQueue: readonly QueuedMessage[];
@@ -78,8 +80,14 @@ export function SessionQueueRows({
               <GripVertical size={13} />
             </button>
             <span className="min-w-0 flex-1 truncate leading-[20px]" style={{ color: 'var(--ink)' }}>
-              {q.text}
+              {formatSelectionQueuePreview(q.text, q.selections)}
             </span>
+            {q.selections?.some((s) => s.kind === 'race_artifact') && (
+              <span className="flex shrink-0 items-center gap-0.5 self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--accent)' }}>
+                <RaceHorse size={10} />
+                {q.selections.filter((s) => s.kind === 'race_artifact').length > 1 ? q.selections.filter((s) => s.kind === 'race_artifact').length : null}
+              </span>
+            )}
             {!!q.goal && (
               <span className="flex shrink-0 items-center self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--accent)' }}>
                 <Target size={10} />

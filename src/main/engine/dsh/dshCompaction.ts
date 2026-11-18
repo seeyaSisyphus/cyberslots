@@ -1,14 +1,14 @@
 /**
- * dshCompaction — DSH 手动 `/compact` 与自动 `compaction/start|end` 压缩卡及水位回流。
- *
- * 把 `DshAdapter` 中的手动压缩生命周期、自动压缩 16 条有界去重台账与
- * `session/projections` 水位回流收口为独立模块化组件；同时导出 `errMsg` 错误原因展开工具。
+ * dshCompaction — DSH 手动 `/compact` 与自动 `compaction/start|end` 压缩卡及水位回流（已收敛至 K4 `CompactionKernelController`）。
  */
 
-import type { ToolCallStatus } from '@shared/types';
 import { L } from '../../i18n';
-import { compactionCardTitleText } from '../compactionFormat';
-import { syntheticCardId, type ToolCardFrame } from '../toolCard';
+import type { ToolCardFrame } from '../toolCard';
+import {
+  CompactionKernelController,
+  type CanonicalFrame,
+  type CompactionKernelProfile,
+} from '../ir';
 import {
   dshRpc,
   parseSessionProjections,
@@ -17,6 +17,16 @@ import {
   type DshConnection,
   type DshNormalizedEvent,
 } from './protocol';
+
+const DEFAULT_DSH_COMPACTION_PROFILE: CompactionKernelProfile = {
+  mode: 'slash-execute',
+  autoTriggersSpontaneousTurn: false,
+  noopMeansCancel: true,
+  requiresProjectionRefreshAfter: true,
+  autoCardDedupMax: 16,
+  openCardMode: 'patch',
+  settleCardMode: 'snapshot',
+};
 
 /** `/compact` 阻塞式长命令超时（大历史一次 summarize 可能数分钟）。 */
 const DSH_COMPACT_TIMEOUT_MS = 600_000;
@@ -47,7 +57,9 @@ export interface DshCompactionHost {
   getLastCallTotal: () => number;
   getContextMax: () => number;
   applyContextPressure: (used: number, size: number) => void;
-  emitToolUpsert: (frame: ToolCardFrame) => void;
+  kernelSink?: { ingest(frame: CanonicalFrame): void };
+  emitToolUpsert?: (frame: ToolCardFrame) => void;
+  compactionProfile?: CompactionKernelProfile;
   runSlashCommand: (
     line: string,
     label: string,
@@ -57,20 +69,39 @@ export interface DshCompactionHost {
 }
 
 export class DshCompaction {
-  /** 自动压缩在途卡（compactionId → 卡描述）。 */
-  private readonly autoCompactionCards = new Map<string, { id: string; turnId: number; before?: number }>();
-  /** 已收口的自动压缩 id 有界台账（上限 16，防断线重放重发重复卡片）。 */
-  private readonly settledAutoCompactions = new Set<string>();
+  private readonly compaction: CompactionKernelController;
 
-  constructor(private readonly host: DshCompactionHost) {}
+  constructor(private readonly host: DshCompactionHost) {
+    const sink =
+      host.kernelSink ??
+      ((frame: CanonicalFrame) => {
+        if (frame.kind === 'tool.upsert') {
+          const { kind: _kind, mode: _mode, ...toolFrame } = frame;
+          host.emitToolUpsert?.(toolFrame as ToolCardFrame);
+        }
+      });
+    this.compaction = new CompactionKernelController(
+      host.compactionProfile ?? DEFAULT_DSH_COMPACTION_PROFILE,
+      sink,
+      { cardPrefix: 'compact' },
+    );
+  }
 
   /** 手动上下文压缩（UI「压缩」按钮或 `/compact` 无参触发）。 */
   async compact(): Promise<void> {
     const turnId = this.host.getTurnId();
     const lastCallTotal = this.host.getLastCallTotal();
     const before = lastCallTotal > 0 ? lastCallTotal : undefined;
-    const card = { id: syntheticCardId('compact'), turnId };
-    this.emitCompactCard(card, 'in_progress', L('正在压缩上下文…', 'Compacting context…'));
+    const contextMax = this.host.getContextMax();
+    const opened = this.compaction.submit({
+      kind: 'compaction.signal',
+      phase: 'started',
+      isAuto: false,
+      turnId,
+      ...(before !== undefined ? { tokensBefore: before } : {}),
+      ...(contextMax > 0 ? { contextMax } : {}),
+    });
+    const cardId = opened.cardId;
     try {
       const receipt = await this.host.runSlashCommand('/compact', '/compact', {
         timeoutMs: DSH_COMPACT_TIMEOUT_MS,
@@ -80,23 +111,48 @@ export class DshCompaction {
         ),
       });
       if (receipt === DSH_COMPACT_NOOP_RECEIPT) {
-        this.emitCompactCard(card, 'canceled', L('未发生压缩', 'No compaction happened'));
+        this.compaction.submit({
+          kind: 'compaction.signal',
+          phase: 'noop',
+          isAuto: false,
+          turnId,
+          cardId,
+        });
         return;
       }
       const after = await this.refreshContextPressure();
-      const contextMax = this.host.getContextMax();
-      this.emitCompactCard(
-        card,
-        'completed',
-        compactionCardTitleText(before, after, contextMax > 0 ? contextMax : undefined, false),
-      );
+      const latestContextMax = this.host.getContextMax();
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'completed',
+        isAuto: false,
+        turnId,
+        cardId,
+        ...(before !== undefined ? { tokensBefore: before } : {}),
+        ...(after !== undefined ? { tokensAfter: after } : {}),
+        ...(latestContextMax > 0 ? { contextMax: latestContextMax } : {}),
+      });
     } catch (err) {
       const message = errMsg(err);
       if (message.trim() === DSH_COMPACT_CANCELLED_RECEIPT) {
-        this.emitCompactCard(card, 'canceled', L('已中止压缩上下文', 'Context compaction aborted'));
+        this.compaction.submit({
+          kind: 'compaction.signal',
+          phase: 'canceled',
+          isAuto: false,
+          turnId,
+          cardId,
+          title: L('已中止压缩上下文', 'Context compaction aborted'),
+        });
         return;
       }
-      this.emitCompactCard(card, 'failed', message);
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'failed',
+        isAuto: false,
+        turnId,
+        cardId,
+        title: message,
+      });
       throw err;
     }
   }
@@ -104,43 +160,64 @@ export class DshCompaction {
   /** 引擎自动压缩起卡（忽略携带 `sourceCommandId` 的手动触发事件）。 */
   openAutoCompactionCard(evt: Extract<DshNormalizedEvent, { kind: 'compactionStart' }>): void {
     if (evt.sourceCommandId !== undefined) return;
-    if (this.autoCompactionCards.has(evt.compactionId) || this.settledAutoCompactions.has(evt.compactionId)) return;
+    if (
+      this.compaction.activeCard?.compactionId === evt.compactionId ||
+      this.compaction.hasSettledCompaction(evt.compactionId)
+    ) {
+      return;
+    }
     const lastCallTotal = this.host.getLastCallTotal();
-    const card = {
-      id: syntheticCardId('compact'),
+    const before = lastCallTotal > 0 ? lastCallTotal : undefined;
+    this.compaction.submit({
+      kind: 'compaction.signal',
+      phase: 'started',
+      compactionId: evt.compactionId,
+      isAuto: true,
       turnId: this.host.getTurnId(),
-      before: lastCallTotal > 0 ? lastCallTotal : undefined,
-    };
-    this.autoCompactionCards.set(evt.compactionId, card);
-    this.emitCompactCard(card, 'in_progress', L('正在自动压缩上下文…', 'Auto-compacting context…'));
+      ...(before !== undefined ? { tokensBefore: before } : {}),
+      title: L('正在自动压缩上下文…', 'Auto-compacting context…'),
+    });
   }
 
   /** 引擎自动压缩终态收卡（缺 start 仍建终态卡；成功后补读投影水位）。 */
   settleAutoCompactionCard(evt: Extract<DshNormalizedEvent, { kind: 'compactionEnd' }>): void {
     if (evt.sourceCommandId !== undefined) return;
-    if (this.settledAutoCompactions.has(evt.compactionId)) return;
+    if (this.compaction.hasSettledCompaction(evt.compactionId)) return;
     const lastCallTotal = this.host.getLastCallTotal();
-    const card = this.autoCompactionCards.get(evt.compactionId) ?? {
-      id: syntheticCardId('compact'),
-      turnId: this.host.getTurnId(),
-      before: lastCallTotal > 0 ? lastCallTotal : undefined,
-    };
-    this.autoCompactionCards.delete(evt.compactionId);
-    this.markAutoCompactionSettled(evt.compactionId);
+    const fallbackBefore = lastCallTotal > 0 ? lastCallTotal : undefined;
     if (evt.error !== undefined) {
-      this.emitCompactCard(card, 'failed', evt.error);
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'failed',
+        compactionId: evt.compactionId,
+        isAuto: true,
+        turnId: this.host.getTurnId(),
+        title: evt.error,
+      });
       void this.refreshContextPressure().catch(() => {});
       return;
     }
+    const pending = this.compaction.submit({
+      kind: 'compaction.control',
+      op: 'begin-settle',
+      compactionId: evt.compactionId,
+      isAuto: true,
+      turnId: this.host.getTurnId(),
+      ...(fallbackBefore !== undefined ? { tokensBefore: fallbackBefore } : {}),
+    });
+    if (pending.dedupSkipped) return;
     void (async () => {
       const after = await this.refreshContextPressure();
       if (this.host.isDisposed()) return;
       const contextMax = this.host.getContextMax();
-      this.emitCompactCard(
-        card,
-        'completed',
-        compactionCardTitleText(card.before, after, contextMax > 0 ? contextMax : undefined, true),
-      );
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'completed',
+        compactionId: evt.compactionId,
+        isAuto: true,
+        ...(after !== undefined ? { tokensAfter: after } : {}),
+        ...(contextMax > 0 ? { contextMax } : {}),
+      });
     })().catch(() => {});
   }
 
@@ -162,16 +239,5 @@ export class DshCompaction {
     if (used === undefined || used <= 0 || size === undefined || size <= 0) return undefined;
     this.host.applyContextPressure(used, size);
     return used;
-  }
-
-  private markAutoCompactionSettled(compactionId: string): void {
-    this.settledAutoCompactions.add(compactionId);
-    if (this.settledAutoCompactions.size <= 16) return;
-    const oldest = this.settledAutoCompactions.values().next().value;
-    if (oldest !== undefined) this.settledAutoCompactions.delete(oldest);
-  }
-
-  private emitCompactCard(card: { id: string; turnId: number }, status: ToolCallStatus, title: string): void {
-    this.host.emitToolUpsert({ turnId: card.turnId, toolCallId: card.id, title, toolKind: 'compact', status });
   }
 }

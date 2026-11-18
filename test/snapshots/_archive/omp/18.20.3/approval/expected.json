@@ -1,0 +1,152 @@
+{
+  "changes": [],
+  "events": {
+    "counts": {
+      "error": 0,
+      "permission.request": 1,
+      "permission.resolved": 1,
+      "text.delta": 5,
+      "thinking.delta": 0,
+      "tool.upsert": 6,
+      "turn.ended": 1,
+      "turn.started": 1
+    },
+    "endings": [
+      {
+        "stopReason": "end_turn",
+        "turnId": 1,
+        "usage": {
+          "apiCalls": 2,
+          "cachedInputTokens": 12200,
+          "contextMax": 1048576,
+          "contextUsed": 12219,
+          "inputTokens": 24534,
+          "outputTokens": 137,
+          "totalTokens": 24671
+        }
+      }
+    ]
+  },
+  "messages": [
+    {
+      "additions": null,
+      "changeKind": null,
+      "deletions": null,
+      "diff": null,
+      "kind": "tool_call",
+      "locations": [],
+      "patch": null,
+      "status": "completed",
+      "text": {
+        "lengths": [
+          17
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "title": {
+        "lengths": [
+          38
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "toolKind": "execute",
+      "toolName": "bash",
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "Approve bash for this session",
+      "answeredOptionIds": null,
+      "isQuestion": false,
+      "kind": "permission",
+      "multiSelect": false,
+      "optionCount": 3,
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          70,
+          3,
+          1,
+          17,
+          3
+        ],
+        "placeholders": 5,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "engine": "omp",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 12200,
+        "contextMax": 1048576,
+        "contextUsed": 12219,
+        "inputTokens": 24534,
+        "outputTokens": 137,
+        "totalTokens": 24671
+      }
+    }
+  ],
+  "remote": [
+    {
+      "detail": {
+        "lengths": [
+          17
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "kind": "tool_call",
+      "locations": [],
+      "status": "completed",
+      "title": {
+        "lengths": [
+          38
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "toolKind": "execute",
+      "toolName": "bash",
+      "turnId": 1
+    },
+    {
+      "kind": "permission",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          70,
+          3,
+          1,
+          17,
+          3
+        ],
+        "placeholders": 5,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "turnId": 1
+    }
+  ],
+  "terminal": {
+    "ends": 1,
+    "openTurns": [],
+    "starts": 1
+  }
+}

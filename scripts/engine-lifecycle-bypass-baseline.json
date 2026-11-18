@@ -1,6 +1,486 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-16",
-  "reason": "Phase 1B: complete migration of all active engines onto TurnLifecycleKernel and PureWireDecoder (zero remaining bypass baseline)",
-  "files": {}
+  "updatedAt": "2026-11-17",
+  "reason": "tighten kapSubagentEvents directIngest (11->10) by routing model/progress via SubagentCardKernelController",
+  "files": {
+    "src/main/engine/antigravity/AntigravityAdapter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 30,
+      "rawWireRead": 1,
+      "fingerprint": "7dbf9bd189ae190f"
+    },
+    "src/main/engine/antigravity/antigravityAcp.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 7,
+      "fingerprint": "9893bc7038191815"
+    },
+    "src/main/engine/antigravity/antigravityBackgroundCommandTracker.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 3,
+      "fingerprint": "dd5060b4ad48b5a2"
+    },
+    "src/main/engine/antigravity/antigravityCatalogProbe.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 2,
+      "fingerprint": "0b015920d236ccb1"
+    },
+    "src/main/engine/antigravity/antigravityElicitation.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawIrEvent": 1,
+      "rawWireRead": 7,
+      "fingerprint": "daedc1e486181524"
+    },
+    "src/main/engine/antigravity/antigravityHeadless.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 9,
+      "fingerprint": "8d7b6050a32fd22e"
+    },
+    "src/main/engine/antigravity/antigravityProtocol.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 3,
+      "fingerprint": "debbccfa0406410f"
+    },
+    "src/main/engine/antigravity/antigravitySubagentTranscript.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "623f6a5d8cf21de2"
+    },
+    "src/main/engine/antigravity/antigravityTranscriptWatch.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 6,
+      "fingerprint": "7d03426395bdd076"
+    },
+    "src/main/engine/antigravity/antigravityWarmup.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 7,
+      "fingerprint": "b897362de6b237ad"
+    },
+    "src/main/engine/antigravity/antigravityWarmupExecutor.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "91a87500d8aa1499"
+    },
+    "src/main/engine/claude/ClaudeAdapter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 29,
+      "rawWireRead": 1,
+      "fingerprint": "f5470633c6c0d29e"
+    },
+    "src/main/engine/claude/claudeAgentInit.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 4,
+      "fingerprint": "5f93f9f327bee413"
+    },
+    "src/main/engine/claude/claudeControlPlane.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 13,
+      "fingerprint": "c90c055eb09c01dd"
+    },
+    "src/main/engine/claude/claudeGoalRuntime.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 8,
+      "fingerprint": "c938203311517f37"
+    },
+    "src/main/engine/claude/claudeMcpConfig.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 2,
+      "fingerprint": "8296d81c76300722"
+    },
+    "src/main/engine/claude/claudeMessageRouter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 3,
+      "fingerprint": "a4d7b8e495fea07a"
+    },
+    "src/main/engine/claude/claudeResultRouter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 1,
+      "fingerprint": "aac01e2491fb7702"
+    },
+    "src/main/engine/claude/claudeSkillProposalProbe.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "d02268acb7084612"
+    },
+    "src/main/engine/claude/claudeSystemRouter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 2,
+      "fingerprint": "05d5b28bf366ab10"
+    },
+    "src/main/engine/claude/claudeWire.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "d81b457e78008a60"
+    },
+    "src/main/engine/claude/modelWindows.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "13479a3e595ed6db"
+    },
+    "src/main/engine/claude/resolveClaude.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 2,
+      "fingerprint": "80d7c52670a2c02a"
+    },
+    "src/main/engine/claude/workflowTranscript.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "d02268acb7084612"
+    },
+    "src/main/engine/codex/CodexAdapter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 22,
+      "fingerprint": "c4d2152ca96bead4"
+    },
+    "src/main/engine/codex/codexInteractions.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 7,
+      "fingerprint": "7e97da3f23952509"
+    },
+    "src/main/engine/codex/codexSubagents.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 1,
+      "fingerprint": "311e43396dd9bfd3"
+    },
+    "src/main/engine/codex/codexTurnStream.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 4,
+      "fingerprint": "6b554832843aa204"
+    },
+    "src/main/engine/codex/codexWire.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "d02268acb7084612"
+    },
+    "src/main/engine/codex/directExposureCatalog.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "a1e09037d63eeb02"
+    },
+    "src/main/engine/codex/rpc.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "d02268acb7084612"
+    },
+    "src/main/engine/codex/subagentMeta.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 2,
+      "fingerprint": "6b382e97c9f34994"
+    },
+    "src/main/engine/dsh/DshAdapter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 64,
+      "fingerprint": "66518934c1317659"
+    },
+    "src/main/engine/dsh/DshServerHost.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 2,
+      "fingerprint": "23ad87c85fbbce2e"
+    },
+    "src/main/engine/dsh/dshCommandsPlugins.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 4,
+      "fingerprint": "5ef04272012fc9eb"
+    },
+    "src/main/engine/dsh/dshFileEdit.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "eee226a6c0ca38e1"
+    },
+    "src/main/engine/dsh/dshHostRegistry.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "12ce4510008aff22"
+    },
+    "src/main/engine/dsh/dshRailTasks.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 3,
+      "fingerprint": "5e3776f3376425dd"
+    },
+    "src/main/engine/dsh/dshRepair.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 2,
+      "fingerprint": "342a9a5ad083010c"
+    },
+    "src/main/engine/dsh/resolveDsh.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "e91296d26ff7cd34"
+    },
+    "src/main/engine/kimi/KapServerHost.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 8,
+      "fingerprint": "5305dee6e66be649"
+    },
+    "src/main/engine/kimi/KimiKapAdapter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 37,
+      "rawWireRead": 5,
+      "fingerprint": "90f655afd6b148e3"
+    },
+    "src/main/engine/kimi/kapApprovalDisplay.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 2,
+      "fingerprint": "ca706d7352279655"
+    },
+    "src/main/engine/kimi/kapCommon.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 5,
+      "fingerprint": "7918a325871dc085"
+    },
+    "src/main/engine/kimi/kapEventStream.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 18,
+      "fingerprint": "feeb0e2f198386bc"
+    },
+    "src/main/engine/kimi/kapInteractionIngress.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "a9271705b50cc47a"
+    },
+    "src/main/engine/kimi/kapInteractionResponder.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 5,
+      "fingerprint": "e4264fd0f6e371d1"
+    },
+    "src/main/engine/kimi/kapInteractionWire.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 5,
+      "fingerprint": "0d5d2f162339cdc1"
+    },
+    "src/main/engine/kimi/kapSubagentEvents.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 10,
+      "fingerprint": "cb4dee3637665616"
+    },
+    "src/main/engine/kimi/kapSubagentHistory.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "eb9f49beaa414892"
+    },
+    "src/main/engine/kimi/kapToolView.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "40ee2f64f1a81e1a"
+    },
+    "src/main/engine/kimi/kapTranscriptIngressBase.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 7,
+      "fingerprint": "7bf215b7b2770cb2"
+    },
+    "src/main/engine/kimi/kapWsClient.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 4,
+      "rawWireRead": 3,
+      "fingerprint": "a97b0b8fc960e35f"
+    },
+    "src/main/engine/omp/OmpAdapter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 18,
+      "fingerprint": "5fc184607d8e0e74"
+    },
+    "src/main/engine/omp/askForm.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 2,
+      "fingerprint": "5ba36b405543885a"
+    },
+    "src/main/engine/omp/compactCard.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "d29abc3698abc743"
+    },
+    "src/main/engine/omp/hostToolsBridge.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 13,
+      "fingerprint": "4f03d8c1b526d6f6"
+    },
+    "src/main/engine/omp/ompBackgroundJobs.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 7,
+      "rawWireRead": 4,
+      "fingerprint": "bf5aeb7ae4ee2920"
+    },
+    "src/main/engine/omp/ompControlPlane.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 15,
+      "rawWireRead": 1,
+      "fingerprint": "823ade0ca7316cb5"
+    },
+    "src/main/engine/omp/ompRuntimeSync.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 7,
+      "rawWireRead": 19,
+      "fingerprint": "d1a38f79f7733947"
+    },
+    "src/main/engine/omp/ompSubagentBatch.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 9,
+      "fingerprint": "595842b176305720"
+    },
+    "src/main/engine/omp/ompSubagentCoordinator.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 9,
+      "fingerprint": "c90dc51f6e14c730"
+    },
+    "src/main/engine/omp/ompTurnLifecycle.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 3,
+      "rawWireRead": 9,
+      "fingerprint": "501bec6dd3c2d167"
+    },
+    "src/main/engine/omp/ompWire.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 12,
+      "fingerprint": "c36b5b9bdfbf8358"
+    },
+    "src/main/engine/omp/rpcTransport.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 6,
+      "fingerprint": "348867eaa595336c"
+    },
+    "src/main/engine/omp/subagentTranscript.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 6,
+      "fingerprint": "b417fe97fe148be7"
+    },
+    "src/main/engine/omp/toolResult.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 4,
+      "fingerprint": "e1541593eff0dcb4"
+    },
+    "src/main/engine/opencode/OpencodeAdapter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 28,
+      "rawWireRead": 2,
+      "fingerprint": "499a3718a51e4156"
+    },
+    "src/main/engine/opencode/OpencodeEventHub.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "9a6fbc3e9828c51f"
+    },
+    "src/main/engine/opencode/OpencodeServerHost.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 3,
+      "fingerprint": "ce3af33ddd26ca67"
+    },
+    "src/main/engine/opencode/opencodeFormFlow.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 7,
+      "fingerprint": "e0ddb057c82f6050"
+    },
+    "src/main/engine/opencode/opencodeResumeUsage.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 2,
+      "fingerprint": "1bd688fb28c5bb6c"
+    },
+    "src/main/engine/opencode/opencodeSteer.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 2,
+      "fingerprint": "8ff9df02e7f7a78f"
+    },
+    "src/main/engine/opencode/opencodeSubagents.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 1,
+      "fingerprint": "4759b7a042d332eb"
+    },
+    "src/main/engine/opencode/subagentConfig.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 1,
+      "fingerprint": "acc933b93b3df110"
+    },
+    "src/main/engine/pi/PiAdapter.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "directIngest": 47,
+      "rawWireRead": 2,
+      "fingerprint": "4c488207ef583147"
+    },
+    "src/main/engine/pi/piProtocol.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawWireRead": 14,
+      "fingerprint": "c00e645c5915a8ac"
+    },
+    "src/main/engine/pi/piUiCard.ts": {
+      "raw": 0,
+      "terminal": 0,
+      "rawIrEvent": 1,
+      "fingerprint": "65a3cc8ea030cc5e"
+    }
+  }
 }

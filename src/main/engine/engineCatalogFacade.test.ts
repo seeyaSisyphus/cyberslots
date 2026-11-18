@@ -10,7 +10,8 @@ import type { SettingsStore } from '../config/settings';
 
 const mockReadEngineConfigs = vi.fn();
 const mockFetchOmpCatalogCached = vi.fn();
-const mockGetPiCatalog = vi.fn();
+const mockWarmPiCatalog = vi.fn();
+const mockPiCatalogSnapshotFromProbe = vi.fn();
 
 vi.mock('../config/engineConfigs', () => ({
   readEngineConfigs: (...args: unknown[]) => mockReadEngineConfigs(...args),
@@ -20,8 +21,9 @@ vi.mock('./ompShared/resolveOmp', () => ({
   fetchOmpCatalogCached: (...args: unknown[]) => mockFetchOmpCatalogCached(...args),
 }));
 
-vi.mock('./pi/piCatalog', () => ({
-  getPiCatalog: (...args: unknown[]) => mockGetPiCatalog(...args),
+vi.mock('./pi/piCatalogProbe', () => ({
+  warmPiCatalog: (...args: unknown[]) => mockWarmPiCatalog(...args),
+  piCatalogSnapshotFromProbe: (...args: unknown[]) => mockPiCatalogSnapshotFromProbe(...args),
 }));
 
 
@@ -71,7 +73,11 @@ describe('engineCatalogFacade', () => {
     mockFetchOmpCatalogCached.mockResolvedValue({
       models: [{ slug: 'anthropic/claude-sonnet', provider: 'anthropic', modelID: 'claude-sonnet', displayName: 'Claude Sonnet' }],
     });
-    mockGetPiCatalog.mockReturnValue(null);
+    mockWarmPiCatalog.mockResolvedValue({ ok: false, models: 0, error: 'not probed in default fixture' });
+    mockPiCatalogSnapshotFromProbe.mockImplementation((r: { ok?: boolean; error?: string }) => ({
+      models: [],
+      ...(r.ok ? {} : { error: r.error }),
+    }));
   });
 
   afterEach(() => {
@@ -218,5 +224,69 @@ describe('engineCatalogFacade', () => {
     // Fatal engine config snapshot read failure rejects and does not corrupt subsequent reads
     mockReadEngineConfigs.mockRejectedValueOnce(new Error('snap failed'));
     await expect(getEngineSettingsCatalog({ settings }, { force: true })).rejects.toThrow('snap failed');
+  });
+
+  it('warms Pi catalog when installed, omits Pi on probe error, skips when uninstalled, and self-heals after budget timeout', async () => {
+    vi.useFakeTimers();
+    const { getEngineSettingsCatalog, PI_CATALOG_BUDGET_MS } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore({ piCliPath: '/opt/pi/bin/pi' });
+
+    const piDeferred = Promise.withResolvers<{ ok: boolean; models: number; cliIdentity?: string; error?: string }>();
+    const piModel = {
+      slug: 'anthropic/claude-sonnet-4',
+      provider: 'anthropic',
+      modelID: 'claude-sonnet-4',
+      displayName: 'Claude Sonnet 4',
+      efforts: ['off', 'low', 'high', 'max'],
+      defaultEffort: 'max',
+    };
+    mockWarmPiCatalog.mockImplementationOnce(() => piDeferred.promise);
+    mockPiCatalogSnapshotFromProbe.mockImplementation((res: { ok?: boolean; cliIdentity?: string; error?: string }) =>
+      res.ok
+        ? { models: [piModel], cliIdentity: res.cliIdentity ?? '/opt/pi/bin/pi', revision: 1 }
+        : { models: [], ...(res.error ? { error: res.error } : {}) },
+    );
+
+    // 1) Over PI_CATALOG_BUDGET_MS -> omitted cleanly without blocking other engines
+    const p1 = getEngineSettingsCatalog({ settings });
+    await vi.advanceTimersByTimeAsync(PI_CATALOG_BUDGET_MS + 10);
+    const first = await p1;
+    expect(mockWarmPiCatalog).toHaveBeenCalledWith({ explicitPath: '/opt/pi/bin/pi', force: false });
+    expect(first.pi).toBeUndefined();
+    expect(first.codex?.models.length).toBeGreaterThan(0);
+
+    // 2) Late resolution with usable models invalidates cache so next call gets Pi models
+    piDeferred.resolve({ ok: true, models: 1, cliIdentity: '/opt/pi/bin/pi' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    mockWarmPiCatalog.mockResolvedValueOnce({ ok: true, models: 1, cliIdentity: '/opt/pi/bin/pi' });
+    const second = await getEngineSettingsCatalog({ settings });
+    expect(second.pi?.models).toEqual([
+      {
+        value: 'anthropic/claude-sonnet-4',
+        label: 'anthropic / Claude Sonnet 4',
+        efforts: ['off', 'low', 'high', 'max'],
+        provider: 'anthropic',
+        providerLabel: undefined,
+      },
+    ]);
+
+    // 3) Probe failure omits Pi segment, and refresh=true forwards force=true to bypass cooldown
+    mockWarmPiCatalog.mockResolvedValueOnce({ ok: false, models: 0, error: 'cooling down' });
+    const failed = await getEngineSettingsCatalog({ settings }, { refresh: true });
+    expect(mockWarmPiCatalog).toHaveBeenLastCalledWith({ explicitPath: '/opt/pi/bin/pi', force: true });
+    expect(failed.pi).toBeUndefined();
+
+    // 4) Uninstalled Pi does not spawn probe
+    mockWarmPiCatalog.mockClear();
+    mockReadEngineConfigs.mockResolvedValueOnce(
+      createFakeEngineConfigsSnapshot({
+        ...makeSnapshot(),
+        pi: { installed: false },
+      }),
+    );
+    const uninstalled = await getEngineSettingsCatalog({ settings }, { force: true });
+    expect(mockWarmPiCatalog).not.toHaveBeenCalled();
+    expect(uninstalled.pi).toBeUndefined();
   });
 });

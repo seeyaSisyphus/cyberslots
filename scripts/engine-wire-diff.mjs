@@ -15,9 +15,12 @@
  *   node scripts/engine-wire-diff.mjs --old test/snapshots/kimi/basic-turn --new /tmp/new
  *   node scripts/engine-wire-diff.mjs --old old/wire.jsonl --new new/wire.jsonl --json
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const DEFAULT_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 const SCRIPT = basename(new URL(import.meta.url).pathname);
 
@@ -548,6 +551,242 @@ export function diffCensus(before, after) {
   return { ...result, changed };
 }
 
+function extractObjectKeysFromSlice(source) {
+  const keys = [];
+  const trimmed = source.trim();
+  if (trimmed.startsWith('[')) {
+    for (const m of trimmed.matchAll(/['"]([^'"]+)['"]/g)) keys.push(m[1]);
+    return keys;
+  }
+  for (const m of trimmed.matchAll(/^\s*(?:['"]([^'"]+)['"]|([a-zA-Z0-9_]+))\s*:/gm)) {
+    keys.push(m[1] ?? m[2]);
+  }
+  return keys;
+}
+
+function extractBalancedBlock(text, openBraceIndex) {
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = openBraceIndex; i < text.length; i += 1) {
+    const ch = text[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && (inSingle || inDouble)) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle || inDouble) continue;
+    if (ch === '{' || ch === '[') depth += 1;
+    else if (ch === '}' || ch === ']') {
+      depth -= 1;
+      if (depth === 0) return text.slice(openBraceIndex, i + 1);
+    }
+  }
+  return '';
+}
+
+/** 从方言目录（`src/main/engine/<engine>/dialect*.ts`）读取已分类的 handled/ignored 帧集合。 */
+export function extractDialectCatalogKnownTypes(engine, root = DEFAULT_REPO_ROOT) {
+  const engineDir = join(root, 'src', 'main', 'engine', engine);
+  const candidates = [];
+  if (existsSync(engineDir)) {
+    for (const entry of readdirSync(engineDir, { withFileTypes: true })) {
+      if (entry.isFile() && /^dialect.*\.ts$/.test(entry.name) && !entry.name.endsWith('.test.ts')) {
+        candidates.push(join(engineDir, entry.name));
+      } else if (entry.isDirectory() && entry.name === 'dialect') {
+        const sub = join(engineDir, 'dialect');
+        for (const subEntry of readdirSync(sub, { withFileTypes: true })) {
+          if (subEntry.isFile() && subEntry.name.endsWith('.ts') && !subEntry.name.endsWith('.test.ts')) {
+            candidates.push(join(sub, subEntry.name));
+          }
+        }
+      }
+    }
+  }
+  const handled = new Set();
+  const ignored = new Set();
+  for (const file of candidates) {
+    const src = readFileSync(file, 'utf8');
+    const callRe = /defineDialectCatalog\s*\(\s*\{/g;
+    for (const match of src.matchAll(callRe)) {
+      const braceIdx = match.index + match[0].length - 1;
+      const block = extractBalancedBlock(src, braceIdx);
+      if (!block) continue;
+      for (const field of ['handled', 'ignored']) {
+        const fieldRe = new RegExp(`\\b${field}\\s*:\\s*([\\{\\[])`);
+        const fm = fieldRe.exec(block);
+        if (!fm) continue;
+        const openIdx = fm.index + fm[0].length - 1;
+        const inner = extractBalancedBlock(block, openIdx);
+        const keys = extractObjectKeysFromSlice(inner);
+        const target = field === 'handled' ? handled : ignored;
+        for (const k of keys) target.add(k);
+      }
+    }
+  }
+  return { handled, ignored, all: new Set([...handled, ...ignored]) };
+}
+
+/** 提取入站帧对应的方言分类键（null = 传输层握手/HTTP/响应帧，不进方言事件目录）。 */
+export function inboundClassificationKeys(engine, frame) {
+  if (!frame || frame.direction !== 'in' || frame.channel === 'http') return [];
+  const v = frame.value;
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return [];
+  switch (engine) {
+    case 'claude': {
+      const type = typeof v.type === 'string' ? v.type : '';
+      if (!type) return [];
+      const keys = [type];
+      if (type === 'system' && typeof v.subtype === 'string') keys.push(v.subtype);
+      if (type === 'control_request' && v.request && typeof v.request.subtype === 'string') {
+        keys.push(v.request.subtype);
+      }
+      return keys;
+    }
+    case 'codex': {
+      if (v.id !== undefined && v.method === undefined) return [];
+      const method = typeof v.method === 'string' ? v.method : '';
+      if (!method) return [];
+      const keys = [method];
+      if (v.params?.item && typeof v.params.item.type === 'string') keys.push(v.params.item.type);
+      return keys;
+    }
+    case 'antigravity': {
+      if (v.id !== undefined && v.method === undefined) return [];
+      const method = typeof v.method === 'string' ? v.method : '';
+      if (!method) return [];
+      const keys = [method];
+      if (method === 'session/update' && typeof v.params?.update?.sessionUpdate === 'string') {
+        keys.push(v.params.update.sessionUpdate);
+      }
+      return keys;
+    }
+    case 'dsh': {
+      const payload = v.type === 'item' && v.value && typeof v.value === 'object' ? v.value : v;
+      if (payload.type === 'event' && typeof payload.event?.type === 'string') return [payload.event.type];
+      if (payload.type === 'emit' && typeof payload.event === 'string') return [payload.event];
+      if (payload.type === 'waterfall' && typeof payload.event === 'string') return [payload.event];
+      if (payload.type === 'assistant-stream' && typeof payload.frame?.chunk?.type === 'string') {
+        return [payload.frame.chunk.type];
+      }
+      if (payload.type === 'assistant-stream' && typeof payload.frame?.type === 'string') {
+        return [payload.frame.type];
+      }
+      return typeof payload.type === 'string' ? [payload.type] : [];
+    }
+    case 'kimi': {
+      if (v.type === 'ping' || v.type === 'pong' || v.type === 'ack' || v.type === 'server_hello' || v.type === 'response') return [];
+      const ev = v.type === 'event' && v.payload?.event ? v.payload.event : v;
+      if (typeof ev?.type === 'string') return [ev.type];
+      return typeof v.type === 'string' ? [v.type] : [];
+    }
+    case 'omp':
+    case 'pi': {
+      if (v.type === 'ready' || v.type === 'response' || v.type === 'rpc_chunk') return [];
+      if (typeof v.type !== 'string') return [];
+      const keys = [v.type];
+      if (v.type === 'extension_ui_request' && typeof v.method === 'string') keys.push(v.method);
+      return keys;
+    }
+    case 'opencode':
+      return typeof v.type === 'string' ? [v.type] : [];
+    default:
+      return typeof v.type === 'string' ? [v.type] : [];
+  }
+}
+
+function collectObjectFieldNames(value) {
+  const fields = new Set();
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return fields;
+  for (const key of Object.keys(value)) fields.add(key);
+  for (const container of ['params', 'data', 'update', 'properties', 'payload', 'message', 'event', 'request', 'item']) {
+    const nested = value[container];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      for (const k of Object.keys(nested)) fields.add(`${container}.${k}`);
+    }
+  }
+  return fields;
+}
+
+export function collectFrameFieldCatalog(engine, frames) {
+  const byType = new Map();
+  for (const frame of frames) {
+    const keys = inboundClassificationKeys(engine, frame);
+    if (keys.length === 0) continue;
+    const fields = collectObjectFieldNames(frame.value);
+    const primaryKey = keys[keys.length - 1];
+    for (const k of keys) {
+      if (!byType.has(k)) byType.set(k, { count: 0, fields: new Set(), primary: k === primaryKey });
+    }
+    const rec = byType.get(primaryKey);
+    rec.count += 1;
+    for (const f of fields) rec.fields.add(f);
+  }
+  return byType;
+}
+
+/** 帧普查差异（含每类帧字段集合差、现场独有未覆盖帧、未分类阻断项）。 */
+export function buildWireCensusDiff({
+  engine,
+  baselineFrames,
+  candidateFrames,
+  incidentFrames = [],
+  root = DEFAULT_REPO_ROOT,
+  knownTypes,
+}) {
+  const catalog = knownTypes ?? extractDialectCatalogKnownTypes(engine, root);
+  const baseMap = collectFrameFieldCatalog(engine, baselineFrames);
+  const candMap = collectFrameFieldCatalog(engine, candidateFrames);
+  const incMap = collectFrameFieldCatalog(engine, incidentFrames);
+
+  const frameTypesAdded = [...candMap.keys()].filter((k) => !baseMap.has(k)).sort();
+  const frameTypesRemoved = [...baseMap.keys()].filter((k) => !candMap.has(k)).sort();
+
+  const fieldDiffs = {};
+  const allComparableTypes = new Set([...baseMap.keys(), ...candMap.keys()]);
+  for (const key of [...allComparableTypes].sort()) {
+    const bFields = baseMap.get(key)?.fields ?? new Set();
+    const cFields = candMap.get(key)?.fields ?? new Set();
+    const addedFields = [...cFields].filter((f) => !bFields.has(f)).sort();
+    const removedFields = [...bFields].filter((f) => !cFields.has(f)).sort();
+    if (addedFields.length > 0 || removedFields.length > 0) {
+      fieldDiffs[key] = { addedFields, removedFields };
+    }
+  }
+
+  const observedInCandidateOrField = new Set([...candMap.keys(), ...incMap.keys()]);
+  const unclassifiedFrames = [...observedInCandidateOrField]
+    .filter((k) => !catalog.all.has(k))
+    .sort();
+
+  const fieldOnlyUncoveredFrames = [...incMap.keys()]
+    .filter((k) => !baseMap.has(k))
+    .sort();
+
+  return {
+    engine,
+    frameTypesAdded,
+    frameTypesRemoved,
+    fieldDiffs,
+    unclassifiedFrames,
+    fieldOnlyUncoveredFrames,
+    baselineFrameTypes: [...baseMap.keys()].sort(),
+    candidateFrameTypes: [...candMap.keys()].sort(),
+  };
+}
+
 /** 语义源分栏：派生面只“参见”，不计入结构判定。 */
 function bySource(frames) {
   const counters = { tools: 0, interaction: 0, messages: 0, prompts: 0, remote: 0, catalog: 0, frames: 0 };
@@ -823,6 +1062,25 @@ export function runSelftest() {
 
     const causality = classifyCausality({ structural: false, censusChanged: true });
     assertSelftest(causality === 'runtime-only', `schema 平 + 运行期变应 runtime-only，实际 ${causality}`);
+    const fakeCatalog = { handled: new Set(['known_ev']), ignored: new Set(['known_ign']), all: new Set(['known_ev', 'known_ign']) };
+    const cd = buildWireCensusDiff({
+      engine: 'pi',
+      knownTypes: fakeCatalog,
+      baselineFrames: [
+        { direction: 'in', channel: 'rpc', value: { type: 'known_ev', a: 1 } },
+      ],
+      candidateFrames: [
+        { direction: 'in', channel: 'rpc', value: { type: 'known_ev', a: 1, b: 2 } },
+        { direction: 'in', channel: 'rpc', value: { type: 'brand_new_unclassified', x: 9 } },
+      ],
+      incidentFrames: [
+        { direction: 'in', channel: 'rpc', value: { type: 'known_ign', c: 3 } },
+      ],
+    });
+    assertSelftest(cd.frameTypesAdded.includes('brand_new_unclassified'), 'census diff 应列出新增帧类型');
+    assertSelftest(cd.fieldDiffs.known_ev?.addedFields.includes('b'), 'census diff 应列出同帧新增字段');
+    assertSelftest(cd.unclassifiedFrames.includes('brand_new_unclassified'), 'census diff 应拦截未分类帧');
+    assertSelftest(cd.fieldOnlyUncoveredFrames.includes('known_ign'), 'census diff 应标出现场出现过但基线未覆盖的帧');
     return true;
   } finally {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });

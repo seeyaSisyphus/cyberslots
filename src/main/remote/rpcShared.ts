@@ -5,9 +5,11 @@ import { join } from 'node:path';
 import { app } from 'electron';
 import type { SkillProposalSaveFailureCode, SkillProposalSaveResult } from '@shared/ipc';
 import { SkillService } from '../extension/skillService';
-import { ENGINE_LABELS, type AppSettings, type CronTask, type EngineId, type EngineSwitchHandover, type SessionMeta, type UnifiedMessage } from '@shared/types';
+import { ENGINE_LABELS, type AppSettings, type ChatSelection, type CronTask, type EngineId, type EngineSwitchHandover, type RaceArtifactSelection, type SessionMeta, type UnifiedMessage } from '@shared/types';
 import type { XAgentRemotePort } from './xagentRpc';
 import { extractFileChips } from '@shared/fileChips';
+import { extractSelections, fromSelectionArtifactKind, selectionChipLabeler, toSelectionArtifactKind } from '@shared/selectionChips';
+import type { RaceGroup } from '@shared/race';
 import { isRemoteVisible, type RemoteMessageBody, type RemoteRaceArtifactKind } from '@shared/remote';
 import type { SettingsStore } from '../config/settings';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
@@ -273,15 +275,39 @@ export function messageBodyOf(deps: RpcDeps, sessionId: string, messageIdRaw: un
  *  闪烁），失败/未配置回退截取式，期间被改名（标题离开哨兵）则放弃，
  *  绝不阻塞发送。rename 走 sessions.rename → touch，标题经 session.updated
  *  / listChanged 推回手机。 */
-export function autoTitleRemote(deps: RpcDeps, sessionId: string, text: string, stripFileRefPaths?: readonly string[]): void {
+/** 从赛马群组对象读取指定产物的正文本体（race.artifact RPC 与选区降级补齐共用）。 */
+export function readRaceArtifactBody(group: Pick<RaceGroup, 'finalPlan' | 'audit' | 'preJudgeRecommendation' | 'artifacts'>, kind: RemoteRaceArtifactKind): string {
+  if (kind === 'finalPlan') return group.finalPlan ?? '';
+  if (kind === 'audit') {
+    const body = group.audit?.body ?? '';
+    return body.trim() ? body : '';
+  }
+  if (kind === 'preJudgeDetail') return group.preJudgeRecommendation?.detail ?? '';
+  return group.artifacts?.[kind] ?? '';
+}
+
+export function autoTitleRemote(
+  deps: RpcDeps,
+  sessionId: string,
+  text: string,
+  stripFileRefPaths?: readonly string[],
+  stripSelections?: readonly ChatSelection[],
+): void {
   const sessions = deps.sessions;
   const meta = sessions.list().find((s) => s.id === sessionId);
   // 分支（fork / 切引擎）不自动命名：标题继承自源会话，首条消息不该覆盖它。
   if (!meta || meta.parentId || !(meta.title === '新会话' || meta.title === 'New chat')) return;
   const startTitle = meta.title;
-  // 魔法贴标记前置的消息：命名时先剥掉已知文件引用标记，防标题变成
-  // 「main.ts(D:/proj/mai…」；剥空（纯标记消息）回退原文截取。
-  const titleText = stripFileRefPaths?.length ? extractFileChips(text, stripFileRefPaths).text || text : text;
+  // 魔法贴标记前置的消息：命名时先剥掉已知文件引用与选区标记，防标题变成
+  // 「main.ts(D:/proj/mai…」或「最终方案 v1 (裁判)(race:…」；剥空回退可读名称或原文。
+  let titleText = stripFileRefPaths?.length ? extractFileChips(text, stripFileRefPaths).text : text;
+  if (stripSelections?.length) {
+    titleText = extractSelections(titleText, stripSelections, selectionChipLabeler(msgLang(deps))).text;
+  }
+  if (!titleText.trim()) {
+    const firstRace = stripSelections?.find((s): s is RaceArtifactSelection => 'kind' in s && s.kind === 'race_artifact');
+    titleText = firstRace?.title ?? text;
+  }
   const fallback = titleText.trim().slice(0, 24) || startTitle;
   const applyFallback = (): void => {
     const cur = sessions.list().find((s) => s.id === sessionId);
@@ -350,5 +376,52 @@ export function ingestFileAttachments(_deps: RpcDeps, meta: SessionMeta, raw: un
     } catch {
       throw new RemoteError(-32602, 'invalid_params: file_attachment', { path: s });
     }
+  });
+}
+
+/** session.send 系 selections（赛马产物魔法贴）边界校验。
+ *  仅放行 race_artifact，约束总数 ≤ MAX_FILE_ATTACHMENTS、正文 ≤ MAX_SEND_TEXT_CHARS；
+ *  若编辑synced队列项回填后未传快照正文，尝试从当前赛马权威群组读取兜底。 */
+export function ingestSelections(deps: RpcDeps, raw: unknown): RaceArtifactSelection[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new RemoteError(-32602, 'invalid_params: selections');
+  if (raw.length > MAX_FILE_ATTACHMENTS) throw new RemoteError(-32602, 'invalid_params: too many selections');
+  return raw.map((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new RemoteError(-32602, 'invalid_params: selections[]');
+    }
+    const o = item as Record<string, unknown>;
+    if (o.kind !== 'race_artifact') throw new RemoteError(-32602, 'invalid_params: selections[].kind');
+    const id = str(o.id, 'selections[].id', 128);
+    const raceId = str(o.raceId, 'selections[].raceId', 128);
+    const rawKind = str(o.artifactKind, 'selections[].artifactKind', 32);
+    if (rawKind !== 'preJudge' && !(RACE_ARTIFACT_KINDS as readonly string[]).includes(rawKind)) {
+      throw new RemoteError(-32602, 'invalid_params: selections[].artifactKind');
+    }
+    const artifactKind = rawKind === 'preJudge' ? 'preJudge' : toSelectionArtifactKind(rawKind as RemoteRaceArtifactKind);
+    const title = str(o.title, 'selections[].title', 256);
+    const roleLabel = optStr(o.roleLabel, 128);
+    let text: string;
+    if (typeof o.text === 'string') {
+      if (o.text.length > MAX_SEND_TEXT_CHARS) throw new RemoteError(-32602, 'invalid_params: selections[].text too long');
+      text = o.text;
+    } else if (o.text === undefined) {
+      text = '';
+    } else {
+      throw new RemoteError(-32602, 'invalid_params: selections[].text');
+    }
+    if (!text) {
+      const group = deps.race?.get(raceId);
+      if (group) text = readRaceArtifactBody(group, fromSelectionArtifactKind(artifactKind));
+    }
+    return {
+      id,
+      kind: 'race_artifact' as const,
+      raceId,
+      artifactKind,
+      title,
+      ...(roleLabel ? { roleLabel } : {}),
+      text,
+    };
   });
 }

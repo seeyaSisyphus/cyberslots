@@ -58,8 +58,12 @@ import { DirectUsageRecorder, type CompletionUsage, type DirectUsageSource } fro
 import type { LedgerEngineId, UsageLedger, UsageLedgerEntry, UsageRow } from '../../../src/main/usage/usageLedger';
 import type { FacetedEngineAdapter } from '../../../src/main/engine/EngineAdapter';
 import { SessionManager } from '../../../src/main/engine/SessionManager';
+import type { BackgroundLedger } from '../../../src/main/engine/backgroundLedger';
 import type { BackgroundTaskRegistry } from '../../../src/main/engine/backgroundTaskRegistry';
+import type { AntigravityAdapter } from '../../../src/main/engine/antigravity/AntigravityAdapter';
+import type { AntigravityAccountPool } from '../../../src/main/providers/antigravity/accountPool';
 import type { ChangeTracker } from '../../../src/main/engine/changeTracker';
+import type { TurnSettlementController } from '../../../src/main/engine/ir';
 import type { RetryCancelReason, RetryChain } from '../../../src/main/engine/lifecycle/retryChain';
 import type { MessageStartupFacts, MessageStore } from '../../../src/main/engine/messageStore';
 import type { SeedStats } from '../../../src/main/engine/historySeed';
@@ -713,6 +717,9 @@ export interface SessionManagerTestSeam {
   } | null;
   attachFakeWebContents(send?: (channel: string, ...args: unknown[]) => void, isDestroyed?: () => boolean): void;
   clearPersistTimers(): void;
+  readonly runtimeLifecycle: {
+    reconcileInvalidatedAntigravitySlot(slot: number, reason: 'removed' | 'logged-out'): Promise<void>;
+  };
 }
 
 export function sessionManagerSeam(sm: SessionManager): SessionManagerTestSeam {
@@ -952,7 +959,30 @@ export function sessionManagerSeam(sm: SessionManager): SessionManagerTestSeam {
         }
       }
     },
+    get runtimeLifecycle() {
+      return Reflect.get(sm, 'runtimeLifecycle') as SessionManagerTestSeam['runtimeLifecycle'];
+    },
   };
+}
+
+export interface AntigravityAdapterTestSeam {
+  setNeedsTranscriptCursorSync(value: boolean): void;
+  readonly background: BackgroundLedger;
+}
+
+export function antigravityAdapterSeam(adapter: AntigravityAdapter): AntigravityAdapterTestSeam {
+  return {
+    setNeedsTranscriptCursorSync: (value) => {
+      Reflect.set(adapter, 'needsTranscriptCursorSync', value);
+    },
+    get background() {
+      return Reflect.get(adapter, 'background') as BackgroundLedger;
+    },
+  };
+}
+
+export function antigravityPoolViews(pool: AntigravityAccountPool): Map<number, unknown> {
+  return Reflect.get(pool, 'views') as Map<number, unknown>;
 }
 
 export interface FakeClaudeSession {
@@ -1897,13 +1927,33 @@ export function dshAdapterSeam(adapter: DshAdapter): DshAdapterTestSeam {
       Reflect.set(adapter, 'sessionID', id);
     },
     setTurnId: (turnId) => {
-      Reflect.set(adapter, 'turnId', turnId);
+      const ctrl = Reflect.get(adapter, 'turnSettlement') as TurnSettlementController | undefined;
+      if (ctrl) ctrl.syncNextTurnId(turnId);
+      else Reflect.set(adapter, 'turnId', turnId);
     },
     setTurnDone: (fn) => {
-      Reflect.set(adapter, 'turnDone', fn);
+      const ctrl = Reflect.get(adapter, 'turnSettlement') as TurnSettlementController | undefined;
+      if (ctrl) {
+        if (fn && !ctrl.isTurnActive()) {
+          ctrl.submit({
+            kind: 'turn.settlement',
+            op: 'prompt-dispatched',
+            turnId: Math.max(1, ctrl.turnId),
+            exactTurnId: true,
+            emitFrames: false,
+          });
+        }
+      } else {
+        Reflect.set(adapter, 'turnDone', fn);
+      }
     },
     setCancelRequested: (v) => {
-      Reflect.set(adapter, 'cancelRequested', v);
+      const ctrl = Reflect.get(adapter, 'turnSettlement') as TurnSettlementController | undefined;
+      if (ctrl) {
+        ctrl.submit({ kind: 'turn.settlement', op: v ? 'cancel-requested' : 'cancel-cleared' });
+      } else {
+        Reflect.set(adapter, 'cancelRequested', v);
+      }
     },
     get turnWatchdog() {
       return Reflect.get(adapter, 'turnWatchdog') as { inFlightCount(): number };

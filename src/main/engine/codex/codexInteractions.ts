@@ -8,8 +8,7 @@ import { randomUUID } from 'node:crypto';
 import type { PermissionOptionView } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import { compatAudit } from '../compatAudit';
-import type { TurnLifecycleKernel } from '../ir';
+import type { QuestionKernelProfile, TurnLifecycleKernel } from '../ir';
 import {
   QuestionFlowController,
   questionAnswerInputFrom,
@@ -20,11 +19,10 @@ import {
 import {
   SURFACED_WARNING_MAX,
   UNDER_DEV_FEATURES_RE,
-  type CodexJson,
   type PendingApproval,
-  type PendingQuestion,
   type PendingQuestionFlow,
 } from './codexWire';
+import type { CodexDecodedQuestionItem, CodexDecodedServerRequest } from './dialect';
 
 export interface CodexInteractionsHost {
   readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus'>;
@@ -35,9 +33,10 @@ export interface CodexInteractionsHost {
   feedWatchdog(): void;
   pauseWatchdog(): void;
   resumeWatchdog(): void;
-  subagentTagFor(params: CodexJson): string;
+  subagentTagForThread(threadId: string): string;
   busyAdd(key: string): void;
   busyRemove(key: string): void;
+  readonly questionProfile?: QuestionKernelProfile;
 }
 
 export class CodexInteractions {
@@ -48,6 +47,7 @@ export class CodexInteractions {
 
   constructor(private readonly host: CodexInteractionsHost) {
     this.questions = new QuestionFlowController<PendingQuestionFlow>({
+      profile: host.questionProfile,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.host.kernel.ingest({
@@ -82,8 +82,7 @@ export class CodexInteractions {
   }
 
   /** `serverRequest/resolved`：别的路径结算了某个审批/提问，本端按登记表收卡。 */
-  settleResolvedServerRequest(params: CodexJson): void {
-    const rpcId = params.requestId == null ? '' : String(params.requestId);
+  settleResolvedServerRequest(rpcId: string): void {
     if (!rpcId) return;
     const ownId = this.rpcRequestIds.get(rpcId);
     if (!ownId) return;
@@ -107,81 +106,71 @@ export class CodexInteractions {
   }
 
   /** 引擎告警 / 弃用提示 / 自动重试 → 会话内公告（按文案去重，过滤开发中功能自启回执）。 */
-  surfaceEngineWarning(method: string, params: CodexJson): void {
-    const summary = String(params.summary ?? params.message ?? '').trim();
-    if (!summary) {
-      compatAudit.record('codex', 'parse-error', `${method}:empty`, params);
-      return;
-    }
+  surfaceEngineWarning(w: { method: string; summary: string; details?: string; path?: string }): void {
+    const summary = w.summary.trim();
+    if (!summary) return;
     if (UNDER_DEV_FEATURES_RE.test(summary)) {
-      log.debug('engine.codex', 'under-development feature notice suppressed', { method });
+      log.debug('engine.codex', 'under-development feature notice suppressed', { method: w.method });
       return;
     }
-    const key = `${method}:${summary}`;
+    const key = `${w.method}:${summary}`;
     if (this.surfacedWarnings.has(key)) return;
     if (this.surfacedWarnings.size >= SURFACED_WARNING_MAX) return;
     this.surfacedWarnings.add(key);
-    const details = params.details == null ? '' : String(params.details).trim();
-    const path = params.path == null ? '' : String(params.path);
+    const details = (w.details ?? '').trim();
+    const path = w.path ?? '';
     const body = [summary, details, path].filter(Boolean).join('\n');
     const prefix =
-      method === 'configWarning'
+      w.method === 'configWarning'
         ? L('Codex 配置告警：', 'Codex config warning: ')
-        : method === 'deprecationNotice'
+        : w.method === 'deprecationNotice'
           ? L('Codex 弃用提示：', 'Codex deprecation notice: ')
-          : method === 'retrying'
+          : w.method === 'retrying'
             ? L('Codex 自动重试中：', 'Codex is retrying: ')
             : L('Codex 提示：', 'Codex: ');
-    log.info('engine.codex', 'engine warning surfaced', { method, chars: body.length });
+    log.info('engine.codex', 'engine warning surfaced', { method: w.method, chars: body.length });
     this.host.kernel.ingest({ kind: 'system.notice', turnId: -1, text: `${prefix}${body}` });
   }
 
-  onServerRequest(method: string, params: CodexJson, rpcRequestId?: number | string): Promise<unknown> {
+  handleDecodedServerRequest(req: CodexDecodedServerRequest, rpcRequestId?: number | string): Promise<unknown> {
     this.host.feedWatchdog();
     const rpcKey = rpcRequestId == null ? '' : String(rpcRequestId);
-    if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
-      const isExec = method.startsWith('item/commandExecution');
+    if (req.kind === 'approval') {
       const requestId = randomUUID();
-      const agentTag = this.host.subagentTagFor(params);
-      const title = isExec
-        ? `${agentTag}${L('执行命令', 'Run command')}: ${String(params.command ?? L('(见工具卡片)', '(see tool card)'))}`
-        : `${agentTag}${L('写入文件', 'Write file')}${params.reason ? `（${String(params.reason)}）` : ''}`;
+      const agentTag = this.host.subagentTagForThread(req.threadId);
+      const title =
+        req.approvalKind === 'commandExecution'
+          ? `${agentTag}${L('执行命令', 'Run command')}: ${req.command ?? L('(见工具卡片)', '(see tool card)')}`
+          : `${agentTag}${L('写入文件', 'Write file')}${req.reason ? `（${req.reason}）` : ''}`;
       if (this.host.isUnattended()) {
-        log.debug('engine.codex', 'unattended auto-approve', { method, title: title.slice(0, 80) });
+        log.debug('engine.codex', 'unattended auto-approve', { method: req.method, title: title.slice(0, 80) });
         return Promise.resolve({ decision: 'accept' });
       }
-      return this.enqueueApproval(requestId, rpcKey, title, params.itemId, (resolve) => (decision) => resolve({ decision }));
+      return this.enqueueApproval(requestId, rpcKey, title, req.itemId, (resolve) => (decision) => resolve({ decision }));
     }
-    if (method === 'item/permissions/requestApproval') {
+    if (req.kind === 'permissions') {
       const requestId = randomUUID();
-      const requested =
-        params.permissions && typeof params.permissions === 'object' && !Array.isArray(params.permissions)
-          ? (params.permissions as CodexJson)
-          : {};
-      const reason = params.reason == null ? '' : String(params.reason);
-      const title = `${this.host.subagentTagFor(params)}${L('请求额外权限', 'Request additional permissions')}${reason ? `（${reason}）` : ''}`;
+      const title = `${this.host.subagentTagForThread(req.threadId)}${L('请求额外权限', 'Request additional permissions')}${req.reason ? `（${req.reason}）` : ''}`;
       if (this.host.isUnattended()) {
-        log.debug('engine.codex', 'unattended permissions request declined', { method });
+        log.debug('engine.codex', 'unattended permissions request declined', { method: req.method });
         return Promise.resolve({ permissions: {}, scope: 'turn' });
       }
       return this.enqueueApproval(
         requestId,
         rpcKey,
         title,
-        params.itemId,
+        req.itemId,
         (resolve) => (decision) => {
           const scope = decision === 'accept' ? 'turn' : decision === 'acceptForSession' ? 'session' : undefined;
-          resolve(scope ? { permissions: requested, scope } : { permissions: {}, scope: 'turn' });
+          resolve(scope ? { permissions: req.permissions, scope } : { permissions: {}, scope: 'turn' });
         },
       );
     }
-    if (method === 'item/tool/requestUserInput') {
-      return this.surfaceQuestionFlow(params, rpcKey);
+    if (req.kind === 'userInput') {
+      return this.surfaceQuestionFlow(req.questions, rpcKey);
     }
-    compatAudit.record('codex', 'unknown-event', `serverRequest:${method}`, params);
-    return Promise.reject(new Error(`unsupported server request: ${method}`));
+    return Promise.reject(new Error(`unsupported server request: ${req.method}`));
   }
-
   answerPermission(requestId: string, optionId?: string | string[], noteText?: string): void {
     const step = this.questions.pendingStep(requestId);
     if (step !== undefined) {
@@ -263,32 +252,8 @@ export class CodexInteractions {
     }
   }
 
-  private surfaceQuestionFlow(params: CodexJson, rpcKey = ''): Promise<unknown> {
-    const raw = Array.isArray(params.questions) ? params.questions : [];
-    const questions: PendingQuestion[] = [];
-    const isCodexObj = (v: unknown): v is CodexJson =>
-      typeof v === 'object' && v !== null && !Array.isArray(v);
-    for (const item of raw.slice(0, 3)) {
-      if (!isCodexObj(item)) continue;
-      const question = String(item.question ?? '');
-      if (!question) continue;
-      const options = (Array.isArray(item.options) ? item.options : [])
-        .slice(0, 3)
-        .filter(isCodexObj)
-        .map((opt) => ({
-          label: String(opt.label ?? ''),
-          description: opt.description == null ? undefined : String(opt.description),
-        }))
-        .filter((o) => !!o.label);
-      questions.push({
-        questionId: String(item.id ?? question),
-        question,
-        header: item.header == null ? undefined : String(item.header),
-        options,
-      });
-    }
+  private surfaceQuestionFlow(questions: CodexDecodedQuestionItem[], rpcKey = ''): Promise<unknown> {
     if (questions.length === 0) {
-      compatAudit.record('codex', 'parse-error', 'requestUserInput:no-questions', params);
       return Promise.resolve({ answers: {} });
     }
     if (this.host.isUnattended()) {

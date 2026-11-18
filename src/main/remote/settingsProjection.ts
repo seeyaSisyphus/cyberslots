@@ -27,7 +27,7 @@ import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
 import { toolPresentationOf } from '@shared/toolPresentation';
 import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { displayAttachmentName, isRemoteUploadPath } from '@shared/mobileAttachmentPolicy';
-import { selectionChipMarker, type SelectionChipLabelT } from '@shared/selectionChips';
+import { toRemoteSelectionRefs } from '@shared/selectionChips';
 import type { RemoteSelectionRef } from '@shared/remote';
 import type { SkillProposalsView } from '@shared/skillProposal';
 import { mapWorktreeToRoot } from '../worktree/WorktreeService';
@@ -401,27 +401,7 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   };
 }
 
-/** UnifiedMessage → 手机可渲染投影：剥附件本体/选区快照/webDebugCard 与工具正文（图片
- *  只给张数；手机上传的文档只给张数与去 uuid 前缀的展示名；文件引用路径以
- *  fileAttachments 保留，选区以 RemoteSelectionRef 精简投影
- *  （marker 预计算、快照按需拉取）供手机端魔法贴切分渲染）；raceResult 以精简投影保留。 */
-// 选区/批注标记文案（与渲染层 i18n misc.selLineCount / panels.annChipLabel 严格同源；
-// 标记字面量在发送时由桌面 UI 语言烘焙进正文，投影按设置语言复原同一字面量）。
-const SEL_LABEL_TEXTS: Record<'zh' | 'en', { selLineCount: string; annChipLabel: string }> = {
-  zh: { selLineCount: '{n} 行', annChipLabel: '页面批注：{text}' },
-  en: { selLineCount: '{n} lines', annChipLabel: 'Page annotation: {text}' },
-};
-
-function selLabelT(lang: 'zh' | 'en'): SelectionChipLabelT {
-  return (key, params) => {
-    let s = SEL_LABEL_TEXTS[lang][key];
-    for (const [k, v] of Object.entries(params)) s = s.replaceAll(`{${k}}`, String(v));
-    return s;
-  };
-}
-
 export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh'): RemoteMessage[] {
-  const labelT = selLabelT(lang);
   const out: RemoteMessage[] = [];
   for (const raw of msgs) {
     switch (raw.kind) {
@@ -437,7 +417,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
         const imgN = atts.filter((p) => FILE_CHIP_IMAGE_RE.test(p)).length;
         const uploadedDocs = atts.filter((p) => !FILE_CHIP_IMAGE_RE.test(p) && isRemoteUploadPath(p));
         const fileAtts = atts.filter((p) => !FILE_CHIP_IMAGE_RE.test(p) && !isRemoteUploadPath(p));
-        const selRefs: RemoteSelectionRef[] = (raw.selections ?? []).map((s) => selectionChipMarker(s, labelT));
+        const selRefs = toRemoteSelectionRefs(raw.selections, lang);
         out.push({
           kind: 'user',
           id: raw.id,
@@ -450,7 +430,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           documentCount: uploadedDocs.length > 0 ? uploadedDocs.length : undefined,
           documentNames: uploadedDocs.length > 0 ? uploadedDocs.map(displayAttachmentName) : undefined,
           fileAttachments: fileAtts.length > 0 ? fileAtts : undefined,
-          selections: selRefs.length > 0 ? selRefs : undefined,
+          selections: selRefs,
           raceResult: raw.raceResult,
         });
         break;
@@ -1020,4 +1000,22 @@ export function pickQueueAttachmentFields(it: {
         ? it.fileAttachments.filter((p): p is string => typeof p === 'string')
         : undefined,
   };
+}
+
+/** 队列项选区魔法贴投影透传（同 pickQueueAttachmentFields 守住轻量 Wire 形状）。 */
+const SELECTION_REF_KINDS = new Set(['code', 'terminal', 'annotation', 'race_artifact']);
+
+export function pickQueueSelectionFields(it: { selections?: unknown }): { selections?: RemoteSelectionRef[] } {
+  if (!Array.isArray(it.selections) || it.selections.length === 0) return {};
+  const refs = it.selections.filter(
+    (s): s is RemoteSelectionRef =>
+      !!s &&
+      typeof s === 'object' &&
+      typeof (s as RemoteSelectionRef).id === 'string' &&
+      SELECTION_REF_KINDS.has((s as RemoteSelectionRef).kind) &&
+      typeof (s as RemoteSelectionRef).marker === 'string' &&
+      typeof (s as RemoteSelectionRef).name === 'string' &&
+      typeof (s as RemoteSelectionRef).path === 'string',
+  );
+  return refs.length > 0 ? { selections: refs } : {};
 }

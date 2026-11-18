@@ -21,7 +21,7 @@ import type { DshCatalogService } from '../dsh/DshCatalog';
 import type { DshServerHost } from '../dsh/DshServerHost';
 import type { FacetedEngineAdapter } from '../EngineAdapter';
 import type { SelfCheckResult } from '../engineCliUpdateParsers';
-import type { EmittedEventSink } from '../ir';
+import type { EmittedEventSink, ProtocolProfile } from '../ir';
 import type { KapServerHost } from '../kimi/KapServerHost';
 import type { MessageStartupFacts } from '../messageStore';
 import type { OpencodeEventHub } from '../opencode/OpencodeEventHub';
@@ -140,6 +140,7 @@ export interface EngineDescriptor<Id extends EngineId = EngineId> {
   readonly tier: EngineTier;
   readonly capability: (typeof ENGINE_CAPABILITIES)[Id];
   readonly certification: readonly string[] | undefined;
+  readonly protocolProfile: ProtocolProfile;
   readonly supportsAgentPreset: boolean;
   readonly hasNativeAccountRecovery: boolean;
   readonly tagsUsageRepairedOnWrite: boolean;

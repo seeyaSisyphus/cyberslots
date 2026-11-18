@@ -11,7 +11,13 @@ import { ASK_BACK_OPTION_ID, type PermissionOptionView } from '@shared/types';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { TurnLifecycleKernel } from '../ir';
+import {
+  classifyInboundFrame,
+  DialectCensusTracker,
+  reportProtocolIssue,
+  type QuestionKernelProfile,
+  type TurnLifecycleKernel,
+} from '../ir';
 import {
   QuestionFlowController,
   type QuestionSettleReason,
@@ -32,13 +38,13 @@ import {
   parseGenericQuestion,
   recommendedLabel,
 } from './askForm';
+import { OMP_UI_REQUEST_CATALOG } from './dialect';
 import { OmpHostToolsBridge, type HostMcpServerSpec, type HostToolCallOutcome } from './hostToolsBridge';
 import { ompAudit } from './identity';
 import type { OmpFrame, OmpTransport } from './rpcTransport';
 import {
   type AskFlow,
   CONTROL_REQUEST_TIMEOUT_MS,
-  IGNORED_UI_METHODS,
   type PendingApproval,
   type PendingHostCall,
   type PendingSingle,
@@ -55,7 +61,8 @@ import {
 } from './ompWire';
 
 export interface OmpControlPlaneHost {
-  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus'>;
+  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus' | 'applyDecodeResult'>;
+  readonly census?: DialectCensusTracker;
   readonly turnWatchdog: TurnWatchdog;
   readonly approvalMode: OmpApprovalMode;
   getCwd: () => string;
@@ -81,6 +88,7 @@ export interface OmpControlPlaneHost {
     multiSelect?: boolean;
     canBack?: boolean;
   }) => void;
+  readonly questionProfile?: QuestionKernelProfile;
 }
 
 export class OmpControlPlane {
@@ -92,6 +100,7 @@ export class OmpControlPlane {
 
   constructor(private readonly host: OmpControlPlaneHost) {
     this.questions = new QuestionFlowController<AskFlow>({
+      profile: host.questionProfile,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.host.kernel.ingest({
@@ -113,10 +122,22 @@ export class OmpControlPlane {
     this.pendingSingles.clear();
   }
 
+  private readonly uiDialectCensus = new DialectCensusTracker('omp');
+
   onExtensionUiRequest(frame: OmpFrame): void {
     const id = str(frame.id);
     const method = str(frame.method);
     if (!id || !method) return;
+    const uiClass = classifyInboundFrame(OMP_UI_REQUEST_CATALOG, method, frame, {
+      census: this.host.census ?? this.uiDialectCensus,
+      issueDetail: `extension_ui_request:${method}`,
+    });
+    this.host.kernel.applyDecodeResult(uiClass.result);
+    if (uiClass.status === 'ignored') return;
+    if (uiClass.status === 'unknown') {
+      this.respondUi(id, { cancelled: true });
+      return;
+    }
     if (method === 'select') {
       const rawOptions = frame.options;
       if (!Array.isArray(rawOptions) || rawOptions.length === 0) {
@@ -158,9 +179,6 @@ export class OmpControlPlane {
       }
       return;
     }
-    if (IGNORED_UI_METHODS.has(method)) return;
-    ompAudit('unknown-event', `extension_ui_request:${method}`, frame);
-    this.respondUi(id, { cancelled: true });
   }
 
   answerPermission(
@@ -616,7 +634,12 @@ export class OmpControlPlane {
   private onSingleValueRequest(id: string, frame: OmpFrame): void {
     const question = parseGenericQuestion(frame);
     if (!question) {
-      ompAudit('unknown-event', `extension_ui_request:${str(frame.method) ?? '?'}`, frame);
+      reportProtocolIssue({
+        kind: 'unknown',
+        engine: 'omp',
+        detail: `extension_ui_request:${str(frame.method) ?? '?'}`,
+        raw: frame,
+      });
       this.respondUi(id, { cancelled: true });
       return;
     }

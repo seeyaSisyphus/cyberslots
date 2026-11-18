@@ -47,7 +47,6 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
-  realpathSync,
   rmSync,
   statSync,
   utimesSync,
@@ -193,8 +192,7 @@ const HELP = `scope-guard — 改动面边界守门（见 AGENTS.md「改动边�
 
 用法：
   node scripts/scope-guard.mjs                     # 检查本会话声明（收尾必跑）
-  node scripts/scope-guard.mjs --init              # 生成本会话声明模板 + 基线快照（主工作树拒绝代码型会话）
-  node scripts/scope-guard.mjs --init --doc-only   # 主工作树仅限纯文档收口声明（只允许 docs/ .agents/ *.md）
+  node scripts/scope-guard.mjs --init              # 生成本会话声明模板 + 基线快照（已有则拒绝覆盖）
   node scripts/scope-guard.mjs --refresh-baseline  # 只刷新基线（不重置 allowed）
   node scripts/scope-guard.mjs --base <ref>        # 相对某提交检查全部改动（忽略基线）
   node scripts/scope-guard.mjs --scope <file>      # 指定声明文件（覆盖会话默认路径）
@@ -234,33 +232,6 @@ function gitIn(root, args, { allowFailure = false } = {}) {
     throw new Error(`git ${args.join(" ")} 失败: ${detail}`);
   }
   return result.status === 0 ? String(result.stdout || "") : "";
-}
-
-/** 判定给定目录是否为 git 主工作树（linked worktree 的 git-dir 与 git-common-dir 不同）。 */
-export function isMainWorktreeDir(root = ROOT) {
-  try {
-    const gitDirRaw = gitIn(root, ["rev-parse", "--git-dir"], { allowFailure: true }).trim();
-    const commonRaw = gitIn(root, ["rev-parse", "--git-common-dir"], { allowFailure: true }).trim();
-    if (!gitDirRaw || !commonRaw) return false;
-    const gitDir = resolve(root, gitDirRaw);
-    const commonDir = resolve(root, commonRaw);
-    const realGit = existsSync(gitDir) ? realpathSync(gitDir) : gitDir;
-    const realCommon = existsSync(commonDir) ? realpathSync(commonDir) : commonDir;
-    if (realGit !== realCommon) return false;
-    const dotGit = resolve(root, ".git");
-    return existsSync(dotGit) && statSync(dotGit).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-const DOC_ONLY_PATTERN_RE = /^(?:docs\/.*|\.agents\/.*|[^/]+\.md)$/iu;
-
-export function isDocOnlyPath(relPath) {
-  const norm = String(relPath ?? "").replace(/\\/gu, "/").replace(/^\.\//u, "").trim();
-  if (!norm || norm.includes("..")) return false;
-  if (/^(?:src|mobile|scripts|test|resources)\//iu.test(norm)) return false;
-  return DOC_ONLY_PATTERN_RE.test(norm);
 }
 
 function normalizePath(value) {
@@ -387,15 +358,6 @@ function readScope(scopePath) {
       ? parsed.allowed.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim())
       : [];
     if (allowed.length === 0) return { status: "invalid", reason: "allowed 必须是非空字符串数组" };
-    if (parsed.mode === "doc-only") {
-      const bad = allowed.filter((pat) => !isDocOnlyPath(pat));
-      if (bad.length > 0) {
-        return {
-          status: "invalid",
-          reason: `doc-only 模式只允许 docs/、.agents/ 或根目录 *.md，禁止声明：${bad.join(", ")}`,
-        };
-      }
-    }
     return { status: "ok", scope: parsed, allowed };
   } catch (error) {
     return { status: "invalid", reason: `不是合法 JSON：${error instanceof Error ? error.message : String(error)}` };
@@ -404,11 +366,10 @@ function readScope(scopePath) {
 
 const TEMPLATE_NOTE = "允许面按「最小必要」声明；目录用 dir/ 或 dir/**；越界改动必须回退，或经用户确认后扩展并说明理由";
 
-function writeScopeTemplate(scopePath, { root = ROOT, docOnly = false } = {}) {
+function writeScopeTemplate(scopePath, { root = ROOT } = {}) {
   const template = {
     task: "（一句话任务标题）",
-    ...(docOnly ? { mode: "doc-only" } : {}),
-    allowed: [docOnly ? "docs/…本任务仅允许改动的文档路径（如 docs/features/**）" : "src/…本任务允许改动的文件或目录"],
+    allowed: ["src/…本任务允许改动的文件或目录"],
     baseline: captureBaseline(root),
     note: TEMPLATE_NOTE,
   };
@@ -583,39 +544,39 @@ function selftest() {
     rmSync(candidatesDir, { recursive: true, force: true });
   }
 
-  // P0 主工作树拒绝代码型会话 --init（只放行显式 --doc-only；worktree 正常放行）
-  const mainRepo = mkdtempSync(resolve(os.tmpdir(), "scope-main-"));
-  const linkedWt = resolve(mainRepo, "..", `scope-wt-${Date.now()}`);
+  // --init 不设工作树门槛：主工作树（非 linked worktree）内同样允许初始化代码型声明。
+  // 曾以 P0 硬边界拒绝主工作树代码型会话（只放行 --doc-only），现按用户决策移除 ——
+  // 隔离工作区由产品自身的 worktree 功能按需使用，不由改动面声明门禁强制。
+  const initRepo = mkdtempSync(resolve(os.tmpdir(), "scope-init-"));
   try {
-    gitIn(mainRepo, ["init", "-b", "main"]);
-    gitIn(mainRepo, ["config", "user.email", "selftest@example.com"]);
-    gitIn(mainRepo, ["config", "user.name", "Selftest"]);
-    writeFileSync(resolve(mainRepo, "README.md"), "init\n");
-    gitIn(mainRepo, ["add", "-A"]);
-    gitIn(mainRepo, ["commit", "-m", "chore: seed"]);
-    gitIn(mainRepo, ["worktree", "add", linkedWt, "-b", "feat/wt"]);
+    gitIn(initRepo, ["init", "-b", "main"]);
+    gitIn(initRepo, ["config", "user.email", "selftest@example.com"]);
+    gitIn(initRepo, ["config", "user.name", "Selftest"]);
+    writeFileSync(resolve(initRepo, "README.md"), "init\n");
+    writeFileSync(resolve(initRepo, ".gitignore"), ".dev/\n");
+    gitIn(initRepo, ["add", "-A"]);
+    gitIn(initRepo, ["commit", "-m", "chore: seed"]);
 
-    if (!isMainWorktreeDir(mainRepo)) failures.push("isMainWorktreeDir 未识别临时主工作树");
-    if (isMainWorktreeDir(linkedWt)) failures.push("isMainWorktreeDir 误把 linked worktree 判为主工作树");
+    const initMain = runScopeGuard({ root: initRepo, argv: ["--init"], env: { CODEX_SESSION_ID: "s1" }, quiet: true });
+    if (initMain !== 0) failures.push(`主工作树内 --init 应成功（已移除工作树门槛），实际 ${initMain}`);
 
-    const initMainCode = runScopeGuard({ root: mainRepo, argv: ["--init"], env: { CODEX_SESSION_ID: "s1" }, quiet: true });
-    if (initMainCode !== 2) failures.push(`主工作树代码型 --init 必须被拒绝（exit 2），实际 ${initMainCode}`);
+    const initScopePath = resolve(initRepo, ".dev/scope-session-s1.json");
+    if (!existsSync(initScopePath)) failures.push("主工作树内 --init 未生成声明文件");
+    const initScope = existsSync(initScopePath) ? JSON.parse(readFileSync(initScopePath, "utf8")) : {};
+    if (initScope.mode !== undefined) failures.push(`声明模板不应再写入 doc-only 模式字段：${JSON.stringify(initScope.mode)}`);
 
-    const initMainDoc = runScopeGuard({ root: mainRepo, argv: ["--init", "--doc-only"], env: { CODEX_SESSION_ID: "s1" }, quiet: true });
-    if (initMainDoc !== 0) failures.push(`主工作树 --init --doc-only 应成功，实际 ${initMainDoc}`);
+    initScope.allowed = ["src/**"];
+    writeFileSync(initScopePath, JSON.stringify(initScope));
+    const reinit = runScopeGuard({ root: initRepo, argv: ["--init"], env: { CODEX_SESSION_ID: "s1" }, quiet: true });
+    if (reinit !== 0) failures.push(`已存在声明时 --init 应幂等返回 0，实际 ${reinit}`);
+    if (JSON.parse(readFileSync(initScopePath, "utf8")).allowed?.[0] !== "src/**") {
+      failures.push("--init 无 --force 时不得覆盖已有声明");
+    }
 
-    const docScopePath = resolve(mainRepo, ".dev/scope-session-s1.json");
-    const docScope = JSON.parse(readFileSync(docScopePath, "utf8"));
-    docScope.allowed = ["src/**"];
-    writeFileSync(docScopePath, JSON.stringify(docScope));
-    const checkNonDocAllowed = runScopeGuard({ root: mainRepo, argv: [], env: { CODEX_SESSION_ID: "s1" }, quiet: true });
-    if (checkNonDocAllowed !== 2) failures.push(`doc-only 声明允许源码路径必须被拒（exit 2），实际 ${checkNonDocAllowed}`);
-
-    const initWt = runScopeGuard({ root: linkedWt, argv: ["--init"], env: { CODEX_SESSION_ID: "s2" }, quiet: true });
-    if (initWt !== 0) failures.push(`linked worktree 内 --init 应成功，实际 ${initWt}`);
+    const checkAfterInit = runScopeGuard({ root: initRepo, argv: [], env: { CODEX_SESSION_ID: "s1" }, quiet: true });
+    if (checkAfterInit !== 0) failures.push(`主工作树代码型声明应通过收尾检查，实际 ${checkAfterInit}`);
   } finally {
-    rmSync(linkedWt, { recursive: true, force: true });
-    rmSync(mainRepo, { recursive: true, force: true });
+    rmSync(initRepo, { recursive: true, force: true });
   }
 
   if (failures.length > 0) {
@@ -624,7 +585,7 @@ function selftest() {
     process.exitCode = 1;
     return;
   }
-  console.log("[scope-guard] 自检通过：模式匹配、改动评估、基线过滤、主工作树拒代码 --init 与会话路径隔离全部符合预期");
+  console.log("[scope-guard] 自检通过：模式匹配、改动评估、基线过滤、无工作树门槛的 --init 与会话路径隔离全部符合预期");
 }
 
 // ---------- 主流程 ----------
@@ -681,23 +642,14 @@ export function runScopeGuard({ root = ROOT, argv: cliArgv = argv, env = process
   }
 
   if (flag("--init")) {
-    const docOnly = flag("--doc-only");
-    if (isMainWorktreeDir(root) && !docOnly) {
-      if (!quiet) {
-        console.error("[scope-guard] 拒绝在主工作树初始化改动面声明（P0 硬边界：代码型会话必须在独立 git worktree 中开展）：");
-        console.error("  git worktree add .dev/worktrees/<topic> -b feat/<topic>");
-        console.error("  若确属纯文档会话（仅修改 docs/、.agents/ 或根目录 *.md），请显式传入 --doc-only。");
-      }
-      return 2;
-    }
     if (existsSync(scopePath) && !flag("--force")) {
       if (!quiet) console.log(`[scope-guard] ${scopeFileLabel(scopePath, root)} 已存在；如需重置请加 --force（会丢失现有 allowed 与基线）`);
       return 0;
     }
-    const template = writeScopeTemplate(scopePath, { root, docOnly });
+    const template = writeScopeTemplate(scopePath, { root });
     const who = target.session ? `（会话标识 ${target.session.key}）` : "";
     if (!quiet) {
-      console.log(`[scope-guard] 已生成 ${scopeFileLabel(scopePath, root)}${who}${docOnly ? " [doc-only]" : ""}：请填写 task 与 allowed（当前基线快照 ${Object.keys(template.baseline).length} 项）`);
+      console.log(`[scope-guard] 已生成 ${scopeFileLabel(scopePath, root)}${who}：请填写 task 与 allowed（当前基线快照 ${Object.keys(template.baseline).length} 项）`);
     }
     return 0;
   }
@@ -744,14 +696,6 @@ export function runScopeGuard({ root = ROOT, argv: cliArgv = argv, env = process
   const allChanges = collectChanges(base, root);
   const checkedChanges = base ? allChanges : applyBaseline(allChanges, loaded.scope.baseline, root);
   const { covered, violations } = evaluateChanges(checkedChanges, loaded.allowed);
-  if (loaded.scope.mode === "doc-only") {
-    for (const c of [...covered]) {
-      if (!isDocOnlyPath(c.path)) {
-        covered.splice(covered.indexOf(c), 1);
-        violations.push({ ...c, status: `${c.status}(non-doc)` });
-      }
-    }
-  }
   const result = {
     kind: "scope-guard",
     status: violations.length > 0 ? "violations" : "pass",

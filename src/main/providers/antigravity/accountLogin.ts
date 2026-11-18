@@ -1,4 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 
 import type { AntigravityLoginView } from '@shared/antigravity';
 import { cutText } from '@shared/text';
@@ -46,6 +49,46 @@ export interface AntigravityLoginProcess {
   cancel(): Promise<void>;
 }
 
+/**
+ * Linux 上 `agy acp --login` 会忽略 `$BROWSER` 直接调 `xdg-open`；在无默认浏览器或隔离
+ * `XDG_CONFIG_HOME` / `DBUS_SESSION_BUS_ADDRESS` 环境下，`exo-open` 等桌面打开器会弹出
+ * 「无法执行默认网络浏览器」系统错误窗。这里在登录子进程 PATH 首项放置空操作 `xdg-open`，
+ * 仅拦截拉起桌面浏览器的副作用，授权 URL 仍正常输出给 UI 复制。
+ */
+function prepareLoginEnvironment(baseEnv: NodeJS.ProcessEnv): { env: NodeJS.ProcessEnv; cleanup: () => void } {
+  if (process.platform !== 'linux') return { env: baseEnv, cleanup: () => undefined };
+  let binDir: string | undefined;
+  try {
+    binDir = mkdtempSync(join(tmpdir(), 'cyberslots-agy-login-'));
+    const shim = join(binDir, 'xdg-open');
+    writeFileSync(shim, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    chmodSync(shim, 0o755);
+    const currentPath = baseEnv.PATH ?? '';
+    return {
+      env: { ...baseEnv, PATH: currentPath ? `${binDir}${delimiter}${currentPath}` : binDir },
+      cleanup: () => {
+        if (!binDir) return;
+        const dir = binDir;
+        binDir = undefined;
+        try {
+          rmSync(dir, { recursive: true, force: true });
+        } catch {
+          // Best-effort temp cleanup.
+        }
+      },
+    };
+  } catch {
+    if (binDir) {
+      try {
+        rmSync(binDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort temp cleanup.
+      }
+    }
+    return { env: baseEnv, cleanup: () => undefined };
+  }
+}
+
 export function startAntigravityLogin(options: {
   account: AntigravityAccountEnvironment;
   cliPath?: string;
@@ -56,14 +99,21 @@ export function startAntigravityLogin(options: {
   // 未安装时不得 spawn（Windows 上 .cmd 是同步 EINVAL）：直接给可读的「未安装」错误，
   // 而不是把 spawn 的底层错误码扁给用户（账号池 `startLogin` 在 async 链上，会落成 RPC 错误）。
   if (spec.missing) throw new Error(antigravityCliMissingMessage(options.cliPath));
-  const child: ChildProcessWithoutNullStreams = spawn(spec.command, spec.args, {
-    cwd: process.cwd(),
-    env: options.account.env ?? process.env,
-    shell: spec.shell === true,
-    detached: process.platform !== 'win32',
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
+  const loginEnv = prepareLoginEnvironment(options.account.env ?? process.env);
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    child = spawn(spec.command, spec.args, {
+      cwd: process.cwd(),
+      env: loginEnv.env,
+      shell: spec.shell === true,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  } catch (error) {
+    loginEnv.cleanup();
+    throw error;
+  }
   const state: AntigravityLoginView = { status: 'starting' };
   log.info('engine.antigravity', 'login process spawned', { slot: options.account.slot, pid: child.pid });
   let output = '';
@@ -102,6 +152,7 @@ export function startAntigravityLogin(options: {
     finished = true;
     clearTimeout(readyTimer);
     clearTimeout(overallTimer);
+    loginEnv.cleanup();
     if (cancelled) {
       ready.resolve();
       return;

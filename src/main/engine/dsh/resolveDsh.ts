@@ -37,6 +37,7 @@ import { classifyEntry, type CliInstallType } from '../cliInstallType';
 import type { DshConfigSnapshot } from '@shared/types';
 import { L } from '../../i18n';
 import { binaryStatFingerprint, createCliVersionProbe, parseCliSemverToken, statFileIdentity } from '../cliVersionProbe';
+import { compareSemver } from '../semver';
 import { spawnProbe } from '../spawnProbe';
 
 /** dsh 启动解析的输入（接线任务把 settings 字段映射进来；全部可选）。 */
@@ -73,37 +74,6 @@ const MIN_NODE_MINOR = 9;
  *  + assistant-stream 实时帧与 assistant/message settlement + 斜杠错误码 +
  *  commands/execute 的 submittedAttachments）。 */
 export const MIN_DSH_VERSION = '0.1.3-alpha.1';
-
-/** 简易 semver 比较（含 prerelease 点段逐段数值/字典序）；a<b 返回负数。 */
-function compareSemver(a: string, b: string): number {
-  const parse = (v: string): number[] & { pre?: string[] } => {
-    const m = v.match(/^(\d+)\.(\d+)\.(\d+)(?:-([\w.]+))?/);
-    const out = [Number(m?.[1] ?? 0), Number(m?.[2] ?? 0), Number(m?.[3] ?? 0)] as number[] & { pre?: string[] };
-    if (m?.[4]) out.pre = m[4].split('.');
-    return out;
-  };
-  const pa = parse(a);
-  const pb = parse(b);
-  for (let i = 0; i < 3; i++) {
-    if (pa[i] !== pb[i]) return pa[i]! - pb[i]!;
-  }
-  // 同主版本：无 prerelease > 有 prerelease；都有则逐段比（数值段按数值）。
-  if (!pa.pre && !pb.pre) return 0;
-  if (!pa.pre) return 1;
-  if (!pb.pre) return -1;
-  for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i++) {
-    const sa = pa.pre[i];
-    const sb = pb.pre[i];
-    if (sa === undefined) return -1;
-    if (sb === undefined) return 1;
-    const na = Number(sa);
-    const nb = Number(sb);
-    if (!Number.isNaN(na) && !Number.isNaN(nb)) {
-      if (na !== nb) return na - nb;
-    } else if (sa !== sb) return sa < sb ? -1 : 1;
-  }
-  return 0;
-}
 
 /** 版本是否满足新协议下限。 */
 export function isDshProtocolCompatible(version: string): boolean {

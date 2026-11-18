@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, PermissionMode } from '@shared/types';
 import { TurnLifecycleKernel } from '../ir';
 import { ClaudeControlPlane } from './claudeControlPlane';
+import { decodeClaudeInboundObject } from './claudeWireDecoder';
 
 function setup(overrides?: { mode?: PermissionMode; unattended?: boolean; promptActive?: boolean; hasLifecycleCap?: boolean }) {
   const events: EngineEvent[] = [];
@@ -70,7 +71,7 @@ function setup(overrides?: { mode?: PermissionMode; unattended?: boolean; prompt
 describe('ClaudeControlPlane', () => {
   it('handles AskUserQuestion flow, back navigation, and injects answers on final step', () => {
     const { control, events, sent } = setup();
-    control.handleControlRequest({
+    const reqEv = decodeClaudeInboundObject({
       type: 'control_request',
       request_id: 'cli-q-1',
       request: {
@@ -83,7 +84,8 @@ describe('ClaudeControlPlane', () => {
           ],
         },
       },
-    });
+    }).event;
+    if (reqEv.kind === 'control_request') control.handleControlRequest(reqEv);
     const q1 = events.find((e) => e.type === 'permission.request');
     expect(q1 && 'requestId' in q1 ? q1.title : '').toBe('(1/2) Pick color');
     const req1Id = q1 && 'requestId' in q1 ? q1.requestId : '';
@@ -116,23 +118,24 @@ describe('ClaudeControlPlane', () => {
     const cancelPromise = control.cancelSteer('msg-1');
     const cscReq = sent.find((m) => m.type === 'control_request');
     const cscId = String(cscReq?.request_id ?? '');
-    control.handleSteerCancelResponse(cscId, { response: { cancelled: true } });
+    control.handleSteerCancelResponse(cscId, true);
     expect(await cancelPromise).toBe('cancelled');
     expect(events.some((e) => e.type === 'steer.cancelled' && e.messageId === 'msg-1' && e.reason === 'user')).toBe(true);
 
     expect(await control.steer('second steer', undefined, 'msg-2')).toBe(true);
     const uuid2 = String(sent.at(-1)?.uuid ?? '');
-    control.handleCommandLifecycle({ command_uuid: uuid2, state: 'started' });
+    control.handleCommandLifecycle({ kind: 'command_lifecycle', commandUuid: uuid2, state: 'started' });
     expect(events.some((e) => e.type === 'steer.confirmed' && e.messageId === 'msg-2')).toBe(true);
   });
 
   it('approves request_user_dialog goal_proposal and resets goal clear intent', () => {
     const { control, events, sent, counts } = setup();
-    control.handleControlRequest({
+    const dlgEv = decodeClaudeInboundObject({
       type: 'control_request',
       request_id: 'cli-dlg-1',
       request: { subtype: 'request_user_dialog', dialog_kind: 'goal_proposal', payload: { condition: 'pass all tests' } },
-    });
+    }).event;
+    if (dlgEv.kind === 'control_request') control.handleControlRequest(dlgEv);
     const req = events.find((e) => e.type === 'permission.request');
     const uiId = req && 'requestId' in req ? req.requestId : '';
     control.answerPermission(uiId, 'allow_once');

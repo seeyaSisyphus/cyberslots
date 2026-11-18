@@ -10,7 +10,7 @@
  * 适配器自己拼一张 `status: 'completed'` 的卡，registry 就被绕过，回归锚点仍在
  * 单测里，线上照样丢字段。本门禁把「终态只能经 registry」从口头约定变成可执行论断。
  *
- * 五条规则：
+ * 七条规则：
  *   1. **零容忍**：引擎目录下不得出现 `type: 'tool.upsert'` 事件字面量构造
  *      （注释/测试不算；共享件 `toolCard.ts` 不在扫描面）。
  *   2. **棘轮**：`buildToolCard({... status: <终态字面量 / as const / 三元 / && / ||> })`
@@ -19,8 +19,13 @@
  *   3. **棘轮**：引擎子目录内直接调用非终态 `buildToolCard(...)` 同理记基线只减不增。
  *   4. **棘轮**：引擎子目录内裸构 `{ type: 'turn.ended', ... }`（绕过 `CanonicalLifecycleKernel` / `decode*Frame`）存量记基线，只减不增（pi/dsh/antigravity 等核驱引擎为零基准）。
  *   5. **棘轮**：引擎子目录内裸构 `{ type: 'session.status', ... }` 存量记基线，只减不增。
+ *   6. **棘轮（P1.2）**：引擎子目录内裸构其余任意 `IR_FRAME_KINDS` 的 `EngineEvent` 字面量
+ *      （`{ type: '<irKind>', ... }`；`'error'` 需带 `source` 属性以排除 wire 错误帧），只减不增。
+ *   7. **棘轮（P1.2）**：引擎子目录内直调 `compatAudit.record(..., 'unknown-event', ...)` /
+ *      `TurnLifecycleKernel.applyDecodeResult`）只减不增（当前零存量）。
+ *   8. **棘轮（P1.2）**：引擎子目录内直调 `*.ingest(...)`（`direct-kernel-ingest`），只减不增（P2 迁移上收时逐引擎清退）。
+ *   9. **棘轮（P1.2）**：方言目录外读取 raw wire（`asRecord(...)` / `isRecord(...)` / `JSON.parse(...)`；排除 `dialect/`、`dialect*.ts`、`*WireDecoder.ts`、`dsh/{dshNormalize,protocol}.ts`），只减不增。
  *      基线由**提交树**生成（HEAD），避免并发会话的脏工作区把存量算错。
- *
  * 明示局限（避免「结构上做不到」的过度宣称）：变量/简写/spread 传入终态、别名
  * import 包装不在静态判据内；它们由 G6 的后续棘轮或 code review 兜底。
  *
@@ -49,9 +54,70 @@ const BASELINE_FILE = 'scripts/engine-lifecycle-bypass-baseline.json';
 const TERMINAL = new Set(['completed', 'failed', 'canceled']);
 
 const TEST_FILE_RE = /\.(test|spec)\.tsx?$/u;
+const SPECIALIZED_IR_EVENT_KINDS = new Set(['tool.upsert', 'turn.ended', 'session.status']);
+const DEFAULT_EXTRA_IR_FRAME_KINDS = new Set([
+  'session.meta',
+  'session.contextLost',
+  'turn.started',
+  'user.echo',
+  'steer.confirmed',
+  'steer.cancelled',
+  'text.delta',
+  'thinking.delta',
+  'thinking.promote',
+  'plan.update',
+  'plan.document',
+  'permission.request',
+  'permission.resolved',
+  'commands.update',
+  'models.update',
+  'subagents.update',
+  'subagents.conflict',
+  'modes.update',
+  'thinking.update',
+  'usage.update',
+  'usage.subagent-duration',
+  'swarm.update',
+  'tower.update',
+  'tower.members',
+  'goal.update',
+  'background.status',
+  'background.task.upsert',
+  'background.task.settled',
+  'background.task.lost',
+  'background.task.reset',
+  'turn.retry.scheduled',
+  'turn.retry.started',
+  'turn.retry.recovered',
+  'turn.retry.exhausted',
+  'turn.retry.cancelled',
+  'system.notice',
+  'error',
+]);
+
+function loadExtraIrFrameKinds(root) {
+  try {
+    const typesSrc = readFileSync(join(root, 'src', 'main', 'engine', 'ir', 'types.ts'), 'utf8');
+    const match = typesSrc.match(/export const IR_FRAME_KINDS\s*=\s*\[([\s\S]*?)\]\s*as const/u);
+    if (!match) return DEFAULT_EXTRA_IR_FRAME_KINDS;
+    const kinds = new Set();
+    for (const m of match[1].matchAll(/'([^']+)'/gu)) {
+      if (!SPECIALIZED_IR_EVENT_KINDS.has(m[1])) kinds.add(m[1]);
+    }
+    return kinds.size > 0 ? kinds : DEFAULT_EXTRA_IR_FRAME_KINDS;
+  } catch {
+    return DEFAULT_EXTRA_IR_FRAME_KINDS;
+  }
+}
 
 function toPosix(path) {
   return path.split(sep).join('/');
+}
+
+function isDialectFile(filePath) {
+  return /(?:^|\/)(?:dialect(?:\/|Inbound\.ts$|\.ts$)|[a-z]+WireDecoder\.ts$|dsh\/(?:dshNormalize|protocol)\.ts$)/u.test(
+    toPosix(filePath),
+  );
 }
 
 function listEngineDirs(root) {
@@ -153,11 +219,12 @@ function normalizeSource(text) {
 }
 
 /** 扫描单个文件，返回旁路清单（不抛错，便于 selftest 直接喂源码）。 */
-export function scanSource(filePath, text) {
+export function scanSource(filePath, text, extraIrKinds = DEFAULT_EXTRA_IR_FRAME_KINDS) {
   const source = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true);
+  const inDialect = isDialectFile(filePath);
   const violations = [];
   const visit = (node) => {
-    // 规则 1 / 4 / 5：裸生命周期事件字面量（tool.upsert 零容忍；turn.ended / session.status 棘轮收敛）。
+    // 规则 1 / 4 / 5 / 6：裸生命周期事件字面量（tool.upsert 零容忍；turn.ended / session.status / 其余 IR_FRAME_KINDS 棘轮收敛）。
     if (ts.isObjectLiteralExpression(node)) {
       const typeProp = findProperty(node, 'type');
       const kindVal = typeProp ? stringValue(typeProp.initializer) : undefined;
@@ -179,23 +246,65 @@ export function scanSource(filePath, text) {
           line: lineOf(source, node.getStart(source)),
           text: normalizeSource(node.getText(source)),
         });
+      } else if (kindVal !== undefined && extraIrKinds.has(kindVal)) {
+        const isWireError = kindVal === 'error' && findProperty(node, 'source') === undefined;
+        if (!isWireError) {
+          violations.push({
+            kind: 'raw-ir-event',
+            line: lineOf(source, node.getStart(source)),
+            text: normalizeSource(node.getText(source)),
+          });
+        }
       }
     }
     // 规则 2 & 3：
     //   · 规则 2（terminal-build）：buildToolCard 首参里直接给终态（含 as const / 三元 / &&）
     //   · 规则 3（raw-build-tool-card）：引擎子目录内直接调用 buildToolCard(...)（零基线，须走 ToolCardController / CanonicalLifecycleKernel）
-    if (ts.isCallExpression(node) && calleeName(node.expression) === 'buildToolCard') {
-      const first = node.arguments[0];
-      const statusProp = first && ts.isObjectLiteralExpression(first) ? findProperty(first, 'status') : undefined;
-      if (statusProp && hasTerminalLiteral(statusProp.initializer)) {
+    if (ts.isCallExpression(node)) {
+      const fnName = calleeName(node.expression);
+      if (fnName === 'buildToolCard') {
+        const first = node.arguments[0];
+        const statusProp = first && ts.isObjectLiteralExpression(first) ? findProperty(first, 'status') : undefined;
+        if (statusProp && hasTerminalLiteral(statusProp.initializer)) {
+          violations.push({
+            kind: 'terminal-build',
+            line: lineOf(source, statusProp.getStart(source)),
+            text: normalizeSource(node.getText(source)),
+          });
+        } else {
+          violations.push({
+            kind: 'raw-build-tool-card',
+            line: lineOf(source, node.getStart(source)),
+            text: normalizeSource(node.getText(source)),
+          });
+        }
+      } else if (
+        (fnName === 'record' && node.arguments.length >= 2 && stringValue(node.arguments[1]) === 'unknown-event') ||
+        (fnName === 'ompAudit' && node.arguments.length >= 1 && stringValue(node.arguments[0]) === 'unknown-event')
+      ) {
+        // 规则 7：引擎子目录内不得直接 record(..., 'unknown-event', ...) 绕过 DialectFrameCatalog / reportProtocolIssue。
         violations.push({
-          kind: 'terminal-build',
-          line: lineOf(source, statusProp.getStart(source)),
+          kind: 'raw-unknown-event-audit',
+          line: lineOf(source, node.getStart(source)),
           text: normalizeSource(node.getText(source)),
         });
-      } else {
+      } else if (fnName === 'ingest') {
         violations.push({
-          kind: 'raw-build-tool-card',
+          kind: 'direct-kernel-ingest',
+          line: lineOf(source, node.getStart(source)),
+          text: normalizeSource(node.getText(source)),
+        });
+      } else if (
+        !inDialect &&
+        (fnName === 'asRecord' ||
+          fnName === 'isRecord' ||
+          (ts.isPropertyAccessExpression(node.expression) &&
+            ts.isIdentifier(node.expression.expression) &&
+            node.expression.expression.text === 'JSON' &&
+            fnName === 'parse'))
+      ) {
+        violations.push({
+          kind: 'raw-wire-outside-dialect',
           line: lineOf(source, node.getStart(source)),
           text: normalizeSource(node.getText(source)),
         });
@@ -226,6 +335,7 @@ export function readBaseline(root) {
 /** 扫描整个仓库，返回按文件聚合的计数与违规。 */
 export function evaluate(root, baseline = readBaseline(root)) {
   const engines = listEngineDirs(root);
+  const extraIrKinds = loadExtraIrFrameKinds(root);
   const counts = new Map();
   const violations = [];
   let scanned = 0;
@@ -233,27 +343,62 @@ export function evaluate(root, baseline = readBaseline(root)) {
     for (const file of collectFiles(engineDir)) {
       scanned += 1;
       const rel = toPosix(relative(root, file));
-      const findings = scanSource(file, readFileSync(file, 'utf8'));
+      const findings = scanSource(file, readFileSync(file, 'utf8'), extraIrKinds);
       const raw = findings.filter((item) => item.kind === 'raw-tool-upsert').length;
       const terminal = findings.filter((item) => item.kind === 'terminal-build').length;
       const rawBuild = findings.filter((item) => item.kind === 'raw-build-tool-card').length;
       const rawTurnEnded = findings.filter((item) => item.kind === 'raw-turn-ended').length;
       const rawSessionStatus = findings.filter((item) => item.kind === 'raw-session-status').length;
+      const rawIrEvent = findings.filter((item) => item.kind === 'raw-ir-event').length;
+      const rawUnknownEventAudit = findings.filter((item) => item.kind === 'raw-unknown-event-audit').length;
+      const directIngest = findings.filter((item) => item.kind === 'direct-kernel-ingest').length;
+      const rawWireRead = findings.filter((item) => item.kind === 'raw-wire-outside-dialect').length;
       const fingerprint = findings.length
         ? createHash('sha256')
             .update(findings.map((item) => item.text).sort().join('\n'))
             .digest('hex')
             .slice(0, 16)
         : '';
-      if (raw + terminal + rawBuild + rawTurnEnded + rawSessionStatus > 0) {
-        counts.set(rel, { raw, terminal, rawBuild, rawTurnEnded, rawSessionStatus, fingerprint });
+      const currentTotal =
+        raw +
+        terminal +
+        rawBuild +
+        rawTurnEnded +
+        rawSessionStatus +
+        rawIrEvent +
+        rawUnknownEventAudit +
+        directIngest +
+        rawWireRead;
+      if (currentTotal > 0) {
+        counts.set(rel, {
+          raw,
+          terminal,
+          rawBuild,
+          rawTurnEnded,
+          rawSessionStatus,
+          rawIrEvent,
+          rawUnknownEventAudit,
+          directIngest,
+          rawWireRead,
+          fingerprint,
+        });
       }
       if (raw > 0) {
         for (const finding of findings.filter((item) => item.kind === 'raw-tool-upsert')) {
           violations.push({ file: rel, ...finding, rule: 'raw-tool-upsert' });
         }
       }
-      const allowed = baseline.files[rel] ?? { raw: 0, terminal: 0, rawBuild: 0, rawTurnEnded: 0, rawSessionStatus: 0 };
+      const allowed = baseline.files[rel] ?? {
+        raw: 0,
+        terminal: 0,
+        rawBuild: 0,
+        rawTurnEnded: 0,
+        rawSessionStatus: 0,
+        rawIrEvent: 0,
+        rawUnknownEventAudit: 0,
+        directIngest: 0,
+        rawWireRead: 0,
+      };
       if (terminal > (allowed.terminal ?? 0)) {
         for (const finding of findings.filter((item) => item.kind === 'terminal-build')) {
           violations.push({ file: rel, ...finding, rule: 'terminal-build' });
@@ -274,14 +419,37 @@ export function evaluate(root, baseline = readBaseline(root)) {
           violations.push({ file: rel, ...finding, rule: 'raw-session-status' });
         }
       }
+      if (rawIrEvent > (allowed.rawIrEvent ?? 0)) {
+        for (const finding of findings.filter((item) => item.kind === 'raw-ir-event')) {
+          violations.push({ file: rel, ...finding, rule: 'raw-ir-event' });
+        }
+      }
+      if (rawUnknownEventAudit > (allowed.rawUnknownEventAudit ?? 0)) {
+        for (const finding of findings.filter((item) => item.kind === 'raw-unknown-event-audit')) {
+          violations.push({ file: rel, ...finding, rule: 'raw-unknown-event-audit' });
+        }
+      }
+      if (directIngest > (allowed.directIngest ?? 0)) {
+        for (const finding of findings.filter((item) => item.kind === 'direct-kernel-ingest')) {
+          violations.push({ file: rel, ...finding, rule: 'direct-kernel-ingest' });
+        }
+      }
+      if (rawWireRead > (allowed.rawWireRead ?? 0)) {
+        for (const finding of findings.filter((item) => item.kind === 'raw-wire-outside-dialect')) {
+          violations.push({ file: rel, ...finding, rule: 'raw-wire-outside-dialect' });
+        }
+      }
       // 等量替换：计数相同但构造点指纹不同，说明用一处新旁路抵掉了一处旧旁路。
       const allowedTotal =
         (allowed.raw ?? 0) +
         (allowed.terminal ?? 0) +
         (allowed.rawBuild ?? 0) +
         (allowed.rawTurnEnded ?? 0) +
-        (allowed.rawSessionStatus ?? 0);
-      const currentTotal = raw + terminal + rawBuild + rawTurnEnded + rawSessionStatus;
+        (allowed.rawSessionStatus ?? 0) +
+        (allowed.rawIrEvent ?? 0) +
+        (allowed.rawUnknownEventAudit ?? 0) +
+        (allowed.directIngest ?? 0) +
+        (allowed.rawWireRead ?? 0);
       if (
         allowedTotal === currentTotal &&
         allowed.fingerprint !== undefined &&
@@ -294,13 +462,27 @@ export function evaluate(root, baseline = readBaseline(root)) {
   }
   const tighten = [];
   for (const [file, count] of Object.entries(baseline.files)) {
-    const current = counts.get(file) ?? { raw: 0, terminal: 0, rawBuild: 0, rawTurnEnded: 0, rawSessionStatus: 0 };
+    const current = counts.get(file) ?? {
+      raw: 0,
+      terminal: 0,
+      rawBuild: 0,
+      rawTurnEnded: 0,
+      rawSessionStatus: 0,
+      rawIrEvent: 0,
+      rawUnknownEventAudit: 0,
+      directIngest: 0,
+      rawWireRead: 0,
+    };
     if (
       (count.raw ?? 0) > current.raw ||
       (count.terminal ?? 0) > current.terminal ||
       (count.rawBuild ?? 0) > current.rawBuild ||
       (count.rawTurnEnded ?? 0) > current.rawTurnEnded ||
-      (count.rawSessionStatus ?? 0) > current.rawSessionStatus
+      (count.rawSessionStatus ?? 0) > current.rawSessionStatus ||
+      (count.rawIrEvent ?? 0) > current.rawIrEvent ||
+      (count.rawUnknownEventAudit ?? 0) > current.rawUnknownEventAudit ||
+      (count.directIngest ?? 0) > current.directIngest ||
+      (count.rawWireRead ?? 0) > current.rawWireRead
     ) {
       tighten.push({ file, baseline: count, current });
     }
@@ -323,7 +505,7 @@ export function formatReport(result) {
     ...result.violations.map((item) => `  · ${item.file}:${item.line} [${item.rule}]`),
     '',
     '补救：',
-    '  · 引擎内请走 ToolCardController / CanonicalLifecycleKernel，不得直调 buildToolCard(...)；',
+    '  · 引擎内请走 ToolCardController / CanonicalLifecycleKernel / reportProtocolIssue，不得直调 buildToolCard(...)、裸拼 IR 事件或直调 unknown-event 审计；',
     '  · 确属无法归 registry 的合成卡，才用 --update-baseline --accept-increase 并写机制级理由。',
   ].join('\n');
 }
@@ -338,6 +520,10 @@ export function writeBaseline(root, result, reason, options = {}) {
       ...(count.rawBuild ? { rawBuild: count.rawBuild } : {}),
       ...(count.rawTurnEnded ? { rawTurnEnded: count.rawTurnEnded } : {}),
       ...(count.rawSessionStatus ? { rawSessionStatus: count.rawSessionStatus } : {}),
+      ...(count.rawIrEvent ? { rawIrEvent: count.rawIrEvent } : {}),
+      ...(count.rawUnknownEventAudit ? { rawUnknownEventAudit: count.rawUnknownEventAudit } : {}),
+      ...(count.directIngest ? { directIngest: count.directIngest } : {}),
+      ...(count.rawWireRead ? { rawWireRead: count.rawWireRead } : {}),
       fingerprint: count.fingerprint,
     };
   }
@@ -345,19 +531,37 @@ export function writeBaseline(root, result, reason, options = {}) {
   const seeded = Object.keys(previous.files).length === 0;
   if (!seeded && options.allowIncrease !== true) {
     for (const [file, next] of Object.entries(files)) {
-      const before = previous.files[file] ?? { raw: 0, terminal: 0, rawBuild: 0, rawTurnEnded: 0, rawSessionStatus: 0 };
+      const before = previous.files[file] ?? {
+        raw: 0,
+        terminal: 0,
+        rawBuild: 0,
+        rawTurnEnded: 0,
+        rawSessionStatus: 0,
+        rawIrEvent: 0,
+        rawUnknownEventAudit: 0,
+        directIngest: 0,
+        rawWireRead: 0,
+      };
       const grew =
         next.raw > (before.raw ?? 0) ||
         next.terminal > (before.terminal ?? 0) ||
         (next.rawBuild ?? 0) > (before.rawBuild ?? 0) ||
         (next.rawTurnEnded ?? 0) > (before.rawTurnEnded ?? 0) ||
-        (next.rawSessionStatus ?? 0) > (before.rawSessionStatus ?? 0);
+        (next.rawSessionStatus ?? 0) > (before.rawSessionStatus ?? 0) ||
+        (next.rawIrEvent ?? 0) > (before.rawIrEvent ?? 0) ||
+        (next.rawUnknownEventAudit ?? 0) > (before.rawUnknownEventAudit ?? 0) ||
+        (next.directIngest ?? 0) > (before.directIngest ?? 0) ||
+        (next.rawWireRead ?? 0) > (before.rawWireRead ?? 0);
       const nextTotal =
         next.raw +
         next.terminal +
         (next.rawBuild ?? 0) +
         (next.rawTurnEnded ?? 0) +
-        (next.rawSessionStatus ?? 0);
+        (next.rawSessionStatus ?? 0) +
+        (next.rawIrEvent ?? 0) +
+        (next.rawUnknownEventAudit ?? 0) +
+        (next.directIngest ?? 0) +
+        (next.rawWireRead ?? 0);
       const replaced =
         !grew &&
         nextTotal > 0 &&
@@ -366,13 +570,15 @@ export function writeBaseline(root, result, reason, options = {}) {
         (next.rawBuild ?? 0) === (before.rawBuild ?? 0) &&
         (next.rawTurnEnded ?? 0) === (before.rawTurnEnded ?? 0) &&
         (next.rawSessionStatus ?? 0) === (before.rawSessionStatus ?? 0) &&
+        (next.rawIrEvent ?? 0) === (before.rawIrEvent ?? 0) &&
+        (next.rawUnknownEventAudit ?? 0) === (before.rawUnknownEventAudit ?? 0) &&
+        (next.directIngest ?? 0) === (before.directIngest ?? 0) &&
+        (next.rawWireRead ?? 0) === (before.rawWireRead ?? 0) &&
         before.fingerprint !== undefined &&
         before.fingerprint !== next.fingerprint;
       if (grew || replaced) {
         throw new Error(
-          `基线只许收紧：${file} 由 raw=${before.raw ?? 0}/terminal=${before.terminal ?? 0}/rawBuild=${before.rawBuild ?? 0}/turnEnded=${before.rawTurnEnded ?? 0}/status=${before.rawSessionStatus ?? 0} ` +
-            `变为 raw=${next.raw}/terminal=${next.terminal}/rawBuild=${next.rawBuild ?? 0}/turnEnded=${next.rawTurnEnded ?? 0}/status=${next.rawSessionStatus ?? 0}（${replaced ? '等量替换构造点' : '计数上涨'}）；` +
-            '新增旁路请先修代码，不许放宽基线',
+          `基线只许收紧：${file}（${replaced ? '等量替换构造点' : '计数上涨'}）；新增旁路请先修代码，不许放宽基线`,
         );
       }
     }
@@ -501,13 +707,38 @@ export function runSelftest() {
     write(adapter, "emit({ type: 'session.status', status: 'idle' });\n");
     assert(evaluateNow().violations.some((v) => v.rule === 'raw-session-status'), '裸 session.status 必须红');
 
-    // ⑪ 空扫描面拒绝空转。
+    // ⑪ 裸其余 IR_FRAME_KINDS 事件字面量 → 红；wire { type: 'error', streamId } 与 kernel.ingest({ kind: ... }) → 绿。
+    write(adapter, "emit({ type: 'text.delta', turnId: 1, text: 'hi' });\n");
+    assert(evaluateNow().violations.some((v) => v.rule === 'raw-ir-event'), '裸 text.delta 必须红');
+    write(adapter, "emit({ type: 'error', turnId: 1, source: 'provider', message: 'boom' });\n");
+    assert(evaluateNow().violations.some((v) => v.rule === 'raw-ir-event'), '裸 IR error 必须红');
+    write(adapter, "const wire = { type: 'error', streamId: 's1', code: 'x' };\nkernel.applyDecodeResult(res);\n");
+    assert(evaluateNow().violations.length === 0, 'wire 错误帧与 applyDecodeResult 必须绿');
+
+    // ⑫ 直接 compatAudit.record(..., 'unknown-event', ...) / ompAudit('unknown-event', ...) → 红；reportProtocolIssue → 绿。
+    write(adapter, "compatAudit.record('fake', 'unknown-event', 'evt:x', {});\n");
+    assert(evaluateNow().violations.some((v) => v.rule === 'raw-unknown-event-audit'), '直调 unknown-event 审计必须红');
+    write(adapter, "ompAudit('unknown-event', 'frame:x', {});\n");
+    assert(evaluateNow().violations.some((v) => v.rule === 'raw-unknown-event-audit'), 'ompAudit unknown-event 必须红');
+    write(adapter, "reportProtocolIssue({ kind: 'unknown', engine: 'fake', detail: 'evt:x' });\n");
+    assert(evaluateNow().violations.length === 0, 'reportProtocolIssue 必须绿');
+
+    // ⑬ P1.2：direct-kernel-ingest 与 raw-wire-outside-dialect 棘轮。
+    write(adapter, "kernel.ingest({ kind: 'text.delta', turnId: 1, text: 'ok' });\n");
+    assert(evaluateNow().violations.some((v) => v.rule === 'direct-kernel-ingest'), '直调 kernel.ingest 超基线必须红');
+    write(adapter, "const r = asRecord(raw);\n");
+    assert(evaluateNow().violations.some((v) => v.rule === 'raw-wire-outside-dialect'), '方言目录外 asRecord 必须红');
+    write(adapter, 'export const a = 1;\n');
+    write('src/main/engine/fake/dialectInbound.ts', "const r = asRecord(JSON.parse('{}'));\n");
+    assert(evaluateNow().violations.length === 0, '方言文件内读 raw 必须绿');
+
+    // ⑭ 空扫描面拒绝空转。
     write(adapter, 'export const a = 1;\n');
     rmSync(join(dir, 'src', 'main', 'engine', 'fake'), { recursive: true, force: true });
     out = evaluateNow();
     assert(out.scanned === 0, '扫描面为空时 scanned=0');
 
-    console.log('engine-lifecycle-bypass-guard selftest：11 组正/反例全部通过（裸事件 / 直调 buildToolCard / 直接终态 / 三元 / as const / && / 属性访问 / ToolCardController 绿 / 测试与共享件忽略 / 基线棘轮与等量替换 / 减少收紧 / 裸 turn.ended & session.status / 空扫描拒绝）');
+    console.log('engine-lifecycle-bypass-guard selftest：14 组正/反例全部通过');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

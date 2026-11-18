@@ -93,6 +93,22 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(second[0] === first[0]).toBe(false);
   });
 
+  it('user.echo：透传 selections 且缺失时不覆盖已有 selections', () => {
+    const sel = {
+      id: 'rs-echo',
+      kind: 'race_artifact' as const,
+      raceId: 'r1',
+      artifactKind: 'finalPlan' as const,
+      title: '最终方案 v1',
+      roleLabel: '裁判',
+      text: '# ok',
+    };
+    const withSel = fold([], { type: 'user.echo', turnId: 1, text: '最终方案 v1 (裁判)(race:r1:finalPlan)', selections: [sel], messageId: 'm-sel' }, ctx);
+    expect(withSel[0]).toMatchObject({ id: 'm-sel', selections: [sel] });
+    const partialEcho = fold(withSel, { type: 'user.echo', turnId: 2, text: '最终方案 v1 (裁判)(race:r1:finalPlan)', messageId: 'm-sel' }, ctx);
+    expect(partialEcho[0]).toMatchObject({ id: 'm-sel', turnId: 2, selections: [sel] });
+  });
+
   it('text.delta：同段续写（尾替换，前序引用不变）', () => {
     const head = text('h', 1, '前文');
     const s1 = fold([head], { type: 'text.delta', turnId: 1, text: '你' }, ctx);

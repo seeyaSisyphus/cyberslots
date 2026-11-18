@@ -908,7 +908,14 @@ export class SessionPromptCoordinator {
     });
   }
 
-  async steer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string): Promise<boolean> {
+  async steer(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    messageId?: string,
+    displayText?: string,
+    selections?: ChatSelection[],
+  ): Promise<boolean> {
     if (this.host.undoingSessions.has(sessionId)) return false;
     if (this.worktreeOpBlocking(sessionId)) return false;
     const effectiveMessageId = messageId?.trim() ? messageId : randomUUID();
@@ -920,7 +927,7 @@ export class SessionPromptCoordinator {
       this.untrackPendingDispatchAbort(sessionId, ctrl);
     };
     try {
-      return await this.steerInner(sessionId, text, attachments, effectiveMessageId, ctrl.signal, markDispatched, displayText);
+      return await this.steerInner(sessionId, text, attachments, effectiveMessageId, ctrl.signal, markDispatched, displayText, selections);
     } catch (err) {
       if (ctrl.signal.aborted && !dispatched) return false;
       throw err;
@@ -964,6 +971,7 @@ export class SessionPromptCoordinator {
     signal: AbortSignal,
     markDispatched: () => void,
     displayText?: string,
+    selections?: ChatSelection[],
   ): Promise<boolean> {
     throwIfAborted(signal);
     const s = this.host.require(sessionId);
@@ -988,7 +996,7 @@ export class SessionPromptCoordinator {
     throwIfAborted(signal);
     const preTurnOpen = this.host.turnOpen.has(sessionId);
     if (confirmable) {
-      this.trackPendingSteerEcho(sessionId, messageId, echoText, sendAttachments);
+      this.trackPendingSteerEcho(sessionId, messageId, echoText, sendAttachments, selections);
     }
     try {
       if (s.meta.cwd) {
@@ -1005,6 +1013,7 @@ export class SessionPromptCoordinator {
     }
     if (!ok) return false;
     this.host.agyRecovery.noteSteer(sessionId, text, attachments, s.meta.effort);
+    const selExtra = selections?.length ? { selections } : {};
     if (!confirmable) {
       const postTurnOpen = this.host.turnOpen.has(sessionId);
       if (preTurnOpen && !postTurnOpen) {
@@ -1013,6 +1022,7 @@ export class SessionPromptCoordinator {
           turnId: 0,
           text: echoText,
           attachments: sendAttachments,
+          ...selExtra,
           messageId,
         });
         log.info('session', 'steer accepted as turn ended; echoed immediately after turn_end', {
@@ -1024,11 +1034,12 @@ export class SessionPromptCoordinator {
           messageId,
           text: echoText,
           attachments: sendAttachments,
+          ...selExtra,
           boundaryReady: true,
         });
       } else {
         const activeTurnId = this.host.activeTurnIdForCancel(sessionId);
-        this.host.turnOrdering.queueBoundarySteer(sessionId, { messageId, text: echoText, attachments: sendAttachments, activeTurnId });
+        this.host.turnOrdering.queueBoundarySteer(sessionId, { messageId, text: echoText, attachments: sendAttachments, ...selExtra, activeTurnId });
       }
     }
     return true;
@@ -1038,8 +1049,8 @@ export class SessionPromptCoordinator {
     return `${sessionId}\u0000${messageId}`;
   }
 
-  trackPendingSteerEcho(sessionId: string, messageId: string, text: string, attachments?: string[]): void {
-    this.host.steerEcho.track(sessionId, messageId, text, attachments);
+  trackPendingSteerEcho(sessionId: string, messageId: string, text: string, attachments?: string[], selections?: ChatSelection[]): void {
+    this.host.steerEcho.track(sessionId, messageId, text, attachments, selections);
   }
 
   cancelPendingSteerEcho(sessionId: string, messageId: string): void {
@@ -1061,6 +1072,7 @@ export class SessionPromptCoordinator {
     userMessageId?: string,
     commandId?: string,
     onAccepted?: () => void,
+    extras?: { selections?: ChatSelection[]; displayText?: string },
   ): Promise<void> {
     const s = this.host.require(sessionId);
     if (s.meta.archived) {
@@ -1079,7 +1091,7 @@ export class SessionPromptCoordinator {
       this.untrackPendingDispatchAbort(sessionId, ctrl);
     };
     try {
-      await this.setGoalInner(s, sessionId, objective, attachments, ctrl.signal, markDispatched, userMessageId, causalCommandId);
+      await this.setGoalInner(s, sessionId, objective, attachments, ctrl.signal, markDispatched, userMessageId, causalCommandId, extras);
     } catch (err) {
       if (causalCommandId && (goalDispatched || !this.host.commandCausality?.entryOf(causalCommandId)?.wasQueued)) {
         this.host.commandCausality?.settleCommand(causalCommandId, 'error', err instanceof Error ? err.message : String(err));
@@ -1101,6 +1113,7 @@ export class SessionPromptCoordinator {
     markDispatched: () => void,
     userMessageId?: string,
     commandId?: string,
+    extras?: { selections?: ChatSelection[]; displayText?: string },
   ): Promise<void> {
     throwIfAborted(signal);
     const pendingRecovery = this.host.agyRecovery.pending(sessionId);
@@ -1111,6 +1124,7 @@ export class SessionPromptCoordinator {
     const goalable = asGoalable(s.adapter);
     if (!goalable) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Goal`, `Engine ${s.meta.engine} does not support native Goal`));
     this.host.agyRecovery.noteGoal(sessionId, objective, attachments);
+    const displayText = extras?.displayText ?? objective;
     if (userMessageId) {
       this.host.turnOrdering.setDispatchOwner(sessionId, {
         messageId: userMessageId,
@@ -1118,7 +1132,13 @@ export class SessionPromptCoordinator {
         epoch: s.adapterEpoch ?? 0,
         ...(commandId ? { commandId } : {}),
       });
-      this.host.appendUserMessageFromPrompt(sessionId, { userMessageId, text: objective, attachments, sentAsGoal: true });
+      this.host.appendUserMessageFromPrompt(sessionId, {
+        userMessageId,
+        text: displayText,
+        attachments,
+        ...(extras?.selections?.length ? { selections: extras.selections } : {}),
+        sentAsGoal: true,
+      });
     }
     try {
       let text = objective;

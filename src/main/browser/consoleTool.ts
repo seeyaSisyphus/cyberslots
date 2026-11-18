@@ -64,6 +64,8 @@ export async function runConsoleTool(
     const levelFilter = level?.toLowerCase();
     const candidates = snap.console
       .filter((e) => {
+        const navEntry = e as typeof e & { navigationId?: number };
+        if (args.includePreviousDocument !== true && navEntry.navigationId !== undefined && snap.navigationId !== undefined && navEntry.navigationId !== snap.navigationId) return false;
         if (since !== undefined && e.ts < since) return false;
         if (levelFilter && e.level.toLowerCase() !== levelFilter) return false;
         return true;
@@ -80,7 +82,9 @@ export async function runConsoleTool(
   const out = formatConsoleResult(
     targetSnap,
     limit,
-    since !== undefined || level !== undefined ? { since, level } : undefined,
+    since !== undefined || level !== undefined || args.includePreviousDocument !== true
+      ? { since, level, includePreviousDocument: args.includePreviousDocument === true }
+      : undefined,
   );
   if (args.clear === true) {
     let upToTs = 0;
@@ -132,7 +136,13 @@ export async function runConsoleErrorsTool(
   }
   const since = typeof args.since === "number" && Number.isFinite(args.since) ? args.since : undefined;
   const source = snap.consoleErrorEntries?.length ? snap.consoleErrorEntries : snap.consoleErrors;
-  const out = formatErrorEntriesResult(snap, source, since !== undefined ? { since } : undefined);
+  const out = formatErrorEntriesResult(
+    snap,
+    source,
+    since !== undefined || args.includePreviousDocument !== true
+      ? { since, includePreviousDocument: args.includePreviousDocument === true }
+      : undefined,
+  );
   if (args.clear === true) {
     if (wb && tabId) wb.agentClearDebug?.(sessionId, tabId, "console");
     else pwDebug?.clear(page, "console");

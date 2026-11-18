@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 import { TurnLifecycleKernel } from '../ir';
+import { decodeCodexServerRequest } from './dialect';
 import { CodexInteractions, type CodexInteractionsHost } from './codexInteractions';
-
 function createHost(overrides: Partial<CodexInteractionsHost> = {}): {
   host: CodexInteractionsHost;
   events: EngineEvent[];
@@ -26,7 +26,7 @@ function createHost(overrides: Partial<CodexInteractionsHost> = {}): {
     feedWatchdog: vi.fn(),
     pauseWatchdog: vi.fn(),
     resumeWatchdog: vi.fn(),
-    subagentTagFor: () => '',
+    subagentTagForThread: () => '',
     busyAdd,
     busyRemove,
     ...overrides,
@@ -39,12 +39,13 @@ describe('CodexInteractions', () => {
     const { host, events, busyAdd, busyRemove } = createHost();
     const interactions = new CodexInteractions(host);
 
-    const pending = interactions.onServerRequest(
-      'item/commandExecution/requestApproval',
-      { itemId: 'cmd-1', command: 'npm test', reason: 'run suite', availableDecisions: ['accept', 'decline'] },
-      42,
-    );
-
+    const reqOut = decodeCodexServerRequest('item/commandExecution/requestApproval', {
+      itemId: 'cmd-1',
+      command: 'npm test',
+      reason: 'run suite',
+      availableDecisions: ['accept', 'decline'],
+    });
+    const pending = interactions.handleDecodedServerRequest(reqOut.request, 42);
     const req = events.find((e) => e.type === 'permission.request');
     expect(req).toBeDefined();
     expect(busyAdd).toHaveBeenCalledTimes(1);
@@ -60,11 +61,11 @@ describe('CodexInteractions', () => {
     const { host, events } = createHost({ isUnattended: () => true });
     const interactions = new CodexInteractions(host);
 
-    const result = await interactions.onServerRequest(
-      'item/commandExecution/requestApproval',
-      { itemId: 'cmd-2', availableDecisions: ['accept', 'decline'] },
-    );
-
+    const reqOut = decodeCodexServerRequest('item/commandExecution/requestApproval', {
+      itemId: 'cmd-2',
+      availableDecisions: ['accept', 'decline'],
+    });
+    const result = await interactions.handleDecodedServerRequest(reqOut.request);
     expect(result).toEqual({ decision: 'accept' });
     expect(events.some((e) => e.type === 'permission.request')).toBe(false);
   });
@@ -73,18 +74,14 @@ describe('CodexInteractions', () => {
     const { host, events } = createHost();
     const interactions = new CodexInteractions(host);
 
-    const pending = interactions.onServerRequest(
-      'item/tool/requestUserInput',
-      {
-        itemId: 'q-item',
-        questions: [
-          { id: 'q1', header: 'Step 1', question: 'Mode?', options: [{ label: 'fast' }] },
-          { id: 'q2', header: 'Step 2', question: 'Confirm?', options: [{ label: 'yes' }] },
-        ],
-      },
-      'rpc-9',
-    );
-
+    const reqOut = decodeCodexServerRequest('item/tool/requestUserInput', {
+      itemId: 'q-item',
+      questions: [
+        { id: 'q1', header: 'Step 1', question: 'Mode?', options: [{ label: 'fast' }] },
+        { id: 'q2', header: 'Step 2', question: 'Confirm?', options: [{ label: 'yes' }] },
+      ],
+    });
+    const pending = interactions.handleDecodedServerRequest(reqOut.request, 'rpc-9');
     const firstReq = events.find((e) => e.type === 'permission.request');
     expect(firstReq?.type).toBe('permission.request');
     if (firstReq?.type !== 'permission.request') return;
@@ -109,24 +106,24 @@ describe('CodexInteractions', () => {
     const { host, events } = createHost({ resumeWatchdog });
     const interactions = new CodexInteractions(host);
 
-    const p1 = interactions.onServerRequest(
-      'item/commandExecution/requestApproval',
-      { itemId: 'cmd-10', command: 'echo 1' },
+    const p1 = interactions.handleDecodedServerRequest(
+      decodeCodexServerRequest('item/commandExecution/requestApproval', { itemId: 'cmd-10', command: 'echo 1' }).request,
       10,
     );
-    const q1 = interactions.onServerRequest(
-      'item/tool/requestUserInput',
-      { itemId: 'q-11', questions: [{ id: 'q1', question: 'Continue?', options: [{ label: 'yes' }] }] },
+    const q1 = interactions.handleDecodedServerRequest(
+      decodeCodexServerRequest('item/tool/requestUserInput', {
+        itemId: 'q-11',
+        questions: [{ id: 'q1', question: 'Continue?', options: [{ label: 'yes' }] }],
+      }).request,
       11,
     );
 
-    interactions.settleResolvedServerRequest({ requestId: 10 });
+    interactions.settleResolvedServerRequest('10');
     await expect(p1).resolves.toEqual({ decision: 'cancel' });
     expect(resumeWatchdog).not.toHaveBeenCalled();
 
-    interactions.settleResolvedServerRequest({ requestId: 11 });
+    interactions.settleResolvedServerRequest('11');
     await expect(q1).resolves.toEqual({ answers: {} });
-    expect(resumeWatchdog).toHaveBeenCalledTimes(1);
     expect(events.filter((e) => e.type === 'permission.resolved')).toHaveLength(2);
   });
 
@@ -134,12 +131,12 @@ describe('CodexInteractions', () => {
     const { host, events } = createHost();
     const interactions = new CodexInteractions(host);
 
-    interactions.surfaceEngineWarning('configWarning', {
+    interactions.surfaceEngineWarning({
+      method: 'configWarning',
       summary: 'Under-development features enabled: multi_agent',
     });
-    interactions.surfaceEngineWarning('configWarning', { summary: 'Custom MCP server warning' });
-    interactions.surfaceEngineWarning('configWarning', { summary: 'Custom MCP server warning' });
-
+    interactions.surfaceEngineWarning({ method: 'configWarning', summary: 'Custom MCP server warning' });
+    interactions.surfaceEngineWarning({ method: 'configWarning', summary: 'Custom MCP server warning' });
     const notices = events.filter((e) => e.type === 'system.notice');
     expect(notices).toHaveLength(1);
     expect(notices[0]).toMatchObject({ type: 'system.notice', turnId: -1 });

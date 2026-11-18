@@ -21,7 +21,7 @@ export const GET_CSS_STYLES_TOOL_DEF: BrowserToolDef = {
   name: "get_css_styles",
   tier: "read",
   description:
-    "Inspect matched CSS rules (cascade order, @media/@layer/@container/@supports/@scope, [overloaded]/[invalid]/[disabled] flags), inline styles, inherited styles, pseudo-elements, keyframes, and computed style summary for an element by snapshot uid.",
+    "Arbitrate CSS specificity/cascade ownership for a snapshot uid: identify which rule wins over margin/layout/color and which lower-specificity or overloaded rule lost. Includes @media/@layer/@container/@supports/@scope, inline/inherited/pseudo styles, [overloaded]/[invalid]/[disabled], keyframes and computed summary. Use after dom-probe locates a visual/layout anomaly.",
   inputSchema: {
     type: "object",
     properties: {

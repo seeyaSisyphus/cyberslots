@@ -7,6 +7,7 @@ import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { antigravityEffortViewForModel } from '../antigravity/antigravityCatalog';
 import { reconcileAntigravityToolHistory } from '../antigravity/antigravityAcp';
 import { resolveAntigravityCli } from '../antigravity/resolveAntigravity';
+import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
 import { mergeSystemPrompt } from '../systemPromptSeed';
 import { defaultCwdResumeBlocked, registryAcpServers } from './subagentHelpers';
 import type { MainEnginePlugin } from './types';
@@ -16,6 +17,16 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
   tier: ENGINE_TIER.antigravity,
   capability: ENGINE_CAPABILITIES.antigravity,
   certification: ENGINE_CERTIFIED_VERSIONS.antigravity,
+  protocolProfile: defineProtocolProfile({
+    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
+    background: { keyed: true, pendingChannel: true, pendingTtlMs: 30_000, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'command'] },
+    turnSettlement: { quietWindowMs: 2_000, selfResumedQuietMs: 30_000, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true, spontaneousShowStats: false, keepDurationKey: true, errorCodeFallbackToMessage: true },
+    usage: { accountingSource: 'result-only', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false },
+    compaction: { mode: 'prompt-command', autoTriggersSpontaneousTurn: false, noopMeansCancel: false, requiresProjectionRefreshAfter: false, emitsCard: false },
+    retry: { ownership: 'client-chain', maxEngineAttempts: 0, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: false, noticeMode: 'none', settleOpenOnTurnEnd: false },
+    question: { flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: false, clearFlowsOnSettleOpen: true },
+    subagentCard: { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false, emitCancelOnInterrupt: true },
+  }),
   supportsAgentPreset: false,
   hasNativeAccountRecovery: true,
   tagsUsageRepairedOnWrite: false,
@@ -81,6 +92,7 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
       accountSlot: account.slot,
       credentialIsolated: account.credentialIsolated,
       quota,
+      protocolProfile: resolveProtocolProfile(ANTIGRAVITY_PLUGIN.protocolProfile),
       ...(account.env ? { env: account.env } : {}),
       ...(runtimeWire
         ? {

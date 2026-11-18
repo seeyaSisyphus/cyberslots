@@ -1,14 +1,19 @@
 {
   "eventTypes": [
     "session.status",
-    "commands.update",
     "models.update",
+    "modes.update",
+    "swarm.update",
+    "tower.update",
+    "tower.members",
+    "commands.update",
     "turn.started",
+    "plan.update",
     "usage.update",
     "tool.upsert",
+    "thinking.delta",
     "permission.request",
     "permission.resolved",
-    "thinking.delta",
     "text.delta",
     "turn.ended"
   ],
@@ -31,13 +36,18 @@
     },
     {
       "status": "in_progress",
-      "toolName": "<text:length=15>",
+      "toolName": "AskUserQuestion",
       "turnId": 1,
       "type": "tool.upsert"
     },
     {
+      "text": "<text:length=457>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
       "status": "in_progress",
-      "toolName": "<text:length=15>",
+      "toolName": "AskUserQuestion",
       "turnId": 1,
       "type": "tool.upsert"
     },
@@ -84,12 +94,12 @@
     {
       "status": "completed",
       "text": "<text:length=84>",
-      "toolName": "<text:length=15>",
+      "toolName": "AskUserQuestion",
       "turnId": 1,
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=290>",
+      "text": "<text:length=66>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -105,12 +115,12 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 22400,
+        "cachedInputTokens": 22528,
         "contextMax": 1048576,
-        "contextUsed": 21246,
-        "inputTokens": 42249,
-        "outputTokens": 203,
-        "totalTokens": 42452
+        "contextUsed": 21388,
+        "inputTokens": 42459,
+        "outputTokens": 259,
+        "totalTokens": 42718
       }
     },
     {
@@ -124,7 +134,7 @@
       "status": "completed",
       "text": "<text:length=84>",
       "toolKind": "other",
-      "toolName": "<text:length=15>",
+      "toolName": "AskUserQuestion",
       "turnId": 1
     },
     {
@@ -168,7 +178,13 @@
       "kind": "tool_call",
       "status": "completed",
       "toolKind": "other",
-      "toolName": "<text:length=15>",
+      "toolName": "AskUserQuestion",
+      "turnId": 1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=457>",
       "turnId": 1
     },
     {
@@ -196,7 +212,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=290>",
+      "text": "<text:length=66>",
       "turnId": 1
     },
     {
@@ -233,53 +249,64 @@
   ],
   "wire": {
     "http": {
+      "GET /api/v1/sessions/<sessionId>": 2,
+      "GET /api/v1/sessions/<sessionId>/goal": 2,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
-      "GET /api/v1/sessions/<sessionId>/status": 2,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/interactions/<interactionId>": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,
       "POST /api/v1/sessions/<sessionId>/prompts": 1
     },
     "recorded": {
-      "ops": {
-        "append": 73,
-        "frame.upsert": 109,
-        "interaction.upsert": 2,
-        "prompt.upsert": 1,
-        "step.upsert": 3,
-        "turn.upsert": 2
+      "items": {
+        "assistant_message": 2,
+        "reasoning": 4,
+        "tool_call": 2,
+        "user_message": 1
       },
       "wsIn": {
-        "agent": 4,
+        "agent": 3,
         "event.session.work_changed": 4,
         "goal": 1,
         "interaction": 3,
+        "item.delta": 223,
+        "item.ended": 5,
+        "item.started": 4,
+        "item.updated": 3,
         "session.meta.updated": 1,
+        "task": 3,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 182,
-        "transcript.reset": 1,
+        "turn.ended": 1,
+        "turn.started": 1,
+        "turn.updated": 2,
+        "turns": 1,
         "usage": 4
       }
     },
     "replayed": {
-      "ops": {
-        "frame.upsert": 105,
-        "interaction.upsert": 2,
-        "prompt.upsert": 1,
-        "step.upsert": 3,
-        "turn.upsert": 2
+      "items": {
+        "assistant_message": 2,
+        "reasoning": 4,
+        "tool_call": 2,
+        "user_message": 1
       },
       "wsIn": {
-        "agent": 4,
+        "agent": 3,
         "event.session.work_changed": 4,
         "goal": 1,
         "interaction": 3,
+        "item.ended": 5,
+        "item.started": 4,
+        "item.updated": 3,
         "session.meta.updated": 1,
+        "task": 3,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 182,
-        "transcript.reset": 1,
+        "turn.ended": 1,
+        "turn.started": 1,
+        "turn.updated": 2,
+        "turns": 1,
         "usage": 4
       }
     }

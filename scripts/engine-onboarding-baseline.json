@@ -1,7 +1,8 @@
 {
   "version": 1,
-  "generatedAt": "2026-11-16T03:58:02.934Z",
+  "generatedAt": "2026-11-17T21:21:00.227Z",
   "recordEngineIdFiles": [
+    "src/main/engine/ir/backgroundShadowParity.test.ts",
     "src/main/engine/plugins/index.ts",
     "src/shared/engineCapabilities.ts",
     "src/shared/engineCertification.ts",

@@ -32,6 +32,7 @@ import {
 import { createEngineEventSource, EngineTestDriver } from '../helpers/engineCompatibility/driver';
 import {
   assertRecordAllowed,
+  assertBuildStreamProjection,
   inferDriverType,
   listScenarios,
   normalizeTokens,
@@ -1028,6 +1029,9 @@ describe(`dsh 适配器会话回放（protocol expected + 真实 DshAdapter / En
         expect(res.allEvents.length).toBeGreaterThan(0);
         expect(res.messages.length).toBeGreaterThan(0);
         expect(res.remoteMessages.length).toBeGreaterThan(0);
+        expect(res.messages.every((m) => typeof m.id === 'string' && m.id.length > 0)).toBe(true);
+        expect(res.remoteMessages.every((m) => typeof m.id === 'string' && m.id.length > 0)).toBe(true);
+        assertBuildStreamProjection(res.messages, res.remoteMessages, `dsh/${scenario}`);
 
         const summary = normalizeTokens(summarizeDshAdapterRun(res, frames, cwd));
         const serialized = stableStringify(summary);

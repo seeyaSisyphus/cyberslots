@@ -4,6 +4,7 @@ import { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
+import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
 import { piEffortsForModel } from '../pi/piCatalog';
 import { PI_NPM_PACKAGE, piSessionsDir, resolvePiCli } from '../pi/resolvePi';
 import { mergeSystemPrompt } from '../systemPromptSeed';
@@ -15,6 +16,16 @@ export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
   tier: ENGINE_TIER.pi,
   capability: ENGINE_CAPABILITIES.pi,
   certification: ENGINE_CERTIFIED_VERSIONS.pi,
+  protocolProfile: defineProtocolProfile({
+    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
+    background: { keyed: false, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: [] },
+    turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: false, spontaneousShowStats: false, keepDurationKey: true, keepUsageKey: true },
+    usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: false, allowApproxFallback: false, contextResetOnCompaction: true },
+    compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: false, emitsCard: false },
+    retry: { ownership: 'engine-frames', maxEngineAttempts: 3, supportsCancelRetry: true, retryableStopReasons: ['error'], emitsRetryFrames: true, noticeMode: 'none', settleOpenOnTurnEnd: false, defaultMaxAttempts: 3, requireActiveOnEnd: false, emitsCancelOnAbort: false },
+    question: { flow: 'single-request', settleOpenOnTurnEnd: true, supportsBackNavigation: false, defaultSkipOptionId: null, emitResolvedOnSettleOpen: false, clearFlowsOnSettleOpen: true },
+    subagentCard: { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false, supportsCards: false },
+  }),
   supportsAgentPreset: false,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,
@@ -60,6 +71,7 @@ export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
         mcpServers: mcpServers.length ? mcpServers : undefined,
         unattended: sessionPolicyFor(meta).unattended,
         turnTimeoutMin: settings.engineTurnTimeoutMin,
+        protocolProfile: resolveProtocolProfile(PI_PLUGIN.protocolProfile),
         ...(runtimeWire ? { createChannel: createPiRuntimeTap(runtimeWire) } : {}),
       },
       sink,

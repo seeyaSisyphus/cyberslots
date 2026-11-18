@@ -1,0 +1,236 @@
+{
+  "eventTypes": [
+    "session.status",
+    "commands.update",
+    "models.update",
+    "turn.started",
+    "usage.update",
+    "tool.upsert",
+    "permission.request",
+    "permission.resolved",
+    "text.delta",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "in_progress",
+      "toolName": "<text:length=15>",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "status": "in_progress",
+      "toolName": "<text:length=15>",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "isQuestion": true,
+      "multiSelect": false,
+      "optionIds": [
+        "opt_0_0",
+        "opt_0_1",
+        "opt_0_2",
+        "skip"
+      ],
+      "type": "permission.request"
+    },
+    {
+      "status": "awaiting",
+      "type": "session.status"
+    },
+    {
+      "optionId": "opt_0_0",
+      "type": "permission.resolved"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "completed",
+      "text": "<text:length=49>",
+      "toolName": "<text:length=15>",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "text": "<text:length=16>",
+      "turnId": 1,
+      "type": "text.delta"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 22272,
+        "contextMax": 1048576,
+        "contextUsed": 21109,
+        "inputTokens": 42061,
+        "outputTokens": 127,
+        "totalTokens": 42188
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "text": "<text:length=49>",
+      "toolKind": "other",
+      "toolName": "<text:length=15>",
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "opt_0_0",
+      "kind": "ask_user",
+      "multiSelect": false,
+      "optionIds": [
+        "opt_0_0",
+        "opt_0_1",
+        "opt_0_2",
+        "skip"
+      ],
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=16>",
+      "turnId": 1
+    },
+    {
+      "engine": "kimi",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "remoteMessages": [
+    {
+      "detail": "<text:length=49>",
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "other",
+      "toolName": "<text:length=15>",
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "opt_0_0",
+      "kind": "ask_user",
+      "multiSelect": false,
+      "optionIds": [
+        "opt_0_0",
+        "opt_0_1",
+        "opt_0_2",
+        "skip"
+      ],
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=16>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "rest": [
+    {
+      "body": {
+        "answers": {
+          "q_0": {
+            "kind": "single",
+            "option_id": "opt_0_0"
+          }
+        },
+        "kind": "question",
+        "method": "click"
+      },
+      "method": "POST",
+      "path": "/api/v1/sessions/<sessionId>/interactions/<interactionId>"
+    }
+  ],
+  "wire": {
+    "http": {
+      "GET /api/v1/sessions/<sessionId>/skills": 1,
+      "GET /api/v1/sessions/<sessionId>/status": 2,
+      "POST /api/v1/sessions": 1,
+      "POST /api/v1/sessions/<sessionId>/interactions/<interactionId>": 1,
+      "POST /api/v1/sessions/<sessionId>/profile": 1,
+      "POST /api/v1/sessions/<sessionId>/prompts": 1
+    },
+    "recorded": {
+      "ops": {
+        "append": 7,
+        "frame.upsert": 99,
+        "interaction.upsert": 2,
+        "marker.upsert": 2,
+        "prompt.upsert": 3,
+        "step.upsert": 4,
+        "turn.upsert": 3
+      },
+      "wsIn": {
+        "agent": 4,
+        "event.session.work_changed": 4,
+        "goal": 1,
+        "interaction": 3,
+        "session.meta.updated": 1,
+        "task.list": 1,
+        "todo": 1,
+        "transcript.ops": 112,
+        "transcript.reset": 1,
+        "usage": 4
+      }
+    },
+    "replayed": {
+      "ops": {
+        "frame.upsert": 94,
+        "interaction.upsert": 2,
+        "marker.upsert": 2,
+        "prompt.upsert": 3,
+        "step.upsert": 4,
+        "turn.upsert": 3
+      },
+      "wsIn": {
+        "agent": 4,
+        "event.session.work_changed": 4,
+        "goal": 1,
+        "interaction": 3,
+        "session.meta.updated": 1,
+        "task.list": 1,
+        "todo": 1,
+        "transcript.ops": 112,
+        "transcript.reset": 1,
+        "usage": 4
+      }
+    }
+  }
+}

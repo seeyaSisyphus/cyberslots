@@ -11,7 +11,7 @@
  * 差异语义（Antigravity 自起回合/Elicitation/quota 文案；Qoder BYOK 重试/排队公告/
  * error 前缀剥离）及顶层 capability emit 锚点仍保留在各自适配器中。
  */
-import type { EmittedEventSink } from '../ir';
+import type { EmittedEventSink, UsageKernelProfile } from '../ir';
 import type { ToolCallContent, ToolCallStatus, UsageInfo } from '@shared/types';
 
 import { ToolCardController, type ToolCardFrameMode } from '../lifecycle/toolCardController';
@@ -26,6 +26,7 @@ export interface AcpSessionCoreOptions {
   toolCards?: ToolCardController;
   getCwd: () => string | undefined;
   initialContextSize?: number;
+  usageProfile?: UsageKernelProfile;
   onToolNonTerminal?: (toolCallId: string) => void;
   onToolTerminal?: (toolCallId: string) => void;
 }
@@ -57,7 +58,7 @@ export class AcpSessionCore<
   readonly toolArgs = new Map<string, Record<string, unknown>>();
   readonly planTextByTool = new Map<string, string>();
   readonly pendingPermissions = new Map<string, TPerm>();
-  readonly turnUsage = new TurnUsageAccumulator();
+  readonly turnUsage: TurnUsageAccumulator;
 
   configOptions: TConfigOpt[] = [];
   contextUsed = 0;
@@ -68,6 +69,7 @@ export class AcpSessionCore<
   private readonly onToolTerminal: ((toolCallId: string) => void) | undefined;
 
   constructor(opts: AcpSessionCoreOptions) {
+    this.turnUsage = new TurnUsageAccumulator({ profile: opts.usageProfile });
     this.contextSize = opts.initialContextSize ?? 0;
     this.onToolNonTerminal = opts.onToolNonTerminal;
     this.onToolTerminal = opts.onToolTerminal;

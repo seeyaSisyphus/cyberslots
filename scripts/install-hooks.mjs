@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * install-hooks.mjs — 安装本地 git 钩子（pre-commit / reference-transaction / commit-msg）。
+ * install-hooks.mjs — 安装本地 git 钩子（pre-commit / commit-msg）。
  *
  * 为什么需要安装器：`.git/hooks/` **不进版本库**，克隆下来是空的。若只把钩子脚本
  * 提交进 `scripts/`，新克隆的机器上它永远不会执行 —— 门禁就成了摆设。故这里把
@@ -10,8 +10,13 @@
  *
  * 钩子职责：
  *   - `pre-commit`（只做秒级检查）：对暂存文件跑 oxlint 最小规则集（由 precommit-guard.mjs 硬守卫）；
- *   - `commit-msg`：校验 fix 提交的 `Defect-Class` / `Found-By`、快照期望修改的 `Behavior-Change`；
- *   - `reference-transaction`：`refs/heads/main` 只能前进到带 `scripts/land.mjs` 合入回执的 SHA（或带理由旁路记账）。
+ *   - `commit-msg`：校验 fix 提交的 `Defect-Class` / `Found-By`、快照期望修改的 `Behavior-Change`。
+ *
+ * 已下线：`reference-transaction`（main 合入回执闸）。它曾要求 `refs/heads/main` 只能前进到
+ * 带 `scripts/land.mjs` 回执的 SHA，但钩子只在本机生效（CI 不装、`.git/hooks` 不入库）、
+ * 且本仓从未真正走过该流程 —— 只剩「每次 main 提交必须填 CS_LAND_BYPASS_REASON」的摩擦。
+ * 按用户决策下架：安装器会在 install/remove 时顺手清理旧版残留安装（只动带归属标记的）。
+ * `scripts/land.mjs` 仍可手动跑（跑 ci-static + 相关测试后合入），回执降级为证据留痕。
  *
  * 命令：
  *   node scripts/install-hooks.mjs           # 安装（已存在则覆盖，先备份）
@@ -60,28 +65,23 @@ exit 1
 `;
 }
 
-const REF_TX_BODY = buildHookWrapper({
-  comment: '# P0 合入闸：refs/heads/main 只能前进到经过 scripts/land.mjs 验证并写入回执的 SHA。',
-  relScript: 'scripts/git-hooks/reference-transaction.mjs',
-  passArgs: '"$@"',
-});
-
 const COMMIT_MSG_BODY = buildHookWrapper({
   comment: '# P0 提交规范：校验 Defect-Class / Found-By 与 Behavior-Change trailer。',
   relScript: 'scripts/git-hooks/commit-msg.mjs',
   passArgs: '"$1"',
 });
 
-const EXTRA_HOOKS = [
-  { name: 'reference-transaction', body: REF_TX_BODY },
-  { name: 'commit-msg', body: COMMIT_MSG_BODY },
+const EXTRA_HOOKS = [{ name: 'commit-msg', body: COMMIT_MSG_BODY }];
+
+/** 旧版会安装、现已下线的钩子：只清理带归属标记的残留（其它来源一律不动）。 */
+const LEGACY_HOOKS = [
+  { name: 'reference-transaction', reason: 'main 合入回执闸已下线，本地 main 提交不再被回执拦截' },
 ];
 
-const SYNC_FILES = [
-  'scripts/git-hooks/reference-transaction.mjs',
-  'scripts/git-hooks/commit-msg.mjs',
-  'scripts/lib/gitTrailers.mjs',
-];
+const SYNC_FILES = ['scripts/git-hooks/commit-msg.mjs', 'scripts/lib/gitTrailers.mjs', 'scripts/lib/gitBypass.mjs'];
+
+/** 旧版同步过的镜像脚本（对应钩子已下线）：同步时顺手清掉，别留一个没人执行的死副本。 */
+const LEGACY_SYNC_FILES = ['scripts/git-hooks/reference-transaction.mjs'];
 
 /** 解析 git 钩子目录（兼容 worktree / 自定义 core.hooksPath）。 */
 function resolveHooksDir(root = ROOT) {
@@ -127,6 +127,10 @@ function syncFallbackScripts(sourceRoot, commonDir) {
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(src, dst);
   }
+  for (const rel of LEGACY_SYNC_FILES) {
+    const stale = path.join(targetBase, rel);
+    if (fs.existsSync(stale)) fs.rmSync(stale);
+  }
   return targetBase;
 }
 
@@ -143,7 +147,29 @@ export function cmdStatus({ root = ROOT, quiet = false } = {}) {
       console.log(`[hooks] ${name}：${exists ? '已存在' : '不存在'}${exists ? `（${ours ? '本工具安装' : '其它来源'}）` : ''}`);
     }
   }
+  for (const legacy of LEGACY_HOOKS) {
+    const p = hookPath(legacy.name, root);
+    if (!fs.existsSync(p)) continue;
+    const ours = isInstalled(legacy.name, root);
+    if (!quiet) {
+      console.log(`[hooks] ${legacy.name}：已存在（${ours ? '本工具旧版安装，下次 install/remove 会清理' : '其它来源，保持原样'}；${legacy.reason}）；`);
+    }
+  }
   return { hooksDir, items };
+}
+
+/** 清理旧版已下线钩子的残留安装（只动带归属标记的，其它来源一律不动）。 */
+function removeLegacyHooks(root, quiet) {
+  for (const legacy of LEGACY_HOOKS) {
+    const p = hookPath(legacy.name, root);
+    if (!fs.existsSync(p)) continue;
+    if (!isInstalled(legacy.name, root)) {
+      if (!quiet) console.log(`[hooks] ${legacy.name} 不是本工具安装的，保持原样（${legacy.reason}）。`);
+      continue;
+    }
+    fs.rmSync(p);
+    if (!quiet) console.log(`[hooks] 已清理旧版 ${legacy.name} 钩子（${legacy.reason}）。`);
+  }
 }
 
 function installOne(root, dir, name, body, quiet) {
@@ -176,19 +202,25 @@ export function cmdInstall({ root = ROOT, scriptSourceRoot = root, quiet = false
   for (const h of EXTRA_HOOKS) {
     installOne(root, dir, h.name, h.body, quiet);
   }
+  removeLegacyHooks(root, quiet);
   if (!quiet) {
-    console.log('[hooks] 已启用 pre-commit（staged lint）、commit-msg（trailers）、reference-transaction（main 合入回执闸）。');
+    console.log('[hooks] 已启用 pre-commit（staged lint）、commit-msg（trailers）；main 合入回执闸已下线。');
   }
 }
 
 export function cmdRemove({ root = ROOT, quiet = false } = {}) {
-  for (const name of [HOOK_NAME, ...EXTRA_HOOKS.map((h) => h.name)]) {
+  for (const name of [HOOK_NAME, ...EXTRA_HOOKS.map((h) => h.name), ...LEGACY_HOOKS.map((h) => h.name)]) {
     const p = hookPath(name, root);
     if (!fs.existsSync(p)) {
       if (!quiet) console.log(`[hooks] ${name} 未安装，无需卸载。`);
       continue;
     }
+    const legacy = LEGACY_HOOKS.some((h) => h.name === name);
     if (!isInstalled(name, root)) {
+      if (legacy) {
+        if (!quiet) console.log(`[hooks] ${name} 不是本工具安装的，保持原样。`);
+        continue;
+      }
       throw new Error(`拒绝卸载 ${name}：该钩子不是本工具安装的（缺少归属标记）。`);
     }
     fs.rmSync(p);
@@ -233,10 +265,17 @@ function selftest() {
     // 从未含 git-hooks 的基线分出旧工作树
     git(mainDir, ['worktree', 'add', oldWtDir, '-b', 'feat/old-branch']);
 
+    // 旧版本会装 reference-transaction（main 合入回执闸），现已下线 ——
+    // 安装器必须顺手清掉带归属标记的旧安装，否则改代码也拦不住旧机器上的闸。
+    const legacyHookPath = path.join(mainDir, '.git', 'hooks', 'reference-transaction');
+    fs.mkdirSync(path.dirname(legacyHookPath), { recursive: true });
+    fs.writeFileSync(legacyHookPath, `#!/bin/sh\n${MARKER}\nexit 1\n`);
+
     // 在 mainDir 安装钩子，但脚本源码取自真实 ROOT
     cmdInstall({ root: mainDir, scriptSourceRoot: ROOT, quiet: true });
     const status = cmdStatus({ root: mainDir, quiet: true });
-    assert(status.items.every((i) => i.exists && i.ours), '三个钩子必须全部安装且归属正确');
+    assert(status.items.length === 2 && status.items.every((i) => i.exists && i.ours), '两个受管钩子必须全部安装且归属正确');
+    assert(!fs.existsSync(legacyHookPath), '旧版 reference-transaction 安装必须被 install 清理');
 
     // 在不含 scripts/git-hooks/ 的旧分支 worktree 提交裸 fix → 必须被 commit-msg 兜底拦截
     fs.writeFileSync(path.join(oldWtDir, 'README.md'), 'v2\n');
@@ -252,11 +291,11 @@ function selftest() {
     ]);
     assert(goodCommit.ok, `旧分支 worktree 合法提交应通过，实际：${goodCommit.out}`);
 
-    // 无回执尝试直接前进 refs/heads/main → 必须被 reference-transaction 拒绝
+    // 回执闸已下线：无回执直接前进 refs/heads/main 必须放行（这正是用户要的「不被拦」）
     const mainHead = git(mainDir, ['rev-parse', 'main']).trim();
     const wtHead = git(oldWtDir, ['rev-parse', 'HEAD']).trim();
-    const badAdvance = gitTry(mainDir, ['update-ref', 'refs/heads/main', wtHead, mainHead]);
-    assert(!badAdvance.ok, '无回执直接推进 refs/heads/main 必须被 reference-transaction 拒绝');
+    const advance = gitTry(mainDir, ['update-ref', 'refs/heads/main', wtHead, mainHead]);
+    assert(advance.ok, `无回执推进 refs/heads/main 应放行（回执闸已下线），实际：${advance.out}`);
 
     // 卸载干净
     cmdRemove({ root: mainDir, quiet: true });
@@ -269,7 +308,7 @@ function selftest() {
     for (const f of fails) console.error(`[install-hooks selftest] FAIL: ${f}`);
     return 1;
   }
-  console.log('[install-hooks selftest] OK（三钩子安装 / 旧分支 worktree 兜底执行 / commit-msg 拦截 / ref-tx 拦截 / 卸载）');
+  console.log('[install-hooks selftest] OK（两钩子安装 / 旧版 ref-tx 清理 / 旧分支 worktree 兜底执行 / commit-msg 拦截 / main 推进放行 / 卸载）');
   return 0;
 }
 

@@ -1,0 +1,224 @@
+{
+  "eventTypes": [
+    "session.status",
+    "commands.update",
+    "models.update",
+    "turn.started",
+    "usage.update",
+    "tool.upsert",
+    "permission.request",
+    "permission.resolved",
+    "text.delta",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "in_progress",
+      "toolName": "<text:length=4>",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "isQuestion": false,
+      "multiSelect": false,
+      "optionIds": [
+        "approve",
+        "approve_session",
+        "reject"
+      ],
+      "type": "permission.request"
+    },
+    {
+      "status": "awaiting",
+      "type": "session.status"
+    },
+    {
+      "optionId": "approve",
+      "type": "permission.resolved"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "in_progress",
+      "toolKind": "execute",
+      "toolName": "<text:length=4>",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "status": "completed",
+      "text": "<text:length=17>",
+      "toolKind": "execute",
+      "toolName": "<text:length=4>",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "text": "<text:length=59>",
+      "turnId": 1,
+      "type": "text.delta"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 22272,
+        "contextMax": 1048576,
+        "contextUsed": 21063,
+        "inputTokens": 41999,
+        "outputTokens": 81,
+        "totalTokens": 42080
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "text": "<text:length=17>",
+      "toolKind": "execute",
+      "toolName": "<text:length=4>",
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "approve",
+      "isQuestion": false,
+      "kind": "permission",
+      "optionIds": [
+        "approve",
+        "approve_session",
+        "reject"
+      ],
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=59>",
+      "turnId": 1
+    },
+    {
+      "engine": "kimi",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "remoteMessages": [
+    {
+      "detail": "<text:length=17>",
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "execute",
+      "toolName": "<text:length=4>",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=59>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "rest": [
+    {
+      "body": {
+        "decision": "approved",
+        "kind": "approval"
+      },
+      "method": "POST",
+      "path": "/api/v1/sessions/<sessionId>/interactions/<interactionId>"
+    }
+  ],
+  "wire": {
+    "http": {
+      "GET /api/v1/sessions/<sessionId>/skills": 1,
+      "GET /api/v1/sessions/<sessionId>/status": 2,
+      "POST /api/v1/sessions": 1,
+      "POST /api/v1/sessions/<sessionId>/interactions/<interactionId>": 1,
+      "POST /api/v1/sessions/<sessionId>/profile": 1,
+      "POST /api/v1/sessions/<sessionId>/prompts": 1
+    },
+    "recorded": {
+      "ops": {
+        "append": 18,
+        "frame.upsert": 35,
+        "interaction.upsert": 2,
+        "marker.upsert": 2,
+        "prompt.upsert": 3,
+        "step.upsert": 4,
+        "turn.upsert": 3
+      },
+      "wsIn": {
+        "agent": 4,
+        "event.session.work_changed": 4,
+        "goal": 1,
+        "interaction": 3,
+        "session.meta.updated": 1,
+        "task": 2,
+        "task.list": 1,
+        "todo": 1,
+        "transcript.ops": 59,
+        "transcript.reset": 1,
+        "usage": 4
+      }
+    },
+    "replayed": {
+      "ops": {
+        "frame.upsert": 30,
+        "interaction.upsert": 2,
+        "marker.upsert": 2,
+        "prompt.upsert": 3,
+        "step.upsert": 4,
+        "turn.upsert": 3
+      },
+      "wsIn": {
+        "agent": 4,
+        "event.session.work_changed": 4,
+        "goal": 1,
+        "interaction": 3,
+        "session.meta.updated": 1,
+        "task": 2,
+        "task.list": 1,
+        "todo": 1,
+        "transcript.ops": 59,
+        "transcript.reset": 1,
+        "usage": 4
+      }
+    }
+  }
+}

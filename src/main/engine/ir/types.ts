@@ -11,6 +11,7 @@ import type {
   SlashCommandInfo,
   ToolCallContent,
   ToolCallStatus,
+  TurnOrigin,
   UsageInfo,
 } from '@shared/types';
 import type { ErrorDetail, ErrorRawDetail } from '@shared/errorDetail';
@@ -38,7 +39,7 @@ export type CanonicalFrame =
       reason: 'provider-session-conflict' | string;
       transcript: string;
     }
-  | { kind: 'turn.started'; turnId: number }
+  | { kind: 'turn.started'; turnId: number; origin?: TurnOrigin }
   | {
       kind: 'turn.ended';
       turnId: number;

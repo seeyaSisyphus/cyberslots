@@ -6,10 +6,38 @@
 import type { GoalInfo, PlanEntry, UsageInfo } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import { compatAudit } from '../compatAudit';
-import { formatCompactionTitle } from '../compactionFormat';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
-import type { TurnLifecycleKernel } from '../ir';
+import {
+  CompactionKernelController,
+  DialectCensusTracker,
+  RetryKernelController,
+  type CompactionKernelProfile,
+  type RetryKernelProfile,
+  type TurnLifecycleKernel,
+  type TurnSettlementController,
+  type UsageKernelProfile,
+} from '../ir';
+
+const DEFAULT_CODEX_COMPACTION_PROFILE: CompactionKernelProfile = {
+  mode: 'control-rpc',
+  autoTriggersSpontaneousTurn: false,
+  noopMeansCancel: false,
+  requiresProjectionRefreshAfter: false,
+  openCardMode: 'snapshot',
+  settleCardMode: 'patch',
+  requestPendingWindowMs: 120_000,
+  enrichTitleOnTokenDrop: true,
+};
+
+const DEFAULT_CODEX_RETRY_PROFILE: RetryKernelProfile = {
+  ownership: 'hybrid',
+  maxEngineAttempts: 3,
+  supportsCancelRetry: false,
+  retryableStopReasons: ['error'],
+  emitsRetryFrames: false,
+  noticeMode: 'first-per-chain',
+  settleOpenOnTurnEnd: false,
+};
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   addBreakdown,
@@ -22,20 +50,23 @@ import type { CodexInteractions } from './codexInteractions';
 import type { CodexSubagents } from './codexSubagents';
 import {
   applyCompactContextGuard,
-  buildPlanEntries,
-  codexErrorCode,
   INCOMPLETE_RESPONSE_RE,
-  KNOWN_IGNORED_ITEMS,
-  KNOWN_IGNORED_NOTIFICATIONS,
   MODEL_NOT_FOUND_ERROR_INFO,
   settleUsageFromSnapshots,
-  toBreakdown,
   type CodexJson,
 } from './codexWire';
-import { decodeCodexGoalPayload, decodeCodexItemToToolFrame } from './codexWireDecoder';
-
+import {
+  decodeCodexGoalPayload,
+  decodeCodexInboundNotification,
+  type CodexDecodedItem,
+  type CodexDecodedNotification,
+} from './codexWireDecoder';
 export interface CodexTurnStreamHost {
-  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus' | 'emitTurnStarted' | 'emitTurnEnded'>;
+  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'applyDecodeResult' | 'setStatus'>;
+  readonly turnSettlement: TurnSettlementController;
+  readonly usageProfile?: UsageKernelProfile;
+  readonly compactionProfile?: CompactionKernelProfile;
+  readonly retryProfile?: RetryKernelProfile;
   emitPlanUpdate(turnId: number, entries: PlanEntry[]): void;
   emitPlanDocument(turnId: number, text: string): void;
   emitUsageUpdate(used: number, size: number): void;
@@ -45,18 +76,11 @@ export interface CodexTurnStreamHost {
   getCwd(): string;
   getThreadId(): string;
   getTurnId(): number;
-  incrementTurnId(): number;
   getModelId(): string;
   setModelId(model: string): void;
   getActiveCodexTurnId(): string;
   setActiveCodexTurnId(id: string): void;
-  hasTurnDone(): boolean;
-  completeTurn(): void;
-  isBackgroundTurnActive(): boolean;
-  onBackgroundTurnStart(): void;
-  onBackgroundTurnEnd(): void;
   isDisposed(): boolean;
-  setCancelRequested(v: boolean): void;
   flushPendingCancel(): void;
   feedWatchdog(): void;
   holdTool(id: string): void;
@@ -71,10 +95,11 @@ export class CodexTurnStream {
   turnStartedAt = 0;
   lastGoal: GoalInfo | null = null;
   replacingGoal = false;
-  compactPending = false;
-  compactPendingAt = 0;
   watchdogFiredTurnId: number | undefined;
   readonly pendingSteerIds = new Set<string>();
+  readonly census = new DialectCensusTracker('codex');
+  readonly compaction: CompactionKernelController;
+  readonly retry: RetryKernelController;
 
   private turnBusyMs = 0;
   private busySince = 0;
@@ -86,17 +111,32 @@ export class CodexTurnStream {
   private bgApiCalls = 0;
   private lastContextUsed = 0;
   private compactBeforeUsed: number | undefined;
-  private compactReportId: string | undefined;
-  private compactCardId: string | undefined;
-  private compactLocalTurnId: number | undefined;
-  private compactCardSettled = false;
 
   constructor(
     private readonly host: CodexTurnStreamHost,
     private readonly toolCards: ToolCardController,
     private readonly subagents: CodexSubagents,
     private readonly interactions: CodexInteractions,
-  ) {}
+  ) {
+    this.compaction = new CompactionKernelController(
+      host.compactionProfile ?? DEFAULT_CODEX_COMPACTION_PROFILE,
+      host.kernel,
+      { cardPrefix: 'compact' },
+    );
+    this.retry = new RetryKernelController(
+      host.retryProfile ?? DEFAULT_CODEX_RETRY_PROFILE,
+      host.kernel,
+    );
+  }
+
+  markCompactRequested(): void {
+    this.compaction.submit({
+      kind: 'compaction.signal',
+      phase: 'requested',
+      silentOpen: true,
+      tokensBefore: this.lastContextUsed || undefined,
+    });
+  }
 
   resetTurnCounters(): void {
     this.lastTurnUsage = undefined;
@@ -106,14 +146,14 @@ export class CodexTurnStream {
     this.busyKeys.clear();
     this.turnStartedAt = Date.now();
     this.compactBeforeUsed = undefined;
-    this.compactReportId = undefined;
-    this.compactCardId = undefined;
-    this.compactLocalTurnId = undefined;
-    this.compactCardSettled = false;
+    this.compaction.submit({ kind: 'compaction.control', op: 'reset', preservePendingRequest: true });
   }
 
   emitGoal(raw: CodexJson | null): void {
-    const goal = decodeCodexGoalPayload(raw);
+    this.applyGoal(decodeCodexGoalPayload(raw));
+  }
+
+  private applyGoal(goal: GoalInfo | null): void {
     if (!goal) {
       this.lastGoal = null;
       this.host.emitGoalUpdate(null);
@@ -126,76 +166,80 @@ export class CodexTurnStream {
   onNotification(method: string, params: CodexJson): void {
     this.host.feedWatchdog();
     const turnId = this.host.getTurnId();
-    if (method === 'serverRequest/resolved') {
-      this.interactions.settleResolvedServerRequest(params);
-      return;
-    }
-    if (method === 'configWarning' || method === 'warning' || method === 'deprecationNotice') {
-      this.interactions.surfaceEngineWarning(method, params);
-      return;
-    }
     const notifThread = String(params.threadId ?? '');
     const parentThread = this.host.getThreadId();
-    if (notifThread && parentThread && notifThread !== parentThread) {
-      if (this.subagents.hasGuardianThread(notifThread)) return;
-      this.subagents.onSubagentNotification(notifThread, method, params);
+    if (
+      notifThread &&
+      parentThread &&
+      notifThread !== parentThread &&
+      this.subagents.hasGuardianThread(notifThread)
+    ) {
       return;
     }
-    switch (method) {
-      case 'turn/started':
-        this.onTurnStarted(params);
+    const outcome = decodeCodexInboundNotification(method, params, {
+      turnId,
+      parentThreadId: parentThread,
+      census: this.census,
+    });
+    this.host.kernel.applyDecodeResult(outcome.result);
+
+    const n = outcome.notification;
+    switch (n.kind) {
+      case 'serverRequest.resolved':
+        this.interactions.settleResolvedServerRequest(n.requestId);
         return;
-      case 'item/agentMessage/delta':
-        this.host.kernel.ingest({ kind: 'text.delta', turnId, text: String(params.delta ?? '') });
+      case 'warning':
+        if (n.summary) {
+          this.interactions.surfaceEngineWarning({
+            method: n.method,
+            summary: n.summary,
+            details: n.details,
+            path: n.path,
+          });
+        }
         return;
-      case 'item/plan/delta':
+      case 'subagent':
+        this.subagents.onSubagentEvent(n.threadId, n.event);
         return;
-      case 'item/reasoning/summaryTextDelta':
-      case 'item/reasoning/textDelta':
-        this.host.kernel.ingest({ kind: 'thinking.delta', turnId, text: String(params.delta ?? '') });
+      case 'turn.started':
+        this.onTurnStarted(n.codexTurnId);
         return;
-      case 'item/started':
-      case 'item/completed': {
-        const item = params.item as CodexJson | undefined;
-        const started = method === 'item/started';
-        this.trackBusy(item, started);
-        this.trackToolHold(item, started);
-        this.onItem(item, turnId, started ? 'started' : 'completed');
+      case 'text.delta':
+      case 'thinking.delta':
         return;
-      }
-      case 'turn/plan/updated':
-        this.host.emitPlanUpdate(turnId, buildPlanEntries(params.plan));
+      case 'item':
+        this.onDecodedItem(n.item, n.turnId, n.phase);
         return;
-      case 'thread/tokenUsage/updated':
-        this.onTokenUsageUpdated(params);
+      case 'turn.plan.updated':
+        this.host.emitPlanUpdate(n.turnId, n.entries);
         return;
-      case 'thread/goal/updated':
-        this.emitGoal((params.goal as CodexJson | undefined) ?? null);
+      case 'thread.tokenUsage.updated':
+        this.onTokenUsageUpdated(n);
         return;
-      case 'thread/goal/cleared':
+      case 'thread.goal.updated':
+        this.applyGoal(n.goal);
+        return;
+      case 'thread.goal.cleared':
         if (this.replacingGoal) return;
-        this.lastGoal = null;
-        this.host.emitGoalUpdate(null);
+        this.applyGoal(null);
         return;
-      case 'turn/completed':
-        this.onTurnCompleted(params, turnId);
+      case 'turn.completed':
+        this.onTurnCompleted(n);
         return;
       case 'error':
-        this.onErrorNotification(params, turnId);
+        this.onErrorNotification(n);
         return;
-      case 'thread/settings/updated':
-        this.onThreadSettingsUpdated(params);
+      case 'thread.settings.updated':
+        this.reconcileModel(n.model);
         return;
-      default:
-        if (!KNOWN_IGNORED_NOTIFICATIONS.has(method) && !method.endsWith('Delta')) {
-          compatAudit.record('codex', 'unknown-event', `notification:${method}`, params);
-        }
+      case 'ignored':
+      case 'unknown':
         return;
     }
   }
 
   busyAdd(key: string): void {
-    if (!this.host.hasTurnDone()) return;
+    if (!this.host.turnSettlement.isTurnActive()) return;
     if (this.busyKeys.size === 0) this.busySince = Date.now();
     this.busyKeys.add(key);
   }
@@ -212,7 +256,7 @@ export class CodexTurnStream {
   }
 
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {
-    const bgActive = this.host.isBackgroundTurnActive();
+    const bgActive = this.host.turnSettlement.isSpontaneous();
     const baseline = bgActive ? this.bgUsageBaseline : this.turnUsageBaseline;
     if (!this.latestTotalUsage || !baseline) return null;
     const pool = this.subagents.pendingSubagentTotal();
@@ -221,162 +265,206 @@ export class CodexTurnStream {
     return snapshotFromBreakdown(total, apiCalls, this.lastTurnUsage?.contextUsed, this.subagents.pendingSubagentSegments());
   }
 
-  private onTurnStarted(params: CodexJson): void {
-    const startedTurn = params.turn as CodexJson | undefined;
-    if (startedTurn?.id) this.host.setActiveCodexTurnId(String(startedTurn.id));
+  private onTurnStarted(codexTurnId?: string): void {
+    if (codexTurnId) this.host.setActiveCodexTurnId(codexTurnId);
     this.host.flushPendingCancel();
-    if (!this.host.hasTurnDone() && !this.host.isBackgroundTurnActive()) {
-      this.host.onBackgroundTurnStart();
-      this.backgroundCodexTurnId = String(startedTurn?.id ?? '');
-      this.backgroundLocalTurnId = this.host.incrementTurnId();
-      this.backgroundIsCompact = this.compactPending && Date.now() - this.compactPendingAt < 120_000;
-      this.compactPending = false;
+    if (!this.host.turnSettlement.isTurnActive()) {
+      this.backgroundCodexTurnId = codexTurnId ?? '';
+      const claim = this.compaction.submit({
+        kind: 'compaction.control',
+        op: 'claim-pending-request',
+        tokensBefore: this.lastContextUsed || undefined,
+      });
+      this.backgroundIsCompact = claim.claimedPendingRequest;
+      this.host.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'spontaneous-started',
+        origin: this.backgroundIsCompact ? 'compaction' : 'continuation',
+        backgroundKind: this.backgroundIsCompact ? 'compact' : 'task',
+      });
+      this.backgroundLocalTurnId = this.host.getTurnId();
       if (this.backgroundIsCompact) {
         this.compactBeforeUsed = this.lastContextUsed || undefined;
-        this.compactCardSettled = false;
-        this.compactReportId = undefined;
-        this.compactCardId = undefined;
-        this.compactLocalTurnId = undefined;
       }
       this.bgUsageBaseline = this.latestTotalUsage;
       this.bgApiCalls = 0;
-      this.host.kernel.emitTurnStarted(this.backgroundLocalTurnId);
       this.subagents.settleBackgroundLedgerOnTurnStart();
-      this.host.kernel.setStatus('running');
     }
   }
 
-  private onTokenUsageUpdated(params: CodexJson): void {
-    const usage = params.tokenUsage as CodexJson | undefined;
-    const last = usage?.last as CodexJson | undefined;
-    const total = usage?.total as CodexJson | undefined;
-    const used = Number(last?.totalTokens ?? total?.totalTokens ?? 0);
-    const size = Number(usage?.modelContextWindow ?? 0);
-    const frameTurnId = typeof params.turnId === 'string' ? params.turnId : undefined;
+  private onTokenUsageUpdated(
+    n: Extract<CodexDecodedNotification, { kind: 'thread.tokenUsage.updated' }>,
+  ): void {
+    const { used, size, frameTurnId, last, lastBreakdown, totalBreakdown } = n;
     const currentTurnFrame = frameTurnId === undefined || frameTurnId === this.host.getActiveCodexTurnId();
-    const hasTurnDone = this.host.hasTurnDone();
+    const isPromptTurn = this.host.turnSettlement.isTurnActive() && !this.host.turnSettlement.isSpontaneous();
     if (last) {
-      if (hasTurnDone && currentTurnFrame) this.turnApiCalls += 1;
-      else if (this.host.isBackgroundTurnActive()) this.bgApiCalls += 1;
-      this.lastTurnUsage = {
-        inputTokens: Number(last.inputTokens ?? 0),
-        cachedInputTokens: Number(last.cachedInputTokens ?? 0),
-        outputTokens: Number(last.outputTokens ?? 0),
-        totalTokens: Number(last.totalTokens ?? 0),
-        contextUsed: used,
-        contextMax: size || undefined,
-      };
+      if (isPromptTurn && currentTurnFrame) this.turnApiCalls += 1;
+      else if (this.host.turnSettlement.isSpontaneous()) this.bgApiCalls += 1;
+      this.lastTurnUsage = last;
     }
-    const totalNow = toBreakdown(total);
-    if (totalNow) {
-      if (hasTurnDone && this.turnUsageBaseline === undefined && currentTurnFrame) {
-        const lastBd = toBreakdown(last);
-        this.turnUsageBaseline = lastBd ? diffBreakdown(totalNow, lastBd) : totalNow;
+    if (totalBreakdown) {
+      if (isPromptTurn && this.turnUsageBaseline === undefined && currentTurnFrame) {
+        this.turnUsageBaseline = lastBreakdown ? diffBreakdown(totalBreakdown, lastBreakdown) : totalBreakdown;
       }
-      this.latestTotalUsage = totalNow;
+      this.latestTotalUsage = totalBreakdown;
     }
     this.lastContextUsed = used;
     this.host.emitUsageUpdate(used, size);
-    if (
-      this.compactReportId &&
-      this.compactBeforeUsed != null &&
-      used < this.compactBeforeUsed &&
-      !this.backgroundIsCompact
-    ) {
-      const t = formatCompactionTitle(this.compactBeforeUsed, used, size, false);
-      this.toolCards.emitSettle(
-        {
-          turnId: this.compactLocalTurnId ?? this.host.getTurnId(),
-          toolCallId: this.compactReportId,
-          title: L(t.zh, t.en),
-          toolKind: 'compact',
-          status: 'completed',
-        },
-        { mode: 'patch' },
-      );
-      this.compactReportId = undefined;
-      this.compactBeforeUsed = undefined;
-      this.compactCardId = undefined;
-      this.compactLocalTurnId = undefined;
+    if (!this.backgroundIsCompact) {
+      const enriched = this.compaction.submit({
+        kind: 'compaction.control',
+        op: 'enrich-metrics',
+        tokensAfter: used,
+        contextMax: size,
+      });
+      if (enriched.contextResetUsed !== undefined) {
+        this.compactBeforeUsed = undefined;
+      }
     }
   }
 
-  private onTurnCompleted(params: CodexJson, turnId: number): void {
-    const turn = params.turn as CodexJson | undefined;
-    const status = String(turn?.status ?? 'completed');
+  private onTurnCompleted(n: Extract<CodexDecodedNotification, { kind: 'turn.completed' }>): void {
+    const { turnId, codexTurnId, status, durationMs, error } = n;
     if (status === 'interrupted') {
       for (const messageId of this.pendingSteerIds) {
         this.host.kernel.ingest({ kind: 'steer.cancelled', messageId, reason: 'engine' });
       }
     }
     this.pendingSteerIds.clear();
-    if (!this.host.hasTurnDone()) {
-      if (this.host.isBackgroundTurnActive()) this.endBackgroundTurn(turn);
-      else this.interactions.settleOpenQuestions('turn-end');
+    const promptPending = this.host.turnSettlement.isPromptPending();
+    const spontaneous = this.host.turnSettlement.isSpontaneous();
+    if (!promptPending && !spontaneous) {
+      this.interactions.settleOpenQuestions('turn-end');
       return;
     }
-    if (this.host.isBackgroundTurnActive() && this.backgroundCodexTurnId && String(turn?.id ?? '') === this.backgroundCodexTurnId) {
-      this.endBackgroundTurn(turn);
+    if (
+      spontaneous &&
+      (!promptPending ||
+        (this.backgroundCodexTurnId && (codexTurnId ?? '') === this.backgroundCodexTurnId))
+    ) {
+      const bgCodexId = this.backgroundCodexTurnId;
+      this.backgroundCodexTurnId = '';
+      if (this.host.getActiveCodexTurnId() && this.host.getActiveCodexTurnId() === bgCodexId) {
+        this.host.setActiveCodexTurnId('');
+      }
+      const localTurn = this.backgroundLocalTurnId || this.host.getTurnId();
+      this.backgroundLocalTurnId = 0;
+      this.interactions.settleOpenQuestions('turn-end', { turnId: localTurn });
+      if (status === 'failed' && error) {
+        this.host.kernel.ingest({
+          kind: 'error',
+          turnId: localTurn,
+          source: 'provider',
+          message: error.message,
+          ...(error.code ? { code: error.code } : {}),
+          ...(INCOMPLETE_RESPONSE_RE.test(error.message) ? { transient: false } : {}),
+        });
+      }
+      const isCompact = this.backgroundIsCompact;
+      this.backgroundIsCompact = false;
+      const usage = settleUsageFromSnapshots(
+        this.latestTotalUsage,
+        this.lastTurnUsage,
+        this.bgUsageBaseline,
+        this.bgApiCalls,
+        this.host.usageProfile,
+      );
+      const settledUsage: UsageInfo | undefined = isCompact
+        ? applyCompactContextGuard(usage, this.compactBeforeUsed, this.host.usageProfile)
+        : usage;
+      if (isCompact) {
+        const compactStatus = status === 'interrupted' && this.watchdogFiredTurnId === localTurn ? 'failed' : status;
+        this.settleCompactCardFallback(compactStatus, localTurn);
+      }
+      this.bgUsageBaseline = undefined;
+      this.host.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'turn-finished',
+        turnId: localTurn,
+        stopReason: 'background',
+        backgroundKind: isCompact ? 'compact' : this.lastGoal?.status === 'active' ? undefined : 'goal-idle',
+        showStats: !isCompact,
+        usage: this.subagents.mergeSubagentUsage(settledUsage),
+        durationMs: this.turnDurationMs(durationMs),
+        backgroundPending: this.subagents.hasPendingBackground(),
+        emitIdle: !promptPending && !this.host.isDisposed(),
+      });
       return;
     }
-    const err = turn?.error as CodexJson | undefined;
-    if (status === 'failed' && err) {
-      const failMessage = String(err.message ?? 'turn failed');
-      const code = codexErrorCode(err);
+    const promptTurnId = this.host.turnSettlement.activeTurn?.turnId ?? turnId;
+    if (status === 'failed' && error) {
       this.host.kernel.ingest({
         kind: 'error',
         turnId,
         source: 'provider',
-        message: failMessage,
-        ...(code ? { code } : {}),
-        ...(INCOMPLETE_RESPONSE_RE.test(failMessage) || code === MODEL_NOT_FOUND_ERROR_INFO
+        message: error.message,
+        ...(error.code ? { code: error.code } : {}),
+        ...(INCOMPLETE_RESPONSE_RE.test(error.message) || error.code === MODEL_NOT_FOUND_ERROR_INFO
           ? { transient: false }
           : {}),
       });
     }
-    const compactStatus = status === 'interrupted' && this.watchdogFiredTurnId === turnId ? 'failed' : status;
-    this.settleCompactCardFallback(compactStatus, turnId);
+    const compactStatus = status === 'interrupted' && this.watchdogFiredTurnId === promptTurnId ? 'failed' : status;
+    this.settleCompactCardFallback(compactStatus, promptTurnId);
     this.watchdogFiredTurnId = undefined;
     const usage = applyCompactContextGuard(
-      settleUsageFromSnapshots(this.latestTotalUsage, this.lastTurnUsage, this.turnUsageBaseline, this.turnApiCalls),
+      settleUsageFromSnapshots(
+        this.latestTotalUsage,
+        this.lastTurnUsage,
+        this.turnUsageBaseline,
+        this.turnApiCalls,
+        this.host.usageProfile,
+      ),
       this.compactBeforeUsed,
+      this.host.usageProfile,
     );
     this.busyFlush();
     const wallMs = this.turnStartedAt ? Date.now() - this.turnStartedAt : 0;
     const apiDurationMs = wallMs > 0 ? Math.max(0, wallMs - this.turnBusyMs) : undefined;
-    this.interactions.settleOpenQuestions('turn-end', { turnId });
-    this.host.kernel.emitTurnEnded({
-      turnId,
+    this.interactions.settleOpenQuestions('turn-end', { turnId: promptTurnId });
+    this.host.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'turn-finished',
+      turnId: promptTurnId,
       stopReason: status === 'completed' ? 'end_turn' : status,
       usage: this.subagents.mergeSubagentUsage(usage),
-      durationMs: this.turnDurationMs(turn),
+      durationMs: this.turnDurationMs(durationMs),
       apiDurationMs,
       backgroundPending: this.subagents.hasPendingBackground(),
+      emitIdle: false,
     });
-    this.host.completeTurn();
   }
 
-  private onErrorNotification(params: CodexJson, turnId: number): void {
-    const err = params.error as CodexJson | undefined;
-    const message = String(err?.message ?? L('未知引擎错误', 'Unknown engine error'));
-    if (params.willRetry === true) {
-      this.interactions.surfaceEngineWarning('retrying', { summary: message });
+  private onErrorNotification(n: Extract<CodexDecodedNotification, { kind: 'error' }>): void {
+    if (n.willRetry) {
+      const summary = n.message.trim();
+      const noticeText = `${L('Codex 自动重试中：', 'Codex is retrying: ')}${summary}`;
+      log.info('engine.codex', 'engine warning surfaced', { method: 'retrying', chars: summary.length });
+      this.retry.submit({
+        kind: 'retry.signal',
+        phase: 'scheduled',
+        turnId: n.turnId,
+        retryId: `codex-retrying:${n.turnId}:${summary}`,
+        noticeKey: `retrying:${summary}`,
+        noticeTurnId: -1,
+        noticeText,
+        message: summary,
+        source: 'provider',
+      });
       return;
     }
-    const code = codexErrorCode(err);
     this.host.kernel.ingest({
       kind: 'error',
-      turnId,
+      turnId: n.turnId,
       source: 'provider',
-      message,
-      ...(code ? { code } : {}),
-      ...(INCOMPLETE_RESPONSE_RE.test(message) || code === MODEL_NOT_FOUND_ERROR_INFO ? { transient: false } : {}),
+      message: n.message,
+      ...(n.code ? { code: n.code } : {}),
+      ...(INCOMPLETE_RESPONSE_RE.test(n.message) || n.code === MODEL_NOT_FOUND_ERROR_INFO ? { transient: false } : {}),
     });
   }
 
-  private onThreadSettingsUpdated(params: CodexJson): void {
-    const settings = params.threadSettings as CodexJson | undefined;
-    const model = settings?.model == null ? '' : String(settings.model);
+  private reconcileModel(model: string): void {
     const cur = this.host.getModelId();
     if (model && model !== cur) {
       log.info('engine.codex', 'thread model reconciled from settings frame', { from: cur, to: model });
@@ -385,202 +473,118 @@ export class CodexTurnStream {
     }
   }
 
-  private onItem(item: CodexJson | undefined, turnId: number, phase: 'started' | 'completed'): void {
+  private onDecodedItem(
+    item: CodexDecodedItem | undefined,
+    turnId: number,
+    phase: 'started' | 'completed',
+  ): void {
     if (!item) return;
-    const id = String(item.id ?? '');
-    const toolFrame = decodeCodexItemToToolFrame(item, turnId);
-    if (toolFrame) {
-      const { kind: _kind, ...upsertFrame } = toolFrame;
-      this.toolCards.emitUpsert(upsertFrame);
-      return;
-    }
-    switch (item.type) {
+    const started = phase === 'started';
+    switch (item.kind) {
+      case 'tool': {
+        if (item.trackBusy) {
+          const busyKey = `tool:${item.id}`;
+          if (started) this.busyAdd(busyKey);
+          else this.busyRemove(busyKey);
+        }
+        if (item.holdTool) {
+          if (started) this.host.holdTool(item.id);
+          else this.host.releaseTool(item.id);
+        }
+        const { kind: _kind, ...upsertFrame } = item.frame;
+        this.toolCards.emitUpsert(upsertFrame);
+        return;
+      }
       case 'userMessage': {
-        const clientId = String(item.clientId ?? '');
-        if (clientId && this.pendingSteerIds.delete(clientId)) {
-          this.host.emitSteerConfirmed(turnId, clientId);
+        if (item.clientId && this.pendingSteerIds.delete(item.clientId)) {
+          this.host.emitSteerConfirmed(turnId, item.clientId);
         }
         return;
       }
-      case 'collabToolCall':
-      case 'collabAgentToolCall':
-        this.subagents.handleCollabToolCall(item, id, turnId);
+      case 'collabToolCall': {
+        const busyKey = `tool:${item.id}`;
+        if (started) this.busyAdd(busyKey);
+        else this.busyRemove(busyKey);
+        this.subagents.handleCollabToolCall(item);
         return;
+      }
       case 'subAgentActivity':
         this.subagents.handleSubAgentActivity(item, turnId);
         return;
       case 'contextCompaction':
-        this.onContextCompactionItem(item, id, turnId, phase);
+        this.onContextCompactionItem(item.id, item.completed, turnId);
         return;
-      case 'plan': {
-        const text = String(item.text ?? '');
-        if (text.trim()) this.host.emitPlanDocument(turnId, text);
+      case 'plan':
+        if (item.text.trim()) this.host.emitPlanDocument(turnId, item.text);
         return;
-      }
-      default:
-        if (!KNOWN_IGNORED_ITEMS.has(String(item.type ?? ''))) {
-          compatAudit.record('codex', 'unknown-event', `item:${String(item.type ?? '')}`, item);
-        }
+      case 'ignored':
+      case 'unknown':
         return;
     }
   }
 
-  private onContextCompactionItem(item: CodexJson, id: string, turnId: number, phase: 'started' | 'completed'): void {
-    const completed = phase === 'completed' || item.status === 'completed';
-    if (this.host.isBackgroundTurnActive() && !this.backgroundIsCompact) {
+  private onContextCompactionItem(id: string, completed: boolean, turnId: number): void {
+    if (this.host.turnSettlement.isSpontaneous() && !this.backgroundIsCompact) {
       this.backgroundIsCompact = true;
-      this.compactCardSettled = false;
     }
     const compactTurnId =
-      this.host.isBackgroundTurnActive() && this.backgroundLocalTurnId ? this.backgroundLocalTurnId : turnId;
+      this.host.turnSettlement.isSpontaneous() && this.backgroundLocalTurnId ? this.backgroundLocalTurnId : turnId;
     if (!completed) {
-      if (this.compactBeforeUsed == null || this.compactCardId != null) {
+      if (!this.backgroundIsCompact || this.compactBeforeUsed == null || this.compaction.activeCard != null) {
         this.compactBeforeUsed = this.lastContextUsed || undefined;
       }
-      this.compactReportId = undefined;
-      this.compactCardId = id;
-      this.compactLocalTurnId = compactTurnId;
-      this.compactCardSettled = false;
-      this.toolCards.emitOpen(
-        {
-          turnId: compactTurnId,
-          toolCallId: id,
-          title: L('正在压缩上下文…', 'Compacting context…'),
-          toolKind: 'compact',
-          status: 'in_progress',
-        },
-        { mode: 'snapshot' },
-      );
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'started',
+        cardId: id,
+        compactionId: id,
+        turnId: compactTurnId,
+        isAuto: false,
+        ...(this.compactBeforeUsed !== undefined ? { tokensBefore: this.compactBeforeUsed } : {}),
+      });
       return;
     }
-    this.toolCards.emitSettle(
-      {
-        turnId: compactTurnId,
-        toolCallId: id,
-        title: L('已压缩上下文', 'Context compacted'),
-        toolKind: 'compact',
-        status: 'completed',
-      },
-      { mode: 'patch' },
-    );
-    this.compactReportId = id;
-    this.compactCardId = id;
-    this.compactLocalTurnId = compactTurnId;
-    this.compactCardSettled = true;
-  }
-
-  private endBackgroundTurn(turn: CodexJson | undefined): void {
-    this.host.onBackgroundTurnEnd();
-    const bgCodexId = this.backgroundCodexTurnId;
-    this.backgroundCodexTurnId = '';
-    if (this.host.getActiveCodexTurnId() && this.host.getActiveCodexTurnId() === bgCodexId) {
-      this.host.setActiveCodexTurnId('');
-    }
-    this.host.setCancelRequested(false);
-    const localTurn = this.backgroundLocalTurnId || this.host.getTurnId();
-    this.backgroundLocalTurnId = 0;
-    this.interactions.settleOpenQuestions('turn-end', { turnId: localTurn });
-    const status = String(turn?.status ?? 'completed');
-    const err = turn?.error as CodexJson | undefined;
-    if (status === 'failed' && err) {
-      const bgFailMessage = String(err.message ?? 'turn failed');
-      this.host.kernel.ingest({
-        kind: 'error',
-        turnId: localTurn,
-        source: 'provider',
-        message: bgFailMessage,
-        ...(INCOMPLETE_RESPONSE_RE.test(bgFailMessage) ? { transient: false } : {}),
-      });
-    }
-    const isCompact = this.backgroundIsCompact;
-    this.backgroundIsCompact = false;
-    const usage = settleUsageFromSnapshots(
-      this.latestTotalUsage,
-      this.lastTurnUsage,
-      this.bgUsageBaseline,
-      this.bgApiCalls,
-    );
-    const settledUsage: UsageInfo | undefined = isCompact ? applyCompactContextGuard(usage, this.compactBeforeUsed) : usage;
-    if (isCompact) {
-      const compactStatus = status === 'interrupted' && this.watchdogFiredTurnId === localTurn ? 'failed' : status;
-      this.settleCompactCardFallback(compactStatus, localTurn);
-    }
-    this.bgUsageBaseline = undefined;
-    this.host.kernel.emitTurnEnded({
-      turnId: localTurn,
-      stopReason: 'background',
-      backgroundKind: isCompact ? 'compact' : this.lastGoal?.status === 'active' ? undefined : 'goal-idle',
-      showStats: isCompact ? undefined : true,
-      usage: this.subagents.mergeSubagentUsage(settledUsage),
-      durationMs: this.turnDurationMs(turn),
-      backgroundPending: this.subagents.hasPendingBackground(),
+    this.compaction.submit({
+      kind: 'compaction.signal',
+      phase: 'completed',
+      cardId: id,
+      compactionId: id,
+      turnId: compactTurnId,
+      isAuto: false,
+      ...(this.compactBeforeUsed !== undefined ? { tokensBefore: this.compactBeforeUsed } : {}),
     });
-    if (!this.host.hasTurnDone() && !this.host.isDisposed()) {
-      this.host.kernel.setStatus('idle');
-    }
   }
 
   private settleCompactCardFallback(status: string, turnId: number): void {
-    if (this.compactCardSettled) return;
-    const cardId = this.compactReportId || this.compactCardId || undefined;
-    if (!cardId) {
-      this.compactBeforeUsed = undefined;
+    const activeCard = this.compaction.activeCard;
+    if (!activeCard) {
+      if (!this.compaction.currentState.pendingMetricEnrich) {
+        this.compactBeforeUsed = undefined;
+      }
       return;
     }
-    if (this.compactLocalTurnId != null && this.compactLocalTurnId !== turnId) return;
-    const ok = status === 'completed';
-    const failed = status === 'failed';
-    if (ok) {
-      log.warn('engine.codex', 'compaction card settled without completion frame', { turnId, cardId });
+    if (activeCard.turnId !== turnId) return;
+    const turnStatus: 'completed' | 'failed' | 'interrupted' =
+      status === 'failed' ? 'failed' : status === 'completed' ? 'completed' : 'interrupted';
+    if (turnStatus === 'completed') {
+      log.warn('engine.codex', 'compaction card settled without completion frame', {
+        turnId,
+        cardId: activeCard.cardId,
+      });
     }
-    this.toolCards.emitSettle(
-      {
-        turnId: this.compactLocalTurnId ?? turnId,
-        toolCallId: cardId,
-        title: ok
-          ? L('已压缩上下文', 'Context compacted')
-          : failed
-            ? L('上下文压缩失败', 'Context compaction failed')
-            : L('未发生压缩', 'No compaction happened'),
-        toolKind: 'compact',
-        status: ok ? 'completed' : failed ? 'failed' : 'canceled',
-      },
-      { mode: 'patch' },
-    );
-    this.compactCardSettled = true;
-    if (ok && this.compactReportId == null) this.compactReportId = cardId;
-  }
-
-  private trackToolHold(item: CodexJson | undefined, started: boolean): void {
-    if (!item) return;
-    if (item.type !== 'commandExecution' && item.type !== 'fileChange') return;
-    const id = String(item.id ?? '');
-    if (!id) return;
-    if (started) this.host.holdTool(id);
-    else this.host.releaseTool(id);
-  }
-
-  private trackBusy(item: CodexJson | undefined, started: boolean): void {
-    if (!item) return;
-    switch (item.type) {
-      case 'commandExecution':
-      case 'fileChange':
-      case 'mcpToolCall':
-      case 'collabToolCall':
-      case 'collabAgentToolCall': {
-        const key = `tool:${String(item.id ?? '')}`;
-        if (started) this.busyAdd(key);
-        else this.busyRemove(key);
-        return;
-      }
-      default:
-        return;
+    this.compaction.submit({
+      kind: 'compaction.control',
+      op: 'turn-ended',
+      turnId,
+      turnStatus,
+    });
+    if (turnStatus !== 'completed') {
+      this.compactBeforeUsed = undefined;
     }
   }
 
-  private turnDurationMs(turn: CodexJson | undefined): number | undefined {
-    const engineMs = Number(turn?.durationMs ?? 0);
-    if (engineMs > 0) return engineMs;
+  private turnDurationMs(engineMs?: number): number | undefined {
+    if (engineMs && engineMs > 0) return engineMs;
     return this.turnStartedAt ? Date.now() - this.turnStartedAt : undefined;
   }
 }

@@ -12,7 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, X, Zap } from 'lucide-react';
 
 import {
-  antigravityAccountAvailableChannels,
+  antigravityAccountModelChannels,
   antigravityChannelForModel,
   antigravityMultiAccountSupported,
   mergeAntigravityCatalogModels,
@@ -24,6 +24,7 @@ import {
   ANTIGRAVITY_WARMUP_CHANNELS,
   ANTIGRAVITY_WARMUP_PROMPT_MAX_LEN,
   DEFAULT_ANTIGRAVITY_WARMUP_PROMPT,
+  antigravityWarmupAccountTierLabels,
   antigravityWarmupChannelLabel,
   antigravityWarmupConfiguredAccounts,
   antigravityWarmupModelOptions,
@@ -156,7 +157,7 @@ export function AntigravityWarmupSection({
     }
 
     for (const acc of standbyAccounts) {
-      const accChannels = antigravityAccountAvailableChannels(acc);
+      const accChannels = antigravityAccountModelChannels(acc);
       const sig = `${acc.email ?? ''}|${accChannels ? [...accChannels].join(',') : ''}`;
       const prevSig = probedSlotsRef.current.get(acc.slot);
       if (prevSig === sig) continue;
@@ -259,11 +260,13 @@ export function AntigravityWarmupSection({
   );
 
   return (
-    <div className="mt-4">
+    <section data-settings-section>
       <div className="mb-2 flex items-center justify-between gap-3">
-        <div>
-          <div className="text-[11px] font-medium text-ink-faint">{t('antigravityWarmupTitle')}</div>
-          <div className="mt-0.5 text-[10px] leading-4 text-ink-faint">{t('antigravityWarmupHint')}</div>
+        <div className="min-w-0 flex-1">
+          <div data-settings-section-title className="text-[12px] font-semibold text-ink-soft">
+            {t('antigravityWarmupTitle')}
+          </div>
+          <div className="mt-0.5 text-[11px] leading-4 text-ink-faint">{t('antigravityWarmupHint')}</div>
         </div>
         <button
           type="button"
@@ -315,7 +318,7 @@ export function AntigravityWarmupSection({
                 e.currentTarget.blur();
               }
             }}
-            className="w-36 rounded-lg border border-line bg-bg-input px-2.5 py-1 text-ui text-ink placeholder:text-ink-faint focus:border-accent/50 focus:outline-none"
+            className="h-7 w-36 rounded-lg border border-line bg-bg-input px-2.5 text-ui text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
           />
         </SettingRow>
 
@@ -327,13 +330,10 @@ export function AntigravityWarmupSection({
               configuredAccounts.length === 0 ? (
                 <div className="text-[11px] text-ink-faint">{t('antigravityWarmupNeedAccount')}</div>
               ) : (
-                <div className="divide-y divide-line/60 overflow-hidden rounded-lg border border-line bg-bg-panel/30">
+                <div className="-mx-2 divide-y divide-line/40">
                   {configuredAccounts.map((acc) => {
                     const selected = warmup.slots.includes(acc.slot);
-                    const available = antigravityAccountAvailableChannels(acc);
-                    const tierSummary = available
-                      ? [...available].map((ch) => antigravityWarmupChannelLabel(ch)).join(' · ')
-                      : undefined;
+                    const tierSummary = antigravityWarmupAccountTierLabels(acc)?.join(' · ');
                     return (
                       <button
                         key={acc.slot}
@@ -341,7 +341,7 @@ export function AntigravityWarmupSection({
                         role="checkbox"
                         aria-checked={selected}
                         onClick={() => toggleSlot(acc.slot)}
-                        className="flex w-full items-center gap-2.5 px-3 py-2 text-left transition hover:bg-bg-hover"
+                        className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition hover:bg-bg-hover"
                       >
                         <span
                           className={`flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded border transition ${
@@ -380,94 +380,95 @@ export function AntigravityWarmupSection({
             }
           />
         )}
-      </SettingGroup>
 
-      <div className="mt-3 mb-1.5 text-[11px] font-medium text-ink-faint">
-        {t('antigravityWarmupChannels')}
-      </div>
-      <SettingGroup>
-        {ANTIGRAVITY_WARMUP_CHANNELS.map((channel) => {
-          const chCfg = warmup.channels[channel] ?? { enabled: true };
-          const bucketModels = antigravityWarmupModelOptions(allModels, channel);
-          const modelItems = withCurrent(
-            [{ value: '', label: t('antigravityWarmupModelAuto') }, ...bucketModels],
-            chCfg.modelId ?? '',
-            (value) => ({ value, label: value }),
-            '',
-          );
-          const resolved = resolveWarmupChannelSelection(chCfg, allModels, channel);
-          const efforts = resolved?.efforts ?? [];
-          const effortChoices =
-            chCfg.effort && !efforts.includes(chCfg.effort) ? [chCfg.effort, ...efforts] : efforts;
-          const label = antigravityWarmupChannelLabel(channel);
+        <div className="px-4 py-3">
+          <div className="mb-2.5 text-ui font-medium text-ink">{t('antigravityWarmupChannels')}</div>
+          <div className="divide-y divide-line/40">
+            {ANTIGRAVITY_WARMUP_CHANNELS.map((channel) => {
+              const chCfg = warmup.channels[channel] ?? { enabled: true };
+              const bucketModels = antigravityWarmupModelOptions(allModels, channel);
+              const modelItems = withCurrent(
+                [{ value: '', label: t('antigravityWarmupModelAuto') }, ...bucketModels],
+                chCfg.modelId ?? '',
+                (value) => ({ value, label: value }),
+                '',
+              );
+              const resolved = resolveWarmupChannelSelection(chCfg, allModels, channel);
+              const efforts = resolved?.efforts ?? [];
+              const effortChoices =
+                chCfg.effort && !efforts.includes(chCfg.effort) ? [chCfg.effort, ...efforts] : efforts;
+              const label = antigravityWarmupChannelLabel(channel);
 
-          return (
-            <div key={channel} className="px-4 py-2.5">
-              <div className="flex items-center justify-between gap-4">
-                <div className="text-ui font-medium text-ink">{label}</div>
-                <Toggle
-                  checked={chCfg.enabled}
-                  ariaLabel={`${label} · ${t('antigravityWarmupChannelEnabled')}`}
-                  onChange={(enabled) => commit({ channels: { [channel]: { enabled } } })}
-                />
-              </div>
-
-              {chCfg.enabled && (
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <div className="min-w-0 flex-1">
-                    <Select
-                      aria-label={`${label} · ${t('antigravityWarmupModel')}`}
-                      value={chCfg.modelId ?? ''}
-                      items={modelItems}
-                      searchPlaceholder={t('ocSearchModel')}
-                      emptyText={t('ocNoMatch')}
-                      onChange={(modelId) => {
-                        commit({ channels: { [channel]: { modelId, effort: '' } } });
-                      }}
-                      className="w-full"
+              return (
+                <div key={channel} className="py-2 first:pt-0 last:pb-0">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-2 sm:flex-nowrap">
+                    <span className="w-28 shrink-0 text-[12px] font-medium text-ink-soft">{label}</span>
+                    {chCfg.enabled ? (
+                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                        <div className="min-w-0 flex-1">
+                          <Select
+                            aria-label={`${label} · ${t('antigravityWarmupModel')}`}
+                            value={chCfg.modelId ?? ''}
+                            items={modelItems}
+                            searchPlaceholder={t('ocSearchModel')}
+                            emptyText={t('ocNoMatch')}
+                            onChange={(modelId) => {
+                              commit({ channels: { [channel]: { modelId, effort: '' } } });
+                            }}
+                            className="h-7 w-full rounded-lg border border-line bg-bg-input px-2.5 text-[11.5px] text-ink-soft outline-none transition hover:border-line-strong focus:border-accent"
+                          />
+                        </div>
+                        <div className="w-28 shrink-0">
+                          <Select
+                            aria-label={`${label} · ${t('antigravityWarmupEffort')}`}
+                            value={chCfg.effort ?? ''}
+                            disabled={effortChoices.length === 0}
+                            onChange={(effort) => {
+                              commit({ channels: { [channel]: { effort } } });
+                            }}
+                            className="h-7 w-full rounded-lg border border-line bg-bg-input px-2.5 text-[11.5px] text-ink-soft outline-none transition hover:border-line-strong focus:border-accent disabled:cursor-default disabled:opacity-45"
+                          >
+                            <option value="">{t('antigravityWarmupEffortDefault')}</option>
+                            {effortChoices.map((ef) => (
+                              <option key={ef} value={ef}>
+                                {effortLabel(ef)}
+                              </option>
+                            ))}
+                          </Select>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex-1" />
+                    )}
+                    <Toggle
+                      checked={chCfg.enabled}
+                      ariaLabel={`${label} · ${t('antigravityWarmupChannelEnabled')}`}
+                      onChange={(enabled) => commit({ channels: { [channel]: { enabled } } })}
                     />
                   </div>
-                  <div className="w-36 shrink-0">
-                    <Select
-                      aria-label={`${label} · ${t('antigravityWarmupEffort')}`}
-                      value={chCfg.effort ?? ''}
-                      disabled={effortChoices.length === 0}
-                      onChange={(effort) => {
-                        commit({ channels: { [channel]: { effort } } });
-                      }}
-                      className="w-full"
-                    >
-                      <option value="">{t('antigravityWarmupEffortDefault')}</option>
-                      {effortChoices.map((ef) => (
-                        <option key={ef} value={ef}>
-                          {effortLabel(ef)}
-                        </option>
-                      ))}
-                    </Select>
-                  </div>
-                </div>
-              )}
 
-              {chCfg.enabled && bucketModels.length === 0 && (
-                <div className="mt-1.5 text-[10px] leading-4 text-ink-faint">
-                  {t('antigravityWarmupNoBucketModels')}
+                  {chCfg.enabled && bucketModels.length === 0 && (
+                    <div className="mt-1.5 text-[10px] leading-4 text-ink-faint sm:pl-[124px]">
+                      {t('antigravityWarmupNoBucketModels')}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-          );
-        })}
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 bg-bg-panel/50 px-4 py-2">
+          <span className="min-w-0 truncate text-[11px] leading-4 text-ink-faint">{statusLine}</span>
+          <button
+            type="button"
+            onClick={() => setResultsOpen(true)}
+            className="inline-flex h-6 shrink-0 items-center rounded-md border border-line bg-bg-panel px-2.5 text-[11px] font-medium text-ink-soft transition hover:border-accent/40 hover:bg-bg-hover hover:text-ink"
+          >
+            {t('antigravityWarmupResultsButton')}
+          </button>
+        </div>
       </SettingGroup>
-
-      <div className="mt-2 flex items-center justify-between gap-3 px-1">
-        <span className="min-w-0 truncate text-[10.5px] leading-4 text-ink-faint">{statusLine}</span>
-        <button
-          type="button"
-          onClick={() => setResultsOpen(true)}
-          className="inline-flex h-6 shrink-0 items-center rounded-lg border border-line bg-bg-panel px-2.5 text-[10.5px] font-medium text-ink-soft transition hover:border-accent/40 hover:bg-bg-hover hover:text-ink"
-        >
-          {t('antigravityWarmupResultsButton')}
-        </button>
-      </div>
 
       <DialogFrame
         open={resultsOpen}
@@ -488,7 +489,7 @@ export function AntigravityWarmupSection({
             type="button"
             onClick={() => setResultsOpen(false)}
             aria-label={t('close')}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
             <X size={14} />
           </button>
@@ -549,6 +550,6 @@ export function AntigravityWarmupSection({
           )}
         </div>
       </DialogFrame>
-    </div>
+    </section>
   );
 }

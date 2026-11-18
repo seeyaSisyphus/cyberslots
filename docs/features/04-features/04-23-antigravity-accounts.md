@@ -66,3 +66,19 @@
 - **关键文件**：`src/shared/antigravity.ts`、`src/shared/antigravity.test.ts`、`src/renderer/src/components/AntigravityAccountsCard.tsx`、`mobile/src/components/settings/AntigravityAccounts.tsx`、`mobile/src/i18n/{types,zh,en}.ts`、`src/renderer/src/i18n/domains/antigravity.ts`。
 - **测试与验证** —— 定向 `npx vitest run src/shared/antigravity.test.ts mobile/src/components/settings/AntigravityAccounts.test.tsx src/renderer/src/components/AntigravityAccountsCard.test.tsx test/i18nParity.test.ts` **4 文件 / 34 例全绿**（新增锚点：摘要的通道序 / 窗口序 / 去重 / 色阶阈值与空数组兜底、`✓ 当前使用` 为非按钮文本、`切换` 按钮触发 `antigravity.accountSelect`、`⋯` 菜单默认不渲染「退出登录」且展开后可见、展开后点击触发原地二次确认、Esc 关闭菜单、单账号平台不出现 `⋯` 与 `切换`）；`tsc --noEmit -p tsconfig.web.json` 与 `-p mobile/tsconfig.json` 双配置零错误；`hooks-guard` / `ui-guard` / `check-reuse` / `airspace-guard` / `agents-md check` / `contract-verify` 全通过。按契约 417 **未跑全量**。
 - **待用户实测**：设置 → 引擎 → Antigravity 账号池，每个已登录账号应直接列出三通道 `5h/7d` 百分比（余量低的显红 / 显琥珀）；当前账号显示无框 `✓ 当前使用`、其余显示 `切换` 按钮；「退出登录」默认隐藏在 `⋯` 内，点开后在该行原地出现确认框，取消不生效、确认才退出。
+
+## 2026-11-17：桌面端设置信息架构重整与登录交互收口
+
+**判据**：属**功能优化 + 功能设计遗漏补齐**。用户连续两轮反馈桌面端「设置 → 引擎 → Antigravity」的层级与操作位置：基础配置、账号池、周限额预热、自动切号与模型目录全塞在同一个外框卡片里，边框套边框最多 4–5 层；「模型目录」只显示探针条数，对日常配置没有信息价值；登录地址用多行 `textarea`，复制按钮在下方；授权码输入与「取消 / 提交登录」按钮分行散排；退出登录的二次确认按钮落在左侧。判据：设置页此前按「先有控件、后加区块」堆叠，未把基础配置 / 账号池 / 预热建模为平级模块，属**信息架构优化**；登录面板只规划了「字段逐行堆叠」，未按「单行 URL + 右侧动作」「输入框 + 右侧动作」设计，属**交互设计遗漏**；Linux 登录弹系统浏览器错误窗属**实现缺陷**（登录环境只设了 `BROWSER=/bin/true`，而 `agy acp --login` 实际忽略 `$BROWSER`、直接调用 `xdg-open`）。
+
+**实现**：
+
+- **三模块平级（`src/renderer/src/components/SettingsAntigravity.tsx`）** —— `AntigravityConfigCard` 改为 `space-y-5`：基础配置卡 + `<AntigravityAccountsCard>` + `<AntigravityWarmupSection>` 三个独立块。基础卡仅保留引擎状态、说明、`CLI 路径`，以及底部用 `border-t border-line/60` 细线分隔的「额度耗尽自动切号（风险自担）」行（保留 `ⓘ` 说明与 `data-settings-row` 搜索属性），不再套内层边框。
+- **移除「模型目录」区块** —— 设置页不再渲染「N 个模型（来自 ACP 只读探针）」与「刷新模型目录」按钮；目录仍在组件挂载时后台按需加载（`loadAntigravityCatalog(false)`），仅供预热桶模型选择与默认模型使用。
+- **账号池独立（`src/renderer/src/components/AntigravityAccountsCard.tsx`）** —— 改为 `<section data-settings-section>`：标题 / 说明 /「添加槽位 / 刷新」在框外，内容只保留一层 `<SettingGroup>`；`>6` 槽位仍启用 `max-h-[420px] overflow-y-auto`。
+- **登录面板单行化（同上）** —— 授权 URL 从 `textarea` 改为 `input[readonly]`（`h-7 min-w-0 flex-1`），「复制登录 URL」按钮移至同一行右侧（`shrink-0 whitespace-nowrap`）；授权码输入框占满剩余宽度，右侧按「取消 → 提交登录」顺序排列；`finishing` 状态隐藏输入后仍保留右对齐的「取消」。
+- **确认区右对齐（同上）** —— `logoutSlot` / `removeSlot` 的原地二次确认容器统一 `justify-end`，「取消」在左、「确认退出 / 确认移除」在右。
+- **Linux 登录副作用拦截（`src/main/providers/antigravity/accountLogin.ts`）** —— 新增 `prepareLoginEnvironment`：仅在 `process.platform === 'linux'` 时为 `--login` 子进程在临时目录写入空操作 `xdg-open`（`#!/bin/sh` + `exit 0`，0755），并把该目录放到 `PATH` 首位；授权 URL 仍照常从 stdout/stderr 解析给 UI。`finish()`、spawn 同步异常与临时目录创建失败均走清理 / 回退，进程结束后删除临时目录。
+- **关键文件**：`src/renderer/src/components/SettingsAntigravity.tsx`、`src/renderer/src/components/AntigravityAccountsCard.tsx`、`src/main/providers/antigravity/accountLogin.ts`。
+- **测试与验证** —— 定向 `npx vitest run src/renderer/src/components/AntigravityAccountsCard.test.tsx src/renderer/src/components/AntigravityWarmupSection.test.tsx src/main/providers/antigravity/accountLogin.test.ts` **3 文件 / 23 例全绿**（锚点：只读单行 URL 与复制按钮同父级、授权码行 `input → 取消 → 提交登录` 的 DOM 顺序、退出确认 `justify-end`、无「模型目录 / 来自 ACP 只读探针」文本、两个 `data-settings-section` 且自动切号行不在其中、Linux 登录 PATH 首位为空操作 `xdg-open` 且结束后临时目录清理）；`tsc --noEmit -p tsconfig.node.json`、`-p tsconfig.web.json`、`npm run typecheck:tests` 通过；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` 通过；本轮 7 个改动文件 `npx oxlint` 0 警告 0 错误。按契约 417 **未跑全量**。
+- **待用户实测**：设置 → 引擎 → Antigravity：基础卡只含状态 / CLI 路径 / 自动切号细线行，无「模型目录」；账号池与预热各自独立成块且只有一层外框；点「登录」后 URL 为单行、复制按钮在右，授权码行按钮在右，Linux 不再弹「无法执行默认网络浏览器」系统窗；「⋯ → 退出登录」确认按钮右对齐。

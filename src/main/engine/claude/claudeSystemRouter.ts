@@ -10,28 +10,52 @@ import { truncateOneLine } from '@shared/text';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import { formatCompactionTitle } from '../compactionFormat';
 import { parseContextOverflowError } from '../contextOverflowError';
-import type { CanonicalFrameSink } from '../ir';
+import {
+  CompactionKernelController,
+  RetryKernelController,
+  type CanonicalFrameSink,
+  type CompactionKernelProfile,
+  type RetryKernelProfile,
+} from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { buildToolContent } from '../toolCard';
+import { API_ERROR_NOTICE_THRESHOLD } from './claudeWire';
+
+const DEFAULT_CLAUDE_COMPACTION_PROFILE: CompactionKernelProfile = {
+  mode: 'prompt-command',
+  autoTriggersSpontaneousTurn: false,
+  noopMeansCancel: true,
+  requiresProjectionRefreshAfter: false,
+  openCardMode: 'snapshot',
+  settleCardMode: 'patch',
+  reuseCardWithinTurn: true,
+};
+
+const DEFAULT_CLAUDE_RETRY_PROFILE: RetryKernelProfile = {
+  ownership: 'hybrid',
+  maxEngineAttempts: 3,
+  supportsCancelRetry: false,
+  retryableStopReasons: ['error'],
+  emitsRetryFrames: false,
+  noticeMode: 'threshold',
+  noticeThreshold: API_ERROR_NOTICE_THRESHOLD,
+  settleOpenOnTurnEnd: false,
+};
 import type { ClaudeAgentInit } from './claudeAgentInit';
 import type { ClaudeControlPlane } from './claudeControlPlane';
 import type { ClaudeGoalRuntime } from './claudeGoalRuntime';
 import type { ClaudeMessageRouter } from './claudeMessageRouter';
 import type { ClaudeSubagents } from './claudeSubagents';
-import { API_ERROR_NOTICE_THRESHOLD, num, readCompactTokens, str } from './claudeWire';
+import type { ClaudeDecodedSystemEvent } from './claudeWireDecoder';
 import type { ClaudeWorkflows } from './claudeWorkflows';
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
-}
-
 const TUI_ONLY_COMMANDS = new Set(['color', 'theme', 'config', 'heapdump', 'team-onboarding']);
 
 export interface ClaudeSystemRouterHost {
   readonly ingest: CanonicalFrameSink;
   readonly toolCards: ToolCardController;
+  readonly compactionProfile?: CompactionKernelProfile;
+  readonly retryProfile?: RetryKernelProfile;
   readonly agentInit: ClaudeAgentInit;
   readonly controlPlane: ClaudeControlPlane;
   readonly goalRuntime: ClaudeGoalRuntime;
@@ -52,174 +76,218 @@ export interface ClaudeSystemRouterHost {
 
 export class ClaudeSystemRouter {
   requestInFlight = false;
-  consecutiveApiErrors = 0;
-  autoCompactFailureTurnId: number | undefined;
-  apiRetryNoticeSent = false;
   preemptedTurn = false;
   compactTurnActive = false;
-  compactPromptActive = false;
-  compactStatusSeen = false;
-  compactCardSettled = true;
+  readonly compaction: CompactionKernelController;
+  readonly retry: RetryKernelController;
 
-  constructor(private readonly host: ClaudeSystemRouterHost) {}
+  constructor(private readonly host: ClaudeSystemRouterHost) {
+    this.compaction = new CompactionKernelController(
+      host.compactionProfile ?? DEFAULT_CLAUDE_COMPACTION_PROFILE,
+      host.ingest,
+      { cardPrefix: 'compact', autoCardPrefix: 'auto-compact' },
+    );
+    this.retry = new RetryKernelController(
+      host.retryProfile ?? DEFAULT_CLAUDE_RETRY_PROFILE,
+      host.ingest,
+    );
+  }
+
+  get consecutiveApiErrors(): number {
+    return this.retry.currentState.consecutiveFailures;
+  }
+
+  get apiRetryNoticeSent(): boolean {
+    return this.retry.currentState.thresholdNoticed;
+  }
+
+  get compactPromptActive(): boolean {
+    return this.compaction.isManualPromptActive;
+  }
+
+  set compactPromptActive(active: boolean) {
+    if (active) {
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'requested',
+        turnId: this.host.getTurnId(),
+      });
+    } else {
+      this.compaction.submit({
+        kind: 'compaction.control',
+        op: 'turn-ended',
+        turnId: this.host.getTurnId(),
+        turnStatus: 'canceled',
+      });
+    }
+  }
+
+  get compactStatusSeen(): boolean {
+    return this.compaction.currentState.manualStatusSeen;
+  }
+
+  get compactCardSettled(): boolean {
+    return !this.compaction.activeCard;
+  }
+
+  startManualCompactPrompt(active: boolean, turnId: number): void {
+    if (active) {
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'requested',
+        turnId,
+      });
+    } else {
+      this.compaction.submit({
+        kind: 'compaction.control',
+        op: 'turn-ended',
+        turnId,
+        turnStatus: 'canceled',
+      });
+    }
+  }
+
+  finishManualCompactTurn(stopReason: string, turnId: number): void {
+    const turnStatus: 'failed' | 'interrupted' | 'completed' =
+      stopReason === 'error' ? 'failed' : stopReason === 'interrupted' ? 'interrupted' : 'completed';
+    this.compaction.submit({
+      kind: 'compaction.control',
+      op: 'turn-ended',
+      turnId,
+      turnStatus,
+    });
+  }
 
   resetOnTurnStart(): void {
-    this.apiRetryNoticeSent = false;
-    this.consecutiveApiErrors = 0;
+    this.retry.submit({ kind: 'retry.control', op: 'turn-started' });
     this.preemptedTurn = false;
     this.requestInFlight = false;
   }
 
   resetOnInjectedTurnStart(): void {
-    this.apiRetryNoticeSent = false;
-    this.consecutiveApiErrors = 0;
+    this.retry.submit({ kind: 'retry.control', op: 'turn-started' });
     this.preemptedTurn = false;
   }
 
   resetOnProgressFrame(): void {
     this.requestInFlight = false;
-    this.consecutiveApiErrors = 0;
+    this.retry.submit({ kind: 'retry.control', op: 'progress' });
   }
 
   resetOnConversationReset(): void {
-    if (this.compactStatusSeen && !this.compactCardSettled) {
-      this.host.toolCards.emitSingle({
-        turnId: this.host.getTurnId(),
-        toolCallId: this.host.goalRuntime.compactCardIdFor(),
-        mode: 'patch',
-        title: L('压缩已中止', 'Compaction cancelled'),
-        toolKind: 'compact',
-        status: 'canceled',
-      });
-    }
+    this.compaction.submit({
+      kind: 'compaction.control',
+      op: 'conversation-reset',
+      turnId: this.host.getTurnId(),
+      clearFailedAutoTurns: true,
+    });
+    this.retry.submit({ kind: 'retry.control', op: 'reset' });
     this.requestInFlight = false;
-    this.consecutiveApiErrors = 0;
-    this.apiRetryNoticeSent = false;
     this.preemptedTurn = false;
-    this.compactPromptActive = false;
-    this.compactStatusSeen = false;
-    this.compactCardSettled = true;
   }
 
   dispose(): void {
     this.requestInFlight = false;
   }
 
-  handleSystem(ev: Record<string, unknown>): void {
-    const subtype = String(ev.subtype ?? '');
-    this.host.captureSession(ev.session_id);
-    if (subtype === 'command_lifecycle') {
-      this.host.controlPlane.handleCommandLifecycle(ev);
-      return;
-    }
-    if (subtype === 'active_goal') {
-      this.host.goalRuntime.handleActiveGoal(ev);
-      return;
-    }
-    if (subtype === 'api_retry' || subtype === 'api_error') {
-      this.handleApiRetryFrame(subtype, ev);
-      return;
-    }
-    if (subtype === 'turn_preempted') {
-      this.preemptedTurn = true;
-      log.info('engine.claude', 'turn preempted by rapid follow-up', {
-        turnId: this.host.getTurnId(),
-        reason: String(ev.reason ?? ''),
-        preemptedBy: String(ev.preempted_by_uuid ?? ''),
-        preemptedCount: Array.isArray(ev.preempted_message_uuids) ? ev.preempted_message_uuids.length : 0,
-      });
-      return;
-    }
-    if (subtype === 'status' && ev.status === 'requesting') this.requestInFlight = true;
-    if (subtype === 'init') {
-      this.handleInitFrame(ev);
-    }
-    if (!this.compactPromptActive && subtype === 'status' && ev.compact_result === 'failed') {
-      this.handleAutoCompactFailed(ev);
-      return;
-    }
-    if (subtype === 'status' && this.compactPromptActive) {
-      this.handleManualCompactStatus(ev);
-      return;
-    }
-    if ((subtype === 'compact_boundary' || subtype === 'compact_result') && this.compactPromptActive) {
-      this.handleCompactBoundary(ev, false);
-      this.compactCardSettled = true;
-      return;
-    }
-    if (!this.compactPromptActive && (subtype === 'compact_boundary' || subtype === 'compact_result')) {
-      this.handleCompactBoundary(ev, true);
-      return;
-    }
-    if (subtype === 'task_started') {
-      this.handleTaskStarted(ev);
-      return;
-    }
-    if (subtype === 'task_progress') {
-      this.host.workflows.handleWorkflowTaskProgress(ev);
-      return;
-    }
-    if (subtype === 'task_notification') {
-      if (this.host.workflows.isWorkflowTask(ev)) {
-        this.host.workflows.handleWorkflowTaskNotification(ev);
+  handleSystem(ev: ClaudeDecodedSystemEvent, sessionId?: string): void {
+    this.host.captureSession(sessionId);
+    switch (ev.subtype) {
+      case 'command_lifecycle':
+        this.host.controlPlane.handleCommandLifecycle(ev.payload);
         return;
-      }
-      this.host.subagents.handleTaskNotification(ev);
-      return;
-    }
-    if (subtype === 'notification') {
-      if (ev.key === 'stop-hook-error' && this.host.goalRuntime.goal?.status === 'active') {
-        if (!this.host.goalRuntime.recordStopHookFailure()) return;
-        log.warn('engine.claude', 'stop hook error while goal active — continuation may not work');
-        this.host.ingest({
-          kind: 'system.notice',
-          turnId: -1,
-          text: L(
-            '⚠ 引擎 Stop hook 报错，目标的自动续跑可能失效（常见于评估小模型不被当前代理支持）。',
-            '⚠ Engine Stop hook error — automatic goal continuation may not work (often the evaluator model is unsupported by the proxy).',
-          ),
+      case 'active_goal':
+        this.host.goalRuntime.handleActiveGoal(ev.payload);
+        return;
+      case 'api_retry':
+      case 'api_error':
+        this.handleApiRetryFrame(ev);
+        return;
+      case 'turn_preempted':
+        this.preemptedTurn = true;
+        log.info('engine.claude', 'turn preempted by rapid follow-up', {
+          turnId: this.host.getTurnId(),
+          reason: ev.reason,
+          preemptedBy: ev.preemptedBy,
+          preemptedCount: ev.preemptedCount,
         });
-      }
-      return;
+        return;
+      case 'init':
+        this.handleInitFrame(ev);
+        return;
+      case 'status':
+        if (ev.status === 'requesting') this.requestInFlight = true;
+        if (!this.compactPromptActive && ev.compactResult === 'failed') {
+          this.handleAutoCompactFailed(ev.compactError ?? '');
+          return;
+        }
+        if (this.compactPromptActive) {
+          this.handleManualCompactStatus(ev);
+        }
+        return;
+      case 'compact_boundary':
+      case 'compact_result':
+        this.handleCompactBoundary(ev.preTokens, ev.postTokens, !this.compactPromptActive);
+        return;
+      case 'task_started':
+        this.handleTaskStarted(ev);
+        return;
+      case 'task_progress':
+        this.host.workflows.handleWorkflowTaskProgress(ev);
+        return;
+      case 'task_notification':
+        if (this.host.workflows.isWorkflowTask(ev)) {
+          this.host.workflows.handleWorkflowTaskNotification(ev);
+          return;
+        }
+        this.host.subagents.handleTaskNotification(ev);
+        return;
+      case 'notification':
+        if (ev.key === 'stop-hook-error' && this.host.goalRuntime.goal?.status === 'active') {
+          if (!this.host.goalRuntime.recordStopHookFailure()) return;
+          log.warn('engine.claude', 'stop hook error while goal active — continuation may not work');
+          this.host.ingest({
+            kind: 'system.notice',
+            turnId: -1,
+            text: L(
+              '⚠ 引擎 Stop hook 报错，目标的自动续跑可能失效（常见于评估小模型不被当前代理支持）。',
+              '⚠ Engine Stop hook error — automatic goal continuation may not work (often the evaluator model is unsupported by the proxy).',
+            ),
+          });
+        }
+        return;
+      case 'other':
+        return;
     }
   }
 
-  private handleApiRetryFrame(subtype: string, ev: Record<string, unknown>): void {
-    const attempt = num(ev.attempt);
-    this.consecutiveApiErrors =
-      attempt !== undefined && attempt > 0
-        ? Math.max(this.consecutiveApiErrors + 1, attempt)
-        : this.consecutiveApiErrors + 1;
-    const rawErr = ev.error;
-    const errRec = asRecord(rawErr);
-    const errText =
-      typeof rawErr === 'string'
-        ? rawErr
-        : errRec
-          ? String(errRec.message ?? JSON.stringify(rawErr))
-          : String(ev.message ?? '');
-    log.warn('engine.claude', 'api retry frame', {
-      subtype,
-      count: this.consecutiveApiErrors,
-      attempt,
-      maxRetries: num(ev.max_retries),
-      retryDelayMs: num(ev.retry_delay_ms),
-      errorStatus: num(ev.error_status),
-      error: errText.slice(0, 200),
+  private handleApiRetryFrame(
+    ev: Extract<ClaudeDecodedSystemEvent, { subtype: 'api_retry' | 'api_error' }>,
+  ): void {
+    const attempt = ev.attempt;
+    const res = this.retry.submit({
+      kind: 'retry.signal',
+      phase: 'scheduled',
+      turnId: this.host.getTurnId(),
+      ...(attempt !== undefined ? { attempt } : {}),
+      ...(ev.maxRetries !== undefined ? { maxAttempts: ev.maxRetries } : {}),
+      ...(ev.retryDelayMs !== undefined ? { delayMs: ev.retryDelayMs } : {}),
+      message: ev.errorText,
+      source: 'provider',
     });
-    if (!this.apiRetryNoticeSent && this.consecutiveApiErrors >= API_ERROR_NOTICE_THRESHOLD) {
-      this.apiRetryNoticeSent = true;
-      this.host.ingest({
-        kind: 'system.notice',
-        turnId: this.host.getTurnId(),
-        text: L('引擎连续请求失败，正在自动重试…', 'The engine is retrying after repeated request failures…'),
-      });
-    }
+    log.warn('engine.claude', 'api retry frame', {
+      subtype: ev.subtype,
+      count: res.state.consecutiveFailures,
+      attempt,
+      maxRetries: ev.maxRetries,
+      retryDelayMs: ev.retryDelayMs,
+      errorStatus: ev.errorStatus,
+      error: ev.errorText.slice(0, 200),
+    });
   }
 
-  private handleInitFrame(ev: Record<string, unknown>): void {
-    const rawCaps = Array.isArray(ev.capabilities) ? ev.capabilities : [];
-    this.host.setEngineCapabilities(new Set(rawCaps.map((c) => String(c)).filter((c) => c.length > 0)));
+  private handleInitFrame(ev: Extract<ClaudeDecodedSystemEvent, { subtype: 'init' }>): void {
+    this.host.setEngineCapabilities(new Set(ev.capabilities));
     this.host.agentInit.auditInitSurface(ev);
     if (
       !this.host.isPromptActive() &&
@@ -236,14 +304,11 @@ export class ClaudeSystemRouter {
       this.host.subagents.settleBackgroundOnContinuation();
     }
     this.host.clearOwnSessionId();
-    const resolved = str(ev.model);
-    if (resolved) this.host.setResolvedModel(resolved);
-    this.host.agentInit.reportMcpStatus(ev.mcp_servers, ev.mcp_server_errors);
-    const slashRaw = Array.isArray(ev.slash_commands) ? ev.slash_commands : [];
-    const skillsRaw = Array.isArray(ev.skills) ? ev.skills : [];
-    const cmds = [...slashRaw, ...skillsRaw]
-      .map((c) => String(c))
-      .filter((n) => !TUI_ONLY_COMMANDS.has(n) && !n.startsWith('__'));
+    if (ev.model) this.host.setResolvedModel(ev.model);
+    this.host.agentInit.reportMcpStatus(ev.mcpFailedServers, ev.mcpInvalidErrors);
+    const cmds = [...ev.slashCommands, ...ev.skills].filter(
+      (n) => !TUI_ONLY_COMMANDS.has(n) && !n.startsWith('__'),
+    );
     const unique = [...new Set(cmds)];
     if (unique.length) {
       this.host.ingest({
@@ -253,19 +318,17 @@ export class ClaudeSystemRouter {
     }
   }
 
-  private handleAutoCompactFailed(ev: Record<string, unknown>): void {
+  private handleAutoCompactFailed(errText: string): void {
     const turnId = this.host.getTurnId();
-    if (this.autoCompactFailureTurnId === turnId) return;
-    this.autoCompactFailureTurnId = turnId;
-    this.host.toolCards.emitSingle({
+    const res = this.compaction.submit({
+      kind: 'compaction.signal',
+      phase: 'failed',
+      isAuto: true,
       turnId,
-      toolCallId: this.host.goalRuntime.autoCompactCardIdFor(),
-      mode: 'patch',
       title: L('自动压缩失败', 'Auto-compaction failed'),
-      toolKind: 'compact',
-      status: 'failed',
+      reason: errText,
     });
-    const errText = String(ev.compact_error ?? '');
+    if (res.dedupSkipped) return;
     const overflow = parseContextOverflowError(errText);
     if (overflow?.used !== undefined) this.host.recordCompactOverflowTokens(overflow.used);
     log.warn('engine.claude', 'auto compact failed — card settled as failed', {
@@ -276,30 +339,25 @@ export class ClaudeSystemRouter {
     });
   }
 
-  private handleManualCompactStatus(ev: Record<string, unknown>): void {
+  private handleManualCompactStatus(ev: Extract<ClaudeDecodedSystemEvent, { subtype: 'status' }>): void {
     const turnId = this.host.getTurnId();
-    if (ev.status === 'compacting' && !this.compactStatusSeen) {
-      this.compactStatusSeen = true;
-      this.compactCardSettled = false;
-      this.host.toolCards.emitOpen({
+    if (ev.status === 'compacting' && !this.compaction.currentState.manualStatusSeen) {
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'started',
+        isAuto: false,
         turnId,
-        toolCallId: this.host.goalRuntime.compactCardIdFor(),
-        mode: 'snapshot',
-        title: L('正在压缩上下文…', 'Compacting context…'),
-        toolKind: 'compact',
-        status: 'in_progress',
       });
-    } else if (ev.compact_result === 'failed') {
-      this.compactCardSettled = true;
-      this.host.toolCards.emitSingle({
+    } else if (ev.compactResult === 'failed') {
+      this.compaction.submit({
+        kind: 'compaction.signal',
+        phase: 'failed',
+        isAuto: false,
         turnId,
-        toolCallId: this.host.goalRuntime.compactCardIdFor(),
-        mode: 'patch',
         title: L('上下文压缩失败', 'Context compaction failed'),
-        toolKind: 'compact',
-        status: 'failed',
+        reason: ev.compactError,
       });
-      const errText = String(ev.compact_error ?? '');
+      const errText = ev.compactError ?? '';
       const overflow = parseContextOverflowError(errText);
       if (overflow?.used !== undefined) this.host.recordCompactOverflowTokens(overflow.used);
       log.warn('engine.claude', 'manual /compact failed — card settled as failed, true usage fed back', {
@@ -311,40 +369,34 @@ export class ClaudeSystemRouter {
     }
   }
 
-  private handleCompactBoundary(ev: Record<string, unknown>, auto: boolean): void {
-    const { pre, post } = readCompactTokens(ev);
-    let title = auto
-      ? L('已自动压缩上下文', 'Context auto-compacted')
-      : L('已压缩上下文', 'Context compacted');
-    if (pre != null && post != null) {
-      const t = formatCompactionTitle(pre, post, this.host.goalRuntime.lastContextSize || undefined, auto);
-      title = L(t.zh, t.en);
-    }
-    this.host.toolCards.emitSingle({
+  private handleCompactBoundary(pre: number | undefined, post: number | undefined, auto: boolean): void {
+    const contextMax = this.host.goalRuntime.lastContextSize || undefined;
+    this.compaction.submit({
+      kind: 'compaction.signal',
+      phase: 'completed',
+      isAuto: auto,
       turnId: this.host.getTurnId(),
-      toolCallId: auto ? this.host.goalRuntime.autoCompactCardIdFor() : this.host.goalRuntime.compactCardIdFor(),
-      mode: 'patch',
-      title,
-      toolKind: 'compact',
-      status: 'completed',
+      ...(pre !== undefined ? { tokensBefore: pre } : {}),
+      ...(post !== undefined ? { tokensAfter: post } : {}),
+      ...(contextMax !== undefined ? { contextMax } : {}),
     });
     this.host.goalRuntime.applyCompactTokens(post);
   }
 
-  private handleTaskStarted(ev: Record<string, unknown>): void {
-    const toolUseId = str(ev.tool_use_id);
-    const taskId = str(ev.task_id);
-    if (str(ev.parent_task_id) || (toolUseId && this.host.messageRouter.subagentToolUseIds.has(toolUseId))) return;
-    const workflowName = str(ev.workflow_name);
-    if ((workflowName != null && workflowName !== '') || str(ev.task_type) === 'local_workflow') {
+  private handleTaskStarted(ev: Extract<ClaudeDecodedSystemEvent, { subtype: 'task_started' }>): void {
+    const toolUseId = ev.toolUseId;
+    const taskId = ev.taskId;
+    if (ev.parentTaskId || (toolUseId && this.host.messageRouter.subagentToolUseIds.has(toolUseId))) return;
+    const workflowName = ev.workflowName;
+    if ((workflowName != null && workflowName !== '') || ev.taskType === 'local_workflow') {
       this.host.workflows.handleWorkflowTaskStarted(ev);
       return;
     }
-    const monitorTaskType = str(ev.task_type) ?? '';
+    const monitorTaskType = ev.taskType ?? '';
     const isMonitorTask =
       (toolUseId != null && this.host.workflows.monitorCards.has(toolUseId)) ||
       /(^|_)monitor/i.test(monitorTaskType) ||
-      str(ev.shell_kind) === 'monitor';
+      ev.shellKind === 'monitor';
     if (isMonitorTask) {
       if (toolUseId && taskId) {
         this.host.workflows.monitorTaskIdToToolUse.set(taskId, toolUseId);
@@ -353,17 +405,17 @@ export class ClaudeSystemRouter {
       }
       return;
     }
-    const isForeground = ev.is_backgrounded === false;
+    const isForeground = ev.isBackgrounded === false;
     if (toolUseId && !isForeground) this.host.subagents.asyncTaskIds.add(toolUseId);
     if (toolUseId && taskId) this.host.subagents.taskIdToToolUse.set(taskId, toolUseId);
-    if (toolUseId && ev.is_backgrounded === true) this.host.subagents.bgTaskToolUses.add(toolUseId);
+    if (toolUseId && ev.isBackgrounded === true) this.host.subagents.bgTaskToolUses.add(toolUseId);
     if (
       toolUseId &&
-      ev.is_backgrounded === true &&
-      str(ev.task_type) === 'local_bash' &&
+      ev.isBackgrounded === true &&
+      ev.taskType === 'local_bash' &&
       !this.host.subagents.bgSniffedToolUses.has(toolUseId)
     ) {
-      const description = str(ev.description);
+      const description = ev.description;
       this.host.toolCards.emitOpen({
         turnId: this.host.getTurnId(),
         toolCallId: toolUseId,

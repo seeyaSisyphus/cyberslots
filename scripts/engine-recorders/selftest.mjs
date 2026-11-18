@@ -39,6 +39,7 @@ import {
 } from './taps.mjs';
 import {
   assertScenarioOutcome,
+  backgroundContinuationProblems,
   bindScenarioAnswerer,
   createScenarioObserver,
   errorDigest,
@@ -1006,6 +1007,97 @@ export async function runSelftest(options = {}) {
         }
         assert(failed && pattern.test(message), `background 断言未命中（期望 ${pattern}，实际 ${message}）`);
       }
+    });
+
+    await check('background(Kimi)：全任务/全回合结清才放行，半截与重叠假绿全部拒绝', async () => {
+      const full = [
+        { type: 'turn.started', turnId: 45 },
+        { type: 'background.status', change: 'started', alive: 1, pending: 0 },
+        { type: 'turn.ended', turnId: 45, stopReason: 'end_turn', backgroundPending: true },
+        { type: 'background.status', change: 'terminated', alive: 0, pending: 1 },
+        { type: 'turn.started', turnId: 46 },
+        { type: 'background.status', change: 'reset', alive: 0, pending: 0 },
+        { type: 'session.status', status: 'running' },
+        { type: 'text.delta', turnId: 46, text: 'continued' },
+        { type: 'turn.ended', turnId: 46 },
+        { type: 'session.status', status: 'idle' },
+      ];
+      assert(backgroundContinuationProblems(full).length === 0, '完整生命周期被判据误伤');
+      const overlap = [full[0], full[1], full[3], full[4], full[5], full[6], full[7], full[8], full[2], full[9]];
+      assert(backgroundContinuationProblems(overlap).length === 0, '旧 prompt 在续跑后收尾被判据误伤');
+      assertScenarioOutcome('background', {
+        scenario: 'background', ended: 2, endTurn: 1, errors: 0, answerErrors: [],
+        backgroundTasks: 2, backgroundActive: 1, lifecycleEvents: full,
+      }, '/tmp', 'kimi');
+      const negatives = [
+        [full.slice(0, 4), /续跑 turn\.started/],
+        [full.filter((event) => event.type !== 'background.status' || event.change !== 'terminated'), /任务终态/],
+        [full.filter((event) => event.type !== 'turn.started' || event.turnId !== 46), /续跑 turn\.started/],
+        [full.filter((event) => event.type !== 'session.status' || event.status !== 'running'), /session\.status=running/],
+        [full.filter((event) => event.type !== 'text.delta'), /工具活动/],
+        [full.filter((event) => event.type !== 'turn.ended' || event.turnId !== 46), /缺少 turn\.ended/],
+        [full.filter((event) => event.type !== 'session.status' || event.status !== 'idle'), /session\.status=idle/],
+        [full.filter((event) => event.type !== 'background.status' || event.change !== 'reset'), /账目未归零/],
+        [full.filter((event) => event.type !== 'turn.ended' || event.turnId !== 45), /初始回合未收尾/],
+        [[...full.slice(0, 7), { type: 'session.status', status: 'idle' }, ...full.slice(7)], /提前 idle/],
+        [[...full.slice(0, 8), full[8], ...full.slice(8)], /重复 turn\.ended/],
+        [full.map((event) => event.type === 'turn.ended' && event.turnId === 46 ? { ...event, stopReason: 'error' } : event), /不是成功终态/],
+        [[...full.slice(0, 7), { type: 'background.task.upsert', task: { id: 'second', status: 'running' } }, ...full.slice(7)], /1 个后台任务未终态/],
+        [[...full.slice(0, 6),
+          { type: 'turn.started', turnId: 47 },
+          { type: 'tool.upsert', turnId: 47, status: 'in_progress' },
+          { type: 'turn.ended', turnId: 47, backgroundKind: 'compact' },
+          { type: 'session.status', status: 'idle' },
+          ...full.slice(6)], /提前 idle/],
+        [full.map((event) => event.type === 'turn.ended' && event.turnId === 45
+          ? { ...event, backgroundPending: false }
+          : event).filter((event) => event.type !== 'background.status'), /待接续/],
+      ];
+      for (const [events, pattern] of negatives) {
+        const problems = backgroundContinuationProblems(events);
+        assert(problems.some((problem) => pattern.test(problem)), `判据未命中 ${pattern}：${problems.join('；')}`);
+        let message = '';
+        try {
+          assertScenarioOutcome('background', {
+            scenario: 'background', ended: 2, endTurn: 1, errors: 0, answerErrors: [],
+            backgroundTasks: 2, backgroundActive: 1, lifecycleEvents: events,
+          }, '/tmp', 'kimi');
+        } catch (err) {
+          message = err instanceof Error ? err.message : String(err);
+        }
+        assert(pattern.test(message), `background 续跑判据未命中（期望 ${pattern}，实际 ${message}）`);
+      }
+
+      const observer = createScenarioObserver('background');
+      const adapter = {
+        prompt: async () => {
+          for (const event of full.slice(0, 5)) observer.emit(event);
+          full.slice(5).forEach((event, index) => {
+            setTimeout(() => observer.emit(event), (index + 1) * 20);
+          });
+        },
+      };
+      await runScenario(adapter, { scenario: 'background', engine: 'kimi', prompt: 'probe' }, observer, {
+        settleMs: 0,
+        activityTimeoutMs: 35,
+      });
+      assertScenarioOutcome('background', observer.report, '/tmp', 'kimi');
+
+      const truncated = createScenarioObserver('background');
+      let timedOut = false;
+      try {
+        await runScenario({
+          prompt: async () => {
+            for (const event of full.slice(0, 4)) truncated.emit(event);
+          },
+        }, { scenario: 'background', engine: 'kimi', prompt: 'probe' }, truncated, {
+          settleMs: 0,
+          activityTimeoutMs: 30,
+        });
+      } catch (err) {
+        timedOut = /等待超时且证据不完整/.test(err instanceof Error ? err.message : String(err));
+      }
+      assert(timedOut, '缺证据时必须超时失败，不能静默写出半截录制');
     });
 
     await check('resume：两段边界 + 会话 id 是硬条件（缺一即红，不写盘）', () => {

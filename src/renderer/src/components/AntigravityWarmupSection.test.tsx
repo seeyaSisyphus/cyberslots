@@ -121,11 +121,17 @@ describe('AntigravityWarmupSection (Desktop)', () => {
     });
     await flush();
 
-    // 账号列表采用契约 149 中性复选行，含检测桶摘要
+    // 账号列表采用契约 149 中性复选行，含检测桶摘要；且扁平化去内层边框（整块仅一层 SettingGroup 外框）
     expect(container.textContent).toContain('paid@example.com');
     expect(container.textContent).toContain('free@example.com');
     expect(container.textContent).toContain('已检测桶：Claude / GPT · Gemini · Gemini Argon');
     expect(container.textContent).toContain('已检测桶：Gemini');
+    expect(container.querySelectorAll('div.divide-y.rounded-xl.border')).toHaveLength(1);
+    const firstCheckbox = container.querySelector('[role="checkbox"]');
+    expect(firstCheckbox?.parentElement?.className).not.toContain('border');
+    const modelTrigger = container.querySelector('[aria-label="Claude / GPT · 模型"]') as HTMLButtonElement | null;
+    expect(modelTrigger?.className).toContain('border');
+    expect(modelTrigger?.className).toContain('bg-bg-input');
 
     // 勾选账号 2
     const checkboxes = [...container.querySelectorAll('[role="checkbox"]')];

@@ -11,14 +11,26 @@
 
 import type { UsageInfo } from '@shared/types';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
+import {
+  CompactionKernelController,
+  type CanonicalFrame,
+  type CompactionKernelProfile,
+  type UsageKernelProfile,
+} from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { buildToolContent, syntheticCardId } from '../toolCard';
-import { addBreakdown, breakdownOf, bucketsToBreakdown, snapshotFromBreakdown, TurnUsageAccumulator } from '../turnUsage';
+import {
+  addBreakdown,
+  breakdownOf,
+  bucketsToBreakdown,
+  diffCumulative,
+  snapshotFromBreakdown,
+  TurnUsageAccumulator,
+} from '../turnUsage';
 import { L } from '../../i18n';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { ocV2SessionRoute } from './opencodeProtocol';
-import { errMsg, num, tokensOf } from './opencodeFrames';
+import { errMsg, tokensOf } from './opencodeFrames';
 
 type Json = Record<string, unknown>;
 
@@ -30,6 +42,16 @@ export interface OpencodeTokenBucket {
   cacheWrite: number;
 }
 
+const DEFAULT_OPENCODE_COMPACTION_PROFILE: CompactionKernelProfile = {
+  mode: 'rest-async',
+  autoTriggersSpontaneousTurn: true,
+  noopMeansCancel: false,
+  requiresProjectionRefreshAfter: true,
+  openCardMode: 'patch',
+  settleCardMode: 'snapshot',
+  includeSummaryContent: true,
+};
+
 export interface OpencodeCompactionUsageHost {
   getSessionId: () => string;
   getTurnId: () => number;
@@ -37,6 +59,9 @@ export interface OpencodeCompactionUsageHost {
   isTurnActive: () => boolean;
   isDisposed: () => boolean;
   getContextWindow: (modelId: string) => number | undefined;
+  usageProfile?: UsageKernelProfile;
+  compactionProfile?: CompactionKernelProfile;
+  kernelSink?: { ingest(frame: CanonicalFrame): void };
   toolCards: ToolCardController;
   emitUsageUpdate: (frame: { used: number; size: number; costUsd?: number }) => void;
   api: (path: string, init?: { method?: string; body?: string }) => Promise<{ ok: boolean; status: number; json: unknown }>;
@@ -48,15 +73,30 @@ export class OpencodeCompactionUsage {
   private lastCumulative: OpencodeTokenBucket | undefined;
   private turnBaseCumulative: OpencodeTokenBucket | undefined;
   private stepSeq = 0;
-  private readonly turnUsage = new TurnUsageAccumulator();
+  private readonly turnUsage: TurnUsageAccumulator;
   private hasStepUsage = false;
   private turnCost = 0;
-  private readonly backgroundUsage = new TurnUsageAccumulator();
+  private readonly backgroundUsage: TurnUsageAccumulator;
   private backgroundDurationMs = 0;
-  private compactionCardId = '';
-  private compactionBefore: number | undefined;
+  private readonly compaction: CompactionKernelController;
 
-  constructor(private readonly host: OpencodeCompactionUsageHost) {}
+  constructor(private readonly host: OpencodeCompactionUsageHost) {
+    this.turnUsage = new TurnUsageAccumulator({ profile: host.usageProfile });
+    this.backgroundUsage = new TurnUsageAccumulator({ profile: host.usageProfile });
+    const sink =
+      host.kernelSink ??
+      ((frame: CanonicalFrame) => {
+        if (frame.kind === 'tool.upsert') {
+          const { kind: _k, ...toolFrame } = frame;
+          host.toolCards.emitUpsert(toolFrame);
+        }
+      });
+    this.compaction = new CompactionKernelController(
+      host.compactionProfile ?? DEFAULT_OPENCODE_COMPACTION_PROFILE,
+      sink,
+      { cardPrefix: 'compact' },
+    );
+  }
 
   /** 新回合起跑（prompt 回合 & 自发接续回合共用）：捕获差分基准并重置回合账。 */
   onTurnStart(): void {
@@ -69,14 +109,13 @@ export class OpencodeCompactionUsage {
   }
 
   /** `session.step.ended`：逐步用量入回合账，刷新上下文水位与 `stepSeq` 代次。 */
-  onStepEnded(d: Json): void {
-    const t = tokensOf((d.tokens ?? {}) as Json);
+  onStepEnded(t: OpencodeTokenBucket, cost = 0): void {
     this.turnUsage.addRaw(
       { input: t.input, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, output: t.output + t.reasoning },
       { calls: 1 },
     );
     this.hasStepUsage = true;
-    this.turnCost += num(d.cost);
+    this.turnCost += cost;
     this.stepSeq++;
     this.lastStepTokens = t;
     const used = t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite;
@@ -86,12 +125,10 @@ export class OpencodeCompactionUsage {
   }
 
   /** `session.usage.updated`：记录会话累计值，仅作兜底差分与基准来源。 */
-  onUsageUpdated(d: Json): void {
-    const t = tokensOf((d.tokens ?? {}) as Json);
+  onUsageUpdated(t: OpencodeTokenBucket): void {
     this.lastCumulative = t;
     this.turnTokens = t;
   }
-
   addChildTurnUsage(
     raw: { input: number; cacheRead: number; cacheWrite: number; output: number },
     opts: { calls: number; model?: string },
@@ -112,8 +149,7 @@ export class OpencodeCompactionUsage {
   }
 
   dispose(): void {
-    this.compactionCardId = '';
-    this.compactionBefore = undefined;
+    this.compaction.submit({ kind: 'compaction.control', op: 'reset' });
     this.warnLeftoverBackgroundOnDispose();
   }
 
@@ -237,67 +273,42 @@ export class OpencodeCompactionUsage {
 
   /** 手动 `compact()` 触发起跑卡。 */
   openCompactionCard(): void {
-    this.compactionBefore = this.contextUsed();
-    this.compactionCardId = syntheticCardId('compact');
-    this.host.toolCards.emitOpen({
+    const before = this.contextUsed();
+    this.compaction.submit({
+      kind: 'compaction.signal',
+      phase: 'started',
+      isAuto: false,
       turnId: this.host.getTurnId(),
-      toolCallId: this.compactionCardId,
-      mode: 'patch',
+      ...(before !== undefined ? { tokensBefore: before } : {}),
       title: L('正在压缩上下文', 'Compacting context'),
-      toolKind: 'compact',
-      status: 'in_progress',
     });
   }
 
   /** `session.compaction.started`：复用已有起跑卡或自发建卡，补填压缩前水位。 */
   onCompactionStarted(): void {
-    if (!this.compactionCardId) {
-      this.compactionCardId = syntheticCardId('compact');
-      this.host.toolCards.emitOpen({
-        turnId: this.host.getTurnId(),
-        toolCallId: this.compactionCardId,
-        mode: 'patch',
-        title: L('正在压缩上下文', 'Compacting context'),
-        toolKind: 'compact',
-        status: 'in_progress',
-      });
-    }
-    if (this.compactionBefore === undefined) this.compactionBefore = this.contextUsed();
+    const before = this.contextUsed();
+    this.compaction.submit({
+      kind: 'compaction.signal',
+      phase: 'started',
+      turnId: this.host.getTurnId(),
+      ...(before !== undefined ? { tokensBefore: before } : {}),
+      title: L('正在压缩上下文', 'Compacting context'),
+    });
   }
 
   /** `session.compaction.ended|failed`：清过时水位并落成对终态压缩卡。 */
-  finishCompaction(ok: boolean, d: Json): void {
+  finishCompaction(ok: boolean, errorMessage?: string): void {
     this.lastStepTokens = undefined;
-    this.emitCompactionCard(ok, d);
-  }
-
-  private emitCompactionCard(ok: boolean, d: Json): void {
     const after = this.contextUsed();
-    const before = this.compactionBefore;
     const window = this.host.getContextWindow(this.host.getModelId()) ?? 0;
-    const pct = (v: number | undefined): string =>
-      window > 0 && v !== undefined ? ` (${Math.round((v / window) * 100)}%)` : '';
-    const saved = before !== undefined && after !== undefined ? Math.max(0, before - after) : undefined;
-    const text = ok
-      ? L(
-          `已压缩上下文：${before ?? '?'}${pct(before)} → ${after ?? '?'}${pct(after)}${saved !== undefined ? ` · 释放 ${saved}${pct(saved)}` : ''}`,
-          `Context compacted: ${before ?? '?'}${pct(before)} → ${after ?? '?'}${pct(after)}${saved !== undefined ? ` · freed ${saved}${pct(saved)}` : ''}`,
-        )
-      : L(
-          `压缩失败：${String(((d.error ?? {}) as Json).message ?? '')}`,
-          `Compaction failed: ${String(((d.error ?? {}) as Json).message ?? '')}`,
-        );
-    this.host.toolCards.emitSettle({
+    this.compaction.submit({
+      kind: 'compaction.signal',
+      phase: ok ? 'completed' : 'failed',
       turnId: this.host.getTurnId(),
-      toolCallId: this.compactionCardId || syntheticCardId('compact'),
-      mode: 'snapshot',
-      title: ok ? L('已压缩上下文', 'Context compacted') : L('压缩失败', 'Compaction failed'),
-      toolKind: 'compact',
-      status: ok ? 'completed' : 'failed',
-      content: buildToolContent({ text }),
+      ...(after !== undefined ? { tokensAfter: after } : {}),
+      ...(window > 0 ? { contextMax: window } : {}),
+      ...(errorMessage !== undefined ? { reason: errorMessage } : {}),
     });
-    this.compactionCardId = '';
-    this.compactionBefore = undefined;
   }
 
   private feedFallbackUsage(): void {
@@ -305,12 +316,21 @@ export class OpencodeCompactionUsage {
     if (this.hasStepUsage || !t) return;
     const base = this.turnBaseCumulative;
     if (!base) return;
-    const input = Math.max(0, t.input - base.input);
-    const cacheRead = Math.max(0, t.cacheRead - base.cacheRead);
-    const cacheWrite = Math.max(0, t.cacheWrite - base.cacheWrite);
-    const output = Math.max(0, t.output + t.reasoning - (base.output + base.reasoning));
-    if (input || output || cacheRead || cacheWrite) {
-      this.turnUsage.addRaw({ input, cacheRead, cacheWrite, output });
+    const baseB = bucketsToBreakdown({
+      input: base.input,
+      cacheRead: base.cacheRead,
+      cacheWrite: base.cacheWrite,
+      output: base.output + base.reasoning,
+    });
+    const curB = bucketsToBreakdown({
+      input: t.input,
+      cacheRead: t.cacheRead,
+      cacheWrite: t.cacheWrite,
+      output: t.output + t.reasoning,
+    });
+    const delta = diffCumulative(baseB, curB, this.host.usageProfile?.supportsNegativeResetDetection ?? true);
+    if (delta.inputTokens || delta.outputTokens || delta.cachedInputTokens) {
+      this.turnUsage.add(delta);
     }
     this.hasStepUsage = true;
   }

@@ -21,15 +21,10 @@ import {
   INTERNAL_COMMAND_STALE_GRACE_MS,
   INTERNAL_COMMAND_TIMEOUT_MS,
   MAX_STALE_INTERNAL_RESULTS,
-  num,
   parseEffortOptions,
   RESUME_USAGE_TIMEOUT_MS,
-  str,
 } from './claudeWire';
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
-}
+import type { ClaudeDecodedActiveGoal, ClaudeDecodedResult } from './claudeWireDecoder';
 
 export interface ClaudeGoalRuntimeHost {
   readonly ingest: CanonicalFrameSink;
@@ -243,21 +238,14 @@ export class ClaudeGoalRuntime {
     );
   }
 
-  isStaleInternalCommandResult(ev: Record<string, unknown>): boolean {
+  isStaleInternalCommandResult(ev: Pick<ClaudeDecodedResult, 'isError' | 'hasUsage' | 'numTurns'>): boolean {
     this.pruneStaleInternalResults(Date.now());
     if (this.staleInternalResults.length === 0) return false;
-    if (ev.is_error === true) return false;
+    if (ev.isError) return false;
     if (this.host.hasCurrentTurnActivity()) return false;
-    const u = asRecord(ev.usage) ?? {};
-    const tokens =
-      (num(u.input_tokens) ?? 0) +
-      (num(u.cache_read_input_tokens) ?? 0) +
-      (num(u.cache_creation_input_tokens) ?? 0) +
-      (num(u.output_tokens) ?? 0);
-    if (tokens > 0) return false;
-    return (num(ev.num_turns) ?? 0) === 0;
+    if (ev.hasUsage) return false;
+    return ev.numTurns === 0;
   }
-
   consumeStaleInternalResult(now: number): void {
     this.pruneStaleInternalResults(now);
     this.staleInternalResults.shift();
@@ -314,17 +302,15 @@ export class ClaudeGoalRuntime {
     });
   }
 
-  handleModeResponse(requestId: string, response: Record<string, unknown> | undefined): void {
+  handleModeResponse(requestId: string, subtype?: string, error?: string): void {
     const pending = this.pendingModePushes.get(requestId);
     if (!pending) return;
     this.pendingModePushes.delete(requestId);
-    if (response?.subtype === 'success') {
+    if (subtype === 'success') {
       this.appliedMode = pending;
       return;
     }
-    const reason = String(response?.error ?? response?.subtype ?? 'unknown');
-    compatAudit.record('claude', 'rejected-method', 'set_permission_mode', { reason });
-    log.warn('engine.claude', 'permission mode switch rejected by engine', { requestId, reason });
+    const reason = error ?? subtype ?? 'unknown';
     const prev = this.appliedMode;
     this.mode = prev.mode;
     this.plan = prev.plan;
@@ -353,19 +339,23 @@ export class ClaudeGoalRuntime {
     this.host.send({ type: 'control_request', request_id: requestId, request: { subtype: 'get_context_usage' } });
   }
 
-  handleContextUsageResponse(requestId: string, response: Record<string, unknown> | undefined): void {
+  handleContextUsageResponse(
+    requestId: string,
+    subtype?: string,
+    error?: string,
+    contextUsage?: { readonly totalTokens?: number; readonly maxTokens?: number },
+  ): void {
     if (this.resumeUsageRequest?.requestId !== requestId) return;
     this.clearResumeUsageRequest();
-    if (response?.subtype !== 'success') {
+    if (subtype !== 'success') {
       log.debug('engine.claude', 'get_context_usage rejected on resume', {
         requestId,
-        error: String(response?.error ?? response?.subtype ?? ''),
+        error: error ?? subtype ?? '',
       });
       return;
     }
-    const data = asRecord(response.response);
-    const used = num(data?.totalTokens);
-    const size = num(data?.maxTokens) ?? num(data?.rawMaxTokens);
+    const used = contextUsage?.totalTokens;
+    const size = contextUsage?.maxTokens;
     if (used == null || size == null || size <= 0) {
       log.debug('engine.claude', 'get_context_usage response missing token fields on resume', { requestId });
       return;
@@ -536,32 +526,30 @@ export class ClaudeGoalRuntime {
     this.host.emitGoalUpdate(this.goal);
   }
 
-  handleActiveGoal(ev: Record<string, unknown>): void {
-    const sid = str(ev.session_id);
+  handleActiveGoal(ev: ClaudeDecodedActiveGoal): void {
+    const sid = ev.sessionId;
     const resetOld = this.host.getResetPendingOldSessionId();
     if (sid && resetOld && sid === resetOld) {
       log.info('engine.claude', 'ignoring late active_goal from reset conversation', { sessionId: sid });
       return;
     }
-    this.host.captureSession(ev.session_id);
+    this.host.captureSession(sid);
     this.goalAuthority = true;
-    if (!('value' in ev)) {
-      compatAudit.record('claude', 'parse-error', 'active_goal:missing-value', ev);
+    if (!ev.hasValue) {
+      compatAudit.record('claude', 'parse-error', 'active_goal:missing-value', ev.auditRaw ?? ev);
       return;
     }
-    const raw = ev.value;
-    if (raw == null) {
+    if (ev.valueKind === 'null') {
       this.handleAuthoritativeGoalCleared();
       return;
     }
-    if (typeof raw !== 'object') {
-      compatAudit.record('claude', 'parse-error', 'active_goal:bad-value', ev);
+    if (ev.valueKind === 'bad') {
+      compatAudit.record('claude', 'parse-error', 'active_goal:bad-value', ev.auditRaw ?? ev);
       return;
     }
-    const value = asRecord(raw);
-    const condition = str(value?.condition)?.trim();
+    const condition = ev.condition;
     if (!condition) {
-      compatAudit.record('claude', 'parse-error', 'active_goal:missing-condition', ev);
+      compatAudit.record('claude', 'parse-error', 'active_goal:missing-condition', ev.auditRaw ?? ev);
       return;
     }
     if (this.clearedGoalObjective !== undefined) {
@@ -589,8 +577,8 @@ export class ClaudeGoalRuntime {
     }
     clearTimeout(this.goalCompletionTimer);
     this.goalCompletionTimer = undefined;
-    const iterations = num(value?.iterations);
-    const lastReason = str(value?.last_reason)?.trim() || undefined;
+    const iterations = ev.iterations;
+    const lastReason = ev.lastReason;
     this.goal = {
       ...(isNew ? {} : (this.goal ?? {})),
       objective: condition,

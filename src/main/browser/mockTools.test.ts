@@ -914,3 +914,135 @@ describe("H. 红队回归项（并发预算 / reset drain / 命中记账 / upser
     expect(disabledParsed.cancelledReason).toBe("disabled");
   });
 });
+
+
+describe("可视化测试增强：大响应、挂起放行与批量注册", () => {
+  it("body 支持超过旧 16KiB 上限的大列表，1MiB 以上仍明确拒绝", () => {
+    expect(validateMockRouteArgs({ urlPattern: "/large", body: "x".repeat(20_000) })).toBeUndefined();
+    expect(validateMockRouteArgs({ urlPattern: "/large", body: "x".repeat(MOCK_ROUTE_LIMITS.bodyMaxBytes + 1) })).toContain("body");
+  });
+
+  it("hold:true 在路由层等待而不持工具锁，releasePending 后才 fulfill", async () => {
+    const { fake, page, ref } = harness("hold");
+    await register(page, ref, { ruleId: "loading", urlPattern: "/api/loading", hold: true, body: "done" });
+    const pending = dispatch(fake, { url: "https://example.com/api/loading" });
+    let settled = false;
+    void pending.then(() => { settled = true; });
+    await vi.waitFor(() => expect(ref.mockRoutes?.[0]?.pendingHolds?.size).toBe(1));
+    expect(settled).toBe(false);
+    const released = await runMockTool("s1", ref, page, "set_mock_enabled", { ruleId: "loading", releasePending: true }, () => true);
+    expect(JSON.parse(textOf(released))).toMatchObject({ releasedPending: 1, enabled: true });
+    const hit = await pending;
+    expect(hit.calls.fulfill).toHaveLength(1);
+    expect(hit.calls.fulfill[0]?.body).toBe("done");
+  });
+
+  it("batch 一次注册多规则并复用 dispatcher；预校验失败不产生半批规则", async () => {
+    const { fake, page, ref } = harness("batch");
+    const result = await register(page, ref, {
+      batch: [
+        { ruleId: "a", urlPattern: "/api/a", body: "A" },
+        { ruleId: "b", urlPattern: "/api/b", body: "B" },
+      ],
+    });
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(textOf(result))).toMatchObject({ completed: 2, failed: 0, ruleIds: ["a", "b"] });
+    expect(ref.mockRoutes).toHaveLength(2);
+    expect((await dispatch(fake, { url: "https://example.com/api/a" })).calls.fulfill[0]?.body).toBe("A");
+    expect((await dispatch(fake, { url: "https://example.com/api/b" })).calls.fulfill[0]?.body).toBe("B");
+
+    const before = ref.mockRoutes?.length;
+    const invalid = await register(page, ref, {
+      batch: [
+        { ruleId: "valid", urlPattern: "/api/valid", body: "ok" },
+        { ruleId: "invalid", urlPattern: "not-a-pattern", body: "bad" },
+      ],
+    });
+    expect(invalid.isError).toBe(true);
+    expect(ref.mockRoutes).toHaveLength(before!);
+    expect(ref.mockRoutes?.some((entry) => entry.id === "valid")).toBe(false);
+  });
+
+  it("hold + times=1 放行仍兑现 Mock，绝不因预算耗尽放回真实网络", async () => {
+    const { fake, page, ref } = harness("hold-times");
+    await register(page, ref, { ruleId: "once", urlPattern: "/api/once", hold: true, body: "mock-once", times: 1 });
+    const pending = dispatch(fake, { url: "https://example.com/api/once", method: "POST" });
+    await vi.waitFor(() => expect(ref.mockRoutes?.[0]?.pendingHolds?.size).toBe(1));
+    const released = await runMockTool("s1", ref, page, "set_mock_enabled", { ruleId: "once", releasePending: true }, () => true);
+    expect(JSON.parse(textOf(released))).toMatchObject({ releasedPending: 1, releasedPendingTo: "mock", remainingTimes: 0 });
+    const hit = await pending;
+    expect(hit.calls.fulfill[0]?.body).toBe("mock-once");
+    expect(hit.calls.fallback).toBe(0);
+  });
+
+  it("sequence 的正常后续命中不提前释放其他 hold；releasePending 才放行", async () => {
+    const { fake, page, ref } = harness("hold-sequence");
+    await register(page, ref, {
+      ruleId: "seq",
+      urlPattern: "/api/seq",
+      sequence: [{ hold: true, body: "loading" }, { body: "done" }],
+    });
+    const first = dispatch(fake, { url: "https://example.com/api/seq" });
+    await vi.waitFor(() => expect(ref.mockRoutes?.[0]?.pendingHolds?.size).toBe(1));
+    const second = await dispatch(fake, { url: "https://example.com/api/seq" });
+    expect(second.calls.fulfill[0]?.body).toBe("done");
+    expect(ref.mockRoutes?.[0]?.pendingHolds?.size).toBe(1);
+    await runMockTool("s1", ref, page, "set_mock_enabled", { ruleId: "seq", releasePending: true }, () => true);
+    expect((await first).calls.fulfill[0]?.body).toBe("loading");
+  });
+
+  it("session 规则在来源 tab 关闭时释放 hold；第 33 个并发 hold 有界失败而非无界堆积", async () => {
+    const { fake, page, ref } = harness("hold-close");
+    await register(page, ref, { ruleId: "session-hold", scope: "session", urlPattern: "/api/session", hold: true, body: "held" });
+    const pending = dispatch(fake, { url: "https://example.com/api/session" });
+    await vi.waitFor(() => expect(ref.mockRoutes?.[0]?.pendingHolds?.size).toBe(1));
+    await page.close();
+    expect((await pending).calls.fallback).toBe(1);
+    expect(ref.mockRoutes?.[0]?.pendingHolds?.size ?? 0).toBe(0);
+
+    const { fake: busyFake, page: busyPage, ref: busyRef } = harness("hold-cap");
+    await register(busyPage, busyRef, { ruleId: "cap", urlPattern: "/api/cap", hold: true, body: "held" });
+    const waits = Array.from({ length: MOCK_ROUTE_LIMITS.holdMaxPending }, (_, index) => dispatch(busyFake, { url: `https://example.com/api/cap?i=${index}` }));
+    await vi.waitFor(() => expect(busyRef.mockRoutes?.[0]?.pendingHolds?.size).toBe(MOCK_ROUTE_LIMITS.holdMaxPending));
+    const overflow = await dispatch(busyFake, { url: "https://example.com/api/cap?i=overflow" });
+    expect(overflow.calls.abort).toEqual(["failed"]);
+    expect(overflow.calls.fallback).toBe(0);
+    await runMockTool("s1", busyRef, busyPage, "set_mock_enabled", { ruleId: "cap", releasePending: true }, () => true);
+    await Promise.all(waits);
+  });
+
+  it("body 按 UTF-8 字节计量，且会话级正文总预算超限明确拒绝", async () => {
+    expect(validateMockRouteArgs({ urlPattern: "/cjk", body: "中".repeat(MOCK_ROUTE_LIMITS.bodyMaxBytes) })).toContain("字节");
+    const { page, ref } = harness("body-total");
+    for (let index = 0; index < 8; index++) {
+      const ok = await register(page, ref, { ruleId: `large-${index}`, urlPattern: `/large/${index}`, body: "x".repeat(MOCK_ROUTE_LIMITS.bodyMaxBytes) });
+      expect(ok.isError).toBeUndefined();
+    }
+    const rejected = await register(page, ref, { ruleId: "overflow", urlPattern: "/large/overflow", body: "x" });
+    expect(rejected.isError).toBe(true);
+    expect(textOf(rejected)).toContain("正文总量");
+    expect(ref.mockRoutes?.some((entry) => entry.id === "overflow")).toBe(false);
+  });
+
+  it("batch 拒绝顶层规则字段，并准确报告第 0/1 条运行期失败", async () => {
+    expect(validateMockRouteArgs({ batch: [{ urlPattern: "/a" }], body: "ignored" })).toContain("顶层规则字段");
+    const { page, ref } = harness("batch-runtime");
+    for (let index = 0; index < MOCK_ROUTE_LIMITS.maxPerSession; index++) {
+      await register(page, ref, { ruleId: `seed-${index}`, urlPattern: `/seed/${index}`, body: "x" });
+    }
+    const firstFailure = await register(page, ref, { batch: [{ ruleId: "no-room", urlPattern: "/no-room" }] });
+    expect(JSON.parse(textOf(firstFailure))).toMatchObject({ completed: 0, failed: 1, failedIndex: 0, unattempted: 0, partialFailure: false, registeredRuleIds: [] });
+
+    const { page: page2, ref: ref2 } = harness("batch-runtime-second");
+    for (let index = 0; index < MOCK_ROUTE_LIMITS.maxPerSession - 1; index++) {
+      await register(page2, ref2, { ruleId: `seed-${index}`, urlPattern: `/seed/${index}`, body: "x" });
+    }
+    const secondFailure = await register(page2, ref2, {
+      batch: [
+        { ruleId: "accepted", urlPattern: "/accepted", body: "ok" },
+        { ruleId: "no-room", urlPattern: "/no-room", body: "bad" },
+      ],
+    });
+    expect(JSON.parse(textOf(secondFailure))).toMatchObject({ completed: 1, failed: 1, failedIndex: 1, unattempted: 0, partialFailure: true, registeredRuleIds: ["accepted"] });
+  });
+});

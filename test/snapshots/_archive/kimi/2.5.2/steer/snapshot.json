@@ -1,0 +1,16 @@
+{
+  "description": "kimi steer: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "2.5.2",
+  "protocolGen": "kimi.kap.wire.v2",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "normalizer": "kimi.kap.wire",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  },
+  "driverType": "adapter"
+}

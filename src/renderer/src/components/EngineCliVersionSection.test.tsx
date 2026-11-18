@@ -1205,7 +1205,7 @@ describe('EngineCliVersionSection：当前安装版本未认证徽标', () => {
 
   it('当前版本已认证 → 不显示徽标', async () => {
     installApi({
-      versions: [base({ engine: 'kimi', state: 'current', current: '2.5.2', latest: '2.5.2' })],
+      versions: [base({ engine: 'kimi', state: 'current', current: '2.6.2', latest: '2.6.2' })],
       updating: [],
       queued: [],
     });

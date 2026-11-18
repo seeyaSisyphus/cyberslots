@@ -30,6 +30,7 @@ import type {
 } from '@shared/types';
 import type {
   Compactable,
+  DialectCensusAware,
   DocumentCapable,
   EngineAdapter,
   Forkable,
@@ -45,7 +46,26 @@ import type {
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import type { BackgroundLedger } from '../backgroundLedger';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
+import {
+  TurnLifecycleKernel,
+  TurnSettlementController,
+  type DialectCensusSnapshot,
+  type EmittedEventSink,
+  type ResolvedProtocolProfile,
+  type TurnSettlementKernelProfile,
+} from '../ir';
+
+const DEFAULT_KIMI_TURN_SETTLEMENT_PROFILE: TurnSettlementKernelProfile = {
+  quietWindowMs: 2_000,
+  selfResumedQuietMs: 0,
+  noOpVerifyMs: 45_000,
+  supportsSpontaneousTurns: true,
+  spontaneousStopReason: 'background',
+  continuationFlagMode: 'spontaneous',
+  supportsNoOpReplayGuard: true,
+  watchdogKillStopReason: 'cancelled',
+  settleOpenQuestionsOnTurnEnd: true,
+};
 import { QuestionFlowController, questionAnswerInputFrom } from '../lifecycle/questionFlowController';
 import { L } from '../../i18n';
 import { compatAudit } from '../compatAudit';
@@ -98,7 +118,7 @@ import { decideTranscriptTurnBinding } from './kapTurnBinding';
 import { assertKimiResumeAllowed, retainTowerInstanceForEngineSession } from './towerBackground';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { KAP_MAIN_AGENT_ID, KapSubagentEvents } from './kapSubagentEvents';
-import { KapEventStream, type ActivePrompt } from './kapEventStream';
+import { KapEventStream, type ActivePrompt, type KapBackgroundTurn } from './kapEventStream';
 import { KapWsClient } from './kapWsClient';
 
 type Json = Record<string, unknown>;
@@ -173,8 +193,8 @@ export interface KimiKapAdapterOptions {
   turnTimeoutMin?: number;
   /** REST 传输接缝（默认全局 fetch）：运行期 wire 采集/测试注入用，语义与 fetch 同。 */
   fetchImpl?: typeof fetch;
-  /** WS 构造接缝（默认 `new WebSocket`）：同上；返回对象只需具备 on/send/close。 */
   createWebSocket?: KimiWireSocketFactory;
+  protocolProfile?: ResolvedProtocolProfile;
 }
 
 
@@ -190,7 +210,8 @@ export class KimiKapAdapter
     Goalable,
     Swarmable,
     Towerable,
-    TelemetryReadable
+    TelemetryReadable,
+    DialectCensusAware
 {
   /** KAP 协议层：非图片附件统一走 POST /files 上传 + {type:'file'} 原生
    *  附件块，PDF/Word/Excel 由服务端/模型决定如何消费，客户端不再重复抽文本。 */
@@ -206,8 +227,16 @@ export class KimiKapAdapter
   private readonly wsClient: KapWsClient;
   private steerBoundaryListener: (() => void) | undefined;
   private sessionId = '';
-  private turnId = 0;
+  private readonly turnSettlement: TurnSettlementController;
   private disposed = false;
+
+  private get turnId(): number {
+    return this.turnSettlement.turnId;
+  }
+
+  private set turnId(n: number) {
+    this.turnSettlement.syncNextTurnId(n);
+  }
   private mode: PermissionMode;
   private plan: boolean;
   /** desired* 是客户端目标，mode/plan 是引擎回声。权限强制档与尚未生效的
@@ -223,7 +252,16 @@ export class KimiKapAdapter
   /** 活性看门狗：回合内连续 N 分钟零会话 WS 事件判僵死（abort 唤回→重启共享 server）。 */
   private readonly turnWatchdog: TurnWatchdog;
   /** 停止点落在 prompt id 未返回的空窗：记账，id 一到立即补发 prompt 级 abort。 */
-  private cancelRequested = false;
+  private get cancelRequested(): boolean {
+    return this.turnSettlement.isCancelRequested();
+  }
+
+  private set cancelRequested(v: boolean) {
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: v ? 'cancel-requested' : 'cancel-cleared',
+    });
+  }
   /** 最近一次观测到的主 agent 引擎回合 id（回合内活动帧携带）。skill 回合
    *  没有 prompt id 可对齐，turn.started 又可能整帧丢失 —— 这个「确实活动过」
    *  的锚点是 turn.ended 失配兜底的唯一证据（见该处注释）。 */
@@ -241,7 +279,14 @@ export class KimiKapAdapter
     },
   });
   /** 引擎自发回合（goal continuation / 压缩 / cron）— 不经 prompt() 发起。 */
-  private bgTurn: { engineTurnId: number; localTurn: number } | undefined;
+  private readonly bgTurns = new Map<number, KapBackgroundTurn>();
+  private get bgTurn(): KapBackgroundTurn | undefined {
+    return [...this.bgTurns.values()].at(-1);
+  }
+  private set bgTurn(turn: KapBackgroundTurn | undefined) {
+    this.bgTurns.clear();
+    if (turn) this.bgTurns.set(turn.localTurn, { ...turn });
+  }
   /** 手动 compact 的合成回合（compaction.* 事件无 turn 边界）。 */
   private compactTurn: number | undefined;
   private curModel = '';
@@ -279,7 +324,6 @@ export class KimiKapAdapter
   private get bgReceiptToolCalls(): Set<string> { return this.subagentEvents.bgReceiptToolCalls; }
   private get mainAgentId(): string | undefined { return this.eventStream.mainAgentId; }
   private set mainAgentId(v: string | undefined) { this.eventStream.mainAgentId = v; }
-  private get turnUsage() { return this.eventStream.turnUsage; }
   private get server(): KapServerInfo | undefined { return this.wsClient.server; }
   private set server(v: KapServerInfo | undefined) { this.wsClient.server = v; }
   private get ws(): KimiWireSocket | undefined { return this.wsClient.ws; }
@@ -309,7 +353,12 @@ export class KimiKapAdapter
       },
     });
     this.toolCards = this.kernel.toolCards;
+    this.turnSettlement = new TurnSettlementController(
+      opts.protocolProfile?.turnSettlement ?? DEFAULT_KIMI_TURN_SETTLEMENT_PROFILE,
+      this.kernel,
+    );
     this.questions = new QuestionFlowController<QuestionFlow>({
+      profile: opts.protocolProfile?.question,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.kernel.ingest({
@@ -403,6 +452,7 @@ export class KimiKapAdapter
       onChildAgentDiscovered: (agentId) => this.subscriptions.subscribeAgent(agentId),
       isForegroundTurn: (localTurn) => this.active?.localTurn === localTurn,
       l: L,
+      ...(opts.protocolProfile?.retry ? { retryProfile: opts.protocolProfile.retry } : {}),
     });
     this.transcriptCatchup = new KapTranscriptCatchup({
       sessionId: () => this.sessionId,
@@ -442,7 +492,9 @@ export class KimiKapAdapter
       applyTaskFrame: (task, meta) => this.transcriptIngress.applyTaskFrame(task, meta),
       applyTaskList: (ownerAgentId, entries, rejected) =>
         this.transcriptIngress.applyTaskList(ownerAgentId, entries, rejected),
-      addStepUsage: (u, opts) => this.eventStream.addStepUsage(u, opts),
+      addStepUsage: (u, opts, turnId) => this.eventStream.addStepUsage(u, opts, turnId),
+      backgroundProfile: opts.protocolProfile?.background,
+      subagentCardProfile: opts.protocolProfile?.subagentCard,
     });
     this.eventStream = new KapEventStream(
       {
@@ -465,15 +517,21 @@ export class KimiKapAdapter
           this.curTower = active;
         },
         getTurnId: () => this.turnId,
-        incrementTurnId: () => ++this.turnId,
+        incrementTurnId: () => {
+          const next = this.turnSettlement.turnId + 1;
+          this.turnSettlement.syncNextTurnId(next);
+          return next;
+        },
         setTurnIdIfGreater: (n) => {
-          if (n > this.turnId) this.turnId = n;
+          if (Number.isFinite(n)) this.turnSettlement.syncNextTurnId(n);
         },
         getActive: () => this.active,
-        getBgTurn: () => this.bgTurn,
+        getBgTurns: () => [...this.bgTurns.values()],
         setBgTurn: (turn) => {
-          if (turn) this.bgTurn = { engineTurnId: turn.engineTurnId, localTurn: turn.localTurn };
-          else this.bgTurn = undefined;
+          this.bgTurns.set(turn.localTurn, { ...turn });
+        },
+        clearBgTurn: (localTurn) => {
+          this.bgTurns.delete(localTurn);
         },
         getCompactTurn: () => this.compactTurn,
         setCompactTurn: (turn) => {
@@ -497,6 +555,10 @@ export class KimiKapAdapter
       },
       this.subagentEvents,
       this.kernel,
+      undefined,
+      this.turnSettlement,
+      opts.protocolProfile?.usage,
+      opts.protocolProfile?.compaction,
     );
     this.wsClient = new KapWsClient(
       {
@@ -541,6 +603,7 @@ export class KimiKapAdapter
       },
       openWebSocket,
       this.transcriptIngress,
+      this.eventStream.dialectCensus,
     );
     // 周期 tick：750ms 延迟配对 / 2s lost task / reset 2s 差分收尾都靠它（B-1/B7）。
     this.startTranscriptTick();
@@ -732,6 +795,7 @@ export class KimiKapAdapter
         {},
       ).catch(() => undefined);
     }
+    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'disposed', settleOpenTurn: false });
     this.kernel.dispose({ settleOpenTurn: false, sweepReason: false });
     this.turnWatchdog.disarm();
     this.wsClient.closeSocket();
@@ -739,13 +803,17 @@ export class KimiKapAdapter
 
   private emitActivePromptEnded(localTurn: number, reason: string, startedAt?: number): void {
     if (this.kernel.isDisposed()) return;
-    this.syncUsageContext();
-    this.kernel.emitTurnEnded({
+    const usage = this.eventStream.finishTurnUsage(localTurn);
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'turn-finished',
       turnId: localTurn,
       stopReason: mapStopReason(reason),
-      usage: this.turnUsage.finish(),
-      ...(startedAt === undefined ? {} : { durationMs: Date.now() - startedAt }),
+      showStats: false,
+      ...(usage !== undefined ? { usage } : {}),
+      ...(startedAt === undefined ? {} : { durationMs: Math.max(0, Date.now() - startedAt) }),
       backgroundPending: this.hasBackgroundPending(),
+      emitIdle: false,
     });
   }
 
@@ -755,6 +823,10 @@ export class KimiKapAdapter
    *  UsageInfo **同源构造**（同一份 `TurnUsageAccumulator`）。 */
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {
     return this.eventStream.snapshotInFlightUsage();
+  }
+
+  getDialectCensus(): DialectCensusSnapshot {
+    return this.eventStream.dialectCensus.snapshot();
   }
 
   private syncUsageContext(input?: KapContextUpdateInput): void {
@@ -784,24 +856,36 @@ export class KimiKapAdapter
         return;
       }
     }
-    const localTurn = ++this.turnId;
+    const localTurn = this.turnSettlement.turnId + 1;
     // 新回合起点清工具卡状态机（同 claude）：上一回合的后台子代理卡若在后续回合
     // 迟到收尾，`settleToolCard` 走 openAndSettle 单帧兜底（不丢卡）；这里清空只防
     // 跨回合 toolCallId 空间与状态无界增长。
     this.toolCards.clear();
-    // 新回合重置空窗记账：上一回合 submit 失败/被 abort 后若残留 true，
-    // 会让下一个正常回合的 prompt id 一到就被误 abort。
-    this.cancelRequested = false;
     // ⚠ 刻意不清 lastMainEngineTurnId：失配兜底的地板在占槽时快照
     //（ActivePrompt.turnFloor），清锚会让地板恒为 undefined、把兜底退化成
     // 「锚点存在即成立」；地板比较才是时序无关的判据（见 turn.ended 注释）。
-    this.turnUsage.reset();
-    this.kernel.beginPrompt({ turnId: localTurn });
+    this.eventStream.resetTurnUsage(localTurn);
+    this.kernel.beginPrompt({ turnId: localTurn, emitFrames: false });
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'prompt-dispatched',
+      turnId: localTurn,
+      exactTurnId: true,
+      origin: 'user',
+    });
     const started = Date.now();
     // 先占 active 槽再提交 — WS 的 turn.started 可能跑赢 HTTP 响应，
     // 不先占位会被误认为引擎自发回合（bgTurn）导致双回合错乱。
     const done = new Promise<string>((resolve) => {
-      this.active = { promptId: '', localTurn, resolve, turnFloor: this.lastMainEngineTurnId, startedAt: started };
+      const active: ActivePrompt = {
+        promptId: '', localTurn, turnFloor: this.lastMainEngineTurnId, startedAt: started,
+        resolve: (reason) => {
+          if (active.settled) return;
+          active.settled = true;
+          resolve(reason);
+        },
+      };
+      this.active = active;
       this.turnWatchdog.arm();
     });
     // Watchdog: if WS events are lost entirely (a cold-subscription window
@@ -826,7 +910,15 @@ export class KimiKapAdapter
     } catch (err) {
       this.emitApiError(err, localTurn);
       if (!this.kernel.isDisposed()) {
-        this.kernel.emitTurnEnded({ turnId: localTurn, stopReason: 'error', backgroundPending: this.hasBackgroundPending() });
+        this.turnSettlement.submit({
+          kind: 'turn.settlement',
+          op: 'turn-finished',
+          turnId: localTurn,
+          stopReason: 'error',
+          showStats: false,
+          backgroundPending: this.hasBackgroundPending(),
+          emitIdle: false,
+        });
       }
     } finally {
       clearInterval(watchdog);
@@ -837,7 +929,7 @@ export class KimiKapAdapter
       this.questions.settleOpen('turn-end');
       // 回合收尾：清在途转录节流定时器（尾条不丢，见 cancelSubagentCoalescers）。
       this.cancelSubagentCoalescers();
-      if (!this.disposed && !this.bgTurn && !this.terminatedByEngine) {
+      if (!this.disposed && !this.bgTurn && this.compactTurn === undefined && !this.terminatedByEngine) {
         this.kernel.setStatus('idle');
       }
     }
@@ -1133,16 +1225,31 @@ export class KimiKapAdapter
    *  skill_activation origin 自发开启、无 prompt id — 占 active 槽以
    *  engineTurnId 对齐等待，保持与普通 prompt 一致的忙碌/排队语义。 */
   private async runSkill(name: string, args?: string): Promise<void> {
-    const localTurn = ++this.turnId;
+    const localTurn = this.turnSettlement.turnId + 1;
     // 同 prompt()：新回合起点清工具卡状态机（迟到终态走 openAndSettle 兜底）。
     this.toolCards.clear();
     // 同 prompt()：刻意不清 lastMainEngineTurnId（占槽时快照为地板）。
-    this.turnUsage.reset();
-    this.kernel.beginPrompt({ turnId: localTurn });
+    this.eventStream.resetTurnUsage(localTurn);
+    this.kernel.beginPrompt({ turnId: localTurn, emitFrames: false });
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'prompt-dispatched',
+      turnId: localTurn,
+      exactTurnId: true,
+      origin: 'user',
+    });
     const started = Date.now();
     // 先占槽后提交（同 prompt）：turn.started 可能跑赢 :activate 响应。
     const done = new Promise<string>((resolve) => {
-      this.active = { promptId: `skill:${name}`, localTurn, resolve, turnFloor: this.lastMainEngineTurnId, startedAt: started };
+      const active: ActivePrompt = {
+        promptId: `skill:${name}`, localTurn, turnFloor: this.lastMainEngineTurnId, startedAt: started,
+        resolve: (reason) => {
+          if (active.settled) return;
+          active.settled = true;
+          resolve(reason);
+        },
+      };
+      this.active = active;
     });
     // 同 prompt()：WS 事件整段丢失（冷订阅窗口等）时回合仍会结束，周期性对账
     // 保证 skill 回合不会把 UI 永久钉在「执行中」（引擎侧无对应 prompt 即解挂）。
@@ -1165,7 +1272,15 @@ export class KimiKapAdapter
       // SkillActivated，重试会留下重复激活标记与遥测。占用错误只做显性化。
       this.emitApiError(err, localTurn);
       if (!this.kernel.isDisposed()) {
-        this.kernel.emitTurnEnded({ turnId: localTurn, stopReason: 'error', backgroundPending: this.hasBackgroundPending() });
+        this.turnSettlement.submit({
+          kind: 'turn.settlement',
+          op: 'turn-finished',
+          turnId: localTurn,
+          stopReason: 'error',
+          showStats: false,
+          backgroundPending: this.hasBackgroundPending(),
+          emitIdle: false,
+        });
       }
     } finally {
       clearInterval(watchdog);
@@ -1174,7 +1289,7 @@ export class KimiKapAdapter
       this.questions.settleOpen('turn-end');
       // 回合收尾：清在途转录节流定时器（尾条不丢，见 cancelSubagentCoalescers）。
       this.cancelSubagentCoalescers();
-      if (!this.disposed && !this.bgTurn && !this.terminatedByEngine) {
+      if (!this.disposed && !this.bgTurn && this.compactTurn === undefined && !this.terminatedByEngine) {
         this.kernel.setStatus('idle');
       }
     }
@@ -1643,19 +1758,25 @@ export class KimiKapAdapter
     // 有在途回合：resolve 等待，prompt()/runSkill() 的 finally 会发
     // turn.ended(cancelled) 并清槽；idle 由 terminatedByEngine 守卫。
     if (this.active) this.active.resolve('cancelled');
-    if (this.bgTurn) {
-      const local = this.bgTurn.localTurn;
-      this.bgTurn = undefined;
-      this.kernel.emitTurnEnded({ turnId: local, stopReason: 'cancelled', backgroundPending: false });
+    if (this.bgTurns.size > 0) {
+      const turns = [...this.bgTurns.values()];
+      this.bgTurns.clear();
+      for (const turn of turns) {
+        this.kernel.emitTurnEnded({ turnId: turn.localTurn, stopReason: 'cancelled', backgroundPending: false });
+      }
     }
     if (this.compactTurn !== undefined) {
       const local = this.compactTurn;
       this.compactTurn = undefined;
-      this.kernel.emitTurnEnded({
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'turn-finished',
         turnId: local,
         stopReason: 'cancelled',
         backgroundKind: 'compact',
+        showStats: false,
         backgroundPending: false,
+        emitIdle: false,
       });
     }
     // 即使有在途回合也立即广播终态 idle：prompt()/runSkill() 的 finally 被

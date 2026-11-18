@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Page } from "playwright-core";
+import type { Frame, Page } from "playwright-core";
 
 import { FakePage } from "./__fixtures__/fakePage";
 import { PwDebugCollector } from "./pwDebugCollector";
@@ -38,6 +38,7 @@ function fakeReq(opts: {
   headers?: Record<string, string>;
   postData?: string | null;
   failure?: { errorText: string } | null;
+  frame?: Frame;
 }) {
   return {
     url: () => opts.url,
@@ -46,6 +47,7 @@ function fakeReq(opts: {
     headers: () => opts.headers ?? {},
     postData: () => opts.postData ?? null,
     failure: () => opts.failure ?? null,
+    frame: () => opts.frame,
   };
 }
 
@@ -479,5 +481,67 @@ describe("PwDebugCollector — Playwright 数据采集与脱敏（Deliverable 5�
     const wsRes = wsBodies.get(wsEntry.id);
     expect(wsRes && "wsCapturedFrameCount" in wsRes ? wsRes.wsCapturedFrameCount : 0).toBe(4);
     expect(wsRes && "wsTruncated" in wsRes ? wsRes.wsTruncated : false).toBe(true);
+  });
+});
+
+
+describe("PwDebugCollector 文档代次", () => {
+  it("主 frame 导航递增 navigationId，子 frame 不递增；console 默认当前文档、network 保留历史", async () => {
+    const collector = new PwDebugCollector();
+    const page = new FakePage("docs", { url: "https://a.example/one" });
+    collector.ensureAttached(page as unknown as Page);
+    page.emitTestEvent("console", { type: () => "error", text: () => "old-error", location: () => ({}) });
+    const oldReq = fakeReq({ url: "https://a.example/api/old" });
+    page.emitTestEvent("request", oldReq);
+    page.emitTestEvent("request", fakeReq({ url: "https://a.example/two", type: "document", frame: page.mainFrame() }));
+    page.emitNavigate("https://a.example/two");
+    page.emitTestEvent("console", { type: () => "error", text: () => "new-error", location: () => ({}) });
+    const newReq = fakeReq({ url: "https://a.example/api/new" });
+    page.emitTestEvent("request", newReq);
+
+    const consoleSnap = await collector.consoleSnapshot(page as unknown as Page);
+    expect(consoleSnap!.navigationId).toBe(2);
+    expect(consoleSnap!.console.map((entry) => (entry as typeof entry & { navigationId?: number }).navigationId)).toEqual([1, 2]);
+    const networkSnap = await collector.networkSnapshot(page as unknown as Page);
+    expect(networkSnap!.network.map((entry) => (entry as typeof entry & { navigationId?: number }).navigationId)).toEqual([1, 2, 2]);
+
+    const host: ConsoleToolHost = {
+      payloadSpill: { spillPayloadResult: (_sid, _tool, text) => text },
+      pwDebug: collector,
+      builtinWebBrowser: () => undefined,
+      builtinTabIdForPage: async () => undefined,
+    };
+    const ref = fakeRef(page as unknown as Page);
+    const current = await runConsoleTool(host, "s1", ref, page as unknown as Page, {});
+    expect(textOf(current)).toContain("new-error");
+    expect(textOf(current)).not.toContain("old-error");
+    expect(textOf(current)).toContain("previousDocumentOmittedCount");
+    const history = await runConsoleTool(host, "s1", ref, page as unknown as Page, { includePreviousDocument: true });
+    expect(textOf(history)).toContain("old-error");
+    expect(textOf(history)).toContain("fromPreviousDocument");
+  });
+
+  it("same-document 导航不推进代次，迟到的旧请求错误仍归属请求文档", async () => {
+    const collector = new PwDebugCollector();
+    const page = new FakePage("docs-race", { url: "https://a.example/one" });
+    collector.ensureAttached(page as unknown as Page);
+    const slow = fakeReq({ url: "https://a.example/api/slow" });
+    page.emitTestEvent("request", slow);
+    page.emitTestEvent("request", fakeReq({ url: "https://a.example/two", type: "document", frame: page.mainFrame() }));
+    page.emitNavigate("https://a.example/two");
+    page.emitTestEvent("response", {
+      request: () => slow,
+      url: () => slow.url(),
+      status: () => 500,
+      headers: () => ({}),
+    });
+    page.emitNavigate("https://a.example/two#route");
+    page.emitTestEvent("console", { type: () => "error", text: () => "current-route-error", location: () => ({}) });
+
+    const net = await collector.networkSnapshot(page as unknown as Page);
+    expect(net!.navigationId).toBe(2);
+    expect(net!.netErrorEntries.map((entry) => entry.navigationId)).toEqual([1]);
+    const con = await collector.consoleSnapshot(page as unknown as Page);
+    expect(con!.console.at(-1)).toMatchObject({ navigationId: 2, text: "current-route-error" });
   });
 });

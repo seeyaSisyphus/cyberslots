@@ -33,6 +33,7 @@ import type {
   CommandCatalogAware,
   Compactable,
   ContextWindowAware,
+  DialectCensusAware,
   EngineAdapter,
   Goalable,
   InFlightUsageSnapshot,
@@ -41,9 +42,9 @@ import type {
   SubagentInspectable,
   TelemetryReadable,
 } from '../EngineAdapter';
-import { TurnLifecycleKernel, type EmittedEventSink } from '../ir';
-import { BackgroundLedger } from '../backgroundLedger';
+import { DialectCensusTracker, TurnLifecycleKernel, type DialectCensusSnapshot, type EmittedEventSink } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
+import { BackgroundLedger } from '../backgroundLedger';
 import type { SubagentProgressFrame } from '../subagentStream';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { TurnUsageAccumulator } from '../turnUsage';
@@ -51,8 +52,8 @@ import { SettledTools } from '../toolCard';
 import { OmpApprovalMode } from './approvalMode';
 import { TOOL_APPROVAL_APPROVE } from './approvalTitle';
 import { OmpCompactCards } from './compactCard';
-import type { HostToolCallOutcome, OmpHostToolsBridge } from './hostToolsBridge';
 import { ompAudit, ompSpawnEnv, resolveOmpCli } from './identity';
+import type { HostToolCallOutcome, OmpHostToolsBridge } from './hostToolsBridge';
 import { prepareOmpPromptFrame, prepareOmpSteerFrame } from './outboundPayload';
 import { createOmpTransport, type OmpExit, type OmpFrame, type OmpTransportLike } from './rpcTransport';
 import { OmpBackgroundJobs } from './ompBackgroundJobs';
@@ -64,6 +65,7 @@ import { OmpTurnLifecycle } from './ompTurnLifecycle';
 import {
   decodeOmpErrorFrame,
   decodeOmpGoalUpdateFrame,
+  decodeOmpInboundFrame,
   decodeOmpModesFrame,
   decodeOmpModelsFrame,
   decodeOmpPlanUpdateFrame,
@@ -73,9 +75,9 @@ import {
   decodeOmpUsageFrame,
 } from './ompWireDecoder';
 import {
+  ASYNC_WORK_CEILING_MS,
   type ActiveTurn,
   CONTROL_REQUEST_TIMEOUT_MS,
-  DEFERRED_FRAMES,
   type OmpAdapterOptions,
   type SubagentView,
   buildOmpArgs,
@@ -108,7 +110,8 @@ export class OmpAdapter
     Goalable,
     TelemetryReadable,
     ContextWindowAware,
-    SubagentInspectable
+    SubagentInspectable,
+    DialectCensusAware
 {
   private transport: OmpTransportLike | undefined;
   private engineSessionId = '';
@@ -118,9 +121,10 @@ export class OmpAdapter
 
   private readonly approvalMode: OmpApprovalMode;
   private readonly turnWatchdog: TurnWatchdog;
-  private readonly turnUsage = new TurnUsageAccumulator();
+  private readonly turnUsage: TurnUsageAccumulator;
   private readonly settledTools = new SettledTools();
   private readonly kernel: TurnLifecycleKernel;
+  readonly dialectCensus = new DialectCensusTracker('omp');
   private readonly toolCards: ToolCardController;
   private readonly bgLedger: BackgroundLedger;
   private readonly compactCards: OmpCompactCards;
@@ -141,6 +145,7 @@ export class OmpAdapter
     private readonly opts: OmpAdapterOptions,
     emit: EmittedEventSink,
   ) {
+    this.turnUsage = new TurnUsageAccumulator({ profile: opts.protocolProfile?.usage });
     const kernelSessionId = opts.resumeSessionId ?? `omp:${opts.cwd}#${++OmpAdapter.nextKernelSeq}`;
     this.kernel = new TurnLifecycleKernel({
       sessionId: kernelSessionId,
@@ -173,8 +178,17 @@ export class OmpAdapter
       {
         emit: (status) => this.kernel.ingest({ kind: 'background.status', ...status }),
         log: (message, fields) => log.debug('engine.omp', message, fields ?? {}),
+        onCeilingExpired: () => {
+          log.warn('engine.omp', 'async work ceiling reached — settled synthetic background key');
+          ompAudit('protocol-mismatch', 'async-work-ceiling', {});
+          this.background.settleBackgroundJobs();
+        },
       },
-      { pendingChannel: false },
+      opts.protocolProfile?.background ?? {
+        pendingChannel: false,
+        exemptTaskKinds: ['task'],
+        perJobCeilingMs: ASYNC_WORK_CEILING_MS,
+      },
     );
     this.turnWatchdog = new TurnWatchdog(
       () => this.opts.turnTimeoutMin ?? DEFAULT_TURN_WATCHDOG_MIN,
@@ -189,6 +203,7 @@ export class OmpAdapter
         fallback: this.runtimeSync.fallbackContextWindow,
       }),
       refreshUsage: (timeoutMs) => this.refreshContextUsage(undefined, timeoutMs),
+      ...(opts.protocolProfile?.compaction ? { compactionProfile: opts.protocolProfile.compaction } : {}),
     });
     this.subagentBatch = new OmpSubagentBatch({
       settledTools: this.settledTools,
@@ -227,9 +242,11 @@ export class OmpAdapter
       emitTaskToolCard: (input) => {
         this.kernel.ingest(decodeOmpTaskToolCardFrame(input));
       },
+      subagentCardProfile: opts.protocolProfile?.subagentCard,
     });
     this.controlPlane = new OmpControlPlane({
       kernel: this.kernel,
+      census: this.dialectCensus,
       turnWatchdog: this.turnWatchdog,
       approvalMode: this.approvalMode,
       getCwd: () => this.opts.cwd,
@@ -243,6 +260,7 @@ export class OmpAdapter
         this.emitError(source, message, code, status, transient),
       emitQuestionRequest: (req) =>
         this.kernel.ingest({ kind: 'permission.request', ...req, isQuestion: true }),
+      questionProfile: opts.protocolProfile?.question,
     });
     this.runtimeSync = new OmpRuntimeSync({
       ingest: (frame) => this.kernel.ingest(frame),
@@ -287,10 +305,16 @@ export class OmpAdapter
         this.emitError(source, message, code, status, transient, retry),
       refreshContextUsage: (origin) => this.refreshContextUsage(origin),
       notifySteerBoundary: () => this.steerBoundaryListener?.(),
+      turnSettlement: opts.protocolProfile?.turnSettlement,
+      retry: opts.protocolProfile?.retry,
     });
   }
 
   // ---- 测试可见的薄转发访问器（保持既有单测私有探测不改）
+
+  private get turnSettlement() {
+    return this.turnLifecycle.turnSettlement;
+  }
 
   private get activeTurn(): ActiveTurn | undefined {
     return this.turnLifecycle.activeTurn;
@@ -432,6 +456,7 @@ export class OmpAdapter
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.compactCards.settleOpenOnDispose('omp transport disposed');
     if (this.activeTurn) this.turnLifecycle.settleTurn('cancelled', { backgroundPending: false });
     this.background.settleLostBackgroundTasks(
       L('引擎已结束，任务结果未知', 'Engine disposed before the task reported a result'),
@@ -623,20 +648,27 @@ export class OmpAdapter
   private ensureTurn(host: boolean): number {
     return this.turnLifecycle.ensureTurn(host);
   }
+  getDialectCensus(): DialectCensusSnapshot {
+    return this.dialectCensus.snapshot();
+  }
 
   private handleFrame(frame: OmpFrame): void {
     if (this.disposed) return;
-    const type = str(frame.type);
+    const decoded = decodeOmpInboundFrame(frame, { census: this.dialectCensus });
+    const type = decoded.type;
     if (!type) return;
     this.turnWatchdog.feed();
+    const e = decoded.event;
+    if (e.kind !== 'extension_ui_request') {
+      this.kernel.applyDecodeResult(decoded.result);
+    }
 
-    switch (type) {
+    switch (e.kind) {
       case 'agent_start':
         this.ensureTurn(false);
         return;
       case 'turn_start':
         return;
-      case 'message_start':
       case 'message_update':
         if (this.turnLifecycle.dropLateAfterSettle(type)) return;
         this.turnLifecycle.onMessageFrame(frame);
@@ -694,12 +726,12 @@ export class OmpAdapter
         return;
       case 'host_uri_cancel':
         log.debug('engine.omp', 'ignoring inbound host_uri_cancel (no URI schemes published)', {
-          id: str(frame.id) ?? '',
-          targetId: str(frame.targetId) ?? '',
+          id: e.id,
+          targetId: e.targetId,
         });
         return;
       case 'host_tool_update':
-        log.debug('engine.omp', 'ignoring inbound host_tool_update', { id: str(frame.id) ?? '' });
+        log.debug('engine.omp', 'ignoring inbound host_tool_update', { id: e.id });
         return;
       case 'thinking_level_changed':
         this.runtimeSync.onThinkingLevelChanged(frame);
@@ -713,7 +745,7 @@ export class OmpAdapter
       case 'subagent_lifecycle':
       case 'subagent_progress':
       case 'subagent_event':
-        this.subagentCoord.onSubagentFrame(type, frame);
+        this.subagentCoord.onSubagentFrame(e.type, e.frame);
         return;
       case 'queue_update':
         this.runtimeSync.onQueueUpdate(frame);
@@ -725,7 +757,10 @@ export class OmpAdapter
         this.runtimeSync.onTodoReminder(frame);
         return;
       case 'available_commands_update':
-        if (Array.isArray(frame.commands)) this.runtimeSync.emitCommands(frame.commands);
+        if (e.commands) {
+          this.kernel.ingest({ kind: 'commands.update', commands: e.commands });
+          this.runtimeSync.settleCommandsReady();
+        }
         return;
       case 'command_output':
         this.runtimeSync.onCommandOutput(frame);
@@ -741,8 +776,8 @@ export class OmpAdapter
         return;
       case 'response':
         log.debug('engine.omp', 'unmatched response frame', {
-          command: str(frame.command),
-          success: frame.success,
+          command: e.command,
+          success: e.success,
         });
         return;
       case 'ready':
@@ -755,8 +790,6 @@ export class OmpAdapter
         this.turnLifecycle.onAutoRetryEnd(frame);
         return;
       default:
-        if (DEFERRED_FRAMES.has(type)) return;
-        ompAudit('unknown-event', `frame:${type}`, frame);
         return;
     }
   }

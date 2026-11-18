@@ -54,6 +54,11 @@ export function createScenarioObserver(scenario) {
     /** 后台任务账本：事件次数 / 出现过的 active 任务数（background 场景用）。 */
     backgroundTasks: 0,
     backgroundActive: 0,
+    backgroundOpenCount: 0,
+    usageSamples: [],
+    usageViolationCount: 0,
+    journeyStages: undefined,
+    lifecycleEvents: [],
     activity: false,
     answerErrors: [],
   };
@@ -62,6 +67,7 @@ export function createScenarioObserver(scenario) {
   let answerer;
   let waiters = [];
   let conditionWaiters = [];
+  let lifecycleRevision = 0;
   const flushConditionWaiters = () => {
     for (let i = conditionWaiters.length - 1; i >= 0; i -= 1) {
       const waiter = conditionWaiters[i];
@@ -90,6 +96,10 @@ export function createScenarioObserver(scenario) {
     }
   };
   const emit = (event) => {
+    if (scenario === 'background') {
+      report.lifecycleEvents.push(event);
+      lifecycleRevision += 1;
+    }
     // 后台账本证据：适配器直连录制（无 SessionManager）看不到 `background.tasks`
     // 全量快照，看到的是引擎侧增量 —— `background.status{alive}` 与
     // `background.task.upsert/settled`。三者任一都算「后台通道被点亮」。
@@ -177,7 +187,26 @@ export function createScenarioObserver(scenario) {
         if (event.stopReason === 'end_turn') report.endTurn += 1;
         if (event.stopReason === 'cancelled') report.cancelled += 1;
         if (event.stopReason === 'interrupted') report.interrupted += 1;
+        report.backgroundOpenCount = activeBgTaskIds.size;
+        if (event.usage && typeof event.usage === 'object') {
+          const inp = Number(event.usage.inputTokens ?? 0);
+          const out = Number(event.usage.outputTokens ?? 0);
+          const cached = Number(event.usage.cachedInputTokens ?? 0);
+          const tot = Number(event.usage.totalTokens ?? inp + out);
+          report.usageSamples.push({ inputTokens: inp, outputTokens: out, cachedInputTokens: cached, totalTokens: tot });
+          if (inp < 0 || out < 0 || cached < 0 || tot < 0 || tot < inp + out) {
+            report.usageViolationCount += 1;
+          }
+        }
         break;
+      case 'usage.update': {
+        const used = Number(event.used ?? 0);
+        const size = Number(event.size ?? 0);
+        if (!Number.isFinite(used) || !Number.isFinite(size) || used < 0 || size < 0) {
+          report.usageViolationCount += 1;
+        }
+        break;
+      }
       case 'error':
         report.errors += 1;
         report.errorDigests.push(errorDigest(event));
@@ -194,9 +223,10 @@ export function createScenarioObserver(scenario) {
       answerer = fn;
     },
     beginPrompt() {
+      report.activity = false;
+      if (scenario === 'journey') return;
       // 场景断言只看本次 prompt 回合：清掉 start/自发回合的终态、提问与工具卡证据；
       // 保留 errors/answerErrors（启动期故障同样应阻止写盘）与 answered 去重。
-      report.activity = false;
       report.started = 0;
       report.ended = 0;
       report.endTurn = 0;
@@ -208,7 +238,11 @@ export function createScenarioObserver(scenario) {
       report.questions = 0;
       report.planOutput = false;
       report.toolCards.length = 0;
+      report.lifecycleEvents.length = 0;
       activeBgTaskIds.clear();
+    },
+    getActiveBackgroundCount() {
+      return activeBgTaskIds.size;
     },
     hasOpenTurn() {
       return report.started > report.ended;
@@ -220,6 +254,32 @@ export function createScenarioObserver(scenario) {
     /** 等当前仍在途的后台子代理任务完成（用于异步 subagent 的真实完成收尾）。 */
     waitForBackgroundSettled(timeoutMs) {
       return waitUntil(() => activeBgTaskIds.size === 0, timeoutMs);
+    },
+    /** 每个真实事件都续 quiet 窗口；总预算独立于普通回合 drain，失败由调用方显性抛出。 */
+    waitForBackgroundContinuation(timeoutMs) {
+      const startedAt = Date.now();
+      const maxWaitMs = Math.max(300_000, timeoutMs * 5);
+      let lastActivityAt = startedAt;
+      let observedRevision = lifecycleRevision;
+      return new Promise((resolve) => {
+        const check = () => {
+          if (backgroundContinuationProblems(report.lifecycleEvents).length === 0) {
+            resolve(true);
+            return;
+          }
+          const now = Date.now();
+          if (observedRevision !== lifecycleRevision) {
+            observedRevision = lifecycleRevision;
+            lastActivityAt = now;
+          }
+          if (now - lastActivityAt >= timeoutMs || now - startedAt >= maxWaitMs) {
+            resolve(false);
+            return;
+          }
+          setTimeout(check, Math.min(100, timeoutMs));
+        };
+        check();
+      });
     },
     /** 等所有已开始但未收尾的回合关闭（防止 tail settle 窗口切在 Turn 2 半途）。 */
     waitForOpenTurnsClosed(timeoutMs) {
@@ -352,6 +412,102 @@ export async function runCompactPhase(adapter, observer, recorder) {
   return observer.report;
 }
 
+export const JOURNEY_CANONICAL_STAGES = Object.freeze([
+  'edit',
+  'background',
+  'subagent',
+  'question',
+  'steer',
+  'compact',
+  'resume',
+]);
+
+/** 按引擎能力面裁剪复合 journey 阶段（edit / resume 普适；其余按 native 裁剪）。 */
+export function clipJourneyStages(_engine, nativeFaces) {
+  const has = (face) => nativeFaces?.has?.(face) ?? Boolean(nativeFaces?.[face] === 'native');
+  const stages = ['edit'];
+  if (has('backgroundLedger')) stages.push('background');
+  if (has('subagentCards') || has('subagentRoles')) stages.push('subagent');
+  if (has('askUserForm')) stages.push('question');
+  if (has('steer')) stages.push('steer');
+  if (has('compact')) stages.push('compact');
+  stages.push('resume');
+  return stages;
+}
+
+/** 多阶段 journey 执行器：在同一会话串起能力裁剪后的各阶段，最后跨进程 resume 收尾。 */
+export async function runJourneyPhases({
+  engine,
+  args,
+  observer,
+  recorder,
+  makeAdapter,
+  resumeOptionFor,
+  stagePrompts = {},
+}) {
+  const defs = getScenarioDefinitions();
+  const journeyDef = defs.journey ?? {};
+  const stages = Array.isArray(args.journeyStages) && args.journeyStages.length > 0
+    ? [...args.journeyStages]
+    : ['edit', 'resume'];
+  observer.report.journeyStages = stages;
+  const first = makeAdapter();
+  bindScenarioAnswerer(observer, first);
+  let firstStarted;
+  try {
+    firstStarted = await first.start();
+    for (const stage of stages) {
+      if (stage === 'resume') continue;
+      if (stage === 'compact') {
+        await runCompactPhase(first, observer, recorder);
+        continue;
+      }
+      const promptText =
+        stagePrompts[stage] ??
+        defs[stage]?.promptByEngine?.[engine] ??
+        defs[stage]?.prompt ??
+        journeyDef.stagePrompts?.[stage] ??
+        `Execute stage: ${stage}`;
+      await runScenario(first, { ...args, scenario: stage, prompt: promptText }, observer);
+    }
+    if (typeof observer.waitForBackgroundSettled === 'function') {
+      await observer.waitForBackgroundSettled(Math.min(args.activityTimeoutMs ?? 30_000, 30_000));
+    }
+  } finally {
+    await first.dispose().catch(() => undefined);
+  }
+  const resumeSessionId =
+    (typeof firstStarted?.engineSessionId === 'string' && firstStarted.engineSessionId) ||
+    observer.report.engineSessionId;
+  if (stages.includes('resume')) {
+    if (!resumeSessionId) {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        'journey: 缺少续接用 engineSessionId',
+      );
+    }
+    const phase1Frames = recorder?.lines?.length ?? 0;
+    const optionFor = resumeOptionFor ?? ((id) => (engine === 'codex' ? { resumeThreadId: id } : { resumeSessionId: id }));
+    const second = makeAdapter(optionFor(resumeSessionId));
+    bindScenarioAnswerer(observer, second);
+    try {
+      await second.start();
+      const resumePrompt = stagePrompts.resume ?? defs.resume?.resumePrompt ?? 'Continue journey and finish.';
+      await runScenario(second, { ...args, scenario: 'resume', prompt: resumePrompt }, observer);
+    } finally {
+      await second.dispose().catch(() => undefined);
+    }
+    const totalLines = recorder?.lines?.length ?? phase1Frames;
+    observer.report.phases = [
+      { phase: 1, frames: phase1Frames },
+      { phase: 2, frames: Math.max(0, totalLines - phase1Frames) },
+    ];
+    observer.report.resumeSessionId = resumeSessionId;
+  }
+  observer.report.backgroundOpenAtEnd = observer.getActiveBackgroundCount();
+  return observer.report;
+}
+
 /**
  * 共用场景机（三引擎只在 host/adapter 构造处分叉）：
  *   · 所有场景自动答 permission.request，防 edit 审批 / question 提问挂死；
@@ -418,13 +574,23 @@ export async function runScenario(adapter, args, observer, options = {}) {
   if (!outcome.ok && args.scenario !== 'cancel') {
     throw outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error));
   }
-  const drainTimeoutMs = Math.min(activityTimeoutMs, 60_000);
-  const drainDeadline = Date.now() + drainTimeoutMs;
+  const drainTimeoutMs = activityTimeoutMs;
   // 异步子代理引擎（如 opencode v2.3.0）Turn 1 先落 Running 回执再由子会话触发 Turn 2 总结：
   // `subagent` 场景须等子代理与自发续跑回合一并收尾，避免截断成 `turn.open-at-finalize` 或双录方差。
   if (args.scenario === 'subagent' && typeof observer.waitForBackgroundSettled === 'function') {
     await observer.waitForBackgroundSettled(drainTimeoutMs);
   }
+  if (args.scenario === 'background' && args.engine === 'kimi' && typeof observer.waitForBackgroundContinuation === 'function') {
+    const complete = await observer.waitForBackgroundContinuation(drainTimeoutMs);
+    if (!complete) {
+      const problems = backgroundContinuationProblems(observer.report.lifecycleEvents);
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        `background: 续跑生命周期等待超时且证据不完整：${problems.join('；')}`,
+      );
+    }
+  }
+  const drainDeadline = Date.now() + drainTimeoutMs;
   if (settleMs > 0) await sleep(settleMs);
   if (args.scenario !== 'cancel' && typeof observer.waitForOpenTurnsClosed === 'function') {
     while (observer.hasOpenTurn?.() === true) {
@@ -459,6 +625,102 @@ export function errorDigest(event) {
   return parts.join(' ');
 }
 
+const BACKGROUND_TERMINAL_STATUSES = new Set(['completed', 'failed', 'canceled', 'lost', 'timed_out']);
+
+function isBackgroundTerminal(event) {
+  if (event?.type === 'background.task.settled') return true;
+  if (event?.type === 'background.status') return event.change === 'terminated';
+  return event?.type === 'background.task.upsert' && BACKGROUND_TERMINAL_STATUSES.has(event.task?.status);
+}
+
+/** 后台「派发 → 待接续 → 续跑 → 收尾」证据；缺哪一段就返回哪一段，供录制与 eval 共用。 */
+export function backgroundContinuationProblems(events) {
+  const firstStart = events.findIndex((event) => event?.type === 'turn.started');
+  if (firstStart < 0) return ['初始回合未开始'];
+  const initialTurnId = events[firstStart].turnId;
+  const problems = [];
+  const starts = events
+    .map((event, index) => ({ event, index }))
+    .filter(({ event }) => event?.type === 'turn.started');
+  const ends = events
+    .map((event, index) => ({ event, index }))
+    .filter(({ event }) => event?.type === 'turn.ended');
+  const startCounts = new Map();
+  const endCounts = new Map();
+  for (const { event } of starts) startCounts.set(event.turnId, (startCounts.get(event.turnId) ?? 0) + 1);
+  for (const { event } of ends) endCounts.set(event.turnId, (endCounts.get(event.turnId) ?? 0) + 1);
+  for (const [turnId, count] of startCounts) {
+    if (count !== 1) problems.push(`回合 ${turnId} 重复 turn.started`);
+    const ended = endCounts.get(turnId) ?? 0;
+    if (ended === 0) problems.push(`回合 ${turnId} 缺少 turn.ended`);
+    else if (ended !== 1) problems.push(`回合 ${turnId} 重复 turn.ended`);
+  }
+  const initialEnds = ends.filter(({ event }) => event.turnId === initialTurnId);
+  if (initialEnds.length === 0) problems.push('初始回合未收尾');
+  const badStop = (event) => ['error', 'failed', 'cancelled', 'canceled', 'interrupted'].includes(event.stopReason);
+  if (initialEnds.some(({ event }) => badStop(event))) problems.push('初始回合不是成功终态');
+
+  const hasPending = events.some((event) =>
+    (event?.type === 'turn.ended' && event.backgroundPending === true) ||
+    (event?.type === 'background.status' && (event.pending ?? 0) > 0));
+  if (!hasPending) problems.push('缺少后台待接续证据');
+  if (!events.some(isBackgroundTerminal)) problems.push('缺少后台任务终态');
+
+  const activeTaskIds = new Set();
+  let lastCounts;
+  for (const event of events) {
+    if (event?.type === 'background.status') {
+      lastCounts = { alive: event.alive ?? 0, pending: event.pending ?? 0 };
+    } else if (event?.type === 'background.task.upsert') {
+      const id = event.task?.id;
+      if (typeof id !== 'string' || !id) continue;
+      if (BACKGROUND_TERMINAL_STATUSES.has(event.task?.status)) activeTaskIds.delete(id);
+      else activeTaskIds.add(id);
+    } else if (event?.type === 'background.task.settled') {
+      activeTaskIds.delete(event.taskId);
+    } else if (event?.type === 'background.task.reset') {
+      activeTaskIds.clear();
+    }
+  }
+  if (activeTaskIds.size > 0) problems.push(`仍有 ${activeTaskIds.size} 个后台任务未终态`);
+  if (lastCounts && (lastCounts.alive > 0 || lastCounts.pending > 0)) {
+    problems.push(`后台账目未归零（alive=${lastCounts.alive}, pending=${lastCounts.pending}）`);
+  }
+  const continuations = starts.filter(({ event, index }) => {
+    if (index <= firstStart || event.turnId === initialTurnId) return false;
+    const end = ends.find((candidate) => candidate.event.turnId === event.turnId);
+    return end?.event.backgroundKind !== 'compact';
+  });
+  if (continuations.length === 0) problems.push('缺少续跑 turn.started');
+  for (const { event: started, index: start } of continuations) {
+    const turnId = started.turnId;
+    const turnEnds = ends.filter(({ event }) => event.turnId === turnId);
+    const end = turnEnds[0]?.index;
+    if (turnEnds.some(({ event }) => badStop(event))) problems.push(`续跑 ${turnId} 不是成功终态`);
+    if (end === undefined) continue;
+    const within = events.slice(start + 1, end);
+    if (within.some((event) => event?.type === 'session.status' && event.status === 'idle')) {
+      problems.push(`续跑 ${turnId} 收尾前提前 idle`);
+    }
+    if (!within.some((event) => event?.type === 'session.status' && event.status === 'running')) {
+      problems.push(`续跑 ${turnId} 未进入 session.status=running`);
+    }
+    const hasActivity = within.some((event) =>
+      event?.turnId === turnId &&
+      ((event.type === 'text.delta' && typeof event.text === 'string' && event.text.length > 0) ||
+        (event.type === 'thinking.delta' && typeof event.text === 'string' && event.text.length > 0) ||
+        event.type === 'tool.upsert'));
+    if (!hasActivity) problems.push(`续跑 ${turnId} 没有正文/思考/工具活动`);
+  }
+  if (ends.length > 0) {
+    const lastEndIndex = Math.max(...ends.map(({ index }) => index));
+    if (!events.slice(lastEndIndex + 1).some((event) => event?.type === 'session.status' && event.status === 'idle')) {
+      problems.push('全部续跑收尾后未回落 session.status=idle');
+    }
+  }
+  return [...new Set(problems)];
+}
+
 /** 事件/文件证据断言；不满足直接抛错（调用方不会写 recorded）。
  *  `engine` 决定 cancel 的可接受终态（claude/codex 发 interrupted，其余 cancelled）。 */
 export function assertScenarioOutcome(scenario, report, workspace, engine) {
@@ -480,6 +742,48 @@ export function assertScenarioOutcome(scenario, report, workspace, engine) {
     //（或适配器没把账本转发出来），两种情况都不该当「后台场景已覆盖」。
     if (report.backgroundTasks < 1) failed('background: 未观察到 background.tasks 事件');
     if (report.backgroundActive < 1) failed('background: 未观察到任何 active 的后台任务');
+    if (engine === 'kimi') {
+      const problems = backgroundContinuationProblems(report.lifecycleEvents ?? []);
+      if (problems.length > 0) failed(`background: 续跑生命周期不完整：${problems.join('；')}`);
+    }
+  }
+  if (scenario === 'journey') {
+    const stages = Array.isArray(report.journeyStages) ? report.journeyStages : [];
+    if (stages.length === 0) failed('journey: 缺少 journeyStages 清单');
+    if ((report.usageViolationCount ?? 0) > 0) {
+      failed(`journey: 用量守恒违例 ${report.usageViolationCount} 次`);
+    }
+    if ((report.backgroundOpenAtEnd ?? 0) > 0) {
+      failed(`journey: 结束时后台台账未归零（open=${report.backgroundOpenAtEnd}）`);
+    }
+    if (stages.includes('edit')) {
+      const target = join(workspace, 'WIRE_EDIT.txt');
+      if (!existsSync(target)) failed(`journey(edit): 未生成 ${target}`);
+    }
+    if (stages.includes('background') && report.backgroundTasks < 1) {
+      failed('journey(background): 未观察到 background.tasks 事件');
+    }
+    if (stages.includes('subagent')) {
+      const hasSub = report.toolCards.some((c) => c.hasSubagent === true || c.toolName === 'subagent');
+      if (!hasSub) failed('journey(subagent): 未观察到子代理卡');
+    }
+    if (stages.includes('question') && report.questions < 1) {
+      failed('journey(question): 未观察到提问卡');
+    }
+    if (stages.includes('steer') && report.steerAccepted !== true) {
+      failed('journey(steer): steer 未被受理');
+    }
+    if (stages.includes('compact') && !(report.compactionEvidence > 0)) {
+      failed('journey(compact): 未观察到压缩证据');
+    }
+    if (stages.includes('resume')) {
+      const phases = Array.isArray(report.phases) ? report.phases : [];
+      if (phases.length !== 2 || !report.resumeSessionId) {
+        failed('journey(resume): 缺少两段续接证据');
+      }
+    }
+    if (report.endTurn < 1) failed('journey: 至少需要一次正常 end_turn 收尾');
+    return;
   }
   if (scenario === 'compact') {
     const phases = Array.isArray(report.phases) ? report.phases : [];

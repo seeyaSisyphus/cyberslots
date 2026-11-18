@@ -1012,8 +1012,10 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     });
     await hDrop.adapter.start();
     await hDrop.adapter.prompt('first ok');
+    expect(of(hDrop.events, 'models.update').map((event) => event.current)).toEqual(['gemini-4-argon']);
     await expect(hDrop.adapter.preparePrompt('xhigh', 'tok-1')).rejects.toMatchObject({
       code: 'antigravity-model-unavailable',
     });
+    expect(of(hDrop.events, 'models.update').map((event) => event.current)).toEqual(['gemini-4-argon']);
   });
 });

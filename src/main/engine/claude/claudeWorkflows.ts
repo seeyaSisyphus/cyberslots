@@ -6,7 +6,7 @@
 import type { MonitorTaskView, WorkflowRunView } from '@shared/types';
 import { settleWorkflowView } from '@shared/workflowSettle';
 
-import { compatAudit } from '../compatAudit';
+import { reportProtocolIssue } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { buildToolContent } from '../toolCard';
 import type { TurnUsageAccumulator } from '../turnUsage';
@@ -17,18 +17,13 @@ import {
   workflowViewStart,
   workflowViewUpsertAgent,
 } from '../workflowView';
-import {
-  type ClaudeMonitorCard,
-  extractMessageText,
-  extractMonitorEventLines,
-  num,
-  pickTranscriptDir,
-  str,
-} from './claudeWire';
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
-}
+import { type ClaudeMonitorCard } from './claudeWire';
+import type {
+  ClaudeDecodedMonitorNotification,
+  ClaudeDecodedMonitorUserEvent,
+  ClaudeDecodedSystemEvent,
+  ClaudeDecodedWorkflowAgentEntry,
+} from './claudeWireDecoder';
 
 export interface ClaudeWorkflowsHost {
   readonly toolCards: ToolCardController;
@@ -57,42 +52,20 @@ export class ClaudeWorkflows {
   // ------------------------------------------------------------------ Monitor
 
   /** Monitor 事件通道（2.1.296 排队 user 消息投递事件）。返回 true 表示已认领。 */
-  handleMonitorUserEvent(ev: Record<string, unknown>): boolean {
-    const message = ev.message && typeof ev.message === 'object' ? (ev.message as Record<string, unknown>) : undefined;
-    const valueRaw = ev.value ?? message?.value;
-    const value = valueRaw && typeof valueRaw === 'object' ? (valueRaw as Record<string, unknown>) : undefined;
-    const structuredRaw = ev.monitorEvent ?? message?.monitorEvent ?? value?.monitorEvent;
-    const structured =
-      structuredRaw && typeof structuredRaw === 'object' ? (structuredRaw as Record<string, unknown>) : undefined;
-    const contentText = extractMessageText(message?.content);
-    const bodyText = str(value?.body) ?? '';
-    const summaryText = str(value?.summary) ?? '';
-    if (!structured && !/Monitor event:|<event\b/i.test(`${contentText}\n${bodyText}\n${summaryText}`)) {
-      return false;
-    }
-
-    const watchId =
-      str(structured?.watchId) ??
-      str(structured?.watch_id) ??
-      str(structured?.taskId) ??
-      str(structured?.task_id) ??
-      str(value?.taskId) ??
-      str(value?.task_id);
+  handleMonitorUserEvent(ev: ClaudeDecodedMonitorUserEvent): boolean {
+    if (!ev.matched) return false;
+    const watchId = ev.watchId;
     let toolUseId = watchId ? this.monitorTaskIdToToolUse.get(watchId) : undefined;
     if (!toolUseId && !watchId && this.monitorCards.size === 1) {
       toolUseId = this.monitorCards.keys().next().value;
     }
     const entry = toolUseId ? this.monitorCards.get(toolUseId) : undefined;
     if (!entry || !toolUseId) {
-      compatAudit.record('claude', 'unknown-event', 'monitorEvent:unmapped', ev);
+      reportProtocolIssue({ kind: 'unknown', engine: 'claude', detail: 'monitorEvent:unmapped', raw: ev.auditRaw ?? ev });
       return true;
     }
 
-    let lines: string[] = [];
-    for (const candidate of [bodyText, contentText, summaryText]) {
-      lines = extractMonitorEventLines(candidate);
-      if (lines.length) break;
-    }
+    const lines = ev.lines;
     if (lines.length) {
       entry.eventCount += lines.length;
       const events = [...(entry.monitor.events ?? []), ...lines].slice(-50);
@@ -124,22 +97,18 @@ export class ClaudeWorkflows {
     turnId: number,
     isError: boolean,
     content: string | undefined,
-    structuredToolUseResult: unknown,
+    monitorResult?: { readonly taskId?: string; readonly timeoutMs?: number; readonly exitCode?: number; readonly timedOut: boolean },
   ): boolean {
     const monitorEntry = this.monitorCards.get(id);
     if (!monitorEntry) return false;
-    const structured = asRecord(structuredToolUseResult) ?? {};
-    const taskId =
-      str(structured.taskId) ??
-      str(structured.task_id) ??
-      /Monitor started \(task ([^,)]+)/.exec(content ?? '')?.[1];
+    const taskId = monitorResult?.taskId ?? /Monitor started \(task ([^,)]+)/.exec(content ?? '')?.[1];
     const isDispatchReceipt = taskId != null || /Monitor started \(task /.test(content ?? '');
     if (isDispatchReceipt && !isError) {
       if (taskId) {
         monitorEntry.taskId = taskId;
         this.monitorTaskIdToToolUse.set(taskId, id);
       }
-      const timeoutMs = num(structured.timeoutMs) ?? num(structured.timeout_ms);
+      const timeoutMs = monitorResult?.timeoutMs;
       if (timeoutMs != null) monitorEntry.monitor = { ...monitorEntry.monitor, timeoutMs };
       return true;
     }
@@ -147,11 +116,8 @@ export class ClaudeWorkflows {
     this.host.onMonitorSettled(id);
     if (taskId) this.monitorTaskIdToToolUse.delete(taskId);
     else if (monitorEntry.taskId) this.monitorTaskIdToToolUse.delete(monitorEntry.taskId);
-    const exitCode = num(structured.exitCode) ?? num(structured.exit_code);
-    const timedOut =
-      structured.timedOut === true ||
-      structured.timed_out === true ||
-      /timed?\s*out|timeout/i.test(content ?? '');
+    const exitCode = monitorResult?.exitCode;
+    const timedOut = monitorResult?.timedOut === true || /timed?\s*out|timeout/i.test(content ?? '');
     const lines = (content ?? '').split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
     if (lines.length) monitorEntry.eventCount += lines.length;
     const updated: MonitorTaskView = {
@@ -186,10 +152,10 @@ export class ClaudeWorkflows {
   }
 
   /** system/task_notification 的 Monitor 终态支路：先于子代理逻辑认领，返回 true 表示已处理。 */
-  tryHandleMonitorNotification(ev: Record<string, unknown>): boolean {
-    const taskId = str(ev.task_id);
+  tryHandleMonitorNotification(ev: ClaudeDecodedMonitorNotification): boolean {
+    const taskId = ev.taskId;
     const monitorToolUseId =
-      str(ev.tool_use_id) ?? (taskId ? this.monitorTaskIdToToolUse.get(taskId) : undefined);
+      ev.toolUseId ?? (taskId ? this.monitorTaskIdToToolUse.get(taskId) : undefined);
     const monitorEntry = monitorToolUseId ? this.monitorCards.get(monitorToolUseId) : undefined;
     if (!monitorEntry || !monitorToolUseId) return false;
 
@@ -199,10 +165,10 @@ export class ClaudeWorkflows {
     this.host.onMonitorSettled(monitorToolUseId);
     this.host.markBgReceiptTombstone?.(monitorToolUseId);
 
-    const statusRaw = str(ev.status);
+    const statusRaw = ev.status;
     const stopped = statusRaw === 'stopped';
     const failed = statusRaw === 'failed';
-    const summary = str(ev.summary) ?? '';
+    const summary = ev.summary ?? '';
     const lines = summary.split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
     if (lines.length) monitorEntry.eventCount += lines.length;
     const events = [...(monitorEntry.monitor.events ?? []), ...lines].slice(-50);
@@ -283,9 +249,9 @@ export class ClaudeWorkflows {
   // ----------------------------------------------------------------- Workflow
 
   /** task_started / task_progress / task_notification 是否属于动态工作流。 */
-  isWorkflowTask(ev: Record<string, unknown>): boolean {
-    const taskId = str(ev.task_id);
-    const toolUseId = str(ev.tool_use_id);
+  isWorkflowTask(ev: Pick<ClaudeDecodedMonitorNotification, 'taskId' | 'toolUseId'>): boolean {
+    const taskId = ev.taskId;
+    const toolUseId = ev.toolUseId;
     return (
       (!!taskId && this.workflowTaskIdToToolUse.has(taskId)) ||
       (!!toolUseId && this.workflowToolUseToTaskId.has(toolUseId))
@@ -293,18 +259,18 @@ export class ClaudeWorkflows {
   }
 
   /** system/task_started（local_workflow）→ 关联后台工作流并开/刷 WorkflowCard。 */
-  handleWorkflowTaskStarted(ev: Record<string, unknown>): void {
-    const taskId = str(ev.task_id);
-    const toolUseId = str(ev.tool_use_id);
+  handleWorkflowTaskStarted(ev: Extract<ClaudeDecodedSystemEvent, { subtype: 'task_started' }>): void {
+    const taskId = ev.taskId;
+    const toolUseId = ev.toolUseId;
     if (!taskId || !toolUseId) return;
     this.workflowTaskIdToToolUse.set(taskId, toolUseId);
     this.workflowToolUseToTaskId.set(toolUseId, taskId);
     this.activeWorkflowToolUseId = toolUseId;
-    const workflowName = str(ev.workflow_name);
+    const workflowName = ev.workflowName;
     const view = this.ensureWorkflowView(
       toolUseId,
       workflowName || 'workflow',
-      str(ev.description),
+      ev.description,
       { authoritative: workflowName !== undefined },
     );
     view.taskId = taskId;
@@ -314,34 +280,24 @@ export class ClaudeWorkflows {
   }
 
   /** system/task_progress → 聚合后台工作流 token/工具/耗时 + 内嵌 workflow_progress[]。 */
-  handleWorkflowTaskProgress(ev: Record<string, unknown>): void {
-    const taskId = str(ev.task_id);
+  handleWorkflowTaskProgress(ev: Extract<ClaudeDecodedSystemEvent, { subtype: 'task_progress' }>): void {
+    const taskId = ev.taskId;
     const toolUseId = taskId ? this.workflowTaskIdToToolUse.get(taskId) : undefined;
     if (!toolUseId) return;
     const view = this.workflowViews.get(toolUseId);
     if (!view) return;
-    const usage = ev.usage && typeof ev.usage === 'object' ? (ev.usage as Record<string, unknown>) : {};
-    const totalTokens = num(usage.total_tokens) ?? 0;
-    const toolUses = num(usage.tool_uses) ?? 0;
-    const durationMs = num(usage.duration_ms) ?? 0;
-    if (totalTokens > 0 || toolUses > 0 || durationMs > 0) {
-      view.usage = { totalTokens, toolUses, durationMs };
+    if (ev.totalTokens > 0 || ev.toolUses > 0 || ev.durationMs > 0) {
+      view.usage = { totalTokens: ev.totalTokens, toolUses: ev.toolUses, durationMs: ev.durationMs };
     }
-    const progress = ev.workflow_progress;
-    if (Array.isArray(progress)) {
-      for (const raw of progress) {
-        if (!raw || typeof raw !== 'object') continue;
-        const entry = raw as Record<string, unknown>;
-        const t = str(entry.type);
-        if (t === 'workflow_phase') this.ensureWorkflowPhase(view, entry);
-        else if (t === 'workflow_agent') this.applyWorkflowAgentEntry(view, entry);
-      }
+    for (const item of ev.workflowProgress) {
+      if (item.kind === 'phase') this.ensureWorkflowPhase(view, item.title, item.index);
+      else this.applyWorkflowAgentEntry(view, item.agent);
     }
     this.emitWorkflow(toolUseId);
   }
 
   /** 顶层 workflow_agent 事件 → upsert 一个子代理成员并刷新卡。 */
-  handleWorkflowAgent(ev: Record<string, unknown>): void {
+  handleWorkflowAgent(ev: ClaudeDecodedWorkflowAgentEntry): void {
     const toolUseId =
       this.activeWorkflowToolUseId ??
       (this.workflowViews.size === 1 ? this.workflowViews.keys().next().value : undefined);
@@ -352,51 +308,48 @@ export class ClaudeWorkflows {
     this.emitWorkflow(toolUseId);
   }
 
-  private ensureWorkflowPhase(view: WorkflowRunView, entry: Record<string, unknown>): void {
-    const rawTitle = str(entry.title) || str(entry.phaseTitle);
-    const phaseIndex = num(entry.index) ?? num(entry.phaseIndex);
+  private ensureWorkflowPhase(view: WorkflowRunView, rawTitle?: string, phaseIndex?: number): void {
     if (!rawTitle && phaseIndex == null) return;
     const title = rawTitle || `Phase ${phaseIndex}`;
     if (view.phases.some((p) => p.title === title)) return;
     view.phases.push({ title, agents: [] });
   }
 
-  private applyWorkflowAgentEntry(view: WorkflowRunView, ev: Record<string, unknown>): void {
-    const agentId = str(ev.agentId) ?? str(ev.agent_id);
+  private applyWorkflowAgentEntry(view: WorkflowRunView, ev: ClaudeDecodedWorkflowAgentEntry): void {
+    const agentId = ev.agentId;
     if (!agentId) return;
-    const phaseIndex = num(ev.phaseIndex);
-    const phaseTitle = str(ev.phaseTitle);
-    const label = str(ev.label) || agentId;
+    const phaseIndex = ev.phaseIndex;
+    const phaseTitle = ev.phaseTitle;
+    const label = ev.label || agentId;
     const title = phaseTitle || (phaseIndex != null ? `Phase ${phaseIndex}` : undefined);
     let phase = title ? view.phases.find((p) => p.title === title) : undefined;
     if (!phase) {
       phase = { title: title || `Phase ${view.phases.length + 1}`, agents: [] };
       view.phases.push(phase);
     }
-    const rawIsolation = str(ev.isolation);
     const isolation =
-      rawIsolation === 'worktree' || rawIsolation === 'remote' ? rawIsolation : undefined;
+      ev.isolation === 'worktree' || ev.isolation === 'remote' ? ev.isolation : undefined;
     const patch: WorkflowRunView['phases'][number]['agents'][number] = {
       id: agentId,
       label,
       phaseIndex,
       phaseTitle: phaseTitle || undefined,
-      state: mapWorkflowAgentState(str(ev.state)),
-      model: str(ev.model) || undefined,
-      attempt: num(ev.attempt),
-      lastToolName: str(ev.lastToolName) || undefined,
-      lastToolSummary: str(ev.lastToolSummary) || undefined,
-      promptPreview: str(ev.promptPreview) || undefined,
-      resultPreview: str(ev.resultPreview) || undefined,
-      tokens: num(ev.tokens),
-      toolCalls: num(ev.toolCalls),
-      durationMs: num(ev.durationMs),
-      agentType: str(ev.agentType) || undefined,
+      state: mapWorkflowAgentState(ev.state),
+      model: ev.model || undefined,
+      attempt: ev.attempt,
+      lastToolName: ev.lastToolName || undefined,
+      lastToolSummary: ev.lastToolSummary || undefined,
+      promptPreview: ev.promptPreview || undefined,
+      resultPreview: ev.resultPreview || undefined,
+      tokens: ev.tokens,
+      toolCalls: ev.toolCalls,
+      durationMs: ev.durationMs,
+      agentType: ev.agentType || undefined,
       isolation,
-      startedAt: num(ev.startedAt),
-      lastProgressAt: num(ev.lastProgressAt),
+      startedAt: ev.startedAt,
+      lastProgressAt: ev.lastProgressAt,
       cached: ev.cached === true ? true : undefined,
-      error: str(ev.error) || undefined,
+      error: ev.error || undefined,
       blocked: ev.blocked === true ? true : undefined,
     };
     workflowViewUpsertAgent(phase, patch);
@@ -404,19 +357,19 @@ export class ClaudeWorkflows {
   }
 
   /** system/task_notification（workflow）→ WorkflowCard 终态收尾 + 成员调用估算入池。 */
-  handleWorkflowTaskNotification(ev: Record<string, unknown>): void {
-    const taskId = str(ev.task_id);
+  handleWorkflowTaskNotification(ev: ClaudeDecodedMonitorNotification): void {
+    const taskId = ev.taskId;
     const toolUseId =
-      str(ev.tool_use_id) ||
+      ev.toolUseId ||
       (taskId ? this.workflowTaskIdToToolUse.get(taskId) : undefined) ||
       this.activeWorkflowToolUseId;
     if (!toolUseId) return;
     const view = this.workflowViews.get(toolUseId);
     if (!view) return;
-    const statusRaw = str(ev.status);
+    const statusRaw = ev.status;
     const terminal = statusRaw === 'completed' ? 'completed' : statusRaw === 'failed' ? 'failed' : 'canceled';
     Object.assign(view, settleWorkflowView(view, terminal));
-    view.summary = str(ev.summary) || view.summary;
+    view.summary = ev.summary || view.summary;
     if (view.status === 'failed') view.error = view.summary || view.error || 'workflow failed';
     this.emitWorkflow(toolUseId);
     this.host.settleBackground({ key: toolUseId, title: view.name, onUnderflow: 'ignore' });
@@ -447,7 +400,7 @@ export class ClaudeWorkflows {
     id: string,
     isError: boolean,
     content: string | undefined,
-    structuredToolUseResult: unknown,
+    decodedTranscriptDir?: string,
   ): boolean {
     const view = this.workflowViews.get(id);
     if (!view) return false;
@@ -461,7 +414,7 @@ export class ClaudeWorkflows {
     }
     if (!view.transcriptDir) {
       const dir =
-        pickTranscriptDir(structuredToolUseResult) ??
+        decodedTranscriptDir ??
         (content ?? '').match(/Transcript dir:\s*(\S+)/)?.[1];
       if (dir) {
         view.transcriptDir = dir;

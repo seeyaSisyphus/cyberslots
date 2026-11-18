@@ -26,11 +26,16 @@ export interface ScreenshotCaptureOptions {
   fromSurface?: boolean;
 }
 
+export type ScreenshotSurface = "page" | "offscreen" | "unknown";
+
 export interface CapturedImageResult {
   buffer: Buffer;
   base64: string;
   format: ScreenshotFormat;
   mimeType: string;
+  surface?: ScreenshotSurface;
+  pageUrl?: string;
+  capturedAt?: number;
 }
 
 export function mimeTypeForFormat(format: ScreenshotFormat): string {
@@ -44,6 +49,7 @@ export type ScreenshotErrorCode =
   | "ZERO_VIEWPORT"
   | "CAPTURE_TIMEOUT"
   | "CAPTURE_EMPTY"
+  | "SCREENSHOT_DOCUMENT_CHANGED"
   | "INVALID_CLIP"
   | "SCREENSHOT_TOO_LARGE"
   | "SCREENSHOT_FAILED";
@@ -54,6 +60,7 @@ const KNOWN_SHOT_CODES: readonly ScreenshotErrorCode[] = [
   "ZERO_VIEWPORT",
   "CAPTURE_TIMEOUT",
   "CAPTURE_EMPTY",
+  "SCREENSHOT_DOCUMENT_CHANGED",
 ];
 
 export function classifyScreenshotError(err: unknown): { code: ScreenshotErrorCode; message: string } {
@@ -114,27 +121,36 @@ export class BrowserScreenshot {
   ): Promise<CapturedImageResult> {
     const format: ScreenshotFormat = opts?.format ?? "jpeg";
     const quality = opts?.quality ?? (format === "webp" ? 80 : BUDGET.screenshotQuality);
+    const initialUrl = page.url();
     let buf: Buffer | undefined;
+    let surface: ScreenshotSurface = "unknown";
     let bestErr: unknown;
     const forceCdp =
       opts?.captureBeyondViewport === true ||
       opts?.clip?.scale !== undefined ||
       opts?.fromSurface !== undefined;
-    if (this.preferOffscreen || forceCdp) {
-      try {
-        buf = await this.captureOffscreen(ref, page, opts, format, quality, opts?.fromSurface ?? forceCdp);
-      } catch (err) {
-        bestErr = preferShotError(bestErr, err);
+    const tryCdp = async (): Promise<void> => {
+      const attempts = opts?.fromSurface !== undefined
+        ? [opts.fromSurface]
+        : this.preferOffscreen
+          ? [false, true]
+          : [true, false];
+      for (const fromSurface of attempts) {
+        try {
+          buf = await this.captureOffscreen(ref, page, opts, format, quality, fromSurface);
+          if (buf) {
+            surface = fromSurface ? "page" : "offscreen";
+            this.preferOffscreen = !fromSurface;
+            if (!fromSurface) log.info("browser", "screenshot recovered via offscreen CDP fallback");
+            return;
+          }
+        } catch (err) {
+          bestErr = preferShotError(bestErr, err);
+        }
       }
-    }
-    if (!buf && forceCdp && opts?.fromSurface === undefined) {
-      try {
-        buf = await this.captureOffscreen(ref, page, opts, format, quality, false);
-      } catch (err) {
-        bestErr = preferShotError(bestErr, err);
-      }
-    }
-    if (!buf && !opts?.captureBeyondViewport && opts?.fromSurface !== false) {
+    };
+    if (this.preferOffscreen || forceCdp) await tryCdp();
+    if (!buf && !opts?.captureBeyondViewport && opts?.fromSurface === undefined) {
       try {
         buf = await page.screenshot({
           type: format,
@@ -144,30 +160,22 @@ export class BrowserScreenshot {
           animations: "disabled",
           ...(opts?.clip ? { clip: opts.clip } : {}),
         });
+        surface = "unknown";
         this.preferOffscreen = false;
-      } catch (primaryErr) {
-        bestErr = preferShotError(bestErr, primaryErr);
-        let fallback: Buffer | undefined;
-        try {
-          fallback = await this.captureOffscreen(
-            ref,
-            page,
-            opts,
-            format,
-            quality,
-            opts?.fromSurface ?? false,
-          );
-        } catch (fallbackErr) {
-          bestErr = preferShotError(bestErr, fallbackErr);
-        }
-        if (!fallback) throw bestErr;
-        if (!this.preferOffscreen)
-          log.info("browser", "screenshot recovered via offscreen CDP fallback");
-        this.preferOffscreen = true;
-        buf = fallback;
+      } catch (err) {
+        bestErr = preferShotError(bestErr, err);
       }
     }
-    if (!buf) throw bestErr ?? new Error("CAPTURE_EMPTY: 截图失败或返回空帧");
+    if (!buf && !this.preferOffscreen && !forceCdp) await tryCdp();
+    if (!buf || buf.byteLength === 0) throw bestErr ?? new Error("CAPTURE_EMPTY: 截图失败或返回空帧");
+    if (page.url() !== initialUrl) {
+      throw new Error("SCREENSHOT_DOCUMENT_CHANGED: 截图期间页面 URL 已变化，已丢弃无法与目标文档对齐的图像");
+    }
+    const size = this.host.readImageSize(buf);
+    if (size.width < 2 || size.height < 2) {
+      throw new Error(`CAPTURE_EMPTY: 截图尺寸无效（${size.width}×${size.height}）`);
+    }
+    ref.lastScreenshotSurface = surface;
     const base64 = buf.toString("base64");
     if (this.host.isCurrent(ref, page)) {
       // 裁剪/超视口/整页截图不适用整页像素→CSS缩放：显式清掉旧坐标映射防后续 space:"shot" 错算。
@@ -182,6 +190,9 @@ export class BrowserScreenshot {
       base64,
       format,
       mimeType: mimeTypeForFormat(format),
+      surface,
+      pageUrl: initialUrl,
+      capturedAt: Date.now(),
     };
   }
 

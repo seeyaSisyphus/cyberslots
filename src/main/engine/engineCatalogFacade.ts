@@ -8,6 +8,7 @@
  * 依赖方向（D3 守卫）：位于 `src/main/engine`，不反向依赖 `src/main/remote/**`；
  * Antigravity 多槽预热函数由调用方经 {@link EngineCatalogDeps.warmAntigravity} 注入。
  */
+import type { PiCatalogSnapshot } from '@shared/ipc';
 import type {
   AppSettings,
   EngineConfigsSnapshot,
@@ -27,7 +28,7 @@ import { readEngineConfigs } from '../config/engineConfigs';
 import type { SettingsStore } from '../config/settings';
 import { withTimeout } from '../util/async';
 import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
-import { getPiCatalog } from './pi/piCatalog';
+import { piCatalogSnapshotFromProbe, warmPiCatalog } from './pi/piCatalogProbe';
 import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
 import type { DshCatalogService } from './dsh/DshCatalog';
 
@@ -36,6 +37,7 @@ const ENGINE_CATALOG_FRESH_MS = 60_000;
 
 export const DSH_CATALOG_BUDGET_MS = 5_000;
 export const OPENCODE_CATALOG_BUDGET_MS = 15_000;
+export const PI_CATALOG_BUDGET_MS = 15_000;
 
 export interface SegmentCatalog {
   models: ReadonlyArray<unknown>;
@@ -142,6 +144,7 @@ interface BuildContext {
   ompCatalog: OmpCatalogData | null;
   dshCatalog: DshCatalogData | null;
   agyCatalog: AgyCatalogData | null;
+  piCatalog: PiCatalogSnapshot | null;
 }
 
 function opt(
@@ -225,11 +228,10 @@ const SEGMENT_BUILDERS = new Map<EngineId, SegmentBuilder>([
     defaultEfforts: engineDefaultEfforts('claude'),
     ...(snap.claude.modelLabels ? { modelLabels: snap.claude.modelLabels } : {}),
   })],
-  ['pi', () => {
-    const piCatalog = getPiCatalog();
-    if (!piCatalog) return undefined;
+  ['pi', ({ piCatalog }) => {
+    if (!piCatalog || (piCatalog.error && piCatalog.models.length === 0)) return undefined;
     return {
-      models: piCatalog.models.map((m) => opt(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.thinkingLevels, m.provider)),
+      models: piCatalog.models.map((m) => opt(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.efforts ?? [], m.provider)),
       defaultEfforts: engineDefaultEfforts('pi'),
     };
   }],
@@ -264,27 +266,33 @@ async function buildCatalog(
   refresh: boolean,
 ): Promise<{ data: RemoteEngineSettingsCatalog; pending: Promise<SegmentCatalog | null>[] }> {
   const snap = await loadEngineConfigsSnap(force, deps.settings);
+  const settings = deps.settings.get();
   const ocRaw = deps.opencodeHost ? deps.opencodeHost.getCatalog(force, refresh) : null;
   const ompRaw = fetchOmpCatalogCached(force);
   const dshRaw = deps.dshCatalog ? deps.dshCatalog.get(force) : null;
   const probeForce = force || refresh;
   const agy = deps.warmAntigravity
-    ? deps.warmAntigravity(deps.settings.get().antigravityCliPath, probeForce, settleSegment)
+    ? deps.warmAntigravity(settings.antigravityCliPath, probeForce, settleSegment)
     : { raw: null, settled: Promise.resolve(null) };
+  // Pi 目录需经一次性只读 RPC 探针（warmPiCatalog）获取，已缓存时零 spawn 直返；
+  // 超预算则省略段并在后台完成可用目录后作废聚合缓存（自愈）。
+  const piRaw = snap.pi?.installed
+    ? warmPiCatalog({ explicitPath: settings.piCliPath, force: probeForce }).then(piCatalogSnapshotFromProbe)
+    : null;
 
-  const [ocCatalog, ompCatalog, dshCatalog, agyCatalog] = await Promise.all([
+  const [ocCatalog, ompCatalog, dshCatalog, agyCatalog, piCatalog] = await Promise.all([
     ocRaw ? settleSegment(ocRaw, OPENCODE_CATALOG_BUDGET_MS, 'opencode') : Promise.resolve(null),
     settleSegment(ompRaw, 0, 'omp'),
     dshRaw ? settleSegment(dshRaw, DSH_CATALOG_BUDGET_MS, 'dsh') : Promise.resolve(null),
     agy.settled as Promise<AgyCatalogData | null>,
+    piRaw ? settleSegment(piRaw, PI_CATALOG_BUDGET_MS, 'pi') : Promise.resolve(null),
   ]);
 
-  const rawList: Array<Promise<SegmentCatalog> | null> = [ocRaw, dshRaw, agy.raw];
+  const rawList: Array<Promise<SegmentCatalog> | null> = [ocRaw, dshRaw, agy.raw, piRaw];
   const pending = rawList
-    .filter((_, idx) => [ocCatalog, dshCatalog, agyCatalog][idx] === null)
+    .filter((_, idx) => [ocCatalog, dshCatalog, agyCatalog, piCatalog][idx] === null)
     .filter((raw): raw is Promise<SegmentCatalog> => raw !== null);
 
-  const settings = deps.settings.get();
   const buildCtx: BuildContext = {
     snap,
     settings,
@@ -294,6 +302,7 @@ async function buildCatalog(
     ompCatalog,
     dshCatalog,
     agyCatalog,
+    piCatalog,
   };
 
   const out: RemoteEngineSettingsCatalog = {};

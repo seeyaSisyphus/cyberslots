@@ -21,8 +21,14 @@ import { normalizeSkillProposals } from '@shared/skillProposal';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 
 import type { SteerCancelResult } from '../EngineAdapter';
+import type { ResolvedProtocolProfile } from '../ir';
 import type { SubagentStream } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
+import {
+  CLAUDE_CAPABILITY_CATALOG,
+  CLAUDE_TERMINAL_REASON_CATALOG,
+  CLAUDE_TOOL_CATALOG,
+} from './dialect';
 
 /** stdout 行缓冲硬上限（沿用原 8MiB 阈值；帧器按 UTF-8 字节计量）：畸形/洪水输出的堆保护闸。 */
 export const MAX_STDOUT_BUFFER_CHARS = 8 * 1024 * 1024;
@@ -57,43 +63,18 @@ export const STEER_CANCEL_RESPONSE_TIMEOUT_MS = 3_000;
 /** 回执 `cancelled:false` 后的命运帧等待窗口：超时按 `unknown` 收口。 */
 export const STEER_CANCEL_LIFECYCLE_TIMEOUT_MS = 2_500;
 
-/** `system/init.tools` 的已知工具名（仅用于「上游新增工具」的运行时审计，未知工具仍走通用卡）。 */
-export const KNOWN_CLAUDE_TOOLS: ReadonlySet<string> = new Set([
-  'Agent', 'Task', 'Bash', 'ExitPlanMode', 'Edit', 'Read', 'Write', 'Glob', 'Grep',
-  'TaskStop', 'ToolSearch', 'DeferredToolPlaceholder', 'ListMcpResources', 'RefreshMcpTools', 'Mcp', 'NotebookEdit',
-  'ReadMcpResourceDir', 'ReadMcpResource', 'ReportFindings', 'TodoWrite',
-  'WebFetch', 'WebSearch', 'AskUserQuestion', 'SendFeedback', 'ClaudeDesign',
-  'Projects', 'EnterPlanMode', 'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList',
-  'Workflow', 'CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup',
-  'RemoteTrigger', 'ShowOnboardingRolePicker', 'OfferChromeSetup',
-  'ReadNotifications', 'Monitor', 'ProposeSkills', 'propose_skills', 'ProposeGoal', 'Artifact',
-  'PushNotification', 'EnterWorktree', 'ExitWorktree', 'SendUserMessage', 'Brief',
-  'ListAgents', 'TeamCreate', 'TeamDelete', 'KillShell', 'KillBash', 'MultiEdit',
-  'NotebookRead', 'ListPeers', 'SendMessage', 'Skill', 'WaitForMcpServers',
-  'BashOutput', 'PowerShell', 'REPL', 'ListMcpResourcesTool', 'ReadMcpResourceTool',
-  'ReadMcpResourceDirTool', 'WebBrowser',
-]);
+/** `system/init.tools` 的已知工具名（从 `CLAUDE_TOOL_CATALOG` 单一真源派生；未知工具仍走通用卡）。 */
+export const KNOWN_CLAUDE_TOOLS: ReadonlySet<string> = new Set(CLAUDE_TOOL_CATALOG.listKnownTypes().handled);
 
-/** `system/init.capabilities` 的已知协议能力位（新能力位只记账、不改变行为）。 */
-export const KNOWN_CLAUDE_CAPABILITIES: ReadonlySet<string> = new Set([
-  'interrupt_receipt_v1', 'interrupt_cancel_queued_v1', 'interrupt_send_now_v1',
-  'msg_lifecycle_v1', 'request_marker_lists_v1', 'task_list_restore_v1',
-  'task_list_restored_v1', 'mcp_read_resource_v1', 'mcp_tool_ui_meta_v1',
-  'permission_exit_plan_mode_v2', 'register_repo_root_v1', 'transcript_v2',
-  'session_envcap_v2', 'message_compose_v1', 'ui_surface_v1',
-  'sdk_mcp_tools_list_changed', 'sdk_mcp_manifests',
-  'interrupt_requeue_taken_v1', 'lifecycle_wakeup_source_v1', 'mcp_call_result_not_for_model_v1',
-]);
+/** `system/init.capabilities` 的已知协议能力位（从 `CLAUDE_CAPABILITY_CATALOG` 单一真源派生）。 */
+export const KNOWN_CLAUDE_CAPABILITIES: ReadonlySet<string> = new Set(
+  CLAUDE_CAPABILITY_CATALOG.listKnownTypes().handled,
+);
 
-/** `result.terminal_reason` 已知值（未知值只记账）。 */
-export const KNOWN_TERMINAL_REASONS: ReadonlySet<string> = new Set([
-  'completed', 'aborted_streaming', 'aborted_tools', 'max_turns', 'hook_stopped',
-  'stop_hook_prevented', 'tool_deferred', 'tool_deferred_unavailable',
-  'background_requested', 'blocking_limit', 'rapid_refill_breaker',
-  'prompt_too_long', 'image_error', 'model_error', 'api_error',
-  'malformed_tool_use_exhausted', 'budget_exhausted',
-  'structured_output_retry_exhausted', 'turn_setup_failed',
-]);
+/** `result.terminal_reason` 已知值（从 `CLAUDE_TERMINAL_REASON_CATALOG` 单一真源派生）。 */
+export const KNOWN_TERMINAL_REASONS: ReadonlySet<string> = new Set(
+  CLAUDE_TERMINAL_REASON_CATALOG.listKnownTypes().handled,
+);
 
 /** 连续 `system/api_error` 帧达到该数量时给用户一条「正在重试」公告。 */
 export const API_ERROR_NOTICE_THRESHOLD = 3;
@@ -210,6 +191,7 @@ export interface ClaudeAdapterOptions {
     env: NodeJS.ProcessEnv;
     shell: boolean;
   }) => ChildProcessWithoutNullStreams;
+  protocolProfile?: ResolvedProtocolProfile;
 }
 
 export interface PendingPermission {

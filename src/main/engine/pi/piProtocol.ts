@@ -158,7 +158,7 @@ export function isPiExtensionUIRequest(frame: PiFrame): frame is PiExtensionUIRe
 
 // ---------------------------------------------------------------- 帧解析
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 

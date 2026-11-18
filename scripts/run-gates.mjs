@@ -667,11 +667,6 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/land.mjs', '--selftest'],
   },
-  'reftx:selftest': {
-    label: 'P0 main 合入回执钩子自检（reference-transaction.mjs：baseSha / 必跑项 / 旁路记账）',
-    cmd: process.execPath,
-    args: ['scripts/git-hooks/reference-transaction.mjs', '--selftest'],
-  },
   'commit-msg:selftest': {
     label: 'P0 提交规范钩子自检（commit-msg.mjs：fix trailers / Behavior-Change / P2 flip 禁 expected）',
     cmd: process.execPath,
@@ -755,7 +750,6 @@ const AGGREGATES = {
     'wfcard:probe',
     // P0 止血闸与度量自检
     'land:selftest',
-    'reftx:selftest',
     'commit-msg:selftest',
     'install-hooks:selftest',
     'health-report:selftest',

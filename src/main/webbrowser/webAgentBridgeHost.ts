@@ -4,6 +4,7 @@
  *  - agent* CDP 桥原语（目标枚举 / 就位 / 转发 / 截图 / 后台 tab / 正文取体 / localStorage）
  *  - 调试事件增量缓冲与清空（debugPush / flushDebug / debugClear / debugDrawerToggle）
  */
+import { nativeImage } from 'electron';
 import type { BrowserWindow, WebContentsView } from 'electron';
 import { IPC } from '../../shared/ipc';
 import { cutText } from '../../shared/text';
@@ -58,6 +59,34 @@ export interface AgentViewportOptions {
 const DEFAULT_AGENT_VIEWPORT = { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false };
 const CDP_CAPTURE_TIMEOUT_MS = 4_000;
 const CDP_OFFSCREEN_CAPTURE_TIMEOUT_MS = 3_000;
+const MAX_CAPTURE_PIXELS = 16_777_216;
+
+function encodeCaptureWithClip(
+  data: string,
+  format: 'png' | 'jpeg' | 'webp',
+  quality: number,
+  clip: AgentCaptureOptions['clip'],
+): string {
+  if (!clip) return data;
+  const scale = clip.scale ?? 1;
+  const expectedWidth = Math.max(1, Math.round(clip.width * scale));
+  const expectedHeight = Math.max(1, Math.round(clip.height * scale));
+  const image = nativeImage.createFromBuffer(Buffer.from(data, 'base64'));
+  const size = image.getSize();
+  if (Math.abs(size.width - expectedWidth) <= 1 && Math.abs(size.height - expectedHeight) <= 1) return data;
+  if (format === 'webp') throw new Error('INVALID_CLIP: 当前宿主未按 clip 返回图像，WebP 不支持本地裁剪回退');
+  const rect = {
+    x: Math.round(clip.x * scale),
+    y: Math.round(clip.y * scale),
+    width: expectedWidth,
+    height: expectedHeight,
+  };
+  if (rect.x < 0 || rect.y < 0 || rect.x + rect.width > size.width || rect.y + rect.height > size.height) {
+    throw new Error(`INVALID_CLIP: 返回帧 ${size.width}×${size.height} 无法覆盖请求裁剪区域`);
+  }
+  const cropped = image.crop(rect);
+  return (format === 'png' ? cropped.toPNG() : cropped.toJPEG(quality)).toString('base64');
+}
 
 export class WebAgentBridgeHost {
   private agentTargetsNotify: (() => void) | null = null;
@@ -255,6 +284,7 @@ export class WebAgentBridgeHost {
       log.warn('web.view', 'agentEnsureActiveTab: main frame id unavailable', { sessionId, tabId: tab.id });
       return null;
     }
+    if (tab.owner === 'agent') this.applyTabAgentViewport(g, tab);
     return { targetId: tab.mainFrameId!, webContentsId: wc.id, tabId: tab.id };
   }
 
@@ -299,37 +329,12 @@ export class WebAgentBridgeHost {
     ) {
       throw new Error('INVALID_CLIP: clip 坐标与缩放必须合法且宽高大于 0');
     }
-    const b = view.getBounds();
-    if (
-      b.width > 0 &&
-      b.height > 0 &&
-      format !== 'webp' &&
-      !opts.captureBeyondViewport &&
-      opts.fromSurface !== false
-    ) {
-      if (clip && (!clip.scale || Math.abs(clip.scale - 1) <= 0.01)) {
-        const rect = {
-          x: Math.max(0, Math.round(clip.x)),
-          y: Math.max(0, Math.round(clip.y)),
-          width: Math.max(1, Math.round(clip.width)),
-          height: Math.max(1, Math.round(clip.height)),
-        };
-        const img = await view.webContents.capturePage(rect);
-        if (img.isEmpty()) throw new Error('CAPTURE_EMPTY: 裁剪截图为空');
-        const size = img.getSize();
-        const dsf = size.width / rect.width;
-        const out = dsf > 1.01 ? img.resize({ width: rect.width, height: Math.round(size.height / dsf), quality: 'good' }) : img;
-        return (format === 'png' ? out.toPNG() : out.toJPEG(q)).toString('base64');
-      }
-      if (!clip) {
-        const img = await view.webContents.capturePage();
-        if (img.isEmpty()) throw new Error('CAPTURE_EMPTY: 截图为空');
-        const size = img.getSize();
-        const dsf = size.width / b.width;
-        const out = dsf > 1.01 ? img.resize({ width: b.width, height: Math.round(size.height / dsf), quality: 'good' }) : img;
-        return (format === 'png' ? out.toPNG() : out.toJPEG(q)).toString('base64');
-      }
+    if (clip && clip.width * clip.height * (clip.scale ?? 1) ** 2 > MAX_CAPTURE_PIXELS) {
+      throw new Error(`INVALID_CLIP: clip 像素超过 ${MAX_CAPTURE_PIXELS} 上限`);
     }
+    if (hit.tab.owner === 'agent' || hit.tab.agentViewport) this.reapplyTabAgentViewport(hit.g, hit.tab);
+    let lastCdpError: unknown;
+    const b = view.getBounds();
     // 后台 0×0 / clip+scale / captureBeyondViewport / webp：仅对 agent tab 或显式 pinned tab 补设虚拟视口，绝不静默改写普通 user tab。
     const canVirtualize = hit.tab.owner === 'agent' || !!hit.tab.agentViewport;
     if ((b.width <= 0 || b.height <= 0) && canVirtualize) {
@@ -339,7 +344,6 @@ export class WebAgentBridgeHost {
       this.applyTabAgentViewport(hit.g, hit.tab);
     }
     const dbg = await this.env.ensureDebugger(hit.g, hit.tab).catch(() => null);
-    let lastCdpError: unknown;
     if (dbg) {
       if ((b.width <= 0 || b.height <= 0) && canVirtualize) {
         const vp = hit.tab.agentViewport ?? DEFAULT_AGENT_VIEWPORT;
@@ -365,7 +369,7 @@ export class WebAgentBridgeHost {
             budget,
             'CAPTURE_TIMEOUT',
           );
-          if (res?.data) return res.data;
+          if (res?.data) return encodeCaptureWithClip(res.data, format, q, clip);
         } catch (err) {
           lastCdpError = err;
         }
@@ -403,8 +407,10 @@ export class WebAgentBridgeHost {
     try {
       const view = tab.view;
       if (view) await view.webContents.loadURL('about:blank');
+      this.applyTabAgentViewport(g, tab);
       tab.debuggerDeferred = false;
       await this.env.ensureDebugger(g, tab);
+      this.applyTabAgentViewport(g, tab);
     } catch (err) {
       log.warn('web.view', 'agentNewTab: background tab renderer/debugger init failed', { sessionId, tabId: tab.id }, err);
     }
@@ -435,7 +441,7 @@ export class WebAgentBridgeHost {
       agentInputUntil: 0,
       consoleErrors: [], consoleErrorEntries: [], netErrors: [], netErrorEntries: [],
       consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(), netExtra: new Map(), netSessions: new Map(), netDisabledSessions: new Set(), netFinished: new Set(), netHop: new Map(), netBodyBytes: 0, netNavPending: false, blankNavIndexes: [],
-      debugWatch: false, debugPreserve: false,
+      debugWatch: false, debugPreserve: false, debugDocumentSeq: 1,
       debugPending: { console: [], network: [] }, debugFlushTimer: null,
       captureReady: false, frameReady: false, layerReady: false, initPromise: null, captureEpoch: 0, captureWarmup: null, navSeq: 0,
       domPickPending: null, domPickTimer: null,
@@ -506,10 +512,15 @@ export class WebAgentBridgeHost {
     const wc = tab?.view?.webContents;
     if (!g || !tab || !wc || wc.isDestroyed()) return;
     if (tab.agentViewport?.pinned && !opts?.pinned) {
-      this.applyTabAgentViewport(g, tab);
+      this.reapplyTabAgentViewport(g, tab);
       return;
     }
     if (!opts?.pinned && tab.owner !== 'agent') return;
+    if (!opts?.pinned && tab.owner === 'agent') {
+      tab.agentViewport ??= { ...DEFAULT_AGENT_VIEWPORT };
+      this.reapplyTabAgentViewport(g, tab);
+      return;
+    }
     const w = Math.max(1, Math.min(4096, Math.round(width)));
     const h = Math.max(1, Math.min(4096, Math.round(height)));
     const dsf = typeof opts?.deviceScaleFactor === 'number' && Number.isFinite(opts.deviceScaleFactor)
@@ -633,10 +644,11 @@ export class WebAgentBridgeHost {
   async agentDebugSnapshot(sessionId: string, tabId: string): Promise<{
     url: string;
     title: string;
+    navigationId: number;
     consoleErrors: string[];
-    consoleErrorEntries: Array<{ text: string; ts: number }>;
+    consoleErrorEntries: Array<{ text: string; ts: number; navigationId?: number }>;
     netErrors: string[];
-    netErrorEntries: Array<{ text: string; ts: number; method?: string; url?: string; status?: number | string }>;
+    netErrorEntries: Array<{ text: string; ts: number; method?: string; url?: string; status?: number | string; navigationId?: number }>;
     console: WebConsoleEntry[];
     network: WebNetworkEntry[];
     timings?: Record<string, {
@@ -690,6 +702,7 @@ export class WebAgentBridgeHost {
     return {
       url: tab.url,
       title: tab.title,
+      navigationId: tab.debugDocumentSeq ?? 0,
       consoleErrors: [...tab.consoleErrors],
       consoleErrorEntries: [...(tab.consoleErrorEntries ?? [])],
       netErrors: [...tab.netErrors],

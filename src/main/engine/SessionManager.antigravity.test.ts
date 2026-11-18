@@ -7,7 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, SessionMeta } from '@shared/types';
 
 import { antigravityAccountPool, disposeAntigravityAccountPool } from '../providers/antigravity/accountPool';
+import {
+  antigravityPoolViews,
+  createTestLiveSession,
+  hookMethod,
+  sessionManagerSeam,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import type { AntigravityAdapterOptions } from './antigravity/AntigravityAdapter';
+import { createAntigravityHarness } from './antigravity/fixtures/fakeAgent';
 import type { EngineAdapter, FacetedEngineAdapter } from './EngineAdapter';
 import { SessionManager } from './SessionManager';
 
@@ -321,7 +328,7 @@ describe('SessionManager · Antigravity 账号交接', () => {
       }
     });
     const emitToSession = (ev: EngineEvent) => {
-      (manager as unknown as { onEngineEvent: (sid: string, e: EngineEvent) => void }).onEngineEvent(id, ev);
+      sessionManagerSeam(manager!).onEngineEvent(id, ev);
     };
     const first: FacetedEngineAdapter = {
       commandsReady: Promise.resolve(),
@@ -441,9 +448,7 @@ describe('SessionManager · Antigravity 账号交接', () => {
       { kind: 'user', id: 'u-1', turnId: 1, text: '先前的架构讨论', createdAt: 1 },
       { kind: 'text', id: 'a-1', turnId: 1, text: '上一轮结论', createdAt: 2 },
     ]));
-    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-      meta: liveMeta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
-    });
+    sessionManagerSeam(manager).sessions.set(id, createTestLiveSession(liveMeta));
 
     // 1) 运行时移除槽 5：自动迁移并清除失效的 engineSessionId、种入历史种子，且不重建 slot-5
     await pool.removeSlot(5);
@@ -516,11 +521,11 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     };
     const promptsReceived: Array<{ slot?: number; text: string }> = [];
     const emitToSession = (ev: EngineEvent) => {
-      (manager as unknown as { onEngineEvent: (sid: string, e: EngineEvent) => void }).onEngineEvent(id, ev);
+      sessionManagerSeam(manager!).onEngineEvent(id, ev);
     };
 
-    vi.spyOn(manager as unknown as { buildAdapter: (m: SessionMeta) => Promise<EngineAdapter> }, 'buildAdapter').mockImplementation(
-      async (m: SessionMeta) => ({
+    sessionManagerSeam(manager).setBuildAdapter(
+      async (m: SessionMeta): Promise<FacetedEngineAdapter> => ({
         commandsReady: Promise.resolve(),
         async start() {
           if (m.antigravityAccountSlot === 2) {
@@ -542,10 +547,8 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       }),
     );
 
-    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-      meta: sessionMeta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
-    });
-    (manager as unknown as { messageStore: { append: (sid: string, msg: unknown) => void } }).messageStore.append(id, {
+    sessionManagerSeam(manager).sessions.set(id, createTestLiveSession(sessionMeta));
+    sessionManagerSeam(manager).messageStore.append(id, {
       kind: 'user', id: 'prev-u', turnId: 1, text: '先前的上下文任务', createdAt: 1,
     });
 
@@ -585,21 +588,20 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       status: 'idle',
     };
     const fakeDispose = vi.fn(async () => undefined);
-    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-      meta: sessionMeta,
-      adapter: { dispose: fakeDispose, cancel: vi.fn(async () => undefined) },
-      adapterLastUsedAt: Date.now(),
-      bgAlive: 0,
-      bgPending: 0,
-    });
-    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(otherId, {
-      meta: otherMeta,
-      adapter: undefined,
-      adapterLastUsedAt: Date.now(),
-      bgAlive: 0,
-      bgPending: 0,
-    });
-    (manager as unknown as { messageStore: { append: (sid: string, msg: unknown) => void } }).messageStore.append(id, {
+    const idleAdapter: FacetedEngineAdapter = {
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: '' }; },
+      async prompt() {},
+      cancel: vi.fn(async () => undefined),
+      async setModel() {},
+      async setMode() {},
+      async setPlanMode() {},
+      answerPermission() {},
+      dispose: fakeDispose,
+    };
+    sessionManagerSeam(manager).sessions.set(id, createTestLiveSession(sessionMeta, { adapter: idleAdapter }));
+    sessionManagerSeam(manager).sessions.set(otherId, createTestLiveSession(otherMeta));
+    sessionManagerSeam(manager).messageStore.append(id, {
       kind: 'user',
       id: 'u-manual-1',
       turnId: 1,
@@ -630,7 +632,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     // 3. 受限账号 / 缺 Pro 账号拒绝（当前模型 gemini-4-hydrogen）
     pool.markRestricted(2);
     await expect(manager.switchAntigravityAccount(id, 2)).rejects.toThrow(/不可用|unavailable/);
-    (pool as unknown as { views: Map<number, unknown> }).views.set(4, {
+    antigravityPoolViews(pool).set(4, {
       slot: 4,
       isolated: true,
       status: 'ready',
@@ -646,7 +648,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     expect(fakeDispose).toHaveBeenCalledTimes(1);
     expect(pool.activeSlot).toBe(1);
     expect(manager.metaOf(otherId)?.antigravityAccountSlot).toBe(2);
-    (manager as unknown as { flushBatch: () => void }).flushBatch();
+    sessionManagerSeam(manager).flushBatch();
     expect(localEvents.some((e) => e.type === 'session.status' && e.status === 'closed')).toBe(false);
     expect(forwardedEvents.some((e) => e.type === 'session.meta' && e.patch.antigravityAccountSlot === 3)).toBe(true);
     expect(manager.getMessages(id).some((m) => m.kind === 'system' && m.text.includes('3'))).toBe(true);
@@ -692,7 +694,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       },
     };
     const emitToSession = (ev: EngineEvent) => {
-      (manager as unknown as { onEngineEvent: (sid: string, e: EngineEvent) => void }).onEngineEvent(id, ev);
+      sessionManagerSeam(manager!).onEngineEvent(id, ev);
     };
     const promptsOnNewSlot: string[] = [];
     const second: FacetedEngineAdapter = {
@@ -713,10 +715,8 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       answerPermission() {},
       async dispose() {},
     };
-    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-      meta: baseMeta, adapter: first, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
-    });
-    vi.spyOn(manager as unknown as { buildAdapter: () => Promise<EngineAdapter> }, 'buildAdapter').mockResolvedValue(second);
+    sessionManagerSeam(manager).sessions.set(id, createTestLiveSession(baseMeta, { adapter: first }));
+    sessionManagerSeam(manager).setBuildAdapter(async () => second);
     vi.spyOn(manager, 'appendSystemText').mockRejectedValueOnce(new Error('disk full'));
 
     const switchPromise = manager.switchAntigravityAccount(id, 3);
@@ -772,29 +772,28 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       answerPermission() {},
       async dispose() {},
     };
-    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-      meta: baseMeta, adapter: first, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
-    });
-    const seedHost = manager as unknown as {
-      seedHistoryFor: (sid: string, opts?: { replayOriginal?: boolean }) => Promise<{ wrote: boolean }>;
-    };
-    const origSeed = seedHost.seedHistoryFor.bind(manager);
-    vi.spyOn(seedHost, 'seedHistoryFor').mockImplementationOnce(async (sid, opts) => {
-      markSeedEntered();
-      await seedGate;
-      return await origSeed(sid, opts);
-    });
+    sessionManagerSeam(manager).sessions.set(id, createTestLiveSession(baseMeta, { adapter: first }));
+    let seedIntercepted = false;
+    const seedHook = hookMethod<[string, { replayOriginal?: boolean }?], Promise<{ wrote: boolean }>>(
+      manager,
+      'seedHistoryFor',
+      (orig) => async (sid, opts) => {
+        if (!seedIntercepted) {
+          seedIntercepted = true;
+          seedHook.mockRestore();
+          markSeedEntered();
+          await seedGate;
+        }
+        return await orig(sid, opts);
+      },
+    );
 
     const manualPromise = manager.switchAntigravityAccount(id, 3);
     await seedEntered;
 
     // 手动切号已拿到独占锁但尚未提交新槽位（仍为 4）时，并发移除旧槽 4：
     // 自动迁移必须 await pending 等待在途切号完成，并在恢复后重新判定跳过，不得改写槽 3 或全局 activeSlot
-    const runtimeLifecycle = (
-      manager as unknown as {
-        runtimeLifecycle: { reconcileInvalidatedAntigravitySlot: (slot: number, reason: 'removed' | 'logged-out') => Promise<void> };
-      }
-    ).runtimeLifecycle;
+    const runtimeLifecycle = sessionManagerSeam(manager).runtimeLifecycle;
     const origReconcile = runtimeLifecycle.reconcileInvalidatedAntigravitySlot.bind(runtimeLifecycle);
     let reconcilePromise: Promise<void> | undefined;
     let reconcileDone = false;
@@ -816,5 +815,193 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     expect(reconcileDone).toBe(true);
     expect(manager.metaOf(id)?.antigravityAccountSlot).toBe(3);
     expect(pool.activeSlot).toBe(1);
+  }, 60_000);
+
+  it('冷启动 setModel 失败前先推默认 models.update 不得覆盖 meta.modelId，切号提示与不可用标记保持原请求模型', async () => {
+    const allProUsage = `
+const groups = [
+  { name: 'Gemini Models', buckets: [
+    { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+    { window: '5h', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+  ] },
+  { name: 'Claude and GPT models', buckets: [
+    { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+    { window: '5h', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+  ] },
+  { name: 'Gemini 4 Argon', buckets: [
+    { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+  ] },
+];
+process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', command: { name: 'usage', data: { groups } } } }) + '\\n');
+`;
+    writeFileSync(join(state.dir, 'usage.cjs'), allProUsage);
+    const pool = antigravityAccountPool({ rootDir: join(state.dir, 'antigravity'), cliPath: join(state.dir, 'usage.cjs'), isolatedCredentialsSupported: true });
+    pool.setActiveSlot(1);
+    manager = managerWithSettings();
+    const id = 's-start-model-preserve';
+    const sessionMeta: SessionMeta = {
+      ...fakeMeta(id),
+      modelId: 'claude-opus-5-5',
+      effort: 'high',
+      antigravityAccountSlot: 1,
+      status: 'closed',
+    };
+    const seenModelsUpdates: string[] = [];
+    manager.subscribe(id, (ev) => {
+      if (ev.type === 'models.update') seenModelsUpdates.push(ev.current);
+    });
+    const promptsOnSlot: number[] = [];
+
+    sessionManagerSeam(manager).setBuildAdapter(
+      async (m: SessionMeta, _resume, _facts, epoch = 0): Promise<FacetedEngineAdapter> => {
+        const slot = m.antigravityAccountSlot ?? 1;
+        const emit = (ev: EngineEvent) => sessionManagerSeam(manager!).onEngineEvent(id, ev, epoch);
+        return {
+          commandsReady: Promise.resolve(),
+          async start() {
+            if (slot === 1) {
+              emit({ type: 'models.update', current: 'gemini-4-carbon', available: ['gemini-4-carbon'] });
+              throw Object.assign(new Error('Unknown model ID: claude-opus-5-5'), { code: 'antigravity-model-unavailable' });
+            }
+            if (slot === 2) {
+              emit({ type: 'models.update', current: 'gemini-4-argon', available: ['gemini-4-argon'] });
+              throw Object.assign(new Error('Unknown model ID: claude-opus-5-5'), { code: 'antigravity-model-unavailable' });
+            }
+            emit({ type: 'models.update', current: 'gemini-4-argon', available: ['gemini-4-argon', 'claude-opus-5-5'] });
+            emit({ type: 'models.update', current: 'claude-opus-5-5', available: ['gemini-4-argon', 'claude-opus-5-5'] });
+            return { engineSessionId: 'conv-3' };
+          },
+          async prompt() {
+            promptsOnSlot.push(slot);
+            emit({ type: 'turn.started', turnId: 1 });
+            emit({ type: 'text.delta', turnId: 1, text: 'ok on slot 3' });
+            emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+            emit({ type: 'session.status', status: 'idle' });
+          },
+          async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+        };
+      },
+    );
+
+    sessionManagerSeam(manager).sessions.set(id, createTestLiveSession(sessionMeta));
+    sessionManagerSeam(manager).messageStore.append(id, {
+      kind: 'user', id: 'u-pre', turnId: 1, text: '赛马任务上下文', createdAt: 1,
+    });
+
+    await manager.prompt(id, '开始规划', undefined, 'high', 'u-run');
+
+    expect(manager.metaOf(id)?.antigravityAccountSlot).toBe(3);
+    expect(manager.metaOf(id)?.modelId).toBe('claude-opus-5-5');
+    expect(promptsOnSlot).toEqual([3]);
+    expect(pool.isSlotModelUnavailable(1, 'claude-opus-5-5')).toBe(true);
+    expect(pool.isSlotModelUnavailable(2, 'claude-opus-5-5')).toBe(true);
+    expect(pool.isSlotModelUnavailable(1, 'gemini-4-carbon')).toBe(false);
+    expect(pool.isSlotModelUnavailable(2, 'gemini-4-argon')).toBe(false);
+    const systemTexts = manager.getMessages(id)
+      .filter((m): m is Extract<typeof m, { kind: 'system' }> => m.kind === 'system')
+      .map((m) => m.text);
+    expect(systemTexts.some((t) => t.includes('账号 1 的模型 claude-opus-5-5 不可用'))).toBe(true);
+    expect(systemTexts.some((t) => t.includes('账号 2 的模型 claude-opus-5-5 不可用'))).toBe(true);
+    expect(systemTexts.some((t) => t.includes('gemini-4-carbon 不可用') || t.includes('gemini-4-argon 不可用'))).toBe(false);
+    expect(seenModelsUpdates).toEqual(['claude-opus-5-5']);
+  }, 60_000);
+
+  it('运行中 config_option_update 静默掉级后不篡改 meta.modelId，下轮 preparePrompt 触发切号仍保留原模型', async () => {
+    const allArgonUsage = `
+const groups = [
+  { name: 'Gemini Models', buckets: [
+    { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+    { window: '5h', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+  ] },
+  { name: 'Gemini 4 Argon', buckets: [
+    { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+  ] },
+];
+process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', command: { name: 'usage', data: { groups } } } }) + '\\n');
+`;
+    writeFileSync(join(state.dir, 'usage.cjs'), allArgonUsage);
+    const pool = antigravityAccountPool({ rootDir: join(state.dir, 'antigravity'), cliPath: join(state.dir, 'usage.cjs'), isolatedCredentialsSupported: true });
+    pool.setActiveSlot(1);
+    manager = managerWithSettings();
+    const id = 's-midturn-drop-preserve';
+    const sessionMeta: SessionMeta = {
+      ...fakeMeta(id),
+      modelId: 'gemini-4-argon',
+      effort: 'high',
+      antigravityAccountSlot: 1,
+      status: 'closed',
+    };
+    const promptsOnSlot2: string[] = [];
+    let slot1Harness: ReturnType<typeof createAntigravityHarness> | undefined;
+
+    sessionManagerSeam(manager).setBuildAdapter(
+      async (m: SessionMeta, _resume, _facts, epoch = 0): Promise<FacetedEngineAdapter> => {
+        const slot = m.antigravityAccountSlot ?? 1;
+        const emit = (ev: EngineEvent) => sessionManagerSeam(manager!).onEngineEvent(id, ev, epoch);
+        if (slot === 1) {
+          slot1Harness = createAntigravityHarness({
+            promptHandler: `
+              if (promptCount === 1) {
+                update({
+                  sessionUpdate: 'config_option_update',
+                  configOptions: [
+                    { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'gemini-3.8-flash', options: [{ value: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' }] },
+                    { id: 'thought_level', name: 'Thinking Level', category: 'thought_level', type: 'select', currentValue: 'high', options: [{ value: 'high', name: 'High' }] },
+                  ],
+                });
+                update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'turn 1 ok' } });
+                result(message.id, { stopReason: 'end_turn' });
+              } else {
+                result(message.id, { stopReason: 'end_turn' });
+              }
+            `,
+            responseHandler: `
+              if (message.method === 'session/set_model' && message.params?.modelId === 'gemini-4-argon' && promptCount >= 1) {
+                send({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'selected model "gemini-4-argon" is not among the models available to this account' } });
+                continue;
+              }
+            `,
+            adapter: {
+              modelId: 'gemini-4-argon',
+              env: { ...process.env, GEMINI_HOME: join(state.dir, 'slot1-gemini-home') },
+            },
+            eventSink: emit,
+          });
+          return slot1Harness.adapter;
+        }
+        return {
+          commandsReady: Promise.resolve(),
+          async start() {
+            emit({ type: 'models.update', current: 'gemini-4-argon', available: ['gemini-4-argon'] });
+            return { engineSessionId: 'conv-slot-2' };
+          },
+          async prompt(text: string) {
+            promptsOnSlot2.push(text);
+            emit({ type: 'turn.started', turnId: 1 });
+            emit({ type: 'text.delta', turnId: 1, text: 'turn 2 ok on slot 2' });
+            emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+            emit({ type: 'session.status', status: 'idle' });
+          },
+          async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+        };
+      },
+    );
+
+    try {
+      sessionManagerSeam(manager).sessions.set(id, createTestLiveSession(sessionMeta));
+      await manager.prompt(id, '第一轮任务', undefined, 'high', 'u-1');
+      expect(manager.metaOf(id)?.antigravityAccountSlot).toBe(1);
+      expect(manager.metaOf(id)?.modelId).toBe('gemini-4-argon');
+
+      await manager.prompt(id, '第二轮任务', undefined, 'high', 'u-2');
+      expect(manager.metaOf(id)?.antigravityAccountSlot).toBe(2);
+      expect(manager.metaOf(id)?.modelId).toBe('gemini-4-argon');
+      expect(promptsOnSlot2).toHaveLength(1);
+      expect(promptsOnSlot2[0]).toContain('第二轮任务');
+      expect(pool.isSlotModelUnavailable(1, 'gemini-4-argon')).toBe(true);
+      expect(pool.isSlotModelUnavailable(1, 'gemini-3.8-flash')).toBe(false);
+    } finally {
+      await slot1Harness?.cleanup();
+    }
   }, 60_000);
 });

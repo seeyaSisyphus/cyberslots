@@ -1,0 +1,205 @@
+{
+  "changes": [
+    {
+      "adds": 1,
+      "confidence": "confirmed",
+      "dels": 0,
+      "path": "<cwd>/WIRE_EDIT.txt",
+      "sessions": 1,
+      "status": "added"
+    }
+  ],
+  "events": {
+    "counts": {
+      "error": 0,
+      "permission.request": 1,
+      "permission.resolved": 1,
+      "text.delta": 8,
+      "thinking.delta": 1,
+      "tool.upsert": 3,
+      "turn.ended": 1,
+      "turn.started": 1
+    },
+    "endings": [
+      {
+        "stopReason": "end_turn",
+        "turnId": 1,
+        "usage": {
+          "apiCalls": 2,
+          "cachedInputTokens": 10275,
+          "contextMax": 1048576,
+          "contextUsed": 12222,
+          "inputTokens": 24744,
+          "outputTokens": 342,
+          "totalTokens": 25086
+        }
+      }
+    ]
+  },
+  "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          261
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "additions": 1,
+      "changeKind": null,
+      "deletions": 0,
+      "diff": {
+        "newText": {
+          "lengths": [
+            12
+          ],
+          "placeholders": 1,
+          "residualChars": 0
+        },
+        "oldText": null,
+        "path": "<path:length=13>"
+      },
+      "kind": "tool_call",
+      "locations": [
+        "<cwd>/WIRE_EDIT.txt"
+      ],
+      "patch": null,
+      "status": "completed",
+      "text": {
+        "lengths": [
+          65
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "title": {
+        "lengths": [
+          44
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "toolKind": "edit",
+      "toolName": "write",
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "Approve",
+      "answeredOptionIds": null,
+      "isQuestion": false,
+      "kind": "permission",
+      "multiSelect": false,
+      "optionCount": 3,
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          15,
+          1,
+          13,
+          1,
+          24,
+          1,
+          13,
+          29
+        ],
+        "placeholders": 8,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "engine": "omp",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 10275,
+        "contextMax": 1048576,
+        "contextUsed": 12222,
+        "inputTokens": 24744,
+        "outputTokens": 342,
+        "totalTokens": 25086
+      }
+    }
+  ],
+  "remote": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          261
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "detail": {
+        "lengths": [
+          65
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "kind": "tool_call",
+      "locations": [
+        "<cwd>/WIRE_EDIT.txt"
+      ],
+      "status": "completed",
+      "title": {
+        "lengths": [
+          44
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "toolKind": "edit",
+      "toolName": "write",
+      "turnId": 1
+    },
+    {
+      "kind": "permission",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          15,
+          1,
+          13,
+          1,
+          24,
+          1,
+          13,
+          29
+        ],
+        "placeholders": 8,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "turnId": 1
+    }
+  ],
+  "terminal": {
+    "ends": 1,
+    "openTurns": [],
+    "starts": 1
+  }
+}

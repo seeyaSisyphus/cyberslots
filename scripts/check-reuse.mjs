@@ -414,7 +414,6 @@ const PARITY_ALLOWLIST = [
     symbol: 'RemoteRaceRoleConfig',
     reason: '移端把 engine 放宽为 string（wire 上引擎 id 不参与判别，实测夹具可含 EngineId 联合外的 id）；其余字段经 Omit 继承 canonical，新增字段自动跟随',
   },
-  { symbol: 'RemoteUndoResult', reason: '移端 selections 放宽为 unknown[]（不消费该字段）' },
   { symbol: 'SessionRuntimeView', reason: '字段集一致，仅类型放宽' },
   {
     symbol: 'RemoteEngineSettingsCatalog',

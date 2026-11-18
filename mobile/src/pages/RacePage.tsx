@@ -27,11 +27,10 @@ import RaceDecisionCard from '../components/RaceDecisionCard';
 import { RaceRoleElapsed } from '../components/RaceRoleElapsed';
 import RaceStatsCard from '../components/RaceStatsCard';
 import RaceTuneSheet from '../components/RaceTuneSheet';
-import { auditSummaryFallback, mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
+import { artifactRoleOf, auditSummaryFallback, buildMobileRaceArtifactSelection, mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
 import { RACE_STAGE_ORDER, isTerminalStage, tuneableRolesForStage } from '@shared/race';
 import { raceCircuitRank } from '@shared/raceRoleState';
 import { fmtCost, fmtTokens } from '@shared/format';
-import { formatRaceArtifactSnippet } from '@shared/selectionChips';
 import type { RemoteRaceArtifactKind, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
 
 /** 阶段轨道节点 = 共享阶段序去掉 `config`（未开跑的配置态不占赛道节点）。
@@ -141,28 +140,6 @@ function RoleActionButton({
     </button>
   );
 }
-/** 产物类别 → 产生该产物的角色映射 */
-function artifactRoleOf(kind: RemoteRaceArtifactKind): RemoteRaceRole {
-  switch (kind) {
-    case 'planA':
-    case 'rebuttalA':
-      return 'racerA';
-    case 'planB':
-    case 'rebuttalB':
-      return 'racerB';
-    case 'planC':
-    case 'rebuttalC':
-      return 'racerC';
-    case 'finalPlan':
-      return 'judge';
-    case 'audit':
-      return 'auditor';
-    case 'preJudgeDetail':
-      return 'preJudge';
-  }
-}
-
-
 /** 角色卡预估费用：紧随 token 数量。
  *  - `≈` = 估算值；`≥` = 有模型未匹配费率，仅报下限；金额恒由主进程下发 USD，
  *    端内按设置币种折算（与用量页 / 赛马统计卡同口径，契约 376）。
@@ -181,7 +158,7 @@ function RoleCost({
 }): JSX.Element | null {
   if (!((costUsd ?? 0) > 0)) return null;
   const text = fmtCost(costUsd ?? 0, currency, cnyRate);
-  const mark = text.startsWith('<') ? '' : costPartial ? '≥' : '≈';
+  const mark = costPartial ? '≥' : text.startsWith('<') ? '' : '≈';
   return (
     <span data-testid="race-role-cost" className="inline-flex items-center gap-1 whitespace-nowrap">
       {mark && <span className="font-semibold text-ink-soft">{mark}</span>}
@@ -544,12 +521,12 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     void resumeRace(race.id).catch(() => showToast(t('raceDecisionError')));
   };
 
-  // 引用产物到宿主对话：snippet 追加进草稿并跳回该会话（与输入框 pill 的引用同语义）。
-  const handleQuoteArtifact = (text: string, artifactTitle: string): void => {
-    if (!parentSession) return;
-    const snippet = formatRaceArtifactSnippet(artifactTitle, text);
-    const cur = useRemoteStore.getState().drafts[parentSession.id] ?? '';
-    useRemoteStore.getState().setDraft(parentSession.id, cur ? `${cur}\n\n${snippet}\n` : `${snippet}\n`);
+  // 引用产物到宿主对话：构造 race_artifact 魔法贴注入草稿并跳回该会话（与桌面同构）。
+  const handleQuoteArtifact = (text: string, artifactTitle: string, quotedKind?: RemoteRaceArtifactKind): void => {
+    if (!parentSession || !race) return;
+    const k = quotedKind ?? artifactKind ?? 'finalPlan';
+    const sel = buildMobileRaceArtifactSelection(race, k, text, t, artifactTitle);
+    useRemoteStore.getState().addDraftSelection(parentSession.id, sel);
     showToast(t('raceQuotedToChat'));
     location.hash = `#session/${parentSession.id}`;
   };
@@ -612,7 +589,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
             onClick={() => {
               if (race.interrupted) {
                 setStopArmed(false);
-                void resumeRace(race.id).then(() => showToast(t('racePageResume')));
+                setErrorDismissed(false);
+                void resumeRace(race.id).then(() => {
+                  const latest = useRemoteStore.getState().races?.find((r) => r.id === race.id);
+                  if (!latest || !latest.interrupted) showToast(t('racePageResume'));
+                });
               } else if (stopArmed) {
                 setStopArmed(false);
                 void stopRace(race.id).then(() => showToast(t('racePageStop')));
@@ -824,7 +805,13 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 </button>
                 <button
                   type="button"
-                  onClick={() => void resumeRace(race.id).then(() => showToast(t('racePageResume')))}
+                  onClick={() => {
+                    setErrorDismissed(false);
+                    void resumeRace(race.id).then(() => {
+                      const latest = useRemoteStore.getState().races?.find((r) => r.id === race.id);
+                      if (!latest || !latest.interrupted) showToast(t('racePageResume'));
+                    });
+                  }}
                   className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] font-semibold text-white transition active:scale-[0.98]"
                   style={{ background: 'var(--accent)' }}
                 >

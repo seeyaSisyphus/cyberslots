@@ -56,6 +56,7 @@ import { engineCliUpdateQueued, engineCliUpdateRunning } from './engine/engineCl
 import { defaultAntigravityWarmupSettings } from '@shared/antigravityWarmup';
 import { isBackgroundRunning } from '@shared/boardSessions';
 import { projectQueuedAttachments } from '@shared/mobileAttachmentPolicy';
+import { toRemoteSelectionRefs } from '@shared/selectionChips';
 import { isRemoteEventVisible, type RemoteQueuedItem } from '@shared/remote';
 import { antigravityAccountPool } from './providers/antigravity/accountPool';
 import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from './providers/antigravity/antigravityQuota';
@@ -728,31 +729,39 @@ function startApp(): void {
       // 未启用/无连接时 ingest 内部直接 return）。手机断线期丢的事件由快照 RPC 补齐。
       remote?.ingestSubagentApplyStatus(status);
     };
+    const queueLang = (): 'zh' | 'en' => (settings.get().language === 'en' ? 'en' : 'zh');
     const toRemoteQueuedItem = (q: {
       id: string;
       text: string;
       attachments?: string[];
+      selections?: import('@shared/types').ChatSelection[];
       steering?: boolean;
       steerAcked?: boolean;
       goal?: boolean;
-    }): RemoteQueuedItem => ({
-      id: q.id,
-      text: q.text,
-      ...projectQueuedAttachments(q.attachments),
-      ...(q.steering ? { steering: true } : {}),
-      ...(q.steerAcked === false ? { steerAcked: false } : {}),
-      ...(q.goal ? { goal: true } : {}),
-    });
+    }): RemoteQueuedItem => {
+      const selRefs = toRemoteSelectionRefs(q.selections, queueLang());
+      return {
+        id: q.id,
+        text: q.text,
+        ...projectQueuedAttachments(q.attachments),
+        ...(selRefs ? { selections: selRefs } : {}),
+        ...(q.steering ? { steering: true } : {}),
+        ...(q.steerAcked === false ? { steerAcked: false } : {}),
+        ...(q.goal ? { goal: true } : {}),
+      };
+    };
     sessions.onQueueSnapshot = (sessionId, items) => {
       remote?.handleQueuesSync([{ sessionId, items: items.map(toRemoteQueuedItem) }]);
     };
     sessions.onQueueConsumed = (sessionId, item) => {
+      const selRefs = toRemoteSelectionRefs(item.selections, queueLang());
       remote?.handleQueueConsumed({
         sessionId,
         item: {
           id: item.id,
           text: item.text,
           ...projectQueuedAttachments(item.attachments),
+          ...(selRefs ? { selections: selRefs } : {}),
           ...(item.goal ? { goal: true } : {}),
         },
       });

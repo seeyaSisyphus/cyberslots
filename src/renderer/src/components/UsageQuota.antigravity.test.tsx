@@ -136,6 +136,52 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
     expect(text).toContain('账号 2');
     expect(text).toContain('余量查询中');
   });
+
+  it('合并计费池账号（argonInGemini: true）显示为 Gemini + Argon，不重复渲染独立 Argon 行', async () => {
+    const mergedPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 8,
+      queriedAt: 1,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 8,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'merged@example.com',
+          quota: {
+            queriedAt: 1,
+            argonInGemini: true,
+            windows: [
+              { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+              { channel: 'thirdParty', window: 'weekly', remainingFraction: 1 },
+              { channel: 'gemini', window: '5h', remainingFraction: 0.99 },
+              { channel: 'gemini', window: 'weekly', remainingFraction: 0.28 },
+            ],
+          },
+        },
+      ],
+    };
+    const data = antigravityAccountPoolToOmpQuota(mergedPool);
+    const { container, root } = mount();
+    await act(async () => root.render(<OmpAccountsGrid data={data} />));
+    await flush();
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('merged@example.com');
+    expect(text).toContain('Claude');
+    expect(text).toContain('Gemini + Argon');
+    expect(text).toContain('99%');
+    expect(text).toContain('28%');
+    const levels = [...container.querySelectorAll('svg[data-quota-level]')].map((el) => ({
+      level: el.getAttribute('data-quota-level'),
+      tone: el.getAttribute('data-quota-tone'),
+    }));
+    expect(levels).toEqual([
+      { level: '100', tone: 'ok' },
+      { level: '28', tone: 'warn' },
+    ]);
+  });
 });
 
 function Probe(): JSX.Element {

@@ -212,4 +212,41 @@ describe('RacePitWall · 后台挂起等 drain 运行态', () => {
     expect(builderChipError?.className).not.toContain('race-pit-chip--running');
     expect(builderChipError?.textContent).toContain('已停止');
   });
+
+  it('interrupted=true 时 closed/idle 收敛为「已停止」，但真在飞（running）保持「进行中」', async () => {
+    const interruptedRace = makeRace({
+      stage: 'building',
+      interrupted: true,
+      sessions: { builder: 'sBuild', auditor: 'sAudit' },
+    });
+    useChatStore.setState({
+      sessions: [
+        { id: 'sBuild', engine: 'kimi', title: 'builder', cwd: 'C:/work', chatMode: 'work', modelId: 'k3', permissionMode: 'default', planMode: false, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
+      ],
+      ui: {
+        sBuild: { hydrated: true, messages: [], models: { current: 'k3', available: ['k3'] }, modes: { current: 'default', available: ['default'], planMode: false }, commands: [] },
+      },
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(<RacePitWall race={interruptedRace} stage="building" live />);
+    });
+    const runningChip = [...container.querySelectorAll('button.race-pit-chip')].find((b) => b.textContent?.includes('执行者'));
+    expect(runningChip?.className).toContain('race-pit-chip--running');
+    expect(runningChip?.textContent).toContain('进行中');
+
+    await act(async () => {
+      useChatStore.setState((s) => ({
+        sessions: s.sessions.map((m) => (m.id === 'sBuild' ? { ...m, status: 'closed' as const } : m)),
+      }));
+      root.render(<RacePitWall race={interruptedRace} stage="building" live />);
+    });
+    const closedChip = [...container.querySelectorAll('button.race-pit-chip')].find((b) => b.textContent?.includes('执行者'));
+    expect(closedChip?.className).not.toContain('race-pit-chip--running');
+    expect(closedChip?.textContent).toContain('已停止');
+  });
 });
