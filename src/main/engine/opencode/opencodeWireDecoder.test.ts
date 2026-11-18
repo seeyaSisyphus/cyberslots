@@ -2,7 +2,15 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { TurnLifecycleKernel, validateCanonicalFrame, type CanonicalFrame, type PureWireDecoder } from '../ir';
+import {
+  EngineSessionPipeline,
+  ShadowDualRunComparator,
+  TurnLifecycleKernel,
+  validateCanonicalFrame,
+  type CanonicalFrame,
+  type PureWireDecoder,
+} from '../ir';
+import { DEFAULT_OPENCODE_FALLBACK_PROFILE } from './OpencodeAdapter';
 import { mapToolKind } from './opencodeFrames';
 import {
   decodeOpencodeModesFrame,
@@ -130,5 +138,51 @@ describe('opencodeWireDecoder (pure wire -> CanonicalFrame)', () => {
       }
     }
     expect(totalDecoded).toBeGreaterThan(20);
+  });
+
+  it('matches legacy TurnLifecycleKernel path with zero ShadowDualRunComparator mismatches across recorded opencode snapshots', () => {
+    const scenarios = readdirSync(OPENCODE_SNAPSHOT_ROOT).filter((entry) =>
+      existsSync(join(OPENCODE_SNAPSHOT_ROOT, entry, 'wire.jsonl')),
+    );
+    expect(scenarios.length).toBeGreaterThan(0);
+
+    for (const scenario of scenarios) {
+      const comparator = new ShadowDualRunComparator({
+        sessionId: `opencode-shadow-${scenario}`,
+        engine: 'opencode',
+        kernel: 'turnSettlement',
+      });
+      const legacyKernel = new TurnLifecycleKernel({
+        sessionId: `opencode-shadow-legacy-${scenario}`,
+        engine: 'opencode',
+        emit: (ev) => comparator.recordLegacy(ev),
+      });
+      const pipeline = new EngineSessionPipeline({
+        engine: 'opencode',
+        sessionId: `opencode-shadow-pipe-${scenario}`,
+        profile: DEFAULT_OPENCODE_FALLBACK_PROFILE,
+        emit: () => undefined,
+        shadowComparator: comparator,
+      });
+
+      legacyKernel.beginPrompt({ turnId: 1 });
+      pipeline.beginPrompt({ turnId: 1 });
+      const records = readWireLines(scenario);
+      const toolNames = new Map<string, string>();
+      const toolTitles = new Map<string, string>();
+      for (const rec of records) {
+        if (typeof rec === 'object' && rec !== null) {
+          const payload = (rec as Record<string, unknown>).payload as Record<string, unknown> | undefined;
+          const data = payload?.data as Record<string, unknown> | undefined;
+          const id = typeof data?.id === 'string' ? data.id : '';
+          const name = typeof data?.name === 'string' ? data.name : '';
+          if (id && name) toolNames.set(id, name);
+        }
+        const res = decodeOpencodeWireResult(rec, { turnId: 1, contextWindow: 128000, toolNames, toolTitles });
+        legacyKernel.applyDecodeResult(res);
+        pipeline.applyDecodeResult(res);
+      }
+      expect(comparator.summary().mismatched, `scenario ${scenario}`).toBe(0);
+    }
   });
 });

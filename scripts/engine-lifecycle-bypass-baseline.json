@@ -1,7 +1,7 @@
 {
   "version": 1,
   "updatedAt": "2026-11-19",
-  "reason": "P3.2: wire omp onto EngineSessionPipeline and isolate wire parsing into dialect/wireParse.ts",
+  "reason": "P3.2: wire opencode onto EngineSessionPipeline and isolate wire parsing into dialect/wireParse.ts",
   "files": {
     "src/main/engine/antigravity/antigravityAcp.ts": {
       "raw": 0,
@@ -331,55 +331,6 @@
       "terminal": 0,
       "rawWireRead": 6,
       "fingerprint": "348867eaa595336c"
-    },
-    "src/main/engine/opencode/OpencodeAdapter.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 28,
-      "rawWireRead": 2,
-      "fingerprint": "499a3718a51e4156"
-    },
-    "src/main/engine/opencode/OpencodeEventHub.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "9a6fbc3e9828c51f"
-    },
-    "src/main/engine/opencode/opencodeFormFlow.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 7,
-      "fingerprint": "e0ddb057c82f6050"
-    },
-    "src/main/engine/opencode/opencodeResumeUsage.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 2,
-      "fingerprint": "1bd688fb28c5bb6c"
-    },
-    "src/main/engine/opencode/OpencodeServerHost.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 3,
-      "fingerprint": "ce3af33ddd26ca67"
-    },
-    "src/main/engine/opencode/opencodeSteer.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 2,
-      "fingerprint": "8ff9df02e7f7a78f"
-    },
-    "src/main/engine/opencode/opencodeSubagents.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 1,
-      "fingerprint": "9f26c4d947b750f6"
-    },
-    "src/main/engine/opencode/subagentConfig.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "acc933b93b3df110"
     }
   }
 }
