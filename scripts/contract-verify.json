@@ -2360,6 +2360,56 @@
         "src/main/engine/changeTrackerTurnScan.ts",
         "src/main/engine/shadowGitObserver.ts"
       ]
+    },
+    "616": {
+      "kind": "invariant",
+      "verify": [
+        "test/parity/raceViewModelCrossEnd.test.ts",
+        "src/shared/raceViewModel.test.ts"
+      ],
+      "owner": [
+        "src/shared/raceViewModel.ts",
+        "scripts/check-reuse.mjs"
+      ]
+    },
+    "617": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/p3.slotIsolation.conformance.test.ts",
+        "test/conformance/p3.epochStaleIsolation.conformance.test.ts",
+        "test/conformance/p3.backgroundDrainSettle.conformance.test.ts",
+        "test/conformance/p3.usageRollup.conformance.test.ts",
+        "test/conformance/p3.elicitationShapes.conformance.test.ts",
+        "test/conformance/p3.planDocumentHandover.conformance.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/engineSessionPipeline.ts",
+        "src/main/engine/ir/turnLifecycleKernel.ts",
+        "scripts/engine-lifecycle-bypass-guard.mjs"
+      ]
+    },
+    "618": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/sessionHandshakeMachine.test.ts",
+        "src/main/engine/SessionManager.startResetRace.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionHandshakeMachine.ts",
+        "src/main/engine/session/sessionRuntimeLifecycle.ts"
+      ]
+    },
+    "619": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/p4.virtualEngineExtensibility.conformance.test.ts"
+      ],
+      "owner": [
+        "src/main/app/sessionPort.ts",
+        "src/main/engine/plugins/types.ts",
+        "src/shared/engines/index.ts",
+        "scripts/check-deps.mjs"
+      ]
     }
   }
 }
