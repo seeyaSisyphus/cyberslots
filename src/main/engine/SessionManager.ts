@@ -81,7 +81,6 @@ import type {
 import { IPC, type OutboxMutationResult, type SessionCreateRequest, type SessionRaceResultPatchRequest } from '@shared/ipc';
 import {
   asSteerBoundaryNotifying,
-  asTowerable,
   type FacetedEngineAdapter,
   type SteerCancelResult,
 } from './EngineAdapter';
@@ -103,9 +102,6 @@ import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { TurnOutputDurationTracker } from './outputDuration';
 import { compatAudit } from './compatAudit';
 import { TurnInvariantMonitor } from './turnInvariantMonitor';
-import { readTowerSnapshot } from '../tower/towerSnapshot';
-import { readTowerInbox } from '../tower/towerInbox';
-import { readTowerBranches } from '../tower/towerBranches';
 import { MessageStore, type MessageStartupFacts } from './messageStore';
 import type { EngineCliUpdateBlocker } from './engineCliUpdate';
 import { log } from '../log/logger';
@@ -182,7 +178,7 @@ import type {
   TurnErrorEntry,
 } from './session/sessionTypes';
 import { projectMetasForBroadcast } from './session/sessionTypes';
-import { SessionPersistenceCoordinator, reconcileLoadedMessages, towerSnapshotChanged } from './session/sessionPersistenceHelpers';
+import { SessionPersistenceCoordinator, reconcileLoadedMessages } from './session/sessionPersistenceHelpers';
 import { SessionUsageLedgerCoordinator, normalizeModelName, rowSegments } from './session/sessionUsageLedgerCoordinator';
 import { SessionUsageRuntimeCoordinator } from './session/sessionUsageRuntimeCoordinator';
 import type { SessionDomainEventPort } from './session/domainEventPort';
@@ -194,6 +190,7 @@ import { SessionSubagentCoordinator } from './session/sessionSubagentCoordinator
 import { SessionWorktreeCoordinator } from './session/sessionWorktreeCoordinator';
 import { SessionLifecycleOpsCoordinator } from './session/sessionLifecycleOpsCoordinator';
 import { SessionSwarmCoordinator } from './session/sessionSwarmCoordinator';
+import { SessionTowerCoordinator } from './session/sessionTowerCoordinator';
 
 export type {
   AdapterFactoryContext,
@@ -219,6 +216,7 @@ export class SessionManager implements SessionPort {
   private readonly worktreeCoordinator: SessionWorktreeCoordinator;
   private readonly lifecycleOpsCoordinator: SessionLifecycleOpsCoordinator;
   private readonly swarmCoordinator: SessionSwarmCoordinator;
+  private readonly towerCoordinator: SessionTowerCoordinator;
   private get hostsForRegistry(): EngineHostRefs {
     return {
       kapHost: this.kapHost,
@@ -797,6 +795,7 @@ export class SessionManager implements SessionPort {
     });
     this.usageLedger = new UsageLedger(join(this.userDataDir, 'usage-ledger.json'));
     this.swarmCoordinator = new SessionSwarmCoordinator({ sessions: this.sessions, userDataDir: this.userDataDir, forward: (id, ev) => this.forward(id, ev) });
+    this.towerCoordinator = new SessionTowerCoordinator({ sessions: this.sessions, forward: (id, ev) => this.forward(id, ev) });
     this.usageRollbackLedger = new UsageLedger(join(this.userDataDir, 'usage-rollback-ledger.json'));
     this.usageCheckpointLedger = new UsageLedger(join(this.userDataDir, 'usage-checkpoint-ledger.json'));
     
@@ -2467,131 +2466,35 @@ export class SessionManager implements SessionPort {
 
   // ---------------------------------------------------------------- 塔（Tower）
 
-  /** 会话级塔快照缓存（进程内瞬态，不落盘）。
-   *  与影子 git 判拒同教训：**状态类数据必须有一条补拉通道**，否则切会话/
-   *  冷启动/重连后行条与看板丢失。 */
-  private readonly towerSnapshots = new Map<string, TowerSnapshot>();
-  /** 在途重读（单飞：塔一次动作可能连发多个 Tower* 结果，避免并发读盘风暴）。 */
-  private readonly towerSnapshotInFlight = new Map<string, Promise<TowerSnapshot>>();
-  /** 在途重读期间到达过「手动刷新」请求 —— 合并到那一次读盘上，但仍要推帧。
-   *  不这样做的话：用户点刷新的那一刻恰好有自动重读在飞（单飞把它吞掉），
-   *  推送就被去重逻辑吃掉，远端年龄不动（「点了没反应」）。 */
-  private readonly towerSnapshotForce = new Set<string>();
-
-  /** 当前引擎对话实例的塔快照（null = 从未读过 / 会话不存在）。渲染层行条与手机端
-   *  runtime 投影的同一真源。 */
   towerSnapshotFor(sessionId: string): TowerSnapshot | null {
-    return this.towerSnapshots.get(sessionId) ?? null;
+    return this.towerCoordinator.snapshotFor(sessionId);
   }
 
-  /** 塔的实时在跑成员数（补拉用）。与 bg / shadowRefusal 同教训：**状态类数据必须
-   *  有补拉通道**，否则手机冷启动/重连后「N 在跑」显示 0，直到计数下次变化才修正
-   *  （而塔的成员可能整段运行期不再变化 —— 那就是持续的错误读数）。
-   *  真源是适配器台账，故走 adapter 的可选方法；无该面返回 undefined（不编造 0）。 */
   towerRunningFor(sessionId: string): number | undefined {
-    const rec = this.sessions.get(sessionId);
-    return asTowerable(rec?.adapter)?.towerRunningCount?.();
+    return this.towerCoordinator.runningFor(sessionId);
   }
 
-  /** 塔基准分支候选（开塔弹层下拉的数据源）。
-   *
-   *  **只读**：不碰适配器、不碰引擎会话，只对该会话的 `cwd` 跑纯查询 git 子命令
-   *  （见 `towerBranches` 模块头注释）。故**无需 ensureRuntime** —— 开塔弹层要在
-   *  用户点开关之前就把候选摆出来，此时引擎进程可能还没起（拉起来只为读分支名
-   *  是纯粹的浪费，且会让弹层多等几秒）。
-   *
-   *  会话不存在时给 `error` 而不是空列表：谎报「这个仓库没有分支」会让用户去
-   *  查仓库，而真实原因是会话已经不在了。 */
   async towerBranchesFor(sessionId: string): Promise<TowerBranchList> {
-    const s = this.sessions.get(sessionId);
-    if (!s) return { ok: false, reason: 'error', current: null, branches: [] };
-    return readTowerBranches(s.meta.cwd);
+    return this.towerCoordinator.branchesFor(sessionId);
   }
 
-  /** 读该当前引擎对话实例的塔收件箱（只读；见 `towerInbox` 模块头注释）。
-   *
-   *  **无需 ensureRuntime**（与 `towerBranchesFor` 同因）：纯读盘，不碰适配器、
-   *  不碰引擎会话 —— 用户点开收件箱时引擎可能还没起，拉起来只为读几个 md 是浪费。
-   *
-   *  会话不存在时给 `unreadable` 而不是空列表：谎报「没有消息」会让用户以为塔
-   *  什么都没收到，而真实原因是会话已经不在了。 */
   async towerInboxFor(sessionId: string): Promise<TowerInboxView> {
-    const s = this.sessions.get(sessionId);
-    if (!s) return { ok: false, reason: 'unreadable', messages: [], omitted: 0 };
-    return readTowerInbox(s.meta.cwd, s.meta.engineSessionId || undefined);
+    return this.towerCoordinator.inboxFor(sessionId);
   }
 
-  /** 主动把在跑成员数推给渲染层（IPC 补拉通道调用；见 towerRunningFor 的注释）。 */
   pushTowerMemberCount(sessionId: string): void {
-    const running = this.towerRunningFor(sessionId);
-    if (running === undefined) return;
-    this.forward(sessionId, { type: 'tower.members', running, total: running });
+    this.towerCoordinator.pushMemberCount(sessionId);
   }
 
-  /**
-   * 重读塔快照并推送（幂等、单飞、永不抛错）。
-   *
-   * 触发点：
-   *   · 会话水合 / 切会话（渲染层补拉走 towerSnapshotFor）
-   *   · `tower.update` 变 true
-   *   · **任意 `Tower*` 工具结果到达**（塔每次动作都会重写 state.json，而那个
-   *     调用我们已经看得见 —— 这就是免费的失效信号，不需要文件监听）
-   *   · 用户手动刷新（远端 `session.towerSnapshot`，见 `force`）
-   *
-   * `force` = 即使内容无实质变化也推一帧。**只有手动刷新该用它**：
-   * 自动触发点靠去重降噪，而手动刷新必须让消费端拿到新 `readAt` —— 远端没有
-   * IPC 返回值那种本地回写通道，不推帧就等于「用户点了刷新，年龄却不动」。
-   */
   async refreshTowerSnapshot(
     sessionId: string,
     opts?: { force?: boolean },
   ): Promise<TowerSnapshot | null> {
-    const s = this.sessions.get(sessionId);
-    if (!s) return null;
-    // 先登记再判单飞：在途期间到达的手动刷新也要兑现「必须推帧」。
-    if (opts?.force) this.towerSnapshotForce.add(sessionId);
-    const existing = this.towerSnapshotInFlight.get(sessionId);
-    if (existing) return existing;
-    // 实例身份必须拿引擎会话 id（session_<uuid>），不能用应用裸 uuid（F1 回归锚点）。
-    // 引擎尚未建会话时传 undefined，读取器返回 not-initialized，绝不读其他对话或旧共享塔。
-    const ownerId = s.meta.engineSessionId || undefined;
-    const run = readTowerSnapshot(s.meta.cwd, ownerId)
-      .catch((err): TowerSnapshot => {
-        log.warn('tower', 'snapshot read failed', { sessionId }, err instanceof Error ? err : undefined);
-        return {
-          status: 'unreadable',
-          missions: [],
-          roster: [],
-          reviewGate: [],
-          inboxCount: 0,
-          findingsCount: 0,
-          readAt: Date.now(),
-        };
-      })
-      .then((snap) => {
-        this.towerSnapshotInFlight.delete(sessionId);
-        // 取走并清除「手动刷新」登记（一次读盘只兑现一次）。
-        const force = this.towerSnapshotForce.delete(sessionId);
-        // 会话可能在读盘期间被删 —— 丢弃结果，不往已消失的会话推事件。
-        if (!this.sessions.has(sessionId)) return snap;
-        const prev = this.towerSnapshots.get(sessionId);
-        this.towerSnapshots.set(sessionId, snap);
-        // 只在**实质变化**时推送（readAt 每次都变，不能进比较）；
-        // 手动刷新例外 —— 它要的就是新 readAt（见方法的 `force` 说明）。
-        if (force || !prev || towerSnapshotChanged(prev, snap)) {
-          this.forward(sessionId, { type: 'tower.snapshot', snapshot: snap });
-        }
-        return snap;
-      });
-    this.towerSnapshotInFlight.set(sessionId, run);
-    return run;
+    return this.towerCoordinator.refresh(sessionId, opts);
   }
 
-  /** 会话删除时清缓存（防进程内无界增长 + 防 id 复用时串数据）。 */
   private dropTowerSnapshot(sessionId: string): void {
-    this.towerSnapshots.delete(sessionId);
-    this.towerSnapshotInFlight.delete(sessionId);
-    this.towerSnapshotForce.delete(sessionId);
+    this.towerCoordinator.drop(sessionId);
   }
 
   async setModel(sessionId: string, modelId: string): Promise<void> {
@@ -3364,6 +3267,7 @@ export class SessionManager implements SessionPort {
     this.clearBgNoticeTimers();
     this.clearDeferredRealizeTimers();
     this.swarmCoordinator.clearAll();
+    this.towerCoordinator.clearAll();
     for (const store of [
       this.pendingGoalDoneMsg,
       this.goalDispatchInFlight,
@@ -3399,9 +3303,6 @@ export class SessionManager implements SessionPort {
       this.seedInflight,
       this.foldPrevPlanMode,
       this.runtimeSnaps,
-      this.towerSnapshots,
-      this.towerSnapshotInFlight,
-      this.towerSnapshotForce,
       this.subagentApplyPending,
       this.sharedSubagentApplyPending,
       this.subagentEvidence,

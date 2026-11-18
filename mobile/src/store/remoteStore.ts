@@ -132,8 +132,24 @@ import type { DraftFileChip } from '@shared/fileChips';
 import { isSameRaceArtifactSelection } from '@shared/selectionChips';
 import type { RaceArtifactSelection } from '@shared/types';
 import type { RemoteSelectionRef } from '../rpc/protocol';
-import { isRemoteUploadPath } from '@shared/mobileAttachmentPolicy';
-import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
+import {
+  PLAN_DISMISS_KEY,
+  CHANGES_DISMISS_KEY,
+  SHADOW_DISMISS_KEY,
+  CTX_OVERFLOW_DISMISS_KEY,
+  TOWER_DISMISS_KEY,
+  SWARM_DISMISS_KEY,
+  WORKFLOW_DISMISS_KEY,
+  RACE_NOTICE_DISMISS_KEY,
+  burySession,
+  isSessionBuried,
+  persistDismissedMap,
+  readDismissedMap,
+  reviveSession,
+  stripStaleActivity,
+  workspaceFileRefs,
+} from './remoteStoreHelpers';
+export { workspaceFileRefs };
 import { normalizeDispatchAborted, type DispatchAbortedNotice } from './dispatchAborted';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { MessageWindow } from '../pages/messageWindow';
@@ -565,67 +581,6 @@ const messageBodyInflight = new Map<string, Promise<boolean>>();
  *  每次全量刷新（重连/回前台/进页）都必须做同样清扫，否则会话永远停在
  *  「启动中/Working…」、busy 卡死连带本机队列派发也被卡死
  *  （2026-08-26 实测：桌面 07:26 已取消收尾，手机 07:46 仍 busy）。 */
-function stripStaleActivity(
-  summaries: SessionSummary[],
-  dispatching: Record<string, boolean>,
-  streamBySession: Record<string, { turnId: number; text: string; ended?: boolean }>,
-): Partial<Pick<RemoteStore, 'dispatching' | 'streamBySession'>> {
-  let touched = false;
-  const d = { ...dispatching };
-  const s = { ...streamBySession };
-  for (const sum of summaries) {
-    if (sum.status === 'idle' || sum.status === 'error' || sum.status === 'closed') {
-      if (d[sum.id] !== undefined) {
-        delete d[sum.id];
-        touched = true;
-      }
-      if (s[sum.id] !== undefined) {
-        delete s[sum.id];
-        touched = true;
-      }
-    }
-  }
-  return touched ? { dispatching: d, streamBySession: s } : {};
-}
-
-/** 手动关闭待办条的 localStorage 键（按会话 id 键控，重启保留，与桌面端 cs.planDismissed 同构）。 */
-const PLAN_DISMISS_KEY = 'cs.planDismissed';
-/** 手动关闭变更行条的 localStorage 键（按会话 id 键控，重启保留，与桌面端 cs.changesDismissed 同构）。 */
-const CHANGES_DISMISS_KEY = 'cs.changesDismissed';
-/** 手动关闭影子 git 判拒行条的 localStorage 键（同构于桌面端 cs.shadowRefusalDismissed）。 */
-const SHADOW_DISMISS_KEY = 'cs.shadowRefusalDismissed';
-/** 手动关闭「上下文超出模型窗口」行条的 localStorage 键（同构于桌面端 cs.contextOverflowDismissed）。 */
-const CTX_OVERFLOW_DISMISS_KEY = 'cs.contextOverflowDismissed';
-/** 手动关闭塔（Tower）行条的 localStorage 键（同构于桌面端 cs.towerDismissed）。 */
-const TOWER_DISMISS_KEY = 'cs.towerDismissed';
-/** 手动关闭 Swarm 行条的 localStorage 键（同构于桌面端 cs.swarmDismissed）。 */
-const SWARM_DISMISS_KEY = 'cs.swarmDismissed';
-/** 手动关闭 Workflow 行条的 localStorage 键（同构于桌面端 cs.workflowDismissed）。 */
-const WORKFLOW_DISMISS_KEY = 'cs.workflowDismissed';
-/** 手动关闭首页赛马提示条的 localStorage 键（按赛马 id 键控，重启保留）。 */
-const RACE_NOTICE_DISMISS_KEY = 'cs.raceNoticeDismissed';
-
-/** 「已关闭行条签名」读取：解析/校验口径在 @shared/dismissedRails（双端唯一真源），
- *  这里只做 localStorage 读写（shared 不碰 DOM 全局，见 check-reuse 的 R2）。
- *  签名随 shared/planVisibility 的 planSignature 直接读写：历史遗留的旧格式
- *  （"planId|status:content…" / 纯内容快照）不会再匹配新签名，最多触发
- *  一次性行条重现，无需读时清洗。 */
-function readDismissedMap(key: string): Record<string, string | undefined> {
-  try {
-    return parseDismissedSignatures(localStorage.getItem(key));
-  } catch {
-    return {};
-  }
-}
-
-function persistDismissedMap(key: string, val: Record<string, string | undefined>): void {
-  try {
-    localStorage.setItem(key, serializeDismissedSignatures(val));
-  } catch {
-    // ignore
-  }
-}
-
 export const client = new RpcClient();
 
 /** 生效进度快照的乱序防护（模块级，与 store 生命周期同源）。
@@ -637,37 +592,6 @@ export const client = new RpcClient();
  *  回包，避免两次刷新并发时旧回包覆盖新回包。 */
 let subagentApplySnapshotSeq = 0;
 let subagentApplySnapshotPinned: Set<string> | null = null;
-
-/** 归档墓碑（模块级，与 store 同生命周期、不持久化）：左滑归档是乐观移除，但
- *  归档前生成的 session.updated 推送、归档前发出的 session.list 旧快照回包仍会
- *  在途落地（归档自身的 listChanged 对账刷新要双端防抖 ~1.1s 后才发出），把刚
- *  划走的卡片写回首页（复活还不摘 archivedSessions，首页/归档页双列表同现）。
- *  墓碑在乐观移除时立起、各消费点统一拦截；撤销/还原成功即解除；过期自动放行。 */
-const ARCHIVE_TOMBSTONE_MS = 5_000;
-const archiveTombstones = new Map<string, number>();
-
-function burySession(sessionId: string): void {
-  const now = Date.now();
-  for (const [id, until] of archiveTombstones) {
-    if (until <= now) archiveTombstones.delete(id); // 惰性清扫，防长会话累积
-  }
-  archiveTombstones.set(sessionId, now + ARCHIVE_TOMBSTONE_MS);
-}
-
-/** 撤销/还原成功后解除抑制：随后 listChanged → refreshAll 的对账回包要能把会话带回首页。 */
-function reviveSession(sessionId: string): void {
-  archiveTombstones.delete(sessionId);
-}
-
-function isSessionBuried(sessionId: string): boolean {
-  const until = archiveTombstones.get(sessionId);
-  if (until === undefined) return false;
-  if (Date.now() >= until) {
-    archiveTombstones.delete(sessionId);
-    return false;
-  }
-  return true;
-}
 
 /** session.list 请求代次（乱序防护，与 subagentApplySnapshotSeq 同构）：refreshSessions
  *  与 refreshAll 共用一条递增序列——回包落地时若已有更新的 session.list 请求发出，
@@ -701,18 +625,6 @@ function clearCtxOverflowDismissIfResolved(
   const next = { ...get().ctxOverflowDismissed, [sessionId]: undefined };
   persistDismissedMap(CTX_OVERFLOW_DISMISS_KEY, next);
   set({ ctxOverflowDismissed: next });
-}
-
-/**
- * 队列项 `fileAttachments` 清洗：手机上传的非图片文档落在 `remote-attachments`
- * 目录，它们不是工作区文件引用。旧桌面/旧 outbox 可能把它们混进该字段；若原样
- * 透传，编辑队列项会把「文档已完整回填」误报成「部分附件保留在桌面队列中」。
- * 只保留真正的文件魔法贴路径（目录段判据与主进程 settingsProjection 同源）。
- */
-export function workspaceFileRefs(paths: string[] | undefined): string[] | undefined {
-  if (!paths?.length) return undefined;
-  const kept = paths.filter((p) => !isRemoteUploadPath(p));
-  return kept.length > 0 ? kept : undefined;
 }
 
 export const useRemoteStore = create<RemoteStore>()(
