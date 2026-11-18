@@ -12,7 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, X, Zap } from 'lucide-react';
 
 import {
-  antigravityAccountAvailableChannels,
+  antigravityAccountModelChannels,
   antigravityChannelForModel,
   antigravityMultiAccountSupported,
   mergeAntigravityCatalogModels,
@@ -24,6 +24,7 @@ import {
   ANTIGRAVITY_WARMUP_CHANNELS,
   ANTIGRAVITY_WARMUP_PROMPT_MAX_LEN,
   DEFAULT_ANTIGRAVITY_WARMUP_PROMPT,
+  antigravityWarmupAccountTierLabels,
   antigravityWarmupChannelLabel,
   antigravityWarmupConfiguredAccounts,
   antigravityWarmupModelOptions,
@@ -156,7 +157,7 @@ export function AntigravityWarmupSection({
     }
 
     for (const acc of standbyAccounts) {
-      const accChannels = antigravityAccountAvailableChannels(acc);
+      const accChannels = antigravityAccountModelChannels(acc);
       const sig = `${acc.email ?? ''}|${accChannels ? [...accChannels].join(',') : ''}`;
       const prevSig = probedSlotsRef.current.get(acc.slot);
       if (prevSig === sig) continue;
@@ -332,10 +333,7 @@ export function AntigravityWarmupSection({
                 <div className="-mx-2 divide-y divide-line/40">
                   {configuredAccounts.map((acc) => {
                     const selected = warmup.slots.includes(acc.slot);
-                    const available = antigravityAccountAvailableChannels(acc);
-                    const tierSummary = available
-                      ? [...available].map((ch) => antigravityWarmupChannelLabel(ch)).join(' · ')
-                      : undefined;
+                    const tierSummary = antigravityWarmupAccountTierLabels(acc)?.join(' · ');
                     return (
                       <button
                         key={acc.slot}

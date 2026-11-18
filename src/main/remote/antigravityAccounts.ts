@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { app } from 'electron';
 
 import {
-  antigravityAccountAvailableChannels,
+  antigravityAccountModelChannels,
   antigravityChannelForModel,
   antigravityMultiAccountSupported,
   isAntigravityAccountSlot,
@@ -95,7 +95,7 @@ async function warmMergedCatalogForRemote(
       }
       continue;
     }
-    const tierChannels = antigravityAccountAvailableChannels(account);
+    const tierChannels = antigravityAccountModelChannels(account);
     const hasMissing = tierChannels
       ? [...tierChannels].some((ch) => !covered.has(ch))
       : false;

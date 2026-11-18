@@ -13,6 +13,7 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import { antigravityAccountPoolToOmpQuota } from '@shared/antigravity';
 import type { OmpAccountQuota, PublicSettings, UsageStatsResult } from '../rpc/protocol';
 import UsageStatsTab, { OmpAccountRow } from './UsageStatsTab';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -451,5 +452,60 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
       .map((el) => (el as HTMLElement).style.background)
       .filter(Boolean);
     expect(statusDots).toEqual(['var(--warn)', 'var(--warn)', 'var(--err)']);
+  });
+
+  it('合并计费池账号（argonInGemini: true）显示为 Gemini + Argon，不重复渲染独立 Argon 行', async () => {
+    const mergedPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 8,
+      queriedAt: NOW,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 8,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'merged@example.com',
+          quota: {
+            queriedAt: NOW,
+            argonInGemini: true,
+            windows: [
+              { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+              { channel: 'thirdParty', window: 'weekly', remainingFraction: 1 },
+              { channel: 'gemini', window: '5h', remainingFraction: 0.99 },
+              { channel: 'gemini', window: 'weekly', remainingFraction: 0.28 },
+            ],
+          },
+        },
+      ],
+    };
+    const projected = antigravityAccountPoolToOmpQuota(mergedPool);
+
+    await act(async () => {
+      root.render(
+        <div className="divide-y">
+          {projected.accounts.map((acc) => (
+            <OmpAccountRow key={acc.label} account={acc} lang="zh" />
+          ))}
+        </div>,
+      );
+    });
+
+    const text = host.textContent ?? '';
+    expect(text).toContain('merged@example.com');
+    expect(text).toContain('Claude');
+    expect(text).toContain('Gemini + Argon');
+    expect(text).toContain('5小时');
+    expect(text).toContain('7天');
+    expect(text).toContain('99%');
+    expect(text).toContain('28%');
+    const tanks = [...host.querySelectorAll('svg[data-quota-level]')].map((el) => ({
+      level: el.getAttribute('data-quota-level'),
+      tone: el.getAttribute('data-quota-tone'),
+    }));
+    expect(tanks).toEqual([
+      { level: '100', tone: 'ok' },
+      { level: '28', tone: 'warn' },
+    ]);
   });
 });

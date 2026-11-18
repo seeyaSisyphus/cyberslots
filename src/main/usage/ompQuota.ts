@@ -5,6 +5,7 @@
  * 带 5 min TTL 缓存；force=true 跳过缓存。
  */
 import { spawn } from 'node:child_process';
+import { ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL } from '@shared/antigravity';
 import type { OmpAccountQuota, OmpModelFamily, OmpQuota, OmpQuotaChannel, OmpQuotaWindow } from '@shared/types';
 import { resolveOmpCli } from '../engine/ompShared/resolveOmp';
 import { log } from '../log/logger';
@@ -119,6 +120,7 @@ function scopeRank(id: string): number {
 /** 解析一条 report 的 limits，返回各通道（Claude / Gemini / Gemini Argon）时间窗余量。 */
 function extractWindows(limits: Json[]): OmpQuotaWindow[] {
   const windows: OmpQuotaWindow[] = [];
+  let geminiDescIncludesArgon = false;
   const ordered = [...limits].sort((a, b) => {
     const rankA = scopeRank(typeof a.id === 'string' ? a.id : '');
     const rankB = scopeRank(typeof b.id === 'string' ? b.id : '');
@@ -128,6 +130,9 @@ function extractWindows(limits: Json[]): OmpQuotaWindow[] {
     const id = typeof limit.id === 'string' ? limit.id : '';
     const kind = classifyLimitId(id);
     if (!kind) continue;
+    if (kind.channel === 'gemini' && typeof limit.description === 'string' && limit.description.toLowerCase().includes('argon')) {
+      geminiDescIncludesArgon = true;
+    }
 
     const win = (typeof limit.window === 'object' && limit.window ? limit.window : {}) as Json;
     const windowId = typeof win.id === 'string' && win.id ? win.id
@@ -151,6 +156,12 @@ function extractWindows(limits: Json[]): OmpQuotaWindow[] {
       resetsAt,
       status: typeof limit.status === 'string' ? limit.status : 'ok',
     });
+  }
+
+  if (geminiDescIncludesArgon && !windows.some((w) => w.channel === 'gemini-argon')) {
+    for (const w of windows) {
+      if (w.channel === 'gemini') w.channelLabel = ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL;
+    }
   }
 
   // 先 Claude、再 Gemini 主池、最后 Gemini Argon；窗口 daily/5h 在前，weekly/7d 在后

@@ -12,7 +12,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronRight, X, Zap } from 'lucide-react';
 
 import {
-  antigravityAccountAvailableChannels,
   antigravityMultiAccountSupported,
   type AntigravityAccountPoolSnapshot,
   type AntigravityAccountSlotId,
@@ -21,6 +20,7 @@ import {
   ANTIGRAVITY_WARMUP_CHANNELS,
   ANTIGRAVITY_WARMUP_PROMPT_MAX_LEN,
   DEFAULT_ANTIGRAVITY_WARMUP_PROMPT,
+  antigravityWarmupAccountTierLabels,
   antigravityWarmupCatalogFromWire,
   antigravityWarmupChannelLabel,
   antigravityWarmupConfiguredAccounts,
@@ -292,10 +292,7 @@ export function AntigravityWarmup({
             ) : (
               configuredAccounts.map((acc) => {
                 const selected = warmup.slots.includes(acc.slot);
-                const available = antigravityAccountAvailableChannels(acc);
-                const tierSummary = available
-                  ? [...available].map((ch) => antigravityWarmupChannelLabel(ch)).join(' · ')
-                  : undefined;
+                const tierSummary = antigravityWarmupAccountTierLabels(acc)?.join(' · ');
                 return (
                   <button
                     key={acc.slot}

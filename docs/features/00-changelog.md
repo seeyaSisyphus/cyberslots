@@ -8,7 +8,14 @@
 > - **⑤ 验证**：`1d474430` 全量 `test:full` **1591 通过 | 2 跳过（1593 文件）、17849 通过 | 25 跳过（17874 用例）**，0 失败；`main` 工作区 `npm run typecheck` 通过；定向 IR/P1（22 文件 92 例）、Kimi/不变量/OMP compact（7 文件 335 例）、认证与 parity（2 文件 54 例）、`kapSubagentEvents`/journey（4 文件 41 例）及前导 Antigravity/conformance（10 文件 460 例）全绿；recorder `--selftest`（26/26）及各脚本门禁通过。真实 Electron GUI 与 Kimi 2.6.2 真实 CLI **待用户实测**。
 > - **行为口诀**：**「差异全写进 Profile，状态全走 K1–K7 内核；异常靠 FlightRecorder 零写盘自证，合入主线先验全量」**。
 >
-> 最后更新：2026-11-18（**证据-内核架构 P1/P2 收口与合入 `main`** —— 8 引擎方言字典 · `ProtocolProfile` · K1–K7 内核与模型化测试 · `FlightRecorder` · `journey` 与三端投影 · 全量 17849 例通过并保留 `kimi@2.6.2` 机制收敛，待用户实测）
+> 最后更新：2026-11-18（**证据-内核架构 P1/P2 收口与合入 `main`** · **Antigravity 合并计费池（Gemini + Argon）全链路兼容** —— 8 引擎方言字典 · `ProtocolProfile` · K1–K7 内核与模型化测试 · `FlightRecorder` · `journey` 与三端投影 · 全量 17849 例通过并保留 `kimi@2.6.2` 机制收敛 · Argon 合并池全链路兼容，待用户实测）
+
+> 🆕 **2026-11-18 追加（Antigravity 合并计费池（Gemini + Argon）全链路兼容 —— `/usage` 合并标记注入 · 通道映射 · 冷却共享 · 双端 `Gemini + Argon` 展示，详见 [index.md](index.md) 与 [04-features/04-357-antigravity-merged-argon-pool-compatibility.md](04-features/04-357-antigravity-merged-argon-pool-compatibility.md)）**：部分 Pro 账号的 `/usage` 返回中 Argon 额度被合并到 Gemini 主桶（无独立 `Gemini 4 Argon` 分组）。
+> - **① 共享判定**：`antigravityQuotaMergesArgonIntoGemini` / `antigravityEffectiveQuotaChannel`（TypeScript 重载）合并检测与通道映射单一真源；`ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL = 'Gemini + Argon'` 展示标签。
+> - **② 额度解析**：`parseAntigravityUsage` 检测 `description` 含 `"argon"` 注入 `argonInGemini: true`。
+> - **③ 账号池**：`effectiveAccountChannel` 统一冷却/切号/候选排序通道映射；持久化保留 `argonInGemini`。
+> - **④ 双端展示**：用量面板合并标签 Gemini 主题色 + Tip；预热设置页合并桶摘要。
+> - **⑤ 验证**：定向 13 文件 / 177 例全绿；`typecheck` + 静态守卫通过。**待用户实测**。
 
 > 🆕 **2026-11-17 追加（kimi 2.6.2 认证晋级 + 后台续跑/重叠回合机制收口 —— 回合态与用量按回合身份分槽 · 多续跑与 compact 分槽 · notification 起源续跑可结清 · 运行时不变量新增 `activity-after-idle` · 录制/回放续跑生命周期硬门禁，门禁设计遗漏补齐 + 纯 bug 修复，详见 [index.md](index.md) 与 [04-features/04-26-kimi-kap.md](04-features/04-26-kimi-kap.md)、[04-features/04-343-engine-upgrade-conformance-and-certification-gate.md](04-features/04-343-engine-upgrade-conformance-and-certification-gate.md)）**：用户先要求派 Antigravity XAgent 只读审核 Kimi 后台续跑机制（返回 2 P0 / 4 P1 / 1 P2），随后要求「全部修复」。
 > - **① 回合法账分槽**：`TurnUsageAccumulator` 改为按 `localTurn` 索引（`turnUsages` Map + `resetTurnUsage` / `finishTurnUsage`），`addStepUsage` 与在途快照都带回合身份 —— 续跑不再清旧 prompt 的账，旧 prompt 收尾也不再吞续跑用量。

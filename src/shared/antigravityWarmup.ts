@@ -9,10 +9,13 @@
  */
 
 import {
+  ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL,
   ANTIGRAVITY_QUOTA_CHANNELS,
+  antigravityAccountAvailableChannels,
   antigravityCanonicalModelId,
   antigravityChannelForModel,
   antigravityMultiAccountSupported,
+  antigravityQuotaMergesArgonIntoGemini,
   antigravityRequiredQuotaWindows,
   isAntigravityAccountSlot,
   type AntigravityAccountPoolSnapshot,
@@ -111,6 +114,18 @@ export function antigravityWarmupChannelLabel(channel: AntigravityQuotaChannel):
     case 'argon':
       return 'Gemini Argon';
   }
+}
+
+/** 预热账号区展示的分级桶标签（若 Argon 已并入 Gemini 主池，输出 `'Gemini + Argon'`）。 */
+export function antigravityWarmupAccountTierLabels(
+  account: Pick<AntigravityAccountView, 'quota'> | undefined,
+): string[] | undefined {
+  const available = antigravityAccountAvailableChannels(account);
+  if (!available) return undefined;
+  const mergedArgon = antigravityQuotaMergesArgonIntoGemini(account?.quota);
+  return [...available].map((ch) =>
+    ch === 'gemini' && mergedArgon ? ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL : antigravityWarmupChannelLabel(ch),
+  );
 }
 
 export function defaultAntigravityWarmupSettings(): AntigravityWarmupSettings {

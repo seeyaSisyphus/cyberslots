@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL,
+  antigravityAccountAvailableChannels,
+  antigravityAccountModelChannels,
   antigravityAccountPoolToOmpQuota,
   antigravityAccountQuotaSummary,
   antigravityAccountRowActions,
   antigravityCanonicalModelId,
+  antigravityEffectiveQuotaChannel,
   antigravityEffortFromModelId,
   antigravityModelKey,
   antigravityModelRequiresPro,
@@ -15,6 +19,7 @@ import {
   antigravityQuotaLacksChannel,
   antigravityQuotaLacksModelAccess,
   antigravityQuotaLacksProChannels,
+  antigravityQuotaMergesArgonIntoGemini,
   antigravityQuotaTone,
   antigravitySessionSwitchOptions,
   antigravityUsageAccountErrors,
@@ -689,5 +694,84 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       ],
     });
     expect(out.map((a) => a.slot)).toEqual([1, 2]);
+  });
+
+  it('合并计费池（argonInGemini: true）：通道映射、代价优先级、模型通道与双端投影', () => {
+    const mergedQuota = {
+      queriedAt: 1,
+      argonInGemini: true,
+      windows: [
+        { channel: 'gemini' as const, window: '5h' as const, remainingFraction: 0.99 },
+        { channel: 'gemini' as const, window: 'weekly' as const, remainingFraction: 0.99 },
+        { channel: 'thirdParty' as const, window: '5h' as const, remainingFraction: 1 },
+        { channel: 'thirdParty' as const, window: 'weekly' as const, remainingFraction: 1 },
+      ],
+    };
+    const standaloneArgonQuota = {
+      queriedAt: 1,
+      windows: [
+        ...mergedQuota.windows,
+        { channel: 'argon' as const, window: 'weekly' as const, remainingFraction: 1 },
+      ],
+    };
+    const thirdPartyOnlyQuota = {
+      queriedAt: 1,
+      windows: [
+        { channel: 'gemini' as const, window: '5h' as const, remainingFraction: 1 },
+        { channel: 'thirdParty' as const, window: '5h' as const, remainingFraction: 1 },
+      ],
+    };
+    const freeQuota = {
+      queriedAt: 1,
+      windows: [{ channel: 'gemini' as const, window: '5h' as const, remainingFraction: 1 }],
+    };
+
+    expect(antigravityQuotaMergesArgonIntoGemini(mergedQuota)).toBe(true);
+    expect(antigravityQuotaMergesArgonIntoGemini({ ...standaloneArgonQuota, argonInGemini: true })).toBe(false);
+    expect(antigravityQuotaMergesArgonIntoGemini(freeQuota)).toBe(false);
+    expect(antigravityEffectiveQuotaChannel(mergedQuota, 'argon')).toBe('gemini');
+    expect(antigravityEffectiveQuotaChannel(mergedQuota, 'thirdParty')).toBe('thirdParty');
+    expect(antigravityEffectiveQuotaChannel(thirdPartyOnlyQuota, 'argon')).toBe('argon');
+
+    expect(antigravityQuotaLacksModelAccess(mergedQuota, 'gemini-4-argon')).toBe(false);
+    expect(antigravityQuotaLacksModelAccess(thirdPartyOnlyQuota, 'gemini-4-argon')).toBe(true);
+
+    // 独立 Argon (0) < 合并 Gemini + Argon (1) < 未知 (5) < 免费 (10)
+    expect(antigravityQuotaCandidatePenalty(standaloneArgonQuota, 'gemini-4-argon')).toBe(0);
+    expect(antigravityQuotaCandidatePenalty(mergedQuota, 'gemini-4-argon')).toBe(1);
+    expect(antigravityQuotaCandidatePenalty(undefined, 'gemini-4-argon')).toBe(5);
+    expect(antigravityQuotaCandidatePenalty(freeQuota, 'gemini-4-argon')).toBe(10);
+
+    // 独立桶集合保持原样（不重复预热），模型可用通道集合补齐 argon
+    expect(antigravityAccountAvailableChannels({ quota: mergedQuota })).toEqual(new Set(['gemini', 'thirdParty']));
+    expect(antigravityAccountModelChannels({ quota: mergedQuota })).toEqual(new Set(['gemini', 'thirdParty', 'argon']));
+
+    const mergedPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', quota: freeQuota },
+        { slot: 8, isolated: true, configured: true, status: 'ready', email: 'merged@example.com', quota: mergedQuota },
+      ],
+    };
+    const switchOpts = antigravitySessionSwitchOptions(mergedPool, 1, 'gemini-4-argon');
+    const slot8 = switchOpts.find((o) => o.slot === 8)!;
+    expect(slot8).toMatchObject({
+      selectable: true,
+      hasPro: true,
+      proMissingForModel: false,
+    });
+    expect(slot8.channelMissingForModel).toBeUndefined();
+    expect(slot8.quotaSummary.find((s) => s.channel === 'gemini')).toMatchObject({
+      label: ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL,
+      fullLabel: ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL,
+    });
+
+    const projected = antigravityAccountPoolToOmpQuota(mergedPool);
+    const mergedAcc = projected.accounts.find((a) => a.label === 'merged@example.com')!;
+    expect(mergedAcc.windows.filter((w) => w.channel === 'gemini').every((w) => w.channelLabel === ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL)).toBe(true);
+    expect(ompChannelShortName('gemini', ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL)).toBe(ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL);
+    expect(ompChannelFullName('gemini', ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL)).toBe(ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL);
   });
 });
