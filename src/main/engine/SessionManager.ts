@@ -137,7 +137,7 @@ import type { DshCatalogService } from './dsh/DshCatalog';
 import { kimiHomeDir } from '../config/engineConfigs';
 import type { SettingsStore } from '../config/settings';
 import { dirKey, trustService, UntrustedWorkspaceError } from '../trust/trustService';
-import { resolveModelContextWindow } from './modelContextWindow';
+import { resolveMaxEngineContextWindow, resolveModelContextWindow } from './modelContextWindow';
 import { notifyWithSession } from '../notify';
 import {
   mapRootToWorktree,
@@ -976,6 +976,15 @@ export class SessionManager {
           opencodeHost: this.opencodeHost,
           dshCatalog: this.dshCatalog,
         }),
+      resolveMaxEngineContextWindow: (engine, hiddenSlugs) =>
+        resolveMaxEngineContextWindow(
+          engine,
+          {
+            opencodeHost: this.opencodeHost,
+            dshCatalog: this.dshCatalog,
+          },
+          hiddenSlugs,
+        ),
       handoverReceipts: this.handoverReceipts,
       forkEngineInflight: this.forkEngineInflight,
       compactingSessions: this.compactingSessions,

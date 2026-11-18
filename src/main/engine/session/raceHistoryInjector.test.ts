@@ -72,4 +72,39 @@ describe('raceHistoryInjector · 交接计划', () => {
     }));
     expect(native.handover).toEqual({ channel: 'native-file', engineSessionId: 'engine-1' });
   });
+
+  it('★ 原生估算 > 窗口：无超窗压缩能力的引擎（如 dsh/codex）回落 fitted 文本种子，omp 仍走原生', () => {
+    const bigSnapshot: RaceContextSnapshot = {
+      ...snapshot,
+      messages: [
+        { kind: 'user', id: 'u', text: 'question', turnId: 1, createdAt: 1 },
+        {
+          kind: 'tool_call',
+          id: 'tc1',
+          turnId: 1,
+          toolCallId: 'call_big',
+          title: 'big.ts',
+          toolKind: 'read',
+          status: 'completed',
+          content: { text: 'x'.repeat(500_000) },
+          createdAt: 2,
+        },
+        { kind: 'text', id: 'a', text: 'answer', turnId: 1, streaming: false, createdAt: 3 },
+      ],
+    };
+
+    const nonCompactable = nativeRaceHandover(bigSnapshot, 'dsh', 'm', '/work', 50_000, undefined, () => ({
+      engineSessionId: 'should-not-encode',
+      chars: 99,
+      stats: { turns: 1, toolCalls: 1, images: 0, imagesSkipped: 0, skipped: { thinking: 0, turnEnd: 0, system: 0 } },
+    }));
+    expect(nonCompactable.handover.channel).toBe('text');
+
+    const ompRes = nativeRaceHandover(bigSnapshot, 'omp', 'm', '/work', 50_000, undefined, () => ({
+      engineSessionId: 'omp-native',
+      chars: 500_000,
+      stats: { turns: 1, toolCalls: 1, images: 0, imagesSkipped: 0, skipped: { thinking: 0, turnEnd: 0, system: 0 } },
+    }));
+    expect(ompRes.handover).toEqual({ channel: 'native-file', engineSessionId: 'omp-native' });
+  });
 });

@@ -15,6 +15,7 @@ import type {
   UnifiedMessage,
 } from '@shared/types';
 import { ENGINE_LABELS, planModeSupported } from '@shared/types';
+import { hiddenModelSlugs } from '@shared/modelCatalog';
 import {
   formatEngineSwitchDetail,
   formatEngineSwitchTitle,
@@ -73,11 +74,22 @@ import { freezeTurnModelSnapshots } from './sessionPersistenceHelpers';
 import { prepareRaceHandover, raceSeedWithInitial } from './raceHandover';
 import type { EngineHandoverReceipt, LiveSession } from './sessionTypes';
 
+function isModelIdHidden(modelId: string | undefined, hiddenSlugs?: ReadonlySet<string>): boolean {
+  if (!modelId || !hiddenSlugs?.size) return false;
+  if (hiddenSlugs.has(modelId)) return true;
+  if (modelId.includes('/') || modelId.includes(':')) return false;
+  for (const h of hiddenSlugs) {
+    if (h.endsWith(`/${modelId}`) || h.endsWith(`:${modelId}`)) return true;
+  }
+  return false;
+}
+
 export interface SwitchHost {
   readonly sessions: Map<string, LiveSession>;
   readonly settings: { get: () => AppSettings };
   readonly messageStore: MessageStore;
   resolveModelContextWindow: (engine: EngineId, modelId: string) => Promise<number | undefined>;
+  resolveMaxEngineContextWindow?: (engine: EngineId, hiddenSlugs?: ReadonlySet<string>) => Promise<number | undefined>;
   readonly handoverReceipts: Map<string, EngineHandoverReceipt>;
   readonly forkEngineInflight: Map<string, Promise<SessionMeta>>;
   readonly compactingSessions: Set<string>;
@@ -442,9 +454,39 @@ export class SessionSwitchCoordinator {
       lookupSession: (sid) => this.host.sessions.get(sid)?.meta,
     });
     if (!nativeCapable && !textSeedFits(window, plan.seedChars, engine)) plan.tier = 'over';
+    if (nativeCapable && plan.tier === 'over' && plan.window && plan.window > 0 && plan.estTokens > plan.window) {
+      const maxWindow = await this.maxAvailableContextWindowFor(engine, plan.window);
+      if (maxWindow > 0) plan.maxModelWindow = maxWindow;
+    }
     return needProseFit && plan.tier === 'over'
       ? { ...plan, ...this.keepProseFitFor(plan, effectiveHistory, engine) }
       : plan;
+  }
+
+  private maxKnownContextWindowFor(
+    engine: SessionMeta['engine'],
+    hiddenSlugs?: ReadonlySet<string>,
+  ): number | undefined {
+    let max: number | undefined;
+    for (const s of this.host.sessions.values()) {
+      if (s.meta.engine !== engine) continue;
+      if (isModelIdHidden(s.meta.modelId, hiddenSlugs)) continue;
+      const win = s.meta.contextWindow;
+      if (win && win > 0 && (max === undefined || win > max)) max = win;
+    }
+    return max;
+  }
+
+  private async maxAvailableContextWindowFor(engine: SessionMeta['engine'], currentWindow: number): Promise<number> {
+    const hidden = new Set(hiddenModelSlugs(this.host.settings.get(), engine));
+    const catalogMax = this.host.resolveMaxEngineContextWindow
+      ? await this.host.resolveMaxEngineContextWindow(engine, hidden).catch(() => undefined)
+      : undefined;
+    // 目录/别名表已声明有效窗口时直接采信（不拿历史会话残留值盖过当前目录，避免已移除模型或改配别名虚抬窗口）；
+    // 仅目录不报窗口时（如 dsh / 目录未就绪）才回退同引擎已学最大窗口。
+    if (catalogMax && catalogMax > 0) return Math.max(currentWindow, catalogMax);
+    const knownMax = this.maxKnownContextWindowFor(engine, hidden);
+    return Math.max(currentWindow, knownMax ?? 0);
   }
 
   knownContextWindowFor(
@@ -797,10 +839,15 @@ export class SessionSwitchCoordinator {
       throw new Error(
         plan.window
           ? plan.nativeCapable === true
-            ? L(
-                `原生转录估算 ≈${plan.estTokens} tokens，已进入 ${targetLabel} 窗口 ≈${plan.window} tokens 的预留带（系统提示/工具定义/输出需要余量）；切过去不会出现超窗行条，请改选「正文全留」或换更大窗口的模型。`,
-                `Native transcript estimate ≈${plan.estTokens} tokens is inside the reserve band of ${targetLabel}'s ≈${plan.window}-token window (system prompt / tool definitions / output need headroom); switching would show no overflow rail — choose "keep all prose" or a larger-window model.`,
-              )
+            ? plan.estTokens > plan.window
+              ? L(
+                  `原生转录估算 ≈${plan.estTokens} tokens，已超过 ${targetLabel} 窗口 ≈${plan.window} tokens，且目标引擎不支持超窗压缩或没有比当前历史更大的可用模型；直接切换会无法继续或压缩，请改选「正文全留（只裁早期工具输出）」再切换。`,
+                  `Native transcript estimate ≈${plan.estTokens} tokens exceeds ${targetLabel}'s ≈${plan.window}-token window, and the target engine cannot compact over-window history nor switch to a larger model; choose "keep all prose (trims early tool output)" before switching.`,
+                )
+              : L(
+                  `原生转录估算 ≈${plan.estTokens} tokens，已进入 ${targetLabel} 窗口 ≈${plan.window} tokens 的预留带（系统提示/工具定义/输出需要余量）；切过去不会出现超窗行条，请改选「正文全留」或换更大窗口的模型。`,
+                  `Native transcript estimate ≈${plan.estTokens} tokens is inside the reserve band of ${targetLabel}'s ≈${plan.window}-token window (system prompt / tool definitions / output need headroom); switching would show no overflow rail — choose "keep all prose" or a larger-window model.`,
+                )
             : L(
                 `上下文全量交接超过单次投递上限（装不下目标窗口）：历史 ${plan.turns} 轮 ≈${plan.estTokens} 字符（按 1 字符≈1 token 保守估算）。请改选「正文全留（只裁早期工具输出）」再切换。`,
                 `Full-context handover exceeds the single-message delivery limit (does not fit the target window): ${plan.turns} turns ≈${plan.estTokens} characters (conservative 1 char ≈ 1 token). Choose "keep all prose (trims early tool output)".`,

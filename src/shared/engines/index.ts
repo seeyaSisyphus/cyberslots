@@ -96,3 +96,7 @@ export function engineEffortControl(engine: EngineId | string | undefined): Effo
 export function engineAcpEffortCatalog(engine: EngineId | string | undefined): 'antigravity' | undefined {
   return engineManifest(engine)?.acpEffortCatalog;
 }
+
+export function engineSupportsOverflowCompact(engine: EngineId | string | undefined): boolean {
+  return engineManifest(engine)?.overflowCompactSupported === true;
+}

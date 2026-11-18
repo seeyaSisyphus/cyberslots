@@ -40,6 +40,7 @@ export const DSH_MANIFEST = {
   hidesApproxTokens: false,
   glyphScale: 1,
   defaultCliChannel: 'npm',
+  overflowCompactSupported: false,
   cwdBoundResume: true,
   hydratesRemoteCatalog: true,
   hydratesThinkingFallback: true,

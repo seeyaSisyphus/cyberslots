@@ -44,6 +44,7 @@ export const CODEX_MANIFEST = {
   hidesApproxTokens: false,
   glyphScale: 0.786,
   defaultCliChannel: 'npm',
+  overflowCompactSupported: false,
   cwdBoundResume: false,
   hydratesRemoteCatalog: true,
   hydratesThinkingFallback: true,

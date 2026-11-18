@@ -310,7 +310,8 @@ export interface RemoteEngineSwitchFit {
 
 /** session.engineSwitchPlan 响应（桌面 EngineSwitchPlan 同构镜像）：纯测量结果。
  *  over 是否拦截由 `@shared/engineSwitch.fullHandoverBlocked` 决定：原生交接超过
- *  模型窗口本身时照常 fork（行条兜底），其余须由用户显式选 keep-prose 再发起。 */
+ *  模型窗口本身且目标引擎具备超窗自救出路（支持超窗压缩或存在更大窗口模型）时照常 fork（行条兜底），
+ *  其余须由用户显式选 keep-prose 再发起。 */
 export interface RemoteEngineSwitchPlan {
   tier: 'ok' | 'tight' | 'over' | 'unknown';
   seedChars: number;
@@ -320,8 +321,12 @@ export interface RemoteEngineSwitchPlan {
   targetModelId: string;
   ratio?: number;
   /** 目标引擎有可用原生交接 codec。交互是否拦截见 `fullHandoverBlocked`：
-   *  仅原生估算 > 模型窗口时放行（切后行条兜底），其余 over 仍交决策框。 */
+   *  仅原生估算 > 模型窗口且存在超窗自救出路时放行（切后行条兜底），其余 over 仍交决策框。 */
   nativeCapable?: boolean;
+  /** 目标引擎是否支持超窗分片压缩。 */
+  overflowCompactable?: boolean;
+  /** 目标引擎可用模型目录与已学窗口中的最大上下文窗口（token）。 */
+  maxModelWindow?: number;
   /** 目标模型解析问题；not-in-catalog = 明确不可用，必须阻断并提示换模型。 */
   targetModelIssue?: 'not-in-catalog' | 'window-not-declared' | 'catalog-unavailable';
   /** over 档的出路测算：窗口未知时按 40k 声明预算，并在文案里披露。 */

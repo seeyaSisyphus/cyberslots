@@ -11,8 +11,46 @@ import { FakeDshCatalogService, FakeDshHost, FakeOpencodeHost } from '../../../t
 
 import { describe, expect, it, vi } from 'vitest';
 
+const mocks = vi.hoisted(() => ({
+  readKimiConfigAsync: vi.fn(),
+  readCodexConfigAsync: vi.fn(),
+  fetchOmpCatalogCached: vi.fn(),
+  getPiCatalog: vi.fn(),
+  readClaudeAliasModelMap: vi.fn(),
+  claudeWindowLookup: vi.fn(),
+}));
+
+vi.mock('../config/engineConfigs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../config/engineConfigs')>();
+  return {
+    ...actual,
+    readKimiConfigAsync: mocks.readKimiConfigAsync,
+    readCodexConfigAsync: mocks.readCodexConfigAsync,
+  };
+});
+vi.mock('./ompShared/resolveOmp', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./ompShared/resolveOmp')>();
+  return { ...actual, fetchOmpCatalogCached: mocks.fetchOmpCatalogCached };
+});
+vi.mock('./pi/piCatalog', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./pi/piCatalog')>();
+  return { ...actual, getPiCatalog: mocks.getPiCatalog };
+});
+vi.mock('./claude/resolveClaude', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./claude/resolveClaude')>();
+  return { ...actual, readClaudeAliasModelMap: mocks.readClaudeAliasModelMap };
+});
+vi.mock('./claude/modelWindows', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./claude/modelWindows')>();
+  return {
+    ...actual,
+    claudeModelWindows: () => ({ lookup: mocks.claudeWindowLookup }),
+  };
+});
+
 import {
   catalogEntryBySlug,
+  resolveMaxEngineContextWindow,
   resolveModelContextWindow,
   windowByCatalogSlug,
   type ModelContextWindowDeps,
@@ -100,5 +138,99 @@ describe('resolveModelContextWindow：dsh / opencode 的唯一后缀兜底', () 
     const deps: ModelContextWindowDeps = { opencodeHost };
     const window = await resolveModelContextWindow('opencode', 'exists', deps);
     expect(window).toBe(200_000);
+  });
+});
+
+describe('resolveMaxEngineContextWindow：目录最大可用窗口（排除隐藏模型）', () => {
+  it('opencode：取未隐藏模型中的最大 contextWindow；隐藏大模型后自动降回剩余最大值', async () => {
+    const opencodeHost = new FakeOpencodeHost();
+    opencodeHost.setCatalog({
+      models: [
+        { slug: 'opencode/small', providerID: 'opencode', providerName: 'OpenCode', modelID: 'small', contextWindow: 200_000 },
+        { slug: 'opencode/large', providerID: 'opencode', providerName: 'OpenCode', modelID: 'large', contextWindow: 1_000_000 },
+      ],
+      defaults: {},
+      settled: true,
+    });
+    const deps: ModelContextWindowDeps = { opencodeHost };
+
+    expect(await resolveMaxEngineContextWindow('opencode', deps)).toBe(1_000_000);
+    expect(await resolveMaxEngineContextWindow('opencode', deps, new Set(['opencode/large']))).toBe(200_000);
+    expect(await resolveMaxEngineContextWindow('opencode', deps, new Set(['opencode/small', 'opencode/large']))).toBeUndefined();
+  });
+
+  it('dsh：目录未声明窗口时返回 undefined；声明时取最大未隐藏窗口', async () => {
+    const dshCatalog = new FakeDshCatalogService(new FakeDshHost());
+    const spy = vi.spyOn(dshCatalog, 'get').mockResolvedValue({
+      models: [{ slug: 'deepseek-official/deepseek-flash', provider: 'deepseek-official', model: 'deepseek-flash' }],
+      presets: [],
+    });
+    const deps: ModelContextWindowDeps = { dshCatalog };
+    expect(await resolveMaxEngineContextWindow('dsh', deps)).toBeUndefined();
+
+    spy.mockResolvedValue({
+      models: [
+        { slug: 'a/m1', provider: 'a', model: 'm1', contextWindow: 128_000 },
+        { slug: 'a/m2', provider: 'a', model: 'm2', contextWindow: 1_000_000 },
+      ],
+      presets: [],
+    });
+    expect(await resolveMaxEngineContextWindow('dsh', deps)).toBe(1_000_000);
+    expect(await resolveMaxEngineContextWindow('dsh', deps, new Set(['a/m2']))).toBe(128_000);
+  });
+
+  it('无目录窗口来源（antigravity）与 undefined 引擎返回 undefined', async () => {
+    expect(await resolveMaxEngineContextWindow('antigravity', {})).toBeUndefined();
+    expect(await resolveMaxEngineContextWindow(undefined, {})).toBeUndefined();
+  });
+
+  it('覆盖 kimi-catalog / codex-config / omp-catalog / pi-probe / claude-aliases 及非法值/异常过滤', async () => {
+    mocks.readKimiConfigAsync.mockResolvedValue({
+      providers: [
+        { models: [{ alias: 'kimi-k2', maxContextSize: 128_000 }, { alias: 'kimi-huge', maxContextSize: 256_000 }] },
+        { models: [{ alias: 'kimi-bad', maxContextSize: Number.NaN }, { alias: 'kimi-zero', maxContextSize: 0 }] },
+      ],
+    });
+    expect(await resolveMaxEngineContextWindow('kimi', {})).toBe(256_000);
+    expect(await resolveMaxEngineContextWindow('kimi', {}, new Set(['kimi-huge']))).toBe(128_000);
+
+    mocks.readCodexConfigAsync.mockResolvedValue({
+      catalogModels: [
+        { slug: 'codex-272k', contextWindow: 272_000 },
+        { slug: 'codex-inf', contextWindow: Number.POSITIVE_INFINITY },
+        { slug: 'codex-neg', contextWindow: -100 },
+      ],
+    });
+    expect(await resolveMaxEngineContextWindow('codex', {})).toBe(272_000);
+
+    mocks.fetchOmpCatalogCached.mockResolvedValue({
+      models: [
+        { slug: 'omp/s', contextWindow: 200_000 },
+        { slug: 'omp/l', contextWindow: 1_000_000 },
+      ],
+    });
+    expect(await resolveMaxEngineContextWindow('omp', {})).toBe(1_000_000);
+    expect(await resolveMaxEngineContextWindow('omp', {}, new Set(['omp/l']))).toBe(200_000);
+
+    mocks.getPiCatalog.mockReturnValue({
+      models: [
+        { slug: 'pi/a', contextWindow: 128_000 },
+        { slug: 'pi/b', contextWindow: 400_000 },
+      ],
+    });
+    expect(await resolveMaxEngineContextWindow('pi', {})).toBe(400_000);
+    mocks.getPiCatalog.mockReturnValue(undefined);
+    expect(await resolveMaxEngineContextWindow('pi', {})).toBeUndefined();
+
+    mocks.readClaudeAliasModelMap.mockReturnValue({
+      sonnet: { actualId: 'claude-sonnet' },
+      opus: { actualId: 'claude-opus-1m' },
+    });
+    mocks.claudeWindowLookup.mockImplementation((id: string) => (id === 'claude-opus-1m' ? 1_000_000 : 200_000));
+    expect(await resolveMaxEngineContextWindow('claude', {})).toBe(1_000_000);
+    expect(await resolveMaxEngineContextWindow('claude', {}, new Set(['opus']))).toBe(200_000);
+
+    mocks.readCodexConfigAsync.mockRejectedValue(new Error('disk boom'));
+    expect(await resolveMaxEngineContextWindow('codex', {})).toBeUndefined();
   });
 });

@@ -48,6 +48,7 @@ export const OPENCODE_MANIFEST = {
   glyphScale: 0.865,
   defaultCliChannel: 'npm',
   documentChannel: 'opencodePdf',
+  overflowCompactSupported: false,
   cwdBoundResume: true,
   hydratesRemoteCatalog: true,
   hydratesThinkingFallback: true,

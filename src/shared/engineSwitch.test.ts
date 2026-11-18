@@ -240,7 +240,16 @@ describe('engineSwitch', () => {
   // 桌面预检 / 手机预检三端同源）；原生 over 只有估算 > 模型窗口本身才放行，切后由超窗
   // 行条按 used>size 兜底，(0.75W, W] 预留带仍拒绝。
   describe('fullHandoverBlocked（全量档唯一出口判据）', () => {
-    const plan = (over: Partial<{ tier: 'ok' | 'tight' | 'over' | 'unknown'; nativeCapable: boolean; window: number; estTokens: number }> = {}) => ({
+    const plan = (
+      over: Partial<{
+        tier: 'ok' | 'tight' | 'over' | 'unknown';
+        nativeCapable: boolean;
+        window: number;
+        estTokens: number;
+        overflowCompactable: boolean;
+        maxModelWindow: number;
+      }> = {},
+    ) => ({
       tier: 'over' as const,
       estTokens: 300_000,
       window: 200_000,
@@ -261,15 +270,36 @@ describe('engineSwitch', () => {
       expect(fullHandoverBlocked(plan({ nativeCapable: false }))).toBe(true);
     });
 
-    it('原生 over 且估算 > 模型窗口：放行（切后行条必现）', () => {
-      expect(fullHandoverBlocked(plan({ nativeCapable: true }))).toBe(false);
-      // 恰好超过窗口 1 token 也算（行条严格 used>size）
-      expect(fullHandoverBlocked(plan({ nativeCapable: true, estTokens: 200_001 }))).toBe(false);
+    it('★ 原生 over 且估算 > 模型窗口：须具备「超窗可压缩」或「目录存在 > estTokens 模型」之一才放行，否则拦截防死锁', () => {
+      // 无超窗压缩且无更大模型（例如 dsh 1.8M > 1M）→ 切过去也无法续聊或 /compact，必须拦进决策框。
+      expect(fullHandoverBlocked(plan({ nativeCapable: true }))).toBe(true);
+      expect(fullHandoverBlocked(plan({ nativeCapable: true, maxModelWindow: 200_000 }))).toBe(true);
+      // maxModelWindow 刚好等于 estTokens 没有预留任何下轮余量 → 同样拦。
+      expect(fullHandoverBlocked(plan({ nativeCapable: true, maxModelWindow: 300_000 }))).toBe(true);
+      expect(
+        fullHandoverBlocked(
+          plan({ nativeCapable: true, estTokens: 1_795_138, window: 1_000_000, maxModelWindow: 1_000_000 }),
+        ),
+      ).toBe(true);
+
+      // 出路 1：存在更大可用模型（maxModelWindow > estTokens）→ 放行（切后由行条引导换模型）。
+      expect(fullHandoverBlocked(plan({ nativeCapable: true, maxModelWindow: 1_000_000 }))).toBe(false);
+      expect(
+        fullHandoverBlocked(plan({ nativeCapable: true, estTokens: 200_001, maxModelWindow: 1_000_000 })),
+      ).toBe(false);
+
+      // 出路 2：目标引擎自身支持超窗分片压缩（如 omp）→ 即使无更大模型也放行。
+      expect(fullHandoverBlocked(plan({ nativeCapable: true, overflowCompactable: true }))).toBe(false);
+      expect(
+        fullHandoverBlocked(
+          plan({ nativeCapable: true, estTokens: 1_795_138, window: 1_000_000, overflowCompactable: true }),
+        ),
+      ).toBe(false);
     });
 
     it('原生 over 但估算落在 (0.75W, W] 预留带：仍拒绝（行条不会出现，交决策框）', () => {
-      expect(fullHandoverBlocked(plan({ nativeCapable: true, estTokens: 180_000 }))).toBe(true);
-      expect(fullHandoverBlocked(plan({ nativeCapable: true, estTokens: 200_000 }))).toBe(true);
+      expect(fullHandoverBlocked(plan({ nativeCapable: true, estTokens: 180_000, overflowCompactable: true }))).toBe(true);
+      expect(fullHandoverBlocked(plan({ nativeCapable: true, estTokens: 200_000, maxModelWindow: 1_000_000 }))).toBe(true);
     });
 
     it('原生 over 但窗口未知：保守拒绝（不猜）', () => {
