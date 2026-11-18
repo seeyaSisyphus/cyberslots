@@ -1,5 +1,5 @@
-import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { closeSync, constants, existsSync, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 
 import type {
   SessionMeta,
@@ -7,12 +7,18 @@ import type {
   ToolCallContent,
   WorkflowAgentTranscript,
 } from '@shared/types';
-import { isAntigravityAccountSlot, type AntigravityAccountSlotId } from '@shared/antigravity';
+import type { AntigravityAccountSlotId } from '@shared/antigravity';
 
 import { log } from '../../log/logger';
+import {
+  antigravityReadOnlySlotContext,
+  collectAntigravityReadOnlySlotContexts,
+  realDescendantPath,
+} from '../../swarm/swarmPath';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
-import { acpToolKind, antigravityArg } from './antigravityAcp';
+import { acpSwarmWorkerName, acpToolKind, antigravityArg } from './antigravityAcp';
 import { isRecord, str } from './antigravityProtocol';
+import { canonicalSwarmToolName } from './dialect';
 import {
   antigravityAppDataPath,
   antigravityTranscriptCandidates,
@@ -75,6 +81,11 @@ export function describeAntigravityTranscriptToolCall(
     text = queryText ?? displayPath ?? call.name;
   } else if (toolKind === 'read' || toolKind === 'edit') {
     text = displayPath ?? call.name;
+  } else if (canonicalSwarmToolName(call.name) !== undefined) {
+    text =
+      (toolKind === 'task' ? acpSwarmWorkerName(rawInput) : undefined) ??
+      str(update.title) ??
+      call.name;
   } else if (toolKind === 'task') {
     const promptLine = (str(call.args.Prompt) ?? str(call.args.prompt))?.split(/\r?\n/, 1)[0]?.trim();
     text = antigravityArg(call.args, 'role', 'subagent_type', 'type_name') ?? promptLine ?? call.name;
@@ -165,6 +176,7 @@ interface TrackedChildStream {
   childTag?: string;
   stream: SubagentStream;
   openedTools: Map<number, string>;
+  file?: string;
   offset: number;
   lastStepIndex: number;
   skipUntilStepIndex: number;
@@ -348,6 +360,14 @@ export class AntigravitySubagentTranscriptTailer {
     const file = resolveAntigravityTranscriptFile(child.childId, host.acpArgs(), host.env());
     if (!file) return;
 
+    if (child.file && child.file !== file) {
+      // 从 transcript.jsonl 切换到 transcript_full.jsonl：游标与去重基准必须归零（仅用 lastStepIndex 跳过已消费步）。
+      child.offset = 0;
+      child.skipUntilStepIndex = child.lastStepIndex;
+      child.openedTools.clear();
+    }
+    child.file = file;
+
     const prevOffset = child.offset;
     try {
       if (prevOffset > 0 && statSync(file).size < prevOffset) {
@@ -429,16 +449,7 @@ export function antigravitySlotTranscriptContext(
   slot: AntigravityAccountSlotId | number | undefined,
   userDataDir: string | undefined,
 ): { acpArgs: string[]; env?: NodeJS.ProcessEnv } {
-  if (!isAntigravityAccountSlot(slot) || slot === 1 || !userDataDir) {
-    return { acpArgs: ['acp'] };
-  }
-  const home = join(userDataDir, 'antigravity', 'accounts', `slot-${slot}`, 'home');
-  const geminiDir = join(home, '.gemini');
-  const appDataDir = 'antigravity-cli';
-  return {
-    acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', appDataDir],
-    env: { ...process.env, HOME: home, USERPROFILE: home, GEMINI_HOME: geminiDir },
-  };
+  return antigravityReadOnlySlotContext(slot, userDataDir);
 }
 
 /** 枚举当前工作区及历史已初始化槽位的只读上下文（首选槽位优先，再按槽位号升序含默认槽 1）。 */
@@ -446,37 +457,7 @@ function collectAntigravityTranscriptContexts(
   preferredSlot: AntigravityAccountSlotId | number | undefined,
   userDataDir: string | undefined,
 ): Array<{ acpArgs: string[]; env?: NodeJS.ProcessEnv }> {
-  const orderedSlots: AntigravityAccountSlotId[] = [];
-  const seenSlots = new Set<AntigravityAccountSlotId>();
-  const pushSlot = (slot: AntigravityAccountSlotId | number | undefined): void => {
-    const normalized: AntigravityAccountSlotId = isAntigravityAccountSlot(slot) ? slot : 1;
-    if (seenSlots.has(normalized)) return;
-    seenSlots.add(normalized);
-    orderedSlots.push(normalized);
-  };
-
-  pushSlot(preferredSlot);
-  if (userDataDir) {
-    const accountsDir = join(userDataDir, 'antigravity', 'accounts');
-    if (existsSync(accountsDir)) {
-      try {
-        const discovered: number[] = [];
-        for (const entry of readdirSync(accountsDir, { withFileTypes: true })) {
-          if (!entry.isDirectory()) continue;
-          const m = /^slot-(\d+)$/.exec(entry.name);
-          if (!m) continue;
-          const slot = Number(m[1]);
-          if (isAntigravityAccountSlot(slot)) discovered.push(slot);
-        }
-        discovered.sort((a, b) => a - b);
-        for (const slot of discovered) pushSlot(slot);
-      } catch {
-        // 忽略只读槽位枚举失败，保持首选槽位与默认槽位可用。
-      }
-    }
-  }
-  pushSlot(1);
-  return orderedSlots.map((slot) => antigravitySlotTranscriptContext(slot, userDataDir));
+  return collectAntigravityReadOnlySlotContexts(preferredSlot, userDataDir);
 }
 
 /** 根据账号槽位定位子代理转录候选文件路径（不触碰磁盘；跨槽位交接后回查旧槽位已落盘文件）。 */
@@ -507,7 +488,11 @@ function sameLexicalAndAnchored(candidate: string, allowed: string): boolean {
   try {
     const allowedDir = dirname(resolvedAllowed);
     if (existsSync(allowedDir) && existsSync(resolvedCandidate)) {
-      return isWithinDir(realpathSync(allowedDir), realpathSync(resolvedCandidate));
+      if (!isWithinDir(realpathSync(allowedDir), realpathSync(resolvedCandidate))) return false;
+      if (basename(allowedDir) === 'logs') {
+        const brainRoot = resolve(allowedDir, '..', '..', '..');
+        if (!realDescendantPath(brainRoot, resolvedCandidate)) return false;
+      }
     }
   } catch {
     return false;
@@ -516,19 +501,28 @@ function sameLexicalAndAnchored(candidate: string, allowed: string): boolean {
 }
 
 function resolveSiblingFallback(target: string, allowedFiles: readonly string[]): string | undefined {
+  const targetDir = dirname(resolve(target));
   for (const allowed of allowedFiles) {
     if (!sameLexicalAndAnchored(target, allowed)) continue;
     if (existsSync(target)) return target;
     for (const candidate of allowedFiles) {
-      if (existsSync(candidate) && sameLexicalAndAnchored(candidate, candidate)) return candidate;
+      if (
+        dirname(resolve(candidate)) === targetDir &&
+        existsSync(candidate) &&
+        sameLexicalAndAnchored(candidate, candidate)
+      ) {
+        return candidate;
+      }
     }
     return target;
   }
   return undefined;
 }
 
+const TRANSCRIPT_READ_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+
 function readBytesChunk(file: string, start: number, size: number): { chunk: Buffer; actualStart: number } | undefined {
-  const fd = openSync(file, 'r');
+  const fd = openSync(file, TRANSCRIPT_READ_FLAGS);
   try {
     const stat = fstatSync(fd);
     const total = Math.max(0, stat.size - start);
@@ -583,7 +577,7 @@ export async function readAntigravitySubagentTranscriptFile(
 
   let fileSize = 0;
   try {
-    const fd = openSync(anchored, 'r');
+    const fd = openSync(anchored, TRANSCRIPT_READ_FLAGS);
     try {
       fileSize = fstatSync(fd).size;
     } finally {

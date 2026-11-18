@@ -112,6 +112,7 @@ export interface SwitchHost {
   forward: (sessionId: string, event: EngineEvent) => void;
   forwardPatchedMessage: (sessionId: string, message: UnifiedMessage, afterId: string | null) => void;
   documentPlan: (s: LiveSession) => { nativeExtensions: Set<string>; forcedExtractExtensions: Set<string> };
+  resetSwarmOnSwitch?: (sessionId: string) => void;
   readonly agyRecovery?: Partial<Pick<AntigravityRecovery, 'hasSlot' | 'isLoggedOut' | 'pickUsableSlot'>>;
 }
 
@@ -683,6 +684,7 @@ export class SessionSwitchCoordinator {
     src.meta.engineSessionId = undefined;
     src.meta.engineSessionCwd = undefined;
     src.meta.towerRetainFromEngineSessionId = undefined;
+    this.host.resetSwarmOnSwitch?.(src.meta.id);
     if (target.engineChanged || opts?.modelId || opts?.effort !== undefined) {
       src.meta.modelId = target.targetModel;
       src.meta.effort = target.targetEffort;

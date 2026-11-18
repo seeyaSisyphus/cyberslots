@@ -22,7 +22,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { SubagentTranscriptEntry, UnifiedMessage, WorkflowAgentState, WorkflowAgentTranscript } from '@shared/types';
 import { agentStateOfToolStatus } from '@shared/agentState';
+import { swarmMemberWorkflowState } from '@shared/swarmRail';
 import { shouldRenderSubagentResult, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
+import { useChatStore } from '../store/chatStore';
 import { useExecTranscriptStore } from '../store/execTranscriptStore';
 import { showToast } from '../store/toastStore';
 import { useT } from '../i18n';
@@ -53,6 +55,14 @@ export default function ExecTranscriptModalHost({
 
   const [data, setData] = useState<{ forId: string; data: WorkflowAgentTranscript } | null>(null);
 
+  const swarmSnapshot = useChatStore((s) =>
+    kind === 'swarm' ? s.ui[sessionId]?.swarmSnapshot : undefined,
+  );
+  const swarmMember =
+    kind === 'swarm' && agentId
+      ? swarmSnapshot?.members?.find((m) => m.conversationId === agentId)
+      : undefined;
+
   const msg = useMemo(
     () => (msgId ? messages.find((m): m is ToolMsg => m.id === msgId && m.kind === 'tool_call') : undefined),
     [msgId, messages],
@@ -72,7 +82,12 @@ export default function ExecTranscriptModalHost({
   // 终态（run-end 兜底收口）也能停表，杜绝无上界轮询。快照里找不到（老 run / 引擎未
   // 下发该成员）才退回卡级状态。
   // task 卡：没有逐成员快照，卡级状态就是它的状态。
-  const live = kind === 'workflow' && agent ? isLive(state) && cardActive : cardActive;
+  const live =
+    kind === 'swarm'
+      ? swarmMember?.state === 'working'
+      : kind === 'workflow' && agent
+        ? isLive(state) && cardActive
+        : cardActive;
 
   // 运行中子代理的单独停止：能力由**数据在场**判定（卡上有引擎侧 ids），不按引擎名
   // 硬编码；前台/后台都显示（OMP 的 cancel_subagent 支持任意运行中成员，且不打断
@@ -100,9 +115,15 @@ export default function ExecTranscriptModalHost({
     };
   }, [msgId, agentId]);
 
-  // 承载卡被回退/删除（消息流里已无此 id）→ 关窗。`messages.length > 0` 是必要守卫：
-  // 会话切换/hydrate 期间的短暂空数组不是「卡没了」，那种情况由上面的卸载清理负责。
-  const gone = !!mine && messages.length > 0 && !msg;
+  // 承载卡被回退/删除，或 Swarm 快照在 undo/切引擎/切号时被重置或移出成员 → 关窗。
+  const swarmGone =
+    kind === 'swarm' &&
+    (!swarmSnapshot ||
+      swarmSnapshot.status === 'not-initialized' ||
+      (swarmSnapshot.status === 'ok' &&
+        Boolean(agentId) &&
+        !swarmSnapshot.members?.some((m) => m.conversationId === agentId)));
+  const gone = !!mine && (swarmGone || (kind !== 'swarm' && messages.length > 0 && !msg));
   useEffect(() => {
     if (gone) useExecTranscriptStore.getState().close();
   }, [gone]);
@@ -122,10 +143,16 @@ export default function ExecTranscriptModalHost({
     return () => clearTimeout(timer);
   }, [cancelRequested, t]);
 
-  // workflow/task 卡：按需读盘转录（运行中轮询刷新，转录文件流式追加；终态/缺失停表）。
-  // task 卡优先用完整历史；文件不可读时由主进程返回一次性 RPC 兜底（source 标记）。
+  const lastTargetKeyRef = useRef('');
+  const transcriptTargetKey = msgId && transcriptAgentId ? `${sessionId}|${msgId}|${transcriptAgentId}` : '';
+
+  // workflow/task/swarm 卡：按需读盘转录（运行中轮询刷新，支持 waiting→working 复醒续拉；终态/缺失停表）。
   useEffect(() => {
-    if (!msgId || !transcriptAgentId) return;
+    if (!msgId || !transcriptAgentId) {
+      lastTargetKeyRef.current = '';
+      setData(null);
+      return;
+    }
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     // 零推进退避（阶梯在 @shared/subagentTranscript，双端同构）：指纹优先用
@@ -133,8 +160,11 @@ export default function ExecTranscriptModalHost({
     // 卡与成员状态都卡在运行态时终态判据永不满足，零推进轮询在阶梯放慢后停表。
     let lastAdvance: number | undefined;
     let stall = 0;
-    // 换目标先清空：否则新目标的首帧会显示上一个子代理的转录（读盘有往返）。
-    setData(null);
+    // 仅真正切换查看目标时清空旧数据，waiting↔working 态跃迁复用既有内容原地续拉。
+    if (lastTargetKeyRef.current !== transcriptTargetKey) {
+      lastTargetKeyRef.current = transcriptTargetKey;
+      setData(null);
+    }
     const pull = async (): Promise<void> => {
       let failed = false;
       let advanced = false;
@@ -166,15 +196,35 @@ export default function ExecTranscriptModalHost({
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [sessionId, msgId, transcriptAgentId]);
+  }, [sessionId, msgId, transcriptAgentId, transcriptTargetKey, live]);
 
   // 关窗动画（modal-scale-out）需要组件在 open=false 后仍挂一拍：目标一清就 return null
   // 会硬切。故渲染入参留一份「最后一次展示」的快照，离场期间照旧显示原内容。
   const shown = useMemo(() => {
-    if (!msg || !mine) return null;
-    const summary = msg.content?.text;
+    if (!mine) return null;
     const dataFor =
       data && transcriptAgentId !== undefined && data.forId === transcriptAgentId ? data.data : undefined;
+    if (kind === 'swarm') {
+      return {
+        title: label,
+        name: swarmMember?.model,
+        status: swarmMemberWorkflowState(swarmMember),
+        closed: !live,
+        entries: dataFor?.entries ?? [],
+        taskPrompt: dataFor?.taskPrompt,
+        summary: undefined,
+        receipt: undefined,
+        notice: dataFor?.missing
+          ? t('workflowProcessMissing')
+          : dataFor?.unavailable
+            ? t('workflowProcessUnavailable')
+            : dataFor?.tooLarge
+              ? t('workflowProcessTooLarge')
+              : undefined,
+      };
+    }
+    if (!msg) return null;
+    const summary = msg.content?.text;
     if (kind === 'task') {
       const legacyBatch = (msg.content?.subagent?.transcriptIds?.length ?? 0) > 1;
       // legacy 批量卡的 live transcript 是**多成员合并流**，不能当成某个成员的实时窗口；
@@ -234,7 +284,7 @@ export default function ExecTranscriptModalHost({
             ? t('workflowProcessTooLarge')
             : undefined,
     };
-  }, [msg, mine, kind, label, state, live, data, transcriptAgentId, t]);
+  }, [msg, mine, kind, label, state, live, data, transcriptAgentId, swarmMember, t]);
   const lastShown = useRef<typeof shown>(null);
   if (shown) lastShown.current = shown;
   const view = shown ?? lastShown.current;

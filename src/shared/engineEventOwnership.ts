@@ -25,6 +25,7 @@ import type {
   SessionStatus,
   ShadowRefusal,
   SlashCommandInfo,
+  SwarmSnapshot,
   ToolCallContent,
   ToolCallStatus,
   TowerSnapshot,
@@ -331,6 +332,8 @@ export type HostSessionEvent =
    *  渲染层行条/看板据此渲染；切会话/冷启动/重连走 `tower:snapshot` 补拉
    *  （与 session.shadowRefusal 同教训：缺补拉通道即丢行条）。 */
   | { type: 'tower.snapshot'; snapshot: TowerSnapshot }
+  /** Antigravity 原生 Swarm 只读快照（`brain/<id>/.system_generated/swarm/` 投影）。 */
+  | { type: 'swarm.snapshot'; snapshot: SwarmSnapshot }
   /** 定时任务在绑定会话忙碌时插入排队队列（主进程 → 渲染层指令）——
    *  渲染层折进 outbox（source:'cron' 角标），与用户手打排队同一 FIFO，
    *  当前回合结束后自动出队作为新一轮发送；队列经 outbox.json 落盘不丢。 */
@@ -436,6 +439,7 @@ export const ENGINE_EVENT_OWNERSHIP: Readonly<Record<AnyOwnedEngineEvent['type']
   'session.dispatching': 'host',
   'session.shadowRefusal': 'host',
   'tower.snapshot': 'host',
+  'swarm.snapshot': 'host',
   'cron.enqueue': 'host',
   'remote.enqueue': 'host',
   'remote.steer': 'host',

@@ -28,12 +28,60 @@ export interface IdleTranscriptWatchState {
   started: boolean;
   turnActive: boolean;
   postCancel: boolean;
+  adoptionBlocked?: boolean;
+  respawning?: boolean;
   subagentBindingPending: boolean;
   backgroundPending: boolean;
 }
 
 export function canResumeIdleTranscriptWatch(s: IdleTranscriptWatchState): boolean {
-  return !s.disposed && s.started && !s.turnActive && !s.postCancel && !s.subagentBindingPending && s.backgroundPending;
+  return (
+    !s.disposed &&
+    s.started &&
+    !s.turnActive &&
+    !s.postCancel &&
+    !s.adoptionBlocked &&
+    !s.respawning &&
+    !s.subagentBindingPending &&
+    s.backgroundPending
+  );
+}
+
+export interface AntigravityCancelHost {
+  turnActive: boolean;
+  selfResumed: boolean;
+  backgroundPending: boolean;
+  subagentPending: boolean;
+  bgCommandsByTask: number;
+  bgCommandsUnlinked: number;
+  suppressPostCancel: () => void;
+  cancelPendingRequests: () => void;
+  cancelSession: () => Promise<void>;
+  notifyTurnCancel: () => void;
+  cancelBackgroundWork: () => void;
+  finishSelfResumedCancelled: () => void;
+}
+
+/** 适配器停止收口：既覆盖活动回合，也覆盖回合已空闲但后台 Swarm/子代理/命令仍在挂起等待的场景（契约 303/506）。 */
+export async function cancelAntigravityAdapter(host: AntigravityCancelHost): Promise<void> {
+  if (!host.turnActive) {
+    const hasBg =
+      host.backgroundPending ||
+      host.subagentPending ||
+      host.bgCommandsByTask > 0 ||
+      host.bgCommandsUnlinked > 0;
+    if (!hasBg) return;
+    host.suppressPostCancel();
+    host.cancelPendingRequests();
+    await host.cancelSession().catch(() => undefined);
+    host.cancelBackgroundWork();
+    return;
+  }
+  host.suppressPostCancel();
+  host.cancelPendingRequests();
+  await host.cancelSession();
+  host.notifyTurnCancel();
+  if (host.selfResumed) host.finishSelfResumedCancelled();
 }
 
 export interface SelfResumedBusyState {

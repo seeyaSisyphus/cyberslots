@@ -10,6 +10,7 @@
  * 自行改名。`id` 在会话内唯一，注册表以它做合并键。
  */
 import type { EngineId } from './types';
+import { SWARM_WORKER_PROFILE } from './swarmRail';
 import { TOWER_WORKER_PROFILE } from './towerRail';
 
 export type BackgroundTaskKind =
@@ -78,7 +79,23 @@ export interface BackgroundTaskSnapshot {
 
 /** 只决定通用 rail 的展示归属，不改变任务台账、活性计数或生命周期。 */
 export function isGenericBackgroundTask(task: Pick<BackgroundTaskView, 'kind' | 'detail'>): boolean {
-  return task.kind !== 'workflow' && task.detail?.agentType !== TOWER_WORKER_PROFILE;
+  return (
+    task.kind !== 'workflow' &&
+    task.detail?.agentType !== TOWER_WORKER_PROFILE &&
+    task.detail?.agentType !== SWARM_WORKER_PROFILE
+  );
+}
+
+/** 统计后台任务台账中仍在运行的 Swarm 业务成员数（双端 SwarmRail / SwarmPill 共用）。 */
+export function countRunningSwarmTasks(
+  tasks: ReadonlyArray<Pick<BackgroundTaskView, 'status' | 'detail'>> | undefined,
+): number {
+  if (!tasks) return 0;
+  let count = 0;
+  for (const task of tasks) {
+    if (task.status === 'running' && task.detail?.agentType === SWARM_WORKER_PROFILE) count += 1;
+  }
+  return count;
 }
 
 /** 终态集合（终态粘滞、rail 保留窗口都以此为准）。 */

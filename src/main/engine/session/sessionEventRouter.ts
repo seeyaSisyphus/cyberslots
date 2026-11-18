@@ -21,6 +21,7 @@ import type {
   SessionMeta,
   SessionWorktree,
   SlashCommandInfo,
+  SwarmSnapshot,
   TowerSnapshot,
   UnifiedMessage,
 } from '@shared/types';
@@ -51,6 +52,7 @@ import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
 import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import { classifyTurnError, TURN_RETRY_TEXT } from '../turnRetry';
 import { formatLiveTextSnippet, formatToolUpsert, isTowerToolEvent } from './sessionPersistenceHelpers';
+import { isSwarmSnapshotTriggerEvent } from './sessionSwarmCoordinator';
 import type { CommandCausalityTracker } from './commandCausality';
 import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
 import type { TurnOrdering } from './turnOrdering';
@@ -149,6 +151,7 @@ export interface EventRouterHost {
   notifySubagentApply?: (engine: EngineId) => void;
   refreshTowerSnapshot: (sessionId: string) => Promise<TowerSnapshot>;
   dropTowerSnapshot: (sessionId: string) => void;
+  refreshSwarmSnapshot?: (sessionId: string) => Promise<SwarmSnapshot | null>;
   onIncidentTrigger?: (sessionId: string, trigger: 'watchdog-kill' | 'adapter-exit', detail: string) => void;
   emitLiveSnippet: (sessionId: string, snippet: string) => void;
   emitLocal: (sessionId: string, event: EngineEvent) => void;
@@ -756,6 +759,7 @@ export class SessionEventRouter {
       case 'session.dispatchAborted':
       case 'session.dispatching':
       case 'session.shadowRefusal':
+      case 'swarm.snapshot':
       case 'tower.snapshot':
       case 'cron.enqueue':
       case 'remote.enqueue':
@@ -1307,6 +1311,9 @@ export class SessionEventRouter {
     }
     if (isTowerToolEvent(event)) {
       void this.host.refreshTowerSnapshot(sessionId).catch(() => undefined);
+    }
+    if (isSwarmSnapshotTriggerEvent(event)) {
+      void this.host.refreshSwarmSnapshot?.(sessionId).catch(() => undefined);
     }
     let ops: MessageOp[] | undefined;
     let foldFailed = false;

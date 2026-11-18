@@ -1171,6 +1171,15 @@ export interface RemoteTowerSnapshot {
   readAt: number;
 }
 
+export type {
+  SwarmBoardPost as RemoteSwarmBoardPost,
+  SwarmBoardView as RemoteSwarmBoardView,
+  SwarmMemberView as RemoteSwarmMemberView,
+  SwarmPlanThreadView as RemoteSwarmPlanThreadView,
+  SwarmPlanView as RemoteSwarmPlanView,
+  SwarmSnapshot as RemoteSwarmSnapshot,
+} from './swarmRail';
+
 /** 跨引擎后台任务台账的远程投影（`SessionRuntimeView.backgroundTasks` 元素）。
  *  字段名与 `@shared/backgroundTask` 的 `BackgroundTaskView` 保持同构，仅把
  *  `link.toolCallId/messageId` 摊平、裁掉桌面专用的 outputTail/detail/lastEvent
@@ -1257,6 +1266,10 @@ export interface SessionRuntimeView {
   towerSnapshot?: RemoteTowerSnapshot;
   /** 塔的实时在跑成员数（tower.members 事件喂值）。语言无关的计数真源。缺省 = 0。 */
   towerRunning?: number;
+  /** Antigravity 原生 Swarm 只读快照（手机端 SwarmPill 数据源；不含任何本地绝对路径）。 */
+  swarmSnapshot?: import('./swarmRail').SwarmSnapshot;
+  /** Swarm 后台台账中的实时在跑业务成员数（弥补磁盘落盘间隙，缺省 = 0）。 */
+  swarmRunning?: number;
   /** 思考档位值域；model = 值域所属模型（omp 随模型变化，见 effort 解析口径）。 */
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };

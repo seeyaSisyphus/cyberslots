@@ -313,3 +313,85 @@ export function dispatchAntigravityDecodedUpdate(
       return;
   }
 }
+
+export type SwarmControlToolName = 'swarm' | 'read_board' | 'post_message' | 'swarm_wait';
+
+const CANONICAL_SWARM_TOOL_NAMES = new Set<SwarmControlToolName>([
+  'swarm',
+  'read_board',
+  'post_message',
+  'swarm_wait',
+]);
+
+/** 识别 Antigravity 原生 Swarm 控制工具名（兼容可选的 `Run ` 前缀与大小写变体）。 */
+export function canonicalSwarmToolName(raw: string | undefined): SwarmControlToolName | undefined {
+  if (!raw) return undefined;
+  const normalized = raw.trim().replace(/^run\s+/i, '').toLowerCase();
+  return CANONICAL_SWARM_TOOL_NAMES.has(normalized as SwarmControlToolName)
+    ? (normalized as SwarmControlToolName)
+    : undefined;
+}
+
+/** 大小写不敏感读取 ACP 记录字段（优先精确键匹配，再按小写回退）。 */
+export function acpRecordProp(rec: Record<string, unknown> | undefined, ...keys: string[]): unknown {
+  if (!rec) return undefined;
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(rec, key) && rec[key] !== undefined) return rec[key];
+  }
+  let lowerKeys: Map<string, string> | undefined;
+  for (const key of keys) {
+    lowerKeys ??= new Map(Object.keys(rec).map((k) => [k.toLowerCase(), k]));
+    const actualKey = lowerKeys.get(key.toLowerCase());
+    if (actualKey !== undefined && rec[actualKey] !== undefined) return rec[actualKey];
+  }
+  return undefined;
+}
+
+/** 剥除 ACP 入参外层成对单/双引号并修剪空白。 */
+export function stripOuterQuotes(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    const unwrapped = trimmed.slice(1, -1).trim();
+    return unwrapped.length > 0 ? unwrapped : undefined;
+  }
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export interface DecodedSwarmTasks {
+  readonly signature: string;
+  readonly lines: string[];
+  readonly firstWorkerName?: string;
+  readonly workerNames?: string[];
+}
+
+/** 解码 Antigravity `swarm{action:"add", tasks:[...]}` 入站参数（兼容字符串数组与结构化分片项）。 */
+export function decodeAntigravitySwarmTasks(rawTasks: unknown): DecodedSwarmTasks | undefined {
+  if (!Array.isArray(rawTasks) || rawTasks.length === 0) return undefined;
+  let firstWorkerName: string | undefined;
+  const workerNames: string[] = [];
+  const lines = rawTasks.map((item, idx) => {
+    if (typeof item === 'string') return `${idx + 1}. ${item}`;
+    if (isAcpRecord(item)) {
+      const itemName = stripOuterQuotes(acpStr(acpRecordProp(item, 'name')));
+      if (itemName && itemName.toLowerCase() !== 'swarm') {
+        firstWorkerName ??= itemName;
+        workerNames.push(itemName);
+      }
+      const itemBrief =
+        stripOuterQuotes(acpStr(acpRecordProp(item, 'brief', 'task'))) ?? JSON.stringify(item);
+      return `${idx + 1}. ${itemName ? `[${itemName}] ` : ''}${itemBrief}`;
+    }
+    return `${idx + 1}. ${JSON.stringify(item)}`;
+  });
+  return {
+    signature: JSON.stringify(rawTasks),
+    lines,
+    ...(firstWorkerName ? { firstWorkerName } : {}),
+    ...(workerNames.length > 0 ? { workerNames } : {}),
+  };
+}

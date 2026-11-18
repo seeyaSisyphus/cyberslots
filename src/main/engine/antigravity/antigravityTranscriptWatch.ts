@@ -19,14 +19,20 @@
  * 日志只记 step/id 计数摘要（绝不落正文）。
  */
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
 
 import type { UsageInfo } from '@shared/types';
 
+import { isValidSwarmSessionId, resolveSwarmAppDataPath } from '../../swarm/swarmPath';
+
 import { acpCumulativeBreakdown } from '../acp/acpWire';
 import { ZERO_BREAKDOWN, addBreakdown, usageFromBreakdown, type UsageBreakdown } from '../turnUsage';
-import { acpSubagentConversationIds } from './antigravityAcp';
+import {
+  acpSubagentConversationIds,
+  acpSwarmAction,
+  acpSwarmWorkerName,
+  antigravityArg,
+} from './antigravityAcp';
 import type { AntigravitySubagentDispatchEvidence } from './antigravitySubagentLifecycle';
 import {
   antigravityBackgroundTaskId,
@@ -39,6 +45,7 @@ import {
 } from './antigravityContinuation';
 import type { AntigravityFailureDetail } from './antigravityFailure';
 import { isRecord, num, str } from './antigravityProtocol';
+import { canonicalSwarmToolName, stripOuterQuotes } from './dialect';
 
 const INITIAL_TAIL_BYTES = 128 * 1024;
 const READ_CHUNK_BYTES = 256 * 1024;
@@ -78,7 +85,7 @@ export type AntigravityTranscriptStep =
       backgroundTaskId?: string;
     };
 
-/** 原生工具结果步骤与 invoke_subagent 回执一一对应；只从该位置认领取决于后续结算的 conversationId。 */
+/** 原生工具结果步骤与 invoke_subagent / swarm(add) 回执一一对应；只从该位置认领取决于后续结算的 conversationId。 */
 export function antigravitySubagentDispatchEvidence(
   steps: readonly AntigravityTranscriptStep[],
 ): AntigravitySubagentDispatchEvidence[] {
@@ -89,7 +96,10 @@ export function antigravitySubagentDispatchEvidence(
   for (const step of steps) {
     if (step.kind !== 'planner') continue;
     for (const call of step.toolCalls) {
-      if (!/^(?:invoke|start)_subagent$/i.test(call.name)) continue;
+      const swarmTool = canonicalSwarmToolName(call.name);
+      const isSubagent = /^(?:invoke|start)_subagent$/i.test(call.name);
+      const isSwarmAdd = swarmTool === 'swarm' && acpSwarmAction(call.args) === 'add';
+      if (!isSubagent && !isSwarmAdd) continue;
       const content = generic.get(call.resultStepIndex);
       if (!content) continue;
       const childIds = acpSubagentConversationIds({
@@ -98,7 +108,7 @@ export function antigravitySubagentDispatchEvidence(
       if (childIds.length === 0) continue;
       out.push({
         resultStepIndex: call.resultStepIndex,
-        rawInput: { name: call.name, ...call.args },
+        rawInput: isSwarmAdd ? { toolName: swarmTool, ...call.args } : { name: call.name, ...call.args },
         childIds,
       });
     }
@@ -106,39 +116,16 @@ export function antigravitySubagentDispatchEvidence(
   return out;
 }
 
-function readFlagValue(args: readonly string[], names: readonly string[]): string | undefined {
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (!arg) continue;
-    for (const name of names) {
-      if (arg === name) {
-        const next = args[i + 1];
-        if (next && !next.startsWith('-')) return next;
-      } else if (arg.startsWith(`${name}=`)) {
-        const val = arg.slice(name.length + 1);
-        if (val) return val;
-      }
-    }
-  }
-  return undefined;
-}
-
 /** 解析当前会话对应的 `transcript_full.jsonl` 与兜底 `transcript.jsonl` 候选路径。 */
 export function isValidAntigravitySessionId(sessionId: string): boolean {
-  return Boolean(sessionId && sessionId !== '.' && sessionId !== '..' && !/[/\\]/.test(sessionId));
+  return isValidSwarmSessionId(sessionId);
 }
 
 export function antigravityAppDataPath(
   acpArgs: readonly string[] = [],
   env?: NodeJS.ProcessEnv,
 ): string {
-  const home = env?.HOME?.trim() || env?.USERPROFILE?.trim() || homedir();
-  const geminiDir =
-    readFlagValue(acpArgs, ['--gemini-dir', '--gemini_dir']) ??
-    (env?.GEMINI_HOME?.trim() || join(home, '.gemini'));
-  const appDataDir =
-    readFlagValue(acpArgs, ['--app-data-dir', '--app_data_dir']) ?? 'antigravity-cli';
-  return isAbsolute(appDataDir) ? appDataDir : join(geminiDir, appDataDir);
+  return resolveSwarmAppDataPath(acpArgs, env);
 }
 
 export function antigravityTranscriptCandidates(
@@ -251,6 +238,7 @@ export function buildTranscriptToolCallUpdate(
 ): Record<string, unknown> {
   const toolCallId = `tx_step_${call.resultStepIndex}`;
   const lower = call.name.toLowerCase();
+  const swarmTool = canonicalSwarmToolName(call.name);
   const rawPath =
     str(call.args.Path) ??
     str(call.args.path) ??
@@ -261,7 +249,64 @@ export function buildTranscriptToolCallUpdate(
     rawPath && cwd && isAbsolute(rawPath)
       ? relative(cwd, rawPath) || rawPath
       : rawPath;
-  const rawInput: Record<string, unknown> = { name: call.name, ...call.args };
+  const rawInput: Record<string, unknown> =
+    swarmTool === 'swarm' ? { toolName: swarmTool, ...call.args } : { name: call.name, ...call.args };
+
+  if (swarmTool === 'swarm') {
+    const action = acpSwarmAction(call.args);
+    const worker = acpSwarmWorkerName(call.args);
+    const swarmTitle = stripOuterQuotes(antigravityArg(call.args, 'title'));
+    const title =
+      action === 'add' && worker
+        ? worker
+        : action === 'title' && swarmTitle
+          ? `Swarm: ${swarmTitle}`
+          : action === 'kill' && worker
+            ? `Stop swarm worker ${worker}`
+            : action
+              ? `Swarm ${action}`
+              : 'Swarm';
+    return {
+      toolCallId,
+      name: 'swarm',
+      kind: action === 'status' || action === 'models' ? 'read' : 'other',
+      status: 'in_progress',
+      title,
+      rawInput,
+    };
+  }
+  if (swarmTool === 'read_board') {
+    const since = antigravityArg(call.args, 'since');
+    return {
+      toolCallId,
+      name: 'read_board',
+      kind: 'read',
+      status: 'in_progress',
+      title: since !== undefined ? `Read swarm board #${since}+` : 'Read swarm board',
+      rawInput,
+    };
+  }
+  if (swarmTool === 'post_message') {
+    return {
+      toolCallId,
+      name: 'post_message',
+      kind: 'other',
+      status: 'in_progress',
+      title: 'Post to swarm board',
+      rawInput,
+    };
+  }
+  if (swarmTool === 'swarm_wait') {
+    const since = antigravityArg(call.args, 'since');
+    return {
+      toolCallId,
+      name: 'swarm_wait',
+      kind: 'other',
+      status: 'in_progress',
+      title: since !== undefined ? `Wait on swarm board #${since}+` : 'Wait on swarm board',
+      rawInput,
+    };
+  }
 
   if (lower === 'run_command') {
     const cmd = str(call.args.CommandLine) ?? str(call.args.command) ?? call.name;
@@ -450,8 +495,8 @@ export interface TranscriptWatcherCallbacks {
   isBusyOnAcp: () => boolean;
   /** 是否仍有未结清后台工作（alive 或 pending）。 */
   hasBackgroundPending: () => boolean;
-  /** ACP 已消费或已缓冲的子代理通知；只有这些 id 才允许越过游标，不能重复投影父回复。 */
-  isSubagentMessageConsumed?: (childId: string) => boolean;
+  /** ACP 已消费或已缓冲的子代理通知；只有这些通知才允许越过游标，不能重复投影父回复。 */
+  isSubagentMessageConsumed?: (childId: string, msg?: AntigravitySubagentMessage) => boolean;
   onTaskCompletion: (task: AntigravityTaskCompletion) => void;
   onSubagentMessage: (msg: AntigravitySubagentMessage) => void;
   onOpenTurn: () => void;
@@ -572,6 +617,9 @@ export class AntigravityTranscriptWatcher {
     this.lastTurnEndTaskState = { startedTaskIds: [], completions: [] };
     const resolved = this.resolveFile();
     if (!resolved) return [];
+    if (this.file && this.file !== resolved) {
+      this.turnStartOffset = 0;
+    }
     this.file = resolved;
 
     const events: Array<{
@@ -600,7 +648,7 @@ export class AntigravityTranscriptWatcher {
         const taskCompletion = step?.kind === 'system' ? step.taskCompletion : undefined;
         const completionTaskId = taskCompletion?.taskId;
         const subagentPending = step?.kind === 'system' && step.subagentMessage !== undefined &&
-          !(this.cb.isSubagentMessageConsumed?.(step.subagentMessage.childId) ?? false);
+          !(this.cb.isSubagentMessageConsumed?.(step.subagentMessage.childId, step.subagentMessage) ?? false);
         const isSystemNotify =
           step?.kind === 'system' && Boolean(taskCompletion || subagentPending);
         if (step?.kind === 'planner') lastPlannerIdx = idx;
@@ -658,7 +706,7 @@ export class AntigravityTranscriptWatcher {
       if (ev.taskCompletion) completions.push(ev.taskCompletion);
     }
     this.lastTurnEndTaskState = { startedTaskIds, completions };
-    this.watchOffset = safeOffset;
+    this.watchOffset = Math.max(this.watchOffset, safeOffset);
     return [...running];
   }
 
@@ -752,9 +800,15 @@ export class AntigravityTranscriptWatcher {
         this.emitPlannerStep(this.stalledPlanner.step);
         this.stalledPlanner = undefined;
       }
+      const hasSwarmWait = step.toolCalls.some((tool) => canonicalSwarmToolName(tool.name) === 'swarm_wait');
       const mayAwaitInteraction =
         step.toolCalls.length > 0 &&
-        (!this.cb.skipPermissions() || step.toolCalls.some((tool) => isInteractiveQuestionTool(tool.name)));
+        step.toolCalls.some((tool) => {
+          const swarmTool = canonicalSwarmToolName(tool.name);
+          if (swarmTool === 'swarm_wait') return false;
+          if (hasSwarmWait && (swarmTool === 'read_board' || swarmTool === 'post_message')) return false;
+          return isInteractiveQuestionTool(tool.name) || !this.cb.skipPermissions();
+        });
       if (mayAwaitInteraction) {
         this.stalledPlanner = { step, since: now };
         return;

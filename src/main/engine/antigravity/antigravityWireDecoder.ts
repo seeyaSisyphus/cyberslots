@@ -52,6 +52,7 @@ export function decodeAntigravityToolFrame(input: {
   hasExisting?: boolean;
   rawInput?: Json;
   existingTitle?: string;
+  existingToolName?: string;
   existingToolKind?: CanonicalToolUpsertFrame['toolKind'];
   extraContent?: ToolContentInput;
   forcedStatus?: ToolCallStatus;
@@ -63,6 +64,7 @@ export function decodeAntigravityToolFrame(input: {
     update: input.update,
     isUpdate: input.isUpdate,
     ...(input.hasExisting === undefined ? {} : { hasExisting: input.hasExisting }),
+    ...(input.existingToolName === undefined ? {} : { existingToolName: input.existingToolName }),
     ...(input.rawInput === undefined ? {} : { rawInput: input.rawInput }),
     ...(input.extraContent === undefined ? {} : { extraContent: input.extraContent }),
     ...(input.subagentOf === undefined ? {} : { subagentOf: input.subagentOf }),

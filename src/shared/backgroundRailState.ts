@@ -15,6 +15,7 @@ import type {
   BackgroundTaskView,
 } from './backgroundTask';
 import type { EngineId, MonitorTaskView, ToolCallStatus } from './types';
+import { SWARM_WORKER_PROFILE } from './swarmRail';
 import { TOWER_WORKER_PROFILE } from './towerRail';
 
 export { isGenericBackgroundTask } from './backgroundTask';
@@ -82,7 +83,7 @@ function isWorkflow(msg: BackgroundCandidateMessage): boolean {
 
 function hasDedicatedMessageRail(msg: BackgroundCandidateMessage): boolean {
   const agentType = msg.content?.subagent?.agentType ?? msg.task?.subagent?.agentType;
-  return isWorkflow(msg) || agentType === TOWER_WORKER_PROFILE;
+  return isWorkflow(msg) || agentType === TOWER_WORKER_PROFILE || agentType === SWARM_WORKER_PROFILE;
 }
 
 function extractTask(msg: BackgroundCandidateMessage): BackgroundRailTask | undefined {

@@ -23,6 +23,7 @@ import type {
   RemoteMonitorView,
   RemoteSkillProposalsView,
   RemoteSelectionRef,
+  RemoteSwarmSnapshot,
   RemoteTowerSnapshot,
   RemoteBackgroundTask,
   RemoteWorkspaceEntry,
@@ -108,6 +109,12 @@ export type {
   RemoteMessageBody,
   RemoteSelectionRef,
   RemoteUndoResult,
+  RemoteSwarmBoardPost,
+  RemoteSwarmBoardView,
+  RemoteSwarmMemberView,
+  RemoteSwarmPlanThreadView,
+  RemoteSwarmPlanView,
+  RemoteSwarmSnapshot,
   RemoteTowerSnapshot,
   RemoteBackgroundTask,
   SessionDigest,
@@ -171,6 +178,7 @@ export type {
   ShadowRefusal as RemoteShadowRefusal,
   ChatSelection,
   RaceArtifactSelection,
+  WorkflowAgentTranscript,
 } from '@shared/types';
 export type {
   STTProviderType,
@@ -789,6 +797,10 @@ export interface SessionRuntimeView {
   towerSnapshot?: RemoteTowerSnapshot;
   /** 塔的实时在跑成员数（tower.members 事件喂值）。语言无关的计数真源。缺省 = 0。 */
   towerRunning?: number;
+  /** Antigravity 原生 Swarm 只读看板快照（swarm.snapshot 事件喂值 + 冷启动补拉）。 */
+  swarmSnapshot?: RemoteSwarmSnapshot;
+  /** Swarm 后台台账中的实时在跑业务成员数（缺省 = 0）。 */
+  swarmRunning?: number;
   /** 思考档位值域；model = 值域所属模型（omp 随模型变化，服务端已按此作废旧模型值域）。 */
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };

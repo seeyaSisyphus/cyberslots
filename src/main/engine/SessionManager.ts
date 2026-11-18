@@ -42,6 +42,8 @@ import type {
   UsageStatsResult,
   WebDebugCard,
   WorkflowAgentTranscript,
+  SwarmBoardView,
+  SwarmSnapshot,
   TowerSnapshot,
   TowerBranchList,
   TowerInboxView,
@@ -185,6 +187,7 @@ import { SessionRuntimeLifecycle } from './session/sessionRuntimeLifecycle';
 import { SessionSubagentCoordinator } from './session/sessionSubagentCoordinator';
 import { SessionWorktreeCoordinator } from './session/sessionWorktreeCoordinator';
 import { SessionLifecycleOpsCoordinator } from './session/sessionLifecycleOpsCoordinator';
+import { SessionSwarmCoordinator } from './session/sessionSwarmCoordinator';
 
 export type { EngineHandoverReceipt } from './session/sessionTypes';
 export { WorkspaceMissingError, projectMetasForBroadcast } from './session/sessionTypes';
@@ -201,6 +204,7 @@ export class SessionManager {
   private readonly subagentCoordinator: SessionSubagentCoordinator;
   private readonly worktreeCoordinator: SessionWorktreeCoordinator;
   private readonly lifecycleOpsCoordinator: SessionLifecycleOpsCoordinator;
+  private readonly swarmCoordinator: SessionSwarmCoordinator;
   private get hostsForRegistry(): EngineHostRefs {
     return {
       kapHost: this.kapHost,
@@ -769,6 +773,7 @@ export class SessionManager {
       recordAudit: (engine, kind, detail, raw) => compatAudit.record(engine, kind, detail, raw),
     });
     this.usageLedger = new UsageLedger(join(this.userDataDir, 'usage-ledger.json'));
+    this.swarmCoordinator = new SessionSwarmCoordinator({ sessions: this.sessions, userDataDir: this.userDataDir, forward: (id, ev) => this.forward(id, ev) });
     this.usageRollbackLedger = new UsageLedger(join(this.userDataDir, 'usage-rollback-ledger.json'));
     this.usageCheckpointLedger = new UsageLedger(join(this.userDataDir, 'usage-checkpoint-ledger.json'));
     
@@ -949,6 +954,7 @@ export class SessionManager {
             },
         ),
       dropTowerSnapshot: (sessionId) => this.dropTowerSnapshot(sessionId),
+      refreshSwarmSnapshot: (sessionId) => this.refreshSwarmSnapshot(sessionId),
       emitLiveSnippet: (sessionId, snippet) => this.emitLiveSnippet(sessionId, snippet),
       emitLocal: (sessionId, event) => this.emitLocal(sessionId, event),
       forward: (sessionId, event) => this.forward(sessionId, event),
@@ -995,6 +1001,7 @@ export class SessionManager {
       forwardPatchedMessage: (sessionId, message, afterId) =>
         this.forwardPatchedMessage(sessionId, message, afterId),
       documentPlan: (s) => this.documentPlan(s),
+      resetSwarmOnSwitch: (id) => this.swarmCoordinator.onUndo(id),
       agyRecovery: this.agyRecovery,
     });
     this.promptCoordinator = new SessionPromptCoordinator({
@@ -1145,6 +1152,8 @@ export class SessionManager {
       hasPendingSteer: (sessionId) => this.turnOrdering.hasPendingSteer(sessionId),
       clearTurnOrdering: () => this.turnOrdering.clearAll(),
       resetEngineBgTasks: (s) => this.resetEngineBgTasks(s),
+      hasActiveSwarm: (id) => this.swarmCoordinator.hasActiveSwarm(id),
+      refreshSwarmSnapshot: (id) => this.refreshSwarmSnapshot(id),
     });
     this.subagentCoordinator = new SessionSubagentCoordinator({
       sessions: this.sessions,
@@ -1303,10 +1312,12 @@ export class SessionManager {
       prepareRaceContextHandover: (snapshot, engine, modelId, cwd, agentPreset) =>
         this.prepareRaceContextHandover(snapshot, engine, modelId, cwd, agentPreset),
       forgetSessionRuntimeStateOnClose: (sessionId) => this.forgetSessionRuntimeStateOnClose(sessionId),
-      resetSessionMetaOnUndo: (sessionId) => {
-        this.goalClocks.delete(sessionId);
-        if (this.goalStatus.delete(sessionId)) this.forward(sessionId, { type: 'goal.update', goal: null });
+      resetSessionMetaOnUndo: (id) => {
+        this.goalClocks.delete(id);
+        if (this.goalStatus.delete(id)) this.forward(id, { type: 'goal.update', goal: null });
+        this.swarmCoordinator.onUndo(id);
       },
+      refreshSwarmSnapshot: (id, o) => this.refreshSwarmSnapshot(id, o),
     });
 
     this.loadPersistedMetas();
@@ -2402,6 +2413,10 @@ export class SessionManager {
     return this.promptCoordinator.setSwarm(sessionId, active);
   }
 
+  swarmSnapshotFor(id: string): SwarmSnapshot | null { return this.swarmCoordinator.snapshotFor(id); }
+  swarmBoardFor(id: string): Promise<SwarmBoardView> { return this.swarmCoordinator.boardFor(id); }
+  refreshSwarmSnapshot(id: string, o?: { force?: boolean }): Promise<SwarmSnapshot | null> { return this.swarmCoordinator.refresh(id, o); }
+
   /** 原生塔模式开关（kimi KAP）。 */
   async setTower(sessionId: string, active: boolean, base?: string): Promise<void> {
     return this.promptCoordinator.setTower(sessionId, active, base);
@@ -3360,6 +3375,7 @@ export class SessionManager {
     this.towerSnapshots.clear();
     this.towerSnapshotInFlight.clear();
     this.towerSnapshotForce.clear();
+    this.swarmCoordinator.clearAll();
     this.subagentApplyPending.clear();
     this.sharedSubagentApplyPending.clear();
     this.subagentEvidence.clear();
@@ -3812,6 +3828,7 @@ export class SessionManager {
     this.seedErroredTurns.delete(sessionId);
     this.seedInflight.delete(sessionId);
     this.dropTowerSnapshot(sessionId);
+    this.swarmCoordinator.drop(sessionId);
     this.runtimeSnaps.delete(sessionId);
   }
 

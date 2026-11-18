@@ -2,7 +2,7 @@
  * rpcSessionControlHandlers — 队列、打断、压缩、预热、分叉、引擎切换与审批控制 RPC。
  */
 import { isAntigravityAccountSlot } from '@shared/antigravity';
-import { type EngineSwitchPlan, type GoalControlAction, type SessionMeta, type SteerCancelResult, type TowerInboxView, type TowerSnapshot, coerceEngineId } from '@shared/types';
+import { type EngineSwitchPlan, type GoalControlAction, type SessionMeta, type SteerCancelResult, type SwarmBoardView, type SwarmSnapshot, type TowerInboxView, type TowerSnapshot, coerceEngineId } from '@shared/types';
 import { isRemoteVisible, type EngineInfo, type RemoteQueuedItem, type RemoteSteerQueuedResult, type SidechatOpenResult, type SessionSummary, type SessionRuntimeView } from '@shared/remote';
 import { attachCronRail } from '../cron/rail';
 import { log } from '../log/logger';
@@ -11,7 +11,7 @@ import { RemoteError } from './deviceRegistry';
 import { sessionAttachmentLimits } from './attachmentStore';
 import { serializeSelections } from '@shared/selectionChips';
 import { toSafeMeta, toSessionSummary } from './settingsProjection';
-import { SCOPE, type RpcCtx, requireRemoteSession, requireRemoteSessionOrSidechat, assertNotUndoing, str, MAX_SEND_TEXT_CHARS, MAX_APPROVAL_NOTE_CHARS, optStr, parseHandover, META_FLAG_OPS, type RpcDeps, ingestAttachments, ingestFileAttachments, ingestSelections } from './rpcShared';
+import { SCOPE, type RpcCtx, requireRemoteSession, requireRemoteSessionOrSidechat, requireRemoteSessionOrSidechatAllowArchived, assertNotUndoing, str, MAX_SEND_TEXT_CHARS, MAX_APPROVAL_NOTE_CHARS, optStr, parseHandover, META_FLAG_OPS, type RpcDeps, ingestAttachments, ingestFileAttachments, ingestSelections } from './rpcShared';
 
 export interface RpcSessionControlHost {
   readonly deps: RpcDeps;
@@ -433,6 +433,26 @@ export async function sessionTowerSnapshot(host: RpcSessionControlHost, params: 
   // 会话在读盘期间被删：如实报错，绝不回一个编造的空快照。
   if (!snap) throw new RemoteError(4004, 'session not found');
   return snap;
+}
+
+/**
+ * session.swarmSnapshot — 手机端手动刷新当前对话的 Antigravity Swarm 看板快照（纯只读）。
+ */
+export async function sessionSwarmSnapshot(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<SwarmSnapshot> {
+  const sessions = host.deps.sessions;
+  const meta = requireRemoteSessionOrSidechatAllowArchived(sessions, params.sessionId);
+  const snap = await sessions.refreshSwarmSnapshot(meta.id, { force: true });
+  if (!snap) throw new RemoteError(4004, 'session not found');
+  return snap;
+}
+
+/**
+ * session.swarmBoard — 手机端读取当前对话的完整 Swarm 消息板（纯只读，不推进已读游标）。
+ */
+export async function sessionSwarmBoard(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<SwarmBoardView> {
+  const sessions = host.deps.sessions;
+  const meta = requireRemoteSessionOrSidechatAllowArchived(sessions, params.sessionId);
+  return sessions.swarmBoardFor(meta.id);
 }
 
 /** sidechat.open — 手机端打开（或复用）某会话的只读分支。幂等：同父已有活

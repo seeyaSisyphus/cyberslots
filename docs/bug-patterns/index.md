@@ -50,6 +50,7 @@
 | BP-ENG-021 | 适配器启动期间服务端默认模型广播覆盖用户请求模型，setModel 失败后 failover 用错 modelId | 1 | engine | `adapter.start()` 期间缓冲 `models.update`/`thinking.update`，成功后刷新，失败后丢弃；`config_option_update` 检测 `droppedModelExpected` 跳过广播 | ✅ 单测锚点（`SessionManager.antigravity.test.ts` 冷启动 / 运行中掉级） | 2026-11-18 |
 | BP-ENG-022 | `closeSession` 无条件调用 `abortPendingDispatches`，交接切号期间中断在途 dispatch 导致第二发无法发出 | 1 | engine | `closeSession` 中先判 `handovering`，有交接意图时跳过 `abortPendingDispatches` | ✅ 单测锚点（`SessionManager.antigravity.test.ts` 运行中掉级） | 2026-11-18 |
 | BP-ENG-023 | `noteModelUnavailable` 在 `/usage` 额度查询前调用，quota check 发现 Pro 频道后清空刚记录的不可用信息 | 1 | engine | `noteModelUnavailable` 移至 `verifyFailoverSource()` 之后调用，确保额度验证不干扰模型可用性状态 | ✅ 单测锚点（`SessionManager.antigravity.test.ts` 冷启动） | 2026-11-18 |
+| BP-ENG-024 | 新增专属通道顺手改通用路径，非目标场景回放基线漂移 | 2 | engine | 专属镜像按 profile 白名单开闸、通用帧零字段回写；改动后必跑全场景回放 | ✅ 回放 + 单测锚点 | 2026-11-18 |
 
 ## 归档
 

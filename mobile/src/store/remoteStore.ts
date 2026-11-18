@@ -506,6 +506,9 @@ interface RemoteStore extends PersistedState {
   /** 会话 → 被手动关闭的塔（Tower）行条签名（塔状态快照，见 @shared/towerRail）；
    *  塔真推进（mission 状态跃迁 / 新评审轮次）即自动恢复显示。localStorage 持久。 */
   towerDismissed: Record<string, string | undefined>;
+  /** 会话 → 被手动左滑隐藏的 Antigravity Swarm 行条签名（见 @shared/swarmRail）；
+   *  成员状态或消息板推进后自动恢复显示。localStorage 持久。 */
+  swarmDismissed: Record<string, string | undefined>;
   /** 会话 → 「打开模型选择抽屉」请求 nonce（超窗行条「换大模型」快捷入口驱动
    *  ModelEffortPicker 展开；消费即停在当前值，重复点击 +1 重开）。 */
   modelPickerRequests: Record<string, number | undefined>;
@@ -514,6 +517,8 @@ interface RemoteStore extends PersistedState {
   dismissContextOverflow: (sessionId: string, signature: string) => void;
   /** 手动关闭塔（Tower）行条（记录塔状态签名；塔真推进后自动恢复显示）。 */
   dismissTower: (sessionId: string, signature: string) => void;
+  /** 手动关闭 Swarm 行条（signature 传空串 = 撤销隐藏，清掉该会话的签名）。 */
+  dismissSwarm: (sessionId: string, signature: string) => void;
   /** 会话 → 被手动左滑隐藏的 Workflow 行条签名（工作流态势快照，见
    *  @shared/workflowRailState 的 `workflowRailSignature`）；任一工作流有真进展
    *  （成员完成 / 状态跃迁 / 新跑完一场）即自动恢复显示。localStorage 持久。 */
@@ -579,6 +584,8 @@ const SHADOW_DISMISS_KEY = 'cs.shadowRefusalDismissed';
 const CTX_OVERFLOW_DISMISS_KEY = 'cs.contextOverflowDismissed';
 /** 手动关闭塔（Tower）行条的 localStorage 键（同构于桌面端 cs.towerDismissed）。 */
 const TOWER_DISMISS_KEY = 'cs.towerDismissed';
+/** 手动关闭 Swarm 行条的 localStorage 键（同构于桌面端 cs.swarmDismissed）。 */
+const SWARM_DISMISS_KEY = 'cs.swarmDismissed';
 /** 手动关闭 Workflow 行条的 localStorage 键（同构于桌面端 cs.workflowDismissed）。 */
 const WORKFLOW_DISMISS_KEY = 'cs.workflowDismissed';
 /** 手动关闭首页赛马提示条的 localStorage 键（按赛马 id 键控，重启保留）。 */
@@ -753,6 +760,14 @@ export const useRemoteStore = create<RemoteStore>()(
         const next = { ...get().towerDismissed, [sessionId]: signature };
         persistDismissedMap(TOWER_DISMISS_KEY, next);
         set({ towerDismissed: next });
+      },
+      swarmDismissed: readDismissedMap(SWARM_DISMISS_KEY),
+      dismissSwarm: (sessionId, signature) => {
+        const next = { ...get().swarmDismissed };
+        if (signature) next[sessionId] = signature;
+        else delete next[sessionId];
+        persistDismissedMap(SWARM_DISMISS_KEY, next);
+        set({ swarmDismissed: next });
       },
       workflowDismissed: readDismissedMap(WORKFLOW_DISMISS_KEY),
       dismissWorkflowRail: (sessionId, signature) => {
@@ -1748,9 +1763,23 @@ export const useRemoteStore = create<RemoteStore>()(
             // 执行过程可见性：桌面在 tool/plan/thinking 活动时节流推送，
             // 触发三段式 refetch 拉最新消息（工具行、计划卡、思考卡）。
             const sid = String(p.sessionId);
-            if (p.reason === 'undo') get().clearStream(sid);
-            // undo 回退：清掉该会话的子代理叠加层（回退后卡内容已变，旧增量不得留存）。
-            if (p.reason === 'undo') set({ taskProgressByKey: pruneTaskProgressForSession(get().taskProgressByKey, sid) });
+            if (p.reason === 'undo') {
+              get().clearStream(sid);
+              const rt = get().runtimeBySession[sid];
+              // undo 回退：清掉该会话的子代理叠加层与 Swarm 旧快照/隐藏签名（回退后旧状态不得留存）。
+              set({
+                taskProgressByKey: pruneTaskProgressForSession(get().taskProgressByKey, sid),
+                ...(rt
+                  ? {
+                      runtimeBySession: {
+                        ...get().runtimeBySession,
+                        [sid]: { ...rt, swarmSnapshot: undefined, swarmRunning: 0 },
+                      },
+                    }
+                  : {}),
+              });
+              if (sid in get().swarmDismissed) get().dismissSwarm(sid, '');
+            }
             get().invalidateMessages(sid);
             break;
           }
@@ -1772,6 +1801,12 @@ export const useRemoteStore = create<RemoteStore>()(
             const next = foldMobileRuntimePush(p, get().runtimeBySession[String(p.sessionId)]);
             if (!next) break;
             set({ runtimeBySession: { ...get().runtimeBySession, [next.sessionId]: next.merged } });
+            if (
+              (!next.merged.swarmSnapshot || next.merged.swarmSnapshot.status === 'not-initialized') &&
+              next.sessionId in get().swarmDismissed
+            ) {
+              get().dismissSwarm(next.sessionId, '');
+            }
             clearCtxOverflowDismissIfResolved(set, get, next.sessionId, next.usage);
             break;
           }

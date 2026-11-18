@@ -7,6 +7,7 @@ import { statSync } from 'node:fs';
 import { app } from 'electron';
 import type { SearchHit } from '@shared/ipc';
 import type { ChatSelection, SessionMeta, UnifiedMessage, WorkflowAgentTranscript } from '@shared/types';
+import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
 import { ENGINE_MANIFESTS } from '@shared/engines';
 import { xagentDigestFields } from './xagentRpc';
 import { isRemoteVisible, type RemoteMessage, type RemoteMessageBody, type SafeSessionMeta, type SessionDigest, type SessionSummary, type RemoteTurnOutlineResult } from '@shared/remote';
@@ -158,7 +159,7 @@ export function sessionMessageBody(host: RpcSessionReadHost, params: Record<stri
 export async function sessionWorkflowTranscript(host: RpcSessionReadHost, params: Record<string, unknown>): Promise<WorkflowAgentTranscript> {
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
   const messageId = str(params.messageId, 'messageId', 64);
-  const agentId = str(params.agentId, 'agentId', 64);
+  const agentId = str(params.agentId, 'agentId', 128);
   return host.deps.sessions.workflowAgentTranscript(meta.id, messageId, agentId);
 }
 
@@ -316,6 +317,14 @@ export async function sessionMarkPlanImplemented(host: RpcSessionReadHost, param
 export async function sessionGetRuntime(host: RpcSessionReadHost, params: Record<string, unknown>): Promise<unknown> {
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
   let view = host.deps.service.buildRuntimeView(meta);
+  if (
+    !view.swarmSnapshot &&
+    subagentTranscriptFileLayoutOf(meta.engine) === 'antigravity-brain' &&
+    host.deps.sessions.refreshSwarmSnapshot
+  ) {
+    await host.deps.sessions.refreshSwarmSnapshot(meta.id);
+    view = host.deps.service.buildRuntimeView(meta);
+  }
   const manifest = ENGINE_MANIFESTS[meta.engine];
   const needsThinking = !view.thinking && manifest.hydratesThinkingFallback;
   const needsLabels = !view.models.labels && manifest.hydratesRemoteCatalog;

@@ -161,6 +161,7 @@ export interface LifecycleOpsHost {
   ) => Promise<import('@shared/raceContext').RaceSessionHandover>;
   forgetSessionRuntimeStateOnClose: (sessionId: string) => void;
   resetSessionMetaOnUndo: (sessionId: string) => void;
+  refreshSwarmSnapshot?: (sessionId: string, opts?: { force?: boolean }) => Promise<unknown>;
 }
 
 /** 会话创建、状态开关、关闭/删除、变更账本与回退协调器。 */
@@ -746,6 +747,7 @@ export class SessionLifecycleOpsCoordinator {
       this.host.emitLocal(sessionId, { type: 'session.status', status: 'closed', detail: 'destroyed' });
       this.host.queueCoordinator?.onSessionClosed(sessionId);
       this.host.onSessionClosed(sessionId);
+      void this.host.refreshSwarmSnapshot?.(sessionId, { force: true });
     }
     this.host.pruneSubagentApplyPending(sessionId);
     log.info('session', 'session closed', {

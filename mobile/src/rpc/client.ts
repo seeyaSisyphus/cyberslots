@@ -107,6 +107,8 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'session.towerInbox': 30_000,
   // 手动刷新塔看板：纯读一次 state.json（无 git 子进程），与收件箱同档。
   'session.towerSnapshot': 30_000,
+  'session.swarmSnapshot': 30_000,
+  'session.swarmBoard': 30_000,
   'fs.tree': 30_000,
   'fs.read': 30_000,
   // 相对引用解析：直拼不中会走工作区全树模糊定位（限深 10），与 fs.read 同档。
