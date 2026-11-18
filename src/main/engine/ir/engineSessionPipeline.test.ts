@@ -218,4 +218,21 @@ describe('TurnLifecycleKernel multi-slot isolation & EngineSessionPipeline (P3.1
     expect(pipeline.isDisposed()).toBe(true);
     expect(timers.size).toBe(0);
   });
+
+  it('forwards settleOpenTurn: false to settlement.submit on dispose', () => {
+    const events: EngineEvent[] = [];
+    const pipeline = new EngineSessionPipeline({
+      engine: 'codex',
+      sessionId: 's-pipe-no-settle',
+      profile: makeProfile(),
+      emit: (e) => events.push(e),
+    });
+
+    pipeline.settlement.submit({ kind: 'turn.settlement', op: 'prompt-dispatched', turnId: 1, origin: 'user', atMs: 1_000 });
+    events.length = 0;
+
+    pipeline.dispose({ settleOpenTurn: false });
+    expect(pipeline.isDisposed()).toBe(true);
+    expect(events.some((e) => e.type === 'turn.ended')).toBe(false);
+  });
 });

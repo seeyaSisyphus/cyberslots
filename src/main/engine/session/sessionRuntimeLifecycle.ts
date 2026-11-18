@@ -599,6 +599,7 @@ export class SessionRuntimeLifecycle {
           sessionId: s.meta.id,
           engine: s.meta.engine,
         });
+        this.handshakes.markClosed(s.meta.id, s);
         if (s.adapter === adapter) this.detachAdapter(s);
         if (adapter) await adapter.dispose().catch(() => undefined);
         return;
@@ -612,6 +613,7 @@ export class SessionRuntimeLifecycle {
             sessionId: s.meta.id,
             engine: s.meta.engine,
           });
+          this.handshakes.markClosed(s.meta.id, s);
           if (adapter) await adapter.dispose().catch(() => undefined);
           return;
         }
@@ -621,6 +623,7 @@ export class SessionRuntimeLifecycle {
             sessionId: s.meta.id,
             engine: s.meta.engine,
           });
+          this.handshakes.markClosed(s.meta.id, s);
           return;
         }
         return this.startRuntimeInner(
@@ -678,6 +681,9 @@ export class SessionRuntimeLifecycle {
     this.host.bumpOrderingEpoch(s.meta.id);
     s.adapterEpoch = (s.adapterEpoch ?? 0) + 1;
     pruneTurnSlotsBeforeEpoch(this.host.inFlightTurn, s.meta.id, s.adapterEpoch);
+    if (s.closedByUser || this.host.closingSessions.has(s.meta.id)) {
+      this.handshakes.markClosed(s.meta.id, s);
+    }
     return s.adapterEpoch;
   }
 

@@ -134,16 +134,19 @@ describe('SessionHandshakeMachine (P3.3)', () => {
 
     await h1Entered.promise;
     expect(order).toEqual(['h1:start']);
+    expect(sm.hasPendingHandoverChain('s-agy')).toBe(true);
 
     gate1.resolve();
     expect(await p1).toBe('first');
     await h2Entered.promise;
     expect(order).toEqual(['h1:start', 'h1:end', 'h2:start']);
+    expect(sm.hasPendingHandoverChain('s-agy')).toBe(true);
 
     gate2.resolve();
     expect(await p2).toBe('second');
     expect(order).toEqual(['h1:start', 'h1:end', 'h2:start', 'h2:end']);
     expect(sm.isHandovering('s-agy')).toBe(false);
+    expect(sm.hasPendingHandoverChain('s-agy')).toBe(false);
     expect(sm.stateOf('s-agy').phase).toBe('unstarted');
   });
 
@@ -155,8 +158,10 @@ describe('SessionHandshakeMachine (P3.3)', () => {
       }),
     ).rejects.toThrow('boom');
     expect(sm.isHandovering('s-err')).toBe(false);
+    expect(sm.hasPendingHandoverChain('s-err')).toBe(false);
 
     const res = await sm.serializeHandover('s-err', 'cwd', 'codex', async () => 42);
     expect(res).toBe(42);
+    expect(sm.hasPendingHandoverChain('s-err')).toBe(false);
   });
 });

@@ -231,7 +231,12 @@ export class EngineSessionPipeline {
     if (this.profile.turnSettlement.settleOpenQuestionsOnTurnEnd && this.question.pendingCount() > 0) {
       this.question.submit({ kind: 'question.control', op: 'turn-ended', forceSettle: true });
     }
-    this.settlement.submit({ kind: 'turn.settlement', op: 'disposed', stopReason: opts.stopReason });
+    this.settlement.submit({
+      kind: 'turn.settlement',
+      op: 'disposed',
+      ...(opts.settleOpenTurn !== undefined ? { settleOpenTurn: opts.settleOpenTurn } : {}),
+      stopReason: opts.stopReason,
+    });
     this.turnKernel.dispose(opts);
   }
 

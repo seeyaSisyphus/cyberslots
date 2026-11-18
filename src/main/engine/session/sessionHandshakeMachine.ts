@@ -66,6 +66,10 @@ export class SessionHandshakeMachine {
     return phase === 'starting' || phase === 'handovering' || this.activeHandovers.has(sessionId);
   }
 
+  hasPendingHandoverChain(sessionId: string): boolean {
+    return this.handoverChains.has(sessionId);
+  }
+
   beginStartup(s: LiveSession, genAtStart: number, epochAtStart: number): void {
     s.deferStartModelsEpoch = epochAtStart;
     s.pendingStartModelsUpdate = undefined;
@@ -174,10 +178,8 @@ export class SessionHandshakeMachine {
     const currentGate = new Promise<void>((resolve) => {
       releaseCurrent = resolve;
     });
-    this.handoverChains.set(
-      sessionId,
-      prevChain.catch(() => undefined).then(() => currentGate),
-    );
+    const tail = prevChain.catch(() => undefined).then(() => currentGate);
+    this.handoverChains.set(sessionId, tail);
 
     await prevChain.catch(() => undefined);
     const prevSnapshot = this.states.get(sessionId);
@@ -201,7 +203,7 @@ export class SessionHandshakeMachine {
           this.states.set(sessionId, { phase: 'unstarted' });
         }
       }
-      if (this.handoverChains.get(sessionId) === currentGate) {
+      if (this.handoverChains.get(sessionId) === tail) {
         this.handoverChains.delete(sessionId);
       }
       releaseCurrent();
