@@ -739,7 +739,12 @@ function startApp(): void {
     // sessions/cron/race 就绪后、remote 与 registerIpc 之前创建；两条传输层入口
     // 只消费它，不得各自再 new（否则双端行为会再次分叉）。
     const application = createApplicationServices({
-      settings, sessions, cron: cron!, race, notifications: notificationCenter(),
+      settings,
+      sessions,
+      cron: cron!,
+      race,
+      notifications: notificationCenter(),
+      domainEvents: domainBus,
     });
     const agyRoot = join(app.getPath('userData'), 'antigravity');
     const antigravityWarmup = initAntigravityWarmupService({
@@ -987,7 +992,6 @@ function startApp(): void {
     registerIpc(
       sessions, directUsage, settings, cron, opencodeHost, dshCatalog, terminal, race,
       browser, computer, skillService, pet, webBrowser,
-      undefined, // 设置变更广播统一经 SettingsStore.onChanged → domainBus → 平行订阅器下发
       // 排队引擎 CLI 升级的终态 → 渲染层（排队期用户可能已离开设置页，
       // 不能只靠他回来重拉；主窗销毁/未创建时静默丢弃）。
       (outcome) => {

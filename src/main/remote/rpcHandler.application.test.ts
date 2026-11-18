@@ -78,7 +78,6 @@ describe('RpcHandler application composition', () => {
     } as never);
     const apply = vi.fn();
     (rpc as unknown as { applyHiddenModelsSideEffects: typeof apply }).applyHiddenModelsSideEffects = apply;
-    (rpc as unknown as { broadcastSettings: () => void }).broadcastSettings = vi.fn();
 
     await rpc.handle('settings.update', { themeMode: 'light' }, { connId: 'c1', deviceId: 'd1' });
 

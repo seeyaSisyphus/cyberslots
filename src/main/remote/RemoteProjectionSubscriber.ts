@@ -52,10 +52,14 @@ export function toRemoteQueueConsumedItem(item: QueuedMessage, lang: 'zh' | 'en'
 /** 设置变更的远端白名单差集投影：先触发隐藏模型派生副作用，再以 `toPublicSettings` 差集决定是否广播。 */
 export function applySettingsChangedProjection(
   remote: RemoteService | undefined,
-  before: AppSettings,
+  before: AppSettings | undefined,
   next: AppSettings,
 ): void {
   if (!remote) return;
+  if (!before) {
+    remote.push('settings.updated', toPublicSettings(next));
+    return;
+  }
   remote.onSettingsApplied(before, next);
   const beforePublic = toPublicSettings(before);
   const nextPublic = toPublicSettings(next);

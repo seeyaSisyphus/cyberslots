@@ -23,7 +23,7 @@ import { REMOTE_ENGINE_IDS, SCOPE, skillSaveFailure, requireRemoteSession, requi
 
 export interface RpcCronSkillHost {
   readonly deps: RpcDeps;
-  broadcastSettings(next: AppSettings): void;
+  emitSettingsChanged(next: AppSettings, before?: AppSettings): void;
 }
 
 export function cronList(host: RpcCronSkillHost): RemoteCronTask[] {
@@ -280,7 +280,7 @@ export async function skillProposalSave(host: RpcCronSkillHost, params: Record<s
     const error = e instanceof Error ? e.message : String(e);
     log.warn(SCOPE, 'skill proposal save threw', { sessionId: meta.id, messageId, index, error });
     // 与桌面 IPC 同口径：写盘后抛错也可能已改 settings，广播是幂等重拉。
-    host.broadcastSettings(host.deps.settings.get());
+    host.emitSettingsChanged(host.deps.settings.get());
     return skillSaveFailure('io-error', error);
   }
   // 保存会写 settings.skills（注册表 + 投影状态）：只要落过盘就必须显式广播。
@@ -288,7 +288,7 @@ export async function skillProposalSave(host: RpcCronSkillHost, params: Record<s
   // 新技能登记成功但全部 target 冲突（projection-conflict）时 settings 同样已变，
   // 只看「至少一个 target 投影成功」会让手机/桌面停在旧快照（跨端策略分叉）。
   if (result.ok || result.targets !== undefined || result.code === 'io-error') {
-    host.broadcastSettings(host.deps.settings.get());
+    host.emitSettingsChanged(host.deps.settings.get());
   }
   log.info(SCOPE, 'skill proposal saved via remote', {
     sessionId: meta.id,

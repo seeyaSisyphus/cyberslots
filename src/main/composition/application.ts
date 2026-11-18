@@ -9,12 +9,14 @@
  * 测试或容错构造路径缺省时也回调本工厂，不得复制业务逻辑。
  */
 
+import type { DomainEventBus } from '../app/domainEventBus';
 import { UpdateSettingsService, type UpdateSettingsDeps } from '../app/updateSettings';
 import { SessionLifecycleService, type SessionLifecycleDeps } from '../app/sessionLifecycle';
 
 /** 应用服务的构造依赖（只放应用层认识的能力；传输层对象一律不进）。 */
 export interface ApplicationDeps extends Omit<UpdateSettingsDeps, 'sessions'>, Omit<SessionLifecycleDeps, 'sessions'> {
   sessions: UpdateSettingsDeps['sessions'] & SessionLifecycleDeps['sessions'];
+  domainEvents?: Pick<DomainEventBus, 'emit'>;
 }
 
 export interface ApplicationServices {
@@ -26,7 +28,11 @@ export interface ApplicationServices {
 
 export function createApplicationServices(deps: ApplicationDeps): ApplicationServices {
   return {
-    settings: new UpdateSettingsService({ settings: deps.settings, sessions: deps.sessions }),
+    settings: new UpdateSettingsService({
+      settings: deps.settings,
+      sessions: deps.sessions,
+      ...(deps.domainEvents ? { domainEvents: deps.domainEvents } : {}),
+    }),
     sessionLifecycle: new SessionLifecycleService({
       sessions: deps.sessions,
       cron: deps.cron,

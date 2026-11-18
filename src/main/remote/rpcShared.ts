@@ -12,6 +12,7 @@ import { extractSelections, fromSelectionArtifactKind, selectionChipLabeler, toS
 import type { RaceGroup } from '@shared/race';
 import { isRemoteVisible, type RemoteMessageBody, type RemoteRaceArtifactKind } from '@shared/remote';
 import type { SettingsStore } from '../config/settings';
+import type { DomainEventBus } from '../app/domainEventBus';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { SessionManager } from '../engine/SessionManager';
@@ -251,6 +252,8 @@ export interface RpcDeps {
      *  生产入口 `main/index.ts` 显式注入同一实例。 */
     application?: ApplicationServices;
     xagent?: XAgentRemotePort;
+    /** 可选：领域事件总线（独立测试未注入时 RpcHandler 自建兜底总线）。 */
+    domainEvents?: DomainEventBus;
     /** 为 true 时设置广播与隐藏模型派生副作用由 SettingsStore.onChanged 驱动，跳过 handler 手工双推。 */
     managedSettingsBroadcast?: boolean;
     }

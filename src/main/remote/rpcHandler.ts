@@ -28,6 +28,7 @@ import { WorktreeError } from '../worktree/WorktreeService';
 import { handleSessionMarkRead, handleSessionResumeInterrupted } from './rpcSessionInterrupted';
 import { isRaceActive } from '@shared/race';
 import { log } from '../log/logger';
+import { createDomainEventBus, type DomainEventBus } from '../app/domainEventBus';
 import { createApplicationServices, type ApplicationServices } from '../composition/application';
 import { UntrustedWorkspaceError } from '../trust/trustService';
 import { RemoteError } from './deviceRegistry';
@@ -91,6 +92,24 @@ export class RpcHandler {
   /** 缺省 application 的兜底实例（仍走 composition 唯一工厂，懒建一次）。 */
   private fallbackApplications?: ApplicationServices;
 
+  /** 本地领域事件总线（独立构造未接入主进程全局总线时懒建并桥接 settings.changed）。 */
+  private localDomainBus?: DomainEventBus;
+
+  private domainEvents(): DomainEventBus {
+    if (this.deps.domainEvents) return this.deps.domainEvents;
+    if (!this.localDomainBus) {
+      const bus = createDomainEventBus();
+      bus.on('settings.changed', ({ next, before }) => {
+        if (this.deps.managedSettingsBroadcast) return;
+        if (before) this.applyHiddenModelsSideEffects(before, next);
+        this.deps.onSettingsChanged?.(next);
+        this.deps.service.push('settings.updated', toPublicSettings(next));
+      });
+      this.localDomainBus = bus;
+    }
+    return this.localDomainBus;
+  }
+
   /** 应用服务入口：显式注入优先，缺省回落到同一工厂的兜底实例。 */
   private applications(): ApplicationServices {
     if (this.deps.application) return this.deps.application;
@@ -100,6 +119,7 @@ export class RpcHandler {
       cron: this.deps.cron,
       ...(this.deps.race ? { race: this.deps.race } : {}),
       notifications: this.deps.notifications,
+      domainEvents: this.domainEvents(),
     }));
   }
 
@@ -522,8 +542,7 @@ export class RpcHandler {
     // 与跨端广播。before 必须取服务返回的权威前值，不得用本地快照替代。
     const { before, next } = this.applications().settings.update(sanitized);
     if (!this.deps.managedSettingsBroadcast) {
-      this.applyHiddenModelsSideEffects(before, next);
-      this.broadcastSettings(next);
+      this.domainEvents().emit({ type: 'settings.changed', next, before });
     }
     return toPublicSettings(next);
   }
@@ -554,18 +573,6 @@ export class RpcHandler {
     for (const meta of this.deps.sessions.list()) {
       if (isRemoteEventVisible(meta)) this.deps.service.pushRuntimeFor(meta.id);
     }
-  }
-
-  /** 主进程侧 settings 落库后的统一广播出口（桌面渲染层 + 在线手机端）。
-   *  桌面渲染层的 settings 快照只在初始化 / 自身写入时刷新，主进程直写的变更
-   *  （典型：手机端建命名工作区 / 会话工作区重绑自动建实体）不推就会让渲染层
-   *  拿着旧快照渲染 —— 侧栏 groupSessions 的 wsIds 匹配不上新 workspaceId，
-   *  会话被降级按 cwd 归进「Projects」，工作区自定义名字随之消失；手机端同样
-   *  会拿着旧快照继续渲染 / 回写。 */
-  private broadcastSettings(next: AppSettings): void {
-    if (this.deps.managedSettingsBroadcast) return;
-    this.deps.onSettingsChanged?.(next);
-    this.deps.service.push('settings.updated', toPublicSettings(next));
   }
 
   // ------------------------------------------------------------- 动作实现
@@ -1014,11 +1021,16 @@ export class RpcHandler {
     return { deps: this.deps };
   }
 
+  private emitSettingsChanged(next: AppSettings, before?: AppSettings): void {
+    if (this.deps.managedSettingsBroadcast) return;
+    this.domainEvents().emit({ type: 'settings.changed', next, ...(before ? { before } : {}) });
+  }
+
   private worktreeFsHost(): worktreeFsHandlers.RpcWorktreeFsHost {
     return {
       deps: this.deps,
       sessionSend: (p, c) => this.sessionSend(p, c),
-      broadcastSettings: (n) => this.broadcastSettings(n),
+      emitSettingsChanged: (n, b) => this.emitSettingsChanged(n, b),
     };
   }
 
@@ -1027,7 +1039,7 @@ export class RpcHandler {
   }
 
   private cronSkillHost(): cronSkillHandlers.RpcCronSkillHost {
-    return { deps: this.deps, broadcastSettings: (n) => this.broadcastSettings(n) };
+    return { deps: this.deps, emitSettingsChanged: (n, b) => this.emitSettingsChanged(n, b) };
   }
 
   private sessionReadHost(): sessionReadHandlers.RpcSessionReadHost {

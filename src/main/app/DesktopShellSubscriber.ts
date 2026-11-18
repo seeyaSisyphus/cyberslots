@@ -91,6 +91,10 @@ export function attachDesktopShellSubscriber(
       port.send(IPC.antigravityWarmupUpdated, status);
     }),
     bus.on('settings.changed', ({ next, before }) => {
+      if (!before) {
+        port.send(IPC.settingsChanged, next);
+        return;
+      }
       if (desktopRelevantSettingsJson(before) === desktopRelevantSettingsJson(next)) return;
       port.send(IPC.settingsChanged, next);
       if (JSON.stringify(before.deviceMonitor) !== JSON.stringify(next.deviceMonitor)) {

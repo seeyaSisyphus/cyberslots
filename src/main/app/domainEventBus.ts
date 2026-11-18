@@ -29,7 +29,7 @@ export type MainDomainEvent =
   | { type: 'session.subagentApplied'; status: SubagentApplyStatus }
   | { type: 'outbox.snapshot'; sessionId: string; items: QueuedMessage[] }
   | { type: 'outbox.consumed'; sessionId: string; item: QueuedMessage }
-  | { type: 'settings.changed'; next: AppSettings; before: AppSettings }
+  | { type: 'settings.changed'; next: AppSettings; before?: AppSettings }
   | { type: 'cron.changed' }
   | { type: 'cron.runsChanged' }
   | { type: 'race.updated'; raceId: string; event: RaceEvent }
@@ -53,9 +53,18 @@ export interface DomainEventBus {
 export function createDomainEventBus(): DomainEventBus {
   const byType = new Map<DomainEventType, Set<(event: MainDomainEvent) => void>>();
   const globalListeners = new Set<AnyDomainEventListener>();
+  // 同一 settings.set 事务可能先后经过 SettingsStore.onChanged 与 UpdateSettingsService.emit：
+  // 按 (next, before) 同引用去重，避免平行订阅器同帧收到两次重复设置事件。
+  let lastSettingsPair: { next: AppSettings; before?: AppSettings } | undefined;
 
   return {
     emit(event) {
+      if (event.type === 'settings.changed') {
+        if (lastSettingsPair && lastSettingsPair.next === event.next && lastSettingsPair.before === event.before) {
+          return;
+        }
+        lastSettingsPair = { next: event.next, before: event.before };
+      }
       const typed = byType.get(event.type);
       if (typed && typed.size > 0) {
         for (const listener of [...typed]) {

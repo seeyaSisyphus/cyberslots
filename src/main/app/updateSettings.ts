@@ -16,6 +16,7 @@ import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagent
 import { setMainLang } from '../i18n';
 import { setPricingExcluded, setUserPricing } from '../usage/pricing';
 import type { SettingsStore } from '../config/settings';
+import type { DomainEventBus } from './domainEventBus';
 import type { SessionCommandPort } from './sessionPort';
 
 export interface UpdateSettingsDeps {
@@ -24,6 +25,8 @@ export interface UpdateSettingsDeps {
     SessionCommandPort,
     'refreshSubagentRoles' | 'refreshBuiltinAgentOverrides' | 'requestSubagentApply'
   >;
+  /** 可选领域事件总线：实质变更时发射 settings.changed(next, before)。 */
+  domainEvents?: Pick<DomainEventBus, 'emit'>;
 }
 
 export interface UpdateSettingsResult {
@@ -76,6 +79,9 @@ export class UpdateSettingsService {
     // 费率模块的进程内缓存与设置页/估算同源：改了用户覆盖或排除项必须当场生效。
     if (patch.userPricing !== undefined) setUserPricing(next.userPricing);
     if (patch.pricingExcluded !== undefined) setPricingExcluded(next.pricingExcluded);
+    if (next !== before) {
+      this.deps.domainEvents?.emit({ type: 'settings.changed', next, before });
+    }
     return { before, patch, next };
   }
 }

@@ -138,7 +138,6 @@ function register(): void {
     {} as never, // skillService
     undefined, // pet
     undefined, // webBrowser
-    undefined, // broadcastSettings
     undefined, // onEngineCliUpdateOutcome
     undefined, // onEngineCliUpdateProgress
     undefined, // application

@@ -98,10 +98,10 @@ function stubApplication(overrides: Partial<ApplicationServices> = {}): Applicat
 
 function register(opts: {
   application?: ApplicationServices;
-  broadcastSettings?: (next: AppSettings, before?: AppSettings) => void;
+  settings?: SettingsStore;
 } = {}): void {
   captured.handlers.clear();
-  const settings = { get: () => ({ userPricing: [], pricingExcluded: [] }) } as unknown as SettingsStore;
+  const settings = opts.settings ?? ({ get: () => ({ userPricing: [], pricingExcluded: [] }) } as unknown as SettingsStore);
   registerIpc(
     {} as never, // sessions
     {} as never, // directUsage
@@ -116,7 +116,6 @@ function register(opts: {
     {} as never, // skillService
     undefined, // pet
     undefined, // webBrowser
-    opts.broadcastSettings,
     undefined, // onEngineCliUpdateOutcome
     undefined, // onEngineCliUpdateProgress
     opts.application,
@@ -134,20 +133,18 @@ beforeEach(() => {
 });
 
 describe('registerIpc × 应用服务运行时委托', () => {
-  it('settingsSet 返回 service.next，并以 (next, before) 广播', async () => {
+  it('settingsSet 返回 service.next（并由 domainBus / SettingsStore 承担广播）', async () => {
     const before = { language: 'zh' } as unknown as AppSettings;
     const next = { language: 'en' } as unknown as AppSettings;
     const update = vi.fn(() => ({ before, patch: { language: 'en' }, next }));
     const application = stubApplication({ settings: { update } as unknown as ApplicationServices['settings'] });
-    const broadcast = vi.fn();
-    register({ application, broadcastSettings: broadcast });
+    register({ application });
 
     const result = await invoke(IPC.settingsSet, { language: 'en' });
 
     // 返回 next 本身（只调用不 return 的实现会得到 undefined）。
     expect(result).toBe(next);
     expect(update).toHaveBeenCalledWith({ language: 'en' });
-    expect(broadcast).toHaveBeenCalledWith(next, before);
   });
 
   it('sessionSetArchived 返回 service.archive 的结果', async () => {

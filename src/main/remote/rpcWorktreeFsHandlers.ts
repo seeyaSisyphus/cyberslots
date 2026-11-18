@@ -23,7 +23,7 @@ import { SCOPE, type RpcCtx, requireRemoteSession, assertNotUndoing, str, type R
 export interface RpcWorktreeFsHost {
   readonly deps: RpcDeps;
   sessionSend(params: Record<string, unknown>, ctx: RpcCtx): Promise<{ accepted: true; messageId: string }>;
-  broadcastSettings(next: AppSettings): void;
+  emitSettingsChanged(next: AppSettings, before?: AppSettings): void;
 }
 
 /** 已有项目列表（桌面 NewSessionView useProjects 同口径：work 会话按
@@ -232,7 +232,7 @@ export async function workspaceCreate(host: RpcWorktreeFsHost, params: Record<st
     log.info(SCOPE, 'workspace created via remote', { workspaceId: r.workspace.id, reused: r.reused, folderCount: r.workspace.folders.length });
     // 新实体落库 → 立刻广播设置快照：桌面侧栏必须当场拿到新 workspaceId，
     // 否则手机端建的会话因 wsIds 匹配不上被降级归进 Projects、自定义名字消失。
-    if (r.settings !== before) host.broadcastSettings(r.settings);
+    if (r.settings !== before) host.emitSettingsChanged(r.settings, before);
     return {
       workspace: toRemoteWorkspaceEntry(r.workspace),
       reused: r.reused,
@@ -253,7 +253,7 @@ export async function workspaceRename(host: RpcWorktreeFsHost, params: Record<st
   try {
     const r = await host.deps.sessions.workspaceRename(id, name);
     log.info(SCOPE, 'workspace renamed via remote', { workspaceId: id });
-    if (r.settings !== before) host.broadcastSettings(r.settings);
+    if (r.settings !== before) host.emitSettingsChanged(r.settings, before);
     return toRemoteWorkspaceEntry(r.workspace);
   } catch (err) {
     throw new RemoteError(-32603, (err instanceof Error ? err.message : String(err)).slice(0, 160));
@@ -546,7 +546,7 @@ export async function sessionWorkspaceUpdate(host: RpcWorktreeFsHost, params: Re
     log.info(SCOPE, 'session workspace updated via remote', { sessionId: meta.id, ambiguous: !!r.ambiguous, untrusted: !!r.untrusted });
     // 目录集合变更可能新落一个工作区实体（指纹未命中）→ 与 workspace.create 同口径
     // 广播，让桌面侧栏 / 其它手机端立刻拿到新实体（否则同样被降级成项目分组）。
-    if (r.settings !== before) host.broadcastSettings(r.settings);
+    if (r.settings !== before) host.emitSettingsChanged(r.settings, before);
     return {
       meta: toSafeMeta(r.meta),
       ...(r.ambiguous ? { ambiguous: r.ambiguous.map(toRemoteWorkspaceEntry) } : {}),

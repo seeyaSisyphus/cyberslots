@@ -13,7 +13,7 @@ import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } fr
 import type { AnswerPermissionRequest, FsCreateKind, FsReplaceRequest, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, OutboxEnqueueRequest, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SkillProposalSaveFailureCode, SkillProposalSaveRequest, SkillProposalSaveResult, SkillProposalStatusRequest, SkillProposalStatusResult, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import { isErrorToolResultText, validateProposal } from '@shared/skillProposal';
-import type { AppSettings, CronRailDecision, CronTask, EngineCliUpdateProgress, EngineCliUpdateResult, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
+import type { CronRailDecision, CronTask, EngineCliUpdateProgress, EngineCliUpdateResult, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
 import type { SessionManager } from './engine/SessionManager';
@@ -167,19 +167,6 @@ export function registerIpc(
   skillService: SkillService,
   pet?: PetWindow,
   webBrowser?: WebBrowserService,
-  /** 主进程 settings 落库后的统一广播出口（桌面渲染层 + 在线手机端）。
-   *
-   *  为什么必须有：桌面 `IPC.settingsSet` 与手机 RPC `settings.update` 是两条独立写入
-   *  路径，但**共享同一个 settings.json 真源**。若桌面写入不广播，手机端会一直拿着旧
-   *  快照渲染与回写——典型后果是用户在桌面改了识别服务（STT provider），手机端仍按
-   *  旧值发起识别，甚至下一次手机改设置时把桌面改动整表覆盖回去。
-   *  由 index.ts 注入（remote 服务在 registerIpc 之后创建，无法直接依赖）。
-   *
-   *  `before` 可选：只有 `settingsSet` 传（模型展示黑名单的派生投影副作用要做
-   *  before/after 判定）。workspace.* / sessionWorkspaceUpdate 四条路径不传 ——
-   *  它们不改黑名单，跳过副作用是**正确**行为（且此刻 `settings.get()` 已返回 next，
-   *  也补不回 before）。 */
-  broadcastSettings?: (next: AppSettings, before?: AppSettings) => void,
   /** 引擎 CLI 升级终态出口（推渲染层）：直接升级与排队收口共用同一出口。
    *  升级期间用户可能已切走设置页（组件重挂载），结果必须主动告知而不是
    *  等它回来重拉，否则新实例会永远停在「升级中」。由 index.ts 注入。 */
@@ -424,29 +411,16 @@ export function registerIpc(
   // 创建抽屉列实体，都只认 settings 投影 —— 桌面改完不推，手机端会一直显示
   // 旧名字（或把已删实体当有效分组键），直到下次重启才自愈。
   handle(IPC.workspaceCreate, async (_e, req: WorkspaceCreateRequest) => {
-    const before = settings.get();
-    const r = await sessions.workspaceCreate(req);
-    // 目录集合命中已有实体（reused）时 settings 原样返回：不必推一条等价快照。
-    if (r.settings !== before) broadcastSettings?.(r.settings);
-    return r;
+    return sessions.workspaceCreate(req);
   });
   handle(IPC.workspaceRename, async (_e, id: string, name: string) => {
-    const r = await sessions.workspaceRename(id, name);
-    broadcastSettings?.(r.settings);
-    return r;
+    return sessions.workspaceRename(id, name);
   });
   handle(IPC.workspaceRemove, (_e, id: string) => {
-    const next = sessions.workspaceRemove(id);
-    broadcastSettings?.(next);
-    return next;
+    return sessions.workspaceRemove(id);
   });
   handle(IPC.sessionWorkspaceUpdate, async (_e, req: SessionWorkspaceUpdateRequest) => {
-    // 目录集合变更可能新落一个工作区实体（指纹未命中）：与 workspace.* 同口径广播，
-    // 手机端首页的分组名与创建抽屉列表当场跟上。
-    // 不做「引用变了才推」判定 —— settings.set 恒定返回新对象，那样的判定恒真只是噪音。
-    const r = await sessions.sessionWorkspaceUpdate(req);
-    broadcastSettings?.(r.settings);
-    return r;
+    return sessions.sessionWorkspaceUpdate(req);
   });
 
   handle(IPC.settingsGet, () => settings.get());
@@ -456,8 +430,9 @@ export function registerIpc(
   handle(IPC.settingsSet, (_e, rawPatch: SettingsWritePatch) => {
     // 公共写入链（权威 before / 增量黑名单归一 / 落库 / 语言·子代理·内置代理·kimi·
     // 费率副作用）收口在应用服务层，与手机 RPC `settings.update` 共用同一实现；
-    // 这里只保留桌面专属副作用（萌宠/登录项/缩放/日志保留）与广播，顺序同迁移前。
-    const { before, patch, next } = apps.settings.update(rawPatch);
+    // 设置变更广播统一经 SettingsStore.onChanged / UpdateSettingsService 发射
+    // settings.changed → domainBus → DesktopShellSubscriber & RemoteProjectionSubscriber。
+    const { patch, next } = apps.settings.update(rawPatch);
     pet?.applyMode(); // 桌面萌宠显示模式即时生效（off 隐藏 / desktop、overlay 切置顶层级）
     if (patch.openAtLogin !== undefined) setLoginItemEnabled(next.openAtLogin === true);
     // 缩放落地后由 windowState 的 hook 统一通知内置浏览器重算让位（见 setZoomFactor 注释）。
@@ -468,11 +443,6 @@ export function registerIpc(
       const swept = sweepOldShards();
       if (swept > 0) log.info('settings', 'log retention changed, swept expired shards', { days: next.logRetentionDays, swept });
     }
-    // 跨端下发：与手机 RPC `settings.update` 同口径（那条走 rpcHandler.broadcastSettings）。
-    // 两条写入路径共用同一 settings.json 真源，只写不推会让手机端持旧快照渲染与回写。
-    // `before` 一并带上：模型展示黑名单的副作用判定要 before/after 对比
-    //（不是「键存在」判定），少它就会出现「桌面改了黑名单、手机端选择器不更新」。
-    broadcastSettings?.(next, before);
     return next;
   });
   // 数据目录：get 返回本次启动生效目录；set 写指针文件（'' = 恢复默认），
@@ -1039,14 +1009,7 @@ export function registerIpc(
       extraRoots: sessions.extraRootsOf(req.sessionId),
       ...(expectedHash ? { expectedHash } : {}),
     });
-    // 保存会写 settings.skills（注册表 + 投影状态）：只要落过盘就必须显式广播，
-    // 桌面设置页与在线手机端据此重载，而不是等下次启动。判据不能只看
-    // 「至少一个 target 投影成功」——新技能登记成功但全部 target 冲突时
-    // settings 同样已变；`io-error` 也可能在写盘之后才抛（磁盘已变、注册表
-    // 未必），广播是幂等重拉，宁可多推一次也不能让设置页停在旧快照。
-    if (result.ok || result.targets !== undefined || result.code === 'io-error') {
-      broadcastSettings?.(settings.get());
-    }
+    // settings.skills 落盘统一由 SettingsStore.onChanged → domainBus → 平行订阅器广播
     return result;
   });
 

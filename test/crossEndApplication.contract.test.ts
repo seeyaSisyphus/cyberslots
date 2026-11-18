@@ -432,8 +432,8 @@ describe('结构契约判据自检（反例必须红）', () => {
   it('真实源码副本被改回旧写法时必须红（不是只测合成夹具）', () => {
     const ipcText = sourceOf('src/main/ipc.ts');
     const mutatedIpc = ipcText.replace(
-      'const { before, patch, next } = apps.settings.update(rawPatch);',
-      'settings.set(rawPatch);\n    const { before, patch, next } = apps.settings.update(rawPatch);',
+      'const { patch, next } = apps.settings.update(rawPatch);',
+      'settings.set(rawPatch);\n    const { patch, next } = apps.settings.update(rawPatch);',
     );
     expect(mutatedIpc).not.toBe(ipcText);
     expect(
