@@ -15,6 +15,7 @@ import type {
   ToolCallContent,
 } from '@shared/types';
 import { CLAUDE_EFFORTS } from '@shared/engineModelCatalog';
+import { optNum as num, optStr as str } from '@shared/jsonNarrow';
 import { isBuiltinMcpTool } from '@shared/mcpToolName';
 import { shellCommandTitle } from '@shared/shellCommand';
 import { normalizeSkillProposals } from '@shared/skillProposal';
@@ -255,13 +256,7 @@ export interface ClaudeMonitorCard {
   eventCount: number;
 }
 
-export function str(v: unknown): string | undefined {
-  return typeof v === 'string' && v ? v : undefined;
-}
-
-export function num(v: unknown): number | undefined {
-  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
-}
+export { num, str };
 
 /** Claude 工具名 → 统一 toolKind（与 kimi/codex 同口径，供渲染层折叠分组）。 */
 export function mapToolKind(name: string): string {

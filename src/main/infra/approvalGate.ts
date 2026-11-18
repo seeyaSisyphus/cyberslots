@@ -8,7 +8,7 @@
  * （两者的 preview / 工具分级本就不同，强行合并会得到一个满是分支的巨型函数）。
  */
 
-import type { PermissionMode } from '@shared/types';
+import type { BrowserToolTier, ComputerToolTier, PermissionMode } from '@shared/types';
 
 /** 审批记忆容量上限（超出 FIFO 淘汰，防膨胀）。 */
 export const GRANT_MEMORY_MAX = 500;
@@ -62,4 +62,169 @@ export class GrantMemory {
  *  期间通透；default 及 plan（只读意图）一律照旧审批。plan 已拆为独立开关（2026-08）。 */
 export function isAutoApproveMode(mode: PermissionMode | undefined, planMode?: boolean): boolean {
   return planMode !== true && (mode === 'auto' || mode === 'yolo');
+}
+
+export type BrowserGateDecision = { decision: 'allow' } | { decision: 'approve'; reason: string };
+export type ComputerGateDecision = BrowserGateDecision | { decision: 'deny'; reason: string };
+
+export interface BrowserGateToolLike {
+  name: string;
+  tier: BrowserToolTier;
+}
+
+export interface ComputerGateToolLike {
+  name: string;
+  tier: ComputerToolTier;
+}
+
+export interface BrowserDecideGateHooks<TDef extends BrowserGateToolLike = BrowserGateToolLike> {
+  requiresPerCallApproval(def: TDef, args: Record<string, unknown>, mode?: PermissionMode, planMode?: boolean): boolean;
+  mockRouteGateReason(args: Record<string, unknown>): string;
+  storageLabel(storageType: string): string;
+  parseStorageType(raw: unknown): string;
+}
+
+/** navigate / devtools 域名白名单匹配：`*.example.com` 匹配根域与其任意子域。 */
+export function hostMatchesWhitelist(host: string, whitelist: string[]): boolean {
+  const h = host.toLowerCase();
+  for (const entry of whitelist) {
+    const e = entry.toLowerCase();
+    if (e.startsWith('*.')) {
+      const suffix = e.slice(2);
+      if (h === suffix || h.endsWith(`.${suffix}`)) return true;
+    } else if (h === e) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 电脑控制工具出口闸口（read 放行，锁屏 write 硬拒，其余 write 审批）。 */
+export function decideGate(def: ComputerGateToolLike, locked: boolean): ComputerGateDecision {
+  if (def.tier === 'read') return { decision: 'allow' };
+  if (locked) {
+    return {
+      decision: 'deny',
+      reason: '当前 Windows 会话处于锁屏状态，桌面写动作不可用（SendInput/UIA 在锁屏安全桌面下会被系统丢弃），已直接拒绝',
+    };
+  }
+  return { decision: 'approve', reason: '桌面写动作必须经用户审批' };
+}
+
+/** 构造浏览器工具出口闸口函数（复用 approvalGate 免审批档与白名单口径，注入 browser 专属谓词）。 */
+export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
+  hooks: BrowserDecideGateHooks<TDef>,
+): (
+  def: TDef,
+  args: Record<string, unknown>,
+  navWhitelist: string[],
+  mode?: PermissionMode,
+  planMode?: boolean,
+) => BrowserGateDecision {
+  return (def, args, navWhitelist, mode, planMode) => {
+    const autoMode = isAutoApproveMode(mode, planMode);
+    if (def.name === 'visual_compare') {
+      if (autoMode) return { decision: 'allow' };
+      return {
+        decision: 'approve',
+        reason: '读取工作区/下载目录中的本地基线图片并进行像素比较需要用户审批（auto/yolo 按权限档直通）',
+      };
+    }
+    if (def.tier === 'read' && !((def.name === 'take_screenshot' || def.name === 'visual_compare') && typeof args.filePath === 'string')) {
+      return { decision: 'allow' };
+    }
+
+    if (def.tier === 'inspect') {
+      if (hooks.requiresPerCallApproval(def, args) || (def.name === 'get_network' && args.includeBody === true)) {
+        return {
+          decision: 'approve',
+          reason:
+            def.name === 'get_storage'
+              ? `${hooks.storageLabel(hooks.parseStorageType(args.storageType))} 值读取必须经用户逐次审批`
+              : def.name === 'memory_snapshot'
+                ? '完整 V8 堆快照导出（.heapsnapshot，含页面内存全部对象）必须经用户逐次审批'
+                : 'network 响应正文读取必须经用户逐次审批',
+        };
+      }
+      if (autoMode) return { decision: 'allow' };
+      return {
+        decision: 'approve',
+        reason:
+          def.name === 'code_coverage'
+            ? `页面 JS/CSS 代码覆盖率采集${args.reload === true ? '（含 reload 页面）' : ''}需要用户审批`
+            : def.name === 'memory_snapshot'
+              ? '页面内存指标/采样采集需要用户审批'
+              : def.name === 'get_storage'
+                ? `读取 ${hooks.storageLabel(hooks.parseStorageType(args.storageType))} 键清单需要用户审批`
+                : '数据读取（console/network 摘要）需要用户审批',
+      };
+    }
+
+    if (def.tier === 'navigate') {
+      const url = typeof args.url === 'string' ? args.url : '';
+      let host = '';
+      try {
+        host = new URL(url).hostname;
+      } catch {
+        /* 非法 URL 按白名单外处理 → 审批 */
+      }
+      if (host && hostMatchesWhitelist(host, navWhitelist)) return { decision: 'allow' };
+      if (autoMode) return { decision: 'allow' };
+      return {
+        decision: 'approve',
+        reason: host ? `导航目标 ${host} 不在域名白名单内` : `导航地址非法：${url}`,
+      };
+    }
+
+    if (hooks.requiresPerCallApproval(def, args, mode, planMode)) {
+      return {
+        decision: 'approve',
+        reason: def.name === 'mock_route' ? hooks.mockRouteGateReason(args) : '写动作必须经用户审批',
+      };
+    }
+    if (autoMode) return { decision: 'allow' };
+    return { decision: 'approve', reason: '写动作必须经用户审批' };
+  };
+}
+
+/** 「本会话允许」统一授权记忆键（browser 与 computer 共用同一键格式真源）。 */
+export function grantKey(sessionId: string, def: ComputerGateToolLike): string | undefined;
+export function grantKey(
+  sessionId: string,
+  def: BrowserGateToolLike,
+  args: Record<string, unknown>,
+  contextHost?: string,
+): string | undefined;
+export function grantKey(
+  sessionId: string,
+  def: { name: string; tier: BrowserToolTier | ComputerToolTier },
+  args?: Record<string, unknown>,
+  contextHost?: string,
+): string | undefined {
+  if (args === undefined) {
+    if (def.tier !== 'write') return undefined;
+    return `${sessionId}|tool:${def.name}`;
+  }
+  if (def.name === 'mock_route') return undefined;
+  if (def.tier === 'write') return `${sessionId}|tool:${def.name}`;
+  if (def.tier === 'navigate') {
+    const url = typeof args.url === 'string' ? args.url : '';
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      return host ? `${sessionId}|nav:${host}` : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (def.tier === 'inspect') {
+    if (def.name === 'get_storage' && args.values === true) return undefined;
+    if (def.name === 'memory_snapshot' && args.mode === 'heap') return undefined;
+    const host = (contextHost ?? '').trim().toLowerCase();
+    if (!host) return undefined;
+    if (def.name === 'get_network' && args.includeBody === true) {
+      return `${sessionId}|inspect:get_network_body:${host}`;
+    }
+    return `${sessionId}|inspect:${def.name}:${host}`;
+  }
+  return undefined;
 }

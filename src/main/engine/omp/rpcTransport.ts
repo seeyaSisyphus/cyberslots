@@ -28,6 +28,7 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
+import { isPlainRecord as isRecord, optStr as readStr } from '@shared/jsonNarrow';
 import { log } from '../../log/logger';
 import { killEngineTree, awaitEngineTreeExit } from '../killTree';
 import { createStdioLineReader } from '../stdioLines';
@@ -97,14 +98,6 @@ interface ChunkAssembly {
   parts: Array<Buffer | undefined>;
   nextIndex: number;
   bytes: number;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function readStr(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
 function readInt(value: unknown): number | undefined {

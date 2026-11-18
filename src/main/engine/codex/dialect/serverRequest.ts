@@ -4,15 +4,10 @@ import {
   type DialectCensusTracker,
   type WireDecodeResult,
 } from '../../ir';
+import { asRecord } from '@shared/jsonNarrow';
 import { CODEX_SERVER_REQUEST_CATALOG } from './catalog';
 
 type Json = Record<string, unknown>;
-
-function asRecord(value: unknown): Json | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Json)
-    : undefined;
-}
 
 export interface CodexDecodedQuestionItem {
   readonly questionId: string;

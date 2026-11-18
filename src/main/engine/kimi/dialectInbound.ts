@@ -6,16 +6,13 @@
  */
 
 import type { GoalInfo, ToolCallStatus } from '@shared/types';
+import { asRecord } from '@shared/jsonNarrow';
 import { classifyInboundFrame, type DialectCensusTracker, type WireDecodeResult } from '../ir';
 import { KAP_EVENT_CATALOG, KAP_GLOBAL_EVENT_CATALOG, KAP_WS_ENVELOPE_CATALOG } from './dialect';
 import { mapGoalInfo, mapKapPerm, stringifyOutputFull } from './kapCommon';
 import type { KapToolView } from './kapToolView';
 
 type Json = Record<string, unknown>;
-
-function asRecord(value: unknown): Json | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Json) : undefined;
-}
 
 function parseOptionalEngineTurnId(value: unknown): number | undefined {
   if (value === undefined || value === null || value === '') return undefined;

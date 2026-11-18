@@ -327,6 +327,18 @@ const REPEAT_DENYLIST = [
   'streamItemKey',
   'streamItemEqual',
   'renderItemEqual',
+  // 目录浏览与项目列表聚合（真源 src/main/fs/browse.ts + @shared/projects；Stage 2 收口后禁止回抄）
+  'listRoots',
+  'listStart',
+  'listDirs',
+  'deriveProjects',
+  // 权限闸门判据与域白名单（真源 src/main/infra/approvalGate.ts）
+  'hostMatchesWhitelist',
+  'decideGate',
+  'grantKey',
+  // 未知 JSON 窄化与字段读取（真源 @shared/jsonNarrow）
+  'isPlainRecord',
+  'asRecord',
 ];
 
 /**
@@ -365,6 +377,22 @@ const DIVERGENCE_ALLOWLIST = [
     symbol: 'pathEntriesFor',
     file: 'src/main/platform/processEnv.ts',
     reason: '主进程平台能力叶子（PATH 条目解析只此一份实现）',
+  },
+  // 目录浏览只此一份实现（Stage 2 收口到 src/main/fs/browse.ts，禁止在 remote/renderer 再抄）
+  {
+    symbol: 'listRoots',
+    file: 'src/main/fs/browse.ts',
+    reason: '主进程目录浏览唯一真源',
+  },
+  {
+    symbol: 'listStart',
+    file: 'src/main/fs/browse.ts',
+    reason: '主进程目录浏览唯一真源',
+  },
+  {
+    symbol: 'listDirs',
+    file: 'src/main/fs/browse.ts',
+    reason: '主进程目录浏览唯一真源',
   },
 ];
 
@@ -4667,6 +4695,10 @@ function selftest() {
     { path: 'src/main/platform/other.ts', text: 'export function killProcessTree(pid: number): void { void pid; }\n' },
     // 其它 denylist 符号在 platform 目录也不能绕过（目录不再整体豁免）。
     { path: 'src/main/platform/fakeSleep.ts', text: 'function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
+    // Stage 2 新增锁定符号：目录浏览 / approvalGate / jsonNarrow / deriveProjects 在非真源目录再实现必须红。
+    { path: 'src/main/remote/fakeBrowse.ts', text: 'export async function listDirs(p: string) { return { path: p }; }\n' },
+    { path: 'src/main/browser/fakeGate.ts', text: 'export function hostMatchesWhitelist(h: string): boolean { return Boolean(h); }\n' },
+    { path: 'src/main/engine/fakeJson.ts', text: 'export function isPlainRecord(v: unknown): boolean { return Boolean(v); }\n' },
   ];
   const good = [
     { path: 'src/shared/format.ts', text: "import type { X } from './types';\nexport function timeAgo(): string { return ''; }\n" },
@@ -4684,6 +4716,10 @@ function selftest() {
     { path: 'src/main/platform/shellProfile.ts', text: 'export function resolveShellProfile(): { executable: string } { return { executable: "sh" }; }\n' },
     { path: 'src/main/platform/npmExecutable.ts', text: 'export function resolveNpmCliJs(): string | undefined { return undefined; }\n' },
     { path: 'src/main/platform/processEnv.ts', text: 'export function pathEntriesFor(env: Record<string, string | undefined>, platform: string): string[] { return [String(env.PATH) + platform]; }\n' },
+    // Stage 2 新增锁定真源正例
+    { path: 'src/main/fs/browse.ts', text: 'export async function listDirs(p: string) { return { path: p }; }\n' },
+    { path: 'src/main/infra/approvalGate.ts', text: 'export function hostMatchesWhitelist(h: string): boolean { return Boolean(h); }\n' },
+    { path: 'src/shared/jsonNarrow.ts', text: 'export function isPlainRecord(v: unknown): boolean { return Boolean(v); }\n' },
     // 测试文件不参与 R1（用例里的本地桩无害）
     { path: 'src/main/util/async.test.ts', text: 'function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
   ];

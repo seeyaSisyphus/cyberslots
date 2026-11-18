@@ -24,6 +24,11 @@ import type { BackgroundTaskStatus } from '@shared/backgroundTask';
 import { L } from '../../i18n';
 import { DEFAULT_TURN_WATCHDOG_MIN } from '../turnWatchdog';
 import type { ResolvedProtocolProfile } from '../ir';
+import {
+  isPlainRecord as isRecord,
+  optNum as num,
+  optStr as str,
+} from '@shared/jsonNarrow';
 import { OMP_FRAME_CATALOG, OMP_UI_REQUEST_CATALOG } from './dialect';
 import type { ToolCardContentInput } from '../toolCard';
 import type { SubagentStream } from '../subagentStream';
@@ -197,17 +202,7 @@ export function buildOmpArgs(opts: OmpAdapterOptions): string[] {
   return args;
 }
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-export function str(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
-export function num(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-}
+export { isRecord, str, num };
 
 /** 批量 task（`args.tasks[]`）首个槽位的任务书（RPC 实测派发恒走批量形态）。 */
 export function batchTaskOf(args: Record<string, unknown>): unknown {

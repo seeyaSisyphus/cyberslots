@@ -14,6 +14,7 @@ import { realpath, stat, readFile, open } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
 import { isBuiltinMcpTool } from '@shared/mcpToolName';
+import { optStr as str } from '@shared/jsonNarrow';
 import type { SubagentTranscriptEntry, WorkflowAgentTranscript } from '@shared/types';
 
 /** agentId 严格白名单：实测 76/76 全为 `[A-Za-z0-9-]+`；任何分隔符 / 点号一律拒绝。 */
@@ -128,9 +129,6 @@ export async function readWorkflowAgentTranscript(
   }
 }
 
-function str(v: unknown): string | undefined {
-  return typeof v === 'string' && v ? v : undefined;
-}
 function safeJson(v: unknown): string {
   try {
     return JSON.stringify(v);

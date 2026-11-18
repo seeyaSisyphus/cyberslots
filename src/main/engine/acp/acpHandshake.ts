@@ -7,6 +7,7 @@
  *      qoder 的 load→fork→load 不在这里合并）。
  */
 
+import { isPlainRecord as isRecord } from '@shared/jsonNarrow';
 import { withDeadline } from '../../util/async';
 import { ACP_METHOD, type AcpRequestChannel } from './acpChannel';
 
@@ -41,10 +42,6 @@ export interface AcpHandshakeResult {
 }
 
 const DEFAULT_INITIALIZE_TIMEOUT_MS = 30_000;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 /** 构造 initialize 出站载荷（字段形状与两家录制逐字节对齐）。 */
 export function buildAcpInitializePayload(options: AcpInitializeOptions): Record<string, unknown> {

@@ -14,7 +14,14 @@
  */
 
 import type { BrowserToolTier, PermissionMode } from "@shared/types";
-import { GrantMemory, GRANT_MEMORY_MAX, isAutoApproveMode } from "../infra/approvalGate";
+import {
+  GrantMemory,
+  GRANT_MEMORY_MAX,
+  createBrowserDecideGate,
+  grantKey,
+  hostMatchesWhitelist,
+  isAutoApproveMode,
+} from "../infra/approvalGate";
 // 展示基名单一真源（契约 185）：审批卡里的 upload basename 不得手写 split/pop。
 import { pathBaseName } from "@shared/remote";
 import { maskSensitiveInlineText } from '@shared/sensitiveText';
@@ -1546,25 +1553,8 @@ export function validateArgs(
 }
 
 // ---------------------------------------------------------- 域名白名单
-
-/** navigate 白名单匹配：条目为小写主机名；`*.example.com` 匹配 example.com
- *  本身及其任意子域。 */
-export function hostMatchesWhitelist(
-  host: string,
-  whitelist: string[],
-): boolean {
-  const h = host.toLowerCase();
-  for (const entry of whitelist) {
-    const e = entry.toLowerCase();
-    if (e.startsWith("*.")) {
-      const suffix = e.slice(2);
-      if (h === suffix || h.endsWith(`.${suffix}`)) return true;
-    } else if (h === e) {
-      return true;
-    }
-  }
-  return false;
-}
+// hostMatchesWhitelist 实现已统一收口至 ../infra/approvalGate，以下同名 re-export。
+export { hostMatchesWhitelist };
 
 /** 数据采集白名单命中判定：仅 get_network / get_storage 参与（get_console
  *  不参与——console 面板可能含任意站点的用户操作回显，不按域预授权）。 */
@@ -1622,135 +1612,15 @@ export function requiresPerCallApproval(
  * 写在这个函数里 —— 执行段（BrowserService）会用同一个谓词重算 `forcedApproval`
  * 决定是否吃免审批档，两处不同源会出现「gate 说必须审批、执行段却直通」的静默旁路。
  */
-export function decideGate(
-  def: BrowserToolDef,
-  args: Record<string, unknown>,
-  navWhitelist: string[],
-  mode?: PermissionMode,
-  planMode?: boolean,
-): GateDecision {
-  const autoMode = isAutoApproveMode(mode, planMode);
-  if (def.name === "visual_compare") {
-    if (autoMode) return { decision: "allow" };
-    return {
-      decision: "approve",
-      reason: "读取工作区/下载目录中的本地基线图片并进行像素比较需要用户审批（auto/yolo 按权限档直通）",
-    };
-  }
-  if (def.tier === "read" && !((def.name === "take_screenshot" || def.name === "visual_compare") && typeof args.filePath === "string")) {
-    return { decision: "allow" };
-  }
+export const decideGate = createBrowserDecideGate<BrowserToolDef>({
+  requiresPerCallApproval,
+  mockRouteGateReason,
+  storageLabel,
+  parseStorageType,
+});
 
-  if (def.tier === "inspect") {
-    // values=true / heap / includeBody 恒不吃 auto/yolo 直通；
-    // get_storage(values=true) 与 memory_snapshot(mode=heap) 恒逐次审批，不写入会话记忆。
-    if (
-      requiresPerCallApproval(def, args) ||
-      (def.name === "get_network" && args.includeBody === true)
-    ) {
-      return {
-        decision: "approve",
-        reason:
-          def.name === "get_storage"
-            ? `${storageLabel(parseStorageType(args.storageType))} 值读取必须经用户逐次审批`
-            : def.name === "memory_snapshot"
-              ? "完整 V8 堆快照导出（.heapsnapshot，含页面内存全部对象）必须经用户逐次审批"
-              : "network 响应正文读取必须经用户逐次审批",
-      };
-    }
-    if (autoMode) return { decision: "allow" };
-    return {
-      decision: "approve",
-      reason:
-        def.name === "code_coverage"
-          ? `页面 JS/CSS 代码覆盖率采集${args.reload === true ? "（含 reload 页面）" : ""}需要用户审批`
-          : def.name === "memory_snapshot"
-            ? "页面内存指标/采样采集需要用户审批"
-            : def.name === "get_storage"
-              ? `读取 ${storageLabel(parseStorageType(args.storageType))} 键清单需要用户审批`
-              : "数据读取（console/network 摘要）需要用户审批",
-    };
-  }
-
-  if (def.tier === "navigate") {
-    const url = typeof args.url === "string" ? args.url : "";
-    let host = "";
-    try {
-      host = new URL(url).hostname;
-    } catch {
-      /* 非法 URL 按白名单外处理 → 审批 */
-    }
-    if (host && hostMatchesWhitelist(host, navWhitelist))
-      return { decision: "allow" };
-    // yolo 全放行；auto 白名单外放行（与 write 同口径）；plan 期间不直通。
-    if (autoMode) return { decision: "allow" };
-    return {
-      decision: "approve",
-      reason: host
-        ? `导航目标 ${host} 不在域名白名单内`
-        : `导航地址非法：${url}`,
-    };
-  }
-
-  if (requiresPerCallApproval(def, args, mode, planMode)) {
-    return {
-      decision: "approve",
-      // 理由按工具取：今后若有别的写工具进入该谓词，不得复用 Mock 的措辞。
-      reason: def.name === "mock_route" ? mockRouteGateReason(args) : "写动作必须经用户审批",
-    };
-  }
-  if (autoMode) return { decision: "allow" };
-  return { decision: "approve", reason: "写动作必须经用户审批" };
-}
-
-/**
- * 「本会话允许」授权记忆键（粒度决定放行范围）：
- * - write 工具：`${sessionId}|tool:${def.name}`（按工具粒度 —— 允许 click ≠
- *   允许 evaluate_script）；`mock_route` 默认档逐次审批、不提供记忆（免审批档
- *   本就不弹卡，故也无键可言）；
- * - navigate 白名单外：`${sessionId}|nav:${host}`（URL 取小写主机名；非法 URL
- *   不可归键，永远逐次审批）；
- * - inspect：`${sessionId}|inspect:${tool}:${host}`（同域单工具粒度）；
- *   get_network(includeBody) 单独归 `inspect:get_network_body:${host}`——
- *   允许正文 ≠ 允许其他数据类别，两键互不连带；
- * - read → undefined（本就不审批，无需记忆）。
- */
-export function grantKey(
-  sessionId: string,
-  def: BrowserToolDef,
-  args: Record<string, unknown>,
-  contextHost?: string,
-): string | undefined {
-  if (def.name === "mock_route") return undefined;
-  if (def.tier === "write") return `${sessionId}|tool:${def.name}`;
-  if (def.tier === "navigate") {
-    const url = typeof args.url === "string" ? args.url : "";
-    try {
-      const host = new URL(url).hostname.toLowerCase();
-      return host ? `${sessionId}|nav:${host}` : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-  if (def.tier === "inspect") {
-    // localStorage values 恒审批，不提供会话记忆；get_network(includeBody)
-    // 同 host 单独归键 —— 「本会话允许响应正文」只放行同域 network 正文读取，
-    // 不连带摘要档与其他数据类别。
-    if (def.name === "get_storage" && args.values === true) {
-      return undefined;
-    }
-    if (def.name === "memory_snapshot" && args.mode === "heap") {
-      return undefined;
-    }
-    if (def.name === "get_network" && args.includeBody === true) {
-      const host = (contextHost ?? "").trim().toLowerCase();
-      return host ? `${sessionId}|inspect:get_network_body:${host}` : undefined;
-    }
-    const host = (contextHost ?? "").trim().toLowerCase();
-    return host ? `${sessionId}|inspect:${def.name}:${host}` : undefined;
-  }
-  return undefined;
-}
+// grantKey 实现已统一收口至 ../infra/approvalGate，此处保留同名 re-export。
+export { grantKey };
 
 // ---------------------------------------------------------- 敏感字段
 

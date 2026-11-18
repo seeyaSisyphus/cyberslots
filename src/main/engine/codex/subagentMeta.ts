@@ -57,17 +57,9 @@ export function isForkedRolloutHead(rolloutText: string): boolean {
   return !!(payload && str(payload.forked_from_id));
 }
 
+import { asRecord as asJson, trimmedStr as str } from '@shared/jsonNarrow';
+
 type Json = Record<string, unknown>;
-
-function str(v: unknown): string | undefined {
-  if (typeof v !== 'string') return undefined;
-  const t = v.trim();
-  return t ? t : undefined;
-}
-
-function asJson(v: unknown): Json | undefined {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : undefined;
-}
 
 /**
  * `thread/list` 响应 → 子代理线程元数据索引。

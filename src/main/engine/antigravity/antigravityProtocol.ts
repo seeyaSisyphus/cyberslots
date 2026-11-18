@@ -1,4 +1,9 @@
 import type { InitializeResponse } from '@agentclientprotocol/sdk';
+import {
+  isPlainRecord as isRecord,
+  optNum as num,
+  optStr as str,
+} from '@shared/jsonNarrow';
 import { cutText } from '@shared/text';
 
 export interface AntigravityAuthMethod {
@@ -39,17 +44,7 @@ export class AntigravityProtocolError extends Error {
   }
 }
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-export function str(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
-export function num(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-}
+export { isRecord, str, num };
 
 function optionalRecord(value: unknown, path: string): Record<string, unknown> {
   if (value === undefined || value === null) return {};

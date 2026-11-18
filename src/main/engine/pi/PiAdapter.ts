@@ -27,6 +27,7 @@
 import { existsSync, mkdirSync } from 'node:fs';
 
 import type { PermissionMode } from '@shared/types';
+import { isPlainRecord as isRecord } from '@shared/jsonNarrow';
 import { COMPACT_TOO_SMALL_EN, COMPACT_TOO_SMALL_ZH, isPiCompactTooSmallError } from '@shared/compaction';
 import { L } from '../../i18n';
 import { buildPiUiCard } from './piUiCard';
@@ -1783,10 +1784,6 @@ export class PiAdapter
   private emitThinking(): void {
     this.kernel.ingest(decodePiThinkingFrame(this.thinkingLevel, [...this.thinkingLevels], this.modelSlug));
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** `prompt` 响应的 `data.disposition`（1.4.0：`started` / `queued` / `handled`）。 */

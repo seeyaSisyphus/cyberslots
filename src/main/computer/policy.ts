@@ -18,13 +18,13 @@
  */
 
 import type { ComputerToolTier, ComputerUseMode } from '@shared/types';
-import { GrantMemory, GRANT_MEMORY_MAX, isAutoApproveMode } from '../infra/approvalGate';
+import { GrantMemory, GRANT_MEMORY_MAX, decideGate, grantKey, isAutoApproveMode } from '../infra/approvalGate';
 import { truncate } from '@shared/text';
 
 // 审批闸口原语与文本截断的实现已下沉（GrantMemory / GRANT_MEMORY_MAX /
-// isAutoApproveMode → main/infra/approvalGate，truncate → @shared/text），
+// isAutoApproveMode / decideGate / grantKey → main/infra/approvalGate，truncate → @shared/text），
 // 本文件保留同名 re-export，既有导入点（ComputerService）零改动。
-export { GrantMemory, GRANT_MEMORY_MAX, isAutoApproveMode, truncate };
+export { GrantMemory, GRANT_MEMORY_MAX, decideGate, grantKey, isAutoApproveMode, truncate };
 
 // ---------------------------------------------------------- 上下文预算
 
@@ -392,20 +392,7 @@ export type GateDecision =
   | { decision: 'approve'; reason: string }
   | { decision: 'deny'; reason: string };
 
-/**
- * 动作出口闸口（纯判定，执行在 ComputerService）：
- * - read → 放行（截图/控件树只读，无副作用）；
- * - write → 必须审批；
- * - 锁屏（locked=true）→ write 直接拒绝并给明确报错（SendInput 在 Winlogon
- *   安全桌面下静默丢失，审批通过也执行不了）。
- */
-export function decideGate(def: ComputerToolDef, locked: boolean): GateDecision {
-  if (def.tier === 'read') return { decision: 'allow' };
-  if (locked) {
-    return { decision: 'deny', reason: '当前 Windows 会话处于锁屏状态，桌面写动作不可用（SendInput/UIA 在锁屏安全桌面下会被系统丢弃），已直接拒绝' };
-  }
-  return { decision: 'approve', reason: '桌面写动作必须经用户审批' };
-}
+// decideGate 实现已统一收口至 ../infra/approvalGate，上方 re-export 导出。
 
 // ---------------------------------------------------------- 会话独占（write owner）
 
@@ -442,16 +429,7 @@ export function decideOwner(
 }
 
 // ---------------------------------------------------------- 本会话允许（授权记忆键）
-
-/**
- * 「本会话允许」授权记忆键：write 工具 `${sessionId}|tool:${def.name}`
- * （按工具粒度 —— 允许 click ≠ 允许 type）；read → undefined（本就不审批，
- * 无需记忆）。锁屏拒绝在 decideGate 层硬拒，不进本记忆。
- */
-export function grantKey(sessionId: string, def: ComputerToolDef): string | undefined {
-  if (def.tier !== 'write') return undefined;
-  return `${sessionId}|tool:${def.name}`;
-}
+// grantKey 实现已统一收口至 ../infra/approvalGate，上方 re-export 导出。
 
 /**
  * 「本会话允许全部电脑操作」域级授权记忆键：`${sessionId}|computer:write`。

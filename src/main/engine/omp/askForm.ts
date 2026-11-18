@@ -22,6 +22,8 @@
  *     互斥（同给即引擎抛错）。
  */
 
+import { isPlainRecord as isRecord, optStr as str } from '@shared/jsonNarrow';
+
 /** 引擎回退 select 路径追加的自由文本选项原文（`tools/ask.ts:51`）。 */
 export const OTHER_OPTION = 'Other (type your own)';
 
@@ -53,14 +55,6 @@ export interface ParsedAskQuestions {
   questions: AskQuestion[];
   /** 帧里存在但结构不合法、被丢弃的条目数（>0 时调用方必须记账，禁静默）。 */
   dropped: number;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function str(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
 /** 解析富 `ask` 帧的 `questions[]`（逐字段校验；不合法条目计入 `dropped`）。 */

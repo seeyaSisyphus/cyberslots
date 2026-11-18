@@ -13,13 +13,11 @@
  * （2026-10-03「45.15M 已超出 1M 窗口」事故），本函数只吃 message 行的 tokens，
  * 调用方严禁回落到累计字段。
  */
+import { isPlainRecord as isRecord } from '@shared/jsonNarrow';
 import { tokensOf } from './opencodeFrames';
 
 /** 与模块内 `Json` 同形的局部别名（`opencodeFrames` 的 Json 未导出）。 */
 type Json = Record<string, unknown>;
-
-const isRecord = (value: unknown): value is Json =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 export type PiLikeTokens = ReturnType<typeof tokensOf>;
 

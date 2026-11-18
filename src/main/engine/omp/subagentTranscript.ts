@@ -22,6 +22,7 @@
 import { realpath } from 'node:fs/promises';
 import * as path from 'node:path';
 
+import { isPlainRecord as isRecord, optStr as str } from '@shared/jsonNarrow';
 import { ompToolKind, ompToolTarget } from '@shared/ompTool';
 import type { SubagentTranscriptEntry, WorkflowAgentTranscript } from '@shared/types';
 
@@ -51,14 +52,6 @@ export interface OmpSubagentTranscriptReadOptions {
   fromByte?: number;
   /** 本次解析的 seq 起始偏移。 */
   seqBase?: number;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function str(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
 function safeJson(value: unknown): string {

@@ -9,6 +9,7 @@
  */
 
 import type { PlanEntry, ToolCallStatus } from '@shared/types';
+import { asRecord } from '@shared/jsonNarrow';
 import {
   classifyInboundFrame,
   decodeResult,
@@ -41,12 +42,6 @@ export interface ClaudeWireDecodeContext {
   contextWindow?: number;
   compactCardId?: string;
   emitSafeIgnoreIssue?: boolean;
-}
-
-function asRecord(value: unknown): Json | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Json)
-    : undefined;
 }
 
 function isTerminalToolStatus(status: ToolCallStatus | undefined): boolean {

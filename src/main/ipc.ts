@@ -292,8 +292,7 @@ export function registerIpc(
     sessions.setPlanMode(sessionId, active),
   );
   handle(IPC.sessionAnswerPermission, (_e, req: AnswerPermissionRequest) => {
-    sessions.answerPermission(req.sessionId, req.requestId, req.optionId, req.note);
-    notificationCenter().markReadForRequest(req.sessionId, req.requestId);
+    apps.sessionDispatch.answerPermission(req);
   });
   handle(IPC.sessionClose, (_e, sessionId: string) => sessions.close(sessionId));
   handle(IPC.sessionRename, (_e, sessionId: string, title: string) =>

@@ -7,6 +7,7 @@
  */
 
 import type { PlanEntry, ToolCallContent } from '@shared/types';
+import { asRecord } from '@shared/jsonNarrow';
 import { captureTaskPrompt as defaultCaptureTaskPrompt } from '@shared/subagentTranscript';
 import {
   classifyInboundFrame,
@@ -45,10 +46,6 @@ import { extractResultText } from './resultText';
 import type { ModelUsageMap } from './resultUsage';
 
 type Json = Record<string, unknown>;
-
-function asRecord(value: unknown): Json | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : undefined;
-}
 
 export interface ClaudeDecodedCommandLifecycle {
   readonly kind: 'command_lifecycle';

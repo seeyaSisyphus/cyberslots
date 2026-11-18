@@ -46,6 +46,7 @@
 import { basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+import { optStr as strOf } from '@shared/jsonNarrow';
 import type {
   GoalControlAction,
   GoalInfo,
@@ -2364,11 +2365,6 @@ function suffixOf(full: string, shown: string): string {
  */
 function isSubagentToolName(name: string): boolean {
   return name === 'subagent' || name.startsWith('subagent_');
-}
-
-/** 非空字符串取值（空串与缺省同义 —— 空标题/空任务书都不该建键）。 */
-function strOf(v: unknown): string | undefined {
-  return typeof v === 'string' && v ? v : undefined;
 }
 
 const DSH_WIRE_TYPE_BY_KIND: Partial<Record<DshNormalizedEvent['kind'], string>> = {

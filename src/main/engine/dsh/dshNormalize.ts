@@ -5,6 +5,11 @@
  * 与入口仍由 `protocol.ts` 统一 re-export。
  */
 import {
+  isPlainRecord as isObj,
+  optNum as numOr,
+  optStr as strOr,
+} from '@shared/jsonNarrow';
+import {
   DSH_CHUNK_CATALOG,
   DSH_EMIT_CATALOG,
   DSH_SESSION_EVENT_CATALOG,
@@ -1229,17 +1234,7 @@ export function parseProjectionsResult(value: unknown): { kind: 'sequenced'; val
 }
 
 
-export function isObj(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-
-export function strOr(v: unknown): string | undefined {
-  return typeof v === 'string' && v ? v : undefined;
-}
-
-export function numOr(v: unknown): number | undefined {
-  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
-}
+export { isObj, strOr, numOr };
 
 function parseQuestions(value: unknown): DshQuestion[] {
   if (!Array.isArray(value)) return [];

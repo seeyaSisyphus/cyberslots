@@ -8,6 +8,11 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
+  isPlainRecord as isRecord,
+  optNum as num,
+  optStr as str,
+} from '@shared/jsonNarrow';
+import {
   antigravityAccountAvailableChannels,
   antigravityMultiAccountSupported,
   isAntigravityAccountSlot,
@@ -77,14 +82,8 @@ function emptyLedger(): PersistedWarmupLedger {
   return { version: 1, accounts: {} };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
 function restoreChannelLedger(raw: unknown): AntigravityWarmupChannelLedger | undefined {
   if (!isRecord(raw)) return undefined;
-  const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
-  const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
   let lastResult: AntigravityWarmupChannelResult | undefined;
   if (isRecord(raw.lastResult)) {
     const ch = str(raw.lastResult.channel);

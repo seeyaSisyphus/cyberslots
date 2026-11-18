@@ -1,4 +1,5 @@
 import type { EngineId } from '@shared/types';
+import { isPlainRecord } from '@shared/jsonNarrow';
 import { decodeResult, emptyDecodeResult, type WireDecodeResult } from './decoderContract';
 import type { ProtocolIssue } from './protocolIssue';
 
@@ -155,10 +156,6 @@ export function defineDialectCatalog(init: DialectFrameCatalogInit): DialectFram
       };
     },
   });
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function extractCensusFields(raw: unknown): string[] {

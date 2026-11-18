@@ -106,6 +106,12 @@ export interface SessionDispatchPort {
   warmUp(sessionId: string): Promise<void>;
   rename(sessionId: string, title: string): void;
   markRead?(sessionId: string): void;
+  answerPermission?(
+    sessionId: string,
+    requestId: string,
+    optionId?: string | string[],
+    note?: string,
+  ): void;
   outboxSnapshot?(): Record<string, QueuedMessage[]>;
   outboxReplaceAll?(outbox: Record<string, QueuedMessage[]>): void;
   outboxEnqueue?(req: OutboxEnqueueRequest): OutboxMutationResult;
@@ -120,7 +126,10 @@ export interface SessionDispatchDeps {
   settings: { get(): AppSettings };
   directUsage?: DirectUsageRecorder;
   xagent?: { onParentUserTurn(sessionId: string): void };
-  notifications?: { markReadForSession(sessionId: string): void };
+  notifications?: {
+    markReadForSession(sessionId: string): void;
+    markReadForRequest?(sessionId: string, requestId: string): void;
+  };
   /** 为新建的永久分支挂载「定时任务去向」rail（经 composition/index 注入，守 D6）。 */
   cronAttachRail?: (meta: SessionMeta, parentId: string) => SessionMeta;
   domainEvents?: Pick<DomainEventBus, 'emit'>;
@@ -537,6 +546,20 @@ export class SessionDispatchAppService {
   markRead(sessionId: string): void {
     this.deps.sessions.markRead?.(sessionId);
     this.deps.notifications?.markReadForSession(sessionId);
+  }
+
+  /**
+   * 跨端审批/提问应答收口：下发引擎应答并同步将该请求通知置为已读，
+   * 确保桌面 IPC 与手机 RPC 在源头上消警，不依赖各自手工双调。
+   */
+  answerPermission(req: {
+    sessionId: string;
+    requestId: string;
+    optionId?: string | string[];
+    note?: string;
+  }): void {
+    this.deps.sessions.answerPermission?.(req.sessionId, req.requestId, req.optionId, req.note);
+    this.deps.notifications?.markReadForRequest?.(req.sessionId, req.requestId);
   }
 
   outboxSnapshot(): Record<string, QueuedMessage[]> {

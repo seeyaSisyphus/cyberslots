@@ -13,6 +13,7 @@
  * 工具改名（`todo_write` 等）**不猜**，仍走常规分类。
  */
 
+import { numOrZero as num } from '@shared/jsonNarrow';
 import { isBuiltinMcpTool } from '@shared/mcpToolName';
 import type { ToolCallContent } from '@shared/types';
 
@@ -86,9 +87,7 @@ export function mapToolKind(tool: string): string {
   return 'other';
 }
 
-export function num(v: unknown): number {
-  return typeof v === 'number' && Number.isFinite(v) ? v : 0;
-}
+export { num };
 
 export function firstString(...vals: unknown[]): string | undefined {
   for (const v of vals) if (typeof v === 'string' && v) return v;

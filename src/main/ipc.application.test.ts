@@ -92,7 +92,7 @@ function stubApplication(overrides: Partial<ApplicationServices> = {}): Applicat
   return {
     settings: { update: vi.fn() },
     sessionLifecycle: { archive: vi.fn(), delete: vi.fn() },
-    sessionDispatch: { prompt: vi.fn(), steer: vi.fn(), cancelSteer: vi.fn(), cancel: vi.fn(), cancelSubagents: vi.fn(), cancelAutoRetry: vi.fn(), setGoal: vi.fn(), controlGoal: vi.fn(), forkSession: vi.fn(), forkToEngine: vi.fn(), markRead: vi.fn(), outboxSnapshot: vi.fn(), outboxReplaceAll: vi.fn(), outboxEnqueue: vi.fn(), outboxRemove: vi.fn(), outboxMove: vi.fn(), outboxSteer: vi.fn(), outboxCancelSteer: vi.fn() },
+    sessionDispatch: { prompt: vi.fn(), steer: vi.fn(), cancelSteer: vi.fn(), cancel: vi.fn(), cancelSubagents: vi.fn(), cancelAutoRetry: vi.fn(), setGoal: vi.fn(), controlGoal: vi.fn(), forkSession: vi.fn(), forkToEngine: vi.fn(), markRead: vi.fn(), answerPermission: vi.fn(), outboxSnapshot: vi.fn(), outboxReplaceAll: vi.fn(), outboxEnqueue: vi.fn(), outboxRemove: vi.fn(), outboxMove: vi.fn(), outboxSteer: vi.fn(), outboxCancelSteer: vi.fn() },
     skillProposal: { save: vi.fn(), status: vi.fn() },
     worktree: { inspect: vi.fn(), deletePrecheck: vi.fn(), currentBranch: vi.fn(), precheck: vi.fn(), mergeApply: vi.fn(), mergeAbort: vi.fn(), mergeFinalize: vi.fn(), mergeDispatch: vi.fn(), pendingSummary: vi.fn(), quickCommit: vi.fn(), migrate: vi.fn(), manageList: vi.fn(), manageRemoveCheckout: vi.fn(), manageDeleteBranch: vi.fn() },
     workspaceCatalog: { projectList: vi.fn(), workspaceCreate: vi.fn(), workspaceRename: vi.fn(), workspaceRemove: vi.fn(), sessionWorkspaceUpdate: vi.fn(), browseRoots: vi.fn(), browseStart: vi.fn(), browseDirs: vi.fn(), browse: vi.fn() },
@@ -222,5 +222,12 @@ describe('registerIpc × 应用服务运行时委托', () => {
     await expect(invoke(IPC.sessionSetSubagentModel, 's1', 'codex', 'explorer', 'gpt-5')).resolves.toBeUndefined();
     expect(application.subagentRole.setSessionModel).toHaveBeenCalledWith({ sessionId: 's1', engine: 'codex', slug: 'explorer', model: 'gpt-5' });
     await expect(invoke(IPC.raceCreate, { parentSessionId: 's1', prompt: 'go' })).resolves.toMatchObject({ group: { id: 'r1' } });
+    await invoke(IPC.sessionAnswerPermission, { sessionId: 's1', requestId: 'req-1', optionId: 'allow', note: 'ok' });
+    expect(application.sessionDispatch.answerPermission).toHaveBeenCalledWith({
+      sessionId: 's1',
+      requestId: 'req-1',
+      optionId: 'allow',
+      note: 'ok',
+    });
   });
 });

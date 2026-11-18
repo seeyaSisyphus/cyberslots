@@ -37,6 +37,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 
+import { isPlainRecord as isObject } from '@shared/jsonNarrow';
 import { dshEncodeSegment, dshSessionDir, decodeDshFrame, scanDshFrames } from '../codec/dshCodec';
 import { zstdCompressFrame } from '../codec/zstdFrames';
 
@@ -61,10 +62,6 @@ type JsonObject = Record<string, unknown>;
 
 const SURFACE_TYPES = new Set(['system/message', 'developer/message', 'user/message', 'assistant/message', 'tool/result']);
 const LOG_PATTERN = /^session\.v(\d+)\.jsonl(\.zstd)?$/;
-
-function isObject(value: unknown): value is JsonObject {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function isSeq(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;

@@ -26,17 +26,12 @@
  * · 匿名任务（无 taskId）返回 `undefined`：没有身份就没有可展开项，只进计数账本。
  */
 import type { BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskView } from '@shared/backgroundTask';
+import { trimmedStr as str } from '@shared/jsonNarrow';
 
 type Json = Record<string, unknown>;
 
 /** 台账 id 命名空间前缀：与 omp 的 job/task id 隔离，注册表按 id 合并不会撞车。 */
 const DETAIL_ID_PREFIX = 'kimi:';
-
-function str(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const text = value.trim();
-  return text.length > 0 ? text : undefined;
-}
 
 /** `background.task.*` 的 `info.taskId` → 注册表 id（同一任务跨重连稳定）。 */
 export function kapBackgroundTaskDetailId(taskId: string): string {

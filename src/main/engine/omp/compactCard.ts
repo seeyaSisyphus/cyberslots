@@ -1,6 +1,12 @@
 /**
  * OmpCompactCards — 压缩卡机械（已收敛至 K4 `CompactionKernelController`）。
  */
+import {
+  isPlainRecord as isRecord,
+  optNum as num,
+  optStr as str,
+} from '@shared/jsonNarrow';
+
 import { L } from '../../i18n';
 import {
   CompactionKernelController,
@@ -179,16 +185,4 @@ export class OmpCompactCards {
       });
     })();
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function str(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
-function num(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }

@@ -25,6 +25,7 @@
  */
 
 import type { ToolCallStatus } from '@shared/types';
+import { isPlainRecord as isRecord, optNum as num } from '@shared/jsonNarrow';
 
 import type { RawTokenBuckets } from '../turnUsage';
 
@@ -158,9 +159,7 @@ export function isPiExtensionUIRequest(frame: PiFrame): frame is PiExtensionUIRe
 
 // ---------------------------------------------------------------- 帧解析
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+export { isRecord };
 
 /**
  * 一行 → 一帧。严格 LF 语义：调用方（`PiTransport`）负责按 `\n` 切行与剥 `\r`；
@@ -184,10 +183,6 @@ export function parsePiFrame(line: string): { frame?: PiFrame; error?: string; s
 }
 
 // ---------------------------------------------------------------- 用量归一
-
-function num(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-}
 
 /** `Usage` → 三桶互斥的原始输入（`turnUsage.bucketsToBreakdown` 的入参）。
  *

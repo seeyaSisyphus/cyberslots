@@ -26,6 +26,7 @@ import {
   type TurnBackgroundKind,
   type WireDecodeResult,
 } from '../ir';
+import { isPlainRecord as isRecord } from '@shared/jsonNarrow';
 import { piToolStartContent } from './piAdapterInputs';
 import { PI_EVENT_CATALOG, PI_STATELESS_NOOP_TELEMETRY } from './dialect';
 import {
@@ -40,10 +41,6 @@ import {
   type PiExtensionUIRequest,
   type PiFrame,
 } from './piProtocol';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 /** `piProtocol.piToolResultText` 的镜像：避免任何非纯依赖同时抽取 result 文本。 */
 function extractPiToolResultText(result: unknown): string | undefined {

@@ -1,4 +1,5 @@
 import type { GoalInfo, PlanEntry, ToolCallStatus, UsageInfo } from '@shared/types';
+import { asRecord, strOrEmpty as str } from '@shared/jsonNarrow';
 import { L } from '../../../i18n';
 import {
   classifyInboundFrame,
@@ -138,16 +139,6 @@ export type CodexDecodedNotification =
 export interface CodexInboundDecodeOutcome {
   readonly result: WireDecodeResult;
   readonly notification: CodexDecodedNotification;
-}
-
-function asRecord(value: unknown): CodexRawRecord | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as CodexRawRecord)
-    : undefined;
-}
-
-function str(value: unknown): string {
-  return typeof value === 'string' ? value : '';
 }
 
 function isTerminalToolStatus(status: ToolCallStatus | undefined): boolean {

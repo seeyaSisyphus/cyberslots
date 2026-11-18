@@ -469,7 +469,6 @@ export async function sessionForkToEngine(host: RpcSessionControlHost, params: R
 }
 
 export async function approvalRespond(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<{ ok: true; alreadyResolved?: boolean }> {
-  const sessions = host.deps.sessions;
   const tracker = host.deps.tracker;
   const sessionId = str(params.sessionId, 'sessionId', 128);
   const requestId = str(params.requestId, 'requestId', 256);
@@ -514,9 +513,13 @@ export async function approvalRespond(host: RpcSessionControlHost, params: Recor
     // 自由文本提问允许缺省 optionId 只提交 note；其余必须有选项。
     throw new RemoteError(-32602, 'invalid_params: optionId required');
   }
-  sessions.answerPermission(sessionId, requestId, optionId ?? undefined, note);
-  // 审片栏/会话内审批完成 = 该 question 通知在源头上已读。
-  host.deps.notifications.markReadForRequest(sessionId, requestId);
+  // 审片栏/会话内审批完成与通知置已读统经 SessionDispatchAppService 收口。
+  host.apps.sessionDispatch.answerPermission({
+    sessionId,
+    requestId,
+    optionId: optionId ?? undefined,
+    note,
+  });
   return { ok: true };
 }
 

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { extname } from 'node:path';
 
 import type { GoalInfo, PermissionMode } from '@shared/types';
+import { asRecord, optNum } from '@shared/jsonNarrow';
 import { shellCommandLabel } from '@shared/shellCommand';
 import { truncateOneLine } from '@shared/text';
 
@@ -34,9 +35,7 @@ export interface KapLeafLogger {
 }
 
 /** 非数组对象 → 可安全按键读取的字典；与 KimiKapAdapter/KapServerHost 逐字节同口径。 */
-export function asRecord(v: unknown): Record<string, unknown> | undefined {
-  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
-}
+export { asRecord };
 
 export function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -159,14 +158,12 @@ export class KapApiError extends Error {
   get holder(): KapLockHolder | undefined {
     const h = asRecord(asRecord(this.details)?.holder);
     if (!h) return undefined;
-    const num = (v: unknown): number | undefined =>
-      typeof v === 'number' && Number.isFinite(v) ? v : undefined;
     return {
-      ...(num(h.version) !== undefined ? { version: num(h.version) } : {}),
+      ...(optNum(h.version) !== undefined ? { version: optNum(h.version) } : {}),
       ...(typeof h.token === 'string' ? { token: h.token } : {}),
-      ...(num(h.pid) !== undefined ? { pid: num(h.pid) } : {}),
+      ...(optNum(h.pid) !== undefined ? { pid: optNum(h.pid) } : {}),
       ...(typeof h.hostname === 'string' ? { hostname: h.hostname } : {}),
-      ...(num(h.startedAt) !== undefined ? { startedAt: num(h.startedAt) } : {}),
+      ...(optNum(h.startedAt) !== undefined ? { startedAt: optNum(h.startedAt) } : {}),
       ...(typeof h.clientIdentity === 'string' ? { clientIdentity: h.clientIdentity } : {}),
       ...(typeof h.clientDisplayName === 'string' ? { clientDisplayName: h.clientDisplayName } : {}),
     };

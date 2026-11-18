@@ -1,10 +1,4 @@
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function str(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
+import { isPlainRecord as isRecord, optStr as str } from '@shared/jsonNarrow';
 
 export function resultText(value: unknown): string | undefined {
   if (typeof value === 'string') return value || undefined;

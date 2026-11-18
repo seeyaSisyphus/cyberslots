@@ -24,6 +24,7 @@ import {
   type ToolCardFrameMode,
   type WireDecodeResult,
 } from '../ir';
+import { asRecord } from '@shared/jsonNarrow';
 import { normalizeErrorRaw, normalizeErrorStatus } from '@shared/errorDetail';
 import { buildToolContent, syntheticCardId, type ToolCardFrame } from '../toolCard';
 import { OPENCODE_SSE_CATALOG } from './dialect';
@@ -44,12 +45,6 @@ const OPENCODE_AVAILABLE_MODES: readonly PermissionMode[] = ['default', 'auto', 
 
 function isTerminalToolStatus(status: ToolCallStatus | undefined): boolean {
   return status === 'completed' || status === 'failed' || status === 'canceled';
-}
-
-function asRecord(value: unknown): Json | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Json)
-    : undefined;
 }
 
 /** 将 `ToolCardFrame` 转为显式带 `mode` 的 `CanonicalToolUpsertFrame`。 */

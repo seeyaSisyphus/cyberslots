@@ -40,6 +40,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 
+import { isPlainRecord as isRecord } from '@shared/jsonNarrow';
 import type { CompatAuditKind } from '@shared/types';
 
 import { awaitEngineTreeExit, killEngineTree } from '../killTree';
@@ -705,10 +706,6 @@ function jsonSchemaObject(
     got: value === null ? 'null' : typeof value,
   });
   return { type: 'object', properties: {} };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function abortError(message: string): Error {

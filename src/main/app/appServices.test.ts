@@ -474,4 +474,31 @@ describe('CronAppService, SubagentRoleAppService & RaceControlAppService', () =>
     ).resolves.toEqual({ delivery: 'steered' });
     expect(sendSteering).toHaveBeenCalledWith('r-drift', 's-builder', 'apply now', ['/tmp/ok.png']);
   });
+
+  it('SessionDispatchAppService.answerPermission 同步下发应答并将对应请求通知置已读', () => {
+    const answerPermission = vi.fn();
+    const markReadForRequest = vi.fn();
+    const svc = new SessionDispatchAppService({
+      sessions: {
+        list: () => [],
+        prompt: vi.fn(),
+        steer: vi.fn(),
+        cancelSteer: vi.fn(),
+        cancel: vi.fn(),
+        cancelSubagents: vi.fn(),
+        setGoal: vi.fn(),
+        controlGoal: vi.fn(),
+        fork: vi.fn(),
+        warmUp: vi.fn(),
+        rename: vi.fn(),
+        answerPermission,
+      },
+      settings: { get: () => makeSettings() },
+      notifications: { markReadForSession: vi.fn(), markReadForRequest },
+    });
+
+    svc.answerPermission({ sessionId: 's1', requestId: 'req-1', optionId: 'allow', note: 'ok' });
+    expect(answerPermission).toHaveBeenCalledWith('s1', 'req-1', 'allow', 'ok');
+    expect(markReadForRequest).toHaveBeenCalledWith('s1', 'req-1');
+  });
 });
