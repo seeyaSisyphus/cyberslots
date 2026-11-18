@@ -232,6 +232,54 @@ describe('AntigravitySubagentTranscriptTailer', () => {
     tailer.dispose();
   });
 
+  it('提取 PLANNER_RESPONSE.model：无转录正文步也即时上报模型，跨步/多模型聚合成 modelsUsed', () => {
+    vi.useFakeTimers();
+    const { geminiDir, file } = makeTranscriptFile(childId);
+    const frames: Array<{ callId: string; line?: string; model?: string; modelsUsed?: string[] }> = [];
+    const tailer = new AntigravitySubagentTranscriptTailer(() => ({
+      cwd: () => '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      env: () => undefined,
+      pollMs: () => 20,
+      isDisposed: () => false,
+      onProgress: (callId, progress) => frames.push({ callId, ...progress }),
+    }));
+
+    // 首步即使未携带可入流的 thinking/content/tool_calls，模型仍同步立即上报
+    writeFileSync(
+      file,
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-hydrogen-xhigh',
+      }) + '\n',
+      'utf8',
+    );
+    tailer.track('call-model', [childId]);
+    expect(frames).toHaveLength(1);
+    expect(frames[0]).toEqual({ callId: 'call-model', model: 'gemini-4-hydrogen-xhigh' });
+
+    // 第二步切换模型并收尾：settleChild 返回最新 model 与完整去重链路 modelsUsed
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-3.8-flash-high',
+        content: '核验完毕',
+      }) + '\n',
+      'utf8',
+    );
+    const settled = tailer.settleChild(childId, true);
+    expect(settled?.model).toBe('gemini-3.8-flash-high');
+    expect(settled?.modelsUsed).toEqual(['gemini-4-hydrogen-xhigh', 'gemini-3.8-flash-high']);
+    tailer.dispose();
+  });
+
   it('文件截断缩小时跳过已消费的 stepIndex，不重复写入历史步骤', () => {
     vi.useFakeTimers();
     const { geminiDir, file } = makeTranscriptFile(childId);

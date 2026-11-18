@@ -1089,11 +1089,76 @@ describe('conformance · 子代理卡字段（角色 agentType / 模型 model）
     await p.dispose();
   });
 
+  it('antigravity.subagentCardFields：模型继承/配置推断与子代理 brain 转录权威升格', async () => {
+    const childId = 'b411d8e7-3b91-4cf0-a7ff-e0eb31dac849';
+    const h = createAntigravityHarness({
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'task-inherit', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: '审 UI', Role: 'UI Style & Contract Reviewer', TypeName: 'self' } });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'task-cfg', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: '扫日志', Role: 'Log Scanner', TypeName: 'research', Model: 'flash' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'task-cfg', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{"conversationId":"${childId}"}' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+      adapter: { transcriptPollMs: 5 },
+    });
+    const logsDir = join(h.dir, '.gemini', 'antigravity-cli', 'brain', childId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const childFile = join(logsDir, 'transcript_full.jsonl');
+    const prevHome = process.env.HOME;
+    process.env.HOME = h.dir;
+    try {
+      await h.adapter.start();
+      await h.adapter.prompt('go');
+
+      const inheritCard = cards(h.events).filter((e) => e.toolCallId === 'task-inherit').at(-1)!;
+      expect(inheritCard.content.subagent).toMatchObject({
+        agentType: 'UI Style & Contract Reviewer',
+        model: 'gemini-4-argon',
+        modelSource: 'inherited',
+      });
+
+      // 首步 brain 转录尚未落盘前：显式传 Model:'flash' 先标 configured（绝不冒充 engine）
+      const beforeTx = cards(h.events).filter((e) => e.toolCallId === 'task-cfg').at(-1)!;
+      expect(beforeTx.content.subagent).toMatchObject({
+        agentType: 'Log Scanner',
+        model: 'flash',
+        modelSource: 'configured',
+      });
+
+      // 子代理写出 PLANNER_RESPONSE.model 后：自动升格为 engine 权威实测值
+      writeFileSync(
+        childFile,
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-3.8-flash-low',
+          content: 'done',
+        }) + '\n',
+      );
+      await waitFor(() => {
+        const latest = cards(h.events).filter((e) => e.toolCallId === 'task-cfg').at(-1);
+        return latest?.content.subagent?.modelSource === 'engine';
+      });
+      const afterTx = cards(h.events).filter((e) => e.toolCallId === 'task-cfg').at(-1)!;
+      expect(afterTx.content.subagent).toMatchObject({
+        agentType: 'Log Scanner',
+        model: 'gemini-3.8-flash-low',
+        modelSource: 'engine',
+      });
+      cover('antigravity.model');
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      await h.cleanup();
+    }
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
     // dsh 只有 model 一列 native：agentType 全链无此概念（子会话的 `subagent` 投影
     // 也只承载 mode/label），故不进 agentType 的名单。
     expect(nativesOf('agentType')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'antigravity']);
-    expect(nativesOf('model')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh']);
+    expect(nativesOf('model')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'antigravity']);
   });
 
   it('★ 变异自检：把推断模型标成 engine（冒充实测）必须判红', () => {
@@ -1200,12 +1265,13 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
       expect(c.taskPrompt).toBe('找出登录入口');
       expect(c.text).toBe('入口在 login.ts');
       expect((c.subagent as Json).agentType).toBe('Explore');
-      // agy ACP 没有过程流 / 逐子代理用量 / 后台终态 / 模型元数据 / 实例名 —— 逐格如实不产。
+      // 纯 ACP 帧无脑转录落盘时：model 诚实按父会话标 inherited（不冒充 engine）；stats / 实例名仍不虚构。
       expect(c.progress).toBeUndefined();
       expect((c.subagent as Json).stats).toBeUndefined();
       expect(c.background).toBeUndefined();
       expect(c.bgTracking).toBeUndefined();
-      expect((c.subagent as Json).model).toBeUndefined();
+      expect((c.subagent as Json).model).toBe('gemini-4-argon');
+      expect((c.subagent as Json).modelSource).toBe('inherited');
       expect((c.subagent as Json).name).toBeUndefined();
       cover('antigravity.taskPrompt', 'antigravity.resultText', 'antigravity.agentType');
     } finally {

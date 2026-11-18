@@ -70,6 +70,22 @@ describe('antigravityTranscriptWatch', () => {
       outputTokens: 300,
       toolCalls: [{ resultStepIndex: 849, name: 'run_command', args: { CommandLine: 'npm test' } }],
     });
+
+    const plannerWithModel = parseAntigravityTranscriptStep(JSON.stringify({
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      model: 'gemini-4-hydrogen-xhigh',
+      content: 'ok',
+    }));
+    expect(plannerWithModel).toEqual({
+      kind: 'planner',
+      stepIndex: 1,
+      model: 'gemini-4-hydrogen-xhigh',
+      content: 'ok',
+      toolCalls: [],
+    });
   });
 
   it('yolo 模式完整尾随：提取 RUNNING taskId → 结算命令 → 投影思考/工具/正文/用量 → 收尾回合', () => {

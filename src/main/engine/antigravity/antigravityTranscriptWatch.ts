@@ -62,6 +62,7 @@ export type AntigravityTranscriptStep =
   | {
       kind: 'planner';
       stepIndex: number;
+      model?: string;
       thinking?: string;
       content?: string;
       toolCalls: TranscriptToolCall[];
@@ -209,6 +210,7 @@ export function parseAntigravityTranscriptStep(line: string): AntigravityTranscr
         args: rawArgs,
       });
     });
+    const model = str(parsed.model);
     const thinking = str(parsed.thinking);
     const content = str(parsed.content);
     const inputTokens = num(parsed.input_tokens);
@@ -217,6 +219,7 @@ export function parseAntigravityTranscriptStep(line: string): AntigravityTranscr
     return {
       kind: 'planner',
       stepIndex,
+      ...(model ? { model } : {}),
       ...(thinking ? { thinking } : {}),
       ...(content ? { content } : {}),
       toolCalls,

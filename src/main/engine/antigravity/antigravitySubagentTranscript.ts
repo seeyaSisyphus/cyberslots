@@ -159,12 +159,20 @@ export function pushAntigravityStepToStream(
   }
 }
 
+export interface AntigravitySubagentTailSnapshot {
+  line?: string;
+  transcript?: SubagentTranscriptEntry[];
+  model?: string;
+  modelsUsed?: string[];
+}
+
 interface TrackedChildStream {
   childId: string;
   ordinal: number;
   childTag?: string;
   stream: SubagentStream;
   openedTools: Map<number, string>;
+  modelsUsed: string[];
   offset: number;
   lastStepIndex: number;
   skipUntilStepIndex: number;
@@ -176,6 +184,22 @@ interface TrackedCallStreams {
   children: Map<string, TrackedChildStream>;
   latestLine: string;
   suppressEmit: boolean;
+  lastEmittedModelSig: string;
+  emittedDuringPoll: boolean;
+}
+
+function collectCallModelMeta(call: TrackedCallStreams): { model?: string; modelsUsed?: string[] } {
+  const models: string[] = [];
+  for (const entry of call.children.values()) {
+    for (const m of entry.modelsUsed) {
+      if (!models.includes(m)) models.push(m);
+    }
+  }
+  if (models.length === 0) return {};
+  return {
+    model: models[models.length - 1]!,
+    ...(models.length > 1 ? { modelsUsed: models } : {}),
+  };
 }
 
 export interface AntigravitySubagentTranscriptTailerHost {
@@ -184,7 +208,7 @@ export interface AntigravitySubagentTranscriptTailerHost {
   env(): NodeJS.ProcessEnv | undefined;
   pollMs(): number;
   isDisposed(): boolean;
-  onProgress(callId: string, progress: { line?: string; transcript?: SubagentTranscriptEntry[] }): void;
+  onProgress(callId: string, progress: AntigravitySubagentTailSnapshot): void;
 }
 
 /**
@@ -204,7 +228,14 @@ export class AntigravitySubagentTranscriptTailer {
     if (this.getHost().isDisposed() || childIds.length === 0) return;
     let call = this.calls.get(callId);
     if (!call) {
-      call = { callId, children: new Map(), latestLine: '', suppressEmit: false };
+      call = {
+        callId,
+        children: new Map(),
+        latestLine: '',
+        suppressEmit: false,
+        lastEmittedModelSig: '',
+        emittedDuringPoll: false,
+      };
       this.calls.set(callId, call);
     }
     const newlyAdded: TrackedChildStream[] = [];
@@ -224,6 +255,7 @@ export class AntigravitySubagentTranscriptTailer {
           { seqBase: ordinal * 1_000_000 },
         ),
         openedTools: new Map(),
+        modelsUsed: [],
         offset: 0,
         lastStepIndex: -1,
         skipUntilStepIndex: -1,
@@ -243,7 +275,7 @@ export class AntigravitySubagentTranscriptTailer {
   settleChild(
     childId: string,
     emitProgress: boolean,
-  ): { line?: string; transcript?: SubagentTranscriptEntry[] } | undefined {
+  ): AntigravitySubagentTailSnapshot | undefined {
     const callId = this.childToCall.get(childId);
     if (!callId) return undefined;
     const call = this.calls.get(callId);
@@ -270,16 +302,18 @@ export class AntigravitySubagentTranscriptTailer {
 
     const transcript = [...call.children.values()].flatMap((entry) => [...entry.stream.transcript]);
     const line = call.latestLine || child.stream.line;
+    const modelMeta = collectCallModelMeta(call);
     const hasRunningSibling = [...call.children.values()].some((entry) => !entry.settled);
     if (!hasRunningSibling) {
       this.cleanupCall(callId);
     } else {
       this.ensureTimerIfActive();
     }
-    if (transcript.length === 0 && !line) return undefined;
+    if (transcript.length === 0 && !line && !modelMeta.model) return undefined;
     return {
       ...(line ? { line } : {}),
       ...(transcript.length > 0 ? { transcript } : {}),
+      ...modelMeta,
     };
   }
 
@@ -288,8 +322,8 @@ export class AntigravitySubagentTranscriptTailer {
   }
 
   /** 取消或退出前尽可能同步补读在途步，并在停表后清理定时器（disposed 时静默不发事件）。 */
-  interruptAll(): Map<string, { line?: string; transcript?: SubagentTranscriptEntry[] }> {
-    const snapshots = new Map<string, { line?: string; transcript?: SubagentTranscriptEntry[] }>();
+  interruptAll(): Map<string, AntigravitySubagentTailSnapshot> {
+    const snapshots = new Map<string, AntigravitySubagentTailSnapshot>();
     for (const [callId, call] of [...this.calls]) {
       call.suppressEmit = true;
       try {
@@ -307,10 +341,12 @@ export class AntigravitySubagentTranscriptTailer {
       }
       const transcript = [...call.children.values()].flatMap((entry) => [...entry.stream.transcript]);
       const line = call.latestLine;
-      if (transcript.length > 0 || line) {
+      const modelMeta = collectCallModelMeta(call);
+      if (transcript.length > 0 || line || modelMeta.model) {
         snapshots.set(callId, {
           ...(line ? { line } : {}),
           ...(transcript.length > 0 ? { transcript } : {}),
+          ...modelMeta,
         });
       }
       this.cleanupCall(callId);
@@ -336,9 +372,13 @@ export class AntigravitySubagentTranscriptTailer {
     if (!call) return;
     if (frame.line) call.latestLine = frame.line;
     if (call.suppressEmit) return;
+    const modelMeta = collectCallModelMeta(call);
+    call.lastEmittedModelSig = modelMeta.modelsUsed?.join('\n') ?? modelMeta.model ?? '';
+    call.emittedDuringPoll = true;
     host.onProgress(callId, {
       ...(frame.line ? { line: frame.line } : {}),
       ...(frame.transcript && frame.transcript.length > 0 ? { transcript: frame.transcript } : {}),
+      ...modelMeta,
     });
   }
 
@@ -358,12 +398,16 @@ export class AntigravitySubagentTranscriptTailer {
       return;
     }
     const cwd = host.cwd();
+    call.emittedDuringPoll = false;
     const { consumedOffset } = streamCompleteLines(file, prevOffset, (line) => {
       const step = parseAntigravityTranscriptStep(line);
       if (!step) return;
       if (step.stepIndex <= child.skipUntilStepIndex) return;
       child.skipUntilStepIndex = -1;
       child.lastStepIndex = Math.max(child.lastStepIndex, step.stepIndex);
+      if (step.kind === 'planner' && step.model && !child.modelsUsed.includes(step.model)) {
+        child.modelsUsed.push(step.model);
+      }
       pushAntigravityStepToStream(child.stream, step, {
         cwd,
         ...(child.childTag !== undefined ? { childTag: child.childTag } : {}),
@@ -372,6 +416,14 @@ export class AntigravitySubagentTranscriptTailer {
     });
 
     child.offset = consumedOffset;
+    if (!call.suppressEmit && !host.isDisposed()) {
+      const modelMeta = collectCallModelMeta(call);
+      const nextSig = modelMeta.modelsUsed?.join('\n') ?? modelMeta.model ?? '';
+      if (nextSig && nextSig !== call.lastEmittedModelSig && !call.emittedDuringPoll) {
+        call.lastEmittedModelSig = nextSig;
+        host.onProgress(call.callId, { ...modelMeta });
+      }
+    }
   }
 
   private pollOnce(): void {
