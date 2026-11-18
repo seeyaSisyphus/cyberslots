@@ -450,9 +450,9 @@ describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
   it('T11 停止角色后：文案为「已手动停止」，不得谎报「应用重启打断」', async () => {
     // 报障现场：用户点泳道 ■ 停掉选手 B，界面却弹「此赛马被应用重启打断」。
     // 根因：cancelled 走通用失败分支 → 文案「异常结束（cancelled）」+ interrupted
-    // 被当成重启态。修法：cancelled 带 USER_STOP_FLAG，safe 走 user-abort 分支，
-    // 落「已手动停止」文案；interrupted 仍置 true（停摆语义），但双端横幅据
-    // race.error 是否存在改用中性文案。
+    // 被当成重启态。修法：cancelled 构造 RaceControlError('user-abort', ...)，safe 走
+    // user-abort 分支落「已手动停止」文案；interrupted 仍置 true（停摆语义），但双端
+    // 横幅据 race.error 是否存在改用中性文案。
     const listeners = new Map<string, (stopReason: string) => void>();
     const events: Array<{ type: string; message?: string }> = [];
     let spawned = 0;

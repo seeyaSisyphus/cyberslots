@@ -40,12 +40,10 @@ import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { log } from '../log/logger';
 import { automatedPromptBlockedDisplayText } from '../infra/automatedPromptGuard';
 import {
-  AUDIT_STALL_FLAG,
-  QUOTA_FLAG,
-  REJECT_ALL_FLAG,
-  USER_STOP_FLAG,
+  RaceControlError,
   classifyChainFailure,
   isNotDeliveredError,
+  isSupersededError,
   shouldRetryTurnError,
 } from './raceChainError';
 import {
@@ -1494,10 +1492,13 @@ export class RaceOrchestrator {
         // 重审：不落 g.audit、不发 race.audit、不推进阶段、不消耗 repairRound。
         return this.runAuditing(g, auditAttempt + 1);
       }
-      throw new Error(L(
-        `${reason}，连续 ${auditAttempt} 次未产出可执行裁决，已停下等你处理（可调整/更换审计角色后点「重试当前阶段」）${AUDIT_STALL_FLAG}`,
-        `${reason}; no actionable verdict after ${auditAttempt} attempts — stopped for manual review (adjust or replace the auditor role, then retry the current stage)${AUDIT_STALL_FLAG}`,
-      ));
+      throw new RaceControlError(
+        'audit-stalled',
+        L(
+          `${reason}，连续 ${auditAttempt} 次未产出可执行裁决，已停下等你处理（可调整/更换审计角色后点「重试当前阶段」）`,
+          `${reason}; no actionable verdict after ${auditAttempt} attempts — stopped for manual review (adjust or replace the auditor role, then retry the current stage)`,
+        ),
+      );
     }
     // 显式挑字段：hasVerdict 是解析期元信息，不进持久化的审计结论。
     g.audit = { passed: verdict.passed, issues: verdict.issues, body: verdict.body };
@@ -1614,10 +1615,13 @@ export class RaceOrchestrator {
       raceId: g.id,
       repairRound: g.repairRound,
     });
-    throw new Error(L(
-      `执行者拒绝全部审计意见，回合已停止，请人工介入${REJECT_ALL_FLAG}`,
-      `Builder rejected all audit issues; turn stopped for manual review${REJECT_ALL_FLAG}`,
-    ));
+    throw new RaceControlError(
+      'builder-rejected-all',
+      L(
+        '执行者拒绝全部审计意见，回合已停止，请人工介入',
+        'Builder rejected all audit issues; turn stopped for manual review',
+      ),
+    );
   }
 
   /** 收官并盖章终局性质。`outcome` 必须由调用方明确传入 —— 四类终局里
@@ -1692,7 +1696,11 @@ export class RaceOrchestrator {
       this.retryWaits.set(sessionId, (userStopped = false) => {
         clear(timer);
         this.retryWaits.delete(sessionId);
-        reject(new Error(userStopped ? L('已手动停止该角色回合', 'Role turn stopped manually') + USER_STOP_FLAG : 'superseded'));
+        reject(
+          userStopped
+            ? new RaceControlError('user-abort', L('已手动停止该角色回合', 'Role turn stopped manually'))
+            : new RaceControlError('superseded', 'superseded'),
+        );
       });
     });
   }
@@ -1717,10 +1725,14 @@ export class RaceOrchestrator {
         } catch (waitErr) {
           // cancel/restart 已收官或换代时，退避拒绝一律只走 superseded 静默退场，
           // 不得把 aborted 的终态重新写成「角色手动停止」的错误横幅。
-          if (g.stage === 'done' || (this.gen.get(g.id) ?? 0) !== generation) throw new Error('superseded');
+          if (g.stage === 'done' || (this.gen.get(g.id) ?? 0) !== generation) {
+            throw new RaceControlError('superseded', 'superseded');
+          }
           throw waitErr;
         }
-        if (g.stage === 'done' || (this.gen.get(g.id) ?? 0) !== generation) throw new Error('superseded');
+        if (g.stage === 'done' || (this.gen.get(g.id) ?? 0) !== generation) {
+          throw new RaceControlError('superseded', 'superseded');
+        }
       }
     }
   }
@@ -1751,24 +1763,32 @@ export class RaceOrchestrator {
         this.recordUsage(g, usage, costUsd, ownerStage, costPartial);
         // 出错/被中止的回合不算产出 —— 阻断阶段推进，交给用户重试。
         // `cancelled` = 用户手动停止（泳道 ■ / 单角色停止），不是故障、更不是
-        // 应用重启：文案必须如实说「已手动停止」，并带 USER_STOP_FLAG 供
-        // safe 归类（否则会落「异常结束」+ 重启横幅，2026-10-27 用户报障）。
+        // 应用重启：文案必须如实说「已手动停止」，并构造 RaceControlError('user-abort')
+        // 供 safe 归类（否则会落「异常结束」+ 重启横幅，2026-10-27 用户报障）。
         if (stopReason === 'cancelled') {
-          reject(new Error(
-            L(
-              '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）',
-              'Role turn stopped manually — retry the current stage (optionally adjust the role config first)',
-            ) + USER_STOP_FLAG,
-          ));
+          reject(
+            new RaceControlError(
+              'user-abort',
+              L(
+                '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）',
+                'Role turn stopped manually — retry the current stage (optionally adjust the role config first)',
+              ),
+              { stopReason, quotaExhausted },
+            ),
+          );
           return;
         }
         if (stopReason === 'error' || stopReason === 'interrupted') {
-          reject(new Error(
-            L(
-              `角色回合异常结束（${stopReason}），可重试当前阶段（可先调整选手配置）`,
-              `Role turn ended abnormally (${stopReason}) — retry the current stage (optionally adjust the racer config first)`,
-            ) + (quotaExhausted ? QUOTA_FLAG : ''),
-          ));
+          reject(
+            new RaceControlError(
+              quotaExhausted ? 'quota-exhausted' : 'turn-failed',
+              L(
+                `角色回合异常结束（${stopReason}），可重试当前阶段（可先调整选手配置）`,
+                `Role turn ended abnormally (${stopReason}) — retry the current stage (optionally adjust the racer config first)`,
+              ),
+              { stopReason, quotaExhausted },
+            ),
+          );
           return;
         }
         resolve(this.host.transcript(sessionId));
@@ -1778,7 +1798,12 @@ export class RaceOrchestrator {
         closeWindow();
         // 中性打断语义：剔除僵死选手、重跑规划叫停旧链都走这里，
         // 消费方（runRacerTurn）一律静默，不弹横幅。
-        reject(new Error(L('角色回合等待被打断（superseded：剔除或重跑）', 'Role turn wait superseded (eliminated or re-run)')));
+        reject(
+          new RaceControlError(
+            'superseded',
+            L('角色回合等待被打断（superseded：剔除或重跑）', 'Role turn wait superseded (eliminated or re-run)'),
+          ),
+        );
       });
       // host.prompt 可能**同步抛出**（自动化输入安全门：会话停在审批/提问或
       // 仍在跑时直接 throw，见 RaceManager.prompt）。同步抛出会跳过下面的
@@ -1897,27 +1922,19 @@ export class RaceOrchestrator {
         return;
       }
       this.chainActive.delete(raceId); // 链已死 —— 单选手重试成功后可代为推进
-      const message = err instanceof Error ? err.message : String(err);
-      // 被主动打断（撤回决策/重跑规划/剔除唤醒）不是错误，不弹横幅。只有
-      // superseded 是静默语义；cancelled/interrupted 是引擎侧回合异常收束，
-      // 链已死 → 仍须留横幅给出「重试当前阶段」入口（口径见 raceChainError 头注）。
-      if (message.includes('superseded')) return;
+      const message = (err instanceof Error ? err.message : String(err)).trim();
+      // 被主动打断（撤回决策/重跑规划/剔除唤醒）不是错误，不弹横幅。
+      if (isSupersededError(err)) return;
       const kind = classifyChainFailure(err);
-      // 用户手动停止（cancelled）与「应用重启打断」必须分开表达：
-      //  - 文案 = 「已手动停止…」，不再是「异常结束（cancelled）」；
-      //  - `interrupted` 仍置 true（链已死、无在飞回合 —— 归档/药丸/「继续」
-      //    入口都依赖它），但双端横幅据 `error` 是否存在改用中性文案，
-      //    不再谎报「被应用重启打断」（2026-10-27 用户报障）。
       if (kind === 'user-abort') {
-        const text = message.replace(USER_STOP_FLAG, '').trim();
         log.warn('race', 'stage chain stopped by user', { raceId }, err);
         const g = this.groups.get(raceId);
         if (g) {
-          g.error = text;
+          g.error = message;
           g.interrupted = true;
           this.touch(g);
         }
-        this.host.emit(raceId, { type: 'race.error', message: text });
+        this.host.emit(raceId, { type: 'race.error', message });
         return;
       }
       // 执行者拒绝全部审计意见 → 按"待人工介入"记录，而不是普通阶段失败。
@@ -1925,31 +1942,19 @@ export class RaceOrchestrator {
         log.warn('race', 'repair stopped for manual review', { raceId }, err);
         this.host.emit(raceId, {
           type: 'race.error',
-          message: message.replace(REJECT_ALL_FLAG, '').trim(),
+          message,
         });
         return;
       }
-      // 审计员连续未交卷 → 同样是"待人工介入"。**必须落 g.error**（不能只 emit
-      // 事件）：手机端错误横幅与「调整选手 / 重试当前阶段」按钮全部由投影字段
-      // g.error 驱动（raceProjection → RacePage），只发瞬态事件会让移动端停在
-      // 永远转圈的「审计中」且无任何入口。stage 保持 auditing（重试当前阶段
-      // 才会重跑审计），resume → setStage 自动清 error（契约：重试时清除）。
-      // **同时必须落 interrupted**：链已死、没有任何回合在飞，这与重启恢复后的状态
-      // 完全同形（loadPersisted 对非等人工场次一律置 interrupted）。只落 error 会让
-      // 所有读 `raceResumeDirectly / isRaceActive` 的面（总控台赛马条、侧栏、手机状态
-      // 药丸、宿主归档拦截）把这场已停摆的赛马当成「仍在审计」，既无「继续」入口，
-      // 进度条还在脉动
-      // （2026-10-04 用户报障：赛马实际中断，总控台仍显示审计中）。
       if (kind === 'audit-stalled') {
-        const text = message.replace(AUDIT_STALL_FLAG, '').trim();
         log.warn('race', 'audit stalled for manual review', { raceId }, err);
         const g = this.groups.get(raceId);
         if (g) {
-          g.error = text;
+          g.error = message;
           g.interrupted = true;
           this.touch(g);
         }
-        this.host.emit(raceId, { type: 'race.error', message: text });
+        this.host.emit(raceId, { type: 'race.error', message });
         return;
       }
       log.error('race', 'stage chain failed', { raceId }, err);
