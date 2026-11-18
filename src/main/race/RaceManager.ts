@@ -74,7 +74,7 @@ export class RaceManager implements RaceSessionHost {
    *  永远不会来，超时就按现有 transcript 交卷，杜绝赛马永久挂死
    *  （2026-09-11 codex 初审 wait_agent 回合内消费完子代理结果、接续回合
    *  不到来导致的死锁事故）。 */
-  private readonly awaitingBgDrain = new Map<string, NodeJS.Timeout>();
+  private readonly awaitingBgDrain = new Map<string, { timer: NodeJS.Timeout; onCancel?: () => void }>();
 
   private readonly historyStore = new RaceHistoryStore(join(app.getPath('userData'), 'raceContext'));
   /** 冻结快照进程内缓存：不可变内容无需每个角色都同步 readFileSync + JSON.parse。 */
@@ -284,8 +284,17 @@ export class RaceManager implements RaceSessionHost {
     this.orchestrator.eliminateRacer(raceId, role);
   }
 
-  /** 取消会话当前回合（剔除选手时就地叫停；区别于整场 cancel）。 */
+  /** 取消会话当前回合（剔除选手/单角色停止时就地叫停；区别于整场 cancel）。
+   *  仅处于 `awaitingBgDrain` 且前台适配层已空闲时，直接摘除挂起并异步按
+   *  `cancelled` 结算 —— 绝不透传空转的 `sessions.cancel`，避免让 Claude 等适配器
+   *  把 `cancelRequested` 污染到下一回合或挂死 15 分钟等待窗。 */
   cancelTurn(sessionId: string): void {
+    const entry = this.awaitingBgDrain.get(sessionId);
+    if (entry && !this.sessions.isSessionBusy?.(sessionId)) {
+      this.unmarkBgDrain(sessionId);
+      if (entry.onCancel) queueMicrotask(() => entry.onCancel?.());
+      return;
+    }
     void this.sessions.cancel(sessionId);
   }
 
@@ -407,7 +416,7 @@ export class RaceManager implements RaceSessionHost {
    *  统计）；含 approx 估算则整体标 approx，由编排器拒记（kimi 不计）。
    *  交卷时按费率表（findPricing + estimateRowCostUsd，与主进程用量统计
    *  同口径）估算 costUsd 一并上报；未匹配费率（如 relay 别名）不传，不计。 */
-  onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean, costUsd?: number) => void, expectedCommandId?: string): () => void {
+  onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean, costUsd?: number, costPartial?: boolean) => void, expectedCommandId?: string): () => void {
     // codex 内部回合的间隔实测可达 3-4s（大任务拆回合、回合间要思考），2s
     // 静默窗会在执行者还在写文件时误判交卷 → 审计拿到空改动摘要误判 FAIL
     // （2026-08-08 fork 赛马事故）。codex 放宽到 8s，其余引擎维持 2s。
@@ -422,10 +431,11 @@ export class RaceManager implements RaceSessionHost {
       logScope: 'race',
       expectedCommandId,
       commandIdForTurn: (turnId) => this.sessions.commandIdForTurn(sessionId, turnId),
-      onMarkBgDrain: (sid, onTimeout) => this.markBgDrain(sid, onTimeout),
+      onMarkBgDrain: (sid, onTimeout, onCancel) => this.markBgDrain(sid, onTimeout, onCancel),
       onUnmarkBgDrain: (sid) => this.unmarkBgDrain(sid),
       onSettled: ({ stopReason, usage, quotaExhausted, contextUsed, resolvedModel }) => {
-        cb(stopReason, usage, quotaExhausted, this.estimateTurnCostUsd(sessionId, usage, contextUsed, resolvedModel));
+        const est = this.estimateTurnCost(sessionId, usage, contextUsed, resolvedModel);
+        cb(stopReason, usage, quotaExhausted, est.costUsd, est.costPartial);
       },
     });
   }
@@ -474,25 +484,52 @@ export class RaceManager implements RaceSessionHost {
    *  取 `sessionModelOf`（单会话直查）而非 `list().find(...)`：后者每次都要跑
    *  全量家族时间戳排序（`computeFamilyTimestamps`），而本方法在每个角色回合
    *  交卷时都会调用。 */
-  private estimateTurnCostUsd(
+  private estimateTurnCost(
     sessionId: string,
     usage: UsageInfo,
     contextUsed?: number,
     resolvedModel?: string,
-  ): number | undefined {
+  ): { costUsd?: number; costPartial?: boolean } {
     const input = usage.inputTokens ?? 0;
     const output = usage.outputTokens ?? 0;
-    if (!input && !output) return undefined;
+    if (!input && !output) return {};
     const raw = resolvedModel?.trim() || this.sessions.sessionModelOf(sessionId) || '';
     // 先按原始分段查用户专属费率，未命中再按归一计费键查官方裸名条目。
     // 顺序不能反：裸 `deepseek-flash` 在内置表有价时，`wb/g:deepseek-flash`
     // 的用户定制价也必须优先，而不是被内置价抢先短路。
     const table = pricingTable();
-    const normalized = this.sessions.normalizeModelName?.(raw) ?? raw;
-    const entry = findPricingWithGatewayFallback(raw, table) ?? findPricingWithGatewayFallback(normalized, table);
-    if (!entry) return undefined;
+    const now = Date.now();
+    const cnyRate = this.settings.get().cnyRate;
+    const lookupEntry = (modelKey: string) => {
+      if (!modelKey) return undefined;
+      const normalized = this.sessions.normalizeModelName?.(modelKey) ?? modelKey;
+      return findPricingWithGatewayFallback(modelKey, table) ?? findPricingWithGatewayFallback(normalized, table);
+    };
+    if (usage.byModel?.length) {
+      let sum = 0;
+      let matched = false;
+      let sawPositiveSeg = false;
+      let missedPositiveSeg = false;
+      for (const seg of usage.byModel) {
+        if (!seg.inputTokens && !seg.outputTokens) continue;
+        sawPositiveSeg = true;
+        const entry = lookupEntry(seg.model.trim() || raw);
+        if (!entry) {
+          missedPositiveSeg = true;
+          continue;
+        }
+        const segCached = Math.min(seg.cachedInputTokens ?? 0, seg.inputTokens);
+        sum += estimateRowCostUsd(entry, now, seg.inputTokens, seg.outputTokens, segCached, cnyRate, contextUsed);
+        matched = true;
+      }
+      if (sawPositiveSeg) {
+        return matched ? { costUsd: sum, ...(missedPositiveSeg ? { costPartial: true } : {}) } : {};
+      }
+    }
+    const entry = lookupEntry(raw);
+    if (!entry) return {};
     const cached = Math.min(usage.cachedInputTokens ?? 0, input);
-    return estimateRowCostUsd(entry, Date.now(), input, output, cached, this.settings.get().cnyRate, contextUsed);
+    return { costUsd: estimateRowCostUsd(entry, now, input, output, cached, cnyRate, contextUsed) };
   }
 
   /** 登记后台挂起并挂绝对超时（已挂起 = 保持原定时器不重置，日志只记一次）。
@@ -516,23 +553,23 @@ export class RaceManager implements RaceSessionHost {
     }
   }
 
-  private markBgDrain(sessionId: string, onTimeout: () => void): void {
+  private markBgDrain(sessionId: string, onTimeout: () => void, onCancel?: () => void): void {
     if (this.awaitingBgDrain.has(sessionId)) return;
     const timer = setTimeout(() => {
       this.awaitingBgDrain.delete(sessionId);
       this.syncBgDrainOnGroup(sessionId, false);
       onTimeout();
     }, BG_DRAIN_MAX_WAIT_MS);
-    this.awaitingBgDrain.set(sessionId, timer);
+    this.awaitingBgDrain.set(sessionId, { timer, onCancel });
     this.syncBgDrainOnGroup(sessionId, true);
     log.info('race', 'role turn withheld pending background drain', { sessionId });
   }
 
   /** 摘挂起标记（并清超时定时器）；返回是否曾挂起（语义同原 Set.delete）。 */
   private unmarkBgDrain(sessionId: string, emitEvent = true): boolean {
-    const timer = this.awaitingBgDrain.get(sessionId);
-    if (!timer) return false;
-    clearTimeout(timer);
+    const entry = this.awaitingBgDrain.get(sessionId);
+    if (!entry) return false;
+    clearTimeout(entry.timer);
     this.awaitingBgDrain.delete(sessionId);
     this.syncBgDrainOnGroup(sessionId, false, emitEvent);
     return true;
@@ -560,6 +597,11 @@ export class RaceManager implements RaceSessionHost {
    *  排序（computeFamilyTimestamps），而本方法在阶段推进时被高频调用。 */
   isSessionAlive(sessionId: string): boolean {
     return this.sessions.hasSession(sessionId);
+  }
+
+  /** 会话是否仍在运行/阻塞或挂起等 drain —— 供 RaceOrchestrator 识别已与 pendingTurns 解耦的在飞回合。 */
+  isSessionBusy(sessionId: string): boolean {
+    return Boolean(this.sessions.isSessionBusy?.(sessionId)) || this.isAwaitingBgDrain(sessionId);
   }
 
   emit(raceId: string, event: RaceEvent): void {

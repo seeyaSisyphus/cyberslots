@@ -16,7 +16,7 @@ import { useEffect, useState } from 'react';
 
 import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
 import { preJudgeFailed, stageAccumulatedMs } from '@shared/race';
-import { isRaceRoleBackgroundPending, isRaceSessionBusy } from '@shared/raceMemberStatus';
+import { isRaceRoleBackgroundPending, isRaceRoleLiveBusy } from '@shared/raceMemberStatus';
 import {
   preJudgeVisible,
   raceLatestActivity,
@@ -114,17 +114,17 @@ function RacePitChip({
   const active = raceRoleActive(race, role, race.stage);
   const backgroundPending =
     !race.interrupted && isRaceRoleBackgroundPending(sessionId, race.bgDrainSessions, bgPending, bgTasks);
-  // 与 RaceLane 一致：会话已创建但 renderer 会话表尚未收录时先按忙碌
-  // 处理（列表刷新前防闪「已停止」）；idle 但有后台任务/awaitingBgDrain 同样维持忙碌。
+  // 与 RaceLane 一致：真实运行/待审批态即便 interrupted=true 也如实判忙；
+  // 重启未水合/空闲态在 interrupted 时收敛为 stopped。
   const busy =
     live &&
     active &&
     !!sessionId &&
-    isRaceSessionBusy(meta?.status, backgroundPending) &&
-    !race.interrupted;
+    isRaceRoleLiveBusy(meta?.status, backgroundPending, race.interrupted === true);
   const settling =
     live &&
     active &&
+    !race.interrupted &&
     !finished &&
     !!sessionId &&
     !busy &&

@@ -10,11 +10,11 @@
  */
 
 import type { RaceGroup } from '@shared/race';
-import { resolveRaceStats, stageAccumulatedMs } from '@shared/race';
+import { formatRaceStatsCost, resolveRaceStats, stageAccumulatedMs } from '@shared/race';
 import { raceStageKey, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
-import { fmtCost, fmtDurationPadded, fmtTokens } from '@shared/format';
+import { fmtDurationPadded, fmtTokens } from '@shared/format';
 import { useRaceNow } from './StageElapsed';
 
 
@@ -48,7 +48,7 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
               {' '}
               · {t('raceStatsTotalToken')} {fmtTokens(total.inputTokens + total.outputTokens)}
               （↑{fmtTokens(total.inputTokens)} / ↓{fmtTokens(total.outputTokens)}）· {t('raceStatsCost')}{' '}
-              {fmtCost(total.costUsd ?? 0, currency, cnyRate)}
+              {formatRaceStatsCost(total.costUsd, resolved.costPartial, currency, cnyRate)}
             </>
           )}
         </span>
@@ -93,7 +93,7 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
               <td className="py-1 text-right">{settled ? fmtTokens(s.cachedTokens ?? 0) : '—'}</td>
               <td className="py-1 text-right">{settled ? fmtTokens(s.inputTokens - (s.cachedTokens ?? 0)) : '—'}</td>
               <td className="py-1 text-right">{settled ? fmtTokens(s.outputTokens) : '—'}</td>
-              <td className="py-1 text-right tabular-nums">{settled ? fmtCost(s.costUsd ?? 0, currency, cnyRate) : '—'}</td>
+              <td className="py-1 text-right tabular-nums">{settled ? formatRaceStatsCost(s.costUsd, s.costPartial, currency, cnyRate) : '—'}</td>
             </tr>
           ))}
         </tbody>

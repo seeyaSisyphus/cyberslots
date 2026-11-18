@@ -23,7 +23,7 @@ import { PastedImageTray } from '../PastedImageTray';
 import { UserBubbleCompactContext } from '../stream/leaves/userBubbleCompactContext';
 import { sliceRepairRound } from '@shared/raceTranscript';
 import { sliceInheritedHistory, type RaceHandoverReceipt } from '@shared/raceContext';
-import { isRaceRoleBackgroundPending, isRaceSessionBusy } from '@shared/raceMemberStatus';
+import { isRaceRoleBackgroundPending, isRaceRoleLiveBusy } from '@shared/raceMemberStatus';
 import { fmtElapsed } from '@shared/format';
 import { findPendingRequest } from '../mission/SessionCard';
 
@@ -149,13 +149,18 @@ export default function RaceLane({
       ? Object.values(s.races).some((r) => !r.interrupted && r.stage !== 'done' && r.bgDrainSessions?.includes(sessionId))
       : false,
   );
+  const raceInterrupted = useRaceStore((s) =>
+    sessionId
+      ? Object.values(s.races).some((r) => r.interrupted === true && Object.values(r.sessions).includes(sessionId))
+      : false,
+  );
   const backgroundPending = bgDrain || isRaceRoleBackgroundPending(sessionId, undefined, bgPending, bgTasks);
-  const busy = running && !!sessionId && isRaceSessionBusy(status, backgroundPending);
+  const busy = running && !!sessionId && isRaceRoleLiveBusy(status, backgroundPending, raceInterrupted);
   const done = finished ?? !running;
   // 另一侧空窗：回合正常收笔（status→idle）与产物落盘（race.artifacts）
   // 是两条 IPC 链路，前者先到会闪一帧「已停止」再翻「已冲线」。正常
   // 收笔给一小段宽限期继续算忙碌；宽限内产物仍未落盘（真异常）才落停。
-  // 用户 ■ 中止（stopReason=cancelled）不进宽限，立即显示已停止。
+  // 用户 ■ 中止（stopReason=cancelled）或整场已打断（raceInterrupted）不进宽限，立即显示已停止。
   const lastStopReason = useMemo(() => {
     for (let i = scopedMessages.length - 1; i >= 0; i--) {
       const m = scopedMessages[i];
@@ -163,7 +168,7 @@ export default function RaceLane({
     }
     return undefined;
   }, [scopedMessages]);
-  const settling = running && !done && !busy && status === 'idle' && lastStopReason !== 'cancelled';
+  const settling = running && !raceInterrupted && !done && !busy && status === 'idle' && lastStopReason !== 'cancelled';
   const [graceBusy, setGraceBusy] = useState(false);
   useEffect(() => {
     if (!settling) {

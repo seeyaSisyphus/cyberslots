@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { EngineId } from './types';
 import type { RaceRoleConfig } from './race';
-import { allTuneableRoles, isWorkStage, raceAwaitingDecision, raceOutcome, raceResumeDirectly, raceTerminalNeedsAttention, readOnlyMode, resolveRaceStats, resolveRoleMode, roleStageAccumulatedMs, stageAccumulatedMs, tuneableRolesForStage, tuneRolePhase } from './race';
+import { allTuneableRoles, formatRaceStatsCost, isWorkStage, raceAwaitingDecision, raceOutcome, raceResumeDirectly, raceTerminalNeedsAttention, readOnlyMode, resolveRaceStats, resolveRoleMode, roleStageAccumulatedMs, stageAccumulatedMs, tuneableRolesForStage, tuneRolePhase } from './race';
 
 function cfg(engine: RaceRoleConfig['engine'], extra?: Partial<RaceRoleConfig>): RaceRoleConfig {
   return { engine, modelId: 'm', ...extra };
@@ -409,5 +409,39 @@ describe('roleStageAccumulatedMs & resolveRaceStats', () => {
       0,
     );
     expect(awaiting!.rows.map((r) => r.stage)).toEqual(['planning']);
+  });
+
+  it('resolveRaceStats 与 formatRaceStatsCost：未计价或历史 costUsd=0 显示「—」而非 ¥0；部分计价标「≥」', () => {
+    // 全部阶段未计价（含历史持久化落成 costUsd: 0 的行）：total.costUsd 为 undefined，格式化为 '—'
+    const allUnpriced = resolveRaceStats(
+      {
+        stage: 'done',
+        stats: {
+          planning: { durationMs: 10_000, inputTokens: 1000, outputTokens: 200 },
+          building: { durationMs: 20_000, inputTokens: 2000, outputTokens: 300, costUsd: 0 },
+        },
+      },
+      0,
+    );
+    expect(allUnpriced!.total.costUsd).toBeUndefined();
+    expect(allUnpriced!.costPartial).toBeUndefined();
+    expect(formatRaceStatsCost(allUnpriced!.total.costUsd, allUnpriced!.costPartial, 'cny', 7.2)).toBe('—');
+    expect(formatRaceStatsCost(0, false, 'usd', 7.2)).toBe('—');
+
+    // 部分阶段已计价 + 另一阶段有 token 但无费用 → total.costPartial=true 且格式化前缀 '≥'
+    const mixed = resolveRaceStats(
+      {
+        stage: 'done',
+        stats: {
+          planning: { durationMs: 10_000, inputTokens: 1000, outputTokens: 200, costUsd: 1.0 },
+          building: { durationMs: 20_000, inputTokens: 2000, outputTokens: 300, costUsd: 0 },
+        },
+      },
+      0,
+    );
+    expect(mixed!.total.costUsd).toBeCloseTo(1.0, 10);
+    expect(mixed!.costPartial).toBe(true);
+    expect(formatRaceStatsCost(mixed!.total.costUsd, mixed!.costPartial, 'usd', 7.2)).toBe('≥$1.00');
+    expect(formatRaceStatsCost(0.0001, true, 'usd', 7.2)).toBe('≥<$0.01');
   });
 });
