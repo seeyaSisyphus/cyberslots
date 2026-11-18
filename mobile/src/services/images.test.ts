@@ -1,7 +1,8 @@
 /**
  * @vitest-environment jsdom
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
+import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import type { LocalImage } from '../store/remoteStore';
 import {
@@ -12,6 +13,11 @@ import {
   IMAGE_SILENT_MAX_SIDE,
 } from './images';
 import { haptics } from './haptics';
+
+// 组件/服务文案已接入 i18n：jsdom 的 navigator.language 是 en-US，先把词典钉在中文再断言中文文案。
+beforeAll(() => {
+  useI18nStore.setState({ locale: 'zh' });
+});
 
 describe('addImageFiles - 草稿图片与自包含 DataURL 保留', () => {
   const origCreate = URL.createObjectURL;

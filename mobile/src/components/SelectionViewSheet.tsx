@@ -75,7 +75,7 @@ export function SelectionViewSheet({
         if (alive) setSel(r.selection);
       })
       .catch((err) => {
-        if (alive) setError(rpcErrorMessage(err, '读取快照失败'));
+        if (alive) setError(rpcErrorMessage(err, t('selectionLoadFailed')));
       })
       .finally(() => {
         if (alive) setLoading(false);
@@ -192,7 +192,7 @@ export function SelectionViewSheet({
       <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-            <BrandSpinner size={13} color="var(--accent)" /> 正在读取快照
+            <BrandSpinner size={13} color="var(--accent)" /> {t('selectionLoading')}
           </div>
         ) : error ? (
           <div className="py-8 text-center">

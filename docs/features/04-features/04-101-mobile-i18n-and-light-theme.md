@@ -71,3 +71,31 @@
 1. **类型检查**：`npm run typecheck`（主进程 + 渲染进程）与 `npx tsc --noEmit -p mobile/tsconfig.json` 全部零错误通过。
 2. **生产构建**：`npm run build`（桌面）与 `mobile/` 构建打包（图标生成 + Vite 压缩打包）全部通过。
 3. **全量单测**：全项目 123 个测试套件（1223 个测试用例）全部 PASS。
+
+---
+
+## 5. 2026-11-19 追加：双端英文界面零中文（手机端 + 桌面渲染层）与纯净门禁
+
+### ① 背景与判据（功能设计遗漏）
+
+用户贴手机端会话标题菜单截图：同一张菜单里 `Rename` / `Live view` / `Pin chat` 是英文，`工作区与目录` / `文件与变更` / `终端` / `新建定时任务` / `查看定时任务` / `用量统计` 是中文；要求「中文版里可以有英文，中文版不改；英文版里不能有中文，地毯式排查清理」。
+
+判据：**功能设计遗漏** —— 本模块此前只规划了「新增文案走 i18n 词典」，漏了「存量入口、异常提示与系统提示一律不得硬编码中文」这条收口；也没有任何门禁能发现英文界面里的中文。这类漏网在中文界面永远看不出来、不报错、不崩，只有英文用户会撞见，因此必然复发。
+
+### ② 落地细节
+
+- **手机端（258 键，`mobile/src/i18n/{zh,en,types}.ts` 四处齐备）**：会话标题菜单（`menuWorkspaceAndDirs` / `menuFilesAndChanges` / `menuTerminal` / `menuCreateCron` / `menuViewCron`）、目录浏览器（排序/视图/已选/确认/逐项勾选 aria）、定时任务弹层（表单字段/运行位置/附件/语音）、输入框与队列（排队/引导/撤回/离线队列/回填）、终端面板（设计说明/桌面终端/只读）、工作区文件与预览编辑、归档清理、用量统计、工作流行条，以及各页 toast 与 aria-label。
+- **桌面渲染层（71 键：`i18n/domains/files.ts` +25、`misc.ts` +46）**：文件夹选择器（排序/视图/已选/确认/命令式 `Tip` 文案）、工作流 Rail、设置页、全局搜索、权限与合流面板；`chatStore` 系统提示（切引擎/切模型/设置子代理模型/权限模式/计划模式失败）、`withIpcTimeout` 超时文案（`ipcTimeout` 带 `{label}` 参数）与「继续」发送文案（`continuePrompt`）。
+- **en 词典残留与标点分流**：`raceSeedTipWhy` 中残留的「约束与不做的事」改为英文小节名；`langZh` 在英文界面显示 `Chinese (Simplified)`（中文界面仍「简体中文」）；`composerNewRace` 的全角 `＋` 改 ASCII `+`；新增 `punctColon` / `punctParenOpen` / `punctParenClose` / `punctQuoteOpen` / `punctQuoteClose` / `punctListSep` / `punctSemicolon`，让「」（）；、：在英文界面按 ASCII 渲染、中文界面保持全角原样。
+- **机器门禁（`test/i18nEnglishPurity.test.ts`，5 例）**：① 手机端 en 词典零 CJK；② 桌面逐 domain en 词典零 CJK；③ 双端 JSX 文本与可见属性（`title` / `placeholder` / `aria-label` / `alt` / `label` 等）零硬编码中文；④ 命令式 DOM 写入（`chip.title = …`）同口径；⑤ 内置浏览器 popup 自带小词典的 `en` 分支零 CJK。唯一例外是 `lang === 'zh' ? … : …` 这类显式语言分支（中文版专用支）。注释、日志、发给 AI 的提示词、正则、className / data-testid / localStorage key 不在扫描面内。
+- **纪律**：中文文案逐字未改（`mobile/src/i18n/zh.ts` 零删除，桌面域文件仅改 en 侧三行）；占位符两端一致（`test/i18nParity.test.ts` 守）；组件文案一律走 `useT()`，非 React 模块（store / services / 命令式 DOM）走模块级 `translate()`。
+
+### ③ 验证结果
+
+1. 手机端全量：`npx vitest run mobile/src` —— **300 文件 / 2274 例全绿**（含目录浏览器、用量统计等原先断言中文文案的用例改为先钉住 `zh` 词典再断言）。
+2. 桌面改动面定向：**64 文件 / 377 例全绿**。
+3. `test/i18nParity.test.ts` + `test/i18nEnglishPurity.test.ts` —— **11 例全绿**。
+4. `npm run typecheck:web`（含 hooks / ui / reuse 等全链守卫）、`typecheck:mobile`、`typecheck:tests` 通过；复扫 `mobile/src` 与 `src/renderer/src` 用户可见位置 0 命中。
+5. 按契约 417 **未跑全量**；**待用户实测**：English 下会话标题菜单应全英文（`Workspace & folders` / `Files & changes` / `Terminal` / `New scheduled task` / `View scheduled tasks` / `Usage Statistics`），目录浏览器、定时任务、终端、工作区文件同步确认；中文界面文案逐字不变。
+
+> **行为口诀**：**「中文版一字不动，英文版一个汉字不留；新文案四处齐备，门禁只放行显式语言分支」**。

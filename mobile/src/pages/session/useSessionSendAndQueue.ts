@@ -287,11 +287,11 @@ export function useSessionSendAndQueue({
     const draftIssue = imageDraftIssue(imgs ?? [], session.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
     if (draftIssue) {
       if (!silentError) {
-        if (draftIssue === 'processing') showToast('图片处理中，请稍候');
+        if (draftIssue === 'processing') showToast(t('imgProcessing'));
         else if (draftIssue === 'count') {
-          showToast(isZh ? `最多 ${imageLimitForEngine(session.engine)} 张` : `Max ${imageLimitForEngine(session.engine)}`);
+          showToast(t('imgMaxCount', { n: imageLimitForEngine(session.engine) }));
         } else {
-          showToast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
+          showToast(t('imgTooLarge'));
         }
       }
       return { ok: false, code: -32602 };
@@ -381,7 +381,7 @@ export function useSessionSendAndQueue({
       });
       const code = err instanceof RpcError ? err.code : undefined;
       if (!silentError) {
-        if (code === 4003) showToast('会话已关闭');
+        if (code === 4003) showToast(t('sessionClosed'));
         else if (code === -32602 && err instanceof RpcError && err.message.includes('file_attachment')) {
           const bad = (err as { data?: { path?: unknown } }).data?.path;
           const shown = typeof bad === 'string' && bad ? bad : (files?.[0] ?? '');
@@ -389,11 +389,11 @@ export function useSessionSendAndQueue({
         } else if (code === -32602 && err instanceof RpcError && err.message.includes('attachment')) {
           showToast(attachmentSendErrorMessage(err.message));
         } else if (code === -32602 && err instanceof RpcError && err.message.includes('text too long')) {
-          showToast(isZh ? '内容过长，超出单条消息上限' : 'Message too long');
+          showToast(t('messageTooLong'));
         } else if (code === -32602 && err instanceof RpcError && err.message.includes('frame_too_large')) {
-          showToast(isZh ? '内容过大，请分两条发送' : 'Message too large — split it up');
+          showToast(t('messageTooLarge'));
         } else if (code !== 4009) {
-          showToast('发送失败，请重试'); // 4009 由调用方转排队
+          showToast(t('sendFailed')); // 4009 由调用方转排队
         }
       }
       return { ok: false, code, nonce };
@@ -441,11 +441,11 @@ export function useSessionSendAndQueue({
     const selRefs = toRemoteSelectionRefs(sels, lang);
     const goalIssue = imageDraftIssue(imgs, session?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
     if (goalIssue) {
-      if (goalIssue === 'processing') showToast('图片处理中，请稍候');
+      if (goalIssue === 'processing') showToast(t('imgProcessing'));
       else if (goalIssue === 'count') {
-        showToast(isZh ? `最多 ${imageLimitForEngine(session?.engine)} 张` : `Max ${imageLimitForEngine(session?.engine)}`);
+        showToast(t('imgMaxCount', { n: imageLimitForEngine(session?.engine) }));
       } else {
-        showToast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
+        showToast(t('imgTooLarge'));
       }
       return;
     }
@@ -493,16 +493,16 @@ export function useSessionSendAndQueue({
       setPending((p) => p.filter((x) => x.id !== localId)); // 失败撤下乐观气泡
       const code = err instanceof RpcError ? err.code : undefined;
       if (code === 4009) {
-        if (enqueueLocal(text, imgs, undefined, true, files, docPayload, sels)) showToast('会话正忙 · 已加入队列');
+        if (enqueueLocal(text, imgs, undefined, true, files, docPayload, sels)) showToast(t('queuedBusy'));
         else restoreDraftClean(text, imgs, files, docPayload, sels);
       } else if (code === -32000 || code === undefined) {
-        if (enqueueLocal(text, imgs, { retryNonce: nonce }, true, files, docPayload, sels)) showToast('连接不稳定 · 已加入队列');
+        if (enqueueLocal(text, imgs, { retryNonce: nonce }, true, files, docPayload, sels)) showToast(t('queuedUnstable'));
         else restoreDraftClean(text, imgs, files, docPayload, sels);
       } else {
         restoreDraftClean(text, imgs, files, docPayload, sels);
         if (goalCapable) setGoalMode(true);
-        if (code === 4003) showToast('会话已关闭');
-        else showToast(err instanceof RpcError && err.message ? err.message.slice(0, 100) : (isZh ? '目标创建失败，请重试' : 'Failed to set goal'));
+        if (code === 4003) showToast(t('sessionClosed'));
+        else showToast(err instanceof RpcError && err.message ? err.message.slice(0, 100) : t('goalCreateFailed'));
       }
     } finally {
       setSending(false);
@@ -528,10 +528,10 @@ export function useSessionSendAndQueue({
     );
     if (!r.ok) {
       if (r.code === 4009) {
-        if (enqueueLocal(text, imgs, undefined, undefined, files, docPayload, sels)) showToast('会话正忙 · 已加入队列');
+        if (enqueueLocal(text, imgs, undefined, undefined, files, docPayload, sels)) showToast(t('queuedBusy'));
         else restoreDraftClean(text, imgs, files, docPayload, sels);
       } else if (r.code === -32000 || r.code === undefined) {
-        if (enqueueLocal(text, imgs, { retryNonce: r.nonce }, undefined, files, docPayload, sels)) showToast('连接不稳定 · 已加入队列');
+        if (enqueueLocal(text, imgs, { retryNonce: r.nonce }, undefined, files, docPayload, sels)) showToast(t('queuedUnstable'));
         else restoreDraftClean(text, imgs, files, docPayload, sels);
       } else {
         restoreDraftClean(text, imgs, files, docPayload, sels);
@@ -550,11 +550,11 @@ export function useSessionSendAndQueue({
     }
     const draftIssue = imageDraftIssue(images, session.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
     if (draftIssue) {
-      if (draftIssue === 'processing') showToast('图片处理中，请稍候');
+      if (draftIssue === 'processing') showToast(t('imgProcessing'));
       else if (draftIssue === 'count') {
-        showToast(isZh ? `最多 ${imageLimitForEngine(session.engine)} 张` : `Max ${imageLimitForEngine(session.engine)}`);
+        showToast(t('imgMaxCount', { n: imageLimitForEngine(session.engine) }));
       } else {
-        showToast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
+        showToast(t('imgTooLarge'));
       }
       return;
     }
@@ -574,7 +574,7 @@ export function useSessionSendAndQueue({
     if (connState !== 'ready') {
       if (!enqueueLocal(text, images, undefined, asGoal, fileChips, docPayload, sels)) return;
       clearDrafts();
-      showToast('未连接 · 已加入本机队列');
+      showToast(t('queuedLocal'));
       return;
     }
     if (queueBusy && !(asGoal && goalLiveEdit)) {
@@ -615,7 +615,7 @@ export function useSessionSendAndQueue({
           },
           sendTimeoutMs(atts, 20_000, text),
         );
-        showToast('已加入队列 · 桌面同步可见');
+        showToast(t('queuedSynced'));
       } catch (err) {
         removeQueued(sessionId, clientId);
         const code = err instanceof RpcError ? err.code : undefined;
@@ -624,16 +624,16 @@ export function useSessionSendAndQueue({
           else void sendDirect(text, { quiet: true });
         } else if (code === 4003) {
           restoreDraftClean(text, imgs, files, docPayload, sels);
-          showToast('会话已关闭');
+          showToast(t('sessionClosed'));
         } else if (code === 4009) {
           restoreDraftClean(text, imgs, files, docPayload, sels);
-          showToast('会话正在回退，请稍候再试');
+          showToast(t('revertingRetry'));
         } else {
           const uncertain = code === -32000 || code === undefined;
           if (!enqueueLocal(text, imgs, uncertain ? { retryNonce: crypto.randomUUID(), fallbackForClientId: clientId } : undefined, asGoal, files, docPayload, sels)) {
             restoreDraftClean(text, imgs, files, docPayload, sels);
           } else {
-            showToast('已加入本机队列 · 回合结束自动发送');
+            showToast(t('queuedLocalAutoSend'));
           }
         }
       } finally {
@@ -751,7 +751,7 @@ export function useSessionSendAndQueue({
               );
             }
           }
-          showToast(r.code === 4003 ? '会话已关闭，内容已回填输入框' : t('attachmentResendBlocked'));
+          showToast(r.code === 4003 ? t('closedDraftRestored') : t('attachmentResendBlocked'));
           return;
         }
         if (head.synced) {
@@ -759,7 +759,7 @@ export function useSessionSendAndQueue({
         } else {
           restoreFailedLocalQueueItem(reqSessionId, head);
         }
-        if (r.code !== 4009 && attempts <= 1) showToast('队首发送失败，稍后重试');
+        if (r.code !== 4009 && attempts <= 1) showToast(t('queueHeadFailed'));
       });
     };
     if (!head.retryNonce) {
@@ -836,7 +836,7 @@ export function useSessionSendAndQueue({
   const deleteQueuedItem = async (q: QueuedMessage): Promise<void> => {
     haptics.impact('light');
     if (q.synced && connState !== 'ready') {
-      showToast('未连接，无法同步删除');
+      showToast(t('offlineDeleteSync'));
       return;
     }
     deletedQueueIdsRef.current.add(q.id);
@@ -845,7 +845,7 @@ export function useSessionSendAndQueue({
     try {
       await client.call('session.removeQueued', { sessionId, id: q.id });
     } catch {
-      showToast('删除未能同步到桌面');
+      showToast(t('deleteSyncFailed'));
       void refreshQueuedSnapshot();
     }
   };
@@ -854,7 +854,7 @@ export function useSessionSendAndQueue({
   const editQueuedItem = (q: QueuedMessage): void => {
     haptics.impact('light');
     if (q.synced && connState !== 'ready') {
-      showToast('未连接，无法同步编辑');
+      showToast(t('offlineEditSync'));
       return;
     }
     const fileRefs = workspaceFileRefs(q.fileAttachments) ?? [];
@@ -876,7 +876,7 @@ export function useSessionSendAndQueue({
       );
     } else {
       setImages([]);
-      if (q.imageCount) showToast('图片附件保留在桌面队列中，仅回填了正文');
+      if (q.imageCount) showToast(t('imageKeptInQueue'));
     }
     restoreQueuedDocuments(q.documentDatas, q.documentCount, setDocs, showToast);
     void deleteQueuedItem(q);
@@ -892,7 +892,7 @@ export function useSessionSendAndQueue({
       const list = useRemoteStore.getState().queues[sessionId] ?? [];
       const from = list.findIndex((x) => x.id === q.id);
       if (from <= 0) {
-        showToast('当前引擎不支持即时引导；已在队首，本轮结束后自动发送');
+        showToast(t('steerUnsupportedQueued'));
         return;
       }
       moveQueued(sessionId, from, 0);
@@ -903,7 +903,7 @@ export function useSessionSendAndQueue({
           void refreshQueuedSnapshot();
         }
       }
-      showToast(connState === 'ready' ? '已插队到队首，本轮结束后自动发送' : '未连接 · 已插队到队首');
+      showToast(connState === 'ready' ? t('jumpedToHead') : t('offlineJumpedHead'));
       return;
     }
     setSteeringId(q.id);
@@ -911,7 +911,7 @@ export function useSessionSendAndQueue({
     try {
       if (q.synced) {
         await client.call<RemoteSteerQueuedResult>('session.steerQueued', { sessionId, id: q.id, text: q.text, synced: true }, 120_000);
-        showToast('已请求引导');
+        showToast(t('steerRequested'));
         void refreshQueuedSnapshot();
         return;
       }
@@ -920,7 +920,7 @@ export function useSessionSendAndQueue({
         const from = list.findIndex((x) => x.id === q.id);
         if (from > 0) moveQueued(sessionId, from, 0);
         setQueuedSteering(sessionId, q.id, false, false);
-        showToast('未连接 · 已插队到队首');
+        showToast(t('offlineJumpedHead'));
         return;
       }
       const attachments = mergeAttachmentPayload(q.imageDatas, q.documentDatas);
@@ -934,23 +934,23 @@ export function useSessionSendAndQueue({
       if (r?.steered) {
         dispatchedIdsRef.current.add(q.id);
         removeQueued(sessionId, q.id);
-        showToast('已注入当前任务');
+        showToast(t('steerInjected'));
       } else {
         setQueuedSteering(sessionId, q.id, false, false);
         const list = useRemoteStore.getState().queues[sessionId] ?? [];
         const from = list.findIndex((x) => x.id === q.id);
         if (from > 0) {
           moveQueued(sessionId, from, 0);
-          showToast('已插队到队首，本轮结束后自动发送');
+          showToast(t('jumpedToHead'));
         } else {
-          showToast('当前引擎不支持即时引导；已在队首，本轮结束后自动发送');
+          showToast(t('steerUnsupportedQueued'));
         }
       }
     } catch (err) {
       const rpcPending = q.synced && err instanceof RpcError && err.code === -32000 && err.message === 'timeout';
       if (!rpcPending) setQueuedSteering(sessionId, q.id, false);
       if (rpcPending) {
-        showToast('已请求引导');
+        showToast(t('steerRequested'));
         void refreshQueuedSnapshot();
       } else if (err instanceof RpcError && err.code === 4005) {
         const reqSessionId = sessionId;
@@ -965,11 +965,11 @@ export function useSessionSendAndQueue({
             restoreFailedLocalQueueItem(reqSessionId, q);
           }
         });
-        showToast('会话空闲 · 已直接发送');
+        showToast(t('sentDirectly'));
       } else if (err instanceof RpcError && err.code === 4009) {
-        showToast('会话正在回退，请稍候再试');
+        showToast(t('revertingRetry'));
       } else {
-        showToast('引导失败，请重试');
+        showToast(t('steerFailed'));
         void refreshQueuedSnapshot();
       }
     } finally {
@@ -992,19 +992,19 @@ export function useSessionSendAndQueue({
       const result = r?.result;
       if (result === 'cancelled') {
         setQueuedSteering(sessionId, q.id, false, false);
-        showToast('已撤回引导，已回到队列');
+        showToast(t('steerWithdrawn'));
       } else if (result === 'consumed') {
-        showToast('已进入当前回合，无法撤回');
+        showToast(t('steerInTurn'));
       } else if (result === 'unsupported') {
-        showToast('当前引擎不支持撤回引导');
+        showToast(t('steerWithdrawUnsupported'));
         void refreshQueuedSnapshot();
       } else {
-        showToast('撤回失败，请稍后重试');
+        showToast(t('steerWithdrawFailed'));
         void refreshQueuedSnapshot();
       }
     } catch (err) {
-      if (err instanceof RpcError && err.code === 4009) showToast('会话正在回退，请稍候再试');
-      else showToast('撤回失败，请稍后重试');
+      if (err instanceof RpcError && err.code === 4009) showToast(t('revertingRetry'));
+      else showToast(t('steerWithdrawFailed'));
       void refreshQueuedSnapshot();
     } finally {
       setCancellingId(null);

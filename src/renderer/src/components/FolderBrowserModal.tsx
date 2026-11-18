@@ -11,6 +11,7 @@ import { useLayerEscape } from '../layers/useLayerEscape';
 import { useLayerTransition } from '../layers/useLayerTransition';
 import { MODAL_DURATION } from '../hooks/useOverlayTransition';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
+import { useT, type MsgKey } from '../i18n';
 
 export interface FolderBrowserModalProps {
   open: boolean;
@@ -27,11 +28,11 @@ export type FolderSortMode = 'name-asc' | 'name-desc' | 'mtime-desc' | 'mtime-as
 const STORAGE_VIEW_KEY = 'cyberslots:folder-browser:view';
 const STORAGE_SORT_KEY = 'cyberslots:folder-browser:sort';
 
-const SORT_OPTIONS: Array<{ id: FolderSortMode; label: string }> = [
-  { id: 'name-asc', label: '名称 (A 到 Z)' },
-  { id: 'name-desc', label: '名称 (Z 到 A)' },
-  { id: 'mtime-desc', label: '修改时间 (从新到旧)' },
-  { id: 'mtime-asc', label: '修改时间 (从旧到新)' },
+const SORT_OPTIONS: Array<{ id: FolderSortMode; labelKey: MsgKey }> = [
+  { id: 'name-asc', labelKey: 'folderBrowserSortNameAsc' },
+  { id: 'name-desc', labelKey: 'folderBrowserSortNameDesc' },
+  { id: 'mtime-desc', labelKey: 'folderBrowserSortMtimeDesc' },
+  { id: 'mtime-asc', labelKey: 'folderBrowserSortMtimeAsc' },
 ];
 const readSavedView = (): FolderViewMode => {
   try {
@@ -59,6 +60,7 @@ export function FolderBrowserModal({
   title,
   multi = true,
 }: FolderBrowserModalProps): JSX.Element | null {
+  const t = useT();
   const { mounted, stage } = useLayerTransition(open, MODAL_DURATION);
 
   const [listing, setListing] = useState<RemoteFsListing | null>(null);
@@ -113,7 +115,7 @@ export function FolderBrowserModal({
       .then(setListing)
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
-        setError(msg || '读取失败');
+        setError(msg || t('readFailed'));
       })
       .finally(() => setLoading(false));
   }, []);
@@ -213,14 +215,14 @@ export function FolderBrowserModal({
           <div className="flex items-center gap-2">
             <FolderPlus size={16} className="shrink-0 text-accent" />
             <span className="text-[14px] font-semibold text-ink">
-              {title || '选择文件夹'}
+              {title || t('selectFolder')}
             </span>
           </div>
-          <Tip content="关闭">
+          <Tip content={t('close')}>
             <button
               onClick={onClose}
               className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
-              aria-label="关闭"
+              aria-label={t('close')}
             >
               <X size={16} />
             </button>
@@ -229,11 +231,11 @@ export function FolderBrowserModal({
 
         {/* 导航面包屑 */}
         <div className="flex items-center gap-2 px-5 pb-3 pt-1">
-          <Tip content="此电脑（盘符列表）">
+          <Tip content={t('folderBrowserThisPcTitle')}>
             <button
               type="button"
               aria-disabled={loading || atRoots}
-              aria-label="此电脑（盘符列表）"
+              aria-label={t('folderBrowserThisPcTitle')}
               onClick={() => {
                 // '' 哨兵 = 显式回根层（与首开缺省不同：首开缺省跟随「起始位置」设置）。
                 if (!loading && !atRoots) load('');
@@ -245,7 +247,7 @@ export function FolderBrowserModal({
               <Monitor size={15} />
             </button>
           </Tip>
-          <Tip content="上级目录">
+          <Tip content={t('folderBrowserUp')}>
             <button
               type="button"
               aria-disabled={loading || !listing?.parent}
@@ -264,13 +266,13 @@ export function FolderBrowserModal({
               className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-line bg-bg-panel px-3 py-1.5 font-mono text-[12px]"
               style={{ color: atRoots ? 'var(--ink-faint)' : 'var(--ink)' }}
             >
-              <span className="truncate">{listing == null ? '…' : atRoots ? '此电脑' : listing.path}</span>
+              <span className="truncate">{listing == null ? '…' : atRoots ? t('folderBrowserThisPc') : listing.path}</span>
               {loading && <BrandSpinner size={12} color="var(--accent)" />}
             </div>
           </Tip>
 
           {/* 排序下拉触发按钮 */}
-          <Tip content="排序方式">
+          <Tip content={t('folderBrowserSortBy')}>
             <button
               ref={sortBtnRef}
               type="button"
@@ -280,13 +282,13 @@ export function FolderBrowserModal({
                   ? 'border-accent/50 bg-accent/10 text-accent font-medium'
                   : 'border-line bg-bg-panel text-ink-soft hover:bg-bg-hover hover:text-ink'
               }`}
-              aria-label="排序方式"
+              aria-label={t('folderBrowserSortBy')}
             >
               <ArrowUpDown size={14} />
             </button>
           </Tip>
           {/* 视图切换按钮（大图标 / 详细信息） */}
-          <Tip content={viewMode === 'grid' ? '切换为详细信息' : '切换为大图标'}>
+          <Tip content={viewMode === 'grid' ? t('switchToDetails') : t('switchToLargeIcons')}>
             <button
               type="button"
               onClick={() => {
@@ -299,7 +301,7 @@ export function FolderBrowserModal({
                 }
               }}
               className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line bg-bg-panel text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95"
-              aria-label={viewMode === 'grid' ? '详细信息视图' : '大图标视图'}
+              aria-label={viewMode === 'grid' ? t('detailsView') : t('largeIconsView')}
             >
               {viewMode === 'grid' ? <List size={14} /> : <LayoutGrid size={14} />}
             </button>
@@ -310,7 +312,7 @@ export function FolderBrowserModal({
         <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-2">
           {loading && listing == null && (
             <div className="flex items-center justify-center gap-2 py-16 text-ui text-ink-faint">
-              <BrandSpinner size={14} color="var(--accent)" /> 正在读取…
+              <BrandSpinner size={14} color="var(--accent)" /> {t('folderBrowserLoading')}
             </div>
           )}
 
@@ -321,14 +323,14 @@ export function FolderBrowserModal({
                 className="rounded-lg border border-line bg-bg-panel px-3 py-1.5 text-ui transition hover:bg-bg-hover"
                 onClick={() => load(listing?.path || undefined)}
               >
-                重试
+                {t('retry')}
               </button>
             </div>
           )}
 
           {!loading && !error && listing && listing.dirs.length === 0 && (
             <div className="rounded-xl px-4 py-12 text-center text-ui text-ink-faint">
-              没有子文件夹了
+              {t('folderBrowserEmpty')}
             </div>
           )}
 
@@ -358,11 +360,11 @@ export function FolderBrowserModal({
                           aria-label={
                             multi
                               ? isSelected
-                                ? `取消勾选 ${d.name}`
-                                : `勾选 ${d.name}`
+                                ? t('folderBrowserUncheck', { name: d.name })
+                                : t('folderBrowserCheck', { name: d.name })
                               : isSelected
-                                ? `取消选择 ${d.name}`
-                                : `选择 ${d.name}`
+                                ? t('folderBrowserDeselect', { name: d.name })
+                                : t('folderBrowserSelect', { name: d.name })
                           }
                           className="absolute left-1.5 top-1.5 z-10 flex size-6 items-center justify-center rounded-md transition-transform active:scale-90"
                         >
@@ -390,7 +392,7 @@ export function FolderBrowserModal({
                         </button>
 
                         {/* 卡片下钻主体 */}
-                        <Tip content={d.name + (d.mtime ? `\n修改时间：${formatMtime(d.mtime)}` : '')}>
+                        <Tip content={d.name + (d.mtime ? t('modifiedAt', { time: formatMtime(d.mtime) }) : '')}>
                           <button
                             type="button"
                             disabled={loading}
@@ -436,11 +438,11 @@ export function FolderBrowserModal({
                           aria-label={
                             multi
                               ? isSelected
-                                ? `取消勾选 ${d.name}`
-                                : `勾选 ${d.name}`
+                                ? t('folderBrowserUncheck', { name: d.name })
+                                : t('folderBrowserCheck', { name: d.name })
                               : isSelected
-                                ? `取消选择 ${d.name}`
-                                : `选择 ${d.name}`
+                                ? t('folderBrowserDeselect', { name: d.name })
+                                : t('folderBrowserSelect', { name: d.name })
                           }
                           className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-transform active:scale-90"
                         >
@@ -506,14 +508,14 @@ export function FolderBrowserModal({
           <div className="mx-5 mb-2 flex max-h-[36vh] flex-col rounded-2xl border border-line bg-bg-panel p-3 shadow-xl">
             <div className="flex items-center justify-between pb-2">
               <span className="text-[12px] font-semibold text-ink">
-                已选文件夹 ({cart.size})
+                {t('folderBrowserSelectedCount', { n: cart.size })}
               </span>
               <button
                 type="button"
                 onClick={clearCart}
                 className="rounded-lg px-2 py-0.5 text-[11px] text-ink-faint transition hover:text-err"
               >
-                清空
+                {t('clear')}
               </button>
             </div>
             <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-0.5 scroll-quiet">
@@ -531,11 +533,11 @@ export function FolderBrowserModal({
                       <div className="truncate font-mono text-[10.5px] text-ink-faint">{item.path}</div>
                     </Tip>
                   </div>
-                  <Tip content="移除">
+                  <Tip content={t('removeItem')}>
                     <button
                       type="button"
                       onClick={(e) => removeFromCart(item.path, e)}
-                      aria-label={`移除 ${item.name}`}
+                      aria-label={t('removeNamed', { name: item.name })}
                       className="flex size-6 shrink-0 items-center justify-center rounded-lg text-ink-faint transition hover:text-ink active:scale-90"
                     >
                       <X size={13} />
@@ -558,7 +560,7 @@ export function FolderBrowserModal({
                 <span className="flex size-4 shrink-0 items-center justify-center rounded-full bg-accent text-[10px] font-bold text-bg">
                   {cart.size}
                 </span>
-                <span>已选文件夹</span>
+                <span>{t('folderBrowserSelected')}</span>
                 <ChevronUp
                   size={13}
                   className={`shrink-0 text-ink-faint transition-transform duration-200 ${
@@ -572,14 +574,14 @@ export function FolderBrowserModal({
                   onClick={onClose}
                   className="rounded-lg px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
                 >
-                  取消
+                  {t('cancel')}
                 </button>
                 <button
                   type="button"
                   onClick={handleConfirm}
                   className="rounded-lg bg-ink px-4 py-1.5 text-ui font-medium text-bg transition hover:opacity-85 active:scale-95"
                 >
-                  确认选择 ({cart.size})
+                  {t('folderBrowserConfirmCount', { n: cart.size })}
                 </button>
               </div>
             </>
@@ -588,11 +590,11 @@ export function FolderBrowserModal({
               <Tip content={selectedDir?.path || listing?.path} onlyOverflow disabled={!selectedDir && !listing?.path}>
                 <div className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint">
                   {selectedDir ? (
-                    <span className="font-medium text-accent">已选: {selectedDir.name}</span>
+                    <span className="font-medium text-accent">{t('folderBrowserSelectedName', { name: selectedDir.name })}</span>
                   ) : canPick ? (
-                    `当前: ${listing!.path}`
+                    t('currentPath', { path: listing!.path })
                   ) : (
-                    '双击或点右侧进入目标文件夹'
+                    t('doubleClickToEnter')
                   )}
                 </div>
               </Tip>
@@ -602,7 +604,7 @@ export function FolderBrowserModal({
                   onClick={onClose}
                   className="rounded-lg px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
                 >
-                  取消
+                  {t('cancel')}
                 </button>
                 <button
                   type="button"
@@ -610,7 +612,7 @@ export function FolderBrowserModal({
                   onClick={handleConfirm}
                   className="rounded-lg bg-ink px-4 py-1.5 text-ui font-medium text-bg transition hover:opacity-85 disabled:opacity-40"
                 >
-                  {selectedDir ? `选择 "${selectedDir.name}"` : '选择此文件夹'}
+                  {selectedDir ? t('selectNamed', { name: selectedDir.name }) : t('selectThisFolder')}
                 </button>
               </div>
             </>
@@ -642,7 +644,7 @@ export function FolderBrowserModal({
               }`}
             >
               <div className="px-2.5 py-1 text-[10.5px] font-semibold tracking-wider text-ink-faint uppercase">
-                排序方式
+                {t('folderBrowserSortBy')}
               </div>
               {SORT_OPTIONS.map((opt) => {
                 const active = sortMode === opt.id;
@@ -664,7 +666,7 @@ export function FolderBrowserModal({
                         : 'text-ink hover:bg-bg-hover hover:text-ink'
                     }`}
                   >
-                    <span>{opt.label}</span>
+                    <span>{t(opt.labelKey)}</span>
                     {active && <Check size={13} className="shrink-0 text-accent" />}
                   </button>
                 );

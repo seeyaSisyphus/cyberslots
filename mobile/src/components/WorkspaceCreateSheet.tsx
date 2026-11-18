@@ -342,7 +342,7 @@ export function WorkspaceCreateSheet({
                 style={{ background: 'var(--bg-panel)', color: 'var(--accent)', opacity: busy ? 0.5 : 1 }}
               >
                 <span className="flex h-5 w-5 items-center justify-center rounded-full pb-0.5 text-[15px] leading-none text-white" style={{ background: 'var(--accent)' }}>
-                  ＋
+                  +
                 </span>
                 {t('workspaceAddFolder')}
               </button>

@@ -6,6 +6,7 @@
  */
 import { Component, type ReactNode } from 'react';
 
+import { translate } from '../i18n';
 import { recordError } from '../log/bootTrace';
 import { mlog } from '../log/logger';
 
@@ -38,10 +39,10 @@ export default class ErrorBoundary extends Component<Props, State> {
       return (
         <div className="flex h-full flex-col items-center justify-center gap-3 bg-bg px-8 text-center">
           <div className="text-sm font-semibold" style={{ color: 'var(--ink)' }}>
-            页面显示异常
+            {translate('pageCrashTitle')}
           </div>
           <pre className="max-h-48 max-w-2xl overflow-auto whitespace-pre-wrap break-all rounded-lg border border-line bg-bg-panel px-4 py-3 font-mono text-[12px] text-ink-soft">
-            {this.state.error.message || '未知错误'}
+            {this.state.error.message || translate('unknownError')}
           </pre>
           <button
             onClick={() => {
@@ -50,7 +51,7 @@ export default class ErrorBoundary extends Component<Props, State> {
             }}
             className="rounded-lg border border-line bg-bg px-4 py-1.5 text-[12px] text-ink-soft"
           >
-            返回首页
+            {translate('backToHomePage')}
           </button>
         </div>
       );

@@ -281,7 +281,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       return el ? { start: el.selectionStart, end: el.selectionEnd } : null;
     },
     onError: (message, phase) => {
-      showToast(message || (phase === 'start' ? '无法启动语音识别，请检查麦克风权限' : '语音识别出错'));
+      showToast(message || (phase === 'start' ? t('sttStartFailed') : t('sttError')));
     },
   });
   const trackCaret = useCallback(
@@ -1069,7 +1069,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       // eslint-disable-next-line react-hooks/exhaustive-deps
       [shown, session?.status, turnBusy, sending, enqueuing, tailLoaded, items.length],
     ),
-    tailLabel = enqueuing ? '排队中…' : sending ? '派发中…' : 'Working…',
+    tailLabel = enqueuing ? t('queueingTail') : sending ? t('dispatchingTail') : 'Working…',
     tailVis = useEnterLeave(tailVisible, 50);
   const prevTailRef = useRef({ open: tailState.open, visible: tailVisible });
   useLayoutEffect(() => {
@@ -1107,8 +1107,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       client
         .call<SessionLocateResult>('session.locate', { sessionId }, 10_000)
         .then((r) => {
-          if (r.found && r.reason === 'archived') setMissingNote('该会话已归档，请在电脑端还原后查看');
-          else if (r.found && r.reason) setMissingNote('该会话暂不支持在手机查看');
+          if (r.found && r.reason === 'archived') setMissingNote(t('archivedOnDesktop'));
+          else if (r.found && r.reason) setMissingNote(t('unsupportedOnMobile'));
         })
         .catch(() => undefined);
     }, 4000);
@@ -1232,7 +1232,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 <Clock size={12} />
               </RailIconSlot>
               <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-                等待发送 {shownQueue.length}
+                {t('waitingToSend', { n: shownQueue.length })}
               </span>
               {!queueExpanded && shownQueue[0] && (
                 <span className="min-w-0 max-w-[50%] truncate text-ink-soft">{shownQueue[0].text}</span>
@@ -1454,7 +1454,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           <BrandHero size={56} />
         </div>
         <span className="hero-in text-[12px]" style={{ animationDelay: '120ms' }}>
-          {connState === 'ready' ? '正在同步会话…' : '正在连接桌面…'}
+          {connState === 'ready' ? t('connSyncingSessions') : t('connWaitingDesktop')}
         </span>
       </div>
     );
@@ -1597,10 +1597,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   >
                     {loadingOlder ? (
                       <>
-                        <BrandSpinner size={11} color="var(--accent)" /> 正在加载历史消息…
+                        <BrandSpinner size={11} color="var(--accent)" /> {t('loadingHistory')}
                       </>
                     ) : (
-                      <span>↑ 上滑或点击加载更早消息</span>
+                      <span>{t('loadEarlierHint')}</span>
                     )}
                   </button>
                 </div>

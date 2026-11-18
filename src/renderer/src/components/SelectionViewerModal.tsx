@@ -326,7 +326,7 @@ export default function SelectionViewerModal({
             )}
           </div>
           <div className="flex items-center gap-3">
-            <span>Esc 关闭</span>
+            <span>{t('escClose')}</span>
           </div>
         </div>
       </div>

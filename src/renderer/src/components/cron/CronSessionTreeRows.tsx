@@ -142,7 +142,7 @@ export function CronSessionRowFrame({
       {node.hasChildren ? (
         <SessionBranchChevron
           collapsed={childrenCollapsed}
-          ariaLabel={childrenCollapsed ? '展开分支' : '折叠分支'}
+          ariaLabel={childrenCollapsed ? t('expandBranches') : t('collapseBranches')}
           tip={childrenCollapsed ? t('branchExpand') : t('branchCollapse')}
           onToggle={onToggleCollapse}
         />

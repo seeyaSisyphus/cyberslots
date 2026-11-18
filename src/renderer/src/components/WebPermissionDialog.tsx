@@ -88,7 +88,7 @@ export default function WebPermissionDialog(): JSX.Element | null {
               <span className="w-14 shrink-0 text-ink-faint">{t('webExtApp')}</span>
               <span className="min-w-0 truncate font-medium text-ink">
                 {ask.appName ?? ask.scheme ?? ask.url}
-                {schemeUrl && <span className="ml-1.5 text-ink-faint">（{schemeUrl}）</span>}
+                {schemeUrl && <span className="ml-1.5 text-ink-faint">{t('punctParenOpen')}{schemeUrl}{t('punctParenClose')}</span>}
               </span>
             </div>
           )}

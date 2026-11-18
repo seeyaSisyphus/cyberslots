@@ -61,7 +61,7 @@ function PreJudgeBanner({
     <>
       <span className="shrink-0 select-none text-[12px]" aria-hidden>⚡</span>
       <span className="min-w-0 flex-1 truncate" style={{ color: 'var(--ink-soft)' }}>
-        <span className="font-medium" style={{ color: 'var(--ink)' }}>{t('racePreJudgeRec')}：</span>
+        <span className="font-medium" style={{ color: 'var(--ink)' }}>{t('racePreJudgeRec')}{t('punctColon')}</span>
         {t(STRATEGY_KEY[preJudge.strategy])}
         {preJudge.summary ? <span style={{ color: 'var(--ink-faint)' }}> · {preJudge.summary}</span> : null}
       </span>

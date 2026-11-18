@@ -634,7 +634,7 @@ export function Lightbox({
       onTouchEnd={onTouchEnd}
       onTouchCancel={onTouchEnd}
       role="dialog"
-      aria-label="图片预览"
+      aria-label={t('imagePreview')}
     >
       {shown && (
         <img

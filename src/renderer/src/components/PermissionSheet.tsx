@@ -449,7 +449,7 @@ function QuestionCard({
               >
                 <div className="flex flex-col gap-2 p-2.5">
                   {annPopup.selectedText && (
-                    <div className="line-clamp-2 text-[11px] text-ink-soft">「{clampedQuote(annPopup.selectedText)}」</div>
+                    <div className="line-clamp-2 text-[11px] text-ink-soft">{t('punctQuoteOpen')}{clampedQuote(annPopup.selectedText)}{t('punctQuoteClose')}</div>
                   )}
                   <textarea
                     ref={annPopupInputRef}
@@ -510,7 +510,7 @@ function QuestionCard({
             {annotations.map((a, i) => (
               <span key={a.id} className="inline-flex max-w-full items-center gap-1 rounded-full border border-line bg-bg-panel py-0.5 pl-1 pr-1 text-[10.5px] text-ink-soft">
                 <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full bg-accent text-[9px] font-bold text-white">{i + 1}</span>
-                <span className="min-w-0 truncate">{a.selectedText ? `「${clampedQuote(a.selectedText, 12)}」— ` : ''}{a.comment}</span>
+                <span className="min-w-0 truncate">{a.selectedText ? `${t('punctQuoteOpen')}${clampedQuote(a.selectedText, 12)}${t('punctQuoteClose')}— ` : ''}{a.comment}</span>
                 <button type="button" onClick={() => setAnnotations((prev) => prev.filter((x) => x.id !== a.id))} className="shrink-0 text-ink-faint hover:text-err">
                   <X size={10} />
                 </button>

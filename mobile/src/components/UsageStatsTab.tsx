@@ -34,7 +34,7 @@ import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { formatTrendTickLabel, sameDay } from '@shared/dates';
 import { engineDisplayLabel, filterKnownEngineIds } from '@shared/types';
 import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
-import { useT, useI18nStore, type MobileMsgKey } from '../i18n';
+import { translate, useT, useI18nStore, type MobileMsgKey } from '../i18n';
 
 /** 引擎显示名 —— 单一真源是 `@shared/types` 的 `engineDisplayLabel`
  *  （别名安全：宿主仍是旧版时 `omp-rpc` 也显示为「Oh My Pi」）。 */
@@ -629,7 +629,7 @@ export default function UsageStatsTab(): JSX.Element {
               )}
               {antigravityAccountErrors.length > 0 && (
                 <div role="alert" className="mb-2 text-[11px]" style={{ color: 'var(--err)' }}>
-                  {antigravityAccountErrors.map((account) => `${antigravitySlotLabel(account.slot)} · ${account.error}`).join('；')}
+                  {antigravityAccountErrors.map((account) => `${antigravitySlotLabel(account.slot)} · ${account.error}`).join(t('punctSemicolon'))}
                 </div>
               )}
               {antigravityQuota && antigravityQuota.accounts.length > 0 && (
@@ -1127,7 +1127,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
       )}
       {empty && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-          暂无数据
+          {translate('noData')}
         </div>
       )}
       {/* 底部交互式图例 — 点击可切换对应折线显隐 */}

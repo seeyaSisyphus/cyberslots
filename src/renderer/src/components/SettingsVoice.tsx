@@ -144,7 +144,7 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
               />
               {saJsonError && (
                 <div className="mt-1 text-[11px] text-err">
-                  {t('sttVertexJsonInvalid')}：{saJsonError}
+                  {t('sttVertexJsonInvalid')}{t('punctColon')}{saJsonError}
                 </div>
               )}
             </div>

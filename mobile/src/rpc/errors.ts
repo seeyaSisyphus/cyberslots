@@ -40,7 +40,7 @@ export function rpcErrorMessage(
   params?: Record<string, string | number>,
 ): string {
   if (err instanceof RpcError && err.code === -32601) {
-    return '桌面端版本过旧，不支持此操作：请升级并重启桌面端';
+    return translate('desktopTooOld');
   }
   const msg = err instanceof Error ? err.message : '';
   if (!msg) return fallback;

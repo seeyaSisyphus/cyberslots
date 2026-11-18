@@ -5,10 +5,12 @@
  * 内层按钮承担动画，pop 动画的 transform 会整体覆盖元素自身 transform，
  * 同元素叠用会横向跳位。
  */
+import { useT } from '../i18n';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { haptics } from '../services/haptics';
 
 export function BackToBottom({ show, onClick }: { show: boolean; onClick: () => void }): JSX.Element | null {
+  const t = useT();
   const { mounted, leaving } = useEnterLeave(show, 150);
   if (!mounted) return null;
   return (
@@ -18,7 +20,7 @@ export function BackToBottom({ show, onClick }: { show: boolean; onClick: () => 
           haptics.impact('light');
           onClick();
         }}
-        aria-label="回到底部"
+        aria-label={t('backToBottom')}
         className={`flex h-8 w-8 items-center justify-center rounded-full text-[14px] shadow-md transition active:scale-95 ${leaving ? 'pop-out' : 'pop-in'}`}
         style={{
           border: '1px solid color-mix(in srgb, var(--line) 75%, transparent)',

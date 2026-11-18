@@ -47,7 +47,7 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
             <>
               {' '}
               · {t('raceStatsTotalToken')} {fmtTokens(total.inputTokens + total.outputTokens)}
-              （↑{fmtTokens(total.inputTokens)} / ↓{fmtTokens(total.outputTokens)}）· {t('raceStatsCost')}{' '}
+              {t('punctParenOpen')}↑{fmtTokens(total.inputTokens)} / ↓{fmtTokens(total.outputTokens)}{t('punctParenClose')}· {t('raceStatsCost')}{' '}
               {formatRaceStatsCost(total.costUsd, resolved.costPartial, currency, cnyRate)}
             </>
           )}

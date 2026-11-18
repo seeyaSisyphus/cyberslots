@@ -1638,7 +1638,7 @@ function ArchivedRow({
               <button
                 type="button"
                 aria-expanded={!hitsCollapsed}
-                aria-label={`${meta.title}：${hitsCollapsed ? t('searchGroupExpand') : t('searchGroupCollapse')}`}
+                aria-label={`${meta.title}${t('punctColon')}${hitsCollapsed ? t('searchGroupExpand') : t('searchGroupCollapse')}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   setHitsCollapsed((c) => !c);

@@ -352,7 +352,7 @@ export function SessionPickerSheet({
                               type="button"
                               tabIndex={-1}
                               onClick={(e) => toggleCollapse(m.id, e)}
-                              aria-label={row.childrenCollapsed ? '展开分支' : '折叠分支'}
+                              aria-label={row.childrenCollapsed ? t('expandBranches') : t('collapseBranches')}
                               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-faint transition active:bg-bg-hover active:text-ink"
                             >
                               <ChevronRight

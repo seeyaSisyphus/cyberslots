@@ -189,7 +189,7 @@ export function WorkspaceSheet({
       setTrustAsk(null);
       if (args) await apply(args);
     } catch {
-      showToast('信任确认失败，请重试');
+      showToast(t('trustFailed'));
     } finally {
       setActing(false);
     }
@@ -237,8 +237,8 @@ export function WorkspaceSheet({
           onClick={(e) => e.stopPropagation()}
         >
         <div className="flex items-center justify-between px-4 pb-2 pt-3">
-          <span className="text-[13px] font-medium">工作区</span>
-          <button onClick={close} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink" aria-label="关闭">
+          <span className="text-[13px] font-medium">{t('workspace')}</span>
+          <button onClick={close} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink" aria-label={t('close')}>
             ✕
           </button>
         </div>
@@ -247,7 +247,7 @@ export function WorkspaceSheet({
           /* 同集合命中多个工作区实体：选择后带 workspaceId 重试 */
           <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5">
             <p className="mb-2 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-              该目录集合命中多个工作区，请选择要绑定的：
+              {t('workspaceAmbiguous')}
             </p>
             <div className="space-y-1.5">
               {ambiguous.map((w) => (
@@ -263,7 +263,7 @@ export function WorkspaceSheet({
                   <span className="text-[13px]">🗂</span>
                   <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">{w.name}</span>
                   <span className="shrink-0 text-[11px] text-ink-faint">
-                    {w.folderCount} 目录
+                    {t('workspaceFolderCount', { n: w.folderCount })}
                   </span>
                 </button>
               ))}
@@ -272,20 +272,20 @@ export function WorkspaceSheet({
               onClick={() => setAmbiguous(null)}
               className="mt-3 w-full rounded-xl bg-bg-panel py-2.5 text-[12.5px] font-medium text-ink transition active:scale-[0.98] active:bg-bg-hover"
             >
-              取消
+              {t('cancel')}
             </button>
           </div>
         ) : trustAsk ? (
           /* 新根未过信任门：确认后写信任记录并重试原动作 */
           <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5">
             <p className="text-[12px]" style={{ color: 'var(--ink)' }}>
-              以下目录尚未受信任：
+              {t('trustAskTitle')}
             </p>
             <p className="mb-3 mt-1 break-all font-mono text-[11px]" style={{ color: 'var(--ink-faint)' }}>
               {trustAsk.cwd}
             </p>
             <p className="mb-3 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-              信任后 AI 引擎将获得对该目录的读写授权（与桌面端信任确认等效）。
+              {t('trustAskBody')}
             </p>
             <div className="flex gap-2.5">
               <button
@@ -293,7 +293,7 @@ export function WorkspaceSheet({
                 className="flex-1 rounded-xl bg-bg-panel py-2.5 text-[12.5px] font-medium text-ink transition active:scale-[0.98] active:bg-bg-hover"
                 disabled={acting}
               >
-                取消
+                {t('cancel')}
               </button>
               <button
                 onClick={() => void confirmTrust()}
@@ -301,7 +301,7 @@ export function WorkspaceSheet({
                 style={{ opacity: acting ? 0.5 : 1 }}
                 disabled={acting}
               >
-                信任并继续
+                {t('trustContinue')}
               </button>
             </div>
           </div>
@@ -310,7 +310,7 @@ export function WorkspaceSheet({
             <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-2">
               {roots.length === 0 && (
                 <div className="rounded-xl px-3 py-2 text-[11.5px]" style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}>
-                  尚未绑定项目目录
+                  {t('workspaceNoRoots')}
                 </div>
               )}
               <div className="space-y-1.5">
