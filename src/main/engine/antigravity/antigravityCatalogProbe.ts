@@ -23,7 +23,8 @@ import {
   rememberAntigravityCatalog,
   setAntigravityCatalogAuthority,
 } from './antigravityCatalog';
-import { isAntigravityAuthRequired, isRecord, str } from './antigravityProtocol';
+import { isAntigravityAuthRequired, str } from './antigravityProtocol';
+import { agyRecord } from './dialect/wireParse';
 import {
   antigravityCliIdentity,
   antigravityCliMissingMessage,
@@ -87,16 +88,18 @@ export function canonicalModelOptions(options: SessionConfigOption[]): Array<{ s
   const option = configOption(options, 'model');
   if (!option || !('options' in option) || !Array.isArray(option.options)) return [];
   const out: Array<{ slug: string; name?: string; description?: string }> = [];
-  const push = (item: unknown): void => {
-    if (!isRecord(item)) return;
+  const push = (rawItem: unknown): void => {
+    const item = agyRecord(rawItem);
+    if (!item) return;
     const slug = str(item.value);
     if (!slug) return;
     const name = str(item.name);
     const description = str(item.description);
     out.push({ slug, ...(name ? { name } : {}), ...(description ? { description } : {}) });
   };
-  for (const item of option.options) {
-    const nested = isRecord(item) ? (item as { options?: unknown }).options : undefined;
+  for (const rawItem of option.options) {
+    const item = agyRecord(rawItem);
+    const nested = item ? (item as { options?: unknown }).options : undefined;
     if (Array.isArray(nested)) {
       for (const child of nested) push(child);
     } else {

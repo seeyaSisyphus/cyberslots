@@ -47,9 +47,12 @@ import type {
 } from '../EngineAdapter';
 import {
   DialectCensusTracker,
+  EngineSessionPipeline,
   TurnLifecycleKernel,
+  defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
+  type ProtocolProfile,
   type ResolvedProtocolProfile,
   type TurnSettlementController,
 } from '../ir';
@@ -114,7 +117,8 @@ import {
   type AntigravityFailureDetail,
   type AntigravityFailureLogMark,
 } from './antigravityFailure';
-import { isAntigravityAuthRequired, isRecord, parseAntigravityInitialize, str } from './antigravityProtocol';
+import { isAntigravityAuthRequired, parseAntigravityInitialize, str } from './antigravityProtocol';
+import { agyRecord } from './dialect/wireParse';
 import type { AntigravityQuotaClassifier } from '../../providers/antigravity/ports';
 
 const NOOP_QUOTA_CLASSIFIER: AntigravityQuotaClassifier = {
@@ -238,6 +242,75 @@ export interface AntigravityAdapterOptions {
   protocolProfile?: ResolvedProtocolProfile;
 }
 
+/** 独立实例化 AntigravityAdapter 未从 plugin 注入时的保底协议画像（与 antigravity.plugin.ts 对齐）。 */
+export const DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
+  kernels: {
+    background: 'authoritative',
+    turnSettlement: 'authoritative',
+    usage: 'authoritative',
+    compaction: 'authoritative',
+    retry: 'authoritative',
+    question: 'authoritative',
+    subagentCard: 'authoritative',
+  },
+  background: {
+    keyed: true,
+    pendingChannel: true,
+    pendingTtlMs: ANTIGRAVITY_BG_PENDING_TIMEOUT_MS,
+    retiredMax: 64,
+    underflowPolicy: 'ignore',
+    survivableAcrossTurnKinds: ['subagent', 'command'],
+    scenarioLifecycle: 'dispatch-pending',
+  },
+  turnSettlement: {
+    quietWindowMs: 2_000,
+    selfResumedQuietMs: 30_000,
+    supportsSpontaneousTurns: true,
+    spontaneousStopReason: 'background',
+    continuationFlagMode: 'spontaneous',
+    supportsNoOpReplayGuard: true,
+    spontaneousShowStats: false,
+    keepDurationKey: true,
+    errorCodeFallbackToMessage: true,
+  },
+  usage: {
+    accountingSource: 'result-only',
+    rawInputIncludesCache: false,
+    foldSubagentIntoParent: true,
+    allowApproxFallback: false,
+  },
+  compaction: {
+    mode: 'prompt-command',
+    autoTriggersSpontaneousTurn: false,
+    noopMeansCancel: false,
+    requiresProjectionRefreshAfter: false,
+    emitsCard: false,
+  },
+  retry: {
+    ownership: 'client-chain',
+    maxEngineAttempts: 0,
+    supportsCancelRetry: false,
+    retryableStopReasons: ['error'],
+    emitsRetryFrames: false,
+    noticeMode: 'none',
+    settleOpenOnTurnEnd: false,
+  },
+  question: {
+    flow: 'multi-step-form',
+    settleOpenOnTurnEnd: true,
+    supportsBackNavigation: true,
+    defaultSkipOptionId: 'skip',
+    emitResolvedOnSettleOpen: false,
+    clearFlowsOnSettleOpen: true,
+  },
+  subagentCard: {
+    cardMode: 'snapshot',
+    closeDebounceMs: 0,
+    splitCardsSupported: false,
+    emitCancelOnInterrupt: true,
+  },
+});
+
 export class AntigravityAdapter
   implements EngineAdapter, CommandCatalogAware, ContextWindowAware, PromptPreparable, DialectCensusAware
 {
@@ -277,6 +350,8 @@ export class AntigravityAdapter
   private readonly turnWatchdog: TurnWatchdog;
   /** ACP 会话共享核（Knife 2）：工具卡控制器、toolArgs/planText、usage 水位、configOptions 与 pendingPermissions。 */
   private readonly core: AcpSessionCore<PendingPermission, SessionConfigOption>;
+  /** 统一会话管线（K1–K7 + 多槽 TurnLifecycleKernel）。 */
+  private readonly pipeline: EngineSessionPipeline;
   /** 统一生命周期内核（(sessionId, adapterEpoch) 状态机 + 工具卡收敛 + EngineEvent 投影）。 */
   private readonly kernel: TurnLifecycleKernel;
   /** 组合式 ACP 回合驱动（回合序号、活跃状态、看门狗租约 + TranscriptSync / BackgroundCommand 插件）。 */
@@ -338,21 +413,30 @@ export class AntigravityAdapter
     this.model = opts.modelId ?? '';
     this.permissionMode = opts.permissionMode ?? 'default';
     this.planActive = opts.planMode === true;
-    this.kernel = new TurnLifecycleKernel({
-      sessionId: this.sessionId || `antigravity:${opts.cwd}#${++AntigravityAdapter.nextKernelSeq}`,
+    this.pipeline = new EngineSessionPipeline({
       engine: 'antigravity',
+      sessionId: this.sessionId || `antigravity:${opts.cwd}#${++AntigravityAdapter.nextKernelSeq}`,
+      profile: opts.protocolProfile ?? DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE,
       emit,
+      // ACP 自起静默计时由 SelfResumedQuiet / TranscriptWatcher 统一驱动（契约 575），
+      // 禁用 SettlementController 默认静默计时器避免与 CHECKPOINT 延长窗口竞态提前收口。
+      clock: {
+        now: () => Date.now(),
+        setTimeout: () => 0,
+        clearTimeout: () => undefined,
+      },
       toolCardOptions: {
         getCwd: () => this.opts.cwd,
         cleanTitle: 'execute-only',
         settledGuard: true,
       },
     });
+    this.kernel = this.pipeline.turnKernel;
     this.questions = new QuestionFlowController<PendingElicitation>({
       profile: opts.protocolProfile?.question,
       emit: (ev) => {
         if (ev.type !== 'permission.resolved') return;
-        this.kernel.ingest({
+        this.kernel.applyIntent({
           kind: 'permission.resolved',
           requestId: ev.requestId,
           ...(ev.optionId !== undefined ? { optionId: ev.optionId } : {}),
@@ -379,7 +463,7 @@ export class AntigravityAdapter
     this.selfResumedMonitor = new SelfResumedQuietMonitor(bgPendingTtlMs);
     this.background = new BackgroundLedger(
       {
-        emit: (status) => this.kernel.ingest({ kind: 'background.status', ...status }),
+        emit: (status) => this.kernel.applyIntent({ kind: 'background.status', ...status }),
         log: (msg, fields) => log.info('engine.antigravity', msg, fields),
       },
       bgProfile
@@ -394,7 +478,7 @@ export class AntigravityAdapter
     );
     this.bgCommands = new AntigravityBackgroundCommandTracker({
       background: this.background,
-      ingest: (frame) => this.kernel.ingest(frame),
+      emitFrame: (frame) => this.kernel.applyIntent(frame),
       upsertTool: (update, isUpdate, extraContent, forcedStatus) =>
         this.upsertTool(update, isUpdate, extraContent, forcedStatus),
       getCommandArg: (callId) =>
@@ -436,13 +520,13 @@ export class AntigravityAdapter
         onThinking: (text) => {
           this.turnWatchdog.feed();
           this.turnHasVisibleOutput = true;
-          this.kernel.ingest({ kind: 'thinking.delta', turnId: this.turnId, text });
+          this.kernel.applyIntent({ kind: 'thinking.delta', turnId: this.turnId, text });
         },
         onText: (text) => {
           this.turnWatchdog.feed();
           this.turnHasVisibleOutput = true;
           this.turnTextTail = (this.turnTextTail + text).slice(-2048);
-          this.kernel.ingest({ kind: 'text.delta', turnId: this.turnId, text });
+          this.kernel.applyIntent({ kind: 'text.delta', turnId: this.turnId, text });
         },
         onToolCall: (update, isUpdate) => {
           this.turnWatchdog.feed();
@@ -545,6 +629,7 @@ export class AntigravityAdapter
       kernel: this.kernel,
       watchdog: this.turnWatchdog,
       turnSettlement: opts.protocolProfile?.turnSettlement,
+      turnSettlementController: this.pipeline.settlement,
       plugins: [transcriptSyncPlugin, backgroundCommandPlugin],
       onAdoptSelfResumed: (reason, nextTurnId) => {
         log.info('engine.antigravity', 'self-resumed turn adopted', { reason, nextTurnId });
@@ -586,7 +671,7 @@ export class AntigravityAdapter
     this.kernel.setStatus('starting');
     if (this.opts.credentialIsolated === false) {
       const message = L('当前 agy 使用系统共享凭据，备用槽不是已验证的独立账号，已阻止启动以避免串号', 'This agy profile shares OS credentials. The backup slot is not a verified independent account; startup was blocked to prevent account confusion');
-      this.kernel.ingest({ kind: 'error', source: 'provider', message, code: 'antigravity-account-unverified' });
+      this.kernel.applyIntent({ kind: 'error', source: 'provider', message, code: 'antigravity-account-unverified' });
       this.kernel.setStatus('error', 'account-unverified');
       throw new Error(message);
     }
@@ -596,7 +681,7 @@ export class AntigravityAdapter
         `Antigravity CLI 版本过低（${version ?? '未知'}），本适配器要求 >= ${ANTIGRAVITY_ACP_VERIFIED_VERSION}；请运行 agy update`,
         `Antigravity CLI is too old (${version ?? 'unknown'}); this adapter requires >= ${ANTIGRAVITY_ACP_VERIFIED_VERSION}. Run agy update`,
       );
-      this.kernel.ingest({ kind: 'error', source: 'engine', message, code: 'antigravity-version-too-old' });
+      this.kernel.applyIntent({ kind: 'error', source: 'engine', message, code: 'antigravity-version-too-old' });
       this.kernel.setStatus('error', 'version-too-old');
       throw new Error(message);
     }
@@ -628,7 +713,7 @@ export class AntigravityAdapter
         `无法启动 agy ACP：${error instanceof Error ? error.message : String(error)}`,
         `Failed to launch agy ACP: ${error instanceof Error ? error.message : String(error)}`,
       );
-      this.kernel.ingest({ kind: 'error', source: 'client', message, code: 'antigravity-spawn-failed' });
+      this.kernel.applyIntent({ kind: 'error', source: 'client', message, code: 'antigravity-spawn-failed' });
       this.kernel.setStatus('error', 'spawn-failed');
       throw new Error(message);
     }
@@ -708,7 +793,7 @@ export class AntigravityAdapter
       // 模型不可用（如 Pro 掉级）在 SessionRuntimeLifecycle 中可自动切号重试：不提前往消息流塞一条永久 error 卡，
       // 未切换时由 reportRuntimeStartFailure 统一发出错事件。
       if (!modelUnavailable) {
-        this.kernel.ingest({
+        this.kernel.applyIntent({
           kind: 'error',
           source: auth || restricted ? 'provider' : 'engine',
           message,
@@ -778,9 +863,9 @@ export class AntigravityAdapter
         compatAudit.record('antigravity', 'rejected-method', 'session/resume|load failed; starting a fresh session', detail);
         const session = await createFresh();
         this.suppression.setIdleSuppressed(false);
-        this.kernel.ingest({ kind: 'session.meta', patch: { resumeDowngraded: true } });
+        this.kernel.applyIntent({ kind: 'session.meta', patch: { resumeDowngraded: true } });
         if (!this.opts.quietResumeFallback) {
-          this.kernel.ingest({
+          this.kernel.applyIntent({
             kind: 'error',
             source: 'engine',
             message: L('Antigravity 会话恢复失败，已新建会话继续（本地历史将按既有种子路径交接）', 'Antigravity session resume failed; started a fresh session (local history follows the existing seed path)'),
@@ -814,14 +899,14 @@ export class AntigravityAdapter
   }
 
   private announceModels(): void {
-    this.kernel.ingest(decodeAntigravityModelsFrame(this.model, this.models));
+    this.kernel.applyIntent(decodeAntigravityModelsFrame(this.model, this.models));
   }
 
   private announceThinking(): void {
     const option = this.core.findConfigOption('thought_level');
     const available = configValues(option);
     if (!available.length) return;
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'thinking.update',
       current: typeof option?.currentValue === 'string' ? option.currentValue : '',
       available,
@@ -830,7 +915,7 @@ export class AntigravityAdapter
   }
 
   private announceModes(): void {
-    this.kernel.ingest(
+    this.kernel.applyIntent(
       decodeAntigravityModesFrame(
         this.permissionMode,
         Boolean(this.core.findConfigOption('mode')),
@@ -1258,7 +1343,7 @@ export class AntigravityAdapter
       permission.resolve({
         outcome: selected !== undefined ? { outcome: 'selected', optionId: selected } : { outcome: 'cancelled' },
       });
-      this.kernel.ingest({ kind: 'permission.resolved', requestId, ...(optionId !== undefined ? { optionId } : {}), ...(note !== undefined ? { note } : {}) });
+      this.kernel.applyIntent({ kind: 'permission.resolved', requestId, ...(optionId !== undefined ? { optionId } : {}), ...(note !== undefined ? { note } : {}) });
       this.emitRunningWhenAnswersSettled();
       return;
     }
@@ -1302,7 +1387,7 @@ export class AntigravityAdapter
       },
       'answered',
     );
-    this.kernel.ingest({ kind: 'permission.resolved', requestId, ...(optionId !== undefined ? { optionId } : {}), ...(note !== undefined ? { note } : {}) });
+    this.kernel.applyIntent({ kind: 'permission.resolved', requestId, ...(optionId !== undefined ? { optionId } : {}), ...(note !== undefined ? { note } : {}) });
     elicitation.index += 1;
     if (elicitation.index >= elicitation.form.fields.length) {
       elicitation.resolve({ action: 'accept', content: this.elicitationAnswers(elicitation) });
@@ -1358,7 +1443,7 @@ export class AntigravityAdapter
     // 释放即作废本代工具卡与提问流（本回合已在上一条收口；此后只可能是迟到帧兜底）。
     this.core.clearGenerationState();
     this.questions.clear();
-    this.kernel.dispose({ settleOpenTurn: false });
+    this.pipeline.dispose({ settleOpenTurn: false });
     this.turnWatchdog.disarm();
     // 若刚才结清了 ACP 挂起请求，让 SDK 的 cancel 回包异步写入微任务排干，避免立刻 stdin.end() 触发 WRITE_AFTER_END。
     if (hadPending) await new Promise<void>((resolve) => setImmediate(resolve));
@@ -1564,7 +1649,7 @@ export class AntigravityAdapter
       onAgentText: (text) => {
         this.turnHasVisibleOutput = true;
         this.turnTextTail = (this.turnTextTail + text).slice(-2048);
-        this.kernel.ingest({ kind: 'text.delta', turnId: this.turnId, text });
+        this.kernel.applyIntent({ kind: 'text.delta', turnId: this.turnId, text });
         const noticeDelay = computeSelfResumedStopNoticeDelay(
           this.selfResumed,
           Boolean(this.turnResponse),
@@ -1576,16 +1661,16 @@ export class AntigravityAdapter
       },
       onAgentThought: (text) => {
         this.turnHasVisibleOutput = true;
-        this.kernel.ingest({ kind: 'thinking.delta', turnId: this.turnId, text });
+        this.kernel.applyIntent({ kind: 'thinking.delta', turnId: this.turnId, text });
       },
       onUserText: (text) => this.onUserMessage(text),
       onToolCall: (update, isUpdate) => this.upsertTool(update, isUpdate),
       onPlanEntries: (entries) => {
         if (entries.length > 0) this.turnHasVisibleOutput = true;
-        this.kernel.ingest({ kind: 'plan.update', turnId: this.turnId, entries });
+        this.kernel.applyIntent({ kind: 'plan.update', turnId: this.turnId, entries });
       },
       onCommands: (commands) => {
-        this.kernel.ingest({ kind: 'commands.update', commands });
+        this.kernel.applyIntent({ kind: 'commands.update', commands });
         this.markCommandsReady?.();
       },
       onCurrentMode: () => this.announceModes(),
@@ -1620,7 +1705,7 @@ export class AntigravityAdapter
         this.core.applyUsageUpdate(usage);
         this.emitUsageUpdate();
       },
-      onSessionInfo: (title) => this.kernel.ingest({ kind: 'session.meta', patch: { title } }),
+      onSessionInfo: (title) => this.kernel.applyIntent({ kind: 'session.meta', patch: { title } }),
     });
   }
 
@@ -1662,7 +1747,7 @@ export class AntigravityAdapter
   }
 
   private emitUsageUpdate(): void {
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'usage.update',
       ...this.core.usageUpdateSnapshot(),
     });
@@ -1706,7 +1791,7 @@ export class AntigravityAdapter
     const planText = decoded.built.planText;
     if (!this.suppression.postCancel && planText !== undefined && this.core.capturePlanText(id, planText, isUpdate)) {
       this.turnHasVisibleOutput = true;
-      this.kernel.ingest({ kind: 'plan.document', turnId, text: planText });
+      this.kernel.applyIntent({ kind: 'plan.document', turnId, text: planText });
     }
     const status = decoded.toolFrame.status;
     const effectiveTitle = decoded.toolFrame.title ?? id;
@@ -1720,7 +1805,7 @@ export class AntigravityAdapter
       this.liveToolIds.delete(id);
       this.core.toolArgs.delete(id);
     }
-    this.kernel.ingest(decoded.toolFrame);
+    this.kernel.applyIntent(decoded.toolFrame);
     if (turnId === this.turnId && !this.seenToolCallIds.has(id)) this.turnHasVisibleOutput = true;
     this.seenToolCallIds.add(id);
     if (!this.suppression.postCancel) {
@@ -1952,7 +2037,7 @@ export class AntigravityAdapter
     );
     const options = acpPermissionOptions(params.options);
     const requestId = str(params.toolCall.toolCallId) ?? `permission-${randomUUID()}`;
-    const rawInput = isRecord(params.toolCall.rawInput) ? params.toolCall.rawInput : undefined;
+    const rawInput = agyRecord(params.toolCall.rawInput);
     const title = str(params.toolCall.title) ?? L('需要授权', 'Permission required');
     const body = str(rawInput?.CommandLine) ?? str(rawInput?.command) ?? str(rawInput?.description);
     const planText = this.core.planTextByTool.get(requestId);
@@ -1977,7 +2062,7 @@ export class AntigravityAdapter
         return { outcome: { outcome: 'cancelled' } };
       }
       compatAudit.record('antigravity', 'protocol-mismatch', 'permission request without options', title);
-      this.kernel.ingest({
+      this.kernel.applyIntent({
         kind: 'system.notice',
         turnId: this.turnId,
         text: L(`Antigravity 审批请求没有可选项，已取消：${title}`, `Antigravity permission request had no options and was cancelled: ${title}`),
@@ -1993,7 +2078,7 @@ export class AntigravityAdapter
     });
     this.turnWatchdog.pause();
     this.turnHasVisibleOutput = true;
-    this.kernel.ingest(
+    this.kernel.applyIntent(
       decodeAntigravityPermissionRequestFrame({
         turnId: this.turnId,
         requestId: decision.requestId,
@@ -2057,20 +2142,19 @@ export class AntigravityAdapter
       turnId: this.turnId,
       header: pending.form.title,
     });
-    const { type: _stepType, ...stepRest } = step.event;
     this.turnHasVisibleOutput = true;
-    this.kernel.ingest({ kind: 'permission.request', ...stepRest });
+    this.kernel.applyIntent(step.frame);
     this.kernel.setStatus('awaiting');
   }
 
   private cancelPendingRequests(reason: QuestionSettleReason = 'cancel'): void {
     this.core.cancelPermissions((requestId, pending) => {
       pending.resolve({ outcome: { outcome: 'cancelled' } });
-      this.kernel.ingest({ kind: 'permission.resolved', requestId });
+      this.kernel.applyIntent({ kind: 'permission.resolved', requestId });
     });
     for (const [id, pending] of [...this.questions.flowsIterable()]) {
       pending.resolve({ action: 'cancel' });
-      this.kernel.ingest({ kind: 'permission.resolved', requestId: `${id}:${pending.index}` });
+      this.kernel.applyIntent({ kind: 'permission.resolved', requestId: `${id}:${pending.index}` });
     }
     // 未答提问按出口语义显式结清（回合终态 → skipped，取消/dispose → cancelled），不留 pending。
     this.questions.settleOpen(reason, { clearFlows: true });
@@ -2101,7 +2185,7 @@ export class AntigravityAdapter
 
   private onWatchdogFire(minutes: number): void {
     if (!this.turnActive) return;
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'system.notice',
       turnId: this.turnId,
       text: L(`Antigravity 回合超过 ${minutes} 分钟无进展，已请求中断`, `Antigravity turn made no progress for ${minutes} minutes — requesting cancellation`),

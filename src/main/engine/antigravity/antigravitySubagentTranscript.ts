@@ -16,8 +16,9 @@ import {
 } from '../../swarm/swarmPath';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { acpSwarmWorkerName, acpToolKind, antigravityArg } from './antigravityAcp';
-import { isRecord, str } from './antigravityProtocol';
+import { str } from './antigravityProtocol';
 import { canonicalSwarmToolName } from './dialect';
+import { agyRecord } from './dialect/wireParse';
 import {
   antigravityAppDataPath,
   antigravityTranscriptCandidates,
@@ -52,9 +53,7 @@ export function describeAntigravityTranscriptToolCall(
   cwd: string,
 ): AntigravityTranscriptToolDescription {
   const update = buildTranscriptToolCallUpdate(call, cwd);
-  const rawInput: Record<string, unknown> = isRecord(update.rawInput)
-    ? update.rawInput
-    : { name: call.name, ...call.args };
+  const rawInput: Record<string, unknown> = agyRecord(update.rawInput) ?? { name: call.name, ...call.args };
   const toolKind = acpToolKind(str(update.kind), rawInput, str(update.title), call.name);
   const rawPath =
     str(call.args.Path) ??

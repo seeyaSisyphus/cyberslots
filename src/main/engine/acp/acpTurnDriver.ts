@@ -78,6 +78,7 @@ export interface AcpTurnDriverOptions<
   kernel: TurnLifecycleKernel | CanonicalLifecycleKernel;
   watchdog: TurnWatchdog;
   turnSettlement?: TurnSettlementKernelProfile;
+  turnSettlementController?: TurnSettlementController;
   plugins?: readonly AcpTurnPlugin[];
   now?: () => number;
   /** 回合结束前准备附加元数据（如错误、backgroundPending、resolvedModel 等）。 */
@@ -126,8 +127,10 @@ export class AcpTurnDriver<
   constructor(private readonly opts: AcpTurnDriverOptions<TPerm, TConfigOpt>) {
     this.now = opts.now ?? (() => Date.now());
     this.plugins = opts.plugins ?? [];
-    this.turnSettlement = new TurnSettlementController(
-      opts.turnSettlement ?? DEFAULT_ACP_TURN_SETTLEMENT_PROFILE,
+    this.turnSettlement =
+      opts.turnSettlementController ??
+      new TurnSettlementController(
+        opts.turnSettlement ?? DEFAULT_ACP_TURN_SETTLEMENT_PROFILE,
       opts.kernel,
       {
         now: this.now,

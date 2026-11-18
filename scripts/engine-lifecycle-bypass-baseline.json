@@ -1,76 +1,8 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-19",
-  "reason": "P3.2: wire dsh onto EngineSessionPipeline and isolate wire parsing into dialect/wireParse.ts",
+  "updatedAt": "2026-11-18",
+  "reason": "P3.2 tighten baseline after antigravity EngineSessionPipeline migration",
   "files": {
-    "src/main/engine/antigravity/antigravityAcp.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 7,
-      "fingerprint": "9893bc7038191815"
-    },
-    "src/main/engine/antigravity/AntigravityAdapter.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 30,
-      "rawWireRead": 1,
-      "fingerprint": "d50e74faa5530ddd"
-    },
-    "src/main/engine/antigravity/antigravityBackgroundCommandTracker.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 3,
-      "fingerprint": "dd5060b4ad48b5a2"
-    },
-    "src/main/engine/antigravity/antigravityCatalogProbe.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 2,
-      "fingerprint": "0b015920d236ccb1"
-    },
-    "src/main/engine/antigravity/antigravityElicitation.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawIrEvent": 1,
-      "rawWireRead": 7,
-      "fingerprint": "daedc1e486181524"
-    },
-    "src/main/engine/antigravity/antigravityHeadless.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 9,
-      "fingerprint": "8d7b6050a32fd22e"
-    },
-    "src/main/engine/antigravity/antigravityProtocol.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 3,
-      "fingerprint": "debbccfa0406410f"
-    },
-    "src/main/engine/antigravity/antigravitySubagentTranscript.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "623f6a5d8cf21de2"
-    },
-    "src/main/engine/antigravity/antigravityTranscriptWatch.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 6,
-      "fingerprint": "7d03426395bdd076"
-    },
-    "src/main/engine/antigravity/antigravityWarmup.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 7,
-      "fingerprint": "b897362de6b237ad"
-    },
-    "src/main/engine/antigravity/antigravityWarmupExecutor.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "91a87500d8aa1499"
-    },
     "src/main/engine/omp/rpcTransport.ts": {
       "raw": 0,
       "terminal": 0,

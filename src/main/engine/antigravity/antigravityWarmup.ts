@@ -50,6 +50,7 @@ import {
 
 import { log } from '../../log/logger';
 import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../../util/atomicFile';
+import { agyRecord, parseAgyJsonUnknown } from './dialect/wireParse';
 import { getAntigravityCatalog } from './antigravityCatalog';
 import { warmAntigravityCatalog } from './antigravityCatalogProbe';
 import type { AntigravityAccountPool } from '../../providers/antigravity/accountPool';
@@ -107,19 +108,17 @@ function emptyLedger(): PersistedWarmupLedger {
   return { version: 1, accounts: {} };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function restoreChannelLedger(raw: unknown): AntigravityWarmupChannelLedger | undefined {
-  if (!isRecord(raw)) return undefined;
+function restoreChannelLedger(rawValue: unknown): AntigravityWarmupChannelLedger | undefined {
+  const raw = agyRecord(rawValue);
+  if (!raw) return undefined;
   const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
   const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
   let lastResult: AntigravityWarmupChannelResult | undefined;
-  if (isRecord(raw.lastResult)) {
-    const ch = str(raw.lastResult.channel);
-    const outcome = str(raw.lastResult.outcome);
-    const at = num(raw.lastResult.at);
+  const lastResultRec = agyRecord(raw.lastResult);
+  if (lastResultRec) {
+    const ch = str(lastResultRec.channel);
+    const outcome = str(lastResultRec.outcome);
+    const at = num(lastResultRec.at);
     if (
       (ch === 'thirdParty' || ch === 'gemini' || ch === 'argon') &&
       (outcome === 'ok' || outcome === 'skipped-tier' || outcome === 'skipped-cooldown' || outcome === 'skipped-no-model' || outcome === 'error') &&
@@ -129,10 +128,10 @@ function restoreChannelLedger(raw: unknown): AntigravityWarmupChannelLedger | un
         channel: ch,
         outcome,
         at,
-        ...(str(raw.lastResult.modelId) ? { modelId: str(raw.lastResult.modelId) } : {}),
-        ...(str(raw.lastResult.effort) ? { effort: str(raw.lastResult.effort) } : {}),
-        ...(num(raw.lastResult.weeklyResetsAt) !== undefined ? { weeklyResetsAt: num(raw.lastResult.weeklyResetsAt) } : {}),
-        ...(str(raw.lastResult.error) ? { error: str(raw.lastResult.error) } : {}),
+        ...(str(lastResultRec.modelId) ? { modelId: str(lastResultRec.modelId) } : {}),
+        ...(str(lastResultRec.effort) ? { effort: str(lastResultRec.effort) } : {}),
+        ...(num(lastResultRec.weeklyResetsAt) !== undefined ? { weeklyResetsAt: num(lastResultRec.weeklyResetsAt) } : {}),
+        ...(str(lastResultRec.error) ? { error: str(lastResultRec.error) } : {}),
       };
     }
   }
@@ -238,16 +237,19 @@ export class AntigravityWarmupService {
     const file = this.ledgerFile();
     if (!existsSync(file)) return;
     try {
-      const raw: unknown = JSON.parse(readFileSync(file, 'utf8'));
-      if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.accounts)) throw new Error('unsupported warmup ledger');
+      const raw = agyRecord(parseAgyJsonUnknown(readFileSync(file, 'utf8')));
+      const rawAccounts = raw ? agyRecord(raw.accounts) : undefined;
+      if (!raw || raw.version !== 1 || !rawAccounts) throw new Error('unsupported warmup ledger');
       const accounts: PersistedWarmupLedger['accounts'] = {};
-      for (const [key, value] of Object.entries(raw.accounts)) {
+      for (const [key, rawValue] of Object.entries(rawAccounts)) {
         const slot = Number(key);
-        if (!isAntigravityAccountSlot(slot) || !isRecord(value)) continue;
+        const value = agyRecord(rawValue);
+        if (!isAntigravityAccountSlot(slot) || !value) continue;
         const channels: AccountLedger['channels'] = {};
-        if (isRecord(value.channels)) {
+        const valueChannels = agyRecord(value.channels);
+        if (valueChannels) {
           for (const ch of ANTIGRAVITY_WARMUP_CHANNELS) {
-            const restored = restoreChannelLedger(value.channels[ch]);
+            const restored = restoreChannelLedger(valueChannels[ch]);
             if (restored) channels[ch] = restored;
           }
         }

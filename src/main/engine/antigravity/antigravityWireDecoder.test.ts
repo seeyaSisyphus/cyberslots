@@ -2,7 +2,8 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { TurnLifecycleKernel, validateCanonicalFrame, type CanonicalFrame, type PureWireDecoder } from '../ir';
+import { EngineSessionPipeline, ShadowDualRunComparator, TurnLifecycleKernel, validateCanonicalFrame, type CanonicalFrame, type PureWireDecoder } from '../ir';
+import { DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE } from './AntigravityAdapter';
 import {
   decodeAntigravityModelsFrame,
   decodeAntigravityModesFrame,
@@ -130,6 +131,44 @@ describe('antigravityWireDecoder (pure wire -> CanonicalFrame)', () => {
       if (scenario === 'approval' || scenario === 'edit') {
         expect(decoded.some((f) => f.kind === 'tool.upsert')).toBe(true);
       }
+    }
+  });
+
+  it('matches legacy TurnLifecycleKernel path with zero ShadowDualRunComparator mismatches across recorded antigravity snapshots', () => {
+    const scenarios = existsSync(AGY_SNAPSHOT_ROOT)
+      ? readdirSync(AGY_SNAPSHOT_ROOT).filter((d) =>
+          existsSync(join(AGY_SNAPSHOT_ROOT, d, 'wire.jsonl')),
+        )
+      : [];
+    expect(scenarios.length).toBeGreaterThanOrEqual(8);
+
+    for (const scenario of scenarios) {
+      const comparator = new ShadowDualRunComparator({
+        sessionId: `agy-shadow-${scenario}`,
+        engine: 'antigravity',
+        kernel: 'turnSettlement',
+      });
+      const legacyKernel = new TurnLifecycleKernel({
+        sessionId: `agy-shadow-legacy-${scenario}`,
+        engine: 'antigravity',
+        emit: (ev) => comparator.recordLegacy(ev),
+      });
+      const pipeline = new EngineSessionPipeline({
+        engine: 'antigravity',
+        sessionId: `agy-shadow-pipe-${scenario}`,
+        profile: DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE,
+        emit: () => undefined,
+        shadowComparator: comparator,
+      });
+
+      legacyKernel.beginPrompt({ turnId: 1 });
+      pipeline.beginPrompt({ turnId: 1 });
+      for (const entry of readWireLines(scenario)) {
+        const res = decodeAntigravityWireResult(entry, { turnId: 1 });
+        legacyKernel.applyDecodeResult(res);
+        pipeline.applyDecodeResult(res);
+      }
+      expect(comparator.summary().mismatched, `scenario ${scenario}`).toBe(0);
     }
   });
 });

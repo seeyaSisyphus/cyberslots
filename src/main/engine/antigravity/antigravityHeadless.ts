@@ -6,7 +6,8 @@ import { log } from '../../log/logger';
 import { awaitEngineTreeExit, killEngineTree } from '../killTree';
 import { createStdioLineReader } from '../stdioLines';
 import { bucketsToBreakdown, usageFromBreakdown } from '../turnUsage';
-import { isRecord, num, str } from './antigravityProtocol';
+import { num, str } from './antigravityProtocol';
+import { agyRecord, parseAgyJsonRecord } from './dialect/wireParse';
 import { antigravityCliMissingMessage, resolveAntigravityCli } from './resolveAntigravity';
 
 export interface AntigravityHeadlessStep {
@@ -52,8 +53,9 @@ export interface AntigravityHeadlessOptions {
   onStep?: (step: AntigravityHeadlessStep) => void;
 }
 
-function stepUsage(raw: unknown): UsageInfo | undefined {
-  if (!isRecord(raw)) return undefined;
+function stepUsage(rawValue: unknown): UsageInfo | undefined {
+  const raw = agyRecord(rawValue);
+  if (!raw) return undefined;
   const input = Math.max(0, Math.round(num(raw.input_tokens) ?? 0));
   const output = Math.max(0, Math.round(num(raw.output_tokens) ?? 0));
   const cacheRead = Math.max(0, Math.round(num(raw.cache_read_tokens) ?? 0));
@@ -108,21 +110,21 @@ export function runAntigravityHeadless(options: AntigravityHeadlessOptions): Ant
     onLine: (line) => {
       const text = line.trim();
       if (!text) return;
-      let frame: Record<string, unknown>;
-      try {
-        frame = JSON.parse(text) as Record<string, unknown>;
-      } catch {
+      const frame = parseAgyJsonRecord(text);
+      if (!frame) {
         log.warn('engine.antigravity', 'malformed headless JSON line dropped', { chars: text.length });
         return;
       }
       const event = str(frame.event);
       if (event === 'init') {
-        const init = isRecord(frame.init) ? frame.init : {};
+        const init = agyRecord(frame.init) ?? {};
         options.onInit?.(str(init.conversation_id) ?? str(frame.conversation_id), frame);
         return;
       }
       if (event === 'step_update') {
-        const step = isRecord(frame.step_update) ? frame.step_update : {};
+        const step = agyRecord(frame.step_update) ?? {};
+        const toolInfo = agyRecord(step.tool_info);
+        const subagentInfo = agyRecord(step.subagent_info);
         options.onStep?.({
           conversationId: str(step.conversation_id),
           index: num(step.step_index) ?? -1,
@@ -130,8 +132,8 @@ export function runAntigravityHeadless(options: AntigravityHeadlessOptions): Ant
           type: str(step.step_type) ?? '',
           ...(str(step.text_delta) ? { textDelta: str(step.text_delta) } : {}),
           ...(str(step.tool_name) ? { toolName: str(step.tool_name) } : {}),
-          ...(isRecord(step.tool_info) ? { toolInfo: step.tool_info } : {}),
-          ...(isRecord(step.subagent_info) ? { subagentInfo: step.subagent_info } : {}),
+          ...(toolInfo ? { toolInfo } : {}),
+          ...(subagentInfo ? { subagentInfo } : {}),
           ...(stepUsage(step.usage) ? { usage: stepUsage(step.usage) } : {}),
           raw: step,
         });
@@ -139,15 +141,18 @@ export function runAntigravityHeadless(options: AntigravityHeadlessOptions): Ant
       }
       if (event === 'command_result') return;
       if (event === 'result') {
-        const raw = isRecord(frame.result) ? frame.result : {};
+        const raw = agyRecord(frame.result) ?? {};
+        const cmd = agyRecord(raw.command);
+        const cmdName = cmd ? str(cmd.name) : undefined;
+        const cmdData = cmd ? agyRecord(cmd.data) : undefined;
         resultFrame = {
           ...(str(raw.conversation_id) ? { conversationId: str(raw.conversation_id) } : {}),
           status: str(raw.status) ?? 'ERROR',
           response: str(raw.response) ?? '',
           ...(str(raw.error) ? { error: str(raw.error) } : {}),
           ...(num(raw.duration_seconds) !== undefined ? { durationSeconds: num(raw.duration_seconds) } : {}),
-          ...(isRecord(raw.command) && str(raw.command.name) ? {
-            command: { name: str(raw.command.name)!, ...(isRecord(raw.command.data) ? { data: raw.command.data } : {}) },
+          ...(cmdName ? {
+            command: { name: cmdName, ...(cmdData ? { data: cmdData } : {}) },
           } : {}),
         };
         return;
