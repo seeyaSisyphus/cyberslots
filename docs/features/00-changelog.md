@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-18 追加（赛马角色在飞耗时真源收口 —— 后台挂起等 drain 与接续子回合不再断表 · 主进程 `roleAt` 单一真源 · 双端同源走针，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 同日条目）**：用户附手机端赛马截图问「选手 A 的进行中怎么没有时间，选手 B 有」—— 交叉反驳已跑 16m 42s，`claude-opus-5-5`（选手 B）显「进行中 16m 42s」，`gemini-4-carbon`（选手 A）只有「进行中」。判据：**功能设计遗漏** —— 角色级用时只有「单引擎回合 `TurnClock`」与「已落账 `roleDurations`」两段真源，整轮 `runTurn` 生命周期没有独立表针：① 前台子回合先进 `awaitingBgDrain`（会话回 `idle` 时 `clearTurnClock` 清空 `turnElapsedFor`）而 `runTurn` 尚未关窗落账，两段同时为空 → 投影无 `turnElapsedMs`、拼不出 `stageRoleDurationMs`，手机 `RaceRoleElapsed` 返回 `null`、桌面 `RaceLane` 断表；② 子代理回传的自起接续子回合让 `TurnClock` 从 0 重盖章，前段耗时被吞；③ 引擎冷启动 / 防抖收口窗同样无表针。落地：
+> - **① 共享契约**：`RaceGroup` 增进程内瞬态 `roleAt`（各角色在飞回合起点，绝不落盘）；新增 `race.roleTimer` 事件，`race.stats` 原子携带同快照 `roleAt`。
+> - **② 主进程唯一写者**：`RaceStatsTracker.openRoleTurn` 开窗写 `g.roleAt[role]`（含 `preJudge`）、关窗落 `roleDurations` 后清表针，`settleStage` / `beginStage` / `resetAll` / 窗口重建联动清理；`RaceManager.persist` 与 `bgDrainSessions` / `preparingRoles` 一并剔除 `roleAt`，防重启算出假活耗时。
+> - **③ 跨端投影**：`raceProjection` 在 `canTick`（非 `finished` / 非 `error` / `closed`，打断态仅 `liveBusy`）下优先用 `g.roleAt[role]` 折算已流逝毫秒 + 身份键 `${raceId}:${stage}:${role}:${roleAt}`，`stageRoleDurationMs` = 已落账 + 在飞；未开窗回落 `TurnClock`，仍只发毫秒（契约 347 / 574）。
+> - **④ 双端消费**：桌面 `raceStore` 按 `race.roleTimer` / `race.stats` / `race.stage` / `race.done` 同步 `roleAt`；`RaceLane` 走针改「已落账 + 在飞窗」并跳过尾部中间 `turn_end`；`JudgePanel` 初审等待卡优先 `race.roleAt.preJudge`。手机端 `RaceRoleElapsed` 数据源恢复即正常。
+> - **⑤ 验证**：13 文件（7 实现 + 6 测试）；定向 **9 文件 / 115 例全绿**，把 main 合回任务分支解 3 处冲突后同批 **134 例**复跑全绿；`npm run typecheck` 四段 + 全链静态门禁 exit 0、`oxlint` 定向 0 error、`npm run scope:check` 13 文件在允许面内；按契约 417 **未跑全量**；真机双端走针**待用户实测**。
+> - **行为口诀**：**「谁在飞认 `roleAt`，回合清表不丢表；接续子回合只累加，双端只认毫秒键」**。
+>
+> 最后更新：2026-11-18（**赛马角色在飞耗时真源收口** —— 后台挂起等 drain 与接续子回合不再断表 · 主进程 `roleAt` 单一真源 · 双端同源走针 · 定向 9 文件 134 例全绿，待用户实测）
+
 > 🆕 **2026-11-18 追加（赛马执行/审计闭环可靠性收口 —— 回合结算上限分层不再误斩在飞回合 · 打断态如实呈现仍在跑的角色 · 解耦与空闲挂起回合可被叫停 · 审计列表符号与加粗同源修复 · 价目未知不再显示 ¥0 且部分计价标下限 · race.list 投影摘要缓存，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 同日条目）**：用户附手机端赛马截图报「提示我需要处理，执行者显示已停止，但我看还在运行呢啊」，要求「全部修复」。判据：**功能设计遗漏**（六处）—— ① 回合结算只规划「忙等上限」一种兜底，`busyMaxWaitMs` 对前台 `running` 与审批 `awaiting` 一视同仁而 `TurnWatchdog` 在 `turn.ended` 时已撤防，导致在跑的执行者被强判 `end_turn` 交卷、审计拿半成品判 FAIL、修复指令撞安全门、整场静默停摆；② `bgDrain` 挂起定时器未随续跑回合撤销；③ 打断态只按「应用重启」一种语义规划，角色仍在跑时双端一律「已停止」并丢失单角色停止入口；④ 编排器「在飞回合」只认 `pendingTurns`，且 `cancelTurn` 对仅等 drain 的空闲适配器透传 `sessions.cancel`；⑤ 审计问题抽取只覆盖「`-`/`*` + 空格」单一列表形态且正则 `\s*` 允许零空白，吞掉 `**加粗**` 首星；⑥ 费用展示只规划「有价」一态，编排模型无价时显示 `¥0` 且部分计价无下限标识。落地：
 > - **① 结算上限分层**：`running`/`starting` 不再按 `busyMaxWaitMs` 强结算（改 3h 硬兜底），仅 `awaiting` 满 15 分钟以 **`interrupted`** 收束；挂起改 `bgPending` + 单调 `bgToken`，`turn.started` 即撤 `bgDrain`，`onMarkBgDrain` 增 `onCancel` 支持空闲挂起直接按 `cancelled` 收束。
 > - **② 打断态判据**：新增 `isRaceRoleLiveBusy`（三态恒忙，`interrupted` 只收束未水合/已关闭/空闲残余），接入双端泳道、状态条、审计卡、角色卡与抽屉；桌面打断态收起 `💬`，审计卡放大弹层绑 `laneZoomable` 且恒传 `finished={false}`。

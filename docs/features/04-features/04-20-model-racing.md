@@ -791,4 +791,29 @@
 
 **行为口诀**：**「运行中的回合不吃静默窗的刀；打断不等于停跑；叫停先认会话忙；价目未知给破折号、下限加等号；列表符号后面必须有空格」**。
 
+## 赛马角色在飞耗时真源收口 —— 后台挂起等 drain 与接续子回合不再断表（2026-11-18 追加，契约 574）
+
+**用户诉求**：用户附手机端赛马「交叉反驳」阶段截图问「**选手 A 的进行中怎么没有时间，选手 B 有**」——`claude-opus-5-5`（选手 B）状态行显示「进行中 16m 42s」，`gemini-4-carbon`（选手 A）只有「进行中」。
+
+**判据：功能设计遗漏补齐（非纯代码 bug）** —— 2026-11-15 落地的角色级用时只规划了「单引擎回合 `TurnClock`」与「已落账 `roleDurations`」两段真源，**整轮 `runTurn` 的完整生命周期从未有独立表针**，于是三个真实窗口都断表：
+
+- **后台挂起等 drain 窗口**：Antigravity 等引擎子代理回传前，前台子回合先以 `turn.ended(backgroundPending: true)` 收尾、会话回 `idle`，主进程 `clearTurnClock` 随即把 `turnElapsedFor` 清成 `undefined`；而 `runTurn` 的关窗（写 `roleDurations`）要等真正交卷才发生。两段真源同时为空 → `turnElapsedMs` 不下发、`stageRoleDurationMs` 拼不出来，手机 `RaceRoleElapsed` 返回 `null`、桌面 `RaceLane` 断表（正是截图里选手 A 的形态；同屏选手 B 仍在单回合内飞，`TurnClock` 有效所以有「16m 42s」）。
+- **自起接续子回合**：子代理结果落盘后唤醒接续回合，`TurnClock` 从 0 重新盖章，投影会从「16m 42s」跌回「5s」，前段耗时被整段吞掉。
+- **引擎冷启动 / 防抖收口窗**：`runTurn` 已派发但适配层还没回 `running`、以及回合收笔后的防抖等待期，两段真源同样都没有值。
+
+**落地**：
+
+- **① 共享契约（`src/shared/race.ts`）** —— `RaceGroup` 增进程内瞬态 `roleAt?: Partial<Record<RaceRole, number>>`（各角色当前在飞回合起点，**绝不落盘**）；`RaceEvent` 增 `race.roleTimer`，并让 `race.stats` 携带同一次快照的 `roleAt` 原子同步。
+- **② 主进程唯一写者（`src/main/race/raceStatsTracker.ts`）** —— `openRoleTurn` 开窗即按 `roleForSession` 反查角色写 `g.roleAt[role]`（含 `preJudge`），关窗把本次时长累加进 `roleDurations[role]` 后再清表针；`settleStage` / `beginStage` / `resetAll` / 窗口重建（`syncRoleAt`）联动清理。`roleAt` 与 `stageAt` / `stats` 写权同源收在 tracker，编排器只保留单行委托，门面 parity 测试守「服务内不得直接赋值」。
+- **③ 不落盘（`src/main/race/RaceManager.ts`）** —— `persist` 与 `bgDrainSessions` / `preparingRoles` 一并剔除 `roleAt`，杜绝重启后凭旧起点算出假活耗时。
+- **④ 跨端投影（`src/main/remote/raceProjection.ts`）** —— `canTick`（`!finished` 且会话非 `error` / `closed`，`interrupted` 时仅 `liveBusy` 放行）为真时优先用 `g.roleAt[role]` 折算**已流逝毫秒**并给配对身份键 `${raceId}:${stage}:${role}:${roleAt}`，`stageRoleDurationMs` = 已落账 + 在飞；未开窗（单测直调等）才回落 `TurnClock`。仍严格只下发毫秒、绝不下发起点时间戳（契约 347 / 574）。
+- **⑤ 双端消费** —— 桌面 `raceStore` 按 `race.roleTimer` / `race.stats` / `race.stage` / `race.done` 维护 `roleAt` 生命周期；`RaceLane` 头部走针改「阶段角色已落账 + `roleAt` 在飞窗」，消息兜底起点跳过尾部已落盘的中间 `turn_end`（否则接续段落会从头起算），并与 `isRaceRoleLiveBusy` 的打断态判据共存；`JudgePanel` 初审等待卡优先取 `race.roleAt.preJudge` 再回落 `turnStartedAt` / `stageAt`。手机端无需改渲染 —— `RaceRoleElapsed` 拿回 `stageRoleDurationMs` 即恢复正常单调外推。
+- **⑥ 关键文件**：`src/shared/race.ts`、`src/main/race/raceStatsTracker.ts`、`src/main/race/RaceManager.ts`、`src/main/remote/raceProjection.ts`、`src/renderer/src/store/raceStore.ts`、`src/renderer/src/components/race/RaceLane.tsx`、`src/renderer/src/components/race/JudgePanel.tsx`。
+
+**验证**：改动 13 文件（7 实现 + 6 测试）；定向 `npx vitest run src/main/race/raceStatsTracker.test.ts src/main/race/RaceOrchestrator.facade.test.ts src/main/race/RaceOrchestrator.timing.test.ts src/main/race/RaceManager.bgDrain.test.ts src/main/remote/raceProjection.test.ts src/renderer/src/components/race/RaceLane.test.tsx src/renderer/src/components/race/JudgePanel.preJudge.test.tsx mobile/src/components/RaceElapsed.test.tsx src/shared/race.test.ts` → **9 文件 / 115 例全绿**；把 main 合并回任务分支时解决 3 处冲突（`roleAt` × 角色消息摘要缓存 × `isRaceRoleLiveBusy`），同批 **9 文件 / 134 例**复跑全绿；`git diff --check` 无冲突标记残留，双亲 `git diff HEAD^1..HEAD` / `HEAD^2..HEAD` 复盘无丢改动；`npm run typecheck` 四段 + 全链静态门禁通过、`oxlint` 定向 0 error、`npm run scope:check` 13 文件在允许面内。按契约 417 **未跑全量**。
+
+**待用户实测**：① 赛马进行中让某个选手的前台回合先收尾等子代理 / drain（另一选手仍在跑）：双端选手卡与「执行过程」抽屉头都应继续显示本阶段角色用时，不再只剩「进行中」。② 子代理回传后接续子回合：耗时从原值继续走，不归零也不跳回个位数。③ 该选手真正交卷后，角色卡用时与统计卡同阶段时长对齐。
+
+**行为口诀**：**「谁在飞认 `roleAt`，回合清表不丢表；接续子回合只累加，双端只认毫秒键」**。
+
 > [← 返回总览](../index.md)
