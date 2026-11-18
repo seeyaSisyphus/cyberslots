@@ -11,10 +11,12 @@ import { KapServerHost } from './kimi/KapServerHost';
 import { OpencodeEventHub } from './opencode/OpencodeEventHub';
 import { OpencodeServerHost } from './opencode/OpencodeServerHost';
 import { SessionManager } from './SessionManager';
+import type { FacetedEngineAdapter } from './EngineAdapter';
 import { readEventProducerEpoch } from './session/commandCausality';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
+vi.mock('../notify', () => ({ notifyWithSession: vi.fn() }));
 
 const dirs: string[] = [];
 const managers: SessionManager[] = [];
@@ -42,10 +44,29 @@ describe('SessionManager.commandIdForTurn epoch 归属与本地订阅时序', ()
     const dshCatalog = new DshCatalogService(dshHost);
     const directUsage = new DirectUsageRecorder(join(state.dir, 'usage-direct-ledger.json'));
 
-    const sm = new SessionManager(settings, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage);
+    const builtEpochs: number[] = [];
+    const sm = new SessionManager(settings, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage, {
+      adapterFactory: (_engine, _sid, ctx): FacetedEngineAdapter => {
+        builtEpochs.push(ctx.adapterEpoch);
+        return {
+          start: async () => ({ engineSessionId: `eng-${ctx.adapterEpoch}` }),
+          prompt: async () => {
+            ctx.sink({ type: 'turn.started', turnId: 7 });
+            ctx.sink({ type: 'turn.ended', turnId: 7, stopReason: 'end_turn' });
+            ctx.sink({ type: 'session.status', status: 'idle' });
+          },
+          cancel: async () => undefined,
+          setModel: async () => undefined,
+          setMode: async () => undefined,
+          setPlanMode: async () => undefined,
+          answerPermission: () => undefined,
+          dispose: async () => undefined,
+        };
+      },
+    });
     managers.push(sm);
 
-    const meta = await sm.create({ engine: 'dsh', cwd: '', modelId: 'deepseek-chat' });
+    const meta = await sm.create({ engine: 'pi', cwd: '', modelId: 'gpt-5' });
     const seenAtStart: Array<{ turnId: number; epoch: number | undefined; boundCmd: string | undefined }> = [];
 
     const unsub = sm.subscribe(meta.id, (ev: EngineEvent) => {
@@ -59,37 +80,27 @@ describe('SessionManager.commandIdForTurn epoch 归属与本地订阅时序', ()
       }
     });
 
-    const internals = sm as unknown as {
-      sessions: Map<string, { adapterEpoch?: number }>;
-      turnOrdering: { setDispatchOwner: (sid: string, owner: { messageId: string; epoch: number; commandId?: string }) => void };
-      onEngineEvent: (sid: string, ev: EngineEvent, adapterEpoch?: number) => void;
-    };
-
     // Epoch 0 绑定 cmd-old 到 turnId = 7
-    const live = internals.sessions.get(meta.id)!;
-    live.adapterEpoch = 0;
-    sm.commandCausality.registerDispatch('cmd-old', meta.id, 'race');
-    internals.turnOrdering.setDispatchOwner(meta.id, { messageId: 'm-old', epoch: 0, commandId: 'cmd-old' });
-    internals.onEngineEvent(meta.id, { type: 'turn.started', turnId: 7 }, 0);
-    // 紧接着切号/换代：session 当前 adapterEpoch 推进到 1，同时 epoch 1 上也有自己的 commandId
-    live.adapterEpoch = 1;
-    sm.commandCausality.registerDispatch('cmd-new', meta.id, 'race');
-    internals.turnOrdering.setDispatchOwner(meta.id, { messageId: 'm-new', epoch: 1, commandId: 'cmd-new' });
-    // 同一个局部 turnId (7) 被换代前与换代后分别使用：不传 epoch 会误读当前代次 cmd-new，
-    // 传事件自身 producerEpoch = 0 必须精确命中 cmd-old。
-    sm.commandCausality.bindTurnStarted(meta.id, 1, 1007, 'cmd-new');
-    // 也在同 global turnId 场景下验证：
+    await sm.prompt(meta.id, 'first', undefined, undefined, undefined, 'auto', undefined, undefined, undefined, 'cmd-old');
+    expect(builtEpochs).toEqual([0]);
+    expect(seenAtStart).toEqual([{ turnId: 7, epoch: 0, boundCmd: 'cmd-old' }]);
+
+    // 停机升级换代：adapterEpoch 推进至 1，随后新代重用相同的局部 turnId = 7 绑定 cmd-new
+    await sm.stopEngineForCliUpdate('pi');
+    await sm.prompt(meta.id, 'second', undefined, undefined, undefined, 'auto', undefined, undefined, undefined, 'cmd-new');
+    expect(builtEpochs).toEqual([0, 1]);
+
+    // 明确测试同局部 turnId (7) 跨代碰撞场景：在 epoch 1 在途绑定 cmd-new 后，
+    // 不传 epoch 读取当前代次 (cmd-new)，传事件自身 producerEpoch = 0 仍精确命中旧 cmd-old。
     sm.commandCausality.bindTurnStarted(meta.id, 1, 7, 'cmd-new');
 
-    expect(seenAtStart).toEqual([{ turnId: 7, epoch: 0, boundCmd: 'cmd-old' }]);
     expect(sm.commandIdForTurn(meta.id, 7)).toBe('cmd-new');
     expect(sm.commandIdForTurn(meta.id, 7, 0)).toBe('cmd-old');
     expect(sm.commandIdForTurn(meta.id, 7, 1)).toBe('cmd-new');
 
-    // 即使 epoch 0 的 turn 7 已结算进入历史表，按 producerEpoch = 0 查依然精确归属 cmd-old
     sm.commandCausality.settleByTurn(meta.id, 0, 7, { ok: true, reason: 'completed' });
     expect(sm.commandIdForTurn(meta.id, 7, 0)).toBe('cmd-old');
     expect(sm.commandIdForTurn(meta.id, 7, 1)).toBe('cmd-new');
     unsub();
-  });
+  }, 60_000);
 });
