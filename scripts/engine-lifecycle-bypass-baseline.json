@@ -1,7 +1,7 @@
 {
   "version": 1,
   "updatedAt": "2026-11-19",
-  "reason": "P3.2: wire codex onto EngineSessionPipeline and isolate wire parsing into dialect/wireParse.ts",
+  "reason": "P3.2: wire claude onto EngineSessionPipeline and isolate wire parsing into dialect/wireParse.ts",
   "files": {
     "src/main/engine/antigravity/antigravityAcp.ts": {
       "raw": 0,
@@ -70,85 +70,6 @@
       "terminal": 0,
       "rawWireRead": 1,
       "fingerprint": "91a87500d8aa1499"
-    },
-    "src/main/engine/claude/ClaudeAdapter.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 29,
-      "rawWireRead": 1,
-      "fingerprint": "f5470633c6c0d29e"
-    },
-    "src/main/engine/claude/claudeAgentInit.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 4,
-      "fingerprint": "5f93f9f327bee413"
-    },
-    "src/main/engine/claude/claudeControlPlane.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 13,
-      "fingerprint": "c90c055eb09c01dd"
-    },
-    "src/main/engine/claude/claudeGoalRuntime.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 8,
-      "fingerprint": "c938203311517f37"
-    },
-    "src/main/engine/claude/claudeMcpConfig.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 2,
-      "fingerprint": "8296d81c76300722"
-    },
-    "src/main/engine/claude/claudeMessageRouter.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 3,
-      "fingerprint": "a4d7b8e495fea07a"
-    },
-    "src/main/engine/claude/claudeResultRouter.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 1,
-      "fingerprint": "aac01e2491fb7702"
-    },
-    "src/main/engine/claude/claudeSkillProposalProbe.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "d02268acb7084612"
-    },
-    "src/main/engine/claude/claudeSystemRouter.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 2,
-      "fingerprint": "05d5b28bf366ab10"
-    },
-    "src/main/engine/claude/claudeWire.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "d81b457e78008a60"
-    },
-    "src/main/engine/claude/modelWindows.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "13479a3e595ed6db"
-    },
-    "src/main/engine/claude/resolveClaude.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 2,
-      "fingerprint": "80d7c52670a2c02a"
-    },
-    "src/main/engine/claude/workflowTranscript.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "d02268acb7084612"
     },
     "src/main/engine/dsh/DshAdapter.ts": {
       "raw": 0,

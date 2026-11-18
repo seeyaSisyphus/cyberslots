@@ -16,6 +16,7 @@ import { app } from 'electron';
 import { log } from '../../log/logger';
 import { retainCorruptCopy, writeJsonAtomicSync } from '../../util/atomicFile';
 import { claudeModelBaseId } from './resolveClaude';
+import { parseClaudeBomJson } from './dialect/wireParse';
 
 interface ModelWindowsFile {
   version: 1;
@@ -40,7 +41,7 @@ export class ClaudeModelWindows {
     this.loaded = true;
     if (!this.filePath || !existsSync(this.filePath)) return;
     try {
-      const doc = JSON.parse(readFileSync(this.filePath, 'utf8').replace(/^\uFEFF/, '')) as ModelWindowsFile;
+      const doc = parseClaudeBomJson<ModelWindowsFile>(readFileSync(this.filePath, 'utf8'));
       if (doc && typeof doc === 'object' && doc.windows && typeof doc.windows === 'object') {
         for (const [id, w] of Object.entries(doc.windows)) {
           if (typeof w === 'number' && w >= MIN_WINDOW && w <= MAX_WINDOW) this.windows[id] = w;

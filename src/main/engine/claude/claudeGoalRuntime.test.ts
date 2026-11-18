@@ -17,7 +17,7 @@ function setup(overrides?: { resuming?: boolean; hasActivity?: boolean }) {
   let cancelCleared = 0;
   const runtime = new ClaudeGoalRuntime(
     {
-      ingest: (f) => kernel.ingest(f),
+      emitFrame: (f) => kernel.applyIntent(f),
       emitGoalUpdate: (goal: GoalInfo | null) => events.push({ type: 'goal.update', goal: goal ? { ...goal } : null }),
       emitUsageUpdate: (used, size) => events.push({ type: 'usage.update', used, size }),
       hasChild: () => true,

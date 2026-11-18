@@ -31,7 +31,7 @@ import {
   readModelCumulative,
 } from './resultUsage';
 export interface ClaudeResultRouterHost {
-  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus' | 'emitTurnEnded'>;
+  readonly kernel: Pick<TurnLifecycleKernel, 'applyIntent' | 'setStatus' | 'emitTurnEnded'>;
   readonly turnSettlement?: TurnSettlementController;
   readonly usageProfile?: UsageKernelProfile;
   readonly toolCards: ToolCardController;
@@ -121,7 +121,7 @@ export class ClaudeResultRouter {
     if (isError) {
       const msg = ev.resultText ?? ev.errorText ?? (subtype || L('运行失败', 'Run failed'));
       if (subtype !== 'error_during_execution') {
-        this.host.kernel.ingest({ kind: 'error', turnId, source: classifyResultError(msg), message: msg });
+        this.host.kernel.applyIntent({ kind: 'error', turnId, source: classifyResultError(msg), message: msg });
       }
     }
     const resultHasUsage = ev.hasUsage;

@@ -26,7 +26,7 @@ function setup() {
     emit: (e) => events.push(e),
     toolCardOptions: { getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' },
   });
-  const ingest = (f: Parameters<typeof kernel.ingest>[0]) => kernel.ingest(f);
+  const emitFrame = (f: Parameters<typeof kernel.applyIntent>[0]) => kernel.applyIntent(f);
   const toolCards = kernel.toolCards;
   let turnId = 1;
   let caps = new Set<string>();
@@ -34,7 +34,7 @@ function setup() {
   let overflowTokens = 0;
   const agentInit = new ClaudeAgentInit(
     {
-      ingest,
+      emitFrame,
       toolCards,
       hasChild: () => false,
       send: () => true,
@@ -96,7 +96,7 @@ function setup() {
   });
   const goalRuntime = new ClaudeGoalRuntime(
     {
-      ingest,
+      emitFrame,
       emitGoalUpdate: (goal) => events.push({ type: 'goal.update', goal }),
       emitUsageUpdate: (used, size) => events.push({ type: 'usage.update', used, size }),
       hasChild: () => false,
@@ -114,7 +114,7 @@ function setup() {
     { mode: 'default', plan: false },
   );
   const messageRouter = new ClaudeMessageRouter({
-    ingest,
+    emitFrame,
     toolCards,
     subagents,
     workflows,
@@ -126,7 +126,7 @@ function setup() {
     emitPlanUpdate: (tid: number, entries: PlanEntry[]) => events.push({ type: 'plan.update', turnId: tid, entries }),
   });
   const systemRouter = new ClaudeSystemRouter({
-    ingest,
+    emitFrame,
     toolCards,
     agentInit,
     controlPlane,

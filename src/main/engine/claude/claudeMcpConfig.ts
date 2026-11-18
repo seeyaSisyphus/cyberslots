@@ -7,10 +7,11 @@ import { mergeMcpServerMaps, McpProjectionError, registryClaudeServers, registry
 import { log } from '../../log/logger';
 import { writeJsonAtomicSync } from '../../util/atomicFile';
 import type { BrowserToolProvider, ComputerToolProvider } from '../toolProviders';
+import { parseClaudePlainJson } from './dialect/wireParse';
 
 export function readMcpServersFile(path: string, sessionId: string): Record<string, unknown> | undefined {
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { mcpServers?: Record<string, unknown> };
+    const parsed = parseClaudePlainJson<{ mcpServers?: Record<string, unknown> }>(readFileSync(path, 'utf8'));
     return parsed.mcpServers ?? {};
   } catch (err) {
     log.warn('extension.mcp', 'user claudeMcpConfig parse failed, skipped', { path, sessionId }, err);
@@ -40,7 +41,7 @@ export function claudeMergedMcpConfigPath(input: {
     if (!provider) continue;
     try {
       const file = provider.claudeMcpConfigPath(input.sessionId);
-      const parsed = JSON.parse(readFileSync(file, 'utf8')) as { mcpServers?: Record<string, unknown> };
+      const parsed = parseClaudePlainJson<{ mcpServers?: Record<string, unknown> }>(readFileSync(file, 'utf8'));
       sources.push({ origin, servers: parsed.mcpServers ?? {} });
     } catch (err) {
       log.warn('session', 'tool-provider claude mcp config merge failed', { sessionId: input.sessionId, origin }, err);
