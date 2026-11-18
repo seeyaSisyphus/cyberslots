@@ -1,5 +1,16 @@
 # 更新记录
 
+> 🆕 **2026-11-18 追加（后台命令任务卡双行化 —— 引擎回执样板剥除 · 标题独占首行 · 左侧图标星芒环绕 · 展开区去 Box-in-Box · 复制按钮仅图标，详见 [index.md](index.md) 与 [04-features/04-256-engine-background-task-ux-parity.md](04-features/04-256-engine-background-task-ux-parity.md) §13）**：手机端后台命令卡把命令复读三遍（卡头截断 / `COMMAND` / `OUTPUT` 里的 `Task Description:`）、`Created At:` 与 36 位 UUID 撑出半屏，`in background` 英文微标与同屏中文割裂，一张卡叠 4 层边框。属**功能设计遗漏**（卡片只按前台单行命令规划，后台派发回执被当真实输出渲染）。落地：
+> - **① 共享回执投影**：新增 `src/shared/shellBackground.ts` —— `parseShellBackgroundReceipt` 提短任务号 / 日志路径 / 回落命令并剥除样板，`resolveShellBackgroundState` 归约运行中 / 已派发 / 双行卡三态，终态清标（契约 212）。
+> - **② 双行卡头（双端同构）**：24px 圆槽图标 + 标题独占首行 + 次行「后台」淡金 /「已派发」中性微标、`#短任务号` 与右端 `≥2s` 耗时。
+> - **③ 星芒环绕**：进行态圆槽内挂 `AgentOrbitRing`，后台卡去掉右下 `BrandSpinner`；前景命令卡保持行内 spinner。
+> - **④ 展开区**：纯回执态只给单行状态摘要 + 一行可复制日志路径，`Command` 去内层实线框改无框浅底圆角。
+> - **⑤ 复制仅图标**：三处复制钮统一 6×6 图标钮（文案走 `aria-label` / `Tip`），补 6 条 i18n 双端同源词条。
+> - **⑥ 验证**：定向 8 文件 84 例全绿；`npm run typecheck` 四段 + 全链静态门禁 exit 0；`oxlint --type-aware` 0/0；按契约 417 **未跑全量**；真机**待用户实测**。
+> - **行为口诀**：**「后台卡双行站，星芒绕图标转；回执只留短号与日志，复制只剩一枚图标」**。
+>
+> 最后更新：2026-11-18（**后台命令任务卡双行化** —— 回执剥噪只留短任务号与日志路径 · 左侧图标星芒环绕承载进行态 · 去 Box-in-Box · 复制仅图标 · 定向 8 文件 84 例全绿，待用户实测）
+
 > 🆕 **2026-11-18 追加（双端深色模式文字发虚根治 —— 字体栈优先命中系统带 hinting 的 `Noto Sans CJK SC` · 深色三阶墨色提亮并拉出真等距明度阶梯 · 通知浮窗 / 浏览器弹窗 / 批注注入层 / 滚动条四类附属面同源收口，功能设计遗漏补齐 + 纯 bug 修复，详见 [index.md](index.md) 与 [04-features/04-127-markdown-typography-and-reading-experience.md](04-features/04-127-markdown-typography-and-reading-experience.md) §6 同日条目）**：用户切换深色模式后附截图报障「感觉文字有点发虚，是我显示器问题还是代码问题」。先排除硬件再定责：本机为 Linux X11 + 1920×1080（约 92.5 PPI、缩放 1.0，非 HiDPI），`Xft.rgba` 为 `none`、`hintstyle` 为 `hintslight`，同屏系统顶栏近纯白字清晰、而应用内正文笔画中心亮度峰值仅 204~220/255，差异全在应用自身的字体来源与墨色取值。判据：**① 字体栈只规划了「本地打包」一种形态（功能设计遗漏）** + **② 深色墨色缺亮芯、三级阶梯粘连（功能设计遗漏）** + **③ 附属面各自硬编码主题值（纯 bug）**。落地：
 > - **① 字体栈改「系统 CJK 优先 + 内置分片回退」（`tailwind.config.js` / `mobile/tailwind.config.ts` / 双端 `body`）** —— 2026-10-15 只想到「打包即清晰」，但 Chromium 对 WebFont 走 `FontCustomPlatformData` 管线，**绕过 Linux Fontconfig `hintslight` 纵向网格对齐**，`12~15px` 汉字横画跨两个物理像素、深色底上散成灰带；本机同版本 Electron 离屏实测 `subpixel-antialiased` 与 `antialiased` **像素差为 0**（改抗锯齿开关在 X11 灰阶环境完全无效），变量是字体来源。首项改 `'"Noto Sans CJK SC"'` 直接命中系统字体的 hinting，次项保留内置 `'"Noto Sans SC"'` WOFF2 分片供无该系统字体的 Windows / macOS 回退；换字体前先度量核验：两字体行高 `27.9375px`、字宽 `90.0156px` 逐像素一致、墨迹质心差 <0.5px，排版零位移。移动端补一份 `fontFamily.sans`（此前无该配置），使显式 `font-sans` 组件与 `body` 同源。
 > - **② 深色三阶墨色重建（双端 `index.css`）** —— `--ink: #eceae3`（对 `--bg` 14.58:1，移动端 `#1b1814` 上 14.69:1）、`--ink-soft: #c6c2b8`、`--ink-faint: #a09b92`；CIELAB 明度 `92.67 / 78.49 / 64.15`，相邻差 **14.18** 与 **14.34**（互差 0.16，真等距；旧值 ink↔soft 仅 7.4 才是「主次同亮」的病根）。`--ink-faint` 的两条硬约束同时成立：`--bg-input`（`#211f1e`）上 **5.94:1**（守在占位符 5.0–6.0 区间），最亮深色底 `--bg-active`（`#363330`）上 **4.54:1**（≥ WCAG AA）—— 后者在 token 根部一次性修好双端全部 `bg-bg-active + text-ink-faint` 计数微胶囊。
