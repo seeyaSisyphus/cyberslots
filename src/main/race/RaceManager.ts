@@ -14,9 +14,8 @@ import { join } from 'node:path';
 
 import { IPC } from '@shared/ipc';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
-import type { EngineId, UsageInfo } from '@shared/types';
+import type { EngineEventEnvelope, EngineId, UsageInfo } from '@shared/types';
 import { engineManifest } from '@shared/engines';
-import { engineTurnSettleQuietMs } from '@shared/engineCapabilities';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceOutcome, RaceRole, RaceRoleConfig } from '@shared/race';
 import { raceOutcome } from '@shared/race';
 import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
@@ -24,7 +23,7 @@ import { buildRaceResultReport } from '@shared/raceResultReport';
 import { RaceNotDeliveredError } from './raceChainError';
 import { raceImageLimitForEngines } from '@shared/mobileImagePolicy';
 import type { SessionPort } from '../app/sessionPort';
-import { BG_DRAIN_MAX_WAIT_MS, isNoOpTurnEnd, settleEngineTurn } from '../infra/turnSettle';
+import { isNoOpTurnEnd, settleEngineTurn } from '../infra/turnSettle';
 import type { SettingsStore } from '../config/settings';
 import { automatedPromptBlockedError } from '../infra/automatedPromptGuard';
 import { L, mainLang } from '../i18n';
@@ -116,15 +115,6 @@ export class RaceManager implements RaceSessionHost {
   private remoteEmitter: ((raceId: string, event: RaceEvent) => void) | undefined;
   private readonly orchestrator: RaceOrchestrator;
   /** 已做过开局账号预检的赛马（每场仅一次，内存态）。 */
-  /** 后台挂起的角色会话：turn.ended 时 backgroundPending=true（引擎后台任务
-   *  存活或待接续）即会话未「消停」——该角色回合暂缓结算、不推进阶段，
-   *  等无挂起回合收尾（典型为后台结果接续回合的 stopReason='background'
-   *  结束）视为真正收尾。随订阅注销/赛马收官/会话删除清理。
-   *  每个挂起带一张绝对超时定时器：引擎账本假阳性/后台任务僵死时 drain
-   *  永远不会来，超时就按现有 transcript 交卷，杜绝赛马永久挂死
-   *  （2026-09-11 codex 初审 wait_agent 回合内消费完子代理结果、接续回合
-   *  不到来导致的死锁事故）。 */
-  private readonly awaitingBgDrain = new Map<string, { timer: NodeJS.Timeout; onCancel?: () => void }>();
 
   private readonly historyStore = new RaceHistoryStore(join(app.getPath('userData'), 'raceContext'));
   /** 冻结快照进程内缓存：不可变内容无需每个角色都同步 readFileSync + JSON.parse。 */
@@ -252,7 +242,7 @@ export class RaceManager implements RaceSessionHost {
 
   /** 该角色会话是否正处于后台挂起等 drain 窗口（供测试/投影查询）。 */
   isAwaitingBgDrain(sessionId: string): boolean {
-    return this.awaitingBgDrain.has(sessionId);
+    return this.orchestrator.roleRunner.isAwaitingBgDrain(sessionId);
   }
 
   /** 用户选定采纳策略（+可选评语）→ 裁判产出最终方案。 */
@@ -348,10 +338,7 @@ export class RaceManager implements RaceSessionHost {
    *  `cancelled` 结算 —— 绝不透传空转的 `sessions.cancel`，避免让 Claude 等适配器
    *  把 `cancelRequested` 污染到下一回合或挂死 15 分钟等待窗。 */
   cancelTurn(sessionId: string): void {
-    const entry = this.awaitingBgDrain.get(sessionId);
-    if (entry && !this.sessions.isSessionBusy?.(sessionId)) {
-      this.unmarkBgDrain(sessionId);
-      if (entry.onCancel) queueMicrotask(() => entry.onCancel?.());
+    if (this.orchestrator.roleRunner.consumeIdleBgDrainCancel(sessionId, Boolean(this.sessions.isSessionBusy?.(sessionId)))) {
       return;
     }
     void this.sessions.cancel(sessionId);
@@ -476,18 +463,18 @@ export class RaceManager implements RaceSessionHost {
    *  交卷时按费率表（findPricing + estimateRowCostUsd，与主进程用量统计
    *  同口径）估算 costUsd 一并上报；未匹配费率（如 relay 别名）不传，不计。 */
   onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean, costUsd?: number, costPartial?: boolean) => void, expectedCommandId?: string): () => void {
-    // codex 内部回合的间隔实测可达 3-4s（大任务拆回合、回合间要思考），2s
-    // 静默窗会在执行者还在写文件时误判交卷 → 审计拿到空改动摘要误判 FAIL
-    // （2026-08-08 fork 赛马事故）。codex 放宽到 8s，其余引擎维持 2s。
-    const engine = this.sessions.engineRef(sessionId)?.engine;
-    const settleMs = this.options.settleMsOverride ?? (engine ? engineTurnSettleQuietMs(engine) : 2000);
+    // 统一从主进程已解析的 ProtocolProfile.turnSettlement 取 K2 回合结算配置（单一真源）。
+    const profile = this.sessions.turnSettlementProfileFor?.(sessionId);
+    const settleMs = this.options.settleMsOverride ?? profile?.quietWindowMs ?? 2000;
+    const verifyMs = this.options.verifyMsOverride ?? profile?.noOpVerifyMs;
     return settleEngineTurn({
       sessionId,
       subscribe: (sid, fn) => this.sessions.subscribe(sid, fn),
       automatedPromptBlockingStatus: (sid) => this.sessions.automatedPromptBlockingStatus(sid),
       pendingAccountRecovery: (sid) => this.sessions.pendingAccountRecovery?.(sid),
+      profile,
       settleMs,
-      verifyMs: this.options.verifyMsOverride,
+      verifyMs,
       clock: this.options.clock,
       logScope: 'race',
       expectedCommandId,
@@ -615,28 +602,32 @@ export class RaceManager implements RaceSessionHost {
   }
 
   private markBgDrain(sessionId: string, onTimeout: () => void, onCancel?: () => void): void {
-    if (this.awaitingBgDrain.has(sessionId)) return;
-    const schedule = this.options.clock?.setTimeout ?? setTimeout;
-    const maxWait = this.options.bgDrainMaxWaitMs ?? BG_DRAIN_MAX_WAIT_MS;
-    const timer = schedule(() => {
-      this.awaitingBgDrain.delete(sessionId);
-      this.syncBgDrainOnGroup(sessionId, false);
-      onTimeout();
-    }, maxWait);
-    this.awaitingBgDrain.set(sessionId, { timer, onCancel });
-    this.syncBgDrainOnGroup(sessionId, true);
-    log.info('race', 'role turn withheld pending background drain', { sessionId });
+    this.orchestrator.roleRunner.markBgDrain(sessionId, onTimeout, onCancel);
   }
 
   /** 摘挂起标记（并清超时定时器）；返回是否曾挂起（语义同原 Set.delete）。 */
   private unmarkBgDrain(sessionId: string, emitEvent = true): boolean {
-    const entry = this.awaitingBgDrain.get(sessionId);
-    if (!entry) return false;
-    const cancel = this.options.clock?.clearTimeout ?? clearTimeout;
-    cancel(entry.timer);
-    this.awaitingBgDrain.delete(sessionId);
-    this.syncBgDrainOnGroup(sessionId, false, emitEvent);
-    return true;
+    return this.orchestrator.roleRunner.unmarkBgDrain(sessionId, emitEvent);
+  }
+
+  onBgDrainChanged(sessionId: string, awaiting: boolean, emitEvent: boolean): void {
+    this.syncBgDrainOnGroup(sessionId, awaiting, emitEvent);
+  }
+
+  adapterEpochOf(sessionId: string): number {
+    return this.sessions.adapterEpochOf?.(sessionId) ?? 0;
+  }
+
+  commandIdForTurn(sessionId: string, turnId: number, producerEpoch?: number): string | undefined {
+    return this.sessions.commandIdForTurn?.(sessionId, turnId, producerEpoch);
+  }
+
+  subscribeDomainEvents(listener: (batch: readonly EngineEventEnvelope[]) => void): () => void {
+    return this.sessions.domainEvents?.onEnvelopeBatch(listener) ?? (() => undefined);
+  }
+
+  isForegroundBusy(sessionId: string): boolean {
+    return Boolean(this.sessions.isSessionBusy?.(sessionId));
   }
 
   /** 会话删除时的赛马侧级联（由 ipc.ts 的 sessionDelete 处理器接线调用，

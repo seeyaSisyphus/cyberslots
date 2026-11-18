@@ -174,3 +174,19 @@ describe('状态写权唯一（契约 448）', () => {
     expect(STATE_ASSIGN.test('if (a === b) return;')).toBe(false);
   });
 });
+
+/** P1.2：RoleTurnRunner 唯一收管在途回合、重试退避与 bgDrain，编排器内零散装容器操作。 */
+const RUNNER_CONTAINER_RE = /\b(pendingTurns|retryWaits|awaitingBgDrain)\b/;
+
+describe('RoleTurnRunner 生命周期收权（P1.2）', () => {
+  it('RaceOrchestrator.ts 不含 pendingTurns / retryWaits / awaitingBgDrain 直接容器操作', () => {
+    expect(ORCHESTRATOR_SRC).not.toMatch(RUNNER_CONTAINER_RE);
+  });
+
+  it('静态断言自带反例（能红）', () => {
+    expect(RUNNER_CONTAINER_RE.test('this.pendingTurns.set(sid, fn);')).toBe(true);
+    expect(RUNNER_CONTAINER_RE.test('this.retryWaits.get(sid)?.();')).toBe(true);
+    expect(RUNNER_CONTAINER_RE.test('this.awaitingBgDrain.has(sid);')).toBe(true);
+    expect(RUNNER_CONTAINER_RE.test('this.roleRunner.abortRoleTurn(id, role, "supersede");')).toBe(false);
+  });
+});

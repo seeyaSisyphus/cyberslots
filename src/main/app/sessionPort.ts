@@ -23,6 +23,8 @@ export type SessionQueryPort = Pick<
   | 'sessionModelOf'
   | 'normalizeModelName'
   | 'engineRef'
+  | 'adapterEpochOf'
+  | 'turnSettlementProfileFor'
   | 'handoverReceipt'
   | 'automatedPromptBlockingStatus'
   | 'commandIdForTurn'

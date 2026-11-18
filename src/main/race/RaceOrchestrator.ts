@@ -16,7 +16,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
-import type { EngineId, PermissionMode, UsageInfo } from '@shared/types';
+import type { EngineEventEnvelope, EngineId, PermissionMode, UsageInfo } from '@shared/types';
 import type {
   RaceAdoptStrategy,
   RaceArtifacts,
@@ -34,7 +34,7 @@ import type {
   RaceWorkStage,
   RacerRole,
 } from '@shared/race';
-import { RACE_ROLES, RACER_ROLES, isWorkStage, raceOutcome, readOnlyMode, resolveRoleMode } from '@shared/race';
+import { RACE_ROLES, RACER_ROLES, raceOutcome, readOnlyMode, resolveRoleMode } from '@shared/race';
 import { raceCommandAllowed, raceTerminalPatch } from '@shared/raceMachine';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { log } from '../log/logger';
@@ -42,10 +42,9 @@ import { automatedPromptBlockedDisplayText } from '../infra/automatedPromptGuard
 import {
   RaceControlError,
   classifyChainFailure,
-  isNotDeliveredError,
   isSupersededError,
-  shouldRetryTurnError,
 } from './raceChainError';
+import { RoleTurnRunner, type RoleTurnLiveState } from './RoleTurnRunner';
 import {
   auditPrompt,
   builderPrompt,
@@ -113,8 +112,13 @@ export interface RaceSessionHost {
    *  会指向一个不存在的会话，prompt 抛 unknown session → 阶段永久报错循环。 */
   isSessionAlive?(sessionId: string): boolean;
   /** 会话当前是否仍在引擎侧忙碌（含在飞回合与后台挂起等 drain）：用于兜底
-   *  识别已与编排器 pendingTurns 解耦的在飞回合，防止 stopRole/cancel 漏停。 */
+   *  识别已与 RoleTurnRunner 解耦的在飞回合，防止 stopRole/cancel 漏停。 */
   isSessionBusy?(sessionId: string): boolean;
+  isForegroundBusy?(sessionId: string): boolean;
+  adapterEpochOf?(sessionId: string): number;
+  commandIdForTurn?(sessionId: string, turnId: number, producerEpoch?: number): string | undefined;
+  subscribeDomainEvents?(listener: (batch: readonly EngineEventEnvelope[]) => void): () => void;
+  onBgDrainChanged?(sessionId: string, awaiting: boolean, emitEvent: boolean): void;
   /** Fold a session's assistant output into plain text (for hand-off). */
   transcript(sessionId: string): string;
   /** A textual digest of the builder's file changes (for the auditor). */
@@ -148,6 +152,7 @@ export interface RaceOrchestratorOptions {
   emptyTextRetryDelayMs?: number;
   auditEmptyDiffRecheckMs?: number;
   retryBackoffBaseMs?: number;
+  bgDrainMaxWaitMs?: number;
 }
 
 /** 单轮审计的尝试上限（含首次）：审计员未产出可执行裁决时整体重审一次，
@@ -166,17 +171,14 @@ export class RaceOrchestrator {
   /** 进行中的泳道级重试（`raceId:role`）：链收尾时若缺产物的选手正被
    *  重试接管，链让位退出而非抛旧错（防"重试在跑却弹异常横幅"）。 */
   private readonly retrying = new Set<string>();
-  /** 进行中回合等待的唤醒句柄（sessionId → abort）：剔除僵死选手时
-   *  主动 reject 其等待，防止阶段链永久挂起。 */
-  private readonly pendingTurns = new Map<string, () => void>();
-  /** 自动重试退避等待：停止角色/整场中止时可立即唤醒，绝不延迟重发。 */
-  private readonly retryWaits = new Map<string, (userStopped?: boolean) => void>();
   /** 代际计数：重跑规划（restartPlanning）会 bump，旧阶段链收尾时
    *  发现代际不符 → 静默退出，不报错不推进（防旧链尸变干扰新链）。 */
   private readonly gen = new Map<string, number>();
   /** 赛马计时/用量记账叶子（契约 448：状态所有权唯一）：`g.stageAt` 与
    *  `g.stats` 的写权只在 tracker，本类不得再直接赋值。 */
   private readonly tracker: RaceStatsTracker;
+  /** 角色回合生命周期统一持有者：收编在途等待、重试退避、后台挂起与计时窗关闭。 */
+  readonly roleRunner: RoleTurnRunner;
   private readonly clock?: RaceClock;
   private readonly nextId: () => string;
   private readonly emptyTextRetryDelayMs: number;
@@ -204,9 +206,45 @@ export class RaceOrchestrator {
       },
       { now: () => this.nowMs() },
     );
+    this.roleRunner = new RoleTurnRunner(
+      {
+        prompt: (sid, text, effort, atts, echoId, cmdId) => this.host.prompt(sid, text, effort, atts, echoId, cmdId),
+        cancelTurn: (sid) => this.host.cancelTurn(sid),
+        transcript: (sid) => this.host.transcript(sid),
+        onTurnEnded: (sid, cb, cmdId) => this.host.onTurnEnded(sid, cb, cmdId),
+        isSessionBusy: (sid) => this.host.isSessionBusy?.(sid) ?? false,
+        isForegroundBusy: (sid) => this.host.isForegroundBusy?.(sid) ?? this.host.isSessionBusy?.(sid) ?? false,
+        adapterEpochOf: (sid) => this.host.adapterEpochOf?.(sid) ?? 0,
+        commandIdForTurn: (sid, tid, ep) => this.host.commandIdForTurn?.(sid, tid, ep),
+        subscribeDomainEvents: (listener) => this.host.subscribeDomainEvents?.(listener) ?? (() => undefined),
+        onBgDrainChanged: (sid, awaiting, emitEvent) => this.host.onBgDrainChanged?.(sid, awaiting, emitEvent),
+        openTurnWindow: (g) => this.openTurnWindow(g),
+        openRoleTurnWindow: (g, sid) => this.openRoleTurnWindow(g, sid),
+        recordUsage: (g, usage, costUsd, stage, costPartial) => this.recordUsage(g, usage, costUsd, stage, costPartial),
+        currentGeneration: (raceId) => this.gen.get(raceId) ?? 0,
+        isTerminal: (raceId) => this.groups.get(raceId)?.stage === 'done',
+        resolveSessionId: (raceId, role) => this.groups.get(raceId)?.sessions[role],
+        onRetireSession: (raceId, role, sessionId) => {
+          const group = this.groups.get(raceId);
+          if (group && group.sessions[role] === sessionId) {
+            delete group.sessions[role];
+          }
+        },
+      },
+      {
+        clock,
+        idGenerator: this.nextId,
+        retryBackoffBaseMs: this.retryBackoffBaseMs,
+        bgDrainMaxWaitMs: options.bgDrainMaxWaitMs,
+      },
+    );
     // 持久化的 stageAt 属于上一进程的计时窗，重启后本进程没有在飞回合 → 一律清空
     // （口径：只算 AI 跑的时间，停机与人工处理时段都不计）。理由详见 tracker.resetAll。
     this.tracker.resetAll(this.groups.values());
+  }
+
+  getRoleLiveState(raceId: string, role: RaceRole): RoleTurnLiveState | undefined {
+    return this.roleRunner.getRoleLiveState(raceId, role);
   }
 
   private nowMs(): number {
@@ -314,6 +352,7 @@ export class RaceOrchestrator {
     const art = g.artifacts ?? {};
     let plan = await this.runTurnWithRetry(
       g,
+      'judge',
       judgeId,
       withGuard(
         judgeFusePrompt(
@@ -338,6 +377,7 @@ export class RaceOrchestrator {
     if (problems.length) {
       const retried = await this.runTurnWithRetry(
         g,
+        'judge',
         judgeId,
         withGuard(judgePlanFixPrompt(plan, problems), this.needsGuard('judge', cfg)),
         cfg,
@@ -381,19 +421,8 @@ export class RaceOrchestrator {
     if (!g || !raceCommandAllowed(g, { type: 'rerunJudge' }).ok) return;
     const judgeId = g.sessions.judge;
     if (judgeId) {
-      this.host.cancelTurn(judgeId);
-      this.pendingTurns.get(judgeId)?.();
-      this.pendingTurns.delete(judgeId);
-      // 自动重试退避同样要唤醒：不叫醒的话旧链会在退避结束后对已弃用的
-      // 旧会话重发 prompt，把锚定了旧方案的上个产物写回 finalPlan（与
-      // updateJudge 换引擎同一条纪律）。
-      this.retryWaits.get(judgeId)?.();
-      this.retryWaits.delete(judgeId);
-      // 白纸重来：弃用旧裁判会话（只断引用不删数据，旧会话及历史
-      // 照常持久化可回看），runFuse 里 ensureRole 以原配置重建全新
-      // 会话 —— 避免上一版方案留在上文锚定新输出（与重跑规划、换
-      // 引擎重建同义；fuse 提示词自包含全部输入，换会话不丢上下文）。
-      delete g.sessions.judge;
+      // 白纸重来：先停在飞/退避与计时窗，再弃用旧裁判会话。
+      this.roleRunner.abortRoleTurn(raceId, 'judge', 'retire-session');
     }
     // 旧方案即时作废（版本号进位，新方案到达即 v+1）：重出期间双端回到
     // 「裁判出方案」等待窗口（桌面 JudgePanel Working / 手机决策卡收起、
@@ -423,6 +452,7 @@ export class RaceOrchestrator {
     const cfg = g.roles.judge;
     const plan = await this.runTurnWithRetry(
       g,
+      'judge',
       judgeId,
       withGuard(judgeRevisePrompt(g.finalPlan ?? '', annotation), this.needsGuard('judge', cfg)),
       cfg,
@@ -454,13 +484,9 @@ export class RaceOrchestrator {
   revokeAdopt(raceId: string): void {
     const g = this.groups.get(raceId);
     if (!g || !raceCommandAllowed(g, { type: 'revokeAdopt' }).ok) return;
-    const judgeId = g.sessions.judge;
-    if (judgeId) {
-      this.host.cancelTurn(judgeId);
-      // 先同步唤醒（superseded 静默路径），后到的 cancelled 事件无人
-      // 监听 → 不会误弹错误横幅。
-      this.pendingTurns.get(judgeId)?.();
-      this.pendingTurns.delete(judgeId);
+    if (g.sessions.judge) {
+      // 先同步唤醒（superseded 静默路径），后到的 cancelled 事件无人监听 → 不会误弹错误横幅。
+      this.roleRunner.abortRoleTurn(raceId, 'judge', 'supersede');
     }
     g.adopt = undefined;
     this.touch(g);
@@ -536,14 +562,14 @@ export class RaceOrchestrator {
     if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
     const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
     const prevSession = g.sessions[racer];
-    this.retryWaits.get(prevSession ?? '')?.();
+    this.roleRunner.wakeRetryWait(raceId, racer);
     const wasRunning = prevSession ? this.isRoleSessionBusy(prevSession) : false;
     const racerStage = g.stage === 'planning' || g.stage === 'rebuttal';
     g.roles = { ...g.roles, [racer]: cfg };
     // 引擎/模型变更要弃用旧会话，但选手阶段的**在飞回合必须先叫停再弃用**：
     // 先删 id 会让 retryRacer 失去叫停入口，旧回合以旧配置跑完后照样落盘，
     // 与新配置的重跑产物互相覆盖（下面对 racerStage 一律交给 retryRacer 收口）。
-    if (respawn && !racerStage) delete g.sessions[racer]; // effort 只影响下次 prompt，不必重建
+    if (respawn && !racerStage) this.roleRunner.abortRoleTurn(raceId, racer, 'retire-session');
     // 调整了谁，谁当前阶段的产物作废 → 重试时只重跑该选手（其余产物保留跳过）。
     const art = { ...g.artifacts };
     if (g.stage === 'planning') {
@@ -579,13 +605,8 @@ export class RaceOrchestrator {
     const judgeId = g.sessions.judge;
     const running = judgeId ? this.isRoleSessionBusy(judgeId) : false;
     if (respawn && judgeId) {
-      // 换引擎/模型：叫停旧回合（superseded 静默退场，不弹错误横幅），
-      // 弃用旧会话（仅断引用，会话及历史照常保留可查）。
-      this.host.cancelTurn(judgeId);
-      this.pendingTurns.get(judgeId)?.();
-      this.pendingTurns.delete(judgeId);
-      this.retryWaits.get(judgeId)?.();
-      delete g.sessions.judge;
+      // 换引擎/模型：叫停旧回合并按 retire-session 顺序关计时窗与解绑旧会话。
+      this.roleRunner.abortRoleTurn(g.id, 'judge', 'retire-session');
     }
     this.touch(g);
     if (g.stage !== 'judging') return; // 裁判环节之外只落配置
@@ -632,13 +653,7 @@ export class RaceOrchestrator {
     if (this.resuming.has(g.id)) return;
     if (Object.entries(g.sessions).some(([r, sid]) => r !== 'builder' && this.isRoleSessionBusy(sid))) return;
     if (respawn && builderId) {
-      // 换引擎/模型：叫停旧回合（superseded 静默退场，不弹错误横幅），
-      // 弃用旧会话（仅断引用，会话及历史照常保留可查）。
-      this.host.cancelTurn(builderId);
-      this.pendingTurns.get(builderId)?.();
-      this.pendingTurns.delete(builderId);
-      this.retryWaits.get(builderId)?.();
-      delete g.sessions.builder;
+      this.roleRunner.abortRoleTurn(g.id, 'builder', 'retire-session');
     }
     this.resume(g.id);
   }
@@ -664,17 +679,13 @@ export class RaceOrchestrator {
     if (this.resuming.has(g.id)) return;
     if (Object.entries(g.sessions).some(([r, sid]) => r !== 'auditor' && this.isRoleSessionBusy(sid))) {
       if (respawn && !running && auditorId) {
-        delete g.sessions.auditor;
+        this.roleRunner.abortRoleTurn(g.id, 'auditor', 'retire-session', { cancelHost: false });
         this.touch(g);
       }
       return;
     }
     if (respawn && auditorId) {
-      this.host.cancelTurn(auditorId);
-      this.pendingTurns.get(auditorId)?.();
-      this.pendingTurns.delete(auditorId);
-      this.retryWaits.get(auditorId)?.();
-      delete g.sessions.auditor;
+      this.roleRunner.abortRoleTurn(g.id, 'auditor', 'retire-session');
     }
     this.resume(g.id);
   }
@@ -695,13 +706,8 @@ export class RaceOrchestrator {
     if (this.retrying.has(tag)) return; // 防重复点击双发
     this.retrying.add(tag);
     // 弃用旧会话清历史：stage prompt 自包含任务+对手产物，不依赖旧对话记忆。
-    const old = g.sessions[racer];
-    if (old) {
-      this.host.cancelTurn(old);
-      this.pendingTurns.get(old)?.();
-      this.pendingTurns.delete(old);
-      this.retryWaits.get(old)?.();
-      delete g.sessions[racer];
+    if (g.sessions[racer]) {
+      this.roleRunner.abortRoleTurn(raceId, racer, 'retire-session');
     }
     this.clearInterrupted(g);
     void this.safe(raceId, async () => {
@@ -745,15 +751,9 @@ export class RaceOrchestrator {
     // 的产出污染新一轮（产物已清空，旧回合落盘也无害，但白烧 token）。
     this.gen.set(g.id, (this.gen.get(g.id) ?? 0) + 1);
     for (const r of this.racersOf(g)) {
-      const sid = g.sessions[r];
-      if (!sid) continue;
-      this.host.cancelTurn(sid);
-      this.pendingTurns.get(sid)?.();
-      this.pendingTurns.delete(sid);
-      this.retryWaits.get(sid)?.();
-      // 只断引用不删会话 —— 旧会话及其全部历史照常持久化，
-      // ensureRole 重跑时会以原引擎/模型 spawn 全新会话。
-      delete g.sessions[r];
+      if (!g.sessions[r]) continue;
+      // 严格按 retire-session 顺序清理：叫停在飞/清等待 → 关计时窗 → 解绑旧会话引用。
+      this.roleRunner.abortRoleTurn(g.id, r, 'retire-session');
     }
     this.chainActive.delete(g.id);
     g.artifacts = {};
@@ -764,33 +764,22 @@ export class RaceOrchestrator {
     void this.safe(g.id, () => this.runPlanning(g));
   }
 
-  /** 角色会话是否仍在飞（含编排器在途追踪与宿主真实忙态兜底）。 */
+  /** 角色会话是否仍在飞（统一委托 RoleTurnRunner 持有判断）。 */
   private isRoleSessionBusy(sessionId: string | undefined): boolean {
-    if (!sessionId) return false;
-    return (
-      this.pendingTurns.has(sessionId) ||
-      this.retryWaits.has(sessionId) ||
-      Boolean(this.host.isSessionBusy?.(sessionId))
-    );
+    return this.roleRunner.isSessionBusy(sessionId);
   }
 
   /** 单角色停止：只中止该角色当前回合，**不终止整场赛马**（与 {@link cancel} 严格区分）。
    *
-   *  语义取舍：不在这里唤醒 `pendingTurns` —— 让回合以 `cancelled` 如实收束，阶段链
-   *  走既有失败路径落 `race.error`（横幅带「重试当前阶段」），泳道/角色卡落到
-   *  「已停止」并给单角色重试。改成 superseded 静默唤醒会把「被用户停掉」洗成
-   *  「只是缺产物」，错误文案反而失真。
-   *  返回是否真的停掉了一个在飞回合（无会话/已收笔 → false，RPC 据此回 4009，
-   *  绝不假成功）。 */
+   *  委托 {@link RoleTurnRunner.abortRoleTurn}（`'user-stop'` 模式）：空闲 `bg-drain` 时
+   *  仅摘挂起并结算 cancelled，绝不误发 `adapter.cancel`；若无 runner 在飞尝试但宿主仍忙，
+   *  保底落手动停止横幅。 */
   stopRole(raceId: string, role: RaceRole): boolean {
     const g = this.groups.get(raceId);
     if (!g || !raceCommandAllowed(g, { type: 'stopRole', role }).ok) return false;
-    const sessionId = g.sessions[role];
-    if (!sessionId || !this.isRoleSessionBusy(sessionId)) return false;
-    const tracked = this.pendingTurns.has(sessionId) || this.retryWaits.has(sessionId);
-    this.host.cancelTurn(sessionId);
-    this.retryWaits.get(sessionId)?.(true);
-    if (!tracked && !g.interrupted && !this.chainActive.has(g.id) && g.stage !== 'done') {
+    const res = this.roleRunner.abortRoleTurn(raceId, role, 'user-stop');
+    if (!res.stopped) return false;
+    if (!res.hadActiveAttempt && !g.interrupted && !this.chainActive.has(g.id) && g.stage !== 'done') {
       const text = L(
         '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）',
         'Role turn stopped manually — retry the current stage (optionally adjust the role config first)',
@@ -804,68 +793,25 @@ export class RaceOrchestrator {
     return true;
   }
 
-  /** Abort a race (best-effort): mark done; role sessions are left intact.
-   *
-   *  **必须同时切断在途阶段链**：`runAuditing`/`runRepair` 的入口没有 done/gen
-   *  守卫（gen 只护着 planning/rebuttal），若只盖章不唤醒，在途回合正常收尾后
-   *  链会继续推进 —— 把已 done 的赛马 `setStage` 回工作阶段，极端路径下会被
-   *  审计通过分支自行为 `finish(delivered)`，把「用户主动中止」翻案成「已交付」。
-   *  唤醒 = 让 `runTurn` 的等待以 superseded 静默退场（与剔除选手同语义）。 */
+  /** Abort a race (best-effort): mark done; role sessions are left intact. */
   cancel(raceId: string): void {
     const g = this.groups.get(raceId);
     if (!g) return;
     this.gen.set(g.id, (this.gen.get(g.id) ?? 0) + 1);
-    for (const sid of Object.values(g.sessions)) {
-      if (!sid) continue;
-      if (this.isRoleSessionBusy(sid)) {
-        this.host.cancelTurn(sid);
-        this.pendingTurns.get(sid)?.();
-        this.pendingTurns.delete(sid);
-      }
-      this.retryWaits.get(sid)?.();
-    }
+    this.roleRunner.abortRaceTurns(raceId, 'supersede', { cancelIfIdle: false });
     this.finish(g, 'aborted');
   }
 
-  /** 某会话被删除时的编排器侧级联（由 RaceManager.onSessionDeleted 接线调用）。
-   *
-   *  与 cancel 的区别：**不结束赛马**、不改 stage —— 只做两件必要的善后：
-   *   1. 唤醒挂在该会话上的在途等待（superseded 语义）。不唤醒的话 `runTurn` 的
-   *      Promise 永久悬挂：会话已销毁，而销毁路径刻意不 emit turn.ended，回调
-   *      永不到来（`settleRacers` 的 allSettled 永不合拢）。
-   *   2. 从全部赛马的 sessions 里摘除该 id —— 否则后续阶段 ensureRole 会复用死
-   *      id 反复抛 `unknown session`（ensureRole 另有存活校验兜底，两处互为防线）。
-   *
-   *  **收尾 UX 如实说明**：唤醒只在 `runTurn` 一层是静默的（`runRacerTurn` 吞
-   *  superseded），但阶段层拿不到产出，`runPlanning`/`runRacers` 会按「缺少产出」
-   *  抛出并 emit `race.error`（横幅），等用户点「重试当前阶段」—— 那时 ensureRole
-   *  已因上面的摘除而重 spawn 新会话，可正常续跑。preJudge 会话 mid-review 被删时，
-   *  `runPreJudge` 会把 superseded 文案当作「初审不可用」的 reason 直接展示。
-   *  即：**可恢复但会留一条错误横幅**，不是完全静默。
-   *
-   *  摘除后该角色下次 ensureRole 会重 spawn 一个全新会话（阶段可继续跑）；若
-   *  用户就是想终止，走 cancel。**不在这里自动结束赛马**：删角色会话可能是
-   *  误操作或清理意图，静默把整场赛马判 aborted 会造成不可逆的语义损失。 */
+  /** 某会话被删除时的编排器侧级联（由 RaceManager.onSessionDeleted 接线调用）。 */
   dropSession(sessionId: string): void {
     if (!sessionId) return;
-    // 1) 唤醒在途等待（现成句柄；与剔除选手同一 superseded 路径）。
-    const wake = this.pendingTurns.get(sessionId);
-    if (wake) {
-      this.pendingTurns.delete(sessionId);
-      wake();
-    }
-    this.retryWaits.get(sessionId)?.();
-    // 2) 摘除全部赛马里对该会话的登记 —— 全角色遍历。
-    //    **preJudge 必须显式列出**：它不在 `RACE_ROLES` 里（该常量只含配置 UI
-    //    展示的 6 个角色，见 @shared/race 的注释），漏了它就会让初审链在
-    //    preJudge 会话被删后复用死 id（ensurePreJudgeSession 的存活校验是第二道
-    //    防线，两处都要有）。
+    this.roleRunner.abortSessionTurns(sessionId);
     let dropped = 0;
     for (const g of this.groups.values()) {
       for (const role of [...RACE_ROLES, 'preJudge'] as const) {
         if (g.sessions[role] !== sessionId) continue;
-        delete g.sessions[role];
-        dropped++;
+        this.roleRunner.abortRoleTurn(g.id, role, 'retire-session', { cancelHost: false, sessionId });
+        if (g.sessions[role] !== sessionId) dropped++;
       }
     }
     if (dropped) {
@@ -873,24 +819,12 @@ export class RaceOrchestrator {
     }
   }
 
-  /** 审计未通过但执行者坚持当前实现时，由用户人工放行：叫停当前审计/修复
-   *  回合，把当前改动按"已交付"结束，不再继续审计-修复循环。
-   *
-   *  门卫按**终局性质**而不是 stage 判：只有「修复预算耗尽未交付」该放行。
-   *  若改成「删掉 `stage === 'done'`」，则「用户中止 + 此前已有失败审计」的场次
-   *  恰好满足 `!audit.passed && !delivered` → 中止场次会冒出放行按钮，一按就把
-   *  「我自己停的」标成「已交付（人工放行）」并把产物回流宿主对话。 */
   overrideAudit(raceId: string): void {
     const g = this.groups.get(raceId);
     if (!g || !raceCommandAllowed(g, { type: 'overrideAudit' }).ok) return;
     const outcome = raceOutcome(g);
     for (const role of ['builder', 'auditor'] as const) {
-      const sid = g.sessions[role];
-      if (!sid || !this.isRoleSessionBusy(sid)) continue;
-      this.host.cancelTurn(sid);
-      this.pendingTurns.get(sid)?.();
-      this.pendingTurns.delete(sid);
-      this.retryWaits.get(sid)?.();
+      this.roleRunner.abortRoleTurn(raceId, role, 'supersede', { cancelIfIdle: false });
     }
     g.auditOverridden = true;
     log.info('race', 'audit overridden by user', { raceId, from: outcome ?? 'running' });
@@ -1115,12 +1049,7 @@ export class RaceOrchestrator {
     this.host.emit(g.id, { type: 'race.eliminated', role: racer });
     const sessionId = g.sessions[racer];
     if (sessionId) {
-      this.host.cancelTurn(sessionId);
-      // 僵死等待（会话已 idle、不会再有任何事件）也要主动唤醒，
-      // 否则阶段链永远挂在被剔者身上（cancelTurn 对 idle 会话是空操作）。
-      this.pendingTurns.get(sessionId)?.();
-      this.pendingTurns.delete(sessionId);
-      this.retryWaits.get(sessionId)?.();
+      this.roleRunner.abortRoleTurn(g.id, racer, 'supersede');
     }
     // 阶段链活着 → 由它自己收尾（stageComplete 已按新参赛集判定）；
     // 链已死（错误横幅态）且剩余产物齐 → 代为推进，与泳道级重试同款。
@@ -1154,7 +1083,7 @@ export class RaceOrchestrator {
     try {
       // 自动重试发「继续」断点续跑而非重发整段指令：选手阶段提示词还在
       // 引擎会话里，模型侧瞬时错接着断点干即可。
-      out = await this.runTurnWithRetry(g, sessionId, text, cfg, continuePrompt(), attachments);
+      out = await this.runTurnWithRetry(g, role, sessionId, text, cfg, continuePrompt(), attachments);
     } catch (err) {
       // 回合进行中被剔除，或被主动打断（剔除唤醒/重跑规划叫停）
       // → 都是预期内，静默退场不上浮（新代链/推进者会接管）。
@@ -1271,6 +1200,7 @@ export class RaceOrchestrator {
     try {
       out = await this.runTurnWithRetry(
         g,
+        'preJudge',
         sessionId,
         withGuard(
           preJudgePrompt(taskWithRaceContext(g), racers, (g.eliminated ?? []).map((r) => this.racerLetter(r))),
@@ -1365,7 +1295,7 @@ export class RaceOrchestrator {
     const role = g.stage === 'building' || g.stage === 'repairing'
       ? 'builder'
       : g.stage === 'auditing' ? 'auditor' : undefined;
-    if (!role || g.interrupted || g.sessions[role] !== sessionId || !this.pendingTurns.has(sessionId)) {
+    if (!role || g.interrupted || g.sessions[role] !== sessionId || !this.roleRunner.hasPendingTurnForSession(raceId, role, sessionId)) {
       throw new Error('race_not_steerable');
     }
     if (!text.trim() && attachments.length === 0) throw new Error('race_empty_steering');
@@ -1399,6 +1329,7 @@ export class RaceOrchestrator {
     try {
       await this.runTurnWithRetry(
         g,
+        'builder',
         builderId,
         resuming ? continueBuildPrompt() : builderPrompt(g.finalPlan ?? ''),
         cfg,
@@ -1444,6 +1375,7 @@ export class RaceOrchestrator {
     const cfg = g.roles.auditor;
     const out = await this.runTurnWithRetry(
       g,
+      'auditor',
       auditorId,
       withGuard(auditPrompt(g.finalPlan ?? '', digest), this.needsGuard('auditor', cfg)),
       cfg,
@@ -1559,6 +1491,7 @@ export class RaceOrchestrator {
     try {
       out = await this.runTurnWithRetry(
         g,
+        'builder',
         builderId,
         resuming ? continueBuildPrompt() : repairPrompt(entry.trigger.issues),
         cfg,
@@ -1686,142 +1619,48 @@ export class RaceOrchestrator {
    *  （共 3 次尝试，递增退避）；无 retryText 保持旧行为（重发原文 1 次）。
    *  attachments 随完整指令首发；若确定未送达则随原任务重发。引擎已接收后的
    *  续跑回合已有原图，不再重复夹带。 */
-  private waitRetry(sessionId: string, delayMs: number): Promise<void> {
-    const { setTimeout: set = setTimeout, clearTimeout: clear = clearTimeout } = this.clock ?? {};
-    return new Promise<void>((resolve, reject) => {
-      const timer = set(() => {
-        this.retryWaits.delete(sessionId);
-        resolve();
-      }, delayMs);
-      this.retryWaits.set(sessionId, (userStopped = false) => {
-        clear(timer);
-        this.retryWaits.delete(sessionId);
-        reject(
-          userStopped
-            ? new RaceControlError('user-abort', L('已手动停止该角色回合', 'Role turn stopped manually'))
-            : new RaceControlError('superseded', 'superseded'),
-        );
-      });
+  private runTurnWithRetry(
+    g: RaceGroup,
+    role: RaceRole,
+    sessionId: string,
+    text: string,
+    cfg: RaceRoleConfig,
+    retryText?: string,
+    attachments?: string[],
+    echoMessageId?: string,
+  ): Promise<string> {
+    return this.roleRunner.executeRoleTurn({
+      group: g,
+      role,
+      sessionId,
+      text,
+      cfg,
+      retryText,
+      attachments,
+      echoMessageId,
+      retryOnTransient: true,
     });
   }
 
-  private async runTurnWithRetry(g: RaceGroup, sessionId: string, text: string, cfg: RaceRoleConfig, retryText?: string, attachments?: string[], echoMessageId?: string): Promise<string> {
-    const maxAttempts = retryText ? 3 : 2;
-    const generation = this.gen.get(g.id) ?? 0;
-    let redeliverOriginal = false;
-    for (let attempt = 1; ; attempt++) {
-      try {
-        const original = attempt === 1 || redeliverOriginal;
-        return await this.runTurn(g, sessionId, original ? text : (retryText ?? text), cfg, original ? attachments : undefined, attempt === 1 ? echoMessageId : undefined);
-      } catch (err) {
-        // 用户中止/自动化安全门/额度耗尽不自动重试 —— 判据与顺序见 raceChainError
-        // （叶子模块单测锁住顺序，宿主不再内联 includes）。
-        if (!shouldRetryTurnError(err)) throw err;
-        if (attempt >= maxAttempts) throw err;
-        // 只有确定未送达才重发完整任务与附件；已在引擎侧中断才走 continue。
-        redeliverOriginal = isNotDeliveredError(err);
-        try {
-          await this.waitRetry(sessionId, this.retryBackoffBaseMs * attempt);
-        } catch (waitErr) {
-          // cancel/restart 已收官或换代时，退避拒绝一律只走 superseded 静默退场，
-          // 不得把 aborted 的终态重新写成「角色手动停止」的错误横幅。
-          if (g.stage === 'done' || (this.gen.get(g.id) ?? 0) !== generation) {
-            throw new RaceControlError('superseded', 'superseded');
-          }
-          throw waitErr;
-        }
-        if (g.stage === 'done' || (this.gen.get(g.id) ?? 0) !== generation) {
-          throw new RaceControlError('superseded', 'superseded');
-        }
-      }
-    }
-  }
-
-  /** Prompt a session and resolve with its transcript once the turn ends.
-   *  等待登记到 pendingTurns：剔除僵死选手时可主动唤醒（reject），
-   *  否则阶段链会永远挂在一个不再产生任何事件的会话上。 */
-  private runTurn(g: RaceGroup, sessionId: string, text: string, cfg: RaceRoleConfig, attachments?: string[], echoMessageId?: string): Promise<string> {
-    // 归属阶段在此快照：本回合的 token/费用记进**起跑时**所属的阶段，而不是
-    // 结算时刻的 `g.stage`（见 recordUsage 注释）。`openTurnWindow` 内部按同一
-    // 时刻取值，两处口径一致。
-    const ownerStage = isWorkStage(g.stage) ? g.stage : undefined;
-    // 计时窗：回合真正发出前后开，任何收尾路径（正常/异常/打断/派发失败）
-    // 都必须关窗 —— 漏关会让赛马永远显示「AI 在跑」且用时虚增。
-    const closeTurnWindow = this.openTurnWindow(g);
-    const closeRoleWindow = this.openRoleTurnWindow(g, sessionId);
-    const closeWindow = (): void => {
-      closeRoleWindow();
-      closeTurnWindow();
-    };
-    return new Promise<string>((resolve, reject) => {
-      const commandId = this.nextId();
-      const off = this.host.onTurnEnded(sessionId, (stopReason, usage, quotaExhausted, costUsd, costPartial) => {
-        this.pendingTurns.delete(sessionId);
-        off();
-        closeWindow();
-        // 成败失败都记账 —— 异常收束的回合 token 也真实烧掉了。
-        this.recordUsage(g, usage, costUsd, ownerStage, costPartial);
-        // 出错/被中止的回合不算产出 —— 阻断阶段推进，交给用户重试。
-        // `cancelled` = 用户手动停止（泳道 ■ / 单角色停止），不是故障、更不是
-        // 应用重启：文案必须如实说「已手动停止」，并构造 RaceControlError('user-abort')
-        // 供 safe 归类（否则会落「异常结束」+ 重启横幅，2026-10-27 用户报障）。
-        if (stopReason === 'cancelled') {
-          reject(
-            new RaceControlError(
-              'user-abort',
-              L(
-                '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）',
-                'Role turn stopped manually — retry the current stage (optionally adjust the role config first)',
-              ),
-              { stopReason, quotaExhausted },
-            ),
-          );
-          return;
-        }
-        if (stopReason === 'error' || stopReason === 'interrupted') {
-          reject(
-            new RaceControlError(
-              quotaExhausted ? 'quota-exhausted' : 'turn-failed',
-              L(
-                `角色回合异常结束（${stopReason}），可重试当前阶段（可先调整选手配置）`,
-                `Role turn ended abnormally (${stopReason}) — retry the current stage (optionally adjust the racer config first)`,
-              ),
-              { stopReason, quotaExhausted },
-            ),
-          );
-          return;
-        }
-        resolve(this.host.transcript(sessionId));
-      }, commandId);
-      this.pendingTurns.set(sessionId, () => {
-        off();
-        closeWindow();
-        // 中性打断语义：剔除僵死选手、重跑规划叫停旧链都走这里，
-        // 消费方（runRacerTurn）一律静默，不弹横幅。
-        reject(
-          new RaceControlError(
-            'superseded',
-            L('角色回合等待被打断（superseded：剔除或重跑）', 'Role turn wait superseded (eliminated or re-run)'),
-          ),
-        );
-      });
-      // host.prompt 可能**同步抛出**（自动化输入安全门：会话停在审批/提问或
-      // 仍在跑时直接 throw，见 RaceManager.prompt）。同步抛出会跳过下面的
-      // .catch，若不在此兜住，计时窗就永久留在「AI 在跑」——而这条路径恰恰
-      // 就是「等人工审批」本身（停表正是本特性的目的）。
-      try {
-        this.host.prompt(sessionId, text, cfg.effort, attachments, echoMessageId, commandId).catch((err) => {
-          this.pendingTurns.delete(sessionId);
-          off();
-          closeWindow();
-          reject(err instanceof Error ? err : new Error(String(err)));
-        });
-      } catch (err) {
-        this.pendingTurns.delete(sessionId);
-        off();
-        closeWindow();
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
+  /** 兼容测试与内部单次回合执行委托：全量生命周期托管在 RoleTurnRunner。 */
+  private runTurn(
+    g: RaceGroup,
+    sessionId: string,
+    text: string,
+    cfg: RaceRoleConfig,
+    attachments?: string[],
+    echoMessageId?: string,
+  ): Promise<string> {
+    const role = ([...RACE_ROLES, 'preJudge'] as const).find((r) => g.sessions[r] === sessionId) ?? 'builder';
+    return this.roleRunner.executeRoleTurn({
+      group: g,
+      role,
+      sessionId,
+      text,
+      cfg,
+      attachments,
+      echoMessageId,
+      retryOnTransient: false,
     });
   }
 

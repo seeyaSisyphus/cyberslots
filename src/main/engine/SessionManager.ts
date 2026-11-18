@@ -170,9 +170,17 @@ import {
   codexSubagentOverrideArgsFor,
   engineDescriptorOf,
   isLiveEngineId,
+  resolvePluginProtocolProfile,
   resolveSubagentDefsForMeta,
 } from './engineRegistry';
-import type { EngineHandoverReceipt, LiveSession, SubagentTranscriptCacheEntry, TurnErrorEntry } from './session/sessionTypes';
+import type { TurnSettlementKernelProfile } from './ir/protocolProfile';
+import type {
+  EngineHandoverReceipt,
+  LiveSession,
+  SessionManagerOptions,
+  SubagentTranscriptCacheEntry,
+  TurnErrorEntry,
+} from './session/sessionTypes';
 import { projectMetasForBroadcast } from './session/sessionTypes';
 import { SessionPersistenceCoordinator, reconcileLoadedMessages, towerSnapshotChanged } from './session/sessionPersistenceHelpers';
 import { SessionUsageLedgerCoordinator, normalizeModelName, rowSegments } from './session/sessionUsageLedgerCoordinator';
@@ -186,33 +194,14 @@ import { SessionSubagentCoordinator } from './session/sessionSubagentCoordinator
 import { SessionWorktreeCoordinator } from './session/sessionWorktreeCoordinator';
 import { SessionLifecycleOpsCoordinator } from './session/sessionLifecycleOpsCoordinator';
 
-export type { EngineHandoverReceipt } from './session/sessionTypes';
+export type {
+  AdapterFactoryContext,
+  EngineHandoverReceipt,
+  SessionManagerClock,
+  SessionManagerOptions,
+} from './session/sessionTypes';
 export { WorkspaceMissingError, projectMetasForBroadcast } from './session/sessionTypes';
 export type { BrowserToolProvider, ComputerToolProvider } from './toolProviders';
-
-export interface SessionManagerClock {
-  now(): number;
-  setTimeout?: typeof setTimeout;
-  clearTimeout?: typeof clearTimeout;
-}
-
-export interface AdapterFactoryContext {
-  meta: SessionMeta;
-  sink: (event: EngineEvent) => void;
-  resumeSessionId?: string;
-  startupFacts?: MessageStartupFacts;
-  adapterEpoch: number;
-}
-
-export interface SessionManagerOptions {
-  adapterFactory?: (
-    engine: EngineId,
-    sessionId: string,
-    ctx: AdapterFactoryContext,
-  ) => FacetedEngineAdapter | Promise<FacetedEngineAdapter>;
-  clock?: SessionManagerClock;
-  idGenerator?: () => string;
-}
 
 export class SessionManager {
   private readonly nowMs: () => number;
@@ -3423,9 +3412,7 @@ export class SessionManager {
     if (this.options.adapterFactory) {
       const injected = await this.options.adapterFactory(meta.engine, meta.id, { meta, sink, resumeSessionId, startupFacts, adapterEpoch });
       asSteerBoundaryNotifying(injected)?.setSteerBoundaryListener(() => {
-        if ((this.sessions.get(meta.id)?.adapterEpoch ?? 0) === adapterEpoch) {
-          this.turnOrdering.noteSteerBoundary(meta.id);
-        }
+        if ((this.sessions.get(meta.id)?.adapterEpoch ?? 0) === adapterEpoch) this.turnOrdering.noteSteerBoundary(meta.id);
       });
       return injected;
     }
@@ -3672,6 +3659,15 @@ export class SessionManager {
   engineRef(sessionId: string): { engine: EngineId; engineSessionId?: string } | undefined {
     const m = this.sessions.get(sessionId)?.meta;
     return m ? { engine: m.engine, engineSessionId: m.engineSessionId } : undefined;
+  }
+
+  adapterEpochOf(sessionId: string): number {
+    return this.sessions.get(sessionId)?.adapterEpoch ?? 0;
+  }
+
+  turnSettlementProfileFor(sessionId: string, engineVersion?: string): TurnSettlementKernelProfile | undefined {
+    const s = this.sessions.get(sessionId);
+    return s ? resolvePluginProtocolProfile(s.meta.engine, engineVersion)?.turnSettlement : undefined;
   }
 
   /** 赛马费用估算用的会话模型名（用户选择值，可能为 claude 别名槽位，
