@@ -1,4 +1,4 @@
-import { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
+import { ENGINE_CAPABILITIES, ENGINE_TURN_SETTLE_QUIET_MS } from '@shared/engineCapabilities';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
@@ -19,7 +19,7 @@ export const CLAUDE_PLUGIN: MainEnginePlugin<'claude'> = {
   protocolProfile: defineProtocolProfile({
     kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
     background: { keyed: true, pendingChannel: true, pendingTtlMs: 30_000, retiredMax: 64, underflowPolicy: 'compensate', survivableAcrossTurnKinds: ['subagent', 'monitor', 'local_bash'], scenarioLifecycle: 'held-single-turn' },
-    turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'held', supportsNoOpReplayGuard: true, settleOpenQuestionsOnTurnEnd: true },
+    turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.claude, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'held', supportsNoOpReplayGuard: true, settleOpenQuestionsOnTurnEnd: true },
     usage: { accountingSource: 'cumulative', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: true, contextResetOnCompaction: true, supportsNegativeResetDetection: true },
     compaction: { mode: 'prompt-command', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: false, openCardMode: 'snapshot', settleCardMode: 'patch', reuseCardWithinTurn: true },
     retry: { ownership: 'hybrid', maxEngineAttempts: 3, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: false, noticeMode: 'threshold', noticeThreshold: 3, settleOpenOnTurnEnd: false },

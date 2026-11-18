@@ -217,6 +217,17 @@ function selftest() {
       threw = true;
     }
     if (!threw) fails.push('EngineId 解析不到时必须 fail-closed');
+    // P4.1：确保 IPC / Composer 新增引擎字面量比较能被 diffCounts 精确拦下
+    const ipcRegress = diffCounts(
+      { 'src/main/ipc/engine.ipc.ts': countInSource("if (req.engine === 'codex') {}", 'src/main/ipc/engine.ipc.ts', ids) },
+      {},
+    );
+    if (ipcRegress.regress.length !== 1) fails.push('IPC 新增 engine 字面量比较未被识别');
+    const composerRegress = diffCounts(
+      { 'src/renderer/src/components/Composer.tsx': countInSource("if (engine === 'kimi') {}", 'src/renderer/src/components/Composer.tsx', ids) },
+      {},
+    );
+    if (composerRegress.regress.length !== 1) fails.push('Composer 新增 engine 字面量比较未被识别');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

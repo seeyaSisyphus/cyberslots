@@ -135,12 +135,35 @@ export type FileForkHandler = (
   targetCwd: string,
 ) => FileLevelForkResult | undefined;
 
+export interface EngineCatalogPort {
+  readonly mode: 'remote-catalog' | 'shared-runtime' | 'cli-probe' | 'static';
+  readonly refresh?: (hosts: EngineHostRefs, settings: AppSettings, force?: boolean) => Promise<unknown>;
+}
+
+export interface EngineAccountPoolPort {
+  readonly kind: 'antigravity';
+  readonly multiAccountSupported: boolean;
+}
+
+export interface EngineSharedHostLifecyclePort {
+  readonly isRunning: (hosts: EngineHostRefs) => boolean;
+  readonly stopForUpdate: (hosts: EngineHostRefs) => Promise<void>;
+  readonly stopSync?: (hosts: EngineHostRefs) => void;
+  readonly restartForSubagents?: (hosts: EngineHostRefs) => 'restarted' | 'external-adopted';
+  readonly externalEngineRunning?: (hosts: EngineHostRefs) => boolean;
+  readonly subagentDegradedReason?: (settings: AppSettings, hosts: EngineHostRefs) => 'external' | 'residual' | undefined;
+}
+
 export interface EngineDescriptor<Id extends EngineId = EngineId> {
   readonly id: Id;
   readonly tier: EngineTier;
   readonly capability: (typeof ENGINE_CAPABILITIES)[Id];
   readonly certification: readonly string[] | undefined;
   readonly protocolProfile: ProtocolProfile;
+  /** Structured capability ports (P4.1 unified facade alongside flat hooks). */
+  readonly catalogProvider?: EngineCatalogPort;
+  readonly accountPoolProvider?: EngineAccountPoolPort;
+  readonly sharedHostLifecycle?: EngineSharedHostLifecyclePort;
   readonly supportsAgentPreset: boolean;
   readonly hasNativeAccountRecovery: boolean;
   readonly tagsUsageRepairedOnWrite: boolean;

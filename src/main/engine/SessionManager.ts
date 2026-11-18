@@ -203,8 +203,9 @@ export type {
 } from './session/sessionTypes';
 export { WorkspaceMissingError, projectMetasForBroadcast } from './session/sessionTypes';
 export type { BrowserToolProvider, ComputerToolProvider } from './toolProviders';
+import type { SessionPort } from '../app/sessionPort';
 
-export class SessionManager {
+export class SessionManager implements SessionPort {
   private readonly nowMs: () => number;
   private readonly nextId: () => string;
   private readonly persistenceCoordinator: SessionPersistenceCoordinator;

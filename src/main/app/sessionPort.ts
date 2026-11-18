@@ -1,73 +1,132 @@
 /**
- * sessionPort — 会话子系统的窄命令/查询/领域事件端口。
+ * sessionPort — 会话子系统的显式结构化窄命令/查询/领域事件端口。
  *
- * 将跨模块调用收敛为纯类型接口，由 `SessionManager` 在结构上满足，
- * 避免 `app` / `race` / `cron` / `remote` 直接以值或全量类形式耦合 `SessionManager` 内部实现。
+ * 硬规则（P4.1）：零 `import type { SessionManager }`、零 `Pick<SessionManager, ...>`；
+ * `app` / `race` / `cron` / `remote` 只依赖此处声明的显式方法契约，
+ * `SessionManager` 在类声明处 `implements SessionPort` 由编译器强制结构满足。
  */
 
-import type { SessionManager } from '../engine/SessionManager';
+import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
+import type { CancelSessionResult, SessionCreateRequest, SessionRaceResultPatchRequest } from '@shared/ipc';
+import type { RaceGroup } from '@shared/race';
+import type { RaceContextSnapshot } from '@shared/raceContext';
+import type {
+  ChatSelection,
+  EngineEvent,
+  EngineId,
+  EngineSwitchOptions,
+  PermissionMode,
+  PromptDeliveryResult,
+  PromptOrigin,
+  SessionMeta,
+  SessionUsageCost,
+  ShadowRefusal,
+  SlashCommandInfo,
+  UnifiedMessage,
+  WebDebugCard,
+} from '@shared/types';
+import type { AntigravityRecoveryOutcome } from '../engine/antigravity/antigravityRecovery';
+import type { TurnSettlementKernelProfile } from '../engine/ir';
+import type { CommandSettlement } from '../engine/session/commandCausality';
+import type { SessionDomainEventPort } from '../engine/session/domainEventPort';
+import type { EngineHandoverReceipt } from '../engine/session/sessionTypes';
 
 export type { SessionDomainEventPort } from '../engine/session/domainEventPort';
 
-/** 会话只读查询端口。 */
-export type SessionQueryPort = Pick<
-  SessionManager,
-  | 'list'
-  | 'metaOf'
-  | 'hasSession'
-  | 'isArchived'
-  | 'isSessionBusy'
-  | 'getMessages'
-  | 'transcript'
-  | 'changesDigest'
-  | 'sessionModelOf'
-  | 'normalizeModelName'
-  | 'engineRef'
-  | 'adapterEpochOf'
-  | 'turnSettlementProfileFor'
-  | 'handoverReceipt'
-  | 'automatedPromptBlockingStatus'
-  | 'commandIdForTurn'
-  | 'pendingAccountRecovery'
-  | 'remoteRuntimeSnapshot'
-  | 'backgroundTasksSnapshot'
-  | 'remoteBackgroundCounts'
-  | 'shadowRefusalFor'
-  | 'usageSnapshotFor'
-  | 'towerSnapshotFor'
-  | 'towerRunningFor'
-  | 'turnElapsedFor'
-  | 'messageStampForRemote'
-  | 'sessionUsageCost'
->;
+export interface RemoteRuntimeSnapshotView {
+  models?: { current: string; available: string[] };
+  thinking?: { current: string; available: string[]; model?: string };
+  modes?: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
+  commands?: SlashCommandInfo[];
+}
 
-/** 会话命令与订阅端口。 */
-export type SessionCommandPort = Pick<
-  SessionManager,
-  | 'create'
-  | 'createRaceRole'
-  | 'setArchived'
-  | 'delete'
-  | 'prompt'
-  | 'cancel'
-  | 'steer'
-  | 'rename'
-  | 'setModel'
-  | 'forkToEngine'
-  | 'enqueueCron'
-  | 'announceUser'
-  | 'appendSystemText'
-  | 'patchRaceResultCard'
-  | 'linkChanges'
-  | 'linkRaceRoleFamilies'
-  | 'setRaceLookup'
-  | 'subscribe'
-  | 'onCommandSettled'
-  | 'refreshSubagentRoles'
-  | 'refreshBuiltinAgentOverrides'
-  | 'requestSubagentApply'
-  | 'domainEvents'
->;
+/** 会话只读查询端口（显式契约，解耦 `SessionManager` 实现）。 */
+export interface SessionQueryPort {
+  list(): SessionMeta[];
+  metaOf(sessionId: string): SessionMeta | undefined;
+  hasSession(sessionId: string): boolean;
+  isArchived(sessionId: string): boolean;
+  isSessionBusy(sessionId: string): boolean;
+  getMessages(sessionId: string): UnifiedMessage[];
+  transcript(sessionId: string): string;
+  changesDigest(sessionId: string): Promise<string>;
+  sessionModelOf(sessionId: string): string | undefined;
+  normalizeModelName(model: string): string;
+  engineRef(sessionId: string): { engine: EngineId; engineSessionId?: string } | undefined;
+  adapterEpochOf(sessionId: string): number;
+  turnSettlementProfileFor(sessionId: string, engineVersion?: string): TurnSettlementKernelProfile | undefined;
+  handoverReceipt(sessionId: string): EngineHandoverReceipt | undefined;
+  automatedPromptBlockingStatus(sessionId: string): 'running' | 'awaiting' | null;
+  commandIdForTurn(sessionId: string, turnId: number, producerEpoch?: number): string | undefined;
+  pendingAccountRecovery(sessionId: string): Promise<AntigravityRecoveryOutcome> | undefined;
+  remoteRuntimeSnapshot(sessionId: string): RemoteRuntimeSnapshotView | undefined;
+  backgroundTasksSnapshot(sessionId: string): BackgroundTaskSnapshot | null;
+  remoteBackgroundCounts(sessionId: string): { alive: number; pending: number } | undefined;
+  shadowRefusalFor(sessionId: string): ShadowRefusal | null;
+  usageSnapshotFor(sessionId: string): { used: number; size: number } | undefined;
+  towerSnapshotFor(sessionId: string): import('@shared/types').TowerSnapshot | null;
+  towerRunningFor(sessionId: string): number | undefined;
+  turnElapsedFor(sessionId: string): { id: string; ms: number } | undefined;
+  messageStampForRemote(sessionId: string): string | undefined;
+  sessionUsageCost(sessionId: string): SessionUsageCost;
+}
+
+/** 会话命令与订阅端口（显式契约，解耦 `SessionManager` 实现）。 */
+export interface SessionCommandPort {
+  create(req: SessionCreateRequest): Promise<SessionMeta>;
+  createRaceRole(req: SessionCreateRequest, snapshot?: RaceContextSnapshot): Promise<SessionMeta>;
+  setArchived(sessionId: string, archived: boolean): void;
+  delete(sessionId: string, opts?: { worktreeForce?: boolean }): Promise<void>;
+  prompt(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    effort?: string,
+    userMessageId?: string,
+    origin?: PromptOrigin,
+    userMsgExtras?: {
+      selections?: ChatSelection[];
+      webDebugCard?: WebDebugCard;
+      raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
+      displayText?: string;
+    },
+    ack?: 'dispatch',
+    skipAccountRecoveryWait?: boolean,
+    commandId?: string,
+    onAccepted?: () => void,
+  ): Promise<PromptDeliveryResult>;
+  cancel(sessionId: string): Promise<CancelSessionResult>;
+  steer(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    messageId?: string,
+    displayText?: string,
+    selections?: ChatSelection[],
+  ): Promise<boolean>;
+  rename(sessionId: string, title: string): void;
+  setModel(sessionId: string, modelId: string): Promise<void>;
+  forkToEngine(sessionId: string, engine: SessionMeta['engine'], opts?: EngineSwitchOptions): Promise<SessionMeta>;
+  enqueueCron(sessionId: string, text: string, attachments: string[] | undefined, taskName: string): string;
+  announceUser(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    messageId?: string,
+    opts?: { sentAsGoal?: boolean; selections?: ChatSelection[] },
+  ): void;
+  appendSystemText(sessionId: string, text: string): Promise<void>;
+  patchRaceResultCard(req: SessionRaceResultPatchRequest): Promise<boolean>;
+  linkChanges(hostSessionId: string, builderSessionId: string): void;
+  linkRaceRoleFamilies(hostOfRace: (raceId: string) => string | undefined): void;
+  setRaceLookup(lookup: (raceId: string) => RaceGroup | undefined): void;
+  subscribe(sessionId: string, cb: (event: EngineEvent) => void): () => void;
+  onCommandSettled(commandId: string, listener: (settlement: CommandSettlement) => void): () => void;
+  refreshSubagentRoles(changed?: EngineId[]): void;
+  refreshBuiltinAgentOverrides(changed?: EngineId[]): void;
+  requestSubagentApply(engine: EngineId): void;
+  readonly domainEvents: SessionDomainEventPort;
+}
 
 /** 组合端口（供同时读写会话的宿主协调器使用）。 */
 export type SessionPort = SessionCommandPort & SessionQueryPort;
