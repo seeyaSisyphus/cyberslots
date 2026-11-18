@@ -10,12 +10,14 @@
  * 计时器、pending 表与看门狗暂停仍留在适配器（有状态）。
  */
 import type { EngineEvent, PermissionOptionView } from '@shared/types';
+import { canonicalFrameToEngineEvent, type CanonicalFrame } from '../ir';
 
 import { L } from '../../i18n';
 import type { PiExtensionUIRequest } from './piProtocol';
 
 export interface PiUiCard {
   options: PermissionOptionView[];
+  frame: Extract<CanonicalFrame, { kind: 'permission.request' }>;
   event: Extract<EngineEvent, { type: 'permission.request' }>;
 }
 
@@ -45,19 +47,21 @@ export function buildPiUiCard(req: PiExtensionUIRequest, turnId: number): PiUiCa
             kind: index === 0 ? ('allow_once' as const) : ('reject_once' as const),
           }))
         : [];
+  const frame: Extract<CanonicalFrame, { kind: 'permission.request' }> = {
+    kind: 'permission.request',
+    turnId,
+    requestId: req.id,
+    isQuestion: true,
+    title: req.title ?? req.method,
+    body: req.message,
+    ...(req.placeholder ? { placeholder: req.placeholder } : {}),
+    ...(req.prefill ? { prefill: req.prefill } : {}),
+    options,
+    origin: 'engine',
+  };
   return {
     options,
-    event: {
-      type: 'permission.request',
-      turnId,
-      requestId: req.id,
-      isQuestion: true,
-      title: req.title ?? req.method,
-      body: req.message,
-      ...(req.placeholder ? { placeholder: req.placeholder } : {}),
-      ...(req.prefill ? { prefill: req.prefill } : {}),
-      options,
-      origin: 'engine',
-    },
+    frame,
+    event: canonicalFrameToEngineEvent(frame) as Extract<EngineEvent, { type: 'permission.request' }>,
   };
 }

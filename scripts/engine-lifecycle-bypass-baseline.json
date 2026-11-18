@@ -462,25 +462,6 @@
       "terminal": 0,
       "rawWireRead": 1,
       "fingerprint": "acc933b93b3df110"
-    },
-    "src/main/engine/pi/PiAdapter.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 47,
-      "rawWireRead": 2,
-      "fingerprint": "4c488207ef583147"
-    },
-    "src/main/engine/pi/piProtocol.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 14,
-      "fingerprint": "c00e645c5915a8ac"
-    },
-    "src/main/engine/pi/piUiCard.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawIrEvent": 1,
-      "fingerprint": "65a3cc8ea030cc5e"
     }
   }
 }
