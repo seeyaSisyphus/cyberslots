@@ -18,7 +18,7 @@ function createHost(): {
   });
   const toolCards = kernel.toolCards;
   const host: CodexSubagentsHost = {
-    ingest: (frame) => kernel.ingest(frame),
+    emitFrame: (frame) => kernel.applyIntent(frame),
     toolCards,
     emitBackgroundStatus: (status) => bgStatuses.push(status),
     emitTaskCardOpen: (card) =>

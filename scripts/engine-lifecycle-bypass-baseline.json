@@ -1,7 +1,7 @@
 {
   "version": 1,
   "updatedAt": "2026-11-19",
-  "reason": "P3.2: wire opencode onto EngineSessionPipeline and isolate wire parsing into dialect/wireParse.ts",
+  "reason": "P3.2: wire codex onto EngineSessionPipeline and isolate wire parsing into dialect/wireParse.ts",
   "files": {
     "src/main/engine/antigravity/antigravityAcp.ts": {
       "raw": 0,
@@ -149,54 +149,6 @@
       "terminal": 0,
       "rawWireRead": 1,
       "fingerprint": "d02268acb7084612"
-    },
-    "src/main/engine/codex/CodexAdapter.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 22,
-      "fingerprint": "c4d2152ca96bead4"
-    },
-    "src/main/engine/codex/codexInteractions.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 7,
-      "fingerprint": "7e97da3f23952509"
-    },
-    "src/main/engine/codex/codexSubagents.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 1,
-      "fingerprint": "311e43396dd9bfd3"
-    },
-    "src/main/engine/codex/codexTurnStream.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "directIngest": 4,
-      "fingerprint": "f7b02cca0f02375b"
-    },
-    "src/main/engine/codex/codexWire.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "d02268acb7084612"
-    },
-    "src/main/engine/codex/directExposureCatalog.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "a1e09037d63eeb02"
-    },
-    "src/main/engine/codex/rpc.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 1,
-      "fingerprint": "d02268acb7084612"
-    },
-    "src/main/engine/codex/subagentMeta.ts": {
-      "raw": 0,
-      "terminal": 0,
-      "rawWireRead": 2,
-      "fingerprint": "6b382e97c9f34994"
     },
     "src/main/engine/dsh/DshAdapter.ts": {
       "raw": 0,

@@ -64,7 +64,7 @@ import type { CodexDecodedItem, CodexDecodedSubagentEvent } from './dialect';
 export type CodexBgEmitPayload = Parameters<ConstructorParameters<typeof BackgroundLedger>[0]['emit']>[0];
 
 export interface CodexSubagentsHost {
-  readonly ingest: CanonicalFrameSink;
+  readonly emitFrame: CanonicalFrameSink;
   readonly toolCards: ToolCardController;
   emitBackgroundStatus(status: CodexBgEmitPayload): void;
   emitTaskCardOpen(card: { turnId: number; toolCallId: string; title: string; content?: ToolCallContent }): void;
@@ -766,7 +766,7 @@ export class CodexSubagents {
     else if (V2_ONLY_COLLAB_TOOLS.has(t)) next = 'v2';
     if (!next || next === this.curMultiAgentVersion) return;
     this.curMultiAgentVersion = next;
-    this.host.ingest({ kind: 'session.meta', patch: { codexMultiAgentVersion: next } });
+    this.host.emitFrame({ kind: 'session.meta', patch: { codexMultiAgentVersion: next } });
     log.info('engine.codex', 'multi-agent version inferred from collab tool', { tool: t, version: next });
   }
 }

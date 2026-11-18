@@ -64,7 +64,7 @@ import {
   type CodexDecodedNotification,
 } from './codexWireDecoder';
 export interface CodexTurnStreamHost {
-  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'applyDecodeResult' | 'setStatus'>;
+  readonly kernel: Pick<TurnLifecycleKernel, 'applyIntent' | 'applyDecodeResult' | 'setStatus'>;
   readonly turnSettlement: TurnSettlementController;
   readonly usageProfile?: UsageKernelProfile;
   readonly compactionProfile?: CompactionKernelProfile;
@@ -127,12 +127,12 @@ export class CodexTurnStream {
   ) {
     this.compaction = new CompactionKernelController(
       host.compactionProfile ?? DEFAULT_CODEX_COMPACTION_PROFILE,
-      host.kernel,
+      (frame) => host.kernel.applyIntent(frame),
       { cardPrefix: 'compact' },
     );
     this.retry = new RetryKernelController(
       host.retryProfile ?? DEFAULT_CODEX_RETRY_PROFILE,
-      host.kernel,
+      (frame) => host.kernel.applyIntent(frame),
     );
   }
 
@@ -460,7 +460,7 @@ export class CodexTurnStream {
     const { turnId, codexTurnId, status, durationMs, error } = n;
     if (status === 'interrupted') {
       for (const messageId of this.pendingSteerIds) {
-        this.host.kernel.ingest({ kind: 'steer.cancelled', messageId, reason: 'engine' });
+        this.host.kernel.applyIntent({ kind: 'steer.cancelled', messageId, reason: 'engine' });
       }
     }
     this.pendingSteerIds.clear();
@@ -488,7 +488,7 @@ export class CodexTurnStream {
       if (this.backgroundLocalTurnId === localTurn) this.backgroundLocalTurnId = 0;
       this.interactions.settleOpenQuestions('turn-end', { turnId: localTurn });
       if (status === 'failed' && error) {
-        this.host.kernel.ingest({
+        this.host.kernel.applyIntent({
           kind: 'error',
           turnId: localTurn,
           source: 'provider',
@@ -528,7 +528,7 @@ export class CodexTurnStream {
     }
     const promptTurnId = this.host.turnSettlement.activeTurn?.turnId ?? turnId;
     if (status === 'failed' && error) {
-      this.host.kernel.ingest({
+      this.host.kernel.applyIntent({
         kind: 'error',
         turnId: promptTurnId,
         source: 'provider',
@@ -588,7 +588,7 @@ export class CodexTurnStream {
       });
       return;
     }
-    this.host.kernel.ingest({
+    this.host.kernel.applyIntent({
       kind: 'error',
       turnId: n.turnId,
       source: 'provider',

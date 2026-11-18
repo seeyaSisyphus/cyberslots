@@ -25,6 +25,7 @@ import { isAbsolute, join } from 'node:path';
 import type { CodexConfigSnapshot } from '@shared/types';
 import { tomlScalar } from '../../extension/mcpProjection';
 import { log } from '../../log/logger';
+import { parseCodexDirectCatalogDoc } from './dialect/wireParse';
 
 /** 补丁副本输出文件名（userData 下）。 */
 export const DIRECT_CATALOG_FILENAME = 'codex-model-catalog.direct.json';
@@ -34,7 +35,7 @@ export const DIRECT_CATALOG_FILENAME = 'codex-model-catalog.direct.json';
 export function buildDirectExposureCatalog(raw: string): string | null {
   let doc: unknown;
   try {
-    doc = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
+    doc = parseCodexDirectCatalogDoc(raw);
   } catch {
     return null;
   }

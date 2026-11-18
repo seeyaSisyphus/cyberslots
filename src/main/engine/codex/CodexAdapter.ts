@@ -31,7 +31,15 @@ import type {
 import type { DialectCensusSnapshot } from '../ir/dialectCatalog';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
-import { TurnLifecycleKernel, TurnSettlementController, type EmittedEventSink } from '../ir';
+import {
+  EngineSessionPipeline,
+  TurnLifecycleKernel,
+  TurnSettlementController,
+  createLegacyKernelModes,
+  defineProtocolProfile,
+  type EmittedEventSink,
+  type ProtocolProfile,
+} from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import type { CumulativeUsageSnapshot } from '../turnUsage';
 import { L } from '../../i18n';
@@ -110,6 +118,74 @@ const SANDBOX_POLICY_TAG: Record<string, string> = {
   'read-only': 'readOnly',
   'danger-full-access': 'dangerFullAccess',
 };
+
+export const DEFAULT_CODEX_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
+  kernels: createLegacyKernelModes({
+    background: 'authoritative',
+    turnSettlement: 'authoritative',
+    usage: 'authoritative',
+    compaction: 'authoritative',
+    retry: 'authoritative',
+    question: 'authoritative',
+    subagentCard: 'authoritative',
+  }),
+  background: {
+    keyed: true,
+    pendingChannel: false,
+    pendingTtlMs: 0,
+    retiredMax: 0,
+    underflowPolicy: 'ignore',
+    survivableAcrossTurnKinds: ['subagent'],
+    scenarioLifecycle: 'subagent-intra-turn',
+  },
+  turnSettlement: {
+    quietWindowMs: 8_000,
+    supportsSpontaneousTurns: true,
+    spontaneousStopReason: 'background',
+    continuationFlagMode: 'spontaneous',
+    supportsNoOpReplayGuard: true,
+  },
+  usage: {
+    accountingSource: 'delta',
+    rawInputIncludesCache: true,
+    foldSubagentIntoParent: true,
+    allowApproxFallback: false,
+    supportsNegativeResetDetection: true,
+  },
+  compaction: {
+    mode: 'control-rpc',
+    autoTriggersSpontaneousTurn: false,
+    noopMeansCancel: false,
+    requiresProjectionRefreshAfter: false,
+    openCardMode: 'snapshot',
+    settleCardMode: 'patch',
+    requestPendingWindowMs: 120_000,
+    enrichTitleOnTokenDrop: true,
+  },
+  retry: {
+    ownership: 'hybrid',
+    maxEngineAttempts: 3,
+    supportsCancelRetry: false,
+    retryableStopReasons: ['error'],
+    emitsRetryFrames: false,
+    noticeMode: 'first-per-chain',
+    settleOpenOnTurnEnd: false,
+  },
+  question: {
+    flow: 'multi-step-form',
+    settleOpenOnTurnEnd: true,
+    supportsBackNavigation: true,
+    defaultSkipOptionId: 'skip',
+    emitResolvedOnSettleOpen: false,
+    clearFlowsOnSettleOpen: true,
+  },
+  subagentCard: {
+    cardMode: 'patch',
+    closeDebounceMs: 0,
+    splitCardsSupported: false,
+    defaultBackground: true,
+  },
+});
 
 export class CodexAdapter
   implements
@@ -197,7 +273,8 @@ export class CodexAdapter
     return this.turnStream.pendingSteerIds;
   }
 
-  /** 统一生命周期内核 + 主工具卡/压缩卡控制器（开卡 `'snapshot'`、终态 `'patch'`）。 */
+  /** 统一会话管线 + 生命周期内核 + 主工具卡/压缩卡控制器（开卡 `'snapshot'`、终态 `'patch'`）。 */
+  private readonly pipeline: EngineSessionPipeline;
   private readonly kernel: TurnLifecycleKernel;
   private readonly toolCards: ToolCardController;
   private readonly subagents: CodexSubagents;
@@ -208,30 +285,19 @@ export class CodexAdapter
     private readonly opts: CodexAdapterOptions,
     emit: EmittedEventSink,
   ) {
-    this.kernel = new TurnLifecycleKernel({
-      sessionId: opts.resumeThreadId ?? opts.forkFromThreadId ?? `codex:${opts.cwd}`,
+    this.pipeline = new EngineSessionPipeline({
       engine: 'codex',
+      sessionId: opts.resumeThreadId ?? opts.forkFromThreadId ?? `codex:${opts.cwd}`,
       emit,
+      profile: opts.protocolProfile ?? DEFAULT_CODEX_FALLBACK_PROFILE,
       toolCardOptions: {
         getCwd: () => this.opts.cwd,
         cleanTitle: 'execute-only',
       },
     });
+    this.kernel = this.pipeline.turnKernel;
     this.toolCards = this.kernel.toolCards;
-    this.turnSettlement = new TurnSettlementController(
-      opts.protocolProfile?.turnSettlement ?? {
-        quietWindowMs: 8_000,
-        selfResumedQuietMs: 0,
-        noOpVerifyMs: 45_000,
-        supportsSpontaneousTurns: true,
-        spontaneousStopReason: 'background',
-        continuationFlagMode: 'spontaneous',
-        supportsNoOpReplayGuard: true,
-        watchdogKillStopReason: 'error',
-        settleOpenQuestionsOnTurnEnd: false,
-      },
-      this.kernel,
-    );
+    this.turnSettlement = this.pipeline.settlement;
     this.modelId = opts.modelId ?? '';
     this.mode = opts.permissionMode ?? 'default';
     this.plan = opts.planMode === true;
@@ -242,9 +308,9 @@ export class CodexAdapter
     );
     this.subagents = new CodexSubagents(
       {
-        ingest: (frame) => this.kernel.ingest(frame),
+        emitFrame: (frame) => this.kernel.applyIntent(frame),
         toolCards: this.toolCards,
-        emitBackgroundStatus: (s) => this.kernel.ingest({ kind: 'background.status', ...s }),
+        emitBackgroundStatus: (s) => this.kernel.applyIntent({ kind: 'background.status', ...s }),
         emitTaskCardOpen: (card) => {
           this.toolCards.emitOpen(
             {
@@ -294,11 +360,11 @@ export class CodexAdapter
         usageProfile: opts.protocolProfile?.usage,
         compactionProfile: opts.protocolProfile?.compaction,
         retryProfile: opts.protocolProfile?.retry,
-        emitPlanUpdate: (turnId, entries: PlanEntry[]) => this.kernel.ingest({ kind: 'plan.update', turnId, entries }),
-        emitPlanDocument: (turnId, text) => this.kernel.ingest({ kind: 'plan.document', turnId, text }),
-        emitUsageUpdate: (used, size) => this.kernel.ingest({ kind: 'usage.update', used, size }),
-        emitGoalUpdate: (goal) => this.kernel.ingest({ kind: 'goal.update', goal }),
-        emitSteerConfirmed: (turnId, messageId) => this.kernel.ingest({ kind: 'steer.confirmed', turnId, messageId }),
+        emitPlanUpdate: (turnId, entries: PlanEntry[]) => this.kernel.applyIntent({ kind: 'plan.update', turnId, entries }),
+        emitPlanDocument: (turnId, text) => this.kernel.applyIntent({ kind: 'plan.document', turnId, text }),
+        emitUsageUpdate: (used, size) => this.kernel.applyIntent({ kind: 'usage.update', used, size }),
+        emitGoalUpdate: (goal) => this.kernel.applyIntent({ kind: 'goal.update', goal }),
+        emitSteerConfirmed: (turnId, messageId) => this.kernel.applyIntent({ kind: 'steer.confirmed', turnId, messageId }),
         emitModels: () => this.emitModels(),
         getCwd: () => this.opts.cwd,
         getThreadId: () => this.threadId,
@@ -383,7 +449,7 @@ export class CodexAdapter
         pid: child.pid,
         stderrTail: this.stderrTail.slice(-8).join(' | '),
       });
-      this.kernel.ingest({
+      this.kernel.applyIntent({
         kind: 'error',
         source: 'engine',
         code: 'process exited unexpectedly',
@@ -445,7 +511,7 @@ export class CodexAdapter
     this.threadId = thread;
 
     this.emitModels();
-    this.kernel.ingest({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.kernel.applyIntent({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     this.kernel.setStatus('idle');
     return { engineSessionId: this.threadId };
   }
@@ -466,7 +532,7 @@ export class CodexAdapter
         lastTurnId,
         reason,
       });
-      this.kernel.ingest({
+      this.kernel.applyIntent({
         kind: 'error',
         source: 'engine',
         transient: false,
@@ -477,7 +543,7 @@ export class CodexAdapter
         ),
       });
       const started = await this.openThread('thread/start', threadParams);
-      this.kernel.ingest({ kind: 'session.meta', patch: { resumeDowngraded: true } });
+      this.kernel.applyIntent({ kind: 'session.meta', patch: { resumeDowngraded: true } });
       return started;
     }
   }
@@ -517,7 +583,7 @@ export class CodexAdapter
           });
         }
         if (!this.opts.quietResumeFallback && !noRollout) {
-          this.kernel.ingest({
+          this.kernel.applyIntent({
             kind: 'error',
             source: 'engine',
             message: `${L('线程恢复失败，已新建线程继续', 'Thread resume failed — started a new thread to continue')}: ${errorMessage(err)}`,
@@ -624,7 +690,7 @@ export class CodexAdapter
       this.flushPendingCancel();
       await done;
     } catch (err) {
-      this.kernel.ingest({ kind: 'error', turnId, source: classifyError(err), message: errorMessage(err) });
+      this.kernel.applyIntent({ kind: 'error', turnId, source: classifyError(err), message: errorMessage(err) });
       this.turnSettlement.submit({
         kind: 'turn.settlement',
         op: 'turn-finished',
@@ -661,7 +727,7 @@ export class CodexAdapter
   private onTurnWatchdogFire(min: number): void {
     if (!this.turnSettlement.isTurnActive()) return;
     log.warn('engine.codex', 'turn watchdog fired — no protocol activity', { idleMin: min, turnId: this.turnId, pid: this.child?.pid });
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'error',
       turnId: this.turnId,
       source: 'client',
@@ -676,7 +742,7 @@ export class CodexAdapter
   private onTurnWatchdogKill(): void {
     if (!this.turnSettlement.isTurnActive() || !this.child) return;
     log.warn('engine.codex', 'interrupt failed to recover the turn — killing engine tree', { pid: this.child.pid });
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'error',
       turnId: this.turnId,
       source: 'client',
@@ -707,13 +773,13 @@ export class CodexAdapter
     if (!this.cancelRequested || !this.activeCodexTurnId) return;
     this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-cleared' });
     void this.cancel().catch((err) => {
-      this.kernel.ingest({ kind: 'error', source: 'engine', message: `${L('中止失败：', 'Cancel failed: ')}${errorMessage(err)}` });
+      this.kernel.applyIntent({ kind: 'error', source: 'engine', message: `${L('中止失败：', 'Cancel failed: ')}${errorMessage(err)}` });
     });
   }
 
   setSubagentModels(defs: ResolvedSubagentDef[]): void {
     const key = subagentDefsKey(defs);
-    this.kernel.ingest({ kind: 'subagents.update', applied: false, key });
+    this.kernel.applyIntent({ kind: 'subagents.update', applied: false, key });
   }
 
   async setModel(modelId: string): Promise<void> {
@@ -742,13 +808,13 @@ export class CodexAdapter
   async setMode(mode: PermissionMode): Promise<void> {
     this.mode = mode;
     await this.syncThreadPolicies();
-    this.kernel.ingest({ kind: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.kernel.applyIntent({ kind: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
   }
 
   async setPlanMode(active: boolean): Promise<void> {
     this.plan = active;
     await this.syncThreadPolicies();
-    this.kernel.ingest({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
+    this.kernel.applyIntent({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
   }
 
   private async syncThreadPolicies(): Promise<void> {
@@ -804,7 +870,7 @@ export class CodexAdapter
       await this.requireRpc().request('thread/compact/start', { threadId: this.threadId });
       this.turnStream.markCompactRequested();
     } catch (err) {
-      this.kernel.ingest({ kind: 'error', source: classifyError(err), message: `${L('压缩失败：', 'Compaction failed: ')}${errorMessage(err)}` });
+      this.kernel.applyIntent({ kind: 'error', source: classifyError(err), message: `${L('压缩失败：', 'Compaction failed: ')}${errorMessage(err)}` });
       throw err;
     }
   }
@@ -860,7 +926,7 @@ export class CodexAdapter
     if (action === 'clear') {
       await rpc.request('thread/goal/clear', { threadId: this.threadId });
       this.turnStream.lastGoal = null;
-      this.kernel.ingest({ kind: 'goal.update', goal: null });
+      this.kernel.applyIntent({ kind: 'goal.update', goal: null });
       return;
     }
     const res = await rpc.request<Json>('thread/goal/set', {
@@ -902,7 +968,7 @@ export class CodexAdapter
   }
 
   private emitModels(): void {
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'models.update',
       current: this.modelId,
       available: this.opts.availableModels ?? [],

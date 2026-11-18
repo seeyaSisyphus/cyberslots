@@ -30,14 +30,14 @@ function createFixture() {
       watchdogKillStopReason: 'error',
       settleOpenQuestionsOnTurnEnd: false,
     },
-    (frame) => kernel.ingest(frame),
+    (frame) => kernel.applyIntent(frame),
   );
   turnSettlement.submit({ kind: 'turn.settlement', op: 'prompt-dispatched', emitFrames: false });
   const toolCards = kernel.toolCards;
   const subagents = new CodexSubagents({
-    ingest: (frame) => kernel.ingest(frame),
+    emitFrame: (frame) => kernel.applyIntent(frame),
     toolCards,
-    emitBackgroundStatus: (s) => kernel.ingest({ kind: 'background.status', ...s }),
+    emitBackgroundStatus: (s) => kernel.applyIntent({ kind: 'background.status', ...s }),
     emitTaskCardOpen: () => undefined,
     captureTaskPrompt: () => undefined,
     getCwd: () => '/repo',
@@ -65,11 +65,11 @@ function createFixture() {
   const host: CodexTurnStreamHost = {
     kernel,
     turnSettlement,
-    emitPlanUpdate: (id, entries) => kernel.ingest({ kind: 'plan.update', turnId: id, entries }),
-    emitPlanDocument: (id, text) => kernel.ingest({ kind: 'plan.document', turnId: id, text }),
-    emitUsageUpdate: (used, size) => kernel.ingest({ kind: 'usage.update', used, size }),
-    emitGoalUpdate: (goal) => kernel.ingest({ kind: 'goal.update', goal }),
-    emitSteerConfirmed: (id, messageId) => kernel.ingest({ kind: 'steer.confirmed', turnId: id, messageId }),
+    emitPlanUpdate: (id, entries) => kernel.applyIntent({ kind: 'plan.update', turnId: id, entries }),
+    emitPlanDocument: (id, text) => kernel.applyIntent({ kind: 'plan.document', turnId: id, text }),
+    emitUsageUpdate: (used, size) => kernel.applyIntent({ kind: 'usage.update', used, size }),
+    emitGoalUpdate: (goal) => kernel.applyIntent({ kind: 'goal.update', goal }),
+    emitSteerConfirmed: (id, messageId) => kernel.applyIntent({ kind: 'steer.confirmed', turnId: id, messageId }),
     emitModels: vi.fn(),
     getCwd: () => '/repo',
     getThreadId: () => 'main-thread',
