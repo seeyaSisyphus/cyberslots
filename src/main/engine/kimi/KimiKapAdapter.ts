@@ -859,8 +859,7 @@ export class KimiKapAdapter
         {},
       ).catch(() => undefined);
     }
-    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'disposed', settleOpenTurn: false });
-    this.kernel.dispose({ settleOpenTurn: false, sweepReason: false });
+    this.pipeline.dispose({ settleOpenTurn: false, sweepReason: false });
     this.turnWatchdog.disarm();
     this.wsClient.closeSocket();
   }

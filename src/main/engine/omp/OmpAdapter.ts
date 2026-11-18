@@ -555,7 +555,7 @@ export class OmpAdapter
     this.controlPlane.withdrawPendingInputs('dispose');
     this.controlPlane.settleHostCalls();
     await this.controlPlane.closeHostTools();
-    this.kernel.dispose({ settleOpenTurn: false });
+    this.pipeline.dispose({ settleOpenTurn: false });
     const transport = this.transport;
     this.transport = undefined;
     await transport?.dispose();

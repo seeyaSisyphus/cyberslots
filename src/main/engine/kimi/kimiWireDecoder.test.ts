@@ -271,6 +271,8 @@ describe('kimiWireDecoder (pure wire -> CanonicalFrame)', () => {
       legacyKernel.applyDecodeResult(result);
       pipeline.applyDecodeResult(result);
       expect(comparator.summary().mismatched, `scenario ${scenario}`).toBe(0);
+      pipeline.dispose({ settleOpenTurn: false });
+      expect(pipeline.isDisposed()).toBe(true);
     }
   });
 });

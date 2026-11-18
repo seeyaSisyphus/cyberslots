@@ -614,9 +614,8 @@ export class CodexAdapter
     this.pendingSteerIds.clear();
     this.subagents.dispose();
     this.interactions.dispose();
-    this.kernel.dispose({ settleOpenTurn: false });
+    this.pipeline.dispose({ settleOpenTurn: false });
     this.rpc?.close('disposed');
-    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'disposed', settleOpenTurn: false });
     const child = this.child;
     if (child) {
       killEngineTree(child);

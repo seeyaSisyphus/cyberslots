@@ -183,6 +183,8 @@ describe('opencodeWireDecoder (pure wire -> CanonicalFrame)', () => {
         pipeline.applyDecodeResult(res);
       }
       expect(comparator.summary().mismatched, `scenario ${scenario}`).toBe(0);
+      pipeline.dispose({ settleOpenTurn: false });
+      expect(pipeline.isDisposed()).toBe(true);
     }
   });
 });

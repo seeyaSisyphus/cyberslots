@@ -1010,7 +1010,7 @@ export class PiAdapter
     this.settleCurrentTurn('cancelled', undefined, false);
     if (channel) await channel.dispose();
     this.kernel.applyIntent(decodePiSessionStatusFrame('closed', 'disposed'));
-    this.kernel.dispose({ settleOpenTurn: false, sweepReason: false, clearToolCards: false });
+    this.pipeline.dispose({ settleOpenTurn: false, sweepReason: false, clearToolCards: false });
   }
 
   setContextWindow(size: number): void {
@@ -1320,7 +1320,7 @@ export class PiAdapter
       await channel?.dispose();
     } finally {
       this.kernel.applyIntent(decodePiSessionStatusFrame('closed', 'engine-exited'));
-      this.kernel.dispose({ settleOpenTurn: false, sweepReason: false, clearToolCards: false });
+      this.pipeline.dispose({ settleOpenTurn: false, sweepReason: false, clearToolCards: false });
     }
   }
 

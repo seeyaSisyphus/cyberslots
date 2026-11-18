@@ -757,8 +757,7 @@ export class ClaudeAdapter
     this.systemRouter.dispose();
     this.resultRouter.dispose();
     this.goalRuntime.dispose();
-    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'disposed', settleOpenTurn: false });
-    this.kernel.dispose({ settleOpenTurn: false });
+    this.pipeline.dispose({ settleOpenTurn: false });
     if (this.child) killEngineTree(this.child);
     this.child = undefined;
   }

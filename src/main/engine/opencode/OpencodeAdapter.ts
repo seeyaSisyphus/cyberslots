@@ -692,9 +692,8 @@ export class OpencodeAdapter
     // 由 cancel()（用户主动停止）与引擎侧的会话关闭兜底。
     this.questions.clear();
     // 释放 = 本代内核与工具卡账作废（对齐其余引擎的 dispose 清账点；此后只可能是迟到帧兜底）。
-    this.kernel.dispose({ settleOpenTurn: false });
+    this.pipeline.dispose({ settleOpenTurn: false });
     this.turnWatchdog.disarm();
-    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'disposed', settleOpenTurn: false });
     // 共享 server 不杀 —— host 生命周期由主进程退出流程管理。
   }
 

@@ -756,7 +756,7 @@ export class DshAdapter
     this.turnWatchdog.disarm();
     // 会话销毁：主工具卡状态机与内核同组作废（dispose 不广播收卡，与子代理/工作流卡同口径；
     // 对齐 claude/kimi/codex 的 dispose 清账点）。
-    this.kernel.dispose({ settleOpenTurn: false, sweepReason: false });
+    this.pipeline.dispose({ settleOpenTurn: false, sweepReason: false });
     // 共享 server 不杀 —— host 生命周期由主进程退出流程管理。
   }
 
