@@ -654,14 +654,17 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(of(h.events, 'turn.started')).toHaveLength(0);
   });
 
-  it('进程异常退出：transient error + turn.ended 成对出现', async () => {
+  it('进程异常退出：transient error + turn.ended 成对出现且不覆盖 closed 为 idle', async () => {
     const h = harness({ promptHandler: `process.exit(7);` });
     await h.adapter.start();
     await h.adapter.prompt('crash');
     await waitFor(() => of(h.events, 'session.status').some((event) => event.status === 'closed'));
     expect(of(h.events, 'error').at(-1)).toMatchObject({ code: 'antigravity-process-exited', transient: true });
     expect(of(h.events, 'turn.ended').at(-1)?.stopReason).toBe('error');
-    expect(of(h.events, 'session.status').some((event) => event.status === 'closed' && event.detail === 'engine-exited')).toBe(true);
+    const statuses = of(h.events, 'session.status');
+    const closedIdx = statuses.findIndex((event) => event.status === 'closed' && event.detail === 'engine-exited');
+    expect(closedIdx).toBeGreaterThanOrEqual(0);
+    expect(statuses.slice(closedIdx).some((event) => event.status === 'idle')).toBe(false);
   });
 
   it('usage：连续 prompt 每轮按本回合全量入账（PromptResponse.usage 是逐回合值）', async () => {

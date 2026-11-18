@@ -80,8 +80,14 @@ export class AntigravityRecovery {
     attempt.effort = effort ?? attempt.effort;
   }
 
-  noteGoal(sessionId: string, objective: string, attachments?: string[]): void {
-    this.attempts.set(sessionId, { text: `/goal ${objective}`, attachments, toolSeen: false, goalObjective: objective });
+  noteGoal(sessionId: string, objective: string, attachments?: string[], options?: { unattendedAuto?: boolean }): void {
+    this.attempts.set(sessionId, {
+      text: `/goal ${objective}`,
+      attachments,
+      toolSeen: false,
+      goalObjective: objective,
+      ...(options?.unattendedAuto ? { unattendedAuto: true } : {}),
+    });
     this.failures.delete(sessionId);
     this.queuedFailures.delete(sessionId);
     this.cancelled.delete(sessionId);
@@ -260,22 +266,32 @@ export class AntigravityRecovery {
     return undefined;
   }
 
-  async failoverModelUnavailableSlot(sessionId: string): Promise<
+  async failoverModelUnavailableSlot(
+    sessionId: string,
+    options?: { deferNotice?: boolean },
+  ): Promise<
     | { kind: 'switch'; fromSlot: AntigravityAccountSlotId; toSlot: AntigravityAccountSlotId; modelId: string }
-    | { kind: 'failed' }
+    | { kind: 'failed'; reason?: Exclude<AntigravityFailoverResult['kind'], 'switch'>; notice?: string }
   > {
     if (this.disposed || this.cancelled.has(sessionId) || this.inFlight.has(sessionId)) return { kind: 'failed' };
     if (this.attempts.get(sessionId)?.unattendedAuto) return { kind: 'failed' };
     const current = this.host.session(sessionId);
-    if (!current || !this.host.autoSwitchEnabled(sessionId)) return { kind: 'failed' };
+    if (!current) return { kind: 'failed' };
     const slot = current.slot ?? 1;
+    if (!this.host.autoSwitchEnabled(sessionId)) {
+      this.host.noteModelUnavailable?.(slot, current.modelId);
+      if (this.host.multiAccountSupported && !this.host.multiAccountSupported()) {
+        return { kind: 'failed', reason: 'model-unavailable' };
+      }
+      return { kind: 'failed' };
+    }
     this.host.noteModelUnavailable?.(slot, current.modelId);
     const decision = await this.host.findFailover(slot, current.modelId, { reason: 'model-unavailable' });
     if (this.disposed || this.cancelled.has(sessionId)) return { kind: 'failed' };
     if (decision.kind !== 'switch') {
       const notice = this.failoverFailureNotice('model-unavailable', current.modelId, decision);
-      if (notice) await this.host.announce(sessionId, notice);
-      return { kind: 'failed' };
+      if (notice && !options?.deferNotice) await this.host.announce(sessionId, notice);
+      return { kind: 'failed', reason: decision.kind, ...(notice ? { notice } : {}) };
     }
     return { kind: 'switch', fromSlot: slot, toSlot: decision.slot, modelId: current.modelId };
   }

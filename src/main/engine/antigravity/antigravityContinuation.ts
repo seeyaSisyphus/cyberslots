@@ -1,6 +1,23 @@
 import type { PromptResponse } from '@agentclientprotocol/sdk';
 
 import { log } from '../../log/logger';
+import type { AntigravityFailureDetail } from './antigravityFailure';
+import type { SelfResumedWaitOutcome } from './antigravitySelfResumedQuiet';
+
+/** 后台任务/子代理全结清后，等待 agy 将接续 PLANNER_RESPONSE 写入转录的保鲜期限。
+ *  不同于 claude/KAP 在唤醒瞬间即播 turn.started（30s 足够），agy 只在整步 DONE 后
+ *  才一次性落盘转录行且生成流期间不写日志文件；xhigh 深度推理或大报告合成常超过 30s，
+ *  过早超时会停止 transcriptWatcher 并误触发 deferred completion 提前落幕。 */
+export const ANTIGRAVITY_BG_PENDING_TIMEOUT_MS = 5 * 60_000;
+/** 自起回合 ACP 静默期若检测到转录仍在进行中，转入短周期复检间隔，避免干等整轮 30s。 */
+export const SELF_RESUMED_TRANSCRIPT_RECHECK_MS = 2_000;
+
+export type SelfResumedTranscriptPhase = 'no-transcript' | 'active' | 'completed';
+
+export interface SelfResumedTranscriptPeek {
+  readonly phase: SelfResumedTranscriptPhase;
+  readonly watermark: string;
+}
 
 const SUBAGENT_SENDER_RE = /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\b(?!\/)/i;
 const MESSAGE_CONTENT_RE = /\bcontent=([\s\S]*)$/;
@@ -106,5 +123,113 @@ export async function runAntigravityInteractionContinuation(host: AntigravityCon
     await host.attachTurnResponse(response);
   } finally {
     host.setContinuationInFlight(false);
+  }
+}
+
+export interface SelfResumedQuietEvaluateContext {
+  readonly processAlive: boolean;
+  readonly acpBusy: boolean;
+  readonly quietMs: number;
+  readonly peekTranscript: () => SelfResumedTranscriptPeek;
+  readonly pollExecutorFailure: () => AntigravityFailureDetail | undefined;
+  readonly onExecutorFailure: (detail: AntigravityFailureDetail) => void;
+  readonly onProgress?: () => void;
+  readonly onMaxWaitExceeded?: (silentMs: number) => void;
+}
+
+/**
+ * SelfResumedQuietMonitor — ACP 自起接续回合静默判停状态机：
+ *   · 有在途审批/提问/ACP工具 → 按 quietMs 继续等待；
+ *   · 否则先查 acp-server 终态报错（避免静默等死），再只读探测本地转录状态；
+ *   · 无转录文件（含测试替身）→ 立刻收口，保持原 quietMs 语义；
+ *   · 转录仍处中间态（工具未出 GENERIC / 思考中尚未写完 PLANNER）→ 切 2s 短复检；
+ *     转录水印有增长即重置停滞起点（多步工具可安全跨越总时长 5 分钟），同时无增量超过
+ *     maxWaitMs 才兜底放行；
+ *   · 从中间态等待后首次看到 PLANNER_RESPONSE(toolCalls: []) → 留一次 2s 静默确认窗，
+ *     防转录先行写盘时抢在尾段 text.delta / usage_update 之前关闭回合。
+ */
+export class SelfResumedQuietMonitor {
+  private active = false;
+  private lastProgressAt = 0;
+  private lastWatermark: string | undefined;
+  private hadDeferredFromAcpQuiet = false;
+  private completedSince: number | undefined;
+
+  constructor(
+    private readonly maxWaitMs: number,
+    private readonly recheckMs: number = SELF_RESUMED_TRANSCRIPT_RECHECK_MS,
+    private readonly settleConfirmMs: number = SELF_RESUMED_TRANSCRIPT_RECHECK_MS,
+    private readonly now: () => number = () => Date.now(),
+  ) {}
+
+  start(initialWatermark?: string): void {
+    this.active = true;
+    this.lastProgressAt = this.now();
+    this.lastWatermark = initialWatermark;
+    this.hadDeferredFromAcpQuiet = false;
+    this.completedSince = undefined;
+  }
+
+  onAcpFrame(initialWatermark?: string | (() => string)): void {
+    if (!this.active) {
+      this.start(typeof initialWatermark === 'function' ? initialWatermark() : initialWatermark);
+      return;
+    }
+    this.lastProgressAt = this.now();
+    this.lastWatermark = undefined;
+    this.hadDeferredFromAcpQuiet = false;
+    this.completedSince = undefined;
+  }
+
+  reset(): void {
+    this.active = false;
+    this.lastProgressAt = 0;
+    this.lastWatermark = undefined;
+    this.hadDeferredFromAcpQuiet = false;
+    this.completedSince = undefined;
+  }
+
+  evaluate(ctx: SelfResumedQuietEvaluateContext): SelfResumedWaitOutcome {
+    if (!this.active || !ctx.processAlive) return 'abort';
+    const ts = this.now();
+    if (ctx.acpBusy) {
+      this.lastProgressAt = ts;
+      this.hadDeferredFromAcpQuiet = false;
+      this.completedSince = undefined;
+      return { waitMs: ctx.quietMs };
+    }
+    const failure = ctx.pollExecutorFailure();
+    if (failure) {
+      ctx.onExecutorFailure(failure);
+      return 'abort';
+    }
+    const tx = ctx.peekTranscript();
+    if (tx.phase === 'no-transcript') return 'settle';
+    if (this.lastWatermark !== undefined && tx.watermark !== this.lastWatermark) {
+      this.lastProgressAt = ts;
+      ctx.onProgress?.();
+    }
+    this.lastWatermark = tx.watermark;
+
+    if (tx.phase === 'completed') {
+      if (!this.hadDeferredFromAcpQuiet) return 'settle';
+      const confirmMs = Math.min(ctx.quietMs, this.settleConfirmMs);
+      if (this.completedSince === undefined) {
+        this.completedSince = ts;
+        return { waitMs: confirmMs };
+      }
+      const waited = ts - this.completedSince;
+      if (waited < confirmMs) return { waitMs: confirmMs - waited };
+      return 'settle';
+    }
+
+    const silentMs = ts - this.lastProgressAt;
+    if (silentMs >= this.maxWaitMs) {
+      ctx.onMaxWaitExceeded?.(silentMs);
+      return 'settle';
+    }
+    this.hadDeferredFromAcpQuiet = true;
+    this.completedSince = undefined;
+    return { waitMs: Math.min(ctx.quietMs, this.recheckMs, Math.max(1, this.maxWaitMs - silentMs)) };
   }
 }

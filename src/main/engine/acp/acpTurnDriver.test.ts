@@ -174,4 +174,31 @@ describe('AcpTurnDriver + TranscriptSyncPlugin / BackgroundCommandPlugin', () =>
     expect(events.some((e) => e.type === 'turn.ended')).toBe(false);
     expect(events.some((e) => e.type === 'session.status' && e.status === 'idle')).toBe(false);
   });
+
+  it('finishTurn/dispose 传 emitIdle:false 时只结算回合、不覆盖前置终态为 idle', () => {
+    const events: EngineEvent[] = [];
+    const kernel = new TurnLifecycleKernel({
+      sessionId: 'acp-no-idle',
+      engine: 'antigravity',
+      emit: (e) => events.push(e),
+      toolCardOptions: { getCwd: () => '/repo', cleanTitle: 'execute-only', settledGuard: true },
+    });
+    const driver = new AcpTurnDriver({
+      core: new AcpSessionCore({ toolCards: kernel.toolCards, getCwd: () => '/repo' }),
+      kernel,
+      watchdog: new TurnWatchdog(() => 5, () => undefined, () => undefined),
+      plugins: [],
+    });
+
+    driver.startTurn();
+    driver.finishTurn('error', { emitIdle: false });
+    expect(events.filter((e) => e.type === 'turn.ended')).toHaveLength(1);
+    expect(events.some((e) => e.type === 'session.status' && e.status === 'idle')).toBe(false);
+
+    driver.startTurn();
+    events.length = 0;
+    driver.dispose({ emitIdle: false });
+    expect(driver.turnActive).toBe(false);
+    expect(events.some((e) => e.type === 'session.status' && e.status === 'idle')).toBe(false);
+  });
 });
