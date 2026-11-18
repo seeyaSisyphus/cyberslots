@@ -103,6 +103,73 @@ describe('subagentViewOf', () => {
     expect(subagentViewOf({ role: 'r1' }, {}, 'completed')).toEqual({ agentType: 'r1' });
     expect(subagentViewOf({}, {}, 'completed')).toBeUndefined();
     expect(subagentViewOf(undefined, {}, undefined)).toBeUndefined();
+    expect(subagentViewOf({}, {}, 'completed', { fallbackModel: 'gemini-4-argon' })).toBeUndefined();
+  });
+
+  it('模型字段：缺省或 inherit 标 inherited，显式传 Model 标 configured，已有 engine 权威值不退回推断', () => {
+    expect(
+      subagentViewOf(
+        { Prompt: 'audit', Role: 'Auditor', TypeName: 'self' },
+        {},
+        'in_progress',
+        { fallbackModel: 'gemini-4-hydrogen' },
+      ),
+    ).toEqual({
+      agentType: 'Auditor',
+      model: 'gemini-4-hydrogen',
+      modelSource: 'inherited',
+      ids: [],
+    });
+
+    expect(
+      subagentViewOf(
+        { Prompt: 'audit', Role: 'Auditor', TypeName: 'self', Model: 'inherit' },
+        {},
+        'in_progress',
+        { fallbackModel: 'gemini-4-hydrogen' },
+      ),
+    ).toEqual({
+      agentType: 'Auditor',
+      model: 'gemini-4-hydrogen',
+      modelSource: 'inherited',
+      ids: [],
+    });
+
+    expect(
+      subagentViewOf(
+        { Prompt: 'quick scan', Role: 'Scanner', TypeName: 'research', Model: 'flash' },
+        {},
+        'in_progress',
+        { fallbackModel: 'gemini-4-hydrogen' },
+      ),
+    ).toEqual({
+      agentType: 'Scanner',
+      model: 'flash',
+      modelSource: 'configured',
+      ids: [],
+    });
+
+    expect(
+      subagentViewOf(
+        { Prompt: 'quick scan', Role: 'Scanner', TypeName: 'research', Model: 'flash' },
+        {},
+        'completed',
+        {
+          fallbackModel: 'gemini-4-hydrogen',
+          existingSubagent: {
+            agentType: 'Scanner',
+            model: 'gemini-3.8-flash-high',
+            modelSource: 'engine',
+            modelsUsed: ['gemini-3.8-flash-low', 'gemini-3.8-flash-high'],
+          },
+        },
+      ),
+    ).toEqual({
+      agentType: 'Scanner',
+      model: 'gemini-3.8-flash-high',
+      modelSource: 'engine',
+      modelsUsed: ['gemini-3.8-flash-low', 'gemini-3.8-flash-high'],
+    });
   });
 });
 

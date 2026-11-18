@@ -14,8 +14,64 @@ import type { ToolCallContent } from '@shared/types';
 
 import type { ToolCardState } from '../lifecycle/toolCardRegistry';
 import type { ToolCardFrame } from '../toolCard';
-import { acpSubagentConversationIds, acpSubagentIsDetached, acpSwarmWorkerAction, antigravityArg } from './antigravityAcp';
+import {
+  acpSubagentConversationIds,
+  acpSubagentIsDetached,
+  acpSwarmWorkerAction,
+  antigravityArg,
+  isInvokeSubagent,
+} from './antigravityAcp';
 import { elicitationValue, type ElicitationForm } from './antigravityElicitation';
+
+export interface SubagentViewOptions {
+  /** 父会话当前模型：派发未显式指定 Model（或传 inherit）时，首步转录落盘前按继承推断。 */
+  fallbackModel?: string;
+  /** 已有卡上的子代理元数据：已获 engine 权威模型时绝不被后续帧退回推断值。 */
+  existingSubagent?: ToolCallContent['subagent'];
+}
+
+const SUBAGENT_MODEL_SOURCE_PRIORITY: Readonly<
+  Record<NonNullable<NonNullable<ToolCallContent['subagent']>['modelSource']>, number>
+> = {
+  inherited: 1,
+  configured: 2,
+  engine: 3,
+};
+
+function resolveSubagentModelFields(
+  rawInput: Record<string, unknown> | undefined,
+  options?: SubagentViewOptions,
+): Pick<NonNullable<ToolCallContent['subagent']>, 'model' | 'modelSource' | 'modelsUsed'> {
+  const existing = options?.existingSubagent;
+  const existingModel = existing?.model?.trim() || undefined;
+  const existingSource = existing?.modelSource;
+  const existingPriority = existingModel
+    ? SUBAGENT_MODEL_SOURCE_PRIORITY[existingSource ?? 'engine']
+    : 0;
+
+  const rawModel = antigravityArg(rawInput, 'model')?.trim();
+  const explicitModel = rawModel && rawModel.toLowerCase() !== 'inherit' ? rawModel : undefined;
+  const fallbackModel = options?.fallbackModel?.trim() || undefined;
+  const candidateModel = explicitModel ?? fallbackModel;
+  const candidateSource = explicitModel
+    ? ('configured' as const)
+    : fallbackModel
+      ? ('inherited' as const)
+      : undefined;
+  const candidatePriority = candidateModel && candidateSource
+    ? SUBAGENT_MODEL_SOURCE_PRIORITY[candidateSource]
+    : 0;
+
+  if (existingModel && (existingPriority > candidatePriority || !candidateModel || !candidateSource)) {
+    return {
+      model: existingModel,
+      ...(existingSource !== undefined ? { modelSource: existingSource } : {}),
+      ...(existing?.modelsUsed?.length ? { modelsUsed: [...existing.modelsUsed] } : {}),
+    };
+  }
+  if (!candidateModel || !candidateSource) return {};
+  return { model: candidateModel, modelSource: candidateSource };
+}
 
 /** ToolCardState → 帧：undefined 字段一律省略（下游按 key 存在与否判更新）。 */
 export function toolCardFrameOf(state: ToolCardState, turnId: number): ToolCardFrame {
@@ -40,11 +96,14 @@ export function subagentViewOf(
   rawInput: Record<string, unknown> | undefined,
   update: Record<string, unknown>,
   status: string | undefined,
+  options?: SubagentViewOptions,
 ): NonNullable<ToolCallContent['subagent']> | undefined {
   if (acpSwarmWorkerAction(update, rawInput)) {
     const childIds = acpSubagentConversationIds(update);
+    const modelFields = resolveSubagentModelFields(rawInput, options);
     return {
       agentType: SWARM_WORKER_PROFILE,
+      ...modelFields,
       ...(childIds.length > 0 ? { transcriptIds: childIds } : {}),
       ...(status === 'in_progress' || status === 'pending' ? { ids: [] } : {}),
     };
@@ -52,12 +111,26 @@ export function subagentViewOf(
   const agentType = antigravityArg(rawInput, 'subagent_type', 'type_name', 'role');
   const childIds = acpSubagentConversationIds(update);
   const detached = acpSubagentIsDetached(update, rawInput, status);
-  if (!agentType && childIds.length === 0) return undefined;
-  return {
+  const rawModel = antigravityArg(rawInput, 'model')?.trim();
+  const hasExplicitModel = Boolean(rawModel && rawModel.toLowerCase() !== 'inherit');
+  const hasExistingModel = Boolean(options?.existingSubagent?.model);
+  if (
+    !agentType &&
+    childIds.length === 0 &&
+    !hasExplicitModel &&
+    !hasExistingModel &&
+    !isInvokeSubagent(rawInput, update)
+  ) {
+    return undefined;
+  }
+  const modelFields = resolveSubagentModelFields(rawInput, options);
+  const out: NonNullable<ToolCallContent['subagent']> = {
     ...(agentType ? { agentType } : {}),
+    ...modelFields,
     ...(childIds.length > 0 ? { transcriptIds: childIds } : {}),
     ...(status === 'in_progress' || status === 'pending' ? { ids: detached ? [] : childIds } : {}),
   };
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 /** 单字段答案查询签名：返回 undefined = 该字段未作答（整单回包里就不出现这个 key）。 */

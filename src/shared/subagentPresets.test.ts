@@ -27,6 +27,10 @@ describe('subagentRoleBadge — 任务卡类别徽标', () => {
     expect(subagentRoleBadge('explore', 'explore · 盘点 shared 层')).toBeNull();
     expect(subagentRoleBadge('my-custom-agent', 'my-custom-agent 复核')).toBeNull();
     expect(subagentRoleBadge('Task', 'Task 派发复核')).toBeNull();
+    // 首词 <3 字符（如 UI / QA）但整串同名或以「完整角色名 + 分隔符」起头时，同样必须去重（2026-11-18 真机截图回归）。
+    expect(subagentRoleBadge('UI Style & Contract Reviewer', 'UI Style & Contract Reviewer')).toBeNull();
+    expect(subagentRoleBadge('UI Style & Contract Reviewer', 'UI Style & Contract Reviewer · Round 2')).toBeNull();
+    expect(subagentRoleBadge('QA', 'QA: 登录回归')).toBeNull();
   });
 
   it('标题不以类别名开头时照常渲染；过短首词不参与去重', () => {

@@ -1664,7 +1664,8 @@ export class AntigravityAdapter
       ...(existing?.toolKind === undefined ? {} : { existingToolKind: existing.toolKind }),
       ...(mergedExtra === undefined ? {} : { extraContent: mergedExtra }),
       ...(forcedStatus === undefined ? {} : { forcedStatus }),
-      subagentOf: (input, up, s) => this.subagentView(input, up, s),
+      subagentOf: (input, up, s) =>
+        this.subagentView(input, up, s, existing?.content?.subagent ?? this.subagents.observedSubagentMeta(id)),
       capturePlanDocument:
         this.core.planTextByTool !== undefined && !isUpdate,
     });
@@ -1914,9 +1915,13 @@ export class AntigravityAdapter
     rawInput: Record<string, unknown> | undefined,
     update: Record<string, unknown>,
     status: string | undefined,
+    existingSubagent?: ToolCallContent['subagent'],
   ): NonNullable<ToolCallContent['subagent']> | undefined {
     return attachAntigravitySubagentSessionFile(
-      subagentViewOf(rawInput, update, status),
+      subagentViewOf(rawInput, update, status, {
+        ...(this.model ? { fallbackModel: this.model } : {}),
+        ...(existingSubagent ? { existingSubagent } : {}),
+      }),
       this.acpArgsForSubagent(),
       this.opts.env,
     );

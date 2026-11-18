@@ -2267,6 +2267,35 @@
         "src/main/xagent/ChildRunner.ts",
         "src/main/engine/SessionManager.ts"
       ]
+    },
+    "608": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/sessionTree.test.ts",
+        "src/renderer/src/components/ArchivedView.test.tsx",
+        "mobile/src/pages/ArchivePage.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/ArchivedView.tsx",
+        "mobile/src/pages/ArchivePage.tsx",
+        "src/shared/sessionTree.ts"
+      ]
+    },
+    "609": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/services/attachments.test.ts",
+        "mobile/src/services/images.test.ts",
+        "mobile/src/pages/SessionPage.fileChips.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/services/attachments.ts",
+        "mobile/src/services/images.ts",
+        "mobile/src/hooks/useDocumentDrafts.ts",
+        "mobile/src/components/SideChatOverlay.tsx",
+        "mobile/src/components/RaceFireSheet.tsx",
+        "mobile/src/components/RaceLaneSheet.tsx"
+      ]
     }
   }
 }

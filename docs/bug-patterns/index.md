@@ -52,6 +52,10 @@
 | BP-ENG-023 | `noteModelUnavailable` 在 `/usage` 额度查询前调用，quota check 发现 Pro 频道后清空刚记录的不可用信息 | 1 | engine | `noteModelUnavailable` 移至 `verifyFailoverSource()` 之后调用，确保额度验证不干扰模型可用性状态 | ✅ 单测锚点（`SessionManager.antigravity.test.ts` 冷启动） | 2026-11-18 |
 | BP-ENG-024 | 回合收尾/进程退出后微任务补发 `idle`，把 `running`/`error`/`closed` 终态覆写成假空闲 | 7 | engine | 收尾一律 `emitIdle:false` + `shouldEmitIdleOnFinally` 守卫；仅无开回合且非 error/closed 才回 idle | ✅ 单测锚点（8 引擎退出/销毁） | 2026-11-18 |
 | BP-ENG-025 | 新增专属通道顺手改通用路径，非目标场景回放基线漂移 | 2 | engine | 专属镜像按 profile 白名单开闸、通用帧零字段回写；改动后必跑全场景回放 | ✅ 回放 + 单测锚点 | 2026-11-18 |
+| BP-COMPUTER-001 | `xdotool mousemove --sync` 指针已在目标点时死等，同坐标连点/连滚必 4s 超时且动作未发出 | 13 | computer | 坐标注入禁用 `--sync`（XTest 同连接天然 FIFO）；负坐标经 `--` 分隔防被当选项 | ✅ 单测锚点（`DesktopSidecar.test.ts`） | 2026-11-18 |
+| BP-COMPUTER-002 | 侧车门把主动停机当崩溃：正常退出误报 warn 并污染服务态；并发启动未合并等待致假报未就绪 | 2 | computer | exit 回调先判子进程归属分流；`ensure` 用 `ensureInFlight` 合并等待 + `lifecycleGen` 防跨代回写 | ✅ 单测锚点（`ComputerHost.test.ts` / `ComputerService.test.ts`） | 2026-11-18 |
+| BP-BROWSER-008 | 导航期 CDP 上下文销毁被当致命错误：每次跨文档跳转刷 warn 且错误文案误导排查 | 13 | browser | 白名单常量识别 `Execution context was destroyed` / `Cannot find context …`，降 debug 并回固定协议错误 | ✅ 单测锚点（`builtinCdpBridge.test.ts`） | 2026-11-18 |
+| BP-PROC-009 | 诊断脚本按单一 HOME 解析数据目录，槽位隔离环境静默回落仓库陈旧目录并假报 0 命中 | 1 | process | 候选目录按「槽位祖先（含 `data-path.json`）→ 平台 userData → OS realHome → 仓库兜底」排序取首个存在者 | ✅ selftest（三个 `scan.mjs --selftest`） | 2026-11-18 |
 
 ## 归档
 

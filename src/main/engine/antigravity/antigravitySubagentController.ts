@@ -30,6 +30,7 @@ import { acpToolStatus } from '../acp/acpWire';
 import type { BackgroundLedger } from '../backgroundLedger';
 import {
   SubagentCardKernelController,
+  buildSubagentMetaFromRecord,
   type CanonicalFrame,
   type SubagentCardKernelProfile,
 } from '../ir';
@@ -49,7 +50,10 @@ import {
 import type { AntigravitySubagentMessage } from './antigravityContinuation';
 import { str } from './antigravityProtocol';
 import { AntigravitySubagentLifecycle, sameSwarmAddInput } from './antigravitySubagentLifecycle';
-import { AntigravitySubagentTranscriptTailer } from './antigravitySubagentTranscript';
+import {
+  AntigravitySubagentTranscriptTailer,
+  type AntigravitySubagentTailSnapshot,
+} from './antigravitySubagentTranscript';
 import { canonicalSwarmToolName, type SwarmControlToolName } from './dialect';
 import { subagentViewOf } from './antigravityToolViews';
 import {
@@ -113,6 +117,38 @@ interface CallProgressMeta {
   title: string;
   rawInput: Record<string, unknown>;
   transcriptIds: string[];
+  model?: string;
+  modelsUsed?: string[];
+}
+
+function splitTailSnapshot(
+  snap: AntigravitySubagentTailSnapshot | undefined,
+  prevMeta?: Pick<CallProgressMeta, 'model' | 'modelsUsed'>,
+): {
+  progress?: { line?: string; transcript?: SubagentTranscriptEntry[] };
+  model?: string;
+  modelsUsed?: string[];
+} {
+  const progress =
+    snap && (snap.line !== undefined || (snap.transcript && snap.transcript.length > 0))
+      ? {
+          ...(snap.line !== undefined ? { line: snap.line } : {}),
+          ...(snap.transcript && snap.transcript.length > 0 ? { transcript: snap.transcript } : {}),
+        }
+      : undefined;
+  const mergedModels: string[] = [];
+  const prevList = prevMeta?.modelsUsed ?? (prevMeta?.model ? [prevMeta.model] : []);
+  const nextList = snap?.modelsUsed ?? (snap?.model ? [snap.model] : []);
+  for (const m of [...prevList, ...nextList]) {
+    if (m && !mergedModels.includes(m)) mergedModels.push(m);
+  }
+  const model = mergedModels.at(-1);
+  const modelsUsed = mergedModels.length > 1 ? mergedModels : undefined;
+  return {
+    ...(progress ? { progress } : {}),
+    ...(model ? { model } : {}),
+    ...(modelsUsed ? { modelsUsed } : {}),
+  };
 }
 
 export class AntigravitySubagentController {
@@ -232,6 +268,13 @@ export class AntigravitySubagentController {
   isCompletionHandled(childId: string, msg?: AntigravitySubagentMessage): boolean {
     if (msg) return this.handled.has(this.handledKeyOf(msg.childId, msg.text));
     return this.handled.has(childId);
+  }
+
+  /** 读取该 callId 已收敛的子代理元数据（跨回合 `toolCards.clear()` 后仍保住权威 model）。 */
+  observedSubagentMeta(callId: string): NonNullable<ToolCardContentInput['subagent']> | undefined {
+    const active = this._cardKernel?.getCard(callId);
+    if (active) return buildSubagentMetaFromRecord(active);
+    return this._cardKernel?.currentState.closedMeta[callId];
   }
 
   private handledKeyOf(childId: string, text?: string): string {
@@ -601,7 +644,7 @@ export class AntigravitySubagentController {
     this.clearBinding();
     this.clearSwarmReconcile();
     const snapshots = this.tailer.interruptAll();
-    const turnIds = new Map([...this.callMeta].map(([k, v]) => [k, v.turnId]));
+    const prevCallMeta = new Map(this.callMeta);
     this.callMeta.clear();
     this.callToolNames.clear();
     this.unboundAuxiliary.clear();
@@ -620,10 +663,10 @@ export class AntigravitySubagentController {
       }
     }
     for (const call of [...active, ...unbound]) {
-      const progress = snapshots.get(call.callId);
+      const tail = splitTailSnapshot(snapshots.get(call.callId), prevCallMeta.get(call.callId));
       const primaryId = call.transcriptIds[0];
       const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
-      const ownerTurnId = turnIds.get(call.callId) ?? this.cardKernel.getTurnId(call.callId);
+      const ownerTurnId = prevCallMeta.get(call.callId)?.turnId ?? this.cardKernel.getTurnId(call.callId);
       this.host.upsertTool({
         toolCallId: call.callId,
         title: call.title,
@@ -631,12 +674,19 @@ export class AntigravitySubagentController {
         rawInput: call.rawInput,
       }, true, {
         background: false,
-        ...(progress ? { progress } : {}),
-        ...(call.transcriptIds.length > 0
+        ...(tail.progress ? { progress: tail.progress } : {}),
+        ...(call.transcriptIds.length > 0 || tail.model
           ? {
               subagent: {
-                transcriptIds: [...call.transcriptIds],
+                ...(call.transcriptIds.length > 0 ? { transcriptIds: [...call.transcriptIds] } : {}),
                 ...(sessionFile ? { sessionFile } : {}),
+                ...(tail.model
+                  ? {
+                      model: tail.model,
+                      modelSource: 'engine' as const,
+                      ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
+                    }
+                  : {}),
               },
             }
           : {}),
@@ -677,11 +727,14 @@ export class AntigravitySubagentController {
   private settleCompletion(message: AntigravitySubagentMessage, expectContinuation = true): boolean {
     const result = this.lifecycle.complete(message.childId, message.text);
     if (!result) return false;
-    const progress = this.tailer.settleChild(
-      message.childId,
-      !this.disposed && !this.host.isDisposed(),
-    );
     const prevMeta = this.callMeta.get(result.callId);
+    const tail = splitTailSnapshot(
+      this.tailer.settleChild(
+        message.childId,
+        !this.disposed && !this.host.isDisposed(),
+      ),
+      prevMeta,
+    );
     const ownerTurnId = prevMeta?.turnId ?? this.cardKernel.getTurnId(result.callId) ?? this.host.getTurnId?.();
     if (result.done) {
       this.callMeta.delete(result.callId);
@@ -691,6 +744,8 @@ export class AntigravitySubagentController {
         title: result.title,
         rawInput: result.rawInput,
         transcriptIds: [...(prevMeta?.transcriptIds ?? result.transcriptIds)],
+        ...(tail.model ? { model: tail.model } : {}),
+        ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
       });
     }
     // 先 lifecycle 后账本：账本被 rollback / tombstone 时真实结果仍要写卡。
@@ -715,8 +770,10 @@ export class AntigravitySubagentController {
       bgTracking: 'live',
       transcriptIds: [...result.transcriptIds],
       ...(sessionFile ? { sessionFile } : {}),
-      ...(progress?.line !== undefined ? { line: progress.line } : {}),
-      ...(progress?.transcript ? { transcript: progress.transcript } : {}),
+      ...(tail.model ? { model: tail.model, modelSource: 'engine' } : {}),
+      ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
+      ...(tail.progress?.line !== undefined ? { line: tail.progress.line } : {}),
+      ...(tail.progress?.transcript ? { transcript: tail.progress.transcript } : {}),
       emitFrame: false,
     });
     this.host.upsertTool({
@@ -730,11 +787,18 @@ export class AntigravitySubagentController {
       receipt: false,
       bgTracking: 'live',
       text: result.text,
-      ...(progress ? { progress } : {}),
+      ...(tail.progress ? { progress: tail.progress } : {}),
       subagent: {
         ...(subagent ?? {}),
         transcriptIds: [...result.transcriptIds],
         ...(sessionFile ? { sessionFile } : {}),
+        ...(tail.model
+          ? {
+              model: tail.model,
+              modelSource: 'engine',
+              ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
+            }
+          : {}),
       },
     }, undefined, ownerTurnId);
     return true;
@@ -757,17 +821,27 @@ export class AntigravitySubagentController {
       title: title || prev?.title || callId,
       rawInput: Object.keys(rawInput).length > 0 ? rawInput : (prev?.rawInput ?? {}),
       transcriptIds: ids,
+      ...(prev?.model ? { model: prev.model } : {}),
+      ...(prev?.modelsUsed ? { modelsUsed: prev.modelsUsed } : {}),
     });
   }
 
   private emitCardProgress(
     callId: string,
-    progress: { line?: string; transcript?: SubagentTranscriptEntry[] },
+    snap: AntigravitySubagentTailSnapshot,
   ): void {
     if (this.disposed || this.host.isDisposed()) return;
     const meta = this.callMeta.get(callId);
     if (!meta) return;
     const ownerTurnId = meta.turnId ?? this.cardKernel.getTurnId(callId) ?? this.host.getTurnId?.();
+    const tail = splitTailSnapshot(snap, meta);
+    if (tail.model && (tail.model !== meta.model || tail.modelsUsed?.length !== meta.modelsUsed?.length)) {
+      this.callMeta.set(callId, {
+        ...meta,
+        model: tail.model,
+        ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
+      });
+    }
     const primaryId = meta.transcriptIds[0];
     const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
     const subagent = subagentViewOf(meta.rawInput, {}, 'in_progress');
@@ -781,8 +855,10 @@ export class AntigravitySubagentController {
       bgTracking: 'live',
       transcriptIds: [...meta.transcriptIds],
       ...(sessionFile ? { sessionFile } : {}),
-      ...(progress.line !== undefined ? { line: progress.line } : {}),
-      ...(progress.transcript ? { transcript: progress.transcript } : {}),
+      ...(tail.model ? { model: tail.model, modelSource: 'engine' } : {}),
+      ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
+      ...(tail.progress?.line !== undefined ? { line: tail.progress.line } : {}),
+      ...(tail.progress?.transcript ? { transcript: tail.progress.transcript } : {}),
       emitFrame: false,
     });
     this.host.upsertTool({
@@ -793,11 +869,18 @@ export class AntigravitySubagentController {
     }, true, {
       background: true,
       bgTracking: 'live',
-      progress,
+      ...(tail.progress ? { progress: tail.progress } : {}),
       subagent: {
         ...(subagent ?? {}),
         transcriptIds: [...meta.transcriptIds],
         ...(sessionFile ? { sessionFile } : {}),
+        ...(tail.model
+          ? {
+              model: tail.model,
+              modelSource: 'engine',
+              ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
+            }
+          : {}),
       },
     }, undefined, ownerTurnId);
   }
@@ -1047,7 +1130,11 @@ export class AntigravitySubagentController {
     const detached = this.lifecycle.detachChild(childId);
     if (!detached) return;
     this.buffered.delete(childId);
-    const progress = this.tailer.settleChild(childId, !this.disposed && !this.host.isDisposed());
+    const prevMeta = this.callMeta.get(detached.callId);
+    const tail = splitTailSnapshot(
+      this.tailer.settleChild(childId, !this.disposed && !this.host.isDisposed()),
+      prevMeta,
+    );
     this.host.background.settle({
       key: childId,
       title: detached.title,
@@ -1055,7 +1142,16 @@ export class AntigravitySubagentController {
       expectContinuation: false,
     });
     this.settleBgDetail(childId, 'completed');
-    if (!detached.detached) return;
+    if (!detached.detached) {
+      if (prevMeta && tail.model) {
+        this.callMeta.set(detached.callId, {
+          ...prevMeta,
+          model: tail.model,
+          ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
+        });
+      }
+      return;
+    }
     this.callMeta.delete(detached.callId);
     const primaryId = detached.transcriptIds[0];
     const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
@@ -1072,8 +1168,10 @@ export class AntigravitySubagentController {
       immediate: true,
       transcriptIds: [...detached.transcriptIds],
       ...(sessionFile ? { sessionFile } : {}),
-      ...(progress?.line !== undefined ? { line: progress.line } : {}),
-      ...(progress?.transcript ? { transcript: progress.transcript } : {}),
+      ...(tail.model ? { model: tail.model, modelSource: 'engine' } : {}),
+      ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
+      ...(tail.progress?.line !== undefined ? { line: tail.progress.line } : {}),
+      ...(tail.progress?.transcript ? { transcript: tail.progress.transcript } : {}),
       emitFrame: false,
     });
     this.host.upsertTool(
@@ -1088,11 +1186,18 @@ export class AntigravitySubagentController {
         background: false,
         receipt: true,
         bgTracking: 'detached',
-        ...(progress ? { progress } : {}),
+        ...(tail.progress ? { progress: tail.progress } : {}),
         subagent: {
           ...(subagent ?? {}),
           transcriptIds: [...detached.transcriptIds],
           ...(sessionFile ? { sessionFile } : {}),
+          ...(tail.model
+            ? {
+                model: tail.model,
+                modelSource: 'engine',
+                ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
+              }
+            : {}),
         },
       },
       undefined,

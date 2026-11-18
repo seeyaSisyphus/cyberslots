@@ -788,6 +788,7 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
             source: 'MODEL',
             type: 'PLANNER_RESPONSE',
             status: 'DONE',
+            model: 'gemini-4-hydrogen-xhigh',
             thinking: 'Checking workspace files',
             tool_calls: [{ name: 'run_command', args: { CommandLine: 'ls -la' } }],
           }),
@@ -803,7 +804,7 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
         'Auditor 1',
       );
 
-      // dispatch 同步首读 + SubagentStream 节流刷新后即推送实时 progress 与 sessionFile
+      // dispatch 同步首读 + SubagentStream 节流刷新后即推送实时 progress、sessionFile 与权威模型
       vi.advanceTimersByTime(150);
       const liveCards = h.cards.filter(
         (c) => c.update.toolCallId === 'task-tx-1' && c.extra?.progress?.transcript,
@@ -812,7 +813,12 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
         isUpdate: true,
         update: { toolCallId: 'task-tx-1', status: 'in_progress' },
         extra: {
-          subagent: { transcriptIds: [child], sessionFile: txFile },
+          subagent: {
+            transcriptIds: [child],
+            sessionFile: txFile,
+            model: 'gemini-4-hydrogen-xhigh',
+            modelSource: 'engine',
+          },
           progress: { line: '⚙ ls -la' },
         },
       });
@@ -822,7 +828,7 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
       }
       expect([...mergedLive.values()].map((e) => e.kind)).toEqual(['think', 'tool_call']);
 
-      // 结算前夕追加末条工具结果与正文，不推进定时器直接触发 complete
+      // 结算前夕追加末条工具结果与正文（含切换模型），不推进定时器直接触发 complete
       appendFileSync(
         txFile,
         [
@@ -838,6 +844,7 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
             source: 'MODEL',
             type: 'PLANNER_RESPONSE',
             status: 'DONE',
+            model: 'gemini-3.8-flash-high',
             content: 'Tail last step',
           }),
         ].join('\n') + '\n',
@@ -852,7 +859,13 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
           background: false,
           receipt: false,
           text: 'done',
-          subagent: { transcriptIds: [child], sessionFile: txFile },
+          subagent: {
+            transcriptIds: [child],
+            sessionFile: txFile,
+            model: 'gemini-3.8-flash-high',
+            modelSource: 'engine',
+            modelsUsed: ['gemini-4-hydrogen-xhigh', 'gemini-3.8-flash-high'],
+          },
         },
       });
       expect(settled?.extra?.progress?.transcript?.map((e: { kind: string }) => e.kind)).toEqual([

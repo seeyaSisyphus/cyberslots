@@ -8,6 +8,48 @@
 > - **行为口诀**：**「工具清单先算注入预算，Schema 只用宿主认的形；派生会话跟父走，隔离分支从父叉；reset 要清就清到底，pin 过必须能解」**。
 >
 > 最后更新：2026-11-18（**内置 MCP 清单预算与 XAgent 派生会话继承收口** —— 20k token 预算与 Gemini Schema 门禁 · `emulate({ reset })` 与 builtin 视口清除 · 派生会话继承父 worktree/多根/跨引擎信任 · 降级告警回传父会话 · 定向 597 + 152 + 65 例全绿，待用户实测）
+> 🆕 **2026-11-18 追加（browser / computer 工具层错误扫描 5 项根因收口 —— 友好键名补 OEM 标点与末尾 `++` · xdotool 同坐标死等 · 侧车停机误报与并发启动竞态 · 导航期 CDP 错误分级 · 诊断脚本槽位隔离定位，功能设计遗漏补齐 + 纯 bug 修复，详见 [index.md](index.md) 与 [04-features/04-32-computer-use.md](04-features/04-32-computer-use.md) 同日条目）**：用户先跑 `/browser-computer-errors` 扫描两层工具日志，再要求「全部处理好」。保留期全量日志（15 个分片，2026-11-04 ~ 2026-11-18）命中 77 条，补查 `web.*` / `renderer-*` 盲区后定位 5 项。判据：键名表只按字母 / 数字 / `f1`–`f24` / 编辑键规划属**功能设计遗漏**（补 12 组 OEM 标点 + 小键盘键名 + 剥离下划线 + 末尾 `++` 归一，双端同批）；其余 4 项为**纯 bug**。落地：
+> - **① 双端友好键名同表**：`DesktopSidecar.py` / `DesktopSidecar.cs` 补标点与小键盘键、查表剥离下划线（`Page_Down` ≡ `pagedown`）、`_split_friendly_tokens` / `SplitFriendlyTokens` 归一末尾 `++`（`ctrl+` 仍报空键、`ctrl++a` 仍是 `Ctrl+Shift+A`）。
+> - **② 去 `--sync`**：`xdotool mousemove --sync` 等的是指针**离开**原坐标，指针已在目标点即死等 4s（13 次超时全部同坐标），改 `_mousemove_argv` 去 `--sync` 且负坐标插 `--`。
+> - **③ 侧车生命周期**：`exit` 回调先判 `this.child === child`，主动 `stop()` 只记 debug、不 `rejectAll` / 不调 `exitHook`（9 次正常退出此前被当崩溃）；`ensure()` 用 `ensureInFlight` 合并并发启动等待（根除「受管桌面未就绪：starting」）+ `lifecycleGen` 防跨代回写。
+> - **④ 导航期 CDP 分级**：`benignNavigationCdpError()` 白名单识别上下文销毁类错误，降 `debug` 并回固定协议常量（零 `err.message` / URL / token 透传），消除 13 条跳转噪音。
+> - **⑤ 诊断脚本**：三个 `scan.mjs` 按「槽位祖先（含 `data-path.json`）→ 平台 userData → OS realHome → 仓库兜底」定位数据目录，根除槽位隔离下回落陈旧 `./logs` 假报 0 命中；另补 `method=` 明细与 `--selftest`。
+> - **⑥ 验证**：定向 7 文件 **173 例全绿**、三个 `--selftest` 9 / 23 / 23 项全绿、`arch-budget-guard` OK、`oxlint` 定向 0 error、`npm run typecheck` 四段 exit 0；按契约 417 **未跑全量**；真机桌面键鼠与 Windows 侧车**待用户实测**。
+> - **行为口诀**：**「键名双端同表、查表先剥下划线；指针已到位就别 `--sync`；自己停的不算崩；导航炸上下文只降噪；脚本先问宿主在哪」**（避坑模式见 [bug-patterns](../bug-patterns/index.md) BP-COMPUTER-001/002、BP-BROWSER-008、BP-PROC-009）。
+>
+> 最后更新：2026-11-18（**browser / computer 工具层 5 项根因收口** —— 标点键与 `++` 组合键双端对齐 · xdotool 去 `--sync` · 停机误报与启动竞态根治 · 导航期 CDP 错误分级 · 诊断脚本槽位隔离定位 · 定向 7 文件 173 例全绿，待用户实测）
+
+> 🆕 **2026-11-18 追加（手机端「添加文件」选到图片不再报格式不支持 —— 文档入口按类型自动分流进图片草稿桶 · 五处入口同源接线 · 伪装媒体仍拒收，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-68-mobile-image-attachments.md](04-features/04-68-mobile-image-attachments.md)）**：手机端 ＋ 菜单「添加文件」（系统文件管理器）里选到图片被提示「不支持该文件类型」，同一张图走「相册图片」通道正常。判据：**功能设计遗漏** —— 「添加文件」的 `DRAFT_DOCUMENT_ACCEPT` 为防 Android 把文档选择器劫持成 Photo Picker 而只列非媒体 MIME（契约 468），但文件管理器里仍能选到图片，`addDocumentFiles` 又只放行 `'document'`；桌面端单入口内部按 `IMAGE_RE` 自动分流，手机端漏了对齐。与引擎无关（拦在入草稿阶段，任何引擎都到不了）。
+> - **① 共享判据**：`isRoutableImageFile`（`mobile/src/services/images.ts`）—— 白名单 `'image'` 放行、`'document'` 不放行，其余只认可转码图片扩展名或无扩展名 `image/*`，伪装成 `image/*` 的 `.exe` / `.zip` 一律拒收。
+> - **② 入口分流**：`addDocumentFiles` 新增可选 `imageTarget`，先拆图片整批交 `addImageFiles`（canvas 压缩 + 引擎感知配额），其余仍走文档白名单 / 张数 / 体积判据；只选图片时不再误报也不占文档额度。
+> - **③ 五处接线**：主会话 ＋ 菜单与长文放大框（`useDocumentDrafts`）、分支对话 `SideChatOverlay`、赛马发起 `RaceFireSheet`（6 张 / ≤5MiB）、赛马泳道引导 `RaceLaneSheet`（按泳道引擎配额）各接自己的图片草稿。
+> - **④ 解码兜底**：`img.onerror` 原字节直读只对 png/jpeg/gif/webp 开放，`heic` / `bmp` 等解不出 JPEG 就撤下并提示；临时 `blob:` 预览同帧回收。
+> - **⑤ 验证**：定向 5 文件 **86 例全绿**；`npm run typecheck` 四段 + 全链静态门禁 exit 0；按契约 417 **未跑全量**；真机 PWA **待用户实测**。
+> - **行为口诀**：**「文件管理器选到图，自动换桶去压缩；伪装的媒体照样拒，解不出的格式不留痕」**（契约 609）。
+>
+> 最后更新：2026-11-18（**手机端「添加文件」图片自动分流** —— 五处入口同源接线 · 伪装媒体仍拒收 · 定向 5 文件 86 例全绿，待用户实测）
+
+> 🆕 **2026-11-18 追加（双端归档页分组与排序基准统一 —— 位置组平级按序混排不再静态置顶工作区 · 分组 / 平铺双视图 · 大列表渐进分页不缩水组全选 · 行末相对时间随排序基准联动，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-137-mobile-and-desktop-archived-sessions-management-and-performance-parity.md](04-features/04-137-mobile-and-desktop-archived-sessions-management-and-performance-parity.md) §3.10）**：用户截图反馈桌面「已归档会话」在「最近归档」下，近期归档的项目组却排在几批 22 天前的 Workspace 组之后，组内还出现 `8d` 排在 `7d` 之前、排序下拉两个箭头。判据：**功能设计遗漏（收口补齐）** —— 桌面 `ArchivedView` 的 `groupArchived` 把组切成 Workspace → Project → Chats 三段硬拼，Workspace 组按 `settings.workspaces` 静态配置顺序遍历、无视 `sortMode`，而手机端 `ArchivePage` 早已复用 `@shared/sessionTree` 的 `groupSessionsByPosition`；排序只对齐了组内会话、没对齐组间容器，行末时间也恒取 `updatedAt` 与排序基准脱钩。落地：
+> - **① 分组收口**：`buildArchivedGroups` 直接调 `groupSessionsByPosition`（`projectKeyOf: sessionProjectKey`），组序由组内排首位的会话决定，标题正 / 倒序时组间同步按组名（`numeric` + `base`）；新增共享 `matchesPositionGroup`，让「清空本组」实时快照、批量勾选与分组渲染共用同一成员谓词（孤儿 `workspaceId` 降级 cwd、worktree 归源仓库）。
+> - **② 分组 / 平铺双视图**：工具栏 Folder / List 分段按钮（i18n `viewFolders` / `viewFlat`），默认分组；平铺按所选排序全局一维顺排并在行首挂归属徽标（workspace 名 / 项目基名 / 聊天，遵守契约 47 不外泄 chat 临时 scratch 目录）；「全部折叠 / 展开」只在分组且组数 > 1 时出现。
+> - **③ 渐进分页**：平铺首批 50 条 + 滚动近底自动续接 + 底部「展开剩余 N 条」；分组内每 50 条后按 100 递增。分页只影响渲染片，组头三态勾选与组级批量操作恒按整组全量 ids 计算。
+> - **④ 行末时间随排序基准（共享 `archivedDisplayTimestamp`）**：归档 → `archivedAt ?? updatedAt`、创建 → `createdAt ?? updatedAt`、其余 → `updatedAt`；桌面 `archiveTimestampBasis(sortMode)`、手机 `sortKey` 派生后逐卡透传；顺带去掉排序下拉外层第二个 `ChevronDown`。
+> - **⑤ 验证**：定向 `npx vitest run src/shared/sessionTree.test.ts mobile/src/pages/projectGroups.test.ts src/renderer/src/components/ArchivedView.test.tsx mobile/src/pages/ArchivePage.test.tsx test/i18nParity.test.ts` → **5 文件 / 51 例全绿**；`npm run typecheck` 四段 + 静态门禁通过；按契约 417 **未跑全量**，桌面与手机真机交互**待用户实测**。
+> - **行为口诀**：**「组跟最新的一条走，谁最近谁在前；时间显示跟着排序走；翻页只少画、不少选」**（设计规范沉淀为契约 608）。
+>
+> 最后更新：2026-11-18（**双端归档页分组与排序基准统一** —— 位置组平级按序混排 · 分组 / 平铺双视图 · 渐进分页不缩水组全选 · 行末时间随排序基准联动 · 定向 51 例全绿，待用户实测）
+
+> 🆕 **2026-11-18 追加（白色模式分段胶囊选中项对比度收口 —— 三肤 `.seg-track` / `.seg-pill` 材质 token · 微描边立体白瓷滑块 · 未选中彩色引擎图标降噪 · 选中 `font-semibold` 零跳宽，视觉设计收口且**只改样式不动 DOM 结构与几何**，详见 [index.md](index.md) 与 [04-features/04-11-theme-window.md](04-features/04-11-theme-window.md) 同日条目）**：用户在白色模式下先后提交「新建自动任务」引擎胶囊条与「开始新会话」页截图，指出「引擎胶囊选中项太不明显了」，并明确「全面排查一遍，不改变结构，就改样式」。判据：属**视觉设计收口**（分段胶囊材质从未按三肤规划选中态对比度，白色模式下选中块与轨道几乎同色），非纯代码 bug。落地：
+> - **① 三肤材质 token 单一真源（`src/renderer/src/styles/index.css`）**：各肤新增 `--seg-track-bg` / `--seg-track-border` / `--seg-track-shadow` / `--seg-pill-bg` / `--seg-pill-shadow` 五档 —— 米色肤凹槽 `#eae4cf` + 暖白滑块 `#fffcf0`（守契约 476 禁纯白）；白色肤凹槽压深至冷浅灰 `#eaedf2`（比 `--bg-panel` `#f8f9fb` 更深，嵌进面板卡仍可辨）+ 纯白滑块，滑块/轨道对比度由 1.05:1 提到 1.17:1；暗色肤深槽 `#161514` + 提亮滑块 `#2c2a27` 附顶缘内高光。滑块阴影三肤一律含 `0 0 0 1px` 微描边环 + 双层落影。
+> - **② `.seg-track` / `.seg-pill` 覆写类**：置于文件尾部 `@tailwind utilities` 之后、不进 `@layer`，同特异性下靠源序稳定覆写 `bg-bg-panel` / `bg-bg` / `shadow-sm`；轨道带 `isolation: isolate`（契约 495）保证滑块与文字层叠隔离。
+> - **③ 未选中彩色图标降噪（纯 CSS 子选择器，零包裹节点）**：`.seg-track button:not([data-active='true']):not([aria-disabled='true']):not(:disabled) > svg` 压到 `opacity: .52` / `saturate(.65)`，hover 回 `.9`，选中项全彩锐利；显式排除禁用与未安装项，避免与按钮自身 `opacity-40` 叠加成约 0.21 过暗。
+> - **④ 组件接线与切项零跳宽（6 类组件、约 40 处实例）**：`SlideTabs`（自动任务表单 11 处 / `CronBuilder` 周期预设 / `SessionPickerModal`）、`NewSessionView`（顶部 8 引擎胶囊条 + dsh 模式子胶囊）、`SettingsPrimitives.Segmented`（设置页与 Worktree 管理共 25 处）、`race/RaceSetup` 与 `SettingsRace`（AI 初审四档）、`race/ContextSeedEditor`（上下文摘录双模式）统一挂 `seg-track` / `seg-pill` / `data-active`；滑块过渡由 `duration-300 ease-out` 收敛为 `duration-200 ease-spring`（契约 139）；选中项字重升 `font-semibold` 并同步隐形加粗占位 `span`（`Segmented` 本轮补齐占位层，消除切项宽度抖动，契约 237）。
+> - **⑤ 顺带收口**：「隔离 worktree」关闭态左侧分支图标盒补 `border border-line/80` 消除白底隐形（`border-box` 下外盒仍 32×32、内部图标不位移）；`ContextSeedEditor` 非激活文字由 `text-ink-faint` 提到 `text-ink-soft`，补 `whitespace-nowrap`、禁用态 `cursor-not-allowed` / `opacity-50` 与 `enabled:hover` 隔离。
+> - **⑥ 验证**：`themeTokens.test.ts` 新增静态守卫（三肤五档 token 齐备 / 滑块与轨道对比度 ≥1.15:1 / 阴影含 `0 0 0 1px` 环 / 米色肤禁纯白 / 白色肤轨道 ≠ `--bg-panel` / `.seg-track`、`.seg-pill` 必须在 `@tailwind utilities` 之后且不在 `@layer` 内）；组件侧 `ScheduledView.dshPreset` / `NewSessionView`（含未安装引擎 `aria-disabled` 不点亮）/ `WorktreeManager` / `RaceSetup` / `SettingsRace.piCatalog` / `ContextSeedEditor` 各钉一条材质与 `data-active` 迁移断言。定向 `npx vitest run` **7 文件 / 88 例全绿**；`npx tailwindcss` 实际编译确认 `.seg-track` / `.seg-pill` 输出在样式表末尾；`oxlint` 定向 0 error；按契约 417 **未跑全量**。范围外留白：用量页顶栏引擎筛选条仍走 `bg-bg-active`（对比度本就清晰）。
+> - **行为口诀**：**「凹槽压深一档，滑块补 1px 环；未选图标退让，选中才全彩」**。
+>
+> 最后更新：2026-11-18（**白色模式分段胶囊选中项对比度收口** —— 三肤 `.seg-track`/`.seg-pill` 材质 token · 凹槽压深 + 1px 微描边立体白瓷滑块 · 未选中彩色引擎图标降噪 · 选中 `font-semibold` 零跳宽 · 定向 7 文件 88 例全绿，待用户实测）
+
 > 🆕 **2026-11-18 追加（Pi 引擎延迟落盘会话锚点与恢复预检收口 —— 未落盘不冒充可恢复 · 缺失目标启动前清死 id · 降级补种按真实轮次 / 交接种子去重 · fork 不丢未投递种子，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-336-pi-engine.md](04-features/04-336-pi-engine.md)）**：用户报「pi 引擎对话有时报会话恢复失败」，切到 Pi 后尚未发消息就连续弹 `pi-resume-missing`。根因：Pi CLI 延迟到首条 user/assistant 消息才创建 `.jsonl`，接入时把 `get_state.sessionFile` 直接当持久化句柄，`PI_PLUGIN` 又漏了 `isMissingResumeTarget` 预检；降级补种按「本地有历史」而非「真实对话轮次」判断，交接种子会被二次拼接，`fork()` 也可能丢未投递 `contextSeed`。落地：
 > - **① 未落盘不冒充可恢复**：`PiAdapter.start()` 仅在 `sessionFile` 已落盘时上报 `engineSessionId`（否则空串 + 主进程落 `undefined`）；`syncPersistedSessionFile()` 在首条消息 / 回合收尾 / prompt / compact 出口补发 `session.meta`；`forkSource()` 同判据。
 > - **② 启动前清死 id**：`PI_PLUGIN.isMissingResumeTarget` 对空串 / 缺失文件返回 `true`，`startRuntime` 在 `buildAdapter` 前清掉失效锚点；启动消费后无条件清 `forkPendingFromId`，二次唤醒不重复报 `pi-fork-source-missing`。

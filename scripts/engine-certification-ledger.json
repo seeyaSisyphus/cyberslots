@@ -18,7 +18,7 @@
         "shell-error",
         "subagent"
       ],
-      "evidenceSha256": "60a1cdcda7205c44d335cda79f5e88b276bb96f3292d426bc146298c43790a59",
+      "evidenceSha256": "2fca5f52aafd8fe615ff974eb21262615df2b92b360660ea1827c3a7dae8e973",
       "recordedAt": "2026-11-13T13:04:32.114Z",
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",
