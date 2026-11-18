@@ -45,6 +45,7 @@ const VITEST_ENTRY = 'node_modules/vitest/vitest.mjs';
 const SHARED_CORE_PATH_PATTERNS = [
   /^src\/main\/engine\/(?:ir|lifecycle|acp|session|runtimeWire|codec)\//u,
   /^src\/main\/engine\/(?:engineRegistry|SessionManager|EngineAdapter|turnInvariantLedger|turnInvariantMonitor|modelContextWindow|documentPolicy|engineCompat|cliVersionProbe|cliSpawnSpec|nativeContinue|changeTracker|toolCard)\.ts$/u,
+  /^src\/shared\/domain\/(?:engine|session|usage|worktree|tower|settings|ui)\.ts$/u,
   /^src\/shared\/(?:engineCapabilities|engineTiers|engineEventOwnership|engineCertification|engineModelCatalog|types|messageFold)\.ts$/u,
   /^test\/(?:helpers\/engineCompatibility\/|snapshot\/replay\.ts$|snapshot\/replayRoot\.test\.ts$|conformance\/(?:capability|lifecycle|invariantMonitor)|engineParity|engineCapabilities|engineCapabilityEmitParity|engineCertification|engineScenario)/u,
 ];
