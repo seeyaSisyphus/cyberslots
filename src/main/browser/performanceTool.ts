@@ -139,6 +139,12 @@ export interface PerfTraceReport {
   insights: PerfInsightFinding[];
 }
 
+export interface BuiltinTracingHooks {
+  start(sessionId: string, categories: readonly string[]): Promise<void>;
+  stop(sessionId: string, opts?: { maxEvents?: number; keepRawJson?: boolean }): Promise<{ events: TraceEventRaw[]; truncated: boolean }>;
+  cancel(sessionId: string): Promise<void>;
+}
+
 export interface ActivePerfTrace {
   cdp: CDPSession;
   page: Page;
@@ -153,12 +159,15 @@ export interface ActivePerfTrace {
   abortWait?: () => void;
   onAbortStop?: (cb: () => void) => () => void;
   abortStop?: () => void;
+  builtinStop?: (opts?: { maxEvents?: number }) => Promise<{ events: TraceEventRaw[]; truncated: boolean }>;
+  builtinCancel?: () => Promise<void>;
 }
 
 export interface PerformanceToolHost {
   cdpSession: (ref: PageRef, page: Page) => Promise<CDPSession>;
   refreshPageInfo: (ref: PageRef, page: Page) => Promise<void>;
   spill?: (tool: string, text: string) => string;
+  builtinTracing?: BuiltinTracingHooks;
 }
 
 export const PERFORMANCE_START_TRACE_TOOL_DEF: BrowserToolDef = {
@@ -1092,6 +1101,32 @@ async function stopActiveTraceAndAnalyze(
   opts: { approvedSavePath?: string; saveRawTrace?: boolean; defaultSaveDir?: string },
 ): Promise<PerfTraceReport | null> {
   const { cdp, page } = active;
+  if (active.builtinStop) {
+    active.endSent = true;
+    const live = !page.isClosed?.() && !active.disposed
+      ? await withTimeout(page.evaluate(LIVE_VITALS_PROBE_EXPR), PERF_LIVE_PROBE_TIMEOUT_MS, "实时探针超时")
+          .then((res) => (res ?? {}) as LivePerfVitals)
+          .catch(() => ({} as LivePerfVitals))
+      : {};
+    const out = await active.builtinStop({ maxEvents: MAX_TRACE_EVENTS });
+    if (active.disposed) return null;
+    const warning = out.truncated ? `宿主 Trace 事件达到 ${MAX_TRACE_EVENTS} 上限，已截断` : undefined;
+    const report = analyzeTraceEvents(out.events, live, page.url(), Date.now() - active.startedAt, {
+      truncated: out.truncated,
+      warning,
+    });
+    if (opts.approvedSavePath || opts.saveRawTrace) {
+      const safeSid = sessionId.replace(/[^A-Za-z0-9_-]/g, "_") || "anon";
+      const baseDir = opts.defaultSaveDir ?? join(tmpdir(), "cyberslots-browser-traces", safeSid);
+      const targetPath =
+        opts.approvedSavePath ??
+        join(baseDir, `trace-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(2).toString("hex")}.json`);
+      await writeRawTraceAtomic(targetPath, out.events);
+      report.rawTracePath = targetPath;
+    }
+    ref.lastPerfReport = report;
+    return report;
+  }
   let streamHandle: string | undefined;
   let frozenLive: LivePerfVitals = {};
   try {
@@ -1283,10 +1318,20 @@ export async function runPerformanceStartTrace(
       await page.evaluate(VITALS_INIT_SCRIPT).catch(() => undefined);
     }
 
-    await cdp.send("Tracing.start", {
-      transferMode: "ReturnAsStream",
-      traceConfig: { includedCategories: categories },
-    });
+    let usedBuiltinTracing = false;
+    try {
+      await cdp.send("Tracing.start", {
+        transferMode: "ReturnAsStream",
+        traceConfig: { includedCategories: categories },
+      });
+    } catch (cdpErr) {
+      if (ref.origin === "builtin" && host.builtinTracing) {
+        await host.builtinTracing.start(sessionId, categories);
+        usedBuiltinTracing = true;
+      } else {
+        throw cdpErr;
+      }
+    }
     tracingActive = true;
 
     const abortStopListeners = new Set<() => void>();
@@ -1308,6 +1353,12 @@ export async function runPerformanceStartTrace(
         }
         abortStopListeners.clear();
       },
+      ...(usedBuiltinTracing && host.builtinTracing
+        ? {
+            builtinStop: (opts?: { maxEvents?: number }) => host.builtinTracing!.stop(sessionId, opts),
+            builtinCancel: () => host.builtinTracing!.cancel(sessionId),
+          }
+        : {}),
     };
     ref.perfTrace = active;
 
@@ -1472,9 +1523,13 @@ export async function disposePerfTrace(ref: PageRef): Promise<void> {
   active.offCollected();
   if (!active.endSent) {
     active.endSent = true;
-    await withTimeout(active.cdp.send("Tracing.end"), PERF_IO_CLOSE_TIMEOUT_MS, "Tracing.end 超时").catch(
-      () => undefined,
-    );
+    if (active.builtinCancel) {
+      await active.builtinCancel().catch(() => undefined);
+    } else {
+      await withTimeout(active.cdp.send("Tracing.end"), PERF_IO_CLOSE_TIMEOUT_MS, "Tracing.end 超时").catch(
+        () => undefined,
+      );
+    }
   }
   if (active.initScriptId) {
     const scriptId = active.initScriptId;

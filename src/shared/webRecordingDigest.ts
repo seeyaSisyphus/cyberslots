@@ -150,3 +150,75 @@ export function mergeRecordingActions(steps: WebRecordingStep[]): RecordingActio
   }
   return out;
 }
+
+/** 将录制步骤编译为可直接粘贴运行的 Playwright `@playwright/test` 用例脚本（已复用动作归并与语义定位打分）。 */
+export function generatePlaywrightScript(steps: WebRecordingStep[]): string {
+  const merged = mergeRecordingActions(steps);
+  const lines: string[] = [
+    "import { test, expect } from '@playwright/test';",
+    '',
+    "test('recorded flow', async ({ page }) => {",
+  ];
+
+  if (merged.length === 0) {
+    lines.push('  // No recorded steps');
+    lines.push('});');
+    return lines.join('\n');
+  }
+
+  for (const { step } of merged) {
+    if (step.action === 'navigate') {
+      if (step.url) lines.push(`  await page.goto(${quote(step.url)});`);
+      continue;
+    }
+    const loc = locatorForStep(step);
+    if (!loc) {
+      lines.push(`  // skipped ${step.action}: missing locator`);
+      continue;
+    }
+    if (step.framePath?.length) {
+      lines.push(`  // frame: ${step.framePath.join(' > ')}`);
+    }
+    if (!loc.stable) {
+      lines.push('  // note: CSS fallback locator (consider adding data-testid)');
+    }
+    const target = `page.${loc.expr}`;
+    switch (step.action) {
+      case 'click': {
+        const opts =
+          step.button === 'right'
+            ? "{ button: 'right' }"
+            : step.button === 'middle'
+              ? "{ button: 'middle' }"
+              : '';
+        lines.push(`  await ${target}.click(${opts});`);
+        break;
+      }
+      case 'dblclick':
+        lines.push(`  await ${target}.dblclick();`);
+        break;
+      case 'fill':
+        lines.push(`  await ${target}.fill(${step.redacted ? quote('/* REDACTED */') : quote(step.value ?? '')});`);
+        break;
+      case 'select':
+        lines.push(`  await ${target}.selectOption(${quote(step.value ?? '')});`);
+        break;
+      case 'press':
+        lines.push(`  await ${target}.press(${quote(step.value || 'Enter')});`);
+        break;
+      case 'check':
+        lines.push(`  await ${target}.check();`);
+        break;
+      case 'uncheck':
+        lines.push(`  await ${target}.uncheck();`);
+        break;
+      case 'setInputFiles':
+        lines.push(`  await ${target}.setInputFiles(${quote(step.value || 'path/to/file')});`);
+        break;
+    }
+  }
+
+  lines.push('  void expect;');
+  lines.push('});');
+  return lines.join('\n');
+}

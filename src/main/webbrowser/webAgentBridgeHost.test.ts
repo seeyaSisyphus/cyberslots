@@ -19,7 +19,6 @@ function harness(owner: "agent" | "user", opts?: { failCapture?: boolean }) {
   const capturePage = vi.fn();
   const enableDeviceEmulation = vi.fn();
   const disableDeviceEmulation = vi.fn();
-  const reapplyGroupViewport = vi.fn();
   const wc = {
     id: 7,
     isDestroyed: () => false,
@@ -40,6 +39,15 @@ function harness(owner: "agent" | "user", opts?: { failCapture?: boolean }) {
     view,
     agentViewport: owner === "agent" ? { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false } : undefined,
     zeroMounted: true,
+    consoleSeq: 0,
+    consoleLog: [],
+    consoleErrors: [],
+    consoleErrorEntries: [],
+    netSessions: new Map(),
+    netDisabledSessions: new Set(),
+    debugPending: { console: [], network: [] },
+    layerContexts: new Map(),
+    debugDocumentSeq: 1,
   } as unknown as WebTab;
   const g = { sessionId: "s1", tabs: [tab], activeTabId: "other" } as WebGroup;
   const sent: string[] = [];
@@ -65,10 +73,11 @@ function harness(owner: "agent" | "user", opts?: { failCapture?: boolean }) {
     markAgentInput: vi.fn(),
     getWin: () => null,
     captureFlags: vi.fn(),
-    reapplyGroupViewport,
+    pushState: vi.fn(),
+    send: vi.fn(),
   } as unknown as WebAgentBridgeEnv;
   host = new WebAgentBridgeHost(env);
-  return { host, capturePage, enableDeviceEmulation, disableDeviceEmulation, reapplyGroupViewport, sent, wc, g, tab, view };
+  return { host, capturePage, enableDeviceEmulation, disableDeviceEmulation, sent, wc, g, tab, view };
 }
 
 describe("WebAgentBridgeHost 目标页截图证据", () => {
@@ -159,27 +168,73 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
     expect(h.host.agentListTargets()[0]?.visible).toBe(true);
   });
 
-  it("agentClearViewportOverride 取消后台 agent tab pinned 并回默认 1280×800，前台/user tab 取消 deviceEmulation 并重放组预设", () => {
-    const bg = harness("agent");
-    bg.host.agentSetBackgroundViewport("s1", "tab-1", 390, 844, { mobile: true, pinned: true });
-    expect(bg.host.hasPinnedViewport(bg.tab)).toBe(true);
-    bg.enableDeviceEmulation.mockClear();
-
-    bg.host.agentClearViewportOverride("s1", "tab-1");
-    expect(bg.host.hasPinnedViewport(bg.tab)).toBe(false);
-    expect(bg.tab.agentViewport).toEqual({ width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
-    expect(bg.enableDeviceEmulation).toHaveBeenCalledWith(expect.objectContaining({
-      screenPosition: "desktop",
-      viewSize: { width: 1280, height: 800 },
-    }));
-
-    const fg = harness("user");
+  it("agentClearBackgroundViewport：前台 agent tab 取消 pinned 并返回 true 让宿主重放组视口（含 CDP 覆写清除）", () => {
+    const fg = harness("agent");
+    fg.g.activeTabId = "tab-1";
+    fg.view.getBounds = () => ({ x: 0, y: 0, width: 1200, height: 800 });
+    (fg.tab as unknown as { dbg: unknown }).dbg = {
+      isAttached: () => true,
+      sendCommand: async (method: string) => {
+        fg.sent.push(method);
+        return {};
+      },
+    };
     fg.host.agentSetBackgroundViewport("s1", "tab-1", 390, 844, { pinned: true });
     expect(fg.host.hasPinnedViewport(fg.tab)).toBe(true);
-    fg.host.agentClearViewportOverride("s1", "tab-1");
+    fg.disableDeviceEmulation.mockClear();
+
+    expect(fg.host.agentClearBackgroundViewport("s1", "tab-1")).toBe(true);
     expect(fg.host.hasPinnedViewport(fg.tab)).toBe(false);
-    expect(fg.tab.agentViewport).toBeUndefined();
+    expect(fg.tab.agentViewport).toEqual({ width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     expect(fg.disableDeviceEmulation).toHaveBeenCalledTimes(1);
-    expect(fg.reapplyGroupViewport).toHaveBeenCalledWith(fg.g);
+    expect(fg.sent).toContain("Emulation.clearDeviceMetricsOverride");
+  });
+
+  it("agentClearBackgroundViewport: 清除 user tab 覆盖并重置后台 agent tab 为默认 1280x800", () => {
+    const hu = harness("user");
+    hu.host.agentSetBackgroundViewport("s1", "tab-1", 390, 844, { pinned: true, mobile: true, deviceScaleFactor: 2 });
+    expect(hu.tab.agentViewport?.pinned).toBe(true);
+    expect(hu.enableDeviceEmulation).toHaveBeenCalledTimes(1);
+
+    const shouldResizeToHost = hu.host.agentClearBackgroundViewport("s1", "tab-1");
+    expect(shouldResizeToHost).toBe(false);
+    expect(hu.tab.agentViewport).toBeUndefined();
+    expect(hu.disableDeviceEmulation).toHaveBeenCalledTimes(1);
+
+    const ha = harness("agent");
+    ha.host.agentSetBackgroundViewport("s1", "tab-1", 400, 700, { pinned: true, mobile: true });
+    expect(ha.tab.agentViewport?.width).toBe(400);
+    const resizeAgent = ha.host.agentClearBackgroundViewport("s1", "tab-1");
+    expect(resizeAgent).toBe(false);
+    expect(ha.tab.agentViewport).toEqual({ width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    expect(ha.enableDeviceEmulation).toHaveBeenLastCalledWith(
+      expect.objectContaining({ viewSize: { width: 1280, height: 800 }, screenPosition: "desktop" }),
+    );
+  });
+
+  it("worker / service_worker 未捕获异常汇入 consoleErrors，且子会话事件绝不泄漏给 agentCdpOn（契约 209③）", () => {
+    const h = harness("agent");
+    const mainSubs: Array<{ m: string; p: unknown }> = [];
+    const oopifEvs: unknown[] = [];
+    h.host.agentCdpOn(7, (m, p) => mainSubs.push({ m, p }));
+    h.host.agentOopifOn(7, (ev) => oopifEvs.push(ev));
+
+    // service_worker attached -> 不应暴露给 oopifSubs
+    h.host.onDebuggerMessage(h.g, h.tab, "Target.attachedToTarget", {
+      sessionId: "sw-1",
+      targetInfo: { targetId: "sw-t", type: "service_worker", url: "https://a.example/sw.js" },
+    });
+    expect(oopifEvs).toHaveLength(0);
+
+    // worker 异常进入 tab.consoleErrorEntries 且不进入 agentCdpOn
+    h.host.onDebuggerMessage(
+      h.g,
+      h.tab,
+      "Runtime.exceptionThrown",
+      { exceptionDetails: { text: "Uncaught Boom", url: "https://a.example/sw.js", lineNumber: 12 } },
+      "sw-1",
+    );
+    expect(mainSubs).toEqual([]);
+    expect(h.tab.consoleErrorEntries?.some((e) => e.text.includes("[SW]") && e.text.includes("Uncaught Boom"))).toBe(true);
   });
 });

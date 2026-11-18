@@ -106,6 +106,10 @@ export interface PageRef extends MockRouteBucket {
   snapPage: Page | undefined;
   /** 最近一次 snapshot 文本（find 的搜索底稿，按会话存）。 */
   lastSnapshotText: string | undefined;
+  /** 最近一次 snapshot({ boxes: true }) 的 uid → 视口矩形（供 visual_compare 差异区归因）。 */
+  lastSnapshotBoxes?: Map<number, { x: number; y: number; width: number; height: number; role?: string; name?: string }>;
+  /** agent 是否显式通过 select_page 选中了 user tab（收起面板时保留该 user tab 状态并切虚拟视口）。 */
+  userTabExplicit?: boolean;
   /** 当前挂起等待 handle_dialog 处理的 JS 对话框（非空时常规 DOM 动作先拦截提示）。 */
   pendingDialog?: PendingDialogEntry;
   /** 本桶增量仿真状态（emulate 工具跨调用合并 CSS 媒体特性/网络/视口用）。 */

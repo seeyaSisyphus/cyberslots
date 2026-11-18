@@ -8,6 +8,7 @@ import type { CDPSession, Frame, Page } from "playwright-core";
 import { truncate } from "@shared/text";
 import { log } from "../log/logger";
 import { withTimeout } from "../util/async";
+import { computeSnapshotDiff, isIncludeSnapshotRequested } from "./actionDeltaHeader";
 import { BUDGET } from "./budget";
 import type { PageRef } from "./pageRef";
 import {
@@ -15,11 +16,14 @@ import {
   isPasswordField,
   renderSnapshot,
   type SnapNode,
+  type SnapNodeBox,
 } from "./snapshot";
 import {
   axValueText,
   collectDomInfo,
   collectFrameLoaders,
+  collectFrameParents,
+  isPasswordDomNode,
   loaderSignature,
   numArg,
   type AxNodeWire,
@@ -36,6 +40,80 @@ export const BUILTIN_CDP_PROBE_TIMEOUT_MS = 1_000;
 export interface BrowserDomHost {
   getPageCdp: (ref: PageRef, page: Page) => Promise<CDPSession>;
   refreshPageInfo: (ref: PageRef, page: Page) => Promise<void>;
+  resolvePageMarkers?: (
+    ref: PageRef,
+    page: Page,
+  ) => Promise<{ pickedKeys?: Set<string>; annotatedKeys?: Set<string> } | undefined>;
+}
+
+/** 解析 `${loaderId}_${backendNodeId}` 或跨帧 `${frameId}@${loaderId}_${backendNodeId}`。 */
+export function parseUidKey(key: string): {
+  frameId?: string;
+  loaderId: string;
+  backendNodeId: number;
+} {
+  const sep = key.lastIndexOf("_");
+  const prefix = sep >= 0 ? key.slice(0, sep) : "";
+  const backendNodeId = Number(sep >= 0 ? key.slice(sep + 1) : key);
+  const at = prefix.indexOf("@");
+  if (at >= 0) {
+    return {
+      frameId: prefix.slice(0, at) || undefined,
+      loaderId: prefix.slice(at + 1),
+      backendNodeId,
+    };
+  }
+  return { loaderId: prefix, backendNodeId };
+}
+
+function quadToRect(quad: number[]): { x: number; y: number; width: number; height: number } | undefined {
+  if (!Array.isArray(quad) || quad.length < 8) return undefined;
+  const xs = [quad[0]!, quad[2]!, quad[4]!, quad[6]!];
+  const ys = [quad[1]!, quad[3]!, quad[5]!, quad[7]!];
+  const minX = Math.min(...xs);
+  const minY = Math.min(...ys);
+  const maxX = Math.max(...xs);
+  const maxY = Math.max(...ys);
+  if (![minX, minY, maxX, maxY].every(Number.isFinite)) return undefined;
+  return { x: minX, y: minY, width: Math.max(0, maxX - minX), height: Math.max(0, maxY - minY) };
+}
+
+async function resolveFrameChainOffset(
+  cdp: CDPSession,
+  frameParents: Map<string, string>,
+  frameId: string | undefined,
+  cache = new Map<string, { ox: number; oy: number }>(),
+): Promise<{ ox: number; oy: number }> {
+  if (!frameId || !frameParents.has(frameId)) return { ox: 0, oy: 0 };
+  const cached = cache.get(frameId);
+  if (cached) return cached;
+  let ox = 0;
+  let oy = 0;
+  let cur: string | undefined = frameId;
+  let guard = 0;
+  while (cur && frameParents.has(cur) && guard++ < 8) {
+    try {
+      const owner = (await cdp.send("DOM.getFrameOwner", { frameId: cur })) as {
+        backendNodeId?: number;
+      };
+      if (typeof owner?.backendNodeId === "number") {
+        const box = (await cdp.send("DOM.getBoxModel", {
+          backendNodeId: owner.backendNodeId,
+        })) as { model?: { content?: number[] } };
+        const rect = box?.model?.content ? quadToRect(box.model.content) : undefined;
+        if (rect) {
+          ox += rect.x;
+          oy += rect.y;
+        }
+      }
+    } catch {
+      break;
+    }
+    cur = frameParents.get(cur);
+  }
+  const out = { ox, oy };
+  cache.set(frameId, out);
+  return out;
 }
 
 interface FillDomElement {
@@ -55,9 +133,12 @@ interface FillDomElement {
   dispatchEvent: (event: Event) => boolean;
 }
 
+const SINGLE_FRAME_SENSITIVE_ROLES = new Set(["textbox", "searchbox", "combobox"]);
+
 /**
  * 采集完整可访问性树并结合 DOM password/loader 元数据渲染 UID 快照。
  * 换页时清空 uid 注册表与 DOM 缓存，避免跨文档 UID 错配。
+ * 单帧场景跳过全树 DOM.getDocument(depth:-1)，仅对缺失 textbox 增量查 DOM.describeNode。
  */
 export async function buildBrowserSnapshot(
   host: BrowserDomHost,
@@ -68,6 +149,7 @@ export async function buildBrowserSnapshot(
   if (ref.snapPage !== page) {
     ref.uidRegistry.clear();
     ref.lastSnapshotText = undefined;
+    ref.lastSnapshotBoxes = undefined;
     ref.domInfo = undefined;
     ref.domInfoLoaders = undefined;
     ref.sensitiveUids.clear();
@@ -84,6 +166,9 @@ export async function buildBrowserSnapshot(
   )) as [{ nodes: AxNodeWire[] }, { frameTree: FrameTreeWire }];
 
   const loaderByFrame = collectFrameLoaders(frameRes.frameTree);
+  const frameParents = collectFrameParents(frameRes.frameTree);
+  const mainFrameId = frameRes.frameTree.frame.id;
+  const mainLoaderId = frameRes.frameTree.frame.loaderId;
   const signature = loaderSignature(loaderByFrame);
   const cacheHit =
     ref.domInfo !== undefined &&
@@ -96,6 +181,48 @@ export async function buildBrowserSnapshot(
   let domInfo: Map<number, DomInfoEntry>;
   if (cacheHit) {
     domInfo = ref.domInfo!;
+  } else if (loaderByFrame.size <= 1) {
+    domInfo = new Map<number, DomInfoEntry>(
+      ref.domInfoLoaders === signature && ref.domInfo ? ref.domInfo : undefined,
+    );
+    const probeIds: number[] = [];
+    for (const n of axRes.nodes) {
+      const bid = n.backendDOMNodeId;
+      if (bid === undefined || domInfo.has(bid)) continue;
+      const role = axValueText(n.role);
+      const isProtected = n.properties?.some(
+        (p) => p.name === "protected" && p.value?.value === true,
+      );
+      if (SINGLE_FRAME_SENSITIVE_ROLES.has(role) && !isProtected) {
+        probeIds.push(bid);
+      } else {
+        domInfo.set(bid, { loaderId: mainLoaderId, frameId: mainFrameId, password: false });
+      }
+    }
+    const BATCH = 8;
+    for (let i = 0; i < probeIds.length; i += BATCH) {
+      const slice = probeIds.slice(i, i + BATCH);
+      const results = await Promise.all(
+        slice.map((backendNodeId) =>
+          cdp
+            .send("DOM.describeNode", { backendNodeId })
+            .then((res) => ({
+              backendNodeId,
+              password: isPasswordDomNode((res as { node?: { nodeName?: string; attributes?: string[] } })?.node),
+            }))
+            .catch(() => ({ backendNodeId, password: false })),
+        ),
+      );
+      for (const r of results) {
+        domInfo.set(r.backendNodeId, {
+          loaderId: mainLoaderId,
+          frameId: mainFrameId,
+          password: r.password,
+        });
+      }
+    }
+    ref.domInfo = domInfo;
+    ref.domInfoLoaders = signature;
   } else {
     const docRes = (await withTimeout(
       cdp.send("DOM.getDocument", {
@@ -108,29 +235,33 @@ export async function buildBrowserSnapshot(
     domInfo = new Map<number, DomInfoEntry>();
     collectDomInfo(
       docRes.root,
-      frameRes.frameTree.frame.loaderId,
+      mainLoaderId,
       loaderByFrame,
       domInfo,
+      mainFrameId,
     );
     ref.domInfo = domInfo;
     ref.domInfoLoaders = signature;
   }
 
+  const markers = await host.resolvePageMarkers?.(ref, page).catch(() => undefined);
   const byId = new Map(axRes.nodes.map((n) => [n.nodeId, n]));
   const isChild = new Set<string>();
   for (const n of axRes.nodes)
     for (const c of n.childIds ?? []) isChild.add(c);
   const roots = axRes.nodes
     .filter((n) => !isChild.has(n.nodeId))
-    .flatMap((n) => axToSnapNodes(n, byId, domInfo));
+    .flatMap((n) => axToSnapNodes(n, byId, domInfo, mainFrameId, markers));
 
   const seen = new Set<string>();
   ref.sensitiveUids.clear();
+  const nodesByUid = new Map<number, SnapNode>();
   const assignAll = (nodes: SnapNode[]): void => {
     for (const n of nodes) {
       if (n.key) {
         seen.add(n.key);
         const uid = ref.uidRegistry.getOrAssign(n.key);
+        nodesByUid.set(uid, n);
         if (n.sensitive) ref.sensitiveUids.add(uid);
       }
       assignAll(n.children);
@@ -139,10 +270,73 @@ export async function buildBrowserSnapshot(
   assignAll(roots);
   ref.uidRegistry.prune(seen);
 
+  const showBoxes = args.boxes === true;
+  if (showBoxes) {
+    const vp = (await page
+      .evaluate("({ w: window.innerWidth || 0, h: window.innerHeight || 0 })")
+      .catch(() => ({ w: 0, h: 0 }))) as { w?: number; h?: number };
+    const vw = typeof vp?.w === "number" ? vp.w : 0;
+    const vh = typeof vp?.h === "number" ? vp.h : 0;
+    const boxMap = new Map<
+      number,
+      { x: number; y: number; width: number; height: number; role?: string; name?: string }
+    >();
+    const offsetCache = new Map<string, { ox: number; oy: number }>();
+    const candidates = [...nodesByUid.entries()].filter(([, n]) => !n.role || n.role !== "RootWebArea").slice(0, 250);
+    const BATCH = 16;
+    for (let i = 0; i < candidates.length; i += BATCH) {
+      const slice = candidates.slice(i, i + BATCH);
+      await Promise.all(
+        slice.map(async ([uid, node]) => {
+          if (!node.key) return;
+          const parsed = parseUidKey(node.key);
+          if (!Number.isInteger(parsed.backendNodeId) || parsed.backendNodeId <= 0) return;
+          try {
+            const boxRes = (await cdp.send("DOM.getBoxModel", {
+              backendNodeId: parsed.backendNodeId,
+            })) as { model?: { content?: number[] } };
+            const rect = boxRes?.model?.content ? quadToRect(boxRes.model.content) : undefined;
+            if (!rect) return;
+            const fOff =
+              parsed.frameId && parsed.frameId !== mainFrameId
+                ? await resolveFrameChainOffset(cdp, frameParents, parsed.frameId, offsetCache)
+                : { ox: 0, oy: 0 };
+            const x = rect.x + fOff.ox;
+            const y = rect.y + fOff.oy;
+            const offscreen =
+              vw > 0 && vh > 0 && (x + rect.width <= 0 || y + rect.height <= 0 || x >= vw || y >= vh);
+            const snapBox: SnapNodeBox = {
+              x,
+              y,
+              width: rect.width,
+              height: rect.height,
+              ...(offscreen ? { offscreen: true } : {}),
+            };
+            node.box = snapBox;
+            boxMap.set(uid, {
+              x: snapBox.x,
+              y: snapBox.y,
+              width: snapBox.width,
+              height: snapBox.height,
+              role: node.role,
+              name: node.name,
+            });
+          } catch {
+            /* detached/non-layout node: ignore */
+          }
+        }),
+      );
+    }
+    ref.lastSnapshotBoxes = boxMap;
+  } else {
+    ref.lastSnapshotBoxes = undefined;
+  }
+
   const rendered = renderSnapshot(roots, ref.uidRegistry, {
     depth: typeof args.depth === "number" ? args.depth : undefined,
     targetUid: typeof args.target === "number" ? args.target : undefined,
     interestingOnly: args.interestingOnly !== false,
+    showBoxes,
     maxChars: BUDGET.snapshotMaxChars,
     valueMaxChars: BUDGET.snapshotValueMaxChars,
   });
@@ -201,16 +395,18 @@ export async function snapshotResilientImpl(
   }
 }
 
-/** 将 AX 节点递归映射为 SnapNode（ignored 节点提升子节点、password 字段值剥离）。 */
+/** 将 AX 节点递归映射为 SnapNode（ignored 节点提升子节点、password 字段值剥离、跨帧键含 frameId）。 */
 export function axToSnapNodes(
   node: AxNodeWire,
   byId: Map<string, AxNodeWire>,
   domInfo: Map<number, DomInfoEntry>,
+  mainFrameId?: string,
+  markers?: { pickedKeys?: Set<string>; annotatedKeys?: Set<string> },
 ): SnapNode[] {
   const children = (node.childIds ?? [])
     .map((id) => byId.get(id))
     .filter((c): c is AxNodeWire => !!c)
-    .flatMap((c) => axToSnapNodes(c, byId, domInfo));
+    .flatMap((c) => axToSnapNodes(c, byId, domInfo, mainFrameId, markers));
   if (node.ignored) return children;
 
   const props: Record<string, unknown> = {};
@@ -237,16 +433,21 @@ export function axToSnapNodes(
     : rawValue === undefined || rawValue === null
       ? undefined
       : String(rawValue);
+  const key =
+    backend !== undefined && info?.loaderId
+      ? mainFrameId && info.frameId && info.frameId !== mainFrameId
+        ? `${info.frameId}@${info.loaderId}_${backend}`
+        : `${info.loaderId}_${backend}`
+      : undefined;
   return [
     {
-      key:
-        backend !== undefined && info?.loaderId
-          ? `${info.loaderId}_${backend}`
-          : undefined,
+      key,
       role: axValueText(node.role),
       name: axValueText(node.name),
       value,
       sensitive,
+      ...(key && markers?.pickedKeys?.has(key) ? { picked: true } : {}),
+      ...(key && markers?.annotatedKeys?.has(key) ? { annotated: true } : {}),
       attrs,
       children,
     },
@@ -264,7 +465,7 @@ export async function resolveUidObjectId(
     throw new Error(
       `uid=${uid} 不存在（尚未 snapshot 或已清理），请先调用 snapshot`,
     );
-  const backendNodeId = Number(key.slice(key.lastIndexOf("_") + 1));
+  const { backendNodeId } = parseUidKey(key);
   const { object } = await cdp.send("DOM.resolveNode", { backendNodeId });
   if (!object?.objectId) throw new Error("no objectId");
   return object.objectId;
@@ -342,15 +543,16 @@ export async function resolveSelectorPoint(
   return { x: res.x, y: res.y, width: res.width ?? 0, height: res.height ?? 0 };
 }
 
-/** 同源 iframe 祖先视口累加：先把各层 frameElement 滚入视口再求和 border+padding+rect 偏移。 */
+/** 同源/跨源 iframe 祖先视口累加：同源 via frameElement；跨源停在无 frameElement 时标注 needsCdpFrameOffset 交 CDP getFrameOwner 补累加。 */
 const SAME_ORIGIN_FRAME_OFFSET_FN = `function scrollAndFrameOffset(el) {
-  let ox = 0, oy = 0;
+  let ox = 0, oy = 0, needsCdp = false;
   try {
     const ancestors = [];
     let win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
     while (win && win !== win.parent) {
-      const fe = win.frameElement;
-      if (!fe) break;
+      let fe = null;
+      try { fe = win.frameElement; } catch { fe = null; }
+      if (!fe) { needsCdp = true; break; }
       ancestors.push({ fe, pwin: win.parent });
       win = win.parent;
     }
@@ -368,10 +570,32 @@ const SAME_ORIGIN_FRAME_OFFSET_FN = `function scrollAndFrameOffset(el) {
       oy += fr.top + (fs ? (parseFloat(fs.borderTopWidth) || 0) + (parseFloat(fs.paddingTop) || 0) : 0);
     }
   } catch {}
-  return { ox, oy };
+  return { ox, oy, needsCdp };
 }`;
 
-/** 通过 uid 获取元素视口中心矩形（hover 用；支持同源 iframe 视口偏移累加）。 */
+async function addCrossOriginFrameOffsetIfNeeded(
+  cdp: CDPSession,
+  ref: PageRef,
+  uid: number,
+  x: number,
+  y: number,
+  needsCdp?: boolean,
+): Promise<{ x: number; y: number }> {
+  if (!needsCdp) return { x, y };
+  const key = ref.uidRegistry.resolve(uid);
+  const frameId = key ? parseUidKey(key).frameId : undefined;
+  if (!frameId) return { x, y };
+  try {
+    const ft = (await cdp.send("Page.getFrameTree")) as { frameTree?: FrameTreeWire };
+    if (!ft?.frameTree) return { x, y };
+    const off = await resolveFrameChainOffset(cdp, collectFrameParents(ft.frameTree), frameId);
+    return { x: x + off.ox, y: y + off.oy };
+  } catch {
+    return { x, y };
+  }
+}
+
+/** 通过 uid 获取元素视口中心矩形（hover 用；支持同源+跨源 iframe 视口偏移累加）。 */
 export async function rectBrowserByUid(
   host: Pick<BrowserDomHost, "getPageCdp">,
   ref: PageRef,
@@ -387,18 +611,19 @@ export async function rectBrowserByUid(
       returnByValue: true,
       functionDeclaration: `function(){
           ${SAME_ORIGIN_FRAME_OFFSET_FN}
-          const { ox, oy } = scrollAndFrameOffset(this);
+          const { ox, oy, needsCdp } = scrollAndFrameOffset(this);
           const r = this.getBoundingClientRect();
-          return { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height };
+          return { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height, needsCdp };
         }`,
     })) as {
       result?: {
-        value?: { x?: number; y?: number; width?: number; height?: number };
+        value?: { x?: number; y?: number; width?: number; height?: number; needsCdp?: boolean };
       };
     };
     const v = res.result?.value;
     if (v && typeof v.x === "number" && typeof v.y === "number") {
-      return { x: v.x, y: v.y, width: v.width ?? 0, height: v.height ?? 0 };
+      const adj = await addCrossOriginFrameOffsetIfNeeded(cdp, ref, uid, v.x, v.y, v.needsCdp);
+      return { x: adj.x, y: adj.y, width: v.width ?? 0, height: v.height ?? 0 };
     }
     return undefined;
   } catch {
@@ -436,6 +661,7 @@ export async function clickBrowserUid(
         mode?: "mouse" | "option" | "dom-click";
         x?: number;
         y?: number;
+        needsCdp?: boolean;
       }
     | undefined;
   try {
@@ -457,7 +683,7 @@ export async function clickBrowserUid(
           return { ok: true, mode: 'option' };
         }
         ${SAME_ORIGIN_FRAME_OFFSET_FN}
-        const { ox, oy } = scrollAndFrameOffset(el);
+        const { ox, oy, needsCdp } = scrollAndFrameOffset(el);
         const doc = el.ownerDocument || document;
         const win = doc.defaultView || window;
         const st = typeof win.getComputedStyle === 'function' ? win.getComputedStyle(el) : null;
@@ -493,11 +719,11 @@ export async function clickBrowserUid(
         const cx = r.left + r.width / 2;
         const cy = r.top + r.height / 2;
         if (forceClick) {
-          return { ok: true, mode: 'mouse', x: cx + ox, y: cy + oy };
+          return { ok: true, mode: 'mouse', x: cx + ox, y: cy + oy, needsCdp };
         }
         const primary = hitAt(cx, cy);
         if (primary.ok) {
-          return { ok: true, mode: 'mouse', x: cx + ox, y: cy + oy };
+          return { ok: true, mode: 'mouse', x: cx + ox, y: cy + oy, needsCdp };
         }
         const rects = typeof el.getClientRects === 'function' ? el.getClientRects() : [];
         for (let i = 0; i < rects.length; i++) {
@@ -506,7 +732,7 @@ export async function clickBrowserUid(
             const rx = cr.left + cr.width / 2;
             const ry = cr.top + cr.height / 2;
             if (hitAt(rx, ry).ok) {
-              return { ok: true, mode: 'mouse', x: rx + ox, y: ry + oy };
+              return { ok: true, mode: 'mouse', x: rx + ox, y: ry + oy, needsCdp };
             }
           }
         }
@@ -543,8 +769,9 @@ export async function clickBrowserUid(
     return `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`;
   }
   if (probe.mode === "mouse" && typeof probe.x === "number" && typeof probe.y === "number") {
-    if (dblClick) await page.mouse.dblclick(probe.x, probe.y);
-    else await page.mouse.click(probe.x, probe.y);
+    const pt = await addCrossOriginFrameOffsetIfNeeded(cdp, ref, uid, probe.x, probe.y, probe.needsCdp);
+    if (dblClick) await page.mouse.dblclick(pt.x, pt.y);
+    else await page.mouse.click(pt.x, pt.y);
   }
   return undefined;
 }
@@ -573,17 +800,28 @@ export async function fillBrowserUid(
             if (tag === 'input' || tag === 'textarea') {
               el.focus();
               const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-              const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-              setter.call(el, v);
+              const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+              if (setter) setter.call(el, v);
+              else el.value = v;
             } else if (el.isContentEditable) {
               el.focus();
               el.textContent = v;
             } else if ('value' in el) {
               el.value = v;
             }
-            el.dispatchEvent(new Event('input', {bubbles: true}));
+            const ev = typeof InputEvent === 'function'
+              ? new InputEvent('input', { bubbles: true, data: String(v), inputType: 'insertText' })
+              : new Event('input', { bubbles: true });
+            el.dispatchEvent(ev);
             el.dispatchEvent(new Event('change', {bubbles: true}));
           };
+          const role = el.getAttribute ? (el.getAttribute('role') || '').toLowerCase() : '';
+          if (tag !== 'input' && (role === 'checkbox' || role === 'switch' || role === 'radio')) {
+            const want = v === true || v === 'true' || v === 'checked' || v === '1' || v === 1;
+            const cur = el.getAttribute('aria-checked') === 'true';
+            if (cur !== want && typeof el.click === 'function') el.click();
+            return { ok: true, checked: want };
+          }
           if (tag === 'select') {
             const opts = Array.from(el.options || []);
             if (opts.length > 0) {
@@ -647,16 +885,34 @@ export async function fillBrowserSelector(
         const setTextLike = () => {
           if (tag === "input" || tag === "textarea") {
             el.focus();
-            el.value = v;
+            const winRec = globalThis as unknown as Record<string, { prototype?: object } | undefined>;
+            const proto = winRec[tag === "textarea" ? "HTMLTextAreaElement" : "HTMLInputElement"]?.prototype;
+            const setter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : undefined;
+            if (setter) setter.call(el, v);
+            else el.value = v;
           } else if (el.isContentEditable) {
             el.focus();
             el.textContent = v;
           } else if ("value" in el) {
             el.value = v;
           }
-          el.dispatchEvent(new Event("input", { bubbles: true }));
+          const InputEventCtor = (globalThis as unknown as {
+            InputEvent?: new (type: string, init?: { bubbles?: boolean; data?: string; inputType?: string }) => Event;
+          }).InputEvent;
+          const ev = typeof InputEventCtor === "function"
+            ? new InputEventCtor("input", { bubbles: true, data: v, inputType: "insertText" })
+            : new Event("input", { bubbles: true });
+          el.dispatchEvent(ev);
           el.dispatchEvent(new Event("change", { bubbles: true }));
         };
+        const role = el.getAttribute ? (el.getAttribute("role") || "").toLowerCase() : "";
+        if (tag !== "input" && (role === "checkbox" || role === "switch" || role === "radio")) {
+          const want = v === "true" || v === "checked" || v === "1";
+          const cur = el.getAttribute?.("aria-checked") === "true";
+          const clickable = rawEl as { click?: () => void };
+          if (cur !== want && typeof clickable.click === "function") clickable.click();
+          return { ok: true, checked: want };
+        }
         if (tag === "select") {
           const opts = el.options ? Array.from(el.options) : [];
           if (opts.length > 0) {
@@ -710,7 +966,7 @@ export async function fillBrowserSelector(
   }
 }
 
-/** includeSnapshot=true 时在动作回执后追加最新快照，采集失败则回退原回执。 */
+/** includeSnapshot=true 时追加全量快照；includeSnapshot='diff' 时追加紧凑 diff 摘要；采集失败则回退原回执。 */
 export async function maybeAppendBrowserSnapshot(
   buildSnap: (ref: PageRef, page: Page, args: Record<string, unknown>) => Promise<string>,
   ref: PageRef,
@@ -718,12 +974,17 @@ export async function maybeAppendBrowserSnapshot(
   base: string,
   args: Record<string, unknown>,
 ): Promise<string> {
-  if (args.includeSnapshot !== true) return base;
+  if (!isIncludeSnapshotRequested(args.includeSnapshot)) return base;
   if (ref.pendingDialog?.page === page) {
     return `${base}\n\n（页面正等待对话框处理，跳过快照）`;
   }
+  const prev = ref.snapPage === page ? ref.lastSnapshotText : undefined;
   try {
-    return `${base}\n\n${await buildSnap(ref, page, {})}`;
+    const next = await buildSnap(ref, page, {});
+    if (args.includeSnapshot === "diff") {
+      return `${base}\n\n${computeSnapshotDiff(prev, next, { maxChars: BUDGET.snapshotMaxChars })}`;
+    }
+    return `${base}\n\n${next}`;
   } catch {
     return base;
   }

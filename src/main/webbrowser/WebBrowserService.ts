@@ -106,7 +106,6 @@ export class WebBrowserService {
     onLayerMessage: (g, tab, payload, executionContextId) => this.annotator.onLayerMessage(g, tab, payload, executionContextId),
     onNotifyMessage: (g, tab, payload) => this.annotator.onNotifyMessage(g, tab, payload),
     pushState: (g) => this.pushState(g),
-    reapplyGroupViewport: (g) => this.applyViewport(g),
     send: (channel, payload) => this.send(channel, payload),
   });
   private readonly annotator = new WebAnnotationRecorder({
@@ -1209,6 +1208,7 @@ export class WebBrowserService {
     // 同时留一份**原始 CSS 矩形**：缩放变化时渲染层不会重报（zoom 不触发 RO/resize），
     // 只能靠这份原值按新 zoom 重算 —— 存 DIP 再除新 zoom 是错的（旧 zoom 已丢失）。
     g.dockCssRect = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+    g.lastKnownDockCssRect = g.dockCssRect;
     const r = cssPxToDip(rect, this.mainZoom());
     g.dockRect = r;
     tab.view?.setBounds(r);
@@ -1840,6 +1840,7 @@ export class WebBrowserService {
       tab.netDisabledSessions.clear();
       tab.isoContextId = null;
       tab.layerContexts.clear();
+      this.bridge.onDebuggerDetach(tab);
     });
   }
 
@@ -1853,10 +1854,14 @@ export class WebBrowserService {
   agentViewReady(sessionId: string): boolean { return this.bridge.agentViewReady(sessionId); }
   onAgentViewReady(sessionId: string, cb: () => void): () => void { return this.bridge.onAgentViewReady(sessionId, cb); }
   agentListTargets(): ReturnType<WebAgentBridgeHost['agentListTargets']> { return this.bridge.agentListTargets(); }
-  agentListTabs(sessionId: string): ReturnType<WebAgentBridgeHost['agentListTabs']> { return this.bridge.agentListTabs(sessionId); }
+  agentListTabs(sessionId: string, opts?: { includeFrozen?: boolean }): ReturnType<WebAgentBridgeHost['agentListTabs']> { return this.bridge.agentListTabs(sessionId, opts); }
+  agentLastKnownViewport(sessionId: string): ReturnType<WebAgentBridgeHost['agentLastKnownViewport']> { return this.bridge.agentLastKnownViewport(sessionId); }
   agentEnsureActiveTab(sessionId: string, root: string): ReturnType<WebAgentBridgeHost['agentEnsureActiveTab']> { return this.bridge.agentEnsureActiveTab(sessionId, root); }
-  agentCdpSend(webContentsId: number, method: string, params: Record<string, unknown>): Promise<unknown> { return this.bridge.agentCdpSend(webContentsId, method, params); }
+  agentCdpSend(webContentsId: number, method: string, params: Record<string, unknown>, targetSessionId?: string): Promise<unknown> { return this.bridge.agentCdpSend(webContentsId, method, params, targetSessionId); }
   agentCdpOn(webContentsId: number, cb: (method: string, params: unknown) => void): () => void { return this.bridge.agentCdpOn(webContentsId, cb); }
+  agentGetExecutionContexts(webContentsId: number): ReturnType<WebAgentBridgeHost['agentGetExecutionContexts']> { return this.bridge.agentGetExecutionContexts(webContentsId); }
+  agentListOopifTargets(webContentsId: number): ReturnType<WebAgentBridgeHost['agentListOopifTargets']> { return this.bridge.agentListOopifTargets(webContentsId); }
+  agentOopifOn(webContentsId: number, cb: Parameters<WebAgentBridgeHost['agentOopifOn']>[1]): () => void { return this.bridge.agentOopifOn(webContentsId, cb); }
   agentCaptureJpeg(webContentsId: number, qualityOrOpts: number | AgentCaptureOptions): Promise<string> { return this.bridge.agentCaptureJpeg(webContentsId, qualityOrOpts); }
   agentNewTab(
     sessionId: string,
@@ -1871,7 +1876,12 @@ export class WebBrowserService {
   closeAgentTabs(sessionId: string): void { this.bridge.closeAgentTabs(sessionId); }
   agentMountZeroBounds(sessionId: string, tabId: string): void { this.bridge.agentMountZeroBounds(sessionId, tabId); }
   agentSetBackgroundViewport(sessionId: string, tabId: string, width: number, height: number, opts?: AgentViewportOptions): void { this.bridge.agentSetBackgroundViewport(sessionId, tabId, width, height, opts); }
-  agentClearViewportOverride(sessionId: string, tabId: string): void { this.bridge.agentClearViewportOverride(sessionId, tabId); }
+  agentClearBackgroundViewport(sessionId: string, tabId: string): void {
+    if (this.bridge.agentClearBackgroundViewport(sessionId, tabId)) {
+      const g = this.groups.get(sessionId);
+      if (g) this.applyViewport(g);
+    }
+  }
   agentActivateTab(sessionId: string, tabId: string): ReturnType<WebAgentBridgeHost['agentActivateTab']> { return this.bridge.agentActivateTab(sessionId, tabId); }
   agentClearDebug(sessionId: string, tabId: string, target?: 'console' | 'network' | 'all', upToTs?: number): boolean { return this.bridge.agentClearDebug(sessionId, tabId, target, upToTs); }
   agentDebugSnapshot(sessionId: string, tabId: string): ReturnType<WebAgentBridgeHost['agentDebugSnapshot']> { return this.bridge.agentDebugSnapshot(sessionId, tabId); }

@@ -7,6 +7,8 @@ import type { BrowserUseMode } from '@shared/types';
 
 import { withTimeout } from '../util/async';
 
+import type { BuiltinTraceOutput, ContentTracingDriver } from './builtinTracing';
+
 export interface BrowserHostLike {
   readonly mode: BrowserUseMode;
   /** 是否已就绪（ensure 成功后为 true；进程/连接退出后为 false）。 */
@@ -39,13 +41,16 @@ export interface BuiltinAgentTabTarget {
   active: boolean;
   /** 物理视图当前是否真正上屏可见（非零 bounds 且宿主窗未最小化/遮罩）。 */
   visible?: boolean;
+  /** 标签页是否被冻结（view 已回收，仅保留元信息）。 */
+  frozen?: boolean;
+  ready?: boolean;
 }
 
 export interface BuiltinBrowserHostLike extends BrowserHostLike {
   /** 无 view/tab 时建组；返回 null = 建不了（tab 上限等）。 */
   ensureAgentTab(sessionId: string, root: string): Promise<{ targetId: string } | null>;
   /** 当前桥暴露给该会话的目标：agent tabs + 当前用户活动 tab。 */
-  agentListTabs(sessionId: string): BuiltinAgentTabTarget[];
+  agentListTabs(sessionId: string, opts?: { includeFrozen?: boolean }): BuiltinAgentTabTarget[];
   /** 新建后台 agent tab（不激活、不抢用户焦点）；返回 null = 建不了。 */
   agentNewTab(
     sessionId: string,
@@ -66,8 +71,10 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
     height: number,
     opts?: { deviceScaleFactor?: number; mobile?: boolean; pinned?: boolean },
   ): void;
-  /** 清除手动视口覆盖（取消 pinned 并恢复后台默认 1280×800 或前台组预设）。 */
-  agentClearViewportOverride?(sessionId: string, tabId: string): void;
+  /** 清除内置后台/覆盖视口（emulate viewport=null 解除 pinned）。 */
+  agentClearBackgroundViewport?(sessionId: string, tabId: string): void;
+  /** 面板收起前最近一次已知的非零视口尺寸。 */
+  agentLastKnownViewport?(sessionId: string): { width: number; height: number } | null;
   /** 激活并切至指定 tab（builtin 前台切页）。 */
   agentActivateTab?(sessionId: string, tabId: string): { ok: boolean; visible: boolean; popped: boolean };
   /** 该会话活动 tab 的物理 view bounds 是否非零（面板展开/popup 弹出）。view 0×0 时
@@ -76,6 +83,9 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
   /** 订阅该会话「活动 tab view bounds 由零变非零」一次性通知（视图变可见即唤醒，
    *  替代轮询）；返回退订函数。 */
   onAgentViewReady(sessionId: string, cb: () => void): () => void;
+  startBuiltinTrace?(sessionId: string, categories: readonly string[], driverOverride?: ContentTracingDriver): Promise<void>;
+  stopBuiltinTrace?(sessionId: string, opts?: { maxEvents?: number; keepRawJson?: boolean }): Promise<BuiltinTraceOutput>;
+  cancelBuiltinTrace?(sessionId: string): Promise<void>;
 }
 
 export function isBuiltinHost(host: BrowserHostLike): host is BuiltinBrowserHostLike {

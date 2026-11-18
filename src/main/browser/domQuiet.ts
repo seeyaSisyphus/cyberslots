@@ -19,21 +19,39 @@ function domQuietScript(hardCapMs: number, key: string): string {
     const key = ${serializedKey};
     let timer;
     let hard;
+    let rafTimer;
     let observer;
     let finished = false;
-    const done = () => {
+    const finishNow = () => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
       clearTimeout(hard);
+      clearTimeout(rafTimer);
       if (observer) observer.disconnect();
       delete globalThis[key];
       resolve(undefined);
     };
-    observer = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(done, ${DOM_QUIET_MS}); });
-    globalThis[key] = { done };
-    timer = setTimeout(done, ${DOM_QUIET_MS});
-    hard = setTimeout(done, ${hardCapMs});
+    const settlePaint = () => {
+      if (finished) return;
+      if (observer) observer.disconnect();
+      if (typeof requestAnimationFrame !== 'function') {
+        finishNow();
+        return;
+      }
+      // 双 rAF 等一帧合成稳定；后台节流标签页 rAF 可能暂停，用 34ms 兜底防卡死。
+      rafTimer = setTimeout(finishNow, 34);
+      requestAnimationFrame(() => {
+        if (finished) return;
+        requestAnimationFrame(() => {
+          finishNow();
+        });
+      });
+    };
+    observer = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(settlePaint, ${DOM_QUIET_MS}); });
+    globalThis[key] = { done: finishNow };
+    timer = setTimeout(settlePaint, ${DOM_QUIET_MS});
+    hard = setTimeout(finishNow, ${hardCapMs});
     observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
   })`;
 }

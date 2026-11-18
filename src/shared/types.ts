@@ -1445,6 +1445,8 @@ export interface BrowserUseSettings {
   agentTabs: boolean;
   /** 数据采集工具读取策略。 */
   devtoolsReadPolicy: DevtoolsReadPolicy;
+  /** 可选 MCP 工具清单分层 Profile（缺省 'full' 全量暴露，向后兼容）。 */
+  toolProfile?: 'full' | 'core' | 'testing';
 }
 
 /** 浏览器工具审批卡片上的动作回放/知悉信息（origin='browser' 时随

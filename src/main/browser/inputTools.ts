@@ -5,6 +5,8 @@
 import type { CDPSession, Dialog, Page } from "playwright-core";
 
 import type { ActionKind, ActionScope } from "./actionScope";
+import { isIncludeSnapshotRequested } from "./actionDeltaHeader";
+import { INCLUDE_SNAPSHOT_PROP } from "./policyCoreSchemas";
 import { resolveSelectorPointInFrames, uploadInFrames } from "./frameTools";
 import type { PageRef } from "./pageRef";
 import type { BrowserToolDef } from "./policy";
@@ -68,7 +70,7 @@ export const DRAG_TOOL_DEF: BrowserToolDef = {
       toY: { type: "number", description: "Drop target Y." },
       space: { type: "string", enum: ["shot", "css"], description: "toX/toY space: 'css' (default) or 'shot'." },
       steps: { type: "integer", description: "Mousemove steps (1-50, default 10)." },
-      includeSnapshot: { type: "boolean", description: "Append snapshot (default false)." },
+      includeSnapshot: INCLUDE_SNAPSHOT_PROP,
     },
     additionalProperties: false,
   },
@@ -83,7 +85,7 @@ export const HANDLE_DIALOG_TOOL_DEF: BrowserToolDef = {
     properties: {
       action: { type: "string", enum: ["accept", "dismiss"], description: "'accept' or 'dismiss'." },
       promptText: { type: "string", description: "Text for prompt dialog when accepting." },
-      includeSnapshot: { type: "boolean", description: "Append snapshot (default false)." },
+      includeSnapshot: INCLUDE_SNAPSHOT_PROP,
     },
     required: ["action"],
     additionalProperties: false,
@@ -249,7 +251,7 @@ export async function runDragTool(
   execution: ExecutionContext,
 ): Promise<PageToolResult> {
   const steps = typeof args.steps === "number" ? args.steps : 10;
-  const scope = h.beginActionScope(sessionId, ref, page, "drag", args.includeSnapshot === true);
+  const scope = h.beginActionScope(sessionId, ref, page, "drag", isIncludeSnapshotRequested(args.includeSnapshot));
   const err = await h.scoped(sessionId, ref, scope, execution, async () => {
     const src = await resolveDragAnchor(
       h,
@@ -352,7 +354,7 @@ export async function runUploadFileTool(
   const uid = typeof args.uid === "number" ? args.uid : undefined;
   const selector = typeof args.selector === "string" ? args.selector : undefined;
   const targetDesc = uid !== undefined ? `uid=${uid}` : String(selector ?? "");
-  const scope = h.beginActionScope(sessionId, ref, page, "upload", args.includeSnapshot === true);
+  const scope = h.beginActionScope(sessionId, ref, page, "upload", isIncludeSnapshotRequested(args.includeSnapshot));
 
   const errMsg = await h.scoped(sessionId, ref, scope, execution, async (): Promise<string | undefined> => {
     try {

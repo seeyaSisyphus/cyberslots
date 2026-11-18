@@ -167,7 +167,7 @@ describe('built-in MCP tool manifest budget & schema compatibility', () => {
     await svc.refreshCatalogSummary();
     const xagentTools = JSON.parse(svc.manifestJson()) as WireToolDef[];
 
-    expect(BROWSER_TOOLS).toHaveLength(49);
+    expect(BROWSER_TOOLS).toHaveLength(50);
     expect(COMPUTER_TOOLS).toHaveLength(13);
     expect(xagentTools).toHaveLength(5);
 
@@ -190,7 +190,7 @@ describe('built-in MCP tool manifest budget & schema compatibility', () => {
         ...computerTools.map(toWireTool),
         ...xagentTools.map(toWireTool),
       ];
-      expect(allWireTools).toHaveLength(67);
+      expect(allWireTools).toHaveLength(68);
 
       for (const tool of allWireTools) {
         const len = JSON.stringify(tool).length;

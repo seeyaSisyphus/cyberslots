@@ -35,6 +35,7 @@ export interface EmulationState {
   userAgent?: string;
   extraHttpHeaderNames?: string[];
   viewport?: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean };
+  emulateFocus?: boolean;
 }
 
 export interface NetworkPresetConfig {
@@ -184,6 +185,10 @@ export const EMULATE_TOOL_DEF: BrowserToolDef = {
         },
         description: "Clear specified overrides.",
       },
+      emulateFocus: {
+        type: "boolean",
+        description: "Force focused page (default false).",
+      },
     },
     additionalProperties: false,
   },
@@ -203,6 +208,7 @@ const EMULATE_KEYS = [
   "hasTouch",
   "isLandscape",
   "reset",
+  "emulateFocus",
 ] as const;
 
 const RESETTABLE_KEYS = new Set([
@@ -333,6 +339,9 @@ export function validateEmulateArgs(args: Record<string, unknown>): string | und
   if (args.isLandscape !== undefined && typeof args.isLandscape !== "boolean") {
     return "isLandscape 需为布尔值";
   }
+  if (args.emulateFocus !== undefined && typeof args.emulateFocus !== "boolean") {
+    return "emulateFocus 需为布尔值";
+  }
   const vpErr = validateViewportArg(args.viewport);
   if (vpErr) return vpErr;
   if (isPlainRecord(args.viewport)) {
@@ -350,6 +359,9 @@ export function validateEmulateArgs(args: Record<string, unknown>): string | und
     ) {
       return "top-level isLandscape 与 viewport.isLandscape 冲突";
     }
+  }
+  if (args.emulateFocus !== undefined && typeof args.emulateFocus !== "boolean") {
+    return "emulateFocus 需为布尔值";
   }
   if (args.reset !== undefined) {
     if (!Array.isArray(args.reset) || args.reset.length === 0) {
@@ -398,6 +410,7 @@ export function summarizeEmulateArgs(args: Record<string, unknown>): string {
   if (Array.isArray(args.reset) && args.reset.length > 0) {
     parts.push(`reset=[${args.reset.map(String).join(",")}]`);
   }
+  if (args.emulateFocus !== undefined) parts.push(`focus=${String(args.emulateFocus)}`);
   return parts.join(" ");
 }
 
@@ -646,6 +659,23 @@ export async function runEmulateTool(
     if (applied.length === 0) {
       return textResult("当前页视口尺寸未知，无法单独应用 isLandscape", true);
     }
+  }
+
+  if (typeof args.emulateFocus === "boolean") {
+    await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: args.emulateFocus });
+    state.emulateFocus = args.emulateFocus;
+    applied.push(`emulateFocus=${args.emulateFocus}`);
+  }
+
+  if (typeof args.emulateFocus === "boolean") {
+    await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: args.emulateFocus });
+    if (args.emulateFocus) state.emulateFocus = true;
+    else delete state.emulateFocus;
+    applied.push(`emulateFocus=${args.emulateFocus}`);
+  } else if (resetAll && state.emulateFocus !== undefined) {
+    await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: false });
+    delete state.emulateFocus;
+    applied.push("emulateFocus=false");
   }
 
   return textResult(`已应用仿真设置：${applied.join("、")}`);

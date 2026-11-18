@@ -22,6 +22,9 @@ import {
 } from './netCapture';
 import { noteRecordSignal } from './recordEvidence';
 import { OFF, type WebGroup, type WebTab } from './webBrowserTypes';
+import { ExecutionContextCache } from './executionContextCache';
+import { OopifTargetTracker, type OopifBridgeEvent } from './oopifTargetTracker';
+import { handleConsoleMessage } from './webSessionPartition';
 
 export interface WebAgentBridgeEnv {
   groups: Map<string, WebGroup>;
@@ -39,7 +42,6 @@ export interface WebAgentBridgeEnv {
   onLayerMessage: (g: WebGroup, tab: WebTab, payload: string, executionContextId?: number) => Promise<void>;
   onNotifyMessage: (g: WebGroup, tab: WebTab, payload: string) => void;
   pushState: (g: WebGroup) => void;
-  reapplyGroupViewport?: (g: WebGroup) => void;
   send: (channel: string, payload: unknown) => void;
 }
 
@@ -92,7 +94,10 @@ function encodeCaptureWithClip(
 export class WebAgentBridgeHost {
   private agentTargetsNotify: (() => void) | null = null;
   private readonly agentCdpSubs = new Map<number, Set<(method: string, params: unknown) => void>>();
+  private readonly oopifSubs = new Map<number, Set<(ev: OopifBridgeEvent) => void>>();
   private readonly agentViewReadySubs = new Map<string, Set<() => void>>();
+  private readonly execCtxCache = new ExecutionContextCache();
+  private readonly oopifs = new OopifTargetTracker();
   private isoSeq = 0;
 
   constructor(private readonly env: WebAgentBridgeEnv) {}
@@ -107,19 +112,98 @@ export class WebAgentBridgeHost {
 
   clearCdpSub(wcId: number): void {
     this.agentCdpSubs.delete(wcId);
+    this.oopifSubs.delete(wcId);
+    this.execCtxCache.clear(wcId);
+    this.oopifs.clear(wcId);
+  }
+
+  onDebuggerDetach(tab: WebTab): void {
+    const wcId = tab.view?.webContents.id;
+    if (wcId === undefined) return;
+    this.execCtxCache.clear(wcId);
+    this.oopifs.clear(wcId);
   }
 
   clearAll(): void {
     this.agentTargetsNotify = null;
     this.agentCdpSubs.clear();
+    this.oopifSubs.clear();
     this.agentViewReadySubs.clear();
+  }
+
+  private emitOopif(wcId: number | undefined, ev: OopifBridgeEvent): void {
+    if (wcId === undefined) return;
+    const subs = this.oopifSubs.get(wcId);
+    if (subs) for (const cb of subs) cb(ev);
+  }
+
+  private recordWorkerConsole(
+    g: WebGroup,
+    tab: WebTab,
+    targetType: string,
+    method: string,
+    params: Record<string, unknown>,
+  ): void {
+    const tag = targetType === 'service_worker' ? '[SW]' : '[Worker]';
+    let level: 'warning' | 'error' | null = null;
+    let message = '';
+    let sourceId = '';
+    let lineNumber = 0;
+    if (method === 'Runtime.exceptionThrown') {
+      const det = params.exceptionDetails as {
+        text?: string;
+        url?: string;
+        lineNumber?: number;
+        exception?: { description?: string };
+      } | undefined;
+      level = 'error';
+      message = `${tag} ${det?.exception?.description || det?.text || 'Uncaught exception'}`;
+      sourceId = String(det?.url ?? '');
+      lineNumber = typeof det?.lineNumber === 'number' ? det.lineNumber : 0;
+    } else if (method === 'Runtime.consoleAPICalled') {
+      const t = String(params.type ?? '');
+      if (t !== 'error' && t !== 'warning') return;
+      level = t === 'error' ? 'error' : 'warning';
+      const args = Array.isArray(params.args) ? (params.args as Array<{ value?: unknown; description?: string }>) : [];
+      message = `${tag} ${args.map((a) => (a.value !== undefined ? String(a.value) : a.description ?? '')).filter(Boolean).join(' ')}`;
+    } else if (method === 'Log.entryAdded') {
+      const entry = params.entry as { level?: string; text?: string; url?: string; lineNumber?: number } | undefined;
+      if (!entry || (entry.level !== 'error' && entry.level !== 'warning')) return;
+      level = entry.level === 'error' ? 'error' : 'warning';
+      message = `${tag} ${String(entry.text ?? '')}`;
+      sourceId = String(entry.url ?? '');
+      lineNumber = typeof entry.lineNumber === 'number' ? entry.lineNumber : 0;
+    }
+    if (!level || !message.trim()) return;
+    handleConsoleMessage({
+      g,
+      tab,
+      level,
+      message,
+      sourceId,
+      lineNumber,
+      debugPush: (grp, t, kind, entry) => this.debugPush(grp, t, kind, entry),
+      pushState: this.env.pushState,
+    });
   }
 
   onDebuggerMessage(g: WebGroup, tab: WebTab, method: string, params: Record<string, unknown>, sessionId?: string): void {
     const wcId = tab.view?.webContents.id;
+    if (sessionId && wcId !== undefined && this.oopifs.hasSession(wcId, sessionId)) {
+      this.emitOopif(wcId, { kind: 'event', targetSessionId: sessionId, method, params });
+    }
+    if (sessionId) {
+      const stype = tab.netSessions.get(sessionId);
+      if (stype === 'worker' || stype === 'service_worker' || stype === 'shared_worker') {
+        this.recordWorkerConsole(g, tab, stype, method, params);
+      }
+    }
     if (wcId !== undefined && !sessionId && !method.startsWith('Target.')) {
       const subs = this.agentCdpSubs.get(wcId);
       if (subs) for (const cb of subs) cb(method, params);
+    }
+    if (wcId !== undefined && !sessionId) {
+      this.execCtxCache.onDebuggerMessage(wcId, method, params);
     }
     if (method === 'Page.javascriptDialogOpening') {
       const d = params as { type?: string; message?: string };
@@ -159,11 +243,26 @@ export class WebAgentBridgeHost {
       }
       return;
     }
-    if (method === 'Target.attachedToTarget') { void onAttachedToTarget(tab, params); return; }
+    if (method === 'Target.attachedToTarget') {
+      void onAttachedToTarget(tab, params);
+      if (wcId !== undefined) {
+        const oopif = this.oopifs.onAttached(wcId, params);
+        if (oopif) this.emitOopif(wcId, { kind: 'attached', target: oopif });
+      }
+      return;
+    }
     if (method === 'Target.detachedFromTarget') {
       const sid = (params as { sessionId?: string }).sessionId ?? '';
       tab.netSessions.delete(sid);
       tab.netDisabledSessions.delete(sid);
+      if (wcId !== undefined) {
+        const removed = this.oopifs.onDetached(wcId, params);
+        if (removed) this.emitOopif(wcId, { kind: 'detached', target: removed });
+      }
+      return;
+    }
+    if (method === 'Target.targetInfoChanged' && wcId !== undefined) {
+      this.oopifs.onTargetInfoChanged(wcId, params);
       return;
     }
     if (sessionId && method.startsWith('Network.')) {
@@ -260,8 +359,50 @@ export class WebAgentBridgeHost {
     return out;
   }
 
-  agentListTabs(sessionId: string): ReturnType<WebAgentBridgeHost['agentListTargets']> {
-    return this.agentListTargets().filter((t) => t.sessionId === sessionId);
+  agentListTabs(
+    sessionId: string,
+    opts?: { includeFrozen?: boolean },
+  ): Array<{
+    targetId: string;
+    sessionId: string;
+    webContentsId: number;
+    url: string;
+    title: string;
+    tabId: string;
+    epoch: number;
+    owner: WebTabOwner;
+    active: boolean;
+    visible: boolean;
+    frozen?: boolean;
+    ready?: boolean;
+  }> {
+    const live = this.agentListTargets().filter((t) => t.sessionId === sessionId);
+    if (!opts?.includeFrozen) return live;
+    const g = this.env.groups.get(sessionId);
+    if (!g) return live;
+    const seenTabs = new Set(live.map((t) => t.tabId));
+    const frozenTabs = g.tabs
+      .filter((tab) => tab.frozen && !seenTabs.has(tab.id))
+      .map((tab) => ({
+        targetId: tab.mainFrameId || `frozen:${tab.id}`,
+        sessionId: g.sessionId,
+        webContentsId: 0,
+        url: tab.url,
+        title: tab.title,
+        tabId: tab.id,
+        epoch: g.epoch,
+        owner: tab.owner,
+        active: tab.id === g.activeTabId,
+        visible: false,
+        frozen: true,
+        ready: false,
+      }));
+    return [...live, ...frozenTabs];
+  }
+
+  agentLastKnownViewport(sessionId: string): { width: number; height: number } | null {
+    const r = this.env.groups.get(sessionId)?.lastKnownDockCssRect;
+    return r && r.width > 0 && r.height > 0 ? { width: Math.round(r.width), height: Math.round(r.height) } : null;
   }
 
   /** agent 目标 tab 就位：无组 → 建组；冻结 → 激活；崩溃 → 重建；空白 tab → about:blank。 */
@@ -303,12 +444,38 @@ export class WebAgentBridgeHost {
     return { targetId: tab.mainFrameId!, webContentsId: wc.id, tabId: tab.id };
   }
 
-  async agentCdpSend(webContentsId: number, method: string, params: Record<string, unknown>): Promise<unknown> {
+  async agentCdpSend(
+    webContentsId: number,
+    method: string,
+    params: Record<string, unknown>,
+    targetSessionId?: string,
+  ): Promise<unknown> {
     const hit = this.findTabByWc(webContentsId);
     if (!hit) throw new Error('目标标签页不存在或已切换（活动 tab 已变更）');
     const dbg = await this.env.ensureDebugger(hit.g, hit.tab);
     this.env.markAgentInput(hit.tab, method);
-    return dbg.sendCommand(method, params);
+    return targetSessionId ? dbg.sendCommand(method, params, targetSessionId) : dbg.sendCommand(method, params);
+  }
+
+  agentGetExecutionContexts(webContentsId: number) {
+    return this.execCtxCache.list(webContentsId);
+  }
+
+  agentListOopifTargets(webContentsId: number) {
+    return this.oopifs.list(webContentsId);
+  }
+
+  agentOopifOn(webContentsId: number, cb: (ev: OopifBridgeEvent) => void): () => void {
+    let set = this.oopifSubs.get(webContentsId);
+    if (!set) {
+      set = new Set();
+      this.oopifSubs.set(webContentsId, set);
+    }
+    set.add(cb);
+    return () => {
+      set.delete(cb);
+      if (!set.size) this.oopifSubs.delete(webContentsId);
+    };
   }
 
   agentCdpOn(webContentsId: number, cb: (method: string, params: unknown) => void): () => void {
@@ -582,37 +749,37 @@ export class WebAgentBridgeHost {
     return !!tab?.agentViewport?.pinned;
   }
 
-  /** 清除 emulate / 手动视口覆盖：agent 后台页回归默认 1280×800（取消 pinned），前台/用户页取消 deviceEmulation 并重放组预设。 */
-  agentClearViewportOverride(sessionId: string, tabId: string): void {
+  /** 清除 emulate / 手动视口覆写：后台 agent tab 回默认 1280×800；前台/用户 tab 取消 deviceEmulation，
+   *  返回 true 表示宿主需要重放组视口预设（后台页已就地套默认虚拟视口，返回 false）。 */
+  agentClearBackgroundViewport(sessionId: string, tabId: string): boolean {
     const g = this.env.groups.get(sessionId);
     const tab = g?.tabs.find((t) => t.id === tabId);
-    const wc = tab?.view?.webContents;
-    if (!g || !tab) return;
-    if (tab.owner === 'agent') {
-      tab.agentViewport = { ...DEFAULT_AGENT_VIEWPORT };
-      const b = tab.view?.getBounds();
-      const visibleForeground = tab.id === g.activeTabId && !!b && b.width > 0 && b.height > 0;
-      if (visibleForeground) {
-        if (wc && !wc.isDestroyed() && wc.getURL()) {
-          try { wc.disableDeviceEmulation(); } catch { /* ignore */ }
-        }
-        if (tab.dbg?.isAttached()) {
-          void tab.dbg.sendCommand('Emulation.clearDeviceMetricsOverride').catch(() => undefined);
-        }
-        this.env.reapplyGroupViewport?.(g);
-      } else {
-        this.applyTabAgentViewport(g, tab);
+    if (!g || !tab) return false;
+    const wc = tab.view?.webContents;
+    const clearCdp = (): void => {
+      if (tab.dbg?.isAttached()) {
+        void tab.dbg.sendCommand('Emulation.clearDeviceMetricsOverride').catch(() => undefined);
       }
-      return;
+    };
+    if (tab.owner === 'user') {
+      delete tab.agentViewport;
+      if (wc && !wc.isDestroyed() && wc.getURL()) {
+        try { wc.disableDeviceEmulation(); } catch { /* ignore */ }
+      }
+      clearCdp();
+      return tab.id === g.activeTabId;
     }
-    tab.agentViewport = undefined;
-    if (wc && !wc.isDestroyed() && wc.getURL()) {
-      try { wc.disableDeviceEmulation(); } catch { /* ignore */ }
+    tab.agentViewport = { ...DEFAULT_AGENT_VIEWPORT };
+    const b = tab.view?.getBounds();
+    if (tab.id === g.activeTabId && b && b.width > 0 && b.height > 0) {
+      if (wc && !wc.isDestroyed() && wc.getURL()) {
+        try { wc.disableDeviceEmulation(); } catch { /* ignore */ }
+      }
+      clearCdp();
+      return true;
     }
-    if (tab.dbg?.isAttached()) {
-      void tab.dbg.sendCommand('Emulation.clearDeviceMetricsOverride').catch(() => undefined);
-    }
-    this.env.reapplyGroupViewport?.(g);
+    this.applyTabAgentViewport(g, tab);
+    return false;
   }
 
   reapplyTabAgentViewport(g: WebGroup, tab: WebTab): void {
@@ -650,6 +817,9 @@ export class WebAgentBridgeHost {
         screenWidth: vp.width,
         screenHeight: vp.height,
       }).catch(() => undefined);
+      if (tab.owner === 'agent') {
+        void tab.dbg.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => undefined);
+      }
     }
   }
 
