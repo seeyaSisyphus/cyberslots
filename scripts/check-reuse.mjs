@@ -327,6 +327,12 @@ const REPEAT_DENYLIST = [
   'streamItemKey',
   'streamItemEqual',
   'renderItemEqual',
+  // 后台活性四路投影与判据（真源 @shared/backgroundTask / @shared/toolPresentation）
+  'projectBackgroundActivity',
+  'hasActiveBackgroundWork',
+  // 会话活跃/归档/压缩门禁真源（@shared/sessionActivity）
+  'isSessionArchiveBlocked',
+  'canCompactSession',
 ];
 
 /**

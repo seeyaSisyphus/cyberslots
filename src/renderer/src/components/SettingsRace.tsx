@@ -100,10 +100,10 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
           </SettingRow>
           <div data-settings-row className="px-4 py-3">
             <div className="text-ui font-medium">{t('racePreJudgeDefaultMode')}</div>
-            <div className="relative mt-2 flex items-center gap-1 rounded-xl border border-line bg-bg-panel p-1">
+            <div className="seg-track relative mt-2 flex items-center gap-1 rounded-xl border border-line bg-bg-panel p-1">
               {preJudgePill && (
                 <div
-                  className="pointer-events-none absolute rounded-lg bg-bg shadow-sm transition-all duration-300 ease-out"
+                  className="seg-pill pointer-events-none absolute rounded-lg bg-bg shadow-sm transition-all duration-200 ease-spring"
                   style={{ left: preJudgePill.left, top: preJudgePill.top, width: preJudgePill.width, height: preJudgePill.height }}
                 />
               )}
@@ -113,13 +113,14 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
                     ref={(el) => {
                       preJudgeTabRefs.current[mode] = el;
                     }}
+                    data-active={currentMode === mode}
                     onClick={() => commit({ race: { ...race, defaultPreJudgeMode: mode } })}
                     className={`relative flex-1 rounded-lg px-4 py-1.5 text-[12.5px] transition ${
-                      currentMode === mode ? 'font-medium text-ink' : 'text-ink-soft hover:text-ink'
+                      currentMode === mode ? 'font-semibold text-ink' : 'text-ink-soft hover:text-ink'
                     }`}
                   >
                     <span className="grid">
-                      <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">
+                      <span aria-hidden className="invisible whitespace-nowrap font-semibold [grid-area:1/1]">
                         {t(`racePreJudgeMode_${mode}`)}
                       </span>
                       <span className="whitespace-nowrap [grid-area:1/1]">{t(`racePreJudgeMode_${mode}`)}</span>

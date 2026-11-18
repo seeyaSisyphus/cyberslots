@@ -27,6 +27,7 @@
  *  - stop 不做「入口同步关闸」（upgrade/connection 不查代次与 stopping）→ stop-window
  *    用例里晚到的 WS 收到 101、stop 返回时仍未关闭（未纳管活动连接）；
  *  - start 不等 stopping → start-during-stop 用例 start 早于 stop 落定，拿到将死旧端口。
+ *  - 去掉 benignNavigationCdpError 分级或漏接 Runtime.enable catch → 导航上下文销毁分级用例即红。
  */
 
 import net, { type Socket } from 'node:net';
@@ -34,8 +35,9 @@ import net, { type Socket } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 
-import { BuiltinCdpBridge, rpcTimeoutMs, type BuiltinBridgeTarget } from './builtinCdpBridge';
+import { BuiltinCdpBridge, rpcTimeoutMs, type BuiltinBridgeTarget, type BuiltinOopifBridgeEvent } from './builtinCdpBridge';
 import { BuiltinBrowserHost } from './BuiltinBrowserHost';
+import { log } from '../log/logger';
 
 /** 测试用 targetId（真实环境 = tab 主 frame 的 CDP frame id；桥对 id 不透明，任意串即可）。 */
 const tid = (wc: number) => `frame-${wc}`;
@@ -54,7 +56,7 @@ function fakeBackend(initial: BuiltinBridgeTarget[] = []) {
     /** 这些方法的命令永不自行 settle（模拟 CDP 挂起）。 */
     hang: new Set<string>(),
     /** 这些方法直接抛错（模拟后端失败，错误文案可能带敏感信息）。 */
-    fail: new Map<string, Error>(),
+    fail: new Map<string, unknown>(),
     /** 被挂起的命令（release 时按方法兑现）。 */
     held: [] as Array<{ method: string; resolve: (v: unknown) => void; reject: (e: unknown) => void }>,
     /** 命令到达桥侧的通知（假时钟用例不能用 setTimeout 轮询）。 */
@@ -65,8 +67,7 @@ function fakeBackend(initial: BuiltinBridgeTarget[] = []) {
     sendCdp: vi.fn((wc: number, method: string, params: Record<string, unknown>) => {
       state.sent.push({ wc, method, params });
       state.onSend?.(method);
-      const failure = state.fail.get(method);
-      if (failure) return Promise.reject(failure);
+      if (state.fail.has(method)) return Promise.reject(state.fail.get(method));
       if (state.hang.has(method)) {
         return new Promise<unknown>((resolve, reject) => {
           state.held.push({ method, resolve, reject });
@@ -635,6 +636,142 @@ describe('BuiltinCdpBridge · RPC 结算与关停（S3-WC）', () => {
     });
   });
 
+  it('导航上下文销毁分级：Cannot find context / Execution context destroyed 回固定协议文案且只记 debug 不记 warn', async () => {
+    const warnSpy = vi.spyOn(log, 'warn');
+    const debugSpy = vi.spyOn(log, 'debug');
+    warnSpy.mockClear();
+    debugSpy.mockClear();
+    try {
+      await withBridge([target(42)], async ({ client, fb }) => {
+        await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+        await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+        const ses = client.events[0]!.params.sessionId as string;
+
+        fb.state.fail.set(
+          'Runtime.callFunctionOn',
+          new Error('Cannot find context with specified id (https://x.test/?token=secret)'),
+        );
+        const msg1 = await client
+          .send('Runtime.callFunctionOn', { functionDeclaration: '() => 1' }, ses)
+          .then(() => '', (e: Error) => e.message);
+        expect(msg1).toBe('Cannot find context with specified id');
+        expect(msg1).not.toContain('x.test');
+        expect(msg1).not.toContain('secret');
+        expect(msg1).not.toContain('token');
+        expect(debugSpy).toHaveBeenCalledWith('browser.host', 'cdp context gone during navigation', {
+          method: 'Runtime.callFunctionOn',
+        });
+        expect(warnSpy).not.toHaveBeenCalled();
+
+        warnSpy.mockClear();
+        debugSpy.mockClear();
+        fb.state.fail.set('Runtime.callFunctionOn', new Error('Execution context was destroyed.'));
+        const msg2 = await client
+          .send('Runtime.callFunctionOn', { functionDeclaration: '() => 2' }, ses)
+          .then(() => '', (e: Error) => e.message);
+        expect(msg2).toBe('Execution context was destroyed.');
+        expect(debugSpy).toHaveBeenCalledWith('browser.host', 'cdp context gone during navigation', {
+          method: 'Runtime.callFunctionOn',
+        });
+        expect(warnSpy).not.toHaveBeenCalled();
+
+        warnSpy.mockClear();
+        debugSpy.mockClear();
+        fb.state.fail.set(
+          'Runtime.callFunctionOn',
+          'Cannot find default execution context (https://y.test/?token=secret)',
+        );
+        const msg3 = await client
+          .send('Runtime.callFunctionOn', { functionDeclaration: '() => 3' }, ses)
+          .then(() => '', (e: Error) => e.message);
+        expect(msg3).toBe('Cannot find context with specified id');
+        expect(msg3).not.toContain('y.test');
+        expect(msg3).not.toContain('secret');
+        expect(debugSpy).toHaveBeenCalledWith('browser.host', 'cdp context gone during navigation', {
+          method: 'Runtime.callFunctionOn',
+        });
+        expect(warnSpy).not.toHaveBeenCalled();
+
+        warnSpy.mockClear();
+        debugSpy.mockClear();
+        fb.state.fail.set(
+          'Runtime.evaluate',
+          new Error('Inspected target navigated or closed (https://z.test/?secret=1)'),
+        );
+        const msg4 = await client
+          .send('Runtime.evaluate', { expression: '1' }, ses)
+          .then(() => '', (e: Error) => e.message);
+        expect(msg4).toBe('Execution context was destroyed.');
+        expect(msg4).not.toContain('z.test');
+        expect(msg4).not.toContain('secret');
+        expect(debugSpy).toHaveBeenCalledWith('browser.host', 'cdp context gone during navigation', {
+          method: 'Runtime.evaluate',
+        });
+        expect(warnSpy).not.toHaveBeenCalled();
+      });
+    } finally {
+      warnSpy.mockRestore();
+      debugSpy.mockRestore();
+    }
+  });
+
+  it('Runtime.enable 与通用转发错误分级：导航上下文销毁走 debug，非导航错误仍记 warn 并回 Command failed', async () => {
+    const warnSpy = vi.spyOn(log, 'warn');
+    const debugSpy = vi.spyOn(log, 'debug');
+    warnSpy.mockClear();
+    debugSpy.mockClear();
+    try {
+      await withBridge([target(42)], async ({ client, fb }) => {
+        await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+        await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+        const ses = client.events[0]!.params.sessionId as string;
+
+        fb.state.fail.set('Runtime.enable', new Error('Execution context was destroyed.'));
+        const enableBenign = await client
+          .send('Runtime.enable', {}, ses)
+          .then(() => '', (e: Error) => e.message);
+        expect(enableBenign).toBe('Execution context was destroyed.');
+        expect(debugSpy).toHaveBeenCalledWith('browser.host', 'cdp context gone during navigation', {
+          method: 'Runtime.enable',
+        });
+        expect(warnSpy).not.toHaveBeenCalled();
+
+        warnSpy.mockClear();
+        debugSpy.mockClear();
+        fb.state.fail.set('Runtime.enable', new Error('shared channel dead /home/u/.env'));
+        const enableFail = await client
+          .send('Runtime.enable', {}, ses)
+          .then(() => '', (e: Error) => e.message);
+        expect(enableFail).toBe('Command failed');
+        expect(warnSpy).toHaveBeenCalledWith('browser.host', 'cdp command failed', { method: 'Runtime.enable' });
+        expect(debugSpy).not.toHaveBeenCalled();
+
+        warnSpy.mockClear();
+        debugSpy.mockClear();
+        fb.state.fail.set('Runtime.evaluate', new Error('unexpected protocol failure /secret/path'));
+        const evalFail = await client
+          .send('Runtime.evaluate', { expression: '1' }, ses)
+          .then(() => '', (e: Error) => e.message);
+        expect(evalFail).toBe('Command failed');
+        expect(warnSpy).toHaveBeenCalledWith('browser.host', 'cdp command failed', { method: 'Runtime.evaluate' });
+        expect(debugSpy).not.toHaveBeenCalled();
+
+        warnSpy.mockClear();
+        debugSpy.mockClear();
+        fb.state.fail.set('Runtime.evaluate', null);
+        const nullFail = await client
+          .send('Runtime.evaluate', { expression: '2' }, ses)
+          .then(() => '', (e: Error) => e.message);
+        expect(nullFail).toBe('Command failed');
+        expect(warnSpy).toHaveBeenCalledWith('browser.host', 'cdp command failed', { method: 'Runtime.evaluate' });
+        expect(debugSpy).not.toHaveBeenCalled();
+      });
+    } finally {
+      warnSpy.mockRestore();
+      debugSpy.mockRestore();
+    }
+  });
+
   it('stop 期间在途 start：start 拒绝、listeningPort 归 0（桥不复活）', async () => {
     const fb = fakeBackend([target(42)]);
     const bridge = new BuiltinCdpBridge(fb.backend);
@@ -779,5 +916,106 @@ describe('BuiltinBrowserHost · stop 期间在途 ensure 不复活桥（host.bui
     // 宿主从未采纳桥：没有注册过任何目标监听（注册了就等于桥复活、agent 侧仍有 running）。
     // stop() 自己会以 null 摘监听，故这里只看「非空监听」。
     expect(listeners.filter((fn) => fn !== null)).toEqual([]);
+  });
+});
+
+describe('BuiltinCdpBridge Phase 1 — 状态回滚 / ExecutionContext 缓存 / 慢 RPC / OOPIF iframe', () => {
+  it('slow RPC 超时档位覆盖 HeapProfiler / Profiler / CSS / Audits', () => {
+    expect(rpcTimeoutMs('HeapProfiler.takeHeapSnapshot')).toBe(60_000);
+    expect(rpcTimeoutMs('HeapProfiler.collectGarbage')).toBe(30_000);
+    expect(rpcTimeoutMs('Profiler.takePreciseCoverage')).toBe(30_000);
+    expect(rpcTimeoutMs('CSS.stopRuleUsageTracking')).toBe(20_000);
+    expect(rpcTimeoutMs('Audits.enable')).toBe(15_000);
+  });
+
+  it('ExecutionContext 缓存命中时跳过破坏性 Runtime.disable 并合成重放 executionContextCreated', async () => {
+    const sent: Array<{ method: string }> = [];
+    const bridge = new BuiltinCdpBridge({
+      listTargets: () => [target(42)],
+      sendCdp: vi.fn(async (_wc, method) => {
+        sent.push({ method });
+        return {};
+      }),
+      onCdpEvent: () => () => undefined,
+      getExecutionContexts: () => [
+        { id: 9, origin: 'https://a.example', name: '', uniqueId: 'u-9', auxData: { isDefault: true } },
+      ],
+      captureJpeg: async () => '',
+      userAgent: () => 'UA',
+    });
+    const port = await bridge.start();
+    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`);
+    try {
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+      const ses = client.events[0]!.params.sessionId as string;
+
+      await client.send('Runtime.enable', {}, ses);
+      expect(sent.some((m) => m.method === 'Runtime.disable')).toBe(false);
+      expect(sent.some((m) => m.method === 'Runtime.enable')).toBe(true);
+      await client.waitEvent((e) => e.method === 'Runtime.executionContextCreated' && e.sessionId === ses);
+    } finally {
+      await client.close().catch(() => undefined);
+      await bridge.stop();
+    }
+  });
+
+  it('WS 断连后自动对存活目标回滚 Fetch.enable 等有状态域并路由 OOPIF iframe（严禁泄漏 worker）', async () => {
+    const sent: Array<{ wc: number; method: string; targetSessionId?: string }> = [];
+    let oopifCb: ((ev: BuiltinOopifBridgeEvent) => void) | undefined;
+    const bridge = new BuiltinCdpBridge({
+      listTargets: () => [target(42)],
+      sendCdp: vi.fn(async (wc, method, _params, targetSessionId) => {
+        sent.push({ wc, method, targetSessionId });
+        return { ok: true };
+      }),
+      onCdpEvent: () => () => undefined,
+      listOopifTargets: () => [
+        { sessionId: 'el-sub-1', targetId: 'iframe-1', type: 'iframe', url: 'https://sub.example/', title: 'Sub' },
+      ],
+      onOopifEvent: (_wc, cb) => {
+        oopifCb = cb;
+        return () => {
+          oopifCb = undefined;
+        };
+      },
+      captureJpeg: async () => '',
+      userAgent: () => 'UA',
+    });
+    const port = await bridge.start();
+    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`);
+    try {
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+      const pageSes = client.events[0]!.params.sessionId as string;
+
+      await client.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }, pageSes);
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true }, pageSes);
+      await client.waitEvent(
+        (e) => e.method === 'Target.attachedToTarget' && e.sessionId === pageSes,
+      );
+      const oopifEv = client.events.find(
+        (e) => e.method === 'Target.attachedToTarget' && e.sessionId === pageSes,
+      )!;
+      const oopifSes = oopifEv.params.sessionId as string;
+      expect((oopifEv.params.targetInfo as { type: string }).type).toBe('iframe');
+
+      await client.send('Runtime.evaluate', { expression: '1+1' }, oopifSes);
+      expect(sent).toContainEqual({
+        wc: 42,
+        method: 'Runtime.evaluate',
+        targetSessionId: 'el-sub-1',
+      });
+
+      oopifCb?.({ kind: 'event', targetSessionId: 'el-sub-1', method: 'Runtime.consoleAPICalled', params: { type: 'log' } });
+      await client.waitEvent((e) => e.method === 'Runtime.consoleAPICalled' && e.sessionId === oopifSes);
+
+      // 断连前关 WS 触发 dispose 回滚 Fetch.disable
+      await client.close();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(sent.some((s) => s.method === 'Fetch.disable' && s.wc === 42)).toBe(true);
+    } finally {
+      await bridge.stop();
+    }
   });
 });

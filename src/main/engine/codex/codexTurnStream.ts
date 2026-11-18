@@ -41,10 +41,12 @@ const DEFAULT_CODEX_RETRY_PROFILE: RetryKernelProfile = {
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   addBreakdown,
-  diffBreakdown,
-  normalizeBreakdown,
+  addCumulativeDelta,
+  cumulativeOf,
+  diffCumulative,
+  seedCumulativeBeforeDelta,
   snapshotFromBreakdown,
-  type UsageBreakdown,
+  type CumulativeUsageSnapshot,
 } from '../turnUsage';
 import type { CodexInteractions } from './codexInteractions';
 import type { CodexSubagents } from './codexSubagents';
@@ -89,8 +91,8 @@ export interface CodexTurnStreamHost {
 
 export class CodexTurnStream {
   lastTurnUsage: UsageInfo | undefined;
-  latestTotalUsage: UsageBreakdown | undefined;
-  turnUsageBaseline: UsageBreakdown | undefined;
+  latestTotalUsage: CumulativeUsageSnapshot | undefined;
+  turnUsageBaseline: CumulativeUsageSnapshot | undefined;
   turnApiCalls = 0;
   turnStartedAt = 0;
   lastGoal: GoalInfo | null = null;
@@ -104,10 +106,15 @@ export class CodexTurnStream {
   private turnBusyMs = 0;
   private busySince = 0;
   private readonly busyKeys = new Set<string>();
+  private readonly codexTurnToLocal = new Map<string, number>();
+  private readonly bgTurns = new Map<
+    string,
+    { localTurn: number; isCompact: boolean; baseline: CumulativeUsageSnapshot | undefined; calls: number }
+  >();
   private backgroundCodexTurnId = '';
   private backgroundLocalTurnId = 0;
   private backgroundIsCompact = false;
-  private bgUsageBaseline: UsageBreakdown | undefined;
+  private bgUsageBaseline: CumulativeUsageSnapshot | undefined;
   private bgApiCalls = 0;
   private lastContextUsed = 0;
   private compactBeforeUsed: number | undefined;
@@ -149,6 +156,16 @@ export class CodexTurnStream {
     this.compaction.submit({ kind: 'compaction.control', op: 'reset', preservePendingRequest: true });
   }
 
+  resetOnExit(): void {
+    this.bgTurns.clear();
+    this.backgroundCodexTurnId = '';
+    this.backgroundLocalTurnId = 0;
+    this.backgroundIsCompact = false;
+    this.bgUsageBaseline = undefined;
+    this.bgApiCalls = 0;
+    this.busyKeys.clear();
+  }
+
   emitGoal(raw: CodexJson | null): void {
     this.applyGoal(decodeCodexGoalPayload(raw));
   }
@@ -163,9 +180,34 @@ export class CodexTurnStream {
     this.host.emitGoalUpdate(goal);
   }
 
+  bindPromptCodexTurn(codexTurnId: string, localTurn: number): void {
+    if (!codexTurnId) return;
+    this.codexTurnToLocal.delete(codexTurnId);
+    this.codexTurnToLocal.set(codexTurnId, localTurn);
+    while (this.codexTurnToLocal.size > 64) {
+      const oldest = this.codexTurnToLocal.keys().next().value;
+      if (oldest === undefined) break;
+      this.codexTurnToLocal.delete(oldest);
+    }
+  }
+
+  private resolveInboundTurnId(params: CodexJson): number {
+    const rawTurn = params.turn as CodexJson | undefined;
+    const rawItem = params.item as CodexJson | undefined;
+    const rawCodexTurnId =
+      typeof params.turnId === 'string'
+        ? params.turnId
+        : typeof rawTurn?.id === 'string'
+          ? rawTurn.id
+          : typeof rawItem?.turnId === 'string'
+            ? rawItem.turnId
+            : '';
+    return (rawCodexTurnId && this.codexTurnToLocal.get(rawCodexTurnId)) || this.host.getTurnId();
+  }
+
   onNotification(method: string, params: CodexJson): void {
     this.host.feedWatchdog();
-    const turnId = this.host.getTurnId();
+    const turnId = this.resolveInboundTurnId(params);
     const notifThread = String(params.threadId ?? '');
     const parentThread = this.host.getThreadId();
     if (
@@ -255,59 +297,149 @@ export class CodexTurnStream {
     this.busyKeys.clear();
   }
 
-  snapshotInFlightUsage(): InFlightUsageSnapshot | null {
-    const bgActive = this.host.turnSettlement.isSpontaneous();
-    const baseline = bgActive ? this.bgUsageBaseline : this.turnUsageBaseline;
-    if (!this.latestTotalUsage || !baseline) return null;
-    const pool = this.subagents.pendingSubagentTotal();
-    const total = addBreakdown(normalizeBreakdown(diffBreakdown(this.latestTotalUsage, baseline)), pool.b);
-    const apiCalls = (bgActive ? this.bgApiCalls : this.turnApiCalls) + pool.calls;
-    return snapshotFromBreakdown(total, apiCalls, this.lastTurnUsage?.contextUsed, this.subagents.pendingSubagentSegments());
+  snapshotInFlightUsage(turnId?: number): InFlightUsageSnapshot | null {
+    if (!this.latestTotalUsage) return null;
+    const promptPending = this.host.turnSettlement.isPromptPending();
+    const promptTurnId = this.host.turnSettlement.activeTurn?.turnId;
+
+    let bgEntry:
+      | { localTurn: number; isCompact: boolean; baseline: CumulativeUsageSnapshot | undefined; calls: number }
+      | undefined;
+    let useBg = false;
+
+    if (turnId !== undefined) {
+      if (promptPending && promptTurnId === turnId) {
+        useBg = false;
+      } else {
+        for (const bg of this.bgTurns.values()) {
+          if (bg.localTurn === turnId) {
+            bgEntry = bg;
+            useBg = true;
+            break;
+          }
+        }
+        if (!useBg) return null;
+      }
+    } else {
+      const firstBg = [...this.bgTurns.values()][0];
+      useBg = !promptPending && firstBg !== undefined;
+      bgEntry = firstBg;
+    }
+
+    const baseline = useBg ? (bgEntry?.baseline ?? this.bgUsageBaseline) : this.turnUsageBaseline;
+    if (!baseline) return null;
+    const targetTurnId = useBg ? bgEntry?.localTurn : promptTurnId;
+    const pool = this.subagents.pendingSubagentTotal(targetTurnId);
+    const total = addBreakdown(diffCumulative(baseline, this.latestTotalUsage, false), pool.b);
+    const apiCalls = (useBg ? (bgEntry?.calls ?? 0) : this.turnApiCalls) + pool.calls;
+    return snapshotFromBreakdown(
+      total,
+      apiCalls,
+      this.lastTurnUsage?.contextUsed,
+      this.subagents.pendingSubagentSegments(targetTurnId),
+    );
   }
 
   private onTurnStarted(codexTurnId?: string): void {
-    if (codexTurnId) this.host.setActiveCodexTurnId(codexTurnId);
-    this.host.flushPendingCancel();
-    if (!this.host.turnSettlement.isTurnActive()) {
-      this.backgroundCodexTurnId = codexTurnId ?? '';
-      const claim = this.compaction.submit({
-        kind: 'compaction.control',
-        op: 'claim-pending-request',
-        tokensBefore: this.lastContextUsed || undefined,
-      });
-      this.backgroundIsCompact = claim.claimedPendingRequest;
-      this.host.turnSettlement.submit({
-        kind: 'turn.settlement',
-        op: 'spontaneous-started',
-        origin: this.backgroundIsCompact ? 'compaction' : 'continuation',
-        backgroundKind: this.backgroundIsCompact ? 'compact' : 'task',
-      });
-      this.backgroundLocalTurnId = this.host.getTurnId();
-      if (this.backgroundIsCompact) {
-        this.compactBeforeUsed = this.lastContextUsed || undefined;
+    if (this.host.turnSettlement.activeTurn?.origin === 'user') {
+      if (codexTurnId && this.bgTurns.has(codexTurnId)) {
+        this.host.flushPendingCancel();
+        return;
       }
-      this.bgUsageBaseline = this.latestTotalUsage;
-      this.bgApiCalls = 0;
-      this.subagents.settleBackgroundLedgerOnTurnStart();
+      if (codexTurnId && !this.codexTurnToLocal.has(codexTurnId)) {
+        this.host.setActiveCodexTurnId(codexTurnId);
+        this.bindPromptCodexTurn(codexTurnId, this.host.turnSettlement.activeTurn.turnId);
+      }
+      this.host.flushPendingCancel();
+      return;
     }
+    if (codexTurnId && this.bgTurns.has(codexTurnId)) {
+      this.host.flushPendingCancel();
+      return;
+    }
+    const claim = this.compaction.submit({
+      kind: 'compaction.control',
+      op: 'claim-pending-request',
+      tokensBefore: this.lastContextUsed || undefined,
+    });
+    const isCompact = claim.claimedPendingRequest;
+    this.backgroundIsCompact = isCompact;
+    this.host.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'spontaneous-started',
+      allowOverlap: true,
+      origin: isCompact ? 'compaction' : 'continuation',
+      backgroundKind: isCompact ? 'compact' : 'task',
+    });
+    const localTurn = this.host.getTurnId();
+    const bgKey = codexTurnId || '__anon__';
+    this.bgTurns.set(bgKey, {
+      localTurn,
+      isCompact,
+      baseline: this.latestTotalUsage,
+      calls: 0,
+    });
+    this.backgroundCodexTurnId = codexTurnId ?? '';
+    this.backgroundLocalTurnId = localTurn;
+    this.bgUsageBaseline = this.latestTotalUsage;
+    this.bgApiCalls = 0;
+    if (codexTurnId) {
+      this.bindPromptCodexTurn(codexTurnId, localTurn);
+      if (!this.host.getActiveCodexTurnId()) {
+        this.host.setActiveCodexTurnId(codexTurnId);
+      }
+    }
+    if (isCompact) {
+      this.compactBeforeUsed = this.lastContextUsed || undefined;
+    }
+    this.subagents.settleBackgroundLedgerOnTurnStart();
+    this.host.flushPendingCancel();
   }
 
   private onTokenUsageUpdated(
     n: Extract<CodexDecodedNotification, { kind: 'thread.tokenUsage.updated' }>,
   ): void {
     const { used, size, frameTurnId, last, lastBreakdown, totalBreakdown } = n;
-    const currentTurnFrame = frameTurnId === undefined || frameTurnId === this.host.getActiveCodexTurnId();
-    const isPromptTurn = this.host.turnSettlement.isTurnActive() && !this.host.turnSettlement.isSpontaneous();
+    const promptPending = this.host.turnSettlement.isPromptPending();
+    const bgEntry = frameTurnId
+      ? this.bgTurns.get(frameTurnId)
+      : !promptPending && this.bgTurns.size === 1
+        ? [...this.bgTurns.values()][0]
+        : undefined;
+    const isPromptFrame =
+      promptPending &&
+      !bgEntry &&
+      (frameTurnId === undefined || frameTurnId === this.host.getActiveCodexTurnId());
     if (last) {
-      if (isPromptTurn && currentTurnFrame) this.turnApiCalls += 1;
-      else if (this.host.turnSettlement.isSpontaneous()) this.bgApiCalls += 1;
+      if (bgEntry) {
+        bgEntry.calls += 1;
+        this.bgApiCalls += 1;
+        if (lastBreakdown && promptPending && this.turnUsageBaseline) {
+          this.turnUsageBaseline = addCumulativeDelta(this.turnUsageBaseline, lastBreakdown);
+        }
+      } else if (isPromptFrame) {
+        this.turnApiCalls += 1;
+        if (lastBreakdown) {
+          for (const [k, other] of this.bgTurns) {
+            if (other.baseline) other.baseline = addCumulativeDelta(other.baseline, lastBreakdown);
+            if (k === this.backgroundCodexTurnId && this.bgUsageBaseline) {
+              this.bgUsageBaseline = addCumulativeDelta(this.bgUsageBaseline, lastBreakdown);
+            }
+          }
+        }
+      }
       this.lastTurnUsage = last;
     }
     if (totalBreakdown) {
-      if (isPromptTurn && this.turnUsageBaseline === undefined && currentTurnFrame) {
-        this.turnUsageBaseline = lastBreakdown ? diffBreakdown(totalBreakdown, lastBreakdown) : totalBreakdown;
+      const cumTotal = cumulativeOf(totalBreakdown.inputTokens, totalBreakdown.cachedInputTokens, totalBreakdown.outputTokens);
+      const seed = lastBreakdown ? seedCumulativeBeforeDelta(cumTotal, lastBreakdown) : cumTotal;
+      if (isPromptFrame && this.turnUsageBaseline === undefined) {
+        this.turnUsageBaseline = seed;
+      } else if (bgEntry && bgEntry.baseline === undefined) {
+        bgEntry.baseline = seed;
+        this.bgUsageBaseline = seed;
       }
-      this.latestTotalUsage = totalBreakdown;
+      this.latestTotalUsage = cumTotal;
     }
     this.lastContextUsed = used;
     this.host.emitUsageUpdate(used, size);
@@ -333,23 +465,27 @@ export class CodexTurnStream {
     }
     this.pendingSteerIds.clear();
     const promptPending = this.host.turnSettlement.isPromptPending();
-    const spontaneous = this.host.turnSettlement.isSpontaneous();
-    if (!promptPending && !spontaneous) {
+    const matchedBgKey =
+      codexTurnId && this.bgTurns.has(codexTurnId)
+        ? codexTurnId
+        : !promptPending && this.bgTurns.has('__anon__')
+          ? '__anon__'
+          : !promptPending && this.bgTurns.size === 1
+            ? this.bgTurns.keys().next().value
+            : undefined;
+    if (!promptPending && !matchedBgKey) {
       this.interactions.settleOpenQuestions('turn-end');
       return;
     }
-    if (
-      spontaneous &&
-      (!promptPending ||
-        (this.backgroundCodexTurnId && (codexTurnId ?? '') === this.backgroundCodexTurnId))
-    ) {
-      const bgCodexId = this.backgroundCodexTurnId;
-      this.backgroundCodexTurnId = '';
-      if (this.host.getActiveCodexTurnId() && this.host.getActiveCodexTurnId() === bgCodexId) {
+    if (matchedBgKey !== undefined) {
+      const entry = this.bgTurns.get(matchedBgKey)!;
+      this.bgTurns.delete(matchedBgKey);
+      if (this.backgroundCodexTurnId === matchedBgKey) this.backgroundCodexTurnId = '';
+      if (codexTurnId && this.host.getActiveCodexTurnId() === codexTurnId) {
         this.host.setActiveCodexTurnId('');
       }
-      const localTurn = this.backgroundLocalTurnId || this.host.getTurnId();
-      this.backgroundLocalTurnId = 0;
+      const localTurn = entry.localTurn;
+      if (this.backgroundLocalTurnId === localTurn) this.backgroundLocalTurnId = 0;
       this.interactions.settleOpenQuestions('turn-end', { turnId: localTurn });
       if (status === 'failed' && error) {
         this.host.kernel.ingest({
@@ -361,22 +497,20 @@ export class CodexTurnStream {
           ...(INCOMPLETE_RESPONSE_RE.test(error.message) ? { transient: false } : {}),
         });
       }
-      const isCompact = this.backgroundIsCompact;
-      this.backgroundIsCompact = false;
+      const isCompact = entry.isCompact || this.compaction.activeCard?.turnId === localTurn;
+      if (this.bgTurns.size === 0) this.backgroundIsCompact = false;
       const usage = settleUsageFromSnapshots(
         this.latestTotalUsage,
         this.lastTurnUsage,
-        this.bgUsageBaseline,
-        this.bgApiCalls,
+        entry.baseline,
+        entry.calls,
         this.host.usageProfile,
       );
       const settledUsage: UsageInfo | undefined = isCompact
         ? applyCompactContextGuard(usage, this.compactBeforeUsed, this.host.usageProfile)
         : usage;
-      if (isCompact) {
-        const compactStatus = status === 'interrupted' && this.watchdogFiredTurnId === localTurn ? 'failed' : status;
-        this.settleCompactCardFallback(compactStatus, localTurn);
-      }
+      const compactStatus = status === 'interrupted' && this.watchdogFiredTurnId === localTurn ? 'failed' : status;
+      this.settleCompactCardFallback(compactStatus, localTurn);
       this.bgUsageBaseline = undefined;
       this.host.turnSettlement.submit({
         kind: 'turn.settlement',
@@ -385,10 +519,10 @@ export class CodexTurnStream {
         stopReason: 'background',
         backgroundKind: isCompact ? 'compact' : this.lastGoal?.status === 'active' ? undefined : 'goal-idle',
         showStats: !isCompact,
-        usage: this.subagents.mergeSubagentUsage(settledUsage),
+        usage: this.subagents.mergeSubagentUsage(settledUsage, localTurn),
         durationMs: this.turnDurationMs(durationMs),
         backgroundPending: this.subagents.hasPendingBackground(),
-        emitIdle: !promptPending && !this.host.isDisposed(),
+        emitIdle: !promptPending && this.bgTurns.size === 0 && !this.host.isDisposed(),
       });
       return;
     }
@@ -396,7 +530,7 @@ export class CodexTurnStream {
     if (status === 'failed' && error) {
       this.host.kernel.ingest({
         kind: 'error',
-        turnId,
+        turnId: promptTurnId,
         source: 'provider',
         message: error.message,
         ...(error.code ? { code: error.code } : {}),
@@ -428,7 +562,7 @@ export class CodexTurnStream {
       op: 'turn-finished',
       turnId: promptTurnId,
       stopReason: status === 'completed' ? 'end_turn' : status,
-      usage: this.subagents.mergeSubagentUsage(usage),
+      usage: this.subagents.mergeSubagentUsage(usage, promptTurnId),
       durationMs: this.turnDurationMs(durationMs),
       apiDurationMs,
       backgroundPending: this.subagents.hasPendingBackground(),
@@ -524,11 +658,14 @@ export class CodexTurnStream {
   }
 
   private onContextCompactionItem(id: string, completed: boolean, turnId: number): void {
+    const compactTurnId =
+      this.host.turnSettlement.isSpontaneous() && this.backgroundLocalTurnId ? this.backgroundLocalTurnId : turnId;
+    for (const bgEntry of this.bgTurns.values()) {
+      if (bgEntry.localTurn === compactTurnId) bgEntry.isCompact = true;
+    }
     if (this.host.turnSettlement.isSpontaneous() && !this.backgroundIsCompact) {
       this.backgroundIsCompact = true;
     }
-    const compactTurnId =
-      this.host.turnSettlement.isSpontaneous() && this.backgroundLocalTurnId ? this.backgroundLocalTurnId : turnId;
     if (!completed) {
       if (!this.backgroundIsCompact || this.compactBeforeUsed == null || this.compaction.activeCard != null) {
         this.compactBeforeUsed = this.lastContextUsed || undefined;

@@ -37,6 +37,7 @@ function toLegacyRoleView(rv: RaceRoleViewModel): RemoteRaceRoleView {
   return {
     status: rv.status,
     ...(rv.backgroundPending ? { backgroundPending: true } : {}),
+    ...(rv.preparing ? { preparing: true } : {}),
     activity: rv.activity,
     finished: rv.finished,
     active: rv.active,

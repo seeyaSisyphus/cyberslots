@@ -502,10 +502,10 @@ export default function RaceSetup(): JSX.Element | null {
             放最底部紧贴发令按钮，主从关系由分段自然表达。 */}
         <div className="mt-3">
           <div className="mb-2 text-[12px] font-medium text-ink-soft">{t('racePreJudgeLabel')}</div>
-          <div className="relative flex items-center gap-1 rounded-xl border border-line bg-bg-panel p-1">
+          <div className="seg-track relative flex items-center gap-1 rounded-xl border border-line bg-bg-panel p-1">
             {preJudgePill && (
               <div
-                className="pointer-events-none absolute rounded-lg bg-bg shadow-sm transition-all duration-300 ease-out"
+                className="seg-pill pointer-events-none absolute rounded-lg bg-bg shadow-sm transition-all duration-200 ease-spring"
                 style={{ left: preJudgePill.left, top: preJudgePill.top, width: preJudgePill.width, height: preJudgePill.height }}
               />
             )}
@@ -513,15 +513,16 @@ export default function RaceSetup(): JSX.Element | null {
               <button
                 key={mode}
                 ref={(el) => { preJudgeTabRefs.current[mode] = el; }}
+                data-active={preJudgeMode === mode}
                 title={t(`racePreJudgeTooltip_${mode}`)}
                 onClick={() => setPreJudgeMode(mode)}
                 className={`relative flex-1 rounded-lg px-4 py-1.5 text-[12px] transition ${preJudgeMode === mode
-                  ? 'font-medium text-ink'
+                  ? 'font-semibold text-ink'
                   : 'text-ink-soft hover:text-ink'
                   }`}
               >
                 <span className="grid">
-                  <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">{t(`racePreJudgeMode_${mode}`)}</span>
+                  <span aria-hidden className="invisible whitespace-nowrap font-semibold [grid-area:1/1]">{t(`racePreJudgeMode_${mode}`)}</span>
                   <span className="whitespace-nowrap [grid-area:1/1]">{t(`racePreJudgeMode_${mode}`)}</span>
                 </span>
               </button>

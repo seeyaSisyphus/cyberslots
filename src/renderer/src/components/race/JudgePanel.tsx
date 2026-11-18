@@ -5,7 +5,7 @@
  *   ④c 批注 → 裁判修订（v+1）→ 定稿交给 Builder。
  */
 
-import { Check, Maximize2, PenLine, Square, X } from 'lucide-react';
+import { Check, ChevronDown, Maximize2, PenLine, Square, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { BrandHero, BrandSpinner } from '../brand';
@@ -19,7 +19,10 @@ import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS } from '../EngineIcon';
 import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
+import { CollapsibleGroup } from '../CollapsibleGroup';
 import ArtifactZoom from './ArtifactZoom';
+import ArtifactsPreview from './ArtifactsPreview';
+import { LaneZoom } from './LaneZoom';
 import RaceLane from './RaceLane';
 import { SpanElapsed } from './StageElapsed';
 import MdLink from '../MdLink';
@@ -37,40 +40,42 @@ export default function JudgePanel({ race, readOnly = false }: { race: RaceViewM
   const stopJudge = race.sessions.judge
     ? (): void => void useChatStore.getState().cancelSession(race.sessions.judge!)
     : undefined;
-  const preJudgeDetail = race.bodies?.preJudgeDetail;
   // 回看态（从电路回点裁判节点）：裁判环节已完成，最终方案只读展示，
   // 不提供采纳/批注/定稿等任何可变操作。
   if (readOnly) {
-    if (race.hasFinalPlan) return <ReviewStep race={race} readOnly />;
     return (
-      <div className="mx-auto flex min-h-0 w-full max-w-2xl flex-1 flex-col">
-        {/* 无最终方案时也要能看到初审意见 —— 它不依附于最终方案存在。 */}
-        {race.preJudgeRecommendation && <PreJudgeBanner preJudge={race.preJudgeRecommendation} detail={preJudgeDetail} />}
-        <div className="shrink-0 rounded-2xl border border-line bg-bg-panel p-5 text-center text-[12px] text-ink-faint">
-          {t('raceJudgeNoFinal')}
-        </div>
+      <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col">
+        {/* 前序参考条（含初审意见与选手方案入口）在无最终方案时同样必须可达。 */}
+        <JudgingContextStrip race={race} />
+        {race.hasFinalPlan ? (
+          <ReviewStep race={race} readOnly />
+        ) : (
+          <div className="shrink-0 rounded-2xl border border-line bg-bg-panel p-5 text-center text-[12px] text-ink-faint">
+            {t('raceJudgeNoFinal')}
+          </div>
+        )}
       </div>
     );
   }
   if (!race.adoptStrategy) return <AdoptStep race={race} />;
   if (!race.hasFinalPlan)
     return (
-      <div className="flex min-h-0 flex-1 flex-col">
-        {/* 裁判出方案窗口：初审意见同样可达（采纳后它没有消失，只是换了位置）。 */}
-        {race.preJudgeRecommendation && <PreJudgeBanner preJudge={race.preJudgeRecommendation} detail={preJudgeDetail} />}
+      <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col">
+        {/* 裁判出方案窗口：前序选手方案与初审意见收拢在顶部参考条，全高空间让给裁判泳道。 */}
+        <JudgingContextStrip race={race} />
         <Working
           race={race}
-          label={
-            race.preJudgeMode === 'auto' || race.preJudgeMode === 'designate'
-              ? t('racePreJudgeAutoWorking', { strategy: adoptStrategyLabel(t, race.adoptStrategy) })
-              : t('raceJudgeWorking', { strategy: adoptStrategyLabel(t, race.adoptStrategy) })
-          }
           onStop={stopJudge}
           onRevoke={surface.banner.showRevokeAdopt ? () => void revokeAdopt() : undefined}
         />
       </div>
     );
-  return <ReviewStep race={race} stopJudge={stopJudge} />;
+  return (
+    <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col">
+      <JudgingContextStrip race={race} />
+      <ReviewStep race={race} stopJudge={stopJudge} />
+    </div>
+  );
 }
 
 /** ④a 采纳决策：先由你定方向；对各方方案不满意可回退重跑双规划。
@@ -126,7 +131,7 @@ function AdoptStep({ race }: { race: RaceViewModel }): JSX.Element {
   }, [preJudgePreview]);
   if (preJudgeActive && isPreJudging) {
     return (
-      <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-3 rounded-2xl border border-line bg-bg-panel py-6">
+      <div className="mx-auto flex w-full max-w-3xl flex-col items-center gap-3 rounded-2xl border border-line bg-bg-panel py-6">
         <BrandHero size={48} />
         <span className="flex items-center gap-1.5 text-[12.5px] text-ink-soft">
           <span>{t('racePreJudgeReviewing')}</span>
@@ -159,7 +164,7 @@ function AdoptStep({ race }: { race: RaceViewModel }): JSX.Element {
   // auto 模式下 banner 为只读（不可采纳/忽略，AI 已自动采纳）。
   const isAutoMode = race.preJudgeMode === 'auto';
   return (
-    <div className="mx-auto min-h-0 w-full max-w-2xl overflow-y-auto rounded-2xl border border-line bg-bg-panel p-5">
+    <div className="mx-auto min-h-0 w-full max-w-3xl overflow-y-auto rounded-2xl border border-line bg-bg-panel p-5">
       <div className="mb-1 flex items-baseline gap-2 text-[14px] font-semibold">
         {t('raceAdoptTitle')}
         {judge && (
@@ -299,6 +304,111 @@ function PreJudgeBanner({
   );
 }
 
+/** 已采纳后顶部单行参考条：把选手方案芯片、AI 初审结论摘要、全文放大与内联双栏对比
+ *  收拢进同一条 max-w-3xl 轻质中性栏，释放下方主区给裁判泳道或最终方案。 */
+function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | null {
+  const t = useT();
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [preJudgeZoom, setPreJudgeZoom] = useState(false);
+  const [zoomRacerPlan, setZoomRacerPlan] = useState<{ letter: string; text: string } | null>(null);
+
+  const art = race.bodies?.artifacts ?? {};
+  const racers = (
+    [
+      { role: 'racerA' as const, letter: 'A', plan: art.planA, rebuttal: art.rebuttalA },
+      { role: 'racerB' as const, letter: 'B', plan: art.planB, rebuttal: art.rebuttalB },
+      { role: 'racerC' as const, letter: 'C', plan: art.planC, rebuttal: art.rebuttalC },
+    ] as const
+  ).filter((r) => !!race.roles[r.role] && !race.eliminated.includes(r.role));
+  const planChips = racers.filter((r): r is (typeof racers)[number] & { plan: string } => Boolean(r.plan));
+  const hasAnyArtifact = racers.some((r) => Boolean(r.plan || r.rebuttal));
+  const preJudge = race.preJudgeRecommendation;
+  const preJudgeDetail = race.bodies?.preJudgeDetail;
+  if (!hasAnyArtifact && !preJudge) return null;
+
+  return (
+    <>
+      <div className="mb-3 flex shrink-0 items-center gap-2 rounded-xl border border-line bg-bg-panel px-3 py-2 text-[12px]">
+        {!preJudge && (
+          <span className="shrink-0 text-[11.5px] text-ink-faint">{t('raceRacerRefLabel')}</span>
+        )}
+        {planChips.length > 0 && (
+          <div className="flex shrink-0 items-center gap-1">
+            {planChips.map((r) => (
+              <button
+                key={r.role}
+                type="button"
+                onClick={() => setZoomRacerPlan({ letter: r.letter, text: r.plan })}
+                className="rounded-md border border-line bg-bg-input px-2 py-0.5 text-[11px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              >
+                {t('raceRacerPlanChip', { letter: r.letter })}
+              </button>
+            ))}
+          </div>
+        )}
+        {planChips.length > 0 && preJudge && <span className="h-3.5 w-px shrink-0 bg-line" aria-hidden />}
+        {preJudge && (
+          <span className="min-w-0 flex-1 truncate text-ink-soft">
+            <span className="mr-1 text-[12px]" aria-hidden>⚡</span>
+            <span className="font-medium text-ink">{t('racePreJudgeRecommend')}：</span>
+            {adoptStrategyLabel(t, preJudge.strategy)}
+            {preJudge.summary && <span className="text-ink-faint"> · {preJudge.summary}</span>}
+          </span>
+        )}
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          {preJudge && (
+            <Tip content={t('racePreJudgeExpandTitle')}>
+              <button
+                type="button"
+                onClick={() => setPreJudgeZoom(true)}
+                className="shrink-0 rounded-lg border border-line bg-bg-input px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              >
+                {t('racePreJudgeExpand')}
+              </button>
+            </Tip>
+          )}
+          {hasAnyArtifact && (
+            <button
+              type="button"
+              aria-expanded={compareOpen}
+              onClick={() => setCompareOpen((v) => !v)}
+              className="flex shrink-0 items-center gap-1 rounded-lg border border-line bg-bg-input px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              <span>{t(compareOpen ? 'raceCompareToggleClose' : 'raceCompareToggleOpen')}</span>
+              <ChevronDown size={12} className={`transition-transform ${compareOpen ? 'rotate-180' : ''}`} />
+            </button>
+          )}
+        </div>
+      </div>
+      {hasAnyArtifact && (
+        <div className="shrink-0" aria-hidden={!compareOpen}>
+          <CollapsibleGroup expanded={compareOpen}>
+            <div className="pb-3">
+              <div className="flex h-[36vh] min-h-[200px] overflow-hidden">
+                <ArtifactsPreview race={race} fill compact />
+              </div>
+            </div>
+          </CollapsibleGroup>
+        </div>
+      )}
+      {preJudgeZoom && preJudge && (
+        <ArtifactZoom
+          title={t('racePreJudgeDetailTitle')}
+          text={preJudgeDetail || preJudge.summary}
+          onClose={() => setPreJudgeZoom(false)}
+        />
+      )}
+      {zoomRacerPlan && (
+        <ArtifactZoom
+          title={t('raceZoomPlanTitle', { letter: zoomRacerPlan.letter })}
+          text={zoomRacerPlan.text}
+          onClose={() => setZoomRacerPlan(null)}
+        />
+      )}
+    </>
+  );
+}
+
 /** ④c 方案评审：批注修订循环 + 定稿。 */
 function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceViewModel; stopJudge?: () => void; readOnly?: boolean }): JSX.Element {
   const t = useT();
@@ -316,6 +426,7 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceViewModel
   const [zoomed, setZoomed] = useState(false);
   const error = race.error;
   const finalPlanText = race.bodies?.finalPlan ?? '';
+  const annotations = race.bodies?.annotations ?? [];
   useEffect(() => {
     if (race.finalPlanVersion !== seenVersion) {
       setSeenVersion(race.finalPlanVersion);
@@ -326,18 +437,41 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceViewModel
     if (error) setPending(null);
   }, [error]);
 
+  if (pending) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col">
+        {annotations.length > 0 && (
+          <div className="mb-3 flex shrink-0 items-center justify-between gap-2 rounded-r-lg border-l-2 border-warn bg-bg-input px-3 py-2 text-[12px] text-ink-soft">
+            <span className="min-w-0 truncate">
+              {t('raceRecentAnnotation', { note: annotations[annotations.length - 1] ?? '' })}
+            </span>
+            {finalPlanText && (
+              <button
+                type="button"
+                onClick={() => setZoomed(true)}
+                className="shrink-0 rounded-md border border-line bg-bg-panel px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              >
+                {t('raceViewPrevPlan', { v: race.finalPlanVersion })}
+              </button>
+            )}
+          </div>
+        )}
+        <Working race={race} revising onStop={stopJudge} />
+        {zoomed && finalPlanText && (
+          <ArtifactZoom
+            title={t('raceJudgePlanTitle', { v: race.finalPlanVersion })}
+            text={finalPlanText}
+            onClose={() => setZoomed(false)}
+          />
+        )}
+      </div>
+    );
+  }
+
   return (
-    <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col">
-      {/* AI 初审意见（只读）：评审关口与回看关口都必须可达 —— 采纳后它不再是
-          「待决策提示」而是本场产出物之一（桌面此前只有 AdoptStep 有入口，
-          一采纳就再也看不到，2026-09-30 用户报障）。 */}
-      {race.preJudgeRecommendation && (
-        <PreJudgeBanner preJudge={race.preJudgeRecommendation} detail={race.bodies?.preJudgeDetail} />
-      )}
-      {/* 最终方案卡：header 固定，方案内容区内滚（占满剩余高度）。仅批注
-          修订（revise）窗口渲染：revise 是增量改，旧方案保留作基准；重新
-          出方案由主进程作废旧方案 + 权威快照驱动，本组件整体切走，旧方案
-          不再常驻误导。 */}
+    <div className="flex min-h-0 flex-1 flex-col">
+      {/* 最终方案卡：header 固定，方案内容区内滚（占满剩余高度）。仅非修订窗口
+          渲染：revise 期间由全高裁判泳道承担主视觉，保留「查看 vN」按需弹窗。 */}
       <div className="flex min-h-0 flex-1 flex-col rounded-2xl border border-line bg-bg-panel p-5">
         <div className="mb-2 flex shrink-0 items-center gap-2">
           <span className="text-[14px] font-semibold">{t('raceFinalPlan')}</span>
@@ -376,9 +510,7 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceViewModel
         </div>
       )}
 
-      {pending ? (
-        <Working race={race} label={t('raceJudgeRevising')} onStop={stopJudge} />
-      ) : readOnly ? null : (
+      {readOnly ? null : (
         <div className="mt-4 shrink-0">
           <textarea
             value={note}
@@ -424,75 +556,119 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceViewModel
   );
 }
 
-/** 裁判工作中：精简操作行 + 裁判会话实时输出泳道（复用 RaceLane，
- *  思考/工具/正文流与选手泳道同款）——裁判不再黑盒。 */
+/** 裁判工作中：直接由裁判泳道 RaceLane 承载实时输出流（采纳策略胶囊与
+ *  重选/中止/调参/放大全量收归泳道头），消灭独立白卡与双重 loading。 */
 function Working({
   race,
-  label,
+  revising = false,
   onStop,
   onRevoke,
 }: {
   race: RaceViewModel;
-  label: string;
+  revising?: boolean;
   onStop?: () => void;
   onRevoke?: () => void;
 }): JSX.Element {
   const t = useT();
   const modelLabel = useEngineModelLabel();
   const openTune = useRaceStore((s) => s.openTune);
+  const [zoomLane, setZoomLane] = useState(false);
   const sessionId = race.sessions.judge;
   const cancelling = useChatStore((s) => (sessionId ? !!s.cancelling[sessionId] : false));
   const cfg = race.roles.judge;
   const subtitle = cfg
     ? `${ENGINE_LABELS[cfg.engine]} · ${modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel')}${cfg.effort ? ` · ${cfg.effort}` : ''}`
     : '';
-  return (
-    <div className="mx-auto mt-4 flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-1">
-      <div className="flex shrink-0 items-center justify-center gap-3 rounded-2xl border border-line bg-bg-panel px-4 py-2.5 text-[13px] text-ink-soft">
-        <BrandSpinner size={13} color="var(--accent)" />
-        {label}
-        {!race.interrupted && <TuneEntryButton onClick={openTune} compact />}
-        {onRevoke && (
-          <Tip content={t('raceRevokeWorkingTitle')}>
-          <button
-            onClick={onRevoke}
-            className="flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-[12px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-          >
-            {t('raceReselectStrategy')}
-          </button>
-          </Tip>
-        )}
-        {onStop && (
-          <Tip content={cancelling ? t('stopping') : t('raceStopJudgeTitle')}>
-          <button
-            disabled={cancelling}
-            onClick={onStop}
-            className="flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-[12px] text-ink-faint transition hover:border-err hover:text-err disabled:opacity-40"
-          >
-            {cancelling ? <BrandSpinner size={11} color="var(--accent)" /> : <Square size={10} fill="currentColor" />} {t('raceCancel')}
-          </button>
-          </Tip>
-        )}
+  const strategyName = race.adoptStrategy ? adoptStrategyLabel(t, race.adoptStrategy) : '';
+  const badgeText = revising
+    ? t('raceJudgeRevisingBadge')
+    : race.preJudgeMode === 'auto'
+      ? t('raceJudgeAutoAdoptedBadge', { strategy: strategyName })
+      : t('raceStrategyLabel', { strategy: strategyName });
+  const headerTag = (
+    <span className="inline-flex max-w-full items-center truncate rounded-md border border-line bg-bg-panel px-2 py-0.5 text-[11px] font-normal text-ink-soft">
+      <span className="truncate">{badgeText}</span>
+    </span>
+  );
+  const headerExtra = onRevoke ? (
+    <Tip content={t('raceRevokeWorkingTitle')}>
+      <button
+        type="button"
+        onClick={onRevoke}
+        className="mr-0.5 flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+      >
+        {t('raceReselectStrategy')}
+      </button>
+    </Tip>
+  ) : undefined;
+
+  if (!sessionId) {
+    return (
+      <div className="flex flex-col items-center gap-2.5 rounded-2xl border border-line bg-bg-panel py-8 text-[12px] text-ink-faint">
+        <BrandHero size={48} />
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <span>{t('raceJudgeCreating')}</span>
+          {headerTag}
+        </div>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {!race.interrupted && <TuneEntryButton onClick={openTune} compact />}
+          {onRevoke && (
+            <Tip content={t('raceRevokeWorkingTitle')}>
+              <button
+                type="button"
+                onClick={onRevoke}
+                className="flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-[12px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                {t('raceReselectStrategy')}
+              </button>
+            </Tip>
+          )}
+          {onStop && (
+            <Tip content={cancelling ? t('stopping') : t('raceStopJudgeTitle')}>
+              <button
+                type="button"
+                disabled={cancelling}
+                onClick={onStop}
+                className="flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-[12px] text-ink-faint transition hover:border-err hover:text-err disabled:opacity-40"
+              >
+                {cancelling ? <BrandSpinner size={11} color="var(--accent)" /> : <Square size={10} fill="currentColor" />} {t('raceCancel')}
+              </button>
+            </Tip>
+          )}
+        </div>
       </div>
-      {/* 裁判过程直播：占满剩余高度内滚（fill），不撑出容器级滚动条；
-          会话未建好前给大场面等待（按规范用 BrandHero） */}
-      {sessionId ? (
-        <RaceLane
+    );
+  }
+
+  return (
+    <>
+      <RaceLane
+        title={t('raceRoleJudge')}
+        badge="⚖"
+        subtitle={subtitle}
+        sessionId={sessionId}
+        tone="neutral"
+        running={!race.interrupted}
+        fill
+        finished={false}
+        headerTag={headerTag}
+        headerExtra={headerExtra}
+        onStop={onStop}
+        onTune={race.interrupted ? undefined : openTune}
+        onZoom={() => setZoomLane(true)}
+      />
+      {zoomLane && (
+        <LaneZoom
           title={t('raceRoleJudge')}
           badge="⚖"
           subtitle={subtitle}
           sessionId={sessionId}
           tone="neutral"
-          running
-          fill
+          running={!race.interrupted}
           finished={false}
+          onClose={() => setZoomLane(false)}
         />
-      ) : (
-        <div className="flex flex-col items-center gap-2 rounded-xl border border-line bg-bg-panel py-8 text-[12px] text-ink-faint">
-          <BrandHero size={48} />
-          {t('raceJudgeCreating')}
-        </div>
       )}
-    </div>
+    </>
   );
 }

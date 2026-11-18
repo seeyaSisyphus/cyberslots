@@ -26,11 +26,47 @@ export interface RawTokenBuckets {
   output?: number;
 }
 
-/** 已归一的三元组：`inputTokens` 含缓存，`cachedInputTokens` 是其子集。 */
-export interface UsageBreakdown {
+declare const USAGE_KIND_BRAND: unique symbol;
+
+/** 已归一的三元组增量：`inputTokens` 含缓存，`cachedInputTokens` 是其子集。
+ *  与 `CumulativeUsageSnapshot` 通过品牌字面量隔离，禁止混加或反向差分。 */
+export interface NormalizedUsageDelta {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  readonly [USAGE_KIND_BRAND]?: 'delta';
+}
+
+export type UsageBreakdown = NormalizedUsageDelta;
+
+/** 进程级累计计数快照（如 Claude `result.modelUsage` / Codex `totalBreakdown` / OpenCode 累计水位）：
+ *  只可喂入 `diffCumulative` / `settleUsageFromSnapshotsWithProfile` 或用 `addCumulativeDelta` 推进基线，
+ *  严禁直接当成增量丢进 `addBreakdown`。 */
+export interface CumulativeUsageSnapshot {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  readonly [USAGE_KIND_BRAND]: 'cumulative';
+}
+
+export function cumulativeOf(
+  inputTokens: number,
+  cachedInputTokens: number,
+  outputTokens: number,
+): CumulativeUsageSnapshot {
+  return { inputTokens, cachedInputTokens, outputTokens } as CumulativeUsageSnapshot;
+}
+
+function toCumulativeSnapshot(b: {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+}): CumulativeUsageSnapshot {
+  return cumulativeOf(
+    Math.max(0, Math.round(b.inputTokens)),
+    Math.max(0, Math.round(b.cachedInputTokens)),
+    Math.max(0, Math.round(b.outputTokens)),
+  );
 }
 
 export interface UsageInFlightSnapshot {
@@ -66,6 +102,10 @@ export function isZeroBreakdown(b: UsageBreakdown | undefined): boolean {
   return !b || (b.inputTokens === 0 && b.cachedInputTokens === 0 && b.outputTokens === 0);
 }
 
+export function isZeroCumulative(c: CumulativeUsageSnapshot | undefined): boolean {
+  return !c || (c.inputTokens === 0 && c.cachedInputTokens === 0 && c.outputTokens === 0);
+}
+
 export function addBreakdown(a: UsageBreakdown | undefined, b: UsageBreakdown | undefined): UsageBreakdown {
   if (!a) return b ? { ...b } : { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
   if (!b) return { ...a };
@@ -85,15 +125,44 @@ export function diffBreakdown(a: UsageBreakdown, b: UsageBreakdown): UsageBreakd
 }
 
 export function diffCumulative(
-  prev: UsageBreakdown | undefined,
-  cur: UsageBreakdown,
+  prev: CumulativeUsageSnapshot | undefined,
+  cur: CumulativeUsageSnapshot,
   supportsNegativeResetDetection = true,
-): UsageBreakdown {
-  if (!prev) return cur;
-  if (supportsNegativeResetDetection && cur.inputTokens < prev.inputTokens && cur.outputTokens < prev.outputTokens) {
-    return cur;
+): NormalizedUsageDelta {
+  if (!prev) {
+    return {
+      inputTokens: cur.inputTokens,
+      cachedInputTokens: cur.cachedInputTokens,
+      outputTokens: cur.outputTokens,
+    };
   }
-  return diffBreakdown(cur, prev);
+  if (supportsNegativeResetDetection && cur.inputTokens < prev.inputTokens && cur.outputTokens < prev.outputTokens) {
+    return {
+      inputTokens: cur.inputTokens,
+      cachedInputTokens: cur.cachedInputTokens,
+      outputTokens: cur.outputTokens,
+    };
+  }
+  return diffBreakdown(cur as unknown as UsageBreakdown, prev as unknown as UsageBreakdown);
+}
+
+export function addCumulativeDelta(
+  base: CumulativeUsageSnapshot | undefined,
+  delta: NormalizedUsageDelta | undefined,
+): CumulativeUsageSnapshot {
+  const b = addBreakdown(base as unknown as UsageBreakdown | undefined, delta);
+  return toCumulativeSnapshot(b);
+}
+
+export function seedCumulativeBeforeDelta(
+  total: CumulativeUsageSnapshot,
+  delta: NormalizedUsageDelta,
+): CumulativeUsageSnapshot {
+  return cumulativeOf(
+    Math.max(0, total.inputTokens - delta.inputTokens),
+    Math.max(0, total.cachedInputTokens - delta.cachedInputTokens),
+    Math.max(0, total.outputTokens - delta.outputTokens),
+  );
 }
 
 export function normalizeBreakdown(b: UsageBreakdown): UsageBreakdown {
@@ -111,6 +180,10 @@ export function bucketsToBreakdown(raw: RawTokenBuckets, rawInputIncludesCache =
     cachedInputTokens: cacheRead,
     outputTokens: raw.output ?? 0,
   });
+}
+
+export function bucketsToCumulative(raw: RawTokenBuckets, rawInputIncludesCache = false): CumulativeUsageSnapshot {
+  return toCumulativeSnapshot(bucketsToBreakdown(raw, rawInputIncludesCache));
 }
 
 export function estimateTokens(chars: number): number {
@@ -197,9 +270,9 @@ export function snapshotFromBreakdown(
 }
 
 export function settleUsageFromSnapshotsWithProfile(
-  latestTotalUsage: UsageBreakdown | undefined,
+  latestTotalUsage: CumulativeUsageSnapshot | undefined,
   lastTurnUsage: UsageInfo | undefined,
-  baseline: UsageBreakdown | undefined,
+  baseline: CumulativeUsageSnapshot | undefined,
   apiCalls: number,
   profile: Pick<UsageKernelProfile, 'supportsNegativeResetDetection'> = DEFAULT_USAGE_KERNEL_PROFILE,
 ): UsageInfo | undefined {
@@ -233,6 +306,26 @@ export interface ModelCreditEntry {
   readonly calls: number;
 }
 
+export interface TurnUsageSlot {
+  readonly acc: UsageBreakdown | undefined;
+  readonly calls: number;
+  readonly callsEstimated: boolean;
+  readonly toolCalls: number;
+  readonly models: Readonly<Record<string, ModelCreditEntry>>;
+  readonly held: UsageBreakdown | undefined;
+  readonly heldCalls: number;
+  readonly heldCallsEstimated: boolean;
+  readonly heldModels: Readonly<Record<string, ModelCreditEntry>>;
+  readonly inFlight: UsageBreakdown | undefined;
+  readonly inFlightCalls: number;
+  readonly inFlightModels: Readonly<Record<string, ModelCreditEntry>>;
+  readonly turnBaseCumulative: CumulativeUsageSnapshot | undefined;
+  readonly lastTurnSnapshot: UsageInfo | undefined;
+  readonly compactBeforeUsed: number | undefined;
+  readonly observedChars: number;
+  readonly observedDedupToolCalls: number;
+}
+
 export interface UsageKernelState {
   readonly acc: UsageBreakdown | undefined;
   readonly calls: number;
@@ -251,15 +344,17 @@ export interface UsageKernelState {
   readonly backgroundCallsEstimated: boolean;
   readonly backgroundModels: Readonly<Record<string, ModelCreditEntry>>;
   readonly backgroundDurationMs: number;
-  readonly cumulativeBaselines: Readonly<Record<string, UsageBreakdown>>;
-  readonly latestTotalCumulative: UsageBreakdown | undefined;
-  readonly turnBaseCumulative: UsageBreakdown | undefined;
+  readonly cumulativeBaselines: Readonly<Record<string, CumulativeUsageSnapshot>>;
+  readonly latestTotalCumulative: CumulativeUsageSnapshot | undefined;
+  readonly turnBaseCumulative: CumulativeUsageSnapshot | undefined;
   readonly lastTurnSnapshot: UsageInfo | undefined;
   readonly contextUsed: number | undefined;
   readonly contextMax: number | undefined;
   readonly compactBeforeUsed: number | undefined;
   readonly observedChars: number;
   readonly observedDedupToolCalls: number;
+  readonly turnSlots?: Readonly<Record<number, TurnUsageSlot>>;
+  readonly settledTurnIds?: readonly number[];
   readonly lastUpdatedAtMs: number;
 }
 
@@ -273,6 +368,7 @@ export type UsageKernelSignal =
   | {
       readonly kind: 'usage.control';
       readonly op: 'turn-started';
+      readonly turnId?: number;
       readonly preserveHeld?: boolean;
       readonly clearBaseline?: boolean;
       readonly atMs?: number;
@@ -280,17 +376,20 @@ export type UsageKernelSignal =
   | {
       readonly kind: 'usage.control';
       readonly op: 'reset-turn';
+      readonly turnId?: number;
       readonly preserveHeld?: boolean;
       readonly atMs?: number;
     }
   | {
       readonly kind: 'usage.control';
       readonly op: 'clear-in-flight';
+      readonly turnId?: number;
       readonly atMs?: number;
     }
   | {
       readonly kind: 'usage.control';
       readonly op: 'take-held';
+      readonly turnId?: number;
       readonly atMs?: number;
     }
   | {
@@ -313,12 +412,14 @@ export type UsageKernelSignal =
   | {
       readonly kind: 'usage.control';
       readonly op: 'set-snapshot-fallback';
+      readonly turnId?: number;
       readonly snapshot: UsageInfo | undefined;
       readonly atMs?: number;
     }
   | {
       readonly kind: 'usage.control';
       readonly op: 'compact-guard';
+      readonly turnId?: number;
       readonly beforeUsed: number | undefined;
       readonly atMs?: number;
     }
@@ -338,6 +439,7 @@ export type UsageKernelSignal =
   | {
       readonly kind: 'usage.control';
       readonly op: 'turn-settled';
+      readonly turnId?: number;
       readonly takeHeld?: boolean;
       readonly apiCalls?: number;
       readonly apiCallsEstimated?: boolean;
@@ -381,8 +483,77 @@ export function createInitialUsageState(): UsageKernelState {
     compactBeforeUsed: undefined,
     observedChars: 0,
     observedDedupToolCalls: 0,
+    turnSlots: undefined,
+    settledTurnIds: undefined,
     lastUpdatedAtMs: 0,
   };
+}
+
+const EMPTY_TURN_SLOT: TurnUsageSlot = {
+  acc: undefined,
+  calls: 0,
+  callsEstimated: false,
+  toolCalls: 0,
+  models: {},
+  held: undefined,
+  heldCalls: 0,
+  heldCallsEstimated: false,
+  heldModels: {},
+  inFlight: undefined,
+  inFlightCalls: 0,
+  inFlightModels: {},
+  turnBaseCumulative: undefined,
+  lastTurnSnapshot: undefined,
+  compactBeforeUsed: undefined,
+  observedChars: 0,
+  observedDedupToolCalls: 0,
+};
+
+const MAX_SETTLED_USAGE_TURNS = 64;
+
+function extractTurnSlot(s: UsageKernelState): TurnUsageSlot {
+  return {
+    acc: s.acc,
+    calls: s.calls,
+    callsEstimated: s.callsEstimated,
+    toolCalls: s.toolCalls,
+    models: s.models,
+    held: s.held,
+    heldCalls: s.heldCalls,
+    heldCallsEstimated: s.heldCallsEstimated,
+    heldModels: s.heldModels,
+    inFlight: s.inFlight,
+    inFlightCalls: s.inFlightCalls,
+    inFlightModels: s.inFlightModels,
+    turnBaseCumulative: s.turnBaseCumulative,
+    lastTurnSnapshot: s.lastTurnSnapshot,
+    compactBeforeUsed: s.compactBeforeUsed,
+    observedChars: s.observedChars,
+    observedDedupToolCalls: s.observedDedupToolCalls,
+  };
+}
+
+function projectTurnSlot(s: UsageKernelState, slot: TurnUsageSlot): UsageKernelState {
+  return {
+    ...s,
+    ...slot,
+    turnSlots: undefined,
+    settledTurnIds: undefined,
+  };
+}
+
+function appendSettledTurnId(list: readonly number[] | undefined, turnId: number): readonly number[] {
+  const filtered = (list ?? []).filter((id) => id !== turnId);
+  const next = [...filtered, turnId];
+  while (next.length > MAX_SETTLED_USAGE_TURNS) next.shift();
+  return next;
+}
+
+function stripTurnIdFromSignal(signal: UsageKernelSignal): UsageKernelSignal {
+  if (!('turnId' in signal) || signal.turnId === undefined) return signal;
+  const copy = { ...signal } as Record<string, unknown>;
+  delete copy.turnId;
+  return copy as UsageKernelSignal;
 }
 
 function creditModelMap(
@@ -491,26 +662,37 @@ function applySlotCredit(
 
 export function selectInFlightUsageSnapshot(
   state: UsageKernelState,
-  opts?: { includeHeld?: boolean; profile?: UsageKernelProfile },
+  opts?: { includeHeld?: boolean; profile?: UsageKernelProfile; turnId?: number },
 ): UsageInFlightSnapshot | null {
+  let effective = state;
+  if (opts?.turnId !== undefined) {
+    const slot = state.turnSlots?.[opts.turnId];
+    if (slot) effective = projectTurnSlot(state, slot);
+    else if (
+      state.settledTurnIds?.includes(opts.turnId) ||
+      (state.turnSlots !== undefined && Object.keys(state.turnSlots).length > 0)
+    ) {
+      return null;
+    }
+  }
   const withHeld = opts?.includeHeld !== false;
-  let total = addBreakdown(addBreakdown(state.acc, withHeld ? state.held : undefined), state.inFlight);
-  let calls = state.calls + (withHeld ? state.heldCalls : 0) + state.inFlightCalls;
+  let total = addBreakdown(addBreakdown(effective.acc, withHeld ? effective.held : undefined), effective.inFlight);
+  let calls = effective.calls + (withHeld ? effective.heldCalls : 0) + effective.inFlightCalls;
   const segLists: Array<ReadonlyArray<{ model: string; breakdown: UsageBreakdown | undefined; calls?: number }>> = [
-    entriesOfModelMap(state.models),
-    ...(withHeld ? [entriesOfModelMap(state.heldModels)] : []),
-    entriesOfModelMap(state.inFlightModels),
+    entriesOfModelMap(effective.models),
+    ...(withHeld ? [entriesOfModelMap(effective.heldModels)] : []),
+    entriesOfModelMap(effective.inFlightModels),
   ];
-  if (isZeroBreakdown(total) && state.latestTotalCumulative && state.turnBaseCumulative) {
+  if (isZeroBreakdown(total) && effective.latestTotalCumulative && effective.turnBaseCumulative) {
     const supportsReset = opts?.profile?.supportsNegativeResetDetection ?? true;
     total = addBreakdown(
-      normalizeBreakdown(diffCumulative(state.turnBaseCumulative, state.latestTotalCumulative, supportsReset)),
-      withHeld ? state.held : undefined,
+      normalizeBreakdown(diffCumulative(effective.turnBaseCumulative, effective.latestTotalCumulative, supportsReset)),
+      withHeld ? effective.held : undefined,
     );
-    calls = state.calls + (withHeld ? state.heldCalls : 0);
+    calls = effective.calls + (withHeld ? effective.heldCalls : 0);
   }
   const segs = modelSegments(mergeModelEntries(segLists));
-  return snapshotFromBreakdown(total, calls, state.contextUsed, segs, state.toolCalls);
+  return snapshotFromBreakdown(total, calls, effective.contextUsed, segs, effective.toolCalls);
 }
 
 export function selectFinishTurnUsage(
@@ -593,12 +775,177 @@ export function selectBackgroundPoolUsage(state: UsageKernelState): UsageInfo | 
   return state.backgroundDurationMs > 0 ? { ...u, durationMs: state.backgroundDurationMs } : u;
 }
 
+function reduceSettledOrOrphanSample(
+  state: UsageKernelState,
+  signal: Extract<UsageKernelSignal, { kind: 'usage.sample' }>,
+  profile: UsageKernelProfile,
+  nowMs: number,
+): UsageKernelStepResult {
+  const withTime = (next: UsageKernelState): UsageKernelState =>
+    next.lastUpdatedAtMs === nowMs ? next : { ...next, lastUpdatedAtMs: nowMs };
+  const nb = resolveSignalBreakdown(signal, profile);
+  const calls = signal.calls ?? 0;
+  if (signal.lane === 'subagent') {
+    if (profile.foldSubagentIntoParent === false) return { state: withTime(state), frames: [] };
+    return {
+      state: withTime(
+        applySlotCredit(state, 'background', nb, {
+          calls,
+          callsEstimated: signal.callsEstimated,
+          model: signal.model,
+        }),
+      ),
+      frames: [],
+    };
+  }
+  if (signal.lane === 'main-cumulative' && nb) {
+    const cumNb = toCumulativeSnapshot(nb);
+    const modelKey = signal.model ?? '__total__';
+    if (signal.origin === 'resume-seed') {
+      return {
+        state: withTime({
+          ...state,
+          cumulativeBaselines: { ...state.cumulativeBaselines, [modelKey]: cumNb },
+          latestTotalCumulative: modelKey === '__total__' ? cumNb : state.latestTotalCumulative,
+        }),
+        frames: [],
+      };
+    }
+    const delta = diffCumulative(state.cumulativeBaselines[modelKey], cumNb, profile.supportsNegativeResetDetection);
+    let next: UsageKernelState = {
+      ...state,
+      cumulativeBaselines: { ...state.cumulativeBaselines, [modelKey]: cumNb },
+      latestTotalCumulative: modelKey === '__total__' ? cumNb : state.latestTotalCumulative,
+    };
+    if (!isZeroBreakdown(delta) || calls > 0) {
+      next = applySlotCredit(next, 'background', delta, {
+        calls,
+        callsEstimated: signal.callsEstimated,
+        model: signal.model,
+      });
+    }
+    return { state: withTime(next), frames: [] };
+  }
+  if (signal.lane === 'main-step' && signal.mode !== 'in-flight') {
+    return {
+      state: withTime(
+        applySlotCredit(state, 'background', nb, {
+          calls,
+          callsEstimated: signal.callsEstimated,
+          model: signal.model,
+        }),
+      ),
+      frames: [],
+    };
+  }
+  return { state: withTime(state), frames: [] };
+}
+
+function reduceTurnScopedSignal(
+  state: UsageKernelState,
+  signal: UsageKernelSignal & { readonly turnId: number },
+  profile: UsageKernelProfile,
+  clockMs: number,
+): UsageKernelStepResult {
+  const nowMs = signal.atMs ?? clockMs;
+  const turnId = signal.turnId;
+  const withTime = (next: UsageKernelState): UsageKernelState =>
+    next.lastUpdatedAtMs === nowMs ? next : { ...next, lastUpdatedAtMs: nowMs };
+
+  if (signal.kind === 'usage.control') {
+    if (signal.op === 'turn-started' || signal.op === 'reset-turn') {
+      const keepHeld = signal.preserveHeld === true;
+      const clearBase = signal.op === 'turn-started' && signal.clearBaseline === true;
+      const curSlot = state.turnSlots?.[turnId];
+      const nextSlot: TurnUsageSlot = {
+        ...EMPTY_TURN_SLOT,
+        ...(keepHeld && curSlot
+          ? {
+              held: curSlot.held,
+              heldCalls: curSlot.heldCalls,
+              heldCallsEstimated: curSlot.heldCallsEstimated,
+              heldModels: curSlot.heldModels,
+            }
+          : {}),
+        turnBaseCumulative: clearBase ? undefined : state.latestTotalCumulative,
+      };
+      const nextSettled = state.settledTurnIds?.filter((id) => id !== turnId);
+      return {
+        state: withTime({
+          ...state,
+          turnSlots: { ...state.turnSlots, [turnId]: nextSlot },
+          settledTurnIds: nextSettled && nextSettled.length > 0 ? nextSettled : undefined,
+        }),
+        frames: [],
+      };
+    }
+
+    if (signal.op === 'turn-settled') {
+      const slot = state.turnSlots?.[turnId] ?? EMPTY_TURN_SLOT;
+      const view = projectTurnSlot(state, slot);
+      const settledUsage = selectFinishTurnUsage(view, profile, {
+        takeHeld: signal.takeHeld !== false,
+        apiCalls: signal.apiCalls,
+        apiCallsEstimated: signal.apiCallsEstimated,
+        fallbackSnapshot: signal.fallbackSnapshot,
+        compactBeforeUsed: signal.compactBeforeUsed,
+      });
+      const restSlots = { ...state.turnSlots };
+      delete restSlots[turnId];
+      const hasSlots = Object.keys(restSlots).length > 0;
+      return {
+        state: withTime({
+          ...state,
+          turnSlots: hasSlots ? restSlots : undefined,
+          settledTurnIds: appendSettledTurnId(state.settledTurnIds, turnId),
+        }),
+        frames: [],
+        settledUsage,
+      };
+    }
+  } else {
+    if (signal.lane === 'background-pool' || signal.lane === 'context-pressure') {
+      return reduceUsageKernel(state, stripTurnIdFromSignal(signal), profile, clockMs);
+    }
+    const openSlot = state.turnSlots?.[turnId];
+    const isSettled = state.settledTurnIds?.includes(turnId) === true;
+    const hasAnySlots = state.turnSlots !== undefined && Object.keys(state.turnSlots).length > 0;
+    if (!openSlot && (isSettled || hasAnySlots)) {
+      return reduceSettledOrOrphanSample(state, signal, profile, nowMs);
+    }
+  }
+
+  const targetSlot = state.turnSlots?.[turnId];
+  if (!targetSlot) {
+    return reduceUsageKernel(state, stripTurnIdFromSignal(signal), profile, clockMs);
+  }
+  const view = projectTurnSlot(state, targetSlot);
+  const res = reduceUsageKernel(view, stripTurnIdFromSignal(signal), profile, clockMs);
+  const rootSlots = extractTurnSlot(state);
+  return {
+    ...res,
+    state: {
+      ...res.state,
+      ...rootSlots,
+      turnSlots: { ...state.turnSlots, [turnId]: extractTurnSlot(res.state) },
+      settledTurnIds: state.settledTurnIds,
+    },
+  };
+}
+
 export function reduceUsageKernel(
   state: UsageKernelState,
   signal: UsageKernelSignal,
   profile: UsageKernelProfile,
   clockMs: number,
 ): UsageKernelStepResult {
+  if (
+    'turnId' in signal &&
+    signal.turnId !== undefined &&
+    !(signal.kind === 'usage.control' && signal.op === 'background-duration')
+  ) {
+    return reduceTurnScopedSignal(state, signal as UsageKernelSignal & { readonly turnId: number }, profile, clockMs);
+  }
   const nowMs = signal.atMs ?? clockMs;
   const withTime = (next: UsageKernelState): UsageKernelState =>
     next.lastUpdatedAtMs === nowMs ? next : { ...next, lastUpdatedAtMs: nowMs };
@@ -689,7 +1036,7 @@ export function reduceUsageKernel(
             ...state,
             cumulativeBaselines: {
               ...state.cumulativeBaselines,
-              [signal.model]: normalizeBreakdown(signal.breakdown),
+              [signal.model]: toCumulativeSnapshot(normalizeBreakdown(signal.breakdown)),
             },
           }),
           frames: [],
@@ -812,22 +1159,23 @@ export function reduceUsageKernel(
 
     case 'main-cumulative': {
       if (nb) {
+        const cumNb = toCumulativeSnapshot(nb);
         const modelKey = signal.model ?? '__total__';
         if (signal.origin === 'resume-seed') {
           next = {
             ...next,
-            cumulativeBaselines: { ...next.cumulativeBaselines, [modelKey]: nb },
-            latestTotalCumulative: modelKey === '__total__' ? nb : next.latestTotalCumulative,
-            turnBaseCumulative: modelKey === '__total__' ? nb : next.turnBaseCumulative,
+            cumulativeBaselines: { ...next.cumulativeBaselines, [modelKey]: cumNb },
+            latestTotalCumulative: modelKey === '__total__' ? cumNb : next.latestTotalCumulative,
+            turnBaseCumulative: modelKey === '__total__' ? cumNb : next.turnBaseCumulative,
           };
           return { state: withTime(next), frames };
         }
         const prev = next.cumulativeBaselines[modelKey];
-        const delta = diffCumulative(prev, nb, profile.supportsNegativeResetDetection);
+        const delta = diffCumulative(prev, cumNb, profile.supportsNegativeResetDetection);
         next = {
           ...next,
-          cumulativeBaselines: { ...next.cumulativeBaselines, [modelKey]: nb },
-          latestTotalCumulative: modelKey === '__total__' ? nb : next.latestTotalCumulative,
+          cumulativeBaselines: { ...next.cumulativeBaselines, [modelKey]: cumNb },
+          latestTotalCumulative: modelKey === '__total__' ? cumNb : next.latestTotalCumulative,
         };
         if (signal.mode === 'in-flight') {
           next = applySlotCredit(next, 'in-flight', delta, { calls, model: signal.model });
@@ -943,11 +1291,12 @@ export class UsageKernelController {
     return res;
   }
 
-  snapshot(opts?: { includeHeld?: boolean }): UsageInFlightSnapshot | null {
+  snapshot(opts?: { includeHeld?: boolean; turnId?: number }): UsageInFlightSnapshot | null {
     return selectInFlightUsageSnapshot(this.state, { ...opts, profile: this.profile });
   }
 
   finish(opts?: {
+    turnId?: number;
     takeHeld?: boolean;
     apiCalls?: number;
     apiCallsEstimated?: boolean;

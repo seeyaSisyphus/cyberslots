@@ -22,7 +22,7 @@ import type { RaceGroup, RaceRepairRound } from '@shared/race';
 import type { RaceViewModel } from '@shared/raceViewModel';
 import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 
-import { RepairRoundView } from './RaceView';
+import { BuilderSection, RepairRoundView } from './RaceView';
 import { useChatStore } from '../../store/chatStore';
 
 const roots: Root[] = [];
@@ -174,3 +174,157 @@ describe('RepairRoundView · 逐轮回看', () => {
     );
     expect(c.textContent).toContain('3m 0s');
   });
+
+describe('RepairRoundView & BuilderSection · 闭环展示态与 LaneZoom 透传', () => {
+  it('RepairRoundView：未完赛（auditing/repairing）原位泳道与放大 LaneZoom 显「待审阅」无🏁；done 显「已冲线 🏁」', async () => {
+    const liveAuditingRace = makeTestRaceViewModel({
+      id: 'r1',
+      stage: 'auditing',
+      roles: { builder: { engine: 'codex', modelId: 'm' }, auditor: { engine: 'kimi', modelId: 'k3' } },
+      sessions: { builder: 'b1' },
+      repairRound: 1,
+      maxRepairRounds: 3,
+      repairHistory: [round1],
+    });
+    const cLive = await mount(<RepairRoundView race={liveAuditingRace} round={1} onPickRound={() => undefined} />);
+    expect(cLive.textContent).toContain('待审阅');
+    expect(cLive.textContent).not.toContain('已冲线');
+    expect(cLive.textContent).not.toContain('🏁');
+
+    const laneZoomBtn = cLive.querySelector('svg.lucide-maximize2')?.closest('button');
+    expect(laneZoomBtn).not.toBeNull();
+    await act(async () => {
+      laneZoomBtn!.click();
+    });
+    const overlayLive = document.querySelector('div.fixed.z-50');
+    expect(overlayLive?.textContent).toContain('待审阅');
+    expect(overlayLive?.textContent).not.toContain('已冲线');
+    expect(overlayLive?.textContent).not.toContain('🏁');
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(document.querySelector('div.fixed.z-50')).toBeNull();
+
+    const cDone = await mount(<RepairRoundView race={race({ repairRound: 1, repairHistory: [round1] })} round={1} onPickRound={() => undefined} />);
+    expect(cDone.textContent).toContain('已冲线 🏁');
+    const doneZoomBtn = cDone.querySelector('svg.lucide-maximize2')?.closest('button');
+    await act(async () => {
+      doneZoomBtn!.click();
+    });
+    expect(document.querySelector('div.fixed.z-50')?.textContent).toContain('已冲线 🏁');
+  });
+
+  it('BuilderSection：repairing 显「修复中」、auditing 显「待审阅」、done 显「已冲线 🏁」，且回看 building 而后台在 repairing 时泳道与 LaneZoom 显「待审阅」而非「已停止」', async () => {
+    const baseRoles = { builder: { engine: 'codex' as const, modelId: 'm' }, auditor: { engine: 'kimi' as const, modelId: 'k3' } };
+    useChatStore.setState({
+      sessions: [
+        {
+          id: 'b1',
+          engine: 'codex',
+          title: 'B',
+          cwd: 'C:/work',
+          chatMode: 'work',
+          modelId: 'm',
+          permissionMode: 'default',
+          planMode: false,
+          status: 'running',
+          createdAt: 1,
+          updatedAt: 1,
+          pinned: false,
+        },
+      ],
+      ui: { b1: { hydrated: true, messages: [] } },
+      activeSessionId: null,
+    } as never);
+
+    // 1) live repairing → 执行者泳道显「修复中」
+    const cRepairing = await mount(
+      <BuilderSection
+        race={makeTestRaceViewModel(
+          { id: 'r1', stage: 'repairing', roles: baseRoles, sessions: { builder: 'b1' }, repairRound: 1 },
+          {},
+          { sessionStatuses: { builder: 'running' } },
+        )}
+        hideAudit
+      />,
+    );
+    expect(cRepairing.textContent).toContain('修复中');
+    expect(cRepairing.textContent).not.toContain('已冲线');
+
+    // 2) live auditing → 执行者泳道显「待审阅」（无 🏁）
+    useChatStore.setState({
+      sessions: [
+        {
+          id: 'b1',
+          engine: 'codex',
+          title: 'B',
+          cwd: 'C:/work',
+          chatMode: 'work',
+          modelId: 'm',
+          permissionMode: 'default',
+          planMode: false,
+          status: 'idle',
+          createdAt: 1,
+          updatedAt: 1,
+          pinned: false,
+        },
+      ],
+    } as never);
+    const cAuditing = await mount(
+      <BuilderSection
+        race={makeTestRaceViewModel(
+          { id: 'r1', stage: 'auditing', roles: baseRoles, sessions: { builder: 'b1' }, repairRound: 1 },
+          {},
+          { sessionStatuses: { builder: 'idle' } },
+        )}
+        hideAudit
+      />,
+    );
+    expect(cAuditing.textContent).toContain('待审阅');
+    expect(cAuditing.textContent).not.toContain('已冲线');
+
+    // 3) 只读回看 building 而后台真实处于 repairing：原位泳道与放大 LaneZoom 均显「待审阅」，绝不谎报「已停止」
+    const cReview = await mount(
+      <BuilderSection
+        race={makeTestRaceViewModel(
+          { id: 'r1', stage: 'repairing', roles: baseRoles, sessions: { builder: 'b1' }, repairRound: 1 },
+          {},
+          { sessionStatuses: { builder: 'idle' } },
+        )}
+        review
+        hideAudit
+      />,
+    );
+    expect(cReview.textContent).toContain('待审阅');
+    expect(cReview.textContent).not.toContain('已停止');
+    expect(cReview.textContent).not.toContain('已冲线');
+    const reviewZoomBtn = cReview.querySelector('svg.lucide-maximize2')?.closest('button');
+    expect(reviewZoomBtn).not.toBeNull();
+    await act(async () => {
+      reviewZoomBtn!.click();
+    });
+    const overlayReview = document.querySelector('div.fixed.z-50');
+    expect(overlayReview?.textContent).toContain('待审阅');
+    expect(overlayReview?.textContent).not.toContain('已停止');
+    expect(overlayReview?.textContent).not.toContain('已冲线');
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+
+    // 4) stage=done → 显「已冲线 🏁」
+    const cDone = await mount(
+      <BuilderSection
+        race={makeTestRaceViewModel({
+          id: 'r1',
+          stage: 'done',
+          delivered: true,
+          roles: baseRoles,
+          sessions: { builder: 'b1' },
+          repairRound: 1,
+        })}
+        hideAudit
+      />,
+    );
+    expect(cDone.textContent).toContain('已冲线 🏁');
+  });
+});

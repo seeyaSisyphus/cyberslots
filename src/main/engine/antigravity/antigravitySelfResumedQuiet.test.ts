@@ -13,15 +13,17 @@ import { SelfResumedQuiet, type QuietScheduler, type QuietTimer } from './antigr
 function fakeScheduler() {
   const pending = new Map<QuietTimer, () => void>();
   const captured: Array<() => void> = [];
+  const delays: number[] = [];
   let seq = 0;
   const scheduler: QuietScheduler = {
-    set: (fn) => {
+    set: (fn, ms) => {
       const timer: QuietTimer & { id: number } = {
         id: ++seq,
         unref: () => undefined,
       };
       pending.set(timer, fn);
       captured.push(fn);
+      delays.push(ms);
       return timer;
     },
     clear: (timer) => {
@@ -34,7 +36,7 @@ function fakeScheduler() {
       fn();
     }
   };
-  return { scheduler, fireAll, pendingCount: () => pending.size, capturedAt: (i: number) => captured[i] };
+  return { scheduler, fireAll, pendingCount: () => pending.size, capturedAt: (i: number) => captured[i], delays };
 }
 
 describe('SelfResumedQuiet', () => {
@@ -99,5 +101,30 @@ describe('SelfResumedQuiet', () => {
     expect(s.pendingCount()).toBe(1);
     s.fireAll();
     expect(onQuiet).toHaveBeenCalledTimes(1);
+  });
+
+  it('支持 { waitMs } 短复检调度与 abort 中止（不触发 onQuiet 且清表）', () => {
+    const s = fakeScheduler();
+    const onQuiet = vi.fn();
+    const quiet = new SelfResumedQuiet(30_000, s.scheduler);
+    let outcome: ReturnType<Parameters<SelfResumedQuiet['arm']>[0]> = { waitMs: 2_000 };
+    quiet.arm(() => outcome, onQuiet);
+    expect(s.delays).toEqual([30_000]);
+
+    s.fireAll();
+    expect(onQuiet).not.toHaveBeenCalled();
+    expect(s.delays).toEqual([30_000, 2_000]);
+
+    outcome = 'settle';
+    s.fireAll();
+    expect(onQuiet).toHaveBeenCalledTimes(1);
+    expect(quiet.pending).toBe(false);
+
+    outcome = 'abort';
+    quiet.arm(() => outcome, onQuiet);
+    s.fireAll();
+    expect(onQuiet).toHaveBeenCalledTimes(1);
+    expect(s.pendingCount()).toBe(0);
+    expect(quiet.pending).toBe(false);
   });
 });

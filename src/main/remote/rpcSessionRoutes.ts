@@ -82,7 +82,7 @@ export async function remoteSessionSend(
   const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
   const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
   const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
-  const selections = ingestSelections(deps, params.selections);
+  const selections = ingestSelections(deps, params.selections, meta);
   if (!text.trim() && !hasAttachments && !selections.length) throw new RemoteError(-32602, 'invalid_params: text');
   const nonce = str(params.nonce, 'nonce', 64);
   if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
@@ -165,7 +165,7 @@ async function remoteSessionGoalSet(
   const sessions = deps.sessions;
   const meta = requireRemoteSession(sessions, params.sessionId);
   const objective = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
-  const goalSelections = ingestSelections(deps, params.selections);
+  const goalSelections = ingestSelections(deps, params.selections, meta);
   if (!objective.trim() && !goalSelections.length) throw new RemoteError(-32602, 'invalid_params: text');
   const nonce = str(params.nonce, 'nonce', 64);
   if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
@@ -478,6 +478,8 @@ export function createSessionRoutes(getHost: () => RpcSessionRouteHost): RpcRout
     'session.setMode': (params) => sessionControlHandlers.sessionSetMode(getHost().sessionControlHost(), params),
     'session.setPlanMode': (params) => sessionControlHandlers.sessionSetPlanMode(getHost().sessionControlHost(), params),
     'session.switchAntigravityAccount': (params) => sessionControlHandlers.sessionSwitchAntigravityAccount(getHost().sessionControlHost(), params),
+    'session.swarmSnapshot': (params) => sessionControlHandlers.sessionSwarmSnapshot(getHost().sessionControlHost(), params),
+    'session.swarmBoard': (params) => sessionControlHandlers.sessionSwarmBoard(getHost().sessionControlHost(), params),
     'session.setTower': (params) => sessionControlHandlers.sessionSetTower(getHost().sessionControlHost(), params),
     'session.towerInbox': (params) => sessionControlHandlers.sessionTowerInbox(getHost().sessionControlHost(), params),
     'session.towerSnapshot': (params) => sessionControlHandlers.sessionTowerSnapshot(getHost().sessionControlHost(), params),

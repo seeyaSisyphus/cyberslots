@@ -138,6 +138,20 @@ export class TurnLifecycleKernel {
     return this.canonical.openTurnId();
   }
 
+  hasOpenTurn(): boolean {
+    return this.canonical.hasOpenTurn();
+  }
+
+  shouldEmitIdleOnFinally(disposed: boolean, extraTurnActive = false): boolean {
+    return (
+      !disposed &&
+      !extraTurnActive &&
+      !this.canonical.hasOpenTurn() &&
+      this.lifecycleState !== 'error' &&
+      this.lifecycleState !== 'closed'
+    );
+  }
+
   isDisposed(): boolean {
     return this.canonical.isDisposed();
   }
@@ -285,7 +299,10 @@ export class TurnLifecycleKernel {
         }
         break;
       case 'turn.ended':
-        if (this.lifecycleState === 'running' || this.lifecycleState === 'awaiting') {
+        if (
+          (this.lifecycleState === 'running' || this.lifecycleState === 'awaiting') &&
+          !this.canonical.hasOpenTurn()
+        ) {
           this.lifecycleState = 'idle';
         }
         if (

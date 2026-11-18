@@ -17,6 +17,7 @@ import type {
   WebRecordingSnapshot, WebRecordingStep,
 } from '../../shared/webBrowser';
 import { saveTempAttachment } from '../fs/fsService';
+import { compareVisualBitmaps, VISUAL_COMPARE_MAX_PIXELS } from '../../shared/visualDiffCore';
 import { currentDocumentErrorTexts } from '../util/documentEvidence';
 import { log } from '../log/logger';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
@@ -734,13 +735,13 @@ export class WebAnnotationRecorder {
     }
   }
 
-  private async cropElement(tab: WebTab, box: WebAnnotation['box'], pad = 16): Promise<{ path: string; dataUrl: string } | null> {
+  private async cropElement(tab: WebTab, box: WebAnnotation['box'], pad = 16): Promise<{ path: string; dataUrl: string; image?: Electron.NativeImage } | null> {
     const out = await this.captureElementCrop(tab, box, pad);
     if (!out) return null;
     const dir = mkdtempSync(join(tmpdir(), 'cyberslots-ann-'));
     const p = join(dir, `ann-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
     writeFileSync(p, out.toPNG());
-    return { path: p, dataUrl: out.toDataURL() };
+    return { path: p, dataUrl: out.toDataURL(), image: out };
   }
 
   private async cropRecordingStep(
@@ -841,8 +842,16 @@ export class WebAnnotationRecorder {
     if (!g) return { ok: false, reason: 'no-view' };
     const tab = this.env.activeTab(g);
     if (tab.dead || !tab.view) return { ok: false, reason: 'no-view' };
-    const done = (crop: { path: string; dataUrl: string } | null): WebRecaptureResult =>
-      crop ? { ok: true, attachmentPath: crop.path, dataUrl: crop.dataUrl } : { ok: false, reason: 'error' };
+    const done = (crop: { path: string; dataUrl: string; image?: Electron.NativeImage } | null): WebRecaptureResult => {
+      if (!crop) return { ok: false, reason: 'error' };
+      const diffFields = this.computeRecaptureDiff(req.baselineDataUrl, crop.image);
+      return {
+        ok: true,
+        attachmentPath: crop.path,
+        dataUrl: crop.dataUrl,
+        ...diffFields,
+      };
+    };
     try {
       if (req.full) {
         const b = tab.view.getBounds();
@@ -884,6 +893,49 @@ export class WebAnnotationRecorder {
       return done(await this.cropElement(tab, req.box, pad));
     } catch {
       return { ok: false, reason: 'error' };
+    }
+  }
+
+  /** 基线图 vs 当前重裁图：YIQ 感知差异率 + diff 热力图 data URL（尺寸不等返回 mismatch）。 */
+  private computeRecaptureDiff(
+    baselineDataUrl: string | undefined,
+    currentImage: Electron.NativeImage | undefined,
+  ): Pick<WebRecaptureResult, 'diffStatus' | 'diffRatio' | 'diffPixels' | 'totalPixels' | 'diffDataUrl'> {
+    if (!baselineDataUrl || !baselineDataUrl.startsWith('data:image/') || !currentImage) return {};
+    try {
+      const baselineImg = nativeImage.createFromDataURL(baselineDataUrl);
+      if (baselineImg.isEmpty()) return {};
+      const baseSz = baselineImg.getSize();
+      const curSz = currentImage.getSize();
+      if (baseSz.width <= 0 || baseSz.height <= 0 || curSz.width <= 0 || curSz.height <= 0) return {};
+      if (
+        baseSz.width * baseSz.height > VISUAL_COMPARE_MAX_PIXELS ||
+        curSz.width * curSz.height > VISUAL_COMPARE_MAX_PIXELS
+      ) {
+        return {};
+      }
+      const cmp = compareVisualBitmaps(
+        { width: baseSz.width, height: baseSz.height, bitmap: baselineImg.toBitmap() },
+        { width: curSz.width, height: curSz.height, bitmap: currentImage.toBitmap() },
+        { threshold: 0.1, maxDiffRatio: 0, ignoreAntialiasing: true },
+      );
+      const diffDataUrl = cmp.diff
+        ? nativeImage
+            .createFromBitmap(Buffer.from(cmp.diff.bitmap.buffer, cmp.diff.bitmap.byteOffset, cmp.diff.bitmap.byteLength), {
+              width: cmp.diff.width,
+              height: cmp.diff.height,
+            })
+            .toDataURL()
+        : undefined;
+      return {
+        diffStatus: cmp.status,
+        diffRatio: Number(cmp.diffRatio.toFixed(6)),
+        diffPixels: cmp.diffPixels,
+        totalPixels: cmp.totalPixels,
+        ...(diffDataUrl ? { diffDataUrl } : {}),
+      };
+    } catch {
+      return {};
     }
   }
 }

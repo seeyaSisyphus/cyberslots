@@ -4039,3 +4039,125 @@ describe('ClaudeAdapter agents initialize 证据档（ack 不被超时假降级�
     }
   });
 });
+
+describe('ClaudeAdapter 进程退出终态 / reset 接续 / 超时后 result 进携带池 / 跨回合卡片 turnId 回归', () => {
+  it('★ 进程意外退出时：finishTurn 不得先发 idle 再发 error，终态锁定 error', async () => {
+    const h = makeTurnHarness();
+    await h.session.start();
+    h.events.length = 0;
+    const t = await h.startTurn('hi');
+    h.session.process()!.emitExit(1, null);
+    await t.promise;
+
+    const statuses = h.events
+      .filter((e): e is Extract<EngineEvent, { type: 'session.status' }> => e.type === 'session.status')
+      .map((e) => e.status);
+    expect(statuses).not.toContain('idle');
+    expect(statuses.at(-1)).toBe('error');
+    const ends = h.events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(ends).toHaveLength(1);
+    expect(ends[0]?.stopReason).toBe('error');
+    await h.adapter.dispose();
+  });
+
+  it('★ 自发注入回合期间发生 conversation_reset：先结清 turnSettlement 再切 idle，后续自发 init+assistant 不丢正文', async () => {
+    const h = makeTurnHarness();
+    await h.session.start();
+    const t1 = await h.startTurn('init');
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
+
+    h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's1' }));
+    h.as.handleLine(line({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '旧自发正文' } } }));
+    h.as.handleLine(line({ type: 'conversation_reset', new_conversation_id: 'conv-after-injected', trigger: 'clear' }));
+    h.as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's2' }));
+    h.as.handleLine(line({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '重置后自发正文' } } }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+
+    const texts = h.events
+      .filter((e): e is Extract<EngineEvent, { type: 'text.delta' }> => e.type === 'text.delta')
+      .map((e) => e.text);
+    expect(texts).toContain('重置后自发正文');
+    expect(h.events.filter((e) => e.type === 'turn.ended')).toHaveLength(2);
+    await h.adapter.dispose();
+  });
+
+  it('★ 回合已结算后迟到的 result：已推进的累计基线差额转入 takeBackgroundUsage，不凭空蒸发', async () => {
+    const h = makeTurnHarness();
+    await h.session.start();
+    const t = await h.startTurn('t1');
+    h.as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      num_turns: 1,
+      usage: { input_tokens: 100, output_tokens: 20 },
+      modelUsage: { 'claude-sonnet-4-6': { inputTokens: 100, cacheReadInputTokens: 0, outputTokens: 20 } },
+    }));
+    await t.promise;
+
+    // 模拟 watchdog/cancel 结算后再到达的孤立 result（带 300 in / 50 out 增量）。
+    h.as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      num_turns: 1,
+      usage: { input_tokens: 300, output_tokens: 50 },
+      modelUsage: { 'claude-sonnet-4-6': { inputTokens: 400, cacheReadInputTokens: 0, outputTokens: 70 } },
+    }));
+
+    expect(h.adapter.takeBackgroundUsage()).toMatchObject({
+      inputTokens: 300,
+      outputTokens: 50,
+    });
+    expect(h.adapter.takeBackgroundUsage()).toBeUndefined();
+    await h.adapter.dispose();
+  });
+
+  it('★ T1 打开的后台任务跨越到 T2 后才进度与收卡：所有 tool.upsert 保留 T1 出生 turnId', async () => {
+    const h = makeTurnHarness();
+    await h.session.start();
+
+    const t1 = await h.startTurn('turn 1');
+    h.as.handleLine(line({
+      type: 'assistant',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'bash-t1',
+          name: 'Bash',
+          input: { command: 'sleep 30', run_in_background: true },
+        }],
+      },
+    }));
+    h.as.handleLine(line({
+      type: 'user',
+      message: {
+        content: [{ type: 'tool_result', tool_use_id: 'bash-t1', content: 'Command running in background', is_error: false }],
+      },
+    }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
+
+    const t1TurnId = (h.events.find((e) => e.type === 'turn.started') as Extract<EngineEvent, { type: 'turn.started' }>).turnId;
+
+    const t2 = await h.startTurn('turn 2');
+    h.as.handleLine(line({ type: 'tool_progress', tool_use_id: 'bash-t1', tool_name: 'Bash', parent_tool_use_id: null, elapsed_time_seconds: 12 }));
+    h.as.handleLine(line({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'task-bash-1',
+      tool_use_id: 'bash-t1',
+      status: 'completed',
+      summary: 'done',
+    }));
+    h.as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t2.promise;
+
+    const cardFrames = upserts(h.events).filter((e) => e.toolCallId === 'bash-t1');
+    expect(cardFrames.length).toBeGreaterThanOrEqual(3);
+    expect(cardFrames.every((e) => e.turnId === t1TurnId)).toBe(true);
+    expect(cardFrames.at(-1)?.status).toBe('completed');
+    await h.adapter.dispose();
+  });
+});

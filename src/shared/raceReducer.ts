@@ -25,6 +25,7 @@ import type {
   RacerRole,
 } from './race';
 import { RACER_ROLES } from './race';
+import { updatePreparingRoles } from './raceRoleState';
 import {
   RACE_INVALID_STATE,
   raceAvailableCommands,
@@ -98,6 +99,7 @@ export type RaceTransition =
     }
   | { type: 'role.sessionAssigned'; role: RaceRole; sessionId: string }
   | { type: 'role.sessionUnlinked'; role: RaceRole; expectedSessionId?: string }
+  | { type: 'role.setPreparing'; role: RaceRole; preparing: boolean }
   | { type: 'racer.eliminate'; role: RacerRole; clearInterrupted?: boolean }
   | { type: 'racer.artifactStored'; key: keyof RaceArtifacts; value: string }
   | { type: 'planning.restart' }
@@ -151,12 +153,17 @@ function nextRevision(record: RaceGroup, now: number, patch: Partial<RaceGroup>)
   };
 }
 
-/** 从内存记录中构造纯持久化业务快照，彻底剥离 `bgDrainSessions / roleAt / stageAt` 等运行态字段。 */
+/** 从内存记录中构造纯持久化业务快照，彻底剥离 `bgDrainSessions / roleAt / stageAt / preparingRoles` 等运行态字段。 */
 export function toPersistedRaceGroup(g: RaceGroup): RaceGroup {
-  if (!Object.hasOwn(g, 'bgDrainSessions') && !Object.hasOwn(g, 'roleAt') && !Object.hasOwn(g, 'stageAt')) {
+  if (
+    !Object.hasOwn(g, 'bgDrainSessions') &&
+    !Object.hasOwn(g, 'roleAt') &&
+    !Object.hasOwn(g, 'stageAt') &&
+    !Object.hasOwn(g, 'preparingRoles')
+  ) {
     return g;
   }
-  const { bgDrainSessions: _bg, roleAt: _roleAt, stageAt: _stageAt, ...persisted } = g;
+  const { bgDrainSessions: _bg, roleAt: _roleAt, stageAt: _stageAt, preparingRoles: _preparing, ...persisted } = g;
   return persisted;
 }
 
@@ -278,6 +285,7 @@ export function applyRaceTransition(
         ...(terminal ? { outcome: terminal.outcome, delivered: terminal.delivered } : {}),
         interrupted: false,
         error: undefined,
+        preparingRoles: undefined,
         ...(transition.stage !== 'building' ? { buildingStartedFor: undefined } : {}),
       });
       return {
@@ -546,6 +554,7 @@ export function applyRaceTransition(
       const pairError = transition.pairError !== false;
       const nextRec = nextRevision(record, ctx.now, {
         interrupted: true,
+        preparingRoles: undefined,
         ...(pairError ? { error: transition.message } : {}),
       });
       const nextRuntime = transition.clearChain ? { ...runtime, chainActive: false } : runtime;
@@ -586,6 +595,20 @@ export function applyRaceTransition(
     case 'resume.end': {
       if (!runtime.resuming) return reject('noop');
       return { record, runtime: { ...runtime, resuming: false }, events: [], changed: false, runtimeChanged: true };
+    }
+
+    case 'role.setPreparing': {
+      if (record.stage === 'done') return reject('terminal_stage_locked');
+      const next = updatePreparingRoles(record.preparingRoles, transition.role, transition.preparing);
+      if (next === record.preparingRoles) return reject('noop');
+      const nextRec = nextRevision(record, ctx.now, { preparingRoles: next });
+      return {
+        record: nextRec,
+        runtime,
+        events: [{ type: 'race.preparing', preparingRoles: next }],
+        changed: true,
+        runtimeChanged: false,
+      };
     }
 
     case 'building.markStarted': {
@@ -788,6 +811,7 @@ export function applyRaceTransition(
         stage: terminal.stage,
         interrupted: false,
         error: undefined,
+        preparingRoles: undefined,
         buildingStartedFor: undefined,
       });
       const nextRuntime: RaceRuntimeState = {

@@ -314,6 +314,36 @@
 3. **Tailwind 字体栈加固**：
    - 首项锁定 `'"Noto Sans SC"'`，保留 `-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif` 高韧性系统级回退栈。
 
+### 6. 双端深色模式文字发虚根治：系统 CJK 字体优先与深色三阶墨色重建（2026-11-18 专项收口 · 契约 48 修订 / 契约 611 新增）
+
+用户切换深色模式后附截图报障：「感觉文字有点发虚，是我显示器问题还是代码问题」。
+
+#### 判据结论：显示器无故障，缺陷在代码侧（功能设计遗漏 + 纯 bug）
+
+先按「是硬件还是代码」逐项排除：实测环境为 Linux X11 + 1920×1080（约 92.5 PPI、缩放 1.0，非 HiDPI），`Xft.rgba` 为 `none`、`hintstyle` 为 `hintslight`，显示器无故障特征；同屏系统顶栏（近纯白字）清晰、应用内正文笔画中心亮度峰值仅 204~220/255，差异全部来自应用自身的字体选择与墨色取值。三类根因：
+
+1. **字体栈只规划了「本地打包」一种形态（功能设计遗漏）** —— 2026-10-15 引入 `@fontsource/noto-sans-sc` 时只想到「打包即清晰」，但 Chromium 对 WebFont 走 `FontCustomPlatformData` 管线，**绕过 Linux Fontconfig 的 `hintslight` 纵向网格对齐**；`12~15px` 汉字横画跨在两个物理像素之间，在深色底上发散成灰带。作为反证，本机同版本 Electron 离屏实测 `subpixel-antialiased` 与 `antialiased` **像素差为 0**，说明「改抗锯齿开关」在本环境完全无效，真正的变量是字体来源。
+2. **深色墨色缺亮芯且三级阶梯粘连（功能设计遗漏）** —— 旧 `--ink: #cecdc3` 对 `#1a1918` 仅 **10.99:1**，`--ink-soft: #bcb8af` 与它 CIELAB 明度仅差 **7.4**（主次几乎同亮），灰阶抗锯齿下浅色细笔画再被削薄 0.2~0.3px，观感就是「蒙了一层灰雾」。
+3. **附属面各自硬编码主题值（纯 bug）** —— 内置浏览器批注注入层的 `textarea::placeholder` 取了 `var(--cs-soft)`，直接违反契约 162（占位符必须 `ink-faint`）：提亮后 `--cs-soft` 在 `#211f1e` 上高达 **9.23:1**、贴近正文，占位态与已填文本无法区分。主包 `index.css` 的 `!important` 规则管不到注入世界，同一根因在 2026-09 的「主包占位符过亮」之后二次复发。
+
+#### 收口方案
+
+1. **字体栈改为「系统 CJK 优先 + 内置分片回退」（`tailwind.config.js` / `mobile/tailwind.config.ts` / 双端 `body`）**：首项 `'"Noto Sans CJK SC"'`，次项 `'"Noto Sans SC"'` 内置 WOFF2。Linux 直接命中系统字体拿到 `hintslight` 纵向网格对齐，横画收敛为单像素实线；未安装该系统字体的 Windows / macOS 无缝落回内置分片。换字体前先做了度量核验：两字体行高 `27.9375px`、字宽 `90.0156px` 逐像素一致，墨迹质心差 <0.5px，排版零位移。移动端仅补一份 `fontFamily.sans`（此前无该配置）使显式 `font-sans` 组件与 `body` 同源，PWA 在 Linux 浏览器中同样受益。
+2. **附属页字体栈对齐**：`src/renderer/popup.html`（内置浏览器独立弹窗）、`resources/notify-popup/notify-popup.html`（失焦悬浮通知）、`src/main/webbrowser/annotationLayer.ts`（提取 `UI_FONT` 常量替换注入样式表内 8 处裸 `system-ui`）三处同源前置，杜绝「主窗换了、浮窗还是旧观感」。
+3. **深色三阶墨色重建（双端 `index.css`）**：`--ink: #eceae3`（对 `--bg` **14.58:1**，桌面；移动端 `#1b1814` 上 14.69:1）、`--ink-soft: #c6c2b8`、`--ink-faint: #a09b92`；CIELAB 明度 `92.67 / 78.49 / 64.15`，相邻差 **14.18** 与 **14.34**（互差仅 0.16，真等距），主次层级一眼可分。`--ink-faint` 取值的两条硬约束同时成立：在 `--bg-input`（`#211f1e`）上 **5.94:1**（守在占位符 5.0–6.0:1 区间），在最亮深色底 `--bg-active`（`#363330`）上 **4.54:1**（≥ WCAG AA 4.5:1）—— 后者一次性修好双端全部 `bg-bg-active + text-ink-faint` 计数微胶囊，不必逐组件调类。
+4. **附属面墨色同源**：`src/main/windowTheme.ts` 原生标题栏 `symbol`、`src/main/webbrowser/annotationLayer.ts` 的 `PALETTE.dark`、`src/renderer/popup.html` 的 `--bar-fg` / `--input-fg`、`resources/notify-popup/notify-popup.html` 的 `[data-mode='dark']` 三阶、`src/shared/appScrollbar.ts` 的暗底探测返回值与 `SCROLLBAR_INK_ON_DARK_BACKGROUND` 全部对齐 `#eceae3` 家族（该常量注释原本就声明「同主程序 dark 皮肤 `--ink`」，属实现漂移）。
+5. **批注层占位符回到契约 162**：`textarea::placeholder` 改取 `var(--cs-faint)`（`#a09b92` vs `#211f1e` = 5.94:1），占位态与正文重新分层。
+6. **断言口径加固（`test/typography.test.ts`）**：同源断言改为**按各文件 `dark` 块分块解析**后比对（原实现整文件 `toContain`，其他分支或注释里出现同值即可假通过）；补齐 `--bg-active` AA 断言、CIELAB 等距上界 `|ΔL*₁ − ΔL*₂| ≤ 2`、批注层 `::placeholder` 必须绑定 `--cs-faint`、四类附属面字体栈首项，以及 `appScrollbar` 暗底墨色与本对话同源。
+
+#### 验证与结果
+
+- **离屏真机计算样式探针（本机 Electron 同版本）**：加载真实 `resources/notify-popup/notify-popup.html`（`data-mode="dark"`）与 `src/renderer/popup.html`，`getComputedStyle` 实测 `fontFamily` 均以 `"Noto Sans CJK SC"` 开头，前景色精确为 `rgb(236, 234, 227)`（`#eceae3`）、`rgb(198, 194, 184)`（`#c6c2b8`）、`rgb(160, 155, 146)`（`#a09b92`）。
+- **单测**：开发回合 `npx vitest run test/typography.test.ts src/shared/appScrollbar.test.ts src/main/windowTheme.test.ts src/main/webbrowser/annotationLayer.test.ts src/renderer/src/styles/wcoSafeArea.test.ts src/renderer/src/styles/themeTokens.test.ts test/truncateAxisDecoupling.test.ts` → **7 文件 72 例全绿**（含契约 203 先红自检：未改实现前 `sans[0]`、`4.16 < 4.5`、`#cecdc3` 三处断言精准报红）；文档回合终态复跑 **6 文件 45 例全绿**。按契约 417 **未跑全量**。
+- **门禁**：`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `notes-guard` / `check-deps` / `check-engine-literals` / `contract-verify` / `test-policy-guard`（含 selftest）/ `xagent-boundary-guard`（含 selftest）/ `rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `pricing-check --selftest` 与 `npm run verify:artifacts` 全部通过，`oxlint` 改动文件 0 warn 0 error。
+- **待用户实测**：浅色/深色各查看一遍侧栏 13px 会话列表、`bg-bg-active` 计数胶囊、落地页 12px 说明、15px 正文、输入框占位符，以及失焦通知浮窗、内置浏览器弹窗与批注输入卡 —— 期望汉字横画干脆不再发雾，正文/副标题/占位符三级分明。
+
+> 行为口诀：**「系统 hinting 先上场，内置分片只做备胎；深色不给灰雾字，三级明度等距排队」**。
+
 ---
 
 ## 四、 验证与结果

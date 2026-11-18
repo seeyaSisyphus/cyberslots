@@ -27,10 +27,10 @@ import RaceDecisionCard from '../components/RaceDecisionCard';
 import { RaceRoleElapsed } from '../components/RaceRoleElapsed';
 import RaceStatsCard from '../components/RaceStatsCard';
 import RaceTuneSheet from '../components/RaceTuneSheet';
-import { artifactRoleOf, auditSummaryFallback, buildMobileRaceArtifactSelection } from '../components/RaceStatusPill';
+import { artifactRoleOf, auditSummaryFallback, buildMobileRaceArtifactSelection, mobileRoleDisplayText } from '../components/RaceStatusPill';
 import { RACE_STAGE_ORDER, isTerminalStage, type RaceRole, type RaceStage } from '@shared/race';
 import type { RaceMemberStatus } from '@shared/raceMemberStatus';
-import { raceCircuitRank } from '@shared/raceRoleState';
+import { raceCircuitRank, resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
 import {
   pitRolesForStageView,
   resolveRaceAdoptRacer,
@@ -884,8 +884,13 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const cfg = race.roles[role];
                 const hasSession = view?.hasSession ?? Boolean(race.sessions[role]);
                 const status: RaceMemberStatus = view?.memberStatus ?? (hasSession ? 'stopped' : 'waiting');
-                const statusText =
-                  status === 'finished' ? `${t('racePillFinished')} 🏁` : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
+                const displayStatus = resolveRaceRoleDisplayStatus({
+                  role,
+                  stage: race.stage,
+                  repairRound: race.repairRound,
+                  status,
+                });
+                const statusText = mobileRoleDisplayText(t, displayStatus);
                 const laneActions = surface?.laneHeader[role];
                 const canEliminate = laneActions?.showEliminate ?? false;
                 const canRetry = laneActions?.showRetry ?? false;
@@ -1011,8 +1016,13 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const cfg = race.roles[role];
                 const hasSession = view?.hasSession ?? Boolean(race.sessions[role]);
                 const status: RaceMemberStatus = view?.memberStatus ?? (hasSession ? 'stopped' : 'waiting');
-                const statusText =
-                  status === 'finished' ? `${t('racePillFinished')} 🏁` : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
+                const displayStatus = resolveRaceRoleDisplayStatus({
+                  role,
+                  stage: race.stage,
+                  repairRound: race.repairRound,
+                  status,
+                });
+                const statusText = mobileRoleDisplayText(t, displayStatus);
                 const laneActions = surface?.laneHeader[role];
                 const canStop = laneActions?.showStop ?? false;
                 const canRetry = laneActions?.showRetry ?? false;

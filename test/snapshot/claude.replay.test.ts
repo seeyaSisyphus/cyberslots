@@ -77,6 +77,7 @@ import {
   writeExpected,
   type ScenarioRef,
 } from './replay';
+import { assertScenarioOutcome } from '../../scripts/engine-recorders/observer.mjs';
 
 const ENGINE = 'claude';
 const SCENARIOS = [
@@ -571,6 +572,7 @@ interface ControllerState {
 interface ScenarioRun {
   data: ScenarioData;
   driver: EngineTestDriver;
+  preDisposeEvents: EngineEvent[];
   report: ReturnType<EngineTestDriver['finalize']>;
   controller: ControllerState;
 }
@@ -703,6 +705,7 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
     // result 帧到达时 prompt 即解析，回执可能晚一个调度片才落盘 —— 短暂轮询而非撞运气。
     const receipt = await waitForReceipt(cli.receiptPath);
     await driver.settleChanges();
+    const preDisposeEvents = [...driver.events];
     await driver.dispose({ waitForSettle: true });
     const report = driver.finalize();
     return {
@@ -730,6 +733,7 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
             }),
       },
       driver,
+      preDisposeEvents,
       report,
       controller,
     };
@@ -1269,6 +1273,17 @@ for (const scenario of SCENARIOS) {
           statuses.some((event) => event.alive > 0) || upserts.length > 0,
           'background 场景没有点亮后台账本（无 background.status{alive>0} 也无 task.upsert）',
         ).toBe(true);
+        const activeBg = run.preDisposeEvents.filter(
+          (event) => event.type === 'background.task.upsert' || (event.type === 'background.status' && event.alive > 0),
+        );
+        assertScenarioOutcome('background', {
+          scenario: 'background',
+          errors: 0,
+          answerErrors: [],
+          backgroundTasks: activeBg.length,
+          backgroundActive: activeBg.length > 0 ? 1 : 0,
+          lifecycleEvents: run.preDisposeEvents,
+        }, data.cwd, 'claude');
       }
 
       if (scenario === 'plan') {

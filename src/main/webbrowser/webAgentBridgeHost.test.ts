@@ -18,12 +18,14 @@ vi.mock("electron", () => ({
 function harness(owner: "agent" | "user", opts?: { failCapture?: boolean }) {
   const capturePage = vi.fn();
   const enableDeviceEmulation = vi.fn();
+  const disableDeviceEmulation = vi.fn();
   const wc = {
     id: 7,
     isDestroyed: () => false,
     getURL: () => "https://a.example/",
     capturePage,
     enableDeviceEmulation,
+    disableDeviceEmulation,
     setBackgroundThrottling: vi.fn(),
   };
   const view = {
@@ -37,6 +39,15 @@ function harness(owner: "agent" | "user", opts?: { failCapture?: boolean }) {
     view,
     agentViewport: owner === "agent" ? { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false } : undefined,
     zeroMounted: true,
+    consoleSeq: 0,
+    consoleLog: [],
+    consoleErrors: [],
+    consoleErrorEntries: [],
+    netSessions: new Map(),
+    netDisabledSessions: new Set(),
+    debugPending: { console: [], network: [] },
+    layerContexts: new Map(),
+    debugDocumentSeq: 1,
   } as unknown as WebTab;
   const g = { sessionId: "s1", tabs: [tab], activeTabId: "other" } as WebGroup;
   const sent: string[] = [];
@@ -62,9 +73,11 @@ function harness(owner: "agent" | "user", opts?: { failCapture?: boolean }) {
     markAgentInput: vi.fn(),
     getWin: () => null,
     captureFlags: vi.fn(),
+    pushState: vi.fn(),
+    send: vi.fn(),
   } as unknown as WebAgentBridgeEnv;
   host = new WebAgentBridgeHost(env);
-  return { host, capturePage, enableDeviceEmulation, sent, wc, g, tab, view };
+  return { host, capturePage, enableDeviceEmulation, disableDeviceEmulation, sent, wc, g, tab, view };
 }
 
 describe("WebAgentBridgeHost 目标页截图证据", () => {
@@ -153,5 +166,53 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
     // 面板展开（bounds > 0）且宿主窗口可见 → visible 为 true
     h.view.getBounds = () => ({ x: 100, y: 80, width: 1200, height: 800 });
     expect(h.host.agentListTargets()[0]?.visible).toBe(true);
+  });
+
+  it("agentClearBackgroundViewport: 清除 user tab 覆盖并重置后台 agent tab 为默认 1280x800", () => {
+    const hu = harness("user");
+    hu.host.agentSetBackgroundViewport("s1", "tab-1", 390, 844, { pinned: true, mobile: true, deviceScaleFactor: 2 });
+    expect(hu.tab.agentViewport?.pinned).toBe(true);
+    expect(hu.enableDeviceEmulation).toHaveBeenCalledTimes(1);
+
+    const shouldResizeToHost = hu.host.agentClearBackgroundViewport("s1", "tab-1");
+    expect(shouldResizeToHost).toBe(false);
+    expect(hu.tab.agentViewport).toBeUndefined();
+    expect(hu.disableDeviceEmulation).toHaveBeenCalledTimes(1);
+
+    const ha = harness("agent");
+    ha.host.agentSetBackgroundViewport("s1", "tab-1", 400, 700, { pinned: true, mobile: true });
+    expect(ha.tab.agentViewport?.width).toBe(400);
+    const resizeAgent = ha.host.agentClearBackgroundViewport("s1", "tab-1");
+    expect(resizeAgent).toBe(false);
+    expect(ha.tab.agentViewport).toEqual({ width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    expect(ha.enableDeviceEmulation).toHaveBeenLastCalledWith(
+      expect.objectContaining({ viewSize: { width: 1280, height: 800 }, screenPosition: "desktop" }),
+    );
+  });
+
+  it("worker / service_worker 未捕获异常汇入 consoleErrors，且子会话事件绝不泄漏给 agentCdpOn（契约 209③）", () => {
+    const h = harness("agent");
+    const mainSubs: Array<{ m: string; p: unknown }> = [];
+    const oopifEvs: unknown[] = [];
+    h.host.agentCdpOn(7, (m, p) => mainSubs.push({ m, p }));
+    h.host.agentOopifOn(7, (ev) => oopifEvs.push(ev));
+
+    // service_worker attached -> 不应暴露给 oopifSubs
+    h.host.onDebuggerMessage(h.g, h.tab, "Target.attachedToTarget", {
+      sessionId: "sw-1",
+      targetInfo: { targetId: "sw-t", type: "service_worker", url: "https://a.example/sw.js" },
+    });
+    expect(oopifEvs).toHaveLength(0);
+
+    // worker 异常进入 tab.consoleErrorEntries 且不进入 agentCdpOn
+    h.host.onDebuggerMessage(
+      h.g,
+      h.tab,
+      "Runtime.exceptionThrown",
+      { exceptionDetails: { text: "Uncaught Boom", url: "https://a.example/sw.js", lineNumber: 12 } },
+      "sw-1",
+    );
+    expect(mainSubs).toEqual([]);
+    expect(h.tab.consoleErrorEntries?.some((e) => e.text.includes("[SW]") && e.text.includes("Uncaught Boom"))).toBe(true);
   });
 });

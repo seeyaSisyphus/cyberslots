@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { UsageInfo } from '@shared/types';
 
-import { buildAntigravityTurnEnd } from './antigravityTurnEnd';
+import { buildAntigravityTurnEnd, prepareAntigravityTurnEndMeta } from './antigravityTurnEnd';
 
 const usage: UsageInfo = { inputTokens: 10, outputTokens: 5, totalTokens: 15 };
 
@@ -86,5 +86,50 @@ describe('buildAntigravityTurnEnd', () => {
       error: { message: 'boom', code: 'antigravity-x', transient: false },
     });
     expect(errorFrame).toMatchObject({ code: 'antigravity-x', transient: false });
+  });
+
+  it('契约 575：仅当后台/错误回合产出可见输出时才透传 showStats=true', () => {
+    expect(
+      prepareAntigravityTurnEndMeta({
+        selfResumed: true,
+        stopReason: 'background',
+        hasVisibleOutput: true,
+        backgroundPending: false,
+        resolvedModel: 'gemini-4-argon',
+      }).showStats,
+    ).toBe(true);
+    expect(
+      prepareAntigravityTurnEndMeta({
+        selfResumed: true,
+        stopReason: 'background',
+        hasVisibleOutput: false,
+        backgroundPending: false,
+      }).showStats,
+    ).toBeUndefined();
+    expect(
+      prepareAntigravityTurnEndMeta({
+        selfResumed: false,
+        stopReason: 'error',
+        hasVisibleOutput: true,
+        backgroundPending: false,
+      }).showStats,
+    ).toBe(true);
+    expect(
+      prepareAntigravityTurnEndMeta({
+        selfResumed: false,
+        stopReason: 'end_turn',
+        hasVisibleOutput: true,
+        backgroundPending: false,
+      }).showStats,
+    ).toBeUndefined();
+
+    const { turnEndedFrame } = buildAntigravityTurnEnd({
+      turnId: 9,
+      stopReason: 'background',
+      selfResumed: true,
+      usage,
+      showStats: true,
+    });
+    expect(turnEndedFrame.showStats).toBe(true);
   });
 });

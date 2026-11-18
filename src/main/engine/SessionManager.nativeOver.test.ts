@@ -24,7 +24,13 @@ const state = vi.hoisted(() => ({ dir: '', window: 0 }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 vi.mock('./modelContextWindow', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./modelContextWindow')>();
-  return { ...actual, resolveModelContextWindow: async () => state.window };
+  return {
+    ...actual,
+    resolveModelContextWindow: async () => state.window,
+    // 声明目标引擎还存在 128k 大模型：让 T4b/T4c 通过 fullHandoverBlocked 早闸，
+    // 专心校验后续「原生 encode 失败 → 回落文本种子」的投递上限守卫。
+    resolveMaxEngineContextWindow: async () => 128_000,
+  };
 });
 // 文件级假 codec 挂在 kimi 名下（真注册表没有 kimi codec）：available=true、
 // encode 必抛 → 走「原生失败回落文本种子」支路。

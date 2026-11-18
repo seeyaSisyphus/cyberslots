@@ -11,7 +11,7 @@ import {
 } from '@shared/antigravity';
 import type { OmpQuota, ProviderQuotaInfo, UsageStatsResult } from '@shared/types';
 
-import { AntigravityFlyoutQuotaRow, OmpAccountsGrid, UsageQuickButton, useAntigravityAccountPool } from './UsageQuota';
+import { AntigravityFlyoutQuotaRow, FLYOUT_QUOTA_GRID_CLS, OmpAccountsGrid, UsageQuickButton, useAntigravityAccountPool } from './UsageQuota';
 
 const roots: Root[] = [];
 
@@ -239,12 +239,16 @@ describe('useAntigravityAccountPool', () => {
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
 
-  it('首屏 refreshing 快照先出账号卡，轮询到后台刷新完成后补额度', async () => {
+  it('首屏 refreshing 快照先出账号卡（含 ready 暂缺额度），轮询到后台刷新完成后补额度', async () => {
     const first: AntigravityAccountPoolSnapshot = {
       activeSlot: 1,
       queriedAt: 0,
+      multiAccountSupported: true,
       refreshing: true,
-      accounts: [{ slot: 1, isolated: false, status: 'unknown', configured: true }],
+      accounts: [
+        { slot: 1, isolated: false, status: 'unknown', configured: true },
+        { slot: 2, isolated: true, status: 'ready', configured: true },
+      ],
     };
     const second = poolFor(1, 0.75);
     const api = {
@@ -256,6 +260,7 @@ describe('useAntigravityAccountPool', () => {
     await act(async () => root.render(<Probe />));
     await flush();
     expect(container.textContent).toContain('账号 1');
+    expect(container.textContent).toContain('账号 2');
     expect(container.textContent).toContain('余量查询中');
 
     await act(async () => {
@@ -291,7 +296,10 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
         provider: 'kimi',
         ok: true,
         queriedAt: now,
-        tiers: [{ name: 'five_hour', utilization: 10, resetsAt: now + 1_800_000 }],
+        tiers: [
+          { name: 'five_hour', utilization: 10, resetsAt: now + 1_800_000 },
+          { name: 'weekly', utilization: 95, resetsAt: now + 18 * 3_600_000 + 16 * 60_000 },
+        ],
       },
       {
         provider: 'deepseek',
@@ -391,11 +399,15 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
     expect(agyRow.textContent).toContain('剩80%');
     expect(agyRow.textContent).toContain('剩0%');
 
-    // 对齐契约：Kimi 与 Antigravity 共享同一三列网格且尾列右贴边缘，DeepSeek 余额行铺满右栏
+    // 对齐契约：Kimi 与 Antigravity 共享同一三列网格（含 gap-x-2 与 62px 尾列防两位数小时倒计时碰撞）且尾列右贴边缘，DeepSeek 余额行铺满右栏
+    expect(text).toContain('95%');
+    expect(text).toMatch(/18h1[56]m/);
     const channelRows = [...agyRow.querySelectorAll('[data-antigravity-channel]')];
-    expect(channelRows.every((el) => el.className.includes('grid-cols-[1fr_50px_54px]'))).toBe(true);
-    const kimiBlock = [...container.querySelectorAll('.grid-cols-\\[1fr_50px_54px\\]')];
-    expect(kimiBlock.length).toBe(4); // 1 条 Kimi 5h + 3 条 Antigravity 通道同源共享网格
+    expect(channelRows.every((el) => el.className === FLYOUT_QUOTA_GRID_CLS)).toBe(true);
+    expect(FLYOUT_QUOTA_GRID_CLS).toContain('grid-cols-[1fr_48px_62px]');
+    expect(FLYOUT_QUOTA_GRID_CLS).toContain('gap-x-2');
+    const sharedGridRows = [...container.querySelectorAll('.grid-cols-\\[1fr_48px_62px\\]')];
+    expect(sharedGridRows.length).toBe(5); // 2 条 Kimi (5h/7d) + 3 条 Antigravity 通道同源共享网格
     expect(container.querySelector('.justify-between.gap-2')?.textContent).toContain('¥812.50');
   });
 
@@ -435,7 +447,7 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
     expect(container.textContent).toContain('Gemini+');
     expect(container.textContent).toContain('剩40%');
     expect(container.textContent).toMatch(/2h\d+m/);
-    expect(container.querySelector('[data-antigravity-channel]')?.className).toContain('grid-cols-[1fr_50px_54px]');
+    expect(container.querySelector('[data-antigravity-channel]')?.className).toBe(FLYOUT_QUOTA_GRID_CLS);
 
     // 单账号满额无倒计时且无兄弟时间窗行时收拢尾列，避免右侧留空；若有兄弟时间窗行则保三列对齐 %
     const fullSingle = antigravityPoolQuotaSummary(poolFor(1, 1), now);
@@ -447,7 +459,7 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
     const fullWithSibling = mount();
     await act(async () => fullWithSibling.root.render(<AntigravityFlyoutQuotaRow summary={fullSingle} hasSiblingTiers />));
     await flush();
-    expect(fullWithSibling.container.querySelector('[data-antigravity-channel]')?.className).toContain('grid-cols-[1fr_50px_54px]');
+    expect(fullWithSibling.container.querySelector('[data-antigravity-channel]')?.className).toBe(FLYOUT_QUOTA_GRID_CLS);
 
     // 未安装 agy（status: error 且无 quota）时小窗不渲染 Antigravity 行
     Object.defineProperty(window, 'cyberslots', {

@@ -163,3 +163,7 @@
 
 586. **用量模型分桶的费率变体必须单列契约（强制）**：模型家族分桶规则必须为费率不同的档位变体（如 `k3.1-pro-highspeed` 与 `k3.1-pro`、`wb/g:` 国际站与裸名国内站）各自保留独立家族规则并排在基础家族之前，严禁被基础家族正则的 `\b` 吞并后合并成一行显示「多种费率」。新增变体必须同时补家族标签与同桶 / 异桶双向回归用例。回归锚点：`src/main/usage/usageGrouping.test.ts`。
 
+604. **延迟落盘引擎的会话恢复锚点契约（强制）**：适配器只有在引擎侧会话存储（如 Pi 的 `get_state.sessionFile`）已真实落盘后才可把它上报为 `engineSessionId`，未落盘一律上报空串；延迟落盘的引擎必须在首条 user/assistant 消息落盘时补发 `session.meta`，`forkSource` 与 `isMissingResumeTarget` 必须同判据。主进程必须为每个引擎登记 `isMissingResumeTarget` 启动前预检并清掉失效锚点；恢复降级补种只在存在真实对话轮次时公告，已持交接种子（`contextSeedIsHandover`）的会话不得二次叠种，源会话仍有未投递 `contextSeed` 时 fork 必须走种子分支。回归锚点：`src/main/engine/pi/PiAdapter.test.ts`、`src/main/engine/SessionManager.seedDowngrade.test.ts`。
+
+608. **归档列表位置分组与行时口径双端同源契约（强制）**：归档管理（桌面 `ArchivedView` 与手机端 `ArchivePage`）的位置分组必须复用 `@shared/sessionTree` 的 `groupSessionsByPosition`，workspace / project / chat 平级按所选排序自然生成组序 —— 严禁自建「Workspace → Project → Chats」三段硬拼或按 `settings.workspaces` 静态顺序遍历（会让最新归档的项目组被旧工作区压到后面）；组内成员谓词必须与渲染同源（`matchesPositionGroup`），供「清空本组」实时快照与批量勾选共用。归档行末相对时间必须经 `archivedDisplayTimestamp` 按当前排序基准取值（归档 → `archivedAt ?? updatedAt`、创建 → `createdAt ?? updatedAt`、其余 → `updatedAt`），严禁恒显 `updatedAt` 造成组内时间倒挂。列表分页（平铺 / 分组「显示剩余」）只许影响渲染片，组头三态全选与组级批量操作必须恒按整组全量成员计算。回归锚点：`src/shared/sessionTree.test.ts`、`src/renderer/src/components/ArchivedView.test.tsx`、`mobile/src/pages/ArchivePage.test.tsx`。
+

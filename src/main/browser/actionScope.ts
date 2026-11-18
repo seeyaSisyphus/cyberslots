@@ -16,6 +16,7 @@
 import type { Dialog, Frame, Page } from "playwright-core";
 
 import { cutText, truncate } from "@shared/text";
+import { redactUrlForTool } from "../util/urlRedact";
 
 export type ActionKind =
   | "click"
@@ -50,6 +51,26 @@ export interface ActionScopeTimings {
   totalCapMs: number;
   /** dialog dismiss 上限。 */
   dialogCapMs: number;
+  /** CPU/网络仿真超时倍率（1..4，默认 1）。 */
+  timeoutMultiplier?: number;
+  /** 短请求网络静默预算（ms，默认 500；0 = 跳过）。 */
+  networkQuietCapMs?: number;
+}
+
+/** 根据当前仿真状态计算动作超时倍率（1..4）。 */
+export function emulationTimeoutMultiplier(emulation?: {
+  cpuThrottlingRate?: number;
+  networkConditions?: string;
+}): number {
+  if (!emulation) return 1;
+  let mult = 1;
+  if (typeof emulation.cpuThrottlingRate === "number" && emulation.cpuThrottlingRate > 1) {
+    mult = Math.max(mult, Math.min(4, emulation.cpuThrottlingRate >= 4 ? emulation.cpuThrottlingRate / 2 : 1.5));
+  }
+  const net = emulation.networkConditions;
+  if (net === "Slow 3G" || net === "Offline") mult = Math.max(mult, 3);
+  else if (net === "Fast 3G" || net === "Regular 4G") mult = Math.max(mult, 2);
+  return Math.max(1, Math.min(4, mult));
 }
 
 export interface ActionScopeDeps {
@@ -261,6 +282,46 @@ export function createActionScope(
     page.on("crash", onGone);
   }
 
+  const mult = Math.max(1, Math.min(4, timings.timeoutMultiplier ?? 1));
+  const scaledGraceMs = Math.round(timings.navGraceMs * mult);
+  const scaledSettleMs = Math.round(timings.settleCapMs * mult);
+  const scaledTotalMs = Math.round(timings.totalCapMs * mult);
+  const netCapMs = timings.networkQuietCapMs ?? 500;
+  const inflightNet = new Set<unknown>();
+  const netWaiters = new Set<() => void>();
+  const onReq = (req: { resourceType?: () => string }): void => {
+    try {
+      const rt = req.resourceType?.();
+      if (rt === "xhr" || rt === "fetch") inflightNet.add(req);
+    } catch { /* ignore */ }
+  };
+  const onReqDone = (req: unknown): void => {
+    if (!inflightNet.delete(req) || inflightNet.size > 0) return;
+    for (const wake of [...netWaiters]) wake();
+  };
+  const pageWithReq = page as unknown as {
+    on?: (ev: string, fn: (arg: never) => void) => void;
+    off?: (ev: string, fn: (arg: never) => void) => void;
+  };
+  pageWithReq.on?.("request", onReq as (arg: never) => void);
+  pageWithReq.on?.("requestfinished", onReqDone as (arg: never) => void);
+  pageWithReq.on?.("requestfailed", onReqDone as (arg: never) => void);
+
+  const waitShortNetworkQuiet = (): Promise<void> => {
+    if (netCapMs <= 0 || inflightNet.size === 0 || signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const finish = (): void => {
+        clearTimeout(t);
+        netWaiters.delete(finish);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      const t = setTimeout(finish, netCapMs);
+      netWaiters.add(finish);
+      signal.addEventListener("abort", finish, { once: true });
+    });
+  };
+
   /** 延迟导航观察窗：命中导航 / abort / 到点都提前醒（单一定时器）。 */
   const waitGrace = (): Promise<void> =>
     new Promise((resolve) => {
@@ -270,7 +331,7 @@ export function createActionScope(
         signal.removeEventListener("abort", done);
         resolve();
       };
-      const timer = setTimeout(done, timings.navGraceMs);
+      const timer = setTimeout(done, scaledGraceMs);
       navWaiters.add(done);
       signal.addEventListener("abort", done, { once: true });
     });
@@ -291,20 +352,21 @@ export function createActionScope(
       totalTimer = setTimeout(() => {
         outcome.timedOut = true;
         ctl.abort();
-      }, timings.totalCapMs);
+      }, scaledTotalMs);
       try {
         if (outcome.navigated || outcome.popups.length > 0) {
           await waitNav();
-        } else if (timings.navGraceMs > 0) {
+        } else if (scaledGraceMs > 0) {
           const before = navRound;
           await waitGrace();
           if (navRound !== before) await waitNav();
         }
+        await waitShortNetworkQuiet();
         // settle 期间再收导航 → 回「等导航」；总预算内最多 2 轮。
         for (let round = 0; round < 2 && !signal.aborted; round++) {
           const before = navRound;
           await untilAborted(
-            deps.settle(active, timings.settleCapMs, signal),
+            deps.settle(active, scaledSettleMs, signal),
             signal,
           );
           if (navRound === before || signal.aborted) break;
@@ -404,6 +466,10 @@ export function createActionScope(
       if (disposed) return disposed;
       disposed = (async () => {
         page.off("framenavigated", onNav);
+        pageWithReq.off?.("request", onReq as (arg: never) => void);
+        pageWithReq.off?.("requestfinished", onReqDone as (arg: never) => void);
+        pageWithReq.off?.("requestfailed", onReqDone as (arg: never) => void);
+        for (const wake of [...netWaiters]) wake();
         if (popups) page.off("popup", onPopup);
         page.off("dialog", onDialog);
         if (pageLifecycle) {
@@ -492,11 +558,11 @@ export function actionOutcomeSuffix(
 ): string {
   let out = "";
   if (!opts?.skipNav && outcome.navigated && outcome.navUrl)
-    out += `；已导航到 ${cutText(outcome.navUrl, 200)}`;
+    out += `；已导航到 ${cutText(redactUrlForTool(outcome.navUrl), 200)}`;
   if (outcome.popups.length > 0) {
     const first = outcome.popups[0];
     const id = first ? pageIdOf(first) : undefined;
-    out += `；检测到新标签页并已切换${id ? `（pageId=${id}）` : ""}（${cutText(first?.url() ?? "", 80)}）`;
+    out += `；检测到新标签页并已切换${id ? `（pageId=${id}）` : ""}（${cutText(redactUrlForTool(first?.url() ?? ""), 80)}）`;
     if (outcome.popups.length > 1)
       out += `；另有 ${outcome.popups.length - 1} 个弹窗未切换`;
   }

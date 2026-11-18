@@ -66,7 +66,7 @@ import type { OmpBackgroundJobs } from './ompBackgroundJobs';
 import type { OmpControlPlane } from './ompControlPlane';
 import type { OmpSubagentBatch } from './ompSubagentBatch';
 import type { OmpSubagentCoordinator } from './ompSubagentCoordinator';
-import { decodeOmpToolCardPayload } from './ompWireDecoder';
+import { decodeOmpToolCardPayload, isOmpCustomMessageEndFrame } from './ompWireDecoder';
 import {
   type ActiveTurn,
   CONTROL_REQUEST_TIMEOUT_MS,
@@ -115,6 +115,7 @@ export interface OmpTurnLifecycleHost {
   ) => void;
   refreshContextUsage: (origin: undefined) => Promise<number | undefined>;
   notifySteerBoundary?: () => void;
+  isManualCompactInFlight?: () => boolean;
   turnSettlement?: TurnSettlementKernelProfile;
   retry?: RetryKernelProfile;
 }
@@ -182,8 +183,16 @@ export class OmpTurnLifecycle {
     });
   }
 
-  dropLateAfterSettle(type: string): boolean {
+  dropLateAfterSettle(type: string, frame?: OmpFrame): boolean {
     if (!this.promptSettled || this.activeTurn !== undefined) return false;
+    if (
+      type === 'message_end' &&
+      (isOmpCustomMessageEndFrame(frame) ||
+        !this.sessionSettled ||
+        this.host.bgLedger.alive > 0)
+    ) {
+      return false;
+    }
     ompAudit('protocol-mismatch', 'frame-after-settle', { frameType: type });
     return true;
   }
@@ -222,7 +231,7 @@ export class OmpTurnLifecycle {
   }
 
   openTurn(host: boolean, promptId?: string): number {
-    this.host.turnUsage.reset();
+    this.promptSettled = false;
     this.turnTextBuffer = '';
     this.turnTextTail = '';
     this.turnTextSinceTool = '';
@@ -250,6 +259,7 @@ export class OmpTurnLifecycle {
       });
       id = this.turnSettlement.turnId;
     }
+    this.host.turnUsage.openTurn(id);
     this.host.turnWatchdog.arm();
     return id;
   }
@@ -440,6 +450,7 @@ export class OmpTurnLifecycle {
   }
 
   onSessionSettled(): void {
+    if (this.host.isManualCompactInFlight?.()) return;
     this.sessionSettled = true;
     this.host.background.settleBackgroundJobs();
     this.host.background.settleLostBackgroundTasks();
@@ -518,7 +529,7 @@ export class OmpTurnLifecycle {
 
   settleTurn(
     stopReason: string,
-    extra: { backgroundPending?: boolean; backgroundKind?: 'compact' | 'goal-idle' | 'task'; showStats?: boolean },
+    extra: { backgroundPending?: boolean; backgroundKind?: 'compact' | 'goal-idle' | 'task'; showStats?: boolean; emitIdle?: boolean },
   ): void {
     const turn = this.activeTurn;
     if (!turn) return;
@@ -542,7 +553,7 @@ export class OmpTurnLifecycle {
     this.host.controlPlane.settleOpenQuestions(settleReason);
     this.settleEngineRetry(finalStop);
     this.currentMessageId = undefined;
-    const usage = this.finishUsage();
+    const usage = this.finishUsage(turn.id);
     const durationMs = Date.now() - turn.startedAt;
     const bgPending = extra.backgroundPending || this.host.bgLedger.hasPending();
     this.activeBackgroundPending = false;
@@ -556,6 +567,7 @@ export class OmpTurnLifecycle {
       ...(this.turnDurationObservedMs !== undefined ? { apiDurationMs: this.turnDurationObservedMs } : {}),
       ...(bgPending ? { backgroundPending: true } : {}),
       ...(extra.backgroundKind !== undefined ? { backgroundKind: extra.backgroundKind } : {}),
+      ...(extra.emitIdle !== undefined ? { emitIdle: extra.emitIdle } : {}),
       showStats: extra.showStats === true,
     });
     const pending = this.pendingPrompt;
@@ -566,12 +578,12 @@ export class OmpTurnLifecycle {
     void this.host.refreshContextUsage(undefined);
   }
 
-  finishUsage(): UsageInfo | undefined {
+  finishUsage(turnId?: number): UsageInfo | undefined {
     this.host.batch.harvestSubagentUsage();
     const used = this.host.getLastUsageUsed();
     const max = this.host.getEffectiveContextWindow();
     this.host.turnUsage.setContext(used !== undefined || max !== undefined ? { used, max } : undefined);
-    return this.host.turnUsage.finish();
+    return turnId !== undefined ? this.host.turnUsage.finishTurn(turnId) : this.host.turnUsage.finish();
   }
 
   dispose(): void {
@@ -684,7 +696,7 @@ export class OmpTurnLifecycle {
         cacheWrite: num(usage.cacheWrite),
         output: num(usage.output),
       },
-      { calls: 1, ...(modelKey ? { model: modelKey } : {}) },
+      { calls: 1, ...(modelKey ? { model: modelKey } : {}), ...(this.activeTurn ? { turnId: this.activeTurn.id } : {}) },
     );
   }
 

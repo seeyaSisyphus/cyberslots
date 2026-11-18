@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { projectBackgroundActivity } from '@shared/backgroundTask';
 import type { OutboxMutationResult, QueueSteerOutcome } from '@shared/ipc';
 import { serializeSelections } from '@shared/selectionChips';
 import type { ChatSelection, PromptDeliveryResult, QueuedMessage, SessionStatus } from '@shared/types';
@@ -42,6 +43,7 @@ export interface QueueCoordinatorHost {
   isClosing(sessionId: string): boolean;
   isAccountHandovering?(sessionId: string): boolean;
   isCancelling?(sessionId: string): boolean;
+  isCompacting?(sessionId: string): boolean;
   worktreeOpBlocking(sessionId: string): boolean;
   hasActiveTurnRetry(sessionId: string): boolean;
   isShuttingDown(): boolean;
@@ -255,6 +257,18 @@ export class SessionQueueCoordinator {
 
     // Idle fallback: send directly as a normal turn (or goal), removing from queue only after dispatch reaches engine.
     if (!busy) {
+      if (
+        this.host.isCompacting?.(sessionId) ||
+        this.host.isCancelling?.(sessionId) ||
+        this.host.isUndoing(sessionId)
+      ) {
+        return {
+          sessionId,
+          items: list,
+          outcome: 'rejected',
+          error: L('会话正在处理压缩或回退，请稍候', 'Session is busy with compaction or rollback — please wait'),
+        };
+      }
       this.userStopLatch.delete(sessionId);
       try {
         if (item.goal) {
@@ -683,10 +697,17 @@ export class SessionQueueCoordinator {
     if (this.queueDispatchArmed.has(sessionId)) return 'armed';
     if (this.host.isDispatching(sessionId)) return 'dispatching';
     if (this.host.isCancelling?.(sessionId)) return 'cancelling';
+    if (this.host.isCompacting?.(sessionId)) return 'compacting';
     if (this.host.isUndoing(sessionId)) return 'undoing';
     if (this.host.worktreeOpBlocking(sessionId)) return 'worktree-busy';
     if (this.host.hasActiveTurnRetry(sessionId)) return 'turn-retry';
-    if (s.bgAlive + s.bgPending > 0) return 'background';
+    if (
+      projectBackgroundActivity({
+        bgAlive: s.bgAlive,
+        bgPending: s.bgPending,
+        tasks: s.bgTasks?.snapshot().tasks,
+      }).blocksTurnCompletion
+    ) return 'background';
     return null;
   }
 

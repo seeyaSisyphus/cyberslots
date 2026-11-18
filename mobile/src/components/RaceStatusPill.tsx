@@ -22,6 +22,7 @@ import type { MobileMsgKey } from '../i18n/types';
 import type { RemoteRaceArtifactKind } from '../rpc/protocol';
 import { fmtElapsedClock } from '@shared/format';
 import { isTerminalStage, stageAccumulatedMs as stageElapsedMs, type RaceRole, type RaceStage } from '@shared/race';
+import type { RaceRoleDisplayStatus } from '@shared/raceRoleState';
 import { type RacePillKind } from '@shared/raceView';
 import {
   activeRaceViewModelForSession,
@@ -281,6 +282,25 @@ export function mobileMemberDotStyle(status: 'stopped' | 'waiting'): CSSProperti
   };
 }
 
+const MOBILE_DISPLAY_STATUS_KEYS: Record<RaceRoleDisplayStatus, MobileMsgKey> = {
+  running: 'racePillRunningShort',
+  repairing: 'raceRoleRepairing',
+  reauditing: 'raceRoleReauditing',
+  pending_review: 'raceRolePendingReview',
+  pending_reaudit: 'raceRolePendingReaudit',
+  waiting: 'racePillWaiting',
+  stopped: 'racePillStopped',
+  finished: 'racePillFinished',
+};
+
+/** 手机端角色展示文案（RacePage / RaceLaneSheet 共用单一真源，契约 202）。 */
+export function mobileRoleDisplayText(
+  t: (key: MobileMsgKey) => string,
+  displayStatus: RaceRoleDisplayStatus,
+): string {
+  const text = t(MOBILE_DISPLAY_STATUS_KEYS[displayStatus]);
+  return displayStatus === 'finished' ? `${text} 🏁` : text;
+}
 /** 首页会话卡的赛马状态提示（与桌面侧栏 RowIndicator 同口径）：
  *  宿主会话有赛马在进行 → 'running'；等待采纳决策/定稿 → 'awaiting'（优先于 running）；
  *  被打断 / 已完成 / 配置中 → null（不占状态位）。 */

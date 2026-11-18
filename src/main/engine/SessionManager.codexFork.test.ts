@@ -114,6 +114,21 @@ describe('SessionManager.fork · codex 惰性分叉', () => {
     expect(branch.contextSeed).toBeTruthy(); // 降级档必须带种子，否则分支是白纸
     expect(branch.engineSessionId).toBeUndefined();
   });
+
+  it('★ 冷会话 ensureRuntime 在 fork 期间失败 → 自动降级走本地历史种子而不阻断创建分支', async () => {
+    const sm = makeSM();
+    const seam = injectParent(sm); // 无 adapter
+    seam.sessions.get('p1')!.adapter = undefined;
+    seam.setBuildAdapter(async () => {
+      throw new Error('runtime failed to boot');
+    });
+
+    const branch = await sm.fork('p1', { sidechat: true });
+    expect(branch.forkPendingFromId).toBeUndefined();
+    expect(branch.engineSessionId).toBeUndefined();
+    expect(branch.contextSeed).toContain('问');
+    expect(branch.contextSeed).toContain('答');
+  });
 });
 
 describe('SessionManager.fork · 源会话进行中', () => {

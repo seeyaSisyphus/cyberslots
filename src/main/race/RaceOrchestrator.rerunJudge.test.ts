@@ -220,4 +220,74 @@ describe('赛马重新出方案（rerunJudge）', () => {
     expect(g.finalPlanVersion).toBe(2);
     expect(g.finalPlan).toBe(NEW_PLAN);
   }, 60000);
+
+  it('R4 judging 各恢复/重跑入口均清理残留 error/interrupted；纯落配置不误清', async () => {
+    // 1) rerunJudge / reviseJudge / revokeAdopt
+    for (const action of ['rerun', 'revise', 'revoke'] as const) {
+      const { host, events } = makeHarness({ 'role-spawned-1': [NEW_PLAN], 'role-judge-old': [NEW_PLAN] });
+      const g = makeGroup({
+        interrupted: true,
+        error: '旧裁判失败',
+        finalPlan: action === 'revoke' ? undefined : OLD_PLAN,
+      });
+      const orch = new RaceOrchestrator(host, [g]);
+      if (action === 'rerun') orch.rerunJudge(g.id);
+      else if (action === 'revise') orch.reviseJudge(g.id, '请补充边界');
+      else orch.revokeAdopt(g.id);
+      expect(g.error).toBeUndefined();
+      expect(g.interrupted).toBe(false);
+      expect(events.some((e) => e.type === 'race.stage' && e.stage === 'judging')).toBe(true);
+      await flush();
+    }
+
+    // 2) adoptStrategy / acceptPreJudge / resume(fuse) / updateRole(judge 重跑)
+    const { host: hAdopt, events: eAdopt } = makeHarness({ 'role-judge-old': [NEW_PLAN] });
+    const gAdopt = makeGroup({
+      adopt: undefined,
+      finalPlan: undefined,
+      interrupted: true,
+      error: '旧初审或裁判失败',
+    });
+    const orchAdopt = new RaceOrchestrator(hAdopt, [gAdopt]);
+    orchAdopt.adoptStrategy(gAdopt.id, 'adoptA');
+    expect(gAdopt.error).toBeUndefined();
+    expect(gAdopt.interrupted).toBe(false);
+    expect(eAdopt.some((e) => e.type === 'race.stage' && e.stage === 'judging')).toBe(true);
+    await flush();
+
+    const { host: hPre, events: ePre } = makeHarness({ 'role-judge-old': [NEW_PLAN] });
+    const gPre = makeGroup({
+      adopt: undefined,
+      finalPlan: undefined,
+      preJudgeRecommendation: { strategy: 'adoptB', summary: '推荐 B', detail: '方案 B 更稳妥' },
+      interrupted: true,
+      error: '旧失败',
+    });
+    new RaceOrchestrator(hPre, [gPre]).acceptPreJudge(gPre.id);
+    expect(gPre.error).toBeUndefined();
+    expect(gPre.interrupted).toBe(false);
+    expect(ePre.some((e) => e.type === 'race.stage' && e.stage === 'judging')).toBe(true);
+    await flush();
+
+    const { host: hRes, events: eRes } = makeHarness({ 'role-judge-old': [NEW_PLAN] });
+    const gRes = makeGroup({ finalPlan: undefined, interrupted: true, error: 'fuse 异常' });
+    new RaceOrchestrator(hRes, [gRes]).resume(gRes.id);
+    expect(gRes.error).toBeUndefined();
+    expect(gRes.interrupted).toBe(false);
+    expect(eRes.some((e) => e.type === 'race.stage' && e.stage === 'judging')).toBe(true);
+    await flush();
+
+    // 3) updateRole(judge)：启动 runFuse 时清除；仅改配置且 finalPlan 已定稿未批注（不重跑）时保留
+    const { host: hUpdRun } = makeHarness({ 'role-spawned-1': [NEW_PLAN] });
+    const gUpdRun = makeGroup({ finalPlan: undefined, interrupted: true, error: '旧错' });
+    new RaceOrchestrator(hUpdRun, [gUpdRun]).updateRole(gUpdRun.id, 'judge', { engine: 'kimi', modelId: 'k3' });
+    expect(gUpdRun.error).toBeUndefined();
+    expect(gUpdRun.interrupted).toBe(false);
+    await flush();
+
+    const { host: hUpdIdle } = makeHarness({});
+    const gUpdIdle = makeGroup({ interrupted: true, error: '旧错' });
+    new RaceOrchestrator(hUpdIdle, [gUpdIdle]).updateRole(gUpdIdle.id, 'judge', { engine: 'kimi', modelId: 'k3' });
+    expect(gUpdIdle.error).toBe('旧错');
+  }, 60000);
 });

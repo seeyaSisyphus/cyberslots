@@ -86,6 +86,10 @@ export function RpcClientMockClass(opts: RpcClientMockOptions = {}) {
     waitReady = vi.fn((): Promise<boolean> => Promise.resolve(true));
     probeAlive = vi.fn((): Promise<boolean> => Promise.resolve(true));
     pingOnce = vi.fn((): Promise<void> => Promise.resolve());
+    setCanResume = vi.fn();
+    resetResumeCursor = vi.fn();
+    setPageVisible = vi.fn();
+    foregroundProbeTimeoutMs = vi.fn((): number => 6_000);
 
     // ── 配对：真实实现成功后落库 token/deviceId，未连接则抛 ──
     // 默认给空 AuthResult（与 `call` 的默认口径一致）；断言配对结果的用例用
@@ -116,6 +120,9 @@ export function RpcClientMockClass(opts: RpcClientMockOptions = {}) {
       return () => undefined;
     }
     onRelays(): () => void {
+      return () => undefined;
+    }
+    onProbeDead(): () => void {
       return () => undefined;
     }
 

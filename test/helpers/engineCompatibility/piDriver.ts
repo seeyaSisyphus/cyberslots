@@ -12,6 +12,8 @@
  * （`message_update{assistantMessageEvent:{type:'text_delta'}}`、
  * `tool_execution_start/end`、唯一回合静止边界 `agent_settled`）。
  */
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { EngineEvent } from '@shared/types';
 
 import type { PiFrame } from '../../../src/main/engine/pi/piProtocol';
@@ -73,6 +75,10 @@ export class PiTestDriver extends EngineTestDriver {
   constructor(options: PiTestDriverOptions) {
     const source = createEngineEventSource();
     const channel = new FakePiChannel();
+    mkdirSync(options.sessionDir, { recursive: true });
+    const sessionFile = join(options.sessionDir, `${options.sessionId ?? PI_TEST_SESSION_ID}.jsonl`);
+    writeFileSync(sessionFile, '');
+    channel.stateOverride = { sessionFile };
     const adapterOptions: PiAdapterOptions = {
       cwd: options.cwd,
       sessionDir: options.sessionDir,

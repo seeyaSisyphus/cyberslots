@@ -1,3 +1,4 @@
+import { projectBackgroundActivity, type BackgroundTaskStatus, type BackgroundTaskView } from '@shared/backgroundTask';
 import { rlog } from '../log/logger';
 
 interface QueueDispatchStateLike {
@@ -7,7 +8,14 @@ interface QueueDispatchStateLike {
   cancelling: Record<string, boolean | undefined>;
   undoing: Record<string, boolean | undefined>;
   turnRetry: Record<string, { phase?: string } | undefined>;
-  ui: Record<string, { bgPending?: { alive: number; pending: number } } | undefined>;
+  ui: Record<
+    string,
+    | {
+        bgPending?: { alive: number; pending: number };
+        backgroundTasks?: { tasks?: readonly { status: BackgroundTaskStatus; kind?: BackgroundTaskView['kind']; owner?: BackgroundTaskView['owner'] }[] };
+      }
+    | undefined
+  >;
 }
 
 export type QueueDispatchGet = () => QueueDispatchStateLike;
@@ -41,12 +49,19 @@ interface QueueDispatchGateState {
   retryPhase?: string;
   bgAlive: number;
   bgPending: number;
+  bgBlocksTurn: boolean;
 }
 
 function gateState(get: QueueDispatchGet, sessionId: string): QueueDispatchGateState {
   const st = get();
   const meta = st.sessions.find((m) => m.id === sessionId);
   const bg = st.ui[sessionId]?.bgPending;
+  const tasks = st.ui[sessionId]?.backgroundTasks?.tasks;
+  const activity = projectBackgroundActivity({
+    bgAlive: bg?.alive,
+    bgPending: bg?.pending,
+    tasks,
+  });
   return {
     hasSession: !!meta,
     status: meta?.status,
@@ -59,6 +74,7 @@ function gateState(get: QueueDispatchGet, sessionId: string): QueueDispatchGateS
     retryPhase: st.turnRetry[sessionId]?.phase,
     bgAlive: bg?.alive ?? 0,
     bgPending: bg?.pending ?? 0,
+    bgBlocksTurn: activity.blocksTurnCompletion,
   };
 }
 
@@ -71,7 +87,7 @@ export function queueDispatchBlockReason(get: QueueDispatchGet, sessionId: strin
   if (st.cancelling) return 'cancelling';
   if (st.undoing) return 'undoing';
   if (st.retryActive) return 'turn-retry';
-  if (st.bgAlive + st.bgPending > 0) return 'background';
+  if (st.bgBlocksTurn) return 'background';
   return null;
 }
 

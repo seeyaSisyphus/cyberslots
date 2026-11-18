@@ -213,6 +213,7 @@ export class RaceOrchestrator {
     this.auditEmptyDiffRecheckMs = auditEmptyDiffRecheckMs;
     this.retryBackoffBaseMs = retryBackoffBaseMs;
     for (const g of persisted ?? []) {
+      delete g.preparingRoles;
       this.groups.set(g.id, g);
       this.runtimes.set(g.id, createInitialRaceRuntimeState(g));
     }
@@ -418,7 +419,9 @@ export class RaceOrchestrator {
   /** 用户选定采纳策略（4 选 1 + 可选评语）→ 裁判据此产出最终方案 v1。 */
   adoptStrategy(raceId: string, strategy: RaceAdoptStrategy, comment?: string): void {
     const g = this.groups.get(raceId);
+    const hadBanner = Boolean(g?.interrupted || g?.error);
     if (!g || !this.commitTransition(g, { type: 'adopt.set', strategy, comment }).changed) return;
+    if (hadBanner) this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
     void this.safe(raceId, () => this.runFuse(g));
   }
 
@@ -502,14 +505,18 @@ export class RaceOrchestrator {
       // 白纸重来：先停在飞/退避与计时窗，再弃用旧裁判会话。
       this.roleRunner.abortRoleTurn(raceId, 'judge', 'retire-session');
     }
+    const hadBanner = Boolean(g.interrupted || g.error);
     this.commitTransition(g, { type: 'finalPlan.invalidateForRerun' }, { forceTouch: true });
+    if (hadBanner) this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
     void this.safe(g.id, () => this.runFuse(g));
   }
 
   /** Judge revision loop: apply a user annotation and re-fuse. */
   reviseJudge(raceId: string, annotation: string): void {
     const g = this.groups.get(raceId);
+    const hadBanner = Boolean(g?.interrupted || g?.error);
     if (!g || !this.commitTransition(g, { type: 'annotation.push', annotation }).changed) return;
+    if (hadBanner) this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
     void this.safe(raceId, () => this.runRevise(g, annotation));
   }
 
@@ -674,8 +681,10 @@ export class RaceOrchestrator {
     // 仅思考档变更且旧回合还在跑 → 不打断，新档位下一回合生效。
     if (!respawn && running) return;
     if (g.adopt && !g.finalPlan) {
+      this.clearInterrupted(g, true);
       void this.safe(g.id, () => this.runFuse(g));
     } else if (g.finalPlan && g.annotations.length >= g.finalPlanVersion) {
+      this.clearInterrupted(g, true);
       void this.safe(g.id, () => this.runRevise(g, g.annotations[g.annotations.length - 1]!));
     }
   }
@@ -729,7 +738,8 @@ export class RaceOrchestrator {
     this.commitTransition(g, { type: 'role.updateConfig', role: 'auditor', config: cfg });
     if (g.stage !== 'auditing' && g.stage !== 'repairing') return; // 审计/修复环节之外只落配置
     const auditorId = g.sessions.auditor;
-    const running = this.isRoleSessionBusy(auditorId);
+    const preparing = Boolean(g.preparingRoles?.includes('auditor'));
+    const running = this.isRoleSessionBusy(auditorId) || preparing;
     if (!respawn && running) return;
     // 并发 resume 在跑，或**别的**角色回合在飞 → 不重跑本回合（避免对在飞会话
     // 双发）。但换引擎/模型且目标会话**空闲**时仍弃用它 —— 否则下一轮
@@ -745,6 +755,10 @@ export class RaceOrchestrator {
     }
     if (respawn && auditorId) {
       this.roleRunner.abortRoleTurn(g.id, 'auditor', 'retire-session');
+    }
+    if (preparing) {
+      this.commitTransition(g, { type: 'runtime.bumpGeneration' }, { persist: false, emit: false });
+      this.setRolePreparing(g, 'auditor', false);
     }
     this.resume(g.id);
   }
@@ -779,10 +793,13 @@ export class RaceOrchestrator {
     });
   }
 
-  /** 摘掉打断标记（重试/续跑 = 恢复运行），免得链被此路径拉活后
-   *  「继续赛马」横幅卡死（resume 的防双发守卫会早退不再清它）。 */
-  private clearInterrupted(g: RaceGroup): void {
-    this.commitTransition(g, { type: 'resume.clearInterrupted' });
+  /** 摘掉打断标记与残留错误（重试/续跑/重跑裁判 = 恢复运行），免得链被此路径拉活后
+   *  双端仍保留旧横幅；`emitStage` 用于不经 `setStage()` 的路径同步清掉渲染层 `errors`。 */
+  private clearInterrupted(g: RaceGroup, emitStage = false, persist = true): boolean {
+    const res = this.commitTransition(g, { type: 'resume.clearInterrupted', clearError: true }, { persist });
+    if (!res.changed) return false;
+    if (emitStage) this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
+    return true;
   }
 
   /** 阶段链已死且当前阶段产物已齐 → 代为推进下一阶段（链活着则由它推进）。 */
@@ -903,8 +920,7 @@ export class RaceOrchestrator {
   resume(raceId: string): void {
     const g = this.groups.get(raceId);
     if (!g || !raceCommandAllowed(g, { type: 'resume' }).ok) return;
-    // 先检查阶段链或角色会话是否仍在运行，避免提前 clearStageClock / 双发。
-    const hadBanner = !!g.interrupted || !!g.error;
+    const hadBanner = Boolean(g.interrupted || g.error);
     // 选手阶段链还活着（回合在跑）时重入会对同一会话双发 prompt ——
     // 此时无需恢复，只消横幅（防误点/重启横幅残留的重复触发）。
     // 错误横幅一并消：链活着说明阶段并未失败，残留 error 只会诱导再点一次。
@@ -917,7 +933,7 @@ export class RaceOrchestrator {
     // RaceManager.prompt 的 busy-guard 同步抛出 → safe() 通用分支把
     // `interrupted`/`error` 写回 —— 第一条链明明在正常跑，界面却被标成
     // 「已打断」并弹错误横幅。这里早退即根除。
-    if (this.runtimeOf(raceId).resuming) {
+    if (this.runtimeOf(raceId).resuming || g.preparingRoles?.length) {
       this.commitTransition(g, { type: 'resume.clearInterrupted', clearError: false });
       return;
     }
@@ -931,12 +947,16 @@ export class RaceOrchestrator {
       this.commitTransition(g, { type: 'halt.markInterrupted', message: msg });
       return;
     }
-    this.commitTransition(g, { type: 'resume.begin' }, { persist: false, emit: false });
+    const clearedBanner = this.commitTransition(g, { type: 'resume.begin' }, { persist: false, emit: false }).changed;
     // 计时表是内存态：重启后没有在飞回合，停机时段天然不计（口径 = 只算 AI
     // 在跑）。恢复动作本身也不计时 —— 真正起表的是随后开窗的角色回合；清表针
     // 的细节（在飞窗归窗口自己所有）见 tracker.clearStageClock。
     this.tracker.clearStageClock(g);
-    this.touch(g);
+    this.host.persist(this.list());
+    if (clearedBanner && (g.stage === 'planning' || g.stage === 'judging' || g.stage === 'repairing')) {
+      // 不经 setStage() 进入的阶段恢复需复播 stage，确保桌面端清本地 errors 并触发远端同步。
+      this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
+    }
     void this.safe(raceId, async () => {
       switch (g.stage) {
         case 'planning':
@@ -1397,19 +1417,26 @@ export class RaceOrchestrator {
     const myGen = this.generationOf(g.id);
     this.setStage(g, 'auditing');
     const builderId = g.sessions.builder!;
-    let digest = await this.host.changesDigest(builderId);
-    if (this.stale(g, myGen)) return;
-    if (!digest.trim()) {
-      // 执行者用 shell 写文件没有 fileChange 事件，归属靠回合末影子快照扫描
-      // （有耗时），先宽限一拍再取一次，避免把采集延迟误当成未实施。
-      log.info('race', 'empty changes digest before audit; rechecking after a settle window', { raceId: g.id });
-      await this.sleepMs(this.auditEmptyDiffRecheckMs);
-      if (this.stale(g, myGen)) return;
+    let digest = '';
+    let auditorId = '';
+    this.setRolePreparing(g, 'auditor', true);
+    try {
       digest = await this.host.changesDigest(builderId);
       if (this.stale(g, myGen)) return;
+      if (!digest.trim()) {
+        // 执行者用 shell 写文件没有 fileChange 事件，归属靠回合末影子快照扫描
+        // （有耗时），先宽限一拍再取一次，避免把采集延迟误当成未实施。
+        log.info('race', 'empty changes digest before audit; rechecking after a settle window', { raceId: g.id });
+        await this.sleepMs(this.auditEmptyDiffRecheckMs);
+        if (this.stale(g, myGen)) return;
+        digest = await this.host.changesDigest(builderId);
+        if (this.stale(g, myGen)) return;
+      }
+      auditorId = await this.ensureRole(g, 'auditor');
+      if (this.stale(g, myGen)) return;
+    } finally {
+      if (!this.stale(g, myGen)) this.setRolePreparing(g, 'auditor', false);
     }
-    const auditorId = await this.ensureRole(g, 'auditor');
-    if (this.stale(g, myGen)) return;
     const cfg = g.roles.auditor;
     const out = await this.runTurnWithRetry(
       g,
@@ -1590,6 +1617,12 @@ export class RaceOrchestrator {
     // done 是硬终态：仅允许「修复预算耗尽未交付 (undelivered) → 人工放行 (overridden)」这一次终态翻案，
     // 其余重复 cancel / 迟到 delivered 一律幂等跳过（防用户中止被迟到回调改写或连击 cancel 覆盖 delivered）。
     if (g.stage === 'done' && !(outcome === 'overridden' && g.outcome === 'undelivered')) return;
+    // 修复预算耗尽收官时停掉已解耦但仍在跑的 builder/auditor（须在 finish 广播 race.done 清 bgDrain 前执行）。
+    if (outcome === 'undelivered') {
+      for (const role of ['builder', 'auditor'] as const) {
+        this.roleRunner.abortRoleTurn(g.id, role, 'supersede', { cancelIfIdle: false });
+      }
+    }
     this.settleStageTimer(g);
     this.tracker.beginStage(g);
     log.info('race', 'stage transition', { raceId: g.id, from: g.stage, to: 'done', repairRound: g.repairRound });
@@ -1696,6 +1729,10 @@ export class RaceOrchestrator {
    *  必须挂提示词护栏 —— 漏一处 = 只读角色既不进 plan 也不挂护栏（无任何只读约束）。 */
   private needsGuard(role: RaceRole, cfg: RaceRoleConfig): boolean {
     return role !== 'builder' && readOnlyMode(cfg.engine).planMode === false;
+  }
+
+  private setRolePreparing(g: RaceGroup, role: RaceRole, preparing: boolean): void {
+    this.commitTransition(g, { type: 'role.setPreparing', role, preparing }, { persist: false });
   }
 
   private setStage(g: RaceGroup, stage: RaceStage): void {

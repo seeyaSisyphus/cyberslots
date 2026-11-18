@@ -642,6 +642,37 @@ describe('RelayFailover 状态机（T2 fake deps）', () => {
     h1.failover.dispose();
     h2.failover.dispose();
   });
+
+  it('T2-24 onProbeDead：probe-dead 触发后 200ms 起探并立即兑现胜者（不再等 12s）；200ms 内同腿恢复则不切换', async () => {
+    // 改坏：onConnecting 无条件置 this.legFailed = false → 探测到 VPS 可达只挂起 pendingWinner，applied 为 []（红）。
+    const h1 = makeHarness({ connState: 'ready', clientRelayUrl: LAN, candidates: [LAN, VPS] });
+    h1.failover.onProbeDead();
+    h1.emit('authenticating');
+
+    await h1.tick(199);
+    expect(h1.probes, '前 200ms 给当前腿留出直接建连机会').toHaveLength(0);
+    await h1.tick(1);
+    expect(h1.probes.map((p) => p.url), '200ms 后立即起探候选').toEqual([VPS]);
+
+    h1.probes[0]!.resolve(probeResult(VPS, 'reachable', 18));
+    await h1.tick(0);
+    expect(h1.applied, 'probe-dead 下首个 reachable 候选立即切腿，无需等 12s').toEqual([
+      { url: VPS, cause: 'relay-rotate' },
+    ]);
+    expect(h1.announcements).toHaveLength(1);
+    h1.failover.dispose();
+
+    // 若同腿在 200ms 内完成建连恢复 ready，应取消探活、零切腿。
+    const h2 = makeHarness({ connState: 'ready', clientRelayUrl: LAN, candidates: [LAN, VPS] });
+    h2.failover.onProbeDead();
+    h2.emit('authenticating');
+    await h2.tick(100);
+    h2.emit('ready');
+    await h2.tick(300);
+    expect(h2.probes).toHaveLength(0);
+    expect(h2.applied).toHaveLength(0);
+    h2.failover.dispose();
+  });
 });
 
 // ============================================================ 2) store 接线（mock client）

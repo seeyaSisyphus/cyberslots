@@ -6,10 +6,12 @@ import { stat, writeFile } from 'node:fs/promises';
 import { statSync } from 'node:fs';
 import { app } from 'electron';
 import type { SearchHit } from '@shared/ipc';
-import type { ChatSelection, SessionMeta, UnifiedMessage, WorkflowAgentTranscript } from '@shared/types';
+import type { SessionMeta, UnifiedMessage, WorkflowAgentTranscript } from '@shared/types';
+import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
 import { ENGINE_MANIFESTS } from '@shared/engines';
+import { isAnnotationSelection } from '@shared/selectionChips';
 import { xagentDigestFields } from './xagentRpc';
-import { isRemoteVisible, type RemoteMessage, type RemoteMessageBody, type SafeSessionMeta, type SessionDigest, type SessionSummary, type RemoteTurnOutlineResult } from '@shared/remote';
+import { isRemoteVisible, type RemoteMessage, type RemoteMessageBody, type RemoteSelectionSnapshotResult, type SafeSessionMeta, type SessionDigest, type SessionSummary, type RemoteTurnOutlineResult } from '@shared/remote';
 import { buildSessionExportContent, exportFormatExtension, safeFileName } from '../engine/sessionExport';
 import { assertFsEditAllowed } from '../fs/guard';
 import { buildRemoteTurnOutline, sliceRemoteMessages, tailRemoteMessages } from './sessionMessageReads';
@@ -25,7 +27,7 @@ import { SCOPE, requireRemoteSession, requireRemoteSessionOrSidechatAllowArchive
 export interface RpcSessionReadHost {
   readonly deps: RpcDeps;
   readonly digestCache: Map<string, { stamp: string; digest: SessionDigest }>;
-  readonly compactingSessions: ReadonlySet<string>;
+  readonly compactingSessions?: ReadonlySet<string>;
   hydrateEngineCatalog(meta: SessionMeta): Promise<void>;
 }
 
@@ -158,22 +160,36 @@ export function sessionMessageBody(host: RpcSessionReadHost, params: Record<stri
 export async function sessionWorkflowTranscript(host: RpcSessionReadHost, params: Record<string, unknown>): Promise<WorkflowAgentTranscript> {
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
   const messageId = str(params.messageId, 'messageId', 64);
-  const agentId = str(params.agentId, 'agentId', 64);
+  const agentId = str(params.agentId, 'agentId', 128);
   return host.deps.sessions.workflowAgentTranscript(meta.id, messageId, agentId);
 }
 
-/** session.selectionSnapshot：手机端点击选区/批注魔法贴时按需拉取快照正文。
- *  快照可能达数万字符，不随消息投影下发（投影只带 RemoteSelectionRef 标记视图）。 */
-export function sessionSelectionSnapshot(host: RpcSessionReadHost, params: Record<string, unknown>): { selection: ChatSelection } {
+/** session.selectionSnapshot：手机端点击选区/批注魔法贴时按需拉取快照正文（支持 `queue:<id>` 排队项与历史 user 消息）。
+ *  快照可能达数万字符，不随消息投影下发（投影只带 RemoteSelectionRef 标记视图）；
+ *  命中带截图路径的批注时在字节上限内附带 screenshotDataUrl。 */
+export function sessionSelectionSnapshot(host: RpcSessionReadHost, params: Record<string, unknown>): RemoteSelectionSnapshotResult {
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
-  const messageId = str(params.messageId, 'messageId', 64);
-  const selectionId = str(params.selectionId, 'selectionId', 64);
-  const msg = host.deps.sessions
-    .getMessages(meta.id)
-    .find((m): m is Extract<UnifiedMessage, { kind: 'user' }> => m.kind === 'user' && m.id === messageId);
-  const sel = msg?.selections?.find((s) => s.id === selectionId);
+  const messageId = str(params.messageId, 'messageId', 128);
+  const selectionId = str(params.selectionId, 'selectionId', 128);
+  const selections = messageId.startsWith('queue:')
+    ? host.deps.sessions.outboxList?.(meta.id)?.find((q) => q.id === messageId.slice(6))?.selections
+    : host.deps.sessions
+        .getMessages(meta.id)
+        .find((m): m is Extract<UnifiedMessage, { kind: 'user' }> => m.kind === 'user' && m.id === messageId)
+        ?.selections;
+  const sel = selections?.find((s) => s.id === selectionId);
   if (!sel) throw new RemoteError(4000, 'selection_not_found');
-  return { selection: sel };
+  let screenshotDataUrl: string | undefined;
+  if (isAnnotationSelection(sel) && sel.attachmentPath) {
+    try {
+      if (inlineImageMime(sel.attachmentPath) && statSync(sel.attachmentPath).size <= USER_IMAGE_RETURN_MAX_BYTES) {
+        screenshotDataUrl = inlineImageDataUrl(sel.attachmentPath);
+      }
+    } catch {
+      // 文件不存在/不可读时静默省略截图，仍返回选区快照
+    }
+  }
+  return { selection: sel, ...(screenshotDataUrl ? { screenshotDataUrl } : {}) };
 }
 
 /** session.exportData — 获取会话导出数据（含完整消息序列化结果与建议文件名）。 */
@@ -316,6 +332,14 @@ export async function sessionMarkPlanImplemented(host: RpcSessionReadHost, param
 export async function sessionGetRuntime(host: RpcSessionReadHost, params: Record<string, unknown>): Promise<unknown> {
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
   let view = host.deps.service.buildRuntimeView(meta);
+  if (
+    !view.swarmSnapshot &&
+    subagentTranscriptFileLayoutOf(meta.engine) === 'antigravity-brain' &&
+    host.deps.sessions.refreshSwarmSnapshot
+  ) {
+    await host.deps.sessions.refreshSwarmSnapshot(meta.id);
+    view = host.deps.service.buildRuntimeView(meta);
+  }
   const manifest = ENGINE_MANIFESTS[meta.engine];
   const needsThinking = !view.thinking && manifest.hydratesThinkingFallback;
   const needsLabels = !view.models.labels && manifest.hydratesRemoteCatalog;

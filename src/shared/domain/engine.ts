@@ -12,6 +12,20 @@ export type EngineMap<T> = Record<EngineId, T>;
 
 export type PartialEngineMap<T> = Partial<Record<EngineId, T>>;
 
+/** 引擎运行态进程归属：区分随会话子进程同死的本地子进程与跨会话共享服务端（opencode）。 */
+export type EngineProcessOwnership = 'local-child' | 'shared-server';
+
+export const ENGINE_PROCESS_OWNERSHIP = {
+  kimi: 'local-child',
+  codex: 'local-child',
+  opencode: 'shared-server',
+  omp: 'local-child',
+  antigravity: 'local-child',
+  claude: 'local-child',
+  dsh: 'local-child',
+  pi: 'local-child',
+} as const satisfies Record<EngineId, EngineProcessOwnership>;
+
 /** Codex multi-agent 运行时版本（resolveCodexMultiAgentVersion 的三态结果）。 */
 export type CodexMultiAgentVersion = 'v2' | 'v1' | 'off';
 
@@ -283,7 +297,7 @@ export interface EngineSwitchPlan {
   /** 测量值：ok=装得下或可走原生交接；tight=文本种子装得下但占比偏高；
    *  over=装不下**可用窗口**（窗口扣除引擎开销预留，见 SEED_RESERVE_RATIO）；
    *  unknown=窗口未知且无原生交接。over 是否拦交互见
-   *  `@shared/engineSwitch.fullHandoverBlocked`（原生 > 模型窗口时放行，行条兜底，
+   *  `@shared/engineSwitch.fullHandoverBlocked`（仅在原生 > 模型窗口且目标引擎支持超窗压缩或存在更大可用模型时放行，行条兜底，
    *  契约 272），cron 仍按 over 降级/失败。 */
   tier: 'ok' | 'tight' | 'over' | 'unknown';
   /** 全量种子的字符数（未截断、未注入目标引擎）。 */
@@ -301,8 +315,12 @@ export interface EngineSwitchPlan {
   ratio?: number;
   /** 目标引擎是否有可用的**原生交接** codec。true 时全量档不经过文本种子，
    *  `SEED_ABSOLUTE_MAX_CHARS` 的文本上限不适用；交互是否拦截见
-   *  `fullHandoverBlocked`（仅原生估算 > 模型窗口时放行），cron 仍按 over 降级/失败。 */
+   *  `fullHandoverBlocked`（仅原生估算 > 模型窗口且存在超窗自救出路时放行），cron 仍按 over 降级/失败。 */
   nativeCapable?: boolean;
+  /** 目标引擎的 `/compact` 是否支持在活跃上下文已超模型窗口时分片压缩（来自 `EngineManifest.overflowCompactSupported`）。 */
+  overflowCompactable?: boolean;
+  /** 目标引擎可用模型目录与已学窗口中的最大上下文窗口（token）；存在 `maxModelWindow > estTokens` 模型时才可切后换模型自救。 */
+  maxModelWindow?: number;
   /** 目标模型解析问题（只报**已确认**的成因，不猜值）：
    *  · not-in-catalog：目录已就绪且明确没有该模型 → 目标模型不可用，阻断切换；
    *  · window-not-declared：目录认得模型但没有声明窗口（可走 keep-prose 保守预算）；

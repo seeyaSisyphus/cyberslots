@@ -135,13 +135,46 @@ describe('beginEngineSwitch — 预检编排', () => {
     expect(useChatStore.getState().engineSwitch).toBeNull();
   });
 
-  it('tier=over 但 nativeCapable：不弹决策框，直接全量走原生交接', async () => {
-    bridge.sessionEngineSwitchPlan = vi.fn(async () => ({ ...plan('over'), nativeCapable: true }));
+  it('★ tier=over + nativeCapable 且有超窗自救出路：不弹决策框，直接全量走原生交接', async () => {
+    bridge.sessionEngineSwitchPlan = vi.fn(async () => ({
+      ...plan('over'),
+      nativeCapable: true,
+      maxModelWindow: 1_000_000,
+    }));
 
     await useChatStore.getState().beginEngineSwitch(SID, TARGET);
 
     expect(useChatStore.getState().engineSwitchOver).toBeNull();
     expect(bridge.sessionForkEngine).toHaveBeenCalledWith(SID, TARGET, { handover: { mode: 'full' } });
+
+    bridge.sessionForkEngine = vi.fn(async () => ({ ...meta('new-s-2'), engine: TARGET }));
+    bridge.sessionEngineSwitchPlan = vi.fn(async () => ({
+      ...plan('over'),
+      nativeCapable: true,
+      overflowCompactable: true,
+    }));
+
+    await useChatStore.getState().beginEngineSwitch(SID, TARGET);
+
+    expect(useChatStore.getState().engineSwitchOver).toBeNull();
+    expect(bridge.sessionForkEngine).toHaveBeenCalledWith(SID, TARGET, { handover: { mode: 'full' } });
+  });
+
+  it('★ tier=over + nativeCapable 但无超窗压缩且无更大模型（防 dsh 1.8M > 1M 死锁）：弹决策框、不 fork', async () => {
+    bridge.sessionEngineSwitchPlan = vi.fn(async () => ({
+      ...plan('over'),
+      estTokens: 1_800_000,
+      window: 1_000_000,
+      maxModelWindow: 1_000_000,
+      nativeCapable: true,
+    }));
+
+    await useChatStore.getState().beginEngineSwitch(SID, TARGET);
+
+    expect(useChatStore.getState().engineSwitchOver).toMatchObject({
+      plan: { tier: 'over', estTokens: 1_800_000, maxModelWindow: 1_000_000 },
+    });
+    expect(bridge.sessionForkEngine).not.toHaveBeenCalled();
   });
 
   it('tier=over + nativeCapable 但估算未超模型窗口（0.75W,W] 预留带）：仍弹决策框、不 fork', async () => {

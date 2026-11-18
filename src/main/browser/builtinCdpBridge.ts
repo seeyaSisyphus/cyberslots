@@ -39,6 +39,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 import { log } from '../log/logger';
 import { withTimeout } from '../util/async';
+import { CdpSessionLedger } from './cdpSessionLedger';
 
 /** 桥暴露的单个 CDP 目标 = 某会话内置浏览器的活动 tab（targetId 稳定绑定当前主 frame）。 */
 export interface BuiltinBridgeTarget {
@@ -62,14 +63,42 @@ export interface BuiltinBridgeTarget {
   active: boolean;
 }
 
+export interface BuiltinExecutionContext {
+  id: number;
+  origin: string;
+  name: string;
+  uniqueId?: string;
+  auxData?: Record<string, unknown>;
+}
+
+export interface BuiltinOopifTargetInfo {
+  sessionId: string;
+  targetId: string;
+  type: 'iframe';
+  url: string;
+  title: string;
+  browserContextId?: string;
+}
+
+export type BuiltinOopifBridgeEvent =
+  | { kind: 'attached'; target: BuiltinOopifTargetInfo }
+  | { kind: 'detached'; target: BuiltinOopifTargetInfo }
+  | { kind: 'event'; targetSessionId: string; method: string; params: Record<string, unknown> };
+
 /** 桥的后端能力（生产实现 = WebBrowserService 的 agent* 方法组；测试 = fake）。 */
 export interface BuiltinBridgeBackend {
   /** 当前应暴露的全部目标（每会话活动 tab 各一）。 */
   listTargets(): BuiltinBridgeTarget[];
-  /** 向目标 tab 的共享 debugger 通道转发一条 CDP 命令；目标不存在/已切换时抛错。 */
-  sendCdp(webContentsId: number, method: string, params: Record<string, unknown>): Promise<unknown>;
+  /** 向目标 tab 的共享 debugger 通道转发一条 CDP 命令；传 targetSessionId 时转发至 OOPIF iframe 子目标。 */
+  sendCdp(webContentsId: number, method: string, params: Record<string, unknown>, targetSessionId?: string): Promise<unknown>;
   /** 订阅目标 tab 的 CDP 事件流；返回摘订阅函数。 */
   onCdpEvent(webContentsId: number, cb: (method: string, params: unknown) => void): () => void;
+  /** 查询宿主已缓存的页面级 Runtime 执行上下文；非空时跳过破坏性的 Runtime.disable。 */
+  getExecutionContexts?(webContentsId: number): BuiltinExecutionContext[];
+  /** 列出当前已附着的 OOPIF iframe 子目标（严格不含 worker / service_worker，契约 209③）。 */
+  listOopifTargets?(webContentsId: number): BuiltinOopifTargetInfo[];
+  /** 订阅 OOPIF iframe 子目标生命周期与子目标 CDP 事件。 */
+  onOopifEvent?(webContentsId: number, cb: (ev: BuiltinOopifBridgeEvent) => void): () => void;
   /** 整视口 / 裁剪 JPEG 截图（base64；视图隐藏/已销毁时抛错）。 */
   captureJpeg(
     webContentsId: number,
@@ -105,6 +134,20 @@ const ERR_TARGET_CLOSED = 'Target closed';
 const ERR_SESSION_DETACHED = 'Session detached';
 const ERR_DISPOSED = 'Bridge disposed';
 const ERR_COMMAND_FAILED = 'Command failed';
+const ERR_CONTEXT_DESTROYED = 'Execution context was destroyed.';
+const ERR_CANNOT_FIND_CONTEXT = 'Cannot find context with specified id';
+
+/** 导航期上下文销毁错误分级（只返回固定协议常量，绝不透传 err.message / URL / token）。 */
+function benignNavigationCdpError(err: unknown): string | undefined {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (/Cannot find context with specified id|Cannot find default execution context/i.test(msg)) {
+    return ERR_CANNOT_FIND_CONTEXT;
+  }
+  if (/Execution context was destroyed|Inspected target navigated or closed/i.test(msg)) {
+    return ERR_CONTEXT_DESTROYED;
+  }
+  return undefined;
+}
 
 /** 工具级预算（BrowserService 的 TOOL_TIMEOUT_MS = 30s）：单条 CDP 命令不得比工具本身活得久。 */
 const TOOL_BUDGET_MS = 30_000;
@@ -125,6 +168,11 @@ const RPC_TIMEOUT_MS: Record<string, number> = {
   'Page.reload': 15_000,
   'DOM.getDocument': 15_000,
   'Accessibility.getFullAXTree': 15_000,
+  'HeapProfiler.takeHeapSnapshot': 60_000,
+  'HeapProfiler.collectGarbage': 30_000,
+  'Profiler.takePreciseCoverage': 30_000,
+  'CSS.stopRuleUsageTracking': 20_000,
+  'Audits.enable': 15_000,
 };
 
 /** 单命令超时上限（导出供测试钉表；调用点不得另写档位）。 */
@@ -147,13 +195,22 @@ const STATE_CLASS_METHODS = new Set([
 /** 一个挂接会话（flatten 模型）：browser = 浏览器级（可再 attach 目标）；page = 页面级（转发到 tab）。 */
 interface BridgeSession {
   id: string;
-  kind: 'browser' | 'page';
-  /** page 会话绑定的目标。 */
+  kind: 'browser' | 'page' | 'oopif';
+  /** page/oopif 会话绑定的顶层目标 id。 */
   targetId?: string;
-  /** 父会话 id（root = undefined；手动 attach 的页面会话父为 browser 子会话）。 */
+  /** 父会话 id（root = undefined；手动 attach 的页面会话父为 browser 子会话；oopif 父为 page 会话）。 */
   parentId?: string;
   /** 页面事件订阅摘除。 */
   unsub?: () => void;
+  /** OOPIF 子目标事件订阅摘除（仅 page 会话在开启 Target.setAutoAttach 后挂载）。 */
+  unsubOopif?: () => void;
+  /** 本 page 会话是否开启子目标 auto-attach（OOPIF iframe）。 */
+  autoAttachChildren?: boolean;
+  /** oopif 会话映射：Electron 底层 child sessionId 与目标元数据。 */
+  oopifTargetSessionId?: string;
+  oopifTargetId?: string;
+  oopifUrl?: string;
+  oopifTitle?: string;
 }
 
 /** 单条 playwright WS 连接的完整协议状态。 */
@@ -165,6 +222,8 @@ class BridgeConn {
   private autoAttach = false;
   /** 本连接已 auto-attach 的目标（targetId → 其 page 会话 id）。 */
   private readonly autoAttached = new Map<string, string>();
+  /** 有状态域/仿真覆写账本（disconnect / dropSession 时有界回滚，防止污染用户 tab）。 */
+  private readonly stateLedger = new CdpSessionLedger();
   private seq = 0;
   /** 是否还接新命令（flush 开始即关闸：关停后迟到的帧一律丢弃）。 */
   private accepting = true;
@@ -285,13 +344,26 @@ class BridgeConn {
     return this.closing;
   }
 
-  /** socket 已断后的就地清理（不发任何帧）：幂等。 */
+  /** socket 已断后的就地清理（不发任何帧）：幂等，同时对仍存活的目标回滚有状态域/仿真。 */
   dispose(): void {
     this.accepting = false;
     this.sendable = false;
     for (const p of this.pending.values()) clearTimeout(p.timer);
     this.pending.clear();
-    for (const ses of this.sessions.values()) ses.unsub?.();
+    const targets = this.bridge.currentTargets();
+    for (const ses of this.sessions.values()) {
+      const target = ses.targetId ? targets.find((t) => t.targetId === ses.targetId) : undefined;
+      if (target) {
+        void this.stateLedger.rollbackSession(ses.id, (m, p) =>
+          this.bridge.forward(target.webContentsId, m, p, ses.oopifTargetSessionId),
+        );
+      } else {
+        this.stateLedger.takeRollbackCommands(ses.id);
+      }
+      ses.unsub?.();
+      ses.unsubOopif?.();
+    }
+    this.stateLedger.clearAll();
     this.sessions.clear();
     this.autoAttached.clear();
   }
@@ -372,6 +444,53 @@ class BridgeConn {
 
   // ------------------------------------------------------------ 页面级命令
 
+  private async handleOopifSession(
+    ses: BridgeSession,
+    target: BuiltinBridgeTarget,
+    id: number,
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<void> {
+    if (method === 'Target.getTargetInfo') {
+      this.respond(
+        id,
+        {
+          targetInfo: oopifTargetInfoOf({
+            sessionId: ses.oopifTargetSessionId ?? ses.id,
+            targetId: ses.oopifTargetId ?? ses.id,
+            type: 'iframe',
+            url: ses.oopifUrl ?? '',
+            title: ses.oopifTitle ?? '',
+          }),
+        },
+        undefined,
+        ses.id,
+      );
+      return;
+    }
+    if (method === 'Target.closeTarget') {
+      this.respond(id, { success: false }, undefined, ses.id);
+      return;
+    }
+    if (method.startsWith('Target.')) {
+      this.respond(id, {}, undefined, ses.id);
+      return;
+    }
+    try {
+      const result = await this.bridge.forward(
+        target.webContentsId,
+        method,
+        params,
+        ses.oopifTargetSessionId,
+      );
+      this.stateLedger.recordCommand(ses.id, method, params);
+      this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
+    } catch {
+      log.warn('browser.host', 'cdp oopif command failed', { method });
+      this.respond(id, undefined, { code: -32000, message: ERR_COMMAND_FAILED }, ses.id);
+    }
+  }
+
   private async handleSession(ses: BridgeSession, id: number, method: string, params: Record<string, unknown>): Promise<void> {
     if (ses.kind === 'browser') return this.handleBrowser(ses.id, id, method, params);
     const target = this.bridge.currentTargets().find((t) => t.targetId === ses.targetId);
@@ -379,35 +498,60 @@ class BridgeConn {
       this.respond(id, undefined, { code: -32000, message: ERR_TARGET_CLOSED }, ses.id);
       return;
     }
+    if (ses.kind === 'oopif') {
+      return this.handleOopifSession(ses, target, id, method, params);
+    }
     if (method === 'Target.getTargetInfo') {
       // playwright 不公包 Page 的 targetId —— BrowserService 靠页面级会话的
       // Target.getTargetInfo 回读桥 targetId 做「会话 → 活动 tab」映射比对。
       this.respond(id, { targetInfo: targetInfoOf(target) }, undefined, ses.id);
       return;
     }
+    if (method === 'Target.setAutoAttach') {
+      const enable = params.autoAttach !== false;
+      ses.autoAttachChildren = enable;
+      this.respond(id, {}, undefined, ses.id);
+      if (enable) {
+        if (!ses.unsubOopif) {
+          ses.unsubOopif = this.bridge.subscribeOopif(target.webContentsId, (ev) => {
+            this.handleOopifEvent(ses, ev);
+          });
+        }
+        for (const oopif of this.bridge.listOopifTargets(target.webContentsId)) {
+          this.attachOopifChild(ses, oopif);
+        }
+      }
+      return;
+    }
     if (method.startsWith('Target.')) {
-      // 页面会话上的 Target 域（playwright 页面初始化会发 setAutoAttach 用于 OOPIF；
-      // 单目标桥没有子目标可挂）容错 ack —— P12 实测 Electron 侧也接受该命令。
       this.respond(id, {}, undefined, ses.id);
       return;
     }
     if (method === 'Runtime.enable') {
-      // 桥层拦截③：共享 debugger 通道上 Runtime 通常已被 WebBrowserService 的批注层
-      // enable 过 —— Chromium 对同一会话内重复 enable 幂等、不重报既有执行上下文
-      // （executionContextCreated 只在首次 enable 时回放）。新挂接的 playwright 页面
-      // 会话因此永远不知道当前页的 execution context，page.evaluate 挂起直到下一次
-      // 导航（p22 探针实测：goto 后的 evaluate 正常、goto 前恒超时）。绕行：先
-      // disable 再 enable，让 Chromium 全量重报上下文 —— 事件经 attachTarget 时已
-      // 挂好的订阅扇出进本会话。副作用可控：executionContextsCleared→重新 Created
-      // 对批注层是可恢复的状态重建（layerContexts/isoContextId 随之重播回填），
-      // 且本命令只在 playwright CRPage 初始化时来一次。
+      // 若宿主 ExecutionContextCache 已缓存现存执行上下文，则只发 Runtime.enable 并将缓存的
+      // executionContextCreated 合成重放给本会话，避免 Runtime.disable 破坏正在进行的异步上下文；
+      // 仅当缓存为空时回落旧的 disable/enable 弹跳以保证无缓存场景下首次评估仍不挂起。
       try {
-        await this.bridge.forward(target.webContentsId, 'Runtime.disable', {});
-        const result = await this.bridge.forward(target.webContentsId, 'Runtime.enable', params);
-        this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
-      } catch {
-        log.warn('browser.host', 'cdp command failed', { method: 'Runtime.enable' });
-        this.respond(id, undefined, { code: -32000, message: ERR_COMMAND_FAILED }, ses.id);
+        const cached = this.bridge.executionContexts(target.webContentsId);
+        if (cached.length > 0) {
+          const result = await this.bridge.forward(target.webContentsId, 'Runtime.enable', params);
+          for (const ctx of cached) {
+            if (this.sendable) {
+              this.send({
+                method: 'Runtime.executionContextCreated',
+                params: { context: ctx },
+                sessionId: ses.id,
+              });
+            }
+          }
+          this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
+        } else {
+          await this.bridge.forward(target.webContentsId, 'Runtime.disable', {});
+          const result = await this.bridge.forward(target.webContentsId, 'Runtime.enable', params);
+          this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
+        }
+      } catch (err) {
+        this.respondForwardError(id, ses.id, 'Runtime.enable', err);
       }
       return;
     }
@@ -438,12 +582,24 @@ class BridgeConn {
     }
     try {
       const result = await this.bridge.forward(target.webContentsId, method, params);
+      this.stateLedger.recordCommand(ses.id, method, params);
       this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
-    } catch {
-      // 细节（method）只进桥自身日志；回包一律白名单文案（不透传 err.message）。
-      log.warn('browser.host', 'cdp command failed', { method });
-      this.respond(id, undefined, { code: -32000, message: ERR_COMMAND_FAILED }, ses.id);
+    } catch (err) {
+      this.respondForwardError(id, ses.id, method, err);
     }
+  }
+
+  /** 转发失败分级回包：导航期上下文销毁只记 debug 并回固定协议常量，其余记 warn 并回通用白名单。 */
+  private respondForwardError(id: number, sessionId: string, method: string, err: unknown): void {
+    const benign = benignNavigationCdpError(err);
+    if (benign) {
+      log.debug('browser.host', 'cdp context gone during navigation', { method });
+      this.respond(id, undefined, { code: -32000, message: benign }, sessionId);
+      return;
+    }
+    // 细节（method）只进桥自身日志；回包一律白名单文案（不透传 err.message）。
+    log.warn('browser.host', 'cdp command failed', { method });
+    this.respond(id, undefined, { code: -32000, message: ERR_COMMAND_FAILED }, sessionId);
   }
 
   // ------------------------------------------------------------ 会话/目标管理
@@ -470,12 +626,90 @@ class BridgeConn {
     return ses;
   }
 
-  /** 摘会话：先结算该会话全部在途命令（reason 区分「target 消失」与「主动 detach」）。 */
+  private attachOopifChild(parent: BridgeSession, oopif: BuiltinOopifTargetInfo): void {
+    if (!parent.autoAttachChildren || !this.sendable) return;
+    for (const existing of this.sessions.values()) {
+      if (
+        existing.kind === 'oopif' &&
+        existing.parentId === parent.id &&
+        existing.oopifTargetSessionId === oopif.sessionId
+      ) {
+        return;
+      }
+    }
+    const child = this.newSession('oopif', parent.targetId, parent.id);
+    child.oopifTargetSessionId = oopif.sessionId;
+    child.oopifTargetId = oopif.targetId;
+    child.oopifUrl = oopif.url;
+    child.oopifTitle = oopif.title;
+    this.send({
+      method: 'Target.attachedToTarget',
+      params: {
+        targetInfo: oopifTargetInfoOf(oopif),
+        sessionId: child.id,
+        waitingForDebugger: false,
+      },
+      sessionId: parent.id,
+    });
+  }
+
+  private handleOopifEvent(parent: BridgeSession, ev: BuiltinOopifBridgeEvent): void {
+    if (!this.sendable || !this.sessions.has(parent.id)) return;
+    if (ev.kind === 'attached') {
+      this.attachOopifChild(parent, ev.target);
+      return;
+    }
+    if (ev.kind === 'detached') {
+      for (const child of [...this.sessions.values()]) {
+        if (
+          child.kind === 'oopif' &&
+          child.parentId === parent.id &&
+          child.oopifTargetSessionId === ev.target.sessionId
+        ) {
+          this.dropSession(child.id, ERR_TARGET_CLOSED);
+          this.send({
+            method: 'Target.detachedFromTarget',
+            params: { sessionId: child.id, targetId: child.oopifTargetId ?? ev.target.targetId },
+            sessionId: parent.id,
+          });
+        }
+      }
+      return;
+    }
+    for (const child of this.sessions.values()) {
+      if (
+        child.kind === 'oopif' &&
+        child.parentId === parent.id &&
+        child.oopifTargetSessionId === ev.targetSessionId
+      ) {
+        this.send({ method: ev.method, params: ev.params, sessionId: child.id });
+        break;
+      }
+    }
+  }
+
+  /** 摘会话：先结算该会话全部在途命令（reason 区分「target 消失」与「主动 detach」），并按需回滚有状态域。 */
   private dropSession(sessionId: string, reason = ERR_SESSION_DETACHED): void {
     const ses = this.sessions.get(sessionId);
     if (!ses) return;
+    for (const child of [...this.sessions.values()]) {
+      if (child.parentId === sessionId) this.dropSession(child.id, reason);
+    }
     this.settleSession(sessionId, reason);
     ses.unsub?.();
+    ses.unsubOopif?.();
+    if (reason !== ERR_TARGET_CLOSED && ses.targetId) {
+      const target = this.bridge.currentTargets().find((t) => t.targetId === ses.targetId);
+      if (target) {
+        void this.stateLedger.rollbackSession(sessionId, (m, p) =>
+          this.bridge.forward(target.webContentsId, m, p, ses.oopifTargetSessionId),
+        );
+      } else {
+        this.stateLedger.takeRollbackCommands(sessionId);
+      }
+    } else {
+      this.stateLedger.takeRollbackCommands(sessionId);
+    }
     this.sessions.delete(sessionId);
     if (ses.targetId && this.autoAttached.get(ses.targetId) === sessionId) this.autoAttached.delete(ses.targetId);
   }
@@ -569,12 +803,31 @@ export class BuiltinCdpBridge {
     return this.backend.listTargets();
   }
 
-  forward(webContentsId: number, method: string, params: Record<string, unknown>): Promise<unknown> {
-    return this.backend.sendCdp(webContentsId, method, params);
+  forward(
+    webContentsId: number,
+    method: string,
+    params: Record<string, unknown>,
+    targetSessionId?: string,
+  ): Promise<unknown> {
+    return targetSessionId
+      ? this.backend.sendCdp(webContentsId, method, params, targetSessionId)
+      : this.backend.sendCdp(webContentsId, method, params);
   }
 
   subscribe(webContentsId: number, cb: (method: string, params: unknown) => void): () => void {
     return this.backend.onCdpEvent(webContentsId, cb);
+  }
+
+  executionContexts(webContentsId: number): BuiltinExecutionContext[] {
+    return this.backend.getExecutionContexts?.(webContentsId) ?? [];
+  }
+
+  listOopifTargets(webContentsId: number): BuiltinOopifTargetInfo[] {
+    return this.backend.listOopifTargets?.(webContentsId) ?? [];
+  }
+
+  subscribeOopif(webContentsId: number, cb: (ev: BuiltinOopifBridgeEvent) => void): () => void {
+    return this.backend.onOopifEvent?.(webContentsId, cb) ?? (() => undefined);
   }
 
   capture(
@@ -787,6 +1040,18 @@ function targetInfoOf(t: BuiltinBridgeTarget): Record<string, unknown> {
     attached: true,
     canAccessOpener: false,
     browserContextId: 'builtin',
+  };
+}
+
+function oopifTargetInfoOf(t: BuiltinOopifTargetInfo): Record<string, unknown> {
+  return {
+    targetId: t.targetId,
+    type: 'iframe',
+    title: t.title,
+    url: t.url,
+    attached: true,
+    canAccessOpener: false,
+    browserContextId: t.browserContextId || 'builtin',
   };
 }
 

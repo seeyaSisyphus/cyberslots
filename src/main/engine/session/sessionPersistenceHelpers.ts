@@ -36,8 +36,10 @@ import { isLegacyStrippedNote } from '@shared/legacyNotes';
 import { isCompactionFailureText } from '@shared/compaction';
 import { sliceInheritedHistory } from '@shared/raceContext';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import { inspectSwarmMemberAccess } from '../../swarm/swarmSnapshot';
 import { workspacePathKey } from '../../workspace/workspacePaths';
 import { asSubagentInspectable } from '../EngineAdapter';
 import { repairUsageInputNormalization } from '../usageInputNormalization';
@@ -174,7 +176,142 @@ export class SessionPersistenceCoordinator {
     if (card && sub) {
       return this.taskSubagentTranscript(sessionId, messageId, card, agentId, sub);
     }
+    if (!card && messageId === 'swarm-board' && agentId) {
+      const swarmTranscript = await this.swarmMemberTranscript(sessionId, agentId);
+      if (swarmTranscript) return swarmTranscript;
+    }
     return this.dshWorkflowAgentTranscript(sessionId, agentId);
+  }
+
+  /** Swarm 看板成员详情转录（无对应工具消息卡时按 `members.json` 归属鉴权后读取 brain 转录，并补齐派发任务书）。 */
+  private async swarmMemberTranscript(
+    sessionId: string,
+    agentId: string,
+  ): Promise<WorkflowAgentTranscript | undefined> {
+    const s = this.host.sessions.get(sessionId);
+    if (!s || subagentTranscriptFileLayoutOf(s.meta.engine) !== 'antigravity-brain') {
+      return undefined;
+    }
+    const startEngineSid = s.meta.engineSessionId || undefined;
+    const startSlot = s.meta.antigravityAccountSlot ?? 1;
+    const stillValid = (): boolean => {
+      const current = this.host.sessions.get(sessionId);
+      return Boolean(
+        current &&
+          subagentTranscriptFileLayoutOf(current.meta.engine) === 'antigravity-brain' &&
+          (current.meta.engineSessionId || undefined) === startEngineSid &&
+          (current.meta.antigravityAccountSlot ?? 1) === startSlot,
+      );
+    };
+    const access = await inspectSwarmMemberAccess({
+      engineSessionId: startEngineSid,
+      accountSlot: s.meta.antigravityAccountSlot,
+      userDataDir: this.host.userDataDir,
+      memberConversationId: agentId,
+    });
+    if (!stillValid() || !access.allowed) {
+      return { entries: [], unavailable: true, source: 'file' };
+    }
+    const matchedCardPrompt = this.host.messageStore
+      .get(sessionId)
+      .find(
+        (m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> =>
+          m.kind === 'tool_call' && Boolean(m.content?.subagent?.transcriptIds?.includes(agentId)),
+      )?.content?.taskPrompt;
+    const fallbackPrompt = matchedCardPrompt ?? access.brief;
+    const key = `${sessionId}|swarm-member|${startSlot}|${startEngineSid ?? ''}|${agentId}`;
+    const prev = this.subagentTranscriptChain.get(key) ?? Promise.resolve();
+    const task = prev
+      .catch(() => undefined)
+      .then(async (): Promise<WorkflowAgentTranscript> => {
+        if (!stillValid()) {
+          return { entries: [], unavailable: true, source: 'file' };
+        }
+        const outcome = await this.readCachedSubagentTranscriptFile(
+          key,
+          sessionId,
+          agentId,
+          access.sessionFile,
+          (filePrompt, cachedPrompt) => fallbackPrompt ?? filePrompt ?? cachedPrompt,
+          stillValid,
+        );
+        return outcome ?? { entries: [], unavailable: true, source: 'file' };
+      });
+    this.subagentTranscriptChain.set(key, task);
+    try {
+      return await task;
+    } finally {
+      if (this.subagentTranscriptChain.get(key) === task) this.subagentTranscriptChain.delete(key);
+    }
+  }
+
+  private async readCachedSubagentTranscriptFile(
+    key: string,
+    sessionId: string,
+    agentId: string | undefined,
+    sessionFile: string | undefined,
+    resolvePrompt: (filePrompt: string | undefined, cachedPrompt: string | undefined) => string | undefined,
+    canCache?: () => boolean,
+  ): Promise<WorkflowAgentTranscript | undefined> {
+    const s = this.host.sessions.get(sessionId);
+    const cached = this.subagentTranscriptCache.get(key);
+    const fileToRead = sessionFile ?? cached?.sessionFile;
+    const fromByte = cached?.source === 'file' ? cached.fromByte : 0;
+    const seqBase = cached?.source === 'file' ? cached.nextSeq : 0;
+    const fileOutcome = await readTaskSubagentTranscriptFile({
+      meta: s?.meta,
+      userDataDir: this.host.userDataDir,
+      agentId,
+      fileToRead,
+      fromByte,
+      seqBase,
+    });
+    if (canCache && !canCache()) {
+      return { entries: [], unavailable: true, source: 'file' };
+    }
+    if (!fileOutcome) return undefined;
+    const { result: fileRead, sessionFile: resolvedSessionFile } = fileOutcome;
+    if (!fileRead.unavailable && !fileRead.missing) {
+      const base = fileRead.reset || cached?.source !== 'file' ? [] : cached.entries;
+      const merged = base.concat(fileRead.entries);
+      const entries =
+        merged.length > SUBAGENT_TRANSCRIPT_FILE_MAX_ENTRIES
+          ? merged.slice(merged.length - SUBAGENT_TRANSCRIPT_FILE_MAX_ENTRIES)
+          : merged;
+      const nextSeq =
+        fileRead.nextSeq ?? (fileRead.entries.at(-1)?.seq ?? (cached?.nextSeq ?? 0) - 1) + 1;
+      const taskPrompt = resolvePrompt(fileRead.taskPrompt, cached?.taskPrompt);
+      this.cacheSubagentTranscript(key, {
+        fromByte: fileRead.nextByte ?? fromByte,
+        nextSeq,
+        entries,
+        ...(taskPrompt !== undefined ? { taskPrompt } : {}),
+        ...(fileRead.nextByte !== undefined ? { nextByte: fileRead.nextByte } : {}),
+        source: 'file',
+        sessionFile: resolvedSessionFile,
+      });
+      return {
+        entries,
+        ...(taskPrompt !== undefined ? { taskPrompt } : {}),
+        ...(fileRead.nextByte !== undefined ? { nextByte: fileRead.nextByte } : {}),
+        ...(fileRead.reset ? { reset: true } : {}),
+        ...(fileRead.tooLarge || entries.length < merged.length ? { tooLarge: true } : {}),
+        source: 'file',
+      };
+    }
+    if (fileRead.missing) {
+      const taskPrompt = resolvePrompt(undefined, cached?.taskPrompt);
+      if (cached?.source === 'file') {
+        return {
+          entries: cached.entries,
+          ...(taskPrompt !== undefined ? { taskPrompt } : {}),
+          missing: true,
+          source: cached.source,
+        };
+      }
+      return taskPrompt !== undefined ? { ...fileRead, taskPrompt } : fileRead;
+    }
+    return fileRead;
   }
 
   private async taskSubagentTranscript(
@@ -239,56 +376,20 @@ export class SessionPersistenceCoordinator {
     const legacyIds = card.content?.subagent?.transcriptIds ?? [];
     const legacyNonPrimary = legacyIds.length > 1 && agentId !== legacyIds[0];
 
-    const fromByte = cached?.source === 'file' ? cached.fromByte : 0;
-    const seqBase = cached?.source === 'file' ? cached.nextSeq : 0;
-    const fileOutcome = await readTaskSubagentTranscriptFile({
-      meta: s?.meta,
-      userDataDir: this.host.userDataDir,
+    const fileTranscript = await this.readCachedSubagentTranscriptFile(
+      key,
+      sessionId,
       agentId,
-      fileToRead,
-      fromByte,
-      seqBase,
-    });
-    if (fileOutcome) {
-      const { result: fileRead, sessionFile: resolvedSessionFile } = fileOutcome;
-      if (!fileRead.unavailable && !fileRead.missing) {
-        const base = fileRead.reset || cached?.source !== 'file' ? [] : cached.entries;
-        const merged = base.concat(fileRead.entries);
-        const entries =
-          merged.length > SUBAGENT_TRANSCRIPT_FILE_MAX_ENTRIES
-            ? merged.slice(merged.length - SUBAGENT_TRANSCRIPT_FILE_MAX_ENTRIES)
-            : merged;
-        const nextSeq =
-          fileRead.nextSeq ?? (fileRead.entries.at(-1)?.seq ?? (cached?.nextSeq ?? 0) - 1) + 1;
-        const taskPrompt = legacyNonPrimary
-          ? (fileRead.taskPrompt ?? cached?.taskPrompt)
-          : (card.content?.taskPrompt ?? fileRead.taskPrompt ?? cached?.taskPrompt);
-        this.cacheSubagentTranscript(key, {
-          fromByte: fileRead.nextByte ?? fromByte,
-          nextSeq,
-          entries,
-          ...(taskPrompt !== undefined ? { taskPrompt } : {}),
-          ...(fileRead.nextByte !== undefined ? { nextByte: fileRead.nextByte } : {}),
-          source: 'file',
-          sessionFile: resolvedSessionFile,
-        });
-        return {
-          entries,
-          ...(taskPrompt !== undefined ? { taskPrompt } : {}),
-          ...(fileRead.nextByte !== undefined ? { nextByte: fileRead.nextByte } : {}),
-          ...(fileRead.reset ? { reset: true } : {}),
-          ...(fileRead.tooLarge || entries.length < merged.length ? { tooLarge: true } : {}),
-          source: 'file',
-        };
-      }
-      if (fileRead.missing && cached) {
-        return {
-          entries: cached.entries,
-          ...(cached.taskPrompt !== undefined ? { taskPrompt: cached.taskPrompt } : {}),
-          missing: true,
-          source: cached.source,
-        };
-      }
+      sessionFile,
+      (filePrompt, cachedPrompt) =>
+        legacyNonPrimary ? (filePrompt ?? cachedPrompt) : (card.content?.taskPrompt ?? filePrompt ?? cachedPrompt),
+    );
+    if (
+      fileTranscript &&
+      !fileTranscript.unavailable &&
+      (!fileTranscript.missing || cached?.source === 'file')
+    ) {
+      return fileTranscript;
     }
 
     if (cached?.source === 'rpc-fallback') {
@@ -328,6 +429,7 @@ export class SessionPersistenceCoordinator {
         };
       }
     }
+    if (fileTranscript?.missing) return fileTranscript;
     if (cached) {
       return {
         entries: cached.entries,

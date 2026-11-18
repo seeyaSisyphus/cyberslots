@@ -29,9 +29,11 @@ export const FIRST_PAINT_BACKFILL_MAX = 3;
 /** 尾部刷新窗口：turnEnded / invalidate / 发送对账都只刷这个窗口，不冲掉已前插历史。 */
 export const REFRESH_TAIL = 140;
 
-/** 锁屏/后台回前台后的对账同步：最多尝试 8 次（约 6s 连接等待 + 拉取重试）。 */
-export const FOREGROUND_SYNC_MAX_ATTEMPTS = 8;
+/** 锁屏/后台回前台后的对账同步：最多尝试 16 次（约 11.2s，覆盖蜂窝切网 + 换腿耗时）。 */
+export const FOREGROUND_SYNC_MAX_ATTEMPTS = 16;
 export const FOREGROUND_SYNC_RETRY_MS = 700;
+/** 自动回前台同步胶囊静默宽限：短回前台（<450ms）内完成对账时不闪「同步中」胶囊。 */
+export const SYNC_PILL_DELAY_MS = 450;
 /** 超时兜底队列项的历史对账窗口：session.send 超时随附件体积缩放（15s 起，
  *  上限 120s），桌面若已接单，user 消息 createdAt 最多早于兜底项约一个超时
  *  时长；留 20s 下限与 120s 上限吸收事件调度与双端钟差。 */

@@ -38,8 +38,12 @@ function seedSession(
     /** over 档时随预检一并给出「正文全留」档的取舍（keepProseFit）：
      *  true = 窗口已知，可提供该档；缺省/false = 不给该档（决策框只剩「取消」）。 */
     fit?: boolean;
-    /** 原生交接可用：over 且估算 > 模型窗口时不应弹框（切后行条兜底）。 */
+    /** 原生交接可用：over 且估算 > 模型窗口时仅在具备超窗自救出路时才放行直切。 */
     nativeCapable?: boolean;
+    /** 目标引擎支持超窗分片压缩（如 omp）。 */
+    overflowCompactable?: boolean;
+    /** 目标引擎目录/已学最大可用模型窗口（> estTokens 时允许切后换模型自救）。 */
+    maxModelWindow?: number;
     /** 覆盖预检的估算/窗口（预留带用例：estTokens ≤ window 但 > 0.75W）。 */
     estTokens?: number;
     window?: number;
@@ -122,6 +126,8 @@ function seedSession(
         targetModelId: 'kimi-k2',
         ratio: estTokens / window,
         ...(opts.nativeCapable ? { nativeCapable: true } : {}),
+        ...(opts.overflowCompactable ? { overflowCompactable: true } : {}),
+        ...(opts.maxModelWindow !== undefined ? { maxModelWindow: opts.maxModelWindow } : {}),
         ...(opts.targetModelIssue ? { targetModelIssue: opts.targetModelIssue } : {}),
         // 「正文全留」档的真实取舍（与主进程 keepProseFitFor 同形）。
         ...(opts.fit && tier === 'over'
@@ -400,8 +406,8 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     });
   });
 
-  it("预检 tier='over' 但 nativeCapable：不弹框，直接全量 fork（原生交接）", async () => {
-    seedSession('main-sess-1', { plan: 'over', nativeCapable: true });
+  it("预检 tier='over' 但 nativeCapable 且有更大可用模型/超窗压缩：不弹框，直接全量 fork（原生交接）", async () => {
+    seedSession('main-sess-1', { plan: 'over', nativeCapable: true, maxModelWindow: 1_000_000 });
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -416,6 +422,33 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     const fork = callMock.mock.calls.find((c) => c[0] === 'session.forkToEngine');
     expect(fork).toBeDefined();
     expect(fork![1]).toMatchObject({ handover: { mode: 'full' } });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("★ 预检 tier='over' + nativeCapable 但无超窗压缩且无更大可用模型：应阻断并弹决策框", async () => {
+    seedSession('main-sess-1', {
+      plan: 'over',
+      nativeCapable: true,
+      estTokens: 1_800_000,
+      window: 1_000_000,
+      maxModelWindow: 1_000_000,
+      fit: true,
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+    await pickEngine(host, 'Kimi');
+
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(callMock.mock.calls.some((c) => c[0] === 'session.forkToEngine')).toBe(false);
 
     await act(async () => {
       root.unmount();

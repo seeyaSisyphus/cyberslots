@@ -170,6 +170,7 @@ export const NO_OVERLAY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "performance_stop_trace",
   "performance_analyze_insight",
   "audit_page",
+  "verify_page",
   "get_issues",
   "memory_snapshot",
   "code_coverage",

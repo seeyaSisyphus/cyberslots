@@ -30,11 +30,12 @@ import { BrandHero } from './BrandHero';
 import { BrandSpinner } from './BrandSpinner';
 import { EngineIcon } from './EngineIcon';
 import { RaceRoleElapsed } from './RaceRoleElapsed';
-import { MOBILE_ROLE_KEYS, MOBILE_ROLE_SHORT_KEYS, mobileMemberDotStyle } from './RaceStatusPill';
+import { MOBILE_ROLE_KEYS, MOBILE_ROLE_SHORT_KEYS, mobileMemberDotStyle, mobileRoleDisplayText } from './RaceStatusPill';
 import { PlanetOrbit } from './PlanetOrbit';
 import { fmtTokens } from '@shared/format';
 import type { RaceRole } from '@shared/race';
 import type { RaceMemberStatus } from '@shared/raceMemberStatus';
+import { resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
 import { resolveRaceSurfaceActions, roleStatusForStageView, type RaceViewModel } from '@shared/raceViewModel';
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
 import { Sheet } from './Sheet';
@@ -419,14 +420,16 @@ export default function RaceLaneSheet({
     [cfg?.engine, cfg?.modelId, showToast, state, awaiting, t],
   );
 
-  const stateText =
-    state === 'finished'
-      ? `${t('racePillFinished')} 🏁`
-      : state === 'running'
-        ? t('racePillRunningShort')
-        : state === 'stopped'
-          ? t('racePillStopped')
-          : t('racePillWaiting');
+  const displayStatus =
+    shownRole && race
+      ? resolveRaceRoleDisplayStatus({
+          role: shownRole,
+          stage: race.stage,
+          repairRound: race.repairRound,
+          status: state,
+        })
+      : state;
+  const stateText = mobileRoleDisplayText(t, displayStatus);
   const stateColor = state === 'running' ? 'var(--accent)' : state === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)';
   // 模型位走 engineRoleModelLabel：claude 别名槽位被网关转接时显示真实模型名
   // （裸 sonnet 会被误读成「跑的就是 Sonnet」）。
@@ -533,7 +536,9 @@ export default function RaceLaneSheet({
             </div>
           </div>
           <div className="flex items-center gap-1.5 px-4 pb-2.5 pt-1.5 text-[10.5px]">
-            {(state === 'stopped' || state === 'waiting') && <span style={mobileMemberDotStyle(state)} />}
+            {(state === 'stopped' || state === 'waiting' || displayStatus === 'pending_review') && (
+              <span style={mobileMemberDotStyle(state === 'stopped' ? 'stopped' : 'waiting')} />
+            )}
             <span style={{ color: stateColor, fontWeight: state === 'running' ? 500 : 400 }}>{stateText}</span>
             <RaceRoleElapsed
               raceId={race?.id ?? ''}
@@ -627,7 +632,16 @@ export default function RaceLaneSheet({
               <HiddenAttachmentInput
                 inputRef={steerDocRef}
                 accept={DRAFT_DOCUMENT_ACCEPT}
-                onFiles={(files) => addDocumentFiles(files, steerDocs, setSteerDocs, showToast)}
+                onFiles={(files) =>
+                  addDocumentFiles(files, steerDocs, setSteerDocs, showToast, {
+                    imageTarget: {
+                      images: steerImages,
+                      setImages: setSteerImages,
+                      limit: steerImageLimit,
+                      byteLimit: MOBILE_IMAGE_BASE64_MAX,
+                    },
+                  })
+                }
               />
               <button
                 type="button"

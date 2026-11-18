@@ -37,8 +37,15 @@ export function createSystemRoutes(host: RpcSystemRouteHost): RpcRouteTable {
     'stt.getVertexToken': () => deviceHandlers.sttGetVertexToken(host.deviceHost()),
     'device.ping': (_params, ctx) => {
       host.deps.registry.touchLastSeen(ctx.deviceId);
-      return { version: app.getVersion(), uptime: Math.round(process.uptime()), hostname: hostname(), now: Date.now() };
+      return {
+        version: app.getVersion(),
+        uptime: Math.round(process.uptime()),
+        hostname: hostname(),
+        now: Date.now(),
+        ...(host.deps.service?.resume?.currentCursor() ?? {}),
+      };
     },
+    'device.setVisibility': (params, ctx) => deviceHandlers.deviceSetVisibility(host.deviceHost(), params, ctx),
     'device.report': (params, ctx) => deviceHandlers.deviceReport(host.deviceHost(), params, ctx),
     'device.logs': (params, ctx) => deviceHandlers.deviceLogs(host.deviceHost(), params, ctx),
     'device.createTransfer': (_params, ctx) => host.deps.service.transfer.issue(ctx.deviceId, ctx.deviceName),

@@ -37,6 +37,10 @@ import {
   stableStringify,
   writeExpected,
 } from './replay';
+import {
+  assertScenarioOutcome,
+  backgroundLifecycleProblems,
+} from '../../scripts/engine-recorders/observer.mjs';
 const hoisted = vi.hoisted(() => {
   const nodePath = require('node:path') as typeof import('node:path');
   const nodeOs = require('node:os') as typeof import('node:os');
@@ -438,6 +442,7 @@ async function runOpencodeScenario(scenario: string, cwd: string): Promise<Repla
     projectedForExpected.push(stripTurn1DurationMs(captured[i], 1));
   }
 
+  const preDisposeEvents = [...driver.events];
   await driver.dispose({ waitForSettle: true });
   await driver.settleChanges();
   const report = driver.finalize();
@@ -445,6 +450,7 @@ async function runOpencodeScenario(scenario: string, cwd: string): Promise<Repla
   return {
     projectedForExpected,
     allEvents: [...driver.events],
+    preDisposeEvents,
     httpCalls,
     violations: report.violations,
     messageCount: driver.messages.length,
@@ -509,6 +515,24 @@ describe('opencode snapshot replay (adapter + EngineTestDriver)', () => {
 
       const mode = snapshotMode();
       assertRecordAllowed(mode);
+      if (scenario === 'background') {
+        const startedCount = result.preDisposeEvents.filter((e) => e.type === 'turn.started').length;
+        if (mode === 'eval' || startedCount > 1) {
+          const activeBg = result.preDisposeEvents.filter(
+            (e) => e.type === 'background.task.upsert' || (e.type === 'background.status' && e.alive > 0),
+          );
+          assertScenarioOutcome('background', {
+            scenario: 'background',
+            errors: 0,
+            answerErrors: [],
+            backgroundTasks: activeBg.length,
+            backgroundActive: activeBg.length > 0 ? 1 : 0,
+            lifecycleEvents: result.preDisposeEvents,
+          }, cwd, 'opencode');
+        } else {
+          expect(backgroundLifecycleProblems('dispatch-pending', result.preDisposeEvents)).toEqual([]);
+        }
+      }
       const projected = normalizeTokens(result.projectedForExpected);
       if (mode === 'refresh') {
         writeExpected({ engine: 'opencode', scenario }, projected);

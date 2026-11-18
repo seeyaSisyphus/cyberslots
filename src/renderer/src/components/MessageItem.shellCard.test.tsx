@@ -68,9 +68,22 @@ describe('桌面端命令卡展开区', () => {
     expect(el.textContent).toContain(RAW); // 原文可查（含 shell 包装）
     expect(el.textContent).toContain('typecheck ok');
 
-    // 检查是否有分别针对 Command 与 Output 的复制按钮
+    // 检查是否有分别针对 Command 与 Output 的图标复制按钮（无文字，且 Command 无内层实线框）
     const copyBtns = el.querySelectorAll('button[aria-label]');
     expect(copyBtns.length).toBeGreaterThanOrEqual(2);
+    for (const btn of copyBtns) {
+      expect(btn.textContent?.trim()).toBe('');
+    }
+    expect(el.textContent).not.toContain('复制代码');
+    expect(el.textContent).not.toContain('Copy code');
+    const preEls = el.querySelectorAll('pre');
+    expect(preEls.length).toBe(2);
+    for (const pre of preEls) {
+      expect(pre.className).toContain('scroll-quiet');
+    }
+    // Command 代码块去内嵌实线框（只留 bg-bg/85 轻量底衬，无 border/border-line）
+    expect(preEls[0]?.parentElement?.className).toContain('bg-bg/85');
+    expect(preEls[0]?.parentElement?.className).not.toMatch(/(?:^|\s)border(?:\s|$|-)/);
   });
 
   it('只有命令、暂无输出：只渲染 Command 区块，不出现 Output 标头', async () => {
@@ -114,16 +127,20 @@ describe('桌面端命令卡展开区', () => {
     expect(el.querySelector('.card-sweep')).toBeNull();
   });
 
-  it('契约 2：ShellChip 采用轻背景 tag，严禁实线边框大框套小框', async () => {
-    const el = await render(
-      shellMsg({ command: RAW, background: true, receipt: true }),
-    );
-    const chips = el.querySelectorAll('button > span.rounded');
-    expect(chips.length).toBeGreaterThanOrEqual(2);
+  it('契约 2：后台与派发微标采用轻背景/内描边 tag，严禁实线边框大框套小框', async () => {
+    const activeMsg = {
+      ...shellMsg({ command: RAW, background: true, receipt: true }),
+      status: 'in_progress',
+    } as unknown as UnifiedMessage;
+    const el = await render(activeMsg);
+    const chips = el.querySelectorAll('[data-badge="shell-bg"], [data-badge="shell-receipt"]');
+    expect(chips.length).toBe(2);
     for (const chip of chips) {
-      expect(chip.className).toContain('bg-bg-hover');
       expect(chip.className).not.toMatch(/\bborder\b/);
     }
+    expect(chips[0]?.className).toContain('bg-accent/10');
+    expect(chips[0]?.className).toContain('ring-inset');
+    expect(chips[1]?.className).toContain('bg-bg-hover');
   });
 
   it('契约 356：进行态去 Running… 同义文字，由 BrandSpinner 图形动效承载', async () => {

@@ -61,6 +61,8 @@ import type {
   ScriptExplanation,
   WorkspaceInfo,
   WorkflowAgentTranscript,
+  SwarmSnapshot,
+  SwarmBoardView,
   TowerSnapshot,
 TowerBranchList,
   TowerInboxView,
@@ -134,6 +136,8 @@ export const IPC = {
   sessionGoalSet: 'session:goal-set',
   sessionGoalControl: 'session:goal-control',
   sessionSetSwarm: 'session:set-swarm',
+  sessionSwarmSnapshot: 'session:swarm-snapshot',
+  sessionSwarmBoard: 'session:swarm-board',
   sessionSetTower: 'session:set-tower',
   sessionTowerSnapshot: 'session:tower-snapshot',
   sessionTowerBranches: 'session:tower-branches',
@@ -1851,6 +1855,10 @@ export interface CyberSlotsApi {
   sessionGoalControl(sessionId: string, action: GoalControlAction): Promise<void>;
   /** 原生 swarm 模式开关（kimi KAP agent_config.swarm_mode）。 */
   sessionSetSwarm(sessionId: string, active: boolean): Promise<void>;
+  /** Antigravity 原生 Swarm 快照补拉与手动刷新（只读，不启动引擎进程）。 */
+  sessionSwarmSnapshot(sessionId: string): Promise<SwarmSnapshot | null>;
+  /** Antigravity 原生 Swarm 消息板全文（只读，不推进引擎已读游标）。 */
+  sessionSwarmBoard(sessionId: string): Promise<SwarmBoardView>;
   /** 原生塔模式开关（kimi KAP agent_config.tower_mode / tower_base）。
    *  **错误原样透出**：塔按对话隔离，失败（实验开关未开 / 特性未装配 /
    *  非主 agent / 实例状态错主）由渲染层按类型化特征归因展示。 */

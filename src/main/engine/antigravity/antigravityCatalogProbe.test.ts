@@ -16,7 +16,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createFakeAntigravityAcpProcess } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 import { getAntigravityCatalog } from './antigravityCatalog';
-import { warmAntigravityCatalog } from './antigravityCatalogProbe';
+import { extractAntigravityCatalogFromSession, warmAntigravityCatalog } from './antigravityCatalogProbe';
 import type { AntigravityAcpProcess } from './AntigravityAcpProcess';
 import type { AntigravityCredentialSpec as AntigravityAccountEnvironment } from '../../providers/antigravity/ports';
 import type { AntigravitySpawnSpec } from './resolveAntigravity';
@@ -382,5 +382,61 @@ describe('warmAntigravityCatalog · 未安装 / spawn 同步抛错', () => {
     });
     expect(result).toMatchObject({ ok: false, models: 0, error: 'spawn EINVAL' });
     expect(getAntigravityCatalog(key)).toBeUndefined();
+  });
+
+  it('extractAntigravityCatalogFromSession 可直接复用于从 session/new 提取完整目录（含混合矩阵与无矩阵回退）', () => {
+    const extracted = extractAntigravityCatalogFromSession({
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'gpt-oss-120b-medium',
+          options: [
+            { value: 'gemini-3-flash', name: 'Gemini 3 Flash' },
+            { value: 'gpt-oss-120b-medium', name: 'GPT OSS 120B' },
+          ],
+        },
+        {
+          id: 'thought_level',
+          name: 'Thinking',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'medium',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'medium', name: 'Medium' },
+          ],
+        },
+      ],
+      models: {
+        currentModelId: 'gpt-oss-120b-medium',
+        availableModels: [
+          { modelId: 'gemini-3-flash-low', name: 'Gemini 3 Flash (Low)' },
+          { modelId: 'gemini-3-flash-high', name: 'Gemini 3 Flash (High)' },
+          { modelId: 'gpt-oss-120b-medium', name: 'GPT OSS 120B' },
+        ],
+      },
+    });
+    expect(extracted.hasVariantMatrix).toBe(true);
+    expect(extracted.initialModel).toBe('gpt-oss-120b-medium');
+    expect(extracted.models).toEqual([
+      expect.objectContaining({
+        slug: 'gemini-3-flash',
+        displayName: 'Gemini 3 Flash',
+        efforts: ['low', 'high'],
+        defaultEffort: 'low',
+      }),
+      expect.objectContaining({
+        slug: 'gpt-oss-120b-medium',
+        displayName: 'GPT OSS 120B',
+        efforts: ['low', 'medium'],
+        defaultEffort: 'medium',
+      }),
+    ]);
+
+    const emptyExtracted = extractAntigravityCatalogFromSession({});
+    expect(emptyExtracted).toEqual({ models: [], hasVariantMatrix: false, initialModel: '' });
   });
 });

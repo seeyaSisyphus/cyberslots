@@ -10,6 +10,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Archive, ArchiveRestore, ArrowUpDown, CalendarX2, Check, CheckSquare, ChevronsUpDown, MessageSquare, Minus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { baseName, timeAgo } from '@shared/format';
+import { archivedDisplayTimestamp, type ArchiveTimestampBasis } from '@shared/sessionTree';
 import type { SessionSummary } from '../rpc/protocol';
 import { groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
 import { useRemoteStore } from '../store/remoteStore';
@@ -125,6 +126,7 @@ interface Sample {
 
 const ArchivedCard = memo(function ArchivedCard({
   session,
+  timestampBasis = 'archived',
   busy,
   onOpen,
   onRestore,
@@ -136,6 +138,7 @@ const ArchivedCard = memo(function ArchivedCard({
   swipeKey = session.id,
 }: {
   session: SessionSummary;
+  timestampBasis?: ArchiveTimestampBasis;
   busy: boolean;
   onOpen?: () => void;
   onRestore: () => Promise<boolean>;
@@ -672,7 +675,7 @@ const ArchivedCard = memo(function ArchivedCard({
             </span>
             {/* 右侧相对时间戳 */}
             <span className="shrink-0 self-center pr-1 text-right font-mono text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-              {timeAgo(session.updatedAt, locale)}
+              {timeAgo(archivedDisplayTimestamp(session, timestampBasis), locale)}
             </span>
           </div>
           )}
@@ -687,6 +690,7 @@ const ArchivedCard = memo(function ArchivedCard({
 function GroupSessionList({
   groupKey,
   sessions,
+  timestampBasis,
   busyId,
   locked,
   onOpen,
@@ -698,6 +702,7 @@ function GroupSessionList({
 }: {
   groupKey: string;
   sessions: SessionSummary[];
+  timestampBasis: ArchiveTimestampBasis;
   busyId: string | null;
   /** 全局互斥在途（批量删除/批量还原）：锁死卡片滑动区的还原与删除入口。 */
   locked?: boolean;
@@ -718,6 +723,7 @@ function GroupSessionList({
         <ArchivedCard
           key={s.id}
           session={s}
+          timestampBasis={timestampBasis}
           busy={!!locked || busyId === s.id}
           onOpen={() => onOpen(s.id)}
           onRestore={() => onRestore(s.id)}
@@ -915,6 +921,13 @@ export default function ArchivePage(): JSX.Element {
     () => (preview ? cleanupMatches : sortedArchived),
     [preview, cleanupMatches, sortedArchived],
   );
+
+  const timestampBasis: ArchiveTimestampBasis =
+    sortKey === 'archivedAt' || sortKey === 'archivedAtAsc'
+      ? 'archived'
+      : sortKey === 'title' || sortKey === 'titleDesc'
+        ? 'title'
+        : 'updated';
 
   const groups = useMemo(() => {
     return groupByProject ? groupSessions(activeSessions, archiveWorkspaces, sortKey) : [];
@@ -1635,6 +1648,7 @@ export default function ArchivePage(): JSX.Element {
                     <GroupSessionList
                       groupKey={g.key}
                       sessions={g.sessions}
+                      timestampBasis={timestampBasis}
                       busyId={busyId}
                       locked={locked}
                       onOpen={(id) => {
@@ -1661,6 +1675,7 @@ export default function ArchivePage(): JSX.Element {
               <ArchivedCard
                 key={s.id}
                 session={s}
+                timestampBasis={timestampBasis}
                 busy={locked}
                 onOpen={() => {
                   haptics.impact('light');

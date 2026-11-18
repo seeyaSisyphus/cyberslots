@@ -207,6 +207,7 @@ function projectRoleView(
         )
       : false;
 
+  const preparing = Boolean(!g.interrupted && !isTerminalStage(g.stage) && g.preparingRoles?.includes(role));
   const finished = raceRoleFinished(g, role, g.stage);
   const active = raceRoleActive(g, role, g.stage);
   const canTick =
@@ -246,6 +247,7 @@ function projectRoleView(
     sessionId,
     status: meta?.status,
     backgroundPending,
+    preparing,
     activity,
     finished,
     active,

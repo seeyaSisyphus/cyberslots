@@ -125,6 +125,31 @@ function applyPulledViewModel(set: SetFn, vm: RaceViewModel): void {
   });
 }
 
+function clearRaceTransientError(set: SetFn, raceId: string): void {
+  set((s) => {
+    const cur = s.races[raceId];
+    if (!cur?.error && s.errorDismissed[raceId] === undefined) return {};
+    return {
+      ...(cur?.error
+        ? {
+            races: {
+              ...s.races,
+              [raceId]: {
+                ...cur,
+                error: undefined,
+                banner:
+                  cur.banner.kind === 'error'
+                    ? { ...cur.banner, kind: cur.interrupted ? 'halted' : 'none', message: undefined }
+                    : cur.banner,
+              },
+            },
+          }
+        : {}),
+      errorDismissed: { ...s.errorDismissed, [raceId]: undefined },
+    };
+  });
+}
+
 function refreshRace(set: SetFn, raceId: string): void {
   void window.cyberslots.raceGet(raceId).then((vm) => {
     if (vm) applyPulledViewModel(set, vm);
@@ -298,6 +323,7 @@ export const useRaceStore = create<RaceState>((set, get) => ({
   async adopt(strategy, comment) {
     const raceId = get().activeRaceId;
     if (!raceId) return;
+    clearRaceTransientError(set, raceId);
     await window.cyberslots.raceAdopt(raceId, strategy, comment).catch((err) => {
       rlog.error('race', 'raceAdopt ipc failed', { raceId, strategy }, err);
       throw err;
@@ -307,6 +333,7 @@ export const useRaceStore = create<RaceState>((set, get) => ({
   async revise(annotation) {
     const raceId = get().activeRaceId;
     if (!raceId) return;
+    clearRaceTransientError(set, raceId);
     await window.cyberslots.raceRevise(raceId, annotation);
   },
 
@@ -419,6 +446,7 @@ export const useRaceStore = create<RaceState>((set, get) => ({
   async acceptPreJudge() {
     const raceId = get().activeRaceId;
     if (!raceId) return;
+    clearRaceTransientError(set, raceId);
     await window.cyberslots.raceAcceptPreJudge(raceId).catch((err) => {
       rlog.error('race', 'raceAcceptPreJudge ipc failed', { raceId }, err);
       throw err;

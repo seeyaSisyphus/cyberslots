@@ -1604,13 +1604,13 @@ describe('RacePage · 顶栏中止二段确认', () => {
   });
 });
 
-describe('RacePage · 终局摘要与同步态', () => {
+describe('RacePage · 终局摘要与同步态及执行⇄审计闭环细分状态回归（方案 B）', () => {
   let container: HTMLDivElement;
   let root: Root;
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
-    useRemoteStore.setState({ races: [], raceViewModels: {}, racesLoaded: true });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, raceArtifacts: {}, racesLoaded: true });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -1680,5 +1680,172 @@ describe('RacePage · 终局摘要与同步态', () => {
     } finally {
       useRemoteStore.setState({ refreshRaces: origRefreshRaces, loadRace: origLoadRace });
     }
+  });
+
+  it('repairing（repairRound=1）：执行者显「修复中」、审计显「待复审」，无假冲线与假停止/假重试钮', async () => {
+    const vm = makeRace(
+      {
+        stage: 'repairing',
+        repairRound: 1,
+        audit: { passed: false, issues: ['历史问题'], body: 'audit' },
+        roles: {
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
+      },
+      {},
+      {
+        sessionStatuses: { builder: 'running', auditor: 'idle' },
+        activities: { builder: '正在修复', auditor: '一审结论' },
+      },
+    );
+    useRemoteStore.setState({
+      raceViewModels: { [vm.id]: vm },
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('修复中');
+    expect(text).toContain('待复审');
+    expect(text).not.toContain('已冲线');
+    expect(text).not.toContain('🏁');
+    expect(text).not.toContain('已停止');
+    // 审计卡不应在修复期间给出「重试」按钮
+    expect(container.querySelector('button[aria-label="重试"]')).toBeNull();
+  });
+
+  it('二次审计（auditing, repairRound=1 首轮复审起, 保留旧 FAIL）：执行者显「待审阅」、审计显「复审中」且恢复星轨与停止钮', async () => {
+    const vm = makeRace(
+      {
+        stage: 'auditing',
+        repairRound: 1,
+        audit: { passed: false, issues: ['历史问题'], body: 'audit' },
+        roles: {
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
+      },
+      {},
+      {
+        sessionStatuses: { builder: 'idle', auditor: 'running' },
+        activities: { builder: '修复已完成', auditor: '⚙ Read…' },
+        roleViewPatches: {
+          auditor: {
+            turnElapsedMs: 54_000,
+            turnClockId: 'race-test-1:auditing:auditor:2',
+            stageRoleDurationMs: 928_000,
+          },
+        },
+      },
+    );
+    useRemoteStore.setState({
+      raceViewModels: { [vm.id]: vm },
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('待审阅');
+    expect(text).toContain('复审中');
+    expect(text).not.toContain('已冲线');
+    expect(text).not.toContain('🏁');
+    // 审计恢复实时计时（15m 28s）、审计卡挂载公转星轨与单角色停止按钮；待审阅的执行者卡无星轨
+    expect(text).toContain('15m 28s');
+    const roleCards = [...container.querySelectorAll('div.cursor-pointer.rounded-2xl')];
+    const builderCard = roleCards.find((el) => el.textContent?.includes('执行者'));
+    const auditorCard = roleCards.find((el) => el.textContent?.includes('审计'));
+    expect(builderCard).toBeDefined();
+    expect(auditorCard).toBeDefined();
+    expect(builderCard?.querySelector('.engine-orbit-ring')).toBeNull();
+    expect(auditorCard?.querySelector('.engine-orbit-ring')).not.toBeNull();
+    expect(auditorCard?.querySelector('button[aria-label="停止此角色"]')).not.toBeNull();
+  });
+
+  it('二次审计前置 changesDigest 窗口（preparing=true + 会话空闲）：审计显「待复审」且不出「已停止」或停止/重试按钮', async () => {
+    const vm = makeRace(
+      {
+        stage: 'auditing',
+        repairRound: 1,
+        preparingRoles: ['auditor'],
+        audit: { passed: false, issues: ['历史问题'], body: 'audit' },
+        roles: {
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
+      },
+      {},
+      {
+        sessionStatuses: { builder: 'idle', auditor: 'idle' },
+        activities: { builder: '修复已完成', auditor: '上轮旧输出' },
+      },
+    );
+    useRemoteStore.setState({
+      raceViewModels: { [vm.id]: vm },
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('待审阅');
+    expect(text).toContain('待复审');
+    expect(text).not.toContain('已停止');
+    expect(text).not.toContain('已冲线');
+    expect(container.querySelector('button[aria-label="停止此角色"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="重试"]')).toBeNull();
+  });
+
+  it('完赛（done）：执行者与审计统一收束为「已冲线 🏁」', async () => {
+    const vm = makeRace(
+      {
+        stage: 'done',
+        delivered: true,
+        outcome: 'delivered',
+        repairRound: 2,
+        audit: { passed: true, issues: [], body: 'ok' },
+        roles: {
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
+      },
+      {},
+      { sessionStatuses: { builder: 'idle', auditor: 'idle' } },
+    );
+    useRemoteStore.setState({
+      raceViewModels: { [vm.id]: vm },
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const text = container.textContent ?? '';
+    expect((text.match(/已冲线 🏁/g) ?? []).length).toBe(2);
   });
 });

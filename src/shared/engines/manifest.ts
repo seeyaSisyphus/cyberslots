@@ -131,6 +131,8 @@ export interface EngineManifest<Id extends EngineId = EngineId> {
   readonly defaultCliChannel: 'npm' | 'native';
   readonly documentChannel?: 'kimiKap' | 'opencodePdf';
   readonly handoverSinglePromptLimit?: number;
+  /** 目标引擎的 `/compact` 是否支持在活跃上下文已超模型窗口时分片/降预算压缩（仅 `omp` 为 true）。 */
+  readonly overflowCompactSupported: boolean;
   readonly cwdBoundResume: boolean;
   readonly hydratesRemoteCatalog: boolean;
   readonly hydratesThinkingFallback: boolean;

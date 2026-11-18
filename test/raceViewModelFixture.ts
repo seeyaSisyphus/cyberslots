@@ -126,6 +126,7 @@ export function makeTestRaceViewModel(
         ? Boolean(options.backgroundPendingRoles?.includes(role)) ||
           isRaceRoleBackgroundPending(sid, g.bgDrainSessions)
         : false;
+    const preparing = Boolean(!g.interrupted && !isTerminalStage(g.stage) && g.preparingRoles?.includes(role));
     const finished = raceRoleFinished(g, role, g.stage);
     const active = raceRoleActive(g, role, g.stage);
     const canTick =
@@ -151,6 +152,7 @@ export function makeTestRaceViewModel(
       sessionId: sid,
       status,
       backgroundPending,
+      preparing,
       activity: options.activities?.[role],
       finished,
       active,

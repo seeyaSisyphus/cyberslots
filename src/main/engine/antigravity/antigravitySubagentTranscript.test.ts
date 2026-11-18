@@ -14,6 +14,7 @@ import type { SubagentTranscriptEntry } from '@shared/types';
 import {
   ANTIGRAVITY_SUBAGENT_FILE_MAX_BYTES,
   AntigravitySubagentTranscriptTailer,
+  antigravitySlotTranscriptContext,
   antigravitySubagentTranscriptPath,
   describeAntigravityTranscriptToolCall,
   readAntigravitySubagentTranscriptFile,
@@ -229,6 +230,54 @@ describe('AntigravitySubagentTranscriptTailer', () => {
     });
 
     disposed = true;
+    tailer.dispose();
+  });
+
+  it('提取 PLANNER_RESPONSE.model：无转录正文步也即时上报模型，跨步/多模型聚合成 modelsUsed', () => {
+    vi.useFakeTimers();
+    const { geminiDir, file } = makeTranscriptFile(childId);
+    const frames: Array<{ callId: string; line?: string; model?: string; modelsUsed?: string[] }> = [];
+    const tailer = new AntigravitySubagentTranscriptTailer(() => ({
+      cwd: () => '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      env: () => undefined,
+      pollMs: () => 20,
+      isDisposed: () => false,
+      onProgress: (callId, progress) => frames.push({ callId, ...progress }),
+    }));
+
+    // 首步即使未携带可入流的 thinking/content/tool_calls，模型仍同步立即上报
+    writeFileSync(
+      file,
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-hydrogen-xhigh',
+      }) + '\n',
+      'utf8',
+    );
+    tailer.track('call-model', [childId]);
+    expect(frames).toHaveLength(1);
+    expect(frames[0]).toEqual({ callId: 'call-model', model: 'gemini-4-hydrogen-xhigh' });
+
+    // 第二步切换模型并收尾：settleChild 返回最新 model 与完整去重链路 modelsUsed
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-3.8-flash-high',
+        content: '核验完毕',
+      }) + '\n',
+      'utf8',
+    );
+    const settled = tailer.settleChild(childId, true);
+    expect(settled?.model).toBe('gemini-3.8-flash-high');
+    expect(settled?.modelsUsed).toEqual(['gemini-4-hydrogen-xhigh', 'gemini-3.8-flash-high']);
     tailer.dispose();
   });
 
@@ -651,6 +700,36 @@ describe('readAntigravitySubagentTranscriptFile 与槽位锚定安全', () => {
       ).toEqual({ entries: [], unavailable: true, source: 'file' });
     } finally {
       rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('antigravitySlotTranscriptContext 仅注入槽位隔离目录键，不整包继承宿主 process.env', () => {
+    const prevProject = process.env.GOOGLE_CLOUD_PROJECT;
+    const prevAgyProject = process.env.ANTIGRAVITY_PROJECT_ID;
+    const prevXdgCache = process.env.XDG_CACHE_HOME;
+    process.env.GOOGLE_CLOUD_PROJECT = 'host-project';
+    process.env.ANTIGRAVITY_PROJECT_ID = 'host-agy-project';
+    process.env.XDG_CACHE_HOME = '/host/cache';
+    try {
+      const userDataDir = '/tmp/cs-user-data';
+      const ctx = antigravitySlotTranscriptContext(2, userDataDir);
+      const home = join(userDataDir, 'antigravity', 'accounts', 'slot-2', 'home');
+      expect(ctx.env).toEqual({
+        HOME: home,
+        USERPROFILE: home,
+        GEMINI_HOME: join(home, '.gemini'),
+      });
+      expect(ctx.env?.GOOGLE_CLOUD_PROJECT).toBeUndefined();
+      expect(ctx.env?.ANTIGRAVITY_PROJECT_ID).toBeUndefined();
+      expect(ctx.env?.XDG_CACHE_HOME).toBeUndefined();
+      expect(antigravitySlotTranscriptContext(1, userDataDir)).toEqual({ acpArgs: ['acp'] });
+    } finally {
+      if (prevProject === undefined) delete process.env.GOOGLE_CLOUD_PROJECT;
+      else process.env.GOOGLE_CLOUD_PROJECT = prevProject;
+      if (prevAgyProject === undefined) delete process.env.ANTIGRAVITY_PROJECT_ID;
+      else process.env.ANTIGRAVITY_PROJECT_ID = prevAgyProject;
+      if (prevXdgCache === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = prevXdgCache;
     }
   });
 });

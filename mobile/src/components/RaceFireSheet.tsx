@@ -526,7 +526,11 @@ export default function RaceFireSheet({
             <HiddenAttachmentInput
               inputRef={docRef}
               accept={DRAFT_DOCUMENT_ACCEPT}
-              onFiles={(files) => addDocumentFiles(files, docs, setDocs, showToast)}
+              onFiles={(files) =>
+                addDocumentFiles(files, docs, setDocs, showToast, {
+                  imageTarget: { images, setImages, limit: raceImageLimit, byteLimit: RACE_IMAGE_BASE64_MAX },
+                })
+              }
             />
             {images.length > 0 && (
               <div className="flex gap-1.5 overflow-x-auto py-1 no-scrollbar">

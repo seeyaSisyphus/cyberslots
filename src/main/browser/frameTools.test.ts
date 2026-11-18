@@ -166,7 +166,7 @@ describe("frameTools — iframe 穿透 / evaluate_script args / 导航增强（D
     expect(fnDecls.every((src) => src.includes("frameElement") && src.includes("scrollAndFrameOffset"))).toBe(true);
 
     // 直接执行注入的 rect JS 函数，验证同源嵌套 iframe 的 border+padding+rect 累加精确度
-    const evalRectFn = (0, eval)(`(${fnDecls[0]})`) as (this: unknown) => { x: number; y: number; width: number; height: number };
+    const evalRectFn = (0, eval)(`(${fnDecls[0]})`) as (this: unknown) => { x: number; y: number; width: number; height: number; needsCdp: boolean };
     const scrolled: string[] = [];
     const frameEl = {
       scrollIntoView: () => {
@@ -193,7 +193,7 @@ describe("frameTools — iframe 穿透 / evaluate_script args / 导航增强（D
     };
     const computed = evalRectFn.call(el);
     expect(scrolled).toEqual(["iframe", "el"]);
-    expect(computed).toEqual({ x: 220, y: 325, width: 30, height: 12 });
+    expect(computed).toEqual({ x: 220, y: 325, width: 30, height: 12, needsCdp: false });
   });
 
   it("evaluateWithArgs 仅把 { uid } 解析为 Element 句柄传入 callFunctionOn 并总在 finally 释放 objectId", async () => {

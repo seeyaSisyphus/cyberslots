@@ -491,5 +491,74 @@ describe('AntigravityRecovery · pendingOutcome / isHandovering / activateSlot',
     await recovery.pending('s-cron');
     expect(host.markRestricted).toHaveBeenCalledWith(1);
     expect(host.handover).not.toHaveBeenCalled();
+
+    // Goal 路径同样支持 unattendedAuto：额度耗尽不切号，403 仍执行熔断
+    recovery.noteGoal('s-cron', 'scheduled goal', undefined, { unattendedAuto: true });
+    recovery.observe('s-cron', quotaError);
+    recovery.observe('s-cron', quotaEnded);
+    await recovery.pending('s-cron');
+    expect(host.findFailover).not.toHaveBeenCalled();
+    expect(host.resumeGoal).not.toHaveBeenCalled();
+
+    recovery.noteGoal('s-cron', 'scheduled goal 2', undefined, { unattendedAuto: true });
+    recovery.observe('s-cron', { ...quotaError, code: 'antigravity-account-restricted', quotaExhausted: false });
+    recovery.observe('s-cron', quotaEnded);
+    await recovery.pending('s-cron');
+    expect(host.markRestricted).toHaveBeenCalledTimes(2);
+    expect(host.handover).not.toHaveBeenCalled();
+  });
+
+  it('首轮 end_turn 结束后，后台自起接续回合（self-resumed / transcript）命中配额耗尽仍自动切号并发“继续”续跑', async () => {
+    const { host, recovery } = harness(
+      { kind: 'switch', slot: 8 },
+      { session: vi.fn(() => ({ slot: 7 as const, modelId: 'gemini-4-hydrogen', effort: 'xhigh' })) },
+    );
+
+    // Turn 1: 用户发起 prompt，派发后台任务后以 end_turn 正常收束
+    recovery.notePrompt('s', { text: '按计划推进架构整改', effort: 'xhigh' });
+    recovery.observe('s', { type: 'turn.started', turnId: 1 });
+    recovery.observe('s', tool);
+    recovery.observe('s', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true });
+
+    // Turn 2: 后台子代理完成后自起接续，正常 background 收束
+    recovery.observe('s', { type: 'turn.started', turnId: 2 });
+    recovery.observe('s', { type: 'turn.ended', turnId: 2, stopReason: 'background', backgroundPending: true });
+
+    // Turn 3: 下一轮自起接续回合中途命中额度耗尽（无新的 notePrompt）
+    recovery.observe('s', { type: 'turn.started', turnId: 3 });
+    recovery.observe('s', { ...quotaError, turnId: 3 });
+    recovery.observe('s', { ...quotaEnded, turnId: 3 });
+    await recovery.pending('s');
+
+    expect(host.findFailover).toHaveBeenCalledWith(7, 'gemini-4-hydrogen');
+    expect(host.handover).toHaveBeenCalledWith('s', 8, false);
+    expect(host.resume).toHaveBeenCalledWith('s', '继续', undefined, 'xhigh');
+    expect(host.announce).toHaveBeenCalledOnce();
+
+    // 无人值守定时任务的后台接续回合同样继承 unattendedAuto=true，不自动切号但 403 仍熔断
+    const cron = harness(
+      { kind: 'switch', slot: 2 },
+      { session: vi.fn(() => ({ slot: 1 as const, modelId: 'gemini-4-hydrogen' })) },
+    );
+    cron.recovery.notePrompt('s-cron-bg', { text: 'cron task', unattendedAuto: true });
+    cron.recovery.observe('s-cron-bg', { type: 'turn.started', turnId: 1 });
+    cron.recovery.observe('s-cron-bg', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    cron.recovery.observe('s-cron-bg', { type: 'turn.started', turnId: 2 });
+    cron.recovery.observe('s-cron-bg', { ...quotaError, turnId: 2 });
+    cron.recovery.observe('s-cron-bg', { ...quotaEnded, turnId: 2 });
+    await cron.recovery.pending('s-cron-bg');
+    expect(cron.host.findFailover).not.toHaveBeenCalled();
+    expect(cron.host.handover).not.toHaveBeenCalled();
+
+    cron.recovery.observe('s-cron-bg', { type: 'turn.started', turnId: 3 });
+    cron.recovery.observe('s-cron-bg', {
+      ...quotaError,
+      turnId: 3,
+      code: 'antigravity-account-restricted',
+      quotaExhausted: false,
+    });
+    cron.recovery.observe('s-cron-bg', { ...quotaEnded, turnId: 3 });
+    await cron.recovery.pending('s-cron-bg');
+    expect(cron.host.markRestricted).toHaveBeenCalledWith(1);
   });
 });

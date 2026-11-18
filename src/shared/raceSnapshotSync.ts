@@ -174,6 +174,7 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
     const eliminated = isRacer && Boolean(r.eliminated?.includes(role));
     const hasSession = Boolean(r.sessions[role]);
     const backgroundPending = Boolean(rv?.backgroundPending);
+    const preparing = Boolean(rv?.preparing && !r.interrupted && !isTerminalStage(r.stage));
     const failed = Boolean(rv?.failed);
     const finished = rv?.finished ?? r.stage === 'done';
     const active = rv?.active ?? false;
@@ -185,6 +186,7 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
       hasSession,
       status: rv?.status,
       backgroundPending,
+      preparing,
       interrupted: r.interrupted,
     });
     roleViews[role] = {
@@ -192,6 +194,7 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
       memberStatus,
       ...(rv?.status !== undefined ? { status: rv.status } : {}),
       ...(backgroundPending ? { backgroundPending: true } : {}),
+      ...(preparing ? { preparing: true } : {}),
       ...(rv?.activity !== undefined ? { activity: rv.activity } : {}),
       finished,
       active,

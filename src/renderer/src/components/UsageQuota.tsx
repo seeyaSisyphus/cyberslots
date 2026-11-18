@@ -39,9 +39,10 @@ export const QUOTA_LABELS: Record<QuotaProviderId, string> = {
   deepseek: 'DeepSeek',
 };
 
-/** 悬浮小窗共享纵轴基准（Kimi / MiniMax / Antigravity / DeepSeek 对齐同一左/中/右边缘）。 */
+/** 悬浮小窗共享纵轴基准（Kimi / MiniMax / Antigravity / DeepSeek 对齐同一左/中/右边缘）。
+ *  尾列 62px + gap-x-2 保证两位数小时倒计时（如 ⏱18h15m ≈ 55px）不溢出撞上中列百分比右缘。 */
 const FLYOUT_PROVIDER_COL_CLS = 'w-[70px]';
-const FLYOUT_QUOTA_GRID_CLS = 'grid grid-cols-[1fr_50px_54px] items-center whitespace-nowrap';
+export const FLYOUT_QUOTA_GRID_CLS = 'grid grid-cols-[1fr_48px_62px] gap-x-2 items-center whitespace-nowrap';
 
 // -------------------------------------------------------------- helpers
 
@@ -557,7 +558,7 @@ export function AntigravityFlyoutQuotaRow({
               <Tip key={ch.channel} content={tipParts.join(' · ')} side="right" nowrap>
                 <span
                   data-antigravity-channel={ch.channel}
-                  className={showTailCol ? FLYOUT_QUOTA_GRID_CLS : 'grid grid-cols-[1fr_auto] items-center whitespace-nowrap'}
+                  className={showTailCol ? FLYOUT_QUOTA_GRID_CLS : 'grid grid-cols-[1fr_auto] gap-x-2 items-center whitespace-nowrap'}
                 >
                   <span className="flex min-w-0 items-center gap-1.5 text-ink-soft">
                     <QuotaLevelGlyph percent={ch.percent} tone={ch.tone} />
@@ -696,7 +697,7 @@ export function UsageQuickButton(): JSX.Element {
         <div
           onMouseEnter={show}
           onMouseLeave={hide}
-          className={`fixed bottom-11 left-2 z-50 w-[276px] rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
+          className={`fixed bottom-11 left-2 z-50 w-[292px] rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
         >
           <button
             onClick={openBig}

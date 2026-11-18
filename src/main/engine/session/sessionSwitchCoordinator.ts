@@ -15,6 +15,7 @@ import type {
   UnifiedMessage,
 } from '@shared/types';
 import { ENGINE_LABELS, planModeSupported } from '@shared/types';
+import { hiddenModelSlugs } from '@shared/modelCatalog';
 import {
   formatEngineSwitchDetail,
   formatEngineSwitchTitle,
@@ -27,6 +28,7 @@ import type { RaceContextSnapshot, RaceSessionHandover } from '@shared/raceConte
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
+import { resolveAntigravitySlotModelFallback } from '../antigravity/antigravityCatalog';
 import type { AntigravityRecovery } from '../antigravity/antigravityRecovery';
 import {
   asDocumentCapable,
@@ -72,11 +74,22 @@ import { freezeTurnModelSnapshots } from './sessionPersistenceHelpers';
 import { prepareRaceHandover, raceSeedWithInitial } from './raceHandover';
 import type { EngineHandoverReceipt, LiveSession } from './sessionTypes';
 
+function isModelIdHidden(modelId: string | undefined, hiddenSlugs?: ReadonlySet<string>): boolean {
+  if (!modelId || !hiddenSlugs?.size) return false;
+  if (hiddenSlugs.has(modelId)) return true;
+  if (modelId.includes('/') || modelId.includes(':')) return false;
+  for (const h of hiddenSlugs) {
+    if (h.endsWith(`/${modelId}`) || h.endsWith(`:${modelId}`)) return true;
+  }
+  return false;
+}
+
 export interface SwitchHost {
   readonly sessions: Map<string, LiveSession>;
   readonly settings: { get: () => AppSettings };
   readonly messageStore: MessageStore;
   resolveModelContextWindow: (engine: EngineId, modelId: string) => Promise<number | undefined>;
+  resolveMaxEngineContextWindow?: (engine: EngineId, hiddenSlugs?: ReadonlySet<string>) => Promise<number | undefined>;
   readonly handoverReceipts: Map<string, EngineHandoverReceipt>;
   readonly forkEngineInflight: Map<string, Promise<SessionMeta>>;
   readonly compactingSessions: Set<string>;
@@ -96,6 +109,7 @@ export interface SwitchHost {
     markOwnership: (wt: SessionWorktree, owner: { sessionId: string; engine: EngineId }) => Promise<void>;
     cleanup: (wt: SessionWorktree) => Promise<void>;
   };
+  supportsRuntimeFork?: (engine: EngineId) => boolean;
   supportsAgentPreset: (engine: EngineId) => boolean;
   checkTargetModelIssue: (engine: EngineId, modelId: string) => Promise<EngineSwitchPlan['targetModelIssue']>;
   require: (sessionId: string) => LiveSession;
@@ -112,7 +126,10 @@ export interface SwitchHost {
   forward: (sessionId: string, event: EngineEvent) => void;
   forwardPatchedMessage: (sessionId: string, message: UnifiedMessage, afterId: string | null) => void;
   documentPlan: (s: LiveSession) => { nativeExtensions: Set<string>; forcedExtractExtensions: Set<string> };
-  readonly agyRecovery?: Partial<Pick<AntigravityRecovery, 'hasSlot' | 'isLoggedOut' | 'pickUsableSlot'>>;
+  resetSwarmOnSwitch?: (sessionId: string) => void;
+  readonly agyRecovery?: Partial<
+    Pick<AntigravityRecovery, 'hasSlot' | 'isLoggedOut' | 'pickUsableSlot' | 'isSlotModelUnavailable'>
+  >;
 }
 
 /** 分叉、切引擎预检与原生/文本历史交接、种子生成/升级与 cwd rehome 协调器。 */
@@ -188,9 +205,42 @@ export class SessionSwitchCoordinator {
   async fork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta> {
     const src = this.host.require(sessionId);
     const sourceBusyAtEntry = this.handoverSourceBusy(sessionId);
-    if (!sourceBusyAtEntry) await this.host.ensureRuntime(src);
+    let runtimeEnsureFailed = false;
+    const needsRuntimeForFork =
+      !sourceBusyAtEntry && (this.host.supportsRuntimeFork?.(src.meta.engine) ?? true);
+    if (needsRuntimeForFork) {
+      try {
+        await this.host.ensureRuntime(src);
+      } catch (err) {
+        runtimeEnsureFailed = true;
+        log.warn(
+          'session',
+          'ensureRuntime failed during fork; degrading to seed handover',
+          { sessionId, engine: src.meta.engine },
+          err instanceof Error ? err : undefined,
+        );
+      }
+    }
     const id = randomUUID();
-    const { raw: rawHistory, recovered: history } = this.handoverHistorySnapshot(sessionId, src.meta.modelId);
+    const inheritedSlot = this.resolveInheritedAntigravitySlot(src.meta, src.meta.engine, src.meta.modelId);
+    let branchFallback: ReturnType<typeof resolveAntigravitySlotModelFallback>;
+    if (antigravityAccountPoolSupported(src.meta.engine) && inheritedSlot.slot !== undefined && src.meta.modelId) {
+      const recovery = this.host.agyRecovery;
+      const cliPath = this.host.settings.get().antigravityCliPath;
+      branchFallback = resolveAntigravitySlotModelFallback({
+        cliPath,
+        targetSlot: inheritedSlot.slot,
+        modelId: src.meta.modelId,
+        effort: src.meta.effort,
+        preferredModelId: this.host.settings.get().engineDefaults?.[src.meta.engine]?.modelId,
+        isSlotModelUnavailable: recovery?.isSlotModelUnavailable
+          ? (target, model) => recovery.isSlotModelUnavailable!(target, model)
+          : undefined,
+      });
+    }
+    const branchModel = branchFallback?.toModelId ?? src.meta.modelId;
+    const branchEffort = branchFallback?.toEffort ?? src.meta.effort;
+    const { raw: rawHistory, recovered: history } = this.handoverHistorySnapshot(sessionId, branchModel);
     const historyRecovered = history !== rawHistory;
 
     let forkedWorktree: SessionWorktree | undefined;
@@ -209,9 +259,8 @@ export class SessionSwitchCoordinator {
       workspaceRoots = workspaceRoots?.map(translate);
     }
 
-    const inheritedSlot = this.resolveInheritedAntigravitySlot(src.meta, src.meta.engine, src.meta.modelId);
     const sourceBusy = sourceBusyAtEntry || this.handoverSourceBusy(sessionId);
-    const seedOnly = sourceBusy || historyRecovered || inheritedSlot.changed;
+    const seedOnly = sourceBusy || historyRecovered || inheritedSlot.changed || runtimeEnsureFailed || !!src.meta.contextSeed;
     const fileFork = seedOnly ? undefined : prepareFileLevelFork(src.meta, cwd, this.host.usageSnapshotFor(sessionId));
     const hasFileFork = !!(fileFork?.engineSessionId || fileFork?.forkPendingFromId);
     const cwdChanged = !isSameWorkspacePath(cwd, src.meta.cwd);
@@ -230,7 +279,7 @@ export class SessionSwitchCoordinator {
     const effectiveHistory = useSeed
       ? (await resolveCompactedHistory(src.meta, history, (sid) => this.host.sessions.get(sid)?.meta)).messages
       : history;
-    const forkWindow = useSeed ? await this.forkWindowFor(src.meta.engine, src.meta.modelId, src.meta.contextWindow) : undefined;
+    const forkWindow = useSeed ? await this.forkWindowFor(src.meta.engine, branchModel, src.meta.contextWindow) : undefined;
     const forkBudget = useSeed ? handoverSeedBudget(forkWindow, src.meta.engine) : 0;
     const forkSeedHistory = useSeed
       ? (await prepareHandoverDocuments(effectiveHistory, new Set())).messages
@@ -240,6 +289,9 @@ export class SessionSwitchCoordinator {
       | { id: string; text: string }
       | undefined;
 
+    const contextWindow = branchFallback
+      ? ((await this.host.resolveModelContextWindow(src.meta.engine, branchModel)) ?? forkWindow ?? src.meta.contextWindow)
+      : (src.meta.contextWindow ?? forkWindow);
     const meta: SessionMeta = {
       id,
       engine: src.meta.engine,
@@ -249,8 +301,8 @@ export class SessionSwitchCoordinator {
       workspaceId: src.meta.workspaceId,
       workspaceRoots,
       worktree: forkedWorktree ?? src.meta.worktree,
-      modelId: src.meta.modelId,
-      effort: src.meta.effort,
+      modelId: branchModel,
+      effort: branchEffort,
       agentPreset: src.meta.agentPreset,
       subagentOverrides: src.meta.subagentOverrides,
       permissionMode: normalizePermissionMode(src.meta.engine, src.meta.permissionMode),
@@ -267,7 +319,7 @@ export class SessionSwitchCoordinator {
       forkSeedCount: history.length,
       forkAnchorId: forkAnchor?.id,
       forkAnchorText: forkAnchor?.text.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined,
-      contextWindow: src.meta.contextWindow ?? forkWindow,
+      contextWindow,
       status: 'closed',
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -286,6 +338,19 @@ export class SessionSwitchCoordinator {
     this.host.persistMetas();
     await this.host.saveMessages(id, history);
     if (sourceBusy) await this.appendBusyHandoverNote(id, !!forkedWorktree);
+    if (branchFallback && history.length > 0) {
+      const note: UnifiedMessage = {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: L(
+          `⚠ Antigravity 账号 ${inheritedSlot.slot} 不支持原模型 ${branchFallback.fromModelId}，分支已自动切换为 ${branchFallback.toModelId}。`,
+          `⚠ Antigravity account ${inheritedSlot.slot} does not support model ${branchFallback.fromModelId}; this branch switched to ${branchFallback.toModelId}.`,
+        ),
+        createdAt: Date.now(),
+      };
+      await this.host.appendSystemNote(id, note);
+    }
     if (forkedWarnings.length > 0) {
       const note: UnifiedMessage = {
         kind: 'system',
@@ -389,9 +454,39 @@ export class SessionSwitchCoordinator {
       lookupSession: (sid) => this.host.sessions.get(sid)?.meta,
     });
     if (!nativeCapable && !textSeedFits(window, plan.seedChars, engine)) plan.tier = 'over';
+    if (nativeCapable && plan.tier === 'over' && plan.window && plan.window > 0 && plan.estTokens > plan.window) {
+      const maxWindow = await this.maxAvailableContextWindowFor(engine, plan.window);
+      if (maxWindow > 0) plan.maxModelWindow = maxWindow;
+    }
     return needProseFit && plan.tier === 'over'
       ? { ...plan, ...this.keepProseFitFor(plan, effectiveHistory, engine) }
       : plan;
+  }
+
+  private maxKnownContextWindowFor(
+    engine: SessionMeta['engine'],
+    hiddenSlugs?: ReadonlySet<string>,
+  ): number | undefined {
+    let max: number | undefined;
+    for (const s of this.host.sessions.values()) {
+      if (s.meta.engine !== engine) continue;
+      if (isModelIdHidden(s.meta.modelId, hiddenSlugs)) continue;
+      const win = s.meta.contextWindow;
+      if (win && win > 0 && (max === undefined || win > max)) max = win;
+    }
+    return max;
+  }
+
+  private async maxAvailableContextWindowFor(engine: SessionMeta['engine'], currentWindow: number): Promise<number> {
+    const hidden = new Set(hiddenModelSlugs(this.host.settings.get(), engine));
+    const catalogMax = this.host.resolveMaxEngineContextWindow
+      ? await this.host.resolveMaxEngineContextWindow(engine, hidden).catch(() => undefined)
+      : undefined;
+    // 目录/别名表已声明有效窗口时直接采信（不拿历史会话残留值盖过当前目录，避免已移除模型或改配别名虚抬窗口）；
+    // 仅目录不报窗口时（如 dsh / 目录未就绪）才回退同引擎已学最大窗口。
+    if (catalogMax && catalogMax > 0) return Math.max(currentWindow, catalogMax);
+    const knownMax = this.maxKnownContextWindowFor(engine, hidden);
+    return Math.max(currentWindow, knownMax ?? 0);
   }
 
   knownContextWindowFor(
@@ -611,7 +706,7 @@ export class SessionSwitchCoordinator {
     const seed = stats.text;
     const existing = opts?.replayOriginal !== undefined ? undefined : s.meta.contextSeed;
     const raceHandover = !!s.meta.raceHandoverReceipt;
-    if (raceHandover && existing && s.meta.contextSeedIsHandover) return { wrote: false, stats, budget };
+    if (existing && s.meta.contextSeedIsHandover) return { wrote: false, stats, budget };
     if (!raceHandover && existing?.startsWith(seed)) return { wrote: false, stats, budget };
     if (raceHandover) {
       s.meta.contextSeed = raceSeedWithInitial(s.meta, seed, this.host.settings.get());
@@ -683,6 +778,7 @@ export class SessionSwitchCoordinator {
     src.meta.engineSessionId = undefined;
     src.meta.engineSessionCwd = undefined;
     src.meta.towerRetainFromEngineSessionId = undefined;
+    this.host.resetSwarmOnSwitch?.(src.meta.id);
     if (target.engineChanged || opts?.modelId || opts?.effort !== undefined) {
       src.meta.modelId = target.targetModel;
       src.meta.effort = target.targetEffort;
@@ -743,10 +839,15 @@ export class SessionSwitchCoordinator {
       throw new Error(
         plan.window
           ? plan.nativeCapable === true
-            ? L(
-                `原生转录估算 ≈${plan.estTokens} tokens，已进入 ${targetLabel} 窗口 ≈${plan.window} tokens 的预留带（系统提示/工具定义/输出需要余量）；切过去不会出现超窗行条，请改选「正文全留」或换更大窗口的模型。`,
-                `Native transcript estimate ≈${plan.estTokens} tokens is inside the reserve band of ${targetLabel}'s ≈${plan.window}-token window (system prompt / tool definitions / output need headroom); switching would show no overflow rail — choose "keep all prose" or a larger-window model.`,
-              )
+            ? plan.estTokens > plan.window
+              ? L(
+                  `原生转录估算 ≈${plan.estTokens} tokens，已超过 ${targetLabel} 窗口 ≈${plan.window} tokens，且目标引擎不支持超窗压缩或没有比当前历史更大的可用模型；直接切换会无法继续或压缩，请改选「正文全留（只裁早期工具输出）」再切换。`,
+                  `Native transcript estimate ≈${plan.estTokens} tokens exceeds ${targetLabel}'s ≈${plan.window}-token window, and the target engine cannot compact over-window history nor switch to a larger model; choose "keep all prose (trims early tool output)" before switching.`,
+                )
+              : L(
+                  `原生转录估算 ≈${plan.estTokens} tokens，已进入 ${targetLabel} 窗口 ≈${plan.window} tokens 的预留带（系统提示/工具定义/输出需要余量）；切过去不会出现超窗行条，请改选「正文全留」或换更大窗口的模型。`,
+                  `Native transcript estimate ≈${plan.estTokens} tokens is inside the reserve band of ${targetLabel}'s ≈${plan.window}-token window (system prompt / tool definitions / output need headroom); switching would show no overflow rail — choose "keep all prose" or a larger-window model.`,
+                )
             : L(
                 `上下文全量交接超过单次投递上限（装不下目标窗口）：历史 ${plan.turns} 轮 ≈${plan.estTokens} 字符（按 1 字符≈1 token 保守估算）。请改选「正文全留（只裁早期工具输出）」再切换。`,
                 `Full-context handover exceeds the single-message delivery limit (does not fit the target window): ${plan.turns} turns ≈${plan.estTokens} characters (conservative 1 char ≈ 1 token). Choose "keep all prose (trims early tool output)".`,

@@ -23,6 +23,7 @@ import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
 import { buildRaceResultReport } from '@shared/raceResultReport';
 import { RaceNotDeliveredError } from './raceChainError';
 import { raceImageLimitForEngines } from '@shared/mobileImagePolicy';
+import { projectBackgroundActivity } from '@shared/backgroundTask';
 import type { SessionPort } from '../app/sessionPort';
 import { isNoOpTurnEnd, settleEngineTurn } from '../infra/turnSettle';
 import type { SettingsStore } from '../config/settings';
@@ -560,6 +561,7 @@ export class RaceManager implements RaceSessionHost {
       commandIdForTurn: (turnId, producerEpoch) => this.sessions.commandIdForTurn(sessionId, turnId, producerEpoch),
       onMarkBgDrain: (sid, onTimeout, onCancel) => this.markBgDrain(sid, onTimeout, onCancel),
       onUnmarkBgDrain: (sid) => this.unmarkBgDrain(sid),
+      isBackgroundActive: (sid) => this.isBackgroundActive(sid),
       onSettled: ({ stopReason, usage, quotaExhausted, contextUsed, resolvedModel }) => {
         const est = this.estimateTurnCost(sessionId, usage, contextUsed, resolvedModel);
         cb(stopReason, usage, quotaExhausted, est.costUsd, est.costPartial);
@@ -657,6 +659,17 @@ export class RaceManager implements RaceSessionHost {
     if (!entry) return {};
     const cached = Math.min(usage.cachedInputTokens ?? 0, input);
     return { costUsd: estimateRowCostUsd(entry, now, input, output, cached, cnyRate, contextUsed) };
+  }
+
+  /** 会话是否仍有会阻塞回合交卷的引擎后台任务或待接续结果。 */
+  private isBackgroundActive(sessionId: string): boolean {
+    const counts = this.sessions.remoteBackgroundCounts?.(sessionId);
+    const tasks = this.sessions.backgroundTasksSnapshot?.(sessionId)?.tasks;
+    return projectBackgroundActivity({
+      bgAlive: counts?.alive,
+      bgPending: counts?.pending,
+      tasks,
+    }).blocksTurnCompletion;
   }
 
   /** 登记后台挂起并挂绝对超时（已挂起 = 保持原定时器不重置，日志只记一次）。

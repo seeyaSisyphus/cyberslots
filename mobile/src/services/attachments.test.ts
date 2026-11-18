@@ -14,7 +14,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MOBILE_ATTACHMENT_BASE64_TOTAL_MAX } from '@shared/mobileAttachmentPolicy';
-import type { DraftDocument } from '../store/remoteStore';
+import type { DraftDocument, LocalImage } from '../store/remoteStore';
 import { translate } from '../i18n';
 import {
   addDocumentFiles,
@@ -211,6 +211,83 @@ describe('addDocumentFiles —— 类型 / 张数 / 体积 / 读取', () => {
     addDocumentFiles(null, [], state.setDocs, toast);
     expect(state.setDocs).not.toHaveBeenCalled();
     expect(toast).not.toHaveBeenCalled();
+  });
+
+  it('配置 imageTarget 时：选中图片自动分流至图片通道，不报「不支持该文件类型」，且不受文档满额阻塞', async () => {
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((f: Blob) => `blob:route-${f instanceof File ? f.name : 'img'}`);
+    URL.revokeObjectURL = vi.fn();
+    try {
+      const fullDocs: DraftDocument[] = Array.from({ length: 10 }, (_, i) => ({
+        key: `k${i}`,
+        name: `f${i}.pdf`,
+        mime: 'application/pdf',
+        size: 1,
+        dataBase64: 'AA==',
+      }));
+      const docState = makeState(fullDocs);
+      let images: LocalImage[] = [];
+      const setImages = vi.fn((update: LocalImage[] | ((prev: LocalImage[]) => LocalImage[])) => {
+        images = typeof update === 'function' ? update(images) : update;
+      });
+      const toast = vi.fn();
+
+      addDocumentFiles(
+        [new File(['GIF89a'], 'shot.gif', { type: '' })],
+        fullDocs,
+        docState.setDocs,
+        toast,
+        { imageTarget: { images, setImages, limit: 5 } },
+      );
+
+      expect(toast).not.toHaveBeenCalled();
+      expect(docState.setDocs).not.toHaveBeenCalled();
+      expect(images).toHaveLength(1);
+      expect(images[0]!.mime).toBe('image/gif');
+      await vi.waitFor(() => {
+        expect(images[0]?.dataBase64).not.toBe('');
+      });
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+
+  it('配置 imageTarget 时：图 + 文档混选各自进入对应草稿桶，伪装成 image/* 的 .exe 仍被拒绝', async () => {
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((f: Blob) => `blob:mix-${f instanceof File ? f.name : 'img'}`);
+    URL.revokeObjectURL = vi.fn();
+    try {
+      const docState = makeState();
+      let images: LocalImage[] = [];
+      const setImages = (update: LocalImage[] | ((prev: LocalImage[]) => LocalImage[])): void => {
+        images = typeof update === 'function' ? update(images) : update;
+      };
+      const toast = vi.fn();
+
+      addDocumentFiles(
+        [
+          pdf('需求.pdf'),
+          new File(['WEBP'], 'diagram.webp', { type: 'image/webp' }),
+          new File(['MZ'], 'evil.exe', { type: 'image/png' }),
+        ],
+        [],
+        docState.setDocs,
+        toast,
+        { imageTarget: { images, setImages, limit: 10 } },
+      );
+
+      expect(images).toHaveLength(1);
+      expect(images[0]!.mime).toBe('image/webp');
+      expect(docState.get().map((d) => d.name)).toEqual(['需求.pdf']);
+      expect(toast).toHaveBeenCalledTimes(1);
+      expect(toast).toHaveBeenCalledWith(translate('attachmentTypeUnsupported'));
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
   });
 });
 

@@ -145,6 +145,8 @@ export interface EngineDescriptor<Id extends EngineId = EngineId> {
   readonly hasNativeAccountRecovery: boolean;
   readonly tagsUsageRepairedOnWrite: boolean;
   readonly supportsModelNotFoundHeal: boolean;
+  /** Lazy fork reads source session/thread metadata from the live adapter (`forkSource`). */
+  readonly usesRuntimeForkSource?: boolean;
   readonly stripsImplausibleContextUsed: boolean;
   readonly supportsHostSubagentTranscript: boolean;
   readonly isResumeBlockedByCwd: (meta: SessionMeta, resumeId?: string) => boolean;

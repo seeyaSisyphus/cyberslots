@@ -15,6 +15,7 @@
 import { useEffect } from 'react';
 
 import { isWorkStage, stageAccumulatedMs, type RaceRole, type RaceStage, type RacerRole } from '@shared/race';
+import { resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
 import {
   pitRolesForStageView,
   resolveRaceStageElapsedMs,
@@ -22,7 +23,7 @@ import {
   type RaceViewModel,
 } from '@shared/raceViewModel';
 
-import { raceRoleKey, raceRoleShortKey, useT } from '../../i18n';
+import { raceDisplayStatusKey, raceRoleKey, raceRoleShortKey, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
@@ -34,14 +35,6 @@ import { useEdgeFade } from '../../hooks/useEdgeFade';
 import { fmtCost, fmtElapsed, fmtTokens } from '@shared/format';
 
 export type RaceChipStatus = 'running' | 'finished' | 'stopped' | 'waiting' | 'done';
-
-const STATUS_TEXT_KEY = {
-  running: 'raceLaneRunning',
-  finished: 'raceLaneFinished',
-  stopped: 'raceLaneStopped',
-  waiting: 'racePitWaiting',
-  done: 'raceStageDone',
-} as const;
 
 const STATUS_DOT_CLASS = {
   running: 'race-pit-dot--running',
@@ -86,9 +79,18 @@ function RacePitChip({
           ? 'stopped'
           : 'waiting'
         : rawStatus;
+  const isDoneChip = stage === 'done' && !rv?.failed;
+  const displayStatus = resolveRaceRoleDisplayStatus({
+    role,
+    stage: isDoneChip ? 'done' : race.stage,
+    repairRound: race.repairRound,
+    status: isDoneChip ? 'finished' : status === 'done' ? 'finished' : status,
+  });
+  const showFinishFlag = isDoneChip || displayStatus === 'finished';
+  const dotClass = displayStatus === 'pending_review' ? STATUS_DOT_CLASS.waiting : STATUS_DOT_CLASS[status];
 
   const activity = rv?.activity ?? null;
-  const statusText = t(STATUS_TEXT_KEY[status]);
+  const statusText = isDoneChip ? t('raceStageDone') : t(raceDisplayStatusKey(displayStatus));
   const roleLabel = t(raceRoleKey(role));
   const cfg = race.roles[role];
   const model = cfg ? modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel') : '';
@@ -107,13 +109,13 @@ function RacePitChip({
         <span className="flex h-3 w-3 shrink-0 items-center justify-center">
           {status === 'running' ? (
             <BrandSpinner size={11} />
-          ) : status === 'done' || status === 'finished' ? (
+          ) : showFinishFlag ? (
             <FinishFlag size={11} className="text-accent" />
           ) : (
-            <span className={`race-pit-dot ${STATUS_DOT_CLASS[status]}`} />
+            <span className={`race-pit-dot ${dotClass}`} />
           )}
         </span>
-        <span className={`race-pit-badge ${status === 'done' || status === 'finished' ? 'text-accent' : 'text-ink-soft'}`}>
+        <span className={`race-pit-badge ${showFinishFlag ? 'text-accent' : 'text-ink-soft'}`}>
           {t(raceRoleShortKey(role))}
         </span>
         {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}

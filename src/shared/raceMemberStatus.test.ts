@@ -148,3 +148,14 @@ describe('raceMemberStatus · backgroundPending / isRaceSessionBusy / isRaceRole
     expect(isRaceRoleBackgroundPending('s1', undefined, { alive: 0, pending: 0 }, [{ status: 'completed' }])).toBe(false);
   });
 });
+
+describe('raceMemberStatus · preparing（阶段内前置准备窗口）', () => {
+  it('非打断态下 idle + preparing=true → waiting，不因复用上轮 idle 会话误闪「已停止」', () => {
+    expect(raceMemberStatus(input({ status: 'idle', preparing: true }))).toBe('waiting');
+  });
+
+  it('打断态或真实在飞回合的优先级高于 preparing', () => {
+    expect(raceMemberStatus(input({ interrupted: true, status: 'idle', preparing: true }))).toBe('stopped');
+    expect(raceMemberStatus(input({ status: 'running', preparing: true }))).toBe('running');
+  });
+});

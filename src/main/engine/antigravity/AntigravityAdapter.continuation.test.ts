@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { foldMessages } from '@shared/messageFold';
 import { buildStream, foldFinishedTurns } from '@shared/turnFold';
@@ -1516,5 +1516,707 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     await waitFor(() => of(h.events, 'turn.ended').length === 2);
     expect(of(h.events, 'turn.ended')[1]).toMatchObject({ stopReason: 'background', backgroundPending: false });
     expect(of(h.events, 'text.delta').some((e) => e.text.includes('"q0":"continue"'))).toBe(true);
+  });
+
+  it('契约 575：仅自起可见输出回合带 showStats=true 并生成 turn_end，纯回写旧卡不产生空统计行', async () => {
+    const h = createAntigravityHarness({
+      adapter: { selfResumedQuietMs: 40 },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'call-show-1', title: 'bash', kind: 'execute', status: 'in_progress' });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'TURN1_OK' } });
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'call-show-1', status: 'completed' });
+        }, 80);
+        setTimeout(() => {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'CONT_REPLY' } });
+        }, 220);
+      `,
+    });
+    cleanups.push(() => h.cleanup());
+
+    let messages: UnifiedMessage[] = [];
+    await h.adapter.start();
+    await h.adapter.prompt('run');
+    await waitFor(() => of(h.events, 'turn.ended').length === 3, 4_000);
+
+    for (const ev of h.events) {
+      messages = foldMessages(messages, ev, { engine: 'antigravity', aborted: false });
+    }
+    const ended = of(h.events, 'turn.ended');
+    expect(ended[0]!.stopReason).toBe('end_turn');
+    expect(ended[1]).toMatchObject({ stopReason: 'background' });
+    expect(ended[1]!.showStats).toBeUndefined();
+    expect(ended[2]).toMatchObject({ stopReason: 'background', showStats: true });
+
+    const turnEnds = messages.filter((m) => m.kind === 'turn_end');
+    expect(turnEnds).toHaveLength(2);
+  });
+
+  it('ACP 自起回合收口后同步转录游标与步号：补记 CHECKPOINT/PLANNER 用量，且后续尾随第2个子代理时不重放已播步', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-acp-sync-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const child1 = '60000000-0000-4000-8000-000000000001';
+    const child2 = '60000000-0000-4000-8000-000000000002';
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        selfResumedQuietMs: 80,
+        transcriptPollMs: 10,
+        subagentDispatchBindTimeoutMs: 200,
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DISPATCHING' } });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-a', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'a', Role: 'A', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-a', status: 'completed', content: [] });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-b', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'b', Role: 'B', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-b', status: 'completed', content: [] });
+        setTimeout(() => result(message.id, { stopReason: 'end_turn' }), 120);
+        setTimeout(() => {
+          update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '<SYSTEM_MESSAGE>\\n[Message] sender=${child1} content=c1\\n</SYSTEM_MESSAGE>' } });
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ACP_SPOKEN_ONCE' } });
+        }, 200);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true });
+    });
+
+    await h.adapter.start();
+    const promptDone = h.adapter.prompt('spawn 2');
+    await waitFor(() => of(h.events, 'tool.upsert').length >= 2, 2_000);
+    appendFileSync(
+      transcriptFile,
+      [
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [
+            { name: 'invoke_subagent', args: { Prompt: 'a', Role: 'A', TypeName: 'research' } },
+            { name: 'invoke_subagent', args: { Prompt: 'b', Role: 'B', TypeName: 'research' } },
+          ],
+        },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{\n  "conversationId": "${child1}"\n}` },
+        { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{\n  "conversationId": "${child2}"\n}` },
+      ].map((s) => JSON.stringify(s)).join('\n') + '\n',
+      'utf8',
+    );
+    await promptDone;
+
+    // Wait for ACP spontaneous turn 2 to open before appending turn 2 transcript steps (and trailing child2 notification).
+    await waitFor(() => of(h.events, 'turn.started').length === 2, 2_000);
+
+    // 在 ACP 自起回合（step 4..6）落盘的同时，末尾附带尚未被 ACP 消费的 child2 完成通知（step 7）。
+    appendFileSync(
+      transcriptFile,
+      [
+        {
+          step_index: 4,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${child1} content=c1\n</SYSTEM_MESSAGE>`,
+        },
+        {
+          step_index: 5,
+          source: 'SYSTEM',
+          type: 'CHECKPOINT',
+          status: 'DONE',
+          input_tokens: 100,
+          cache_read_tokens: 200,
+          output_tokens: 50,
+          content: '# Resuming from a compaction\nSECRET_RECOVERY_PROSE',
+        },
+        {
+          step_index: 6,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          input_tokens: 300,
+          cache_read_tokens: 500,
+          output_tokens: 80,
+          content: 'ACP_SPOKEN_ONCE',
+          tool_calls: [],
+        },
+        {
+          step_index: 7,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${child2} content=c2\n</SYSTEM_MESSAGE>`,
+        },
+      ].map((s) => JSON.stringify(s)).join('\n') + '\n',
+      'utf8',
+    );
+
+    await waitFor(() => of(h.events, 'turn.ended').length >= 2, 4_000);
+    await waitFor(
+      () => of(h.events, 'tool.upsert').filter((e) => e.status === 'completed').length >= 2,
+      4_000,
+    );
+    // 给尾随轮询多留几拍确认第 6 步不会重放。
+    await new Promise((r) => setTimeout(r, 60));
+
+    const spokenText = of(h.events, 'text.delta').filter((e) => e.text.includes('ACP_SPOKEN_ONCE'));
+    expect(spokenText).toHaveLength(1);
+    expect(of(h.events, 'text.delta').some((e) => e.text.includes('SECRET_RECOVERY_PROSE'))).toBe(false);
+    expect(of(h.events, 'turn.ended')[1]!.usage).toMatchObject({
+      inputTokens: 1100,
+      outputTokens: 130,
+    });
+    expect(of(h.events, 'turn.ended')[1]!.showStats).toBe(true);
+  });
+
+  it('默认注入插件 profile 后 pendingTtlMs 为 5 分钟：65s 压缩 CHECKPOINT 期间不会误清 pending', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-checkpoint-ttl-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const childId = '70000000-0000-4000-8000-000000000001';
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        transcriptPollMs: 5_000,
+        subagentDispatchBindTimeoutMs: 2_000,
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-ttl', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'x', Role: 'X', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-ttl', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' } }] });
+        setTimeout(() => result(message.id, { stopReason: 'end_turn' }), 20);
+      `,
+    });
+    cleanups.push(async () => {
+      vi.useRealTimers();
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('spawn slow compact');
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 1, pending: 0 });
+
+    appendFileSync(
+      transcriptFile,
+      JSON.stringify({
+        step_index: 3,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${childId} content=done\n</SYSTEM_MESSAGE>`,
+      }) + '\n',
+      'utf8',
+    );
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 1 });
+
+    await vi.advanceTimersByTimeAsync(35_000);
+    // 超过旧 30s 上限：因默认接入 ANTIGRAVITY_PLUGIN 5 分钟 TTL，仍保留 pending 等待转录落地。
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 0, pending: 1 });
+
+    appendFileSync(
+      transcriptFile,
+      JSON.stringify({
+        step_index: 4,
+        source: 'SYSTEM',
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        input_tokens: 500,
+        cache_read_tokens: 1000,
+        output_tokens: 200,
+        content: '# Resuming from a compaction\nDO_NOT_LEAK',
+      }) + '\n',
+      'utf8',
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(of(h.events, 'turn.started').length).toBe(2);
+
+    appendFileSync(
+      transcriptFile,
+      JSON.stringify({
+        step_index: 5,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        input_tokens: 100,
+        cache_read_tokens: 200,
+        output_tokens: 50,
+        content: 'RESUMED_AFTER_COMPACT',
+        tool_calls: [],
+      }) + '\n',
+      'utf8',
+    );
+    await vi.advanceTimersByTimeAsync(6_000);
+
+    expect(of(h.events, 'turn.ended')).toHaveLength(2);
+    expect(of(h.events, 'turn.ended')[1]).toMatchObject({ stopReason: 'background', showStats: true });
+    expect(of(h.events, 'text.delta').some((e) => e.text === 'RESUMED_AFTER_COMPACT')).toBe(true);
+    expect(of(h.events, 'text.delta').some((e) => e.text.includes('DO_NOT_LEAK'))).toBe(false);
+  });
+
+  it('ACP 自起回合本地转录仍在执行工具（ACP 无帧超 selfResumedQuietMs）时不提前误发 turn.ended，直到空工具 PLANNER 收笔后才结算', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-self-resumed-tx-busy-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        selfResumedQuietMs: 60,
+        transcriptPollMs: 10,
+        backgroundPendingTimeoutMs: 5_000,
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'cmd-1', kind: 'execute', title: 'bg test', status: 'in_progress', rawInput: { CommandLine: 'npm test' } });
+        setTimeout(() => result(message.id, { stopReason: 'end_turn' }), 20);
+        setTimeout(() => {
+          update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'PLANNING_BATCH_WRITE' } });
+        }, 80);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('run repair');
+    expect(of(h.events, 'turn.ended')).toHaveLength(1);
+
+    await waitFor(() => of(h.events, 'turn.started').length === 2, 2_000);
+
+    // 模拟真实事故：agy 写下带 2 个 write_file 的 PLANNER_RESPONSE，GENERIC 尚未落盘，且 ACP 无新帧
+    appendFileSync(
+      transcriptFile,
+      [
+        {
+          step_index: 2,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [
+            { name: 'write_file', args: { Path: '/tmp/a.ts', Content: 'export const a = 1;' } },
+            { name: 'write_file', args: { Path: '/tmp/b.ts', Content: 'export const b = 2;' } },
+          ],
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    // 等待超过 2 倍 selfResumedQuietMs（150ms > 60ms）：绝不能像修复前那样在 60ms 误切收尾
+    await new Promise((r) => setTimeout(r, 150));
+    expect(of(h.events, 'turn.ended')).toHaveLength(1);
+    expect(of(h.events, 'turn.started')).toHaveLength(2);
+
+    // GENERIC 结果陆续落盘，最后写下无工具 PLANNER_RESPONSE(tool_calls: []) 与最终文本
+    appendFileSync(
+      transcriptFile,
+      [
+        { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'wrote a.ts' },
+        { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'wrote b.ts' },
+        {
+          step_index: 5,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          input_tokens: 400,
+          output_tokens: 50,
+          content: 'REPAIR_DONE',
+          tool_calls: [],
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    await waitFor(() => of(h.events, 'turn.ended').length === 2, 2_000);
+    expect(of(h.events, 'turn.started')).toHaveLength(2);
+    expect(of(h.events, 'turn.ended')[1]).toMatchObject({
+      turnId: 2,
+      stopReason: 'background',
+      usage: { inputTokens: 400, outputTokens: 50 },
+    });
+    expect(of(h.events, 'session.status').at(-1)?.status).toBe('idle');
+  });
+
+  it('CHECKPOINT 开起转录投影回合后若由 ACP 静默收尾，仍结清 projectingTurn 并让后续转录回合正常开 turn 与落 turn_end', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-checkpoint-acp-settle-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const child1 = '71000000-0000-4000-8000-000000000001';
+    const child2 = '71000000-0000-4000-8000-000000000002';
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        selfResumedQuietMs: 60,
+        transcriptPollMs: 15,
+        subagentDispatchBindTimeoutMs: 20,
+        backgroundPendingTimeoutMs: 180,
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-chk-1', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'x1', Role: 'X1', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-chk-1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${child1}"\\n}' } }] });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-chk-2', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'x2', Role: 'X2', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-chk-2', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${child2}"\\n}' } }] });
+        setTimeout(() => result(message.id, { stopReason: 'end_turn' }), 20);
+        setTimeout(() => {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ACP_AFTER_CHECKPOINT' } });
+        }, 180);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('start bg task');
+
+    // 先写入 child1 完成通知使 Watcher 保持监听，再写 CHECKPOINT 打开 Turn 2 (projectingTurn=true)，child2 仍在后台运行
+    appendFileSync(
+      transcriptFile,
+      [
+        {
+          step_index: 3,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${child1} content=done1\n</SYSTEM_MESSAGE>`,
+        },
+        {
+          step_index: 4,
+          source: 'SYSTEM',
+          type: 'CHECKPOINT',
+          status: 'DONE',
+          input_tokens: 700,
+          cache_read_tokens: 300,
+          output_tokens: 50,
+          content: '# Resuming from compaction',
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    await waitFor(() => of(h.events, 'turn.started').length === 2, 2_000);
+
+    // 180ms 时刻 ACP 推送正文并激活 SelfResumedQuietMonitor，无后续转录步时到达安静上限后收口 Turn 2 并结清 projectingTurn
+    await waitFor(() => of(h.events, 'turn.ended').length === 2, 2_000);
+    expect(of(h.events, 'turn.ended')[1]).toMatchObject({
+      turnId: 2,
+      stopReason: 'background',
+      showStats: true,
+      backgroundPending: true,
+      usage: { inputTokens: 1000, outputTokens: 50 },
+    });
+
+    // 修复前 projectingTurn 仍为 true：child2 完成与下一步 PLANNER_RESPONSE 不会再调 onOpenTurn，整轮及 turn_end 都会丢到已退役 turnId=2。
+    appendFileSync(
+      transcriptFile,
+      [
+        {
+          step_index: 5,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${child2} content=done2\n</SYSTEM_MESSAGE>`,
+        },
+        {
+          step_index: 6,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          input_tokens: 200,
+          output_tokens: 40,
+          content: 'TURN3_AFTER_RESET',
+          tool_calls: [],
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+    await waitFor(() => of(h.events, 'turn.ended').length === 3, 2_000);
+
+    expect(of(h.events, 'turn.started')).toHaveLength(3);
+    expect(of(h.events, 'turn.ended')[2]).toMatchObject({
+      turnId: 3,
+      stopReason: 'background',
+      showStats: true,
+      backgroundPending: false,
+    });
+
+    let messages: UnifiedMessage[] = [];
+    for (const ev of h.events) {
+      messages = foldMessages(messages, ev, { engine: 'antigravity', aborted: false });
+    }
+    expect(messages.filter((m) => m.kind === 'turn_end').map((m) => m.turnId)).toEqual([1, 2, 3]);
+  });
+
+  it('finishTranscriptTurn 收口后不重复扫描同批后续转录步，后续回合完整开 turn 与出统计行', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-tx-no-swallow-next-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const child1 = '72000000-0000-4000-8000-000000000001';
+    const child2 = '72000000-0000-4000-8000-000000000002';
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        transcriptPollMs: 15,
+        subagentDispatchBindTimeoutMs: 20,
+        backgroundPendingTimeoutMs: 5_000,
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-batch-1', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'a', Role: 'A', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-batch-1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${child1}"\\n}' } }] });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-batch-2', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'b', Role: 'B', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-batch-2', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${child2}"\\n}' } }] });
+        setTimeout(() => result(message.id, { stopReason: 'end_turn' }), 20);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('spawn two');
+
+    // 同批写入 Turn 2 结束与 Turn 3 回复：finishTranscriptTurn 不可把 Turn 3 当作「遗漏同步」吞进 Turn 2 用量并跳过步号。
+    appendFileSync(
+      transcriptFile,
+      [
+        {
+          step_index: 3,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${child1} content=r1\n</SYSTEM_MESSAGE>`,
+        },
+        {
+          step_index: 4,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          input_tokens: 100,
+          output_tokens: 20,
+          content: 'TURN2_BATCH_REPLY',
+          tool_calls: [],
+        },
+        {
+          step_index: 5,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${child2} content=r2\n</SYSTEM_MESSAGE>`,
+        },
+        {
+          step_index: 6,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          input_tokens: 300,
+          output_tokens: 50,
+          content: 'TURN3_BATCH_REPLY',
+          tool_calls: [],
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    await waitFor(() => of(h.events, 'turn.ended').length === 3, 2_000);
+    expect(of(h.events, 'turn.ended')[1]).toMatchObject({
+      turnId: 2,
+      stopReason: 'background',
+      showStats: true,
+      usage: { inputTokens: 100, outputTokens: 20 },
+    });
+    expect(of(h.events, 'turn.ended')[2]).toMatchObject({
+      turnId: 3,
+      stopReason: 'background',
+      showStats: true,
+      backgroundPending: false,
+      usage: { inputTokens: 300, outputTokens: 50 },
+    });
+    expect(of(h.events, 'text.delta').some((e) => e.text === 'TURN3_BATCH_REPLY')).toBe(true);
+  });
+
+  it('preparePrompt 抑制期内写下的转录步骤被延迟而不丢到已退役回合，取消 preparePrompt 后正常开新回合与出统计行', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-prepare-guard-tx-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        transcriptPollMs: 15,
+        backgroundPendingTimeoutMs: 5_000,
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'cmd-prep', kind: 'execute', title: 'bg task', status: 'in_progress', rawInput: { CommandLine: 'sleep 1' } });
+        setTimeout(() => result(message.id, { stopReason: 'end_turn' }), 20);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('launch task');
+    expect(of(h.events, 'turn.ended')).toHaveLength(1);
+
+    // 模拟用户在准备发下一条前调用 preparePrompt() 后，后台转录完成并落盘新 PLANNER_RESPONSE
+    await h.adapter.preparePrompt('high', 'tok-1');
+    appendFileSync(
+      transcriptFile,
+      [
+        {
+          step_index: 2,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: 'Background command completed (id=cmd_prep).',
+        },
+        {
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          input_tokens: 150,
+          output_tokens: 30,
+          content: 'RESUMED_AFTER_CANCEL_PREP',
+          tool_calls: [],
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    expect(of(h.events, 'turn.started')).toHaveLength(1);
+    expect(of(h.events, 'text.delta').some((e) => e.text.includes('RESUMED_AFTER_CANCEL_PREP'))).toBe(false);
+
+    // 取消 preparePrompt 后应自动恢复转录尾随，并完整开启 Turn 2 + 产出 showStats=true 的 turn_end
+    h.adapter.cancelPreparedPrompt('tok-1');
+    await waitFor(() => of(h.events, 'turn.ended').length === 2, 2_000);
+    expect(of(h.events, 'turn.started')).toHaveLength(2);
+    expect(of(h.events, 'turn.ended')[1]).toMatchObject({
+      turnId: 2,
+      stopReason: 'background',
+      showStats: true,
+    });
+
+    let messages: UnifiedMessage[] = [];
+    for (const ev of h.events) {
+      messages = foldMessages(messages, ev, { engine: 'antigravity', aborted: false });
+    }
+    expect(messages.filter((m) => m.kind === 'turn_end').map((m) => m.turnId)).toEqual([1, 2]);
+  });
+
+  it('ACP self-resumed 回合在工具执行后吐出配额通知且转录未写终态 PLANNER_RESPONSE 时，按 error(antigravity-quota-exhausted) 收口而非 background', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-self-resumed-quota-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        selfResumedQuietMs: 40,
+        transcriptPollMs: 20,
+      },
+      promptHandler: `
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'edit-sr-1', kind: 'edit', title: 'dshNormalize.ts', status: 'in_progress' });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'edit-sr-1', status: 'completed' });
+          update({
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: '\\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h45m7s.\\n',
+            },
+          });
+        }, 15);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('start');
+    // 模拟真实事故（会话 6da478d6）：self-resumed 回合里工具已写 PLANNER_RESPONSE(tool_calls) + GENERIC(DONE)，
+    // 随后下一步请求模型命中额度限制，agy 直接通过 ACP 吐出 ⚠ Individual quota reached... 且不落盘终态 PLANNER_RESPONSE。
+    appendFileSync(
+      transcriptFile,
+      [
+        {
+          step_index: 161,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ id: 'edit-sr-1', name: 'edit_file' }],
+        },
+        {
+          step_index: 162,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Made 1 replacement',
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    await waitFor(() => of(h.events, 'turn.ended').length === 2, 2_000);
+    expect(of(h.events, 'error')).toHaveLength(1);
+    expect(of(h.events, 'error')[0]).toMatchObject({
+      turnId: 2,
+      code: 'antigravity-quota-exhausted',
+      quotaExhausted: true,
+    });
+    expect(of(h.events, 'turn.ended')[1]).toMatchObject({
+      turnId: 2,
+      stopReason: 'error',
+      quotaExhausted: true,
+    });
   });
 });

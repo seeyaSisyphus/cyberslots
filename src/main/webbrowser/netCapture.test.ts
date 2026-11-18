@@ -596,6 +596,8 @@ describe('onAttachedToTarget · 子 target 登记', () => {
     await onAttachedToTarget(t, { sessionId: 'W', targetInfo: { type: 'worker' } });
     expect(t.netSessions.get('W')).toBe('worker');
     expect(t.netDisabledSessions.has('W')).toBe(true);
+    expect(d.sendCommand).toHaveBeenCalledWith('Runtime.enable', {}, 'W');
+    expect(d.sendCommand).toHaveBeenCalledWith('Log.enable', {}, 'W');
     expect(d.sendCommand).toHaveBeenCalledWith('Runtime.runIfWaitingForDebugger', {}, 'W');
     // 变异点：catch 里不 add → 第二处断言红；放行移出 finally（失败就不放行）→ 第三处断言红。
   });

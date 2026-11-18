@@ -161,7 +161,7 @@ export function resolveScreenshotFormat(args: Record<string, unknown>): Screensh
   return fromPath ?? "jpeg";
 }
 
-function validateClipArg(clip: unknown): string | undefined {
+export function validateClipArg(clip: unknown): string | undefined {
   if (typeof clip !== "object" || clip === null || Array.isArray(clip)) {
     return "INVALID_CLIP: clip 需为纯对象";
   }
@@ -268,18 +268,20 @@ export interface TakeScreenshotHost {
   maxInlineChars: number;
 }
 
-interface ElementClipProbe {
+export interface ElementClipProbe {
   ok: boolean;
   reason?: string;
   clip?: { x: number; y: number; width: number; height: number };
   beyondViewport?: boolean;
 }
 
-async function resolveUidElementClip(
+export async function resolveUidElementClip(
   cdp: CDPSession,
   ref: PageRef,
   uid: number,
+  opts?: { scrollIntoView?: boolean },
 ): Promise<ElementClipProbe> {
+  const shouldScroll = opts?.scrollIntoView !== false;
   const key = ref.uidRegistry.resolve(uid);
   if (!key) return { ok: false, reason: `uid=${uid} 已失效或不在最近一次 snapshot 中，请先 snapshot` };
   const backendNodeId = Number(key.slice(key.lastIndexOf("_") + 1));
@@ -295,7 +297,8 @@ async function resolveUidElementClip(
   try {
     const res = (await cdp.send("Runtime.callFunctionOn", {
       objectId,
-      functionDeclaration: `function () {
+      arguments: [{ value: shouldScroll }],
+      functionDeclaration: `function (shouldScroll) {
         try {
           var node = this;
           if (!node || node.isConnected === false) return { ok: false, reason: "元素已脱离文档（element detached）" };
@@ -323,11 +326,13 @@ async function resolveUidElementClip(
               ancestors.push({ fe: fe, pwin: curWin.parent });
               curWin = curWin.parent;
             }
-            for (var ai = ancestors.length - 1; ai >= 0; ai--) {
-              try { ancestors[ai].fe.scrollIntoView({ behavior: "instant", block: "center", inline: "center" }); } catch (e0) {}
-            }
-            try { el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" }); } catch (e1) {
-              if (typeof el.scrollIntoView === "function") el.scrollIntoView();
+            if (shouldScroll !== false) {
+              for (var ai = ancestors.length - 1; ai >= 0; ai--) {
+                try { ancestors[ai].fe.scrollIntoView({ behavior: "instant", block: "center", inline: "center" }); } catch (e0) {}
+              }
+              try { el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" }); } catch (e1) {
+                if (typeof el.scrollIntoView === "function") el.scrollIntoView();
+              }
             }
             for (var bi = 0; bi < ancestors.length; bi++) {
               var fr = ancestors[bi].fe.getBoundingClientRect();
@@ -419,6 +424,85 @@ async function resolveUidElementClip(
     return { ok: false, reason: `无法读取元素矩形${exc}` };
   } finally {
     await cdp.send("Runtime.releaseObject", { objectId }).catch(() => undefined);
+  }
+}
+
+export async function resolveSelectorElementClip(
+  page: Page,
+  selector: string,
+  opts?: { scrollIntoView?: boolean },
+): Promise<ElementClipProbe> {
+  const shouldScroll = opts?.scrollIntoView !== false;
+  try {
+    return (await page.evaluate(
+      `(({ sel, shouldScroll: scroll }) => {
+        const findDeep = (root, query) => {
+          try {
+            const direct = root.querySelector(query);
+            if (direct) return direct;
+          } catch {
+            return null;
+          }
+          const queue = Array.from(root.children || []);
+          let visited = 0;
+          while (queue.length > 0 && visited < 400) {
+            const node = queue.shift();
+            visited++;
+            if (node && node.shadowRoot) {
+              const hit = findDeep(node.shadowRoot, query);
+              if (hit) return hit;
+            }
+            if (node && node.children) {
+              for (let i = 0; i < node.children.length; i++) queue.push(node.children[i]);
+            }
+          }
+          return null;
+        };
+        const el = findDeep(document, sel);
+        if (!el) return { ok: false, reason: "未找到匹配选择器「" + sel + "」的元素" };
+        const vw = window.innerWidth || 0;
+        const vh = window.innerHeight || 0;
+        if (vw <= 0 || vh <= 0) {
+          return { ok: false, reason: "当前页面视口为 0（innerWidth=" + vw + ", innerHeight=" + vh + "）" };
+        }
+        const st = typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
+        if (st && (st.display === "none" || st.visibility === "hidden")) {
+          return { ok: false, reason: "元素不可见（" + (st.display === "none" ? "display:none" : "visibility:hidden") + "）" };
+        }
+        if (scroll) {
+          try {
+            el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+          } catch {
+            if (typeof el.scrollIntoView === "function") el.scrollIntoView();
+          }
+        }
+        const r = el.getBoundingClientRect();
+        if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
+          return { ok: false, reason: "选择器「" + sel + "」元素尺寸为 0×0" };
+        }
+        const inViewport = r.left >= 0 && r.top >= 0 && r.right <= vw && r.bottom <= vh;
+        if (inViewport) {
+          return {
+            ok: true,
+            beyondViewport: false,
+            clip: { x: Math.floor(r.left), y: Math.floor(r.top), width: Math.ceil(r.width), height: Math.ceil(r.height) },
+          };
+        }
+        return {
+          ok: true,
+          beyondViewport: true,
+          clip: {
+            x: Math.max(0, Math.floor(r.left + (window.scrollX || 0))),
+            y: Math.max(0, Math.floor(r.top + (window.scrollY || 0))),
+            width: Math.ceil(r.width),
+            height: Math.ceil(r.height),
+          },
+        };
+      })`,
+      { sel: selector, shouldScroll },
+    )) as ElementClipProbe;
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
   }
 }
 

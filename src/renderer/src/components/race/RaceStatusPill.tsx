@@ -1,17 +1,24 @@
 /**
  * RaceStatusPill — 输入框上方的赛马状态横条（TopRails 同款，比输入框小一点）。
- * 默认收起显示状态摘要，点击原地平滑展开成员态势网格，无需弹出浮窗。
+ *
+ * 交互分流（桌面端兼顾大热区进入与成员态原地预览）：
+ * - 未完赛 / 需处理态：主行（含尾标 >）点击直接进入赛马视图（不再用 20px ↗ 小图标）；
+ *   右侧 `[A][B][C]` 成员芯片组本身是可点按钮，点击原地展开/折叠成员态势网格；
+ * - 正常完赛且有最终方案：主行（含尾标 >）点击原地展开产物清单，并在展开区底部
+ *   提供通栏「打开赛马视图」入口。
  *
  * 与 RaceToggle 的关系：RaceToggle 仍是工具栏里的常驻入口；本组件只在
- * 「当前会话有未完成赛马」时额外提供阶段级态势与成员网格下钻。
+ * 「当前会话有未完成赛马 / 需处理 / 已交付最终方案」时提供阶段态势与快捷入口。
  * 数据源/状态判定走主进程下发的 `RaceViewModel` + `@shared/raceViewModel#resolveRaceSurfaceActions`
- *（与手机端、赛马页同一真源），桌面 pill 仅做只读视图投影与事件派发。
+ * + `@shared/raceRoleState#resolveRaceRoleDisplayStatus`（与手机端、赛马页同一真源），
+ * 桌面 pill 仅做只读视图投影与事件派发。
  */
 
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowUpRight, Eye, MessageSquarePlus } from 'lucide-react';
 
 import type { RacePillActionKind, RacePillKind } from '@shared/raceView';
+import { resolveRaceRoleDisplayStatus, type RaceRoleDisplayStatus } from '@shared/raceRoleState';
 import {
   activeRaceViewModelForSession,
   isRaceViewModelDismissed,
@@ -22,7 +29,7 @@ import {
 } from '@shared/raceViewModel';
 import type { RaceArtifactSelection } from '@shared/types';
 
-import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
+import { raceDisplayStatusKey, raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { persistRaceRailDismissed, useRaceRailDismissed } from '../../store/raceRailDismiss';
 import { useRaceStore } from '../../store/raceStore';
@@ -306,11 +313,19 @@ function useNow(active: boolean): number {
  *  事实的第二份动画（三选手竞速时更会变成 1+3 个）。成员位改用**静态 accent 点**
  *  表达「该成员进行中」—— 语义不丢（旁边还有「进行中」文字与实时活动行），动画
  *  只留一个。 */
-function PillStatusIcon({ status, mode }: { status: RaceChipStatus; mode: 'mini' | 'row' }): JSX.Element {
+function PillStatusIcon({
+  status,
+  displayStatus,
+  mode,
+}: {
+  status: RaceChipStatus;
+  displayStatus?: RaceRoleDisplayStatus;
+  mode: 'mini' | 'row';
+}): JSX.Element {
   if (status === 'running') {
     return <span className={`shrink-0 rounded-full bg-accent ${mode === 'mini' ? 'h-1.5 w-1.5' : 'h-2 w-2'}`} />;
   }
-  if (status === 'finished' || status === 'done') {
+  if (status === 'done' || (status === 'finished' && (displayStatus ?? 'finished') === 'finished')) {
     return <FinishFlag size={mode === 'mini' ? 10 : 12} className="text-accent" />;
   }
   if (status === 'stopped') {
@@ -338,13 +353,23 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
   // early return 之前声明（React Hook 规则），并与手机端同款禁用。
   const [resuming, setResuming] = useState(false);
   const [zoomedArtifact, setZoomedArtifact] = useState<RaceArtifactEntry | null>(null);
+  const error = race?.error;
+  const isDone = race?.stage === 'done';
+  const isDonePlan = Boolean(race && isDone && (race.hasFinalPlan || race.finalPlanVersion > 0));
+  // 原地整行展开仅保留给「正常完赛且已交付最终方案」；未完赛与需人工处理的终态一律整行直达赛马页。
+  const canExpandInline = Boolean(race && isDonePlan && !race.needsAttention && !error);
+  const roles = race?.pitRoles ?? [];
+  const canExpand = canExpandInline || Boolean(race && !isDone && roles.length > 0);
   const artifacts = useMemo(
-    () => (race && race.stage === 'done' ? getRaceArtifactEntries(race, t) : []),
-    [race, t],
+    () => (race && canExpandInline ? getRaceArtifactEntries(race, t) : []),
+    [race, canExpandInline, t],
   );
   useEffect(() => {
     setOpen(false);
-  }, [race?.id, sessionId]);
+  }, [race?.id, sessionId, canExpandInline]);
+  useEffect(() => {
+    if (!canExpand) setOpen(false);
+  }, [canExpand]);
 
   // 走针只在权威 stageClock.running 时启动（等人工/无在飞回合停表）。
   const now = useNow(race != null && race.stageClock.running && race.stageClock.startedAt != null);
@@ -353,9 +378,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
   const surface = resolveRaceSurfaceActions(race, { platform: 'desktop' });
   const tone = PILL_TONE_BY_KIND[surface.pill.kind];
   const titleKey = PILL_TITLE_KEY_BY_KIND[surface.pill.kind];
-  const actionKey = PILL_ACTION_KEY_BY_ACTION[surface.pill.primaryAction];
   const shortActionKey = surface.pill.shortAction ? PILL_SHORT_ACTION_KEY_BY_ACTION[surface.pill.shortAction] : undefined;
-  const isDone = race.stage === 'done';
   const title =
     // 仅正常完赛才以「最终方案 vN」作标题；未交付/中断/错误终态必须保留各自
     // 标题，否则被 vN 吞掉，用户看不到「未交付待处理」的事实。
@@ -369,9 +392,17 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
 
   const memberRows = race.pitRoles.map((role) => {
     const rv = race.roleViews[role];
+    const status = (rv?.memberStatus ?? (race.sessions[role] ? 'stopped' : 'waiting')) as RaceChipStatus;
+    const displayStatus = resolveRaceRoleDisplayStatus({
+      role,
+      stage: race.stage,
+      repairRound: race.repairRound,
+      status: status === 'done' ? 'finished' : status,
+    });
     return {
       role,
-      status: (rv?.memberStatus ?? (race.sessions[role] ? 'stopped' : 'waiting')) as RaceChipStatus,
+      status,
+      displayStatus,
       activity: rv?.activity ?? null,
     };
   });
@@ -410,6 +441,9 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
     goRace();
   };
 
+  const hasMemberToggle = !isDone && memberRows.length > 0;
+  const hasActions = hasMemberToggle || Boolean(shortActionKey);
+
   return (
     <div className="border-b border-line bg-bg-panel/60">
       {/* 五槽网格统一（契约 542）：左起始 **唯一** 16px 类别图标槽（赛场马 + 状态字形相邻），
@@ -429,54 +463,73 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
             <span className="min-w-0 max-w-[200px] truncate text-ink-soft">{race.prompt}</span>
           </Tip>
         }
-        onClick={() => setOpen(!open)}
-        expanded={open}
+        onClick={canExpandInline ? () => setOpen((v) => !v) : goRace}
+        expanded={canExpandInline ? open : undefined}
         actions={
-          /* 行内动作簇（恒在指标列左侧）：成员微缩 chip 列表 + 主 CTA。 */
-          <>
-            {/* 成员微缩 chip 列表：仅进行中阶段展示各角色微缩 chip */}
-            {!isDone && memberRows.length > 0 && (
-              <span className="hidden min-w-0 shrink items-center gap-1 sm:flex">
-                {memberRows.map((m) => (
-                  <span
-                    key={m.role}
-                    className={`flex h-4 shrink-0 items-center gap-1 rounded border border-line bg-bg-input px-1 text-[9.5px] leading-none ${
-                      m.status === 'finished' || m.status === 'done'
-                        ? 'text-accent'
-                        : m.status === 'stopped'
-                          ? 'text-warn'
-                          : 'text-ink-soft'
+          hasActions ? (
+            /* 行内动作簇（恒在指标列左侧）：可点击成员芯片组（原地展开成员态势）+ 短操作 CTA。 */
+            <>
+              {hasMemberToggle && (
+                <Tip content={t('raceStatusMembersToggle')} side="bottom">
+                  <button
+                    type="button"
+                    onClick={() => setOpen((v) => !v)}
+                    aria-expanded={open}
+                    aria-label={t('raceStatusMembersToggle')}
+                    data-race-members-toggle=""
+                    className={`hidden h-5 min-w-0 shrink items-center gap-1 rounded px-1 transition sm:flex ${
+                      open
+                        ? 'bg-bg-hover text-ink'
+                        : 'hover:bg-bg-hover/80 active:scale-[0.98]'
                     }`}
                   >
-                    <PillStatusIcon status={m.status} mode="mini" />
-                    {t(raceRoleShortKey(m.role))}
-                  </span>
-                ))}
-              </span>
-            )}
-            {shortActionKey ? (
-            <button
-              type="button"
-              onClick={handleShortAction}
-              disabled={resuming}
-              className="flex h-5 shrink-0 items-center gap-1 rounded bg-accent px-2 text-[10.5px] font-semibold text-white transition hover:opacity-90 active:scale-95 disabled:opacity-60"
-            >
-              {resuming && <BrandSpinner size={10} color="#fff" />}
-              {t(shortActionKey)}
-            </button>
-          ) : (
-            <Tip content={t(actionKey)} side="bottom">
-              <button
-                type="button"
-                onClick={goRace}
-                aria-label={t(actionKey)}
-                className="grid h-5 w-5 shrink-0 place-items-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-accent"
-              >
-                <ArrowUpRight size={13} />
-              </button>
-            </Tip>
-            )}
-          </>
+                    {memberRows.map((m) => (
+                      <span
+                        key={m.role}
+                        className={`flex h-4 shrink-0 items-center gap-1 rounded border border-line bg-bg-input px-1 text-[9.5px] leading-none ${
+                          m.status === 'done' || m.displayStatus === 'finished'
+                            ? 'text-accent'
+                            : m.status === 'stopped'
+                              ? 'text-warn'
+                              : 'text-ink-soft'
+                        }`}
+                      >
+                        <PillStatusIcon status={m.status} displayStatus={m.displayStatus} mode="mini" />
+                        {t(raceRoleShortKey(m.role))}
+                      </span>
+                    ))}
+                    <svg
+                      width="8"
+                      height="5"
+                      viewBox="0 0 8 5"
+                      fill="none"
+                      aria-hidden="true"
+                      className={`ml-0.5 shrink-0 text-ink-faint transition-transform ${open ? 'rotate-180' : ''}`}
+                    >
+                      <path
+                        d="M1 1L4 4L7 1"
+                        stroke="currentColor"
+                        strokeWidth="1.25"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </button>
+                </Tip>
+              )}
+              {shortActionKey && (
+                <button
+                  type="button"
+                  onClick={handleShortAction}
+                  disabled={resuming}
+                  className="flex h-5 shrink-0 items-center gap-1 rounded bg-accent px-2 text-[10.5px] font-semibold text-white transition hover:opacity-90 active:scale-95 disabled:opacity-60"
+                >
+                  {resuming && <BrandSpinner size={10} color="#fff" />}
+                  {t(shortActionKey)}
+                </button>
+              )}
+            </>
+          ) : undefined
         }
         metrics={elapsed ? <span className="text-[11px] text-ink-faint">{elapsed}</span> : undefined}
         dismiss={{
@@ -488,10 +541,10 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
         }}
       />
 
-      {/* 原地展开区：完赛显示产物清单与引用入口，进行中显示成员态势 */}
-      <CollapsibleGroup expanded={open}>
+      {/* 原地展开区：完赛显示产物清单（含底部通栏赛马视图入口），未完赛由芯片组控制显示成员态势 */}
+      <CollapsibleGroup expanded={canExpand && open}>
         <div className="border-t border-line/40 pb-2 pt-1.5">
-          {isDone ? (
+          {canExpandInline ? (
             <div className="space-y-1">
               {artifacts.map((a) => (
                 <RailRow key={a.kind} className="rounded-md text-ui">
@@ -526,6 +579,18 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                   <RailTrail />
                 </RailRow>
               ))}
+              <RailRow
+                as="button"
+                onClick={goRace}
+                className="rounded-md text-ui text-ink-soft hover:text-ink"
+              >
+                <RailLeadIcon>
+                  <ArrowUpRight size={12} className="text-ink-faint" />
+                </RailLeadIcon>
+                <span className="text-[12px] font-medium">{t('raceStatusActionOpen')}</span>
+                <span className="min-w-0 flex-1" />
+                <RailTrail />
+              </RailRow>
             </div>
           ) : (
             <div className="space-y-1">
@@ -534,7 +599,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                 return (
                   <RailRow key={m.role} as="button" onClick={goRace} className="rounded-md text-ui">
                     <RailLeadIcon>
-                      <PillStatusIcon status={m.status} mode="row" />
+                      <PillStatusIcon status={m.status} displayStatus={m.displayStatus} mode="row" />
                     </RailLeadIcon>
                     {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
                     <span className="shrink-0 text-[12px] font-semibold text-ink">
@@ -549,13 +614,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                             : 'text-ink-faint'
                       }`}
                     >
-                      {m.status === 'finished' || m.status === 'done'
-                        ? t('raceLaneFinished')
-                        : m.status === 'running'
-                          ? t('raceLaneRunning')
-                          : m.status === 'stopped'
-                            ? t('raceLaneStopped')
-                            : t('racePitWaiting')}
+                      {m.status === 'done' ? t('raceLaneFinished') : t(raceDisplayStatusKey(m.displayStatus))}
                     </span>
                     <span className="min-w-0 flex-1" />
                     {m.activity && (

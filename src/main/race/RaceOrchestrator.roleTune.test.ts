@@ -641,4 +641,158 @@ describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
     expect(g5.outcome).toBe('aborted');
     expect(spawns5).toHaveLength(0);
   });
+
+  it('T13 二审前置 changesDigest 窗口维护 preparingRoles：阻断误重入 resume，并支持换审计引擎安全切链', async () => {
+    const events: Array<{ type: string; preparingRoles?: unknown }> = [];
+    const prompts: string[] = [];
+    const spawns: RaceSpawnSpec[] = [];
+    const listeners = new Map<string, (stopReason: string) => void>();
+    const digestResolvers: Array<(v: string) => void> = [];
+    let spawnSeq = 0;
+    const host: RaceSessionHost = {
+      spawn: async (spec) => {
+        spawns.push(spec);
+        spawnSeq += 1;
+        return `auditor-new-${spawnSeq}`;
+      },
+      prompt: async (sid) => {
+        prompts.push(sid);
+        listeners.get(sid)?.('end_turn');
+      },
+      cancelTurn: () => undefined,
+      transcript: () => PASS_AUDIT,
+      changesDigest: () => new Promise<string>((resolve) => digestResolvers.push(resolve)),
+      onTurnEnded: (sid, cb) => {
+        listeners.set(sid, cb as never);
+        return () => listeners.delete(sid);
+      },
+
+      emit: (_id, e) => {
+        events.push(e as unknown as { type: string; preparingRoles?: unknown });
+      },
+      persist: () => undefined,
+    };
+
+    // 1) 进入二审等待 changesDigest：g.preparingRoles 含 'auditor'，期间误调 resume 不双发，进入 prompt 前清空
+    const g1 = makeGroup({
+      id: 'race-prep-1',
+      stage: 'repairing',
+      repairRound: 1,
+      sessions: { builder: 'role-builder-1', auditor: 'role-auditor-old' },
+    });
+    const orch1 = new RaceOrchestrator(host, [g1]);
+    const runPromise1 = (orch1 as unknown as { runAuditing(g: RaceGroup): Promise<void> }).runAuditing(g1);
+    await flush();
+
+    expect(g1.stage).toBe('auditing');
+    expect(g1.preparingRoles).toEqual(['auditor']);
+    expect(events.some((e) => e.type === 'race.preparing' && Array.isArray(e.preparingRoles) && e.preparingRoles.includes('auditor'))).toBe(true);
+
+    // 期间误调 resume：必须被 preparingRoles 门卫拦截，绝不拉起第二条 changesDigest/prompt
+    orch1.resume(g1.id);
+    await flush();
+    expect(digestResolvers).toHaveLength(1);
+    expect(prompts).toHaveLength(0);
+
+    digestResolvers.shift()!('M src/a.ts (+1/-0)');
+    await runPromise1;
+    expect(g1.preparingRoles).toBeUndefined();
+    expect(prompts).toEqual(['role-auditor-old']);
+    expect(g1.stage).toBe('done');
+
+    // 2) changesDigest 窗口内换审计引擎：作废旧链（旧链后落地不误清新一轮 preparingRoles）并按新引擎重跑
+    digestResolvers.length = 0;
+    prompts.length = 0;
+    spawns.length = 0;
+    const g2 = makeGroup({
+      id: 'race-prep-2',
+      stage: 'repairing',
+      repairRound: 1,
+      sessions: { builder: 'role-builder-2', auditor: 'role-auditor-old-2' },
+    });
+    const orch2 = new RaceOrchestrator(host, [g2]);
+    const oldRun = (orch2 as unknown as { runAuditing(g: RaceGroup): Promise<void> }).runAuditing(g2);
+    await flush();
+    expect(digestResolvers).toHaveLength(1);
+    expect(g2.preparingRoles).toEqual(['auditor']);
+
+    orch2.updateRole(g2.id, 'auditor', { engine: 'kimi', modelId: 'k3' });
+    await flush();
+    // 新链已接管，此时 preparingRoles 仍包含新链的 'auditor'，并已打开第二条 changesDigest
+    expect(digestResolvers).toHaveLength(2);
+    expect(g2.preparingRoles).toEqual(['auditor']);
+
+    // 旧链 changesDigest 先落盘：旧代链静默退出，绝不清空新链的 preparingRoles，也不发旧引擎 prompt
+    digestResolvers[0]!('M src/stale.ts');
+    await oldRun;
+    expect(g2.preparingRoles).toEqual(['auditor']);
+    expect(prompts).toHaveLength(0);
+
+    // 新链 changesDigest 落盘：spawn 新引擎并完成二审
+    digestResolvers[1]!('M src/new.ts');
+    await flush();
+    expect(g2.preparingRoles).toBeUndefined();
+    expect(spawns.map((s) => s.engine)).toEqual(['kimi']);
+    expect(prompts).toEqual(['auditor-new-1']);
+    expect(g2.stage).toBe('done');
+  });
+
+  it('T14 修复预算耗尽进入 finish(undelivered) 时，自动 cancelTurn 仍解耦在跑的 builder/auditor 并保留后续 overrideAudit', async () => {
+    const busySet = new Set<string>(['role-builder-live']);
+    const cancels: string[] = [];
+    const emitted: Array<{ type: string; delivered?: boolean }> = [];
+    const listeners = new Map<string, (stopReason: string) => void>();
+    const g = makeGroup({
+      id: 'race-undelivered-stop-live',
+      stage: 'building',
+      repairRound: 3,
+      maxRepairRounds: 3,
+      sessions: {
+        builder: 'role-builder-live',
+        auditor: 'role-auditor-1',
+      },
+    });
+    const host: RaceSessionHost = {
+      spawn: async () => 'role-new',
+      prompt: async (sid) => {
+        if (sid === 'role-auditor-1') {
+          listeners.get(sid)?.('end_turn');
+        }
+      },
+      cancelTurn: (sid) => {
+        // 核验 cancelTurn 触发在 race.done 清掉 bgDrain 之前：emit 尚未收到 race.done
+        expect(emitted.some((e) => e.type === 'race.done')).toBe(false);
+        expect(g.stage).toBe('done');
+        cancels.push(sid);
+        busySet.delete(sid);
+      },
+      isSessionBusy: (sid) => busySet.has(sid),
+      transcript: () => '### 必须修复的问题\n1. 缺少方案主体实现。\nVERDICT: FAIL',
+      changesDigest: async () => 'M src/shared/types.ts',
+      onTurnEnded: (sid, cb) => {
+        listeners.set(sid, cb as never);
+        return () => listeners.delete(sid);
+      },
+
+      emit: (_raceId, event) => {
+        emitted.push(event as { type: string; delivered?: boolean });
+      },
+      persist: () => undefined,
+    };
+    const orch = new RaceOrchestrator(host, [g]);
+
+    await (orch as unknown as { runAuditing(group: RaceGroup): Promise<void> }).runAuditing(g);
+
+    expect(g.stage).toBe('done');
+    expect(g.outcome).toBe('undelivered');
+    expect(g.delivered).toBe(false);
+    expect(g.sessions.builder).toBe('role-builder-live');
+    expect(cancels).toEqual(['role-builder-live']);
+    expect(busySet.has('role-builder-live')).toBe(false);
+
+    // 停掉残留执行者后，用户仍可从 undelivered 事后人工放行（overrideAudit）
+    orch.overrideAudit(g.id);
+    expect(g.outcome).toBe('overridden');
+    expect(g.delivered).toBe(true);
+    expect(g.auditOverridden).toBe(true);  });
 });

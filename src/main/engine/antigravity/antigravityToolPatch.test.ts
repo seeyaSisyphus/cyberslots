@@ -71,20 +71,41 @@ describe('buildAntigravityToolPatch', () => {
     expect(subagentOf).toHaveBeenCalledTimes(1); // 没有第二次调用
   });
 
-  it('★ swarm action=add 投影 swarm-worker 子代理卡，completed 只作派发回执', () => {
-    const patch = buildAntigravityToolPatch({
+  it('★ swarm action=add：业务成员提升为 live 后台运行卡并取成员名作标题；守护成员（monitor）保持 detached 回执', () => {
+    const wid = 'ab0020e6-1c0f-4a17-b55a-8a3acbdc59a4';
+    const workerPatch = buildAntigravityToolPatch({
       id: 'swarm-1',
-      update: { status: 'completed' },
+      update: { status: 'completed', rawOutput: { conversation_id: wid } },
       isUpdate: true,
       rawInput: { action: 'add', brief: 'Investigate one fact', name: 'worker-1' },
       subagentOf: (rawInput, update, status) => subagentViewOf(rawInput, update, status),
     });
-    expect(patch.kind).toBe('task');
-    expect(patch.content).toMatchObject({
+    expect(workerPatch.kind).toBe('task');
+    expect(workerPatch.title).toBe('worker-1');
+    expect(workerPatch.status).toBe('in_progress');
+    expect(workerPatch.content).toMatchObject({
+      background: true,
+      bgTracking: 'live',
+      taskPrompt: 'Investigate one fact',
+      subagent: { agentType: 'swarm-worker', transcriptIds: [wid], ids: [] },
+    });
+
+    const monitorId = 'f492abac-1953-4ae5-a02b-0368221e4503';
+    const monitorPatch = buildAntigravityToolPatch({
+      id: 'swarm-mon',
+      update: { status: 'completed', rawOutput: { conversation_id: monitorId } },
+      isUpdate: true,
+      rawInput: { action: 'add', brief: 'Watch stalls', name: 'monitor' },
+      subagentOf: (rawInput, update, status) => subagentViewOf(rawInput, update, status),
+    });
+    expect(monitorPatch.kind).toBe('task');
+    expect(monitorPatch.title).toBe('monitor');
+    expect(monitorPatch.status).toBe('completed');
+    expect(monitorPatch.content).toMatchObject({
       receipt: true,
       bgTracking: 'detached',
-      taskPrompt: 'Investigate one fact',
-      subagent: { agentType: 'swarm-worker' },
+      taskPrompt: 'Watch stalls',
+      subagent: { agentType: 'swarm-worker', transcriptIds: [monitorId] },
     });
   });
 
@@ -129,6 +150,27 @@ describe('buildAntigravityToolPatch', () => {
     expect('status' in orphan.patch).toBe(false);
     expect('content' in orphan.patch).toBe(false);
     expect('locations' in orphan.patch).toBe(false);
+
+    // 已有非 swarm 卡在空 update（如后台命令晋升）不重发 toolName；已有 swarm 卡保留规范 toolName。
+    const plainPromote = buildAntigravityToolPatch({
+      id: 'exec-1',
+      update: { status: 'in_progress' },
+      isUpdate: true,
+      hasExisting: true,
+      existingKind: 'execute',
+      existingToolName: 'npm run typecheck',
+    });
+    expect('toolName' in plainPromote.patch).toBe(false);
+
+    const swarmKeep = buildAntigravityToolPatch({
+      id: 'sw-1',
+      update: { title: 'Stop swarm worker monitor', status: 'completed' },
+      isUpdate: true,
+      hasExisting: true,
+      existingKind: 'other',
+      existingToolName: 'swarm',
+    });
+    expect(swarmKeep.patch.toolName).toBe('swarm');
   });
 });
 

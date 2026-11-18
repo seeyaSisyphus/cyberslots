@@ -66,9 +66,22 @@ describe('手机端命令卡展开区', () => {
     expect(el.textContent).toContain(RAW);
     expect(el.textContent).toContain('typecheck ok');
 
-    // 检查是否有针对 Command 与 Output 的按钮
+    // 检查是否有针对 Command 与 Output 的图标按钮（无「复制代码」文字，且无内层实线框）
     const copyBtns = el.querySelectorAll('button[aria-label]');
     expect(copyBtns.length).toBeGreaterThanOrEqual(2);
+    for (const btn of copyBtns) {
+      expect(btn.textContent?.trim()).toBe('');
+    }
+    expect(el.textContent).not.toContain('复制代码');
+    expect(el.textContent).not.toContain('Copy code');
+    const preEls = el.querySelectorAll('pre');
+    expect(preEls.length).toBe(2);
+    for (const pre of preEls) {
+      expect(pre.className).toContain('scroll-quiet');
+    }
+    // Command 代码块去内嵌实线框（只留 bg-bg/85 轻量底衬，无 border/border-line）
+    expect(preEls[0]?.parentElement?.className).toContain('bg-bg/85');
+    expect(preEls[0]?.parentElement?.className).not.toMatch(/(?:^|\s)border(?:\s|$|-)/);
   });
 
   it('只有命令、暂无输出：只渲染 Command 区块，不出现 Output 标头', async () => {

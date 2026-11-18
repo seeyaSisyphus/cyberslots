@@ -39,6 +39,7 @@ export const PI_MANIFEST = {
   hidesApproxTokens: false,
   glyphScale: 1.315,
   defaultCliChannel: 'npm',
+  overflowCompactSupported: false,
   cwdBoundResume: true,
   hydratesRemoteCatalog: true,
   hydratesThinkingFallback: true,

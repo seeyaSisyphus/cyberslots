@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { acpToolStatus } from '../acp/acpWire';
@@ -20,10 +23,13 @@ interface CardFrame {
   isUpdate: boolean;
   extra: Parameters<AntigravitySubagentControllerHost['upsertTool']>[2];
   forcedStatus: Parameters<AntigravitySubagentControllerHost['upsertTool']>[3];
+  turnId: Parameters<AntigravitySubagentControllerHost['upsertTool']>[4];
 }
 
+const controllers: AntigravitySubagentController[] = [];
+
 /** 轻量宿主：账本语义与真实 BackgroundLedger 一致（按 key 幂等、tombstone 拒绝重申）。 */
-function createHost() {
+function createHost(opts?: { sessionId?: string; env?: NodeJS.ProcessEnv }) {
   const alive = new Set<string>();
   const retired = new Set<string>();
   const registerCalls: Array<{ key: string | undefined; title: string | undefined }> = [];
@@ -35,6 +41,7 @@ function createHost() {
   let watchable = false;
   let collectCalls = 0;
   let watchStarts = 0;
+  let currentTurnId = 1;
 
   const background: AntigravitySubagentControllerHost['background'] = {
     register(key, opts) {
@@ -75,8 +82,8 @@ function createHost() {
     transcript,
     // 模拟父代理 `upsertTool → trackSubagentDispatch` 的回流：绑定帧里的 rawOutput
     // 会再次进入 dispatch；完成结果帧按 receipt=false 透传 isResult。
-    upsertTool(update, isUpdate, extraContent, forcedStatus) {
-      cards.push({ update, isUpdate, extra: extraContent, forcedStatus });
+    upsertTool(update, isUpdate, extraContent, forcedStatus, turnId) {
+      cards.push({ update, isUpdate, extra: extraContent, forcedStatus, turnId });
       const rawInput = isRecord(update.rawInput) ? update.rawInput : undefined;
       const title = typeof update.title === 'string' ? update.title : '';
       const isResult = extraContent?.receipt === false;
@@ -91,10 +98,14 @@ function createHost() {
     },
     canWatch: () => watchable,
     isDisposed: () => false,
+    ...(opts?.sessionId ? { sessionId: () => opts.sessionId! } : {}),
+    ...(opts?.env ? { env: () => opts.env } : {}),
+    getTurnId: () => currentTurnId,
     pollMs: 10,
     bindTimeoutMs: 30,
   };
   controller = new AntigravitySubagentController(() => host);
+  controllers.push(controller);
   return {
     controller,
     cards,
@@ -105,6 +116,9 @@ function createHost() {
     settleCalls,
     setWatchable: (value: boolean) => {
       watchable = value;
+    },
+    setTurnId: (value: number) => {
+      currentTurnId = value;
     },
     aliveKeys: () => [...alive],
     collectCalls: () => collectCalls,
@@ -117,6 +131,7 @@ function createHost() {
 }
 
 afterEach(() => {
+  for (const c of controllers.splice(0)) c.dispose();
   vi.useRealTimers();
 });
 
@@ -358,27 +373,109 @@ describe('AntigravitySubagentController', () => {
     expect(h.controller.hasBindingPending).toBe(false);
   });
 
-  it('swarm 保持 detached：不进待绑定、不注册、不开定时器', () => {
+  it('swarm 守护成员（monitor）保持 detached：不占后台账，但可从回合末转录补绑历史会话 id', () => {
     vi.useFakeTimers();
     const h = createHost();
     h.controller.dispatch(
       {
-        toolCallId: 'swarm-1',
+        toolCallId: 'swarm-mon',
         name: 'swarm',
         status: 'completed',
-        rawOutput: [{ conversationId: childId(3) }],
       },
-      { action: 'add', brief: 'Investigate one fact', name: 'worker-1' },
-      'in_progress',
-      'swarm',
+      { action: 'add', brief: 'Watch stalls', name: 'monitor' },
+      'completed',
+      'monitor',
     );
     expect(h.controller.hasBindingPending).toBe(false);
     expect(h.registerCalls).toEqual([]);
 
-    h.controller.scheduleBinding();
-    vi.advanceTimersByTime(1_000);
-    expect(h.cards).toEqual([]);
-    expect(h.collectCalls()).toBe(0);
+    const monChild = childId(3);
+    h.evidence.push({
+      resultStepIndex: 12,
+      rawInput: { toolName: 'swarm', action: 'add', brief: 'Watch stalls', name: 'monitor' },
+      childIds: [monChild],
+    });
+    h.controller.bindFromTranscript();
+    expect(h.registerCalls).toEqual([]);
+    expect(h.cards).toHaveLength(1);
+    expect(h.cards[0]).toMatchObject({
+      update: { toolCallId: 'swarm-mon', status: 'completed' },
+      extra: {
+        receipt: true,
+        bgTracking: 'detached',
+        subagent: { transcriptIds: [monChild] },
+      },
+    });
+  });
+
+  it('swarm 业务成员登记后台账本，仅在板上消息带 [done] 时以真实结项正文收卡（中间汇报保持在跑）', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'cs-agy-swarm-ctrl-'));
+    try {
+      const sessionId = '13f5a28c-8011-4d08-9854-27ecaa0cd39a';
+      const workerChild = childId(8);
+      const swarmDir = join(tmp, '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'swarm');
+      mkdirSync(swarmDir, { recursive: true });
+      writeFileSync(
+        join(swarmDir, 'members.json'),
+        JSON.stringify({
+          title: 'Swarm 测试',
+          members: {
+            coordinator: { conversation_id: sessionId, role: 'coordinator', wake_mode: 'mentions', last_read_seq: 1, killed: false },
+            'backend-rpc': { conversation_id: workerChild, role: 'worker', wake_mode: 'working', last_read_seq: 1, killed: false },
+          },
+        }),
+      );
+      writeFileSync(
+        join(swarmDir, 'board.jsonl'),
+        [
+          JSON.stringify({ seq: 1, agent: 'coordinator', kind: 'brief', text: '@backend-rpc Implement RPC' }),
+          JSON.stringify({ seq: 2, agent: 'backend-rpc', text: '@coordinator schema check in progress' }),
+        ].join('\n'),
+      );
+
+      const h = createHost({ sessionId, env: { HOME: tmp } });
+      h.controller.dispatch(
+        {
+          toolCallId: 'swarm-worker-1',
+          name: 'swarm',
+          status: 'completed',
+          rawOutput: { conversation_id: workerChild },
+        },
+        { action: 'add', brief: 'Implement RPC', name: 'backend-rpc' },
+        'in_progress',
+        'backend-rpc',
+      );
+      expect(h.aliveKeys()).toEqual([workerChild]);
+
+      // #2 是中间进度汇报（无 [done]）：不收卡、不减后台活性账
+      expect(h.controller.complete({ childId: workerChild, text: '[swarm] new board message #2' })).toBe(true);
+      expect(h.aliveKeys()).toEqual([workerChild]);
+      expect(h.cards).toEqual([]);
+
+      // #3 发布 [done] 结项汇报：以真实板正文收卡并释放后台活性账
+      writeFileSync(
+        join(swarmDir, 'board.jsonl'),
+        [
+          JSON.stringify({ seq: 1, agent: 'coordinator', kind: 'brief', text: '@backend-rpc Implement RPC' }),
+          JSON.stringify({ seq: 2, agent: 'backend-rpc', text: '@coordinator schema check in progress' }),
+          JSON.stringify({ seq: 3, agent: 'backend-rpc', text: '@coordinator [done] RPC 全部实现并单测通过' }),
+        ].join('\n'),
+      );
+      expect(h.controller.complete({ childId: workerChild, text: '[swarm] new board message #3' })).toBe(true);
+      expect(h.aliveKeys()).toEqual([]);
+      expect(h.cards).toHaveLength(1);
+      expect(h.cards[0]).toMatchObject({
+        update: { toolCallId: 'swarm-worker-1', status: 'completed' },
+        extra: {
+          background: false,
+          receipt: false,
+          text: '@coordinator [done] RPC 全部实现并单测通过',
+          subagent: { agentType: 'swarm-worker', transcriptIds: [workerChild] },
+        },
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('未知 child 的完成通知先缓冲，绑定后补结算', () => {
@@ -691,6 +788,7 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
             source: 'MODEL',
             type: 'PLANNER_RESPONSE',
             status: 'DONE',
+            model: 'gemini-4-hydrogen-xhigh',
             thinking: 'Checking workspace files',
             tool_calls: [{ name: 'run_command', args: { CommandLine: 'ls -la' } }],
           }),
@@ -706,7 +804,7 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
         'Auditor 1',
       );
 
-      // dispatch 同步首读 + SubagentStream 节流刷新后即推送实时 progress 与 sessionFile
+      // dispatch 同步首读 + SubagentStream 节流刷新后即推送实时 progress、sessionFile 与权威模型
       vi.advanceTimersByTime(150);
       const liveCards = h.cards.filter(
         (c) => c.update.toolCallId === 'task-tx-1' && c.extra?.progress?.transcript,
@@ -715,7 +813,12 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
         isUpdate: true,
         update: { toolCallId: 'task-tx-1', status: 'in_progress' },
         extra: {
-          subagent: { transcriptIds: [child], sessionFile: txFile },
+          subagent: {
+            transcriptIds: [child],
+            sessionFile: txFile,
+            model: 'gemini-4-hydrogen-xhigh',
+            modelSource: 'engine',
+          },
           progress: { line: '⚙ ls -la' },
         },
       });
@@ -725,7 +828,7 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
       }
       expect([...mergedLive.values()].map((e) => e.kind)).toEqual(['think', 'tool_call']);
 
-      // 结算前夕追加末条工具结果与正文，不推进定时器直接触发 complete
+      // 结算前夕追加末条工具结果与正文（含切换模型），不推进定时器直接触发 complete
       appendFileSync(
         txFile,
         [
@@ -741,6 +844,7 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
             source: 'MODEL',
             type: 'PLANNER_RESPONSE',
             status: 'DONE',
+            model: 'gemini-3.8-flash-high',
             content: 'Tail last step',
           }),
         ].join('\n') + '\n',
@@ -755,7 +859,13 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
           background: false,
           receipt: false,
           text: 'done',
-          subagent: { transcriptIds: [child], sessionFile: txFile },
+          subagent: {
+            transcriptIds: [child],
+            sessionFile: txFile,
+            model: 'gemini-3.8-flash-high',
+            modelSource: 'engine',
+            modelsUsed: ['gemini-4-hydrogen-xhigh', 'gemini-3.8-flash-high'],
+          },
         },
       });
       expect(settled?.extra?.progress?.transcript?.map((e: { kind: string }) => e.kind)).toEqual([
@@ -891,6 +1001,85 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
       );
       vi.advanceTimersByTime(500);
       expect(h.cards).toHaveLength(countAfterInt);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('T1 开卡的子代理在 T2 收到转录进度与完成结算时，仍锁定出生 turnId=1 写卡', async () => {
+    const { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+
+    const tempHome = mkdtempSync(join(tmpdir(), 'agy-ctrl-birth-'));
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    process.env.HOME = tempHome;
+    process.env.USERPROFILE = tempHome;
+    vi.useFakeTimers();
+
+    try {
+      const childA = '21111111-1111-4111-8111-111111111111';
+      const childB = '22222222-2222-4222-8222-222222222222';
+      const txDirA = join(tempHome, '.gemini', 'antigravity-cli', 'brain', childA, '.system_generated', 'logs');
+      mkdirSync(txDirA, { recursive: true });
+      const txFileA = join(txDirA, 'transcript.jsonl');
+      writeFileSync(
+        txFileA,
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          thought: 't1-progress',
+        }) + '\n',
+        'utf8',
+      );
+
+      const h = createHost();
+      h.setTurnId(1);
+      h.setWatchable(true);
+      h.controller.dispatch(
+        { toolCallId: 'task-a', status: 'in_progress', rawOutput: [{ conversationId: childA }] },
+        brief(1),
+        'in_progress',
+        'Auditor A',
+      );
+      h.controller.dispatch(
+        { toolCallId: 'task-b', status: 'in_progress', rawOutput: [{ conversationId: childB }] },
+        brief(2),
+        'in_progress',
+        'Auditor B',
+      );
+
+      // 父会话推进到第 2 回合后，子代理转录增量、complete、interrupt 均不得漂移到 turnId=2。
+      h.setTurnId(2);
+      appendFileSync(
+        txFileA,
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 't2-progress',
+        }) + '\n',
+        'utf8',
+      );
+      vi.advanceTimersByTime(10);
+      expect(h.controller.complete({ childId: childA, text: 'done-a' })).toBe(true);
+      h.controller.interrupt();
+
+      const cardsA = h.cards.filter((c) => c.update.toolCallId === 'task-a');
+      const cardsB = h.cards.filter((c) => c.update.toolCallId === 'task-b');
+      expect(cardsA.length).toBeGreaterThanOrEqual(2);
+      expect(cardsB.length).toBeGreaterThanOrEqual(1);
+      for (const card of [...cardsA, ...cardsB]) {
+        expect(card.turnId).toBe(1);
+      }
     } finally {
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;

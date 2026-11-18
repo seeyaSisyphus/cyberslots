@@ -1,5 +1,17 @@
 /** Kimi Tower（塔防/分支/Inbox/TaskRoster/ReviewGate）快照类型。 */
 
+export type {
+  SwarmBoardPost,
+  SwarmBoardView,
+  SwarmMemberDisplayState,
+  SwarmMemberState,
+  SwarmMemberView,
+  SwarmPlanThreadView,
+  SwarmPlanView,
+  SwarmSnapshot,
+  SwarmSnapshotStatus,
+} from '../swarmRail';
+
 /**
  * 塔的快照层 —— 只读投影 `.tower/comms/state.json`（kimi 塔模式的磁盘协议）。
  *

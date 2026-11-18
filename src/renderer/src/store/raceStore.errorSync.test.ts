@@ -224,4 +224,46 @@ describe('raceStore 单调权威视图模型同步', () => {
     expect(useRaceStore.getState().errorDismissed[RID]).toBeUndefined();
     expect(useRaceStore.getState().races[RID]!.error).toBe('命令在当前阶段不可用');
   });
+
+  it('同阶段复播 race.stage 与裁判采纳/批注/初审采纳动作会清除瞬态 error 且不触发阶段飘字', async () => {
+    useRaceStore.setState({
+      activeRaceId: RID,
+      races: { [RID]: vm({ stage: 'repairing', error: '旧拦截报错' }, { producerEpoch: 1, seq: 1, revision: 1 }) },
+    });
+    emit({
+      raceId: RID,
+      ts: 3,
+      producerEpoch: 1,
+      seq: 2,
+      revision: 2,
+      event: { type: 'race.stage', stage: 'repairing', stageAt: 10 },
+      viewModel: vm({ stage: 'repairing', stageAt: 10, error: undefined }, { producerEpoch: 1, seq: 2, revision: 2 }),
+    });
+    expect(useRaceStore.getState().races[RID]!.error).toBeUndefined();
+    expect(useRaceStore.getState().stageFlash).toBeNull();
+
+    Object.assign(window.cyberslots, {
+      raceAdopt: vi.fn().mockResolvedValue(undefined),
+      raceRevise: vi.fn().mockResolvedValue(undefined),
+      raceAcceptPreJudge: vi.fn().mockResolvedValue(undefined),
+    });
+
+    useRaceStore.setState({
+      races: { [RID]: vm({ stage: 'judging', finalPlan: 'p', finalPlanVersion: 1, annotations: [], error: '裁判瞬态错误' }) },
+    });
+    await useRaceStore.getState().adopt('adoptA');
+    expect(useRaceStore.getState().races[RID]!.error).toBeUndefined();
+
+    useRaceStore.setState({
+      races: { [RID]: vm({ stage: 'judging', finalPlan: 'p', finalPlanVersion: 1, annotations: [], error: '修订瞬态错误' }) },
+    });
+    await useRaceStore.getState().revise('再改一点');
+    expect(useRaceStore.getState().races[RID]!.error).toBeUndefined();
+
+    useRaceStore.setState({
+      races: { [RID]: vm({ stage: 'judging', error: '初审前错误' }) },
+    });
+    await useRaceStore.getState().acceptPreJudge();
+    expect(useRaceStore.getState().races[RID]!.error).toBeUndefined();
+  });
 });

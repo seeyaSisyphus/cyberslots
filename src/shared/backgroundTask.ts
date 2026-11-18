@@ -10,6 +10,7 @@
  * 自行改名。`id` 在会话内唯一，注册表以它做合并键。
  */
 import type { EngineId } from './types';
+import { SWARM_WORKER_PROFILE } from './swarmRail';
 import { TOWER_WORKER_PROFILE } from './towerRail';
 
 export type BackgroundTaskKind =
@@ -78,7 +79,23 @@ export interface BackgroundTaskSnapshot {
 
 /** 只决定通用 rail 的展示归属，不改变任务台账、活性计数或生命周期。 */
 export function isGenericBackgroundTask(task: Pick<BackgroundTaskView, 'kind' | 'detail'>): boolean {
-  return task.kind !== 'workflow' && task.detail?.agentType !== TOWER_WORKER_PROFILE;
+  return (
+    task.kind !== 'workflow' &&
+    task.detail?.agentType !== TOWER_WORKER_PROFILE &&
+    task.detail?.agentType !== SWARM_WORKER_PROFILE
+  );
+}
+
+/** 统计后台任务台账中仍在运行的 Swarm 业务成员数（双端 SwarmRail / SwarmPill 共用）。 */
+export function countRunningSwarmTasks(
+  tasks: ReadonlyArray<Pick<BackgroundTaskView, 'status' | 'detail'>> | undefined,
+): number {
+  if (!tasks) return 0;
+  let count = 0;
+  for (const task of tasks) {
+    if (task.status === 'running' && task.detail?.agentType === SWARM_WORKER_PROFILE) count += 1;
+  }
+  return count;
 }
 
 /** 终态集合（终态粘滞、rail 保留窗口都以此为准）。 */
@@ -133,4 +150,68 @@ export function visibleBackgroundTasks(
     const settledAt = task.endedAt ?? task.updatedAt;
     return now - settledAt <= terminalGraceMs;
   });
+}
+
+export interface BackgroundActivityInput {
+  readonly bgAlive?: number;
+  readonly bgPending?: number;
+  readonly tasks?: readonly {
+    status: BackgroundTaskStatus;
+    kind?: BackgroundTaskView['kind'];
+    owner?: BackgroundTaskView['owner'];
+  }[] | null;
+  readonly aliveMonitors?: number;
+}
+
+export interface BackgroundActivityProjection {
+  readonly engineActive: number;
+  readonly engineTurnBlocking: number;
+  readonly continuationPending: number;
+  readonly hostActive: number;
+  readonly anyActive: boolean;
+  readonly blocksTurnCompletion: boolean;
+}
+
+/**
+ * 四路正交后台活性投影（契约 423 Monitor / 契约 502 counts-only 回退）：
+ * 区分引擎活跃任务、会阻塞回合延迟收尾/队列派发的非 Monitor 引擎任务、
+ * 待接续结果与宿主派生任务（XAgent，owner === 'host'），杜绝把四路揉成单标量造成误杀或误放行。
+ */
+export function projectBackgroundActivity(input: BackgroundActivityInput): BackgroundActivityProjection {
+  const bgAlive = Math.max(0, input.bgAlive ?? 0);
+  const bgPending = Math.max(0, input.bgPending ?? 0);
+  const aliveMonitors = Math.max(0, input.aliveMonitors ?? 0);
+  let activeEngineTasks = 0;
+  let activeMonitorTasks = 0;
+  let activeHostTasks = 0;
+  if (input.tasks) {
+    for (const task of input.tasks) {
+      if (!isActiveBackgroundTask(task)) continue;
+      if (task.owner === 'host') {
+        activeHostTasks += 1;
+      } else if (task.kind === 'monitor') {
+        activeMonitorTasks += 1;
+      } else {
+        activeEngineTasks += 1;
+      }
+    }
+  }
+  const engineActive = Math.max(bgAlive, activeEngineTasks + activeMonitorTasks);
+  const knownMonitorCount = Math.max(aliveMonitors, activeMonitorTasks);
+  const engineTurnBlocking =
+    input.tasks !== undefined && input.tasks !== null
+      ? Math.max(Math.max(0, bgAlive - knownMonitorCount), activeEngineTasks)
+      : Math.max(0, bgAlive - aliveMonitors);
+  const continuationPending = bgPending;
+  const hostActive = activeHostTasks;
+  const anyActive = engineActive > 0 || continuationPending > 0 || hostActive > 0;
+  const blocksTurnCompletion = engineTurnBlocking > 0 || continuationPending > 0;
+  return {
+    engineActive,
+    engineTurnBlocking,
+    continuationPending,
+    hostActive,
+    anyActive,
+    blocksTurnCompletion,
+  };
 }

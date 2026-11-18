@@ -93,6 +93,8 @@ export interface RaceRoleViewModel {
   status?: SessionStatus;
   /** 正交后台挂起标记（契约 569/339）：UI 据此维持星轨与停表保护。 */
   backgroundPending?: boolean;
+  /** 角色已切入阶段但尚未向引擎发出 prompt（pre-flight 准备态）。 */
+  preparing?: boolean;
   /** 最新活动一行摘要（在飞工具自带 `…`，已排除 turn_end 与宿主继承消息）。 */
   activity?: string;
   /** 当前实际阶段产物已落盘或整场已入终态（done）。 */
@@ -717,6 +719,7 @@ export function buildRaceRoleViewModelFields(params: {
   sessionId: string | undefined;
   status: SessionStatus | undefined;
   backgroundPending: boolean;
+  preparing?: boolean;
   activity: string | undefined;
   finished: boolean;
   active: boolean;
@@ -745,6 +748,7 @@ export function buildRaceRoleViewModelFields(params: {
     hasSession,
     status,
     backgroundPending,
+    preparing: params.preparing,
     interrupted: g.interrupted,
   });
 
@@ -779,6 +783,7 @@ export function buildRaceRoleViewModelFields(params: {
     memberStatus,
     ...(status !== undefined ? { status } : {}),
     ...(backgroundPending ? { backgroundPending: true } : {}),
+    ...(params.preparing ? { preparing: true } : {}),
     ...(params.activity !== undefined ? { activity: params.activity } : {}),
     finished: params.finished,
     active: params.active,
