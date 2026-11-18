@@ -1,3 +1,5 @@
+import { lstatSync, readFileSync } from "node:fs";
+
 import type { Page, Route } from "playwright-core";
 
 import { log } from "../log/logger";
@@ -89,6 +91,7 @@ export function resetMockState(ref: MockRouteBucket): void {
   }
   ref.mockRoutes = undefined;
   ref.mockHits = undefined;
+  ref.droppedPageMockCount = undefined;
   const runtimes = ref.mockRuntimes;
   ref.mockRuntimes = undefined;
   if (runtimes) void unrouteRuntimes(runtimes);
@@ -100,9 +103,11 @@ export async function rebindMockStateOnPageChange(
   nextPage: Page | undefined,
 ): Promise<void> {
   const entries = ref.mockRoutes ?? [];
+  const dropped = entries.filter((e) => e.scope !== "session" && e.active !== false && e.enabled).length;
   const sessionEntries = entries.filter((e) => e.scope === "session" && e.active);
   if (sessionEntries.length === 0) {
     resetMockState(ref);
+    if (dropped > 0) ref.droppedPageMockCount = dropped;
     return;
   }
   for (const entry of entries) {
@@ -112,6 +117,7 @@ export async function rebindMockStateOnPageChange(
     }
   }
   ref.mockRoutes = sessionEntries;
+  ref.droppedPageMockCount = dropped > 0 ? dropped : undefined;
   const runtimes = ref.mockRuntimes;
   if (runtimes) {
     for (const [page, runtime] of [...runtimes]) {
@@ -547,6 +553,37 @@ function mockEntriesBodyBytes(entries: readonly MockRouteEntry[]): number {
   return entries.reduce((sum, entry) => sum + (entry.bodyBytes ?? mockConfigBodyBytes(entry.config)), 0);
 }
 
+export type MockBodyPathReader = (
+  rawPath: string,
+) => { ok: true; buffer: Buffer } | { ok: false; error: string };
+
+export function createMockBodyPathReader(
+  admitPath?: (rawPath: string) => { ok: true; realPath: string } | { ok: false; reason: string },
+): MockBodyPathReader | undefined {
+  if (!admitPath) return undefined;
+  return (rawPath: string) => {
+    const verdict = admitPath(rawPath);
+    if (!verdict.ok) {
+      return { ok: false, error: `读取 Mock 本地文件被拒绝（${verdict.reason}）：仅允许会话工作区、下载或浏览器载荷目录内的普通文件` };
+    }
+    try {
+      const st = lstatSync(verdict.realPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return { ok: false, error: "读取 Mock 本地文件失败：目标不是普通文件" };
+      }
+      if (st.size > MOCK_ROUTE_LIMITS.bodyMaxBytes) {
+        return {
+          ok: false,
+          error: `读取 Mock 本地文件失败：文件大小（${st.size} 字节）超过上限 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节`,
+        };
+      }
+      return { ok: true, buffer: readFileSync(verdict.realPath) };
+    } catch (err) {
+      return { ok: false, error: `读取 Mock 本地文件失败：${errorText(err)}` };
+    }
+  };
+}
+
 export async function runMockTool(
   sessionId: string,
   ref: MockRouteBucket,
@@ -554,10 +591,11 @@ export async function runMockTool(
   tool: string,
   args: Record<string, unknown>,
   isCurrent: () => boolean,
+  readBodyPath?: MockBodyPathReader,
 ): Promise<PageToolResult> {
   if (!isMockToolName(tool)) return textResult(`未实现的工具：${tool}`, true);
   if (tool === "mock_route" && args.batch !== undefined) {
-    return runMockBatchTool(sessionId, ref, page, args, isCurrent);
+    return runMockBatchTool(sessionId, ref, page, args, isCurrent, readBodyPath);
   }
   if (tool === "list_mocks") return listMockRoutes(ref);
   if (tool === "set_mock_enabled") {
@@ -582,6 +620,7 @@ export async function runMockTool(
     );
   }
   if (tool === "clear_mocks") {
+    ref.droppedPageMockCount = undefined;
     const result = await clearMockRoutes(ref, {
       ...(typeof args.ruleId === "string" ? { ruleId: args.ruleId } : {}),
     });
@@ -602,8 +641,25 @@ export async function runMockTool(
   if (!parsed.ok) return textResult(parsed.error, true);
   if (!page) return textResult("mock_route 需要活动页面", true);
   const { urlPattern, matcher, config, scope, waitForHit, timeoutMs } = parsed.value;
+  for (const step of config.steps) {
+    if (!step.bodyPath) continue;
+    if (!readBodyPath) {
+      return textResult("当前宿主未配置本地 Mock 文件读取准入，无法使用 bodyPath", true);
+    }
+    const loaded = readBodyPath(step.bodyPath);
+    if (!loaded.ok) return textResult(loaded.error, true);
+    if (loaded.buffer.byteLength > MOCK_ROUTE_LIMITS.bodyMaxBytes) {
+      return textResult(
+        `bodyPath 文件大小（${loaded.buffer.byteLength} 字节）超过上限 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节`,
+        true,
+      );
+    }
+    step.bodyBase64 = loaded.buffer.toString("base64");
+    delete step.bodyPath;
+  }
   const bucket = pruneClosedRoutes(ref);
   ref.mockRoutes = bucket;
+  ref.droppedPageMockCount = undefined;
   const previousIndex = parsed.value.ruleId ? bucket.findIndex((entry) => entry.id === parsed.value.ruleId) : -1;
   const previous = previousIndex >= 0 ? bucket[previousIndex] : undefined;
   if (!previous && bucket.length >= MOCK_ROUTE_LIMITS.maxPerSession) {
@@ -706,10 +762,15 @@ export async function runMockTool(
       scope,
       steps: config.steps.length,
       hitCount: entry.hitCount,
-      matched: entry.hitCount > 0,
-      ...(waitForHit ? { timedOut } : {}),
+      ...(waitForHit ? { matched: entry.hitCount > 0, timedOut } : {}),
       ...(cancelledReason ? { cancelledReason } : {}),
-      message: `已注册 Mock 规则 ${entry.id}：${formatMockPattern(urlPattern)}（steps: ${config.steps.length}）`,
+      ...(scope === "page"
+        ? {
+            scopeNote:
+              "默认 scope='page' 仅对当前标签页生效（新建或切换标签页后自动失效）；跨标签页拦截请传 scope:'session'",
+          }
+        : {}),
+      message: `已注册 Mock 规则 ${entry.id}：${formatMockPattern(urlPattern)}（steps: ${config.steps.length}，scope: ${scope}）`,
     }),
   );
 }
@@ -721,6 +782,7 @@ async function runMockBatchTool(
   page: Page | undefined,
   args: Record<string, unknown>,
   isCurrent: () => boolean,
+  readBodyPath?: MockBodyPathReader,
 ): Promise<PageToolResult> {
   const invalid = validateMockRouteArgs(args);
   if (invalid) return textResult(invalid, true);
@@ -734,7 +796,7 @@ async function runMockBatchTool(
       failure = "会话或页面已变化，剩余 Mock 规则未注册";
       break;
     }
-    const result = await runMockTool(sessionId, ref, page, "mock_route", batch[index]!, isCurrent);
+    const result = await runMockTool(sessionId, ref, page, "mock_route", batch[index]!, isCurrent, readBodyPath);
     const first = result.content.find((item) => item.type === "text");
     const text = first?.type === "text" ? first.text : "执行失败";
     let payload: Record<string, unknown>;

@@ -79,6 +79,16 @@ import {
 } from "./coverageTool";
 import { parseStorageType, storageLabel, summarizeStorageArgs, validateStorageArgs } from "./storageArgs";
 import {
+  NAV_WAIT_UNTIL_PROP,
+  STATIC_HTML_PROP,
+  summarizeNavigatePageArgs,
+  summarizeNewPageArgs,
+  summarizeReloadArgs,
+  validateNavigatePageArgs,
+  validateNewPageArgs,
+  validateReloadArgs,
+} from "./navArgs";
+import {
   MOCK_ABORT_REASONS,
   MOCK_METHODS,
   MOCK_ROUTE_LIMITS,
@@ -122,7 +132,7 @@ const INCLUDE_SNAPSHOT_PROP = {
 const INCLUDE_PREVIOUS_DOCUMENT_PROP = {
   type: "boolean",
   description:
-    "Include entries from earlier main-frame documents. Console/errors default false; network defaults true for navigation evidence. Entries carry navigationId/fromPreviousDocument.",
+    "Include entries from earlier main-frame documents (default false = current document only; pass true for cross-navigation history). Entries carry navigationId/fromPreviousDocument.",
 } as const;
 
 /** uid 可选参数（click/fill/fill_form 共用：snapshot 分配的元素编号，优先于 selector）。 */
@@ -147,18 +157,24 @@ const MOCK_RESPONSE_STEP_PROPERTIES = {
   },
   body: {
     type: "string",
-    description: "Text response body (UTF-8 byte limit is enforced by validateArgs); set content-type explicitly when needed.",
+    description:
+      "Text response body (max 1MiB UTF-8 per step, 8MiB total per session); set content-type explicitly when needed.",
   },
   bodyBase64: {
     type: "string",
     maxLength: MOCK_ROUTE_LIMITS.bodyMaxBytes * 2,
-    description: "Base64-encoded binary response body; mutually exclusive with body.",
+    description: "Base64-encoded binary response body (max 1MiB decoded); mutually exclusive with body and bodyPath.",
+  },
+  bodyPath: {
+    type: "string",
+    description:
+      "Authorized local fixture file path inside session workspace, downloads, or browser-payloads directory (max 1MiB); mutually exclusive with body and bodyBase64.",
   },
   delayMs: {
     type: "integer",
     minimum: 0,
     maximum: MOCK_ROUTE_LIMITS.delayMaxMs,
-    description: "Response delay in milliseconds (default 0).",
+    description: "Response delay in milliseconds (0..30000, default 0).",
   },
   hold: {
     type: "boolean",
@@ -188,11 +204,17 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "navigate_page",
     tier: "navigate",
-    description: "Navigate the managed browser tab to a URL.",
+    description:
+      "Navigate the browser tab to a URL (http/https, about:blank, data:text/html) or inject a static HTML harness via html, with configurable waitUntil ('commit' for skeleton/loading states).",
     inputSchema: {
       type: "object",
       properties: {
-        url: { type: "string", description: "Absolute URL to navigate to." },
+        url: {
+          type: "string",
+          description: "Target http(s) URL, about:blank, or data:text/html,... (optional when html is set).",
+        },
+        html: STATIC_HTML_PROP,
+        waitUntil: NAV_WAIT_UNTIL_PROP,
         ignoreCache: {
           type: "boolean",
           description: "Bypass browser cache for this navigation (default false).",
@@ -204,7 +226,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
         },
         ...DIALOG_ACTION_PROPS,
       },
-      required: ["url"],
+      anyOf: [{ required: ["url"] }, { required: ["html"] }],
     },
   },
   {
@@ -353,7 +375,8 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "scroll_page",
     tier: "write",
-    description: "Scroll the document, or an inner scroll container with selector. Selector mode returns before/after scroll offsets and moved=false at an edge instead of pretending success.",
+    description:
+      "Scroll the document or inner SPA scroll container. When selector is omitted, dispatches wheel at viewport center and auto-detects inner overflow scroll containers, returning target, selector, before/after offsets, and moved/atEdge.",
     inputSchema: {
       type: "object",
       properties: {
@@ -364,7 +387,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
         },
         selector: {
           type: "string",
-          description: "Optional CSS selector of the inner scroll container (e.g. .it-page); document wheel is used when omitted.",
+          description: "Optional CSS selector of the inner scroll container (e.g. .app-main); auto-detected when omitted.",
         },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
@@ -386,10 +409,12 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: "reload",
     tier: "write",
-    description: "Reload the current page (waits for DOM content loaded).",
+    description:
+      "Reload the current page (default waitUntil='domcontentloaded'; pass waitUntil='commit' to inspect initial loading/skeleton states before async requests complete).",
     inputSchema: {
       type: "object",
       properties: {
+        waitUntil: NAV_WAIT_UNTIL_PROP,
         ignoreCache: {
           type: "boolean",
           description: "Bypass browser cache during reload (default false).",
@@ -402,14 +427,16 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "new_page",
     tier: "write",
     description:
-      "Open a new page. Managed mode: new managed-browser tab (pass isolatedContext for an isolated session/incognito context). Builtin mode (agentTabs on): creates a background agent tab without stealing the user-visible tab (pass foreground=true to activate it; pass isolatedContext for an isolated partition). Optional url/viewport.",
+      "Open a new page. Managed mode: new managed-browser tab (pass isolatedContext for an isolated session/incognito context). Builtin mode (agentTabs on): creates a background agent tab without stealing the user-visible tab (pass foreground=true to activate it; pass isolatedContext for an isolated partition). Supports url (http/https, about:blank, data:text/html), static html harness, waitUntil, and viewport.",
     inputSchema: {
       type: "object",
       properties: {
         url: {
           type: "string",
-          description: "Optional absolute http(s) URL to load in the new tab.",
+          description: "Optional http(s) URL, about:blank, or data:text/html,... to load in the new tab.",
         },
+        html: STATIC_HTML_PROP,
+        waitUntil: NAV_WAIT_UNTIL_PROP,
         foreground: {
           type: "boolean",
           description: "Activate/bring the newly created page to foreground (default false).",
@@ -778,7 +805,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "evaluate_script",
     tier: "write",
     description:
-      "Evaluate JavaScript, or use mode:'dom-probe' for a bounded, valid-JSON read-only diagnostic of the main frame: visibleErrors, viewport, unique element selectors, rect/overflow matrix and key computed styles. dom-probe is mutually exclusive with custom script/args; custom scripts may pass args including { uid } DOM bindings.",
+      "Evaluate JavaScript, or use mode:'dom-probe' for a bounded, valid-JSON read-only diagnostic of the main frame: visibleErrors, viewport, unique element selectors, rect/overflow matrix and key computed styles. dom-probe is mutually exclusive with custom script/args; custom scripts may pass args including { uid } DOM bindings. Oversized results (>4000 chars) are written to filePath and returned as structured {truncated:true, artifactId, filePath, preview}.",
     inputSchema: {
       type: "object",
       properties: {
@@ -793,6 +820,11 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
         script: {
           type: "string",
           description: "JavaScript expression or function to evaluate (optional when mode='dom-probe').",
+        },
+        allowNavigation: {
+          type: "boolean",
+          description:
+            "When true, treat execution-context destruction caused by navigation/reload/micro-app remount as structured {navigated:true, url, title} instead of throwing (default false).",
         },
         args: {
           type: "array",
@@ -925,7 +957,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "get_network",
     tier: "inspect",
     description:
-      "Read network evidence across navigation by default (up to 1000 entries; latest 100 returned), with navigationId/fromPreviousDocument markers and prominent cross-origin filtering warnings. Set includePreviousDocument=false for current document only. Inspect-tier: default asks approval; auto/yolo approve. " +
+      "Read current main-frame document network evidence by default (latest 100 returned); pass includePreviousDocument=true for cross-navigation history (up to 1000 buffered entries, with navigationId/fromPreviousDocument markers and cross-origin filtering warnings). Inspect-tier: default asks approval; auto/yolo approve. " +
       "Set includeBody=true to fetch response bodies still available in the buffer via CDP Network.getResponseBody. " +
       "Sites in the user's devtools whitelist (settings) skip approval, including includeBody. " +
       "Sensitive URL query params and Authorization/Cookie/Set-Cookie headers are masked. " +
@@ -1042,9 +1074,9 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "mock_route",
     tier: "write",
     description:
-      "Intercept matching HTTP requests with up to 1MiB static bodies, sequenced/delayed/held responses, binary, or real-response-patched data. Use batch:[...] for one-approval multi-rule setup and hold:true plus set_mock_enabled(releasePending:true) for deterministic loading-state tests. " +
+      "Intercept matching HTTP requests with up to 1MiB static bodies (body/bodyBase64/bodyPath, 8MiB session cap), sequenced/delayed (0..30000ms)/held responses, binary, or real-response-patched data. Use batch:[...] for one-approval multi-rule setup and hold:true plus set_mock_enabled(releasePending:true) for deterministic loading-state tests. " +
       "Matches URL/path/wildcard plus optional method, request headers/body and resource type. " +
-      "Returns a ruleId for list_mocks, set_mock_enabled and clear_mocks; rules survive in-page navigation and are removed on active-tab change, page close, or session release. " +
+      "Returns a ruleId for list_mocks, set_mock_enabled and clear_mocks; scope defaults to 'page' (active tab only, NOT applied to tabs opened later via new_page — pass scope:'session' to apply across all tabs in this session). " +
       "Static responses apply without approval in auto/yolo; rules using fetchReal (credential-bearing replay) or a Set-Cookie response header always require per-call approval. " +
       "While any rule exists the page is routed through one interceptor handler: non-matching requests pass through, HTTP cache for the page is disabled, and each request costs about 1-2ms extra.",
     inputSchema: {
@@ -1192,6 +1224,9 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
 const DELEGATED_VALIDATORS: Readonly<
   Record<string, (args: Record<string, unknown>) => string | undefined>
 > = {
+  navigate_page: validateNavigatePageArgs,
+  reload: validateReloadArgs,
+  new_page: validateNewPageArgs,
   get_css_styles: validateCssStylesArgs,
   emulate: validateEmulateArgs,
   take_screenshot: validateTakeScreenshotArgs,
@@ -1214,6 +1249,9 @@ const DELEGATED_VALIDATORS: Readonly<
 const DELEGATED_SUMMARIZERS: Readonly<
   Record<string, (args: Record<string, unknown>) => string>
 > = {
+  navigate_page: summarizeNavigatePageArgs,
+  reload: summarizeReloadArgs,
+  new_page: summarizeNewPageArgs,
   get_css_styles: (a) => `获取样式 ${summarizeCssStylesArgs(a)}`,
   emulate: (a) => `仿真设置 ${summarizeEmulateArgs(a)}`,
   drag: (a) => `拖拽 ${summarizeDragArgs(a)}`,
@@ -1269,25 +1307,6 @@ export function validateArgs(
   const delegated = DELEGATED_VALIDATORS[def.name];
   if (delegated) return delegated(args);
   switch (def.name) {
-    case "navigate_page": {
-      const url = typeof args.url === "string" ? args.url : "";
-      if (!url) return "navigate_page 需要 url 参数";
-      if (!/^https?:\/\//i.test(url))
-        return "仅允许 http(s) 导航（file:/javascript: 等被禁止）";
-      if (args.ignoreCache !== undefined && typeof args.ignoreCache !== "boolean") {
-        return "navigate_page 的 ignoreCache 需要布尔值";
-      }
-      if (args.initScript !== undefined && (typeof args.initScript !== "string" || !args.initScript.trim())) {
-        return "navigate_page 的 initScript 需要非空字符串";
-      }
-      return undefined;
-    }
-    case "reload": {
-      if (args.ignoreCache !== undefined && typeof args.ignoreCache !== "boolean") {
-        return "reload 的 ignoreCache 需要布尔值";
-      }
-      return undefined;
-    }
     case "find": {
       const query = typeof args.query === "string" ? args.query : "";
       if (!query) return "find 需要 query 参数";
@@ -1341,49 +1360,6 @@ export function validateArgs(
       }
       if (args.mobile !== undefined && typeof args.mobile !== "boolean") {
         return "set_viewport 的 mobile 需要布尔值";
-      }
-      return undefined;
-    }
-    case "new_page": {
-      const url = typeof args.url === "string" ? args.url : "";
-      if (url && !/^https?:\/\//i.test(url))
-        return "new_page 的 url 仅允许 http(s)";
-      if (
-        (args.width !== undefined || args.height !== undefined) &&
-        (typeof args.width !== "number" ||
-          !Number.isFinite(args.width) ||
-          !Number.isInteger(args.width) ||
-          args.width < 1 ||
-          args.width > 4096 ||
-          typeof args.height !== "number" ||
-          !Number.isFinite(args.height) ||
-          !Number.isInteger(args.height) ||
-          args.height < 1 ||
-          args.height > 4096)
-      ) {
-        return "new_page 的 width/height 必须同时为 1-4096 整数";
-      }
-      if (
-        args.deviceScaleFactor !== undefined &&
-        (typeof args.deviceScaleFactor !== "number" ||
-          !Number.isFinite(args.deviceScaleFactor) ||
-          args.deviceScaleFactor < 0.25 ||
-          args.deviceScaleFactor > 4)
-      ) {
-        return "new_page 的 deviceScaleFactor 需在 0.25-4 之间";
-      }
-      if (args.mobile !== undefined && typeof args.mobile !== "boolean") {
-        return "new_page 的 mobile 需要布尔值";
-      }
-      if (args.foreground !== undefined && typeof args.foreground !== "boolean") {
-        return "new_page 的 foreground 需要布尔值";
-      }
-      if (
-        args.isolatedContext !== undefined &&
-        typeof args.isolatedContext !== "boolean" &&
-        (typeof args.isolatedContext !== "string" || !args.isolatedContext.trim())
-      ) {
-        return "new_page 的 isolatedContext 需要布尔值或非空上下文名称字符串";
       }
       return undefined;
     }
@@ -1488,6 +1464,9 @@ export function validateArgs(
       if (args.mode === undefined && (typeof args.script !== "string" || !args.script.trim())) return "evaluate_script 需要 script，或 mode='dom-probe'";
       if (args.mode === "dom-probe" && typeof args.script === "string" && args.script.trim()) return "mode='dom-probe' 不能与自定义 script 同时提供";
       if (args.mode === "dom-probe" && args.args !== undefined) return "mode='dom-probe' 不支持 args 参数";
+      if (args.allowNavigation !== undefined && typeof args.allowNavigation !== "boolean") {
+        return "evaluate_script 的 allowNavigation 需要布尔值";
+      }
       if (args.args !== undefined) {
         if (!Array.isArray(args.args)) {
           return "evaluate_script 的 args 需要数组";
@@ -1674,21 +1653,26 @@ export function decideGate(
 
   if (def.tier === "navigate") {
     const url = typeof args.url === "string" ? args.url : "";
+    const hasHtml = typeof args.html === "string" && args.html.trim().length > 0;
+    if (!hasHtml && /^about:blank$/i.test(url)) return { decision: "allow" };
     let host = "";
     try {
       host = new URL(url).hostname;
     } catch {
       /* 非法 URL 按白名单外处理 → 审批 */
     }
-    if (host && hostMatchesWhitelist(host, navWhitelist))
+    if (!hasHtml && host && hostMatchesWhitelist(host, navWhitelist))
       return { decision: "allow" };
     // yolo 全放行；auto 白名单外放行（与 write 同口径）；plan 期间不直通。
     if (autoMode) return { decision: "allow" };
     return {
       decision: "approve",
-      reason: host
-        ? `导航目标 ${host} 不在域名白名单内`
-        : `导航地址非法：${url}`,
+      reason:
+        hasHtml || /^data:text\/html/i.test(url)
+          ? "注入静态 HTML / data: 页面需要用户审批"
+          : host
+            ? `导航目标 ${host} 不在域名白名单内`
+            : `导航地址非法：${url}`,
     };
   }
 
@@ -1943,8 +1927,6 @@ export function summarizeArgs(
   if (delegated) return delegated(args);
   const target = formatTarget(args);
   switch (tool) {
-    case "navigate_page":
-      return `导航 → ${typeof args.url === "string" ? args.url : "(无效 URL)"}`;
     case "snapshot": {
       const bits: string[] = [];
       if (typeof args.depth === "number") bits.push(`depth=${args.depth}`);
@@ -1984,12 +1966,6 @@ export function summarizeArgs(
       return "后退";
     case "go_forward":
       return "前进";
-    case "reload":
-      return "刷新页面";
-    case "new_page":
-      return typeof args.url === "string" && args.url
-        ? `新建${args.foreground === true ? "前台" : ""}标签页并导航 ${args.url}`
-        : `新建${args.foreground === true ? "前台" : ""}标签页`;
     case "show_page":
       return `置前台标签页 pageId=${typeof args.pageId === "string" ? args.pageId : "(无效)"}`;
     case "set_viewport":

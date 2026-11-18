@@ -217,4 +217,71 @@ describe("screenshotTool — execution", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("BVT #1/#2：take_screenshot 附带 targetId 证据标记；uid 0×0 矩形返回含节点与视口原因的诊断信息", async () => {
+    const ref = makeRef();
+    const uid = ref.uidRegistry.getOrAssign("f1_88");
+    const page = {
+      url: () => "https://spa.example/ui/",
+      evaluate: async () => ({ pageVisible: false, readyState: "complete", innerWidth: 0, innerHeight: 0, devicePixelRatio: 1 }),
+    } as unknown as Page;
+    ref.builtinPageMeta.set(page, {
+      tabId: "tab-agent",
+      targetId: "target-vue-spa",
+      epoch: 1,
+      url: "https://spa.example/ui/",
+      title: "Vue SPA",
+      owner: "agent",
+      active: false,
+      visible: false,
+    });
+    const cdp = {
+      send: vi.fn(async (method: string) => {
+        if (method === "DOM.resolveNode") return { object: { objectId: "obj-88" } };
+        if (method === "Runtime.callFunctionOn") {
+          return {
+            result: {
+              value: {
+                ok: false,
+                reason: "元素几何尺寸为 0×0（<micro-app> display=contents，视口 0×0）",
+              },
+            },
+          };
+        }
+        return {};
+      }),
+    } as unknown as CDPSession;
+    const host: TakeScreenshotHost = {
+      cdpSession: async () => cdp,
+      captureJpeg: vi.fn(async () => {
+        ref.lastScreenshotSurface = "offscreen";
+        return "jpeg-b64";
+      }),
+      captureImage: vi.fn(async () => ({
+        buffer: Buffer.from("png"),
+        base64: "cG5n",
+        format: "png" as const,
+        mimeType: "image/png",
+        surface: "offscreen" as const,
+      })),
+      isCurrent: () => true,
+      maxInlineChars: 1000,
+    };
+
+    const okShot = await runTakeScreenshotTool(host, ref, page, {});
+    expect(okShot.isError).toBeUndefined();
+    const noteText = okShot.content[1]?.type === "text" ? okShot.content[1].text : "";
+    expect(noteText).toContain("surface=offscreen");
+    expect(noteText).toContain("targetId=target-vue-spa");
+
+    const zeroRect = await runTakeScreenshotTool(host, ref, page, { uid, format: "png" });
+    expect(zeroRect.isError).toBe(true);
+    const parsed = JSON.parse(zeroRect.content[0]?.type === "text" ? zeroRect.content[0].text : "{}") as {
+      errorCode: string;
+      error: string;
+    };
+    expect(parsed.errorCode).toBe("INVALID_CLIP");
+    expect(parsed.error).toContain("视口 0×0");
+    expect(parsed.error).toContain("micro-app");
+  });
 });

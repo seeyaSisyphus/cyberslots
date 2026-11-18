@@ -93,6 +93,7 @@ import {
   NAV_READY_POLL_MS,
   gotoResolvingLostLifecycle,
   probeNavigatedDocument,
+  type NavWaitUntil,
 } from "./navProbe";
 import { newPageLedger, type PageRecord } from "./pageIdentity";
 import type { AttachCdpRequest, AttachCdpResult, BuiltinPageMeta, CdpAppRef, PageRef } from "./pageRef";
@@ -260,8 +261,8 @@ export class BrowserService {
     onCall: (sessionId, name, args) => this.execute(sessionId, name, args),
     serverName: MCP_SERVER.name,
     serverScript: MCP_SERVER.script,
-    // browser 工具参数远小于 64KB：沿用 64KB 的 /call 上限。
-    maxBodyBytes: MCP_CALL_BODY_MAX,
+    // mock_route 单步响应体最高支持 1MiB（含 base64/batch 封装）：loopback 放宽至 4MiB 以对齐 schema 承诺。
+    maxBodyBytes: Math.max(MCP_CALL_BODY_MAX, 4 * 1024 * 1024),
   });
   /** 后台（managed / everyday / app）模式 Playwright 调试事件采集器。 */
   private readonly pwDebug = new PwDebugCollector();
@@ -901,6 +902,7 @@ export class BrowserService {
     ref.screenshotUrl = undefined;
     ref.screenshotAt = 0;
     ref.shotScale = undefined;
+    ref.shotClipMap = undefined;
     ref.origin = undefined;
     ref.ownsPage = false;
     ref.offPage = undefined;
@@ -1247,7 +1249,8 @@ export class BrowserService {
     const live = host
       .agentListTabs(sessionId)
       .find((t) => t.targetId === meta.targetId);
-    return !live?.active;
+    const isVisible = live ? (live.visible ?? (live.active && host.agentViewReady(sessionId))) : false;
+    return !isVisible;
   }
 
   /** 后台 agent 页虚拟视口：0×0 WCV 下给页面正常布局视口（响应式/懒加载/元素
@@ -1298,6 +1301,7 @@ export class BrowserService {
     const mobile = opts.mobile ?? false;
     // 视口/DPR 改变使既有截图像素→CSS 缩放基准失效；清空以防后续 space:"shot" 错算。
     ref.shotScale = undefined;
+    ref.shotClipMap = undefined;
     ref.screenshot = undefined;
     ref.screenshotUrl = undefined;
     ref.screenshotAt = 0;
@@ -1478,6 +1482,7 @@ export class BrowserService {
           epoch: t.epoch,
           owner: t.owner,
           active: t.active,
+          ...(typeof t.visible === "boolean" ? { visible: t.visible } : {}),
           url: t.url,
           title: t.title,
         }
@@ -1494,6 +1499,7 @@ export class BrowserService {
     ref.screenshotUrl = undefined;
     ref.screenshotAt = 0;
     ref.shotScale = undefined;
+    ref.shotClipMap = undefined;
     ref.uidRegistry.clear();
     ref.snapPage = undefined;
     ref.lastSnapshotText = undefined;
@@ -2197,8 +2203,9 @@ export class BrowserService {
     page: Page,
     url: string,
     timeout: number,
+    waitUntil?: NavWaitUntil,
   ): Promise<void> {
-    return gotoResolvingLostLifecycle(page, url, timeout);
+    return gotoResolvingLostLifecycle(page, url, timeout, waitUntil);
   }
 
   // ------------------------------------------------------------ 数据采集工具（只读出口接入既有采集缓冲）
@@ -2328,6 +2335,7 @@ export class BrowserService {
     ref.screenshotUrl = undefined;
     ref.screenshotAt = 0;
     ref.shotScale = undefined;
+    ref.shotClipMap = undefined;
     ref.uidRegistry.clear();
     ref.snapPage = undefined;
     ref.lastSnapshotText = undefined;

@@ -125,23 +125,36 @@ export class BrowserScreenshot {
     let buf: Buffer | undefined;
     let surface: ScreenshotSurface = "unknown";
     let bestErr: unknown;
+    let resolvedClip: { x: number; y: number; width: number; height: number } | undefined = opts?.clip
+      ? { x: opts.clip.x, y: opts.clip.y, width: opts.clip.width, height: opts.clip.height }
+      : undefined;
+    const builtinMeta = ref.origin === "builtin" ? ref.builtinPageMeta.get(page) : undefined;
+    const builtinHidden =
+      builtinMeta !== undefined && (builtinMeta.visible ?? builtinMeta.active) === false;
     const forceCdp =
+      ref.origin === "builtin" ||
       opts?.captureBeyondViewport === true ||
       opts?.clip?.scale !== undefined ||
       opts?.fromSurface !== undefined;
     const tryCdp = async (): Promise<void> => {
       const attempts = opts?.fromSurface !== undefined
         ? [opts.fromSurface]
-        : this.preferOffscreen
-          ? [false, true]
-          : [true, false];
+        : builtinHidden
+          ? [false]
+          : this.preferOffscreen
+            ? [false, true]
+            : [true, false];
       for (const fromSurface of attempts) {
         try {
-          buf = await this.captureOffscreen(ref, page, opts, format, quality, fromSurface);
-          if (buf) {
+          const off = await this.captureOffscreen(ref, page, opts, format, quality, fromSurface);
+          if (off?.buf) {
+            buf = off.buf;
+            if (off.clip) resolvedClip = off.clip;
             surface = fromSurface ? "page" : "offscreen";
-            this.preferOffscreen = !fromSurface;
-            if (!fromSurface) log.info("browser", "screenshot recovered via offscreen CDP fallback");
+            if (!builtinHidden) this.preferOffscreen = !fromSurface;
+            if (!fromSurface && !builtinHidden) {
+              log.info("browser", "screenshot recovered via offscreen CDP fallback");
+            }
             return;
           }
         } catch (err) {
@@ -150,7 +163,7 @@ export class BrowserScreenshot {
       }
     };
     if (this.preferOffscreen || forceCdp) await tryCdp();
-    if (!buf && !opts?.captureBeyondViewport && opts?.fromSurface === undefined) {
+    if (!buf && ref.origin !== "builtin" && !opts?.captureBeyondViewport && opts?.fromSurface === undefined) {
       try {
         buf = await page.screenshot({
           type: format,
@@ -178,10 +191,18 @@ export class BrowserScreenshot {
     ref.lastScreenshotSurface = surface;
     const base64 = buf.toString("base64");
     if (this.host.isCurrent(ref, page)) {
-      // 裁剪/超视口/整页截图不适用整页像素→CSS缩放：显式清掉旧坐标映射防后续 space:"shot" 错算。
+      // 裁剪/超视口/整页截图不适用整页像素→CSS缩放：清掉整页 shotScale，改写独立 shotClipMap 供 click_at 反算。
       if (opts?.clip || opts?.captureBeyondViewport || opts?.fullPage) {
         ref.shotScale = undefined;
+        await this.refreshShotClipMap(
+          ref,
+          page,
+          size,
+          resolvedClip,
+          opts?.captureBeyondViewport === true || opts?.fullPage === true,
+        );
       } else {
+        ref.shotClipMap = undefined;
         await this.refreshShotScale(ref, page, buf);
       }
     }
@@ -227,6 +248,58 @@ export class BrowserScreenshot {
     ref.shotScale = nextScale;
   }
 
+  private async refreshShotClipMap(
+    ref: PageRef,
+    page: Page,
+    shot: ImageSize,
+    clip: { x: number; y: number; width: number; height: number } | undefined,
+    beyondViewport: boolean,
+  ): Promise<void> {
+    if (shot.width <= 0 || shot.height <= 0) {
+      ref.shotClipMap = undefined;
+      return;
+    }
+    let cssW = clip?.width ?? 0;
+    let cssH = clip?.height ?? 0;
+    let scrollX = 0;
+    let scrollY = 0;
+    if (beyondViewport || !cssW || !cssH) {
+      try {
+        const raw = (await withTimeout(
+          page.evaluate(
+            "[window.scrollX||0,window.scrollY||0,Math.max(document.documentElement?.scrollWidth||0,window.innerWidth||0),Math.max(document.documentElement?.scrollHeight||0,window.innerHeight||0)].join(',')",
+          ),
+          this.viewportProbeTimeoutMs,
+          "scroll query timed out",
+        ).catch(() => "")) as string;
+        const nums = String(raw).split(",").map(Number);
+        if (nums.length === 4 && nums.every((n) => Number.isFinite(n))) {
+          scrollX = nums[0]!;
+          scrollY = nums[1]!;
+          if (!cssW || !cssH) {
+            cssW = nums[2]!;
+            cssH = nums[3]!;
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    if (cssW > 0 && cssH > 0) {
+      ref.shotClipMap = {
+        originX: clip?.x ?? 0,
+        originY: clip?.y ?? 0,
+        shotW: shot.width,
+        shotH: shot.height,
+        cssW,
+        cssH,
+        ...(beyondViewport ? { beyondViewport: true, scrollX, scrollY } : {}),
+      };
+    } else {
+      ref.shotClipMap = undefined;
+    }
+  }
+
   /** CDP send 本身无超时参数：离屏截图 6s 自超时。 */
   private async captureOffscreen(
     ref: PageRef,
@@ -235,7 +308,7 @@ export class BrowserScreenshot {
     format: ScreenshotFormat,
     quality: number,
     fromSurface = false,
-  ): Promise<Buffer | undefined> {
+  ): Promise<{ buf: Buffer; clip?: { x: number; y: number; width: number; height: number } } | undefined> {
     const session = await this.host.getPageCdp(ref, page);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -275,7 +348,10 @@ export class BrowserScreenshot {
         }),
       ]);
       if (!res?.data) return undefined;
-      return Buffer.from(res.data, "base64");
+      return {
+        buf: Buffer.from(res.data, "base64"),
+        ...(clip ? { clip: { x: clip.x, y: clip.y, width: clip.width, height: clip.height } } : {}),
+      };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }

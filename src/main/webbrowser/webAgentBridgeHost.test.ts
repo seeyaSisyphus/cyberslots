@@ -110,4 +110,48 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
       viewSize: { width: 1280, height: 800 },
     }));
   });
+
+  it("BVT #1/#10：后台/0×0 tab 截图绝不尝试 fromSurface:true（防截到宿主聊天窗口），未挂载 tab 自动补 zero-mount，agentListTargets 暴露真实 visible", async () => {
+    // 变异点：若后台 tab 仍先试 fromSurface:true → 返回 host-desktop-frame 即红；
+    // 若未补 zero-mount → addChildView 断言红；若 visible 直接等同 active → 0×0 bounds 时 visible 误报 true。
+    const h = harness("agent");
+    h.tab.mainFrameId = "F1";
+    (h.tab as unknown as { frameReady?: boolean }).frameReady = true;
+    (h.wc as unknown as { debugger?: { isAttached: () => boolean } }).debugger = { isAttached: () => true };
+    h.tab.zeroMounted = false;
+    h.tab.zeroMounted = false;
+    const addChildView = vi.fn();
+    (h.host as unknown as { env: { getWin: () => unknown } }).env.getWin = () => ({
+      isDestroyed: () => false,
+      isMinimized: () => false,
+      isVisible: () => true,
+      contentView: { addChildView },
+    });
+    const dbg = await (h.host as unknown as { env: { ensureDebugger: () => Promise<{ sendCommand: ReturnType<typeof vi.fn> }> } }).env.ensureDebugger();
+    dbg.sendCommand.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+      if (method === "Page.captureScreenshot") {
+        if (params?.fromSurface !== false) {
+          return { data: Buffer.from("host-desktop-frame").toString("base64") };
+        }
+        return { data: Buffer.from("pure-target-page").toString("base64") };
+      }
+      return {};
+    });
+
+    const b64 = await h.host.agentCaptureJpeg(7, { format: "jpeg", quality: 60 });
+    expect(Buffer.from(b64, "base64").toString("utf8")).toBe("pure-target-page");
+    expect(addChildView).toHaveBeenCalledWith(h.view);
+    expect(h.tab.zeroMounted).toBe(true);
+
+    // 后台 0×0 tab 显式传 fromSurface:true 必须直接拒绝 NO_SURFACE，绝不静默截宿主桌面
+    await expect(h.host.agentCaptureJpeg(7, { fromSurface: true })).rejects.toThrow("NO_SURFACE");
+
+    // activeTabId 命中但 bounds 仍为 0×0（面板收起）→ visible 必须为 false
+    h.g.activeTabId = h.tab.id;
+    expect(h.host.agentListTargets()[0]?.visible).toBe(false);
+
+    // 面板展开（bounds > 0）且宿主窗口可见 → visible 为 true
+    h.view.getBounds = () => ({ x: 100, y: 80, width: 1200, height: 800 });
+    expect(h.host.agentListTargets()[0]?.visible).toBe(true);
+  });
 });

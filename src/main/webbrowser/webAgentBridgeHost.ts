@@ -192,12 +192,25 @@ export class WebAgentBridgeHost {
     this.agentTargetsNotify = fn;
   }
 
-  /** agent 视图就绪判定：活动 tab 的 view bounds 非零。 */
+  /** 单 tab 真实屏幕可见判定：必须是活动 tab + 宿主窗未最小化/未隐藏 + 无弹出权限遮罩 + 物理 bounds 非零。 */
+  isTabVisible(g: WebGroup, tab: WebTab): boolean {
+    if (tab.id !== g.activeTabId) return false;
+    if (g.popped && g.popupOverlayOpen) return false;
+    const hostWin = g.popped ? g.popup : this.env.getWin();
+    if (hostWin) {
+      if (hostWin.isDestroyed()) return false;
+      if (typeof hostWin.isMinimized === 'function' && hostWin.isMinimized()) return false;
+      if (typeof hostWin.isVisible === 'function' && !hostWin.isVisible()) return false;
+    }
+    const b = tab.view?.getBounds();
+    return !!b && b.width > 0 && b.height > 0;
+  }
+
+  /** agent 视图就绪判定：活动 tab 真实可见且 view bounds 非零。 */
   agentViewReady(sessionId: string): boolean {
     const g = this.env.groups.get(sessionId);
     const tab = g && (g.tabs.find((t) => t.id === g.activeTabId) ?? g.tabs[0]);
-    const b = tab?.view?.getBounds();
-    return !!b && b.width > 0 && b.height > 0;
+    return !!g && !!tab && this.isTabVisible(g, tab);
   }
 
   /** 订阅「活动 tab view bounds 由零变非零」（一次性，兑现即摘）。 */
@@ -222,8 +235,8 @@ export class WebAgentBridgeHost {
   }
 
   /** 当前暴露给 agent 的 CDP 目标集。 */
-  agentListTargets(): Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; active: boolean }> {
-    const out: Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; active: boolean }> = [];
+  agentListTargets(): Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; active: boolean; visible: boolean }> {
+    const out: Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; active: boolean; visible: boolean }> = [];
     for (const g of this.env.groups.values()) {
       for (const tab of g.tabs) {
         if (tab.owner !== 'agent' && tab.id !== g.activeTabId) continue;
@@ -239,6 +252,7 @@ export class WebAgentBridgeHost {
           epoch: g.epoch,
           owner: tab.owner,
           active: tab.id === g.activeTabId,
+          visible: this.isTabVisible(g, tab),
         });
       }
     }
@@ -335,9 +349,18 @@ export class WebAgentBridgeHost {
     if (hit.tab.owner === 'agent' || hit.tab.agentViewport) this.reapplyTabAgentViewport(hit.g, hit.tab);
     let lastCdpError: unknown;
     const b = view.getBounds();
+    const tabVisible = this.isTabVisible(hit.g, hit.tab);
+    if (!tabVisible && opts.fromSurface === true) {
+      throw new Error(
+        'NO_SURFACE: 当前标签页未在前台可见区域渲染（面板未展开/后台标签页/窗口最小化），无法使用 fromSurface=true（避免误抓宿主窗口）；请省略 fromSurface 或传 fromSurface=false',
+      );
+    }
+    if (!tabVisible) {
+      this.ensureTabMountedForOffscreen(hit.g, hit.tab);
+    }
     // 后台 0×0 / clip+scale / captureBeyondViewport / webp：仅对 agent tab 或显式 pinned tab 补设虚拟视口，绝不静默改写普通 user tab。
     const canVirtualize = hit.tab.owner === 'agent' || !!hit.tab.agentViewport;
-    if ((b.width <= 0 || b.height <= 0) && canVirtualize) {
+    if (!tabVisible && canVirtualize) {
       if (!hit.tab.agentViewport) {
         hit.tab.agentViewport = { ...DEFAULT_AGENT_VIEWPORT };
       }
@@ -345,7 +368,7 @@ export class WebAgentBridgeHost {
     }
     const dbg = await this.env.ensureDebugger(hit.g, hit.tab).catch(() => null);
     if (dbg) {
-      if ((b.width <= 0 || b.height <= 0) && canVirtualize) {
+      if (!tabVisible && canVirtualize) {
         const vp = hit.tab.agentViewport ?? DEFAULT_AGENT_VIEWPORT;
         await dbg.sendCommand('Emulation.setDeviceMetricsOverride', {
           width: vp.width, height: vp.height, deviceScaleFactor: vp.deviceScaleFactor,
@@ -358,10 +381,14 @@ export class WebAgentBridgeHost {
         ...(clip ? { clip: { ...clip, scale: clip.scale ?? 1 } } : {}),
         ...(opts.captureBeyondViewport ? { captureBeyondViewport: true } : {}),
       };
+      // 关键防污染红线：隐藏/0×0 WCV 挂在主窗 contentView 下时，Chromium Aura 的 fromSurface:true
+      // 会回读父窗口根合成面（宿主聊天窗口桌面）；非可见态只允许走渲染器自身离屏帧 fromSurface:false。
       const attempts: ReadonlyArray<readonly [boolean, number]> =
         typeof opts.fromSurface === 'boolean'
           ? [[opts.fromSurface, opts.fromSurface ? CDP_CAPTURE_TIMEOUT_MS : CDP_OFFSCREEN_CAPTURE_TIMEOUT_MS]]
-          : [[true, CDP_CAPTURE_TIMEOUT_MS], [false, CDP_OFFSCREEN_CAPTURE_TIMEOUT_MS]];
+          : tabVisible
+            ? [[true, CDP_CAPTURE_TIMEOUT_MS], [false, CDP_OFFSCREEN_CAPTURE_TIMEOUT_MS]]
+            : [[false, CDP_OFFSCREEN_CAPTURE_TIMEOUT_MS]];
       for (const [fromSurface, budget] of attempts) {
         try {
           const res = await withTimeout(
@@ -375,7 +402,7 @@ export class WebAgentBridgeHost {
         }
       }
     }
-    if (b.width <= 0 || b.height <= 0) {
+    if (!tabVisible || b.width <= 0 || b.height <= 0) {
       const code = !hit.tab.agentViewport ? 'ZERO_VIEWPORT' : 'NO_SURFACE';
       throw new Error(
         `${code}: 内置浏览器后台运行中（面板未展开/窗口最小化），无法截图；可调用 show_page 置前台，或改用 set_viewport/文本工具`,
@@ -482,22 +509,35 @@ export class WebAgentBridgeHost {
     if (closed > 0) log.info('web.tab', 'agent tabs closed for session', { sessionId, closed });
   }
 
+  private ensureTabMountedForOffscreen(g: WebGroup, tab: WebTab): void {
+    const view = tab.view;
+    if (!view || view.webContents.isDestroyed()) return;
+    try {
+      view.webContents.setBackgroundThrottling?.(false);
+    } catch {
+      /* ignore */
+    }
+    if (tab.id !== g.activeTabId && !tab.zeroMounted) {
+      const popupHost = g.popped && g.popup && !g.popup.isDestroyed() ? g.popup : null;
+      const mainHost = this.env.getWin();
+      const host = popupHost ?? (mainHost && !mainHost.isDestroyed() ? mainHost : null);
+      if (host) {
+        try {
+          host.contentView.addChildView(view);
+          view.setBounds(OFF);
+          tab.zeroMounted = true;
+        } catch (err) {
+          log.warn('web.view', 'ensureTabMountedForOffscreen failed', { sessionId: g.sessionId, tabId: tab.id }, err);
+        }
+      }
+    }
+  }
+
   agentMountZeroBounds(sessionId: string, tabId: string): void {
     const g = this.env.groups.get(sessionId);
     const tab = g?.tabs.find((t) => t.id === tabId);
-    const view = tab?.view;
-    if (!g || !tab || !view || tab.id === g.activeTabId || tab.zeroMounted) return;
-    const win = this.env.getWin();
-    try {
-      if (win && !win.isDestroyed() && !view.webContents.isDestroyed()) {
-        win.contentView.addChildView(view);
-        view.setBounds(OFF);
-        view.webContents.setBackgroundThrottling(false);
-        tab.zeroMounted = true;
-      }
-    } catch (err) {
-      log.warn('web.view', 'agentMountZeroBounds failed', { sessionId, tabId }, err);
-    }
+    if (!g || !tab) return;
+    this.ensureTabMountedForOffscreen(g, tab);
   }
 
   agentSetBackgroundViewport(

@@ -13,6 +13,7 @@ import {
   antigravityModelKey,
   antigravityModelRequiresPro,
   antigravityMultiAccountSupported,
+  antigravityPoolQuotaSummary,
   antigravityQuotaCandidatePenalty,
   antigravityQuotaExtraHigherChannels,
   antigravityQuotaHasProChannels,
@@ -773,5 +774,327 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
     expect(mergedAcc.windows.filter((w) => w.channel === 'gemini').every((w) => w.channelLabel === ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL)).toBe(true);
     expect(ompChannelShortName('gemini', ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL)).toBe(ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL);
     expect(ompChannelFullName('gemini', ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL)).toBe(ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL);
+  });
+});
+
+describe('antigravityPoolQuotaSummary · 用量小窗通道总油箱聚合', () => {
+  const NOW = 1_700_000_000_000;
+
+  it('空池、未安装/错误无额度时返回空且不 pending；首次刷新已配置槽时返回 pending', () => {
+    expect(antigravityPoolQuotaSummary(undefined, NOW)).toEqual({
+      multiAccount: false,
+      pending: false,
+      channels: [],
+    });
+    expect(
+      antigravityPoolQuotaSummary(
+        {
+          activeSlot: 1,
+          queriedAt: 0,
+          multiAccountSupported: false,
+          accounts: [{ slot: 1, isolated: false, configured: true, status: 'error', error: 'agy not found' }],
+        },
+        NOW,
+      ),
+    ).toEqual({
+      multiAccount: false,
+      pending: false,
+      channels: [],
+    });
+    expect(
+      antigravityPoolQuotaSummary(
+        {
+          activeSlot: 1,
+          queriedAt: 0,
+          multiAccountSupported: true,
+          refreshing: true,
+          accounts: [
+            { slot: 1, isolated: false, configured: true, status: 'unknown' },
+            { slot: 2, isolated: true, configured: false, status: 'auth-required' },
+          ],
+        },
+        NOW,
+      ),
+    ).toEqual({
+      multiAccount: false,
+      pending: true,
+      channels: [],
+    });
+  });
+
+  it('单账号：按通道 min(5h, 7d) 取木桶余量并提取瓶颈窗 resetsAt 与窗口明细', () => {
+    const r5h = NOW + 3_600_000;
+    const r7d = NOW + 48 * 3_600_000;
+    const summary = antigravityPoolQuotaSummary(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: false,
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: NOW,
+              windows: [
+                { channel: 'thirdParty', window: '5h', remainingFraction: 0.9, resetsAt: r5h },
+                { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.25, resetsAt: r7d },
+                { channel: 'gemini', window: '5h', remainingFraction: 0, resetsAt: r5h },
+                { channel: 'gemini', window: 'weekly', remainingFraction: 0.8, resetsAt: r7d },
+              ],
+            },
+          },
+        ],
+      },
+      NOW,
+    );
+    expect(summary.multiAccount).toBe(false);
+    expect(summary.pending).toBe(false);
+    expect(summary.channels).toEqual([
+      {
+        channel: 'thirdParty',
+        label: 'Claude',
+        fullLabel: 'Claude / GPT',
+        percent: 25,
+        tone: 'warn',
+        availableAccounts: 1,
+        totalAccounts: 1,
+        resetsAt: r7d,
+        singleAccountWindows: [
+          { window: '5h', percent: 90, tone: 'ok' },
+          { window: 'weekly', percent: 25, tone: 'warn' },
+        ],
+      },
+      {
+        channel: 'gemini',
+        label: 'Gemini',
+        fullLabel: 'Gemini',
+        percent: 0,
+        tone: 'err',
+        availableAccounts: 0,
+        totalAccounts: 1,
+        resetsAt: r5h,
+        singleAccountWindows: [
+          { window: '5h', percent: 0, tone: 'err' },
+          { window: 'weekly', percent: 80, tone: 'ok' },
+        ],
+      },
+    ]);
+  });
+
+  it('多账号舰队：免费号不稀释 Pro 通道分母，合并池补齐 Argon，单通道冷却不误伤其他通道，极低非零余量保底 1%', () => {
+    const cdClaude = NOW + 1_800_000;
+    const resetExhausted = NOW + 900_000;
+    const summary = antigravityPoolQuotaSummary(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: true,
+        accounts: [
+          // 槽 1：独立三通道 Pro，Claude 处于 429 冷却（不得误伤 Gemini / Argon）
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            cooldownUntil: cdClaude,
+            cooldowns: { thirdParty: cdClaude },
+            quota: {
+              queriedAt: NOW,
+              windows: [
+                { channel: 'thirdParty', window: '5h', remainingFraction: 0.8 },
+                { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.8 },
+                { channel: 'gemini', window: '5h', remainingFraction: 1 },
+                { channel: 'gemini', window: 'weekly', remainingFraction: 0.6 },
+                { channel: 'argon', window: 'weekly', remainingFraction: 0.01 },
+              ],
+            },
+          },
+          // 槽 2：合并池 Pro（argonInGemini: true），Claude 60%，Gemini+Argon 木桶 40%
+          {
+            slot: 2,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: NOW,
+              argonInGemini: true,
+              windows: [
+                { channel: 'thirdParty', window: '5h', remainingFraction: 0.6 },
+                { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.9 },
+                { channel: 'gemini', window: '5h', remainingFraction: 0.4 },
+                { channel: 'gemini', window: 'weekly', remainingFraction: 0.9 },
+              ],
+            },
+          },
+          // 槽 3：纯免费 Gemini 号（无 Claude / Argon 桶），Gemini 100%
+          {
+            slot: 3,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: NOW,
+              windows: [
+                { channel: 'gemini', window: '5h', remainingFraction: 1 },
+                { channel: 'gemini', window: 'weekly', remainingFraction: 1 },
+              ],
+            },
+          },
+          // 槽 4：受限 Pro 号，Claude/Gemini 有效余量归 0，Argon 耗尽带恢复时间（测试受限号不给虚假自动恢复时间，另设槽 5 测极小保底）
+          {
+            slot: 4,
+            isolated: true,
+            configured: true,
+            status: 'restricted',
+            quota: {
+              queriedAt: NOW,
+              windows: [
+                { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.9 },
+                { channel: 'gemini', window: 'weekly', remainingFraction: 0.9 },
+                { channel: 'argon', window: 'weekly', remainingFraction: 0 },
+              ],
+            },
+          },
+          // 槽 5：独立 Argon 已耗尽但带 resetsAt（用于验证最快恢复时间与 1/4 极小均值 1/4=0.25→1% 保底）
+          {
+            slot: 5,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: NOW,
+              windows: [{ channel: 'argon', window: 'weekly', remainingFraction: 0, resetsAt: resetExhausted }],
+            },
+          },
+        ],
+      },
+      NOW,
+    );
+
+    expect(summary.multiAccount).toBe(true);
+    // Claude：槽 1(冷却→0) + 槽 2(60) + 槽 4(受限→0) = 60 / 3 = 20%，1/3 可用，恢复取槽 1 冷却
+    expect(summary.channels.find((c) => c.channel === 'thirdParty')).toEqual({
+      channel: 'thirdParty',
+      label: 'Claude',
+      fullLabel: 'Claude / GPT',
+      percent: 20,
+      tone: 'warn',
+      availableAccounts: 1,
+      totalAccounts: 3,
+      resetsAt: cdClaude,
+    });
+    // Gemini：槽 1(60) + 槽 2(40) + 槽 3(100) + 槽 4(受限→0) = 200 / 4 = 50%，3/4 可用
+    expect(summary.channels.find((c) => c.channel === 'gemini')).toEqual({
+      channel: 'gemini',
+      label: 'Gemini',
+      fullLabel: 'Gemini',
+      percent: 50,
+      tone: 'ok',
+      availableAccounts: 3,
+      totalAccounts: 4,
+    });
+    // Argon：槽 1(1) + 槽 2(合并→40) + 槽 4(0) + 槽 5(0) = 41 / 4 → 10%，2/4 可用，恢复取槽 5
+    expect(summary.channels.find((c) => c.channel === 'argon')).toEqual({
+      channel: 'argon',
+      label: 'Argon',
+      fullLabel: 'Gemini Argon',
+      percent: 10,
+      tone: 'err',
+      availableAccounts: 2,
+      totalAccounts: 4,
+      resetsAt: resetExhausted,
+    });
+
+    // 附加验证：1/4 极微弱剩余（总和 1 / 4 = 0.25）存在可用号时保底 1%，不谎报 0%
+    const tinySummary = antigravityPoolQuotaSummary(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: true,
+        accounts: [1, 2, 3, 4].map((slot) => ({
+          slot,
+          isolated: slot > 1,
+          configured: true,
+          status: 'ready' as const,
+          quota: {
+            queriedAt: NOW,
+            windows: [{ channel: 'argon' as const, window: 'weekly' as const, remainingFraction: slot === 1 ? 0.01 : 0 }],
+          },
+        })),
+      },
+      NOW,
+    );
+    expect(tinySummary.channels[0]).toMatchObject({
+      channel: 'argon',
+      percent: 1,
+      tone: 'err',
+      availableAccounts: 1,
+      totalAccounts: 4,
+    });
+  });
+
+  it('全池均为 Gemini + Argon 合并计费池且无独立 Argon 时收拢为 Claude + Gemini+ 两行', () => {
+    const summary = antigravityPoolQuotaSummary(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: true,
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: NOW,
+              argonInGemini: true,
+              windows: [
+                { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.8 },
+                { channel: 'gemini', window: '5h', remainingFraction: 0.9 },
+                { channel: 'gemini', window: 'weekly', remainingFraction: 0.5 },
+              ],
+            },
+          },
+          {
+            slot: 2,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: NOW,
+              argonInGemini: true,
+              windows: [
+                { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.4 },
+                { channel: 'gemini', window: 'weekly', remainingFraction: 0.7 },
+              ],
+            },
+          },
+        ],
+      },
+      NOW,
+    );
+    expect(summary.channels).toEqual([
+      {
+        channel: 'thirdParty',
+        label: 'Claude',
+        fullLabel: 'Claude / GPT',
+        percent: 60,
+        tone: 'ok',
+        availableAccounts: 2,
+        totalAccounts: 2,
+      },
+      {
+        channel: 'gemini',
+        label: 'Gemini+',
+        fullLabel: ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL,
+        percent: 60,
+        tone: 'ok',
+        availableAccounts: 2,
+        totalAccounts: 2,
+      },
+    ]);
   });
 });

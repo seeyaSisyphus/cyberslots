@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-18 追加（今日用量悬浮小窗接入 Antigravity 通道余量 —— 整池总油箱聚合 · 电池水位 + `剩X%` 三行同轴 · 尾列贴齐卡片右缘，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md)）**：用量小窗此前只列已配 key 供应商的套餐余量与余额，Antigravity 账号池没有入口；且各行各自内联定宽，右缘参差留白（用户随后报「右侧空了一块，尽量和上下区域对齐呀」）。
+> - **① 共享聚合真源**：`src/shared/antigravity.ts` 新增 `antigravityPoolQuotaSummary` —— 单号木桶 `min(5h,7d)`、受限/未认证或该通道 429 冷却槽记 0 且不误伤同号其他通道、多账号按「拥有该通道的已配置账号集合」取均值（免费 Gemini 号不进 Claude/Argon 分母）、可用号 > 0 时保底 1%、全池合并池收拢为 `Claude` + `Gemini+`、多账号 `resetsAt` 取最快恢复槽。
+> - **② 小窗通道行**：`UsageQuota.tsx` 新增 `AntigravityFlyoutQuotaRow` —— `QuotaLevelGlyph` 电池水位 + 通道短名 + `剩X%` + 尾列（多账号 `可用/总数`、单账号瓶颈窗倒计时），悬浮 Tip 出完整通道名与逐窗明细；排在 `Kimi` / `MiniMax` 之后、`DeepSeek` 之前，未装 `agy` 或无额度时不渲染。
+> - **③ 三列同轴对齐**：新增 `FLYOUT_PROVIDER_COL_CLS`（`w-[70px]`）与 `FLYOUT_QUOTA_GRID_CLS`（`grid-cols-[1fr_50px_54px]`），时间窗行与通道行共用；尾列 `justify-end` 贴齐卡片右缘、`%` 竖列同轴，余额行改 `flex-1 justify-between`，小窗 `256px → 276px`，单账号无倒计时且无兄弟行时收拢为 `grid-cols-[1fr_auto]`。
+> - **④ 验证**：定向 4 文件 / 46 例全绿（`antigravity.test.ts`、`UsageQuota.antigravity.test.tsx`、`UsageView.chart.test.tsx`、`i18nParity.test.ts`）；本会话 5 文件 `tsc` 零报错、`oxlint` 0 警告，`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` 通过；按契约 417 **未跑全量**；GUI 悬浮小窗对齐**待用户实测**。
+> - **行为口诀**：**「电池看木桶，整池算均量；三列一条轴，尾列贴右缘」**。
+>
+> 最后更新：2026-11-18（**今日用量悬浮小窗接入 Antigravity 通道余量** —— 整池总油箱聚合 · 电池水位 + `剩X%` 三行同轴 · `可用/总数` 与倒计时贴齐右缘 · 小窗 276px · 定向 46 例全绿，待用户实测）
+
 > 🆕 **2026-11-18 追加（证据-内核架构 P1/P2 收口与合入 `main` —— 8 引擎方言字典 · `ProtocolProfile` · K1–K7 纯语义内核与模型化测试 · `FlightRecorder` · `journey` 与三端折叠对齐 · 保留 `kimi@2.6.2` 全部机制收敛，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md)）**：将 `refactor/evidence-kernel` 与 `main`（含 `6eae9f52`）完成合并收敛并合入 `main`（`1d474430`）。
 > - **① 方言与协议策略**：8 引擎接入 `DialectFrameCatalog` / `DialectCensusTracker` / `ProtocolProfile`（支持 `semver` 区间覆盖）与 `ENGINE_PROBATION_VERSIONS` 观察期分级；`engine-lifecycle-bypass-guard` 扩展至 IR 字面量与裸审计。
 > - **② 运行期取证**：`FlightRecorder` 在观察期与 dev 构建默认开有界脱敏内存缓冲（正常回合零写盘），命中 6 类异常触发器原子落盘并由 `incidentRegression.test.ts` 复现。
