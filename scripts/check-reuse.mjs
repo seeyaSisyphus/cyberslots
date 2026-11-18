@@ -431,12 +431,6 @@ const PARITY_ALLOWLIST = [
   },
   { symbol: 'PermissionOptionViewLite', reason: '移端放宽 kind: string（canonical 为别名 PermissionOptionViewFull）' },
   { symbol: 'PublicSettings', reason: '字段集一致，仅类型放宽（移端为投影视图）' },
-  // ⚠ 本条的豁免是**整体豁免**：R3 对 RemoteMessage 的字段级差异不报警（审核实测：
-  // 只给一侧加/删字段，check-reuse 仍 exit 0）。字段一致性实际由**两端类型检查**
-  // 兜底（canonical 侧走 tsconfig.node，移端走 mobile/tsconfig.json，任一侧缺失
-  // 都会 tsc 报错）—— 故此处仅声明「类型放宽与注释差异」这一**已知**差异，
-  // 新增字段请依赖 tsc 而非 R3。
-  { symbol: 'RemoteMessage', reason: '类型放宽与注释差异；字段集一致性由两端 tsc 兜底（R3 对本条整体豁免）' },
   { symbol: 'RemoteNotificationItem', reason: '移端放宽 kind: string（canonical 为 NotificationKind 联合）' },
   {
     symbol: 'RemoteRaceRoleConfig',

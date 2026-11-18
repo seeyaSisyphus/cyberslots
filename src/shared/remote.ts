@@ -29,13 +29,18 @@ export type {
   AntigravityWarmupStatus,
 };
 import type {
+  AnnotationSelection,
   AppSettings,
   BrowserActionPreview,
   ChatSelection,
+  CodeSelection,
   CronRailState,
   DeviceMonitorSettings,
   ComputerActionPreview,
   EngineId,
+  EngineSwitchFit,
+  EngineSwitchHandover,
+  EngineSwitchPlan,
   PartialEngineMap,
   GoalInfo,
   NotificationKind,
@@ -48,13 +53,22 @@ import type {
   PlanEntry,
   ProviderQuotaInfo,
   QuotaTierInfo,
+  RaceArtifactSelection,
   ReviewFindings,
   SessionCapabilities,
   ShadowRefusal,
   SessionMeta,
   SessionStatus,
+  SkillTargetId,
+  SubagentApplyStatus,
   SubagentRole,
+  TerminalSelection,
   ToolCallStatus,
+  TowerInboxMessage,
+  TowerInboxView,
+  WorkflowAgentTranscript,
+  WorkflowAgentView,
+  WorkflowPhaseView,
   WorkflowRunView,
 } from './types';
 import type { AntigravityAccountSlotId } from './antigravity';
@@ -62,8 +76,20 @@ import type { RaceAdoptStrategy, RaceOutcome, RacePreJudgeMode, RaceRole, RaceSt
 import type { ErrorDetail } from './errorDetail';
 import type { RemoteSubagentActivity } from './subagentLiveness';
 import type { BackgroundTaskKind, BackgroundTaskStatus } from './backgroundTask';
-import type { PublicSTTSettings } from './stt';
-import type { WorktreeMergeApplyResult, WorktreeMergeFinalizeResult, WorktreeMergePrecheck } from './ipc';
+import type { PublicSTTSettings, STTProviderType } from './stt';
+import type {
+  CronRailActResult as SharedCronRailActResult,
+  RendererLogPayload,
+  SkillProposalConflictCode,
+  SkillProposalSaveRequest,
+  SkillProposalState,
+  SkillProposalStatusRequest,
+  SkillProposalUnsupportedReason,
+  WorktreeMergeApplyResult,
+  WorktreeMergeFinalizeResult,
+  WorktreeMergePrecheck,
+} from './ipc';
+import type { BootVerdict } from './bootTrace';
 import type { XAgentSettings, XAgentTaskPublicView } from './xagent';
 export * from './stt';
 export type { XAgentSettings, XAgentTaskPublicView };
@@ -1033,8 +1059,8 @@ export type RemoteMessage =
       receipt?: boolean;
       /** 动态工作流聚合视图（桌面 WorkflowCard 同构投影，契约 76 范式）：
        *  仅 Claude Code 的 Workflow 工具调用携带（toolKind/toolName='workflow'）。
-       *  phases/agents 内嵌为普通对象（类型同 @shared/types 的 WorkflowRunView）。 */
-      workflow?: WorkflowRunView;
+       *  phases/agents 内嵌为普通对象（已剥除 transcriptDir）。 */
+      workflow?: RemoteWorkflowRunView;
       /** Claude Code Monitor 工具的监控任务视图（桌面同构投影）。 */
       monitor?: RemoteMonitorView;
       /** 技能提案（Claude Code `ProposeSkills`）：结构化条目供双端审核卡渲染。
@@ -1921,4 +1947,288 @@ export interface RemoteTurnOutlineItem {
 export interface RemoteTurnOutlineResult {
   totalMessages: number;
   items: RemoteTurnOutlineItem[];
+}
+
+// ── Wire 投影与跨端共享 RPC 载荷（mobile/src/rpc/protocol.ts 统一从此再导出）──
+
+/** relay 控制帧（手机只关心 host 的生死）。 */
+export interface RelayControlFrame {
+  v: 1;
+  relay: true;
+  rpc: { jsonrpc: '2.0'; method: string; params: Record<string, unknown> };
+}
+
+export type Envelope = { v: 1; rpc: RpcResponse | RpcEvent | RpcRequest };
+
+/** screencast.input 载荷：x/y 为帧像素坐标（桌面侧按帧元数据反算注入坐标）。 */
+export interface RemoteScreencastInputRequest {
+  sessionId: string;
+  kind: 'click' | 'rightClick' | 'wheel' | 'key' | 'text';
+  x?: number;
+  y?: number;
+  deltaY?: number;
+  key?: string;
+  text?: string;
+}
+
+export type RemoteSessionSummaryWire = Omit<SessionSummary, 'engine'> & { engine: string };
+
+/** cron.railAct 响应：主进程权威的表态结果 + 表态后的本会话投影。 */
+export interface CronRailActResult<TSession = RemoteSessionSummaryWire> extends SharedCronRailActResult {
+  session: TSession;
+}
+
+/** session.create 响应：桌面直接回传新会话投影。 */
+export interface SessionCreateResult<TSession = RemoteSessionSummaryWire> {
+  sessionId: string;
+  session?: TSession;
+}
+
+/** session.fork 响应：普通永久分支会话。 */
+export interface ForkChatResult<TSession = RemoteSessionSummaryWire> {
+  sessionId: string;
+  session: TSession;
+}
+
+/** session.forkToEngine 响应：返回新会话投影与是否原地换引擎。 */
+export interface SessionForkResult<TSession = RemoteSessionSummaryWire> {
+  newSessionId: string;
+  session?: TSession;
+  inPlace?: boolean;
+}
+
+export type RemoteEngineSwitchHandover = EngineSwitchHandover;
+export type RemoteEngineSwitchFit = EngineSwitchFit;
+export type RemoteEngineSwitchPlan = EngineSwitchPlan;
+export type RemoteSubagentApplyStatus = Omit<SubagentApplyStatus, 'engine'> & { engine: string };
+
+export type RemoteWorkflowAgentView = WorkflowAgentView;
+export type RemoteWorkflowPhaseView = WorkflowPhaseView;
+/** 动态工作流聚合视图（桌面 WorkflowRunView 去内路径后的 wire 同构投影）。 */
+export type RemoteWorkflowRunView = Omit<WorkflowRunView, 'transcriptDir'>;
+/** session.workflowTranscript 返回 —— Workflow 子代理逐字转录（wire 投影）。 */
+export type RemoteWorkflowAgentTranscript = Omit<WorkflowAgentTranscript, 'entries'> & {
+  entries: RemoteTranscriptEntry[];
+};
+
+export type RemoteSkillProposalSaveRequest = SkillProposalSaveRequest;
+export type RemoteSkillProposalTargetOutcome =
+  | { target: SkillTargetId; status: 'projected'; method?: string }
+  | { target: SkillTargetId; status: 'conflict'; path: string }
+  | { target: SkillTargetId; status: 'error'; error: string };
+export type RemoteSkillProposalSaveResult =
+  | {
+      ok: true;
+      targets: RemoteSkillProposalTargetOutcome[];
+      alreadySaved: boolean;
+      inPlace?: {
+        name: string;
+        path: string;
+        scope: 'project' | 'global';
+        engine?: string;
+      };
+    }
+  | {
+      ok: false;
+      code: string;
+      error: string;
+      targets?: RemoteSkillProposalTargetOutcome[];
+    };
+export type RemoteSkillProposalState = SkillProposalState;
+export interface RemoteSkillProposalTargetInfo {
+  kind: 'managed' | 'discovered';
+  name: string;
+  scope?: 'project' | 'global';
+  engine?: string;
+  path?: string;
+}
+export type RemoteSkillProposalConflictCode = SkillProposalConflictCode;
+export type RemoteSkillProposalUnsupportedReason = SkillProposalUnsupportedReason;
+export type RemoteSkillProposalItemStatus =
+  | { index: number; state: 'ready'; target: RemoteSkillProposalTargetInfo; currentHash: string }
+  | {
+      index: number;
+      state: 'saved';
+      target: RemoteSkillProposalTargetInfo;
+      currentHash: string;
+      savedAt?: number;
+    }
+  | {
+      index: number;
+      state: 'drifted';
+      target: RemoteSkillProposalTargetInfo;
+      currentHash: string;
+      savedAt: number;
+      reason: 'content-changed';
+    }
+  | {
+      index: number;
+      state: 'conflict';
+      code: RemoteSkillProposalConflictCode;
+      message: string;
+      target?: RemoteSkillProposalTargetInfo;
+    }
+  | {
+      index: number;
+      state: 'unsupported';
+      reason: RemoteSkillProposalUnsupportedReason;
+      message: string;
+    }
+  | { index: number; state: 'unknown'; message: string };
+export type RemoteSkillProposalStatusRequest = SkillProposalStatusRequest;
+export type RemoteSkillProposalStatusResult =
+  | { ok: true; items: RemoteSkillProposalItemStatus[] }
+  | { ok: false; code: string; error: string; items?: RemoteSkillProposalItemStatus[] };
+
+export type RemoteCodeSelection = CodeSelection;
+export type RemoteTerminalSelection = TerminalSelection;
+export type RemoteAnnotationSelection = Omit<AnnotationSelection, 'attachmentPaths' | 'recording' | 'evidence'>;
+export type RemoteChatSelection =
+  | RemoteCodeSelection
+  | RemoteTerminalSelection
+  | RemoteAnnotationSelection
+  | RaceArtifactSelection;
+
+export type RemoteGoalView = GoalInfo;
+export type RemoteTowerInboxMessage = TowerInboxMessage;
+export type RemoteTowerInboxView = TowerInboxView;
+
+export interface RemoteFsExistsResult {
+  exists: boolean;
+}
+
+export interface WebPushStatus {
+  registered: boolean;
+}
+
+export interface SessionLocateResult {
+  found: boolean;
+  reason?: 'archived' | 'race' | 'sidechat';
+}
+
+export interface PublicEngineDefaults {
+  modelId?: string;
+  effort?: string;
+  systemPrompt?: string;
+  agentPreset?: string;
+}
+
+export interface PublicSTTSettingsPatch {
+  enabled?: boolean;
+  provider?: STTProviderType;
+  languageCodes?: string[];
+  customVocabulary?: string[];
+  vertex?: {
+    projectId?: string;
+    location?: string;
+    clientEmail?: string;
+    privateKey?: string;
+    serviceAccountJson?: string;
+  };
+  tencentAsr?: {
+    secretId?: string;
+    secretKey?: string;
+    appId?: string;
+    engineModelType?: string;
+    hotwordId?: string;
+  };
+}
+
+export interface PublicRaceSettingsPatch {
+  enableRacerC?: boolean;
+  defaultPreJudgeMode?: RemoteRaceDefaults['defaultPreJudgeMode'];
+  defaultDesignateStrategy?: RemoteRaceDefaults['defaultDesignateStrategy'] | null;
+  roles?: Partial<Record<keyof RemoteRaceDefaults['roles'], Partial<RemoteRaceRoleDefault>>>;
+}
+
+export type PublicSettingsPatch = Partial<
+  Omit<
+    PublicSettings,
+    | 'engineOrder'
+    | 'notifications'
+    | 'vision'
+    | 'browserUse'
+    | 'engineDefaults'
+    | 'antigravityWarmup'
+    | 'stt'
+    | 'errorRetry'
+    | 'workspaces'
+    | 'screencast'
+    | 'deviceMonitor'
+    | 'opencodeHiddenModels'
+    | 'ompHiddenModels'
+    | 'usageGrouping'
+    | 'race'
+    | 'xagent'
+  >
+> & {
+  engineOrder?: string[];
+  race?: PublicRaceSettingsPatch;
+  errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
+  notifications?: Partial<PublicSettings['notifications']>;
+  browserUse?: Partial<PublicSettings['browserUse']>;
+  engineDefaults?: Partial<Record<string, Partial<PublicEngineDefaults>>>;
+  stt?: PublicSTTSettingsPatch;
+  deviceMonitor?: Partial<DeviceMonitorSettings>;
+  antigravityWarmup?: import('./antigravityWarmup').AntigravityWarmupSettingsPatch;
+  xagent?: Partial<XAgentSettings>;
+  opencodeHiddenModelsDelta?: HiddenModelsDelta;
+  ompHiddenModelsDelta?: HiddenModelsDelta;
+};
+
+export interface DeviceTransferCode {
+  v: 1;
+  relay: string;
+  relays?: string[];
+  hostId: string;
+  ticket: string;
+  expiresAt: number;
+}
+
+export type SessionExportFormat = 'markdown' | 'json' | 'text';
+
+export interface SessionExportDataRequest {
+  sessionId: string;
+  format?: SessionExportFormat;
+  includeThinking?: boolean;
+  includeTools?: boolean;
+}
+
+export interface SessionExportDataResult {
+  content: string;
+  fileName: string;
+  size: number;
+  format: SessionExportFormat;
+  defaultHostDir: string;
+  messageCount: number;
+  totalTurns: number;
+}
+
+export interface SessionExportToHostRequest {
+  sessionId: string;
+  targetDir: string;
+  fileName: string;
+  content: string;
+}
+
+export interface SessionExportToHostResult {
+  ok: boolean;
+  path?: string;
+  bytes?: number;
+}
+
+export type RemoteLogEntry = RendererLogPayload;
+
+export interface RemoteBootVerdict extends BootVerdict {
+  bootId: string;
+  lastMark?: string;
+  lastMarkAt?: number;
+  navType?: string;
+  mode?: string;
+  buildAt?: string;
+  hash?: string;
+  startedAt?: number;
+  endedAt?: number;
+  reachedAuthOk?: boolean;
+  errors?: { scope: string; name?: string; message: string }[];
 }
