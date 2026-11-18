@@ -84,7 +84,9 @@ describe('towerSnapshot · 只读红线', () => {
     // 读取器自己的用例证明不了接线正确 —— F1 正是「读取器对、调用方传错 id」：
     // 传 `s.meta.id`（应用裸 uuid）会让每次读取恒返 owned-by-other-session，
     // 而读取器单测两边都用同一虚构 id 命名空间，永远绿。
-    const src = readFileSync(join(__dirname, '..', 'engine', 'SessionManager.ts'), 'utf8');
+    const managerSrc = readFileSync(join(__dirname, '..', 'engine', 'SessionManager.ts'), 'utf8');
+    expect(managerSrc).toContain('this.towerOps.refreshSnapshot(');
+    const src = readFileSync(join(__dirname, '..', 'engine', 'session', 'sessionTowerOps.ts'), 'utf8');
     // 取**第二个实参**（第一个是 cwd）—— 中间变量名可变，故断言「该实参绑定的表达式
     // 最终来自 meta.engineSessionId」，而不是绑死某个变量名。
     const call = /readTowerSnapshot\(\s*s\.meta\.cwd\s*,\s*([^)]+?)\s*\)/.exec(src);

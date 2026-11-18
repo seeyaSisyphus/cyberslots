@@ -131,8 +131,10 @@ describe('towerInbox · 只读读取器', () => {
   });
 
   it('★ SessionManager 必须把引擎会话 id 传给收件箱读取器', () => {
-    const src = readFileSync(join(__dirname, '..', 'engine', 'SessionManager.ts'), 'utf8');
-    expect(src).toMatch(/readTowerInbox\(s\.meta\.cwd,\s*s\.meta\.engineSessionId\s*\|\|\s*undefined\)/);
+    const managerSrc = readFileSync(join(__dirname, '..', 'engine', 'SessionManager.ts'), 'utf8');
+    expect(managerSrc).toContain('this.towerOps.inboxFor(');
+    const opsSrc = readFileSync(join(__dirname, '..', 'engine', 'session', 'sessionTowerOps.ts'), 'utf8');
+    expect(opsSrc).toMatch(/readTowerInbox\(s\.meta\.cwd,\s*s\.meta\.engineSessionId\s*\|\|\s*undefined\)/);
   });
 
   it('★ 只读红线：源码（剥掉注释后）不含任何写盘 / 改目录 API', () => {
