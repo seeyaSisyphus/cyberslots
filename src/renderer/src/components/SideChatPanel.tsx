@@ -12,7 +12,6 @@ import { ArrowUp, GitFork, Image as ImageIcon, Square } from 'lucide-react';
 
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
 import { useT } from '../i18n';
-import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import MessageList from './MessageList';
@@ -90,10 +89,9 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
     setText('');
     for (const a of attachments) if (a.preview) URL.revokeObjectURL(a.preview);
     setAttachments([]);
-    // kimi/opencode 无 read-only 硬隔离（plan agent 会写计划文件），
-    // 用只读指令前缀软约束；codex 已由 plan 模式沙箱硬隔离。
-    const guard = meta?.engine && sidechatNeedsGuard(meta.engine) ? SIDECHAT_GUARD : undefined;
-    void useChatStore.getState().sendPromptTo(sessionId, value, paths, guard);
+    // 只读护栏（kimi/opencode `SIDECHAT_GUARD`）统一在主进程 SessionDispatchAppService 前置，
+    // 桌面与手机端同源，渲染层不拼文。
+    void useChatStore.getState().sendPromptTo(sessionId, value, paths);
   };
 
   /** 粘贴图片（Ctrl+V）：剪贴板里是原始图像数据（无文件路径），写临时

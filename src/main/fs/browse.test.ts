@@ -8,12 +8,12 @@
  *   • 错误码映射正确性
  */
 
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import * as path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
-import { listRoots, listDirs } from './browse';
+import { browseDirectory, FsBrowseError, listDirs, listRoots, listStart } from './browse';
 
 describe('fsBrowse', () => {
   it('listRoots: POSIX 系统返回根目录', async () => {
@@ -75,26 +75,71 @@ describe('fsBrowse', () => {
     const fs = await import('node:fs/promises');
     // 独立临时目录：不依赖测试文件所在路径（重构搬目录后 `import.meta.dirname/src`
     // 不存在会让整段被 catch 吞掉，再在 catch 里调 it.skip 直接炸 Vitest 4）。
-    const dir = mkdtempSync(join(tmpdir(), 'browse-symlink-'));
-    const target = join(dir, 'real');
-    const link = join(dir, 'link');
+    const dir = mkdtempSync(path.join(tmpdir(), 'browse-symlink-'));
+    const target = path.join(dir, 'real');
+    const link = path.join(dir, 'link');
     try {
       mkdirSync(target);
       try {
         await fs.symlink(target, link);
       } catch {
-        // 文件系统不支持 symlink（Windows 无权限等）：显式跳过，而不是在用例体内
-        // 再注册一个 it（Vitest 4 会抛 "Calling the test function inside another test function"）。
         ctx.skip();
         return;
       }
       const result = await listDirs(link);
-      // symlink 指向的应该是目录，所以不应有 error；path 原样回显入参。
       expect(result.error).toBeUndefined();
       expect(result.path).toBe(link);
       expect(result.dirs).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('browseDirectory 大小写不敏感自然排序、忽略文件，并在根目录省略 parent', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'browse-sort-'));
+    try {
+      mkdirSync(path.join(dir, 'z-dir'));
+      mkdirSync(path.join(dir, 'A-dir'));
+      writeFileSync(path.join(dir, 'note.txt'), 'x');
+      const out = await browseDirectory(dir, 'home');
+      expect(out.dirs.map((d) => d.name)).toEqual(['A-dir', 'z-dir']);
+      expect(out.truncated).toBeUndefined();
+      expect(out.parent).toBe(path.dirname(dir));
+
+      if (process.platform !== 'win32') {
+        const rootOut = await browseDirectory('/', 'home');
+        expect(rootOut.parent).toBeUndefined();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('browseDirectory 不存在目录与文件路径均抛 FsBrowseError(dir_not_found)', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'browse-err-'));
+    try {
+      const f = path.join(dir, 'plain.txt');
+      writeFileSync(f, 'x');
+      await expect(browseDirectory(path.join(dir, 'missing'), 'home')).rejects.toMatchObject({
+        name: 'FsBrowseError',
+        code: 'dir_not_found',
+      } satisfies Partial<FsBrowseError>);
+      await expect(browseDirectory(f, 'home')).rejects.toMatchObject({
+        name: 'FsBrowseError',
+        code: 'dir_not_found',
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('listStart 区分 home 与 roots，browseDirectory(undefined) 按设置落起点', async () => {
+    const homeOut = await listStart('home');
+    expect(homeOut.path).toBe(path.normalize(homedir()));
+    const rootsOut = await listStart('roots');
+    expect(rootsOut.path).toBe('');
+    expect(rootsOut.parent).toBeUndefined();
+    const viaBrowse = await browseDirectory(undefined, 'roots');
+    expect(viaBrowse.path).toBe('');
   });
 });

@@ -51,7 +51,6 @@ function makeRpc(opts: { result?: SteerCancelResult; isUndoing?: boolean } = {})
     enqueueRemote: vi.fn(async () => true),
     announceUser: vi.fn(),
     prompt: vi.fn(async () => undefined),
-    autoTitleRemote: vi.fn(),
   };
   const rpc = new RpcHandler({
     settings: {

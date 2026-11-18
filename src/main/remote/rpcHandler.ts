@@ -7,30 +7,32 @@
  */
 import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { app } from 'electron';
 import { type AppSettings, type SessionMeta, type SubagentApplyStatus, coerceEngineId } from '@shared/types';
 import { ENGINE_MANIFESTS, type EngineModelCatalogSource } from '@shared/engines';
-import { engineSupportsAgentPreset, engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { antigravityAccountRpc, hydrateAntigravityAccountCatalog, warmAntigravityAccountCatalog } from './antigravityAccounts';
 import { antigravityWarmupRpc } from './antigravityWarmupRpc';
 import { dispatchXAgentRpc } from './xagentRpc';
 import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS } from '@shared/engineModelCatalog';
 import { hiddenModelsChanged, isRemoteEventVisible, type EngineInfo, type PublicSettings, type RemoteCronTask, type SessionDigest, type SessionSummary, type RemoteEngineSettingsCatalog } from '@shared/remote';
-import { subagentCapability } from '@shared/subagentCapabilities';
 import { SUBAGENT_APPLY_RPC } from '@shared/subagentApply';
-import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
 import { serializeSelections } from '@shared/selectionChips';
 import { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, PI_CATALOG_BUDGET_MS, getEngineSettingsCatalog, invalidateEngineSettingsCatalog, listAvailableEngines, loadEngineConfigsSnap, settleSegment } from '../engine/engineCatalogFacade';
 import { fetchOmpCatalogCached } from '../engine/ompShared/resolveOmp';
 import { getPiCatalog } from '../engine/pi/piCatalog';
 import { piCatalogSnapshotFromProbe, warmPiCatalog } from '../engine/pi/piCatalogProbe';
-import { WorktreeError } from '../worktree/WorktreeService';
 import { handleSessionMarkRead, handleSessionResumeInterrupted } from './rpcSessionInterrupted';
 import { isRaceActive } from '@shared/race';
 import { log } from '../log/logger';
+import { AppCodedError } from '../app/appResult';
 import { createDomainEventBus, type DomainEventBus } from '../app/domainEventBus';
 import { createApplicationServices, type ApplicationServices } from '../composition/application';
-import { UntrustedWorkspaceError } from '../trust/trustService';
+import { sanitizeCronAgentPreset } from '../cron/CronService';
+import { normalizeCronHandover } from '../cron/cronHandover';
+import { actCronRail, attachCronRail } from '../cron/rail';
+import { trustService } from '../trust/trustService';
 import { RemoteError } from './deviceRegistry';
 import { sessionAttachmentLimits } from './attachmentStore';
 import { toPublicSettings, toSessionSummary } from './settingsProjection';
@@ -42,7 +44,6 @@ import {
   NONCE_RE,
   SCOPE,
   assertNotUndoing,
-  autoTitleRemote,
   ingestAttachments,
   ingestFileAttachments,
   ingestSelections,
@@ -52,6 +53,9 @@ import {
   requireRemoteSession,
   requireRemoteSessionOrSidechat,
   str,
+  throwAsRemoteError,
+  wrapAppRpc,
+  wrapAppRpcSync,
   type RpcCtx,
   type RpcDeps,
 } from './rpcShared';
@@ -120,6 +124,17 @@ export class RpcHandler {
       ...(this.deps.race ? { race: this.deps.race } : {}),
       notifications: this.deps.notifications,
       domainEvents: this.domainEvents(),
+      skillService: this.deps.skillService,
+      managedSkillsRoot: () => join(app.getPath('userData'), 'skills'),
+      directUsage: this.deps.directUsage,
+      xagent: this.deps.xagent,
+      cronAttachRail: (meta, parentId) => (this.deps.cron ? attachCronRail(this.deps.sessions, this.deps.cron, meta, parentId) : meta),
+      cronHelpers: {
+        actRail: actCronRail,
+        sanitizeAgentPreset: sanitizeCronAgentPreset,
+        normalizeHandover: normalizeCronHandover,
+      },
+      trust: trustService,
     }));
   }
 
@@ -527,7 +542,7 @@ export class RpcHandler {
    *  subagent.applyStatus 实时事件只覆盖在线窗口，断线期间归零或新排队的引擎
    *  补不回来 —— 没有这个快照，设置页会一直挂着永不收敛的假排队。 */
   private subagentApplyStatus(): { statuses: SubagentApplyStatus[] } {
-    return { statuses: this.deps.sessions.subagentApplyStatusSnapshot() };
+    return { statuses: this.applications().subagentRole.applyStatusSnapshot() };
   }
 
   /** settings.update — 手机端修改公开设置。只接受 PublicSettings 白名单字段，
@@ -587,66 +602,40 @@ export class RpcHandler {
     const nonce = str(params.nonce, 'nonce', 64);
     if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
 
-    // busy 预检：running/awaiting 一律拒绝（手机端转排队）。starting 放行 ——
-    // 与桌面渲染层 sendPromptTo 同语义：主进程 prompt 会先等引擎启动完再投递；
-    // 若把 starting 折进队列，新建会话没有可依赖的 turn.ended 触发点，首条消息会滞留。
-    // closed 不拦 —— 桌面语义里它是懒挂起标记，prompt 会自动复活（同桌面行为）。
-    if (meta.status === 'running' || meta.status === 'awaiting') {
-      throw new RemoteError(4009, 'busy');
-    }
-    if (sessions.isDispatching(meta.id) || sessions.isUndoing(meta.id)) throw new RemoteError(4009, 'busy');
-
-    // nonce 去重：同 nonce 重试复用同一 messageId，绝不二次投递。
-    // 响应已改为即时返回（见下），TTL 只覆盖网络层重试窗口。
     const key = `${ctx.deviceId}|${meta.id}|${nonce}`;
     const existing = sendInFlight.get(key);
-    if (existing) return existing.promise;
+    if (existing) {
+      // 去重仅复用同一空闲派发；忙状态下仍先守门。
+      if (meta.status === 'running' || meta.status === 'awaiting' || sessions.isDispatching(meta.id) || sessions.isUndoing(meta.id)) {
+        throw new RemoteError(4009, 'busy');
+      }
+      return existing.promise;
+    }
 
-    // 附件（手机图片 + 文档）：先分类校验再落盘，失败即整个请求报错（不产生半条消息）。
-    // 文件引用（魔法贴）：会话工作区边界校验（resolveSessionFs），合并进消息附件。
     const fileRefPaths = ingestFileAttachments(this.deps, meta, params.fileAttachments);
     const attachmentPaths = [
       ...(await ingestAttachments(this.deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
       ...fileRefPaths,
     ];
-
-    // ⚠ 不能 await prompt()：adapter.prompt 语义 = 等到回合结束才 resolve
-    // （实测长回合 871s），await 会把 RPC 拖过手机端超时 → 手机误判失败、
-    // 撤气泡回显输入框。与桌面渲染层同构：announce 后台投递、状态走事件推送。
-    const messageId = randomUUID();
-    autoTitleRemote(this.deps, meta.id, text, fileRefPaths, selections);
-    // 思考深度所见即所得：与桌面 sendPromptTo 同解析口径。会话显式选档优先；
-    // 未显选时 codex/kimi/claude/omp 下发 buildRuntimeView 解析出的默认档，
-    // opencode/dsh 无默认声明则不下发、跟随引擎当前档。
     const effort = this.deps.service.promptEffort(meta);
-    // sidechat 只读护栏（kimi/opencode）与选区信封仅随引擎正文下发；气泡保留 displayText（含胶囊标记）。
-    const selPrefix = selections.length ? serializeSelections(selections) : '';
-    const sidechatPrefix = meta.sidechat && sidechatNeedsGuard(meta.engine) ? `${SIDECHAT_GUARD}\n\n` : '';
-    const engineText = `${sidechatPrefix}${selPrefix}${text}`;
-    // displayText 保持引擎下发文本与气泡文本双轨；投递中止由 session.dispatchAborted 收敛 pending。
-    this.deps.xagent?.onParentUserTurn(meta.id);
-    void sessions
-      .prompt(meta.id, engineText, attachmentPaths.length ? attachmentPaths : undefined, effort, messageId, 'user', {
+    const engineText = (selections.length ? serializeSelections(selections) : '') + text;
+    // sidechat 护栏拼文、autoTitle、xagent 通知全部统一由 SessionDispatchAppService.dispatchAsync 收口。
+    const result = wrapAppRpcSync(() =>
+      this.applications().sessionDispatch.dispatchAsync({
+        sessionId: meta.id,
+        text: engineText,
+        attachments: attachmentPaths.length ? attachmentPaths : undefined,
+        effort,
+        origin: 'user',
+        selections: selections.length ? selections : undefined,
         displayText: text,
-        ...(selections.length ? { selections } : {}),
-      })
-      .then((delivery) => {
-        if (!delivery.delivered) {
-          log.warn(SCOPE, 'remote send dispatch aborted before reaching engine', {
-            sessionId: meta.id,
-            messageId,
-            reason: delivery.reason,
-            persisted: delivery.persisted,
-            phase: delivery.phase,
-          });
-        }
-      })
-      .catch((err) => {
-        log.error(SCOPE, 'remote send dispatch failed', { sessionId: meta.id, messageId }, err instanceof Error ? err : undefined);
-      });
+        enforceIdleGate: true,
+        autoTitle: true,
+        fileRefPaths,
+      }),
+    );
     log.info(SCOPE, 'session send accepted', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length });
 
-    const result = { accepted: true as const, messageId };
     const entry: SendInFlightEntry = { promise: Promise.resolve(result) };
     sendInFlight.set(key, entry);
     setTimeout(() => {
@@ -655,15 +644,6 @@ export class RpcHandler {
     return result;
   }
 
-  /** session.goalSet：手机端提交引擎原生 Goal（桌面 Composer 目标模式发送同语义）。
-   *  busy 预检：具备中途替换能力（goalLiveEdit）的引擎放行直发（替换原 goal 继续
-   *  任务）；其余同 session.send（4009 → 手机转排队，goal 标记随队列项落桌面 FIFO，
-   *  派发时走 setGoalTo）；nonce 去重同 send（超时重试复用原 nonce 防重复创建）。
-   *  objective 先经 user.echo(sentAsGoal) 落账再下发 —— 引擎 goal 通道不产出用户
-   *  消息，不落账则目标文本在手机/桌面消息流里都不可见（渲染层无远程撤气泡通道，
-   *  故顺序同 send：先 echo 后投递，失败后残留气泡仍是用户真实输入）。
-   *  与 prompt 不同，setGoal await 的只是目标创建（含懒启动/视觉转写/首回合认领），
-   *  不是回合执行，可直接随 RPC 返回结果让手机端感知失败。 */
   private async sessionGoalSet(params: Record<string, unknown>, ctx: RpcCtx): Promise<{ accepted: true; messageId: string }> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
@@ -672,14 +652,7 @@ export class RpcHandler {
     if (!objective.trim() && !goalSelections.length) throw new RemoteError(-32602, 'invalid_params: text');
     const nonce = str(params.nonce, 'nonce', 64);
     if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
-    // 中途替换能力（goalLiveEdit，codex 线程级元数据与回合正交）：busy 也放行
-    // 直发 —— 这是「替换原 goal 继续任务」而非排队等新 goal。不支持的引擎维持
-    // 4009（手机转排队，回合结束后按 goal 补发）。投递在途/回退中仍一律拦截。
-    const liveEdit = meta.capabilities?.goalLiveEdit ?? engineSupportsGoalLiveEdit(meta.engine);
-    if (!liveEdit && (meta.status === 'running' || meta.status === 'awaiting')) {
-      throw new RemoteError(4009, 'busy');
-    }
-    if (sessions.isDispatching(meta.id) || sessions.isUndoing(meta.id)) throw new RemoteError(4009, 'busy');
+
     const key = `${ctx.deviceId}|${meta.id}|${nonce}`;
     const existing = goalInFlight.get(key);
     if (existing) return existing.promise;
@@ -691,33 +664,19 @@ export class RpcHandler {
     const engineObjective = (goalSelections.length ? serializeSelections(goalSelections) : '') + objective;
     const promise = (async (): Promise<{ accepted: true; messageId: string }> => {
       const messageId = randomUUID();
-      autoTitleRemote(this.deps, meta.id, objective, goalFileRefPaths, goalSelections);
-      sessions.announceUser(
-        meta.id,
-        objective,
-        attachmentPaths.length ? attachmentPaths : undefined,
-        messageId,
-        { sentAsGoal: true, ...(goalSelections.length ? { selections: goalSelections } : {}) },
-      );
       try {
-        // userMessageId 必须传：setGoalInner 落库后若投递失败会按该 id 回滚这条
-        // 「Sent as goal」气泡。旧实现漏传 → 守卫不成立 → 手机端报失败并撤气泡、
-        // 而**桌面库里那条气泡仍在**，用户按提示重发即产生第二条同文本消息
-        //（2026-10-01 审核发现的「已落库却报失败」错位）。
-        await sessions.setGoal(
-          meta.id,
-          engineObjective,
-          attachmentPaths.length ? attachmentPaths : undefined,
-          messageId,
-          undefined,
-          undefined,
-          goalSelections.length ? { selections: goalSelections, displayText: objective } : undefined,
-        );
-        this.deps.xagent?.onParentUserTurn(meta.id);
+        await this.applications().sessionDispatch.setGoal({
+          sessionId: meta.id,
+          objective: engineObjective,
+          attachments: attachmentPaths.length ? attachmentPaths : undefined,
+          userMessageId: messageId,
+          extras: goalSelections.length ? { selections: goalSelections, displayText: objective } : undefined,
+          enforceRemoteGate: true,
+          autoTitle: true,
+          fileRefPaths: goalFileRefPaths,
+        });
       } catch (err) {
-        // 业务错误透传 message（同 sessionUndo 的 4000 模式）：kimi「已有进行中的
-        // Goal，请先停止当前回合再改目标」/「引擎不支持原生 Goal」这类可操作指导
-        // 若被统一 -32603 掩码吞掉，手机端只剩「目标创建失败」无从知道怎么办。
+        if (err instanceof AppCodedError && err.code === 'busy') throwAsRemoteError(err);
         throw err instanceof RemoteError ? err : new RemoteError(4000, (err instanceof Error ? err.message : String(err)).slice(0, 160));
       }
       log.info(SCOPE, 'session goal set via remote', { sessionId: meta.id, chars: objective.length, attachments: attachmentPaths.length });
@@ -725,7 +684,6 @@ export class RpcHandler {
     })();
     const entry: SendInFlightEntry = { promise };
     goalInFlight.set(key, entry);
-    // 去重台账只承担「网络层重试窗口」——失败结果不应被后续重试复用，立即撤账。
     promise.catch(() => {
       if (goalInFlight.get(key) === entry) goalInFlight.delete(key);
     });
@@ -907,17 +865,7 @@ export class RpcHandler {
       log.info(SCOPE, 'session created via remote', { sessionId: created.id, engineId, chatMode: created.chatMode, workspaceId });
       return { sessionId: created.id, session };
     } catch (err) {
-      // 未信任目录：映射为可识别错误码并携带 engine/cwd —— 手机端可就地
-      // 弹「信任并创建」（trust.confirm 后重试），不必再退回桌面端操作。
-      if (err instanceof UntrustedWorkspaceError) {
-        throw new RemoteError(4030, 'workspace_untrusted', { engine: err.engine, cwd: err.cwd });
-      }
-      // worktree 类型化错误：保留 WORKTREE_ 前缀 message 透给手机端归因展示
-      // （非 RemoteError 会被 remoteService 统一掩码成 internal_error）。
-      if (err instanceof WorktreeError) {
-        throw new RemoteError(-32602, err.message);
-      }
-      throw err;
+      throwAsRemoteError(err);
     }
   }
 
@@ -987,20 +935,19 @@ export class RpcHandler {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
     assertNotUndoing(sessions, meta);
-    const cap = subagentCapability(meta.engine);
-    if (cap?.scope === 'global') {
-      throw new RemoteError(-32602, `invalid_params: ${meta.engine} subagent models are engine-wide`);
-    }
     const slug = str(params.slug, 'slug', 64);
     const model = str(params.model, 'model', 256);
-    await sessions.setSubagentModel(meta.id, meta.engine, slug, model);
+    const res = await wrapAppRpc(() =>
+      this.applications().subagentRole.setSessionModel({
+        sessionId: meta.id,
+        engine: meta.engine,
+        slug,
+        model,
+        enforceRemoteRules: true,
+      }),
+    );
     this.pushRuntime(meta.id);
-    if (meta.sidechat && !cap?.hotApply) return {};
-    const applyStatus = sessions.subagentApplyStatusSnapshot().find((s) => s.engine === meta.engine);
-    return {
-      ...(applyStatus ? { applyStatus } : {}),
-      sessionPending: sessions.subagentApplyPendingFor(meta.engine, meta.id),
-    };
+    return res;
   }
 
   /** sidechat.close — 删除分支会话（阅后即焚，同桌面关 tab 语义）。
@@ -1018,19 +965,22 @@ export class RpcHandler {
   }
 
   private raceHost(): raceHandlers.RpcRaceHost {
-    return { deps: this.deps };
-  }
-
-  private emitSettingsChanged(next: AppSettings, before?: AppSettings): void {
-    if (this.deps.managedSettingsBroadcast) return;
-    this.domainEvents().emit({ type: 'settings.changed', next, ...(before ? { before } : {}) });
+    const self = this;
+    return {
+      deps: this.deps,
+      get apps() {
+        return self.applications();
+      },
+    };
   }
 
   private worktreeFsHost(): worktreeFsHandlers.RpcWorktreeFsHost {
+    const self = this;
     return {
       deps: this.deps,
-      sessionSend: (p, c) => this.sessionSend(p, c),
-      emitSettingsChanged: (n, b) => this.emitSettingsChanged(n, b),
+      get apps() {
+        return self.applications();
+      },
     };
   }
 
@@ -1039,7 +989,13 @@ export class RpcHandler {
   }
 
   private cronSkillHost(): cronSkillHandlers.RpcCronSkillHost {
-    return { deps: this.deps, emitSettingsChanged: (n, b) => this.emitSettingsChanged(n, b) };
+    const self = this;
+    return {
+      deps: this.deps,
+      get apps() {
+        return self.applications();
+      },
+    };
   }
 
   private sessionReadHost(): sessionReadHandlers.RpcSessionReadHost {
@@ -1052,8 +1008,12 @@ export class RpcHandler {
   }
 
   private sessionControlHost(): sessionControlHandlers.RpcSessionControlHost {
+    const self = this;
     return {
       deps: this.deps,
+      get apps() {
+        return self.applications();
+      },
       compactingSessions: this.compactingSessions,
       engineList: (f) => this.engineList(f),
       hydrateEngineCatalog: (m) => this.hydrateEngineCatalog(m),

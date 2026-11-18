@@ -93,6 +93,8 @@ export function attachDesktopShellSubscriber(
     bus.on('settings.changed', ({ next, before }) => {
       if (!before) {
         port.send(IPC.settingsChanged, next);
+        port.applyDeviceThresholds?.(next);
+        port.onAntigravityWarmupSettingsUpdated?.();
         return;
       }
       if (desktopRelevantSettingsJson(before) === desktopRelevantSettingsJson(next)) return;

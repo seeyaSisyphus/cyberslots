@@ -37,6 +37,8 @@ import { buildCommitPrompt } from '@shared/worktreeMergePrompt';
 import type { RemoteFsListing, RemoteProjectEntry } from '@shared/remote';
 import type { AppSettings, CronTask, SessionMeta, SessionWorktree, UnifiedMessage, WorktreeMergePrecheck } from '@shared/types';
 import { SettingsStore } from '../../src/main/config/settings';
+import { createApplicationServices } from '../../src/main/composition/application';
+import { createDomainEventBus } from '../../src/main/app/domainEventBus';
 import { RemoteService, type RemoteServiceDeps } from '../../src/main/remote/remoteService';
 import type { RpcCtx } from '../../src/main/remote/rpcHandler';
 import NewSessionView from '../../src/renderer/src/components/NewSessionView';
@@ -106,8 +108,8 @@ function makeRemoteService(
       }),
       isDispatching: () => false,
       worktreeMergePrecheck: vi.fn(async () => opts.worktreePrecheck ?? null),
-      remoteRuntimeSnapshot: () => undefined,
-      remoteBackgroundCounts: () => ({ alive: 0, pending: 0 }),
+      runtimeSnapshotFor: () => undefined,
+      backgroundCountsFor: () => ({ alive: 0, pending: 0 }),
       shadowRefusalFor: () => null,
       usageSnapshotFor: () => undefined,
       isUndoing: () => false,
@@ -412,5 +414,111 @@ describe('appCommandParity — Phase 0 跨端命令与 UI 等价性契约', () =
     await svc.rpc.handle('worktree.mergeDispatch', { sessionId: 's-wt', kind: 'commit', title: 'fix: test' }, ctx);
     expect(sent).toHaveLength(1);
     expect(sent[0]!.text).toBe(buildCommitPrompt({ path: '/wt/t1' }, 'zh', undefined, 'fix: test'));
+  });
+});
+
+describe('Commit 2.1 应用服务层双端等价性契约', () => {
+  it('WorkspaceCatalogAppService.projectList 排除纯归档工程且桌面 Worktree.mergeDispatch 与远程共用同一 prompt', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-parity-app-'));
+    try {
+      const store = new SettingsStore(dir);
+      const bus = createDomainEventBus();
+      const events: string[] = [];
+      bus.on('settings.changed', () => events.push('settings.changed'));
+
+      const prompts: Array<{ sessionId: string; text: string; displayText?: string }> = [];
+      const metas = [
+        makeMeta({ id: 'live', cwd: '/proj/live', archived: false }),
+        makeMeta({ id: 'sc-kimi', engine: 'kimi', cwd: '/proj/live', sidechat: true, parentId: 'live' }),
+        makeMeta({ id: 'wt-live', cwd: '/wt/t1', archived: false, worktree: WT_SPEC }),
+        makeMeta({ id: 'arch', cwd: '/proj/arch-only', archived: true }),
+      ];
+      const apps = createApplicationServices({
+        settings: store,
+        sessions: {
+          list: () => metas,
+          prompt: vi.fn(async (sid, text, _a, _b, _c, _d, opts) => {
+            prompts.push({ sessionId: sid, text, displayText: opts?.displayText });
+            return { delivered: true, persisted: true, messageId: 'm1' };
+          }),
+          steer: vi.fn(async () => true),
+          cancelSteer: vi.fn(async () => 'cancelled' as const),
+          cancel: vi.fn(async () => ({})),
+          cancelSubagents: vi.fn(async () => ({ cancelled: 0, noop: 0, failed: 0 })),
+          setGoal: vi.fn(async () => {}),
+          controlGoal: vi.fn(async () => {}),
+          fork: vi.fn(async () => metas[0]!),
+          warmUp: vi.fn(async () => {}),
+          rename: vi.fn(),
+          worktreeMergePrecheck: vi.fn(async () => ({
+            dirty: true,
+            mergeable: false,
+            nothingToMerge: false,
+            entries: [
+              {
+                sourceRepo: '/repo',
+                branch: 'cs/t1',
+                path: '/wt/t1',
+                baseBranch: 'main',
+                baseBranchFallback: false,
+                baseMissing: false,
+                branchSwitched: false,
+                checkoutMissing: false,
+                mergeInProgress: false,
+                unresolvedFiles: [],
+                dirtyFiles: ['a.ts'],
+                commitsAhead: 1,
+                baseMoved: false,
+                behind: 0,
+                conflictFiles: [],
+                baseCheckedOutAt: '/repo',
+              },
+            ],
+          })),
+        } as unknown as Parameters<typeof createApplicationServices>[0]['sessions'],
+        cron: {
+          list: () => [
+            {
+              id: 'cron-1',
+              name: 'multi',
+              cron: '0 9 * * *',
+              prompt: 'check',
+              engine: 'codex',
+              cwd: '/proj/live',
+              sessionIds: ['live', 'other'],
+              enabled: true,
+              createdAt: 1,
+            },
+          ],
+          save: vi.fn(() => []),
+          delete: vi.fn(() => []),
+          runNow: vi.fn(),
+          listRuns: vi.fn(() => []),
+          cancelRun: vi.fn(),
+        } as unknown as Parameters<typeof createApplicationServices>[0]['cron'],
+        notifications: { markReadForSession: vi.fn() },
+        domainEvents: bus,
+      });
+
+      expect(apps.workspaceCatalog.projectList().map((p) => p.cwd)).toEqual(['/proj/live', '/repo']);
+      expect(apps.cron.list('other').map((t) => t.id)).toEqual(['cron-1']);
+
+      await apps.sessionDispatch.prompt({ sessionId: 'sc-kimi', text: 'check' });
+      await apps.worktree.mergeDispatch({ sessionId: 'wt-live', kind: 'commit', title: 'feat: shared' });
+
+      expect(prompts[0]?.text).toBe(`${SIDECHAT_GUARD}\n\ncheck`);
+      expect(prompts[0]?.displayText).toBe('check');
+      expect(prompts[1]?.text).toBe(buildCommitPrompt({ path: '/wt/t1' }, store.get().language === 'en' ? 'en' : 'zh', undefined, 'feat: shared'));
+
+      const saveMissing = await apps.skillProposal.save({ sessionId: 'live', messageId: 'm-none', index: 0, targets: [] });
+      expect(saveMissing).toMatchObject({ ok: false, code: 'message-not-found' });
+
+      store.set({ skillManager: false });
+      const saveOff = await apps.skillProposal.save({ sessionId: 'live', messageId: 'm-none', index: 0, targets: [] });
+      expect(saveOff).toMatchObject({ ok: false, code: 'manager-off' });
+      expect(events).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

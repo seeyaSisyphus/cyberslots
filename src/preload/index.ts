@@ -89,6 +89,7 @@ const api: CyberSlotsApi = {
   worktreeMergeApply: (sessionId) => ipcRenderer.invoke(IPC.worktreeMergeApply, sessionId),
   worktreeMergeAbort: (sessionId) => ipcRenderer.invoke(IPC.worktreeMergeAbort, sessionId),
   worktreeMergeFinalize: (req) => ipcRenderer.invoke(IPC.worktreeMergeFinalize, req),
+  worktreeMergeDispatch: (req) => ipcRenderer.invoke(IPC.worktreeMergeDispatch, req),
   worktreePendingSummary: () => ipcRenderer.invoke(IPC.worktreePendingSummary),
   worktreeQuickCommit: (req) => ipcRenderer.invoke(IPC.worktreeQuickCommit, req),
   worktreeMigrate: (req) => ipcRenderer.invoke(IPC.worktreeMigrate, req),

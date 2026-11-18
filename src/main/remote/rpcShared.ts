@@ -3,25 +3,22 @@
  */
 import { join } from 'node:path';
 import { app } from 'electron';
-import type { SkillProposalSaveFailureCode, SkillProposalSaveResult } from '@shared/ipc';
-import { SkillService } from '../extension/skillService';
-import { ENGINE_LABELS, type AppSettings, type ChatSelection, type CronTask, type EngineId, type EngineSwitchHandover, type RaceArtifactSelection, type SessionMeta, type UnifiedMessage } from '@shared/types';
+import { ENGINE_LABELS, type AppSettings, type EngineId, type EngineSwitchHandover, type RaceArtifactSelection, type SessionMeta, type UnifiedMessage } from '@shared/types';
 import type { XAgentRemotePort } from './xagentRpc';
-import { extractFileChips } from '@shared/fileChips';
-import { extractSelections, fromSelectionArtifactKind, selectionChipLabeler, toSelectionArtifactKind } from '@shared/selectionChips';
-import type { RaceGroup } from '@shared/race';
+import { fromSelectionArtifactKind, toSelectionArtifactKind } from '@shared/selectionChips';
 import { isRemoteVisible, type RemoteMessageBody, type RemoteRaceArtifactKind } from '@shared/remote';
 import type { SettingsStore } from '../config/settings';
+import { toRemoteError } from '../app/appResult';
 import type { DomainEventBus } from '../app/domainEventBus';
+import { RACE_ARTIFACT_KINDS, readRaceArtifactBody } from '../app/raceControl';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { SessionManager } from '../engine/SessionManager';
 import type { RaceManager } from '../race/RaceManager';
 import type { CronService } from '../cron/CronService';
-import { normalizeCronHandover } from '../cron/cronHandover';
 import type { NotificationCenter } from '../notify/NotificationCenter';
-import { log } from '../log/logger';
 import type { ApplicationServices } from '../composition/application';
+import type { SkillService } from '../extension/skillService';
 import { DeviceRegistry, RemoteError } from './deviceRegistry';
 import type { ApprovalTracker } from './approvalTracker';
 import type { RemoteService } from './remoteService';
@@ -29,22 +26,40 @@ import type { WebPushService } from './webPushService';
 import { planRemoteAttachments, saveRemoteAttachments, type AttachmentIngestLimits } from './attachmentStore';
 import { resolveSessionReadFs } from './remoteFs';
 import { toRemoteMessageBody } from './settingsProjection';
-import { generateTitle } from '../titleGen';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import type { TerminalService } from '../terminal/TerminalService';
+import { log } from '../log/logger';
 import type { ScreencastHub } from './screencastHub';
+
+export { RACE_ARTIFACT_KINDS, readRaceArtifactBody };
 
 export const SCOPE = 'remote.rpc';
 export const REMOTE_ENGINE_IDS = Object.keys(ENGINE_LABELS) as EngineId[];
 
-/** 技能提案保存的结构化失败（手机端据 code 分流文案，不解析文案）。 */
-export function skillSaveFailure(code: SkillProposalSaveFailureCode, error: string): SkillProposalSaveResult {
-  return { ok: false, code, error };
+/** 将应用层 / 领域层异常转为传输层 RemoteError 抛出。 */
+export function throwAsRemoteError(err: unknown): never {
+  if (err instanceof RemoteError) throw err;
+  const spec = toRemoteError(err);
+  throw new RemoteError(spec.code, spec.message, spec.data);
 }
 
-/** tool_result 正文的错误前缀判据（与桌面 `IPC.skillProposalSave` 同一防线）：
- *  适配器已把 is_error 映射成 status=failed，这里再挡「status=completed 但正文是错误」
- *  的历史/异形数据 —— 判据本体收口在 @shared/skillProposal（契约 202）。 */
+/** 同步委托应用层并将领域错误映射为 RemoteError。 */
+export function wrapAppRpcSync<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    throwAsRemoteError(err);
+  }
+}
+
+/** 异步委托应用层并将领域错误映射为 RemoteError。 */
+export async function wrapAppRpc<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    throwAsRemoteError(err);
+  }
+}
 
 /** device.logs 单帧上限（有界：手机端已自限，这里是信任边界上的兜底）。
  *  注意三处循环都是**先过滤坏帧再计数** —— 先按下标截断会让坏帧占掉配额、
@@ -64,8 +79,6 @@ export function remoteTerminalKey(sessionId: string): string {
 
 /** session.send 系 fileAttachments（文件魔法贴路径）上限：单条消息最多引用 20 个文件。 */
 export const MAX_FILE_ATTACHMENTS = 20;
-
-export const RACE_ARTIFACT_KINDS: readonly RemoteRaceArtifactKind[] = ['planA', 'planB', 'planC', 'rebuttalA', 'rebuttalB', 'rebuttalC', 'finalPlan', 'audit', 'preJudgeDetail'];
 
 export interface RpcCtx {
   connId: string;
@@ -196,16 +209,6 @@ export function parseHandover(v: unknown): EngineSwitchHandover | undefined {
   return undefined;
 }
 
-/** cron 任务自动换引擎的交接口径（CronTask.handover，与上面切引擎的
- *  EngineSwitchHandover **值域不同**：这里是 'auto' | 'full-or-fail'；历史 `{recent:N}`
- *  已删除，归一为 auto）。
- *  归一化实现收在 `cron/cronHandover.normalizeCronHandover` —— 桌面 IPC 直通路径
- *  也要夹同一份边界，两处各写一份必然漂移；此处只做转发（取 `.value`，信任边界
- *  不关心 legacy 留痕 —— 那条日志由落库侧 CronService 统一打）。 */
-export function parseCronHandover(v: unknown): CronTask['handover'] {
-  return normalizeCronHandover(v).value;
-}
-
 /** 终端行列参数：合法（有限整数 1..500）则返回，非法/缺省返回 undefined 由调用方兜底。 */
 export function termDim(v: unknown): number | undefined {
   if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
@@ -273,71 +276,6 @@ export function messageBodyOf(deps: RpcDeps, sessionId: string, messageIdRaw: un
   return toRemoteMessageBody(msg);
 }
 
-/** 首条消息自动命名（远端路径补齐）：桌面渲染层在 sendPromptTo 里做这件事，
- *  手机 session.send 直达主进程不经渲染层 —— 这里同口径复刻（chatStore.
- *  autoTitleSession）：仍是默认标题哨兵（新会话 / New chat）时命名；设置为
- *  AI 生成的等 AI 结果一次性落名（不先落截取式，避免「哨兵→截取→AI」两跳
- *  闪烁），失败/未配置回退截取式，期间被改名（标题离开哨兵）则放弃，
- *  绝不阻塞发送。rename 走 sessions.rename → touch，标题经 session.updated
- *  / listChanged 推回手机。 */
-/** 从赛马群组对象读取指定产物的正文本体（race.artifact RPC 与选区降级补齐共用）。 */
-export function readRaceArtifactBody(group: Pick<RaceGroup, 'finalPlan' | 'audit' | 'preJudgeRecommendation' | 'artifacts'>, kind: RemoteRaceArtifactKind): string {
-  if (kind === 'finalPlan') return group.finalPlan ?? '';
-  if (kind === 'audit') {
-    const body = group.audit?.body ?? '';
-    return body.trim() ? body : '';
-  }
-  if (kind === 'preJudgeDetail') return group.preJudgeRecommendation?.detail ?? '';
-  return group.artifacts?.[kind] ?? '';
-}
-
-export function autoTitleRemote(
-  deps: RpcDeps,
-  sessionId: string,
-  text: string,
-  stripFileRefPaths?: readonly string[],
-  stripSelections?: readonly ChatSelection[],
-): void {
-  const sessions = deps.sessions;
-  const meta = sessions.list().find((s) => s.id === sessionId);
-  // 分支（fork / 切引擎）不自动命名：标题继承自源会话，首条消息不该覆盖它。
-  if (!meta || meta.parentId || !(meta.title === '新会话' || meta.title === 'New chat')) return;
-  const startTitle = meta.title;
-  // 魔法贴标记前置的消息：命名时先剥掉已知文件引用与选区标记，防标题变成
-  // 「main.ts(D:/proj/mai…」或「最终方案 v1 (裁判)(race:…」；剥空回退可读名称或原文。
-  let titleText = stripFileRefPaths?.length ? extractFileChips(text, stripFileRefPaths).text : text;
-  if (stripSelections?.length) {
-    titleText = extractSelections(titleText, stripSelections, selectionChipLabeler(msgLang(deps))).text;
-  }
-  if (!titleText.trim()) {
-    const firstRace = stripSelections?.find((s): s is RaceArtifactSelection => 'kind' in s && s.kind === 'race_artifact');
-    titleText = firstRace?.title ?? text;
-  }
-  const fallback = titleText.trim().slice(0, 24) || startTitle;
-  const applyFallback = (): void => {
-    const cur = sessions.list().find((s) => s.id === sessionId);
-    if (cur && cur.title === startTitle && fallback !== startTitle) sessions.rename(sessionId, fallback);
-  };
-  const tg = deps.settings.get().titleGen;
-  if (!tg || tg.mode !== 'ai' || !titleText.trim() || !deps.directUsage) {
-    applyFallback();
-    return;
-  }
-  void generateTitle(tg, titleText, deps.directUsage)
-    .then((ai) => {
-      const cur = sessions.list().find((s) => s.id === sessionId);
-      if (!cur || cur.title !== startTitle) return;
-      if (ai) {
-        sessions.rename(sessionId, ai);
-        log.info(SCOPE, 'session auto-titled via remote', { sessionId });
-      } else applyFallback();
-    })
-    .catch((err: unknown) => {
-      log.warn(SCOPE, 'remote auto title failed', { sessionId }, err instanceof Error ? err : undefined);
-      applyFallback();
-    });
-}
-
 /** 附件根目录（userData/remote-attachments）。 */
 export function attachmentRoot(_deps: RpcDeps): string {
   return join(app.getPath('userData'), 'remote-attachments');
@@ -391,6 +329,7 @@ export function ingestSelections(deps: RpcDeps, raw: unknown): RaceArtifactSelec
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new RemoteError(-32602, 'invalid_params: selections');
   if (raw.length > MAX_FILE_ATTACHMENTS) throw new RemoteError(-32602, 'invalid_params: too many selections');
+  const validKinds = RACE_ARTIFACT_KINDS as readonly string[];
   return raw.map((item) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       throw new RemoteError(-32602, 'invalid_params: selections[]');
@@ -400,7 +339,7 @@ export function ingestSelections(deps: RpcDeps, raw: unknown): RaceArtifactSelec
     const id = str(o.id, 'selections[].id', 128);
     const raceId = str(o.raceId, 'selections[].raceId', 128);
     const rawKind = str(o.artifactKind, 'selections[].artifactKind', 32);
-    if (rawKind !== 'preJudge' && !(RACE_ARTIFACT_KINDS as readonly string[]).includes(rawKind)) {
+    if (rawKind !== 'preJudge' && !validKinds.includes(rawKind)) {
       throw new RemoteError(-32602, 'invalid_params: selections[].artifactKind');
     }
     const artifactKind = rawKind === 'preJudge' ? 'preJudge' : toSelectionArtifactKind(rawKind as RemoteRaceArtifactKind);

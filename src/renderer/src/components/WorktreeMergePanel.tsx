@@ -21,7 +21,6 @@ import type {
   WorktreeMergePrecheckEntry,
 } from '@shared/ipc';
 import { baseName } from '@shared/format';
-import { buildCommitPrompt, buildConflictResolutionPrompt } from '@shared/worktreeMergePrompt';
 import { parseWorktreeErrorBody, stripCodePrefix } from '@shared/worktreeMergeError';
 import { useChatStore } from '../store/chatStore';
 import { isLastWorktreeRef } from '../workspaceContext';
@@ -132,7 +131,6 @@ export default function WorktreeMergePanel(): JSX.Element | null {
   const meta = useChatStore((s) => (sessionId ? s.sessions.find((m) => m.id === sessionId) : undefined));
   const sessions = useChatStore((s) => s.sessions);
   const activeSessionId = useChatStore((s) => s.activeSessionId);
-  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const [data, setData] = useState<WorktreeMergePrecheck | null>(null);
   const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState<BusyKind | null>(null);
@@ -250,20 +248,26 @@ export default function WorktreeMergePanel(): JSX.Element | null {
    *  如会话已归档）时留在面板内显示错误。回合期错误由会话自身错误通道呈现。
    *  返回值 = 失败错误文案（null = 已成功 dispatch，含已关面板；调用方自行置错，
    *  避免被 refresh 的清 error 动作盖掉）。 */
-  const dispatchPrompt = async (sid: string, text: string, closeOnDispatch = false): Promise<string | null> => {
+  /** 通过主进程统一 `worktreeMergeDispatch` 组装 commit / conflict prompt 并投递，成功即关面板。 */
+  const dispatchMerge = async (
+    sid: string,
+    kind: 'commit' | 'conflict',
+    title?: string,
+  ): Promise<string | null> => {
     const store = useChatStore.getState();
     if (store.activeSessionId !== sid) store.selectSession(sid);
-    let failed: unknown = null;
-    void store.sendPromptTo(sid, text).catch((err) => {
-      failed = err;
+    try {
+      await window.cyberslots.worktreeMergeDispatch({
+        sessionId: sid,
+        kind,
+        ...(title?.trim() ? { title: title.trim() } : {}),
+      });
+      useChatStore.getState().closeWorktreeMerge();
+      return null;
+    } catch (err) {
       rlog.error('chat', 'worktree ai prompt dispatch failed', { sessionId: sid }, err);
-    });
-    if (!closeOnDispatch) return null;
-    // 让一拍微任务：同步段抛错（promise 创建时已 rejected）先落进上面的 catch。
-    await Promise.resolve();
-    if (failed) return errMsg(failed);
-    useChatStore.getState().closeWorktreeMerge();
-    return null;
+      return errMsg(err);
+    }
   };
 
   const doFinalize = async (forceCleanup?: boolean): Promise<void> => {
@@ -329,21 +333,11 @@ export default function WorktreeMergePanel(): JSX.Element | null {
         return;
       }
       if (mode === 'ai' && r.conflicted) {
-        const template = useChatStore.getState().settings?.worktreePrompts?.conflictResolve;
-        const prompts = r.entries
-          .filter((e) => e.status === 'conflicted')
-          .map((e) => {
-            const pre = data.entries.find((x) => x.sourceRepo === e.sourceRepo && x.branch === e.branch);
-            return buildConflictResolutionPrompt(
-              { branch: e.branch, baseBranch: pre?.baseBranch ?? '', path: pre?.path ?? e.sourceRepo, conflictFiles: e.conflictFiles ?? [] },
-              lang,
-              template,
-            );
-          });
+        const hasConflicted = r.entries.some((e) => e.status === 'conflicted');
         // dispatch 成功即关面板（回对话流看 AI 工作，MergeBar busy 态接管）；
         // 失败上常驻卡（store）——随后 refresh 只清 precheck 错误，闪失根治。
-        if (prompts.length > 0) {
-          const dispatchErr = await dispatchPrompt(sessionId, prompts.join('\n\n'), true);
+        if (hasConflicted) {
+          const dispatchErr = await dispatchMerge(sessionId, 'conflict');
           if (dispatchErr === null) return;
           setActionError(dispatchErr);
           await refresh(sessionId);
@@ -378,20 +372,18 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     }
   };
 
-  /** 脏阻断「让 AI 提交」：逐脏条目组 commit prompt 发到本会话；dispatch 成功
-   *  即关面板（回对话流看 AI 工作），失败留在面板显示错误。 */
+  /** 脏阻断「让 AI 提交」：交由主进程 worktreeMergeDispatch 统一拼 prompt 并投递；
+   *  dispatch 成功即关面板（回对话流看 AI 工作），失败留在面板显示错误。 */
   const doAiCommit = (): void => {
     if (!sessionId || !data) return;
     const dirtyEntries = data.entries.filter((e) => e.dirtyFiles.length > 0);
     if (dirtyEntries.length === 0) return;
-    const template = useChatStore.getState().settings?.worktreePrompts?.commit;
     // 自定义提交标题仅在单仓脏时生效（多仓各自语义不同，标题无法共用 → AI 自拟）。
-    const title = dirtyEntries.length === 1 ? commitTitle : '';
-    void dispatchPrompt(sessionId, dirtyEntries.map((e) => buildCommitPrompt({ path: e.path }, lang, template, title)).join('\n\n'), true)
-      .then((dispatchErr) => {
-        // 面板已关时不置错（dispatch 成功）；失败上常驻卡（store），面板重开仍在。
-        if (dispatchErr && useChatStore.getState().worktreeMergeSessionId) setActionError(dispatchErr);
-      });
+    const title = dirtyEntries.length === 1 ? commitTitle : undefined;
+    void dispatchMerge(sessionId, 'commit', title).then((dispatchErr) => {
+      // 面板已关时不置错（dispatch 成功）；失败上常驻卡（store），面板重开仍在。
+      if (dispatchErr && useChatStore.getState().worktreeMergeSessionId) setActionError(dispatchErr);
+    });
   };
 
   /** 脏阻断「立即提交」：程序直接 add -A + commit（固定纯 git 路径，不经引擎），

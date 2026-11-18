@@ -59,7 +59,6 @@ function makeRpc() {
     isDispatching: vi.fn(() => false),
     announceUser,
     prompt,
-    autoTitleRemote: vi.fn(),
   };
   const rpc = new RpcHandler({
     settings: {

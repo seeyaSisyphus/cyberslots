@@ -60,10 +60,16 @@ export function createDomainEventBus(): DomainEventBus {
   return {
     emit(event) {
       if (event.type === 'settings.changed') {
-        if (lastSettingsPair && lastSettingsPair.next === event.next && lastSettingsPair.before === event.before) {
-          return;
+        // 无 before（如技能落盘无法快照前值的幂等重推）不得按 next 同引用误吞；
+        // 仅在带 before 的同一次 settings.set 事务穿过 SettingsStore 与 UpdateSettingsService 时去重。
+        if (event.before !== undefined) {
+          if (lastSettingsPair && lastSettingsPair.next === event.next && lastSettingsPair.before === event.before) {
+            return;
+          }
+          lastSettingsPair = { next: event.next, before: event.before };
+        } else {
+          lastSettingsPair = undefined;
         }
-        lastSettingsPair = { next: event.next, before: event.before };
       }
       const typed = byType.get(event.type);
       if (typed && typed.size > 0) {

@@ -159,6 +159,8 @@ export const IPC = {
   worktreeMergeAbort: 'worktree:merge-abort',
   /** 合流收尾：ff 基分支 → 可选清理检出/分支 → 可选会话回源目录。 */
   worktreeMergeFinalize: 'worktree:merge-finalize',
+  /** 合流 AI 派发（主进程按模板组装 commit / conflict prompt 并投递）。 */
+  worktreeMergeDispatch: 'worktree:merge-dispatch',
   /** 轻量待合流汇总（只读）：全量 worktree 会话 ahead/merging，筛选用。 */
   worktreePendingSummary: 'worktree:pending-summary',
   /** 程序化快速提交：面板「立即提交」按钮（不经引擎的固定 git 路径）。 */
@@ -744,6 +746,19 @@ export interface WorktreeMergeFinalizeRequest {
   returnToSource: boolean;
 }
 
+/** 合流 AI 派发（主进程组装脏提交 / 冲突解决 prompt 并走 sessionPrompt 同链投递）。 */
+export interface WorktreeMergeDispatchRequest {
+  sessionId: string;
+  kind: 'commit' | 'conflict';
+  /** 自定义提交标题（仅 kind='commit' 且单个脏仓时注入）。 */
+  title?: string;
+}
+
+export interface WorktreeMergeDispatchResult {
+  accepted: true;
+  messageId: string;
+}
+
 export interface WorktreeMergeFinalizeEntry {
   sourceRepo: string;
   branch: string;
@@ -1288,6 +1303,7 @@ export type SkillProposalTargetOutcome =
 export type SkillProposalSaveFailureCode =
   | 'invalid-request'
   | 'manager-off'
+  | 'skill-manager-off'
   | 'message-not-found'
   | 'not-proposal'
   | 'not-completed'
@@ -1767,6 +1783,8 @@ export interface CyberSlotsApi {
   worktreeMergeAbort(sessionId: string): Promise<void>;
   /** 合流收尾：ff 基分支 + 可选清理 + 可选回源目录。 */
   worktreeMergeFinalize(req: WorktreeMergeFinalizeRequest): Promise<WorktreeMergeFinalizeResult>;
+  /** 合流 AI 派发：由主进程组装 commit / conflict 提示词并投递。 */
+  worktreeMergeDispatch(req: WorktreeMergeDispatchRequest): Promise<WorktreeMergeDispatchResult>;
   /** 轻量待合流汇总（只读）：全量未归档 worktree 会话的 ahead/merging。 */
   worktreePendingSummary(): Promise<WorktreePendingSummary>;
   /** 程序化快速提交（「立即提交」）：固定纯 git 路径，不经引擎。 */

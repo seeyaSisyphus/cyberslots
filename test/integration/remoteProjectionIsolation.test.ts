@@ -142,6 +142,36 @@ describe('remoteProjectionIsolation — Phase 0 领域事件与设置投影隔�
     const brokenPatch = { sessionId: 's1', modelLabel: undefined as string | undefined };
     const brokenWire = JSON.parse(JSON.stringify(brokenPatch)) as Record<string, unknown>;
     expect(Object.hasOwn(brokenWire, 'modelLabel')).toBe(false);
+
+    // 验证 RemoteService.push 对 partial session.runtime 中的 undefined 清空字段自动转显式 null
+    const dir = mkdtempSync(join(tmpdir(), 'cs-wire-null-'));
+    dirs.push(dir);
+    const settings = new SettingsStore(dir);
+    const svc = new RemoteService(
+      {
+        settings,
+        sessions: {
+          list: () => [],
+          runtimeSnapshotFor: () => undefined,
+          backgroundCountsFor: () => ({ alive: 0, pending: 0 }),
+          shadowRefusalFor: () => null,
+          usageSnapshotFor: () => undefined,
+        } as unknown as RemoteServiceDeps['sessions'],
+        notifications: { list: () => [], markReadForRequest: vi.fn() } as unknown as RemoteServiceDeps['notifications'],
+        cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
+      },
+      () => undefined,
+    );
+    const rawFrames: unknown[] = [];
+    (svc as unknown as { conns: Map<string, unknown> }).conns.set('c1', {
+      authed: true,
+      rawConnId: 'r1',
+      leg: { sendRaw: (frame: unknown) => rawFrames.push(frame) },
+    });
+    svc.push('session.runtime', { sessionId: 's1', partial: true, runtime: { retry: undefined } });
+    expect(rawFrames).toHaveLength(1);
+    const wireText = JSON.stringify(rawFrames[0]);
+    expect(wireText).toContain('"retry":null');
   });
 
   it('isRemoteVisible vs isRemoteEventVisible 策略分流 + domainEvents 同步同帧派发', () => {

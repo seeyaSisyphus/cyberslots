@@ -87,7 +87,7 @@ import type { LanRelayService } from './lanRelay';
 import { ApprovalTracker } from './approvalTracker';
 import { toSessionSummary, pickQueueAttachmentFields, pickQueueSelectionFields } from './settingsProjection';
 import { readRemoteBackgroundCounts, readRemoteRuntimeSnapshot } from './sessionRuntimeMirror';
-import { applySettingsChangedProjection } from './RemoteProjectionSubscriber';
+import { applySettingsChangedProjection, sanitizeIncrementalWirePatch, wireClearField } from './RemoteProjectionSubscriber';
 import { RpcHandler, MAX_SEND_TEXT_CHARS, REMOTE_TERMINAL_PREFIX, type RpcCtx } from './rpcHandler';
 import { WebPushService } from './webPushService';
 import type { DirectUsageRecorder } from '../usage/directUsage';
@@ -904,9 +904,10 @@ export class RemoteService {
    *  conn=undefined 广播（那会把业务事件漏给未认证 conn、且随在线 conn 数重复
    *  送达；多归下各腿 client 也需各自精确送达）。 */
   push(method: string, params: unknown): void {
+    const payload = sanitizeIncrementalWirePatch(method, params);
     for (const conn of this.conns.values()) {
       if (!conn.authed || !conn.leg || conn.rawConnId === undefined) continue;
-      conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc: { jsonrpc: '2.0', method, params } });
+      conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc: { jsonrpc: '2.0', method, params: payload } });
     }
   }
 
@@ -914,7 +915,8 @@ export class RemoteService {
   pushTo(connId: string, method: string, params: unknown): void {
     const conn = this.conns.get(connId);
     if (!conn?.authed || !conn.leg || conn.rawConnId === undefined) return;
-    conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc: { jsonrpc: '2.0', method, params } });
+    const payload = sanitizeIncrementalWirePatch(method, params);
+    conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc: { jsonrpc: '2.0', method, params: payload } });
   }
 
   /** 画面帧二进制单播（去 base64 税）：仅声明 binary 能力的订阅 conn 走此路
@@ -1264,7 +1266,7 @@ export class RemoteService {
     if (meta && isRemoteVisible(meta)) {
       this.push('session.runtime', {
         sessionId,
-        runtime: { retry: null },
+        runtime: wireClearField('retry'),
         partial: true,
         ...this.nextRuntimeSeq(sessionId),
       });

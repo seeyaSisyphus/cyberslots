@@ -1,273 +1,119 @@
 /**
  * rpcWorktreeFsHandlers — 工作区、Worktree 合流与只读/受限写文件系统远端 RPC。
  */
-import { randomUUID } from 'node:crypto';
-import { normalize, relative, resolve } from 'node:path';
+import { relative, resolve } from 'node:path';
 import { stat } from 'node:fs/promises';
 import type { WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
-import type { AppSettings, SessionMeta } from '@shared/types';
-import { isRemoteVisible, pathBaseName, pathKey, sessionProjectKey, type RemoteFsListing, type RemoteFsTreeResult, type RemoteFsResolveResult, type RemoteFileContent, type RemoteGitStatusResult, type RemoteGitBaseContent, type RemoteSessionChangeDiff, type RemoteSessionChangeEntry, type RemoteUndoPreview, type RemoteUndoResult, type RemoteProjectEntry, type RemoteSessionWorkspaceUpdateResult, type RemoteWorkspaceCreateResult, type RemoteWorkspaceEntry, type WorktreeMergePrecheckRpcResult, type WorktreePendingSummary, type WorktreeQuickCommitResult } from '@shared/remote';
-import { computeFamilyTimestamps } from '@shared/sessionFamily';
-import { sharesWorktree, WorktreeError, worktreeService } from '../worktree/WorktreeService';
-import { buildCommitPrompt, buildConflictResolutionPrompt } from '@shared/worktreeMergePrompt';
+import type { SessionMeta } from '@shared/types';
+import { isRemoteVisible, type RemoteFsListing, type RemoteFsTreeResult, type RemoteFsResolveResult, type RemoteFileContent, type RemoteGitStatusResult, type RemoteGitBaseContent, type RemoteSessionChangeDiff, type RemoteSessionChangeEntry, type RemoteUndoPreview, type RemoteUndoResult, type RemoteProjectEntry, type RemoteSessionWorkspaceUpdateResult, type RemoteWorkspaceCreateResult, type RemoteWorkspaceEntry, type WorktreeMergePrecheckRpcResult, type WorktreePendingSummary, type WorktreeQuickCommitResult } from '@shared/remote';
+import type { ApplicationServices } from '../composition/application';
 import { log } from '../log/logger';
 import { RemoteError } from './deviceRegistry';
 import { collectUndoAttachments } from './attachmentStore';
 import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, pathExists, readFilePreview, resolveWorkspaceFile, resolveWorkspaceFileInRoots, writeFileChecked } from '../fs/fsService';
 import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
-import { listDirs, listRoots, listStart } from '../fs/browse';
 import { DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, resolveRemoteSessionPath, resolveSessionFs, sessionRootsOf } from './remoteFs';
 import { toRemoteWorkspaceEntry, toSafeMeta, toSessionSummary } from './settingsProjection';
-import { SCOPE, type RpcCtx, requireRemoteSession, assertNotUndoing, str, type RpcDeps } from './rpcShared';
+import { SCOPE, type RpcCtx, requireRemoteSession, assertNotUndoing, str, type RpcDeps, wrapAppRpc } from './rpcShared';
 
 export interface RpcWorktreeFsHost {
   readonly deps: RpcDeps;
-  sessionSend(params: Record<string, unknown>, ctx: RpcCtx): Promise<{ accepted: true; messageId: string }>;
-  emitSettingsChanged(next: AppSettings, before?: AppSettings): void;
+  readonly apps: ApplicationServices;
 }
 
-/** 已有项目列表（桌面 NewSessionView useProjects 同口径：work 会话按
- *  项目分组键去重，排除已归属工作区者，按最近使用排序）。 */
 export function projectList(host: RpcWorktreeFsHost): RemoteProjectEntry[] {
-  const wsIds = new Set(host.deps.settings.get().workspaces.map((w) => w.id));
-  const metas = host.deps.sessions.list();
-  // 项目排序时间用家族时间戳（分支活动 = 项目最近使用），与桌面 NewSessionView 同口径。
-  const familyTimes = host.deps.sessions.derivedFamilyTimestamps?.(metas) ?? computeFamilyTimestamps(metas);
-  const byKey = new Map<string, { cwd: string; latest: number }>();
-  for (const s of metas) {
-    if (!isRemoteVisible(s)) continue;
-    if (s.chatMode !== 'work') continue;
-    if (s.workspaceId && wsIds.has(s.workspaceId)) continue;
-    // worktree 会话归源仓库主工作区根（不暴露 userData 隔离检出，与桌面 NewSessionView 同口径）
-    const raw = sessionProjectKey(s);
-    if (!raw) continue;
-    const k = pathKey(raw);
-    // 剥尾分隔符后为空只可能是 POSIX 根（'/'）：回退原路径，别把项目名丢成空串。
-    const normalizedCwd = normalize(raw).replace(/[\\/]+$/, '') || raw;
-    const slot = byKey.get(k) ?? { cwd: normalizedCwd, latest: 0 };
-    slot.latest = Math.max(slot.latest, familyTimes.get(s.id) ?? s.updatedAt);
-    byKey.set(k, slot);
-  }
-  return [...byKey.values()]
-    .sort((a, b) => b.latest - a.latest)
-    .map((v) => ({ cwd: v.cwd, name: pathBaseName(v.cwd) || v.cwd }));
+  return host.apps.workspaceCatalog.projectList();
 }
 
-/** worktree 开关可用性预查（手机端创建流）：cwd 项目 / workspaceId 工作区二选一。 */
 export async function worktreeInspectRpc(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<WorktreeInspectResult> {
-  const cwd = typeof params.cwd === 'string' ? params.cwd.trim() : '';
-  const workspaceId = typeof params.workspaceId === 'string' ? params.workspaceId : '';
-  const ws = workspaceId ? host.deps.settings.get().workspaces.find((w) => w.id === workspaceId) : undefined;
-  const folders = ws ? ws.folders : cwd && cwd.length <= 1024 && !cwd.includes('\0') ? [cwd] : [];
-  return worktreeService.inspect(folders);
+  const cwd = typeof params.cwd === 'string' ? params.cwd.trim() : undefined;
+  const workspaceId = typeof params.workspaceId === 'string' ? params.workspaceId : undefined;
+  return wrapAppRpc(() => host.apps.worktree.inspect({ cwd, workspaceId }));
 }
 
 // ---------------------------------------------------------- worktree 合流（手机端面板）
 // 全部包 SessionManager.worktreeMerge* 编排（忙闸/末引用卡口/反映射热重启继承），
 // 本层只做可见性守卫、参数校验、WorktreeError → 可读 message 透传。
 
-/** 合流 RPC 公共守卫：远程可见 + 是 worktree 会话（否则按参数错误处理）。 */
-export function requireWorktreeSession(host: RpcWorktreeFsHost, params: Record<string, unknown>): SessionMeta {
-  const meta = requireRemoteSession(host.deps.sessions, params.sessionId);
-  if (!meta.worktree) throw new RemoteError(-32602, 'not a worktree session');
-  return meta;
-}
-
-/** 忙闸镜像 assertIdleForWorktreeOps（执行中/启动中/派发中拒绝）——显式预检映射
- *  4009，手机端据 code 置灰/提示；不预检则 SessionManager 抛的普通错误会被掩码成
- *  -32603，手机端无法区分「忙」与「真失败」。 */
-export function assertRemoteIdleForMerge(host: RpcWorktreeFsHost, meta: SessionMeta): void {
-  if (meta.status === 'running' || meta.status === 'awaiting' || meta.status === 'starting') throw new RemoteError(4009, 'busy');
-  if (host.deps.sessions.isDispatching(meta.id)) throw new RemoteError(4009, 'busy');
-}
-
-/** WorktreeError 的 message 已经 L() 双语化（含 WORKTREE_ 前缀归因），透传给手机端
- *  行内展示；其余错误原样抛（remoteService 统一掩码 -32603）。 */
-export function rethrowWorktreeError(err: unknown): never {
-  throw err instanceof WorktreeError ? new RemoteError(-32603, err.message.slice(0, 160)) : err;
-}
-
-/** worktree.mergePrecheck：预检 + lastRef（末引用 = 无其它会话共享同一隔离检出，
- *  手机端 cleanup 勾选态数据源；SessionSummary 无条目细节算不了）。 */
 export async function worktreeMergePrecheckRpc(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<WorktreeMergePrecheckRpcResult> {
-  const meta = requireRemoteSession(host.deps.sessions, params.sessionId);
-  if (!meta.worktree) return { precheck: null, lastRef: false };
-  const precheck = await host.deps.sessions.worktreeMergePrecheck(meta.id);
-  const lastRef = !host.deps.sessions.list().some((x) => x.id !== meta.id && sharesWorktree(x.worktree, meta.worktree));
-  return { precheck, lastRef };
+  const sessionId = str(params.sessionId, 'sessionId', 128);
+  return wrapAppRpc(() => host.apps.worktree.precheck(sessionId, { enforceRemoteVisible: true }));
 }
 
-/** worktree.mergeApply：隔离区内 merge 基分支（冲突留在隔离区）。 */
 export async function worktreeMergeApplyRpc(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<WorktreeMergeApplyResult> {
-  const meta = requireWorktreeSession(host, params);
-  assertRemoteIdleForMerge(host, meta);
-  try {
-    return await host.deps.sessions.worktreeMergeApply(meta.id);
-  } catch (err) {
-    rethrowWorktreeError(err);
-  }
+  const sessionId = str(params.sessionId, 'sessionId', 128);
+  return wrapAppRpc(() => host.apps.worktree.mergeApply(sessionId, { enforceRemoteVisible: true }));
 }
 
-/** worktree.mergeAbort：放弃进行中的合并（非 worktree 会话静默，镜像桌面）。 */
 export async function worktreeMergeAbortRpc(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<Record<string, never>> {
-  const meta = requireRemoteSession(host.deps.sessions, params.sessionId);
-  if (!meta.worktree) return {};
-  assertRemoteIdleForMerge(host, meta);
-  try {
-    await host.deps.sessions.worktreeMergeAbort(meta.id);
-  } catch (err) {
-    rethrowWorktreeError(err);
-  }
+  const sessionId = str(params.sessionId, 'sessionId', 128);
+  await wrapAppRpc(() => host.apps.worktree.mergeAbort(sessionId, { enforceRemoteVisible: true }));
   return {};
 }
 
-/** worktree.mergeFinalize：原子 ff 基分支 + 可选清理回源（cleanup 与 returnToSource
- *  同真由 SessionManager 硬卡口）。成功后显式补推 session.updated —— 冷会话无引擎
- *  热重启、系统公告也不发事件，不补推手机端徽标/cwd 刷新要等下次全量对账。 */
 export async function worktreeMergeFinalizeRpc(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<WorktreeMergeFinalizeResult> {
-  const meta = requireWorktreeSession(host, params);
-  assertRemoteIdleForMerge(host, meta);
+  const sessionId = str(params.sessionId, 'sessionId', 128);
   const cleanup = params.cleanup === true;
-  let result: WorktreeMergeFinalizeResult;
-  try {
-    result = await host.deps.sessions.worktreeMergeFinalize({ sessionId: meta.id, cleanup, returnToSource: cleanup });
-  } catch (err) {
-    rethrowWorktreeError(err);
-  }
+  const result = await wrapAppRpc(() =>
+    host.apps.worktree.mergeFinalize({ sessionId, cleanup, returnToSource: cleanup }, { enforceRemoteVisible: true }),
+  );
   if (result.ok) {
-    host.deps.sessions.notifyMetasChanged();
-    const fresh = host.deps.sessions.list().find((x) => x.id === meta.id);
+    const fresh = host.deps.sessions.list().find((x) => x.id === sessionId);
     if (fresh && isRemoteVisible(fresh)) host.deps.service.push('session.updated', toSessionSummary(fresh));
-    log.info(SCOPE, 'worktree merge finalized via remote', { sessionId: meta.id, cleanup, returned: result.returned });
+    log.info(SCOPE, 'worktree merge finalized via remote', { sessionId, cleanup, returned: result.returned });
   }
   return result;
 }
 
-/** worktree.pendingSummary：全量轻量待合流汇总（手机端首页「仅看待合流」筛选
- *  数据源）。按 isRemoteVisible 白名单过滤，隐藏会话不出现在表里。 */
 export async function worktreePendingSummaryRpc(host: RpcWorktreeFsHost, ctx: RpcCtx): Promise<WorktreePendingSummary> {
   const t0 = Date.now();
-  const all = await host.deps.sessions.worktreePendingSummary();
-  const probeMs = Date.now() - t0;
-  const t1 = Date.now();
-  const visible = new Set(host.deps.sessions.list().filter(isRemoteVisible).map((m) => m.id));
-  const filtered = Object.fromEntries(Object.entries(all).filter(([id]) => visible.has(id)));
-  // 成因：探测了几个 worktree 会话（= 几组 git 进程）、探测阶段花了多久、
-  // 返回几条（手机端只关心可见的）。这条是 7.8s 那类调用唯一能自证的口径。
-  ctx.diag = { worktrees: Object.keys(all).length, visible: Object.keys(filtered).length, probeMs, filterMs: Date.now() - t1 };
+  const filtered = await wrapAppRpc(() => host.apps.worktree.pendingSummary({ remoteVisibleOnly: true }));
+  ctx.diag = { visible: Object.keys(filtered).length, totalMs: Date.now() - t0 };
   return filtered;
 }
 
-/** worktree.quickCommit：程序化快速提交（手机端抽屉「立即提交」）。 */
 export async function worktreeQuickCommitRpc(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<WorktreeQuickCommitResult> {
-  const meta = requireWorktreeSession(host, params);
-  assertRemoteIdleForMerge(host, meta);
+  const sessionId = str(params.sessionId, 'sessionId', 128);
   const title = typeof params.title === 'string' ? str(params.title, 'title', 200).trim() : '';
-  if (!title) throw new RemoteError(-32602, 'invalid_params: title');
-  try {
-    return await host.deps.sessions.worktreeQuickCommit({ sessionId: meta.id, title });
-  } catch (err) {
-    rethrowWorktreeError(err);
-  }
+  return wrapAppRpc(() => host.apps.worktree.quickCommit({ sessionId, title }, { enforceRemoteVisible: true }));
 }
 
-/** worktree.mergeDispatch：主进程构建 AI 派发提示词（提交脏仓 / 解决冲突）并经
- *  sessionSend 同链路投递——模板（settings.worktreePrompts）与语言留在桌面单边，
- *  手机端零提示词拷贝。busy 由 sessionSend 自守（4009 → 手机端转排队语义）。 */
-export async function worktreeMergeDispatchRpc(host: RpcWorktreeFsHost, params: Record<string, unknown>, ctx: RpcCtx): Promise<{ accepted: true; messageId: string }> {
-  const meta = requireWorktreeSession(host, params);
-  const kind = params.kind === 'commit' || params.kind === 'conflict' ? params.kind : null;
-  if (!kind) throw new RemoteError(-32602, 'invalid_params: kind');
+export async function worktreeMergeDispatchRpc(host: RpcWorktreeFsHost, params: Record<string, unknown>, _ctx: RpcCtx): Promise<{ accepted: true; messageId: string }> {
+  const sessionId = str(params.sessionId, 'sessionId', 128);
+  const kind = params.kind as 'commit' | 'conflict';
   const title = typeof params.title === 'string' && params.title.trim() ? str(params.title, 'title', 200).trim() : undefined;
-  const precheck = await host.deps.sessions.worktreeMergePrecheck(meta.id);
-  if (!precheck) throw new RemoteError(-32602, 'not a worktree session');
-  const settings = host.deps.settings.get();
-  const prompts: string[] =
-    kind === 'commit'
-      ? precheck.entries
-          .filter((e) => e.dirtyFiles.length > 0)
-          .map((e, _i, dirty) =>
-            // 自定义标题仅单脏仓注入（多仓语义不同无法共用，同桌面面板口径）。
-            buildCommitPrompt({ path: e.path }, settings.language, settings.worktreePrompts?.commit, dirty.length === 1 ? title : undefined),
-          )
-      : precheck.entries
-          .filter((e) => e.mergeInProgress)
-          .map((e) =>
-            buildConflictResolutionPrompt(
-              { branch: e.branch, baseBranch: e.baseBranch, path: e.path, conflictFiles: e.unresolvedFiles },
-              settings.language,
-              settings.worktreePrompts?.conflictResolve,
-            ),
-          );
-  if (prompts.length === 0) throw new RemoteError(-32602, kind === 'commit' ? 'no dirty entries' : 'no merge in progress');
-  log.info(SCOPE, 'worktree merge dispatch via remote', { sessionId: meta.id, kind, entries: prompts.length });
-  return host.sessionSend({ sessionId: meta.id, text: prompts.join('\n\n'), nonce: randomUUID() }, ctx);
+  return wrapAppRpc(() =>
+    host.apps.worktree.mergeDispatch({ sessionId, kind, ...(title ? { title } : {}) }, { enforceRemoteVisible: true }),
+  );
 }
 
-/** 已有工作区列表（只给名称、目录数与成员**显示名**；绝对路径不外发）。 */
 export function workspaceList(host: RpcWorktreeFsHost): RemoteWorkspaceEntry[] {
-  return host.deps.settings.get().workspaces.map(toRemoteWorkspaceEntry);
+  return host.apps.workspaceCatalog.workspaceList().map(toRemoteWorkspaceEntry);
 }
 
-/** workspace.create：手机端新建命名多目录工作区。
- *  只做结构校验；嵌套目录 / 路径规范化 / 重复集合复用等业务规则全部
- *  委托 SessionManager.workspaceCreate（桌面 WorkspaceDialog 同入口）。 */
 export async function workspaceCreate(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<RemoteWorkspaceCreateResult> {
-  let name = '';
+  let name: string | undefined;
   if (params.name !== undefined && params.name !== null) {
     if (typeof params.name !== 'string') throw new RemoteError(-32602, 'invalid_params: name');
-    name = params.name.trim().slice(0, 80);
+    name = params.name;
   }
   if (!Array.isArray(params.folders)) throw new RemoteError(-32602, 'invalid_params: folders');
-  if (params.folders.length < 2) throw new RemoteError(-32602, 'invalid_params: folders_min');
-  if (params.folders.length > 32) throw new RemoteError(-32602, 'invalid_params: too many folders');
-  const folders = params.folders.map((raw) => {
-    const path = str(raw, 'folders[]', 1024);
-    if (path.includes('\0')) throw new RemoteError(-32602, 'invalid_params: folders[]');
-    return path;
-  });
-  const before = host.deps.settings.get();
-  try {
-    const r = await host.deps.sessions.workspaceCreate({ name, folders });
-    log.info(SCOPE, 'workspace created via remote', { workspaceId: r.workspace.id, reused: r.reused, folderCount: r.workspace.folders.length });
-    // 新实体落库 → 立刻广播设置快照：桌面侧栏必须当场拿到新 workspaceId，
-    // 否则手机端建的会话因 wsIds 匹配不上被降级归进 Projects、自定义名字消失。
-    if (r.settings !== before) host.emitSettingsChanged(r.settings, before);
-    return {
-      workspace: toRemoteWorkspaceEntry(r.workspace),
-      reused: r.reused,
-    };
-  } catch (err) {
-    throw new RemoteError(-32603, (err instanceof Error ? err.message : String(err)).slice(0, 160));
-  }
+  const folders = params.folders.map((raw) => str(raw, 'folders[]', 1024));
+  const r = await wrapAppRpc(() => host.apps.workspaceCatalog.workspaceCreate({ name, folders }));
+  return { workspace: toRemoteWorkspaceEntry(r.workspace), reused: r.reused };
 }
 
-/** workspace.rename：手机端重命名工作区实体（桌面侧栏同入口 workspaceRename）。
- *  实体不存在 → 4004（前端据此提示已被移除并刷新列表，而不是笼统的「失败」）。 */
 export async function workspaceRename(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<RemoteWorkspaceEntry> {
   const id = str(params.id, 'id', 128);
-  const name = str(params.name, 'name', 80).trim();
-  if (!name) throw new RemoteError(-32602, 'invalid_params: name');
-  const before = host.deps.settings.get();
-  if (!before.workspaces.some((w) => w.id === id)) throw new RemoteError(4004, 'workspace_not_found');
-  try {
-    const r = await host.deps.sessions.workspaceRename(id, name);
-    log.info(SCOPE, 'workspace renamed via remote', { workspaceId: id });
-    if (r.settings !== before) host.emitSettingsChanged(r.settings, before);
-    return toRemoteWorkspaceEntry(r.workspace);
-  } catch (err) {
-    throw new RemoteError(-32603, (err instanceof Error ? err.message : String(err)).slice(0, 160));
-  }
+  const name = str(params.name, 'name', 80);
+  const r = await wrapAppRpc(() => host.apps.workspaceCatalog.workspaceRename(id, name));
+  return toRemoteWorkspaceEntry(r.workspace);
 }
 
-/** fs.browse：手机端目录浏览器。缺省 path = 「起始位置」设置的默认起点（主目录 ~ / 根层），
- *  跟随桌面端设置；path '' = 显式回根层（根层按钮不随设置漂移）。
- *  只读列子目录，错误映射为 -32602 + 原因码（dir_not_found / dir_unavailable）。 */
 export async function fsBrowse(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<RemoteFsListing> {
   const raw = params.path;
-  if (raw === undefined || raw === null) return listStart(host.deps.settings.get().folderPickerStart);
-  if (raw === '') return listRoots();
-  return listDirs(str(raw, 'path', 1024));
+  const p = raw === undefined || raw === null ? undefined : raw === '' ? '' : str(raw, 'path', 1024);
+  return wrapAppRpc(() => host.apps.workspaceCatalog.browse(p));
 }
 
 /**
@@ -540,20 +386,18 @@ export async function sessionWorkspaceUpdate(host: RpcWorktreeFsHost, params: Re
   }
   const activeCwd = typeof params.activeCwd === 'string' && params.activeCwd.trim() ? params.activeCwd.trim().slice(0, 1024) : undefined;
   const workspaceId = typeof params.workspaceId === 'string' && params.workspaceId ? params.workspaceId.slice(0, 128) : undefined;
-  const before = host.deps.settings.get();
-  try {
-    const r = await host.deps.sessions.sessionWorkspaceUpdate({ sessionId: meta.id, ...(members !== undefined ? { members } : {}), ...(activeCwd ? { activeCwd } : {}), ...(workspaceId ? { workspaceId } : {}) });
-    log.info(SCOPE, 'session workspace updated via remote', { sessionId: meta.id, ambiguous: !!r.ambiguous, untrusted: !!r.untrusted });
-    // 目录集合变更可能新落一个工作区实体（指纹未命中）→ 与 workspace.create 同口径
-    // 广播，让桌面侧栏 / 其它手机端立刻拿到新实体（否则同样被降级成项目分组）。
-    if (r.settings !== before) host.emitSettingsChanged(r.settings, before);
-    return {
-      meta: toSafeMeta(r.meta),
-      ...(r.ambiguous ? { ambiguous: r.ambiguous.map(toRemoteWorkspaceEntry) } : {}),
-      ...(r.untrusted ? { untrusted: r.untrusted } : {}),
-    };
-  } catch (err) {
-    // 桌面该路径抛普通 Error（纯聊天会话/至少一个目录等）：转可读 RPC 错误。
-    throw new RemoteError(-32603, (err instanceof Error ? err.message : String(err)).slice(0, 120));
-  }
+  const r = await wrapAppRpc(() =>
+    host.apps.workspaceCatalog.sessionWorkspaceUpdate({
+      sessionId: meta.id,
+      ...(members !== undefined ? { members } : {}),
+      ...(activeCwd ? { activeCwd } : {}),
+      ...(workspaceId ? { workspaceId } : {}),
+    }),
+  );
+  log.info(SCOPE, 'session workspace updated via remote', { sessionId: meta.id, ambiguous: !!r.ambiguous, untrusted: !!r.untrusted });
+  return {
+    meta: toSafeMeta(r.meta),
+    ...(r.ambiguous ? { ambiguous: r.ambiguous.map(toRemoteWorkspaceEntry) } : {}),
+    ...(r.untrusted ? { untrusted: r.untrusted } : {}),
+  };
 }

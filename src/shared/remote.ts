@@ -1595,14 +1595,15 @@ export interface WorktreeMergePrecheckRpcResult {
 
 /** worktree.mergeDispatch 请求：主进程按 settings.worktreePrompts 模板 + 语言
  *  构建 AI 派发提示词（提交脏仓 / 解决冲突），经 session.send 同链路投递。 */
-export interface WorktreeMergeDispatchRequest {
-  sessionId: string;
-  kind: 'commit' | 'conflict';
-  /** 自定义提交标题（仅 kind='commit' 且单个脏仓时注入，同桌面面板口径）。 */
-  title?: string;
-}
-
-export type { WorktreeMergeApplyResult, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreePendingSummary, WorktreeQuickCommitResult } from './ipc';
+export type {
+  WorktreeMergeApplyResult,
+  WorktreeMergeDispatchRequest,
+  WorktreeMergeDispatchResult,
+  WorktreeMergeFinalizeResult,
+  WorktreeMergePrecheck,
+  WorktreePendingSummary,
+  WorktreeQuickCommitResult,
+} from './ipc';
 
 export interface PublicSettings {
   themeMode: string;

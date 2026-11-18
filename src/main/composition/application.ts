@@ -1,43 +1,120 @@
 /**
- * composition — 应用服务层的唯一装配点。
+ * composition/application — 跨端应用层唯一组装根（Commit 1.5 / 2.1）。
  *
- * 传输层（桌面 `ipc.ts` / 手机 `remote/**`）只消费 `ApplicationServices`，业务逻辑
- * 收口在 `src/main/app/**`（D9：应用层不得反向依赖传输层）。任何入口都必须经本工厂
- * 取实例：各自 `new` 一份服务会让双端行为再次分叉（这正是本次收口要消灭的形态）。
+ * 两条传输入口（桌面 `registerIpc` 与手机 `RemoteService`）消费同一份 `ApplicationServices`
+ * 实例，从而在同一进程内保持会话状态、设置广播、派发护栏、Worktree 合流与目录列表的
+ * 完全同源。单元测试在未传入 `application` 时可通过同一工厂按需组装隔离实例。
  *
- * 生产入口 `src/main/index.ts` 在 sessions/cron/race 就绪后创建一次并显式注入；
- * 测试或容错构造路径缺省时也回调本工厂，不得复制业务逻辑。
+ * 注意 D6 约束：本模块只依赖 `../app/*`，绝不直接 import `../cron/*` 或 `../race/*`。
  */
 
-import type { DomainEventBus } from '../app/domainEventBus';
-import { UpdateSettingsService, type UpdateSettingsDeps } from '../app/updateSettings';
+import { CronAppService, type CronAppDeps } from '../app/cronApp';
+import { createDomainEventBus, type DomainEventBus } from '../app/domainEventBus';
+import { RaceControlAppService, type RaceControlAppDeps } from '../app/raceControl';
+import { SessionDispatchAppService, type SessionDispatchDeps } from '../app/sessionDispatch';
 import { SessionLifecycleService, type SessionLifecycleDeps } from '../app/sessionLifecycle';
+import { SkillProposalAppService, type SkillProposalDeps } from '../app/skillProposal';
+import { SubagentRoleAppService, type SubagentRoleAppDeps } from '../app/subagentRole';
+import { UpdateSettingsService, type UpdateSettingsDeps } from '../app/updateSettings';
+import { WorkspaceCatalogAppService, type WorkspaceCatalogDeps } from '../app/workspaceCatalog';
+import { WorktreeAppService, type WorktreeAppDeps } from '../app/worktreeApp';
 
-/** 应用服务的构造依赖（只放应用层认识的能力；传输层对象一律不进）。 */
-export interface ApplicationDeps extends Omit<UpdateSettingsDeps, 'sessions'>, Omit<SessionLifecycleDeps, 'sessions'> {
-  sessions: UpdateSettingsDeps['sessions'] & SessionLifecycleDeps['sessions'];
+export interface ApplicationDeps extends Omit<UpdateSettingsDeps, 'sessions'>, Omit<SessionLifecycleDeps, 'sessions' | 'cron'> {
+  sessions: UpdateSettingsDeps['sessions'] &
+    SessionLifecycleDeps['sessions'] &
+    SessionDispatchDeps['sessions'] &
+    SkillProposalDeps['sessions'] &
+    WorktreeAppDeps['sessions'] &
+    WorkspaceCatalogDeps['sessions'] &
+    SubagentRoleAppDeps['sessions'];
+  cron?: CronAppDeps['cron'] & SessionLifecycleDeps['cron'];
+  race?: RaceControlAppDeps['race'] & SessionLifecycleDeps['race'];
   domainEvents?: Pick<DomainEventBus, 'emit'>;
+  skillService?: SkillProposalDeps['skillService'];
+  managedSkillsRoot?: SkillProposalDeps['managedSkillsRoot'];
+  worktree?: WorktreeAppDeps['worktree'];
+  directUsage?: SessionDispatchDeps['directUsage'];
+  xagent?: SessionDispatchDeps['xagent'];
+  cronAttachRail?: SessionDispatchDeps['cronAttachRail'];
+  cronHelpers?: CronAppDeps['cronHelpers'];
+  trust?: RaceControlAppDeps['trust'];
 }
 
 export interface ApplicationServices {
-  /** 设置写入：桌面 `settingsSet` 与手机 `settings.update` 共用。 */
   readonly settings: UpdateSettingsService;
-  /** 会话归档 / 删除级联：桌面 IPC 与手机 RPC 共用。 */
   readonly sessionLifecycle: SessionLifecycleService;
+  readonly sessionDispatch: SessionDispatchAppService;
+  readonly skillProposal: SkillProposalAppService;
+  readonly worktree: WorktreeAppService;
+  readonly workspaceCatalog: WorkspaceCatalogAppService;
+  readonly cron: CronAppService;
+  readonly subagentRole: SubagentRoleAppService;
+  readonly raceControl: RaceControlAppService;
 }
 
 export function createApplicationServices(deps: ApplicationDeps): ApplicationServices {
+  const domainEvents = deps.domainEvents ?? createDomainEventBus();
+  const settings = new UpdateSettingsService({
+    settings: deps.settings,
+    sessions: deps.sessions,
+    domainEvents,
+  });
+  const sessionLifecycle = new SessionLifecycleService({
+    sessions: deps.sessions,
+    cron: deps.cron as SessionLifecycleDeps['cron'],
+    race: deps.race as SessionLifecycleDeps['race'],
+    notifications: deps.notifications,
+  });
+  const sessionDispatch = new SessionDispatchAppService({
+    sessions: deps.sessions,
+    settings: deps.settings,
+    directUsage: deps.directUsage,
+    xagent: deps.xagent,
+    notifications: deps.notifications,
+    cronAttachRail: deps.cronAttachRail,
+    domainEvents,
+  });
+  const skillProposal = new SkillProposalAppService({
+    settings: deps.settings,
+    sessions: deps.sessions,
+    skillService: deps.skillService,
+    managedSkillsRoot: deps.managedSkillsRoot,
+    domainEvents,
+  });
+  const worktree = new WorktreeAppService({
+    sessions: deps.sessions,
+    settings: deps.settings,
+    worktree: deps.worktree,
+    dispatchPrompt: (input) => sessionDispatch.dispatchAsync(input),
+  });
+  const workspaceCatalog = new WorkspaceCatalogAppService({
+    sessions: deps.sessions,
+    settings: deps.settings,
+    domainEvents,
+  });
+  const cron = new CronAppService({
+    cron: deps.cron as CronAppDeps['cron'],
+    sessions: deps.sessions,
+    settings: deps.settings,
+    cronHelpers: deps.cronHelpers,
+  });
+  const subagentRole = new SubagentRoleAppService({
+    sessions: deps.sessions,
+    settings: deps.settings,
+  });
+  const raceControl = new RaceControlAppService({
+    race: deps.race,
+    trust: deps.trust,
+  });
   return {
-    settings: new UpdateSettingsService({
-      settings: deps.settings,
-      sessions: deps.sessions,
-      ...(deps.domainEvents ? { domainEvents: deps.domainEvents } : {}),
-    }),
-    sessionLifecycle: new SessionLifecycleService({
-      sessions: deps.sessions,
-      cron: deps.cron,
-      ...(deps.race ? { race: deps.race } : {}),
-      notifications: deps.notifications,
-    }),
+    settings,
+    sessionLifecycle,
+    sessionDispatch,
+    skillProposal,
+    worktree,
+    workspaceCatalog,
+    cron,
+    subagentRole,
+    raceControl,
   };
 }

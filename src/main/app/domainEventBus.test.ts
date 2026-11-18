@@ -330,6 +330,21 @@ describe('domainEventBus', () => {
       expect(onSettingsApplied).toHaveBeenCalledWith(base, withPublic);
       expect(remotePushed).toHaveLength(1);
       expect(remotePushed[0]!.method).toBe('settings.updated');
+
+      // 无 before（如技能落盘同引用连续发射）不得被误吞，且仍触发桌面阈值/预热与远端 onSettingsApplied
+      desktopSent.length = 0;
+      remotePushed.length = 0;
+      thresholdsApplied.length = 0;
+      warmupUpdated.mockClear();
+      onSettingsApplied.mockClear();
+      bus.emit({ type: 'settings.changed', next: withPublic });
+      bus.emit({ type: 'settings.changed', next: withPublic });
+      expect(desktopSent).toHaveLength(2);
+      expect(thresholdsApplied).toEqual([75, 75]);
+      expect(warmupUpdated).toHaveBeenCalledTimes(2);
+      expect(onSettingsApplied).toHaveBeenNthCalledWith(1, undefined, withPublic);
+      expect(onSettingsApplied).toHaveBeenNthCalledWith(2, undefined, withPublic);
+      expect(remotePushed.filter((p) => p.method === 'settings.updated')).toHaveLength(2);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

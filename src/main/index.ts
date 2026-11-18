@@ -18,7 +18,11 @@ import { SessionManager } from './engine/SessionManager';
 import { markInterruptedOnQuit } from './engine/sessionInterruptedOnQuit';
 import { compatAudit } from './engine/compatAudit';
 import { enableObservability } from './engine/shadowGitObserver';
-import { CronService } from './cron/CronService';
+import { CronService, sanitizeCronAgentPreset } from './cron/CronService';
+import { normalizeCronHandover } from './cron/cronHandover';
+import { actCronRail, attachCronRail } from './cron/rail';
+import { trustService } from './trust/trustService';
+import { worktreeService } from './worktree/WorktreeService';
 import { RaceManager } from './race/RaceManager';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import { OpencodeEventHub } from './engine/opencode/OpencodeEventHub';
@@ -745,6 +749,18 @@ function startApp(): void {
       race,
       notifications: notificationCenter(),
       domainEvents: domainBus,
+      skillService: getSharedSkillService(settings),
+      managedSkillsRoot: () => join(app.getPath('userData'), 'skills'),
+      worktree: worktreeService,
+      directUsage,
+      xagent: { onParentUserTurn: (sid) => xagent?.onParentUserTurn(sid) },
+      cronAttachRail: (meta, parentId) => attachCronRail(sessions!, cron!, meta, parentId),
+      cronHelpers: {
+        actRail: actCronRail,
+        sanitizeAgentPreset: sanitizeCronAgentPreset,
+        normalizeHandover: normalizeCronHandover,
+      },
+      trust: trustService,
     });
     const agyRoot = join(app.getPath('userData'), 'antigravity');
     const antigravityWarmup = initAntigravityWarmupService({

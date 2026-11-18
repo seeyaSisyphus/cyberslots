@@ -4,15 +4,13 @@
  */
 
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from 'electron';
-import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DialogDirKey, rememberDirFrom, withRememberedDir } from './dialogDir';
 import { clearUpgradeMarker, readUpgradeMarker, reconcileUpgradeMarker } from './engine/upgradeMarker';
 import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } from './preview/PreviewProtocol';
 
-import type { AnswerPermissionRequest, FsCreateKind, FsReplaceRequest, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, OutboxEnqueueRequest, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SkillProposalSaveFailureCode, SkillProposalSaveRequest, SkillProposalSaveResult, SkillProposalStatusRequest, SkillProposalStatusResult, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
+import type { AnswerPermissionRequest, FsCreateKind, FsReplaceRequest, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, OutboxEnqueueRequest, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SkillProposalSaveRequest, SkillProposalSaveResult, SkillProposalStatusRequest, SkillProposalStatusResult, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeDispatchRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import { isErrorToolResultText, validateProposal } from '@shared/skillProposal';
 import type { CronRailDecision, CronTask, EngineCliUpdateProgress, EngineCliUpdateResult, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
@@ -20,14 +18,14 @@ import type { SessionManager } from './engine/SessionManager';
 import type { BrowserService } from './browser/BrowserService';
 import type { ComputerService } from './computer/ComputerService';
 import type { SkillService } from './extension/skillService';
-import { normalizeExpectedHash, skillProposalStatuses } from './extension/skillProposalStatus';
 import type { PetWindow } from './pet/PetWindow';
 import { importEngineMcpConfig } from './extension/mcpImport';
 import { testMcpServer } from './extension/mcpTest';
 import { exportSessionToMarkdown } from './engine/sessionExport';
 import { exportSessionLogBundle } from './engine/sessionLogExport';
 import type { SettingsStore } from './config/settings';
-import type { CronService } from './cron/CronService';
+import { sanitizeCronAgentPreset, type CronService } from './cron/CronService';
+import { normalizeCronHandover } from './cron/cronHandover';
 import { actCronRail, attachCronRail } from './cron/rail';
 import type { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import type { DshCatalogService } from './engine/dsh/DshCatalog';
@@ -48,7 +46,6 @@ import { engineCliReadingFromSnapshot, engineCliReadingsFromSnapshot } from './e
 import { invalidateFailedCliVersionProbes } from './engine/cliVersionProbe';
 import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from './config/dataDir';
 import { isRaceActive } from '@shared/race';
-import { imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import type { SettingsWritePatch } from '@shared/remote';
 import { createApplicationServices, type ApplicationServices } from './composition/application';
 import { invalidateStorageUsage, scanStorageUsage } from './storage/storageUsage';
@@ -61,10 +58,8 @@ import { copyEntry, createEntry, deleteEntry, detectOpeners, gitBaseContent, git
 import { replaceWorkspaceText } from './fs/fsReplace';
 import { clearWatcher, initFileWatcher, setWatchedFiles } from './fs/fileWatcher';
 import { compatAudit } from './engine/compatAudit';
-import { inlineImageDataUrl, inlineImageMime } from './engine/attachments';
-import { listSlashItems } from './slash/slashService';
+import { inlineImageDataUrl } from './engine/attachments';
 import { trustService } from './trust/trustService';
-import { worktreeService } from './worktree/WorktreeService';
 import { getProviderQuotas } from './usage/providerQuota';
 import { effectivePricingTable, pricingRefreshStatus, refreshModelPricing, setHolidayCalendar, setPricingExcluded, setUserPricing } from './usage/pricing';
 import { holidayCalendar, holidayCalendarStatus, refreshHolidayCalendar } from './usage/holidayCalendar';
@@ -75,7 +70,6 @@ import { L } from './i18n';
 import { notificationCenter } from './notify/NotificationCenter';
 import { log, logDir, writeRendererLogs, setLogRetentionDays, sweepOldShards } from './log/logger';
 import type { OutboxMoveDirection } from './outbox';
-import { listDirs, listRoots, listStart } from './fs/browse';
 import { handleIpc as handle, summarizeIpcArgs } from './util/ipcHandle';
 
 // 本文件 180+ 个 handler 统一走主进程唯一包装（见 util/ipcHandle.ts）；别名保持既有调用点不变。
@@ -143,16 +137,6 @@ function readEngineConfigsCached(
   });
 }
 
-/** 技能提案保存的结构化失败（主进程不向 IPC 抛异常）。 */
-function saveProposalFailure(code: SkillProposalSaveFailureCode, error: string): SkillProposalSaveResult {
-  return { ok: false, code, error };
-}
-
-/** tool_result 正文的错误前缀判据（防御性兜底）。
- *  Claude 的 tool_result 已由适配器按 `is_error` 映射成 `status: failed`，
- *  这里再挡一层「status 仍是 completed 但正文明显是错误」的历史/异形数据；
- *  判据本体收口在 @shared/skillProposal（与远程 RPC 共用，契约 202）。 */
-
 export function registerIpc(
   sessions: SessionManager,
   directUsage: DirectUsageRecorder,
@@ -186,7 +170,22 @@ export function registerIpc(
   let fallbackApplications: ApplicationServices | undefined;
   const fallback = (): ApplicationServices =>
     (fallbackApplications ??= createApplicationServices({
-      settings, sessions, cron, race, notifications: notificationCenter(),
+      settings,
+      sessions,
+      cron,
+      race,
+      notifications: notificationCenter(),
+      skillService,
+      managedSkillsRoot: () => join(app.getPath('userData'), 'skills'),
+      directUsage,
+      xagent,
+      cronAttachRail: (meta, parentId) => attachCronRail(sessions, cron, meta, parentId),
+      cronHelpers: {
+        actRail: actCronRail,
+        sanitizeAgentPreset: sanitizeCronAgentPreset,
+        normalizeHandover: normalizeCronHandover,
+      },
+      trust: trustService,
     }));
   const apps: ApplicationServices = application ?? {
     get settings() {
@@ -194,6 +193,27 @@ export function registerIpc(
     },
     get sessionLifecycle() {
       return fallback().sessionLifecycle;
+    },
+    get sessionDispatch() {
+      return fallback().sessionDispatch;
+    },
+    get skillProposal() {
+      return fallback().skillProposal;
+    },
+    get worktree() {
+      return fallback().worktree;
+    },
+    get workspaceCatalog() {
+      return fallback().workspaceCatalog;
+    },
+    get cron() {
+      return fallback().cron;
+    },
+    get subagentRole() {
+      return fallback().subagentRole;
+    },
+    get raceControl() {
+      return fallback().raceControl;
     },
   };
   // 内置浏览器（web:* 域，自带 ipcMain.handle 注册；cwdOf 解析会话工程根）。
@@ -213,20 +233,27 @@ export function registerIpc(
   handle(IPC.trustCheck, (_e, req: TrustCheckRequest) => trustService.isTrusted(req.engine, req.cwd));
   handle(IPC.trustConfirm, (_e, req: TrustConfirmRequest) => trustService.confirm(req.engine, req.cwd));
   handle(IPC.sessionList, () => sessions.list().filter((m) => m.derivedKind !== 'xagent'));
-  handle(IPC.sessionPrompt, (_e, req: SessionPromptRequest) => {
-    xagent?.onParentUserTurn(req.sessionId);
-    return sessions.prompt(req.sessionId, req.text, req.attachments, req.effort, req.userMessageId, req.origin, {
+  handle(IPC.sessionPrompt, (_e, req: SessionPromptRequest) =>
+    apps.sessionDispatch.prompt({
+      sessionId: req.sessionId,
+      text: req.text,
+      attachments: req.attachments,
+      effort: req.effort,
+      userMessageId: req.userMessageId,
+      origin: req.origin,
       selections: req.selections,
       webDebugCard: req.webDebugCard,
       raceResult: req.raceResult,
       displayText: req.displayText,
-    }, req.ack, undefined, req.commandId);
-  });
-  handle(IPC.sessionCancel, (_e, sessionId: string) => sessions.cancel(sessionId));
-  handle(IPC.sessionCancelSubagents, (_e, sessionId: string, subagentIds: string[]) =>
-    sessions.cancelSubagents(sessionId, subagentIds),
+      ack: req.ack,
+      commandId: req.commandId,
+    }),
   );
-  handle(IPC.sessionRetryCancel, (_e, sessionId: string) => sessions.cancelAutoRetry(sessionId));
+  handle(IPC.sessionCancel, (_e, sessionId: string) => apps.sessionDispatch.cancel(sessionId));
+  handle(IPC.sessionCancelSubagents, (_e, sessionId: string, subagentIds: string[]) =>
+    apps.sessionDispatch.cancelSubagents(sessionId, subagentIds),
+  );
+  handle(IPC.sessionRetryCancel, (_e, sessionId: string) => apps.sessionDispatch.cancelAutoRetry(sessionId));
   handle(IPC.sessionWarmUp, (_e, sessionId: string) => sessions.warmUp(sessionId));
   handle(IPC.sessionSetModel, (_e, sessionId: string, modelId: string) =>
     sessions.setModel(sessionId, modelId),
@@ -251,9 +278,9 @@ export function registerIpc(
   handle(IPC.sessionRaceResultPatch, (_e, req: SessionRaceResultPatchRequest) =>
     sessions.patchRaceResultCard(req),
   );
-  handle(IPC.sessionSetSubagentModel, (_e, sessionId: string, engine: EngineId, slug: string, model: string) =>
-    sessions.setSubagentModel(sessionId, engine, slug, model),
-  );
+  handle(IPC.sessionSetSubagentModel, async (_e, sessionId: string, engine: EngineId, slug: string, model: string) => {
+    await apps.subagentRole.setSessionModel({ sessionId, engine, slug, model });
+  });
 
   handle(IPC.sessionSetEffort, (_e, sessionId: string, effort: string | null) =>
     sessions.setEffort(sessionId, effort),
@@ -276,25 +303,25 @@ export function registerIpc(
     // 级联（通知→定时任务→赛马标记→会话本体）收口在应用服务层，与手机 RPC 同一实现。
     apps.sessionLifecycle.delete(sessionId, opts),
   );
-  // worktree 开关可用性预查：工作区按实体目录集逐目录判定，项目按 cwd。
-  handle(IPC.worktreeInspect, (_e, req: WorktreeInspectRequest) => {
-    const ws = req.workspaceId ? settings.get().workspaces.find((w) => w.id === req.workspaceId) : undefined;
-    const folders = ws ? ws.folders : req.cwd ? [req.cwd] : [];
-    return worktreeService.inspect(folders);
-  });
-  handle(IPC.worktreeDeletePrecheck, (_e, sessionId: string) => sessions.worktreeDeletePrecheck(sessionId));
-  handle(IPC.worktreeCurrentBranch, (_e, sessionId: string) => sessions.worktreeCurrentBranch(sessionId));
-  handle(IPC.worktreeMergePrecheck, (_e, sessionId: string) => sessions.worktreeMergePrecheck(sessionId));
-  handle(IPC.worktreeMergeApply, (_e, sessionId: string) => sessions.worktreeMergeApply(sessionId));
-  handle(IPC.worktreeMergeAbort, (_e, sessionId: string) => sessions.worktreeMergeAbort(sessionId));
-  handle(IPC.worktreeMergeFinalize, (_e, req: WorktreeMergeFinalizeRequest) => sessions.worktreeMergeFinalize(req));
-  handle(IPC.worktreePendingSummary, () => sessions.worktreePendingSummary());
-  handle(IPC.worktreeQuickCommit, (_e, req: { sessionId: string; title: string }) => sessions.worktreeQuickCommit(req));
-  handle(IPC.worktreeMigrate, (_e, req: WorktreeMigrateRequest) => sessions.worktreeMigrate(req));
-  // 隔离工作区管理界面（契约 370）：编排（含会话台账反查）在 SessionManager。
-  handle(IPC.worktreeManageList, () => sessions.worktreeManageList());
-  handle(IPC.worktreeManageRemoveCheckout, (_e, req: { path: string; force?: boolean }) => sessions.worktreeManageRemoveCheckout(req));
-  handle(IPC.worktreeManageDeleteBranch, (_e, req: { repoRoot: string; branch: string; force?: boolean }) => sessions.worktreeManageDeleteBranch(req));
+  // worktree 开关可用性预查与合流/清理编排统一委托 WorktreeAppService（与手机 RPC 同源）。
+  handle(IPC.worktreeInspect, (_e, req: WorktreeInspectRequest) => apps.worktree.inspect(req));
+  handle(IPC.worktreeDeletePrecheck, (_e, sessionId: string) => apps.worktree.deletePrecheck(sessionId));
+  handle(IPC.worktreeCurrentBranch, (_e, sessionId: string) => apps.worktree.currentBranch(sessionId));
+  handle(IPC.worktreeMergePrecheck, async (_e, sessionId: string) => (await apps.worktree.precheck(sessionId)).precheck);
+  handle(IPC.worktreeMergeApply, (_e, sessionId: string) => apps.worktree.mergeApply(sessionId));
+  handle(IPC.worktreeMergeAbort, (_e, sessionId: string) => apps.worktree.mergeAbort(sessionId));
+  handle(IPC.worktreeMergeFinalize, (_e, req: WorktreeMergeFinalizeRequest) => apps.worktree.mergeFinalize(req));
+  handle(IPC.worktreeMergeDispatch, (_e, req: WorktreeMergeDispatchRequest) => apps.worktree.mergeDispatch(req));
+  handle(IPC.worktreePendingSummary, () => apps.worktree.pendingSummary());
+  handle(IPC.worktreeQuickCommit, (_e, req: { sessionId: string; title: string }) => apps.worktree.quickCommit(req));
+  handle(IPC.worktreeMigrate, (_e, req: WorktreeMigrateRequest) => apps.worktree.migrate(req));
+  handle(IPC.worktreeManageList, () => apps.worktree.manageList());
+  handle(IPC.worktreeManageRemoveCheckout, (_e, req: { path: string; force?: boolean }) =>
+    apps.worktree.manageRemoveCheckout(req),
+  );
+  handle(IPC.worktreeManageDeleteBranch, (_e, req: { repoRoot: string; branch: string; force?: boolean }) =>
+    apps.worktree.manageDeleteBranch(req),
+  );
   handle(IPC.sessionMessagesGet, (_e, sessionId: string) => sessions.getMessages(sessionId));
   // 跨引擎后台任务台账补拉（`background.tasks` 事件只在变化时下发，切会话/
   // 重连窗口必须能取权威快照）。会话不存在返回 null，与事件投影同形。
@@ -318,20 +345,17 @@ export function registerIpc(
       sessions.exportRuntimeWireCapture(sessionId, 'session-log-export'),
     );
   });
-  // fork / 切引擎产出新会话时挂「定时任务去向」rail：源会话有绑定任务才挂，
-  // 候选是当时的任务 id 快照（原地换引擎同 id、sidechat 临时分支都不挂）。
-  handle(IPC.sessionFork, async (_e, sessionId: string, opts?: { sidechat?: boolean }) => {
-    const meta = await sessions.fork(sessionId, opts);
-    return attachCronRail(sessions, cron, meta, sessionId);
-  });
+  // fork / 切引擎产出新会话时挂「定时任务去向」rail：收口在 SessionDispatchAppService。
+  handle(IPC.sessionFork, (_e, sessionId: string, opts?: { sidechat?: boolean }) =>
+    apps.sessionDispatch.forkSession(sessionId, opts),
+  );
   // 切引擎预检：纯测量（不建会话/不建 worktree），双端据此决定是否弹决策框。
   handle(IPC.sessionEngineSwitchPlan, (_e, sessionId: string, engine: EngineId, opts?: EngineSwitchOptions) =>
     sessions.planEngineSwitch(sessionId, engine, opts),
   );
-  handle(IPC.sessionForkEngine, async (_e, sessionId: string, engine: EngineId, opts?: EngineSwitchOptions) => {
-    const meta = await sessions.forkToEngine(sessionId, engine, opts);
-    return attachCronRail(sessions, cron, meta, sessionId);
-  });
+  handle(IPC.sessionForkEngine, (_e, sessionId: string, engine: EngineId, opts?: EngineSwitchOptions) =>
+    apps.sessionDispatch.forkToEngine(sessionId, engine, opts),
+  );
   handle(IPC.sessionCompact, (_e, sessionId: string) => sessions.compact(sessionId));
   handle(IPC.sessionContinue, (_e, sessionId: string) => sessions.continueTurn(sessionId));
   handle(IPC.sessionShadowRefusal, (_e, sessionId: string) => sessions.shadowRefusalFor(sessionId));
@@ -356,20 +380,17 @@ export function registerIpc(
   handle(IPC.sessionUndo, (_e, sessionId: string, messageId: string) =>
     sessions.undoToMessage(sessionId, messageId),
   );
-  handle(IPC.sessionSteer, (_e, sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string) => {
-    xagent?.onParentUserTurn(sessionId);
-    return sessions.steer(sessionId, text, attachments, messageId, displayText);
-  });
-  // 引导中撤回：只撤「已受理、尚未消费」的 steer；'consumed' 如实返回给渲染层
-  // 提示「已进入当前回合，无法撤回」（不静默删除队列项）。
+  handle(IPC.sessionSteer, (_e, sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string) =>
+    apps.sessionDispatch.steer({ sessionId, text, attachments, messageId, displayText }),
+  );
   handle(IPC.sessionCancelSteer, (_e, sessionId: string, messageId: string) =>
-    sessions.cancelSteer(sessionId, messageId),
+    apps.sessionDispatch.cancelSteer(sessionId, messageId),
   );
   handle(IPC.sessionGoalSet, (_e, sessionId: string, objective: string, attachments?: string[], userMessageId?: string) =>
-    sessions.setGoal(sessionId, objective, attachments, userMessageId),
+    apps.sessionDispatch.setGoal({ sessionId, objective, attachments, userMessageId }),
   );
   handle(IPC.sessionGoalControl, (_e, sessionId: string, action: GoalControlAction) =>
-    sessions.controlGoal(sessionId, action),
+    apps.sessionDispatch.controlGoal(sessionId, action),
   );
   handle(IPC.sessionSetSwarm, (_e, sessionId: string, active: boolean) =>
     sessions.setSwarm(sessionId, active),
@@ -392,11 +413,7 @@ export function registerIpc(
   // 当前对话实例的塔收件箱（只读投影）。同样刻意**不** ensureRuntime：
   // 纯读盘，用户点开收件箱时引擎可能还没起。**绝不标已读**（见 shared/types 的红线）。
   handle(IPC.sessionTowerInbox, (_e, sessionId: string) => sessions.towerInboxFor(sessionId));
-  handle(IPC.sessionMarkRead, (_e, sessionId: string) => {
-    sessions.markRead(sessionId);
-    // 会话被查看/标记已读 = 关联通知在源头上已消费，通知中心同步回显。
-    notificationCenter().markReadForSession(sessionId);
-  });
+  handle(IPC.sessionMarkRead, (_e, sessionId: string) => apps.sessionDispatch.markRead(sessionId));
   handle(IPC.sessionSetArchived, (_e, sessionId: string, archived: boolean) =>
     // 归档不删任务：级联顺序（会话→定时任务→归档时通知置已读）收口在应用服务层。
     apps.sessionLifecycle.archive(sessionId, archived),
@@ -407,21 +424,13 @@ export function registerIpc(
   handle(IPC.sessionSetLocked, (_e, sessionId: string, locked: boolean) =>
     sessions.setLocked(sessionId, locked),
   );
-  // 工作区实体的增删改都要广播设置快照：手机端首页按 workspaceId 聚合分组、
-  // 创建抽屉列实体，都只认 settings 投影 —— 桌面改完不推，手机端会一直显示
-  // 旧名字（或把已删实体当有效分组键），直到下次重启才自愈。
-  handle(IPC.workspaceCreate, async (_e, req: WorkspaceCreateRequest) => {
-    return sessions.workspaceCreate(req);
-  });
-  handle(IPC.workspaceRename, async (_e, id: string, name: string) => {
-    return sessions.workspaceRename(id, name);
-  });
-  handle(IPC.workspaceRemove, (_e, id: string) => {
-    return sessions.workspaceRemove(id);
-  });
-  handle(IPC.sessionWorkspaceUpdate, async (_e, req: SessionWorkspaceUpdateRequest) => {
-    return sessions.sessionWorkspaceUpdate(req);
-  });
+  // 工作区实体的增删改与会话绑定统一委托 WorkspaceCatalogAppService（自动发 settings.changed）。
+  handle(IPC.workspaceCreate, (_e, req: WorkspaceCreateRequest) => apps.workspaceCatalog.workspaceCreate(req));
+  handle(IPC.workspaceRename, (_e, id: string, name: string) => apps.workspaceCatalog.workspaceRename(id, name));
+  handle(IPC.workspaceRemove, (_e, id: string) => apps.workspaceCatalog.workspaceRemove(id));
+  handle(IPC.sessionWorkspaceUpdate, (_e, req: SessionWorkspaceUpdateRequest) =>
+    apps.workspaceCatalog.sessionWorkspaceUpdate(req),
+  );
 
   handle(IPC.settingsGet, () => settings.get());
   // 用户费率覆盖/排除注入费率模块（启动初始 + 每次变更）— 估算与设置页表同步生效。
@@ -798,15 +807,15 @@ export function registerIpc(
     win.setOverlayIcon(dataUrl ? nativeImage.createFromDataURL(dataUrl) : null, description);
   });
 
-  handle(IPC.cronList, () => cron.list());
-  handle(IPC.cronSave, (_e, task: CronTask) => cron.save(task));
-  handle(IPC.cronDelete, (_e, id: string) => cron.delete(id));
-  handle(IPC.cronRunNow, (_e, id: string, onlySessionIds?: string[]) => cron.runNow(id, onlySessionIds));
-  handle(IPC.cronRunsList, (_e, taskId?: string) => cron.listRuns(taskId));
-  handle(IPC.cronCancelRun, (_e, runId: string) => cron.cancelRun(runId));
+  handle(IPC.cronList, () => apps.cron.list());
+  handle(IPC.cronSave, (_e, task: CronTask) => apps.cron.save(task));
+  handle(IPC.cronDelete, (_e, id: string) => apps.cron.remove(id));
+  handle(IPC.cronRunNow, (_e, id: string, onlySessionIds?: string[]) => apps.cron.runNow(id, onlySessionIds));
+  handle(IPC.cronRunsList, (_e, taskId?: string) => apps.cron.runsList(taskId));
+  handle(IPC.cronCancelRun, (_e, runId: string) => apps.cron.cancelRun(runId));
   // rail 表态：主进程原子批处理（候选归属校验 + 迁移 + 落定），桌面/手机共用。
   handle(IPC.cronRailAct, (_e, sessionId: string, decision: CronRailDecision) =>
-    actCronRail(sessions, cron, sessionId, decision),
+    apps.cron.railAct(sessionId, decision),
   );
 
   // 原生「选文件夹」对话框的起点兜底（跟随「起始位置」设置）：主目录 → 显式传 home
@@ -826,11 +835,8 @@ export function registerIpc(
     rememberDirFrom(DialogDirKey.PickFolder, result);
     return result.canceled ? null : (result.filePaths[0] ?? null);
   });
-  // 缺省 path = 「起始位置」设置的默认起点（主目录 / 根层）；'' = 显式回根层（「此电脑」按钮，
-  // 不随设置漂移）；其余 = 列该目录。
-  handle(IPC.fsBrowse, (_e, p?: string) =>
-    p == null ? listStart(settings.get().folderPickerStart) : p === '' ? listRoots() : listDirs(p),
-  );
+  // 中性目录浏览器：桌面 IPC 与手机 RPC 共用 WorkspaceCatalogAppService.browse。
+  handle(IPC.fsBrowse, (_e, p?: string) => apps.workspaceCatalog.browse(p));
   handle(IPC.fsTree, (_e, root: string, sub?: string) => listTree(root, sub));
   handle(IPC.fsRead, (_e, path: string, full?: boolean) => readFilePreview(path, full));
   handle(IPC.fsSearch, (_e, root: string, req?: FsSearchRequest) => searchWorkspaceText(root, req));
@@ -892,15 +898,7 @@ export function registerIpc(
   // 「受管」标记（realpath 解析进 userData/skills 托管根的投影项）。
   // 额外工作区根由主进程按 sessionId 解析（与引擎 spawn 侧同源）——多根会话
   // 里引擎会从其余根加载技能，菜单必须同样扫到并回贴来源，否则误标「引擎」。
-  handle(IPC.slashList, (_e, req: SlashListRequest) =>
-    listSlashItems(
-      req.cwd,
-      req.engine,
-      req.pushedCommands,
-      settings.get().skillManager ? join(app.getPath('userData'), 'skills') : undefined,
-      req.sessionId ? sessions.extraRootsOf(req.sessionId) : [],
-    ),
-  );
+  handle(IPC.slashList, (_e, req: SlashListRequest) => apps.skillProposal.listSlash(req));
 
   // 统一扩展管理（skill / MCP 注册表）：丢弃计数 / 引擎配置只读导入 / skill CRUD+投影。
   handle(IPC.extensionRegistryDropped, () => settings.registryDropped());
@@ -955,94 +953,13 @@ export function registerIpc(
   handle(IPC.skillCleanupAll, () => skillService.cleanupAll());
 
   // 技能提案（Claude ProposeSkills）保存：**渲染层只传定位信息**。
-  // 主进程按 messageId 从 SessionManager 回读权威消息，校验卡终态后取提案正文；
-  // 渲染层传来的 name/skillMd 一律不参与保存（防陈旧帧/篡改覆盖磁盘）。
-  handle(IPC.skillProposalSave, async (_e, req: SkillProposalSaveRequest): Promise<SkillProposalSaveResult> => {
-    if (!req || typeof req.sessionId !== 'string' || !req.sessionId || typeof req.messageId !== 'string' || !req.messageId) {
-      return saveProposalFailure('invalid-request', '缺少 sessionId / messageId');
-    }
-    if (!Number.isInteger(req.index) || req.index < 0) {
-      return saveProposalFailure('invalid-request', '提案下标非法');
-    }
-    // 赛马角色会话（无人值守泳道）只读：与远程 RPC 同口径，先于消息回读拒绝。
-    // 桌面 RaceLane 复用 MessageList 渲染审核卡，UI 只读态之外这里必须再挡一层，
-    // 否则桌面入口会成为远程只读策略的绕过路径。
-    const meta = sessions.list().find((s) => s.id === req.sessionId);
-    if (meta?.raceId) {
-      return saveProposalFailure('invalid-request', '赛马泳道只读，不能保存技能提案');
-    }
-    let messages;
-    try {
-      messages = sessions.getMessages(req.sessionId);
-    } catch {
-      return saveProposalFailure('message-not-found', '会话不存在或消息库不可读');
-    }
-    const msg = messages.find((m) => m.id === req.messageId);
-    if (!msg) return saveProposalFailure('message-not-found', '找不到该技能提案消息');
-    if (msg.kind !== 'tool_call' || msg.toolKind !== 'skill_proposal') {
-      return saveProposalFailure('not-proposal', '该消息不是技能提案');
-    }
-    if (msg.status !== 'completed') {
-      return saveProposalFailure('not-completed', '提案尚未完成或已失败，不能保存');
-    }
-    if (isErrorToolResultText(msg.content?.text)) {
-      return saveProposalFailure('error-result', '工具结果为错误，不能保存');
-    }
-    const items = msg.content?.skillProposals?.items ?? [];
-    if (req.index >= items.length) {
-      return saveProposalFailure('index-out-of-range', '提案下标越界');
-    }
-    const proposal = validateProposal(items[req.index]);
-    if (!proposal) return saveProposalFailure('invalid-proposal', '提案内容不合法，无法保存');
-    // expectedHash 只接受 canonical 的 sha256 hex；非法/缺省 = 跳过复核（老客户端兼容）。
-    const expectedHash = normalizeExpectedHash(req.expectedHash);
-    const result = await skillService.saveProposal({
-      sessionId: req.sessionId,
-      messageId: req.messageId,
-      index: req.index,
-      targets: Array.isArray(req.targets) ? req.targets : [],
-      proposal,
-      // 发现技能就地改进需要与斜线菜单同源的 cwd / engine / 额外根；
-      // 渲染层不传路径，主进程按会话元信息解析。
-      cwd: meta?.cwd ?? '',
-      engine: meta?.engine,
-      extraRoots: sessions.extraRootsOf(req.sessionId),
-      ...(expectedHash ? { expectedHash } : {}),
-    });
-    // settings.skills 落盘统一由 SettingsStore.onChanged → domainBus → 平行订阅器广播
-    return result;
-  });
-
-  // 技能提案状态查询（只读）：与保存共用消息回读/目标解析/canonical hash，
-  // 但**不写盘**。渲染层挂载/聚焦/手动重查时调用，避免重进对话后又显示可覆盖。
-  handle(IPC.skillProposalStatus, async (_e, req: SkillProposalStatusRequest): Promise<SkillProposalStatusResult> => {
-    if (!req || typeof req.sessionId !== 'string' || !req.sessionId || typeof req.messageId !== 'string' || !req.messageId) {
-      return { ok: false, code: 'invalid-request', error: '缺少 sessionId / messageId' };
-    }
-    const meta = sessions.list().find((s) => s.id === req.sessionId);
-    if (meta?.raceId) {
-      return { ok: false, code: 'invalid-request', error: '赛马泳道只读' };
-    }
-    let messages;
-    try {
-      messages = sessions.getMessages(req.sessionId);
-    } catch {
-      return { ok: false, code: 'message-not-found', error: '会话不存在或消息库不可读' };
-    }
-    return skillProposalStatuses(
-      skillService,
-      {
-        sessionId: req.sessionId,
-        messageId: req.messageId,
-        msg: messages.find((m) => m.id === req.messageId),
-        cwd: meta?.cwd ?? '',
-        engine: meta?.engine,
-        extraRoots: sessions.extraRootsOf(req.sessionId),
-        skillManager: settings.get().skillManager,
-      },
-      req.indexes,
-    );
-  });
+  // 技能提案保存与状态查询：与手机 RPC 共用 SkillProposalAppService（含 skillManager 开关与 raceId 守卫）。
+  handle(IPC.skillProposalSave, (_e, req: SkillProposalSaveRequest): Promise<SkillProposalSaveResult> =>
+    apps.skillProposal.save(req),
+  );
+  handle(IPC.skillProposalStatus, (_e, req: SkillProposalStatusRequest): Promise<SkillProposalStatusResult> =>
+    apps.skillProposal.status(req),
+  );
 
   // 受管浏览器（browser use 工具服务）：状态查询 / 懒启动 / 停止；
   // 工具调用本体不走 IPC —— 引擎经 MCP → loopback HTTP 出口进 BrowserService。
@@ -1063,50 +980,31 @@ export function registerIpc(
   handle(IPC.terminalResize, (_e, id: string, cols: number, rows: number) => terminal.resize(id, cols, rows));
   handle(IPC.terminalDispose, (_e, id: string) => terminal.dispose(id));
 
-  // 大模型赛马：编排层公开的动作（事件走 IPC.raceEvent 主动推送）。
-  handle(IPC.raceCreate, (_e, req: RaceCreateRequest) => race.create(req));
-  handle(IPC.raceList, () => race.list());
-  handle(IPC.raceGet, (_e, raceId: string) => race.get(raceId));
+  // 大模型赛马：统一委托 RaceControlAppService（与手机 RPC 同源）。
+  handle(IPC.raceCreate, (_e, req: RaceCreateRequest) => apps.raceControl.create(req));
+  handle(IPC.raceList, () => apps.raceControl.list());
+  handle(IPC.raceGet, (_e, raceId: string) => apps.raceControl.get(raceId));
   handle(IPC.raceAdopt, (_e, raceId: string, strategy: RaceAdoptStrategy, comment?: string) =>
-    race.adopt(raceId, strategy, comment),
+    apps.raceControl.adopt(raceId, strategy, comment),
   );
-  handle(IPC.raceRevise, (_e, raceId: string, annotation: string) => race.revise(raceId, annotation));
-  handle(IPC.raceFinalize, (_e, raceId: string) => race.finalize(raceId));
-  handle(IPC.raceResume, (_e, raceId: string) => race.resume(raceId));
-  handle(IPC.raceOverrideAudit, (_e, raceId: string) => race.overrideAudit(raceId));
+  handle(IPC.raceRevise, (_e, raceId: string, annotation: string) => apps.raceControl.revise(raceId, annotation));
+  handle(IPC.raceFinalize, (_e, raceId: string) => apps.raceControl.finalize(raceId));
+  handle(IPC.raceResume, (_e, raceId: string) => apps.raceControl.resume(raceId));
+  handle(IPC.raceOverrideAudit, (_e, raceId: string) => apps.raceControl.overrideAudit(raceId));
   handle(IPC.raceUpdateRole, (_e, raceId: string, role: RaceRole, cfg: RaceRoleConfig) =>
-    race.updateRole(raceId, role, cfg),
+    apps.raceControl.updateRole(raceId, role, cfg),
   );
-  handle(IPC.raceRetryRacer, (_e, raceId: string, role: RaceRole) => race.retryRacer(raceId, role));
-  handle(IPC.raceRevokeAdopt, (_e, raceId: string) => race.revokeAdopt(raceId));
-  handle(IPC.raceRerunJudge, (_e, raceId: string) => race.rerunJudge(raceId));
-  handle(IPC.raceEliminate, (_e, raceId: string, role: RaceRole) => race.eliminateRacer(raceId, role));
-  handle(IPC.raceRestartPlanning, (_e, raceId: string) => race.restartPlanning(raceId));
-  handle(IPC.raceCancel, (_e, raceId: string) => race.cancel(raceId));
-  handle(IPC.raceAcceptPreJudge, (_e, raceId: string) => race.acceptPreJudge(raceId));
-  handle(IPC.raceDismissPreJudge, (_e, raceId: string) => race.dismissPreJudge(raceId));
-  handle(IPC.raceSendSteering, (_e, raceId: string, sessionId: string, text: string, attachments?: string[]) => {
-    const group = race.get(raceId);
-    const role = group?.sessions.builder === sessionId && (group.stage === 'building' || group.stage === 'repairing')
-      ? 'builder' : group?.sessions.auditor === sessionId && group.stage === 'auditing' ? 'auditor' : undefined;
-    if (!group || !role || group.interrupted) throw new Error('race_not_steerable');
-    if (attachments !== undefined) {
-      if (!Array.isArray(attachments) || attachments.length > imageLimitForEngine(group.roles[role].engine)) {
-        throw new Error('race_invalid_image_attachment');
-      }
-      let totalBytes = 0;
-      for (const path of attachments) {
-        if (typeof path !== 'string' || !inlineImageMime(path)) throw new Error('race_invalid_image_attachment');
-        try {
-          totalBytes += statSync(path).size;
-        } catch {
-          throw new Error('race_invalid_image_attachment');
-        }
-        if (totalBytes > MOBILE_IMAGE_BASE64_MAX * 0.75) throw new Error('race_invalid_image_attachment');
-      }
-    }
-    return race.sendSteering(raceId, sessionId, text, attachments);
-  });
+  handle(IPC.raceRetryRacer, (_e, raceId: string, role: RaceRole) => apps.raceControl.retryRacer(raceId, role));
+  handle(IPC.raceRevokeAdopt, (_e, raceId: string) => apps.raceControl.revokeAdopt(raceId));
+  handle(IPC.raceRerunJudge, (_e, raceId: string) => apps.raceControl.rerunJudge(raceId));
+  handle(IPC.raceEliminate, (_e, raceId: string, role: RaceRole) => apps.raceControl.eliminateRacer(raceId, role));
+  handle(IPC.raceRestartPlanning, (_e, raceId: string) => apps.raceControl.restartPlanning(raceId));
+  handle(IPC.raceCancel, (_e, raceId: string) => apps.raceControl.cancel(raceId));
+  handle(IPC.raceAcceptPreJudge, (_e, raceId: string) => apps.raceControl.acceptPreJudge(raceId));
+  handle(IPC.raceDismissPreJudge, (_e, raceId: string) => apps.raceControl.dismissPreJudge(raceId));
+  handle(IPC.raceSendSteering, (_e, raceId: string, sessionId: string, text: string, attachments?: string[]) =>
+    apps.raceControl.sendSteering(raceId, sessionId, text, attachments),
+  );
   handle(IPC.notificationList, () => notificationCenter().list());
   handle(IPC.notificationMarkRead, (_e, id: string) => notificationCenter().markRead(id));
   handle(IPC.notificationMarkReadForSession, (_e, sessionId: string) =>
@@ -1115,17 +1013,17 @@ export function registerIpc(
   handle(IPC.notificationMarkAllRead, () => notificationCenter().markAllRead());
   handle(IPC.notificationClearRead, () => notificationCenter().clearRead());
 
-  // 排队队列（outbox）主进程单一真相源：渲染层加载与队列变更直达 SessionManager。
-  handle(IPC.outboxLoad, () => sessions.outboxSnapshot());
-  handle(IPC.outboxSave, (_e, outbox: Record<string, QueuedMessage[]>) => sessions.outboxReplaceAll(outbox));
-  handle(IPC.outboxEnqueue, (_e, req: OutboxEnqueueRequest) => sessions.outboxEnqueue(req));
-  handle(IPC.outboxRemove, (_e, sessionId: string, itemId: string) => sessions.outboxRemove(sessionId, itemId));
+  // 排队队列（outbox）主进程单一真相源：统一经 SessionDispatchAppService 转发 SessionManager。
+  handle(IPC.outboxLoad, () => apps.sessionDispatch.outboxSnapshot());
+  handle(IPC.outboxSave, (_e, outbox: Record<string, QueuedMessage[]>) => apps.sessionDispatch.outboxReplaceAll(outbox));
+  handle(IPC.outboxEnqueue, (_e, req: OutboxEnqueueRequest) => apps.sessionDispatch.outboxEnqueue(req));
+  handle(IPC.outboxRemove, (_e, sessionId: string, itemId: string) => apps.sessionDispatch.outboxRemove(sessionId, itemId));
   handle(IPC.outboxMove, (_e, sessionId: string, itemId: string, direction: OutboxMoveDirection) =>
-    sessions.outboxMove(sessionId, itemId, direction),
+    apps.sessionDispatch.outboxMove(sessionId, itemId, direction),
   );
-  handle(IPC.outboxSteer, (_e, sessionId: string, itemId: string) => sessions.outboxSteer(sessionId, itemId));
+  handle(IPC.outboxSteer, (_e, sessionId: string, itemId: string) => apps.sessionDispatch.outboxSteer(sessionId, itemId));
   handle(IPC.outboxCancelSteer, (_e, sessionId: string, itemId: string) =>
-    sessions.outboxCancelSteer(sessionId, itemId),
+    apps.sessionDispatch.outboxCancelSteer(sessionId, itemId),
   );
 
   // HTML 代码块预览：发布/释放走内存 store（cs-preview:// 协议承载），出口走

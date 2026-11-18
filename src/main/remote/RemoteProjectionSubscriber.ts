@@ -25,6 +25,39 @@ export function wireClearField<T extends string>(key: T): Record<T, null> {
   return { [key]: null } as Record<T, null>;
 }
 
+function coerceUndefinedPatchFieldsToNull(obj: Record<string, unknown>): Record<string, unknown> {
+  let mutated = false;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined) {
+      Object.assign(out, wireClearField(k));
+      mutated = true;
+    } else {
+      out[k] = v;
+    }
+  }
+  return mutated ? out : obj;
+}
+
+/**
+ * 远端增量补丁序列化守卫（BP-REMOTE-002）：
+ * 对 `session.runtime`（`partial: true`）与 `screencast.state` 等增量补丁对象中的
+ * 显式 `undefined` 键统一转为 `wireClearField` (`null`)，防止 `JSON.stringify` 吞键。
+ */
+export function sanitizeIncrementalWirePatch(method: string, params: unknown): unknown {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return params;
+  const p = params as Record<string, unknown>;
+  if (method === 'session.runtime' && p.partial === true && p.runtime && typeof p.runtime === 'object' && !Array.isArray(p.runtime)) {
+    const nextRuntime = coerceUndefinedPatchFieldsToNull(p.runtime as Record<string, unknown>);
+    return nextRuntime === p.runtime ? params : { ...p, runtime: nextRuntime };
+  }
+  if (method === 'screencast.state' && p.state && typeof p.state === 'object' && !Array.isArray(p.state)) {
+    const nextState = coerceUndefinedPatchFieldsToNull(p.state as Record<string, unknown>);
+    return nextState === p.state ? params : { ...p, state: nextState };
+  }
+  return params;
+}
+
 export function toRemoteQueuedItem(q: QueuedMessage, lang: 'zh' | 'en'): RemoteQueuedItem {
   const selRefs = toRemoteSelectionRefs(q.selections, lang);
   return {
@@ -57,6 +90,7 @@ export function applySettingsChangedProjection(
 ): void {
   if (!remote) return;
   if (!before) {
+    remote.onSettingsApplied(undefined, next);
     remote.push('settings.updated', toPublicSettings(next));
     return;
   }
