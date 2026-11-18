@@ -2167,6 +2167,16 @@
         "test/snapshot/codex.appServer.replay.test.ts",
         "scripts/engine-wire-recorder.mjs"
       ]
+    },
+    "599": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/UsageQuota.antigravity.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/UsageQuota.tsx",
+        "src/shared/antigravity.ts"
+      ]
     }
   }
 }

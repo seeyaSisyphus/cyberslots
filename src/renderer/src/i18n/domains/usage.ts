@@ -148,6 +148,7 @@ export const zh = {
   quotaRefresh: "刷新余量",
   quotaLeft: "剩",
   quotaResetsIn: "恢复",
+  quotaAccountsAvail: "{avail}/{total} 号可用",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -295,4 +296,5 @@ export const en: Record<keyof typeof zh, string> = {
   quotaRefresh: "Refresh quota",
   quotaLeft: "left",
   quotaResetsIn: "Resets in",
+  quotaAccountsAvail: "{avail}/{total} accounts available",
 };

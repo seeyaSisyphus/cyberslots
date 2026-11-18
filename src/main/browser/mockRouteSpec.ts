@@ -1,5 +1,6 @@
 import type { Page, Route } from "playwright-core";
 
+import { pathBaseName } from "@shared/remote";
 import { maskSensitiveInlineText } from "@shared/sensitiveText";
 import { cutText } from "@shared/text";
 import { redactTextUrls, redactUrlForTool } from "../util/urlRedact";
@@ -9,7 +10,7 @@ export const MOCK_ROUTE_LIMITS = {
   sessionBodyMaxBytes: 8 * 1024 * 1024,
   holdMaxPending: 32,
   holdTimeoutMs: 30_000,
-  delayMaxMs: 5_000,
+  delayMaxMs: 30_000,
   maxPerSession: 50,
   sequenceMaxLength: 10,
   batchMaxLength: 20,
@@ -61,6 +62,7 @@ export interface MockResponseStep {
   headers: Record<string, string>;
   body?: string;
   bodyBase64?: string;
+  bodyPath?: string;
   delayMs: number;
   hold?: boolean;
   fail?: MockAbortReason;
@@ -122,6 +124,7 @@ export interface MockRouteBucket {
   mockHits?: MockRequestHit[];
   nextMockRouteId?: number;
   mockRuntimes?: Map<Page, MockPageRuntime>;
+  droppedPageMockCount?: number;
 }
 
 export interface ParsedMockRoute {
@@ -342,10 +345,10 @@ function parseHeaders(raw: unknown, label: string): HeaderResult {
   return { ok: true, value: headers };
 }
 
-const MOCK_RESPONSE_STEP_KEYS = new Set(["statusCode", "headers", "body", "bodyBase64", "delayMs", "hold", "fail"]);
+const MOCK_RESPONSE_STEP_KEYS = new Set(["statusCode", "headers", "body", "bodyBase64", "bodyPath", "delayMs", "hold", "fail"]);
 const MOCK_ROUTE_ARG_KEYS = new Set([
   "ruleId", "urlPattern", "method", "requestHeaders", "requestBody", "requestBodyContains", "resourceType",
-  "statusCode", "headers", "body", "bodyBase64", "delayMs", "hold", "fail", "fetchReal", "times", "sequence",
+  "statusCode", "headers", "body", "bodyBase64", "bodyPath", "delayMs", "hold", "fail", "fetchReal", "times", "sequence",
   "scope", "waitForHit", "timeoutMs", "batch",
 ]);
 
@@ -384,7 +387,23 @@ function parseResponseStep(raw: unknown): StepResult {
   if (body !== undefined && (typeof body !== "string" || Buffer.byteLength(body, "utf8") > MOCK_ROUTE_LIMITS.bodyMaxBytes)) {
     return { ok: false, error: `body 必须是字符串且 UTF-8 不得超过 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节` };
   }
-  if (body !== undefined && args.bodyBase64 !== undefined) return { ok: false, error: "body 与 bodyBase64 互斥" };
+  let bodyPath: string | undefined;
+  if (args.bodyPath !== undefined) {
+    if (
+      typeof args.bodyPath !== "string" ||
+      !args.bodyPath.trim() ||
+      args.bodyPath.includes("\0") ||
+      /^(?:file|https?):/i.test(args.bodyPath.trim())
+    ) {
+      return { ok: false, error: "bodyPath 必须是合法的本地文件路径字符串（不含 URL 协议头）" };
+    }
+    bodyPath = args.bodyPath.trim();
+  }
+  const bodySourceCount =
+    (body !== undefined ? 1 : 0) +
+    (args.bodyBase64 !== undefined ? 1 : 0) +
+    (bodyPath !== undefined ? 1 : 0);
+  if (bodySourceCount > 1) return { ok: false, error: "body、bodyBase64 与 bodyPath 互斥" };
   let bodyBase64: string | undefined;
   if (args.bodyBase64 !== undefined) {
     const parsed = parseBase64(args.bodyBase64);
@@ -400,7 +419,7 @@ function parseResponseStep(raw: unknown): StepResult {
     }
     fail = args.fail as MockAbortReason;
     const hasResponse = Object.hasOwn(args, "statusCode") || Object.keys(parsedHeaders.value).length > 0 ||
-      (typeof body === "string" && body.length > 0) || (bodyBase64?.length ?? 0) > 0 || delayMs > 0;
+      (typeof body === "string" && body.length > 0) || (bodyBase64?.length ?? 0) > 0 || !!bodyPath || delayMs > 0;
     if (hasResponse) return { ok: false, error: "fail 不能与响应字段同时提供" };
   }
   return {
@@ -410,6 +429,7 @@ function parseResponseStep(raw: unknown): StepResult {
       headers: parsedHeaders.value,
       ...(typeof body === "string" ? { body } : {}),
       ...(bodyBase64 !== undefined ? { bodyBase64 } : {}),
+      ...(bodyPath !== undefined ? { bodyPath } : {}),
       delayMs,
       ...(args.hold === true ? { hold: true } : {}),
       ...(fail ? { fail } : {}),
@@ -463,7 +483,7 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
   if (sequence !== undefined && (!Array.isArray(sequence) || sequence.length === 0 || sequence.length > MOCK_ROUTE_LIMITS.sequenceMaxLength)) {
     return { ok: false, error: `sequence 必须是 1-${MOCK_ROUTE_LIMITS.sequenceMaxLength} 个响应步骤` };
   }
-  if (sequence !== undefined && ["statusCode", "headers", "body", "bodyBase64", "delayMs", "hold", "fail"].some((key) => Object.hasOwn(args, key))) {
+  if (sequence !== undefined && ["statusCode", "headers", "body", "bodyBase64", "bodyPath", "delayMs", "hold", "fail"].some((key) => Object.hasOwn(args, key))) {
     return { ok: false, error: "sequence 不能与单步响应字段同时提供" };
   }
   const stepInputs = sequence ?? [Object.fromEntries(Object.entries(args).filter(([key]) => MOCK_RESPONSE_STEP_KEYS.has(key)))];
@@ -643,9 +663,11 @@ export function summarizeMockRouteArgs(args: Record<string, unknown>): string {
     ? `${args.body.length} 字符`
     : typeof args.bodyBase64 === "string"
       ? `base64 ${args.bodyBase64.length} 字符`
-      : args.fetchReal === true
-        ? "真实正文"
-        : "0 字符";
+      : typeof args.bodyPath === "string"
+        ? `文件 ${pathBaseName(args.bodyPath)}`
+        : args.fetchReal === true
+          ? "真实正文"
+          : "0 字符";
   const scriptable = /html|javascript|ecmascript/.test(contentType) ? "，正文可被页面当脚本执行" : "";
   const headerNames = headerEntries.map(([key]) => key);
   const headers = headerNames.length > 0

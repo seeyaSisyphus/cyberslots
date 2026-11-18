@@ -1,0 +1,423 @@
+/**
+ * cyberslots-browser MCP 可视化测试实测问题单（BVT #1–#15）端到端回归测试。
+ *
+ * 页面替身统一复用共享 `__fixtures__/fakePage.ts`（契约 204），每条断言均指向真实修复变异点（契约 203）。
+ */
+
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const tempDirs: string[] = [];
+function makeTmp(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+vi.mock("electron", () => ({
+  app: { getPath: () => makeTmp("cs-bvt-userdata-") },
+  nativeImage: {
+    createFromBuffer: () => ({
+      getSize: () => ({ width: 600, height: 300 }),
+      toPNG: () => Buffer.from("png"),
+    }),
+  },
+}));
+
+vi.mock("playwright-core", () => ({ chromium: { connectOverCDP: vi.fn() } }));
+
+const ensureAgentTab = vi.fn();
+const agentViewReady = vi.fn(() => false);
+const onAgentViewReady = vi.fn(() => () => undefined);
+const agentListTabs = vi.fn();
+const agentNewTab = vi.fn();
+const agentCloseTab = vi.fn(async () => true);
+const closeAgentTabs = vi.fn();
+const agentMountZeroBounds = vi.fn();
+const agentSetBackgroundViewport = vi.fn();
+const agentActivateTab = vi.fn();
+
+vi.mock("./hostFactory", () => ({
+  createBrowserHost: vi.fn(() => ({
+    mode: "builtin",
+    running: true,
+    setExitHook: vi.fn(),
+    ensure: async () => 0,
+    stop: vi.fn(),
+    ensureAgentTab,
+    agentViewReady,
+    onAgentViewReady,
+    agentListTabs,
+    agentNewTab,
+    agentCloseTab,
+    closeAgentTabs,
+    agentMountZeroBounds,
+    agentSetBackgroundViewport,
+    agentActivateTab,
+  })),
+}));
+
+vi.mock("../log/logger", () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import { BrowserService } from "./BrowserService";
+import { FakePage, fakeCdpSession } from "./__fixtures__/fakePage";
+import { summarizeArgs, toolDef, validateArgs } from "./policy";
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  agentViewReady.mockReturnValue(false);
+});
+
+afterEach(() => {
+  while (tempDirs.length) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function textOf(res: { content: Array<{ type: string; text?: string }> }): string {
+  const first = res.content[0];
+  return first?.type === "text" ? (first.text ?? "") : "";
+}
+
+function createBuiltinService(wsRoot = "") {
+  const store = {
+    get: () => ({
+      browserUse: {
+        enabled: true,
+        mode: "builtin",
+        warmStart: true,
+        navWhitelist: ["localhost"],
+        agentTabs: true,
+        devtoolsReadPolicy: "ask",
+      },
+      claudeMcpConfig: "",
+    }),
+  };
+  const svc = new BrowserService(store as never, undefined);
+  (svc as unknown as { status: string }).status = "running";
+  const pages: FakePage[] = [];
+  const cdpSent: Array<{ tag: string; method: string; params: unknown }> = [];
+  const ctx = {
+    pages: () => pages.filter((p) => !p.closed),
+    newPage: vi.fn(async () => {
+      throw new Error("builtin should not call ctx.newPage");
+    }),
+    newCDPSession: async (p: FakePage) => {
+      const base = fakeCdpSession(p);
+      return {
+        send: async (method: string, params?: unknown) => {
+          cdpSent.push({ tag: p.tag, method, params });
+          return base.send(method, params);
+        },
+        detach: () => base.detach(),
+        on: (ev: string, cb: (...a: unknown[]) => void) => base.on(ev, cb),
+        off: (ev: string, cb: (...a: unknown[]) => void) => base.off(ev, cb),
+        once: (ev: string, cb: (...a: unknown[]) => void) => base.once(ev, cb),
+      };
+    },
+  };
+  const addPage = (p: FakePage): FakePage => {
+    p.ctx = ctx as never;
+    pages.push(p);
+    return p;
+  };
+  (svc as unknown as { pwBrowser: unknown }).pwBrowser = {
+    isConnected: () => true,
+    contexts: () => [ctx],
+    close: async () => undefined,
+  };
+  svc.attach({ send: vi.fn(), isDestroyed: () => false } as never);
+  svc.bindSessionResolver((() => ({ engine: "kimi", permissionMode: "yolo", root: wsRoot })) as never);
+  return { svc, addPage, cdpSent };
+}
+
+describe("BVT 实测问题单端到端回归（#3 / #4 / #5 / #6 / #7 / #9 / #10 / #11 / #14 / #15）", () => {
+  it("BVT #3/#5：navigate_page / reload / new_page 支持 waitUntil='commit'（跳过 settleDomQuiet 抓骨架态）与静态 html / data:text/html / about:blank（摘要脱敏正文）", async () => {
+    // 变异点：若 waitUntil='commit' 未跳过 settleDomQuiet → domQuietCalls > 0；
+    // 若 html 未走 Page.setDocumentContent → setDocCalls 断言红；若摘要泄露 HTML 正文 → not.toContain 断言红。
+    expect(validateArgs(toolDef("navigate_page")!, { html: "<h1>smoke</h1>" })).toBeUndefined();
+    expect(validateArgs(toolDef("navigate_page")!, { url: "data:text/html,<h1>ok</h1>", waitUntil: "commit" })).toBeUndefined();
+    expect(validateArgs(toolDef("reload")!, { waitUntil: "commit" })).toBeUndefined();
+    expect(validateArgs(toolDef("reload")!, { waitUntil: "bogus" })).toContain("waitUntil");
+    expect(summarizeArgs("navigate_page", { html: "<div>SECRET_DOM_TOKEN</div>" })).not.toContain("SECRET_DOM_TOKEN");
+    expect(summarizeArgs("navigate_page", { url: "data:text/html,SECRET_INLINE" })).not.toContain("SECRET_INLINE");
+
+    const { svc, addPage, cdpSent } = createBuiltinService();
+    let domQuietCount = 0;
+    let reloadWaitUntil: string | undefined;
+    const p1 = addPage(
+      new FakePage("target-1", {
+        url: "http://localhost:5173/ui/",
+        goto: "navigate",
+        evaluate: (fn) => {
+          if (typeof fn === "string" && fn.includes("__cyberslotsDomQuiet")) domQuietCount++;
+          return true;
+        },
+      }),
+    );
+    (p1 as unknown as { reload: (o?: { waitUntil?: string }) => Promise<null> }).reload = async (o) => {
+      reloadWaitUntil = o?.waitUntil;
+      return null;
+    };
+    agentListTabs.mockReturnValue([
+      {
+        targetId: "target-1",
+        tabId: "tab-1",
+        epoch: 1,
+        sessionId: "s1",
+        webContentsId: 11,
+        url: p1.currentUrl,
+        title: "SPA",
+        owner: "agent",
+        active: false,
+        visible: false,
+      },
+    ]);
+    agentNewTab.mockResolvedValue({ targetId: "target-1", tabId: "tab-1" });
+
+    domQuietCount = 0;
+    const navCommit = await svc.execute("s1", "navigate_page", {
+      url: "http://localhost:5173/ui/dashboard",
+      waitUntil: "commit",
+    });
+    expect(navCommit.isError).toBeUndefined();
+    expect(domQuietCount).toBe(0);
+
+    const reloadCommit = await svc.execute("s1", "reload", { waitUntil: "commit" });
+    expect(reloadCommit.isError).toBeUndefined();
+    expect(reloadWaitUntil).toBe("commit");
+    expect(domQuietCount).toBe(0);
+
+    const navHtml = await svc.execute("s1", "navigate_page", {
+      html: "<!doctype html><html><body><div id='bvt-smoke'>ready</div></body></html>",
+    });
+    expect(navHtml.isError).toBeUndefined();
+    const setDoc = cdpSent.find((c) => c.method === "Page.setDocumentContent");
+    expect(setDoc?.params).toMatchObject({ frameId: "F1" });
+  });
+
+  it("BVT #4/#10/#11：list_pages / show_page / set_viewport 的 visible 与离屏语义一致；换页告警失效 scope='page' Mock；turnEnded 回收后 close_page 幂等成功", async () => {
+    const { svc, addPage } = createBuiltinService();
+    const tab1 = addPage(
+      new FakePage("target-a", {
+        url: "http://localhost:5173/ui/a",
+        evaluate: (fn) =>
+          String(fn) === "true"
+            ? true
+            : { pageVisible: true, readyState: "complete", innerWidth: 1440, innerHeight: 900, devicePixelRatio: 1 },
+      }),
+    );
+    addPage(new FakePage("target-b", { url: "about:blank", evaluate: () => true }));
+
+    // 宿主面板未展开：宿主 active=true 但真实 visible=false
+    agentNewTab.mockResolvedValue({ targetId: "target-a", tabId: "tab-a" });
+    agentListTabs.mockReturnValue([
+      { targetId: "target-a", tabId: "tab-a", epoch: 1, sessionId: "s1", webContentsId: 21, url: tab1.currentUrl, title: "TabA", owner: "agent", active: true, visible: false },
+    ]);
+    agentActivateTab.mockReturnValue({ ok: true, visible: false, popped: false });
+    await svc.execute("s1", "snapshot", {});
+
+    const listed1 = JSON.parse(textOf(await svc.execute("s1", "list_pages", {}))) as Array<{
+      pageId: string;
+      visible: boolean;
+      evidenceScope: string;
+    }>;
+    const pageIdA = listed1[0]!.pageId;
+    expect(listed1[0]).toMatchObject({
+      visible: false,
+      evidenceScope: "agent-virtual-viewport",
+    });
+
+    const shown = JSON.parse(textOf(await svc.execute("s1", "show_page", { pageId: pageIdA }))) as {
+      activated: boolean;
+      visible: boolean;
+      note?: string;
+    };
+    expect(shown).toMatchObject({ activated: true, visible: false });
+    expect(shown.note).toContain("surface=offscreen");
+
+    const vpRes = JSON.parse(textOf(await svc.execute("s1", "set_viewport", { width: 1440, height: 900 }))) as {
+      visible: boolean;
+    };
+    expect(vpRes.visible).toBe(false);
+
+    // 在 tab-a 注册默认 scope='page' 的 Mock，再 new_page 打开 tab-b → 回执必须告警原页 scope='page' Mock 在新页不生效
+    const mockRes = await svc.execute("s1", "mock_route", { urlPattern: "/api/list", body: "[]" });
+    expect(mockRes.isError).toBeUndefined();
+
+    agentNewTab.mockResolvedValue({ targetId: "target-b", tabId: "tab-b" });
+    agentListTabs.mockReturnValue([
+      { targetId: "target-a", tabId: "tab-a", epoch: 1, sessionId: "s1", webContentsId: 21, url: tab1.currentUrl, title: "TabA", owner: "agent", active: false, visible: false },
+      { targetId: "target-b", tabId: "tab-b", epoch: 1, sessionId: "s1", webContentsId: 22, url: "http://localhost:5173/ui/b", title: "TabB", owner: "agent", active: true, visible: false },
+    ]);
+    const newPageRes = await svc.execute("s1", "new_page", { url: "http://localhost:5173/ui/b" });
+    expect(newPageRes.isError).toBeUndefined();
+    expect(textOf(newPageRes)).toContain('scope="page"');
+
+    // 回合结束自动回收 agent 标签页后，下一回合清理调用 close_page(pageIdA) 应幂等成功而非报错阻断
+    svc.turnEnded("s1");
+    const closedAfterTurn = await svc.execute("s1", "close_page", { pageId: pageIdA });
+    expect(closedAfterTurn.isError).toBeUndefined();
+    expect(JSON.parse(textOf(closedAfterTurn))).toMatchObject({
+      pageId: pageIdA,
+      closed: true,
+      alreadyClosed: true,
+    });
+  });
+
+  it("BVT #6/#7/#14/#15：scroll_page 自动探测内层容器；evaluate_script 兼容延迟路由跳转与 >4000 字符结构化落盘；clip 截图后 click_at 默认坐标准确映射", async () => {
+    const { svc, addPage } = createBuiltinService();
+    const moveSpy = vi.fn(async () => undefined);
+    const clickSpy = vi.fn(async () => undefined);
+    let evalMode: "scroll" | "late-nav" | "allow-nav" | "huge" = "scroll";
+    const page = addPage(
+      new FakePage("target-main", {
+        url: "http://localhost:5173/ui/orders",
+        evaluate: async (fn) => {
+          const src = String(fn);
+          if (src === "true" || src.includes("readyState")) return true;
+          if (src.includes("__cyberslotsDomQuiet")) return undefined;
+          if (evalMode === "scroll") {
+            if (src.includes('kind: "cs-scroll-pre"')) return { kind: "cs-scroll-pre", vw: 1440, vh: 900 };
+            if (src.includes('target: "inner-container"')) {
+              return {
+                ok: true,
+                target: "inner-container",
+                selector: "main.app-main",
+                autoDetected: true,
+                before: { left: 0, top: 0 },
+                after: { left: 0, top: 600 },
+                moved: true,
+                atEdge: false,
+              };
+            }
+            return undefined;
+          }
+          if (evalMode === "late-nav") {
+            setTimeout(() => page.emitNavigate("http://localhost:5173/ui/detail"), 130);
+            throw new Error("page.evaluate: Execution context was destroyed, most likely because of a navigation.");
+          }
+          if (evalMode === "allow-nav") {
+            throw new Error("page.evaluate: Execution context was destroyed, most likely because of a navigation.");
+          }
+          return { rows: Array.from({ length: 200 }, (_, i) => `row-${i}-${"x".repeat(25)}`) };
+        },
+      }),
+    );
+    page.mouse.move = moveSpy;
+    page.mouse.click = clickSpy;
+    agentListTabs.mockReturnValue([
+      { targetId: "target-main", tabId: "tab-m", epoch: 1, sessionId: "s1", webContentsId: 31, url: page.currentUrl, title: "Orders", owner: "agent", active: false, visible: false },
+    ]);
+    agentNewTab.mockResolvedValue({ targetId: "target-main", tabId: "tab-m" });
+
+    // #6: 默认 scroll_page 先移到视口中心，再自动探测 main.app-main 内层滚动并回报结构化偏移
+    const scrollRes = await svc.execute("s1", "scroll_page", { direction: "down", amount: 600 });
+    expect(scrollRes.isError).toBeUndefined();
+    expect(moveSpy).toHaveBeenCalledWith(720, 450);
+    expect(JSON.parse(textOf(scrollRes))).toMatchObject({
+      ok: true,
+      target: "inner-container",
+      selector: "main.app-main",
+      autoDetected: true,
+      moved: true,
+    });
+
+    // #7a: 超过 100ms grace 的迟到路由跳转不再误抛异常，返回 { navigated: true, url }
+    evalMode = "late-nav";
+    const lateNavRes = await svc.execute("s1", "evaluate_script", { script: "document.querySelector('a').click()" });
+    expect(lateNavRes.isError).toBeUndefined();
+    expect(JSON.parse(textOf(lateNavRes))).toMatchObject({
+      navigated: true,
+      url: "http://localhost:5173/ui/detail",
+    });
+
+    // #7b: 同 URL 重载 / 微前端卸载配合 allowNavigation: true 返回结构化成功
+    evalMode = "allow-nav";
+    const allowNavRes = await svc.execute("s1", "evaluate_script", {
+      script: "location.reload()",
+      allowNavigation: true,
+    });
+    expect(allowNavRes.isError).toBeUndefined();
+    expect(JSON.parse(textOf(allowNavRes))).toMatchObject({ navigated: true });
+
+    // #15: >4000 字符返回值自动落盘并返回结构化 { truncated: true, artifactId, filePath, preview }
+    evalMode = "huge";
+    const hugeRes = await svc.execute("s1", "evaluate_script", { script: "window.__dumpRows()" });
+    expect(hugeRes.isError).toBeUndefined();
+    const hugeJson = JSON.parse(textOf(hugeRes)) as {
+      truncated: boolean;
+      totalChars: number;
+      filePath: string;
+      artifactId: string;
+      preview: string;
+    };
+    expect(hugeJson.truncated).toBe(true);
+    expect(hugeJson.totalChars).toBeGreaterThan(4000);
+    expect(hugeJson.artifactId).toContain("evaluate_script-");
+    expect(existsSync(hugeJson.filePath)).toBe(true);
+    expect(readFileSync(hugeJson.filePath, "utf8").length).toBe(hugeJson.totalChars);
+
+    // #14: clip 截图后不强制显式传 space:'css'，默认 click_at(x,y) 按裁剪区映射点击正确 CSS 坐标
+    const shotRes = await svc.execute("s1", "take_screenshot", {
+      clip: { x: 100, y: 200, width: 300, height: 150 },
+    });
+    expect(shotRes.isError).toBeUndefined();
+    // 图像尺寸为 600×300（2x 缩放），截图内 (120, 60) → CSS (100 + 60, 200 + 30) = (160, 230)
+    const clickAtRes = await svc.execute("s1", "click_at", { x: 120, y: 60 });
+    expect(clickAtRes.isError).toBeUndefined();
+    expect(clickSpy).toHaveBeenCalledWith(160, 230);
+  });
+
+  it("BVT #9：真实 McpLoopback HTTP 通道放行 >64KB 的大体积 mock_route 请求体（上限升至 4MiB）", async () => {
+    const { svc, addPage } = createBuiltinService();
+    const page = addPage(new FakePage("target-loop", { url: "http://localhost:5173/ui/", evaluate: () => true }));
+    agentListTabs.mockReturnValue([
+      { targetId: "target-loop", tabId: "tab-loop", epoch: 1, sessionId: "s1", webContentsId: 41, url: page.currentUrl, title: "Loop", owner: "agent", active: false, visible: false },
+    ]);
+    agentNewTab.mockResolvedValue({ targetId: "target-loop", tabId: "tab-loop" });
+
+    await svc.warmEndpoint();
+    const acp = svc.acpMcpServers("s1")[0]!;
+    const envMap = Object.fromEntries(acp.env.map((e) => [e.name, e.value]));
+    const { port } = JSON.parse(readFileSync(String(envMap.CYBERSLOTS_MCP_PORTFILE), "utf8")) as { port: number };
+    const token = String(envMap.CYBERSLOTS_MCP_TOKEN);
+    try {
+      const largeBody = JSON.stringify({
+        items: Array.from({ length: 1800 }, (_, i) => ({ id: i, name: `row-${i}-payload-value` })),
+      });
+      expect(Buffer.byteLength(largeBody, "utf8")).toBeGreaterThan(70 * 1024);
+
+      const resp = await fetch(`http://127.0.0.1:${port}/call`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+          "x-cyberslots-client": "stdio-test",
+        },
+        body: JSON.stringify({
+          sessionId: "s1",
+          name: "mock_route",
+          args: {
+            ruleId: "large-inline",
+            urlPattern: "/api/items",
+            body: largeBody,
+          },
+        }),
+      });
+      expect(resp.status).toBe(200);
+      const json = (await resp.json()) as { isError?: boolean; content: Array<{ text?: string }> };
+      expect(json.isError).toBeUndefined();
+      expect(JSON.parse(json.content[0]?.text ?? "{}")).toMatchObject({
+        ruleId: "large-inline",
+      });
+    } finally {
+      await svc.stop();
+    }
+  });
+});
