@@ -151,7 +151,7 @@
 
 ### 8.3 迁槽统一提交与公告（`src/main/engine/session/sessionRuntimeLifecycle.ts`）
 
-- **单一提交路径**：`maybeFallbackAntigravityModel(s, targetSlot)`（用户正在切换模型时让位，不覆盖 `desiredModel`）+ `commitAntigravitySlotMigration` 把「写 `antigravityAccountSlot` / 清 `engineSessionId`·`engineSessionCwd`·`towerRetainFromEngineSessionId` / 清 `modelFailureCount` 与运行时模型快照 / 落盘 / 推 `session.meta` 与 `models.update` / 系统公告」收成一条路径，四条入路（启动前 `reconcileAntigravitySlotBeforeStart`、运行期 `onSlotInvalidated` → `reconcileInvalidatedAntigravitySlot`、启动期 `reconcileUnavailableAntigravitySlots`、手动切号）共用。
+- **单一提交路径**：`maybeFallbackAntigravityModel(s, targetSlot)`（用户正在切换模型时让位，不覆盖 `desiredModel`）+ `commitAntigravitySlotMigration` 把「写 `antigravityAccountSlot` / 清 `engineSessionId`·`engineSessionCwd`·`towerRetainFromEngineSessionId` / 清 `modelFailureCount` 与运行时模型快照 / 落盘 / 推 `session.meta` 与 `models.update` / 系统公告」收成一条路径，三条自动入路（启动前 `reconcileAntigravitySlotBeforeStart`、运行期 `onSlotInvalidated` → `reconcileInvalidatedAntigravitySlot`、启动期 `reconcileUnavailableAntigravitySlots`）共用；手动切号另走前置校验（目标槽 `isSlotModelUnavailable` 为真即明确拒绝并提示换模型 / 换号），不做静默回落。
 - **公告口径**：迁槽且回落时写「账号 N 已移除 / 已退出登录 / 已不可用，已自动将该会话迁移到账号 M；因原模型 X 不可用，已自动回退为 Y，并携带本地上下文继续」；无回落时保持原文案。启动期扫描在 §7.6 基础上补上「槽 2+ 不可用（`isSlotUsable` 为假）」这一判据。
 - **全池无该模型的出口**：`healAntigravityUnavailableAccount` 在 `findFailover` 明确返回 `reason: 'model-unavailable'` 且本槽目录有候选时，回落到目录模型 + 校正思考档并重试一次（公告「所有可用账号均不支持模型 X，已自动回退为 Y 并继续」）；目录未知或无候选时递增 `modelFailureCount`，`warmUp` 以 `limit = supportsModelNotFoundHeal ? 2 : 1` 熔断（Antigravity 为 1），不再每次点开会话都空跑 15 秒刷同一条错。**不变量不变**：只要备用槽可能支持原模型，先切号保模型，确认全池不支持才回落。
 - **冷会话批量迁槽瘦身**：`migrateInvalidAntigravitySessions` 对「已 `closed`、无适配器、无在途启动、无挂起工作」的冷会话跳过 `close()` 与逐条 `persistMetasNow()`（改循环末统一一次落盘），非原常驻会话迁完异步 `evict`，退号不再串行阻塞主进程。
@@ -165,7 +165,7 @@
 ### 8.5 分支不再被死运行时堵死（`sessionSwitchCoordinator.ts` / `plugins/types.ts` / `plugins/codex.plugin.ts` / `SessionManager.ts`）
 
 - **能力位**：`EngineDescriptor` 新增 `usesRuntimeForkSource`（codex 的惰性分叉采集 `forkSource` 时为真），`SessionManager` 注入 `supportsRuntimeFork = capability.fork.state === 'native' || usesRuntimeForkSource`。
-- **`fork()` 行为**：只有 `supportsRuntimeFork` 为真才 `ensureRuntime(src)`；Antigravity 等「文本种子 / 文件分叉」引擎**不为采集源冷唤醒**。即使真唤醒了，`ensureRuntime` 抛错也只记 warn 并降级 `seedOnly = true`，分支照常创建（不再连带失败）。
+- **`fork()` 行为**：仅在「源不忙且 `supportsRuntimeFork` 为真」时才 `ensureRuntime(src)`；Antigravity 等「文本种子 / 文件分叉」引擎**不为采集源冷唤醒**。即使真唤醒了，`ensureRuntime` 抛错也只记 warn 并降级 `seedOnly = true`，分支照常创建（不再连带失败）。
 - **分支模型与窗口**：继承槽若明确不支持源模型，按 `resolveAntigravitySlotModelFallback` 回落 `modelId` / `effort`，并按新模型解析上下文窗口（`resolveModelContextWindow` → fork 窗口 → 源窗口），分支首条系统公告写明「账号 N 不支持原模型 X，分支已自动切换为 Y」。
 
 ### 8.6 关键文件
