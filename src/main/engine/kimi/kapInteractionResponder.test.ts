@@ -17,7 +17,7 @@ function makeLifecycle() {
     planOptionLabels: new Map(),
     questionFlows: new Map(),
     questionSteps: new Map(),
-    ingest: (frame) => kernel.ingest(frame),
+    emitFrame: (frame) => kernel.applyIntent(frame),
     markResolved: vi.fn(),
     audit: vi.fn(),
     resumeWatchdog: vi.fn(),

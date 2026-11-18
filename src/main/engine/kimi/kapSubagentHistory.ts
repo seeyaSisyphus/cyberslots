@@ -7,7 +7,8 @@
  */
 
 import { L } from '../../i18n';
-import { asRecord, errorMessage, stringifyOutputFull, type KapAuditSummary } from './kapCommon';
+import { errorMessage, stringifyOutputFull, type KapAuditSummary } from './kapCommon';
+import { kapRecord } from './dialect/wireParse';
 import { safeJsonKey } from './kapTranscriptIngressBase';
 import { displaySummary } from './kapToolView';
 
@@ -163,7 +164,7 @@ export function pushSeedItem(view: KapSubagentHistoryView, item: Json): void {
     const toolCallId = String(item.item_id ?? '');
     const toolName = String(item.name ?? 'tool');
     if (toolName === 'TodoList') return;
-    const display = asRecord(item.display);
+    const display = kapRecord(item.display);
     const target =
       display === undefined ? toolName : displaySummary(item.display) || toolName;
     view.stream.pushToolCall({

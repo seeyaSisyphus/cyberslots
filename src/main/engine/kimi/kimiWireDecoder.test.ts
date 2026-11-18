@@ -2,7 +2,14 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { TurnLifecycleKernel, validateCanonicalFrame, type CanonicalFrame } from '../ir';
+import {
+  EngineSessionPipeline,
+  ShadowDualRunComparator,
+  TurnLifecycleKernel,
+  validateCanonicalFrame,
+  type CanonicalFrame,
+} from '../ir';
+import { DEFAULT_KIMI_FALLBACK_PROFILE } from './KimiKapAdapter';
 import {
   decodeKapCompactFrame,
   decodeKapErrorFrame,
@@ -227,6 +234,43 @@ describe('kimiWireDecoder (pure wire -> CanonicalFrame)', () => {
       expect(result.intents).toEqual(decoded);
       kernel.applyDecodeResult(result);
       expect(events.length, `${scenario} produced zero kernel events`).toBeGreaterThan(0);
+    }
+  });
+
+  it('matches legacy TurnLifecycleKernel path with zero ShadowDualRunComparator mismatches across recorded kimi snapshots', () => {
+    const scenarios = existsSync(KIMI_SNAPSHOT_ROOT)
+      ? readdirSync(KIMI_SNAPSHOT_ROOT).filter((d) =>
+          existsSync(join(KIMI_SNAPSHOT_ROOT, d, 'wire.jsonl')),
+        )
+      : [];
+    expect(scenarios.length).toBeGreaterThanOrEqual(8);
+
+    for (const scenario of scenarios) {
+      const comparator = new ShadowDualRunComparator({
+        sessionId: `kimi-shadow-${scenario}`,
+        engine: 'kimi',
+        kernel: 'turnSettlement',
+      });
+      const legacyKernel = new TurnLifecycleKernel({
+        sessionId: `kimi-shadow-legacy-${scenario}`,
+        engine: 'kimi',
+        emit: (ev) => comparator.recordLegacy(ev),
+      });
+      const pipeline = new EngineSessionPipeline({
+        engine: 'kimi',
+        sessionId: `kimi-shadow-pipe-${scenario}`,
+        profile: DEFAULT_KIMI_FALLBACK_PROFILE,
+        emit: () => undefined,
+        shadowComparator: comparator,
+      });
+
+      legacyKernel.beginPrompt({ turnId: 1 });
+      pipeline.beginPrompt({ turnId: 1 });
+      const entries = readWireLines(scenario);
+      const result = decodeKimiWireResult(entries, { turnId: 1 });
+      legacyKernel.applyDecodeResult(result);
+      pipeline.applyDecodeResult(result);
+      expect(comparator.summary().mismatched, `scenario ${scenario}`).toBe(0);
     }
   });
 });

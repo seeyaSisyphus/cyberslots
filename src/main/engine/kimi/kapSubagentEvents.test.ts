@@ -19,7 +19,7 @@ function createSubagentHarness() {
   });
 
   const host: KapSubagentEventsHost = {
-    ingest: (frame) => kernel.ingest(frame),
+    emitFrame: (frame) => kernel.applyIntent(frame),
     displayView: (d) => ({ title: String(d?.kind ?? 'tool'), toolKind: 'other' }),
     getCwd: () => '/repo',
     getSessionId: () => 'sess-1',
