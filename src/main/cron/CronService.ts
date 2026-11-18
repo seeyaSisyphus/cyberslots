@@ -12,86 +12,47 @@
 
 import { app } from 'electron';
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { basename, extname, join, resolve } from 'node:path';
+import { join } from 'node:path';
 
-import type { CronRun, CronRunItem, CronTask, EngineId, EngineSwitchHandover, NotificationKind } from '@shared/types';
-import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
-import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
-import { isSafeCronTaskId, safeCronTaskIdOrNull, sanitizeCronTaskId } from '@shared/cronTaskId';
-import { estimateSeedTokens } from '@shared/seedTokens';
+import type { CronRun, CronRunItem, CronTask, EngineId, NotificationKind } from '@shared/types';
+import { safeCronTaskIdOrNull } from '@shared/cronTaskId';
 import { splitBoundSessionIds, taskTargetIds } from '@shared/cronTargets';
 import type { CronRailSkipReason } from '@shared/ipc';
 import type { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
-import { readEngineConfigs } from '../config/engineConfigs';
-import { engineAvailabilityFromSnapshot } from '@shared/engineAvailability';
 import { cronMatches, validateCron } from './cronMatch';
 import { normalizeCronHandover } from './cronHandover';
+import {
+  autoTitleCronFirstPrompt,
+  awaitCronQueuedTurn,
+  cronErrMsg as errMsg,
+  loadCronRunsFromDisk,
+  loadCronTasksFromDisk,
+  materializeCronAttachments,
+  normalizeCronEngine,
+  probeCronEngineUsable,
+  removeCronAttachDir,
+  RUNS_CAP,
+  sanitizeCronAgentPreset,
+  sweepCronLegacyAttachDirs,
+  switchCronTargetEngine,
+  waitForCronSessionIdle,
+} from './cronRunSupport';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
-import { isPathWithin, pathKeyOf } from '../util/pathFlavor';
 import { notifyWithSession } from '../notify';
-import { generateTitle } from '../titleGen';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 
+export { sanitizeCronAgentPreset };
+
 const TICK_MS = 20_000;
-/** 运行台账上限（超出删最旧；全量推送体积小）。 */
-const RUNS_CAP = 50;
 /** 串行模式等待目标会话空闲的绝对上限。 */
 const IDLE_WAIT_TIMEOUT_MS = 60 * 60 * 1000;
 /** 并行派发并发窗口的缺省值与可调范围（settings.cronParallelConcurrency 覆盖缺省）。 */
 const PARALLEL_CONCURRENCY_DEFAULT = 5;
 const PARALLEL_CONCURRENCY_MIN = 1;
 const PARALLEL_CONCURRENCY_MAX = 20;
-
-/** 引擎字段迁移（幂等）：退役 id `omp-rpc` → `omp`（2026-10-21 正名）。
- *  存量 tasks.json 里的 engine/switchEngine 可能仍是旧值：不迁移则独立任务
- *  触发时 `sessions.create` 抛「未知引擎」，switchEngine 任务在
- *  `forkToEngine` 同样失败（任务直接 error，用户只能手改配置）。
- *  非法值返回 undefined 并留痕，由调用方决定回落（load）或拒绝（upsert）。 */
-function normalizeCronEngine(
-  value: unknown,
-  field: 'engine' | 'switchEngine',
-  task: Pick<CronTask, 'id' | 'name'>,
-  phase: 'load' | 'upsert',
-): EngineId | undefined {
-  if (value === LEGACY_ENGINE_ID_OMP_RPC) {
-    log.info('cron', 'legacy omp-rpc engine migrated to omp', { taskId: task.id, name: task.name, field, phase });
-    return 'omp';
-  }
-  if (typeof value === 'string' && Object.hasOwn(ENGINE_LABELS, value)) return value as EngineId;
-  if (value !== undefined && value !== null && value !== '') {
-    log.warn('cron', 'invalid engine value dropped', {
-      taskId: task.id,
-      name: task.name,
-      field,
-      value: typeof value === 'string' ? value : typeof value,
-      phase,
-    });
-  }
-  return undefined;
-}
-/**
- * 校验并清理定时任务的 agentPreset 字段（唯一真源）：
- * 仅当有效执行引擎为 dsh 时（独立任务 engine==='dsh' 或换引擎 switchEngine==='dsh'），
- * 且值为合法非空字符串时保留（trim 并限制最大 64 字符）；其余场景一律规整为 undefined。
- */
-export function sanitizeCronAgentPreset(task: {
-  engine?: unknown;
-  switchEngine?: unknown;
-  sessionId?: unknown;
-  sessionIds?: unknown;
-  agentPreset?: unknown;
-}): string | undefined {
-  const isBound = Boolean(task.sessionId || (Array.isArray(task.sessionIds) && task.sessionIds.length > 0));
-  const effectiveEngine = isBound ? task.switchEngine : task.engine;
-  if (!engineSupportsAgentPreset(typeof effectiveEngine === 'string' ? effectiveEngine : undefined)) return undefined;
-  if (typeof task.agentPreset !== 'string') return undefined;
-  const trimmed = task.agentPreset.trim();
-  return trimmed ? trimmed.slice(0, 64) : undefined;
-}
 
 
 /** 进行中 run 的内存控制器：取消标记随进程存活，不落盘（重启后 zombie run
@@ -1036,171 +997,25 @@ export class CronService {
     item: CronRunItem,
     ensureEngineUsable: () => Promise<boolean>,
   ): Promise<boolean> {
-    const target = task.switchEngine!;
-    const meta = this.sessions.list().find((m) => m.id === item.sessionId);
-    if (!meta) {
-      this.setItem(runRec, item, 'skipped', { error: L('会话已删除', 'Session deleted') });
-      return false;
-    }
-    if (meta.engine === target) {
-      // DSH 的 agent preset 是**会话身份**（首回合后 `agent-preset/locked`，无事后切换入口）。
-      // 同引擎但 preset 不同时绝不能早退「照常执行」：任务卡显示 minimal、实际跑在
-      // standard 会话里，用户看到的模式是假的。没有合法的原地换 preset 链，明确拒绝。
-      if (target === 'dsh' && task.agentPreset && meta.agentPreset !== task.agentPreset) {
-        this.setItem(runRec, item, 'error', {
-          error: L(
-            `会话模式为 ${meta.agentPreset ?? '未记录'}，任务要求 ${task.agentPreset}；DSH 模式创建后不可更改，请新建会话或改用匹配模式的任务`,
-            `Session preset is ${meta.agentPreset ?? 'unrecorded'}, but the task requires ${task.agentPreset}; DSH presets are fixed after creation — create a new session or use a matching task`,
-          ),
-        });
-        return false;
-      }
-      if (task.modelId && meta.modelId !== task.modelId) {
-        try {
-          await this.sessions.setModel(item.sessionId, task.modelId);
-        } catch (err) {
-          log.warn('cron', 'failed to set model on existing session', { sessionId: item.sessionId, modelId: task.modelId, err });
-        }
-      }
-      return true;
-    }
-    if (!(await ensureEngineUsable())) {
-      this.setItem(runRec, item, 'error', { error: L(`引擎不可用：${ENGINE_LABELS[target]}`, `Engine unavailable: ${ENGINE_LABELS[target]}`) });
-      return false;
-    }
-    // 预检（纯测量）：拿历史轮数与目标窗口，供 auto 档决策与台账记账。
-    // 测量失败不再「按全量档走」：2026-10-23 起原生超窗在交互路径放行（行条兜底），
-    // 无人值守的 full-or-fail 必须自己兜住「测不到就不冒险」；auto 档保持既有
-    // 「按全量档走」语义（A5 行为不变），残余窄窗见 spec R-11。
-    const plan = await this.sessions
-      // needProseFit=false：cron 的自动交接只用到 tier/window/turns/estTokens —— keep-prose
-      // 档的**取舍测算由 fork 内部自己算**（`handoverSeedBudget(plan.window)` 同源），cron
-      // 侧不消费 `keepProseFit`（台账读的是 `handoverReceipt`）→ 不必付这份钱（大历史可达
-      // 数百毫秒且阻塞主进程，批量任务会逐 item 累积）。
-      .planEngineSwitch(item.sessionId, target, { modelId: task.modelId || undefined, effort: task.effort || undefined }, false)
-      .catch(() => undefined);
-    const cfg = task.handover;
-    let handover: EngineSwitchHandover | undefined;
-    if (!plan && cfg === 'full-or-fail') {
-      this.setItem(runRec, item, 'error', {
-        error: L(
-          '全量上下文交接无法测量目标窗口（预检失败）；该任务配置为「装不下即失败」，本次不切换。',
-          'Full-context handover could not measure the target window (precheck failed); the task is configured as "fail if it does not fit", so this run did not switch.',
-        ),
-      });
-      return false;
-    }
-    if (plan?.tier === 'over') {
-      if (cfg === 'full-or-fail') {
-        // 完整性优先：不降级重试、不静默裁剪，直接判本次 item 失败（原因含数字）。
-        // over 有两支来源（窗口已知超可用窗口 / 窗口未知但超绝对可投递上限），
-        // 窗口未知时不能把 undefined 拼进文案。
-        this.setItem(runRec, item, 'error', {
-          error: plan.window
-            ? L(
-                `全量上下文交接装不下目标窗口：历史 ${plan.turns} 轮 ≈${plan.estTokens} tokens，${ENGINE_LABELS[target]} 窗口 ≈${plan.window} tokens（该任务配置为「装不下即失败」）`,
-                `Full-context handover does not fit: ${plan.turns} turns ≈${plan.estTokens} tokens vs ${ENGINE_LABELS[target]} window ≈${plan.window} tokens (task configured as "fail if it does not fit")`,
-              )
-            : L(
-                `全量上下文交接无法投递：历史 ${plan.turns} 轮 ≈${plan.estTokens} tokens，且 ${ENGINE_LABELS[target]} 的窗口未知（引擎未上报）——已超过可投递上限（该任务配置为「装不下即失败」）`,
-                `Full-context handover cannot be delivered: ${plan.turns} turns ≈${plan.estTokens} tokens and the ${ENGINE_LABELS[target]} window is unknown (never reported) — beyond the deliverable limit (task configured as "fail if it does not fit")`,
-              ),
-        });
-        return false;
-      }
-      // auto（缺省）：降级「正文全留」（keep-prose）—— 正文与子代理结论全留，只裁早期
-      // 工具输出的原文（预算按目标窗口；窗口未知落 40k 地板并如实披露）。
-      // 2026-09-27 用户口径：各位置一律「能无损则无损，不够则最大可能保留信息」，
-      // 原先的「只带最近 N 轮」（整轮丢弃正文）已删除。
-      handover = { mode: 'keep-prose' };
-    }
-    try {
-      const created = await this.sessions.forkToEngine(item.sessionId, target, {
-        modelId: task.modelId || undefined,
-        effort: task.effort || undefined,
-        // 全量档不传 handover（缺省即全量）：保持与既有调用完全一致的入参形状。
-        ...(handover ? { handover } : {}),
-        ...(task.agentPreset ? { agentPreset: task.agentPreset } : {}),
-      });
-      // 台账记账**优先取主进程的瞬时交接回执**（SessionManager.handoverReceipt）：
-      // 它带 serializeHistoryWithStats 的实测统计（turns / droppedTurns /
-      // seedChars，以及 plan 推算不出的**轮内尾部硬截断** truncated）。cron 是无
-      // 人值守场景，台账是唯一披露面，所以要按真账写。
-      // 回执缺席（不可达的旧路径 / 空白会话原地换引擎）才回落到下面的 plan 推算。
-      const receipt = created.id !== item.sessionId ? this.sessions.handoverReceipt(created.id) : undefined;
-      // 兜底记账（plan 推算）：丢轮数按「全量轮数 − 实带轮数」；estTokens 用真实
-      // 种子长度（含视觉转写，≥ 预检的上界估算），窗口取预检值。
-      // 只在**真的做了有历史的交接**时记：预检缺席（测量失败 → plan 未得）与
-      // 空白会话原地换引擎都没有「交接了几轮」可言，硬记会写出「全量交接 0 轮
-      // ≈X tokens」这种半真账。
-      const fullTurns = plan?.turns ?? 0;
-      // keep-prose 档正文全留 → 实带轮数就是全量轮数（该档不按轮数裁剪）。
-      const keptTurns = fullTurns;
-      if (created.id !== item.sessionId && receipt) {
-        // 原生档（codec 写引擎原生会话文件）：receipt.seedChars 是**落盘 JSONL 的
-        // 字符数，含 base64 图片**（一张 4MB 截图 ≈ 5.6M 字符），按 1 token/字符
-        // 换算会夸大数个数量级，写成 estTokens 会得到「≈17,000,000 tokens vs 窗口
-        // ≈200,000」这种自相矛盾的台账。故原生档**不写 estTokens**，改以件数如实
-        // 披露交接了什么（件数缺省按 0，消费端不必再兜）。
-        const nativeStats = receipt.native ? receipt.nativeStats : undefined;
-        this.setItem(runRec, item, item.status, {
-          handover: receipt.native
-            ? {
-                mode: receipt.mode,
-                turns: receipt.turns,
-                droppedTurns: receipt.droppedTurns,
-                // 回执路径一定知道真相 → 显式落布尔（false = 查过，没有截断）。
-                truncated: receipt.truncated,
-                native: true,
-                toolCalls: nativeStats?.toolCalls ?? 0,
-                images: nativeStats?.images ?? 0,
-                imagesSkipped: nativeStats?.imagesSkipped ?? 0,
-                ...(plan?.window !== undefined ? { window: plan.window } : {}),
-              }
-            : {
-                mode: receipt.mode,
-                turns: receipt.turns,
-                droppedTurns: receipt.droppedTurns,
-                estTokens: estimateSeedTokens(receipt.seedChars),
-                truncated: receipt.truncated,
-                // keep-prose 的取舍真账（2026-09-27）：该档 droppedTurns 正常为 0，不落这三个
-                // 数则「裁掉了多少工具输出」在台账上不可见（cron 无人值守，台账是唯一披露面）。
-                ...(receipt.keptToolOutputs !== undefined
-                  ? {
-                      keptToolOutputs: receipt.keptToolOutputs,
-                      droppedToolOutputs: receipt.droppedToolOutputs ?? 0,
-                      keptSubagentOutputs: receipt.keptSubagentOutputs ?? 0,
-                    }
-                  : {}),
-                ...(plan?.window !== undefined ? { window: plan.window } : {}),
-              },
-        });
-      } else if (created.id !== item.sessionId && plan != null && fullTurns > 0) {
-        this.setItem(runRec, item, item.status, {
-          handover: {
-            mode: handover?.mode ?? 'full',
-            turns: keptTurns,
-            droppedTurns: Math.max(0, fullTurns - keptTurns),
-            estTokens: estimateSeedTokens(created.contextSeed?.length ?? 0),
-            ...(plan?.window !== undefined ? { window: plan.window } : {}),
-          },
-        });
-      }
-      if (created.id !== item.sessionId) {
-        const from = item.sessionId;
-        item.originSessionId = from;
-        item.sessionId = created.id;
-        const cur = this.current(task);
-        this.setBoundSessions(cur, this.boundSessionIds(cur).map((x) => (x === from ? created.id : x)));
-        this.persist();
-        this.persistRuns();
-        log.info('cron', 'run item forked to engine', { taskId: task.id, runId: runRec.id, from, to: created.id, engine: target, handover: handover ?? { mode: 'full' } });
-      }
-      return true;
-    } catch (err) {
-      this.setItem(runRec, item, 'error', { error: errMsg(err) });
-      return false;
-    }
+    return switchCronTargetEngine(
+      {
+        sessions: this.sessions,
+        setItem: (r, i, s, e) => this.setItem(r, i, s, e),
+        replaceBoundSessionOnFork: (t, fromSessionId, toSessionId) => {
+          const cur = this.current(t);
+          this.setBoundSessions(
+            cur,
+            this.boundSessionIds(cur).map((x) => (x === fromSessionId ? toSessionId : x)),
+          );
+          this.persist();
+          this.persistRuns();
+        },
+      },
+      task,
+      runRec,
+      item,
+      ensureEngineUsable,
+    );
   }
 
   /** 串行模式等待目标会话空闲：订阅引擎事件即时唤醒 + 轮询兜底（删除/归档
@@ -1210,100 +1025,14 @@ export class CronService {
     timeoutMs: number,
     isCanceled: () => boolean,
   ): Promise<'idle' | 'timeout' | 'gone' | 'archived' | 'canceled'> {
-    type WaitResult = 'idle' | 'timeout' | 'gone' | 'archived' | 'canceled';
-    return new Promise<WaitResult>((resolve) => {
-      let done = false;
-      let unsubscribe: (() => void) | undefined;
-      let poll: NodeJS.Timeout | undefined;
-      let deadline: NodeJS.Timeout | undefined;
-      const finish = (r: WaitResult): void => {
-        if (done) return;
-        done = true;
-        unsubscribe?.();
-        if (poll) clearInterval(poll);
-        if (deadline) clearTimeout(deadline);
-        resolve(r);
-      };
-      const check = (): void => {
-        if (done) return;
-        if (isCanceled()) return finish('canceled');
-        if (!this.sessions.hasSession(sessionId)) return finish('gone');
-        if (this.sessions.isArchived(sessionId)) return finish('archived');
-        if (!this.sessions.isSessionBusy(sessionId)) return finish('idle');
-      };
-      check();
-      if (done) return;
-      unsubscribe = this.sessions.subscribe(sessionId, (event) => {
-        // 会话销毁（close/delete）：明确收尾，不依赖 isSessionBusy 的旁路判据
-        //（工作区写操作占用等也会算忙，不能保证 check 立即放行）。
-        // **只认 detail:'destroyed'**：引擎自报 closed（server-stopped /
-        // engine-exited）是引擎侧状态、可经懒唤醒恢复，不是用户销毁。
-        if (event.type === 'session.status' && event.status === 'closed' && event.detail === 'destroyed') {
-          finish('idle');
-          return;
-        }
-        check();
-      });
-      poll = setInterval(check, 1000);
-      poll.unref?.();
-      deadline = setTimeout(() => finish('timeout'), timeoutMs);
-      deadline.unref?.();
-    });
+    return waitForCronSessionIdle(this.sessions, sessionId, timeoutMs, isCanceled);
   }
 
   /** 并行/单绑 busy 排队项的终态回填：优先按 enqueueCron 返回的 commandId 精确订阅
    *  CommandCausality 终态（不会误认队列前方其它回合的结束）；旧 mock 未实现
    *  onCommandSettled 或缺 commandId 时回退到下一个 started→ended 回合。 */
   private awaitQueuedTurn(sessionId: string, timeoutMs: number, commandId?: string): Promise<{ ok: boolean; error?: string }> {
-    return new Promise((resolve) => {
-      let sawStarted = false;
-      let done = false;
-      let unsubscribe: (() => void) | undefined;
-      let poll: NodeJS.Timeout | undefined;
-      let deadline: NodeJS.Timeout | undefined;
-      const finish = (r: { ok: boolean; error?: string }): void => {
-        if (done) return;
-        done = true;
-        unsubscribe?.();
-        if (poll) clearInterval(poll);
-        if (deadline) clearTimeout(deadline);
-        resolve(r);
-      };
-      let unsubEvent: (() => void) | undefined;
-      const unsubCommand =
-        commandId && typeof this.sessions.onCommandSettled === 'function'
-          ? this.sessions.onCommandSettled(commandId, (settlement) => {
-              finish({ ok: settlement.ok, error: settlement.error });
-            })
-          : undefined;
-      unsubscribe = () => {
-        unsubCommand?.();
-        unsubEvent?.();
-      };
-      unsubEvent = unsubCommand
-        ? undefined
-        : this.sessions.subscribe(sessionId, (event) => {
-        if (event.type === 'turn.started') {
-          sawStarted = true;
-        } else if (event.type === 'session.status' && event.status === 'closed' && event.detail === 'destroyed') {
-          // 会话销毁（用户关闭/删除/undo/换引擎）：本地 destroyed 信号只发给主进程
-          // 消费端，不再有 turn.ended —— 不在这里收口就会一直等到 60 分钟上限。
-          // 引擎自报 closed（server-stopped/engine-exited）不算销毁：继续等回合
-          // 终态或懒唤醒后的接续，绝不立即报「会话已关闭」。
-          finish({ ok: false, error: L('会话已关闭', 'Session closed') });
-        } else if (event.type === 'turn.ended' && sawStarted) {
-          if (event.stopReason === 'error') finish({ ok: false, error: L('回合出错', 'Turn failed') });
-          else if (event.stopReason === 'interrupted') finish({ ok: false, error: L('回合被打断', 'Turn interrupted') });
-          else finish({ ok: true });
-        }
-      });
-      poll = setInterval(() => {
-        if (!this.sessions.hasSession(sessionId)) finish({ ok: false, error: L('会话已删除', 'Session deleted') });
-      }, 2000);
-      poll.unref?.();
-      deadline = setTimeout(() => finish({ ok: false, error: L('等待排队回合完成超时', 'Timed out waiting for the queued turn') }), timeoutMs);
-      deadline.unref?.();
-    });
+    return awaitCronQueuedTurn(this.sessions, sessionId, timeoutMs, commandId);
   }
 
   /** stopOnError 中止：剩余 pending 记 canceled（非用户取消 —— run 收尾按
@@ -1368,53 +1097,14 @@ export class CronService {
     }
   }
 
-  /** switchEngine 目标引擎可用性探测（与渲染层 engineAvailability 同口径）。
-   *  save 不拦（引擎可能后装）；探测本身异常按可用放行 —— 让 prompt 的真实
-   *  错误落到 item 上，而不是探测失败把 run 搞崩。 */
-  private async probeEngineUsable(engine: EngineId): Promise<boolean> {
-    try {
-      const s = this.settings.get();
-      const snap = await readEngineConfigs({ claudeCliPath: s.claudeCliPath, dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath, antigravityCliPath: s.antigravityCliPath });
-      return engineAvailabilityFromSnapshot(snap)[engine];
-    } catch {
-      return true;
-    }
+  /** switchEngine 目标引擎可用性探测（与渲染层 engineAvailability 同口径）。 */
+  private probeEngineUsable(engine: EngineId): Promise<boolean> {
+    return probeCronEngineUsable(this.settings, engine);
   }
 
-  /**
-   * 定时任务直发路径的首条消息自动命名：绑定到新会话（标题仍是默认哨兵）的
-   * 任务经主进程 prompt，不经过渲染层 sendPromptTo，因此不会触发桌面端的
-   * autoTitleSession。这里与桌面/远端同口径：AI 模式等 AI 标题一步到位，
-   * 失败/未配置回退截取式；program 模式立即落截取式。期间用户手动改名则放弃。
-   * 独立任务会话带 `⏰` 任务名标题，不是哨兵，保持原样。
-   */
+  /** 定时任务直发路径的首条消息自动命名。 */
   private autoTitleFirstPrompt(sessionId: string, text: string): void {
-    const meta = this.sessions.list().find((s) => s.id === sessionId);
-    // 分支（fork / 切引擎）不自动命名：标题继承自源会话，任务消息不该覆盖它。
-    if (!meta || meta.parentId || !(meta.title === '新会话' || meta.title === 'New chat')) return;
-    const startTitle = meta.title;
-    const fallback = text.trim().slice(0, 24) || startTitle;
-    const applyFallback = (): void => {
-      const cur = this.sessions.list().find((s) => s.id === sessionId);
-      if (cur && cur.title === startTitle && fallback !== startTitle) this.sessions.rename(sessionId, fallback);
-    };
-    const titleGen = this.settings.get().titleGen;
-    if (!titleGen || titleGen.mode !== 'ai' || !text.trim() || !this.directUsage) {
-      applyFallback();
-      return;
-    }
-    void generateTitle(titleGen, text, this.directUsage)
-      .then((ai) => {
-        const cur = this.sessions.list().find((s) => s.id === sessionId);
-        if (!cur || cur.title !== startTitle) return;
-        if (ai) {
-          this.sessions.rename(sessionId, ai);
-          log.info('cron', 'session auto-titled from scheduled prompt', { sessionId });
-        } else {
-          applyFallback();
-        }
-      })
-      .catch(() => applyFallback());
+    autoTitleCronFirstPrompt(this.sessions, this.settings, this.directUsage, sessionId, text);
   }
 
   /** 会话归档/还原时暂停/恢复其绑定任务的调度（多绑合并集命中）。
@@ -1483,64 +1173,12 @@ export class CronService {
     log.info('cron', 'removed tasks of deleted session', { sessionId, removed: removed.length, rebound, resumed });
   }
 
-  /** 删除某任务的托管附件目录（`cron-attachments/<taskId>/`）；幂等，失败只记日志。
-   *
-   *  **越界闸口（两道，缺一不可）**：taskId 来自客户端（`cron.save` 原样采用，
-   *  见 rpcHandler），而这里是 `rmSync(recursive)`，畸形值即灾难。
-   *   ① `isPathWithin` 拦上逃（`../outside`）；
-   *   ② **根相等拒绝**拦「根坍缩」—— `path.join` 会把 `'.'` / `'./'` / `'x/..'`
-   *      这类 id 规范化成**托管根自身**，而 `isPathWithin` 的「root 自身」分支
-   *      恰好放行，于是 `rmSync` 会连根删掉**全部任务**的附件。
-   *  （身份键走 `util/pathFlavor`：Windows 形态大小写不敏感、POSIX 保留大小写；
-   *  只影响比较、不改变真实路径。）
-   *
-   *  注：`attachDirFor` 已把非安全 id 归到 `_unsafe/<sanitize>` 子目录，故这里
-   *  只需两道通用闸口（「具名子目录」+「在根内」），无需再分形态判。 */
   private removeAttachDir(taskId: string): void {
-    if (!taskId) return;
-    const dir = this.attachDirFor(taskId);
-    // ② 根坍缩：`path.join` 对安全 id 不坍缩，但**存量脏 id** 可能仍坍缩成根
-    //    （历史落库值早于写入侧闸口），故保留这道：目录必须**不是托管根本身**。
-    //    判据用 `pathKeyOf` 等值而**不是** basename 比较 —— 后者会误拒合法 id
-    //    `cron-attachments`（其目录名恰好与根同名，导致该任务附件永久泄漏）。
-    if (pathKeyOf(dir) === pathKeyOf(this.attachmentRoot)) {
-      log.warn('cron', 'refusing to remove attachment dir that collapses to managed root', { taskId, dir });
-      return;
-    }
-    if (!isPathWithin(dir, this.attachmentRoot)) {
-      log.warn('cron', 'refusing to remove attachment dir outside managed root', { taskId, dir });
-      return;
-    }
-    try {
-      if (!existsSync(dir)) return;
-      rmSync(dir, { recursive: true, force: true });
-      log.info('cron', 'removed task attachment dir', { taskId, dir });
-    } catch (err) {
-      log.warn('cron', 'failed to remove task attachment dir', { taskId }, err);
-    }
+    removeCronAttachDir(taskId);
   }
 
-  /** 把附件绝对路径里的旧 taskId 目录段改写为新 taskId（load 期换新 id 用）。
-   *  只改**托管目录内**的路径（用户自选的外部路径原样保留）。 */
-  private rebaseAttachPath(p: string, oldId: string, newId: string): string {
-    if (!oldId || !newId || oldId === newId) return p;
-    const oldDir = this.attachDirFor(oldId);
-    if (!isPathWithin(p, oldDir)) return p;
-    return join(this.attachDirFor(newId), p.slice(oldDir.length + 1));
-  }
-
-  /** load 收尾：清理「脏 id 换新」遗留的旧附件目录（换新后已无人引用）。 */
   private sweepLegacyAttachDirs(): void {
-    for (const dir of this.legacyAttachDirsToSweep) {
-      try {
-        if (!existsSync(dir)) continue;
-        rmSync(dir, { recursive: true, force: true });
-        log.info('cron', 'removed legacy attachment dir after id migration', { dir });
-      } catch (err) {
-        log.warn('cron', 'failed to remove legacy attachment dir', { dir }, err);
-      }
-    }
-    this.legacyAttachDirsToSweep.clear();
+    sweepCronLegacyAttachDirs(this.legacyAttachDirsToSweep);
   }
 
   private notifySuccess(task: CronTask, sessionId: string): void {
@@ -1553,71 +1191,8 @@ export class CronService {
     notifyWithSession({ title, body, sessionId, kind });
   }
 
-  private get attachmentRoot(): string {
-    return join(app.getPath('userData'), 'cron-attachments');
-  }
-
-  private attachDirFor(taskId: string): string {
-    // **纵深防御**（非主路径）：upsert 与 load 都已保证在册 id 是安全形态，故正常
-    // 调用走下面那行。此分支只防「未来新入口绕过写入侧闸口直调本方法」——非安全
-    // 形态退到隔离的 `_unsafe/<sanitize>` 命名空间，既不会被 `path.join` 坍缩成根，
-    // 也不会撞进任何任务的正常目录（正常目录名都是安全形态，不会等于 `_unsafe`）。 */
-    if (!isSafeCronTaskId(taskId)) {
-      return join(this.attachmentRoot, '_unsafe', sanitizeCronTaskId(taskId));
-    }
-    return join(this.attachmentRoot, taskId);
-  }
-
-  /** 是否已在托管附件目录内（幂等重存时直接复用，不重复复制）。
-   *  包含判定走 `util/pathFlavor.isPathWithin`（child, root）——它带分隔符边界，
-   *  `…/abcdef/x` 不会误命中 `…/abc`，也不会把 POSIX 上大小写不同的任务目录
-   *  当成同一个。 */
-  private isManagedAttachment(p: string): boolean {
-    return isPathWithin(p, this.attachmentRoot);
-  }
-
-  /** 幂等重存（同任务 id）时的「自有托管路径」：直接沿用，不重新复制；
-   *  其它任务托管目录下的路径只当普通数据源复制到本任务目录 —— 否则
-   *  fork「复制迁移」的任务会指向原任务的附件目录，原任务删除后被连带清掉。 */
-  private isOwnManagedAttachment(taskId: string, p: string): boolean {
-    return this.isManagedAttachment(p) && isPathWithin(p, this.attachDirFor(taskId));
-  }
-
-  /**
-   * 把任务附件复制出持久副本到 userData/cron-attachments/<taskId>/。
-   * 已消失的源被丢弃；本任务自有托管路径直接保留。返回归一化后的绝对路径列表。
-   */
   private materializeAttachments(taskId: string, attachments: string[] | undefined): string[] {
-    if (!attachments?.length) return [];
-    const taskDir = this.attachDirFor(taskId);
-    const out: string[] = [];
-    for (const raw of attachments) {
-      if (!raw) continue;
-      const src = resolve(raw);
-      if (!existsSync(src)) continue;
-      if (this.isOwnManagedAttachment(taskId, src)) {
-        out.push(src);
-        continue;
-      }
-      const base = basename(src);
-      if (!base) continue;
-      try {
-        mkdirSync(taskDir, { recursive: true });
-        // 同名冲突时追加 -1/-2… 序号，避免相互覆盖。
-        let dest = join(taskDir, base);
-        let i = 1;
-        while (existsSync(dest)) {
-          const ext = extname(base);
-          dest = join(taskDir, `${basename(base, ext)}-${i}${ext}`);
-          i++;
-        }
-        copyFileSync(src, dest);
-        out.push(dest);
-      } catch (err) {
-        log.warn('cron', 'attachment copy failed', { taskId, src }, err);
-      }
-    }
-    return out;
+    return materializeCronAttachments(taskId, attachments);
   }
 
   private get file(): string {
@@ -1661,115 +1236,22 @@ export class CronService {
 
   private load(): void {
     try {
-      if (!existsSync(this.file)) return;
-      const parsed = JSON.parse(readFileSync(this.file, 'utf8')) as CronTask[];
-      // 交接口径**读时归一**（与 save 的落库归一同一真源 `normalizeCronHandover`）：
-      // 旧任务文件里的 `{recent:N}` 是已删除的档位，一律按 auto 处理。**读时也要留痕** ——
-      // 那批「磁盘上有旧值、但用户此后再没编辑过」的任务，恰恰是「行为悄悄变了却无从
-      // 归因」的那批，而 save 路径的留痕永远覆盖不到它们（见方案 §7 主要-4）。
-      let engineMigrated = false;
-      this.tasks = parsed.map((t) => {
-        const n = normalizeCronHandover(t.handover);
-        if (n.legacyRecent) {
-          log.info('cron', 'legacy {recent:N} handover normalized to auto (that mode was removed 2026-09-27)', {
-            taskId: t.id,
-            name: t.name,
-            legacy: JSON.stringify(t.handover),
-            phase: 'load',
-          });
-        }
-        // 引擎字段读时归一（与 save 同一真源）：退役 id omp-rpc → omp。
-        // engine 非法/缺失回落 codex 并留痕（否则独立任务触发时 buildAdapter 抛错）；
-        // switchEngine 非法直接丢弃（该任务退化为「跟随各对话」）。
-        const normalizedEngine = normalizeCronEngine(t.engine, 'engine', t, 'load');
-        const engine = normalizedEngine ?? 'codex';
-        if (!normalizedEngine) {
-          log.warn('cron', 'cron task engine missing/invalid, falling back to codex', {
-            taskId: t.id,
-            name: t.name,
-            engine: t.engine,
-            phase: 'load',
-          });
-        }
-        const switchEngine = normalizeCronEngine(t.switchEngine, 'switchEngine', t, 'load');
-        // 引擎回退（未知/已退役）时旧模型 slug 在目标引擎目录里不存在：与 sessions
-        // 迁移同口径清空，否则 codex 会带 gemini-* 首跑报 modelNotFound。
-        const engineFellBack = !normalizedEngine;
-        const modelId = engineFellBack ? undefined : t.modelId;
-        const effort = engineFellBack ? undefined : t.effort;
-        const agentPreset = sanitizeCronAgentPreset({ ...t, engine, switchEngine });
-        if (engine !== t.engine || switchEngine !== t.switchEngine || agentPreset !== t.agentPreset || engineFellBack) engineMigrated = true;
-        // id 形态**读时也收敛**（与 save 同策略）：历史落库值可能早于写入侧闸口
-        // （手改 json / 旧版本），脏 id 会让 `attachDirFor` 拼出坍缩到托管根的路径。
-        // 同 save：**不安全则换新 UUID** 而非 sanitize —— 两个不同脏 id（如 `.` 与
-        // `_`）会归一到同一值而在本数组里互相覆盖。换新后下次 persist 落盘收敛。
-        const safeId = safeCronTaskIdOrNull(t.id) ?? randomUUID();
-        if (safeId !== t.id) {
-          log.warn('cron', 'legacy unsafe task id replaced on load', { from: t.id, to: safeId, name: t.name, phase: 'load' });
-          // 换新 id 会留下两类孤儿，这里一并收口（2026-10-02 审核次要②）：
-          //   ① 旧附件目录 —— `attachments[]` 仍指旧路径，delete 只删新 id 目录，
-          //      旧目录永不回收；登记下来在 load 收尾清理（含路径前缀重写）。
-          //   ② 运行台账 —— `cron-runs.json` 的 taskId 不随迁会让旧 run 从
-          //      `listRuns` 消失、`delete` 级联删不到；记映射供 loadRuns 迁移。
-          if (t.id) {
-            this.legacyIdMigrations.set(safeId, t.id);
-            this.legacyAttachDirsToSweep.add(this.attachDirFor(t.id));
-          }
-          const rewritten = (t.attachments ?? []).map((p) => (typeof p === 'string' ? this.rebaseAttachPath(p, t.id, safeId) : p));
-          return { ...t, id: safeId, engine, switchEngine, agentPreset, modelId, effort, attachments: rewritten.length ? rewritten : undefined, handover: n.value };
-        }
-        return { ...t, id: safeId, engine, switchEngine, agentPreset, modelId, effort, handover: n.value };
-      });
-      // 引擎迁移立即落盘（幂等）：否则每次启动都重复归一 + 留痕，且磁盘上永远
-      // 留着已移除的引擎名。落盘失败由 persist 内部 reportPersistError 兜底。
-      if (engineMigrated) this.persist();
+      const res = loadCronTasksFromDisk(this.file, this.legacyIdMigrations, this.legacyAttachDirsToSweep);
+      if (!res) return;
+      this.tasks = res.tasks;
+      if (res.engineMigrated) this.persist();
     } catch (err) {
       log.error('cron', 'load failed', { file: this.file }, err);
     }
   }
 
-  /** 台账加载：zombie 自愈 —— 上次退出时仍 running 的 run（在途回合随进程
-   *  消失，不可能再收尾）按中断记 error，非终态 item 一并记 error。中断信息
-   *  暂存 interruptedRuns，由 start() 阶段发通知（构造函数期通知中心未就绪）。 */
   private loadRuns(): void {
     try {
-      if (!existsSync(this.runsFile)) return;
-      const parsed = JSON.parse(readFileSync(this.runsFile, 'utf8')) as CronRun[];
-      if (!Array.isArray(parsed)) return;
-      let reconciled = 0;
-      for (const runRec of parsed) {
-        // 脏 id 换新的迁移：台账的 taskId 同步迁到新 id，否则旧 run 会从
-        // `listRuns` 消失、`delete` 级联也删不到（只等 RUNS_CAP 淘汰）。
-        // 脏 id 换新的迁移：台账的 taskId 同步迁到新 id，否则旧 run 会从
-        // `listRuns` 消失、`delete` 级联也删不到（只等 RUNS_CAP 淘汰）。
-        for (const [newId, oldId] of this.legacyIdMigrations) {
-          if (oldId === runRec.taskId) {
-            runRec.taskId = newId;
-            break;
-          }
-        }
-        if (runRec.status !== 'running') continue;
-        for (const item of runRec.items) {
-          if (item.status === 'pending' || item.status === 'dispatching' || item.status === 'running') {
-            item.status = 'error';
-            item.error = L('应用退出中断', 'Interrupted by app exit');
-          }
-        }
-        runRec.status = 'error';
-        runRec.interrupted = true;
-        runRec.endedAt = Date.now();
-        const done = runRec.items.filter((i) => i.status === 'done').length;
-        this.interruptedRuns.push({
-          taskId: runRec.taskId,
-          done,
-          total: runRec.items.length,
-          sessionId: (runRec.items.find((i) => i.status === 'done') ?? runRec.items[0])?.sessionId,
-        });
-        reconciled++;
-      }
-      this.runs = parsed.slice(0, RUNS_CAP);
-      if (reconciled) {
-        log.info('cron', 'reconciled interrupted runs on startup', { reconciled });
+      const res = loadCronRunsFromDisk(this.runsFile, this.legacyIdMigrations, this.interruptedRuns);
+      if (!res) return;
+      this.runs = res.runs;
+      if (res.reconciled) {
+        log.info('cron', 'reconciled interrupted runs on startup', { reconciled: res.reconciled });
         this.persistRuns();
       }
     } catch (err) {
@@ -1796,11 +1278,6 @@ export class CronService {
       );
     }
   }
-}
-
-/** 台账失败/跳过原因摘要（不堆栈）。 */
-function errMsg(err: unknown): string {
-  return (err instanceof Error ? err.message : String(err)).slice(0, 200);
 }
 
 /** item 是否仍待派发（函数判定避免 TS 控制流收窄 status——循环体内 setItem
