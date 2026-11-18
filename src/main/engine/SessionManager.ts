@@ -1501,8 +1501,8 @@ export class SessionManager {
     this.outbox.replaceAll(next);
   }
 
-  commandIdForTurn(sessionId: string, turnId: number): string | undefined {
-    const epoch = this.sessions.get(sessionId)?.adapterEpoch ?? 0;
+  commandIdForTurn(sessionId: string, turnId: number, producerEpoch?: number): string | undefined {
+    const epoch = producerEpoch ?? this.sessions.get(sessionId)?.adapterEpoch ?? 0;
     return this.commandCausality.commandIdForTurn(sessionId, epoch, turnId);
   }
 

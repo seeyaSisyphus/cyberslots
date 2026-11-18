@@ -448,7 +448,7 @@ export class RaceManager implements RaceSessionHost {
       clock: this.options.clock,
       logScope: 'race',
       expectedCommandId,
-      commandIdForTurn: (turnId) => this.sessions.commandIdForTurn(sessionId, turnId),
+      commandIdForTurn: (turnId, producerEpoch) => this.sessions.commandIdForTurn(sessionId, turnId, producerEpoch),
       onMarkBgDrain: (sid, onTimeout, onCancel) => this.markBgDrain(sid, onTimeout, onCancel),
       onUnmarkBgDrain: (sid) => this.unmarkBgDrain(sid),
       onSettled: ({ stopReason, usage, quotaExhausted, contextUsed, resolvedModel }) => {

@@ -14,6 +14,7 @@
  */
 
 import type { EngineEvent, UsageInfo, UsageModelSegment } from '@shared/types';
+import { readEventProducerEpoch } from '../engine/session/commandCausality';
 import type { TurnSettlementKernelProfile } from '../engine/ir/protocolProfile';
 import {
   computeSettleQuietDelayMs,
@@ -72,7 +73,7 @@ export interface TurnSettleOptions {
   /** Optional commandId filter to correlate turn.started/turn.ended with a specific dispatched prompt. */
   expectedCommandId?: string;
   /** Resolves commandId owning a given engine turnId (SessionManager.commandIdForTurn). */
-  commandIdForTurn?: (turnId: number) => string | undefined;
+  commandIdForTurn?: (turnId: number, producerEpoch?: number) => string | undefined;
   /** Optional K2 TurnSettlement profile supplying quietWindowMs / noOpVerifyMs / supportsNoOpReplayGuard. */
   profile?: Pick<TurnSettlementKernelProfile, 'quietWindowMs' | 'noOpVerifyMs' | 'supportsNoOpReplayGuard'>;
   /** Optional clock injection for deterministic testing. */
@@ -331,16 +332,19 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     attempt(ms);
   };
 
-  const isForeignTurn = (turnId: number | undefined): boolean => {
+  const isForeignTurn = (event: EngineEvent, turnId: number | undefined): boolean => {
     if (!opts.expectedCommandId || turnId === undefined || !opts.commandIdForTurn) return false;
-    const owner = opts.commandIdForTurn(turnId);
+    const envelopeEpoch =
+      readEventProducerEpoch(event) ??
+      (event as { producerEpoch?: number }).producerEpoch;
+    const owner = opts.commandIdForTurn(turnId, envelopeEpoch);
     return owner !== undefined && owner !== opts.expectedCommandId;
   };
 
   const off = opts.subscribe(sessionId, (event: EngineEvent) => {
     if (!active) return;
     if (event.type === 'turn.started') {
-      if (isForeignTurn(event.turnId)) return;
+      if (isForeignTurn(event, event.turnId)) return;
       recoveryToken += 1;
       clearSettle();
       unmarkBgDrain();
@@ -358,7 +362,7 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
       return;
     }
     if (event.type !== 'turn.ended') return;
-    if (isForeignTurn(event.turnId)) return;
+    if (isForeignTurn(event, event.turnId)) return;
     if (event.resolvedModel?.trim()) lastResolvedModel = event.resolvedModel;
     fold(event.usage, event.resolvedModel?.trim() || lastResolvedModel);
     const reason = event.stopReason;

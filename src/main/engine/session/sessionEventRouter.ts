@@ -51,7 +51,7 @@ import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
 import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import { classifyTurnError, TURN_RETRY_TEXT } from '../turnRetry';
 import { formatLiveTextSnippet, formatToolUpsert, isTowerToolEvent } from './sessionPersistenceHelpers';
-import type { CommandCausalityTracker } from './commandCausality';
+import { markEventProducerEpoch, type CommandCausalityTracker } from './commandCausality';
 import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
 import type { TurnOrdering } from './turnOrdering';
 import { captureDeferredStartEvent, type LiveSession, type RenderTarget, type TurnErrorEntry } from './sessionTypes';
@@ -617,10 +617,11 @@ export class SessionEventRouter {
     this.host.trackUsageCheckpoint(sessionId, event);
 
     const s = this.host.sessions.get(sessionId);
+    const eventEpoch = adapterEpoch ?? s?.adapterEpoch ?? 0;
     if (s) {
       if (s.adapter) this.host.noteAdapterUse(s);
       if (isEngineStreamEvent(event)) {
-        const res = this.handleEngineStreamEvent(sessionId, s, event);
+        const res = this.handleEngineStreamEvent(sessionId, s, event, eventEpoch);
         if (res.stop) return;
         event = res.event;
       } else if (isProductFeatureEvent(event)) {
@@ -638,6 +639,7 @@ export class SessionEventRouter {
       this.maybeNotify(s.meta, event);
     }
     this.trackTurnText(sessionId, event);
+    markEventProducerEpoch(event, eventEpoch);
     this.host.emitLocal(sessionId, event);
     this.host.forward(sessionId, event);
     if (event.type === 'turn.ended') this.host.turnOrdering.retireTurn(sessionId, event.turnId);
@@ -647,6 +649,7 @@ export class SessionEventRouter {
     sessionId: string,
     s: LiveSession,
     event: EngineStreamEvent,
+    eventEpoch: number = s.adapterEpoch ?? 0,
   ): { stop: true } | { stop: false; event: EngineStreamEvent } {
     if (event.type === 'subagents.update' && event.applied) {
       const evidence = event.degraded === true ? 'assumed' : 'ack';
@@ -684,7 +687,7 @@ export class SessionEventRouter {
       return { stop: false, event: this.applyTurnEndedEvent(sessionId, s, event) };
     }
     if (event.type === 'turn.started') {
-      this.applyTurnStartedEvent(sessionId, s, event);
+      this.applyTurnStartedEvent(sessionId, s, event, eventEpoch);
       return { stop: false, event };
     }
     if (event.type === 'background.status') {
@@ -1063,7 +1066,12 @@ export class SessionEventRouter {
     sessionId: string,
     s: LiveSession,
     event: Extract<EngineStreamEvent, { type: 'turn.started' }>,
+    eventEpoch: number = s.adapterEpoch ?? 0,
   ): void {
+    // 必须在 emitLocal 之前先把 (sessionId, eventEpoch, turnId) 与 commandId 绑定：
+    // 否则 settleEngineTurn 等本地订阅者在 turn.started 回调内查 commandIdForTurn 会扑空。
+    const owner = this.host.turnOrdering.dispatchOwnerFor?.(sessionId, eventEpoch);
+    this.host.commandCausality?.bindTurnStarted(sessionId, eventEpoch, event.turnId, owner?.commandId);
     this.host.turnError.delete(sessionId);
     if (s.meta.status !== 'running' && s.meta.status !== 'awaiting') {
       s.meta.status = 'running';
