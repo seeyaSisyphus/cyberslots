@@ -12,16 +12,13 @@
  * 嵌套的中止确认框是纯按钮选择，保留 click-outside 关闭。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, GitBranch, GitMerge, Info, TriangleAlert, X } from 'lucide-react';
 
-import type {
-  WorktreeMergeFinalizeResult,
-  WorktreeMergePrecheck,
-  WorktreeMergePrecheckEntry,
-} from '@shared/ipc';
+import type { WorktreeMergePrecheckEntry } from '@shared/ipc';
 import { baseName } from '@shared/format';
 import { parseWorktreeErrorBody, stripCodePrefix } from '@shared/worktreeMergeError';
+import { useWorktreeMergeController, worktreeEntryKey } from '@shared-ui/hooks/useWorktreeMergeController';
 import { useChatStore } from '../store/chatStore';
 import { isLastWorktreeRef } from '../workspaceContext';
 import { useT } from '../i18n';
@@ -30,11 +27,10 @@ import { BrandHero, BrandSpinner } from './brand';
 import DialogFrame, { COLUMN_DIALOG_WIDTH } from './DialogFrame';
 import { Tip } from './Tip';
 
-const entryKey = (e: { sourceRepo: string; branch: string }): string => `${e.sourceRepo}|${e.branch}`;
+const entryKey = worktreeEntryKey;
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 type TFn = ReturnType<typeof useT>;
-type BusyKind = 'apply' | 'ai' | 'finalize' | 'abort' | 'commit';
 
 /** 文件清单：容器内独立滚动 + 全量渲染（截断成样本会让「+N」之后的文件永远看不到）。 */
 function FileList({ files, tone = 'text-ink-soft', maxClass }: { files: string[]; tone?: string; maxClass?: string }): JSX.Element {
@@ -131,101 +127,26 @@ export default function WorktreeMergePanel(): JSX.Element | null {
   const meta = useChatStore((s) => (sessionId ? s.sessions.find((m) => m.id === sessionId) : undefined));
   const sessions = useChatStore((s) => s.sessions);
   const activeSessionId = useChatStore((s) => s.activeSessionId);
-  const [data, setData] = useState<WorktreeMergePrecheck | null>(null);
-  const [checking, setChecking] = useState(false);
-  const [busy, setBusy] = useState<BusyKind | null>(null);
-  const [error, setError] = useState<string | null>(null);
   /** 动作执行失败常驻卡（store 按 sessionId 键控）：面板重开保留，precheck 成功不清。
    *  本地 error 只剩 precheck 拉取失败一类（轻量、可被重试成功自动清除）。 */
   const actionError = useChatStore((s) => (sessionId ? (s.worktreeMergeActionError[sessionId] ?? null) : null));
-  const setActionError = useCallback(
-    (msg: string) => sessionId && useChatStore.getState().setWorktreeMergeActionError(sessionId, msg),
-    [sessionId],
-  );
-  const clearActionError = useCallback(
-    () => sessionId && useChatStore.getState().clearWorktreeMergeActionError(sessionId),
-    [sessionId],
-  );
-  const [entryErrors, setEntryErrors] = useState<Record<string, string>>({});
-  const [result, setResult] = useState<WorktreeMergeFinalizeResult | null>(null);
-  const [cleanup, setCleanup] = useState(true);
-  const [confirmAbort, setConfirmAbort] = useState(false);
-  /** dirty 态自定义提交标题（留空 = AI 自拟）；仅单仓脏时展示输入框。 */
-  const [commitTitle, setCommitTitle] = useState('');
+  const setActionError = (msg: string): void => {
+    if (sessionId) useChatStore.getState().setWorktreeMergeActionError(sessionId, msg);
+  };
+  const clearActionError = (): void => {
+    if (sessionId) useChatStore.getState().clearWorktreeMergeActionError(sessionId);
+  };
   const [titleFocused, setTitleFocused] = useState(false);
   const [titleHovered, setTitleHovered] = useState(false);
   const titleInputRef = useRef<HTMLInputElement>(null);
-  /** 程序化提交结果横幅：done = 有真实提交（标题+hash）；noop = ok 但零提交（点击前
-   *  脏态已消失，如改动已被提交/还原）——视图不流转时它是用户唯一能看到的反馈。
-   *  后续动作开始或再次变脏（新改动）时撤下。 */
-  const [commitOutcome, setCommitOutcome] = useState<{ kind: 'done'; title: string; hashes: string } | { kind: 'noop' } | null>(null);
-  // 嵌套中止确认框打开期间，外层面板的 Esc/关闭要让位（两个 DialogFrame 的 Esc
-  // 监听都挂在 document capture，同节点 stopPropagation 挡不住彼此，靠 ref 守卫）。
   const confirmAbortRef = useRef(false);
-  confirmAbortRef.current = confirmAbort;
-  const prevStatus = useRef(meta?.status);
-
-  const refresh = useCallback(async (sid: string) => {
-    setChecking(true);
-    try {
-      const r = await window.cyberslots.worktreeMergePrecheck(sid);
-      if (useChatStore.getState().worktreeMergeSessionId !== sid) return;
-      setData(r);
-      setError(null);
-    } catch (err) {
-      if (useChatStore.getState().worktreeMergeSessionId !== sid) return;
-      rlog.error('chat', 'worktreeMergePrecheck ipc failed', { sessionId: sid }, err);
-      setError(errMsg(err));
-    } finally {
-      setChecking(false);
-    }
-  }, []);
-
-  /** 手动重试：重新 precheck 并清掉上次动作的行内错误。 */
-  const retry = useCallback((): void => {
-    setEntryErrors({});
-    setError(null);
-    if (sessionId) void refresh(sessionId);
-  }, [sessionId, refresh]);
-
-  // 打开/换目标会话：重置全部面板态并拉首次 precheck。
-  useEffect(() => {
-    if (!sessionId) return;
-    setData(null);
-    setResult(null);
-    setError(null);
-    setEntryErrors({});
-    setBusy(null);
-    setConfirmAbort(false);
-    setCleanup(true);
-    void refresh(sessionId);
-  }, [sessionId, refresh]);
-
-  // 会话回合收尾（running/awaiting/starting → 其它）自动重拉 precheck：
-  // AI 解决冲突/提交完成后面板无需手动刷新即呈现最新 git 状态。
-  const status = meta?.status;
-  useEffect(() => {
-    const prev = prevStatus.current;
-    prevStatus.current = status;
-    if (!sessionId || result) return;
-    const wasBusy = prev === 'running' || prev === 'awaiting' || prev === 'starting';
-    const nowBusy = status === 'running' || status === 'awaiting' || status === 'starting';
-    if (wasBusy && !nowBusy) void refresh(sessionId);
-  }, [status, sessionId, result, refresh]);
 
   // 目标会话已从列表消失（删除等）→ 关面板（deleteSession 也会清，双保险）。
   useEffect(() => {
     if (sessionId && !meta) useChatStore.getState().closeWorktreeMerge();
   }, [sessionId, meta]);
 
-  // 换会话重开面板时清掉上一次输入的提交标题。
-  useEffect(() => {
-    setCommitTitle('');
-  }, [sessionId]);
-
-  // 面板是会话 scoped：侧栏切换到别的会话时自动收起（边沿检测——打开面板的
-  // 那一刻 active 会话可能与目标不同：删除框链路对非当前会话打开是合法的，
-  // 仅当用户随后真的切换了会话才收）。
+  // 面板是会话 scoped：侧栏切换到别的会话时自动收起（边沿检测）。
   const prevActive = useRef(activeSessionId);
   useEffect(() => {
     const prev = prevActive.current;
@@ -236,191 +157,99 @@ export default function WorktreeMergePanel(): JSX.Element | null {
   }, [activeSessionId, sessionId]);
 
   const wt = meta?.worktree;
-  // 末引用才允许 cleanup（主进程同口径硬卡口）。新版 fork/换引擎/sidechat 都是
-  // 独立检出不再共享，这里只为旧版共享分支的存量数据兜底。
+  // 末引用才允许 cleanup（主进程同口径硬卡口）。
   const lastRef = !!(wt && sessionId && isLastWorktreeRef(sessions, sessionId, wt));
-  const effectiveCleanup = cleanup && lastRef;
+  const status = meta?.status;
 
-  /** 把 prompt 作为普通用户消息发到本会话（从侧栏对非当前会话打开时先切过去）。
-   *  不 await 回合结束 —— sendPromptTo 的 Promise 要等回合收尾才 resolve。
-   *  closeOnDispatch（AI 提交/解冲突入口）：dispatch 发出即关面板——用户回对话流
-   *  看 AI 工作，MergeBar busy 态接管反馈；仅同步段即失败（promise 立即 rejected，
-   *  如会话已归档）时留在面板内显示错误。回合期错误由会话自身错误通道呈现。
-   *  返回值 = 失败错误文案（null = 已成功 dispatch，含已关面板；调用方自行置错，
-   *  避免被 refresh 的清 error 动作盖掉）。 */
-  /** 通过主进程统一 `worktreeMergeDispatch` 组装 commit / conflict prompt 并投递，成功即关面板。 */
-  const dispatchMerge = async (
-    sid: string,
-    kind: 'commit' | 'conflict',
-    title?: string,
-  ): Promise<string | null> => {
-    const store = useChatStore.getState();
-    if (store.activeSessionId !== sid) store.selectSession(sid);
-    try {
+  const {
+    data,
+    checking,
+    busy,
+    error,
+    entryErrors,
+    result,
+    cleanup,
+    setCleanup,
+    confirmAbort,
+    setConfirmAbort,
+    commitTitle,
+    setCommitTitle,
+    commitOutcome,
+    actionDisabled,
+    sessionBusy,
+    entries,
+    mergeBases: bases,
+    dirtyEntries,
+    conflictPreview,
+    totalAhead,
+    effectiveCleanup,
+    view,
+    refresh,
+    retry,
+    doFinalize,
+    doApply,
+    doAbort,
+    doQuickCommit,
+    doDispatch,
+  } = useWorktreeMergeController({
+    open: !!sessionId,
+    sessionId,
+    sessionStatus: status,
+    chatTitle: meta?.title,
+    lastRefOverride: lastRef,
+    actionFailedText: t('worktreeMergeFailed'),
+    formatError: errMsg,
+    isCurrentSession: (sid) => useChatStore.getState().worktreeMergeSessionId === sid,
+    closeOnDispatch: true,
+    fetchPrecheck: async (sid) => ({
+      precheck: await window.cyberslots.worktreeMergePrecheck(sid),
+    }),
+    applyMerge: (sid) => window.cyberslots.worktreeMergeApply(sid),
+    finalizeMerge: (sid, cl) =>
+      window.cyberslots.worktreeMergeFinalize({ sessionId: sid, cleanup: cl, returnToSource: cl }),
+    abortMerge: (sid) => window.cyberslots.worktreeMergeAbort(sid),
+    quickCommit: (sid, title) => window.cyberslots.worktreeQuickCommit({ sessionId: sid, title }),
+    dispatchMerge: async (sid, kind, title) => {
+      const store = useChatStore.getState();
+      if (store.activeSessionId !== sid) store.selectSession(sid);
       await window.cyberslots.worktreeMergeDispatch({
         sessionId: sid,
         kind,
-        ...(title?.trim() ? { title: title.trim() } : {}),
+        ...(title ? { title } : {}),
       });
       useChatStore.getState().closeWorktreeMerge();
-      return null;
-    } catch (err) {
-      rlog.error('chat', 'worktree ai prompt dispatch failed', { sessionId: sid }, err);
-      return errMsg(err);
-    }
-  };
-
-  const doFinalize = async (forceCleanup?: boolean): Promise<void> => {
-    if (!sessionId || busy) return;
-    // nothingToMerge 态的「清理并回主目录」按规格固定 cleanup+return 同真，
-    // 不受选项行勾选影响；其余路径跟随选项行（非末引用时强制 false）。
-    const cl = forceCleanup ?? effectiveCleanup;
-    setBusy('finalize');
-    setEntryErrors({});
-    clearActionError();
-    setCommitOutcome(null);
-    try {
-      const r = await window.cyberslots.worktreeMergeFinalize({ sessionId, cleanup: cl, returnToSource: cl });
-      // 合流后待合流汇总表必变（提交并入基线/身份清除）——筛选开启时重拉（自 gate）。
-      void useChatStore.getState().refreshWorktreePending();
-      if (useChatStore.getState().worktreeMergeSessionId !== sessionId) return;
-      if (r.ok) {
-        clearActionError();
-        setResult(r);
-      } else {
-        const errs: Record<string, string> = {};
-        for (const e of r.entries) if (e.status === 'error' && e.error) errs[entryKey(e)] = e.error;
-        setEntryErrors(errs);
-        // 失败上常驻卡（store）：merge/blocked 视图下逐仓行内错误无处展示，且随后
-        // refresh 成功只清 precheck 错误——闪失根治。
-        const firstMsg = r.entries.find((e) => e.status === 'error' && e.error)?.error;
-        setActionError(firstMsg ?? t('worktreeMergeFailed'));
-        await refresh(sessionId);
-      }
-    } catch (err) {
-      rlog.error('chat', 'worktreeMergeFinalize ipc failed', { sessionId }, err);
-      setActionError(errMsg(err));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  /** 合流第一步：mergeApply → 全部就绪直接 finalize；conflicted 转冲突态
-   *  （mode='ai' 时派发冲突解决 prompt，成功即关面板不再刷新）。 */
-  const doApply = async (mode: 'plain' | 'ai' | 'manual'): Promise<void> => {
-    if (!sessionId || busy || !data) return;
-    setBusy(mode === 'ai' ? 'ai' : 'apply');
-    setEntryErrors({});
-    setError(null);
-    clearActionError();
-    setCommitOutcome(null);
-    try {
-      const r = await window.cyberslots.worktreeMergeApply(sessionId);
-      if (useChatStore.getState().worktreeMergeSessionId !== sessionId) return;
-      // 非冲突执行失败（如行级冲突整体回滚）：消息是全局的——上常驻卡，行内不重复
-      // 展示（去复读）；冲突态/逐仓各异错误才走 entryErrors 行内。
-      const firstApplyMsg = r.entries.find((e) => e.status === 'error' && e.error)?.error;
-      if (!r.conflicted && firstApplyMsg) {
-        setEntryErrors({});
-        setActionError(firstApplyMsg);
-      } else {
-        const errs: Record<string, string> = {};
-        for (const e of r.entries) if (e.status === 'error' && e.error) errs[entryKey(e)] = e.error;
-        setEntryErrors(errs);
-      }
-      if (r.readyToFinalize) {
-        await doFinalize();
-        return;
-      }
-      if (mode === 'ai' && r.conflicted) {
-        const hasConflicted = r.entries.some((e) => e.status === 'conflicted');
-        // dispatch 成功即关面板（回对话流看 AI 工作，MergeBar busy 态接管）；
-        // 失败上常驻卡（store）——随后 refresh 只清 precheck 错误，闪失根治。
-        if (hasConflicted) {
-          const dispatchErr = await dispatchMerge(sessionId, 'conflict');
-          if (dispatchErr === null) return;
-          setActionError(dispatchErr);
-          await refresh(sessionId);
-          return;
-        }
-      }
-      // 执行失败（非冲突态、未就绪）：已在上方上卡，这里不再重复。
-      await refresh(sessionId);
-    } catch (err) {
-      rlog.error('chat', 'worktreeMergeApply ipc failed', { sessionId }, err);
-      setActionError(errMsg(err));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const doAbort = async (): Promise<void> => {
-    if (!sessionId || busy) return;
-    setBusy('abort');
-    clearActionError();
-    setCommitOutcome(null);
-    try {
-      await window.cyberslots.worktreeMergeAbort(sessionId);
-      setConfirmAbort(false);
-      await refresh(sessionId);
-    } catch (err) {
-      rlog.error('chat', 'worktreeMergeAbort ipc failed', { sessionId }, err);
-      setActionError(errMsg(err));
-      setConfirmAbort(false);
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  /** 脏阻断「让 AI 提交」：交由主进程 worktreeMergeDispatch 统一拼 prompt 并投递；
-   *  dispatch 成功即关面板（回对话流看 AI 工作），失败留在面板显示错误。 */
-  const doAiCommit = (): void => {
-    if (!sessionId || !data) return;
-    const dirtyEntries = data.entries.filter((e) => e.dirtyFiles.length > 0);
-    if (dirtyEntries.length === 0) return;
-    // 自定义提交标题仅在单仓脏时生效（多仓各自语义不同，标题无法共用 → AI 自拟）。
-    const title = dirtyEntries.length === 1 ? commitTitle : undefined;
-    void dispatchMerge(sessionId, 'commit', title).then((dispatchErr) => {
-      // 面板已关时不置错（dispatch 成功）；失败上常驻卡（store），面板重开仍在。
-      if (dispatchErr && useChatStore.getState().worktreeMergeSessionId) setActionError(dispatchErr);
-    });
-  };
-
-  /** 脏阻断「立即提交」：程序直接 add -A + commit（固定纯 git 路径，不经引擎），
-   *  瞬时免费；用户指定的标题原样作为提交信息首行。 */
-  const doQuickCommit = async (): Promise<void> => {
-    if (!sessionId || !data) return;
-    const title = commitTitle.trim();
-    if (!title) return;
-    setBusy('commit');
-    setError(null);
-    clearActionError();
-    setEntryErrors({});
-    setCommitOutcome(null);
-    try {
-      const r = await window.cyberslots.worktreeQuickCommit({ sessionId, title });
-      // 提交改变 ahead/脏状态 —— 筛选汇总表与对话内合流条跟进刷新（均自 gate）。
+    },
+    setActionError: (sid, msg) => useChatStore.getState().setWorktreeMergeActionError(sid, msg),
+    clearActionError: (sid) => useChatStore.getState().clearWorktreeMergeActionError(sid),
+    onPrecheckError: (sid, err) => {
+      rlog.error('chat', 'worktreeMergePrecheck ipc failed', { sessionId: sid }, err);
+    },
+    onActionError: (action, sid, err) => {
+      const tag =
+        action === 'apply'
+          ? 'worktreeMergeApply ipc failed'
+          : action === 'finalize'
+            ? 'worktreeMergeFinalize ipc failed'
+            : action === 'abort'
+              ? 'worktreeMergeAbort ipc failed'
+              : action === 'commit'
+                ? 'worktreeQuickCommit ipc failed'
+                : 'worktree ai prompt dispatch failed';
+      rlog.error('chat', tag, { sessionId: sid }, err);
+    },
+    onAfterMutate: () => {
       void useChatStore.getState().refreshWorktreePending();
       useChatStore.getState().bumpWorktreeDirty();
-      if (!r.ok) {
-        const errs: Record<string, string> = {};
-        for (const e of r.entries) if (e.status === 'error' && e.error) errs[entryKey(e)] = e.error;
-        setEntryErrors(errs);
-      } else {
-        const done = r.entries.filter((e) => e.status === 'done');
-        // noop（ok 但零提交）：脏态在点击前已消失（改动已被提交/还原）——必须显式
-        // 告知，否则视图不流转时用户只能看到按钮置灰，完全无法判断成败。
-        if (done.length > 0) setCommitOutcome({ kind: 'done', title, hashes: done.map((e) => `${e.branch}@${e.hash}`).join(', ') });
-        else setCommitOutcome({ kind: 'noop' });
-        setCommitTitle(''); // 全部成功才清输入框；部分失败保留标题便于修正重试
-      }
-      await refresh(sessionId);
-    } catch (err) {
-      rlog.error('chat', 'worktreeQuickCommit ipc failed', { sessionId }, err);
-      setActionError(errMsg(err));
-    } finally {
-      setBusy(null);
-    }
+    },
+  });
+  confirmAbortRef.current = confirmAbort;
+
+  const doAiCommit = (): void => {
+    if (!sessionId || !data || dirtyEntries.length === 0) return;
+    const title = dirtyEntries.length === 1 ? commitTitle : undefined;
+    void doDispatch('commit', title).then((dispatchErr) => {
+      if (dispatchErr && useChatStore.getState().worktreeMergeSessionId) setActionError(dispatchErr);
+    });
   };
 
   const close = (): void => {
@@ -428,32 +257,6 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     useChatStore.getState().closeWorktreeMerge();
   };
 
-  // ---- 状态机推导（git 数据驱动） ----
-  const entries = data?.entries ?? [];
-  const isBlockedEntry = (e: WorktreeMergePrecheckEntry): boolean => e.baseMissing || e.branchSwitched || e.checkoutMissing || (e.baseDirtyFiles?.length ?? 0) > 0;
-  const mergeInProgress = entries.some((e) => e.mergeInProgress);
-  const blockedAny = entries.some(isBlockedEntry);
-  const conflictPreview = entries.filter((e) => (e.conflictFiles?.length ?? 0) > 0);
-  const totalAhead = entries.reduce((n, e) => n + e.commitsAhead, 0);
-  const bases = [...new Set(entries.map((e) => e.baseBranch).filter(Boolean))];
-  const sessionBusy = status === 'running' || status === 'awaiting' || status === 'starting';
-
-  type View = 'loading' | 'success' | 'conflict' | 'dirty' | 'nothing' | 'blocked' | 'merge';
-  const view: View = result
-    ? 'success'
-    : !data
-      ? 'loading'
-      : mergeInProgress
-        ? 'conflict'
-        : data.dirty
-          ? 'dirty'
-          : data.nothingToMerge && !blockedAny
-            ? 'nothing'
-            : blockedAny || !data.mergeable
-              ? 'blocked'
-              : 'merge';
-
-  const actionDisabled = !!busy || checking;
   const primaryBtn = 'flex items-center gap-1.5 rounded-full bg-accent px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-70';
   const ghostBtn = 'flex items-center gap-1.5 rounded-full border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover disabled:opacity-50';
   const dangerBtn = 'flex items-center gap-1.5 rounded-full border border-err/50 px-4 py-1.5 text-ui text-err transition hover:bg-err/10 disabled:opacity-50';

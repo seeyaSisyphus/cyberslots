@@ -9,26 +9,21 @@
  *  4. 积累批注后点「根据批注重审方案」发给 AI 重新规划
  */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Check, Copy, Download, NotebookText, Play, RefreshCw, Trash2, X } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
 import { showToast } from '../store/toastStore';
 import { useT } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
+import { useDesktopPlanAnnotation } from '../hooks/usePlanAnnotation';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
 import MdLink from './MdLink';
 import { MdRender } from './MdRender';
 import { Tip } from './Tip';
 import {
-  annotationCache,
   buildAnnotationList,
   clampedQuote,
-  findTextRange,
   planReviewCarriesNote,
-  type PlanAnnotation,
-  type PlanAnnotationHighlight as HighlightInfo,
-  type PlanAnnotationPopup as PopupState,
 } from '@shared/planAnnotation';
 
 // ── Component ──────────────────────────────────────────────────
@@ -79,174 +74,34 @@ export default function PlanDocPanel({
   });
   // 复制反馈统一走 useCopyFeedback（成功才变对勾、定时器随卸载清理）。
   const { isCopied, copy: copyText } = useCopyFeedback();
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLElement>(null);
   const title = extractPlanTitle(text) ?? t('planDocTitle');
 
-  // ── Annotations (per-session persistent) ─────────────────────
-  // 用 sessionId+text 做 key，切换会话再切回来仍然保留批注。
+  // ── Annotations (per-session persistent, @shared-ui/usePlanAnnotationState via desktop wrapper) ──
   const cacheKey = `${sessionId}\0${text}`;
-  const [annotations, setAnnotations] = useState<PlanAnnotation[]>(() => annotationCache.get(cacheKey) ?? []);
-  // 同步缓存
-  useEffect(() => { annotationCache.set(cacheKey, annotations); }, [cacheKey, annotations]);
-  // sessionId/text 变化时从缓存恢复（或清空）
-  useEffect(() => { setAnnotations(annotationCache.get(cacheKey) ?? []); }, [cacheKey]);
-  const [popup, setPopup] = useState<PopupState | null>(null);
-  const [inputValue, setInputValue] = useState('');
-  const inputRef = useRef<HTMLTextAreaElement>(null);
-  /** 底部默认展开的自由批注输入框。 */
-  const [footInput, setFootInput] = useState('');
-  const [highlights, setHighlights] = useState<HighlightInfo[]>([]);
-  /** 阻止 mouseup 触发新选区弹窗（点击图标时）。 */
-  const suppressNextMouseUp = useRef(false);
-  /** 尺寸变化计数器 → 触发高亮重算。 */
-  const [resizeTick, setResizeTick] = useState(0);
-
-  // Plan 文本换代 → 清空旧批注。（已由 cacheKey 变化自动处理，无需额外 effect）
-
-  // 弹窗出现时自动聚焦 textarea，编辑已有批注时光标移到末尾。
-  useEffect(() => {
-    if (popup) setTimeout(() => {
-      const el = inputRef.current;
-      if (!el) return;
-      el.focus();
-      // 编辑已有批注 → 光标放到文字末尾
-      if (popup.editingId && el.value) {
-        el.setSelectionRange(el.value.length, el.value.length);
-      }
-    }, 0);
-  }, [popup]);
-
-  // 面板宽度变化 → 重算高亮位置。
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver(() => setResizeTick((c) => c + 1));
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  // ── Highlight rect calculation ───────────────────────────────
-  useLayoutEffect(() => {
-    const container = scrollRef.current;
-    if (!container || annotations.length === 0) { setHighlights([]); return; }
-    const cRect = container.getBoundingClientRect();
-    const results: HighlightInfo[] = [];
-    for (const ann of annotations) {
-      const range = findTextRange(container, ann.selectedText);
-      if (!range) continue;
-      const clientRects = range.getClientRects();
-      const rects: HighlightInfo['rects'] = [];
-      for (let i = 0; i < clientRects.length; i++) {
-        const r = clientRects[i]!;
-        rects.push({
-          top: r.top - cRect.top + container.scrollTop,
-          left: r.left - cRect.left,
-          width: r.width,
-          height: r.height,
-        });
-      }
-      if (rects.length === 0) continue;
-      const first = rects[0]!;
-      results.push({
-        id: ann.id,
-        rects,
-        iconTop: first.top + (first.height - 20) / 2,
-        iconRight: 6,
-      });
-    }
-    setHighlights(results);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [annotations, text, resizeTick]);
-
-  // ── Selection → popup ────────────────────────────────────────
-  const handleContentMouseUp = useCallback(() => {
-    if (suppressNextMouseUp.current) { suppressNextMouseUp.current = false; return; }
-    if (popup) return; // 弹窗已打开，不覆盖
-    const sel = window.getSelection();
-    if (!sel || sel.isCollapsed) return;
-    const selectedText = sel.toString().trim();
-    if (!selectedText || !scrollRef.current || !panelRef.current) return;
-    const range = sel.getRangeAt(0);
-    if (!scrollRef.current.contains(range.commonAncestorContainer)) return;
-    const rect = range.getBoundingClientRect();
-    const panelRect = panelRef.current.getBoundingClientRect();
-    setPopup({
-      top: rect.bottom - panelRect.top + 6,
-      left: Math.max(8, Math.min(rect.left - panelRect.left, panelRect.width - 280)),
-      selectedText,
-    });
-    setInputValue('');
-  }, [popup]);
-
-  // 点击弹窗外部关闭。
-  useEffect(() => {
-    if (!popup) return;
-    const handler = (e: MouseEvent) => {
-      if ((e.target as HTMLElement).closest?.('[data-annotation-popup]')) return;
-      setPopup(null);
-    };
-    const id = setTimeout(() => document.addEventListener('mousedown', handler), 80);
-    return () => { clearTimeout(id); document.removeEventListener('mousedown', handler); };
-  }, [popup]);
-
-  // Escape 关闭弹窗。
-  useEffect(() => {
-    if (!popup) return;
-    const handler = (e: KeyboardEvent) => { if (e.key === 'Escape') setPopup(null); };
-    document.addEventListener('keydown', handler);
-    return () => document.removeEventListener('keydown', handler);
-  }, [popup]);
-
-  // ── Annotation CRUD ──────────────────────────────────────────
-  const saveAnnotation = (): void => {
-    if (!popup || !inputValue.trim()) return;
-    if (popup.editingId) {
-      // 编辑
-      setAnnotations((prev) =>
-        prev.map((a) => (a.id === popup.editingId ? { ...a, comment: inputValue.trim() } : a)),
-      );
-    } else {
-      // 新建
-      setAnnotations((prev) => [
-        ...prev,
-        { id: crypto.randomUUID(), selectedText: popup.selectedText, comment: inputValue.trim() },
-      ]);
-    }
-    setPopup(null);
-    setInputValue('');
-    window.getSelection()?.removeAllRanges();
-  };
-
-  const removeAnnotation = (id: string): void => {
-    setAnnotations((prev) => prev.filter((a) => a.id !== id));
-    if (popup?.editingId === id) setPopup(null);
-  };
-
-  const openEditPopup = (id: string): void => {
-    const ann = annotations.find((a) => a.id === id);
-    if (!ann || !panelRef.current) return;
-    // 利用高亮位置定位编辑弹窗
-    const hi = highlights.find((h) => h.id === id);
-    const panelRect = panelRef.current.getBoundingClientRect();
-    const scrollEl = scrollRef.current;
-    let top: number;
-    let left: number;
-    if (hi && hi.rects.length > 0 && scrollEl) {
-      // 把高亮位置（scroll-content 坐标系）转回 aside 坐标系
-      const scrollRect = scrollEl.getBoundingClientRect();
-      const firstRect = hi.rects[0]!;
-      const viewTop = firstRect.top - scrollEl.scrollTop + scrollRect.top - panelRect.top;
-      top = viewTop + (firstRect.height ?? 0) + 4;
-      left = Math.max(8, firstRect.left);
-    } else {
-      top = 60;
-      left = 8;
-    }
-    setPopup({ top, left: Math.min(left, width - 280), selectedText: ann.selectedText, editingId: id });
-    setInputValue(ann.comment);
-    suppressNextMouseUp.current = true;
-  };
+  const {
+    annotations,
+    setAnnotations,
+    popup,
+    setPopup,
+    inputValue,
+    setInputValue,
+    footInput,
+    setFootInput,
+    highlights,
+    scrollBodyRef: scrollRef,
+    outerContainerRef: panelRef,
+    popupInputRef: inputRef,
+    handleBodyMouseUp: handleContentMouseUp,
+    saveAnnotation,
+    removeAnnotation,
+    openEditPopup,
+  } = useDesktopPlanAnnotation({
+    cacheKey,
+    body: text,
+    panelWidth: width,
+    useOuterContainer: true,
+    popupRightInset: 280,
+  });
 
   // ── Actions ──────────────────────────────────────────────────
   const copy = (): void => {

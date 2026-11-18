@@ -13,19 +13,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ImagePlus, Mic, Paperclip, Square, X } from 'lucide-react';
 
 import {
-  buildSeedItems,
-  editSeedItemText,
-  hasSeedAssistantContext,
-  mergeSeedItems,
-  reclassifySeedItems,
   seedReceiverRoles,
   serializeContextSeed,
-  setAllSeedItemsChecked,
-  toggleSeedItem,
-  toggleSeedItemAssistant,
-  type RaceSeedItem,
-  type RaceSeedMode,
 } from '@shared/raceSeed';
+import { useRaceSeedController } from '@shared-ui/hooks/useRaceSeedController';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { useLocale, useT } from '../i18n';
@@ -127,17 +118,25 @@ export default function RaceFireSheet({
   /** 非图片任务附件（PDF / Office / 文本 / 代码）：与图片同生命周期，发令后丢弃。 */
   const [docs, setDocs] = useState<DraftDocument[]>([]);
   const [sending, setSending] = useState(false);
-  // 摘录「携带本对话上下文」：条目可勾选/编辑，发令时序列化随 race.create 上传。
-  const [seedItems, setSeedItems] = useState<RaceSeedItem[]>([]);
-  const [withContext, setWithContext] = useState(true);
-  /** 摘录模式：仅我的要求（默认，防锚定）/ 完整对话脉络（含助手分析与文件定位）。 */
-  const [seedMode, setSeedMode] = useState<RaceSeedMode>('user-only');
-  const seedTouched = useRef<Set<string>>(new Set());
-  /** 本次打开是否已经建过摘录（区分「首次打开重建」与「打开期间消息更新合并」）。 */
-  const seedOpened = useRef(false);
-  /** 供消息更新 effect 读取最新任务书，避免把 prompt 放进依赖导致每次输入重扫消息。 */
-  const promptRef = useRef('');
-  promptRef.current = prompt;
+  const seedHistory = useMemo(() => raceSeedHistory(historyWindow), [historyWindow]);
+  const {
+    withContext,
+    setWithContext,
+    seedItems,
+    seedMode,
+    setSeedMode,
+    onToggleSeedItem: handleToggleSeed,
+    onEditSeedItem: handleEditSeed,
+    onToggleAllSeedItems: handleToggleAllSeeds,
+    onToggleSeedAssistant: handleToggleSeedAssistant,
+  } = useRaceSeedController({
+    open,
+    sourceMessages: seedHistory.messages,
+    gapIndex: seedHistory.gapIndex,
+    lang: locale,
+    prompt,
+  });
+  const historyIncomplete = seedHistory.incomplete;
   const [rolePickerOpen, setRolePickerOpen] = useState(false);
   const [strategyOpen, setStrategyOpen] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
@@ -185,65 +184,6 @@ export default function RaceFireSheet({
     // 停止录音补一次轻触觉（既有行为）。
     hapticOnStop: true,
   });
-
-  // 打开即按宿主对话重建摘录条目（每次发令都是新的一场，手动痕迹与模式清空）。
-  useEffect(() => {
-    if (!open) return;
-    seedTouched.current = new Set();
-    setWithContext(true);
-    setSeedMode('user-only');
-  }, [open]);
-
-  // 摘录条目：首次打开重建；打开期间宿主对话仍在流式完成 / 窗口补拉时，
-  // 按消息 ID 合并最新助手素材，保留用户已编辑文本、勾选态与单轮助手开关。
-  useEffect(() => {
-    if (!open) {
-      seedOpened.current = false;
-      return;
-    }
-    // 先捕获本次是否为「更新合并」：updater 可能在后续 render 才执行，
-    // 若在 setSeedItems 之后再改 ref，重开时会误走 merge 而沿用上一场编辑。
-    const shouldMerge = seedOpened.current;
-    const history = raceSeedHistory(historyWindow);
-    const fresh = buildSeedItems(history.messages, '', locale, history.gapIndex);
-    setSeedItems((prev) => {
-      const merged = shouldMerge ? mergeSeedItems(prev, fresh) : fresh;
-      return reclassifySeedItems(merged, promptRef.current, seedTouched.current);
-    });
-    seedOpened.current = true;
-  }, [open, historyWindow, locale]);
-
-  const historyIncomplete = raceSeedHistory(historyWindow).incomplete;
-
-  // 助手素材消失时，已选的完整脉络必须退回仅我的要求（同桌面）。
-  useEffect(() => {
-    if (!open) return;
-    if (seedMode === 'conversation' && !hasSeedAssistantContext(seedItems)) setSeedMode('user-only');
-  }, [open, seedMode, seedItems]);
-
-  // 任务书变化 → 重算条目分类与默认勾选态（共享实现；用户手动碰过的条目保持不动）。
-  useEffect(() => {
-    if (!open) return;
-    setSeedItems((prev) => reclassifySeedItems(prev, prompt, seedTouched.current));
-  }, [open, prompt]);
-
-  const handleToggleSeed = (id: string): void => {
-    seedTouched.current.add(id);
-    setSeedItems((prev) => toggleSeedItem(prev, id));
-  };
-  /** 编辑只改摘录条目，绝不回写宿主对话的原消息。 */
-  const handleEditSeed = (id: string, text: string): void => {
-    seedTouched.current.add(id);
-    setSeedItems((prev) => editSeedItemText(prev, id, text));
-  };
-  const handleToggleAllSeeds = (checked: boolean): void => {
-    seedTouched.current = new Set(seedItems.map((it) => it.id));
-    setSeedItems((prev) => setAllSeedItemsChecked(prev, checked));
-  };
-  /** 单轮助手分析开关：只影响 conversation 模式的序列化，不动勾选态。 */
-  const handleToggleSeedAssistant = (id: string): void => {
-    setSeedItems((prev) => toggleSeedItemAssistant(prev, id));
-  };
 
   const fileRef = useRef<HTMLInputElement>(null);
   /** 文档选择器（与图片选择器分离：accept 白名单不同，共用会互相污染）。 */

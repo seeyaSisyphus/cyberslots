@@ -16,18 +16,21 @@
  * 不做的（v1 明确边界）：卡片内编辑、improvement diff、自动保存、账号/云端保存。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Info, Lightbulb, RefreshCw, Save, X } from 'lucide-react';
 
 import type {
   RemoteSkillProposalItem,
-  RemoteSkillProposalItemStatus,
   RemoteSkillProposalSaveResult,
   RemoteSkillProposalStatusResult,
-  RemoteSkillProposalTargetInfo,
   SkillTargetId,
 } from '../rpc/protocol';
 import { rebuildSkillMd, splitSkillFrontmatter } from '@shared/skillProposal';
+import type { SkillProposalSaveRequest, SkillProposalStatusRequest } from '@shared/ipc';
+import {
+  useSkillProposalController,
+  type SkillProposalLabels,
+} from '@shared-ui/hooks/useSkillProposalController';
 import { useT } from '../i18n';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { haptics } from '../services/haptics';
@@ -38,43 +41,8 @@ import { useMessageBodyFetcher, useSessionId } from './sessionScope';
 import { Sheet } from './Sheet';
 import { useMessageBody, type ToolCallMsg } from './useToolBody';
 
-type DetailTab = 'preview' | 'source';
-
-/** improvement 两击确认窗口（超时回到单击态，避免「第二次点击」被无限挂起）。 */
-const ARM_TIMEOUT_MS = 4000;
-
 /** 默认投影目标（与桌面默认一致；手机端 v1 不提供多目标勾选）。 */
 const DEFAULT_TARGETS: SkillTargetId[] = ['claude'];
-
-/** 卡片本地 UI 态：主进程状态 + 查询期/查询失败。 */
-type ItemUiState =
-  | { kind: 'loading' }
-  | { kind: 'unknown' }
-  | { kind: 'unavailable' }
-  | { kind: 'status'; status: RemoteSkillProposalItemStatus };
-
-/** 目标展示：托管显示技能名；发现技能显示项目/全局 + 技能名。 */
-function targetDisplay(t: ReturnType<typeof useT>, target: RemoteSkillProposalTargetInfo | undefined): string {
-  if (!target) return '';
-  if (target.kind === 'managed') return `${t('skillProposalScopeManaged')} · ${target.name}`;
-  const scope = target.scope === 'project' ? t('skillProposalScopeProject') : t('skillProposalScopeGlobal');
-  return `${scope} · ${target.name}`;
-}
-
-function failureMessage(t: ReturnType<typeof useT>, res: RemoteSkillProposalSaveResult | undefined): string {
-  if (!res) return t('skillProposalSaveFailed', { msg: 'no response' });
-  if (res.ok) return t('skillProposalSaveFailed', { msg: 'unknown' });
-  if (res.code === 'conflict-name') return t('skillProposalConflictName');
-  if (res.code === 'manager-off' || res.code === 'skill-manager-off') return t('skillProposalManagerOff');
-  if (res.code === 'stale-target') return t('skillProposalStaleTarget');
-  if (res.code === 'not-writable') return t('skillProposalNotWritable');
-  const failedTargets = (res.targets ?? [])
-    .filter((r) => r.status === 'conflict' || r.status === 'error')
-    .map((r) => (r.status === 'conflict' ? `${r.target}: conflict ${r.path}` : `${r.target}: ${r.error}`))
-    .join(' · ');
-  const base = t('skillProposalSaveFailed', { msg: res.error });
-  return failedTargets ? `${base} · ${failedTargets}` : base;
-}
 
 export function SkillProposalCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const t = useT();
@@ -85,26 +53,10 @@ export function SkillProposalCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const readOnly = !!laneFetch;
   const { body, loading: bodyLoading, ensure } = useMessageBody(msg);
 
-  const [open, setOpen] = useState(true);
-  const [detail, setDetail] = useState<number | null>(null);
-  const [tab, setTab] = useState<DetailTab>('preview');
-  const [armed, setArmed] = useState<number | null>(null);
-  const [busy, setBusy] = useState<number | null>(null);
-  const [statuses, setStatuses] = useState<Map<number, ItemUiState>>(() => new Map());
-  const [rechecking, setRechecking] = useState(false);
-  const [recheckToken, setRecheckToken] = useState(0);
-  const [error, setError] = useState<string | null>(null);
   const [evidenceOpen, setEvidenceOpen] = useState<Set<number>>(() => new Set());
   const [bodyFailed, setBodyFailed] = useState(false);
   /** 已为哪个提案发起过正文取回（防 effect 在 lane fetch 未落库时反复触发）。 */
   const bodyRequestedFor = useRef<number | null>(null);
-  const armTimer = useRef<ReturnType<typeof setTimeout>>();
-  const statusSeq = useRef(0);
-  const mounted = useRef(true);
-  const busyRef = useRef<number | null>(null);
-  /** 离场动画期间 detail 已置 null：留最后一帧内容防闪空。 */
-  const lastDetail = useRef<number | null>(null);
-  if (detail !== null) lastDetail.current = detail;
 
   const projected = msg.skillProposals?.items;
   /** 把 messageBody 取回的 `skillMd` 合回列表（投影层只 defer 正文，元数据恒内联）。 */
@@ -118,120 +70,106 @@ export function SkillProposalCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     });
   }, [projected, body]);
 
-  const active = msg.status === 'pending' || msg.status === 'in_progress';
-  const failed = msg.status === 'failed';
-  const canceled = msg.status === 'canceled';
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      statusSeq.current += 1;
-      clearTimeout(armTimer.current);
-    };
-  }, []);
+  const labels: SkillProposalLabels = useMemo(
+    () => ({
+      scopeManaged: t('skillProposalScopeManaged'),
+      scopeProject: t('skillProposalScopeProject'),
+      scopeGlobal: t('skillProposalScopeGlobal'),
+      saveFailed: (msgText) => t('skillProposalSaveFailed', { msg: msgText }),
+      conflictName: t('skillProposalConflictName'),
+      managerOff: t('skillProposalManagerOff'),
+      staleTarget: t('skillProposalStaleTarget'),
+      notWritable: t('skillProposalNotWritable'),
+      readOnly: t('skillProposalReadOnly'),
+      notCompleted: t('skillProposalNotCompleted'),
+      checking: t('skillProposalChecking'),
+      statusUnavailable: t('skillProposalStatusUnavailable'),
+      stateUnknown: t('skillProposalStateUnknown'),
+      stateUnknownChip: t('skillProposalStateUnknownChip'),
+      saved: t('skillProposalSaved'),
+      savedTo: (path) => t('skillProposalSavedTo', { path }),
+      driftWarning: t('skillProposalDriftWarning'),
+      managedProjection: t('skillProposalManagedProjection'),
+      notFound: t('skillProposalNotFound'),
+      targetMissing: t('skillProposalTargetMissing'),
+      invalidProposal: t('skillProposalInvalidProposal'),
+      failed: t('skillProposalFailed'),
+      saving: t('skillProposalSaving'),
+      save: t('skillProposalSave'),
+      confirmOverwrite: (name) => t('skillProposalConfirmOverwrite', { name }),
+      saveAgain: (name) => t('skillProposalSaveAgain', { name }),
+      overwrite: (name) => t('skillProposalOverwrite', { name }),
+      stateConflict: t('skillProposalStateConflict'),
+      stateReady: t('skillProposalStateReady'),
+      stateChecking: t('skillProposalStateChecking'),
+      stateUnsupported: t('skillProposalStateUnsupported'),
+    }),
+    [t],
+  );
 
-  useEffect(() => {
-    busyRef.current = busy;
-  }, [busy]);
+  const fetchStatus = useCallback(
+    (req: SkillProposalStatusRequest) =>
+      client.call<RemoteSkillProposalStatusResult>('skill.proposalStatus', req, 30_000),
+    [],
+  );
+  const saveProposal = useCallback(
+    (req: SkillProposalSaveRequest) =>
+      client.call<RemoteSkillProposalSaveResult>('skill.proposalSave', req, 120_000),
+    [],
+  );
 
-  // 状态/重查变化时清掉两击待确认，防止 drifted→ready 后单击直接保存。
-  useEffect(() => {
-    clearTimeout(armTimer.current);
-    setArmed(null);
-  }, [msg.status, recheckToken]);
-
-  // 状态查询：挂载 / 工具完成 / 手动重查 / 回前台时触发。查询返回前按钮禁用。
-  useEffect(() => {
-    // 先失效所有在途查询：早退分支与保存中的新状态都不会被旧响应覆盖。
-    const seq = ++statusSeq.current;
-    if (busyRef.current !== null) return;
-    // 早退分支（items 清空 / 只读 / 未完成 / 无 session）也要收掉在途 spinner。
-    setRechecking(false);
-    if (items.length === 0) {
-      setStatuses(new Map());
-      return;
-    }
-    if (readOnly) {
-      setStatuses(
-        new Map(
-          items.map((_, index) => [
-            index,
-            {
-              kind: 'status',
-              status: { index, state: 'unsupported', reason: 'race-lane', message: t('skillProposalReadOnly') },
-            } satisfies ItemUiState,
-          ]),
-        ),
-      );
-      return;
-    }
-    if (!sessionId) {
-      setStatuses(new Map(items.map((_, index) => [index, { kind: 'unavailable' } satisfies ItemUiState])));
-      return;
-    }
-    if (msg.status !== 'completed') {
-      setStatuses(
-        new Map(
-          items.map((_, index) => [
-            index,
-            {
-              kind: 'status',
-              status: { index, state: 'unsupported', reason: 'not-completed', message: t('skillProposalNotCompleted') },
-            } satisfies ItemUiState,
-          ]),
-        ),
-      );
-      return;
-    }
-    setStatuses((prev) => {
-      const next = new Map(prev);
-      for (let index = 0; index < items.length; index++) {
-        if (!next.has(index)) next.set(index, { kind: 'loading' });
-      }
-      return next;
-    });
-    setRechecking(true);
-    void (async () => {
-      try {
-        const res = await client.call<RemoteSkillProposalStatusResult>(
-          'skill.proposalStatus',
-          { sessionId, messageId: msg.id, indexes: items.map((_, index) => index) },
-          30_000,
-        );
-        if (seq !== statusSeq.current) return;
-        if (!res || res.ok !== true) {
-          setStatuses(
-            new Map(items.map((_, index) => [index, { kind: 'unknown' } satisfies ItemUiState])),
-          );
-          return;
-        }
-        const next = new Map<number, ItemUiState>();
-        for (const item of res.items) next.set(item.index, { kind: 'status', status: item });
-        for (let index = 0; index < items.length; index++) {
-          if (!next.has(index)) next.set(index, { kind: 'unknown' });
-        }
-        setStatuses(next);
-      } catch {
-        if (seq === statusSeq.current) {
-          setStatuses(
-            new Map(items.map((_, index) => [index, { kind: 'unknown' } satisfies ItemUiState])),
-          );
-        }
-      } finally {
-        if (seq === statusSeq.current) setRechecking(false);
-      }
-    })();
-    // t 只用于本地 unsupported 文案，不参与重查。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, msg.id, msg.status, items.length, recheckToken, readOnly]);
+  const {
+    open,
+    setOpen,
+    detail,
+    setDetail,
+    lastDetail,
+    tab,
+    setTab,
+    busy,
+    armed,
+    rechecking,
+    error,
+    setError,
+    active,
+    failed,
+    canceled,
+    recheck,
+    scheduleFocusRecheck,
+    statusOf,
+    canSaveItem,
+    onSaveClick,
+    saveLabel,
+    statusHint,
+    headerChip,
+  } = useSkillProposalController({
+    items,
+    sessionId: sessionId ?? '',
+    messageId: msg.id,
+    msgStatus: msg.status,
+    readOnly,
+    hasSession: !!sessionId,
+    defaultTargets: DEFAULT_TARGETS,
+    labels,
+    fetchStatus,
+    saveProposal,
+    onArm: () => haptics.impact('light'),
+    onSaveConfirm: () => haptics.impact('medium'),
+    onSaveSuccess: (message) => {
+      haptics.notification('success');
+      useRemoteStore.getState().showToast(message);
+    },
+    onSaveError: (message) => {
+      useRemoteStore.getState().showToast(message);
+    },
+  });
 
   // 回前台/窗口聚焦重查（500ms 去抖，避免 focus 与 visibilitychange 双触发）。
   useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancel: (() => void) | undefined;
     const bump = (): void => {
-      if (busyRef.current !== null) return;
-      clearTimeout(timer);
-      timer = setTimeout(() => setRecheckToken((v) => v + 1), 500);
+      cancel?.();
+      cancel = scheduleFocusRecheck();
     };
     const onVisible = (): void => {
       if (document.visibilityState === 'visible') bump();
@@ -241,23 +179,9 @@ export function SkillProposalCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     return () => {
       window.removeEventListener('focus', bump);
       document.removeEventListener('visibilitychange', onVisible);
-      clearTimeout(timer);
+      cancel?.();
     };
-  }, []);
-
-  const recheck = (): void => setRecheckToken((v) => v + 1);
-  const uiStateOf = (index: number): ItemUiState => statuses.get(index) ?? { kind: 'loading' };
-  const statusOf = (index: number): RemoteSkillProposalItemStatus | undefined => {
-    const state = uiStateOf(index);
-    return state.kind === 'status' ? state.status : undefined;
-  };
-  const canSaveItem = (index: number): boolean => {
-    if (readOnly || !sessionId || msg.status !== 'completed' || busy !== null || rechecking) return false;
-    const state = statusOf(index);
-    if (!state) return false;
-    if (state.state === 'drifted') return items[index]?.kind === 'improvement';
-    return state.state === 'ready';
-  };
+  }, [scheduleFocusRecheck]);
 
   const loadBody = async (): Promise<void> => {
     const ok = await ensure();
@@ -299,187 +223,6 @@ export function SkillProposalCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       return next;
     });
   };
-
-  const doSave = async (index: number): Promise<void> => {
-    const proposal = items[index];
-    const status = statusOf(index);
-    if (!proposal || !status || !canSaveItem(index) || !sessionId) return;
-    if (status.state !== 'ready' && status.state !== 'drifted') return;
-    setBusy(index);
-    statusSeq.current += 1;
-    setError(null);
-    try {
-      const expectedHash = proposal.kind === 'improvement' ? status.currentHash : undefined;
-      const res = await client.call<RemoteSkillProposalSaveResult>(
-        'skill.proposalSave',
-        {
-          sessionId,
-          messageId: msg.id,
-          index,
-          targets: DEFAULT_TARGETS,
-          ...(expectedHash ? { expectedHash } : {}),
-        },
-        120_000,
-      );
-      if (res?.ok === true) {
-        const target: RemoteSkillProposalTargetInfo = res.inPlace
-          ? {
-              kind: 'discovered',
-              name: res.inPlace.name,
-              scope: res.inPlace.scope,
-              engine: res.inPlace.engine,
-              path: res.inPlace.path,
-            }
-          : status.target;
-        setStatuses((prev) =>
-          new Map(prev).set(index, {
-            kind: 'status',
-            status: {
-              index,
-              state: 'saved',
-              target,
-              currentHash: status.currentHash,
-              savedAt: Date.now(),
-            },
-          }),
-        );
-        haptics.notification('success');
-        useRemoteStore.getState().showToast(t('skillProposalSaved'));
-        if (mounted.current) setTimeout(() => { if (mounted.current) setRecheckToken((v) => v + 1); }, 300);
-        return;
-      }
-      const message = failureMessage(t, res);
-      setError(message);
-      useRemoteStore.getState().showToast(message);
-      setStatuses((prev) => new Map(prev).set(index, { kind: 'unknown' }));
-      if (mounted.current) setTimeout(() => setRecheckToken((v) => v + 1), 300);
-    } catch (e) {
-      const message = t('skillProposalSaveFailed', { msg: e instanceof Error ? e.message : String(e) });
-      setError(message);
-      useRemoteStore.getState().showToast(message);
-      setStatuses((prev) => new Map(prev).set(index, { kind: 'unknown' }));
-      if (mounted.current) setTimeout(() => setRecheckToken((v) => v + 1), 300);
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  /** improvement 覆盖既有技能：第一次点击进入待确认态，4s 内再点才执行。 */
-  const onSaveClick = (index: number): void => {
-    const proposal = items[index];
-    if (!proposal || !canSaveItem(index)) return;
-    const status = statusOf(index);
-    if (!status) return;
-    if (proposal.kind === 'improvement' && armed !== index) {
-      clearTimeout(armTimer.current);
-      setArmed(index);
-      haptics.impact('light');
-      armTimer.current = setTimeout(() => setArmed((a) => (a === index ? null : a)), ARM_TIMEOUT_MS);
-      return;
-    }
-    clearTimeout(armTimer.current);
-    setArmed(null);
-    // 核心提交 / 覆盖确认：按契约 176 用 medium 级触觉。
-    haptics.impact('medium');
-    void doSave(index);
-  };
-
-  const saveLabel = (proposal: RemoteSkillProposalItem, index: number): string => {
-    if (busy === index) return t('skillProposalSaving');
-    const state = statusOf(index);
-    if (!state) return t('skillProposalSave');
-    if (state.state === 'saved') return t('skillProposalSaved');
-    if (state.state === 'drifted') {
-      const name = proposal.target ?? proposal.name;
-      return armed === index ? t('skillProposalConfirmOverwrite', { name }) : t('skillProposalSaveAgain', { name });
-    }
-    if (state.state === 'ready' && proposal.kind === 'improvement') {
-      const name = proposal.target ?? proposal.name;
-      return armed === index ? t('skillProposalConfirmOverwrite', { name }) : t('skillProposalOverwrite', { name });
-    }
-    return t('skillProposalSave');
-  };
-
-  const statusHint = (index: number): { text: string; tone: 'muted' | 'warn' | 'err' } | null => {
-    const state = uiStateOf(index);
-    if (state.kind === 'loading') return { text: t('skillProposalChecking'), tone: 'muted' };
-    if (state.kind === 'unknown') return { text: t('skillProposalStateUnknown'), tone: 'muted' };
-    if (state.kind === 'unavailable') return { text: t('skillProposalStatusUnavailable'), tone: 'muted' };
-    const status = state.status;
-    if (status.state === 'saved') {
-      return { text: t('skillProposalSavedTo', { path: targetDisplay(t, status.target) }), tone: 'muted' };
-    }
-    if (status.state === 'drifted') return { text: t('skillProposalDriftWarning'), tone: 'warn' };
-    if (status.state === 'conflict') {
-      const text =
-        status.code === 'conflict-name'
-          ? t('skillProposalConflictName')
-          : status.code === 'managed-projection'
-            ? t('skillProposalManagedProjection')
-            : status.code === 'not-writable'
-              ? t('skillProposalNotWritable')
-              : status.code === 'not-found'
-                ? t('skillProposalNotFound')
-                : status.code === 'target-missing'
-                  ? t('skillProposalTargetMissing')
-                  : status.code === 'invalid-proposal'
-                    ? t('skillProposalInvalidProposal')
-                    : status.message;
-      return { text, tone: 'err' };
-    }
-    if (status.state === 'unsupported') {
-      const text =
-        status.reason === 'race-lane'
-          ? t('skillProposalReadOnly')
-          : status.reason === 'manager-off'
-            ? t('skillProposalManagerOff')
-            : status.reason === 'not-completed'
-              ? t('skillProposalNotCompleted')
-              : status.reason === 'tool-failed'
-                ? t('skillProposalFailed')
-                : status.reason === 'invalid-proposal'
-                  ? t('skillProposalInvalidProposal')
-                  : status.message;
-      return { text, tone: 'muted' };
-    }
-    if (status.state === 'unknown') return { text: t('skillProposalStateUnknown'), tone: 'muted' };
-    return null;
-  };
-
-  const headerChip = ((): { text: string; tone: 'ok' | 'warn' | 'muted' } | null => {
-    if (items.length === 0 || active || failed || canceled || readOnly) return null;
-    const states = items.map((_, index) => uiStateOf(index));
-    if (states.every((state) => state.kind === 'status' && state.status.state === 'saved')) {
-      return { text: t('skillProposalSaved'), tone: 'ok' };
-    }
-    if (
-      states.some(
-        (state) =>
-          state.kind === 'status' && (state.status.state === 'conflict' || state.status.state === 'drifted'),
-      )
-    ) {
-      return { text: t('skillProposalStateConflict'), tone: 'warn' };
-    }
-    if (states.some((state) => state.kind === 'status' && state.status.state === 'ready')) {
-      return { text: t('skillProposalStateReady'), tone: 'muted' };
-    }
-    if (states.some((state) => state.kind === 'loading')) {
-      return { text: t('skillProposalStateChecking'), tone: 'muted' };
-    }
-    if (states.some((state) => state.kind === 'unknown')) {
-      return { text: t('skillProposalStateUnknownChip'), tone: 'muted' };
-    }
-    if (states.some((state) => state.kind === 'unavailable')) {
-      return { text: t('skillProposalStatusUnavailable'), tone: 'muted' };
-    }
-    if (states.some((state) => state.kind === 'status' && state.status.state === 'unsupported')) {
-      return { text: t('skillProposalStateUnsupported'), tone: 'muted' };
-    }
-    if (states.some((state) => state.kind === 'status' && state.status.state === 'unknown')) {
-      return { text: t('skillProposalStateUnknownChip'), tone: 'muted' };
-    }
-    return null;
-  })();
 
   const shownIndex = detail ?? lastDetail.current;
   const detailProposal = shownIndex !== null ? items[shownIndex] : undefined;

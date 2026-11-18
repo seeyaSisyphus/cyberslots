@@ -22,19 +22,11 @@ import { RACER_ROLES, RACE_ROLES } from '@shared/race';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import {
-  buildSeedItems,
-  editSeedItemText,
-  hasSeedAssistantContext,
-  mergeSeedItems,
-  reclassifySeedItems,
   seedReceiverRoles,
   serializeContextSeed,
-  setAllSeedItemsChecked,
-  toggleSeedItem,
-  toggleSeedItemAssistant,
-  type RaceSeedItem,
-  type RaceSeedMode,
+  type SeedSourceMessage,
 } from '@shared/raceSeed';
+import { useRaceSeedController } from '@shared-ui/hooks/useRaceSeedController';
 import { buildRaceContextRecipe } from '@shared/raceContext';
 import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChatStore, type DraftAttachment } from '../../store/chatStore';
@@ -71,11 +63,8 @@ const DEFAULT_ROLES: Record<RaceRole, RoleDraft> = {
   preJudge: { engine: 'codex', modelId: '', effort: '' },
 };
 
-/**
- * 摘录（contextSeed）不再在此拼装：条目分类/序列化的唯一真源是
- * `@shared/raceSeed`（双端共用），本组件只负责持状态与交互。
- * 默认「仅我的要求」；宿主轮次有助手产出时用户可切「完整对话脉络」。
- */
+/** 摘录（contextSeed）状态机与增删改收归 `@shared-ui/hooks/useRaceSeedController`。 */
+const EMPTY_SEED_MESSAGES: readonly SeedSourceMessage[] = [];
 
 export default function RaceSetup(): JSX.Element | null {
   const t = useT();
@@ -100,19 +89,23 @@ export default function RaceSetup(): JSX.Element | null {
     if (!Object.values(roles).some((r) => needsPiCatalog(r.engine))) return;
     void loadPiCatalog();
   }, [open, roles, piModels.length, loadPiCatalog]);
-  const [withContext, setWithContext] = useState(true);
-  // 摘录条目（宿主对话里的用户提问）：勾选/编辑后发令时序列化注入。
-  const [seedItems, setSeedItems] = useState<RaceSeedItem[]>([]);
-  // 摘录模式：默认仅我的要求（防锚定）；有助手产出时用户可切完整脉络。
-  const [seedMode, setSeedMode] = useState<RaceSeedMode>('user-only');
-  // 用户手动碰过的条目（勾选或编辑）：任务书变化时不再自动翻转其勾选态。
-  const seedTouched = useRef<Set<string>>(new Set());
-  /** 本次打开是否已经建过摘录（区分「首次打开重建」与「打开期间消息更新合并」）。 */
-  const seedOpened = useRef(false);
-  /** 供消息更新 effect 读取最新任务书，避免把 prompt 放进依赖导致每次输入重扫消息。 */
-  const promptRef = useRef('');
-  promptRef.current = prompt;
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  const {
+    withContext,
+    setWithContext,
+    seedItems,
+    seedMode,
+    setSeedMode,
+    onToggleSeedItem,
+    onEditSeedItem,
+    onToggleAllSeedItems,
+    onToggleSeedAssistant,
+  } = useRaceSeedController({
+    open,
+    sourceMessages: parentMessages ?? EMPTY_SEED_MESSAGES,
+    lang,
+    prompt,
+  });
   const [preJudgeMode, setPreJudgeMode] = useState<RacePreJudgeMode>('off');
   const [designateStrategy, setDesignateStrategy] = useState<RaceAdoptStrategy | undefined>(undefined);
   const [designateComment, setDesignateComment] = useState('');
@@ -139,16 +132,10 @@ export default function RaceSetup(): JSX.Element | null {
     if (!open) return;
     setIncludeC(raceDefaults?.enableRacerC ?? false);
     setPreJudgeMode(raceDefaults?.defaultPreJudgeMode ?? 'off');
-    // 摘录携带开关与手机端同口径：每场新任务默认携带（不沿用上一场的选择）。
-    setWithContext(true);
-    // 每场默认「仅我的要求」，避免上一场的完整脉络选择静默沿用。
-    setSeedMode('user-only');
     setDesignateStrategy(raceDefaults?.defaultDesignateStrategy);
     setDesignateComment('');
     // 每场赛马任务不同 —— 重开面板时清空上一场的附件草稿。
     setAttachments([]);
-    // 摘录条目每次打开重建（宿主对话可能已推进），手动痕迹一并清空。
-    seedTouched.current = new Set();
     const rs = raceDefaults?.roles ?? {};
     setRoles(() => {
       const next = { ...DEFAULT_ROLES };
@@ -169,31 +156,6 @@ export default function RaceSetup(): JSX.Element | null {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  // 摘录条目：首次打开重建；打开期间宿主对话仍在流式完成 / 窗口补拉时，
-  // 按消息 ID 合并最新助手素材，保留用户已编辑文本、勾选态与单轮助手开关。
-  useEffect(() => {
-    if (!open) {
-      seedOpened.current = false;
-      return;
-    }
-    // 先捕获本次是否为「更新合并」：updater 可能在后续 render 才执行，
-    // 若在 setSeedItems 之后再改 ref，重开时会误走 merge 而沿用上一场编辑。
-    const shouldMerge = seedOpened.current;
-    const fresh = buildSeedItems(parentMessages ?? [], '', lang);
-    setSeedItems((prev) => {
-      const merged = shouldMerge ? mergeSeedItems(prev, fresh) : fresh;
-      return reclassifySeedItems(merged, promptRef.current, seedTouched.current);
-    });
-    seedOpened.current = true;
-  }, [open, parentMessages, lang]);
-
-  // 助手素材消失（消息窗口回退/更新）时，已选的完整脉络必须退回仅我的要求，
-  // 否则模式分段消失但 seedMode 仍为 conversation，序列化会谎报「含助手分析」。
-  useEffect(() => {
-    if (!open) return;
-    if (seedMode === 'conversation' && !hasSeedAssistantContext(seedItems)) setSeedMode('user-only');
-  }, [open, seedMode, seedItems]);
-
   // 目录到达后补默认：只填「尚未选择」的模型；思考档无效/为空时取最大档。
   useEffect(() => {
     if (!open) return;
@@ -210,13 +172,6 @@ export default function RaceSetup(): JSX.Element | null {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, snap, ocCatalog, dshCatalog, piModels]);
-
-  // 任务书变化 → 重算条目分类与默认勾选态（用户手动碰过的条目保持不动，
-  // 否则「与任务重复」的标记会停在上一次任务书的旧状态）。
-  useEffect(() => {
-    if (!open) return;
-    setSeedItems((prev) => reclassifySeedItems(prev, prompt, seedTouched.current));
-  }, [open, prompt]);
 
   useEscClose(open, closeSetup);
   const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
@@ -262,29 +217,6 @@ export default function RaceSetup(): JSX.Element | null {
       return;
     }
     setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...p } }));
-  };
-
-  // ---------------------------------------------------- 摘录条目交互
-  const onToggleSeedItem = (id: string): void => {
-    seedTouched.current.add(id);
-    setSeedItems((prev) => toggleSeedItem(prev, id));
-  };
-
-  /** 编辑只改摘录条目，绝不回写宿主对话的原消息。 */
-  const onEditSeedItem = (id: string, text: string): void => {
-    seedTouched.current.add(id);
-    setSeedItems((prev) => editSeedItemText(prev, id, text));
-  };
-
-  /** 全选/全不选视为手动决定：标记全部条目，防后续任务书变化翻回默认态。 */
-  const onToggleAllSeedItems = (checked: boolean): void => {
-    seedTouched.current = new Set(seedItems.map((it) => it.id));
-    setSeedItems((prev) => setAllSeedItemsChecked(prev, checked));
-  };
-
-  /** 单轮助手分析开关（仅 conversation 模式序列化时生效）。 */
-  const onToggleSeedAssistant = (id: string): void => {
-    setSeedItems((prev) => toggleSeedItemAssistant(prev, id));
   };
 
   const addAttachments = (items: DraftAttachment[]): void =>

@@ -13,12 +13,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import {
-  annotationCache,
   findTextRange,
   type PlanAnnotation,
   type PlanAnnotationHighlight,
   type PlanAnnotationPopup,
 } from '@shared/planAnnotation';
+import { usePlanAnnotationState } from '@shared-ui/hooks/usePlanAnnotationState';
 
 export interface PlanAnnotationController {
   annotations: PlanAnnotation[];
@@ -50,44 +50,29 @@ export interface PlanAnnotationController {
  *   不要用 body 文本 —— 同会话两张同文卡会共用条目；流式换代会把旧批注写进新键。
  * @param body 计划正文（高亮重算的依赖；变化即重算）。
  */
+const createUuid = (): string => crypto.randomUUID();
+
 export function usePlanAnnotation(cacheKey: string, body: string): PlanAnnotationController {
-  /** 空键/禁用键（宿主未提供 sessionId 或未启用批注）：不读不写缓存。
-   *  防两件事：① 无 Provider 宿主用 ``\0msgId`` 跨会话串批注；② 非计划评审卡
-   *  也往模块级 annotationCache 写空数组条目（永不回收的缓慢泄漏）。 */
-  const cacheEnabled = Boolean(cacheKey) && !cacheKey.startsWith('\0');
-  const [annotations, setAnnotationsState] = useState<PlanAnnotation[]>(() =>
-    cacheEnabled ? annotationCache.get(cacheKey) ?? [] : [],
-  );
-  const [popup, setPopup] = useState<PlanAnnotationPopup | null>(null);
-  const [inputValue, setInputValue] = useState('');
-  const [footInput, setFootInput] = useState('');
+  const {
+    annotations,
+    setAnnotations: setAnnotationsState,
+    popup,
+    setPopup,
+    inputValue,
+    setInputValue,
+    footInput,
+    setFootInput,
+    annotationsRef,
+    suppressNextSelect,
+    saveAnnotation: saveState,
+    removeAnnotation,
+  } = usePlanAnnotationState({ cacheKey, createId: createUuid });
   const [highlights, setHighlights] = useState<PlanAnnotationHighlight[]>([]);
   const [resizeTick, setResizeTick] = useState(0);
   const scrollBodyRef = useRef<HTMLDivElement>(null);
   const popupInputRef = useRef<HTMLTextAreaElement>(null);
-  const suppressNextSelect = useRef(false);
-
-  // 缓存同步：key 变化先读新键再回写（顺序反了会把旧批注写进新键 —— 见 PlanDocPanel
-  // 同款事故）。用 ref 记「上次写过的 key」区分「key 变了」与「批注变了」。
-  const lastKeyRef = useRef(cacheKey);
-  /** 同步镜像：openEditPopup 需要「当前」批注/高亮，而 setState 回调里读不到彼此。 */
-  const annotationsRef = useRef(annotations);
   const highlightsRef = useRef(highlights);
-  annotationsRef.current = annotations;
   highlightsRef.current = highlights;
-  useEffect(() => {
-    if (!cacheEnabled) return;
-    if (lastKeyRef.current !== cacheKey) {
-      lastKeyRef.current = cacheKey;
-      setAnnotationsState(annotationCache.get(cacheKey) ?? []);
-      setPopup(null);
-      setFootInput('');
-      return;
-    }
-    // 空批注不落缓存（delete 掉可能存在的旧条目），避免模块级 Map 无界增长。
-    if (annotations.length === 0) annotationCache.delete(cacheKey);
-    else annotationCache.set(cacheKey, annotations);
-  }, [cacheKey, annotations, cacheEnabled]);
 
   // 弹窗出现时自动聚焦，编辑已有批注时光标移到末尾。
   useEffect(() => {
@@ -210,22 +195,8 @@ export function usePlanAnnotation(cacheKey: string, body: string): PlanAnnotatio
   }, [annotations, body, resizeTick]);
 
   const saveAnnotation = useCallback((): void => {
-    if (!popup || !inputValue.trim()) return;
-    const comment = inputValue.trim();
-    setAnnotationsState((prev) =>
-      popup.editingId
-        ? prev.map((a) => (a.id === popup.editingId ? { ...a, comment } : a))
-        : [...prev, { id: crypto.randomUUID(), selectedText: popup.selectedText, comment }],
-    );
-    setPopup(null);
-    setInputValue('');
-    window.getSelection()?.removeAllRanges();
-  }, [popup, inputValue]);
-
-  const removeAnnotation = useCallback((id: string): void => {
-    setAnnotationsState((prev) => prev.filter((a) => a.id !== id));
-    setPopup((prev) => (prev?.editingId === id ? null : prev));
-  }, []);
+    saveState(() => window.getSelection()?.removeAllRanges());
+  }, [saveState]);
 
   const openEditPopup = useCallback((id: string): void => {
     const container = scrollBodyRef.current;

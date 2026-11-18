@@ -13,7 +13,7 @@
  * Skip）不进列表，映射为右下角 Skip 按钮。
  */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   Check,
@@ -35,18 +35,13 @@ import { Tip } from './Tip';
 import { BrandSpinner } from './brand';
 import { isRejectKind } from '@shared/approvalOptions';
 import {
-  annotationCache,
   buildAnnotationList,
   clampedQuote,
-  findTextRange,
   isPlanReviewSurface,
-  type PlanAnnotation,
-  type PlanAnnotationHighlight,
-  type PlanAnnotationPopup,
 } from '@shared/planAnnotation';
+import { useDesktopPlanAnnotation } from '../hooks/usePlanAnnotation';
 import { engineSupportsAskUserFreeText } from '@shared/engineCapabilities';
 import { useChatStore } from '../store/chatStore';
-import { useToastStore } from '../store/toastStore';
 import { useT } from '../i18n';
 import { IconButton } from './IconButton';
 
@@ -230,104 +225,25 @@ function QuestionCard({
   // 判据走结构位（isPlanReviewSurface），**不做标题匹配**（标题是本地化产物且 kimi 撞名）。
   const isPlanReview = isPlanReviewSurface(msg);
   const annCacheKey = `${sessionId}\0${msg.requestId}`;
-  const [annotations, setAnnotations] = useState<PlanAnnotation[]>(() => annotationCache.get(annCacheKey) ?? []);
-  const [annPopup, setAnnPopup] = useState<PlanAnnotationPopup | null>(null);
-  const [annInput, setAnnInput] = useState('');
-  const [annHighlights, setAnnHighlights] = useState<PlanAnnotationHighlight[]>([]);
-  const [annResizeTick, setAnnResizeTick] = useState(0);
-  const annBodyRef = useRef<HTMLDivElement>(null);
-  const annPopupInputRef = useRef<HTMLTextAreaElement>(null);
-  const annSuppressSelect = useRef(false);
-  const lastAnnKeyRef = useRef(annCacheKey);
-  // key 变化：先读新键（顺序反了会把旧批注写进新键 —— PlanDocPanel 同款事故）。
-  useEffect(() => {
-    if (lastAnnKeyRef.current !== annCacheKey) {
-      lastAnnKeyRef.current = annCacheKey;
-      setAnnotations(annotationCache.get(annCacheKey) ?? []);
-      setAnnPopup(null);
-      return;
-    }
-    annotationCache.set(annCacheKey, annotations);
-  }, [annCacheKey, annotations]);
-  useEffect(() => {
-    const el = annBodyRef.current;
-    if (!el || typeof ResizeObserver !== 'function') return;
-    const ro = new ResizeObserver(() => setAnnResizeTick((c) => c + 1));
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [annotations.length > 0]);
-  useLayoutEffect(() => {
-    const container = annBodyRef.current;
-    if (!container || annotations.length === 0) {
-      setAnnHighlights((prev) => (prev.length === 0 ? prev : []));
-      return;
-    }
-    const cRect = container.getBoundingClientRect();
-    const results: PlanAnnotationHighlight[] = [];
-    for (const a of annotations) {
-      if (!a.selectedText) continue;
-      const range = findTextRange(container, a.selectedText);
-      if (!range) continue;
-      const rects: PlanAnnotationHighlight['rects'] = [];
-      const clientRects = range.getClientRects();
-      for (let i = 0; i < clientRects.length; i++) {
-        const r = clientRects[i]!;
-        rects.push({ top: r.top - cRect.top + container.scrollTop, left: r.left - cRect.left, width: r.width, height: r.height });
-      }
-      if (rects.length === 0) continue;
-      const first = rects[0]!;
-      results.push({ id: a.id, rects, iconTop: first.top + (first.height - 20) / 2, iconRight: 6 });
-    }
-    setAnnHighlights(results);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [annotations, msg.body, annResizeTick]);
-  // 点击弹窗外部关闭 + Escape（与 PlanDocPanel / 手机 hook 同款能力面，防漂移）。
-  useEffect(() => {
-    if (!annPopup) return;
-    const handler = (e: MouseEvent) => {
-      if ((e.target as HTMLElement).closest?.('[data-annotation-popup]')) return;
-      setAnnPopup(null);
-    };
-    const id = setTimeout(() => document.addEventListener('mousedown', handler), 80);
-    return () => { clearTimeout(id); document.removeEventListener('mousedown', handler); };
-  }, [annPopup]);
-  useEffect(() => {
-    if (!annPopup) return;
-    const handler = (e: KeyboardEvent) => { if (e.key === 'Escape') setAnnPopup(null); };
-    document.addEventListener('keydown', handler);
-    return () => document.removeEventListener('keydown', handler);
-  }, [annPopup]);
-  const handleAnnSelect = useCallback((): void => {
-    if (annSuppressSelect.current) { annSuppressSelect.current = false; return; }
-    window.setTimeout(() => {
-      if (annPopup) return;
-      const sel = window.getSelection();
-      if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
-      const selectedText = sel.toString().trim();
-      const container = annBodyRef.current;
-      if (!selectedText || !container) return;
-      const range = sel.getRangeAt(0);
-      if (!container.contains(range.commonAncestorContainer)) return;
-      const rect = range.getBoundingClientRect();
-      const cRect = container.getBoundingClientRect();
-      setAnnPopup({
-        top: rect.bottom - cRect.top + container.scrollTop + 6,
-        left: Math.max(8, Math.min(rect.left - cRect.left, Math.max(8, cRect.width - 300))),
-        selectedText,
-      });
-      setAnnInput('');
-    }, 0);
-  }, [annPopup]);
-  const saveAnn = useCallback((): void => {
-    if (!annPopup || !annInput.trim()) return;
-    const comment = annInput.trim();
-    setAnnotations((prev) => annPopup.editingId
-      ? prev.map((a) => (a.id === annPopup.editingId ? { ...a, comment } : a))
-      : [...prev, { id: crypto.randomUUID(), selectedText: annPopup.selectedText, comment }]);
-    setAnnPopup(null);
-    setAnnInput('');
-    window.getSelection()?.removeAllRanges();
-  }, [annPopup, annInput]);
+  const {
+    annotations,
+    setAnnotations,
+    popup: annPopup,
+    setPopup: setAnnPopup,
+    inputValue: annInput,
+    setInputValue: setAnnInput,
+    highlights: annHighlights,
+    scrollBodyRef: annBodyRef,
+    popupInputRef: annPopupInputRef,
+    suppressNextSelect: annSuppressSelect,
+    handleBodyMouseUp: handleAnnSelect,
+    saveAnnotation: saveAnn,
+  } = useDesktopPlanAnnotation({
+    cacheKey: annCacheKey,
+    body: msg.body,
+    delaySelectionMs: 0,
+    popupRightInset: 300,
+  });
   const choices = msg.options.filter((o) => !isRejectKind(o.kind));
   const skipOption = msg.options.find((o) => isRejectKind(o.kind));
   const skip = (): void => (skipOption ? onAnswer(skipOption.optionId) : onDismiss());

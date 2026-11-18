@@ -18,7 +18,6 @@ import { AlertTriangle, Check, GitMerge, Info, Minus, X } from 'lucide-react';
 import type {
   WorktreeMergeApplyResult,
   WorktreeMergeFinalizeResult,
-  WorktreeMergePrecheck,
   WorktreeMergePrecheckEntry,
   WorktreeMergePrecheckRpcResult,
   WorktreeQuickCommitResult,
@@ -33,12 +32,11 @@ import { BrandSpinner } from './BrandSpinner';
 import { baseName } from '@shared/format';
 import { parseWorktreeErrorBody, stripCodePrefix } from '@shared/worktreeMergeError';
 import { BrandHero } from './BrandHero';
+import { useWorktreeMergeController, worktreeEntryKey } from '@shared-ui/hooks/useWorktreeMergeController';
 
-const entryKey = (e: { sourceRepo: string; branch: string }): string => `${e.sourceRepo}|${e.branch}`;
+const entryKey = worktreeEntryKey;
 
 type TFn = ReturnType<typeof useT>;
-type Acting = 'apply' | 'finalize' | 'abort' | 'ai' | 'commit' | 'done';
-type View = 'loading' | 'dirty' | 'conflict' | 'blocked' | 'nothing' | 'merge' | 'success';
 
 /** 文件清单：容器内独立滚动 + 全量渲染（dirty/conflict/unresolved 动辄几十上百条，
  *  截断成样本会让「+N」之后的文件永远看不到；限高保证提交标题与动作钮常驻可见）。 */
@@ -128,37 +126,15 @@ export default function WorktreeMergeSheet(props: {
   const t = useT();
   /** 当前会话标题（「带入对话标题」数据源；未命名态隐藏该钮，同桌面面板口径）。 */
   const chatTitle = useRemoteStore((s) => s.sessions.find((m) => m.id === sessionId)?.title);
-  const [data, setData] = useState<WorktreeMergePrecheck | null>(null);
-  const [lastRef, setLastRef] = useState(true);
-  const [checking, setChecking] = useState(false);
-  const [acting, setActing] = useState<Acting | null>(null);
-  const [error, setError] = useState<string | null>(null);
   /** 动作执行失败常驻卡（store 按 sessionId 键控）：面板重开保留，precheck 成功不清。
    *  本地 error 只剩 precheck 拉取失败一类（轻量、可被重试成功自动清除）。 */
   const actionError = useRemoteStore((s) => s.worktreeMergeActionError[sessionId] ?? null);
-  const setActionError = useCallback(
-    (msg: string) => useRemoteStore.getState().setWorktreeMergeActionError(sessionId, msg),
-    [sessionId],
-  );
   const clearActionError = useCallback(
     () => useRemoteStore.getState().clearWorktreeMergeActionError(sessionId),
     [sessionId],
   );
-  /** 「立即提交」部分失败（ok=false）时的逐仓错误（entryKey → message），dirty 视图行内展示。 */
-  const [entryErrors, setEntryErrors] = useState<Record<string, string>>({});
-  const [result, setResult] = useState<WorktreeMergeFinalizeResult | null>(null);
-  const [cleanup, setCleanup] = useState(true);
-  const [confirmAbort, setConfirmAbort] = useState(false);
-  /** dirty 态提交标题：「立即提交」必填；「让 AI 提交」仅单脏仓注入、留空 AI 自拟。 */
-  const [commitTitle, setCommitTitle] = useState('');
   const [titleFocused, setTitleFocused] = useState(false);
   const titleInputRef = useRef<HTMLInputElement>(null);
-  /** 程序化提交结果横幅：done = 有真实提交（标题+hash，merge/conflict/nothing/blocked
-   *  视图展示）；noop = ok 但零提交（点击前脏态已消失）——全数据视图展示，视图不
-   *  流转时它是唯一反馈。后续动作开始或再次变脏时撤下。 */
-  const [commitOutcome, setCommitOutcome] = useState<{ kind: 'done'; title: string; hashes: string } | { kind: 'noop' } | null>(null);
-  // 在途 precheck 归属的抽屉实例：关闭/换会话后迟到的响应直接丢弃。
-  const reqToken = useRef(0);
   const closeTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -167,42 +143,92 @@ export default function WorktreeMergeSheet(props: {
     };
   }, []);
 
-  const refresh = useCallback(async (sid: string): Promise<void> => {
-    const token = ++reqToken.current;
-    setChecking(true);
-    try {
-      const r = await client.call('worktree.mergePrecheck', { sessionId: sid }) as WorktreeMergePrecheckRpcResult;
-      if (reqToken.current !== token) return;
-      setData(r.precheck);
-      setLastRef(r.lastRef);
-      setError(null);
-    } catch (err) {
-      if (reqToken.current !== token) return;
-      // 回调里用模块级 translate（useT() 每渲染新引用，进 deps 会无限循环）。
-      setError(rpcErrorMessage(err, tg('worktreeMergeFailed')));
-    } finally {
-      if (reqToken.current === token) setChecking(false);
-    }
-  }, []);
-
-  // 打开/换目标会话：重置全部抽屉态并拉首次 precheck。
   useEffect(() => {
     if (!open) return;
     if (closeTimerRef.current) {
       clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
     }
-    setData(null);
-    setResult(null);
-    setError(null);
-    setActing(null);
-    setConfirmAbort(false);
-    setCleanup(true);
-    setCommitTitle('');
-    setEntryErrors({});
-    setCommitOutcome(null);
-    void refresh(sessionId);
-  }, [open, sessionId, refresh]);
+  }, [open, sessionId]);
+
+  const {
+    data,
+    lastRef,
+    checking,
+    busy: acting,
+    error,
+    entryErrors,
+    result,
+    cleanup,
+    setCleanup,
+    confirmAbort,
+    setConfirmAbort,
+    commitTitle,
+    setCommitTitle,
+    commitOutcome,
+    actionDisabled: disabled,
+    blockedEntries,
+    mergeBases,
+    unresolvedFiles: unresolved,
+    dirtyEntries,
+    mergeEntries,
+    anyMerged,
+    canUseChatTitle,
+    view,
+    refresh,
+    doFinalize,
+    doApply,
+    doAbort,
+    doQuickCommit,
+    doDispatch,
+  } = useWorktreeMergeController({
+    open,
+    sessionId,
+    hostBusy: busy,
+    chatTitle,
+    actionFailedText: t('worktreeMergeFailed'),
+    formatError: (err) => rpcErrorMessage(err, tg('worktreeMergeFailed')),
+    holdDoneOnFinalize: true,
+    fetchPrecheck: async (sid) =>
+      (await client.call('worktree.mergePrecheck', { sessionId: sid })) as WorktreeMergePrecheckRpcResult,
+    applyMerge: (sid) =>
+      client.call('worktree.mergeApply', { sessionId: sid }) as Promise<WorktreeMergeApplyResult>,
+    finalizeMerge: (sid, cl) =>
+      client.call('worktree.mergeFinalize', { sessionId: sid, cleanup: cl }) as Promise<WorktreeMergeFinalizeResult>,
+    abortMerge: (sid) => client.call('worktree.mergeAbort', { sessionId: sid }),
+    quickCommit: (sid, title) =>
+      client.call('worktree.quickCommit', { sessionId: sid, title }) as Promise<WorktreeQuickCommitResult>,
+    dispatchMerge: (sid, kind, title) =>
+      client.call('worktree.mergeDispatch', { sessionId: sid, kind, title: title || undefined }),
+    setActionError: (sid, msg) => useRemoteStore.getState().setWorktreeMergeActionError(sid, msg),
+    clearActionError: (sid) => useRemoteStore.getState().clearWorktreeMergeActionError(sid),
+    onAfterMutate: () => onChanged(),
+    onQuickCommitDone: (sid, r, title, hashes) => {
+      if (r.entries.some((e) => e.status === 'done')) {
+        useRemoteStore.getState().invalidateMessages(sid);
+      }
+      if (r.ok) {
+        useRemoteStore
+          .getState()
+          .showToast(hashes ? tg('worktreeMergeCommitted', { title }) : tg('worktreeMergeCommitNoop'));
+      }
+    },
+    onFinalizeSuccess: (_sid, r) => {
+      haptics.notification('success');
+      onFinalized();
+      closeTimerRef.current = window.setTimeout(() => {
+        useRemoteStore.getState().showToast(
+          r.returned ? tg('worktreeMergeSuccessReturned') : tg('worktreeMergeSuccessKept'),
+        );
+        onClose();
+      }, 600);
+    },
+    onDispatchSuccess: () => {
+      onChanged();
+      onClose();
+    },
+    onImpactLight: () => haptics.impact('light'),
+  });
 
   const handleClose = useCallback((): void => {
     if (acting && acting !== 'done') return; // 动作在途禁关（防误触丢失执行语义），完成态允许关闭
@@ -214,187 +240,8 @@ export default function WorktreeMergeSheet(props: {
   }, [acting, onClose]);
   useBackIntercept(open, handleClose, { modal: 'worktree-merge' });
 
-  /** AI 派发（提交脏仓 / 解冲突）：成功即关抽屉，反馈移交 rails 行条 busy 态。 */
-  const doDispatch = async (kind: 'commit' | 'conflict', title?: string): Promise<void> => {
-    if (acting || busy) return;
-    haptics.impact('light');
-    setActing('ai');
-    setError(null);
-    clearActionError();
-    setCommitOutcome(null);
-    try {
-      await client.call('worktree.mergeDispatch', { sessionId, kind, title: title || undefined });
-      onChanged();
-      onClose();
-    } catch (err) {
-      setActionError(rpcErrorMessage(err, t('worktreeMergeFailed')));
-    } finally {
-      setActing(null);
-    }
-  };
-
-  /** 「立即提交」：主进程纯 git 路径瞬时提交（不经引擎），多仓共用同一标题；
-   *  ok=false 逐仓行内错误，不清输入框；有真实提交时主进程落系统公告 → 重拉消息。
-   *  成功 = 顶部成功横幅 + Toast + 自重拉 precheck（视图流转走「已完成」语义，
-   *  dirty 表单消失防重复提交）。 */
-  const doQuickCommit = async (): Promise<void> => {
-    if (acting || busy) return;
-    const title = commitTitle.trim();
-    if (!title) return;
-    haptics.impact('light');
-    setActing('commit');
-    setError(null);
-    clearActionError();
-    setEntryErrors({});
-    setCommitOutcome(null);
-    try {
-      const r = await client.call('worktree.quickCommit', { sessionId, title }) as WorktreeQuickCommitResult;
-      if (r.entries.some((e) => e.status === 'done')) {
-        useRemoteStore.getState().invalidateMessages(sessionId);
-      }
-      if (r.ok) {
-        const done = r.entries.filter((e) => e.status === 'done');
-        // noop（ok 但零提交）：脏态在点击前已消失（改动已被提交/还原）——显式中性
-        // 提示，且绝不弹「已提交」Toast 造成假象。
-        if (done.length > 0) {
-          setCommitOutcome({ kind: 'done', title, hashes: done.map((e) => `${e.branch}@${e.hash}`).join(', ') });
-          useRemoteStore.getState().showToast(tg('worktreeMergeCommitted', { title }));
-        } else {
-          setCommitOutcome({ kind: 'noop' });
-          useRemoteStore.getState().showToast(tg('worktreeMergeCommitNoop'));
-        }
-        setCommitTitle('');
-      } else {
-        const errs: Record<string, string> = {};
-        for (const e of r.entries) if (e.status === 'error' && e.error) errs[entryKey(e)] = e.error;
-        setEntryErrors(errs);
-      }
-      // 成败都重拉 precheck（部分成功同样改变脏态），视图随数据自然流转。
-      onChanged();
-      await refresh(sessionId);
-    } catch (err) {
-      setActionError(rpcErrorMessage(err, t('worktreeMergeFailed')));
-    } finally {
-      setActing(null);
-    }
-  };
-
-  const doAbort = async (): Promise<void> => {
-    if (acting || busy) return;
-    setActing('abort');
-    setError(null);
-    clearActionError();
-    setCommitOutcome(null);
-    try {
-      await client.call('worktree.mergeAbort', { sessionId });
-      setConfirmAbort(false);
-      onChanged();
-      await refresh(sessionId);
-    } catch (err) {
-      setActionError(rpcErrorMessage(err, t('worktreeMergeFailed')));
-      setConfirmAbort(false);
-    } finally {
-      setActing(null);
-    }
-  };
-
-  const doFinalize = async (cl: boolean): Promise<void> => {
-    setActing('finalize');
-    setError(null);
-    let ok = false;
-    try {
-      const r = await client.call('worktree.mergeFinalize', { sessionId, cleanup: cl }) as WorktreeMergeFinalizeResult;
-      if (r.ok) {
-        ok = true;
-        setResult(r);
-        setActing('done');
-        clearActionError();
-        haptics.notification('success');
-        onFinalized();
-        onChanged();
-        closeTimerRef.current = window.setTimeout(() => {
-          useRemoteStore.getState().showToast(
-            r.returned ? tg('worktreeMergeSuccessReturned') : tg('worktreeMergeSuccessKept')
-          );
-          onClose();
-        }, 600);
-      } else {
-        // 失败上常驻卡（store）——随后 refresh 成功只清 precheck 错误，闪失根治。
-        const msg = r.entries.find((e) => e.status === 'error' && e.error)?.error;
-        setActionError(msg ?? t('worktreeMergeFailed'));
-        onChanged();
-        await refresh(sessionId);
-      }
-    } catch (err) {
-      setActionError(rpcErrorMessage(err, t('worktreeMergeFailed')));
-    } finally {
-      if (!ok) setActing(null);
-    }
-  };
-
-  /** 合流主链：mergeApply → 全部就绪自动接 finalize；conflicted 重新 precheck 切冲突态。 */
-  const doApply = async (): Promise<void> => {
-    if (acting || busy || !data) return;
-    haptics.impact('light');
-    setActing('apply');
-    setError(null);
-    clearActionError();
-    let finalized = false;
-    try {
-      const r = await client.call('worktree.mergeApply', { sessionId }) as WorktreeMergeApplyResult;
-      onChanged();
-      if (r.readyToFinalize) {
-        finalized = true;
-        await doFinalize(cleanup && lastRef);
-        return;
-      }
-      if (!r.conflicted) {
-        const msg = r.entries.find((e) => e.status === 'error' && e.error)?.error;
-        if (msg) setActionError(msg);
-      }
-      await refresh(sessionId);
-    } catch (err) {
-      setActionError(rpcErrorMessage(err, t('worktreeMergeFailed')));
-    } finally {
-      if (!finalized) setActing(null);
-    }
-  };
-
-  // ---- 状态机推导（git 数据驱动，同桌面面板口径） ----
-  const entries = data?.entries ?? [];
-  const isBlockedEntry = (e: WorktreeMergePrecheckEntry): boolean =>
-    e.baseMissing || e.branchSwitched || e.checkoutMissing || (e.baseDirtyFiles?.length ?? 0) > 0;
-  const blockedEntries = entries.filter(isBlockedEntry);
-  // 合流目标基线（与桌面 WorktreeMergePanel 同口径：去重后的 baseBranch 列表）——
-  // 此前按钮文案写死「合并回主分支」，基线是别的分支时会撒谎。
-  const mergeBases = [...new Set(entries.map((e) => e.baseBranch).filter(Boolean))];
-  const mergeInProgress = entries.some((e) => e.mergeInProgress);
-  const unresolved = entries.filter((e) => e.mergeInProgress).flatMap((e) => e.unresolvedFiles);
-  const dirtyEntries = entries.filter((e) => e.dirtyFiles.length > 0);
-  const mergeEntries = entries.filter((e) => e.commitsAhead > 0 && !e.alreadyMerged);
-  // nothing 态二分：alreadyMerged = 外部真的合并过（绿「已并入基线」）；
-  // 从未产生提交 = 「无新增提交」中性徽标（不暗示发生过并入）。
-  const anyMerged = entries.some((e) => e.alreadyMerged);
-
-  const view: View = result && acting !== 'done'
-    ? 'success'
-    : !data
-      ? 'loading'
-      : mergeInProgress
-        ? 'conflict'
-        : data.dirty
-          ? 'dirty'
-          : data.nothingToMerge && blockedEntries.length === 0
-            ? 'nothing'
-            : blockedEntries.length > 0 || !data.mergeable
-              ? 'blocked'
-              : 'merge';
-
-  const disabled = acting !== null || checking || busy;
   /** 输入类弹层（标题输入框展示中）禁遮罩点击关闭。 */
   const showTitleInput = view === 'dirty';
-  /** 「带入对话标题」：会话未命名（新会话/New chat）时隐藏，同桌面面板口径。 */
-  const canUseChatTitle = !!chatTitle && chatTitle !== '新会话' && chatTitle !== 'New chat';
 
   const isSuccess = acting === 'done';
   const primaryBtn =
