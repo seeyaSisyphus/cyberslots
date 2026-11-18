@@ -1,8 +1,9 @@
 import { Fragment, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { fmtCostNative, fmtDurationShort, fmtInt, fmtTokens, fmtWorkedStages } from '@shared/format';
+import { fmtCostNative, fmtDurationShort, fmtInt, fmtWorkedStages } from '@shared/format';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
-import { isUserStoppedTurn, type RenderItemOf } from '@shared/turnFold';
-import { normalizeInputTokens, type TurnMetrics } from '@shared/usageSummary';
+import type { RenderItemOf } from '@shared/turnFold';
+import { deriveTurnStatsViewModel } from '@shared/turnStatsViewModel';
+import type { TurnMetrics } from '@shared/usageSummary';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useT } from '../i18n';
 import type { RemoteMessage, RemoteTurnUsageCost } from '../rpc/protocol';
@@ -202,31 +203,17 @@ export function TurnStats({
   const metaRef = useRef<HTMLDivElement>(null);
   const tokensRef = useRef<HTMLDivElement>(null);
   const u = msg.usage;
-
-  // 上行 token 归一（`cached > rawInput` → 相加）走 shared 唯一真源 ——
-  // 此处曾手抄一遍 `if (cached > input) input += cached`，与桌面 normalizeTurnUsage
-  // 分头演化；移动端不能 import 主进程模块，故真源在 @shared/usageSummary。
-  const cached = u?.cachedInputTokens ?? 0;
-  const input = normalizeInputTokens(u?.inputTokens, cached);
-
-  const metaParts: string[] = [];
-  if (isUserStoppedTurn(msg.stopReason)) metaParts.push('已停止');
-  if (msg.durationMs) metaParts.push(fmtDurationShort(msg.durationMs));
-
-  const tokenParts: string[] = [];
-  const showTokens = !u?.approx;
-  if (showTokens && input > 0) {
-    const cachePct = cached > 0 ? ` (${((cached / input) * 100).toFixed(1)}%)` : '';
-    tokenParts.push(`↑ ${fmtTokens(input)}${cachePct}`);
-  } else if (showTokens && (u?.contextUsed ?? 0) > 0) {
-    tokenParts.push(`↑ ${fmtTokens(u!.contextUsed!)}`);
-  }
-  if (showTokens && u?.outputTokens != null && u.outputTokens > 0) {
-    tokenParts.push(`↓ ${fmtTokens(u.outputTokens)}`);
-    // 同桌面：t/s 只按 LLM 实际输出流耗时；旧消息退回 apiDurationMs / 墙钟。
-    const rateMs = msg.outputDurationMs ?? msg.apiDurationMs ?? msg.durationMs;
-    if (rateMs != null && rateMs > 500) tokenParts.push(`${(u.outputTokens / (rateMs / 1000)).toFixed(1)} t/s`);
-  }
+  // 上行 token 归一与速率推导已收敛进 `@shared/turnStatsViewModel`（桌面与移动单实现）。
+  const { tokenParts, metaParts } = deriveTurnStatsViewModel({
+    usage: u,
+    durationMs: msg.durationMs,
+    outputDurationMs: msg.outputDurationMs,
+    apiDurationMs: msg.apiDurationMs,
+    stopReason: msg.stopReason,
+    stoppedLabel: '已停止',
+    formatDuration: fmtDurationShort,
+    allowApproxContext: false,
+  });
 
   useLayoutEffect(() => {
     if (tokenParts.length === 0) {
