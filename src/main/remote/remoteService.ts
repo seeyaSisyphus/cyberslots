@@ -1040,6 +1040,7 @@ export class RemoteService {
       case 'background.status':
       case 'background.tasks':
       case 'session.shadowRefusal':
+      case 'swarm.snapshot':
       case 'tower.snapshot':
       case 'tower.members':
         // 这些事件不写消息文件签名：需 markUpdated 驱动手机端摘要跟进 + pushRuntime 更新 runtime 投影。
@@ -1308,6 +1309,7 @@ export class RemoteService {
       shadowRefusalFallback: this.deps.sessions.shadowRefusalFor(meta.id) ?? undefined,
       towerSnapshotFallback: this.deps.sessions.towerSnapshotFor?.(meta.id) ?? undefined,
       towerRunningFallback: this.deps.sessions.towerRunningFor?.(meta.id),
+      swarmSnapshotFallback: this.deps.sessions.swarmSnapshotFor?.(meta.id) ?? undefined,
       turnClock: this.deps.sessions.turnElapsedFor?.(meta.id),
       xagentFields: xagentRuntimeFields(this.deps.xagent, this.deps.settings.get(), meta.id),
     });

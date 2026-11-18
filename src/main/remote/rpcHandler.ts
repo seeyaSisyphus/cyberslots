@@ -433,6 +433,10 @@ export class RpcHandler {
         return sessionControlHandlers.sessionTowerInbox(this.sessionControlHost(), params);
       case 'session.towerSnapshot':
         return sessionControlHandlers.sessionTowerSnapshot(this.sessionControlHost(), params);
+      case 'session.swarmSnapshot':
+        return sessionControlHandlers.sessionSwarmSnapshot(this.sessionControlHost(), params);
+      case 'session.swarmBoard':
+        return sessionControlHandlers.sessionSwarmBoard(this.sessionControlHost(), params);
       case 'session.fork':
         return sessionControlHandlers.sessionFork(this.sessionControlHost(), params);
       case 'session.forkToEngine':

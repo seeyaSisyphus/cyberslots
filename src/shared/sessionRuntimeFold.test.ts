@@ -157,6 +157,16 @@ describe('sessionRuntimeFold + sessionRuntimeSelect', () => {
       models: { current: 'a', available: ['a', 'b'] },
       thinking: { current: 'high', available: ['low', 'high'], model: 'a' },
       modes: { current: 'default', available: ['default'], planMode: false },
+      swarmSnapshot: {
+        status: 'ok',
+        title: 'Old Swarm',
+        headSeq: 2,
+        postCount: 2,
+        swarmDone: false,
+        members: [],
+        recentPosts: [],
+        readAt: 100,
+      },
     };
     const renamed = foldSessionRuntime(initial, { type: 'session.meta', patch: { modelId: 'b' } });
     expect(renamed.state.models?.current).toBe('b');
@@ -165,6 +175,10 @@ describe('sessionRuntimeFold + sessionRuntimeSelect', () => {
     expect(switched.state.models).toBeUndefined();
     expect(switched.state.thinking).toBeUndefined();
     expect(switched.state.modes).toBeUndefined();
+    expect(switched.state.swarmSnapshot).toBeUndefined();
+
+    const slotMigrated = foldSessionRuntime(renamed.state, { type: 'session.meta', patch: { antigravityAccountSlot: 2 } });
+    expect(slotMigrated.state.swarmSnapshot).toBeUndefined();
   });
 
   it('distinguishes uninitialized backgroundTasks from authoritative empty snapshot and projects pending/thinking/clock', () => {
@@ -184,9 +198,35 @@ describe('sessionRuntimeFold + sessionRuntimeSelect', () => {
         },
         resolveThinkingFallback: () => ({ efforts: ['low', 'high'], defaultEffort: 'low' }),
         turnClock: { ms: 4200, id: 'turn-1' },
+        swarmSnapshotFallback: {
+          status: 'ok',
+          title: 'Fallback Swarm',
+          headSeq: 2,
+          postCount: 2,
+          swarmDone: false,
+          members: [],
+          recentPosts: [],
+          readAt: 500,
+        },
       }),
     );
     expect(viewUninitialized.backgroundTasks).toBeUndefined();
+    expect(viewUninitialized.swarmSnapshot?.title).toBe('Fallback Swarm');
+    const foldedSwarm = foldSessionRuntime({}, {
+      type: 'swarm.snapshot',
+      snapshot: {
+        status: 'ok',
+        title: 'Live Swarm',
+        headSeq: 4,
+        postCount: 4,
+        swarmDone: true,
+        members: [],
+        recentPosts: [],
+        readAt: 900,
+      },
+    });
+    expect(foldedSwarm.changed).toBe(true);
+    expect(selectRuntimeView(foldedSwarm.state, makeSelectCtx()).swarmSnapshot?.title).toBe('Live Swarm');
     expect(viewUninitialized.models.pending).toBe(true);
     expect(viewUninitialized.thinking).toEqual({ current: 'high', available: ['low', 'high'] });
     expect(viewUninitialized.turnElapsedMs).toBe(4200);
@@ -212,9 +252,52 @@ describe('sessionRuntimeFold + sessionRuntimeSelect', () => {
       }),
     );
     expect(viewEmptyLedger.backgroundTasks).toEqual([]);
+    expect(viewEmptyLedger.swarmRunning).toBeUndefined();
     expect(viewEmptyLedger.models.pending).toBeUndefined();
     // Stale model-scoped thinking invalidated cleanly, replaced by catalog fallback.
     expect(viewEmptyLedger.thinking).toEqual({ current: 'low', available: ['low', 'medium'] });
+
+    // 3. Running swarm-worker tasks populate swarmRunning while staying out of generic backgroundTasks.
+    const viewWithSwarmWorkers = selectRuntimeView(
+      {
+        backgroundTasks: {
+          sessionId: 's1',
+          generation: 1,
+          revision: 2,
+          structuralRevision: 2,
+          activeCount: 2,
+          updatedAt: 3000,
+          tasks: [
+            {
+              id: 'sw-1',
+              engine: 'antigravity',
+              kind: 'subagent',
+              status: 'running',
+              title: 'worker-ui',
+              updatedAt: 3000,
+              cancellable: false,
+              tracking: 'live',
+              source: 'engine',
+              detail: { agentType: 'swarm-worker' },
+            },
+            {
+              id: 'gen-1',
+              engine: 'antigravity',
+              kind: 'shell',
+              status: 'running',
+              title: 'dev-server',
+              updatedAt: 3000,
+              cancellable: true,
+              tracking: 'live',
+              source: 'engine',
+            },
+          ],
+        },
+      },
+      makeSelectCtx({ meta: baseMeta({ engine: 'antigravity', status: 'running' }) }),
+    );
+    expect(viewWithSwarmWorkers.swarmRunning).toBe(1);
+    expect(viewWithSwarmWorkers.backgroundTasks?.map((t) => t.id)).toEqual(['gen-1']);
   });
 
   it('survives JSON.stringify round-trip when clearing optional keys via encode/decodeRuntimeFoldWirePatch', () => {

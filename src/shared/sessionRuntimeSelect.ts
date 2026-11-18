@@ -10,14 +10,14 @@
  * and never cached inside `SessionRuntimeFoldState`.
  */
 
-import { isActiveBackgroundTask, isGenericBackgroundTask, type BackgroundTaskSnapshot, type BackgroundTaskView } from './backgroundTask';
+import { countRunningSwarmTasks, isActiveBackgroundTask, isGenericBackgroundTask, type BackgroundTaskSnapshot, type BackgroundTaskView } from './backgroundTask';
 import { usesClaudeModelLabels } from './claudeModelLabels';
 import { canonicalizeEngineModelId, resolveEngineThinkingFallback } from './engineModelCatalog';
 import { filterHiddenSlugs, visibleProviderNames } from './modelCatalog';
 import { normalizePermissionMode, permissionModesFor } from './permissionModes';
 import type { RemoteBackgroundTask, SessionRuntimeView } from './remote';
 import type { SessionRuntimeFoldState } from './sessionRuntimeFold';
-import type { PermissionMode, SessionMeta, ShadowRefusal, TowerSnapshot } from './types';
+import type { PermissionMode, SessionMeta, ShadowRefusal, SwarmSnapshot, TowerSnapshot } from './types';
 
 export interface EffortFallback {
   efforts: string[];
@@ -64,6 +64,8 @@ export interface SelectRuntimeViewCtx {
   towerSnapshotFallback?: TowerSnapshot;
   /** In-memory tower running count fallback. */
   towerRunningFallback?: number;
+  /** In-memory swarm snapshot fallback. */
+  swarmSnapshotFallback?: SwarmSnapshot;
   /** Freshly sampled turn clock (never cached). */
   turnClock?: { ms: number; id: string };
   /** Pre-projected XAgent runtime fields. */
@@ -208,11 +210,15 @@ export function selectRuntimeView(
   const thinking = selectThinking(fold, ctx, currentModelId, models.current);
   const fallbackMode = normalizePermissionMode(meta.engine, meta.permissionMode);
 
-  const backgroundTasks: RemoteBackgroundTask[] | undefined = fold.backgroundTasks
-    ? projectRemoteBackgroundTasks(fold.backgroundTasks.tasks, now)
+  const rawBgTasks = fold.backgroundTasks
+    ? fold.backgroundTasks.tasks
     : bgTasksSnap && bgTasksSnap.structuralRevision > 0
-      ? projectRemoteBackgroundTasks(bgTasksSnap.tasks, now)
+      ? bgTasksSnap.tasks
       : undefined;
+  const swarmRunning = countRunningSwarmTasks(rawBgTasks);
+  const backgroundTasks: RemoteBackgroundTask[] | undefined = rawBgTasks
+    ? projectRemoteBackgroundTasks(rawBgTasks, now)
+    : undefined;
 
   const retryProjection: SessionRuntimeView['retry'] = fold.retry
     ? {
@@ -243,6 +249,8 @@ export function selectRuntimeView(
     tower: fold.tower,
     towerSnapshot: fold.towerSnapshot ?? ctx.towerSnapshotFallback ?? undefined,
     towerRunning: fold.towerRunning ?? ctx.towerRunningFallback ?? 0,
+    swarmSnapshot: fold.swarmSnapshot ?? ctx.swarmSnapshotFallback ?? undefined,
+    ...(swarmRunning > 0 ? { swarmRunning } : {}),
     turnElapsedMs: ctx.turnClock?.ms,
     turnClockId: ctx.turnClock?.id,
     ...ctx.xagentFields,

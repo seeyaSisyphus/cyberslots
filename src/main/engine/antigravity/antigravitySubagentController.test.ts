@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { acpToolStatus } from '../acp/acpWire';
@@ -23,8 +26,10 @@ interface CardFrame {
   turnId: Parameters<AntigravitySubagentControllerHost['upsertTool']>[4];
 }
 
+const controllers: AntigravitySubagentController[] = [];
+
 /** 轻量宿主：账本语义与真实 BackgroundLedger 一致（按 key 幂等、tombstone 拒绝重申）。 */
-function createHost() {
+function createHost(opts?: { sessionId?: string; env?: NodeJS.ProcessEnv }) {
   const alive = new Set<string>();
   const retired = new Set<string>();
   const registerCalls: Array<{ key: string | undefined; title: string | undefined }> = [];
@@ -93,11 +98,14 @@ function createHost() {
     },
     canWatch: () => watchable,
     isDisposed: () => false,
+    ...(opts?.sessionId ? { sessionId: () => opts.sessionId! } : {}),
+    ...(opts?.env ? { env: () => opts.env } : {}),
     getTurnId: () => currentTurnId,
     pollMs: 10,
     bindTimeoutMs: 30,
   };
   controller = new AntigravitySubagentController(() => host);
+  controllers.push(controller);
   return {
     controller,
     cards,
@@ -123,6 +131,7 @@ function createHost() {
 }
 
 afterEach(() => {
+  for (const c of controllers.splice(0)) c.dispose();
   vi.useRealTimers();
 });
 
@@ -364,27 +373,109 @@ describe('AntigravitySubagentController', () => {
     expect(h.controller.hasBindingPending).toBe(false);
   });
 
-  it('swarm 保持 detached：不进待绑定、不注册、不开定时器', () => {
+  it('swarm 守护成员（monitor）保持 detached：不占后台账，但可从回合末转录补绑历史会话 id', () => {
     vi.useFakeTimers();
     const h = createHost();
     h.controller.dispatch(
       {
-        toolCallId: 'swarm-1',
+        toolCallId: 'swarm-mon',
         name: 'swarm',
         status: 'completed',
-        rawOutput: [{ conversationId: childId(3) }],
       },
-      { action: 'add', brief: 'Investigate one fact', name: 'worker-1' },
-      'in_progress',
-      'swarm',
+      { action: 'add', brief: 'Watch stalls', name: 'monitor' },
+      'completed',
+      'monitor',
     );
     expect(h.controller.hasBindingPending).toBe(false);
     expect(h.registerCalls).toEqual([]);
 
-    h.controller.scheduleBinding();
-    vi.advanceTimersByTime(1_000);
-    expect(h.cards).toEqual([]);
-    expect(h.collectCalls()).toBe(0);
+    const monChild = childId(3);
+    h.evidence.push({
+      resultStepIndex: 12,
+      rawInput: { toolName: 'swarm', action: 'add', brief: 'Watch stalls', name: 'monitor' },
+      childIds: [monChild],
+    });
+    h.controller.bindFromTranscript();
+    expect(h.registerCalls).toEqual([]);
+    expect(h.cards).toHaveLength(1);
+    expect(h.cards[0]).toMatchObject({
+      update: { toolCallId: 'swarm-mon', status: 'completed' },
+      extra: {
+        receipt: true,
+        bgTracking: 'detached',
+        subagent: { transcriptIds: [monChild] },
+      },
+    });
+  });
+
+  it('swarm 业务成员登记后台账本，仅在板上消息带 [done] 时以真实结项正文收卡（中间汇报保持在跑）', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'cs-agy-swarm-ctrl-'));
+    try {
+      const sessionId = '13f5a28c-8011-4d08-9854-27ecaa0cd39a';
+      const workerChild = childId(8);
+      const swarmDir = join(tmp, '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'swarm');
+      mkdirSync(swarmDir, { recursive: true });
+      writeFileSync(
+        join(swarmDir, 'members.json'),
+        JSON.stringify({
+          title: 'Swarm 测试',
+          members: {
+            coordinator: { conversation_id: sessionId, role: 'coordinator', wake_mode: 'mentions', last_read_seq: 1, killed: false },
+            'backend-rpc': { conversation_id: workerChild, role: 'worker', wake_mode: 'working', last_read_seq: 1, killed: false },
+          },
+        }),
+      );
+      writeFileSync(
+        join(swarmDir, 'board.jsonl'),
+        [
+          JSON.stringify({ seq: 1, agent: 'coordinator', kind: 'brief', text: '@backend-rpc Implement RPC' }),
+          JSON.stringify({ seq: 2, agent: 'backend-rpc', text: '@coordinator schema check in progress' }),
+        ].join('\n'),
+      );
+
+      const h = createHost({ sessionId, env: { HOME: tmp } });
+      h.controller.dispatch(
+        {
+          toolCallId: 'swarm-worker-1',
+          name: 'swarm',
+          status: 'completed',
+          rawOutput: { conversation_id: workerChild },
+        },
+        { action: 'add', brief: 'Implement RPC', name: 'backend-rpc' },
+        'in_progress',
+        'backend-rpc',
+      );
+      expect(h.aliveKeys()).toEqual([workerChild]);
+
+      // #2 是中间进度汇报（无 [done]）：不收卡、不减后台活性账
+      expect(h.controller.complete({ childId: workerChild, text: '[swarm] new board message #2' })).toBe(true);
+      expect(h.aliveKeys()).toEqual([workerChild]);
+      expect(h.cards).toEqual([]);
+
+      // #3 发布 [done] 结项汇报：以真实板正文收卡并释放后台活性账
+      writeFileSync(
+        join(swarmDir, 'board.jsonl'),
+        [
+          JSON.stringify({ seq: 1, agent: 'coordinator', kind: 'brief', text: '@backend-rpc Implement RPC' }),
+          JSON.stringify({ seq: 2, agent: 'backend-rpc', text: '@coordinator schema check in progress' }),
+          JSON.stringify({ seq: 3, agent: 'backend-rpc', text: '@coordinator [done] RPC 全部实现并单测通过' }),
+        ].join('\n'),
+      );
+      expect(h.controller.complete({ childId: workerChild, text: '[swarm] new board message #3' })).toBe(true);
+      expect(h.aliveKeys()).toEqual([]);
+      expect(h.cards).toHaveLength(1);
+      expect(h.cards[0]).toMatchObject({
+        update: { toolCallId: 'swarm-worker-1', status: 'completed' },
+        extra: {
+          background: false,
+          receipt: false,
+          text: '@coordinator [done] RPC 全部实现并单测通过',
+          subagent: { agentType: 'swarm-worker', transcriptIds: [workerChild] },
+        },
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('未知 child 的完成通知先缓冲，绑定后补结算', () => {

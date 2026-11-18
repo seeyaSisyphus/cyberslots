@@ -164,6 +164,8 @@ export interface RuntimeLifecycleHost {
   adapterEpochFor: (s: LiveSession) => number;
   resetModelFailureLimitFor?: (s: LiveSession) => void;
   clearSessionRuntimeModels?: (sessionId: string) => void;
+  hasActiveSwarm?: (sessionId: string) => boolean;
+  refreshSwarmSnapshot?: (sessionId: string) => Promise<unknown>;
   onRuntimeIdle?: (sessionId: string) => void;
   onBackgroundCleared?: (sessionId: string) => void;
   readonly worktree: {
@@ -449,6 +451,13 @@ export class SessionRuntimeLifecycle {
       }
       s.meta.engineSessionId = engineSessionId || undefined;
       s.meta.towerRetainFromEngineSessionId = undefined;
+      if (engineSessionId !== priorEngineSessionId) {
+        this.host.forward(s.meta.id, {
+          type: 'session.meta',
+          patch: { engineSessionId: engineSessionId ?? '' },
+        });
+        void this.host.refreshSwarmSnapshot?.(s.meta.id);
+      }
       if (s.meta.forkPendingFromId) {
         s.meta.forkPendingFromId = undefined;
         s.meta.forkPendingLastTurnId = undefined;
@@ -515,6 +524,7 @@ export class SessionRuntimeLifecycle {
         log.warn('session', 'usage seed on start failed', { sessionId: s.meta.id }, err);
       });
       this.host.forward(s.meta.id, { type: 'session.status', status: 'idle' });
+      void this.host.refreshSwarmSnapshot?.(s.meta.id);
       this.host.sweepIdleAdapters();
     } catch (err) {
       const modelErrorCandidate = isStartupModelUnavailableError(
@@ -828,6 +838,7 @@ export class SessionRuntimeLifecycle {
         tasks: s.bgTasks?.snapshot().tasks,
       }).anyActive
     ) return false;
+    if (this.host.hasActiveSwarm?.(id)) return false;
     if (this.host.messageStore.isResident(id) && hasUnsettledToolCards(this.host.getMessages(id))) return false;
     return true;
   }
@@ -862,6 +873,7 @@ export class SessionRuntimeLifecycle {
     this.host.flushBackgroundUsage(s.meta.id, adapter);
     this.host.resetEngineBgTasks(s);
     s.adapter = undefined;
+    void this.host.refreshSwarmSnapshot?.(s.meta.id);
     log.info('session', 'suspending engine adapter', {
       sessionId: s.meta.id,
       engine: s.meta.engine,
@@ -1003,6 +1015,7 @@ export class SessionRuntimeLifecycle {
         ...(s.meta.effort !== undefined ? { effort: s.meta.effort } : {}),
       },
     });
+    void this.host.refreshSwarmSnapshot?.(sessionId);
   }
 
   private assertManualSwitchPreconditions(s: LiveSession, sessionId: string, targetSlot: AntigravityAccountSlotId): void {
@@ -1085,6 +1098,7 @@ export class SessionRuntimeLifecycle {
         type: 'session.meta',
         patch: { antigravityAccountSlot: targetSlot, engineSessionId: '', engineSessionCwd: '', status: s.meta.status },
       });
+      void this.host.refreshSwarmSnapshot?.(sessionId);
       this.host.notifyMetasChanged?.();
       if (hadMessages) {
         const email = recovery.slotEmail?.(targetSlot);
@@ -1178,6 +1192,7 @@ export class SessionRuntimeLifecycle {
         this.host.adapterEpochFor(s),
       );
     }
+    void this.host.refreshSwarmSnapshot?.(s.meta.id);
     if (noticeText && this.host.getMessages(s.meta.id).length > 0) {
       await this.host.appendSystemText?.(s.meta.id, noticeText);
     }

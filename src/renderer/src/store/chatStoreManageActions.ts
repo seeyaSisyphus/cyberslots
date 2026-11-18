@@ -9,6 +9,7 @@ import {
   CHANGES_DISMISS_KEY,
   PLAN_DISMISS_KEY,
   SHADOW_DISMISS_KEY,
+  SWARM_DISMISS_KEY,
   TOWER_DISMISS_KEY,
   WORKFLOW_DISMISS_KEY,
   persistDiffComments,
@@ -259,6 +260,7 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
         dismissedShadowRefusal: { ...s.dismissedShadowRefusal, [id]: undefined },
         dismissedContextOverflow: { ...s.dismissedContextOverflow, [id]: undefined },
         dismissedTower: { ...s.dismissedTower, [id]: undefined },
+        dismissedSwarm: { ...s.dismissedSwarm, [id]: undefined },
         workflowDismissed: { ...s.workflowDismissed, [id]: undefined },
         modelPickerRequests: Object.fromEntries(Object.entries(s.modelPickerRequests).filter(([k]) => k !== id)),
         changesRefreshTick: Object.fromEntries(Object.entries(s.changesRefreshTick).filter(([k]) => k !== id)),
@@ -274,6 +276,7 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       persistDismissMap(SHADOW_DISMISS_KEY, get().dismissedShadowRefusal);
       persistDismissMap(CTX_OVERFLOW_DISMISS_KEY, get().dismissedContextOverflow);
       persistDismissMap(TOWER_DISMISS_KEY, get().dismissedTower);
+      persistDismissMap(SWARM_DISMISS_KEY, get().dismissedSwarm);
       persistDismissMap(WORKFLOW_DISMISS_KEY, get().workflowDismissed);
       persistDiffComments(get().diffComments);
       scheduleOutboxPersist(get);

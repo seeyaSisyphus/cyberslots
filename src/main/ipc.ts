@@ -387,6 +387,12 @@ export function registerIpc(
   handle(IPC.sessionSetSwarm, (_e, sessionId: string, active: boolean) =>
     sessions.setSwarm(sessionId, active),
   );
+  handle(IPC.sessionSwarmSnapshot, (_e, sessionId: string) =>
+    sessions.refreshSwarmSnapshot(sessionId, { force: true }),
+  );
+  handle(IPC.sessionSwarmBoard, (_e, sessionId: string) =>
+    sessions.swarmBoardFor(sessionId),
+  );
   handle(IPC.sessionSetTower, (_e, sessionId: string, active: boolean, base?: string) =>
     sessions.setTower(sessionId, active, base),
   );

@@ -1008,6 +1008,18 @@ export interface TowerReviewGateView {
   merge: string;
 }
 
+export type {
+  SwarmBoardPost,
+  SwarmBoardView,
+  SwarmMemberDisplayState,
+  SwarmMemberState,
+  SwarmMemberView,
+  SwarmPlanThreadView,
+  SwarmPlanView,
+  SwarmSnapshot,
+  SwarmSnapshotStatus,
+} from './swarmRail';
+
 /**
  * 文件选区引用 —— 「添加到对话」卡片背后真正的 payload。
  * 卡片上只显示 `{EXT} 文件名#L起-止`；发送时把快照文本+出处

@@ -31,6 +31,7 @@ import {
 import { mergeSessionListTitles, mergeSessionTitle } from '@shared/remote';
 
 import { rlog } from '../log/logger';
+import { bumpSwarmRefreshSeq, clearSessionSwarmDismiss } from './chatStoreHelpers';
 import { isMainOwnedOutbox, isMainOwnedQueueEvent, scheduleOutboxPersist, scheduleQueueSync } from './outboxBridge';
 import { applySessionDispatchAborted, scheduleMissingAnchorHydration, triggerFoldResyncIfNeeded } from './pendingMessages';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
@@ -107,6 +108,7 @@ function uiFoldSlice(ui: SessionUiState): SessionRuntimeFoldState {
     tower: ui.tower,
     towerSnapshot: ui.towerSnapshot,
     towerRunning: ui.towerRunning,
+    swarmSnapshot: ui.swarmSnapshot,
     bg: ui.bgPending,
     backgroundTasks: ui.backgroundTasks,
     shadowRefusal: ui.shadowRefusal,
@@ -157,6 +159,7 @@ function applyRuntimePatchToUi(
   if ('tower' in patch) next.tower = patch.tower;
   if ('towerSnapshot' in patch) next.towerSnapshot = patch.towerSnapshot;
   if ('towerRunning' in patch) next.towerRunning = patch.towerRunning;
+  if ('swarmSnapshot' in patch) next.swarmSnapshot = patch.swarmSnapshot;
   if ('bg' in patch) next.bgPending = patch.bg;
   if ('backgroundTasks' in patch) {
     const incoming = patch.backgroundTasks;
@@ -597,6 +600,7 @@ function processDesktopEnvelope(
     event.type === 'modes.update' ||
     event.type === 'commands.update' ||
     event.type === 'swarm.update' ||
+    event.type === 'swarm.snapshot' ||
     event.type === 'tower.update' ||
     event.type === 'tower.snapshot' ||
     event.type === 'tower.members' ||
@@ -639,6 +643,10 @@ function processDesktopEnvelope(
       return;
     }
     case 'session.meta':
+      if ('engine' in event.patch || 'antigravityAccountSlot' in event.patch || event.patch.engineSessionId === '') {
+        bumpSwarmRefreshSeq(sessionId);
+        clearSessionSwarmDismiss(set, get, sessionId);
+      }
       set((s) => {
         const sessions = s.sessions.map((m) => (m.id === sessionId ? mergeSessionTitle(m, { ...m, ...event.patch }) : m));
         let efforts = s.efforts;
@@ -649,6 +657,12 @@ function processDesktopEnvelope(
         }
         return { sessions, efforts };
       });
+      return;
+    case 'swarm.snapshot':
+      if (event.snapshot.status === 'not-initialized') {
+        bumpSwarmRefreshSeq(sessionId);
+        clearSessionSwarmDismiss(set, get, sessionId);
+      }
       return;
     case 'system.notice':
     case 'session.shadowRefusal':

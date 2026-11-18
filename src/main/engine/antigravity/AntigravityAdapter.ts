@@ -85,6 +85,7 @@ import {
   type OpenExecuteToolSummary,
 } from './antigravityBackgroundTask';
 import {
+  cancelAntigravityAdapter,
   ANTIGRAVITY_BG_PENDING_TIMEOUT_MS,
   SelfResumedQuietMonitor,
   canResumeIdleTranscriptWatch,
@@ -425,7 +426,7 @@ export class AntigravityAdapter
           this.suppression.adoptionBlocked() ||
           (this.turnActive && !this.transcriptWatcher.isProjectingTurn),
         hasBackgroundPending: () => this.background.hasPending(),
-        isSubagentMessageConsumed: (childId) => this.subagents.isCompletionHandled(childId),
+        isSubagentMessageConsumed: (childId, msg) => this.subagents.isCompletionHandled(childId, msg),
         onTaskCompletion: (task) => this.bgCommands.settle(task, false),
         onSubagentMessage: (msg) => this.settleSubagentCompletion(msg, false),
         onOpenTurn: () => this.adoptTranscriptTurn(),
@@ -463,9 +464,22 @@ export class AntigravityAdapter
       transcript: this.transcriptWatcher,
       upsertTool: (update, isUpdate, extraContent, forcedStatus, turnId) =>
         this.upsertTool(update, isUpdate, extraContent, forcedStatus, turnId),
+      emitIntent: (frame) => this.kernel.applyIntent(frame),
       getTurnId: () => this.turnId,
-      canWatch: () => !this.disposed && !this.suppression.postCancel && this.started && !this.turnActive && this.background.hasPending(),
+      canWatch: () =>
+        canResumeIdleTranscriptWatch({
+          disposed: this.disposed,
+          started: this.started,
+          turnActive: this.turnActive,
+          postCancel: this.suppression.postCancel,
+          adoptionBlocked: this.suppression.adoptionBlocked(),
+          respawning: this.respawning,
+          subagentBindingPending: this.subagents.hasUnboundTranscriptBinding,
+          backgroundPending: this.background.hasPending(),
+        }),
       isDisposed: () => this.disposed,
+      isTurnActive: () => this.turnActive,
+      sessionId: () => this.sessionId,
       cwd: () => this.opts.cwd,
       acpArgs: () => this.acpArgsForSubagent(),
       env: () => this.opts.env,
@@ -844,7 +858,9 @@ export class AntigravityAdapter
         started: this.started,
         turnActive: this.turnActive,
         postCancel: this.suppression.postCancel,
-        subagentBindingPending: this.subagents.hasBindingPending,
+        adoptionBlocked: this.suppression.adoptionBlocked(),
+        respawning: this.respawning,
+        subagentBindingPending: this.subagents.hasUnboundTranscriptBinding,
         backgroundPending: this.background.hasPending(),
       })
     ) {
@@ -1102,17 +1118,32 @@ export class AntigravityAdapter
     return classifyAntigravityTurnError(detail, this.quota);
   }
 
+  private cancelBackgroundWork(): void {
+    this.subagents.interrupt();
+    if (this.background.hasPending()) this.background.rollback();
+    else this.background.quietReset();
+    this.bgCommands.clear();
+  }
+
   async cancel(): Promise<void> {
-    this.suppressPostCancel();
-    if (!this.turnActive) return;
-    this.cancelPendingRequests('cancel');
-    await this.connection().cancel({ sessionId: this.sessionId });
-    this.turnDriver.notifyCancel();
-    // 自起回合没有 PromptResponse(cancelled) 收尾，取消即就地结算。
-    if (this.selfResumed) {
-      this.needsTranscriptCursorSync = true;
-      this.finishTurn('cancelled');
-    }
+    await cancelAntigravityAdapter({
+      turnActive: this.turnActive,
+      selfResumed: this.selfResumed,
+      backgroundPending: this.background.hasPending(),
+      subagentPending: this.subagents.hasPendingWork,
+      bgCommandsByTask: this.bgCommands.byTask.size,
+      bgCommandsUnlinked: this.bgCommands.unlinked.length,
+      suppressPostCancel: () => this.suppressPostCancel(),
+      cancelPendingRequests: () => this.cancelPendingRequests('cancel'),
+      cancelSession: () => this.connection().cancel({ sessionId: this.sessionId }),
+      notifyTurnCancel: () => this.turnDriver.notifyCancel(),
+      cancelBackgroundWork: () => this.cancelBackgroundWork(),
+      finishSelfResumedCancelled: () => {
+        // 自起回合没有 PromptResponse(cancelled) 收尾，取消即就地结算。
+        this.needsTranscriptCursorSync = true;
+        this.finishTurn('cancelled');
+      },
+    });
   }
 
   async setModel(modelId: string): Promise<void> {
@@ -1447,6 +1478,7 @@ export class AntigravityAdapter
       this.applyTurnSummaryUsage(projected);
     }
     this.turnDriver.finishTurn(stopReason, opts);
+    this.subagents.onTurnFinished(false);
     if (stopReason === 'error' || stopReason === 'cancelled') {
       this.resetFailureLogMark();
     }
@@ -1627,6 +1659,7 @@ export class AntigravityAdapter
       isUpdate,
       hasExisting: existing !== undefined,
       ...(rawInput === undefined ? {} : { rawInput }),
+      existingToolName: existing?.toolName,
       ...(existing?.title === undefined ? {} : { existingTitle: existing.title }),
       ...(existing?.toolKind === undefined ? {} : { existingToolKind: existing.toolKind }),
       ...(mergedExtra === undefined ? {} : { extraContent: mergedExtra }),
@@ -1663,7 +1696,7 @@ export class AntigravityAdapter
     if (effectiveKind === 'execute' && mergedExtra?.background !== false) {
       this.bgCommands.track(update, status, effectiveTitle);
     }
-    if (this.selfResumed && (status === 'in_progress' || status === 'pending') && this.subagents.isBindingPending(id)) {
+    if (this.selfResumed && (status === 'in_progress' || status === 'pending') && this.subagents.isDetachedFromTurn(id)) {
       this.liveToolIds.delete(id);
     }
   }
@@ -1717,6 +1750,7 @@ export class AntigravityAdapter
       return;
     }
     this.bgCommands.promoteAtTurnEnd([]);
+    this.subagents.onTurnFinished(true);
     this.finishTurn('background', { skipTranscriptSync: true });
   }
 

@@ -9,6 +9,7 @@
  * 搬出来之后可以逐分支单测（原来只能靠整条权限/提问链路覆盖），适配器本身也少 60 余行。
  */
 import type { ElicitationContentValue } from '@agentclientprotocol/sdk';
+import { SWARM_WORKER_PROFILE } from '@shared/swarmRail';
 import type { ToolCallContent } from '@shared/types';
 
 import type { ToolCardState } from '../lifecycle/toolCardRegistry';
@@ -98,10 +99,12 @@ export function subagentViewOf(
   options?: SubagentViewOptions,
 ): NonNullable<ToolCallContent['subagent']> | undefined {
   if (acpSwarmWorkerAction(update, rawInput)) {
+    const childIds = acpSubagentConversationIds(update);
     const modelFields = resolveSubagentModelFields(rawInput, options);
     return {
-      agentType: 'swarm-worker',
+      agentType: SWARM_WORKER_PROFILE,
       ...modelFields,
+      ...(childIds.length > 0 ? { transcriptIds: childIds } : {}),
       ...(status === 'in_progress' || status === 'pending' ? { ids: [] } : {}),
     };
   }

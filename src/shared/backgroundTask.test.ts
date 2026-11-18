@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   backgroundTaskSignature,
+  countRunningSwarmTasks,
   isActiveBackgroundTask,
   isGenericBackgroundTask,
   isTerminalBackgroundTaskStatus,
@@ -117,6 +118,27 @@ describe('visibleBackgroundTasks', () => {
     const a = task({ id: 'a', status: 'running' });
     const b = task({ id: 'b', status: 'running' });
     expect(visibleBackgroundTasks([b, a], 0).map((t) => t.id)).toEqual(['b', 'a']);
+  });
+
+  it('isGenericBackgroundTask 排除 workflow、tower-worker 与 swarm-worker（由专属行条承载）', () => {
+    expect(isGenericBackgroundTask({ kind: 'subagent', detail: { agentType: 'explore' } })).toBe(true);
+    expect(isGenericBackgroundTask({ kind: 'workflow' })).toBe(false);
+    expect(isGenericBackgroundTask({ kind: 'subagent', detail: { agentType: 'tower-worker' } })).toBe(false);
+    expect(isGenericBackgroundTask({ kind: 'subagent', detail: { agentType: 'swarm-worker' } })).toBe(false);
+  });
+
+  it('countRunningSwarmTasks 只统计 status=running 的 swarm-worker 条目', () => {
+    expect(countRunningSwarmTasks(undefined)).toBe(0);
+    expect(countRunningSwarmTasks([])).toBe(0);
+    expect(
+      countRunningSwarmTasks([
+        { status: 'running', detail: { agentType: 'swarm-worker' } },
+        { status: 'completed', detail: { agentType: 'swarm-worker' } },
+        { status: 'running', detail: { agentType: 'tower-worker' } },
+        { status: 'running', detail: { agentType: 'explore' } },
+        { status: 'running', detail: { agentType: 'swarm-worker' } },
+      ]),
+    ).toBe(2);
   });
 });
 

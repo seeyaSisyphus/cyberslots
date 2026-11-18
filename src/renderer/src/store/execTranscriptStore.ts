@@ -25,8 +25,8 @@ export interface ExecTranscriptTarget {
   sessionId: string;
   /** 承载卡的消息 id（`msg.id`）——宿主据此从消息流里取实时快照。 */
   msgId: string;
-  /** 转录来源：workflow 卡按 agentId 读盘；task 卡直接取卡内 progress.transcript。 */
-  kind: 'workflow' | 'task';
+  /** 转录来源：workflow 卡按 agentId 读盘；task 卡取卡内或读盘；swarm 成员从 SwarmRail 按 conversationId 读盘。 */
+  kind: 'workflow' | 'task' | 'swarm';
   /** 子代理 id（`workflow_agent` 快照的 agentId）；`kind='task'` 时缺省。 */
   agentId?: string;
   /** 卡上那一行的显示名（大窗标题）。 */
