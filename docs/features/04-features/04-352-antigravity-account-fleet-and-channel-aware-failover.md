@@ -240,8 +240,8 @@
 ### 10.3 主进程：两态快照 + 非阻塞 + 脏槽调度（`accountQuotaCache.ts` / `accountPool.ts`）
 
 - **两态快照**：`resolveSnapshotQuotas()` 输出 `quota`（≤30m）或 `staleQuota`（≤24h），在缺 CLI / 未配置 / 已登出 / 受限 / 登录中 / 认证阻塞时一律不吐参考读数；`queriedAt` 领先本机时钟超过 `QUOTA_CLOCK_SKEW_MS`（5 分钟）视为不可信。
-- **非阻塞刷新**：`queryAll(force, wait = false, { prioritySlot })` 立即返回当前快照并在后台串行推进；`refreshAll` 保留「启动瞬间已在途的同代 `fresh` 探测直接复用」与整体 deadline；`force` 请求若与在途批次撞车则并入 `queuedForce` 队列而不是并发新起进程。
-- **单槽刷新**：`refreshSlot(slot)` 把目标槽插队到唯一串行探针（`runSerialProbe`）前沿，立即 `emitPoolUpdated()` 并返回快照；已在执行 / 已排队则幂等返回。
+- **非阻塞刷新**：`queryAll(force, wait, { prioritySlot })` 的 IPC / RPC 调用一律传 `wait = false`，立即返回当前快照并在后台串行推进；`refreshAll` 保留「启动瞬间已在途的同代 `fresh` 探测直接复用」与整体 deadline；`force` 请求若与在途批次撞车则并入 `queuedForce` 队列而不是并发新起进程。
+- **单槽刷新**：`refreshSlot(slot)` 把目标槽插进唯一串行探针队列（`runSerialProbe`；已在在途批次里则提升到队首），立即 `emitPoolUpdated()` 并返回快照；已在执行 / 已排队则幂等返回。
 - **脏槽定向探测**：`markSlotDirty(slot)`（`turn.ended` 任意终态 + 预热收尾调用）；`shouldAutoQuerySlot()` 决定是否重查 —— 干净且未跨 `resetsAt` 的槽 30 分钟长缓存（`CLEAN_AUTO_FRESH_MS`），脏槽 / 跨窗槽只受 60 秒防突发地板（`DIRTY_RETRY_MIN_MS`），失败重试仍受 `FAILURE_RETRY_THROTTLE_MS` 节流；`windowCrossedReset()` 以「旧读数里有窗口在采集之后、当前之前归零」判跨窗。
 - **优先级**：`sortProbeSlotsByPriority()` 按「`prioritySlot` → 非冷却 → 冷却」分组，组内「脏 / 跨窗」优先、再按槽位升序；`prioritySlot` 由调用方透传（桌面会话槽位、手机 `session.antigravityAccountSlot`）。
 
@@ -272,7 +272,7 @@
 
 ### 10.8 验证
 
-- 定向 `npx vitest run` **15 文件 / 231 例全绿**（`src/shared/antigravity.test.ts`、`accountPool.test.ts`、`antigravityWarmup.test.ts`、`SessionManager.antigravity.test.ts`、`rpcHandler.antigravitySwitch.test.ts`、`remoteSessionResume.test.ts`、`UsageQuota.antigravity.test.tsx` 8、`UsageView.chart.test.tsx`、`Composer.addMenuAccount.test.tsx` 5、`AntigravityAccountsCard.test.tsx`、`SessionComposerFooter.antigravitySwitch.test.tsx` 4、`UsageStatsTab.antigravity.test.tsx` 13、`AntigravityAccounts.test.tsx`、`i18nParity.test.ts`、`i18nEnglishPurity.test.ts`）；本轮复跑其中 6 文件 145 例仍全绿。
+- 定向 `npx vitest run` **15 文件 / 231 例全绿**（`src/shared/antigravity.test.ts`、`accountPool.test.ts`、`antigravityWarmup.test.ts`、`SessionManager.antigravity.test.ts`、`rpcHandler.antigravitySwitch.test.ts`、`remoteSessionResume.test.ts`、`UsageQuota.antigravity.test.tsx` 8、`UsageView.chart.test.tsx`、`Composer.addMenuAccount.test.tsx` 5、`AntigravityAccountsCard.test.tsx`、`SessionComposerFooter.antigravitySwitch.test.tsx` 4、`UsageStatsTab.antigravity.test.tsx` 13、`AntigravityAccounts.test.tsx`、`i18nParity.test.ts`、`i18nEnglishPurity.test.ts`）；提交后复跑其中 8 文件 156 例仍全绿。
 - 锚点：30m/24h 两态与时钟超前拒绝、`queryAll(false)` 冷启动 0 次 `/usage`、单槽刷新立返且只转该行、脏槽 60s 防抖与 30m 干净宽限、跨 `resetsAt` 触发、`prioritySlot` 排序、`stale` 不锁死切号、逐槽推送快照合并。
 - `npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0；`rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `verify:artifacts` 通过；本对话改动文件 `oxlint` 0 错误；按契约 417 **未跑全量**。
 

@@ -2,11 +2,11 @@
 
 > 🆕 **2026-11-19 追加（Antigravity 额度查询与手动切号体验 A+B 平衡 —— 24 小时内参考读数秒先出且只作展示 · 手动/自动刷新改非阻塞逐槽推送 · 脏槽才短周期重查 · 双端单槽刷新与共享快照，详见 [index.md](index.md) 同日条目与 [04-352](04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md) §10）**：用户报「用量里查额度、手动切号时显示额度太慢，体验很差」，选 **A+B 结合**：展示层放宽、探测层更克制。判据：**功能设计遗漏** —— 额度只有「实时 / 空白」两态（>30m 读数不进投影，打开就得等串行 `agy -p /usage`），手动刷新 `wait=true` 阻塞整轮（手机端 60s RPC 超时），且全池 5 分钟无差别重查、双端菜单无共享快照与单槽刷新。落地：
 > - **① 展示与判定分离**：`src/shared/antigravity.ts` 新增 `ANTIGRAVITY_QUOTA_TTL_MS`（30m）/ `ANTIGRAVITY_QUOTA_DISPLAY_MAX_MS`（24h）/ `AntigravityAccountView.staleQuota` / `antigravityDisplayQuota()`；`accountQuotaCache.ts` 的 `resolveSnapshotQuotas()` 产出「实时 `quota` + 参考 `staleQuota`」两态，时钟超前按 `QUOTA_CLOCK_SKEW_MS` 拒绝；自动切号 / failover / Pro 判定仍只认实时 `quota`，`antigravitySessionSwitchOptions()` 对 `quotaStale` 不锁死切号。
-> - **② 非阻塞渐推进**：`queryAll(force, wait=false)`，桌面 IPC 与手机 RPC 一律非阻塞；`accountPool.onPoolUpdated` → IPC `antigravity:accounts-updated` / RPC `antigravity.accountsUpdated`（进 `GLOBAL_IDEMPOTENT_METHODS`）逐槽推送，前端 1.5s 轮询降为兜底。
+> - **② 非阻塞渐推进**：`queryAll()` 的桌面 IPC 与手机 RPC 调用一律传 `wait=false`（非阻塞）；`accountPool.onPoolUpdated` → IPC `antigravity:accounts-updated` / RPC `antigravity.accountsUpdated`（进 `GLOBAL_IDEMPOTENT_METHODS`）逐槽推送，前端 1.5s 轮询降为兜底。
 > - **③ 单槽刷新**：新增 `refreshSlot()`、IPC `antigravity:account-refresh`、RPC `antigravity.accountRefresh`，目标槽插队串行探针前沿；桌面小窗 / 用量页 / 设置账号卡 / `+` 切号菜单与手机端用量页 / 账号设置 / 切号抽屉均支持按行刷新。
 > - **④ 脏槽探测**：`markSlotDirty()` 由 `turn.ended`（任意终态）与预热收尾触发；`CLEAN_AUTO_FRESH_MS`（30m 干净宽限）/ `DIRTY_RETRY_MIN_MS`（60s 脏防抖）/ `windowCrossedReset()` + `sortProbeSlotsByPriority()`（`prioritySlot` → 非冷却 → 冷却，组内脏槽优先）。
 > - **⑤ 双端共享快照**：新增 `src/shared/antigravityPoolCache.ts`（WeakMap 分桶 + 订阅 + 推送注册），断开 / 切换设备时清桶。
-> - **⑥ 验证**：定向 `npx vitest run` **15 文件 / 231 例全绿**（本轮复跑 6 文件 145 例）；`npm run typecheck` 四段 + 全链静态门禁 exit 0；`rpc-wire` / `ipc-surface` parity 与 `verify:artifacts` 通过；按契约 417 **未跑全量**；**待用户实测**。
+> - **⑥ 验证**：定向 `npx vitest run` **15 文件 / 231 例全绿**（提交后复跑 8 文件 156 例）；`npm run typecheck` 四段 + 全链静态门禁 exit 0；`rpc-wire` / `ipc-surface` parity 与 `verify:artifacts` 通过；按契约 417 **未跑全量**；**待用户实测**。
 >
 > 最后更新：2026-11-19（**Antigravity 额度查询与手动切号体验 A+B** —— 24h 参考读数先出 · 逐槽渐进推送 · 单槽刷新 · 脏槽 30m/60s 分层探测 · 双端共享快照 · 定向 231 例全绿，待用户实测）
 
