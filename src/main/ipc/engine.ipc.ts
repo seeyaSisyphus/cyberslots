@@ -8,9 +8,6 @@ import { isAntigravityAccountSlot, type AntigravityAccountSlotId } from '@shared
 import { IPC } from '@shared/ipc';
 import type { EngineConfigsSnapshot, EngineId, TurnUsageCostRequest, UsageStatsQuery } from '@shared/types';
 import { readEngineConfigs } from '../config/engineConfigs';
-import { antigravityCatalogSnapshotFromProbe, warmAntigravityCatalog } from '../engine/antigravity/antigravityCatalogProbe';
-import { getAntigravityWarmupService } from '../engine/antigravity/antigravityWarmup';
-import { probeClaudeSkillProposals } from '../engine/claude/claudeSkillProposalProbe';
 import { invalidateFailedCliVersionProbes } from '../engine/cliVersionProbe';
 import { compatAudit } from '../engine/compatAudit';
 import { engineCliReadingFromSnapshot, engineCliReadingsFromSnapshot } from '../engine/engineCliReadings';
@@ -24,11 +21,14 @@ import {
   setEngineCliUpdateOutcomeListener,
   setEngineCliUpdateProgressListener,
 } from '../engine/engineCliUpdate';
-import { fetchOmpCatalogCached } from '../engine/ompShared/resolveOmp';
-import { piCatalogSnapshotFromProbe, warmPiCatalog } from '../engine/pi/piCatalogProbe';
+import {
+  fetchPluginCatalogSnapshot,
+  getPluginWarmupService,
+  openPluginAccountPool,
+  probePluginSkillProposals,
+} from '../engine/plugins';
 import { clearUpgradeMarker, readUpgradeMarker, reconcileUpgradeMarker } from '../engine/upgradeMarker';
 import { log } from '../log/logger';
-import { antigravityAccountPool } from '../providers/antigravity/accountPool';
 import { holidayCalendar, holidayCalendarStatus, refreshHolidayCalendar } from '../usage/holidayCalendar';
 import { queryOmpQuota } from '../usage/ompQuota';
 import { effectivePricingTable, pricingRefreshStatus, refreshModelPricing, setHolidayCalendar } from '../usage/pricing';
@@ -143,10 +143,9 @@ export function registerEngineIpc({
     return readEngineConfigsCached(!!force, { claudeCliPath: s.claudeCliPath ?? '', dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath, antigravityCliPath: s.antigravityCliPath });
   });
   // Claude ProposeSkills 能力探针（设置页开关用；5min 缓存，force = 重新检测）。
-  handle(IPC.claudeSkillProposalsProbe, (_e, force?: boolean) => {
-    const s = settings.get();
-    return probeClaudeSkillProposals(s.claudeCliPath, !!force, s.engineDefaults?.claude?.modelId);
-  });
+  handle(IPC.claudeSkillProposalsProbe, (_e, force?: boolean) =>
+    probePluginSkillProposals('claude', settings.get(), !!force),
+  );
   // 引擎 CLI 版本检测：current 复用 engineConfigs 快照（10s TTL，选择器高频路径），
   // latest 走 engineCliUpdate 自己的 registry 缓存（10min TTL，force = 显式「检查更新」）。
   // 两条缓存的 TTL 差异是刻意的：版本读数要跟手，registry 查询是外网动作。
@@ -299,19 +298,28 @@ export function registerEngineIpc({
   // omp 模型目录 — 主进程代理 `omp models --json`，进程级缓存（force = 重拉）。
   // 注意：fast 路径（--no-extensions）只含静态模型，会丢 codebuddy 等运行时扩展。
   // 如果 renderer 端发现"已知运行时 provider 缺失"，应 force=true 重拉一次 full 路径。
-  handle(IPC.ompCatalogGet, (_e, force?: boolean) => fetchOmpCatalogCached(!!force));
+  handle(IPC.ompCatalogGet, (_e, force?: boolean) =>
+    fetchPluginCatalogSnapshot('omp', {
+      settings: settings.get(),
+      userDataDir: app.getPath('userData'),
+      force: !!force,
+    }),
+  );
   // Pi 模型目录 — 无活会话时由主进程起一次性只读 RPC 探针（复用 PiTransport /
   // resolvePiCli / rememberPiCatalog）。renderer 只在 Pi 消费点懒调用；force =
   // 显式刷新（绕过成功缓存与失败冷却）。
-  handle(IPC.piCatalogGet, async (_e, force?: boolean) => {
-    const s = settings.get();
-    const result = await warmPiCatalog({ explicitPath: s.piCliPath, force: !!force });
-    // 身份未解析时投影为空目录（不得回落到 authority 的旧模型）；已解析同一
-    // CLI 的旧可靠目录随 error 一起保留。
-    return piCatalogSnapshotFromProbe(result);
-  });
-  const accountPool = (): ReturnType<typeof antigravityAccountPool> =>
-    antigravityAccountPool({ rootDir: join(app.getPath('userData'), 'antigravity'), cliPath: settings.get().antigravityCliPath });
+  handle(IPC.piCatalogGet, (_e, force?: boolean) =>
+    fetchPluginCatalogSnapshot('pi', {
+      settings: settings.get(),
+      userDataDir: app.getPath('userData'),
+      force: !!force,
+    }),
+  );
+  const accountPool = () =>
+    openPluginAccountPool('antigravity', {
+      rootDir: join(app.getPath('userData'), 'antigravity'),
+      cliPath: settings.get().antigravityCliPath,
+    });
   const accountSlot = (slot: unknown): AntigravityAccountSlotId => {
     if (!isAntigravityAccountSlot(slot)) throw new Error('Invalid Antigravity account slot');
     return slot;
@@ -320,12 +328,14 @@ export function registerEngineIpc({
   // 并发探测互不顶掉（见 antigravityCatalogProbe 的分键 generation/inflight）。
   // 第二个参数缺省 = activeSlot（既有调用只传 force，语义不变）；显式传槽时按该
   // 会话/账号取目录，切槽（accountSelect）后读到的本来就是目标槽自己的目录键。
-  handle(IPC.antigravityCatalogGet, async (_e, force?: boolean, slot?: unknown) => {
-    const s = settings.get();
-    const pool = accountPool();
-    const target = slot === undefined ? pool.activeSlot : accountSlot(slot);
-    const result = await warmAntigravityCatalog({ cliPath: s.antigravityCliPath, account: pool.account(target), force: !!force });
-    return antigravityCatalogSnapshotFromProbe(result);
+  handle(IPC.antigravityCatalogGet, (_e, force?: boolean, slot?: unknown) => {
+    const targetSlot = slot === undefined ? undefined : accountSlot(slot);
+    return fetchPluginCatalogSnapshot('antigravity', {
+      settings: settings.get(),
+      userDataDir: app.getPath('userData'),
+      force: !!force,
+      slot: targetSlot,
+    });
   });
   handle(IPC.antigravityAccountsGet, (_e, refresh?: boolean, prioritySlot?: unknown) =>
     accountPool().queryAll(
@@ -348,11 +358,11 @@ export function registerEngineIpc({
   handle(IPC.antigravityAccountLoginCancel, (_e, slot: unknown) => accountPool().cancelLogin(accountSlot(slot)));
   handle(IPC.antigravityAccountLogout, (_e, slot: unknown) => accountPool().logout(accountSlot(slot)));
   handle(IPC.antigravityWarmupStatus, () =>
-    getAntigravityWarmupService()?.status() ?? { running: false, activeSlots: [], accounts: [] },
+    getPluginWarmupService('antigravity')?.status() ?? { running: false, activeSlots: [], accounts: [] },
   );
   handle(IPC.antigravityWarmupRun, (_e, slots?: unknown) => {
     const validSlots = Array.isArray(slots) ? slots.filter(isAntigravityAccountSlot) : undefined;
-    const svc = getAntigravityWarmupService();
+    const svc = getPluginWarmupService('antigravity');
     return svc ? svc.runNow(validSlots) : { running: false, activeSlots: [], accounts: [] };
   });
   // omp Claude 系列余量 — 调 `omp usage --json --provider google-antigravity`，无需活跃会话。

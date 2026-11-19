@@ -2,13 +2,23 @@
  * MainEnginePlugin — 主进程引擎插件的统一接口契约（仅 type，零运行时依赖）。
  */
 
+import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId } from '@shared/antigravity';
+import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
 import type { EngineTier } from '@shared/engineTiers';
 import type {
+  AntigravityCatalogSnapshot,
+  ClaudeSkillProposalsProbeResult,
+  PiCatalogSnapshot,
+} from '@shared/ipc';
+import type {
   AppSettings,
+  DshCatalog,
   EngineId,
   EngineSwitchPlan,
   McpServerEntry,
+  OmpCatalog,
+  OpencodeCatalog,
   ResolvedSubagentDef,
   SessionMeta,
   UnifiedMessage,
@@ -135,14 +145,56 @@ export type FileForkHandler = (
   targetCwd: string,
 ) => FileLevelForkResult | undefined;
 
-export interface EngineCatalogPort {
+export interface OpencodeCatalogHostPort {
+  getCatalog(force?: boolean, refresh?: boolean): Promise<OpencodeCatalog>;
+}
+
+export interface DshCatalogHostPort {
+  get(force?: boolean): Promise<DshCatalog>;
+}
+
+export interface EngineCatalogFetchContext {
+  settings: AppSettings;
+  userDataDir: string;
+  force?: boolean;
+  slot?: AntigravityAccountSlotId;
+}
+
+export type EngineCatalogSnapshot = OmpCatalog | PiCatalogSnapshot | AntigravityCatalogSnapshot;
+
+export interface EngineCatalogPort<TSnapshot = unknown> {
   readonly mode: 'remote-catalog' | 'shared-runtime' | 'cli-probe' | 'static';
-  readonly refresh?: (hosts: EngineHostRefs, settings: AppSettings, force?: boolean) => Promise<unknown>;
+  readonly refresh?: (hosts: EngineHostRefs, settings: AppSettings, force?: boolean) => Promise<TSnapshot>;
+  readonly fetchSnapshot?: (ctx: EngineCatalogFetchContext) => Promise<TSnapshot>;
+}
+
+export interface EngineAccountPoolHandle {
+  readonly activeSlot: AntigravityAccountSlotId;
+  queryAll(
+    refresh?: boolean,
+    background?: boolean,
+    opts?: { prioritySlot?: AntigravityAccountSlotId },
+  ): Promise<AntigravityAccountPoolSnapshot>;
+  refreshSlot(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  addSlot(): AntigravityAccountPoolSnapshot;
+  removeSlot(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  setActiveSlot(slot: AntigravityAccountSlotId): AntigravityAccountPoolSnapshot;
+  login(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  submitLogin(slot: AntigravityAccountSlotId, input: string): Promise<AntigravityAccountPoolSnapshot>;
+  cancelLogin(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  logout(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+}
+
+export interface EngineWarmupPort {
+  status(): AntigravityWarmupStatus;
+  runNow(slots?: AntigravityAccountSlotId[]): Promise<AntigravityWarmupStatus>;
 }
 
 export interface EngineAccountPoolPort {
   readonly kind: 'antigravity';
   readonly multiAccountSupported: boolean;
+  readonly openPool?: (opts: { rootDir: string; cliPath?: string }) => EngineAccountPoolHandle;
+  readonly getWarmupService?: () => EngineWarmupPort | undefined;
 }
 
 export interface EngineSharedHostLifecyclePort {
@@ -211,4 +263,5 @@ export interface MainEnginePlugin<Id extends EngineId = EngineId> extends Engine
   readonly trustDriver?: EngineTrustDriver;
   readonly compactionReader?: NativeCompactionReader;
   readonly fileForkHandler?: FileForkHandler;
+  readonly probeSkillProposals?: (settings: AppSettings, force?: boolean) => Promise<ClaudeSkillProposalsProbeResult>;
 }

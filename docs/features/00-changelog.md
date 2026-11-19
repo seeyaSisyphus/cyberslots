@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-19 追加（架构整改落地与防退化门禁收口 —— 应用服务层 / 共享领域模型 / 27 个巨型文件拆分 / 依赖边界 D1–D13 清零 · 引擎插件端口补全 · 基线账本防篡改 · 生命周期旁路进 `typecheck:web`，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-360-architecture-refactor-and-guard-hardening.md](04-features/04-360-architecture-refactor-and-guard-hardening.md) 同日条目）**：用户先追问「把方案里的各个阶段全部实施好了吗」，再要求「怎么防止后续这块的架构被越改越乱再出问题 → 处理好」。判据：**功能设计遗漏补齐** —— 架构整改方案（Phase 0–5）落地后治理规则仍有盲区：`D12` 只覆盖 `rpc*Handlers.ts` 漏了 `rpc*Routes.ts`、IPC 域模块可绕过应用服务直连领域目录、依赖基线账本可手改、新沉淀的双端纯模型未进 R1、生命周期旁路门禁不在日常 `typecheck:web`。落地：
+> - **① 应用服务层 + 领域事件总线（`src/main/app/`）**：8 个应用服务 + 显式 `sessionPort` + `domainEventBus`，桌面 IPC 与远程 RPC 只做薄转发。
+> - **② 共享领域类型与双端纯模型（`src/shared/domain/`、`src/shared/`、`src/shared-ui/hooks/`）**：七域类型拆分、`types.ts` 收敛为 27 行 barrel（取消 `RemoteMessage` 豁免）、ViewModel 与 8 个无头控制器单一真源。
+> - **③ 巨型文件拆分**：27 个超限目标全部回落政策内，`arch-budget` 的 `grandfathered` 清零。
+> - **④ 引擎插件端口补全（`src/main/engine/plugins/`）**：目录 / 账号池 / 预热 / 技能提案端口 + 四个强类型分发函数；新增 `composer/ComposerAccountSlot.tsx`，`Composer.tsx` 与 `engine.ipc.ts` 不再直连具体引擎，`D13` 清零。
+> - **⑤ 门禁扩面（`scripts/check-deps.mjs` / `check-reuse.mjs` / `package.json`）**：`D12` 扩到 `rpc*Routes.ts` 与 `ipc/*.ipc.ts` 运行时直连；`validateBaselineLedger` 校验账本守恒；R1 增至 225 符号；`typecheck:web` 接入 `engine-lifecycle-bypass-guard.mjs`。
+> - **⑥ 验证**：`check-deps --report` **D1–D13 全 0 / 0 环**（1614 文件 / 10680 边，`deps-baseline` 清零）；`check-reuse` OK（R1 225 / 已知债 0）；`arch-budget` grandfathered 0 / 新增越界 0；`npm run typecheck` 四段 exit 0；`npm run lint` 通过（129 / 基线 131）；定向 7 文件 / 88 例全绿（合流后另跑 100 文件 / 1424 例）。按契约 417 **未跑全量**；桌面账号菜单切换与各引擎目录探针**待用户实测**。
+>
+> 最后更新：2026-11-19（**架构整改落地与防退化门禁收口** —— 应用服务层 · 共享领域模型 · 巨型文件拆分 · D1–D13 / deps-baseline 清零 · 插件端口补全 D13 · 基线账本校验 · 定向 88 例全绿，待用户实测）
 > 🆕 **2026-11-19 追加（引擎总览台账英文版列宽溢出收口 —— 渠道徽标 `Native install` 与「由更新器判断」状态胶囊重叠 · `delegated` 行只留主按钮、状态语义收进 Tip，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-10-settings.md](04-features/04-10-settings.md) 同日条目）**：用户附英文界面「设置 › 引擎」截图反馈「英文版这里重叠了，怎么设计」。判据：**功能设计遗漏** —— 2026-11-05 收口的 5 列定宽网格按**中文文案长度**校验塞得下，英文替换后没跟着规划：`Native install` ≈70px 超出 64px 渠道列（内层 `shrink-0` 无截断，居中即向两侧溢出），`delegated` 行第 5 列并排 `Updater decides` + `Check & update` ≈196px 超出 156px，右对齐下向左穿透盖住徽标；中文两串合计 ≈152px 恰好塞下，故只在英文版暴露。落地：
 > - **① 第 5 列单动作（`src/renderer/src/components/EngineCliVersionSection.tsx`）**：移除与「检查并更新」按钮并排的状态胶囊，「由更新器判断」收进按钮的 `<Tip>`（`disabled={info.state !== 'delegated'}`）。
 > - **② 渠道徽标可收缩（同文件）**：`inline-flex shrink-0` → `inline-flex max-w-full truncate`，超长渠道名截断不外溢，完整含义与锚定路径仍由 `<Tip>` / `title` 承载。

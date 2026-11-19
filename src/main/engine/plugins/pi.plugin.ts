@@ -7,6 +7,7 @@ import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
 import { piEffortsForModel } from '../pi/piCatalog';
+import { piCatalogSnapshotFromProbe, warmPiCatalog } from '../pi/piCatalogProbe';
 import { PI_NPM_PACKAGE, piSessionsDir, resolvePiCli } from '../pi/resolvePi';
 import { mergeSystemPrompt } from '../systemPromptSeed';
 import { defaultCwdResumeBlocked } from './subagentHelpers';
@@ -28,7 +29,13 @@ export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
     subagentCard: { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false, supportsCards: false },
   }),
   supportsAgentPreset: false,
-  catalogProvider: { mode: 'cli-probe' },
+  catalogProvider: {
+    mode: 'cli-probe',
+    fetchSnapshot: async ({ settings, force }) => {
+      const result = await warmPiCatalog({ explicitPath: settings.piCliPath, force: Boolean(force) });
+      return piCatalogSnapshotFromProbe(result);
+    },
+  },
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,
   supportsModelNotFoundHeal: false,

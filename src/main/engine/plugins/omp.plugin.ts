@@ -32,6 +32,7 @@ export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
   catalogProvider: {
     mode: 'shared-runtime',
     refresh: (_hosts, _settings, force) => fetchOmpCatalogCached(Boolean(force)),
+    fetchSnapshot: ({ force }) => fetchOmpCatalogCached(Boolean(force)),
   },
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,

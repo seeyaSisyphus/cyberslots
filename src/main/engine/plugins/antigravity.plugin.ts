@@ -6,8 +6,11 @@ import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { ANTIGRAVITY_BG_PENDING_TIMEOUT_MS } from '../antigravity/antigravityContinuation';
 import { antigravityEffortViewForModel } from '../antigravity/antigravityCatalog';
+import { antigravityCatalogSnapshotFromProbe, warmAntigravityCatalog } from '../antigravity/antigravityCatalogProbe';
+import { getAntigravityWarmupService } from '../antigravity/antigravityWarmup';
 import { reconcileAntigravityToolHistory } from '../antigravity/antigravityAcp';
 import { resolveAntigravityCli } from '../antigravity/resolveAntigravity';
+import { antigravityAccountPool } from '../../providers/antigravity/accountPool';
 import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
 import { mergeSystemPrompt } from '../systemPromptSeed';
 import { defaultCwdResumeBlocked, registryAcpServers } from './subagentHelpers';
@@ -30,8 +33,25 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
   }),
   supportsAgentPreset: false,
   hasNativeAccountRecovery: true,
-  accountPoolProvider: { kind: 'antigravity', multiAccountSupported: true },
-  catalogProvider: { mode: 'cli-probe' },
+  accountPoolProvider: {
+    kind: 'antigravity',
+    multiAccountSupported: true,
+    openPool: (opts) => antigravityAccountPool(opts),
+    getWarmupService: () => getAntigravityWarmupService(),
+  },
+  catalogProvider: {
+    mode: 'cli-probe',
+    fetchSnapshot: async ({ settings, userDataDir, force, slot }) => {
+      const pool = antigravityAccountPool({ rootDir: join(userDataDir, 'antigravity'), cliPath: settings.antigravityCliPath });
+      const target = slot ?? pool.activeSlot;
+      const result = await warmAntigravityCatalog({
+        cliPath: settings.antigravityCliPath,
+        account: pool.account(target),
+        force: Boolean(force),
+      });
+      return antigravityCatalogSnapshotFromProbe(result);
+    },
+  },
   tagsUsageRepairedOnWrite: false,
   supportsModelNotFoundHeal: false,
   stripsImplausibleContextUsed: false,

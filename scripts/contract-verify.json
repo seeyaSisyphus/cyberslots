@@ -2506,6 +2506,19 @@
         "src/renderer/src/components/EngineCliVersionSection.tsx",
         "src/renderer/src/i18n/domains/settings.ts"
       ]
+    },
+    "624": {
+      "kind": "process",
+      "verify": [
+        "scripts/check-deps.mjs",
+        "test/conformance/p4.virtualEngineExtensibility.conformance.test.ts"
+      ],
+      "owner": [
+        "scripts/check-deps.mjs",
+        "src/main/ipc/engine.ipc.ts",
+        "src/main/remote/rpcSessionRoutes.ts",
+        "src/renderer/src/components/composer/ComposerAccountSlot.tsx"
+      ]
     }
   }
 }

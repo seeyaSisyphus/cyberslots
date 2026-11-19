@@ -1,4 +1,4 @@
-本章 329 个功能模块（编号至 4.359）已按模块拆分为独立文件：
+本章 330 个功能模块（编号至 4.360）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -343,3 +343,4 @@
 | 4.357 Antigravity 合并计费池（Gemini + Argon）全链路兼容（`/usage` 合并标记注入 · `antigravityEffectiveQuotaChannel` 通道映射 · 账号池冷却与切号对齐 · OMP 额度同步 · 双端卡池 `Gemini + Argon` 展示） | [04-357-antigravity-merged-argon-pool-compatibility.md](04-357-antigravity-merged-argon-pool-compatibility.md) |
 | 4.358 Antigravity 原生 `/swarm` 协作全链路双端接入（`brain/<engineSessionId>/.system_generated/swarm/` 只读投影 · 锚定 `O_NOFOLLOW` 有界读取 · `SessionSwarmCoordinator` 单飞重读/代次守卫/60s 未读宽限 · `swarm-worker` 后台保活与通用行条去重 · 多波次结项复位 · 桌面 `SwarmRail` + 手机 `SwarmPill` 消息板与成员过程流 · snooze 自动重现） | [04-358-antigravity-native-swarm-live-board.md](04-358-antigravity-native-swarm-live-board.md) |
 | 4.359 browser use 二阶段对标 DevTools / Playwright MCP（`verify_page` 第 50 原语 13 类断言 + 有界重试 + 仅 agent/隔离页的 `matrix` · `visual_compare` YIQ/抗锯齿/`mask`/`diffRegions` 归因/可选 `stabilize` · 快照冗余 `StaticText` 剪枝与 `boxes` 视口盒 · 单帧免全量 `DOM.getDocument` · `includeSnapshot:"diff"` · MCP 工具三档 Profile（full/core/testing） · 内置 CDP 桥 OOPIF iframe 虚拟子会话 / ExecutionContext 缓存重放 / 状态账本断连回滚 / Builtin `contentTracing` 兜底 / 慢 RPC 档位 / O(1) 查页 · 批注复验像素差异热力图与录制导出 Playwright 脚本） | [04-359-builtin-browser-agent-verification-and-cdp-reliability.md](04-359-builtin-browser-agent-verification-and-cdp-reliability.md) |
+| 4.360 架构整改落地与防退化门禁收口（应用服务层 + 领域事件总线 · 共享领域七域类型与双端纯模型/无头控制器 · 27 个巨型文件拆回体量政策 · 依赖边界 D1–D14 与 deps-baseline 清零 · 引擎插件端口补全 D13 · 基线账本守恒校验 · 生命周期旁路进 typecheck:web） | [04-360-architecture-refactor-and-guard-hardening.md](04-360-architecture-refactor-and-guard-hardening.md) |

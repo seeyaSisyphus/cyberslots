@@ -15,7 +15,6 @@ import {
   Target,
 } from 'lucide-react';
 
-import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported, type ChatSelection, type McpToolSupport, type PermissionMode, type TowerBranchList } from '@shared/types';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
 import { COMPOSER_BAR_PL, COMPOSER_TOP_RAILS_MX } from './chatColumnLayout';
@@ -81,10 +80,10 @@ import {
   PERM_LABEL_KEYS,
 } from './composer/composerHelpers';
 import {
-  AntigravityAccountSubmenu,
-  AntigravityAddMenuRow,
-  useAntigravityMenuPool,
-} from './composer/AntigravityAccountMenu';
+  ComposerAccountAddMenuRow,
+  ComposerAccountSubmenu,
+  useComposerAccountSlot,
+} from './composer/ComposerAccountSlot';
 import {
   AddMenuItems,
   AnimatedBarItem,
@@ -1806,11 +1805,7 @@ export function AddMenu({
   const browserUse = useChatStore((s) => s.settings?.browserUse.enabled ?? false);
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
-  const agyPool = useAntigravityMenuPool(
-    antigravityAccountPoolSupported(meta?.engine),
-    open && !disabled,
-    meta?.antigravityAccountSlot,
-  );
+  const accountSlot = useComposerAccountSlot(meta, open && !disabled);
   // browser/computer 的引擎支持矩阵（每会话 MCP 注入面，MCP_TOOL_SUPPORT）：
   // kimi 走唯一的 KAP 通道（无注入面）；meta 瞬态缺失不置灰。
   const toolSupport: McpToolSupport = !meta ? 'supported' : MCP_TOOL_SUPPORT[meta.engine];
@@ -1905,12 +1900,13 @@ export function AddMenu({
           leaving={leaving}
         >
           {menuView === 'accounts' ? (
-            <AntigravityAccountSubmenu
+            <ComposerAccountSubmenu
               sessionId={sessionId}
               meta={meta}
-              pool={agyPool.pool}
-              refreshing={agyPool.refreshing}
-              onRefresh={() => agyPool.refresh(true)}
+              poolKind={accountSlot.poolKind}
+              pool={accountSlot.pool}
+              refreshing={accountSlot.refreshing}
+              onRefresh={() => accountSlot.refresh(true)}
               onBack={() => setMenuView('root')}
               onClose={() => setOpen(false)}
             />
@@ -1929,9 +1925,10 @@ export function AddMenu({
               unfinishedRacesCount={unfinishedRaces.length}
               goalOn={goalOn}
               antigravitySwitch={
-                <AntigravityAddMenuRow
+                <ComposerAccountAddMenuRow
                   meta={meta}
-                  pool={agyPool.pool}
+                  poolKind={accountSlot.poolKind}
+                  pool={accountSlot.pool}
                   onOpenAccounts={() => setMenuView('accounts')}
                 />
               }

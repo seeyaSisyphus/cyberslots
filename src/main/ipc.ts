@@ -12,8 +12,7 @@ import type { SettingsStore } from './config/settings';
 import { sanitizeCronAgentPreset, type CronService } from './cron/CronService';
 import { normalizeCronHandover } from './cron/cronHandover';
 import { actCronRail, attachCronRail } from './cron/rail';
-import type { DshCatalogService } from './engine/dsh/DshCatalog';
-import type { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
+import type { DshCatalogHostPort, OpencodeCatalogHostPort } from './engine/plugins';
 import type { SessionManager } from './engine/SessionManager';
 import type { SkillService } from './extension/skillService';
 import { registerCronIpc } from './ipc/cron.ipc';
@@ -52,8 +51,8 @@ export function registerIpc(
   directUsage: DirectUsageRecorder,
   settings: SettingsStore,
   cron: CronService,
-  opencodeHost: OpencodeServerHost,
-  dshCatalog: DshCatalogService,
+  opencodeHost: OpencodeCatalogHostPort,
+  dshCatalog: DshCatalogHostPort,
   terminal: TerminalService,
   race: RaceManager,
   browser: BrowserService,

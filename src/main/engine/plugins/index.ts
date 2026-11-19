@@ -2,7 +2,8 @@
  * 主进程引擎插件统一索引（MainEnginePlugin 的唯一编译期穷举汇流点）。
  */
 
-import type { EngineId } from '@shared/types';
+import type { AntigravityCatalogSnapshot, ClaudeSkillProposalsProbeResult, PiCatalogSnapshot } from '@shared/ipc';
+import type { AppSettings, EngineId, OmpCatalog } from '@shared/types';
 import { ANTIGRAVITY_PLUGIN } from './antigravity.plugin';
 import { CLAUDE_PLUGIN } from './claude.plugin';
 import { CODEX_PLUGIN } from './codex.plugin';
@@ -12,13 +13,21 @@ import { OMP_PLUGIN } from './omp.plugin';
 import { OPENCODE_PLUGIN } from './opencode.plugin';
 import { PI_PLUGIN } from './pi.plugin';
 import { resolveProtocolProfile, type ResolvedProtocolProfile } from '../ir';
-import type { MainEnginePlugin } from './types';
+import type {
+  EngineAccountPoolHandle,
+  EngineCatalogFetchContext,
+  EngineWarmupPort,
+  MainEnginePlugin,
+} from './types';
 export type {
   CliSelfUpdater,
+  DshCatalogHostPort,
   EffortProviderHosts,
   EffortView,
+  EngineAccountPoolHandle,
   EngineAccountPoolPort,
   EngineAdapterBuildContext,
+  EngineCatalogFetchContext,
   EngineCatalogPort,
   EngineCliSpec,
   EngineDescriptor,
@@ -26,12 +35,14 @@ export type {
   EngineHostRefs,
   EngineSharedHostLifecyclePort,
   EngineTrustDriver,
+  EngineWarmupPort,
   FileForkHandler,
   FileLevelForkResult,
   KimiTrustBridgeLike,
   MainEnginePlugin,
   NativeCompactionExtract,
   NativeCompactionReader,
+  OpencodeCatalogHostPort,
   ResolvedCliSpec,
   TrustDriverDeps,
 } from './types';
@@ -58,4 +69,58 @@ export function resolvePluginProtocolProfile(
 ): ResolvedProtocolProfile | undefined {
   const plugin = enginePlugin(engine);
   return plugin ? resolveProtocolProfile(plugin.protocolProfile, engineVersion) : undefined;
+}
+
+export function fetchPluginCatalogSnapshot(
+  engine: 'omp',
+  ctx: EngineCatalogFetchContext,
+): Promise<OmpCatalog>;
+export function fetchPluginCatalogSnapshot(
+  engine: 'pi',
+  ctx: EngineCatalogFetchContext,
+): Promise<PiCatalogSnapshot>;
+export function fetchPluginCatalogSnapshot(
+  engine: 'antigravity',
+  ctx: EngineCatalogFetchContext,
+): Promise<AntigravityCatalogSnapshot>;
+export function fetchPluginCatalogSnapshot(
+  engine: EngineId,
+  ctx: EngineCatalogFetchContext,
+): Promise<unknown>;
+export function fetchPluginCatalogSnapshot(
+  engine: EngineId,
+  ctx: EngineCatalogFetchContext,
+): Promise<unknown> {
+  const fetchSnapshot = ENGINE_PLUGINS[engine].catalogProvider?.fetchSnapshot;
+  if (!fetchSnapshot) {
+    throw new Error(`Engine plugin "${engine}" does not expose catalogProvider.fetchSnapshot`);
+  }
+  return fetchSnapshot(ctx);
+}
+
+export function openPluginAccountPool(
+  engine: EngineId,
+  opts: { rootDir: string; cliPath?: string },
+): EngineAccountPoolHandle {
+  const openPool = ENGINE_PLUGINS[engine].accountPoolProvider?.openPool;
+  if (!openPool) {
+    throw new Error(`Engine plugin "${engine}" does not expose accountPoolProvider.openPool`);
+  }
+  return openPool(opts);
+}
+
+export function getPluginWarmupService(engine: EngineId): EngineWarmupPort | undefined {
+  return ENGINE_PLUGINS[engine].accountPoolProvider?.getWarmupService?.();
+}
+
+export function probePluginSkillProposals(
+  engine: EngineId,
+  settings: AppSettings,
+  force?: boolean,
+): Promise<ClaudeSkillProposalsProbeResult> {
+  const probe = ENGINE_PLUGINS[engine].probeSkillProposals;
+  if (!probe) {
+    throw new Error(`Engine plugin "${engine}" does not expose probeSkillProposals`);
+  }
+  return probe(settings, force);
 }

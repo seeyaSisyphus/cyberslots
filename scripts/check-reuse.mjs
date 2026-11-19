@@ -371,6 +371,36 @@ const REPEAT_DENYLIST = [
   // 会话活跃/归档/压缩门禁真源（@shared/sessionActivity）
   'isSessionArchiveBlocked',
   'canCompactSession',
+  // 双端统计 / 监视卡 / 变更行统计 / 顶栏槽位 / 赛马 ViewModel 与快照同步纯核
+  'deriveTurnStatsViewModel',
+  'deriveMonitorCardViewModel',
+  'countLineDiff',
+  'editChangeCounts',
+  'buildDesktopRailSlots',
+  'buildMobileRailSlots',
+  'resolveRaceSurfaceActions',
+  'raceViewModelsForSession',
+  'activeRaceViewModelForSession',
+  'findSessionRaceRole',
+  'resolveRaceAdoptRacer',
+  'raceViewModelPriorityScore',
+  'compareRaceViewModelPriority',
+  'isRaceViewModelDismissed',
+  'isRaceViewModelHostArchived',
+  'isRaceViewModelActive',
+  'roleStatusForStageView',
+  'raceErrorDismissSignature',
+  'resolveRaceStageElapsedMs',
+  'resolveTuneDialogRoles',
+  'resolveTuneDialogRolePhase',
+  'pitRolesForStageView',
+  'findRaceRoleViewBySession',
+  'resolveRoleLaneElapsedMs',
+  'computeRaceViewStaticMeta',
+  'buildRaceRoleViewModelFields',
+  'classifyRaceSnapshotPush',
+  'classifyRaceSnapshotPull',
+  'fallbackRemoteGroupToViewModel',
 ];
 
 /**
@@ -4888,6 +4918,9 @@ function selftest() {
     { path: 'src/main/remote/fakeBrowse.ts', text: 'export async function listDirs(p: string) { return { path: p }; }\n' },
     { path: 'src/main/browser/fakeGate.ts', text: 'export function hostMatchesWhitelist(h: string): boolean { return Boolean(h); }\n' },
     { path: 'src/main/engine/fakeJson.ts', text: 'export function isPlainRecord(v: unknown): boolean { return Boolean(v); }\n' },
+    // 跨端统计 / 赛马 ViewModel 锁定符号：在非真源目录再实现必须红。
+    { path: 'src/renderer/src/fakeTurnStats.ts', text: 'export function deriveTurnStatsViewModel() { return {}; }\n' },
+    { path: 'src/renderer/src/fakeRaceActions.ts', text: 'export function resolveRaceSurfaceActions() { return {}; }\n' },
   ];
   const good = [
     { path: 'src/shared/format.ts', text: "import type { X } from './types';\nexport function timeAgo(): string { return ''; }\n" },
@@ -4909,6 +4942,8 @@ function selftest() {
     { path: 'src/main/fs/browse.ts', text: 'export async function listDirs(p: string) { return { path: p }; }\n' },
     { path: 'src/main/infra/approvalGate.ts', text: 'export function hostMatchesWhitelist(h: string): boolean { return Boolean(h); }\n' },
     { path: 'src/shared/jsonNarrow.ts', text: 'export function isPlainRecord(v: unknown): boolean { return Boolean(v); }\n' },
+    { path: 'src/shared/turnStatsViewModel.ts', text: 'export function deriveTurnStatsViewModel() { return {}; }\n' },
+    { path: 'src/shared/raceViewModel.ts', text: 'export function resolveRaceSurfaceActions() { return {}; }\n' },
     // 测试文件不参与 R1（用例里的本地桩无害）
     { path: 'src/main/util/async.test.ts', text: 'function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
   ];

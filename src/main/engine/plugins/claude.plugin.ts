@@ -3,6 +3,7 @@ import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { claudeTrusted, claudeTrustWrite } from '../../trust/trustDrivers';
+import { probeClaudeSkillProposals } from '../claude/claudeSkillProposalProbe';
 import { resolveClaudeCli } from '../claude/resolveClaude';
 import { claudeNativeCodec } from '../codec/claudeCodec';
 import { findClaudeTranscript, forkClaudeTranscript, readClaudeCompaction } from '../compactionReaders';
@@ -58,6 +59,8 @@ export const CLAUDE_PLUGIN: MainEnginePlugin<'claude'> = {
     },
   },
   compactionReader: (sid, cwd) => readClaudeCompaction(sid, cwd),
+  probeSkillProposals: (settings, force) =>
+    probeClaudeSkillProposals(settings.claudeCliPath, Boolean(force), settings.engineDefaults?.claude?.modelId),
   fileForkHandler: (meta, sid, targetCwd) => {
     const copied = forkClaudeTranscript(sid, targetCwd !== meta.cwd ? targetCwd : undefined);
     return copied

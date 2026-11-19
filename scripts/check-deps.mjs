@@ -26,9 +26,10 @@
  *                        SessionManager.ts 禁止 import 具体引擎适配模块（含 *Shared / providers/<engine>）
  *   D11 core-no-remote   core / app / cron / race / xagent 禁止 import src/main/remote/**（value / type / dynamic 全拦）
  *   D12 transport-no-bypass
- *                        传输层（ipc.ts / remote/**）与客户端不得绕过 ApplicationServices 直连已收口模块
+ *                        传输层（ipc.ts / ipc/** / remote/**）与客户端不得绕过 ApplicationServices 直连已收口模块
  *                        （fs/browse / skillProposalStatus / shared/worktreeMergePrompt / shared/sidechat / shared/projects）；
- *                        remote/rpc*Handlers.ts 对 cron / race / worktree / extension / notify 只许 import type（value / dynamic 拦）
+ *                        remote/rpc*(Handlers|Routes).ts 对 cron / race / worktree / extension / notify
+ *                        及 ipc/*.ipc.ts 对 cron / race / worktree 只许 import type（value / dynamic 拦）
  *   D13 ipc-composer-no-direct-engine-import
  *                        src/main/ipc.ts、src/main/ipc/** 与 src/renderer/src/components/Composer.tsx
  *                        禁止直接 import 具体引擎实现或引擎 UI 子模块（需通过端口/引擎注册中心解耦）
@@ -230,8 +231,8 @@ const TRANSPORT_FORBIDDEN_DIRECT = [
 ];
 /** D12：客户端 UI 禁止直接引用已由主进程 ApplicationServices 接管的提示词/护栏模块。 */
 const CLIENT_FORBIDDEN_BYPASS = ['src/shared/worktreeMergePrompt.ts', 'src/shared/sidechat.ts'];
-/** D12：远端分组处理器模块禁止运行时直连已由 ApplicationServices 封装的领域目录（type 放行）。 */
-const RPC_HANDLER_MOD_RE = /^src\/main\/remote\/rpc.*Handlers\.ts$/;
+/** D12：远端分组处理器/路由模块禁止运行时直连已由 ApplicationServices 封装的领域目录（type 放行）。 */
+const RPC_HANDLER_MOD_RE = /^src\/main\/remote\/rpc.*(?:Handlers|Routes)\.ts$/;
 const RPC_HANDLER_DOMAIN_DIRS = [
   'src/main/cron',
   'src/main/race',
@@ -239,6 +240,9 @@ const RPC_HANDLER_DOMAIN_DIRS = [
   'src/main/extension',
   'src/main/notify',
 ];
+/** D12：IPC 域注册模块禁止运行时直连已由 ApplicationServices 封装的领域目录（type 放行）。 */
+const IPC_DOMAIN_MOD_RE = /^src\/main\/ipc\/[^/]+\.ipc\.ts$/;
+const IPC_CONVERGED_DOMAIN_DIRS = ['src/main/cron', 'src/main/race', 'src/main/worktree'];
 
 function adapterOf(p) {
   const m = /^src\/main\/engine\/([^/]+)\//.exec(p);
@@ -305,12 +309,15 @@ export function violationsOf(edges) {
       add('D11', e);
     }
     // D12：传输层（ipc.ts / ipc/** / remote/**）与客户端不得绕过 ApplicationServices 直连已收口模块；
-    // remote/rpc*Handlers.ts 对已封装领域目录仅允许 type 边。
+    // remote/rpc*(Handlers|Routes).ts 与 ipc/*.ipc.ts 对已封装领域目录仅允许 type 边。
     if (from === 'src/main/ipc.ts' || under(from, 'src/main/ipc') || under(from, 'src/main/remote')) {
       if (TRANSPORT_FORBIDDEN_DIRECT.some((p) => under(to, p))) add('D12', e);
     }
     if (RPC_HANDLER_MOD_RE.test(from) && kind !== 'type') {
       if (RPC_HANDLER_DOMAIN_DIRS.some((p) => under(to, p))) add('D12', e);
+    }
+    if (IPC_DOMAIN_MOD_RE.test(from) && kind !== 'type') {
+      if (IPC_CONVERGED_DOMAIN_DIRS.some((p) => under(to, p))) add('D12', e);
     }
     if (isClient(from) && CLIENT_FORBIDDEN_BYPASS.some((p) => under(to, p))) {
       add('D12', e);
@@ -392,6 +399,53 @@ function loadBaseline(file = BASELINE_PATH) {
   return JSON.parse(readFileSync(file, 'utf8'));
 }
 
+function isValidIsoDate(s) {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(`${s}T00:00:00.000Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+
+/** 校验基线账本完整性（fail-closed：防手改 violations/cycles 却不写 history 账本）。 */
+export function validateBaselineLedger(baseline) {
+  const problems = [];
+  if (!baseline || typeof baseline !== 'object' || Array.isArray(baseline)) {
+    return ['基线文件顶层必须是 JSON 对象'];
+  }
+  if (!Array.isArray(baseline.violations)) problems.push('baseline.violations 必须是数组');
+  if (!Array.isArray(baseline.cycles)) problems.push('baseline.cycles 必须是数组');
+  if (!Array.isArray(baseline.history) || baseline.history.length === 0) {
+    problems.push('baseline.history 必须是非空数组（每条基线变更都必须留痕）');
+  }
+  if (problems.length > 0) return problems;
+
+  let net = 0;
+  for (let i = 0; i < baseline.history.length; i++) {
+    const h = baseline.history[i];
+    if (!h || typeof h !== 'object' || Array.isArray(h)) {
+      problems.push(`history[${i}] 必须是对象`);
+      continue;
+    }
+    if (!isValidIsoDate(h.date)) {
+      problems.push(`history[${i}].date 无效（要求 YYYY-MM-DD）：${String(h.date)}`);
+    }
+    if (typeof h.reason !== 'string' || h.reason.trim().length === 0 || h.reason.length > 500) {
+      problems.push(`history[${i}].reason 必须是非空字符串且 <= 500 字符`);
+    }
+    if (!Number.isInteger(h.added) || h.added < 0 || !Number.isInteger(h.removed) || h.removed < 0) {
+      problems.push(`history[${i}] 的 added/removed 必须是非负整数`);
+      continue;
+    }
+    net += h.added - h.removed;
+  }
+  const actualTotal = baseline.violations.length + baseline.cycles.length;
+  if (problems.length === 0 && net !== actualTotal) {
+    problems.push(
+      `history 净值 (${net}) 与当前存量总计 (violations=${baseline.violations.length} + cycles=${baseline.cycles.length} = ${actualTotal}) 不一致`,
+    );
+  }
+  return problems;
+}
+
 /** 纯函数：当前状态 vs 基线 → 新增/已修复。环按「是否被某个基线环完整包含」判新旧。 */
 export function diffAgainstBaseline(current, baseline) {
   const baseV = new Set(baseline.violations ?? []);
@@ -444,7 +498,20 @@ function main(argv) {
     printReport(cur);
     return 0;
   }
-  const baseline = loadBaseline();
+  let baseline = { violations: [], cycles: [], history: [] };
+  if (existsSync(BASELINE_PATH)) {
+    try {
+      baseline = loadBaseline();
+    } catch (err) {
+      console.error(`[check-deps] 基线文件解析失败（fail-closed）：${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
+    const ledgerProblems = validateBaselineLedger(baseline);
+    if (ledgerProblems.length > 0) {
+      for (const p of ledgerProblems) console.error(`[check-deps] 基线账本校验失败（fail-closed）：${p}`);
+      return 1;
+    }
+  }
   const d = diffAgainstBaseline(cur, baseline);
   if (args.has('--update-baseline')) {
     const regress = d.newViolations.length + d.newCycles.length;
@@ -452,8 +519,8 @@ function main(argv) {
       console.error(`[check-deps] 拒绝更新：存在 ${regress} 项新增违规/新环，需先修复，或显式 --accept-regression --reason <理由>`);
       return 1;
     }
-    if (!reason) {
-      console.error('[check-deps] --update-baseline 必须带 --reason <理由>');
+    if (!reason || !reason.trim() || reason.length > 500) {
+      console.error('[check-deps] --update-baseline 必须带有效 --reason <理由>（非空且 <= 500 字符）');
       return 2;
     }
     const next = {
@@ -536,6 +603,9 @@ function selftest() {
     put('src/main/app/engineType.ts', "import type { T } from '../engine/m';\nexport type U = T;\n"); // 正例：app→engine 仅类型
     put('src/main/remote/rpc.ts', 'export const rpc = 1;\n');
     put('src/main/remote/callsApp.ts', "import { svc } from '../app/svc';\nexport const c = svc;\n"); // 正例：remote→app
+    put('src/main/remote/rpcBadRoutes.ts', "import { wtSvc } from '../worktree/svc';\nexport const rbr = wtSvc;\n"); // 反例：rpc*Routes→worktree 值依赖
+    put('src/main/ipc/cron.ipc.ts', "import { runner } from '../cron/runner';\nexport const ic = runner;\n"); // 反例：ipc/*.ipc→cron 值依赖
+    put('src/main/ipc/race.ipc.ts', "import type { R } from '../race/r';\nexport type IR = R;\n"); // 正例：ipc/*.ipc→race type-only
     put('src/main/composition/wiring.ts', 'export const wiring = 1;\n');
     put('src/main/ipc.ts', 'export const x = 1;\n');
     put('src/main/app/remoteUser.ts', "import { rpc } from '../remote/rpc';\nexport const u = rpc;\n"); // 反例：app→remote 值
@@ -668,6 +738,9 @@ function selftest() {
     expect(!has('D12', 'src/renderer/src/okProjects.ts', 'src/shared/projects.ts'), 'D12 不应拦 renderer→projects');
     expect(!has('D12', 'src/main/remote/rpcOkHandlers.ts', 'src/main/race/r.ts'), 'D12 不应拦 rpc*Handlers→race type');
     expect(!has('D12', 'src/main/remote/callsApp.ts', 'src/main/app/svc.ts'), 'D12 不应拦 remote→app');
+    expect(has('D12', 'src/main/remote/rpcBadRoutes.ts', 'src/main/worktree/svc.ts'), 'D12 应拦 rpc*Routes→worktree 值依赖');
+    expect(has('D12', 'src/main/ipc/cron.ipc.ts', 'src/main/cron/runner.ts'), 'D12 应拦 ipc/*.ipc→cron 值依赖');
+    expect(!has('D12', 'src/main/ipc/race.ipc.ts', 'src/main/race/r.ts'), 'D12 不应拦 ipc/*.ipc→race type');
     expect(has('D13', 'src/main/ipc/engine.ipc.ts', 'src/main/engine/codex/b.ts'), 'D13 应拦 ipc→具体引擎');
     expect(has('D13', 'src/renderer/src/components/Composer.tsx', 'src/renderer/src/components/composer/AntigravityAccountMenu.tsx'), 'D13 应拦 Composer→具体引擎 UI 子模块');
     expect(
@@ -686,6 +759,39 @@ function selftest() {
     expect(d.fixedViolations.length === 1 && d.fixedCycles.length === 1, '已修复项必须被识别');
     // 空扫描拒绝
     expect(buildGraph(path.join(tmp, 'nonexistent')).files.length === 0, '空宇宙应返回 0 文件（真跑时由 snapshot 断言非空）');
+    // 基线账本防篡改校验正反例
+    expect(
+      validateBaselineLedger({
+        violations: [],
+        cycles: [],
+        history: [{ date: '2026-11-19', reason: 'ok', added: 0, removed: 0 }],
+      }).length === 0,
+      '合法零债基线账本应通过校验',
+    );
+    expect(
+      validateBaselineLedger({
+        violations: ['D13|a->b'],
+        cycles: [['p.ts', 'q.ts']],
+        history: [{ date: '2026-11-19', reason: 'seed', added: 2, removed: 0 }],
+      }).length === 0,
+      '合法非空基线账本应通过校验',
+    );
+    expect(
+      validateBaselineLedger({
+        violations: ['D13|a->b'],
+        cycles: [],
+        history: [{ date: '2026-11-19', reason: 'ok', added: 0, removed: 0 }],
+      }).length > 0,
+      '手改注入违规却不记入 history 必须失败',
+    );
+    expect(
+      validateBaselineLedger({
+        violations: [],
+        cycles: [],
+        history: [{ date: '2026-99-99', reason: '', added: 0, removed: 0 }],
+      }).length > 0,
+      '非法日期或空 reason 必须失败',
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

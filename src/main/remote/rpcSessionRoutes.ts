@@ -21,7 +21,6 @@ import { getPiCatalog } from '../engine/pi/piCatalog';
 import { piCatalogSnapshotFromProbe, warmPiCatalog } from '../engine/pi/piCatalogProbe';
 import { log } from '../log/logger';
 import { UntrustedWorkspaceError } from '../trust/trustService';
-import { WorktreeError } from '../worktree/WorktreeService';
 import { hydrateAntigravityAccountCatalog } from './antigravityAccounts';
 import { sessionAttachmentLimits } from './attachmentStore';
 import { RemoteError } from './deviceRegistry';
@@ -340,7 +339,7 @@ async function remoteSessionCreate(
     if (err instanceof UntrustedWorkspaceError) {
       throw new RemoteError(4030, 'workspace_untrusted', { engine: err.engine, cwd: err.cwd });
     }
-    if (err instanceof WorktreeError) {
+    if (err instanceof Error && err.name === 'WorktreeError') {
       throw new RemoteError(-32602, err.message);
     }
     throw err;
