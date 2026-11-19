@@ -49,4 +49,22 @@ describe('deriveMonitorCardViewModel', () => {
       }).elapsed,
     ).toBe(1200);
   });
+
+  it('重启兜底 Monitor 显示状态未知并停止外推，真实 Monitor 不受影响', () => {
+    const recovered = deriveMonitorCardViewModel({
+      status: 'in_progress',
+      fallbackSettled: true,
+      localStartedAt: 1000,
+      durationMs: 1200,
+      now: 9000,
+    });
+    expect(recovered.active).toBe(false);
+    expect(recovered.statusKey).toBe('subagentMemberUnknown');
+    expect(recovered.elapsed).toBe(1200);
+
+    expect(deriveMonitorCardViewModel({ status: 'in_progress' })).toMatchObject({
+      active: true,
+      statusKey: 'bgMonitorWatching',
+    });
+  });
 });

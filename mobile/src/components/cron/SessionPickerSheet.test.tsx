@@ -104,13 +104,7 @@ describe('SessionPickerSheet 分组 / 组头全选 / 时间筛选', () => {
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
-    useRemoteStore.setState({
-      sessions: sessions as never,
-      archivedSessions: [] as never,
-      dispatching: {},
-      digests: {},
-      settings: {} as never,
-    });
+    useRemoteStore.setState({ sessions: sessions as never, settings: {} as never });
     confirmed = null;
     root = null;
     host = document.createElement('div');
@@ -337,27 +331,6 @@ describe('SessionPickerSheet 分组 / 组头全选 / 时间筛选', () => {
 
     // 恢复可见
     expect(document.body.textContent).toContain('派生分支');
-  });
-
-  it('运行、投递在途与后台运行的会话在引擎图标外显示星芒，空闲会话不显示', async () => {
-    useRemoteStore.setState({
-      sessions: [
-        mkSession({ id: 'running', title: '运行中', status: 'running', updatedAt: NOW }),
-        mkSession({ id: 'dispatching', title: '投递中', updatedAt: NOW - 1000 }),
-        mkSession({ id: 'background', title: '后台运行', updatedAt: NOW - 2000 }),
-        mkSession({ id: 'idle', title: '空闲', updatedAt: NOW - 3000 }),
-      ] as never,
-      dispatching: { dispatching: true },
-      digests: { background: { id: 'background', bg: { alive: 1, pending: 0 } } } as never,
-    });
-    await render([]);
-
-    for (const id of ['running', 'dispatching', 'background']) {
-      const orbit = document.body.querySelector(`[data-session-id="${id}"] .engine-orbit-ring`);
-      expect(orbit, `${id} 必须显示星轨`).not.toBeNull();
-      expect(orbit?.querySelectorAll('.brand-sparkle')).toHaveLength(3);
-    }
-    expect(document.body.querySelector('[data-session-id="idle"] .engine-orbit-ring')).toBeNull();
   });
 
   it('Project 组头样式呈现为独立 Section Header，包含 Accent 文件夹图标与微胶囊选择计数', async () => {

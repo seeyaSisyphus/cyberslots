@@ -12,6 +12,7 @@ import { Check, ChevronDown, ChevronRight, Copy, TerminalSquare } from 'lucide-r
 
 import { fmtDurationShort } from '@shared/format';
 import { parseShellBackgroundReceipt, resolveShellBackgroundState } from '@shared/shellBackground';
+import { isToolCallActive } from '@shared/toolCallActivity';
 import type { UnifiedMessage } from '@shared/types';
 
 import { useCopyFeedback } from '../../../hooks/useCopyFeedback';
@@ -25,21 +26,24 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
   const t = useT();
   const { isCopied, copy } = useCopyFeedback();
   const [open, setOpen] = useState(false);
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const fallbackSettled = msg.content?.bgFallbackSettled === true;
+  const statusActive = msg.status === 'in_progress' || msg.status === 'pending';
+  const active = isToolCallActive(msg);
   const out = msg.content?.text;
   const exit = msg.content?.exitCode;
   const rawCmd = msg.content?.command;
   const bgState = resolveShellBackgroundState({
-    active,
+    active: statusActive,
     background: msg.content?.background,
     receipt: msg.content?.receipt,
+    fallbackSettled,
   });
   const bgReceipt = useMemo(() => parseShellBackgroundReceipt(out), [out]);
   // 原始命令行（标题是清洗后的展示标签）：展开区先给命令原文、再给输出；缺省时回落回执里的描述命令。
   const cmd = rawCmd ?? bgReceipt.descriptionCommand;
   const realOut = bgReceipt.isReceipt ? bgReceipt.outputText : out;
   const showBgNotice = (bgState.isBgCard || bgReceipt.isReceipt) && (bgReceipt.isReceipt || !realOut || !!bgReceipt.logPath);
-  const expandable = !!(cmd || realOut || showBgNotice);
+  const expandable = !!(cmd || realOut || showBgNotice || fallbackSettled);
   const outRef = useRef<HTMLPreElement>(null);
   useEffect(() => {
     const el = outRef.current;
@@ -49,7 +53,9 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
   // 进行中已耗时（引擎自报，claude tool_progress）：只在进行中、且 ≥2s 才显示 ——
   // 1s 内的工具闪一下数字比没有更吵；终态不显示（帧值可能早于真实结束，假精度）。
   const elapsed = active ? msg.content?.elapsedMs : undefined;
-  const label = active ? (
+  const label = fallbackSettled ? (
+    <span className="shrink-0 text-[11.5px] leading-none text-ink-faint">{t('subagentMemberUnknown')}</span>
+  ) : active ? (
     bgState.isBgCard ? (
       elapsed != null && elapsed >= 2000 ? (
         <span className="shrink-0 font-mono text-[10.5px] leading-none tabular-nums text-ink-faint">{fmtDurationShort(elapsed)}</span>
@@ -164,15 +170,20 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
         </button>
       )}
       <Collapsible open={open && expandable}>
+        {fallbackSettled && !showBgNotice && (
+          <div className="border-t border-line bg-bg-panel/60 px-3 py-2 text-[11.5px] leading-5 text-ink-soft">
+            {t('subagentFallbackSettled')}
+          </div>
+        )}
         {showBgNotice && (
           <div className="border-t border-line bg-bg-panel/60 px-3 py-2">
-            {(bgReceipt.isReceipt || !realOut) && (
+            {(fallbackSettled || bgReceipt.isReceipt || !realOut) && (
               <div className="text-[11.5px] leading-5 text-ink-soft">
-                {active ? t('shellBgRunningNote') : t('shellBgReceiptEmpty')}
+                {fallbackSettled ? t('subagentFallbackSettled') : active ? t('shellBgRunningNote') : t('shellBgReceiptEmpty')}
               </div>
             )}
             {bgReceipt.logPath && (
-              <div className={`${bgReceipt.isReceipt || !realOut ? 'mt-1 ' : ''}flex items-center gap-2 text-[11px] leading-5`}>
+              <div className={`${fallbackSettled || bgReceipt.isReceipt || !realOut ? 'mt-1 ' : ''}flex items-center gap-2 text-[11px] leading-5`}>
                 <span className="shrink-0 text-ink-faint">{t('shellLogLabel')}</span>
                 <span className="min-w-0 flex-1 truncate font-mono text-ink-soft">{bgReceipt.logPath}</span>
                 <Tip content={isCopied('log') ? t('copied') : t('shellCopyLog')}>

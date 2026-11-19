@@ -406,7 +406,9 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
 
     // 正常收尾不动视图：后台工作流可能仍在跑，真实终态由引擎帧驱动。
     const keep = fold([wfCard], { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, { ...ctx, aborted: false });
+    expect(keep[0]).toBe(wfCard);
     expect((keep[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.workflow?.status).toBe('in_progress');
+    expect((keep[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.bgFallbackSettled).toBeUndefined();
 
     // 迟到的引擎帧整对象覆盖视图 → 状态自愈（中止收口不是终局断言）。
     const wfCardContent = (wfCard as Extract<UnifiedMessage, { kind: 'tool_call' }>).content;
@@ -499,6 +501,12 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(split.status).toBe('completed');
     expect(split.content?.workflow?.status, '不得把已完成的 run 收成 canceled').toBe('completed');
     expect(split.content?.workflow?.phases[0]?.agents[0]?.state).toBe('done');
+
+    const splitError = fold([splitCard], { type: 'turn.ended', turnId: 1, stopReason: 'error' }, { ...ctx, aborted: true });
+    const errorCard = splitError[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(errorCard.status).toBe('completed');
+    expect(errorCard.content?.workflow?.status).toBe('completed');
+    expect(errorCard.content?.workflow?.phases[0]?.agents[0]?.state).toBe('done');
   });
 
   it('turn.ended 兜底收敛留痕：task 卡带兜底标；background 卡不带；后续引擎帧擦掉该标', () => {
@@ -541,6 +549,34 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     // 中止回合仍走 canceled（不因本次改动退化成「可能仍在跑」）
     const aborted = fold([card], { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' }, { ...ctx, aborted: true });
     expect(aborted[0]).toMatchObject({ status: 'canceled' });
+  });
+
+  it('turn.ended：Monitor 首条事件前也按跨回合任务豁免，不误写兜底标', () => {
+    const card = tool('m', 1, 'monitor-1', 'in_progress', {
+      toolName: 'Monitor',
+      content: { monitor: { kind: 'command', target: 'npm run dev', timeoutMs: 300_000 } },
+    });
+    const out = fold([card], { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, { ...ctx, aborted: false });
+    expect(out[0]).toBe(card);
+    expect((out[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.bgFallbackSettled).toBeUndefined();
+  });
+
+  it('turn.ended(error)：真实 Monitor 不被父回合错误伪取消，后续事件仍可恢复', () => {
+    const card = tool('m', 1, 'monitor-error', 'in_progress', {
+      toolName: 'Monitor',
+      content: { monitor: { kind: 'command', target: 'npm run dev', timeoutMs: 300_000 } },
+    });
+    const out = fold([card], { type: 'turn.ended', turnId: 1, stopReason: 'error' }, ctx);
+    expect(out[0]).toBe(card);
+    expect((out[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).status).toBe('in_progress');
+    expect((out[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.bgFallbackSettled).toBeUndefined();
+  });
+
+  it('turn.ended(error)：真实后台卡不被父回合错误伪取消', () => {
+    const card = tool('b', 1, 'background-error', 'in_progress', { content: { background: true } });
+    const out = fold([card], { type: 'turn.ended', turnId: 1, stopReason: 'error' }, ctx);
+    expect(out[0]).toBe(card);
+    expect((out[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).status).toBe('in_progress');
   });
 
   it('turn.ended：未答授权/提问卡标取消；error/background 无 showStats 不产统计行', () => {

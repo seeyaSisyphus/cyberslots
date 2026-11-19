@@ -124,6 +124,27 @@ describe('工具卡大正文按需拉取（defer）', () => {
     });
   });
 
+  it('兜底 ToolLine 仍先取回 deferred 正文，不被未知说明短路', async () => {
+    const el = await render(msg({ toolKind: 'other', status: 'in_progress', bgFallbackSettled: true, detailDeferred: true }));
+    await act(async () => {
+      cardButton(el)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-defer');
+    expect(el.textContent).toContain('BODY-HEAD');
+    expect(el.textContent).toContain('closed when the turn ended');
+  });
+
+  it('deferred 取回失败仍可展开兜底说明，不吞掉结果未知事实', async () => {
+    loadMessageBody.mockImplementation(async () => false);
+    const el = await render(msg({ toolKind: 'other', status: 'in_progress', bgFallbackSettled: true, detailDeferred: true }));
+    await act(async () => {
+      cardButton(el)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(loadMessageBody).toHaveBeenCalledTimes(1);
+    expect(el.textContent).toContain('closed when the turn ended');
+    expect(el.textContent).not.toContain('BODY-HEAD');
+  });
+
   it('旧协议（正文内联、无标记）：不触发按需拉取，展开即见全文（向后兼容）', async () => {
     const el = await render(msg({ detail: BODY }));
     expect(loadMessageBody).not.toHaveBeenCalled();

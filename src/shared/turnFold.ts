@@ -37,7 +37,8 @@
  */
 
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
-import { isResidentPresentation, joinsActivityGroup, toolPresentationOf } from './toolPresentation';
+import { isToolCallActive, type ToolCallActivityView } from './toolCallActivity';
+import { isResidentPresentation, joinsActivityGroup, toolPresentationOf, type ToolPresentationView } from './toolPresentation';
 
 export {
   agentMessageDetail,
@@ -71,6 +72,9 @@ export interface StreamMsg {
   toolName?: string;
   toolKind?: string;
   status?: string;
+  bgFallbackSettled?: boolean;
+  content?: ToolPresentationView['content'];
+  task?: ToolCallActivityView['task'];
   /** turn_end 的收尾方式：'cancelled'/'interrupted' = 用户主动停止（折叠门控与
    *  统计行「已停止」前缀的共用判据，见 isUserStoppedTurn）。 */
   stopReason?: string;
@@ -385,13 +389,13 @@ export function foldFinishedTurns<T extends StreamMsg>(
     if (it.type === 'tools') {
       // 组内有仍在跑的卡（异步后台工具跨回合执行）→ 整组不折叠，保住实时进度。
       // 泛型体内 EntryOf<AnyMsg> 无法静态收窄，收敛为运行时同口径的局部判定。
-      const entries = it.entries as ReadonlyArray<{ kind: string; status?: string }>;
-      return !entries.some((e) => e.kind === 'tool_call' && (e.status === 'in_progress' || e.status === 'pending'));
+      const entries = it.entries as ReadonlyArray<ToolCallActivityView & { kind: string }>;
+      return !entries.some((e) => e.kind === 'tool_call' && isToolCallActive(e));
     }
     const m = it.msg;
     // 仍在跑的子代理卡（claude 异步 Agent 跨回合执行是常态）不折叠 —— 折进
     // 「Worked for」会把卡内实时进度行藏起来，用户看不到它还在干活。
-    if (m.kind === 'tool_call' && (m.status === 'in_progress' || m.status === 'pending')) return false;
+    if (m.kind === 'tool_call' && isToolCallActive(m)) return false;
     // 常驻卡（压缩卡 / 技能提案卡）不折入 Worked for：折进去等于藏掉保存入口。
     // 判定只有 isResidentPresentation 一份，数据驱动形态（手机顶层 skillProposals）同源。
     if (m.kind === 'tool_call' && isResidentPresentation(toolPresentationOf(m))) {
@@ -553,7 +557,7 @@ export function foldFinishedTurns<T extends StreamMsg>(
         if (m.kind === 'text' && m.planDoc) return segment;
         if (m.kind === 'thinking' && m.streaming) return segment;
         if (m.kind === 'tool_call') {
-          if (m.status === 'in_progress' || m.status === 'pending') return segment;
+          if (isToolCallActive(m)) return segment;
           const presentation = toolPresentationOf(m);
           // compact 是纯记录卡（无交互入口），不阻断长链折叠；skillProposal
           // 仍有保存按钮，必须继续阻断。
@@ -561,8 +565,8 @@ export function foldFinishedTurns<T extends StreamMsg>(
           if (isResidentPresentation(presentation)) return segment;
         }
       } else if (it.type === 'tools') {
-        const entries = it.entries as ReadonlyArray<{ kind: string; status?: string }>;
-        if (entries.some((e) => e.kind === 'tool_call' && (e.status === 'in_progress' || e.status === 'pending'))) return segment;
+        const entries = it.entries as ReadonlyArray<ToolCallActivityView & { kind: string }>;
+        if (entries.some((e) => e.kind === 'tool_call' && isToolCallActive(e))) return segment;
       }
     }
 
@@ -687,7 +691,7 @@ function applyTailHold<T extends StreamMsg>(
 
 /**
  * 流尾是否有可见进行态（同桌面 hasVisibleActivity）：有则 Working… 指示器
- * 静默，避免同词重复。倒扫遇 turn_end 封闭该回合；user 气泡即止。
+ * 静默，避免同词重复。带 bgFallbackSettled 的兜底卡不算可见活动。倒扫遇 turn_end 封闭该回合；user 气泡即止。
  * 与渲染管线两条同规约定（违反即「指示器静默但画面全空」）：
  *  ① todo 工具行不渲染（buildStream 同规）→ 不算可见活动；
  *  ② 已被 turn_end 封闭的「代」折进 Worked 行不可见（foldFinishedTurns 同规）。
@@ -704,7 +708,7 @@ export function hasVisibleActivity<T extends StreamMsg>(messages: T[]): boolean 
     if (m.kind === 'user') return false;
     if (m.kind === 'tool_call' && (m.toolName ?? '').toLowerCase().includes('todo')) continue;
     if ((m.kind === 'thinking' || m.kind === 'text') && m.streaming) return true;
-    if (m.kind === 'tool_call' && (m.status === 'in_progress' || m.status === 'pending')) return true;
+    if (m.kind === 'tool_call' && isToolCallActive(m)) return true;
     if ((m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined) return true;
   }
   return false;

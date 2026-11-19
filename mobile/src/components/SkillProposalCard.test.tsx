@@ -144,6 +144,13 @@ afterEach(async () => {
 });
 
 describe('SkillProposalCard（移动端）', () => {
+  it('重启兜底提案卡显示状态未知，不再显示加载中', async () => {
+    const el = await render(msg([], { status: 'in_progress', bgFallbackSettled: true }));
+    expect(el.textContent).toContain('状态未知');
+    expect(el.textContent).not.toContain('正在生成提案');
+    expect(el.querySelector('svg[aria-label="loading"]')).toBeNull();
+  });
+
   it('列表渲染提案，保存只传定位信息（messageId + index）', async () => {
     const el = await render(msg([item()]));
     expect(el.textContent).toContain('技能提案');

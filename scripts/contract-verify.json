@@ -2654,6 +2654,23 @@
         "src/main/engine/session/sessionSubagentCoordinator.ts",
         "src/shared/engineCapabilities.ts"
       ]
+    },
+    "635": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/toolCallActivity.test.ts",
+        "src/shared/messageFold.test.ts",
+        "src/renderer/src/components/WorkflowCard.execModal.test.tsx",
+        "mobile/src/components/TurnParts.workflowCard.test.tsx"
+      ],
+      "owner": [
+        "src/shared/toolCallActivity.ts",
+        "src/shared/messageFoldHelpers.ts",
+        "src/shared/backgroundRailState.ts",
+        "src/shared/workflowRailState.ts",
+        "src/renderer/src/components/ExecTranscriptModalHost.tsx",
+        "mobile/src/components/TurnParts.tsx"
+      ]
     }
   }
 }

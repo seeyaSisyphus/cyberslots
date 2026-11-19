@@ -11,6 +11,7 @@
  */
 
 import type { ToolCallStatus, WorkflowRunView } from './types';
+import { hasToolCallFallbackSettled } from './toolCallActivity';
 import { isWorkflowStatusActive } from './workflowStatus';
 
 export interface WorkflowRailState {
@@ -43,6 +44,7 @@ export interface WorkflowCandidateMessage {
   toolKind?: string;
   toolName?: string;
   status?: ToolCallStatus;
+  bgFallbackSettled?: boolean;
   createdAt?: number;
   durationMs?: number;
   content?: { workflow?: WorkflowRunView };
@@ -50,7 +52,7 @@ export interface WorkflowCandidateMessage {
 }
 
 function extractWorkflowInfo(msg: WorkflowCandidateMessage): WorkflowRailItem | undefined {
-  if (msg.kind !== 'tool_call' || !msg.id) return undefined;
+  if (msg.kind !== 'tool_call' || !msg.id || hasToolCallFallbackSettled(msg)) return undefined;
   if (msg.toolKind !== 'workflow' && msg.toolName?.toLowerCase() !== 'workflow') {
     return undefined;
   }

@@ -27,7 +27,7 @@ export interface ShellBackgroundReceiptInfo {
 }
 
 export interface ShellBackgroundCardState {
-  /** 是否处于可跟踪的后台运行中（`active && background === true`）。 */
+  /** 是否处于可跟踪的后台运行中（`active && background === true && !fallbackSettled`）。 */
   isBgRunning: boolean;
   /** 是否带有无终态回执标记（`receipt === true`）。 */
   isDispatched: boolean;
@@ -139,12 +139,13 @@ export function resolveShellBackgroundState(input: {
   active: boolean;
   background?: boolean;
   receipt?: boolean;
+  fallbackSettled?: boolean;
 }): ShellBackgroundCardState {
-  const isBgRunning = input.active && input.background === true;
+  const isBgRunning = input.active && input.fallbackSettled !== true && input.background === true;
   const isDispatched = input.receipt === true;
   return {
     isBgRunning,
     isDispatched,
-    isBgCard: isBgRunning || isDispatched,
+    isBgCard: ((input.active || input.fallbackSettled === true) && input.background === true) || isDispatched,
   };
 }

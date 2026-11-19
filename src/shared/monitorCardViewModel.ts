@@ -3,17 +3,22 @@
  *
  * 桌面在 running 态缺失 elapsedMs 时允许用本机 `startedAt` 外推；
  * 移动端因主机/手机可能存在时钟差，必须省略 `localStartedAt`（只采信主进程算好的 elapsedMs / durationMs）。
+ * `fallbackSettled` 表示重启/回合末未收到终态：显示状态未知，不再按活跃任务外推耗时。
  */
+
+import { isToolCallActive } from './toolCallActivity';
 
 export type MonitorStatusKey =
   | 'bgMonitorWatching'
   | 'bgMonitorTimedOut'
   | 'bgMonitorCanceled'
   | 'bgMonitorFailed'
-  | 'bgMonitorDone';
+  | 'bgMonitorDone'
+  | 'subagentMemberUnknown';
 
 export interface DeriveMonitorCardInput {
   status?: string;
+  fallbackSettled?: boolean;
   timedOut?: boolean;
   elapsedMs?: number;
   durationMs?: number;
@@ -31,19 +36,21 @@ export interface MonitorCardViewModel {
 }
 
 export function deriveMonitorCardViewModel(input: DeriveMonitorCardInput): MonitorCardViewModel {
-  const { status, timedOut, elapsedMs, durationMs, localStartedAt, now } = input;
-  const active = status === 'in_progress' || status === 'pending';
+  const { status, fallbackSettled, timedOut, elapsedMs, durationMs, localStartedAt, now } = input;
+  const active = isToolCallActive({ status, bgFallbackSettled: fallbackSettled });
   const failed = status === 'failed';
   const canceled = status === 'canceled';
   const statusKey: MonitorStatusKey = active
     ? 'bgMonitorWatching'
-    : timedOut
-      ? 'bgMonitorTimedOut'
-      : canceled
-        ? 'bgMonitorCanceled'
-        : failed
-          ? 'bgMonitorFailed'
-          : 'bgMonitorDone';
+    : (status === 'in_progress' || status === 'pending') && fallbackSettled
+      ? 'subagentMemberUnknown'
+      : timedOut
+        ? 'bgMonitorTimedOut'
+        : canceled
+          ? 'bgMonitorCanceled'
+          : failed
+            ? 'bgMonitorFailed'
+            : 'bgMonitorDone';
   const elapsed =
     elapsedMs ??
     (active && localStartedAt != null ? (now ?? Date.now()) - localStartedAt : undefined) ??

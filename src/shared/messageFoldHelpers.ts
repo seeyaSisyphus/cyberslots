@@ -475,12 +475,17 @@ export function foldTurnEndedEvent(
       )
     ) {
       const elapsed = m.durationMs ?? Math.max(0, now - m.createdAt);
+      if (m.content?.workflow && event.stopReason === 'error' && isTerminalToolStatus(m.status)) {
+        const healed = healWorkflowCardMessage(m);
+        if (healed) return healed;
+      }
+      if ((m.content?.background || m.content?.monitor || m.content?.workflow) && event.stopReason === 'error') return m;
       if (ctx?.aborted) {
         const nextStatus = m.status === 'in_progress' || m.status === 'pending' ? 'canceled' as const : m.status;
         const aborted = { ...m, status: nextStatus, durationMs: elapsed };
         return healWorkflowCardMessage(aborted) ?? aborted;
       }
-      if (m.content?.background) return m;
+      if (m.content?.background || m.content?.monitor || m.content?.workflow) return m;
       if (isTaskLikeToolCall(m)) {
         return {
           ...m,

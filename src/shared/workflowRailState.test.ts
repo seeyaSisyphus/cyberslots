@@ -53,6 +53,16 @@ function mobileMsg(id: string, status: ToolCallStatus, createdAt: number): Unifi
   } as unknown as UnifiedMessage;
 }
 
+describe('workflowRailState · 重启兜底卡', () => {
+  it('兜底 Workflow 不占据运行中 Rail；真实 Workflow 保持运行', () => {
+    const recovered = desktopMsg('old', 'in_progress', 100);
+    if (recovered.kind !== 'tool_call') throw new Error('kind mismatch');
+    recovered.content = { ...recovered.content, bgFallbackSettled: true };
+    expect(computeWorkflowRailState([recovered])).toBeNull();
+    expect(computeWorkflowRailState([desktopMsg('live', 'in_progress', 100)])?.selectedMessageId).toBe('live');
+  });
+});
+
 /** 消息状态与聚合视图状态分叉（历史折叠缺口：卡已收口，视图仍停在在途）。 */
 function divergentMsg(
   id: string,

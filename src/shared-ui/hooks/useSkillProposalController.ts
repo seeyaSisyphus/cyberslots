@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { SKILL_TARGET_IDS } from '@shared/extensionRegistry';
+import { isToolCallActive } from '@shared/toolCallActivity';
 import type {
   SkillProposalItemStatus,
   SkillProposalSaveRequest,
@@ -140,6 +141,7 @@ export interface UseSkillProposalControllerOptions<TItem extends SkillProposalBa
   readonly sessionId: string;
   readonly messageId: string;
   readonly msgStatus: string;
+  readonly fallbackSettled?: boolean;
   readonly readOnly: boolean;
   readonly hasSession?: boolean;
   readonly labels: SkillProposalLabels;
@@ -157,6 +159,7 @@ export function useSkillProposalController<TItem extends SkillProposalBaseItem>(
   sessionId,
   messageId,
   msgStatus,
+  fallbackSettled,
   readOnly,
   hasSession = Boolean(sessionId),
   labels,
@@ -189,7 +192,7 @@ export function useSkillProposalController<TItem extends SkillProposalBaseItem>(
   const cbRef = useRef({ fetchStatus, saveProposal, labels, onArm, onSaveConfirm, onSaveSuccess, onSaveError });
   cbRef.current = { fetchStatus, saveProposal, labels, onArm, onSaveConfirm, onSaveSuccess, onSaveError };
 
-  const active = msgStatus === 'pending' || msgStatus === 'in_progress';
+  const active = isToolCallActive({ status: msgStatus, bgFallbackSettled: fallbackSettled });
   const failed = msgStatus === 'failed';
   const canceled = msgStatus === 'canceled';
 

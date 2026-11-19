@@ -15,6 +15,7 @@ import { fmtDurationShort, fmtInt, fmtTokens } from '@shared/format';
 import { CircleAlert, CircleCheck, Infinity } from 'lucide-react';
 import { TASK_EXEC_BADGE_KEYS } from '@shared/taskExecBadge';
 import { deriveTaskCardViewModel } from '@shared/taskCardViewModel';
+import { hasToolCallFallbackSettled, isToolCallActive } from '@shared/toolCallActivity';
 import {
   WORKFLOW_OUTCOME_KEYS,
   type WorkflowOutcomeSegment,
@@ -142,11 +143,13 @@ export function WorkflowCard({
   );
   // 在途判据与状态语义一律走共享访问器：叠加层（session.taskProgress 300ms 增量推送）与
   // 主消息同步按单调进度合并，不因 refetch 竞态回退（契约 202/206）。
-  const { status: wfStatus, workflow: wf, active } = resolveEffectiveWorkflowState({
+  const { status: wfStatus, workflow: wf, active: wfRawActive } = resolveEffectiveWorkflowState({
     msgStatus: msg.status,
     workflow: msg.workflow,
     overlay,
   });
+  const wfFallbackSettled = hasToolCallFallbackSettled(msg);
+  const active = wfRawActive && !wfFallbackSettled;
   const phases = wf?.phases ?? [];
   const usage = wf?.usage;
   /** 揭示条 id（`aria-controls` 指向它）。按消息 id 派生 —— 同会话内消息 id 唯一。 */
@@ -184,6 +187,7 @@ export function WorkflowCard({
   } = deriveWorkflowCardViewModel({
     status: wfStatus,
     active,
+    fallbackSettled: wfFallbackSettled,
     open,
     cardState,
     agentsTotal: wf?.agentsTotal,
@@ -213,7 +217,7 @@ export function WorkflowCard({
 
   // 运行态不出文字（星轨即信号，见卡头注释），故本式只在终态被求值。
   // 状态词由共享件给键：proposed 是「排队中」而不是旧三元的「已完成」。
-  const statusText = t(statusLabelKey);
+  const statusText = wfFallbackSettled ? t('subagentMemberUnknown') : t(statusLabelKey);
   // 子代理执行过程：按 (msg.id, agentId) 经 RPC 按需拉取，复用 SubagentTranscriptSheet（契约 150）。
   // 运行中 3s 轮询（转录文件流式追加），成员或 run 任一终态即停表；**拉取异常（unavailable）
   // 不再续排** —— 永久性失败（如守卫拒绝）会让轮询每 3s 必败空转，关掉抽屉重开即可重试。
@@ -633,7 +637,8 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     bodyProgress: body?.progress,
     overlay,
   });
-  const active = effective.active;
+  const active = isToolCallActive({ status: effective.status, bgFallbackSettled: msg.bgFallbackSettled, task: taskView });
+  const fallbackSettled = hasToolCallFallbackSettled({ bgFallbackSettled: msg.bgFallbackSettled, task: taskView });
   const failed = effective.status === 'failed';
   const canceled = effective.status === 'canceled';
   const sub = taskView?.subagent;
@@ -722,7 +727,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     receipt: taskView?.receipt,
     background: taskView?.background,
     bgTracking: taskView?.bgTracking,
-    bgFallbackSettled: taskView?.bgFallbackSettled,
+    bgFallbackSettled: fallbackSettled,
     taskPrompt: taskView?.taskPrompt,
     taskPromptMissing: taskView?.taskPromptMissing,
     summary,
@@ -847,7 +852,9 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
               {taskCardTitle({ members: legacyMembers, title: msg.title, fallbackTitle: t('subagentTask') })}
             </span>
-            {failed ? (
+            {fallbackSettled ? (
+              <span className="shrink-0 text-[11px] text-ink-faint">{t('subagentMemberUnknown')}</span>
+            ) : failed ? (
               <span className="shrink-0 text-[11px] font-medium text-err">Failed</span>
             ) : canceled ? (
               <span className="shrink-0 text-[11px] text-ink-faint">Canceled</span>
@@ -952,7 +959,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             {taskView?.bgTracking === 'detached' && (
               <p className="px-3 pt-2 pb-2.5 text-[11px] leading-5 text-ink-faint">{t('subagentDetachedNote')}</p>
             )}
-            {taskView?.bgFallbackSettled && (
+            {fallbackSettled && (
               <p className="px-3 pt-2 pb-2.5 text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>
             )}
             <TaskLegacyMembers
@@ -989,7 +996,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           <p className="px-3 pt-2 pb-2.5 text-[11px] leading-5 text-ink-faint">{t('subagentDetachedNote')}</p>
         )}
         {/* 兜底收尾（引擎自始至终没给终态）：与桌面同键同文案。 */}
-        {taskView?.bgFallbackSettled && (
+        {fallbackSettled && (
           <p className="px-3 pt-2 pb-2.5 text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>
         )}
         {statsMissing && (

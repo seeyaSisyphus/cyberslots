@@ -911,6 +911,28 @@ describe('手机端工作流卡：执行过程轮询停表（run 终态兜底）
     return btn as HTMLButtonElement;
   }
 
+  it('重启兜底 Workflow：卡面未知、无星轨，执行过程首拉后停表', async () => {
+    vi.useFakeTimers();
+    wfPull.calls = 0;
+    root = createRoot(host);
+    await act(async () => {
+      root.render(<ToolStandalone msg={{ ...WF, bgFallbackSettled: true }} />);
+    });
+    expect(host.textContent).toContain('状态未知');
+    expect(host.querySelector('.engine-orbit-ring')).toBeNull();
+    expect(host.querySelector('svg[aria-label="loading"]')).toBeNull();
+    await act(async () => {
+      ghostViewButton().dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    expect(wfPull.calls).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300_000);
+    });
+    await flush();
+    expect(wfPull.calls, '兜底 Workflow 不得继续轮询').toBe(1);
+  });
+
   it('成员卡在 running 但卡（run）已终态 → 首拉后不续排', async () => {
     vi.useFakeTimers();
     wfPull.calls = 0;

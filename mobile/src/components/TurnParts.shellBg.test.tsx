@@ -78,6 +78,42 @@ describe('手机端后台命令任务卡与回执清洗', () => {
     expect(el.textContent).not.toContain('后台');
   });
 
+  it('重启兜底收尾的后台命令卡不再显示运行中，展开后说明结果未知', async () => {
+    const el = await render(msg({ status: 'in_progress', background: true, bgFallbackSettled: true }));
+    expect(el.querySelector('[data-badge="shell-bg"]')).toBeNull();
+    expect(el.querySelector('.engine-orbit-ring')).toBeNull();
+    expect(el.textContent).toContain('状态未知');
+    await expand(el);
+    expect(el.textContent).toContain('已按回合结束兜底收尾');
+  });
+
+  it('重启 Monitor 显示状态未知并停止 spinner；真实 Monitor 保持监控中', async () => {
+    const monitor = {
+      kind: 'command' as const,
+      target: 'npm run dev',
+      timeoutMs: 300_000,
+    };
+    const recovered = await render(msg({ status: 'in_progress', toolName: 'Monitor', monitor, bgFallbackSettled: true }));
+    expect(recovered.textContent).toContain('状态未知');
+    expect(recovered.querySelector('svg[aria-label="loading"]')).toBeNull();
+    await expand(recovered);
+    expect(recovered.textContent).toContain('已按回合结束兜底收尾');
+
+    const live = await render(msg({ status: 'in_progress', toolName: 'Monitor', monitor: { ...monitor, elapsedMs: 4_321 } }));
+    expect(live.textContent).toContain('监控中');
+    expect(live.textContent).toContain('4.3s');
+    expect(live.textContent).not.toContain('状态未知');
+    expect(live.querySelector('svg[aria-label="loading"]')).not.toBeNull();
+  });
+
+  it('兜底的 other 工具行显示状态未知，空正文也可展开说明', async () => {
+    const el = await render(msg({ toolKind: 'other', status: 'in_progress', bgFallbackSettled: true }));
+    expect(el.textContent).toContain('状态未知');
+    expect(el.querySelector('svg[aria-label="loading"]')).toBeNull();
+    await expand(el);
+    expect(el.textContent).toContain('已按回合结束兜底收尾');
+  });
+
   it('无标记 → 普通单行命令卡，不渲染后台与派发微标', async () => {
     const el = await render(msg({}));
     expect(el.querySelector('[data-badge="shell-bg"]')).toBeNull();

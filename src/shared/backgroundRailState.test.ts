@@ -165,6 +165,34 @@ describe('computeBackgroundRailState', () => {
     expect(computeBackgroundRailState([])).toBeNull();
   });
 
+  it('重启兜底收尾的后台卡不再进入 rail，真实在途卡仍保留', () => {
+    const state = computeBackgroundRailState([
+      {
+        kind: 'tool_call',
+        id: 'desktop-settled',
+        toolKind: 'execute',
+        status: 'in_progress',
+        content: { background: true, bgFallbackSettled: true },
+      },
+      {
+        kind: 'tool_call',
+        id: 'mobile-settled',
+        toolKind: 'execute',
+        status: 'in_progress',
+        background: true,
+        bgFallbackSettled: true,
+      },
+      {
+        kind: 'tool_call',
+        id: 'live',
+        toolKind: 'execute',
+        status: 'in_progress',
+        content: { background: true },
+      },
+    ]);
+    expect(state?.tasks.map((task) => task.messageId)).toEqual(['live']);
+  });
+
   it('多任务按创建时间排序，默认选最新', () => {
     const state = computeBackgroundRailState([
       {

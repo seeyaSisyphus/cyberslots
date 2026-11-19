@@ -116,6 +116,7 @@ export function shouldShowWorkflowSweep(params: {
 export interface DeriveWorkflowCardViewModelInput {
   readonly status: string;
   readonly active: boolean;
+  readonly fallbackSettled?: boolean;
   readonly open: boolean;
   readonly cardState: WorkflowCardExpansion;
   readonly agentsTotal?: number;
@@ -156,7 +157,7 @@ export function deriveWorkflowCardViewModel(input: DeriveWorkflowCardViewModelIn
     input.agentsDone ??
     input.phases.reduce((sum, phase) => sum + countDoneAgentsInPhase(phase), 0);
   const descText = input.description?.trim() || undefined;
-  const statusTone = workflowStatusTone(input.status);
+  const statusTone = input.fallbackSettled ? 'neutral' : workflowStatusTone(input.status);
   const statusLabelKey = workflowStatusLabelKey(input.status);
   const summary = workflowSummaryRender({
     active: input.active,

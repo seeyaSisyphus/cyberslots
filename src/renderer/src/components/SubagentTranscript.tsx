@@ -218,6 +218,7 @@ export function SubagentTranscriptModal({
   title,
   name,
   status,
+  fallbackSettled = false,
   entries,
   closed,
   taskPrompt,
@@ -237,6 +238,7 @@ export function SubagentTranscriptModal({
   name?: string;
   /** 被查看子代理的实时状态：header 徽标的数据源（缺省不挂徽标，不猜状态）。 */
   status?: WorkflowAgentState;
+  fallbackSettled?: boolean;
   entries: readonly SubagentTranscriptEntry[];
   closed: boolean;
   /** 派发任务书 / 收卡摘要：放大视图里与卡片同款分段（任务在最前、结果摘要在最后）。 */
@@ -300,7 +302,11 @@ export function SubagentTranscriptModal({
           )}
           {/* 状态徽标贴 ✕ 左侧：用户报障「弹窗里看不出还在跑还是已经完了」——
               原先只能靠正文有没有 `Worked for` 反推（且终态折叠后连这点线索都收进了一行）。 */}
-          {status && <AgentStateBadge state={status} />}
+          {fallbackSettled ? (
+            <span className="shrink-0 text-[11px] text-ink-faint">{t('subagentMemberUnknown')}</span>
+          ) : (
+            status && <AgentStateBadge state={status} />
+          )}
           <button
             aria-label={t('close')}
             onClick={onClose}

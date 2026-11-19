@@ -560,7 +560,6 @@ function TaskForm({
   const availability = useChatStore((s) => s.engineAvailability);
   const sessions = useChatStore((s) => s.sessions);
   const dshDefaultPreset = useChatStore((s) => s.settings?.engineDefaults?.dsh?.agentPreset);
-  const engineDefaults = useChatStore((s) => s.settings?.engineDefaults);
   const engines = useEngineOrder();
   // 赛马配置同款目录数据源：引擎→模型→思考档位（懒加载 opencode/omp 目录）。
   const role = useEngineRoleSelection({ enabled: true, engines: [] });
@@ -606,7 +605,6 @@ function TaskForm({
     onChange,
     dshPresets,
     dshDefaultPreset,
-    engineDefaults,
     workspaces,
     archivedLookup: (id) => !!sessions.find((m) => m.id === id)?.archived,
     cronParallelConcurrency: cronConc,

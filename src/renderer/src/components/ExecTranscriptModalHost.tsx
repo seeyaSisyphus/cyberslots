@@ -23,6 +23,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SubagentTranscriptEntry, UnifiedMessage, WorkflowAgentState, WorkflowAgentTranscript } from '@shared/types';
 import { agentStateOfToolStatus } from '@shared/agentState';
 import { swarmMemberWorkflowState } from '@shared/swarmRail';
+import { hasToolCallFallbackSettled, isToolCallActive } from '@shared/toolCallActivity';
 import { shouldRenderSubagentResult, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
 import { useChatStore } from '../store/chatStore';
 import { useExecTranscriptStore } from '../store/execTranscriptStore';
@@ -72,7 +73,8 @@ export default function ExecTranscriptModalHost({
     [msg, agentId],
   );
   const state = agent?.state;
-  const cardActive = msg?.status === 'in_progress' || msg?.status === 'pending';
+  const cardActive = isToolCallActive(msg);
+  const fallbackSettled = hasToolCallFallbackSettled(msg);
   // task 卡的完整历史寻址键（首个成员；与卡上 sessionFile 同源）。workflow 卡沿用
   // store 里的 agentId。必须是原始字符串，不能把 msg 对象放进轮询 deps。
   const firstTranscriptId = msg?.content?.subagent?.transcriptIds?.[0];
@@ -258,7 +260,7 @@ export default function ExecTranscriptModalHost({
         // 引擎侧同级唯一子代理名（dsh catalog v3）：卡面与放大 header 的身份徽标。
         name: legacyBatch ? undefined : msg.content?.subagent?.name,
         // task 卡没有逐成员快照，但卡自身状态就是它的执行状态（同一套词汇）。
-        status: agentStateOfToolStatus(msg.status),
+        status: fallbackSettled ? undefined : agentStateOfToolStatus(msg.status),
         closed: !live,
         entries: full ?? liveEntries,
         taskPrompt: dataFor?.taskPrompt ?? (legacyBatch ? undefined : msg.content?.taskPrompt),
@@ -270,7 +272,7 @@ export default function ExecTranscriptModalHost({
     return {
       title: label,
       name: undefined,
-      status: state,
+      status: fallbackSettled ? undefined : state,
       closed: !live,
       entries: dataFor?.entries ?? [],
       taskPrompt: dataFor?.taskPrompt,
@@ -329,6 +331,7 @@ export default function ExecTranscriptModalHost({
       title={view.title}
       name={view.name}
       status={view.status}
+      fallbackSettled={fallbackSettled}
       entries={view.entries}
       closed={view.closed}
       taskPrompt={view.taskPrompt}

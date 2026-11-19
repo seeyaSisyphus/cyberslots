@@ -357,4 +357,32 @@ describe('RenderItemNode 透传 awaiting / bgActive 至驻留活动窗', () => {
     expect(host.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('awaiting');
     expect(host.textContent).toContain('Waiting for approval');
   });
+
+  it('兜底工具卡不再让驻留活动组显示 Running 或继续走表', async () => {
+    const msgs: RemoteMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: 'go', createdAt: 1000 },
+      {
+        kind: 'tool_call',
+        id: 't1',
+        turnId: 1,
+        title: 'npm test',
+        toolKind: 'execute',
+        toolName: 'bash',
+        status: 'in_progress',
+        elapsedMs: 4_321,
+        bgFallbackSettled: true,
+        createdAt: 1100,
+      },
+    ];
+    const groupItem = buildRenderItems(msgs, { turnActive: true }).find((it) => it.type === 'tools');
+    expect(groupItem?.type).toBe('tools');
+    if (!groupItem) return;
+    await act(async () => {
+      root.render(<RenderItemNode it={groupItem} ctx={makeCtx({ busy: true })} />);
+    });
+    expect(host.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('working');
+    expect(host.textContent).not.toContain('Running');
+    expect(host.textContent).not.toContain('Exploring');
+    expect(host.textContent).not.toContain('4.3s');
+  });
 });

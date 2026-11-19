@@ -101,4 +101,12 @@ describe('resolveShellBackgroundState', () => {
       isBgCard: false,
     });
   });
+
+  it('重启兜底收尾保留后台卡形态，但不再标为运行中', () => {
+    expect(resolveShellBackgroundState({ active: true, background: true, fallbackSettled: true })).toEqual({
+      isBgRunning: false,
+      isDispatched: false,
+      isBgCard: true,
+    });
+  });
 });

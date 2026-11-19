@@ -10,6 +10,7 @@ import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { editChangeCounts } from '@shared/editChangeCounts';
 import type { UnifiedMessage } from '@shared/types';
 import { isVirtualPath } from '@shared/virtualPath';
+import { isToolCallActive } from '@shared/toolCallActivity';
 import { useT } from '../../../i18n';
 import { useChatStore } from '../../../store/chatStore';
 import { BrandSpinner } from '../../brand';
@@ -31,12 +32,12 @@ import { Collapsible } from './Collapsible';
 export function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const active = isToolCallActive(msg);
   const proposed = msg.status === 'proposed';
   const c = msg.content;
   const fullPath = msg.locations?.[0] ?? msg.title;
   const file = fullPath.split(/[\\/]/).pop() ?? fullPath;
-  const hasDetail = !active && !!(c?.patch || c?.diff || c?.text);
+  const hasDetail = !active && !!(c?.patch || c?.diff || c?.text || c?.bgFallbackSettled);
   const counts = useMemo(() => (active ? null : editChangeCounts(c)), [active, c]);
   const isWork = useChatStore((s) => s.sessions.find((x) => x.id === sessionId)?.chatMode === 'work');
   // 变更面板打开目标：只信 locations / diff.path（title 可能是动作短语）；
@@ -95,6 +96,8 @@ export function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
               <BrandSpinner size={12} className="text-accent" />
               <span className="shrink-0 text-[12px] font-medium activity-text" data-text="Generating…">Generating…</span>
             </span>
+          ) : c?.bgFallbackSettled ? (
+            <span className="shrink-0 text-[12px] text-ink-faint">{t('subagentMemberUnknown')}</span>
           ) : proposed ? (
             <span className="shrink-0 self-center rounded-md bg-warn/10 px-1.5 py-0.5 text-[12px] font-medium leading-none text-warn">{t('previewPending')}</span>
           ) : msg.status === 'failed' ? (
@@ -115,6 +118,7 @@ export function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
       </Tip>
       <Collapsible open={open && hasDetail}>
         <div className="max-h-72 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
+          {c?.bgFallbackSettled && <p className="mb-2 text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>}
           {c?.patch ? (
             <PatchView patch={c.patch} />
           ) : c?.diff ? (

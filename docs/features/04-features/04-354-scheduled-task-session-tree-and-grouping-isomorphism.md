@@ -55,21 +55,12 @@
 
 ---
 
-## 2026-11-19 追加：绑定目标列表运行态引擎星轨（双端同构）
-
-- **诉求与根因**：用户要求「勾选绑定对话的列表，运行中的对话最好有星芒环绕引擎图标的效果。双端同构」。绑定目标列表此前只把引擎图标当静态身份标识，未像侧栏会话行与手机首页会话卡那样把运行态收敛到引擎图标位；同一运行态在不同列表表达不一致，属功能设计遗漏补齐。
-- **统一视觉（`src/shared-ui/components/PlanetOrbit.tsx`）**：桌面 `SessionPickerModal.tsx` / `CronSessionTreeRows.tsx` 与手机 `SessionPickerSheet.tsx` / `MobileCronTargetTree.tsx` 的引擎图标外层统一挂载共享 `PlanetOrbit`（`targetSize=14` / `orbitRadius=10` / `starSizes=[2.1,1.7,1.4]`），三颗星芒错峰公转，不改变树形导轨、复选框、行高与标题列布局。
-- **运行态判据**：`running`、真实投递在途、后台仍运行三类会话点亮星轨，空闲会话不显示。桌面读 `dispatching` + `useBackgroundRunningIds()`，手机读 `dispatching` + `digests[id].bg` + `bgActive/xagentActive`，均复用 `@shared/boardSessions.isBackgroundRunning` 门槛；不把 `starting` 冷启动误画成对话运行。
-- **验证**：桌面选择弹层 / 已绑定目标树与手机选择抽屉 / 已绑定目标树各新增运行态星轨用例，覆盖 `running` / `dispatching` / `background` 三类正例与 `idle` 反例；临时把渲染门禁改为 `false` 后四条用例精确转红，恢复即绿。定向相关套件 46 文件 / 216 例全绿，按契约 417 未跑全量。
-
----
-
 ## 验证与测试保障
 
 1. **自动化单测（定向 100% 通过）**：
    - 核心会话树逻辑：`src/shared/sessionTree.test.ts`（7 项全部通过）；
-   - 桌面端弹窗与行条：`src/renderer/src/components/cron/SessionPickerModal.test.tsx`（9 项通过）、`src/renderer/src/components/ScheduledView.boundTree.test.tsx`（5 项通过）；
-   - 移动端抽屉与树：`mobile/src/components/cron/SessionPickerSheet.test.tsx`（10 项通过）、`mobile/src/components/CronSheet.boundTree.test.tsx`（4 项通过）；
+   - 桌面端弹窗与行条：`src/renderer/src/components/cron/SessionPickerModal.test.tsx`（8 项通过）、`src/renderer/src/components/ScheduledView.boundTree.test.tsx`（3 项通过）；
+   - 移动端抽屉与树：`mobile/src/components/cron/SessionPickerSheet.test.tsx`（9 项通过）、`mobile/src/components/CronSheet.boundTree.test.tsx`（2 项通过）；
    - 侧栏与移动端首页扩展回归：53 个文件共 388 条测试用例全部绿灯。
 2. **静态门禁检查**：
    - `scope-guard`：声明改动面 17/17 全部合规通过；

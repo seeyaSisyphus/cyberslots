@@ -24,6 +24,7 @@ import { sanitizeXAgentSettings } from '@shared/xagent';
 import { RACE_DEFAULT_ROLES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
+import { isToolCallActive } from '@shared/toolCallActivity';
 import { toolPresentationOf } from '@shared/toolPresentation';
 import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { displayAttachmentName, isRemoteUploadPath } from '@shared/mobileAttachmentPolicy';
@@ -319,7 +320,7 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   // 实测子代理密集会话（2986 条 / 28.83MB）的 `progress.transcript` 单项 18.49MB ——
   // 是独立于工具 detail 的第二大贡献项，只修 detail 会让这类会话依旧慢。
   // 条数与内容都不截断（2026-09-23 原则不变），只把传输时机挪到用户展开时。
-  const deferred = raw.status !== 'pending' && raw.status !== 'in_progress';
+  const deferred = !isToolCallActive(raw);
   const eventsDeferred = deferred && eventsLength(c?.progress?.events) > REMOTE_BODY_INLINE_MAX;
   const tailDeferred = deferred && tailLength(c?.progress?.tail) > REMOTE_BODY_INLINE_MAX;
   const transcriptDeferred = deferred && transcriptLength(c?.progress?.transcript) > REMOTE_BODY_INLINE_MAX;
@@ -510,10 +511,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           locations: raw.locations,
           task: taskView,
           workflow: toRemoteWorkflowView(raw),
-          monitor: toRemoteMonitorView(
-            raw.content?.monitor,
-            raw.status === 'in_progress' || raw.status === 'pending',
-          ),
+          monitor: toRemoteMonitorView(raw.content?.monitor, isToolCallActive(raw)),
           changeKind: raw.content?.changeKind,
           additions,
           deletions,
@@ -534,6 +532,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           // 后台/派发回执标记：手机端 ShellCard 卡头据此显示 in background /
           // dispatched receipt（与桌面同构，见 04-45 §后台任务）。
           background: raw.content?.background,
+          bgFallbackSettled: raw.content?.bgFallbackSettled,
           receipt: raw.content?.receipt,
         });
         break;

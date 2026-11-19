@@ -147,7 +147,7 @@ export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
     case 'skillProposal':
       return <SkillProposalCard msg={msg} sessionId={sessionId} />;
     case 'compact':
-      return <CompactionCard title={msg.title} status={msg.status} />;
+      return <CompactionCard title={msg.title} status={msg.status} fallbackSettled={msg.content?.bgFallbackSettled} />;
     case 'task':
       return <TaskCard msg={msg} sessionId={sessionId} />;
     case 'edit':

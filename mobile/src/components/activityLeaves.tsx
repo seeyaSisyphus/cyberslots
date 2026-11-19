@@ -15,6 +15,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { agentMessageDetail, toolLabel } from '@shared/turnFold';
 import { fmtDurationShort } from '@shared/format';
 import { parseShellBackgroundReceipt, resolveShellBackgroundState } from '@shared/shellBackground';
+import { isToolCallActive } from '@shared/toolCallActivity';
 import { thinkingPreview } from '@shared/thinkingPreview';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
@@ -284,7 +285,8 @@ export function ThinkingBlock({
  *  花名册的展开入口在组终态后的摘要展开（`ToolSummary` → `ToolLine`），或该 line 工具
  *  单独成行时（`CollapsedRow`）。 */
 export function ToolRow({ msg, inWindow, repeat }: { msg: ToolCallMsg; inWindow?: boolean; repeat?: number }): JSX.Element {
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const t = useT();
+  const active = isToolCallActive(msg);
   const failed = msg.status === 'failed';
   const { verb, object } = toolLabel(msg);
   const hasObject = !!object && object !== verb;
@@ -313,6 +315,11 @@ export function ToolRow({ msg, inWindow, repeat }: { msg: ToolCallMsg; inWindow?
       {active && msg.elapsedMs != null && msg.elapsedMs >= 2000 && (
         <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums" style={{ color: 'color-mix(in srgb, var(--ink-faint) 80%, transparent)' }}>
           {fmtDurationShort(msg.elapsedMs)}
+        </span>
+      )}
+      {msg.bgFallbackSettled && (
+        <span className="shrink-0 text-[10.5px] leading-[20px]" style={{ color: 'var(--ink-faint)' }}>
+          {t('subagentMemberUnknown')}
         </span>
       )}
       {failed && (
@@ -345,7 +352,7 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
   const [open, setOpen] = useState(false);
   // 正文取回失败（detailDeferred 且 ensure() 返回 false）：行尾占位，点按重试。
   const [bodyError, setBodyError] = useState(false);
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const active = isToolCallActive(msg);
   const failed = msg.status === 'failed';
   const hasCustomBody = children != null;
   // 大正文未随帧时（detailDeferred）先按「有正文」渲染 chevron，点按取回后再展开。
@@ -366,7 +373,7 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
   const { verb, object } = toolLabel({ ...msg, detail: rawDetail });
   const hasObject = !!object && object !== verb;
   const effDetail = agentMessageDetail({ ...msg, detail: rawDetail }) ?? rawDetail;
-  const canExpand = hasCustomBody || hasBody(effDetail, msg.detailDeferred);
+  const canExpand = hasCustomBody || hasBody(effDetail, msg.detailDeferred) || msg.bgFallbackSettled === true;
   const matches = msg.matches;
   return (
     <div className="text-[13px]">
@@ -379,14 +386,14 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
             return;
           }
           // 已内联（或已取回）→ 直接开合；未取回 → 先取数、到位再开（避免展开区二次长高）。
-          if (open || effDetail) {
+          if (open || effDetail || (msg.bgFallbackSettled && !msg.detailDeferred)) {
             setOpen(!open);
             return;
           }
           setBodyError(false);
           void ensure().then((ok) => {
-            if (ok) setOpen(true);
-            else setBodyError(true);
+            if (ok || msg.bgFallbackSettled) setOpen(true);
+            if (!ok) setBodyError(true);
           });
         }}
         className={`flex w-full items-baseline gap-2 text-left ${canExpand ? '' : 'cursor-default'}`}
@@ -425,6 +432,11 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
             {fmtDurationShort(msg.elapsedMs)}
           </span>
         )}
+        {msg.bgFallbackSettled && (
+          <span className="shrink-0 text-[10.5px] leading-[20px]" style={{ color: 'var(--ink-faint)' }}>
+            {t('subagentMemberUnknown')}
+          </span>
+        )}
         {failed && (
           <span className="shrink-0 text-[10.5px] leading-[20px]" style={{ color: 'var(--err)' }}>
             failed
@@ -454,7 +466,15 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
           </span>
         )}
       </button>
-      <Collapsible open={open && (hasCustomBody || !!effDetail)}>
+      <Collapsible open={open && (hasCustomBody || !!effDetail || msg.bgFallbackSettled === true)}>
+        {msg.bgFallbackSettled && (
+          <p
+            className="ml-[6px] mt-1 border-l-2 pl-3.5 text-[11px] leading-5"
+            style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}
+          >
+            {t('subagentFallbackSettled')}
+          </p>
+        )}
         {hasCustomBody ? (
           children
         ) : (
@@ -480,7 +500,9 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const t = useT();
   const { isCopied, copy } = useCopyFeedback();
   const [open, setOpen] = useState(false);
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const fallbackSettled = msg.bgFallbackSettled === true;
+  const statusActive = msg.status === 'in_progress' || msg.status === 'pending';
+  const active = isToolCallActive(msg);
   // 大正文未随帧时（detailDeferred / commandDeferred）先按「有内容」渲染 chevron，
   // 点按取回全文后再展开（fetch-then-open，避免展开区二次长高）。
   const { body, loading, ensure } = useMessageBody(msg);
@@ -488,9 +510,10 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const exit = msg.exitCode;
   const rawCmd = msg.command ?? body?.command;
   const bgState = resolveShellBackgroundState({
-    active,
+    active: statusActive,
     background: msg.background,
     receipt: msg.receipt,
+    fallbackSettled,
   });
   const bgReceipt = useMemo(() => parseShellBackgroundReceipt(out), [out]);
   // 原始命令行（标题是清洗后的展示标签）：展开区先给命令原文、再给输出；缺省时回落回执里的描述命令。
@@ -500,7 +523,8 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const expandable =
     hasBody(cmd, msg.commandDeferred) ||
     hasBody(realOut, msg.detailDeferred) ||
-    showBgNotice;
+    showBgNotice ||
+    fallbackSettled;
   // 未随帧的字段是否仍未到手（取回成功后缓存命中，判据自然转假；注意按原始 cmd 判定防回落绕过按需拉取）。
   const deferredMissing = (!!msg.commandDeferred && rawCmd === undefined) || (!!msg.detailDeferred && out === undefined);
   const outRef = useRef<HTMLPreElement>(null);
@@ -518,10 +542,14 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       return;
     }
     void ensure().then((ok) => {
-      if (ok) setOpen(true);
+      if (ok || fallbackSettled) setOpen(true);
     });
   };
-  const statusNode = active ? (
+  const statusNode = fallbackSettled ? (
+    <span className="shrink-0 text-[11.5px] leading-none" style={{ color: 'var(--ink-faint)' }}>
+      {t('subagentMemberUnknown')}
+    </span>
+  ) : active ? (
     bgState.isBgCard ? (
       msg.elapsedMs != null && msg.elapsedMs >= 2000 ? (
         <span className="shrink-0 font-mono text-[10.5px] leading-none tabular-nums text-ink-faint">
@@ -650,15 +678,20 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         </button>
       )}
       <Collapsible open={open && expandable}>
+        {fallbackSettled && !showBgNotice && (
+          <div className="border-t border-line/60 bg-bg-panel/60 px-3 py-2 text-[11.5px] leading-5 text-ink-soft">
+            {t('subagentFallbackSettled')}
+          </div>
+        )}
         {showBgNotice && (
           <div className="border-t border-line/60 bg-bg-panel/60 px-3 py-2">
-            {(bgReceipt.isReceipt || !realOut) && (
+            {(fallbackSettled || bgReceipt.isReceipt || !realOut) && (
               <div className="text-[11.5px] leading-5 text-ink-soft">
-                {active ? t('shellBgRunningNote') : t('shellBgReceiptEmpty')}
+                {fallbackSettled ? t('subagentFallbackSettled') : active ? t('shellBgRunningNote') : t('shellBgReceiptEmpty')}
               </div>
             )}
             {bgReceipt.logPath && (
-              <div className={`${bgReceipt.isReceipt || !realOut ? 'mt-1 ' : ''}flex items-center gap-2 text-[11px] leading-5`}>
+              <div className={`${fallbackSettled || bgReceipt.isReceipt || !realOut ? 'mt-1 ' : ''}flex items-center gap-2 text-[11px] leading-5`}>
                 <span className="shrink-0 text-ink-faint">{t('shellLogLabel')}</span>
                 <span className="min-w-0 flex-1 truncate font-mono text-ink-soft">
                   {bgReceipt.logPath}

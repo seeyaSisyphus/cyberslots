@@ -134,7 +134,7 @@ export function MessageBubble({
       // ToolStandalone（呈现分类唯一真源 @shared/toolPresentation），此处不可达。
       // 仅防漏网，**禁止**在这里扩展新的分类或卡片分派。
       if (msg.toolKind === 'compact' || isCompactionTitle(msg.title)) {
-        return <CompactionCard title={msg.title} status={msg.status} />;
+        return <CompactionCard title={msg.title} status={msg.status} fallbackSettled={msg.bgFallbackSettled} />;
       }
       const color =
         msg.status === 'completed' ? 'var(--ok)' : msg.status === 'failed' || msg.status === 'canceled' ? 'var(--err)' : 'var(--warn)';

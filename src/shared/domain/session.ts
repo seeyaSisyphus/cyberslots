@@ -445,9 +445,9 @@ export interface ToolCallContent {
    *  绝不让它看起来「会等到结果」。与 receipt 正交：receipt 说这段文字是什么，
    *  本字段说这个任务能不能被跟踪。 */
   bgTracking?: 'live' | 'detached';
-  /** 兜底收尾标记（跨引擎通用，**不是引擎事实**）：回合结束时本应用按「回合结束」把
-   *  这张卡收敛成完成（引擎自始至终没给终态），卡面据此如实说明「可能仍在引擎侧继续」。
-   *  仅由 @shared/messageFold 的 turn.ended 兜底支路写入；任何后续引擎帧到达即擦除。 */
+  /** 兜底收尾标记（跨引擎通用，**不是引擎事实**）：回合正常收尾或重启恢复时，本应用
+   *  仍未收到工具终态；卡面据此停止实时运行表达并说明「可能仍在引擎侧继续」，不伪造结局。
+   *  由 @shared/messageFold 与加载期 historyRecovery 写入；任何后续引擎帧到达即擦除。 */
   bgFallbackSettled?: boolean;
   /** 派发回执标记（跨引擎通用）：卡上 text 是后台派发的回执而非执行结果
    *  （后台 Agent/task 调用立即返回的 ack），UI 以「派发回执」标签正名。

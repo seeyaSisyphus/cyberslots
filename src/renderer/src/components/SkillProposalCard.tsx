@@ -172,6 +172,7 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
     sessionId,
     messageId: msg.id,
     msgStatus: msg.status,
+    fallbackSettled: msg.content?.bgFallbackSettled,
     readOnly: raceLane,
     hasSession: true,
     labels,
@@ -241,6 +242,7 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
               {headerChip.text}
             </span>
           )}
+          {msg.content?.bgFallbackSettled && <span className="shrink-0 text-[10.5px] text-ink-faint">{t('subagentMemberUnknown')}</span>}
           {failed && <span className="shrink-0 text-[10.5px] text-err">{t('skillProposalFailed')}</span>}
           {canceled && <span className="shrink-0 text-[10.5px] text-ink-faint">{t('skillProposalCanceled')}</span>}
         </button>

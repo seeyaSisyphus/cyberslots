@@ -39,6 +39,7 @@ import {
   type StreamItemOf,
 } from '@shared/turnFold';
 import { buildRenderItems } from '@shared/streamItems';
+import { isToolCallActive } from '@shared/toolCallActivity';
 import {
   activityCategoryOf,
   activityLeadKind,
@@ -313,7 +314,7 @@ function ToolGroup({
 }): JSX.Element {
   const tools = entries.filter((e): e is ToolMsg => e.kind === 'tool_call');
   const active = entries.some((e) =>
-    e.kind === 'tool_call' ? e.status === 'in_progress' || e.status === 'pending' : e.streaming,
+    e.kind === 'tool_call' ? isToolCallActive(e) : e.streaming,
   );
   // 活动窗展开条件 = 组内有真实在途条目 **或** 该组仍驻留在流尾（holdOpen）。
   // 后者跨越工具间隙保持展开，连续工具直接续写同一组；永久后继到达时由

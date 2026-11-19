@@ -30,6 +30,7 @@ import {
   type ActivityWindowHeaderState,
 } from '@shared/toolPresentation';
 import { WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
+import { isToolCallActive } from '@shared/toolCallActivity';
 import { fmtElapsed } from '@shared/format';
 import type { RemoteMessage } from '../rpc/protocol';
 import { haptics } from '../services/haptics';
@@ -83,7 +84,7 @@ export function ActivityGroup({
 }): JSX.Element {
   const tools = group.entries.filter((e): e is ToolCallMsg => e.kind === 'tool_call');
   const active = group.entries.some((e) =>
-    e.kind === 'tool_call' ? e.status === 'in_progress' || e.status === 'pending' : e.streaming,
+    e.kind === 'tool_call' ? isToolCallActive(e) : e.streaming,
   );
   const windowOpen = active || holdOpen;
 

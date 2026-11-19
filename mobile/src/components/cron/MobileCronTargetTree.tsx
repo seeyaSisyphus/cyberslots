@@ -11,15 +11,11 @@
 import { useMemo, useState, type MouseEvent } from 'react';
 import { ChevronRight, Folder, Layers, MessageSquare, X } from 'lucide-react';
 
-import { isBackgroundRunning } from '@shared/boardSessions';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import type { EngineId, RemoteWorkspaceEntry, SessionSummary } from '../../rpc/protocol';
 import { useT } from '../../i18n';
 import { groupSessionsByProject } from '../../pages/projectGroups';
-import { useRemoteStore } from '../../store/remoteStore';
-import { useMobileXAgentStore } from '../../store/xagentRemoteActions';
 import { EngineIcon } from '../EngineIcon';
-import { PlanetOrbit } from '../PlanetOrbit';
 import {
   CompactBranchRail,
   CompactParentDownLine,
@@ -63,9 +59,6 @@ export function MobileCronTargetTree({
   onRemove: (id: string) => void;
 }): JSX.Element | null {
   const t = useT();
-  const dispatching = useRemoteStore((s) => s.dispatching);
-  const digests = useRemoteStore((s) => s.digests);
-  const parentSignals = useMobileXAgentStore((s) => s.parentSignals);
   const [collapsedBranches, setCollapsedBranches] = useState<Set<string>>(() => new Set());
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
 
@@ -160,17 +153,6 @@ export function MobileCronTargetTree({
               <div className="mt-1 space-y-0.5">
                 {visibleRows.map((row, idx) => {
                   const m = row.session;
-                  const isDispatching = Boolean(dispatching[m.id]);
-                  const digest = digests[m.id];
-                  const running =
-                    m.status === 'running' ||
-                    isDispatching ||
-                    isBackgroundRunning(
-                      m.status,
-                      digest?.bg,
-                      isDispatching,
-                      Boolean(digest?.bgActive || parentSignals[m.id]?.active),
-                    );
                   const isSwitched = Boolean(
                     row.isBranch && row.parentEngine && row.parentEngine !== m.engine,
                   );
@@ -217,20 +199,14 @@ export function MobileCronTargetTree({
                           />
                         </button>
                       ) : (
-                        <span className="relative flex h-4 w-4 shrink-0 items-center justify-center self-center">
+                        <span className="flex h-4 w-4 shrink-0 items-center justify-center self-center">
                           <EngineIcon engine={m.engine} size={14} />
-                          {running && (
-                            <PlanetOrbit targetSize={14} orbitRadius={10} starSizes={[2.1, 1.7, 1.4]} />
-                          )}
                         </span>
                       )}
 
                       {row.hasChildren && (
-                        <span className="relative flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center">
+                        <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center">
                           <EngineIcon engine={m.engine} size={14} />
-                          {running && (
-                            <PlanetOrbit targetSize={14} orbitRadius={10} starSizes={[2.1, 1.7, 1.4]} />
-                          )}
                         </span>
                       )}
 

@@ -135,7 +135,8 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   // 再看到整页上移。这里在点击瞬间记下「当时是否贴底」，并由 useLayoutEffect 在
   // DOM 提交后、绘制前同步补到新底部 —— 中间态不绘制（契约 201 同精神）。
   const wf = msg.content?.workflow;
-  const active = isWorkflowStatusActive(msg.status);
+  const active = isWorkflowStatusActive(msg.status) && msg.content?.bgFallbackSettled !== true;
+  const fallbackSettled = msg.content?.bgFallbackSettled === true;
   const phases = wf?.phases ?? [];
   const usage = wf?.usage;
   // 1s 走针（契约 273 同口径，与赛马 rail 的每秒走针一致）：**仅运行态挂定时器**、终态不跑，
@@ -171,6 +172,7 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   } = deriveWorkflowCardViewModel({
     status: msg.status,
     active,
+    fallbackSettled,
     open,
     cardState,
     agentsTotal: wf?.agentsTotal,
@@ -206,7 +208,7 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   const openExec = (agentId: string, label: string): void =>
     openExecTranscript({ sessionId, msgId: msg.id, kind: 'workflow', agentId, label });
   // 运行态不出文字（星轨即信号，见卡头注释），故本式只在终态被求值。
-  const statusText = t(statusLabelKey);
+  const statusText = fallbackSettled ? t('subagentMemberUnknown') : t(statusLabelKey);
 
   return (
     <div
@@ -514,7 +516,7 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
                       >
                         {/* 状态图标（14px 定宽插槽） */}
                         <RowIconSlot className="text-ink-faint">
-                          {agent.state === 'running' ? (
+                          {active && agent.state === 'running' ? (
                             <BrandSpinner size={11} className="text-accent" />
                           ) : agent.state === 'done' ? (
                             <CircleCheck size={11} className="text-ink-faint" />
@@ -531,7 +533,7 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
                             {agent.label}
                           </span>
                           {/* 运行中「当前工具」实时信号：给予充裕的展开空间与轻量中性底衬，与名称清晰分区 */}
-                          {agent.state === 'running' && agent.lastToolSummary && (
+                          {active && agent.state === 'running' && agent.lastToolSummary && (
                             <span
                               className="hidden min-w-0 max-w-[260px] truncate font-mono text-[9.5px] text-ink-faint/90 bg-bg-active/60 rounded px-1.5 py-0.5 md:inline"
                             >

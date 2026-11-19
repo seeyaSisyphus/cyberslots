@@ -54,7 +54,7 @@ export const WorkflowAgentRow = memo(function WorkflowAgentRow({
               min-h-5 + pr-5 与按钮 pr-2 合计为 ⤢ 的 28px 热区让位，次行不让位。 */}
           <div className="flex min-h-5 items-center gap-2 min-w-0 pr-5">
             <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center text-ink-faint">
-              {agent.state === 'running' ? (
+              {active && agent.state === 'running' ? (
                 <BrandSpinner size={11} />
               ) : agent.state === 'done' ? (
                 <CircleCheck size={11} className="text-ink-faint" />

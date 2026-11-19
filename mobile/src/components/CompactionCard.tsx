@@ -19,6 +19,7 @@ import { useT } from '../i18n';
 interface CompactionCardProps {
   title?: string;
   status?: string;
+  fallbackSettled?: boolean;
   text?: string;
   className?: string;
 }
@@ -26,6 +27,7 @@ interface CompactionCardProps {
 const CompactionCardView = memo(function CompactionCard({
   title,
   status,
+  fallbackSettled,
   text,
   className = '',
 }: CompactionCardProps): JSX.Element | null {
@@ -34,6 +36,7 @@ const CompactionCardView = memo(function CompactionCard({
     <SharedCompactionCardView
       title={title}
       status={status}
+      fallbackSettled={fallbackSettled}
       text={text}
       className={className}
       labels={{
@@ -43,6 +46,7 @@ const CompactionCardView = memo(function CompactionCard({
         autoCompacted: t('contextAutoCompacted'),
         compacted: t('contextCompacted'),
         tokensSaved: t('tokensSaved'),
+        unknown: t('subagentMemberUnknown'),
       }}
       spinner={<BrandSpinner size={13} color="var(--accent)" />}
       wrapMetrics

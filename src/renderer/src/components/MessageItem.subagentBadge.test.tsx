@@ -177,6 +177,16 @@ describe('桌面端任务卡执行态微标（运行中 / 已派发不跟踪 / �
     expect(host.textContent).toContain('已按回合结束兜底收尾');
   });
 
+  it('重启兜底收尾的后台子代理卡不再显示运行中', async () => {
+    const host = await render(taskMsg(undefined, '调研方案', undefined, { background: true, bgFallbackSettled: true }, { status: 'in_progress' }));
+    expect(host.querySelector('[data-badge="subagent-bg"]')).toBeNull();
+    expect(host.querySelector('.engine-orbit-ring')).toBeNull();
+    expect(host.textContent).toContain('状态未知');
+    await act(async () => { host.querySelector('button')?.click(); });
+    expect(host.textContent).toContain('已按回合结束兜底收尾');
+    expect(host.textContent).not.toContain('引擎未回报该子代理的用量');
+  });
+
   it('引擎未回报用量的终态子代理卡 → 展开区一行中性说明（不留空白）', async () => {
     const host = await render(taskMsg(undefined, '审计代码', { model: 'haiku' }, undefined, { status: 'completed' }));
     await act(async () => { host.querySelector('button')?.click(); });

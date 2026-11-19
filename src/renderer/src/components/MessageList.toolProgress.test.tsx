@@ -17,7 +17,7 @@ import MessageList from './MessageList';
 const mockChat = vi.hoisted(() => ({
   // 完成态组摘要用例：idle 避免「流尾驻留」把组保持在活动窗（在途形态由
   // SessionPage/驻留用例覆盖）。
-  sessions: [{ id: 's1', status: 'idle' as const }],
+  sessions: [{ id: 's1', status: 'idle' as 'idle' | 'running' }],
   sending: {},
   dispatching: {},
   settings: {},
@@ -65,6 +65,7 @@ afterEach(async () => {
 });
 
 beforeEach(() => {
+  mockChat.sessions[0]!.status = 'idle';
   vi.useFakeTimers();
   // 回合统计行的费用查询走 preload 桥：jsdom 里给最小替身。
   (window as unknown as { cyberslots: unknown }).cyberslots = {
@@ -150,6 +151,24 @@ describe('工具卡进度与组摘要渲染', () => {
     const text = container.textContent ?? '';
     expect(text).toContain('5s');
     expect(text).not.toContain('12s');
+  });
+
+  it('兜底工具卡不再让活动组显示 Running 或继续走表', async () => {
+    mockChat.sessions[0]!.status = 'running';
+    const container = await mount(
+      <MessageList
+        sessionId="s1"
+        messages={[
+          user('u1'),
+          shell('t1', 'in_progress', { command: 'npm test', elapsedMs: 4_321, bgFallbackSettled: true }),
+        ]}
+      />,
+    );
+    expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('working');
+    expect(container.textContent).toContain('状态未知');
+    expect(container.textContent).not.toContain('Running');
+    expect(container.textContent).not.toContain('Exploring');
+    expect(container.textContent).not.toContain('4.3s');
   });
 
   it('进行中工具组：摘要渲染在组头第二行', async () => {

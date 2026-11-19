@@ -147,6 +147,7 @@ export function SkillProposalCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     sessionId: sessionId ?? '',
     messageId: msg.id,
     msgStatus: msg.status,
+    fallbackSettled: msg.bgFallbackSettled,
     readOnly,
     hasSession: !!sessionId,
     defaultTargets: DEFAULT_TARGETS,
@@ -276,6 +277,7 @@ export function SkillProposalCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
               {headerChip.text}
             </span>
           )}
+          {msg.bgFallbackSettled && <span className="shrink-0 text-[10.5px] text-ink-faint">{t('subagentMemberUnknown')}</span>}
           {failed && <span className="shrink-0 text-[10.5px] text-err">{t('skillProposalFailed')}</span>}
           {canceled && <span className="shrink-0 text-[10.5px] text-ink-faint">{t('skillProposalCanceled')}</span>}
         </button>

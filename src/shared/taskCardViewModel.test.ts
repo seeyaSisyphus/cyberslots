@@ -75,6 +75,23 @@ describe('taskCardViewModel', () => {
     expect(emptyEpoch.hasZoom).toBe(false);
   });
 
+  it('兜底卡保留 Brief，且不额外伪造“未回报用量”说明', () => {
+    const view = deriveTaskCardViewModel({
+      active: false,
+      open: false,
+      wait: false,
+      bgFallbackSettled: true,
+      eventsCount: 0,
+      tailLength: 0,
+      transcript: [],
+      subagent: { model: 'haiku' },
+    });
+    expect(view.resultLabelKey).toBe('subagentBrief');
+    expect(view.statsMissing).toBe(false);
+    expect(view.hasDetail).toBe(true);
+    expect(view.execBadge).toBe('none');
+  });
+
   it('requires bottom content for showSweep when active', () => {
     const compactRunning = deriveTaskCardViewModel({
       active: true,

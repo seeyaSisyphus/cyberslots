@@ -18,6 +18,7 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 import { WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { fmtDurationShort, fmtElapsed } from '@shared/format';
 import { thinkingPreview } from '@shared/thinkingPreview';
+import { hasToolCallFallbackSettled, isToolCallActive } from '@shared/toolCallActivity';
 import {
   formatActivityWindowMeta,
   hasToolImages,
@@ -30,6 +31,7 @@ import { toolLabel, type CollapsedRow, type StreamMsg, type ToolCallView } from 
 
 import { RowIconSlot } from '../RowIconSlot';
 import { BrandSpinner } from '../brand';
+import { useT } from '../../i18n';
 import { ThinkingRevealWindow } from '../ThinkingRevealWindow';
 
 /** 活动窗工具行用到的主对话扩展字段（UnifiedMessage 工具卡上可选存在）。 */
@@ -56,6 +58,7 @@ function CompactRow({
   expanded?: boolean;
   onToggle?: () => void;
 }): JSX.Element {
+  const t = useT();
   const e = entry;
   // 思考行同行预览（单源 @shared/thinkingPreview）；非思考行恒为空串、不渲染预览槽位。
   const thinkPreview = useMemo(
@@ -103,7 +106,8 @@ function CompactRow({
   // 内联展开会打穿高度；花名册在原地展开的入口有两个 —— 组终态后的摘要展开
   // （`ToolSummary` → `ToolLine`），或组内只有这一条 line 工具时的单行渲染。
   const tool = e as WindowTool;
-  const running = tool.status === 'in_progress' || tool.status === 'pending';
+  const running = isToolCallActive(tool);
+  const fallbackSettled = hasToolCallFallbackSettled(tool);
   const failed = tool.status === 'failed';
   // 呈现分类走共享真源（不再本地手写 toolKind === 'execute'）。
   const isShell = toolPresentationOf(tool) === 'shell';
@@ -132,6 +136,7 @@ function CompactRow({
           {fmtDurationShort(tool.content.elapsedMs)}
         </span>
       )}
+      {fallbackSettled && <span className="shrink-0 text-[10.5px] leading-[20px] text-ink-faint">{t('subagentMemberUnknown')}</span>}
       {failed && <span className="shrink-0 text-[10.5px] leading-[20px] text-err">failed</span>}
       {/* 同签名快照折叠后的次数（先折叠后开窗，窗口行也带计数）。 */}
       {repeat != null && repeat > 1 && (

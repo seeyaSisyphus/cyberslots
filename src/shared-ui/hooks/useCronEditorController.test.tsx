@@ -22,7 +22,6 @@ function Harness({
     { id: 'deep' },
   ],
   dshDefaultPreset = 'deep',
-  engineDefaults,
   workspaces = [{ id: 'w1' }],
   archivedLookup = (id: string) => id === 'arch1',
   cronParallelConcurrency = 5,
@@ -32,7 +31,6 @@ function Harness({
   initialTask: CronTaskLike & { extra?: string };
   dshPresets?: readonly { id: string; isDefault?: boolean }[];
   dshDefaultPreset?: string;
-  engineDefaults?: Readonly<Partial<Record<string, { modelId?: string; effort?: string }>>>;
   workspaces?: readonly { id: string }[];
   archivedLookup?: (id: string) => boolean;
   cronParallelConcurrency?: number;
@@ -45,7 +43,6 @@ function Harness({
     onChange: setTask,
     dshPresets,
     dshDefaultPreset,
-    engineDefaults,
     workspaces,
     archivedLookup,
     cronParallelConcurrency,
@@ -190,54 +187,6 @@ describe('useCronEditorController', () => {
     await act(async () => { api.setHandover('auto'); api.setEngineMode('follow'); });
     expect(api.buildSubmitPayload().handover).toBeUndefined();
     expect(api.buildSubmitPayload().switchEngine).toBeUndefined();
-  });
-
-  it('loads the configured model and effort whenever the target engine changes', async () => {
-    let api!: Api;
-    let getTask!: () => CronTaskLike;
-    await act(async () => {
-      root.render(
-        <Harness
-          initialTask={{
-            id: 'defaults',
-            name: 'Defaults',
-            prompt: 'go',
-            cron: '',
-            crons: [],
-            engine: 'codex',
-            modelId: 'old-model',
-            effort: 'low',
-          }}
-          engineDefaults={{
-            codex: { modelId: 'gpt-default', effort: 'medium' },
-            dsh: { modelId: 'deepseek-default', effort: 'high' },
-          }}
-          onReady={(a, gt) => {
-            api = a;
-            getTask = gt;
-          }}
-        />,
-      );
-    });
-
-    await act(async () => { api.switchHeadlessEngine('dsh'); });
-    expect(getTask().modelId).toBe('deepseek-default');
-    expect(getTask().effort).toBe('high');
-
-    await act(async () => {
-      api.setBindMode('bound');
-      api.setTargets(['s1']);
-      api.setEngineMode('switch');
-    });
-    await act(async () => { api.switchBoundEngine('codex'); });
-    expect(getTask().modelId).toBe('gpt-default');
-    expect(getTask().effort).toBe('medium');
-    expect(api.buildSubmitPayload().modelId).toBe('gpt-default');
-    expect(api.buildSubmitPayload().effort).toBe('medium');
-
-    await act(async () => { api.switchBoundEngine('kimi'); });
-    expect(getTask().modelId).toBe('');
-    expect(getTask().effort).toBeUndefined();
   });
 
   it('initializes from bound/once/manual tasks and clears incompatible effort', async () => {

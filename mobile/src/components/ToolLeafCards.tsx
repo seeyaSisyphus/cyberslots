@@ -6,6 +6,7 @@ import { fmtDurationShort } from '@shared/format';
 import { deriveMonitorCardViewModel } from '@shared/monitorCardViewModel';
 import { findingLine, REVIEW_OUTCOME_LABEL_KEY } from '@shared/reviewFindings';
 import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
+import { isToolCallActive } from '@shared/toolCallActivity';
 import { useT } from '../i18n';
 import { copyText } from '../services/clipboard';
 import { haptics } from '../services/haptics';
@@ -31,7 +32,7 @@ export function ReviewCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     const timer = setTimeout(() => setCopied(false), 1500);
     return () => clearTimeout(timer);
   }, [copied]);
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const active = isToolCallActive(msg);
   const failed = msg.status === 'failed';
   const items = msg.findings?.items ?? [];
   const level = msg.findings?.level;
@@ -81,6 +82,9 @@ export function ReviewCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           <span className="shrink-0 rounded-full bg-bg-active/70 px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-faint">
             {t('reviewFindings', { n: items.length })}
           </span>
+          {msg.bgFallbackSettled && (
+            <span className="shrink-0 text-[11px] text-ink-faint">{t('subagentMemberUnknown')}</span>
+          )}
           {level && <span className="shrink-0 rounded-full border border-line px-1.5 py-0.5 font-mono text-[10px] text-ink-faint">{level}</span>}
         </button>
         {items.length > 0 && (
@@ -99,6 +103,7 @@ export function ReviewCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       </div>
       <Collapsible open={open}>
         <div className="max-h-[380px] space-y-2 overflow-auto border-t border-line/60 bg-bg-panel/40 px-3 py-2.5 scroll-quiet">
+          {msg.bgFallbackSettled && <p className="text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>}
           {items.length === 0 ? (
             <div className="whitespace-pre-wrap break-words py-1 text-[11.5px] leading-[17px] text-ink-faint">
               {active ? t('reviewLoading') : msg.detail || t('reviewNoFindings')}
@@ -184,8 +189,9 @@ export function MonitorCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   // 或虚高；startedAt 也不再下发），故此处刻意不传 localStartedAt。
   const { active, failed, statusKey, elapsed } = deriveMonitorCardViewModel({
     status: msg.status,
+    fallbackSettled: msg.bgFallbackSettled,
     timedOut: m.timedOut,
-    elapsedMs: msg.elapsedMs,
+    elapsedMs: m.elapsedMs ?? msg.elapsedMs,
     durationMs: msg.durationMs,
   });
   const statusLabel = t(statusKey);
@@ -241,6 +247,9 @@ export function MonitorCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
               <Copy size={12} />
             </button>
           </div>
+          {msg.bgFallbackSettled && (
+            <p className="mt-1.5 text-[11px] leading-4 text-ink-faint">{t('subagentFallbackSettled')}</p>
+          )}
           {m.events?.length ? (
             <pre className="mt-1.5 max-h-48 overflow-auto whitespace-pre-wrap font-mono text-[11px] leading-5 text-ink-soft">
               {m.events.join('\n')}
@@ -282,7 +291,7 @@ export function ToolStandaloneView({
     case 'review':
       return <ReviewCard msg={msg} />;
     case 'compact':
-      return <CompactionCard title={msg.title} status={msg.status} />;
+      return <CompactionCard title={msg.title} status={msg.status} fallbackSettled={msg.bgFallbackSettled} />;
     case 'task':
       return renderTask ? renderTask(msg) : <ToolLine msg={msg} />;
     case 'edit':
@@ -300,13 +309,16 @@ export function ToolStandaloneView({
  *  - 完成后右侧 +N -N（inline-grid 4ch 4ch + gap-x-2 守卫）+ A/M/D 徽章；
  *  - 失败显 Failed，整行卡头点击展开卡内 patch/diff/detail。 */
 export function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
+  const t = useT();
   const [open, setOpen] = useState(false);
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const active = isToolCallActive(msg);
   const proposed = msg.status === 'proposed';
   const rawTarget = (msg.locations?.[0] ?? msg.diff?.path ?? msg.title.replace(/^(?:edit|write|patch|modify)\s+/i, '')).trim();
   const file = rawTarget.split(/[\\/]/).pop()?.trim() || rawTarget;
   const { body, loading, ensure } = useMessageBody(msg);
-  const { patch: effPatch, diff: effDiff, detail: effDetail, hasLoadedBody, hasDetail } = resolveEditCardBody(msg, body, active);
+  const { patch: effPatch, diff: effDiff, detail: effDetail, hasLoadedBody, hasDetail: bodyHasDetail } = resolveEditCardBody(msg, body, active);
+  const fallbackSettled = msg.bgFallbackSettled === true;
+  const hasDetail = bodyHasDetail || fallbackSettled;
   const counts = useMemo(() => (active ? null : editChangeCounts(msg)), [active, msg]);
 
   return (
@@ -323,12 +335,12 @@ export function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         onClick={() => {
           if (!hasDetail) return;
           haptics.impact('light');
-          if (open || hasLoadedBody) {
+          if (open || hasLoadedBody || (fallbackSettled && !msg.detailDeferred && !msg.patchDeferred && !msg.diffDeferred)) {
             setOpen(!open);
             return;
           }
           void ensure().then((ok) => {
-            if (ok) setOpen(true);
+            if (ok || fallbackSettled) setOpen(true);
           });
         }}
         className={`flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[12px] leading-[16px] ${
@@ -345,6 +357,8 @@ export function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
               Generating…
             </span>
           </span>
+        ) : msg.bgFallbackSettled ? (
+          <span className="shrink-0 text-[12px] text-ink-faint">{t('subagentMemberUnknown')}</span>
         ) : proposed ? (
           <span className="shrink-0 self-center rounded-md bg-warn/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warn">
             Preview
@@ -361,8 +375,9 @@ export function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           </span>
         ) : null}
       </button>
-      <Collapsible open={open && hasLoadedBody}>
+      <Collapsible open={open && (hasLoadedBody || fallbackSettled)}>
         <div className="max-h-72 overflow-auto border-t border-line bg-bg-panel px-3 py-2 text-[12px]">
+          {fallbackSettled && <p className="mb-2 text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>}
           {effPatch ? (
             <PatchView patch={effPatch} />
           ) : effDiff ? (

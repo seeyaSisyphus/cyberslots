@@ -11,6 +11,7 @@ import { useState } from 'react';
 import { Bot, ChevronDown, ChevronRight, Hourglass, Maximize2 } from 'lucide-react';
 
 import { deriveTaskCardViewModel } from '@shared/taskCardViewModel';
+import { hasToolCallFallbackSettled, isToolCallActive } from '@shared/toolCallActivity';
 import { TASK_EXEC_BADGE_KEYS } from '@shared/taskExecBadge';
 import type { UnifiedMessage } from '@shared/types';
 import { useT } from '../i18n';
@@ -27,8 +28,9 @@ import { ToolImages } from './stream/leaves/ToolImages';
 export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
   const c = msg.content;
+  const active = isToolCallActive(msg);
+  const fallbackSettled = hasToolCallFallbackSettled(msg);
   const tail = c?.progress?.tail;
   const events = c?.progress?.events ?? [];
   const transcript = c?.progress?.transcript ?? [];
@@ -151,7 +153,9 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
             {c.retry.delayMs != null ? ` · ${Math.max(1, Math.round(c.retry.delayMs / 1000))}s` : ''}
           </span>
         )}
-        {msg.status === 'failed' ? (
+        {fallbackSettled ? (
+          <span className="shrink-0 text-[11.5px] text-ink-faint">{t('subagentMemberUnknown')}</span>
+        ) : msg.status === 'failed' ? (
           <span className="shrink-0 text-[11.5px] font-medium text-err">Failed</span>
         ) : msg.status === 'canceled' ? (
           <span className="shrink-0 text-[11.5px] text-ink-faint">Canceled</span>

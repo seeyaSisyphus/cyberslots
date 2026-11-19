@@ -71,6 +71,20 @@ describe('workflowCardViewModel', () => {
     ).toBe(false);
   });
 
+  it('兜底 Workflow 的卡头色调降为中性', () => {
+    const vm = deriveWorkflowCardViewModel({
+      status: 'in_progress',
+      active: false,
+      fallbackSettled: true,
+      open: false,
+      cardState: { open: false, phaseCollapsed: {}, agentOpen: {}, reasonOpen: false },
+      phases: [{ agents: [{ state: 'running' }] }],
+      liveElapsedMs: 0,
+    });
+    expect(vm.statusTone).toBe('neutral');
+    expect(vm.showSweep).toBe(false);
+  });
+
   it('keeps monotonic live elapsed ms while active and preserves lastLiveMs after settle', () => {
     const live = computeLiveElapsedMs({
       active: true,

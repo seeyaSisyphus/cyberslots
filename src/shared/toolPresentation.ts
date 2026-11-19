@@ -29,6 +29,7 @@ import {
 } from './backgroundTask';
 import { isCompactionTitle } from './compaction';
 import { extractXAgentToolName } from './mcpToolName';
+import { isToolCallActive } from './toolCallActivity';
 
 /** 工具结果的呈现形态：七类卡片 + 命令卡 + 默认工具行。 */
 export type ToolPresentation =
@@ -53,6 +54,7 @@ export interface ToolPresentationView {
   status?: string;
   detail?: string;
   background?: boolean;
+  bgFallbackSettled?: boolean;
   monitor?: unknown;
   skillProposals?: { items?: readonly unknown[] };
   task?: unknown;
@@ -66,6 +68,7 @@ export interface ToolPresentationView {
     skillProposals?: { items?: readonly unknown[] };
     images?: string[];
     background?: boolean;
+    bgFallbackSettled?: boolean;
     /** 后台任务等待卡标记（kimi TaskOutput）：无 toolKind，靠它认 task 形态。 */
     bgWait?: boolean;
     /** 结构化 diff（编辑结果的强信号）：即使 toolKind 落成 other 也按编辑卡呈现。 */
@@ -467,7 +470,7 @@ export interface ActivityWindowHeaderOptions {
 }
 
 function isActivityEntryActive(e: ActivityEntryView): boolean {
-  return e.kind === 'tool_call' ? e.status === 'in_progress' || e.status === 'pending' : Boolean(e.streaming);
+  return e.kind === 'tool_call' ? isToolCallActive(e) : Boolean(e.streaming);
 }
 
 /**

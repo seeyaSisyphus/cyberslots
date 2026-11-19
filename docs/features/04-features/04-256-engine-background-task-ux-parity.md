@@ -467,3 +467,28 @@
 - **视觉规范**已回写 `docs/agents/ui.md` 契约 290（③ 去内层实线框与复制仅图标，新增 ④ 后台任务形态）。
 - **待用户实测**：真机 PWA / 桌面实窗触发一条转入后台的命令，确认折叠态为「圆槽图标 + 星芒环绕 + 宽标题 + 次行微标与短号」、
   展开态无 `Created At` / UUID / `Task Description` 复读、命令结束（`background` 翻回 `false`）后星轨与金标一并撤除、`Output` 显示真实输出。
+
+## 十四、2026-11-19 追加：重启后的旧后台任务不得继续显示运行中（`bgFallbackSettled` 全视图收口）
+
+### 14.1 问题事实与判据
+
+用户附手机端截图指出「CyberSlots 重启后，之前的后台任务还显示执行中」。核对最新代码后确认：
+
+- 加载期 `recoverInterruptedMessages` 对「回合正常收尾但未收到工具终态」的卡保留原始 `in_progress` 并写 `content.bgFallbackSettled`，语义是「结果未知，执行可能仍在引擎侧继续」，不伪造成功或取消。
+- 但该标记此前只被 `TaskCard` 的说明行和适配器挂起判据消费；卡片状态色、活动组头、后台任务 rail、桌面放大窗仍各自读取原始 `status`，于是同一张“结果未知”卡继续转圈、显示后台徽标、走表、提供停止按钮并续排轮询。
+- 实时 `turn.ended` 兜底只豁免 `content.background`：Monitor 在首条事件到达前没有该字段、后台 Workflow 的 `content.workflow` 也不在豁免面，都会被误写兜底标；`error` 收尾还会把真实后台卡/工作流/监控伪取消。
+- 这是**功能设计遗漏 / 跨视图收口**：兜底事实已经有数据层真源，但“活跃”这一展示判据没有单一实现，多个视图各自解释同一状态。
+
+### 14.2 改法
+
+1. **共享活跃判据（新增 `src/shared/toolCallActivity.ts`）**：`isToolCallActive` 只认原始 `pending/in_progress` 且未被 `bgFallbackSettled` 关闭；`hasToolCallFallbackSettled` 同时读取桌面 `content.bgFallbackSettled`、移动端顶层字段与 `task` 投影，避免双端各写一份。
+2. **统一接入**：`turnFold` / `toolPresentation` / `backgroundRailState` / `workflowRailState` / `monitorCardViewModel` / `taskCardViewModel` / `settingsProjection` 以及双端 Shell、Task、Monitor、Workflow、Edit、Review、普通工具行、活动组、桌面 `ExecTranscriptModalHost` 全部走同一判据。兜底卡显示“状态未知”与既有兜底说明，停止转圈、后台徽标、计时、停止入口与轮询；后续任何真实引擎帧到达仍由 `mergeToolContent` 擦标自愈。
+3. **真实后台不被误伤**：实时 `turn.ended` 对 `content.monitor` 与 `content.workflow` 豁免；`error` 回合对 `content.background` / `monitor` / `workflow` 保留原卡，显式取消仍走原逻辑；已终态但 Workflow 视图仍有在途成员时先调用 `healWorkflowCardMessage` 收口成员，避免“卡已终态、成员仍转圈”。Monitor 的耗时投影也按同一判据决定是否外推。
+4. **双端一致与可达性**：Workflow 兜底时卡头色调转中性、成员行不再显示实时工具摘要或 spinner；桌面大窗保留“冷开首拉一次历史”，但不再续排；deferred 正文取回失败时仍允许展开查看兜底说明，避免“点了没反应”。技能提案与压缩常驻卡只消费兜底标，不改各自结局状态机。
+
+### 14.3 验证与待实测
+
+- 定向 `npx vitest run` **33 文件 / 773 例全绿**：新增 `src/shared/toolCallActivity.test.ts`，覆盖真实 Monitor 对照、Workflow 双端 300 秒停表、`error` 后台卡、桌面 `holdOpen` 活动窗、技能提案/压缩/Review/deferred 失败等反例；临时移除共享判据后 14 条用例转红，恢复即绿。
+- 完整 `npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0；`oxlint` 对本对话文件 0 error；按契约 417 **未跑全量**。
+- **待用户实测**：重启 CyberSlots 后打开原会话，旧后台命令/子代理/Monitor/Workflow 卡显示“状态未知”、不转圈、不显示后台徽标，后台任务行条不复活；新启动的后台任务、Monitor、Workflow 仍正常显示运行，并在后续真实帧到达后恢复/收口。
+- **行为口诀**：**「兜底标只说明本应用没收到终态：所有活跃面一起停，真实后台与 error 回合不许误伤；后续引擎帧一到就自愈」**。

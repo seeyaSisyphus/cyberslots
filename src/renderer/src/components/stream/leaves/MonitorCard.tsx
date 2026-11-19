@@ -30,8 +30,9 @@ export function MonitorCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'too
   // 本机 startedAt 外推 —— 否则任务结束后耗时仍随墙钟增长（经 @shared/monitorCardViewModel 统一规则）。
   const { active, failed, statusKey, elapsed } = deriveMonitorCardViewModel({
     status: msg.status,
+    fallbackSettled: msg.content?.bgFallbackSettled,
     timedOut: m.timedOut,
-    elapsedMs: msg.content?.elapsedMs,
+    elapsedMs: m.elapsedMs ?? msg.content?.elapsedMs,
     durationMs: msg.durationMs,
     localStartedAt: m.startedAt,
   });
@@ -94,6 +95,9 @@ export function MonitorCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'too
               {isCopied('monitor') ? <Check size={11} className="text-success" /> : <Copy size={11} />}
             </button>
           </div>
+          {msg.content?.bgFallbackSettled && (
+            <p className="mt-1 text-[11px] leading-4 text-ink-faint">{t('subagentFallbackSettled')}</p>
+          )}
           {m.events?.length ? (
             <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-faint">
               {m.events.join('\n')}

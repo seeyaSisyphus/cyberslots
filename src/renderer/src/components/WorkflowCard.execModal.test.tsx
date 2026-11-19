@@ -378,6 +378,33 @@ describe('子代理执行过程大窗：轮询停表（run 终态兜底收口）
     expect(transcriptMock.calls, 'run 终态后在飞一拍收口，不得继续续排').toBe(2);
   });
 
+  it('重启兜底 Workflow：卡面未知，大窗无运行徽标且首拉后停表', async () => {
+    vi.useFakeTimers();
+    const base = workflowCard('in_progress', 'running');
+    if (base.kind !== 'tool_call') throw new Error('kind mismatch');
+    const recovered = {
+      ...base,
+      content: { ...base.content, bgFallbackSettled: true },
+    } as UnifiedMessage;
+    const { container } = await mount(<MessageList sessionId="s1" messages={[user('u1', 1), recovered]} />);
+    expect(container.textContent).toContain('状态未知');
+    expect(container.querySelector('.engine-orbit-ring')).toBeNull();
+    expect(container.querySelector('.card-sweep')).toBeNull();
+    expect(container.querySelector('svg[aria-label="loading"]')).toBeNull();
+    await act(async () => {
+      execButton(container).dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    expect(modal(container)!.textContent).not.toContain('运行中');
+    expect(modal(container)!.textContent).toContain('状态未知');
+    expect(transcriptMock.calls).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300_000);
+    });
+    await flush();
+    expect(transcriptMock.calls, '兜底 Workflow 不得继续轮询').toBe(1);
+  });
+
   it('子路径 A：前台 turn 崩溃收口 → 卡 canceled + 成员卡 running：首拉后不续排', async () => {
     // 生产可达组合：server 在 turn 在飞时死亡 → turn.ended(aborted) 把卡收敛 canceled，
     // 但成员状态无 run-end sweep、保持 running —— 卡终态判据必须能独立停表。
@@ -534,6 +561,31 @@ describe('子代理执行过程大窗：后台子代理单独停止', () => {
     await flush();
     expect(useToastStore.getState().active?.message).toBe('子代理已结束');
     expect(stopButton(container)?.getAttribute('aria-label')).toBe('停止');
+  });
+
+  it('重启兜底卡：大窗无运行徽标与停止按钮，冷开首拉后不续排', async () => {
+    vi.useFakeTimers();
+    const base = cancelableTask('in_progress');
+    if (base.kind !== 'tool_call') throw new Error('kind mismatch');
+    const recovered = {
+      ...base,
+      content: {
+        ...base.content,
+        bgFallbackSettled: true,
+        subagent: { ...base.content?.subagent, transcriptIds: ['A'] },
+      },
+    } as UnifiedMessage;
+    const { container } = await mount(<MessageList sessionId="s1" messages={[user('u1', 1), recovered]} />);
+    await openTaskModal(container);
+    expect(modal(container)!.textContent).not.toContain('运行中');
+    expect(modal(container)!.textContent).toContain('状态未知');
+    expect(stopButton(container)).toBeUndefined();
+    expect(transcriptMock.calls).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9_000);
+    });
+    await flush();
+    expect(transcriptMock.calls, '兜底卡不得继续轮询').toBe(1);
   });
 
   it('部分失败 → toast 带失败计数（不静默）', async () => {

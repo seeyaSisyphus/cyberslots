@@ -6,7 +6,7 @@
  *   · 带 `background` 标记的后台 Bash / 异步子代理；
  *   · 排除 Workflow / Tower —— 它们各由专属 rail 承载，避免双份 rail。
  *
- * 只收 `in_progress` / `pending`：终态留在正文卡里，rail 自动消失。
+ * 只收真实在途的 `in_progress` / `pending`：终态与 `bgFallbackSettled` 兜底卡留在正文，rail 自动消失。
  * 双端形状兼容：桌面 `UnifiedMessage.content.*`，移动端远程投影把同一批字段
  * 平铺在消息顶层（与 `workflowRailState` 同款兼容策略）。
  */
@@ -14,6 +14,7 @@ import type {
   BackgroundTaskKind as UnifiedBackgroundTaskKind,
   BackgroundTaskView,
 } from './backgroundTask';
+import { isToolCallActive } from './toolCallActivity';
 import type { EngineId, MonitorTaskView, ToolCallStatus } from './types';
 import { SWARM_WORKER_PROFILE } from './swarmRail';
 import { TOWER_WORKER_PROFILE } from './towerRail';
@@ -51,14 +52,16 @@ export interface BackgroundCandidateMessage {
   createdAt?: number;
   durationMs?: number;
   background?: boolean;
+  bgFallbackSettled?: boolean;
   detail?: string;
   elapsedMs?: number;
   monitor?: MonitorTaskView;
-  task?: { wait?: boolean; subagent?: { agentType?: string } };
+  task?: { wait?: boolean; bgFallbackSettled?: boolean; subagent?: { agentType?: string } };
   workflow?: unknown;
   content?: {
     monitor?: MonitorTaskView;
     background?: boolean;
+    bgFallbackSettled?: boolean;
     bgWait?: boolean;
     text?: string;
     command?: string;
@@ -66,10 +69,6 @@ export interface BackgroundCandidateMessage {
     workflow?: unknown;
     elapsedMs?: number;
   };
-}
-
-function isActive(status: ToolCallStatus | undefined): boolean {
-  return status === 'in_progress' || status === 'pending';
 }
 
 function isWorkflow(msg: BackgroundCandidateMessage): boolean {
@@ -87,7 +86,7 @@ function hasDedicatedMessageRail(msg: BackgroundCandidateMessage): boolean {
 }
 
 function extractTask(msg: BackgroundCandidateMessage): BackgroundRailTask | undefined {
-  if (msg.kind !== 'tool_call' || !msg.id || !isActive(msg.status)) return undefined;
+  if (msg.kind !== 'tool_call' || !msg.id || !isToolCallActive(msg)) return undefined;
   // Workflow / Tower 有专属 rail；这里排除，避免同一任务出现两条横条。
   if (hasDedicatedMessageRail(msg)) return undefined;
   // 等待卡（KAP bgWait / 移动端 task.wait）语义是「在等」不是「在跑」，

@@ -574,6 +574,20 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 停扫停表（�
     expect(bgGapHdr).toEqual(waitToolHdr);
   });
 
+  it('兜底工具卡不再被活动头判为 Running / Exploring', () => {
+    const hdr = resolveActivityWindowHeader([
+      entry('tool_call', { toolKind: 'execute', toolName: 'bash', status: 'in_progress', content: { bgFallbackSettled: true } }),
+    ]);
+    expect(hdr).toEqual({
+      mode: 'working',
+      label: 'Working…',
+      spinning: true,
+      shimmer: true,
+      scanning: false,
+      tickElapsed: false,
+    });
+  });
+
   it('纯模型间隙（无在途、无后台、非审批）→ Working…（停扫描、停表）', () => {
     // 删掉 active=0 回落 → 误显示 Running / Exploring，断言红。
     const hdr = resolveActivityWindowHeader([

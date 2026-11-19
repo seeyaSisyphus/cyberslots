@@ -357,6 +357,19 @@ describe('recoverInterruptedMessages · 未终态工具卡只在回合中止时�
     expect(card.status).toBe('in_progress');
   });
 
+  it('正常收尾的 Monitor：重启后保留原始状态并标未知，不伪造监控结局', () => {
+    const card = toolCallMsg({
+      status: 'in_progress',
+      toolName: 'Monitor',
+      content: { monitor: { kind: 'command', target: 'npm run dev', timeoutMs: 300_000 } },
+    });
+    const out = recoverInterruptedMessages([card, turnEndMsg(1, 'end_turn')]);
+    const recovered = out[0]!;
+    if (recovered.kind !== 'tool_call') throw new Error('unreachable');
+    expect(recovered.status).toBe('in_progress');
+    expect(recovered.content?.bgFallbackSettled).toBe(true);
+  });
+
   it.each(['aborted', 'cancelled', 'canceled', 'interrupted'] as const)(
     '回合 stopReason=%s（真正中止）→ 未终态卡收敛为 canceled',
     (stopReason) => {

@@ -27,11 +27,13 @@ export interface CompactionCardViewLabels {
   autoCompacted: string;
   compacted: string;
   tokensSaved: string;
+  unknown?: string;
 }
 
 export interface CompactionCardViewProps {
   title?: string;
   status?: string;
+  fallbackSettled?: boolean;
   text?: string;
   className?: string;
   /** 由调用端 `useT()` 注入的 6 条文案（共享层禁止依赖 i18n）。 */
@@ -45,6 +47,7 @@ export interface CompactionCardViewProps {
 export function CompactionCardView({
   title,
   status,
+  fallbackSettled,
   text,
   className = '',
   labels,
@@ -105,7 +108,16 @@ export function CompactionCardView({
   }
 
   // 如果状态明确为进行中，或者解析出进行态且未标为已完成
-  const inProgress = status === 'in_progress' || (status !== 'completed' && parsed?.status === 'in_progress');
+  const inProgress = !fallbackSettled && (status === 'in_progress' || (status !== 'completed' && parsed?.status === 'in_progress'));
+
+  if (fallbackSettled) {
+    return (
+      <div className={`flex w-full items-center gap-2 rounded-2xl border border-line/35 bg-bg-panel/60 px-3.5 py-2.5 my-2 text-[12px] select-none ${className}`}>
+        <FoldVertical size={13} className="shrink-0 text-ink-faint" />
+        <span className="font-medium text-ink-faint">{labels.unknown ?? labels.notCompacted}</span>
+      </div>
+    );
+  }
 
   if (inProgress) {
     return (

@@ -1087,6 +1087,8 @@ export type RemoteMessage =
       /** 后台命令卡：跨回合在引擎侧后台运行，真终态由引擎后续事件驱动 ——
        *  手机端卡头显「in background」而非「已结束」。 */
       background?: boolean;
+      /** 兜底收尾标记：原始状态可能仍是 in_progress，但手机端不得再显示实时运行。 */
+      bgFallbackSettled?: boolean;
       /** 派发回执：卡上 detail 是后台派发的受理回执而不是执行结果，
        *  手机端卡头显「dispatched receipt」正名（无终态事件的通道「派发即终态」）。 */
       receipt?: boolean;

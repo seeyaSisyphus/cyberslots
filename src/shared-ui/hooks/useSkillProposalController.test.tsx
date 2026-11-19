@@ -56,6 +56,7 @@ function Harness(props: {
   sessionId: string;
   messageId: string;
   msgStatus: string;
+  fallbackSettled?: boolean;
   readOnly: boolean;
   hasSession?: boolean;
   fetchStatus?: (req: unknown) => Promise<SkillProposalStatusResult | undefined>;
@@ -148,6 +149,8 @@ describe('useSkillProposalController', () => {
     expect(api.headerChip).toEqual({ text: 'unavailable', tone: 'muted' });
     await render({ msgStatus: 'in_progress' });
     expect(api.active).toBe(true);
+    await render({ msgStatus: 'in_progress', fallbackSettled: true });
+    expect(api.active).toBe(false);
     await render({ msgStatus: 'canceled' });
     expect(api.canceled).toBe(true);
     expect(api.headerChip).toBeNull();

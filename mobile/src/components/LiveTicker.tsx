@@ -15,6 +15,7 @@ import { Check, ChevronDown, ChevronUp } from 'lucide-react';
 import type { RemoteMessage } from '../rpc/protocol';
 import { mergeStreamEcho } from './turnFold';
 import { toolLabel } from '@shared/turnFold';
+import { isToolCallActive } from '@shared/toolCallActivity';
 import { BrandSpinner } from './BrandSpinner';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
@@ -61,7 +62,7 @@ function collectLines(items: RemoteMessage[], thinkingLabel: string): TickLine[]
     if (m.kind === 'turn_end' || m.kind === 'user') break;
     if (m.kind === 'tool_call') {
       if ((m.toolName ?? '').toLowerCase().includes('todo')) continue;
-      out.push({ id: m.id, text: toolLineText(m), running: m.status === 'in_progress' || m.status === 'pending' });
+      out.push({ id: m.id, text: toolLineText(m), running: isToolCallActive(m) });
       continue;
     }
     if (m.kind === 'thinking') {

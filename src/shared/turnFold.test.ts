@@ -2487,6 +2487,7 @@ interface CorpusMsg {
     text?: string;
     diff?: { path: string; oldText?: string; newText?: string };
     background?: boolean;
+    bgFallbackSettled?: boolean;
     progress?: unknown;
     images?: string[];
   };
@@ -2914,6 +2915,15 @@ describe('turnFold 共享真源（录制 golden 对拍）', () => {
         { kind: 'turn_end', id: 'e', turnId: 1, stopReason: 'end_turn', createdAt: 2 },
       ]),
     ).toBe(false);
+  });
+
+  it('兜底工具卡不算可见活动，已封闭回合可正常折入 Worked for', () => {
+    resetCorpusSeq();
+    const fallback = tool(1, 'execute', { status: 'in_progress', content: { bgFallbackSettled: true } });
+    expect(hasVisibleActivity([fallback])).toBe(false);
+    const msgs = [user(1, '任务'), fallback, turnEnd(1)];
+    const folded = foldFinishedTurns(buildStream(msgs), msgs);
+    expect(folded.some((item) => item.type === 'worked')).toBe(true);
   });
 
   it('foldFinishedTurns 不破坏进行中回合（无 turn_end → 原样返回）', () => {

@@ -13,7 +13,6 @@
 import { useMemo, useState, type MouseEvent, type ReactNode } from 'react';
 import { ChevronRight, Folder, Layers, MessageSquare, X } from 'lucide-react';
 
-import { isBackgroundRunning } from '@shared/boardSessions';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import {
   arrangeSessionTree,
@@ -27,12 +26,9 @@ import {
 } from '@shared/sessionTree';
 import type { EngineId, SessionMeta, WorkspaceInfo } from '@shared/types';
 import { useT } from '../../i18n';
-import { useBackgroundRunningIds } from '../../hooks/useBackgroundRunningIds';
-import { useChatStore } from '../../store/chatStore';
 import { sessionProjectKey } from '../../workspaceContext';
 import { CollapsibleGroup } from '../CollapsibleGroup';
 import { EngineIcon } from '../EngineIcon';
-import { PlanetOrbit } from '../PlanetOrbit';
 import {
   SessionBranchChevron,
   SessionTreeRowShell,
@@ -192,8 +188,6 @@ export function CronBoundTargetsTree({
   onRemove: (id: string) => void;
 }): JSX.Element | null {
   const t = useT();
-  const dispatching = useChatStore((s) => s.dispatching);
-  const backgroundRunningIds = useBackgroundRunningIds();
   const [collapsedBranches, setCollapsedBranches] = useState<Set<string>>(() => new Set());
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
 
@@ -275,11 +269,6 @@ export function CronBoundTargetsTree({
               <div className="space-y-0">
                 {g.visibleRows.map(({ node, railLines, hasChildRowBelow, childrenCollapsed }) => {
                   const m = node.item;
-                  const isDispatching = Boolean(dispatching[m.id]);
-                  const running =
-                    m.status === 'running' ||
-                    isDispatching ||
-                    isBackgroundRunning(m.status, undefined, isDispatching, backgroundRunningIds.has(m.id));
                   const isSwitched = Boolean(
                     node.isBranch && node.parentEngine && node.parentEngine !== m.engine,
                   );
@@ -299,12 +288,7 @@ export function CronBoundTargetsTree({
                             <span className="text-[10px] font-semibold text-accent">⇄</span>
                           </Tip>
                         )}
-                        <span className="relative flex h-[18px] w-[18px] shrink-0 items-center justify-center">
-                          <EngineIcon engine={m.engine} size={13} className="text-ink-faint" />
-                          {running && (
-                            <PlanetOrbit targetSize={14} orbitRadius={10} starSizes={[2.1, 1.7, 1.4]} />
-                          )}
-                        </span>
+                        <EngineIcon engine={m.engine} size={13} className="text-ink-faint" />
                       </span>
                       <Tip content={m.title} onlyOverflow>
                         <span className="min-w-0 flex-1 truncate text-[12px] font-medium leading-[20px] text-ink">

@@ -86,6 +86,22 @@ describe('CompactionCardView (shared-ui)', () => {
     expect(container.querySelector('[data-testid="spinner"]')).toBeNull();
   });
 
+  it('兜底压缩卡显示状态未知，不再渲染 spinner 或已压缩', () => {
+    render(
+      <CompactionCardView
+        title="正在压缩上下文…"
+        status="in_progress"
+        fallbackSettled
+        labels={{ ...LABELS, unknown: 'UNKNOWN' }}
+        spinner={<span data-testid="spinner" />}
+      />,
+    );
+    expect(container.textContent).toContain('UNKNOWN');
+    expect(container.textContent).not.toContain('COMPACTING');
+    expect(container.textContent).not.toContain('COMPACTED');
+    expect(container.querySelector('[data-testid="spinner"]')).toBeNull();
+  });
+
   it('failed 分支使用 .text-err（class 形式）并铺出注入文案', () => {
     render(
       <CompactionCardView

@@ -184,6 +184,8 @@ describe('toPublicSettings — 模型展示黑名单投影', () => {
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import type { AppSettings, ToolCallContent, UnifiedMessage } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
+import { computeBackgroundRailState } from '@shared/backgroundRailState';
+import { recoverInterruptedMessages } from '../engine/historyRecovery';
 import { digestPlan, toPublicSettings, toRemoteMessageBody, toRemoteMessages, toRemoteRaceDefaults } from './settingsProjection';
 
 /** computer 平台能力门禁 mock：投影口径不得依赖宿主平台（CI 在 win32）。 */
@@ -582,6 +584,7 @@ describe('toRemoteMessages 子代理任务卡投影', () => {  it('task 类调�
     const fallback = toRemoteMessages([toolMsg({ content: { progress: { line: 'x' }, bgFallbackSettled: true } })])[0];
     if (!fallback || fallback.kind !== 'tool_call') throw new Error('kind mismatch');
     expect(fallback.task?.bgFallbackSettled).toBe(true);
+    expect(fallback.bgFallbackSettled).toBe(true);
 
     // 显式 false 的回归锚点：两条投影口径**不同**（历史沿革，对消费端等价 —— 消费点一律
     // truthy / `=== true` 判定）：任务视图按 truthy 折成 undefined，消息级原样保 false。
@@ -591,6 +594,23 @@ describe('toRemoteMessages 子代理任务卡投影', () => {  it('task 类调�
     expect(cleared.task?.background).toBeUndefined();
     expect(cleared.background).toBe(false);
   });
+  it('重启恢复 → 远程投影 → 后台行条：历史命令卡保留未知事实但不复活为在途任务', () => {
+    const persisted: UnifiedMessage[] = [
+      toolMsg({
+        toolKind: 'execute',
+        title: './gradlew assembleDebug',
+        content: { background: true, command: './gradlew assembleDebug' },
+      }),
+      { kind: 'turn_end', id: 'end-1', turnId: 1, stopReason: 'background', createdAt: 124 },
+    ];
+
+    const recovered = recoverInterruptedMessages(persisted);
+    const remote = toRemoteMessages(recovered);
+
+    expect(remote[0]).toMatchObject({ kind: 'tool_call', status: 'in_progress', bgFallbackSettled: true });
+    expect(computeBackgroundRailState(remote)).toBeNull();
+  });
+
   it('taskPrompt 投影：逐字全文透传 + 旗标按源，无正文不带键', () => {
     const kept = toRemoteMessages([toolMsg({ content: { taskPrompt: '审计代码', taskPromptTruncated: false } })])[0];
       if (!kept || kept.kind !== 'tool_call') throw new Error('kind mismatch');
@@ -1107,6 +1127,24 @@ describe('toRemoteMessages Monitor 卡投影', () => {
     ])[0];
     if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
     expect(out.monitor?.elapsedMs).toBeGreaterThanOrEqual(4_000);
+    expect(out.monitor && 'startedAt' in out.monitor).toBe(false);
+  });
+
+  it('★ 兜底 Monitor 不按当前时间继续外推；保留原始未知事实', () => {
+    const out = toRemoteMessages([
+      toolMsg({
+        toolKind: 'other',
+        toolName: 'Monitor',
+        status: 'in_progress',
+        content: {
+          bgFallbackSettled: true,
+          monitor: { kind: 'command', target: 'npm run dev', timeoutMs: 300_000, startedAt: Date.now() - 60_000 },
+        },
+      }),
+    ])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.bgFallbackSettled).toBe(true);
+    expect(out.monitor?.elapsedMs).toBeUndefined();
     expect(out.monitor && 'startedAt' in out.monitor).toBe(false);
   });
 

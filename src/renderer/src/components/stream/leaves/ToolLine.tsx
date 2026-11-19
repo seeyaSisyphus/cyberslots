@@ -19,16 +19,19 @@ import { ChevronDown, ChevronRight, Image as ImageIcon } from 'lucide-react';
 
 import { fmtDurationShort } from '@shared/format';
 import { agentMessageDetail, toolLabel } from '@shared/turnFold';
+import { isToolCallActive } from '@shared/toolCallActivity';
 import type { UnifiedMessage } from '@shared/types';
 
 import { BrandSpinner } from '../../brand';
+import { useT } from '../../../i18n';
 import { RowIconSlot } from '../../RowIconSlot';
 import { Collapsible } from './Collapsible';
 import { ToolImages } from './ToolImages';
 
 export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; repeat?: number }): JSX.Element {
+  const t = useT();
   const [open, setOpen] = useState(false);
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const active = isToolCallActive(msg);
   const failed = msg.status === 'failed';
   const { verb, object } = toolLabel(msg);
   const hasObject = !!object && object !== verb;
@@ -39,7 +42,7 @@ export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind:
   const matches = msg.content?.matches;
   // 展开入口 = 文本明细 或 工具输出图片（带图行即使无文本也必须能点开看图）。
   const imageCount = msg.content?.images?.length ?? 0;
-  const expandable = !!detail || imageCount > 0;
+  const expandable = !!detail || imageCount > 0 || msg.content?.bgFallbackSettled === true;
   return (
     <div className="text-ui">
       <button
@@ -70,6 +73,9 @@ export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind:
             {fmtDurationShort(msg.content.elapsedMs)}
           </span>
         )}
+        {msg.content?.bgFallbackSettled && (
+          <span className="shrink-0 text-[10.5px] leading-[20px] text-ink-faint">{t('subagentMemberUnknown')}</span>
+        )}
         {failed && <span className="shrink-0 text-[10.5px] leading-[20px] text-err">failed</span>}
         {msg.status === 'canceled' && <span className="shrink-0 text-[10.5px] leading-[20px] text-ink-faint">canceled</span>}
         {repeat != null && repeat > 1 && (
@@ -97,6 +103,11 @@ export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind:
           ))}
       </button>
       <Collapsible open={open && expandable}>
+        {msg.content?.bgFallbackSettled && (
+          <p className="ml-[6px] mt-1 border-l-2 border-line pl-3.5 text-[11px] leading-5 text-ink-faint">
+            {t('subagentFallbackSettled')}
+          </p>
+        )}
         {detail && (
           <pre className="ml-[6px] mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 border-line pl-3.5 font-mono text-[11.5px] leading-5 text-ink-faint">
             {detail}

@@ -918,6 +918,25 @@ describe('手机端子代理执行态微标（运行中 / 已派发不跟踪 / �
     expect(el.textContent).toContain('closed when the turn ended');
   });
 
+  it('重启兜底收尾的后台子代理卡不再显示运行中', async () => {
+    const el = await render({ ...BASE, status: 'in_progress', task: { background: true, bgFallbackSettled: true } });
+    expect(el.querySelector('[data-badge="subagent-bg"]')).toBeNull();
+    expect(el.querySelector('.engine-orbit-ring')).toBeNull();
+    expect(el.textContent).toContain('Unknown');
+    await act(async () => { el.querySelector('button')?.click(); });
+    expect(el.textContent).toContain('closed when the turn ended');
+    expect(el.textContent).not.toContain('did not report usage for this subagent');
+  });
+
+  it('仅顶层兜底标也驱动未知卡头与展开说明，不退回结果/用量文案', async () => {
+    const el = await render({ ...BASE, status: 'in_progress', bgFallbackSettled: true, task: { background: true } });
+    expect(el.querySelector('[data-badge="subagent-bg"]')).toBeNull();
+    expect(el.textContent).toContain('Unknown');
+    await act(async () => { el.querySelector('button')?.click(); });
+    expect(el.textContent).toContain('closed when the turn ended');
+    expect(el.textContent).not.toContain('did not report usage for this subagent');
+  });
+
   it('引擎未回报用量的终态子代理卡 → 展开区一行中性说明（与桌面同键）', async () => {
     const el = await render({ ...BASE, status: 'completed', detail: '收尾', task: { subagent: { model: 'haiku' } } });
     await act(async () => { el.querySelector('button')?.click(); });

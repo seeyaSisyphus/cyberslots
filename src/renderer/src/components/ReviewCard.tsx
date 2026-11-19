@@ -18,6 +18,7 @@ import { Check, ChevronDown, ChevronRight, ClipboardCheck, Copy } from 'lucide-r
 import type { ReviewFinding, UnifiedMessage } from '@shared/types';
 import { findingLine, REVIEW_OUTCOME_LABEL_KEY } from '@shared/reviewFindings';
 import { isVirtualPath } from '@shared/virtualPath';
+import { isToolCallActive } from '@shared/toolCallActivity';
 import { useT } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useChatStore } from '../store/chatStore';
@@ -35,7 +36,7 @@ export function ReviewCard({ msg, sessionId }: { msg: ToolMsg; sessionId: string
   const [showAll, setShowAll] = useState(false);
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
   const { isCopied, copy } = useCopyFeedback();
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const active = isToolCallActive(msg);
   const failed = msg.status === 'failed';
   const findings = msg.content?.findings;
   const items = findings?.items ?? [];
@@ -84,6 +85,9 @@ export function ReviewCard({ msg, sessionId }: { msg: ToolMsg; sessionId: string
           <span className="shrink-0 rounded-full bg-bg-active/70 px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-faint">
             {t('reviewFindings', { n: items.length })}
           </span>
+          {msg.content?.bgFallbackSettled && (
+            <span className="shrink-0 text-[11px] text-ink-faint">{t('subagentMemberUnknown')}</span>
+          )}
           {findings?.level && (
             <span className="shrink-0 rounded-full border border-line px-1.5 py-0.5 font-mono text-[10px] text-ink-faint">
               {findings.level}
@@ -114,6 +118,9 @@ export function ReviewCard({ msg, sessionId }: { msg: ToolMsg; sessionId: string
       </div>
       {open && (
         <div className="max-h-[440px] space-y-2 overflow-auto border-t border-line/60 bg-bg-panel/40 px-3.5 py-2.5 scroll-quiet">
+          {msg.content?.bgFallbackSettled && (
+            <p className="text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>
+          )}
           {items.length === 0 ? (
             <div className="whitespace-pre-wrap break-words py-1 text-[11.5px] leading-[17px] text-ink-faint">
               {active ? t('reviewLoading') : msg.content?.text || t('reviewNoFindings')}

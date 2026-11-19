@@ -96,4 +96,25 @@ describe('桌面 ToolLine：代理间消息（SendMessage）', () => {
     expect(host.textContent).toContain('{"summary":"ok"}');
     await act(async () => root.unmount());
   });
+
+  it('兜底的 other 工具行显示状态未知，空正文也可展开说明', async () => {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const recovered = {
+      ...sendMessageCard(),
+      status: 'in_progress',
+      content: { bgFallbackSettled: true },
+    } as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    await act(async () => {
+      root.render(<ToolLine msg={recovered} />);
+    });
+    expect(host.textContent).toContain('状态未知');
+    expect(host.querySelector('svg[aria-label="loading"]')).toBeNull();
+    await act(async () => {
+      host!.querySelector('button')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(host.textContent).toContain('已按回合结束兜底收尾');
+    await act(async () => root.unmount());
+  });
 });

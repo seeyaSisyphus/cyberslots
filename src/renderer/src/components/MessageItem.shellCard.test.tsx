@@ -118,6 +118,56 @@ describe('桌面端命令卡展开区', () => {
     expect(titleSpan?.className).not.toMatch(/\boverflow(-[xy])?-(hidden|clip|auto|scroll)\b/);
   });
 
+  it('重启兜底收尾的后台命令卡不再显示运行中，展开后说明结果未知', async () => {
+    const activeMsg = {
+      ...shellMsg({ command: RAW, background: true, bgFallbackSettled: true }),
+      status: 'in_progress',
+    } as unknown as UnifiedMessage;
+    const el = await render(activeMsg);
+    expect(el.querySelector('[data-badge="shell-bg"]')).toBeNull();
+    expect(el.querySelector('.engine-orbit-ring')).toBeNull();
+    expect(el.textContent).toContain('状态未知');
+    await expand(el);
+    expect(el.textContent).toContain('已按回合结束兜底收尾');
+  });
+
+  it('无命令与输出的兜底卡也能展开查看完整未知说明', async () => {
+    const activeMsg = {
+      ...shellMsg({ bgFallbackSettled: true }),
+      status: 'in_progress',
+    } as unknown as UnifiedMessage;
+    const el = await render(activeMsg);
+    expect(el.textContent).toContain('状态未知');
+    await expand(el);
+    expect(el.textContent).toContain('已按回合结束兜底收尾');
+  });
+
+  it('重启 Monitor 显示状态未知并停止 spinner；真实 Monitor 保持监控中', async () => {
+    const recovered = {
+      ...shellMsg({
+        monitor: { kind: 'command', target: 'npm run dev', timeoutMs: 300_000 },
+        bgFallbackSettled: true,
+      }),
+      toolName: 'Monitor',
+      status: 'in_progress',
+    } as unknown as UnifiedMessage;
+    const el = await render(recovered);
+    expect(el.textContent).toContain('状态未知');
+    expect(el.querySelector('svg[aria-label="loading"]')).toBeNull();
+    await expand(el);
+    expect(el.textContent).toContain('已按回合结束兜底收尾');
+
+    const live = await render({
+      ...shellMsg({ monitor: { kind: 'command', target: 'npm run dev', timeoutMs: 300_000, elapsedMs: 4_321 } }),
+      toolName: 'Monitor',
+      status: 'in_progress',
+    } as unknown as UnifiedMessage);
+    expect(live.textContent).toContain('监控中');
+    expect(live.textContent).toContain('4.3s');
+    expect(live.textContent).not.toContain('状态未知');
+    expect(live.querySelector('path.brand-sparkle')).not.toBeNull();
+  });
+
   it('契约 51：进行态 ShellCard 严禁挂 card-sweep，防止内层扫描线与外层底边框叠加变粗', async () => {
     const activeMsg = {
       ...shellMsg({ command: RAW }),

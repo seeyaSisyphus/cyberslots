@@ -120,7 +120,7 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
   });
   const resultLabelKey: TaskResultLabelKey = receipt
     ? 'subagentReceipt'
-    : active
+    : active || bgFallbackSettled
       ? 'subagentBrief'
       : subagent?.resultSource === 'preview'
         ? 'subagentResultPreview'
@@ -139,7 +139,7 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
   const modelInferred = inferredSource !== undefined;
   const modelDrift = Boolean(modelBadge) && !subagent?.modelsUsed?.length && subagent?.drift === true && Boolean(subagent?.configured);
   const roleBadge = subagentRoleBadge(subagent?.agentType, title);
-  const statsMissing = Boolean(subagent) && !receipt && !active && !subagent?.stats;
+  const statsMissing = Boolean(subagent) && !receipt && !active && !bgFallbackSettled && !subagent?.stats;
 
   const hasDetail =
     legacyBatch ||

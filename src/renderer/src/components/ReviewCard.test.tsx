@@ -76,6 +76,13 @@ afterEach(() => {
 });
 
 describe('桌面端代码评审卡', () => {
+  it('重启兜底评审卡不转圈，状态未知与说明可达', () => {
+    const host = render(toolMsg({ status: 'in_progress', content: { bgFallbackSettled: true } }));
+    expect(host.textContent).toContain('状态未知');
+    expect(host.textContent).toContain('已按回合结束兜底收尾');
+    expect(host.querySelector('svg[aria-label="loading"]')).toBeNull();
+  });
+
   it('toolKind=review 渲染 ReviewCard：卡头/条数/level/验证计数可见', () => {
     const host = render(toolMsg());
     expect(host.textContent).toContain('代码评审');

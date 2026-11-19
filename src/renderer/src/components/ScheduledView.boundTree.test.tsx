@@ -41,7 +41,7 @@ function session(id: string, patch: Partial<SessionMeta> = {}): SessionMeta {
   };
 }
 
-function stubBridge(cronSave?: (t: CronTask) => Promise<CronTask | CronTask[]>): void {
+function stubBridge(cronSave?: (t: CronTask) => Promise<CronTask>): void {
   const bridge: Record<string, unknown> = {
     cronList: async () => useChatStore.getState().cronTasks,
     cronRunsList: async () => useChatStore.getState().cronRuns,
@@ -108,8 +108,6 @@ beforeEach(() => {
       workspaces: [],
     },
     sessions: [],
-    dispatching: {},
-    ui: {},
   });
 });
 
@@ -217,79 +215,6 @@ describe('ScheduledView.boundTree · 桌面绑定目标树形分组与同构导�
     expect((ancOuter.lastElementChild as HTMLElement).style.marginLeft).toBe('');
     expect((leafOuter.lastElementChild as HTMLElement).style.marginLeft).toBe('24px');
     expect((orpOuter.lastElementChild as HTMLElement).style.marginLeft).toBe('');
-  });
-
-  it('绑定表单统一切换引擎时载入并保存设置中的默认模型与思考深度', async () => {
-    const cronSave = vi.fn(async (t: CronTask) => [t]);
-    stubBridge(cronSave);
-    useChatStore.setState({
-      settings: {
-        ...useChatStore.getState().settings!,
-        language: 'zh',
-        workspaces: [],
-        engineOrder: ['codex', 'dsh'],
-        engineDefaults: { dsh: { modelId: 'deepseek-default', effort: 'high' } },
-      },
-      sessions: [session('s1')],
-    });
-    await mountEditTask({
-      id: 't-defaults',
-      name: '默认配置任务',
-      cron: '0 9 * * *',
-      prompt: 'test',
-      engine: 'codex',
-      cwd: '',
-      enabled: true,
-      createdAt: 1,
-      sessionIds: ['s1'],
-    });
-    await act(async () => {
-      useChatStore.setState({ engineAvailability: { codex: true, dsh: true } as never });
-    });
-    const click = async (text: string): Promise<HTMLButtonElement> => {
-      const btn = [...document.body.querySelectorAll('button')].find((b) => {
-        const label = b.textContent?.trim();
-        return label === text || label === `${text}${text}`;
-      });
-      expect(btn, `找不到按钮：${text}`).toBeTruthy();
-      await act(async () => {
-        btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-      });
-      return btn as HTMLButtonElement;
-    };
-
-    await click('统一切换到');
-    const dshBtn = await click('DeepSeek Harness');
-    expect(dshBtn.getAttribute('aria-disabled')).toBe('false');
-    expect(dshBtn.getAttribute('data-active')).toBe('true');
-    expect(document.body.textContent).toContain('deepseek-default');
-    await click('保存任务');
-
-    const saved = cronSave.mock.calls.at(-1)?.[0];
-    expect(saved?.switchEngine).toBe('dsh');
-    expect(saved?.modelId).toBe('deepseek-default');
-    expect(saved?.effort).toBe('high');
-  });
-
-  it('已绑定目标中仅运行会话的引擎图标挂载星芒', async () => {
-    const running = session('running', { title: '运行目标', status: 'running', updatedAt: 2000 });
-    const idle = session('idle', { title: '空闲目标', updatedAt: 1000 });
-    useChatStore.setState({ sessions: [running, idle] });
-    await mountEditTask({
-      id: 't-running',
-      name: '运行星轨',
-      cron: '0 9 * * *',
-      prompt: 'test',
-      engine: 'codex',
-      cwd: '',
-      enabled: true,
-      createdAt: 1,
-      sessionIds: ['running', 'idle'],
-    });
-
-    expect(document.body.querySelector('[data-session-id="running"] .engine-orbit-ring')).not.toBeNull();
-    expect(document.body.querySelectorAll('[data-session-id="running"] .brand-sparkle')).toHaveLength(3);
-    expect(document.body.querySelector('[data-session-id="idle"] .engine-orbit-ring')).toBeNull();
   });
 
   it('支持分支折叠、位置组折叠及单条 ✕ 移除，且底部 [ 选择对话 ] 仍能打开选择器', async () => {
