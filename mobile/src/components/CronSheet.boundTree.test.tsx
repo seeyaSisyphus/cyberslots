@@ -32,6 +32,16 @@ import { client, useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 import type { RemoteCronTask, SessionSummary } from '../rpc/protocol';
 
+function typeNative(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+  const prototype = el instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
+  act(() => {
+    setter?.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
 const mkSession = (over: Partial<SessionSummary>): SessionSummary => ({
   id: 's1',
   engine: 'codex',
@@ -143,6 +153,38 @@ describe('CronSheet · 手机端绑定目标树形分组与导轨同构', () => 
     await act(async () => root.unmount());
   });
 
+  it('已绑定目标中仅运行会话的引擎图标挂载星芒', async () => {
+    const running = mkSession({ id: 'running', title: '运行目标', status: 'running', updatedAt: 2000 });
+    const idle = mkSession({ id: 'idle', title: '空闲目标', updatedAt: 1000 });
+    const task: RemoteCronTask = {
+      id: 't-running',
+      name: '运行星轨',
+      cron: '0 9 * * *',
+      crons: ['0 9 * * *'],
+      prompt: 'test',
+      engine: 'codex',
+      cwd: '',
+      enabled: true,
+      createdAt: 1,
+      sessionIds: ['running', 'idle'],
+    };
+    useRemoteStore.setState({
+      settings: {} as never,
+      sessions: [running, idle] as never,
+      archivedSessions: [] as never,
+      dispatching: {},
+      digests: {},
+      crons: [task] as never,
+      cronRuns: [] as never,
+    });
+
+    const root = await openTaskEdit();
+    expect(host.querySelector('[data-session-id="running"] .engine-orbit-ring')).not.toBeNull();
+    expect(host.querySelectorAll('[data-session-id="running"] .brand-sparkle')).toHaveLength(3);
+    expect(host.querySelector('[data-session-id="idle"] .engine-orbit-ring')).toBeNull();
+    await act(async () => root.unmount());
+  });
+
   it('穿透已归档中间祖先挂载最近存活父级、折叠分支/分组与单条移除', async () => {
     const ancestor = mkSession({ id: 'anc', title: '存活祖先', cwd: 'D:/proj', updatedAt: 4000 });
     const archivedMid = mkSession({ id: 'mid', parentId: 'anc', title: '已归档中间层', cwd: 'D:/proj', archivedAt: 1, updatedAt: 3000 });
@@ -214,6 +256,62 @@ describe('CronSheet · 手机端绑定目标树形分组与导轨同构', () => 
     expect(host.textContent).not.toContain('穿层孙分支');
     expect(host.textContent).toContain('存活祖先');
 
+    await act(async () => root.unmount());
+  });
+
+  it('新建表单切引擎时载入并保存设置中的默认模型与思考深度', async () => {
+    useRemoteStore.setState({
+      sessions: [],
+      archivedSessions: [],
+      crons: [],
+      cronRuns: [],
+      settings: {
+        engineOrder: ['codex', 'dsh'],
+        engineDefaults: { dsh: { modelId: 'deepseek-default', effort: 'high' } },
+      } as never,
+    });
+    vi.mocked(client.call).mockImplementation(async (method: string) => {
+      if (method === 'engine.listAvailable') {
+        return [
+          { id: 'codex', label: 'Codex', available: true },
+          { id: 'dsh', label: 'DeepSeek Harness', available: true },
+        ];
+      }
+      if (method === 'engine.settingsCatalog') {
+        return {
+          dsh: {
+            models: [{ value: 'deepseek-default', label: 'DeepSeek Default', efforts: ['low', 'high'] }],
+            defaultEfforts: ['low', 'high'],
+            presets: [],
+          },
+        };
+      }
+      if (method === 'workspace.list' || method === 'cron.save') return [];
+      if (method === 'cron.runs') return { runs: [] };
+      return undefined as never;
+    });
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<CronSheet open={true} initialCreate={true} onClose={() => undefined} />);
+    });
+    typeNative(host.querySelector('input') as HTMLInputElement, '默认配置任务');
+    typeNative(host.querySelector('textarea') as HTMLTextAreaElement, 'test');
+    const dshBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'DSH');
+    expect(dshBtn).toBeTruthy();
+    await act(async () => { dshBtn!.click(); });
+
+    expect(host.textContent).toContain('DeepSeek Default');
+    expect(host.textContent).toContain('High');
+    const saveBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '保存');
+    expect(saveBtn).toBeTruthy();
+    await act(async () => { saveBtn!.click(); });
+
+    const saveCall = vi.mocked(client.call).mock.calls.findLast((c) => c[0] === 'cron.save');
+    const payload = (saveCall?.[1] as { task?: RemoteCronTask } | undefined)?.task;
+    expect(payload?.engine).toBe('dsh');
+    expect(payload?.modelId).toBe('deepseek-default');
+    expect(payload?.effort).toBe('high');
     await act(async () => root.unmount());
   });
 });

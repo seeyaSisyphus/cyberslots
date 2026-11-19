@@ -52,6 +52,7 @@ export interface UseCronEditorControllerOptions<TTask extends CronTaskLike> {
   readonly onChange: (next: TTask) => void;
   readonly dshPresets: readonly { readonly id: string; readonly isDefault?: boolean }[];
   readonly dshDefaultPreset?: string;
+  readonly engineDefaults?: Readonly<Partial<Record<string, { readonly modelId?: string; readonly effort?: string }>>>;
   readonly workspaces: readonly { readonly id: string }[];
   readonly archivedLookup: (sessionId: string) => boolean;
   readonly cronParallelConcurrency: number;
@@ -93,6 +94,7 @@ export function useCronEditorController<TTask extends CronTaskLike>({
   onChange,
   dshPresets,
   dshDefaultPreset,
+  engineDefaults,
   workspaces,
   archivedLookup,
   cronParallelConcurrency,
@@ -162,22 +164,24 @@ export function useCronEditorController<TTask extends CronTaskLike>({
 
   const switchHeadlessEngine = (engine: TTask['engine']): void => {
     if (engine === task.engine) return;
+    const defaults = engine ? engineDefaults?.[engine] : undefined;
     onChange({
       ...task,
       engine,
       agentPreset: dshPresetFor(engine, task.agentPreset),
-      modelId: '',
-      effort: undefined,
+      modelId: defaults?.modelId || '',
+      effort: defaults?.effort || undefined,
     });
   };
 
   const switchBoundEngine = (engine: TTask['switchEngine']): void => {
+    const defaults = engine ? engineDefaults?.[engine] : undefined;
     onChange({
       ...task,
       switchEngine: engine,
       agentPreset: dshPresetFor(engine, task.agentPreset),
-      modelId: '',
-      effort: undefined,
+      modelId: defaults?.modelId || '',
+      effort: defaults?.effort || undefined,
     });
   };
 
