@@ -1318,7 +1318,7 @@ export const en: Record<keyof typeof zh, string> = {
   cliChannelNpmBun: "npm·bun",
   cliChannelNpmExternal: "Non-npm global",
   cliChannelPath: "PATH",
-  cliChannelNative: "Native install",
+  cliChannelNative: "Native",
   cliChannelUnknown: "Unknown",
   cliDialogTitle: "Update engine CLI",
   cliDialogVersion: "Version",

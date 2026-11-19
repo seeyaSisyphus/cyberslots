@@ -738,7 +738,7 @@ export function EngineCliVersionSection({
                       <Tip content={info.anchorEntry ?? t(CHANNEL_KEY[info.channel] ?? 'cliChannelUnknown')} disabled={!info.anchorEntry}>
                         <span
                           title={info.anchorEntry}
-                          className={`inline-flex shrink-0 items-center rounded bg-bg-hover px-1.5 py-0.5 text-[9.5px] text-ink-faint cursor-help transition ${
+                          className={`inline-flex max-w-full items-center truncate rounded bg-bg-hover px-1.5 py-0.5 text-[9.5px] text-ink-faint cursor-help transition ${
                             isChecking ? 'opacity-50' : ''
                           }`}
                         >
@@ -775,12 +775,7 @@ export function EngineCliVersionSection({
                         {t('cliChecking')}
                       </span>
                     ) : canUpdate ? (
-                      <>
-                        {info.state === 'delegated' && badge && (
-                          <span className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[10px] ${badge.cls}`}>
-                            {t(badge.key)}
-                          </span>
-                        )}
+                      <Tip content={t('cliStateDelegated')} disabled={info.state !== 'delegated'} side="top">
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
@@ -790,7 +785,7 @@ export function EngineCliVersionSection({
                         >
                           {info.state === 'delegated' ? t('cliCheckAndUpdate') : t('cliUpdate')}
                         </button>
-                      </>
+                      </Tip>
                     ) : badge ? (
                       <span className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[10px] ${badge.cls}`}>
                         {t(badge.key)}

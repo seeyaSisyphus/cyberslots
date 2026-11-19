@@ -2496,5 +2496,16 @@
         "src/main/engine/SessionManager.ts"
       ]
     }
+,
+    "623": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/EngineCliVersionSection.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/EngineCliVersionSection.tsx",
+        "src/renderer/src/i18n/domains/settings.ts"
+      ]
+    }
   }
 }

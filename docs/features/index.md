@@ -1,5 +1,13 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-19 追加（引擎总览台账英文版列宽溢出收口 —— 渠道徽标 `Native install` 与「由更新器判断」状态胶囊重叠 · `delegated` 行只留主按钮、状态语义收进 Tip，功能设计遗漏补齐，详见 [04-features/04-10-settings.md](04-features/04-10-settings.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附英文界面「设置 › 引擎」截图反馈「英文版这里重叠了，怎么设计」—— `Antigravity` 行第 4 列渠道徽标 `Native install` 与第 5 列 `Updater decides` 胶囊直接叠在一起。判据：**功能设计遗漏** —— 2026-11-05「引擎总览单表台账」把 5 列网格定宽成 `grid-cols-[20px_minmax(0,1fr)_124px_64px_156px]` 时按**中文文案长度**校验塞得下，英文替换后没跟着规划：`Native install` ≈70px 超出渠道列 64px（内层 `shrink-0` 无截断、居中即向两侧溢出），`delegated` 行第 5 列并排 `Updater decides`（≈88px）+ `Check & update`（≈100px）+ `gap-2` ≈196px 超出 156px，`justify-end` 下溢出部分向左穿透盖住徽标；中文 `由更新器判断` + `检查并更新` ≈152px 恰好塞下，故只在英文版暴露。落地：
+> - **① `delegated` 行第 5 列只留一个动作（`src/renderer/src/components/EngineCliVersionSection.tsx`）** —— 移除与按钮并排的状态胶囊，「由更新器判断」收进 `Check & update` 主按钮的 `<Tip>` 悬浮提示（`disabled={info.state !== 'delegated'}`，其他状态不挂空 Tip）；第 5 列最宽回落到单个按钮。
+> - **② 渠道徽标改可收缩截断（同文件）** —— 徽标类名 `inline-flex shrink-0` → `inline-flex max-w-full truncate`，超长渠道名按列宽截断不再外溢，完整含义与锚定落盘路径仍由 `<Tip>` 与原生 `title` 承载。
+> - **③ 英文渠道文案收敛为同级短词（`src/renderer/src/i18n/domains/settings.ts`）** —— `cliChannelNative` 英文 `Native install` → `Native`，与既有 `npm` / `npm·bun` / `PATH` 同量级；中文「原生安装」不变（中文版文案不动）。
+> - **④ 验证** —— 定向 `npx vitest run src/renderer/src/components/EngineCliVersionSection.test.tsx` **49 例全绿**（`delegated` 用例改断「检查并更新」入口仍在、网格用例断言第 5 列不再含「由更新器判断」且仍只剩主按钮）；`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0；按契约 417 **未跑全量**，英文界面观感**待用户实测**。
+> - **行为口诀**：**「定宽列只放一个动作，状态语义进 Tip 不进列；徽标撑不开就截断，别靠缩短列宽赌文案」**。
+>
+> 最后更新：2026-11-19（**引擎总览台账英文版列宽溢出收口** —— 渠道徽标改 `max-w-full truncate` · `delegated` 行状态语义收进按钮 Tip · 英文 `Native` 短词 · 定向 49 例全绿，待用户实测）
 > 🆕 **2026-11-19 追加（桌面侧栏组头与工作区/项目行尾图标同轴收口 —— 「+」与「全部折叠 / 展开」并入会话行 `20.5px` 中轴，呈现层对齐规范入口遗漏收口，详见 [04-features/04-01-session-sidebar.md](04-features/04-01-session-sidebar.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附 `Projects` 组头截图反馈「左侧菜单，project/workspace 级别的加号和折叠菜单，也要和每个对话的加号和操作菜单图标对齐吧，加号菜单在左侧栏目的右侧图标纵向对齐线上」。判据：2026-11-17「右侧轴线双轨统一」把**会话行**卡片重定为 `pl-2 pr-1` + 行尾 `w-6` 内 17px 定宽槽（图标中轴 ≈`20.5px`），但**一级组头与工作区 / 项目行没跟上** —— 组头「+」中轴 ≈`28.5px`、工作区 / 项目行「+」≈`24.5px`，同列行尾图标差 4~8px 不共线，属呈现层对齐规范的入口遗漏（设计遗漏收口，非纯代码 bug）。
 > - **① 一级组头（`GroupHeader`）内边距与「+」槽同源** —— 外层 `px-2` → `pb-1 pl-2 pr-1 pt-3`（右内边距 8 → 4，与 `SessionRow` 卡片同源）；「+」两个分支（`EnginePick` 与纯 `Plus` 按钮，原 `p-1.5` 包裹 13px 图标撑成 25px 宽、中轴 ≈`28.5px`）统一改为 `flex h-[17px] w-[17px] items-center justify-center rounded-md p-0.5`，与会话行归档钮 / 分支徽标同款 17px 定宽槽；右侧按钮簇 `gap-0.5` → `gap-1`（与工作区 / 项目行同款）。
 > - **② 「全部折叠 / 全部展开」微按钮定宽居中槽** —— 原 `p-1` 由 12px 图标撑成 20px 宽、外形随图标宽度漂移，改 `flex h-[22px] w-[22px] items-center justify-center ... p-1` 固定槽位，图标恒定居中。

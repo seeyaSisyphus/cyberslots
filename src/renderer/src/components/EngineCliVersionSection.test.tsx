@@ -265,7 +265,7 @@ describe('EngineCliVersionSection：状态呈现', () => {
       queued: [],
     });
     const text = await renderSection();
-    expect(text).toContain('由更新器判断');
+    expect(text).toContain('检查并更新');
     // 不是 npm 链路的「升级」按钮，而是显式的委托入口。
     expect(hasUpdateButton()).toBe(false);
     await clickText('检查并更新');
@@ -903,8 +903,8 @@ describe('EngineCliVersionSection：多列水平严格对齐网格结构', () =>
     expect(gridRows[1]?.children[3]?.textContent).toBe('');
     // pi 第 5 列：未检测到
     expect(gridRows[1]?.children[4]?.textContent).toContain('未检测到');
-    // claude 第 5 列：由更新器判断，且包含检查并更新按钮
-    expect(gridRows[2]?.children[4]?.textContent).toContain('由更新器判断');
+    // claude 第 5 列：收进 Tip 后只保留「检查并更新」主按钮，不再并排独立状态胶囊
+    expect(gridRows[2]?.children[4]?.textContent).not.toContain('由更新器判断');
     expect(gridRows[2]?.children[4]?.querySelector('button')?.textContent).toContain('检查并更新');
   });
 });

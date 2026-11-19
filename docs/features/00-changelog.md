@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-11-19 追加（引擎总览台账英文版列宽溢出收口 —— 渠道徽标 `Native install` 与「由更新器判断」状态胶囊重叠 · `delegated` 行只留主按钮、状态语义收进 Tip，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-10-settings.md](04-features/04-10-settings.md) 同日条目）**：用户附英文界面「设置 › 引擎」截图反馈「英文版这里重叠了，怎么设计」。判据：**功能设计遗漏** —— 2026-11-05 收口的 5 列定宽网格按**中文文案长度**校验塞得下，英文替换后没跟着规划：`Native install` ≈70px 超出 64px 渠道列（内层 `shrink-0` 无截断，居中即向两侧溢出），`delegated` 行第 5 列并排 `Updater decides` + `Check & update` ≈196px 超出 156px，右对齐下向左穿透盖住徽标；中文两串合计 ≈152px 恰好塞下，故只在英文版暴露。落地：
+> - **① 第 5 列单动作（`src/renderer/src/components/EngineCliVersionSection.tsx`）**：移除与「检查并更新」按钮并排的状态胶囊，「由更新器判断」收进按钮的 `<Tip>`（`disabled={info.state !== 'delegated'}`）。
+> - **② 渠道徽标可收缩（同文件）**：`inline-flex shrink-0` → `inline-flex max-w-full truncate`，超长渠道名截断不外溢，完整含义与锚定路径仍由 `<Tip>` / `title` 承载。
+> - **③ 英文短词（`src/renderer/src/i18n/domains/settings.ts`）**：`cliChannelNative` 英文 `Native install` → `Native`，与 `npm` / `npm·bun` / `PATH` 同量级；中文「原生安装」不变。
+> - **④ 验证**：定向 `npx vitest run src/renderer/src/components/EngineCliVersionSection.test.tsx` **49 例全绿**；`npm run typecheck` 四段 + 全链静态门禁 exit 0；按契约 417 **未跑全量**，英文界面观感**待用户实测**。
+> - **行为口诀**：**「定宽列只放一个动作，状态语义进 Tip 不进列；徽标撑不开就截断，别靠缩短列宽赌文案」**。
+>
+> 最后更新：2026-11-19（**引擎总览台账英文版列宽溢出收口** —— 渠道徽标改 `max-w-full truncate` · `delegated` 行状态语义收进按钮 Tip · 英文 `Native` 短词 · 定向 49 例全绿，待用户实测）
 > 🆕 **2026-11-19 追加（桌面侧栏组头与工作区/项目行尾图标同轴收口 —— 「+」/「全部折叠」并入会话行 `20.5px` 中轴，详见 [index.md](index.md) 与 [04-features/04-01-session-sidebar.md](04-features/04-01-session-sidebar.md) 同日条目）**：用户附 `Projects` 组头截图反馈「project/workspace 级别的加号和折叠菜单，也要和每个对话的加号和操作菜单图标对齐，加号菜单在左侧栏目的右侧图标纵向对齐线上」。判据：2026-11-17「右侧轴线双轨统一」只把**会话行**卡片重定为 `pl-2 pr-1` + 行尾 17px 定宽槽（中轴 ≈`20.5px`），一级组头与工作区 / 项目行没跟上（组头「+」≈`28.5px`、工作区 / 项目行 ≈`24.5px`），属呈现层对齐规范的入口遗漏。
 > - **① 一级组头（`src/renderer/src/components/sidebar/SidebarGroups.tsx` 的 `GroupHeader`）**：外层 `px-2` → `pb-1 pl-2 pr-1 pt-3`；「+」两分支（`EnginePick` / 纯 `Plus`）由 `p-1.5` 改 `flex h-[17px] w-[17px] items-center justify-center rounded-md p-0.5`（与会话行归档钮同款 17px 定宽槽）；右侧簇 `gap-0.5` → `gap-1`；「全部折叠 / 全部展开」`p-1`（20px 撑宽）→ `flex h-[22px] w-[22px] ... p-1` 定宽居中槽。
 > - **② 工作区 / 项目行（同文件 `WorkspaceGroup` / `ProjectGroup`）**：行容器 `px-2 py-1` → `py-1 pl-2 pr-1`，行尾「+」（`EnginePick`）同改 17px 定宽槽。中轴 = nav `px-2` 8 + 行 `pr-1` 4 + 8.5 = **`20.5px`**，与下方会话行行尾钮共线；「数字 / 胶囊右缘 `12px`」第二轨不变。
