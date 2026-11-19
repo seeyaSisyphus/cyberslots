@@ -2459,6 +2459,18 @@
         "src/shared/engines/index.ts",
         "scripts/check-deps.mjs"
       ]
+    },
+    "620": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/antigravity.test.ts",
+        "mobile/src/components/UsageStatsTab.antigravity.test.tsx"
+      ],
+      "owner": [
+        "src/shared/antigravityPoolCache.ts",
+        "src/shared/antigravity.ts",
+        "src/main/providers/antigravity/accountPool.ts"
+      ]
     }
   }
 }
