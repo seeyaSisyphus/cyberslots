@@ -256,7 +256,7 @@ export function withCurrent<T extends ModelOption>(
 /** 隐藏黑名单字段（`AppSettings` 的键；手机 `PublicSettings` 投影同形同值域）。 */
 export type HiddenModelField = Extract<
   keyof AppSettings,
-  'opencodeHiddenModels' | 'ompHiddenModels'
+  'opencodeHiddenModels' | 'ompHiddenModels' | 'piHiddenModels'
 >;
 
 /** 黑名单的**可读字段面**：桌面 `AppSettings` 与手机 `PublicSettings` 都结构满足
@@ -264,7 +264,7 @@ export type HiddenModelField = Extract<
 export type HiddenModelSettings = Readonly<Partial<Record<HiddenModelField, readonly string[]>>>;
 
 /** 引擎 → `AppSettings` 隐藏黑名单字段（**读**语义单一真源）。
- *  写语义仍由 `@shared/remote` 的 `HiddenModelsCarrier`（opencode/omp 增量）承担。 */
+ *  写语义仍由 `@shared/remote` 的 `HiddenModelsCarrier`（opencode/omp/pi 增量）承担。 */
 export const HIDDEN_MODEL_FIELDS: Readonly<PartialEngineMap<HiddenModelField>> = mapPartialEngineManifests(
   (m) => m.hiddenModelField,
 );
@@ -272,8 +272,8 @@ export const HIDDEN_MODEL_FIELDS: Readonly<PartialEngineMap<HiddenModelField>> =
 /** 手机端「模型展示管理」抽屉的引擎规格（读字段 / 增量写字段 / 提示文案键）。 */
 export interface ModelVisibilitySpec {
   field: HiddenModelField;
-  deltaField: 'opencodeHiddenModelsDelta' | 'ompHiddenModelsDelta';
-  hintKey: 'ocHideHint' | 'ompHideHint';
+  deltaField: 'opencodeHiddenModelsDelta' | 'ompHiddenModelsDelta' | 'piHiddenModelsDelta';
+  hintKey: 'ocHideHint' | 'ompHideHint' | 'piHideHint';
 }
 
 export const MODEL_VISIBILITY_SPECS: Readonly<PartialEngineMap<ModelVisibilitySpec>> = mapPartialEngineManifests(

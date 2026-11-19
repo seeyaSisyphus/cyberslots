@@ -671,6 +671,7 @@ export interface MobileTranslations {
   mvCurrentModelNote: string;
   ocHideHint: string;
   ompHideHint: string;
+  piHideHint: string;
   ocSearchModel: string;
   ocNoMatch: string;
   /** 清空搜索框（**不可**复用 `close`：同屏两个「关闭」会让读屏用户无法分辨）。 */

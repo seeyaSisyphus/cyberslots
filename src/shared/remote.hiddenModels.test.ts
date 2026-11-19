@@ -179,3 +179,30 @@ describe('omp 黑名单', () => {
     expect('opencodeHiddenModels' in out).toBe(false);
   });
 });
+
+describe('pi 黑名单', () => {
+  it('hiddenModelsChanged 认 piHiddenModels：只改 pi 也算变，顺序无关，undefined 与 [] 等价', () => {
+    expect(hiddenModelsChanged({ piHiddenModels: [] }, { piHiddenModels: ['p/x'] })).toBe(true);
+    expect(hiddenModelsChanged({ piHiddenModels: ['p/x'] }, { piHiddenModels: ['p/x'] })).toBe(false);
+    expect(hiddenModelsChanged({ piHiddenModels: ['a', 'b'] }, { piHiddenModels: ['b', 'a'] })).toBe(false);
+    expect(hiddenModelsChanged({}, { piHiddenModels: [] })).toBe(false);
+  });
+
+  it('★ piHiddenModelsDelta 必须被剥离，且对 before 权威值合并，删空落 []', () => {
+    const out = resolveHiddenModelsDeltaPatch(
+      { piHiddenModels: ['other/x'] },
+      { piHiddenModelsDelta: { add: ['own/y'] }, themeMode: 'dark' },
+    );
+    expect('piHiddenModelsDelta' in out, '命令字段绝不能出现在结果里').toBe(false);
+    expect(out.piHiddenModels).toEqual(['other/x', 'own/y']);
+    expect(out.themeMode).toBe('dark');
+
+    const cleared = resolveHiddenModelsDeltaPatch(
+      { opencodeHiddenModels: ['oc/x'], ompHiddenModels: ['omp/y'], piHiddenModels: ['pi/z'] },
+      { piHiddenModelsDelta: { remove: ['pi/z'] } },
+    );
+    expect(cleared.piHiddenModels).toEqual([]);
+    expect('opencodeHiddenModels' in cleared).toBe(false);
+    expect('ompHiddenModels' in cleared).toBe(false);
+  });
+});

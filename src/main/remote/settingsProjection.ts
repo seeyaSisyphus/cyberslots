@@ -918,6 +918,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     // 写成条件展开（空则省略）会让旧桌面与新手机端的组合退化成永久只读。
     opencodeHiddenModels: s.opencodeHiddenModels ?? [],
     ompHiddenModels: s.ompHiddenModels ?? [],
+    piHiddenModels: s.piHiddenModels ?? [],
     xagent: sanitizeXAgentSettings(s.xagent),
     stt,
     // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。

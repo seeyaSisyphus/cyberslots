@@ -483,6 +483,7 @@ export interface PublicSettings {
   cronParallelConcurrency?: number;
   opencodeHiddenModels?: string[];
   ompHiddenModels?: string[];
+  piHiddenModels?: string[];
   xagent?: XAgentSettings;
 }
 

@@ -739,6 +739,7 @@ export const zh: MobileTranslations = {
   mvCurrentModelNote: '正在使用的模型即使被隐藏，也会保留在当前对话的选择器里',
   ocHideHint: '隐藏不常用的模型 — 只影响本程序内的模型选择器，不修改 opencode 配置。',
   ompHideHint: '隐藏不常用的模型 — 不修改 ~/.omp。',
+  piHideHint: '隐藏不常用的模型 — 不修改 ~/.pi。',
   ocSearchModel: '搜索模型…',
   ocNoMatch: '无匹配模型',
   mvClearSearch: '清空搜索',

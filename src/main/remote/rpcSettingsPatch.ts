@@ -226,7 +226,7 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
   // **不在这里合并** —— 合并真源是 @shared/remote 的 `resolveHiddenModelsDeltaPatch`
   //（与桌面 IPC.settingsSet 同一份实现），由调用方对**权威当前值**应用；
   // sanitize 里看不到「合并基准」，预合并一次会让两处实现分叉。
-  for (const key of ['opencodeHiddenModelsDelta', 'ompHiddenModelsDelta'] as const) {
+  for (const key of ['opencodeHiddenModelsDelta', 'ompHiddenModelsDelta', 'piHiddenModelsDelta'] as const) {
     // 退役 id 兼容：旧手机端仍发 `ompRpcHiddenModelsDelta` → 就地归一。
     const raw = p[key] ?? (key === 'ompHiddenModelsDelta' ? p[LEGACY_OMP_RPC_HIDDEN_MODELS_DELTA_KEY] : undefined);
     if (raw === undefined) continue;

@@ -183,7 +183,10 @@ export function engineModelDefault(engine: EngineId, src: EngineModelSource): st
     },
     'claude-aliases': () => 'default',
     'dsh-catalog': () => dshCatalog?.models[0]?.slug ?? '',
-    'pi-probe': () => piModels[0]?.slug ?? '',
+    'pi-probe': () => {
+      const hidden = new Set(hiddenModelSlugs(src.settings, engine));
+      return piModels.find((m) => !hidden.has(m.slug))?.slug ?? '';
+    },
     'antigravity-probe': () => antigravityModels[0]?.slug ?? '',
     'opencode-catalog': () => {
       if (!ocCatalog) return '';

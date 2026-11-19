@@ -36,6 +36,7 @@ function baseSettings(extra: Partial<AppSettings> = {}): AppSettings {
     themeMode: 'dark',
     opencodeHiddenModels: [],
     ompHiddenModels: [],
+    piHiddenModels: [],
     subagentRoles: {},
     builtinAgentSwitches: [],
     builtinAgentTakeovers: [],
@@ -106,6 +107,15 @@ describe('UpdateSettingsService.update — before/patch/next', () => {
 
     expect(current().opencodeHiddenModels).toEqual(['b/y']);
     expect(second.patch.opencodeHiddenModels).toEqual(['b/y']);
+  });
+
+  it('piHiddenModelsDelta 落成 piHiddenModels 并从 patch 剥离（绝不写进 settings.json）', () => {
+    const { service, setSpy } = harness(baseSettings({ piHiddenModels: ['pi/keep'] }));
+    const result = service.update({ piHiddenModelsDelta: { add: ['pi/new'], remove: ['pi/keep'] } });
+
+    expect(result.patch.piHiddenModels).toEqual(['pi/new']);
+    expect(result.patch).not.toHaveProperty('piHiddenModelsDelta');
+    expect(setSpy.mock.calls[0]?.[0]).not.toHaveProperty('piHiddenModelsDelta');
   });
 });
 

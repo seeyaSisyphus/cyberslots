@@ -27,6 +27,8 @@ export const PI_MANIFEST = {
   stripsModelPrefix: true,
   canonicalizesModelId: false,
   subagentModelSyntax: 'default',
+  hiddenModelField: 'piHiddenModels',
+  modelVisibilitySpec: { field: 'piHiddenModels', deltaField: 'piHiddenModelsDelta', hintKey: 'piHideHint' },
   sidechatIsolation: 'none',
   raceReadOnlyMode: { permissionMode: 'default', planMode: false },
   fiveImageLimit: false,

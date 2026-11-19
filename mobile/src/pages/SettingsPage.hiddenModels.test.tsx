@@ -71,6 +71,8 @@ function baseSettings(over: Record<string, unknown> = {}): never {
     errorRetry: { enabled: false, maxAttempts: 3 },
     workspaceAutoTrust: false,
     opencodeHiddenModels: [],
+    ompHiddenModels: [],
+    piHiddenModels: [],
     screencast: { browserEnabled: false, computerEnabled: false, inputEnabled: true, pinSet: false },
     ...over,
   } as never;
@@ -461,6 +463,67 @@ describe('SettingsPage 模型展示管理', () => {
       useRemoteStore.getState().handleEvent(
         'settings.updated',
         baseSettings({ engineOrder: ['omp'], ompHiddenModels: ['prov/x'] }),
+      );
+    });
+    await flush();
+    const after = rowButtons().find((b) => (b.getAttribute('aria-label') ?? '').startsWith('Model X'));
+    expect(after?.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  // ── pi ──────────────────────────────────────────────────────────────────
+
+  const piCatalog = (): void => {
+    callSpy.mockImplementation(async (method: string) =>
+      method === 'engine.settingsCatalog'
+        ? { pi: { models: OC_MODELS, defaultEfforts: [], visibility: { rows: OC_ROWS } } }
+        : {},
+    );
+  };
+
+  it('★ pi 引擎分类下出现入口行且计数取 piHiddenModels', async () => {
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['pi'], piHiddenModels: ['prov/x'] }),
+    });
+    piCatalog();
+    await openEngines();
+    expect(host.textContent).toContain('管理展示的模型');
+    expect(host.textContent).toContain('显示 1 / 2');
+  });
+
+  it('★ pi 点一行发出 piHiddenModelsDelta 增量，乐观投影剥离命令键且与服务端同口径', async () => {
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['pi'], piHiddenModels: ['prov/x'] }),
+    });
+    piCatalog();
+    await openEngines();
+    await openSheet();
+    const rowY = rowButtons().find((b) => (b.getAttribute('aria-label') ?? '').startsWith('Model Y'));
+    await click(rowY);
+    expect(updateSettings).toHaveBeenLastCalledWith({ piHiddenModelsDelta: { add: ['prov/y'] } });
+    const local = useRemoteStore.getState().settings as unknown as Record<string, unknown>;
+    expect(local.piHiddenModels).toEqual(mergeHiddenModelsDelta(['prov/x'], { add: ['prov/y'] }));
+    expect(local.piHiddenModels).toEqual(['prov/x', 'prov/y']);
+    expect('piHiddenModelsDelta' in local).toBe(false);
+
+    const rowX = rowButtons().find((b) => (b.getAttribute('aria-label') ?? '').startsWith('Model X'));
+    await click(rowX);
+    expect(updateSettings).toHaveBeenLastCalledWith({ piHiddenModelsDelta: { remove: ['prov/x'] } });
+  });
+
+  it('★ pi 抽屉 hint 用 piHideHint；settings.updated 推送实时翻转行态', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['pi'], piHiddenModels: [] }) });
+    piCatalog();
+    await openEngines();
+    await openSheet();
+    expect(sheet()?.textContent ?? '').toContain(mobileZh.piHideHint);
+
+    const before = rowButtons().find((b) => (b.getAttribute('aria-label') ?? '').startsWith('Model X'));
+    expect(before?.getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      useRemoteStore.getState().handleEvent(
+        'settings.updated',
+        baseSettings({ engineOrder: ['pi'], piHiddenModels: ['prov/x'] }),
       );
     });
     await flush();

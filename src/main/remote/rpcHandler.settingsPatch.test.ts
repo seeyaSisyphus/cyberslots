@@ -23,9 +23,10 @@ function settings(extra: Record<string, unknown> = {}): AppSettings {
     browserUse: { enabled: false, mode: 'managed' },
     errorRetry: { enabled: false, maxAttempts: 3, initialDelayMs: 1000, maxDelayMs: 60_000, jitterRatio: 0.2 },
     remote: { enabled: false, relayUrl: 'wss://relay.example', hostId: 'host', hostSecretEncrypted: 'x'.repeat(64), devices: [] },
-    // 两栏黑名单各自独立（opencode / omp）：夹具给全两栏，「互不串写」类断言才有真实基准。
+    // 各栏黑名单各自独立（opencode / omp / pi）：夹具给全各栏，「互不串写」类断言才有真实基准。
     opencodeHiddenModels: [],
     ompHiddenModels: [],
+    piHiddenModels: [],
     ...extra,
   } as unknown as AppSettings;
 }
@@ -436,6 +437,44 @@ describe('settings.update — 模型展示黑名单增量写', () => {
     const call = push.mock.calls.find((c) => c[0] === 'settings.updated');
     expect(call, '必须广播权威投影').toBeTruthy();
     expect((call![1] as { ompHiddenModels: string[] }).ompHiddenModels).toEqual(['a/x']);
+  });
+
+  // ── pi 黑名单 ───────────────────────────────────────────────────────────
+
+  it('★ pi 增量合并、删空落 []、不串写 opencode/omp', async () => {
+    const { rpc, current } = harness(settings({ opencodeHiddenModels: ['oc/x'], ompHiddenModels: ['omp/y'], piHiddenModels: ['pi/a'] }));
+    const res = await rpc.handle('settings.update', { piHiddenModelsDelta: { add: ['pi/b'] } }, ctx);
+    expect(current().piHiddenModels).toEqual(['pi/a', 'pi/b']);
+    expect((res as { piHiddenModels: unknown }).piHiddenModels).toEqual(['pi/a', 'pi/b']);
+    expect(current().opencodeHiddenModels).toEqual(['oc/x']);
+    expect(current().ompHiddenModels).toEqual(['omp/y']);
+
+    await rpc.handle('settings.update', { piHiddenModelsDelta: { remove: ['pi/a', 'pi/b'] } }, ctx);
+    expect(current().piHiddenModels).toEqual([]);
+    expect(current().piHiddenModels).not.toBeUndefined();
+  });
+
+  it('★ pi delta 形状非法 → -32602 拒绝且不落库；整表 piHiddenModels 忽略', async () => {
+    for (const bad of ['a/x', ['a/x'], { add: 'a/x' }, { add: [42] }, { remove: [null] }]) {
+      const { rpc, current } = harness(settings({ piHiddenModels: ['keep/me'] }));
+      await expect(rpc.handle('settings.update', { piHiddenModelsDelta: bad }, ctx)).rejects.toMatchObject({ code: -32602 });
+      expect(current().piHiddenModels).toEqual(['keep/me']);
+    }
+    const { rpc, current } = harness(settings({ piHiddenModels: ['a/x'] }));
+    await rpc.handle('settings.update', { piHiddenModels: ['only/this'] }, ctx);
+    expect(current().piHiddenModels).toEqual(['a/x']);
+  });
+
+  it('★ pi 黑名单真变化才逐会话重推 runtime 并广播 settings.updated', async () => {
+    const { rpc, pushRuntimeFor, push } = harness(settings({ piHiddenModels: ['a/x'] }));
+    await rpc.handle('settings.update', { piHiddenModelsDelta: { add: ['a/x'] } }, ctx);
+    expect(pushRuntimeFor).not.toHaveBeenCalled();
+
+    await rpc.handle('settings.update', { piHiddenModelsDelta: { add: ['b/y'] } }, ctx);
+    expect(pushRuntimeFor.mock.calls.map((c) => c[0])).toEqual(['s1', 's2']);
+    const call = push.mock.calls.filter((c) => c[0] === 'settings.updated').at(-1);
+    expect(call, '必须广播权威投影').toBeTruthy();
+    expect((call![1] as { piHiddenModels: string[] }).piHiddenModels).toEqual(['a/x', 'b/y']);
   });
 });
 

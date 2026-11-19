@@ -184,6 +184,18 @@ describe('engineModelDefault · 默认模型', () => {
     expect(engineModelDefault('omp', src)).toBe('p/y');
   });
 
+  it('pi 列表按 piHiddenModels 过滤，隐藏首项后默认到下一可见项', () => {
+    const src = source({
+      settings: { piHiddenModels: ['anthropic/claude-sonnet-4'] } as never,
+      piModels: [
+        { slug: 'anthropic/claude-sonnet-4', provider: 'anthropic', modelID: 'claude-sonnet-4', displayName: 'Claude Sonnet 4', efforts: ['off', 'max'] },
+        { slug: 'deepseek/deepseek-reasoner', provider: 'deepseek', modelID: 'deepseek-reasoner', displayName: 'DeepSeek R1', efforts: ['off', 'high'] },
+      ],
+    });
+    expect(enumerateEngineModelOptions('pi', src).map((o) => o.value)).toEqual(['deepseek/deepseek-reasoner']);
+    expect(engineModelDefault('pi', src)).toBe('deepseek/deepseek-reasoner');
+  });
+
   it('claude 默认槽位恒为 default', () => {
     expect(engineModelDefault('claude', source())).toBe('default');
   });

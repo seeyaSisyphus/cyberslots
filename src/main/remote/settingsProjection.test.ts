@@ -156,7 +156,21 @@ describe('toPublicSettings — 模型展示黑名单投影', () => {
     expect(onlyOc).toMatchObject({ opencodeHiddenModels: ['oc/x'], ompHiddenModels: [] });
 
     const onlyRpc = toPublicSettings(legacySettings({ ompHiddenModels: ['rpc/z'] }));
-    expect(onlyRpc).toMatchObject({ opencodeHiddenModels: [], ompHiddenModels: ['rpc/z'] });
+    expect(onlyRpc).toMatchObject({ opencodeHiddenModels: [], ompHiddenModels: ['rpc/z'], piHiddenModels: [] });
+  });
+
+  it('★ pi 第四栏缺省也**恒下发 []**，显式值原样下发且与其它栏互不套用', () => {
+    const pub = toPublicSettings(legacySettings());
+    expect(pub.piHiddenModels).toEqual([]);
+    expect(pub.piHiddenModels).not.toBeUndefined();
+    expect('piHiddenModels' in pub).toBe(true);
+
+    const onlyPi = toPublicSettings(legacySettings({ piHiddenModels: ['anthropic/claude-sonnet-4'] }));
+    expect(onlyPi).toMatchObject({
+      opencodeHiddenModels: [],
+      ompHiddenModels: [],
+      piHiddenModels: ['anthropic/claude-sonnet-4'],
+    });
   });
 });
 /**

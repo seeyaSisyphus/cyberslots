@@ -20,7 +20,7 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineConfigsSnapshot, OmpCatalog } from '@shared/types';
+import type { EngineConfigsSnapshot, OmpCatalog, PiConfigModelView } from '@shared/types';
 
 import { useChatStore } from '../store/chatStore';
 import { resetEngineConfigsSnapshotForTest, setEngineConfigsSnapshot } from '../store/engineConfigsSnapshot';
@@ -33,6 +33,11 @@ const OMP_CATALOG: OmpCatalog = {
     { slug: 'p/y', provider: 'p', providerName: 'Pprov', modelID: 'y', displayName: 'p/y' },
   ],
 };
+
+const PI_MODELS: PiConfigModelView[] = [
+  { slug: 'anthropic/claude-sonnet-4', provider: 'anthropic', modelID: 'claude-sonnet-4', displayName: 'Claude Sonnet 4', efforts: ['off', 'max'] },
+  { slug: 'deepseek/deepseek-chat', provider: 'deepseek', modelID: 'deepseek-chat', displayName: 'DeepSeek Chat', efforts: ['off'] },
+];
 
 const roots: Root[] = [];
 /** 渲染期回填最新一次 hook 返回值（宿主组件本身不渲染 DOM）。 */
@@ -73,6 +78,7 @@ function seedStore(settings: Record<string, unknown>): void {
   useChatStore.setState({
     settings: { language: 'zh', ...settings } as never,
     ompCatalog: OMP_CATALOG,
+    piModels: PI_MODELS,
     opencodeCatalog: null,
     dshCatalog: null,
     // hook 激活期的四个拉取动作：桩掉，只测目录 → 列表/默认值的纯投影口径。
@@ -104,7 +110,7 @@ afterEach(() => {
     });
   }
   document.body.innerHTML = '';
-  useChatStore.setState({ ompCatalog: null } as never);
+  useChatStore.setState({ ompCatalog: null, piModels: [] } as never);
   resetEngineConfigsSnapshotForTest();
   vi.restoreAllMocks();
 });
@@ -125,6 +131,16 @@ describe('useEngineCatalogs · defaultModel 取 omp 可见集首项', () => {
     await mountHost();
 
     expect(holder.current!.defaultModel('omp')).toBe('p/y');
+  });
+});
+
+describe('useEngineCatalogs · pi 黑名单与默认模型', () => {
+  it('pi 列表按 piHiddenModels 过滤，隐藏首项时 defaultModel 让位到下一可见项', async () => {
+    seedStore({ piHiddenModels: ['anthropic/claude-sonnet-4'] });
+    await mountHost();
+
+    expect(values('pi')).toEqual(['deepseek/deepseek-chat']);
+    expect(holder.current!.defaultModel('pi')).toBe('deepseek/deepseek-chat');
   });
 });
 

@@ -33,6 +33,7 @@ function makeSettingsStore(overrides: Partial<AppSettings> = {}): SettingsStore 
     engineOrder: Object.keys(ENGINE_LABELS) as EngineId[],
     opencodeHiddenModels: [],
     ompHiddenModels: [],
+    piHiddenModels: [],
     ...overrides,
   });
 }
@@ -288,5 +289,56 @@ describe('engineCatalogFacade', () => {
     const uninstalled = await getEngineSettingsCatalog({ settings }, { force: true });
     expect(mockWarmPiCatalog).not.toHaveBeenCalled();
     expect(uninstalled.pi).toBeUndefined();
+  });
+
+  it('filters pi selection models by piHiddenModels while keeping full visibility.rows', async () => {
+    const { getEngineSettingsCatalog } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore({
+      piCliPath: '/opt/pi/bin/pi',
+      piHiddenModels: ['anthropic/claude-sonnet-4'],
+    });
+    const piModels = [
+      {
+        slug: 'anthropic/claude-sonnet-4',
+        provider: 'anthropic',
+        modelID: 'claude-sonnet-4',
+        displayName: 'Claude Sonnet 4',
+        contextWindow: 200_000,
+        efforts: ['off', 'high'],
+        defaultEffort: 'high',
+      },
+      {
+        slug: 'deepseek/deepseek-chat',
+        provider: 'deepseek',
+        modelID: 'deepseek-chat',
+        displayName: 'DeepSeek Chat',
+        efforts: ['off'],
+        defaultEffort: 'off',
+      },
+    ];
+    mockWarmPiCatalog.mockResolvedValueOnce({ ok: true, models: 2, cliIdentity: '/opt/pi/bin/pi' });
+    mockPiCatalogSnapshotFromProbe.mockImplementationOnce((res: { ok?: boolean; cliIdentity?: string }) => ({
+      models: res.ok ? piModels : [],
+      cliIdentity: res.cliIdentity ?? '/opt/pi/bin/pi',
+      revision: 1,
+    }));
+
+    const catalog = await getEngineSettingsCatalog({ settings }, { force: true });
+    expect(catalog.pi?.models.map((m) => m.value)).toEqual(['deepseek/deepseek-chat']);
+    expect(catalog.pi?.visibility?.rows).toEqual([
+      {
+        slug: 'anthropic/claude-sonnet-4',
+        providerID: 'anthropic',
+        providerName: 'anthropic',
+        label: 'Claude Sonnet 4',
+        contextWindow: 200_000,
+      },
+      {
+        slug: 'deepseek/deepseek-chat',
+        providerID: 'deepseek',
+        providerName: 'DeepSeek',
+        label: 'DeepSeek Chat',
+      },
+    ]);
   });
 });

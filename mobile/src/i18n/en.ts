@@ -739,6 +739,7 @@ export const en: MobileTranslations = {
   mvCurrentModelNote: 'A model in use stays in the current chat’s picker even while hidden',
   ocHideHint: 'Hide rarely used models — affects only this app’s model picker; opencode config is untouched.',
   ompHideHint: 'Hide rarely used models — ~/.omp is untouched.',
+  piHideHint: 'Hide rarely used models — ~/.pi is untouched.',
   ocSearchModel: 'Search models…',
   ocNoMatch: 'No matching models',
   mvClearSearch: 'Clear search',

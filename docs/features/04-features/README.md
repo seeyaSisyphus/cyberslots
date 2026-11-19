@@ -1,4 +1,4 @@
-本章 330 个功能模块（编号至 4.360）已按模块拆分为独立文件：
+本章 332 个功能模块（编号至 4.362）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -345,3 +345,4 @@
 | 4.359 browser use 二阶段对标 DevTools / Playwright MCP（`verify_page` 第 50 原语 13 类断言 + 有界重试 + 仅 agent/隔离页的 `matrix` · `visual_compare` YIQ/抗锯齿/`mask`/`diffRegions` 归因/可选 `stabilize` · 快照冗余 `StaticText` 剪枝与 `boxes` 视口盒 · 单帧免全量 `DOM.getDocument` · `includeSnapshot:"diff"` · MCP 工具三档 Profile（full/core/testing） · 内置 CDP 桥 OOPIF iframe 虚拟子会话 / ExecutionContext 缓存重放 / 状态账本断连回滚 / Builtin `contentTracing` 兜底 / 慢 RPC 档位 / O(1) 查页 · 批注复验像素差异热力图与录制导出 Playwright 脚本） | [04-359-builtin-browser-agent-verification-and-cdp-reliability.md](04-359-builtin-browser-agent-verification-and-cdp-reliability.md) |
 | 4.360 架构整改落地与防退化门禁收口（应用服务层 + 领域事件总线 · 共享领域七域类型与双端纯模型/无头控制器 · 27 个巨型文件拆回体量政策 · 依赖边界 D1–D14 与 deps-baseline 清零 · 引擎插件端口补全 D13 · 基线账本守恒校验 · 生命周期旁路进 typecheck:web） | [04-360-architecture-refactor-and-guard-hardening.md](04-360-architecture-refactor-and-guard-hardening.md) |
 | 4.361 架构枢纽纯度守卫与全仓基线防膨胀闭环（H1–H4 结构纯度：barrel 纯 re-export / `ipc.ts` 禁 ipcMain 且紧上限 / `rpcHandler.handle()` 纯字典派发 / `sessionPort.ts` 纯类型端口 · 20 份基线单一判据 `lib/baselineDiff.mjs` + 注册对账守卫 · `commit-msg` 与 `land` 共用同一判据，膨胀或删除必须带 `Baseline-Regression:` 理由 · 新增 P3/P4 跨引擎一致性接缝包 · Pi/Kimi 测试改走公开接口后兼容性基线 132→121，契约 626） | [04-361-arch-hub-and-baseline-ratchet-guards.md](04-361-arch-hub-and-baseline-ratchet-guards.md) |
+| 4.362 Pi 引擎模型展示管理（模型隐藏）双端接入（`piHiddenModels` 第四栏 · 增量 delta 写入与权威值合并 · 主进程选择面过滤 + 管理面全量 `visibility.rows` · 桌面 `PiModelVisibility` 复用 `ModelVisibility` · 手机抽屉 `HIDDEN_MODELS_DELTA_PATCH` 表驱动编译期兜底） | [04-362-pi-model-visibility.md](04-362-pi-model-visibility.md) |

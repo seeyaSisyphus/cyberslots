@@ -35,7 +35,7 @@ beforeEach(() => {
     piCatalogGet: vi.fn().mockResolvedValue({ models: [] }),
   };
   useChatStore.setState({
-    settings: { language: 'zh', piCliPath: '' } as never,
+    settings: { language: 'zh', piCliPath: '', piHiddenModels: [] } as never,
     piModels: [],
     refreshEngineConfigsTracked: realRefreshTracked,
   });
@@ -108,10 +108,26 @@ const snapWithModels: PiConfigSnapshot = {
 };
 
 describe('PiConfigCard', () => {
+  async function expandGroup(name: string): Promise<void> {
+    const head = Array.from(container.querySelectorAll('div')).find(
+      (d) => (d.textContent ?? '').startsWith(name) && d.className.includes('cursor-pointer'),
+    );
+    await act(async () => {
+      (head as HTMLElement | undefined)?.click();
+    });
+  }
+
+  function rowBySlug(slug: string): HTMLElement | undefined {
+    return Array.from(container.querySelectorAll<HTMLElement>('div[title]')).find(
+      (d) => d.getAttribute('title') === slug,
+    );
+  }
+
   it('★ 展示安装版本、CLI 路径与模型目录计数', async () => {
     await act(async () => {
       root.render(<PiConfigCard snap={snapWithModels} />);
     });
+    await expandGroup('anthropic');
     const text = container.textContent ?? '';
     expect(text).toContain('1.4.0');
     expect(text).toContain('/usr/local/bin/pi');
@@ -296,6 +312,7 @@ describe('PiConfigCard', () => {
       for (let i = 0; i < 8; i += 1) await Promise.resolve();
     });
     expect(useChatStore.getState().piModels.map((m) => m.slug)).toEqual(['anthropic/faux-b']);
+    await expandGroup('anthropic');
     expect(container.textContent).toContain('/opt/pi-b');
     expect(container.textContent).toContain('1.5.0');
     expect(container.textContent).toContain('Faux B');
@@ -326,9 +343,57 @@ describe('PiConfigCard', () => {
       refresh.click();
       for (let i = 0; i < 4; i += 1) await Promise.resolve();
     });
+    await expandGroup('anthropic');
     const text = container.textContent ?? '';
     // 旧模型不丢（避免空白惊吓），但本次失败原因不能因 models.length>0 被隐藏。
     expect(text).toContain('Claude Sonnet 4');
     expect(text).toContain('new path probe failed');
+  });
+
+  it('★ 模型展示管理：提示用 piHideHint，点眼睛发 piHiddenModelsDelta 增量，隐藏项仍在列表里', async () => {
+    const saveSettings = vi.fn().mockResolvedValue(undefined);
+    const twoModels: PiConfigSnapshot = {
+      ...snapWithModels,
+      models: [
+        ...snapWithModels.models!,
+        {
+          slug: 'anthropic/claude-opus-4',
+          provider: 'anthropic',
+          modelID: 'claude-opus-4',
+          displayName: 'Claude Opus 4',
+          efforts: ['off', 'max'],
+          defaultEffort: 'max',
+        },
+      ],
+    };
+    useChatStore.setState({
+      settings: { language: 'zh', piCliPath: '', piHiddenModels: ['anthropic/claude-sonnet-4'] } as never,
+      saveSettings,
+    } as never);
+    await act(async () => {
+      root.render(<PiConfigCard snap={twoModels} />);
+    });
+    const text = container.textContent ?? '';
+    expect(text).toContain(zh.piHideHint);
+    expect(text).toContain(zh.mvShown.replace('{a}', '1').replace('{b}', '2'));
+
+    await expandGroup('anthropic');
+    // 已隐藏的模型仍在管理列表里，点击触发 remove 增量。
+    const hiddenRow = rowBySlug('anthropic/claude-sonnet-4');
+    expect(hiddenRow).toBeTruthy();
+    await act(async () => {
+      hiddenRow?.click();
+    });
+    expect(saveSettings).toHaveBeenLastCalledWith({
+      piHiddenModelsDelta: { remove: ['anthropic/claude-sonnet-4'] },
+    });
+
+    // 未隐藏的模型点击触发 add 增量，且只带 piHiddenModelsDelta。
+    await act(async () => {
+      rowBySlug('anthropic/claude-opus-4')?.click();
+    });
+    const last = saveSettings.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(last).toEqual({ piHiddenModelsDelta: { add: ['anthropic/claude-opus-4'] } });
+    expect(Object.keys(last)).toEqual(['piHiddenModelsDelta']);
   });
 });

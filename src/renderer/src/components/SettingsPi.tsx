@@ -13,17 +13,18 @@
  *     （`EngineCliVersionSection`）承载。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileLock2, RefreshCw } from 'lucide-react';
 
 import { engineManifest, type EngineModelCatalogSource } from '@shared/engines';
-import type { EngineConfigsSnapshot, EngineId, PiConfigSnapshot } from '@shared/types';
+import { modelProviderLabel } from '@shared/modelCatalog';
+import type { EngineConfigsSnapshot, EngineId, PiConfigModelView, PiConfigSnapshot } from '@shared/types';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { resetPiCatalogRevision } from '../store/piCatalogRevision';
 import { BrandSpinner } from './brand';
 import { AntigravityConfigCard } from './SettingsAntigravity';
-import { Tip } from './Tip';
+import { ModelVisibility } from './SettingsEngineCards';
 
 export function PiConfigCard({
   snap,
@@ -132,25 +133,39 @@ export function PiConfigCard({
           {catalogError && (
             <div className="pl-[88px] text-[10.5px] leading-4 text-warn">{catalogError}</div>
           )}
-          {models.length > 0 && (
-            <div className="flex flex-wrap gap-1 pl-[88px]">
-              {models.slice(0, 12).map((m) => (
-                <Tip key={m.slug} content={m.slug}>
-                  <span className="rounded-md bg-bg-panel px-1.5 py-0.5 font-mono text-[10.5px] text-ink-soft">
-                    {m.displayName ?? m.slug}
-                  </span>
-                </Tip>
-              ))}
-              {models.length > 12 && (
-                <span className="rounded-md bg-bg-panel px-1.5 py-0.5 font-mono text-[10.5px] text-ink-faint">
-                  +{models.length - 12}
-                </span>
-              )}
-            </div>
-          )}
+          {models.length > 0 && <PiModelVisibility models={models} />}
         </div>
       )}
     </div>
+  );
+}
+
+/** Pi 的模型展示管理 — 与 opencode / omp 同款 UI；黑名单为 `piHiddenModels`。
+ *  只影响本程序内的选择器/赛马配置，不修改 ~/.pi。
+ *
+ *  导出供单测。 */
+export function PiModelVisibility({ models }: { models: readonly PiConfigModelView[] }): JSX.Element {
+  const t = useT();
+  const hiddenList = useChatStore((s) => s.settings?.piHiddenModels);
+  const saveSettings = useChatStore((s) => s.saveSettings);
+  const rows = useMemo(
+    () =>
+      models.map((m) => ({
+        slug: m.slug,
+        providerID: m.provider,
+        providerName: modelProviderLabel(m.provider),
+        label: m.displayName ?? m.modelID,
+        contextWindow: m.contextWindow,
+      })),
+    [models],
+  );
+  return (
+    <ModelVisibility
+      rows={rows}
+      hiddenList={hiddenList}
+      hint={t('piHideHint')}
+      onPersist={(delta) => void saveSettings({ piHiddenModelsDelta: delta })}
+    />
   );
 }
 

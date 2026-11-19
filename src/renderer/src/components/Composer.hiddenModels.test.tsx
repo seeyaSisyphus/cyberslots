@@ -18,9 +18,10 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { OmpCatalog, SessionMeta } from '@shared/types';
+import type { OmpCatalog, PiConfigModelView, SessionMeta } from '@shared/types';
 
 import { useChatStore, type SessionUiState } from '../store/chatStore';
+import { resetPiCatalogLoaderForTest } from '../store/piCatalogLoader';
 import Composer, { ModelPicker } from './Composer';
 
 const SID = 's-omp-hidden';
@@ -33,6 +34,12 @@ const OMP_CATALOG: OmpCatalog = {
     { slug: 'p/z', provider: 'p', providerName: 'Pprov', modelID: 'z', displayName: 'p/z' },
   ],
 };
+
+const PI_MODELS: PiConfigModelView[] = [
+  { slug: 'p/a', provider: 'p', modelID: 'a', displayName: 'p/a', efforts: ['off', 'max'], defaultEffort: 'max' },
+  { slug: 'p/x', provider: 'p', modelID: 'x', displayName: 'p/x', efforts: ['off', 'max'], defaultEffort: 'max' },
+  { slug: 'p/b', provider: 'p', modelID: 'b', displayName: 'p/b', efforts: ['off', 'max'], defaultEffort: 'max' },
+];
 
 const meta = (engine: SessionMeta['engine'], modelId: string): SessionMeta => ({
   id: SID,
@@ -121,6 +128,7 @@ function baseState(engine: SessionMeta['engine'], current: string, available: st
     ompCatalog: OMP_CATALOG,
     opencodeCatalog: null,
     dshCatalog: null,
+    piModels: PI_MODELS,
     efforts: {},
     sending: {},
     cancelling: {},
@@ -167,7 +175,8 @@ afterEach(() => {
     });
   }
   document.body.innerHTML = '';
-  useChatStore.setState({ sessions: [], ui: {}, efforts: {}, activeSessionId: null });
+  useChatStore.setState({ sessions: [], ui: {}, efforts: {}, piModels: [], activeSessionId: null });
+  resetPiCatalogLoaderForTest();
   vi.restoreAllMocks();
 });
 
@@ -216,6 +225,41 @@ describe('Composer · Ctrl+M 循环模型跨过被隐藏项', () => {
     expect(useChatStore.getState().ui[SID]!.models.current).toBe('p/b');
 
     // 再按一次：b → 回卷到 a（可见环只有两项，x 永不进入）。
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', ctrlKey: true, bubbles: true }));
+    });
+    expect(useChatStore.getState().ui[SID]!.models.current).toBe('p/a');
+  });
+});
+
+describe('ModelPicker & Composer · pi 取 piHiddenModels 黑名单', () => {
+  it('pi 会话：piHiddenModels 命中的模型不出现在列表里，当前模型命中仍保留', async () => {
+    baseState('pi', 'p/a', ['p/a', 'p/x', 'p/b'], { piHiddenModels: ['p/x'] });
+    const { container } = mount(<ModelPicker sessionId={SID} />);
+    await openModelsView(container);
+    expect(modelsListText()).toContain('p/a');
+    expect(modelsListText()).toContain('p/b');
+    expect(modelsListText()).not.toContain('p/x');
+
+    baseState('pi', 'p/x', ['p/x', 'p/b'], { piHiddenModels: ['p/x'] });
+    const { container: c2 } = mount(<ModelPicker sessionId={SID} />);
+    await openModelsView(c2);
+    expect(modelsListText()).toContain('p/x');
+    expect(modelsListText()).toContain('p/b');
+  });
+
+  it('pi：Ctrl+M 循环模型跨过被 piHiddenModels 隐藏的项', async () => {
+    baseState('pi', 'p/a', ['p/a', 'p/x', 'p/b'], { piHiddenModels: ['p/x'] });
+    mount(<Composer key={SID} sessionId={SID} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', ctrlKey: true, bubbles: true }));
+    });
+    expect(useChatStore.getState().ui[SID]!.models.current).toBe('p/b');
+
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', ctrlKey: true, bubbles: true }));
     });

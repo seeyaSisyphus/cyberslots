@@ -117,10 +117,11 @@ describe('RemoteService filterHiddenModels — omp 黑名单过滤（buildRuntim
   });
 });
 
-describe('RemoteService filterHiddenModels — 两引擎各取各自的黑名单（参数化）', () => {
+describe('RemoteService filterHiddenModels — 三引擎各取各自的黑名单（参数化）', () => {
   const CASES: Array<{ engine: EngineId; key: string }> = [
     { engine: 'opencode', key: 'opencodeHiddenModels' },
     { engine: 'omp', key: 'ompHiddenModels' },
+    { engine: 'pi', key: 'piHiddenModels' },
   ];
 
   for (const { engine, key } of CASES) {
@@ -135,4 +136,15 @@ describe('RemoteService filterHiddenModels — 两引擎各取各自的黑名单
       expect(availableAfter(meta, foreign, ['c/a', 'c/b'])).toEqual(['c/a', 'c/b']);
     });
   }
+
+  it('pi 会话：当前模型即使在 piHiddenModels 内也保留在 available 里', () => {
+    const meta = metaOf('pi', 'anthropic/hidden-b');
+    expect(
+      availableAfter(meta, { piHiddenModels: ['anthropic/hidden-b', 'anthropic/keep-c'] }, [
+        'anthropic/keep-a',
+        'anthropic/hidden-b',
+        'anthropic/keep-c',
+      ]),
+    ).toEqual(['anthropic/keep-a', 'anthropic/hidden-b']);
+  });
 });

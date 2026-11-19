@@ -26,6 +26,7 @@ import {
   modelOptionsFromWire,
   modelProviderLabel,
   modelProviderOf,
+  modelVisibilitySpec,
   shouldShowModelSearch,
   stripProviderPrefix,
   withCurrent,
@@ -180,12 +181,20 @@ describe('隐藏黑名单', () => {
   const settings = {
     opencodeHiddenModels: ['oc/hidden'],
     ompHiddenModels: ['omp/hidden'],
+    piHiddenModels: ['pi/hidden'],
   } as unknown as AppSettings;
 
   it('引擎 → 字段表命中；未知/缺设置 → []', () => {
     expect(HIDDEN_MODEL_FIELDS.opencode).toBe('opencodeHiddenModels');
+    expect(HIDDEN_MODEL_FIELDS.pi).toBe('piHiddenModels');
     expect(hiddenModelSlugs(settings, 'opencode')).toEqual(['oc/hidden']);
     expect(hiddenModelSlugs(settings, 'omp')).toEqual(['omp/hidden']);
+    expect(hiddenModelSlugs(settings, 'pi')).toEqual(['pi/hidden']);
+    expect(modelVisibilitySpec('pi')).toEqual({
+      field: 'piHiddenModels',
+      deltaField: 'piHiddenModelsDelta',
+      hintKey: 'piHideHint',
+    });
     expect(hiddenModelSlugs(settings, 'codex')).toEqual([]);
     expect(hiddenModelSlugs(null, 'omp')).toEqual([]);
     expect(hiddenModelSlugs(settings, undefined)).toEqual([]);

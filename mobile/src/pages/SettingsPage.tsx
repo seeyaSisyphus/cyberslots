@@ -21,7 +21,7 @@ import { engineDisplayLabel, filterKnownEngineIds, type EngineId as SharedEngine
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 // 模型选择器条目的单一真源（短名 / provider 分组 / 隐藏过滤 / 当前值兜底）：与对话内
 // 模型列表、赛马、定时任务同一份实现（契约 202/455），本页不再自写 `modelOptionOf`。
-import { hiddenModelSlugs, modelOptionsFromWire, modelVisibilitySpec, type ModelOption, type WireModelOption } from '@shared/modelCatalog';
+import { hiddenModelSlugs, modelOptionsFromWire, modelVisibilitySpec, type ModelOption, type ModelVisibilitySpec, type WireModelOption } from '@shared/modelCatalog';
 import {
   DEFAULT_DEVICE_MONITOR_CONFIG,
   DEVICE_DURATION_MAX_SEC,
@@ -60,7 +60,7 @@ import { useT, useLocale, type MobileLocale, type MobileMsgKey } from '../i18n';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 // 黑名单增量的合并真源：与主进程 `sanitizeRemotePublicPatch` 用的是**同一份**实现 ——
 // 本地乐观投影与服务端必须同口径，否则界面当场与权威值分叉。
-import { mergeHiddenModelsDelta } from '@shared/remote';
+import { mergeHiddenModelsDelta, type HiddenModelsDelta } from '@shared/remote';
 import type { EngineId, EngineInfo, PublicSettings, PublicSettingsPatch, PublicSTTSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
 import { useHaptic, haptics } from '../hooks/useHaptic';
 import { copyText } from '../services/clipboard';
@@ -125,14 +125,21 @@ const CATEGORIES: CategoryItem[] = [
   { id: 'info', key: 'catDevice' },
 ];
 
+const HIDDEN_MODELS_DELTA_PATCH: Record<ModelVisibilitySpec['deltaField'], (delta: HiddenModelsDelta) => PublicSettingsPatch> = {
+  opencodeHiddenModelsDelta: (delta) => ({ opencodeHiddenModelsDelta: delta }),
+  ompHiddenModelsDelta: (delta) => ({ ompHiddenModelsDelta: delta }),
+  piHiddenModelsDelta: (delta) => ({ piHiddenModelsDelta: delta }),
+};
+
 export function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPatch): PublicSettings {
   // 命令字段（`*Delta`）先剥离：它们是**写形态**，不是设置项。顶层 `...patch` spread 会把
   // 它们原样挂进本地 settings（`{opencodeHiddenModelsDelta: {...}}`），既污染本地快照，
   // 又让下游 `settings.opencodeHiddenModels` 的语义变得可疑 —— 服务端同样要剥离
   //（`resolveHiddenModelsDeltaPatch`），两端同口径。
-  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, race: racePatch, xagent: xagentPatch, ...plain } = patch;
+  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, piHiddenModelsDelta, race: racePatch, xagent: xagentPatch, ...plain } = patch;
   void opencodeHiddenModelsDelta;
   void ompHiddenModelsDelta;
+  void piHiddenModelsDelta;
   // engineDefaults 本地乐观投影：**刻意与服务端 sanitize 口径相反** —— 这里必须保留显式空串
   // （'' = 清空信号，JSON 会丢 undefined，用 undefined 表达清空会被服务端当作「未提供」保留旧值）；
   // 而 @shared/engineDefaults 的 mergeEngineDefaultsPatch 是服务端 sanitize（空串 = 删除字段回落引擎默认）。
@@ -170,6 +177,9 @@ export function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSett
   const ompHiddenModels = patch.ompHiddenModelsDelta
     ? mergeHiddenModelsDelta(prev.ompHiddenModels, patch.ompHiddenModelsDelta)
     : prev.ompHiddenModels;
+  const piHiddenModels = patch.piHiddenModelsDelta
+    ? mergeHiddenModelsDelta(prev.piHiddenModels, patch.piHiddenModelsDelta)
+    : prev.piHiddenModels;
   const stt: PublicSTTSettings | undefined = patch.stt
     ? {
         enabled: patch.stt.enabled ?? prev.stt?.enabled ?? false,
@@ -260,6 +270,7 @@ export function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSett
     subagentRoles,
     opencodeHiddenModels,
     ompHiddenModels,
+    piHiddenModels,
   };
 }
 
@@ -1555,12 +1566,8 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
           hint={t(visibilitySpec.hintKey)}
           onPersist={(delta) =>
             // 只提交被改动的 slug（增量）；服务端对权威当前值合并。
-            // 两个引擎各走自己那一栏的 delta 键。
-            commit(
-              visibilitySpec.deltaField === 'ompHiddenModelsDelta'
-                ? { ompHiddenModelsDelta: delta }
-                : { opencodeHiddenModelsDelta: delta },
-            )
+            // 各引擎各走自己那一栏的 delta 键（表驱动，缺引擎编译期报错）。
+            commit(HIDDEN_MODELS_DELTA_PATCH[visibilitySpec.deltaField](delta))
           }
           onRetry={() => {
             catalogRefreshRef.current = true;
