@@ -353,9 +353,31 @@ export function windowCrossedReset(quota: AntigravityAccountQuotaView | undefine
   );
 }
 
-function ageWithin(ts: number, now: number, windowMs: number): boolean {
+/** 仅当目标有效通道下所有低于阈值的必填窗口都已跨过各自重置时刻时才返回 true；任一低余量窗口未重置均继续拦截快切。 */
+export function channelLowWindowsAllReset(
+  quota: AntigravityAccountQuotaView | undefined,
+  channel: AntigravityQuotaChannel | 'unknown',
+  minFraction: number,
+  now: number,
+): boolean {
+  if (!quota || channel === 'unknown') return false;
+  const effective = antigravityEffectiveQuotaChannel(quota, channel);
+  const required = antigravityRequiredQuotaWindows(effective);
+  const matching = quota.windows.filter((w) => w.channel === effective && required.includes(w.window));
+  if (matching.length < required.length) return false;
+  const low = matching.filter((w) => w.remainingFraction < minFraction);
+  if (low.length === 0) return false;
+  return low.every((w) => w.resetsAt !== undefined && w.resetsAt > quota.queriedAt && w.resetsAt <= now);
+}
+
+export function ageWithin(
+  ts: number,
+  now: number,
+  windowMs: number,
+  maxSkewMs = ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS,
+): boolean {
   const age = now - ts;
-  return age >= -ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS && age < windowMs;
+  return age >= -maxSkewMs && age < windowMs;
 }
 
 export function selectCachedAutoView(params: {

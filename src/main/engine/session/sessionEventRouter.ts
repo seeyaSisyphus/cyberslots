@@ -198,7 +198,6 @@ export class SessionEventRouter {
     if (this.host.turnOrdering.dropRetiredEvent(sessionId, event)?.action === 'drop') return;
     this.host.turnOrdering.beforeEngineEvent(sessionId, event);
     this.host.turnInvariants.observe(sessionId, this.host.sessions.get(sessionId)?.meta.engine, event);
-    this.host.observeAgyRecovery(sessionId, event);
     event = this.host.trackTurnOutputDuration(sessionId, event);
     this.host.trackUsageCheckpoint(sessionId, event);
 
@@ -224,6 +223,7 @@ export class SessionEventRouter {
       }
       this.maybeNotify(s.meta, event);
     }
+    this.host.observeAgyRecovery(sessionId, event);
     this.trackTurnText(sessionId, event);
     markEventProducerEpoch(event, eventEpoch);
     this.host.emitLocal(sessionId, event);

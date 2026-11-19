@@ -106,6 +106,7 @@ import { FlightRecorder, shouldEnableFlightRecorder, type IncidentBundleResult }
 import {
   createSessionAccountRecovery,
   disposeEngineAccountPool,
+  type AntigravityActiveSessionHint,
   type SessionAccountRecovery,
 } from './engineAccountRecovery';
 import {
@@ -166,7 +167,7 @@ import type { SessionUsageRuntimeCoordinator } from './session/sessionUsageRunti
 import type { SessionDomainEventPort } from './session/domainEventPort';
 import type { SessionEventRouter } from './session/sessionEventRouter';
 import type { SessionSwitchCoordinator } from './session/sessionSwitchCoordinator';
-import type { SessionPromptCoordinator } from './session/sessionPromptCoordinator';
+import { hasActiveEngineBackgroundWork, type SessionPromptCoordinator } from './session/sessionPromptCoordinator';
 import type { SessionRuntimeLifecycle } from './session/sessionRuntimeLifecycle';
 import type { SessionSubagentCoordinator } from './session/sessionSubagentCoordinator';
 import type { SessionWorktreeCoordinator } from './session/sessionWorktreeCoordinator';
@@ -523,10 +524,11 @@ export class SessionManager implements SessionPort {
     cliPath: () => this.settings.get().antigravityCliPath,
     meta: (id) => this.sessions.get(id)?.meta,
     enabled: (meta) => ENGINE_REGISTRY[meta.engine]?.hasNativeAccountRecovery === true && this.settings.get().antigravityAutoSwitch === true && !meta.archived,
-    handover: (sessionId, slot, replayOriginal) => this.handoverAntigravityAccount(sessionId, slot, replayOriginal),
+    handover: (sessionId, slot, replayOriginal, options) => this.handoverAntigravityAccount(sessionId, slot, replayOriginal, options),
     announce: (sessionId, text) => this.appendSystemText(sessionId, text),
     resume: (id, text, atts, effort) => this.prompt(id, text, atts, effort, undefined, 'auto', undefined, 'dispatch', true).then(() => {}),
     resumeGoal: (id, obj, atts) => this.setGoal(id, obj, atts),
+    activeSessions: () => this.activeAccountRecoverySessions(),
   });
 
   constructor(
@@ -2431,8 +2433,42 @@ export class SessionManager implements SessionPort {
 
   // ---------------------------------------------------------------- private
 
-  private async handoverAntigravityAccount(sessionId: string, slot: AntigravityAccountSlotId, replayOriginal: boolean): Promise<void> {
-    return this.runtimeLifecycle.handoverAntigravityAccount(sessionId, slot, replayOriginal);
+  private activeAccountRecoverySessions(): AntigravityActiveSessionHint[] {
+    const out: AntigravityActiveSessionHint[] = [];
+    for (const s of this.sessions.values()) {
+      if (ENGINE_REGISTRY[s.meta.engine]?.hasNativeAccountRecovery !== true) continue;
+      if (s.meta.archived || s.meta.antigravityAccountSlot === undefined) continue;
+      const busy =
+        s.meta.status === 'running' ||
+        s.meta.status === 'awaiting' ||
+        s.meta.status === 'starting' ||
+        (this.dispatchingCount.get(s.meta.id) ?? 0) > 0 ||
+        this.agyRecovery.isHandovering(s.meta.id) ||
+        this.turnOpen.has(s.meta.id) ||
+        hasActiveEngineBackgroundWork(s);
+      if (!busy) continue;
+      out.push({
+        sessionId: s.meta.id,
+        slot: s.meta.antigravityAccountSlot,
+        modelId: s.desiredModel || s.meta.modelId,
+      });
+    }
+    return out;
+  }
+
+  private async handoverAntigravityAccount(
+    sessionId: string,
+    slot: AntigravityAccountSlotId,
+    replayOriginal: boolean,
+    options?: { activateSlot?: boolean; skipSeed?: boolean },
+  ): Promise<void> {
+    return this.runtimeLifecycle.handoverAntigravityAccount(
+      sessionId,
+      slot,
+      replayOriginal,
+      options?.activateSlot ?? true,
+      options,
+    );
   }
 
   /** 适配器事件 sink 的唯一构造点：捕获 `(sessionId, epoch)`，事件到达时按会话 当前代比对。 */

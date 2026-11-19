@@ -622,6 +622,11 @@ describe('accountPool · findFailover 选号', () => {
 
     clock.now = 6000;
     queried.length = 0;
+    await expect(pool.findFailover(1, 'gemini-3.1-pro-high')).resolves.toEqual({ kind: 'switch', slot: 3 });
+    expect(queried).toEqual([1]);
+
+    clock.now = 1000 + 6 * 60_000;
+    queried.length = 0;
     await expect(pool.findFailover(1, 'gemini-3.1-pro-high')).resolves.toEqual({ kind: 'switch', slot: 2 });
     expect(queried).toEqual([1, 2]);
   });
@@ -632,6 +637,7 @@ describe('accountPool · findFailover 选号', () => {
     seedCredentials(root, 3);
     const clock = { now: 1_000 };
     let slot2FiveHour = 0;
+    let slot3FiveHour = 1;
     const thirdParty = (fiveHour: number, weekly: number): WindowInput[] => [
       ...GEMINI_READY,
       ['thirdParty', '5h', fiveHour, 5_000],
@@ -643,7 +649,7 @@ describe('accountPool · findFailover 选号', () => {
       async (account) => {
         if (account.slot === 1) return quota(thirdParty(0, 0), clock.now);
         if (account.slot === 2) return quota(thirdParty(slot2FiveHour, 0.48), clock.now);
-        return quota(thirdParty(1, 0.5), clock.now);
+        return quota(thirdParty(slot3FiveHour, 0.5), clock.now);
       },
       () => clock.now,
     );
@@ -658,7 +664,8 @@ describe('accountPool · findFailover 选号', () => {
     slot2FiveHour = 1;
     await pool.queryAccount(2, true);
     expect(readState(root).accounts?.['2']).toBeUndefined();
-    await expect(pool.findFailover(1, 'claude-opus-5-5')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    slot3FiveHour = 0;
+    await expect(pool.findFailover(3, 'claude-opus-5-5')).resolves.toEqual({ kind: 'switch', slot: 2 });
   });
 
   it('冷启动加载 quota-cache.json 时自动修复旧版遗留的虚高周冷却', async () => {
@@ -2709,5 +2716,691 @@ describe('Scheme A + Scheme B：智能分层重查、优先级队列、单槽插
     const beforeAuth = pool4Updates;
     pool4.noteAuthRequired(2);
     expect(pool4Updates).toBe(beforeAuth + 1);
+  });
+});
+
+describe('accountPool · 三层统一切号、双快切信号、策略 C 与 Pre-Turn 选号', () => {
+  it('Layer 1：源槽通道在冷却期内（超旧 15s 如 2 分钟后）0 次探源槽；unknown/legacy/authBlocked/时钟回拨>8d 不短路', async () => {
+    // 1) 源槽通道冷却期（2 分钟后，远超旧 15s）直接 0 探测跳过源槽
+    const root1 = makeRoot();
+    seedCredentials(root1, 2);
+    const clock1 = { now: 100_000 };
+    const queried1: number[] = [];
+    seedState(root1, {
+      version: 1,
+      activeSlot: 1,
+      accounts: {
+        1: { cooldownUntil: clock1.now + 30 * 60_000, cooldowns: { gemini: clock1.now + 30 * 60_000 } },
+      },
+    });
+    const pool1 = makePool(root1, async (acc) => {
+      queried1.push(acc.slot);
+      return quota(GEMINI_READY, clock1.now);
+    }, () => clock1.now);
+    await pool1.queryAccount(2, true);
+    queried1.length = 0;
+    clock1.now += 2 * 60_000;
+    await expect(pool1.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    expect(queried1).toEqual([]);
+
+    // 2) unknown 通道 / 仅有旧版 cooldownUntil 无 cooldowns / authBlocked(current) / 时钟回拨残余 > 8d 均不短路
+    const root2 = makeRoot();
+    seedCredentials(root2, 2);
+    const clock2 = { now: 100_000 };
+    const queried2: number[] = [];
+    seedState(root2, {
+      version: 1,
+      activeSlot: 1,
+      accounts: {
+        1: { cooldownUntil: clock2.now + 10 * 60_000 }, // 仅 legacy cooldownUntil，无 cooldowns
+      },
+    });
+    const pool2 = makePool(root2, async (acc) => {
+      queried2.push(acc.slot);
+      return acc.slot === 1 ? quota(GEMINI_EMPTY, clock2.now) : quota(GEMINI_READY, clock2.now);
+    }, () => clock2.now);
+    await pool2.queryAccount(2, true);
+    queried2.length = 0;
+    await expect(pool2.findFailover(1, 'qwen3-coder')).resolves.toEqual({ kind: 'unconfirmed' });
+    expect(queried2).toEqual([1]);
+
+    queried2.length = 0;
+    await expect(pool2.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    expect(queried2).toEqual([1]);
+
+    // authBlocked(current) 不得短路
+    const root3 = makeRoot();
+    seedCredentials(root3, 2);
+    const clock3 = { now: 100_000 };
+    const queried3: number[] = [];
+    seedState(root3, {
+      version: 1,
+      activeSlot: 1,
+      accounts: {
+        1: { authRequiredAt: clock3.now - 10, cooldownUntil: clock3.now + 60_000, cooldowns: { gemini: clock3.now + 60_000 } },
+      },
+    });
+    const pool3 = makePool(root3, async (acc) => {
+      queried3.push(acc.slot);
+      return acc.slot === 1 ? quota(GEMINI_EMPTY, clock3.now) : quota(GEMINI_READY, clock3.now);
+    }, () => clock3.now);
+    await pool3.queryAccount(2, true);
+    queried3.length = 0;
+    await expect(pool3.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    expect(queried3).toEqual([1]);
+
+    // 时钟回拨导致冷却残余 > 8d 不短路
+    const root4 = makeRoot();
+    seedCredentials(root4, 2);
+    const clock4 = { now: 100_000 };
+    const queried4: number[] = [];
+    seedState(root4, {
+      version: 1,
+      activeSlot: 1,
+      accounts: {
+        1: { cooldownUntil: clock4.now + 9 * 86_400_000, cooldowns: { gemini: clock4.now + 9 * 86_400_000 } },
+      },
+    });
+    const pool4 = makePool(root4, async (acc) => {
+      queried4.push(acc.slot);
+      return acc.slot === 1 ? quota(GEMINI_EMPTY, clock4.now) : quota(GEMINI_READY, clock4.now);
+    }, () => clock4.now);
+    await pool4.queryAccount(2, true);
+    queried4.length = 0;
+    await expect(pool4.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    expect(queried4).toEqual([1]);
+  });
+
+  it('Layer 2：activeSlot 与通道偏好优先于低槽号、5m 干净缓存 vs 30s 脏槽、preferredByChannel 5m 过期与 Pro/argonInGemini/failoverByKey 隔离', async () => {
+    // 1) activeSlot 优先于低槽号 + 跨通道 preferredByChannel 在 activeSlot 被覆盖后仍为 Claude 收敛，5m 后过期
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    seedCredentials(root, 4);
+    const clock = { now: 1_000_000 };
+    const fullPro: WindowInput[] = [
+      ...GEMINI_READY,
+      ['thirdParty', '5h', 0.9, clock.now + 3_600_000],
+      ['thirdParty', 'weekly', 0.9, clock.now + 7 * 86_400_000],
+    ];
+    let slot4Exhausted = false;
+    const queried: number[] = [];
+    const pool = makePool(root, async (acc) => {
+      queried.push(acc.slot);
+      if (acc.slot === 1 || (acc.slot === 4 && slot4Exhausted)) {
+        return quota([
+          ['gemini', '5h', 0, clock.now + 120_000],
+          ['gemini', 'weekly', 0, clock.now + 120_000],
+          ['thirdParty', '5h', 0, clock.now + 120_000],
+          ['thirdParty', 'weekly', 0, clock.now + 120_000],
+        ], clock.now);
+      }
+      return quota(fullPro, clock.now);
+    }, () => clock.now);
+    await pool.queryAccount(2, true);
+    await pool.queryAccount(3, true);
+    await pool.queryAccount(4, true);
+
+    // 设置 activeSlot = 3 并发起 Claude 切号（从 1 切）→ activeSlot(3) 优先于低槽号 2
+    pool.setActiveSlot(3);
+    queried.length = 0;
+    await expect(pool.findFailover(1, 'claude-opus-4-6')).resolves.toEqual({ kind: 'switch', slot: 3 });
+    expect(queried).toEqual([1]); // slot 3 是脏槽但 <30s，0ms 秒切
+
+    // 之后将 activeSlot 改到槽 4（如 Gemini Flash 会话操作）→ Claude 在 5m 内仍因 preferredByChannel 收敛回槽 3
+    pool.setActiveSlot(4);
+    clock.now += 60_000; // 1 分钟后：槽 3 脏槽已过 30s
+    await pool.queryAccount(3, true); // 刷新使其干净（5m 缓存）
+    await pool.queryAccount(4, true);
+    slot4Exhausted = true;
+    queried.length = 0;
+    await expect(pool.findFailover(4, 'claude-opus-4-6')).resolves.toEqual({ kind: 'switch', slot: 3 });
+
+    // 推进 6 分钟越过 preferredByChannel 5m TTL 与 5m ready cache：slot 2 < slot 3，恢复按槽号选 2
+    clock.now += 6 * 60_000;
+    queried.length = 0;
+    await expect(pool.findFailover(4, 'claude-opus-4-6')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    expect(queried).toEqual([4, 2]);
+
+    // 2) Signal (a)：干净槽 5m 免检（4 分钟仍 0ms 秒切）vs 脏槽 30s 限窗（31 秒必须重查）
+    const root2 = makeRoot();
+    seedCredentials(root2, 2);
+    const clock2 = { now: 1_000_000 };
+    const queried2: number[] = [];
+    const pool2 = makePool(root2, async (acc) => {
+      queried2.push(acc.slot);
+      return acc.slot === 1
+        ? quota([['gemini', '5h', 0, clock2.now + 600_000], ['gemini', 'weekly', 0, clock2.now + 900_000]], clock2.now)
+        : quota(GEMINI_READY, clock2.now);
+    }, () => clock2.now);
+    await pool2.queryAccount(2, true);
+    clock2.now += 4 * 60_000; // 4 分钟（< 5m 干净窗）
+    queried2.length = 0;
+    await expect(pool2.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    expect(queried2).toEqual([1]); // 干净槽 4m 内免查 2
+
+    await pool2.queryAccount(2, true); // 刷新
+    pool2.markSlotDirty(2); // 标脏
+    clock2.now += 31_000; // 超过 30s 脏槽窗
+    queried2.length = 0;
+    await expect(pool2.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    expect(queried2).toEqual([2]); // 1 仍在冷却免查，2 标脏超 30s 必须重查
+
+    // 3) failoverByKey 隔离同通道 gemini-3-flash (std) 与 gemini-4-hydrogen (pro)
+    const root3 = makeRoot();
+    seedCredentials(root3, 2);
+    seedCredentials(root3, 3);
+    const clock3 = { now: 1_000_000 };
+    let releaseSlow!: () => void;
+    const gate = new Promise<void>((r) => { releaseSlow = r; });
+    const pool3 = makePool(root3, async (acc) => {
+      if (acc.slot === 1) {
+        await gate;
+        return quota(GEMINI_EMPTY, clock3.now);
+      }
+      if (acc.slot === 2) return quota(GEMINI_READY, clock3.now); // 仅免费 Gemini
+      return quota([
+        ...GEMINI_READY,
+        ['thirdParty', '5h', 1, clock3.now + 60_000],
+        ['thirdParty', 'weekly', 1, clock3.now + 90_000],
+      ], clock3.now); // Pro 槽
+    }, () => clock3.now);
+    const stdP = pool3.findFailover(1, 'gemini-3-flash');
+    const proP = pool3.findFailover(1, 'gemini-4-hydrogen');
+    await Promise.resolve();
+    releaseSlow();
+    await expect(stdP).resolves.toEqual({ kind: 'switch', slot: 2 });
+    await expect(proP).resolves.toEqual({ kind: 'switch', slot: 3 });
+
+    // 4) argonInGemini 合并池下的显式钉子冷却在冷重启后仍按共享 gemini 通道正确对账，且共享 Signal (b)
+    const root4 = makeRoot();
+    seedCredentials(root4, 2);
+    const clock4 = { now: 1_000_000 };
+    let slot1GemFrac = 0.3;
+    const pool4 = makePool(root4, async (acc) => {
+      if (acc.slot === 1) {
+        return {
+          ...quota([
+            ['gemini', '5h', slot1GemFrac, clock4.now + 600_000],
+            ['gemini', 'weekly', 0.8, clock4.now + 7 * 86_400_000],
+            ['thirdParty', '5h', 1, clock4.now + 600_000],
+            ['thirdParty', 'weekly', 1, clock4.now + 7 * 86_400_000],
+          ], clock4.now),
+          argonInGemini: true,
+        };
+      }
+      return quota([
+        ...GEMINI_READY,
+        ['argon', 'weekly', 1, clock4.now + 7 * 86_400_000],
+      ], clock4.now);
+    }, () => clock4.now);
+    await expect(pool4.findFailover(1, 'gemini-4-argon-high', { quotaResetMs: 600_000 })).resolves.toEqual({ kind: 'switch', slot: 2 });
+    expect(readState(root4).accounts?.['1']?.cooldowns).toEqual({ gemini: clock4.now + 600_000 });
+    // 冷重启后加载 quota-cache.json，仍能识别 argonInGemini 并保持 gemini 钉子冷却
+    clock4.now += 60_000;
+    const pool4Restarted = makePool(root4, async () => quota(GEMINI_READY, clock4.now), () => clock4.now);
+    expect(readState(root4).accounts?.['1']?.cooldowns).toEqual({ gemini: 1_000_000 + 600_000 });
+    slot1GemFrac = 1;
+    await pool4Restarted.queryAccount(1, true);
+    expect(readState(root4).accounts?.['1']).toBeUndefined();
+    // argonInGemini 合并池上 markSlotChannelHealthy('gemini-3-flash') 同时覆盖 gemini-4-argon Signal (b)
+    await pool4Restarted.queryAccount(2, true);
+    pool4Restarted.markSlotChannelHealthy(1, 'gemini-3-flash');
+    expect(pool4Restarted.pickPreTurnFailover(2, 'gemini-4-argon')).toEqual({ kind: 'stay' });
+    // 将槽 1 设成带 argonInGemini 的已查询视图，再令槽 2 冷却，即可命中槽 1 Signal (b) 切过去
+    rmSync(join(root4, 'quota-cache.json'), { force: true });
+    seedState(root4, {
+      version: 1,
+      activeSlot: 2,
+      accounts: { 2: { cooldownUntil: clock4.now + 30 * 60_000, cooldowns: { argon: clock4.now + 30 * 60_000 } } },
+    });
+    const pool4Reloaded = makePool(root4, async () => ({
+      ...quota([
+        ['gemini', '5h', 0.9, clock4.now + 600_000],
+        ['gemini', 'weekly', 0.9, clock4.now + 7 * 86_400_000],
+        ['thirdParty', '5h', 1, clock4.now + 600_000],
+        ['thirdParty', 'weekly', 1, clock4.now + 7 * 86_400_000],
+      ], clock4.now),
+      argonInGemini: true,
+    }), () => clock4.now);
+    await pool4Reloaded.queryAccount(1, true);
+    clock4.now += 6 * 60_000; // 超过 Signal (a) 5m，仅靠 Signal (b) 维持
+    // 先把缓存降为 6m 过期但仍在 30m knownQuota 内，再 markSlotChannelHealthy
+    pool4Reloaded.markSlotChannelHealthy(1, 'gemini-3-flash');
+    expect(pool4Reloaded.pickPreTurnFailover(2, 'gemini-4-argon')).toEqual({
+      kind: 'switch',
+      fromSlot: 2,
+      toSlot: 1,
+      reason: 'recent-healthy',
+    });
+  });
+
+  it('Signal (b) 生命周期：markSlotChannelHealthy 5m 免检与各类失效清理及 Free 回合不绕过 Pro 门禁', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    const clock = { now: 1_000_000 };
+    let slot2Quota: WindowInput[] = GEMINI_READY;
+    const queried: number[] = [];
+    const pool = makePool(root, async (acc) => {
+      queried.push(acc.slot);
+      if (acc.slot === 1) {
+        return quota([
+          ['gemini', '5h', 0, clock.now + 3_600_000],
+          ['gemini', 'weekly', 0, clock.now + 7 * 86_400_000],
+        ], clock.now);
+      }
+      if (acc.slot === 2) return quota(slot2Quota, clock.now);
+      return quota([
+        ...GEMINI_READY,
+        ['thirdParty', '5h', 1, clock.now + 60_000],
+        ['thirdParty', 'weekly', 1, clock.now + 90_000],
+      ], clock.now);
+    }, () => clock.now);
+
+    // 1) 未查 /usage 但有 5m 内成功回合（Signal b）：非 Pro 模型 0ms 免检切到槽 2
+    pool.markSlotChannelHealthy(2, 'gemini-3-flash');
+    clock.now += 4 * 60_000;
+    await expect(pool.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    expect(queried).toEqual([1]);
+
+    // 2) Free Gemini 成功回合绝不绕过 gemini-4-hydrogen Pro 门禁（无 Pro 桶也无 catalog='yes'）
+    pool.markSlotChannelHealthy(2, 'gemini-3-flash');
+    queried.length = 0;
+    await expect(pool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'switch', slot: 3 });
+    expect(queried).toEqual([2, 3]); // 槽 2 必须实查确认，不可被 Signal (b) 盲切 Pro
+
+    // 3) noteQuotaSuspect 立即清除 Signal (b) 并 60s 压制 Signal (a)
+    await pool.queryAccount(3, true); // ready 5m 缓存
+    pool.markSlotChannelHealthy(3, 'gemini-3-flash');
+    pool.noteQuotaSuspect(3, 'gemini-3-flash');
+    queried.length = 0;
+    await expect(pool.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    expect(queried).toEqual([]); // 槽 2 仍命中 Signal (b) 0ms 秒切，槽 3 被疑似窗压制未直接快切
+
+    // 4) <5% 余量刷新后 Signal (b) 被清除；不盲切低余量槽 2，重查确认槽 2 已耗尽后改切槽 3
+    slot2Quota = [['gemini', '5h', 0.02, clock.now + 600_000], ['gemini', 'weekly', 0.8, clock.now + 900_000]];
+    await pool.queryAccount(2, true);
+    pool.markSlotChannelHealthy(2, 'gemini-3-flash'); // 即使随后刚标过一次，knownQuota<5% 且未跨重置仍拦截快切
+    slot2Quota = GEMINI_EMPTY;
+    clock.now += 61_000; // 过槽 3 suspect 窗（仍在 600_000 复位前，且仍在 5m ready 缓存内）
+    queried.length = 0;
+    await expect(pool.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 3 });
+    expect(queried).toEqual([2]); // 槽 2 不可快切（余量<5%），重查槽 2 后因槽 3 命中缓存 0ms 切槽 3
+
+    // 5) 耗尽刷新、logout、removeSlot 同步清掉 Signal (b)
+    await pool.queryAccount(2, true);
+    expect(pool.pickPreTurnFailover(1, 'gemini-3-flash')).toEqual({ kind: 'switch', fromSlot: 1, toSlot: 3, reason: 'cached-quota' });
+    await pool.logout(3);
+    expect(pool.pickPreTurnFailover(1, 'gemini-3-flash')).toEqual({ kind: 'stay' });
+    await pool.removeSlot(2);
+    expect(pool.pickPreTurnFailover(1, 'gemini-3-flash')).toEqual({ kind: 'stay' });
+  });
+
+  it('策略 C 软上限分流：2 并发汇聚热槽，第 3 并发与低余量(<25%)第 2 并发溢流，4 并发同步分配 2,2,3,3，全过载按负载均衡', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    const clock = { now: 1_000_000 };
+    const queried: number[] = [];
+    let releaseSlot1!: () => void;
+    let blockSlot1 = false;
+    const slot1Gate = new Promise<void>((r) => { releaseSlot1 = r; });
+
+    const pool = makePool(root, async (acc) => {
+      queried.push(acc.slot);
+      if (acc.slot === 1) {
+        if (blockSlot1) await slot1Gate;
+        return quota([
+          ['gemini', '5h', 0, clock.now + 60_000],
+          ['gemini', 'weekly', 0, clock.now + 90_000],
+        ], clock.now);
+      }
+      return quota(GEMINI_READY, clock.now);
+    }, () => clock.now);
+
+    // 预热槽 2 与槽 3（干净 ready 缓存）
+    await pool.queryAccount(2, true);
+    await pool.queryAccount(3, true);
+    queried.length = 0;
+
+    // 1) Promise.all 4 并发同时撞墙：slot1 仅查一次，前 2 路汇聚槽 2，后 2 路自动溢流到槽 3
+    blockSlot1 = true;
+    const pA = pool.findFailover(1, 'gemini-3-flash', { sessionId: 'sA' });
+    const pB = pool.findFailover(1, 'gemini-3-flash', { sessionId: 'sB' });
+    const pC = pool.findFailover(1, 'gemini-3-flash', { sessionId: 'sC' });
+    const pD = pool.findFailover(1, 'gemini-3-flash', { sessionId: 'sD' });
+    await Promise.resolve();
+    releaseSlot1();
+    const results = await Promise.all([pA, pB, pC, pD]);
+    expect(results).toEqual([
+      { kind: 'switch', slot: 2 },
+      { kind: 'switch', slot: 2 },
+      { kind: 'switch', slot: 3 },
+      { kind: 'switch', slot: 3 },
+    ]);
+    expect(queried).toEqual([1]); // 全程仅探 1 次源槽 1，槽 2/3 全部 0 探测快切分流
+
+    // 2) 全池均已达软上限（槽 2=3 路、槽 3=2 路）：不误报 exhausted，而是按 activeLoad 升序选更轻的槽 3
+    clock.now += 40_000; // 过 30s 短租约期，完全靠 activeSessions 反映真实负载
+    await pool.queryAccount(2, true);
+    await pool.queryAccount(3, true);
+    const allOverloaded = await pool.findFailover(1, 'gemini-3-flash', {
+      sessionId: 'sNew',
+      activeSessions: [
+        { sessionId: 'x1', slot: 2, modelId: 'gemini-3-flash' },
+        { sessionId: 'x2', slot: 2, modelId: 'gemini-3-flash' },
+        { sessionId: 'x3', slot: 2, modelId: 'gemini-3-flash' },
+        { sessionId: 'y1', slot: 3, modelId: 'gemini-3-flash' },
+        { sessionId: 'y2', slot: 3, modelId: 'gemini-3-flash' },
+      ],
+    });
+    expect(allOverloaded).toEqual({ kind: 'switch', slot: 3 });
+
+    // 3) 热槽已知余量 <25%（0.15）且已有 1 个活跃会话时，第 2 个会话自动溢流到余量更充裕的槽 3
+    const rootLow = makeRoot();
+    seedCredentials(rootLow, 2);
+    seedCredentials(rootLow, 3);
+    const clockLow = { now: 2_000_000 };
+    const poolLow = makePool(rootLow, async (acc) => {
+      if (acc.slot === 1) return quota(GEMINI_EMPTY, clockLow.now);
+      if (acc.slot === 2) {
+        return quota([['gemini', '5h', 0.15, clockLow.now + 60_000], ['gemini', 'weekly', 0.8, clockLow.now + 90_000]], clockLow.now);
+      }
+      return quota(GEMINI_READY, clockLow.now);
+    }, () => clockLow.now);
+    await poolLow.queryAccount(2, true);
+    await poolLow.queryAccount(3, true);
+    const lowCapSwitch = await poolLow.findFailover(1, 'gemini-3-flash', {
+      sessionId: 's2',
+      activeSessions: [{ sessionId: 's1', slot: 2, modelId: 'gemini-3-flash' }],
+    });
+    expect(lowCapSwitch).toEqual({ kind: 'switch', slot: 3 });
+  });
+
+  it('Layer 3 pickPreTurnFailover：冷槽通道快切、跨通道不切、403 全池熔断与目标保护护栏', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    const clock = { now: 5_000_000 };
+    const queried: number[] = [];
+    const pool = makePool(root, async (acc) => {
+      queried.push(acc.slot);
+      if (acc.slot === 1) {
+        return quota([
+          ...GEMINI_READY,
+          ['thirdParty', '5h', 0, clock.now + 60_000],
+          ['thirdParty', 'weekly', 0, clock.now + 90_000],
+        ], clock.now);
+      }
+      if (acc.slot === 2) return quota(GEMINI_READY, clock.now);
+      return quota([
+        ...GEMINI_READY,
+        ['thirdParty', '5h', 1, clock.now + 60_000],
+        ['thirdParty', 'weekly', 1, clock.now + 90_000],
+      ], clock.now);
+    }, () => clock.now);
+
+    // 令槽 1 thirdParty 进入冷却（gemini 未冷却），且让槽 3 thirdParty 进入 5m ready 缓存
+    await pool.queryAccount(3, true);
+    await expect(pool.findFailover(1, 'claude-sonnet-4-6')).resolves.toEqual({ kind: 'switch', slot: 3 });
+
+    // 1) 未冷却通道（gemini）不触发 pre-turn 切换
+    expect(pool.pickPreTurnFailover(1, 'gemini-3-flash', { sessionId: 's-pre' })).toEqual({ kind: 'stay' });
+
+    // 2) 已冷却通道（thirdParty）+ 目标槽 3 命中 Signal (a) → 0 探测直接返回 switch
+    queried.length = 0;
+    expect(pool.pickPreTurnFailover(1, 'claude-sonnet-4-6', { sessionId: 's-pre' })).toEqual({
+      kind: 'switch',
+      fromSlot: 1,
+      toSlot: 3,
+      reason: 'cached-quota',
+    });
+    expect(queried).toEqual([]);
+
+    // 3) 目标槽疑似 429 时降级回 stay
+    pool.noteQuotaSuspect(3, 'claude-sonnet-4-6');
+    expect(pool.pickPreTurnFailover(1, 'claude-sonnet-4-6', { sessionId: 's-pre' })).toEqual({ kind: 'stay' });
+
+    // 4) 推进越过疑似窗与缓存期后，槽 2 即使有 <5% 低余量或未探测也不得快切
+    const rootLow = makeRoot();
+    seedCredentials(rootLow, 2);
+    seedCredentials(rootLow, 3);
+    const clockLow = { now: 6_000_000 };
+    const poolLow = makePool(rootLow, async (acc) => {
+      if (acc.slot === 2) {
+        return quota([
+          ['gemini', '5h', 0.02, clockLow.now + 60_000],
+          ['gemini', 'weekly', 0.8, clockLow.now + 90_000],
+          ['thirdParty', '5h', 0.02, clockLow.now + 60_000],
+          ['thirdParty', 'weekly', 0.8, clockLow.now + 90_000],
+        ], clockLow.now);
+      }
+      return quota(GEMINI_READY, clockLow.now);
+    }, () => clockLow.now);
+    await poolLow.queryAccount(2, true);
+    seedState(rootLow, {
+      version: 1,
+      activeSlot: 1,
+      accounts: { 1: { cooldownUntil: clockLow.now + 60_000, cooldowns: { thirdParty: clockLow.now + 60_000 } } },
+    });
+    const poolReloaded = makePool(rootLow, async () => quota(GEMINI_READY, clockLow.now), () => clockLow.now);
+    expect(poolReloaded.pickPreTurnFailover(1, 'claude-sonnet-4-6')).toEqual({ kind: 'stay' });
+
+    // 5) Signal (b) 命中（槽 3 刚完成一次 Claude 成功回合，即使无 cached-quota）→ 0 探测切 slot 3
+    poolReloaded.markSlotChannelHealthy(3, 'claude-sonnet-4-6');
+    // 槽 3 需能支持 Pro（给 catalog 支持）
+    rememberAntigravityCatalog([{ slug: 'claude-sonnet-4-6', efforts: ['high'] }], antigravityCatalogKeyForSlot(join(rootLow, 'fake-agy.cjs'), 3));
+    expect(poolReloaded.pickPreTurnFailover(1, 'claude-sonnet-4-6', { sessionId: 's-pre2' })).toEqual({
+      kind: 'switch',
+      fromSlot: 1,
+      toSlot: 3,
+      reason: 'recent-healthy',
+    });
+
+    // 6) 全池任意非登出隔离槽 restricted → 403 熔断返回 stay
+    poolReloaded.markRestricted(2);
+    expect(poolReloaded.pickPreTurnFailover(1, 'claude-sonnet-4-6', { sessionId: 's-pre3' })).toEqual({ kind: 'stay' });
+  });
+
+  it('Kimi 审核回归：生命周期首个 await 前同步失效、同 proTag 不同模型隔离、单窗重置不放行低余量窗、6 路全过载均衡与 model-unavailable 单次源探', async () => {
+    // 1) A-P1-1：不 await login / logout / removeSlot（首个 await 挂起期间）同步调用 pickPreTurnFailover 不得切入变更中槽位
+    const root1 = makeRoot();
+    seedCredentials(root1, 2);
+    seedCredentials(root1, 3);
+    seedCredentials(root1, 4);
+    const clock1 = { now: 1_000_000 };
+    let releaseProbe2!: () => void;
+    let releaseProbe3!: () => void;
+    let releaseProbe4!: () => void;
+    const gate2 = new Promise<void>((r) => { releaseProbe2 = r; });
+    const gate3 = new Promise<void>((r) => { releaseProbe3 = r; });
+    const gate4 = new Promise<void>((r) => { releaseProbe4 = r; });
+    let blockProbes = false;
+    seedState(root1, {
+      version: 1,
+      activeSlot: 1,
+      slots: [1, 2, 3, 4],
+      accounts: {
+        1: { cooldownUntil: clock1.now + 600_000, cooldowns: { gemini: clock1.now + 600_000 } },
+      },
+    });
+    const pool1 = makePool(root1, async (acc) => {
+      if (blockProbes) {
+        if (acc.slot === 2) await gate2;
+        if (acc.slot === 3) await gate3;
+        if (acc.slot === 4) await gate4;
+      }
+      return quota(GEMINI_READY, clock1.now);
+    }, () => clock1.now);
+    await pool1.queryAccount(2, true);
+    await pool1.queryAccount(3, true);
+    await pool1.queryAccount(4, true);
+    pool1.markSlotChannelHealthy(2, 'gemini-3-flash');
+    pool1.markSlotChannelHealthy(3, 'gemini-3-flash');
+    pool1.markSlotChannelHealthy(4, 'gemini-3-flash');
+
+    // 启动在途 query 以让 cancelSlotUsage 产生真实异步挂起窗口，并在不 await 下触发 login(2) / logout(3) / removeSlot(4)
+    blockProbes = true;
+    void pool1.queryAccount(2, true);
+    void pool1.queryAccount(3, true);
+    void pool1.queryAccount(4, true);
+    const pendingLogin2 = pool1.login(2).catch(() => undefined);
+    const pendingLogout3 = pool1.logout(3);
+    const pendingRemove4 = pool1.removeSlot(4);
+
+    // 同步时刻（首个 await 尚未完成）三个槽位均已立即从 Pre-Turn 候选中剔除且健康信号已清
+    expect(pool1.pickPreTurnFailover(1, 'gemini-3-flash')).toEqual({ kind: 'stay' });
+    expect(pool1.isSlotUsable(3)).toBe(false);
+    expect(pool1.isSlotUsable(4)).toBe(false);
+
+    releaseProbe2();
+    releaseProbe3();
+    releaseProbe4();
+    await Promise.all([pendingLogin2, pendingLogout3, pendingRemove4]);
+
+    // 2) A-P1-2：同 channel、同 proTag（均为非 Pro Gemini）但不同模型（槽 2 对 modelB 不可用）并发 findFailover 不串选
+    const root2 = makeRoot();
+    seedCredentials(root2, 2);
+    seedCredentials(root2, 3);
+    const clock2 = { now: 2_000_000 };
+    let releaseSlot1!: () => void;
+    const slot1Gate = new Promise<void>((r) => { releaseSlot1 = r; });
+    const pool2 = makePool(root2, async (acc) => {
+      if (acc.slot === 1) {
+        await slot1Gate;
+        return quota(GEMINI_EMPTY, clock2.now);
+      }
+      return quota(GEMINI_READY, clock2.now);
+    }, () => clock2.now);
+    pool2.noteModelUnavailable(2, 'gemini-3.8-flash');
+    const pModelA = pool2.findFailover(1, 'gemini-3-flash', { sessionId: 'sA' });
+    const pModelB = pool2.findFailover(1, 'gemini-3.8-flash', { sessionId: 'sB' });
+    await Promise.resolve();
+    releaseSlot1();
+    await expect(pModelA).resolves.toEqual({ kind: 'switch', slot: 2 });
+    await expect(pModelB).resolves.toEqual({ kind: 'switch', slot: 3 });
+
+    // 3) A-P1-3：gemini 5h <5% 未重置，但 weekly 或其他通道已过重置点 → 绝不误放行 recent-healthy
+    const root3 = makeRoot();
+    seedCredentials(root3, 2);
+    const clock3 = { now: 3_000_000 };
+    let slot2Windows: WindowInput[] = [
+      ['gemini', '5h', 0.02, clock3.now + 600_000], // 仍未重置且 <5%
+      ['gemini', 'weekly', 0.5, clock3.now + 10_000], // 即将跨过重置点
+      ['thirdParty', '5h', 0.5, clock3.now + 10_000], // 其他通道也将跨过重置点
+      ['thirdParty', 'weekly', 0.8, clock3.now + 600_000],
+    ];
+    seedState(root3, {
+      version: 1,
+      activeSlot: 1,
+      accounts: {
+        1: { cooldownUntil: clock3.now + 1_800_000, cooldowns: { gemini: clock3.now + 1_800_000 } },
+      },
+    });
+    const pool3 = makePool(root3, async () => quota(slot2Windows, clock3.now), () => clock3.now);
+    await pool3.queryAccount(2, true);
+    clock3.now += 20_000; // weekly 与 thirdParty 5h 已跨过重置点，但 gemini 5h (2%) 仍未到重置时刻
+    pool3.markSlotChannelHealthy(2, 'gemini-3-flash');
+    expect(pool3.pickPreTurnFailover(1, 'gemini-3-flash')).toEqual({ kind: 'stay' });
+
+    // 当 gemini 5h 自身也跨过重置时刻后，Signal (b) 才允许放行 recent-healthy
+    clock3.now += 600_000;
+    pool3.markSlotChannelHealthy(2, 'gemini-3-flash');
+    expect(pool3.pickPreTurnFailover(1, 'gemini-3-flash')).toEqual({
+      kind: 'switch',
+      fromSlot: 1,
+      toSlot: 2,
+      reason: 'recent-healthy',
+    });
+
+    // 4) A-P1-4 + A-P2-2：6 路同 key 并发撞墙跨越软上限进入全过载时，合流 waiter 按实时 activeLoad 均衡为 3:3（且重复 activeSessions 自动去重）
+    const root4 = makeRoot();
+    seedCredentials(root4, 2);
+    seedCredentials(root4, 3);
+    const clock4 = { now: 4_000_000 };
+    let release4!: () => void;
+    const gate4Concurrent = new Promise<void>((r) => { release4 = r; });
+    const queried4: number[] = [];
+    const pool4 = makePool(root4, async (acc) => {
+      queried4.push(acc.slot);
+      if (acc.slot === 1) {
+        await gate4Concurrent;
+        return quota([
+          ['gemini', '5h', 0, clock4.now + 600_000],
+          ['gemini', 'weekly', 0, clock4.now + 900_000],
+        ], clock4.now);
+      }
+      return quota(GEMINI_READY, clock4.now);
+    }, () => clock4.now);
+    await pool4.queryAccount(2, true);
+    await pool4.queryAccount(3, true);
+    queried4.length = 0;
+
+    const sixCalls = ['s1', 's2', 's3', 's4', 's5', 's6'].map((sid) =>
+      pool4.findFailover(1, 'gemini-3-flash', { sessionId: sid }),
+    );
+    await Promise.resolve();
+    release4();
+    const sixResults = await Promise.all(sixCalls);
+    const countSlot2 = sixResults.filter((r) => r.kind === 'switch' && r.slot === 2).length;
+    const countSlot3 = sixResults.filter((r) => r.kind === 'switch' && r.slot === 3).length;
+    expect(countSlot2).toBe(3);
+    expect(countSlot3).toBe(3);
+    expect(queried4).toEqual([1]);
+
+    // activeSessions 传入重复 sessionId 时去重不双计（若双计则槽 2 负载=2 触发过载让位给槽 3；去重后负载=1 未过载，保持热槽 2）
+    clock4.now += 40_000; // 过 30s 租约窗
+    expect(
+      pool4.pickPreTurnFailover(1, 'gemini-3-flash', {
+        sessionId: 's-caller',
+        activeSessions: [
+          { sessionId: 'dup-1', slot: 2, modelId: 'gemini-3-flash' },
+          { sessionId: 'dup-1', slot: 2, modelId: 'gemini-3-flash' },
+        ],
+      }),
+    ).toEqual({
+      kind: 'switch',
+      fromSlot: 1,
+      toSlot: 2,
+      reason: 'cached-quota',
+    });
+
+    // 5) A-P2-1：reason: 'model-unavailable' 下并发溢流重选时，源槽仅探测 1 次
+    const root5 = makeRoot();
+    seedCredentials(root5, 2);
+    seedCredentials(root5, 3);
+    const clock5 = { now: 5_000_000 };
+    let release5!: () => void;
+    let block5 = true;
+    const gate5 = new Promise<void>((r) => { release5 = r; });
+    const queried5: number[] = [];
+    const pool5 = makePool(root5, async (acc) => {
+      queried5.push(acc.slot);
+      if (acc.slot === 1 && block5) await gate5;
+      return quota([
+        ...GEMINI_READY,
+        ['thirdParty', '5h', 1, clock5.now + 60_000],
+        ['thirdParty', 'weekly', 1, clock5.now + 90_000],
+      ], clock5.now);
+    }, () => clock5.now);
+    // 槽 2 已缓存，槽 3 未缓存（需溢流重探槽 3）
+    await pool5.queryAccount(2, true);
+    queried5.length = 0;
+
+    const muCalls = ['m1', 'm2', 'm3'].map((sid) =>
+      pool5.findFailover(1, 'claude-sonnet-4-6', { reason: 'model-unavailable', sessionId: sid }),
+    );
+    await Promise.resolve();
+    block5 = false;
+    release5();
+    const muResults = await Promise.all(muCalls);
+    expect(muResults).toEqual([
+      { kind: 'switch', slot: 2 },
+      { kind: 'switch', slot: 2 },
+      { kind: 'switch', slot: 3 },
+    ]);
+    // 源槽 1 仅在首轮探测 1 次，第 3 路溢流探测槽 3 时不再重复探测源槽 1
+    expect(queried5.filter((s) => s === 1)).toHaveLength(1);
   });
 });

@@ -940,6 +940,7 @@ export class AntigravityWarmupService {
     const weekly = quota.windows.find((w) => w.channel === ch && w.window === 'weekly');
     const prevResetsAt = weekly?.resetsAt;
     if (outcome.outcome === 'ok') {
+      pool.markSlotChannelHealthy(slot, outcome.modelId);
       entry.lastSuccessAt = finishAt;
       const nextChLedger: AntigravityWarmupChannelLedger = {
         ...entry.channels[ch],

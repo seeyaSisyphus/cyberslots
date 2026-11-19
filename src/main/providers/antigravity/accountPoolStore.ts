@@ -37,6 +37,9 @@ import {
   antigravityQuotaStatus,
   type AntigravityQuotaChannel,
 } from './antigravityQuota';
+import { channelWindowMetrics } from './accountQuotaCache';
+
+export { channelWindowMetrics };
 
 export interface AccountState {
   restrictedAt?: number;
@@ -153,21 +156,6 @@ export function clearSlotCooldownPins(
     if (disagreedCooldowns.delete(pinKey(slot, channel))) removed = true;
   }
   return removed;
-}
-
-export function channelWindowMetrics(
-  quota: AntigravityAccountQuotaView,
-  channel: KnownQuotaChannel,
-): { minFraction: number; shortestResetAt?: number } | undefined {
-  const required = antigravityRequiredQuotaWindows(channel);
-  const matching = quota.windows.filter((item) => item.channel === channel && required.includes(item.window));
-  if (matching.length < required.length) return undefined;
-  const minFraction = Math.min(...matching.map((item) => item.remainingFraction));
-  const resets = matching.map((item) => item.resetsAt).filter((value): value is number => value !== undefined);
-  return {
-    minFraction,
-    ...(resets.length > 0 ? { shortestResetAt: Math.min(...resets) } : {}),
-  };
 }
 
 export function isPinReleasedByRecovery(

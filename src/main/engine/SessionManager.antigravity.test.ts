@@ -1195,3 +1195,578 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     ).toBe(true);
   }, 60_000);
 });
+
+describe('SessionManager · Antigravity 三层 Pre-Turn 零撞墙预切与策略 C 分流', () => {
+  beforeEach(() => {
+    const resetIso = new Date(Date.now() + 3_600_000).toISOString();
+    writeFileSync(
+      join(state.dir, 'usage.cjs'),
+      `
+const fs = require('node:fs');
+const file = ${JSON.stringify(join(state.dir, 'usage-home.jsonl'))};
+const fraction = process.env.GEMINI_HOME ? 1 : 0;
+const home = process.env.GEMINI_HOME ?? '';
+fs.appendFileSync(file, JSON.stringify({ home, args: process.argv.slice(2) }) + '\\n');
+const groups = [
+  { name: 'Gemini Models', buckets: [
+    { window: 'weekly', remaining_fraction: fraction, reset_time: ${JSON.stringify(resetIso)} },
+    { window: '5h', remaining_fraction: fraction, reset_time: ${JSON.stringify(resetIso)} },
+  ] },
+  { name: 'Claude and GPT models', buckets: [
+    { window: 'weekly', remaining_fraction: fraction, reset_time: ${JSON.stringify(resetIso)} },
+    { window: '5h', remaining_fraction: fraction, reset_time: ${JSON.stringify(resetIso)} },
+  ] },
+  { name: 'Gemini 4 Argon', buckets: [
+    { window: 'weekly', remaining_fraction: fraction, reset_time: ${JSON.stringify(resetIso)} },
+  ] },
+];
+process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', command: { name: 'usage', data: { groups } } } }) + '\\n');
+`,
+    );
+  });
+
+  it('Pre-Turn 零撞墙预切：老会话绑定已冷却槽 1 时发消息 0 探测直切健康槽 2，不启槽 1、不改 activeSlot', async () => {
+    const pool = antigravityAccountPool({
+      rootDir: join(state.dir, 'antigravity'),
+      cliPath: join(state.dir, 'usage.cjs'),
+      isolatedCredentialsSupported: true,
+    });
+    pool.setActiveSlot(1);
+    // 预热槽 2..4 使其具备同等 tierPenalty 并进入 ready 缓存，再令槽 1 冷却（usage.cjs 下 slot 1=0, slot 2..4=1）
+    await pool.queryAccount(2, true);
+    await pool.queryAccount(3, true);
+    await pool.queryAccount(4, true);
+    await expect(pool.findFailover(1, 'gemini-3.8-flash-low', { quotaResetMs: 600_000 })).resolves.toEqual({
+      kind: 'switch',
+      slot: 2,
+    });
+    // 重置 usage 记录日志以验证发消息全程 0 次 /usage 探测
+    writeFileSync(join(state.dir, 'usage-home.jsonl'), '');
+
+    manager = managerWithSettings();
+    const id = 's-preturn-old-session';
+    const sessionMeta: SessionMeta = {
+      ...fakeMeta(id),
+      antigravityAccountSlot: 1,
+      engineSessionId: 'conv-old-slot1',
+      status: 'idle',
+    };
+    sessionManagerSeam(manager).sessions.set(id, createTestLiveSession(sessionMeta));
+    sessionManagerSeam(manager).messageStore.append(id, {
+      kind: 'user',
+      id: 'u-hist-1',
+      turnId: 1,
+      text: '之前的讨论上下文',
+      createdAt: 1,
+    });
+
+    const startedOnSlots: number[] = [];
+    const promptsOnSlots: Array<{ slot: number | undefined; text: string }> = [];
+    sessionManagerSeam(manager).setBuildAdapter(async (m: SessionMeta, _r, _f, epoch = 0): Promise<FacetedEngineAdapter> => {
+      const slot = m.antigravityAccountSlot ?? 1;
+      startedOnSlots.push(slot);
+      const emit = (ev: EngineEvent) => sessionManagerSeam(manager!).onEngineEvent(id, ev, epoch);
+      return {
+        commandsReady: Promise.resolve(),
+        async start() { return { engineSessionId: `conv-slot-${slot}` }; },
+        async prompt(text: string) {
+          promptsOnSlots.push({ slot: m.antigravityAccountSlot, text });
+          emit({ type: 'turn.started', turnId: 1 });
+          emit({ type: 'text.delta', turnId: 1, text: 'ok' });
+          emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+          emit({ type: 'session.status', status: 'idle' });
+        },
+        async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+      };
+    });
+
+    await manager.prompt(id, '新问题：继续推进', undefined, undefined, 'u-new-1');
+
+    expect(startedOnSlots).toEqual([2]);
+    expect(promptsOnSlots).toHaveLength(1);
+    expect(promptsOnSlots[0]?.slot).toBe(2);
+    expect(promptsOnSlots[0]?.text).toContain('之前的讨论上下文');
+    expect(promptsOnSlots[0]?.text).toContain('新问题：继续推进');
+    expect(manager.metaOf(id)?.antigravityAccountSlot).toBe(2);
+    expect(pool.activeSlot).toBe(1);
+    expect(readFileSync(join(state.dir, 'usage-home.jsonl'), 'utf8').trim()).toBe('');
+    expect(
+      manager.getMessages(id).some((m) => m.kind === 'system' && m.text.includes('账号 1') && m.text.includes('账号 2') && m.text.includes('仍在额度冷却中')),
+    ).toBe(true);
+  }, 60_000);
+
+  it('0 消息会话 Pre-Turn 预切保留 initialContextSeed，且 s.starting 竞态下复位 closedByUser 不丢消息', async () => {
+    const pool = antigravityAccountPool({
+      rootDir: join(state.dir, 'antigravity'),
+      cliPath: join(state.dir, 'usage.cjs'),
+      isolatedCredentialsSupported: true,
+    });
+    pool.setActiveSlot(1);
+    await pool.queryAccount(2, true);
+    await pool.queryAccount(3, true);
+    await pool.queryAccount(4, true);
+    await expect(pool.findFailover(1, 'gemini-3.8-flash-low', { quotaResetMs: 600_000 })).resolves.toEqual({
+      kind: 'switch',
+      slot: 2,
+    });
+    writeFileSync(join(state.dir, 'usage-home.jsonl'), '');
+
+    manager = managerWithSettings();
+    const id = 's-preturn-zero-msg';
+    const sessionMeta: SessionMeta = {
+      ...fakeMeta(id),
+      antigravityAccountSlot: 1,
+      contextSeed: 'PRESERVED_BRANCH_SEED',
+      contextSeedIsHandover: true,
+      status: 'closed',
+    };
+    const live = createTestLiveSession(sessionMeta);
+    // 模拟在途/陈旧 s.starting 与 close 竞态
+    live.starting = Promise.resolve();
+    sessionManagerSeam(manager).sessions.set(id, live);
+
+    const promptsDelivered: Array<{ slot: number | undefined; text: string }> = [];
+    sessionManagerSeam(manager).setBuildAdapter(async (m: SessionMeta, _r, _f, epoch = 0): Promise<FacetedEngineAdapter> => {
+      const emit = (ev: EngineEvent) => sessionManagerSeam(manager!).onEngineEvent(id, ev, epoch);
+      return {
+        commandsReady: Promise.resolve(),
+        async start() { return { engineSessionId: 'conv-slot-2' }; },
+        async prompt(text: string) {
+          promptsDelivered.push({ slot: m.antigravityAccountSlot, text });
+          emit({ type: 'turn.started', turnId: 1 });
+          emit({ type: 'text.delta', turnId: 1, text: 'done' });
+          emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+          emit({ type: 'session.status', status: 'idle' });
+        },
+        async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+      };
+    });
+
+    await manager.prompt(id, '首条用户消息', undefined, undefined, 'u-first');
+
+    expect(live.closedByUser).toBe(false);
+    expect(manager.metaOf(id)?.antigravityAccountSlot).toBe(2);
+    expect(promptsDelivered).toHaveLength(1);
+    expect(promptsDelivered[0]?.slot).toBe(2);
+    expect(promptsDelivered[0]?.text).toContain('PRESERVED_BRANCH_SEED');
+    expect(promptsDelivered[0]?.text).toContain('首条用户消息');
+    expect(readFileSync(join(state.dir, 'usage-home.jsonl'), 'utf8').trim()).toBe('');
+    expect(manager.getMessages(id).some((m) => m.kind === 'system' && m.text.includes('仍在额度冷却中'))).toBe(false);
+  }, 60_000);
+
+  it('Pre-Turn 命中 Signal (b) 切入目标槽 2 后若首包撞 429：实查写冷并单跳切槽 3 续跑，不打乒乓回槽 1', async () => {
+    // 槽 1 已冷却；槽 2 仅靠 markSlotChannelHealthy (Signal b) 但实际已耗尽；槽 3 有满额可用
+    const resetIso = new Date(Date.now() + 3_600_000).toISOString();
+    const agyDir = join(state.dir, 'antigravity');
+    mkdirSync(agyDir, { recursive: true });
+    writeFileSync(
+      join(agyDir, 'accounts.json'),
+      JSON.stringify({
+        version: 1,
+        activeSlot: 2,
+        accounts: {
+          1: { cooldownUntil: Date.now() + 600_000, cooldowns: { gemini: Date.now() + 600_000 } },
+        },
+      }),
+    );
+    writeFileSync(
+      join(state.dir, 'usage.cjs'),
+      `
+const home = process.env.GEMINI_HOME ?? '';
+const fraction = home.includes('slot-3') || home.includes('slot-4') ? 1 : 0;
+const groups = [
+  { name: 'Gemini Models', buckets: [
+    { window: 'weekly', remaining_fraction: fraction, reset_time: ${JSON.stringify(resetIso)} },
+    { window: '5h', remaining_fraction: fraction, reset_time: ${JSON.stringify(resetIso)} },
+  ] },
+];
+process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', command: { name: 'usage', data: { groups } } } }) + '\\n');
+`,
+    );
+    const pool = antigravityAccountPool({
+      rootDir: agyDir,
+      cliPath: join(state.dir, 'usage.cjs'),
+      isolatedCredentialsSupported: true,
+    });
+    // 仅槽 2 具备 Signal (b) 最近成功打点，槽 3/4 尚未探测
+    pool.markSlotChannelHealthy(2, 'gemini-3.8-flash-low');
+
+    manager = managerWithSettings();
+    const id = 's-preturn-bounce-to-3';
+    sessionManagerSeam(manager).sessions.set(
+      id,
+      createTestLiveSession({
+        ...fakeMeta(id),
+        antigravityAccountSlot: 1,
+        engineSessionId: 'conv-1',
+        status: 'idle',
+      }),
+    );
+    sessionManagerSeam(manager).messageStore.append(id, {
+      kind: 'user',
+      id: 'u-prev',
+      turnId: 1,
+      text: '前情上下文',
+      createdAt: 1,
+    });
+
+    const attemptedSlots: number[] = [];
+    sessionManagerSeam(manager).setBuildAdapter(async (m: SessionMeta, _r, _f, epoch = 0): Promise<FacetedEngineAdapter> => {
+      const slot = m.antigravityAccountSlot ?? 1;
+      const emit = (ev: EngineEvent) => sessionManagerSeam(manager!).onEngineEvent(id, ev, epoch);
+      return {
+        commandsReady: Promise.resolve(),
+        async start() { return { engineSessionId: `conv-slot-${slot}` }; },
+        async prompt() {
+          attemptedSlots.push(slot);
+          if (slot === 2) {
+            emit({ type: 'turn.started', turnId: 1 });
+            emit({ type: 'error', turnId: 1, source: 'provider', message: 'RESOURCE_EXHAUSTED', code: 'antigravity-quota-exhausted', quotaExhausted: true });
+            emit({ type: 'turn.ended', turnId: 1, stopReason: 'error', quotaExhausted: true });
+            return;
+          }
+          emit({ type: 'turn.started', turnId: 2 });
+          emit({ type: 'text.delta', turnId: 2, text: 'recovered on slot 3' });
+          emit({ type: 'turn.ended', turnId: 2, stopReason: 'end_turn', durationMs: 5 });
+          emit({ type: 'session.status', status: 'idle' });
+        },
+        async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+      };
+    });
+
+    await manager.prompt(id, '执行关键操作', undefined, undefined, 'u-op');
+    await (manager as unknown as { agyRecovery: { pending: (sessionId: string) => Promise<void> | undefined } }).agyRecovery.pending(id);
+
+    // Pre-Turn 直接跳过槽 1 切槽 2；槽 2 撞 429 后单跳切槽 3 完成，绝不碰槽 1
+    expect(attemptedSlots).toEqual([2, 3]);
+    expect(manager.metaOf(id)?.antigravityAccountSlot).toBe(3);
+  }, 60_000);
+
+  it('多会话并发策略 C 软上限分流：2 个在途会话已占满槽 2 时，第 3 个会话从冷却槽 1 自动分流到槽 3', async () => {
+    const pool = antigravityAccountPool({
+      rootDir: join(state.dir, 'antigravity'),
+      cliPath: join(state.dir, 'usage.cjs'),
+      isolatedCredentialsSupported: true,
+    });
+    pool.setActiveSlot(1);
+    await pool.queryAccount(2, true);
+    await pool.queryAccount(3, true);
+    await pool.queryAccount(4, true);
+    // 冷却槽 1
+    await expect(pool.findFailover(1, 'gemini-3.8-flash-low', { quotaResetMs: 600_000 })).resolves.toEqual({
+      kind: 'switch',
+      slot: 2,
+    });
+
+    manager = managerWithSettings();
+    // 构造 2 个正在运行中的 Antigravity 会话占用槽 2（达到软上限 2）
+    for (const busyId of ['busy-slot2-a', 'busy-slot2-b']) {
+      sessionManagerSeam(manager).sessions.set(
+        busyId,
+        createTestLiveSession({
+          ...fakeMeta(busyId),
+          antigravityAccountSlot: 2,
+          status: 'running',
+        }),
+      );
+    }
+
+    const thirdId = 's-third-overflow';
+    sessionManagerSeam(manager).sessions.set(
+      thirdId,
+      createTestLiveSession({
+        ...fakeMeta(thirdId),
+        antigravityAccountSlot: 1,
+        status: 'closed',
+      }),
+    );
+
+    const startedSlots: number[] = [];
+    sessionManagerSeam(manager).setBuildAdapter(async (m: SessionMeta, _r, _f, epoch = 0): Promise<FacetedEngineAdapter> => {
+      const slot = m.antigravityAccountSlot ?? 1;
+      startedSlots.push(slot);
+      const emit = (ev: EngineEvent) => sessionManagerSeam(manager!).onEngineEvent(thirdId, ev, epoch);
+      return {
+        commandsReady: Promise.resolve(),
+        async start() { return { engineSessionId: `conv-${slot}` }; },
+        async prompt() {
+          emit({ type: 'turn.started', turnId: 1 });
+          emit({ type: 'text.delta', turnId: 1, text: 'ok on overflow slot 3' });
+          emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+          emit({ type: 'session.status', status: 'idle' });
+        },
+        async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+      };
+    });
+
+    await manager.prompt(thirdId, '第 3 个并发会话任务', undefined, undefined, 'u-third');
+
+    expect(startedSlots).toEqual([3]);
+    expect(manager.metaOf(thirdId)?.antigravityAccountSlot).toBe(3);
+  }, 60_000);
+
+  it('Kimi 审核回归：同会话并发等待 Pre-Turn 交接锁、跨会话并发 Pre-Turn 租约分流、无 engineSessionId 历史补种、idle 后台任务计入负载、persistMetasNow 失败原子回滚与真实未决 s.starting 竞态', async () => {
+    const pool = antigravityAccountPool({
+      rootDir: join(state.dir, 'antigravity'),
+      cliPath: join(state.dir, 'usage.cjs'),
+      isolatedCredentialsSupported: true,
+    });
+    pool.setActiveSlot(1);
+    await pool.queryAccount(2, true);
+    await pool.queryAccount(3, true);
+    await pool.queryAccount(4, true);
+    const bgIdleId = 's-idle-with-bg-task';
+    await expect(
+      pool.findFailover(1, 'gemini-3.8-flash-low', { quotaResetMs: 600_000, sessionId: bgIdleId }),
+    ).resolves.toEqual({
+      kind: 'switch',
+      slot: 2,
+    });
+
+    manager = managerWithSettings();
+
+    const deliveredBySession = new Map<string, Array<{ slot: number | undefined; text: string }>>();
+    sessionManagerSeam(manager).setBuildAdapter(async (m: SessionMeta, _r, _f, epoch = 0): Promise<FacetedEngineAdapter> => {
+      const sid = m.id;
+      const emit = (ev: EngineEvent) => sessionManagerSeam(manager!).onEngineEvent(sid, ev, epoch);
+      return {
+        commandsReady: Promise.resolve(),
+        async start() { return { engineSessionId: `conv-${sid}-slot-${m.antigravityAccountSlot}` }; },
+        async prompt(text: string) {
+          const arr = deliveredBySession.get(sid) ?? [];
+          arr.push({ slot: m.antigravityAccountSlot, text });
+          deliveredBySession.set(sid, arr);
+          emit({ type: 'turn.started', turnId: 1 });
+          emit({ type: 'text.delta', turnId: 1, text: 'ok' });
+          emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+          emit({ type: 'session.status', status: 'idle' });
+        },
+        async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+      };
+    });
+
+    // 1) B-P1-5 + B-P1-2：status='idle' 但引擎后台任务存活的会话计入槽 2 活跃负载（与 bgIdleId 自身租约去重后负载=1）；
+    // 两个并发 Pre-Turn 在 handover 阻塞窗口分流至槽 2 与槽 3
+    const bgIdleLive = createTestLiveSession({
+      ...fakeMeta(bgIdleId),
+      antigravityAccountSlot: 2,
+      status: 'idle',
+    });
+    bgIdleLive.bgAlive = 1;
+    sessionManagerSeam(manager).sessions.set(bgIdleId, bgIdleLive);
+
+    const concA = 's-conc-preturn-a';
+    const concB = 's-conc-preturn-b';
+    for (const cid of [concA, concB]) {
+      sessionManagerSeam(manager).sessions.set(
+        cid,
+        createTestLiveSession({
+          ...fakeMeta(cid),
+          antigravityAccountSlot: 1,
+          engineSessionId: `conv-old-${cid}`,
+          status: 'closed',
+        }),
+      );
+      sessionManagerSeam(manager).messageStore.append(cid, {
+        kind: 'user',
+        id: `u-prev-${cid}`,
+        turnId: 1,
+        text: `历史 ${cid}`,
+        createdAt: 1,
+      });
+    }
+
+    // 拦截 concA 的 seedHistoryFor，使 concA 选完槽 2 后挂在异步补种阶段，此时并发启动 concB
+    const origSeed = (manager as unknown as { seedHistoryFor: (sid: string, opts?: unknown) => Promise<unknown> }).seedHistoryFor.bind(manager);
+    let releaseSeedA!: () => void;
+    const seedAGate = new Promise<void>((r) => { releaseSeedA = r; });
+    let seedAEntered!: () => void;
+    const seedAEnteredPromise = new Promise<void>((r) => { seedAEntered = r; });
+    const seedSpy = vi.spyOn(manager as unknown as { seedHistoryFor: (sid: string, opts?: unknown) => Promise<unknown> }, 'seedHistoryFor').mockImplementation(
+      async (sid: string, opts?: unknown) => {
+        if (sid === concA) {
+          seedAEntered();
+          await seedAGate;
+        }
+        return origSeed(sid, opts);
+      },
+    );
+
+    const pConcA = manager.prompt(concA, '并发 A', undefined, undefined, 'u-conc-a');
+    await seedAEnteredPromise;
+    // 此时 concA meta 仍在槽 1，但槽 2 已有 bgIdleId(1) + concA 预留租约(1) = 2（满软上限），concB 必须分流到槽 3
+    const pConcB = manager.prompt(concB, '并发 B', undefined, undefined, 'u-conc-b');
+    releaseSeedA();
+    await Promise.all([pConcA, pConcB]);
+    seedSpy.mockRestore();
+
+    expect(manager.metaOf(concA)?.antigravityAccountSlot).toBe(2);
+    expect(manager.metaOf(concB)?.antigravityAccountSlot).toBe(3);
+
+    // 2) B-P1-3：无 engineSessionId 但有历史且无 contextSeed → 必须执行 seedHistoryFor 重建上下文；已有未消费 contextSeed → 不重复叠加
+    const idNoAnchor = 's-no-anchor-with-history';
+    sessionManagerSeam(manager).sessions.set(
+      idNoAnchor,
+      createTestLiveSession({
+        ...fakeMeta(idNoAnchor),
+        antigravityAccountSlot: 1,
+        engineSessionId: undefined,
+        contextSeed: undefined,
+        status: 'closed',
+      }),
+    );
+    sessionManagerSeam(manager).messageStore.append(idNoAnchor, {
+      kind: 'user',
+      id: 'u-hist-1',
+      turnId: 1,
+      text: '无锚点历史提问内容',
+      createdAt: 1,
+    });
+    sessionManagerSeam(manager).messageStore.append(idNoAnchor, {
+      kind: 'text',
+      id: 'a-hist-1',
+      turnId: 1,
+      text: '无锚点历史回答内容',
+      streaming: false,
+      createdAt: 2,
+    });
+
+    const idWithUnconsumedSeed = 's-no-anchor-existing-seed';
+    sessionManagerSeam(manager).sessions.set(
+      idWithUnconsumedSeed,
+      createTestLiveSession({
+        ...fakeMeta(idWithUnconsumedSeed),
+        antigravityAccountSlot: 1,
+        engineSessionId: undefined,
+        contextSeed: 'EXISTING_UNCONSUMED_SEED_BODY',
+        status: 'closed',
+      }),
+    );
+    sessionManagerSeam(manager).messageStore.append(idWithUnconsumedSeed, {
+      kind: 'user',
+      id: 'u-hist-2',
+      turnId: 1,
+      text: '已有种子的历史提问',
+      createdAt: 1,
+    });
+
+    await manager.prompt(idNoAnchor, '新提问 A', undefined, undefined, 'u-no-anchor-new');
+    expect(manager.metaOf(idNoAnchor)?.antigravityAccountSlot).not.toBe(1);
+    expect(deliveredBySession.get(idNoAnchor)?.[0]?.text).toContain('无锚点历史提问内容');
+    expect(deliveredBySession.get(idNoAnchor)?.[0]?.text).toContain('新提问 A');
+
+    await manager.prompt(idWithUnconsumedSeed, '新提问 B', undefined, undefined, 'u-existing-seed-new');
+    const deliveredSeedText = deliveredBySession.get(idWithUnconsumedSeed)?.[0]?.text ?? '';
+    expect(deliveredSeedText).toContain('EXISTING_UNCONSUMED_SEED_BODY');
+    expect(deliveredSeedText.split('EXISTING_UNCONSUMED_SEED_BODY').length - 1).toBe(1);
+
+    // 3) B-P1-1：同会话第一条 Pre-Turn 阻塞在交接期时，第二条并发 prompt 必须等待 pending()，绝不触碰旧槽 1 的 idle adapter
+    const sameId = 's-same-session-concurrent';
+    const oldSlot1Prompts: string[] = [];
+    const oldSlot1Adapter: FacetedEngineAdapter = {
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: 'conv-old-1' }; },
+      async prompt(t: string) { oldSlot1Prompts.push(t); },
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    };
+    const sameLive = createTestLiveSession({
+      ...fakeMeta(sameId),
+      antigravityAccountSlot: 1,
+      engineSessionId: 'conv-old-1',
+      status: 'idle',
+    });
+    sameLive.adapter = oldSlot1Adapter;
+    sessionManagerSeam(manager).sessions.set(sameId, sameLive);
+    sessionManagerSeam(manager).messageStore.append(sameId, {
+      kind: 'user',
+      id: 'u-same-prev',
+      turnId: 1,
+      text: '同会话前序历史',
+      createdAt: 1,
+    });
+
+    let releaseSameSeed!: () => void;
+    const sameSeedGate = new Promise<void>((r) => { releaseSameSeed = r; });
+    let sameSeedEntered!: () => void;
+    const sameSeedEnteredP = new Promise<void>((r) => { sameSeedEntered = r; });
+    const seedSpy2 = vi.spyOn(manager as unknown as { seedHistoryFor: (sid: string, opts?: unknown) => Promise<unknown> }, 'seedHistoryFor').mockImplementation(
+      async (sid: string, opts?: unknown) => {
+        if (sid === sameId) {
+          sameSeedEntered();
+          await sameSeedGate;
+        }
+        return origSeed(sid, opts);
+      },
+    );
+
+    const pSame1 = manager.prompt(sameId, '同会话消息 1', undefined, undefined, 'u-same-1');
+    await sameSeedEnteredP;
+    // 此时 oldSlot1Adapter 尚未被 close，发起第二条并发 prompt
+    const pSame2 = manager.prompt(sameId, '同会话消息 2', undefined, undefined, 'u-same-2');
+    await Promise.resolve();
+    expect(oldSlot1Prompts).toEqual([]); // 第二条被 pending() 拦住，未落到旧槽 1 adapter
+    releaseSameSeed();
+    await Promise.all([pSame1, pSame2]);
+    seedSpy2.mockRestore();
+
+    expect(oldSlot1Prompts).toEqual([]);
+    expect((deliveredBySession.get(sameId) ?? []).every((d) => d.slot !== 1)).toBe(true);
+
+    // 4) B-P2-1：persistMetasNow 抛错时回滚 meta.antigravityAccountSlot 与 engineSessionId，继续旧槽执行时不发生账实分裂
+    const atomicId = 's-atomic-rollback';
+    const atomicOldSlotsSeen: Array<number | undefined> = [];
+    const atomicOldAdapter: FacetedEngineAdapter = {
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: 'conv-atomic-1' }; },
+      async prompt() {
+        atomicOldSlotsSeen.push(manager!.metaOf(atomicId)?.antigravityAccountSlot);
+        const emit = (ev: EngineEvent) => sessionManagerSeam(manager!).onEngineEvent(atomicId, ev, 0);
+        emit({ type: 'turn.started', turnId: 1 });
+        emit({ type: 'text.delta', turnId: 1, text: 'fallback on slot 1' });
+        emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+        emit({ type: 'session.status', status: 'idle' });
+      },
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    };
+    const atomicLive = createTestLiveSession({
+      ...fakeMeta(atomicId),
+      antigravityAccountSlot: 1,
+      engineSessionId: 'conv-atomic-1',
+      status: 'idle',
+    });
+    atomicLive.adapter = atomicOldAdapter;
+    sessionManagerSeam(manager).sessions.set(atomicId, atomicLive);
+
+    const persistSpy = vi
+      .spyOn(manager as unknown as { persistMetasNow: () => Promise<void> }, 'persistMetasNow')
+      .mockRejectedValueOnce(new Error('disk full during pre-turn handover'));
+    await manager.prompt(atomicId, '回滚测试消息', undefined, undefined, 'u-atomic');
+    persistSpy.mockRestore();
+
+    expect(atomicOldSlotsSeen).toEqual([1]);
+    expect(manager.metaOf(atomicId)?.antigravityAccountSlot).toBe(1);
+    expect(manager.metaOf(atomicId)?.engineSessionId).toBe('conv-atomic-1');
+
+    // 5) B-P2-2：真实未决（deferred）s.starting 竞态下触发 Pre-Turn 切换，旧启动迟到完成不破坏新槽会话且仅投递一次
+    const raceStartId = 's-deferred-starting-race';
+    const raceLive = createTestLiveSession({
+      ...fakeMeta(raceStartId),
+      antigravityAccountSlot: 1,
+      status: 'starting',
+    });
+    let resolveLateStart!: () => void;
+    const lateStartDeferred = new Promise<void>((r) => { resolveLateStart = r; });
+    raceLive.starting = lateStartDeferred;
+    sessionManagerSeam(manager).sessions.set(raceStartId, raceLive);
+
+    const promptPromise = manager.prompt(raceStartId, '未决启动竞态提问', undefined, undefined, 'u-race-start');
+    // Pre-Turn handover 内部会 close 并清理旧 starting 引用，随后在新槽启动并投递；此时再让迟到的旧启动 Promise 解决
+    resolveLateStart();
+    await promptPromise;
+
+    const raceDelivered = deliveredBySession.get(raceStartId) ?? [];
+    expect(raceDelivered).toHaveLength(1);
+    expect(raceDelivered[0]?.slot).not.toBe(1);
+    expect(manager.metaOf(raceStartId)?.antigravityAccountSlot).toBe(raceDelivered[0]?.slot);
+  }, 60_000);
+});

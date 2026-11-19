@@ -351,3 +351,85 @@ agy 1.5.12 的模型目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `O
 - **验证** —— 定向 `npx vitest run src/shared/antigravity.test.ts src/shared/antigravityWarmup.test.ts src/main/providers/antigravity/antigravityQuota.test.ts src/main/providers/antigravity/accountPool.test.ts src/main/race/RaceManager.antigravityFailover.test.ts` 全绿；`npm run typecheck` 四段 + 全链静态门禁 exit 0；按契约 417 **未跑全量**。
 - **待用户实测**：Argon 周桶已耗尽而 Gemini 有余量的 Pro 号，选 `Orchestrator (Argon)` 时应被切号候选正确排除（或按 Argon 桶判不可用），且该号 `gemini` 通道不被误冷却；反向场景（仅 Argon 有量）应仍可用。
 - **行为口诀**：**「换名先问计费落在哪个桶，别按字面猜」**。
+
+## 13. 2026-11-19 追加：多对话统一自动切号 —— 三层收敛 + 策略 C 软上限分流
+
+> 2026-11-19 落地。用户连问两题：先问「多对话都撞额度时，是不是每个对话各查一次额度？第一个号切了 `activeSlot` 就变了，其他对话能不能不再检测、直接往健康的号上切」，再问「大家都往同一个账号切，不就又快速把那个号打没了吗？是有调度分流逻辑在吗」。设计取向定为 **策略 C（软上限：轻并发汇聚热槽 + 高并发 / 低余量自动分流）**，实现后按两路只读审核（Kimi XAgent）意见收口。
+
+### 13.1 判据：功能设计遗漏（五处）
+
+自动切号此前只按「单对话各查各的」规划，漏了「多对话并发撞额度」这一形态：
+
+1. **源槽重复探测** —— 源槽坐实耗尽只有 15 秒免复检缓存（`FAILOVER_SOURCE_EXHAUSTED_CACHE_MS`），过期后每个撞额度的对话都要再跑一次 `agy -p /usage`（单次 6–8 秒），N 个对话 N 份等待。
+2. **候选选号没有「通道热槽」与「并发负载」两个维度** —— 只按 `statusBucket → tierPenalty → 槽号升序`，多对话必然全部堆到同一个号上，把它快速打空后集体中断交接（丢原生云端会话，重灌上下文更费额度）。
+3. **空闲对话发问前不预切** —— 切换后另一条老对话的下一条消息仍先发给已冷却的旧槽，撞 429 才触发切号。
+4. **快切免检只有 30 秒 `/usage` 缓存** —— 不看「近期真实成功回合」；且 429 到 `/usage` 滞后期间没有抑制窗，其他对话会继续盲切入刚报耗尽的槽。
+5. **403 / ToS 全池熔断只在撞墙后生效** —— 发问前的预切通道没有护栏。
+
+### 13.2 通道健康账本（新增 `src/main/providers/antigravity/accountChannelHealth.ts`）
+
+纯内存、不落盘，按 `slot:channel` 记账，四本台账 + 一套失效收口：
+
+- **健康时刻（`healthyAt`）** —— 在干净收尾的真实成功回合（`turn.ended`，取 `resolvedModel || modelId`）与预热成功时写入，5 分钟窗口（`FAILOVER_HEALTHY_TURN_WINDOW_MS`）内可作「近期健康」快切信号；账本按 `slot:channel` 与有效通道（`argonInGemini` 折叠）双写。
+- **429 疑似窗（`suspectUntil`）** —— `noteQuotaSuspect()` 写 60 秒（`FAILOVER_SUSPECT_SUPPRESS_MS`），期间该槽该通道严禁快切；窗口到期或时间戳异常（超前）自动清理。
+- **通道热槽（`preferredByChannel`）** —— 最近一次成功切入的目标槽，5 分钟 TTL，用于同通道会话收敛；过期自动删除，防「几小时前的偏好」把会话锁死。
+- **切入短租约（`leases`）** —— 30 秒（`FAILOVER_SWITCH_LEASE_MS`），带 `sessionId` / `fromSlot`：让「已决定切入但交接尚未提交」的会话计入目标槽负载，并与活跃会话列表按 `sessionId` 去重（`activeSessions` 也先按 `sessionId` 归一）。
+- **失效收口** —— 冷却、`/usage` 成功但通道不可用 / 余量 <5% / Pro 掉级、受限、认证失效、模型不可用、登录开始与成功、登出、删槽、清理未配置账号、切换 `rootDir`、`dispose()` 全部精准清账；`login` / `logout` / `removeSlot` 在**首个 `await` 之前**就进 `retiringSlots` 过渡态并清账（`withRetiringSlot`），堵住「操作已发起但状态尚未生效」窗口，`isSlotTransitioning()` 同时收口 `logins` / `loginInFlight` / `retiringSlots` 三源。
+
+### 13.3 第 1 层：源槽通道冷却短路（`accountFailover.ts` / `accountPool.ts`）
+
+- `channelCooldownFor(slot, channel)` **只读** `state.cooldowns` 的通道级冷却（含有效通道），**不再**回落旧版 channel-agnostic `cooldownUntil` —— 后者足以跳过候选，但不能用来坐实「源槽该通道已耗尽」。
+- `verifyFailoverSource()`：通道已知、未 `authBlocked`、该通道冷却仍在未来且残余 ≤ **8 天**（`MAX_TRUSTED_COOLDOWN_REMAINING_MS`，防时钟回拨让冷却永久短路）时，直接判源槽已坐实并**0 毫秒返回**，不再拉起 `agy -p /usage`；超窗或 `unknown` 通道仍实查。
+- 实查前先 `noteQuotaSuspect(current, modelId)`：清该通道健康账并开 60 秒疑似窗 —— 6–8 秒探测期内、以及 `/usage` 滞后于 429 时，其他对话不会被快切进这个坏槽。
+
+### 13.4 第 2 层：双信号快切 + 策略 C 软上限分流（`accountFailover.ts` / `accountPool.ts`）
+
+- **双信号快切（`fastSwitchCandidateReason`）** —— 命中任一即 0 探测切入：
+  - **信号 (a) 实时缓存**：`candidateCacheFreshAvailable()` 判定 `status === 'ready'`、年龄在窗（**干净槽 5 分钟** `FAILOVER_READY_CACHE_MS` / **脏槽 30 秒** `FAILOVER_DIRTY_READY_CACHE_MS`，用 `ageWithin` 带负年龄下界防时钟回拨）、必填窗口余量均 ≥ **5%**（`FAILOVER_FAST_SWITCH_MIN_FRACTION`）；
+  - **信号 (b) 近期真实成功回合**：`recentHealthyAt()` 5 分钟内有过成功回合（`markSlotChannelHealthy` 写入；`argonInGemini` 合并池允许 `argon` 读 `gemini` 的健康点）。
+  - 共同护栏：通道已知、非登录过渡态、未被 429 疑似、无通道冷却；`knownQuota` 走 30 分钟 TTL 过滤（过期读数不当真），Pro 模型必须目录支持或额度含 Pro 通道；`view.status` 为 `error` / `auth-required` / `restricted` / `unverified` 一律拒绝；信号 (b) 还要过反证检查 —— 有更新的 `exhausted` 读数、或目标通道仍有**未跨重置**的 <5% 低余量窗口即拒绝（`channelLowWindowsAllReset()` 只检查目标有效通道的必填窗口，不再用全槽「任一窗口重置」放行）。
+- **策略 C 软上限** —— `activeChannelLoad(slot, channel, { sessionId, activeSessions })` 统计该槽该通道的**去重活跃会话数**（在跑 / 待办 / 后台任务 + 30 秒切入租约）；软上限默认 **2** 个会话，通道余量低于 **25%**（`FAILOVER_SOFT_CAP_LOW_QUOTA_FRACTION`）降为 **1**。排序键：`statusBucket → overloadedRank → tierPenalty → (过载时 activeLoad 升序) → activeRank(activeSlot) → channelPreferredRank(通道热槽) → slot`：轻并发时同通道会话汇聚到热槽（0 探测、少点亮备用号的 5h 窗口），超过软上限自动溢出到最轻的可用槽，**全池都过载时按负载升序均衡、不误报 `exhausted`**。
+- **并发合流** —— `findFailover` 的 in-flight 合并键带上**规范化模型名**（`antigravityModelKey`）与 reason，同通道不同模型、不同 Pro 档不再共用一次选号结果；waiter 复用结果前经 `pickSwitchSlotForCoalescedWaiter()` 按实时负载与自身模型资格重新分配（可 `use` / `reprobe` / 直接返回），溢流重试复用已完成的源槽验证（`skipSourceVerify`）不重复探测；切入目标在 `task` 内先登记租约再 `release()` 唤醒 waiter，保证后续 waiter 读到最新负载。
+
+### 13.5 第 3 层：发问前零探测预切（`antigravityRecovery.ts` / `sessionPromptCoordinator.ts` / `SessionManager.ts`）
+
+- **纯同步选号（`pickPreTurnAntigravityFailover`）** —— 仅当源槽该通道有可信冷却（≤8 天）、**全池无任何非登出的隔离槽处于 `restricted`（403 / ToS 熔断）**、且目标槽命中第 2 层双信号时返回 `{ kind: 'switch' }`；否则原地不动。绝不 spawn CLI、绝不猜。
+- **执行（`recoverCooledSlotBeforeTurn`）** —— 门禁：非 disposed / cancelled / 在飞 / 手动切号 / 正在交接；`unattendedAuto` 不切；`antigravityAutoSwitch` 必须开启；多账号能力必须支持。交接经 `runTrackedHandover()` 同时登记 `handovering` 与 `manualInFlight`，因此 `pending(sessionId)` 与 `dispose()` 都会等待它（同会话并发的第二条 prompt / `setGoal` / `warmUp` 不会穿透交接锁去复用旧适配器）；`activateSlot: false`，不篡改全局默认槽；`skipSeed` 控制是否补种历史，`skipSeed === false` 时发一条非告警式提示「账号 N 当前通道仍在额度冷却中，已自动切换到账号 M 并交接上下文」。
+- **调用点（`sessionPromptCoordinator.promptInner`）** —— 位于 `notePrompt` 与 `seedInflight` 等待之后、`initialContextSeed` 捕获与 `ensureRuntime()` **之前**：冷会话直接在健康槽上起进程（不先起冷却槽再拆），`contextSeed` / 工作区事实 / 附件处理都看到切换后的结果。门禁 `canPreTurnAccountSwitch()`：非 running / awaiting、无开启回合、单路投递（`dispatchingCount <= 1`）、未 undo / 压缩 / 关闭 / 取消、无待确认 steer、Goal 未活跃、无活跃引擎后台任务（`hasActiveEngineBackgroundWork`，含回 `idle` 但后台任务仍在跑）。`skipSeed = priorCount <= 0 || (!engineSessionId && contextSeed)` —— 0 消息会话保留 `initialContextSeed`，有历史但无引擎锚点、也无既有种子的会话仍会补种。Race 预先 `announceUser` 的尾条用户消息传 `replayOriginal: true`（`dropTailUser`），不重复发同一段。
+- **负载口径同源（`SessionManager.activeAccountRecoverySessions()`）** —— 有原生账号恢复能力的会话，`running` / `awaiting` / `starting` / 投递在途 / 正在交接 / 回合未收尾 / **引擎后台任务存活**任一成立即计入活跃负载，供第 2 层软上限统计。
+
+### 13.6 审核修复轮（同日，两路只读审核）
+
+- **设计遗漏补齐**：① Pre-Turn 交接纳入 `pending()` / `dispose()` 等待链；② 交接提交前用 30 秒租约做「目标槽预留」，多个会话并发 Pre-Turn 不再挤进同一槽；③ 通道级健康 / 疑似 / 热槽 / 租约在登录、登出、删槽的**首个 `await` 前**同步失效。
+- **实现缺陷（由修复提交记录，不在本条目展开）**：同 Pro 档不同模型共用选号结果、`<5%` 反证用全槽窗口判定、合流 waiter 绕过全池过载均衡、`model-unavailable` 溢流重复探测源槽、匿名租约与活跃会话双计、`noteQuotaSuspect` 仅在 `turn.ended` 打点、`skipSeed` 在「无 engineSessionId 但有历史」时丢上下文、交接提交后 `persistMetasNow` 失败缺原子回滚、`s.starting` 竞态回归用已解决 Promise、`observeAgyRecovery` 早于 `userStopped` 打标（改为先落章再进恢复观察，仍早于 `emitLocal`）。
+
+### 13.7 关键文件
+
+- `src/main/providers/antigravity/{accountChannelHealth,accountFailover,accountPool,accountQuotaCache,accountPoolStore,ports}.ts`
+- `src/main/engine/antigravity/{antigravityRecovery,antigravitySessionRecovery,antigravityWarmup}.ts` / `src/main/engine/engineAccountRecovery.ts`
+- `src/main/engine/session/{sessionEventRouter,sessionRuntimeLifecycle,sessionPromptCoordinator}.ts` / `src/main/engine/SessionManager.ts`
+- 测试：`src/main/providers/antigravity/accountPool.test.ts`、`src/main/engine/antigravity/antigravityRecovery.test.ts`、`src/main/engine/SessionManager.antigravity.test.ts`
+
+### 13.8 边界与非目标
+
+- 自动切号仍是用户开关（`antigravityAutoSwitch`，默认关闭）；无人值守定时任务仍禁止跨号轮换，403 / ToS 仍全局永久熔断。
+- `/usage` 探测仍单路串行，不并发拉起多账号；三层只消除「重复探测」与「盲切」，不新增后台轮询。
+- 参考读数（24h 内 `staleQuota`）仍只展示，不参与任何选号 / 负载 / Pro 判定。
+- 策略 C 的软上限是「同通道有效负载」，不做跨通道配额预算分配；跨通道收敛只经 `preferredByChannel` 与 `activeSlot` 排序。
+
+### 13.9 验证
+
+- 定向 `npx vitest run src/main/providers/antigravity/accountPool.test.ts src/main/engine/antigravity/antigravityRecovery.test.ts src/main/engine/antigravity/antigravityWarmup.test.ts src/main/engine/SessionManager.antigravity.test.ts src/main/race/RaceManager.antigravityFailover.test.ts src/main/remote/rpcHandler.antigravitySwitch.test.ts` —— **6 文件 / 169 例全绿**。
+- 锚点：源槽冷却期（2 分钟后）0 次探源槽，`unknown` / 旧版 `cooldownUntil` / `authBlocked` / 时钟回拨 >8 天仍实查；`activeSlot` 与通道热槽优先于低槽号、干净槽 5 分钟 vs 脏槽 30 秒、热槽偏好 5 分钟过期；健康信号在冷却 / 低余量 / 耗尽 / 疑似 / 登出 / 登录 / 删槽后立即失效，Free 回合不绕过 Pro 门禁；2 并发汇聚、第 3 并发溢出、余量 <25% 时第 2 并发溢出、4 并发分配 `2,2,3,3`、全过载按负载均衡；Pre-Turn 冷槽通道 0 探测切换、跨通道不切、403 全池熔断；Pre-Turn 预切后首包撞 429 单跳切下一槽不打乒乓；同会话并发等交接锁、跨会话并发租约分流、0 消息会话保留 `initialContextSeed`、`persistMetasNow` 失败回滚、真实未决 `s.starting` 竞态。
+- `npm run typecheck:node` / `typecheck:tests` 对本轮 10 个改动文件零报错（同工作区 `KimiKapAdapter.test.ts` 的错误属另一并发会话在途改动）；`npx oxlint --type-aware`（本轮改动文件）0 warning / 0 error；`arch-budget-guard` / `check-deps` / `verify-artifacts` / `contract-verify` 通过；按契约 417 **未跑全量**。
+
+### 13.10 待用户实测
+
+1. **Pre-Turn 零撞墙**：两个绑定同一槽、跑同模型的会话，A 撞额度切到槽 2 后，B 直接发新消息 —— 不再先起旧槽进程撞 429，也不等 `/usage`，发前即切到槽 2 并给出「已自动切换」提示；全局默认槽不被改动。
+2. **软上限分流**：槽 2 已有 2 个在途（或有引擎后台任务）的会话时，第 3 个从冷却槽 1 触发的会话应分流到空闲槽 3；全部可用槽都满 2 个时选当前负载最轻者，而不是一起堆到同一个号。
+3. **失效互斥**：对某备用槽点击重新登录 / 退出登录 / 删除的瞬间，其他会话触发发问前预切不会切入该正在变更的槽。
+4. **不打乒乓**：快切目标其实已耗尽时，首包 429 后应单跳切到下一可用槽，不切回仍冷却中的旧槽。
+
+### 13.11 行为口诀
+
+**「源槽坐实过就别再问一次；快切只认真实缓存与真实成功回合，报过就扣 60 秒嫌疑；轻并发汇聚热槽，过载或余量薄就分流；发问前先零探测预切，403 一出全池不切」**。
