@@ -317,6 +317,7 @@ const ENGINE_RUNNERS = {
           turnTimeoutMin: 10,
           accountSlot: 1,
           credentialIsolated: true,
+          quota: mod.DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
           ...(args.modelId ? { modelId: args.modelId } : {}),
           createProcess: (options) =>
             mod.createAntigravityAcpProcess({ ...options, tap: procTap.tap }),

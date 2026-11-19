@@ -1195,10 +1195,9 @@ for (const scenario of SCENARIOS) {
       expect(meta.source).toBe('recorded');
       expect(meta.protocolGen).toBe('antigravity.acp.v1');
       expect(meta.engineVersion).toBeTruthy();
-      // 基线 replay/refresh 钉死录制版本；eval 通道要能评估升级后的候选录制，
-      // 只要求版本可审计（否则候选一升版就把「能不能驱动」误判成 BLOCKED）。
+      // 版本一致性由 test/engineCertification.snapshots.test.ts 唯一负责（契约 598）：
+      // 不在此钉死字面版本号，确保晋级 staging refresh 与归档回滚验证均可运行。
       if (snapshotMode() !== 'eval') {
-        expect(meta.engineVersion).toBe('1.5.8');
         expect(meta.engineVersionSource).toBe('probe');
         expect(meta.modelId).toBe('gemini-3.8-flash');
       }
@@ -1362,7 +1361,7 @@ for (const scenario of SCENARIOS) {
       const usageUpdates = data.inPayloads
         .map((payload) => asRecord(asRecord(payload.params)?.update))
         .filter((update): update is Json => update?.sessionUpdate === 'usage_update');
-      expect(usageUpdates.length, `${scenario} 缺少 agy 1.5.8 上下文水位帧`).toBeGreaterThan(0);
+      expect(usageUpdates.length, `${scenario} 缺少 agy 1.5.8+ 上下文水位帧`).toBeGreaterThan(0);
       const lastUsage = usageUpdates.at(-1)!;
       expect(ended[0]?.usage?.contextUsed).toBe(asNumber(lastUsage.used));
       expect(ended[0]?.usage?.contextMax).toBe(asNumber(lastUsage.size));

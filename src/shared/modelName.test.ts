@@ -72,6 +72,9 @@ describe('stripGatewaySegments（身份比对口径：剥供应商分段）', ()
 
   it('冒号思考/窗口档不参与分组身份', () => {
     expect(stripModelTierSuffix('deepseek-v4.1-flash:max')).toBe('deepseek-v4.1-flash');
+    expect(stripModelTierSuffix('deepseek-v4.1-flash:xhigh')).toBe('deepseek-v4.1-flash');
+    expect(stripModelTierSuffix('gemini-4-neon-xhigh')).toBe('gemini-4-neon');
+    expect(stripModelTierSuffix('gemini-4-hydrogen-xhigh')).toBe('gemini-4-hydrogen');
     expect(stripModelTierSuffix('sonus:max')).toBe('sonus');
     expect(stripModelTierSuffix('cantus:1m')).toBe('cantus');
   });

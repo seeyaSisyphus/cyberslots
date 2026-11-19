@@ -168,6 +168,8 @@ const BUILTIN_PRICING: PricingEntry[] = [
   { model: 'gpt-5.4', input: 2.5, output: 15, cacheRead: 0.25 },
   { model: 'gpt-5', input: 1.25, output: 10, cacheRead: 0.125 },
   // Google Gemini
+  { model: 'gemini-4-neon', input: 3, output: 15, cacheRead: 0.15 },
+  { model: 'gemini-4-argon', input: 2, output: 10, cacheRead: 0.1 },
   { model: 'gemini-4-carbon', input: 2, output: 10, cacheRead: 0.1 },
   { model: 'gemini-3.1-pro', input: 2, output: 12, cacheRead: 0.2 },
   { model: 'gemini-3-pro', input: 2, output: 12, cacheRead: 0.2 },
@@ -199,8 +201,14 @@ function modelVariants(model: string): string[] {
   return [...new Set(out)];
 }
 
+const ORCHESTRATOR_PRICING_ALIASES: ReadonlyArray<readonly [string, string]> = [
+  ['gemini-pro-orchestrator-neon', 'gemini-4-neon'],
+  ['gemini-pro-orchestrator-g1-pro', 'gemini-4-argon'],
+];
+
 /** 查询侧别名：Kimi 官方/CLI 常用裸名 `k3`（实际配置可能是 `kimi/k3`，
- *  归一后为 `k3`）等价于内置费率 key `kimi-k3`。仅用于查询名展开，
+ *  归一后为 `k3`）等价于内置费率 key `kimi-k3`；Antigravity 各编排模型映射至
+ *  对应的底层 Gemini 4 家族费率行。仅用于查询名展开，
  *  避免给同一条费率在设置页生成重复行。 */
 function queryVariants(model: string): string[] {
   const out = modelVariants(model);
@@ -208,6 +216,9 @@ function queryVariants(model: string): string[] {
     if (v === 'k3' || v.startsWith('k3-')) out.push(`kimi-${v}`);
     if (v === 'kimi-k3' || v.startsWith('kimi-k3-')) out.push(v.slice('kimi-'.length));
     if (v === 'gemini-pro-orchestrator') out.push('gemini-4-carbon');
+    for (const [alias, target] of ORCHESTRATOR_PRICING_ALIASES) {
+      if (v === alias || v.startsWith(`${alias}-`)) out.push(target + v.slice(alias.length));
+    }
   }
   return [...new Set(out)];
 }

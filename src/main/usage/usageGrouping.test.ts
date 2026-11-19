@@ -228,6 +228,54 @@ describe('resolveUsageGroup — 渠道 + 家族', () => {
     const d = group('gemini-3.6-flash-medium', 'gemini-3.6-flash-medium');
     expect(c.key).toBe(d.key);
     expect(c.label).toBe('gemini-3.6-flash');
+
+    const neon = group('gemini-4-neon', 'gemini-4-neon');
+    const neonXHigh = group('gemini-4-neon-xhigh', 'gemini-4-neon-xhigh');
+    const neonHigh = group('gemini-4-neon-high', 'gemini-4-neon-high');
+    expect(neon.key).toBe(neonXHigh.key);
+    expect(neonXHigh.key).toBe(neonHigh.key);
+    expect(neonXHigh.label).toBe('gemini-4-neon');
+    expect(group('gemini-4-hydrogen-xhigh', 'gemini-4-hydrogen-xhigh').key).toBe(
+      group('gemini-4-hydrogen-high', 'gemini-4-hydrogen-high').key,
+    );
+  });
+
+  it('1.5.12 Orchestrator 与 Neon / Argon 保持独立分桶、绝不混价合并（契约 586）', () => {
+    const neon = group('gemini-4-neon', 'gemini-4-neon');
+    const orchNeon = group('gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator-neon');
+    const orchArgon = group('gemini-pro-orchestrator-g1-pro', 'gemini-pro-orchestrator-g1-pro');
+    const orchLegacy = group('gemini-pro-orchestrator', 'gemini-pro-orchestrator');
+    const argon = group('gemini-4-argon', 'gemini-4-argon');
+    expect(new Set([neon.key, orchNeon.key, orchArgon.key, orchLegacy.key, argon.key]).size).toBe(5);
+    expect(orchNeon.label).toBe('gemini-pro-orchestrator-neon');
+    expect(orchArgon.label).toBe('gemini-pro-orchestrator-g1-pro');
+
+    const tbl = pricingTable();
+    const b = new UsageGroupBuckets(true);
+    for (const [display, model] of [
+      ['gemini-4-neon-xhigh', 'gemini-4-neon-xhigh'],
+      ['gemini-4-neon-high', 'gemini-4-neon-high'],
+      ['gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator-neon'],
+      ['gemini-pro-orchestrator-g1-pro', 'gemini-pro-orchestrator-g1-pro'],
+    ] as const) {
+      b.add({
+        model,
+        display,
+        input: 1000,
+        output: 100,
+        cached: 0,
+        calls: 1,
+        costUsd: 0.01,
+        pricing: findPricingWithGatewayFallback(model, tbl),
+      });
+    }
+    const rows = b.rows();
+    expect(rows.map((r) => r.model)).toEqual([
+      'gemini-4-neon',
+      'gemini-pro-orchestrator-neon',
+      'gemini-pro-orchestrator-g1-pro',
+    ]);
+    expect(rows.every((r) => r.unpriced === false && r.pricing !== undefined)).toBe(true);
   });
 
   it('display 规则大小写不敏感', () => {

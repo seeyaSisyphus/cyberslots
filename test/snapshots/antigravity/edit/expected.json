@@ -22,25 +22,28 @@
     },
     {
       "available": [
+        "gemini-4-neon",
         "gemini-4-argon",
         "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-neon",
         "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "gpt-oss-120b-medium"
       ],
-      "current": "gemini-4-argon",
+      "current": "gemini-4-neon",
       "type": "models.update"
     },
     {
       "available": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
-      "current": "medium",
-      "model": "gemini-4-argon",
+      "current": "high",
+      "model": "gemini-4-neon",
       "type": "thinking.update"
     },
     {
@@ -55,8 +58,10 @@
     },
     {
       "available": [
+        "gemini-4-neon",
         "gemini-4-argon",
         "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-neon",
         "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
@@ -70,9 +75,10 @@
       "available": [
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh"
       ],
-      "current": "medium",
+      "current": "high",
       "model": "gemini-3.8-flash",
       "type": "thinking.update"
     },
@@ -105,8 +111,10 @@
     },
     {
       "available": [
+        "gemini-4-neon",
         "gemini-4-argon",
         "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-neon",
         "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
@@ -122,7 +130,7 @@
         "medium",
         "high"
       ],
-      "current": "medium",
+      "current": "high",
       "model": "gemini-3.8-flash",
       "type": "thinking.update"
     },
@@ -138,8 +146,10 @@
     },
     {
       "available": [
+        "gemini-4-neon",
         "gemini-4-argon",
         "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-neon",
         "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
@@ -155,7 +165,7 @@
         "medium",
         "high"
       ],
-      "current": "medium",
+      "current": "high",
       "model": "gemini-3.8-flash",
       "type": "thinking.update"
     },
@@ -170,7 +180,7 @@
       "type": "modes.update"
     },
     {
-      "count": 22,
+      "count": 24,
       "type": "commands.update"
     },
     {
@@ -179,11 +189,11 @@
       "used": 0
     },
     {
-      "count": 22,
+      "count": 24,
       "type": "commands.update"
     },
     {
-      "count": 22,
+      "count": 24,
       "type": "commands.update"
     },
     {
@@ -193,14 +203,14 @@
       "type": "session.meta"
     },
     {
-      "text": "<text:length=285>",
+      "text": "<text:length=266>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 14376
+      "used": 15222
     },
     {
       "locations": [
@@ -265,7 +275,7 @@
       "additions": 1,
       "deletions": 0,
       "diff": {
-        "newText": "<text:length=13>",
+        "newText": "<text:length=12>",
         "path": "<cwd>/WIRE_EDIT.txt"
       },
       "locations": [
@@ -278,19 +288,19 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=81><text:length=69><text:length=5>",
+      "text": "<text:length=37><text:length=60><text:length=76>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 14603
+      "used": 15443
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 14603
+      "used": 15443
     },
     {
       "backgroundPending": false,
@@ -303,18 +313,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 12015,
+            "cachedInputTokens": 12839,
             "calls": 2,
-            "inputTokens": 28516,
-            "outputTokens": 463
+            "inputTokens": 30186,
+            "outputTokens": 479
           }
         ],
-        "cachedInputTokens": 12015,
+        "cachedInputTokens": 12839,
         "contextMax": 1048576,
-        "contextUsed": 14603,
-        "inputTokens": 28516,
-        "outputTokens": 463,
-        "totalTokens": 28979
+        "contextUsed": 15443,
+        "inputTokens": 30186,
+        "outputTokens": 479,
+        "totalTokens": 30665
       }
     },
     {
@@ -326,14 +336,14 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=285>",
+      "text": "<text:length=266>",
       "turnId": 1
     },
     {
       "additions": 1,
       "deletions": 0,
       "diff": {
-        "newText": "<text:length=13>",
+        "newText": "<text:length=12>",
         "path": "<cwd>/WIRE_EDIT.txt"
       },
       "kind": "tool_call",
@@ -357,7 +367,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=81><text:length=69><text:length=5>",
+      "text": "<text:length=37><text:length=60><text:length=76>",
       "turnId": 1
     },
     {
@@ -373,18 +383,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 12015,
+            "cachedInputTokens": 12839,
             "calls": 2,
-            "inputTokens": 28516,
-            "outputTokens": 463
+            "inputTokens": 30186,
+            "outputTokens": 479
           }
         ],
-        "cachedInputTokens": 12015,
+        "cachedInputTokens": 12839,
         "contextMax": 1048576,
-        "contextUsed": 14603,
-        "inputTokens": 28516,
-        "outputTokens": 463,
-        "totalTokens": 28979
+        "contextUsed": 15443,
+        "inputTokens": 30186,
+        "outputTokens": 479,
+        "totalTokens": 30665
       }
     }
   ],
@@ -392,7 +402,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=285>",
+      "text": "<text:length=266>",
       "turnId": 1
     },
     {
@@ -419,7 +429,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=81><text:length=69><text:length=5>",
+      "text": "<text:length=37><text:length=60><text:length=76>",
       "turnId": 1
     },
     {
@@ -516,13 +526,13 @@
     ],
     "recorded": {
       "channels": {
-        "proc:in": 25,
+        "proc:in": 24,
         "proc:out": 7
       },
       "in": {
         "result": 6,
         "session/request_permission": 1,
-        "session/update": 18
+        "session/update": 17
       },
       "out": {
         "initialize": 1,
@@ -533,10 +543,10 @@
         "session/set_config_option": 1,
         "session/set_model": 1
       },
-      "total": 32
+      "total": 31
     },
     "replayed": {
-      "frames": 25,
+      "frames": 24,
       "inbound": 7,
       "unmatched": []
     }

@@ -31,7 +31,7 @@ export const ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS = 5 * 60_000;
 export function antigravityChannelForModel(modelId: string): AntigravityQuotaModelChannel {
   const id = modelId.trim().toLowerCase().split('/').at(-1) ?? '';
   if (!id) return 'unknown';
-  if (id.includes('argon')) return 'argon';
+  if (id.includes('argon') || id.includes('orchestrator-g1-pro')) return 'argon';
   if (id.includes('claude') || id.includes('gpt-oss') || /^gpt(?:-|$)/.test(id)) return 'thirdParty';
   if (id.startsWith('gemini-') || id.startsWith('gemma-')) return 'gemini';
   return 'unknown';

@@ -332,3 +332,22 @@
 ### 11.8 行为口诀
 
 **「推送和拉取都认版本，旧快照不倒灌；单槽只锁一行，整轮才锁全盘；参考读数 24 小时封顶，切源清空不丢订阅」**。
+
+## 12. 2026-11-19 追加：`Orchestrator (Argon)` 通道归属修正（agy 1.5.12 新模型名漏登记）
+
+### 12.1 判据：功能设计遗漏
+
+agy 1.5.12 的模型目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `Orchestrator (Argon)`）、`gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`）与 `gemini-4-neon` 家族。共享判定层 `antigravityChannelForModel` 的 `argon` 判据只写了「id 含 `argon` 子串」——`gemini-pro-orchestrator-g1-pro` 既不含 `argon` 又以 `gemini-` 开头，于是被归到 `'gemini'` 通道。而真机 `/usage` 实测该模型的计费落在**独立 Argon 周桶**（`Gemini 4 Argon` 分组只含 Argon 的模型清单里没有它、Argon 桶按它单独扣减），Pro 号上 `Gemini Models` 分组明确只列 Neon / Hydrogen / Orchestrator (Neon) / 3.8 Flash。三处后果：① 选号放过 Argon 周桶已耗尽的 Pro 号（撞 429 才发现）；② 撞 429 后把冷却打到 `gemini` 通道，连累同一账号的 Neon / Hydrogen / 3.8 Flash；③ 只有 Argon 余量的账号被误判「缺通道」而跳过。
+
+### 12.2 改法
+
+- **通道映射逐项覆盖目录全量（`src/shared/antigravity.ts`）** —— `antigravityChannelForModel` 的 `argon` 判据改为 `id.includes('argon') || id.includes('orchestrator-g1-pro')`，`neon` 变体仍归 `gemini`。该函数是选号（`accountPool`）、通道感知切号（`accountFailover`）、`accountChannelHealth`、预热（`antigravityWarmup` / `antigravityWarmupExecutor`）与用量分组共用的唯一真源，一处修正 7 个消费点同时对齐；`antigravityModelRequiresPro` 仍按 `orchestrator` 子串判 Pro（两条变体都是 Pro 模型），未改判。
+- **Ultra 合并池行为不变** —— 合并计费账号（`argonInGemini`）仍由 `antigravityEffectiveQuotaChannel` 把 `'argon'` 折叠回 `'gemini'`，即「有独立 Argon 周桶的号按 Argon 算、并入 Gemini 主池的号按主池算」的口径不变。
+- **回归锚点** —— `src/shared/antigravity.test.ts`（`Orchestrator (Argon)` / `-g1-pro` / 带网关前缀与思考档后缀均判 `argon`、`neon` 判 `gemini`；切号候选项对「仅 thirdParty」「仅 argon」两类号的 `channel-missing` 判定）、`src/main/providers/antigravity/antigravityQuota.test.ts`（`antigravityChannelForModel` 表驱动用例）。
+
+### 12.3 关键文件与验证
+
+- **关键文件**：`src/shared/antigravity.ts`、`src/shared/antigravity.test.ts`、`src/main/providers/antigravity/antigravityQuota.test.ts`；费率侧同源映射见 [04-16](04-16-usage-stats.md)，升级取证见 [04-342](04-342-antigravity-acp-boundary.md) §22。
+- **验证** —— 定向 `npx vitest run src/shared/antigravity.test.ts src/shared/antigravityWarmup.test.ts src/main/providers/antigravity/antigravityQuota.test.ts src/main/providers/antigravity/accountPool.test.ts src/main/race/RaceManager.antigravityFailover.test.ts` 全绿；`npm run typecheck` 四段 + 全链静态门禁 exit 0；按契约 417 **未跑全量**。
+- **待用户实测**：Argon 周桶已耗尽而 Gemini 有余量的 Pro 号，选 `Orchestrator (Argon)` 时应被切号候选正确排除（或按 Argon 桶判不可用），且该号 `gemini` 通道不被误冷却；反向场景（仅 Argon 有量）应仍可用。
+- **行为口诀**：**「换名先问计费落在哪个桶，别按字面猜」**。

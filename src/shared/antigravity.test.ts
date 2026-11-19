@@ -11,6 +11,7 @@ import {
   antigravityAccountQuotaSummary,
   antigravityAccountRowActions,
   antigravityCanonicalModelId,
+  antigravityChannelForModel,
   antigravityDisplayQuota,
   antigravityEffectiveQuotaChannel,
   antigravityEffortFromModelId,
@@ -486,8 +487,17 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
     expect(antigravityModelRequiresPro('gemini-4-hydrogen')).toBe(true);
     expect(antigravityModelRequiresPro('gemini-4-hydrogen-xhigh')).toBe(true);
     expect(antigravityModelRequiresPro('gemini-4-argon')).toBe(true);
+    expect(antigravityModelRequiresPro('gemini-pro-orchestrator-g1-pro')).toBe(true);
+    expect(antigravityModelRequiresPro('gemini-pro-orchestrator-neon')).toBe(true);
     expect(antigravityModelRequiresPro('claude-sonnet-4-6')).toBe(true);
     expect(antigravityModelRequiresPro('gemini-3.8-flash')).toBe(false);
+
+    expect(antigravityChannelForModel('gemini-pro-orchestrator-g1-pro')).toBe('argon');
+    expect(antigravityChannelForModel('google-antigravity/gemini-pro-orchestrator-g1-pro-high')).toBe('argon');
+    expect(antigravityChannelForModel('Orchestrator (Argon)')).toBe('argon');
+    expect(antigravityChannelForModel('gemini-pro-orchestrator-neon')).toBe('gemini');
+    expect(antigravityChannelForModel('gemini-pro-orchestrator')).toBe('gemini');
+    expect(antigravityChannelForModel('gemini-4-neon')).toBe('gemini');
 
     const freeAccount = {
       queriedAt: 1,
@@ -696,9 +706,12 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       ],
     };
     expect(antigravityQuotaLacksModelAccess(thirdPartyOnlyQuota, 'gemini-4-argon')).toBe(true);
+    expect(antigravityQuotaLacksModelAccess(thirdPartyOnlyQuota, 'gemini-pro-orchestrator-g1-pro')).toBe(true);
     expect(antigravityQuotaLacksModelAccess(thirdPartyOnlyQuota, 'claude-opus-4-6')).toBe(false);
     expect(antigravityQuotaLacksModelAccess(argonOnlyQuota, 'claude-opus-4-6')).toBe(true);
     expect(antigravityQuotaLacksModelAccess(argonOnlyQuota, 'gemini-4-argon')).toBe(false);
+    expect(antigravityQuotaLacksModelAccess(argonOnlyQuota, 'gemini-pro-orchestrator-g1-pro')).toBe(false);
+    expect(antigravityQuotaLacksModelAccess(thirdPartyOnlyQuota, 'gemini-pro-orchestrator-neon')).toBe(false);
 
     const proSplitPool: AntigravityAccountPoolSnapshot = {
       activeSlot: 1,
@@ -725,6 +738,18 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       disabledReason: 'channel-missing',
     });
     expect(argonOpts.find((o) => o.slot === 3)).toMatchObject({
+      selectable: true,
+      proMissingForModel: false,
+    });
+
+    const orchArgonOpts = antigravitySessionSwitchOptions(proSplitPool, 1, 'gemini-pro-orchestrator-g1-pro', 1);
+    expect(orchArgonOpts.find((o) => o.slot === 2)).toMatchObject({
+      selectable: false,
+      proMissingForModel: false,
+      channelMissingForModel: true,
+      disabledReason: 'channel-missing',
+    });
+    expect(orchArgonOpts.find((o) => o.slot === 3)).toMatchObject({
       selectable: true,
       proMissingForModel: false,
     });

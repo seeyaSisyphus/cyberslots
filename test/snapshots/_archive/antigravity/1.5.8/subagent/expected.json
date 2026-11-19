@@ -215,7 +215,9 @@
       "status": "in_progress",
       "subagent": {
         "agentType": "<text:length=16>",
-        "idCount": 0
+        "idCount": 0,
+        "model": "gemini-3.8-flash",
+        "modelSource": "inherited"
       },
       "taskPrompt": "<text:length=38>",
       "toolKind": "task",
@@ -229,7 +231,9 @@
       "status": "in_progress",
       "subagent": {
         "agentType": "<text:length=16>",
-        "idCount": 0
+        "idCount": 0,
+        "model": "gemini-3.8-flash",
+        "modelSource": "inherited"
       },
       "taskPrompt": "<text:length=38>",
       "toolKind": "task",
@@ -306,7 +310,9 @@
       "status": "in_progress",
       "subagent": {
         "agentType": "<text:length=16>",
-        "idCount": 0
+        "idCount": 0,
+        "model": "gemini-3.8-flash",
+        "modelSource": "inherited"
       },
       "taskPrompt": "<text:length=38>",
       "toolKind": "task",
@@ -363,7 +369,8 @@
       "status": "in_progress",
       "task": {
         "subagent": {
-          "agentType": "<text:length=16>"
+          "agentType": "<text:length=16>",
+          "model": "gemini-3.8-flash"
         },
         "taskPrompt": "<text:length=38>"
       },

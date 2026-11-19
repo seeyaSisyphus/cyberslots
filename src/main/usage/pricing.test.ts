@@ -900,7 +900,7 @@ describe('手动刷新（force 跳过节流）与未定价补价刷新', () => {
     const dir = await mkdtemp(join(tmpdir(), 'cs-pricing-'));
     const file = join(dir, 'model-pricing.json');
     const fetchedAt = await writeCurrentCache(file, 86_400_000, [
-      { model: 'gemini-4-argon', currency: 'usd', input: 2, output: 10, cacheRead: 0.1 },
+      { model: 'gemini-3.8-flash', currency: 'usd', input: 0.75, output: 3.75, cacheRead: 0.075 },
     ]);
     const fetchSpy = vi.fn(() => Promise.resolve({ ok: true, json: async () => litellmHydrogen }));
     vi.stubGlobal('fetch', fetchSpy);
@@ -935,7 +935,7 @@ describe('手动刷新（force 跳过节流）与未定价补价刷新', () => {
     const file = join(dir, 'model-pricing.json');
     // 过期（8 天）当代缓存：本次启动确实会尝试重拉
     const fetchedAt = await writeCurrentCache(file, 8 * 24 * 3_600_000, [
-      { model: 'gemini-4-argon', currency: 'usd', input: 2, output: 10, cacheRead: 0.1 },
+      { model: 'gemini-4-hydrogen', currency: 'usd', input: 1.5, output: 7.5, cacheRead: 0.075 },
     ]);
     vi.stubGlobal('fetch', () => Promise.reject(new Error('offline http://cdn.example.com/x')));
     try {
@@ -946,7 +946,7 @@ describe('手动刷新（force 跳过节流）与未定价补价刷新', () => {
       expect(s.lastError).not.toContain('http');
       // 旧缓存照旧生效：宁可修不了，也不能把已有价弄丢
       expect(s.updatedAt).toBe(fetchedAt);
-      expect(findPricing('gemini-4-argon', pricingTable())?.model).toBe('gemini-4-argon');
+      expect(findPricing('gemini-4-hydrogen', pricingTable())?.model).toBe('gemini-4-hydrogen');
     } finally {
       vi.unstubAllGlobals();
       resetPricingRuntimeForTest();
@@ -1001,6 +1001,53 @@ describe('手动刷新（force 跳过节流）与未定价补价刷新', () => {
       const overridden = findPricingWithGatewayFallback('antigravity/gemini-pro-orchestrator', pricingTable());
       expect(overridden?.input).toBe(5);
       expect(overridden?.output).toBe(20);
+    } finally {
+      setUserPricing([]);
+    }
+  });
+
+  it('内置表含 gemini-4-neon / gemini-4-argon 费率且 1.5.12 Orchestrator 映射至对应底层条目', () => {
+    const neon = findPricing('gemini-4-neon', BUILTIN_TABLE_FOR_TEST);
+    const orchNeon = findPricing('gemini-pro-orchestrator-neon', BUILTIN_TABLE_FOR_TEST);
+    expect(neon).toBeDefined();
+    expect([neon!.input, neon!.output, neon!.cacheRead]).toEqual([3, 15, 0.15]);
+    expect(orchNeon).toBe(neon);
+    expect(findPricing('gemini-4-neon-xhigh', BUILTIN_TABLE_FOR_TEST)).toBe(neon);
+    expect(findPricing('gemini-pro-orchestrator-neon-high', BUILTIN_TABLE_FOR_TEST)).toBe(neon);
+
+    const argon = findPricing('gemini-4-argon', BUILTIN_TABLE_FOR_TEST);
+    const orchArgon = findPricing('gemini-pro-orchestrator-g1-pro', BUILTIN_TABLE_FOR_TEST);
+    expect(argon).toBeDefined();
+    expect([argon!.input, argon!.output, argon!.cacheRead]).toEqual([2, 10, 0.1]);
+    expect(orchArgon).toBe(argon);
+    expect(findPricing('gemini-pro-orchestrator-g1-pro-high', BUILTIN_TABLE_FOR_TEST)).toBe(argon);
+
+    expect(
+      BUILTIN_TABLE_FOR_TEST.filter(
+        (e) => e.model === 'gemini-pro-orchestrator-neon' || e.model === 'gemini-pro-orchestrator-g1-pro',
+      ),
+    ).toHaveLength(0);
+    expect(
+      findPricingWithGatewayFallback('antigravity/gemini-pro-orchestrator-neon', BUILTIN_TABLE_FOR_TEST)?.model,
+    ).toBe('gemini-4-neon');
+    expect(
+      findPricingWithGatewayFallback('antigravity/gemini-pro-orchestrator-g1-pro', BUILTIN_TABLE_FOR_TEST)?.model,
+    ).toBe('gemini-4-argon');
+    expect(findPricingWithGatewayFallback('gemini-pro-orchestrator-neon:max', BUILTIN_TABLE_FOR_TEST)).toBeUndefined();
+
+    setUserPricing([
+      { model: 'gemini-4-neon', input: 6, output: 30, cacheRead: 0.6 },
+      { model: 'gemini-4-argon', input: 4, output: 16, cacheRead: 0.4 },
+    ]);
+    try {
+      expect(findPricingWithGatewayFallback('antigravity/gemini-pro-orchestrator-neon', pricingTable())).toMatchObject({
+        input: 6,
+        output: 30,
+      });
+      expect(findPricingWithGatewayFallback('antigravity/gemini-pro-orchestrator-g1-pro', pricingTable())).toMatchObject({
+        input: 4,
+        output: 16,
+      });
     } finally {
       setUserPricing([]);
     }

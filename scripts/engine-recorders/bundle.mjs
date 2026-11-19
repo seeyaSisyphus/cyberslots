@@ -86,6 +86,7 @@ const ENGINE_BUNDLE_EXPORTS = Object.freeze({
     ['AntigravityAdapter', 'src/main/engine/antigravity/AntigravityAdapter.ts'],
     ['createAntigravityAcpProcess', 'src/main/engine/antigravity/AntigravityAcpProcess.ts'],
     ['resolveAntigravityCli', 'src/main/engine/antigravity/resolveAntigravity.ts'],
+    ['DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER', 'src/main/providers/antigravity/antigravityQuota.ts'],
   ],
   // pi：JSON-RPC 通道（createChannel）与解析器。
   pi: [
@@ -196,6 +197,7 @@ export async function checkRecorderBundle() {
       'AntigravityAdapter',
       'createAntigravityAcpProcess',
       'resolveAntigravityCli',
+      'DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER',
       'PiAdapter',
       'createPiProcessChannel',
       'OpencodeAdapter',

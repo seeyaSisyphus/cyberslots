@@ -2599,6 +2599,20 @@
         "src/renderer/src/components/UsageView.tsx",
         "mobile/src/components/UsageStatsTab.tsx"
       ]
+    },
+    "631": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/antigravity.test.ts",
+        "src/main/providers/antigravity/antigravityQuota.test.ts",
+        "src/main/usage/pricing.test.ts",
+        "src/main/usage/usageGrouping.test.ts"
+      ],
+      "owner": [
+        "src/shared/antigravity.ts",
+        "src/main/usage/pricing.ts",
+        "src/shared/modelName.ts"
+      ]
     }
   }
 }

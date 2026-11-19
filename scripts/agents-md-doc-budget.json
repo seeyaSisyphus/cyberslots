@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 149804,
-      "updatedAt": "2026-11-18",
-      "reason": "P4.2 annotate contracts 616-619 for cross-end raceViewModel R8, EngineSessionPipeline, SessionHandshakeMachine, SessionPort & D11"
+      "max": 150811,
+      "updatedAt": "2026-11-19",
+      "reason": "新增契约 631（引擎模型名→额度通道/费率家族映射必须覆盖当前 CLI 目录全量）：agy 1.5.12 的 Orchestrator (Argon) 按字面 substring 被判到 gemini 通道导致误选耗尽账号 + 冷却污染，规则需与既有 antigravity 通道契约（587）同处一份领域文档"
     }
   },
   "history": [
@@ -70,6 +70,13 @@
       "from": 147951,
       "to": 149804,
       "reason": "P4.2 annotate contracts 616-619 for cross-end raceViewModel R8, EngineSessionPipeline, SessionHandshakeMachine, SessionPort & D11"
+    },
+    {
+      "at": "2026-11-19",
+      "file": "engine.md",
+      "from": 149804,
+      "to": 150811,
+      "reason": "新增契约 631（引擎模型名→额度通道/费率家族映射必须覆盖当前 CLI 目录全量）：agy 1.5.12 的 Orchestrator (Argon) 按字面 substring 被判到 gemini 通道导致误选耗尽账号 + 冷却污染，规则需与既有 antigravity 通道契约（587）同处一份领域文档"
     }
   ]
 }

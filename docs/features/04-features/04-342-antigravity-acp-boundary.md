@@ -335,6 +335,42 @@
 - `npm run typecheck`（node / web / mobile / tests）与全链静态门禁 exit 0；按契约 417 **未跑全量**。
 - **待用户实测**：后台自起回合命中配额时，界面应出现 quota 错误而非「完成」，随后自动切号并继续跑。
 
+## 22. agy 1.5.12 升级对接与认证晋级（2026-11-19，Class A 零适配器改动 + 新模型通道/费率映射收口）
+
+- **范围与判据**：`1.5.8` → `1.5.12`（`agy` 自动升级）。判据：**Class A 协议增量**（ACP 主链路、`agentCapabilities`、`configOptions` 三选择器与 `antigravity.acp.v1` 代际全同）**+ 两处功能设计遗漏补齐**（新模型名的额度通道与费率家族映射，见 §22.3 与 [04-352](04-352-antigravity-account-fleet-and-channel-aware-failover.md) §12 / [04-16](04-16-usage-stats.md)）。
+
+### 22.1 12 场景逐条 wire 审阅（结构差异三类，均已定级为可接受）
+
+- **a. `question` / `question-multi` 的 `out` 应答不再带 `q1_other` / `q2_other` 空自由文本占位** —— 提问卡的「其他」伴生字段早在 `b1f8c9f1` 由本端折叠（`antigravityToolViews`），应答侧于是不再回填空串；属**本端既有修复的连带表现**，不是协议变更。
+- **b. `shell-error`（及 `edit` / `approval` / `background` / `subagent`）的工具入参可选布尔键在两次录制间漂移** —— `run_command` 的 `IsDaemon`、`write_to_file` 的 `Overwrite`、`ask_question` 的 `is_multi_select`、`invoke_subagent` 的 `Model` 均是**模型可选参数**（本次录制出现、下次可能省略），适配器一处都不依赖；全部经 `--repeat 2` 真机双录取到 `方差=0` 后写入方差缓存再定级。
+- **c. `user_message_chunk` 不再回声首轮用户提示词** —— 帧普查的「消失帧类型」只有这一类。适配器只把它当 `SYSTEM_MESSAGE` 后台/子代理通知的投递通道（`dialect.ts` 的 `ANTIGRAVITY_SESSION_UPDATE_CATALOG` 仍在册），首轮提示词本来由 `session/prompt` 承载，故无语义损失；`unclassifiedFrames` 全程为空。
+- 1.5.9 / 1.5.10 变更对本端的影响：`edit` 终态 `diff.newText` 去掉多余尾随换行（只影响值长度）、后台/子代理唤醒即时投递、`agent executor error` 换成具体错误文案（`antigravityFailure` 的解析白名单已覆盖），均未改变帧结构。
+
+### 22.2 12 场景原子晋级
+
+`engine:doctor --promote --write --graduate`：隔离 staging 重算 `expected.json` → `1.5.8` 全 12 场景归档至 `test/snapshots/_archive/antigravity/1.5.8/` → 新三件套落盘 → 台账 `1.5.12` = `live` / `probe` / 12 场景（`evidenceSha256` 与现场三件套逐字节一致，`accepted-structural-change` / `accepted-review` 理由写进 `anomalies`）→ 清单改 `antigravity: ['1.5.12']`。`evaluation.verdict = REVIEW`、`inconclusive: false`；`SNAPSHOT` 回放与 `productionComposition.smoke` 的 antigravity 两例通过。
+
+- **归档回滚兼容记为 `false`，成因已如实定位**：12/12 现役场景在归档 `1.5.8` 上回放全绿，唯一失败项是历史归档 `_archive/antigravity/1.5.8/steer`（`antigravity.steer` 早在 `780697b6` 降级 `unsupported`，回放用例已随之删除，故「测试全跳过」不算驱动成功）。不伪造 `true`、也不回退历史归档。
+
+### 22.3 升级带来的两处功能设计遗漏（本轮代码改动）
+
+- **① 模型名 → 额度通道的映射漏了 `Orchestrator (Argon)`** —— 1.5.12 目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `Orchestrator (Argon)`）与 `gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`），以及 `gemini-4-neon` 家族。`antigravityChannelForModel` 原只按 `argon` 子串判账，`g1-pro` 变体因此被误归 `gemini` 通道：选号会放过 Argon 周桶已耗尽的 Pro 号、撞 429 后把冷却打到 `gemini` 通道（连累 Neon/Hydrogen/3.8 Flash），并让「仅有 Argon 余量」的号被误跳过。现按 `/usage` 实际计费桶逐项覆盖（`g1-pro` → `argon`，`neon` 仍 → `gemini`），修复落在 `src/shared/antigravity.ts`（选号 / 通道感知切号 / 预热 / 用量分组共用同一真源的 7 处消费点自动对齐），详见 [04-352](04-352-antigravity-account-fleet-and-channel-aware-failover.md) §12。
+- **② 新模型无内置费率、`xhigh` 档不参与归桶** —— `gemini-4-neon` / `gemini-4-argon` 与两个 Orchestrator 变体在离线（无在线缓存/刷新失败）时一律显示 `—`；「按渠道自动合并模型」开启后 `gemini-4-neon-xhigh` / `gemini-4-hydrogen-xhigh` 各自另立一行（`xhigh` 不在思考档后缀集合里）。已在 `pricing.ts` 补两行内置费率（`neon` 3/15/0.15、`argon` 2/10/0.1 USD/M，与在线 LiteLLM 目录同价）并把 Orchestrator 变体经 `queryVariants` 映射到底层家族条目（不另立同名行），`modelName.stripModelTierSuffix` / `isModelVariantSuffix` 补 `xhigh`，详见 [04-16](04-16-usage-stats.md)。
+- **③ 录制器补注入生产配额分类器（顺带收口）** —— wire 录制器构造 `AntigravityAdapter` 时未传 `quota`，适配器回落 `NOOP_QUOTA_CLASSIFIER`，于是录制撞 429 时把官方配额文案当「未识别后缀」记 `unrecognized quota notice suffix` 兼容降级指纹（生产链路一直注入 `DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER`，不受影响）。现由 `scripts/engine-recorders/bundle.mjs` 导出该分类器并在 `engines.mjs` 的 runner 注入，录制与生产同源。
+
+### 22.4 挂账项复核结论（§11 清单逐条对照 1.5.12）
+
+- **compact / Goal / 原生 fork / 逐子代理用量 / ACP 级 swarm**：1.5.12 仍未提供（`session/update` 无压缩生命周期帧、无 Goal 事件、`agentCapabilities` 无对应声明），全部**继续挂账**，能力面维持 `unsupported`。
+- **费用字段**：1.5.12 真机 12 场景录制中 `usage_update` 仍只有 `used` / `size`，**无 `cost`**，§11「费用字段」条继续挂账。
+- **上下文水位与思考档**：1.5.12 沿用 `usage_update.used/size`，`configOptions` 仍为 `model` / `thought_level` / `mode` 三选择器，`xhigh` 档实测可用（`gemini-4-hydrogen-xhigh`）。
+- **转录旁路**：后台任务与异步子代理仍靠 `transcript_full.jsonl` 的 `GENERIC` / `SYSTEM_MESSAGE` 取证，1.5.12 未改变该路径。
+
+### 22.5 关键文件与验证
+
+- **关键文件**：`test/snapshots/antigravity/**`（12 场景 1.5.12 三件套）、`test/snapshots/_archive/antigravity/1.5.8/**`、`test/snapshot/antigravity.replay.test.ts`（解钉字面版本号，版本一致性交 `test/engineCertification.snapshots.test.ts` 唯一负责，契约 598）、`src/shared/engineCertification.ts`、`scripts/engine-certification-ledger.json`、`scripts/engine-scenario-coverage.json`、`src/shared/antigravity.ts`、`src/main/usage/pricing.ts`、`src/shared/modelName.ts`、`scripts/engine-recorders/{bundle,engines}.mjs`。
+- **验证** —— 晋级批次 `inconclusive: false` / `verdict REVIEW`；定向 `npx vitest run src/shared/antigravity.test.ts src/shared/modelName.test.ts src/main/providers/antigravity/antigravityQuota.test.ts src/main/usage/pricing.test.ts src/main/usage/usageGrouping.test.ts test/snapshot/antigravity.replay.test.ts` **6 文件 / 192 例全绿**，另有 `antigravityWarmup` / `antigravityFailure` / `antigravityStopPolicy` / `accountPool` / `SessionManager.usageGrouping` / `RaceManager.antigravityFailover` / `productionComposition.smoke` / `SessionManager.antigravity` / `antigravityCatalog` 等 **14 文件 / 237 例**通过；`node scripts/engine-wire-recorder.mjs --selftest` **27/27** 且 `checkRecorderBundle()` 的导出表含 `DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER`；`npm run typecheck` 四段 + 全链静态门禁 exit 0；`verify:artifacts` / `engine:lifecycle:guard` 通过。按契约 417 **未跑全量**。**待用户实测**：设置 → 引擎 → Antigravity 的 CLI 版本行应显示 `1.5.12` 且无「当前版本未认证」徽标；新建会话跑普通对话 + 文件编辑 + 后台命令 + 子代理派发，卡片状态与回合收尾正常；用 Argon 号跑 `Orchestrator (Argon)` 时切号菜单不得把「仅有 thirdParty/gemini」的号判为可用。
+- **行为口诀**：**「协议同代只认结构差异，可选工具参数先双录再定级；模型换名先问计费落在哪个桶；归档回滚不兼容要查清是哪一代的遗留」**。
+
 ## 行为口诀
 
 **「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**

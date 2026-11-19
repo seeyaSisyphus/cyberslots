@@ -40,7 +40,7 @@ export function stripModelVariantSuffix(name: string): string {
  *  键复用 —— 两侧判据分叉会让「同一模型在帧侧与 result 侧认不出来」）。
  */
 export function isModelVariantSuffix(suffix: string): boolean {
-  return /^(?:free|max|high|medium|low)$/i.test(suffix) || /^\d+(?:\.\d+)?[kKmM]$/.test(suffix);
+  return /^(?:free|max|xhigh|high|medium|low)$/i.test(suffix) || /^\d+(?:\.\d+)?[kKmM]$/.test(suffix);
 }
 
 export function stripGatewayPrefixOnce(name: string): string {
@@ -110,7 +110,7 @@ export function stripModelTierSuffix(name: string): string {
   out = out.replace(/(?:\s*\([^()]*\))+\s*$/, '').trim();
   // 先剥思考档、再剥窗口档：`Ultimate 200K-high` 才能一次收敛到 `Ultimate`
   // （顺序反了会先得 `Ultimate 200K`、再调一次才稳定 —— 破坏幂等）。
-  out = out.replace(/[- ](?:high|medium|low)$/i, '').trim();
+  out = out.replace(/[- ](?:xhigh|high|medium|low)$/i, '').trim();
   // 空格分隔的窗口档：`Ultimate 200K` / `Cantus 400K` / `Kimi-K3.1-Pro 1M`。
   out = out.replace(/\s+\d+(?:\.\d+)?\s*[kKmM]$/, '').trim();
   // 冒号思考/窗口档：`deepseek-v4.1-flash:max` / `sonus:high` / `cantus:1m`。

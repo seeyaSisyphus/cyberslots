@@ -56,6 +56,10 @@ describe('antigravityQuota', () => {
   it.each([
     ['gemini-4-argon-high', 'argon'],
     ['Gemini 4 Argon (High)', 'argon'],
+    ['gemini-pro-orchestrator-g1-pro', 'argon'],
+    ['Orchestrator (Argon)', 'argon'],
+    ['gemini-pro-orchestrator-neon', 'gemini'],
+    ['gemini-4-neon-xhigh', 'gemini'],
     ['claude-sonnet-4-6', 'thirdParty'],
     ['claude-opus-4-6-thinking', 'thirdParty'],
     ['gpt-oss-120b', 'thirdParty'],
