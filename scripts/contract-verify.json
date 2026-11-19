@@ -2613,6 +2613,15 @@
         "src/main/usage/pricing.ts",
         "src/shared/modelName.ts"
       ]
+    },
+    "632": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/antigravity/AntigravityAdapter.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/antigravity/AntigravityAdapter.ts"
+      ]
     }
   }
 }

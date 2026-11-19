@@ -320,6 +320,7 @@ export class AntigravityAdapter
   private spawnedSkipPermissions = false;
   private pendingPermissionRespawn = false;
   private needsTranscriptCursorSync = false;
+  private pendingModelSystemPromptSync = false;
   private respawning = false;
   private readonly preparedPromptTokens = new Set<string>();
   private lastPreparedEffortToken: string | undefined;
@@ -738,6 +739,7 @@ export class AntigravityAdapter
     if (this.started) return { engineSessionId: this.sessionId };
     this.core.clearGenerationState();
     this.questions.clear();
+    this.pendingModelSystemPromptSync = false;
     this.kernel.setStatus('starting');
     if (this.opts.credentialIsolated === false) {
       const message = L(
@@ -982,6 +984,28 @@ export class AntigravityAdapter
     );
   }
 
+  private hasBackgroundWork(): boolean {
+    return (
+      this.background.hasPending() ||
+      this.subagents.hasPendingWork ||
+      this.bgCommands.byTask.size > 0 ||
+      this.bgCommands.unlinked.length > 0
+    );
+  }
+
+  private hasLiveSessionWork(): boolean {
+    return (
+      this.turnActive ||
+      this.continuationInFlight ||
+      this.hasBackgroundWork() ||
+      this.transcriptWatcher.isProjectingTurn
+    );
+  }
+
+  private shouldSyncSessionBeforePrompt(): boolean {
+    return this.needsTranscriptCursorSync || (this.pendingModelSystemPromptSync && !this.hasBackgroundWork());
+  }
+
   private tagModelUnavailableError(error: unknown): unknown {
     const detail = error instanceof Error ? error.message : String(error);
     if (!isAntigravityModelUnavailableDetail(detail)) return error;
@@ -1020,7 +1044,7 @@ export class AntigravityAdapter
   private async prepareSessionBeforePrompt(effort?: string, applyEffortOnlyIfChanged = false): Promise<void> {
     if (this.needsPermissionRespawn()) {
       await this.respawnForPermissions();
-    } else if (this.needsTranscriptCursorSync) {
+    } else if (this.shouldSyncSessionBeforePrompt()) {
       await this.syncTranscriptCursorBeforePrompt();
     }
     if (this.droppedModelExpected) {
@@ -1084,7 +1108,7 @@ export class AntigravityAdapter
       this.acquirePreparedPromptToken('__prompt__');
     }
     const needRespawn = this.needsPermissionRespawn();
-    const needSync = !needRespawn && this.needsTranscriptCursorSync;
+    const needSync = !needRespawn && this.shouldSyncSessionBeforePrompt();
     const needEffort = Boolean(effort && (!hadPreparedHold || effort !== this.preparedEffortApplied));
     const cancelGen = this.suppression.cancelGeneration;
     try {
@@ -1196,13 +1220,21 @@ export class AntigravityAdapter
       compatAudit.record('antigravity', 'rejected-method', 'session/set_model failed', error instanceof Error ? error.message : String(error));
       throw this.tagModelUnavailableError(error);
     }
+    if (this.disposed) return;
     this.droppedModelExpected = undefined;
     this.model = requested;
     if (!this.models.includes(requested)) this.models.push(requested);
     if (legacyEffort) await this.applyEffort(legacyEffort);
+    if (this.disposed) return;
     if (this.opts.systemPrompt?.trim() && this.initializeSystemPrompt) {
-      const session = await this.resumeOrLoadExistingSession();
-      this.core.setConfigOptions(session.configOptions ?? this.core.configOptions);
+      if (this.hasLiveSessionWork()) {
+        // agy closes & cancels active turns/background trees on session/resume and session/load; defer re-sync until idle.
+        this.pendingModelSystemPromptSync = true;
+      } else {
+        this.pendingModelSystemPromptSync = false;
+        const session = await this.resumeOrLoadExistingSession();
+        this.core.setConfigOptions(session.configOptions ?? this.core.configOptions);
+      }
     }
     this.announceModels();
     this.announceThinking();
@@ -1686,6 +1718,7 @@ export class AntigravityAdapter
 
   private async syncTranscriptCursorBeforePrompt(): Promise<void> {
     this.needsTranscriptCursorSync = false;
+    this.pendingModelSystemPromptSync = false;
     this.transcriptWatcher.clearConsumedUnseenSteps();
     if (!this.sessionId || !this.process || this.disposed) return;
     const expectedModel = this.droppedModelExpected ?? this.model;
@@ -1703,6 +1736,7 @@ export class AntigravityAdapter
     if (this.disposed || !this.sessionId || this.respawning) return;
     this.pendingPermissionRespawn = false;
     this.needsTranscriptCursorSync = false;
+    this.pendingModelSystemPromptSync = false;
     this.transcriptWatcher.clearConsumedUnseenSteps();
     this.respawning = true;
     const previousProcess = this.process;

@@ -371,6 +371,33 @@
 - **验证** —— 晋级批次 `inconclusive: false` / `verdict REVIEW`；定向 `npx vitest run src/shared/antigravity.test.ts src/shared/modelName.test.ts src/main/providers/antigravity/antigravityQuota.test.ts src/main/usage/pricing.test.ts src/main/usage/usageGrouping.test.ts test/snapshot/antigravity.replay.test.ts` **6 文件 / 192 例全绿**，另有 `antigravityWarmup` / `antigravityFailure` / `antigravityStopPolicy` / `accountPool` / `SessionManager.usageGrouping` / `RaceManager.antigravityFailover` / `productionComposition.smoke` / `SessionManager.antigravity` / `antigravityCatalog` 等 **14 文件 / 237 例**通过；`node scripts/engine-wire-recorder.mjs --selftest` **27/27** 且 `checkRecorderBundle()` 的导出表含 `DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER`；`npm run typecheck` 四段 + 全链静态门禁 exit 0；`verify:artifacts` / `engine:lifecycle:guard` 通过。按契约 417 **未跑全量**。**待用户实测**：设置 → 引擎 → Antigravity 的 CLI 版本行应显示 `1.5.12` 且无「当前版本未认证」徽标；新建会话跑普通对话 + 文件编辑 + 后台命令 + 子代理派发，卡片状态与回合收尾正常；用 Argon 号跑 `Orchestrator (Argon)` 时切号菜单不得把「仅有 thirdParty/gemini」的号判为可用。
 - **行为口诀**：**「协议同代只认结构差异，可选工具参数先双录再定级；模型换名先问计费落在哪个桶；归档回滚不兼容要查清是哪一代的遗留」**。
 
+## 23. 运行中切模型不再中断执行：会话级重同步延迟到无活工作（2026-11-19）
+
+### 23.1 背景与判据
+
+用户反馈「agy 引擎执行时我改变模型，会让执行中断？」，并附手机端截图：回合统计行停在 `Stopped · 15m49s`，正文出现 `⚠ The stream was interrupted. Please continue the task you were working on.`。
+
+取证（对 `agy` 1.5.12 二进制符号与调用图逐层还原）：
+
+- `session/set_model`（`Server.handleSessionSetModel` → `selectSessionModel` → `ServerBackend.SetConversationModel`）只改会话的模型映射，**本身不中断回合**；
+- `agy` 的 `session/resume` 与 `session/load` 共用 `Server.handleSessionLoad` → `Server.reserveSession`；命中已存在的活跃会话时先 `Server.closeSessionState`（`State.BeginClose` → `State.CloseStream` → `State.FinishTurnAfter` → `Server.cancelBackend` → `stopConversationTree`），**直接取消当前回合与后台任务树**；
+- 而 `AntigravityAdapter.setModel()` 切完模型后只要 `systemPrompt` 非空且引擎声明 `_meta.antigravity.systemPrompt.append`，就**无条件** `resumeOrLoadExistingSession()` 重新携带 systemPrompt —— 该条件是常态（`antigravity.plugin.ts` 合并内置 MCP 工具提示词，ACP 握手恒回 `systemPromptAppend: true`），于是执行中切模型 = 必中断。
+
+判据：属**功能设计遗漏 / 语义收口** —— ① manifest 声明 `modelSwitchEffect: 'hot'`（双端文案「已热切：下一次模型调用即用新模型（回合不中断）」），实现却在切完后立即发一条会拆会话的恢复请求，声明与实现不一致；② 规划「切模型后重载 systemPrompt」时只考虑了「切完立刻同步」一条时钟，未规划「会话正在跑 / 后台树未结清」这一形态。
+
+### 23.2 改法
+
+- **① 活工作期延迟同步（`AntigravityAdapter.ts`）** —— 新增 `hasBackgroundWork()`（后台台账 / 子代理待办 / 后台命令在途）与 `hasLiveSessionWork()`（`turnActive` ‖ `continuationInFlight` ‖ 上者 ‖ 转录回放中）；`setModel()` 在 `session/set_model`（及旧版 `legacyEffort` 的 `setSessionConfigOption`）成功、写回本地模型与广播后，若处于活工作期则只置 `pendingModelSystemPromptSync = true`，**不发** `session/resume|load`；空闲态仍立即同步（行为不变）。两处 `await` 之后各补 `disposed` 早退，避免销毁后继续发 RPC。
+- **② 下一回合派发前补同步** —— 新增 `shouldSyncSessionBeforePrompt()` = `needsTranscriptCursorSync` ‖（延迟标记 ∧ 无后台工作）；`prepareSessionBeforePrompt()` 与 `prompt()` 的同步判据改走它，即延迟同步只在下一次发问前、且后台树已结清时才补一次（复用的仍是原 `syncTranscriptCursorBeforePrompt()`，它本就携带 systemPrompt 并校正被服务端丢弃的模型）。后台未结清时请求**继续不发**，等它自然结束后的下一次发问再补，绝不为「早点对齐提示词」去杀后台树。
+- **③ 清理点统一** —— `start()` 重置、`syncTranscriptCursorBeforePrompt()` / `respawnForPermissions()` 执行后均清 `pendingModelSystemPromptSync`，避免陈旧标记反复触发同步。
+
+### 23.3 验证
+
+- `AntigravityAdapter.test.ts` 新增 **2 例**：「回合进行中切模型不发 `session/resume`/`session/load`、不中断执行且不吞流，待闲置后下一回合前再同步 systemPrompt」（含 `_meta.antigravity.systemPrompt.append` 断言与「第二次发问不再重复同步」）与「后台子代理未结清前切模型及后续插队 prompt 均不触发 `session/resume` 误杀后台，后台完成后的下一次发问才补同步」。
+- 定向 `npx vitest run src/main/engine/antigravity/AntigravityAdapter.test.ts src/main/engine/antigravity/AntigravityAdapter.continuation.test.ts src/main/engine/SessionManager.setModel.test.ts src/main/engine/SessionManager.antigravity.test.ts src/main/engine/SessionManager.antigravityHardening.test.ts test/conformance/engineCompatibilityModelSwitch.test.ts test/snapshot/antigravity.replay.test.ts` **7 文件 / 172 例全绿**（`AntigravityAdapter.test.ts` 单跑 **53 例全绿**）；`npm run typecheck` 的 node / tests 两配置对 `antigravity/` 零报错，`oxlint` 与 `arch-budget` / `contract-verify` / `engine:lifecycle:guard` 等静态守卫通过（全量 `typecheck` 由并行会话在途改动报错，与本改动无关）。按契约 417 **未跑全量**。
+- **待用户实测**：agy 会话执行中（长任务 / 工具执行 / 后台子代理在跑）切模型 → 当前回合不再出现 `Stopped` 与 `⚠ The stream was interrupted...`，正常跑到收尾；模型下拉与统计行显示已切模型；其后的下一条提问按新模型与 systemPrompt 继续。
+- **行为口诀**：**「切模型只改映射，别顺手重开会话；有活在跑就挂着，下一轮发问前再补」**。
+
 ## 行为口诀
 
 **「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**

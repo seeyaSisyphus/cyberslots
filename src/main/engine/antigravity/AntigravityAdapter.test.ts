@@ -419,6 +419,136 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(of(h.events, 'text.delta').map((e) => e.text).join('')).toBe('CLEAN_ANSWER');
   });
 
+  it('setModel：回合进行中切模型不发送 session/resume 或 session/load，不中断执行且不吞流，待闲置后下一回合前再同步 systemPrompt', async () => {
+    const h = harness({
+      systemPrompt: 'Always answer DEFERRED_SYSTEM_APPEND_OK',
+      replayOnLoad: true,
+      responseHandler: `
+        if (message.method === 'session/resume' || message.method === 'session/load') {
+          if (state.activePromptId !== null && state.activePromptId !== undefined) {
+            const cancelledId = state.activePromptId;
+            state.activePromptId = null;
+            result(cancelledId, { stopReason: 'cancelled' });
+          }
+        }
+        if (message.method === 'session/set_model') {
+          for (const option of state.configOptions) if (option.id === 'model') option.currentValue = message.params.modelId;
+          update({ sessionUpdate: 'config_option_update', configOptions: state.configOptions });
+          result(message.id, {});
+          if (state.activePromptId !== null && state.activePromptId !== undefined) {
+            const promptId = state.activePromptId;
+            setTimeout(() => {
+              if (state.activePromptId !== promptId) return;
+              update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'AFTER_SWITCH' } });
+              state.activePromptId = null;
+              result(promptId, { stopReason: 'end_turn' });
+            }, 15);
+          }
+          continue;
+        }
+      `,
+      promptHandler: `
+        if (promptCount === 1) {
+          state.activePromptId = message.id;
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'BEFORE_SWITCH_' } });
+          continue;
+        }
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'TURN_' + promptCount } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    const prompt1 = h.adapter.prompt('first turn');
+    await waitFor(() => of(h.events, 'text.delta').some((event) => event.text === 'BEFORE_SWITCH_'));
+    await h.adapter.setModel('gemini-3.8-flash');
+    await prompt1;
+
+    expect(h.requests().filter((message) => message.method === 'session/set_model')).toHaveLength(1);
+    expect(h.requests().filter((message) => message.method === 'session/resume')).toHaveLength(0);
+    expect(h.requests().filter((message) => message.method === 'session/load')).toHaveLength(0);
+    expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ turnId: 1, stopReason: 'end_turn' });
+    expect(of(h.events, 'text.delta').map((event) => event.text).join('')).toBe('BEFORE_SWITCH_AFTER_SWITCH');
+    expect(of(h.events, 'models.update').at(-1)?.current).toBe('gemini-3.8-flash');
+
+    await h.adapter.prompt('second turn');
+    const resumesAfterIdlePrompt = h.requests().filter((message) => message.method === 'session/resume');
+    expect(resumesAfterIdlePrompt).toHaveLength(1);
+    expect(resumesAfterIdlePrompt[0]?.params).toMatchObject({
+      _meta: { antigravity: { systemPrompt: { append: 'Always answer DEFERRED_SYSTEM_APPEND_OK' } } },
+    });
+
+    await h.adapter.prompt('third turn');
+    expect(h.requests().filter((message) => message.method === 'session/resume')).toHaveLength(1);
+    expect(of(h.events, 'text.delta').map((event) => event.text).join('')).toBe('BEFORE_SWITCH_AFTER_SWITCHTURN_2TURN_3');
+  });
+
+  it('setModel：后台任务未结束前切模型及后续插队 prompt 均不发送 session/resume 误杀后台，待后台完成后再同步 systemPrompt', async () => {
+    const childId = 'b8d9a1c2-4f3e-4b2a-9d1c-1234567890ab';
+    const completion = `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-12T18:23:05Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=bg-done`;
+    const h = harness({
+      adapter: { selfResumedQuietMs: 40 },
+      systemPrompt: 'Keep background work alive',
+      responseHandler: `
+        if (message.method === 'session/resume' || message.method === 'session/load') {
+          state.killedBackground = Boolean(state.backgroundPending);
+        }
+        if (message.method === 'session/set_model') {
+          for (const option of state.configOptions) if (option.id === 'model') option.currentValue = message.params.modelId;
+          update({ sessionUpdate: 'config_option_update', configOptions: state.configOptions });
+          result(message.id, {});
+          continue;
+        }
+      `,
+      promptHandler: `
+        if (promptCount === 1) {
+          state.backgroundPending = true;
+          update({ sessionUpdate: 'tool_call', toolCallId: 'task-bg', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'audit', Role: 'Auditor', TypeName: 'research' } });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'task-bg', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' } }] });
+          result(message.id, { stopReason: 'end_turn' });
+          continue;
+        }
+        if (promptCount === 2) {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'MID_BG_TURN' } });
+          result(message.id, { stopReason: 'end_turn' });
+          setTimeout(() => {
+            if (state.killedBackground) return;
+            state.backgroundPending = false;
+            update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: ${JSON.stringify(completion)} } });
+            setTimeout(() => {
+              update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'BG_CONTINUED' } });
+            }, 15);
+          }, 15);
+          continue;
+        }
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'AFTER_BG_TURN' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('spawn subagent');
+    expect(of(h.events, 'turn.ended')[0]).toMatchObject({ backgroundPending: true });
+
+    await h.adapter.setModel('gemini-3.8-flash');
+    expect(h.requests().filter((message) => message.method === 'session/resume')).toHaveLength(0);
+    expect(h.requests().filter((message) => message.method === 'session/load')).toHaveLength(0);
+
+    await h.adapter.prompt('followup while background pending');
+    expect(h.requests().filter((message) => message.method === 'session/resume')).toHaveLength(0);
+    expect(h.requests().filter((message) => message.method === 'session/load')).toHaveLength(0);
+
+    await waitFor(() => of(h.events, 'turn.ended').at(-1)?.stopReason === 'background' && of(h.events, 'turn.ended').at(-1)?.backgroundPending === false);
+    expect(of(h.events, 'text.delta').some((event) => event.text === 'BG_CONTINUED')).toBe(true);
+    expect(h.requests().filter((message) => message.method === 'session/resume')).toHaveLength(0);
+
+    await h.adapter.prompt('after background settled');
+    const resumesAfterSettled = h.requests().filter((message) => message.method === 'session/resume');
+    expect(resumesAfterSettled).toHaveLength(1);
+    expect(resumesAfterSettled[0]?.params).toMatchObject({
+      _meta: { antigravity: { systemPrompt: { append: 'Keep background work alive' } } },
+    });
+    expect(of(h.events, 'text.delta').some((event) => event.text === 'AFTER_BG_TURN')).toBe(true);
+  });
+
   it('agy 1.5.8：切模型与思考档后接收最新上下文水位和费用', async () => {
     const h = harness({
       usageOnConfigChange: { used: 22222, size: 1048576, cost: { amount: 0.0123, currency: 'USD' } },

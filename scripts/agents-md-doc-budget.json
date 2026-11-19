@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 150811,
+      "max": 151444,
       "updatedAt": "2026-11-19",
-      "reason": "新增契约 631（引擎模型名→额度通道/费率家族映射必须覆盖当前 CLI 目录全量）：agy 1.5.12 的 Orchestrator (Argon) 按字面 substring 被判到 gemini 通道导致误选耗尽账号 + 冷却污染，规则需与既有 antigravity 通道契约（587）同处一份领域文档"
+      "reason": "新增契约 632（切模型不得借道会话级恢复打断在途回合）：agy 执行中切模型必触发 session/resume 取消在途回合与后台树，manifest 声明的 hot 语义与实现不一致，规则与既有 ACP 恢复契约（587）需同处 engine 域"
     }
   },
   "history": [
@@ -77,6 +77,13 @@
       "from": 149804,
       "to": 150811,
       "reason": "新增契约 631（引擎模型名→额度通道/费率家族映射必须覆盖当前 CLI 目录全量）：agy 1.5.12 的 Orchestrator (Argon) 按字面 substring 被判到 gemini 通道导致误选耗尽账号 + 冷却污染，规则需与既有 antigravity 通道契约（587）同处一份领域文档"
+    },
+    {
+      "at": "2026-11-19",
+      "file": "engine.md",
+      "from": 150811,
+      "to": 151444,
+      "reason": "新增契约 632（切模型不得借道会话级恢复打断在途回合）：agy 执行中切模型必触发 session/resume 取消在途回合与后台树，manifest 声明的 hot 语义与实现不一致，规则与既有 ACP 恢复契约（587）需同处 engine 域"
     }
   ]
 }
