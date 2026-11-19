@@ -29,6 +29,7 @@ import {
   antigravityQuotaTone,
   antigravitySessionSwitchOptions,
   antigravityUsageAccountErrors,
+  antigravityUsageModuleVisible,
   antigravityVisibleAccounts,
   groupOmpQuotaWindows,
   isAntigravityAccountSlot,
@@ -1471,5 +1472,73 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
 
     clearAntigravityPoolCache(key);
     unsub();
+  });
+
+  it('cliMissing 为 true 时用量页与悬浮小窗自动隐藏 Antigravity 模块，恢复后按需展示', () => {
+    const missingPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1_700_000_000_000,
+      multiAccountSupported: false,
+      cliMissing: true,
+      refreshing: true,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'error',
+          error: '未找到 agy（可能未安装或不在 PATH）',
+          quota: {
+            queriedAt: 1_700_000_000_000,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.9 }],
+          },
+        },
+      ],
+    };
+
+    const quotaHidden = antigravityAccountPoolToOmpQuota(missingPool, { now: 1_700_000_000_000 });
+    expect(quotaHidden.accounts).toEqual([]);
+    expect(antigravityUsageAccountErrors(missingPool)).toEqual([]);
+    expect(antigravityPoolQuotaSummary(missingPool, 1_700_000_000_000)).toEqual({
+      multiAccount: false,
+      pending: false,
+      channels: [],
+    });
+    expect(
+      antigravityUsageModuleVisible({
+        pool: missingPool,
+        quota: quotaHidden,
+        error: 'transient rpc error',
+      }),
+    ).toBe(false);
+
+    const installedPool: AntigravityAccountPoolSnapshot = {
+      ...missingPool,
+      cliMissing: undefined,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          quota: {
+            queriedAt: 1_700_000_000_000,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.9 }],
+          },
+        },
+      ],
+    };
+    const quotaVisible = antigravityAccountPoolToOmpQuota(installedPool, { now: 1_700_000_000_000 });
+    expect(quotaVisible.accounts).toHaveLength(1);
+    expect(
+      antigravityUsageModuleVisible({
+        pool: installedPool,
+        quota: quotaVisible,
+        error: undefined,
+      }),
+    ).toBe(true);
+    expect(antigravityPoolQuotaSummary(installedPool, 1_700_000_000_000).channels).toHaveLength(1);
+    expect(antigravityUsageModuleVisible({ pool: undefined, quota: undefined, error: undefined })).toBe(false);
+    expect(antigravityUsageModuleVisible({ pool: undefined, quota: undefined, error: 'rpc failed' })).toBe(true);
   });
 });

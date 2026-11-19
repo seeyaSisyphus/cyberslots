@@ -727,6 +727,7 @@ export function UsageQuickButton(): JSX.Element {
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
   const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
+  const availability = useChatStore((s) => s.engineAvailability);
   const [open, setOpen] = useState(false);
   const { menuOpen, leaving } = useMenuAnimation(open);
   const timer = useRef(0);
@@ -737,7 +738,9 @@ export function UsageQuickButton(): JSX.Element {
   const { quotas } = useProviderQuotas(open);
   const { pool: antigravityPool } = useAntigravityAccountPool(open);
   const antigravitySummary = antigravityPoolQuotaSummary(antigravityPool);
-  const showAntigravity = antigravitySummary.channels.length > 0 || antigravitySummary.pending;
+  const showAntigravity =
+    availability?.antigravity !== false &&
+    (antigravitySummary.channels.length > 0 || antigravitySummary.pending);
   const timeTierQuotas = (quotas ?? []).filter((q) => q.provider !== 'deepseek');
   const balanceQuotas = (quotas ?? []).filter((q) => q.provider === 'deepseek');
   // omp 余量已从小窗移除（账号太多占满空间）——大窗（UsageView）仍展示完整列表

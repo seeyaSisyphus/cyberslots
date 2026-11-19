@@ -215,4 +215,58 @@ describe('UsageStatsTab 引擎筛选自适应展开胶囊', () => {
     expect(allBtn.textContent).toContain('All');
     expect(host.textContent).toContain('All engines · Today Usage');
   });
+
+  it('未安装引擎不在筛选条展示；刷新探测到新装引擎后按需自动出现，失效引擎回落「全部」', async () => {
+    let listPhase = 1;
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return mockStats();
+      if (method === 'usage.providerQuota') return [];
+      if (method === 'usage.ompQuota') return { ok: false, accounts: [], queriedAt: Date.now() };
+      if (method === 'engine.listAvailable') {
+        if (listPhase === 1) {
+          return [
+            { id: 'claude', label: 'Claude Code', available: true },
+            { id: 'omp', label: 'Oh My Pi', available: false },
+            { id: 'kimi', label: 'Kimi Code', available: false },
+          ];
+        }
+        return [
+          { id: 'claude', label: 'Claude Code', available: false },
+          { id: 'omp', label: 'Oh My Pi', available: true },
+          { id: 'kimi', label: 'Kimi Code', available: true },
+        ];
+      }
+      return null;
+    });
+
+    await renderTab();
+
+    expect(host.querySelector('button[aria-label="Claude Code"]')).toBeTruthy();
+    expect(host.querySelector('button[aria-label="Oh My Pi"]')).toBeNull();
+    expect(host.querySelector('button[aria-label="Kimi Code"]')).toBeNull();
+
+    // 选中 Claude Code
+    await act(async () => {
+      (host.querySelector('button[aria-label="Claude Code"]') as HTMLButtonElement).click();
+    });
+    expect(host.textContent).toContain('Claude Code · 今日 用量');
+
+    // 模拟桌面端安装 omp/kimi 且卸载 claude，点击刷新后带 force: true 重探并自动更新筛选栏与回落「全部」
+    listPhase = 2;
+    const refreshBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('刷新'),
+    ) as HTMLButtonElement;
+    expect(refreshBtn).toBeTruthy();
+
+    await act(async () => {
+      refreshBtn.click();
+      await Promise.resolve();
+    });
+
+    expect(client.call).toHaveBeenCalledWith('engine.listAvailable', { force: true }, 30_000);
+    expect(host.querySelector('button[aria-label="Claude Code"]')).toBeNull();
+    expect(host.querySelector('button[aria-label="Oh My Pi"]')).toBeTruthy();
+    expect(host.querySelector('button[aria-label="Kimi Code"]')).toBeTruthy();
+    expect(host.textContent).toContain('全部引擎 · 今日 用量');
+  });
 });

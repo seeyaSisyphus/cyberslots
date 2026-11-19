@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import { antigravityAccountPoolToOmpQuota } from '@shared/antigravity';
+import { writeAntigravityPoolCache } from '@shared/antigravityPoolCache';
 import type { OmpAccountQuota, PublicSettings, UsageStatsResult } from '../rpc/protocol';
 import UsageStatsTab, { OmpAccountRow } from './UsageStatsTab';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -709,5 +710,66 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     });
     expect(host.textContent).toContain('new-host@example.com');
     expect(host.textContent).toContain('97%');
+  });
+
+  it('未安装 agy（cliMissing: true）时手机端自动隐藏 Antigravity 模块，装好后按需自动展示', async () => {
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return EMPTY_STATS;
+      if (method === 'usage.providerQuota') return [];
+      if (method === 'usage.ompQuota') return { ok: false, accounts: [], queriedAt: NOW };
+      if (method === 'antigravity.accounts') {
+        return {
+          poolId: 'host-missing',
+          revision: 1,
+          activeSlot: 1,
+          queriedAt: 0,
+          multiAccountSupported: false,
+          cliMissing: true,
+          accounts: [
+            {
+              slot: 1,
+              isolated: false,
+              configured: true,
+              status: 'error',
+              error: '未找到 agy（可能未安装或不在 PATH）',
+            },
+          ],
+        } satisfies AntigravityAccountPoolSnapshot;
+      }
+      return null;
+    });
+
+    await renderTab();
+
+    expect([...host.querySelectorAll('h2')].some((el) => el.textContent === 'Antigravity')).toBe(false);
+    expect(host.textContent).not.toContain('未找到 agy');
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+
+    // 主机安装好 agy 后写入共享池快照，手机端自动恢复展示 Antigravity 模块
+    await act(async () => {
+      writeAntigravityPoolCache(client.call, {
+        poolId: 'host-missing',
+        revision: 2,
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: false,
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: NOW,
+              windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.64 }],
+            },
+          },
+        ],
+      });
+      await Promise.resolve();
+    });
+
+    expect([...host.querySelectorAll('h2')].some((el) => el.textContent === 'Antigravity')).toBe(true);
+    expect(host.textContent).toContain('64%');
   });
 });

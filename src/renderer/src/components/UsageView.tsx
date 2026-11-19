@@ -33,7 +33,13 @@ import {
   Zap,
 } from 'lucide-react';
 
-import { antigravityAccountPoolToOmpQuota, antigravityUsageAccountErrors, isAntigravityAccountSlot } from '@shared/antigravity';
+import {
+  antigravityAccountPoolToOmpQuota,
+  antigravityUsageAccountErrors,
+  antigravityUsageModuleVisible,
+  isAntigravityAccountSlot,
+} from '@shared/antigravity';
+import { filterAvailableEngines } from '@shared/engineAvailability';
 import { formatTrendTickLabel, hourLabel, sameDay, two } from '@shared/dates';
 import type { EngineId, ModelUsageRow, OffpeakTimezone, PricingTier, UsageBucket, UsageStatsResult } from '@shared/types';
 import { windowToDisplay } from '@shared/offpeakWindow';
@@ -121,7 +127,13 @@ export default function UsageView(): JSX.Element | null {
   // 「自动合并」开关同样进 load 依赖：否则设置页切换后已打开的用量页不重算，
   // chip 说「已合并」而行还是旧的（与费率依赖同一类坑）。
   const usageGroupingEnabled = useChatStore((s) => s.settings?.usageGrouping?.enabled === true);
+  const availability = useChatStore((s) => s.engineAvailability);
+  const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
   const engines = useEngineOrder();
+  const visibleEngines = useMemo(
+    () => filterAvailableEngines(engines, availability),
+    [engines, availability],
+  );
   const [engine, setEngine] = useState<EngineId | 'all'>('all');
   const [range, setRange] = useState<RangeSel>({ preset: 'today' });
   const [data, setData] = useState<UsageStatsResult | null>(null);
@@ -161,6 +173,19 @@ export default function UsageView(): JSX.Element | null {
     return () => window.clearInterval(id);
   }, [open, load]);
 
+  // 打开用量页时按需探测引擎可用性（装好/卸载引擎后自动显隐，命中主进程 10s 短缓存）。
+  useEffect(() => {
+    if (!open) return;
+    void refreshEngineConfigs?.()?.catch(() => undefined);
+  }, [open, refreshEngineConfigs]);
+
+  // 引擎不可用时回落到「全部」，避免停留在已隐藏的筛选项上。
+  useEffect(() => {
+    if (engine !== 'all' && availability && availability[engine] !== true) {
+      setEngine('all');
+    }
+  }, [engine, availability]);
+
   useEscClose(open, () => useChatStore.setState({ usageOpen: false }));
   const { mounted, stage } = useOverlayTransition(open);
   // airspace：用量视图覆盖主区并伸进 dock 区；view 类 reason 不渲染提示。
@@ -181,7 +206,13 @@ export default function UsageView(): JSX.Element | null {
       })
     : undefined;
   const antigravityAccountErrors = antigravityUsageAccountErrors(antigravityPool);
-  const showAntigravity = (antigravityQuota?.accounts.length ?? 0) > 0 || antigravityError !== undefined || antigravityAccountErrors.length > 0;
+  const showAntigravity =
+    availability?.antigravity !== false &&
+    antigravityUsageModuleVisible({
+      pool: antigravityPool,
+      quota: antigravityQuota,
+      error: antigravityError,
+    });
 
   const rangeLabel =
     range.preset === 'custom'
@@ -221,7 +252,7 @@ export default function UsageView(): JSX.Element | null {
                     <LayoutGrid size={14} />
                   </button>
                 </Tip>
-                {engines.map((e) => (
+                {visibleEngines.map((e) => (
                   <Tip content={ENGINE_LABELS[e]} key={e}>
                     <button onClick={() => setEngine(e)} className={segCls(engine === e)}>
                       <EngineIcon engine={e} size={14} />

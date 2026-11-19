@@ -2234,15 +2234,16 @@ describe('accountPool · 额度新鲜度与未安装 CLI', () => {
       const missingSnap = missing.snapshot();
       // 槽 1 的「已配置」= 账号可用性（系统共享凭据），**不得**因为本机没装 CLI 就翻成 false ——
       // 那会让会话启动前的槽位核对把它判成「不可用/已移除」并静默迁移账号。
+      expect(missingSnap.cliMissing).toBe(true);
       expect(missingSnap.accounts[0]).toMatchObject({ slot: 1, configured: true, status: 'error' });
       expect(missing.isSlotUsable(1)).toBe(true);
       // 但陈旧读数既不上屏也不占 queriedAt。
       expect(missingSnap.accounts[0]?.quota).toBeUndefined();
       expect(missingSnap.queriedAt).toBe(0);
       expect(missingSnap.accounts[0]?.error).toMatch(/未找到 agy/);
-      // 用量页投影：没有额度卡（事故里那张卡），只有一条可读的错误行。
+      // 用量页投影：未装 agy 的电脑自动隐藏整个 Antigravity 用量模块（无额度卡、无错误卡）。
       expect(antigravityAccountPoolToOmpQuota(missingSnap).accounts).toEqual([]);
-      expect(antigravityUsageAccountErrors(missingSnap).map((acc) => acc.slot)).toEqual([1]);
+      expect(antigravityUsageAccountErrors(missingSnap)).toEqual([]);
       await missing.queryAll(true);
       expect(queried).toEqual([]);
       // 设置页「切回默认账号」等入口不受 CLI 缺失影响（真因由启动链给可读文案）。
@@ -2261,11 +2262,13 @@ describe('accountPool · 额度新鲜度与未安装 CLI', () => {
         isolatedCredentialsSupported: true,
       });
       pools.push(withToken);
-      // 有凭据但 CLI 不在、也没有旧读数：不得画成永久「查询中」，要落成可读的错误。
+      // 有凭据但 CLI 不在、也没有旧读数：设置卡仍保留可读错误，用量页通过 cliMissing 自动隐藏。
       const tokenSnap = withToken.snapshot();
+      expect(tokenSnap.cliMissing).toBe(true);
       expect(tokenSnap.accounts[0]).toMatchObject({ configured: true, status: 'error' });
       expect(tokenSnap.accounts[0]?.error).toMatch(/未找到 agy/);
       expect(antigravityAccountPoolToOmpQuota(tokenSnap).accounts).toEqual([]);
+      expect(antigravityUsageAccountErrors(tokenSnap)).toEqual([]);
 
       // 显式配置了 CLI 路径 → 不判「未找到」（真假交给 spawn 报真因），恢复常规 pending 口径。
       invalidateAntigravityCliPresence();
@@ -2277,6 +2280,7 @@ describe('accountPool · 额度新鲜度与未安装 CLI', () => {
         isolatedCredentialsSupported: true,
       });
       pools.push(explicit);
+      expect(explicit.snapshot().cliMissing).toBeUndefined();
       expect(explicit.snapshot().accounts[0]).toMatchObject({ configured: true, status: 'unknown' });
       expect(explicit.snapshot().accounts[0]?.error).toBeUndefined();
     } finally {

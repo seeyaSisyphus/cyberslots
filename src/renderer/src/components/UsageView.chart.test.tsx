@@ -54,6 +54,7 @@ describe('UsageView 折线图图例点击显隐', () => {
 
     useChatStore.setState({
       usageOpen: true,
+      engineAvailability: null,
       settings: { language: 'zh', displayCurrency: 'cny', cnyRate: 7.2 } as unknown as AppSettings,
     });
   });
@@ -63,6 +64,7 @@ describe('UsageView 折线图图例点击显隐', () => {
       const r = roots.pop();
       void act(() => r?.unmount());
     }
+    useChatStore.setState({ engineAvailability: null });
     vi.restoreAllMocks();
   });
 
@@ -299,5 +301,134 @@ describe('UsageView 折线图图例点击显隐', () => {
     expect(container.querySelector('[role="alert"]')).toBeNull();
     // 桌面端打开用量面板不得再自动请求 ompQuota（切断 omp google-antigravity 旁路）
     expect(window.cyberslots.ompQuota).not.toHaveBeenCalled();
+  });
+
+  it('未安装 agy（cliMissing: true）时自动隐藏 Antigravity 模块，安装后按需自动展示', async () => {
+    const now = Date.now();
+    let pushListener: ((snap: AntigravityAccountPoolSnapshot) => void) | undefined;
+    window.cyberslots.antigravityAccountsGet = vi.fn(async (): Promise<AntigravityAccountPoolSnapshot> => ({
+      poolId: 'p-missing',
+      revision: 1,
+      activeSlot: 1,
+      queriedAt: 0,
+      multiAccountSupported: false,
+      cliMissing: true,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'error',
+          error: '未找到 agy（可能未安装或不在 PATH）：请安装 Antigravity CLI，或在设置中填写 agy 可执行文件路径',
+        },
+      ],
+    }));
+    window.cyberslots.onAntigravityAccountsUpdated = vi.fn((cb: (snap: AntigravityAccountPoolSnapshot) => void) => {
+      pushListener = cb;
+      return () => {
+        pushListener = undefined;
+      };
+    });
+
+    const { container } = await mount(<UsageView />);
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 650);
+      await promise;
+    });
+
+    expect([...container.querySelectorAll('h2')].some((el) => el.textContent === 'Antigravity')).toBe(false);
+    expect(container.textContent).not.toContain('未找到 agy');
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    // 安装 agy 并下发无 cliMissing 的新快照后，Antigravity 模块按需自动出现
+    await act(async () => {
+      pushListener?.({
+        poolId: 'p-missing',
+        revision: 2,
+        activeSlot: 1,
+        queriedAt: now,
+        multiAccountSupported: false,
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: now,
+              windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.77 }],
+            },
+          },
+        ],
+      });
+      await Promise.resolve();
+    });
+    expect([...container.querySelectorAll('h2')].some((el) => el.textContent === 'Antigravity')).toBe(true);
+    expect(container.textContent).toContain('77%');
+  });
+
+  it('未安装引擎自动隐藏筛选按钮，装好后按需自动展示，选中引擎失效时回落「全部」', async () => {
+    const usageCalls: Array<{ engine?: string }> = [];
+    window.cyberslots.usageStats = vi.fn(async (q) => {
+      usageCalls.push({ engine: q?.engine });
+      return mockStats;
+    });
+
+    useChatStore.setState({
+      engineAvailability: {
+        codex: true,
+        claude: true,
+        kimi: false,
+        opencode: false,
+        omp: false,
+        dsh: false,
+        pi: false,
+        antigravity: false,
+      },
+    });
+
+    const { container } = await mount(<UsageView />);
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 50);
+      await promise;
+    });
+
+    // 仅渲染已安装引擎（Codex / Claude Code），未装引擎（如 Kimi Code / DeepSeek Harness / Pi / Antigravity）不占筛选栏
+    const filterButtons = Array.from(container.querySelectorAll('button')).filter(
+      (b) => b.querySelector('svg.lucide-layout-grid') || b.querySelector('svg[aria-hidden="true"]'),
+    );
+    expect(filterButtons).toHaveLength(3); // 全部 + codex + claude
+
+    // 点击第二个引擎按钮（Claude Code -> filterButtons[2]）筛选为 claude
+    await act(async () => {
+      filterButtons[2]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(usageCalls[usageCalls.length - 1]).toEqual({ engine: 'claude' });
+
+    // 模拟装上了 dsh 且 claude 失效：筛选按钮自动更新，且已选的 claude 自动回落到全部
+    await act(async () => {
+      useChatStore.setState({
+        engineAvailability: {
+          codex: true,
+          claude: false,
+          kimi: false,
+          opencode: false,
+          omp: false,
+          dsh: true,
+          pi: false,
+          antigravity: false,
+        },
+      });
+      await Promise.resolve();
+    });
+
+    const updatedButtons = Array.from(container.querySelectorAll('button')).filter(
+      (b) => b.querySelector('svg.lucide-layout-grid') || b.querySelector('svg[aria-hidden="true"]'),
+    );
+    expect(updatedButtons).toHaveLength(3); // 全部 + codex + dsh
+    expect(usageCalls[usageCalls.length - 1]).toEqual({ engine: undefined });
   });
 });

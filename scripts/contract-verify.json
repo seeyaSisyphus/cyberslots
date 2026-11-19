@@ -2576,6 +2576,20 @@
         "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
         "src/main/engine/session/sessionWorktreeCoordinator.ts"
       ]
+    },
+    "629": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/engineAvailability.test.ts",
+        "mobile/src/components/UsageStatsTab.engineFilter.test.tsx",
+        "src/shared/antigravity.test.ts"
+      ],
+      "owner": [
+        "src/shared/engineAvailability.ts",
+        "src/shared/antigravity.ts",
+        "src/renderer/src/components/UsageView.tsx",
+        "mobile/src/components/UsageStatsTab.tsx"
+      ]
     }
   }
 }

@@ -9,7 +9,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { createPortal } from 'react-dom';
 import { Activity, ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpFromLine, Coins, LayoutGrid, MessageCircle, RefreshCw, Sparkles, Zap } from 'lucide-react';
 
-import type { OmpAccountQuota, OmpQuotaWindow, ProviderQuotaInfo, UsageStatsResult } from '../rpc/protocol';
+import type { EngineInfo, OmpAccountQuota, OmpQuotaWindow, ProviderQuotaInfo, UsageStatsResult } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -22,6 +22,7 @@ import {
   antigravityAccountPoolToOmpQuota,
   antigravityQuotaTone,
   antigravityUsageAccountErrors,
+  antigravityUsageModuleVisible,
   groupOmpQuotaWindows,
   isAntigravityAccountSlot,
   isOmpWeeklyWindow,
@@ -39,7 +40,8 @@ import {
 } from '@shared/antigravityPoolCache';
 import { countdown, fmtCost, fmtInt, fmtShort, timeAgo } from '@shared/format';
 import { formatTrendTickLabel, sameDay } from '@shared/dates';
-import { engineDisplayLabel, filterKnownEngineIds } from '@shared/types';
+import { engineAvailabilityMapFromList, filterAvailableEngines } from '@shared/engineAvailability';
+import { engineDisplayLabel, filterKnownEngineIds, type PartialEngineMap } from '@shared/types';
 import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
 import {
   computeCacheHitPercent,
@@ -233,7 +235,12 @@ export default function UsageStatsTab(): JSX.Element {
   // 筛选条只认当前在册引擎：旧桌面宿主仍会在 engineOrder 里投影已退役 id，
   // 直接渲染会得到「空白图标 + 原始 id」的幽灵筛选项（字形与展示名已同批退役）。
   const engines = useMemo(() => filterKnownEngineIds(settings?.engineOrder ?? []), [settings?.engineOrder]);
-  const antigravityEnabled = engines.includes('antigravity');
+  const [engineAvailability, setEngineAvailability] = useState<PartialEngineMap<boolean> | null>(null);
+  const visibleEngines = useMemo(
+    () => filterAvailableEngines(engines, engineAvailability),
+    [engines, engineAvailability],
+  );
+  const antigravityEnabled = visibleEngines.includes('antigravity');
   const [engine, setEngine] = useState<string>('all');
   const [range, setRange] = useState<RangePreset>('today');
   const [data, setData] = useState<UsageStatsResult | null>(null);
@@ -288,6 +295,17 @@ export default function UsageStatsTab(): JSX.Element {
       .catch(() => setQuotas([]));
   }, []);
 
+  const loadAvailability = useCallback((force = false): void => {
+    if (connState !== 'ready') return;
+    void client
+      .call<EngineInfo[]>('engine.listAvailable', force ? { force: true } : {}, 30_000)
+      .then((list) => {
+        const next = engineAvailabilityMapFromList(list);
+        if (next) setEngineAvailability(next);
+      })
+      .catch(() => undefined);
+  }, [connState]);
+
   useEffect(() => {
     const cached = readAntigravityPoolCache(client.call);
     if (cached) setAntigravityPool(cached);
@@ -333,6 +351,17 @@ export default function UsageStatsTab(): JSX.Element {
   useEffect(() => {
     loadQuotas();
   }, [loadQuotas]);
+
+  useEffect(() => {
+    loadAvailability(false);
+  }, [loadAvailability]);
+
+  // 引擎不可用时自动回到「全部」，避免停留在已隐藏的筛选胶囊上。
+  useEffect(() => {
+    if (engine !== 'all' && engineAvailability && engineAvailability[engine as keyof typeof engineAvailability] !== true) {
+      setEngine('all');
+    }
+  }, [engine, engineAvailability]);
 
   useEffect(() => {
     loadAntigravity(false);
@@ -381,11 +410,17 @@ export default function UsageStatsTab(): JSX.Element {
         : undefined,
     [antigravityPool, t],
   );
-  // 有真实 quota 的账号才出卡；初次失败且没有快照时仍给一张带错误信息的卡，但跳过未登录/已退出槽位。
+  // 有真实 quota 的账号才出卡；初次失败且没有快照时仍给一张带错误信息的卡，但跳过未登录/已退出槽位或未安装 agy 的本机。
   const antigravityAccountErrors = antigravityUsageAccountErrors(antigravityPool);
   const antigravityBatchRefreshing =
     antigravityPool?.refreshing === true && antigravityPool.refreshingScope !== 'single';
-  const showAntigravity = (antigravityQuota?.accounts.length ?? 0) > 0 || antigravityError !== undefined || antigravityAccountErrors.length > 0;
+  const showAntigravity =
+    antigravityEnabled &&
+    antigravityUsageModuleVisible({
+      pool: antigravityPool,
+      quota: antigravityQuota,
+      error: antigravityError,
+    });
   const chipCls = (on: boolean): React.CSSProperties => ({
     border: `1px solid ${on ? 'var(--accent)' : 'var(--line)'}`,
     background: on ? 'var(--accent-soft)' : 'var(--bg-input)',
@@ -412,7 +447,7 @@ export default function UsageStatsTab(): JSX.Element {
             <LayoutGrid size={13} className="shrink-0" />
             {engine === 'all' && <span>{t('filterAll')}</span>}
           </button>
-          {engines.map((e) => {
+          {visibleEngines.map((e) => {
             const active = engine === e;
             const label = engineDisplayLabel(e);
             return (
@@ -464,7 +499,10 @@ export default function UsageStatsTab(): JSX.Element {
                 : ' '}
         </span>
         <button
-          onClick={() => void load()}
+          onClick={() => {
+            void load();
+            loadAvailability(true);
+          }}
           disabled={loading || connState !== 'ready'}
           className="flex items-center gap-1 rounded-md px-1.5 py-1 transition disabled:opacity-40"
           style={{ color: 'var(--ink-soft)' }}

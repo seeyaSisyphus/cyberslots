@@ -463,7 +463,7 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
     await flush();
     expect(fullWithSibling.container.querySelector('[data-antigravity-channel]')?.className).toBe(FLYOUT_QUOTA_GRID_CLS);
 
-    // 未安装 agy（status: error 且无 quota）时小窗不渲染 Antigravity 行
+    // 未安装 agy（cliMissing: true 或 status: error 且无 quota）时小窗不渲染 Antigravity 行
     Object.defineProperty(window, 'cyberslots', {
       value: {
         usageStats: vi.fn().mockResolvedValue(MOCK_TODAY),
@@ -472,7 +472,17 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
           activeSlot: 1,
           queriedAt: 0,
           multiAccountSupported: false,
-          accounts: [{ slot: 1, isolated: false, configured: true, status: 'error', error: 'missing cli' }],
+          cliMissing: true,
+          accounts: [
+            {
+              slot: 1,
+              isolated: false,
+              configured: true,
+              status: 'error',
+              error: 'missing cli',
+              staleQuota: { queriedAt: now - 3_600_000, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.5 }] },
+            },
+          ],
         } satisfies AntigravityAccountPoolSnapshot),
       },
       configurable: true,

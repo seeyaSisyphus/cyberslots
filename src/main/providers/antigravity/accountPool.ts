@@ -696,6 +696,7 @@ export class AntigravityAccountPool {
       }),
       queriedAt: this.queriedAt,
       refreshing,
+      ...(cliMissing ? { cliMissing: true } : {}),
       ...(refreshingScope ? { refreshingScope } : {}),
       ...(activeAndQueued.length > 0 ? { refreshingSlots: activeAndQueued } : {}),
     };
@@ -1095,6 +1096,7 @@ export class AntigravityAccountPool {
     if (this.disposed || !isAntigravityAccountSlot(slot) || !this.managedSlots.includes(slot)) {
       return this.snapshot();
     }
+    invalidateAntigravityCliPresence();
     if (!this.shouldQuery(slot) || this.logins.has(slot)) {
       return this.snapshot();
     }
@@ -1128,6 +1130,7 @@ export class AntigravityAccountPool {
     wait = force,
     options?: { prioritySlot?: AntigravityAccountSlotId },
   ): Promise<AntigravityAccountPoolSnapshot> {
+    if (force) invalidateAntigravityCliPresence();
     const prioritySlot = options?.prioritySlot;
     if (!force && this.allInFlight) {
       if (prioritySlot !== undefined) this.promotePendingSlot(prioritySlot, false);

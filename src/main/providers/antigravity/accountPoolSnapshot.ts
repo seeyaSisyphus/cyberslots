@@ -88,6 +88,7 @@ export function buildAccountPoolSnapshot(input: {
     }),
     queriedAt: input.queriedAt,
     refreshing: input.refreshing,
+    ...(cliMissing ? { cliMissing: true } : {}),
   };
 }
 

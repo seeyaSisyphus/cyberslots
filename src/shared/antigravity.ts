@@ -255,6 +255,8 @@ export interface AntigravityAccountPoolSnapshot {
   refreshingScope?: 'all' | 'single';
   /** 当前正在排队或执行 `/usage` 探测的槽位列表；刷新收尾时省略。 */
   refreshingSlots?: AntigravityAccountSlotId[];
+  /** true = 本机未检测到 agy 可执行文件（且未显式配置路径）；设置页仍保留提示，用量统计自动隐藏该模块。 */
+  cliMissing?: boolean;
 }
 
 /**
@@ -286,17 +288,37 @@ export function antigravityVisibleAccounts(
 
 /**
  * 提取用量页展示的账号级错误提示（双端 `UsageView` / `UsageStatsTab` 共用真源）。
+ * - 本机未装 agy（`cliMissing === true`）时返回空数组，让用量统计自动隐藏整个 Antigravity 模块；
  * - 未配置或已退出登录（`configured === false`）的槽位由设置页账号管理承接，用量页不露出残留报错；
  * - 保留初次失败的已配置槽位（`status === 'error'`）与保留旧额度时的刷新报错（`quota !== undefined`）。
  */
 export function antigravityUsageAccountErrors(
   pool: AntigravityAccountPoolSnapshot | undefined,
 ): AntigravityAccountView[] {
+  if (!pool || pool.cliMissing) return [];
   return antigravityVisibleAccounts(pool).filter(
     (account) =>
       account.configured !== false &&
       Boolean(account.error) &&
       (account.status === 'error' || account.quota !== undefined),
+  );
+}
+
+/**
+ * 判断用量统计页是否应展示 Antigravity 模块（双端 `UsageView` / `UsageStatsTab` 共用真源）：
+ * - 本机未安装 agy（`pool.cliMissing === true`）时自动隐藏；
+ * - 否则在存在可投影账号、账号级真实报错或池级加载报错时按需展示。
+ */
+export function antigravityUsageModuleVisible(params: {
+  pool: AntigravityAccountPoolSnapshot | undefined;
+  quota: OmpQuota | undefined;
+  error: string | undefined;
+}): boolean {
+  if (params.pool?.cliMissing) return false;
+  return (
+    (params.quota?.accounts.length ?? 0) > 0 ||
+    params.error !== undefined ||
+    antigravityUsageAccountErrors(params.pool).length > 0
   );
 }
 
@@ -420,6 +442,7 @@ export function antigravityAccountPoolToOmpQuota(
   snapshot: AntigravityAccountPoolSnapshot,
   options: AntigravityOmpQuotaOptions = {},
 ): OmpQuota {
+  if (snapshot.cliMissing) return { ok: true, accounts: [], queriedAt: snapshot.queriedAt };
   const accounts: OmpAccountQuota[] = [];
   const now = options.now ?? Date.now();
   const hasExplicitSlots = Array.isArray(snapshot.refreshingSlots);
@@ -621,7 +644,7 @@ export function antigravityPoolQuotaSummary(
   pool: AntigravityAccountPoolSnapshot | undefined,
   now = Date.now(),
 ): AntigravityPoolQuotaSummary {
-  if (!pool) return { multiAccount: false, pending: false, channels: [] };
+  if (!pool || pool.cliMissing) return { multiAccount: false, pending: false, channels: [] };
   const visible = antigravityVisibleAccounts(pool).filter(
     (a) => a.configured !== false && a.status !== 'unverified',
   );

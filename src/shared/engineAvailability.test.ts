@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineConfigsSnapshot } from './types';
-import { engineAvailabilityFromSnapshot } from './engineAvailability';
+import {
+  engineAvailabilityFromSnapshot,
+  engineAvailabilityMapFromList,
+  filterAvailableEngines,
+} from './engineAvailability';
 
 const snap = {
   kimi: { exists: true },
@@ -25,5 +29,34 @@ describe('engineAvailabilityFromSnapshot', () => {
     const { pi: _pi, ...withoutPi } = snap;
     expect(engineAvailabilityFromSnapshot(withoutPi as EngineConfigsSnapshot).pi).toBe(false);
     expect(Object.values(engineAvailabilityFromSnapshot({} as EngineConfigsSnapshot)).every((available) => !available)).toBe(true);
+  });
+});
+
+describe('filterAvailableEngines / engineAvailabilityMapFromList', () => {
+  it('未就绪（null/undefined）时保留原列表；就绪后只保留本机可用引擎', () => {
+    const order = ['codex', 'kimi', 'claude', 'dsh', 'antigravity'] as const;
+    expect(filterAvailableEngines(order, null)).toEqual([...order]);
+    expect(filterAvailableEngines(order, undefined)).toEqual([...order]);
+    expect(
+      filterAvailableEngines(order, {
+        codex: false,
+        kimi: true,
+        claude: true,
+        dsh: false,
+        antigravity: false,
+      }),
+    ).toEqual(['kimi', 'claude']);
+  });
+
+  it('engineAvailabilityMapFromList 归一旧 id、过滤未知 id 并对空/非数组返回 null', () => {
+    expect(engineAvailabilityMapFromList(null)).toBeNull();
+    expect(engineAvailabilityMapFromList([])).toBeNull();
+    expect(
+      engineAvailabilityMapFromList([
+        { id: 'omp-rpc', available: true },
+        { id: 'retired-engine', available: true },
+        { id: 'dsh', available: false },
+      ]),
+    ).toEqual({ omp: true, dsh: false });
   });
 });
