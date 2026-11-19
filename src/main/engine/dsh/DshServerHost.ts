@@ -31,13 +31,13 @@ import { parseDshJsonUnknown } from './dialect/wireParse';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import { spawnParentWatchdog as spawnDshParentWatchdog } from '../../platform/parentWatchdog';
 import { findFreePort } from '../../util/net';
 import { compatAudit } from '../compatAudit';
 import { reportProtocolIssue } from '../ir';
 import { awaitEngineTreeExit, killEngineTree } from '../killTree';
 import { EngineStartError } from '../engineError';
 import { DshHostRegistry } from './dshHostRegistry';
-import { spawnDshParentWatchdog } from './dshParentWatchdog';
 import {
   DSH_EVENTS_ENDPOINT,
   DSH_EVENTS_OPEN_PAYLOAD,

@@ -21,8 +21,23 @@ const state = vi.hoisted(() => ({
   /** 主进程日志面（断言敏感串不落盘；host 无 compatAudit，日志即审计面）。 */
   logs: [] as unknown[][],
 }));
+/**
+ * 看门狗独立 mock（R-14）：真看门狗会自己 spawn 一个进程并占用 `child_process`
+ * 调用面 —— 不隔离会让本文件所有 spawn 序号/次数断言假红。
+ */
+const wdState = vi.hoisted(() => ({
+  spawn: vi.fn<(serverPid: number, ownerPid?: number, opts?: { serverIdentity?: string }) => unknown>(),
+  created: [] as FakeWatchdog[],
+}));
+/** 身份原语隔离（W5-A2-01）：避免 Windows 上 `execFile` 被桩后 identity 永挂。 */
+const idState = vi.hoisted(() => ({ identity: vi.fn(async (): Promise<string | undefined> => 'linux:12345') }));
 vi.mock('electron', () => ({ app: { getPath: () => process.env.TEMP ?? '/tmp' } }));
-vi.mock('node:child_process', () => ({ spawn: state.spawn }));
+vi.mock('node:child_process', () => ({ spawn: state.spawn, execFile: vi.fn() }));
+vi.mock('../../platform/processIdentity', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../platform/processIdentity')>();
+  return { ...actual, identity: idState.identity };
+});
+vi.mock('../../platform/parentWatchdog', () => ({ spawnParentWatchdog: wdState.spawn }));
 vi.mock('../killTree', () => ({ killEngineTree: vi.fn() }));
 // v2 起 host 还消费 `rejectNonV2` 与 `probeOpencodeVersion`（版本门）——**夹具必须补全**，
 // 否则漏接线在测试里永远不报错（「stub 不覆盖新字段」那类假绿）。
@@ -53,6 +68,7 @@ vi.mock('./opencodeHttp', () => ({
 }));
 
 import { OpencodeServerHost } from './OpencodeServerHost';
+import { killEngineTree } from '../killTree';
 
 interface FakeChild extends EventEmitter {
   pid: number;
@@ -63,9 +79,28 @@ interface FakeChild extends EventEmitter {
   stderr: EventEmitter & { setEncoding: () => void };
 }
 
-function fakeChild(port: number): FakeChild {
+/** 看门狗 fake：只需覆盖 host 真身触碰到的成员（`stdin.end` / `once` / `kill`）。 */
+interface FakeWatchdog extends EventEmitter {
+  pid: number;
+  stdin: { end: ReturnType<typeof vi.fn> } | null;
+  kill: ReturnType<typeof vi.fn>;
+}
+
+function makeWatchdog(): FakeWatchdog {
+  const wd = new EventEmitter() as FakeWatchdog;
+  wd.pid = 9101;
+  wd.stdin = { end: vi.fn() };
+  wd.kill = vi.fn();
+  return wd;
+}
+
+function fakeChild(
+  port: number,
+  pid = 4242,
+  opts: { autoReady?: boolean } = {},
+): FakeChild {
   const child = new EventEmitter() as FakeChild;
-  child.pid = 4242;
+  child.pid = pid;
   child.exitCode = null;
   child.killed = false;
   child.kill = vi.fn(() => { child.exitCode = 0; child.emit('exit', 0); });
@@ -76,8 +111,16 @@ function fakeChild(port: number): FakeChild {
   };
   child.stdout = stream();
   child.stderr = stream();
-  setTimeout(() => child.stdout.emit('data', `opencode server listening on http://127.0.0.1:${port}\n`), 0);
+  if (opts.autoReady !== false) {
+    setTimeout(() => child.stdout.emit('data', `opencode server listening on http://127.0.0.1:${port}\n`), 0);
+  }
   return child;
+}
+
+/** 等看门狗真正挂上（身份读取是异步的），返回最近一只。 */
+async function nextWatchdog(): Promise<FakeWatchdog> {
+  await vi.waitFor(() => expect(wdState.created.length).toBeGreaterThan(0), { timeout: 5000 });
+  return wdState.created[wdState.created.length - 1]!;
 }
 
 function spawnEnvOf(call: number): Record<string, string> {
@@ -97,6 +140,12 @@ beforeEach(() => {
     text: async () => '{}',
     json: async () => ({}),
   }));
+  wdState.created.length = 0;
+  wdState.spawn.mockImplementation(() => {
+    const wd = makeWatchdog();
+    wdState.created.push(wd);
+    return wd;
+  });
 });
 
 afterEach(() => {
@@ -935,6 +984,126 @@ describe('OpencodeServerHost 目录就绪判据（残缺集不得当就绪）', 
     const second = await host.getCatalog();
     expect(modelN).toBeGreaterThan(callsBefore);
     expect(second.models.map((m) => m.slug)).toEqual(['p/m1']);
+  });
+});
+
+/**
+ * 父死看门狗（孤儿自愈切片 S2）：应用硬死后由独立进程收掉 `opencode serve`；
+ * 看门狗自身任何失败都必须 fail-open（引擎不能因为「保护装不上」而不可用）。
+ */
+describe('OpencodeServerHost 父死看门狗', () => {
+  it('T1 spawn 后为自有 serve 起看门狗（首参 = server pid）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41290, 777_777));
+    const host = new OpencodeServerHost();
+    await host.ensure();
+    await nextWatchdog();
+
+    expect(wdState.spawn).toHaveBeenCalledTimes(1);
+    const [serverPid, ownerPid, opts] = wdState.spawn.mock.calls[0]!;
+    expect(serverPid).toBe(777_777);
+    expect(ownerPid).toBe(process.pid);
+    expect(opts).toEqual({ serverIdentity: 'linux:12345' });
+    expect(idState.identity).toHaveBeenCalledWith(777_777);
+    host.stop();
+  });
+
+  it('身份读不到时仍起看门狗（不传 serverIdentity）', async () => {
+    idState.identity.mockResolvedValueOnce(undefined);
+    state.spawn.mockImplementation(() => fakeChild(41295, 4242));
+    const host = new OpencodeServerHost();
+    await host.ensure();
+    await nextWatchdog();
+
+    const [, , opts] = wdState.spawn.mock.calls.at(-1)!;
+    expect(opts).toBeUndefined();
+    host.stop();
+  });
+
+  it('T2 看门狗 spawn 报错 → serve 照常运行（fail-open，不杀）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41291));
+    const host = new OpencodeServerHost();
+    await host.ensure();
+    const wd = await nextWatchdog();
+    vi.mocked(killEngineTree).mockClear();
+
+    wd.emit('error', new Error('spawn ENOENT'));
+
+    expect(host.running).toBe(true);
+    expect(killEngineTree).not.toHaveBeenCalled();
+    expect(
+      state.logs.some(
+        (args) => args[0] === 'host.opencode' && String(args[1]).includes('parent watchdog unavailable'),
+      ),
+    ).toBe(true);
+    host.stop();
+  });
+
+  it('T3 stop()：先停 serve 再让看门狗 EOF 收尾；绝不主动杀看门狗', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41292));
+    const host = new OpencodeServerHost();
+    await host.ensure();
+    const wd = await nextWatchdog();
+    vi.mocked(killEngineTree).mockClear();
+
+    host.stop();
+
+    expect(killEngineTree).toHaveBeenCalledTimes(1);
+    expect(wd.stdin!.end).toHaveBeenCalledTimes(1);
+    const killOrder = vi.mocked(killEngineTree).mock.invocationCallOrder[0]!;
+    const endOrder = wd.stdin!.end.mock.invocationCallOrder[0]!;
+    expect(killOrder).toBeLessThan(endOrder);
+    expect(wd.kill).not.toHaveBeenCalled();
+  });
+
+  it('T4 waitHealthy 失败 → serve + 看门狗成对清理，running 不再谎报', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41293, 4242, { autoReady: false }));
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      if (String(url).includes('/api/info')) throw new Error('connect ECONNREFUSED');
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+    const host = new OpencodeServerHost();
+    const starting = host.ensure();
+    await vi.waitFor(() => expect(state.spawn).toHaveBeenCalledTimes(1));
+    const child = state.spawn.mock.results[0]!.value as FakeChild;
+    const wd = await nextWatchdog();
+    vi.mocked(killEngineTree).mockClear();
+
+    // 让 waitHealthy 的 10s 预算立刻用完（每读一次时钟跳 60s），不真等。
+    const realNow = Date.now;
+    let ticks = 0;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + ticks++ * 60_000);
+    try {
+      child.stdout.emit('data', 'opencode server listening on http://127.0.0.1:41293\n');
+      await expect(starting).rejects.toThrow(/健康检查超时|health check timed out/);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    expect(killEngineTree).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(killEngineTree).mock.calls[0]![0]).toBe(child);
+    expect(wd.stdin!.end).toHaveBeenCalledTimes(1);
+    // disposeChild 内部同样「server 先、看门狗后」，调换即红。
+    expect(vi.mocked(killEngineTree).mock.invocationCallOrder[0]!).toBeLessThan(
+      wd.stdin!.end.mock.invocationCallOrder[0]!,
+    );
+    expect(host.running).toBe(false);
+  });
+
+  it('T5 就绪行失败 → serve + 看门狗成对清理', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41294, 4242, { autoReady: false }));
+    const host = new OpencodeServerHost();
+    const starting = host.ensure();
+    await vi.waitFor(() => expect(state.spawn).toHaveBeenCalledTimes(1));
+    const child = state.spawn.mock.results[0]!.value as FakeChild;
+    const wd = await nextWatchdog();
+    vi.mocked(killEngineTree).mockClear();
+
+    child.emit('exit', 1);
+
+    await expect(starting).rejects.toThrow(/提前退出|exited early/);
+    expect(killEngineTree).toHaveBeenCalledTimes(1);
+    expect(wd.stdin!.end).toHaveBeenCalledTimes(1);
+    expect(host.running).toBe(false);
   });
 });
 

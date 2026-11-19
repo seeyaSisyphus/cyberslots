@@ -158,3 +158,14 @@
 - **验证** —— 定向 `npx vitest run src/main/engine/opencode/OpencodeAdapter.test.ts test/snapshot/opencode.replay.test.ts` **2 文件 170 例全绿**（155 + 15）；`npm run typecheck`（node / web / mobile / tests 及内置治理门禁）通过；`arch-budget-guard` 本任务文件 `bytes 193851 < 基线 193925`、`branches` / `statements` 均低于基线；按契约 417 **未跑全量**。**待用户实测**：派后台子代理 → 子代理结束触发接续回合 → 接续回合收尾后「执行中…」立即消失、`sessions.json` 落 `idle`（`completedAt` 不被覆盖）；随后发送应直接发出或自动派发，接续回合进行中发送应走 steer 注入。
 - **行为口诀**：**「开络发 running，收尾必回落；自发也要 idle，抢跑不抖帧；在途只认一个判据，退出先把回合收」**。
 
+## 2026-11-19 收口（共享宿主崩溃孤儿自愈 —— 父死看门狗 + 失败出口唯一化 + 启动期存量清扫）
+
+> 背景：kimi 引擎卡报「外部实例正在运行，请先关闭再升级」被追查出「自家共享宿主在应用崩溃/强杀后变孤儿、下次启动被重新采纳」这条链，`opencode serve` 属同一族宿主（现场同时存在两只分别存活 21 小时 / 近 2 天的残留 `serve`），一并接上崩溃自愈。判据：**功能设计遗漏补齐** —— 本文件顶部承诺的「不连接外部已运行实例、主进程自选空闲端口自 spawn」不受影响，漏的是**自有宿主的崩溃收尾**：`before-quit` 之外的退出路径（崩溃 / SIGKILL / 开发态硬重启）无人清理，且 `src/main/orphanSweep.ts` 的孤儿清扫是 Windows-only。
+
+- **① 父死看门狗（`OpencodeServerHost` 接线 `src/main/platform/parentWatchdog.ts`）** —— spawn 后异步取 server 身份并起看门狗（stdin EOF 立即触发 + 5s 探活兜底 + 3s SIGKILL，Windows `taskkill /T /F`）；带身份令牌时杀前与补刀前复核 starttime，PID 复用不误杀。看门狗 spawn 失败 / `error` / 提前退出**一律 fail-open**：只记 「parent watchdog unavailable; crash protection degraded」，`serve` 照常运行（引擎不能因为「保护装不上」而不可用）。
+- **② 失败出口唯一化（`disposeChild`）** —— 就绪行失败、健康检查失败统一走同一出口：先 `killEngineTree(child)` 再放行看门狗，且只在「仍是当前 child」时动当前代看门狗（旧代迟到 exit 不会误关新代监护人）；`waitHealthy` 整段纳入 try/catch（此前健康检查抛错既不杀进程也不清 `this.child`、`baseUrl` 又尚未置位，下一次 `ensure()` 会再 spawn 一只，前一只就静默滞留成孤儿 —— opencode 不采纳外部实例，故表现为**进程泄漏**而非升级挡死）。`stop()` 顺序固定为「先停 serve → 清 `baseUrl` / 推进 `generation` / 广播 `exitListeners` → 放行看门狗」，先关狗会让 serve 失去最后监护人。
+- **③ 启动期存量清扫（`src/main/platform/hostOrphanSweep.ts`）** —— 只清扫**正向证明为自家孤儿**的 `serve`：`pgid !== pid` 且组首领已死/缺失、`tty_nr === 0`、uid 一致、cmdline 含 `opencode` + `serve` + `--hostname 127.0.0.1`、cwd 物理身份命中 `userData`；**只单杀、绝不组杀**（同 scope 可能混着用户进程），日志不含 cmdline / 密码。spawn 参数、端口选择、`OPENCODE_SERVER_PASSWORD` 注入与 `todo` 判定语义一律未动。
+- **验证** —— 定向 `npx vitest run src/main/engine/opencode/OpencodeServerHost.test.ts src/main/platform/{parentWatchdog,processIdentity,hostOrphanSweep}.test.ts` 全绿（宿主文件 43 例）；`npm run typecheck` 四段 exit 0；按契约 417 **未跑全量**。详见 [04-12-engine-layer.md](04-12-engine-layer.md) 同日小节。
+- **待用户实测** —— 重建启动后日志应见 `app.startup / orphan host swept`（含 `engine: 'opencode'` 条目）；硬杀应用后 5s 内自家 `serve` 应自行退出；随后正常开 opencode 会话应重新拉起**新**端口的新实例、目录与配置读取正常。
+- **行为口诀** —— **「serve 死了要有狗叫：EOF 立刻收、5s 兜底查；停机先停服务再放狗，清存量只杀自己那一只」**。
+

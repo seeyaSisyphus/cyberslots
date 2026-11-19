@@ -948,7 +948,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     // 「严格模式不再把 latest 未认证当拒绝」这一条行为变化。
   });
 
-  it('外部实例在跑 → 拒绝升级（busy / external-instance），不停引擎、不跑 npm', async () => {
+  it('外部实例在跑 → 拒绝升级（busy / external-instance），不停引擎、不跑 npm、有 warn 留痕', async () => {
     // 外部 adopt 的 kimi web 不在本程序进程树里：停引擎停不掉它，替换包文件会动到
     // 用户正在用的那份 CLI（表现：版本表显示新版、用户手里的 server 还是旧代码）。
     primeLatest('2.5.3');
@@ -958,6 +958,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
       gate: { busySessions: () => 0, stopEngine, externalRunning: () => true },
       readCurrent: async () => '2.5.0',
     });
+    vi.mocked(log.warn).mockClear();
     const res = await runEngineCliUpdate('kimi', settings, d, {
       enforceCertification: true,
       allowUncertified: true,
@@ -966,6 +967,17 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     expect(res.reason).toBe('external-instance');
     expect(stopEngine).not.toHaveBeenCalled();
     expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+    // 留痕：拒绝分支必须可诊断（用户报「升级被挡」时能确认是 external 闸而非别的原因），
+    // 且只带引擎/版本摘要，不带任何路径或用户内容。
+    const blocked = vi
+      .mocked(log.warn)
+      .mock.calls.filter((c) => c[0] === 'engine.update' && String(c[1]).includes('external host instance'));
+    expect(blocked).toHaveLength(1);
+    expect(blocked[0]?.[2]).toMatchObject({ engine: 'kimi', from: '2.5.0', to: '2.5.3' });
+    // 文案中性化：不再断言「你手动启动的」这一可能为假的前提（两种语言都不许留旧措辞）。
+    expect(res.message).not.toContain('你手动启动的外部实例');
+    expect(res.message).not.toContain('An external instance of this engine is running');
+    expect(String(res.message)).toMatch(/本次运行之外启动|outside this run/);
   });
 
   it('用户入口认证闸：没有可钉的已认证版本 → 未认证目标拒绝升级，且不停引擎/不跑 npm', async () => {

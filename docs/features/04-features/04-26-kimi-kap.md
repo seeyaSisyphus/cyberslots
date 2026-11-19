@@ -317,6 +317,19 @@
 - **待用户实测** —— 重载应用后触发一次真实后台任务：续跑期间桌面输入框与会话列表应显示运行中、续跑正文归入新回合、token 用量不与首轮串账；续跑结束后两处应自动回落空闲。
 - **行为口诀** —— **「一笔账跟一个回合走，一个回合只收自己的尾；续跑缺一段就判录制失败」**。
 
+## 2026-11-19 收口（共享宿主崩溃孤儿自愈 —— 父死看门狗 + 外部实例存活期 + 自采纳守卫）
+
+> 用户贴引擎卡「`Update failed` — `An external instance of this engine is running (started outside this app) …`」并追问「我重启过 cyberslots 了啊」「这是 cyberslots 的 bug 吗」。判据：**功能设计遗漏补齐** —— 上文「发现优先于 spawn、external 绝不杀」这条承诺本身成立，漏的是它的**归属前提**：`tryAdopt()` 只认「pid 存活 + healthz 通」，而应用崩溃/强杀后自家 `kimi web` 会变成孤儿（`ppid` 转 systemd）继续活在实例注册表里，被下一次启动原样采纳成 `external` —— 于是升级闸门（有外部实例就不换包文件）被自家残留永久挡住，用户重启只会重新采纳同一个孤儿。同轮一并修掉两处实现漏出口：`adoptedExternal` 无存活期（真外部实例退出后闸门仍永久为真）、`start()` 的 `waitHealthy`/回读/PATCH 失败只清 `this.child` 不杀进程（下次 `ensure()` 把自家 child 采纳成 external）。
+
+- **① 父死看门狗（`KapServerHost` 接线 `src/main/platform/parentWatchdog.ts`）** —— spawn 后异步取 server 身份并起看门狗：app 硬死时 stdin EOF 立即触发（5s 周期 `alive` 探活兜底），POSIX 先 SIGTERM、3s 后 SIGKILL，Windows `taskkill /T /F`；带身份令牌时杀前与补刀前都复核 `/proc/<pid>/stat` starttime（PID 复用不误杀）。看门狗自身失败一律 **fail-open**（只降级日志，绝不杀健康 server）。`endWatchdog` 只 `stdin.end()` 放行，绝不主动 SIGTERM/SIGKILL 看门狗（会砍掉它的 3s 升级窗口）。
+- **② 失败出口唯一化** —— 新增 `disposeChild(child, reason)`：先 `killEngineTree(child)` 再放行看门狗，且只在「仍是当前 child」时动当前代看门狗；`waitHealthy` + `refreshLiveSecondary` + `patchSecondaryModel` 整段纳入 try/catch 统一走该出口（PATCH 失败不再留下「`this.child` 已清但进程还活」的中间态）。`stop()` 顺序固定为「先停自有 server 再放行看门狗」，external 仍**只断引用、绝不杀**。
+- **③ 采纳守卫与闸门存活期** —— `tryAdopt()` 开头拒绝自家 child；采纳成功记 `externalPid`，`get adoptedExternal()` 改为 `external && externalPid !== undefined && alive(externalPid)`（真外部实例退出即解锁升级）；`reset()` 清 `externalPid`。`ensure()` / `confirmAlive()` 对 external 的既有行为不变。
+- **④ 启动期存量清扫（`src/main/platform/hostOrphanSweep.ts`，`src/main/index.ts` 在构造宿主前执行）** —— 只清扫**正向证明为自家孤儿**的进程：`pgid !== pid` 且组首领已死/缺失、`tty_nr === 0`（挡住用户在内置终端自启的 `kimi web`）、uid 一致、cmdline 白名单（`kimi-code` 或 `main.mjs` + `web`）、cwd 物理身份命中 `KIMI_CODE_HOME` / `~/.kimi-code`；只单杀、绝不组杀，日志不含 cmdline / token。
+- **⑤ 升级拒绝可诊断（`src/main/engine/engineCliUpdate.ts`）** —— 拒绝分支补 `log.warn`，文案改为「在本次运行之外启动的实例（可能是你手动启动的，也可能是上次异常退出的残留）」，`code`/`reason` 与「零文件变更」语义不变。
+- **验证** —— 定向 `npx vitest run src/main/platform/{parentWatchdog,processIdentity,hostOrphanSweep}.test.ts src/main/engine/kimi/KapServerHost.test.ts src/main/engine/opencode/OpencodeServerHost.test.ts src/main/engine/engineCliUpdate.test.ts src/main/engine/dsh/dshHostRegistry.test.ts src/main/engine/dsh/DshServerHost.error.test.ts` → **8 文件 / 251 例全绿**（`KapServerHost` 34 例覆盖看门狗接线、fail-open、`stop()` 顺序、`waitHealthy` 失败成对清理、拒绝自家 child、外部 pid 死亡解锁）；`npm run typecheck` 四段 exit 0；按契约 417 **未跑全量**。详见 [04-12-engine-layer.md](04-12-engine-layer.md) 同日小节。
+- **待用户实测** —— 重建启动后日志应见 `app.startup / orphan host swept`（自家 kimi 残留被清）；设置 › 引擎 › Kimi 点升级不再被 external-instance 挡住；在外部终端自起的 `kimi web` 仍应被复用为 external（不被清扫、不被杀），且此时升级**仍应被正确拒绝**。
+- **行为口诀** —— **「先证归属再认亲：自家 child 不采纳、残留孤儿先清掉；闸门记住 pid，进程一死就放行」**。
+
 ## ⏳ kimi 升级时必查清单（挂账项）
 
 > 以下各项**当前实现已按现有引擎能力定稿**，属上游行为/字段所限的降级或语义差异；**每次 kimi-code 升级时必须逐条复核**，上游变化即可摘除并改走新行为。

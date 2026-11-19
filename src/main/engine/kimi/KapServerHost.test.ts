@@ -20,8 +20,28 @@ const state = vi.hoisted(() => ({
   spawn: vi.fn<(cmd: string, args: string[], opts: { env: Record<string, string> }) => unknown>(),
 }));
 const logState = vi.hoisted(() => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }));
+/**
+ * 看门狗必须独立 mock（R-14）：真看门狗会自己 spawn 一个进程，且**会**出现在
+ * `node:child_process` 的调用面上 —— 不隔离的话本文件所有「spawn 序号 / env 索引」
+ * 断言都会假红。这里只记录调用并交回可控 fake，序号与宿主逻辑一一对应。
+ */
+const wdState = vi.hoisted(() => ({
+  spawn: vi.fn<(serverPid: number, ownerPid?: number, opts?: { serverIdentity?: string }) => unknown>(),
+  created: [] as FakeWatchdog[],
+}));
+/**
+ * 身份原语必须隔离（W5-A2-01）：真实现 win32 分支走 `promisify(execFile)`，
+ * 而 `node:child_process` 已被整体桩掉 → 在 Windows CI 上永远 pending，看门狗
+ * 不会创建。这里给 `identity` 一个确定值，同时让 T1 能真正钉住身份透传。
+ */
+const idState = vi.hoisted(() => ({ identity: vi.fn(async (): Promise<string | undefined> => 'linux:12345') }));
 vi.mock('electron', () => ({ app: { getPath: () => process.env.TEMP ?? '/tmp' } }));
-vi.mock('node:child_process', () => ({ spawn: state.spawn }));
+vi.mock('node:child_process', () => ({ spawn: state.spawn, execFile: vi.fn() }));
+vi.mock('../../platform/processIdentity', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../platform/processIdentity')>();
+  return { ...actual, identity: idState.identity };
+});
+vi.mock('../../platform/parentWatchdog', () => ({ spawnParentWatchdog: wdState.spawn }));
 vi.mock('../killTree', () => ({ killEngineTree: vi.fn() }));
 vi.mock('../npmGlobal', () => ({ newestNpmPackage: () => undefined }));
 vi.mock('../../log/logger', () => ({ log: logState }));
@@ -31,6 +51,7 @@ vi.mock('./resolveKimi', () => ({
 }));
 
 import { KapServerHost } from './KapServerHost';
+import { killEngineTree } from '../killTree';
 
 interface FakeChild extends EventEmitter {
   pid: number;
@@ -41,9 +62,29 @@ interface FakeChild extends EventEmitter {
   stderr: EventEmitter & { setEncoding: () => void };
 }
 
-function fakeChild(port: number, token: string): FakeChild {
+/** 看门狗 fake：只需覆盖 host 真身触碰到的成员（`stdin.end` / `once` / `kill`）。 */
+interface FakeWatchdog extends EventEmitter {
+  pid: number;
+  stdin: { end: ReturnType<typeof vi.fn> } | null;
+  kill: ReturnType<typeof vi.fn>;
+}
+
+function makeWatchdog(): FakeWatchdog {
+  const wd = new EventEmitter() as FakeWatchdog;
+  wd.pid = 9001;
+  wd.stdin = { end: vi.fn() };
+  wd.kill = vi.fn();
+  return wd;
+}
+
+function fakeChild(
+  port: number,
+  token: string,
+  pid = 5150,
+  opts: { autoReady?: boolean } = {},
+): FakeChild {
   const child = new EventEmitter() as FakeChild;
-  child.pid = 5150;
+  child.pid = pid;
   child.exitCode = null;
   child.killed = false;
   child.kill = vi.fn(() => { child.exitCode = 0; child.emit('exit', 0); });
@@ -54,14 +95,23 @@ function fakeChild(port: number, token: string): FakeChild {
   };
   child.stdout = stream();
   child.stderr = stream();
-  setTimeout(
-    () => child.stdout.emit('data', `Kimi server: http://127.0.0.1:${port}/#token=${token}\n`),
-    0,
-  );
+  // autoReady:false 用于「先等看门狗就位、再由用例手动推就绪行/失败」的确定性用例。
+  if (opts.autoReady !== false) {
+    setTimeout(
+      () => child.stdout.emit('data', `Kimi server: http://127.0.0.1:${port}/#token=${token}\n`),
+      0,
+    );
+  }
   return child;
 }
 
 const envOf = (call: number): Record<string, string> => state.spawn.mock.calls[call]![2].env;
+
+/** 等看门狗真正挂上（身份读取是异步的），返回最近一只。 */
+async function nextWatchdog(): Promise<FakeWatchdog> {
+  await vi.waitFor(() => expect(wdState.created.length).toBeGreaterThan(0), { timeout: 5000 });
+  return wdState.created[wdState.created.length - 1]!;
+}
 
 const homeDirs: string[] = [];
 const origHome = process.env.KIMI_CODE_HOME;
@@ -73,6 +123,12 @@ beforeEach(() => {
   process.env.KIMI_CODE_HOME = home;
   fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ code: 0, data: {} }) }));
   vi.stubGlobal('fetch', fetchMock);
+  wdState.created.length = 0;
+  wdState.spawn.mockImplementation(() => {
+    const wd = makeWatchdog();
+    wdState.created.push(wd);
+    return wd;
+  });
 });
 afterEach(() => {
   vi.clearAllMocks();
@@ -674,5 +730,206 @@ describe('KapServerHost server meta（/meta）', () => {
     expect((await host.fetchServerMeta()).serverId).toBe('srv-b');
     expect(metaCalls()).toBe(2);
     host.stop();
+  });
+});
+
+/**
+ * 父死看门狗 + 自采纳守卫（孤儿自愈切片 S2）。
+ *
+ * 用户可见症状：应用异常退出后重启，kimi 升级被「外部实例」永久挡住。两条复发
+ * 路径都必须钉死：① 启动段失败后 `this.child` 仍指向活进程，下一次 ensure() 把
+ * 自家 child 采纳成 external；② 真外部实例死亡后闸门仍为 true（ghost block）。
+ */
+describe('KapServerHost 父死看门狗与自采纳守卫', () => {
+  const writeInstance = (pid: number, port: number, home = process.env.KIMI_CODE_HOME!): void => {
+    mkdirSync(join(home, 'server', 'instances'), { recursive: true });
+    writeFileSync(join(home, 'server.token'), 'tok-inst');
+    writeFileSync(
+      join(home, 'server', 'instances', `inst-${port}.json`),
+      JSON.stringify({ server_id: `inst-${port}`, pid, host: '127.0.0.1', port }),
+    );
+  };
+
+  it('T1 spawn 后为自有 server 起看门狗（首参 = server pid）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58660, 'tok-wd1', 999_999));
+    const host = new KapServerHost();
+    await host.ensure();
+    await nextWatchdog();
+
+    expect(wdState.spawn).toHaveBeenCalledTimes(1);
+    const [serverPid, ownerPid, opts] = wdState.spawn.mock.calls[0]!;
+    expect(serverPid).toBe(999_999);
+    expect(ownerPid).toBe(process.pid);
+    // 身份必须原样透传（W5-A1-F2：丢掉 serverIdentity 会静默失去 PID 复用保护）。
+    expect(opts).toEqual({ serverIdentity: 'linux:12345' });
+    expect(idState.identity).toHaveBeenCalledWith(999_999);
+    host.stop();
+  });
+
+  it('身份读不到时仍起看门狗（不传 serverIdentity）', async () => {
+    idState.identity.mockResolvedValueOnce(undefined);
+    state.spawn.mockImplementation(() => fakeChild(58667, 'tok-wd-noid'));
+    const host = new KapServerHost();
+    await host.ensure();
+    await nextWatchdog();
+
+    const [, , opts] = wdState.spawn.mock.calls.at(-1)!;
+    expect(opts).toBeUndefined();
+    host.stop();
+  });
+
+  it('T2 看门狗 spawn 报错 → 只降级日志，不杀 server（fail-open）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58661, 'tok-wd2'));
+    const host = new KapServerHost();
+    await host.ensure();
+    const wd = await nextWatchdog();
+    vi.mocked(killEngineTree).mockClear();
+
+    wd.emit('error', new Error('spawn ENOENT'));
+
+    expect(host.running).toBe(true);
+    expect(killEngineTree).not.toHaveBeenCalled();
+    const degraded = logState.error.mock.calls.some(
+      (c) => c[0] === 'host.kap' && String(c[1]).includes('parent watchdog unavailable'),
+    );
+    expect(degraded).toBe(true);
+    host.stop();
+  });
+
+  it('T3 stop()：先停 server，再让看门狗 EOF 收尾；绝不主动杀看门狗', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58662, 'tok-wd3'));
+    const host = new KapServerHost();
+    await host.ensure();
+    const wd = await nextWatchdog();
+    vi.mocked(killEngineTree).mockClear();
+
+    host.stop();
+
+    expect(killEngineTree).toHaveBeenCalledTimes(1);
+    expect(wd.stdin!.end).toHaveBeenCalledTimes(1);
+    const killOrder = vi.mocked(killEngineTree).mock.invocationCallOrder[0]!;
+    const endOrder = wd.stdin!.end.mock.invocationCallOrder[0]!;
+    // 调换顺序（先收看门狗）会让 server 失去最后的监护人 → 这条必须红。
+    expect(killOrder).toBeLessThan(endOrder);
+    expect(wd.kill).not.toHaveBeenCalled();
+  });
+
+  it('T4a waitHealthy 失败 → server + 看门狗成对清理（不留指向活进程的 child）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58663, 'tok-wd4', process.pid, { autoReady: false }));
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith('/api/v1/healthz')) throw new Error('connect ECONNREFUSED');
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    const host = new KapServerHost();
+    const starting = host.ensure();
+    await vi.waitFor(() => expect(state.spawn).toHaveBeenCalledTimes(1));
+    const child = state.spawn.mock.results[0]!.value as FakeChild;
+    const wd = await nextWatchdog();
+    vi.mocked(killEngineTree).mockClear();
+
+    // 让 waitHealthy 的 10s 预算立刻用完（每读一次时钟跳 60s），不真等。
+    const realNow = Date.now;
+    let ticks = 0;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + ticks++ * 60_000);
+    try {
+      child.stdout.emit('data', 'Kimi server: http://127.0.0.1:58663/#token=tok-wd4\n');
+      await expect(starting).rejects.toThrow(/健康检查超时|health check timed out/);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    expect(killEngineTree).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(killEngineTree).mock.calls[0]![0]).toBe(child);
+    expect(wd.stdin!.end).toHaveBeenCalledTimes(1);
+    // disposeChild 内部同样「server 先、看门狗后」，调换即红。
+    expect(vi.mocked(killEngineTree).mock.invocationCallOrder[0]!).toBeLessThan(
+      wd.stdin!.end.mock.invocationCallOrder[0]!,
+    );
+    expect(host.running).toBe(false);
+    // 失败后不得把自己伪装成「外部实例」（那正是升级闸门被挡的复发路径）。
+    expect(host.adoptedExternal).toBe(false);
+  });
+
+  it('T4b tryAdopt 拒绝自家 child（注册表里有自己的记录也不采纳）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58664, 'tok-self', process.pid));
+    const host = new KapServerHost();
+    const info = await host.ensure();
+    // kimi web 会把自身写进 <home>/server/instances/*.json —— 指向同一个 pid。
+    writeInstance(process.pid, 58665);
+    fetchMock.mockClear();
+
+    // 复测采纳路径：detectAtStartup 复用同一条 tryAdopt 逻辑（注册表说活着时做
+    // healthz 双确认）；拒绝自家 child 必须发生在探活之前，不打它的 healthz。
+    const det = await host.detectAtStartup();
+    expect(det.running).toBe(false);
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).includes(':58665'))).toBe(false);
+    expect(host.adoptedExternal).toBe(false);
+    expect(info.origin).toBe('http://127.0.0.1:58664');
+    host.stop();
+  });
+
+  it('T5 外部实例进程死亡 → adoptedExternal 立即为 false（不再 ghost block）', async () => {
+    const EXT_PID = 999_998;
+    writeInstance(EXT_PID, 58666);
+    // 「存活 → 死亡」的确定性模拟：只拦截对该 pid 的探活（signal 0）。
+    const realKill = process.kill.bind(process);
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(((
+      pid: number,
+      signal?: NodeJS.Signals | number,
+    ) => (signal === undefined ? realKill(pid) : realKill(pid, signal as NodeJS.Signals))) as typeof process.kill);
+    const host = new KapServerHost();
+    try {
+      killSpy.mockImplementation(((pid: number, signal?: NodeJS.Signals | number) => {
+        if (pid === EXT_PID) return true; // 采纳时：还活着
+        return signal === undefined ? realKill(pid) : realKill(pid, signal as NodeJS.Signals);
+      }) as typeof process.kill);
+      const info = await host.ensure();
+      expect(info.origin).toBe('http://127.0.0.1:58666');
+      expect(host.adoptedExternal).toBe(true);
+
+      // 用户 Ctrl+C 掉了那个 kimi web：pid 不再存活 → 闸门必须放行。
+      killSpy.mockImplementation((() => {
+        throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+      }) as typeof process.kill);
+      expect(host.adoptedExternal).toBe(false);
+    } finally {
+      killSpy.mockRestore();
+      host.stop();
+    }
+  });
+
+  it('T6 拿不到 token（启动失败）→ server + 看门狗成对清理', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58667, '', 5150, { autoReady: false }));
+    const host = new KapServerHost();
+    const starting = host.ensure();
+    await vi.waitFor(() => expect(state.spawn).toHaveBeenCalledTimes(1));
+    const child = state.spawn.mock.results[0]!.value as FakeChild;
+    const wd = await nextWatchdog();
+    vi.mocked(killEngineTree).mockClear();
+
+    // 就绪行**没有** token 段，home 里也没有 server.token → 拿不到 bearer。
+    child.stdout.emit('data', 'Kimi server: http://127.0.0.1:58667/#token=\n');
+
+    await expect(starting).rejects.toThrow(/token/);
+    expect(killEngineTree).toHaveBeenCalledTimes(1);
+    expect(wd.stdin!.end).toHaveBeenCalledTimes(1);
+    expect(host.running).toBe(false);
+  });
+
+  it('T6b 就绪前提前退出 → 成对清理（killTree + 看门狗 EOF）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58668, 'tok-early', 5150, { autoReady: false }));
+    const host = new KapServerHost();
+    const starting = host.ensure();
+    await vi.waitFor(() => expect(state.spawn).toHaveBeenCalledTimes(1));
+    const child = state.spawn.mock.results[0]!.value as FakeChild;
+    const wd = await nextWatchdog();
+    vi.mocked(killEngineTree).mockClear();
+
+    child.emit('exit', 1);
+
+    await expect(starting).rejects.toThrow(/提前退出|exited early/);
+    expect(killEngineTree).toHaveBeenCalledTimes(1);
+    expect(wd.stdin!.end).toHaveBeenCalledTimes(1);
+    expect(host.running).toBe(false);
   });
 });

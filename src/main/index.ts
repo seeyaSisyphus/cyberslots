@@ -7,9 +7,11 @@ import { app, BrowserWindow, dialog, Menu, nativeImage, powerMonitor, shell, Tra
 import { installPreviewProtocol, isAllowedPreviewFrameUrl, registerPreviewScheme, sanitizePreviewUrl } from './preview/PreviewProtocol';
 import { copyFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { logDataDirResolution, processPendingOldDataDir, resolveUserDataDir } from './config/dataDir';
+import { kimiHomeDir } from './config/engineConfigs';
 import { migrateDataDirSchemas, VERSIONED_FILES } from './config/schemaVersion';
 
 import { SettingsStore } from './config/settings';
@@ -103,6 +105,7 @@ import {
   setZoomAppliedHook,
 } from './windowState';
 import { healAutostart } from './platform/autostart';
+import { runStartupHostOrphanSweep } from './platform/hostOrphanSweep';
 import type { AppSettings, EngineEventEnvelope, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { isRaceActive } from '@shared/race';
@@ -656,7 +659,7 @@ function startApp(): void {
     }
   });
 
-  void app.whenReady().then(() => {
+  void app.whenReady().then(async () => {
     initLogger();
     // 数据目录来源诊断行（解析发生在 ready 前，此处 logger 已就绪再输出）。
     logDataDirResolution();
@@ -705,6 +708,17 @@ function startApp(): void {
         body: 'remote-identity.json 无法解析（损坏副本已保留为 remote-identity.json.corrupt-*）。hostId / Host Secret / 已配对设备无法恢复，请在设置页重新配置并重新配对手机。',
       });
     }
+    // 启动期清扫上次运行残留的引擎共享宿主（kimi / opencode）：应用被硬杀/崩溃后
+    // 池里的 server 会变成无主孤儿，继续占着旧程序文件，使「升级」永远被
+    // external-instance 挡住。清扫必须在任何 host 构造/spawn 之前完成；结果只
+    // 记日志，**不接入**单例锁决策（与 orphanSweep.ts 完全解耦）。
+    // helper 内部自带 4s 等待上限与日志：失败/超时都只 log、不抛错、不无限阻塞。
+    await runStartupHostOrphanSweep({
+      // 显式 KIMI_CODE_HOME 与默认目录都算：两个 home 都可能是上次运行的落点。
+      kimiHomes: [...new Set([kimiHomeDir(), join(homedir(), '.kimi-code')])],
+      // opencode 的 cwd 判据取数据目录真源（迁移过目录的存量属安全漏杀）。
+      opencodeCwd: app.getPath('userData'),
+    });
     opencodeHost = new OpencodeServerHost();
     const opencodeHub = new OpencodeEventHub(opencodeHost);
     kapHost = new KapServerHost();

@@ -1,17 +1,11 @@
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 
 import { log } from '../../log/logger';
+import { alive, identity, terminate } from '../../platform/processIdentity';
 import { writeJsonAtomicSync } from '../../util/atomicFile';
 import { parseDshJsonTyped } from './dialect/wireParse';
-
-const execFileAsync = promisify(execFile);
-const TERMINATE_GRACE_MS = 3_000;
-const TERMINATE_TIMEOUT_MS = 10_000;
 
 interface DshHostRegistryEntry {
   version: 1;
@@ -35,87 +29,6 @@ export interface DshHostRegistryPorts {
   terminate(pid: number, expectedIdentity: string): Promise<void>;
 }
 
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as { code?: string }).code === 'EPERM';
-  }
-}
-
-async function identity(pid: number): Promise<string | undefined> {
-  try {
-    if (process.platform === 'linux') {
-      const stat = await readFile(`/proc/${pid}/stat`, 'utf8');
-      const close = stat.lastIndexOf(')');
-      const startTicks = close < 0 ? undefined : stat.slice(close + 2).split(' ')[19];
-      return startTicks ? `linux:${startTicks}` : undefined;
-    }
-    if (process.platform === 'win32') {
-      const { stdout } = await execFileAsync('powershell', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CreationDate.ToUniversalTime().ToString("o")`,
-      ], { windowsHide: true, encoding: 'utf8', timeout: 5_000 });
-      const created = stdout.trim();
-      return created ? `win32:${created}` : undefined;
-    }
-    const { stdout } = await execFileAsync('ps', ['-p', String(pid), '-o', 'lstart='], {
-      encoding: 'utf8',
-      timeout: 5_000,
-    });
-    const created = stdout.trim().replace(/\s+/g, ' ');
-    return created ? `ps:${created}` : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-async function waitExit(pid: number, expectedIdentity: string): Promise<void> {
-  const deadline = Date.now() + TERMINATE_TIMEOUT_MS;
-  let killAfter = Date.now() + TERMINATE_GRACE_MS;
-  while (Date.now() < deadline) {
-    if (!alive(pid)) return;
-    const current = await identity(pid);
-    if (current !== undefined && current !== expectedIdentity) return;
-    if (process.platform !== 'win32' && Date.now() >= killAfter) {
-      try {
-        process.kill(-pid, 'SIGKILL');
-      } catch {
-        try { process.kill(pid, 'SIGKILL'); } catch { /* 已退出 */ }
-      }
-      killAfter = Number.POSITIVE_INFINITY;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error(`dsh host ${pid} did not exit within ${TERMINATE_TIMEOUT_MS}ms`);
-}
-
-async function terminate(pid: number, expectedIdentity: string): Promise<void> {
-  if (!alive(pid)) return;
-  const current = await identity(pid);
-  if (current !== expectedIdentity) {
-    if (current === undefined) throw new Error(`dsh host ${pid} identity is unavailable`);
-    return;
-  }
-  if (process.platform === 'win32') {
-    try {
-      await execFileAsync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true });
-    } catch (err) {
-      if (alive(pid)) throw err;
-    }
-  } else {
-    try {
-      process.kill(-pid, 'SIGTERM');
-    } catch {
-      try { process.kill(pid, 'SIGTERM'); } catch { /* 已退出 */ }
-    }
-  }
-  await waitExit(pid, expectedIdentity);
-}
-
 function parseEntry(raw: string): DshHostRegistryEntry | undefined {
   try {
     const value = parseDshJsonTyped<Partial<DshHostRegistryEntry>>(raw);
@@ -137,7 +50,14 @@ export class DshHostRegistry {
     private readonly directory: string,
     ports: Partial<DshHostRegistryPorts> = {},
   ) {
-    this.ports = { identity, alive, terminate, ...ports };
+    // dsh 的托管 spawn 是 `detached: true`，server 即进程组组长：显式 group:true，
+    // 保持下沉前后逐字一致的整组杀语义。
+    this.ports = {
+      identity,
+      alive,
+      terminate: (pid, expectedIdentity) => terminate(pid, expectedIdentity, { group: true }),
+      ...ports,
+    };
   }
 
   async register(serverPid: number, port: number, ownerPid = process.pid): Promise<() => void> {

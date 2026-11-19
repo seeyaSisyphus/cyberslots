@@ -22,6 +22,8 @@ import type { KapDetection, KimiCatalogModel } from '@shared/types';
 import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { log } from '../../log/logger';
+import { spawnParentWatchdog } from '../../platform/parentWatchdog';
+import { alive, identity } from '../../platform/processIdentity';
 import { newestNpmPackage } from '../npmGlobal';
 import { kimiSpawnEnv, resolveKimiCli } from './resolveKimi';
 import { kimiEffortDomain } from '@shared/kimiEfforts';
@@ -71,16 +73,6 @@ function kimiHomeOf(explicit?: string): string {
   return explicit ?? process.env.KIMI_CODE_HOME ?? join(homedir(), '.kimi-code');
 }
 
-/** pid 存活探测（signal 0）。 */
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** 实例注册表扫描：<home>/server/instances/<serverId>.json（snake_case:
  *  server_id/pid/host/port/started_at/heartbeat_at），token 不在注册表里
  *  （只在 <home>/server.token）。返回第一个 pid 存活的实例。 */
@@ -94,7 +86,7 @@ function scanLiveInstance(home: string): { host: string; port: number; pid: numb
         const doc = parseKapJsonRecord(readFileSync(join(dir, name), 'utf8'));
         const pid = Number(doc.pid ?? 0);
         const port = Number(doc.port ?? 0);
-        if (pid > 0 && port > 0 && pidAlive(pid)) {
+        if (pid > 0 && port > 0 && alive(pid)) {
           return { host: String(doc.host ?? '127.0.0.1'), port, pid };
         }
       } catch {
@@ -145,6 +137,11 @@ export class KapServerHost {
   private homeKey = '';
   /** 复用的外来实例（用户自己跑的 kimi web）— 不归我们杀。 */
   private external = false;
+  /** 外来实例的 pid（`external` 只有布尔会 ghost block：真外部实例退出后闸门仍为
+   *  true，升级被永久挡住）。存活期由 `adoptedExternal` 叠加 `alive` 判定。 */
+  private externalPid: number | undefined;
+  /** 父死看门狗（自有 server 才有）：应用硬死时由它收掉 server（契约 133）。 */
+  private watchdog: ChildProcess | undefined;
   private generation = 0;
   private starting: Promise<KapServerInfo> | undefined;
   private readonly stderrTail: string[] = [];
@@ -206,9 +203,13 @@ export class KapServerHost {
   }
 
   /** 当前 server 是否为复用用户自跑的实例（外部实例：不归我们杀，
-   *  也写不了它的子代理配置 —— 调用方据此避免谎报「已生效」）。 */
+   *  也写不了它的子代理配置 —— 调用方据此避免谎报「已生效」）。
+   *
+   *  **必须叠加存活期**：`external` 是采纳那一刻的布尔，真外部实例被用户 Ctrl+C
+   *  之后它仍为 true → 升级闸门永久误挡（ghost block）。这里以最初采纳的 pid
+   *  探活，进程没了就如实回到「不是外部实例」。 */
   get adoptedExternal(): boolean {
-    return this.external;
+    return this.external && this.externalPid !== undefined && alive(this.externalPid);
   }
 
   /** server 归属变化（复用外部实例 ↔ 自有进程）时的观察者。
@@ -486,8 +487,10 @@ export class KapServerHost {
     });
     this.child = child;
     this.external = false;
+    this.externalPid = undefined;
     this.stderrTail.length = 0;
     log.info('host.kap', 'kimi web spawned', { command: spec.command, home, pid: child.pid });
+    this.attachWatchdog(child);
 
     child.stderr!.setEncoding('utf8');
     child.stderr!.on('data', (d: string) => {
@@ -530,8 +533,9 @@ export class KapServerHost {
         reject(new Error(L(`无法启动 kimi CLI: ${err.message}（未安装？运行 npm i -g @moonshot-ai/kimi-code）`, `Failed to launch the kimi CLI: ${err.message} (not installed? run npm i -g @moonshot-ai/kimi-code)`)));
       });
     }).catch((err) => {
-      if (this.child === child) this.child = undefined;
-      killEngineTree(child);
+      // 就绪行失败也必须成对清理（server + 看门狗），否则残留看门狗会把下一次
+      // 正常启动的 server 当成孤儿收掉。
+      this.disposeChild(child, 'ready-failed');
       throw err;
     });
 
@@ -541,22 +545,32 @@ export class KapServerHost {
     const origin = base!.replace(/\/+$/, '');
     const token = /token=([^&\s]+)/.exec(frag ?? '')?.[1] ?? readServerToken(home);
     if (!token) {
-      killEngineTree(child);
-      this.child = undefined;
+      this.disposeChild(child, 'token-missing');
       throw new Error(L('kimi web 已启动但拿不到 bearer token（server.token 缺失）', 'kimi web started but no bearer token (server.token missing)'));
     }
 
-    await this.waitHealthy(origin);
-    this.generation++;
-    this.info = { origin, token, gen: this.generation };
-    this.homeKey = home;
-    // 先回读现状（也是 hasResidualSecondary 的判据来源），再按形态自适应下发。
-    await this.refreshLiveSecondary(this.info);
-    if (this.secondaryModel) await this.patchSecondaryModel(this.info);
+    // 就绪段的健康检查/回读失败必须走同一出口 dispose：`this.child` 若仍指向活进程，
+    // 下一次 ensure() 会经实例注册表把自家 child 采纳成 external —— 那正是「升级被
+    // 外部实例永久挡住」的复发路径（R-03）。PATCH 自带 try/catch（只降级、不杀
+    // server；child 保留使自采纳守卫继续生效），不在此 catch 内。
+    let ready: KapServerInfo;
+    try {
+      await this.waitHealthy(origin);
+      this.generation++;
+      ready = { origin, token, gen: this.generation };
+      this.info = ready;
+      this.homeKey = home;
+      // 先回读现状（也是 hasResidualSecondary 的判据来源），再按形态自适应下发。
+      await this.refreshLiveSecondary(ready);
+      if (this.secondaryModel) await this.patchSecondaryModel(ready);
+    } catch (err) {
+      this.disposeChild(child, 'start-failed');
+      throw err;
+    }
     this.notifyOwnershipChange(); // 自有进程（配置可写）+ 残留态变化
 
     log.info('host.kap', 'kimi web ready', { origin, external: this.external });
-    return this.info;
+    return ready;
   }
 
   /** 发现并验证一个已在跑的实例；成功则采纳（external，不归我们杀）。
@@ -565,6 +579,10 @@ export class KapServerHost {
     if (!this.adoptExternal) return undefined;
     const inst = scanLiveInstance(home);
     if (!inst) return undefined;
+    // 自家 child 不得被采纳为 external：start() 在途（或历史失败残留）时注册表里
+    // 必然有它自己的记录，采纳它会把「自有进程」伪装成外部实例 —— 于是升级闸门
+    // 永久误挡，且配置写不进去（R-03）。
+    if (this.child && inst.pid === this.child.pid) return undefined;
     const token = readServerToken(home);
     if (!token) return undefined;
     const host = inst.host === '0.0.0.0' ? '127.0.0.1' : inst.host;
@@ -579,6 +597,8 @@ export class KapServerHost {
     this.info = { origin, token, gen: this.generation };
     this.homeKey = home;
     this.external = true;
+    // 记录采纳时的 pid：ghost block 的判据（见 adoptedExternal）。
+    this.externalPid = inst.pid;
 
     if (this.secondaryModel) {
       log.warn('host.kap', 'adopted external kimi web — secondary model config NOT applied', { origin });
@@ -729,11 +749,83 @@ export class KapServerHost {
     }
   }
 
-  private reset(): void {
+  /**
+   * 起父死看门狗（崩溃保护）：应用硬死 → stdin 断链立即触发，5s 轮询兜底。
+   *
+   * **fail-open**：身份读不到 / spawn 抛错 / 看门狗自己挂掉，一律只降级日志，
+   * 绝不影响 server（照抄 dsh 的「看门狗失败即 stop」会让引擎整体不可用，R-07）。
+   */
+  private attachWatchdog(child: ChildProcess): void {
+    const serverPid = child.pid;
+    if (!serverPid) return;
+    void identity(serverPid)
+      .then((id) => {
+        // 期间已换代/失败清理：不要再为旧 child 起看门狗（否则它会把下一个
+        // server 当成孤儿，或干脆看护一个已经死掉的目标）。
+        if (this.child !== child || !child.pid) return;
+        let wd: ChildProcess;
+        try {
+          wd = spawnParentWatchdog(child.pid, process.pid, id ? { serverIdentity: id } : undefined);
+        } catch {
+          log.error('host.kap', 'parent watchdog unavailable; crash protection degraded');
+          return;
+        }
+        this.watchdog = wd;
+        wd.once('error', () => {
+          if (this.watchdog !== wd) return; // 已主动收尾/换代：不是「保护失效」
+          this.watchdog = undefined;
+          log.error('host.kap', 'parent watchdog unavailable; crash protection degraded');
+        });
+        wd.once('exit', () => {
+          if (this.watchdog !== wd) return; // 正常 EOF 收尾（endWatchdog 主动放行）
+          this.watchdog = undefined;
+          if (this.child) log.warn('host.kap', 'parent watchdog exited; crash protection lost');
+        });
+      })
+      .catch(() => {
+        log.error('host.kap', 'parent watchdog unavailable; crash protection degraded');
+      });
+  }
+
+  /**
+   * 放走看门狗：**只** EOF stdin，让它自己收尾（必要时自行升级 SIGKILL）并退出。
+   *
+   * 绝不主动 SIGTERM/SIGKILL 看门狗 —— 那会在 server 之后立刻新造孤儿（R-06）。
+   * 幂等：重复调用无副作用。
+   */
+  private endWatchdog(reason: string): void {
+    const wd = this.watchdog;
+    this.watchdog = undefined;
+    if (!wd) return;
+    try {
+      wd.stdin?.end();
+    } catch (err) {
+      log.debug('host.kap', 'watchdog shutdown failed', {
+        reason,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /**
+   * 启动失败 / 主动停机的**唯一出口**（R-06）：先派发 server 停止，再让看门狗 EOF
+   * 收尾。顺序不可交换 —— 先收看门狗会让 server 失去最后的监护人。
+   *
+   * 幂等：同一个 child 重复调用只是再发一次树杀 + 重复 EOF（无副作用）。
+   */
+  private disposeChild(child: ChildProcess, reason: string): void {
+    killEngineTree(child);
+    // 只有它仍是当前 child 时才动当前看门狗；旧 child 的看门狗已随换代收尾，
+    // 这里再 EOF 会误关新 child 的监护人（W5-A2-07）。
+    if (this.child === child) this.reset(reason);
+  }
+
+  private reset(reason = 'reset'): void {
     this.child = undefined;
     this.info = undefined;
     this.homeKey = '';
     this.external = false;
+    this.externalPid = undefined;
     // server 已不在：liveSecondary 是「当前 server 的实际配置」，随之作废。
     // 保留会让「停掉外部实例」后仍谎报残留（该残留只属于那个已消失的进程）。
     this.liveSecondary = undefined;
@@ -748,14 +840,17 @@ export class KapServerHost {
     this.serverMetaForceInFlight = undefined;
 
     this.generation++;
+    // 看门狗最后收尾（reset 也由 disposeChild 调用，那里已先派发 server 停止）。
+    this.endWatchdog(reason);
   }
 
   stop(): void {
     const child = this.child;
     const external = this.external;
-    this.reset();
-    // 外来实例是用户的 — 只断开引用，绝不杀。
+    // 顺序：先停自有 server（外来实例是用户的 — 只断开引用，绝不杀），再 reset
+    // 放走看门狗。反过来会先让看门狗失去目标后又自己退出，留下没人管的 server。
     if (child && !external) killEngineTree(child);
+    this.reset();
   }
 }
 

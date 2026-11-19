@@ -1,5 +1,18 @@
 # 更新记录
 
+> 🆕 **2026-11-19 追加（引擎共享宿主崩溃孤儿自愈与升级放行链路收口 —— 父死看门狗 · POSIX「组首领已死」存量清扫 · 外部实例存活期 · 自采纳守卫，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 同日条目）**：用户贴 omp 升级失败卡片问含义，随后贴 kimi「`Update failed` — `An external instance of this engine is running (started outside this app) …`」追问「我重启过 cyberslots 了啊」「这是 cyberslots 的 bug 吗」。判据：**功能设计遗漏补齐**（闸门设计本身正确，漏的是「谁启的」这条归属链）——① 共享宿主只在 `before-quit` 清理，崩溃/强杀跳过，而 `orphanSweep.ts` 是 Windows-only（Linux 恒 `{ ran: false }`）；② `tryAdopt()` 只认 pid 存活，把自家孤儿当用户手启实例（`external = true`），重启即重新采纳；③ `adoptedExternal` 无存活期，真外部实例退出后闸门仍永久为真；④ `start()` 的 `waitHealthy`/回读/PATCH 失败只清 `this.child` 不杀进程，下次 `ensure()` 把自家 child 采纳成 external。（同轮 omp 19.0.0 升级失败属上游 npm 未发布平台包，本程序版本回读失败→自动回滚已正确生效，非本程序缺陷。）落地：
+> - **① 平台层父死看门狗（新增 `src/main/platform/parentWatchdog.ts`）**：dsh 看门狗原样下沉（stdin EOF 即时触发 + 5s 探活兜底 + 3s SIGKILL + Windows `taskkill /T /F`），新增可选 `serverIdentity`（Linux 杀前与补刀前复核 `/proc/<pid>/stat` starttime），不传则与旧实现逐字等价。
+> - **② 进程身份与安全终止原语（新增 `src/main/platform/processIdentity.ts`）**：`alive` / `identity` / `waitExit` / `terminate(pid, expectedIdentity, { group })`，身份漂移即放弃升级 SIGKILL。
+> - **③ 启动期存量清扫（新增 `src/main/platform/hostOrphanSweep.ts` + `runStartupHostOrphanSweep`）**：正向证明归属（`pgid !== pid` 且组首领已死/缺失、`tty_nr === 0`、uid 一致、cmdline 白名单、cwd 物理身份命中数据目录），**只单杀绝不组杀**、禁 `systemctl` 判活、3.5s 硬截止、日志只留 `{ pid, engine, pgid, action, elapsedMs }`；`src/main/index.ts` 在构造宿主前 await（外层 4s 上限，成功/失败/超时都只 log），不接单例锁决策。
+> - **④ 宿主接线（`src/main/engine/kimi/KapServerHost.ts` / `src/main/engine/opencode/OpencodeServerHost.ts`）**：spawn 后起看门狗、任何看门狗失败 fail-open；新增唯一失败出口 `disposeChild`（先停 server 再 EOF 放行看门狗，且只动当前代看门狗）；`stop()` 顺序固定。
+> - **⑤ kimi 采纳守卫**：`tryAdopt()` 拒绝自家 child；采纳记 `externalPid`，`adoptedExternal` 叠加 `alive` 判定（外部实例一死即解锁）。
+> - **⑥ 升级拒绝可诊断（`src/main/engine/engineCliUpdate.ts`）**：拒绝分支补 `log.warn`，文案中性化为「本次运行之外启动的实例（可能手动启动，也可能上次异常退出的残留）」，`code`/`reason` 不变。
+> - **⑦ dsh 复用平台件**：`dshHostRegistry` 身份/终止与 `DshServerHost` 看门狗改走平台层（`{ group: true }` 等语义逐字保留），旧 `dshParentWatchdog.ts` 及测试删除。
+> - **验证**：定向 8 文件 / **251 例全绿**（看门狗 6 / 进程身份 4 / 清扫 23 / kimi 宿主 34 / opencode 宿主 43 / dsh 台账 9 / dsh 宿主错误 6 / 升级 126）；`npm run typecheck` 四段 + 全链静态门禁在本任务改动状态下 exit 0；按契约 417 **未跑全量**。**待用户实测**：重建启动后日志应见 `orphan host swept`（`killed: 3`）→ Kimi 升级不再被 external-instance 挡住；硬杀应用 5s 内共享宿主自行退出；外部终端自起的 `kimi web` 仍被拒绝且不清扫。
+> - **行为口诀**：**「宿主必须有人看坟：EOF 立刻收、5s 兜底查、身份不符不补刀；清存量先证归属，只单杀不组杀；闸门要记 pid，进程一死就放行」**。
+>
+> 最后更新：2026-11-19（**引擎共享宿主崩溃孤儿自愈与升级放行链路收口** —— 平台层父死看门狗与进程身份原语 · POSIX「组首领已死」存量清扫（只单杀）· 宿主接线与 fail-open · 外部实例存活期与自采纳守卫 · 升级拒绝日志与中性文案 · dsh 复用平台件零行为变化 · 定向 251 例全绿，待用户实测）
+
 > 🆕 **2026-11-19 追加（桌面浅色暖色护眼主题整体重塑 —— 「暖白宣纸 × 暖云石」单调明度阶梯 · 三通道对称等差零黄气 · 附属窗口同期同源，视觉设计收口 · 契约 625，详见 [index.md](index.md) 与 [04-features/04-11-theme-window.md](04-features/04-11-theme-window.md) 同日条目）**：用户在浅色主题下连提两轮 —— 先「黄色主题要好好设计一下，做好了很优雅很护眼，做不好就一片土黄，现在觉得左侧太黄了」，首轮结果出来后再附全屏截图「一片黄啊」。判据：**视觉设计收口**（首轮只在原「暖黄米调」框架内压黄度：`R - B` 由 `15~27` 收到 `5~14`，根因未治）——① 各级表面 `G - B` 达 `R - G` 的 2.5~3 倍，sRGB 转 CIELAB 后红绿轴 `a*` 转负、色相滑入 `h ≈ 94°` 绿黄区；② 全阶没有近白基准，整屏像套了一层黄膜；③ 主阅读纸张与侧栏画布明度仅差 `1.06:1`，256px 会话栏与主对话区融成一片。落地：
 > - **① 色彩学硬约束（`src/renderer/src/styles/index.css` `:root`）** —— 八档表面严格保持三通道对称等差 `R - G === G - B` 且 `R - B ∈ [2, 6]`（锁定 `a* > 0`、`h ≈ 74.8°` 暖云石调、`C* ≤ 1.89`，黄度较首轮再降约七成）：`--bg-input` / `--seg-pill-bg` `#fefdfc` → `--bg` `#fcfbfa` → `--bg-panel` `#f6f4f2` / `--bg-canvas` `#f2f0ee` → `--bg-hover` `#eceae8` → `--seg-track-bg` `#e6e3e0` → `--line` `#e2dfdc` → `--bg-active` `#dbd8d5`；`--accent-soft` `#f4eee1`。
 > - **② 明度层次重排** —— 主阅读纸张 ↔ 侧栏画布拉开 `1.100:1`（首轮仅 `1.06:1`），左上 `20px` 圆角与侧栏整列边界分明；选中态 ↔ 画布 `1.249:1`（守 `≥1.2:1`）、分段滑块 ↔ 轨道 `1.258:1`（守 `≥1.15:1`）、`--ink` `11.86:1` / `--ink-faint` 占位符 `5.23:1` 均守既有对比度口径。

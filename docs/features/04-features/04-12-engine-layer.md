@@ -1,5 +1,34 @@
 # 4.12 引擎层
 
+## 引擎共享宿主崩溃孤儿自愈与升级放行链路收口：父死看门狗 · POSIX「组首领已死」存量清扫 · 外部实例存活期 · 自采纳守卫（2026-11-19，功能设计遗漏补齐）
+
+**背景**：用户贴 kimi 引擎卡「`Update failed` — `An external instance of this engine is running (started outside this app). Upgrading would replace the files it is using — close it first.`」，并追问「我重启过 cyberslots 了啊」「这是 cyberslots 的 bug 吗」。现场取证（`main-*.jsonl` + `/proc`）：`kimi-code` 与两只 `opencode serve` 已存活 21 小时以上、`ppid` 变成 systemd、cgroup 仍是**上一次**应用实例的 `app-cyberslots-<旧 pid>.scope`；当前实例启动日志 `adopted external kimi web` —— 也就是「重启 → 重新采纳同一个孤儿」。
+
+**判据**：**功能设计遗漏补齐**。升级前的外部实例闸门本身正确（有活 server 时替换 npm 包文件确实会把它正在跑的程序撤走），漏的是「谁启的」这条归属链，四处一起导致「自家残留被永久当成用户手启实例、用户重启也解不开」：
+
+1. **退出清理只规划了正常路径** —— 共享宿主只在 `before-quit`（`src/main/index.ts` 的 `opencodeHost?.stop()` / `kapHost?.stop()` / `dshHost?.stop()`）清理；崩溃、SIGKILL、开发态硬重启都跳过，而 `src/main/orphanSweep.ts` 的孤儿清扫是 **Windows-only**（`if (process.platform !== 'win32') return { ran: false, killed: 0 }`，故每次启动只写 `pre-sweep did not run`）。对照：dsh 早有父死看门狗（`dshParentWatchdog`），kimi / opencode 没有 —— 同族能力只铺了一家。
+2. **采纳判据只认「pid 存活」，不认「谁启的」** —— `KapServerHost.tryAdopt()` 扫实例注册表 `<home>/server/instances/*.json` 的 `pid` + healthz，成立即 `external = true`，注册表无启动方身份，无法与用户手启的 `kimi web` 区分。
+3. **外部实例闸门无存活期** —— `engineCliUpdate` 在破坏性阶段前按 `kapHost.adoptedExternal` 拒绝，而该标志一旦置位没有存活判定：真外部实例退出后闸门仍永久为真（与「残留永久钉死」同型的第二处）。
+4. **自采纳第二条复发路** —— `start()` 的 `waitHealthy` / 回读 / PATCH 失败分支只把 `this.child` 置 `undefined` 而不杀进程，下一次 `ensure()` 就经注册表把**自家 child** 采纳成 external。
+
+**落地（七块）**：
+
+- **① 平台层父死看门狗（新增 `src/main/platform/parentWatchdog.ts`）** —— 从 `engine/dsh/dshParentWatchdog` 原样下沉（脚本正文、5s 周期、stdin EOF、`ELECTRON_RUN_AS_NODE`、POSIX 组杀回退、Windows `taskkill /T /F` 逐字保留），导出 `PARENT_WATCHDOG_SCRIPT` / `spawnParentWatchdog(serverPid, ownerPid, opts?)`。新增能力全部**可选**：`opts.serverIdentity` 非空时，Linux 在杀 server 前**与 3s 后的 SIGKILL 补刀前**都复核 `/proc/<pid>/stat` 的 starttime（读不到或不匹配即不杀，防 PID 复用误杀）；**不传则 spawn argv 与旧实现完全一致**，dsh 零行为变化。
+- **② 进程身份与安全终止原语（新增 `src/main/platform/processIdentity.ts`）** —— 从 `dshHostRegistry` 下沉 `alive`（EPERM 保守判活）/ `identity`（Linux `/proc/<pid>/stat` starttime、Windows PowerShell `CreationDate`、其它 POSIX `ps -o lstart=`）/ `waitExit` / `terminate`，`terminate` 新增 `{ group }` 选项（**默认 `true` 保持 dsh 现状**；存量清扫一律 `{ group: false }` 只单杀）。语义钉死：身份漂移或身份读不到即放弃，绝不把新进程当旧目标补刀。
+- **③ 启动期存量清扫（新增 `src/main/platform/hostOrphanSweep.ts`）** —— 纯判据 `planHostOrphanSweep` 逐条**正向证明归属**才入选：`pgid !== pid`（托管 spawn 不带 `detached`，组长不可能是自家形态）→ `/proc/<pgid>` 不存在或首领为僵尸（**禁止用 `systemctl` 判 scope 存活**：实测 leader 死亡 21 小时后 scope 仍 `active`，同 scope 还混着用户自己的进程）→ 自身非僵尸 → `tty_nr === 0`（挡住用户在内置终端里自启的实例）→ uid 与本进程一致 → cmdline 白名单（kimi：`kimi-code` 或 `main.mjs` + `web`；opencode：`opencode` + `serve` + `--hostname 127.0.0.1`）→ cwd 物理身份（`canonicalPathKey`）命中对应数据目录。执行侧**只单杀**（绝不 `kill(-pid)`、绝不按 scope 整组杀）、组首领读不到时用 `ports.alive(pgid)` 区分「不存在」与「读不到」（后者保守不杀）、`terminate` 后按真实存活记 `killed`/`blocked`（不谎报）、3.5s 硬截止后不再发信号、日志只记 `{ pid, engine, pgid, action, elapsedMs }`。`runStartupHostOrphanSweep` 再包 4s 等待上限（成功/失败/超时都只 log，`finally` 清定时器），`src/main/index.ts` 在**构造任何宿主之前** await 一行；非 Linux 直接 `{ ran: false, reason: 'unsupported' }`，且**不接入**单例锁决策（`orphanSweep.ts` 一行未改）。
+- **④ kimi / opencode 宿主接线（`src/main/engine/kimi/KapServerHost.ts` / `src/main/engine/opencode/OpencodeServerHost.ts`）** —— spawn 后异步取 server 身份并起看门狗；看门狗 `spawn` 抛错 / `error` / 提前退出一律 **fail-open**（只降级留痕，绝不杀健康 server，引擎不因「保护装不上」而不可用）；新增唯一失败出口 `disposeChild(child, reason)`：先 `killEngineTree(child)` 派发停止、再 `stdin.end()` 放行看门狗，且**只在「仍是当前 child」时动当前代看门狗**（旧代迟到 exit 不会误关新代监护人）；`waitHealthy` + 回读 + PATCH 整段纳入 try/catch 统一走该出口；`stop()` 顺序固定为**先停自有 server 再 EOF 放行看门狗**（反过来会让 server 失去最后监护人再自行退出，等于新造孤儿）；`endWatchdog` 只 `stdin.end()`，绝不主动 SIGTERM/SIGKILL 看门狗（会砍掉它的 3s 升级窗口）。spawn 参数、env、端口、PATCH 语义、`detached` 一律未动。
+- **⑤ kimi 采纳守卫与闸门存活期（同文件）** —— `tryAdopt()` 开头拒绝自家 child（注册表里指向 `this.child.pid` 的记录不再被采纳为 external）；采纳成功时记 `externalPid`；`get adoptedExternal()` 改为 `external && externalPid !== undefined && alive(externalPid)` —— 真外部实例退出即解锁升级闸门；`reset()` 一并清 `externalPid`。`ensure()` / `confirmAlive()` 对 external 的既有行为（healthz 轻确认、只断引用不杀）保持不变。
+- **⑥ 升级拒绝可诊断（`src/main/engine/engineCliUpdate.ts`）** —— 外部实例拒绝分支补 `log.warn('engine.update', 'upgrade blocked: external host instance', { engine, from, to })`（此前该分支零日志，只能靠用户复述）；文案中性化为「该引擎有一个在本次运行之外启动的实例正在运行（可能是你手动启动的，也可能是上次异常退出的残留）」，`code: 'busy'` / `reason: 'external-instance'` 与停机前置顺序均不变（该分支不产生任何文件变更）。
+- **⑦ dsh 复用平台件（零行为变化）** —— `engine/dsh/dshHostRegistry.ts` 的 `alive`/`identity`/`waitExit`/`terminate` 改为从 `platform/processIdentity` 导入（`terminate` 走 `{ group: true }`；`lastIndexOf(')')` 解析、3s 宽限、10s 上限、EPERM 判活逐字保留），`DshServerHost` 的 `spawnDshParentWatchdog` 改从平台层别名导入，旧 `engine/dsh/dshParentWatchdog.ts` 与其测试删除（用例迁移到 `src/main/platform/parentWatchdog.test.ts`）。
+
+**关键文件**：`src/main/platform/{parentWatchdog,processIdentity,hostOrphanSweep}.ts`、`src/main/index.ts`、`src/main/engine/kimi/KapServerHost.ts`、`src/main/engine/opencode/OpencodeServerHost.ts`、`src/main/engine/dsh/{DshServerHost,dshHostRegistry}.ts`、`src/main/engine/engineCliUpdate.ts`；测试 `src/main/platform/{parentWatchdog,processIdentity,hostOrphanSweep}.test.ts`、`src/main/engine/kimi/KapServerHost.test.ts`、`src/main/engine/opencode/OpencodeServerHost.test.ts`、`src/main/engine/engineCliUpdate.test.ts`、`src/main/engine/dsh/dshHostRegistry.test.ts`。
+
+**验证**：定向 8 文件 / **251 例全绿**（`parentWatchdog` 6 · `processIdentity` 4 · `hostOrphanSweep` 23 · `KapServerHost` 34 · `OpencodeServerHost` 43 · `dshHostRegistry` 9 · `DshServerHost.error` 6 · `engineCliUpdate` 126）。真进程用例覆盖：EOF 断链杀树、owner 被 SIGKILL 后 PID 探活回收、**server 非组长时回退单杀**（同组兄弟进程仍存活，组杀退化必红）、server 忽略 SIGTERM 时 3s 后被 SIGKILL、**身份不匹配时不杀**。`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）在本任务改动状态下 exit 0；按契约 417 **未跑全量** `test:full`。**待用户实测**：重建后启动 → 日志应见 `app.startup / orphan host swept` 与 `orphan host sweep done { killed: 3 }`（同时用户自己的同 scope 进程不受影响）→ 设置 › 引擎 › Kimi 点升级不再被 external-instance 挡住；硬杀应用后 5s 内共享宿主应自行退出；在外部终端自起的 `kimi web` 仍应被识别为外部实例拒绝、且**不被清扫**。
+
+**边界（明确不修，登记后续单）**：Windows 存量 kimi web 残留（无 POSIX 那套归属判据可用）、Windows 既有 PowerShell 清扫对终端自启 opencode 的既有误杀面、opencode 的 pty daemon 孙进程残留、升级窗口内重新 spawn 宿主、三个无消费者的共享宿主生命周期端口（`sharedHostLifecycle` / `stopSharedHostForUpdate` / `isSharedHostRunning`）、`docs/agents` 旧路径与 `scripts/test-platform.mjs` 清单更新；`docs/agents/engine.md` 的 626 号契约因该文件体积预算已到顶（149773 / 149804，仅余 31 字节）未沉淀，本轮不变式由上述三个测试文件守。
+
+**行为口诀**：**「宿主必须有人看坟：EOF 立刻收、5s 兜底查、身份不符不补刀；清存量先证归属，只单杀不组杀；闸门要记 pid，进程一死就放行」**。
+
 ## 全引擎多回合隔离与 `background` 场景门禁收口：K2 多自发回合分槽 · K3 按回合独立用账 · K7 出生回合锁定 · 收尾不再覆写终态 · 声明式 `scenarioLifecycle`（2026-11-18，门禁与机制设计遗漏补齐 + 纯 bug 修复）
 
 **背景**：`kimi` 在 2.6.2 已把「重叠回合 / 后台续跑」按 `localTurn` 分槽并加上运行时 `session.status.activity-after-idle` 不变量，但同一套语义没有推广到其余 7 引擎（`codex` / `opencode` / `dsh` / `claude` / `omp` / `antigravity` / `pi`），录制端也只对 `kimi` 检查后台续跑生命周期。用户追问「其他引擎该怎么做」「后台任务与对话状态识别、费用统计该怎么加固」后，先由只读架构审核逐条挑刺，再按「共用内核泛化 → 单引擎收尾 → 门禁数据化」三层落地。

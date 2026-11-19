@@ -29,6 +29,8 @@ import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { EngineStartError } from '../engineError';
 import { log } from '../../log/logger';
+import { spawnParentWatchdog } from '../../platform/parentWatchdog';
+import { identity } from '../../platform/processIdentity';
 import { findFreePort } from '../../util/net';
 import { resolveOpencodeCli, rejectNonV2, probeOpencodeVersion } from './resolveOpencode';
 import { opencodeFetchWithTimeout, opencodeFetchWithTimeoutBody } from './opencodeHttp';
@@ -71,6 +73,8 @@ type Json = Record<string, unknown>;
 
 export class OpencodeServerHost {
   private child: ChildProcess | undefined;
+  /** 父死看门狗（应用硬死时由它收掉 serve，契约 133）。 */
+  private watchdog: ChildProcess | undefined;
   private baseUrl = '';
   private password = '';
   /** server 代次 — 每次进程更替 +1；catalog 缓存与 SSE 订阅据此失效。 */
@@ -277,6 +281,7 @@ export class OpencodeServerHost {
     this.child = child;
     this.stderrTail.length = 0;
     log.info('host.opencode', 'serve spawned', { command: spec.command, port, pid: child.pid });
+    this.attachWatchdog(child);
 
     child.stderr!.setEncoding('utf8');
     child.stderr!.on('data', (d: string) => {
@@ -293,6 +298,8 @@ export class OpencodeServerHost {
         this.baseUrl = '';
         this.generation++;
         for (const fn of [...this.exitListeners]) fn();
+        // 目标已死：放走看门狗（否则它要等 5s 轮询才发现，白占一个进程）。
+        this.endWatchdog('exit');
       }
     });
 
@@ -321,16 +328,20 @@ export class OpencodeServerHost {
         reject(new Error(L(`无法启动 opencode CLI: ${err.message}（未安装？运行 npm i -g @opencode/cli）`, `Failed to launch the opencode CLI: ${err.message} (not installed? run npm i -g @opencode/cli)`)));
       });
     }).catch((err) => {
-      if (this.child === child) {
-        this.child = undefined;
-        this.baseUrl = '';
-      }
-      killEngineTree(child);
+      // 失败也必须成对清理：留下看门狗会把下一次正常启动的 serve 当成孤儿收掉。
+      this.disposeChild(child, 'ready-failed');
       throw err;
     });
 
     // `/api/info` 双确认（就绪行之后通常立即通过）。
-    await this.waitHealthy(url);
+    try {
+      await this.waitHealthy(url);
+    } catch (err) {
+      // 健康检查失败 = 启动失败：server + 看门狗成对清掉，绝不留 `this.child`
+      // 指向一个不可用进程（否则 running=true，下一次 ensure 直接返回坏地址）。
+      this.disposeChild(child, 'healthcheck-failed');
+      throw err;
+    }
     this.baseUrl = url;
     log.info('host.opencode', 'serve ready', { url });
 
@@ -704,18 +715,85 @@ export class OpencodeServerHost {
     }
   }
 
+  /**
+   * 起父死看门狗（崩溃保护）。**fail-open**：身份读不到 / spawn 抛错 / 看门狗
+   * 自己挂掉，一律只降级日志，绝不影响 serve（R-07）。
+   */
+  private attachWatchdog(child: ChildProcess): void {
+    const serverPid = child.pid;
+    if (!serverPid) return;
+    void identity(serverPid)
+      .then((id) => {
+        if (this.child !== child || !child.pid) return; // 期间已换代/清理
+        let wd: ChildProcess;
+        try {
+          wd = spawnParentWatchdog(child.pid, process.pid, id ? { serverIdentity: id } : undefined);
+        } catch {
+          log.error('host.opencode', 'parent watchdog unavailable; crash protection degraded');
+          return;
+        }
+        this.watchdog = wd;
+        wd.once('error', () => {
+          if (this.watchdog !== wd) return; // 已主动收尾/换代：不是「保护失效」
+          this.watchdog = undefined;
+          log.error('host.opencode', 'parent watchdog unavailable; crash protection degraded');
+        });
+        wd.once('exit', () => {
+          if (this.watchdog !== wd) return; // 正常 EOF 收尾（endWatchdog 主动放行）
+          this.watchdog = undefined;
+          if (this.child) log.warn('host.opencode', 'parent watchdog exited; crash protection lost');
+        });
+      })
+      .catch(() => {
+        log.error('host.opencode', 'parent watchdog unavailable; crash protection degraded');
+      });
+  }
+
+  /**
+   * 放走看门狗：**只** EOF stdin，让它自己收尾（必要时自行升级 SIGKILL）并退出。
+   * 绝不主动 SIGTERM/SIGKILL 看门狗 —— 那会在 serve 之后立刻新造孤儿（R-06）。
+   */
+  private endWatchdog(reason: string): void {
+    const wd = this.watchdog;
+    this.watchdog = undefined;
+    if (!wd) return;
+    try {
+      wd.stdin?.end();
+    } catch (err) {
+      log.debug('host.opencode', 'watchdog shutdown failed', {
+        reason,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /**
+   * 启动失败的**唯一出口**：先派发 server 停止，再让看门狗 EOF 收尾（顺序不可
+   * 交换 —— 先收看门狗会让 serve 失去最后的监护人）。幂等。
+   */
+  private disposeChild(child: ChildProcess, reason: string): void {
+    killEngineTree(child);
+    // 旧 child 的看门狗已随换代收尾；这里再 EOF 会误关新 child 的监护人。
+    if (this.child !== child) return;
+    this.child = undefined;
+    this.baseUrl = '';
+    this.endWatchdog(reason);
+  }
+
   stop(): void {
     const child = this.child;
+    // 先停自有 server，再放走看门狗（顺序不可交换，见 disposeChild）。
+    if (child) killEngineTree(child);
     this.child = undefined;
     this.baseUrl = '';
 
     this.generation++;
     if (child) {
-      killEngineTree(child);
       // 主动停机也通知监听者（后续 child exit 事件因 child 已换不会重复
       // 广播）—— 正在等回合的 adapter 据此结束等待，避免队列永久卡死。
       for (const fn of [...this.exitListeners]) fn();
     }
+    this.endWatchdog('stop');
   }
 }
 

@@ -244,6 +244,13 @@ async function runEngineCliUpdateCore(
 
     method = plan.method;
     if (deps.gate.externalRunning?.(engine) === true) {
+      // 拒绝分支留痕：用户看到的「外部实例」可能不是他自己起的，而是上次异常退出
+      // 留下的孤儿宿主（自愈链未覆盖时的残留）。没有这条日志，只能靠用户复述。
+      log.warn('engine.update', 'upgrade blocked: external host instance', {
+        engine,
+        from: plan.from,
+        to: plan.to,
+      });
       return {
         ok: false,
         engine,
@@ -252,8 +259,8 @@ async function runEngineCliUpdateCore(
         code: 'busy',
         reason: 'external-instance',
         message: L(
-          '该引擎有一个你手动启动的外部实例正在运行，升级会替换它正在用的程序文件。请先关闭该实例再升级。',
-          'An external instance of this engine is running (started outside this app). Upgrading would replace the files it is using — close it first.',
+          '该引擎有一个在本次运行之外启动的实例正在运行（可能是你手动启动的，也可能是上次异常退出的残留）。升级会替换它正在用的程序文件，请先关闭该实例再升级。',
+          'An instance of this engine started outside this run is still running (it may be one you started yourself, or a leftover from an abnormal exit). Upgrading would replace the files it is using — close it first.',
         ),
       };
     }
