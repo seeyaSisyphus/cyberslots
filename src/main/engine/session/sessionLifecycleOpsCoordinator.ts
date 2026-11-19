@@ -869,6 +869,12 @@ export class SessionLifecycleOpsCoordinator {
     return run;
   }
 
+  /** 销毁广播已越过全部同步清理；监听者立即投递下一条时不再撞 closing 闸门。 */
+  private releaseClosingForDestroyedBroadcast(sessionId: string): void {
+    this.host.closingSessions.delete(sessionId);
+    this.host.closingInFlight.delete(sessionId);
+  }
+
   private async closeSession(sessionId: string, s: LiveSession): Promise<void> {
     this.host.checkpointInFlightUsage(sessionId, s.adapter);
     s.closedByUser = true;
@@ -911,6 +917,7 @@ export class SessionLifecycleOpsCoordinator {
     }
     await this.host.messageStore.evict(sessionId).catch(() => undefined);
     if (!handovering) {
+      this.releaseClosingForDestroyedBroadcast(sessionId);
       this.host.emitLocal(sessionId, { type: 'session.status', status: 'closed', detail: 'destroyed' });
       this.host.queueCoordinator?.onSessionClosed(sessionId);
       this.host.onSessionClosed(sessionId);
