@@ -36,7 +36,7 @@ export const en: MobileTranslations = {
   // Home Page
   tabSessions: 'Sessions',
   tabApprovals: 'Approvals',
-  tabCrons: 'Crons',
+  tabCrons: 'Automations',
   tabUsage: 'Usage',
   newChat: 'New Chat',
   newWorkspace: 'New Workspace',
