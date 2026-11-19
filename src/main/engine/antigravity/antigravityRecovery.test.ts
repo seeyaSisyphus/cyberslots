@@ -38,7 +38,7 @@ describe('AntigravityRecovery · 受控切号与同会话续跑', () => {
     recovery.observe('s', quotaError);
     recovery.observe('s', quotaEnded);
     await recovery.pending('s');
-    expect(host.findFailover).toHaveBeenCalledWith(1, 'gemini-3.8-flash-low');
+    expect(host.findFailover).toHaveBeenCalledWith(1, 'gemini-3.8-flash-low', { sessionId: 's' });
     expect(host.handover).toHaveBeenCalledWith('s', 2, true);
     expect(host.resume).toHaveBeenCalledWith('s', '修复登录', ['image.png'], 'low');
     expect(host.announce).toHaveBeenCalledOnce();
@@ -397,7 +397,10 @@ describe('AntigravityRecovery · pendingOutcome / isHandovering / activateSlot',
     await recovery.pending('s');
 
     expect(noteModelUnavailable).toHaveBeenCalledWith(1, 'gemini-4-hydrogen');
-    expect(host.findFailover).toHaveBeenCalledWith(1, 'gemini-4-hydrogen', { reason: 'model-unavailable' });
+    expect(host.findFailover).toHaveBeenCalledWith(1, 'gemini-4-hydrogen', {
+      reason: 'model-unavailable',
+      sessionId: 's',
+    });
     expect(host.handover).toHaveBeenCalledWith('s', 3, true);
     expect(host.resume).toHaveBeenCalledWith('s', '继续架构优化', undefined, 'xhigh');
     expect(String(vi.mocked(host.announce).mock.calls[0]?.[1] ?? '')).toContain('gemini-4-hydrogen');
@@ -429,7 +432,10 @@ describe('AntigravityRecovery · pendingOutcome / isHandovering / activateSlot',
     );
     const ok = await recovery.recoverModelUnavailableBeforeTurn('s');
     expect(ok).toBe(true);
-    expect(host.findFailover).toHaveBeenCalledWith(5, 'gemini-4-hydrogen', { reason: 'model-unavailable' });
+    expect(host.findFailover).toHaveBeenCalledWith(5, 'gemini-4-hydrogen', {
+      reason: 'model-unavailable',
+      sessionId: 's',
+    });
     expect(host.handover).toHaveBeenCalledWith('s', 2, false);
     expect(host.resume).not.toHaveBeenCalled();
   });
@@ -530,7 +536,7 @@ describe('AntigravityRecovery · pendingOutcome / isHandovering / activateSlot',
     recovery.observe('s', { ...quotaEnded, turnId: 3 });
     await recovery.pending('s');
 
-    expect(host.findFailover).toHaveBeenCalledWith(7, 'gemini-4-hydrogen');
+    expect(host.findFailover).toHaveBeenCalledWith(7, 'gemini-4-hydrogen', { sessionId: 's' });
     expect(host.handover).toHaveBeenCalledWith('s', 8, false);
     expect(host.resume).toHaveBeenCalledWith('s', '继续', undefined, 'xhigh');
     expect(host.announce).toHaveBeenCalledOnce();
@@ -560,5 +566,132 @@ describe('AntigravityRecovery · pendingOutcome / isHandovering / activateSlot',
     cron.recovery.observe('s-cron-bg', { ...quotaEnded, turnId: 3 });
     await cron.recovery.pending('s-cron-bg');
     expect(cron.host.markRestricted).toHaveBeenCalledWith(1);
+  });
+});
+
+describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交接', () => {
+  it('observe() 仅在真实成功回合调用 markSlotChannelHealthy，配额失败同步调用 noteQuotaSuspect', () => {
+    const markSlotChannelHealthy = vi.fn();
+    const noteQuotaSuspect = vi.fn();
+    const { recovery } = harness(
+      { kind: 'switch', slot: 2 },
+      {
+        session: vi.fn(() => ({ slot: 3 as const, modelId: 'claude-sonnet-4-6' })),
+        autoSwitchEnabled: vi.fn(() => false),
+        markSlotChannelHealthy,
+        noteQuotaSuspect,
+      },
+    );
+
+    // 1) 无统计无用量的空 background（如压缩回合）不标健康
+    recovery.observe('s', { type: 'turn.started', turnId: 1 });
+    recovery.observe('s', { type: 'turn.ended', turnId: 1, stopReason: 'background' });
+    expect(markSlotChannelHealthy).not.toHaveBeenCalled();
+
+    // 2) 带 showStats: true 的 background 成功回合标健康（优先使用 resolvedModel）
+    recovery.observe('s', { type: 'turn.started', turnId: 2 });
+    recovery.observe('s', {
+      type: 'turn.ended',
+      turnId: 2,
+      stopReason: 'background',
+      showStats: true,
+      resolvedModel: 'claude-opus-4-6',
+    });
+    expect(markSlotChannelHealthy).toHaveBeenCalledWith(3, 'claude-opus-4-6');
+
+    // 3) end_turn 带非零 usage 正常回合标健康；userStopped 不标健康
+    markSlotChannelHealthy.mockClear();
+    recovery.observe('s', { type: 'turn.started', turnId: 3 });
+    recovery.observe('s', {
+      type: 'turn.ended',
+      turnId: 3,
+      stopReason: 'end_turn',
+      usage: { inputTokens: 10, outputTokens: 20 },
+    });
+    expect(markSlotChannelHealthy).toHaveBeenCalledWith(3, 'claude-sonnet-4-6');
+
+    markSlotChannelHealthy.mockClear();
+    recovery.observe('s', { type: 'turn.started', turnId: 4 });
+    recovery.observe('s', { type: 'turn.ended', turnId: 4, stopReason: 'end_turn', userStopped: true });
+    expect(markSlotChannelHealthy).not.toHaveBeenCalled();
+
+    // 4) 同 turnId 先收到 error 后非 error 收尾不标健康
+    recovery.observe('s', { type: 'turn.started', turnId: 5 });
+    recovery.observe('s', { type: 'error', turnId: 5, source: 'provider', message: 'boom' });
+    recovery.observe('s', { type: 'turn.ended', turnId: 5, stopReason: 'end_turn' });
+    expect(markSlotChannelHealthy).not.toHaveBeenCalled();
+
+    // 5) 配额耗尽报错即使 autoSwitchEnabled=false 也在 error 事件到达时立即调用 noteQuotaSuspect（不依赖 turn.ended）
+    recovery.observe('s', { type: 'turn.started', turnId: 6 });
+    recovery.observe('s', { ...quotaError, turnId: 6 });
+    expect(noteQuotaSuspect).toHaveBeenCalledTimes(1);
+    expect(noteQuotaSuspect).toHaveBeenCalledWith(3, 'claude-sonnet-4-6');
+    // 随后即使 userStopped=true 提前返回，前序 error 已经完成了疑似打点
+    recovery.observe('s', { type: 'turn.ended', turnId: 6, stopReason: 'error', userStopped: true });
+    expect(noteQuotaSuspect).toHaveBeenCalledTimes(1);
+
+    // 6) turn.ended 携带 resolvedModel 时补充精化打点
+    noteQuotaSuspect.mockClear();
+    recovery.observe('s', { type: 'turn.started', turnId: 7 });
+    recovery.observe('s', { ...quotaError, turnId: 7 });
+    expect(noteQuotaSuspect).toHaveBeenCalledWith(3, 'claude-sonnet-4-6');
+    recovery.observe('s', { ...quotaEnded, turnId: 7, resolvedModel: 'claude-opus-4-6' });
+    expect(noteQuotaSuspect).toHaveBeenLastCalledWith(3, 'claude-opus-4-6');
+  });
+
+  it('recoverCooledSlotBeforeTurn 遵循全部门禁、handovering/pending 锁与 skipSeed/公告契约', async () => {
+    const activeHints = [{ sessionId: 'other', slot: 2 as const, modelId: 'gemini-3-flash' }];
+    let releaseHandover!: () => void;
+    const handoverGate = new Promise<void>((r) => { releaseHandover = r; });
+    const pickPreTurnFailover = vi.fn(() => ({
+      kind: 'switch' as const,
+      fromSlot: 1 as const,
+      toSlot: 2 as const,
+      reason: 'cached-quota' as const,
+    }));
+    const handover = vi.fn(async () => { await handoverGate; });
+    const { host, recovery } = harness(undefined, {
+      session: vi.fn(() => ({ slot: 1 as const, modelId: 'gemini-3-flash' })),
+      pickPreTurnFailover,
+      handover,
+      activeSessions: () => activeHints,
+    });
+
+    // 1) skipSeed: true → activateSlot:false, skipSeed:true，不发公告，且执行期 isHandovering=true 且纳入 pending()
+    const p1 = recovery.recoverCooledSlotBeforeTurn('s', { replayOriginal: false, skipSeed: true });
+    expect(recovery.isHandovering('s')).toBe(true);
+    const pendingDuringPreTurn = recovery.pending('s');
+    expect(pendingDuringPreTurn).toBeInstanceOf(Promise);
+    releaseHandover();
+    await expect(pendingDuringPreTurn).resolves.toBeUndefined();
+    await expect(p1).resolves.toBe(true);
+    expect(recovery.isHandovering('s')).toBe(false);
+    expect(recovery.pending('s')).toBeUndefined();
+    expect(pickPreTurnFailover).toHaveBeenCalledWith(1, 'gemini-3-flash', {
+      sessionId: 's',
+      activeSessions: activeHints,
+    });
+    expect(handover).toHaveBeenCalledWith('s', 2, false, { activateSlot: false, skipSeed: true });
+    expect(host.announce).not.toHaveBeenCalled();
+
+    // 2) skipSeed: false 且 announce 失败 → 仍返回 true 且不回滚，公告内容为非告警式事实提示
+    handover.mockResolvedValue(undefined);
+    vi.mocked(host.announce).mockRejectedValueOnce(new Error('announce failed'));
+    await expect(
+      recovery.recoverCooledSlotBeforeTurn('s', { replayOriginal: true, skipSeed: false, modelId: 'claude-sonnet-4-6' }),
+    ).resolves.toBe(true);
+    expect(handover).toHaveBeenLastCalledWith('s', 2, true, { activateSlot: false, skipSeed: false });
+    expect(String(vi.mocked(host.announce).mock.calls[0]?.[1] ?? '')).toContain('仍在额度冷却中');
+
+    // 3) unattendedAuto / autoSwitchEnabled=false / stay 门禁拦截
+    recovery.notePrompt('s-cron', { text: 'cron', unattendedAuto: true });
+    await expect(recovery.recoverCooledSlotBeforeTurn('s-cron', { replayOriginal: false, skipSeed: true })).resolves.toBe(false);
+
+    vi.mocked(host.autoSwitchEnabled).mockReturnValue(false);
+    await expect(recovery.recoverCooledSlotBeforeTurn('s', { replayOriginal: false, skipSeed: true })).resolves.toBe(false);
+
+    vi.mocked(host.autoSwitchEnabled).mockReturnValue(true);
+    pickPreTurnFailover.mockReturnValueOnce({ kind: 'stay' } as never);
+    await expect(recovery.recoverCooledSlotBeforeTurn('s', { replayOriginal: false, skipSeed: true })).resolves.toBe(false);
   });
 });

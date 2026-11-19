@@ -77,6 +77,7 @@ const DEFAULTS: AppSettings = {
   workspaces: [],
   opencodeHiddenModels: [],
   ompHiddenModels: [],
+  piHiddenModels: [],
   engineOrder: [...ENGINE_IDS],
   engineTurnTimeoutMin: 30,
   engineWireRuntime: false,
@@ -346,6 +347,9 @@ function migrate(stored: Record<string, unknown>): AppSettings {
       : [],
     ompHiddenModels: Array.isArray(s.ompHiddenModels)
       ? s.ompHiddenModels.filter((x): x is string => typeof x === 'string')
+      : [],
+    piHiddenModels: Array.isArray(s.piHiddenModels)
+      ? s.piHiddenModels.filter((x): x is string => typeof x === 'string')
       : [],
     engineOrder: sanitizeEngineOrder(s.engineOrder, ENGINE_IDS),
       subagentRoles: sanitizeSubagentRoles(s.subagentRoles, ENGINE_IDS),

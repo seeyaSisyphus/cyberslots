@@ -5,7 +5,13 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { TURN_RETRY_TEXT } from '../turnRetry';
-import type { AntigravityFailoverContext, AntigravityFailoverResult } from '../../providers/antigravity/ports';
+import type {
+  AntigravityActiveSessionHint,
+  AntigravityFailoverContext,
+  AntigravityFailoverResult,
+  AntigravityPreTurnContext,
+  AntigravityPreTurnDecision,
+} from '../../providers/antigravity/ports';
 
 interface Attempt {
   text: string;
@@ -35,6 +41,14 @@ export interface AntigravityRecoveryHost {
     modelId: string,
     context?: AntigravityFailoverContext,
   ): Promise<AntigravityFailoverResult>;
+  pickPreTurnFailover?: (
+    current: AntigravityAccountSlotId | undefined,
+    modelId: string,
+    context?: AntigravityPreTurnContext,
+  ) => AntigravityPreTurnDecision;
+  markSlotChannelHealthy?: (slot: AntigravityAccountSlotId, modelId: string) => void;
+  noteQuotaSuspect?: (slot: AntigravityAccountSlotId, modelId: string) => void;
+  activeSessions?: () => readonly AntigravityActiveSessionHint[];
   hasSlot?: (slot: AntigravityAccountSlotId) => boolean;
   isLoggedOut?: (slot: AntigravityAccountSlotId) => boolean;
   isSlotUsable?: (slot: AntigravityAccountSlotId) => boolean;
@@ -46,7 +60,12 @@ export interface AntigravityRecoveryHost {
   cancelProbe(slot: AntigravityAccountSlotId): Promise<void>;
   markRestricted(slot: AntigravityAccountSlotId): void;
   activateSlot?: (slot: AntigravityAccountSlotId) => void;
-  handover(sessionId: string, slot: AntigravityAccountSlotId, replayOriginal: boolean): Promise<void>;
+  handover(
+    sessionId: string,
+    slot: AntigravityAccountSlotId,
+    replayOriginal: boolean,
+    options?: { activateSlot?: boolean; skipSeed?: boolean },
+  ): Promise<void>;
   announce(sessionId: string, text: string): Promise<void>;
   resume(sessionId: string, text: string, attachments: string[] | undefined, effort: string | undefined): Promise<void>;
   resumeGoal(sessionId: string, objective: string, attachments: string[] | undefined): Promise<void>;
@@ -144,6 +163,12 @@ export class AntigravityRecovery {
     if (event.type === 'error') {
       if (attempt?.turnId !== undefined && event.turnId !== undefined && attempt.turnId !== event.turnId) return;
       this.failures.set(sessionId, { code: event.code, turnId: event.turnId, quotaExhausted: event.quotaExhausted });
+      if (event.quotaExhausted === true || event.code === 'antigravity-quota-exhausted') {
+        const current = this.host.session(sessionId);
+        if (current) {
+          this.host.noteQuotaSuspect?.(current.slot ?? 1, current.modelId);
+        }
+      }
       return;
     }
     if (event.type !== 'turn.ended') return;
@@ -152,9 +177,30 @@ export class AntigravityRecovery {
       return;
     }
     if (event.stopReason !== 'error') {
+      const prevFailure = this.failures.get(sessionId);
+      const hadFailureForThisTurn =
+        prevFailure !== undefined &&
+        (prevFailure.turnId === undefined || event.turnId === undefined || prevFailure.turnId === event.turnId);
       if (!this.inFlight.has(sessionId)) {
         this.attempts.delete(sessionId);
         this.failures.delete(sessionId);
+      }
+      const current = this.host.session(sessionId);
+      const healthyStop =
+        event.stopReason === 'end_turn' ||
+        (event.stopReason === 'background' &&
+          (event.showStats === true ||
+            (event.usage !== undefined && ((event.usage.inputTokens ?? 0) > 0 || (event.usage.outputTokens ?? 0) > 0))));
+      if (
+        !this.disposed &&
+        !this.cancelled.has(sessionId) &&
+        !this.handovering.has(sessionId) &&
+        !hadFailureForThisTurn &&
+        event.quotaExhausted !== true &&
+        healthyStop &&
+        current?.slot !== undefined
+      ) {
+        this.host.markSlotChannelHealthy?.(current.slot, event.resolvedModel || current.modelId);
       }
       return;
     }
@@ -166,6 +212,12 @@ export class AntigravityRecovery {
       ? previous
       : { quotaExhausted: event.quotaExhausted };
     this.failures.delete(sessionId);
+    if (failure.quotaExhausted === true || failure.code === 'antigravity-quota-exhausted') {
+      const current = this.host.session(sessionId);
+      if (current) {
+        this.host.noteQuotaSuspect?.(current.slot ?? 1, event.resolvedModel || current.modelId);
+      }
+    }
     if (this.inFlight.has(sessionId)) {
       this.queuedFailures.set(sessionId, { failure, attempt });
       return;
@@ -189,13 +241,7 @@ export class AntigravityRecovery {
     return this.handovering.has(sessionId);
   }
 
-  async runManualHandover<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
-    if (this.disposed) {
-      throw new Error(L('应用正在退出，无法切换账号', 'App is shutting down; cannot switch account'));
-    }
-    if (this.inFlight.has(sessionId) || this.manualInFlight.has(sessionId) || this.handovering.has(sessionId)) {
-      throw new Error(L('该对话正在切换账号，请稍候', 'This conversation is already switching accounts; please wait'));
-    }
+  private async runTrackedHandover<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
     this.handovering.add(sessionId);
     let run!: Promise<T>;
     run = (async () => {
@@ -208,6 +254,16 @@ export class AntigravityRecovery {
     })();
     this.manualInFlight.set(sessionId, run);
     return run;
+  }
+
+  async runManualHandover<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    if (this.disposed) {
+      throw new Error(L('应用正在退出，无法切换账号', 'App is shutting down; cannot switch account'));
+    }
+    if (this.inFlight.has(sessionId) || this.manualInFlight.has(sessionId) || this.handovering.has(sessionId)) {
+      throw new Error(L('该对话正在切换账号，请稍候', 'This conversation is already switching accounts; please wait'));
+    }
+    return this.runTrackedHandover(sessionId, fn);
   }
 
   isSlotModelUnavailable(slot: AntigravityAccountSlotId, modelId: string): boolean {
@@ -319,7 +375,12 @@ export class AntigravityRecovery {
       return { kind: 'failed' };
     }
     this.host.noteModelUnavailable?.(slot, current.modelId);
-    const decision = await this.host.findFailover(slot, current.modelId, { reason: 'model-unavailable' });
+    const activeSessions = this.host.activeSessions?.();
+    const decision = await this.host.findFailover(slot, current.modelId, {
+      reason: 'model-unavailable',
+      sessionId,
+      ...(activeSessions !== undefined ? { activeSessions } : {}),
+    });
     if (this.disposed || this.cancelled.has(sessionId)) return { kind: 'failed' };
     if (decision.kind !== 'switch') {
       const notice = this.failoverFailureNotice('model-unavailable', current.modelId, decision);
@@ -332,12 +393,16 @@ export class AntigravityRecovery {
   async recoverModelUnavailableBeforeTurn(sessionId: string): Promise<boolean> {
     const res = await this.failoverModelUnavailableSlot(sessionId);
     if (res.kind !== 'switch') return false;
-    this.handovering.add(sessionId);
-    try {
-      await this.host.handover(sessionId, res.toSlot, false);
-    } finally {
-      this.handovering.delete(sessionId);
+    if (
+      this.disposed ||
+      this.cancelled.has(sessionId) ||
+      this.inFlight.has(sessionId) ||
+      this.manualInFlight.has(sessionId) ||
+      this.handovering.has(sessionId)
+    ) {
+      return false;
     }
+    await this.runTrackedHandover(sessionId, () => this.host.handover(sessionId, res.toSlot, false));
     if (this.disposed || this.cancelled.has(sessionId)) return false;
     await this.host.announce(
       sessionId,
@@ -346,6 +411,61 @@ export class AntigravityRecovery {
         `⚠ Model ${res.modelId} is unavailable on Antigravity account ${res.fromSlot} (Pro membership may have expired). Automatically switched to account ${res.toSlot} and handed over context.`,
       ),
     );
+    return true;
+  }
+
+  async recoverCooledSlotBeforeTurn(
+    sessionId: string,
+    opts: { replayOriginal: boolean; skipSeed: boolean; modelId?: string },
+  ): Promise<boolean> {
+    if (
+      this.disposed ||
+      this.cancelled.has(sessionId) ||
+      this.inFlight.has(sessionId) ||
+      this.manualInFlight.has(sessionId) ||
+      this.handovering.has(sessionId)
+    ) {
+      return false;
+    }
+    if (this.attempts.get(sessionId)?.unattendedAuto) return false;
+    if (!this.host.autoSwitchEnabled(sessionId)) return false;
+    if (this.host.multiAccountSupported && !this.host.multiAccountSupported()) return false;
+    const current = this.host.session(sessionId);
+    if (!current || !this.host.pickPreTurnFailover) return false;
+    const effectiveModel = opts.modelId || current.modelId;
+    const activeSessions = this.host.activeSessions?.();
+    const decision = this.host.pickPreTurnFailover(current.slot, effectiveModel, {
+      sessionId,
+      ...(activeSessions !== undefined ? { activeSessions } : {}),
+    });
+    if (decision.kind !== 'switch') return false;
+    await this.runTrackedHandover(sessionId, () =>
+      this.host.handover(sessionId, decision.toSlot, opts.replayOriginal, {
+        activateSlot: false,
+        skipSeed: opts.skipSeed,
+      }),
+    );
+    log.info('engine.antigravity', 'pre-turn silent handover', {
+      sessionId,
+      fromSlot: decision.fromSlot,
+      toSlot: decision.toSlot,
+      modelId: effectiveModel,
+      reason: decision.reason,
+      skipSeed: opts.skipSeed,
+    });
+    if (!opts.skipSeed && !this.disposed && !this.cancelled.has(sessionId)) {
+      try {
+        await this.host.announce(
+          sessionId,
+          L(
+            `⇄ Antigravity 账号 ${decision.fromSlot} 当前通道仍在额度冷却中，已自动切换到账号 ${decision.toSlot} 并交接上下文。`,
+            `⇄ Antigravity account ${decision.fromSlot} is cooling down on this channel. Automatically switched to account ${decision.toSlot} and handed over context.`,
+          ),
+        );
+      } catch (err) {
+        log.warn('engine.antigravity', 'pre-turn handover announce failed', { sessionId }, err);
+      }
+    }
     return true;
   }
 
@@ -398,9 +518,12 @@ export class AntigravityRecovery {
         return;
       }
       if (modelUnavailableFailure) this.host.noteModelUnavailable?.(slot, current.modelId);
-      const decision = modelUnavailableFailure
-        ? await this.host.findFailover(slot, current.modelId, { reason: 'model-unavailable' })
-        : await this.host.findFailover(slot, current.modelId);
+      const activeSessions = this.host.activeSessions?.();
+      const decision = await this.host.findFailover(slot, current.modelId, {
+        ...(modelUnavailableFailure ? { reason: 'model-unavailable' as const } : {}),
+        sessionId,
+        ...(activeSessions !== undefined ? { activeSessions } : {}),
+      });
       if (!this.canContinue(sessionId, attempt)) {
         if (this.cancelled.has(sessionId) || this.disposed) outcome = 'cancelled';
         return;

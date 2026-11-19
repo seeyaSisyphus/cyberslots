@@ -103,6 +103,7 @@ function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     workspaces: [],
     opencodeHiddenModels: [],
     ompHiddenModels: [],
+    piHiddenModels: [],
     engineOrder: [...TEST_ENGINE_ORDER],
     engineTurnTimeoutMin: 30,
     engineWireRuntime: false,

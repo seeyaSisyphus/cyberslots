@@ -89,6 +89,7 @@ function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     workspaces: [],
     opencodeHiddenModels: [],
     ompHiddenModels: [],
+    piHiddenModels: [],
     engineOrder: ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi'] as EngineId[],
     engineTurnTimeoutMin: 30,
     engineWireRuntime: false,
