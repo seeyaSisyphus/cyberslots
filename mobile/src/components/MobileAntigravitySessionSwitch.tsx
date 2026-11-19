@@ -102,8 +102,7 @@ export function MobileAntigravitySessionSwitch({
             ? { refresh, prioritySlot: session.antigravityAccountSlot }
             : { refresh };
         const snap = await client.call<AntigravityAccountPoolSnapshot>('antigravity.accounts', params, 60_000);
-        writeAntigravityPoolCache(client.call, snap);
-        setPool(snap);
+        setPool(writeAntigravityPoolCache(client.call, snap));
       } catch {
         /* 静默降级：不阻塞 + 菜单其余操作 */
       } finally {
@@ -118,8 +117,7 @@ export function MobileAntigravitySessionSwitch({
     setRefreshingSlot(slot);
     try {
       const snap = await client.call<AntigravityAccountPoolSnapshot>('antigravity.accountRefresh', { slot }, 60_000);
-      writeAntigravityPoolCache(client.call, snap);
-      setPool(snap);
+      setPool(writeAntigravityPoolCache(client.call, snap));
     } catch {
       /* 静默保留现有快照 */
     } finally {
@@ -184,6 +182,8 @@ export function MobileAntigravitySessionSwitch({
 
   if (!supported || !antigravityMultiAccountSupported(pool)) return null;
 
+  const batchRefreshing = pool?.refreshing === true && pool.refreshingScope !== 'single';
+
   const handleSelect = async (rawValue: string): Promise<void> => {
     const slot = Number(rawValue);
     if (!Number.isInteger(slot) || slot < 1) return;
@@ -234,14 +234,14 @@ export function MobileAntigravitySessionSwitch({
           <button
             type="button"
             aria-label={t('antigravityRefreshQuotas')}
-            disabled={refreshing || pool?.refreshing === true || switching}
+            disabled={refreshing || batchRefreshing || switching}
             onClick={() => {
               haptics.impact('light');
               void loadPool(true);
             }}
             className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:opacity-40"
           >
-            {refreshing || pool?.refreshing === true ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={14} />}
+            {refreshing || batchRefreshing ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={14} />}
           </button>
         )}
         value={String(currentSlot)}

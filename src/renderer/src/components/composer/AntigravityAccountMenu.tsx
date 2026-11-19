@@ -70,7 +70,6 @@ export function useAntigravityMenuPool(
   pool: AntigravityAccountPoolSnapshot | undefined;
   refreshing: boolean;
   refresh: (force?: boolean) => Promise<void>;
-  refreshSlot: (slot: AntigravityAccountSlotId) => Promise<void>;
 } {
   const [pool, setPool] = useState<AntigravityAccountPoolSnapshot | undefined>(() =>
     enabled ? readDesktopAntigravityPool() : undefined,
@@ -91,8 +90,7 @@ export function useAntigravityMenuPool(
       setFetching(true);
       try {
         const next = await (prioritySlot !== undefined ? fn(force, prioritySlot) : fn(force));
-        writeDesktopAntigravityPool(next);
-        setPool(next);
+        setPool(writeDesktopAntigravityPool(next));
       } catch {
         /* 静默失败，不阻断 + 菜单其他入口 */
       } finally {
@@ -102,18 +100,6 @@ export function useAntigravityMenuPool(
     [prioritySlot],
   );
 
-  const refreshSlot = useCallback(async (slot: AntigravityAccountSlotId): Promise<void> => {
-    const fn = window.cyberslots?.antigravityAccountRefresh;
-    if (typeof fn !== 'function') return;
-    try {
-      const next = await fn(slot);
-      writeDesktopAntigravityPool(next);
-      setPool(next);
-    } catch {
-      /* 静默失败，保留原快照 */
-    }
-  }, []);
-
   useEffect(() => {
     if (!enabled || !menuOpen) return;
     void load(false);
@@ -121,13 +107,28 @@ export function useAntigravityMenuPool(
 
   useEffect(() => {
     if (!enabled || !menuOpen || !pool?.refreshing) return;
-    const timer = setInterval(() => {
-      void load(false);
-    }, 1200);
-    return () => clearInterval(timer);
-  }, [enabled, menuOpen, pool?.refreshing, load]);
+    const fn = window.cyberslots?.antigravityAccountsGet;
+    if (typeof fn !== 'function') return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      const call = prioritySlot !== undefined ? fn(false, prioritySlot) : fn(false);
+      void call
+        .then((next) => {
+          if (!cancelled) setPool(writeDesktopAntigravityPool(next));
+        })
+        .catch(() => undefined);
+    }, 1500);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [enabled, menuOpen, pool, prioritySlot]);
 
-  return { pool, refreshing: fetching || pool?.refreshing === true, refresh: load, refreshSlot };
+  return {
+    pool,
+    refreshing: fetching || (pool?.refreshing === true && pool.refreshingScope !== 'single'),
+    refresh: load,
+  };
 }
 
 export function AntigravityAddMenuRow({

@@ -166,8 +166,7 @@ export function AntigravityAccountsCard({
     setError(undefined);
     try {
       const next = await api.antigravityAccountsGet(force);
-      writeDesktopAntigravityPool(next);
-      setPool(next);
+      setPool(writeDesktopAntigravityPool(next));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -181,8 +180,7 @@ export function AntigravityAccountsCard({
     setError(undefined);
     try {
       const next = await api.antigravityAccountRefresh(slot);
-      writeDesktopAntigravityPool(next);
-      setPool(next);
+      setPool(writeDesktopAntigravityPool(next));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -202,8 +200,7 @@ export function AntigravityAccountsCard({
     const poll = async (): Promise<void> => {
       const next = await api.antigravityAccountsGet(false).catch(() => undefined);
       if (!next || cancelled) return;
-      writeDesktopAntigravityPool(next);
-      setPool(next);
+      setPool(writeDesktopAntigravityPool(next));
       if (next.accounts.some((account) => account.login && account.login.status !== 'ready' && account.login.status !== 'error')) timer = setTimeout(() => void poll(), 1500);
     };
     timer = setTimeout(() => void poll(), 1500);
@@ -230,8 +227,7 @@ export function AntigravityAccountsCard({
         .antigravityAccountsGet(false)
         .then((next) => {
           if (!cancelled) {
-            writeDesktopAntigravityPool(next);
-            setPool(next);
+            setPool(writeDesktopAntigravityPool(next));
           }
         })
         .catch(() => undefined);
@@ -248,8 +244,7 @@ export function AntigravityAccountsCard({
     setMenuSlot(undefined);
     try {
       const next = await action();
-      writeDesktopAntigravityPool(next);
-      setPool(next);
+      setPool(writeDesktopAntigravityPool(next));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -272,6 +267,7 @@ export function AntigravityAccountsCard({
 
   const multiAccount = antigravityMultiAccountSupported(pool);
   const visibleAccounts = antigravityVisibleAccounts(pool);
+  const batchRefreshing = pool?.refreshing === true && pool.refreshingScope !== 'single';
 
   const statusLabel = (account: AntigravityAccountView): string => {
     if (antigravityLoginInProgress(account)) {
@@ -317,11 +313,11 @@ export function AntigravityAccountsCard({
           <button
             type="button"
             onClick={() => void refresh(true)}
-            disabled={busy !== undefined}
+            disabled={busy !== undefined || batchRefreshing}
             aria-label={t('antigravityRefreshQuotas')}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-bg-panel text-ink-faint transition active:scale-[0.98] enabled:hover:border-accent/40 enabled:hover:bg-bg-hover enabled:hover:text-ink disabled:opacity-50"
           >
-            {busy === 'refresh' || pool?.refreshing ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={13} />}
+            {busy === 'refresh' || batchRefreshing ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={13} />}
           </button>
         </div>
       </div>

@@ -16,14 +16,15 @@ vi.mock('../../rpc/client', async (importOriginal) =>
 );
 
 const url = 'https://accounts.google.com/o/oauth2/auth?client_id=FAKE_CLIENT';
+const FRESH_AT = Date.now();
 const pool: AntigravityAccountPoolSnapshot = {
   activeSlot: 1,
-  queriedAt: 1,
+  queriedAt: FRESH_AT,
   accounts: [
     {
       slot: 1, isolated: false, configured: true, status: 'ready', email: 'account1@example.com',
       quota: {
-        queriedAt: 1,
+        queriedAt: FRESH_AT,
         windows: [
           { channel: 'gemini', window: 'weekly', remainingFraction: 0.985 },
           { channel: 'gemini', window: '5h', remainingFraction: 1 },
@@ -140,7 +141,7 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
             configured: true,
             status: 'ready',
             quota: {
-              queriedAt: 1,
+              queriedAt: FRESH_AT,
               windows: [
                 { channel: 'thirdParty', window: '5h', remainingFraction: 0.25 },
                 { channel: 'thirdParty', window: 'weekly', remainingFraction: 0 },
@@ -539,5 +540,45 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
       await Promise.resolve();
     });
     expect(client.call).toHaveBeenCalledWith('antigravity.accountRefresh', { slot: 1 }, 60_000);
+  });
+
+  it('refreshingScope 为 single 时顶部刷新按钮可点，为 all 时禁用防连点', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    callMock
+      .mockResolvedValueOnce({
+        activeSlot: 1,
+        queriedAt: FRESH_AT,
+        multiAccountSupported: true,
+        refreshing: true,
+        refreshingScope: 'single',
+        refreshingSlots: [1],
+        accounts: [{ slot: 1, isolated: false, configured: true, status: 'ready', email: 'm1@example.com' }],
+      })
+      .mockResolvedValue({
+        activeSlot: 1,
+        queriedAt: FRESH_AT,
+        multiAccountSupported: true,
+        refreshing: true,
+        refreshingScope: 'all',
+        refreshingSlots: [1],
+        accounts: [{ slot: 1, isolated: false, configured: true, status: 'ready', email: 'm1@example.com' }],
+      });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<AntigravityAccounts />);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+
+    const topBtn = container.querySelector<HTMLButtonElement>('button[aria-label="刷新账号状态"]');
+    expect(topBtn?.disabled).toBe(false);
+
+    await act(async () => {
+      topBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(topBtn?.disabled).toBe(true);
   });
 });

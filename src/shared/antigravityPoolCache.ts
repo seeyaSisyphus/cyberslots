@@ -4,12 +4,14 @@
  * 按调用源（桌面端 `window.cyberslots.antigravityAccountsGet` 或移动端 `client.call`）
  * 用 WeakMap 隔离缓存，做到：
  *  - 真实运行期全局单一桥接函数下，用量页、悬浮小窗、设置页与 `+` 切号菜单秒开零闪烁共享最新快照；
- *  - 主进程推回渐进快照（每完成一个槽即推）时，所有活跃订阅组件原地同步刷新；
+ *  - 主进程推回渐进快照（每完成一个槽即推）时，所有活跃订阅组件原地同步刷新，并依据 `poolId + revision` 防旧快照倒灌；
+ *  - 运行期切设备 / 解绑时 `resetAntigravityPoolCache` 清空快照并广播 `undefined` 且保留活跃订阅；
  *  - 单测在 `beforeEach` 替换 mock / spy 时自动命中独立缓存桶，零跨用例状态污染。
  */
 import type { AntigravityAccountPoolSnapshot } from './antigravity';
 
-type CacheListener = (snapshot: AntigravityAccountPoolSnapshot) => void;
+type CacheListener = (snapshot: AntigravityAccountPoolSnapshot | undefined) => void;
+type PushListener = (snapshot: AntigravityAccountPoolSnapshot) => void;
 
 interface Bucket {
   snapshot?: AntigravityAccountPoolSnapshot;
@@ -37,26 +39,50 @@ export function readAntigravityPoolCache(key: object | undefined | null): Antigr
 export function writeAntigravityPoolCache(
   key: object | undefined | null,
   snapshot: AntigravityAccountPoolSnapshot,
-): void {
-  if (!key || (typeof key !== 'object' && typeof key !== 'function')) return;
+): AntigravityAccountPoolSnapshot {
+  if (!key || (typeof key !== 'object' && typeof key !== 'function')) return snapshot;
   const bucket = ensureBucket(key);
+  const prev = bucket.snapshot;
+  const samePool =
+    prev?.poolId === undefined || snapshot.poolId === undefined || prev.poolId === snapshot.poolId;
+  if (
+    samePool &&
+    prev?.revision !== undefined &&
+    snapshot.revision !== undefined &&
+    snapshot.revision < prev.revision
+  ) {
+    return prev;
+  }
   bucket.snapshot = snapshot;
-  for (const listener of bucket.listeners) {
+  for (const listener of [...bucket.listeners]) {
     listener(snapshot);
+  }
+  return snapshot;
+}
+
+export function resetAntigravityPoolCache(key: object | undefined | null): void {
+  if (!key || (typeof key !== 'object' && typeof key !== 'function')) return;
+  const bucket = buckets.get(key);
+  if (!bucket) return;
+  bucket.snapshot = undefined;
+  for (const listener of [...bucket.listeners]) {
+    listener(undefined);
   }
 }
 
 export function subscribeAntigravityPoolCache(
   key: object | undefined | null,
   listener: CacheListener,
-  pushRegister?: (onUpdate: CacheListener) => (() => void) | undefined,
+  pushRegister?: (onUpdate: PushListener) => (() => void) | undefined,
 ): () => void {
   if (!key || (typeof key !== 'object' && typeof key !== 'function')) return () => undefined;
   const bucket = ensureBucket(key);
   bucket.listeners.add(listener);
   if (pushRegister && !bucket.pushUnsub) {
     bucket.pushSource = pushRegister;
-    bucket.pushUnsub = pushRegister((snapshot) => writeAntigravityPoolCache(key, snapshot));
+    bucket.pushUnsub = pushRegister((snapshot) => {
+      writeAntigravityPoolCache(key, snapshot);
+    });
   }
   return () => {
     bucket.listeners.delete(listener);

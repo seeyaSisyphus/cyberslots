@@ -342,6 +342,12 @@
 - **门禁**：`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `notes-guard` / `check-deps` / `check-engine-literals` / `contract-verify` / `test-policy-guard`（含 selftest）/ `xagent-boundary-guard`（含 selftest）/ `rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `pricing-check --selftest` 与 `npm run verify:artifacts` 全部通过，`oxlint` 改动文件 0 warn 0 error。
 - **待用户实测**：浅色/深色各查看一遍侧栏 13px 会话列表、`bg-bg-active` 计数胶囊、落地页 12px 说明、15px 正文、输入框占位符，以及失焦通知浮窗、内置浏览器弹窗与批注输入卡 —— 期望汉字横画干脆不再发雾，正文/副标题/占位符三级分明。
 
+#### 后续复核：与 VS Code 字体栈对照的六方案实测（2026-11-19）
+
+用户追问「VS Code 用的什么字体可以参考吗」并提供仓库内 `vscode` 源码。参考实现核对：工作台 UI 按平台分栈（macOS `-apple-system, BlinkMacSystemFont, "PingFang SC"…`；Windows `"Segoe WPC", "Segoe UI", "Microsoft YaHei"…`；Linux `system-ui, "Ubuntu", "Droid Sans", "Source Han Sans SC"…`，见 `src/vs/workbench/browser/media/style.css`），Chat 面板 `chat.fontFamily` 默认 `default` 即继承 UI 字体、默认 13px（`chat.shared.contribution.ts`），编辑器等宽另走 `Menlo / Consolas / Droid Sans Mono`。本机 `fc-match` 实测 `system-ui`、`Source Han Sans SC` 与 `"Noto Sans CJK SC"` 全部落到同一份 `NotoSansCJK-Regular.ttc`，即 VS Code 在本机的实际中文字体与当前实现同源。
+
+在 Electron 44 离屏窗口对六组候选做同屏对照（CDP `CSS.getPlatformFontsForNode` 核实真实命中字体 + 逐行核心/边缘像素统计）：① 当前 `"Noto Sans CJK SC"` 优先（400）；② `system-ui` 优先；③ `Ubuntu` 等西文栈 + CJK SC；④ `Noto Sans` 西文 + CJK SC；⑤ `"Noto Sans SC"` WOFF2 优先；⑥ CJK SC 正文提权 Medium(500)。结论：**维持 ① 不变**——其 13px 侧栏实心核心像素 335、边缘散射比 3.71，15px 正文核心 1366、散射比 1.78，均为全部 400 字重方案中最高/最低；② 在本机与 ① 渲染完全一致；③④ 会让中点 `·` 与西文变窄（155~156px vs 164.8px）并降低核心像素；⑤ 在 Dark 下 13px 次级说明核心像素少约 25%；⑥ 会让正文 500 与选中态 `font-medium` 撞车并显著增墨。`antialiased` 在 Linux（`Xft.rgba: none`）实测与 `subpixel-antialiased` 像素差为 0，仅 macOS / Windows 暗底有彩边收益，继续保留（契约 48）。本复核无代码改动。
+
 > 行为口诀：**「系统 hinting 先上场，内置分片只做备胎；深色不给灰雾字，三级明度等距排队」**。
 
 ---
@@ -352,14 +358,14 @@
    - 桌面端与全仓：`npm run typecheck`（Node + Web + Mobile + 5 道 AST 守卫）零错误全通过；
    - 静态约束与构建：`npm run build` 产物构建成功，字体切片全量入 assets。
 2. **自动化测试与静态 CSS 约束守卫**：
-   - `test/typography.test.ts`（3/3 PASS）：覆盖首选字体、CSS 切片导入与 `antialiased` 守卫断言；
+   - `test/typography.test.ts`（5/5 PASS）：覆盖字体栈首项、CSS 切片导入、`antialiased` 守卫，以及深色三阶亮芯 / 附属面同源 / `--bg-active` AA 断言（见 §6）；
    - `src/renderer/src/styles/mdTableFileChipGuard.test.ts`（2/2 PASS）：断言桌面 18rem 与移动端 ch 封顶；
    - 移动端组件与 Markdown 相关测试：`MessageBubble.fileChip.test.tsx`（9/9 PASS）、`MdCodeBlock.test.tsx`（9/9 PASS）、`MobileMdLink.test.tsx`（8/8 PASS）全量绿灯通过。
 3. **真实 Electron 探针度量结果（`out/renderer/index.html` 离屏加载实测）**：
-   - `fontFamily`: `""Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif"`；
+   - `fontFamily`: `""Noto Sans CJK SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif"`（2026-11-18 字体栈修订后）；
    - `fontSize`: `14px`；
    - `fontSmoothing`: `antialiased`；
-   - `document.fonts.check('14px "Noto Sans SC"')`: `true`（中西文字符即时命中并激活分片，无暗底毛刺）。
+   - `document.fonts.check('14px "Noto Sans CJK SC"')`: `true`（中西文字符即时命中系统 CJK 字体，无暗底毛刺）。
 4. **实际排版与尺寸像素级实测**：
    - **桌面端（768px 视口）**：包含块 768px，`table.width` 从 834.34px 收敛至 716px，向右溢出 0px；第一列 309px 路径自然截断、第二列 77.6px 舒展双行、第三列 328.4px 充裕排版；
    - **移动端（390px 视口实测真实数据对比）**：

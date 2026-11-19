@@ -12,11 +12,12 @@ import { AntigravityConfigCard } from './SettingsAntigravity';
 
 const url = 'https://accounts.google.com/o/oauth2/auth?client_id=FAKE_CLIENT';
 const secondUrl = 'https://accounts.google.com/o/oauth2/auth?client_id=FAKE_SECOND';
+const FRESH_AT = Date.now();
 const pool: AntigravityAccountPoolSnapshot = {
   activeSlot: 1,
-  queriedAt: 1,
+  queriedAt: FRESH_AT,
   accounts: [
-    { slot: 1, isolated: false, configured: true, status: 'ready', email: 'account1@example.com', quota: { queriedAt: 1, windows: [{ channel: 'argon', window: 'weekly', remainingFraction: 0.5 }] } },
+    { slot: 1, isolated: false, configured: true, status: 'ready', email: 'account1@example.com', quota: { queriedAt: FRESH_AT, windows: [{ channel: 'argon', window: 'weekly', remainingFraction: 0.5 }] } },
     { slot: 2, isolated: true, status: 'auth-required', login: { status: 'waiting-for-code', authorizationUrl: url } },
     { slot: 3, isolated: true, status: 'unverified' },
     { slot: 4, isolated: true, status: 'restricted' },
@@ -223,7 +224,7 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
             configured: true,
             status: 'ready',
             quota: {
-              queriedAt: 1,
+              queriedAt: FRESH_AT,
               windows: [
                 { channel: 'thirdParty', window: '5h', remainingFraction: 0.25 },
                 { channel: 'thirdParty', window: 'weekly', remainingFraction: 0 },
@@ -568,6 +569,45 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
       await Promise.resolve();
     });
     expect(api.antigravityAccountRefresh).toHaveBeenCalledWith(1);
+  });
+
+  it('refreshingScope 为 single 时顶部「全部刷新」按钮保持可点，为 all 时禁用防连点', async () => {
+    const basePool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: FRESH_AT,
+      multiAccountSupported: true,
+      refreshing: true,
+      refreshingScope: 'single',
+      refreshingSlots: [1],
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 's1@example.com' },
+      ],
+    };
+    let onUpdated: ((snap: AntigravityAccountPoolSnapshot) => void) | undefined;
+    mockApi({
+      antigravityAccountsGet: vi.fn(async () => basePool),
+    });
+    Object.defineProperty(window.cyberslots, 'onAntigravityAccountsUpdated', {
+      value: (cb: (snap: AntigravityAccountPoolSnapshot) => void) => {
+        onUpdated = cb;
+        return () => {
+          onUpdated = undefined;
+        };
+      },
+      configurable: true,
+    });
+    const container = await mount();
+    await flush();
+
+    const topBtn = container.querySelector<HTMLButtonElement>('button[aria-label="刷新账号状态"]');
+    expect(topBtn).toBeTruthy();
+    expect(topBtn?.disabled).toBe(false);
+
+    await act(async () => {
+      onUpdated?.({ ...basePool, refreshingScope: 'all' });
+      await Promise.resolve();
+    });
+    expect(topBtn?.disabled).toBe(true);
   });
 });
 

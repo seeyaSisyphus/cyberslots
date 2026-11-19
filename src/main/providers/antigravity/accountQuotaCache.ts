@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 
 import {
+  ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS,
   antigravityEffectiveQuotaChannel,
   antigravityQuotaMergesArgonIntoGemini,
   antigravityRequiredQuotaWindows,
@@ -33,9 +34,6 @@ export const ANTIGRAVITY_QUOTA_CACHE_TTL_MS = 30 * 60_000;
 /** 后台主动刷新期间（`refreshing=true`）用于 Stale-While-Revalidate 先显旧值的最大年龄上限（24 小时）。 */
 export const ANTIGRAVITY_QUOTA_STALE_MAX_MS = 24 * 3_600_000;
 
-/** `queriedAt` 允许领先本机时钟的容差（超过即视为不可信、不投影）。 */
-const QUOTA_CLOCK_SKEW_MS = 5 * 60_000;
-
 export interface DisagreedCooldownPin {
   until: number;
   minFraction: number;
@@ -47,7 +45,7 @@ function quotaAgeInRange(quota: AntigravityAccountQuotaView | undefined, now: nu
   // 上界挡住「未来时间戳」：`now - queriedAt` 为负会永远判新鲜（NTP 回拨 / 拷贝了
   // 时钟超前的数据目录）。5 分钟足以容纳正常抖动。
   const age = now - quota.queriedAt;
-  return age <= maxAgeMs && age >= -QUOTA_CLOCK_SKEW_MS;
+  return age <= maxAgeMs && age >= -ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS;
 }
 
 export function quotaIsCurrent(quota: AntigravityAccountQuotaView | undefined, now: number): boolean {
@@ -210,8 +208,26 @@ export function resolveSnapshotQuotas(params: {
   ) {
     return {};
   }
-  const candidate = params.view?.quota ?? params.cachedQuota ?? params.staleQuota;
-  return quotaIsStaleDisplayable(candidate, params.now) ? { staleQuota: candidate } : {};
+  const candidate = [params.view?.quota, params.cachedQuota, params.staleQuota].find((q) =>
+    quotaIsStaleDisplayable(q, params.now),
+  );
+  return candidate ? { staleQuota: candidate } : {};
+}
+
+/** 落盘时合并 24h 内参考缓存与实时缓存（同槽以 `quotaCache` 优先），防止单槽刷新或清钉子抹掉其余槽的磁盘参考额度。 */
+export function mergeQuotaCacheForFlush(
+  quotaCache: ReadonlyMap<AntigravityAccountSlotId, AntigravityAccountQuotaView>,
+  staleQuotaCache: ReadonlyMap<AntigravityAccountSlotId, AntigravityAccountQuotaView>,
+  now: number,
+): Map<AntigravityAccountSlotId, AntigravityAccountQuotaView> {
+  const merged = new Map<AntigravityAccountSlotId, AntigravityAccountQuotaView>();
+  for (const [slot, quota] of staleQuotaCache) {
+    if (quotaIsStaleDisplayable(quota, now)) merged.set(slot, quota);
+  }
+  for (const [slot, quota] of quotaCache) {
+    merged.set(slot, quota);
+  }
+  return merged;
 }
 
 /**
@@ -337,6 +353,11 @@ export function windowCrossedReset(quota: AntigravityAccountQuotaView | undefine
   );
 }
 
+function ageWithin(ts: number, now: number, windowMs: number): boolean {
+  const age = now - ts;
+  return age >= -ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS && age < windowMs;
+}
+
 export function selectCachedAutoView(params: {
   cached: AntigravityAccountView | undefined;
   lastAttempt: number;
@@ -347,12 +368,12 @@ export function selectCachedAutoView(params: {
   if (cached?.quota) {
     const dirtyOrReset = dirty || windowCrossedReset(cached.quota, now);
     if (!dirtyOrReset) {
-      if (now - cached.quota.queriedAt < QUOTA_AUTO_FRESH_MS) return cached;
-    } else if (now - Math.max(lastAttempt, cached.quota.queriedAt) < DIRTY_RETRY_MIN_MS) {
+      if (ageWithin(cached.quota.queriedAt, now, QUOTA_AUTO_FRESH_MS)) return cached;
+    } else if (ageWithin(Math.max(lastAttempt, cached.quota.queriedAt), now, DIRTY_RETRY_MIN_MS)) {
       return cached;
     }
   }
-  if (cached && cached.status !== 'unknown' && now - lastAttempt < FAILURE_RETRY_THROTTLE_MS) return cached;
+  if (cached && cached.status !== 'unknown' && ageWithin(lastAttempt, now, FAILURE_RETRY_THROTTLE_MS)) return cached;
   return undefined;
 }
 
@@ -372,11 +393,11 @@ export function shouldAutoQuerySlot(params: {
   if (params.inFlight) return true;
   if (params.authBlocked) return params.credentialsRefreshed;
   const quota = params.cached?.quota ?? params.fallbackQuota;
-  if (quota && params.now - quota.queriedAt < CLEAN_AUTO_FRESH_MS) {
+  if (quota && ageWithin(quota.queriedAt, params.now, CLEAN_AUTO_FRESH_MS)) {
     if (!params.dirty && !windowCrossedReset(quota, params.now)) return false;
-    return params.now - Math.max(params.lastAttempt, quota.queriedAt) >= DIRTY_RETRY_MIN_MS;
+    return !ageWithin(Math.max(params.lastAttempt, quota.queriedAt), params.now, DIRTY_RETRY_MIN_MS);
   }
-  if (params.cached && params.cached.status !== 'unknown' && params.now - params.lastAttempt < FAILURE_RETRY_THROTTLE_MS) return false;
+  if (params.cached && params.cached.status !== 'unknown' && ageWithin(params.lastAttempt, params.now, FAILURE_RETRY_THROTTLE_MS)) return false;
   return true;
 }
 

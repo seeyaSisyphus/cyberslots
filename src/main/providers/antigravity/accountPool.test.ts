@@ -2529,15 +2529,16 @@ describe('Scheme A + Scheme B：智能分层重查、优先级队列、单槽插
     // 指定 prioritySlot=3：3 最先执行，其次无冷却 1、4，冷却中 2 最后
     const snap = await pool.queryAll(true, false, { prioritySlot: 3 });
     expect(snap.refreshing).toBe(true);
+    expect(snap.refreshingScope).toBe('all');
     expect(snap.refreshingSlots).toEqual([3, 1, 4, 2]);
-    // 再次并发调用 queryAll(true, false) 立即返回而不阻塞
+    // 再次并发调用 queryAll(true, false) 立即返回并复用当前强制整轮，不重跑第二轮
     const snap2 = await pool.queryAll(true, false, { prioritySlot: 3 });
     expect(snap2.refreshing).toBe(true);
+    expect(snap2.revision).toBeGreaterThan(snap.revision ?? 0);
 
     releaseFirst();
     await waitFor(() => pool.snapshot().refreshing === false);
-    // 第一轮 3→1→4→2，随后的合并 forced batch 再跑一轮，始终保持严格单并发
-    expect(order.slice(0, 4)).toEqual([3, 1, 4, 2]);
+    expect(order).toEqual([3, 1, 4, 2]);
     expect(maxConcurrency).toBe(1);
     expect(events[0]).toBe(true);
     expect(events[events.length - 1]).toBe(false);
@@ -2568,6 +2569,7 @@ describe('Scheme A + Scheme B：智能分层重查、优先级队列、单槽插
 
     const started = await pool.queryAll(true, false);
     expect(started.refreshingSlots).toEqual([1, 2, 3]);
+    expect(started.refreshingScope).toBe('all');
 
     // 在槽 1 查询阻塞期间点刷新槽 3：槽 3 立即插队到槽 2 前面，绝不新起并发进程
     const promoted = await pool.refreshSlot(3);
@@ -2577,13 +2579,131 @@ describe('Scheme A + Scheme B：智能分层重查、优先级队列、单槽插
     await waitFor(() => pool.snapshot().refreshing === false);
     expect(order).toEqual([1, 3, 2]);
 
-    // 整轮已歇，单独点一次 refreshSlot(2)：仅 2 进入 refreshingSlots，1/3 完全静默
+    // 整轮已歇，单独点一次 refreshSlot(2)：仅 2 进入 refreshingSlots 且 refreshingScope=single，1/3 完全静默
     order.length = 0;
     const single = await pool.refreshSlot(2);
     expect(single.refreshing).toBe(true);
+    expect(single.refreshingScope).toBe('single');
     expect(single.refreshingSlots).toEqual([2]);
     await waitFor(() => pool.snapshot().refreshing === false);
     expect(order).toEqual([2]);
     expect(pushed.some((slots) => slots?.length === 1 && slots[0] === 2)).toBe(true);
+  });
+
+  it('冷启动单槽刷新写盘保留其余槽 24h staleQuota；等锁期间 removeSlot 不再探测已删槽；时钟回拨自愈；findFailover/noteAuthRequired 广播', async () => {
+    // 1. P0 #2：冷启动仅刷新槽 1 写盘后重建实例，槽 2 的 24h staleQuota 不得被抹掉
+    const root1 = makeRoot();
+    seedCredentials(root1, 2);
+    const clock1 = { now: 10_000 + 2 * 3_600_000 };
+    const twoHoursAgo = 10_000;
+    writeFileSync(
+      join(root1, 'quota-cache.json'),
+      JSON.stringify({
+        version: 1,
+        accounts: {
+          1: quota([['gemini', '5h', 0.6], ['gemini', 'weekly', 0.8]], twoHoursAgo),
+          2: quota([['gemini', '5h', 0.45], ['gemini', 'weekly', 0.75]], twoHoursAgo),
+        },
+      }),
+    );
+    const poolA = makePool(
+      root1,
+      async (account) => {
+        if (account.slot === 1) return quota([['gemini', '5h', 0.9], ['gemini', 'weekly', 0.95]], clock1.now);
+        throw new Error('should not query slot 2');
+      },
+      () => clock1.now,
+    );
+    await poolA.queryAccount(1, true);
+    const poolB = makePool(root1, async () => quota(GEMINI_READY, clock1.now), () => clock1.now);
+    const coldB = poolB.snapshot();
+    expect(coldB.accounts[0]?.quota?.windows[0]?.remainingFraction).toBe(0.9);
+    expect(coldB.accounts[1]?.staleQuota?.windows[0]?.remainingFraction).toBe(0.45);
+
+    // 2. P1 #4 & #6：自动刷新途中移除正在等锁的槽 2 并点击强刷全部 → 槽 2 不被探测/物化，槽 1 不重查，新入槽 3 被补齐
+    const root2 = makeRoot();
+    seedCredentials(root2, 2);
+    seedCredentials(root2, 3);
+    const clock2 = { now: 5_000_000 };
+    writeFileSync(
+      join(root2, 'quota-cache.json'),
+      JSON.stringify({
+        version: 1,
+        accounts: {
+          // 槽 3 在 5m 内已有干净实时缓存，auto 不查，点强刷全部时需补查
+          3: quota(GEMINI_READY, clock2.now - 60_000),
+        },
+      }),
+    );
+    let releaseSlot1!: () => void;
+    const slot1Gate = new Promise<void>((resolve) => {
+      releaseSlot1 = resolve;
+    });
+    const queried2: number[] = [];
+    const pushedSlots2: Array<number[] | undefined> = [];
+    const pool2 = makePool(
+      root2,
+      async (account) => {
+        queried2.push(account.slot);
+        if (account.slot === 1) await slot1Gate;
+        return quota(GEMINI_READY, clock2.now);
+      },
+      () => clock2.now,
+    );
+    pool2.onPoolUpdated((s) => pushedSlots2.push(s.refreshingSlots));
+    await pool2.queryAll(false, false); // auto 排 [1, 2]
+    await waitFor(() => queried2.includes(1));
+    await pool2.removeSlot(2);
+    expect(existsSync(join(root2, 'accounts', 'slot-2'))).toBe(false);
+    // 在途自动刷新期间点强刷全部：补充此前未查的干净槽 3，但不重查槽 1
+    await pool2.queryAll(true, false);
+    releaseSlot1();
+    await waitFor(() => pool2.snapshot().refreshing === false);
+    expect(queried2).toEqual([1, 3]);
+    expect(existsSync(join(root2, 'accounts', 'slot-2'))).toBe(false);
+    expect(pushedSlots2.some((s) => Array.isArray(s) && s[0] === 2)).toBe(false);
+
+    // 3. P1 #7：时钟回拨 >5m（now < quota.queriedAt - 5m）时，queryAll(false, true) 自动重查自愈
+    const root3 = makeRoot();
+    const clock3 = { now: 10_000_000 };
+    let queries3 = 0;
+    const pool3 = makePool(
+      root3,
+      async () => {
+        queries3 += 1;
+        return quota(GEMINI_READY, clock3.now);
+      },
+      () => clock3.now,
+    );
+    await pool3.queryAll(true, true);
+    expect(queries3).toBe(1);
+    clock3.now -= 10 * 60_000; // 时钟回拨 10 分钟
+    expect(pool3.snapshot().accounts[0]?.quota).toBeUndefined();
+    await pool3.queryAll(false, true);
+    expect(queries3).toBe(2);
+    expect(pool3.snapshot().accounts[0]?.quota?.queriedAt).toBe(clock3.now);
+
+    // 4. P2 #8：findFailover 探测与 noteAuthRequired 均推送 onPoolUpdated
+    const root4 = makeRoot();
+    seedCredentials(root4, 2);
+    const clock4 = { now: 20_000_000 };
+    let pool4Updates = 0;
+    const pool4 = makePool(
+      root4,
+      async (account) =>
+        account.slot === 1
+          ? quota(GEMINI_EMPTY, clock4.now)
+          : quota(GEMINI_READY, clock4.now),
+      () => clock4.now,
+    );
+    pool4.onPoolUpdated(() => {
+      pool4Updates += 1;
+    });
+    const failover = await pool4.findFailover(1, 'gemini-3-flash');
+    expect(failover.kind).toBe('switch');
+    expect(pool4Updates).toBeGreaterThanOrEqual(2);
+    const beforeAuth = pool4Updates;
+    pool4.noteAuthRequired(2);
+    expect(pool4Updates).toBe(beforeAuth + 1);
   });
 });
