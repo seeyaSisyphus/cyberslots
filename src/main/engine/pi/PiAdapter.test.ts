@@ -1340,36 +1340,27 @@ describe('PiAdapter · R3 P2 回归', () => {
   });
 
   it('★ 自动压缩 contextUsed 取 estimatedTokensAfter，不是摘要调用 totalTokens', async () => {
-    const h = makeAdapter();
+    // 与上方 compact() 用例同一契约的事件流版本：自动压缩（compaction_end）同样
+    // 不得把 summarization 调用的 usage.totalTokens（153）当上下文占用。
+    // 用 FakePiChannel 的公开 responder 接口伪造 get_session_stats（tokens 为 null），
+    // 不触碰适配器私有成员。
+    const channel = new FakePiChannel((cmd) => {
+      if (cmd.type === 'get_session_stats') {
+        return {
+          success: true,
+          data: { contextUsage: { tokens: null, contextWindow: 120000 } },
+        };
+      }
+      return undefined;
+    });
+    const h = makeAdapter({}, channel);
     await h.adapter.start();
-    // 模拟真实场景：estimatedTokensAfter ≠ usage.totalTokens
-    // M7 Finding 1 / M11 defect 实证：estimatedTokensAfter 是压缩后上下文水位
-    h.channel.emit({ type: 'agent_start' });
-    h.channel.emit({ type: 'turn_start' });
+    h.events.length = 0;
     const done = h.adapter.prompt('list files');
     await Promise.resolve();
-    
-    // simulated get_session_stats 响应 - 压缩后 tokens 可能不可靠或为 null
-    // 这正是我们需要 estimatedTokensAfter 的原因
-    const oldRequireChannel = (h.adapter as any).requireChannel;
-    const channel = oldRequireChannel.call(h.adapter);
-    (h.adapter as any).requireChannel = () => ({
-      ...channel,
-      request: async (type: any) => {
-        if (type.type === 'get_session_stats') {
-          return {
-            success: true,
-            data: {
-              sessionFile: '/fake/path',
-              contextUsage: { tokens: null, contextWindow: 120000 }, // tokens 为 null
-            },
-          };
-        }
-        return channel.request(type);
-      },
-    });
-    
-    // estimatedTokensAfter=1492, usage.totalTokens=153 — 使用后者会错误报告水位
+
+    h.channel.emit({ type: 'agent_start' });
+    h.channel.emit({ type: 'turn_start' });
     h.channel.emit({
       type: 'compaction_end',
       reason: 'threshold',
@@ -1381,53 +1372,42 @@ describe('PiAdapter · R3 P2 回归', () => {
       aborted: false,
       willRetry: false,
     });
-    
-    // 立即检查 contextUsed 的临时值（在 refreshSessionStats 调用之前）
-    const afterCompactionContextUsed = (h.adapter as any).contextUsed;
-    expect(afterCompactionContextUsed).toBe(1492);
-    
-    h.channel.emit({ type: 'message_start', message: {} as any });
-    h.channel.emit({ type: 'message_end', message: {} as any });
+
+    h.channel.emit({ type: 'message_start', message: assistantMessage({}) });
+    h.channel.emit({ type: 'message_end', message: assistantMessage({}) });
     h.channel.emit({ type: 'agent_settled', aborted: false });
     await done.catch(() => undefined);
-    
-    // 恢复 mock
-    (h.adapter as any).requireChannel = () => channel;
-    
-    // 用量仍正确入账 - 注意 message_start/message_end 会增加 usage，但压缩调用的用量应正确计入
+
+    // 压缩后水位取 estimatedTokensAfter=1492；不得回退成 totalTokens=153。
+    const usage = of(h.events, 'usage.update');
+    expect(usage.some((u) => u.used === 1492)).toBe(true);
+    expect(usage.some((u) => u.used === 153)).toBe(false);
+    // 压缩调用自身的用量仍入账（不混入上下文水位）。
     const turnEnded = of(h.events, 'turn.ended')[0];
-    expect(turnEnded?.usage?.apiCalls).toBe(1); // 只有压缩调用
-    expect(turnEnded?.usage?.outputTokens).toBeGreaterThanOrEqual(3); // 至少应有压缩输出的 tokens
+    expect(turnEnded?.usage?.apiCalls).toBe(1);
+    expect(turnEnded?.usage?.outputTokens).toBeGreaterThanOrEqual(3);
   });
 
   it('★ 自动压缩缺少 estimatedTokensAfter 时保留原水位不伪造', async () => {
-    const h = makeAdapter();
-    await h.adapter.start();
-    
-    // simulated get_session_stats 保持旧值（无 estimatedTokensAfter 时不应伪造）
-    const oldRequireChannel = (h.adapter as any).requireChannel;
-    const channel = oldRequireChannel.call(h.adapter);
-    (h.adapter as any).requireChannel = () => ({
-      ...channel,
-      request: async (type: any) => {
-        if (type.type === 'get_session_stats') {
-          return {
-            success: true,
-            data: {
-              sessionFile: '/fake/path',
-              contextUsage: { tokens: 5000, contextWindow: 120000 }, // 保持原有水位
-            },
-          };
-        }
-        return channel.request(type);
-      },
+    // 旧版本事件可能缺 estimatedTokensAfter：不得伪造水位，refresh 后保留
+    // get_session_stats 的可靠读数（5000）。
+    const channel = new FakePiChannel((cmd) => {
+      if (cmd.type === 'get_session_stats') {
+        return {
+          success: true,
+          data: { contextUsage: { tokens: 5000, contextWindow: 120000 } },
+        };
+      }
+      return undefined;
     });
-    
+    const h = makeAdapter({}, channel);
+    await h.adapter.start();
+    h.events.length = 0;
+
     h.channel.emit({ type: 'agent_start' });
     h.channel.emit({ type: 'turn_start' });
     const done = h.adapter.prompt('test');
     await Promise.resolve();
-    // 旧版本事件可能缺少 estimatedTokensAfter 字段
     h.channel.emit({
       type: 'compaction_end',
       reason: 'overflow',
@@ -1439,24 +1419,15 @@ describe('PiAdapter · R3 P2 回归', () => {
       aborted: false,
       willRetry: false,
     });
-    
-    h.channel.emit({ type: 'message_start', message: {} as any });
-    h.channel.emit({ type: 'message_end', message: {} as any });
+
+    h.channel.emit({ type: 'message_start', message: assistantMessage({}) });
+    h.channel.emit({ type: 'message_end', message: assistantMessage({}) });
     h.channel.emit({ type: 'agent_settled', aborted: false });
     await done.catch(() => undefined);
-    
-    // 恢复 mock
-    (h.adapter as any).requireChannel = () => channel;
-    
-    // 查找最后一次 usage.update 事件来验证最终的水位
-    let lastContextUsed: number | undefined;
-    for (const event of h.events) {
-      if (event.type === 'usage.update') {
-        lastContextUsed = event.used;
-      }
-    }
-    
-    // 当字段缺失时，不应伪造水位，应基于 refreshSessionStats 的返回值（5000）
+
+    // 字段缺失时不伪造：最终水位基于 refreshSessionStats 的 5000。
+    const usageUpdates = of(h.events, 'usage.update');
+    const lastContextUsed = usageUpdates.at(-1)?.used;
     expect(lastContextUsed).toBe(5000);
   });
 
