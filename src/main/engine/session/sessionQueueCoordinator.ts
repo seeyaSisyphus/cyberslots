@@ -10,6 +10,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { OutboxStore } from '../../outbox/OutboxStore';
 import type { OutboxEnqueueInput, OutboxMoveDirection } from '../../outbox/types';
+import { evaluateHostControlCommand, type HostControlState } from '../ir';
 import type { CommandCausalityTracker } from './commandCausality';
 import type { LiveSession } from './sessionTypes';
 
@@ -257,11 +258,19 @@ export class SessionQueueCoordinator {
 
     // Idle fallback: send directly as a normal turn (or goal), removing from queue only after dispatch reaches engine.
     if (!busy) {
-      if (
-        this.host.isCompacting?.(sessionId) ||
-        this.host.isCancelling?.(sessionId) ||
-        this.host.isUndoing(sessionId)
-      ) {
+      const idleControlState: HostControlState = {
+        status: s.meta.status,
+        closing: this.host.isClosing(sessionId),
+        undoing: this.host.isUndoing(sessionId),
+        compacting: this.host.isCompacting?.(sessionId) === true,
+        dispatching: this.host.isDispatching(sessionId),
+        worktreeBusy: this.host.worktreeOpBlocking(sessionId),
+        archived: Boolean(s.meta.archived),
+        locked: Boolean(s.meta.locked),
+        cancelling: this.host.isCancelling?.(sessionId) === true,
+      };
+      const idleDecision = evaluateHostControlCommand(idleControlState, 'prompt');
+      if (!idleDecision.allowed) {
         return {
           sessionId,
           items: list,
@@ -701,13 +710,24 @@ export class SessionQueueCoordinator {
   private blockReason(sessionId: string, s: LiveSession): string | null {
     if (s.meta.status === 'running' || s.meta.status === 'awaiting' || s.starting) return 'status';
     if (this.host.isAccountHandovering?.(sessionId)) return 'handovering';
-    if (this.host.isClosing(sessionId)) return 'closing';
     if (this.queueDispatchArmed.has(sessionId)) return 'armed';
     if (this.host.isDispatching(sessionId)) return 'dispatching';
-    if (this.host.isCancelling?.(sessionId)) return 'cancelling';
-    if (this.host.isCompacting?.(sessionId)) return 'compacting';
-    if (this.host.isUndoing(sessionId)) return 'undoing';
-    if (this.host.worktreeOpBlocking(sessionId)) return 'worktree-busy';
+    const decision = evaluateHostControlCommand(
+      {
+        status: s.meta.status,
+        closing: this.host.isClosing(sessionId),
+        undoing: this.host.isUndoing(sessionId),
+        compacting: this.host.isCompacting?.(sessionId) === true,
+        dispatching: this.host.isDispatching(sessionId),
+        worktreeBusy: this.host.worktreeOpBlocking(sessionId),
+        // cron/auto 排队项的归档门控由 tryDispatchNext 按 source 裁决
+        archived: false,
+        locked: Boolean(s.meta.locked),
+        cancelling: this.host.isCancelling?.(sessionId) === true,
+      },
+      'prompt',
+    );
+    if (!decision.allowed) return decision.reason;
     if (this.host.hasActiveTurnRetry(sessionId)) return 'turn-retry';
     if (
       projectBackgroundActivity({

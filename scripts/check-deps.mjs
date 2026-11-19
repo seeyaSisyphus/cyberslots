@@ -23,7 +23,7 @@
  *                        mobile/src/** 与包 electron；value / type / dynamic 全拦
  *                        （应用层被桌面 IPC 与手机 RPC 共用，反向认识传输层/客户端即失去跨端复用）
  *   D10 session-manager-no-engine-import
- *                        SessionManager.ts 禁止 import 具体引擎适配模块（含 *Shared / providers/<engine>）
+ *                        SessionManager.ts 与 src/main/engine/session/** 禁止 import 具体引擎适配模块（含 *Shared / providers/<engine>）
  *   D11 core-no-remote   core / app / cron / race / xagent 禁止 import src/main/remote/**（value / type / dynamic 全拦）
  *   D12 transport-no-bypass
  *                        传输层（ipc.ts / ipc/** / remote/**）与客户端不得绕过 ApplicationServices 直连已收口模块
@@ -33,6 +33,9 @@
  *   D13 ipc-composer-no-direct-engine-import
  *                        src/main/ipc.ts、src/main/ipc/** 与 src/renderer/src/components/Composer.tsx
  *                        禁止直接 import 具体引擎实现或引擎 UI 子模块（需通过端口/引擎注册中心解耦）
+ *   D14 dialect-pure     引擎方言/纯解码器（dialect/**、dialect.ts、dialectInbound.ts、*WireDecoder.ts）
+ *                        禁止依赖 Node 内置 I/O/进程/网络/加密包与 Adapter/ServerHost/WsClient/SessionManager/
+ *                        AccountPool/Warmup/session/** / providers/**（value / type / dynamic 全拦）
  *
  * 口径：
  *   - 边分三类：value（静态 import / export … from / require）、type（`import type` / 全部说明符
@@ -87,6 +90,7 @@ export const RULES = {
   D11: 'core-no-remote',
   D12: 'transport-no-bypass',
   D13: 'ipc-composer-no-direct-engine-import',
+  D14: 'dialect-pure',
 };
 
 // ------------------------------------------------------------------ 扫描与解析
@@ -261,6 +265,22 @@ function isConcreteEngineModule(p) {
   return false;
 }
 
+/** D14：引擎方言/纯解码器模块路径模式与禁入边界。 */
+const DIALECT_MOD_RE = /^src\/main\/engine\/[^/]+\/(?:dialect(?:\/|Inbound\.ts$|\.ts$)|[a-z]+WireDecoder\.ts$)/;
+const DIALECT_FORBIDDEN_PKGS = new Set([
+  'pkg:electron',
+  'pkg:fs',
+  'pkg:child_process',
+  'pkg:net',
+  'pkg:http',
+  'pkg:https',
+  'pkg:ws',
+  'pkg:os',
+  'pkg:crypto',
+  'pkg:worker_threads',
+]);
+const DIALECT_FORBIDDEN_TARGET_RE = /(?:Adapter|ServerHost|WsClient|SessionManager|AccountPool|Warmup)\.ts$/;
+
 /** 返回违规键数组（稳定、可入基线）：`<rule>|<from>-><to>`。 */
 export function violationsOf(edges) {
   const out = new Set();
@@ -273,6 +293,9 @@ export function violationsOf(edges) {
     if (under(from, 'src/main/app')) {
       const forbidden = to === 'pkg:electron' || (!to.startsWith('pkg:') && APP_FORBIDDEN.some((p) => under(to, p)));
       if (forbidden) add('D9', e);
+    }
+    if (DIALECT_MOD_RE.test(from) && to.startsWith('pkg:')) {
+      if (to.startsWith('pkg:node:') || DIALECT_FORBIDDEN_PKGS.has(to)) add('D14', e);
     }
     if (to.startsWith('pkg:')) {
       if (to === 'pkg:electron' && under(from, 'src/shared')) add('D1', e);
@@ -300,9 +323,19 @@ export function violationsOf(edges) {
     if ((isBrowser(from) && isWebBrowser(to)) || (isWebBrowser(from) && isBrowser(to))) {
       if (kind !== 'type') add('D8', e);
     }
-    // D10：SessionManager.ts 禁止新增对具体引擎模块（含 *Shared / providers/<engine>）的 import（value / type / dynamic 全拦）。
-    if (from === 'src/main/engine/SessionManager.ts' && isConcreteEngineModule(to)) {
+    // D10：SessionManager.ts 与 src/main/engine/session/** 禁止新增对具体引擎模块（含 *Shared / providers/<engine>）的 import（value / type / dynamic 全拦）。
+    if (
+      (from === 'src/main/engine/SessionManager.ts' || under(from, 'src/main/engine/session')) &&
+      isConcreteEngineModule(to)
+    ) {
       add('D10', e);
+    }
+    // D14：引擎方言/纯解码器禁止反向依赖宿主、适配器、传输或账号池模块（value / type / dynamic 全拦）。
+    if (
+      DIALECT_MOD_RE.test(from) &&
+      (DIALECT_FORBIDDEN_TARGET_RE.test(to) || under(to, 'src/main/engine/session') || under(to, 'src/main/providers'))
+    ) {
+      add('D14', e);
     }
     // D11：core/app/feature 层禁止 import src/main/remote/**（value / type / dynamic 全拦）。
     if (CORE_NO_REMOTE_DIRS.some((p) => under(from, p)) && under(to, 'src/main/remote')) {
@@ -603,9 +636,6 @@ function selftest() {
     put('src/main/app/engineType.ts', "import type { T } from '../engine/m';\nexport type U = T;\n"); // 正例：app→engine 仅类型
     put('src/main/remote/rpc.ts', 'export const rpc = 1;\n');
     put('src/main/remote/callsApp.ts', "import { svc } from '../app/svc';\nexport const c = svc;\n"); // 正例：remote→app
-    put('src/main/remote/rpcBadRoutes.ts', "import { wtSvc } from '../worktree/svc';\nexport const rbr = wtSvc;\n"); // 反例：rpc*Routes→worktree 值依赖
-    put('src/main/ipc/cron.ipc.ts', "import { runner } from '../cron/runner';\nexport const ic = runner;\n"); // 反例：ipc/*.ipc→cron 值依赖
-    put('src/main/ipc/race.ipc.ts', "import type { R } from '../race/r';\nexport type IR = R;\n"); // 正例：ipc/*.ipc→race type-only
     put('src/main/composition/wiring.ts', 'export const wiring = 1;\n');
     put('src/main/ipc.ts', 'export const x = 1;\n');
     put('src/main/app/remoteUser.ts', "import { rpc } from '../remote/rpc';\nexport const u = rpc;\n"); // 反例：app→remote 值
@@ -669,6 +699,32 @@ function selftest() {
     ); // 反例：transport→browse / skillProposalStatus(type) / sidechat(dynamic) / worktree(value)
     put('src/renderer/src/badBypass.ts', "import { mergePrompt } from '@shared/worktreeMergePrompt';\nexport const bb = mergePrompt;\n"); // 反例：renderer→worktreeMergePrompt
     put('mobile/src/badBypass.ts', "import { guard } from '@shared/sidechat';\nexport const mb = guard;\n"); // 反例：mobile→sidechat
+    put('src/main/remote/rpcBadRoutes.ts', "import { wtSvc } from '../worktree/svc';\nexport const rbr = wtSvc;\n"); // 反例：rpc*Routes→worktree 值依赖
+    put('src/main/ipc/cron.ipc.ts', "import { runner } from '../cron/runner';\nexport const ic = runner;\n"); // 反例：ipc/*.ipc→cron 值依赖
+    put('src/main/ipc/race.ipc.ts', "import type { R } from '../race/r';\nexport type IR = R;\n"); // 正例：ipc/*.ipc→race type-only
+    // D10 扩面：src/main/engine/session/** 同样禁止直接 import 具体引擎模块
+    put(
+      'src/main/engine/session/badCoord.ts',
+      [
+        "import { a } from '../claude/a';",
+        "import { kp } from '../../providers/kimi/p';",
+        'export const bad = [a, kp];',
+      ].join('\n'),
+    );
+    put('src/main/engine/session/okCoord.ts', "import { reg } from '../engineRegistry';\nexport const ok = reg;\n");
+    // D14：dialect / *WireDecoder 纯净性（禁 Node I/O 包与 Adapter/Session 等宿主依赖）
+    put('src/main/engine/codex/CodexAdapter.ts', 'export const adapter = 1;\n');
+    put(
+      'src/main/engine/codex/codexWireDecoder.ts',
+      [
+        "import { readFileSync } from 'node:fs';",
+        "import WebSocket from 'ws';",
+        "import { adapter } from './CodexAdapter';",
+        "import { ok } from '../session/okCoord';",
+        'export const dec = [readFileSync, WebSocket, adapter, ok];',
+      ].join('\n'),
+    );
+    put('src/main/engine/codex/dialect/ok.ts', "import { pure } from '../../../shared/pure';\nexport const ok = pure;\n");
     // D13：IPC 与 Composer 禁止直接依赖具体引擎模块
     put('src/main/ipc/engine.ipc.ts', "import { T } from '../engine/codex/b';\nexport type IpcBad = T;\n");
     put('src/renderer/src/components/composer/AntigravityAccountMenu.tsx', 'export const A = 1;\n');
@@ -720,6 +776,14 @@ function selftest() {
     expect(has('D10', 'src/main/engine/SessionManager.ts', 'src/main/engine/ompShared/s.ts'), 'D10 应拦 SessionManager→ompShared dynamic');
     expect(has('D10', 'src/main/engine/SessionManager.ts', 'src/main/providers/kimi/p.ts'), 'D10 应拦 SessionManager→providers/kimi');
     expect(!has('D10', 'src/main/engine/SessionManager.ts', 'src/main/engine/engineRegistry.ts'), 'D10 不应拦 SessionManager→engineRegistry');
+    expect(has('D10', 'src/main/engine/session/badCoord.ts', 'src/main/engine/claude/a.ts'), 'D10 应拦 session/→claude');
+    expect(has('D10', 'src/main/engine/session/badCoord.ts', 'src/main/providers/kimi/p.ts'), 'D10 应拦 session/→providers/kimi');
+    expect(!has('D10', 'src/main/engine/session/okCoord.ts', 'src/main/engine/engineRegistry.ts'), 'D10 不应拦 session/→engineRegistry');
+    expect(has('D14', 'src/main/engine/codex/codexWireDecoder.ts', 'pkg:node:fs'), 'D14 应拦 decoder→node:fs');
+    expect(has('D14', 'src/main/engine/codex/codexWireDecoder.ts', 'pkg:ws'), 'D14 应拦 decoder→ws');
+    expect(has('D14', 'src/main/engine/codex/codexWireDecoder.ts', 'src/main/engine/codex/CodexAdapter.ts'), 'D14 应拦 decoder→CodexAdapter');
+    expect(has('D14', 'src/main/engine/codex/codexWireDecoder.ts', 'src/main/engine/session/okCoord.ts'), 'D14 应拦 decoder→session/');
+    expect(!has('D14', 'src/main/engine/codex/dialect/ok.ts', 'src/shared/pure.ts'), 'D14 不应拦 dialect→shared');
     expect(has('D11', 'src/main/engine/remoteLeaker.ts', 'src/main/remote/rpc.ts'), 'D11 应拦 engine→remote');
     expect(has('D11', 'src/main/app/remoteUser.ts', 'src/main/remote/rpc.ts'), 'D11 应拦 app→remote');
     expect(has('D11', 'src/main/cron/remoteTypeLeaker.ts', 'src/main/remote/rpc.ts'), 'D11 应拦 cron→remote type import');
@@ -799,7 +863,7 @@ function selftest() {
     for (const f of fails) console.error(`[check-deps selftest] FAIL: ${f}`);
     return 1;
   }
-  console.log('[check-deps selftest] OK（D1–D13 正反例 + 棘轮三态）');
+  console.log('[check-deps selftest] OK（D1–D14 正反例 + 棘轮三态）');
   return 0;
 }
 

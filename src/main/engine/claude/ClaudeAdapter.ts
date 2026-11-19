@@ -48,7 +48,7 @@ import {
   reportProtocolIssue,
   TurnLifecycleKernel,
   TurnSettlementController,
-  createLegacyKernelModes,
+  createAuthoritativeKernelModes,
   defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
@@ -57,15 +57,7 @@ import {
 import { parseClaudeWireLine } from './dialect/wireParse';
 
 export const DEFAULT_CLAUDE_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createLegacyKernelModes({
-    background: 'authoritative',
-    turnSettlement: 'authoritative',
-    usage: 'authoritative',
-    compaction: 'authoritative',
-    retry: 'authoritative',
-    question: 'authoritative',
-    subagentCard: 'authoritative',
-  }),
+  kernels: createAuthoritativeKernelModes(),
   background: {
     keyed: true,
     pendingChannel: true,

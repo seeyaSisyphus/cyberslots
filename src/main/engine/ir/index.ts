@@ -91,6 +91,7 @@ export {
   type UsageSampleEvidence,
 } from './evidenceTypes';
 export {
+  createAuthoritativeKernelModes,
   createLegacyKernelModes,
   defineProtocolProfile,
   resolveProtocolProfile,

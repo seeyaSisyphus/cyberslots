@@ -51,6 +51,7 @@
         "test/transcriptCrossEnd.parity.test.tsx",
         "test/streamKernel.imports.test.ts",
         "test/engineCapabilityEmitParity.test.ts",
+        "src/main/engine/ir/engineStateMachine.property.test.ts",
         "src/main/engine/ir/hostControlKernel.model.test.ts",
         "src/main/engine/ir/protocolProfile.test.ts"
       ],
@@ -103,6 +104,7 @@
         "src/main/engine/session/sessionQueueCoordinator.auditFixes.test.ts",
         "src/main/engine/session/commandCausality.test.ts",
         "src/main/engine/session/sessionHandshakeMachine.test.ts",
+        "src/main/engine/session/hostControlWiring.test.ts",
         "src/main/engine/SessionManager.startResetRace.test.ts",
         "src/main/engine/SessionManager.towerSnapshot.test.ts",
         "src/main/engine/adapterConstruction.guard.test.ts"

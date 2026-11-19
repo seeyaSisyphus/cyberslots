@@ -16,7 +16,6 @@ import type {
 } from '@shared/types';
 import { planModeSupported } from '@shared/types';
 import { capabilityOf } from '@shared/engineCapabilities';
-import { isSessionArchiveBlocked } from '@shared/sessionActivity';
 import type {
   SessionChangeDiff,
   SessionChangeEntry,
@@ -532,28 +531,30 @@ export class SessionLifecycleOpsCoordinator {
     messageId: string,
   ): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[]; sentAsGoal?: boolean }> {
     const s = this.host.require(sessionId);
-    if (s.meta.archived) {
-      throw new Error(L('已归档会话不能回退提问', 'Archived sessions cannot undo a prompt'));
-    }
-    if (s.meta.status === 'running' || s.meta.status === 'awaiting') {
-      throw new Error(L('会话进行中，无法回退', 'Session is busy — cannot undo'));
-    }
-    if (this.host.isDispatching(sessionId)) {
-      throw new Error(
-        L('会话正在投递消息，请稍候再回退', 'Session is dispatching a message — try again shortly'),
-      );
-    }
-    if (this.host.undoingSessions.has(sessionId)) {
-      throw new Error(L('会话正在回退，请勿重复操作', 'Session is already being rolled back'));
-    }
     const ctrl = this.controlState(sessionId, s);
     const undoDecision = evaluateHostControlCommand(ctrl, 'undo');
     if (!undoDecision.allowed) {
-      throw new Error(
-        undoDecision.reason === 'compacting'
-          ? L('压缩进行中，结束后才能回退', 'Compaction is in progress — finish it before undoing')
-          : L('工作区操作进行中，请稍候再回退', 'Workspace operation is busy — try again shortly'),
-      );
+      switch (undoDecision.reason) {
+        case 'archived':
+          throw new Error(L('已归档会话不能回退提问', 'Archived sessions cannot undo a prompt'));
+        case 'status-busy':
+          throw new Error(L('会话进行中，无法回退', 'Session is busy — cannot undo'));
+        case 'dispatching':
+          throw new Error(
+            L('会话正在投递消息，请稍候再回退', 'Session is dispatching a message — try again shortly'),
+          );
+        case 'undoing':
+          throw new Error(L('会话正在回退，请勿重复操作', 'Session is already being rolled back'));
+        case 'compacting':
+          throw new Error(L('压缩进行中，结束后才能回退', 'Compaction is in progress — finish it before undoing'));
+        case 'closing':
+          throw new Error(L('会话正在关闭，请稍候再回退', 'Session is closing — cannot undo'));
+        case 'cancelling':
+          throw new Error(L('会话正在中止，请稍候再回退', 'Session is cancelling — try again shortly'));
+        case 'worktree-busy':
+        default:
+          throw new Error(L('工作区操作进行中，请稍候再回退', 'Workspace operation is busy — try again shortly'));
+      }
     }
     this.host.undoingSessions.add(sessionId);
     let completed = false;
@@ -677,11 +678,13 @@ export class SessionLifecycleOpsCoordinator {
     if (capabilityOf(s.meta.engine, 'compact')?.state === 'unsupported') {
       throw new Error(L(`引擎 ${s.meta.engine} 不支持上下文压缩`, `Engine ${s.meta.engine} does not support context compaction`));
     }
-    if (this.host.compactingSessions?.has(sessionId)) {
-      throw new Error(L('压缩已在进行中，请等它完成', 'A compaction is already in progress — wait for it to finish'));
-    }
-    if (!evaluateHostControlCommand(this.controlState(sessionId, s), 'compact').allowed) {
-      throw new Error(L('会话忙碌或状态不允许压缩', 'Session is busy — cannot compact right now'));
+    const compactDecision = evaluateHostControlCommand(this.controlState(sessionId, s), 'compact');
+    if (!compactDecision.allowed) {
+      throw new Error(
+        compactDecision.reason === 'compacting'
+          ? L('压缩已在进行中，请等它完成', 'A compaction is already in progress — wait for it to finish')
+          : L('会话忙碌或状态不允许压缩', 'Session is busy — cannot compact right now'),
+      );
     }
     this.host.compactingSessions?.add(sessionId);
     try {
@@ -753,47 +756,42 @@ export class SessionLifecycleOpsCoordinator {
 
   setArchived(sessionId: string, archived: boolean): void {
     const s = this.host.require(sessionId);
-    if (archived && s.meta.locked) {
-      throw new Error(L('对话已锁定，请先解锁后再归档', 'This chat is locked — unlock it before archiving'));
-    }
-    if (archived && !this.host.policyOf(s.meta).archivable) {
-      throw new Error(
-        s.meta.derivedKind === 'xagent'
-          ? L('子代理派生会话不可归档（随任务结束自动销毁）', 'Derived subagent sessions cannot be archived')
-          : L(
-              '赛马角色会话不可归档（随赛马收官自动结束）',
-              'Race role sessions cannot be archived (they end with the race)',
-            ),
-      );
-    }
-    if (
-      archived &&
-      isSessionArchiveBlocked({
-        status: s.meta.status,
-        dispatching: this.host.isDispatching(sessionId),
-        undoing: this.host.undoingSessions.has(sessionId),
-        compacting: this.host.compactingSessions?.has(sessionId) === true,
-      })
-    ) {
-      throw new Error(
-        L(
-          '会话执行中或等待应答，结束后才能归档',
-          'Finish the running turn (or answer the pending prompt) before archiving',
-        ),
-      );
-    }
-    if (archived && this.host.worktreeOpsBusy?.has(sessionId)) {
-      throw new Error(L('工作区操作进行中，结束后才能归档', 'Finish workspace operations before archiving'));
-    }
-    if (archived && this.host.raceActiveForHost(sessionId)) {
-      throw new Error(
-        L('名下赛马进行中，结束后才能归档', 'A race under this session is running — finish it before archiving'),
-      );
-    }
-    if (archived && this.host.hasActiveDerived?.(sessionId)) {
-      throw new Error(
-        L('名下子代理运行中，结束后才能归档', 'Subagent tasks under this session are running — finish them before archiving'),
-      );
+    if (archived) {
+      const archiveDecision = evaluateHostControlCommand(this.controlState(sessionId, s), 'archive');
+      if (!archiveDecision.allowed && archiveDecision.reason === 'locked') {
+        throw new Error(L('对话已锁定，请先解锁后再归档', 'This chat is locked — unlock it before archiving'));
+      }
+      if (!this.host.policyOf(s.meta).archivable) {
+        throw new Error(
+          s.meta.derivedKind === 'xagent'
+            ? L('子代理派生会话不可归档（随任务结束自动销毁）', 'Derived subagent sessions cannot be archived')
+            : L(
+                '赛马角色会话不可归档（随赛马收官自动结束）',
+                'Race role sessions cannot be archived (they end with the race)',
+              ),
+        );
+      }
+      if (!archiveDecision.allowed) {
+        if (archiveDecision.reason === 'worktree-busy') {
+          throw new Error(L('工作区操作进行中，结束后才能归档', 'Finish workspace operations before archiving'));
+        }
+        throw new Error(
+          L(
+            '会话执行中或等待应答，结束后才能归档',
+            'Finish the running turn (or answer the pending prompt) before archiving',
+          ),
+        );
+      }
+      if (this.host.raceActiveForHost(sessionId)) {
+        throw new Error(
+          L('名下赛马进行中，结束后才能归档', 'A race under this session is running — finish it before archiving'),
+        );
+      }
+      if (this.host.hasActiveDerived?.(sessionId)) {
+        throw new Error(
+          L('名下子代理运行中，结束后才能归档', 'Subagent tasks under this session are running — finish them before archiving'),
+        );
+      }
     }
     s.meta.archived = archived;
     s.meta.archivedAt = archived ? Date.now() : undefined;
@@ -856,6 +854,7 @@ export class SessionLifecycleOpsCoordinator {
     if (inFlight) return inFlight;
     const s = this.host.sessions.get(sessionId);
     if (!s) return;
+    evaluateHostControlCommand(this.controlState(sessionId, s), 'close');
     this.host.closingSessions.add(sessionId);
     const run = (async () => {
       try {

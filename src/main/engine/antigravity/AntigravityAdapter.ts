@@ -50,6 +50,7 @@ import {
   DialectCensusTracker,
   EngineSessionPipeline,
   TurnLifecycleKernel,
+  createAuthoritativeKernelModes,
   defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
@@ -192,15 +193,7 @@ export interface AntigravityAdapterOptions {
 
 /** 独立实例化 AntigravityAdapter 未从 plugin 注入时的保底协议画像（与 antigravity.plugin.ts 对齐）。 */
 export const DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: {
-    background: 'authoritative',
-    turnSettlement: 'authoritative',
-    usage: 'authoritative',
-    compaction: 'authoritative',
-    retry: 'authoritative',
-    question: 'authoritative',
-    subagentCard: 'authoritative',
-  },
+  kernels: createAuthoritativeKernelModes(),
   background: {
     keyed: true,
     pendingChannel: true,
@@ -374,7 +367,7 @@ export class AntigravityAdapter
     });
     this.kernel = this.pipeline.turnKernel;
     this.questions = new QuestionFlowController<PendingElicitation>({
-      profile: opts.protocolProfile?.question,
+      profile: this.pipeline.profile.question,
       emit: (ev) => {
         if (ev.type !== 'permission.resolved') return;
         this.kernel.applyIntent({
@@ -389,7 +382,7 @@ export class AntigravityAdapter
       toolCards: this.kernel.toolCards,
       getCwd: () => this.opts.cwd,
       initialContextSize: opts.contextWindow ?? 0,
-      usageProfile: opts.protocolProfile?.usage,
+      usageProfile: this.pipeline.profile.usage,
       onToolNonTerminal: (id) => {
         if (this.selfResumed) this.liveToolIds.add(id);
       },
@@ -397,7 +390,7 @@ export class AntigravityAdapter
     });
     this.quota = opts.quota ?? NOOP_QUOTA_CLASSIFIER;
     this.selfResumedQuiet = new SelfResumedQuiet(opts.selfResumedQuietMs ?? SELF_RESUMED_QUIET_MS);
-    const bgProfile = opts.protocolProfile?.background;
+    const bgProfile = this.pipeline.profile.background;
     const bgPendingTtlMs = bgProfile
       ? (opts.backgroundPendingTimeoutMs ?? bgProfile.pendingTtlMs)
       : (opts.backgroundPendingTimeoutMs ?? ANTIGRAVITY_BG_PENDING_TIMEOUT_MS);
@@ -513,7 +506,7 @@ export class AntigravityAdapter
       env: () => this.opts.env,
       pollMs: this.opts.transcriptPollMs ?? DEFAULT_TRANSCRIPT_POLL_MS,
       bindTimeoutMs: this.opts.subagentDispatchBindTimeoutMs ?? DEFAULT_SUBAGENT_BIND_TIMEOUT_MS,
-      subagentCardProfile: this.opts.protocolProfile?.subagentCard,
+      subagentCardProfile: this.pipeline.profile.subagentCard,
     }));
     this.turnWatchdog = new TurnWatchdog(
       () => this.opts.turnTimeoutMin || DEFAULT_TURN_WATCHDOG_MIN,
@@ -568,7 +561,7 @@ export class AntigravityAdapter
       core: this.core,
       kernel: this.kernel,
       watchdog: this.turnWatchdog,
-      turnSettlement: opts.protocolProfile?.turnSettlement,
+      turnSettlement: this.pipeline.profile.turnSettlement,
       turnSettlementController: this.pipeline.settlement,
       plugins: [transcriptSyncPlugin, backgroundCommandPlugin],
       onAdoptSelfResumed: (reason, nextTurnId) => {

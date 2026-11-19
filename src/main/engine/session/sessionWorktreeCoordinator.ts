@@ -47,6 +47,7 @@ import type { WorktreeError, worktreeService } from '../../worktree/WorktreeServ
 import type { ChangeTracker } from '../changeTracker';
 import { resolveCompactedHistory } from '../compactionHistory';
 import type { FacetedEngineAdapter } from '../EngineAdapter';
+import { evaluateHostControlCommand, type HostControlState } from '../ir';
 import type { MessageStore } from '../messageStore';
 import { buildWorktreeMergeSummaryText, resolveRehomeNativeCodec, shouldWarnMergeReturnTrimsContext } from '../sessionRehome';
 import {
@@ -65,6 +66,10 @@ export interface WorktreeHost {
   readonly changes: Pick<ChangeTracker, 'rebindRoot' | 'destroyRoot'>;
   readonly dispatchingCount: Map<string, number>;
   readonly worktreeOpsBusy: Set<string>;
+  readonly closingSessions?: ReadonlySet<string>;
+  readonly undoingSessions?: ReadonlySet<string>;
+  readonly compactingSessions?: ReadonlySet<string>;
+  isCancelling?: (sessionId: string) => boolean;
   readonly rehomeTrimCache: Map<string, { signature: string; value: boolean }>;
   require: (sessionId: string) => LiveSession;
   policyOf: (meta: Pick<SessionMeta, 'raceId' | 'sidechat'>) => SessionPolicy;
@@ -320,16 +325,7 @@ export class SessionWorktreeCoordinator {
     if (s.meta.chatMode !== 'work') {
       throw new Error(L('纯聊天会话不能添加项目', 'Chat sessions cannot join a workspace'));
     }
-    if (
-      s.meta.status === 'running' ||
-      s.meta.status === 'awaiting' ||
-      s.meta.status === 'starting' ||
-      (this.host.dispatchingCount.get(s.meta.id) ?? 0) > 0
-    ) {
-      throw new Error(
-        L('会话执行中，结束后才能调整工作区', 'Finish the current turn before changing the workspace'),
-      );
-    }
+    this.assertIdleForWorktreeOps(s, '调整工作区', 'changing the workspace');
     const settings = this.host.settings.get();
     const currentRoots = this.effectiveWorkspaceRoots(s.meta);
     const setChanged = req.members !== undefined;
@@ -516,13 +512,22 @@ export class SessionWorktreeCoordinator {
     return (await this.host.worktree.currentBranch(wt)) ?? wt.branch;
   }
 
+  private controlState(s: LiveSession): HostControlState {
+    return {
+      status: s.meta.status,
+      closing: this.host.closingSessions?.has(s.meta.id) === true,
+      undoing: this.host.undoingSessions?.has(s.meta.id) === true,
+      compacting: this.host.compactingSessions?.has(s.meta.id) === true,
+      dispatching: (this.host.dispatchingCount.get(s.meta.id) ?? 0) > 0,
+      worktreeBusy: this.host.worktreeOpsBusy.has(s.meta.id),
+      archived: Boolean(s.meta.archived),
+      locked: Boolean(s.meta.locked),
+      cancelling: this.host.isCancelling?.(s.meta.id) === true,
+    };
+  }
+
   assertIdleForWorktreeOps(s: LiveSession, actionZh: string, actionEn: string): void {
-    if (
-      s.meta.status === 'running' ||
-      s.meta.status === 'awaiting' ||
-      s.meta.status === 'starting' ||
-      (this.host.dispatchingCount.get(s.meta.id) ?? 0) > 0
-    ) {
+    if (!evaluateHostControlCommand(this.controlState(s), 'worktreeOp').allowed) {
       throw new Error(L(`会话执行中，结束后才能${actionZh}`, `Finish the current turn before ${actionEn}`));
     }
   }
@@ -533,22 +538,20 @@ export class SessionWorktreeCoordinator {
     actionEn: string,
     fn: () => Promise<T>,
   ): Promise<T> {
-    if (this.host.worktreeOpsBusy.has(s.meta.id)) {
-      throw new Error(
-        L(`会话正在${actionZh}，请勿重复触发`, `Session is already ${actionEn} — wait for it to finish`),
-      );
+    const decision = evaluateHostControlCommand(this.controlState(s), 'worktreeOp');
+    if (!decision.allowed) {
+      if (decision.reason === 'worktree-busy') {
+        throw new Error(
+          L(`会话正在${actionZh}，请勿重复触发`, `Session is already ${actionEn} — wait for it to finish`),
+        );
+      }
+      throw new Error(L(`会话执行中，结束后才能${actionZh}`, `Finish the current turn before ${actionEn}`));
     }
     const wt = s.meta.worktree;
     if (wt) {
       for (const x of this.host.sessions.values()) {
         if (x.meta.id === s.meta.id || !this.host.sharesWorktree(x.meta.worktree, wt)) continue;
-        if (
-          x.meta.status === 'running' ||
-          x.meta.status === 'awaiting' ||
-          x.meta.status === 'starting' ||
-          (this.host.dispatchingCount.get(x.meta.id) ?? 0) > 0 ||
-          this.host.worktreeOpsBusy.has(x.meta.id)
-        ) {
+        if (!evaluateHostControlCommand(this.controlState(x), 'worktreeOp').allowed) {
           throw new Error(
             L(
               `另一会话正在共享的隔离区内执行，结束后才能${actionZh}`,

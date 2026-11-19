@@ -17,19 +17,22 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { UsageLedger, UsageRow } from '../../usage/usageLedger';
 import { workspacePathKey } from '../../workspace/workspacePaths';
-import type { AntigravityRecovery } from '../antigravity/antigravityRecovery';
+import {
+  isAntigravityModelUnavailableError,
+  type SessionAccountRecovery,
+} from '../engineAccountRecovery';
 import {
   antigravityCatalogKeyForSlot,
   antigravityCatalogViews,
   pickAntigravityFallbackModel,
   resolveAntigravitySlotModelFallback,
   type AntigravitySlotModelFallback,
-} from '../antigravity/antigravityCatalog';
-import { isAntigravityModelUnavailableError } from '../antigravity/antigravityTurnError';
+} from '../engineCatalogFacade';
 import { asContextWindowAware, asTelemetryReadable, type FacetedEngineAdapter } from '../EngineAdapter';
 import { auditAdapterCapabilities } from '../engineCapabilityAudit';
 import { attributeStartupError } from '../engineError';
 import { hasUnsettledToolCards } from '../historyRecovery';
+import { evaluateHostControlCommand, type HostControlState } from '../ir';
 import type { RetryChain } from '../lifecycle/retryChain';
 import type { MessageStartupFacts, MessageStore } from '../messageStore';
 import { isModelNotFoundError, isStartupModelUnavailableError, pickReplacementModel } from '../modelHeal';
@@ -63,10 +66,10 @@ export interface RuntimeLifecycleHost {
   readonly messageStore: Pick<MessageStore, 'readStartupFactsAsync' | 'isResident' | 'evict' | 'flushAll' | 'flush'>;
   readonly turnInvariants: Pick<TurnInvariantMonitor, 'reset' | 'forget'> &
     Partial<Pick<TurnInvariantMonitor, 'evaluateSilentFinalize'>>;
-  readonly agyRecovery: Pick<AntigravityRecovery, 'pending' | 'dispose'> &
+  readonly agyRecovery: Pick<SessionAccountRecovery, 'pending' | 'dispose'> &
     Partial<
       Pick<
-        AntigravityRecovery,
+        SessionAccountRecovery,
         | 'hasSlot'
         | 'isLoggedOut'
         | 'isSlotUsable'
@@ -288,16 +291,33 @@ export class SessionRuntimeLifecycle {
     await this.host.ensureRuntime(s).catch(() => undefined);
   }
 
-  async startRuntime(s: LiveSession): Promise<void> {
+  private assertStartRuntimeAllowed(s: LiveSession): void {
     if (this.host.isShuttingDown()) {
       throw new Error(L('应用正在退出，引擎已停止', 'The app is shutting down — the engine has stopped'));
     }
-    if (this.host.closingSessions.has(s.meta.id)) {
-      throw new Error(L('会话正在关闭，请稍后重试', 'Session is closing — try again shortly'));
+    const state: HostControlState = {
+      status: s.meta.status,
+      closing: this.host.closingSessions.has(s.meta.id),
+      undoing: this.host.undoingSessions.has(s.meta.id),
+      compacting: this.host.compactingSessions?.has(s.meta.id) === true,
+      dispatching: this.host.isDispatching(s.meta.id),
+      worktreeBusy: false,
+      archived: Boolean(s.meta.archived),
+      locked: Boolean(s.meta.locked),
+      cancelling: false,
+    };
+    const decision = evaluateHostControlCommand(state, 'startRuntime');
+    if (!decision.allowed) {
+      throw new Error(
+        decision.reason === 'closing'
+          ? L('会话正在关闭，请稍后重试', 'Session is closing — try again shortly')
+          : L('会话正在回退，请稍后重试', 'Session is rolling back — try again shortly'),
+      );
     }
-    if (this.host.undoingSessions.has(s.meta.id)) {
-      throw new Error(L('会话正在回退，请稍后重试', 'Session is rolling back — try again shortly'));
-    }
+  }
+
+  async startRuntime(s: LiveSession): Promise<void> {
+    this.assertStartRuntimeAllowed(s);
     if (!isKnownEngineId(s.meta.engine)) {
       throw new Error(
         L(
@@ -349,15 +369,7 @@ export class SessionRuntimeLifecycle {
     agySwitchBudget = 2,
     desiredSwitchBudget = 2,
   ): Promise<void> {
-    if (this.host.isShuttingDown()) {
-      throw new Error(L('应用正在退出，引擎已停止', 'The app is shutting down — the engine has stopped'));
-    }
-    if (this.host.closingSessions.has(s.meta.id)) {
-      throw new Error(L('会话正在关闭，请稍后重试', 'Session is closing — try again shortly'));
-    }
-    if (this.host.undoingSessions.has(s.meta.id)) {
-      throw new Error(L('会话正在回退，请稍后重试', 'Session is rolling back — try again shortly'));
-    }
+    this.assertStartRuntimeAllowed(s);
     if (s.desiredModel && s.desiredModel !== s.meta.modelId && desiredSwitchBudget > 0) {
       s.meta.modelId = s.desiredModel;
       s.modelFailureCount?.delete(s.meta.modelId);
@@ -999,6 +1011,7 @@ export class SessionRuntimeLifecycle {
     slot: AntigravityAccountSlotId,
     replayOriginal: boolean,
     activateSlot = true,
+    opts?: { skipSeed?: boolean },
   ): Promise<void> {
     const initial = this.host.require(sessionId);
     await this.handshakes.serializeHandover(
@@ -1006,17 +1019,53 @@ export class SessionRuntimeLifecycle {
       'account',
       initial.meta.engine,
       async () => {
-        this.host.messageStore.flush(sessionId);
-        await this.host.seedHistoryFor(sessionId, { replayOriginal });
+        if (!opts?.skipSeed) {
+          this.host.messageStore.flush(sessionId);
+          await this.host.seedHistoryFor(sessionId, { replayOriginal });
+        }
         const s = this.host.require(sessionId);
+        if (
+          this.host.sessions.get(sessionId) !== s ||
+          this.host.isShuttingDown() ||
+          this.host.closingSessions.has(sessionId) ||
+          this.host.undoingSessions.has(sessionId)
+        ) {
+          return;
+        }
+        const prevSlot = s.meta.antigravityAccountSlot;
+        const prevEngineSessionId = s.meta.engineSessionId;
+        const prevEngineSessionCwd = s.meta.engineSessionCwd;
+        const prevTowerRetain = s.meta.towerRetainFromEngineSessionId;
         s.meta.antigravityAccountSlot = slot;
         s.meta.engineSessionId = undefined;
         s.meta.engineSessionCwd = undefined;
         s.meta.towerRetainFromEngineSessionId = undefined;
         s.modelFailureCount?.clear();
         this.host.clearSessionRuntimeModels?.(sessionId);
-        await this.host.persistMetasNow();
-        await this.host.close(sessionId);
+        try {
+          await this.host.persistMetasNow();
+        } catch (err) {
+          s.meta.antigravityAccountSlot = prevSlot;
+          s.meta.engineSessionId = prevEngineSessionId;
+          s.meta.engineSessionCwd = prevEngineSessionCwd;
+          s.meta.towerRetainFromEngineSessionId = prevTowerRetain;
+          throw err;
+        }
+        const prevStarting = s.starting;
+        try {
+          await this.host.close(sessionId);
+        } catch (closeErr) {
+          this.detachAdapter(s);
+          if (s.starting === prevStarting) s.starting = undefined;
+          if (!this.host.isShuttingDown() && !this.host.closingSessions.has(sessionId)) {
+            s.closedByUser = false;
+          }
+          throw closeErr;
+        }
+        if (s.starting === prevStarting) s.starting = undefined;
+        if (!this.host.isShuttingDown() && !this.host.closingSessions.has(sessionId)) {
+          s.closedByUser = false;
+        }
         if (activateSlot) this.host.setActiveAccountSlot(slot);
         this.host.forward(sessionId, {
           type: 'session.meta',

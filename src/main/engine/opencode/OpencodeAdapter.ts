@@ -62,7 +62,7 @@ import {
   EngineSessionPipeline,
   TurnLifecycleKernel,
   TurnSettlementController,
-  createLegacyKernelModes,
+  createAuthoritativeKernelModes,
   defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
@@ -193,15 +193,7 @@ function internalDirRules(): Json[] {
 }
 
 export const DEFAULT_OPENCODE_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createLegacyKernelModes({
-    background: 'authoritative',
-    turnSettlement: 'authoritative',
-    usage: 'authoritative',
-    compaction: 'authoritative',
-    retry: 'authoritative',
-    question: 'authoritative',
-    subagentCard: 'authoritative',
-  }),
+  kernels: createAuthoritativeKernelModes(),
   background: {
     keyed: true,
     pendingChannel: false,
@@ -430,11 +422,11 @@ export class OpencodeAdapter
         emit: (s) => this.kernel.applyIntent({ kind: 'background.status', ...s }),
         log: (m, f) => log.info('engine.opencode', m, f),
       },
-      opts.protocolProfile?.background ?? { pendingChannel: false },
+      this.pipeline.profile.background ?? { pendingChannel: false },
     );
     this.turnSettlement = this.pipeline.settlement;
     this.questions = new QuestionFlowController<PendingFormFlow>({
-      profile: opts.protocolProfile?.question,
+      profile: this.pipeline.profile.question,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.kernel.applyIntent({
@@ -449,7 +441,7 @@ export class OpencodeAdapter
       turnId: () => this.turnId,
       ingest: (frame) => this.kernel.applyIntent(frame),
       now: () => Date.now(),
-      ...(opts.protocolProfile?.retry ? { retryProfile: opts.protocolProfile.retry } : {}),
+      ...(this.pipeline.profile.retry ? { retryProfile: this.pipeline.profile.retry } : {}),
     });
     this.currentDirectory = opts.cwd;
     this.modelId = opts.modelId ?? '';
@@ -462,8 +454,8 @@ export class OpencodeAdapter
       isTurnActive: () => this.turnActive,
       isDisposed: () => this.disposed,
       getContextWindow: (modelId) => this.entryOf(modelId)?.contextWindow,
-      usageProfile: opts.protocolProfile?.usage,
-      ...(opts.protocolProfile?.compaction ? { compactionProfile: opts.protocolProfile.compaction } : {}),
+      usageProfile: this.pipeline.profile.usage,
+      ...(this.pipeline.profile.compaction ? { compactionProfile: this.pipeline.profile.compaction } : {}),
       kernelSink: this.kernel,
       toolCards: this.toolCards,
       emitUsageUpdate: (u) => {
@@ -491,7 +483,7 @@ export class OpencodeAdapter
       markStepUsage: () => {},
       onChildPermissionAsked: (childSessionId, perm) => this.handlePermissionAsked(childSessionId, perm),
       onChildFormEvent: (childSessionId, event) => this.forms.handleDecodedSse(childSessionId, event),
-      subagentCardProfile: opts.protocolProfile?.subagentCard,
+      subagentCardProfile: this.pipeline.profile.subagentCard,
     });
     this.forms = new OpencodeFormFlow({
       getSessionId: () => this.sessionID,

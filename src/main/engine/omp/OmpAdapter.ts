@@ -44,11 +44,9 @@ import type {
   TelemetryReadable,
 } from '../EngineAdapter';
 import {
-  DEFAULT_QUESTION_KERNEL_PROFILE,
-  DEFAULT_USAGE_KERNEL_PROFILE,
   DialectCensusTracker,
   EngineSessionPipeline,
-  createLegacyKernelModes,
+  createAuthoritativeKernelModes,
   defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
@@ -112,15 +110,7 @@ export {
 export { validateModelBeforeSpawn } from './ompRuntimeSync';
 
 export const DEFAULT_OMP_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createLegacyKernelModes({
-    background: 'authoritative',
-    turnSettlement: 'authoritative',
-    usage: 'authoritative',
-    compaction: 'authoritative',
-    retry: 'authoritative',
-    question: 'authoritative',
-    subagentCard: 'authoritative',
-  }),
+  kernels: createAuthoritativeKernelModes(),
   background: {
     keyed: true,
     pendingChannel: false,
@@ -129,7 +119,8 @@ export const DEFAULT_OMP_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfi
     underflowPolicy: 'ignore',
     exemptTaskKinds: ['task'],
     perJobCeilingMs: ASYNC_WORK_CEILING_MS,
-    survivableAcrossTurnKinds: ['task'],
+    survivableAcrossTurnKinds: ['subagent', 'bash', 'eval'],
+    scenarioLifecycle: 'spontaneous-two-turn',
   },
   turnSettlement: {
     quietWindowMs: 2_000,
@@ -139,12 +130,16 @@ export const DEFAULT_OMP_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfi
     spontaneousStopReason: 'background',
     continuationFlagMode: 'spontaneous',
     supportsNoOpReplayGuard: false,
-    watchdogKillStopReason: 'error',
+    watchdogKillStopReason: 'interrupted',
     settleOpenQuestionsOnTurnEnd: false,
   },
   usage: {
-    ...DEFAULT_USAGE_KERNEL_PROFILE,
     accountingSource: 'delta',
+    rawInputIncludesCache: false,
+    foldSubagentIntoParent: true,
+    allowApproxFallback: true,
+    contextResetOnCompaction: true,
+    supportsNegativeResetDetection: false,
   },
   compaction: {
     mode: 'control-rpc',
@@ -167,13 +162,17 @@ export const DEFAULT_OMP_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfi
     emitsCancelOnAbort: true,
   },
   question: {
-    ...DEFAULT_QUESTION_KERNEL_PROFILE,
+    flow: 'single-request',
+    settleOpenOnTurnEnd: false,
+    supportsBackNavigation: true,
+    defaultSkipOptionId: 'skip',
+    emitResolvedOnSettleOpen: false,
+    clearFlowsOnSettleOpen: false,
   },
   subagentCard: {
     cardMode: 'patch',
     closeDebounceMs: 0,
     splitCardsSupported: true,
-    supportsCards: true,
   },
 });
 
@@ -265,7 +264,7 @@ export class OmpAdapter
           this.background.settleBackgroundJobs();
         },
       },
-      opts.protocolProfile?.background ?? {
+      this.pipeline.profile.background ?? {
         pendingChannel: false,
         exemptTaskKinds: ['task'],
         perJobCeilingMs: ASYNC_WORK_CEILING_MS,
@@ -323,7 +322,7 @@ export class OmpAdapter
       emitTaskToolCard: (input) => {
         this.kernel.applyIntent(decodeOmpTaskToolCardFrame(input));
       },
-      subagentCardProfile: opts.protocolProfile?.subagentCard,
+      subagentCardProfile: this.pipeline.profile.subagentCard,
     });
     this.controlPlane = new OmpControlPlane({
       kernel: this.kernel,
@@ -341,7 +340,7 @@ export class OmpAdapter
         this.emitError(source, message, code, status, transient),
       emitQuestionRequest: (req) =>
         this.kernel.applyIntent({ kind: 'permission.request', ...req, isQuestion: true }),
-      questionProfile: opts.protocolProfile?.question,
+      questionProfile: this.pipeline.profile.question,
     });
     this.runtimeSync = new OmpRuntimeSync({
       emitFrame: (frame) => this.kernel.applyIntent(frame),

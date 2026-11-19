@@ -201,6 +201,7 @@ export interface ResolvedProtocolProfile extends ProtocolProfileBase {
   readonly matchedOverrides: readonly string[];
 }
 
+/** @deprecated 仅保留给历史影子对照测试；生产管线使用 createAuthoritativeKernelModes。 */
 export function createLegacyKernelModes(overrides: Partial<Record<KernelId, KernelMode>> = {}): Readonly<Record<KernelId, KernelMode>> {
   return {
     background: 'legacy',
@@ -210,6 +211,21 @@ export function createLegacyKernelModes(overrides: Partial<Record<KernelId, Kern
     retry: 'legacy',
     question: 'legacy',
     subagentCard: 'legacy',
+    ...overrides,
+  };
+}
+
+export function createAuthoritativeKernelModes(
+  overrides: Partial<Record<KernelId, KernelMode>> = {},
+): Readonly<Record<KernelId, KernelMode>> {
+  return {
+    background: 'authoritative',
+    turnSettlement: 'authoritative',
+    usage: 'authoritative',
+    compaction: 'authoritative',
+    retry: 'authoritative',
+    question: 'authoritative',
+    subagentCard: 'authoritative',
     ...overrides,
   };
 }

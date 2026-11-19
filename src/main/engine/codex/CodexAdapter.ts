@@ -35,7 +35,7 @@ import {
   EngineSessionPipeline,
   TurnLifecycleKernel,
   TurnSettlementController,
-  createLegacyKernelModes,
+  createAuthoritativeKernelModes,
   defineProtocolProfile,
   type EmittedEventSink,
   type ProtocolProfile,
@@ -120,15 +120,7 @@ const SANDBOX_POLICY_TAG: Record<string, string> = {
 };
 
 export const DEFAULT_CODEX_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createLegacyKernelModes({
-    background: 'authoritative',
-    turnSettlement: 'authoritative',
-    usage: 'authoritative',
-    compaction: 'authoritative',
-    retry: 'authoritative',
-    question: 'authoritative',
-    subagentCard: 'authoritative',
-  }),
+  kernels: createAuthoritativeKernelModes(),
   background: {
     keyed: true,
     pendingChannel: false,
@@ -333,9 +325,9 @@ export class CodexAdapter
         getModelId: () => this.modelId,
         isDisposed: () => this.disposed,
         requireRpc: () => this.requireRpc(),
-        usageProfile: opts.protocolProfile?.usage,
-        backgroundProfile: opts.protocolProfile?.background,
-        subagentCardProfile: opts.protocolProfile?.subagentCard,
+        usageProfile: this.pipeline.profile.usage,
+        backgroundProfile: this.pipeline.profile.background,
+        subagentCardProfile: this.pipeline.profile.subagentCard,
       },
       opts.subagentRoleModels,
     );
@@ -351,15 +343,15 @@ export class CodexAdapter
       subagentTagForThread: (threadId) => this.subagents.subagentTagForThread(threadId),
       busyAdd: (key) => this.turnStream.busyAdd(key),
       busyRemove: (key) => this.turnStream.busyRemove(key),
-      questionProfile: opts.protocolProfile?.question,
+      questionProfile: this.pipeline.profile.question,
     });
     this.turnStream = new CodexTurnStream(
       {
         kernel: this.kernel,
         turnSettlement: this.turnSettlement,
-        usageProfile: opts.protocolProfile?.usage,
-        compactionProfile: opts.protocolProfile?.compaction,
-        retryProfile: opts.protocolProfile?.retry,
+        usageProfile: this.pipeline.profile.usage,
+        compactionProfile: this.pipeline.profile.compaction,
+        retryProfile: this.pipeline.profile.retry,
         emitPlanUpdate: (turnId, entries: PlanEntry[]) => this.kernel.applyIntent({ kind: 'plan.update', turnId, entries }),
         emitPlanDocument: (turnId, text) => this.kernel.applyIntent({ kind: 'plan.document', turnId, text }),
         emitUsageUpdate: (used, size) => this.kernel.applyIntent({ kind: 'usage.update', used, size }),

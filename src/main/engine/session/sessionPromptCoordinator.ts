@@ -20,8 +20,10 @@ import { log } from '../../log/logger';
 import { goalHasPendingWork } from '../../quitGuard';
 import { isNativeSlashText, planPromptDispatch, routeSlashPrompt, skillReadInstruction } from '../../slash/slashService';
 import { throwIfAborted } from '../../util/async';
-import type { AntigravityRecovery } from '../antigravity/antigravityRecovery';
-import { isAntigravityModelUnavailableError } from '../antigravity/antigravityTurnError';
+import {
+  isAntigravityModelUnavailableError,
+  type SessionAccountRecovery,
+} from '../engineAccountRecovery';
 import { inlineImageMime } from '../attachments';
 import { assertAutomatedPromptAllowed, automatedPromptBlockingStatus, type PromptOrigin } from '../automatedPromptGuard';
 import type { ChangeTracker } from '../changeTracker';
@@ -43,6 +45,7 @@ import {
 } from '../EngineAdapter';
 import { prepareHandoverDocuments } from '../handoverDocuments';
 import { estimateSeedTokens } from '../historySeed';
+import { evaluateHostControlCommand, type HostControlState } from '../ir';
 import type { RetryRecord } from '../lifecycle/retryChain';
 import type { MessageStore } from '../messageStore';
 import { requestNativeContinue } from '../nativeContinue';
@@ -60,8 +63,8 @@ export interface PromptHost {
   readonly settings: { get: () => Pick<AppSettings, 'documentAttachments'> };
   readonly messageStore: Pick<MessageStore, 'remove'>;
   readonly changes: Pick<ChangeTracker, 'dropMark' | 'markPrompt'>;
-  readonly agyRecovery: Pick<AntigravityRecovery, 'pending' | 'notePrompt' | 'cancel' | 'noteSteer' | 'noteGoal'> &
-    Partial<Pick<AntigravityRecovery, 'recoverModelUnavailableBeforeTurn'>>;
+  readonly agyRecovery: Pick<SessionAccountRecovery, 'pending' | 'notePrompt' | 'cancel' | 'noteSteer' | 'noteGoal'> &
+    Partial<Pick<SessionAccountRecovery, 'recoverModelUnavailableBeforeTurn' | 'recoverCooledSlotBeforeTurn'>>;
   readonly turnClock: Pick<TurnClock, 'elapsed' | 'stamp' | 'clear'>;
   readonly steerEcho: Pick<SteerEchoTracker, 'hasPending' | 'track' | 'cancel' | 'flush' | 'clear'>;
   readonly turnOrdering: Pick<
@@ -80,6 +83,7 @@ export interface PromptHost {
   readonly pendingDispatchAborts: Map<string, Set<AbortController>>;
   readonly pendingDispatchMeta: Map<AbortController, { userMessageId?: string; kind: 'prompt' | 'steer' | 'goal' }>;
   readonly retiredPromptMarks: Map<string, Set<string>>;
+  readonly closingSessions?: ReadonlySet<string>;
   readonly undoingSessions: Set<string>;
   readonly compactingSessions?: ReadonlySet<string>;
   readonly userStopPending: Set<string>;
@@ -141,6 +145,17 @@ export interface PromptHost {
   onUserCancel?: (sessionId: string) => void;
   onDispatchingEnded?: (sessionId: string) => void;
   isCancelling?: (sessionId: string) => boolean;
+  isHandovering?: (sessionId: string) => boolean;
+}
+
+export function hasActiveEngineBackgroundWork(s: LiveSession): boolean {
+  const tasks = s.bgTasks?.snapshot().tasks.filter((t) => t.source === 'engine');
+  const bg = projectBackgroundActivity({
+    bgAlive: s.bgAlive,
+    bgPending: s.bgPending,
+    tasks,
+  });
+  return bg.engineActive > 0 || bg.continuationPending > 0;
 }
 
 /** 回合投递、排队状态、斜杠与文档预处理、中止与 Steer / Goal 控制协调器。 */
@@ -202,6 +217,20 @@ export class SessionPromptCoordinator {
 
   automatedPromptBlockingStatus(sessionId: string): 'running' | 'awaiting' | null {
     return automatedPromptBlockingStatus(this.host.sessions.get(sessionId)?.meta.status);
+  }
+
+  private canPreTurnAccountSwitch(s: LiveSession, sessionId: string): boolean {
+    if (s.meta.status === 'running' || s.meta.status === 'awaiting') return false;
+    if (this.host.turnOpen.has(sessionId)) return false;
+    if ((this.host.dispatchingCount.get(sessionId) ?? 0) > 1) return false;
+    if (this.host.undoingSessions.has(sessionId)) return false;
+    if (this.host.compactingSessions?.has(sessionId) === true) return false;
+    if (this.host.closingSessions?.has(sessionId) === true) return false;
+    if (this.host.isCancelling?.(sessionId) === true) return false;
+    if (this.host.steerEcho.hasPending(sessionId) || this.host.turnOrdering.hasPendingSteer(sessionId)) return false;
+    if (this.host.goalStatus.get(sessionId) === 'active') return false;
+    if (hasActiveEngineBackgroundWork(s)) return false;
+    return true;
   }
 
   documentPlan(s: LiveSession): {
@@ -362,20 +391,44 @@ export class SessionPromptCoordinator {
     commandId?: string,
     onAccepted?: () => void,
   ): Promise<PromptDeliveryResult> {
-    if (this.host.undoingSessions.has(sessionId)) {
-      throw new Error(L('会话正在回退，请稍候再发送', 'Session is being rolled back — please wait'));
-    }
-    if (this.host.compactingSessions?.has(sessionId)) {
-      throw new Error(L('会话正在压缩上下文，请稍候再发送', 'Session is compacting context — please wait'));
-    }
-    if (this.worktreeOpBlocking(sessionId)) {
-      throw new Error(L('会话正在合流/迁移隔离区，完成后再发送', 'Session is merging/migrating its isolated checkout — send again once finished'));
+    const live = this.host.sessions.get(sessionId);
+    const promptState: HostControlState = {
+      status: live?.meta.status ?? 'idle',
+      closing: this.host.closingSessions?.has(sessionId) === true && this.host.isHandovering?.(sessionId) !== true,
+      undoing: this.host.undoingSessions.has(sessionId),
+      compacting: this.host.compactingSessions?.has(sessionId) === true,
+      dispatching: this.isDispatching(sessionId),
+      worktreeBusy: this.worktreeOpBlocking(sessionId),
+      archived: Boolean(live?.meta.archived && origin === 'user'),
+      locked: Boolean(live?.meta.locked),
+      // 手动 prompt 在 promptInner 中通过 turnOrdering.waitCancelQuiescence 等待中止静默，不直接拒绝；
+      // 队列自动派发在 SessionQueueCoordinator 中以 cancelling=true 门控。
+      cancelling: false,
+    };
+    const promptDecision = evaluateHostControlCommand(promptState, 'prompt');
+    if (!promptDecision.allowed) {
+      switch (promptDecision.reason) {
+        case 'closing':
+          throw new Error(L('会话正在关闭，请稍候再发送', 'Session is closing — please wait'));
+        case 'undoing':
+          throw new Error(L('会话正在回退，请稍候再发送', 'Session is being rolled back — please wait'));
+        case 'compacting':
+          throw new Error(L('会话正在压缩上下文，请稍候再发送', 'Session is compacting context — please wait'));
+        case 'worktree-busy':
+          throw new Error(
+            L(
+              '会话正在合流/迁移隔离区，完成后再发送',
+              'Session is merging/migrating its isolated checkout — send again once finished',
+            ),
+          );
+        case 'archived':
+        default:
+          throw new Error(
+            L('已归档不能继续输入，若需要输入请还原归档', 'This chat is archived — restore it before sending messages'),
+          );
+      }
     }
     if (!this.host.retryPromptMarkers.has(sessionId)) this.host.cancelTurnRetry(sessionId, 'superseded');
-    const live = this.host.sessions.get(sessionId);
-    if (live?.meta.archived && origin === 'user') {
-      throw new Error(L('已归档不能继续输入，若需要输入请还原归档', 'This chat is archived — restore it before sending messages'));
-    }
     if (origin === 'user') this.host.onUserPromptDispatched?.(sessionId);
     const causalOrigin = origin === 'auto' ? 'auto' : 'user';
     const causalCommandId = this.host.commandCausality?.registerDispatch(commandId, sessionId, causalOrigin);
@@ -585,6 +638,41 @@ export class SessionPromptCoordinator {
     const marking = userMessageId && s.meta.cwd
       ? this.markPromptBestEffort(sessionId, s.meta.cwd, userMessageId, signal)
       : undefined;
+    const earlyPendingSeed = this.host.seedInflight.get(s.meta.id);
+    if (earlyPendingSeed) {
+      await this.abortable(signal, earlyPendingSeed);
+      throwIfAborted(signal);
+    }
+    if (
+      !skipAccountRecoveryWait &&
+      !unattendedAuto &&
+      this.host.hasNativeAccountRecovery(s.meta.engine) &&
+      this.host.agyRecovery.recoverCooledSlotBeforeTurn &&
+      this.canPreTurnAccountSwitch(s, sessionId)
+    ) {
+      const msgs = this.host.getMessages(sessionId);
+      const preAnnouncedTail =
+        !userMessageId && origin === 'auto' && Boolean(s.meta.raceId) && msgs.at(-1)?.kind === 'user';
+      const priorCount = preAnnouncedTail ? msgs.length - 1 : msgs.length;
+      const skipSeed = priorCount <= 0 || (!s.meta.engineSessionId && Boolean(s.meta.contextSeed));
+      try {
+        await this.abortable(
+          signal,
+          this.host.agyRecovery.recoverCooledSlotBeforeTurn(sessionId, {
+            replayOriginal: preAnnouncedTail,
+            skipSeed,
+            modelId: s.desiredModel || s.meta.modelId,
+          }),
+        );
+      } catch (err) {
+        if (signal.aborted) throw err;
+        log.warn('session', 'pre-turn account switch failed; continuing on current slot', {
+          sessionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      throwIfAborted(signal);
+    }
     const initialContextSeed = s.meta.contextSeed;
     let runtime = this.abortable(signal, this.host.ensureRuntime(s));
     const nativeSlash = isNativeSlashText(s.meta.engine, text, this.host.runtimeSnaps.get(sessionId)?.commands);
@@ -765,12 +853,10 @@ export class SessionPromptCoordinator {
           engineText = skillReadInstruction(route.path, route.args);
         }
       }
-      const preparedTask = attachments?.length ? prepareAttachments(engineText) : undefined;
-      preparedTask?.catch(() => undefined);
       let engineAttachments = attachments;
       await ensurePreparedForTurn();
-      if (preparedTask) {
-        const prepared = await preparedTask;
+      if (attachments?.length) {
+        const prepared = await prepareAttachments(engineText);
         throwIfAborted(signal);
         engineText = prepared?.text ?? engineText;
         engineAttachments = prepared ? prepared.attachments : engineAttachments;

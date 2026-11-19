@@ -2550,6 +2550,32 @@
         "src/main/remote/rpcHandler.ts",
         "src/main/app/sessionPort.ts"
       ]
+    },
+    "627": {
+      "kind": "process",
+      "verify": [
+        "scripts/check-deps.mjs"
+      ],
+      "owner": [
+        "scripts/check-deps.mjs",
+        "src/main/engine/SessionManager.ts"
+      ]
+    },
+    "628": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/hostControlWiring.test.ts",
+        "src/main/engine/ir/hostControlKernel.model.test.ts",
+        "src/main/engine/ir/engineStateMachine.property.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/hostControlKernel.ts",
+        "src/main/engine/session/sessionRuntimeLifecycle.ts",
+        "src/main/engine/session/sessionPromptCoordinator.ts",
+        "src/main/engine/session/sessionQueueCoordinator.ts",
+        "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
+        "src/main/engine/session/sessionWorktreeCoordinator.ts"
+      ]
     }
   }
 }

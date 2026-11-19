@@ -7,7 +7,7 @@
  *   node scripts/health-report.mjs --selftest
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -160,14 +160,107 @@ function readBypassEntries(cwd) {
   }
 }
 
+const ENGINE_IDS = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi'];
+const PROFILE_INTERFACES = [
+  'BackgroundKernelProfile',
+  'TurnSettlementKernelProfile',
+  'UsageKernelProfile',
+  'CompactionKernelProfile',
+  'RetryKernelProfile',
+  'QuestionKernelProfile',
+  'SubagentCardKernelProfile',
+];
+
+function readJsonIfPresent(cwd, relativePath) {
+  try {
+    const file = path.join(cwd, relativePath);
+    if (!existsSync(file)) return null;
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function countProtocolProfileFields(cwd) {
+  try {
+    const file = path.join(cwd, 'src/main/engine/ir/protocolProfile.ts');
+    if (!existsSync(file)) return null;
+    const source = readFileSync(file, 'utf8');
+    let total = 0;
+    for (const name of PROFILE_INTERFACES) {
+      const match = source.match(new RegExp(`export interface ${name} \\{([\\s\\S]*?)\\n\\}`));
+      if (!match) return null;
+      total += match[1].split(/\r?\n/u).filter((line) => /^\s*readonly\s+/u.test(line)).length;
+    }
+    return total;
+  } catch {
+    return null;
+  }
+}
+
+function isConcreteEngineImport(relativePath) {
+  const normalized = relativePath.replaceAll('\\', '/');
+  const engineModule = /^src\/main\/engine\/([^/]+)\//.exec(normalized);
+  if (engineModule) {
+    const base = engineModule[1].endsWith('Shared') ? engineModule[1].slice(0, -'Shared'.length) : engineModule[1];
+    if (ENGINE_IDS.includes(base)) return true;
+  }
+  const providerModule = /^src\/main\/providers\/([^/]+)\//.exec(normalized);
+  return Boolean(providerModule && ENGINE_IDS.includes(providerModule[1]));
+}
+
+function countSessionDirectEngineImports(cwd) {
+  const files = [];
+  const manager = path.join(cwd, 'src/main/engine/SessionManager.ts');
+  if (existsSync(manager)) files.push(manager);
+  const sessionDir = path.join(cwd, 'src/main/engine/session');
+  if (existsSync(sessionDir)) {
+    for (const entry of readdirSync(sessionDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')) {
+        files.push(path.join(sessionDir, entry.name));
+      }
+    }
+  }
+  let count = 0;
+  for (const file of files) {
+    const source = readFileSync(file, 'utf8');
+    const importPattern = /(?:\bfrom\s*|\bimport\s*\(\s*|^\s*import\s+)['"]([^'"]+)['"]/gm;
+    for (const match of source.matchAll(importPattern)) {
+      const spec = match[1];
+      if (!spec.startsWith('.')) continue;
+      const target = path.relative(cwd, path.resolve(path.dirname(file), spec));
+      if (isConcreteEngineImport(target)) count += 1;
+    }
+  }
+  return count;
+}
+
+export function collectEngineArchitectureMetrics(cwd) {
+  const scenario = readJsonIfPresent(cwd, 'scripts/engine-capability-scenario-baseline.json');
+  const compat = readJsonIfPresent(cwd, 'scripts/engine-compatibility-engine-tests-baseline.json');
+  return {
+    capabilityScenarioGaps: {
+      totalGaps: typeof scenario?.totalGaps === 'number' ? scenario.totalGaps : null,
+      coveredNative: typeof scenario?.coveredNative === 'number' ? scenario.coveredNative : null,
+      totalNative: typeof scenario?.totalNative === 'number' ? scenario.totalNative : null,
+    },
+    protocolProfileFields: countProtocolProfileFields(cwd),
+    sessionDirectEngineImports: countSessionDirectEngineImports(cwd),
+    compatEngineTestBypasses: Array.isArray(compat?.identities) ? compat.identities.length : null,
+  };
+}
+
 export function generateHealthReport(cwd = ROOT) {
-  return buildHealthReport({
-    commits112: readGitWindow(cwd, 112),
-    commits120: readGitWindow(cwd, 120),
-    commits90: readGitWindow(cwd, 90),
-    commits30: readGitWindow(cwd, 30),
-    bypassEntries: readBypassEntries(cwd),
-  });
+  return {
+    ...buildHealthReport({
+      commits112: readGitWindow(cwd, 112),
+      commits120: readGitWindow(cwd, 120),
+      commits90: readGitWindow(cwd, 90),
+      commits30: readGitWindow(cwd, 30),
+      bypassEntries: readBypassEntries(cwd),
+    }),
+    engineArchitecture: collectEngineArchitectureMetrics(cwd),
+  };
 }
 
 function selftest() {
@@ -202,7 +295,17 @@ function selftest() {
     assert(report.hotspots90[0].file === 'src/main/engine/SessionManager.ts', '热点首项应为 SessionManager.ts');
     assert(report.bypassCount === 1, '应统计 bypassCount');
 
+    const missing = collectEngineArchitectureMetrics(tmp);
+    assert(missing.capabilityScenarioGaps.totalNative === null, '缺失场景基线时必须降级为 null');
+    assert(missing.protocolProfileFields === null, '缺失 ProtocolProfile 时必须降级为 null');
+    assert(missing.sessionDirectEngineImports === 0, '缺失 session 目录时直连 import 应为 0');
+    assert(missing.compatEngineTestBypasses === null, '缺失测试旁路基线时必须降级为 null');
+
     const real = generateHealthReport(ROOT);
+    assert(real.engineArchitecture.sessionDirectEngineImports === 0, `session 直连引擎 import 应为 0，实际 ${real.engineArchitecture.sessionDirectEngineImports}`);
+    assert(real.engineArchitecture.protocolProfileFields > 0, 'ProtocolProfile 字段数应大于 0');
+    assert(real.engineArchitecture.capabilityScenarioGaps.totalNative > 0, '原生能力场景总数应大于 0');
+    assert(real.engineArchitecture.compatEngineTestBypasses >= 0, '引擎测试旁路计数应非负');
     assert(real.windows.commits112d >= 2000, `真实仓库 112 天提交数预期 >= 2000，实际 ${real.windows.commits112d}`);
     assert(real.windows.engineDirFixes120d >= 150, `真实仓库 120 天引擎目录修复数预期 >= 150，实际 ${real.windows.engineDirFixes120d}`);
     const w41to45 = real.windows.weeklyRows.filter((w) => /^2026-W4[1-5]$/.test(w.week));
@@ -242,6 +345,10 @@ if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
     console.log(`[health-report] 120天引擎域全口径 fix (含 scope): ${report.windows.engineDomainFixes120d}（约 ${report.windows.engineDomainFixesPerWeek120d}/周）`);
     console.log(`[health-report] 30天恢复/补回类提交（纯补回/误回退口径）: ${report.windows.reapplyCommits30d}（含业务词全量: ${report.windows.restoreKeywordCommits30d}）`);
     console.log(`[health-report] 旁路合入/提交记录数: ${report.bypassCount}`);
+    const arch = report.engineArchitecture;
+    console.log(
+      `[health-report] 引擎架构北极星: 场景缺口 ${arch.capabilityScenarioGaps.totalGaps}/${arch.capabilityScenarioGaps.totalNative}（已覆盖 ${arch.capabilityScenarioGaps.coveredNative}） | ProtocolProfile 字段 ${arch.protocolProfileFields} | session 直连引擎 import ${arch.sessionDirectEngineImports} | 引擎测试旁路 ${arch.compatEngineTestBypasses}`,
+    );
     console.log('[health-report] 90天热点 Top 12:');
     for (const h of report.hotspots90) {
       console.log(`  ${String(h.commits).padStart(4)} commits | ${String(h.scopes).padStart(2)} scopes | ${h.file}`);

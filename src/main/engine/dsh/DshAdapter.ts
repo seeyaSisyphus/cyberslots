@@ -60,7 +60,7 @@ import {
   RetryKernelController,
   TurnLifecycleKernel,
   TurnSettlementController,
-  createLegacyKernelModes,
+  createAuthoritativeKernelModes,
   defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
@@ -69,15 +69,7 @@ import {
 } from '../ir';
 
 export const DEFAULT_DSH_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createLegacyKernelModes({
-    background: 'authoritative',
-    turnSettlement: 'authoritative',
-    usage: 'authoritative',
-    compaction: 'authoritative',
-    retry: 'authoritative',
-    question: 'authoritative',
-    subagentCard: 'authoritative',
-  }),
+  kernels: createAuthoritativeKernelModes(),
   background: {
     keyed: true,
     pendingChannel: false,
@@ -448,8 +440,6 @@ export class DshAdapter
     emit: EmittedEventSink,
     catalog?: DshCatalogService,
   ) {
-    this.turnUsage = new TurnUsageAccumulator({ profile: opts.protocolProfile?.usage });
-    this.backgroundUsage = new TurnUsageAccumulator({ profile: opts.protocolProfile?.usage });
     this.pipeline = new EngineSessionPipeline({
       engine: 'dsh',
       sessionId: opts.sessionId ?? opts.resumeSessionId ?? `dsh:${opts.cwd}#${++DshAdapter.nextKernelSeq}`,
@@ -457,10 +447,12 @@ export class DshAdapter
       profile: opts.protocolProfile ?? DEFAULT_DSH_FALLBACK_PROFILE,
       toolCardOptions: { getCwd: () => this.opts.cwd },
     });
+    this.turnUsage = new TurnUsageAccumulator({ profile: this.pipeline.profile.usage });
+    this.backgroundUsage = new TurnUsageAccumulator({ profile: this.pipeline.profile.usage });
     this.kernel = this.pipeline.turnKernel;
     this.toolCards = this.kernel.toolCards;
     this.questions = new QuestionFlowController<DshQuestionFlow>({
-      profile: opts.protocolProfile?.question,
+      profile: this.pipeline.profile.question,
       emit: (ev) => {
         if (ev.type !== 'permission.resolved') return;
         this.kernel.applyIntent({
@@ -473,7 +465,7 @@ export class DshAdapter
     });
     this.bg = new BackgroundLedger(
       { emit: (s) => this.kernel.applyIntent({ kind: 'background.status', ...s }) },
-      opts.protocolProfile?.background ?? { pendingChannel: false },
+      this.pipeline.profile.background ?? { pendingChannel: false },
     );
     this.turnSettlement = this.pipeline.settlement;
     this.railTasks = new DshRailTasks((frame) => this.kernel.applyIntent(frame));
@@ -503,7 +495,7 @@ export class DshAdapter
       addTurnUsage: (raw, accOpts) => this.turnUsage.addRaw(raw, accOpts),
       addBackgroundUsage: (raw, accOpts) => this.backgroundUsage.addRaw(raw, accOpts),
       hydrateSubagent: (childId, callId, hOpts) => this.hydrateSubagent(childId, callId, hOpts),
-      subagentCardProfile: opts.protocolProfile?.subagentCard,
+      subagentCardProfile: this.pipeline.profile.subagentCard,
     });
     this.workflow = new DshWorkflowCoordinator({
       conn: () => this.host.conn(),
@@ -536,7 +528,7 @@ export class DshAdapter
         this.kernel.applyIntent(decodeDshUsageFrame(used, size));
       },
       kernelSink: this.kernel,
-      ...(opts.protocolProfile?.compaction ? { compactionProfile: opts.protocolProfile.compaction } : {}),
+      ...(this.pipeline.profile.compaction ? { compactionProfile: this.pipeline.profile.compaction } : {}),
       runSlashCommand: (line, label, cmdOpts) => this.runSlashCommand(line, label, cmdOpts),
       controlTimeoutMs: DSH_CONTROL_TIMEOUT_MS,
     });

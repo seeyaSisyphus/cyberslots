@@ -40,8 +40,8 @@ import {
   baselineSnapshots,
   cumulativeRowView,
   diffLedgerRows,
-} from '../claude/cumulativeUsageRepair';
-import { resolveClaudeActualModelId } from '../claude/resolveClaude';
+  resolveClaudeActualModelId,
+} from '../engineHostBridges';
 import type { MessageStore } from '../messageStore';
 import type { LiveSession } from './sessionTypes';
 

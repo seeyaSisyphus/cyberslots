@@ -1,3 +1,7 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, EngineId } from '@shared/types';
 
@@ -6,11 +10,65 @@ vi.mock('electron', () => ({
 }));
 
 import { ENGINE_PLUGINS, resolvePluginProtocolProfile } from '../plugins';
+import { DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE } from '../antigravity/AntigravityAdapter';
+import { DEFAULT_CLAUDE_FALLBACK_PROFILE } from '../claude/ClaudeAdapter';
+import { DEFAULT_CODEX_FALLBACK_PROFILE } from '../codex/CodexAdapter';
+import { DEFAULT_DSH_FALLBACK_PROFILE } from '../dsh/DshAdapter';
+import { DEFAULT_KIMI_FALLBACK_PROFILE } from '../kimi/KimiKapAdapter';
+import { DEFAULT_OMP_FALLBACK_PROFILE } from '../omp/OmpAdapter';
+import { DEFAULT_OPENCODE_FALLBACK_PROFILE } from '../opencode/OpencodeAdapter';
+import { DEFAULT_PI_FALLBACK_PROFILE } from '../pi/PiAdapter';
 import {
   EVIDENCE_FRAME_KINDS,
   ShadowDualRunComparator,
   validateEvidenceFrame,
 } from './index';
+
+const FALLBACK_PROFILES = {
+  antigravity: DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE,
+  claude: DEFAULT_CLAUDE_FALLBACK_PROFILE,
+  codex: DEFAULT_CODEX_FALLBACK_PROFILE,
+  dsh: DEFAULT_DSH_FALLBACK_PROFILE,
+  kimi: DEFAULT_KIMI_FALLBACK_PROFILE,
+  omp: DEFAULT_OMP_FALLBACK_PROFILE,
+  opencode: DEFAULT_OPENCODE_FALLBACK_PROFILE,
+  pi: DEFAULT_PI_FALLBACK_PROFILE,
+} as const;
+const PROFILE_SECTIONS = [
+  'kernels',
+  'background',
+  'turnSettlement',
+  'usage',
+  'compaction',
+  'retry',
+  'question',
+  'subagentCard',
+] as const;
+const ENGINE_ROOT = fileURLToPath(new URL('..', import.meta.url));
+
+function productionSources(): string[] {
+  const roots = [
+    'antigravity',
+    'claude',
+    'codex',
+    'dsh',
+    'kimi',
+    'omp',
+    'opencode',
+    'pi',
+    'plugins',
+  ].map((dir) => join(ENGINE_ROOT, dir));
+  const files: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const target = join(dir, entry.name);
+      if (entry.isDirectory()) walk(target);
+      else if (entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')) files.push(target);
+    }
+  };
+  for (const root of roots) walk(root);
+  return files;
+}
 
 describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
   it('attaches valid ProtocolProfile directly on all 8 MainEnginePlugins with version overrides', () => {
@@ -111,5 +169,54 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
     expect(mismatches).toEqual([
       { kernelId: 'background', reason: 'pending:1!=0', observedAtMs: 10_500 },
     ]);
+  });
+
+  it('keeps every adapter fallback profile identical to its plugin profile', () => {
+    for (const id of Object.keys(ENGINE_PLUGINS) as EngineId[]) {
+      const plugin = resolvePluginProtocolProfile(id);
+      expect(plugin, `${id} plugin profile`).toBeDefined();
+      if (!plugin) continue;
+      for (const section of PROFILE_SECTIONS) {
+        expect(FALLBACK_PROFILES[id][section], `${id}.${section}`).toEqual(plugin[section]);
+      }
+    }
+  });
+
+  it('ratchets profile field budgets and rejects engine-specific property names', () => {
+    const source = readFileSync(join(ENGINE_ROOT, 'ir/protocolProfile.ts'), 'utf8');
+    const sf = ts.createSourceFile('protocolProfile.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    const budgets = new Map([
+      ['BackgroundKernelProfile', 9],
+      ['TurnSettlementKernelProfile', 13],
+      ['UsageKernelProfile', 6],
+      ['CompactionKernelProfile', 14],
+      ['RetryKernelProfile', 11],
+      ['QuestionKernelProfile', 6],
+      ['SubagentCardKernelProfile', 7],
+    ]);
+    const seen = new Set<string>();
+    const engineName = /(?:^|[A-Z_])(kimi|codex|opencode|omp|antigravity|claude|dsh|pi)(?=[A-Z_]|$)/;
+    const visit = (node: ts.Node): void => {
+      if (ts.isInterfaceDeclaration(node) && budgets.has(node.name.text)) {
+        const name = node.name.text;
+        seen.add(name);
+        expect(node.members.length, `${name} field budget`).toBeLessThanOrEqual(budgets.get(name)!);
+        for (const member of node.members) {
+          if (!member.name) continue;
+          expect(engineName.test(member.name.getText(sf)), `${name}.${member.name.getText(sf)}`).toBe(false);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    expect(seen).toEqual(new Set(budgets.keys()));
+  });
+
+  it('keeps legacy kernel constructors and shadow comparators out of production adapters and plugins', () => {
+    const offenders = productionSources().filter((file) => {
+      const source = readFileSync(file, 'utf8');
+      return source.includes('createLegacyKernelModes(') || source.includes('new ShadowDualRunComparator');
+    });
+    expect(offenders).toEqual([]);
   });
 });

@@ -51,7 +51,7 @@ import {
   EngineSessionPipeline,
   TurnLifecycleKernel,
   TurnSettlementController,
-  createLegacyKernelModes,
+  createAuthoritativeKernelModes,
   defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
@@ -61,15 +61,7 @@ import {
 import { kapRecord } from './dialect/wireParse';
 
 export const DEFAULT_KIMI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createLegacyKernelModes({
-    background: 'authoritative',
-    turnSettlement: 'authoritative',
-    usage: 'authoritative',
-    compaction: 'authoritative',
-    retry: 'authoritative',
-    question: 'authoritative',
-    subagentCard: 'authoritative',
-  }),
+  kernels: createAuthoritativeKernelModes(),
   background: {
     keyed: true,
     pendingChannel: true,
@@ -422,7 +414,7 @@ export class KimiKapAdapter
     this.toolCards = this.kernel.toolCards;
     this.turnSettlement = this.pipeline.settlement;
     this.questions = new QuestionFlowController<QuestionFlow>({
-      profile: opts.protocolProfile?.question,
+      profile: this.pipeline.profile.question,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.kernel.applyIntent({
@@ -516,7 +508,7 @@ export class KimiKapAdapter
       onChildAgentDiscovered: (agentId) => this.subscriptions.subscribeAgent(agentId),
       isForegroundTurn: (localTurn) => this.active?.localTurn === localTurn,
       l: L,
-      ...(opts.protocolProfile?.retry ? { retryProfile: opts.protocolProfile.retry } : {}),
+      ...(this.pipeline.profile.retry ? { retryProfile: this.pipeline.profile.retry } : {}),
     });
     this.transcriptCatchup = new KapTranscriptCatchup({
       sessionId: () => this.sessionId,
@@ -557,8 +549,8 @@ export class KimiKapAdapter
       applyTaskList: (ownerAgentId, entries, rejected) =>
         this.transcriptIngress.applyTaskList(ownerAgentId, entries, rejected),
       addStepUsage: (u, opts, turnId) => this.eventStream.addStepUsage(u, opts, turnId),
-      backgroundProfile: opts.protocolProfile?.background,
-      subagentCardProfile: opts.protocolProfile?.subagentCard,
+      backgroundProfile: this.pipeline.profile.background,
+      subagentCardProfile: this.pipeline.profile.subagentCard,
     });
     this.eventStream = new KapEventStream(
       {
@@ -621,8 +613,8 @@ export class KimiKapAdapter
       this.kernel,
       undefined,
       this.turnSettlement,
-      opts.protocolProfile?.usage,
-      opts.protocolProfile?.compaction,
+      this.pipeline.profile.usage,
+      this.pipeline.profile.compaction,
     );
     this.wsClient = new KapWsClient(
       {

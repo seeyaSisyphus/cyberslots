@@ -28,8 +28,8 @@ import type { RaceContextSnapshot, RaceSessionHandover } from '@shared/raceConte
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
-import { resolveAntigravitySlotModelFallback } from '../antigravity/antigravityCatalog';
-import type { AntigravityRecovery } from '../antigravity/antigravityRecovery';
+import { resolveAntigravitySlotModelFallback } from '../engineCatalogFacade';
+import type { SessionAccountRecovery } from '../engineAccountRecovery';
 import {
   asDocumentCapable,
   asForkSourceable,
@@ -128,7 +128,7 @@ export interface SwitchHost {
   documentPlan: (s: LiveSession) => { nativeExtensions: Set<string>; forcedExtractExtensions: Set<string> };
   resetSwarmOnSwitch?: (sessionId: string) => void;
   readonly agyRecovery?: Partial<
-    Pick<AntigravityRecovery, 'hasSlot' | 'isLoggedOut' | 'pickUsableSlot' | 'isSlotModelUnavailable'>
+    Pick<SessionAccountRecovery, 'hasSlot' | 'isLoggedOut' | 'pickUsableSlot' | 'isSlotModelUnavailable'>
   >;
 }
 

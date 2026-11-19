@@ -50,10 +50,9 @@ import type {
 import { readInlineImageCapped } from '../imageCap';
 import { readCommandBody, skillReadInstruction, substituteArgs } from '../../slash/slashService';
 import {
-  DEFAULT_QUESTION_KERNEL_PROFILE,
   DialectCensusTracker,
   EngineSessionPipeline,
-  createLegacyKernelModes,
+  createAuthoritativeKernelModes,
   defineProtocolProfile,
   type CompactionKernelController,
   type DialectCensusSnapshot,
@@ -143,6 +142,8 @@ export interface PiAdapterOptions {
   extensionDir?: string;
   /** per-session MCP 服务器（经官方扩展 API `pi.registerMcpServer` 注入）。 */
   mcpServers?: PiMcpServerSpec[];
+  /** 显式注入的额外扩展文件（`--extension <path>`）：录制/测试探针用，生产不传。 */
+  extraExtensions?: string[];
   /** 赛马/无人值守：Pi 无审批面，此值不改变行为（保留以对齐统一构造签名）。 */
   unattended?: boolean;
   turnTimeoutMin: number;
@@ -156,16 +157,8 @@ export interface PiAdapterOptions {
   protocolProfile?: ResolvedProtocolProfile;
 }
 
-const DEFAULT_PI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createLegacyKernelModes({
-    background: 'authoritative',
-    turnSettlement: 'authoritative',
-    usage: 'authoritative',
-    compaction: 'authoritative',
-    retry: 'authoritative',
-    question: 'authoritative',
-    subagentCard: 'authoritative',
-  }),
+export const DEFAULT_PI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
+  kernels: createAuthoritativeKernelModes(),
   background: {
     keyed: false,
     pendingChannel: false,
@@ -184,7 +177,7 @@ const DEFAULT_PI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
     spontaneousStopReason: 'background',
     continuationFlagMode: 'spontaneous',
     supportsNoOpReplayGuard: false,
-    watchdogKillStopReason: 'error',
+    watchdogKillStopReason: 'interrupted',
     settleOpenQuestionsOnTurnEnd: false,
     spontaneousShowStats: false,
     keepDurationKey: true,
@@ -218,7 +211,12 @@ const DEFAULT_PI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
     emitsCancelOnAbort: false,
   },
   question: {
-    ...DEFAULT_QUESTION_KERNEL_PROFILE,
+    flow: 'single-request',
+    settleOpenOnTurnEnd: true,
+    supportsBackNavigation: false,
+    defaultSkipOptionId: null,
+    emitResolvedOnSettleOpen: false,
+    clearFlowsOnSettleOpen: true,
   },
   subagentCard: {
     cardMode: 'snapshot',
@@ -433,6 +431,10 @@ export class PiAdapter
           ),
         );
       }
+    }
+
+    for (const extension of this.opts.extraExtensions ?? []) {
+      args.push('--extension', extension);
     }
 
     const resolveSpawn = this.opts.resolveSpawn ?? resolvePiCli;

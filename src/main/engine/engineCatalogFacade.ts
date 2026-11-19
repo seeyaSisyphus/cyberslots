@@ -17,7 +17,7 @@ import type {
 } from '@shared/types';
 import { ENGINE_LABELS, OMP_BASE_EFFORTS } from '@shared/types';
 import { engineAvailabilityFromSnapshot } from '@shared/engineAvailability';
-import { collectProviderNames, hiddenModelSlugs } from '@shared/modelCatalog';
+import { collectProviderNames, hiddenModelSlugs, modelProviderLabel } from '@shared/modelCatalog';
 import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS, claudeModelOptions, engineDefaultEfforts } from '@shared/engineModelCatalog';
 import type {
   EngineInfo,
@@ -34,6 +34,14 @@ import { piCatalogSnapshotFromProbe, warmPiCatalog } from './pi/piCatalogProbe';
 import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
 import type { DshCatalogService } from './dsh/DshCatalog';
 import type { KapServerHost } from './kimi/KapServerHost';
+
+export {
+  antigravityCatalogKeyForSlot,
+  antigravityCatalogViews,
+  pickAntigravityFallbackModel,
+  resolveAntigravitySlotModelFallback,
+  type AntigravitySlotModelFallback,
+} from './antigravity/antigravityCatalog';
 
 export async function fetchKimiCatalog(kapHost: KapServerHost): Promise<KimiCatalogModel[]> {
   return kapHost.fetchModelCatalog();
@@ -164,6 +172,7 @@ interface BuildContext {
   settings: AppSettings;
   hiddenOc: Set<string>;
   hiddenOmp: Set<string>;
+  hiddenPi: Set<string>;
   ocCatalog: OcCatalogData | null;
   ompCatalog: OmpCatalogData | null;
   dshCatalog: DshCatalogData | null;
@@ -252,11 +261,22 @@ const SEGMENT_BUILDERS = new Map<EngineId, SegmentBuilder>([
     defaultEfforts: engineDefaultEfforts('claude'),
     ...(snap.claude.modelLabels ? { modelLabels: snap.claude.modelLabels } : {}),
   })],
-  ['pi', ({ piCatalog }) => {
+  ['pi', ({ piCatalog, hiddenPi }) => {
     if (!piCatalog || (piCatalog.error && piCatalog.models.length === 0)) return undefined;
     return {
-      models: piCatalog.models.map((m) => opt(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.efforts ?? [], m.provider)),
+      models: piCatalog.models
+        .filter((m) => !hiddenPi.has(m.slug))
+        .map((m) => opt(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.efforts ?? [], m.provider)),
       defaultEfforts: engineDefaultEfforts('pi'),
+      visibility: {
+        rows: piCatalog.models.map((m) => ({
+          slug: m.slug,
+          providerID: m.provider,
+          providerName: modelProviderLabel(m.provider),
+          label: m.displayName ?? m.modelID,
+          ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
+        })),
+      },
     };
   }],
   ['antigravity', ({ agyCatalog }) => {
@@ -322,6 +342,7 @@ async function buildCatalog(
     settings,
     hiddenOc: new Set(hiddenModelSlugs(settings, 'opencode')),
     hiddenOmp: new Set(hiddenModelSlugs(settings, 'omp')),
+    hiddenPi: new Set(hiddenModelSlugs(settings, 'pi')),
     ocCatalog,
     ompCatalog,
     dshCatalog,
