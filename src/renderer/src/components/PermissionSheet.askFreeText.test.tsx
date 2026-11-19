@@ -202,4 +202,62 @@ describe('提问卡自定义回答：原值提交（不裁首尾空白 / 保留�
     });
     host.remove();
   });
+
+  it('★ 请求级 allowFreeText:false 时隐藏自由文本输入框，不再无条件渲染 input/textarea', async () => {
+    const sessionId = seed('omp', { ...askMsg(), requestId: 'req-no-ft', allowFreeText: false });
+    stubAnswer();
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<PermissionSheet sessionId={sessionId} />);
+    });
+
+    expect(host.querySelector('input')).toBeNull();
+    expect(host.querySelector('textarea')).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('★ 主进程拒收自由文本时：不乐观写入 noteAskUserAnswer（卡片保持待答），保留输入草稿并弹出 Toast', async () => {
+    const sessionId = seed('omp', { ...askMsg(), requestId: 'req-reject-ft', allowFreeText: true });
+    vi.stubGlobal('cyberslots', {
+      sessionAnswerPermission: () =>
+        Promise.reject(new Error("Error invoking remote method 'session:answerPermission': Error: 当前提问不支持自由文本回答")),
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<PermissionSheet sessionId={sessionId} />);
+    });
+
+    const input = host.querySelector<HTMLInputElement>('input')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setter.call(input, 'keep my draft');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+
+    // 卡片仍未定格为 answeredOptionId='__note__'，草稿仍保留在 input 中
+    const card = useChatStore
+      .getState()
+      .ui[sessionId]?.messages.find((m) => m.kind === 'ask_user' && m.requestId === 'req-reject-ft');
+    expect(card && card.kind === 'ask_user' ? card.answeredOptionId : undefined).toBeUndefined();
+    expect(card && card.kind === 'ask_user' ? card.answeredNote : undefined).toBeUndefined();
+    expect(host.querySelector<HTMLInputElement>('input')?.value).toBe('keep my draft');
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
 });

@@ -31,6 +31,7 @@ import { COMPACT_TOO_SMALL_EN, COMPACT_TOO_SMALL_ZH, isPiCompactTooSmallError } 
 import { L } from '../../i18n';
 import { buildPiLaunchArgs } from './piAdapterInputs';
 import { log } from '../../log/logger';
+import { AskFreeTextUnsupportedError } from '../askFreeTextError';
 import { compatAudit } from '../compatAudit';
 import type {
   CancelableEngineRetry,
@@ -649,12 +650,22 @@ export class PiAdapter
       compatAudit.record('pi', 'protocol-mismatch', 'answer-unknown-request', { requestId });
       return;
     }
-    if (pending.timer) clearTimeout(pending.timer);
-    this.pendingUi.delete(requestId);
     const rawNote = note ?? '';
-    // 只用于「有没有正文」与 confirm 的肯定词识别；回喂值一律用原文。
     const noteHasText = rawNote.trim().length > 0;
     const option = Array.isArray(optionId) ? optionId[0] : optionId;
+    if (
+      pending.method === 'confirm' &&
+      noteHasText &&
+      option !== 'confirm' &&
+      option !== 'allow' &&
+      option !== 'cancel' &&
+      option !== 'reject'
+    ) {
+      compatAudit.record('pi', 'protocol-mismatch', 'confirm-note-rejected', { requestId });
+      throw new AskFreeTextUnsupportedError();
+    }
+    if (pending.timer) clearTimeout(pending.timer);
+    this.pendingUi.delete(requestId);
     // 作答回带单一真源：先落账、再由账收卡（settle 永不擦答案）。空作答 = 取消
     //（Pi 对 select/input/editor 的取消语义），不落空答案，避免被结算成「显式跳过」。
     const selected = Array.isArray(optionId) ? optionId : option ? [option] : [];
@@ -668,9 +679,7 @@ export class PiAdapter
     this.questions.settle(requestId, hasAnswer ? 'answered' : 'cancelled');
     let response: PiExtensionUIResponse;
     if (pending.method === 'confirm') {
-      const value = noteHasText
-        ? /^(y|yes|ok|true|confirm|允许|是|确定)/.test(rawNote.trim().toLowerCase())
-        : option === 'confirm' || option === 'allow';
+      const value = option === 'confirm' || option === 'allow';
       response = { type: 'extension_ui_response', id: requestId, confirmed: value };
     } else {
       const value = noteHasText ? rawNote : option || '';

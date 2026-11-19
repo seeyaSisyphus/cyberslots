@@ -973,9 +973,13 @@ export const ENGINE_CAPABILITIES = {
     askUserForm: N(
       'test/conformance/capability.anchors.test.ts',
       'omp.askUserForm：rpc-ui ask 富帧出 permission.request 提问卡',
-      '`--mode rpc-ui` 下 `set_ask_dialog{enabled:true}` 打开整单富帧 `extension_ui_request{method:"ask",questions[]}`（raw/25/ask-hosttools）；审批是同传输的另一形态 `{method:"select",options:["Approve","Deny"]}`（raw/25/approval），两者靠选项集合精确分流。',
+      '`--mode rpc-ui` 下 `set_ask_dialog{enabled:true}` 为 `ui.askDialog` 开启整单富帧 `extension_ui_request{method:"ask",questions[]}`（raw/25/ask-hosttools）；但 `omp 18.22+` 的 HTML `<form>` `ask` 工具因 RPC 无 `ui.formDialog`，会落入逐字段回退 `{method:"select",options:[...,"Other (type your own)"]}` + `input`/`editor`；审批是同传输的另一形态 `{method:"select",options:["Approve","Deny"]}`（raw/25/approval），靠选项集合精确分流。',
     ),
-    askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'omp.askUserFreeText：note 原文进 answers 的 customInput'),
+    askUserFreeText: N(
+      'test/snapshot/omp.replay.test.ts',
+      'question-choice-free-text：真实回退 select 自由文本两步接力并完成回合',
+      '富帧 `ask` 直接写入 `customInput`；回退 `select`（含 `Other (type your own)`）走两步接力：先回 `Other` 选项再自动回填紧随的 `input`/`editor` 帧（不出第二张卡），绝不把自由文本塞进 `select.value`；原生 `input`/`editor` 直接以 `note` 回 `value`。',
+    ),
     planStream: N(
       'test/conformance/capability.anchors.test.ts',
       'omp.planStream：todo_reminder 归一为 plan.update（计划轴走 todo）',
@@ -1812,6 +1816,41 @@ export const SNAPSHOT_BIT_FACE: Record<keyof CapabilitySnapshotBits, CapabilityF
  */
 export function engineSupportsAskUserFreeText(engine: string | undefined): boolean {
   return capabilityOf(engine, 'askUserFreeText')?.state === 'native';
+}
+
+const LEGACY_CHOICE_REQUIRES_OTHER_OR_SKIP: Partial<Record<EngineId, true>> = {
+  omp: true,
+};
+
+/**
+ * 卡片级自由文本门控（双端共用）：
+ *   1. 请求显式声明 `allowFreeText` 时以其为唯一权威；
+ *   2. 旧宿主版本 skew 未下发 `allowFreeText` 时：对 `omp` 这类带选项但不含
+ *      `Other (type your own)` / `skip` 的单值选择/确认卡保守隐藏输入行；
+ *   3. 其余回落引擎级 `engineSupportsAskUserFreeText`（无 engine 上下文时默认 true 兼容独立组件单测）。
+ */
+export function cardSupportsAskUserFreeText(input: {
+  engine?: string;
+  requestId: string;
+  allowFreeText?: boolean;
+  options?: ReadonlyArray<{ optionId: string }>;
+}): boolean {
+  if (input.allowFreeText === false) return false;
+  if (input.allowFreeText === true) return true;
+  const opts = input.options ?? [];
+  if (
+    input.engine &&
+    LEGACY_CHOICE_REQUIRES_OTHER_OR_SKIP[input.engine as EngineId] &&
+    opts.length > 0
+  ) {
+    const hasOther = opts.some((o) => /^Other \(type your own\)(?: \(\d+\))?$/.test(o.optionId));
+    const hasSkip = opts.some((o) => o.optionId === 'skip');
+    if (!hasOther && !hasSkip) return false;
+  }
+  if (input.engine && !input.requestId.startsWith('xagent:')) {
+    return engineSupportsAskUserFreeText(input.engine);
+  }
+  return true;
 }
 
 export type SubagentTranscriptFileLayout = 'antigravity-brain' | 'omp-sibling';

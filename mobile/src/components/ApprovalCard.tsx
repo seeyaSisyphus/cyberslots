@@ -10,6 +10,7 @@ import { useT, useI18nStore } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { haptics } from '../services/haptics';
 import { KIND_MAIN, isRejectKind, isRejectOption } from '@shared/approvalOptions';
+import { cardSupportsAskUserFreeText } from '@shared/engineCapabilities';
 import {
   buildAnnotationList,
   clampedQuote,
@@ -81,6 +82,12 @@ export function ApprovalCard({
   // DOM 顺序不变（仍按 allow_once > allow_always > 其余稳定排序）。
   const denseActions = actionOptions.length > 3;
   const isPlan = isPlanReviewSurface(card);
+  const canFreeText = cardSupportsAskUserFreeText({
+    engine: host?.engine,
+    requestId: card.requestId,
+    allowFreeText: card.allowFreeText,
+    options: card.options,
+  });
 
   // ── 计划批注（唯一实现 = usePlanAnnotation；桌面 PlanDocPanel 同源）──
   // cacheKey 含 requestId：同会话同文的不同卡天然隔离（body 文本作键会串）。
@@ -94,7 +101,11 @@ export function ApprovalCard({
   // ── Actions ──────────────────────────────────────────────────
   /** 提交应答；返回 false = 失败（卡片保持可重试）。
    *  批注重审链路依赖该返回值：失败时必须把批注原文还回草稿，绝不静默丢弃。 */
-  const respond = async (optionId: string | string[] | null, withNote?: string): Promise<boolean> => {
+  const respond = async (
+    optionId: string | string[] | null,
+    withNote?: string,
+    opts?: { silentError?: boolean },
+  ): Promise<boolean> => {
     if (busy) return false;
     setBusy(true);
     try {
@@ -115,8 +126,12 @@ export function ApprovalCard({
       }
       onDone();
       return true;
-    } catch {
-      /* 失败保持卡片可重试 */
+    } catch (err) {
+      /* 失败保持卡片与草稿可重试 */
+      if (!opts?.silentError) {
+        const isUnsupported = err instanceof RpcError && err.message.includes('free_text_not_supported');
+        showToast(t(isUnsupported ? 'askFreeTextUnsupported' : 'askAnswerFailed'));
+      }
       return false;
     } finally {
       setBusy(false);
@@ -164,7 +179,11 @@ export function ApprovalCard({
     // note-only（optionId=null）形态由 manifest.planReviewNoteStrategy 宣告。
     if (planReviewCarriesNote(engine)) {
       // note-only：纯 custom（null optionId）；其余载体引擎：reject + note。
-      const ok = await respond(isNoteOnlyPlanReview ? null : (rejectOpt?.optionId ?? (card.isQuestion ? null : 'reject')), prompt);
+      const ok = await respond(
+        isNoteOnlyPlanReview ? null : (rejectOpt?.optionId ?? (card.isQuestion ? null : 'reject')),
+        prompt,
+        { silentError: true },
+      );
       if (!ok) {
         // 应答失败（卡片仍在）：批注原样留在输入框/清单里，用户可直接重试。
         // 服务端对超限 note 是显式 -32602（不再静默截断），此处按长度给出可操作文案。
@@ -181,7 +200,7 @@ export function ApprovalCard({
     // 用户拒绝而收尾（或 cancel 已转发中断），退避重投即可送达。
     if (card.isQuestion) {
       // 提问卡：note-only 即「自定义回答」，天然一次送达（dsh 等已在上方 planReviewCarriesNote 分支）。
-      const ok = await respond(null, prompt);
+      const ok = await respond(null, prompt, { silentError: true });
       if (!ok) {
         showToast(t('planReviewFailed'));
         return;
@@ -197,7 +216,7 @@ export function ApprovalCard({
       showToast(t('planReviewFailed'));
       return;
     }
-    const rejectOk = await respond(rejectId);
+    const rejectOk = await respond(rejectId, undefined, { silentError: true });
     if (!rejectOk) {
       showToast(t('planReviewFailed'));
       return;
@@ -684,71 +703,88 @@ export function ApprovalCard({
           )}
 
           {/* 底部输入框与操作按钮（发送 / 跳过 / 多选确认） */}
-          {/* 移动端当前无 engineSupportsAskUserFreeText 门控（桌面 PermissionSheet.tsx:177 有），
-              对齐与否是产品裁决项，裁决前不改行为。 */}
-          <div className="mt-2.5 flex shrink-0 items-center gap-2">
-            {multilinePrefill ? (
-              <textarea
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                onKeyDown={(e) => {
-                  // 多行框里 Enter 保留换行（editor 正文可继续编辑）；⌘/Ctrl+Enter 提交。
-                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && noteHasText) {
-                    void respond(null, note);
-                  }
-                }}
-                placeholder={card.placeholder ?? (isZh ? '或输入自定义回答…' : 'Or type custom reply…')}
-                rows={3}
-                className="min-w-0 flex-1 resize-none rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink outline-none shadow-sm placeholder:text-ink-faint focus:border-accent"
-              />
-            ) : (
-              <input
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                onKeyDown={(e) => {
-                  // 原值提交：非空判定用 trim 副本，**上送的是原文**（不裁首尾空白）。
-                  if (e.key === 'Enter' && noteHasText) {
-                    void respond(null, note);
-                  }
-                }}
-                placeholder={card.placeholder ?? (isZh ? '或输入自定义回答…' : 'Or type custom reply…')}
-                className="min-w-0 flex-1 rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink outline-none shadow-sm placeholder:text-ink-faint focus:border-accent"
-              />
-            )}
-            {noteHasText ? (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void respond(null, note)}
-                className="flex shrink-0 items-center gap-1 rounded-full bg-accent px-3.5 py-2 text-[12px] font-medium text-white shadow-sm transition hover:opacity-90 active:scale-95"
-              >
-                <SendHorizonal size={12} />
-                <span>{t('send')}</span>
-              </button>
-            ) : (
-              <div className="flex shrink-0 items-center gap-1.5">
-                {skipOption && (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void respond(skipOption.optionId)}
-                    className="shrink-0 rounded-full border border-line bg-bg-panel px-3.5 py-2 text-[12px] font-medium text-ink-soft shadow-sm transition hover:bg-bg-hover hover:text-ink active:scale-95"
-                  >
-                    {skipOption.name || (isZh ? '跳过' : 'Skip')}
-                  </button>
-                )}
-                {!skipOption && !card.multiSelect && (
-                  <button
-                    type="button"
-                    disabled
-                    className="shrink-0 rounded-full border border-line bg-bg px-3.5 py-2 text-[12px] text-ink opacity-40"
-                  >
-                    {t('send')}
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
+          {(canFreeText || skipOption) && (
+            <div className="mt-2.5 flex shrink-0 items-center gap-2">
+              {canFreeText ? (
+                <>
+                  {multilinePrefill ? (
+                    <textarea
+                      value={note}
+                      onChange={(e) => setNote(e.target.value)}
+                      onKeyDown={(e) => {
+                        // 多行框里 Enter 保留换行（editor 正文可继续编辑）；⌘/Ctrl+Enter 提交。
+                        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && noteHasText) {
+                          void respond(null, note);
+                        }
+                      }}
+                      placeholder={card.placeholder ?? (isZh ? '或输入自定义回答…' : 'Or type custom reply…')}
+                      rows={3}
+                      className="min-w-0 flex-1 resize-none rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink outline-none shadow-sm placeholder:text-ink-faint focus:border-accent"
+                    />
+                  ) : (
+                    <input
+                      value={note}
+                      onChange={(e) => setNote(e.target.value)}
+                      onKeyDown={(e) => {
+                        // 原值提交：非空判定用 trim 副本，**上送的是原文**（不裁首尾空白）。
+                        if (e.key === 'Enter' && noteHasText) {
+                          void respond(null, note);
+                        }
+                      }}
+                      placeholder={card.placeholder ?? (isZh ? '或输入自定义回答…' : 'Or type custom reply…')}
+                      className="min-w-0 flex-1 rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink outline-none shadow-sm placeholder:text-ink-faint focus:border-accent"
+                    />
+                  )}
+                  {noteHasText ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void respond(null, note)}
+                      className="flex shrink-0 items-center gap-1 rounded-full bg-accent px-3.5 py-2 text-[12px] font-medium text-white shadow-sm transition hover:opacity-90 active:scale-95"
+                    >
+                      <SendHorizonal size={12} />
+                      <span>{t('send')}</span>
+                    </button>
+                  ) : (
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {skipOption && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void respond(skipOption.optionId)}
+                          className="shrink-0 rounded-full border border-line bg-bg-panel px-3.5 py-2 text-[12px] font-medium text-ink-soft shadow-sm transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                        >
+                          {skipOption.name || (isZh ? '跳过' : 'Skip')}
+                        </button>
+                      )}
+                      {!skipOption && !card.multiSelect && (
+                        <button
+                          type="button"
+                          disabled
+                          className="shrink-0 rounded-full border border-line bg-bg px-3.5 py-2 text-[12px] text-ink opacity-40"
+                        >
+                          {t('send')}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="flex w-full justify-end">
+                  {skipOption && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void respond(skipOption.optionId)}
+                      className="shrink-0 rounded-full border border-line bg-bg-panel px-3.5 py-2 text-[12px] font-medium text-ink-soft shadow-sm transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                    >
+                      {skipOption.name || (isZh ? '跳过' : 'Skip')}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col">

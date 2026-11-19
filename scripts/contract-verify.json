@@ -2638,6 +2638,22 @@
         "src/main/webbrowser/webAgentBridgeHost.ts",
         "src/main/webbrowser/webTabLifecycle.ts"
       ]
+    },
+    "634": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/omp/OmpAdapter.ui.test.ts",
+        "test/conformance/publicPipeline.omp.test.ts",
+        "test/snapshot/omp.replay.test.ts",
+        "src/main/engine/SessionManager.askUser.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/omp/ompControlPlane.ts",
+        "src/main/engine/omp/ompWire.ts",
+        "src/main/engine/askFreeTextError.ts",
+        "src/main/engine/session/sessionSubagentCoordinator.ts",
+        "src/shared/engineCapabilities.ts"
+      ]
     }
   }
 }

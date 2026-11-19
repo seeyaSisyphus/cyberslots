@@ -854,6 +854,8 @@ export type UnifiedMessage =
        *  两端据此挂批注 UI / 升格大抽屉；**不**参与 planDoc 正文卡合成（见 permission.request
        *  同名字段的说明）。旧消息缺省 = 非计划评审。 */
       planReviewIntent?: boolean;
+      /** 请求级自由文本能力位；false 明确禁自由文本，缺省兼容回落引擎级能力。 */
+      allowFreeText?: boolean;
       /** 用户在提问卡输入框里的自定义回答原文（Other: …），仅增不改。 */
       answeredNote?: string;
       /** 提问作答时刻（会话用量里的独立提问等待计时用）。 */

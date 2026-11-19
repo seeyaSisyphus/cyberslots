@@ -386,6 +386,7 @@ export class OmpTurnLifecycle {
     this.noteRealToolCall(toolCallId);
     this.host.turnWatchdog.releaseTool(toolCallId);
     const toolName = str(frame.toolName) ?? '';
+    if (toolName === 'ask') this.host.controlPlane.clearPendingSelectOtherNote();
     const text = resultText(frame.result);
     const locations = toolResultLocationsFor(toolName, frame.result) ?? resolvedToolLocationsFor(toolName, frame.result);
     if (text !== undefined) this.host.background.scanToolResultText(toolCallId, toolName, text, 'end');

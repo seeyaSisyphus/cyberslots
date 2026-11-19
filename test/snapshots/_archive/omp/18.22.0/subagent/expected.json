@@ -1,0 +1,259 @@
+{
+  "changes": [],
+  "events": {
+    "counts": {
+      "error": 0,
+      "permission.request": 1,
+      "permission.resolved": 1,
+      "text.delta": 5,
+      "thinking.delta": 1,
+      "tool.upsert": 36,
+      "turn.ended": 1,
+      "turn.started": 1
+    },
+    "endings": [
+      {
+        "stopReason": "end_turn",
+        "turnId": 1,
+        "usage": {
+          "apiCalls": 3,
+          "cachedInputTokens": 21348,
+          "contextMax": 1048576,
+          "contextUsed": 12378,
+          "inputTokens": 38250,
+          "outputTokens": 470,
+          "totalTokens": 38720
+        }
+      }
+    ]
+  },
+  "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          251
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "additions": null,
+      "background": false,
+      "changeKind": null,
+      "deletions": null,
+      "diff": null,
+      "kind": "tool_call",
+      "locations": [],
+      "patch": null,
+      "receipt": false,
+      "status": "completed",
+      "subagent": {
+        "agentType": "task",
+        "model": "google-vertex/gemini-3.1-pro-preview:high",
+        "modelSource": "engine",
+        "stats": {
+          "totalDurationMs": 7594,
+          "totalTokens": 7158,
+          "totalToolUseCount": 0
+        },
+        "transcriptIds": [
+          "UnderlyingVole"
+        ]
+      },
+      "taskPrompt": {
+        "lengths": [
+          58
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "text": {
+        "lengths": [
+          40
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "title": {
+        "lengths": [
+          31
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "toolKind": "task",
+      "toolName": "task",
+      "transcript": [
+        {
+          "kind": "think",
+          "seq": 1,
+          "text": "<text:length=154>"
+        },
+        {
+          "kind": "text",
+          "seq": 2,
+          "text": "<text:length=11>"
+        }
+      ],
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "Approve",
+      "answeredOptionIds": null,
+      "isQuestion": false,
+      "kind": "permission",
+      "multiSelect": false,
+      "optionCount": 3,
+      "turnId": 1
+    },
+    {
+      "additions": null,
+      "changeKind": null,
+      "deletions": null,
+      "diff": null,
+      "kind": "tool_call",
+      "locations": [],
+      "patch": null,
+      "status": "completed",
+      "text": {
+        "lengths": [
+          414
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "title": {
+        "lengths": [
+          0
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "toolKind": "other",
+      "toolName": "wait",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          53,
+          3,
+          1,
+          12,
+          3
+        ],
+        "placeholders": 5,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "engine": "omp",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 3,
+        "cachedInputTokens": 21348,
+        "contextMax": 1048576,
+        "contextUsed": 12378,
+        "inputTokens": 38250,
+        "outputTokens": 470,
+        "totalTokens": 38720
+      }
+    }
+  ],
+  "remote": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          251
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "detail": {
+        "lengths": [
+          40
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "kind": "tool_call",
+      "locations": [],
+      "status": "completed",
+      "title": {
+        "lengths": [
+          31
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "toolKind": "task",
+      "toolName": "task",
+      "turnId": 1
+    },
+    {
+      "kind": "permission",
+      "turnId": 1
+    },
+    {
+      "detail": {
+        "lengths": [
+          414
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "kind": "tool_call",
+      "locations": [],
+      "status": "completed",
+      "title": {
+        "lengths": [
+          0
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "toolKind": "other",
+      "toolName": "wait",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          53,
+          3,
+          1,
+          12,
+          3
+        ],
+        "placeholders": 5,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "turnId": 1
+    }
+  ],
+  "terminal": {
+    "ends": 1,
+    "openTurns": [],
+    "starts": 1
+  }
+}

@@ -17,6 +17,7 @@ import {
   SKIP_OPTION_ID,
   askAnswerFor,
   autoAnswerFor,
+  findSelectOtherOption,
   isOptionalInput,
   parseAskQuestions,
   parseGenericQuestion,
@@ -202,5 +203,37 @@ describe('omp 单值帧解析', () => {
 
   it('未知方法 → undefined', () => {
     expect(parseGenericQuestion({ method: 'setWidget' })).toBeUndefined();
+  });
+
+  it('findSelectOtherOption：命中末尾常规与撞名消歧 Other，普通选项与审批返回 undefined', () => {
+    expect(findSelectOtherOption(['A', 'B', OTHER_OPTION])).toBe(OTHER_OPTION);
+    expect(findSelectOtherOption(['A', OTHER_OPTION, '✓ Done selecting'])).toBe(OTHER_OPTION);
+    expect(findSelectOtherOption(['Other (type your own)', 'A', 'Other (type your own) (2)'])).toBe(
+      'Other (type your own) (2)',
+    );
+    expect(findSelectOtherOption(['A', 'B'])).toBeUndefined();
+    expect(findSelectOtherOption(['Approve', 'Deny'])).toBeUndefined();
+  });
+
+  it('askAnswerFor：过滤不在 question.options 内的非法 selectedOptions 字面量', () => {
+    const q = {
+      id: 'q1',
+      question: 'Pick one',
+      multi: true,
+      options: [{ label: 'Alpha' }, { label: 'Beta' }],
+    };
+    expect(askAnswerFor(q, { options: ['Alpha', 'ForgedOption', 'Beta'] })).toEqual({
+      id: 'q1',
+      selectedOptions: ['Alpha', 'Beta'],
+    });
+    expect(
+      askAnswerFor(
+        { ...q, multi: false },
+        { options: ['ForgedOnly'] },
+      ),
+    ).toEqual({
+      id: 'q1',
+      selectedOptions: [],
+    });
   });
 });

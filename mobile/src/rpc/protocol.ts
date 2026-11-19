@@ -370,6 +370,7 @@ export interface PendingApproval {
   canBack?: boolean;
   planReview?: boolean;
   planReviewIntent?: boolean;
+  allowFreeText?: boolean;
   planDocument?: boolean;
   title: string;
   body?: string;

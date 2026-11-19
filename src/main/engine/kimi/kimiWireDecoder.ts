@@ -782,6 +782,7 @@ function decodeInteractionWireFrame(msg: Json, turnId: number): CanonicalFrame[]
       turnId,
       requestId,
       isQuestion,
+      ...(isQuestion ? { allowFreeText: req.allow_other !== false } : {}),
       title,
       options,
       ...(typeof msg.tool_call_id === 'string' && msg.tool_call_id.length > 0

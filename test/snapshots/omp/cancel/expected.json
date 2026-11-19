@@ -19,7 +19,7 @@
           "apiCalls": 1,
           "cachedInputTokens": 0,
           "contextMax": 1048576,
-          "contextUsed": 11942,
+          "contextUsed": 11979,
           "inputTokens": 0,
           "outputTokens": 0,
           "totalTokens": 0
@@ -33,7 +33,7 @@
       "streaming": false,
       "text": {
         "lengths": [
-          294
+          3
         ],
         "placeholders": 1,
         "residualChars": 0
@@ -49,7 +49,7 @@
         "apiCalls": 1,
         "cachedInputTokens": 0,
         "contextMax": 1048576,
-        "contextUsed": 11942,
+        "contextUsed": 11979,
         "inputTokens": 0,
         "outputTokens": 0,
         "totalTokens": 0
@@ -62,7 +62,7 @@
       "streaming": false,
       "text": {
         "lengths": [
-          294
+          3
         ],
         "placeholders": 1,
         "residualChars": 0

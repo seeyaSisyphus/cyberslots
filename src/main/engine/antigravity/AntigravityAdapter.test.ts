@@ -235,6 +235,56 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(response?.result).toMatchObject({ action: 'accept', content: { mode: 'fast', note: '  keep spacing  ' } });
   });
 
+  it('elicitation：无伴生 otherKey 的严格枚举字段 allowFreeText=false，提交自由文本本地拒收（不发 cancel、不推进下标），随后选合法项正常完成', async () => {
+    const h = harness({
+      promptHandler: `
+        send({
+          jsonrpc: '2.0',
+          id: 89,
+          method: 'elicitation/create',
+          params: {
+            sessionId: state.sessionId,
+            mode: 'form',
+            message: 'Strict choice',
+            requestedSchema: {
+              type: 'object',
+              title: 'Settings',
+              properties: {
+                mode: { type: 'string', title: 'Mode', enum: ['fast', 'safe'] }
+              },
+              required: ['mode']
+            }
+          }
+        });
+      `,
+      responseHandler: `
+        if (message.id === 89 && message.result) {
+          result(lastPromptId, { stopReason: 'end_turn' });
+          continue;
+        }
+      `,
+    });
+    await h.adapter.start();
+    const turn = h.adapter.prompt('strict ask');
+    await waitFor(() => of(h.events, 'permission.request').length === 1);
+    expect(of(h.events, 'permission.request')[0]).toMatchObject({
+      requestId: 'elicitation-1:0',
+      isQuestion: true,
+      allowFreeText: false,
+    });
+    expect(() => h.adapter.answerPermission('elicitation-1:0', undefined, 'custom-mode')).toThrow(
+      /不支持自由文本|free-text/i,
+    );
+    expect(of(h.events, 'permission.resolved')).toHaveLength(0);
+    expect(h.requests().find((message) => message.id === 89 && message.result)).toBeUndefined();
+
+    // 随后选合法枚举项 safe 正常完成
+    h.adapter.answerPermission('elicitation-1:0', 'safe');
+    await turn;
+    const response = h.requests().find((message) => message.id === 89 && message.result);
+    expect(response?.result).toMatchObject({ action: 'accept', content: { mode: 'safe' } });
+  });
+
   it('elicitation：multiSelect 多选卡与数组答案回包', async () => {
     const h = harness({
       promptHandler: `

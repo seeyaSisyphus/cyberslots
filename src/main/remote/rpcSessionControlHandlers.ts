@@ -6,6 +6,10 @@ import { canCompactSession } from '@shared/sessionActivity';
 import { type EngineSwitchPlan, type GoalControlAction, type SessionMeta, type SteerCancelResult, type SwarmBoardView, type SwarmSnapshot, type TowerInboxView, type TowerSnapshot, coerceEngineId } from '@shared/types';
 import { isRemoteVisible, type EngineInfo, type RemoteQueuedItem, type RemoteRemoveQueuedResult, type RemoteSteerQueuedResult, type SidechatOpenResult, type SessionSummary, type SessionRuntimeView } from '@shared/remote';
 import type { ApplicationServices } from '../composition/application';
+import {
+  ASK_FREE_TEXT_UNSUPPORTED_CODE,
+  isAskFreeTextUnsupportedError,
+} from '../engine/askFreeTextError';
 import { log } from '../log/logger';
 import { trustService } from '../trust/trustService';
 import { RemoteError } from './deviceRegistry';
@@ -524,6 +528,10 @@ export async function approvalRespond(host: RpcSessionControlHost, params: Recor
     return { ok: true, alreadyResolved: true };
   }
 
+  if (card.isQuestion && note !== undefined && note.trim().length > 0 && card.allowFreeText === false) {
+    throw new RemoteError(-32602, ASK_FREE_TEXT_UNSUPPORTED_CODE);
+  }
+
   // 校验 optionId：
   const validIds = new Set(card.options.map((o) => o.optionId));
   const toolLayer = requestId.startsWith('browser:') || requestId.startsWith('computer:');
@@ -550,12 +558,19 @@ export async function approvalRespond(host: RpcSessionControlHost, params: Recor
     throw new RemoteError(-32602, 'invalid_params: optionId required');
   }
   // 审片栏/会话内审批完成与通知置已读统经 SessionDispatchAppService 收口。
-  host.apps.sessionDispatch.answerPermission({
-    sessionId,
-    requestId,
-    optionId: optionId ?? undefined,
-    note,
-  });
+  try {
+    host.apps.sessionDispatch.answerPermission({
+      sessionId,
+      requestId,
+      optionId: optionId ?? undefined,
+      note,
+    });
+  } catch (err) {
+    if (isAskFreeTextUnsupportedError(err)) {
+      throw new RemoteError(-32602, ASK_FREE_TEXT_UNSUPPORTED_CODE);
+    }
+    throw err;
+  }
   return { ok: true };
 }
 

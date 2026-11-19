@@ -52,6 +52,7 @@ export function buildPiUiCard(req: PiExtensionUIRequest, turnId: number): PiUiCa
     turnId,
     requestId: req.id,
     isQuestion: true,
+    allowFreeText: req.method !== 'confirm',
     title: req.title ?? req.method,
     body: req.message,
     ...(req.placeholder ? { placeholder: req.placeholder } : {}),

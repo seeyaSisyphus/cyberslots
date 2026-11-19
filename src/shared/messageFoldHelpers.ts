@@ -352,6 +352,7 @@ export function foldPermissionRequestEvent(
         ...(event.placeholder ? { placeholder: event.placeholder } : {}),
         ...(event.prefill ? { prefill: event.prefill } : {}),
         planReviewIntent: event.planReviewIntent,
+        allowFreeText: event.allowFreeText,
         options: event.options,
         answeredOptionId: undefined,
         answeredOptionIds: undefined,
@@ -382,6 +383,7 @@ export function foldPermissionRequestEvent(
           canBack: event.canBack,
           body: event.body,
           planReviewIntent: event.planReviewIntent,
+          ...(event.allowFreeText !== undefined ? { allowFreeText: event.allowFreeText } : {}),
           options: event.options,
           createdAt: now,
         }

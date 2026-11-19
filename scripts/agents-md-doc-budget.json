@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 151444,
+      "max": 152680,
       "updatedAt": "2026-11-19",
-      "reason": "新增契约 632（切模型不得借道会话级恢复打断在途回合）：agy 执行中切模型必触发 session/resume 取消在途回合与后台树，manifest 声明的 hot 语义与实现不一致，规则与既有 ACP 恢复契约（587）需同处 engine 域"
+      "reason": "新增契约 634（提问卡自由文本通道匹配与本地拒收）为 omp ask 回退 select 致整回合 abort 事故的强制不变式，已带 4 个真实回归锚点；engine.md 原预算无余量，仅上调到本次实测体积"
     }
   },
   "history": [
@@ -84,6 +84,13 @@
       "from": 150811,
       "to": 151444,
       "reason": "新增契约 632（切模型不得借道会话级恢复打断在途回合）：agy 执行中切模型必触发 session/resume 取消在途回合与后台树，manifest 声明的 hot 语义与实现不一致，规则与既有 ACP 恢复契约（587）需同处 engine 域"
+    },
+    {
+      "at": "2026-11-19",
+      "file": "engine.md",
+      "from": 151444,
+      "to": 152680,
+      "reason": "新增契约 634（提问卡自由文本通道匹配与本地拒收）为 omp ask 回退 select 致整回合 abort 事故的强制不变式，已带 4 个真实回归锚点；engine.md 原预算无余量，仅上调到本次实测体积"
     }
   ]
 }

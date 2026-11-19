@@ -317,15 +317,47 @@ export function buildCoverage() {
 /** 能力面 -> `observer.mjs#assertScenarioOutcome` 已带结局断言的场景映射。 */
 export const CAPABILITY_FACE_SCENARIO_MAP = Object.freeze({
   steer: 'steer',
+  steerAck: 'steer-ack',
+  steerCancel: 'steer-cancel',
   compact: 'compact',
   subagentRoles: 'subagent',
   askUserForm: 'question',
+  askUserFreeText: 'question-free-text',
   planStream: 'plan',
   backgroundLedger: 'background',
   turnEnvelope: 'basic-turn',
   usageMetering: 'basic-turn',
   subagentCards: 'subagent',
   subagentCardFields: 'subagent',
+  inFlightUsage: 'basic-turn',
+  commandCatalog: 'basic-turn',
+  swarm: 'basic-turn',
+  swarmState: 'basic-turn',
+  tower: 'basic-turn',
+  towerState: 'basic-turn',
+  goal: 'capability-probe',
+  goalState: 'capability-probe',
+  fork: 'capability-probe',
+  contextWindowPush: 'capability-probe',
+  thinkingTier: 'capability-probe',
+  modelDocDetection: 'capability-probe',
+  nativeInject: 'capability-probe',
+  nativeDocumentAttach: 'capability-probe',
+  nativeSkillPrompt: 'skill-prompt',
+  nativeSlashCommand: 'capability-probe',
+  goalLiveEdit: 'capability-probe',
+  builtinAgentSwitches: 'capability-probe',
+  builtinAgentTakeovers: 'capability-probe',
+});
+
+/**
+ * 引擎级覆盖：同一能力面在不同引擎上由不同场景证明（例如 codex 的后台账本
+ * 来自 spawn_agent 广播，证据落在 subagent；omp 的计划流走 todo 的 plan.update，
+ * 证据落在 todowrite）。未列出的组合仍按上面的全局映射。
+ */
+export const CAPABILITY_FACE_SCENARIO_OVERRIDES = Object.freeze({
+  codex: Object.freeze({ backgroundLedger: 'subagent' }),
+  omp: Object.freeze({ planStream: 'todowrite', askUserFreeText: 'question-choice-free-text' }),
 });
 
 /** 从 `observer.mjs` 的 `assertScenarioOutcome` 提取真正有结局断言的场景集（不造第二份清单）。 */
@@ -404,7 +436,11 @@ export function buildNativeCapabilityGaps({ snapshotsRoot } = {}) {
     let engCovered = 0;
     for (const face of [...natives].sort()) {
       totalNative += 1;
-      const scenario = CAPABILITY_FACE_SCENARIO_MAP[face];
+      const engineOverrides = CAPABILITY_FACE_SCENARIO_OVERRIDES[engine];
+      const scenario =
+        engineOverrides && Object.prototype.hasOwnProperty.call(engineOverrides, face)
+          ? engineOverrides[face]
+          : CAPABILITY_FACE_SCENARIO_MAP[face];
       const hasAssert = scenario !== undefined && asserted.has(scenario);
       const hasRecorded = hasAssert && recordedSet.has(`${engine}/${scenario}`);
       if (hasAssert && hasRecorded) {

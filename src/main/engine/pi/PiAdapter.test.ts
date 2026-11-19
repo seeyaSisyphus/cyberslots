@@ -508,14 +508,24 @@ describe('PiAdapter · steer 与扩展 UI', () => {
     expect(of(h.events, 'permission.resolved')).toEqual([{ type: 'permission.resolved', requestId: 'ui-1', optionId: 'Allow', note: undefined }]);
   });
 
-  it('扩展 UI：confirm 的 note 按肯定词判定（协议只收布尔，不假装消费自由文本）', async () => {
+  it('扩展 UI：confirm 标记 allowFreeText:false，收到自由文本 note 时本地拒收（零出站、随后点 confirm 正常通过）', async () => {
     const h = makeAdapter();
     await h.adapter.start();
     h.channel.emit({ type: 'extension_ui_request', id: 'ui-2', method: 'confirm', title: 'Clear?', message: 'All messages lost' });
-    h.adapter.answerPermission('ui-2', undefined, 'yes please');
+    expect(of(h.events, 'permission.request').at(-1)).toMatchObject({
+      requestId: 'ui-2',
+      isQuestion: true,
+      allowFreeText: false,
+    });
+    expect(() => h.adapter.answerPermission('ui-2', undefined, 'yes please')).toThrow(
+      /不支持自由文本|free-text/i,
+    );
+    expect(h.channel.uiResponses).toHaveLength(0);
+    expect(of(h.events, 'permission.resolved')).toHaveLength(0);
+    h.adapter.answerPermission('ui-2', 'confirm');
     expect(h.channel.uiResponses).toEqual([{ type: 'extension_ui_response', id: 'ui-2', confirmed: true }]);
     h.channel.emit({ type: 'extension_ui_request', id: 'ui-3', method: 'confirm', title: 'Clear?', message: 'All messages lost' });
-    h.adapter.answerPermission('ui-3', undefined, 'nope');
+    h.adapter.answerPermission('ui-3', 'cancel');
     expect(h.channel.uiResponses.at(-1)).toEqual({ type: 'extension_ui_response', id: 'ui-3', confirmed: false });
   });
 
@@ -553,15 +563,23 @@ describe('PiAdapter · steer 与扩展 UI', () => {
     expect(h.channel.uiResponses.at(-1)).toEqual({ type: 'extension_ui_response', id: 'ui-blank', cancelled: true });
   });
 
-  it('★ 扩展 UI：confirm 的肯定词识别用 trim + 小写副本（回喂仍只给布尔）', async () => {
+  it('★ 扩展 UI：通用 select 仍保持 Pi 扩展协议语义，支持自由文本 note 原样回喂', async () => {
     const h = makeAdapter();
     await h.adapter.start();
-    h.channel.emit({ type: 'extension_ui_request', id: 'ui-yes', method: 'confirm', title: 'Clear?', message: 'All messages lost' });
-    h.adapter.answerPermission('ui-yes', undefined, '  YES  ');
-    expect(h.channel.uiResponses.at(-1)).toEqual({ type: 'extension_ui_response', id: 'ui-yes', confirmed: true });
-    h.channel.emit({ type: 'extension_ui_request', id: 'ui-no', method: 'confirm', title: 'Clear?', message: 'All messages lost' });
-    h.adapter.answerPermission('ui-no', undefined, '  nope  ');
-    expect(h.channel.uiResponses.at(-1)).toEqual({ type: 'extension_ui_response', id: 'ui-no', confirmed: false });
+    h.channel.emit({
+      type: 'extension_ui_request',
+      id: 'ui-sel-note',
+      method: 'select',
+      title: 'Pick or type',
+      options: ['a', 'b'],
+    });
+    expect(of(h.events, 'permission.request').at(-1)?.allowFreeText).toBe(true);
+    h.adapter.answerPermission('ui-sel-note', undefined, 'custom-from-pi');
+    expect(h.channel.uiResponses.at(-1)).toEqual({
+      type: 'extension_ui_response',
+      id: 'ui-sel-note',
+      value: 'custom-from-pi',
+    });
   });
 
   it('扩展 UI：notify → system.notice；未知 requestId 只留痕不发错 id 应答', async () => {

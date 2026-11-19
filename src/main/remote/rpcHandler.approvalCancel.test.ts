@@ -98,4 +98,30 @@ describe('approval.respond · 显式 null = 取消该提问', () => {
     expect(answered[0]!.optionId).toBe('skip');
     await expect(respond(h, { sessionId: 's1', requestId: 'q1', optionId: '不存在' })).rejects.toThrow(/unknown optionId/);
   });
+
+  it('★ allowFreeText:false 的提问卡带 note 时拒绝并返回 free_text_not_supported，不调 answerPermission；allowFreeText:true 正常放行', async () => {
+    answered.length = 0;
+    const hDisallow = handlerWith({
+      ...QUESTION_CARD,
+      allowFreeText: false,
+    });
+    await expect(
+      respond(hDisallow, { sessionId: 's1', requestId: 'q1', optionId: null, note: 'custom text' }),
+    ).rejects.toThrow(/free_text_not_supported/);
+    expect(answered).toHaveLength(0);
+
+    const hAllow = handlerWith({
+      ...QUESTION_CARD,
+      allowFreeText: true,
+    });
+    const res = (await respond(hAllow, {
+      sessionId: 's1',
+      requestId: 'q1',
+      optionId: null,
+      note: 'custom text',
+    })) as { ok: boolean };
+    expect(res.ok).toBe(true);
+    expect(answered).toHaveLength(1);
+    expect(answered[0]!.note).toBe('custom text');
+  });
 });

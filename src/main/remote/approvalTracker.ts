@@ -51,6 +51,7 @@ export class ApprovalTracker {
       canBack: ev.canBack,
       planReview: ev.planReview,
       planReviewIntent: ev.planReviewIntent,
+      ...(ev.allowFreeText !== undefined ? { allowFreeText: ev.allowFreeText } : {}),
       title: ev.title,
       body: ev.body,
       // 引擎扩展 UI 的原生形态（Pi `input.placeholder` / `editor.prefill`）：

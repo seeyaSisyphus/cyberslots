@@ -1623,6 +1623,35 @@ describe('锚点 · omp（RPC 壳 --mode rpc-ui，oh-my-pi 唯一接入形态）
     adapter.answerPermission(requestId, undefined, '我要 C');
     const out = sent.filter((f) => f.type === 'extension_ui_response').at(-1);
     expect(out?.answers).toEqual([{ id: 'q0', selectedOptions: [], customInput: '我要 C' }]);
+
+    // 回退 select（含 Other (type your own)）+ 自由文本 → 两步接力：先回 Other，再自动回填随后的 input，不出第二张卡。
+    const reqBefore = of(events, 'permission.request').length;
+    emit({
+      type: 'extension_ui_request',
+      id: 'ui-sel-fallback-1',
+      method: 'select',
+      title: '选哪个？',
+      options: ['A', 'B', 'Other (type your own)'],
+    });
+    const selReqId = of(events, 'permission.request').at(-1)!.requestId;
+    adapter.answerPermission(selReqId, undefined, '回退自由文本');
+    expect(sent.filter((f) => f.type === 'extension_ui_response').at(-1)).toEqual({
+      type: 'extension_ui_response',
+      id: 'ui-sel-fallback-1',
+      value: 'Other (type your own)',
+    });
+    emit({
+      type: 'extension_ui_request',
+      id: 'ui-in-fallback-1',
+      method: 'input',
+      title: 'Other (type your own)',
+    });
+    expect(of(events, 'permission.request')).toHaveLength(reqBefore + 1);
+    expect(sent.filter((f) => f.type === 'extension_ui_response').at(-1)).toEqual({
+      type: 'extension_ui_response',
+      id: 'ui-in-fallback-1',
+      value: '回退自由文本',
+    });
     await dispose();
   });
 

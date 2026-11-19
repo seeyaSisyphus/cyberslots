@@ -96,9 +96,12 @@ export class FakeOmpTransport extends OmpTransport {
   readonly inbound: OmpFrame[] = [];
   /** 录制回放的完整性/对应性问题（prompt_result id 不匹配等）。测试应断言为空。 */
   readonly replayErrors: Error[] = [];
+  /** 出站 extension_ui_response 违反入站 extension_ui_request 协议契约的明细。 */
+  readonly contractViolations: string[] = [];
 
   private readonly transportOptions: OmpTransportOptions;
   private readonly fakeOptions: FakeOmpTransportOptions;
+  private readonly inboundUiRequests = new Map<string, OmpFrame>();
   private seq = 0;
   private promptId: string | undefined;
   private promptOpen = false;
@@ -218,11 +221,83 @@ export class FakeOmpTransport extends OmpTransport {
   override send(frame: OmpFrame): void {
     if (this.closed) throw new Error('fake omp transport disposed');
     this.outbound.push(frame);
+    this.validateOutboundUiResponse(frame);
     const replay = this.fakeOptions.replay;
     const gate = replay?.interactions?.[this.interactedCount];
     if (gate && frame.type === 'extension_ui_response' && frame.id === gate.id) {
       this.interactedCount += 1;
       this.later(() => this.replayFrames(gate.events));
+    }
+  }
+
+  private validateOutboundUiResponse(frame: OmpFrame): void {
+    if (frame.type !== 'extension_ui_response' || frame.cancelled === true) return;
+    const id = typeof frame.id === 'string' ? frame.id : '';
+    const req = this.inboundUiRequests.get(id);
+    if (!req) return;
+    const recordViolation = (msg: string): void => {
+      this.contractViolations.push(msg);
+      if (this.fakeOptions.replay) {
+        this.replayErrors.push(new Error(msg));
+      }
+    };
+    if (req.method === 'select') {
+      const opts = Array.isArray(req.options) ? req.options : [];
+      if (typeof frame.value !== 'string' || !opts.includes(frame.value)) {
+        recordViolation(
+          `omp contract violation: select(${id}) value=${JSON.stringify(frame.value)} not in options=${JSON.stringify(opts)}`,
+        );
+      }
+    } else if (req.method === 'confirm') {
+      if (typeof frame.confirmed !== 'boolean') {
+        recordViolation(
+          `omp contract violation: confirm(${id}) confirmed=${JSON.stringify(frame.confirmed)} must be boolean`,
+        );
+      }
+    } else if (req.method === 'ask') {
+      const questions = Array.isArray(req.questions)
+        ? (req.questions as Array<Record<string, unknown>>)
+        : [];
+      const answers = Array.isArray(frame.answers)
+        ? (frame.answers as Array<Record<string, unknown>>)
+        : undefined;
+      if (!answers || answers.length !== questions.length) {
+        recordViolation(
+          `omp contract violation: ask(${id}) answers length=${answers?.length ?? 'none'} != questions length=${questions.length}`,
+        );
+        return;
+      }
+      for (let i = 0; i < questions.length; i += 1) {
+        const q = questions[i] ?? {};
+        const a = answers[i] ?? {};
+        if (a.id !== q.id) {
+          recordViolation(
+            `omp contract violation: ask(${id}) answers[${i}].id=${JSON.stringify(a.id)} != question.id=${JSON.stringify(q.id)}`,
+          );
+        }
+        const rawOpts = Array.isArray(q.options) ? (q.options as Array<Record<string, unknown>>) : [];
+        const validLabels = new Set(
+          rawOpts.map((o) => (typeof o?.label === 'string' ? o.label : '')).filter(Boolean),
+        );
+        const selected = Array.isArray(a.selectedOptions) ? a.selectedOptions : [];
+        for (const item of selected) {
+          if (typeof item !== 'string' || !validLabels.has(item)) {
+            recordViolation(
+              `omp contract violation: ask(${id}) answers[${i}] option ${JSON.stringify(item)} not in valid labels`,
+            );
+          }
+        }
+        if (
+          q.multi !== true &&
+          selected.length > 0 &&
+          typeof a.customInput === 'string' &&
+          a.customInput.length > 0
+        ) {
+          recordViolation(
+            `omp contract violation: ask(${id}) single-choice answers[${i}] cannot carry both selectedOptions and customInput`,
+          );
+        }
+      }
     }
   }
 
@@ -248,6 +323,9 @@ export class FakeOmpTransport extends OmpTransport {
 
   private emit(frame: OmpFrame): void {
     this.inbound.push(frame);
+    if (frame.type === 'extension_ui_request' && typeof frame.id === 'string') {
+      this.inboundUiRequests.set(frame.id, frame);
+    }
     this.transportOptions.onFrame(frame);
   }
 

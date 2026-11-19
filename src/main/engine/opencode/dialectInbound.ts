@@ -39,6 +39,7 @@ export interface OpencodeDecodedFormField {
   multiSelect: boolean;
   options: Array<{ value: string; label: string; description?: string }>;
   required: boolean;
+  custom?: boolean;
 }
 
 export type OpencodeDecodedFormEvent =
@@ -193,6 +194,7 @@ export function parseOpencodeFormFields(rawFields: unknown): OpencodeDecodedForm
         })
         .filter((o): o is { value: string; label: string; description: string | undefined } => !!o),
       required: f.required === true,
+      ...(typeof f.custom === 'boolean' ? { custom: f.custom } : {}),
     });
   }
   return questions;

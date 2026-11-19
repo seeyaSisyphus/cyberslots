@@ -1,0 +1,104 @@
+{
+  "events": {
+    "counts": {
+      "background.task.upsert": 1,
+      "error": 0,
+      "text.delta": 2,
+      "thinking.delta": 1,
+      "turn.ended": 1,
+      "turn.started": 1
+    },
+    "endings": [
+      {
+        "stopReason": "end_turn",
+        "turnId": 1,
+        "usage": {
+          "apiCalls": 2,
+          "cachedInputTokens": 12374,
+          "contextMax": 1048576,
+          "contextUsed": 12378,
+          "inputTokens": 25162,
+          "outputTokens": 321,
+          "totalTokens": 25483
+        }
+      }
+    ]
+  },
+  "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          178
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "tool_call",
+      "turnId": 1
+    },
+    {
+      "kind": "permission",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          8,
+          2
+        ],
+        "placeholders": 2,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "engine": "omp",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 12374,
+        "contextMax": 1048576,
+        "contextUsed": 12378,
+        "inputTokens": 25162,
+        "outputTokens": 321,
+        "totalTokens": 25483
+      }
+    }
+  ],
+  "remote": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          178
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          8,
+          2
+        ],
+        "placeholders": 2,
+        "residualChars": 0
+      },
+      "turnId": 1
+    }
+  ]
+}

@@ -11,6 +11,7 @@ import { ASK_BACK_OPTION_ID, type PermissionOptionView } from '@shared/types';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import { AskFreeTextUnsupportedError } from '../askFreeTextError';
 import {
   classifyInboundFrame,
   DialectCensusTracker,
@@ -34,6 +35,7 @@ import {
   SKIP_OPTION_ID,
   askAnswerFor,
   autoAnswerFor,
+  findSelectOtherOption,
   parseAskQuestions,
   parseGenericQuestion,
   recommendedLabel,
@@ -87,6 +89,7 @@ export interface OmpControlPlaneHost {
     options: PermissionOptionView[];
     multiSelect?: boolean;
     canBack?: boolean;
+    allowFreeText?: boolean;
   }) => void;
   readonly questionProfile?: QuestionKernelProfile;
 }
@@ -95,6 +98,14 @@ export class OmpControlPlane {
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly questions: QuestionFlowController<AskFlow>;
   private readonly pendingSingles = new Map<string, PendingSingle>();
+  /** 回退 select 选了「自定义」触发的两步接力：等待紧随其后的 input/editor 帧自动回填，不再出第二张卡。 */
+  private pendingSelectOtherNote:
+    | {
+        readonly sourceUiId: string;
+        readonly turnId: number;
+        readonly note: string;
+      }
+    | undefined;
   hostTools: OmpHostToolsBridge | undefined;
   private readonly pendingHostCalls = new Map<string, PendingHostCall>();
 
@@ -117,9 +128,14 @@ export class OmpControlPlane {
     return [...this.pendingApprovals.keys()];
   }
 
+  clearPendingSelectOtherNote(): void {
+    this.pendingSelectOtherNote = undefined;
+  }
+
   clearQuestions(): void {
     this.questions.clear();
     this.pendingSingles.clear();
+    this.pendingSelectOtherNote = undefined;
   }
 
   private readonly uiDialectCensus = new DialectCensusTracker('omp');
@@ -139,6 +155,7 @@ export class OmpControlPlane {
       return;
     }
     if (method === 'select') {
+      this.pendingSelectOtherNote = undefined;
       const rawOptions = frame.options;
       if (!Array.isArray(rawOptions) || rawOptions.length === 0) {
         ompAudit('protocol-mismatch', 'select-without-options', frame);
@@ -159,10 +176,17 @@ export class OmpControlPlane {
       return;
     }
     if (method === 'ask') {
+      this.pendingSelectOtherNote = undefined;
       this.onAskRequest(id, frame);
       return;
     }
-    if (method === 'confirm' || method === 'input' || method === 'editor') {
+    if (method === 'confirm') {
+      this.pendingSelectOtherNote = undefined;
+      this.onSingleValueRequest(id, frame);
+      return;
+    }
+    if (method === 'input' || method === 'editor') {
+      if (this.tryRelaySelectOtherNote(id, method)) return;
       this.onSingleValueRequest(id, frame);
       return;
     }
@@ -187,14 +211,15 @@ export class OmpControlPlane {
     noteText?: string,
     rawNote?: string,
   ): void {
-    this.host.turnWatchdog.resume();
     const approval = this.pendingApprovals.get(requestId);
     if (approval) {
+      this.host.turnWatchdog.resume();
       this.answerApproval(requestId, approval, optionId, rawNote);
       return;
     }
     const step = this.questions.pendingStep(requestId);
     if (step) {
+      this.host.turnWatchdog.resume();
       this.answerAskStep(step.flow, step.idx, requestId, optionId, noteText);
       return;
     }
@@ -203,6 +228,7 @@ export class OmpControlPlane {
       this.answerSingleQuestion(requestId, single, optionId, noteText);
       return;
     }
+    this.host.turnWatchdog.resume();
     log.debug('engine.omp', 'answerPermission for unknown requestId', { requestId });
   }
 
@@ -236,9 +262,11 @@ export class OmpControlPlane {
       this.questions.deleteFlow(uiId);
     }
     this.pendingSingles.clear();
+    this.pendingSelectOtherNote = undefined;
   }
 
   settleOpenQuestions(reason: QuestionSettleReason): readonly QuestionState[] {
+    this.pendingSelectOtherNote = undefined;
     const settled = this.questions.settleOpen(reason, { clearFlows: false });
     for (const requestId of [...this.pendingSingles.keys()]) {
       if (this.questions.getQuestion(requestId)?.status !== 'pending') this.pendingSingles.delete(requestId);
@@ -428,6 +456,9 @@ export class OmpControlPlane {
     const single = this.pendingSingles.get(requestId);
     if (single) {
       this.pendingSingles.delete(requestId);
+      if (this.pendingSelectOtherNote?.sourceUiId === single.uiId) {
+        this.pendingSelectOtherNote = undefined;
+      }
       this.questions.settle(requestId, 'cancelled', { skipOptionId: SKIP_OPTION_ID });
       this.host.kernel.applyIntent({
         kind: 'permission.resolved',
@@ -435,6 +466,8 @@ export class OmpControlPlane {
         ...(this.questions.echo(requestId, SKIP_OPTION_ID) ?? {}),
       });
       this.host.turnWatchdog.resume();
+    } else if (this.pendingSelectOtherNote?.sourceUiId === requestId) {
+      this.pendingSelectOtherNote = undefined;
     }
   }
 
@@ -546,6 +579,7 @@ export class OmpControlPlane {
       requestId,
       ...(question.multi ? { multiSelect: true } : {}),
       ...(idx > 0 ? { canBack: true } : {}),
+      allowFreeText: true,
       title: `${prefix}${question.question}`,
       ...(bodyLines.length > 0 ? { body: bodyLines.join('\n') } : {}),
       options,
@@ -663,14 +697,33 @@ export class OmpControlPlane {
     const turnId = this.host.getTurnId();
     this.questions.openQuestion(id, { options, turnId });
     this.pendingSingles.set(id, { question, uiId: id });
+    const allowFreeText =
+      question.method === 'input' ||
+      question.method === 'editor' ||
+      (question.method === 'select' && findSelectOtherOption(question.options) !== undefined);
     this.host.emitQuestionRequest({
       turnId,
       requestId: id,
+      allowFreeText,
       title: question.title || defaultSingleTitle(question.method),
       ...(bodyParts.length > 0 ? { body: bodyParts.join('\n') } : {}),
       options,
     });
     this.host.kernel.setStatus('awaiting');
+  }
+
+  private tryRelaySelectOtherNote(id: string, method: 'input' | 'editor'): boolean {
+    const pending = this.pendingSelectOtherNote;
+    if (!pending) return false;
+    this.pendingSelectOtherNote = undefined;
+    if (pending.turnId !== this.host.getTurnId()) return false;
+    this.respondUi(id, { value: pending.note });
+    log.debug('engine.omp', 'select Other follow-up auto-filled', {
+      sourceUiId: pending.sourceUiId,
+      requestId: id,
+      method,
+    });
+    return true;
   }
 
   private answerSingleQuestion(
@@ -682,10 +735,56 @@ export class OmpControlPlane {
     const state = this.questions.getQuestion(requestId);
     if (state === undefined || state.status !== 'pending') {
       this.pendingSingles.delete(requestId);
+      this.host.turnWatchdog.resume();
       return;
     }
-    this.pendingSingles.delete(requestId);
     const selected = Array.isArray(optionId) ? optionId[0] : optionId;
+    if (noteText !== undefined) {
+      if (pending.question.method === 'confirm' && selected !== 'yes' && selected !== 'no') {
+        ompAudit('protocol-mismatch', 'ui-note-rejected', {
+          requestId,
+          method: pending.question.method,
+        });
+        throw new AskFreeTextUnsupportedError();
+      }
+      if (pending.question.method === 'select') {
+        const otherOption = findSelectOtherOption(pending.question.options);
+        if (otherOption === undefined || (selected !== undefined && selected !== otherOption)) {
+          ompAudit('protocol-mismatch', 'ui-note-rejected', {
+            requestId,
+            method: pending.question.method,
+          });
+          throw new AskFreeTextUnsupportedError();
+        }
+        this.pendingSingles.delete(requestId);
+        this.host.turnWatchdog.resume();
+        this.pendingSelectOtherNote = {
+          sourceUiId: pending.uiId,
+          turnId: this.host.getTurnId(),
+          note: noteText,
+        };
+        this.questions.recordAnswer(
+          requestId,
+          {
+            selected: selected === undefined ? [] : [selected],
+            custom: noteText,
+          },
+          'answered',
+          SKIP_OPTION_ID,
+        );
+        this.respondUi(pending.uiId, { value: otherOption });
+        const echo = this.questions.echo(requestId, SKIP_OPTION_ID);
+        this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
+        if (this.host.hasActiveTurn()) this.host.kernel.setStatus('running');
+        log.debug('engine.omp', 'select free-text relayed via Other option', {
+          requestId,
+          otherOption,
+        });
+        return;
+      }
+    }
+    this.pendingSingles.delete(requestId);
+    this.host.turnWatchdog.resume();
     const response = singleValueResponse(pending.question, selected, noteText);
     if (response === undefined) {
       this.questions.settle(requestId, 'cancelled', { skipOptionId: SKIP_OPTION_ID });
@@ -713,7 +812,6 @@ export class OmpControlPlane {
       response === undefined
         ? {
             ...(selected === undefined ? {} : { optionId: selected }),
-            ...(noteText === undefined ? {} : { note: noteText }),
           }
         : this.questions.echo(requestId, SKIP_OPTION_ID);
     this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });

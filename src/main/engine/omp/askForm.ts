@@ -1,15 +1,17 @@
 /**
  * askForm — omp RPC 的**提问面**解析与应答构造（纯函数）。
  *
- * 两条路径（10 号探针真机实测；本适配器**启用富帧路径**，见适配器 `set_ask_dialog`）：
- *   A. 富帧（推荐，本适配器采用）：`extension_ui_request{method:"ask", questions:[...]}`
+ * 两条路径（10 号探针真机实测与 18.22+/19.0.0 核验；本适配器**启用富帧路径**，见适配器 `set_ask_dialog`）：
+ *   A. 富帧（`ui.askDialog` 走此路径）：`extension_ui_request{method:"ask", questions:[...]}`
  *      —— 一帧整单，`questions[].{id,question,header?,options[],multi?,recommended?}`，
  *      选项只有 `{label,description?,preview?}`（**options 永不含 Other**，宿主自备自由文本）。
  *      应答 `{type:"extension_ui_response", id, answers:[{id,selectedOptions[],customInput?}]}`
  *      —— `answers.length` 必须 === `questions.length`、`answer.id` 必须逐一对上
  *      `question.id`，否则引擎**抛错**（`rpc-mode.ts parseAskDialogResponse`）。
- *   B. 回退（未 opt-in `set_ask_dialog` 时）：逐题 `select`（选项末尾追加
- *      `"Other (type your own)"`，选它才发 `editor{promptStyle:true}`）。
+ *   B. 回退（未 opt-in `set_ask_dialog`，或 `omp 18.22+` HTML `<form>` `ask` 因 RPC 无 `ui.formDialog`
+ *      落入逐字段回退）：逐题 `select`（选项末尾追加 `"Other (type your own)"`，选它后引擎追发
+ *      `input`（18.22+）或 `editor{promptStyle:true}`（旧版））。
+ *      `OmpControlPlane` 对含该项的 `select` 自由文本作答走两步接力，绝不把自由文本直接塞进 `select.value`。
  *
  * 硬语义（不得"优化"）：
  *   · `{cancelled:true}`（无 timedOut）= **abort 整个回合**（等于用户按停止）；
@@ -23,8 +25,21 @@
  */
 
 
-/** 引擎回退 select 路径追加的自由文本选项原文（`tools/ask.ts:51`）。 */
+/** 引擎回退 select 路径追加的自由文本选项原文（`tools/ask.ts`）。 */
 export const OTHER_OPTION = 'Other (type your own)';
+
+const OTHER_OPTION_DISAMBIGUATED_RE = /^Other \(type your own\) \(\d+\)$/;
+
+/** 查找 `select` 候选列表里由引擎回退层追加的自由文本触发项。
+ *  常规为 `OTHER_OPTION`；若模型选项撞名，上游 `disambiguateDisplayLabels` 会生成
+ *  `Other (type your own) (N)`，从尾部反向查找可精准命中引擎追加项。 */
+export function findSelectOtherOption(options: readonly string[]): string | undefined {
+  for (let i = options.length - 1; i >= 0; i -= 1) {
+    const item = options[i]!;
+    if (item === OTHER_OPTION || OTHER_OPTION_DISAMBIGUATED_RE.test(item)) return item;
+  }
+  return undefined;
+}
 
 /** 适配器给提问卡追加的「跳过」选项 id（提交时**不产生**该问的答案）。 */
 export const SKIP_OPTION_ID = 'skip';
@@ -91,7 +106,9 @@ export function askAnswerFor(
   selection: { options?: string[]; note?: string },
 ): AskAnswer {
   const note = selection.note?.trim();
-  const options = selection.options?.filter((option) => option.length > 0) ?? [];
+  const validLabels = new Set(question.options.map((option) => option.label));
+  const options =
+    selection.options?.filter((option) => option.length > 0 && validLabels.has(option)) ?? [];
   if (note) {
     return question.multi
       ? { id: question.id, selectedOptions: options, customInput: note }

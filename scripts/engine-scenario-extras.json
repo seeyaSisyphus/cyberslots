@@ -29,6 +29,7 @@
     "omp": [
       "background",
       "compact",
+      "question-choice-free-text",
       "resume",
       "steer"
     ],

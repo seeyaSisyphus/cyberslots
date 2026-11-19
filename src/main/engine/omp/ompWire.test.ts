@@ -116,4 +116,30 @@ describe('ompWire', () => {
       autoResponseFor({ method: 'input', title: 'Secret', message: 'Enter?', options: [], optional: false }),
     ).toEqual({ cancelled: true });
   });
+
+  it('enforces literal-option invariant on select singleValueResponse (no free-text leakage)', () => {
+    const selectQ = {
+      method: 'select' as const,
+      title: 'Pick one',
+      options: ['A', 'B', 'Other (type your own)'],
+      optional: false,
+    };
+    expect(singleValueResponse(selectQ, 'A', undefined)).toEqual({ value: 'A' });
+    expect(singleValueResponse(selectQ, undefined, '自定义回答')).toBeUndefined();
+    expect(singleValueResponse(selectQ, 'NotInOptions', undefined)).toBeUndefined();
+    expect(
+      singleValueResponse(
+        { method: 'input', title: 'Input', options: [], optional: false },
+        undefined,
+        'abc',
+      ),
+    ).toEqual({ value: 'abc' });
+    expect(
+      singleValueResponse(
+        { method: 'editor', title: 'Editor', options: [], optional: false },
+        undefined,
+        'abc',
+      ),
+    ).toEqual({ value: 'abc' });
+  });
 });

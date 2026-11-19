@@ -16,12 +16,18 @@ import { log } from '../../log/logger';
 import type { AcpSessionCore } from '../acp/acpSessionCore';
 import { acpPermissionOptions } from '../acp/acpWire';
 import { planAcpPermission } from '../acp/acpPermission';
+import { AskFreeTextUnsupportedError } from '../askFreeTextError';
 import { compatAudit } from '../compatAudit';
 import type { DialectCensusTracker, TurnLifecycleKernel } from '../ir';
 import type { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type { QuestionSettleReason } from '../lifecycle/questionRegistry';
 import type { TurnWatchdog } from '../turnWatchdog';
-import { buildElicitationStep, parseElicitationForm, type ElicitationForm } from './antigravityElicitation';
+import {
+  buildElicitationStep,
+  elicitationFieldAllowsFreeText,
+  parseElicitationForm,
+  type ElicitationForm,
+} from './antigravityElicitation';
 import { str } from './antigravityProtocol';
 import { elicitationAnswersOf } from './antigravityToolViews';
 import { decodeAntigravityPermissionRequestFrame } from './antigravityWireDecoder';
@@ -113,6 +119,13 @@ export class AntigravityInteractionCoordinator {
       elicitation.resolve({ action: 'cancel' });
       this.emitRunningWhenSettled();
       return;
+    }
+    if (note !== undefined && note.trim().length > 0 && !elicitationFieldAllowsFreeText(field)) {
+      compatAudit.record('antigravity', 'protocol-mismatch', 'elicitation-note-rejected', {
+        requestId,
+        key: field.key,
+      });
+      throw new AskFreeTextUnsupportedError();
     }
     this.questions.recordAnswer(
       requestId,

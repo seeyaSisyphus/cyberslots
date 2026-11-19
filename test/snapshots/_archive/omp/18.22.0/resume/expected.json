@@ -1,0 +1,95 @@
+{
+  "events": {
+    "counts": {
+      "error": 0,
+      "text.delta": 2,
+      "thinking.delta": 1,
+      "turn.ended": 1,
+      "turn.started": 1
+    },
+    "endings": [
+      {
+        "stopReason": "end_turn",
+        "turnId": 1,
+        "usage": {
+          "apiCalls": 1,
+          "cachedInputTokens": 10402,
+          "contextMax": 1048576,
+          "contextUsed": 12348,
+          "inputTokens": 12383,
+          "outputTokens": 219,
+          "totalTokens": 12602
+        }
+      }
+    ]
+  },
+  "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          193
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          11,
+          5
+        ],
+        "placeholders": 2,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "engine": "omp",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 1,
+        "cachedInputTokens": 10402,
+        "contextMax": 1048576,
+        "contextUsed": 12348,
+        "inputTokens": 12383,
+        "outputTokens": 219,
+        "totalTokens": 12602
+      }
+    }
+  ],
+  "remote": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          193
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          11,
+          5
+        ],
+        "placeholders": 2,
+        "residualChars": 0
+      },
+      "turnId": 1
+    }
+  ]
+}

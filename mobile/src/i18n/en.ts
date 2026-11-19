@@ -1167,6 +1167,8 @@ export const en: MobileTranslations = {
   planReviewSent: 'Annotation review sent',
   planReviewFailed: 'Failed to submit the annotation review. Your annotation was restored to the input box.',
   planReviewTooLong: 'Annotation too long (over 8000 chars). Please shorten it — your annotation is kept in the input box.',
+  askFreeTextUnsupported: 'This question does not accept free-text input. Please pick an option.',
+  askAnswerFailed: 'Failed to submit answer. Please try again.',
 
   planReviewPrompt: 'Please revise the plan above based on these annotations:\n\n{annotations}',
   planConfirm: 'Confirm',

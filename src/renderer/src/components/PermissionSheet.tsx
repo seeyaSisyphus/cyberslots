@@ -42,7 +42,9 @@ import {
 import { useDesktopPlanAnnotation } from '../hooks/usePlanAnnotation';
 import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import { engineSupportsAskUserFreeText } from '@shared/engineCapabilities';
+import { stripIpcError } from '@shared/ipcError';
 import { useChatStore } from '../store/chatStore';
+import { showToast } from '../store/toastStore';
 import { useT } from '../i18n';
 import { IconButton } from './IconButton';
 
@@ -153,30 +155,44 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
             sessionId={sessionId}
             msg={current}
             pager={pager}
+            allowFreeText={current.allowFreeText !== false}
             onAnswer={(optionId) => answer(current.requestId, optionId)}
             onDismiss={() => answer(current.requestId)}
             onSnooze={() => useChatStore.getState().snoozeDecision(sessionId, current.requestId)}
-            onNote={(text) => {
-              // 原文先以 Other: … 留档到消息记录（渲染层乐观留档；主进程落库由
-              // 随后的 answerPermission 承载，见 noteAskUserAnswer 注释）。
-              //
-              // 走原生通道还是降级，**查能力真源**（`askUserFreeText` 面，单一
-              // 真源 = `@shared/engineCapabilities`）：原生 = 原文直接作答喂回
-              // 模型；不支持 = 维持降级 —— 取消当前提问（模型收到 dismiss），原文
-              // 排入本会话队列、回合结束后由 store 自动派发。
-              //
-              // ⚠ 此前这里是一串就地硬编码的 `engine === '…'`，dsh 接入时漏项，
-              // 用户在 dsh 会话敲自定义回答被静默降级成「已跳过」而 dsh 其实完整
-              // 支持（2026-10-01 实测事故）。改为查表后，**再加引擎不会再漏**：
-              // 漏填能力表是 typecheck 红（`Record` 穷举），填了 unsupported 才降级。
-              useChatStore.getState().noteAskUserAnswer(sessionId, current.requestId, text);
+            onNote={async (text) => {
+              if (current.allowFreeText === false) {
+                showToast({ message: t('askFreeTextUnsupported'), kind: 'warn' });
+                return false;
+              }
               const isXAgent = current.requestId.startsWith('xagent:');
               const engine = useChatStore.getState().sessions.find((m) => m.id === sessionId)?.engine;
               if (isXAgent || engineSupportsAskUserFreeText(engine)) {
-                answer(current.requestId, undefined, text);
-              } else {
-                answer(current.requestId);
+                try {
+                  await window.cyberslots.sessionAnswerPermission({
+                    sessionId,
+                    requestId: current.requestId,
+                    note: text,
+                  });
+                  useChatStore.getState().noteAskUserAnswer(sessionId, current.requestId, text);
+                  return true;
+                } catch (err) {
+                  const detail = stripIpcError(err);
+                  showToast({ message: detail || t('askAnswerFailed'), kind: 'warn' });
+                  return false;
+                }
+              }
+              try {
+                await window.cyberslots.sessionAnswerPermission({
+                  sessionId,
+                  requestId: current.requestId,
+                });
+                useChatStore.getState().noteAskUserAnswer(sessionId, current.requestId, text);
                 useChatStore.getState().enqueueTo(sessionId, text);
+                return true;
+              } catch (err) {
+                const detail = stripIpcError(err);
+                showToast({ message: detail || t('askAnswerFailed'), kind: 'warn' });
+                return false;
               }
             }}
           />
@@ -200,6 +216,7 @@ function QuestionCard({
   sessionId,
   msg,
   pager,
+  allowFreeText,
   onAnswer,
   onDismiss,
   onSnooze,
@@ -209,15 +226,17 @@ function QuestionCard({
   sessionId: string;
   msg: Extract<UnifiedMessage, { kind: 'ask_user' }>;
   pager: ReactNode;
+  allowFreeText: boolean;
   onAnswer: (optionId: string | string[]) => void;
   onDismiss: () => void;
   onSnooze: () => void;
-  onNote: (text: string) => void;
+  onNote: (text: string) => Promise<boolean>;
 }): JSX.Element {
   const t = useT();
   // 引擎扩展 UI 的原生形态：`editor` 的 prefill 作为初始值、`input` 的 placeholder
   // 作为占位提示（Pi `extension_ui_request`）；缺省 = 客户端默认文案/空。
   const [note, setNote] = useState(() => msg.prefill ?? '');
+  const [submitting, setSubmitting] = useState(false);
   // `editor` 的预填正文可能是多行：单行 <input> 的 value 清洗会吞掉换行（prefill
   // 既不可见也无法原样提交），多行内容改用多行框承载。
   const multilinePrefill = (msg.prefill ?? '').includes('\n');
@@ -264,13 +283,18 @@ function QuestionCard({
     if (ids.length === 0) return;
     onAnswer(ids);
   };
-  const submitNote = (): void => {
+  const submitNote = async (): Promise<void> => {
     // 必填校验用 trim 副本（纯空白不算回答）；**提交值用原文** —— 裁首尾空白会
     // 改写用户的自由文本（「原值提交」，Pi editor 的缩进/换行尤其明显）。
-    if (!note.trim()) return;
+    if (submitting || !allowFreeText || !note.trim()) return;
     const text = note;
-    setNote('');
-    onNote(text);
+    setSubmitting(true);
+    try {
+      const ok = await onNote(text);
+      if (ok) setNote('');
+    } finally {
+      setSubmitting(false);
+    }
   };
   const onAnnKeyDown = useSendKeyHandler<HTMLTextAreaElement>({ onSend: saveAnn });
   const onNoteKeyDown = useSendKeyHandler<HTMLTextAreaElement>({ mode: 'ctrl-enter', onSend: submitNote });
@@ -441,10 +465,16 @@ function QuestionCard({
           <div className="mx-4 mb-1.5">
             <button
               type="button"
-              onClick={() => {
+              disabled={submitting}
+              onClick={async () => {
                 const prompt = t('planReviewPrompt', { annotations: buildAnnotationList(annotations) });
-                setAnnotations([]);
-                onNote(prompt);
+                setSubmitting(true);
+                try {
+                  const ok = await onNote(prompt);
+                  if (ok) setAnnotations([]);
+                } finally {
+                  setSubmitting(false);
+                }
               }}
               className="flex w-full items-center justify-center gap-2 rounded-lg border border-accent bg-accent/10 py-1.5 text-[12px] font-medium text-accent transition hover:bg-accent/20"
             >
@@ -453,61 +483,70 @@ function QuestionCard({
           </div>
         )}
         {/* 底部：回形针 + 补充说明输入（回车提交） + Skip */}
-        <div className="mt-1.5 flex items-center gap-2.5 border-t border-line/60 px-4 py-2.5">
-          <Paperclip size={14} className="shrink-0 text-ink-faint" />
-          {multilinePrefill ? (
-            <textarea
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              onKeyDown={onNoteKeyDown}
-              placeholder={msg.placeholder ?? t('askNotePlaceholder')}
-              rows={3}
-              className="min-w-0 flex-1 resize-none bg-transparent text-ui outline-none placeholder:text-ink-faint"
-            />
-          ) : (
-            <input
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') submitNote();
-              }}
-              placeholder={msg.placeholder ?? t('askNotePlaceholder')}
-              className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-faint"
-            />
-          )}
-          {note.trim() ? (
-            <button
-              onClick={submitNote}
-              className="flex shrink-0 items-center gap-1 rounded-full bg-accent px-3 py-1 text-[12px] font-medium text-white transition hover:opacity-90"
-            >
-              <SendHorizonal size={12} />
-              {t('send')}
-            </button>
-          ) : (
-            <span className="flex shrink-0 items-center gap-2">
-              {/* 引擎给了 reject 类选项时，Skip 按钮就是它（不再另造一个）。
-                  文案取**引擎自己的选项名**（不再硬写 "Skip"）—— 计划评审卡的
-                  reject 项叫「Keep planning」，硬写 "Skip" 会把它误标成「跳过」。 */}
-              {skipOption && (
-                <button
-                  onClick={skip}
-                  className="shrink-0 rounded-full border border-line px-3.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                >
-                  {skipOption.name || t('skip')}
-                </button>
-              )}
-              {multi && (
-                <button
-                  onClick={confirmMulti}
-                  disabled={selected.size === 0}
-                  className="shrink-0 rounded-full bg-accent px-3.5 py-1 text-[12px] font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  {t('confirmSelection')}
-                </button>
-              )}
-            </span>
-          )}
-        </div>
+        {(allowFreeText || skipOption || multi) && (
+          <div className="mt-1.5 flex items-center gap-2.5 border-t border-line/60 px-4 py-2.5">
+            {allowFreeText ? (
+              <>
+                <Paperclip size={14} className="shrink-0 text-ink-faint" />
+                {multilinePrefill ? (
+                  <textarea
+                    value={note}
+                    onChange={(e) => setNote(e.target.value)}
+                    onKeyDown={onNoteKeyDown}
+                    placeholder={msg.placeholder ?? t('askNotePlaceholder')}
+                    rows={3}
+                    className="min-w-0 flex-1 resize-none bg-transparent text-ui outline-none placeholder:text-ink-faint"
+                  />
+                ) : (
+                  <input
+                    value={note}
+                    onChange={(e) => setNote(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void submitNote();
+                    }}
+                    placeholder={msg.placeholder ?? t('askNotePlaceholder')}
+                    className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-faint"
+                  />
+                )}
+              </>
+            ) : (
+              <div className="flex-1" />
+            )}
+            {allowFreeText && note.trim() ? (
+              <button
+                disabled={submitting}
+                onClick={() => void submitNote()}
+                className="flex shrink-0 items-center gap-1 rounded-full bg-accent px-3 py-1 text-[12px] font-medium text-white transition hover:opacity-90 disabled:opacity-40"
+              >
+                <SendHorizonal size={12} />
+                {t('send')}
+              </button>
+            ) : (
+              <span className="flex shrink-0 items-center gap-2">
+                {/* 引擎给了 reject 类选项时，Skip 按钮就是它（不再另造一个）。
+                    文案取**引擎自己的选项名**（不再硬写 "Skip"）—— 计划评审卡的
+                    reject 项叫「Keep planning」，硬写 "Skip" 会把它误标成「跳过」。 */}
+                {skipOption && (
+                  <button
+                    onClick={skip}
+                    className="shrink-0 rounded-full border border-line px-3.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                  >
+                    {skipOption.name || t('skip')}
+                  </button>
+                )}
+                {multi && (
+                  <button
+                    onClick={confirmMulti}
+                    disabled={selected.size === 0}
+                    className="shrink-0 rounded-full bg-accent px-3.5 py-1 text-[12px] font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    {t('confirmSelection')}
+                  </button>
+                )}
+              </span>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

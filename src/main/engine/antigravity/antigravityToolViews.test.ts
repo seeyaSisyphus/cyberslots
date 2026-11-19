@@ -204,19 +204,32 @@ describe('elicitationAnswersOf', () => {
     expect(answers.count).toBe(12);
   });
 
-  it('custom 文本优先于选项：普通字段回文本、布尔样式字段回 true/false', () => {
+  it('custom 文本：无选项普通字段回文本、有伴生 otherKey 的字段路由到 otherKey，无 otherKey 的严格枚举/布尔字段不塞入 custom', () => {
     const customForm: ElicitationForm = {
       title: 't',
-      fields: [field('free'), field('yesno', { options: [
-        { optionId: 'true', name: 'Yes', kind: 'allow_once' },
-        { optionId: 'false', name: 'No', kind: 'reject_once' },
-      ] })],
+      fields: [
+        field('free'),
+        field('yesno', {
+          options: [
+            { optionId: 'true', name: 'Yes', kind: 'allow_once' },
+            { optionId: 'false', name: 'No', kind: 'reject_once' },
+          ],
+        }),
+        field('q1', {
+          otherKey: 'q1_other',
+          options: [{ optionId: 'A', name: 'A', kind: 'allow_once' }],
+        }),
+      ],
     };
-    const answers = elicitationAnswersOf({ id: 'e3', form: customForm }, (_id, index) =>
-      index === 0 ? { selected: [], custom: 'hello' } : { selected: [], custom: 'no' },
-    );
+    const answers = elicitationAnswersOf({ id: 'e3', form: customForm }, (_id, index) => {
+      if (index === 0) return { selected: [], custom: 'hello' };
+      if (index === 1) return { selected: ['false'], custom: 'ignored-free-text' };
+      return { selected: [], custom: 'custom-via-other' };
+    });
     expect(answers.free).toBe('hello');
     expect(answers.yesno).toBe(false);
+    expect(answers.q1_other).toBe('custom-via-other');
+    expect('q1' in answers).toBe(false);
   });
 
   it('跳过的字段（skip）沿用迁移前语义：选项值原样回喂', () => {
@@ -228,11 +241,15 @@ describe('elicitationAnswersOf', () => {
     expect(answers.pick).toBe('skip');
   });
 
-  it('★ multiSelect 附带自由文本 note 时并入数组并原文保留，不被丢弃', () => {
+  it('★ multiSelect 附带自由文本 note：有伴生 otherKey 或无枚举约束时保留自由文本，无 otherKey 的严格枚举数组不混入非法枚举值', () => {
     const multiForm: ElicitationForm = {
       title: 't',
       fields: [
         field('tags', {
+          multiSelect: true,
+          options: [],
+        }),
+        field('strictTags', {
           multiSelect: true,
           options: [
             { optionId: 'a', name: 'A', kind: 'allow_once' },
@@ -241,15 +258,16 @@ describe('elicitationAnswersOf', () => {
         }),
       ],
     };
-    const answers = elicitationAnswersOf({ id: 'e5', form: multiForm }, () => ({
-      selected: ['a'],
-      custom: '  extra tag  ',
-    }));
+    const answers = elicitationAnswersOf({ id: 'e5', form: multiForm }, (_id, index) =>
+      index === 0
+        ? { selected: ['a'], custom: '  extra tag  ' }
+        : { selected: ['a'], custom: '  not-in-enum  ' },
+    );
     expect(answers.tags).toEqual(['a', '  extra tag  ']);
-    const onlyCustom = elicitationAnswersOf({ id: 'e6', form: multiForm }, () => ({
-      selected: [],
-      custom: 'custom-only',
-    }));
+    expect(answers.strictTags).toEqual(['a']);
+    const onlyCustom = elicitationAnswersOf({ id: 'e6', form: multiForm }, (_id, index) =>
+      index === 0 ? { selected: [], custom: 'custom-only' } : undefined,
+    );
     expect(onlyCustom.tags).toEqual(['custom-only']);
   });
 

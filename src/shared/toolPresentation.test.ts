@@ -17,7 +17,9 @@ import {
   isResidentPresentation,
   isWaitToolEntry,
   joinsActivityGroup,
+  readPathIdentity,
   resolveActivityWindowHeader,
+  splitReadSelector,
   summarizeActivity,
   toolPresentationOf,
   type ActivityCategory,
@@ -659,5 +661,25 @@ describe('类别类型（编译期收口）', () => {
   it('ActivityCategory 覆盖六类', () => {
     const all: ActivityCategory[] = ['command', 'read', 'search', 'fetch', 'agent', 'other'];
     expect(all).toHaveLength(6);
+  });
+});
+
+describe('splitReadSelector & readPathIdentity：omp 内部 URL 选择器剥离与去重', () => {
+  it('剥离 local:// 与 artifact:// 尾部选择器，同时保留 http(s):// :port', () => {
+    expect(splitReadSelector('local://1.log:1-50')).toEqual({ path: 'local://1.log', selector: '1-50' });
+    expect(splitReadSelector('local://3.log:raw:-60')).toEqual({ path: 'local://3.log', selector: 'raw:-60' });
+    expect(splitReadSelector('artifact://3:10-20')).toEqual({ path: 'artifact://3', selector: '10-20' });
+    expect(splitReadSelector('http://localhost:8080')).toEqual({ path: 'http://localhost:8080' });
+  });
+
+  it('readPathIdentity 将 local://1.log 与 local://1.log:1-50 归一并在 summarizeActivity 中去重', () => {
+    expect(readPathIdentity('local://1.log:1-50')).toBe('local://1.log');
+    expect(readPathIdentity('local://1.log')).toBe('local://1.log');
+    const counts = summarizeActivity([
+      entry('tool_call', { toolKind: 'read', title: 'local://1.log' }),
+      entry('tool_call', { toolKind: 'read', title: 'local://1.log:1-50' }),
+    ]);
+    expect(counts.reads).toBe(1);
+    expect(counts.total).toBe(2);
   });
 });

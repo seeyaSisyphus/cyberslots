@@ -130,6 +130,58 @@
         "kimi",
         "omp"
       ]
+    },
+    {
+      "scenario": "capability-probe",
+      "kind": "extra-evidence",
+      "reason": "能力面控制面探针（goal/swarm/tower/fork/contextWindow/thinking/inFlightUsage）真机录制；不进 G2 基础矩阵，由能力面缺口棘轮消费。",
+      "evidence": [
+        "test/engineCapabilityScenarioProbe.test.ts"
+      ]
+    },
+    {
+      "scenario": "question-free-text",
+      "kind": "extra-evidence",
+      "reason": "askUserFreeText 能力面的自由文本回喂证据（非交互录制原本录不到）。",
+      "evidence": [
+        "test/engineCapabilityScenarioProbe.test.ts"
+      ]
+    },
+    {
+      "scenario": "question-choice-free-text",
+      "kind": "deferred-baseline",
+      "reason": "选择题提问卡（带选项且非纯输入框）的自由文本回喂交叉场景，由 omp 率先真机录制并验证回退 select 两步接力（Other -> input）与协议哨兵保真；其余引擎按需扩展后再升入共享基线。",
+      "evidence": [
+        "test/snapshot/omp.replay.test.ts",
+        "test/engineCapabilityScenarioProbe.test.ts"
+      ],
+      "requiredBy": [
+        "omp"
+      ]
+    },
+    {
+      "scenario": "steer-ack",
+      "kind": "extra-evidence",
+      "reason": "steerAck 能力面的引擎消费回声证据（steer.confirmed）。",
+      "evidence": [
+        "test/engineCapabilityScenarioProbe.test.ts"
+      ]
+    },
+    {
+      "scenario": "steer-cancel",
+      "kind": "extra-evidence",
+      "reason": "steerCancel 能力面的撤回通道证据（cancelSteer 确定结果）。",
+      "evidence": [
+        "test/engineCapabilityScenarioProbe.test.ts"
+      ]
+    },
+    {
+      "scenario": "skill-prompt",
+      "kind": "extra-evidence",
+      "reason": "nativeSkillPrompt 能力面的原生技能注入回合录制（promptSkill + 真实引擎回合）。",
+      "evidence": [
+        "test/engineCapabilityScenarioProbe.test.ts"
+      ]
     }
   ],
   "planned": [],
@@ -155,16 +207,6 @@
       "reason": "pi 在录制模式（permissionMode=default 的非交互会话）不发出 permission 请求：实测 shell/编辑回合都没有可审批的 permission.request，走不到审批路径。"
     },
     {
-      "engine": "pi",
-      "scenario": "question",
-      "reason": "pi 的提问工具是 `ask`（走 extension_ui_request 的 select/confirm/input/editor），但非交互录制下模型即使被硬性要求也不调用（wire 里连 tool_execution_start 都没有），无法稳定触发。"
-    },
-    {
-      "engine": "pi",
-      "scenario": "compact",
-      "reason": "pi 的 compact 只按「可压缩的会话内容」判定，单轮长提示词不构成历史：实测单轮 70k / 120k token（335KB / 526KB 提示词）仍回「会话内容太少，无需压缩」，说明阈值看**多轮累积的对话历史**而非单条上下文占用；录制器只跑单轮 prompt，要触发需先有多轮真实会话（成本与稳定性都不可控）。"
-    },
-    {
       "engine": "opencode",
       "scenario": "shell-error",
       "reason": "opencode 把「命令非零退出」记为 `session.tool.success`（终态卡 status=completed），错误只出现在正文而正文一律脱敏成占位串 —— 失败分支在状态机层不可判，硬录只能产出弱证据。"
@@ -180,7 +222,20 @@
       "reason": "PiAdapter 没有子代理卡通道（全文件 0 处 subagent 引用，工具执行只落通用工具卡）；实测提示词点名 task/subagent 后仍无子代理卡，故 pi 的子代理展示未接，录不出该场景。"
     }
   ],
-  "versionDrift": [],
+  "versionDrift": [
+    {
+      "engine": "claude",
+      "reason": "新增能力探针场景在 Claude CLI 自动升级后录制（2.1.326）；既有 14 个基线场景仍为 2.1.322。回放按各夹具 engineVersion 切片，下一次整版重录时统一升级。"
+    },
+    {
+      "engine": "antigravity",
+      "reason": "新增能力探针场景在 agy 自动升级后录制（1.5.12）；既有 12 个基线场景仍为 1.5.8。回放按各夹具 engineVersion 切片，下一次整版重录时统一升级。"
+    },
+    {
+      "engine": "omp",
+      "reason": "13 个核心场景与 question-choice-free-text 已在 omp 19.0.0 真机录制；早期能力探针场景（capability-probe / question-free-text / todowrite）保留 18.22.0 录制，回放按各夹具 engineVersion 切片。"
+    }
+  ],
   "notRecordable": [
     {
       "scenario": "auto-retry",

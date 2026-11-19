@@ -15,6 +15,7 @@ import {
   type QuestionFlowStep,
 } from '../lifecycle/questionFlowController';
 import { L } from '../../i18n';
+import { AskFreeTextUnsupportedError } from '../askFreeTextError';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { OC_V2_ROUTES, ocV2SessionRoute } from './opencodeProtocol';
@@ -51,6 +52,11 @@ export interface FormFieldView {
   multiSelect: boolean;
   options: Array<{ value: string; label: string; description?: string }>;
   required: boolean;
+  custom?: boolean;
+}
+
+export function opencodeFieldAllowsFreeText(field: Pick<FormFieldView, 'custom'>): boolean {
+  return field.custom !== false;
 }
 
 /** 一条 v2 Form 提问流（逐问出卡、收齐后一次性 reply）。 */
@@ -67,6 +73,7 @@ export interface QuestionRequestPayload {
   requestId: string;
   multiSelect?: boolean;
   canBack: boolean;
+  allowFreeText?: boolean;
   title: string;
   body?: string;
   options: PermissionOptionView[];
@@ -182,6 +189,7 @@ export class OpencodeFormFlow {
       requestId,
       multiSelect: q.multiSelect || undefined,
       canBack: idx > 0,
+      allowFreeText: opencodeFieldAllowsFreeText(q),
       title: `${prefix}${q.description ?? q.title ?? q.key}`,
       body: detail || undefined,
       options,
@@ -219,6 +227,14 @@ export class OpencodeFormFlow {
     if (!noteText && optionId === undefined) {
       void this.cancelFormFlow(flow, requestId, L('用户关闭了提问，未作答', 'User dismissed the question without answering'));
       return;
+    }
+    if (noteText && !opencodeFieldAllowsFreeText(q)) {
+      compatAudit.record('opencode', 'protocol-mismatch', 'form-note-rejected', {
+        formId: flow.formId,
+        requestId,
+        key: q.key,
+      });
+      throw new AskFreeTextUnsupportedError();
     }
     if (noteText) {
       this.host.questions.answerPending(requestId, { selected: [], custom: noteText });

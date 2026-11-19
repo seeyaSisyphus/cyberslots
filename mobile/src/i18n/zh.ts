@@ -1166,6 +1166,8 @@ export const zh: MobileTranslations = {
   planReviewSent: '已发送批注重审',
   planReviewFailed: '批注重审发送失败，批注已放回输入框',
   planReviewTooLong: '批注内容过长（超过 8000 字），请精简后重试——批注已保留在输入框',
+  askFreeTextUnsupported: '当前提问不支持自由文本回答，请从选项中选择',
+  askAnswerFailed: '提交回答失败，请重试',
 
   planReviewPrompt: '请根据以下批注修改上述方案：\n\n{annotations}',
   planConfirm: '确认',

@@ -132,20 +132,28 @@ export function parseElicitationForm(request: CreateElicitationRequest): Elicita
   return { title, ...(body ? { body } : {}), fields };
 }
 
+export function elicitationFieldAllowsFreeText(
+  field: Pick<ElicitationField, 'otherKey' | 'options'>,
+): boolean {
+  return field.otherKey !== undefined || field.options.length === 0;
+}
+
 export function elicitationValue(
   field: ElicitationField,
   optionId: string | string[] | undefined,
   note: string | undefined,
 ): ElicitationContentValue | undefined {
+  const allowsFreeText = elicitationFieldAllowsFreeText(field);
   if (field.multiSelect) {
     const picked = Array.isArray(optionId) ? optionId.filter(Boolean) : optionId ? [optionId] : [];
-    // 多选 + 自定义自由文本（契约 243 / 333）：note 非空白时逐字并入数组，避免多选下丢失用户输入。
-    if (note !== undefined && note.trim()) {
+    // 多选 + 自定义自由文本（契约 243 / 333）：仅当字段允许自由文本时逐字并入数组，
+    // 无伴生 otherKey 的严格枚举数组绝不塞入自由文本。
+    if (allowsFreeText && note !== undefined && note.trim()) {
       return picked.includes(note) ? picked : [...picked, note];
     }
     return picked;
   }
-  if (note !== undefined && note.trim()) {
+  if (allowsFreeText && note !== undefined && note.trim()) {
     if (field.number) {
       const value = Number(note);
       return Number.isFinite(value) ? value : note;
@@ -216,6 +224,7 @@ export function buildElicitationStep(input: {
       isQuestion: true,
       multiSelect: field.multiSelect || undefined,
       canBack: input.index > 0,
+      allowFreeText: elicitationFieldAllowsFreeText(field),
       title:
         input.form.fields.length > 1
           ? `(${input.index + 1}/${input.form.fields.length}) ${field.title}`

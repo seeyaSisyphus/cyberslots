@@ -197,4 +197,27 @@ describe('parseElicitationForm', () => {
       { key: 'mode_other', otherKey: undefined },
     ]);
   });
+
+  it('buildElicitationStep：有伴生 otherKey 或无枚举选项的字段 allowFreeText=true，无 otherKey 的严格枚举字段 allowFreeText=false', () => {
+    const parsed = parseElicitationForm({
+      sessionId: 's1',
+      mode: 'form',
+      message: 'Survey',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          q1: { type: 'string', enum: ['A', 'B'], title: 'With companion other' },
+          q1_other: { type: 'string', title: 'Other' },
+          strictEnum: { type: 'string', enum: ['X', 'Y'], title: 'Strict enum' },
+          freeText: { type: 'string', title: 'Open text' },
+        },
+      },
+    })!;
+    const step0 = buildElicitationStep({ flowId: 'f1', form: parsed, index: 0, turnId: 1 });
+    const step1 = buildElicitationStep({ flowId: 'f1', form: parsed, index: 1, turnId: 1 });
+    const step2 = buildElicitationStep({ flowId: 'f1', form: parsed, index: 2, turnId: 1 });
+    expect(step0.kind === 'field' && step0.frame.allowFreeText).toBe(true);
+    expect(step1.kind === 'field' && step1.frame.allowFreeText).toBe(false);
+    expect(step2.kind === 'field' && step2.frame.allowFreeText).toBe(true);
+  });
 });

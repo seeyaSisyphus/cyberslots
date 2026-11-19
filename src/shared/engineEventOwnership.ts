@@ -124,6 +124,8 @@ export type EngineStreamEvent =
        *  但 dsh 的计划评审提问卡需要被两端识别为「计划评审面」（挂批注 UI / 升格大抽屉），
        *  于是单列本信号 —— 纯呈现位，不参与任何正文卡合成。 */
       planReviewIntent?: boolean;
+      /** 请求级自由文本能力位；false 明确禁自由文本，缺省兼容回落引擎级能力。 */
+      allowFreeText?: boolean;
       toolCallId?: string;
       options: PermissionOptionView[];
       /** 请求来源：缺省 = 引擎原生审批；'browser' = 工具服务层（browser use）

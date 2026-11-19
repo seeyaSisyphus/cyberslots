@@ -304,6 +304,7 @@ export class CodexInteractions {
       requestId,
       isQuestion: true,
       canBack: idx > 0,
+      allowFreeText: true,
       title: `${prefix}${q.question}`,
       body: detail || undefined,
       options,

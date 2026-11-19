@@ -1755,6 +1755,120 @@ export async function runSelftest(options = {}) {
       const existingSnap = JSON.parse(readFileSync(join(passedDir, 'snapshot.json'), 'utf8'));
       assert(existingSnap.recordedAt === '2026-01-01T00:00:00.000Z', '已通过场景的 snapshot 被篡改');
     });
+
+    await check('question-choice-free-text & sanitizer 协议哨兵保真与两步接力校验', () => {
+      const rec = new WireRecorder();
+      rec.record('rpc', 'in', {
+        type: 'extension_ui_request',
+        id: 'ui-sel-1',
+        method: 'select',
+        title: 'Choose one',
+        options: ['Secret Option A', 'Secret Option B', 'Other (type your own)'],
+      });
+      rec.record('rpc', 'out', {
+        type: 'extension_ui_response',
+        id: 'ui-sel-1',
+        value: 'Other (type your own)',
+      });
+      rec.record('rpc', 'in', {
+        type: 'extension_ui_request',
+        id: 'ui-inp-2',
+        method: 'input',
+        title: 'Enter custom value',
+      });
+      rec.record('rpc', 'out', {
+        type: 'extension_ui_response',
+        id: 'ui-inp-2',
+        value: 'WIRE_FREE_TEXT_ANSWER',
+      });
+      const selectOpts = rec.lines[0].payload.options;
+      assert(
+        selectOpts[0].startsWith('<text:length=') &&
+          selectOpts[1].startsWith('<text:length=') &&
+          selectOpts[2] === 'Other (type your own)',
+        `select options 应仅保真 Other 哨兵并脱敏业务选项：${JSON.stringify(selectOpts)}`,
+      );
+      assert(
+        rec.lines[1].payload.value === 'Other (type your own)',
+        '出站 Other 哨兵应原样保真供回放校验',
+      );
+      assert(
+        String(rec.lines[3].payload.value).startsWith('<text:length='),
+        '出站用户自由文本必须继续脱敏为占位串',
+      );
+      assert(
+        rec.outboundEvidence.sentFreeTextMarker === true &&
+          rec.outboundEvidence.ompFallbackSelectUsed === true &&
+          rec.outboundEvidence.ompSelectOtherSent === true &&
+          rec.outboundEvidence.ompFollowupValueSent === true,
+        `outboundEvidence 未完整记录两步接力：${JSON.stringify(rec.outboundEvidence)}`,
+      );
+
+      const validReport = {
+        scenario: 'question-choice-free-text',
+        ended: 1,
+        endTurn: 1,
+        errors: 0,
+        answerErrors: [],
+        questions: 1,
+        choiceQuestionCards: 1,
+        freeTextNotes: ['WIRE_FREE_TEXT_ANSWER'],
+        toolCards: [{ toolCallId: 'ask-1', toolName: 'ask', status: 'completed' }],
+        outboundEvidence: rec.outboundEvidence,
+      };
+      assertScenarioOutcome('question-choice-free-text', validReport, '/tmp', 'omp');
+
+      // 反例 1：仅本端 resolved.note 有值，但出站未发自由文本标记 -> 必须红
+      let threwNoOutbound = false;
+      try {
+        assertScenarioOutcome(
+          'question-choice-free-text',
+          {
+            ...validReport,
+            outboundEvidence: { ...rec.outboundEvidence, sentFreeTextMarker: false },
+          },
+          '/tmp',
+          'omp',
+        );
+      } catch {
+        threwNoOutbound = true;
+      }
+      assert(threwNoOutbound, '缺少真实出站自由文本标记时必须报错');
+
+      // 反例 2：提问工具卡终态 failed -> 必须红
+      let threwToolFailed = false;
+      try {
+        assertScenarioOutcome(
+          'question-choice-free-text',
+          {
+            ...validReport,
+            toolCards: [{ toolCallId: 'ask-1', toolName: 'ask', status: 'failed' }],
+          },
+          '/tmp',
+          'omp',
+        );
+      } catch {
+        threwToolFailed = true;
+      }
+      assert(threwToolFailed, '提问工具卡 failed 时必须报错');
+
+      // 反例 3：omp 回退 select 弹了 2 张卡 -> 必须红
+      let threwTwoCards = false;
+      try {
+        assertScenarioOutcome(
+          'question-choice-free-text',
+          {
+            ...validReport,
+            questions: 2,
+          },
+          '/tmp',
+          'omp',
+        );
+      } catch {
+        threwTwoCards = true;
+      }
+      assert(threwTwoCards, 'omp 回退 select 弹出第 2 张提问卡时必须报错');
+    });
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }

@@ -93,6 +93,9 @@ export function validateCanonicalFrame(frame: unknown): CanonicalValidationResul
       if (!isFiniteNum(f.turnId)) errors.push('permission.request 缺少有限数值 turnId');
       if (!isNonEmptyStr(f.requestId)) errors.push('permission.request 缺少 requestId');
       if (typeof f.isQuestion !== 'boolean') errors.push('permission.request.isQuestion 必须是布尔值');
+      if (f.allowFreeText !== undefined && typeof f.allowFreeText !== 'boolean') {
+        errors.push('permission.request.allowFreeText 必须是布尔值');
+      }
       if (typeof f.title !== 'string') errors.push('permission.request.title 必须是字符串');
       if (!Array.isArray(f.options)) errors.push('permission.request.options 必须是数组');
       break;

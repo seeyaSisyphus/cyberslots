@@ -85,6 +85,7 @@ export type CanonicalFrame =
       prefill?: string;
       planReview?: boolean;
       planReviewIntent?: boolean;
+      allowFreeText?: boolean;
       toolCallId?: string;
       options: PermissionOptionView[];
       origin?: 'engine' | 'browser' | 'computer';

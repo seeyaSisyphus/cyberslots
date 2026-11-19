@@ -725,6 +725,8 @@ function describeRequest(input, init, options) {
  * 内存录制器：每条记录在写入前完成脱敏；记录异常会累积到 `errors`，
  * 由调用方在落盘前拒绝“带缺口的录制”。
  */
+const OMP_OTHER_SENTINEL_RE = /^Other \(type your own\)(?: \(\d+\))?$/;
+
 export class WireRecorder {
   constructor(options = {}) {
     this.options = {
@@ -738,6 +740,60 @@ export class WireRecorder {
     this.pending = [];
     this.startedAt = Date.now();
     this.lastFrameAt = this.startedAt;
+    this.outboundEvidence = {
+      sentFreeTextMarker: false,
+      ompFallbackSelectUsed: false,
+      ompSelectOtherSent: false,
+      ompFollowupValueSent: false,
+    };
+    this._ompSelectOtherIds = new Set();
+    this._ompFollowupIds = new Set();
+  }
+
+  observeFrameEvidence(direction, payload) {
+    try {
+      if (direction === 'out') {
+        const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload ?? null);
+        if (typeof serialized === 'string' && serialized.includes('WIRE_FREE_TEXT_ANSWER')) {
+          this.outboundEvidence.sentFreeTextMarker = true;
+        }
+      }
+      if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        if (direction === 'in' && payload.type === 'extension_ui_request' && typeof payload.id === 'string') {
+          if (
+            payload.method === 'select' &&
+            Array.isArray(payload.options) &&
+            payload.options.some((opt) => typeof opt === 'string' && OMP_OTHER_SENTINEL_RE.test(opt))
+          ) {
+            this.outboundEvidence.ompFallbackSelectUsed = true;
+            this._ompSelectOtherIds.add(payload.id);
+          } else if (payload.method === 'input' || payload.method === 'editor') {
+            this._ompFollowupIds.add(payload.id);
+          }
+        } else if (
+          direction === 'out' &&
+          payload.type === 'extension_ui_response' &&
+          typeof payload.id === 'string'
+        ) {
+          if (
+            this._ompSelectOtherIds.has(payload.id) &&
+            typeof payload.value === 'string' &&
+            OMP_OTHER_SENTINEL_RE.test(payload.value)
+          ) {
+            this.outboundEvidence.ompSelectOtherSent = true;
+          }
+          if (
+            this._ompFollowupIds.has(payload.id) &&
+            typeof payload.value === 'string' &&
+            payload.value.includes('WIRE_FREE_TEXT_ANSWER')
+          ) {
+            this.outboundEvidence.ompFollowupValueSent = true;
+          }
+        }
+      }
+    } catch {
+      /* 纯内存观测失败不影响脱敏落盘 */
+    }
   }
 
   record(channel, direction, payload, options = {}) {
@@ -747,6 +803,7 @@ export class WireRecorder {
       if (!WIRE_CHANNELS.includes(channel)) {
         throw new Error(`未知 wire 通道：${channel}（允许 ${WIRE_CHANNELS.join('/')}）`);
       }
+      this.observeFrameEvidence(direction, payload);
       const sanitized = sanitizeForWire(payload, this.options);
       // 审批选项是协议枚举（Approve/Deny/Approve … 变体），不是用户正文：允许调用方
       // 显式保留，供真实回放按引擎选项出卡/回传；其余字段仍走完整脱敏。
@@ -762,6 +819,32 @@ export class WireRecorder {
         payload.options.every((option) => typeof option === 'string')
       ) {
         sanitized.options = [...payload.options];
+      } else if (
+        payload !== null &&
+        typeof payload === 'object' &&
+        !Array.isArray(payload) &&
+        sanitized !== null &&
+        typeof sanitized === 'object' &&
+        !Array.isArray(sanitized)
+      ) {
+        if (
+          payload.type === 'extension_ui_request' &&
+          payload.method === 'select' &&
+          Array.isArray(payload.options) &&
+          Array.isArray(sanitized.options) &&
+          !(payload.options.includes('Approve') && payload.options.includes('Deny'))
+        ) {
+          sanitized.options = sanitized.options.map((item, idx) => {
+            const raw = payload.options[idx];
+            return typeof raw === 'string' && OMP_OTHER_SENTINEL_RE.test(raw) ? raw : item;
+          });
+        } else if (
+          payload.type === 'extension_ui_response' &&
+          typeof payload.value === 'string' &&
+          OMP_OTHER_SENTINEL_RE.test(payload.value)
+        ) {
+          sanitized.value = payload.value;
+        }
       }
       this.lines.push({
         channel,
@@ -775,6 +858,7 @@ export class WireRecorder {
 
   recordHttpRequest(input, init) {
     try {
+      this.observeFrameEvidence('out', init?.body);
       this.lines.push({
         channel: 'http',
         direction: 'out',
@@ -805,6 +889,7 @@ export class WireRecorder {
 
   recordWs(direction, data) {
     try {
+      this.observeFrameEvidence(direction, data);
       this.lines.push({
         channel: 'ws',
         direction,

@@ -196,4 +196,82 @@ describe('SessionManager.answerPermission 自定义回答落盘', () => {
       expect(updated.answeredOptionId).toBeUndefined();
     }
   });
+
+  it('★ 主进程统一闸门：allowFreeText:false 的 ask_user 卡提交自由文本时抛错拒收，零适配器调用、零落库，随后选合法选项正常完成', async () => {
+    const sm = makeSM();
+    const { answerCalls } = injectSession(sm, 's6', 'omp');
+    await sm.saveMessages('s6', [
+      {
+        kind: 'ask_user',
+        id: 'ask-6',
+        turnId: 1,
+        requestId: 'req-q6',
+        question: '确认执行？',
+        allowFreeText: false,
+        options: [
+          { optionId: 'yes', name: '是', kind: 'allow_once' },
+          { optionId: 'no', name: '否', kind: 'reject_once' },
+        ],
+        createdAt: 1000,
+      },
+    ]);
+
+    expect(() => sm.answerPermission('s6', 'req-q6', undefined, '随便输点自由文本')).toThrow(
+      /不支持自由文本|free-text/i,
+    );
+    await sm.flushMessageWrites('s6');
+
+    expect(answerCalls).toHaveLength(0);
+    const afterReject = sm.getMessages('s6').find((m) => m.kind === 'ask_user' && m.requestId === 'req-q6');
+    if (afterReject && afterReject.kind === 'ask_user') {
+      expect(afterReject.answeredNote).toBeUndefined();
+      expect(afterReject.answeredOptionId).toBeUndefined();
+      expect(afterReject.resolvedAt).toBeUndefined();
+    }
+
+    // 随后改选合法选项 yes 正常透传并落库
+    sm.answerPermission('s6', 'req-q6', 'yes');
+    await sm.flushMessageWrites('s6');
+    expect(answerCalls).toEqual([{ requestId: 'req-q6', optionId: 'yes', note: undefined }]);
+    const afterValid = sm.getMessages('s6').find((m) => m.kind === 'ask_user' && m.requestId === 'req-q6');
+    if (afterValid && afterValid.kind === 'ask_user') {
+      expect(afterValid.answeredOptionId).toBe('yes');
+      expect(afterValid.answeredNote).toBeUndefined();
+    }
+  });
+
+  it('★ 适配器层本地拒收抛错时（即便旧卡缺 allowFreeText 字段），主进程也不得提前落库污染 answeredNote/__note__', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's7', 'omp');
+    const live = sessionManagerSeam(sm).sessions.get('s7')!;
+    let attempts = 0;
+    live.adapter!.answerPermission = (requestId: string, optionId?: string | string[], note?: string) => {
+      attempts += 1;
+      if (note) {
+        throw new Error('This question does not accept free-text input.');
+      }
+      void requestId;
+      void optionId;
+    };
+    await sm.saveMessages('s7', [
+      {
+        kind: 'ask_user',
+        id: 'ask-7',
+        turnId: 1,
+        requestId: 'req-q7',
+        question: '旧卡无 allowFreeText',
+        options: [{ optionId: 'A', name: 'A', kind: 'allow_once' }],
+        createdAt: 1000,
+      },
+    ]);
+
+    expect(() => sm.answerPermission('s7', 'req-q7', undefined, 'illegal note')).toThrow(/free-text/);
+    await sm.flushMessageWrites('s7');
+    expect(attempts).toBe(1);
+    const card = sm.getMessages('s7').find((m) => m.kind === 'ask_user' && m.requestId === 'req-q7');
+    if (card && card.kind === 'ask_user') {
+      expect(card.answeredOptionId).toBeUndefined();
+      expect(card.answeredNote).toBeUndefined();
+    }
+  });
 });

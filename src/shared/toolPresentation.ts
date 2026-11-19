@@ -234,9 +234,10 @@ const READ_SELECTOR_SEGMENT =
   /^(?:raw|conflicts|img|-?L?\d+(?:(?:\.\.|[-+])L?\d*)?(?:\s*,\s*-?L?\d+(?:(?:\.\.|[-+])L?\d*)?)*|\d+(?:h\d+m?(?:\d+s)?|m\d+s|s))$/i;
 
 /** 拆出 read 路径尾部的内联选择器：返回 `{ path, selector? }`（selector 不含前导 `:`）。
- *  仅 `artifact://` 内部 URL 参与剥离；`http(s)://` 等 URL 的 `:port` 原样保留。 */
+ *  仅 `artifact://`（旧会话）与 `local://`（omp 19.0.0+）内部 URL 参与剥离；
+ *  `http(s)://` 等 URL 的 `:port` 原样保留。 */
 export function splitReadSelector(path: string): { path: string; selector?: string } {
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path) && !/^artifact:\/\//i.test(path)) return { path };
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path) && !/^(?:artifact|local):\/\//i.test(path)) return { path };
   const segments: string[] = [];
   let out = path;
   for (;;) {

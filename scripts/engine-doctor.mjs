@@ -1364,6 +1364,10 @@ export function runDoctor(args, io = {}) {
     incidentFrames,
     ...(io.censusKnownTypes ? { knownTypes: io.censusKnownTypes } : {}),
   });
+  const negotiationNote = summarizeAskNegotiationFallback(engine, candFrames);
+  if (negotiationNote !== null) {
+    report.negotiationNotes = [negotiationNote];
+  }
   if (snapshotsRoot === SNAPSHOTS || io.capabilityBaseline !== undefined) {
     const capGaps = buildNativeCapabilityGaps({ snapshotsRoot });
     report.nativeCapabilityGaps = capGaps;
@@ -1389,6 +1393,48 @@ export function runDoctor(args, io = {}) {
   writeFileSync(join(outDir, 'report.json'), `${JSON.stringify(report, null, 2)}\n`);
   writeFileSync(join(outDir, 'report.md'), `${formatDoctorMarkdown(report)}\n`);
   return report;
+}
+
+/**
+ * 汇总 omp `set_ask_dialog` 协商成功但真实提问走回退 `select` 的路径观察摘要（纯函数，仅升级报告提示，不阻断）。
+ */
+export function summarizeAskNegotiationFallback(engine, frames) {
+  if (engine !== 'omp' || !Array.isArray(frames) || frames.length === 0) return null;
+  const askDialogReqIds = new Set();
+  let setAskDialogSucceeded = false;
+  let askCount = 0;
+  let fallbackSelectCount = 0;
+  for (const line of frames) {
+    const dir = line?.direction;
+    const p = line?.payload ?? line;
+    if (!p || typeof p !== 'object') continue;
+    if (dir === 'out' && p.type === 'set_ask_dialog' && p.enabled === true) {
+      if (typeof p.id === 'string') askDialogReqIds.add(p.id);
+    } else if (dir === 'in' && p.type === 'response' && p.success === true) {
+      if (p.command === 'set_ask_dialog' || (typeof p.id === 'string' && askDialogReqIds.has(p.id))) {
+        setAskDialogSucceeded = true;
+      }
+    } else if (dir === 'in' && p.type === 'extension_ui_request') {
+      if (p.method === 'ask') {
+        askCount += 1;
+      } else if (p.method === 'select') {
+        const opts = Array.isArray(p.options) ? p.options : [];
+        const isApproval = opts.includes('Approve') && opts.includes('Deny');
+        if (!isApproval) fallbackSelectCount += 1;
+      }
+    }
+  }
+  if (!setAskDialogSucceeded || askCount > 0 || fallbackSelectCount === 0) return null;
+  return {
+    negotiated: 'set_ask_dialog',
+    expectedMethod: 'ask',
+    observedMethod: 'select',
+    fallbackSelectCount,
+    askCount,
+    summary:
+      `set_ask_dialog 握手返回 success:true，但候选录制中观察到 ${fallbackSelectCount} 次提问走回退 method:"select"（method:"ask" 为 0 次）` +
+      '—— 请确认回退 select 两步接力（Other (type your own) -> input/editor）与出站选项字面量不变式正常。',
+  };
 }
 
 /**
@@ -1563,6 +1609,14 @@ export function formatDoctorMarkdown(report) {
     lines.push('', '## 引擎侧已知异常（等引擎修复，下次升级复查）');
     for (const item of knownAnomalies) {
       lines.push(`- ${item.version}：${item.note}`);
+    }
+  }
+
+  const negotiationNotes = Array.isArray(report.negotiationNotes) ? report.negotiationNotes : [];
+  if (negotiationNotes.length > 0) {
+    lines.push('', '## 协商能力路径观察（仅提示，不阻断）');
+    for (const note of negotiationNotes) {
+      lines.push(`- ${note.summary ?? JSON.stringify(note)}`);
     }
   }
 
@@ -3295,6 +3349,49 @@ function selftest() {
   } finally {
     rmSync(unclassRoot, { recursive: true, force: true });
   }
+
+  // summarizeAskNegotiationFallback 正反例自检
+  const fallbackNote = summarizeAskNegotiationFallback('omp', [
+    { direction: 'out', payload: { type: 'set_ask_dialog', id: 'req-ask-1', enabled: true } },
+    { direction: 'in', payload: { type: 'response', id: 'req-ask-1', command: 'set_ask_dialog', success: true } },
+    {
+      direction: 'in',
+      payload: {
+        type: 'extension_ui_request',
+        id: 'ui-1',
+        method: 'select',
+        options: ['<text:length=8>', 'Other (type your own)'],
+      },
+    },
+  ]);
+  assert(
+    fallbackNote !== null &&
+      fallbackNote.negotiated === 'set_ask_dialog' &&
+      fallbackNote.observedMethod === 'select' &&
+      fallbackNote.fallbackSelectCount === 1,
+    'set_ask_dialog 成功但实际走回退 select 时必须产出协商降级摘要',
+  );
+  const richAskNote = summarizeAskNegotiationFallback('omp', [
+    { direction: 'out', payload: { type: 'set_ask_dialog', id: 'req-ask-1', enabled: true } },
+    { direction: 'in', payload: { type: 'response', id: 'req-ask-1', command: 'set_ask_dialog', success: true } },
+    { direction: 'in', payload: { type: 'extension_ui_request', id: 'ui-1', method: 'ask', questions: [] } },
+  ]);
+  assert(richAskNote === null, '实际走富帧 method:ask 时不应产出降级提示');
+  const approvalOnlyNote = summarizeAskNegotiationFallback('omp', [
+    { direction: 'out', payload: { type: 'set_ask_dialog', id: 'req-ask-1', enabled: true } },
+    { direction: 'in', payload: { type: 'response', id: 'req-ask-1', command: 'set_ask_dialog', success: true } },
+    {
+      direction: 'in',
+      payload: {
+        type: 'extension_ui_request',
+        id: 'ui-app',
+        method: 'select',
+        options: ['Approve', 'Deny'],
+      },
+    },
+  ]);
+  assert(approvalOnlyNote === null, '仅审批 select 不应误判为提问回退');
+
   console.log('engine-doctor selftest：全部通过');
 }
 

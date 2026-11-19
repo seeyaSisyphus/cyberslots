@@ -1,10 +1,10 @@
 {
   "description": "omp cancel: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "18.22.0",
+  "engineVersion": "19.0.0",
   "protocolGen": "omp.rpc.v2",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-11-17T01:28:31.670Z",
+  "recordedAt": "2026-11-19T09:34:07.496Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "omp.rpc.frame",
   "driverType": "adapter",

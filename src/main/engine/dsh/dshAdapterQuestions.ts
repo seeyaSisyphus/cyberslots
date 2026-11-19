@@ -207,6 +207,7 @@ export function surfaceDshQuestionStep(
       requestId,
       isQuestion: true,
       multiSelect: q.multiSelect,
+      allowFreeText: true,
       title: isPlanReview ? L('计划评审', 'Plan review') : `${prefix}${q.question}`,
       body: detail || undefined,
       // 显式呈现位（勿与 planReview 合并：后者会触发 planDoc 正文卡合成，

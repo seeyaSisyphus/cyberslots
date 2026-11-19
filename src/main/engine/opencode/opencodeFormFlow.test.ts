@@ -225,4 +225,49 @@ describe('OpencodeFormFlow', () => {
     feedForm(h.forms, 'sess_parent', 'form.cancelled', { id: 'frm_b' });
     expect(h.getResumed()).toBe(1);
   });
+
+  it('rejects free-text note locally on custom:false form field without sending reply or DELETE, then allows valid option', async () => {
+    const h = makeHarness();
+
+    feedForm(h.forms, 'sess_parent', 'form.created', {
+      form: {
+        id: 'frm_strict',
+        fields: [
+          {
+            key: 'env',
+            description: 'Select environment',
+            type: 'select',
+            custom: false,
+            options: [
+              { value: 'prod', label: 'Production' },
+              { value: 'stage', label: 'Staging' },
+            ],
+          },
+        ],
+      },
+    });
+
+    const req = h.events.find((e) => e.type === 'permission.request' && e.requestId === 'frm_strict#0');
+    expect(req).toMatchObject({
+      type: 'permission.request',
+      requestId: 'frm_strict#0',
+      isQuestion: true,
+      allowFreeText: false,
+    });
+
+    expect(() =>
+      h.forms.answerStep(h.questions.getStep('frm_strict#0')!, undefined, 'my-custom-env'),
+    ).toThrow(/不支持自由文本|free-text/i);
+    await Promise.resolve();
+    expect(h.apiCalls).toHaveLength(0);
+    expect(h.events.some((e) => e.type === 'permission.resolved' && e.requestId === 'frm_strict#0')).toBe(false);
+
+    // 随后改选合法项 prod 正常提交
+    h.forms.answerStep(h.questions.getStep('frm_strict#0')!, 'prod');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.apiCalls).toHaveLength(1);
+    expect(h.apiCalls[0]?.path).toBe('/api/session/sess_parent/form/frm_strict/reply');
+    expect(JSON.parse(String(h.apiCalls[0]?.init?.body))).toEqual({ answer: { env: 'prod' } });
+  });
 });

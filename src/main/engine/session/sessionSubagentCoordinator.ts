@@ -19,6 +19,7 @@ import {
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import { AskFreeTextUnsupportedError } from '../askFreeTextError';
 import { asSessionLifecycleFacet, asSubagentConfigurable, type FacetedEngineAdapter } from '../EngineAdapter';
 import type { EngineCliUpdateBlocker } from '../engineCliUpdate';
 import { cliUpdateBlockersOf, type CliUpdateBusyFacts } from '../cliUpdateBusyGate';
@@ -507,8 +508,25 @@ export class SessionSubagentCoordinator {
     optionId?: string | string[],
     note?: string,
   ): void {
+    const cleanNote = note?.trim();
+    const messages = this.host.getMessages(sessionId);
+    if (cleanNote) {
+      const askCard = messages.find(
+        (m) => m.kind === 'ask_user' && m.requestId === requestId && m.answeredOptionId === undefined,
+      );
+      if (askCard && askCard.kind === 'ask_user' && askCard.allowFreeText === false) {
+        log.warn('session', 'ask_user free-text rejected by main gate', { sessionId, requestId });
+        throw new AskFreeTextUnsupportedError();
+      }
+    }
     const routedOption = Array.isArray(optionId) ? (optionId.length > 1 ? optionId : optionId[0]) : optionId;
     const singleOption = Array.isArray(optionId) ? optionId[0] : optionId;
+    const handledByRoute =
+      Boolean(this.host.dispatchPermissionRoute?.(requestId, routedOption, note)) ||
+      Boolean(this.host.getPermissionInterceptor()?.(requestId, singleOption));
+    if (!handledByRoute) {
+      this.host.require(sessionId).adapter?.answerPermission(requestId, optionId, note);
+    }
     persistAskUserAnswer(
       this.host.getMessages(sessionId),
       (id, updater) => this.host.messageStore.patch(sessionId, id, updater),
@@ -516,12 +534,5 @@ export class SessionSubagentCoordinator {
       optionId,
       note,
     );
-    if (
-      this.host.dispatchPermissionRoute?.(requestId, routedOption, note) ||
-      this.host.getPermissionInterceptor()?.(requestId, singleOption)
-    ) {
-      return;
-    }
-    this.host.require(sessionId).adapter?.answerPermission(requestId, optionId, note);
   }
 }

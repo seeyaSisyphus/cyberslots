@@ -1,0 +1,144 @@
+{
+  "changes": [],
+  "events": {
+    "counts": {
+      "error": 0,
+      "permission.request": 0,
+      "permission.resolved": 0,
+      "text.delta": 1,
+      "thinking.delta": 1,
+      "tool.upsert": 2,
+      "turn.ended": 2,
+      "turn.started": 2
+    },
+    "endings": [
+      {
+        "stopReason": "end_turn",
+        "turnId": 1,
+        "usage": {
+          "apiCalls": 1,
+          "cachedInputTokens": 0,
+          "contextMax": 1048576,
+          "contextUsed": 11942,
+          "inputTokens": 72850,
+          "outputTokens": 230,
+          "totalTokens": 73080
+        }
+      },
+      {
+        "stopReason": "background",
+        "turnId": 2,
+        "usage": null
+      }
+    ]
+  },
+  "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          282
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          14
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "engine": "omp",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 1,
+        "cachedInputTokens": 0,
+        "contextMax": 1048576,
+        "contextUsed": 11942,
+        "inputTokens": 72850,
+        "outputTokens": 230,
+        "totalTokens": 73080
+      }
+    },
+    {
+      "additions": null,
+      "changeKind": null,
+      "deletions": null,
+      "diff": null,
+      "kind": "tool_call",
+      "locations": [],
+      "patch": null,
+      "status": "completed",
+      "text": null,
+      "title": {
+        "lengths": [],
+        "placeholders": 0,
+        "residualChars": 52
+      },
+      "toolKind": "compact",
+      "toolName": null,
+      "turnId": 2
+    }
+  ],
+  "remote": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          282
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          14
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "turnId": 1
+    },
+    {
+      "detail": null,
+      "kind": "tool_call",
+      "locations": [],
+      "status": "completed",
+      "title": {
+        "lengths": [],
+        "placeholders": 0,
+        "residualChars": 52
+      },
+      "toolKind": "compact",
+      "toolName": null,
+      "turnId": 2
+    }
+  ],
+  "terminal": {
+    "ends": 2,
+    "openTurns": [],
+    "starts": 2
+  }
+}

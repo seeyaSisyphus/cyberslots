@@ -1,0 +1,28 @@
+{
+  "description": "omp capability-probe: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "18.22.0",
+  "protocolGen": "omp.rpc.v2",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "recordedAt": "2026-11-19T06:11:55.776Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
+  "normalizer": "omp.rpc.frame",
+  "driverType": "adapter",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  },
+  "capabilityProbe": {
+    "contextWindow": true,
+    "goal": true,
+    "swarm": false,
+    "tower": false,
+    "thinking": true,
+    "errors": [],
+    "inFlightUsage": false
+  },
+  "modelId": "deepseek/deepseek-flash"
+}

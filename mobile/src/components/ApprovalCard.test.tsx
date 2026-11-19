@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { ApprovalCard } from './ApprovalCard';
 import { QuestionRecordCard } from './TurnParts';
+import { RpcError } from '../rpc/client';
 import type { PendingApproval } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -976,5 +977,84 @@ describe('OMP 原生审批结算与按钮顺序', () => {
 
     root.unmount();
     host.remove();
+  });
+
+  it('请求级 allowFreeText:false 或旧宿主 omp 无 Other/skip 选择卡时隐藏自由文本输入框，RPC 拒收时弹 Toast 并保留卡片与草稿', async () => {
+    const strictCard: PendingApproval = {
+      sessionId: 'ses-1',
+      requestId: 'req-strict',
+      isQuestion: true,
+      allowFreeText: false,
+      dangerous: false,
+      title: '请选择其一',
+      createdAt: 1000,
+      options: [
+        { optionId: 'A', name: '选项 A', kind: 'allow_once' },
+        { optionId: 'B', name: '选项 B', kind: 'allow_once' },
+      ],
+    };
+    const { host: h1, root: r1 } = await mount(strictCard);
+    expect(h1.querySelector('input')).toBeNull();
+    expect(h1.querySelector('textarea')).toBeNull();
+    r1.unmount();
+    h1.remove();
+
+    // 旧宿主版本 skew：omp 会话未带 allowFreeText 且选项无 Other/skip -> 隐藏输入框
+    useRemoteStore.setState({
+      sessions: [{ id: 'ses-omp-skew', title: 'OMP', engine: 'omp', status: 'awaiting', updatedAt: 1 }] as never,
+    });
+    const skewCard: PendingApproval = {
+      sessionId: 'ses-omp-skew',
+      requestId: 'req-skew',
+      isQuestion: true,
+      dangerous: false,
+      title: 'Confirm?',
+      createdAt: 1000,
+      options: [
+        { optionId: 'yes', name: 'Yes', kind: 'allow_once' },
+        { optionId: 'no', name: 'No', kind: 'reject_once' },
+      ],
+    };
+    const { host: h2, root: r2 } = await mount(skewCard);
+    expect(h2.querySelector('input')).toBeNull();
+    r2.unmount();
+    h2.remove();
+
+    // RPC 拒收 free_text_not_supported 时：弹 Toast、保留卡片与草稿
+    const toastSpy = vi.fn();
+    useRemoteStore.setState({ showToast: toastSpy });
+    const callSpy = vi
+      .spyOn(client, 'call')
+      .mockRejectedValueOnce(new RpcError(-32602, 'free_text_not_supported'));
+    const freeCard: PendingApproval = {
+      sessionId: 'ses-1',
+      requestId: 'req-ft-fail',
+      isQuestion: true,
+      allowFreeText: true,
+      dangerous: false,
+      title: '请输入回答',
+      createdAt: 1000,
+      options: [{ optionId: 'A', name: 'A', kind: 'allow_once' }],
+    };
+    const { host: h3, root: r3 } = await mount(freeCard);
+    const input = h3.querySelector('input') as HTMLInputElement;
+    expect(input).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(input, 'my draft answer');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const sendBtn = Array.from(h3.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('发送') || b.textContent?.includes('Send'),
+    )!;
+    await act(async () => {
+      sendBtn.click();
+      await delay(10);
+    });
+    expect(toastSpy).toHaveBeenCalledWith(expect.stringMatching(/不支持自由文本|free-text/i));
+    expect(h3.querySelector('input')?.value).toBe('my draft answer');
+    callSpy.mockRestore();
+    r3.unmount();
+    h3.remove();
   });
 });

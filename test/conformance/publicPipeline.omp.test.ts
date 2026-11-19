@@ -478,6 +478,81 @@ describe('omp 公开驱动 · 全管线回放', () => {
     expect(harness.driver.finalize().violations).toEqual([]);
   });
 
+  it('回退 select（Other）自由文本：两步接力回填 input，不出第二张卡且保留 __note__ 卡片', async () => {
+    const harness = makeHarness({ autoCompletePrompts: false });
+    await harness.start();
+    const fake = harness.fake;
+    const pending = harness.driver.prompt('fallback select free text');
+    await vi.waitFor(() => expect(fake.requests.some((frame) => frame.type === 'prompt')).toBe(true), {
+      timeout: 15_000,
+    });
+    await vi.waitFor(() => expect(fake.inbound.some((frame) => frame.type === 'agent_start')).toBe(true), {
+      timeout: 15_000,
+    });
+
+    fake.emitLate({
+      type: 'extension_ui_request',
+      id: 'sel-ft-pipe',
+      method: 'select',
+      title: '怎么落地？',
+      options: ['方案 A', '方案 B', 'Other (type your own)'],
+    });
+    const request = await waitForAskRequest(harness, 1);
+    expect(request.requestId).toBe('sel-ft-pipe');
+
+    harness.driver.answerPermission(request.requestId, undefined, '仅前端 mock');
+
+    const firstResponse = fake.outbound.find(
+      (frame) => frame.type === 'extension_ui_response' && frame.id === 'sel-ft-pipe',
+    );
+    expect(firstResponse).toEqual({
+      type: 'extension_ui_response',
+      id: 'sel-ft-pipe',
+      value: 'Other (type your own)',
+    });
+
+    fake.emitLate({
+      type: 'extension_ui_request',
+      id: 'in-ft-pipe',
+      method: 'input',
+      title: 'Other (type your own)',
+    });
+    const secondResponse = fake.outbound.find(
+      (frame) => frame.type === 'extension_ui_response' && frame.id === 'in-ft-pipe',
+    );
+    expect(secondResponse).toEqual({
+      type: 'extension_ui_response',
+      id: 'in-ft-pipe',
+      value: '仅前端 mock',
+    });
+
+    fake.emitLate(promptResultOk(lastPromptRequestId(harness)));
+    await pending;
+    await harness.driver.settleChanges();
+
+    expect(askRequests(harness)).toHaveLength(1);
+    const desktopCards = harness.driver.messages.filter((message) => message.kind === 'ask_user');
+    expect(desktopCards).toHaveLength(1);
+    expect(desktopCards[0]).toMatchObject({
+      kind: 'ask_user',
+      requestId: 'sel-ft-pipe',
+      answeredOptionId: '__note__',
+      answeredNote: '仅前端 mock',
+    });
+    const remoteCards = harness.driver.remoteMessages.filter((message) => message.kind === 'ask_user');
+    expect(remoteCards).toHaveLength(1);
+    expect(remoteCards[0]).toMatchObject({
+      kind: 'ask_user',
+      requestId: 'sel-ft-pipe',
+      answeredOptionId: '__note__',
+      answeredNote: '仅前端 mock',
+    });
+
+    const summary = harness.driver.finalize();
+    expect(summary.violations).toEqual([]);
+    expect(summary.unsettledPermissions).toEqual([]);
+  });
+
   it('ask 多选：数组作答原样进 selectedOptions，resolved/卡片保留 answeredOptionIds', async () => {
     const harness = makeHarness({ autoCompletePrompts: false });
     await harness.start();
@@ -905,5 +980,47 @@ describe('omp 公开驱动 · 全管线回放', () => {
     expect(harness.driver.messages.filter((message) => message.kind === 'text').map((message) => message.text)).toEqual([
       'partial answer',
     ]);
+  });
+
+  it('FakeOmpTransport 出站契约校验可失败性自检：非法 select.value 与非法 ask.answers 均被拦截记录', async () => {
+    const harness = makeHarness({ autoCompletePrompts: false });
+    await harness.start();
+    const fake = harness.fake;
+
+    fake.emitLate({
+      type: 'extension_ui_request',
+      id: 'sel-check-1',
+      method: 'select',
+      title: 'Pick one',
+      options: ['Alpha', 'Beta'],
+    });
+    fake.send({
+      type: 'extension_ui_response',
+      id: 'sel-check-1',
+      value: 'NotInOptions',
+    });
+    expect(fake.contractViolations.some((v) => v.includes('select(sel-check-1)'))).toBe(true);
+
+    fake.emitLate({
+      type: 'extension_ui_request',
+      id: 'ask-check-1',
+      method: 'ask',
+      questions: [
+        {
+          id: 'q1',
+          question: 'Pick one',
+          options: [{ label: 'Alpha' }, { label: 'Beta' }],
+          multi: false,
+        },
+      ],
+    });
+    fake.send({
+      type: 'extension_ui_response',
+      id: 'ask-check-1',
+      answers: [{ id: 'q1', selectedOptions: ['Alpha'], customInput: 'conflict' }],
+    });
+    expect(fake.contractViolations.some((v) => v.includes('single-choice'))).toBe(true);
+
+    await harness.driver.dispose();
   });
 });

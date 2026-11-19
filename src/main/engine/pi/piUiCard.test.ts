@@ -16,27 +16,36 @@ const req = (over: Partial<PiExtensionUIRequest>): PiExtensionUIRequest =>
   ({ type: 'extension_ui_request', id: 'ui-1', method: 'select', ...over }) as PiExtensionUIRequest;
 
 describe('buildPiUiCard', () => {
-  it('confirm → 确认/取消两项（allow_once + reject_once）', () => {
+  it('confirm → 确认/取消两项（allow_once + reject_once，allowFreeText=false）', () => {
     const card = buildPiUiCard(req({ method: 'confirm', title: '要执行吗' }), 7)!;
     expect(card.options).toEqual([
       { optionId: 'confirm', name: '确认', kind: 'allow_once' },
       { optionId: 'cancel', name: '取消', kind: 'reject_once' },
     ]);
-    expect(card.event).toMatchObject({ type: 'permission.request', turnId: 7, requestId: 'ui-1', isQuestion: true, title: '要执行吗', origin: 'engine' });
+    expect(card.event).toMatchObject({
+      type: 'permission.request',
+      turnId: 7,
+      requestId: 'ui-1',
+      isQuestion: true,
+      allowFreeText: false,
+      title: '要执行吗',
+      origin: 'engine',
+    });
   });
 
-  it('select → 选项原序，第一项 allow_once 其余 reject_once', () => {
+  it('select → 选项原序，第一项 allow_once 其余 reject_once（allowFreeText=true）', () => {
     const card = buildPiUiCard(req({ method: 'select', options: ['a', 'b', 'c'] }), 1)!;
     expect(card.options.map((o) => `${o.optionId}:${o.kind}`)).toEqual(['a:allow_once', 'b:reject_once', 'c:reject_once']);
+    expect(card.event.allowFreeText).toBe(true);
     // 无 options 的 select → 空选项（不猜）
     expect(buildPiUiCard(req({ method: 'select' }), 1)!.options).toEqual([]);
   });
 
-  it('★ input/editor 不合成选项（空输入不得把 submit 回喂引擎）', () => {
+  it('★ input/editor 不合成选项（空输入不得把 submit 回喂引擎，allowFreeText=true）', () => {
     for (const method of ['input', 'editor'] as const) {
       const card = buildPiUiCard(req({ method, placeholder: '说点什么', prefill: '预填' }), 2)!;
       expect(card.options, `${method} 不得合成选项`).toEqual([]);
-      expect(card.event).toMatchObject({ placeholder: '说点什么', prefill: '预填' });
+      expect(card.event).toMatchObject({ placeholder: '说点什么', prefill: '预填', allowFreeText: true });
     }
   });
 

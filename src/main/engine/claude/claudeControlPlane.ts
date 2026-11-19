@@ -38,6 +38,7 @@ export interface ClaudeControlPlaneHost {
     requestId: string;
     multiSelect: boolean;
     canBack: boolean;
+    allowFreeText?: boolean;
     title: string;
     body?: string;
     options: PermissionOptionView[];
@@ -390,6 +391,7 @@ export class ClaudeControlPlane {
       requestId,
       multiSelect: q.multiSelect,
       canBack: idx > 0,
+      allowFreeText: true,
       title: `${prefix}${q.question}`,
       body: detail || undefined,
       options,

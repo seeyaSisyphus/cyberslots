@@ -226,6 +226,216 @@ describe('OmpAdapter 提问', () => {
     });
   });
 
+  it('提问 select 自由文本两步接力：先回 Other 再自动回填随后的 input，不出第二张卡（无视中间 setWidget）', async () => {
+    const { adapter, as, transport, events } = await makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'sel-ft',
+      method: 'select',
+      title: '怎么落地？',
+      options: ['方案 A', '方案 B', 'Other (type your own)'],
+    });
+    adapter.answerPermission('sel-ft', undefined, '仅前端 mock');
+    expect(uiResponses(transport)).toEqual([
+      {
+        type: 'extension_ui_response',
+        id: 'sel-ft',
+        value: 'Other (type your own)',
+      },
+    ]);
+    expect(resolved(events)).toContainEqual(expect.objectContaining({ requestId: 'sel-ft', note: '仅前端 mock' }));
+
+    as.handleFrame({ type: 'extension_ui_request', id: 'w-mid', method: 'setWidget', widgetKey: 'x', widgetLines: [] });
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'in-ft',
+      method: 'input',
+      title: 'Other (type your own)',
+    });
+
+    expect(uiRequests(events).map((c) => c.requestId)).toEqual(['sel-ft']);
+    expect(uiResponses(transport)).toEqual([
+      { type: 'extension_ui_response', id: 'sel-ft', value: 'Other (type your own)' },
+      { type: 'extension_ui_response', id: 'in-ft', value: '仅前端 mock' },
+    ]);
+  });
+
+  it('提问 select 自由文本两步接力：兼容旧版随后的 editor 帧', async () => {
+    const { adapter, as, transport, events } = await makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'sel-ft-ed',
+      method: 'select',
+      title: 'Which?',
+      options: ['A', 'Other (type your own)'],
+    });
+    adapter.answerPermission('sel-ft-ed', undefined, '自定义 editor');
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'ed-ft',
+      method: 'editor',
+      title: 'Type your own',
+      promptStyle: true,
+    });
+
+    expect(uiRequests(events).map((c) => c.requestId)).toEqual(['sel-ft-ed']);
+    expect(uiResponses(transport)).toEqual([
+      { type: 'extension_ui_response', id: 'sel-ft-ed', value: 'Other (type your own)' },
+      { type: 'extension_ui_response', id: 'ed-ft', value: '自定义 editor' },
+    ]);
+  });
+
+  it('提问 select 自由文本两步接力：选项与 Other 撞名时按消歧项回传', async () => {
+    const { adapter, as, transport, events } = await makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'sel-ft-disambig',
+      method: 'select',
+      title: 'Which?',
+      options: ['Other (type your own)', '方案 B', 'Other (type your own) (2)'],
+    });
+    adapter.answerPermission('sel-ft-disambig', undefined, '撞名接力');
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'in-ft-disambig',
+      method: 'input',
+      title: 'Other (type your own)',
+    });
+
+    expect(uiRequests(events).map((c) => c.requestId)).toEqual(['sel-ft-disambig']);
+    expect(uiResponses(transport)).toEqual([
+      { type: 'extension_ui_response', id: 'sel-ft-disambig', value: 'Other (type your own) (2)' },
+      { type: 'extension_ui_response', id: 'in-ft-disambig', value: '撞名接力' },
+    ]);
+  });
+
+  it('提问 select 不含 Other 或 confirm 收到自由文本时本地拒收（零出站帧、不发 cancelled、不发 system.notice，随后选合法项正常完成）', async () => {
+    const { adapter, as, transport, events } = await makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'sel-no-other',
+      method: 'select',
+      title: 'Pick A or B',
+      options: ['A', 'B'],
+    });
+    expect(uiRequests(events).at(-1)).toMatchObject({
+      requestId: 'sel-no-other',
+      isQuestion: true,
+      allowFreeText: false,
+    });
+    expect(() => adapter.answerPermission('sel-no-other', undefined, '随便填')).toThrow(
+      /不支持自由文本|free-text/i,
+    );
+    expect(uiResponses(transport)).toHaveLength(0);
+    expect(events.filter((e) => e.type === 'permission.resolved')).toHaveLength(0);
+    expect(events.filter((e) => e.type === 'system.notice')).toHaveLength(0);
+
+    // 随后改选合法项 A 可正常完成
+    adapter.answerPermission('sel-no-other', 'A');
+    expect(uiResponses(transport)).toEqual([
+      { type: 'extension_ui_response', id: 'sel-no-other', value: 'A' },
+    ]);
+    expect(events.filter((e) => e.type === 'permission.resolved')).toEqual([
+      { type: 'permission.resolved', requestId: 'sel-no-other', optionId: 'A' },
+    ]);
+
+    // confirm 同样標 allowFreeText: false 且对 note-only 本地拒收
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'confirm-no-ft',
+      method: 'confirm',
+      title: 'Proceed?',
+    });
+    expect(uiRequests(events).at(-1)).toMatchObject({
+      requestId: 'confirm-no-ft',
+      isQuestion: true,
+      allowFreeText: false,
+    });
+    expect(() => adapter.answerPermission('confirm-no-ft', undefined, 'yes please')).toThrow(
+      /不支持自由文本|free-text/i,
+    );
+    expect(uiResponses(transport)).toHaveLength(1);
+    adapter.answerPermission('confirm-no-ft', 'yes');
+    expect(uiResponses(transport).at(-1)).toEqual({
+      type: 'extension_ui_response',
+      id: 'confirm-no-ft',
+      confirmed: true,
+    });
+  });
+
+  it('提问 select 自由文本接力陈旧清理：新 select 或 ask tool_execution_end 后不再误填后续 input', async () => {
+    // 1. 新 select 到达清空待接力 note
+    {
+      const { adapter, as, transport, events } = await makeAdapter();
+      as.handleFrame({
+        type: 'extension_ui_request',
+        id: 'sel-stale-1',
+        method: 'select',
+        title: 'First',
+        options: ['A', 'Other (type your own)'],
+      });
+      adapter.answerPermission('sel-stale-1', undefined, '陈旧文本1');
+      as.handleFrame({
+        type: 'extension_ui_request',
+        id: 'sel-stale-2',
+        method: 'select',
+        title: 'Second',
+        options: ['X', 'Y'],
+      });
+      as.handleFrame({
+        type: 'extension_ui_request',
+        id: 'in-after-select',
+        method: 'input',
+        title: 'Normal input',
+      });
+      expect(uiRequests(events).map((c) => c.requestId)).toEqual([
+        'sel-stale-1',
+        'sel-stale-2',
+        'in-after-select',
+      ]);
+      expect(uiResponses(transport)).toEqual([
+        { type: 'extension_ui_response', id: 'sel-stale-1', value: 'Other (type your own)' },
+      ]);
+    }
+
+    // 2. ask tool_execution_end 到达清空待接力 note
+    {
+      const { adapter, as, transport, events } = await makeAdapter();
+      as.handleFrame({ type: 'agent_start' });
+      as.handleFrame({
+        type: 'tool_execution_start',
+        toolCallId: 'call_ask_1',
+        toolName: 'ask',
+        args: { html: '<form />' },
+      });
+      as.handleFrame({
+        type: 'extension_ui_request',
+        id: 'sel-stale-ask',
+        method: 'select',
+        title: 'Question',
+        options: ['A', 'Other (type your own)'],
+      });
+      adapter.answerPermission('sel-stale-ask', undefined, '陈旧文本2');
+      as.handleFrame({
+        type: 'tool_execution_end',
+        toolCallId: 'call_ask_1',
+        toolName: 'ask',
+        isError: true,
+        result: { content: [{ type: 'text', text: 'aborted' }] },
+      });
+      as.handleFrame({
+        type: 'extension_ui_request',
+        id: 'in-after-ask-end',
+        method: 'input',
+        title: 'Unrelated input',
+      });
+      expect(uiRequests(events).map((c) => c.requestId)).toEqual(['sel-stale-ask', 'in-after-ask-end']);
+      expect(uiResponses(transport)).toEqual([
+        { type: 'extension_ui_response', id: 'sel-stale-ask', value: 'Other (type your own)' },
+      ]);
+    }
+  });
+
   it('confirm → Yes/No 卡；回 confirmed 布尔', async () => {
     const { adapter, as, transport, events } = await makeAdapter();
     as.handleFrame({ type: 'extension_ui_request', id: 'cf-1', method: 'confirm', title: 'Apply?', message: 'detail' });

@@ -585,6 +585,10 @@ const STEER_REF: ScenarioRef = { engine: 'omp', scenario: 'steer' };
 const RESUME_REF: ScenarioRef = { engine: 'omp', scenario: 'resume' };
 const BACKGROUND_REF: ScenarioRef = { engine: 'omp', scenario: 'background' };
 const COMPACT_REF: ScenarioRef = { engine: 'omp', scenario: 'compact' };
+const QUESTION_CHOICE_FREE_TEXT_REF: ScenarioRef = {
+  engine: 'omp',
+  scenario: 'question-choice-free-text',
+};
 
 describe('omp 真实录制回放', () => {
   it('缺失夹具会让回放直接红，而不是空断言通过', () => {
@@ -824,6 +828,67 @@ describe('omp 真实录制回放', () => {
     const actual = stableStringify(await buildRichSummary(harness, env));
     if (mode === 'refresh') writeExpected(QUESTION_REF, actual);
     else if (mode !== 'eval') expect(actual, 'question 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(QUESTION_REF)));
+  });
+
+  it('question-choice-free-text：真实回退 select 自由文本两步接力并完成回合', async () => {
+    const mode = snapshotMode();
+    assertRecordAllowed(mode);
+    const env = makeEnv();
+    const plan = buildReplayPlan(QUESTION_CHOICE_FREE_TEXT_REF, env);
+    const harness = makeHarness(env, plan);
+    await harness.start();
+    const fake = harness.fake;
+
+    const promptPromise = harness.driver.prompt('replay question-choice-free-text prompt');
+    void promptPromise.catch(() => undefined);
+    const question = await waitForPermission(harness, true);
+    expect(question.isQuestion).toBe(true);
+    expect(question.allowFreeText).toBe(true);
+    expect(question.options.some((o) => o.optionId === 'Other (type your own)')).toBe(true);
+    harness.driver.answerPermission(question.requestId, undefined, 'WIRE_FREE_TEXT_ANSWER');
+    await promptPromise;
+
+    const questionRequests = eventsOf(harness.driver.events, 'permission.request').filter(
+      (ev) => ev.isQuestion,
+    );
+    expect(questionRequests).toHaveLength(1);
+
+    const uiResponses = fake.outbound.filter((frame) => frame.type === 'extension_ui_response');
+    expect(uiResponses).toHaveLength(2);
+    expect(uiResponses[0]).toMatchObject({ value: 'Other (type your own)' });
+    expect(uiResponses[1]).toMatchObject({ value: 'WIRE_FREE_TEXT_ANSWER' });
+    expect(fake.contractViolations).toEqual([]);
+    expect(fake.replayErrors).toEqual([]);
+    assertPromptCorrespondence(harness, plan);
+
+    await settleAndDispose(harness);
+    const ends = eventsOf(harness.driver.events, 'turn.ended');
+    expect(ends).toHaveLength(1);
+    expect(ends[0]!.stopReason).toBe('end_turn');
+    expect(eventsOf(harness.driver.events, 'error')).toHaveLength(0);
+
+    const askTool = harness.driver.messages.find(
+      (message): message is Extract<UnifiedMessage, { kind: 'tool_call' }> =>
+        message.kind === 'tool_call' && message.toolName === 'ask',
+    );
+    expect(askTool?.status).toBe('completed');
+
+    const askMessage = harness.driver.messages.find(
+      (message): message is Extract<UnifiedMessage, { kind: 'ask_user' }> =>
+        message.kind === 'ask_user',
+    );
+    expect(askMessage).toBeTruthy();
+    expect(askMessage!.allowFreeText).toBe(true);
+    expect(askMessage!.answeredOptionId).toBe('__note__');
+    expect(askMessage!.answeredNote).toBe('WIRE_FREE_TEXT_ANSWER');
+
+    const actual = stableStringify(await buildRichSummary(harness, env));
+    if (mode === 'refresh') writeExpected(QUESTION_CHOICE_FREE_TEXT_REF, actual);
+    else if (mode !== 'eval') {
+      expect(actual, 'question-choice-free-text 回放摘要与 expected.json 不一致').toBe(
+        stableStringify(readExpected(QUESTION_CHOICE_FREE_TEXT_REF)),
+      );
+    }
   });
 
   it('approval：真实 18.14 三项审批回放出非提问卡，并按 session 选项原样回传', async () => {

@@ -1,7 +1,8 @@
 /**
  * engine-wire-recorder 场景观察器、两段式阶段驱动与事件断言。
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
@@ -23,6 +24,17 @@ function getScenarioDefinitions() {
 }
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/** pi 手动压缩的前提：至少两个 user-message span 且总估算超过 keepRecentTokens(20k)；
+ *  单轮短会话会被引擎判 "session too small"。这里补一段 filler 回合构造可压缩历史。 */
+const PI_COMPACT_FILLER = Array.from(
+  { length: 1800 },
+  (_, index) =>
+    `Context filler ${index + 1}: routine diagnostic note preserving workspace state for compaction coverage.`,
+).join('\n');
+
+/** 有原生命令目录的引擎（能力面 commandCatalog = native）：basic-turn 必须投非空 commands.update。 */
+const COMMAND_CATALOG_RECORDED_ENGINES = new Set(['opencode', 'omp', 'dsh', 'pi']);
 
 /**
  * 场景观察器：三引擎共用的事件断言台账 + 自动作答。
@@ -62,6 +74,20 @@ export function createScenarioObserver(scenario) {
     lifecycleEvents: [],
     activity: false,
     answerErrors: [],
+    /** 能力探针证据（capability-probe / steer-ack / steer-cancel / question 的自由文本回填）。 */
+    inFlightUsageSample: undefined,
+    usageUpdates: 0,
+    goalUpdates: 0,
+    swarmUpdates: 0,
+    towerUpdates: 0,
+    commandsUpdates: 0,
+    thinkingUpdates: 0,
+    steerConfirmed: 0,
+    steerCancelResult: undefined,
+    controlPlane: undefined,
+    forked: undefined,
+    freeTextNotes: [],
+    choiceQuestionCards: 0,
   };
   const answered = new Set();
   const activeBgTaskIds = new Set();
@@ -131,8 +157,12 @@ export function createScenarioObserver(scenario) {
       }
       case 'permission.request': {
         report.permissions += 1;
-        if (event.isQuestion === true) report.questions += 1;
-        else report.approvals += 1;
+        if (event.isQuestion === true) {
+          report.questions += 1;
+          if (Array.isArray(event.options) && event.options.length >= 2) {
+            report.choiceQuestionCards += 1;
+          }
+        } else report.approvals += 1;
         markActivity();
         if (!answered.has(event.requestId)) {
           answered.add(event.requestId);
@@ -171,6 +201,34 @@ export function createScenarioObserver(scenario) {
         if ((event.entries?.length ?? 0) > 0) report.planOutput = true;
         break;
       }
+      case 'goal.update': {
+        report.goalUpdates += 1;
+        break;
+      }
+      case 'swarm.update': {
+        report.swarmUpdates += 1;
+        break;
+      }
+      case 'tower.update': {
+        report.towerUpdates += 1;
+        break;
+      }
+      case 'commands.update': {
+        if ((event.commands?.length ?? 0) > 0) report.commandsUpdates += 1;
+        break;
+      }
+      case 'thinking.update': {
+        report.thinkingUpdates += 1;
+        break;
+      }
+      case 'steer.confirmed': {
+        report.steerConfirmed += 1;
+        break;
+      }
+      case 'permission.resolved': {
+        if (typeof event.note === 'string' && event.note.trim() !== '') report.freeTextNotes.push(event.note);
+        break;
+      }
       case 'modes.update': {
         if (event.planMode === true) report.planModeAcks += 1;
         break;
@@ -201,6 +259,7 @@ export function createScenarioObserver(scenario) {
         }
         break;
       case 'usage.update': {
+        report.usageUpdates += 1;
         const used = Number(event.used ?? 0);
         const size = Number(event.size ?? 0);
         if (!Number.isFinite(used) || !Number.isFinite(size) || used < 0 || size < 0) {
@@ -237,6 +296,7 @@ export function createScenarioObserver(scenario) {
       report.permissions = 0;
       report.approvals = 0;
       report.questions = 0;
+      report.choiceQuestionCards = 0;
       report.planOutput = false;
       report.toolCards.length = 0;
       report.lifecycleEvents.length = 0;
@@ -312,6 +372,13 @@ export function createScenarioObserver(scenario) {
 /** 公开 answerPermission：任何真实 permission.request 自动选第一项（多选传数组）。 */
 export function bindScenarioAnswerer(observer, adapter) {
   observer.setAnswerer((event) => {
+    if (
+      observer.report.scenario === 'question-free-text' ||
+      observer.report.scenario === 'question-choice-free-text'
+    ) {
+      adapter.answerPermission(event.requestId, undefined, 'WIRE_FREE_TEXT_ANSWER');
+      return;
+    }
     const first = Array.isArray(event.options) ? event.options[0]?.optionId : undefined;
     if (first === undefined) {
       adapter.answerPermission(event.requestId);
@@ -528,11 +595,53 @@ export async function runScenario(adapter, args, observer, options = {}) {
   const settleMs = cliSettleMs ?? options.settleMs ?? TRAILING_SETTLE_MS;
   const activityTimeoutMs = options.activityTimeoutMs ?? SCENARIO_ACTIVITY_TIMEOUT_MS;
   observer.beginPrompt();
-  const settled = adapter.prompt(args.prompt).then(
+  let skillDir;
+  let promptCall;
+  if (args.scenario === 'skill-prompt') {
+    if (typeof adapter.promptSkill !== 'function') {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        'skill-prompt: 该适配器没有 promptSkill 通道',
+      );
+    }
+    skillDir = mkdtempSync(join(tmpdir(), 'cs-wire-skill-'));
+    const skillFile = join(skillDir, 'SKILL.md');
+    writeFileSync(
+      skillFile,
+      [
+        '---',
+        'name: wire-skill',
+        'description: engine-wire-recorder capability probe (native skill prompt)',
+        '---',
+        '',
+        'Reply with exactly WIRE_SKILL_OK and do not call any tools.',
+        '',
+      ].join('\n'),
+    );
+    promptCall = adapter
+      .promptSkill('wire-skill', skillFile, '')
+      .finally(() => rmSync(skillDir, { recursive: true, force: true }));
+  } else {
+    promptCall = adapter.prompt(args.prompt, undefined, args.effort);
+  }
+  const settled = promptCall.then(
     () => ({ ok: true }),
     (error) => ({ ok: false, error }),
   );
-  if (args.scenario === 'steer') {
+  // 在途用量快照：能力面 inFlightUsage 的**真实证据**（只有公开 facet 才采；不消费任何累计槽）。
+  if (typeof adapter.snapshotInFlightUsage === 'function') {
+    void (async () => {
+      for (let i = 0; i < 40; i += 1) {
+        const sample = adapter.snapshotInFlightUsage();
+        if (sample && Number(sample.inputTokens ?? 0) + Number(sample.outputTokens ?? 0) > 0) {
+          observer.report.inFlightUsageSample = sample;
+          return;
+        }
+        await sleep(100);
+      }
+    })();
+  }
+  if (args.scenario === 'steer' || args.scenario === 'steer-ack' || args.scenario === 'steer-cancel') {
     const first = await Promise.race([
       observer.waitForActivity(activityTimeoutMs).then(() => 'activity'),
       settled.then(() => 'settled'),
@@ -553,7 +662,18 @@ export async function runScenario(adapter, args, observer, options = {}) {
     if (!steerText) {
       throw new EngineWireRecorderError(RecorderErrorCode.BAD_ARGS, 'steer: 场景缺少 steerPrompt');
     }
-    observer.report.steerAccepted = (await adapter.steer(steerText)) === true;
+    const steerMessageId = `wire-steer-${Date.now().toString(36)}`;
+    observer.report.steerAccepted =
+      (await adapter.steer(steerText, undefined, steerMessageId)) === true;
+    if (args.scenario === 'steer-cancel' && observer.report.steerAccepted) {
+      if (typeof adapter.cancelSteer !== 'function') {
+        throw new EngineWireRecorderError(
+          RecorderErrorCode.RECORD_FAILED,
+          'steer-cancel: 该适配器没有 cancelSteer 通道',
+        );
+      }
+      observer.report.steerCancelResult = await adapter.cancelSteer(steerMessageId);
+    }
     // 有的引擎把 steer 当「另起一回合」（claude 实测 turn.started ×2）：必须等注入回合
     // 也收尾再退出，否则录制会被截断成「turn 2 永远开着」（回放里表现为
     // turn.open-at-finalize，看起来像适配器 bug，其实是录制截断）。
@@ -577,6 +697,17 @@ export async function runScenario(adapter, args, observer, options = {}) {
   const outcome = await settled;
   if (!outcome.ok && args.scenario !== 'cancel') {
     throw outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error));
+  }
+  if (args.scenario === 'compact' && args.engine === 'pi') {
+    await adapter.prompt(PI_COMPACT_FILLER, undefined, args.effort);
+  }
+  if (args.scenario === 'capability-probe' && typeof adapter.fork === 'function') {
+    try {
+      const forked = await adapter.fork();
+      observer.report.forked = Boolean(forked?.engineSessionId);
+    } catch {
+      observer.report.forked = false;
+    }
   }
   const drainTimeoutMs = activityTimeoutMs;
   // 异步子代理引擎（如 opencode v2.3.0）Turn 1 先落 Running 回执再由子会话触发 Turn 2 总结：
@@ -936,6 +1067,90 @@ export function assertScenarioOutcome(scenario, report, workspace, engine) {
     }
     return;
   }
+  if (scenario === 'capability-probe') {
+    const probe = report.controlPlane ?? {};
+    // probe.errors 只作审计（写进 snapshot.json）；某个可选控制面失败不应连带
+    // 作废同一份夹具里已成立的其它能力证据。失败面由能力面映射逐引擎降级。
+    if (probe.goal === true && (report.goalUpdates ?? 0) < 1) {
+      failed('capability-probe: setGoal 未观察到 goal.update（目标面没有落到引擎）');
+    }
+    if (probe.swarm === true && (report.swarmUpdates ?? 0) < 1) {
+      failed('capability-probe: setSwarm 未观察到 swarm.update');
+    }
+    if (probe.tower === true && (report.towerUpdates ?? 0) < 1) {
+      failed('capability-probe: setTower 未观察到 tower.update');
+    }
+    if (probe.thinking === true && (report.thinkingUpdates ?? 0) < 1) {
+      failed('capability-probe: 思考档下发后未观察到 thinking.update');
+    }
+    if (probe.modelDocument === true && probe.modelDocumentResult === undefined) {
+      failed('capability-probe: modelDocumentExtensions 未返回可用结果');
+    }
+    if (probe.nativeInject === false) {
+      failed('capability-probe: nativeInjectTransport 未返回可用句柄');
+    }
+    if (probe.nativeDocument === true && !Array.isArray(probe.nativeDocumentExtensions)) {
+      failed('capability-probe: nativeDocumentExtensions 声明不可读');
+    }
+    // contextWindowPush 只在适配器实现该 facet 时才有证据；没有 facet 的引擎
+    // 本身就不声明该能力面（不在这里判失败）。
+    if (typeof report.forked === 'boolean' && report.forked !== true) {
+      failed('capability-probe: fork() 未返回新的引擎会话 id');
+    }
+    const sample = report.inFlightUsageSample;
+    if (sample !== undefined && sample !== null) {
+      const fields = [sample.inputTokens, sample.outputTokens, sample.cachedInputTokens];
+      if (fields.some((value) => !Number.isFinite(value) || value < 0)) {
+        failed(`capability-probe: 在途用量快照出现非法值：${JSON.stringify(sample)}`);
+      }
+    }
+    if ((report.endTurn ?? 0) < 1) {
+      failed(`capability-probe: 探针回合未成功收尾（endTurn=${report.endTurn}）`);
+    }
+    return;
+  }
+  if (scenario === 'skill-prompt') {
+    if (report.endTurn < 1) failed('skill-prompt: 技能回合未成功收尾');
+    return;
+  }
+  if (scenario === 'steer-ack') {
+    if (report.steerAccepted !== true) failed('steer-ack: 在途注入未被受理');
+    if ((report.steerConfirmed ?? 0) < 1) {
+      failed('steer-ack: 未观察到 steer.confirmed（引擎没有消费该 steer）');
+    }
+    return;
+  }
+  if (scenario === 'steer-cancel') {
+    if (report.steerAccepted !== true) failed('steer-cancel: 在途注入未被受理');
+    const result = report.steerCancelResult;
+    if (result !== 'cancelled' && result !== 'consumed') {
+      failed(`steer-cancel: cancelSteer 未给出确定结果（实际 ${String(result)}）`);
+    }
+    return;
+  }
+  if (scenario === 'basic-turn') {
+    // inFlightUsage：在途用量快照必须真被采到（facet 或引擎 usage.update 二者其一）。
+    const inFlightSample = report.inFlightUsageSample;
+    if ((inFlightSample === undefined || inFlightSample === null) && (report.usageUpdates ?? 0) < 1) {
+      failed('basic-turn: 未采到在途用量快照（snapshotInFlightUsage / usage.update 均缺失）');
+    }
+    // commandCatalog：有原生命令目录的引擎必须在回合里投过非空 commands.update。
+    if (COMMAND_CATALOG_RECORDED_ENGINES.has(engine) && (report.commandsUpdates ?? 0) < 1) {
+      failed('basic-turn: 未观察到非空 commands.update（命令目录没有落地）');
+    }
+    // kimi 的 swarm/tower 模式位在启动握手就会回声；缺任一条即模式面没有落到引擎。
+    if (engine === 'kimi') {
+      if ((report.swarmUpdates ?? 0) < 1) failed('basic-turn: 未观察到 swarm.update');
+      if ((report.towerUpdates ?? 0) < 1) failed('basic-turn: 未观察到 tower.update');
+    }
+  }
+  if (scenario === 'subagent' && engine === 'codex' && (report.backgroundTasks ?? 0) < 1) {
+    // codex 的后台账本由 spawn_agent 广播驱动（不是 OS 后台命令）：子代理场景必须点亮它。
+    failed('subagent(codex): 未观察到 background.status（子代理后台账本没有点亮）');
+  }
+  if (scenario === 'todowrite' && engine === 'omp' && report.planOutput !== true) {
+    failed('todowrite(omp): 未观察到 plan.update（计划流没有投影）');
+  }
   if (report.endTurn < 1) {
     failed(`${scenario}: 回合未成功收尾（endTurn=${report.endTurn}, last=${String(report.lastStop)}）`);
   }
@@ -961,6 +1176,57 @@ export function assertScenarioOutcome(scenario, report, workspace, engine) {
   if (scenario === 'todowrite') {
     if (report.planOutput !== true) {
       failed('todowrite: 未观察到非空 plan.update（引擎未调用 todowrite 工具）');
+    }
+    return;
+  }
+  if (scenario === 'question-free-text' || scenario === 'question-choice-free-text') {
+    if (report.questions < 1) failed(`${scenario}: 未观察到 isQuestion:true 的提问卡`);
+    if (!report.freeTextNotes.some((note) => String(note).includes('WIRE_FREE_TEXT_ANSWER'))) {
+      failed(`${scenario}: 自由文本回答未回喂（permission.resolved 缺少 note）`);
+    }
+    if (report.outboundEvidence && report.outboundEvidence.sentFreeTextMarker !== true) {
+      failed(`${scenario}: 出站协议帧未携带自由文本标记 WIRE_FREE_TEXT_ANSWER（仅本端回显不算引擎已消费）`);
+    }
+    const questionToolStatusById = new Map();
+    const questionToolNames = new Map();
+    for (const card of report.toolCards ?? []) {
+      const id = card?.toolCallId ?? '';
+      if (typeof card?.toolName === 'string' && card.toolName) {
+        questionToolNames.set(id, card.toolName);
+      }
+      const name = (card?.toolName ?? questionToolNames.get(id) ?? '').toLowerCase();
+      if (
+        name === 'ask' ||
+        name === 'ask_user' ||
+        name === 'question' ||
+        name === 'ask_question' ||
+        name === 'askuserquestion'
+      ) {
+        if (typeof card?.status === 'string') {
+          questionToolStatusById.set(id || name, card.status);
+        }
+      }
+    }
+    for (const [id, status] of questionToolStatusById.entries()) {
+      if (status === 'failed' || status === 'canceled') {
+        failed(`${scenario}: 提问工具卡 ${id} 终态为 ${status}（自由文本被引擎取消或拒绝）`);
+      }
+    }
+    if (scenario === 'question-choice-free-text') {
+      if ((report.choiceQuestionCards ?? 0) < 1) {
+        failed('question-choice-free-text: 未观察到带 ≥2 个选项的选择题提问卡');
+      }
+      if (engine === 'omp' && report.outboundEvidence?.ompFallbackSelectUsed === true) {
+        if (report.outboundEvidence.ompSelectOtherSent !== true) {
+          failed('question-choice-free-text(omp): 回退 select 未发出 Other (type your own) 第一步接力');
+        }
+        if (report.outboundEvidence.ompFollowupValueSent !== true) {
+          failed('question-choice-free-text(omp): 回退 select 未在后续 input/editor 发出自由文本第二步接力');
+        }
+        if (report.questions !== 1) {
+          failed(`question-choice-free-text(omp): 预期全程只出 1 张提问卡，实际 ${report.questions} 张`);
+        }
+      }
     }
     return;
   }
@@ -1064,7 +1330,7 @@ export function assertScenarioOutcome(scenario, report, workspace, engine) {
 }
 
 /** 场景级预置：部分场景要求「先切模式再 prompt」（plan）。必须在 start 之后调用。 */
-export async function prepareScenario(adapter, args) {
+export async function prepareScenario(adapter, args, observer) {
   const definition = getScenarioDefinitions()[args.scenario];
   if (definition?.planMode === true) {
     if (typeof adapter.setPlanMode !== 'function') {
@@ -1075,4 +1341,150 @@ export async function prepareScenario(adapter, args) {
     }
     await adapter.setPlanMode(true);
   }
+  if (definition?.capabilityProbe === true) {
+    const probe = { contextWindow: false, goal: false, swarm: false, tower: false, thinking: false, errors: [] };
+    if (observer) observer.report.controlPlane = probe;
+    const note = (label, err) => {
+      probe.errors.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+    };
+    const isNoGoal = (err) => /No current goal|40914/i.test(err instanceof Error ? err.message : String(err));
+    const withTimeout = (promise, label) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`${label} timeout after 90000ms`)), 90_000);
+        promise.then(
+          (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          },
+        );
+      });
+    const recoverBusy = async () => {
+      try {
+        await adapter.cancel();
+      } catch {
+        /* 取消是尽力而为：探针失败本身会写进 errors。 */
+      }
+    };
+    // 上下文窗口下发：没有可观测回帧，证据 = 公开 facet 被真实调用且未抛错。
+    if (typeof adapter.setContextWindow === 'function') {
+      try {
+        adapter.setContextWindow(262144);
+        probe.contextWindow = true;
+      } catch (err) {
+        note('setContextWindow', err);
+      }
+    }
+    if (typeof adapter.setGoal === 'function') {
+      try {
+        await withTimeout(adapter.setGoal('WIRE_GOAL_PROBE'), 'setGoal');
+        probe.goal = true;
+      } catch (err) {
+        note('setGoal', err);
+        await recoverBusy();
+      }
+      if (probe.goal && typeof adapter.controlGoal === 'function') {
+        try {
+          await adapter.controlGoal('clear');
+        } catch (err) {
+          // 目标可能已被引擎自身收尾清除（kimi 实测 40914 No current goal）：不是失败。
+          if (!isNoGoal(err)) note('clearGoal', err);
+        }
+      }
+    }
+    if (typeof adapter.setSwarm === 'function') {
+      try {
+        await withTimeout(adapter.setSwarm(true), 'setSwarm');
+        probe.swarm = true;
+      } catch (err) {
+        note('setSwarm', err);
+        await recoverBusy();
+      }
+      if (probe.swarm) {
+        try {
+          await adapter.setSwarm(false);
+        } catch (err) {
+          note('clearSwarm', err);
+        }
+      }
+    }
+    if (typeof adapter.setTower === 'function') {
+      try {
+        await withTimeout(adapter.setTower(true), 'setTower');
+        probe.tower = true;
+      } catch (err) {
+        note('setTower', err);
+        await recoverBusy();
+      }
+      if (probe.tower) {
+        try {
+          await adapter.setTower(false);
+        } catch (err) {
+          note('clearTower', err);
+        }
+      }
+    }
+    if (typeof adapter.setThinkingLevel === 'function' && args.effort) {
+      try {
+        await adapter.setThinkingLevel(args.effort);
+        probe.thinking = true;
+      } catch (err) {
+        note('setThinkingLevel', err);
+      }
+    } else if (args.effort && CAPABILITY_PROBE_THINKING_ENGINES.has(args.engine)) {
+      // 无显式 facet 的引擎：档位随 prompt(effort) 下发，等价证据看 thinking.update。
+      probe.thinking = true;
+    }
+    // 只读 facet：模型文档输入能力识别（codex/opencode）——调用本身即能力证据。
+    if (typeof adapter.modelDocumentExtensions === 'function') {
+      probe.modelDocument = true;
+      try {
+        const detected = adapter.modelDocumentExtensions();
+        probe.modelDocumentResult = detected === undefined ? 'unknown' : [...detected];
+      } catch (err) {
+        note('modelDocumentExtensions', err);
+      }
+    }
+    // 协议级原生交接句柄（opencode）：拿到非空 transport 即证明通道存在。
+    if (typeof adapter.nativeInjectTransport === 'function') {
+      try {
+        probe.nativeInject = adapter.nativeInjectTransport() !== undefined;
+      } catch (err) {
+        note('nativeInjectTransport', err);
+      }
+    }
+    // 原生文档附件声明（kimi/opencode）：把适配器真实声明的扩展名集合落进证据。
+    if (adapter.nativeDocumentExtensions instanceof Set) {
+      probe.nativeDocument = true;
+      probe.nativeDocumentExtensions = [...adapter.nativeDocumentExtensions];
+    }
+    // 原生斜杠命令通道（opencode/dsh/pi）：适配器实现 command() 即具备该面。
+    if (typeof adapter.command === 'function') {
+      probe.slashCommand = true;
+    }
+    // 目标中途替换（codex）：显式声明的能力位。
+    if (adapter.supportsLiveGoalEdit === true) {
+      probe.goalLiveEdit = true;
+    }
+    // 引擎内置代理的开关/接管（claude）：facets 存在即说明有原生注册面。
+    if (
+      typeof adapter.setBuiltinAgentSwitches === 'function' ||
+      typeof adapter.setBuiltinAgentTakeovers === 'function'
+    ) {
+      probe.builtinAgents = true;
+      try {
+        adapter.setBuiltinAgentSwitches?.(undefined);
+        adapter.setBuiltinAgentTakeovers?.(undefined);
+      } catch (err) {
+        note('builtinAgents', err);
+      }
+    }
+  }
 }
+
+/** 探针里「档位随 prompt 下发、无 setThinkingLevel facet」的引擎（与能力面 thinkingTier 声明同源）。 */
+const CAPABILITY_PROBE_THINKING_ENGINES = new Set(['omp', 'antigravity']);
+

@@ -482,7 +482,11 @@ export function defaultSingleTitle(method: GenericQuestion['method']): string {
   }
 }
 
-/** 单值帧应答形状（undefined = 无法映射）。 */
+/** 单值帧应答形状（undefined = 无法映射）。
+ *
+ *  不变式：`select` 只接受 `question.options` 里的字面量；绝不把自由文本直接塞进
+ *  `select.value`（上游 `labels.indexOf(value) === -1` 会视作取消并 `abort()` 整回合）。
+ *  含 `OTHER_OPTION` 的自由文本由 `OmpControlPlane` 走两步接力（先回 Other 选项，再自动回填随后的 input/editor）。 */
 export function singleValueResponse(
   question: GenericQuestion,
   selected: string | undefined,
@@ -495,7 +499,6 @@ export function singleValueResponse(
       return undefined;
     }
     case 'select': {
-      if (note) return { value: note };
       if (selected !== undefined && question.options.includes(selected)) return { value: selected };
       return undefined;
     }

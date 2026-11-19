@@ -45,6 +45,7 @@ import type {
   Towerable,
 } from '../EngineAdapter';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
+import { AskFreeTextUnsupportedError } from '../askFreeTextError';
 import type { BackgroundLedger } from '../backgroundLedger';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
@@ -1473,6 +1474,10 @@ export class KimiKapAdapter
     const item = flow.items[idx] ?? {};
     const subId = String(item.id ?? `q${idx}`);
     const noteText = note?.trim();
+    if (item.allow_other === false && noteText) {
+      compatAudit.record('kimi', 'protocol-mismatch', 'question-note-rejected', { requestId, subId });
+      throw new AskFreeTextUnsupportedError();
+    }
     const normalized = questionAnswerInputFrom(optionId, noteText, { skipOptionId: 'skip' });
     // 关闭整卡（无选项、无自定义答案）走 dismissed，绝不能冒充 skipped。
     if (optionId === undefined && !noteText) {
@@ -1633,6 +1638,7 @@ export class KimiKapAdapter
       multiSelect: item.multi_select === true,
       // 多问流程第 2 题起可回上一题（前端出回切按钮，应答 __back__）。
       canBack: idx > 0,
+      allowFreeText: item.allow_other !== false,
       title: `${prefix}${String(item.question ?? L('模型提问', 'Model question'))}`,
       body: detail || undefined,
       options,

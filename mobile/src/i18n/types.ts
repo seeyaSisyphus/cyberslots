@@ -1121,6 +1121,8 @@ export interface MobileTranslations {
   planReviewSent: string;
   planReviewFailed: string;
   planReviewTooLong: string;
+  askFreeTextUnsupported: string;
+  askAnswerFailed: string;
   planReviewPrompt: string;
   planConfirm: string;
   // Usage

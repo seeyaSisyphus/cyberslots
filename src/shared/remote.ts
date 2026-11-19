@@ -1578,6 +1578,8 @@ export interface PendingApproval {
   planReview?: boolean;
   /** 引擎声明的计划评审意图（dsh）：纯呈现位，不参与 planDoc 合成。 */
   planReviewIntent?: boolean;
+  /** 请求级自由文本能力位；false 明确禁自由文本，缺省兼容回落引擎级能力。 */
+  allowFreeText?: boolean;
   /** opencode plan_exit 拦截产物：body=计划全文，只提供一个「按此计划实施」动作（无拒绝按钮，同桌面） */
   planDocument?: boolean;
   title: string;

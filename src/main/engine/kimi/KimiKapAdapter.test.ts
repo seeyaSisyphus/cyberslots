@@ -2304,6 +2304,56 @@ describe('KimiKapAdapter plan_review 计划全文（无人值守）', () => {
   });
 });
 
+describe('KimiKapAdapter 新会话首回合归属', () => {
+  it('★ 空 TodoList 启动快照不占 0 号引擎锚：ordinal=0 仍归 dispatch-owner，不另立 self-resumed', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const internals = adapter as unknown as {
+      lastMainEngineTurnId?: number;
+      transcriptIngress: {
+        onAgentFeedFrame(frame: Json): void;
+        onConversationFrame(frame: Json): void;
+      };
+    };
+    internals.transcriptIngress.onAgentFeedFrame({
+      type: 'todo',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      items: [{ title: '启动时的空待办快照', status: 'pending' }],
+    });
+
+    let releaseSubmit!: (value: { prompt_id: string }) => void;
+    const submitted = new Promise<{ prompt_id: string }>((resolve) => {
+      releaseSubmit = resolve;
+    });
+    as.api = async (_method, path) => path.endsWith('/prompts') ? submitted : {};
+    const pending = adapter.prompt('hello');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    try {
+      internals.transcriptIngress.onConversationFrame({
+        type: 'turn.started',
+        session_id: 'sess-1',
+        agent_id: 'main',
+        turn: {
+          turn_id: 't_d1e8ebcb921d',
+          ordinal: 0,
+          kind: 'agent',
+          status: 'running',
+          started_at: '2026-11-19T13:34:09.233Z',
+          steps: [],
+        },
+      });
+
+      expect(events.filter((e) => e.type === 'turn.started').map((e) => e.turnId)).toEqual([1]);
+      expect(internals.lastMainEngineTurnId).toBeUndefined();
+    } finally {
+      releaseSubmit({ prompt_id: 'msg_01M7T07GA0T5A0P25TCTV71Q67' });
+      await adapter.dispose();
+      await pending;
+    }
+  });
+});
+
 // ------------------------------------------------- skill 回合失配收尾（2026-09-29 真机）
 
 /**
@@ -5044,6 +5094,50 @@ describe('子代理历史补种 / 公开面 parity（A-04 / A-02）', () => {
     as.onEvent('turn.steer', { agentId: 'main' });
     as.onEvent('turn.step.completed', { agentId: 'main', usage: {} });
     expect(boundaries).toBe(3);
+    await adapter.dispose();
+  });
+
+  it('question.requested：allow_other:false 标记 allowFreeText:false 且本地拒收自由文本 note（不发 POST），随后选合法项正常提交', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    const responded: Array<{ qid: string; body: unknown }> = [];
+    const internal = as as unknown as {
+      adoptQuestion(item: Json): void;
+      respondQuestion(flow: { qid: string }, body: unknown): void;
+    };
+    internal.respondQuestion = (flow, body) => {
+      responded.push({ qid: flow.qid, body });
+    };
+
+    internal.adoptQuestion({
+      question_id: 'q-no-other',
+      questions: [
+        {
+          id: 'item1',
+          question: 'Choose mode',
+          allow_other: false,
+          options: [
+            { id: 'opt-a', label: 'A' },
+            { id: 'opt-b', label: 'B' },
+          ],
+        },
+      ],
+    });
+
+    const req = events.find((e) => e.type === 'permission.request' && e.requestId === 'q-no-other#0');
+    expect(req).toMatchObject({
+      type: 'permission.request',
+      requestId: 'q-no-other#0',
+      isQuestion: true,
+      allowFreeText: false,
+    });
+
+    expect(() => adapter.answerPermission('q-no-other#0', undefined, 'my free text')).toThrow(
+      /不支持自由文本|free-text/i,
+    );
+    expect(responded).toHaveLength(0);
+
+    adapter.answerPermission('q-no-other#0', 'opt-a');
+    expect(responded).toHaveLength(1);
     await adapter.dispose();
   });
 });

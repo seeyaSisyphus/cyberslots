@@ -138,6 +138,14 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
     prompt:
       'Use your ask_user / question tool to ask me exactly one multiple-choice question with at least two options. ' +
       'Wait for my answer, then reply with WIRE_QUESTION_OK and finish. Do not use any other tools.',
+    promptByEngine: Object.freeze({
+      // pi 的提问工具名是 `ask`（extension_ui_request 的 select/confirm/input/editor），
+      // 泛化提示词里没有这个名字时模型不会调用它 —— 点名工具与参数形状。
+      pi:
+        'Call your native `ask_user` tool (the pi tool name is `ask`) exactly once with a `select` prompt titled "WIRE question" and ' +
+        'two options: "red" and "blue". Wait for my answer, then reply with exactly WIRE_QUESTION_OK ' +
+        'and finish. Do not use any other tool.',
+    }),
   }),
   'question-multi': Object.freeze({
     prompt:
@@ -263,6 +271,67 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
       'Use your native todowrite tool right now to record a two-item todo list ' +
       '(one in_progress item and one pending item), then reply with exactly WIRE_TODO_OK and finish. ' +
       'Do not use any other tools.',
+    promptByEngine: Object.freeze({
+      // omp 的计划流走 `todo` 工具的 plan.update（没有 plan 模式轴），点名工具避免模型跳过。
+      omp:
+        'Call your native `todo` tool right now with exactly two entries: ' +
+        'first { content: "WIRE todo one", status: "in_progress" }, ' +
+        'second { content: "WIRE todo two", status: "pending" }. ' +
+        'Then reply with exactly WIRE_TODO_OK and finish. Do not call any other tool.',
+    }),
+  }),
+  'capability-probe': Object.freeze({
+    prompt: 'Reply with exactly WIRE_PROBE_OK and do not call any tools.',
+    capabilityProbe: true,
+  }),
+  'skill-prompt': Object.freeze({
+    prompt: 'Reply with exactly WIRE_SKILL_OK and do not call any tools.',
+    skillPrompt: true,
+  }),
+  'question-free-text': Object.freeze({
+    prompt:
+      'Use your ask_user / question tool to ask me exactly one open-ended question that expects a ' +
+      'free-text answer (a single-line text input, not a multiple-choice option list). Wait for my ' +
+      'answer, then reply with exactly WIRE_FREE_TEXT_OK and finish. Do not use any other tools.',
+    promptByEngine: Object.freeze({
+      pi:
+        'Call your native `ask_user` tool (the pi tool name is `ask`) exactly once with an `input` prompt titled "WIRE free text" ' +
+        '(free-text input; do not provide options). Wait for my answer, then reply with exactly ' +
+        'WIRE_FREE_TEXT_OK and finish. Do not use any other tool.',
+      claude:
+        'Use your AskUserQuestion tool to ask one question with the single free-text "Other" path: ' +
+        'provide a question whose answer must be typed by me (do not rely on preset options). ' +
+        'Wait for my answer, then reply with exactly WIRE_FREE_TEXT_OK and finish.',
+      // agy 的提问 elicitation 总是「选项 + q1_other 自由文本」表单；让它走选择题形态，
+      // 由录制器把 note 作为 Other 字段回喂（能力面语义就是 note 按表单字段回填）。
+      antigravity:
+        'Use your ask_user / question tool to ask me exactly one multiple-choice question with at least ' +
+        'two options. Wait for my answer, then reply with exactly WIRE_FREE_TEXT_OK and finish. ' +
+        'Do not use any other tools.',
+    }),
+  }),
+  'question-choice-free-text': Object.freeze({
+    prompt:
+      'Use your ask_user / question tool once to ask me a single multiple-choice question with ' +
+      'at least two preset options (e.g., "Option A" and "Option B"). Wait for my answer, then ' +
+      'reply with exactly WIRE_CHOICE_FREE_TEXT_OK and finish. Do not use any other tools.',
+    promptByEngine: Object.freeze({
+      omp:
+        'Use the ask tool once with a single-choice HTML form asking me to choose between Option A and Option B. ' +
+        'Wait for my answer, then reply with WIRE_CHOICE_FREE_TEXT_OK and echo my exact answer. Do not use any other tools.',
+    }),
+  }),
+  'steer-ack': Object.freeze({
+    prompt:
+      'Write a long, detailed explanation of how a CPU pipeline works, in at least 15 sentences. ' +
+      'Do not call any tools.',
+    steerPrompt: 'Also mention branch prediction briefly, then finish.',
+  }),
+  'steer-cancel': Object.freeze({
+    prompt:
+      'Write a long, detailed explanation of how a CPU pipeline works, in at least 15 sentences. ' +
+      'Do not call any tools.',
+    steerPrompt: 'Also mention branch prediction briefly, then finish.',
   }),
   journey: Object.freeze({
     prompt:
@@ -448,6 +517,7 @@ async function recordScenario(args, deps = {}) {
     await recorder.drain();
     recorder.assertHealthy();
     assertRequiredChannels(recorder.lines, args.engine);
+    report.outboundEvidence = recorder.outboundEvidence;
     try {
       assertScenarioOutcome(args.scenario, report, plan.workspace, args.engine);
     } catch (error) {
@@ -492,6 +562,15 @@ async function recordScenario(args, deps = {}) {
         isolation: { home: plan.homeMode, cwd: plan.cwdMode },
         ...(args.modelId ? { modelId: args.modelId } : {}),
         ...(Array.isArray(report.phases) ? { phases: report.phases } : {}),
+        ...(report.controlPlane
+          ? {
+              capabilityProbe: {
+                ...report.controlPlane,
+                forked: report.forked,
+                inFlightUsage: report.inFlightUsageSample !== undefined && report.inFlightUsageSample !== null,
+              },
+            }
+          : {}),
       },
       { force: args.force },
     );
