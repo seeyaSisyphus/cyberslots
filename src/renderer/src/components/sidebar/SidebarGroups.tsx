@@ -163,7 +163,7 @@ export function GroupHeader({
   const collapseAllNext = allExpanded;
   const toggleAllLabel = collapseAllNext ? t('collapseAllGroups') : t('expandAllGroups');
   return (
-    <div className="group/head sticky top-0 z-10 flex min-h-[34px] items-center justify-between px-2 pb-1 pt-3">
+    <div className="group/head sticky top-0 z-10 flex min-h-[34px] items-center justify-between pb-1 pl-2 pr-1 pt-3">
       {/* 吸顶底衬：绝对定位铺满整行（含左右 8px 内边距），与画布同色 + 轻毛玻璃，
           滚动时行内容从底衬下穿过而不串字；「+」菜单打开期换成 hover 底色锁定高亮。 */}
       <div
@@ -187,13 +187,13 @@ export function GroupHeader({
           />
         )}
       </button>
-      <div className="relative flex items-center gap-0.5">
+      <div className="relative flex items-center gap-1">
         {onToggleAll && (
           <Tip content={toggleAllLabel}>
             <button
               onClick={onToggleAll}
               aria-label={toggleAllLabel}
-              className="rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover/head:opacity-100"
+              className="flex h-[22px] w-[22px] items-center justify-center rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover/head:opacity-100"
             >
               {collapseAllNext ? <ChevronsDownUp size={12} /> : <ChevronsUpDown size={12} />}
             </button>
@@ -204,7 +204,7 @@ export function GroupHeader({
             title={addTitle}
             onPick={onAddEngine}
             onOpenChange={setAddOpen}
-            btnClass="rounded-md p-1.5 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover/head:opacity-100"
+            btnClass="flex h-[17px] w-[17px] items-center justify-center rounded-md p-0.5 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover/head:opacity-100"
             iconSize={13}
           />
         ) : (
@@ -212,7 +212,7 @@ export function GroupHeader({
             <Tip content={addTitle}>
               <button
                 onClick={onAdd}
-                className="rounded-md p-1.5 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover/head:opacity-100"
+                className="flex h-[17px] w-[17px] items-center justify-center rounded-md p-0.5 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover/head:opacity-100"
               >
                 <Plus size={13} />
               </button>
@@ -448,7 +448,7 @@ export function WorkspaceGroup({
 
   return (
     <div className="min-w-0">
-      <div className={`group flex min-w-0 items-center gap-1 rounded-md px-2 py-1 transition-colors ${headerBg}`}>
+      <div className={`group flex min-w-0 items-center gap-1 rounded-md py-1 pl-2 pr-1 transition-colors ${headerBg}`}>
         <Tip
           content={<WorkspaceFoldersTip workspace={workspace} />}
           side="right"
@@ -509,7 +509,7 @@ export function WorkspaceGroup({
               ...(opts?.worktree ? { worktree: { mode: 'new' as const } } : {}),
             })
           }
-          btnClass="rounded-md p-0.5 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ink group-hover:opacity-100"
+          btnClass="flex h-[17px] w-[17px] items-center justify-center rounded-md p-0.5 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ink group-hover:opacity-100"
           iconSize={13}
           multiRootBadge={workspace.folders.length > 1}
           worktreeTarget={{ workspaceId: workspace.id }}
@@ -627,7 +627,7 @@ export function ProjectGroup({
 
   return (
     <div className="min-w-0">
-      <div className={`group flex min-w-0 items-center gap-1 rounded-md px-2 py-1 transition-colors ${headerBg}`}>
+      <div className={`group flex min-w-0 items-center gap-1 rounded-md py-1 pl-2 pr-1 transition-colors ${headerBg}`}>
         <Tip content={cwd} side="right" align="start" delay={500}>
           <button onClick={() => toggleProjectCollapse(projectKey)} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
             <SidebarLeadSlot orbit={orbitActive}>
@@ -685,7 +685,7 @@ export function ProjectGroup({
               ...(opts?.worktree ? { worktree: { mode: 'new' as const } } : {}),
             })
           }
-          btnClass="rounded-md p-0.5 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ink group-hover:opacity-100"
+          btnClass="flex h-[17px] w-[17px] items-center justify-center rounded-md p-0.5 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ink group-hover:opacity-100"
           iconSize={13}
           worktreeTarget={{ cwd }}
         />
