@@ -22,6 +22,7 @@ import {
   type PageLedger,
   type PageRecord,
 } from "./pageIdentity";
+import { markAgentTabClosed } from "./builtinTargetPlan";
 import { agentNewTabWithCleanup, isBuiltinHost, type BrowserHostLike } from "./hostTypes";
 import { dismissPendingDialog } from "./inputTools";
 import type { PageRef } from "./pageRef";
@@ -565,6 +566,15 @@ export async function runNewPage(
     } else {
       await np.setViewportSize(customVp).catch(() => undefined);
     }
+    if (hasCustomVp) {
+      (ref.emulation ??= {}).viewport = {
+        ...customVp,
+        ...(dsf !== undefined ? { deviceScaleFactor: dsf } : {}),
+        ...(mobile !== undefined ? { mobile } : {}),
+      };
+    } else if (ref.emulation?.viewport) {
+      delete ref.emulation.viewport;
+    }
   }
   if (!guard.alive(ref)) {
     await guard.discard(np);
@@ -665,6 +675,16 @@ async function runBuiltinNewPage(
         }
       : undefined;
   host.applyBuiltinBackgroundViewport(sessionId, ref, page, vpOpts);
+  if (vpOpts) {
+    (ref.emulation ??= {}).viewport = {
+      width: vpOpts.width,
+      height: vpOpts.height,
+      ...(vpOpts.deviceScaleFactor !== undefined ? { deviceScaleFactor: vpOpts.deviceScaleFactor } : {}),
+      ...(vpOpts.mobile !== undefined ? { mobile: vpOpts.mobile } : {}),
+    };
+  } else if (ref.emulation?.viewport) {
+    delete ref.emulation.viewport;
+  }
   let fgActivated = false;
   if (args.foreground === true) {
     fgActivated = host.host.agentActivateTab?.(sessionId, created.tabId)?.ok === true;
@@ -681,6 +701,16 @@ async function runBuiltinNewPage(
       return staleResult();
     }
     host.applyBuiltinBackgroundViewport(sessionId, ref, page, vpOpts);
+  if (vpOpts) {
+    (ref.emulation ??= {}).viewport = {
+      width: vpOpts.width,
+      height: vpOpts.height,
+      ...(vpOpts.deviceScaleFactor !== undefined ? { deviceScaleFactor: vpOpts.deviceScaleFactor } : {}),
+      ...(vpOpts.mobile !== undefined ? { mobile: vpOpts.mobile } : {}),
+    };
+  } else if (ref.emulation?.viewport) {
+    delete ref.emulation.viewport;
+  }
   } else if (url) {
     // 导航是副作用：先复核再 goto。
     if (!guard.alive(ref)) {
@@ -697,6 +727,16 @@ async function runBuiltinNewPage(
     }
     // 导航后再次补设视口（防止跨域/跨进程导航重建 RenderFrameHost 后视口丢失）
     host.applyBuiltinBackgroundViewport(sessionId, ref, page, vpOpts);
+  if (vpOpts) {
+    (ref.emulation ??= {}).viewport = {
+      width: vpOpts.width,
+      height: vpOpts.height,
+      ...(vpOpts.deviceScaleFactor !== undefined ? { deviceScaleFactor: vpOpts.deviceScaleFactor } : {}),
+      ...(vpOpts.mobile !== undefined ? { mobile: vpOpts.mobile } : {}),
+    };
+  } else if (ref.emulation?.viewport) {
+    delete ref.emulation.viewport;
+  }
   }
   await host.refreshPageInfo(ref, page);
   if (!guard.alive(ref)) {
@@ -925,7 +965,17 @@ async function closeBuiltinPage(
   ref.builtinPageMeta.delete(page);
   if (ref.page === page) {
     host.clearBuiltinActionBinding(ref);
-    if (!host.repointAppPage(sessionId, ref)) host.resetRef(ref);
+    const nextAgent = [...ref.appPages].find(
+      (p) => !p.isClosed() && ref.builtinPageMeta.get(p)?.owner === "agent",
+    );
+    if (nextAgent) {
+      host.setBuiltinActionPage(sessionId, ref, nextAgent);
+    } else {
+      if (ref.appPages.size === 0) {
+        host.resetRef(ref);
+      }
+      markAgentTabClosed(ref);
+    }
   } else if (ref.page && !ref.page.isClosed()) {
     // 关 tab 可能联动剩余页（opener 关系等）：活动页仍在则做有上限静默。
     await host.settleDomQuiet(ref.page);

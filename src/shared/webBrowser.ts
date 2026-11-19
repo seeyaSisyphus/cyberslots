@@ -29,6 +29,17 @@ export const WEB_VIEWPORT_PRESETS: readonly WebViewportPresetDef[] = [
 /** 窄视口阈值：dock 宽度低于此值时页面呈移动布局，面板提示防「假 bug」批注。 */
 export const WEB_NARROW_VIEWPORT_PX = 768;
 
+/** 内置浏览器 Agent 后台虚拟视口默认尺寸（1080p 桌面基准，独立于受管模式 BUDGET.viewport）。 */
+export const WEB_AGENT_DEFAULT_VIEWPORT = {
+  width: 1920,
+  height: 1080,
+  deviceScaleFactor: 1,
+  mobile: false,
+} as const;
+
+/** 内置浏览器 Agent 标签页在前台围观时的宽屏提醒阈值（低于此宽提示放大或弹窗）。 */
+export const WEB_AGENT_WIDE_VIEWPORT_PX = 1280;
+
 /** URL 归属三态（§6）：工程本地 / 工程环境 / 外部站点。 */
 export type WebUrlOwnership = 'local' | 'env' | 'external';
 

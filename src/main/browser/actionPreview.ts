@@ -29,7 +29,11 @@ export interface ActionPreviewHost {
   readonly sessionInfo?: (
     sessionId: string,
   ) => { engine?: EngineId } | undefined;
-  resolveProbePage(sessionId: string): Promise<Page | undefined>;
+  resolveProbePage(
+    sessionId: string,
+    toolName?: string,
+    args?: Record<string, unknown>,
+  ): Promise<Page | undefined>;
   probeActionSensitive(
     sessionId: string,
     def: BrowserToolDef,
@@ -65,7 +69,7 @@ export async function buildActionPreview(
     preview.sensitive = true;
 
   // 审批路径不建页：只读解析实际动作页；失败时只降级为无截图，不阻断审批。
-  const page = await host.resolveProbePage(sessionId).catch(() => undefined);
+  const page = await host.resolveProbePage(sessionId, def.name, args).catch(() => undefined);
   const ref = page ? host.pages.get(sessionId) : undefined;
   if (ref && page) {
     // 探测窗口内可能有并行 annotate；hide 必须紧贴截图/复用，不能把标注拍进审批卡。

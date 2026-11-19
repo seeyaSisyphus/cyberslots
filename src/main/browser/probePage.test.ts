@@ -10,6 +10,7 @@ import { newPageLedger } from "./pageIdentity";
 import type { PageRef } from "./pageRef";
 import {
   probeContextHost,
+  probeInspectContext,
   probeSensitiveSelector,
   resolveProbePage,
   type ProbePageHost,
@@ -139,5 +140,102 @@ describe("probePage 审批目标与基线", () => {
     await page.goto("https://new.example/");
     await probeSensitiveSelector(page as unknown as Page, "#field");
     expect((page as unknown as Record<symbol, unknown>)[Symbol.for("cs_probe_url")]).toBe("https://new.example/");
+  });
+
+  it("面板展开且无绑定时：navigate_page/matrix 归域或预期新建 agent tab，snapshot 才看用户活动 tab", async () => {
+    const userOnly = [target("user", "user", true, "https://user.example/")];
+    const hUserOnly = hostWith(builtinHost(userOnly, true));
+    await expect(probeInspectContext(hUserOnly, "s1", "navigate_page", { url: "https://a.test" })).resolves.toMatchObject({
+      hadPage: false,
+      expectCreateAgent: true,
+    });
+    expect(hUserOnly.syncBuiltinPage).not.toHaveBeenCalled();
+
+    const both = [
+      target("user", "user", true, "https://user.example/"),
+      target("agent", "agent", false, "https://agent.example/"),
+    ];
+    const hBoth = hostWith(builtinHost(both, true));
+    await expect(
+      probeInspectContext(hBoth, "s1", "verify_page", { checks: [], matrix: [{ width: 390, height: 844 }] }),
+    ).resolves.toMatchObject({
+      host: "agent.example",
+      builtinTargetId: "target-agent",
+      builtinTarget: { tabId: "agent", owner: "agent" },
+    });
+    await expect(probeInspectContext(hBoth, "s1", "snapshot", {})).resolves.toMatchObject({
+      host: "user.example",
+      builtinTargetId: "target-user",
+      builtinTarget: { tabId: "user", owner: "user" },
+    });
+  });
+
+  it("userTabExplicit=true 绑定用户 tab 后即使面板隐藏也保持 sticky，不降级切回 agent tab", async () => {
+    const targets = [
+      target("user", "user", true, "https://user.example/"),
+      target("agent", "agent", false, "https://agent.example/"),
+    ];
+    const host = hostWith(builtinHost(targets, false));
+    const bucket = ref();
+    bucket.userTabExplicit = true;
+    const userPage = new FakePage("user", { url: "https://user.example/" }) as unknown as Page;
+    bucket.page = userPage;
+    bucket.builtinPageMeta.set(userPage, {
+      targetId: "target-user",
+      tabId: "user",
+      epoch: 1,
+      owner: "user",
+      active: true,
+      url: "https://user.example/",
+      title: "user",
+    });
+    host.pages.set("s1", bucket);
+
+    await expect(resolveProbePage(host, "s1")).resolves.toBe(userPage);
+    await expect(probeInspectContext(host, "s1", "get_console", {})).resolves.toMatchObject({
+      page: userPage,
+      builtinTargetId: "target-user",
+    });
+  });
+
+  it("agentTabs=true 时缺失 builtinPageMeta 或 targets=[] 瞬态不放行旧 ref.page，始终走 planBuiltinTarget 与身份校验", async () => {
+    const targets = [
+      target("user", "user", true, "https://user.example/"),
+      target("agent", "agent", false, "https://agent.example/"),
+    ];
+    const host = hostWith(builtinHost(targets, false));
+    const bucket = ref();
+    const unverifiedPage = new FakePage("unverified", { url: "https://stale.example/" }) as unknown as Page;
+    bucket.page = unverifiedPage;
+    // 未登记 builtinPageMeta：禁止短路返回 unverifiedPage
+    host.pages.set("s1", bucket);
+
+    await expect(probeInspectContext(host, "s1", "get_console", {})).resolves.toMatchObject({
+      host: "agent.example",
+      builtinTargetId: "target-agent",
+      builtinTarget: { tabId: "agent", owner: "agent", epoch: 1 },
+    });
+    await resolveProbePage(host, "s1", "get_console", {});
+    expect(host.syncBuiltinPage).toHaveBeenCalledWith("s1", bucket, "target-agent");
+
+    // 组销毁瞬态 targets=[] 且旧 page.isClosed() 尚未翻转：不得复用旧 boundMeta
+    bucket.builtinPageMeta.set(unverifiedPage, {
+      targetId: "target-agent",
+      tabId: "agent",
+      epoch: 1,
+      owner: "agent",
+      active: false,
+      url: "https://agent.example/",
+      title: "agent",
+    });
+    const emptyHost = hostWith(builtinHost([], true));
+    emptyHost.pages.set("s1", bucket);
+    await expect(probeInspectContext(emptyHost, "s1", "get_console", {})).resolves.toEqual({
+      host: "",
+      origin: "",
+      hadPage: false,
+      expectCreateAgent: true,
+    });
+    await expect(resolveProbePage(emptyHost, "s1", "get_console", {})).resolves.toBeUndefined();
   });
 });

@@ -12,7 +12,13 @@
 import type { Page } from "playwright-core";
 
 import { livePageOf } from "./actionScope";
-import { isBuiltinHost, selectBuiltinActionTarget, type BrowserHostLike } from "./hostTypes";
+import {
+  isAgentTabClosed,
+  planBuiltinTarget,
+  type BuiltinTargetIdentity,
+  type BuiltinTargetPlan,
+} from "./builtinTargetPlan";
+import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
 import type { PageLedger } from "./pageIdentity";
 import type { PageRef } from "./pageRef";
 import { isSensitiveTarget, type BrowserToolDef } from "./policy";
@@ -24,6 +30,7 @@ export interface ProbePageHost {
   readonly host: BrowserHostLike;
   readonly pages: Map<string, PageRef>;
   readonly ledger: PageLedger;
+  readonly settings?: { get(): { browserUse: { agentTabs?: boolean } } };
   refFor(sessionId: string): PageRef;
   context(): { pages(): Page[] };
   syncBuiltinPage(
@@ -35,35 +42,82 @@ export interface ProbePageHost {
   pageActionPending?(page: Page, exceptSessionId?: string): boolean;
 }
 
-/** 与 sessionPage 同源：面板隐藏且绑定的是用户 tab 时，实际动作会切到 agent 后台页。 */
-function hiddenBuiltinUserPage(host: ProbePageHost, sessionId: string, page: Page): boolean {
-  if (!isBuiltinHost(host.host) || host.host.agentViewReady(sessionId)) return false;
-  return host.pages.get(sessionId)?.builtinPageMeta.get(page)?.owner === "user";
+function hostnameOfUrl(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function planProbeBuiltin(
+  host: ProbePageHost,
+  sessionId: string,
+  toolName?: string,
+  args?: Record<string, unknown>,
+): {
+  ref: PageRef | undefined;
+  live: Page | undefined;
+  legacyUnboundLive: boolean;
+  plan: BuiltinTargetPlan;
+} | undefined {
+  if (!isBuiltinHost(host.host)) return undefined;
+  const ref = host.pages.get(sessionId);
+  const live = livePageOf(ref?.page);
+  const boundMeta = live ? ref?.builtinPageMeta.get(live) : undefined;
+  const agentTabs = host.settings?.get().browserUse.agentTabs ?? true;
+  const targets = host.host.agentListTabs(sessionId);
+  const plan = planBuiltinTarget({
+    agentTabs,
+    toolName,
+    args,
+    viewReady: host.host.agentViewReady(sessionId),
+    targets,
+    boundMeta,
+    boundUrl: live ? live.url() : undefined,
+    userTabExplicit: ref?.userTabExplicit,
+    agentTabClosed: isAgentTabClosed(ref),
+  });
+  return {
+    ref,
+    live,
+    // 与执行段 browserBuiltinPages.ts 同源：宿主未暴露目标集且桶内已有活页、无 meta 时
+    // 没有任何 (epoch, tabId, targetId) 身份可复核 → 沿用该页（旧单页兼容路径）。
+    legacyUnboundLive: targets.length === 0 && !!live && !boundMeta,
+    plan,
+  };
 }
 
 /**
  * 审批前只读解析「将要使用的现有页」：绝不 claim / newPage / 新建 tab。
- * - builtin：`agentListTabs` 的 active/first target → `syncBuiltinPage`（只绑定已有 tab）；
+ * - builtin：`planBuiltinTarget` 解析现有目标 → `syncBuiltinPage`（只绑定已有 tab）；
  * - managed/everyday：`context().pages()` 首个未认领页（everyday 只认空白页）。
  * 这是 C6「审批路径不建页」与敏感探测的共同前提：解析只读，执行段才认领。
  */
 export async function resolveProbePage(
   host: ProbePageHost,
   sessionId: string,
+  toolName?: string,
+  args?: Record<string, unknown>,
 ): Promise<Page | undefined> {
+  const builtin = planProbeBuiltin(host, sessionId, toolName, args);
+  if (builtin) {
+    const { ref, live, legacyUnboundLive, plan } = builtin;
+    if (legacyUnboundLive && live) return live;
+    if (plan.kind === "existing") {
+      if (plan.reuseBound && live) return live;
+      const bound = await host.syncBuiltinPage(
+        sessionId,
+        ref ?? host.refFor(sessionId),
+        plan.target.targetId,
+      );
+      return livePageOf(bound);
+    }
+    return undefined;
+  }
   const ref = host.pages.get(sessionId);
   const live = livePageOf(ref?.page);
-  if (live && !hiddenBuiltinUserPage(host, sessionId, live)) return live;
-  if (isBuiltinHost(host.host)) {
-    const target = selectBuiltinActionTarget(host.host, sessionId);
-    if (!target) return undefined;
-    const bound = await host.syncBuiltinPage(
-      sessionId,
-      ref ?? host.refFor(sessionId),
-      target.targetId,
-    );
-    return livePageOf(bound);
-  }
+  if (live) return live;
   try {
     for (const p of host.context().pages()) {
       if (p.isClosed() || host.pageActionPending?.(p, sessionId)) continue;
@@ -84,6 +138,8 @@ export interface InspectContextSnapshot {
   origin: string;
   hadPage: boolean;
   builtinTargetId?: string;
+  builtinTarget?: BuiltinTargetIdentity;
+  expectCreateAgent?: boolean;
 }
 
 /** 只读快照 inspect 动作将作用的目标页与规范化 origin（不建桶、不建页、不绑定新 tab）。 */
@@ -107,8 +163,35 @@ export async function probeInspectContext(
       }
       return { page: covPage, host: h, origin: originKeyOfUrl(url), hadPage: true };
     }
+    const builtin = planProbeBuiltin(host, sessionId, toolName, args);
+    if (builtin) {
+      const { live, legacyUnboundLive, plan } = builtin;
+      if (legacyUnboundLive && live) {
+        const url = live.url();
+        return { page: live, host: hostnameOfUrl(url), origin: originKeyOfUrl(url), hadPage: true };
+      }
+      if (plan.kind === "existing") {
+        const page = plan.reuseBound ? live : undefined;
+        const url = page ? page.url() : plan.target.url;
+        const target: BuiltinTargetIdentity = page
+          ? { ...plan.target, url, origin: originKeyOfUrl(url) }
+          : plan.target;
+        return {
+          ...(page ? { page } : {}),
+          host: hostnameOfUrl(url),
+          origin: target.origin,
+          hadPage: true,
+          builtinTargetId: target.targetId,
+          builtinTarget: target,
+        };
+      }
+      if (plan.kind === "createAgent") {
+        return { host: "", origin: "", hadPage: false, expectCreateAgent: true };
+      }
+      return { host: "", origin: "", hadPage: false };
+    }
     const page = livePageOf(ref?.page);
-    if (page && !hiddenBuiltinUserPage(host, sessionId, page)) {
+    if (page) {
       const url = page.url();
       let h = "";
       try {
@@ -118,24 +201,8 @@ export async function probeInspectContext(
       }
       return { page, host: h, origin: originKeyOfUrl(url), hadPage: true };
     }
-    if (isBuiltinHost(host.host)) {
-      const target = selectBuiltinActionTarget(host.host, sessionId);
-      if (!target) return { host: "", origin: "", hadPage: false };
-      let h = "";
-      try {
-        h = new URL(target.url).hostname.toLowerCase();
-      } catch {
-        /* non-url */
-      }
-      return {
-        host: h,
-        origin: originKeyOfUrl(target.url),
-        hadPage: true,
-        builtinTargetId: target.targetId,
-      };
-    }
     if (!host.pages.has(sessionId)) {
-      const probe = await resolveProbePage(host, sessionId);
+      const probe = await resolveProbePage(host, sessionId, toolName, args);
       if (probe) {
         const url = probe.url();
         let h = "";
@@ -157,8 +224,10 @@ export async function probeInspectContext(
 export async function probeContextHost(
   host: ProbePageHost,
   sessionId: string,
+  toolName?: string,
+  args?: Record<string, unknown>,
 ): Promise<string> {
-  return (await probeInspectContext(host, sessionId)).host;
+  return (await probeInspectContext(host, sessionId, toolName, args)).host;
 }
 
 /** 敏感字段探测（对指定页）：取元素属性快照走 isSensitiveTarget，失败不强求。 */
@@ -188,7 +257,12 @@ export async function probeSensitiveSelector(page: Page, selector: string): Prom
 
 /** 审批前敏感目标判定所需的宿主面（实际 selector 探测复用宿主只读解析）。 */
 export interface ActionSensitiveHost extends ProbePageHost {
-  probeSensitive(sessionId: string, selector: string): Promise<boolean>;
+  probeSensitive(
+    sessionId: string,
+    selector: string,
+    toolName?: string,
+    args?: Record<string, unknown>,
+  ): Promise<boolean>;
 }
 
 /** fill/fill_form 的审批前敏感目标判定：uid 读现有桶，selector 走只读页面探测。 */
@@ -205,7 +279,7 @@ export async function probeActionSensitive(
     if (
       typeof args.selector === "string" &&
       args.selector &&
-      (await host.probeSensitive(sessionId, args.selector))
+      (await host.probeSensitive(sessionId, args.selector, def.name, args))
     )
       return true;
   }
@@ -219,7 +293,7 @@ export async function probeActionSensitive(
       if (
         typeof field?.selector === "string" &&
         field.selector &&
-        (await host.probeSensitive(sessionId, field.selector))
+        (await host.probeSensitive(sessionId, field.selector, def.name, args))
       )
         return true;
     }

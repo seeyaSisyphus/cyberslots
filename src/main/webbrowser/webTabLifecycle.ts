@@ -33,6 +33,7 @@ export interface WebTabLifecycleHost {
   buildView: (g: WebGroup, tab: WebTab, initDebugger?: boolean) => WebContentsView;
   loadTabUrl: (g: WebGroup, tab: WebTab, rawUrl: string, manualInput?: boolean) => void;
   applyViewport: (g: WebGroup) => void;
+  reapplyTabAgentViewport?: (g: WebGroup, tab: WebTab) => void;
   fitPopup: (g: WebGroup) => void;
   ensureDebugger: (g: WebGroup, tab: WebTab) => Promise<Electron.Debugger>;
   captureFlags: (tab: WebTab) => CaptureFlags;
@@ -127,6 +128,9 @@ export function activateTabImpl(h: WebTabLifecycleHost, sessionId: string, tabId
     unmountTabImpl(h, g, prev);
   }
   g.activeTabId = tab.id;
+  if (prev && prev.id !== tab.id && (prev.owner === 'agent' || prev.agentViewport)) {
+    h.reapplyTabAgentViewport?.(g, prev);
+  }
   tab.lastActiveAt = Date.now();
   if (tab.frozen) {
     tab.frozen = false;
@@ -232,7 +236,7 @@ export function mountTabImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab): 
   } else {
     g.visible = false;
   }
-  view.webContents.setBackgroundThrottling(!tab.keepAlive);
+  view.webContents.setBackgroundThrottling(!(tab.keepAlive || tab.owner === 'agent'));
   h.applyViewport(g);
 }
 
@@ -244,7 +248,7 @@ function unmountTabImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab): void 
   const popupHost = g.popped && g.popup && !g.popup.isDestroyed() ? g.popup : null;
   const mainHost = mainWin && !mainWin.isDestroyed() ? mainWin : null;
   const host = popupHost ?? mainHost;
-  if (tab.keepAlive && host && !view.webContents.isDestroyed()) {
+  if ((tab.keepAlive || tab.owner === 'agent') && host && !view.webContents.isDestroyed()) {
     try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
     try { if (mainWin && !mainWin.isDestroyed()) mainWin.contentView.removeChildView(view); } catch { /* noop */ }
     try {
@@ -260,7 +264,7 @@ function unmountTabImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab): void 
   }
   try { if (mainWin && !mainWin.isDestroyed()) mainWin.contentView.removeChildView(view); } catch { /* noop */ }
   try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
-  view.webContents.setBackgroundThrottling(!tab.keepAlive);
+  view.webContents.setBackgroundThrottling(!(tab.keepAlive || tab.owner === 'agent'));
   tab.zeroMounted = false;
 }
 

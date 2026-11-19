@@ -283,5 +283,13 @@ describe("screenshotTool — execution", () => {
     expect(parsed.errorCode).toBe("INVALID_CLIP");
     expect(parsed.error).toContain("视口 0×0");
     expect(parsed.error).toContain("micro-app");
+
+    const oversizeHost: TakeScreenshotHost = {
+      ...host,
+      captureJpeg: vi.fn(async () => undefined),
+    };
+    const oversize = await runTakeScreenshotTool(oversizeHost, ref, page, {});
+    expect(oversize.isError).toBe(true);
+    expect(oversize.content[0]?.type === "text" ? oversize.content[0].text : "").toContain("SCREENSHOT_TOO_LARGE");
   });
 });

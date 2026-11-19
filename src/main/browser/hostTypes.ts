@@ -123,8 +123,8 @@ export async function agentNewTabWithCleanup(
   return raced;
 }
 
-/** builtin 动作目标选择单一真源：可见时用活动 tab；隐藏时只用 agent 后台 tab，
- *  与 ensureBuiltinBackgroundPage / 审批前只读探测共用，避免审批归域到用户另一站点。 */
+/** builtin 动作目标基础选择辅助（按视图可见性挑活动或后台 agent tab）。
+ *  完整动作意图分流与绑定决策统一集中在 builtinTargetPlan.ts。 */
 export function selectBuiltinActionTarget(
   host: BuiltinBrowserHostLike,
   sessionId: string,

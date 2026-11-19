@@ -76,8 +76,9 @@ function view(overrides: Partial<WebViewState> = {}): WebViewState {
 
 const roots: Root[] = [];
 const setBounds = vi.fn(async (_sessionId: string, _rect: unknown): Promise<void> => undefined);
+const popToggle = vi.fn(async (): Promise<void> => undefined);
 
-async function mount(overrides: Partial<WebViewState> = {}): Promise<void> {
+async function mount(overrides: Partial<WebViewState> = {}, width = 420): Promise<void> {
   await act(async () => {
     useChatStore.setState({
       settings: { language: 'zh', browser: { tabLimit: 8 } } as unknown as AppSettings,
@@ -91,7 +92,7 @@ async function mount(overrides: Partial<WebViewState> = {}): Promise<void> {
   const root = createRoot(host);
   roots.push(root);
   await act(async () => {
-    root.render(<WebBrowserPanel sessionId={SID} meta={meta} width={420} />);
+    root.render(<WebBrowserPanel sessionId={SID} meta={meta} width={width} />);
   });
   // 让 rAF 逐帧上报跑一拍。
   await act(async () => {
@@ -107,9 +108,11 @@ function lastBoundsArg(): unknown {
 beforeEach(() => {
   vi.stubGlobal('ResizeObserver', FakeResizeObserver);
   setBounds.mockClear();
+  popToggle.mockClear();
   window.cyberslots = {
     ...window.cyberslots,
     webSetBounds: setBounds,
+    webPopToggle: popToggle,
     webRecordSnapshot: vi.fn(async () => ({ sessionId: SID, tabId: 'tab-1', steps: [], active: false, paused: false, startedAt: 0 })),
     webChromeHistory: vi.fn(async () => []),
     webBookmarkList: vi.fn(async () => []),
@@ -128,7 +131,7 @@ afterEach(async () => {
   act(() => useAirspaceStore.getState().clear());
   setBounds.mockClear();
   vi.unstubAllGlobals();
-  useChatStore.setState({ activeSessionId: null, webViews: {}, rightPanels: {} });
+  useChatStore.setState({ activeSessionId: null, webViews: {}, rightPanels: {}, dockFocus: false });
 });
 
 describe('WebBrowserPanel airspace 隐藏链', () => {
@@ -250,5 +253,42 @@ describe('WebBrowserPanel airspace 隐藏链', () => {
     expect(src).not.toContain('legacyHiddenChain');
     expect(src).not.toContain('dockMenusOpen');
     expect(src).not.toContain('acceptCompareOpen');
+  });
+
+  it('Agent 标签页在 <1280px 侧栏前台围观时提示后台 1080p 与一键放大/弹出，>=1280px 隐藏', async () => {
+    const agentTab = {
+      id: 'tab-agent',
+      title: 'Agent',
+      url: 'http://127.0.0.1:5173/',
+      frozen: false,
+      keepAlive: true,
+      owner: 'agent' as const,
+      sessionId: SID,
+    };
+    await mount({ tabs: [agentTab], activeTabId: 'tab-agent', narrowViewport: false }, 800);
+    const hint = document.querySelector<HTMLElement>('[data-agent-narrow-hint]');
+    expect(hint).toBeTruthy();
+    expect(hint?.textContent).toContain('800px');
+
+    const btns = Array.from(hint!.querySelectorAll('button'));
+    expect(btns.map((b) => b.textContent)).toEqual([translate('dockFocusOn'), translate('webPopOut')]);
+    await act(async () => {
+      btns[0]!.click();
+    });
+    expect(useChatStore.getState().dockFocus).toBe(true);
+    // 已进入 dockFocus 时隐藏冗余「放大」按钮，保留「弹出到独立窗口」
+    const buttonsInFocus = Array.from(document.querySelectorAll('[data-agent-narrow-hint] button'));
+    expect(buttonsInFocus.map((b) => b.textContent)).toEqual([translate('webPopOut')]);
+    await act(async () => {
+      (buttonsInFocus[0] as HTMLButtonElement).click();
+    });
+    expect(popToggle).toHaveBeenCalledWith(SID, expect.any(String));
+
+    // >=1280px 时不再显示 Agent 窄侧栏提示
+    await act(async () => {
+      for (const r of roots.splice(0)) r.unmount();
+    });
+    await mount({ tabs: [agentTab], activeTabId: 'tab-agent', narrowViewport: false }, 1360);
+    expect(document.querySelector('[data-agent-narrow-hint]')).toBeNull();
   });
 });

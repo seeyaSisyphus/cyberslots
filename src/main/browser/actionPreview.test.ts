@@ -6,8 +6,12 @@ import { describe, expect, it, vi } from "vitest";
 
 import { buildActionPreview, type ActionPreviewHost } from "./actionPreview";
 import { FakePage } from "./__fixtures__/fakePage";
+import { newPageLedger } from "./pageIdentity";
 import type { PageRef } from "./pageRef";
+import { getPageCdp as getRuntimePageCdp, type PageRuntimeHost } from "./pageRuntime";
 import { BROWSER_TOOLS } from "./policy";
+import { BrowserScreenshot } from "./screenshot";
+import { SessionGate } from "./sessionGate";
 import { UidRegistry } from "./snapshot";
 
 function ref(page: Page): PageRef {
@@ -32,27 +36,68 @@ function ref(page: Page): PageRef {
 }
 
 describe("buildActionPreview", () => {
-  it("绑定页与动作页不同：不复用也不覆盖旧缓存，只展示本次正确截图", async () => {
-    const userPage = new FakePage("user") as unknown as Page;
-    const agentPage = new FakePage("agent") as unknown as Page;
-    const bucket = ref(userPage);
-    const captureJpeg = vi.fn(async () => "fresh");
+  it("绑定页与动作页不同：即使经过真实 BrowserScreenshot + getRuntimePageCdp 守卫，也能用临时 CDP 采集探测目标页截图", async () => {
+    const userPage = new FakePage("user", { url: "https://user.example/" });
+    const agentPage = new FakePage("agent", { url: "https://agent.example/" });
+    const detachSpy = vi.fn(async () => undefined);
+    agentPage.ctx = {
+      newCDPSession: async () => ({
+        send: async (method: string) =>
+          method === "Page.captureScreenshot"
+            ? { data: Buffer.from("agent-preview-jpeg").toString("base64") }
+            : {},
+        detach: detachSpy,
+      }),
+    };
+    const bucket = ref(userPage as unknown as Page);
+    bucket.appPages.add(userPage as unknown as Page);
+    bucket.appPages.add(agentPage as unknown as Page);
+    bucket.builtinPageMeta.set(agentPage as unknown as Page, {
+      targetId: "agent",
+      tabId: "tab-agent",
+      epoch: 1,
+      owner: "agent",
+      active: false,
+      visible: false,
+      url: "https://agent.example/",
+      title: "Agent",
+    });
+
+    const pages = new Map<string, PageRef>([["s1", bucket]]);
+    const ledger = newPageLedger("test");
+    ledger.bind(userPage as unknown as Page, { origin: "builtin", ownsPage: false, owner: "s1" });
+    ledger.bind(agentPage as unknown as Page, { origin: "builtin", ownsPage: true, owner: "s1" });
+    const sessionGate = new SessionGate();
+    const runtimeHost: PageRuntimeHost = {
+      pages,
+      ledger,
+      sessionGate,
+      focusSessionId: "s1",
+      pushState: () => undefined,
+    };
+    const realShot = new BrowserScreenshot({
+      getPageCdp: (r, p) => getRuntimePageCdp(runtimeHost, r, p),
+      readImageSize: () => ({ width: 1920, height: 1080 }),
+      isCurrent: (r, p) => [...pages.values()].includes(r) && r.page === p && !p.isClosed(),
+    });
+    const resolveProbePage = vi.fn(async () => agentPage as unknown as Page);
     const host: ActionPreviewHost = {
-      pages: new Map([["s1", bucket]]),
+      pages,
       screencasts: new Map(),
       sessionInfo: undefined,
-      resolveProbePage: async () => agentPage,
+      resolveProbePage,
       probeActionSensitive: async () => false,
-      captureJpeg,
+      captureJpeg: (r, p) => realShot.captureJpeg(r, p),
       builtinWebBrowser: () => undefined,
       builtinTabIdForPage: async () => undefined,
     };
     const def = BROWSER_TOOLS.find((tool) => tool.name === "click")!;
 
     const preview = await buildActionPreview(host, def, { uid: 1 }, "summary", "s1");
-    expect(preview.previewImage).toBe("data:image/jpeg;base64,fresh");
+    expect(resolveProbePage).toHaveBeenCalledWith("s1", "click", { uid: 1 });
+    expect(preview.previewImage).toBe(`data:image/jpeg;base64,${Buffer.from("agent-preview-jpeg").toString("base64")}`);
     expect(bucket.screenshot).toBe("data:image/jpeg;base64,old");
-    expect(captureJpeg).toHaveBeenCalledWith(bucket, agentPage);
+    expect(detachSpy).toHaveBeenCalledTimes(1);
   });
 
   it("目标解析失败退化为无截图，不阻断审批卡", async () => {

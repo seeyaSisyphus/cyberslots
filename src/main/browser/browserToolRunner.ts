@@ -16,6 +16,7 @@ import {
 import { isIncludeSnapshotRequested } from "./actionDeltaHeader";
 import type { BrowserScreencast } from "./browserScreencast";
 import type { ClickUidOptions } from "./browserDomTools";
+import { sameBuiltinTargetIdentity } from "./builtinTargetPlan";
 import { runGetCssStylesTool } from "./cssStylesTool";
 import { buildDomProbeScript, redactDomProbeResult } from "./domProbe";
 import { settleDomQuiet } from "./domQuiet";
@@ -127,7 +128,11 @@ export interface BrowserToolRunHost {
     execution: ExecutionContext,
     guard?: PageExecutionGuard,
   ) => Promise<PageToolResult>;
-  sessionPage: (sessionId: string, ref: PageRef) => Promise<Page>;
+  sessionPage: (
+    sessionId: string,
+    ref: PageRef,
+    intent?: { toolName?: string; args?: Record<string, unknown> },
+  ) => Promise<Page>;
   snapshotResilient: (
     sessionId: string,
     ref: PageRef,
@@ -455,7 +460,7 @@ async function runBrowserToolBodyDispatch(
       },
     );
   }
-  const page = await h.sessionPage(sessionId, ref);
+  const page = await h.sessionPage(sessionId, ref, { toolName: def.name, args });
   if (stale()) return textResult("会话已回收或回合已结束，动作未执行", true);
   if (
     expectedPage &&
@@ -464,6 +469,22 @@ async function runBrowserToolBodyDispatch(
       h.pages.get(sessionId)?.page !== expectedPage)
   )
     return textResult(approvalPageChangedText(def.name), true);
+  if (execution.expectedBuiltinTarget) {
+    const meta = ref.builtinPageMeta.get(page);
+    const liveIdentity = meta
+      ? {
+          epoch: meta.epoch,
+          tabId: meta.tabId,
+          targetId: meta.targetId,
+          owner: meta.owner,
+          url: page.url(),
+          origin: originKeyOfUrl(page.url()),
+        }
+      : undefined;
+    if (!sameBuiltinTargetIdentity(liveIdentity, execution.expectedBuiltinTarget)) {
+      return textResult(approvalPageChangedText(def.name), true);
+    }
+  }
   if (
     def.tier === "inspect" &&
     execution.expectedInspectOrigin !== undefined &&
@@ -831,6 +852,12 @@ async function runBrowserToolBodyDispatch(
           ...(deviceScaleFactor !== undefined ? { deviceScaleFactor } : {}),
           ...(mobile !== undefined ? { mobile } : {}),
         });
+        (ref.emulation ??= {}).viewport = {
+          width,
+          height,
+          ...(deviceScaleFactor !== undefined ? { deviceScaleFactor } : {}),
+          ...(mobile !== undefined ? { mobile } : {}),
+        };
       } catch (err) {
         return textResult(
           JSON.stringify({

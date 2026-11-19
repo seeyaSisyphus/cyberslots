@@ -273,6 +273,71 @@ describe("runVerifyPageTool 全量能力与守卫", () => {
       mobile: false,
     });
   });
+
+  it("非 matrix verify_page 附带当前视口证据，且 builtin agent matrix 无既有仿真时不清回窄窗口而是清覆写/按前后台恢复", async () => {
+    const { dom, page } = makeDomBackedPage(`<div>Desktop</div>`);
+    Object.defineProperty(dom.window, "innerWidth", { value: 1920, configurable: true });
+    Object.defineProperty(dom.window, "innerHeight", { value: 1080, configurable: true });
+    (page as unknown as { viewportSize: unknown }).viewportSize = () => ({ width: 1920, height: 1080 });
+    const cdpSend = vi.fn(async () => ({}));
+    const setPageViewport = vi.fn(async () => undefined);
+    const clearViewportOverride = vi.fn();
+    const applyBuiltinBackgroundViewport = vi.fn();
+    const refBg = makeRef(page, "agent");
+    const hostBg: VerifyToolHost = {
+      cdpSession: vi.fn(async () => ({ send: cdpSend } as unknown as CDPSession)),
+      builtinWebBrowser: () => undefined,
+      builtinTabIdForPage: async () => "tab-1",
+      setPageViewport,
+      clearViewportOverride,
+      isBackgroundAgentPage: () => true,
+      applyBuiltinBackgroundViewport,
+    };
+
+    const singleRes = await runVerifyPageTool(hostBg, "s1", refBg, page, {
+      timeoutMs: 0,
+      checks: [{ kind: "text_present", text: "Desktop" }],
+    });
+    const singleParsed = JSON.parse(singleRes.content[0]?.type === "text" ? singleRes.content[0].text : "{}") as {
+      passed: boolean;
+      viewport?: { width: number; height: number };
+    };
+    expect(singleParsed.passed).toBe(true);
+    expect(singleParsed.viewport).toEqual({ width: 1920, height: 1080, deviceScaleFactor: 1 });
+
+    // 前台未 pinned 的 builtin agent tab 执行 matrix → finally 只清覆写，绝不回写窄 prevPageSize
+    const setPageViewportFg = vi.fn(async () => undefined);
+    const clearViewportOverrideFg = vi.fn();
+    const applyBuiltinBgFg = vi.fn();
+    const cdpSendFg = vi.fn(async () => ({}));
+    const hostFg: VerifyToolHost = {
+      cdpSession: vi.fn(async () => ({ send: cdpSendFg } as unknown as CDPSession)),
+      builtinWebBrowser: () => undefined,
+      builtinTabIdForPage: async () => "tab-1",
+      setPageViewport: setPageViewportFg,
+      clearViewportOverride: clearViewportOverrideFg,
+      isBackgroundAgentPage: () => false,
+      applyBuiltinBackgroundViewport: applyBuiltinBgFg,
+    };
+    await runVerifyPageTool(hostFg, "s1", makeRef(page, "agent"), page, {
+      timeoutMs: 0,
+      checks: [{ kind: "text_present", text: "Desktop" }],
+      matrix: [{ width: 390, height: 844 }],
+    });
+    expect(setPageViewportFg).toHaveBeenCalledTimes(1);
+    expect(clearViewportOverrideFg).toHaveBeenCalledTimes(1);
+    expect(cdpSendFg).toHaveBeenCalledWith("Emulation.clearDeviceMetricsOverride");
+    expect(applyBuiltinBgFg).not.toHaveBeenCalled();
+
+    // 后台 builtin agent tab 执行 matrix → finally 清覆写后恢复 1920x1080 默认后台视口
+    await runVerifyPageTool(hostBg, "s1", refBg, page, {
+      timeoutMs: 0,
+      checks: [{ kind: "text_present", text: "Desktop" }],
+      matrix: [{ width: 390, height: 844 }],
+    });
+    expect(clearViewportOverride).toHaveBeenCalledTimes(1);
+    expect(applyBuiltinBackgroundViewport).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("sourceAttribution 与 recentVerifyFailureContext", () => {

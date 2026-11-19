@@ -8,7 +8,7 @@ import { nativeImage } from 'electron';
 import type { BrowserWindow, WebContentsView } from 'electron';
 import { IPC } from '../../shared/ipc';
 import { cutText } from '../../shared/text';
-import type { WebConsoleEntry, WebNetworkEntry, WebTabOwner } from '../../shared/webBrowser';
+import { WEB_AGENT_DEFAULT_VIEWPORT, type WebConsoleEntry, type WebNetworkEntry, type WebTabOwner } from '../../shared/webBrowser';
 import { log } from '../log/logger';
 import { withTimeout } from '../util/async';
 import { captureFlagsOf, agentNetworkEntries, isTargetExposed, type CaptureFlags } from './captureDebugger';
@@ -59,7 +59,7 @@ export interface AgentViewportOptions {
   pinned?: boolean;
 }
 
-const DEFAULT_AGENT_VIEWPORT = { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false };
+const DEFAULT_AGENT_VIEWPORT = WEB_AGENT_DEFAULT_VIEWPORT;
 const CDP_CAPTURE_TIMEOUT_MS = 4_000;
 const CDP_OFFSCREEN_CAPTURE_TIMEOUT_MS = 3_000;
 const MAX_CAPTURE_PIXELS = 16_777_216;
@@ -749,7 +749,7 @@ export class WebAgentBridgeHost {
     return !!tab?.agentViewport?.pinned;
   }
 
-  /** 清除 emulate / 手动视口覆写：后台 agent tab 回默认 1280×800；前台/用户 tab 取消 deviceEmulation，
+  /** 清除 emulate / 手动视口覆写：后台 agent tab 回默认 1920×1080；前台/用户 tab 取消 deviceEmulation，
    *  返回 true 表示宿主需要重放组视口预设（后台页已就地套默认虚拟视口，返回 false）。 */
   agentClearBackgroundViewport(sessionId: string, tabId: string): boolean {
     const g = this.env.groups.get(sessionId);
@@ -767,11 +767,10 @@ export class WebAgentBridgeHost {
         try { wc.disableDeviceEmulation(); } catch { /* ignore */ }
       }
       clearCdp();
-      return tab.id === g.activeTabId;
+      return this.isTabVisible(g, tab);
     }
     tab.agentViewport = { ...DEFAULT_AGENT_VIEWPORT };
-    const b = tab.view?.getBounds();
-    if (tab.id === g.activeTabId && b && b.width > 0 && b.height > 0) {
+    if (this.isTabVisible(g, tab)) {
       if (wc && !wc.isDestroyed() && wc.getURL()) {
         try { wc.disableDeviceEmulation(); } catch { /* ignore */ }
       }
@@ -782,13 +781,21 @@ export class WebAgentBridgeHost {
     return false;
   }
 
+  /** 前台未 pinned 且处于自适应模式时，解除设备仿真并清除残留的 CDP 视口覆写。 */
+  clearForegroundAgentOverride(tab: WebTab): void {
+    const wc = tab.view?.webContents;
+    if (wc && !wc.isDestroyed() && wc.getURL()) {
+      try { wc.disableDeviceEmulation(); } catch { /* ignore */ }
+    }
+    if (tab.owner === 'agent' && tab.dbg?.isAttached()) {
+      void tab.dbg.sendCommand('Emulation.clearDeviceMetricsOverride').catch(() => undefined);
+    }
+  }
+
   reapplyTabAgentViewport(g: WebGroup, tab: WebTab): void {
     const vp = tab.agentViewport;
     if (!vp) return;
-    if (tab.id === g.activeTabId && !vp.pinned) {
-      const b = tab.view?.getBounds();
-      if (b && b.width > 0 && b.height > 0) return;
-    }
+    if (!vp.pinned && this.isTabVisible(g, tab)) return;
     this.applyTabAgentViewport(g, tab);
   }
 

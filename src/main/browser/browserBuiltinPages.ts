@@ -8,19 +8,23 @@
 
 import type { BrowserContext, CDPSession, Page } from "playwright-core";
 
+import { WEB_AGENT_DEFAULT_VIEWPORT } from "@shared/webBrowser";
 import { log } from "../log/logger";
 import { sleep, withTimeout } from "../util/async";
 import { BUILTIN_CDP_PROBE_TIMEOUT_MS } from "./browserDomTools";
 import {
+  clearAgentTabClosed,
+  isAgentTabClosed,
+  planBuiltinTarget,
+} from "./builtinTargetPlan";
+import {
   agentNewTabWithCleanup,
   isBuiltinHost,
-  selectBuiltinActionTarget,
   type BrowserHostLike,
 } from "./hostTypes";
 import { rebindMockStateOnPageChange, syncSessionMockRoutesToPage } from "./mockTools";
 import type { PageLedger, PageTargetCache } from "./pageIdentity";
 import type { BuiltinPageMeta, PageRef } from "./pageRef";
-import { BUDGET } from "./policy";
 import type { SessionGate } from "./sessionGate";
 
 const APP_ATTACH_WAIT_MS = 5_000;
@@ -30,12 +34,19 @@ const BUILTIN_CDP_DETACH_TIMEOUT_MS = 250;
 /** 内置模式页面解析策略：create = 工具动作可静默建后台页；reuse = 观测旁路只复用已有页。 */
 export type BuiltinBackgroundMode = "create" | "reuse";
 
+export interface BuiltinSessionIntent {
+  toolName?: string;
+  args?: Record<string, unknown>;
+  carryUrl?: string;
+}
+
 export interface BrowserBuiltinPagesHost {
   readonly host: BrowserHostLike;
   readonly pages: Map<string, PageRef>;
   readonly ledger: PageLedger;
   readonly targetCache: PageTargetCache;
   readonly sessionGate: SessionGate;
+  readonly agentTabs: boolean;
   readonly builtinTabEnsureTimeoutMs: number;
   readonly toolTimeoutMs: number;
   getSessionRoot: (sessionId: string) => string;
@@ -60,38 +71,121 @@ export interface BrowserBuiltinPagesHost {
   onPageGone: (sessionId: string, ref: PageRef, page: Page) => void;
 }
 
-/** builtin：可见操作用户活动 tab；不可见改用 agent 后台 tab（零 bounds）。
- *  reuse 只复用已有页，create 才允许建后台页。 */
+/** builtin 目标解析与绑定：统一消费 planBuiltinTarget，支持后台 1080p agent tab 与可见用户 tab 分流。
+ *  reuse 只复用已有页，create 才允许新建 agent tab。 */
 export function builtinSessionPageImpl(
   h: BrowserBuiltinPagesHost,
   sessionId: string,
   ref: PageRef,
   backgroundMode: BuiltinBackgroundMode,
-  carryUrl?: string,
+  intent?: BuiltinSessionIntent,
 ): Promise<Page> {
   if (!ref.creating) {
     const epoch = h.sessionGate.epochOf(sessionId);
     ref.creating = (async () => {
       const host = h.host;
       if (!isBuiltinHost(host)) throw new Error("宿主非内置浏览器模式");
+      const live = ref.page && !ref.page.isClosed() ? ref.page : undefined;
+      const boundMeta = live ? ref.builtinPageMeta.get(live) : undefined;
+      const targets = host.agentListTabs(sessionId);
+      // 宿主未暴露任何目标集（CDP 桥未就绪 / 单页模式）且桶内已有活页、无 meta 时沿用该页：
+      // 此时没有任何 (epoch, tabId, targetId) 身份可复核，任何规划（含 createAgent）都会
+      // 丢掉「面板可见时复用当前活动页」的既有语义 → 保持旧单页兼容路径。
+      if (targets.length === 0 && live && !boundMeta) return live;
+
+      const viewReady = host.agentViewReady(sessionId);
+      const plan = planBuiltinTarget({
+        agentTabs: h.agentTabs,
+        toolName: intent?.toolName,
+        args: intent?.args,
+        viewReady,
+        targets,
+        boundMeta,
+        boundUrl: live ? live.url() : undefined,
+        userTabExplicit: ref.userTabExplicit,
+        agentTabClosed: isAgentTabClosed(ref),
+        backgroundMode,
+      });
+
+      if (plan.kind === "none") {
+        throw new Error("内置浏览器面板未展开，且该会话没有后台页面可观测");
+      }
+
       const root = h.getSessionRoot(sessionId);
-      const result = host.agentViewReady(sessionId)
-        ? { page: await ensureBuiltinVisiblePageImpl(h, sessionId, ref, root) }
-        : await ensureBuiltinBackgroundPageImpl(
-            h,
-            sessionId,
-            ref,
-            root,
-            backgroundMode,
-            carryUrl,
+      const carryUrl =
+        (plan.kind === "existing" || plan.kind === "createAgent" ? plan.carryUrl : undefined) ??
+        intent?.carryUrl;
+      let page: Page | undefined;
+      let createdTabId: string | undefined;
+
+      if (plan.kind === "existing") {
+        if (plan.reuseBound && live) {
+          if (!viewReady && boundMeta?.owner === "user" && ref.userTabExplicit) {
+            const lastVp = host.agentLastKnownViewport?.(sessionId);
+            applyBuiltinBackgroundViewportImpl(h, sessionId, ref, live, {
+              width: lastVp?.width ?? WEB_AGENT_DEFAULT_VIEWPORT.width,
+              height: lastVp?.height ?? WEB_AGENT_DEFAULT_VIEWPORT.height,
+              pinned: true,
+            });
+          }
+          page = live;
+        } else {
+          page = await h.syncBuiltinPage(sessionId, ref, plan.target.targetId);
+          if (!page) {
+            if (backgroundMode === "reuse" || plan.target.owner === "user") {
+              throw new Error(
+                plan.target.owner === "agent"
+                  ? "内置浏览器后台页面接入超时（CDP 桥未暴露该目标）"
+                  : "内置浏览器标签页接入超时（CDP 桥未暴露该目标）",
+              );
+            }
+          } else {
+            if (ref.page !== page) h.setBuiltinActionPage(sessionId, ref, page);
+            const meta = ref.builtinPageMeta.get(page);
+            if (meta?.owner === "agent") {
+              applyBuiltinBackgroundViewportImpl(h, sessionId, ref, page);
+              await carryBuiltinBackgroundUrlImpl(h, sessionId, ref, page, carryUrl);
+            }
+          }
+        }
+      } else if (plan.kind === "legacyVisible") {
+        page = await ensureBuiltinVisiblePageImpl(h, sessionId, ref, root);
+        if (ref.page !== page) h.setBuiltinActionPage(sessionId, ref, page);
+      }
+
+      if (!page) {
+        const created = await agentNewTabWithCleanup(
+          host,
+          sessionId,
+          root,
+          h.builtinTabEnsureTimeoutMs,
+          "内置浏览器后台标签页创建超时（agentNewTab 未在预算内返回）",
+        );
+        if (!created) {
+          throw new Error(
+            "内置浏览器后台标签页创建失败（标签页数量已达上限或页面初始化失败）",
           );
+        }
+        createdTabId = created.tabId;
+        page = await h.syncBuiltinPage(sessionId, ref, created.targetId);
+        if (!page) {
+          await host.agentCloseTab(sessionId, created.tabId);
+          throw new Error("内置浏览器后台标签页接入超时（CDP 桥未暴露该目标）");
+        }
+        if (ref.page !== page) h.setBuiltinActionPage(sessionId, ref, page);
+        applyBuiltinBackgroundViewportImpl(h, sessionId, ref, page);
+        await carryBuiltinBackgroundUrlImpl(h, sessionId, ref, page, carryUrl);
+        log.info("browser", "builtin background page ready", { sessionId, reused: false });
+      } else if (plan.kind === "existing" && !plan.reuseBound && ref.builtinPageMeta.get(page)?.owner === "agent") {
+        log.info("browser", "builtin background page ready", { sessionId, reused: true });
+      }
+
       if (!h.sessionCurrent(sessionId, ref, epoch)) {
         // 只回收本 attempt 新建的 tab，绝不清掉新回合已经接管的 tab。
-        if (result.createdTabId)
-          await host.agentCloseTab(sessionId, result.createdTabId);
+        if (createdTabId) await host.agentCloseTab(sessionId, createdTabId);
         throw h.staleSessionError();
       }
-      return result.page;
+      return page;
     })().finally(() => {
       ref.creating = undefined;
     });
@@ -117,58 +211,6 @@ async function ensureBuiltinVisiblePageImpl(
   const page = await h.syncBuiltinPage(sessionId, ref, ensured.targetId);
   if (page) return page;
   throw new Error("内置浏览器标签页接入超时（CDP 桥未暴露该目标）");
-}
-
-/**
- * 面板不可见路径：复用/新建 agent 后台 tab（零 bounds 保活，不打断用户）。
- * create = 工具执行，可静默建页；reuse = 观测旁路，只跟随已有后台页。
- * carryUrl = 面板中途收起时的原可见页 URL：新后台页仍是空白时带过去续跑。
- */
-async function ensureBuiltinBackgroundPageImpl(
-  h: BrowserBuiltinPagesHost,
-  sessionId: string,
-  ref: PageRef,
-  root: string,
-  mode: BuiltinBackgroundMode,
-  carryUrl?: string,
-): Promise<{ page: Page; createdTabId?: string }> {
-  const host = h.host;
-  if (!isBuiltinHost(host)) throw new Error("宿主非内置浏览器模式");
-  const existing = selectBuiltinActionTarget(host, sessionId);
-  let page: Page | undefined;
-  let createdTabId: string | undefined;
-  let reused = false;
-  if (existing) {
-    page = await h.syncBuiltinPage(sessionId, ref, existing.targetId);
-    if (page) reused = true;
-    else if (mode === "reuse")
-      throw new Error("内置浏览器后台页面接入超时（CDP 桥未暴露该目标）");
-  } else if (mode === "reuse") {
-    throw new Error("内置浏览器面板未展开，且该会话没有后台页面可观测");
-  }
-  if (!page) {
-    const created = await agentNewTabWithCleanup(
-      host,
-      sessionId,
-      root,
-      h.builtinTabEnsureTimeoutMs,
-      "内置浏览器后台标签页创建超时（agentNewTab 未在预算内返回）",
-    );
-    if (!created)
-      throw new Error(
-        "内置浏览器后台标签页创建失败（标签页数量已达上限或页面初始化失败）",
-      );
-    createdTabId = created.tabId;
-    page = await h.syncBuiltinPage(sessionId, ref, created.targetId);
-    if (!page) {
-      await host.agentCloseTab(sessionId, created.tabId);
-      throw new Error("内置浏览器后台标签页接入超时（CDP 桥未暴露该目标）");
-    }
-  }
-  applyBuiltinBackgroundViewportImpl(h, sessionId, ref, page);
-  await carryBuiltinBackgroundUrlImpl(h, sessionId, ref, page, carryUrl);
-  log.info("browser", "builtin background page ready", { sessionId, reused });
-  return { page, createdTabId };
 }
 
 /** 后台 agent 页判定：内置模式下动作页是 agent tab 且当前不在可视活动位。 */
@@ -207,8 +249,8 @@ export function applyBuiltinBackgroundViewportImpl(
   if (!isBuiltinHost(host)) return;
   const meta = ref.builtinPageMeta.get(page);
   if (!meta) return;
-  const width = opts?.width ?? BUDGET.viewport.width;
-  const height = opts?.height ?? BUDGET.viewport.height;
+  const width = opts?.width ?? WEB_AGENT_DEFAULT_VIEWPORT.width;
+  const height = opts?.height ?? WEB_AGENT_DEFAULT_VIEWPORT.height;
   const hasExtra =
     opts?.deviceScaleFactor !== undefined ||
     opts?.mobile !== undefined ||
@@ -328,7 +370,7 @@ export async function syncBuiltinPageImpl(
   }
   const deadline = Date.now() + APP_ATTACH_WAIT_MS;
   for (;;) {
-    let page = await findBuiltinPageImpl(h, targetId);
+    let page = await findBuiltinPageImpl(h, targetId, ref);
     if (!page) {
       const target = host
         .agentListTabs(sessionId)
@@ -336,7 +378,7 @@ export async function syncBuiltinPageImpl(
       if (target) {
         host.agentMountZeroBounds(sessionId, target.tabId);
         await sleep(APP_ATTACH_POLL_MS);
-        page = await findBuiltinPageImpl(h, targetId);
+        page = await findBuiltinPageImpl(h, targetId, ref);
       }
     }
     if (page) {
@@ -365,11 +407,11 @@ async function syncBuiltinPagesImpl(
     let page =
       existing && !existing.isClosed()
         ? existing
-        : await findBuiltinPageImpl(h, target.targetId);
+        : await findBuiltinPageImpl(h, target.targetId, ref);
     if (!page) {
       host.agentMountZeroBounds(sessionId, target.tabId);
       await sleep(APP_ATTACH_POLL_MS);
-      page = await findBuiltinPageImpl(h, target.targetId);
+      page = await findBuiltinPageImpl(h, target.targetId, ref);
     }
     if (page)
       adoptBuiltinPageImpl(h, sessionId, ref, page, target.targetId, target);
@@ -468,6 +510,7 @@ export function setBuiltinActionPageImpl(
     void rebindMockStateOnPageChange(ref, page);
   }
   clearBuiltinActionBindingImpl(h, ref);
+  clearAgentTabClosed(ref);
   ref.page = page;
   ref.pageUrl = page.url();
   void h.refreshPageInfo(ref, page);
@@ -477,9 +520,10 @@ export function setBuiltinActionPageImpl(
 async function findBuiltinPageImpl(
   h: BrowserBuiltinPagesHost,
   targetId: string,
+  excludeRef?: PageRef,
 ): Promise<Page | undefined> {
   const claimed = new Set<Page>();
-  for (const r of h.pages.values()) if (r.page) claimed.add(r.page);
+  for (const r of h.pages.values()) if (r !== excludeRef && r.page) claimed.add(r.page);
   const cached = h.targetCache.get(targetId) as Page | undefined;
   if (cached) {
     if (!cached.isClosed() && !claimed.has(cached) && (await isPageOperationalImpl(cached))) {

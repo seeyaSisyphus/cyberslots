@@ -16,6 +16,10 @@ import type { SettingsStore } from "../config/settings";
 import { log } from "../log/logger";
 import { actionFailureReceipt, actionOutcomeSuffix, type ActionScope } from "./actionScope";
 import { approvalPageChangedText } from "./browserToolRunner";
+import {
+  sameBuiltinTargetIdentity,
+  type BuiltinTargetIdentity,
+} from "./builtinTargetPlan";
 import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
 import { isMockToolName } from "./mockRouteSpec";
 import { earlyMockToolResult, mockToolErrorText } from "./mockTools";
@@ -87,7 +91,11 @@ export interface BrowserExecuteHost {
     def: BrowserToolDef,
     args: Record<string, unknown>,
   ) => Promise<boolean>;
-  resolveProbePage: (sessionId: string) => Promise<Page | undefined>;
+  resolveProbePage: (
+    sessionId: string,
+    toolName?: string,
+    args?: Record<string, unknown>,
+  ) => Promise<Page | undefined>;
   requestApproval: (
     sessionId: string,
     def: BrowserToolDef,
@@ -228,9 +236,21 @@ export async function executeBrowserToolImpl(
     const sessInfo = h.getSessionInfo(sessionId);
     const autoMode = isAutoApproveMode(sessInfo?.permissionMode, sessInfo?.planMode);
     const isYoloMode = sessInfo?.permissionMode === "yolo" && !sessInfo?.planMode;
-    let retryTarget: { page: Page; url: string } | undefined;
+    let retryTarget:
+      | { page: Page; url: string; builtinTarget?: BuiltinTargetIdentity }
+      | undefined;
     let inspectSnap: InspectContextSnapshot | undefined;
     let usedDevtoolsBypass = false;
+    const captureRetryTarget = async (page: Page) => {
+      const url = page.url();
+      if (!isBuiltinHost(h.host) || !h.inspectContextSnapshot) return { page, url };
+      const snap = await h.inspectContextSnapshot(sessionId, def.name, args).catch(() => undefined);
+      return {
+        page,
+        url,
+        ...(snap?.builtinTarget ? { builtinTarget: snap.builtinTarget } : {}),
+      };
+    };
     const gate = decideGate(
       def,
       args,
@@ -244,6 +264,7 @@ export async function executeBrowserToolImpl(
           ? await h.inspectContextSnapshot(sessionId, def.name, args)
           : { host: await h.inspectContextHost(sessionId), origin: "", hadPage: false };
         if (inspectSnap.hadPage) execution.expectedInspectOrigin = inspectSnap.origin;
+        if (inspectSnap.builtinTarget) execution.expectedBuiltinTarget = inspectSnap.builtinTarget;
       }
       const contextHost = inspectSnap?.host;
       const devtoolsBypass = isDevtoolsWhitelisted(
@@ -291,9 +312,8 @@ export async function executeBrowserToolImpl(
         }
       } else {
         if (def.name === "mock_route" || (sensitive && (def.name === "fill" || def.name === "fill_form"))) {
-          retryTarget = await h.resolveProbePage(sessionId).then((page) =>
-            page ? { page, url: page.url() } : undefined,
-          );
+          const probe = await h.resolveProbePage(sessionId, def.name, args);
+          retryTarget = probe ? await captureRetryTarget(probe) : undefined;
         }
         const approved = await h.requestApproval(
           sessionId,
@@ -311,9 +331,8 @@ export async function executeBrowserToolImpl(
       }
     } else if (def.tier === "write" && autoMode) {
       if (await h.probeActionSensitive(sessionId, def, args)) {
-        retryTarget = await h.resolveProbePage(sessionId).then((page) =>
-          page ? { page, url: page.url() } : undefined,
-        );
+        const probe = await h.resolveProbePage(sessionId, def.name, args);
+        retryTarget = probe ? await captureRetryTarget(probe) : undefined;
         const approved = await h.requestApproval(
           sessionId,
           def,
@@ -331,18 +350,26 @@ export async function executeBrowserToolImpl(
     }
 
     let sensitiveRetried = false;
-    const retryPageCurrent = (page: Page): boolean => {
+    const retryPageCurrent = async (page: Page): Promise<boolean> => {
       const expectedUrl = retryTarget?.url ?? Reflect.get(page, Symbol.for("cs_probe_url"));
+      if (
+        abortCtl.signal.aborted ||
+        h.sessionGate.epochOf(sessionId) !== sessionEpoch ||
+        page.isClosed() ||
+        expectedUrl === undefined ||
+        page.url() !== expectedUrl
+      ) {
+        return false;
+      }
+      const targetIdentity = retryTarget?.builtinTarget;
+      if (targetIdentity && h.inspectContextSnapshot) {
+        const liveSnap = await h
+          .inspectContextSnapshot(sessionId, def.name, args)
+          .catch(() => undefined);
+        return sameBuiltinTargetIdentity(liveSnap?.builtinTarget, targetIdentity);
+      }
       const bound = h.pages.get(sessionId)?.page;
-      const samePage = bound === page || (bound === undefined && def.name === "mock_route");
-      return (
-        !abortCtl.signal.aborted &&
-        h.sessionGate.epochOf(sessionId) === sessionEpoch &&
-        !page.isClosed() &&
-        samePage &&
-        expectedUrl !== undefined &&
-        page.url() === expectedUrl
-      );
+      return bound === page || (bound === undefined && def.name === "mock_route");
     };
 
     while (true) {
@@ -356,7 +383,7 @@ export async function executeBrowserToolImpl(
               h.sessionGate.epochOf(sessionId) !== sessionEpoch
             )
               return textResult("会话已回收或回合已结束，动作未执行", true);
-            if (retryTarget && !retryPageCurrent(retryTarget.page))
+            if (retryTarget && !(await retryPageCurrent(retryTarget.page)))
               return textResult(approvalPageChangedText(def.name), true);
             if (def.tier === "inspect" && inspectSnap) {
               const liveSnap = h.inspectContextSnapshot
@@ -367,28 +394,43 @@ export async function executeBrowserToolImpl(
                   def.name === "code_coverage" && args.action === "stop"
                     ? (h.pages.get(sessionId)?.coverage?.page ?? h.pages.get(sessionId)?.page)
                     : h.pages.get(sessionId)?.page;
+                const builtinMismatch =
+                  inspectSnap.builtinTarget !== undefined &&
+                  !sameBuiltinTargetIdentity(liveSnap?.builtinTarget, inspectSnap.builtinTarget);
+                const nonBuiltinBoundChanged =
+                  inspectSnap.builtinTarget === undefined &&
+                  bound !== undefined &&
+                  bound !== inspectSnap.page;
                 if (
                   inspectSnap.page.isClosed() ||
-                  (bound !== undefined && bound !== inspectSnap.page) ||
+                  nonBuiltinBoundChanged ||
+                  builtinMismatch ||
                   originKeyOfUrl(inspectSnap.page.url()) !== inspectSnap.origin
                 ) {
                   return textResult(approvalPageChangedText(def.name), true);
                 }
               } else if (inspectSnap.hadPage && liveSnap) {
-                if (
-                  !liveSnap.hadPage ||
-                  liveSnap.origin !== inspectSnap.origin ||
-                  (inspectSnap.builtinTargetId &&
-                    liveSnap.builtinTargetId &&
-                    liveSnap.builtinTargetId !== inspectSnap.builtinTargetId)
-                ) {
+                const targetMismatch = inspectSnap.builtinTarget
+                  ? !sameBuiltinTargetIdentity(liveSnap.builtinTarget, inspectSnap.builtinTarget)
+                  : !liveSnap.hadPage ||
+                    liveSnap.origin !== inspectSnap.origin ||
+                    (inspectSnap.builtinTargetId &&
+                      liveSnap.builtinTargetId &&
+                      liveSnap.builtinTargetId !== inspectSnap.builtinTargetId);
+                if (targetMismatch) {
                   return textResult(approvalPageChangedText(def.name), true);
                 }
               } else if (!inspectSnap.hadPage && liveSnap?.hadPage) {
-                if (/^https?:/.test(liveSnap.origin)) {
+                if (
+                  /^https?:/.test(liveSnap.origin) ||
+                  (inspectSnap.expectCreateAgent && liveSnap.builtinTarget?.owner === "user")
+                ) {
                   return textResult(approvalPageChangedText(def.name), true);
                 }
                 execution.expectedInspectOrigin = liveSnap.origin;
+                if (liveSnap.builtinTarget) {
+                  execution.expectedBuiltinTarget = liveSnap.builtinTarget;
+                }
               }
               if (usedDevtoolsBypass) {
                 let currentHost = liveSnap?.host ?? "";
@@ -461,7 +503,7 @@ export async function executeBrowserToolImpl(
           error = "会话已回收或回合已结束，动作未执行";
           return textResult(error, true);
         }
-        if (!retryPageCurrent(err.page)) {
+        if (!(await retryPageCurrent(err.page))) {
           error = "敏感审批前页面已变化，未执行写入；请重新核对后再试";
           return textResult(error, true);
         }
@@ -477,7 +519,7 @@ export async function executeBrowserToolImpl(
           error = denied.error;
           return denied.result;
         }
-        if (!retryPageCurrent(err.page)) {
+        if (!(await retryPageCurrent(err.page))) {
           error =
             abortCtl.signal.aborted ||
             h.sessionGate.epochOf(sessionId) !== sessionEpoch
@@ -486,7 +528,7 @@ export async function executeBrowserToolImpl(
           return textResult(error, true);
         }
         sensitiveApproved = true;
-        retryTarget = { page: err.page, url: err.page.url() };
+        retryTarget = await captureRetryTarget(err.page);
       }
     }
   } catch (err) {

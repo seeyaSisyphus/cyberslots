@@ -6,7 +6,7 @@
 
 import type { CDPSession, Page } from "playwright-core";
 import { isPlainRecord } from "@shared/jsonNarrow";
-import { BUDGET } from "./budget";
+import { WEB_AGENT_DEFAULT_VIEWPORT } from "@shared/webBrowser";
 import type { PageRef } from "./pageRef";
 import type { BrowserToolDef } from "./policy";
 import { textResult, type PageToolResult } from "./toolResult";
@@ -636,7 +636,7 @@ export async function runEmulateTool(
     const size =
       (vpSize && vpSize.width > 0 && vpSize.height > 0 ? vpSize : undefined) ??
       state.viewport ??
-      (h.isBackgroundAgentPage(sessionId, ref, page) ? BUDGET.viewport : undefined);
+      (h.isBackgroundAgentPage(sessionId, ref, page) ? WEB_AGENT_DEFAULT_VIEWPORT : undefined);
     if (size && size.width > 0 && size.height > 0) {
       const ok = await cdp
         .send("Emulation.setDeviceMetricsOverride", {

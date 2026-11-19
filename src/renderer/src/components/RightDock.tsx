@@ -35,6 +35,14 @@ import WebBrowserPanel from './WebBrowserPanel';
 import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { EdgeFade } from './FadeScroll';
+import {
+  PANEL_DEF,
+  clampNormalPanelWidth,
+  focusMaxPanelWidth,
+  resolveDraggedPanelWidth,
+  resolvePersistedPanelWidthOnDragEnd,
+  resolveRestoredPanelWidthOnFocusExit,
+} from './rightDockWidth';
 
 /** tab id 约定：固定 tab 用字面量；动态 tab 用 `term:<id>` / `side:<会话id>`。 */
 export const TERM_PREFIX = 'term:';
@@ -42,23 +50,11 @@ export const SIDE_PREFIX = 'side:';
 /** sidechat fork 进行中的占位 tab id（乐观先开面板，fork 完成后替换）。 */
 export const SIDE_PENDING = `${SIDE_PREFIX}pending`;
 
-/** 面板宽度全局统一（settings.panelDefaultWidth）：所有 tab（文件/变更/终端/侧聊/计划/浏览器/电脑）
- *  共用同一份宽度——切换 tab 宽度不跳变；左缘把手拖拽调整后所有 tab 同步生效，
- *  松手写穿回 settings（设置页同一真值源）。 */
-const PANEL_MIN = 200;
-/** 存储/迁移校验上限（硬顶，与可拖动最大宽度一致）；拖拽钳制走
- *  clampPanelWidth —— 随窗口宽动态收紧（窗口宽-420 与本上限取小），
- *  小窗口不会把对话区挤没。 */
-const PANEL_MAX = 1140;
-/** settings 未加载到时的兜底默认（正常恒有 settings）。 */
-const PANEL_DEF = 800;
 /** 放大模式进入前宽度（模块级，跨 RightDock 卸载/重建仍能恢复）。 */
 let dockFocusRestoreWidth: number | null = null;
 
-/** 面板宽度动态钳制：下限 PANEL_MIN；上限取存储上限与「窗口宽 - 420」的较小值
- *  —— 给中间对话区留 340 保底宽 + rail/边距，窄窗口不把对话列挤没。 */
-const clampPanelWidth = (w: number): number =>
-  Math.max(PANEL_MIN, Math.min(PANEL_MAX, window.innerWidth - 420, w));
+/** 面板宽度动态钳制：正常模式受 PANEL_MAX（1140）与「窗口宽 - 420」双重上限。 */
+const clampPanelWidth = (w: number): number => clampNormalPanelWidth(w, window.innerWidth);
 
 
 interface Props {
@@ -200,8 +196,9 @@ export default function RightDock({
 
   useEffect(() => {
     if (!dockFocus) {
-      if (dockFocusRestoreWidth !== null) {
-        setPanelWidth(dockFocusRestoreWidth);
+      const restored = resolveRestoredPanelWidthOnFocusExit(dockFocusRestoreWidth, window.innerWidth);
+      if (restored !== undefined) {
+        setPanelWidth(restored);
         dockFocusRestoreWidth = null;
       }
       return;
@@ -212,7 +209,7 @@ export default function RightDock({
       // 420 = 中间对话区保底 340 + 右 rail/margin；侧栏展开时再让出其当前宽度
       // （可拖拽调宽 224~420，硬编码 256 会在扩宽后把对话区挤没）。
       const sidebar = sidebarCollapsed ? 0 : sidebarWidth;
-      setPanelWidth(clampPanelWidth(window.innerWidth - 420 - sidebar));
+      setPanelWidth(focusMaxPanelWidth(window.innerWidth, sidebar));
     };
     applyFocusWidth();
     window.addEventListener('resize', applyFocusWidth);
@@ -296,11 +293,25 @@ export default function RightDock({
         onPointerMove={(e) => {
           const d = drag.current;
           if (!d) return;
-          setPanelWidth(clampPanelWidth(d.startW + (d.startX - e.clientX)));
+          const raw = d.startW + (d.startX - e.clientX);
+          setPanelWidth(
+            resolveDraggedPanelWidth(
+              raw,
+              dockFocus,
+              window.innerWidth,
+              sidebarCollapsed ? 0 : sidebarWidth,
+            ),
+          );
         }}
         onPointerUp={() => {
           drag.current = null;
-          void useChatStore.getState().saveSettings({ panelDefaultWidth: panelWidthRef.current });
+          const persisted = resolvePersistedPanelWidthOnDragEnd(
+            panelWidthRef.current,
+            dockFocus,
+            window.innerWidth,
+          );
+          if (persisted === undefined) return;
+          void useChatStore.getState().saveSettings({ panelDefaultWidth: persisted });
         }}
         className="absolute inset-y-0 left-0 z-30 w-1 cursor-col-resize touch-none transition-colors duration-150 hover:bg-accent/40 active:bg-accent/60"
       />

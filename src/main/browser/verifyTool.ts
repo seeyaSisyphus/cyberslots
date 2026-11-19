@@ -13,6 +13,7 @@ import { countCurrentDocumentErrors } from "../util/documentEvidence";
 import { redactUrlForTool } from "../util/urlRedact";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import { BUDGET } from "./budget";
+import { probePageEnvironment } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
 import type { PayloadSpiller } from "./payloadSpill";
 import type { BrowserToolDef } from "./policy";
@@ -820,6 +821,27 @@ function isUserInteractiveTab(host: VerifyToolHost, ref: PageRef, page: Page): b
   return false;
 }
 
+async function readVerifyViewportEvidence(
+  page: Page,
+  ref: PageRef,
+): Promise<{ width: number; height: number; deviceScaleFactor?: number; mobile?: boolean } | undefined> {
+  const env = await probePageEnvironment(page);
+  const vp = page.viewportSize?.();
+  const width = env?.innerWidth ?? vp?.width ?? ref.emulation?.viewport?.width;
+  const height = env?.innerHeight ?? vp?.height ?? ref.emulation?.viewport?.height;
+  if (typeof width !== "number" || typeof height !== "number" || width <= 0 || height <= 0) {
+    return undefined;
+  }
+  const dsf = env?.devicePixelRatio ?? ref.emulation?.viewport?.deviceScaleFactor;
+  const mobile = ref.emulation?.viewport?.mobile;
+  return {
+    width,
+    height,
+    ...(typeof dsf === "number" ? { deviceScaleFactor: dsf } : {}),
+    ...(typeof mobile === "boolean" ? { mobile } : {}),
+  };
+}
+
 export async function runVerifyPageTool(
   host: VerifyToolHost,
   sessionId: string,
@@ -848,6 +870,7 @@ export async function runVerifyPageTool(
     const results = await runWithPolling(host, sessionId, ref, page, checks, timeoutMs, pollMs);
     const passed = results.every((r) => r.passed);
     if (!passed) await enrichFailedAttribution(host, page, checks, results);
+    const viewport = await readVerifyViewportEvidence(page, ref);
     const payload = {
       passed,
       passedCount: results.filter((r) => r.passed).length,
@@ -855,6 +878,7 @@ export async function runVerifyPageTool(
       totalChecks: results.length,
       durationMs: Date.now() - startedAt,
       url: redactUrlForTool(page.url()),
+      ...(viewport ? { viewport } : {}),
       results,
       ...(!passed && host.recentFailureContext ? { recentActions: host.recentFailureContext(sessionId) } : {}),
     };
@@ -908,9 +932,14 @@ export async function runVerifyPageTool(
     try {
       if (prevEmulationViewport) {
         await host.setPageViewport(sessionId, ref, page, prevEmulationViewport);
-      } else if (host.isBackgroundAgentPage?.(sessionId, ref, page)) {
+      } else if (ref.origin === "builtin") {
         host.clearViewportOverride?.(sessionId, ref, page);
-        host.applyBuiltinBackgroundViewport?.(sessionId, ref, page);
+        if (host.isBackgroundAgentPage?.(sessionId, ref, page)) {
+          host.applyBuiltinBackgroundViewport?.(sessionId, ref, page);
+        } else {
+          const cdp = await host.cdpSession(ref, page).catch(() => undefined);
+          await cdp?.send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
+        }
       } else if (prevPageSize && prevPageSize.width > 0 && prevPageSize.height > 0) {
         await host.setPageViewport(sessionId, ref, page, prevPageSize);
       } else {

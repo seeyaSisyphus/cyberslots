@@ -28,6 +28,9 @@ export interface ScreenshotCaptureOptions {
 
 export type ScreenshotSurface = "page" | "offscreen" | "unknown";
 
+/** 默认 JPEG 截图超出 inline 预算时的渐进压缩质量阶梯（先降质量，仍超预算才丢弃）。 */
+export const JPEG_BUDGET_FALLBACK_QUALITIES = [35, 25] as const;
+
 export interface CapturedImageResult {
   buffer: Buffer;
   base64: string;
@@ -104,14 +107,43 @@ export class BrowserScreenshot {
     page: Page,
     opts?: ScreenshotCaptureOptions,
   ): Promise<string | undefined> {
-    const res = await this.captureImage(ref, page, opts);
-    if (res.base64.length > BUDGET.screenshotDataUrlMaxChars) {
-      log.warn("browser", "screenshot exceeds budget, dropped", {
-        chars: res.base64.length,
-      });
-      return undefined;
+    const initialUrl = page.url();
+    const wasCurrent = this.host.isCurrent(ref, page);
+    let res = await this.captureImage(ref, page, opts);
+    if ((res.pageUrl ?? page.url()) !== initialUrl || page.url() !== initialUrl) {
+      throw new Error("SCREENSHOT_DOCUMENT_CHANGED: 截图期间页面 URL 已变化，已丢弃无法与目标文档对齐的图像");
     }
-    return res.base64;
+    if (res.base64.length <= BUDGET.screenshotDataUrlMaxChars) {
+      return res.base64;
+    }
+    const initialChars = res.base64.length;
+    const canCompress = (opts?.format ?? "jpeg") === "jpeg" && opts?.quality === undefined;
+    if (canCompress) {
+      for (const quality of JPEG_BUDGET_FALLBACK_QUALITIES) {
+        if (page.isClosed()) return undefined;
+        if (wasCurrent && !this.host.isCurrent(ref, page)) return undefined;
+        if (!wasCurrent && ref.page !== undefined && !ref.appPages.has(page)) return undefined;
+        if (page.url() !== initialUrl) {
+          throw new Error("SCREENSHOT_DOCUMENT_CHANGED: 截图期间页面 URL 已变化，已丢弃无法与目标文档对齐的图像");
+        }
+        res = await this.captureImage(ref, page, { ...opts, format: "jpeg", quality });
+        if ((res.pageUrl ?? page.url()) !== initialUrl || page.url() !== initialUrl) {
+          throw new Error("SCREENSHOT_DOCUMENT_CHANGED: 截图期间页面 URL 已变化，已丢弃无法与目标文档对齐的图像");
+        }
+        if (res.base64.length <= BUDGET.screenshotDataUrlMaxChars) {
+          log.info("browser", "screenshot compressed with lower jpeg quality to fit budget", {
+            quality,
+            initialChars,
+            chars: res.base64.length,
+          });
+          return res.base64;
+        }
+      }
+    }
+    log.warn("browser", "screenshot exceeds budget, dropped", {
+      chars: res.base64.length,
+    });
+    return undefined;
   }
 
   async captureImage(
@@ -188,9 +220,9 @@ export class BrowserScreenshot {
     if (size.width < 2 || size.height < 2) {
       throw new Error(`CAPTURE_EMPTY: 截图尺寸无效（${size.width}×${size.height}）`);
     }
-    ref.lastScreenshotSurface = surface;
     const base64 = buf.toString("base64");
     if (this.host.isCurrent(ref, page)) {
+      ref.lastScreenshotSurface = surface;
       // 裁剪/超视口/整页截图不适用整页像素→CSS缩放：清掉整页 shotScale，改写独立 shotClipMap 供 click_at 反算。
       if (opts?.clip || opts?.captureBeyondViewport || opts?.fullPage) {
         ref.shotScale = undefined;
@@ -309,7 +341,14 @@ export class BrowserScreenshot {
     quality: number,
     fromSurface = false,
   ): Promise<{ buf: Buffer; clip?: { x: number; y: number; width: number; height: number } } | undefined> {
-    const session = await this.host.getPageCdp(ref, page);
+    const useEphemeralCdp =
+      ref.page !== undefined &&
+      ref.page !== page &&
+      typeof (page as { context?: () => { newCDPSession?: (p: Page) => Promise<CDPSession> } }).context === "function" &&
+      typeof page.context().newCDPSession === "function";
+    const session = useEphemeralCdp
+      ? await page.context().newCDPSession(page)
+      : await this.host.getPageCdp(ref, page);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       let clip = opts?.clip ? { ...opts.clip, scale: opts.clip.scale ?? 1 } : undefined;
@@ -354,6 +393,9 @@ export class BrowserScreenshot {
       };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      if (useEphemeralCdp) {
+        await session.detach?.().catch(() => undefined);
+      }
     }
   }
 }

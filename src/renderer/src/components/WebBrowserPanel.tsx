@@ -22,7 +22,13 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useAirspaceIntersection } from '../hooks/useAirspaceIntersection';
 
 import type { SessionMeta } from '@shared/types';
-import type { WebBookmark, WebChromeHistoryEntry, WebUrlPoolEntry, WebViewportPreset } from '@shared/webBrowser';
+import {
+  WEB_AGENT_WIDE_VIEWPORT_PX,
+  type WebBookmark,
+  type WebChromeHistoryEntry,
+  type WebUrlPoolEntry,
+  type WebViewportPreset,
+} from '@shared/webBrowser';
 import WebDebugDrawer from './WebDebugDrawer';
 import WebDownloadDrawer from './WebDownloadDrawer';
 import WebPasswordSaveDialog from './WebPasswordSaveDialog';
@@ -179,6 +185,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   // 多 tab（V1.5 §4）：rail 数据源 + 上限（超限禁用「+」）。
   const tabs = view?.tabs ?? [];
   const activeTabId = view?.activeTabId ?? '';
+  const activeTabInfo = tabs.find((tab) => tab.id === activeTabId);
   const recSteps = useChatStore((s) => s.webRecordings[sessionId]) ?? [];
   // 镜像是否已按（会话 + 活动 tab）同权威快照对齐：未对齐一律不弹层、不渲染清单
   // （换源窗口里的删/排序/交付会打到活动 tab，而文本还是上一个 tab 的 —— 必须闸住）。
@@ -257,6 +264,9 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   });
 
   const hidden = airspaceHidden || blocking;
+  const roundedWidth = Math.round(width);
+  const showAgentNarrowHint =
+    hasView && !popped && !blocking && activeTabInfo?.owner === 'agent' && roundedWidth < WEB_AGENT_WIDE_VIEWPORT_PX;
 
   // 地址栏下拉是面板内 absolute 面板（非 fixed portal）：只有它真实伸进 dock
   // 原生 view 区域时才登记 popover reason；短历史列表够不到时不隐藏网页。
@@ -1029,11 +1039,38 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           </div>
         )}
 
-        {/* 窄视口提示（§8.4：dock 宽度 <768px 页面呈移动布局，防「假 bug」批注） */}
-        {view?.narrowViewport && !blocking && (
-          <div className="shrink-0 bg-warn/10 px-3 py-1 text-[11px] leading-4 text-warn">
-            {t('webNarrowHint')}
+        {/* 窄视口提示（Agent 标签页 <1280px 提示后台 1080p 与前台自适应 + 放大/弹出入口；普通标签页 §8.4 <768px 防假 bug） */}
+        {showAgentNarrowHint ? (
+          <div
+            data-agent-narrow-hint
+            className="flex shrink-0 items-center justify-between gap-2 bg-warn/10 px-3 py-1 text-[11px] leading-4 text-warn"
+          >
+            <span className="min-w-0 truncate">{t('webAgentNarrowHint', { w: roundedWidth })}</span>
+            <span className="flex shrink-0 items-center gap-1">
+              {!dockFocus && (
+                <button
+                  type="button"
+                  onClick={toggleDockFocus}
+                  className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-ink transition hover:bg-bg/70"
+                >
+                  {t('dockFocusOn')}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onPopToggle}
+                className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-ink transition hover:bg-bg/70"
+              >
+                {t('webPopOut')}
+              </button>
+            </span>
           </div>
+        ) : (
+          view?.narrowViewport && !blocking && (
+            <div className="shrink-0 bg-warn/10 px-3 py-1 text-[11px] leading-4 text-warn">
+              {t('webNarrowHint')}
+            </div>
+          )
         )}
       </header>
       {/* 主体：占位 div（view 叠加区）或状态占位 */}

@@ -71,6 +71,14 @@ export function mcpInjectedToolHint(tools: McpToolHintFlags): string {
         `[Tool notice] This session has ${list} MCP tools injected. For any browser/desktop operation task, always prefer these MCP tools; do NOT route around them via shell/command line/PowerShell (bypassing escapes user approval). A write action triggering an approval prompt is part of the normal flow. Tool names look like ${probe}. Tools are confirmed available by the system — do NOT probe them speculatively; call the appropriate tool only when you have a concrete browser/desktop task. Do NOT use list_mcp_resources to judge tool existence (resources are unrelated to tools).`,
       ),
     );
+    if (tools.browser) {
+      parts.push(
+        L(
+          `【内置浏览器视口说明】内置浏览器模式默认在 1920×1080 后台 agent 标签页执行网页打开、可视化检查与响应式测试（受管独立 Chrome 模式默认 1280×800）；首次未绑定后台页时可直接调用 snapshot 读取用户当前在侧栏打开的页面，已绑定 agent 标签页后各工具粘滞当前目标页，需切换页面时请先用 list_pages 查看再用 select_page 显式切换。`,
+          `[Built-in browser viewport] In built-in browser mode, web navigation, visual checks, and responsive tests run in a 1920×1080 background agent tab by default (managed standalone Chrome defaults to 1280×800); before an agent tab is bound you can call snapshot directly to inspect the page currently open in the user's sidebar tab, whereas once bound tools stick to the current target tab — use list_pages followed by select_page to switch explicitly.`,
+        ),
+      );
+    }
   }
   if (tools.agents) {
     const srv = BUILTIN_MCP_SERVER_NAMES.agents;

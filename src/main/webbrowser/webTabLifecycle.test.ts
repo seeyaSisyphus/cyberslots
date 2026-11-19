@@ -1,0 +1,213 @@
+import { describe, expect, it, vi } from "vitest";
+import type { BrowserWindow, WebContentsView } from "electron";
+
+import type { WebGroup, WebTab } from "./webBrowserTypes";
+import { OFF } from "./webBrowserTypes";
+import { activateTabImpl, mountTabImpl, type WebTabLifecycleHost } from "./webTabLifecycle";
+
+function fakeView(wcId: number) {
+  const setBounds = vi.fn();
+  const setBackgroundThrottling = vi.fn();
+  const view = {
+    setBounds,
+    webContents: {
+      id: wcId,
+      isDestroyed: () => false,
+      getURL: () => "https://example.com",
+      setBackgroundThrottling,
+    },
+  } as unknown as WebContentsView;
+  return { view, setBounds, setBackgroundThrottling };
+}
+
+function fakeTab(id: string, owner: "user" | "agent", wcId: number): {
+  tab: WebTab;
+  setBounds: ReturnType<typeof vi.fn>;
+  setBackgroundThrottling: ReturnType<typeof vi.fn>;
+} {
+  const { view, setBounds, setBackgroundThrottling } = fakeView(wcId);
+  return {
+    setBounds,
+    setBackgroundThrottling,
+    tab: {
+      id,
+      owner,
+      sessionId: "s1",
+      view,
+      frozen: false,
+      keepAlive: owner === "agent",
+      zeroMounted: false,
+      status: "ready",
+      url: "https://example.com",
+      title: id,
+      errorText: "",
+      ownership: "local",
+      annotating: false,
+      recording: false,
+      recordPaused: false,
+      recordSteps: [],
+      recordStartedAt: 0,
+      recordPausedAt: 0,
+      recordPausedMs: 0,
+      recordDrainUntil: 0,
+      recordSignals: [],
+      recordCropDirs: new Set(),
+      agentInputUntil: 0,
+      consoleErrors: [],
+      netErrors: [],
+      consoleLog: [],
+      consoleSeq: 0,
+      netLog: [],
+      netMime: new Map(),
+      netExtra: new Map(),
+      netSessions: new Map(),
+      netDisabledSessions: new Set(),
+      netFinished: new Set(),
+      netHop: new Map(),
+      netBodyBytes: 0,
+      netNavPending: false,
+      blankNavIndexes: [],
+      debugWatch: false,
+      debugPreserve: false,
+      debugPending: { console: [], network: [] },
+      debugFlushTimer: null,
+      captureReady: false,
+      frameReady: false,
+      layerReady: false,
+      initPromise: null,
+      captureEpoch: 0,
+      captureWarmup: null,
+      navSeq: 0,
+      domPickPending: null,
+      domPickTimer: null,
+      dead: false,
+      devtoolsOpen: false,
+      lastActiveAt: Date.now(),
+      dbg: null,
+      debuggerDeferred: false,
+      mainFrameId: null,
+      isoContextId: null,
+      layerContexts: new Map(),
+    },
+  };
+}
+
+function makeHost(g: WebGroup) {
+  const addChildView = vi.fn();
+  const removeChildView = vi.fn();
+  const mainWin = {
+    isDestroyed: () => false,
+    contentView: { addChildView, removeChildView },
+  } as unknown as BrowserWindow;
+
+  const applyViewport = vi.fn();
+  const reapplyTabAgentViewport = vi.fn();
+  const host: WebTabLifecycleHost = {
+    groups: new Map([[g.sessionId, g]]),
+    getWin: () => mainWin,
+    cfg: () => ({
+      urlOpenPreference: "internal",
+      partitionScope: "project",
+      ownershipRules: [],
+      trustedCerts: [],
+      tabLimit: 8,
+      viewLruLimit: 4,
+      viewportDefault: "adaptive",
+      devtoolsMode: "detach",
+      annotateDefaultAction: "send",
+      envAnnotateConfirm: true,
+      passwordManager: true,
+      pageNotifications: true,
+      permissions: {
+        geolocation: "ask",
+        notifications: "ask",
+        media: "ask",
+        clipboardRead: "ask",
+        midi: "ask",
+        openExternal: "ask",
+      },
+      ntlmWhitelist: "",
+      popupBounds: null,
+    }),
+    activeTab: (grp) => grp.tabs.find((t) => t.id === grp.activeTabId) ?? grp.tabs[0]!,
+    pushState: vi.fn(),
+    pushOff: vi.fn(),
+    sessionFor: vi.fn() as unknown as WebTabLifecycleHost["sessionFor"],
+    buildView: vi.fn() as unknown as WebTabLifecycleHost["buildView"],
+    loadTabUrl: vi.fn(),
+    applyViewport,
+    reapplyTabAgentViewport,
+    fitPopup: vi.fn(),
+    ensureDebugger: vi.fn(async () => ({} as Electron.Debugger)),
+    captureFlags: () => ({ dbgAttached: false, captureReady: false, frameReady: false, layerReady: false, mainFrameId: null }),
+    applyRecordState: vi.fn(async () => undefined),
+    evalInLayer: vi.fn(async () => undefined),
+    resolveDomPick: vi.fn(),
+    sweepRecordCrops: vi.fn(),
+    clearCdpSub: vi.fn(),
+    clearViewReadySubs: vi.fn(),
+    clearDownloadCountsCache: vi.fn(),
+    maybeEmitAgentViewReady: vi.fn(),
+    closeSession: vi.fn(),
+    settlePermPendingIfGroup: vi.fn(),
+  };
+  return { host, addChildView, removeChildView, applyViewport, reapplyTabAgentViewport };
+}
+
+function makeGroup(tabs: WebTab[], activeTabId: string): WebGroup {
+  return {
+    sessionId: "s1",
+    root: "D:/root/s1",
+    epoch: 1,
+    tabs,
+    activeTabId,
+    tabSeq: tabs.length,
+    dockRect: { x: 100, y: 0, width: 700, height: 800 },
+    dockCssRect: { x: 100, y: 0, width: 700, height: 800 },
+    lastKnownDockCssRect: { x: 100, y: 0, width: 700, height: 800 },
+    popped: false,
+    popup: null,
+    popupGuests: new Set(),
+    popupOverlayOpen: false,
+    visible: true,
+    narrowViewport: true,
+    viewportPreset: "adaptive",
+    permDecisions: new Map(),
+    debugWatchWanted: false,
+    partition: "persist:browser-test",
+  };
+}
+
+describe("webTabLifecycle", () => {
+  it("switching away from active agent tab keeps it zero-mounted without throttling and restores agent viewport", () => {
+    const agent = fakeTab("agent-1", "agent", 1);
+    const user = fakeTab("user-1", "user", 2);
+    const group = makeGroup([user.tab, agent.tab], "agent-1");
+    const { host, addChildView, applyViewport, reapplyTabAgentViewport } = makeHost(group);
+
+    activateTabImpl(host, "s1", "user-1");
+
+    expect(group.activeTabId).toBe("user-1");
+    expect(agent.tab.zeroMounted).toBe(true);
+    expect(addChildView).toHaveBeenCalledWith(agent.tab.view);
+    expect(agent.setBounds).toHaveBeenCalledWith(OFF);
+    expect(agent.setBackgroundThrottling).toHaveBeenCalledWith(false);
+    expect(reapplyTabAgentViewport).toHaveBeenCalledWith(group, agent.tab);
+    expect(applyViewport).toHaveBeenCalledWith(group);
+  });
+
+  it("mounting an agent tab disables background throttling even if keepAlive is false", () => {
+    const agent = fakeTab("agent-1", "agent", 1);
+    agent.tab.keepAlive = false;
+    const user = fakeTab("user-1", "user", 2);
+    user.tab.keepAlive = false;
+    const group = makeGroup([user.tab, agent.tab], "agent-1");
+    const { host } = makeHost(group);
+
+    mountTabImpl(host, group, agent.tab);
+    expect(agent.setBackgroundThrottling).toHaveBeenCalledWith(false);
+
+    mountTabImpl(host, group, user.tab);
+    expect(user.setBackgroundThrottling).toHaveBeenCalledWith(true);
+  });
+});

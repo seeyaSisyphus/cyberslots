@@ -140,7 +140,21 @@ export class WebBrowserService {
 
   constructor(private settings: SettingsStore) {}
 
-  attach(win: BrowserWindow): void { this.win = win; }
+  attach(win: BrowserWindow): void {
+    this.win = win;
+    const syncMainWinVisibility = (): void => {
+      for (const g of this.groups.values()) {
+        if (g.popped) continue;
+        this.applyViewport(g);
+        this.maybeEmitAgentViewReady(g);
+      }
+      this.agentTargetsNotify?.();
+    };
+    win.on?.('minimize', syncMainWinVisibility);
+    win.on?.('restore', syncMainWinVisibility);
+    win.on?.('hide', syncMainWinVisibility);
+    win.on?.('show', syncMainWinVisibility);
+  }
 
   private send(channel: string, payload: unknown): void {
     if (this.win && !this.win.isDestroyed()) this.win.webContents.send(channel, payload);
@@ -488,6 +502,7 @@ export class WebBrowserService {
       buildView: (g, tab, initDebugger) => this.buildView(g, tab, initDebugger),
       loadTabUrl: (g, tab, rawUrl, manualInput) => this.loadTabUrl(g, tab, rawUrl, manualInput),
       applyViewport: (g) => this.applyViewport(g),
+      reapplyTabAgentViewport: (g, tab) => this.bridge.reapplyTabAgentViewport(g, tab),
       fitPopup: (g) => this.fitPopup(g),
       ensureDebugger: (g, tab) => this.ensureDebugger(g, tab),
       captureFlags: (tab) => this.captureFlags(tab),
@@ -933,8 +948,10 @@ export class WebBrowserService {
     // 单可见不变量：给某会话设界 → 其余全部归零
     for (const other of this.groups.values()) {
       if (other.sessionId !== sessionId && other.visible) {
-        this.activeTab(other).view?.setBounds(OFF);
+        const otherTab = this.activeTab(other);
+        otherTab.view?.setBounds(OFF);
         other.visible = false;
+        this.bridge.reapplyTabAgentViewport(other, otherTab);
       }
     }
     const tab = this.activeTab(g);
@@ -966,7 +983,12 @@ export class WebBrowserService {
 
   hideAll(): void {
     for (const g of this.groups.values()) {
-      if (g.visible) { this.activeTab(g).view?.setBounds(OFF); g.visible = false; }
+      if (g.visible) {
+        const tab = this.activeTab(g);
+        tab.view?.setBounds(OFF);
+        g.visible = false;
+        this.bridge.reapplyTabAgentViewport(g, tab);
+      }
     }
   }
 
@@ -1229,7 +1251,8 @@ export class WebBrowserService {
     popup.webContents.once('did-finish-load', attachAndShow);
     setTimeout(attachAndShow, 800);
     popup.on('resize', () => { fit(); this.savePopupBounds(popup); });
-    popup.on('restore', fit);
+    popup.on('minimize', () => { this.applyViewport(g); this.agentTargetsNotify?.(); });
+    popup.on('restore', () => { fit(); this.agentTargetsNotify?.(); });
     popup.on('move', () => this.savePopupBounds(popup));
     // 用户点 X 关 popup = 回嵌 dock（不销毁页面）；destroy() 不触发 close（destroyGroup 路径）
     popup.on('close', () => this.popIn(g, true));
@@ -1245,7 +1268,8 @@ export class WebBrowserService {
     // 超时，模态也随 popup 一起消失）。
     if (this.permPending?.g === g) this.settlePermPending(null, 'deny');
     const popup = g.popup;
-    const view = this.activeTab(g).view;
+    const tab = this.activeTab(g);
+    const view = tab.view;
     g.popped = false;
     g.popup = null;
     // 回嵌后不再有 popup chrome 上的权限浮层；防止下次弹出继承陈旧隐藏态。
@@ -1256,6 +1280,7 @@ export class WebBrowserService {
       view.setBounds(OFF);
     }
     g.visible = false;
+    this.bridge.reapplyTabAgentViewport(g, tab);
     if (popup && !popup.isDestroyed() && !closing) popup.destroy();
     this.pushState(g);
     this.focusMainWindow();
@@ -1293,8 +1318,15 @@ export class WebBrowserService {
       this.bridge.reapplyTabAgentViewport(g, tab);
       return;
     }
+    if (tab.owner === 'agent' && !this.bridge.isTabVisible(g, tab)) {
+      this.bridge.reapplyTabAgentViewport(g, tab);
+      return;
+    }
     const spec = WEB_VIEWPORT_PRESETS.find((p) => p.id === g.viewportPreset);
-    if (!spec) { view.webContents.disableDeviceEmulation(); return; }
+    if (!spec) {
+      this.bridge.clearForegroundAgentOverride(tab);
+      return;
+    }
     const b = view.getBounds();
     if (b.width === 0 || b.height === 0) return; // 隐藏时不设，等下次 setBounds
     view.webContents.enableDeviceEmulation({

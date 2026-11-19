@@ -56,6 +56,7 @@ import {
   syncBuiltinPageImpl,
   type BrowserBuiltinPagesHost,
   type BuiltinBackgroundMode,
+  type BuiltinSessionIntent,
 } from "./browserBuiltinPages";
 import {
   BUILTIN_CDP_PROBE_TIMEOUT_MS,
@@ -90,6 +91,7 @@ import {
   type ActionScope,
 } from "./actionScope";
 import { ActionScopeRegistry } from "./actionScopeRegistry";
+import { clearAgentTabClosed, markAgentTabClosed } from "./builtinTargetPlan";
 import { BrowserActionHistory } from "./actionHistory";
 import { SessionGate, type ExecutionContext } from "./sessionGate";
 import { settleDomQuiet } from "./domQuiet";
@@ -405,16 +407,18 @@ export class BrowserService {
     this.acting.reset(sessionId);
     // 回合结束回收该会话的 agent tab（用户手动打开的 tab 永不触碰）。
     if (isBuiltinHost(this.host)) {
+      const ref = this.pages.get(sessionId);
+      const hadBoundAgent = !!ref?.page && ref.builtinPageMeta.get(ref.page)?.owner === "agent";
+      if (hadBoundAgent && ref) {
+        this.clearBuiltinActionBinding(ref);
+        markAgentTabClosed(ref);
+      }
       // 先捕获 pageId 快照并标 stale，再关 tab：账本 markStale 已摘活页，close
       // 事件不会把记录降级成休眠 id（否则旧 id 可能被下一轮 tab 复用）。
       const agents = this.ledger
         .liveRecords()
-        .filter(
-          (r) =>
-            r.origin === "builtin" &&
-            r.ownsPage &&
-            r.owner === sessionId,
-        );
+        .filter((r) => r.origin === "builtin" && r.ownsPage && r.owner === sessionId);
+      if (agents.length > 0 && ref) markAgentTabClosed(ref);
       for (const rec of agents) {
         this.ledger.markStale(rec.id, "回合结束，agent 标签页已回收");
       }
@@ -905,6 +909,7 @@ export class BrowserService {
     reason = "页面已关闭或连接已换代",
   ): void {
     resetMockState(ref);
+    clearAgentTabClosed(ref);
     void dismissPendingDialog(ref);
     ref.emulation = undefined;
     this.releaseRefPages(ref, reason);
@@ -1034,51 +1039,22 @@ export class BrowserService {
     sessionId: string,
     ref: PageRef,
     builtinBackground: BuiltinBackgroundMode = "create",
+    intent?: BuiltinSessionIntent,
   ): Promise<Page> {
     if (ref.page && !ref.page.isClosed()) {
       if (this.sessionGate.isPageBlocked(ref.page))
         throw new Error("页面上一动作仍在收口，请待其真实终态后重试");
-      // 面板在回合中途收起/被遮挡：若 agent 显式选过用户 tab 则原地切换至最近已知视口的后台虚拟视口，
-      // 保留该 user tab 登录态与 DOM；否则维持既有静默转 agent 后台页行为。
-      if (isBuiltinHost(this.host) && !this.host.agentViewReady(sessionId)) {
-        const owner = ref.builtinPageMeta.get(ref.page)?.owner;
-        if (owner === "user") {
-          if (ref.userTabExplicit) {
-            const meta = ref.builtinPageMeta.get(ref.page);
-            const lastVp = this.host.agentLastKnownViewport?.(sessionId);
-            if (meta) {
-              this.host.agentSetBackgroundViewport(
-                sessionId,
-                meta.tabId,
-                lastVp?.width ?? BUDGET.viewport.width,
-                lastVp?.height ?? BUDGET.viewport.height,
-                { pinned: true },
-              );
-            }
-            return ref.page;
-          }
-          const carryUrl = ref.page.url();
-          this.clearBuiltinActionBinding(ref);
-          return this.builtinSessionPage(
-            sessionId,
-            ref,
-            builtinBackground,
-            carryUrl,
-          );
-        }
-      }
+    }
+    if (isBuiltinHost(this.host)) {
+      return this.builtinSessionPage(sessionId, ref, builtinBackground, intent);
+    }
+    if (ref.page && !ref.page.isClosed()) {
       return ref.page;
     }
-    if (ref.origin === "app" || ref.origin === "builtin") {
+    if (ref.origin === "app") {
       const next = this.repointAppPage(sessionId, ref);
       if (next) return next;
     }
-    // 内置浏览器模式：面板可见时操作「本会话内置浏览器的活动 tab」（用户可在右侧
-    // 实时观看）；面板收起/窗口最小化隐藏时静默改用本会话 agent 后台 tab，不请求
-    // 展开面板、不切会话。不走下方的受管认领/newPage 路径（那会抢到别的会话的 tab
-    // 或经 Target.createTarget 报错）。
-    if (isBuiltinHost(this.host))
-      return this.builtinSessionPage(sessionId, ref, builtinBackground);
     // 首个 await 前捕获代次；回收后迟到页不得交付或导航。
     const epoch = this.sessionGate.epochOf(sessionId);
     const life = this.lifecycle;
@@ -1167,6 +1143,7 @@ export class BrowserService {
       ledger: this.ledger,
       targetCache: this.targetCache,
       sessionGate: this.sessionGate,
+      agentTabs: this.settings.get().browserUse.agentTabs ?? true,
       builtinTabEnsureTimeoutMs: BUILTIN_TAB_ENSURE_TIMEOUT_MS,
       toolTimeoutMs: TOOL_TIMEOUT_MS,
       getSessionRoot: (sessionId) => this.sessionInfo?.(sessionId)?.root ?? "",
@@ -1188,20 +1165,19 @@ export class BrowserService {
     };
   }
 
-  /** builtin：可见操作用户活动 tab；不可见改用 agent 后台 tab（零 bounds）。
-   *  reuse 只复用已有页，create 才允许建后台页。 */
+  /** builtin 目标解析与绑定（见 browserBuiltinPages.ts）。 */
   private builtinSessionPage(
     sessionId: string,
     ref: PageRef,
     backgroundMode: BuiltinBackgroundMode,
-    carryUrl?: string,
+    intent?: BuiltinSessionIntent,
   ): Promise<Page> {
     return builtinSessionPageImpl(
       this.builtinPagesHost(),
       sessionId,
       ref,
       backgroundMode,
-      carryUrl,
+      intent,
     );
   }
 
@@ -1352,7 +1328,40 @@ export class BrowserService {
         this.ledger.release(page);
       }
     }
-    if (ref.origin === "app" || ref.origin === "builtin") {
+    if (ref.origin === "builtin" || isBuiltinHost(this.host)) {
+      const wasActive = ref.page === page;
+      const closedMeta = ref.builtinPageMeta.get(page);
+      const inAppPages = ref.appPages.delete(page);
+      ref.builtinPageMeta.delete(page);
+      if (!inAppPages && !wasActive) return;
+      if (wasActive) {
+        this.clearBuiltinActionBinding(ref);
+        const nextAgent =
+          closedMeta?.owner === "agent"
+            ? [...ref.appPages].find(
+                (p) => !p.isClosed() && ref.builtinPageMeta.get(p)?.owner === "agent",
+              )
+            : undefined;
+        if (nextAgent) {
+          this.setBuiltinActionPage(sessionId, ref, nextAgent);
+        } else {
+          if (ref.appPages.size === 0) this.resetRef(ref);
+          if (closedMeta?.owner === "agent") markAgentTabClosed(ref);
+        }
+      }
+      log.info(
+        "browser",
+        "builtin page closed/crashed, removed from bucket",
+        { sessionId, active: wasActive },
+      );
+      if (
+        this.pages.get(sessionId) === ref &&
+        this.focusSessionId === sessionId
+      )
+        this.pushState();
+      return;
+    }
+    if (ref.origin === "app") {
       const wasActive = ref.page === page;
       if (!ref.appPages.delete(page)) return; // 不在桶内：桶已回收/竞态已清，旧事件忽略
       ref.builtinPageMeta.delete(page);
@@ -1572,7 +1581,8 @@ export class BrowserService {
         this.inspectContextSnapshot(sessionId, toolName, args),
       probeActionSensitive: (sessionId, def, args) =>
         this.probeActionSensitive(sessionId, def, args),
-      resolveProbePage: (sessionId) => this.resolveProbePage(sessionId),
+      resolveProbePage: (sessionId, toolName, args) =>
+        this.resolveProbePage(sessionId, toolName, args),
       requestApproval: (sessionId, def, args, reason, memKey) =>
         this.requestApproval(sessionId, def, args, reason, memKey),
       deniedByApproval: (summary) => this.deniedByApproval(summary),
@@ -1643,7 +1653,8 @@ export class BrowserService {
         this.runClosePage(sessionId, args, guard),
       runNewPageScoped: (sessionId, args, execution, guard) =>
         this.runNewPageScoped(sessionId, args, execution, guard),
-      sessionPage: (sessionId, ref) => this.sessionPage(sessionId, ref),
+      sessionPage: (sessionId, ref, intent) =>
+        this.sessionPage(sessionId, ref, "create", intent),
       snapshotResilient: (sessionId, ref, page, args) =>
         this.snapshotResilient(sessionId, ref, page, args),
       beginActionScope: (
@@ -2535,17 +2546,28 @@ export class BrowserService {
   }
 
   /** 审批前只读页面解析（实现与 fail-closed 探测在 probePage.ts 叶子）。 */
-  private resolveProbePage(sessionId: string): Promise<Page | undefined> {
-    return resolveProbePage(this as unknown as ProbePageHost, sessionId);
+  private resolveProbePage(
+    sessionId: string,
+    toolName?: string,
+    args?: Record<string, unknown>,
+  ): Promise<Page | undefined> {
+    return resolveProbePage(
+      this as unknown as ProbePageHost,
+      sessionId,
+      toolName,
+      args,
+    );
   }
 
   /** fill/fill_form 敏感字段探测：只读解析现有页后探测；无页返回 false。 */
   private async probeSensitive(
     sessionId: string,
     selector: string,
+    toolName?: string,
+    args?: Record<string, unknown>,
   ): Promise<boolean> {
     try {
-      const page = await this.resolveProbePage(sessionId);
+      const page = await this.resolveProbePage(sessionId, toolName, args);
       return page ? await probeSensitiveSelector(page, selector) : false;
     } catch {
       return false;

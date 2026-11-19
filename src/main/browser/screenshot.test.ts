@@ -5,6 +5,7 @@ import type { Page } from "playwright-core";
 import { describe, expect, it, vi } from "vitest";
 
 import { FakePage } from "./__fixtures__/fakePage";
+import { BUDGET } from "./budget";
 import type { PageRef } from "./pageRef";
 import { BrowserScreenshot, classifyScreenshotError, type ScreenshotHost } from "./screenshot";
 import { UidRegistry } from "./snapshot";
@@ -239,5 +240,56 @@ describe("BrowserScreenshot", () => {
       cssH: 150,
     });
     expect(pointerCoordsImpl(bucket, { x: 100, y: 50 })).toEqual({ x: 170, y: 265 });
+  });
+
+  it("captureJpeg 在默认 JPEG 超出 inline 预算时逐级降 quality [35, 25]，仍超或显式指定 quality 则丢弃", async () => {
+    const page = new FakePage("big", { url: "https://big.example/" }) as unknown as Page;
+    const bucket = ref(page);
+    const qualities: Array<number | undefined> = [];
+    const huge = Buffer.alloc(BUDGET.screenshotDataUrlMaxChars + 100);
+    const small = Buffer.from("fit-under-budget");
+    (page as unknown as { screenshot: unknown }).screenshot = async (opts?: { quality?: number }) => {
+      qualities.push(opts?.quality);
+      return opts?.quality === 35 ? small : huge;
+    };
+    const shot = new BrowserScreenshot({
+      getPageCdp: vi.fn(async () => { throw new Error("no cdp"); }),
+      readImageSize: () => ({ width: 1920, height: 1080 }),
+      isCurrent: () => true,
+    });
+
+    const compressed = await shot.captureJpeg(bucket, page);
+    expect(compressed).toBe(small.toString("base64"));
+    expect(qualities).toEqual([BUDGET.screenshotQuality, 35]);
+
+    // 若已显式传 quality，不再自动降档，直接超出丢弃
+    qualities.length = 0;
+    const explicit = await shot.captureJpeg(bucket, page, { quality: 80 });
+    expect(explicit).toBeUndefined();
+    expect(qualities).toEqual([80]);
+
+    // 若连 quality=25 仍超预算，返回 undefined（上层走 SCREENSHOT_TOO_LARGE）
+    qualities.length = 0;
+    (page as unknown as { screenshot: unknown }).screenshot = async (opts?: { quality?: number }) => {
+      qualities.push(opts?.quality);
+      return huge;
+    };
+    const stillTooBig = await shot.captureJpeg(bucket, page);
+    expect(stillTooBig).toBeUndefined();
+    expect(qualities).toEqual([BUDGET.screenshotQuality, 35, 25]);
+
+    // 首张超预算后、降质重试前页面发生跨文档导航 → 必须拒绝 SCREENSHOT_DOCUMENT_CHANGED，绝不返回新页面图像
+    const navBetweenRetries = new FakePage("nav-retry", { url: "https://big.example/page-a" }) as unknown as Page;
+    const navBucket = ref(navBetweenRetries);
+    let callCount = 0;
+    (navBetweenRetries as unknown as { screenshot: unknown }).screenshot = async () => {
+      callCount++;
+      if (callCount === 1) {
+        queueMicrotask(() => (navBetweenRetries as unknown as FakePage).emitNavigate("https://big.example/page-b"));
+        return huge;
+      }
+      return small;
+    };
+    await expect(shot.captureJpeg(navBucket, navBetweenRetries)).rejects.toThrow("SCREENSHOT_DOCUMENT_CHANGED");
   });
 });

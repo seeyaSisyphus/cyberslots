@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { WebAgentBridgeHost, type WebAgentBridgeEnv } from "./webAgentBridgeHost";
+import { WebBrowserService } from "./WebBrowserService";
 import type { WebGroup, WebTab } from "./webBrowserTypes";
 
 vi.mock("electron", () => ({
@@ -37,7 +38,7 @@ function harness(owner: "agent" | "user", opts?: { failCapture?: boolean }) {
     id: "tab-1",
     owner,
     view,
-    agentViewport: owner === "agent" ? { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false } : undefined,
+    agentViewport: owner === "agent" ? { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false } : undefined,
     zeroMounted: true,
     consoleSeq: 0,
     consoleLog: [],
@@ -185,12 +186,12 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
 
     expect(fg.host.agentClearBackgroundViewport("s1", "tab-1")).toBe(true);
     expect(fg.host.hasPinnedViewport(fg.tab)).toBe(false);
-    expect(fg.tab.agentViewport).toEqual({ width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    expect(fg.tab.agentViewport).toEqual({ width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
     expect(fg.disableDeviceEmulation).toHaveBeenCalledTimes(1);
     expect(fg.sent).toContain("Emulation.clearDeviceMetricsOverride");
   });
 
-  it("agentClearBackgroundViewport: 清除 user tab 覆盖并重置后台 agent tab 为默认 1280x800", () => {
+  it("agentClearBackgroundViewport: 清除 user tab 覆盖并重置后台 agent tab 为默认 1920x1080", () => {
     const hu = harness("user");
     hu.host.agentSetBackgroundViewport("s1", "tab-1", 390, 844, { pinned: true, mobile: true, deviceScaleFactor: 2 });
     expect(hu.tab.agentViewport?.pinned).toBe(true);
@@ -206,10 +207,108 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
     expect(ha.tab.agentViewport?.width).toBe(400);
     const resizeAgent = ha.host.agentClearBackgroundViewport("s1", "tab-1");
     expect(resizeAgent).toBe(false);
-    expect(ha.tab.agentViewport).toEqual({ width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    expect(ha.tab.agentViewport).toEqual({ width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
     expect(ha.enableDeviceEmulation).toHaveBeenLastCalledWith(
-      expect.objectContaining({ viewSize: { width: 1280, height: 800 }, screenPosition: "desktop" }),
+      expect.objectContaining({ viewSize: { width: 1920, height: 1080 }, screenPosition: "desktop" }),
     );
+  });
+
+  it("reapplyTabAgentViewport：前台可见且未 pinned 的 agent tab 不覆写 1:1，切入后台或主窗最小化立即恢复 1920x1080", () => {
+    const fg = harness("agent");
+    fg.g.activeTabId = "tab-1";
+    fg.view.getBounds = () => ({ x: 0, y: 0, width: 700, height: 800 });
+
+    fg.host.reapplyTabAgentViewport(fg.g, fg.tab);
+    expect(fg.enableDeviceEmulation).not.toHaveBeenCalled();
+
+    // 主窗最小化：isTabVisible 立即变 false，reapplyTabAgentViewport 即刻切回后台 1920x1080
+    let minimized = true;
+    (fg.host as unknown as { env: { getWin: () => unknown } }).env.getWin = () => ({
+      isDestroyed: () => false,
+      isMinimized: () => minimized,
+      isVisible: () => true,
+    });
+    expect(fg.host.isTabVisible(fg.g, fg.tab)).toBe(false);
+    fg.host.reapplyTabAgentViewport(fg.g, fg.tab);
+    expect(fg.enableDeviceEmulation).toHaveBeenCalledWith(
+      expect.objectContaining({ viewSize: { width: 1920, height: 1080 }, screenPosition: "desktop" }),
+    );
+
+    // 主窗恢复（restore）：isTabVisible 恢复 true，clearForegroundAgentOverride 解除 1080p 仿真回到 1:1
+    minimized = false;
+    expect(fg.host.isTabVisible(fg.g, fg.tab)).toBe(true);
+    fg.host.clearForegroundAgentOverride(fg.tab);
+    expect(fg.disableDeviceEmulation).toHaveBeenCalledTimes(1);
+
+    // 切走活动 tab（或隐藏 bounds 归零）后再次套用 1920x1080
+    fg.enableDeviceEmulation.mockClear();
+    fg.g.activeTabId = "other";
+    fg.host.reapplyTabAgentViewport(fg.g, fg.tab);
+    expect(fg.enableDeviceEmulation).toHaveBeenCalledWith(
+      expect.objectContaining({ viewSize: { width: 1920, height: 1080 }, screenPosition: "desktop" }),
+    );
+  });
+
+  it("WebBrowserService.attach(win) 接线主窗 minimize / restore 事件：活动 agent tab 即时在 1920x1080 与前台 1:1 间切换", () => {
+    const svc = new WebBrowserService({
+      get: () => ({
+        language: "zh",
+        themeMode: "dark",
+        browser: { viewportDefault: "adaptive", tabLimit: 8, viewLruLimit: 3, partitionScope: "project", passwordManager: false, devtoolsMode: "right", permissions: {} },
+      }),
+    } as never);
+    const listeners = new Map<string, () => void>();
+    let minimized = false;
+    const win = {
+      isDestroyed: () => false,
+      isMinimized: () => minimized,
+      isVisible: () => true,
+      on: (ev: string, cb: () => void) => {
+        listeners.set(ev, cb);
+      },
+      webContents: { send: vi.fn() },
+    };
+    svc.attach(win as never);
+
+    const enableDeviceEmulation = vi.fn();
+    const disableDeviceEmulation = vi.fn();
+    const tab = {
+      id: "tab-agent",
+      owner: "agent",
+      agentViewport: { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false },
+      view: {
+        getBounds: () => ({ x: 0, y: 0, width: 720, height: 800 }),
+        webContents: {
+          id: 99,
+          isDestroyed: () => false,
+          getURL: () => "https://agent.example/",
+          enableDeviceEmulation,
+          disableDeviceEmulation,
+        },
+      },
+    } as unknown as WebTab;
+    const g = {
+      sessionId: "s1",
+      tabs: [tab],
+      activeTabId: "tab-agent",
+      popped: false,
+      popup: null,
+      popupOverlayOpen: false,
+      viewportPreset: "adaptive",
+    } as unknown as WebGroup;
+    (svc as unknown as { groups: Map<string, WebGroup> }).groups.set("s1", g);
+
+    // 最小化主窗 → 立即切回 1920x1080 后台仿真
+    minimized = true;
+    listeners.get("minimize")?.();
+    expect(enableDeviceEmulation).toHaveBeenCalledWith(
+      expect.objectContaining({ viewSize: { width: 1920, height: 1080 }, screenPosition: "desktop" }),
+    );
+
+    // 恢复主窗 → 立即解除 1920x1080 仿真回到前台 1:1 自适应
+    minimized = false;
+    listeners.get("restore")?.();
+    expect(disableDeviceEmulation).toHaveBeenCalledTimes(1);
   });
 
   it("worker / service_worker 未捕获异常汇入 consoleErrors，且子会话事件绝不泄漏给 agentCdpOn（契约 209③）", () => {

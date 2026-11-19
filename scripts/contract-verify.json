@@ -1,29 +1,5 @@
 {
   "contracts": {
-    "630": {
-      "kind": "visual",
-      "verify": [
-        "mobile/src/components/BackgroundRailPill.test.tsx"
-      ],
-      "owner": [
-        "mobile/src/components/BackgroundRailPill.tsx"
-      ]
-    },
-    "625": {
-      "kind": "visual",
-      "verify": [
-        "src/renderer/src/styles/themeTokens.test.ts"
-      ],
-      "owner": [
-        "src/renderer/src/styles/index.css",
-        "src/main/windowTheme.ts",
-        "src/main/notify/NotifyPopupWindow.ts",
-        "src/main/webbrowser/annotationLayer.ts",
-        "src/renderer/popup.html",
-        "resources/notify-popup/notify-popup.html",
-        "resources/slotbot/bubble.html"
-      ]
-    },
     "29": {
       "kind": "visual",
       "verify": [
@@ -1831,6 +1807,19 @@
         "mobile/src/components/sessionTree.tsx"
       ]
     },
+    "564": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/pages/SessionPage.retry.test.tsx",
+        "mobile/src/store/remoteStore.persist.test.ts"
+      ],
+      "owner": [
+        "mobile/src/pages/localQueueReconcile.ts",
+        "mobile/src/pages/SessionPage.tsx",
+        "mobile/src/store/remoteStore.ts",
+        "mobile/src/store/remotePersist.ts"
+      ]
+    },
     "565": {
       "kind": "invariant",
       "verify": [
@@ -1939,46 +1928,6 @@
         "mobile/src/components/RaceLaneSheet.tsx"
       ]
     },
-    "564": {
-      "kind": "invariant",
-      "verify": [
-        "mobile/src/pages/SessionPage.retry.test.tsx",
-        "mobile/src/store/remoteStore.persist.test.ts"
-      ],
-      "owner": [
-        "mobile/src/pages/localQueueReconcile.ts",
-        "mobile/src/pages/SessionPage.tsx",
-        "mobile/src/store/remoteStore.ts",
-        "mobile/src/store/remotePersist.ts"
-      ]
-    },
-    "576": {
-      "kind": "visual",
-      "verify": [
-        "mobile/src/components/RaceStatusPill.render.test.tsx"
-      ],
-      "owner": [
-        "mobile/src/components/RaceStatusPill.tsx"
-      ]
-    },
-    "578": {
-      "kind": "invariant",
-      "verify": [
-        "src/main/engine/shadowGitLock.test.ts",
-        "src/main/engine/changeTracker.baselineFallback.test.ts",
-        "src/shared/shadowGitNotice.test.ts",
-        "mobile/src/rpc/shadowRefusalParity.test.ts"
-      ],
-      "owner": [
-        "src/main/engine/shadowGitLock.ts",
-        "src/main/engine/shadowGit.ts",
-        "src/main/engine/changeTrackerFallback.ts",
-        "src/main/engine/changeTracker.ts",
-        "src/shared/shadowGitNotice.ts",
-        "src/shared/types.ts",
-        "mobile/src/rpc/protocol.ts"
-      ]
-    },
     "574": {
       "kind": "invariant",
       "verify": [
@@ -2020,6 +1969,33 @@
         "src/main/engine/kimi/KimiKapAdapter.ts",
         "src/main/engine/dsh/DshAdapter.ts",
         "src/main/engine/opencode/OpencodeAdapter.ts"
+      ]
+    },
+    "576": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/RaceStatusPill.render.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/RaceStatusPill.tsx"
+      ]
+    },
+    "578": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/shadowGitLock.test.ts",
+        "src/main/engine/changeTracker.baselineFallback.test.ts",
+        "src/shared/shadowGitNotice.test.ts",
+        "mobile/src/rpc/shadowRefusalParity.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/shadowGitLock.ts",
+        "src/main/engine/shadowGit.ts",
+        "src/main/engine/changeTrackerFallback.ts",
+        "src/main/engine/changeTracker.ts",
+        "src/shared/shadowGitNotice.ts",
+        "src/shared/types.ts",
+        "mobile/src/rpc/protocol.ts"
       ]
     },
     "579": {
@@ -2344,6 +2320,19 @@
         "src/main/browser/BrowserService.ts"
       ]
     },
+    "608": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/sessionTree.test.ts",
+        "src/renderer/src/components/ArchivedView.test.tsx",
+        "mobile/src/pages/ArchivePage.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/ArchivedView.tsx",
+        "mobile/src/pages/ArchivePage.tsx",
+        "src/shared/sessionTree.ts"
+      ]
+    },
     "609": {
       "kind": "invariant",
       "verify": [
@@ -2358,19 +2347,6 @@
         "mobile/src/components/SideChatOverlay.tsx",
         "mobile/src/components/RaceFireSheet.tsx",
         "mobile/src/components/RaceLaneSheet.tsx"
-      ]
-    },
-    "608": {
-      "kind": "invariant",
-      "verify": [
-        "src/shared/sessionTree.test.ts",
-        "src/renderer/src/components/ArchivedView.test.tsx",
-        "mobile/src/pages/ArchivePage.test.tsx"
-      ],
-      "owner": [
-        "src/renderer/src/components/ArchivedView.tsx",
-        "mobile/src/pages/ArchivePage.tsx",
-        "src/shared/sessionTree.ts"
       ]
     },
     "610": {
@@ -2543,6 +2519,21 @@
         "src/renderer/src/components/composer/ComposerAccountSlot.tsx"
       ]
     },
+    "625": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/styles/themeTokens.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/styles/index.css",
+        "src/main/windowTheme.ts",
+        "src/main/notify/NotifyPopupWindow.ts",
+        "src/main/webbrowser/annotationLayer.ts",
+        "src/renderer/popup.html",
+        "resources/notify-popup/notify-popup.html",
+        "resources/slotbot/bubble.html"
+      ]
+    },
     "626": {
       "kind": "process",
       "verify": [
@@ -2600,6 +2591,15 @@
         "mobile/src/components/UsageStatsTab.tsx"
       ]
     },
+    "630": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/BackgroundRailPill.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/BackgroundRailPill.tsx"
+      ]
+    },
     "631": {
       "kind": "invariant",
       "verify": [
@@ -2621,6 +2621,22 @@
       ],
       "owner": [
         "src/main/engine/antigravity/AntigravityAdapter.ts"
+      ]
+    },
+    "633": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/builtinTargetPlan.test.ts",
+        "src/main/browser/BrowserServiceBuiltin.test.ts",
+        "src/main/webbrowser/webTabLifecycle.test.ts",
+        "src/main/webbrowser/webAgentBridgeHost.test.ts"
+      ],
+      "owner": [
+        "src/main/browser/builtinTargetPlan.ts",
+        "src/main/browser/probePage.ts",
+        "src/main/browser/browserBuiltinPages.ts",
+        "src/main/webbrowser/webAgentBridgeHost.ts",
+        "src/main/webbrowser/webTabLifecycle.ts"
       ]
     }
   }

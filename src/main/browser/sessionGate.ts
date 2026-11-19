@@ -8,6 +8,7 @@
 import type { Page } from "playwright-core";
 
 import type { ActionScope, ActionScopeOutcome } from "./actionScope";
+import type { BuiltinTargetIdentity } from "./builtinTargetPlan";
 
 /** 单次 execute 的实例身份；outcome 与真实动作 settle 均不进入会话级暂存。 */
 export interface ActionPhase {
@@ -19,6 +20,7 @@ export interface ActionPhase {
   actionScope?: ActionScope;
   actionSettled?: boolean;
   expectedInspectOrigin?: string;
+  expectedBuiltinTarget?: BuiltinTargetIdentity;
   networkOriginFilter?: { expectedOrigin: string; whitelist?: readonly string[] };
 }
 
