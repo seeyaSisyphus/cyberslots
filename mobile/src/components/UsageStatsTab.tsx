@@ -322,8 +322,7 @@ export default function UsageStatsTab(): JSX.Element {
     void client
       .call<AntigravityAccountPoolSnapshot>('antigravity.accounts', { refresh }, 60_000)
       .then((snapshot) => {
-        writeAntigravityPoolCache(client.call, snapshot);
-        setAntigravityPool(snapshot);
+        setAntigravityPool(writeAntigravityPoolCache(client.call, snapshot));
       })
       .catch((cause: unknown) => setAntigravityError(cause instanceof Error ? cause.message : String(cause)))
       .finally(() => setAntigravityRefreshing(false));
@@ -336,8 +335,7 @@ export default function UsageStatsTab(): JSX.Element {
     void client
       .call<AntigravityAccountPoolSnapshot>('antigravity.accountRefresh', { slot }, 60_000)
       .then((snapshot) => {
-        writeAntigravityPoolCache(client.call, snapshot);
-        setAntigravityPool(snapshot);
+        setAntigravityPool(writeAntigravityPoolCache(client.call, snapshot));
       })
       .catch((cause: unknown) => setAntigravityError(cause instanceof Error ? cause.message : String(cause)))
       .finally(() => {
@@ -369,8 +367,7 @@ export default function UsageStatsTab(): JSX.Element {
         .call<AntigravityAccountPoolSnapshot>('antigravity.accounts', { refresh: false }, 60_000)
         .then((snapshot) => {
           if (!cancelled) {
-            writeAntigravityPoolCache(client.call, snapshot);
-            setAntigravityPool(snapshot);
+            setAntigravityPool(writeAntigravityPoolCache(client.call, snapshot));
           }
         })
         .catch(() => undefined);
@@ -429,6 +426,8 @@ export default function UsageStatsTab(): JSX.Element {
   );
   // 有真实 quota 的账号才出卡；初次失败且没有快照时仍给一张带错误信息的卡，但跳过未登录/已退出槽位。
   const antigravityAccountErrors = antigravityUsageAccountErrors(antigravityPool);
+  const antigravityBatchRefreshing =
+    antigravityPool?.refreshing === true && antigravityPool.refreshingScope !== 'single';
   const showAntigravity = (antigravityQuota?.accounts.length ?? 0) > 0 || antigravityError !== undefined || antigravityAccountErrors.length > 0;
   const chipCls = (on: boolean): React.CSSProperties => ({
     border: `1px solid ${on ? 'var(--accent)' : 'var(--line)'}`,
@@ -649,14 +648,14 @@ export default function UsageStatsTab(): JSX.Element {
                 <button
                   type="button"
                   aria-label={t('antigravityRefreshQuotas')}
-                  disabled={antigravityRefreshing || antigravityPool?.refreshing === true || connState !== 'ready'}
+                  disabled={antigravityRefreshing || antigravityBatchRefreshing || connState !== 'ready'}
                   onClick={() => {
                     haptics.impact('light');
                     loadAntigravity(true);
                   }}
                   className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ink-faint)] transition active:scale-95 active:bg-[var(--bg-hover)] disabled:opacity-40"
                 >
-                  {antigravityRefreshing || antigravityPool?.refreshing === true ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={13} />}
+                  {antigravityRefreshing || antigravityBatchRefreshing ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={13} />}
                 </button>
               </div>
               {antigravityError && (

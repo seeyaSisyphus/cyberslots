@@ -13,7 +13,7 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
-import { clearAntigravityPoolCache, writeAntigravityPoolCache } from '@shared/antigravityPoolCache';
+import { resetAntigravityPoolCache, writeAntigravityPoolCache } from '@shared/antigravityPoolCache';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import {
   acceptRuntimeSnapshot,
@@ -881,7 +881,7 @@ export const useRemoteStore = create<RemoteStore>()(
         client.resetResumeCursor();
         client.configure(relayUrl, hostId, '');
         resetMobileRuntimeCursors();
-        clearAntigravityPoolCache(client.call);
+        resetAntigravityPoolCache(client.call);
         client.disconnect();
         client.connect();
       },
@@ -926,7 +926,7 @@ export const useRemoteStore = create<RemoteStore>()(
         client.resetResumeCursor();
         client.disconnect();
         resetMobileRuntimeCursors();
-        clearAntigravityPoolCache(client.call);
+        resetAntigravityPoolCache(client.call);
         bumpRaceWindowEpoch();
         set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceMessageWindows: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, draftSelections: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
       },

@@ -32,6 +32,7 @@ import {
   channelWindowMetrics,
   currentQuota,
   loadQuotaCacheFromFile,
+  mergeQuotaCacheForFlush,
   quotaIsCurrent,
   quotaIsStaleDisplayable,
   reconcileSlotCooldowns,
@@ -156,14 +157,17 @@ export class AntigravityAccountPool {
   private readonly disagreedCooldowns = new Map<string, DisagreedCooldownPin>();
   private pinsDirty = false;
   private readonly emailLogCache = new Map<AntigravityAccountSlotId, EmailLogCacheEntry>();
+  private poolId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  private revision = 0;
   private allInFlight: Promise<void> | undefined;
   private allPendingSlots: AntigravityAccountSlotId[] = [];
   private readonly allForcedSlots = new Set<AntigravityAccountSlotId>();
+  private readonly allBatchProbedSlots = new Set<AntigravityAccountSlotId>();
+  private allBatchForce = false;
   private singleQueuedSlots: AntigravityAccountSlotId[] = [];
   private readonly probeActiveSlots = new Set<AntigravityAccountSlotId>();
   private probeBusy = false;
   private probeWaiters: Array<() => void> = [];
-  private queuedForce: { prioritySlot?: AntigravityAccountSlotId } | undefined;
   private readonly failoverByKey = new Map<string, Promise<AntigravityFailoverResult>>();
   private failoverTail: Promise<void> = Promise.resolve();
   private usageCancelVersion = 0;
@@ -284,13 +288,16 @@ export class AntigravityAccountPool {
     this.unavailableModels.clear();
     this.proDowngraded.clear();
     this.queriedAt = 0;
+    this.poolId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    this.revision = 0;
     this.allPendingSlots = [];
     this.allForcedSlots.clear();
+    this.allBatchProbedSlots.clear();
+    this.allBatchForce = false;
     this.singleQueuedSlots = [];
     this.probeActiveSlots.clear();
     this.probeBusy = false;
     for (const wake of this.probeWaiters.splice(0)) wake();
-    this.queuedForce = undefined;
     this.dirtySlots.clear();
     this.dirtySeq.clear();
     this.state = initialState();
@@ -352,7 +359,12 @@ export class AntigravityAccountPool {
 
   private flushQuotaCache(): void {
     this.pinsDirty = false;
-    writeQuotaCacheFile(this.quotaCacheFile(), this.options.rootDir, this.quotaCache, this.disagreedCooldowns);
+    writeQuotaCacheFile(
+      this.quotaCacheFile(),
+      this.options.rootDir,
+      mergeQuotaCacheForFlush(this.quotaCache, this.staleQuotaCache, this.now()),
+      this.disagreedCooldowns,
+    );
   }
 
   private assignAccountState(slot: AntigravityAccountSlotId, next: AccountState): void {
@@ -582,6 +594,8 @@ export class AntigravityAccountPool {
   /** 由预热等后台执行器上报登录失效：复用粘性暂停并刷新缓存视图，避免后续自动探测继续弹登录页。 */
   noteAuthRequired(slot: AntigravityAccountSlotId): void {
     this.markAuthRequired(slot);
+    this.dirtySlots.delete(slot);
+    this.staleQuotaCache.delete(slot);
     const prevQuota = this.views.get(slot)?.quota;
     this.views.set(slot, {
       slot,
@@ -590,6 +604,7 @@ export class AntigravityAccountPool {
       error: 'agy 需要重新登录（后台额度查询已暂停；完成登录或点刷新可立即重试）',
       ...(prevQuota && quotaIsCurrent(prevQuota, this.now()) ? { quota: prevQuota } : {}),
     });
+    this.emitPoolUpdated();
   }
 
   private readonly quotaListeners = new Set<(slot: AntigravityAccountSlotId, view: AntigravityAccountView) => void>();
@@ -608,9 +623,9 @@ export class AntigravityAccountPool {
     };
   }
 
-  private emitPoolUpdated(): void {
+  private emitPoolUpdated(existing?: AntigravityAccountPoolSnapshot): void {
     if (this.disposed || this.poolListeners.size === 0) return;
-    const snap = this.snapshot();
+    const snap = existing ?? this.snapshot();
     for (const listener of [...this.poolListeners]) {
       try {
         listener(snap);
@@ -770,8 +785,15 @@ export class AntigravityAccountPool {
     const cliMissing = antigravityCliMissing(this.options.cliPath);
     const cliMissingError = cliMissing ? antigravityCliMissingMessage(this.options.cliPath) : undefined;
     const activeAndQueued = this.activeAndQueuedProbeSlots();
-    const refreshing = activeAndQueued.length > 0 || this.queuedForce !== undefined;
+    const refreshing = activeAndQueued.length > 0;
+    const refreshingScope: 'all' | 'single' | undefined = refreshing
+      ? this.allInFlight
+        ? 'all'
+        : 'single'
+      : undefined;
     return {
+      poolId: this.poolId,
+      revision: ++this.revision,
       activeSlot: this.state.activeSlot,
       multiAccountSupported: this.credentialIsolated(2),
       accounts: this.managedSlots.map((slot) => {
@@ -815,6 +837,7 @@ export class AntigravityAccountPool {
       }),
       queriedAt: this.queriedAt,
       refreshing,
+      ...(refreshingScope ? { refreshingScope } : {}),
       ...(activeAndQueued.length > 0 ? { refreshingSlots: activeAndQueued } : {}),
     };
   }
@@ -844,7 +867,7 @@ export class AntigravityAccountPool {
     this.persist();
     log.info('engine.antigravity', 'account slot added', { slot: next, total: this.managedSlots.length });
     const snap = this.snapshot();
-    this.emitPoolUpdated();
+    this.emitPoolUpdated(snap);
     return snap;
   }
 
@@ -880,7 +903,7 @@ export class AntigravityAccountPool {
     log.info('engine.antigravity', 'account slot removed', { slot, total: this.managedSlots.length });
     this.emitSlotInvalidated(slot, 'removed');
     const snap = this.snapshot();
-    this.emitPoolUpdated();
+    this.emitPoolUpdated(snap);
     return snap;
   }
 
@@ -893,7 +916,7 @@ export class AntigravityAccountPool {
     this.markSlotDirty(slot);
     this.persist();
     const snap = this.snapshot();
-    this.emitPoolUpdated();
+    this.emitPoolUpdated(snap);
     return snap;
   }
 
@@ -1079,6 +1102,7 @@ export class AntigravityAccountPool {
       });
       log.info('engine.antigravity', 'account quota checked', { slot, windows: quota.windows.length });
       for (const listener of this.quotaListeners) listener(slot, view);
+      if (!this.probeActiveSlots.has(slot)) this.emitPoolUpdated();
       return view;
     } catch (error) {
       if (!current()) return { slot, isolated: slot !== 1, status: 'error', error: '额度查询已被更新请求取代' };
@@ -1124,6 +1148,7 @@ export class AntigravityAccountPool {
         ...(retainedQuota ? { quota: retainedQuota } : {}),
       };
       this.views.set(slot, view);
+      if (!this.probeActiveSlots.has(slot)) this.emitPoolUpdated();
       return view;
     }
   }
@@ -1171,10 +1196,15 @@ export class AntigravityAccountPool {
     this.emitPoolUpdated();
   }
 
+  private canRunProbeSlot(slot: AntigravityAccountSlotId): boolean {
+    return !this.disposed && this.managedSlots.includes(slot) && this.shouldQuery(slot) && !this.logins.has(slot);
+  }
+
   private async runSerialProbe(
     slot: AntigravityAccountSlotId,
     fn: () => Promise<void>,
     onDequeue?: () => void,
+    shouldRun?: () => boolean,
   ): Promise<void> {
     if (this.probeBusy) {
       await new Promise<void>((resolve) => {
@@ -1184,7 +1214,7 @@ export class AntigravityAccountPool {
     this.probeBusy = true;
     try {
       onDequeue?.();
-      if (this.disposed) return;
+      if (this.disposed || (shouldRun && !shouldRun())) return;
       this.probeActiveSlots.add(slot);
       this.emitPoolUpdated();
       try {
@@ -1219,18 +1249,19 @@ export class AntigravityAccountPool {
       return this.snapshot();
     }
     this.singleQueuedSlots.push(slot);
-    this.emitPoolUpdated();
+    const snap = this.snapshot();
+    this.emitPoolUpdated(snap);
     void this.runSerialProbe(
       slot,
       async () => {
-        if (!this.shouldQuery(slot) || this.logins.has(slot)) return;
         await this.queryAccount(slot, true);
       },
       () => {
         this.singleQueuedSlots = this.singleQueuedSlots.filter((s) => s !== slot);
       },
+      () => this.canRunProbeSlot(slot),
     );
-    return this.snapshot();
+    return snap;
   }
 
   /** 账号池快照。`wait=false`（默认非强制）立即返回当前快照并在后台串行按优先级刷新；
@@ -1248,8 +1279,23 @@ export class AntigravityAccountPool {
     }
     if (force && this.allInFlight) {
       if (!wait) {
-        this.queuedForce = { prioritySlot: prioritySlot ?? this.queuedForce?.prioritySlot };
-        if (prioritySlot !== undefined) this.promotePendingSlot(prioritySlot, true);
+        if (!this.allBatchForce) {
+          this.allBatchForce = true;
+          const extra = this.managedSlots.filter(
+            (s) =>
+              this.canRunProbeSlot(s) &&
+              !this.probeActiveSlots.has(s) &&
+              !this.singleQueuedSlots.includes(s) &&
+              !this.allBatchProbedSlots.has(s) &&
+              !this.allPendingSlots.includes(s),
+          );
+          const merged = [...this.allPendingSlots, ...extra];
+          for (const s of merged) this.allForcedSlots.add(s);
+          this.allPendingSlots = this.prioritizeProbeSlots(merged, prioritySlot);
+          this.emitPoolUpdated();
+        } else if (prioritySlot !== undefined) {
+          this.promotePendingSlot(prioritySlot, true);
+        }
         return this.snapshot();
       }
       while (this.allInFlight) await this.allInFlight;
@@ -1257,11 +1303,19 @@ export class AntigravityAccountPool {
     const now = this.now();
     const targetSlots = this.prioritizeProbeSlots(
       force
-        ? this.managedSlots.filter((slot) => this.shouldQuery(slot))
+        ? this.managedSlots.filter(
+            (slot) =>
+              this.shouldQuery(slot) &&
+              !this.logins.has(slot) &&
+              !this.probeActiveSlots.has(slot) &&
+              !this.singleQueuedSlots.includes(slot),
+          )
         : this.managedSlots.filter((slot) => this.slotNeedsAutoQuery(slot, now)),
       prioritySlot,
     );
     if (targetSlots.length === 0) return this.snapshot();
+    this.allBatchForce = force;
+    this.allBatchProbedSlots.clear();
     this.allPendingSlots = [...targetSlots];
     let resolveBatch!: () => void;
     const batchPromise = new Promise<void>((resolve) => {
@@ -1308,68 +1362,58 @@ export class AntigravityAccountPool {
   }
 
   private async refreshAll(initialSlots: AntigravityAccountSlotId[], initialForce: boolean): Promise<void> {
-    let slots = initialSlots;
-    let force = initialForce;
-    for (;;) {
-      this.allPendingSlots = [...slots];
-      // 先锁定启动瞬间已在途的兼容查询（如 findFailover 正在跑的 fresh 探测），避免串行排在后面的槽位在对方刚收尾后重复拉起第二次 `/usage`。
-      const reused = new Map(slots.map((slot) => [slot, this.reusableInFlight(slot, force)] as const));
-      let timedOut = false;
-      const task = (async (): Promise<void> => {
-        while (this.allPendingSlots.length > 0) {
-          if (this.disposed || timedOut) return;
-          const slot = this.allPendingSlots[0]!;
-          let dequeued = false;
-          let slotForce = false;
-          await this.runSerialProbe(
-            slot,
-            async () => {
-              const existing = !slotForce || force ? reused.get(slot) : undefined;
-              await (existing ?? this.queryAccount(slot, slotForce));
-            },
-            () => {
-              dequeued = true;
-              const idx = this.allPendingSlots.indexOf(slot);
-              if (idx >= 0) this.allPendingSlots.splice(idx, 1);
-              slotForce = force || this.allForcedSlots.delete(slot);
-            },
-          );
-          if (!dequeued) {
+    this.allBatchForce = initialForce;
+    this.allBatchProbedSlots.clear();
+    this.allPendingSlots = [...initialSlots];
+    // 先锁定启动瞬间已在途的兼容查询（如 findFailover 正在跑的 fresh 探测），避免串行排在后面的槽位在对方刚收尾后重复拉起第二次 `/usage`。
+    const reused = new Map(initialSlots.map((slot) => [slot, this.reusableInFlight(slot, initialForce)] as const));
+    let timedOut = false;
+    const task = (async (): Promise<void> => {
+      while (this.allPendingSlots.length > 0) {
+        if (this.disposed || timedOut) return;
+        const slot = this.allPendingSlots[0]!;
+        let dequeued = false;
+        let slotForce = false;
+        await this.runSerialProbe(
+          slot,
+          async () => {
+            this.allBatchProbedSlots.add(slot);
+            const existing = !slotForce || initialForce ? reused.get(slot) : undefined;
+            await (existing ?? this.queryAccount(slot, slotForce));
+          },
+          () => {
+            dequeued = true;
             const idx = this.allPendingSlots.indexOf(slot);
             if (idx >= 0) this.allPendingSlots.splice(idx, 1);
-          }
+            slotForce = this.allBatchForce || this.allForcedSlots.delete(slot);
+          },
+          () => !timedOut && this.canRunProbeSlot(slot),
+        );
+        if (!dequeued) {
+          const idx = this.allPendingSlots.indexOf(slot);
+          if (idx >= 0) this.allPendingSlots.splice(idx, 1);
         }
-      })();
-      const deadlineMs = Math.max(MIN_REFRESH_ALL_DEADLINE_MS, slots.length * PER_BATCH_DEADLINE_MS);
-      try {
-        await withDeadline(task, deadlineMs, () => {
-          timedOut = true;
-          this.allPendingSlots = [];
-          this.allForcedSlots.clear();
-          for (const child of this.usageChildren.values()) void child.cancel();
-          return new Error('账号额度查询整体超时');
-        });
-      } catch (error) {
-        log.warn('engine.antigravity', 'account quota query deadline', { error: diagnostic(error) });
-      } finally {
+      }
+    })();
+    const deadlineMs = Math.max(
+      MIN_REFRESH_ALL_DEADLINE_MS,
+      Math.max(initialSlots.length, this.managedSlots.length) * PER_BATCH_DEADLINE_MS,
+    );
+    try {
+      await withDeadline(task, deadlineMs, () => {
+        timedOut = true;
         this.allPendingSlots = [];
         this.allForcedSlots.clear();
-      }
-      if (!this.disposed && this.queuedForce) {
-        const next = this.queuedForce;
-        this.queuedForce = undefined;
-        force = true;
-        slots = this.prioritizeProbeSlots(
-          this.managedSlots.filter((slot) => this.shouldQuery(slot)),
-          next.prioritySlot,
-        );
-        if (slots.length > 0) {
-          this.allPendingSlots = [...slots];
-          this.emitPoolUpdated();
-          continue;
-        }
-      }
-      break;
+        for (const child of this.usageChildren.values()) void child.cancel();
+        return new Error('账号额度查询整体超时');
+      });
+    } catch (error) {
+      log.warn('engine.antigravity', 'account quota query deadline', { error: diagnostic(error) });
+    } finally {
+      this.allPendingSlots = [];
+      this.allForcedSlots.clear();
+      this.allBatchProbedSlots.clear();
+      this.allBatchForce = false;
     }
   }
 
@@ -1552,7 +1596,7 @@ export class AntigravityAccountPool {
     const view = this.views.get(slot);
     if (view) this.views.set(slot, { ...view, login: undefined });
     const snap = this.snapshot();
-    this.emitPoolUpdated();
+    this.emitPoolUpdated(snap);
     return snap;
   }
 
@@ -1584,7 +1628,7 @@ export class AntigravityAccountPool {
     log.info('engine.antigravity', 'account logged out', { slot });
     this.emitSlotInvalidated(slot, 'logged-out');
     const snap = this.snapshot();
-    this.emitPoolUpdated();
+    this.emitPoolUpdated(snap);
     return snap;
   }
 
@@ -1615,11 +1659,12 @@ export class AntigravityAccountPool {
     this.staleQuotaCache.clear();
     this.allPendingSlots = [];
     this.allForcedSlots.clear();
+    this.allBatchProbedSlots.clear();
+    this.allBatchForce = false;
     this.singleQueuedSlots = [];
     this.probeActiveSlots.clear();
     this.probeBusy = false;
     for (const wake of this.probeWaiters.splice(0)) wake();
-    this.queuedForce = undefined;
     this.dirtySlots.clear();
     this.dirtySeq.clear();
     this.unavailableModels.clear();

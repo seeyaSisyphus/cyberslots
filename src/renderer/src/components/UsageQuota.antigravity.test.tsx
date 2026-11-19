@@ -36,16 +36,17 @@ async function flush(): Promise<void> {
 }
 
 function poolFor(slot: AntigravityAccountSlotId, remainingFraction: number): AntigravityAccountPoolSnapshot {
+  const now = Date.now();
   return {
     activeSlot: 1,
-    queriedAt: slot,
+    queriedAt: now,
     accounts: [
       {
         slot,
         isolated: slot > 1,
         status: 'ready',
         quota: {
-          queriedAt: slot,
+          queriedAt: now,
           windows: [{ channel: 'gemini', window: 'weekly', remainingFraction }],
         },
       },
@@ -139,9 +140,10 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
   });
 
   it('合并计费池账号（argonInGemini: true）显示为 Gemini + Argon，不重复渲染独立 Argon 行', async () => {
+    const now = Date.now();
     const mergedPool: AntigravityAccountPoolSnapshot = {
       activeSlot: 8,
-      queriedAt: 1,
+      queriedAt: now,
       multiAccountSupported: true,
       accounts: [
         {
@@ -151,7 +153,7 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
           status: 'ready',
           email: 'merged@example.com',
           quota: {
-            queriedAt: 1,
+            queriedAt: now,
             argonInGemini: true,
             windows: [
               { channel: 'thirdParty', window: '5h', remainingFraction: 1 },

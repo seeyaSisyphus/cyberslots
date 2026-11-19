@@ -210,8 +210,7 @@ export function AntigravityAccounts({
     setError(undefined);
     try {
       const next = await request();
-      writeAntigravityPoolCache(client.call, next);
-      setPool(next);
+      setPool(writeAntigravityPoolCache(client.call, next));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -225,8 +224,7 @@ export function AntigravityAccounts({
     setError(undefined);
     try {
       const next = await client.call<AntigravityAccountPoolSnapshot>('antigravity.accountRefresh', { slot }, 60_000);
-      writeAntigravityPoolCache(client.call, next);
-      setPool(next);
+      setPool(writeAntigravityPoolCache(client.call, next));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -241,22 +239,21 @@ export function AntigravityAccounts({
   useEffect(() => {
     if (!pool?.refreshing) return;
     let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async (): Promise<void> => {
-      const next = await client.call<AntigravityAccountPoolSnapshot>('antigravity.accounts', { refresh: false }, 60_000).catch(() => undefined);
-      if (cancelled) return;
-      if (next) {
-        writeAntigravityPoolCache(client.call, next);
-        setPool(next);
-      }
-      if (next?.refreshing) timer = setTimeout(() => void poll(), 1500);
-    };
-    timer = setTimeout(() => void poll(), 1500);
+    const timer = setTimeout(() => {
+      void client
+        .call<AntigravityAccountPoolSnapshot>('antigravity.accounts', { refresh: false }, 60_000)
+        .then((next) => {
+          if (!cancelled) {
+            setPool(writeAntigravityPoolCache(client.call, next));
+          }
+        })
+        .catch(() => undefined);
+    }, 1500);
     return () => {
       cancelled = true;
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
     };
-  }, [pool?.refreshing]);
+  }, [pool]);
 
   useEffect(() => {
     const active = pool?.accounts.some((account) => account.login && account.login.status !== 'ready' && account.login.status !== 'error');
@@ -267,8 +264,7 @@ export function AntigravityAccounts({
       const next = await client.call<AntigravityAccountPoolSnapshot>('antigravity.accounts', { refresh: false }, 60_000).catch(() => undefined);
       if (cancelled) return;
       if (next) {
-        writeAntigravityPoolCache(client.call, next);
-        setPool(next);
+        setPool(writeAntigravityPoolCache(client.call, next));
       }
       if (next?.accounts.some((account) => account.login && account.login.status !== 'ready' && account.login.status !== 'error')) timer = setTimeout(() => void poll(), 1500);
     };
@@ -301,6 +297,7 @@ export function AntigravityAccounts({
 
   const multiAccount = antigravityMultiAccountSupported(pool);
   const visibleAccounts = antigravityVisibleAccounts(pool);
+  const batchRefreshing = pool?.refreshing === true && pool.refreshingScope !== 'single';
 
   const statusLabel = (account: AntigravityAccountView): string => {
     if (antigravityLoginInProgress(account)) {
@@ -345,14 +342,14 @@ export function AntigravityAccounts({
           <button
             type="button"
             aria-label={t('antigravityRefreshQuotas')}
-            disabled={busy !== undefined}
+            disabled={busy !== undefined || batchRefreshing}
             onClick={() => {
               haptic.impact('light');
               void call('refresh', () => client.call('antigravity.accounts', { refresh: true }, 60_000));
             }}
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-line/50 bg-bg-panel/75 text-ink-faint transition active:scale-[0.95] active:bg-bg-hover active:text-ink disabled:opacity-40"
           >
-            {busy === 'refresh' || pool?.refreshing ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={14} />}
+            {busy === 'refresh' || batchRefreshing ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={14} />}
           </button>
         </div>
       </div>

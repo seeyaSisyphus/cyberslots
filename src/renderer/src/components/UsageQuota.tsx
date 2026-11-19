@@ -105,12 +105,12 @@ export function readDesktopAntigravityPool(): AntigravityAccountPoolSnapshot | u
   return readAntigravityPoolCache(window.cyberslots?.antigravityAccountsGet);
 }
 
-export function writeDesktopAntigravityPool(snapshot: AntigravityAccountPoolSnapshot): void {
-  writeAntigravityPoolCache(window.cyberslots?.antigravityAccountsGet, snapshot);
+export function writeDesktopAntigravityPool(snapshot: AntigravityAccountPoolSnapshot): AntigravityAccountPoolSnapshot {
+  return writeAntigravityPoolCache(window.cyberslots?.antigravityAccountsGet, snapshot);
 }
 
 export function subscribeDesktopAntigravityPool(
-  onPool: (snapshot: AntigravityAccountPoolSnapshot) => void,
+  onPool: (snapshot: AntigravityAccountPoolSnapshot | undefined) => void,
 ): () => void {
   const key = window.cyberslots?.antigravityAccountsGet;
   const onUpdated = window.cyberslots?.onAntigravityAccountsUpdated;
@@ -157,8 +157,7 @@ export function useAntigravityAccountPool(
       const call = prioritySlot !== undefined ? fn(force, prioritySlot) : fn(force);
       const query = call
         .then((next) => {
-          writeDesktopAntigravityPool(next);
-          setPool(next);
+          setPool(writeDesktopAntigravityPool(next));
         })
         .catch((cause: unknown) => {
           setError(cause instanceof Error ? cause.message : String(cause));
@@ -175,8 +174,7 @@ export function useAntigravityAccountPool(
     setError(undefined);
     void fn(slot)
       .then((next) => {
-        writeDesktopAntigravityPool(next);
-        setPool(next);
+        setPool(writeDesktopAntigravityPool(next));
       })
       .catch((cause: unknown) => {
         setError(cause instanceof Error ? cause.message : String(cause));
@@ -201,8 +199,7 @@ export function useAntigravityAccountPool(
       void call
         .then((next) => {
           if (!cancelled) {
-            writeDesktopAntigravityPool(next);
-            setPool(next);
+            setPool(writeDesktopAntigravityPool(next));
           }
         })
         .catch(() => undefined);
@@ -212,7 +209,14 @@ export function useAntigravityAccountPool(
       clearTimeout(timer);
     };
   }, [active, pool, prioritySlot]);
-  return { pool, refreshing: refreshing || pool?.refreshing === true, refreshingSlot: pendingSlot, error, refresh, refreshAccount };
+  return {
+    pool,
+    refreshing: refreshing || (pool?.refreshing === true && pool.refreshingScope !== 'single'),
+    refreshingSlot: pendingSlot,
+    error,
+    refresh,
+    refreshAccount,
+  };
 }
 
 /** window 智能本地化标签（区分 5小时 与 7天周额度）。 */

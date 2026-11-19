@@ -20,9 +20,10 @@ import { AddMenu } from './Composer';
 const SID = 's-agy-menu';
 const roots: Root[] = [];
 
+const FRESH_AT = Date.now();
 const multiPool: AntigravityAccountPoolSnapshot = {
   activeSlot: 1,
-  queriedAt: 1_700_000_000_000,
+  queriedAt: FRESH_AT,
   multiAccountSupported: true,
   accounts: [
     {
@@ -32,7 +33,7 @@ const multiPool: AntigravityAccountPoolSnapshot = {
       status: 'ready',
       email: 'current-free@example.com',
       quota: {
-        queriedAt: 1_700_000_000_000,
+        queriedAt: FRESH_AT,
         windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }],
       },
     },
@@ -43,7 +44,7 @@ const multiPool: AntigravityAccountPoolSnapshot = {
       status: 'ready',
       email: 'pro.member@gmail.com',
       quota: {
-        queriedAt: 1_700_000_000_000,
+        queriedAt: FRESH_AT,
         windows: [
           { channel: 'thirdParty', window: '5h', remainingFraction: 0.9 },
           { channel: 'gemini', window: '5h', remainingFraction: 1 },
@@ -57,7 +58,7 @@ const multiPool: AntigravityAccountPoolSnapshot = {
       status: 'ready',
       email: 'free4@example.com',
       quota: {
-        queriedAt: 1_700_000_000_000,
+        queriedAt: FRESH_AT,
         windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }],
       },
     },

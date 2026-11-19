@@ -648,4 +648,66 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(host.textContent).toContain('95%');
     expect(host.querySelector('[data-account-stale]')).toBeNull();
   });
+
+  it('unpair() 调用 resetAntigravityPoolCache 清空存活组件快照且保留订阅以接收新主机推送', async () => {
+    const initialPool: AntigravityAccountPoolSnapshot = {
+      poolId: 'host-a',
+      revision: 1,
+      activeSlot: 1,
+      queriedAt: NOW,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          email: 'old-host@example.com',
+          quota: { queriedAt: NOW, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.42 }] },
+        },
+      ],
+    };
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return EMPTY_STATS;
+      if (method === 'usage.providerQuota') return [];
+      if (method === 'usage.ompQuota') return { ok: false, accounts: [], queriedAt: NOW };
+      if (method === 'antigravity.accounts') return initialPool;
+      return null;
+    });
+    await renderTab();
+    expect(host.textContent).toContain('old-host@example.com');
+    expect(host.textContent).toContain('42%');
+
+    // 解绑设备：存活组件应立即清空旧主机快照
+    await act(async () => {
+      useRemoteStore.getState().unpair();
+      await Promise.resolve();
+    });
+    expect(host.textContent).not.toContain('old-host@example.com');
+    expect(host.textContent).not.toContain('42%');
+
+    // 重新连接新主机后，存活组件无需重挂仍能实时收到 antigravity.accountsUpdated 推送
+    await act(async () => {
+      useRemoteStore.getState().handleEvent('antigravity.accountsUpdated', {
+        poolId: 'host-b',
+        revision: 1,
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: true,
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            email: 'new-host@example.com',
+            quota: { queriedAt: NOW, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.97 }] },
+          },
+        ],
+      });
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain('new-host@example.com');
+    expect(host.textContent).toContain('97%');
+  });
 });
