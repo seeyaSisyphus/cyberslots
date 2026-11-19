@@ -246,6 +246,9 @@ export interface AppSettings {
    *  **两态语义**：`[]` = 「一个都不隐藏」≠「未配置」（与相邻 `builtinAgentSwitches`
    *  的「空 = 不注入」三态字段刻意相反，见 `@shared/remote` 的 `mergeHiddenModelsDelta`）。 */
   ompHiddenModels: string[];
+  /** Pi 隐藏模型黑名单（slug = provider/modelID）。默认全显示，
+   *  只影响本程序内的选择器/赛马配置展示 — 不写 ~/.pi。 */
+  piHiddenModels: string[];
   /** 引擎选择列表的展示顺序（新建会话、侧栏快捷创建、切换引擎、
    *  赛马角色下拉统一生效）。缺失/非法项由读取端剔除并补全到末尾。 */
   engineOrder: EngineId[];
