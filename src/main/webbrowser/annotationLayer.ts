@@ -78,9 +78,9 @@ export const ANNOTATION_LAYER_SRC = `
   // index.css 的 token（奶油浅色 / 纯白浅色 / 暖黑深色 + 品牌金），注入页内复刻应用观感。
   let theme = 'light';
   const PALETTE = {
-    light: { panel: '#f9f6ea', input: '#fcf8ec', line: '#e9e4d3', ink: '#37352f', soft: '#605e56', faint: '#6f6b62', accent: '#96721f', accentText: '#ffffff', accentSoft: '#f1e8cf', err: '#c5493f', gold: '#96721f', goldFill: 'rgba(150,114,31,.10)', goldFillSoft: 'rgba(150,114,31,.06)', shadow: '0 10px 30px rgba(55,53,47,.14),0 2px 8px rgba(55,53,47,.08)' },
-    white: { panel: '#f3f4f6', input: '#ffffff', line: '#e5e7eb', ink: '#1f2328', soft: '#59636e', faint: '#8c959f', accent: '#96721f', accentText: '#ffffff', accentSoft: '#f1e8cf', err: '#c5493f', gold: '#96721f', goldFill: 'rgba(150,114,31,.10)', goldFillSoft: 'rgba(150,114,31,.06)', shadow: '0 10px 30px rgba(31,35,40,.12),0 2px 8px rgba(31,35,40,.06)' },
-    dark: { panel: '#242220', input: '#211f1e', line: '#34312e', ink: '#eceae3', soft: '#c6c2b8', faint: '#a09b92', accent: '#cea54b', accentText: '#1a1918', accentSoft: '#352e20', err: '#d14d41', gold: '#cea54b', goldFill: 'rgba(206,165,75,.12)', goldFillSoft: 'rgba(206,165,75,.07)', shadow: '0 12px 32px rgba(0,0,0,.5),0 2px 8px rgba(0,0,0,.4)' },
+    light: { panel: '#f6f4f2', input: '#fefdfc', line: '#e2dfdc', ink: '#37352f', soft: '#605e56', faint: '#6f6b62', accent: '#96721f', accentText: '#ffffff', accentSoft: '#f4eee1', err: '#c5493f', gold: '#96721f', goldFill: 'rgba(150,114,31,.10)', goldFillSoft: 'rgba(150,114,31,.06)', shadow: '0 10px 30px rgba(55,53,47,.14),0 2px 8px rgba(55,53,47,.08)' },
+    white: { panel: '#f3f4f6', input: '#ffffff', line: '#e5e7eb', ink: '#1f2328', soft: '#59636e', faint: '#8c959f', accent: '#96721f', accentText: '#ffffff', accentSoft: '#f4eee1', err: '#c5493f', gold: '#96721f', goldFill: 'rgba(150,114,31,.10)', goldFillSoft: 'rgba(150,114,31,.06)', shadow: '0 10px 30px rgba(31,35,40,.12),0 2px 8px rgba(31,35,40,.06)' },
+    dark: { panel: '#242220', input: '#211f1e', line: '#34312e', ink: '#cecdc3', soft: '#b0aca2', faint: '#969188', accent: '#cea54b', accentText: '#1a1918', accentSoft: '#352e20', err: '#d14d41', gold: '#cea54b', goldFill: 'rgba(206,165,75,.12)', goldFillSoft: 'rgba(206,165,75,.07)', shadow: '0 12px 32px rgba(0,0,0,.5),0 2px 8px rgba(0,0,0,.4)' },
   };
   function applyTheme() {
     if (!host) return;

@@ -21,9 +21,9 @@ interface ChromeColors {
 // 整条顶栏无缝；主内容浮层（--bg）带左上大圆角浮在画布上。
 // 浅色有两肤：light = 米色护眼（奶油暖调），white = 纯白中性；深色单一。
 export const THEME_CHROME: Record<ResolvedMode, ChromeColors> = {
-  light: { bg: '#F0ECDF', symbol: '#37352F' },
+  light: { bg: '#F2F0EE', symbol: '#37352F' },
   white: { bg: '#F8F9FA', symbol: '#1F2328' },
-  dark: { bg: '#0F0E0E', symbol: '#ECEAE3' },
+  dark: { bg: '#0F0E0E', symbol: '#CECDC3' },
 };
 
 export const TITLEBAR_HEIGHT = 40;

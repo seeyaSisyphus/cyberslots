@@ -76,7 +76,7 @@ export const CM_THEME = EditorView.theme({
   // 当光标行落在选区内时，左侧 inset 阴影标明光标位置；与选区背景叠加可见。
   '.cm-cursor-in-selection': { boxShadow: 'inset 2px 0 0 color-mix(in srgb, var(--brand-hi) 70%, transparent)' },
   // 光标所在行（非选区）— 暖调中性提亮，bg-hover 比容器 bg-input 亮一级，
-  // 深浅主题自动切换（暗=#2c2a27，亮=#f4f0e1），不用 alpha 混合避免 CM 底色渗透。
+  // 深浅主题自动切换（暗=#2c2a27，亮=#eceae8），不用 alpha 混合避免 CM 底色渗透。
   '.cm-activeLine': { backgroundColor: 'var(--bg-hover)' },
   // 当前行行号：背景用 bg-active（比正文当前行的 bg-hover 再强一档：
   // 深色里更亮、浅色里更深），让「行号块」作为当前行锚点更明确，文字提为 ink。
@@ -87,7 +87,7 @@ export const CM_THEME = EditorView.theme({
   // 颜色走 CSS 变量，data-mode 切换时深浅色自动跟随。
   // 验证方法：进入文件编辑态后，DevTools 检查 .cm-activeLineGutter 的 computed
   // background 应为 var(--bg-active) 而非 #e2f2ff / #222227；切浅/深主题应分别看到
-  // #dad2c0 / #363330（而不是两边都是同一个浅蓝）。
+  // #dbd8d5 / #363330（而不是两边都是同一个浅蓝）。
   '& .cm-lineNumbers .cm-activeLineGutter': {
     backgroundColor: 'var(--bg-active)',
     color: 'var(--ink)',

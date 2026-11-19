@@ -145,4 +145,77 @@ describe('主题语义色 token 完备性', () => {
     expect(noLayers).toMatch(/(?:^|[\r\n}])\s*\.seg-pill\s*\{/);
     expect(noLayers).toContain(".seg-track button:not([data-active='true']):not([aria-disabled='true']):not(:disabled) > svg");
   });
+
+  it('桌面暖色护眼浅肤（:root）严格遵循「暖白宣纸 × 暖云石」单调明度阶梯与三通道等差极低黄度约束（根除绿黄偏色与全屏泛黄）', () => {
+    const ladder = [
+      '--bg-input',
+      '--bg',
+      '--bg-panel',
+      '--bg-canvas',
+      '--bg-hover',
+      '--seg-track-bg',
+      '--line',
+      '--bg-active',
+    ] as const;
+    const hexes = ladder.map((token) => extractVar(':root', token));
+    const lums = hexes.map((h) => relLum(parseHex(h)));
+
+    // 1. 明度严格单调递减：输入框浮层最亮，侧栏画布（--bg-canvas）亮于悬浮态（--bg-hover），
+    //    且主阅读纸张（--bg）与侧栏画布（--bg-canvas）拉开 ≥1.09:1 明度对比，防止左右融成一片。
+    for (let i = 0; i < lums.length - 1; i++) {
+      expect(
+        lums[i]!,
+        `${ladder[i]} (${hexes[i]}) 明度应高于 ${ladder[i + 1]} (${hexes[i + 1]})`,
+      ).toBeGreaterThan(lums[i + 1]!);
+    }
+    expect(contrastRatio(extractVar(':root', '--bg'), extractVar(':root', '--bg-canvas'))).toBeGreaterThanOrEqual(
+      1.09,
+    );
+
+    // 2. 三通道严格对称等差（R > G > B 且 R - G === G - B）与极低暖度（R - B ∈ [2, 6]）：
+    //    · 若 G - B > R - G，CIELAB a* 会跌入负值（偏绿）、色相 h > 90° 退化为绿黄/芥末黄；
+    //    · 若 R - B ≥ 7，大面积背景会呈现「黄屏滤镜 / 一片黄」；
+    //    · 守在 R - G === G - B 且 R - B ∈ [2, 6] 可锁定 CIELAB h ≈ 74.8° 纯正暖云石调且 C* ≤ 1.9。
+    for (let i = 0; i < ladder.length; i++) {
+      const [r, g, b] = parseHex(hexes[i]!);
+      const rg = r - g;
+      const gb = g - b;
+      const rb = r - b;
+      expect(r).toBeGreaterThan(g);
+      expect(g).toBeGreaterThan(b);
+      expect(rg, `${ladder[i]} (${hexes[i]}) 需保持 R-G === G-B 以防偏绿黄`).toBe(gb);
+      expect(rb, `${ladder[i]} (${hexes[i]}) 暖度不足`).toBeGreaterThanOrEqual(2);
+      expect(rb, `${ladder[i]} (${hexes[i]}) 黄度过高易泛黄`).toBeLessThanOrEqual(6);
+    }
+
+    // 3. 附属窗口与注入层浅色 token 与 index.css :root 严格同源
+    const windowThemeSrc = readFileSync(resolve(__dirname, '../../../main/windowTheme.ts'), 'utf8');
+    expect(windowThemeSrc.toLowerCase()).toContain(`bg: '${extractVar(':root', '--bg-canvas').toLowerCase()}'`);
+
+    const notifyWinSrc = readFileSync(resolve(__dirname, '../../../main/notify/NotifyPopupWindow.ts'), 'utf8');
+    expect(notifyWinSrc.toLowerCase()).toContain(`light: '${extractVar(':root', '--bg-panel').toLowerCase()}'`);
+
+    const annotationSrc = readFileSync(resolve(__dirname, '../../../main/webbrowser/annotationLayer.ts'), 'utf8');
+    expect(annotationSrc.toLowerCase()).toContain(`panel: '${extractVar(':root', '--bg-panel').toLowerCase()}'`);
+    expect(annotationSrc.toLowerCase()).toContain(`input: '${extractVar(':root', '--bg-input').toLowerCase()}'`);
+    expect(annotationSrc.toLowerCase()).toContain(`line: '${extractVar(':root', '--line').toLowerCase()}'`);
+    expect(annotationSrc.toLowerCase()).toContain(
+      `accentsoft: '${extractVar(':root', '--accent-soft').toLowerCase()}'`,
+    );
+
+    const notifyHtml = readFileSync(resolve(__dirname, '../../../../resources/notify-popup/notify-popup.html'), 'utf8');
+    expect(notifyHtml.toLowerCase()).toContain(`--bg-panel: ${extractVar(':root', '--bg-panel').toLowerCase()}`);
+    expect(notifyHtml.toLowerCase()).toContain(`--bg-hover: ${extractVar(':root', '--bg-hover').toLowerCase()}`);
+    expect(notifyHtml.toLowerCase()).toContain(`--line: ${extractVar(':root', '--line').toLowerCase()}`);
+
+    const popupHtml = readFileSync(resolve(__dirname, '../../popup.html'), 'utf8');
+    expect(popupHtml.toLowerCase()).toContain(`--bar-bg: ${extractVar(':root', '--bg').toLowerCase()}`);
+    expect(popupHtml.toLowerCase()).toContain(`--bar-border: ${extractVar(':root', '--line').toLowerCase()}`);
+    expect(popupHtml.toLowerCase()).toContain(`--btn-hover: ${extractVar(':root', '--bg-hover').toLowerCase()}`);
+    expect(popupHtml.toLowerCase()).toContain(`--btn-active: ${extractVar(':root', '--bg-active').toLowerCase()}`);
+    expect(popupHtml.toLowerCase()).toContain(`--input-bg: ${extractVar(':root', '--bg-panel').toLowerCase()}`);
+
+    const bubbleHtml = readFileSync(resolve(__dirname, '../../../../resources/slotbot/bubble.html'), 'utf8');
+    expect(bubbleHtml.toLowerCase()).toContain(`--bg-panel: ${extractVar(':root', '--bg-panel').toLowerCase()}`);
+  });
 });

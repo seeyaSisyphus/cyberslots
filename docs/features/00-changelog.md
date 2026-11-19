@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-19 追加（桌面浅色暖色护眼主题整体重塑 —— 「暖白宣纸 × 暖云石」单调明度阶梯 · 三通道对称等差零黄气 · 附属窗口同期同源，视觉设计收口 · 契约 625，详见 [index.md](index.md) 与 [04-features/04-11-theme-window.md](04-features/04-11-theme-window.md) 同日条目）**：用户在浅色主题下连提两轮 —— 先「黄色主题要好好设计一下，做好了很优雅很护眼，做不好就一片土黄，现在觉得左侧太黄了」，首轮结果出来后再附全屏截图「一片黄啊」。判据：**视觉设计收口**（首轮只在原「暖黄米调」框架内压黄度：`R - B` 由 `15~27` 收到 `5~14`，根因未治）——① 各级表面 `G - B` 达 `R - G` 的 2.5~3 倍，sRGB 转 CIELAB 后红绿轴 `a*` 转负、色相滑入 `h ≈ 94°` 绿黄区；② 全阶没有近白基准，整屏像套了一层黄膜；③ 主阅读纸张与侧栏画布明度仅差 `1.06:1`，256px 会话栏与主对话区融成一片。落地：
+> - **① 色彩学硬约束（`src/renderer/src/styles/index.css` `:root`）** —— 八档表面严格保持三通道对称等差 `R - G === G - B` 且 `R - B ∈ [2, 6]`（锁定 `a* > 0`、`h ≈ 74.8°` 暖云石调、`C* ≤ 1.89`，黄度较首轮再降约七成）：`--bg-input` / `--seg-pill-bg` `#fefdfc` → `--bg` `#fcfbfa` → `--bg-panel` `#f6f4f2` / `--bg-canvas` `#f2f0ee` → `--bg-hover` `#eceae8` → `--seg-track-bg` `#e6e3e0` → `--line` `#e2dfdc` → `--bg-active` `#dbd8d5`；`--accent-soft` `#f4eee1`。
+> - **② 明度层次重排** —— 主阅读纸张 ↔ 侧栏画布拉开 `1.100:1`（首轮仅 `1.06:1`），左上 `20px` 圆角与侧栏整列边界分明；选中态 ↔ 画布 `1.249:1`（守 `≥1.2:1`）、分段滑块 ↔ 轨道 `1.258:1`（守 `≥1.15:1`）、`--ink` `11.86:1` / `--ink-faint` 占位符 `5.23:1` 均守既有对比度口径。
+> - **③ 附属窗口与注入层同期同源** —— `src/main/windowTheme.ts` `THEME_CHROME.light.bg` `#F2F0EE`、`src/main/notify/NotifyPopupWindow.ts` `POPUP_BG.light` `#f6f4f2`、`src/main/webbrowser/annotationLayer.ts` `PALETTE.light`、`src/renderer/popup.html` 浅色工具条、`resources/notify-popup/notify-popup.html`、`resources/slotbot/bubble.html` 一次性改到同一组值，杜绝「主窗已换、浮窗仍旧黄底」。
+> - **④ 守卫（契约 625）** —— `src/renderer/src/styles/themeTokens.test.ts` 新增静态用例：八档明度严格单调递减、`--bg` ↔ `--bg-canvas` `≥1.09:1`、逐档 `R > G > B` 且 `R - G === G - B`、`R - B ∈ [2, 6]`，并按文件断言六处附属面与 `:root` 同值同源（改一处漏一处即红）。
+> - **验证** —— 定向 `npx vitest run src/renderer/src/styles/themeTokens.test.ts test/typography.test.ts src/main/windowTheme.test.ts` → **3 文件 / 19 例全绿**；`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0；按契约 417 **未跑全量**，浅色观感**待用户实测**（主对话区与输入框清透暖白、左侧会话栏干净暖云石且与主区圆角分界清晰、选中行 / 用户气泡 / 代码块不显泥土黄）。
+> - **行为口诀**：**「暖不等于黄：三通道要等差，`R - B` 守在 2~6；纸张最白、画布次之，差一档就够分层」**。
+>
+> 最后更新：2026-11-19（**桌面浅色暖色护眼主题整体重塑** —— 「暖白宣纸 × 暖云石」单调明度阶梯 · 三通道对称等差零黄气 · 附属窗口同期同源 · 契约 625 守卫，定向 19 例全绿，待用户实测）
+
 > 🆕 **2026-11-19 追加（架构整改落地与防退化门禁收口 —— 应用服务层 / 共享领域模型 / 27 个巨型文件拆分 / 依赖边界 D1–D13 清零 · 引擎插件端口补全 · 基线账本防篡改 · 生命周期旁路进 `typecheck:web`，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-360-architecture-refactor-and-guard-hardening.md](04-features/04-360-architecture-refactor-and-guard-hardening.md) 同日条目）**：用户先追问「把方案里的各个阶段全部实施好了吗」，再要求「怎么防止后续这块的架构被越改越乱再出问题 → 处理好」。判据：**功能设计遗漏补齐** —— 架构整改方案（Phase 0–5）落地后治理规则仍有盲区：`D12` 只覆盖 `rpc*Handlers.ts` 漏了 `rpc*Routes.ts`、IPC 域模块可绕过应用服务直连领域目录、依赖基线账本可手改、新沉淀的双端纯模型未进 R1、生命周期旁路门禁不在日常 `typecheck:web`。落地：
 > - **① 应用服务层 + 领域事件总线（`src/main/app/`）**：8 个应用服务 + 显式 `sessionPort` + `domainEventBus`，桌面 IPC 与远程 RPC 只做薄转发。
 > - **② 共享领域类型与双端纯模型（`src/shared/domain/`、`src/shared/`、`src/shared-ui/hooks/`）**：七域类型拆分、`types.ts` 收敛为 27 行 barrel（取消 `RemoteMessage` 豁免）、ViewModel 与 8 个无头控制器单一真源。

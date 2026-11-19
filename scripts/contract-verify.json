@@ -1,5 +1,20 @@
 {
   "contracts": {
+    "625": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/styles/themeTokens.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/styles/index.css",
+        "src/main/windowTheme.ts",
+        "src/main/notify/NotifyPopupWindow.ts",
+        "src/main/webbrowser/annotationLayer.ts",
+        "src/renderer/popup.html",
+        "resources/notify-popup/notify-popup.html",
+        "resources/slotbot/bubble.html"
+      ]
+    },
     "29": {
       "kind": "visual",
       "verify": [

@@ -26,7 +26,7 @@ const POPUP_H = 124;
 const MARGIN = 16;
 /** 与 notify-popup.html 的 --bg-panel 保持一致；不透明底是子像素文字渲染的前提。 */
 const POPUP_BG: Record<ResolvedMode, string> = {
-  light: '#f9f6ea',
+  light: '#f6f4f2',
   white: '#f3f4f6',
   dark: '#242220',
 };
