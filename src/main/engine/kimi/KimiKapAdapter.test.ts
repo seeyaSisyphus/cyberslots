@@ -2306,15 +2306,8 @@ describe('KimiKapAdapter plan_review 计划全文（无人值守）', () => {
 
 describe('KimiKapAdapter 新会话首回合归属', () => {
   it('★ 空 TodoList 启动快照不占 0 号引擎锚：ordinal=0 仍归 dispatch-owner，不另立 self-resumed', async () => {
-    const { adapter, as, events } = makeAdapter();
-    const internals = adapter as unknown as {
-      lastMainEngineTurnId?: number;
-      transcriptIngress: {
-        onAgentFeedFrame(frame: Json): void;
-        onConversationFrame(frame: Json): void;
-      };
-    };
-    internals.transcriptIngress.onAgentFeedFrame({
+    const { adapter, as, events } = makeEventAdapter();
+    as.onWsMessage({
       type: 'todo',
       session_id: 'sess-1',
       agent_id: 'main',
@@ -2330,7 +2323,7 @@ describe('KimiKapAdapter 新会话首回合归属', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     try {
-      internals.transcriptIngress.onConversationFrame({
+      as.onWsMessage({
         type: 'turn.started',
         session_id: 'sess-1',
         agent_id: 'main',
@@ -2344,8 +2337,8 @@ describe('KimiKapAdapter 新会话首回合归属', () => {
         },
       });
 
+      expect(events.some((e) => e.type === 'plan.update' && e.turnId === 0)).toBe(true);
       expect(events.filter((e) => e.type === 'turn.started').map((e) => e.turnId)).toEqual([1]);
-      expect(internals.lastMainEngineTurnId).toBeUndefined();
     } finally {
       releaseSubmit({ prompt_id: 'msg_01M7T07GA0T5A0P25TCTV71Q67' });
       await adapter.dispose();

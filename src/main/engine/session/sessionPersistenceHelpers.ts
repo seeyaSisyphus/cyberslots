@@ -23,6 +23,7 @@ import {
 import { IPC, type SearchHit, type SessionRaceResultPatchRequest, type SessionSearchRequest } from '@shared/ipc';
 import { normalizePermissionMode } from '@shared/permissionModes';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
+import { isKimiDuplicateEmptyTurnEnd } from '@shared/messageFoldHelpers';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
 import { stripSelectionEnvelope } from '@shared/selectionChips';
 import { SIDECHAT_GUARD } from '@shared/sidechat';
@@ -939,7 +940,11 @@ export function reconcilePersistedMessages(
 ): UnifiedMessage[] {
   let changed = false;
   const out: UnifiedMessage[] = [];
-  for (const m of messages) {
+  for (const [index, m] of messages.entries()) {
+    if (isKimiDuplicateEmptyTurnEnd(messages, index)) {
+      changed = true;
+      continue;
+    }
     if (m.kind === 'system' && isLegacyShadowRefusalNote(m.text)) {
       changed = true;
       continue;

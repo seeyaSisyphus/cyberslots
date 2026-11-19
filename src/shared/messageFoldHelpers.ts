@@ -440,6 +440,26 @@ export function foldPermissionResolvedEvent(
   });
 }
 
+/** Kimi 首回合拆号留下的空 active 统计：真实后台回合与空壳在百毫秒级连续收尾，
+ *  时长一致；空壳没有自身产出或用量。判据刻意保持窄口径，正常空回合不误删。 */
+export function isKimiDuplicateEmptyTurnEnd(messages: readonly UnifiedMessage[], index: number): boolean {
+  const current = messages[index];
+  const previous = messages[index - 1];
+  if (current?.kind !== 'turn_end' || previous?.kind !== 'turn_end') return false;
+  if (engineManifest(current.engine)?.documentChannel !== 'kimiKap' || engineManifest(previous.engine)?.documentChannel !== 'kimiKap') return false;
+  if (current.stopReason !== 'end_turn' || previous.stopReason !== 'background') return false;
+  if (current.turnId === previous.turnId || current.usage !== undefined || previous.usage === undefined) return false;
+  if (current.durationMs === undefined || previous.durationMs === undefined) return false;
+  if (Math.abs(current.durationMs - previous.durationMs) > 1_000) return false;
+  if (Math.abs(current.createdAt - previous.createdAt) > 1_000) return false;
+  const hasVisibleOutput = (turnId: number): boolean => messages.some((m) =>
+    m.turnId === turnId &&
+    (m.kind === 'text' || m.kind === 'thinking' || m.kind === 'tool_call' || m.kind === 'plan' ||
+      m.kind === 'permission' || m.kind === 'ask_user' || m.kind === 'error'),
+  );
+  return hasVisibleOutput(previous.turnId) && !hasVisibleOutput(current.turnId);
+}
+
 /** turn.ended 折叠：段末计划卡提升 + 流/工具卡收尾 + turn_end 统计行生成。 */
 export function foldTurnEndedEvent(
   messages: UnifiedMessage[],
@@ -502,28 +522,27 @@ export function foldTurnEndedEvent(
     return m;
   });
   if ((event.stopReason === 'error' || event.stopReason === 'background') && !event.showStats) return closed;
-  return [
-    ...closed,
-    {
-      kind: 'turn_end',
-      id: uuid(),
-      turnId: event.turnId,
-      stopReason: event.stopReason,
-      ...(event.backgroundPending !== undefined ? { backgroundPending: event.backgroundPending } : {}),
-      ...(event.backgroundKind ? { backgroundKind: event.backgroundKind } : {}),
-      ...(event.userStopped ? { userStopped: true as const } : {}),
-      usage: event.usage,
-      durationMs: event.durationMs,
-      apiDurationMs: event.apiDurationMs,
-      outputDurationMs: event.outputDurationMs,
-      subagentDurationMs: event.subagentDurationMs,
-      engine: ctx?.engine,
-      modelId: ctx?.modelId,
-      resolvedModel: event.resolvedModel,
-      ...(ctx?.engine && USAGE_REPAIRED_ON_WRITE[ctx.engine] ? { usageRepaired: true as const } : {}),
-      createdAt: now,
-    },
-  ];
+  const turnEnd: UnifiedMessage = {
+    kind: 'turn_end',
+    id: uuid(),
+    turnId: event.turnId,
+    stopReason: event.stopReason,
+    ...(event.backgroundPending !== undefined ? { backgroundPending: event.backgroundPending } : {}),
+    ...(event.backgroundKind ? { backgroundKind: event.backgroundKind } : {}),
+    ...(event.userStopped ? { userStopped: true as const } : {}),
+    usage: event.usage,
+    durationMs: event.durationMs,
+    apiDurationMs: event.apiDurationMs,
+    outputDurationMs: event.outputDurationMs,
+    subagentDurationMs: event.subagentDurationMs,
+    engine: ctx?.engine,
+    modelId: ctx?.modelId,
+    resolvedModel: event.resolvedModel,
+    ...(ctx?.engine && USAGE_REPAIRED_ON_WRITE[ctx.engine] ? { usageRepaired: true as const } : {}),
+    createdAt: now,
+  };
+  if (isKimiDuplicateEmptyTurnEnd([...closed, turnEnd], closed.length)) return closed;
+  return [...closed, turnEnd];
 }
 
 /** turn.retry.* 折叠：更新本回合或无回合错误卡的 retry 脚注。 */

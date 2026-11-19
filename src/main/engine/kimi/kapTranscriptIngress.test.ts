@@ -842,8 +842,15 @@ describe('KapTranscriptIngress tool / agent feed / background / subagent / todo'
     h.ingress.onAgentFeedFrame(todoFeed([]));
     const todos = h.events.filter((e) => e.type === 'tool.call.started');
     expect(todos).toHaveLength(2);
+    expect(todos[0]?.payload.turnId).toBeUndefined();
     expect((todos[0]?.payload.args as { todos: unknown[] }).todos).toHaveLength(1);
     expect((todos[1]?.payload.args as { todos: unknown[] }).todos).toEqual([]);
+
+    h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_1', 1)));
+    h.ingress.onAgentFeedFrame(todoFeed([{ title: '步骤2', status: 'in_progress' }]));
+    const withTurn = h.events.filter((e) => e.type === 'tool.call.started');
+    expect(withTurn).toHaveLength(3);
+    expect(withTurn[2]?.payload.turnId).toBe(1);
   });
 });
 

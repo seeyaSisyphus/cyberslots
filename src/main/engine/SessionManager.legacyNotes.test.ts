@@ -252,6 +252,49 @@ describe('文件链接历史遗留系统消息加载期剥离（reconcilePersist
   });
 });
 
+describe('Kimi 首回合拆号产生的空统计加载期收敛', () => {
+  it('剥离同时长、无输出、无用量的空 active 统计，保留真实后台统计且幂等', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1');
+    writeMessages('s1', [
+      { kind: 'user', id: 'u1', turnId: 1, text: '提问', createdAt: 1 },
+      { kind: 'text', id: 'a2', turnId: 2, text: '真实回答', streaming: false, createdAt: 2 },
+      {
+        kind: 'turn_end', id: 'real-bg', turnId: 2, stopReason: 'background', engine: 'kimi',
+        durationMs: 378_686, usage: { inputTokens: 100, outputTokens: 10 }, createdAt: 3,
+      },
+      {
+        kind: 'turn_end', id: 'ghost-active', turnId: 1, stopReason: 'end_turn', engine: 'kimi',
+        durationMs: 378_767, createdAt: 4,
+      },
+    ]);
+
+    expect(sm.getMessages('s1').map((m) => m.id)).toEqual(['u1', 'a2', 'real-bg']);
+    expect(sm.getMessages('s1').map((m) => m.id)).toEqual(['u1', 'a2', 'real-bg']);
+  });
+
+  it('空 active 自身有可见输出时保留统计；非 Kimi 消息不误删', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1');
+    const real = {
+      kind: 'turn_end', id: 'real-bg', turnId: 2, stopReason: 'background', engine: 'kimi',
+      durationMs: 378_686, usage: { inputTokens: 100, outputTokens: 10 }, createdAt: 3,
+    };
+    writeMessages('s1', [
+      { kind: 'text', id: 'a2', turnId: 2, text: '真实回答', streaming: false, createdAt: 2 },
+      real,
+      { kind: 'text', id: 'a1', turnId: 1, text: '本轮也有输出', streaming: false, createdAt: 3 },
+      { kind: 'turn_end', id: 'keep-active', turnId: 1, stopReason: 'end_turn', engine: 'kimi', durationMs: 378_767, createdAt: 4 },
+      { kind: 'text', id: 'a4', turnId: 4, text: 'Claude 的真实回答', streaming: false, createdAt: 4 },
+      { ...real, id: 'other-bg', turnId: 4, engine: 'claude' },
+      { kind: 'turn_end', id: 'keep-other', turnId: 3, stopReason: 'end_turn', engine: 'claude', durationMs: 378_767, createdAt: 5 },
+    ]);
+
+    expect(sm.getMessages('s1').some((m) => m.id === 'keep-active')).toBe(true);
+    expect(sm.getMessages('s1').some((m) => m.id === 'keep-other')).toBe(true);
+  });
+});
+
 describe('退役引擎（qoder）历史会话加载与只读保护', () => {
   it('含 qoder 会话的 sessions.json 可恢复历史，warmUp 静默跳过，prompt 返回明确只读报错', async () => {
     writeFileSync(

@@ -110,7 +110,7 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     proj.todoCardId = toolCallId;
     this.route(agentId, 'tool.call.started', {
       agentId,
-      turnId: activeTurn ? this.ordinal(agentId, activeTurn) : 0,
+      ...(activeTurn ? { turnId: this.ordinal(agentId, activeTurn) } : {}),
       toolCallId,
       name: 'TodoList',
       args: {

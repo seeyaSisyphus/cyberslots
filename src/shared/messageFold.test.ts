@@ -10,6 +10,7 @@ import type { EngineEvent, PlanEntry, UnifiedMessage } from './types';
 import { PLAN_MODE_SUPPORT } from './types';
 import { ENGINE_CAPABILITIES } from './engineCapabilities';
 import { collapsePlanDocsPerTurn, foldMessages, looksLikePlanDoc, planStreamsAsText, type FoldCtx } from './messageFold';
+import { isKimiDuplicateEmptyTurnEnd } from './messageFoldHelpers';
 
 let seq = 0;
 const uuid = () => `id-${++seq}`;
@@ -587,6 +588,65 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     // showStats 例外（goal 续跑）
     const withStats = fold([], { type: 'turn.ended', turnId: 1, stopReason: 'background', showStats: true }, ctx);
     expect(withStats.some((m) => m.kind === 'turn_end')).toBe(true);
+  });
+
+  it('turn.ended：Kimi 同一引擎回合被拆号后，空 active 不再追加同时长幽灵统计', () => {
+    const real = {
+      kind: 'turn_end',
+      id: 'real-bg',
+      turnId: 2,
+      stopReason: 'background',
+      engine: 'kimi',
+      durationMs: 378_686,
+      usage: { inputTokens: 100, outputTokens: 10 },
+      createdAt: NOW - 15,
+    } as UnifiedMessage;
+    const base = [user('u1', 1, '提问'), text('a2', 2, '真实回答'), real];
+    const out = fold(base, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 378_767 }, { ...ctx, engine: 'kimi' });
+    expect(out.filter((m) => m.kind === 'turn_end').map((m) => m.id)).toEqual(['real-bg']);
+
+    const withOutput = [...base, text('a1', 1, '本轮也有可见输出')];
+    const kept = fold(withOutput, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 378_767 }, { ...ctx, engine: 'kimi' });
+    expect(kept.filter((m) => m.kind === 'turn_end')).toHaveLength(2);
+  });
+
+  it('Kimi 幽灵统计判据：仅精确同形命中，逐条反例均保留', () => {
+    const make = (): UnifiedMessage[] => [
+      user('u1', 1, '提问'),
+      text('a2', 2, '真实回答'),
+      {
+        kind: 'turn_end', id: 'real-bg', turnId: 2, stopReason: 'background', engine: 'kimi',
+        durationMs: 378_686, usage: { inputTokens: 100, outputTokens: 10 }, createdAt: NOW - 15,
+      } as UnifiedMessage,
+      {
+        kind: 'turn_end', id: 'ghost', turnId: 1, stopReason: 'end_turn', engine: 'kimi',
+        durationMs: 378_767, createdAt: NOW,
+      } as UnifiedMessage,
+    ];
+    expect(isKimiDuplicateEmptyTurnEnd(make(), 3)).toBe(true);
+
+    const variants: Array<[string, (messages: UnifiedMessage[]) => void]> = [
+      ['前条不是统计行', (m) => { m[2] = text('not-end', 2, 'x'); }],
+      ['当前不是统计行', (m) => { m[3] = text('not-end', 1, 'x'); }],
+      ['前条非 Kimi', (m) => { Object.assign(m[2]!, { engine: 'claude' }); }],
+      ['当前非 Kimi', (m) => { Object.assign(m[3]!, { engine: 'claude' }); }],
+      ['当前非普通收尾', (m) => { Object.assign(m[3]!, { stopReason: 'cancelled' }); }],
+      ['前条非后台收尾', (m) => { Object.assign(m[2]!, { stopReason: 'end_turn' }); }],
+      ['同回合号', (m) => { Object.assign(m[3]!, { turnId: 2 }); }],
+      ['当前有用量', (m) => { Object.assign(m[3]!, { usage: { inputTokens: 1 } }); }],
+      ['前条无用量', (m) => { Object.assign(m[2]!, { usage: undefined }); }],
+      ['当前缺时长', (m) => { Object.assign(m[3]!, { durationMs: undefined }); }],
+      ['前条缺时长', (m) => { Object.assign(m[2]!, { durationMs: undefined }); }],
+      ['时长不同', (m) => { Object.assign(m[3]!, { durationMs: 379_767 }); }],
+      ['收尾时刻不同', (m) => { Object.assign(m[3]!, { createdAt: NOW + 1_001 }); }],
+      ['前条没有可见输出', (m) => { m.splice(1, 1); }],
+      ['当前有可见输出', (m) => { m.push(text('a1', 1, '本轮也有输出')); }],
+    ];
+    for (const [name, mutate] of variants) {
+      const messages = make();
+      mutate(messages);
+      expect(isKimiDuplicateEmptyTurnEnd(messages, 3), name).toBe(false);
+    }
   });
 
   it('error：追加错误卡（无 turnId 落 -1）', () => {
