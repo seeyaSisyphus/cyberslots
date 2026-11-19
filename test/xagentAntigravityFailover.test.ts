@@ -140,7 +140,7 @@ describe('XAgent + Antigravity 真实接缝切号与结果回传集成测试', (
       settleOverrides: { settleMs: 10, verifyMs: 25, busyMaxWaitMs: 200, bgDrainMaxWaitMs: 200 },
     });
 
-    sm.onSessionClosed = (id) => xagent?.onParentSessionClosed(id);
+    sm.domainEvents.onSessionClosed((id) => xagent?.onParentSessionClosed(id));
 
     const emitToSession = (sessionId: string, ev: EngineEvent) => {
       (sm as unknown as { onEngineEvent: (id: string, e: EngineEvent) => void }).onEngineEvent(sessionId, ev);

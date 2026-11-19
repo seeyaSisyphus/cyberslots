@@ -86,11 +86,13 @@ function meta(id = 's1'): SessionMeta {
   };
 }
 
+let antigravityCliPathOverride: string | undefined;
+
 function settings() {
   return {
     workspaces: [], notifications: {}, errorRetry: { enabled: false },
     browserUse: { enabled: false }, computerUse: false, mcpManager: false, mcpServers: [], engineDefaults: {},
-    antigravityAutoSwitch: true, antigravityCliPath: join(state.dir, 'usage.cjs'),
+    antigravityAutoSwitch: true, antigravityCliPath: antigravityCliPathOverride ?? join(state.dir, 'usage.cjs'),
   };
 }
 
@@ -298,7 +300,7 @@ describe('SessionManager · Antigravity 账号交接', () => {
     const id = 's-handover-host';
     const closedEvents: string[] = [];
     const emitted: EngineEvent[] = [];
-    manager.onSessionClosed = (sid) => closedEvents.push(sid);
+    manager.domainEvents.onSessionClosed((sid) => closedEvents.push(sid));
     manager.subscribe(id, (ev) => {
       emitted.push(ev);
     });
@@ -613,7 +615,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     const localEvents: EngineEvent[] = [];
     const forwardedEvents: EngineEvent[] = [];
     manager.subscribe(id, (ev) => localEvents.push(ev));
-    manager.setEngineEventTap((batch) => {
+    manager.domainEvents.onEnvelopeBatch((batch) => {
       for (const item of batch) {
         if (item.sessionId === id) forwardedEvents.push(item.event);
       }
@@ -1114,16 +1116,12 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     await manager.disposeAll();
     const noCatalogRoot = join(state.dir, 'no-cat-usage.cjs');
     writeFileSync(noCatalogRoot, readFileSync(cliPath, 'utf8'));
-    manager = new SessionManager(
-      {
-        get: () => ({
-          ...settings(),
-          antigravityCliPath: noCatalogRoot,
-        }),
-      } as never,
-      {} as never, {} as never, {} as never, {} as never, {} as never,
-      { entries: () => [], record: () => undefined } as never,
-    );
+    antigravityCliPathOverride = noCatalogRoot;
+    try {
+      manager = managerWithSettings();
+    } finally {
+      antigravityCliPathOverride = undefined;
+    }
     const idBreaker = 's-warmup-breaker';
     sessionManagerSeam(manager).sessions.set(
       idBreaker,

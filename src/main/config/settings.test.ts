@@ -672,3 +672,23 @@ describe('持久化版本标记', () => {
     expect(disk.schemaVersion).toBe(SCHEMA_VERSION);
   });
 });
+
+describe('SettingsStore.onChanged 可观测变更事件', () => {
+  it('真实变更触发 (next, before)，等价重复写入不触发，退订后不再接收', () => {
+    const store = storeWith({ language: 'zh' });
+    const events: Array<{ before: string; next: string }> = [];
+    const off = store.onChanged((next, before) => {
+      events.push({ before: before.language, next: next.language });
+    });
+
+    store.set({ language: 'zh' });
+    expect(events).toEqual([]);
+
+    store.set({ language: 'en' });
+    expect(events).toEqual([{ before: 'zh', next: 'en' }]);
+
+    off();
+    store.set({ language: 'zh' });
+    expect(events).toEqual([{ before: 'zh', next: 'en' }]);
+  });
+});

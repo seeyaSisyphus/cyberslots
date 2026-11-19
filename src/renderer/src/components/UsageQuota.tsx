@@ -6,7 +6,7 @@
  */
 
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { CalendarDays, CircleGauge, Clock, Users } from 'lucide-react';
+import { CalendarDays, CircleGauge, Clock, RefreshCw, Users } from 'lucide-react';
 import { QuotaLevelGlyph } from './QuotaLevelGlyph';
 import { Tip } from './Tip';
 
@@ -23,11 +23,17 @@ import {
   ompChannelShortName,
   ompWindowPercent,
   type AntigravityAccountPoolSnapshot,
+  type AntigravityAccountSlotId,
   type AntigravityPoolQuotaSummary,
   type AntigravityQuotaTone,
 } from '@shared/antigravity';
+import {
+  readAntigravityPoolCache,
+  subscribeAntigravityPoolCache,
+  writeAntigravityPoolCache,
+} from '@shared/antigravityPoolCache';
 import { ENGINE_LABELS, type OmpQuota, type OmpQuotaWindow, type ProviderQuotaInfo, type QuotaProviderId, type UsageStatsResult } from '@shared/types';
-import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
+import { countdown, fmtCost, fmtInt, fmtShort, timeAgo } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
 import { useMenuAnimation, MENU_SWAP_MS } from '../hooks/useMenuAnimation';
 import { BrandSpinner } from './brand';
@@ -95,45 +101,106 @@ export function useProviderQuotas(active: boolean): {
   return { quotas, refreshing, refresh };
 }
 
-/** Antigravity 账号池（`antigravityAccountsGet`）只读快照。
+export function readDesktopAntigravityPool(): AntigravityAccountPoolSnapshot | undefined {
+  return readAntigravityPoolCache(window.cyberslots?.antigravityAccountsGet);
+}
+
+export function writeDesktopAntigravityPool(snapshot: AntigravityAccountPoolSnapshot): AntigravityAccountPoolSnapshot {
+  return writeAntigravityPoolCache(window.cyberslots?.antigravityAccountsGet, snapshot);
+}
+
+export function subscribeDesktopAntigravityPool(
+  onPool: (snapshot: AntigravityAccountPoolSnapshot | undefined) => void,
+): () => void {
+  const key = window.cyberslots?.antigravityAccountsGet;
+  const onUpdated = window.cyberslots?.onAntigravityAccountsUpdated;
+  const pushRegister =
+    typeof onUpdated === 'function'
+      ? (push: (snapshot: AntigravityAccountPoolSnapshot) => void) => onUpdated(push)
+      : undefined;
+  return subscribeAntigravityPoolCache(key, onPool, pushRegister);
+}
+
+/** Antigravity 账号池（`antigravityAccountsGet`）只读快照（与前端共享缓存及实时推送同步）。
  *  刷新失败时保留上一份快照（不闪空），并把错误就地返回给调用方展示。 */
-export function useAntigravityAccountPool(active: boolean): {
+export function useAntigravityAccountPool(
+  active: boolean,
+  prioritySlot?: AntigravityAccountSlotId,
+): {
   pool: AntigravityAccountPoolSnapshot | undefined;
   refreshing: boolean;
+  refreshingSlot: AntigravityAccountSlotId | undefined;
   error: string | undefined;
   refresh: (force?: boolean) => void;
+  refreshAccount: (slot: AntigravityAccountSlotId) => void;
 } {
-  const [pool, setPool] = useState<AntigravityAccountPoolSnapshot | undefined>(undefined);
+  const [pool, setPool] = useState<AntigravityAccountPoolSnapshot | undefined>(() => readDesktopAntigravityPool());
   const [refreshing, setRefreshing] = useState(false);
+  const [pendingSlot, setPendingSlot] = useState<AntigravityAccountSlotId | undefined>(undefined);
   const [error, setError] = useState<string | undefined>(undefined);
-  const refresh = useCallback((force = false): void => {
-    // 老 preload / 局部桥接（单测夹具）可能没有这个方法：静默跳过，
-    // 不让整张用量页因可选数据源缺失而崩掉。
-    if (typeof window.cyberslots?.antigravityAccountsGet !== 'function') return;
-    setRefreshing(true);
+
+  useEffect(() => {
+    const syncCached = readDesktopAntigravityPool();
+    if (syncCached) setPool(syncCached);
+    return subscribeDesktopAntigravityPool(setPool);
+  }, []);
+
+  const refresh = useCallback(
+    (force = false): void => {
+      // 老 preload / 局部桥接（单测夹具）可能没有这个方法：静默跳过，
+      // 不让整张用量页因可选数据源缺失而崩掉。
+      const fn = window.cyberslots?.antigravityAccountsGet;
+      if (typeof fn !== 'function') return;
+      setRefreshing(true);
+      setError(undefined);
+      const minSpin = new Promise((r) => setTimeout(r, 600));
+      const call = prioritySlot !== undefined ? fn(force, prioritySlot) : fn(force);
+      const query = call
+        .then((next) => {
+          setPool(writeDesktopAntigravityPool(next));
+        })
+        .catch((cause: unknown) => {
+          setError(cause instanceof Error ? cause.message : String(cause));
+        });
+      void Promise.all([query, minSpin]).finally(() => setRefreshing(false));
+    },
+    [prioritySlot],
+  );
+
+  const refreshAccount = useCallback((slot: AntigravityAccountSlotId): void => {
+    const fn = window.cyberslots?.antigravityAccountRefresh;
+    if (typeof fn !== 'function') return;
+    setPendingSlot(slot);
     setError(undefined);
-    const minSpin = new Promise((r) => setTimeout(r, 600));
-    const query = window.cyberslots
-      .antigravityAccountsGet(force)
-      .then(setPool)
+    void fn(slot)
+      .then((next) => {
+        setPool(writeDesktopAntigravityPool(next));
+      })
       .catch((cause: unknown) => {
         setError(cause instanceof Error ? cause.message : String(cause));
+      })
+      .finally(() => {
+        setPendingSlot((cur) => (cur === slot ? undefined : cur));
       });
-    void Promise.all([query, minSpin]).finally(() => setRefreshing(false));
   }, []);
+
   useEffect(() => {
     if (active) refresh();
   }, [active, refresh]);
-  // 首屏拿到的快照可能带着 `refreshing: true`（后台正在逐个账号查 /usage）。
-  // 轮询只取快照、不触发新查询，直到后台刷新收尾。
+
+  // 兜底轮询（仅当页面活跃且仍在 refreshing 时低频检查，配合主进程渐进推送 events 快速收敛）。
   useEffect(() => {
-    if (!pool?.refreshing) return;
+    if (!active || !pool?.refreshing) return;
+    const fn = window.cyberslots?.antigravityAccountsGet;
+    if (typeof fn !== 'function') return;
     let cancelled = false;
     const timer = setTimeout(() => {
-      void window.cyberslots
-        .antigravityAccountsGet(false)
+      const call = prioritySlot !== undefined ? fn(false, prioritySlot) : fn(false);
+      void call
         .then((next) => {
-          if (!cancelled) setPool(next);
+          if (!cancelled) {
+            setPool(writeDesktopAntigravityPool(next));
+          }
         })
         .catch(() => undefined);
     }, 1500);
@@ -141,8 +208,15 @@ export function useAntigravityAccountPool(active: boolean): {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [pool]);
-  return { pool, refreshing: refreshing || pool?.refreshing === true, error, refresh };
+  }, [active, pool, prioritySlot]);
+  return {
+    pool,
+    refreshing: refreshing || (pool?.refreshing === true && pool.refreshingScope !== 'single'),
+    refreshingSlot: pendingSlot,
+    error,
+    refresh,
+    refreshAccount,
+  };
 }
 
 /** window 智能本地化标签（区分 5小时 与 7天周额度）。 */
@@ -269,8 +343,17 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
  *  标题优先 `label`（如邮箱或槽位名），缺省回落 email；
  *  右侧三列贴卡右边缘对齐（时间窗 / 百分比 / 恢复倒计时），去进度条与外框徽标；
  *  左侧水位胶囊统一按通道 `min(5h, 7d)` 绘制，跨双窗口时垂直居中，悬停展示完整通道名。 */
-export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
+export function OmpAccountsGrid({
+  data,
+  refreshingSlot,
+  onRefreshSlot,
+}: {
+  data: OmpQuota;
+  refreshingSlot?: number;
+  onRefreshSlot?: (slot: number) => void;
+}): JSX.Element {
   const t = useT();
+  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   if (!data.ok) {
     return <div className="text-[12px] text-ink-faint">{t('quotaFailed')}</div>;
   }
@@ -284,6 +367,8 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
         const statusTone = ompAccountStatusTone(account.windows);
         const groups = groupOmpQuotaWindows(account.windows);
         const title = account.label ?? account.email;
+        const canRefreshSlot = onRefreshSlot !== undefined && account.slot !== undefined;
+        const isRefreshingSlot = account.refreshing === true || (account.slot !== undefined && refreshingSlot === account.slot);
         if (account.pending) {
           return (
             <div key={title ?? i} className="flex flex-col rounded-xl border border-line bg-bg p-3">
@@ -315,7 +400,11 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
           <div
             key={title ?? i}
             className={`flex flex-col rounded-xl border p-3 transition-colors ${
-              hasRemain ? 'border-accent/40 bg-accent/[0.03]' : 'border-line bg-bg'
+              account.stale
+                ? 'border-line/80 bg-bg/90'
+                : hasRemain
+                  ? 'border-accent/40 bg-accent/[0.03]'
+                  : 'border-line bg-bg'
             }`}
           >
             <div className="mb-2.5 flex items-center justify-between gap-2">
@@ -324,12 +413,37 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
                   {title ?? '—'}
                 </div>
               </Tip>
-              {statusTone && (
-                <span
-                  data-account-tone={statusTone}
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${TONE_DOT_CLS[statusTone]}`}
-                />
-              )}
+              <div className="flex shrink-0 items-center gap-1.5">
+                {account.stale && account.queriedAt ? (
+                  <Tip content={t('antigravityQuotaStaleHint')} side="top">
+                    <span
+                      data-account-stale
+                      className="rounded px-1 py-0.5 text-[10px] leading-none text-ink-faint"
+                    >
+                      {t('antigravityQuotaStale', { time: timeAgo(account.queriedAt, lang) })}
+                    </span>
+                  </Tip>
+                ) : null}
+                {canRefreshSlot && (
+                  <Tip content={isRefreshingSlot ? t('antigravityAccountRefreshing') : t('antigravityRefreshAccount')} side="top">
+                    <button
+                      type="button"
+                      aria-label={t('antigravityRefreshAccount')}
+                      disabled={isRefreshingSlot}
+                      onClick={() => onRefreshSlot!(account.slot!)}
+                      className="flex h-5 w-5 items-center justify-center rounded text-ink-faint transition enabled:hover:bg-bg-hover enabled:hover:text-ink disabled:pointer-events-none"
+                    >
+                      {isRefreshingSlot ? <BrandSpinner size={10} color="var(--accent)" /> : <RefreshCw size={11} />}
+                    </button>
+                  </Tip>
+                )}
+                {statusTone && (
+                  <span
+                    data-account-tone={statusTone}
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${TONE_DOT_CLS[statusTone]}`}
+                  />
+                )}
+              </div>
             </div>
 
             <div className="flex-1 rounded-lg bg-bg-panel/80 px-3 py-2.5">
@@ -521,6 +635,7 @@ export function AntigravityFlyoutQuotaRow({
   hasSiblingTiers?: boolean;
 }): JSX.Element | null {
   const t = useT();
+  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   if (summary.channels.length === 0 && !summary.pending) return null;
   const hasAnyCd = summary.channels.some((ch) => Boolean(countdown(ch.resetsAt)));
   const showTailCol = summary.multiAccount || hasAnyCd || hasSiblingTiers;
@@ -592,6 +707,11 @@ export function AntigravityFlyoutQuotaRow({
               </Tip>
             );
           })}
+          {summary.stale && summary.queriedAt ? (
+            <span className="text-[10px] leading-tight text-ink-faint" data-antigravity-stale>
+              {t('antigravityQuotaStale', { time: timeAgo(summary.queriedAt, lang) })}
+            </span>
+          ) : null}
         </span>
       )}
     </div>

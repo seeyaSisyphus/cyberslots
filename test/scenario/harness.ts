@@ -1,39 +1,18 @@
 /**
  * 场景测试骨架（scenario harness）— 真 SessionManager + 脚本化假引擎 + 临时 userData。
  *
- * 为什么存在：仓库 1000 多个测试几乎都在 mock 掉接缝的前提下跑（`SessionManager` 测试里协作者是
- * `{} as never`，赛马 12 个测试文件各自手搓一个假宿主），所以「赛马改了、SessionManager 的某条分支
- * 被改坏」「桌面 selector 与手机投影不一致」「重启后状态不对」这类跨层事故，单元测试一个都抓不到
- * （见 git 历史里 76f06e89→da9faa45、49d423ed→10-22 成员状态修复等）。
- *
- * 本骨架只替换**引擎进程**这一个外部边界，其余全部走真实代码：
- *   SessionManager（真，真实 messages/sessions.json 落盘）
- *     → RaceManager / RaceOrchestrator（真，races.json 落盘）
- *     → toRemoteRaceGroup（真，手机端投影）
- *   「重启」= 对同一 userData 目录重新构造一套（旧实例 disposeAll 落盘）。
- *
- * 纪律：
- *   - 禁止在场景里 mock SessionManager / RaceManager / 投影函数；只允许改引擎脚本（Script）。
- *   - `vi.mock('electron')` 必须写在**测试文件顶部**（vi.mock 只对声明它的文件提升）：
- *       const state = vi.hoisted(() => ({ dir: '' }));
- *       vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
- *     然后 `state.dir = createUserDataDir()` 再 `createWorld(...)`。
- *   - 引擎脚本对「不认识的 prompt」直接记入 unmatched 并回一句占位文本，`until()` 超时时会把
- *     unmatched 一并报出来 —— 提示词措辞漂移（racePrompts 被改）时失败信息直指原因，而不是干等超时。
- *
- * 已知的生产侧缝隙（刻意不改生产代码，用最小手段绕过，列在这里是为了评审时可见）：
- *   1. SessionManager 没有 adapter 注入口 —— 这里覆盖私有 `buildAdapter`（SessionManager.modelHeal.test.ts 先例）。
- *   2. RaceManager 的回合结算窗 `settleMs` 是局部常量（约 2s）—— 场景按真实时钟跑，用例超时给足。
- *   3. 元数据只有 `disposeAll()` 会同步落盘 —— 重启前显式 `await world.shutdown()`。
+ * 彻底使用 `SessionManager` 与 `RaceManager` 的正式构造注入接缝（`adapterFactory` /
+ * `clock` / `idGenerator` / 计时窗参数），不再覆写私有 `buildAdapter`，也不受真实 2s/5s/45s
+ * 墙钟等待拖慢，保持毫秒级确定性执行。
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { EngineAdapter } from '../../src/main/engine/EngineAdapter';
-import { SessionManager } from '../../src/main/engine/SessionManager';
-import { RaceManager } from '../../src/main/race/RaceManager';
-import type { EngineEvent, SessionMeta } from '@shared/types';
+import type { EngineAdapter, FacetedEngineAdapter } from '../../src/main/engine/EngineAdapter';
+import { SessionManager, type AdapterFactoryContext, type SessionManagerClock } from '../../src/main/engine/SessionManager';
+import { RaceManager, type RaceClock } from '../../src/main/race/RaceManager';
+import type { EngineEvent, SessionMeta, UsageInfo } from '@shared/types';
 
 /** 脚本返回 HANG：回合开跑但永不收尾（模拟「引擎正在干活时应用被关掉」）。 */
 export const HANG = Symbol('scenario.hang');
@@ -44,28 +23,77 @@ export interface ScriptedWrite {
   content: string;
 }
 
-/**
- * 脚本化引擎：给定 prompt 返回本回合要「说」的正文；null = 不认识；HANG = 开跑不收尾。
- *
- * 返回 `{ text, writes }` 时，harness 会先把 writes 真正写进会话 cwd，并补发一条
- * `tool.upsert`（toolKind=write，带 diff 回执）—— 让 ChangeTracker 拿到 E2 归属。
- * 契约 483 起「审计 PASS + 改动摘要为空」一律驳回，Builder 场景必须走这条真实改动
- * 通路，否则零改动会被判 undelivered。
- */
-export type EngineScript = (ctx: { prompt: string; sessionId: string; turn: number; cwd: string }) =>
-  | string
-  | { text: string; writes?: ScriptedWrite[] }
-  | null
-  | typeof HANG;
+export interface ScriptedTurnObject {
+  text?: string;
+  writes?: ScriptedWrite[];
+  usage?: UsageInfo;
+  resolvedModel?: string;
+  /** Async handler taking full control over emitting events via `ctx.sink`. Returns `'handled'` to skip auto emit. */
+  custom?: (ctx: ScriptedTurnContext) => Promise<'handled' | void> | 'handled' | void;
+}
+
+export interface ScriptedTurnContext {
+  prompt: string;
+  sessionId: string;
+  meta: SessionMeta;
+  turn: number;
+  nextTurnId: () => number;
+  cwd: string;
+  sink: (event: EngineEvent) => void;
+  clock: ScenarioClock;
+}
+
+export type EngineScript = (
+  ctx: ScriptedTurnContext,
+) => string | ScriptedTurnObject | null | typeof HANG;
+
+export interface ScenarioClock extends SessionManagerClock, RaceClock {
+  now(): number;
+  advance(ms: number): number;
+  setTimeout: typeof setTimeout;
+  clearTimeout: typeof clearTimeout;
+}
+
+export function createScenarioClock(initialMs = 1_700_000_000_000): ScenarioClock {
+  let offsetMs = 0;
+  const startWall = Date.now();
+  return {
+    now: () => initialMs + offsetMs + (Date.now() - startWall),
+    advance: (ms: number) => {
+      offsetMs += ms;
+      return initialMs + offsetMs + (Date.now() - startWall);
+    },
+    setTimeout: ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) =>
+      globalThis.setTimeout(fn, delay, ...args)) as typeof setTimeout,
+    clearTimeout: ((id: NodeJS.Timeout) => globalThis.clearTimeout(id)) as typeof clearTimeout,
+  };
+}
+
+export interface WorldOptions {
+  clock?: ScenarioClock;
+  idPrefix?: string;
+  settleMsOverride?: number;
+  verifyMsOverride?: number;
+  bgDrainMaxWaitMs?: number;
+  emptyTextRetryDelayMs?: number;
+  auditEmptyDiffRecheckMs?: number;
+  retryBackoffBaseMs?: number;
+  userPricing?: Record<string, { input: number; output: number; cacheRead?: number }>;
+}
 
 export interface World {
   userData: string;
   sessions: SessionManager;
   races: RaceManager;
+  clock: ScenarioClock;
   /** 脚本没认出来的 prompt（取前 80 字），用于超时诊断。 */
   unmatched: string[];
   /** 每个会话收到的 prompt 全量记录（断言「谁收到了什么」）。 */
   prompts: Map<string, string[]>;
+  /** 每个会话被调用 `adapter.cancel()` 的次数（校验空闲 bgDrain 绝不误发 cancel）。 */
+  cancelCalls: Map<string, number>;
+  /** 每个会话被调用 `setModel()` 的记录。 */
+  modelChanges: Map<string, string[]>;
   /** 关停并落盘（重启前调用）。 */
   shutdown(): Promise<void>;
 }
@@ -78,56 +106,48 @@ export function removeUserDataDir(dir: string): void {
   rmSync(dir, { recursive: true, force: true });
 }
 
-/** 与既有 SessionManager 单测同口径的最小 settings 桩（只含构造与赛马路径读到的字段）。 */
-export const scenarioSettings = {
-  get: () => ({
-    cnyRate: 7.2,
-    workspaces: [],
-    engineDefaults: {},
-    notifications: {},
-    browserUse: { enabled: false },
-    computerUse: undefined,
-    mcpManager: false,
-    mcpServers: [],
-    workspaceAutoTrust: true,
-    errorRetry: { enabled: false },
-    // 影子 git 设置是 ChangeTracker 用到但此前漏在场景桩里的字段：缺省会读成
-    // undefined，`minFreeBytes <= 0` 为假 → snapshot 被当成「磁盘不足」静默跳过，
-    // 于是 Builder 的改动摘要恒为空（契约 483 直接判零改动）。minFreeBytes 置 0
-    // = 场景不启用磁盘水位闸门。
-    shadowGit: {
-      maxFiles: 200_000,
-      maxBytes: 4 * 1024 ** 3,
-      minFreeBytes: 0,
-      maxRepoBytes: 2 * 1024 ** 3,
-      allowDriveRoot: false,
-    },
-  }),
-} as never;
+export function makeScenarioSettings(extra?: { userPricing?: WorldOptions['userPricing'] }) {
+  return {
+    get: () => ({
+      cnyRate: 7.2,
+      workspaces: [],
+      engineDefaults: {},
+      notifications: {},
+      browserUse: { enabled: false },
+      computerUse: undefined,
+      mcpManager: false,
+      mcpServers: [],
+      workspaceAutoTrust: true,
+      errorRetry: { enabled: false },
+      ...(extra?.userPricing ? { userPricing: extra.userPricing } : {}),
+      shadowGit: {
+        maxFiles: 200_000,
+        maxBytes: 4 * 1024 ** 3,
+        minFreeBytes: 0,
+        maxRepoBytes: 2 * 1024 ** 3,
+        allowDriveRoot: false,
+      },
+    }),
+  } as never;
+}
 
-/** SessionManager 的私有测试接缝（无 adapter 注入口；理由见文件头「已知缝隙」1）。 */
-interface SessionManagerSeams {
-  onEngineEvent(id: string, e: EngineEvent): void;
-  buildAdapter: (m: SessionMeta) => Promise<EngineAdapter>;
-  /** ChangeTracker：只读它的「回合 pending 是否已安装」做快照完成信号（见 awaitTurnSnapshot）。 */
+export const scenarioSettings = makeScenarioSettings();
+
+interface SnapshotInternals {
   changes?: { pendingTurns?: Map<string, unknown> };
 }
 
-function makeFakeAdapter(sm: SessionManager, meta: SessionMeta, script: EngineScript, world: Pick<World, 'unmatched' | 'prompts'>): EngineAdapter {
-  // 私有接缝：引擎事件入口，真实适配器走的是同一条路径。
-  const seams = sm as unknown as SessionManagerSeams;
-  const sink = (e: EngineEvent) => seams.onEngineEvent(meta.id, e);
-
-  /**
-   * 等「本回合的回合前快照」落地：`onTurnStart` 是 fire-and-forget 的异步快照，
-   * 完成后才把新 pending 装进 ChangeTracker。脚本引擎在同 tick 就写盘会抢在快照
-   * 之前 → 回合 diff 恒为空（契约 483 判「零改动」）。判据用 pending 对象身份
-   * 变化（新回合必装新对象），比固定 sleep 更稳；拿不到内部台账时退回一拍。
-   */
+function makeFakeAdapter(
+  sm: SessionManager,
+  ctx: AdapterFactoryContext,
+  script: EngineScript,
+  world: Pick<World, 'unmatched' | 'prompts' | 'cancelCalls' | 'modelChanges' | 'clock'>,
+): FacetedEngineAdapter {
+  const { meta, sink } = ctx;
   const awaitTurnSnapshot = async (before: unknown): Promise<void> => {
-    const pendingTurns = seams.changes?.pendingTurns;
+    const pendingTurns = (sm as unknown as SnapshotInternals).changes?.pendingTurns;
     if (!pendingTurns) {
-      await sleep(250);
+      await sleep(50);
       return;
     }
     for (let i = 0; i < 500; i++) {
@@ -139,30 +159,46 @@ function makeFakeAdapter(sm: SessionManager, meta: SessionMeta, script: EngineSc
 
   let turn = 0;
   return {
-    start: async () => ({ engineSessionId: `fake-${meta.id}` }),
+    start: async () => ({ engineSessionId: `fake-${meta.engine}-${meta.id}` }),
     prompt: async (text: string) => {
-      turn += 1;
+      const currentTurn = ++turn;
       const log = world.prompts.get(meta.id) ?? [];
       log.push(text);
       world.prompts.set(meta.id, log);
-      const scripted = script({ prompt: text, sessionId: meta.id, turn, cwd: meta.cwd });
+      const turnCtx: ScriptedTurnContext = {
+        prompt: text,
+        sessionId: meta.id,
+        meta,
+        turn: currentTurn,
+        nextTurnId: () => ++turn,
+        cwd: meta.cwd,
+        sink,
+        clock: world.clock,
+      };
+      const scripted = script(turnCtx);
       if (scripted === HANG) {
-        sink({ type: 'turn.started', turnId: turn });
+        sink({ type: 'turn.started', turnId: currentTurn });
         sink({ type: 'session.status', status: 'running' } as EngineEvent);
         return;
       }
-      const writes = typeof scripted === 'object' && scripted !== null ? (scripted.writes ?? []) : [];
+      if (typeof scripted === 'object' && scripted !== null && scripted.custom) {
+        const res = await scripted.custom(turnCtx);
+        if (res === 'handled') return;
+      }
+      const obj = typeof scripted === 'object' && scripted !== null ? scripted : undefined;
+      const writes = obj?.writes ?? [];
       let reply: string;
       if (scripted === null) {
         world.unmatched.push(text.replace(/\s+/g, ' ').slice(0, 300));
         reply = '（脚本未识别该 prompt）';
-      } else if (typeof scripted === 'string') reply = scripted;
-      else reply = scripted.text;
-      // 先记旧 pending 身份，再发 turn.started —— 快照完成后会装一个新对象。
-      const pendingBefore = seams.changes?.pendingTurns?.get(meta.id);
-      sink({ type: 'turn.started', turnId: turn });
+      } else if (typeof scripted === 'string') {
+        reply = scripted;
+      } else {
+        reply = scripted.text ?? '';
+      }
+      const pendingBefore = (sm as unknown as SnapshotInternals).changes?.pendingTurns?.get(meta.id);
+      sink({ type: 'turn.started', turnId: currentTurn });
       if (writes.length > 0) await awaitTurnSnapshot(pendingBefore);
-      // 真实落盘 + 工具直报：ChangeTracker 的 E2 归属与审计摘要都靠它。
       for (const w of writes) {
         if (!meta.cwd) continue;
         const abs = join(meta.cwd, w.path);
@@ -170,8 +206,8 @@ function makeFakeAdapter(sm: SessionManager, meta: SessionMeta, script: EngineSc
         writeFileSync(abs, w.content, 'utf8');
         sink({
           type: 'tool.upsert',
-          turnId: turn,
-          toolCallId: `scripted-${meta.id}-${turn}-${w.path}`,
+          turnId: currentTurn,
+          toolCallId: `scripted-${meta.id}-${currentTurn}-${w.path}`,
           toolName: 'write',
           toolKind: 'write',
           status: 'completed',
@@ -180,13 +216,24 @@ function makeFakeAdapter(sm: SessionManager, meta: SessionMeta, script: EngineSc
           content: { diff: { path: w.path, newText: w.content } },
         } as EngineEvent);
       }
-      sink({ type: 'text.delta', turnId: turn, text: reply });
-      sink({ type: 'turn.ended', turnId: turn, stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } } as EngineEvent);
-      // 结算门要求会话处于非忙态
+      if (reply) sink({ type: 'text.delta', turnId: currentTurn, text: reply });
+      sink({
+        type: 'turn.ended',
+        turnId: currentTurn,
+        stopReason: 'end_turn',
+        usage: obj?.usage ?? { inputTokens: 10, outputTokens: 5 },
+        ...(obj?.resolvedModel ? { resolvedModel: obj.resolvedModel } : {}),
+      } as EngineEvent);
       sink({ type: 'session.status', status: 'idle' } as EngineEvent);
     },
-    cancel: async () => undefined,
-    setModel: async () => undefined,
+    cancel: async () => {
+      world.cancelCalls.set(meta.id, (world.cancelCalls.get(meta.id) ?? 0) + 1);
+    },
+    setModel: async (modelId: string) => {
+      const list = world.modelChanges.get(meta.id) ?? [];
+      list.push(modelId);
+      world.modelChanges.set(meta.id, list);
+    },
     setMode: async () => undefined,
     setPlanMode: async () => undefined,
     answerPermission: () => undefined,
@@ -194,29 +241,53 @@ function makeFakeAdapter(sm: SessionManager, meta: SessionMeta, script: EngineSc
   } as unknown as EngineAdapter;
 }
 
-/** 在 `userData`（须已让 electron mock 指向它）上构造一整套真实服务。 */
-export function createWorld(userData: string, script: EngineScript): World {
+/** 在 `userData` 上构造通过正式构造参数注入接缝的真实 SessionManager + RaceManager。 */
+export function createWorld(userData: string, script: EngineScript, opts: WorldOptions = {}): World {
+  const clock = opts.clock ?? createScenarioClock();
+  const prefix = opts.idPrefix ?? 'sc';
+  let seq = 0;
+  const nextId = () => `${prefix}-${++seq}`;
+  const settings = opts.userPricing ? makeScenarioSettings({ userPricing: opts.userPricing }) : scenarioSettings;
+
+  const unmatched: string[] = [];
+  const prompts = new Map<string, string[]>();
+  const cancelCalls = new Map<string, number>();
+  const modelChanges = new Map<string, string[]>();
+
   const sessions = new SessionManager(
-    scenarioSettings,
+    settings,
     {} as never,
     {} as never,
     {} as never,
     {} as never,
     {} as never,
     { entries: () => [], record: () => undefined } as never,
+    {
+      clock,
+      idGenerator: nextId,
+      adapterFactory: (_engine, _sid, ctx) =>
+        makeFakeAdapter(sessions, ctx, script, { unmatched, prompts, cancelCalls, modelChanges, clock }),
+    },
   );
-  const unmatched: string[] = [];
-  const prompts = new Map<string, string[]>();
-  // 私有接缝：覆盖 adapter 工厂（SessionManager.modelHeal.test.ts 先例）。
-  const seams = sessions as unknown as SessionManagerSeams;
-  seams.buildAdapter = async (meta) => makeFakeAdapter(sessions, meta, script, { unmatched, prompts });
-  const races = new RaceManager(sessions, scenarioSettings);
+  const races = new RaceManager(sessions, settings, {
+    clock,
+    idGenerator: nextId,
+    settleMsOverride: opts.settleMsOverride ?? 10,
+    verifyMsOverride: opts.verifyMsOverride ?? 30,
+    bgDrainMaxWaitMs: opts.bgDrainMaxWaitMs ?? 500,
+    emptyTextRetryDelayMs: opts.emptyTextRetryDelayMs ?? 10,
+    auditEmptyDiffRecheckMs: opts.auditEmptyDiffRecheckMs ?? 10,
+    retryBackoffBaseMs: opts.retryBackoffBaseMs ?? 10,
+  });
   return {
     userData,
     sessions,
     races,
+    clock,
     unmatched,
     prompts,
+    cancelCalls,
+    modelChanges,
     shutdown: async () => {
       await sessions.disposeAll();
     },
@@ -230,6 +301,6 @@ export async function until(world: Pick<World, 'unmatched'>, what: string, fn: (
     if (Date.now() - t0 > ms) {
       throw new Error(`等待超时：${what}${world.unmatched.length ? `\n脚本未识别的 prompt：\n  ${world.unmatched.join('\n  ')}` : ''}`);
     }
-    await sleep(25);
+    await sleep(10);
   }
 }

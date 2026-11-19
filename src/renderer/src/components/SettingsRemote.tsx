@@ -774,7 +774,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
               onClick={() => void refreshPushDevices()}
               disabled={pushLoading}
               className="shrink-0 rounded-lg border border-line p-1.5 text-ink-soft transition hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40"
-              aria-label="刷新推送订阅"
+              aria-label={t('refreshPushSubs')}
             >
               <RefreshCw size={13} className={pushLoading ? 'opacity-40' : ''} />
             </button>

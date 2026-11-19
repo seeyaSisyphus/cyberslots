@@ -2,6 +2,7 @@ import type { ToolCallContent } from '@shared/types';
 
 import { buildToolContent } from '../toolCard';
 import { isObj } from './protocol';
+import { parseDshJsonUnknown } from './dialect/wireParse';
 
 export interface DshToolCardParts {
   toolKind: string;
@@ -167,7 +168,7 @@ function pathOf(value: unknown): string | undefined {
 export function parseJsonObject(text: string): Record<string, unknown> | undefined {
   if (!text.trim()) return undefined;
   try {
-    const value: unknown = JSON.parse(text);
+    const value: unknown = parseDshJsonUnknown(text);
     return isObj(value) ? value : undefined;
   } catch {
     return undefined;

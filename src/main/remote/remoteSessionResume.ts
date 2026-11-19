@@ -12,6 +12,7 @@
  */
 import { randomUUID } from 'node:crypto';
 
+import { asRecord } from '@shared/jsonNarrow';
 import type { RemoteAuthResume, RemoteReplayEvent, RemoteResumeCursor, RemoteVisibilityResult } from '@shared/remote';
 
 export const MAX_RESUME_EVENTS = 256;
@@ -37,6 +38,7 @@ const GLOBAL_IDEMPOTENT_METHODS = new Set([
   'session.listChanged',
   'race.updated',
   'antigravity.warmup',
+  'antigravity.accountsUpdated',
   'xagent.tasksChanged',
 ]);
 
@@ -46,10 +48,6 @@ interface RingEntry {
   bytes: number;
   method: string;
   params: unknown;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
 function sessionIdOf(params: unknown): string | null {

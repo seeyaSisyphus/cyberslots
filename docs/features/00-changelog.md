@@ -14,8 +14,50 @@
 > - **③ 恢复承接**：`AntigravityRecovery` 以 `lastContext` 保留 `effort` / `unattendedAuto`，`turn.started` 无 attempt 时合成 `TURN_RETRY_TEXT` 重试；`antigravitySessionRecovery` 透出 `meta.effort` 且只对账号池引擎生效。
 > - **④ 失败锁存**：自起/转录回合起手清 `backgroundFailureLatched` 并保留 failure log mark，避免幽灵失败锁存与同帧日志漏读。
 > - **⑤ 验证**：定向 `npx vitest run` **3 文件 / 67 例全绿**；`npm run typecheck` 四段 + 全链静态门禁 exit 0；按契约 417 **未跑全量**。**待用户实测**。
+> 🆕 **2026-11-19 追加（Antigravity 额度查询 A+B 修复轮 —— 快照 `poolId` + 单调 `revision` 防倒灌 · `refreshingScope` 单槽刷新不锁整轮 · 24h 参考读数硬上限与落盘合并 · 切源清空广播保留订阅，详见 [index.md](index.md) 同日条目与 [04-352](04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md) §11）**：用户对 A+B 首版要求「审核 → 修复」。判据：**功能设计遗漏 3 项 + 纯代码缺陷 7 项**。落地：
+> - **① 快照代次与修订号**：`AntigravityAccountPoolSnapshot` 新增 `poolId`（`configure(rootDir)` 重置）与每次 `snapshot()` 单调自增的 `revision`；`writeAntigravityPoolCache()` 同池拒收更旧 revision 并返回实际采纳快照，双端统一 `setPool(writeAntigravityPoolCache(...))`；`resetAntigravityPoolCache()` 切设备/解绑广播 `undefined` 且保留活跃订阅，`clearAntigravityPoolCache()` 仅供测试销毁。
+> - **② 刷新作用域分离**：快照新增 `refreshingScope: 'all' | 'single'`；双端六个入口只在 `all` 时禁用并转圈顶部「全部刷新」，单槽刷新只亮目标行；`refreshAll` 删除 `queuedForce` 二次整轮，自动刷新途中点「全部刷新」只并入未排队/未在飞槽并标强制，`allBatchProbedSlots` 保证同槽不重查。
+> - **③ 展示边界与缓存落盘**：`antigravityDisplayQuota()` 对 `quota` / `staleQuota` 统一 `-5m ≤ age ≤ 24h`；`antigravitySessionSwitchOptions()` 只在 `display && !display.stale` 时把额度交权限判定；`flushQuotaCache()` 用 `mergeQuotaCacheForFlush()` 合并仍在 24h 内的 `staleQuotaCache` 与实时 `quotaCache`（同槽实时优先）；自动探测年龄判定补 `age >= -5m` 下界，时钟回拨自愈。
+> - **④ 后台更新广播**：`noteAuthRequired()` 清 `dirtySlots` / `staleQuotaCache` 后广播；`fetchAccount()` 在非探针队列路径（failover 直查等）成功/失败后也广播；槽位增删/切活跃/单槽刷新/取消登录/退出登录复用同一快照下发。
+> - **⑤ 验证**：定向 `npx vitest run` **15 文件 / 237 例全绿**；`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0；`rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `verify:artifacts` 通过；本对话 20 个改动文件 `oxlint --type-aware` 0 warning / 0 error；按契约 417 **未跑全量**；**待用户实测**。
+
 >
-> 最后更新：2026-11-18（**Antigravity 自起续跑配额/终态收尾与后台恢复承接**
+> 最后更新：2026-11-19（**Antigravity 额度查询 A+B 修复轮** —— 池代次 + 修订号防倒灌 · `refreshingScope` 单槽不锁整轮 · 24h 硬上限与落盘合并 · 切源广播保留订阅 · 定向 15 文件 237 例全绿，待用户实测）
+
+> 🆕 **2026-11-19 追加（字体方案对照复核：VS Code 参考栈核对与六候选同屏实测 —— 维持系统 `"Noto Sans CJK SC"` 优先、`antialiased` 保留，无代码改动，详见 [index.md](index.md) 同日条目与 [04-features/04-127-markdown-typography-and-reading-experience.md](04-features/04-127-markdown-typography-and-reading-experience.md) §6「后续复核」）**：用户追问「VS Code 用的什么字体可以参考吗」并指出仓库内 `vscode` 源码，随后要求「审核方案，选一个最佳效果的」。参考实现核对：工作台 UI 按平台分栈（macOS `-apple-system, BlinkMacSystemFont, "PingFang SC"…`；Windows `"Segoe WPC", "Segoe UI", "Microsoft YaHei"…`；Linux `system-ui, "Ubuntu", "Droid Sans", "Source Han Sans SC"…`，见 `src/vs/workbench/browser/media/style.css`），Chat 面板 `chat.fontFamily` 默认 `default` 继承 UI 字体、默认 13px（`chat.shared.contribution.ts`），编辑器等宽另走 `Menlo / Consolas / Droid Sans Mono`；本机 `fc-match` 实测 `system-ui`、`Source Han Sans SC` 与 `"Noto Sans CJK SC"` 全部落到同一份 `NotoSansCJK-Regular.ttc`，即 VS Code 在本机的实际中文字体与当前实现同源。在 Electron 44 离屏窗口对六组候选做同屏对照（CDP `CSS.getPlatformFontsForNode` 核实真实命中字体 + 逐行核心/边缘像素统计）：
+> - **① 当前 `"Noto Sans CJK SC"` 优先（400）** —— 13px 侧栏实心核心像素 **335**、边缘散射比 **3.71**，15px 正文核心 **1366**、散射比 **1.78**，均为全部 400 字重方案中核心最高 / 散射最低；Dark 下 13px 次级说明核心 **244**、散射比 **8.17**。
+> - **② `system-ui` 优先** —— 本机渲染与 ① 完全一致（同字体同像素），不构成差异项。
+> - **③ `Ubuntu` 等西文栈 + CJK SC / ④ `Noto Sans` 西文 + CJK SC** —— 中点 `·` 与西文变窄（155.2~156.3px vs 164.8px）、核心像素下降（13px 305 / 15px 1234~1320）；跨平台还会把 `Segoe UI` / `-apple-system` 顶到前面，破坏已校准的行内胶囊基线，淘汰。
+> - **⑤ `"Noto Sans SC"` WOFF2 优先** —— Dark 下 13px 次级说明核心像素 **195**（比 ① 少约 20%，即 ① 多约 25%）、散射比 **10.41**（比 ① 高约 27%）边缘更糊；仅白底笔画主观略厚，作偏好备选。
+> - **⑥ CJK SC 正文提权 Medium(500)** —— 正文 500 与侧栏选中态 `font-medium` 撞车、墨量涨约 24%，淘汰。
+> - **`antialiased` 去留** —— Linux（`Xft.rgba: none` + `hintslight`）实测 `antialiased` 与 `subpixel-antialiased` 像素差为 0；收益只在 macOS / Windows 暗底彩边，按契约 48 继续保留。
+> - **结论** —— 维持 ① 不变，**无代码改动**；「感觉更细」实为去掉未对齐像素网格的 0.5~1px 双行灰边（13px `ink 781 vs 753`、15px `2114 vs 2042`，总墨量反而更高），与本机 VS Code 观感一致。
+>
+> 最后更新：2026-11-19（**字体方案对照复核** —— VS Code 参考栈核对 · 六候选同屏实测维持系统 `Noto Sans CJK SC` 优先 · `antialiased` 保留 · 无代码改动）
+
+> 🆕 **2026-11-19 追加（Antigravity 额度查询与手动切号体验 A+B 平衡 —— 24 小时内参考读数秒先出且只作展示 · 手动/自动刷新改非阻塞逐槽推送 · 脏槽才短周期重查 · 双端单槽刷新与共享快照，详见 [index.md](index.md) 同日条目与 [04-352](04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md) §10）**：用户报「用量里查额度、手动切号时显示额度太慢，体验很差」，选 **A+B 结合**：展示层放宽、探测层更克制。判据：**功能设计遗漏** —— 额度只有「实时 / 空白」两态（>30m 读数不进投影，打开就得等串行 `agy -p /usage`），手动刷新 `wait=true` 阻塞整轮（手机端 60s RPC 超时），且全池 5 分钟无差别重查、双端菜单无共享快照与单槽刷新。落地：
+> - **① 展示与判定分离**：`src/shared/antigravity.ts` 新增 `ANTIGRAVITY_QUOTA_TTL_MS`（30m）/ `ANTIGRAVITY_QUOTA_DISPLAY_MAX_MS`（24h）/ `AntigravityAccountView.staleQuota` / `antigravityDisplayQuota()`；`accountQuotaCache.ts` 的 `resolveSnapshotQuotas()` 产出「实时 `quota` + 参考 `staleQuota`」两态，时钟超前按 `QUOTA_CLOCK_SKEW_MS` 拒绝；自动切号 / failover / Pro 判定仍只认实时 `quota`，`antigravitySessionSwitchOptions()` 对 `quotaStale` 不锁死切号。
+> - **② 非阻塞渐推进**：`queryAll(force, wait=false)`，桌面 IPC 与手机 RPC 一律非阻塞；`accountPool.onPoolUpdated` → IPC `antigravity:accounts-updated` / RPC `antigravity.accountsUpdated`（进 `GLOBAL_IDEMPOTENT_METHODS`）逐槽推送，前端 1.5s 轮询降为兜底。
+> - **③ 单槽刷新**：新增 `refreshSlot()`、IPC `antigravity:account-refresh`、RPC `antigravity.accountRefresh`，目标槽插队串行探针前沿；桌面小窗 / 用量页 / 设置账号卡 / `+` 切号菜单与手机端用量页 / 账号设置 / 切号抽屉均支持按行刷新。
+> - **④ 脏槽探测**：`markSlotDirty()` 由 `turn.ended`（任意终态）与预热收尾触发；`CLEAN_AUTO_FRESH_MS`（30m 干净宽限）/ `DIRTY_RETRY_MIN_MS`（60s 脏防抖）/ `windowCrossedReset()` + `sortProbeSlotsByPriority()`（`prioritySlot` → 非冷却 → 冷却，组内脏槽优先）。
+> - **⑤ 双端共享快照**：新增 `src/shared/antigravityPoolCache.ts`（WeakMap 分桶 + 订阅 + 推送注册），断开 / 切换设备时清桶。
+> - **⑥ 验证**：定向 `npx vitest run` **15 文件 / 231 例全绿**（本轮复跑 6 文件 145 例）；`npm run typecheck` 四段 + 全链静态门禁 exit 0；`rpc-wire` / `ipc-surface` parity 与 `verify:artifacts` 通过；按契约 417 **未跑全量**；**待用户实测**。
+>
+> 最后更新：2026-11-19（**Antigravity 额度查询与手动切号体验 A+B** —— 24h 参考读数先出 · 逐槽渐进推送 · 单槽刷新 · 脏槽 30m/60s 分层探测 · 双端共享快照 · 定向 231 例全绿，待用户实测）
+
+> 🆕 **2026-11-19 追加（英文版界面零中文：双端硬编码中文地毯式清理 + 英文纯净门禁，详见 [index.md](index.md) 与 [04-features/04-101-mobile-i18n-and-light-theme.md](04-features/04-101-mobile-i18n-and-light-theme.md) §5）**：用户贴手机端会话标题菜单截图报「英文版里菜单一半英文一半中文」（`Rename` / `Live view` 英文，`工作区与目录` / `文件与变更` / `终端` / `新建定时任务` / `查看定时任务` / `用量统计` 中文），要求「中文版可以有英文、中文版不改；英文版里不能有中文，地毯式排查清理」。判据：**功能设计遗漏** —— 双端 i18n 只规划了「新增文案走词典」，漏了「存量入口与异常/系统提示一律不得硬编码中文」，且没有任何门禁能发现英文界面里的中文（中文界面看不出来、不报错、不崩）。
+> - **手机端 258 键**（`mobile/src/i18n/{zh,en,types}.ts` + 32 个组件/页面）：会话标题菜单、目录浏览器、定时任务弹层、输入框与队列、终端面板、工作区文件与预览编辑、归档清理、用量统计、工作流行条、各页 toast 与 aria-label。
+> - **桌面渲染层 71 键**（`src/renderer/src/i18n/domains/{files,misc}.ts` + 29 个组件/仓库模块）：文件夹选择器、工作流 Rail、设置页、全局搜索、权限与合流面板、`chatStore` 系统提示（含 `withIpcTimeout` 超时与「继续」发送文案）。
+> - **en 词典残留与标点分流**：`raceSeedTipWhy` 的「约束与不做的事」改英文小节名；`langZh` 英文界面显示 `Chinese (Simplified)`；`composerNewRace` 全角 `＋` 改 ASCII `+`；新增 `punctColon` / `punctParenOpen` / `punctParenClose` / `punctQuoteOpen` / `punctQuoteClose` / `punctListSep` / `punctSemicolon` 按语言分流全角标点。
+> - **门禁**（`test/i18nEnglishPurity.test.ts`，5 例）：en 词典零 CJK、双端 JSX 文本与可见属性零硬编码中文、命令式 DOM 写入同口径、popup 内置小词典 en 分支零 CJK；只放行 `lang === 'zh' ? … : …` 显式语言分支。
+> - **验证**：手机端全量 300 文件 / 2274 例全绿；桌面改动面定向 64 文件 / 377 例全绿；i18n parity + 纯净门禁 11 例全绿；`typecheck:web`（含全链守卫）/ `typecheck:mobile` / `typecheck:tests` 通过；复扫两目录用户可见位置 0 命中；按契约 417 **未跑全量**；**待用户实测**（English 下会话标题菜单应全英文，中文界面文案逐字不变）。
+>
+> 最后更新：2026-11-19（**英文版界面零中文** —— 双端 329 个新键接入 i18n · en 词典残留与全角标点分流 · 新增英文纯净门禁 · 手机端 2274 例 + 桌面定向 377 例全绿，待用户实测）
+
+> 🆕 **2026-11-18 追加（赛马恢复/重跑清错双端同源 · 未交付收官叫停解耦在飞角色 · drain 超时遇活跃后台收敛，详见 [index.md](index.md) 与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md)）**：`clearInterrupted` 扩为同时清 `g.error`（`resume` 过 `busyStageSession` 守卫后统一清错，`planning`/`judging`/`repairing` 复播 `race.stage`；`adoptStrategy`/`rerunJudge`/`reviseJudge`/`revokeAdopt`/`updateJudge` 重跑分支同口径），桌面 `raceStore` 在 `adopt`/`revise`/`acceptPreJudge` 与同阶段复播时清本地 `errors[raceId]`，修复「桌面静默、手机红框常驻」的分裂；`finish(g,'undelivered')` 经新增 `cancelRoleSessions` 停掉已解耦仍在跑的 `builder`/`auditor`（须先于 `emit('race.done')` 的 `bgDrain` 清理），不再「已冲线却仍在改盘烧额度」；`turnSettle` 新增可选 `isBackgroundActive`，`bgDrain` 超时遇后台仍活跃改判 `interrupted`，不再把半成品当正常交卷。属**功能设计遗漏补齐**。
+> - **验证**：定向 34 文件 428 例全绿；`npm run typecheck` 四段 + 全链静态门禁通过、`oxlint --type-aware` 0 error；按契约 417 **未跑全量**；**待用户实测**。
+>
+> 最后更新：2026-11-18（**赛马恢复重跑清错 · 未交付收官叫停 · drain 超时看后台** —— 三处功能设计遗漏补齐 · 定向 34 文件 428 例全绿，待用户实测）
 
 > 🆕 **2026-11-18 追加（切引擎原生超窗放行必须存在自救出路 —— 「超窗行条兜底」升级为「先查活路：能超窗分片压缩，或有更大窗口模型」，引擎能力位 `overflowCompactSupported` + 目录最大可用窗口 `maxModelWindow` 进预检，契约 469 修订，详见 [index.md](index.md) 同日条目与 [04-12](04-features/04-12-engine-layer.md)）**：用户贴会话日志报「从 agy 切到 dsh，超出上下文但没法压缩」。核对主进程日志与 dsh 会话日志坐实死锁：1.8M 原生历史（`branchSeedTokens` 1,795,138 / 目标窗口 1,000,000）切入后，`/compact` 把整段超窗历史一次性塞进单个 `messages` 请求被上游 400 拒回（被包装成「Compaction could not produce a useful summary」），随后发送同样 400；行条提示「换更大模型」，而该引擎目录最大只有 1M —— 两条自救出路同时不存在。判据：**功能设计遗漏** —— 2026-10-23 只规划了「切后超窗行条提示」，漏了「行条指出的自救路径必须真实存在」。落地：
 > - **① 能力位（`src/shared/engines/manifest.ts` / 8 个 `*.manifest.ts` / `index.ts`）**：`EngineManifest.overflowCompactSupported` 编译期必填，仅 `omp` 为 `true`（`/compact` 可对超窗活跃上下文分片 / 降预算压缩），其余 7 引擎 `false`；`engineSupportsOverflowCompact()` 单一谓词。
@@ -26,6 +68,15 @@
 > - **行为口诀**：**「超窗能切，先看有没有活路：能分片压缩，或有更大模型；两样都没有，就回正文全留」**。
 >
 > 最后更新：2026-11-18（**切引擎原生超窗放行必须存在自救出路** —— 引擎能力位 + 目录最大可用窗口进预检 · 契约 469 修订 · 定向 371 例全绿，待用户实测）
+
+> 🆕 **2026-11-18 追加（Antigravity 自起续跑的配额/终态通知收尾与后台恢复承接 —— 配额伪装文本不再冒充正常完成 · 通知到达 1.5s 短确认窗 · 终态细节回落 stderr · 自起回合失败可自动切号并按原思考档「继续」，详见 [index.md](index.md) 同日条目与 [04-342](04-features/04-342-antigravity-acp-boundary.md) §21）**：实测事故（会话 `6da478d6`）—— 自起接续回合里工具已走完一步，下一步请求命中额度限制，agy 直接把 `⚠ Individual quota reached…` 当 assistant 文本经 ACP 吐出且不落盘终态 `PLANNER_RESPONSE`；静默窗到期按 `background` 收尾，界面显示完成、无 quota 错误也不自动切号。判据：**功能设计遗漏** —— 终态判据只覆盖用户 prompt 收尾，漏了自起/转录静默窗出口；恢复器也只在显式 prompt 时持有 attempt。落地：
+> - **① 收尾同源**：`antigravityContinuation.ts` 新增 `settleAntigravitySpontaneousTurnStop` / `hasAntigravitySpontaneousStopNotice` / `computeSelfResumedStopNoticeDelay`，quota → `antigravity-quota-exhausted` 错误、终态 → failure log 或 stderr 尾行解析、正常 → `background`；`finishTranscriptTurn` 与静默窗统一走该 helper。
+> - **② 短确认窗**：自起回合尾部已见配额/终态通知时静默窗压到 `min(quietMs, 1500ms)`，`SelfResumedQuietMonitor` 见 `hasStopNotice` 直接 settle，不再干等转录终态行。
+> - **③ 恢复承接**：`AntigravityRecovery` 以 `lastContext` 保留 `effort` / `unattendedAuto`，`turn.started` 无 attempt 时合成 `TURN_RETRY_TEXT` 重试；`antigravitySessionRecovery` 透出 `meta.effort` 且只对账号池引擎生效。
+> - **④ 失败锁存**：自起/转录回合起手清 `backgroundFailureLatched` 并保留 failure log mark，避免幽灵失败锁存与同帧日志漏读。
+> - **⑤ 验证**：定向 `npx vitest run` **3 文件 / 67 例全绿**；`npm run typecheck` 四段 + 全链静态门禁 exit 0；按契约 417 **未跑全量**。**待用户实测**。
+>
+> 最后更新：2026-11-18（**Antigravity 自起续跑配额/终态收尾与后台恢复承接** —— 配额伪装文本按错误收口 · 1.5s 短确认窗 · stderr 回落 · 自起失败自动切号续跑并继承 `effort` · 定向 67 例全绿，待用户实测）
 
 > 🆕 **2026-11-18 追加（今日用量小窗倒计时尾列加宽 —— 两位数小时 `18h16m` 不再压撞中列百分比 · 尾列 54→62px、中列 50→48px 并补 `gap-x-2` · 小窗 276→292px · 契约 599 修订（尾列按最长倒计时取值），详见 [index.md](index.md) 同日条目与 [04-16](04-features/04-16-usage-stats.md)「今日用量悬浮小窗接入 Antigravity 通道余量」）**：Kimi 周窗同时出现 `95%` 与 `⏱18h16m` 时，倒计时左端压到中列 `%` 右缘 —— 尾列 `54px` 只按 `2h15m` 量级规划。判据：**功能设计遗漏**，三列同轴未规划两位数小时文案。落地：`FLYOUT_QUOTA_GRID_CLS` 改 `grid grid-cols-[1fr_48px_62px] gap-x-2 items-center whitespace-nowrap` 并导出，单账号收拢列同步补 `gap-x-2`，小窗 `276px → 292px`；契约 599 同步改为 `[1fr_48px_62px] + gap-x-2`，并新增「尾列宽度按最长倒计时文案取值、严禁照短文案估算」与「共享网格类须导出常量供测试同源断言」；`UsageQuota.antigravity.test.tsx` 增补 `95%` + `18h16m` 与 5 行共享网格锚点。验证：定向 **1 文件 / 7 例全绿**；`npm run typecheck` 四段 + 全链静态门禁 exit 0（含 `contract-verify` 572 条）；按契约 417 **未跑全量**；**待用户实测**。
 >

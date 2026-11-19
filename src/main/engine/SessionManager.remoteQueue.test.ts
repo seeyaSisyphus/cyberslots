@@ -67,9 +67,9 @@ describe('SessionManager 远程队列与主进程权威 Outbox', () => {
     const live = injectSession(sm, 's1', 'kimi');
     live.meta.status = 'running';
     const snapshots: Array<[string, Array<{ id: string; text: string }>]> = [];
-    sm.onQueueSnapshot = (sid, items) => {
+    sm.domainEvents.onOutboxSnapshot((sid, items) => {
       snapshots.push([sid, items.map((m) => ({ id: m.id, text: m.text }))]);
-    };
+    });
     const send = attachTarget(sm);
 
     await expect(sm.enqueueRemote('s1', 'hello', undefined, 'cid-1')).resolves.toBe(true);

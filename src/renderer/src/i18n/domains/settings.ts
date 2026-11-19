@@ -1069,7 +1069,7 @@ export const en: Record<keyof typeof zh, string> = {
   motionSnappy: "Snappy",
   motionCalm: "Calm",
   motionOff: "Off",
-  langZh: "简体中文",
+  langZh: "Chinese (Simplified)",
   langEn: "English",
   sendKey: "Send key",
   sendEnter: "Enter to send",

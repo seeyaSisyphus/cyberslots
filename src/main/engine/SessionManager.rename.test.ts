@@ -67,7 +67,7 @@ describe('SessionManager.rename 跨端同步', () => {
     const meta = inject(sm);
     const events: EngineEventEnvelope[] = [];
     const changed = vi.fn();
-    sm.setEngineEventTap((batch) => events.push(...batch));
+    sm.domainEvents.onEnvelopeBatch((batch) => events.push(...batch));
     sm.onMetasChanged(changed);
     vi.spyOn(Date, 'now').mockReturnValue(100);
 

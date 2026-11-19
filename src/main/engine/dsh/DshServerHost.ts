@@ -27,6 +27,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 
 import WebSocket from 'ws';
+import { parseDshJsonUnknown } from './dialect/wireParse';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -126,7 +127,7 @@ export function attachDshWireTap(
   const originalSend = socket.send.bind(socket);
   const patchedSend = (data: unknown, ...rest: unknown[]): unknown => {
     try {
-      if (typeof data === 'string') tap.onOutbound?.(JSON.parse(data));
+      if (typeof data === 'string') tap.onOutbound?.(parseDshJsonUnknown(data));
     } catch {
       /* 采集旁路：坏帧/抛错都不许影响发送 */
     }
@@ -137,7 +138,7 @@ export function attachDshWireTap(
     try {
       const text =
         typeof data === 'string' ? data : Buffer.isBuffer(data) ? data.toString('utf8') : undefined;
-      if (text !== undefined) tap.onInbound?.(JSON.parse(text));
+      if (text !== undefined) tap.onInbound?.(parseDshJsonUnknown(text));
     } catch {
       /* 同上 */
     }

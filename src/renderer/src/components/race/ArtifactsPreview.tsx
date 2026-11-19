@@ -1,14 +1,15 @@
 /**
  * ArtifactsPreview — 裁判阶段的干净产物预览：每位选手一张单卡，
  * 卡头用轻量分段切换「方案文档 / 反驳·辩护」，替代全过程原文流
- * （思考/工具噪音太多）与旧版双折叠盒叠罗汉。数据来自 RaceGroup.artifacts
- * （规划/反驳回合结束时由编排器冻结并推送）。
+ * （思考/工具噪音太多）与旧版双折叠盒叠罗汉。数据来自 RaceViewModel.bodies?.artifacts
+ * （主进程权威投影下发）。
  */
 
 import { Download, Maximize2 } from 'lucide-react';
 import { useState } from 'react';
 
-import type { RaceGroup, RacerRole } from '@shared/race';
+import type { RacerRole } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
 import { raceRoleKey, useT } from '../../i18n';
 import { downloadMarkdown } from '../../planDoc';
 import { useRaceStore } from '../../store/raceStore';
@@ -25,22 +26,21 @@ export default function ArtifactsPreview({
   fill = false,
   compact = false,
 }: {
-  race: RaceGroup;
+  race: RaceViewModel;
   fill?: boolean;
   compact?: boolean;
 }): JSX.Element {
   const t = useT();
   const modelLabel = useEngineModelLabel();
   const eliminateRacer = useRaceStore((s) => s.eliminateRacer);
-  const art = race.artifacts ?? {};
+  const art = race.bodies?.artifacts ?? {};
   // 参赛选手（2–3 位，剔除者退场）动态排列；徽章统一品牌金、靠字母区分。
   const racers = [
     { role: 'racerA' as const, letter: 'A', plan: art.planA, rebuttal: art.rebuttalA },
     { role: 'racerB' as const, letter: 'B', plan: art.planB, rebuttal: art.rebuttalB },
     { role: 'racerC' as const, letter: 'C', plan: art.planC, rebuttal: art.rebuttalC },
-  ].filter((r) => !!race.roles[r.role] && !race.eliminated?.includes(r.role));
-  // 读完方案觉得某位实在不行 → 选策略前就地剔除（剩余 ≥2）；紧凑对照态只读不展示剔除。
-  const canEliminate = !compact && !race.adopt && racers.length > 2;
+  ].filter((r) => !!race.roles[r.role] && !race.eliminated.includes(r.role));
+  // 读完方案觉得某位实在不行 → 选策略前就地剔除（由主进程 roleViews.canEliminate 裁决）；紧凑对照态只读不展示剔除。
   return (
     <div
       className={`${
@@ -49,21 +49,25 @@ export default function ArtifactsPreview({
           : `mx-auto flex w-full ${racers.length > 2 ? 'max-w-[1720px] gap-5' : 'max-w-[1320px] gap-6'}`
       } ${fill ? 'h-full min-h-0' : compact ? '' : 'mb-4'}`}
     >
-      {racers.map((r) => (
-        <div key={r.role} className={`flex min-w-0 flex-1 ${fill ? 'min-h-0' : ''}`}>
-          <RacerArtifact
-            letter={r.letter}
-            plan={r.plan}
-            rebuttal={r.rebuttal}
-            engineLabel={`${race.roles[r.role]!.engine} · ${modelLabel(race.roles[r.role]!.engine, race.roles[r.role]!.modelId) || t('raceDefaultModel')}`}
-            onEliminate={
-              canEliminate ? () => void eliminateRacer(r.role as RacerRole) : undefined
-            }
-            eliminateLabel={t(raceRoleKey(r.role))}
-            fill={fill}
-          />
-        </div>
-      ))}
+      {racers.map((r) => {
+        const cfg = race.roles[r.role]!;
+        const canEliminate = !compact && Boolean(race.roleViews[r.role]?.canEliminate);
+        return (
+          <div key={r.role} className={`flex min-w-0 flex-1 ${fill ? 'min-h-0' : ''}`}>
+            <RacerArtifact
+              letter={r.letter}
+              plan={r.plan}
+              rebuttal={r.rebuttal}
+              engineLabel={`${cfg.engine} · ${modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel')}`}
+              onEliminate={
+                canEliminate ? () => void eliminateRacer(r.role as RacerRole) : undefined
+              }
+              eliminateLabel={t(raceRoleKey(r.role))}
+              fill={fill}
+            />
+          </div>
+        );
+      })}
     </div>
   );
 }

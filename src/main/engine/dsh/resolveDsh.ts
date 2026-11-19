@@ -39,6 +39,7 @@ import { L } from '../../i18n';
 import { binaryStatFingerprint, createCliVersionProbe, parseCliSemverToken, statFileIdentity } from '../cliVersionProbe';
 import { compareSemver } from '../semver';
 import { spawnProbe } from '../spawnProbe';
+import { parseDshJsonTyped } from './dialect/wireParse';
 
 /** dsh 启动解析的输入（接线任务把 settings 字段映射进来；全部可选）。 */
 export interface DshResolveInput {
@@ -329,7 +330,7 @@ export function warmDshProbe(input: DshResolveInput): void {
 
 function readSourceVersion(src: string): string | undefined {
   try {
-    const pkg = JSON.parse(readFileSync(join(src, 'apps', 'cli', 'package.json'), 'utf8')) as { version?: string };
+    const pkg = parseDshJsonTyped<{ version?: string }>(readFileSync(join(src, 'apps', 'cli', 'package.json'), 'utf8'));
     return typeof pkg.version === 'string' && pkg.version ? pkg.version : undefined;
   } catch {
     return undefined;

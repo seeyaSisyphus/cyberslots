@@ -276,7 +276,7 @@ export function FilePreviewView({
         void confirmGone().then((gone) => {
           if (!alive) return;
           if (gone) handleConfirmedGone();
-          else setError(rpcErrorMessage(err, '读取文件失败', { path }));
+          else setError(rpcErrorMessage(err, t('readFileFailed'), { path }));
         });
       })
       .finally(() => {
@@ -330,8 +330,8 @@ export function FilePreviewView({
       } catch (err) {
         showToast(
           err instanceof Error && err.message.includes('file_too_large')
-            ? '文件超过 2MB，请在电脑端编辑'
-            : rpcErrorMessage(err, '读取完整文件失败'),
+            ? t('fileTooLargeEdit')
+            : rpcErrorMessage(err, t('readFullFileFailed')),
         );
       } finally {
         setEnteringEdit(false);
@@ -364,13 +364,13 @@ export function FilePreviewView({
       setDraft(null);
       setConflictText(null);
       setUnsavedAsk(false);
-      showToast('已保存');
+      showToast(t('saved'));
       setReloadTick((n) => n + 1);
       proceed?.();
     } catch (err) {
       setUnsavedAsk(false);
       pendingProceedRef.current = null;
-      setSaveError(rpcErrorMessage(err, '保存失败'));
+      setSaveError(rpcErrorMessage(err, t('saveFailed')));
     } finally {
       setSaving(false);
     }
@@ -472,14 +472,14 @@ export function FilePreviewView({
               style={{ background: 'var(--accent)' }}
             >
               {saving ? <BrandSpinner size={12} color="#fff" /> : <Save size={13} className="shrink-0" />}
-              保存
+              {t('save')}
             </button>
             <button
               onClick={exitEdit}
               disabled={saving}
               className="shrink-0 rounded-lg bg-bg-panel px-2.5 py-1 text-[11px] font-medium text-ink transition active:scale-95 active:bg-bg-hover disabled:opacity-40"
             >
-              退出
+              {t('exit')}
             </button>
           </>
         ) : (
@@ -489,7 +489,7 @@ export function FilePreviewView({
                 onClick={() => void enterEdit()}
                 disabled={enteringEdit}
                 className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-bg-panel text-ink transition active:scale-90 active:bg-bg-hover disabled:opacity-40"
-                aria-label="编辑"
+                aria-label={t('goalEdit')}
               >
                 {enteringEdit ? <BrandSpinner size={12} color="var(--accent)" /> : <Pencil size={13} />}
               </button>
@@ -499,14 +499,14 @@ export function FilePreviewView({
                 onClick={() => setMode((m) => (m === 'preview' ? 'source' : 'preview'))}
                 className="shrink-0 rounded-lg bg-bg-panel px-2.5 py-1 text-[11px] font-medium text-ink transition active:scale-95 active:bg-bg-hover"
               >
-                {mode === 'preview' ? '源码' : '预览'}
+                {mode === 'preview' ? t('sourceCode') : t('preview')}
               </button>
             )}
             {data && (onAddToDraft || onAddFileRef) && (
               <button
                 onClick={addFileRef}
                 className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-bg-panel text-ink transition active:scale-90 active:bg-bg-hover"
-                aria-label="添加到对话"
+                aria-label={t('addToChat')}
               >
                 <MessageSquarePlus size={13} />
               </button>
@@ -517,7 +517,7 @@ export function FilePreviewView({
 
       {!editing && data?.truncated && (
         <div className="shrink-0 bg-warn/10 px-4 py-1.5 text-[11px] text-warn">
-          文件超过 2MB，预览仅显示前 2MB。
+          {t('fileTooLargePreview')}
         </div>
       )}
       {deleted && (
@@ -552,18 +552,18 @@ export function FilePreviewView({
       )}
       {editing && conflictText !== null && (
         <div className="flex shrink-0 items-center gap-2 bg-warn/10 px-4 py-1.5">
-          <span className="min-w-0 flex-1 text-[11px] text-warn">磁盘上的文件已被外部修改</span>
+          <span className="min-w-0 flex-1 text-[11px] text-warn">{t('fileChangedOnDisk')}</span>
           <button
             onClick={takeDiskVersion}
             className="shrink-0 rounded-lg bg-bg-panel px-2 py-0.5 text-[11px] font-medium text-ink transition active:scale-95"
           >
-            放弃我的修改并重载
+            {t('discardAndReload')}
           </button>
           <button
             onClick={() => setConflictText(null)}
             className="shrink-0 rounded-lg bg-bg-panel px-2 py-0.5 text-[11px] font-medium text-ink transition active:scale-95"
           >
-            保留我的修改
+            {t('keepMyChanges')}
           </button>
         </div>
       )}
@@ -574,7 +574,7 @@ export function FilePreviewView({
       <div className="min-h-0 flex-1">
         {loading ? (
           <div className="flex h-full items-center justify-center gap-2 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-            <BrandSpinner size={14} color="var(--accent)" /> 正在读取
+            <BrandSpinner size={14} color="var(--accent)" /> {t('reading')}
           </div>
         ) : error ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 px-4 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
@@ -588,7 +588,7 @@ export function FilePreviewView({
           </div>
         ) : data?.binary ? (
           <div className="flex h-full items-center justify-center px-6 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-            二进制文件，暂不支持手机预览
+            {t('binaryNoPreview')}
           </div>
         ) : data ? (
           HTML_EXTS.has(data.ext) && mode === 'preview' ? (
@@ -639,10 +639,10 @@ export function FilePreviewView({
             style={{ background: 'var(--bg)', border: '1px solid var(--line)' }}
           >
             <div className="text-[15px] font-semibold leading-tight" style={{ color: 'var(--ink)' }}>
-              有未保存的修改
+              {t('unsavedTitle')}
             </div>
             <div className="mt-2 text-[13px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
-              当前文件有尚未保存的编辑内容，离开前请选择处理方式。
+              {t('unsavedBody')}
             </div>
             <div className="mt-4 flex flex-col gap-2">
               <button
@@ -653,7 +653,7 @@ export function FilePreviewView({
                 style={{ background: 'var(--accent)' }}
               >
                 {saving && <BrandSpinner size={13} color="#fff" />}
-                保存并退出
+                {t('saveAndExit')}
               </button>
               <div className="flex items-center justify-end gap-2">
                 <button
@@ -663,7 +663,7 @@ export function FilePreviewView({
                   className="rounded-xl px-4 py-2 text-[13px] font-medium transition active:scale-[0.98] disabled:opacity-40"
                   style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
                 >
-                  取消
+                  {t('cancel')}
                 </button>
                 <button
                   type="button"
@@ -672,7 +672,7 @@ export function FilePreviewView({
                   className="rounded-xl px-4 py-2 text-[13px] font-medium transition active:scale-[0.98] disabled:opacity-40"
                   style={{ background: 'var(--bg-panel)', color: 'var(--err)' }}
                 >
-                  放弃修改
+                  {t('discardChanges')}
                 </button>
               </div>
             </div>

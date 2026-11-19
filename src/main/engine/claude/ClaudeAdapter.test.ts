@@ -4078,7 +4078,8 @@ describe('ClaudeAdapter 进程退出终态 / reset 接续 / 超时后 result 进
       .filter((e): e is Extract<EngineEvent, { type: 'text.delta' }> => e.type === 'text.delta')
       .map((e) => e.text);
     expect(texts).toContain('重置后自发正文');
-    expect(h.events.filter((e) => e.type === 'turn.ended')).toHaveLength(2);
+    // T1 (init) + T2 (cancelled by conversation_reset) + T3 (post-reset init+result) = 3 distinct settled turns
+    expect(h.events.filter((e) => e.type === 'turn.ended')).toHaveLength(3);
     await h.adapter.dispose();
   });
 

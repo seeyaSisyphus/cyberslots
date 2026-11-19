@@ -796,6 +796,8 @@ export interface RaceGroup {
   /** 审计未通过但用户人工放行交付（overrideAudit）。UI/结果卡片据此显示
    *  「人工放行」而非普通「已交付」，避免把流程放行误读为审计通过/已实施。 */
   auditOverridden?: boolean;
+  /** 宿主会话交付幂等回执键：`${raceId}:${finalPlanVersion}:${outcome}`（防重复落卡）。 */
+  deliveredReceiptKey?: string;
   /** 各阶段累计用时/上下行 token（kimi 会话不计 token，见 RaceStageStats）。 */
   stats?: RaceStats;
   /** Repair loop counter and its bound (prevents infinite audit↔repair). */
@@ -855,6 +857,8 @@ export interface RaceGroup {
    *  覆盖整轮 `runTurn`（含引擎启动、`turn.ended(backgroundPending=true)` 后台挂起等 drain、
    *  接续子回合与防抖收口窗），关窗落账 `roleDurations` 时原子清除。 */
   roleAt?: Partial<Record<RaceRole, number>>;
+  /** 主进程纯状态机 `raceReducer` 每次持久化业务迁移递增的单调版本号。 */
+  revision?: number;
   /** 进程内瞬态：当前阶段已切入但尚未向引擎发出 prompt 的角色（如二审前置 changesDigest 窗口），
    *  用于避免复用上轮空闲会话时在派发前被误判为「已停止」或被并发 resume 双发。落盘时剔除。 */
   preparingRoles?: RaceRole[];
@@ -961,10 +965,18 @@ export type RaceEvent =
   /** AI 初审不可用（失败/超时/解析失败），降级为纯人工 4 选 1。 */
   | { type: 'race.preJudgeUnavailable'; reason: string }
   /** 全自动模式：裁判出方案后自动定稿，跳过批注环节直接进 builder。 */
-  | { type: 'race.autoFinalized'; version: number };
+  | { type: 'race.autoFinalized'; version: number }
+  /** 角色会话状态/后台任务/活动摘要变化触发的节流视图同步（无字段级结构负载）。 */
+  | { type: 'race.sync' };
 
 export interface RaceEventEnvelope {
   raceId: string;
   event: RaceEvent;
   ts: number;
+  /** 单调有序快照元信息（与 `viewModel.head` 同源；兼容旧测试可缺省）。 */
+  producerEpoch?: number;
+  seq?: number;
+  revision?: number;
+  /** 主进程权威只读视图模型（客户端直接按 `(producerEpoch, seq)` 单调覆盖消费）。 */
+  viewModel?: import('./raceViewModel').RaceViewModel;
 }

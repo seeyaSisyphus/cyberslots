@@ -16,7 +16,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, Folder, FolderOpen, Layers, Pencil, Plus, Trash2 } from 'lucide-react';
 
-import { isRaceActive } from '@shared/race';
+import { isRaceViewModelActive } from '@shared/raceViewModel';
 import type { EngineId, SessionMeta, WorkspaceInfo } from '@shared/types';
 
 import { useChatStore } from '../../store/chatStore';
@@ -27,6 +27,7 @@ import { useT } from '../../i18n';
 import { GROUP_VISIBLE_DEFAULT, GROUP_VISIBLE_STEPS, groupShowMoreCopyKind, groupStepIncrement, nextGroupVisibleLimit } from '@shared/groupExpand';
 import { pathKey } from '../../workspaceContext';
 import { useBackgroundRunningIds } from '../../hooks/useBackgroundRunningIds';
+import { useBatchSessionMutation } from '../../hooks/useBatchSessionMutation';
 import { CollapsibleGroup } from '../CollapsibleGroup';
 import DotMenu from '../DotMenu';
 import { OpenInList } from '../OpenInRail';
@@ -62,7 +63,7 @@ export function archiveBlocked(meta: SessionMeta): boolean {
   // sending/dispatching 瞬态同样拦截，避免动作层把「正在启动」的会话归档。
   const store = useChatStore.getState();
   if (store.sending[meta.id] || store.dispatching[meta.id]) return true;
-  return Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === meta.id && isRaceActive(g));
+  return Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === meta.id && isRaceViewModelActive(g));
 }
 
 /** 批量归档的共享执行状态（Workspace / Project 组共用）：
@@ -74,39 +75,32 @@ function useArchiveAll(collect: () => SessionMeta[]): {
   run: () => Promise<void>;
   reset: () => void;
 } {
-  const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<ArchiveAllResult | null>(null);
-  const running = useRef(false);
+  const { busy, run: runBatch } = useBatchSessionMutation<'archive'>();
 
   const run = async (): Promise<void> => {
-    if (running.current) return;
-    running.current = true;
-    setBusy(true);
+    if (busy) return;
     setResult(null);
-    try {
-      // 执行前快照：先按作用域过滤，再剔除进行中/名下有进行中赛马的会话。
-      // 归档过程中状态可能又变忙，chatStore.archiveSession 的动作层兜底会
-      // 静默 return——这里以归档后 meta.archived 是否落定为准确计数依据。
-      const candidates = collect();
-      const eligible = candidates.filter((s) => !archiveBlocked(s));
-      const blockedSkipped = candidates.length - eligible.length;
-      let archived = 0;
-      let lateSkipped = 0;
-      let failed = 0;
-      for (const s of eligible) {
-        try {
-          await useChatStore.getState().archiveSession(s.id, true);
-          if (useChatStore.getState().sessions.some((m) => m.id === s.id && m.archived)) archived += 1;
-          else lateSkipped += 1;
-        } catch (err) {
-          failed += 1;
-          rlog.error('chat', 'batch archive session failed', { sessionId: s.id }, err);
-        }
-      }
-      setResult({ archived, skipped: blockedSkipped + lateSkipped, failed });
-    } finally {
-      running.current = false;
-      setBusy(false);
+    // 执行前快照：先按作用域过滤，再剔除进行中/名下有进行中赛马的会话。
+    // 归档过程中状态可能又变忙，chatStore.archiveSession 的动作层兜底会
+    // 静默 return——这里以归档后 meta.archived 是否落定为准确计数依据。
+    const candidates = collect();
+    const eligible = candidates.filter((s) => !archiveBlocked(s));
+    const outcome = await runBatch({
+      kind: 'archive',
+      items: eligible,
+      preSkipped: candidates.length - eligible.length,
+      allowEmpty: true,
+      executeItem: async (s) => {
+        await useChatStore.getState().archiveSession(s.id, true);
+        return useChatStore.getState().sessions.some((m) => m.id === s.id && m.archived) ? 'succeeded' : 'skipped';
+      },
+      onError: (s, err) => {
+        rlog.error('chat', 'batch archive session failed', { sessionId: s.id }, err);
+      },
+    });
+    if (outcome) {
+      setResult({ archived: outcome.succeeded, skipped: outcome.skipped, failed: outcome.failed });
     }
   };
 

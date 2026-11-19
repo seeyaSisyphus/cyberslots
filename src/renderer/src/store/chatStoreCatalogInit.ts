@@ -19,13 +19,7 @@ import type { ChatGetFn, ChatSetFn, ChatState, ChatSubscribeFn } from './chatSto
 import { notifyNewCompatAudit, seedCompatAuditBaseline } from './compatAlertBridge';
 import { refreshEngineConfigsTrackedAction } from './engineConfigsRefresh';
 import { loadPiCatalogAction } from './piCatalogLoader';
-import {
-  bindOutboxSnapshotListener,
-  flushOutboxPersist,
-  flushQueueSync,
-  isMainOwnedOutbox,
-  scheduleQueueSync,
-} from './outboxBridge';
+import { bindOutboxSnapshotListener } from './outboxBridge';
 import { coalesceEngineEventEnvelopes } from './pendingMessages';
 import { useWebNotifyStore } from './webNotifyStore';
 import { useWebPasswordStore } from './webPasswordStore';
@@ -59,7 +53,6 @@ let subagentApplyUnsubscribe: (() => void) | undefined;
 let truncatedUnsubscribe: (() => void) | undefined;
 let planImplementedUnsubscribe: (() => void) | undefined;
 let raceResultPatchedUnsubscribe: (() => void) | undefined;
-let queuesSyncUnsubscribe: (() => void) | undefined;
 
 export type ChatCatalogInitActions = Pick<
   ChatState,
@@ -246,31 +239,21 @@ export function createChatCatalogInitActions(
       // 否则重启后 picker 会回落到引擎默认档（codex 线程档不跨进程保留）。
       const restoredEfforts: Record<string, string> = {};
       for (const m of sessions) if (m.effort) restoredEfforts[m.id] = m.effort;
-      // 恢复排队队列（outbox）：主进程自有队列下已由 OutboxStore 清理瞬态 steering；
-      // 旧渲染层测试降级模式下仍在此兜底清理。
-      const mainOwned = isMainOwnedOutbox();
-      if (mainOwned) bindOutboxSnapshotListener(set);
+      // 恢复排队队列（outbox）：由主进程 OutboxStore 清理瞬态 steering 并推送权威快照。
+      bindOutboxSnapshotListener(set);
       const restoredQueues: Record<string, QueuedMessage[]> = {};
       for (const [sid, items] of Object.entries(outbox)) {
-        if (items?.length) {
-          restoredQueues[sid] = mainOwned ? items : items.map((q) => ({ ...q, steering: false, steerAcked: false }));
-        }
+        if (items?.length) restoredQueues[sid] = items;
       }
-      if (mainOwned) {
-        set((s) => ({
-          sessions,
-          settings,
-          efforts: restoredEfforts,
-          queues: { ...restoredQueues, ...s.queues },
-        }));
-      } else {
-        set({ sessions, settings, efforts: restoredEfforts, queues: restoredQueues });
-      }
+      set((s) => ({
+        sessions,
+        settings,
+        efforts: restoredEfforts,
+        queues: { ...restoredQueues, ...s.queues },
+      }));
       // 启动首拉待合流汇总表：侧栏分支图标默认高亮的数据源（后续靠回合收尾/
       // 合流面板动作/筛选开关事件驱动增量刷新，无轮询）。
       void get().refreshWorktreePending();
-      // 启动恢复后全量推一次队列快照（非 mainOwned 时由渲染层兜底推）。
-      if (!mainOwned) flushQueueSync(get);
       rlog.info('app', 'store initialized', { sessions: sessions.length, language: settings.language });
       // 模型目录预加载 — codex/kimi 随 refreshEngineConfigs 读取；omp 走
       // `omp models --json`（纯 CLI，无副作用）；opencode 目录要起 serve
@@ -300,19 +283,6 @@ export function createChatCatalogInitActions(
           applyEnvelope(set, get, envelope);
         }
       });
-      // 队列快照推送：mainOwned 下由主进程 SessionManager.onQueueSnapshot 直推，
-      // 非 mainOwned（旧单元测试兜底）由渲染层防抖广播。
-      queuesSyncUnsubscribe?.();
-      if (!mainOwned) {
-        let prevQueues = get().queues;
-        queuesSyncUnsubscribe = subscribe((s) => {
-          if (s.queues === prevQueues) return;
-          prevQueues = s.queues;
-          scheduleQueueSync(get);
-        });
-      } else {
-        queuesSyncUnsubscribe = undefined;
-      }
       // 系统通知点击 → 定位到对应会话（主进程 session:activate 推送）。
       activateUnsubscribe?.();
       activateUnsubscribe = window.cyberslots.onSessionActivate((sessionId) => {
@@ -589,10 +559,6 @@ export function createChatCatalogInitActions(
       webPermissionAskUnsubscribe?.();
       webPermissionAskUnsubscribe = window.cyberslots.onWebPermissionAsk((ask) => {
         useWebPermissionStore.getState().setPending(ask);
-      });
-      // 退出/刷新前把挂起的队列落盘写完（消息持久化已由主进程 messageStore 承载）。
-      window.addEventListener('beforeunload', () => {
-        flushOutboxPersist(get);
       });
     },
   };

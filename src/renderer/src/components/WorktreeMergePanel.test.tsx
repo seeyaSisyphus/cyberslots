@@ -114,6 +114,7 @@ const mockPrecheck = vi.fn();
 const mockApply = vi.fn();
 const mockAbort = vi.fn();
 const mockFinalize = vi.fn();
+const mockMergeDispatch = vi.fn();
 const mockSend = vi.fn(async (_sessionId: string, _text: string) => {});
 
 beforeEach(() => {
@@ -121,6 +122,8 @@ beforeEach(() => {
   mockApply.mockReset();
   mockAbort.mockReset();
   mockFinalize.mockReset();
+  mockMergeDispatch.mockReset();
+  mockMergeDispatch.mockResolvedValue({ delivered: true });
   mockSend.mockClear();
   useChatStore.setState({
     sessions: [wtSession()],
@@ -135,6 +138,7 @@ beforeEach(() => {
     worktreeMergeApply: mockApply,
     worktreeMergeAbort: mockAbort,
     worktreeMergeFinalize: mockFinalize,
+    worktreeMergeDispatch: mockMergeDispatch,
   };
 });
 
@@ -242,12 +246,8 @@ describe('WorktreeMergePanel', () => {
       findButton(document.body as unknown as HTMLDivElement, '让 AI 解决冲突并合并').click();
     });
 
-    expect(mockSend).toHaveBeenCalledTimes(1);
-    const [sid, text] = mockSend.mock.calls[0]!;
-    expect(sid).toBe('s-wt');
-    expect(text).toContain('src/a.ts');
-    expect(text).toContain('git commit --no-edit');
-    expect(text).toContain('main');
+    expect(mockMergeDispatch).toHaveBeenCalledTimes(1);
+    expect(mockMergeDispatch).toHaveBeenCalledWith({ sessionId: 's-wt', kind: 'conflict' });
     // dispatch 成功即关面板：反馈移交对话内 MergeBar 的 busy 态。
     expect(useChatStore.getState().worktreeMergeSessionId).toBeNull();
   });
@@ -259,15 +259,15 @@ describe('WorktreeMergePanel', () => {
       conflicted: true,
       readyToFinalize: false,
     } satisfies WorktreeMergeApplyResult);
-    // sendPromptTo 同步段抛错 = promise 创建时已 rejected（如会话已归档）。
-    mockSend.mockRejectedValueOnce(new Error('已归档不能继续输入'));
+    // worktreeMergeDispatch 同步段抛错 = 如会话已归档，留在面板内显示错误。
+    mockMergeDispatch.mockRejectedValueOnce(new Error('已归档不能继续输入'));
 
     await mount();
     await act(async () => {
       findButton(document.body as unknown as HTMLDivElement, '让 AI 解决冲突并合并').click();
     });
 
-    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(mockMergeDispatch).toHaveBeenCalledTimes(1);
     expect(useChatStore.getState().worktreeMergeSessionId).toBe('s-wt');
     expect(document.body.textContent).toContain('已归档不能继续输入');
   });
@@ -323,6 +323,7 @@ describe('WorktreeMergePanel', () => {
     expect(document.body.textContent).toContain('合并回');
     expect([...document.querySelectorAll('button')].find((b) => b.textContent?.includes('立即提交'))).toBeUndefined();
     expect(mockSend).not.toHaveBeenCalled(); // 程序化路径不经引擎
+    expect(mockMergeDispatch).not.toHaveBeenCalled();
   });
 
   it('dirty 立即提交零产出（noop）：显式中性提示，不再只有按钮置灰', async () => {

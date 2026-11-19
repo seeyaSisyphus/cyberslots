@@ -60,7 +60,6 @@ function makeHarness(opts: { language?: 'zh' | 'en'; meta?: SessionMeta; dispatc
     setLocked,
     announceUser,
     prompt,
-    autoTitleRemote: vi.fn(),
   };
 
   const rpc = new RpcHandler({

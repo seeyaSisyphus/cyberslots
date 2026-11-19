@@ -102,16 +102,20 @@ describe('SessionCard hideFolder 降噪渲染', () => {
   });
 
   it('含有赛马时，赛马标 🏇 位于时间左侧，确保时间恒定右对齐', async () => {
+    const { makeTestRaceViewModel } = await import('@test/raceViewModelFixture');
+    const race = makeTestRaceViewModel(
+      {
+        id: 'race-1',
+        prompt: '测试赛马',
+        stage: 'planning',
+        parentSessionId: baseSession.id,
+        sessions: {},
+      },
+      {},
+      { includeBodies: false },
+    );
     useRemoteStore.setState({
-      races: [
-        {
-          id: 'race-1',
-          prompt: '测试赛马',
-          stage: 'running',
-          parentSessionId: baseSession.id,
-          sessions: {},
-        } as never,
-      ],
+      raceViewModels: { [race.id]: race },
     });
 
     await act(async () => {

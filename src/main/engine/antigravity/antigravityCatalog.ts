@@ -12,6 +12,7 @@ import { log } from '../../log/logger';
 import { retainCorruptCopy, writeJsonAtomicSync } from '../../util/atomicFile';
 import { pickReplacementModel } from '../modelHeal';
 import { antigravityCliIdentity } from './resolveAntigravity';
+import { agyRecord, parseAgyJsonUnknown } from './dialect/wireParse';
 
 export interface AntigravityCatalogSnapshot {
   models: AntigravityCatalogModelView[];
@@ -24,10 +25,6 @@ const catalogs = new Map<string, AntigravityCatalogSnapshot>();
 let authority: string | undefined;
 let persistRootDir: string | undefined;
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return !!v && typeof v === 'object' && !Array.isArray(v);
-}
-
 function catalogCacheFile(rootDir: string): string {
   return join(rootDir, 'catalog-cache.json');
 }
@@ -36,18 +33,19 @@ function sanitizeDiskModels(raw: unknown): AntigravityCatalogModelView[] {
   if (!Array.isArray(raw)) return [];
   const out: AntigravityCatalogModelView[] = [];
   for (const item of raw) {
-    if (!isRecord(item) || typeof item.slug !== 'string' || !item.slug.trim()) continue;
-    const efforts = Array.isArray(item.efforts)
-      ? item.efforts.filter((e): e is string => typeof e === 'string' && e.length > 0)
+    const rec = agyRecord(item);
+    if (!rec || typeof rec.slug !== 'string' || !rec.slug.trim()) continue;
+    const efforts = Array.isArray(rec.efforts)
+      ? rec.efforts.filter((e): e is string => typeof e === 'string' && e.length > 0)
       : [];
     out.push({
-      slug: item.slug,
-      ...(typeof item.displayName === 'string' && item.displayName ? { displayName: item.displayName } : {}),
-      ...(typeof item.description === 'string' && item.description ? { description: item.description } : {}),
+      slug: rec.slug,
+      ...(typeof rec.displayName === 'string' && rec.displayName ? { displayName: rec.displayName } : {}),
+      ...(typeof rec.description === 'string' && rec.description ? { description: rec.description } : {}),
       efforts,
-      ...(typeof item.defaultEffort === 'string' && item.defaultEffort ? { defaultEffort: item.defaultEffort } : {}),
-      ...(typeof item.contextWindow === 'number' && Number.isFinite(item.contextWindow)
-        ? { contextWindow: item.contextWindow }
+      ...(typeof rec.defaultEffort === 'string' && rec.defaultEffort ? { defaultEffort: rec.defaultEffort } : {}),
+      ...(typeof rec.contextWindow === 'number' && Number.isFinite(rec.contextWindow)
+        ? { contextWindow: rec.contextWindow }
         : {}),
     });
   }
@@ -61,12 +59,14 @@ export function configureAntigravityCatalogCache(rootDir: string | undefined): v
   const file = catalogCacheFile(rootDir);
   if (!existsSync(file)) return;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
-    if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.entries)) {
+    const parsed = agyRecord(parseAgyJsonUnknown(readFileSync(file, 'utf8')));
+    const entries = parsed?.version === 1 ? agyRecord(parsed.entries) : undefined;
+    if (!entries) {
       throw new Error('unsupported antigravity catalog cache');
     }
-    for (const [cliIdentity, entry] of Object.entries(parsed.entries)) {
-      if (!cliIdentity || catalogs.has(cliIdentity) || !isRecord(entry)) continue;
+    for (const [cliIdentity, rawEntry] of Object.entries(entries)) {
+      const entry = agyRecord(rawEntry);
+      if (!cliIdentity || catalogs.has(cliIdentity) || !entry) continue;
       const models = sanitizeDiskModels(entry.models);
       if (models.length === 0) continue;
       catalogs.set(cliIdentity, {

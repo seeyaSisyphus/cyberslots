@@ -27,7 +27,7 @@ const MIGRATED_FILES = [
   `${R}/components/FolderBrowserModal.tsx`,
   `${R}/components/race/ArtifactZoom.tsx`,
   `${R}/components/SubagentTranscript.tsx`,
-  `${R}/components/MessageItem.tsx`,
+  `${R}/components/stream/leaves/PlanDocCard.tsx`,
 ];
 
 /** 原语 owner：唯一允许 createPortal 到 body / 计算 fixed 定位的文件。 */

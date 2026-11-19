@@ -60,7 +60,13 @@ export {
   type TurnKernelKey,
   type TurnLifecycleKernelOptions,
   type TurnLifecycleState,
+  type TurnSlotKind,
+  type TurnSlotState,
 } from './turnLifecycleKernel';
+export {
+  EngineSessionPipeline,
+  type EngineSessionPipelineOptions,
+} from './engineSessionPipeline';
 export {
   ShadowDualRunComparator,
   diffKernelConclusionEvents,

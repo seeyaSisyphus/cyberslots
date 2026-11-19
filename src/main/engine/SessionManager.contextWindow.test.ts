@@ -396,7 +396,7 @@ describe('切模型超窗不落消息（状态化契约）', () => {
   /** 事件探针：收集所有 forward 出去的信封（含 session.noteAppended）。 */
   function collectEvents(sm: SessionManager): string[] {
     const seen: string[] = [];
-    sm.setEngineEventTap((batch) => {
+    sm.domainEvents.onEnvelopeBatch((batch) => {
       for (const env of batch) seen.push(env.event.type);
     });
     return seen;

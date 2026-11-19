@@ -2,7 +2,7 @@
  * Phase 0.3 · SessionEventRouter 错误隔离与 fold 失败重水合信号验证：
  *  1) messageStore.fold 抛错时不中断事件投递、不输出 half-baked ops，且携带 resync: true
  *     （turn.ended 同步省略可能残缺的 digest），后续正常事件仍可继续 fold；
- *  2) flushBatch 中 remote tap（getEngineEventTap）抛错不得阻断 IPC target.send 向桌面端下发批次。
+ *  2) flushBatch 中 domainEvents 订阅器抛错不得阻断 IPC target.send 向桌面端下发批次。
  */
 import { describe, expect, it, vi } from 'vitest';
 
@@ -137,7 +137,6 @@ function makeRouterHarness(opts: {
     setBatchTimer: (t) => {
       batchTimer = t;
     },
-    getEngineEventTap: () => opts.tap,
     bgTasksFor: () => undefined,
     withSessionTurnId: (_id, ev) => ev,
     observeAgyRecovery: () => undefined,
@@ -175,7 +174,11 @@ function makeRouterHarness(opts: {
     prompt: async () => ({ delivered: true }),
   };
 
-  return { router: new SessionEventRouter(host), sentPayloads };
+  const router = new SessionEventRouter(host);
+  if (opts.tap) {
+    router.domainEvents.onEnvelopeBatch((batch) => opts.tap?.([...batch]));
+  }
+  return { router, sentPayloads };
 }
 
 describe('SessionEventRouter error isolation', () => {
@@ -214,7 +217,7 @@ describe('SessionEventRouter error isolation', () => {
     expect(batch[2]!.ops).toEqual([{ op: 'appendText', id: 'm2', text: 'ok' }]);
   });
 
-  it('getEngineEventTap 抛错不得阻断桌面 IPC target.send', () => {
+  it('domainEvents.onEnvelopeBatch 抛错不得阻断桌面 IPC target.send', () => {
     const { router, sentPayloads } = makeRouterHarness({
       tap: () => {
         throw new Error('remote tap boom');

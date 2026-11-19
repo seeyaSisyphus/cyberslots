@@ -22,6 +22,7 @@
  *     互斥（同给即引擎抛错）。
  */
 
+
 /** 引擎回退 select 路径追加的自由文本选项原文（`tools/ask.ts:51`）。 */
 export const OTHER_OPTION = 'Other (type your own)';
 
@@ -55,61 +56,11 @@ export interface ParsedAskQuestions {
   dropped: number;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function str(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
-/** 解析富 `ask` 帧的 `questions[]`（逐字段校验；不合法条目计入 `dropped`）。 */
-export function parseAskQuestions(frame: Record<string, unknown>): ParsedAskQuestions {
-  const raw = Array.isArray(frame.questions) ? frame.questions : [];
-  const questions: AskQuestion[] = [];
-  let dropped = 0;
-  for (const item of raw) {
-    if (!isRecord(item)) {
-      dropped += 1;
-      continue;
-    }
-    const id = str(item.id);
-    const question = str(item.question);
-    const optionsRaw = Array.isArray(item.options) ? item.options : undefined;
-    if (!id || !question || !optionsRaw) {
-      dropped += 1;
-      continue;
-    }
-    const options: AskOption[] = [];
-    for (const optionValue of optionsRaw) {
-      if (!isRecord(optionValue)) {
-        dropped += 1;
-        continue;
-      }
-      const label = str(optionValue.label);
-      if (!label) {
-        dropped += 1;
-        continue;
-      }
-      const description = str(optionValue.description);
-      options.push(description ? { label, description } : { label });
-    }
-    const header = str(item.header);
-    const recommended =
-      typeof item.recommended === 'number' && Number.isInteger(item.recommended) && item.recommended >= 0
-        ? item.recommended
-        : undefined;
-    questions.push({
-      id,
-      question,
-      ...(header ? { header } : {}),
-      options,
-      multi: item.multi === true,
-      ...(recommended !== undefined ? { recommended } : {}),
-    });
-  }
-  return { questions, dropped };
-}
+export {
+  isOptionalInput,
+  parseAskQuestions,
+  parseGenericQuestion,
+} from './dialect/wireParse';
 
 /** 推荐项（**必须确实落在选项里** —— 引擎给的索引可能与 options 漂移）；无则 undefined。 */
 export function recommendedLabel(question: AskQuestion): string | undefined {
@@ -166,47 +117,4 @@ export interface GenericQuestion {
   prefill?: string;
   /** input 的 placeholder 含 optional/skip → 空作答合法（引擎不会当作必填）。 */
   optional: boolean;
-}
-
-/** `input` 的 placeholder 是否声明「可留空」（Paseo 同口径）。 */
-export function isOptionalInput(placeholder: string | undefined): boolean {
-  return /\boptional\b|\bskip\b/i.test(placeholder ?? '');
-}
-
-/**
- * 解析**单值** UI 帧（select/confirm/input/editor）—— 提问两路径之外的通用交互面。
- * 与审批的区别由调用方先判（审批 = 恰 `["Approve","Deny"]` 的 select）。
- * 返回 undefined = 不认识的形态（调用方记账后显式取消，绝不静默悬挂）。
- */
-export function parseGenericQuestion(frame: Record<string, unknown>): GenericQuestion | undefined {
-  const method = str(frame.method);
-  const title = str(frame.title) ?? '';
-  switch (method) {
-    case 'select': {
-      const raw = Array.isArray(frame.options) ? frame.options : [];
-      const options = raw.filter((option): option is string => typeof option === 'string' && option.length > 0);
-      if (options.length === 0) return undefined;
-      return { method: 'select', title, options, optional: false };
-    }
-    case 'confirm': {
-      const message = str(frame.message);
-      return { method: 'confirm', title, options: [], ...(message ? { message } : {}), optional: false };
-    }
-    case 'input': {
-      const placeholder = str(frame.placeholder);
-      return {
-        method: 'input',
-        title,
-        options: [],
-        ...(placeholder ? { placeholder } : {}),
-        optional: isOptionalInput(placeholder),
-      };
-    }
-    case 'editor': {
-      const prefill = str(frame.prefill);
-      return { method: 'editor', title, options: [], ...(prefill ? { prefill } : {}), optional: false };
-    }
-    default:
-      return undefined;
-  }
 }

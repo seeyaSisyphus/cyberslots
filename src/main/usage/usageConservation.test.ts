@@ -136,7 +136,7 @@ function createUsageHarness(init: {
     usageSeedCache: new Map(),
     inFlightTurn: new Map(),
     policyOf: (meta) => sessionPolicyFor(meta),
-    messageStampForRemote: () => undefined,
+    messageRevisionStamp: () => undefined,
     getMessages: (id) => init.messages.get(id) ?? [],
     knownContextWindowFor: () => undefined,
     persistMetas: () => undefined,

@@ -362,7 +362,6 @@ function makeEventRouterHarness(
     setBatchTimer: (t) => {
       batchTimer = t;
     },
-    getEngineEventTap: () => undefined,
     bgTasksFor: () => undefined,
     withSessionTurnId: (_id, ev) => ev,
     observeAgyRecovery: () => undefined,
@@ -680,5 +679,25 @@ describe('SessionQueueCoordinator / Router / Causality 对抗审计修复回归'
     expect(steerRes.outcome).toBe('rejected');
     expect(h2.outbox.get('s1').map((x) => x.id)).toEqual([enq2.enqueued!.id]);
     expect(h2.commandCausality.entryOf('cmd-b8-steer')?.status).toBe('queued');
+  });
+
+  it('onTurnEnded treats stopReason cancelled/interrupted as userStopped even without opts.userStopped', async () => {
+    vi.useFakeTimers();
+    for (const stopReason of ['cancelled', 'interrupted'] as const) {
+      const h = makeCoordinatorHarness({ dispatchDelayMs: 50, sessionPatch: { meta: { status: 'running' } } });
+      h.coordinator.enqueue({ sessionId: 's1', text: `held-${stopReason}`, id: `q-${stopReason}` });
+
+      h.sessions.get('s1')!.meta.status = 'idle';
+      h.coordinator.onTurnEnded('s1', { stopReason });
+      h.coordinator.onDispatchingEnded('s1');
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(h.coordinator.isUserStopped('s1')).toBe(true);
+      expect(h.promptCalls).toEqual([]);
+      expect(h.outbox.get('s1').map((x) => x.id)).toEqual([`q-${stopReason}`]);
+
+      h.coordinator.onTurnStarted('s1');
+      expect(h.coordinator.isUserStopped('s1')).toBe(false);
+    }
   });
 });

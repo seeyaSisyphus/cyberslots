@@ -378,7 +378,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
               <button
                 ref={engineBtnRef}
                 onClick={onOpenEnginePicker}
-                aria-label={`引擎：${engineDisplayLabel(session.engine)}`}
+                aria-label={t('engineAria', { name: engineDisplayLabel(session.engine) })}
                 className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition hover:text-ink active:bg-bg-hover active:text-ink active:scale-90"
               >
                 <EngineIcon engine={session.engine} size={15.5} />
@@ -389,7 +389,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                     haptics.impact('light');
                     setShowMore(true);
                   }}
-                  aria-label="会话选项"
+                  aria-label={t('sessionOptions')}
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition active:bg-bg-hover active:scale-90"
                   style={{
                     color: isPlan || goalMode ? 'var(--accent)' : 'var(--ink-soft)',
@@ -413,7 +413,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                       className={`absolute bottom-full left-0 z-40 mb-1 w-[min(270px,calc(100vw-59px))] rounded-sheet p-2.5 shadow-2xl border border-white/10 ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <div className="pl-[13px] pr-2.5 pt-1 pb-1.5 text-[13px] font-semibold text-ink">会话选项</div>
+                      <div className="pl-[13px] pr-2.5 pt-1 pb-1.5 text-[13px] font-semibold text-ink">{t('sessionOptions')}</div>
                       <div className="space-y-0.5">
                         <button
                           type="button"
@@ -663,7 +663,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
               {sending || enqueuing ? (
                 <button
                   disabled
-                  aria-label={enqueuing ? '排队中' : '发送中'}
+                  aria-label={enqueuing ? t('queueing') : t('sendingNow')}
                   className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150"
                   style={{ background: 'var(--accent)', opacity: 0.9 }}
                 >
@@ -705,14 +705,14 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                   <button
                     onClick={onStopTurn}
                     disabled={stopping}
-                    aria-label="停止"
+                    aria-label={t('stop')}
                     className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90"
                     style={{ background: 'var(--ink)', color: 'var(--bg)', opacity: stopping ? 0.8 : 1 }}
                   >
                     {stopping ? <BrandSpinner size={14} color="currentColor" /> : <Ic name="stop" size={12.5} />}
                   </button>
                 ) : (
-                  <button disabled aria-label="正在处理" className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150" style={{ background: 'var(--accent)' }}>
+                  <button disabled aria-label={t('processing')} className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150" style={{ background: 'var(--accent)' }}>
                     <BrandSpinner size={14} color="#fff" />
                   </button>
                 )
@@ -729,7 +729,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                 <button
                   onClick={onSend}
                   disabled={!tailLoaded || !hasDraft}
-                  aria-label={goalMode ? t('goalMode') : '发送'}
+                  aria-label={goalMode ? t('goalMode') : t('send')}
                   className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full bg-accent text-white transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none"
                 >
                   {goalMode ? <Target size={14.5} /> : <Ic name="send" size={14.5} />}

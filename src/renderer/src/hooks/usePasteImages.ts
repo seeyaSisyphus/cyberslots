@@ -9,6 +9,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { extractClipboardImageFiles, saveClipboardImageFiles } from './useAttachmentDraftPipeline';
 
 export interface PastedImage {
   id: string;
@@ -56,46 +57,27 @@ export function usePasteImages(options: UsePasteImagesOptions = {}): UsePasteIma
   }, []);
 
   const saveFiles = (files: File[]): void => {
-    const picked = files.filter((f) => f.type.startsWith('image/'));
-    if (!picked.length) return;
-    setSavingCount((c) => c + picked.length);
-    for (const file of picked) {
-      const preview = URL.createObjectURL(file);
-      inFlight.current.add(preview);
-      void file
-        .arrayBuffer()
-        .then(async (buf) => {
-          const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-          const path = await window.cyberslots.attachmentSaveTemp(new Uint8Array(buf), ext);
-          inFlight.current.delete(preview);
-          if (!aliveRef.current) {
-            URL.revokeObjectURL(preview);
-            return;
-          }
-          setImages((prev) =>
-            prev.some((x) => x.path === path) ? prev : [...prev, { id: crypto.randomUUID(), path, preview }],
-          );
-        })
-        .catch(() => {
-          inFlight.current.delete(preview);
-          URL.revokeObjectURL(preview);
-          options.onFileError?.(file);
-        })
-        .finally(() => {
-          if (aliveRef.current) setSavingCount((c) => Math.max(0, c - 1));
-        });
-    }
+    saveClipboardImageFiles(files, {
+      isAlive: () => aliveRef.current,
+      onStart: (count) => setSavingCount((c) => c + count),
+      onSettled: () => {
+        if (aliveRef.current) setSavingCount((c) => Math.max(0, c - 1));
+      },
+      onTrackInFlight: (preview, active) => {
+        if (active) inFlight.current.add(preview);
+        else inFlight.current.delete(preview);
+      },
+      onSaved: ({ path, preview }) => {
+        setImages((prev) =>
+          prev.some((x) => x.path === path) ? prev : [...prev, { id: crypto.randomUUID(), path, preview }],
+        );
+      },
+      onFileError: options.onFileError,
+    });
   };
 
   const paste: UsePasteImages['paste'] = (e) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    const files: File[] = [];
-    for (const item of Array.from(items)) {
-      if (!item.type.startsWith('image/')) continue;
-      const f = item.getAsFile();
-      if (f) files.push(f);
-    }
+    const files = extractClipboardImageFiles(e.clipboardData?.items);
     if (!files.length) return; // 纯文本粘贴走默认行为
     e.preventDefault();
     saveFiles(files);

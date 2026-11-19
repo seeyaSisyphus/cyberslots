@@ -1501,7 +1501,8 @@ rl.on('line', (line) => {
 
   it('runAntigravityWarmupBatch 拦截伪装为 end_turn 的配额耗尽通知、非 end_turn 停止原因、中途 newSession 失败与 403 熔断尾通道回填', async () => {
     const root = tempDir();
-    let capturedHandlers: Parameters<typeof createFakeAntigravityAcpProcess>[0] | undefined;
+    type WarmupCreateOpts = Parameters<NonNullable<Parameters<typeof runAntigravityWarmupBatch>[0]['createProcess']>>[0];
+    let capturedHandlers: WarmupCreateOpts | undefined;
     let sessSeq = 0;
     const promptSessionIds: string[] = [];
 
@@ -1532,11 +1533,7 @@ rl.on('line', (line) => {
     });
 
     // 1) assistant 文本含官方配额通知 + end_turn、以及 refusal stopReason 均必须判为 error（不得假阳性 ok）
-    let activeHandlers:
-      | {
-          sessionUpdate: (params: unknown) => Promise<void>;
-        }
-      | undefined;
+    let activeHandlers: WarmupCreateOpts['handlers'] | undefined;
     const proc1 = createFakeAntigravityAcpProcess({
       pid: 77,
       initialize: async () => ({ protocolVersion: 1, authMethods: [] }),
@@ -1575,8 +1572,8 @@ rl.on('line', (line) => {
       quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
       resolveSpawn: () => ({ command: 'agy', args: ['acp'], label: 'agy', installType: 'native' }),
       createProcess: (opts) => {
-        capturedHandlers = opts as unknown as Parameters<typeof createFakeAntigravityAcpProcess>[0];
-        activeHandlers = opts.handlers as unknown as typeof activeHandlers;
+        capturedHandlers = opts;
+        activeHandlers = opts.handlers;
         return proc1;
       },
     });
@@ -1731,9 +1728,11 @@ rl.on('line', (line) => {
     services.push(svc1);
     svc1.start();
 
-    // 先手动预热一次，使台账记录 lastWarmedResetsAt = resetAt, plannedWakeAt = resetAt + 1h
+    // 先手动预热一次，使台账记录 lastWarmedResetsAt = resetAt, plannedWakeAt = resetAt + 1h，并标脏槽 2
+    const dirtySpy = vi.spyOn(pool1, 'markSlotDirty');
     await svc1.runNow([2]);
     expect(batchCount).toBe(1);
+    expect(dirtySpy).toHaveBeenCalledWith(2);
 
     // 再次手动点击 runNow：全部通道处于 skipped-cooldown，但 lastRunAt 必须刷新且不重跑 executeBatch
     now += 60_000;

@@ -42,6 +42,7 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { asRecord, optStr as str } from '@shared/jsonNarrow';
 import type {
   TowerMissionView,
   TowerReviewGateView,
@@ -80,20 +81,8 @@ interface RawTowerState {
   missions?: unknown;
 }
 
-function asRecord(v: unknown): Record<string, unknown> | undefined {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
-}
-
 function asArray(v: unknown): unknown[] {
   return Array.isArray(v) ? v : [];
-}
-
-function str(v: unknown): string | undefined {
-  return typeof v === 'string' && v.length > 0 ? v : undefined;
-}
-
-function num(v: unknown): number | undefined {
-  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
 /** 解析单个 mission。**所有字段可选处理**（引擎可能新增/改名，缺失即降级不崩）。 */

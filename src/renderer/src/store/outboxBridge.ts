@@ -1,14 +1,8 @@
 /**
- * Renderer outbox bridge — thin mirror & IPC proxy when Main owns the outbox
- * (`window.cyberslots?.mainOwnedOutbox === true`).
- *
- * Legacy unit tests that mock `window.cyberslots` via Proxy (without
- * `mainOwnedOutbox: true`) keep the in-store fallback in `chatStore.ts`.
+ * Renderer outbox bridge — thin mirror & IPC proxy to Main's authoritative OutboxStore.
  */
 
 import type { ChatSelection, EngineEvent, EngineId, QueuedMessage, SessionMeta, SteerCancelResult } from '@shared/types';
-import { toRemoteSelectionRefs } from '@shared/selectionChips';
-import { projectQueuedAttachments } from './queueAttachments';
 import { useTrustStore } from './trustStore';
 import { rlog } from '../log/logger';
 
@@ -23,16 +17,8 @@ type BridgeGet<S extends OutboxBridgeState> = () => S & {
   steerQueued(sessionId: string, id: string): Promise<'steering' | 'moved' | 'head' | 'sent' | 'none'>;
 };
 
-const OUTBOX_DEBOUNCE = 300;
-const QUEUE_SYNC_DEBOUNCE = 150;
-let outboxTimer: ReturnType<typeof setTimeout> | undefined;
-let queueSyncTimer: ReturnType<typeof setTimeout> | undefined;
 let unsubOutboxSnapshot: (() => void) | undefined;
 const snapshotSeq = new Map<string, number>();
-
-export function isMainOwnedOutbox(): boolean {
-  return typeof window !== 'undefined' && window.cyberslots?.mainOwnedOutbox === true;
-}
 
 const MAIN_OWNED_QUEUE_EVENTS = new Set<string>([
   'cron.enqueue',
@@ -43,82 +29,13 @@ const MAIN_OWNED_QUEUE_EVENTS = new Set<string>([
 ]);
 
 export function isMainOwnedQueueEvent(event: EngineEvent): boolean {
-  return isMainOwnedOutbox() && MAIN_OWNED_QUEUE_EVENTS.has(event.type);
+  return MAIN_OWNED_QUEUE_EVENTS.has(event.type);
 }
 
 export function resetOutboxBridgeForTest(): void {
-  if (outboxTimer) {
-    clearTimeout(outboxTimer);
-    outboxTimer = undefined;
-  }
-  if (queueSyncTimer) {
-    clearTimeout(queueSyncTimer);
-    queueSyncTimer = undefined;
-  }
   unsubOutboxSnapshot?.();
   unsubOutboxSnapshot = undefined;
   snapshotSeq.clear();
-}
-
-export function flushOutboxPersist<S extends OutboxBridgeState>(get: () => S): void {
-  if (isMainOwnedOutbox()) return;
-  if (outboxTimer) {
-    clearTimeout(outboxTimer);
-    outboxTimer = undefined;
-  }
-  const outbox = get().queues;
-  const save = window.cyberslots?.outboxSave;
-  if (typeof save !== 'function') return;
-  void save(outbox).catch((err) =>
-    rlog.error('chat', 'outbox save failed', { sessions: Object.keys(outbox).length }, err),
-  );
-}
-
-export function scheduleOutboxPersist<S extends OutboxBridgeState>(get: () => S): void {
-  if (isMainOwnedOutbox()) return;
-  if (outboxTimer) return;
-  outboxTimer = setTimeout(() => {
-    outboxTimer = undefined;
-    flushOutboxPersist(get);
-  }, OUTBOX_DEBOUNCE);
-}
-
-export function flushQueueSync<S extends OutboxBridgeState>(get: () => S): void {
-  if (isMainOwnedOutbox()) return;
-  if (queueSyncTimer) {
-    clearTimeout(queueSyncTimer);
-    queueSyncTimer = undefined;
-  }
-  const lang: 'zh' | 'en' = get().settings?.language === 'en' ? 'en' : 'zh';
-  const entries = Object.entries(get().queues).map(([sessionId, items]) => ({
-    sessionId,
-    items: items.map((q) => {
-      const selections = toRemoteSelectionRefs(q.selections, lang);
-      return {
-        id: q.id,
-        text: q.text,
-        ...projectQueuedAttachments(q.attachments),
-        ...(selections ? { selections } : {}),
-        steering: q.steering || undefined,
-        steerAcked: q.steerAcked === false ? false : undefined,
-        goal: q.goal || undefined,
-      };
-    }),
-  }));
-  try {
-    window.cyberslots.remoteQueueSync(entries);
-  } catch {
-    /* 推送失败静默（下次队列变更再推） */
-  }
-}
-
-export function scheduleQueueSync<S extends OutboxBridgeState>(get: () => S): void {
-  if (isMainOwnedOutbox()) return;
-  if (queueSyncTimer) return;
-  queueSyncTimer = setTimeout(() => {
-    queueSyncTimer = undefined;
-    flushQueueSync(get);
-  }, QUEUE_SYNC_DEBOUNCE);
 }
 
 function nextSnapshotSeq(sessionId: string): number {
@@ -157,8 +74,11 @@ export function applyOutboxSnapshot<S extends OutboxBridgeState>(set: BridgeSet<
 }
 
 export function bindOutboxSnapshotListener<S extends OutboxBridgeState>(set: BridgeSet<S>): void {
-  if (!isMainOwnedOutbox()) return;
   unsubOutboxSnapshot?.();
+  if (typeof window === 'undefined' || typeof window.cyberslots?.onOutboxSnapshot !== 'function') {
+    unsubOutboxSnapshot = undefined;
+    return;
+  }
   unsubOutboxSnapshot = window.cyberslots.onOutboxSnapshot((sessionId, items) => {
     applyOutboxSnapshot(set, sessionId, items);
   });

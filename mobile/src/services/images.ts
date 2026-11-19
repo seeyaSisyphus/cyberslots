@@ -4,6 +4,7 @@
  * 发送超时随附件体积缩放、历史用户消息图片的内存级缓存。
  */
 
+import { translate } from '../i18n';
 import type { LocalImage } from '../store/remoteStore';
 import { haptics } from './haptics';
 import { mlog } from '../log/logger';
@@ -232,7 +233,7 @@ const fillSlotBase64 = (
       }
     }
     setImages((list) => list.filter((im) => im.previewUrl !== slot.previewUrl));
-    toast('该图片格式不支持');
+    toast(translate('imageFormatUnsupported'));
     done();
   };
   if (PASSTHROUGH_MIME.test(effectiveMime)) {
@@ -314,7 +315,7 @@ export const addImageFiles = (
   const byteLimit = options.byteLimit ?? MOBILE_IMAGE_BASE64_MAX;
   const picked = [...files];
   const room = limit - images.length;
-  if (picked.length > room) toast(`最多 ${limit} 张`);
+  if (picked.length > room) toast(translate('imgMaxCount', { n: limit }));
   const accepted = [...images];
   const pending: { slot: LocalImage; file: File }[] = [];
   let passthroughB64 = images.reduce((n, im) => n + (PASSTHROUGH_MIME.test(im.mime) ? im.dataBase64.length : 0), 0);
@@ -324,7 +325,7 @@ export const addImageFiles = (
     // 空 MIME（安卓部分相册/文件选择器对 heic 等返回空串或 octet-stream）放行走 canvas 解码探测，
     // 真非图片会在 img.onerror 被撤下；明确的非图片类型直接拒绝。
     if (effectiveMime && !effectiveMime.startsWith('image/')) {
-      toast('仅支持图片文件');
+      toast(translate('imageOnlyFiles'));
       continue;
     }
     if (PASSTHROUGH_MIME.test(effectiveMime)) {
@@ -339,7 +340,7 @@ export const addImageFiles = (
     accepted.push(slot);
     pending.push({ slot, file: f });
   }
-  if (oversized) toast('图片总体积过大');
+  if (oversized) toast(translate('imagesTooLarge'));
   setImages(accepted);
   // 已编码草稿的真实占用 = 整批预算的起点；逐张顺序编码使每张都能看到前序实际占用。
   const budget: BatchBudget = {

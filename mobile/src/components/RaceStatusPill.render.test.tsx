@@ -12,8 +12,12 @@ import type { Root } from 'react-dom/client';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { RemoteRaceGroup } from '../rpc/protocol';
-import { raceNoticeSignature } from '@shared/raceNotice';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import {
+  makeTestRaceViewModel,
+  type MakeTestRaceViewModelOptions,
+  type TestRaceGroupOverrides,
+} from '@test/raceViewModelFixture';
 
 // 一键继续用例要断言 `race.resume` 真的发出（走 store 的 client 单例）。
 // 工厂必须用动态 import —— `vi.mock` 被提升到文件顶部，顶层 import 拿不到。
@@ -33,37 +37,36 @@ import { readRaceRailDismissed, resetRaceRailDismissed } from '../store/raceRail
 
 const _globalTarget = globalThis as typeof globalThis & { ResizeObserver: unknown };
 
-function makeRace(overrides: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
-  return {
-    id: 'race-pill-1',
-    prompt: '通读代码并设计架构',
-    stage: 'planning',
-    repairRound: 0,
-    roles: {
-      racerA: { engine: 'codex' },
-      racerB: { engine: 'kimi' },
-      judge: { engine: 'codex' },
+function makeRace(
+  overrides: TestRaceGroupOverrides = {},
+  vmOverrides: Partial<RaceViewModel<string>> = {},
+  options: MakeTestRaceViewModelOptions = {},
+): RaceViewModel<string> {
+  return makeTestRaceViewModel(
+    {
+      id: 'race-pill-1',
+      prompt: '通读代码并设计架构',
+      stage: 'planning',
+      roles: {
+        racerA: { engine: 'codex' },
+        racerB: { engine: 'kimi' },
+        judge: { engine: 'codex' },
+      },
+      sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj' },
+      artifacts: { planA: '1', planB: '1' },
+      parentSessionId: 'sess-host',
+      stageAt: Date.now() - 60_000,
+      createdAt: 1000,
+      updatedAt: 2000,
+      ...overrides,
     },
-    sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj' },
-    roleViews: {
-      racerA: { active: false, finished: true, status: 'idle' },
-      racerB: { active: false, finished: true, status: 'idle' },
-      judge: { active: true, finished: false, status: 'running' },
+    vmOverrides as Partial<RaceViewModel>,
+    {
+      includeBodies: false,
+      sessionStatuses: { racerA: 'idle', racerB: 'idle', judge: 'running' },
+      ...options,
     },
-    artifacts: { planA: true, planB: true },
-    finalPlanVersion: 0,
-    hasFinalPlan: false,
-    awaitingDecision: false,
-    awaitingFinalize: false,
-    preJudgeReviewing: false,
-    maxRepairRounds: 3,
-    interrupted: false,
-    parentSessionId: 'sess-host',
-    stageAt: Date.now() - 60_000,
-    createdAt: 1000,
-    updatedAt: 2000,
-    ...overrides,
-  };
+  );
 }
 
 describe('MobileRaceStatusPill · Rail 行条行星 Loading 与排版重构测试', () => {
@@ -74,6 +77,7 @@ describe('MobileRaceStatusPill · Rail 行条行星 Loading 与排版重构测�
     useI18nStore.setState({ locale: 'zh' });
     useRemoteStore.setState({
       races: [],
+      raceViewModels: {},
       refreshRaces: vi.fn().mockResolvedValue(undefined),
     });
     container = document.createElement('div');
@@ -92,7 +96,7 @@ describe('MobileRaceStatusPill · Rail 行条行星 Loading 与排版重构测�
   it('Rail 行条：赛马图标挂载行星loading效果、无独立小黄点、标题优先展示、环节名在右侧且无“赛马 · ”前缀', async () => {
     const race = makeRace({ stage: 'planning', prompt: '通读代码并设计架构' });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
     });
 
     await act(async () => {
@@ -155,6 +159,7 @@ describe('MobileRaceStatusPill · 「继续」一键直达', () => {
     useI18nStore.setState({ locale: 'zh' });
     useRemoteStore.setState({
       races: [],
+      raceViewModels: {},
       refreshRaces: vi.fn().mockResolvedValue(undefined),
     });
     container = document.createElement('div');
@@ -173,7 +178,7 @@ describe('MobileRaceStatusPill · 「继续」一键直达', () => {
   it('被打断时出现「继续」，点击调 race.resume 而不是只跳赛马页', async () => {
     const callMock = vi.spyOn(client, 'call').mockResolvedValue(null as never);
     const race = makeRace({ stage: 'building', interrupted: true });
-    useRemoteStore.setState({ races: [race] });
+    useRemoteStore.setState({ raceViewModels: { [race.id]: race } });
 
     await act(async () => {
       root.render(<MobileRaceStatusPill sessionId="sess-host" />);
@@ -193,7 +198,7 @@ describe('MobileRaceStatusPill · 「继续」一键直达', () => {
 
   it('未被打断（正常跑）时不出现「继续」，避免误点打断进行中的场次', async () => {
     const race = makeRace({ stage: 'planning', interrupted: false });
-    useRemoteStore.setState({ races: [race] });
+    useRemoteStore.setState({ raceViewModels: { [race.id]: race } });
 
     await act(async () => {
       root.render(<MobileRaceStatusPill sessionId="sess-host" />);
@@ -211,7 +216,7 @@ describe('MobileRaceStatusPill · 「继续」一键直达', () => {
     // 横幅「重试当前阶段」的同一动作 —— 隐藏它反而少一条恢复路径。
     const callMock = vi.spyOn(client, 'call').mockResolvedValue(null as never);
     const race = makeRace({ stage: 'building', interrupted: true, error: '阶段失败' });
-    useRemoteStore.setState({ races: [race] });
+    useRemoteStore.setState({ raceViewModels: { [race.id]: race } });
 
     await act(async () => {
       root.render(<MobileRaceStatusPill sessionId="sess-host" />);
@@ -239,7 +244,7 @@ describe('MobileRaceStatusPill · 徽标短名 / 阶段累积计时', () => {
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
-    useRemoteStore.setState({ races: [], refreshRaces: vi.fn().mockResolvedValue(undefined) });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, refreshRaces: vi.fn().mockResolvedValue(undefined) });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -256,7 +261,7 @@ describe('MobileRaceStatusPill · 徽标短名 / 阶段累积计时', () => {
   it('① 未完赛与需处理态点击整行或最右箭头直达赛马页，主行无 ↗ 小图标；打断态点「继续」只触发 resume', async () => {
     const callMock = vi.spyOn(client, 'call').mockResolvedValue(null as never);
     const race = makeRace({ stage: 'building', interrupted: true, error: '阶段失败' });
-    useRemoteStore.setState({ races: [race] });
+    useRemoteStore.setState({ raceViewModels: { [race.id]: race } });
     location.hash = '';
 
     await act(async () => {
@@ -301,10 +306,10 @@ describe('MobileRaceStatusPill · 徽标短名 / 阶段累积计时', () => {
       stage: 'done',
       outcome: 'undelivered',
       delivered: false,
-      hasFinalPlan: true,
+      finalPlan: 'plan',
       finalPlanVersion: 1,
     });
-    useRemoteStore.setState({ races: [undelivered] });
+    useRemoteStore.setState({ raceViewModels: { [undelivered.id]: undelivered } });
     location.hash = '';
 
     await act(async () => {
@@ -323,8 +328,8 @@ describe('MobileRaceStatusPill · 徽标短名 / 阶段累积计时', () => {
       stage: 'building',
       stats: { building: { durationMs: 90_000, inputTokens: 0, outputTokens: 0 } },
       stageAt: Date.now() - 2_000,
-    } as never);
-    useRemoteStore.setState({ races: [race] });
+    });
+    useRemoteStore.setState({ raceViewModels: { [race.id]: race } });
     await act(async () => {
       root.render(<MobileRaceStatusPill sessionId="sess-host" />);
     });
@@ -344,6 +349,7 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
     useI18nStore.setState({ locale: 'zh' });
     useRemoteStore.setState({
       races: [],
+      raceViewModels: {},
       drafts: {},
       draftSelections: {},
       raceArtifacts: {
@@ -372,12 +378,13 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
     const race = makeRace({
       id: 'race-done-1',
       stage: 'done',
-      hasFinalPlan: true,
+      delivered: true,
+      finalPlan: 'plan',
       finalPlanVersion: 1,
-      artifacts: { planA: true, planB: true, rebuttalA: true },
-      audit: { passed: true, issues: ['无安全缺陷'], hasBody: true },
+      artifacts: { planA: '1', planB: '1', rebuttalA: '1' },
+      audit: { passed: true, issues: ['无安全缺陷'], body: 'full' },
     });
-    useRemoteStore.setState({ races: [race] });
+    useRemoteStore.setState({ raceViewModels: { [race.id]: race } });
 
     await act(async () => {
       root.render(<MobileRaceStatusPill sessionId="sess-host" />);
@@ -425,11 +432,12 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
     const race = makeRace({
       id: 'race-done-1',
       stage: 'done',
-      hasFinalPlan: true,
+      delivered: true,
+      finalPlan: 'plan',
       finalPlanVersion: 1,
     });
     const toastMock = vi.fn();
-    useRemoteStore.setState({ races: [race], showToast: toastMock });
+    useRemoteStore.setState({ raceViewModels: { [race.id]: race }, showToast: toastMock });
 
     await act(async () => {
       root.render(<MobileRaceStatusPill sessionId="sess-host" />);
@@ -480,6 +488,7 @@ describe('MobileRaceStatusPill · SwipeRail 左滑隐藏、撤销与变更复活
     useI18nStore.setState({ locale: 'zh' });
     useRemoteStore.setState({
       races: [],
+      raceViewModels: {},
       toast: null,
       refreshRaces: vi.fn().mockResolvedValue(undefined),
     });
@@ -520,7 +529,7 @@ describe('MobileRaceStatusPill · SwipeRail 左滑隐藏、撤销与变更复活
 
   it('★ 进行中左滑可隐藏：210ms 后落库、弹 Toast，有新进展时自动重现', async () => {
     const race = makeRace({ stage: 'planning', prompt: '竞速规划架构', updatedAt: 2000 });
-    useRemoteStore.setState({ races: [race] });
+    useRemoteStore.setState({ raceViewModels: { [race.id]: race } });
 
     await act(async () => {
       root.render(<MobileRaceStatusPill sessionId="sess-host" />);
@@ -538,7 +547,7 @@ describe('MobileRaceStatusPill · SwipeRail 左滑隐藏、撤销与变更复活
       await new Promise((resolve) => setTimeout(resolve, 320));
     });
 
-    const expectedSig = raceNoticeSignature(race);
+    const expectedSig = race.noticeSignature;
     expect(readRaceRailDismissed('sess-host')).toBe(expectedSig);
     const persisted = JSON.parse(localStorage.getItem('cs.raceRailDismissed') ?? '{}') as Record<string, string>;
     expect(persisted['sess-host']).toBe(expectedSig);
@@ -546,17 +555,18 @@ describe('MobileRaceStatusPill · SwipeRail 左滑隐藏、撤销与变更复活
     expect(useRemoteStore.getState().toast?.message).toBe('赛马条已隐藏，有新进展时会自动出现，也可从 + 菜单进入');
 
     // 赛马推进（judging + awaitingDecision + updatedAt 推进）→ 自动重新出现
+    const nextRace = makeRace({ stage: 'judging', prompt: '竞速规划架构', updatedAt: 5000 });
     await act(async () => {
       useRemoteStore.setState({
-        races: [{ ...race, stage: 'judging', awaitingDecision: true, updatedAt: 5000 }],
+        raceViewModels: { [nextRace.id]: nextRace },
       });
     });
     expect(container.textContent).toContain('竞速规划架构');
   });
 
   it('★ 隐藏后点 Toast 撤销：清除隐藏键并让赛马行条重新出现', async () => {
-    const race = makeRace({ stage: 'done', hasFinalPlan: true, finalPlanVersion: 1, updatedAt: 3000 });
-    useRemoteStore.setState({ races: [race] });
+    const race = makeRace({ stage: 'done', delivered: true, finalPlan: 'plan', finalPlanVersion: 1, updatedAt: 3000 });
+    useRemoteStore.setState({ raceViewModels: { [race.id]: race } });
 
     await act(async () => {
       root.render(<MobileRaceStatusPill sessionId="sess-host" />);
@@ -583,7 +593,7 @@ describe('MobileRaceStatusPill · SwipeRail 左滑隐藏、撤销与变更复活
 
   it('★ 210ms 离场窗口内赛马有进展：不落库、不弹「已隐藏」Toast', async () => {
     const race = makeRace({ stage: 'planning', prompt: '动态赛马', updatedAt: 2000 });
-    useRemoteStore.setState({ races: [race] });
+    useRemoteStore.setState({ raceViewModels: { [race.id]: race } });
 
     await act(async () => {
       root.render(<MobileRaceStatusPill sessionId="sess-host" />);
@@ -594,9 +604,10 @@ describe('MobileRaceStatusPill · SwipeRail 左滑隐藏、撤销与变更复活
     });
 
     // 210ms 动画窗口内赛马进入执行阶段 → 签名变化 → 不落库、不弹 Toast
+    const nextRace = makeRace({ stage: 'building', prompt: '动态赛马', updatedAt: 2500 });
     await act(async () => {
       useRemoteStore.setState({
-        races: [{ ...race, stage: 'building', updatedAt: 2500 }],
+        raceViewModels: { [nextRace.id]: nextRace },
       });
     });
     await act(async () => {

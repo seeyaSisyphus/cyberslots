@@ -46,7 +46,7 @@ function createHarness() {
       };
     },
     toolCards,
-    ingest: (frame) => kernel.ingest(frame),
+    emitFrame: (frame) => kernel.applyIntent(frame),
     emitToolSingle: (f) => toolSingles.push({ turnId: f.turnId, toolCallId: f.toolCallId, status: f.status, text: f.content?.text }),
     registerBg: (id, opts) => bgRegistered.push({ id, title: opts.title }),
     settleBg: (opts) => bgSettled.push({ key: opts.key, title: opts.title }),

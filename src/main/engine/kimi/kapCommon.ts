@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { extname } from 'node:path';
 
 import type { GoalInfo, PermissionMode } from '@shared/types';
+import { optNum } from '@shared/jsonNarrow';
 import { shellCommandLabel } from '@shared/shellCommand';
 import { truncateOneLine } from '@shared/text';
 
@@ -33,10 +34,8 @@ export interface KapLeafLogger {
   warn(msg: string, data?: KapAuditSummary): void;
 }
 
-/** 非数组对象 → 可安全按键读取的字典；与 KimiKapAdapter/KapServerHost 逐字节同口径。 */
-export function asRecord(v: unknown): Record<string, unknown> | undefined {
-  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
-}
+import { asRecord as kapRecord } from './dialect/wireParse';
+export { asRecord } from './dialect/wireParse';
 
 export function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -152,21 +151,19 @@ export class KapApiError extends Error {
   }
 
   get sessionId(): string | undefined {
-    const rec = asRecord(this.details);
+    const rec = kapRecord(this.details);
     return typeof rec?.sessionId === 'string' ? rec.sessionId : undefined;
   }
 
   get holder(): KapLockHolder | undefined {
-    const h = asRecord(asRecord(this.details)?.holder);
+    const h = kapRecord(kapRecord(this.details)?.holder);
     if (!h) return undefined;
-    const num = (v: unknown): number | undefined =>
-      typeof v === 'number' && Number.isFinite(v) ? v : undefined;
     return {
-      ...(num(h.version) !== undefined ? { version: num(h.version) } : {}),
+      ...(optNum(h.version) !== undefined ? { version: optNum(h.version) } : {}),
       ...(typeof h.token === 'string' ? { token: h.token } : {}),
-      ...(num(h.pid) !== undefined ? { pid: num(h.pid) } : {}),
+      ...(optNum(h.pid) !== undefined ? { pid: optNum(h.pid) } : {}),
       ...(typeof h.hostname === 'string' ? { hostname: h.hostname } : {}),
-      ...(num(h.startedAt) !== undefined ? { startedAt: num(h.startedAt) } : {}),
+      ...(optNum(h.startedAt) !== undefined ? { startedAt: optNum(h.startedAt) } : {}),
       ...(typeof h.clientIdentity === 'string' ? { clientIdentity: h.clientIdentity } : {}),
       ...(typeof h.clientDisplayName === 'string' ? { clientDisplayName: h.clientDisplayName } : {}),
     };
@@ -268,7 +265,7 @@ export function mergeGlobalPayload(
 
 /** goal 快照 → GoalInfo（缺失字段按既有口径兜底；不产生任何副作用）。 */
 export function mapGoalInfo(raw: Record<string, unknown>): GoalInfo {
-  const budget = asRecord(raw.budget) ?? {};
+  const budget = kapRecord(raw.budget) ?? {};
   return {
     objective: String(raw.objective ?? ''),
     status: String(raw.status ?? 'active') as GoalInfo['status'],
@@ -909,7 +906,7 @@ export function buildKapTaskListEntries(
   const entries: TranscriptTask[] = [];
   const rejected: string[] = [];
   for (const raw of tasks) {
-    const rec = asRecord(raw);
+    const rec = kapRecord(raw);
     if (!rec) continue;
     const taskId = String(rec['task_id'] ?? '');
     if (!taskId) continue;

@@ -14,7 +14,8 @@
  * 消费 `onFrame` 的返回值（§5.2 的另一种接线），回调可以省略。两者二选一，
  * 同时接也不会重复出卡（surfaceApproval/adoptQuestion 自身按 id 幂等）。
  */
-import { asRecord, type KapAuditSummary, type KapLeafLogger } from './kapCommon';
+import { type KapAuditSummary, type KapLeafLogger } from './kapCommon';
+import { kapRecord } from './dialect/wireParse';
 import {
   toApprovalItem,
   toQuestionItem,
@@ -477,6 +478,6 @@ export class KapInteractionIngress {
 }
 
 function errorCodeOf(err: unknown): string {
-  const code = asRecord(err)?.code;
+  const code = kapRecord(err)?.code;
   return typeof code === 'number' || typeof code === 'string' ? String(code) : 'unknown';
 }

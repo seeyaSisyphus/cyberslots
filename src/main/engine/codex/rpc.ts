@@ -16,6 +16,7 @@ import { log } from '../../log/logger';
 import { withTimeout } from '../../util/async';
 import { compatAudit } from '../compatAudit';
 import { createStdioLineReader } from '../stdioLines';
+import { parseCodexRpcLine } from './dialect/wireParse';
 
 type Json = Record<string, unknown>;
 
@@ -103,15 +104,16 @@ export class NdjsonRpc {
   private handleStdoutLine(raw: string): void {
     const line = raw.trim();
     if (!line) return;
-    let msg: Json;
+    let msg: Json | undefined;
     try {
-      msg = JSON.parse(line) as Json;
+      msg = parseCodexRpcLine(line);
     } catch {
       // non-JSON noise on stdout（banner/日志行属正常）；以 { 开头却解不动
       // = 畸形 JSON 帧（格式漂移信号）才留账。
       if (line.startsWith('{')) compatAudit.record('codex', 'parse-error', 'stdout-malformed-json', line);
       return;
     }
+    if (!msg) return;
     this.dispatch(msg);
   }
 

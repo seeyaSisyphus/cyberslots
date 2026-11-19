@@ -16,6 +16,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+import { optBool as bool, optNum as num, optStr as str } from '@shared/jsonNarrow';
 import type { OmpCatalog, OmpConfigSnapshot, OmpModelEntry } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -309,14 +310,4 @@ function normalizeCatalog(parsed: unknown): OmpModelEntry[] {
     }
   }
   return out;
-}
-
-function str(v: unknown): string | undefined {
-  return typeof v === 'string' && v ? v : undefined;
-}
-function num(v: unknown): number | undefined {
-  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
-}
-function bool(v: unknown): boolean | undefined {
-  return typeof v === 'boolean' ? v : undefined;
 }

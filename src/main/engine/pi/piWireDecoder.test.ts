@@ -2,7 +2,17 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { TurnLifecycleKernel, validateCanonicalFrame, type CanonicalFrame, type PureWireDecoder } from '../ir';
+import {
+  DEFAULT_QUESTION_KERNEL_PROFILE,
+  EngineSessionPipeline,
+  ShadowDualRunComparator,
+  TurnLifecycleKernel,
+  createLegacyKernelModes,
+  defineProtocolProfile,
+  validateCanonicalFrame,
+  type CanonicalFrame,
+  type PureWireDecoder,
+} from '../ir';
 import {
   decodePiCommandsFrame,
   decodePiErrorFrame,
@@ -232,5 +242,127 @@ describe('piWireDecoder (pure wire -> CanonicalFrame)', () => {
       status: 'commandRejected',
       staleEpoch: true,
     });
+  });
+
+  it('matches legacy decode path with zero ShadowDualRunComparator mismatches across recorded pi snapshots', () => {
+    const scenariosDir = join(process.cwd(), 'test', 'snapshots', 'pi');
+    if (!existsSync(scenariosDir)) return;
+    const scenarios = readdirSync(scenariosDir).filter((s) =>
+      existsSync(join(scenariosDir, s, 'wire.jsonl')),
+    );
+    expect(scenarios.length).toBeGreaterThan(0);
+
+    const piProfile = defineProtocolProfile({
+      kernels: createLegacyKernelModes({
+        turnSettlement: 'authoritative',
+        usage: 'authoritative',
+        compaction: 'authoritative',
+        retry: 'authoritative',
+        question: 'authoritative',
+      }),
+      background: {
+        keyed: false,
+        pendingChannel: false,
+        pendingTtlMs: 0,
+        retiredMax: 64,
+        underflowPolicy: 'ignore',
+        exemptTaskKinds: [],
+        survivableAcrossTurnKinds: [],
+      },
+      turnSettlement: {
+        quietWindowMs: 2_000,
+        selfResumedQuietMs: 0,
+        noOpVerifyMs: 45_000,
+        supportsSpontaneousTurns: true,
+        spontaneousStopReason: 'background',
+        continuationFlagMode: 'spontaneous',
+        supportsNoOpReplayGuard: false,
+        watchdogKillStopReason: 'error',
+        settleOpenQuestionsOnTurnEnd: false,
+      },
+      usage: {
+        accountingSource: 'delta',
+        rawInputIncludesCache: false,
+        foldSubagentIntoParent: false,
+        allowApproxFallback: false,
+        contextResetOnCompaction: true,
+        supportsNegativeResetDetection: false,
+      },
+      compaction: {
+        mode: 'control-rpc',
+        autoTriggersSpontaneousTurn: false,
+        noopMeansCancel: true,
+        requiresProjectionRefreshAfter: false,
+        emitsCard: false,
+      },
+      retry: {
+        ownership: 'engine-frames',
+        maxEngineAttempts: 3,
+        supportsCancelRetry: true,
+        retryableStopReasons: ['error'],
+        emitsRetryFrames: true,
+        noticeMode: 'none',
+        settleOpenOnTurnEnd: false,
+        defaultMaxAttempts: 3,
+        requireActiveOnEnd: false,
+        emitsCancelOnAbort: false,
+      },
+      question: {
+        ...DEFAULT_QUESTION_KERNEL_PROFILE,
+      },
+      subagentCard: {
+        cardMode: 'snapshot',
+        closeDebounceMs: 0,
+        splitCardsSupported: false,
+        supportsCards: false,
+      },
+    });
+
+    for (const scenario of scenarios) {
+      const comparator = new ShadowDualRunComparator({
+        sessionId: `pi-shadow-${scenario}`,
+        engine: 'pi',
+        kernel: 'turnSettlement',
+      });
+      const legacyEvents: EngineEvent[] = [];
+      const legacyKernel = new TurnLifecycleKernel({
+        sessionId: `pi-shadow-legacy-${scenario}`,
+        engine: 'pi',
+        emit: (e) => {
+          legacyEvents.push(e);
+          comparator.recordLegacy(e);
+        },
+      });
+      const pipeline = new EngineSessionPipeline({
+        engine: 'pi',
+        sessionId: `pi-shadow-pipe-${scenario}`,
+        profile: piProfile,
+        emit: () => undefined,
+        shadowComparator: comparator,
+      });
+
+      const lines = readFileSync(join(scenariosDir, scenario, 'wire.jsonl'), 'utf8')
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !l.startsWith('//'));
+      legacyKernel.beginPrompt({ turnId: 1 });
+      pipeline.beginPrompt({ turnId: 1 });
+      for (const line of lines) {
+        const parsed = JSON.parse(line) as { direction?: string; payload?: unknown };
+        const raw =
+          parsed && typeof parsed === 'object' && typeof parsed.direction === 'string' && 'payload' in parsed
+            ? parsed.direction === 'in'
+              ? parsed.payload
+              : undefined
+            : parsed;
+        if (raw === undefined) continue;
+        const res = decodePiWireResult(raw, { turnId: 1 });
+        legacyKernel.applyDecodeResult(res);
+        pipeline.applyDecodeResult(res);
+      }
+      expect(comparator.summary().mismatched, `scenario ${scenario}`).toBe(0);
+      pipeline.dispose({ settleOpenTurn: false });
+      expect(pipeline.isDisposed()).toBe(true);
+    }
   });
 });

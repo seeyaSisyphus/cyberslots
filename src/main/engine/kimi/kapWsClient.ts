@@ -16,12 +16,12 @@ import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import type { KapServerHost, KapServerInfo } from './KapServerHost';
 import {
-  asRecord,
   errorMessage,
   mergeGlobalPayload,
   KapRefreshDebouncer,
   type KapAuditSummary,
 } from './kapCommon';
+import { kapRecord, parseKapJsonRecord } from './dialect/wireParse';
 import { classifyKapWsFrame } from './kimiWireDecoder';
 import type { KapInteractionFrame } from './kapInteractionWire';
 import type { KapTranscriptIngress } from './kapTranscriptIngress';
@@ -57,7 +57,7 @@ export const KAP_GLOBAL_SESSION_ID = '__global__';
 const GLOBAL_REFRESH_DEBOUNCE_MS = 1_000;
 
 export interface KapWsClientHost {
-  ingest: CanonicalFrameSink;
+  emitFrame: CanonicalFrameSink;
   audit(kind: string, summary: KapAuditSummary): void;
   getServerHost(): Pick<KapServerHost, 'ensure' | 'fetchServerMeta'>;
   getSessionId(): string;
@@ -254,7 +254,7 @@ export class KapWsClient {
           this.clearInboundWatchdog();
           this.scheduleReconnect();
           if (this.subscribeTimeouts >= 2) {
-            this.host.ingest({
+            this.host.emitFrame({
               kind: 'system.notice',
               turnId: -1,
               text: L('引擎订阅超时，未收到 response 回执', 'Engine subscribe timed out — no response received'),
@@ -271,7 +271,7 @@ export class KapWsClient {
         if (this.ws !== ws || this.host.isDisposed()) return;
         this.resetInboundWatchdog(ws);
         try {
-          const msg = JSON.parse(String(raw)) as Json;
+          const msg = parseKapJsonRecord(String(raw));
           this.onWsMessage(msg);
           const type = String(msg.type ?? '');
           if (type === 'server_hello' || (type === 'response' && msg.code === 40930)) {
@@ -383,7 +383,7 @@ export class KapWsClient {
         .catch(() => {
           if (this.host.isDisposed()) return;
           if (this.wire?.transport === 'unsupported') {
-            this.host.ingest({
+            this.host.emitFrame({
               kind: 'error',
               source: 'engine',
               message: L(
@@ -403,7 +403,7 @@ export class KapWsClient {
     if (this.host.isDisposed() || !this.ws) return;
     if (this.subscribeRetries >= 2) {
       this.host.audit('v1-session-not-found', { id: this.host.getSessionId(), count: this.subscribeRetries });
-      this.host.ingest({
+      this.host.emitFrame({
         kind: 'error',
         source: 'engine',
         message: L(
@@ -436,7 +436,7 @@ export class KapWsClient {
   onWsMessage(msg: Json): void {
     if (this.host.isDisposed() || this.terminatedByEngine) return;
     const type = String(msg.type ?? '');
-    const payload = (asRecord(msg.payload) ?? {}) as Json;
+    const payload = (kapRecord(msg.payload) ?? {}) as Json;
     if (type) {
       const wsIssues = classifyKapWsFrame(type, msg, 'ws', this.globalDialectCensus);
       if (wsIssues.issues.length > 0 && msg.session_id !== KAP_GLOBAL_SESSION_ID && msg.session_id !== '*') {
@@ -526,7 +526,7 @@ export class KapWsClient {
           await this.host.refreshCatalog(true).catch(() => undefined);
           if (!this.host.getCurModel()) await this.host.refreshStatus();
           else this.host.emitModels(this.host.getCurModel());
-          const retired = asRecord(payload.retired_default);
+          const retired = kapRecord(payload.retired_default);
           const from = typeof retired?.from === 'string' ? retired.from : '';
           if (from) {
             await this.host.refreshStatus().catch(() => undefined);
@@ -539,7 +539,7 @@ export class KapWsClient {
                 : from;
             if (prevModel !== from && curModel !== from) return;
             const followed = curModel !== from;
-            this.host.ingest({
+            this.host.emitFrame({
               kind: 'system.notice',
               turnId: -1,
               text: followed

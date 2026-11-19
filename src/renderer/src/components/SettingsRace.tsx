@@ -6,16 +6,14 @@
  * - 执行者（Builder）支持预设 DSH 模式（standard / minimal），只读角色配 DSH 时展示只读标准模式锁形附翼（契约 261）。
  */
 
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode, type RaceRole } from '@shared/race';
-import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import type { AppSettings, RaceRoleDefaultSetting } from '@shared/types';
 import { adoptStrategyLabel, useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
-import { needsPiCatalog } from '../store/piCatalogLoader';
 import { DEFAULT_ENGINE_ORDER, useEngineOrder } from './EngineIcon';
-import { useEngineCatalogs } from '../hooks/useEngineCatalogs';
+import { applyFollowDefaultRolePatch, useEngineRoleSelection } from '../hooks/useEngineRoleSelection';
 import { SettingGroup, SettingRow, Toggle } from './SettingRow';
 import { Tip } from './Tip';
 import { RaceRoleColumns, RaceRoleRows, type RaceRoleRowValue } from './race/RaceRoleRows';
@@ -37,12 +35,14 @@ export interface RacePaneProps {
 
 export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
   const t = useT();
-  const { modelOptions, effortOptions } = useEngineCatalogs(true);
   const raceAvailability = useChatStore((s) => s.engineAvailability);
-  const piModels = useChatStore((s) => s.piModels);
-  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
   const engineOrder = useEngineOrder();
   const race = settings.race ?? { enableRacerC: false, roles: {} };
+  const watchedEngines = useMemo(
+    () => [race.roles.preJudge?.engine, ...RACE_ROLES.map((r) => race.roles[r]?.engine)],
+    [race.roles],
+  );
+  const { modelOptions, effortOptions } = useEngineRoleSelection({ enabled: true, engines: watchedEngines });
 
   const preJudgeTabRefs = useRef<Partial<Record<RacePreJudgeMode, HTMLButtonElement | null>>>({});
   const [preJudgePill, setPreJudgePill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
@@ -54,38 +54,23 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
   }, [currentMode]);
   const defaultFallbackEngine = engineOrder[0] ?? DEFAULT_ENGINE_ORDER[0]!;
 
-  const patchRole = (role: string, patch: Partial<RaceRoleDefaultSetting>): void => {
-    const cur: RaceRoleDefaultSetting = race.roles[role] ?? { engine: defaultFallbackEngine, modelId: '', effort: '' };
-    const next: RaceRoleDefaultSetting = { ...cur, ...patch };
-    const normalizedPreset = sanitizeRaceRoleAgentPreset(role, next.engine, next.agentPreset);
-    if (normalizedPreset) next.agentPreset = normalizedPreset;
-    else delete next.agentPreset;
-    commit({ race: { ...race, roles: { ...race.roles, [role]: next } } });
-  };
-
   // 各角色当前值（未配置的角色用引擎默认占位，与旧内联实现同口径）。
   const roleValues = RACE_ROLES.reduce<Partial<Record<RaceRole, RaceRoleRowValue>>>((acc, role) => {
     acc[role] = race.roles[role] ?? { engine: defaultFallbackEngine, modelId: '', effort: '' };
     return acc;
   }, {});
-  const needsPi =
-    needsPiCatalog(race.roles.preJudge?.engine) ||
-    Object.values(roleValues).some((r) => needsPiCatalog(r?.engine));
-  useEffect(() => {
-    if (piModels.length > 0 || !needsPi) return;
-    void loadPiCatalog();
-  }, [piModels.length, needsPi, loadPiCatalog]);
   /** 设置面：空模型/空档位 = 跟随引擎默认，故换引擎/模型时清空这两项。 */
   const onRowChange = (role: RaceRole, p: Partial<RaceRoleRowValue>): void => {
-    if (p.engine !== undefined) {
-      patchRole(role, { engine: p.engine, modelId: '', effort: '' });
-      return;
-    }
-    if (p.modelId !== undefined) {
-      patchRole(role, { modelId: p.modelId, effort: '' });
-      return;
-    }
-    patchRole(role, p);
+    const cur: RaceRoleDefaultSetting = race.roles[role] ?? { engine: defaultFallbackEngine, modelId: '', effort: '' };
+    commit({
+      race: {
+        ...race,
+        roles: {
+          ...race.roles,
+          [role]: applyFollowDefaultRolePatch(role, cur, p),
+        },
+      },
+    });
   };
 
   return (

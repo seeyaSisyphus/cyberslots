@@ -27,13 +27,13 @@ function makeTracker(options?: {
   let failureLatchCleared = 0;
 
   const background = new BackgroundLedger(
-    { emit: (s) => kernel.ingest({ kind: 'background.status', ...s }), log: () => undefined },
+    { emit: (s) => kernel.applyIntent({ kind: 'background.status', ...s }), log: () => undefined },
     { pendingChannel: true, pendingTtlMs: 5_000 },
   );
 
   const tracker = new AntigravityBackgroundCommandTracker({
     background,
-    ingest: (frame) => kernel.ingest(frame),
+    emitFrame: (frame) => kernel.applyIntent(frame),
     upsertTool: (update, isUpdate, extraContent, forcedStatus) => {
       upserts.push({ update, isUpdate, extraContent: extraContent as Record<string, unknown> | undefined, forcedStatus });
     },

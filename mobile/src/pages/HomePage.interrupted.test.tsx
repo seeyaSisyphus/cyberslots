@@ -6,40 +6,37 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import HomePage from './HomePage';
-import type { RemoteRaceGroup, SessionSummary } from '../rpc/protocol';
+import type { SessionSummary } from '../rpc/protocol';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import { makeTestRaceViewModel, type TestRaceGroupOverrides } from '@test/raceViewModelFixture';
 import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { __resetInterruptedTasksStateForTest } from '../store/interruptedTasks';
 
 const globalTarget = globalThis as typeof globalThis & { ResizeObserver: unknown };
 
-function makeRace(id: string, overrides: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
-  return {
-    id,
-    prompt: `赛马任务-${id}`,
-    stage: 'planning',
-    repairRound: 0,
-    roles: {
-      racerA: { engine: 'codex', modelId: 'gpt-5', effort: 'high' },
-      racerB: { engine: 'kimi', modelId: 'k3', effort: 'high' },
+function makeRace(id: string, overrides: TestRaceGroupOverrides = {}): RaceViewModel<string> {
+  return makeTestRaceViewModel(
+    {
+      id,
+      prompt: `赛马任务-${id}`,
+      stage: 'planning',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5', effort: 'high' },
+        racerB: { engine: 'kimi', modelId: 'k3', effort: 'high' },
+      },
+      sessions: { racerA: `sa-${id}`, racerB: `sb-${id}` },
+      interrupted: true,
+      createdAt: 1000,
+      updatedAt: 2000,
+      ...overrides,
     },
-    sessions: { racerA: `sa-${id}`, racerB: `sb-${id}` },
-    roleViews: {
-      racerA: { active: false, finished: false, status: 'idle' },
-      racerB: { active: false, finished: false, status: 'idle' },
+    {},
+    {
+      includeBodies: false,
+      sessionStatuses: { racerA: 'idle', racerB: 'idle' },
     },
-    artifacts: {},
-    finalPlanVersion: 0,
-    hasFinalPlan: false,
-    awaitingDecision: false,
-    awaitingFinalize: false,
-    preJudgeReviewing: false,
-    maxRepairRounds: 3,
-    interrupted: true,
-    createdAt: 1000,
-    updatedAt: 2000,
-    ...overrides,
-  };
+  );
 }
 
 describe('HomePage · 赛马直连恢复与中断会话可见性', () => {
@@ -63,6 +60,7 @@ describe('HomePage · 赛马直连恢复与中断会话可见性', () => {
       crons: [],
       cronRuns: [],
       races: [],
+      raceViewModels: {},
       raceNoticeDismissed: {},
       sessionsLoaded: true,
       racesLoaded: true,
@@ -125,8 +123,9 @@ describe('HomePage · 赛马直连恢复与中断会话可见性', () => {
 
   it('单场可直连恢复赛马：首页赛马条直接露出 [▷ 继续]，点击原地调 resumeRace 且不跳转', async () => {
     const resumeRace = vi.fn().mockResolvedValue(undefined);
+    const r1 = makeRace('r1');
     useRemoteStore.setState({
-      races: [makeRace('r1')],
+      raceViewModels: { [r1.id]: r1 },
       resumeRace: resumeRace as never,
     });
     act(() => root.render(<HomePage />));
@@ -143,8 +142,10 @@ describe('HomePage · 赛马直连恢复与中断会话可见性', () => {
 
   it('多场赛马存在可直连恢复项：头部露出 [全部恢复 (N)] 并支持并行原地恢复', async () => {
     const resumeRace = vi.fn().mockResolvedValue(undefined);
+    const r1 = makeRace('r1');
+    const r2 = makeRace('r2');
     useRemoteStore.setState({
-      races: [makeRace('r1'), makeRace('r2')],
+      raceViewModels: { [r1.id]: r1, [r2.id]: r2 },
       resumeRace: resumeRace as never,
     });
     act(() => root.render(<HomePage />));

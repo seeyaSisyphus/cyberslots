@@ -13,7 +13,13 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
 import type { SessionMeta } from '@shared/types';
+import {
+  makeTestRaceViewModel,
+  type MakeTestRaceViewModelOptions,
+  type TestRaceGroupOverrides,
+} from '../../../../../test/raceViewModelFixture';
 
 import { AuditCard } from './RaceView';
 import { useChatStore } from '../../store/chatStore';
@@ -45,16 +51,17 @@ function race(partial: {
   stage?: RaceGroup['stage'];
   audit?: RaceGroup['audit'];
   delivered?: boolean;
-  roles?: RaceGroup['roles'];
-}): RaceGroup {
-  return {
+  roles?: TestRaceGroupOverrides['roles'];
+  sessions?: RaceGroup['sessions'];
+}): RaceViewModel {
+  return makeTestRaceViewModel({
     id: 'r1',
     stage: partial.stage ?? 'done',
     roles: partial.roles ?? {},
-    sessions: {},
+    sessions: partial.sessions ?? {},
     audit: partial.audit,
     delivered: partial.delivered ?? false,
-  } as unknown as RaceGroup;
+  });
 }
 
 const failedAudit = { passed: false, issues: ['问题一', '问题二'], body: '# 审计报告\n\n零写盘被违反。' };
@@ -73,14 +80,22 @@ const passedAudit = { passed: true, issues: [], body: '一切正常。' };
 describe('AuditCard · 审计中实时进展', () => {
   const AUDITOR_SID = 'sess-auditor';
 
-  function liveAuditRace(): RaceGroup {
-    return {
-      id: 'r-live',
-      stage: 'auditing',
-      roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
-      sessions: { auditor: AUDITOR_SID },
-      delivered: false,
-    } as unknown as RaceGroup;
+  function liveAuditRace(
+    over: TestRaceGroupOverrides = {},
+    options: MakeTestRaceViewModelOptions = { sessionStatuses: { auditor: 'running' } },
+  ): RaceViewModel {
+    return makeTestRaceViewModel(
+      {
+        id: 'r-live',
+        stage: 'auditing',
+        roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
+        sessions: { auditor: AUDITOR_SID },
+        delivered: false,
+        ...over,
+      },
+      {},
+      options,
+    );
   }
 
   function auditorMeta(status: SessionMeta['status']): SessionMeta {
@@ -189,7 +204,7 @@ describe('AuditCard · 审计中实时进展', () => {
     useChatStore.setState({ sessions: [], ui: {} } as never);
     const noSession = await mount(
       <AuditCard
-        race={{ ...liveAuditRace(), sessions: {} } as unknown as RaceGroup}
+        race={liveAuditRace({ sessions: {} }, {})}
         layout="dock"
       />,
     );
@@ -216,7 +231,9 @@ describe('AuditCard · 审计中实时进展', () => {
         },
       },
     } as never);
-    const stoppedCard = await mount(<AuditCard race={liveAuditRace()} layout="dock" />);
+    const stoppedCard = await mount(
+      <AuditCard race={liveAuditRace({}, { sessionStatuses: { auditor: 'idle' } })} layout="dock" />,
+    );
     expect(stoppedCard.textContent).toContain('已停止');
     expect(stoppedCard.textContent).toContain('重试');
     const retryBtn = stoppedCard.querySelector('svg.lucide-rotate-ccw')?.closest('button');
@@ -232,9 +249,16 @@ describe('AuditCard · 审计中实时进展', () => {
 
   it('赛马被打断（interrupted）时：会话未水合/重启已关闭/空闲显示「已停止」，本进程仍在跑保持「进行中」并可单角色停止', async () => {
     // 重启恢复或正常停摆时 SessionManager 将历史置 closed/idle，未水合为 undefined → 如实「已停止」+ 重试入口。
-    const interrupted = { ...liveAuditRace(), interrupted: true, error: '审计员未输出裁决行' } as unknown as RaceGroup;
-    for (const sessions of [[], [auditorMeta('closed')], [auditorMeta('idle')]]) {
-      useChatStore.setState({ sessions, ui: { [AUDITOR_SID]: { hydrated: true, messages: [] } } } as never);
+    for (const [sessions, status] of [
+      [[], undefined],
+      [[auditorMeta('closed')], 'closed'],
+      [[auditorMeta('idle')], 'idle'],
+    ] as const) {
+      useChatStore.setState({ sessions: [...sessions], ui: { [AUDITOR_SID]: { hydrated: true, messages: [] } } } as never);
+      const interrupted = liveAuditRace(
+        { interrupted: true, error: '审计员未输出裁决行' },
+        { sessionStatuses: status ? { auditor: status } : {} },
+      );
       const c = await mount(<AuditCard race={interrupted} layout="dock" />);
       expect(c.textContent).toContain('已停止');
       expect(c.textContent).not.toContain('进行中');
@@ -252,7 +276,12 @@ describe('AuditCard · 审计中实时进展', () => {
         },
       },
     } as never);
-    const liveCard = await mount(<AuditCard race={interrupted} layout="dock" />);
+    const liveCard = await mount(
+      <AuditCard
+        race={liveAuditRace({ interrupted: true, error: '审计员未输出裁决行' }, { sessionStatuses: { auditor: 'running' } })}
+        layout="dock"
+      />,
+    );
     expect(liveCard.textContent).toContain('进行中');
     expect(liveCard.textContent).not.toContain('已停止');
     expect(liveCard.querySelector('svg.lucide-rotate-ccw')).toBeNull();
@@ -268,7 +297,15 @@ describe('AuditCard · 审计中实时进展', () => {
     });
     expect(document.querySelector('div.fixed.z-50')?.textContent).toContain('仍在审计中…');
     await act(async () => {
-      liveRoot.render(<AuditCard race={{ ...interrupted, stage: 'repairing' } as unknown as RaceGroup} layout="dock" />);
+      liveRoot.render(
+        <AuditCard
+          race={liveAuditRace(
+            { stage: 'repairing', interrupted: true, error: '审计员未输出裁决行' },
+            { sessionStatuses: { auditor: 'running' } },
+          )}
+          layout="dock"
+        />,
+      );
     });
     expect(document.querySelector('div.fixed.z-50')).toBeNull();
   });
@@ -288,7 +325,9 @@ describe('AuditCard · 审计中实时进展', () => {
           },
         },
       } as never);
-      const c = await mount(<AuditCard race={liveAuditRace()} layout="dock" />);
+      const c = await mount(
+        <AuditCard race={liveAuditRace({}, { sessionStatuses: { auditor: 'idle' } })} layout="dock" />,
+      );
       expect(c.textContent).toContain('进行中');
       expect(c.textContent).not.toContain('已停止');
       await act(async () => {
@@ -311,7 +350,10 @@ describe('AuditCard · 审计中实时进展', () => {
         },
       },
     } as never);
-    const reauditRace = { ...liveAuditRace(), repairRound: 1, audit: failedAudit } as unknown as RaceGroup;
+    const reauditRace = liveAuditRace(
+      { repairRound: 1, audit: failedAudit },
+      { sessionStatuses: { auditor: 'running' } },
+    );
     const c = await mount(<AuditCard race={reauditRace} layout="dock" />);
     expect(c.textContent).toContain('复审中');
     expect(c.textContent).not.toContain('已冲线');
@@ -338,12 +380,10 @@ describe('AuditCard · 审计中实时进展', () => {
           },
         },
       } as never);
-      const preparingRace = {
-        ...liveAuditRace(),
-        repairRound: 1,
-        preparingRoles: ['auditor'],
-        audit: failedAudit,
-      } as unknown as RaceGroup;
+      const preparingRace = liveAuditRace(
+        { repairRound: 1, preparingRoles: ['auditor'], audit: failedAudit },
+        { sessionStatuses: { auditor: 'idle' } },
+      );
       const c = await mount(<AuditCard race={preparingRace} layout="dock" />);
       await act(async () => {
         vi.advanceTimersByTime(2200);
@@ -357,12 +397,10 @@ describe('AuditCard · 审计中实时进展', () => {
   });
 
   it('修复回环期间（stage=repairing）：审计卡头显示「待复审」而非「已冲线」', async () => {
-    const repairingRace = {
-      ...liveAuditRace(),
-      stage: 'repairing',
-      repairRound: 1,
-      audit: failedAudit,
-    } as unknown as RaceGroup;
+    const repairingRace = liveAuditRace(
+      { stage: 'repairing', repairRound: 1, audit: failedAudit },
+      { sessionStatuses: { auditor: 'idle' } },
+    );
     const c = await mount(<AuditCard race={repairingRace} layout="dock" />);
     expect(c.textContent).toContain('待复审');
     expect(c.textContent).not.toContain('已冲线');
@@ -486,12 +524,7 @@ describe('AuditCard · 完成页三态', () => {
     } as never);
     const c = await mount(
       <AuditCard
-        race={
-          {
-            ...race({ stage: 'auditing', audit: failedAudit }),
-            sessions: { auditor: 's-auditor-live' },
-          } as unknown as RaceGroup
-        }
+        race={race({ stage: 'auditing', audit: failedAudit, sessions: { auditor: 's-auditor-live' } })}
         review
         layout="dock"
       />,
@@ -520,15 +553,19 @@ describe('AuditCard · 审计走针口径', () => {
     // 旧实现只吃 stageAt → 显示 0:02，而同屏 rail/统计卡都显示累计值，
     // 同一阶段三块表三个数（2026-09-30 评审发现，与用户第③问同源）。
     const AUDITOR = 'sess-auditor-live';
-    const race = {
-      id: 'r-live',
-      stage: 'auditing',
-      roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
-      sessions: { auditor: AUDITOR },
-      delivered: false,
-      stats: { auditing: { durationMs: 90_000, inputTokens: 0, outputTokens: 0 } },
-      stageAt: Date.now() - 2_000,
-    } as unknown as RaceGroup;
+    const raceVm = makeTestRaceViewModel(
+      {
+        id: 'r-live',
+        stage: 'auditing',
+        roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
+        sessions: { auditor: AUDITOR },
+        delivered: false,
+        stats: { auditing: { durationMs: 90_000, inputTokens: 0, outputTokens: 0 } },
+        stageAt: Date.now() - 2_000,
+      },
+      {},
+      { sessionStatuses: { auditor: 'running' } },
+    );
     useChatStore.setState({
       sessions: [
         {
@@ -540,7 +577,7 @@ describe('AuditCard · 审计走针口径', () => {
       ui: { [AUDITOR]: { hydrated: true, messages: [] } },
     } as never);
 
-    const c = await mount(<AuditCard race={race} layout="dock" />);
+    const c = await mount(<AuditCard race={raceVm} layout="dock" />);
 
     // 累计 90s + 在飞 ~2s ≈ 1:32；旧实现只会显示 0:02
     expect(c.textContent ?? '').toMatch(/1:3\d/);
@@ -548,14 +585,18 @@ describe('AuditCard · 审计走针口径', () => {
 
   it('★ 审计员回合回 idle 但仍处于 bgDrainSessions / 后台任务运行中时，保持「进行中」不误显示「已停止」', async () => {
     const AUDITOR = 'sess-auditor-bgdrain';
-    const race = {
-      id: 'r-bgdrain',
-      stage: 'auditing',
-      roles: { auditor: { engine: 'kimi', modelId: 'k3.1-pro' } },
-      sessions: { auditor: AUDITOR },
-      bgDrainSessions: [AUDITOR],
-      delivered: false,
-    } as unknown as RaceGroup;
+    const raceVm = makeTestRaceViewModel(
+      {
+        id: 'r-bgdrain',
+        stage: 'auditing',
+        roles: { auditor: { engine: 'kimi', modelId: 'k3.1-pro' } },
+        sessions: { auditor: AUDITOR },
+        bgDrainSessions: [AUDITOR],
+        delivered: false,
+      },
+      {},
+      { sessionStatuses: { auditor: 'idle' } },
+    );
     useChatStore.setState({
       sessions: [
         {
@@ -567,7 +608,7 @@ describe('AuditCard · 审计走针口径', () => {
       ui: { [AUDITOR]: { hydrated: true, messages: [] } },
     } as never);
 
-    const c = await mount(<AuditCard race={race} layout="dock" />);
+    const c = await mount(<AuditCard race={raceVm} layout="dock" />);
 
     expect(c.textContent).toContain('进行中');
     expect(c.textContent).not.toContain('已停止');

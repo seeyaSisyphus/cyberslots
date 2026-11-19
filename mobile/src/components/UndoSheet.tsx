@@ -177,7 +177,7 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
                           )}
                           {f.sessions > 1 && (
                             <span className="shrink-0 rounded bg-[var(--warn)]/15 px-1 py-0.5 text-[10px] font-medium text-[var(--warn)]">
-                              {f.sessions} 会话
+                              {t('undoSessionsCount', { n: f.sessions })}
                             </span>
                           )}
                           <DiffStat adds={f.adds} dels={f.dels} ch={statCh} />

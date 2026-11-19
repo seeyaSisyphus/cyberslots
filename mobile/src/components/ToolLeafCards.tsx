@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Copy, Radar } from 'lucide-react';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
+import { editChangeCounts } from '@shared/editChangeCounts';
 import { fmtDurationShort } from '@shared/format';
+import { deriveMonitorCardViewModel } from '@shared/monitorCardViewModel';
 import { findingLine, REVIEW_OUTCOME_LABEL_KEY } from '@shared/reviewFindings';
 import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
 import { useT } from '../i18n';
@@ -177,22 +179,16 @@ export function MonitorCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const [open, setOpen] = useState(false);
   const m = msg.monitor;
   if (!m) return <ToolLine msg={msg} />;
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
-  const failed = msg.status === 'failed';
-  const canceled = msg.status === 'canceled';
   // 耗时只认主进程算好的 elapsedMs（运行中由投影按主进程时钟外推，终态由适配器
   // 定格）。**绝不用本机时钟减远端 startedAt**（契约 347：主机/手机钟差会显示负值
-  // 或虚高；startedAt 也不再下发）。
-  const elapsed = msg.elapsedMs ?? msg.durationMs;
-  const statusLabel = active
-    ? t('bgMonitorWatching')
-    : m.timedOut
-      ? t('bgMonitorTimedOut')
-      : canceled
-        ? t('bgMonitorCanceled')
-        : failed
-          ? t('bgMonitorFailed')
-          : t('bgMonitorDone');
+  // 或虚高；startedAt 也不再下发），故此处刻意不传 localStartedAt。
+  const { active, failed, statusKey, elapsed } = deriveMonitorCardViewModel({
+    status: msg.status,
+    timedOut: m.timedOut,
+    elapsedMs: msg.elapsedMs,
+    durationMs: msg.durationMs,
+  });
+  const statusLabel = t(statusKey);
   return (
     <div className="py-1">
       <button
@@ -311,7 +307,7 @@ export function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const file = rawTarget.split(/[\\/]/).pop()?.trim() || rawTarget;
   const { body, loading, ensure } = useMessageBody(msg);
   const { patch: effPatch, diff: effDiff, detail: effDetail, hasLoadedBody, hasDetail } = resolveEditCardBody(msg, body, active);
-  const counts = useMemo(() => (active ? null : changeCounts(msg)), [active, msg]);
+  const counts = useMemo(() => (active ? null : editChangeCounts(msg)), [active, msg]);
 
   return (
     <div
@@ -455,41 +451,4 @@ function DiffView({ path, oldText, newText }: { path: string; oldText?: string; 
       </div>
     </div>
   );
-}
-
-/** 编辑卡行数统计：引擎给的 additions/deletions 优先；缺省时从 patch 或 diff 推算。 */
-function changeCounts(msg: ToolCallMsg): { adds: number; dels: number } | null {
-  if (msg.additions != null || msg.deletions != null) {
-    return { adds: msg.additions ?? 0, dels: msg.deletions ?? 0 };
-  }
-  if (msg.patch) {
-    let adds = 0;
-    let dels = 0;
-    for (const l of msg.patch.split('\n')) {
-      if (l.startsWith('+++') || l.startsWith('---')) continue;
-      if (l.startsWith('+')) adds++;
-      else if (l.startsWith('-')) dels++;
-    }
-    return { adds, dels };
-  }
-  if (msg.diff && (msg.diff.oldText != null || msg.diff.newText != null)) {
-    return countLineDiff(msg.diff.oldText ?? '', msg.diff.newText ?? '');
-  }
-  return null;
-}
-
-function countLineDiff(oldText: string, newText: string): { adds: number; dels: number } | null {
-  const a = oldText ? oldText.split('\n') : [];
-  const b = newText ? newText.split('\n') : [];
-  if (a.length > 2000 || b.length > 2000) return null;
-  let prev = new Array<number>(b.length + 1).fill(0);
-  let curr = new Array<number>(b.length + 1).fill(0);
-  for (let i = 1; i <= a.length; i++) {
-    for (let j = 1; j <= b.length; j++) {
-      curr[j] = a[i - 1] === b[j - 1] ? prev[j - 1]! + 1 : Math.max(prev[j]!, curr[j - 1]!);
-    }
-    [prev, curr] = [curr, prev.fill(0)];
-  }
-  const lcs = prev[b.length]!;
-  return { adds: b.length - lcs, dels: a.length - lcs };
 }

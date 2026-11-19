@@ -30,7 +30,7 @@ import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
 import { timeAgoLong } from '@shared/format';
-import { isStaleSearch, searchEnterIntent } from '@shared/searchIntent';
+import { useSessionSearchController, type SessionSearchFilterMode } from '@shared-ui/hooks/useSessionSearchController';
 import { useChatStore } from '../store/chatStore';
 import { useXAgentStore } from '../store/xagentStore';
 import { pathBaseName, worktreeDisplayRoot } from '../workspaceContext';
@@ -38,12 +38,13 @@ import { useT } from '../i18n';
 import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import DialogFrame, { COLUMN_DIALOG_WIDTH } from './DialogFrame';
+import { HighlightText } from './HighlightText';
 import { Tip } from './Tip';
 import { canRestoreSearchReturn, clearSearchReturn, retainSearchReturn } from './searchReturn';
 
 let searchNonce = 0;
 
-type FilterMode = 'all' | 'titles' | 'messages';
+type FilterMode = SessionSearchFilterMode;
 
 /** 会话聚合分组 */
 interface AggregatedSessionGroup {
@@ -132,25 +133,38 @@ export default function GlobalSearchDialog({
   const t = useT();
   const sessions = useChatStore((s) => s.sessions);
   const xagentSignals = useXAgentStore((s) => s.parentSignals);
-  const [query, setQuery] = useState('');
-  // trim 后的搜索词：折叠态与游标归零都以此为变化边界，避免尾部空格误清状态
-  const normalizedQuery = query.trim();
-  const [filterMode, setFilterMode] = useState<FilterMode>('all');
-  const [rawHits, setRawHits] = useState<SearchHit[]>([]);
-  // 已提交搜索词：两段式检索（打字零请求，回车才提交）——与移动端 SearchSheet 同口径
-  const [committedQuery, setCommittedQuery] = useState('');
-  const [searching, setSearching] = useState(false);
   const [cursor, setCursor] = useState(0);
   const preserveOnCloseRef = useRef(false);
   const restoreScrollTopRef = useRef<number | null>(null);
   // 折叠态按 sessionId 记录：折叠的分组只保留头部，命中行整段隐藏
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set<string>());
   const inputRef = useRef<HTMLInputElement>(null);
-  const reqSeqRef = useRef(0);
   const listRef = useRef<HTMLDivElement>(null);
   // 自动落点标记：搜索词/过滤变化后把游标交给首条真实命中（分组头部只保留为可导航项），
   // 用户一旦主动移动游标（↑/↓ / hover / 点击头部）即清除，绝不和用户抢游标
   const autoCursorRef = useRef(true);
+
+  const {
+    query,
+    committedQuery,
+    filterMode,
+    setFilterMode,
+    cycleFilterMode,
+    rawHits,
+    searching,
+    stale,
+    groups: hitGroups,
+    counts,
+    invalidate,
+    handleInputChange,
+    submitSearch,
+    clearSearch,
+  } = useSessionSearchController<SearchHit>({
+    executeSearch: (q) => window.cyberslots.sessionSearch({ query: q, limit: 60 }),
+    onClearCommitted: () => setCollapsedGroups(new Set()),
+  });
+  // trim 后的搜索词：折叠态与游标归零都以此为变化边界，避免尾部空格误清状态
+  const normalizedQuery = query.trim();
 
   // 弹窗打开时重置并自动聚焦
   useEffect(() => {
@@ -158,67 +172,24 @@ export default function GlobalSearchDialog({
       if (!canRestoreSearchReturn(useChatStore.getState().activeSessionId)) {
         clearSearchReturn();
         restoreScrollTopRef.current = null;
-        setQuery('');
-        setCommittedQuery('');
-        setRawHits([]);
-        setSearching(false);
-        setFilterMode('all');
+        clearSearch({ resetFilterMode: true });
         setCollapsedGroups(new Set());
         setCursor(0);
       }
       const timer = setTimeout(() => inputRef.current?.focus(), 50);
       return () => clearTimeout(timer);
     } else {
-      reqSeqRef.current += 1; // 关闭时作废在途请求，防止迟到响应写回结果
+      invalidate(); // 关闭时作废在途请求，防止迟到响应写回结果
       if (!preserveOnCloseRef.current) {
         clearSearchReturn();
         restoreScrollTopRef.current = null;
-        setQuery('');
-        setCommittedQuery('');
-        setRawHits([]);
-        setSearching(false);
+        clearSearch();
         setCursor(0);
         setCollapsedGroups(new Set<string>());
       }
       preserveOnCloseRef.current = false;
     }
-  }, [open]);
-
-  // 回车提交后执行一次搜索（打字零请求、无防抖）：seq 作废在途请求，慢响应不覆盖新结果
-  const runSearch = useCallback((text: string) => {
-    const q = text.trim();
-    if (!q) {
-      setRawHits([]);
-      setSearching(false);
-      return;
-    }
-    setSearching(true);
-    const seq = ++reqSeqRef.current;
-    void (async () => {
-      try {
-        const hits = await window.cyberslots.sessionSearch({ query: q, limit: 60 });
-        if (seq !== reqSeqRef.current) return;
-        setRawHits(hits);
-      } catch {
-        if (seq !== reqSeqRef.current) return;
-        setRawHits([]);
-      } finally {
-        if (seq === reqSeqRef.current) setSearching(false);
-      }
-    })();
-  }, []);
-
-  const handleInputChange = (val: string): void => {
-    setQuery(val);
-    // 打字零请求：仅更新输入框视觉值；输入清空立即复位到最近活跃列表态，不等回车
-    if (!val.trim()) {
-      reqSeqRef.current += 1; // 作废在途请求，防止慢响应把结果写回
-      setCommittedQuery('');
-      setRawHits([]);
-      setSearching(false);
-      setCollapsedGroups(new Set());
-    }
-  };
+  }, [open, clearSearch, invalidate]);
 
   // 聚合逻辑：按会话聚合搜索结果
   const sessionMap = useMemo(() => {
@@ -230,42 +201,24 @@ export default function GlobalSearchDialog({
   }, [sessions]);
 
   const { groups, totalMatchedHits } = useMemo(() => {
-    const groupMap = new Map<string, AggregatedSessionGroup>();
-    let total = 0;
-
-    for (const hit of rawHits) {
-      const meta = sessionMap.get(hit.sessionId);
-      if (!meta) continue;
-
-      if (!groupMap.has(hit.sessionId)) {
-        groupMap.set(hit.sessionId, {
-          sessionId: hit.sessionId,
-          meta,
-          contentHits: [],
-          totalMatches: 0,
-        });
-      }
-      const g = groupMap.get(hit.sessionId)!;
-      g.totalMatches += 1;
-      total += 1;
-
-      if (hit.kind === 'title') {
-        g.titleHit = hit;
-      } else {
-        g.contentHits.push(hit);
-      }
-    }
-
-    // 根据 filterMode 过滤
     const filteredGroups: AggregatedSessionGroup[] = [];
-    for (const g of groupMap.values()) {
-      if (filterMode === 'titles' && !g.titleHit) continue;
-      if (filterMode === 'messages' && g.contentHits.length === 0) continue;
-      filteredGroups.push(g);
+    for (const g of hitGroups) {
+      const meta = sessionMap.get(g.sessionId);
+      if (!meta) continue;
+      filteredGroups.push({
+        sessionId: g.sessionId,
+        meta,
+        titleHit: g.titleHit,
+        contentHits: g.contentHits,
+        totalMatches: g.totalMatches,
+      });
     }
-
+    let total = 0;
+    for (const hit of rawHits) {
+      if (sessionMap.has(hit.sessionId)) total += 1;
+    }
     return { groups: filteredGroups, totalMatchedHits: total };
-  }, [rawHits, sessionMap, filterMode]);
+  }, [hitGroups, rawHits, sessionMap]);
 
   // 最近活跃对话（供空输入状态直接快速直达）。家族时间戳基于全量会话计算
   //（候选里已滤掉 sidechat/赛马角色，但它们作为不可见子孙仍参与冒泡，
@@ -407,10 +360,8 @@ export default function GlobalSearchDialog({
       }
     } else if (e.key === 'Enter') {
       // 未提交的新词：回车先提交搜索，不消费当前游标（输入 → 回车直达的两段式）
-      if (searchEnterIntent(query, committedQuery) === 'run') {
+      if (submitSearch()) {
         e.preventDefault();
-        setCommittedQuery(query.trim());
-        runSearch(query);
         return;
       }
       const active = selectableItems[cursor];
@@ -426,27 +377,9 @@ export default function GlobalSearchDialog({
     } else if (e.key === 'Tab') {
       e.preventDefault();
       // Tab 键循环切换过滤模式
-      setFilterMode((curr) => {
-        if (curr === 'all') return 'titles';
-        if (curr === 'titles') return 'messages';
-        return 'all';
-      });
+      cycleFilterMode();
     }
   };
-
-  // 统计每个模式的数量
-  const counts = useMemo(() => {
-    let titles = 0;
-    let messages = 0;
-    for (const h of rawHits) {
-      if (h.kind === 'title') titles += 1;
-      else messages += 1;
-    }
-    return { all: rawHits.length, titles, messages };
-  }, [rawHits]);
-
-  // 脏态：输入框现值与已提交词不一致 → 当前结果属于旧搜索词（变暗 + 回车提示）
-  const stale = isStaleSearch(query, committedQuery);
 
   return (
     <DialogFrame
@@ -656,7 +589,7 @@ export default function GlobalSearchDialog({
                   className="flex flex-col rounded-2xl border border-line/40 bg-bg-panel/30 p-2.5 transition"
                 >
                   {/* 会话卡片头部：可折叠分组是折叠/展开开关；只有标题命中的分组即打开对话 */}
-                  <Tip content={foldable ? groupAction : `${meta.title}：${groupAction}`}>
+                  <Tip content={foldable ? groupAction : `${meta.title}${t('punctColon')}${groupAction}`}>
                     <button
                       type="button"
                       data-hit-index={groupItemIndex}
@@ -665,7 +598,7 @@ export default function GlobalSearchDialog({
                         : handleOpenHit(selectableItems[groupItemIndex]!))}
                       onMouseEnter={() => moveCursorByUser(groupItemIndex)}
                       aria-expanded={foldable ? !collapsed : undefined}
-                      aria-label={`${meta.title}：${groupAction}`}
+                      aria-label={`${meta.title}${t('punctColon')}${groupAction}`}
                       className={`mb-1.5 flex w-full items-center justify-between rounded-lg px-1.5 py-1 text-left transition ${
                         isGroupSelected ? 'bg-bg-hover' : 'hover:bg-bg-hover/60'
                       }`}
@@ -848,36 +781,4 @@ export default function GlobalSearchDialog({
       </div>
     </DialogFrame>
   );
-}
-
-/** 关键词高亮渲染组件：将命中字词柔和微光强调 */
-function HighlightText({ text, query }: { text: string; query: string }): JSX.Element {
-  const q = query.trim().toLowerCase();
-  if (!q) return <>{text}</>;
-
-  const parts: JSX.Element[] = [];
-  const lower = text.toLowerCase();
-  let pos = 0;
-
-  while (pos < text.length) {
-    const idx = lower.indexOf(q, pos);
-    if (idx < 0) {
-      parts.push(<span key={pos}>{text.slice(pos)}</span>);
-      break;
-    }
-    if (idx > pos) {
-      parts.push(<span key={pos}>{text.slice(pos, idx)}</span>);
-    }
-    parts.push(
-      <mark
-        key={`m-${idx}`}
-        className="rounded-[3px] bg-accent/20 px-1 py-0.2 font-medium text-accent"
-      >
-        {text.slice(idx, idx + q.length)}
-      </mark>,
-    );
-    pos = idx + q.length;
-  }
-
-  return <>{parts}</>;
 }

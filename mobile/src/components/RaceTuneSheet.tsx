@@ -14,7 +14,12 @@ import { useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 
 import { useT } from '../i18n';
-import { allTuneableRoles, tuneableRolesForStage, tuneRolePhase } from '@shared/race';
+import type { RaceRole } from '@shared/race';
+import {
+  resolveTuneDialogRolePhase,
+  resolveTuneDialogRoles,
+  type RaceViewModel,
+} from '@shared/raceViewModel';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
@@ -32,11 +37,9 @@ import type {
   EngineId,
   EngineInfo,
   RemoteEngineSettingsCatalog,
-  RemoteRaceGroup,
-  RemoteRaceRole,
 } from '../rpc/protocol';
 
-type TuneRole = RemoteRaceRole;
+type TuneRole = RaceRole;
 
 /** 环节归属徽标文案（总控档逐角色标注「当前环节 / 待执行 / 已过」）。 */
 const PHASE_KEY = {
@@ -60,11 +63,11 @@ export default function RaceTuneSheet({
   focusRole,
   overall = false,
 }: {
-  race: RemoteRaceGroup;
+  race: RaceViewModel<string>;
   open: boolean;
   onClose: () => void;
   /** 从角色卡 / 执行过程抽屉进入时预聚焦该角色（只呈现它）；不传 = 当前环节全集。 */
-  focusRole?: RemoteRaceRole;
+  focusRole?: RaceRole;
   /** 顶栏总控档：列全部角色（可提前配置后续环节），与桌面 RoleTuneDialog 同档。 */
   overall?: boolean;
 }): JSX.Element | null {
@@ -72,16 +75,11 @@ export default function RaceTuneSheet({
   const updateRaceRole = useRemoteStore((s) => s.updateRaceRole);
   const showToast = useRemoteStore((s) => s.showToast);
 
-  // 可调角色：总控档列全角色（`allTuneableRoles`），环节内快捷入口走
-  // `tuneableRolesForStage` 单一真源；再滤掉未配置的角色（未启用的选手 C /
-  // 已剔除选手不显示，与编排器一致）。focusRole 命中时只呈现该角色。
-  const tuneRoles = useMemo<TuneRole[]>(() => {
-    const src = overall
-      ? allTuneableRoles(race.stage, race.eliminated)
-      : tuneableRolesForStage(race.stage, race.eliminated);
-    const allowed = src.filter((r) => !!race.roles[r]) as TuneRole[];
-    return focusRole && allowed.includes(focusRole) ? [focusRole] : allowed;
-  }, [overall, race.stage, race.eliminated, race.roles, focusRole]);
+  // 可调角色：走 @shared/raceViewModel#resolveTuneDialogRoles 单一真源（已含 preJudge 与配置/剔除筛选）。
+  const tuneRoles = useMemo<TuneRole[]>(
+    () => resolveTuneDialogRoles(race, overall, focusRole),
+    [race, overall, focusRole],
+  );
 
   const [drafts, setDrafts] = useState<Partial<Record<TuneRole, RoleDraft>>>({});
   const [orig, setOrig] = useState<Partial<Record<TuneRole, RoleDraft>>>({});
@@ -93,17 +91,13 @@ export default function RaceTuneSheet({
   // 每次打开：从当前赛马配置重新初始化（无草稿），并拉取引擎列表/模型目录。
   useEffect(() => {
     if (!open) return;
-    const src = overall
-      ? allTuneableRoles(race.stage, race.eliminated)
-      : tuneableRolesForStage(race.stage, race.eliminated);
-    const allowed = src.filter((r) => !!race.roles[r]);
-    const roles = focusRole && allowed.includes(focusRole) ? [focusRole] : allowed;
+    const roles = resolveTuneDialogRoles(race, overall, focusRole);
     const init: Partial<Record<TuneRole, RoleDraft>> = {};
     for (const r of roles) {
       const cfg = race.roles[r];
       if (cfg) {
         init[r] = {
-          engine: cfg.engine,
+          engine: cfg.engine as EngineId,
           modelId: cfg.modelId ?? '',
           effort: cfg.effort ?? '',
           agentPreset: cfg.agentPreset,
@@ -188,8 +182,8 @@ export default function RaceTuneSheet({
   };
 
   const singleRole = tuneRoles.length === 1 ? tuneRoles[0] : undefined;
-  const roleMeta = useMemo<Partial<Record<RemoteRaceRole, RaceRoleItemMeta>>>(() => {
-    const out: Partial<Record<RemoteRaceRole, RaceRoleItemMeta>> = {};
+  const roleMeta = useMemo<Partial<Record<RaceRole, RaceRoleItemMeta>>>(() => {
+    const out: Partial<Record<RaceRole, RaceRoleItemMeta>> = {};
     for (const role of tuneRoles) {
       const d = drafts[role];
       const o = orig[role];
@@ -200,7 +194,7 @@ export default function RaceTuneSheet({
           d.modelId !== o.modelId ||
           d.effort !== o.effort ||
           (d.agentPreset || undefined) !== (o.agentPreset || undefined));
-      const phase = overall ? tuneRolePhase(role, race.stage) : null;
+      const phase = overall ? resolveTuneDialogRolePhase(race, role) : null;
       out[role] = {
         phaseLabel: phase ? t(PHASE_KEY[phase]) : undefined,
         phaseAttr: phase ?? undefined,
@@ -208,7 +202,7 @@ export default function RaceTuneSheet({
       };
     }
     return out;
-  }, [tuneRoles, drafts, orig, overall, race.stage, singleRole, t]);
+  }, [tuneRoles, drafts, orig, overall, race, singleRole, t]);
   return (
     <>
       <Sheet open={open} onClose={() => undefined} dock dismissable={false} cardClassName="flex flex-col">
@@ -268,7 +262,7 @@ export default function RaceTuneSheet({
                 catalog={catalog}
                 allowEmptyDefault={false}
                 showAgentPreset
-                builderPresetEditable={!race.sessions.builder}
+                builderPresetEditable={!(race.roleViews.builder?.presetLocked ?? race.roles.builder?.presetLocked ?? Boolean(race.sessions.builder))}
                   hideRoleName={!!singleRole}
                 roleMeta={roleMeta}
                 rowDataAttr="data-tune-role"

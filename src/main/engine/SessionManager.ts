@@ -6,7 +6,7 @@
 
 import { app } from 'electron';
 import { randomUUID } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { WebContents } from 'electron';
 
@@ -23,7 +23,6 @@ import type {
   EngineSwitchOptions,
   EngineSwitchPlan,
   GoalControlAction,
-  GoalInfo,
   PermissionMode,
   PromptDeliveryResult,
   QueuedMessage,
@@ -31,7 +30,6 @@ import type {
   SessionMeta,
   SessionUsageCost,
   ShadowRefusal,
-  SlashCommandInfo,
   SubagentApplyStatus,
   TurnUsageCost,
   TurnUsageCostRequest,
@@ -49,9 +47,8 @@ import type {
   TowerInboxView,
 } from '@shared/types';
 import type { AntigravityAccountSlotId } from '@shared/antigravity';
-import { computeFamilyTimestamps, type SessionFamilyNode } from '@shared/sessionFamily';
+import type { SessionFamilyNode } from '@shared/sessionFamily';
 import { sessionPolicyFor, type SessionPolicy } from '@shared/sessionPolicy';
-import { sidechatIsolation } from '@shared/sidechat';
 import { type RaceGroup } from '@shared/race';
 import type {
   CancelSessionResult,
@@ -78,65 +75,56 @@ import type {
   WorkspaceCreateRequest,
   WorkspaceCreateResult,
 } from '@shared/ipc';
-import { IPC, type OutboxMutationResult, type SessionCreateRequest, type SessionRaceResultPatchRequest } from '@shared/ipc';
+import { type OutboxMutationResult, type SessionCreateRequest, type SessionRaceResultPatchRequest } from '@shared/ipc';
 import {
   asSteerBoundaryNotifying,
-  asTowerable,
   type FacetedEngineAdapter,
   type SteerCancelResult,
 } from './EngineAdapter';
-import type { KapServerHost } from './kimi/KapServerHost';
 import { ChangeTracker } from './changeTracker';
 import { type MarkReadOptions } from './session/markReadPatch';
-import { OutboxStore, type OutboxEnqueueInput, type OutboxMoveDirection } from '../outbox';
+import type { OutboxEnqueueInput, OutboxMoveDirection, OutboxStore } from '../outbox';
 import { CommandCausalityTracker, type CommandSettlement } from './session/commandCausality';
-import { SessionQueueCoordinator } from './session/sessionQueueCoordinator';
-import { TurnClock } from './session/turnClock';
-import { InFlightTurnTracker } from './session/inFlightTurnTracker';
-import { SteerEchoTracker } from './session/steerEchoTracker';
+import type { SessionQueueCoordinator } from './session/sessionQueueCoordinator';
+import type { TurnClock } from './session/turnClock';
+import type { SteerEchoTracker } from './session/steerEchoTracker';
 import { hasOpenToolCards as messagesHaveOpenToolCards, TurnOrdering } from './session/turnOrdering';
-import { sessionCatalogReadyFromFile, ShadowGitGuard } from './session/shadowGitGuard';
-import { runUsageSeedOnStart } from './session/usageSeedStart';
-import { BackgroundTaskRegistry, type BackgroundTaskEngineEvent } from './backgroundTaskRegistry';
-import { classifyHostEvent } from './session/hostEventFilter';
+import type { ShadowGitGuard } from './session/shadowGitGuard';
+import type { BackgroundTaskRegistry } from './backgroundTaskRegistry';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
-import { TurnOutputDurationTracker } from './outputDuration';
-import { compatAudit } from './compatAudit';
 import { TurnInvariantMonitor } from './turnInvariantMonitor';
-import { readTowerSnapshot } from '../tower/towerSnapshot';
-import { readTowerInbox } from '../tower/towerInbox';
-import { readTowerBranches } from '../tower/towerBranches';
 import { MessageStore, type MessageStartupFacts } from './messageStore';
 import type { EngineCliUpdateBlocker } from './engineCliUpdate';
 import { log } from '../log/logger';
-import { writeJsonAtomic } from '../util/atomicFile';
-import { UsageLedger, type LedgerEngineId, type UsageRow } from '../usage/usageLedger';
+import type { UsageLedger, LedgerEngineId, UsageRow } from '../usage/usageLedger';
 import { type AuthoritativeRow } from '../usage/phantomCheckpointRows';
 import { type DerivedUsageSnapshot } from '../usage/derivedCostRollup';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import { RuntimeWireRecorder, isRuntimeWireRecorderEnabled } from './runtimeWire/recorder';
 import { routeWireFrameBySession } from './runtimeWire/sessionRoute';
 import { FlightRecorder, shouldEnableFlightRecorder, type IncidentBundleResult } from './runtimeWire/flightRecorder';
-import { addProtocolIssueListener } from './ir/protocolIssue';
-import { createAntigravitySessionRecovery } from './antigravity/antigravitySessionRecovery';
-import { createAntigravityRecoveryPoolPort, disposeAntigravityAccountPool } from '../providers/antigravity/accountPool';
+import {
+  createSessionAccountRecovery,
+  disposeEngineAccountPool,
+  type SessionAccountRecovery,
+} from './engineAccountRecovery';
+import {
+  createKimiTrustBridge,
+  createMessageReconcileHooks,
+  createSessionRegistryOps,
+  readWorkflowSubagentTranscript,
+} from './engineHostBridges';
+import { type PromptOrigin } from './automatedPromptGuard';
 import {
   adaptLegacyToolProvider,
   collectBuiltinMcp,
-  notifyBuiltinMcpTurnEnded,
-  releaseBuiltinMcpSession,
   type BuiltinMcpProvider,
 } from './builtinMcp';
-import { PermissionRouter, type PermissionHandler } from './permissionRouter';
-import { engineEffortsFor as resolveEngineEffortsFor } from './engineEffortProviders';
+import type { PermissionHandler } from './permissionRouter';
+import { fetchKimiCatalog, engineEffortsFor as resolveEngineEffortsFor, refreshOmpCatalog } from './engineCatalogFacade';
 import type { BrowserToolProvider, ComputerToolProvider } from './toolProviders';
-import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
-import type { OpencodeEventHub } from './opencode/OpencodeEventHub';
-import type { DshServerHost } from './dsh/DshServerHost';
-import type { DshCatalogService } from './dsh/DshCatalog';
-import { kimiHomeDir } from '../config/engineConfigs';
 import type { SettingsStore } from '../config/settings';
-import { dirKey, trustService, UntrustedWorkspaceError } from '../trust/trustService';
+import { trustService, UntrustedWorkspaceError } from '../trust/trustService';
 import { resolveMaxEngineContextWindow, resolveModelContextWindow } from './modelContextWindow';
 import { notifyWithSession } from '../notify';
 import {
@@ -150,15 +138,7 @@ import {
 import { documentFailureCache } from './documentFailureCache';
 import { shadowEventBus } from './shadowGitObserver';
 import { retainTowerSessionHint } from '../tower/towerMigration';
-import { repairCumulativeClaudeUsage } from './claude/cumulativeUsageRepair';
-import { readWorkflowAgentTranscript } from './claude/workflowTranscript';
-import { reconcileOmpToolPlaceholderHistory } from './ompShared/toolPlaceholder';
-import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
-import { type PromptOrigin } from './automatedPromptGuard';
-import { RetryChain, type RetryCancelReason, type RetryRecord } from './lifecycle/retryChain';
-import { formatGoalDuration } from '@shared/goal';
-import { type GoalClock } from '@shared/goalDuration';
-import { BG_NOTICE_MAX_NAMES, bgNoticeRender, bgNoticeSeparator, type BgDoneNotice } from '@shared/bgNotice';
+import type { RetryCancelReason, RetryChain, RetryRecord } from './lifecycle/retryChain';
 import { type SeedStats } from './historySeed';
 import { type NativeCodec, type NativeCodecStats } from './codec';
 import { type CwdRehomeHost } from './sessionRehome';
@@ -169,29 +149,76 @@ import {
   buildKimiSecondaryModelConfig,
   codexSubagentOverrideArgsFor,
   engineDescriptorOf,
-  isLiveEngineId,
+  resolvePluginProtocolProfile,
   resolveSubagentDefsForMeta,
 } from './engineRegistry';
-import type { EngineHandoverReceipt, LiveSession, SubagentTranscriptCacheEntry, TurnErrorEntry } from './session/sessionTypes';
+import type { TurnSettlementKernelProfile } from './ir';
+import type {
+  EngineHandoverReceipt,
+  LiveSession,
+  SessionManagerOptions,
+  SubagentTranscriptCacheEntry,
+} from './session/sessionTypes';
 import { projectMetasForBroadcast } from './session/sessionTypes';
-import { SessionPersistenceCoordinator, reconcileLoadedMessages, towerSnapshotChanged } from './session/sessionPersistenceHelpers';
+import { SessionPersistenceCoordinator, reconcileLoadedMessages } from './session/sessionPersistenceHelpers';
 import { SessionUsageLedgerCoordinator, normalizeModelName, rowSegments } from './session/sessionUsageLedgerCoordinator';
-import { SessionUsageRuntimeCoordinator } from './session/sessionUsageRuntimeCoordinator';
+import type { SessionUsageRuntimeCoordinator } from './session/sessionUsageRuntimeCoordinator';
 import type { SessionDomainEventPort } from './session/domainEventPort';
-import { SessionEventRouter } from './session/sessionEventRouter';
-import { SessionSwitchCoordinator } from './session/sessionSwitchCoordinator';
-import { SessionPromptCoordinator } from './session/sessionPromptCoordinator';
-import { SessionRuntimeLifecycle } from './session/sessionRuntimeLifecycle';
-import { SessionSubagentCoordinator } from './session/sessionSubagentCoordinator';
-import { SessionWorktreeCoordinator } from './session/sessionWorktreeCoordinator';
-import { SessionLifecycleOpsCoordinator } from './session/sessionLifecycleOpsCoordinator';
-import { SessionSwarmCoordinator } from './session/sessionSwarmCoordinator';
+import type { SessionEventRouter } from './session/sessionEventRouter';
+import type { SessionSwitchCoordinator } from './session/sessionSwitchCoordinator';
+import type { SessionPromptCoordinator } from './session/sessionPromptCoordinator';
+import type { SessionRuntimeLifecycle } from './session/sessionRuntimeLifecycle';
+import type { SessionSubagentCoordinator } from './session/sessionSubagentCoordinator';
+import type { SessionWorktreeCoordinator } from './session/sessionWorktreeCoordinator';
+import type { SessionLifecycleOpsCoordinator } from './session/sessionLifecycleOpsCoordinator';
+import type { SessionSwarmCoordinator } from './session/sessionSwarmCoordinator';
+import { assembleSessionCoordinators } from './session/sessionCoordinatorAssembly';
+import { createSessionManagerState, type RuntimeSnapEntry } from './session/sessionManagerState';
+import {
+  applySidechatSessionDefaults,
+  computeMessageRevisionStamp,
+  ensureSessionBgTasks,
+  evaluateLongSilenceInvariantsForSessions,
+  injectSessionHostEvent,
+  patchRuntimeSnapEntry,
+  pushAllOutboxSnapshotsToTarget,
+  pushOutboxSnapshotToTarget,
+  resetSessionEngineBgTasks,
+  seedSessionUsageOnStart,
+  singleActiveSessionIdForEngine,
+  writeSessionsAtomically,
+} from './session/sessionRuntimeFacadeHelpers';
+import {
+  clearBgNoticeTimers as clearBgNoticeTimerEntries,
+  clearDeferredRealizeTimers as clearDeferredRealizeTimerEntries,
+  clearManagerBackgroundTimers,
+  disposeAllManagerState,
+  resetSessionCloseState,
+  resetSessionDeleteState,
+} from './session/sessionLifecycleReset';
+import { SessionTowerOps } from './session/sessionTowerOps';
+import {
+  announceGoalDone as deliverGoalDoneNotice,
+  appendSessionSystemText,
+  deliverSessionSystemNote as deliverSystemNoteMessage,
+  flushBgNotice as flushSessionBgNotice,
+  queueBgNotice as queueSessionBgNotice,
+} from './session/sessionNoticeOps';
+import { SessionDerivedRegistry } from './session/sessionDerivedRegistry';
 
-export type { EngineHandoverReceipt } from './session/sessionTypes';
+export type {
+  AdapterFactoryContext,
+  EngineHandoverReceipt,
+  SessionManagerClock,
+  SessionManagerOptions,
+} from './session/sessionTypes';
 export { WorkspaceMissingError, projectMetasForBroadcast } from './session/sessionTypes';
 export type { BrowserToolProvider, ComputerToolProvider } from './toolProviders';
+import type { SessionPort } from '../app/sessionPort';
 
-export class SessionManager {
+export class SessionManager implements SessionPort {
+  private readonly nowMs: () => number;
+  private readonly nextId: () => string;
   private readonly persistenceCoordinator: SessionPersistenceCoordinator;
   private readonly usageLedgerCoordinator: SessionUsageLedgerCoordinator;
   private readonly usageRuntimeCoordinator: SessionUsageRuntimeCoordinator;
@@ -202,6 +229,8 @@ export class SessionManager {
   private readonly subagentCoordinator: SessionSubagentCoordinator;
   private readonly worktreeCoordinator: SessionWorktreeCoordinator;
   private readonly lifecycleOpsCoordinator: SessionLifecycleOpsCoordinator;
+  private readonly derivedRegistry = new SessionDerivedRegistry();
+  private readonly towerOps: SessionTowerOps;
   private readonly swarmCoordinator: SessionSwarmCoordinator;
   private get hostsForRegistry(): EngineHostRefs {
     return {
@@ -220,38 +249,61 @@ export class SessionManager {
   private set warmupUsageRowCacheTimer(v: NodeJS.Timeout | null) { this.usageLedgerCoordinator.setWarmupUsageRowCacheTimer(v); }
   private get persistUsageCacheChain() { return this.usageLedgerCoordinator.getPersistUsageCacheChain(); }
 
-  private readonly sessions = new Map<string, LiveSession>();
-  /** forkToEngine 同键在途 promise —— 双击/超时重试只汇合到同一次切换，
-   *  不会为每个重复请求各自创建一个新引擎分支。 */
-  private readonly forkEngineInflight = new Map<string, Promise<SessionMeta>>();
-  /** 切引擎交接的瞬时回执（键 = fork 产物会话 id；见 EngineHandoverReceipt）。
-   *  生命周期与 meta.contextSeed 一致：forkToEngineInner 写入 → 首条 prompt 投递
-   *  成功随种子一起清 / 会话删除清 / disposeAll 清。 */
-  private readonly handoverReceipts = new Map<string, EngineHandoverReceipt>();
-  /** 运行期 wire 采集器（默认关：只有显式开启才创建；见 runtimeWire/recorder.ts）。
-   *  键 = sessionId；导出走 `exportRuntimeWireCapture`（IPC 由设置/诊断入口调用）。 */
   private readonly runtimeWireRecorders = new Map<string, RuntimeWireRecorder>();
-  /** 各会话活跃 goal 状态（goal.update 事件维护）— 见 onEngineEvent。
-   *  存状态而非布尔：cancel 联动暂停只对未终结的活跃态生效（blocked/complete
-   *  已终结，再 pause 会把终态改回 paused）；挂起闸门沿用「非 complete 即占用」。 */
-  private readonly goalStatus = new Map<string, GoalInfo['status']>();
-  /** 各会话 goal 的**计时台账**（`advanceGoalClock` 状态），与两端 GoalBar/Pill 同源。
-   *  存在理由是完成公告要与显示**同口径**（活跃耗时，暂停/中断不计入）—— 公告只在
-   *  complete 那一刻算一次，若那时才起表就拿不到「此前暂停了多久」，故全程维护。
-   *  goal 清空/会话关闭时删除（见 clearGoalTracking）。 */
-  private readonly goalClocks = new Map<string, GoalClock>();
-  /** 本轮计时台账（跨端乱序/单调性语义见 session/turnClock.ts）。 */
+  private readonly smState = createSessionManagerState(this.runtimeWireRecorders);
+  private get sessions() { return this.smState.sessions; }
+  private get forkEngineInflight() { return this.smState.forkEngineInflight; }
+  private get handoverReceipts() { return this.smState.handoverReceipts; }
+  private get goalStatus() { return this.smState.goalStatus; }
+  private get goalClocks() { return this.smState.goalClocks; }
+  private get goalDispatchInFlight() { return this.smState.goalDispatchInFlight; }
+  private get pendingGoalDoneMsg() { return this.smState.pendingGoalDoneMsg; }
+  private get bgNoticeBuf() { return this.smState.bgNoticeBuf; }
+  private get closingSessions() { return this.smState.closingSessions; }
+  private get closingInFlight() { return this.smState.closingInFlight; }
+  private get recoveredChangeSessions() { return this.smState.recoveredChangeSessions; }
+  private get turnText() { return this.smState.turnText; }
+  private get turnOpen() { return this.smState.turnOpen; }
+  private get turnOutputDuration() { return this.smState.turnOutputDuration; }
+  private get turnFresh() { return this.smState.turnFresh; }
+  private get turnFallback() { return this.smState.turnFallback; }
+  private get turnPlanDoc() { return this.smState.turnPlanDoc; }
+  private get liveSnippets() { return this.smState.liveSnippets; }
+  private get scanSettle() { return this.smState.scanSettle; }
+  private get turnIdBase() { return this.smState.turnIdBase; }
+  private get maxSessionTurnId() { return this.smState.maxSessionTurnId; }
+  private get bgFlushTs() { return this.smState.bgFlushTs; }
+  private get deferredCompletion() { return this.smState.deferredCompletion; }
+  private get deferredRealizeTimers() { return this.smState.deferredRealizeTimers; }
+  private get steerCancelInFlight() { return this.smState.steerCancelInFlight; }
+  private get retiredPromptMarks() { return this.smState.retiredPromptMarks; }
+  private get undoingSessions() { return this.smState.undoingSessions; }
+  private get runtimeSnaps() { return this.smState.runtimeSnaps; }
+  private get foldPrevPlanMode() { return this.smState.foldPrevPlanMode; }
+  private get inFlightTurn() { return this.smState.inFlightTurn; }
+  private get turnError() { return this.smState.turnError; }
+  private get retryChains() { return this.smState.retryChains; }
+  private get retryPromptMarkers() { return this.smState.retryPromptMarkers; }
+  private get adapterDisposals() { return this.smState.adapterDisposals; }
+  private get lastUsageSnapshot() { return this.smState.lastUsageSnapshot; }
+  private get usageSeedCache() { return this.smState.usageSeedCache; }
+  private get rehomeTrimCache() { return this.smState.rehomeTrimCache; }
+  private get seedPreserve() { return this.smState.seedPreserve; }
+  private get seedErroredTurns() { return this.smState.seedErroredTurns; }
+  private get seedInflight() { return this.smState.seedInflight; }
+  private get subagentApplyPending() { return this.smState.subagentApplyPending; }
+  private get sharedSubagentApplyPending() { return this.smState.sharedSubagentApplyPending; }
+  private get subagentEvidence() { return this.smState.subagentEvidence; }
+  private get dispatchingCount() { return this.smState.dispatchingCount; }
+  private get worktreeOpsBusy() { return this.smState.worktreeOpsBusy; }
+  private get pendingDispatchAborts() { return this.smState.pendingDispatchAborts; }
+  private get pendingDispatchMeta() { return this.smState.pendingDispatchMeta; }
+  private get userStopPending() { return this.smState.userStopPending; }
+  private get compactingSessions() { return this.smState.compactingSessions; }
+
   private readonly turnClock: TurnClock;
-  private readonly goalDispatchInFlight = new Set<string>();
-  /** Goal 完成公告暂存（回合在跑时挂起，turn.ended 后补插 —— 公告排在最终输出
-   *  之后；与旧渲染层 pendingGoalDone 同语义，权威迁移后由主进程承载）。 */
-  private readonly pendingGoalDoneMsg = new Map<string, UnifiedMessage>();
-  /** 后台任务完成公告合并窗（同轮多条同时收尾合成一条，防会话流刷屏）。 */
-  private readonly bgNoticeBuf = new Map<string, { names: string[]; count: number; timer: ReturnType<typeof setTimeout> }>();
   private target: WebContents | undefined;
-  /** 逐会话文件编辑台账 + 回退能力（变更面板接受/拒绝）。 */
   private readonly changes = new ChangeTracker();
-  /** 运行时回合不变量观测（生产侧；测试期监视器的同源规则，只留痕不拦截）。 */
   private readonly turnInvariants = new TurnInvariantMonitor();
   private readonly flightRecorder = new FlightRecorder({
     userDataDir: () => this.userDataDir,
@@ -294,195 +346,69 @@ export class SessionManager {
     onCancelQuiescenceTimeout: (sessionId, turnId, epoch) => this.retireCancelQuiescenceAdapter(sessionId, turnId, epoch),
     log: (level, message, data) => log[level]('session', message, data),
   });
-  /** 进程退出在途（disposeAll）：此后的适配器事件一律入口丢弃 —— 退出时已无
-   *  「当前代」可比，dispose 终态不得触发通知/重试/落账。 */
   private shuttingDown = false;
-  /** close() 在途的会话（懒唤醒闸门）：close 的 dispose 窗口内若 prompt/warmUp
-   *  触发 ensureRuntime，spawn 取到的是 close 已推进过的新世代号，`runtimeGen`
-   *  判据认不出来 → 已复位会话会被重新拉起。关闭期间一律拒绝，close 结束
-   *  （status=closed）后正常放行（关闭后唤醒本身是合法语义）。 */
-  private readonly closingSessions = new Set<string>();
-  /** 进行中的 close promise：并发 close 复用同一个 promise，闸门不会因先返回的
-   *  调用方 finally 提前解锁（第一个 finally 只会在整次 close 完成时执行）。 */
-  private readonly closingInFlight = new Map<string, Promise<void>>();
-  private readonly recoveredChangeSessions = new Set<string>();
-  /** 主进程侧「当前回合助手正文」缓冲（供赛马角色产物交接；renderer
-   *  持久化有防抖延迟，主进程不能依赖磁盘文件的即时性）。 */
-  private readonly turnText = new Map<string, string>();
-  private readonly turnOpen = new Set<string>();
-  /** 每会话 LLM 输出流耗时跟踪器（t/s 分母：只累计 text/thinking delta
-   *  区间，不把首 token 等待 / 工具执行 / 审批等待算进去）。 */
-  private readonly turnOutputDuration = new Map<string, TurnOutputDurationTracker>();
-    /** 懒重置标记：新回合开始时不立刻清空上回合产物，等本回合真正
-     *  产出新内容（正文/工具活动）才清 —— 防无产出的自发回合（auto-
-     *  compact 等）把赛马刚拿到的 transcript 产物摧毁成空串。 */
-  private readonly turnFresh = new Set<string>();
-  /** 回合内「工具前正文」暂存：工具启动会清空 turnText（收敛为最后一段
-   *  连续正文）；若回合止于工具、没有再产出收尾总结，turnText 为空 ≠
-   *  本回合无产出 —— transcript 回落此段，避免慢热/截断收尾的回合被
-   *  赛马误判「未产出内容」。 */
-  private readonly turnFallback = new Map<string, string>();
-  /** 本回合计划文档全文（plan.document 通道，**权威**）：codex 原生 Plan item
-   *  在协议层就声明 item/plan/delta 拼接 ≠ 完成态、以 item/completed 为权威，
-   *  claude ExitPlanMode / opencode plan_exit 同属「一次性提交全文」。
-   *  故它与流式正文**不可拼接**（拼接会把计划尾部与正文残片粘成一份不存在的
-   *  文档 —— 2026-09-25 实测：plan 后一个 '已完成。' 的 text.delta 被追加进
-   *  计划末尾）。transcript 对它是**整体替换**语义：有它就以它为准（正文只是
-   *  提交计划后的一句寒暄），无它才走原有的正文/暂存回落链。 */
-  private readonly turnPlanDoc = new Map<string, string>();
-  /** 会话实时运行摘要（最新输出/当前工具/深度思考片段，供桌面萌宠等实时看板消费）。 */
-  private readonly liveSnippets = new Map<string, string>();
-  /** 每会话在途的「回合末改动扫描」链（scanTurnEnd 串行化 + 等待句柄）：
-   *  shell 写文件没有 fileChange 事件，归属靠回合末影子快照 diff（有耗时），
-   *  changesDigest 先等它落地，否则审计会拿到「改动尚未归档」的空摘要。 */
-  private readonly scanSettle = new Map<string, Promise<void>>();
-  /** 当前适配器代的 turnId 偏移：会话全局回合号 = base + 适配器局部号。
-   *  各适配器的回合计数器都从 1 重启（切引擎/重启/resume 换实例即撞号），
-   *  而渲染层按 turnId 折叠「已完成回合」——撞号会把进行中回合的过程块
-   *  折进历史回合的 Worked 行（执行中界面全空、Working 指示被误抑制）。
-   *  故每次 adapter 重建都以「会话历史最大回合号」为底续号（startRuntime）。 */
-  private readonly turnIdBase = new Map<string, number>();
-  /** 本进程已发出的最大会话全局回合号（重映射时同步推进，供续号取底）。 */
-  private readonly maxSessionTurnId = new Map<string, number>();
-  /** 「未入账后台用量」冲账的**单调时间戳**水位（每会话）。
-   *  冲账行刻意不带 turnId（见 `flushBackgroundUsage`），其台账 merge 键退化为
-   *  `legacy:${ts}|…` —— 同毫秒两次冲账会互相覆盖，故保证 ts 严格递增。 */
-  private readonly bgFlushTs = new Map<string, number>();
-  /** 完成语义延迟登记：turn.ended 时 backgroundPending=true（引擎后台任务
-   *  存活或待接续）的会话未「消停」——不盖 completedAt、不发完成通知，等
-   *  drain 统一实现（路径 A = 无挂起回合收尾；路径 B = background.status
-   *  alive/pending 双归零且无活跃回合）。随会话删除清理。 */
-  private readonly deferredCompletion = new Set<string>();
-  /** 路径 B 的静默窗复核定时器（sessionId → timer）。账本归零帧与引擎自起接续的
-   *  `turn.started` 走同一批事件、顺序无保证，故归零只登记、由本定时器在引擎
-   *  静默后再兑现完成语义（见 `scheduleDeferredRealize`）。 */
-  private readonly deferredRealizeTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  /** 「引擎已停手」的静默窗：期内仍有引擎事件（`adapterLastUsedAt` 前进）就顺延。 */
   private static readonly DEFERRED_REALIZE_QUIET_MS = 1_500;
   private readonly steerEcho: SteerEchoTracker;
-  /** 显式 `cancelSteer` 在途的 (sessionId\0messageId) → 是否已由 adapter 自发
-   *  emit 并下发过 `steer.cancelled`。adapter 成功路径会在 Promise 兑现前同步
-   *  emit 一帧，cancelSteer 又会按返回值 forward 一帧（契约要求 reason:'user'）；
-   *  两者只能出一帧：事件先到就以事件为准，否则由显式路径补发。用「在途集合」
-   *  而非时间窗去重：同一队列项撤回后可以再次 steer/再次撤回，时间窗会误吞后续帧。 */
-  private readonly steerCancelInFlight = new Map<string, { forwarded: boolean; refs: number }>();
-
-  /** 提问 mark 快照的等待上限：影子 git 在同 root 多会话争用时可能排队
-   *  数秒到数分钟，而 mark 只是「回退到此提问」的还原点、不是消息投递的
-   *  前置条件。超时丢弃本次 mark（undo 自动降级为仅移除消息），prompt 照常
-   *  下发，避免发送/回退路径被 ShadowGit 拖死。 */
   private readonly MARK_PROMPT_TIMEOUT_MS = 8_000;
 
-  /** 已被 undo 移除的提问 id（sessionId → Set<messageId>）。在途 markPrompt
-   *  快照完成时据此丢弃迟到 mark，防止「发送被取消后立即回退该提问」竞态
-   *  把指向已删消息的孤儿 mark 写进台账。随会话删除清理。 */
-  private readonly retiredPromptMarks = new Map<string, Set<string>>();
-
-  /** 正在执行「回退到某个提问」的会话：事务期间拒绝新的 prompt/steer，
-   *  避免渲染层切走后再切回时并发投递与消息截断/文件还原互相踩踏。 */
-  private readonly undoingSessions = new Set<string>();
-
-  /** 远程控制 runtime 快照（sessionId → 引擎喂过的 models/thinking/modes 最新值）。
-   *  主进程自留一份，RemoteService 在手机打开会话时据此水合 available 列表 ——
-   *  否则引擎 init 早于远程启用的事件只存在于渲染层内存，手机端永远只见 current。 */
-  private readonly runtimeSnaps = new Map<
-    string,
-    {
-      models?: { current: string; available: string[] };
-      thinking?: { current: string; available: string[]; model?: string };
-      modes?: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
-      commands?: SlashCommandInfo[];
-    }
-  >();
-
-  /** 远程读取 runtime 快照；会话不存在返回 undefined（随删除清理）。 */
-  remoteRuntimeSnapshot(sessionId: string):
-    | {
-        models?: { current: string; available: string[] };
-        thinking?: { current: string; available: string[]; model?: string };
-        modes?: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
-        commands?: SlashCommandInfo[];
-      }
-    | undefined {
+  /** 读取 runtime 快照；会话不存在返回 undefined（随删除清理）。 */
+  runtimeSnapshotFor(sessionId: string): RuntimeSnapEntry | undefined {
     if (!this.sessions.has(sessionId)) return undefined;
     return this.runtimeSnaps.get(sessionId);
   }
 
-  /** 远程读取后台任务计数（bgAlive/bgPending）—— 与桌面 chatStore 的 bgPending
-   *  同源（background.status 事件在此镜像，见 handleEngineEvent），手机端徽标/
-   *  输入占位据此投影；会话不存在返回 undefined（随删除清理）。 */
-  remoteBackgroundCounts(sessionId: string): { alive: number; pending: number } | undefined {
+  remoteRuntimeSnapshot(sessionId: string): RuntimeSnapEntry | undefined {
+    return this.runtimeSnapshotFor(sessionId);
+  }
+
+  /** 读取后台任务计数（bgAlive/bgPending）。 */
+  backgroundCountsFor(sessionId: string): { alive: number; pending: number } | undefined {
     const rec = this.sessions.get(sessionId);
     if (!rec) return undefined;
     return { alive: rec.bgAlive ?? 0, pending: rec.bgPending ?? 0 };
   }
 
-  /** 跨引擎后台任务台账快照（`background.task.*` 的权威全量视图）。
-   *  会话不存在返回 null（随删除清理）；会话存在但从未收到台账帧时懒建空台账
-   *  并返回空快照 —— 冷启动/重连补拉与 `background.tasks` 事件同形，消费端
-   *  无需区分「没收到事件」与「确实没有任务」。 */
+  remoteBackgroundCounts(sessionId: string): { alive: number; pending: number } | undefined {
+    return this.backgroundCountsFor(sessionId);
+  }
+
+  /** 跨引擎后台任务台账快照（`background.task.*` 的权威全量视图）。 */
   backgroundTasksSnapshot(sessionId: string): BackgroundTaskSnapshot | null {
     return this.bgTasksFor(sessionId)?.snapshot() ?? null;
   }
 
-  /** 懒建会话级后台任务台账。emit 回调只走 `forward`（合批 + 远程旁路），
-   *  **不**回灌 `onEngineEvent` —— 台账快照不是引擎事件，不应再进折叠/通知链。 */
   private bgTasksFor(sessionId: string): BackgroundTaskRegistry | undefined {
-    const rec = this.sessions.get(sessionId);
-    if (!rec) return undefined;
-    if (!rec.bgTasks) {
-      // 已关闭的会话不再建台账：close() 已 dispose，迟到的引擎帧不得把 rail
-      // 复活。undo/重启路径会先把 status 改回 starting，antigravity 切号交接窗口也保留宿主账本。
-      if (rec.meta.status === 'closed' && !this.agyRecovery.isHandovering(sessionId)) return undefined;
-      rec.bgTasks = new BackgroundTaskRegistry(sessionId, (snapshot) => {
-        this.forward(sessionId, { type: 'background.tasks', snapshot });
-        this.usageRuntimeCoordinator.onBackgroundTasksSnapshot(sessionId, snapshot);
-      });
-    }
-    return rec.bgTasks;
+    return ensureSessionBgTasks(
+      this.sessions,
+      sessionId,
+      (id) => this.agyRecovery.isHandovering(id),
+      (id, ev) => this.forward(id, ev),
+      (sid, snap) => this.usageRuntimeCoordinator.onBackgroundTasksSnapshot(sid, snap),
+    );
   }
 
   private resetEngineBgTasks(s: LiveSession): void {
-    if (!s.bgTasks) return;
-    s.bgTasks.reset({ keepHost: true });
-    if (!s.bgTasks.hasHostTasks()) {
-      s.bgTasks.dispose();
-      s.bgTasks = undefined;
-    }
+    resetSessionEngineBgTasks(s);
   }
 
-  /** 远程摘要签名：驻留或 pendingEvict 在飞写链期间用 store rev（内存权威）；
-   *  未驻留合并快照 `.json` 与 `.journal.jsonl` 的 mtimeMs:size（防 journal 增量写或
-   *  pendingEvict 延迟落地窗口内滑回旧盘戳）；文件都不存在返回 '0'，读取异常返回 undefined。 */
+  /** 远程摘要签名：驻留或 pendingEvict 用 store rev；未驻留合并 `.json` 与 `.journal.jsonl`。 */
+  messageRevisionStamp(sessionId: string): string | undefined {
+    return computeMessageRevisionStamp(this.messageStore, (id) => this.messagesFile(id), sessionId);
+  }
+
   messageStampForRemote(sessionId: string): string | undefined {
-    const rev = this.messageStore.revOfIfResident(sessionId) ?? this.messageStore.pendingEvictRev?.(sessionId);
-    if (rev !== undefined) return `r${rev}`;
-    try {
-      const f = this.messagesFile(sessionId);
-      const jf = f.replace(/\.json$/, '.journal.jsonl');
-      const sStat = existsSync(f) ? statSync(f) : undefined;
-      const jStat = existsSync(jf) ? statSync(jf) : undefined;
-      if (!sStat && !jStat) return '0';
-      const base = sStat ? `${Math.floor(sStat.mtimeMs)}:${sStat.size}` : '0';
-      return jStat ? `${base}+j${Math.floor(jStat.mtimeMs)}:${jStat.size}` : base;
-    } catch {
-      return undefined;
-    }
+    return this.messageRevisionStamp(sessionId);
   }
 
-  private noteRuntimeSnap(
-    sessionId: string,
-    patch: Partial<NonNullable<ReturnType<SessionManager['remoteRuntimeSnapshot']>>>,
-  ): void {
-    const cur = this.runtimeSnaps.get(sessionId) ?? {};
-    this.runtimeSnaps.set(sessionId, { ...cur, ...patch });
+  private noteRuntimeSnap(sessionId: string, patch: Partial<RuntimeSnapEntry>): void {
+    patchRuntimeSnapEntry(this.runtimeSnaps, sessionId, patch);
   }
 
   /** kimi KAP 目录（server 级共享缓存，见 `KapServerHost.fetchModelCatalog`）。
-   *  远端目录水合**一次调用**同时取展示名与思考档位（手机端不持引擎目录）；
+   *  目录水合**一次调用**同时取展示名与思考档位（手机端不持引擎目录）；
    *  桌面侧不经过这里 —— 它消费会话事件里的 `models.update.catalog` 载荷。 */
   kimiCatalog(): Promise<KimiCatalogModel[]> {
-    return this.kapHost.fetchModelCatalog();
+    return fetchKimiCatalog(this.kapHost);
   }
 
   /** 引擎运行时目录 → 指定模型的思考档位值域与默认档（远程手机端选择器
@@ -498,33 +424,15 @@ export class SessionManager {
    *  多会话并发时把 IPC 唤醒从 N×token 频率降到 ~60 次/秒。 */
   private batchQueue: EngineEventEnvelope[] = [];
 
-  /** 远程控制事件旁路（docs/远程控制实施规格.md §4.6）：flushBatch 取出批次后、
-   *  target 检查之前调用 —— 窗口 reload/托盘隐藏时远程仍能收到事件（审批不漏）。 */
-  private engineEventTap?: (batch: EngineEventEnvelope[]) => void;
-
-  /** 注册远程控制事件旁路回调（RemoteService；undefined = 取消）。 */
-  setEngineEventTap(cb: ((batch: EngineEventEnvelope[]) => void) | undefined): void {
-    this.engineEventTap = cb;
-  }
-
   /** 窄领域事件订阅港（主进程跨子系统消费 Session / 工具事件，替代手写回调散接）。 */
   get domainEvents(): SessionDomainEventPort {
     return this.eventRouter.domainEvents;
   }
 
-  /** 外部工具信封（Browser / Computer 审批）经路由器统一盖 monotonic 序并走旁路 tap。 */
+  /** 外部工具信封（Browser / Computer 审批）经路由器统一盖 monotonic 序并走领域总线。 */
   emitExternalEnvelope(envelope: EngineEventEnvelope): EngineEventEnvelope {
     return this.eventRouter.emitExternalEnvelope(envelope);
   }
-
-  /** 会话销毁清理回调（index.ts 接线：通知中心置已读 + RemoteService 清待审批/
-   *  runtime 投影）。close 是 undo/换引擎/删除共用的复位口，统一在这里通知，
-   *  避免每条调用路径各接线一次而漏清远端幽灵审批。 */
-  onSessionClosed: ((sessionId: string) => void) | undefined;
-  /** 主进程 OutboxStore 队列快照变动回调（index.ts 转发给 RemoteService 推送手机端）。 */
-  onQueueSnapshot: ((sessionId: string, items: QueuedMessage[]) => void) | undefined;
-  /** 主进程队列自动出队发送时的「已消费」通知（index.ts 转发给 RemoteService 补 pending 气泡）。 */
-  onQueueConsumed: ((sessionId: string, item: QueuedMessage) => void) | undefined;
 
   /** 会话是否有主进程来源的投递在途（cron/赛马/远端发送等 dispatching 计数 >0）。 */
   isDispatching(sessionId: string): boolean {
@@ -569,13 +477,7 @@ export class SessionManager {
         this.raceById,
         this.sessions.get(sessionId)?.meta.engine,
         sessionId,
-        {
-          repairCumulativeClaudeUsage,
-          reconcileOmpToolPlaceholders: reconcileOmpToolPlaceholderHistory,
-          reconcileToolHistory: (engine, msgs, sid) =>
-            ENGINE_REGISTRY[engine]?.reconcileToolHistory?.(msgs, sid) ?? msgs,
-          stripsImplausibleContextUsed: (engine) => ENGINE_REGISTRY[engine]?.stripsImplausibleContextUsed === true,
-        },
+        createMessageReconcileHooks(),
       ),
     // 常驻预算淘汰的忙碌保护：在跑回合 / 在途投递 / 隔离区写操作 / 后台任务账本
     // 非零的会话绝不可被淘汰（淘汰是「先快照再摘表」，撞上在写的会话会丢数据）。
@@ -608,72 +510,17 @@ export class SessionManager {
     return this.switchCoordinator.appendBusyHandoverNote(branchSessionId, worktreeForked);
   }
 
-  /** modes.update 折叠需要「事件生效前的 planMode」：meta 分支先更新会丢旧值，
-   *  在该分支先 stash 到这里，foldCtxFor 消费后清除。 */
-  private readonly foldPrevPlanMode = new Map<string, boolean>();
-  /** 已删除会话的用量台账（删除时沉淀 turn_end 行，统计叠加 — 不受会话删除影响）。 */
+  /** 渲染层重载后主动刷一遍。 */
   private readonly usageLedger: UsageLedger;
-  /** 已回退回合的用量台账（undo 截断消息前沉淀，统计叠加 — 回退不缩水）。 */
   private readonly usageRollbackLedger: UsageLedger;
-  /** 在途回合兜底台账（error/background 收尾终账、退出冲账、周期检查点）。
-   *  渲染层对 error/background（无 showStats）不出 turn_end 统计行 —— 这三类
-   *  已烧掉的 token 否则永不入账；聚合按 ${sessionId}:turn:${turnId} 去重补缺，
-   *  消息文件正式行优先。 */
   private readonly usageCheckpointLedger: UsageLedger;
-  /** 在途兜底记账：sessionId → 当前回合（引擎 / 模型 / 上次写入指纹）。
-   *  turn.started 登记、turn.ended 收口；周期 sweep 与 disposeAll 冲账据此抓
-   *  adapter 的 snapshotInFlightUsage 快照。 */
-  private readonly inFlightTurn = new InFlightTurnTracker();
-  /** 每会话最近一次 error 事件（turn.ended(error) 时作为重试判定输入）。 */
-  private readonly turnError = new Map<string, TurnErrorEntry>();
-  /** 每会话进行中的回合级自动重试链（懒创建；状态机在 RetryChain，本类只留判断与事件）。 */
-  private readonly retryChains = new Map<string, RetryChain>();
-  /** 重试协调器自己发出的 prompt 标记（避免 prompt() 入口把重试当成新消息取消）。 */
-  private readonly retryPromptMarkers = new Map<string, string>();
-  /** sessions.json 异步写串行链。 */
   private metaWriteChain: Promise<void> = Promise.resolve();
   private persistMetasTimer: ReturnType<typeof setTimeout> | null = null;
-  /** 本实例的数据目录（构造期取一次，与上方三个 UsageLedger 同源）。
-   *
-   *  为什么必须**构造期**取而不是写盘时现取：`persistMetas()` 是 200ms 防抖、
-   *  `persistUsageRowCacheNow()` 更是 2s 防抖 —— 定时器回调里再 `app.getPath()`
-   *  拿到的是**回调执行那一刻**的目录。生产里 `resolveUserDataDir()` 只在
-   *  app ready 前 `setPath` 一次，二者恒等；但测试用可变的模块级 `state.dir`
-   *  切目录，于是上一个管理器的迟到定时器会把**它的**会话表写进**下一个用例**的
-   *  目录（实测：B 用例的 sessions.json 里只有 A 的会话 → 读回 undefined 断言失败；
-   *  且 rename 落在 afterEach 删目录之后 → ENOENT 噪音）。这属「用例间经真实 FS
-   *  串味」，与被测逻辑无关；构造期捕获让实例只写自己的目录，结构上不可能串味。 */
   private readonly userDataDir: string;
-  /** 挂起（改子代理配置 / 空闲收口）后尚未死透的 dispose：下次 spawn 前串行等，
-   *  防旧进程残留状态锁把新进程打崩（见 awaitAdapterDisposal）。 */
-  private readonly adapterDisposals = new Map<string, Promise<void>>();
-  /** 最近一次 usage.update 的 {used,size} 快照 —— 切模型即时同步窗口
-   *  （syncContextWindowForModel）的数据源；会话删除时清理。 */
-  private readonly lastUsageSnapshot = new Map<string, { used: number; size: number }>();
-  /** usageSnapshotFor 的种子记忆化（键 = messageStampForRemote，见该方法注释）：
-   *  没有它，手机端每次 session.digests 都会把全部可见会话的历史整份重读。
-   *  **只存消息派生量 used**（`undefined` = 无 turn_end）：窗口 size 每次现算，
-   *  因为它会被不改消息的路径独立改写（见 usageSnapshotFor 注释）。 */
-  private readonly usageSeedCache = new Map<string, { stamp: string; used: number | undefined }>();
-  /** 合流裁剪预检按消息版本记忆化，避免移动端频繁 precheck 重序列化整份历史。 */
-  private readonly rehomeTrimCache = new Map<string, { signature: string; value: boolean }>();
-  /** 本回合带着种子发出、且**尚未判定**是否该保留它（见 promptInner 的种子存活标记）。
-   *  由 onEngineEvent 的 turn.ended(error) 分支置位 → 清种子那一步据此跳过。 */
-  private readonly seedPreserve = new Set<string>();
-  /** 上面那轮的**失败判定结果**：turn.ended(error) 置入，promptInner 消费后即删。
-   *  与 seedPreserve 分开的理由见 promptInner 的注释（不能拿「标记还在」当「失败了」）。 */
-  private readonly seedErroredTurns = new Set<string>();
-  /** 在途的补种 promise（键 = 会话 id）。**反应式降级**（adapter 发现 resume 目标缺失）
-   *  触发补种时，窗口未知要异步解析目录（最长 2.5s）—— 而用户看到错误卡后往往**立刻**
-   *  重发，那一发会落在补种完成之前 → 投出一条没有种子的裸消息（无声失忆）。
-   *  promptInner 拼种子前 await 它，保证「说好要重播」的那一发真的带上了历史。 */
-  private readonly seedInflight = new Map<string, Promise<unknown>>();
-  /** 共享 server 引擎「改不了」不做缓存：归属随时可能翻转（用户先改设置、之后
-   *  才开 kimi 会话触发 adopt；或外部实例被停掉后自有 server 接管），缓存会留下
-   *  永不消散的假「未应用」/ 漏报。判据见 subagentApplyDegradedFor。 */
   private readonly offAgySlotInvalidated: () => void;
-  private readonly agyRecovery = createAntigravitySessionRecovery({
-    accountPool: createAntigravityRecoveryPoolPort({ rootDir: () => join(this.userDataDir, 'antigravity'), cliPath: () => this.settings.get().antigravityCliPath }),
+  private readonly agyRecovery: SessionAccountRecovery = createSessionAccountRecovery({
+    rootDir: () => join(this.userDataDir, 'antigravity'),
+    cliPath: () => this.settings.get().antigravityCliPath,
     meta: (id) => this.sessions.get(id)?.meta,
     enabled: (meta) => ENGINE_REGISTRY[meta.engine]?.hasNativeAccountRecovery === true && this.settings.get().antigravityAutoSwitch === true && !meta.archived,
     handover: (sessionId, slot, replayOriginal) => this.handoverAntigravityAccount(sessionId, slot, replayOriginal),
@@ -684,14 +531,17 @@ export class SessionManager {
 
   constructor(
     private readonly settings: SettingsStore,
-    private readonly opencodeHost: OpencodeServerHost,
-    private readonly opencodeHub: OpencodeEventHub,
-    private readonly kapHost: KapServerHost,
-    private readonly dshHost: DshServerHost,
-    private readonly dshCatalog: DshCatalogService,
+    private readonly opencodeHost: EngineHostRefs['opencodeHost'],
+    private readonly opencodeHub: EngineHostRefs['opencodeHub'],
+    private readonly kapHost: EngineHostRefs['kapHost'],
+    private readonly dshHost: EngineHostRefs['dshHost'],
+    private readonly dshCatalog: EngineHostRefs['dshCatalog'],
     private readonly directUsage: DirectUsageRecorder,
+    private readonly options: SessionManagerOptions = {},
   ) {
     const smRef = this;
+    this.nowMs = options.clock ? () => options.clock!.now() : Date.now;
+    this.nextId = options.idGenerator ?? randomUUID;
     this.userDataDir = app.getPath('userData');
     // dsh 宿主是**单连接多逻辑流**：采集必须按帧里的 sessionId 路由到会话采集器，
     // 路由不到就丢（见 runtimeWire/sessionRoute.ts）。tap 常驻但只在有采集器时落帧。
@@ -702,654 +552,214 @@ export class SessionManager {
         onInbound: (frame) => this.routeRuntimeWireFrame('in', frame),
       });
     }
-    this.turnInvariants.setViolationHandlers({
-      onRuntimeViolation: (sessionId, _engine, violation) => {
-        this.flightRecorder.captureIncident({
-          sessionId,
-          trigger: 'invariant-violation',
-          detail: violation.code,
-          codes: [violation.code],
-        });
-      },
-      onSilentInvariant: (sessionId, _engine, violation) => {
-        this.flightRecorder.captureIncident({
-          sessionId,
-          trigger: 'finalize-invariant',
-          detail: violation.code,
-          codes: [violation.code],
-        });
-      },
-    });
-    this.offProtocolIssue = addProtocolIssueListener((issue, severity) => {
-      if (severity !== 'warn' && severity !== 'error') return;
-      const sid = issue.sessionId ?? this.singleActiveSessionForEngine(issue.engine);
-      if (!sid) return;
-      this.flightRecorder.captureIncident({
-        sessionId: sid,
-        trigger: 'protocol-issue',
-        detail: issue.detail,
-        issues: [issue],
-      });
-    });
-    // 本轮计时的活跃态判定必须晚绑定：sessions 表与 dispatching 状态都在构造后填充。
-    this.turnClock = new TurnClock({
-      isActiveTurn: (sessionId) => {
-        const s = this.sessions.get(sessionId);
-        return !!s && (s.meta.status === 'running' || s.meta.status === 'awaiting' || this.isDispatching(sessionId));
-      },
-      now: () => Date.now(),
-      newId: () => randomUUID(),
-    });
-    this.outbox = new OutboxStore({
-      filePath: join(this.userDataDir, 'outbox.json'),
-    });
-    this.outbox.onChange((sessionId, items) => {
-      this.pushOutboxSnapshot(sessionId, items);
-      this.onQueueSnapshot?.(sessionId, items);
-    });
-    this.queueCoordinator = new SessionQueueCoordinator({
+    this.towerOps = new SessionTowerOps({
       sessions: this.sessions,
-      outbox: this.outbox,
-      commandCausality: this.commandCausality,
-      isDispatching: (sessionId) => this.isDispatching(sessionId),
-      isUndoing: (sessionId) => this.isUndoing(sessionId),
-      isCompacting: (sessionId) => this.compactingSessions.has(sessionId),
-      isCancelling: (sessionId) =>
-        (this.steerCancelInFlight.get(sessionId)?.refs ?? 0) > 0 || this.userStopPending.has(sessionId),
-      isClosing: (sessionId) => this.closingSessions.has(sessionId),
-      isAccountHandovering: (sessionId) => this.agyRecovery.isHandovering(sessionId),
-      worktreeOpBlocking: (sessionId) => this.worktreeOpBlocking(sessionId),
-      hasActiveTurnRetry: (sessionId) => this.turnRetryOf(sessionId) !== undefined,
-      isShuttingDown: () => this.shuttingDown,
-      prompt: (...args) => this.prompt(...args),
-      steer: (...args) => this.steer(...args),
-      cancelSteer: (...args) => this.cancelSteer(...args),
-      setGoal: (...args) => this.setGoal(...args),
-      onQueueConsumed: (sessionId, item) => this.onQueueConsumed?.(sessionId, item),
-      newId: () => randomUUID(),
-    });
-    // steer 待回显台账的 host 全部晚绑定：sessions 表在构造后填充，forward 也
-    // 会被测试替换；审计走注入回调，模块不持有 compatAudit 单例。
-    this.steerEcho = new SteerEchoTracker({
-      hasSession: (sessionId) => this.sessions.has(sessionId),
-      engineOf: (sessionId) => this.sessions.get(sessionId)?.meta.engine,
       forward: (sessionId, event) => this.forward(sessionId, event),
-      recordAudit: (engine, kind, detail, raw) => compatAudit.record(engine, kind, detail, raw),
     });
-    this.usageLedger = new UsageLedger(join(this.userDataDir, 'usage-ledger.json'));
-    this.swarmCoordinator = new SessionSwarmCoordinator({ sessions: this.sessions, userDataDir: this.userDataDir, forward: (id, ev) => this.forward(id, ev) });
-    this.usageRollbackLedger = new UsageLedger(join(this.userDataDir, 'usage-rollback-ledger.json'));
-    this.usageCheckpointLedger = new UsageLedger(join(this.userDataDir, 'usage-checkpoint-ledger.json'));
-    
-    this.persistenceCoordinator = new SessionPersistenceCoordinator({
-      sessions: this.sessions,
-      messageStore: this.messageStore,
-      settings: this.settings,
+
+    const registry = createSessionRegistryOps(() => this.hostsForRegistry);
+    const assembled = assembleSessionCoordinators({
       userDataDir: this.userDataDir,
-      readHostSubagentTranscript: (engine, parentEngineId, agentId) =>
-        ENGINE_REGISTRY[engine]?.readHostSubagentTranscript?.(this.dshHost, parentEngineId, agentId) ??
-        Promise.resolve({ entries: [], unavailable: true }),
-      readWorkflowAgentTranscript,
-      derivedFamilyTimestamps: (metas) => this.derivedFamilyTimestamps(metas),
-      stripLegacyStaleCapabilities: (meta) => ENGINE_REGISTRY[meta.engine]?.stripLegacyStaleCapabilities?.(meta) === true,
-      turnText: this.turnText,
-      turnFallback: this.turnFallback,
-      turnPlanDoc: this.turnPlanDoc,
-      liveSnippets: this.liveSnippets,
-      getTarget: () => this.target,
-      persistMetas: () => this.persistMetas(),
-      isScratchChatDir: (meta) => this.isScratchChatDir(meta),
-      onMessagesReplaced: (sessionId, messages) => this.usageLedgerCoordinator.onMessagesReplaced(sessionId, messages),
-      messagesFile: (sessionId) => this.messagesFile(sessionId),
-      diskMtimeMs: (sessionId) => this.diskMtimeMs(sessionId),
-    });
-    this.usageLedgerCoordinator = new SessionUsageLedgerCoordinator({
-      sessions: this.sessions,
-      messageStore: this.messageStore,
+      getUserDataDir: () => app.getPath('userData'),
+      metaFile: this.metaFile,
+      batchWindowMs: this.BATCH_WINDOW_MS,
+      markPromptTimeoutMs: this.MARK_PROMPT_TIMEOUT_MS,
       settings: this.settings,
-      userDataDir: this.userDataDir,
-      tagsUsageRepairedOnWrite: (engine) =>
-        !!engine && isLiveEngineId(engine) && ENGINE_REGISTRY[engine].tagsUsageRepairedOnWrite,
-      usageLedger: this.usageLedger,
-      usageRollbackLedger: this.usageRollbackLedger,
-      usageCheckpointLedger: this.usageCheckpointLedger,
       directUsage: this.directUsage,
-      messagesFile: (sessionId) => this.messagesFile(sessionId),
-      diskMtimeMs: (sessionId) => this.diskMtimeMs(sessionId),
-      usageRows: (...args) => this.usageRows(...args),
-    });
-    this.usageRuntimeCoordinator = new SessionUsageRuntimeCoordinator({
-      sessions: this.sessions,
-      settings: this.settings,
-      tagsUsageRepairedOnWrite: (engine) =>
-        typeof engine === 'string' && isLiveEngineId(engine) && ENGINE_REGISTRY[engine].tagsUsageRepairedOnWrite,
-      resolveModelContextWindow: (engine, modelId) =>
-        resolveModelContextWindow(engine, modelId, {
-          opencodeHost: this.opencodeHost,
-          dshCatalog: this.dshCatalog,
-        }),
-      usageRollbackLedger: this.usageRollbackLedger,
-      usageCheckpointLedger: this.usageCheckpointLedger,
-      turnOpen: this.turnOpen,
-      turnOutputDuration: this.turnOutputDuration,
-      turnIdBase: this.turnIdBase,
-      maxSessionTurnId: this.maxSessionTurnId,
-      bgFlushTs: this.bgFlushTs,
-      deferredCompletion: this.deferredCompletion,
-      deferredRealizeTimers: this.deferredRealizeTimers,
-      lastUsageSnapshot: this.lastUsageSnapshot,
-      usageSeedCache: this.usageSeedCache,
-      inFlightTurn: this.inFlightTurn,
-      policyOf: (meta) => this.policyOf(meta),
-      messageStampForRemote: (sessionId) => this.messageStampForRemote(sessionId),
-      getMessages: (sessionId) => this.getMessages(sessionId),
-      knownContextWindowFor: (engine, modelId, excludeSessionId) =>
-        this.knownContextWindowFor(engine, modelId, excludeSessionId),
-      persistMetas: () => this.persistMetas(),
-      forward: (sessionId, event) => this.forward(sessionId, event),
-      raceRoleSessionsOf: (sessionId) => this.raceRoleSessionsOf(sessionId),
-      usageRows: (...args) => this.usageRows(...args),
-      repairLedgerRows: (sessionId, engine, rows) => this.repairLedgerRows(sessionId, engine, rows),
-      authoritativeRowsFor: (sessionId) => this.authoritativeRowsFor(sessionId),
-      notifyTaskComplete: (meta) => this.notifyTaskComplete(meta),
-      flushBackgroundUsage: (...args) => this.flushBackgroundUsage(...args),
-      ownUsageCost: (sessionId) => this.ownUsageCost(sessionId),
-      derivedSessionSources: (sessionId) =>
-        [...this.derivedSessionResolvers.entries()].flatMap(([kind, fn]) =>
-          fn(sessionId).map((id) => ({ id, isRace: kind === 'race' })),
-        ),
-      derivedClosedSnapshots: (sessionId) =>
-        [...this.derivedUsageResolvers.values()].flatMap((fn) => fn(sessionId)),
-      onDeferredRealized: (sessionId) => {
-        this.commandCausality.flushDeferredSettlement(sessionId);
-        this.queueCoordinator.onBackgroundIdleTimeout(sessionId);
-      },
-      onBackgroundTasksDrained: (sid) => this.queueCoordinator.onBackgroundIdleTimeout(sid),
-    });
-    this.eventRouter = new SessionEventRouter({
-      notify: (opts) => notifyWithSession(opts),
-      uniqueWorktreeEntries,
-      sessions: this.sessions,
-      settings: this.settings,
+      state: this.smState,
       messageStore: this.messageStore,
-      get changes() { return smRef.changes; },
+      getChanges: () => smRef.changes,
+      agyRecovery: this.agyRecovery,
       turnInvariants: this.turnInvariants,
+      flightRecorder: this.flightRecorder,
       turnOrdering: this.turnOrdering,
       commandCausality: this.commandCausality,
-      queueCoordinator: this.queueCoordinator,
-      notifyBuiltinMcpTurnEnded: (sessionId) => notifyBuiltinMcpTurnEnded(this.builtinMcpProviders.values(), sessionId),
-      turnError: this.turnError,
-      retryChains: this.retryChains,
-      userStopPending: this.userStopPending,
-      retryPromptMarkers: this.retryPromptMarkers,
-      foldPrevPlanMode: this.foldPrevPlanMode,
-      runtimeSnaps: this.runtimeSnaps,
-      lastUsageSnapshot: this.lastUsageSnapshot,
-      usageSeedCache: this.usageSeedCache,
-      seedPreserve: this.seedPreserve,
-      seedErroredTurns: this.seedErroredTurns,
-      seedInflight: this.seedInflight,
-      deferredCompletion: this.deferredCompletion,
-      scanSettle: this.scanSettle,
-      goalDispatchInFlight: this.goalDispatchInFlight,
-      goalStatus: this.goalStatus,
-      goalClocks: this.goalClocks,
-      pendingGoalDoneMsg: this.pendingGoalDoneMsg,
-      steerCancelInFlight: this.steerCancelInFlight,
-      turnText: this.turnText,
-      turnOpen: this.turnOpen,
-      turnFresh: this.turnFresh,
-      turnFallback: this.turnFallback,
-      turnPlanDoc: this.turnPlanDoc,
-      liveSnippets: this.liveSnippets,
-      batchWindowMs: this.BATCH_WINDOW_MS,
+      builtinMcpProviders: this.builtinMcpProviders,
+      worktree: worktreeService,
+      trust: trustService,
+      documentFailureCache,
+      notify: (opts) => notifyWithSession(opts),
+      createUntrustedWorkspaceError: (engine, cwd) => new UntrustedWorkspaceError(engine, cwd),
+      isWorktreeError: (err): err is WorktreeError => err instanceof WorktreeError,
+      createWorktreeError: (code, message) => new WorktreeError(code, message),
+      mapRootToWorktree,
+      mapWorktreeToRoot,
+      sharesWorktree,
+      uniqueWorktreeEntries,
+      retainTowerSessionHint,
+      emitShadowEvent: (ev) => shadowEventBus.emitEvent(ev),
+      registry,
+      readWorkflowAgentTranscript: readWorkflowSubagentTranscript,
+      refreshOmpCatalog,
+      resolveModelContextWindow: (engine, modelId) =>
+        resolveModelContextWindow(engine, modelId, { opencodeHost: this.opencodeHost, dshCatalog: this.dshCatalog }),
+      resolveMaxEngineContextWindow: (engine, hiddenSlugs) =>
+        resolveMaxEngineContextWindow(
+          engine,
+          { opencodeHost: this.opencodeHost, dshCatalog: this.dshCatalog },
+          hiddenSlugs,
+        ),
+      supportsRuntimeFork: (engine) =>
+        ENGINE_REGISTRY[engine]?.capability.fork.state === 'native' ||
+        ENGINE_REGISTRY[engine]?.usesRuntimeForkSource === true,
+      nowMs: () => this.nowMs(),
+      nextId: () => this.nextId(),
+      adapterFactoryInjected: Boolean(this.options.adapterFactory),
+      resolveSubagentDefsForMeta,
       isShuttingDown: () => this.shuttingDown,
+      setShuttingDown: (value) => { this.shuttingDown = value; },
       getTarget: () => this.target,
       getBatchQueue: () => this.batchQueue,
       setBatchQueue: (q) => { this.batchQueue = q; },
       getBatchTimer: () => this.batchTimer,
       setBatchTimer: (t) => { this.batchTimer = t; },
-      getEngineEventTap: () => this.engineEventTap,
-      bgTasksFor: (sessionId) => this.bgTasksFor(sessionId),
-      withSessionTurnId: (sessionId, event) => this.withSessionTurnId(sessionId, event),
-      observeAgyRecovery: (sessionId, event) => this.agyRecovery.observe(sessionId, event),
-      trackTurnOutputDuration: (sessionId, event) => this.trackTurnOutputDuration(sessionId, event),
-      trackUsageCheckpoint: (sessionId, event) => this.trackUsageCheckpoint(sessionId, event),
-      noteAdapterUse: (s) => this.noteAdapterUse(s),
-      recordSubagentApplyEvidence: (engine, evidence) =>
-        this.subagentCoordinator.recordSubagentApplyEvidence(engine, evidence),
-      stampTurnClock: (sessionId) => this.stampTurnClock(sessionId),
-      clearTurnClock: (sessionId) => this.clearTurnClock(sessionId),
-      flushBackgroundUsage: (...args) => this.flushBackgroundUsage(...args),
-      onIncidentTrigger: (sessionId, trigger, detail) => {
-        this.flightRecorder.captureIncident({ sessionId, trigger, detail, codes: [detail] });
-      },
-      markRetiredEpoch: (s, epoch) => this.markRetiredEpoch(s, epoch),
-      bumpAdapterEpoch: (s) => this.bumpAdapterEpoch(s),
-      persistMetas: () => this.persistMetas(),
-      sweepIdleAdapters: () => this.sweepIdleAdapters(),
-      flushEngineSubagentApply: (engine) => this.flushEngineSubagentApply(engine),
-      deliverSessionSystemNote: (sessionId, note) => this.deliverSessionSystemNote(sessionId, note),
-      getMessages: (sessionId) => this.getMessages(sessionId),
-      seedHistoryFor: (sessionId) => this.seedHistoryFor(sessionId),
-      noteRuntimeSnap: (sessionId, patch) => this.noteRuntimeSnap(sessionId, patch),
-      syncContextWindowForModel: (sessionId, modelId) =>
-        this.syncContextWindowForModel(sessionId, modelId ?? ''),
-      scheduleDeferredRealize: (sessionId) => this.scheduleDeferredRealize(sessionId),
-      queueBgNotice: (sessionId, name) => this.queueBgNotice(sessionId, name),
-      announceGoalDone: (sessionId, objective, timeUsedSeconds) =>
-        this.announceGoalDone(sessionId, objective, timeUsedSeconds),
-      flushPendingSteerEcho: (sessionId, messageId, turnId) =>
-        this.flushPendingSteerEcho(sessionId, messageId, turnId),
-      cancelPendingSteerEcho: (sessionId, messageId) => this.cancelPendingSteerEcho(sessionId, messageId),
-      replaySeedBudgetForSync: (sessionId) => this.replaySeedBudgetForSync(sessionId),
-      queueSeedDocumentUpgrade: (sessionId, seed) => this.queueSeedDocumentUpgrade(sessionId, seed),
-      notifySubagentApply: (engine) => this.notifySubagentApply(engine),
-      refreshTowerSnapshot: (sessionId) =>
-        this.refreshTowerSnapshot(sessionId).then(
-          (snap) =>
-            snap ?? {
-              status: 'unreadable',
-              missions: [],
-              roster: [],
-              reviewGate: [],
-              inboxCount: 0,
-              findingsCount: 0,
-              readAt: Date.now(),
-            },
-        ),
-      dropTowerSnapshot: (sessionId) => this.dropTowerSnapshot(sessionId),
-      refreshSwarmSnapshot: (sessionId) => this.refreshSwarmSnapshot(sessionId),
-      emitLiveSnippet: (sessionId, snippet) => this.emitLiveSnippet(sessionId, snippet),
-      emitLocal: (sessionId, event) => this.emitLocal(sessionId, event),
-      forward: (sessionId, event) => this.forward(sessionId, event),
-      onEngineEvent: (...args) => this.onEngineEvent(...args),
-      prompt: (sessionId, text, attachments, effort, systemPrompt, origin, opts) =>
-        this.prompt(sessionId, text, attachments, effort, systemPrompt, origin, opts),
-    });
-    this.switchCoordinator = new SessionSwitchCoordinator({
-      sessions: this.sessions,
-      settings: this.settings,
-      messageStore: this.messageStore,
-      resolveModelContextWindow: (engine, modelId) =>
-        resolveModelContextWindow(engine, modelId, {
-          opencodeHost: this.opencodeHost,
-          dshCatalog: this.dshCatalog,
-        }),
-      resolveMaxEngineContextWindow: (engine, hiddenSlugs) =>
-        resolveMaxEngineContextWindow(
-          engine,
-          {
-            opencodeHost: this.opencodeHost,
-            dshCatalog: this.dshCatalog,
-          },
-          hiddenSlugs,
-        ),
-      handoverReceipts: this.handoverReceipts,
-      forkEngineInflight: this.forkEngineInflight,
-      compactingSessions: this.compactingSessions,
-      worktree: worktreeService,
-      supportsRuntimeFork: (engine) =>
-        ENGINE_REGISTRY[engine]?.capability.fork.state === 'native' ||
-        ENGINE_REGISTRY[engine]?.usesRuntimeForkSource === true,
-      supportsAgentPreset: (engine) => ENGINE_REGISTRY[engine]?.supportsAgentPreset === true,
-      checkTargetModelIssue: (engine, modelId) =>
-        ENGINE_REGISTRY[engine]?.checkTargetModelIssue?.(modelId, {
-          opencodeHost: this.opencodeHost,
-          dshCatalog: this.dshCatalog,
-        }) ?? Promise.resolve(undefined),
-      runtimeSnaps: this.runtimeSnaps,
-      lastUsageSnapshot: this.lastUsageSnapshot,
-      usageSeedCache: this.usageSeedCache,
-      seedInflight: this.seedInflight,
+      hasSteerPending: (sessionId) => this.steerEcho.hasPending(sessionId),
+      getOnEngineIdleForCliUpdate: () => this.onEngineIdleForCliUpdate,
+      getPermissionInterceptor: () => this.permissionInterceptor,
+      dispatchPermissionRoute: (requestId, optionId, note) => this.permissionRouter.dispatch(requestId, optionId, note),
+      singleActiveSessionForEngine: (engine) => this.singleActiveSessionForEngine(engine),
+      pushOutboxSnapshot: (sessionId, items) => this.pushOutboxSnapshot(sessionId, items),
       require: (sessionId) => this.require(sessionId),
-      hasPendingWork: (sessionId, ignoreIdleAdapter, ignoreStarting) =>
-        this.hasPendingWork(sessionId, ignoreIdleAdapter, ignoreStarting),
-      ensureRuntime: (s) => this.ensureRuntime(s),
-      usageSnapshotFor: (sessionId) => this.usageSnapshotFor(sessionId),
-      persistMetas: () => this.persistMetas(),
+      policyOf: (meta) => this.policyOf(meta),
+      isDispatching: (sessionId) => this.isDispatching(sessionId),
+      isUndoing: (sessionId) => this.isUndoing(sessionId),
+      isSessionBusy: (sessionId) => this.isSessionBusy(sessionId),
+      hasPendingWork: (sessionId, ignoreIdleAdapter, ignoreStarting) => this.hasPendingWork(sessionId, ignoreIdleAdapter, ignoreStarting),
+      worktreeOpBlocking: (sessionId) => this.worktreeOpBlocking(sessionId),
+      turnRetryOf: (sessionId) => this.turnRetryOf(sessionId),
+      prompt: (...args) => this.prompt(...args),
+      steer: (...args) => this.steer(...args),
+      cancelSteer: (...args) => this.cancelSteer(...args),
+      setGoal: (...args) => this.setGoal(...args),
+      forward: (sessionId, event) => this.forward(sessionId, event),
+      emitLocal: (sessionId, event) => this.emitLocal(sessionId, event),
+      derivedFamilyTimestamps: (metas) => this.derivedFamilyTimestamps(metas),
+      derivedSessionSources: (sessionId) => this.derivedRegistry.derivedSessionSources(sessionId),
+      derivedClosedSnapshots: (sessionId) => this.derivedRegistry.derivedClosedSnapshots(sessionId),
+      hasActiveDerived: (sessionId) => this.derivedRegistry.hasActiveDerived(sessionId),
+      isScratchChatDir: (meta) => this.isScratchChatDir(meta),
+      messagesFile: (sessionId) => this.messagesFile(sessionId),
+      diskMtimeMs: (sessionId) => this.diskMtimeMs(sessionId),
+      usageRows: (...args) => this.usageRows(...args),
+      repairLedgerRows: (sessionId, engine, rows) => this.repairLedgerRows(sessionId, engine, rows),
+      authoritativeRowsFor: (sessionId) => this.authoritativeRowsFor(sessionId),
+      messageRevisionStamp: (sessionId) => this.messageRevisionStamp(sessionId),
       getMessages: (sessionId) => this.getMessages(sessionId),
       saveMessages: (sessionId, messages) => this.saveMessages(sessionId, messages),
-      deliverSessionSystemNote: (sessionId, note) => this.deliverSessionSystemNote(sessionId, note),
-      appendSystemNote: (id, n) => this.appendSystemNote(id, n),
-      applySidechatDefaults: (meta) => this.applySidechatDefaults(meta),
-      close: (sessionId) => this.close(sessionId),
-      forward: (sessionId, event) => this.forward(sessionId, event),
-      forwardPatchedMessage: (sessionId, message, afterId) =>
-        this.forwardPatchedMessage(sessionId, message, afterId),
-      documentPlan: (s) => this.documentPlan(s),
-      resetSwarmOnSwitch: (id) => this.swarmCoordinator.onUndo(id),
-      agyRecovery: this.agyRecovery,
-    });
-    this.promptCoordinator = new SessionPromptCoordinator({
-      sessions: this.sessions,
-      settings: this.settings,
-      messageStore: this.messageStore,
-      get changes() { return smRef.changes; },
-      agyRecovery: this.agyRecovery,
-      turnClock: this.turnClock,
-      steerEcho: this.steerEcho,
-      dispatchingCount: this.dispatchingCount,
-      worktreeOpsBusy: this.worktreeOpsBusy,
-      pendingDispatchAborts: this.pendingDispatchAborts,
-      pendingDispatchMeta: this.pendingDispatchMeta,
-      retiredPromptMarks: this.retiredPromptMarks,
-      undoingSessions: this.undoingSessions,
-      compactingSessions: this.compactingSessions,
-      userStopPending: this.userStopPending,
-      turnOpen: this.turnOpen,
-      seedInflight: this.seedInflight,
-      seedPreserve: this.seedPreserve,
-      documentFailureCache,
-      sharesWorktree,
-      mapRootToWorktree,
-      hasNativeAccountRecovery: (engine) => ENGINE_REGISTRY[engine]?.hasNativeAccountRecovery === true,
-      seedErroredTurns: this.seedErroredTurns,
-      handoverReceipts: this.handoverReceipts,
-      usageSeedCache: this.usageSeedCache,
-      lastUsageSnapshot: this.lastUsageSnapshot,
-      runtimeSnaps: this.runtimeSnaps,
-      retryPromptMarkers: this.retryPromptMarkers,
-      steerCancelInFlight: this.steerCancelInFlight,
-      goalDispatchInFlight: this.goalDispatchInFlight,
-      goalStatus: this.goalStatus,
-      markPromptTimeoutMs: this.MARK_PROMPT_TIMEOUT_MS,
-      turnOrdering: this.turnOrdering,
-      activeTurnIdForCancel: (sessionId) => this.activeTurnIdForCancel(sessionId),
-      cancelHostSubagent: (subagentId, sid) => this.dispatchHostSubagentCancel(subagentId, sid),
-      notifyBuiltinMcpTurnEnded: (sessionId) => notifyBuiltinMcpTurnEnded(this.builtinMcpProviders.values(), sessionId),
-      require: (sessionId) => this.require(sessionId),
-      ensureRuntime: (s) => this.ensureRuntime(s),
-      cancelTurnRetry: (sessionId, reason) =>
-        this.cancelTurnRetry(sessionId, reason === 'session-closed' ? 'closed' : reason),
-      turnRetryOf: (sessionId) => this.turnRetryOf(sessionId),
-      appendUserMessageFromPrompt: (sessionId, opts) => this.appendUserMessageFromPrompt(sessionId, opts),
-      effectiveWorkspaceRoots: (meta) => this.effectiveWorkspaceRoots(meta),
-      replaySeedBudgetForSync: (sessionId) => this.replaySeedBudgetForSync(sessionId),
-      getMessages: (sessionId) => this.getMessages(sessionId),
-      persistMetas: () => this.persistMetas(),
-      forward: (sessionId, event) => this.forward(sessionId, event),
-      touch: (meta) => this.touch(meta),
-      refreshTowerSnapshot: (sessionId) => this.refreshTowerSnapshot(sessionId),
-      commandCausality: this.commandCausality,
-      isCancelling: (id) => (this.steerCancelInFlight.get(id)?.refs ?? 0) > 0 || this.userStopPending.has(id),
-      onUserPromptDispatched: (sessionId) => this.queueCoordinator.onUserPromptDispatched(sessionId),
-      onUserCancel: (sessionId) => this.queueCoordinator.onUserCancel(sessionId),
-      onDispatchingEnded: (sessionId) => this.queueCoordinator.onDispatchingEnded(sessionId),
-    });
-    this.runtimeLifecycle = new SessionRuntimeLifecycle({
-      sessions: this.sessions,
-      settings: this.settings,
-      userDataDir: this.userDataDir,
-      worktree: worktreeService,
-      trust: trustService,
-      createUntrustedWorkspaceError: (engine, cwd) => new UntrustedWorkspaceError(engine, cwd),
-      isMissingResumeTarget: (engine, engineSessionId) =>
-        ENGINE_REGISTRY[engine]?.isMissingResumeTarget?.(engineSessionId) === true,
-      matchesLiveSessionRef: (engine, cwd, priorId, newId) =>
-        Boolean(ENGINE_REGISTRY[engine]?.matchesLiveSessionRef?.(cwd, priorId, newId)),
-      supportsModelNotFoundHeal: (engine) => ENGINE_REGISTRY[engine]?.supportsModelNotFoundHeal === true,
-      refreshOmpCatalog: () => fetchOmpCatalogCached(true),
-      messageStore: this.messageStore,
-      turnInvariants: this.turnInvariants,
-      agyRecovery: this.agyRecovery,
-      turnClock: this.turnClock,
-      steerEcho: this.steerEcho,
-      usageLedger: this.usageLedger,
-      usageRollbackLedger: this.usageRollbackLedger,
-      usageCheckpointLedger: this.usageCheckpointLedger,
-      closingSessions: this.closingSessions,
-      undoingSessions: this.undoingSessions,
-      compactingSessions: this.compactingSessions,
-      adapterDisposals: this.adapterDisposals,
-      turnIdBase: this.turnIdBase,
-      lastUsageSnapshot: this.lastUsageSnapshot,
-      inFlightTurn: this.inFlightTurn,
-      turnOpen: this.turnOpen,
-      turnFresh: this.turnFresh,
-      liveSnippets: this.liveSnippets,
-      turnError: this.turnError,
-      userStopPending: this.userStopPending,
-      retryChains: this.retryChains,
-      retryPromptMarkers: this.retryPromptMarkers,
-      handoverReceipts: this.handoverReceipts,
-      goalStatus: this.goalStatus,
-      runtimeWireRecorders: this.runtimeWireRecorders,
-      isShuttingDown: () => this.shuttingDown,
-      setShuttingDown: (value) => { this.shuttingDown = value; },
-      isDispatching: (sessionId) => this.isDispatching(sessionId),
-      hasPendingDispatchAbort: (sessionId) => (this.pendingDispatchAborts.get(sessionId)?.size ?? 0) > 0,
-      hasPendingWork: (sessionId, ignoreIdleAdapter, ignoreStarting) =>
-        this.hasPendingWork(sessionId, ignoreIdleAdapter, ignoreStarting),
-      require: (sessionId) => this.require(sessionId),
-      ensureRuntime: (s) => this.ensureRuntime(s),
-      startRuntime: (s) => this.startRuntime(s),
-      buildAdapter: (meta, resumeSessionId, startupFacts, adapterEpoch) =>
-        this.buildAdapter(meta, resumeSessionId, startupFacts, adapterEpoch),
-      injectPendingNativeHandover: (s, adapter) => this.injectPendingNativeHandover(s, adapter),
-      seedHistoryFor: (sessionId, opts) => this.seedHistoryFor(sessionId, opts),
-      rehomeHost: () => this.rehomeHost(),
-      announceSeedDowngrade: (sessionId, engine, stats, budget) =>
-        this.announceSeedDowngrade(sessionId, engine, stats, budget),
-      seedUsageOnStart: (s, startupFacts) => this.seedUsageOnStart(s, startupFacts),
-      sweepIdleAdapters: () => this.sweepIdleAdapters(),
-      sessionMaxTurnId: (sessionId, startupFacts) =>
-        startupFacts ? this.sessionMaxTurnId(sessionId, startupFacts) : 0,
-      flushBackgroundUsage: (...args) => this.flushBackgroundUsage(...args),
-      checkpointInFlightUsage: (sessionId, adapter) => this.checkpointInFlightUsage(sessionId, adapter),
-      checkpointRow: (turnId, model, apiCalls, input, output, cached, contextUsed, ts, engine, byModel, durationMs, toolCalls, outputDurationMs, checkpointSource) =>
-        this.checkpointRow(turnId, model, apiCalls, input, output, cached, contextUsed, ts, engine, byModel, durationMs, toolCalls, outputDurationMs, checkpointSource),
-      flushBatch: () => this.flushBatch(),
+      knownContextWindowFor: (engine, modelId, excludeSessionId) => this.knownContextWindowFor(engine, modelId, excludeSessionId),
       persistMetas: () => this.persistMetas(),
       persistMetasNow: () => this.persistMetasNow(),
       notifyMetasChanged: () => this.notifyMetasChanged(),
       persistUsageRowCacheNow: () => this.persistUsageRowCacheNow(),
+      raceRoleSessionsOf: (sessionId) => this.raceRoleSessionsOf(sessionId),
+      raceActiveForHost: (sessionId) => this.raceActiveForHost(sessionId),
+      notifyTaskComplete: (meta) => this.notifyTaskComplete(meta),
+      flushBackgroundUsage: (...args) => this.flushBackgroundUsage(...args),
+      checkpointInFlightUsage: (sessionId, adapter) => this.checkpointInFlightUsage(sessionId, adapter),
+      checkpointRow: (turnId, model, apiCalls, input, output, cached, contextUsed, ts, engine, byModel, durationMs, toolCalls, outputDurationMs, checkpointSource) =>
+        this.checkpointRow(turnId, model, apiCalls, input, output, cached, contextUsed, ts, engine, byModel, durationMs, toolCalls, outputDurationMs, checkpointSource),
+      ownUsageCost: (sessionId) => this.ownUsageCost(sessionId),
+      bgTasksFor: (sessionId) => this.bgTasksFor(sessionId),
+      resetEngineBgTasks: (s) => this.resetEngineBgTasks(s),
+      withSessionTurnId: (sessionId, event) => this.withSessionTurnId(sessionId, event),
+      trackTurnOutputDuration: (sessionId, event) => this.trackTurnOutputDuration(sessionId, event),
+      trackUsageCheckpoint: (sessionId, event) => this.trackUsageCheckpoint(sessionId, event),
+      noteAdapterUse: (s) => this.noteAdapterUse(s),
+      stampTurnClock: (sessionId) => this.stampTurnClock(sessionId),
+      clearTurnClock: (sessionId) => this.clearTurnClock(sessionId),
+      markRetiredEpoch: (s, epoch) => this.markRetiredEpoch(s, epoch),
+      bumpAdapterEpoch: (s) => this.bumpAdapterEpoch(s),
+      adapterEpochFor: (s) => this.adapterEpochFor(s),
+      sweepIdleAdapters: () => this.sweepIdleAdapters(),
+      flushEngineSubagentApply: (engine) => this.flushEngineSubagentApply(engine),
+      deliverSessionSystemNote: (sessionId, note) => this.deliverSessionSystemNote(sessionId, note),
+      appendSystemNote: (sessionId, note) => this.appendSystemNote(sessionId, note),
+      appendSystemText: (sessionId, text) => this.appendSystemText(sessionId, text),
+      seedHistoryFor: (sessionId, opts) => this.seedHistoryFor(sessionId, opts),
+      noteRuntimeSnap: (sessionId, patch) => this.noteRuntimeSnap(sessionId, patch),
+      syncContextWindowForModel: (sessionId, modelId) => this.syncContextWindowForModel(sessionId, modelId),
+      scheduleDeferredRealize: (sessionId) => this.scheduleDeferredRealize(sessionId),
+      queueBgNotice: (sessionId, name) => this.queueBgNotice(sessionId, name),
+      announceGoalDone: (sessionId, objective, timeUsedSeconds) => this.announceGoalDone(sessionId, objective, timeUsedSeconds),
+      flushPendingSteerEcho: (sessionId, messageId, turnId) => this.flushPendingSteerEcho(sessionId, messageId, turnId),
+      cancelPendingSteerEcho: (sessionId, messageId) => this.cancelPendingSteerEcho(sessionId, messageId),
+      replaySeedBudgetForSync: (sessionId) => this.replaySeedBudgetForSync(sessionId),
+      replaySeedBudgetFor: (sessionId) => this.replaySeedBudgetFor(sessionId),
+      queueSeedDocumentUpgrade: (sessionId, expectedSeed) => this.queueSeedDocumentUpgrade(sessionId, expectedSeed),
+      notifySubagentApply: (engine) => this.notifySubagentApply(engine),
+      refreshTowerSnapshot: (sessionId) => this.refreshTowerSnapshot(sessionId),
+      dropTowerSnapshot: (sessionId) => this.dropTowerSnapshot(sessionId),
+      emitLiveSnippet: (sessionId, snippet) => this.emitLiveSnippet(sessionId, snippet),
+      onEngineEvent: (...args) => this.onEngineEvent(...args),
+      ensureRuntime: (s) => this.ensureRuntime(s),
+      startRuntime: (s) => this.startRuntime(s),
+      trackStarting: (s, p) => this.trackStarting(s, p),
+      buildAdapter: (meta, resumeSessionId, startupFacts, adapterEpoch) => this.buildAdapter(meta, resumeSessionId, startupFacts, adapterEpoch),
+      injectPendingNativeHandover: (s, adapter) => this.injectPendingNativeHandover(s, adapter),
+      usageSnapshotFor: (sessionId) => this.usageSnapshotFor(sessionId),
+      applySidechatDefaults: (meta) => this.applySidechatDefaults(meta),
+      close: (sessionId) => this.close(sessionId),
+      forwardPatchedMessage: (sessionId, message, afterId) => this.forwardPatchedMessage(sessionId, message, afterId),
+      documentPlan: (s) => this.documentPlan(s),
+      activeTurnIdForCancel: (sessionId) => this.activeTurnIdForCancel(sessionId),
+      cancelHostSubagent: (subagentId, sessionId) => this.dispatchHostSubagentCancel(subagentId, sessionId),
+      cancelTurnRetry: (sessionId, reason, emit) => this.cancelTurnRetry(sessionId, reason, emit),
+      appendUserMessageFromPrompt: (sessionId, opts) => this.appendUserMessageFromPrompt(sessionId, opts),
+      effectiveWorkspaceRoots: (meta) => this.effectiveWorkspaceRoots(meta),
+      rehomeHost: () => this.rehomeHost(),
+      announceSeedDowngrade: (sessionId, engine, stats, budget) => this.announceSeedDowngrade(sessionId, engine, stats, budget),
+      seedUsageOnStart: (s, startupFacts) => this.seedUsageOnStart(s, startupFacts),
+      sessionMaxTurnId: (sessionId, startupFacts) => startupFacts ? this.sessionMaxTurnId(sessionId, startupFacts) : 0,
+      flushBatch: () => this.flushBatch(),
+      flushBatchNow: () => this.flushBatchNow(),
       clearBackgroundTimers: () => this.clearBackgroundTimers(),
       disposeAccountPool: () => {
         this.offAgySlotInvalidated();
-        return disposeAntigravityAccountPool();
+        return disposeEngineAccountPool();
       },
-      setActiveAccountSlot: (slot) => this.agyRecovery.activateSlot(slot),
-      appendSystemText: (sessionId, text) => this.appendSystemText(sessionId, text),
       cancel: (sessionId) => this.cancel(sessionId),
-      close: (sessionId) => this.close(sessionId),
-      getMessages: (sessionId) => this.getMessages(sessionId),
-      forward: (sessionId, event) => this.forward(sessionId, event),
-      onEngineEvent: (sessionId, event, adapterEpoch) => this.onEngineEvent(sessionId, event, adapterEpoch),
-      adapterEpochFor: (s) => this.adapterEpochFor(s),
-      resetModelFailureLimitFor: (s) => { s.modelFailureCount?.clear(); },
-      clearSessionRuntimeModels: (sessionId) => {
-        const snap = this.runtimeSnaps.get(sessionId);
-        if (!snap) return;
-        const next = { ...snap };
-        delete next.models;
-        delete next.thinking;
-        this.runtimeSnaps.set(sessionId, next);
-      },
-      onRuntimeIdle: (sessionId) => this.queueCoordinator.onSessionStatus(sessionId, 'idle'),
-      onBackgroundCleared: (sessionId) => {
-        if (this.deferredCompletion.has(sessionId) && !this.turnOpen.has(sessionId)) {
-          this.scheduleDeferredRealize(sessionId);
-        }
-        this.queueCoordinator.onBackgroundIdleTimeout(sessionId);
-      },
-      bumpOrderingEpoch: (sessionId) => this.turnOrdering.bumpEpoch(sessionId),
-      hasPendingSteer: (sessionId) => this.turnOrdering.hasPendingSteer(sessionId),
-      clearTurnOrdering: () => this.turnOrdering.clearAll(),
-      resetEngineBgTasks: (s) => this.resetEngineBgTasks(s),
-      hasActiveSwarm: (id) => this.swarmCoordinator.hasActiveSwarm(id),
-      refreshSwarmSnapshot: (id) => this.refreshSwarmSnapshot(id),
-    });
-    this.subagentCoordinator = new SessionSubagentCoordinator({
-      sessions: this.sessions,
-      settings: this.settings,
-      messageStore: this.messageStore,
-      subagentApplyPending: this.subagentApplyPending,
-      sharedSubagentApplyPending: this.sharedSubagentApplyPending,
-      subagentEvidence: this.subagentEvidence,
-      listEngineIds: () => Object.values(ENGINE_REGISTRY).map((desc) => desc.id),
-      attachHostConfigProviders: (getSettings, onApplyChange) => {
-        for (const desc of Object.values(ENGINE_REGISTRY)) {
-          desc.attachConfigProviders?.(this.hostsForRegistry, getSettings, () => onApplyChange(desc.id));
-        }
-      },
-      restartSharedHostForSubagents: (engine) =>
-        ENGINE_REGISTRY[engine]?.restartSharedHostForSubagents?.(this.hostsForRegistry),
-      subagentApplyDegradedReason: (engine) =>
-        ENGINE_REGISTRY[engine]?.subagentApplyDegradedReason?.(this.settings.get(), this.hostsForRegistry),
-      externalEngineRunning: (engine) =>
-        ENGINE_REGISTRY[engine]?.externalEngineRunning?.(this.hostsForRegistry) === true,
-      stopSharedHostSync: (engine) => {
-        ENGINE_REGISTRY[engine]?.stopSharedHostSync?.(this.hostsForRegistry);
-      },
-      resolveSubagentDefsForMeta,
-      turnOpen: this.turnOpen,
-      dispatchingCount: this.dispatchingCount,
-      pendingDispatchAborts: this.pendingDispatchAborts,
-      undoingSessions: this.undoingSessions,
-      goalStatus: this.goalStatus,
-      require: (sessionId) => this.require(sessionId),
-      getMessages: (sessionId) => this.getMessages(sessionId),
-      hasSteerPending: (sessionId) => this.steerEcho.hasPending(sessionId),
-      policyOf: (meta) => this.policyOf(meta),
       canSuspendAdapter: (s) => this.canSuspendAdapter(s),
       suspendAdapter: (s, reason) => this.suspendAdapter(s, reason),
-      ensureRuntime: (s) => this.ensureRuntime(s),
-      flushBackgroundUsage: (...args) => this.flushBackgroundUsage(...args),
-      markRetiredEpoch: (s, epoch) => this.markRetiredEpoch(s, epoch),
-      bumpAdapterEpoch: (s) => this.bumpAdapterEpoch(s),
-      forward: (sessionId, event) => this.forward(sessionId, event),
-      persistMetas: () => this.persistMetas(),
       knownModelsFor: (sessionId) => this.knownModelsFor(sessionId),
-      noteRuntimeSnap: (sessionId, patch) => this.noteRuntimeSnap(sessionId, patch),
-      syncContextWindowForModel: (sessionId, modelId) => this.syncContextWindowForModel(sessionId, modelId),
-      getPermissionInterceptor: () => this.permissionInterceptor,
-      dispatchPermissionRoute: (requestId, optionId, note) => this.permissionRouter.dispatch(requestId, optionId, note),
-      resetEngineBgTasks: (s) => this.resetEngineBgTasks(s),
-      getOnSubagentApplyStatus: () => this.onSubagentApplyStatus,
-      getOnEngineIdleForCliUpdate: () => this.onEngineIdleForCliUpdate,
-    });
-    this.worktreeCoordinator = new SessionWorktreeCoordinator({
-      sessions: this.sessions,
-      settings: this.settings,
-      userDataDir: this.userDataDir,
-      trust: trustService,
-      worktree: worktreeService,
-      notify: (opts) => notifyWithSession(opts),
-      mapRootToWorktree,
-      mapWorktreeToRoot,
-      sharesWorktree,
-      uniqueWorktreeEntries,
-      isWorktreeError: (err): err is WorktreeError => err instanceof WorktreeError,
-      createWorktreeError: (code, message) => new WorktreeError(code, message),
-      messageStore: this.messageStore,
-      get changes() { return smRef.changes; },
-      dispatchingCount: this.dispatchingCount,
-      worktreeOpsBusy: this.worktreeOpsBusy,
-      rehomeTrimCache: this.rehomeTrimCache,
-      require: (sessionId) => this.require(sessionId),
-      policyOf: (meta) => this.policyOf(meta),
-      getMessages: (sessionId) => this.getMessages(sessionId),
-      currentModelFor: (sessionId) =>
-        this.runtimeSnaps.get(sessionId)?.models?.current || this.sessions.get(sessionId)?.meta.modelId || '',
-      isSessionBusy: (sessionId) => this.isSessionBusy(sessionId),
       dispatchingBegin: (sessionId) => this.dispatchingBegin(sessionId),
       dispatchingEnd: (sessionId) => this.dispatchingEnd(sessionId),
       pinEngineSessionCwd: (s) => this.pinEngineSessionCwd(s),
       retireAdapter: (s) => this.retireAdapter(s),
-      bumpAdapterEpoch: (s) => this.bumpAdapterEpoch(s),
-      cancelTurnRetry: (sessionId, reason, emit) => this.cancelTurnRetry(sessionId, reason, emit),
       prepareCwdRehome: (s, trailingNote, mergeNote) => this.prepareCwdRehome(s, trailingNote, mergeNote),
-      trackStarting: (s, p) => this.trackStarting(s, p),
       rehomeRuntime: (s, adapter) => this.rehomeRuntime(s, adapter),
-      replaySeedBudgetFor: (sessionId) => this.replaySeedBudgetFor(sessionId),
-      forward: (sessionId, event) => this.forward(sessionId, event),
-      persistMetas: () => this.persistMetas(),
-      appendSystemNote: (id, n) => this.appendSystemNote(id, n),
-    });
-    this.lifecycleOpsCoordinator = new SessionLifecycleOpsCoordinator({
-      sessions: this.sessions,
-      settings: this.settings,
-      userDataDir: this.userDataDir,
-      trust: trustService,
-      worktree: worktreeService,
-      createUntrustedWorkspaceError: (engine, cwd) => new UntrustedWorkspaceError(engine, cwd),
-      createWorktreeError: (code, message) => new WorktreeError(code, message),
-      mapRootToWorktree,
-      sharesWorktree,
-      supportsAgentPreset: (engine) => ENGINE_REGISTRY[engine]?.supportsAgentPreset === true,
-      retainTowerSessionHint,
-      messageStore: this.messageStore,
-      get changes() { return smRef.changes; },
-      usageRollbackLedger: this.usageRollbackLedger,
-      usageCheckpointLedger: this.usageCheckpointLedger,
-      usageLedger: this.usageLedger,
-      closingSessions: this.closingSessions,
-      closingInFlight: this.closingInFlight,
-      undoingSessions: this.undoingSessions,
-      compactingSessions: this.compactingSessions,
-      worktreeOpsBusy: this.worktreeOpsBusy,
-      retiredPromptMarks: this.retiredPromptMarks,
-      recoveredChangeSessions: this.recoveredChangeSessions,
-      queueCoordinator: this.queueCoordinator,
-      scanSettle: this.scanSettle,
-      getTarget: () => this.target,
-      require: (sessionId) => this.require(sessionId),
-      policyOf: (meta) => this.policyOf(meta),
-      effectiveWorkspaceRoots: (meta) => this.effectiveWorkspaceRoots(meta),
       makeScratchDir: (id) => this.makeScratchDir(id),
       forkWindowFor: (engine, modelId, persisted) => this.forkWindowFor(engine, modelId, persisted),
-      nativeHandover: (codec, dir, model, history, preset) =>
-        this.nativeHandover(codec, dir, model, history, preset),
-      startRuntime: (s) => this.startRuntime(s),
-      ensureRuntime: (s) => this.ensureRuntime(s),
-      trackStarting: (s, p) => this.trackStarting(s, p),
-      saveMessages: (sessionId, messages) => this.saveMessages(sessionId, messages),
-      appendSystemNote: (id, n) => this.appendSystemNote(id, n),
-      getMessages: (sessionId) => this.getMessages(sessionId),
-      messagesFile: (sessionId) => this.messagesFile(sessionId),
-      isDispatching: (sessionId) => this.isDispatching(sessionId),
-      raceActiveForHost: (sessionId) => this.raceActiveForHost(sessionId),
-      cancelTurnRetry: (sessionId, reason, emit) => this.cancelTurnRetry(sessionId, reason, emit),
-      checkpointInFlightUsage: (sessionId, adapter) => this.checkpointInFlightUsage(sessionId, adapter),
-      markRetiredEpoch: (s, epoch) => this.markRetiredEpoch(s, epoch),
-      bumpAdapterEpoch: (s) => this.bumpAdapterEpoch(s),
+      nativeHandover: (codec, dir, model, history, preset) => this.nativeHandover(codec, dir, model, history, preset),
       clearPendingSteerEcho: (sessionId) => this.clearPendingSteerEcho(sessionId),
       abortPendingDispatches: (sessionId) => this.abortPendingDispatches(sessionId),
       clearSubagentTranscriptCache: (sessionId) => this.clearSubagentTranscriptCache(sessionId),
-      flushBackgroundUsage: (...args) => this.flushBackgroundUsage(...args),
-      hasActiveDerived: (sessionId) => [...this.derivedActiveResolvers.values()].some((fn) => fn(sessionId)),
-      isHandovering: (sessionId) => this.agyRecovery.isHandovering(sessionId),
-      closeOrderingSession: (sessionId) => this.turnOrdering.closeSession(sessionId),
-      resetEngineBgTasks: (s) => this.resetEngineBgTasks(s),
-      releaseBuiltinMcpSession: (sessionId) => releaseBuiltinMcpSession(this.builtinMcpProviders.values(), sessionId),
-      emitLocal: (sessionId, event) => this.emitLocal(sessionId, event),
-      onSessionClosed: (sessionId) => {
-        this.eventRouter.domainEvents.emitSessionClosed(sessionId);
-        this.onSessionClosed?.(sessionId);
-      },
       pruneSubagentApplyPending: (sessionId) => this.pruneSubagentApplyPending(sessionId),
       onSessionDeletedState: (sessionId, deletedMeta) => this.onSessionDeletedState(sessionId, deletedMeta),
-      usageRows: (...args) => this.usageRows(...args),
-      dropUsageRowCacheEntry: (sessionId) => this.usageLedgerCoordinator.dropCacheEntry(sessionId),
-      dropSearchIndex: (sessionId) => this.dropSearchIndex(sessionId),
-      flushBatchNow: () => this.flushBatchNow(),
-      replaySeedBudgetForSync: (sessionId) => this.replaySeedBudgetForSync(sessionId),
-      queueSeedDocumentUpgrade: (sessionId, expectedSeed) => this.queueSeedDocumentUpgrade(sessionId, expectedSeed),
-      forward: (sessionId, event) => this.forward(sessionId, event),
-      notifyMetasChanged: () => this.notifyMetasChanged(),
-      persistMetas: () => this.persistMetas(),
+      forgetSessionRuntimeStateOnClose: (sessionId) => this.forgetSessionRuntimeStateOnClose(sessionId),
       prepareRaceContextHandover: (snapshot, engine, modelId, cwd, agentPreset) =>
         this.prepareRaceContextHandover(snapshot, engine, modelId, cwd, agentPreset),
-      forgetSessionRuntimeStateOnClose: (sessionId) => this.forgetSessionRuntimeStateOnClose(sessionId),
-      isCancelling: (id) => (this.steerCancelInFlight.get(id)?.refs ?? 0) > 0 || this.userStopPending.has(id),
-      resetSessionMetaOnUndo: (sessionId) => {
-        this.goalClocks.delete(sessionId);
-        if (this.goalStatus.delete(sessionId)) this.forward(sessionId, { type: 'goal.update', goal: null });
-        this.swarmCoordinator.onUndo(sessionId);
-      },
-      refreshSwarmSnapshot: (id, o) => this.refreshSwarmSnapshot(id, o),
     });
+
+    this.offProtocolIssue = assembled.offProtocolIssue;
+    this.turnClock = assembled.turnClock;
+    this.outbox = assembled.outbox;
+    this.queueCoordinator = assembled.queueCoordinator;
+    this.steerEcho = assembled.steerEcho;
+    this.usageLedger = assembled.usageLedger;
+    this.usageRollbackLedger = assembled.usageRollbackLedger;
+    this.usageCheckpointLedger = assembled.usageCheckpointLedger;
+    this.persistenceCoordinator = assembled.persistenceCoordinator;
+    this.usageLedgerCoordinator = assembled.usageLedgerCoordinator;
+    this.usageRuntimeCoordinator = assembled.usageRuntimeCoordinator;
+    this.eventRouter = assembled.eventRouter;
+    this.switchCoordinator = assembled.switchCoordinator;
+    this.promptCoordinator = assembled.promptCoordinator;
+    this.runtimeLifecycle = assembled.runtimeLifecycle;
+    this.subagentCoordinator = assembled.subagentCoordinator;
+    this.worktreeCoordinator = assembled.worktreeCoordinator;
+    this.lifecycleOpsCoordinator = assembled.lifecycleOpsCoordinator;
+    this.swarmCoordinator = assembled.swarmCoordinator;
+    this.shadowGuard = assembled.shadowGuard;
 
     this.loadPersistedMetas();
     this.offAgySlotInvalidated = this.agyRecovery.onSlotInvalidated((slot, reason) => {
@@ -1361,37 +771,13 @@ export class SessionManager {
     this.idleAdapterSweep = setInterval(() => {
       this.sweepIdleAdapters();
       this.evaluateLongSilenceInvariants();
-      // 常驻预算兜底（放在 sweepIdleAdapters 之外：它内部有 idle.length===0 早退，
-      // 而绝大多数无 adapter 的会话恰恰不在 idle 里 —— 放里面等于永不执行）。
-      // 用**收敛式**闸：读路径只淘汰干净会话后，脏会话全靠这里回收，而旧版
-      // 每 tick 只淘汰 1 个 → 积压可停留数百 MB～GB（审核主要项 M1）。
       void this.messageStore.enforceResidentCapFully().catch(() => undefined);
     }, this.ADAPTER_SWEEP_INTERVAL_MS);
     this.idleAdapterSweep.unref?.();
     this.usageCheckpointSweep = setInterval(() => this.sweepUsageCheckpoints(), this.USAGE_CHECKPOINT_SWEEP_MS);
     this.usageCheckpointSweep.unref?.();
-    // kimi 引擎原生信任桥（KAP REST）：trustService 统一卡口经此读写 kimi home
-    // 的 workspace-trust 记录（ACP 每次新进程启动读同一记录，两个通道一并覆盖）。
-    trustService.setKimiTrustBridge({
-      check: (cwd) => this.kimiTrustCheck(cwd),
-      confirm: (cwd) => this.kimiTrustConfirm(cwd),
-    });
+    trustService.setKimiTrustBridge(createKimiTrustBridge(this.kapHost));
     this.sweepWorktreeWorkspaceEntities();
-    // ShadowGit host 晚绑定；维护时复核会话目录可读。
-    this.shadowGuard = new ShadowGitGuard({
-      listSessions: () => [...this.sessions.values()].map((s) => ({ id: s.meta.id, cwd: s.meta.cwd })),
-      sessionCatalogReady: () => sessionCatalogReadyFromFile(this.metaFile),
-      forward: (sessionId, event) => this.forward(sessionId, event),
-      sweepShadow: (liveRoots, opts) => this.changes.sweepShadow(liveRoots, opts),
-      gcShadow: (root, keepSessionIds) => this.changes.gcShadow(root, keepSessionIds),
-      userDataDir: () => app.getPath('userData'),
-      emitShadowEvent: (ev) => shadowEventBus.emitEvent(ev),
-    });
-    // 影子 git 容量闸门：阈值同步 + 判拒会话公告（防整盘 cwd 把 userData 所在盘塞满）。
-    // settings 无订阅机制，阈值运行期改动最迟下次启动生效。
-    this.changes.setLimits(this.settings.get().shadowGit);
-    this.changes.onShadowRefused = (root, refusal) => this.shadowGuard.publishRefusal(root, refusal);
-    this.changes.onShadowRecovered = (root) => this.shadowGuard.clearRefusal(root);
   }
 
   /** 生命周期策略唯一入口：按 raceId/sidechat 改变语义的判断一律经此，禁止内联散落。
@@ -1420,42 +806,6 @@ export class SessionManager {
     return this.worktreeCoordinator.sweepOrphanedCheckouts();
   }
 
-  // ---------------------------------------------------------- workspaceTrust（kimi 桥）
-
-  private async kimiTrustApi<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
-    const home = kimiHomeDir();
-    const info = await this.kapHost.ensure(home);
-    const res = await fetch(`${info.origin}/api/v1${path}`, {
-      method,
-      headers: { authorization: `Bearer ${info.token}`, 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(10_000),
-    });
-    const env = (await res.json()) as { code: number; msg?: string; data?: T };
-    if (!res.ok || env.code !== 0) {
-      throw new Error(`KAP ${method} ${path} → ${res.status}/${env.code}${env.msg ? ` ${env.msg}` : ''}`);
-    }
-    return env.data as T;
-  }
-
-  private async kimiTrustCheck(cwd: string): Promise<boolean | undefined> {
-    const list = await this.kimiTrustApi<{ items?: Array<{ id: string; root: string }> }>('GET', '/workspaces');
-    const key = dirKey(cwd);
-    const hit = (list.items ?? []).find((w) => dirKey(w.root) === key);
-    // 未注册过的目录不可能有信任记录；check 不做注册副作用
-    if (!hit) return false;
-    const t = await this.kimiTrustApi<{ trusted: boolean }>('GET', `/workspaces/${encodeURIComponent(hit.id)}/trust`);
-    return !!t?.trusted;
-  }
-
-  private async kimiTrustConfirm(cwd: string): Promise<void> {
-    const key = dirKey(cwd);
-    const list = await this.kimiTrustApi<{ items?: Array<{ id: string; root: string }> }>('GET', '/workspaces');
-    const hit = (list.items ?? []).find((w) => dirKey(w.root) === key);
-    const id = hit?.id ?? (await this.kimiTrustApi<{ id: string }>('POST', '/workspaces', { root: cwd })).id;
-    await this.kimiTrustApi('POST', `/workspaces/${encodeURIComponent(id)}/trust`);
-  }
-
   /** Renderer webContents that receives engine events. */
   attach(target: WebContents): void {
     this.target = target;
@@ -1464,17 +814,11 @@ export class SessionManager {
   }
 
   private pushOutboxSnapshot(sessionId: string, items: QueuedMessage[]): void {
-    const t = this.target as (WebContents & { isDestroyed?: () => boolean }) | undefined;
-    if (!t || t.isDestroyed?.()) return;
-    t.send(IPC.outboxSnapshot, sessionId, items);
+    pushOutboxSnapshotToTarget(this.target, sessionId, items);
   }
 
   private pushAllOutboxSnapshots(): void {
-    const t = this.target as (WebContents & { isDestroyed?: () => boolean }) | undefined;
-    if (!t || t.isDestroyed?.()) return;
-    for (const [sessionId, items] of Object.entries(this.outbox.snapshot())) {
-      t.send(IPC.outboxSnapshot, sessionId, items);
-    }
+    pushAllOutboxSnapshotsToTarget(this.target, this.outbox.snapshot());
   }
 
   outboxSnapshot(): Record<string, QueuedMessage[]> {
@@ -1509,8 +853,8 @@ export class SessionManager {
     this.outbox.replaceAll(next);
   }
 
-  commandIdForTurn(sessionId: string, turnId: number): string | undefined {
-    const epoch = this.sessions.get(sessionId)?.adapterEpoch ?? 0;
+  commandIdForTurn(sessionId: string, turnId: number, producerEpoch?: number): string | undefined {
+    const epoch = producerEpoch ?? this.sessions.get(sessionId)?.adapterEpoch ?? 0;
     return this.commandCausality.commandIdForTurn(sessionId, epoch, turnId);
   }
 
@@ -1520,14 +864,9 @@ export class SessionManager {
 
   /** N 路内置 MCP 工具提供方（browser / computer / 未来通用 MCP 服务）；key 为 provider.id。 */
   private readonly builtinMcpProviders = new Map<string, BuiltinMcpProvider>();
-  /** 前缀路由式审批应答器（browser: / computer: / 宿主转发前缀，不进引擎）。 */
-  private readonly permissionRouter = new PermissionRouter();
-  private readonly subagentCancelHandlers = new Map<
-    string,
-    (subagentId: string, sessionId: string) => Promise<boolean> | boolean
-  >();
-  /** 遗留单槽审批应答拦截器（保持向后兼容，优先于前缀路由器或与其协同）。 */
-  private permissionInterceptor: PermissionHandler | undefined;
+  private get permissionRouter() { return this.derivedRegistry.permissionRouter; }
+  private get subagentCancelHandlers() { return this.derivedRegistry.subagentCancelHandlers; }
+  private get permissionInterceptor() { return this.derivedRegistry.permissionInterceptor; }
   /** 注册通用内置 MCP 提供方（按 provider.id 去重），返回取消函数。 */
   registerBuiltinMcpProvider(provider: BuiltinMcpProvider): () => void {
     this.builtinMcpProviders.set(provider.id, provider);
@@ -1546,17 +885,13 @@ export class SessionManager {
     else this.registerBuiltinMcpProvider(adaptLegacyToolProvider('computer', 'computer', provider, (ctx) => ctx.settings.computerUse));
   }
 
-  /** 按宿主会话查其发起的全部赛马的角色会话 id（sessionUsageCost 赛马归并用）。
-   *  注入而非直接依赖 RaceManager —— 依赖方向是 RaceManager → SessionManager，
-   *  反向直接引用会成环；index.ts 在两者都构造完成后装配。 */
-  private raceRoleSessionsOf: (parentSessionId: string) => string[] = () => [];
-  private readonly derivedSessionResolvers = new Map<string, (parentSessionId: string) => string[]>();
-  private readonly derivedUsageResolvers = new Map<string, (parentSessionId: string) => DerivedUsageSnapshot[]>();
-  private readonly derivedActiveResolvers = new Map<string, (parentSessionId: string) => boolean>();
-  private readonly derivedFamilyResolvers = new Map<string, () => SessionFamilyNode[]>();
+  private get raceRoleSessionsOf() { return this.derivedRegistry.raceRoleSessionsOf; }
+  private set raceRoleSessionsOf(fn: (parentSessionId: string) => string[]) {
+    this.derivedRegistry.raceRoleSessionsOf = fn;
+  }
 
   setRaceRoleSessionsResolver(resolver: (parentSessionId: string) => string[]): void {
-    this.raceRoleSessionsOf = resolver;
+    this.derivedRegistry.raceRoleSessionsOf = resolver;
   }
 
   /** 注册派生子会话解析器（用量归并到宿主对话总账），返回取消函数。 */
@@ -1564,10 +899,7 @@ export class SessionManager {
     kind: string,
     resolver: (parentSessionId: string) => string[],
   ): () => void {
-    this.derivedSessionResolvers.set(kind, resolver);
-    return () => {
-      if (this.derivedSessionResolvers.get(kind) === resolver) this.derivedSessionResolvers.delete(kind);
-    };
+    return this.derivedRegistry.registerDerivedSessionsResolver(kind, resolver);
   }
 
   /** 注册已删派生子会话的持久化用量快照提供者（子会话销毁后仍保留总账归并）。 */
@@ -1575,34 +907,22 @@ export class SessionManager {
     kind: string,
     resolver: (parentSessionId: string) => DerivedUsageSnapshot[],
   ): () => void {
-    this.derivedUsageResolvers.set(kind, resolver);
-    return () => {
-      if (this.derivedUsageResolvers.get(kind) === resolver) this.derivedUsageResolvers.delete(kind);
-    };
+    return this.derivedRegistry.registerDerivedUsageResolver(kind, resolver);
   }
 
   /** 注册宿主在途派生任务判定器（归档前拦截在跑子代理）。 */
   registerDerivedActiveResolver(kind: string, resolver: (parentSessionId: string) => boolean): () => void {
-    this.derivedActiveResolvers.set(kind, resolver);
-    return () => {
-      if (this.derivedActiveResolvers.get(kind) === resolver) this.derivedActiveResolvers.delete(kind);
-    };
+    return this.derivedRegistry.registerDerivedActiveResolver(kind, resolver);
   }
 
   /** 注册派生任务虚拟家族节点提供器（排序期冒泡，不改写宿主 updatedAt）。 */
   registerDerivedFamilyResolver(kind: string, resolver: () => SessionFamilyNode[]): () => void {
-    this.derivedFamilyResolvers.set(kind, resolver);
-    return () => {
-      if (this.derivedFamilyResolvers.get(kind) === resolver) this.derivedFamilyResolvers.delete(kind);
-    };
+    return this.derivedRegistry.registerDerivedFamilyResolver(kind, resolver);
   }
 
   /** 计算全量家族时间戳（真实会话 ∪ 派生虚拟节点，防遗漏已释放派生任务）。 */
   derivedFamilyTimestamps(metas: readonly SessionMeta[]): Map<string, number> {
-    if (this.derivedFamilyResolvers.size === 0) return computeFamilyTimestamps([...metas]);
-    const nodes: SessionFamilyNode[] = [...metas];
-    for (const resolve of this.derivedFamilyResolvers.values()) nodes.push(...resolve());
-    return computeFamilyTimestamps(nodes);
+    return this.derivedRegistry.derivedFamilyTimestamps(metas);
   }
 
   registerPermissionHandler(prefix: string, handler: PermissionHandler): () => void {
@@ -1613,40 +933,23 @@ export class SessionManager {
     prefix: string,
     handler: (subagentId: string, sessionId: string) => Promise<boolean> | boolean,
   ): () => void {
-    this.subagentCancelHandlers.set(prefix, handler);
-    return () => {
-      if (this.subagentCancelHandlers.get(prefix) === handler) {
-        this.subagentCancelHandlers.delete(prefix);
-      }
-    };
+    return this.derivedRegistry.registerSubagentCancelHandler(prefix, handler);
   }
 
   private dispatchHostSubagentCancel(subagentId: string, sessionId: string): Promise<boolean> | undefined {
-    for (const [prefix, handler] of this.subagentCancelHandlers) {
-      if (subagentId.startsWith(prefix)) {
-        return Promise.resolve(handler(subagentId, sessionId));
-      }
-    }
-    return undefined;
+    return this.derivedRegistry.dispatchHostSubagentCancel(subagentId, sessionId);
   }
 
-  /** 按 raceId 取赛马权威终局态（加载期收敛对齐赛马结果卡用）。
-   *  与 {@link setRaceRoleSessionsResolver} 同因注入：依赖方向是
-   *  RaceManager → SessionManager，反向直接引用会成环。惰性求值（每次收敛
-   *  现调），RaceManager 侧是纯内存查表，无额外读盘。 */
-  private raceById: (raceId: string) => RaceGroup | undefined = () => undefined;
+  private get raceById() { return this.derivedRegistry.raceById; }
 
   setRaceLookup(lookup: (raceId: string) => RaceGroup | undefined): void {
-    this.raceById = lookup;
+    this.derivedRegistry.raceById = lookup;
   }
 
-  /** 该会话名下是否有**进行中**的赛马（宿主归档闸口用）。同因注入：
-   *  依赖方向是 RaceManager → SessionManager，反向直接引用会成环。
-   *  惰性求值（每次归档现调），RaceManager 侧是纯内存查表。 */
-  private raceActiveForHost: (sessionId: string) => boolean = () => false;
+  private get raceActiveForHost() { return this.derivedRegistry.raceActiveForHost; }
 
   setRaceActiveResolver(resolver: (sessionId: string) => boolean): void {
-    this.raceActiveForHost = resolver;
+    this.derivedRegistry.raceActiveForHost = resolver;
   }
 
   /** 文档附件处理计划：nativeExtensions = 可直接走引擎原生通道的扩展名 */
@@ -1666,7 +969,7 @@ export class SessionManager {
   }
 
   setPermissionInterceptor(fn: PermissionHandler | undefined): void {
-    this.permissionInterceptor = fn;
+    this.derivedRegistry.permissionInterceptor = fn;
   }
 
   /** 全量会话列表（含 sidechat/赛马角色会话）。按家族时间戳降序：子分支的活动
@@ -1711,32 +1014,6 @@ export class SessionManager {
     return this.lifecycleOpsCoordinator.createRaceRole(req, snapshot);
   }
 
-  /** prompt 投递在途计数（同会话可能并发：cron 与用户同时发送等）——
-   *  0↔1 跳变时才推事件，防并发路数互相提前清除。 */
-  private readonly dispatchingCount = new Map<string, number>();
-
-  /** worktree 写操作（合流/迁移）占用中的会话——执行期 prompt/steer 拒绝、
-   *  cron 视忙排队、共享同一检出的其它会话写操作与提问同拒。防止 AI 回合
-   *  在检出里写文件撞上 cleanup 强删（未提交工作丢失），及双端同时触发的
-   *  重入（双重 cleanup/双重热重启）。 */
-  private readonly worktreeOpsBusy = new Set<string>();
-
-  /** 尚未真正交到引擎的投递取消控制器（sessionId → controllers）。
-   *  prompt 的引擎启动/斜杠路由展开/文档提取、steer 的文档提取都属于
-   *  「投递在途」——用户点输入框中止时这些阶段没有引擎回合可 interrupt，
-   *  必须由本表直接叫停；
-   *  一旦内容已发给 adapter（markPromptDispatched / steer 出口）即摘除，
-   *  交回 adapter.cancel 的回合中断路径。 */
-  private readonly pendingDispatchAborts = new Map<string, Set<AbortController>>();
-
-  /** 用户中止待盖章账本（sessionId）：cancel() 真正把中断发给 adapter 时记账，
-   *  该回合的 turn.ended 到达时统一打 userStopped 标记并消账。引擎未必把中止
-   *  收尾映射为 cancelled/interrupted（claude 在异步子代理挂起窗/注入回合被
-   *  interrupt 会按 end_turn/background 收尾），且手机端 RPC 中止不进渲染层
-   *  stopRequested 账本 —— 队列扣留必须以本盖章为准。turn.started 清陈旧账
-   * （空窗停止/回合已自然结束才记账的竞态），防误伤后续正常回合。 */
-  private readonly userStopPending = new Set<string>();
-
   private dispatchingBegin(sessionId: string): void {
     this.promptCoordinator.dispatchingBegin(sessionId);
   }
@@ -1744,12 +1021,6 @@ export class SessionManager {
   private dispatchingEnd(sessionId: string): void {
     this.promptCoordinator.dispatchingEnd(sessionId);
   }
-
-  /** 在途投递的**判别元数据**（ctrl → 这条投递是谁）：`aborting pending
-   *  dispatch(es)` 只记 count 时，排查「幽灵提问」只能靠 mark 时间戳反推是
-   *  哪条消息被中止（2026-10-01 实测：判定窗口仅 617ms）。带上 userMessageId
-   *  后，一次中止能直接点名到具体消息。 */
-  private readonly pendingDispatchMeta = new Map<AbortController, { userMessageId?: string; kind: 'prompt' | 'steer' | 'goal' }>();
 
   /** 叫停该会话所有「尚未交到引擎」的投递（prompt/steer 的转写期）；
    *  返回是否确有在途投递。 */
@@ -1958,19 +1229,6 @@ export class SessionManager {
     this.runtimeLifecycle.suspendAdapter(s, reason);
   }
 
-  /** 引擎 → 待生效的子代理配置变更（会话级：codex/omp）。
-   *  spawn 级配置（--config / -c agents.*）只在进程启动时读入，所以「让改动
-   *  生效」= 让当前进程结束：空闲时立即挂起（下次发送懒唤醒，原生续接不丢
-   *  上下文），在执行中则留着，等该引擎回到空闲再挂起。 */
-  private readonly subagentApplyPending = new Map<EngineId, Set<string>>();
-
-  /** 共享 server 引擎（opencode/kimi）的待生效标记：全局作用域，改一份影响该
-   *  引擎全部会话，所以要等**该引擎任一会话都不在跑**才允许重启 server。 */
-  private readonly sharedSubagentApplyPending = new Set<EngineId>();
-  /** 各引擎最近一次下发的证据档（ack = 引擎回执 / assumed = 只算已投递）。
-   *  由适配器的 subagents.update 事件写入（SSOT 在主进程），随 apply 状态一起推送。 */
-  private readonly subagentEvidence = new Map<EngineId, 'ack' | 'assumed'>();
-
   /** 标记子代理配置「待生效」。 */
   private markSubagentApplyPending(engine: EngineId, onlySessionId?: string): void {
     this.subagentCoordinator.markSubagentApplyPending(engine, onlySessionId);
@@ -1996,10 +1254,6 @@ export class SessionManager {
   private flushSubagentApplyPending(engine: EngineId): void {
     this.subagentCoordinator.flushSubagentApplyPending(engine);
   }
-
-  /** 生效进度推送出口（注册见 index.ts：同时转发渲染层与在线手机端）。
-   *  pending=0 表示该引擎已无待生效会话（已挂起 / 已重启 / 本就空闲）。 */
-  onSubagentApplyStatus: ((status: SubagentApplyStatus) => void) | undefined;
 
   /** 该引擎此刻是否「改得动但写不进对方进程」/「想清除但清不掉」： - `external`：kimi 复用用户自跑的 web 实例，且确实配了统一子代理模型 （inherit 时没有要写的东西，不算降级）。 */
   private subagentApplyDegradedFor(engine: EngineId): 'external' | 'residual' | undefined {
@@ -2107,28 +1361,14 @@ export class SessionManager {
     return this.switchCoordinator.fork(sessionId, opts);
   }
 
-  /**
-   * sidechat 分支初始化（**唯一真源**）：plan 隔离 + 引擎默认思考档。
-   *
-   * 桌面 `openSidechat` 与手机 `sidechat.open` 都只经 `fork({sidechat:true})`
-   * 建分支 —— 初始化必须在这里一次做完，两端只消费返回值。旧实现两处各抄一份
-   * （且手机端还是 fork 之后补写），新增引擎/默认档时必然漂移。
-   *
-   * @returns 生效后的 meta（planMode / effort 为最终值）。
-   */
   private async applySidechatDefaults(meta: SessionMeta): Promise<SessionMeta> {
-    // codex：分支以 plan 模式硬隔离（其余引擎的 guard/none 形态见 @shared/sidechat）。
-    // setPlanMode 内部按 planModeSupported 收敛并落盘，返回值即生效值。
-    if (sidechatIsolation(meta.engine) === 'plan') {
-      meta.planMode = await this.setPlanMode(meta.id, true);
-    }
-    // 分支思考档：本程序每引擎默认优先（与 create 同链）；未配置默认则沿用
-    // fork 继承的父会话已选档（不动 meta，走引擎默认解析链）。
-    const defaultEffort = this.settings.get().engineDefaults?.[meta.engine]?.effort;
-    if (defaultEffort) this.setEffort(meta.id, defaultEffort);
-    // 以会话表里的权威 meta 收口：将来 setPlanMode / setEffort 若改为返回新
-    // 对象，这里也不会把旧值漏给调用端。
-    return this.sessions.get(meta.id)?.meta ?? meta;
+    return applySidechatSessionDefaults({
+      meta,
+      settings: this.settings,
+      sessions: this.sessions,
+      setPlanMode: (id, active) => this.setPlanMode(id, active),
+      setEffort: (id, effort) => this.setEffort(id, effort),
+    });
   }
 
   /** “换引擎继续聊”入口：同会话同目标引擎的并发请求汇合到同一个 promise。 */
@@ -2270,9 +1510,6 @@ export class SessionManager {
   async continueTurn(sessionId: string): Promise<boolean> {
     return this.promptCoordinator.continueTurn(sessionId);
   }
-
-  /** 压缩在途的会话集（主进程权威，跨渲染层重挂载存活）。 */
-  private readonly compactingSessions = new Set<string>();
 
   /** 本会话 AI 编辑过的文件清单（含 +/- 与变更类型）。 */
   async changesList(sessionId: string): Promise<SessionChangeEntry[]> {
@@ -2446,131 +1683,35 @@ export class SessionManager {
 
   // ---------------------------------------------------------------- 塔（Tower）
 
-  /** 会话级塔快照缓存（进程内瞬态，不落盘）。
-   *  与影子 git 判拒同教训：**状态类数据必须有一条补拉通道**，否则切会话/
-   *  冷启动/重连后行条与看板丢失。 */
-  private readonly towerSnapshots = new Map<string, TowerSnapshot>();
-  /** 在途重读（单飞：塔一次动作可能连发多个 Tower* 结果，避免并发读盘风暴）。 */
-  private readonly towerSnapshotInFlight = new Map<string, Promise<TowerSnapshot>>();
-  /** 在途重读期间到达过「手动刷新」请求 —— 合并到那一次读盘上，但仍要推帧。
-   *  不这样做的话：用户点刷新的那一刻恰好有自动重读在飞（单飞把它吞掉），
-   *  推送就被去重逻辑吃掉，远端年龄不动（「点了没反应」）。 */
-  private readonly towerSnapshotForce = new Set<string>();
-
-  /** 当前引擎对话实例的塔快照（null = 从未读过 / 会话不存在）。渲染层行条与手机端
-   *  runtime 投影的同一真源。 */
   towerSnapshotFor(sessionId: string): TowerSnapshot | null {
-    return this.towerSnapshots.get(sessionId) ?? null;
+    return this.towerOps.snapshotFor(sessionId);
   }
 
-  /** 塔的实时在跑成员数（补拉用）。与 bg / shadowRefusal 同教训：**状态类数据必须
-   *  有补拉通道**，否则手机冷启动/重连后「N 在跑」显示 0，直到计数下次变化才修正
-   *  （而塔的成员可能整段运行期不再变化 —— 那就是持续的错误读数）。
-   *  真源是适配器台账，故走 adapter 的可选方法；无该面返回 undefined（不编造 0）。 */
   towerRunningFor(sessionId: string): number | undefined {
-    const rec = this.sessions.get(sessionId);
-    return asTowerable(rec?.adapter)?.towerRunningCount?.();
+    return this.towerOps.runningFor(sessionId);
   }
 
-  /** 塔基准分支候选（开塔弹层下拉的数据源）。
-   *
-   *  **只读**：不碰适配器、不碰引擎会话，只对该会话的 `cwd` 跑纯查询 git 子命令
-   *  （见 `towerBranches` 模块头注释）。故**无需 ensureRuntime** —— 开塔弹层要在
-   *  用户点开关之前就把候选摆出来，此时引擎进程可能还没起（拉起来只为读分支名
-   *  是纯粹的浪费，且会让弹层多等几秒）。
-   *
-   *  会话不存在时给 `error` 而不是空列表：谎报「这个仓库没有分支」会让用户去
-   *  查仓库，而真实原因是会话已经不在了。 */
   async towerBranchesFor(sessionId: string): Promise<TowerBranchList> {
-    const s = this.sessions.get(sessionId);
-    if (!s) return { ok: false, reason: 'error', current: null, branches: [] };
-    return readTowerBranches(s.meta.cwd);
+    return this.towerOps.branchesFor(sessionId);
   }
 
-  /** 读该当前引擎对话实例的塔收件箱（只读；见 `towerInbox` 模块头注释）。
-   *
-   *  **无需 ensureRuntime**（与 `towerBranchesFor` 同因）：纯读盘，不碰适配器、
-   *  不碰引擎会话 —— 用户点开收件箱时引擎可能还没起，拉起来只为读几个 md 是浪费。
-   *
-   *  会话不存在时给 `unreadable` 而不是空列表：谎报「没有消息」会让用户以为塔
-   *  什么都没收到，而真实原因是会话已经不在了。 */
   async towerInboxFor(sessionId: string): Promise<TowerInboxView> {
-    const s = this.sessions.get(sessionId);
-    if (!s) return { ok: false, reason: 'unreadable', messages: [], omitted: 0 };
-    return readTowerInbox(s.meta.cwd, s.meta.engineSessionId || undefined);
+    return this.towerOps.inboxFor(sessionId);
   }
 
-  /** 主动把在跑成员数推给渲染层（IPC 补拉通道调用；见 towerRunningFor 的注释）。 */
   pushTowerMemberCount(sessionId: string): void {
-    const running = this.towerRunningFor(sessionId);
-    if (running === undefined) return;
-    this.forward(sessionId, { type: 'tower.members', running, total: running });
+    this.towerOps.pushMemberCount(sessionId);
   }
 
-  /**
-   * 重读塔快照并推送（幂等、单飞、永不抛错）。
-   *
-   * 触发点：
-   *   · 会话水合 / 切会话（渲染层补拉走 towerSnapshotFor）
-   *   · `tower.update` 变 true
-   *   · **任意 `Tower*` 工具结果到达**（塔每次动作都会重写 state.json，而那个
-   *     调用我们已经看得见 —— 这就是免费的失效信号，不需要文件监听）
-   *   · 用户手动刷新（远端 `session.towerSnapshot`，见 `force`）
-   *
-   * `force` = 即使内容无实质变化也推一帧。**只有手动刷新该用它**：
-   * 自动触发点靠去重降噪，而手动刷新必须让消费端拿到新 `readAt` —— 远端没有
-   * IPC 返回值那种本地回写通道，不推帧就等于「用户点了刷新，年龄却不动」。
-   */
   async refreshTowerSnapshot(
     sessionId: string,
     opts?: { force?: boolean },
   ): Promise<TowerSnapshot | null> {
-    const s = this.sessions.get(sessionId);
-    if (!s) return null;
-    // 先登记再判单飞：在途期间到达的手动刷新也要兑现「必须推帧」。
-    if (opts?.force) this.towerSnapshotForce.add(sessionId);
-    const existing = this.towerSnapshotInFlight.get(sessionId);
-    if (existing) return existing;
-    // 实例身份必须拿引擎会话 id（session_<uuid>），不能用应用裸 uuid（F1 回归锚点）。
-    // 引擎尚未建会话时传 undefined，读取器返回 not-initialized，绝不读其他对话或旧共享塔。
-    const ownerId = s.meta.engineSessionId || undefined;
-    const run = readTowerSnapshot(s.meta.cwd, ownerId)
-      .catch((err): TowerSnapshot => {
-        log.warn('tower', 'snapshot read failed', { sessionId }, err instanceof Error ? err : undefined);
-        return {
-          status: 'unreadable',
-          missions: [],
-          roster: [],
-          reviewGate: [],
-          inboxCount: 0,
-          findingsCount: 0,
-          readAt: Date.now(),
-        };
-      })
-      .then((snap) => {
-        this.towerSnapshotInFlight.delete(sessionId);
-        // 取走并清除「手动刷新」登记（一次读盘只兑现一次）。
-        const force = this.towerSnapshotForce.delete(sessionId);
-        // 会话可能在读盘期间被删 —— 丢弃结果，不往已消失的会话推事件。
-        if (!this.sessions.has(sessionId)) return snap;
-        const prev = this.towerSnapshots.get(sessionId);
-        this.towerSnapshots.set(sessionId, snap);
-        // 只在**实质变化**时推送（readAt 每次都变，不能进比较）；
-        // 手动刷新例外 —— 它要的就是新 readAt（见方法的 `force` 说明）。
-        if (force || !prev || towerSnapshotChanged(prev, snap)) {
-          this.forward(sessionId, { type: 'tower.snapshot', snapshot: snap });
-        }
-        return snap;
-      });
-    this.towerSnapshotInFlight.set(sessionId, run);
-    return run;
+    return this.towerOps.refreshSnapshot(sessionId, opts);
   }
 
-  /** 会话删除时清缓存（防进程内无界增长 + 防 id 复用时串数据）。 */
   private dropTowerSnapshot(sessionId: string): void {
-    this.towerSnapshots.delete(sessionId);
-    this.towerSnapshotInFlight.delete(sessionId);
-    this.towerSnapshotForce.delete(sessionId);
+    this.towerOps.drop(sessionId);
   }
 
   async setModel(sessionId: string, modelId: string): Promise<void> {
@@ -2664,17 +1805,11 @@ export class SessionManager {
    * 会话 cwd —— 这两处是诊断帧里最常见的泄漏源。
    */
   private singleActiveSessionForEngine(engine: EngineId): string | undefined {
-    const matches = [...this.sessions.values()].filter((s) => s.adapter && s.meta.engine === engine);
-    return matches.length === 1 ? matches[0]!.meta.id : undefined;
+    return singleActiveSessionIdForEngine(this.sessions, engine);
   }
 
   private evaluateLongSilenceInvariants(): void {
-    const now = Date.now();
-    for (const s of this.sessions.values()) {
-      if (!s.adapter || s.meta.status !== 'idle') continue;
-      if (now - s.adapterLastUsedAt < 10 * 60_000) continue;
-      this.turnInvariants.evaluateSilentFinalize(s.meta.id, s.meta.engine);
-    }
+    evaluateLongSilenceInvariantsForSessions(this.sessions, this.turnInvariants, this.nowMs());
   }
 
   private runtimeWireRecorderFor(meta: SessionMeta): RuntimeWireRecorder | undefined {
@@ -2806,7 +1941,7 @@ export class SessionManager {
   }
 
   readonly outbox: OutboxStore;
-  readonly commandCausality = new CommandCausalityTracker();
+  readonly commandCausality = new CommandCausalityTracker(() => this.nowMs(), () => this.nextId());
   private readonly queueCoordinator: SessionQueueCoordinator;
 
   /** 手机端在会话忙碌时排队（session.enqueue RPC）：折进渲染层同一 outbox FIFO */
@@ -2986,73 +2121,33 @@ export class SessionManager {
     return this.worktreeCoordinator.worktreeMigrate(req);
   }
 
-  /** 会话级系统公告落账（system 消息追加，不入回合统计）+ 同步渲染层内存
-   *  （markPlanImplemented 同模式：直写磁盘不通知的话，打开中的会话看不到这条
-   *  公告，且渲染层下一次防抖落盘会用旧内存把磁盘上的公告盖掉）。 */
-  /** 系统公告统一投递：主进程权威库落账 + 回声同步渲染层视图（按 id 去重）。
-   *  替代旧「渲染层本地插入 + 防抖落盘」——渲染层健康状况不再影响公告落盘。 */
-  private deliverSessionSystemNote(sessionId: string, note: UnifiedMessage): void {
-    this.messageStore.append(sessionId, note);
-    this.messageStore.flush(sessionId);
-    this.forward(sessionId, { type: 'session.noteAppended', message: note });
-  }
-
-  /** Goal 完成公告：构建系统消息；回合在跑则暂存（turn.ended 补插，公告排在
-   *  最终输出之后），空闲立即投递。仅「本地经历过进行中」的 goal 才公告
-   *  （wasActive 口径与桌面通知一致）。 */
-  private announceGoalDone(sessionId: string, objective: string, timeUsedSeconds: number): void {
-    const lang = this.settings.get().language === 'en' ? 'en' : 'zh';
-    const doneMsg: UnifiedMessage = {
-      kind: 'system',
-      id: randomUUID(),
-      turnId: -1,
-      text:
-        lang === 'zh'
-          ? `🎯 Goal「${objective}」执行完成 · 用时 ${formatGoalDuration(timeUsedSeconds, 'zh')}`
-          : `🎯 Goal "${objective}" completed · took ${formatGoalDuration(timeUsedSeconds, 'en')}`,
-      createdAt: Date.now(),
+  private get noticeOpsHost() {
+    return {
+      sessions: this.sessions,
+      settings: this.settings,
+      messageStore: this.messageStore,
+      pendingGoalDoneMsg: this.pendingGoalDoneMsg,
+      bgNoticeBuf: this.bgNoticeBuf,
+      forward: (sessionId: string, event: EngineEvent) => this.forward(sessionId, event),
+      nowMs: () => this.nowMs(),
+      nextId: () => this.nextId(),
     };
-    const status = this.sessions.get(sessionId)?.meta.status;
-    if (status === 'running' || status === 'awaiting') {
-      this.pendingGoalDoneMsg.set(sessionId, doneMsg);
-      return;
-    }
-    this.deliverSessionSystemNote(sessionId, doneMsg);
   }
 
-  /** 后台任务完成收进合并窗（同轮多条到点合成一条公告）。 */
+  private deliverSessionSystemNote(sessionId: string, note: UnifiedMessage): void {
+    deliverSystemNoteMessage(this.noticeOpsHost, sessionId, note);
+  }
+
+  private announceGoalDone(sessionId: string, objective: string, timeUsedSeconds: number): void {
+    deliverGoalDoneNotice(this.noticeOpsHost, sessionId, objective, timeUsedSeconds);
+  }
+
   private queueBgNotice(sessionId: string, name?: string): void {
-    const prev = this.bgNoticeBuf.get(sessionId);
-    if (prev) clearTimeout(prev.timer);
-    const names = [...(prev?.names ?? []), ...(name ? [name] : [])];
-    const count = (prev?.count ?? 0) + 1;
-    const timer = setTimeout(() => this.flushBgNotice(sessionId), 1200);
-    timer.unref?.();
-    this.bgNoticeBuf.set(sessionId, { names, count, timer });
+    queueSessionBgNotice(this.noticeOpsHost, sessionId, name);
   }
 
-  /** 兑现合并窗口：按条数与有无任务名选文案（四键文案与桌面 shell.ts 同文 ——
-   *  落盘 text 是回退；双端 UI 按结构化 notice 载荷以本端 locale 重渲染）。 */
   private flushBgNotice(sessionId: string): void {
-    const buf = this.bgNoticeBuf.get(sessionId);
-    if (!buf) return;
-    clearTimeout(buf.timer);
-    this.bgNoticeBuf.delete(sessionId);
-    if (!this.sessions.has(sessionId)) return; // 会话已删：不投递（防 ghost）
-    const lang = this.settings.get().language === 'en' ? 'en' : 'zh';
-    const r = bgNoticeRender({ names: buf.names, count: buf.count }, bgNoticeSeparator(lang));
-    const text =
-      lang === 'zh'
-        ? r.key === 'bgNoticeDone' ? `后台任务已完成：${r.params.name}，结果将在本轮结束后自动接续。`
-          : r.key === 'bgNoticeDoneUnnamed' ? '后台任务已完成，结果将在本轮结束后自动接续。'
-          : r.key === 'bgNoticeDoneMany' ? `后台任务已完成：${r.params.names}（共 ${r.params.count} 个），结果将在本轮结束后自动接续。`
-          : `${r.params.count} 个后台任务已完成，结果将在本轮结束后自动接续。`
-        : r.key === 'bgNoticeDone' ? `Background task finished: ${r.params.name}; its result will continue in a follow-up turn.`
-          : r.key === 'bgNoticeDoneUnnamed' ? 'Background task finished; its result will continue in a follow-up turn.'
-          : r.key === 'bgNoticeDoneMany' ? `Background tasks finished: ${r.params.names} (${r.params.count} total); their results will continue in a follow-up turn.`
-          : `${r.params.count} background tasks finished; their results will continue in a follow-up turn.`;
-    const notice: BgDoneNotice = { type: 'bgDone', names: buf.names.slice(0, BG_NOTICE_MAX_NAMES), count: buf.count };
-    this.deliverSessionSystemNote(sessionId, { kind: 'system', id: randomUUID(), turnId: -1, text, notice, createdAt: Date.now() });
+    flushSessionBgNotice(this.noticeOpsHost, sessionId);
   }
 
   private async appendSystemNote(sessionId: string, note: UnifiedMessage): Promise<void> {
@@ -3086,21 +2181,17 @@ export class SessionManager {
    *  落盘 + noteAppended 回声，手机端经 remoteService invalidate 重拉可见。 */
   async appendSystemText(sessionId: string, text: string): Promise<void> {
     const s = this.require(sessionId);
-    const note: UnifiedMessage = { kind: 'system', id: randomUUID(), turnId: -1, text, createdAt: Date.now() };
-    await this.appendSystemNote(s.meta.id, note);
+    await appendSessionSystemText(this.noticeOpsHost, s.meta.id, text);
   }
 
   private seedUsageOnStart(s: LiveSession, startupFacts?: MessageStartupFacts): Promise<void> {
-    return runUsageSeedOnStart({
-      getContextWindow: () => s.meta.contextWindow,
-      getBranchSeedTokens: () => s.meta.branchSeedTokens,
-      getSnapshot: () => this.lastUsageSnapshot.get(s.meta.id),
-      isCurrent: () => this.sessions.get(s.meta.id) === s,
-      getRuntimeGen: () => s.runtimeGen,
-      findLastMessage: (accept) => startupFacts
-        ? Promise.resolve(startupFacts.message)
-        : this.messageStore.readStartupFactsAsync(s.meta.id, accept).then((facts) => facts.message),
-      emit: (used, size) => this.onEngineEvent(s.meta.id, { type: 'usage.update', used, size, origin: 'resume-seed' }),
+    return seedSessionUsageOnStart({
+      session: s,
+      startupFacts,
+      lastUsageSnapshot: this.lastUsageSnapshot,
+      sessions: this.sessions,
+      messageStore: this.messageStore,
+      onEvent: (id, ev) => this.onEngineEvent(id, ev),
     });
   }
 
@@ -3333,60 +2424,8 @@ export class SessionManager {
   async disposeAll(): Promise<void> {
     this.offProtocolIssue();
     await this.runtimeLifecycle.disposeAll();
-    this.persistenceCoordinator.clearAll();
-    this.usageLedgerCoordinator.clearAll();
-    this.eventRouter.clearAll();
-    this.steerEcho.clearAll();
-    this.queueCoordinator.clearAll();
-    this.outbox.dispose();
-    this.commandCausality.clearAll();
-    this.clearBgNoticeTimers();
-    this.clearDeferredRealizeTimers();
-    this.pendingGoalDoneMsg.clear();
-    this.goalDispatchInFlight.clear();
-    this.goalStatus.clear();
-    this.goalClocks.clear();
-    this.deferredCompletion.clear();
-    this.retiredPromptMarks.clear();
-    this.pendingDispatchAborts.clear();
-    this.pendingDispatchMeta.clear();
-    this.userStopPending.clear();
-    this.steerCancelInFlight.clear();
-    this.recoveredChangeSessions.clear();
-    this.compactingSessions.clear();
-    this.forkEngineInflight.clear();
-    this.worktreeOpsBusy.clear();
-    this.dispatchingCount.clear();
-    this.turnText.clear();
-    this.turnOpen.clear();
-    this.turnFresh.clear();
-    this.turnFallback.clear();
-    this.turnPlanDoc.clear();
-    this.turnOutputDuration.clear();
-    this.turnIdBase.clear();
-    this.maxSessionTurnId.clear();
-    this.bgFlushTs.clear();
-    this.liveSnippets.clear();
-    this.scanSettle.clear();
-    this.lastUsageSnapshot.clear();
-    this.usageSeedCache.clear();
-    this.rehomeTrimCache.clear();
-    this.seedPreserve.clear();
-    this.seedErroredTurns.clear();
-    this.seedInflight.clear();
-    this.foldPrevPlanMode.clear();
-    this.runtimeSnaps.clear();
-    this.towerSnapshots.clear();
-    this.towerSnapshotInFlight.clear();
-    this.towerSnapshotForce.clear();
-    this.swarmCoordinator.clearAll();
-    this.subagentApplyPending.clear();
-    this.sharedSubagentApplyPending.clear();
-    this.subagentEvidence.clear();
-    this.closingSessions.clear();
-    this.closingInFlight.clear();
-    this.adapterDisposals.clear();
-    this.undoingSessions.clear();
+    this.towerOps.clearAll();
+    disposeAllManagerState(this.lifecycleResetHost);
     this.runtimeWireRecorders.clear();
   }
 
@@ -3405,8 +2444,15 @@ export class SessionManager {
    *  本适配器的 sink 绑定这个号，之后会话只要推进 epoch（close/rehome/suspend/
    *  CLI 升级/engine-exited），它的任何帧都会在 onEngineEvent 入口被丢弃。 */
   private async buildAdapter(meta: SessionMeta, resumeSessionId?: string, startupFacts?: MessageStartupFacts, adapterEpoch = 0): Promise<FacetedEngineAdapter> {
-    const settings = this.settings.get();
     const sink = this.adapterEventSink(meta.id, adapterEpoch);
+    if (this.options.adapterFactory) {
+      const injected = await this.options.adapterFactory(meta.engine, meta.id, { meta, sink, resumeSessionId, startupFacts, adapterEpoch });
+      asSteerBoundaryNotifying(injected)?.setSteerBoundaryListener(() => {
+        if ((this.sessions.get(meta.id)?.adapterEpoch ?? 0) === adapterEpoch) this.turnOrdering.noteSteerBoundary(meta.id);
+      });
+      return injected;
+    }
+    const settings = this.settings.get();
     const extraRoots = this.extraRootsOf(meta.id);
     const builtinMcp = collectBuiltinMcp(this.builtinMcpProviders.values(), {
       sessionId: meta.id,
@@ -3529,30 +2575,20 @@ export class SessionManager {
   /** 宿主服务受控事件注入白名单口（不经 adapterEpoch/withSessionTurnId/turnOrdering）。
    *  仅放行 tool.upsert / permission.request|resolved / background.task.*，关闭状态拒收。 */
   injectHostEvent(sessionId: string, event: EngineEvent): boolean {
-    if (this.shuttingDown) return false;
-    const s = this.sessions.get(sessionId);
-    if (!s || (s.meta.status === 'closed' && !this.agyRecovery.isHandovering(sessionId))) return false;
-    const verdict = classifyHostEvent(
+    return injectSessionHostEvent({
+      sessionId,
       event,
-      (taskId) => this.backgroundTasksSnapshot(sessionId)?.tasks.some((t) => t.id === taskId && t.owner === 'host') === true,
-    );
-    if (verdict.kind === 'background') {
-      this.bgTasksFor(sessionId)?.applyEvent(event as BackgroundTaskEngineEvent);
-      return true;
-    }
-    if (verdict.kind === 'reject') {
-      if (verdict.unsupportedType) {
-        log.warn('session', 'injectHostEvent rejected unsupported event type', { sessionId, type: event.type });
-      }
-      return false;
-    }
-    this.maybeNotify(s.meta, event);
-    this.emitLocal(sessionId, event);
-    this.forward(sessionId, event);
-    if (!this.turnOpen.has(sessionId)) {
-      this.messageStore.flush(sessionId);
-    }
-    return true;
+      shuttingDown: this.shuttingDown,
+      sessions: this.sessions,
+      isHandovering: (id) => this.agyRecovery.isHandovering(id),
+      backgroundTasksSnapshot: (id) => this.backgroundTasksSnapshot(id),
+      bgTasksFor: (id) => this.bgTasksFor(id),
+      turnOpen: this.turnOpen,
+      messageStore: this.messageStore,
+      maybeNotify: (meta, ev) => this.maybeNotify(meta, ev),
+      emitLocal: (id, ev) => this.emitLocal(id, ev),
+      forward: (id, ev) => this.forward(id, ev),
+    });
   }
 
   private onEngineEvent(sessionId: string, event: EngineEvent, adapterEpoch?: number): void {
@@ -3652,6 +2688,15 @@ export class SessionManager {
     return m ? { engine: m.engine, engineSessionId: m.engineSessionId } : undefined;
   }
 
+  adapterEpochOf(sessionId: string): number {
+    return this.sessions.get(sessionId)?.adapterEpoch ?? 0;
+  }
+
+  turnSettlementProfileFor(sessionId: string, engineVersion?: string): TurnSettlementKernelProfile | undefined {
+    const s = this.sessions.get(sessionId);
+    return s ? resolvePluginProtocolProfile(s.meta.engine, engineVersion)?.turnSettlement : undefined;
+  }
+
   /** 赛马费用估算用的会话模型名（用户选择值，可能为 claude 别名槽位，
    *  调用方须经 SessionManager.normalizeModelName 归一）；会话不存在 → undefined。 */
   sessionModelOf(sessionId: string): string | undefined {
@@ -3669,17 +2714,9 @@ export class SessionManager {
     return s;
   }
 
-  /** 刷新该会话自身的 updatedAt 后落盘 —— 仅限真实对话活动（prompt 派发、
-   *  回合开跑/结束）调用；置顶/锁定/归档/已读/重命名/模型/思考/权限/工作区/
-   *  切引擎等展示态与配置操作一律直接 persistMetas()，绝不刷「最近活动时间」。
-   *  只刷本体：fork / 切引擎子分支的活动不再沿 parentId 链物理改写祖先的
-   *  updatedAt —— 「最近活动时间」属于真实发生对话的那个会话，父卡片不该
-   *  显示「刚刚」（旧实现整链覆写导致父卡时间失真并顶到「已完成」列首）。
-   *  排序期的家族冒泡（computeFamilyTimestamps，list() / search() / 托盘）
-   *  负责让有新进展的分支所在整棵树浮到顶层，父级自身时间保持真实。
-   *  渲染层 chatStore 同规则镜像。 */
+  /** 刷新该会话自身的 updatedAt 后落盘（排序期家族冒泡由 computeFamilyTimestamps 承载）。 */
   private touch(meta: SessionMeta): void {
-    meta.updatedAt = Date.now();
+    meta.updatedAt = this.nowMs();
     this.persistMetas();
   }
 
@@ -3717,13 +2754,7 @@ export class SessionManager {
 
   persistMetasNow(): Promise<void> {
     const file = this.metaFile;
-    const run = async (): Promise<void> => {
-      try {
-        await writeJsonAtomic(file, this.list());
-      } catch (err) {
-        log.error('session', 'persist sessions.json failed', { count: this.sessions.size }, err);
-      }
-    };
+    const run = (): Promise<void> => writeSessionsAtomically(file, this.list());
     const next = this.metaWriteChain.then(run, run);
     this.metaWriteChain = next;
     next.finally(() => this.emitMetasChanged()).catch(() => {});
@@ -3738,121 +2769,53 @@ export class SessionManager {
     return this.runtimeSnaps.get(sessionId)?.models;
   }
 
+  private get lifecycleResetHost() {
+    const sm = this;
+    return {
+      ...sm.smState,
+      turnInvariants: sm.turnInvariants,
+      turnClock: sm.turnClock,
+      eventRouter: sm.eventRouter,
+      flightRecorder: sm.flightRecorder,
+      changes: sm.changes,
+      persistenceCoordinator: sm.persistenceCoordinator,
+      usageLedgerCoordinator: sm.usageLedgerCoordinator,
+      steerEcho: sm.steerEcho,
+      queueCoordinator: sm.queueCoordinator,
+      outbox: sm.outbox,
+      commandCausality: sm.commandCausality,
+      removeSessionArtifacts: (meta: SessionMeta) => sm.removeSessionArtifacts(meta),
+      dropTowerSnapshot: (sessionId: string) => sm.dropTowerSnapshot(sessionId),
+      dropSwarmSnapshot: (sessionId: string) => sm.swarmCoordinator.drop(sessionId),
+      clearSwarm: () => sm.swarmCoordinator.clearAll(),
+      getIdleAdapterSweep: () => sm.idleAdapterSweep,
+      setIdleAdapterSweep: (timer: ReturnType<typeof setInterval> | null) => { sm.idleAdapterSweep = timer; },
+      getUsageCheckpointSweep: () => sm.usageCheckpointSweep,
+      setUsageCheckpointSweep: (timer: ReturnType<typeof setInterval> | null) => { sm.usageCheckpointSweep = timer; },
+      getPersistMetasTimer: () => sm.persistMetasTimer,
+      setPersistMetasTimer: (timer: ReturnType<typeof setTimeout> | null) => { sm.persistMetasTimer = timer; },
+    };
+  }
+
   private clearBgNoticeTimers(sessionId?: string): void {
-    if (sessionId !== undefined) {
-      const entry = this.bgNoticeBuf.get(sessionId);
-      if (entry) {
-        clearTimeout(entry.timer);
-        this.bgNoticeBuf.delete(sessionId);
-      }
-      return;
-    }
-    for (const entry of this.bgNoticeBuf.values()) clearTimeout(entry.timer);
-    this.bgNoticeBuf.clear();
+    clearBgNoticeTimerEntries(this.bgNoticeBuf, sessionId);
   }
 
   private clearDeferredRealizeTimers(sessionId?: string): void {
-    if (sessionId !== undefined) {
-      const timer = this.deferredRealizeTimers.get(sessionId);
-      if (timer) {
-        clearTimeout(timer);
-        this.deferredRealizeTimers.delete(sessionId);
-      }
-      return;
-    }
-    for (const timer of this.deferredRealizeTimers.values()) clearTimeout(timer);
-    this.deferredRealizeTimers.clear();
+    clearDeferredRealizeTimerEntries(this.deferredRealizeTimers, sessionId);
   }
 
   private forgetSessionRuntimeStateOnClose(sessionId: string): void {
-    this.turnInvariants.evaluateSilentFinalize(sessionId, this.sessions.get(sessionId)?.meta.engine);
-    this.turnInvariants.reset(sessionId);
-    this.inFlightTurn.delete(sessionId);
-    this.turnOpen.delete(sessionId);
-    this.liveSnippets.delete(sessionId);
-    this.turnText.delete(sessionId);
-    this.turnClock.forgetSession(sessionId);
-    this.turnError.delete(sessionId);
-    this.userStopPending.delete(sessionId);
-    this.foldPrevPlanMode.delete(sessionId);
-    this.deferredCompletion.delete(sessionId);
-    this.pendingGoalDoneMsg.delete(sessionId);
-    this.eventRouter.forgetRuntimeFold(sessionId);
-    this.clearBgNoticeTimers(sessionId);
+    resetSessionCloseState(this.lifecycleResetHost, sessionId);
   }
 
   private onSessionDeletedState(sessionId: string, deletedMeta: SessionMeta): void {
-    this.turnInvariants.evaluateSilentFinalize(sessionId, deletedMeta.engine);
-    this.flightRecorder.forgetSession(sessionId);
+    resetSessionDeleteState(this.lifecycleResetHost, sessionId, deletedMeta);
     this.runtimeWireRecorders.delete(sessionId);
-    this.turnClock.forgetSession(sessionId);
-    this.turnInvariants.forget(sessionId);
-    this.goalStatus.delete(sessionId);
-    this.goalClocks.delete(sessionId);
-    this.goalDispatchInFlight.delete(sessionId);
-    this.pendingGoalDoneMsg.delete(sessionId);
-    this.clearBgNoticeTimers(sessionId);
-    this.handoverReceipts.delete(sessionId);
-    this.changes.clear(sessionId);
-    this.removeSessionArtifacts(deletedMeta);
-    this.eventRouter.forgetSession(sessionId);
-    this.turnText.delete(sessionId);
-    this.turnFallback.delete(sessionId);
-    this.turnPlanDoc.delete(sessionId);
-    this.turnFresh.delete(sessionId);
-    this.lastUsageSnapshot.delete(sessionId);
-    this.usageSeedCache.delete(sessionId);
-    this.rehomeTrimCache.delete(sessionId);
-    this.liveSnippets.delete(sessionId);
-    this.turnOpen.delete(sessionId);
-    this.inFlightTurn.delete(sessionId);
-    this.turnOutputDuration.delete(sessionId);
-    this.turnIdBase.delete(sessionId);
-    this.maxSessionTurnId.delete(sessionId);
-    this.bgFlushTs.delete(sessionId);
-    this.deferredCompletion.delete(sessionId);
-    this.clearDeferredRealizeTimers(sessionId);
-    this.retiredPromptMarks.delete(sessionId);
-    this.pendingDispatchAborts.delete(sessionId);
-    this.userStopPending.delete(sessionId);
-    this.recoveredChangeSessions.delete(sessionId);
-    this.foldPrevPlanMode.delete(sessionId);
-    this.scanSettle.delete(sessionId);
-    this.turnError.delete(sessionId);
-    const retryChain = this.retryChains.get(sessionId);
-    if (retryChain) {
-      retryChain.dispose();
-      this.retryChains.delete(sessionId);
-    }
-    this.retryPromptMarkers.delete(sessionId);
-    const steerPrefix = `${sessionId}\u0000`;
-    for (const k of [...this.steerCancelInFlight.keys()]) {
-      if (k.startsWith(steerPrefix)) this.steerCancelInFlight.delete(k);
-    }
-    this.seedPreserve.delete(sessionId);
-    this.seedErroredTurns.delete(sessionId);
-    this.seedInflight.delete(sessionId);
-    this.dropTowerSnapshot(sessionId);
-    this.swarmCoordinator.drop(sessionId);
-    this.runtimeSnaps.delete(sessionId);
   }
 
   private clearBackgroundTimers(): void {
-    if (this.idleAdapterSweep) {
-      clearInterval(this.idleAdapterSweep);
-      this.idleAdapterSweep = null;
-    }
-    if (this.usageCheckpointSweep) {
-      clearInterval(this.usageCheckpointSweep);
-      this.usageCheckpointSweep = null;
-    }
-    this.usageLedgerCoordinator.disposeTimers();
-    this.clearDeferredRealizeTimers();
-    this.clearBgNoticeTimers();
-    if (this.persistMetasTimer) {
-      clearTimeout(this.persistMetasTimer);
-      this.persistMetasTimer = null;
-    }
+    clearManagerBackgroundTimers(this.lifecycleResetHost);
   }
 
 

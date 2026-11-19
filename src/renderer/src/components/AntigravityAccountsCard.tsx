@@ -4,6 +4,7 @@ import { Check, LogOut, MoreHorizontal, Plus, RefreshCw, Trash2 } from 'lucide-r
 import {
   antigravityAccountQuotaSummary,
   antigravityAccountRowActions,
+  antigravityDisplayQuota,
   antigravityLoginInProgress,
   antigravityMultiAccountSupported,
   antigravityVisibleAccounts,
@@ -13,16 +14,23 @@ import {
   type AntigravityQuotaChannel,
   type AntigravityQuotaTone,
 } from '@shared/antigravity';
+import { timeAgo } from '@shared/format';
 
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useT } from '../i18n';
 import { copyText } from '../lib/clipboard';
+import { useChatStore } from '../store/chatStore';
 import { showToast } from '../store/toastStore';
 import { BrandSpinner } from './brand';
 import PopoverSurface from './PopoverSurface';
 import { SettingGroup } from './SettingRow';
 import { Tip } from './Tip';
+import {
+  readDesktopAntigravityPool,
+  subscribeDesktopAntigravityPool,
+  writeDesktopAntigravityPool,
+} from './UsageQuota';
 
 type AuthDrafts = Partial<Record<AntigravityAccountSlotId, string>>;
 
@@ -125,8 +133,10 @@ export function AntigravityAccountsCard({
   onPoolChange?: (pool: AntigravityAccountPoolSnapshot | undefined) => void;
 } = {}): JSX.Element {
   const t = useT();
-  const [pool, setPool] = useState<AntigravityAccountPoolSnapshot>();
+  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  const [pool, setPool] = useState<AntigravityAccountPoolSnapshot | undefined>(() => readDesktopAntigravityPool());
   const [busy, setBusy] = useState<string>();
+  const [refreshingSlot, setRefreshingSlot] = useState<AntigravityAccountSlotId>();
   const [error, setError] = useState<string>();
   const [loginSlot, setLoginSlot] = useState<AntigravityAccountSlotId>();
   const [logoutSlot, setLogoutSlot] = useState<AntigravityAccountSlotId>();
@@ -136,6 +146,12 @@ export function AntigravityAccountsCard({
   const api = window.cyberslots;
   const onPoolChangeRef = useRef(onPoolChange);
   onPoolChangeRef.current = onPoolChange;
+
+  useEffect(() => {
+    const cached = readDesktopAntigravityPool();
+    if (cached) setPool(cached);
+    return subscribeDesktopAntigravityPool(setPool);
+  }, []);
 
   useEffect(() => {
     onPoolChangeRef.current?.(pool);
@@ -149,11 +165,26 @@ export function AntigravityAccountsCard({
     setBusy('refresh');
     setError(undefined);
     try {
-      setPool(await api.antigravityAccountsGet(force));
+      const next = await api.antigravityAccountsGet(force);
+      setPool(writeDesktopAntigravityPool(next));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(undefined);
+    }
+  }, [api]);
+
+  const refreshSingleSlot = useCallback(async (slot: AntigravityAccountSlotId): Promise<void> => {
+    if (typeof api.antigravityAccountRefresh !== 'function') return;
+    setRefreshingSlot(slot);
+    setError(undefined);
+    try {
+      const next = await api.antigravityAccountRefresh(slot);
+      setPool(writeDesktopAntigravityPool(next));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setRefreshingSlot((cur) => (cur === slot ? undefined : cur));
     }
   }, [api]);
 
@@ -169,7 +200,7 @@ export function AntigravityAccountsCard({
     const poll = async (): Promise<void> => {
       const next = await api.antigravityAccountsGet(false).catch(() => undefined);
       if (!next || cancelled) return;
-      setPool(next);
+      setPool(writeDesktopAntigravityPool(next));
       if (next.accounts.some((account) => account.login && account.login.status !== 'ready' && account.login.status !== 'error')) timer = setTimeout(() => void poll(), 1500);
     };
     timer = setTimeout(() => void poll(), 1500);
@@ -195,7 +226,9 @@ export function AntigravityAccountsCard({
       void api
         .antigravityAccountsGet(false)
         .then((next) => {
-          if (!cancelled) setPool(next);
+          if (!cancelled) {
+            setPool(writeDesktopAntigravityPool(next));
+          }
         })
         .catch(() => undefined);
     }, 1500);
@@ -210,7 +243,8 @@ export function AntigravityAccountsCard({
     setError(undefined);
     setMenuSlot(undefined);
     try {
-      setPool(await action());
+      const next = await action();
+      setPool(writeDesktopAntigravityPool(next));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -233,6 +267,7 @@ export function AntigravityAccountsCard({
 
   const multiAccount = antigravityMultiAccountSupported(pool);
   const visibleAccounts = antigravityVisibleAccounts(pool);
+  const batchRefreshing = pool?.refreshing === true && pool.refreshingScope !== 'single';
 
   const statusLabel = (account: AntigravityAccountView): string => {
     if (antigravityLoginInProgress(account)) {
@@ -246,7 +281,7 @@ export function AntigravityAccountsCard({
       case 'error': return account.error ?? t('antigravityAccountError');
       default: return account.email && account.login?.status !== 'error'
         ? t('antigravityAccountVerifying')
-        : pool?.refreshing
+        : pool?.refreshing && (!pool.refreshingSlots || pool.refreshingSlots.includes(account.slot))
           ? t('quotaLoading')
           : t('antigravityAccountUnknown');
     }
@@ -278,11 +313,11 @@ export function AntigravityAccountsCard({
           <button
             type="button"
             onClick={() => void refresh(true)}
-            disabled={busy !== undefined}
+            disabled={busy !== undefined || batchRefreshing}
             aria-label={t('antigravityRefreshQuotas')}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-bg-panel text-ink-faint transition active:scale-[0.98] enabled:hover:border-accent/40 enabled:hover:bg-bg-hover enabled:hover:text-ink disabled:opacity-50"
           >
-            {busy === 'refresh' || pool?.refreshing ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={13} />}
+            {busy === 'refresh' || batchRefreshing ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={13} />}
           </button>
         </div>
       </div>
@@ -298,6 +333,16 @@ export function AntigravityAccountsCard({
             const authorizationUrl = login?.authorizationUrl;
             const authInput = authDrafts[account.slot] ?? '';
             const quotaSummary = antigravityAccountQuotaSummary(account);
+            const displayQuota = antigravityDisplayQuota(account);
+            const slotRefreshing =
+              (pool?.refreshing === true && (!pool.refreshingSlots || pool.refreshingSlots.includes(account.slot))) ||
+              refreshingSlot === account.slot;
+            const canRefreshSlot =
+              typeof api.antigravityAccountRefresh === 'function' &&
+              configured &&
+              account.status !== 'unverified' &&
+              account.status !== 'restricted' &&
+              !loggingIn;
             return (
               <div
                 key={account.slot}
@@ -310,8 +355,21 @@ export function AntigravityAccountsCard({
                       <span className="ml-1.5 font-normal text-ink-faint">· {t(account.isolated ? 'antigravityIsolatedProfile' : 'antigravityDefaultProfile')}</span>
                     </div>
                   </div>
-                  {(showSelect || showAuthAction || showRemove) && (
+                  {(canRefreshSlot || showSelect || showAuthAction || showRemove) && (
                     <div className="flex shrink-0 items-center justify-end gap-1">
+                      {canRefreshSlot && (
+                        <Tip content={slotRefreshing ? t('antigravityAccountRefreshing') : t('antigravityRefreshAccount')} side="bottom">
+                          <button
+                            type="button"
+                            aria-label={t('antigravityRefreshAccount')}
+                            disabled={busy !== undefined || slotRefreshing}
+                            onClick={() => void refreshSingleSlot(account.slot)}
+                            className="flex h-7 w-7 items-center justify-center rounded-md text-ink-faint transition active:scale-[0.98] enabled:hover:bg-bg-hover enabled:hover:text-ink disabled:opacity-40"
+                          >
+                            {slotRefreshing ? <BrandSpinner size={11} color="var(--accent)" /> : <RefreshCw size={12} />}
+                          </button>
+                        </Tip>
+                      )}
                       {showSelect && (active ? (
                         <span className="inline-flex h-7 items-center gap-1 whitespace-nowrap px-1.5 text-[11px] font-medium text-accent">
                           <Check size={11} strokeWidth={2.5} className="shrink-0" />
@@ -389,6 +447,9 @@ export function AntigravityAccountsCard({
                   <span className="truncate">
                     {multiAccount && account.email ? `${t('antigravityAccountN', { n: account.slot })} · ` : ''}
                     {statusLabel(account)}
+                    {displayQuota?.stale && displayQuota.quota.queriedAt
+                      ? ` · ${t('antigravityQuotaStale', { time: timeAgo(displayQuota.quota.queriedAt, lang) })}`
+                      : ''}
                   </span>
                 </div>
                 {quotaSummary.length > 0 && (

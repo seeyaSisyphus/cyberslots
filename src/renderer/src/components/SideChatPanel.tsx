@@ -10,15 +10,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUp, GitFork, Image as ImageIcon, Square } from 'lucide-react';
 
-import { useChatStore, type DraftAttachment } from '../store/chatStore';
+import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
-import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import MessageList from './MessageList';
 import PermissionSheet from './PermissionSheet';
-import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
+import { ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
+import { useAttachmentDraftPipeline } from '../hooks/useAttachmentDraftPipeline';
 import { useComposerDraft } from '../hooks/useComposerDraft';
+import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import { useStickToBottom } from '../hooks/useStickToBottom';
 import { ModelPicker } from './Composer';
 
@@ -90,68 +91,29 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
     setText('');
     for (const a of attachments) if (a.preview) URL.revokeObjectURL(a.preview);
     setAttachments([]);
-    // kimi/opencode 无 read-only 硬隔离（plan agent 会写计划文件），
-    // 用只读指令前缀软约束；codex 已由 plan 模式沙箱硬隔离。
-    const guard = meta?.engine && sidechatNeedsGuard(meta.engine) ? SIDECHAT_GUARD : undefined;
-    void useChatStore.getState().sendPromptTo(sessionId, value, paths, guard);
-  };
-
-  /** 粘贴图片（Ctrl+V）：剪贴板里是原始图像数据（无文件路径），写临时
-   *  文件拿到路径再当附件加入；预览直接用 File 生成 object URL（同主 Composer）。 */
-  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>): void => {
-    const imageItems = Array.from(e.clipboardData.items).filter((it) => it.type.startsWith('image/'));
-    if (imageItems.length === 0) return; // 纯文本走默认粘贴
-    e.preventDefault();
-    for (const item of imageItems) {
-      const file = item.getAsFile();
-      if (!file) continue;
-      const preview = URL.createObjectURL(file);
-      void file.arrayBuffer().then(async (buf) => {
-        const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-        const path = await window.cyberslots.attachmentSaveTemp(new Uint8Array(buf), ext);
-        setAttachments((prev) =>
-          prev.some((a) => a.path === path)
-            ? prev
-            : [...prev, { path, name: `${t('pastedImage')}.${ext}`, isImage: true, preview }],
-        );
-      });
-    }
+    // 只读护栏（kimi/opencode `SIDECHAT_GUARD`）统一在主进程 SessionDispatchAppService 前置，
+    // 桌面与手机端同源，渲染层不拼文。
+    void useChatStore.getState().sendPromptTo(sessionId, value, paths);
   };
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  /** 系统文件选择器选图（仅图片）：引用原文件绝对路径，不复制。 */
-  const addImageFiles = (fileList: File[]): void => {
-    const imgs: DraftAttachment[] = [];
-    for (const file of fileList) {
-      const path = window.cyberslots.getPathForFile(file);
-      if (!path || !IMAGE_RE.test(path)) continue;
-      if (attachments.some((a) => a.path === path)) continue;
-      imgs.push({ path, name: file.name, isImage: true, preview: URL.createObjectURL(file) });
-    }
-    if (imgs.length) setAttachments((prev) => [...prev, ...imgs]);
-  };
+  const {
+    addFiles: addImageFiles,
+    onPaste,
+    removeAttachment,
+  } = useAttachmentDraftPipeline({
+    attachments,
+    setAttachments,
+    imagesOnly: true,
+    revokeOnUnmount: false,
+    scopeKey: sessionId,
+    pastedImageLabel: t('pastedImage'),
+  });
 
-  const removeAttachment = (path: string): void =>
-    setAttachments((prev) => {
-      const hit = prev.find((a) => a.path === path);
-      if (hit?.preview) URL.revokeObjectURL(hit.preview);
-      return prev.filter((a) => a.path !== path);
-    });
-
-  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {
-    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
-    if (sendKey === 'ctrl-enter') {
-      if (e.ctrlKey || e.metaKey) {
-        e.preventDefault();
-        send();
-      }
-      return;
-    }
-    if (!e.shiftKey && !e.ctrlKey && !e.metaKey) {
-      e.preventDefault();
-      send();
-    }
-  };
+  const onKeyDown = useSendKeyHandler<HTMLTextAreaElement>({
+    mode: sendKey,
+    onSend: send,
+  });
 
   return (
     <aside className="panel-in flex min-h-0 shrink-0 flex-col bg-bg" style={{ width }}>

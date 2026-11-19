@@ -7,33 +7,21 @@
  * 放大（onFocusRacer），任何中止/重试/剔除操作仍留在 RaceLane 原位，
  * 不在此复制操作语义。
  *
- * 态势判据（工作态 / 冲线 / 本环节角色集合 / 最新活动 / 角色配置）已下沉
- * `@shared/raceRoleState` —— 与主进程远程投影 `raceProjection` 同一真源。
- * 本文件只保留组件与芯片状态编排；既有导出名继续转发共享实现（禁止再抄回端内）。
+ * 态势判据（工作态 / 冲线 / 本环节角色集合 / 最新活动 / 角色配置）走主进程下发的
+ * `RaceViewModel` + `@shared/raceViewModel` 纯表选择器 —— 与手机端完全同源，
+ * 组件层只做只读视图渲染。
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 
-import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
-import { preJudgeFailed, stageAccumulatedMs } from '@shared/race';
+import { isWorkStage, stageAccumulatedMs, type RaceRole, type RaceStage, type RacerRole } from '@shared/race';
+import { resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
 import {
-  isRaceRoleBackgroundPending,
-  isRaceRoleLiveBusy,
-  raceMemberStatus,
-  type RaceMemberStatus,
-} from '@shared/raceMemberStatus';
-import {
-  preJudgeVisible,
-  raceLatestActivity,
-  racePitRolesForStage,
-  raceRoleActive,
-  raceRoleConfigOf,
-  raceRoleFinished,
-  resolveRaceRoleDisplayStatus,
-  type RaceRoleDisplayStatus,
-} from '@shared/raceRoleState';
-import type { UnifiedMessage } from '@shared/types';
-import { sliceInheritedHistory } from '@shared/raceContext';
+  pitRolesForStageView,
+  resolveRaceStageElapsedMs,
+  roleStatusForStageView,
+  type RaceViewModel,
+} from '@shared/raceViewModel';
 
 import { raceDisplayStatusKey, raceRoleKey, raceRoleShortKey, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
@@ -46,32 +34,7 @@ import { EdgeFade } from '../FadeScroll';
 import { useEdgeFade } from '../../hooks/useEdgeFade';
 import { fmtCost, fmtElapsed, fmtTokens } from '@shared/format';
 
-/** 既有导出名转发（RaceStatusPill / RaceView / 单测的历史导入点）：实现只有
- *  `@shared/raceRoleState` 那一份，端内不得再写第二遍（契约 202 禁止半迁移）。
- *  无消费者的别名转发（latestChipActivity / pitRolesForStage / roleConfigOf）
- *  已删：留着等于给同一实现多挂三个假入口。 */
-export {
-  preJudgeVisible,
-  raceLatestActivity,
-  racePitRolesForStage,
-  raceRoleActive,
-  raceRoleConfigOf,
-  raceRoleFinished,
-  resolveRaceRoleDisplayStatus,
-  type RaceRoleDisplayStatus,
-};
-
 export type RaceChipStatus = 'running' | 'finished' | 'stopped' | 'waiting' | 'done';
-
-/** 最近一个回合的收尾原因（与 RaceLane 同口径，用于冲线宽限防闪烁）。 */
-function lastStopReason(messages: readonly UnifiedMessage[] | undefined): string | undefined {
-  if (!messages) return undefined;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m?.kind === 'turn_end') return m.stopReason;
-  }
-  return undefined;
-}
 
 const STATUS_DOT_CLASS = {
   running: 'race-pit-dot--running',
@@ -89,7 +52,7 @@ function RacePitChip({
   live,
   onFocus,
 }: {
-  race: RaceGroup;
+  race: RaceViewModel;
   role: RaceRole;
   stage: RaceStage;
   live: boolean;
@@ -98,92 +61,38 @@ function RacePitChip({
   const t = useT();
   const modelLabel = useEngineModelLabel();
   const sessionId = race.sessions[role];
-  const meta = useChatStore((s) => (sessionId ? s.sessions.find((m) => m.id === sessionId) : undefined));
-  const bgPending = useChatStore((s) => (sessionId ? s.ui[sessionId]?.bgPending : undefined));
-  const bgTasks = useChatStore((s) => (sessionId ? s.ui[sessionId]?.backgroundTasks?.tasks : undefined));
-  const messages = useChatStore((s) => (sessionId ? s.ui[sessionId]?.messages : undefined));
   const hydrated = useChatStore((s) => (sessionId ? s.ui[sessionId]?.hydrated : undefined));
   const hydrateSession = useChatStore((s) => s.hydrateSession);
 
-  // 芯片是缩略视图，水合采用按需：挂载后拉一次历史（幂等），
-  // 活动行/回合收尾原因才能跨重启显示。
+  // 芯片是缩略视图，点击放大进入泳道时按需水合会话消息流（幂等）。
   useEffect(() => {
     if (sessionId && !hydrated) hydrateSession(sessionId);
   }, [sessionId, hydrated, hydrateSession]);
 
-  const finished = raceRoleFinished(race, role, stage, race.stage);
-  const active = raceRoleActive(race, role, race.stage);
-  const preparing = !race.interrupted && !!race.preparingRoles?.includes(role);
-  const backgroundPending =
-    !race.interrupted && isRaceRoleBackgroundPending(sessionId, race.bgDrainSessions, bgPending, bgTasks);
-  // 与 RaceLane 一致：真实运行/待审批态即便 interrupted=true 也如实判忙；
-  // 重启未水合/空闲态在 interrupted 时收敛为 stopped。
-  const busy =
-    live &&
-    active &&
-    !!sessionId &&
-    isRaceRoleLiveBusy(meta?.status, backgroundPending, race.interrupted === true);
-  const settling =
-    live &&
-    active &&
-    !preparing &&
-    !race.interrupted &&
-    !finished &&
-    !!sessionId &&
-    !busy &&
-    meta?.status === 'idle' &&
-    lastStopReason(messages) !== 'cancelled';
-
-  // 冲线宽限：与 RaceLane 同策略 —— 回合正常收笔与产物落盘是两条 IPC
-  // 链路，前者先到会闪一帧「已停止」。宽限内继续按运行态展示。
-  const [graceBusy, setGraceBusy] = useState(false);
-  useEffect(() => {
-    if (!settling) {
-      setGraceBusy(false);
-      return;
-    }
-    setGraceBusy(true);
-    const timer = window.setTimeout(() => setGraceBusy(false), 2000);
-    return () => window.clearTimeout(timer);
-  }, [settling]);
-
-  const failedPreJudge = role === 'preJudge' && preJudgeFailed(race);
-  const baseLiveStatus = raceMemberStatus({
-    finished,
-    failed: failedPreJudge,
-    active,
-    hasSession: !!sessionId,
-    status: meta?.status,
-    backgroundPending,
-    preparing,
-    interrupted: race.interrupted,
-  });
-  const memberStatus: RaceMemberStatus = live
-    ? baseLiveStatus === 'stopped' && graceBusy
-      ? 'running'
-      : baseLiveStatus
-    : finished
-      ? 'finished'
-      : failedPreJudge
-        ? 'stopped'
-        : sessionId
+  const rv = race.roleViews[role];
+  const rawStatus = roleStatusForStageView(race, role, stage);
+  const status: RaceChipStatus =
+    !live && stage !== race.stage
+      ? rawStatus
+      : !live && rawStatus === 'running'
+        ? sessionId
           ? 'stopped'
-          : 'waiting';
-  const isDoneChip = stage === 'done' && !(role === 'preJudge' && preJudgeFailed(race));
-  const status: RaceChipStatus = isDoneChip ? 'done' : memberStatus;
+          : 'waiting'
+        : rawStatus;
+  const isDoneChip = stage === 'done' && !rv?.failed;
   const displayStatus = resolveRaceRoleDisplayStatus({
     role,
     stage: isDoneChip ? 'done' : race.stage,
     repairRound: race.repairRound,
-    status: isDoneChip ? 'finished' : memberStatus,
+    status: isDoneChip ? 'finished' : status === 'done' ? 'finished' : status,
   });
   const showFinishFlag = isDoneChip || displayStatus === 'finished';
   const dotClass = displayStatus === 'pending_review' ? STATUS_DOT_CLASS.waiting : STATUS_DOT_CLASS[status];
 
-  const activity = meta ? raceLatestActivity(sliceInheritedHistory(messages ?? [], meta.forkSeedCount)) : null;
+  const activity = rv?.activity ?? null;
   const statusText = isDoneChip ? t('raceStageDone') : t(raceDisplayStatusKey(displayStatus));
   const roleLabel = t(raceRoleKey(role));
-  const cfg = raceRoleConfigOf(race.roles, role);
+  const cfg = race.roles[role];
   const model = cfg ? modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel') : '';
   const title = `${roleLabel}${cfg ? ` · ${cfg.engine}/${model}` : ''} · ${statusText}${activity ? ` · ${activity}` : ''}`;
 
@@ -223,33 +132,40 @@ function RacePitChip({
 
 /** 阶段计时：已落账累计 + 在飞窗实时增量（停表/回看保留累计值，不闪 0）。 */
 function PitStageElapsed({
-  accumulatedMs,
-  since,
+  race,
+  stage,
   live,
 }: {
-  accumulatedMs: number;
-  since?: number;
+  race: RaceViewModel;
+  stage: RaceStage;
   live: boolean;
 }): JSX.Element | null {
-  const now = useRaceNow(live && since != null);
-  const totalMs = accumulatedMs + (since != null ? Math.max(0, now - since) : 0);
+  const ticking = live && race.stage === stage && race.stageClock.running && race.stageClock.startedAt != null;
+  const now = useRaceNow(ticking);
+  const totalMs = live && race.stage === stage
+    ? resolveRaceStageElapsedMs(race, stage, now)
+    : isWorkStage(stage)
+      ? stageAccumulatedMs(race.stats, stage)
+      : 0;
   if (totalMs <= 0) return null;
   return <span className="tabular-nums">{fmtElapsed(totalMs)}</span>;
 }
 
 /** 态势条右端 meta：当前阶段实时用时 + 已入账的阶段 token/费用。 */
-function RacePitMeta({ race, stage, live }: { race: RaceGroup; stage: RaceStage; live: boolean }): JSX.Element | null {
+function RacePitMeta({ race, stage, live }: { race: RaceViewModel; stage: RaceStage; live: boolean }): JSX.Element | null {
   const t = useT();
-  const stats = (stage === 'config' || stage === 'done' ? undefined : race.stats?.[stage]);
-  const since = live && race.stage === stage ? race.stageAt : undefined;
-  const accumulatedMs = stage === 'config' || stage === 'done' ? 0 : stageAccumulatedMs(race.stats, stage);
+  const work = isWorkStage(stage);
+  const stats = work ? race.stats?.[stage] : undefined;
+  const since =
+    live && race.stage === stage && race.stageClock.running ? race.stageClock.startedAt : undefined;
+  const accumulatedMs = work ? stageAccumulatedMs(race.stats, stage) : 0;
   if (stats === undefined && since == null && accumulatedMs <= 0) return null;
   return (
     <div className="race-pit-meta shrink-0">
       {(since != null || accumulatedMs > 0) && (
         <span className="flex items-center gap-1">
           <span className="text-ink-faint">{t('racePitStageElapsed')}</span>
-          <PitStageElapsed accumulatedMs={accumulatedMs} since={since} live={live} />
+          <PitStageElapsed race={race} stage={stage} live={live} />
         </span>
       )}
       {stats && (
@@ -266,7 +182,7 @@ function RacePitMeta({ race, stage, live }: { race: RaceGroup; stage: RaceStage;
 
 /**
  * RacePitWall 主组件。`stage` = 正在展示的环节（回看时 = viewStage，
- * live=false）；芯片状态永远按编排器真实 race.stage 判定工作态。
+ * live=false）；芯片状态永远按主进程 `RaceViewModel` 权威态势呈现。
  */
 export default function RacePitWall({
   race,
@@ -274,13 +190,13 @@ export default function RacePitWall({
   live,
   onFocusRacer,
 }: {
-  race: RaceGroup;
+  race: RaceViewModel;
   stage: RaceStage;
   live: boolean;
   /** 提供时选手芯片可点击 → 放大该选手泳道（仅当前竞速阶段）。 */
   onFocusRacer?: (role: RacerRole) => void;
 }): JSX.Element | null {
-  const roles = racePitRolesForStage(race, stage);
+  const roles = pitRolesForStageView(race, stage);
   const fade = useEdgeFade<HTMLDivElement>('x');
   if (roles.length === 0) return null;
   const isRacer = (role: RaceRole): role is RacerRole =>

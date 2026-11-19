@@ -52,7 +52,7 @@ function setup() {
   });
   const background = new OmpBackgroundJobs({
     bgLedger,
-    ingest: (f) => kernel.ingest(f),
+    emitFrame: (f) => kernel.applyIntent(f),
     getSpawnGen: () => 1,
     getToolTitle: () => undefined,
     findViewByEngineId: (id) => batch.findViewByEngineId(id),

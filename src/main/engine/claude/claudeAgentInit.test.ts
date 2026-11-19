@@ -15,7 +15,7 @@ function setup(defs: ResolvedSubagentDef[] = []) {
   const sent: Record<string, unknown>[] = [];
   const init = new ClaudeAgentInit(
     {
-      ingest: (f) => kernel.ingest(f),
+      emitFrame: (f) => kernel.applyIntent(f),
       toolCards: kernel.toolCards,
       hasChild: () => true,
       send: (obj) => {

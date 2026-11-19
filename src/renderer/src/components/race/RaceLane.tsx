@@ -15,6 +15,7 @@ import { useRaceStore } from '../../store/raceStore';
 import { showToast } from '../../store/toastStore';
 import { useT } from '../../i18n';
 import { usePasteImages } from '../../hooks/usePasteImages';
+import { useSendKeyHandler } from '../../hooks/useSendKeyHandler';
 import { useStickToBottom } from '../../hooks/useStickToBottom';
 import EliminateButton from './EliminateButton';
 import { IconButton } from '../IconButton';
@@ -22,8 +23,7 @@ import MessageList from '../MessageList';
 import { PastedImageTray } from '../PastedImageTray';
 import { sliceRepairRound } from '@shared/raceTranscript';
 import { sliceInheritedHistory, type RaceHandoverReceipt } from '@shared/raceContext';
-import { isWorkStage, roleStageAccumulatedMs, type RaceRole } from '@shared/race';
-import { isRaceRoleBackgroundPending, isRaceRoleLiveBusy } from '@shared/raceMemberStatus';
+import { findRaceRoleViewBySession, resolveRoleLaneElapsedMs } from '@shared/raceViewModel';
 import { fmtElapsed } from '@shared/format';
 import { findPendingRequest } from '../mission/SessionCard';
 
@@ -150,44 +150,26 @@ export default function RaceLane({
   // 显示一行 "Waiting for approval" 却无处可点，阶段链干等到死（2026-08-03
   // kimi 选手 ls 审批卡死 25 分钟事故）。复用总控台同款直批卡按会话应答。
   const pending = useMemo(() => findPendingRequest(scopedMessages), [scopedMessages]);
-  // 会话真实运行态（角色会话已回灌会话表）：有会话但状态未知时
-  // 先当作忙碌（防列表未刷到就闪“已停止”）；没有会话（如调参换
-  // 引擎后待重建）则不存在运行中回合，老实显示已停止 + 重试入口。
+  // 优先读取主进程下发的 RaceRoleViewModel 权威态（含后台挂起与成员状态/角色计时）；
+  // 独立单元测试直接挂载 RaceLane（raceStore 无记录）时回落本地 chatStore。
+  const races = useRaceStore((s) => s.races);
+  const roleEntry = useMemo(
+    () => (sessionId ? findRaceRoleViewBySession(Object.values(races), sessionId) : undefined),
+    [races, sessionId],
+  );
+  const roleView = roleEntry?.roleView;
+  const raceInterrupted = roleEntry?.vm.interrupted === true;
   const status = useChatStore((s) => (sessionId ? s.sessions.find((m) => m.id === sessionId)?.status : undefined));
   const bgPending = useChatStore((s) => (sessionId ? s.ui[sessionId]?.bgPending : undefined));
   const bgTasks = useChatStore((s) => (sessionId ? s.ui[sessionId]?.backgroundTasks?.tasks : undefined));
-  const bgDrain = useRaceStore((s) =>
-    sessionId
-      ? Object.values(s.races).some((r) => !r.interrupted && r.stage !== 'done' && r.bgDrainSessions?.includes(sessionId))
-      : false,
-  );
-  const roleSettledMs = useRaceStore((s) => {
-    if (!sessionId) return 0;
-    for (const r of Object.values(s.races)) {
-      if (!isWorkStage(r.stage)) continue;
-      for (const [role, sid] of Object.entries(r.sessions) as [RaceRole, string | undefined][]) {
-        if (sid === sessionId) return roleStageAccumulatedMs(r.stats, r.stage, role);
-      }
-    }
-    return 0;
-  });
-  const roleLiveStart = useRaceStore((s) => {
-    if (!sessionId) return undefined;
-    for (const r of Object.values(s.races)) {
-      if (r.interrupted || !isWorkStage(r.stage)) continue;
-      for (const [role, sid] of Object.entries(r.sessions) as [RaceRole, string | undefined][]) {
-        if (sid === sessionId) return r.roleAt?.[role];
-      }
-    }
-    return undefined;
-  });
-  const raceInterrupted = useRaceStore((s) =>
-    sessionId
-      ? Object.values(s.races).some((r) => r.interrupted === true && Object.values(r.sessions).includes(sessionId))
-      : false,
-  );
-  const backgroundPending = bgDrain || isRaceRoleBackgroundPending(sessionId, undefined, bgPending, bgTasks);
-  const busy = running && !!sessionId && isRaceRoleLiveBusy(status, backgroundPending, raceInterrupted);
+  const roleBusy = roleView
+    ? roleView.memberStatus === 'running' || Boolean(roleView.backgroundPending)
+    : (() => {
+        const bgActive = Boolean(bgPending) || Boolean(bgTasks?.some((b) => b.status === 'running'));
+        if (bgActive && status !== 'error' && status !== 'closed') return true;
+        return status === undefined || status === 'starting' || status === 'running' || status === 'awaiting';
+      })();
+  const busy = running && !!sessionId && roleBusy;
   const done = finished ?? !running;
   // 另一侧空窗：回合正常收笔（status→idle）与产物落盘（race.artifacts）
   // 是两条 IPC 链路，前者先到会闪一帧「已停止」再翻「已冲线」。正常
@@ -200,7 +182,13 @@ export default function RaceLane({
     }
     return undefined;
   }, [scopedMessages]);
-  const settling = running && !raceInterrupted && !done && !busy && status === 'idle' && lastStopReason !== 'cancelled';
+  const settling =
+    running &&
+    !raceInterrupted &&
+    !done &&
+    !busy &&
+    (roleView ? roleView.status === 'idle' : status === 'idle') &&
+    lastStopReason !== 'cancelled';
   const [graceBusy, setGraceBusy] = useState(false);
   useEffect(() => {
     if (!settling) {
@@ -212,8 +200,8 @@ export default function RaceLane({
     return () => window.clearTimeout(t);
   }, [settling]);
   const showBusy = busy || graceBusy;
-  // 当前角色实时用时：优先取 RaceStatsTracker 的阶段角色累计 + roleAt 在飞窗（覆盖后台挂起等 drain 与接续子回合）；
-  // 单测独立挂载无 raceStore 记录时，回落 chatStore.turnStartedAt 或消息组起点（跳过尾部已落盘的中间 turn_end）。
+  // 当前角色实时用时：优先读取主进程投影的 stageRoleDurationMs + turnStartedAt；
+  // 独立挂载无 raceStore 记录时回落 chatStore.turnStartedAt 或消息组起点。
   const messageTurnStart = useMemo(() => {
     let end = scopedMessages.length - 1;
     while (end >= 0 && scopedMessages[end]?.kind === 'turn_end') end--;
@@ -226,11 +214,8 @@ export default function RaceLane({
   const turnStart = storeTurnStart ?? messageTurnStart;
   const [now, setNow] = useState(() => Date.now());
   const elapsedMs =
-    roleLiveStart !== undefined || roleSettledMs > 0
-      ? roleSettledMs + (roleLiveStart !== undefined ? Math.max(0, now - roleLiveStart) : 0)
-      : turnStart !== undefined
-        ? Math.max(0, now - turnStart)
-        : undefined;
+    resolveRoleLaneElapsedMs(roleView, now) ??
+    (turnStart !== undefined ? Math.max(0, now - turnStart) : undefined);
   useEffect(() => {
     if (!showBusy) return;
     setNow(Date.now());
@@ -300,6 +285,10 @@ export default function RaceLane({
   // 校验 + 粘性打断复挂门禁」三道闸）—— 泳道窄、流式又密，此前那份私有实现只按
   // `messages` 变化无条件钉底、跟随态只由 scroll 读数维护，用户上翻后一推流就被拽回。
   // resetKey 用会话 id：泳道实例跨赛马复用，换会话时复位跟随态。
+  const onSteeringKeyDown = useSendKeyHandler<HTMLTextAreaElement>({
+    onSend: () => void submitSteering(),
+    onEscape: () => setSteeringOpen(false),
+  });
   const stick = useStickToBottom(visible ?? EMPTY_MESSAGES, sessionId ?? '');
   const { scrollRef, contentRef } = stick;
 
@@ -452,15 +441,7 @@ export default function RaceLane({
             rows={2}
             // eslint-disable-next-line jsx-a11y/no-autofocus
             autoFocus
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return; // 输入法组词中的 Enter/Esc 不触发
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void submitSteering();
-              } else if (e.key === 'Escape') {
-                setSteeringOpen(false);
-              }
-            }}
+            onKeyDown={onSteeringKeyDown}
           />
           <PastedImageTray
             images={images.images}

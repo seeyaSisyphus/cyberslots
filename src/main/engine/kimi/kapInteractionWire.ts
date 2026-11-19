@@ -14,7 +14,8 @@
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 
 import { displayBody, planReviewChoices, recommendedPlanLabel } from './kapApprovalDisplay';
-import { asRecord, errorMessage } from './kapCommon';
+import { errorMessage } from './kapCommon';
+import { kapRecord } from './dialect/wireParse';
 
 type Json = Record<string, unknown>;
 
@@ -97,7 +98,7 @@ function stringIds(value: unknown): string[] {
 }
 
 function errorMessageOf(err: unknown): string {
-  const rec = asRecord(err);
+  const rec = kapRecord(err);
   const msg =
     typeof rec?.msg === 'string'
       ? rec.msg
@@ -124,14 +125,14 @@ function errorMessageOf(err: unknown): string {
 export function toApprovalItem(frame: KapInteractionFrame): KapApprovalItem | undefined {
   if (frame.type !== 'interaction' || frame.status !== 'pending' || frame.kind !== 'approval') return undefined;
   const interactionId = nonEmptyString(frame.interaction_id);
-  const request = asRecord(frame.request);
+  const request = kapRecord(frame.request);
   if (!interactionId || !request) return undefined;
   const item: KapApprovalItem = {
     approval_id: interactionId,
     tool_name: typeof request.tool_name === 'string' ? request.tool_name : '',
   };
   if (request.action != null) item.action = String(request.action);
-  const display = asRecord(request.tool_input_display);
+  const display = kapRecord(request.tool_input_display);
   if (display) item.tool_input_display = display;
   const toolCallId = nonEmptyString(frame.tool_call_id);
   if (toolCallId) item.tool_call_id = toolCallId;
@@ -149,9 +150,9 @@ export function toApprovalItem(frame: KapInteractionFrame): KapApprovalItem | un
 export function toQuestionItem(frame: KapInteractionFrame): KapQuestionItem | undefined {
   if (frame.type !== 'interaction' || frame.status !== 'pending' || frame.kind !== 'question') return undefined;
   const interactionId = nonEmptyString(frame.interaction_id);
-  const request = asRecord(frame.request);
+  const request = kapRecord(frame.request);
   if (!interactionId || !request || !Array.isArray(request.questions)) return undefined;
-  const questions = request.questions.map(asRecord).filter((q): q is Json => q !== undefined);
+  const questions = request.questions.map(kapRecord).filter((q): q is Json => q !== undefined);
   if (questions.length === 0) return undefined;
   const item: KapQuestionItem = { question_id: interactionId, questions };
   const agentId = nonEmptyString(frame.agent_id);
@@ -263,7 +264,7 @@ export function resolveQuestionBack(stepIndex: number): 'back' | 'skip' {
  * - `unknown`：带 code 但不在契约枚举内，按「其它」处理（notice + audit + 保留）。
  */
 export function classifyInteractionError(err: unknown): KapInteractionErrorClass {
-  const rec = asRecord(err);
+  const rec = kapRecord(err);
   const rawCode = rec?.code;
   const code = typeof rawCode === 'number' && Number.isInteger(rawCode) ? rawCode : undefined;
   const message = errorMessageOf(err);

@@ -1,5 +1,5 @@
 import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
-import { isRaceActive } from '@shared/race';
+import { isRaceViewModelActive } from '@shared/raceViewModel';
 import { mergeSessionListTitles } from '@shared/remote';
 import { sessionRootsOf } from '@shared/sessionRoots';
 import type { DiffComment } from '@shared/types';
@@ -21,12 +21,9 @@ import {
   changePreviewSeq,
   chatRuntimeFlags,
   cleanupSessionRuntime,
-  dispatchNextQueued,
-  queueDispatchTimers,
 } from './chatStoreRuntime';
 import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
 import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap } from './dismissMap';
-import { scheduleOutboxPersist } from './outboxBridge';
 import { useRaceStore } from './raceStore';
 import { clearXAgentAskReturn } from './xagentStore';
 
@@ -193,7 +190,7 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
           !!meta?.raceId ||
           get().sending[id] ||
           get().dispatching[id] ||
-          Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === id && isRaceActive(g));
+          Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === id && isRaceViewModelActive(g));
         if (busy) return;
       }
       await window.cyberslots.sessionSetArchived(id, archived);
@@ -204,21 +201,12 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       } catch {
         rlog.warn('chat', 'archiveSession cronList refresh failed', { sessionId: id });
       }
-      if (archived) {
-        // 归档后不再派发该会话队列；已排的派发定时器一并摘掉（队列原样保留）。
-        const timer = queueDispatchTimers.get(id);
-        if (timer) clearTimeout(timer);
-        queueDispatchTimers.delete(id);
-      }
       set((s) => ({
         sessions: s.sessions.map((m) => (m.id === id ? { ...m, archived, archivedAt: archived ? Date.now() : undefined, unread: archived ? false : m.unread } : m)),
         // 归档当前正打开的会话 → 退回新会话页（它已从侧栏消失）。
         activeSessionId: archived && s.activeSessionId === id ? null : s.activeSessionId,
         cronTasks,
       }));
-      // 还原归档后恢复队列派发；归档时也会调用 —— 仅放行 cron/auto 队首，
-      // 普通用户排队消息保持原样，等还原后继续（dispatchNextQueued 内过滤）。
-      dispatchNextQueued(get, set, id);
     },
 
     async deleteSession(id, opts) {
@@ -279,7 +267,6 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       persistDismissMap(SWARM_DISMISS_KEY, get().dismissedSwarm);
       persistDismissMap(WORKFLOW_DISMISS_KEY, get().workflowDismissed);
       persistDiffComments(get().diffComments);
-      scheduleOutboxPersist(get);
       // 其余按会话 id 键控的散表一并摘（会话已不存在，残留即泄漏）。
       cleanupSessionRuntime(id);
     },

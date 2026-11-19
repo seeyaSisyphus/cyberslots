@@ -1,8 +1,9 @@
 import { Fragment, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { fmtCostNative, fmtDurationShort, fmtInt, fmtTokens, fmtWorkedStages } from '@shared/format';
+import { fmtCostNative, fmtDurationShort, fmtInt, fmtWorkedStages } from '@shared/format';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
-import { isUserStoppedTurn, type RenderItemOf } from '@shared/turnFold';
-import { normalizeInputTokens, type TurnMetrics } from '@shared/usageSummary';
+import type { RenderItemOf } from '@shared/turnFold';
+import { deriveTurnStatsViewModel } from '@shared/turnStatsViewModel';
+import type { TurnMetrics } from '@shared/usageSummary';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useT } from '../i18n';
 import type { RemoteMessage, RemoteTurnUsageCost } from '../rpc/protocol';
@@ -65,12 +66,13 @@ export function PermissionWaitRow({ title, onOpen }: { title: string; onOpen: ()
 /** 提问记录卡（桌面 QuestionRecord 同构）：头部（图标 + 模型提问 + 状态）+
  *  加粗问题 + 回答行（✓ 选项名 / Other: 原文 / 跳过灰字）。待答点击弹应答卡。 */
 export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage, { kind: 'ask_user' }>; onOpen: () => void }): JSX.Element {
+  const t = useT();
   const answered = msg.answeredOptionId !== undefined;
   const chosen = msg.options.find((o) => o.optionId === msg.answeredOptionId);
   // 多选作答：按选项顺序 join 展示名（缺名的兜底回 id）。
   const chosenMulti =
     msg.answeredOptionIds && msg.answeredOptionIds.length > 0
-      ? msg.answeredOptionIds.map((id) => msg.options.find((o) => o.optionId === id)?.name ?? id).join('、')
+      ? msg.answeredOptionIds.map((id) => msg.options.find((o) => o.optionId === id)?.name ?? id).join(t('punctListSep'))
       : undefined;
   const skipped = !msg.answeredNote && (chosen ? chosen.kind.startsWith('reject') : msg.answeredOptionId === '__cancelled__');
   return (
@@ -84,7 +86,7 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
           <Ic name="messageCircleQuestion" size={13} />
         </span>
         <span className="text-[13px] font-medium" style={{ color: 'var(--ink-soft)' }}>
-          模型提问
+          {t('modelQuestion')}
         </span>
         <span className="ml-auto flex shrink-0 items-center">
           {!answered ? (
@@ -103,8 +105,8 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
       <div className="space-y-1.5 px-3 py-2.5">
         <div className="scroll-quiet max-h-40 overflow-y-auto text-[13px] font-semibold leading-snug break-words [overflow-wrap:anywhere]">{msg.question}</div>
         {!answered ? (
-          <span className="activity-text block w-full text-left text-[13px]" data-text="等待回答">
-            等待回答
+          <span className="activity-text block w-full text-left text-[13px]" data-text={t('awaitingAnswer')}>
+            {t('awaitingAnswer')}
           </span>
         ) : msg.answeredNote ? (
           <div className="scroll-quiet max-h-32 overflow-y-auto text-[13px] leading-snug" style={{ color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}>
@@ -113,7 +115,7 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
           </div>
         ) : skipped ? (
           <div className="text-[13px]" style={{ color: 'var(--ink-faint)' }}>
-            已跳过
+            {t('questionSkipped')}
           </div>
         ) : (
           <div className="flex items-start gap-1.5 text-[13px] leading-snug" style={{ color: 'var(--ink-soft)' }}>
@@ -202,31 +204,16 @@ export function TurnStats({
   const metaRef = useRef<HTMLDivElement>(null);
   const tokensRef = useRef<HTMLDivElement>(null);
   const u = msg.usage;
-
-  // 上行 token 归一（`cached > rawInput` → 相加）走 shared 唯一真源 ——
-  // 此处曾手抄一遍 `if (cached > input) input += cached`，与桌面 normalizeTurnUsage
-  // 分头演化；移动端不能 import 主进程模块，故真源在 @shared/usageSummary。
-  const cached = u?.cachedInputTokens ?? 0;
-  const input = normalizeInputTokens(u?.inputTokens, cached);
-
-  const metaParts: string[] = [];
-  if (isUserStoppedTurn(msg.stopReason)) metaParts.push('已停止');
-  if (msg.durationMs) metaParts.push(fmtDurationShort(msg.durationMs));
-
-  const tokenParts: string[] = [];
-  const showTokens = !u?.approx;
-  if (showTokens && input > 0) {
-    const cachePct = cached > 0 ? ` (${((cached / input) * 100).toFixed(1)}%)` : '';
-    tokenParts.push(`↑ ${fmtTokens(input)}${cachePct}`);
-  } else if (showTokens && (u?.contextUsed ?? 0) > 0) {
-    tokenParts.push(`↑ ${fmtTokens(u!.contextUsed!)}`);
-  }
-  if (showTokens && u?.outputTokens != null && u.outputTokens > 0) {
-    tokenParts.push(`↓ ${fmtTokens(u.outputTokens)}`);
-    // 同桌面：t/s 只按 LLM 实际输出流耗时；旧消息退回 apiDurationMs / 墙钟。
-    const rateMs = msg.outputDurationMs ?? msg.apiDurationMs ?? msg.durationMs;
-    if (rateMs != null && rateMs > 500) tokenParts.push(`${(u.outputTokens / (rateMs / 1000)).toFixed(1)} t/s`);
-  }
+  const { tokenParts, metaParts } = deriveTurnStatsViewModel({
+    usage: u,
+    durationMs: msg.durationMs,
+    outputDurationMs: msg.outputDurationMs,
+    apiDurationMs: msg.apiDurationMs,
+    stopReason: msg.stopReason,
+    stoppedLabel: t('stopped'),
+    formatDuration: fmtDurationShort,
+    allowApproxContext: false,
+  });
 
   useLayoutEffect(() => {
     if (tokenParts.length === 0) {

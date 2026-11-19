@@ -92,16 +92,23 @@ function stubApplication(overrides: Partial<ApplicationServices> = {}): Applicat
   return {
     settings: { update: vi.fn() },
     sessionLifecycle: { archive: vi.fn(), delete: vi.fn() },
+    sessionDispatch: { prompt: vi.fn(), steer: vi.fn(), cancelSteer: vi.fn(), cancel: vi.fn(), cancelSubagents: vi.fn(), cancelAutoRetry: vi.fn(), setGoal: vi.fn(), controlGoal: vi.fn(), forkSession: vi.fn(), forkToEngine: vi.fn(), markRead: vi.fn(), answerPermission: vi.fn(), outboxSnapshot: vi.fn(), outboxReplaceAll: vi.fn(), outboxEnqueue: vi.fn(), outboxRemove: vi.fn(), outboxMove: vi.fn(), outboxSteer: vi.fn(), outboxCancelSteer: vi.fn() },
+    skillProposal: { save: vi.fn(), status: vi.fn() },
+    worktree: { inspect: vi.fn(), deletePrecheck: vi.fn(), currentBranch: vi.fn(), precheck: vi.fn(), mergeApply: vi.fn(), mergeAbort: vi.fn(), mergeFinalize: vi.fn(), mergeDispatch: vi.fn(), pendingSummary: vi.fn(), quickCommit: vi.fn(), migrate: vi.fn(), manageList: vi.fn(), manageRemoveCheckout: vi.fn(), manageDeleteBranch: vi.fn() },
+    workspaceCatalog: { projectList: vi.fn(), workspaceCreate: vi.fn(), workspaceRename: vi.fn(), workspaceRemove: vi.fn(), sessionWorkspaceUpdate: vi.fn(), browseRoots: vi.fn(), browseStart: vi.fn(), browseDirs: vi.fn(), browse: vi.fn() },
+    cron: { list: vi.fn(), save: vi.fn(), remove: vi.fn(), toggle: vi.fn(), runNow: vi.fn(), runsList: vi.fn(), cancelRun: vi.fn(), railAct: vi.fn() },
+    subagentRole: { applyStatusSnapshot: vi.fn(), setSessionModel: vi.fn(), refreshRoles: vi.fn(), refreshBuiltinOverrides: vi.fn(), requestApply: vi.fn() },
+    raceControl: { list: vi.fn(), get: vi.fn(), create: vi.fn(), adopt: vi.fn(), revise: vi.fn(), finalize: vi.fn(), resume: vi.fn(), overrideAudit: vi.fn(), updateRole: vi.fn(), retryRacer: vi.fn(), stopRole: vi.fn(), eliminateRacer: vi.fn(), restartPlanning: vi.fn(), cancel: vi.fn(), acceptPreJudge: vi.fn(), dismissPreJudge: vi.fn(), sendSteering: vi.fn() },
     ...overrides,
   } as unknown as ApplicationServices;
 }
 
 function register(opts: {
   application?: ApplicationServices;
-  broadcastSettings?: (next: AppSettings, before?: AppSettings) => void;
+  settings?: SettingsStore;
 } = {}): void {
   captured.handlers.clear();
-  const settings = { get: () => ({ userPricing: [], pricingExcluded: [] }) } as unknown as SettingsStore;
+  const settings = opts.settings ?? ({ get: () => ({ userPricing: [], pricingExcluded: [] }) } as unknown as SettingsStore);
   registerIpc(
     {} as never, // sessions
     {} as never, // directUsage
@@ -116,7 +123,6 @@ function register(opts: {
     {} as never, // skillService
     undefined, // pet
     undefined, // webBrowser
-    opts.broadcastSettings,
     undefined, // onEngineCliUpdateOutcome
     undefined, // onEngineCliUpdateProgress
     opts.application,
@@ -134,20 +140,18 @@ beforeEach(() => {
 });
 
 describe('registerIpc × 应用服务运行时委托', () => {
-  it('settingsSet 返回 service.next，并以 (next, before) 广播', async () => {
+  it('settingsSet 返回 service.next（并由 domainBus / SettingsStore 承担广播）', async () => {
     const before = { language: 'zh' } as unknown as AppSettings;
     const next = { language: 'en' } as unknown as AppSettings;
     const update = vi.fn(() => ({ before, patch: { language: 'en' }, next }));
     const application = stubApplication({ settings: { update } as unknown as ApplicationServices['settings'] });
-    const broadcast = vi.fn();
-    register({ application, broadcastSettings: broadcast });
+    register({ application });
 
     const result = await invoke(IPC.settingsSet, { language: 'en' });
 
     // 返回 next 本身（只调用不 return 的实现会得到 undefined）。
     expect(result).toBe(next);
     expect(update).toHaveBeenCalledWith({ language: 'en' });
-    expect(broadcast).toHaveBeenCalledWith(next, before);
   });
 
   it('sessionSetArchived 返回 service.archive 的结果', async () => {
@@ -197,5 +201,33 @@ describe('registerIpc × 应用服务运行时委托', () => {
     expect(captured.factory).toHaveBeenCalledTimes(1);
     await invoke(IPC.sessionSetArchived, 's1', false);
     expect(captured.factory, '懒建实例应复用').toHaveBeenCalledTimes(1);
+  });
+
+  it('Commit 2.1 七个应用服务 IPC 入口全部委托到对应 apps.* 并透传参数与返回值', async () => {
+    const application = stubApplication();
+    vi.mocked(application.sessionDispatch.prompt).mockResolvedValue({ delivered: true, messageId: 'm1' } as never);
+    vi.mocked(application.skillProposal.save).mockResolvedValue({ ok: false, code: 'manager-off', error: 'off' } as never);
+    vi.mocked(application.worktree.mergeDispatch).mockResolvedValue({ accepted: true, messageId: 'm2' });
+    vi.mocked(application.workspaceCatalog.workspaceCreate).mockResolvedValue({ workspace: { id: 'w1', name: 'W', folders: ['/a', '/b'] } as never, reused: false, settings: {} as never });
+    vi.mocked(application.cron.save).mockReturnValue([{ id: 'c1' }] as never);
+    vi.mocked(application.subagentRole.setSessionModel).mockResolvedValue({});
+    vi.mocked(application.raceControl.create).mockResolvedValue({ group: { id: 'r1' } } as never);
+    register({ application });
+
+    await expect(invoke(IPC.sessionPrompt, { sessionId: 's1', text: 'hi' })).resolves.toMatchObject({ delivered: true, messageId: 'm1' });
+    await expect(invoke(IPC.skillProposalSave, { sessionId: 's1', messageId: 'm1', index: 0, targets: [] })).resolves.toMatchObject({ ok: false, code: 'manager-off' });
+    await expect(invoke(IPC.worktreeMergeDispatch, { sessionId: 's1', kind: 'commit', title: 't' })).resolves.toEqual({ accepted: true, messageId: 'm2' });
+    await expect(invoke(IPC.workspaceCreate, { folders: ['/a', '/b'] })).resolves.toMatchObject({ reused: false });
+    await expect(invoke(IPC.cronSave, { id: 'c1' })).resolves.toEqual([{ id: 'c1' }]);
+    await expect(invoke(IPC.sessionSetSubagentModel, 's1', 'codex', 'explorer', 'gpt-5')).resolves.toBeUndefined();
+    expect(application.subagentRole.setSessionModel).toHaveBeenCalledWith({ sessionId: 's1', engine: 'codex', slug: 'explorer', model: 'gpt-5' });
+    await expect(invoke(IPC.raceCreate, { parentSessionId: 's1', prompt: 'go' })).resolves.toMatchObject({ group: { id: 'r1' } });
+    await invoke(IPC.sessionAnswerPermission, { sessionId: 's1', requestId: 'req-1', optionId: 'allow', note: 'ok' });
+    expect(application.sessionDispatch.answerPermission).toHaveBeenCalledWith({
+      sessionId: 's1',
+      requestId: 'req-1',
+      optionId: 'allow',
+      note: 'ok',
+    });
   });
 });

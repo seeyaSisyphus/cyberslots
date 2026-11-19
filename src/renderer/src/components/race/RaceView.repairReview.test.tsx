@@ -19,6 +19,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RaceGroup, RaceRepairRound } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 
 import { BuilderSection, RepairRoundView } from './RaceView';
 import { useChatStore } from '../../store/chatStore';
@@ -57,8 +59,8 @@ afterEach(async () => {
   document.body.innerHTML = '';
 });
 
-function race(partial: { repairRound: number; repairHistory?: RaceRepairRound[]; audit?: RaceGroup['audit'] }): RaceGroup {
-  return {
+function race(partial: { repairRound: number; repairHistory?: RaceRepairRound[]; audit?: RaceGroup['audit'] }): RaceViewModel {
+  return makeTestRaceViewModel({
     id: 'r1',
     stage: 'done',
     roles: { builder: { engine: 'codex', modelId: 'm' } },
@@ -67,7 +69,7 @@ function race(partial: { repairRound: number; repairHistory?: RaceRepairRound[];
     repairRound: partial.repairRound,
     maxRepairRounds: 3,
     repairHistory: partial.repairHistory,
-  } as unknown as RaceGroup;
+  });
 }
 
 const round1: RaceRepairRound = {
@@ -175,11 +177,15 @@ describe('RepairRoundView · 逐轮回看', () => {
 
 describe('RepairRoundView & BuilderSection · 闭环展示态与 LaneZoom 透传', () => {
   it('RepairRoundView：未完赛（auditing/repairing）原位泳道与放大 LaneZoom 显「待审阅」无🏁；done 显「已冲线 🏁」', async () => {
-    const liveAuditingRace = {
-      ...race({ repairRound: 1, repairHistory: [round1] }),
+    const liveAuditingRace = makeTestRaceViewModel({
+      id: 'r1',
       stage: 'auditing',
       roles: { builder: { engine: 'codex', modelId: 'm' }, auditor: { engine: 'kimi', modelId: 'k3' } },
-    } as unknown as RaceGroup;
+      sessions: { builder: 'b1' },
+      repairRound: 1,
+      maxRepairRounds: 3,
+      repairHistory: [round1],
+    });
     const cLive = await mount(<RepairRoundView race={liveAuditingRace} round={1} onPickRound={() => undefined} />);
     expect(cLive.textContent).toContain('待审阅');
     expect(cLive.textContent).not.toContain('已冲线');
@@ -234,7 +240,11 @@ describe('RepairRoundView & BuilderSection · 闭环展示态与 LaneZoom 透传
     // 1) live repairing → 执行者泳道显「修复中」
     const cRepairing = await mount(
       <BuilderSection
-        race={{ ...race({ repairRound: 1 }), stage: 'repairing', roles: baseRoles } as unknown as RaceGroup}
+        race={makeTestRaceViewModel(
+          { id: 'r1', stage: 'repairing', roles: baseRoles, sessions: { builder: 'b1' }, repairRound: 1 },
+          {},
+          { sessionStatuses: { builder: 'running' } },
+        )}
         hideAudit
       />,
     );
@@ -262,7 +272,11 @@ describe('RepairRoundView & BuilderSection · 闭环展示态与 LaneZoom 透传
     } as never);
     const cAuditing = await mount(
       <BuilderSection
-        race={{ ...race({ repairRound: 1 }), stage: 'auditing', roles: baseRoles } as unknown as RaceGroup}
+        race={makeTestRaceViewModel(
+          { id: 'r1', stage: 'auditing', roles: baseRoles, sessions: { builder: 'b1' }, repairRound: 1 },
+          {},
+          { sessionStatuses: { builder: 'idle' } },
+        )}
         hideAudit
       />,
     );
@@ -272,7 +286,11 @@ describe('RepairRoundView & BuilderSection · 闭环展示态与 LaneZoom 透传
     // 3) 只读回看 building 而后台真实处于 repairing：原位泳道与放大 LaneZoom 均显「待审阅」，绝不谎报「已停止」
     const cReview = await mount(
       <BuilderSection
-        race={{ ...race({ repairRound: 1 }), stage: 'repairing', roles: baseRoles } as unknown as RaceGroup}
+        race={makeTestRaceViewModel(
+          { id: 'r1', stage: 'repairing', roles: baseRoles, sessions: { builder: 'b1' }, repairRound: 1 },
+          {},
+          { sessionStatuses: { builder: 'idle' } },
+        )}
         review
         hideAudit
       />,
@@ -296,7 +314,14 @@ describe('RepairRoundView & BuilderSection · 闭环展示态与 LaneZoom 透传
     // 4) stage=done → 显「已冲线 🏁」
     const cDone = await mount(
       <BuilderSection
-        race={{ ...race({ repairRound: 1 }), stage: 'done', delivered: true, roles: baseRoles } as unknown as RaceGroup}
+        race={makeTestRaceViewModel({
+          id: 'r1',
+          stage: 'done',
+          delivered: true,
+          roles: baseRoles,
+          sessions: { builder: 'b1' },
+          repairRound: 1,
+        })}
         hideAudit
       />,
     );

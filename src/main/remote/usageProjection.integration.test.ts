@@ -33,7 +33,7 @@ vi.mock('../log/logger', () => ({
 vi.mock('../engine/modelContextWindow', () => ({ resolveModelContextWindow: async () => 0 }));
 
 import type { EngineAdapter } from '../engine/EngineAdapter';
-import type { EngineEvent, EngineEventEnvelope, SessionMeta } from '@shared/types';
+import type { EngineEvent, SessionMeta } from '@shared/types';
 import type { SessionRuntimeView } from '@shared/remote';
 import { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
@@ -119,7 +119,7 @@ describe('上下文占用：适配器 → SessionManager → 手机端 runtime �
   function wire(): { sm: SessionManager; runtime: SessionRuntimeView[]; windows: number[]; feed: (e: EngineEvent) => void } {
     const { sm, windows } = makeSessions();
     const { svc, runtime } = makeRemote();
-    sm.setEngineEventTap((batch: EngineEventEnvelope[]) => svc.ingestEngineEvents(batch));
+    sm.domainEvents.onEnvelopeBatch((batch) => svc.ingestEngineEvents([...batch]));
     const internals = sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void; flushBatch: () => void };
     const feed = (e: EngineEvent): void => {
       internals.onEngineEvent(SID, e);

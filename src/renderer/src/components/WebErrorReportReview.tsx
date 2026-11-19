@@ -12,6 +12,7 @@ import { Send, TriangleAlert, X } from 'lucide-react';
 import type { WebErrorReport } from '@shared/webBrowser';
 import { useEscClose } from '../hooks/useEscClose';
 import { usePasteImages } from '../hooks/usePasteImages';
+import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
@@ -67,6 +68,10 @@ export default function WebErrorReportReview({ sessionId, onClose }: {
     paste.clear();
     onClose();
   };
+  const onKeyDown = useSendKeyHandler<HTMLTextAreaElement>({
+    mode: 'ctrl-enter',
+    onSend: () => void submit(),
+  });
 
   return (
     <div className="absolute inset-0 z-40 flex items-center justify-center modal-backdrop p-3">
@@ -130,12 +135,7 @@ export default function WebErrorReportReview({ sessionId, onClose }: {
             className="w-full resize-none rounded-lg border border-line bg-bg-input px-2.5 py-2 text-[12px] leading-5 text-ink outline-none focus:border-accent disabled:opacity-50"
             onChange={(e) => setNote(e.target.value)}
             onPaste={paste.paste}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-                e.preventDefault();
-                void submit();
-              }
-            }}
+            onKeyDown={onKeyDown}
           />
           <div className="mt-2">
             <PastedImageTray images={paste.images} onRemove={paste.remove} />

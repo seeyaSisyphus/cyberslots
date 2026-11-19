@@ -17,13 +17,15 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import JudgePanel from './JudgePanel';
 import RaceView from './RaceView';
 
-function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
-  return {
+function makeRace(overrides: Partial<RaceGroup> = {}): RaceViewModel {
+  return makeTestRaceViewModel({
     id: 'r1',
     prompt: '设计一个缓存层',
     cwd: 'C:/work',
@@ -45,7 +47,7 @@ function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
     createdAt: 100,
     updatedAt: 200,
     ...overrides,
-  };
+  });
 }
 
 const REC = {
@@ -70,7 +72,7 @@ describe('JudgePanel · 回看态初审意见可见性', () => {
       root.unmount();
     });
     container.remove();
-    useRaceStore.setState({ preJudging: {} });
+    useRaceStore.setState({ races: {} });
     useChatStore.setState({ ui: {} } as never);
   });
 
@@ -131,7 +133,6 @@ describe('JudgePanel · 初审评审中卡片高度稳定', () => {
 
   beforeEach(() => {
     useChatStore.setState({ settings: { language: 'zh' } as never, ui: {} as never });
-    useRaceStore.setState({ preJudging: { r1: true } });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -142,7 +143,7 @@ describe('JudgePanel · 初审评审中卡片高度稳定', () => {
       root.unmount();
     });
     container.remove();
-    useRaceStore.setState({ preJudging: {} });
+    useRaceStore.setState({ races: {} });
     useChatStore.setState({ ui: {} } as never);
   });
 
@@ -270,7 +271,7 @@ describe('JudgePanel · 方案一结构收敛（单主轴聚焦 + 参考条）',
     });
     container.remove();
     document.body.innerHTML = '';
-    useRaceStore.setState({ races: {}, activeRaceId: null, preJudging: {}, errors: {} });
+    useRaceStore.setState({ races: {}, activeRaceId: null });
     useChatStore.setState({ sessions: [], activeSessionId: null, ui: {} } as never);
   });
 
@@ -389,7 +390,16 @@ describe('JudgePanel · 方案一结构收敛（单主轴聚焦 + 参考条）',
     // 采纳后：顶层双栏收起，全页收敛为单主轴（参考条 + 裁判泳道）
     await act(async () => {
       useRaceStore.setState({
-        races: { r1: { ...base, adopt: { strategy: 'preferA' }, preJudgeMode: 'auto' } },
+        races: {
+          r1: makeRace({
+            stage: 'judging',
+            adopt: { strategy: 'preferA' },
+            preJudgeMode: 'auto',
+            preJudgeRecommendation: REC,
+            artifacts: { planA: '# 方案 A 标题', planB: '# 方案 B 标题' },
+            sessions: { racerA: 'sess-a', racerB: 'sess-b', judge: 'sess-judge' },
+          }),
+        },
       });
     });
     expect(container.querySelector('.max-w-\\[1320px\\]')).toBeNull();

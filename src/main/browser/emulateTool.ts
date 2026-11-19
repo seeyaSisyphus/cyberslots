@@ -5,6 +5,7 @@
  */
 
 import type { CDPSession, Page } from "playwright-core";
+import { isPlainRecord } from "@shared/jsonNarrow";
 import { BUDGET } from "./budget";
 import type { PageRef } from "./pageRef";
 import type { BrowserToolDef } from "./policy";
@@ -218,10 +219,6 @@ const RESETTABLE_KEYS = new Set([
   "viewport",
   "all",
 ]);
-
-function isPlainRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
 
 function validateViewportArg(vp: unknown): string | undefined {
   if (vp === undefined || vp === null) return undefined;

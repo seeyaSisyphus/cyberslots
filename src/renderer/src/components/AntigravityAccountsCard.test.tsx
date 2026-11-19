@@ -12,11 +12,12 @@ import { AntigravityConfigCard } from './SettingsAntigravity';
 
 const url = 'https://accounts.google.com/o/oauth2/auth?client_id=FAKE_CLIENT';
 const secondUrl = 'https://accounts.google.com/o/oauth2/auth?client_id=FAKE_SECOND';
+const FRESH_AT = Date.now();
 const pool: AntigravityAccountPoolSnapshot = {
   activeSlot: 1,
-  queriedAt: 1,
+  queriedAt: FRESH_AT,
   accounts: [
-    { slot: 1, isolated: false, configured: true, status: 'ready', email: 'account1@example.com', quota: { queriedAt: 1, windows: [{ channel: 'argon', window: 'weekly', remainingFraction: 0.5 }] } },
+    { slot: 1, isolated: false, configured: true, status: 'ready', email: 'account1@example.com', quota: { queriedAt: FRESH_AT, windows: [{ channel: 'argon', window: 'weekly', remainingFraction: 0.5 }] } },
     { slot: 2, isolated: true, status: 'auth-required', login: { status: 'waiting-for-code', authorizationUrl: url } },
     { slot: 3, isolated: true, status: 'unverified' },
     { slot: 4, isolated: true, status: 'restricted' },
@@ -32,6 +33,7 @@ afterEach(async () => {
 
 type ApiMocks = {
   antigravityAccountsGet: ReturnType<typeof vi.fn>;
+  antigravityAccountRefresh: ReturnType<typeof vi.fn>;
   antigravityAccountSelect: ReturnType<typeof vi.fn>;
   antigravityAccountLogin: ReturnType<typeof vi.fn>;
   antigravityAccountAuthSubmit: ReturnType<typeof vi.fn>;
@@ -44,6 +46,7 @@ type ApiMocks = {
 function mockApi(overrides: Partial<ApiMocks> = {}): ApiMocks {
   const api: ApiMocks = {
     antigravityAccountsGet: overrides.antigravityAccountsGet ?? vi.fn(async () => pool),
+    antigravityAccountRefresh: overrides.antigravityAccountRefresh ?? vi.fn(async () => pool),
     antigravityAccountSelect: overrides.antigravityAccountSelect ?? vi.fn(async () => pool),
     antigravityAccountLogin: overrides.antigravityAccountLogin ?? vi.fn(async () => pool),
     antigravityAccountAuthSubmit: overrides.antigravityAccountAuthSubmit ?? vi.fn(async () => pool),
@@ -221,7 +224,7 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
             configured: true,
             status: 'ready',
             quota: {
-              queriedAt: 1,
+              queriedAt: FRESH_AT,
               windows: [
                 { channel: 'thirdParty', window: '5h', remainingFraction: 0.25 },
                 { channel: 'thirdParty', window: 'weekly', remainingFraction: 0 },
@@ -505,6 +508,106 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     api.antigravityAccountsGet.mockResolvedValueOnce(postLoginVerifyingPool);
     await clickRefresh(container);
     expect(container.textContent).toContain('已登录，额度查询中');
+  });
+
+  it('24h staleQuota 状态行展示参考时间，单槽刷新只让对应槽旋转', async () => {
+    const now = Date.now();
+    const staleAt = now - 3 * 3_600_000;
+    const stalePool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: staleAt,
+      multiAccountSupported: true,
+      refreshing: true,
+      refreshingSlots: [2],
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          email: 's1@example.com',
+          staleQuota: {
+            queriedAt: staleAt,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.65 }],
+          },
+        },
+        {
+          slot: 2,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 's2@example.com',
+          quota: {
+            queriedAt: now,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.9 }],
+          },
+        },
+      ],
+    };
+    const api = mockApi({
+      antigravityAccountsGet: vi.fn(async () => stalePool),
+      antigravityAccountRefresh: vi.fn(async (slot: number) => ({
+        ...stalePool,
+        refreshing: true,
+        refreshingSlots: [slot],
+      })),
+    });
+    const container = await mount();
+    await flush();
+
+    expect(container.textContent).toContain('65%');
+    expect(container.textContent).toContain('参考 · 3h');
+
+    const slotRefreshBtns = [...container.querySelectorAll<HTMLButtonElement>('button[aria-label="刷新此账号额度"]')];
+    expect(slotRefreshBtns).toHaveLength(2);
+    expect(slotRefreshBtns[0]!.disabled).toBe(false);
+    expect(slotRefreshBtns[1]!.disabled).toBe(true);
+    expect(slotRefreshBtns[1]!.querySelector('.brand-sparkle')).toBeTruthy();
+
+    await act(async () => {
+      slotRefreshBtns[0]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(api.antigravityAccountRefresh).toHaveBeenCalledWith(1);
+  });
+
+  it('refreshingScope 为 single 时顶部「全部刷新」按钮保持可点，为 all 时禁用防连点', async () => {
+    const basePool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: FRESH_AT,
+      multiAccountSupported: true,
+      refreshing: true,
+      refreshingScope: 'single',
+      refreshingSlots: [1],
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 's1@example.com' },
+      ],
+    };
+    let onUpdated: ((snap: AntigravityAccountPoolSnapshot) => void) | undefined;
+    mockApi({
+      antigravityAccountsGet: vi.fn(async () => basePool),
+    });
+    Object.defineProperty(window.cyberslots, 'onAntigravityAccountsUpdated', {
+      value: (cb: (snap: AntigravityAccountPoolSnapshot) => void) => {
+        onUpdated = cb;
+        return () => {
+          onUpdated = undefined;
+        };
+      },
+      configurable: true,
+    });
+    const container = await mount();
+    await flush();
+
+    const topBtn = container.querySelector<HTMLButtonElement>('button[aria-label="刷新账号状态"]');
+    expect(topBtn).toBeTruthy();
+    expect(topBtn?.disabled).toBe(false);
+
+    await act(async () => {
+      onUpdated?.({ ...basePool, refreshingScope: 'all' });
+      await Promise.resolve();
+    });
+    expect(topBtn?.disabled).toBe(true);
   });
 });
 

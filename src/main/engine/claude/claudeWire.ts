@@ -15,6 +15,7 @@ import type {
   ToolCallContent,
 } from '@shared/types';
 import { CLAUDE_EFFORTS } from '@shared/engineModelCatalog';
+import { optNum as num, optStr as str } from '@shared/jsonNarrow';
 import { isBuiltinMcpTool } from '@shared/mcpToolName';
 import { shellCommandTitle } from '@shared/shellCommand';
 import { normalizeSkillProposals } from '@shared/skillProposal';
@@ -29,6 +30,7 @@ import {
   CLAUDE_TERMINAL_REASON_CATALOG,
   CLAUDE_TOOL_CATALOG,
 } from './dialect';
+import { parseClaudeRecordOrUndefined } from './dialect/wireParse';
 
 /** stdout 行缓冲硬上限（沿用原 8MiB 阈值；帧器按 UTF-8 字节计量）：畸形/洪水输出的堆保护闸。 */
 export const MAX_STDOUT_BUFFER_CHARS = 8 * 1024 * 1024;
@@ -257,13 +259,7 @@ export interface ClaudeMonitorCard {
   eventCount: number;
 }
 
-export function str(v: unknown): string | undefined {
-  return typeof v === 'string' && v ? v : undefined;
-}
-
-export function num(v: unknown): number | undefined {
-  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
-}
+export { num, str };
 
 /** Claude 工具名 → 统一 toolKind（与 kimi/codex 同口径，供渲染层折叠分组）。 */
 export function mapToolKind(name: string): string {
@@ -497,12 +493,8 @@ export function extractAgentOutputMeta(
     }
     if (typeof r !== 'object') continue;
     if (typeof r.content === 'string') {
-      try {
-        const parsed = JSON.parse(r.content) as Record<string, unknown>;
-        if (parsed && typeof parsed === 'object') r = parsed;
-      } catch {
-        /* 纯文本 tool_result，非结构化报告 */
-      }
+      const parsed = parseClaudeRecordOrUndefined(r.content);
+      if (parsed) r = parsed;
     }
     if (!('resolvedModel' in r) && !('modelsUsed' in r) && !('outputFile' in r) && !('totalToolUseCount' in r)) continue;
     const modelsUsed = Array.isArray(r.modelsUsed) ? r.modelsUsed.filter((m): m is string => typeof m === 'string') : undefined;

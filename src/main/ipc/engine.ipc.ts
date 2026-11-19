@@ -1,0 +1,360 @@
+/**
+ * Engine config/CLI update, catalog, Antigravity account pool, usage, pricing & quota IPC domain registration.
+ */
+
+import { app } from 'electron';
+import { join } from 'node:path';
+import { isAntigravityAccountSlot, type AntigravityAccountSlotId } from '@shared/antigravity';
+import { IPC } from '@shared/ipc';
+import type { EngineConfigsSnapshot, EngineId, TurnUsageCostRequest, UsageStatsQuery } from '@shared/types';
+import { readEngineConfigs } from '../config/engineConfigs';
+import { antigravityCatalogSnapshotFromProbe, warmAntigravityCatalog } from '../engine/antigravity/antigravityCatalogProbe';
+import { getAntigravityWarmupService } from '../engine/antigravity/antigravityWarmup';
+import { probeClaudeSkillProposals } from '../engine/claude/claudeSkillProposalProbe';
+import { invalidateFailedCliVersionProbes } from '../engine/cliVersionProbe';
+import { compatAudit } from '../engine/compatAudit';
+import { engineCliReadingFromSnapshot, engineCliReadingsFromSnapshot } from '../engine/engineCliReadings';
+import {
+  cancelEngineCliUpdate,
+  computeAllEngineCliPlans,
+  engineCliUpdateQueued,
+  engineCliUpdateRunning,
+  flushQueuedEngineCliUpdate,
+  runEngineCliUpdate,
+  setEngineCliUpdateOutcomeListener,
+  setEngineCliUpdateProgressListener,
+} from '../engine/engineCliUpdate';
+import { fetchOmpCatalogCached } from '../engine/ompShared/resolveOmp';
+import { piCatalogSnapshotFromProbe, warmPiCatalog } from '../engine/pi/piCatalogProbe';
+import { clearUpgradeMarker, readUpgradeMarker, reconcileUpgradeMarker } from '../engine/upgradeMarker';
+import { log } from '../log/logger';
+import { antigravityAccountPool } from '../providers/antigravity/accountPool';
+import { holidayCalendar, holidayCalendarStatus, refreshHolidayCalendar } from '../usage/holidayCalendar';
+import { queryOmpQuota } from '../usage/ompQuota';
+import { effectivePricingTable, pricingRefreshStatus, refreshModelPricing, setHolidayCalendar } from '../usage/pricing';
+import { getProviderQuotas } from '../usage/providerQuota';
+import { handleIpc as handle, summarizeIpcArgs } from '../util/ipcHandle';
+import type { IpcRegisterContext } from './types';
+
+/** engineConfigsGet 的短 TTL 结果缓存 — 配置读取 + CLI 版本探测改走异步
+ *  spawn（见 readEngineConfigs），主进程事件循环不再被 spawnSync 占住。 */
+let engineConfigsCache: { at: number; key: string; snap: EngineConfigsSnapshot } | null = null;
+let engineConfigsLoading: Promise<EngineConfigsSnapshot> | null = null;
+let engineConfigsLoadingKey = '';
+/** 缓存代数：升级尝试后作废时 ++，作废前发出的读取不得再写回（哪怕它后来才落定）。 */
+let engineConfigsGen = 0;
+const ENGINE_CONFIGS_CACHE_TTL = 10_000;
+
+/**
+ * 作废 engineConfigs 快照缓存 —— **连在途读取一起去重**。
+ *
+ * 只把 `engineConfigsCache` 置 null 不够：升级期间可能已有一个非 force 的读取挂在
+ * `engineConfigsLoading` 上（替换窗口里探到「未安装」），升级收尾后的首屏会 join
+ * 到它并拿到瞬态快照。故同时清在途账本并用代数拒绝迟到的写回。
+ */
+export function invalidateEngineConfigsSnapshot(): void {
+  engineConfigsGen++;
+  engineConfigsCache = null;
+  engineConfigsLoading = null;
+  engineConfigsLoadingKey = '';
+}
+
+/** 快照 → 单引擎计划读数（版本 + 安装态）的映射在
+ *  `engine/engineCliReadings`（唯一映射点，含各引擎 installed 口径说明）。
+ *  这里只消费：**只取 version 会丢掉「装没装」**，计划层就只能靠版本号猜。 */
+function readEngineConfigsCached(
+  force: boolean,
+  opts: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string; piCliPath?: string; antigravityCliPath?: string },
+): Promise<EngineConfigsSnapshot> {
+  // 缓存键覆盖所有影响探测结果的设置项，改路径后下一次读取自动失效。
+  const key = `${opts.claudeCliPath ?? ''}|${opts.dshCliPath ?? ''}|${opts.dshSourceDir ?? ''}|${opts.piCliPath ?? ''}|${opts.antigravityCliPath ?? ''}`;
+  const now = Date.now();
+  if (
+    !force &&
+    engineConfigsCache &&
+    engineConfigsCache.key === key &&
+    now - engineConfigsCache.at < ENGINE_CONFIGS_CACHE_TTL
+  ) {
+    return Promise.resolve(engineConfigsCache.snap);
+  }
+  // 并发读取（含 force）汇合到同一次在途读取；force 只绕过上面的 10s 结果缓存。
+  // 升级收尾的 invalidate 会清掉在途账本，所以这里 join 到的必是作废后新起的读取。
+  if (engineConfigsLoading && engineConfigsLoadingKey === key) {
+    return engineConfigsLoading;
+  }
+  const gen = engineConfigsGen;
+  const loaded = readEngineConfigs(opts).then((snap) => {
+    // 读取期间被作废（升级收尾）→ 结果只回给调用方，不得写回缓存。
+    if (gen === engineConfigsGen) engineConfigsCache = { at: Date.now(), key, snap };
+    return snap;
+  });
+  engineConfigsLoading = loaded;
+  engineConfigsLoadingKey = key;
+  return loaded.finally(() => {
+    if (engineConfigsLoading === loaded) {
+      engineConfigsLoading = null;
+      engineConfigsLoadingKey = '';
+    }
+  });
+}
+
+export function registerEngineIpc({
+  sessions,
+  settings,
+  opencodeHost,
+  dshCatalog,
+  onEngineCliUpdateOutcome,
+  onEngineCliUpdateProgress,
+}: IpcRegisterContext): void {
+  // 用量统计 — 扫描各会话消息文件的 turn_end 统计行按时间桶聚合。
+  handle(IPC.usageStats, (_e, query: UsageStatsQuery) => sessions.usageStats(query));
+  // 会话顶栏累计费用：与该会话 usageRows 同口径（fork/切引擎历史自然保留）。
+  handle(IPC.sessionUsageCost, (_e, sessionId: string) => sessions.sessionUsageCost(sessionId));
+  // 单条回答费用：渲染层传 turn_end 快照批量计算（同费率表/归一/错峰口径）。
+  handle(IPC.turnUsageCosts, (_e, sessionId: string, turns: TurnUsageCostRequest[]) => sessions.turnUsageCosts(sessionId, turns));
+  // 供应商套餐余量/余额 — key 只在主进程使用，结果不含任何密钥。
+  // deepseek 余额固定追加 dsh 凭据链探测（dsh 引擎默认启用，dshCredential.ts）。
+  handle(IPC.providerQuota, (_e, force?: boolean) => getProviderQuotas(!!force));
+  // 当前生效费率表（含来源标记）— 设置页费率管理展示。
+  handle(IPC.pricingTable, () => effectivePricingTable());
+  // 在线费率表现状与手动刷新：自动刷新只有「启动后台 + 7 天节流」一条路，
+  // 用户看到用量页费用 `—` 时无从判断是模型上游无价还是本机缓存旧 ——
+  // 故给出状态（更新时刻/在线条目/上次失败）与跳过净流的刷新入口（同节假日日历）。
+  handle(IPC.pricingStatus, () => pricingRefreshStatus());
+  handle(IPC.pricingRefresh, async () => {
+    await refreshModelPricing(join(app.getPath('userData'), 'model-pricing.json'), { force: true });
+    return pricingRefreshStatus();
+  });
+  // 非工作日日历（法定节假日 + 调休补班）— 「非工作日全天谷价」的判定依据。
+  // 数据源是第三方开放镜像（非官方 API），拿不到时降级为只认周末；状态查询
+  // 必须把降级态透出，刷新入口让用户可手动重试（新年份通知未发布时如此）。
+  handle(IPC.holidayCalendarStatus, () => holidayCalendarStatus());
+  handle(IPC.holidayCalendarRefresh, async () => {
+    await refreshHolidayCalendar(join(app.getPath('userData'), 'holiday-cn.json'), true);
+    setHolidayCalendar(holidayCalendar());
+    return holidayCalendarStatus();
+  });
+
+  // CLI 配置只读快照 — key 从不跨进 renderer（只有 hasKey 标记）。
+  // 短 TTL 结果缓存：选择器每次展开都会调这里；版本/auth 探测走异步 spawn，
+  // 不会再因 spawnSync 卡住主进程。非显式场景复用缓存；设置页显式「刷新」传 force。
+  handle(IPC.engineConfigsGet, (_e, force?: boolean) => {
+    const s = settings.get();
+    return readEngineConfigsCached(!!force, { claudeCliPath: s.claudeCliPath ?? '', dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath, antigravityCliPath: s.antigravityCliPath });
+  });
+  // Claude ProposeSkills 能力探针（设置页开关用；5min 缓存，force = 重新检测）。
+  handle(IPC.claudeSkillProposalsProbe, (_e, force?: boolean) => {
+    const s = settings.get();
+    return probeClaudeSkillProposals(s.claudeCliPath, !!force, s.engineDefaults?.claude?.modelId);
+  });
+  // 引擎 CLI 版本检测：current 复用 engineConfigs 快照（10s TTL，选择器高频路径），
+  // latest 走 engineCliUpdate 自己的 registry 缓存（10min TTL，force = 显式「检查更新」）。
+  // 两条缓存的 TTL 差异是刻意的：版本读数要跟手，registry 查询是外网动作。
+  handle(IPC.engineCliVersionsGet, async (_e, force?: boolean) => {
+    const s = settings.get();
+    // force = 显式「检查更新」/ 升级终态后的重拉：必须绕过 10s 快照与在途读取，
+    // 否则会 join 到升级替换窗口里发起的旧读取，把瞬态「未安装」再端回来。
+    // 失败探测还有 5 分钟 TTL：用户可能刚按提示修好运行时（如升 Bun），此时
+    // 「检查更新」必须真的重探失败项，否则界面继续报「未检测到」，看起来像无响应。
+    if (force) invalidateFailedCliVersionProbes();
+    const snap = await readEngineConfigsCached(!!force, {
+      claudeCliPath: s.claudeCliPath ?? '',
+      dshCliPath: s.dshCliPath,
+      dshSourceDir: s.dshSourceDir,
+      piCliPath: s.piCliPath,
+      antigravityCliPath: s.antigravityCliPath,
+    });
+    const versions = await computeAllEngineCliPlans(s, engineCliReadingsFromSnapshot(snap), !!force);
+    return {
+      versions,
+      updating: engineCliUpdateRunning(),
+      queued: engineCliUpdateQueued(),
+    };
+  });
+  // 一键升级：忙闸（在跑的引擎**入队等空闲**）+ 停引擎 + 锚定 npm 安装 + 版本校验。
+  // 版本探测缓存的作废在 core 的回读校验前完成（契约 336）；这里只负责让
+  // engineConfigs 的 10s 快照失效（含在途读取），否则升级结束后的首屏会读到旧值。
+  const cliUpdateDeps = {
+    // 升级中断标记落在 userData：只有应用被硬杀/崩溃时才会留下，下次启动据此对账。
+    markerDir: app.getPath('userData'),
+    gate: {
+      busySessions: (e: EngineId) => sessions.engineCliUpdateBlockers(e),
+      // 明细只用于日志/诊断：与计数同源（同一 SessionManager 方法产出），不会分叉。
+      blockersDetail: (e: EngineId) => sessions.engineCliUpdateBlockersDetail(e),
+      stopEngine: (e: EngineId) => sessions.stopEngineForCliUpdate(e),
+      // 外部实例（用户自己起的 kimi web）停不掉也不该被替换：有就拒绝升级。
+      externalRunning: (e: EngineId) => sessions.externalEngineRunning(e),
+    },
+    readCurrent: async (e: EngineId) => {
+      const s = settings.get();
+      const snap = await readEngineConfigsCached(true, {
+        claudeCliPath: s.claudeCliPath ?? '',
+        dshCliPath: s.dshCliPath,
+        dshSourceDir: s.dshSourceDir,
+        piCliPath: s.piCliPath,
+        antigravityCliPath: s.antigravityCliPath,
+      });
+      return engineCliReadingFromSnapshot(snap, e).version;
+    },
+  };
+  /** 排队升级的低频兜底扫描句柄（见下方 setInterval 注释）。 */
+  let cliUpdateQueueSweep: NodeJS.Timeout;
+  // 引擎回到空闲 → 收口排队中的升级（与子代理账本同一批钩子：判据同为「能否停引擎进程」）。
+  sessions.onEngineIdleForCliUpdate = (engine) => {
+    void flushQueuedEngineCliUpdate(engine, settings.get(), cliUpdateDeps).then(() => {
+      // 升级可能刚替换了包文件：让设置页下次读取拿到新版本（含作废在途读取）。
+      invalidateEngineConfigsSnapshot();
+    });
+  };
+  // 安全网：排队收口主要靠事件钩子（会话转 idle / 后台账本归零），但「挡住升级」
+  // 的条件不止回合在跑 —— 例如会话 idle 却挂着活跃 goal（canSuspendAdapter 明拒），
+  // 其结束路径未必发 session.status 事件。低频兜底扫描保证排队项最终一定收敛，
+  // 不会因为某条结束路径没发事件而永久挂着（用户以为排了队、实际永远不执行）。
+  // flush 内部会复查忙闸，仍忙则原样保留，故这里无脑调用是幂等且廉价的。
+  cliUpdateQueueSweep = setInterval(() => {
+    for (const engine of engineCliUpdateQueued()) {
+      void flushQueuedEngineCliUpdate(engine, settings.get(), cliUpdateDeps).then(() => {
+        invalidateEngineConfigsSnapshot();
+      });
+    }
+  }, 30_000);
+  cliUpdateQueueSweep.unref?.();
+  // 升级状态告知：用户点下按钮后可能已离开设置页，结果必须主动推。
+  // 推送出口由 index.ts 注入（mainWindow 归它持有）—— 这里只负责先让快照失效。
+  // 版本探测缓存的作废在 core 里（成功：回读校验前；失败：finally），此处不重复清。
+  setEngineCliUpdateOutcomeListener((outcome) => {
+    invalidateEngineConfigsSnapshot();
+    onEngineCliUpdateOutcome?.(outcome);
+  });
+  /**
+   * 上次升级是否被硬杀/崩溃打断（POSIX 上 npm 子进程 detached，退出后仍会跑完）。
+   *
+   * 只做「如实对账 + 留痕」：装到目标 / 仍是起点都清标记；既不是起点也不是目标、
+   * 或读不到版本时保留标记并 warn —— 这时 CLI 可能处于半替换状态，界面版本表会
+   * 显示「未安装/读不到」，比假装无事发生更容易被用户发现。
+   */
+  const reconcileInterruptedUpgrade = async (): Promise<void> => {
+    const dir = cliUpdateDeps.markerDir;
+    const marker = readUpgradeMarker(dir);
+    if (!marker) return;
+    const engine = marker.engine as EngineId;
+    let installed: string | undefined;
+    try {
+      installed = await cliUpdateDeps.readCurrent(engine);
+    } catch {
+      installed = undefined;
+    }
+    const verdict = reconcileUpgradeMarker({ marker, installed });
+    if (verdict.kind === 'completed' || verdict.kind === 'not-applied') {
+      clearUpgradeMarker(dir);
+      log.info('engine.update', 'interrupted upgrade reconciled', {
+        engine,
+        from: marker.from,
+        to: marker.to,
+        installed,
+        verdict: verdict.kind,
+      });
+      invalidateEngineConfigsSnapshot();
+      return;
+    }
+    log.warn('engine.update', 'interrupted upgrade left an unverified CLI', {
+      engine,
+      from: marker.from,
+      to: marker.to,
+      installed,
+      verdict: verdict.kind,
+      phase: marker.phase,
+      at: marker.at,
+    });
+    invalidateEngineConfigsSnapshot();
+  };
+  setTimeout(() => {
+    void reconcileInterruptedUpgrade().catch(() => undefined);
+  }, 3_000).unref?.();
+
+  handle(IPC.engineCliUpdate, async (_e, engine: EngineId, options?: { allowUncertified?: boolean }) => {
+    // 用户一键升级：只升到认证清单内的版本（未认证时返回 uncertified，提示先跑 doctor）。
+    // `allowUncertified` = 用户在「未认证」提示里显式选择「仍要升级」（一次一确认，不记忆）。
+    const result = await runEngineCliUpdate(engine, settings.get(), cliUpdateDeps, {
+      enforceCertification: true,
+      allowUncertified: options?.allowUncertified === true,
+    });
+    // 升级尝试**无论成败**都可能动过包文件：engineConfigs 的 10s 快照必须失效，
+    // 否则升级结束后的首屏仍可能读到替换窗口里的「未安装 / 无法自动升级」。
+    invalidateEngineConfigsSnapshot();
+    return result;
+  });
+  // 升级进度（阶段 / 字节 / 速度 / ETA）：主进程节流后推，渲染层只做展示。
+  setEngineCliUpdateProgressListener((progress) => onEngineCliUpdateProgress?.(progress));
+  // 取消：排队项直接撤销；正在跑的直接中止（直连下载保留分片，更新器杀进程）。
+  handle(IPC.engineCliUpdateCancel, (_e, engine: EngineId) => cancelEngineCliUpdate(engine));
+  // 引擎兼容性审计快照（设置页诊断卡首次打开时拉取；增量走推送）。
+  handle(IPC.compatAuditGet, () => compatAudit.snapshot());
+  // opencode 模型目录 — 主进程代理 /config/providers（renderer 不直连
+  // serve 端口，server 密码不出主进程）；按需启动 server。
+  handle(IPC.opencodeCatalogGet, (_e, force?: boolean) => opencodeHost.getCatalog(force));
+  // dsh 模型目录 — 主进程代理 session/modelCatalog（renderer 不直连 server 端口）；
+  // 按 server 代次缓存（force = 重拉），按需启动 server。
+  handle(IPC.dshCatalogGet, (_e, force?: boolean) => dshCatalog.get(force));
+  // omp 模型目录 — 主进程代理 `omp models --json`，进程级缓存（force = 重拉）。
+  // 注意：fast 路径（--no-extensions）只含静态模型，会丢 codebuddy 等运行时扩展。
+  // 如果 renderer 端发现"已知运行时 provider 缺失"，应 force=true 重拉一次 full 路径。
+  handle(IPC.ompCatalogGet, (_e, force?: boolean) => fetchOmpCatalogCached(!!force));
+  // Pi 模型目录 — 无活会话时由主进程起一次性只读 RPC 探针（复用 PiTransport /
+  // resolvePiCli / rememberPiCatalog）。renderer 只在 Pi 消费点懒调用；force =
+  // 显式刷新（绕过成功缓存与失败冷却）。
+  handle(IPC.piCatalogGet, async (_e, force?: boolean) => {
+    const s = settings.get();
+    const result = await warmPiCatalog({ explicitPath: s.piCliPath, force: !!force });
+    // 身份未解析时投影为空目录（不得回落到 authority 的旧模型）；已解析同一
+    // CLI 的旧可靠目录随 error 一起保留。
+    return piCatalogSnapshotFromProbe(result);
+  });
+  const accountPool = (): ReturnType<typeof antigravityAccountPool> =>
+    antigravityAccountPool({ rootDir: join(app.getPath('userData'), 'antigravity'), cliPath: settings.get().antigravityCliPath });
+  const accountSlot = (slot: unknown): AntigravityAccountSlotId => {
+    if (!isAntigravityAccountSlot(slot)) throw new Error('Invalid Antigravity account slot');
+    return slot;
+  };
+  // 模型目录按 catalogKey（CLI 身份 + 账号槽）分键：每个槽各有自己的目录缓存，
+  // 并发探测互不顶掉（见 antigravityCatalogProbe 的分键 generation/inflight）。
+  // 第二个参数缺省 = activeSlot（既有调用只传 force，语义不变）；显式传槽时按该
+  // 会话/账号取目录，切槽（accountSelect）后读到的本来就是目标槽自己的目录键。
+  handle(IPC.antigravityCatalogGet, async (_e, force?: boolean, slot?: unknown) => {
+    const s = settings.get();
+    const pool = accountPool();
+    const target = slot === undefined ? pool.activeSlot : accountSlot(slot);
+    const result = await warmAntigravityCatalog({ cliPath: s.antigravityCliPath, account: pool.account(target), force: !!force });
+    return antigravityCatalogSnapshotFromProbe(result);
+  });
+  handle(IPC.antigravityAccountsGet, (_e, refresh?: boolean, prioritySlot?: unknown) =>
+    accountPool().queryAll(
+      !!refresh,
+      false,
+      isAntigravityAccountSlot(prioritySlot) ? { prioritySlot } : undefined,
+    ),
+  );
+  handle(IPC.antigravityAccountRefresh, (_e, slot: unknown) => accountPool().refreshSlot(accountSlot(slot)));
+  handle(IPC.antigravityAccountAdd, () => accountPool().addSlot());
+  handle(IPC.antigravityAccountRemove, (_e, slot: unknown) => accountPool().removeSlot(accountSlot(slot)));
+  handle(IPC.antigravityAccountSelect, (_e, slot: unknown) => accountPool().setActiveSlot(accountSlot(slot)));
+  handle(IPC.sessionSwitchAntigravityAccount, (_e, sessionId: string, slot: unknown) =>
+    sessions.switchAntigravityAccount(sessionId, accountSlot(slot)),
+  );
+  handle(IPC.antigravityAccountLogin, (_e, slot: unknown) => accountPool().login(accountSlot(slot)));
+  handle(IPC.antigravityAccountAuthSubmit, (_e, slot: unknown, input: string) => accountPool().submitLogin(accountSlot(slot), input), 'ipc', (args) => [
+    { slot: (summarizeIpcArgs([args[0]]) as unknown[])[0], input: { len: typeof args[1] === 'string' ? (args[1] as string).length : 0 } },
+  ]);
+  handle(IPC.antigravityAccountLoginCancel, (_e, slot: unknown) => accountPool().cancelLogin(accountSlot(slot)));
+  handle(IPC.antigravityAccountLogout, (_e, slot: unknown) => accountPool().logout(accountSlot(slot)));
+  handle(IPC.antigravityWarmupStatus, () =>
+    getAntigravityWarmupService()?.status() ?? { running: false, activeSlots: [], accounts: [] },
+  );
+  handle(IPC.antigravityWarmupRun, (_e, slots?: unknown) => {
+    const validSlots = Array.isArray(slots) ? slots.filter(isAntigravityAccountSlot) : undefined;
+    const svc = getAntigravityWarmupService();
+    return svc ? svc.runNow(validSlots) : { running: false, activeSlots: [], accounts: [] };
+  });
+  // omp Claude 系列余量 — 调 `omp usage --json --provider google-antigravity`，无需活跃会话。
+  handle(IPC.ompQuota, (_e, force?: boolean) => queryOmpQuota(!!force));
+}

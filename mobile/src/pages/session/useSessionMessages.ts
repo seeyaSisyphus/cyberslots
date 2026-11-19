@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { translate } from '../../i18n';
 import { useForeground } from '../../hooks/useForeground';
 import type { EngineInfo, RemoteMessage, RemoteQueuedItem } from '../../rpc/protocol';
 import { useDispatchAbortedEffect } from '../../store/dispatchAborted';
@@ -725,7 +726,7 @@ export function useSessionMessages({
       // 阶梯耗尽仍未确认（桌面渲染层锁屏/崩溃等极端窗口）：不再静默放弃——
       // 气泡仍以 pending 形态驻留，给用户一个明确核对提示，防「以为没发出又发一条」。
       if (pendingRef.current.some((x) => x.id === expectId)) {
-        showToast('发送状态未确认 · 请稍后下拉刷新核对');
+        showToast(translate('sendUnconfirmed'));
       }
     },
     [refetch, showToast],

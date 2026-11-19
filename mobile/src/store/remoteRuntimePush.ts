@@ -96,3 +96,25 @@ export function foldMobileUsagePush(
   };
   return { sessionId: sid, merged };
 }
+
+/** undo 回退时清除单会话的 Swarm 投影，避免旧成员/消息板状态残留。 */
+export function clearRuntimeSwarmOnUndo(
+  runtimeBySession: Record<string, SessionRuntimeView>,
+  sid: string,
+): Record<string, SessionRuntimeView> | undefined {
+  const rt = runtimeBySession[sid];
+  if (!rt) return undefined;
+  return {
+    ...runtimeBySession,
+    [sid]: { ...rt, swarmSnapshot: undefined, swarmRunning: 0 },
+  };
+}
+
+/** 判断单会话 Swarm 是否处于未初始化/清空态且仍留有隐藏签名，用于自动复位 dismiss。 */
+export function shouldClearSwarmDismiss(
+  view: SessionRuntimeView,
+  dismissed: Record<string, string | undefined>,
+  sid: string,
+): boolean {
+  return (!view.swarmSnapshot || view.swarmSnapshot.status === 'not-initialized') && sid in dismissed;
+}

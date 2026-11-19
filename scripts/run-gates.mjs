@@ -45,6 +45,7 @@ const VITEST_ENTRY = 'node_modules/vitest/vitest.mjs';
 const SHARED_CORE_PATH_PATTERNS = [
   /^src\/main\/engine\/(?:ir|lifecycle|acp|session|runtimeWire|codec)\//u,
   /^src\/main\/engine\/(?:engineRegistry|SessionManager|EngineAdapter|turnInvariantLedger|turnInvariantMonitor|modelContextWindow|documentPolicy|engineCompat|cliVersionProbe|cliSpawnSpec|nativeContinue|changeTracker|toolCard)\.ts$/u,
+  /^src\/shared\/domain\/(?:engine|session|usage|worktree|tower|settings|ui)\.ts$/u,
   /^src\/shared\/(?:engineCapabilities|engineTiers|engineEventOwnership|engineCertification|engineModelCatalog|types|messageFold)\.ts$/u,
   /^test\/(?:helpers\/engineCompatibility\/|snapshot\/replay\.ts$|snapshot\/replayRoot\.test\.ts$|conformance\/(?:capability|lifecycle|invariantMonitor)|engineParity|engineCapabilities|engineCapabilityEmitParity|engineCertification|engineScenario)/u,
 ];
@@ -595,7 +596,7 @@ const GATES = {
   },
   // 跨端 RPC/事件 wire parity（契约 205/344）：手机调用面 ⊆ 桌面方法面、事件面、
   // TIMEOUT_OVERRIDES 键、基线地板。纯静态 AST 读取，不启动 Electron/relay。
-  // 硬门禁不带 --warn（--warn 只属于 typecheck:web 的告警接线）。
+  // 硬门禁不带 --warn（typecheck:web 与 ci-static 同口径硬阻断）。
   'rpc-parity': {
     label: '跨端 RPC/事件 wire parity（方法面 / 事件面 / 超时键 / 基线棘轮）',
     cmd: process.execPath,
@@ -608,7 +609,7 @@ const GATES = {
   },
   // Electron IPC 面单一真源（契约 205/344）：shared IPC 常量 ↔ preload 暴露面 ↔ main
   // handler/sender 注册面的包含关系。纯静态 AST，只扫 git 已跟踪文件（共享脏树里
-  // 他人未跟踪草稿不参与，契约 359）。硬门禁不带 --warn（--warn 只属于 typecheck:web）。
+  // 他人未跟踪草稿不参与，契约 359）。硬门禁不带 --warn（typecheck:web 与 ci-static 同口径硬阻断）。
   'ipc-parity': {
     label: 'Electron IPC 面单一真源（invoke⊆handler / send⊆on / on⊆sender / channel 唯一 / 地板）',
     cmd: process.execPath,
@@ -682,6 +683,16 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/health-report.mjs', '--selftest'],
   },
+  'seam:validate': {
+    label: '接缝路径表物理存在性校验（seam-packs）',
+    cmd: process.execPath,
+    args: ['scripts/run-seam-tests.mjs', '--validate-only'],
+  },
+  'seam:selftest': {
+    label: '接缝感知门禁自检（run-seam-tests.mjs）',
+    cmd: process.execPath,
+    args: ['scripts/run-seam-tests.mjs', '--selftest'],
+  },
 };
 
 /** 命名聚合：本地与 CI 共用同一份声明。 */
@@ -753,6 +764,8 @@ const AGGREGATES = {
     'commit-msg:selftest',
     'install-hooks:selftest',
     'health-report:selftest',
+    'seam:validate',
+    'seam:selftest',
   ],
   'ci-behavior': ['test'],
   'ci-coverage': ['test:coverage', 'coverage:guard', 'coverage:selftest'],

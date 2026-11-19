@@ -40,22 +40,16 @@ import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/session
 import { mergeSessionUniverse, raceFamilyUniverse } from './sessionTree';
 import { raceHostSignals } from './RaceStatusPill';
 import { baseName as pathBaseName } from '@shared/format';
-import { isStaleSearch, searchEnterIntent } from '@shared/searchIntent';
+import {
+  aggregateSessionHits,
+  useSessionSearchController,
+} from '@shared-ui/hooks/useSessionSearchController';
 import { canAdoptMobileSearch, pruneSearchHitsByScope } from '@shared/searchReturn';
 import { useSearchReturnStore } from '../services/searchReturn';
+import { HighlightText } from './HighlightText';
 
 /** 水合竞态兜底：数组字段缺失时返回稳定引用，避免 useSyncExternalStore 无限重渲染。 */
 const EMPTY_ARR: never[] = [];
-
-type FilterMode = 'all' | 'titles' | 'messages';
-
-interface AggregatedGroup {
-  sessionId: string;
-  session?: SessionSummary;
-  titleHit?: SearchHit;
-  contentHits: SearchHit[];
-  totalMatches: number;
-}
 
 export function SearchSheet({
   open,
@@ -86,26 +80,67 @@ export function SearchSheet({
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
   const sessions = archivedOnly ? archivedSessions : visibleSessions;
   const connState = useRemoteStore((s) => s.connState);
-  const races = useRemoteStore((s) => s.races);
+  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
+  const races = useMemo(() => Object.values(raceViewModels ?? {}), [raceViewModels]);
   const digests = useRemoteStore((s) => s.digests);
   const xagentLiveSignals = useMobileXAgentStore((s) => s.parentSignals);
 
-  const [query, setQuery] = useState(initialReturn?.query ?? '');
-  // 已提交搜索词（trim 后）：回车才更新。所有结果驱动（RPC 聚合、本地降级过滤、
-  // filterMode 过滤、最近列表空态门、打开会话）一律以它为准，实时输入不驱动结果。
-  const [committedQuery, setCommittedQuery] = useState(initialReturn?.committedQuery ?? '');
-  const [filterMode, setFilterMode] = useState<FilterMode>(initialReturn?.filterMode ?? 'all');
-  const [rawHits, setRawHits] = useState<SearchHit[]>(initialReturn?.rawHits ?? []);
-  const [searching, setSearching] = useState(false);
   // 折叠的会话分组：一个会话命中太多条时点标题收起，命中数角标保持可见
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set(initialReturn?.collapsedGroups));
+
+  const executeSearch = useCallback(
+    async (q: string): Promise<SearchHit[]> => {
+      try {
+        if (connState === 'ready') {
+          // 在线状态：RPC 请求桌面端全量跨会话全文检索
+          const hits = await client.call<SearchHit[]>(
+            'session.search',
+            archivedOnly ? { query: q, limit: 100, sessionIds: sessions.map((s) => s.id) } : { query: q, limit: 50 },
+          );
+          return hits || [];
+        }
+        // 离线/连接中降级：仅对本地已缓存的会话标题进行过滤
+        return sessions
+          .filter((s) => s.title.toLowerCase().includes(q.toLowerCase()))
+          .map((s) => ({ sessionId: s.id, kind: 'title', snippet: s.title }));
+      } catch {
+        // RPC 失败降级到本地匹配
+        return sessions
+          .filter((s) => s.title.toLowerCase().includes(q.toLowerCase()))
+          .map((s) => ({ sessionId: s.id, kind: 'title', snippet: s.title }));
+      }
+    },
+    [connState, sessions, archivedOnly],
+  );
+
+  const {
+    query,
+    committedQuery,
+    filterMode,
+    setFilterMode,
+    rawHits,
+    searching,
+    stale,
+    invalidate,
+    handleInputChange,
+    submitSearch,
+    clearSearch,
+  } = useSessionSearchController<SearchHit>({
+    executeSearch,
+    initialQuery: initialReturn?.query,
+    initialCommittedQuery: initialReturn?.committedQuery,
+    initialFilterMode: initialReturn?.filterMode,
+    initialRawHits: initialReturn?.rawHits,
+    onQueryChange,
+    onClearCommitted: () => setCollapsedGroups(new Set()),
+    onCommitSubmit: () => setCollapsedGroups(new Set()),
+  });
 
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const scrollRestoreRef = useRef<number | null>(initialReturn?.scrollTop ?? null);
   const restorePendingRef = useRef(initialReturn);
   const prevOpenRef = useRef(open);
-  const reqSeqRef = useRef(0);
   // 系统返回键拦截：搜索抽屉打开时返回只关搜索；返场接管原帧，不再新增历史。
   useBackIntercept(open, onClose, historyState, restorePendingRef.current !== null);
 
@@ -116,7 +151,6 @@ export function SearchSheet({
   useEffect(() => {
     if (initialReturn?.query) onQueryChange?.(initialReturn.query);
   }, [initialReturn, onQueryChange]);
-
 
   // 展开时清空并自动聚焦
   useEffect(() => {
@@ -131,85 +165,20 @@ export function SearchSheet({
       const timer = window.setTimeout(() => inputRef.current?.focus(), 150);
       return () => window.clearTimeout(timer);
     } else if (wasOpen) {
-      reqSeqRef.current += 1; // 收起时作废在途请求，防止迟到响应写回结果
+      invalidate(); // 收起时作废在途请求，防止迟到响应写回结果
       if (!preserveOnCloseRef.current) {
         useSearchReturnStore.getState().set(null);
         scrollRestoreRef.current = null;
-        setQuery('');
-        setCommittedQuery('');
-        setRawHits([]);
-        setSearching(false);
-        setFilterMode('all');
+        clearSearch({ resetFilterMode: true });
         setCollapsedGroups(new Set());
-        onQueryChange?.('');
       }
     }
-  }, [open]);
-
-  // 回车提交后执行一次搜索（不再防抖）：seq/nonce 作废在途请求，慢响应不覆盖新结果
-  const runSearch = useCallback(
-    (text: string) => {
-      const q = text.trim();
-      if (!q) {
-        setRawHits([]);
-        setSearching(false);
-        return;
-      }
-
-      setSearching(true);
-      const seq = ++reqSeqRef.current;
-      void (async () => {
-        try {
-          if (connState === 'ready') {
-            // 在线状态：RPC 请求桌面端全量跨会话全文检索
-            const hits = await client.call<SearchHit[]>('session.search', archivedOnly ? { query: q, limit: 100, sessionIds: sessions.map((s) => s.id) } : { query: q, limit: 50 });
-            if (seq !== reqSeqRef.current) return;
-            setRawHits(hits || []);
-          } else {
-            // 离线/连接中降级：仅对本地已缓存的会话标题进行过滤
-            const localHits: SearchHit[] = sessions
-              .filter((s) => s.title.toLowerCase().includes(q.toLowerCase()))
-              .map((s) => ({ sessionId: s.id, kind: 'title', snippet: s.title }));
-            if (seq !== reqSeqRef.current) return;
-            setRawHits(localHits);
-          }
-        } catch {
-          if (seq !== reqSeqRef.current) return;
-          // RPC 失败降级到本地匹配
-          const fallbackHits: SearchHit[] = sessions
-            .filter((s) => s.title.toLowerCase().includes(q.toLowerCase()))
-            .map((s) => ({ sessionId: s.id, kind: 'title', snippet: s.title }));
-          setRawHits(fallbackHits);
-        } finally {
-          if (seq === reqSeqRef.current) setSearching(false);
-        }
-      })();
-    },
-    [connState, sessions, archivedOnly],
-  );
-
-  const handleInputChange = (val: string): void => {
-    setQuery(val);
-    onQueryChange?.(val);
-    // 打字零请求：仅更新输入框视觉值；输入清空立即复位到最近活跃列表态，不等回车
-    if (!val.trim()) {
-      reqSeqRef.current += 1; // 作废在途请求，防止慢响应把结果写回
-      setCommittedQuery('');
-      setRawHits([]);
-      setSearching(false);
-      setCollapsedGroups(new Set());
-    }
-  };
+  }, [open, invalidate, clearSearch]);
 
   // 回车提交：输入 trim 后与已提交词不同才发起搜索；相同则按现状处理（当前无选中项语义 → no-op）
   const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>): void => {
     if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
-    if (searchEnterIntent(query, committedQuery) === 'run') {
-      setCommittedQuery(query.trim());
-      // 新搜索词不继承旧分组折叠，避免命中行被凭空隐藏
-      setCollapsedGroups(new Set());
-      runSearch(query);
-    }
+    submitSearch();
   };
 
   // 会话字典
@@ -223,47 +192,14 @@ export function SearchSheet({
 
   // 聚合逻辑
   const { groups, counts } = useMemo(() => {
-    const groupMap = new Map<string, AggregatedGroup>();
-    let titleCount = 0;
-    let messageCount = 0;
-
-    for (const hit of pruneSearchHitsByScope(rawHits, new Set(sessionMap.keys()))) {
-      const sess = sessionMap.get(hit.sessionId);
-
-      if (!groupMap.has(hit.sessionId)) {
-        groupMap.set(hit.sessionId, {
-          sessionId: hit.sessionId,
-          session: sess,
-          contentHits: [],
-          totalMatches: 0,
-        });
-      }
-      const g = groupMap.get(hit.sessionId)!;
-      g.totalMatches += 1;
-
-      if (hit.kind === 'title') {
-        titleCount += 1;
-        g.titleHit = hit;
-      } else {
-        messageCount += 1;
-        g.contentHits.push(hit);
-      }
-    }
-
-    const filtered: AggregatedGroup[] = [];
-    for (const g of groupMap.values()) {
-      if (filterMode === 'titles' && !g.titleHit) continue;
-      if (filterMode === 'messages' && g.contentHits.length === 0) continue;
-      filtered.push(g);
-    }
-
+    const scoped = pruneSearchHitsByScope(rawHits, new Set(sessionMap.keys()));
+    const aggregated = aggregateSessionHits(scoped, filterMode);
     return {
-      groups: filtered,
-      counts: {
-        all: titleCount + messageCount,
-        titles: titleCount,
-        messages: messageCount,
-      },
+      groups: aggregated.groups.map((g) => ({
+        ...g,
+        session: sessionMap.get(g.sessionId),
+      })),
+      counts: aggregated.counts,
     };
   }, [rawHits, sessionMap, filterMode]);
 
@@ -330,8 +266,6 @@ export function SearchSheet({
     });
   };
 
-  const stale = isStaleSearch(query, committedQuery);
-
   return (
     <Sheet
       open={open}
@@ -363,17 +297,12 @@ export function SearchSheet({
             <button
               type="button"
               onClick={() => {
-                reqSeqRef.current += 1; // 作废在途请求，清空后慢响应不写回
-                setQuery('');
-                setCommittedQuery('');
-                setRawHits([]);
-                setSearching(false);
+                clearSearch();
                 setCollapsedGroups(new Set());
-                onQueryChange?.('');
                 inputRef.current?.focus();
               }}
               className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-ink/10 text-ink-soft active:scale-90"
-              aria-label="清空"
+              aria-label={t('clear')}
             >
               <X size={11} />
             </button>
@@ -536,7 +465,7 @@ export function SearchSheet({
               <Search size={20} />
             </div>
             <p className="text-sm font-medium text-ink-soft">{t('noSessionsFound')}</p>
-            <p className="text-xs text-ink-faint">请检查关键词拼写或尝试其他词汇</p>
+            <p className="text-xs text-ink-faint">{t('searchNoResultsHint')}</p>
           </div>
         )}
 
@@ -567,8 +496,8 @@ export function SearchSheet({
                     aria-expanded={foldable ? !collapsed : undefined}
                     aria-label={
                       foldable
-                        ? `${title}：${collapsed ? t('searchGroupExpand') : t('searchGroupCollapse')}`
-                        : `${title}：${t('searchGroupOpen')}`
+                        ? `${title}${t('punctColon')}${collapsed ? t('searchGroupExpand') : t('searchGroupCollapse')}`
+                        : `${title}${t('punctColon')}${t('searchGroupOpen')}`
                     }
                     className="flex w-full items-center justify-between text-left active:opacity-70"
                   >
@@ -668,36 +597,4 @@ export function SearchSheet({
       </div>
     </Sheet>
   );
-}
-
-/** 关键词高亮渲染组件：柔和微光高亮强调 */
-function HighlightText({ text, query }: { text: string; query: string }): JSX.Element {
-  const q = query.trim().toLowerCase();
-  if (!q) return <>{text}</>;
-
-  const parts: JSX.Element[] = [];
-  const lower = text.toLowerCase();
-  let pos = 0;
-
-  while (pos < text.length) {
-    const idx = lower.indexOf(q, pos);
-    if (idx < 0) {
-      parts.push(<span key={pos}>{text.slice(pos)}</span>);
-      break;
-    }
-    if (idx > pos) {
-      parts.push(<span key={pos}>{text.slice(pos, idx)}</span>);
-    }
-    parts.push(
-      <mark
-        key={`m-${idx}`}
-        className="rounded-[3px] bg-accent/20 px-1 py-0.2 font-medium text-accent"
-      >
-        {text.slice(idx, idx + q.length)}
-      </mark>,
-    );
-    pos = idx + q.length;
-  }
-
-  return <>{parts}</>;
 }

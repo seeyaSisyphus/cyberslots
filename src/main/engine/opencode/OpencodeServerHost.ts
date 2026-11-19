@@ -33,6 +33,11 @@ import { findFreePort } from '../../util/net';
 import { resolveOpencodeCli, rejectNonV2, probeOpencodeVersion } from './resolveOpencode';
 import { opencodeFetchWithTimeout, opencodeFetchWithTimeoutBody } from './opencodeHttp';
 import { OC_V2_ROUTES, isOpencodeTodoCapableVersion, looksLikeHtml } from './opencodeProtocol';
+import {
+  parseOpencodeCatalogJson,
+  parseOpencodeConfigPayload,
+  parseOpencodePluginRegistryRows,
+} from './dialect/wireParse';
 import { decideOpencodeExperimental, mergeOpencodeContent } from './subagentConfig';
 
 const READY_TIMEOUT_MS = 30_000;
@@ -423,13 +428,9 @@ export class OpencodeServerHost {
     }
     if (!res.ok) return { ok: false, reason: 'http', status: res.status };
     if (looksLikeHtml(text)) return { ok: false, reason: 'html', status: res.status };
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      return { ok: false, reason: 'parse' };
-    }
-    return { ok: true, entries: projectConfigEntries(parsed) };
+    const decoded = parseOpencodeConfigPayload(text);
+    if (!decoded.ok) return { ok: false, reason: 'parse' };
+    return { ok: true, entries: projectConfigEntries(decoded.value) };
   }
 
   /** B 案的 content 来源：父 env + 本端角色 + （仅 depth>0 的）todo experimental。 */
@@ -589,7 +590,7 @@ export class OpencodeServerHost {
         if (looksLikeHtml(raw)) {
           throw new Error(`GET ${OC_V2_ROUTES.models} 返回 HTML（协议不符：需要 opencode v2 的 /api 面）`);
         }
-        catalog = normalizeCatalog(JSON.parse(raw) as Json);
+        catalog = normalizeCatalog(parseOpencodeCatalogJson(raw));
       } catch (err) {
         // 协议错配（HTML / 非 JSON）：硬失败，不重试。
         return {
@@ -695,8 +696,7 @@ export class OpencodeServerHost {
       );
       if (!res.ok) return undefined;
       if (looksLikeHtml(raw)) return undefined;
-      const body = JSON.parse(raw) as Json;
-      const rows = Array.isArray(body.data) ? (body.data as unknown[]) : undefined;
+      const rows = parseOpencodePluginRegistryRows(raw);
       if (!rows) return undefined;
       return rows.length > 0;
     } catch {

@@ -25,6 +25,7 @@ import type { ClaudeSkillProposalsProbeResult } from '@shared/ipc';
 import { stripModelVariantSuffix } from '@shared/modelName';
 
 import { awaitEngineTreeExit, killEngineTree } from '../killTree';
+import { parseClaudeUnknownLine } from './dialect/wireParse';
 import {
   claudeSpawnEnv,
   isSkillProposalEnvOn,
@@ -195,7 +196,7 @@ async function runProbe(
           buf = buf.slice(idx + 1);
           if (!line) continue;
           try {
-            const frame = JSON.parse(line) as unknown;
+            const frame = parseClaudeUnknownLine(line);
             const supported = skillProposalSupportedFromInit(frame);
             if (supported !== null) finish({ supported });
           } catch {

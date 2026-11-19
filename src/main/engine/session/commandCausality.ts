@@ -38,6 +38,18 @@ export function turnKeyOf(sessionId: string, epoch: number, turnId: number): str
   return `${sessionId}:${epoch}:${turnId}`;
 }
 
+const eventProducerEpoch = new WeakMap<object, number>();
+
+/** Stamps the event object with the originating adapter/envelope epoch in-process without altering JSON wire shape. */
+export function markEventProducerEpoch(event: object, producerEpoch: number): void {
+  eventProducerEpoch.set(event, producerEpoch);
+}
+
+/** Reads the in-process originating epoch stamped on an EngineEvent (if any). */
+export function readEventProducerEpoch(event: object): number | undefined {
+  return eventProducerEpoch.get(event);
+}
+
 const MAX_SETTLED_HISTORY = 256;
 
 /**

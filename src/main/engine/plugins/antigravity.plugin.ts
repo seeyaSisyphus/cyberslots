@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 
-import { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
+import { ENGINE_CAPABILITIES, ENGINE_TURN_SETTLE_QUIET_MS } from '@shared/engineCapabilities';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
@@ -21,7 +21,7 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
   protocolProfile: defineProtocolProfile({
     kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
     background: { keyed: true, pendingChannel: true, pendingTtlMs: ANTIGRAVITY_BG_PENDING_TIMEOUT_MS, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'command'], scenarioLifecycle: 'dispatch-pending' },
-    turnSettlement: { quietWindowMs: 2_000, selfResumedQuietMs: 30_000, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true, spontaneousShowStats: false, keepDurationKey: true, errorCodeFallbackToMessage: true },
+    turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.antigravity, selfResumedQuietMs: 30_000, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true, spontaneousShowStats: false, keepDurationKey: true, errorCodeFallbackToMessage: true },
     usage: { accountingSource: 'result-only', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false },
     compaction: { mode: 'prompt-command', autoTriggersSpontaneousTurn: false, noopMeansCancel: false, requiresProjectionRefreshAfter: false, emitsCard: false },
     retry: { ownership: 'client-chain', maxEngineAttempts: 0, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: false, noticeMode: 'none', settleOpenOnTurnEnd: false },
@@ -30,6 +30,8 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
   }),
   supportsAgentPreset: false,
   hasNativeAccountRecovery: true,
+  accountPoolProvider: { kind: 'antigravity', multiAccountSupported: true },
+  catalogProvider: { mode: 'cli-probe' },
   tagsUsageRepairedOnWrite: false,
   supportsModelNotFoundHeal: false,
   stripsImplausibleContextUsed: false,

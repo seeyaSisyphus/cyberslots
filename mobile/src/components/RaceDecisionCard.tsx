@@ -10,13 +10,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, ChevronRight, Maximize2, PenLine, RefreshCw, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 
+import { resolveRaceSurfaceActions, type RaceViewModel } from '@shared/raceViewModel';
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import { ConfirmDialog } from './ConfirmDialog';
 import { MdShell } from './MdBody';
-import type { RemoteRaceAdoptStrategy, RemoteRaceArtifactKind, RemoteRaceGroup } from '../rpc/protocol';
+import type { RemoteRaceAdoptStrategy, RemoteRaceArtifactKind } from '../rpc/protocol';
 
 const STRATEGY_KEY: Record<RemoteRaceAdoptStrategy, MobileMsgKey> = {
   adoptA: 'raceAdoptAdoptA',
@@ -61,7 +62,7 @@ function PreJudgeBanner({
     <>
       <span className="shrink-0 select-none text-[12px]" aria-hidden>⚡</span>
       <span className="min-w-0 flex-1 truncate" style={{ color: 'var(--ink-soft)' }}>
-        <span className="font-medium" style={{ color: 'var(--ink)' }}>{t('racePreJudgeRec')}：</span>
+        <span className="font-medium" style={{ color: 'var(--ink)' }}>{t('racePreJudgeRec')}{t('punctColon')}</span>
         {t(STRATEGY_KEY[preJudge.strategy])}
         {preJudge.summary ? <span style={{ color: 'var(--ink-faint)' }}> · {preJudge.summary}</span> : null}
       </span>
@@ -126,7 +127,7 @@ export default function RaceDecisionCard({
   onViewArtifact,
   onTune,
 }: {
-  race: RemoteRaceGroup;
+  race: RaceViewModel<string>;
   onViewArtifact: (kind: RemoteRaceArtifactKind, title: string) => void;
   onTune: () => void;
 }): JSX.Element | null {
@@ -203,6 +204,8 @@ export default function RaceDecisionCard({
     }
   }, [judgeStatus, race.interrupted]);
 
+  const surface = resolveRaceSurfaceActions(race, { platform: 'mobile' });
+
   if (race.stage !== 'judging' || race.interrupted) return null;
   // AI 初审评审中**不再另起顶部等待卡**（2026-10-27 用户裁决）：执行过程统一由
   // `裁决与实施` 区的 preJudge 角色卡承载（实时活动行 + 点开 RaceLaneSheet 完整流），
@@ -210,8 +213,8 @@ export default function RaceDecisionCard({
   if (race.preJudgeReviewing) return null;
 
   // ④a 采纳决策
-  if (race.awaitingDecision) {
-    const letters = RACER_LETTERS.filter((r) => !!race.roles[r.role] && !race.eliminated?.includes(r.role)).map((r) => r.letter);
+  if (surface.stageBody.canAdopt) {
+    const letters = RACER_LETTERS.filter((r) => !!race.roles[r.role] && !race.eliminated.includes(r.role)).map((r) => r.letter);
     const strategies: RemoteRaceAdoptStrategy[] = [
       ...letters.map((l) => `adopt${l}` as RemoteRaceAdoptStrategy),
       ...letters.map((l) => `prefer${l}` as RemoteRaceAdoptStrategy),
@@ -307,16 +310,20 @@ export default function RaceDecisionCard({
 
           {/* 次级操作：无边框幽灵按钮行（契约 14 / 94） */}
           <div className="mt-1.5 flex items-center justify-center gap-2">
-            <button
-              type="button"
-              disabled={sending}
-              onClick={() => setConfirmRestart(true)}
-              className="flex h-8 items-center justify-center gap-1 rounded-lg px-2.5 text-[11.5px] transition active:scale-[0.98] active:bg-bg-hover disabled:opacity-40"
-              style={{ color: 'var(--warn)' }}
-            >
-              <RotateCcw size={12} /> {t('raceRestartPlanning')}
-            </button>
-            <span className="select-none text-[11px]" style={{ color: 'var(--line)' }} aria-hidden>·</span>
+            {surface.stageBody.canRestartPlanning && (
+              <>
+                <button
+                  type="button"
+                  disabled={sending}
+                  onClick={() => setConfirmRestart(true)}
+                  className="flex h-8 items-center justify-center gap-1 rounded-lg px-2.5 text-[11.5px] transition active:scale-[0.98] active:bg-bg-hover disabled:opacity-40"
+                  style={{ color: 'var(--warn)' }}
+                >
+                  <RotateCcw size={12} /> {t('raceRestartPlanning')}
+                </button>
+                <span className="select-none text-[11px]" style={{ color: 'var(--line)' }} aria-hidden>·</span>
+              </>
+            )}
             <button
               type="button"
               disabled={sending}
@@ -343,7 +350,7 @@ export default function RaceDecisionCard({
   }
 
   // ④c 方案评审：批注修订循环 + 定稿
-  if (race.awaitingFinalize) {
+  if (surface.stageBody.canFinalize || surface.stageBody.canRevise) {
     const submitRevise = async (): Promise<void> => {
       const annotation = note.trim();
       if (!annotation || sending) return;
@@ -476,16 +483,20 @@ export default function RaceDecisionCard({
               </button>
               {/* 次级操作：无边框幽灵按钮行（契约 14 / 94 / 352） */}
               <div className="mt-1.5 flex items-center justify-center gap-2">
-                <button
-                  type="button"
-                  disabled={sending}
-                  onClick={() => void submitRerunJudge()}
-                  className="flex h-8 items-center justify-center gap-1 rounded-lg px-2.5 text-[11.5px] transition active:scale-[0.98] active:bg-bg-hover disabled:opacity-40"
-                  style={{ color: 'var(--ink-faint)' }}
-                >
-                  <RefreshCw size={12} /> {t('raceRerunJudge')}
-                </button>
-                <span className="select-none text-[11px]" style={{ color: 'var(--line)' }} aria-hidden>·</span>
+                {surface.stageBody.canRerunJudge && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onClick={() => void submitRerunJudge()}
+                      className="flex h-8 items-center justify-center gap-1 rounded-lg px-2.5 text-[11.5px] transition active:scale-[0.98] active:bg-bg-hover disabled:opacity-40"
+                      style={{ color: 'var(--ink-faint)' }}
+                    >
+                      <RefreshCw size={12} /> {t('raceRerunJudge')}
+                    </button>
+                    <span className="select-none text-[11px]" style={{ color: 'var(--line)' }} aria-hidden>·</span>
+                  </>
+                )}
                 <button
                   type="button"
                   disabled={sending}

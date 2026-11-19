@@ -5,13 +5,18 @@
 import { useMemo, useState } from 'react';
 import { CalendarX2, Check, Eye, Trash2, X } from 'lucide-react';
 
+import {
+  ARCHIVE_CLEANUP_PRESET_DAYS,
+  clampArchiveCleanupDays,
+  computeArchiveCleanupCutoff,
+  DEFAULT_ARCHIVE_CLEANUP_DAYS,
+  filterExpiredArchivedSessions,
+} from '@shared/archiveModel';
 import { Sheet } from './Sheet';
 import { useT, useI18nStore } from '../i18n';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { haptics } from '../services/haptics';
 import type { SessionSummary } from '../rpc/protocol';
-
-const PRESET_DAYS = [7, 30, 90, 180] as const;
 
 export interface ArchiveCleanupSheetProps {
   open: boolean;
@@ -45,11 +50,11 @@ export function ArchiveCleanupSheet({
 
   useBackIntercept(open, () => { if (!busy) onClose(); }, { modal: 'archive-cleanup' });
 
-  const isPreset = (PRESET_DAYS as readonly number[]).includes(days);
+  const isPreset = (ARCHIVE_CLEANUP_PRESET_DAYS as readonly number[]).includes(days);
 
-  const cutoff = useMemo(() => Date.now() - days * 86_400_000, [days]);
+  const cutoff = useMemo(() => computeArchiveCleanupCutoff(days), [days]);
   const matchCount = useMemo(
-    () => sessions.filter((s) => s.updatedAt < cutoff).length,
+    () => filterExpiredArchivedSessions(sessions, cutoff).length,
     [sessions, cutoff],
   );
 
@@ -68,7 +73,7 @@ export function ArchiveCleanupSheet({
   };
 
   const handleApplyCustom = (): void => {
-    const val = Math.max(1, Math.min(3650, parseInt(customDays, 10) || 30));
+    const val = clampArchiveCleanupDays(customDays, DEFAULT_ARCHIVE_CLEANUP_DAYS);
     onDaysChange(val);
     setCustomInputOpen(false);
     haptics.selection();
@@ -104,7 +109,7 @@ export function ArchiveCleanupSheet({
 
       {/* 快捷天数分段胶囊 */}
       <div className="mb-3 flex flex-wrap items-center gap-1.5">
-        {PRESET_DAYS.map((d) => {
+        {ARCHIVE_CLEANUP_PRESET_DAYS.map((d) => {
           const active = !customInputOpen && days === d;
           return (
             <button

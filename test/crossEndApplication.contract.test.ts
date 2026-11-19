@@ -121,6 +121,15 @@ function rpcMethods(sf: ts.SourceFile): Map<string, ts.MethodDeclaration> {
   return out;
 }
 
+/** 顶层导出函数表（如 `rpcCronSkillHandlers.ts` 等拆分模块）。 */
+function exportedFunctions(sf: ts.SourceFile): Map<string, ts.FunctionDeclaration> {
+  const out = new Map<string, ts.FunctionDeclaration>();
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) out.set(stmt.name.text, stmt);
+  }
+  return out;
+}
+
 // ------------------------------------------------------------------ 委托判据
 
 /** 已迁移的公共写入副作用：对应体内再出现即端内重复实现。 */
@@ -186,6 +195,7 @@ function checkDelegation(sf: ts.SourceFile, spec: DelegationSpec): string[] {
     }
   }
   for (const call of calls) {
+    if (call.chain === spec.expectedChain) continue;
     const segs = segmentsOf(call.chain);
     if (spec.forbidden.suffixes.some((suffix) => endsWithSegments(segs, suffix))) {
       violations.push(`${spec.label}: 仍直接调用 ${call.chain}（应经应用服务委托）`);
@@ -199,29 +209,206 @@ function checkDelegation(sf: ts.SourceFile, spec: DelegationSpec): string[] {
   return violations;
 }
 
-function checkIpcDelegations(sf: ts.SourceFile): string[] {
-  const handlers = ipcHandlers(sf);
+const IPC_DOMAIN_FILES = [
+  'src/main/ipc.ts',
+  'src/main/ipc/session.ipc.ts',
+  'src/main/ipc/engine.ipc.ts',
+  'src/main/ipc/race.ipc.ts',
+  'src/main/ipc/cron.ipc.ts',
+  'src/main/ipc/worktree.ipc.ts',
+  'src/main/ipc/extension.ipc.ts',
+  'src/main/ipc/system.ipc.ts',
+] as const;
+
+function checkIpcDelegations(input: ts.SourceFile | readonly ts.SourceFile[]): string[] {
+  const sfs = Array.isArray(input) ? input : [input];
+  const handlers = new Map<string, { node: ts.Node; sf: ts.SourceFile }>();
+  for (const sf of sfs) {
+    for (const [k, node] of ipcHandlers(sf)) {
+      handlers.set(k, { node, sf });
+    }
+  }
+  const fallbackSf = sfs[0];
+  const sSet = handlers.get('settingsSet');
+  const sArch = handlers.get('sessionSetArchived');
+  const sDel = handlers.get('sessionDelete');
   return [
-    ...checkDelegation(sf, {
+    ...checkDelegation(sSet?.sf ?? fallbackSf, {
       label: 'IPC.settingsSet',
-      handler: handlers.get('settingsSet'),
+      handler: sSet?.node,
       expectedChain: 'apps.settings.update',
       argTexts: ['rawPatch'],
       forbidden: COMMON_SIDE_EFFECTS,
     }),
-    ...checkDelegation(sf, {
+    ...checkDelegation(sArch?.sf ?? fallbackSf, {
       label: 'IPC.sessionSetArchived',
-      handler: handlers.get('sessionSetArchived'),
+      handler: sArch?.node,
       expectedChain: 'apps.sessionLifecycle.archive',
       argTexts: ['sessionId', 'archived'],
       forbidden: CASCADE_SIDE_EFFECTS,
     }),
-    ...checkDelegation(sf, {
+    ...checkDelegation(sDel?.sf ?? fallbackSf, {
       label: 'IPC.sessionDelete',
-      handler: handlers.get('sessionDelete'),
+      handler: sDel?.node,
       expectedChain: 'apps.sessionLifecycle.delete',
       argTexts: ['sessionId', 'opts'],
       forbidden: CASCADE_SIDE_EFFECTS,
+    }),
+  ];
+}
+
+interface ServiceCallSpec {
+  label: string;
+  handler: ts.Node | undefined;
+  expectedChain: string;
+  forbidden: { suffixes: string[][]; leaves: string[] };
+}
+
+function checkServiceCallDelegation(spec: ServiceCallSpec): string[] {
+  const violations: string[] = [];
+  if (!spec.handler) {
+    violations.push(`${spec.label}: 找不到对应 handler/function`);
+    return violations;
+  }
+  const calls = callsWithin(spec.handler);
+  if (!calls.some((c) => c.chain === spec.expectedChain)) {
+    violations.push(`${spec.label}: 缺少对 ${spec.expectedChain} 的委托调用`);
+  }
+  for (const call of calls) {
+    if (call.chain === spec.expectedChain) continue;
+    const segs = segmentsOf(call.chain);
+    if (spec.forbidden.suffixes.some((suffix) => endsWithSegments(segs, suffix))) {
+      violations.push(`${spec.label}: 仍直接调用 ${call.chain}（应经应用服务委托）`);
+      continue;
+    }
+    const leaf = segs[segs.length - 1] ?? '';
+    if (spec.forbidden.leaves.includes(leaf)) {
+      violations.push(`${spec.label}: 仍直接调用 ${call.chain}（应经应用服务委托）`);
+    }
+  }
+  return violations;
+}
+
+const COMMIT2_FORBIDDEN_BYPASS = {
+  suffixes: [
+    ['sessions', 'prompt'],
+    ['sessions', 'setSubagentModel'],
+    ['sessions', 'workspaceCreate'],
+    ['cron', 'save'],
+    ['race', 'create'],
+  ],
+  leaves: ['saveProposal', 'skillProposalStatuses', 'buildCommitPrompt', 'buildConflictResolutionPrompt', 'sidechatNeedsGuard'],
+};
+
+function collectIpcHandlers(input: ts.SourceFile | readonly ts.SourceFile[]): Map<string, ts.Node> {
+  const sfs = Array.isArray(input) ? input : [input];
+  const handlers = new Map<string, ts.Node>();
+  for (const sf of sfs) {
+    for (const [k, node] of ipcHandlers(sf)) handlers.set(k, node);
+  }
+  return handlers;
+}
+
+function checkCommit2IpcDelegations(input: ts.SourceFile | readonly ts.SourceFile[]): string[] {
+  const handlers = collectIpcHandlers(input);
+  return [
+    ...checkServiceCallDelegation({
+      label: 'IPC.sessionPrompt',
+      handler: handlers.get('sessionPrompt'),
+      expectedChain: 'apps.sessionDispatch.prompt',
+      forbidden: COMMIT2_FORBIDDEN_BYPASS,
+    }),
+    ...checkServiceCallDelegation({
+      label: 'IPC.skillProposalSave',
+      handler: handlers.get('skillProposalSave'),
+      expectedChain: 'apps.skillProposal.save',
+      forbidden: COMMIT2_FORBIDDEN_BYPASS,
+    }),
+    ...checkServiceCallDelegation({
+      label: 'IPC.worktreeMergeDispatch',
+      handler: handlers.get('worktreeMergeDispatch'),
+      expectedChain: 'apps.worktree.mergeDispatch',
+      forbidden: COMMIT2_FORBIDDEN_BYPASS,
+    }),
+    ...checkServiceCallDelegation({
+      label: 'IPC.workspaceCreate',
+      handler: handlers.get('workspaceCreate'),
+      expectedChain: 'apps.workspaceCatalog.workspaceCreate',
+      forbidden: COMMIT2_FORBIDDEN_BYPASS,
+    }),
+    ...checkServiceCallDelegation({
+      label: 'IPC.cronSave',
+      handler: handlers.get('cronSave'),
+      expectedChain: 'apps.cron.save',
+      forbidden: COMMIT2_FORBIDDEN_BYPASS,
+    }),
+    ...checkServiceCallDelegation({
+      label: 'IPC.sessionSetSubagentModel',
+      handler: handlers.get('sessionSetSubagentModel'),
+      expectedChain: 'apps.subagentRole.setSessionModel',
+      forbidden: COMMIT2_FORBIDDEN_BYPASS,
+    }),
+    ...checkServiceCallDelegation({
+      label: 'IPC.raceCreate',
+      handler: handlers.get('raceCreate'),
+      expectedChain: 'apps.raceControl.create',
+      forbidden: COMMIT2_FORBIDDEN_BYPASS,
+    }),
+  ];
+}
+
+function checkCommit2RpcDelegations(sources: {
+  sessionRoutes: ts.SourceFile;
+  cronSkill: ts.SourceFile;
+  worktreeFs: ts.SourceFile;
+  race: ts.SourceFile;
+}): string[] {
+  const sessionRouteFns = exportedFunctions(sources.sessionRoutes);
+  const cronSkillFns = exportedFunctions(sources.cronSkill);
+  const worktreeFns = exportedFunctions(sources.worktreeFs);
+  const raceFns = exportedFunctions(sources.race);
+  return [
+    ...checkServiceCallDelegation({
+      label: 'RPC sessionSend',
+      handler: sessionRouteFns.get('remoteSessionSend'),
+      expectedChain: 'host.apps.sessionDispatch.dispatchAsync',
+      forbidden: COMMIT2_FORBIDDEN_BYPASS,
+    }),
+    ...checkServiceCallDelegation({
+      label: 'RPC sessionSetSubagentModel',
+      handler: sessionRouteFns.get('remoteSessionSetSubagentModel'),
+      expectedChain: 'host.apps.subagentRole.setSessionModel',
+      forbidden: COMMIT2_FORBIDDEN_BYPASS,
+    }),
+    ...checkServiceCallDelegation({
+      label: 'RPC skillProposalSave',
+      handler: cronSkillFns.get('skillProposalSave'),
+      expectedChain: 'host.apps.skillProposal.save',
+      forbidden: COMMIT2_FORBIDDEN_BYPASS,
+    }),
+    ...checkServiceCallDelegation({
+      label: 'RPC cronSave',
+      handler: cronSkillFns.get('cronSave'),
+      expectedChain: 'host.apps.cron.save',
+      forbidden: COMMIT2_FORBIDDEN_BYPASS,
+    }),
+    ...checkServiceCallDelegation({
+      label: 'RPC worktreeMergeDispatchRpc',
+      handler: worktreeFns.get('worktreeMergeDispatchRpc'),
+      expectedChain: 'host.apps.worktree.mergeDispatch',
+      forbidden: COMMIT2_FORBIDDEN_BYPASS,
+    }),
+    ...checkServiceCallDelegation({
+      label: 'RPC workspaceCreate',
+      handler: worktreeFns.get('workspaceCreate'),
+      expectedChain: 'host.apps.workspaceCatalog.workspaceCreate',
+      forbidden: COMMIT2_FORBIDDEN_BYPASS,
+    }),
+    ...checkServiceCallDelegation({
+      label: 'RPC raceCreate',
+      handler: raceFns.get('raceCreate'),
+      expectedChain: 'host.apps.raceControl.create',
+      forbidden: COMMIT2_FORBIDDEN_BYPASS,
     }),
   ];
 }
@@ -351,7 +538,7 @@ function checkRemoteServiceForwarding(sf: ts.SourceFile): string[] {
 
 describe('跨端应用服务委托契约（真实源码 AST）', () => {
   it('IPC settingsSet / sessionSetArchived / sessionDelete 全部委托应用服务，且不重写公共副作用', () => {
-    expect(checkIpcDelegations(parseFile('src/main/ipc.ts'))).toEqual([]);
+    expect(checkIpcDelegations(IPC_DOMAIN_FILES.map((rel) => parseFile(rel)))).toEqual([]);
   });
 
   it('RPC updateSettings / sessionSetArchived / sessionDelete / sidechatClose 全部委托应用服务，守卫内的只读判定不受影响', () => {
@@ -364,6 +551,18 @@ describe('跨端应用服务委托契约（真实源码 AST）', () => {
 
   it('RemoteService 把注入的 application 原样转发给 RpcHandler（application: deps.application）', () => {
     expect(checkRemoteServiceForwarding(parseFile('src/main/remote/remoteService.ts'))).toEqual([]);
+  });
+
+  it('Commit 2.1 七个应用服务在桌面 IPC 与远程 RPC 全部委托到位且无绕过直调', () => {
+    expect(checkCommit2IpcDelegations(IPC_DOMAIN_FILES.map((rel) => parseFile(rel)))).toEqual([]);
+    expect(
+      checkCommit2RpcDelegations({
+        sessionRoutes: parseFile('src/main/remote/rpcSessionRoutes.ts'),
+        cronSkill: parseFile('src/main/remote/rpcCronSkillHandlers.ts'),
+        worktreeFs: parseFile('src/main/remote/rpcWorktreeFsHandlers.ts'),
+        race: parseFile('src/main/remote/rpcRaceHandlers.ts'),
+      }),
+    ).toEqual([]);
   });
 });
 
@@ -430,14 +629,17 @@ describe('结构契约判据自检（反例必须红）', () => {
   });
 
   it('真实源码副本被改回旧写法时必须红（不是只测合成夹具）', () => {
-    const ipcText = sourceOf('src/main/ipc.ts');
+    const ipcText = sourceOf('src/main/ipc/system.ipc.ts');
     const mutatedIpc = ipcText.replace(
       'const { before, patch, next } = apps.settings.update(rawPatch);',
       'settings.set(rawPatch);\n    const { before, patch, next } = apps.settings.update(rawPatch);',
     );
     expect(mutatedIpc).not.toBe(ipcText);
     expect(
-      checkIpcDelegations(parseText(mutatedIpc, 'src/main/ipc.ts')).some(
+      checkIpcDelegations([
+        ...IPC_DOMAIN_FILES.filter((f) => f !== 'src/main/ipc/system.ipc.ts').map((f) => parseFile(f)),
+        parseText(mutatedIpc, 'src/main/ipc/system.ipc.ts'),
+      ]).some(
         (v) => v.includes('settingsSet') && v.includes('settings.set'),
       ),
     ).toBe(true);
@@ -585,5 +787,32 @@ describe('结构契约判据自检（反例必须红）', () => {
     );
     expect(wrongIdentity.some((v) => v.includes('initRemoteSafely'))).toBe(true);
     expect(wrongIdentity.some((v) => v.includes('registerIpc'))).toBe(true);
+  });
+
+  it('反例：Commit 2.1 七个应用服务缺失委托或绕过直调 → 红', () => {
+    const wtIpcText = sourceOf('src/main/ipc/worktree.ipc.ts');
+    const mutatedIpc = wtIpcText.replace(
+      'handle(IPC.worktreeMergeDispatch, (_e, req: WorktreeMergeDispatchRequest) => apps.worktree.mergeDispatch(req));',
+      'handle(IPC.worktreeMergeDispatch, (_e, req: WorktreeMergeDispatchRequest) => buildCommitPrompt(req));',
+    );
+    expect(mutatedIpc).not.toBe(wtIpcText);
+    const ipcViolations = checkCommit2IpcDelegations(parseText(mutatedIpc, 'src/main/ipc/worktree.ipc.ts'));
+    expect(ipcViolations.some((v) => v.includes('IPC.worktreeMergeDispatch') && v.includes('缺少对 apps.worktree.mergeDispatch'))).toBe(true);
+    expect(ipcViolations.some((v) => v.includes('IPC.worktreeMergeDispatch') && v.includes('buildCommitPrompt'))).toBe(true);
+
+    const wtText = sourceOf('src/main/remote/rpcWorktreeFsHandlers.ts');
+    const mutatedWt = wtText.replace(
+      'host.apps.worktree.mergeDispatch(',
+      'buildCommitPrompt(',
+    );
+    expect(mutatedWt).not.toBe(wtText);
+    const rpcViolations = checkCommit2RpcDelegations({
+      sessionRoutes: parseFile('src/main/remote/rpcSessionRoutes.ts'),
+      cronSkill: parseFile('src/main/remote/rpcCronSkillHandlers.ts'),
+      worktreeFs: parseText(mutatedWt, 'src/main/remote/rpcWorktreeFsHandlers.ts'),
+      race: parseFile('src/main/remote/rpcRaceHandlers.ts'),
+    });
+    expect(rpcViolations.some((v) => v.includes('RPC worktreeMergeDispatchRpc') && v.includes('缺少对 host.apps.worktree.mergeDispatch'))).toBe(true);
+    expect(rpcViolations.some((v) => v.includes('RPC worktreeMergeDispatchRpc') && v.includes('buildCommitPrompt'))).toBe(true);
   });
 });

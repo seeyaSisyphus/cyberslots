@@ -34,7 +34,7 @@ import type {
 import type { ClaudeWorkflows } from './claudeWorkflows';
 import { callMatchKey } from './resultUsage';
 export interface ClaudeMessageRouterHost {
-  readonly ingest: CanonicalFrameSink;
+  readonly emitFrame: CanonicalFrameSink;
   readonly toolCards: ToolCardController;
   readonly subagents: ClaudeSubagents;
   readonly workflows: ClaudeWorkflows;
@@ -237,7 +237,7 @@ export class ClaudeMessageRouter {
         });
         this.host.subagents.subagentStream(subagentId)?.pushText(text, { line: false });
       } else {
-        this.host.ingest({ kind: 'text.delta', turnId, text });
+        this.host.emitFrame({ kind: 'text.delta', turnId, text });
       }
     } else if (ev.deltaKind === 'thinking') {
       if (subagentId) {
@@ -249,7 +249,7 @@ export class ClaudeMessageRouter {
         });
         this.host.subagents.subagentStream(subagentId)?.pushThink(text, { line: false });
       } else {
-        this.host.ingest({ kind: 'thinking.delta', turnId, text });
+        this.host.emitFrame({ kind: 'thinking.delta', turnId, text });
       }
     }
   }
@@ -349,7 +349,7 @@ export class ClaudeMessageRouter {
     if (subagentId && id) boundedSetAdd(this.subagentToolUseIds, id, MAX_SUBAGENT_TOOL_IDS);
     if (!subagentId) {
       if (block.exitPlanText) {
-        this.host.ingest({ kind: 'plan.document', turnId, text: block.exitPlanText });
+        this.host.emitFrame({ kind: 'plan.document', turnId, text: block.exitPlanText });
       }
       if (block.todoEntries?.length) {
         this.host.emitPlanUpdate(turnId, [...block.todoEntries]);

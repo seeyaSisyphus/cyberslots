@@ -141,7 +141,13 @@ interface PendingRpc {
   abort?: () => void;
 }
 
-/** 极简 MCP client 接口（stdio / http 两实现）。 */
+import {
+  extractMcpOutcome,
+  extractMcpToolEntries,
+  extractOmpInputSchemaRecord,
+  parseMcpHttpResponsePayload,
+  parseMcpLineMessage,
+} from './dialect/wireParse';
 interface McpClient {
   readonly serverName: string;
   listTools(): Promise<RawMcpTool[]>;
@@ -151,14 +157,7 @@ interface McpClient {
 
 /** MCP `tools/call` 结果 → 宿主结果（content 原样透传；`structuredContent` → details）。 */
 function toOutcome(result: unknown): HostToolCallOutcome {
-  if (!isRecord(result)) return { content: [], isError: true };
-  const content = Array.isArray(result.content)
-    ? result.content.filter(isRecord).map((item) => ({ ...item }))
-    : [];
-  const outcome: HostToolCallOutcome = { content };
-  if (result.structuredContent !== undefined) outcome.details = result.structuredContent;
-  if (result.isError === true) outcome.isError = true;
-  return outcome;
+  return extractMcpOutcome(result);
 }
 
 /** `notifications/progress` 载荷 → 进度结果（引擎侧 `tool_execution_update.partialResult`）。 */
@@ -250,17 +249,7 @@ class McpStdioClient implements McpClient {
 
   async listTools(): Promise<RawMcpTool[]> {
     const result = await this.request('tools/list', {}, { timeoutMs: DEFAULT_CONNECT_TIMEOUT_MS });
-    const tools = isRecord(result) && Array.isArray(result.tools) ? result.tools : [];
-    const out: RawMcpTool[] = [];
-    for (const item of tools) {
-      if (!isRecord(item) || typeof item.name !== 'string' || item.name.length === 0) continue;
-      out.push({
-        name: item.name,
-        ...(typeof item.description === 'string' ? { description: item.description } : {}),
-        ...(item.inputSchema !== undefined ? { inputSchema: item.inputSchema } : {}),
-      });
-    }
-    return out;
+    return extractMcpToolEntries(result);
   }
 
   async callTool(
@@ -369,23 +358,19 @@ class McpStdioClient implements McpClient {
   }
 
   private handleLine(line: string): void {
-    let message: unknown;
-    try {
-      message = JSON.parse(line);
-    } catch {
+    const parsed = parseMcpLineMessage(line);
+    if (parsed === 'non-json') {
       // 非 JSON 行（server 的噪声输出）：留痕不吞（红线 1）。
       this.audit('parse-error', 'host-mcp-non-json-line', { server: this.serverName, line: line.slice(0, 200) });
       return;
     }
-    if (!isRecord(message)) return;
-    const id = typeof message.id === 'string' ? message.id : undefined;
+    if (parsed === 'not-object') return;
+    const { id } = parsed;
     if (!id) {
-      // 通知：只认 `notifications/progress`（→ 引擎 host_tool_update），其余忽略。
-      if (message.method === 'notifications/progress' && isRecord(message.params)) {
-        const token = typeof message.params.progressToken === 'string' ? message.params.progressToken : undefined;
-        const sink = token ? this.progressSinks.get(token) : undefined;
+      if (parsed.method === 'notifications/progress' && parsed.params) {
+        const sink = parsed.progressToken ? this.progressSinks.get(parsed.progressToken) : undefined;
         if (sink) {
-          const partial = progressOutcome(message.params);
+          const partial = progressOutcome(parsed.params);
           if (partial) sink(partial);
         }
       }
@@ -396,12 +381,11 @@ class McpStdioClient implements McpClient {
     this.pending.delete(id);
     this.clearTimer(pending);
     pending.abort?.();
-    if (isRecord(message.error)) {
-      const text = typeof message.error.message === 'string' ? message.error.message : 'MCP error';
-      pending.reject(new Error(`${text} (${this.serverName})`));
+    if (parsed.hasError) {
+      pending.reject(new Error(`${parsed.errorMessage ?? 'MCP error'} (${this.serverName})`));
       return;
     }
-    pending.resolve(message.result);
+    pending.resolve(parsed.result);
   }
 
   private clearTimer(entry: PendingRpc): void {
@@ -468,17 +452,7 @@ class McpHttpClient implements McpClient {
 
   async listTools(): Promise<RawMcpTool[]> {
     const result = await this.request('tools/list', {}, { timeoutMs: DEFAULT_CONNECT_TIMEOUT_MS });
-    const tools = isRecord(result) && Array.isArray(result.tools) ? result.tools : [];
-    const out: RawMcpTool[] = [];
-    for (const item of tools) {
-      if (!isRecord(item) || typeof item.name !== 'string' || item.name.length === 0) continue;
-      out.push({
-        name: item.name,
-        ...(typeof item.description === 'string' ? { description: item.description } : {}),
-        ...(item.inputSchema !== undefined ? { inputSchema: item.inputSchema } : {}),
-      });
-    }
-    return out;
+    return extractMcpToolEntries(result);
   }
 
   async callTool(
@@ -535,11 +509,10 @@ class McpHttpClient implements McpClient {
       if (session) this.sessionId = session;
       const text = await response.text();
       if (!response.ok) throw new Error(`MCP ${method} on ${this.serverName} HTTP ${response.status}`);
-      const payload = parseMcpHttpBody(text, id);
+      const payload = parseMcpHttpResponsePayload(text, id);
       if (!payload) throw new Error(`MCP ${method} on ${this.serverName} returned no matching response`);
-      if (isRecord(payload.error)) {
-        const message = typeof payload.error.message === 'string' ? payload.error.message : 'MCP error';
-        throw new Error(`${message} (${this.serverName})`);
+      if (payload.hasError) {
+        throw new Error(`${payload.errorMessage ?? 'MCP error'} (${this.serverName})`);
       }
       return payload.result;
     } finally {
@@ -547,29 +520,6 @@ class McpHttpClient implements McpClient {
       opts.signal?.removeEventListener('abort', onAbort);
     }
   }
-}
-
-/** 解析 JSON 或 SSE（`data:` 行）响应体，取 id 匹配的那条。 */
-function parseMcpHttpBody(text: string, id: string): Record<string, unknown> | undefined {
-  const candidates: string[] = [];
-  const trimmed = text.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.startsWith('{')) candidates.push(trimmed);
-  else {
-    for (const line of trimmed.split(/\r?\n/)) {
-      if (line.startsWith('data:')) candidates.push(line.slice(5).trim());
-    }
-  }
-  for (const candidate of candidates) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(candidate);
-    } catch {
-      continue;
-    }
-    if (isRecord(parsed) && parsed.id === id) return parsed;
-  }
-  return undefined;
 }
 
 // ------------------------------------------------------------------ 桥
@@ -699,16 +649,13 @@ function jsonSchemaObject(
   audit: HostToolsBridgeOptions['audit'],
   context: { server: string; tool: string },
 ): Record<string, unknown> {
-  if (isRecord(value)) return value;
+  const rec = extractOmpInputSchemaRecord(value);
+  if (rec) return rec;
   audit('protocol-mismatch', 'host-mcp-tool-schema-not-object', {
     ...context,
     got: value === null ? 'null' : typeof value,
   });
   return { type: 'object', properties: {} };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function abortError(message: string): Error {

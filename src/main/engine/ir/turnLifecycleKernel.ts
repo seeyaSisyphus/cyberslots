@@ -24,9 +24,25 @@ export type PromptTurnOutcome =
   | { status: 'commandRejected'; key: TurnKernelKey; reason: string; staleEpoch?: boolean }
   | { status: 'turnSettled'; key: TurnKernelKey; turnId: number; stopReason: string };
 
+/** 多槽并发回合的槽位分类（BP-ENG-020：防止自发后台/压缩回合覆盖前台主槽）。 */
+export type TurnSlotKind = 'foreground' | 'spontaneous-bg' | 'compact';
+
+export interface TurnSlotState {
+  readonly localTurnId: number;
+  readonly kind: TurnSlotKind;
+  readonly origin: TurnOrigin;
+  readonly status: 'open' | 'settled' | 'rejected';
+  readonly engineTurnId?: string;
+  readonly settledReason?: string;
+}
+
 export interface BeginPromptOptions {
   /** 显式指定回合号；缺省由内核单调自增。 */
   turnId?: number;
+  /** 槽位类别；缺省 `'foreground'`。 */
+  kind?: TurnSlotKind;
+  /** 可选：创建槽位时预绑定引擎原生 turnId。 */
+  engineTurnId?: string;
   /** 调用方预期代次；与当前代次不等时拒绝派单，防跨重启误发。 */
   expectedEpoch?: number;
   /** 是否同时发射 `turn.started` 与 `session.status('running')`。默认 true。 */
@@ -85,14 +101,19 @@ export class TurnLifecycleKernel {
   readonly toolCards: ToolCardController;
 
   private readonly shadow: ShadowDualRunComparator | undefined;
+  private readonly onLifecycleAnomaly: ((detail: string, frame?: CanonicalFrame) => void) | undefined;
   private lifecycleState: TurnLifecycleState;
   private nextTurnId = 0;
   private activeSettlement: PendingTurnSettlement | undefined;
+  private readonly settlementsByTurn = new Map<number, PendingTurnSettlement>();
+  private readonly slots = new Map<number, TurnSlotState>();
+  private readonly engineTurnIdToLocal = new Map<string, number>();
 
   constructor(options: TurnLifecycleKernelOptions) {
     this.sessionId = options.sessionId;
     this.engine = options.engine;
     this.shadow = options.shadowComparator;
+    this.onLifecycleAnomaly = options.onLifecycleAnomaly;
     this.lifecycleState = options.initialState ?? 'idle';
 
     this.canonical = new CanonicalLifecycleKernel({
@@ -160,23 +181,77 @@ export class TurnLifecycleKernel {
     return this.canonical.isTurnRetired(turnId);
   }
 
+  /** 判断某本地回合槽位是否已锁定（settled/rejected/retired）；锁定后阻断迟到帧劫持。 */
+  isSlotLocked(localTurnId: number): boolean {
+    const slot = this.slots.get(localTurnId);
+    if (slot && slot.status !== 'open') return true;
+    return this.canonical.isTurnRetired(localTurnId);
+  }
+
+  /** 绑定引擎原生 turnId（字符串或数字）到对应本地回合槽；已锁定槽拒绝绑定。 */
+  bindEngineTurnId(localTurnId: number, engineTurnId: string | number): boolean {
+    const eid = String(engineTurnId);
+    const existing = this.slots.get(localTurnId);
+    if (existing && existing.status !== 'open') {
+      this.onLifecycleAnomaly?.(`locked-slot-bind:${localTurnId}:${eid}`);
+      return false;
+    }
+    this.engineTurnIdToLocal.set(eid, localTurnId);
+    if (existing) {
+      this.slots.set(localTurnId, { ...existing, engineTurnId: eid });
+    }
+    return true;
+  }
+
+  resolveTurnId(engineOrLocalTurnId?: number | string): number | undefined {
+    if (engineOrLocalTurnId === undefined) return this.openTurnId();
+    if (typeof engineOrLocalTurnId === 'number') return engineOrLocalTurnId;
+    const mapped = this.engineTurnIdToLocal.get(engineOrLocalTurnId);
+    if (mapped !== undefined) return mapped;
+    const parsed = Number(engineOrLocalTurnId);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  }
+
+  slotForTurnId(localTurnId: number): TurnSlotState | undefined {
+    return this.slots.get(localTurnId);
+  }
+
+  slotForEngineTurnId(engineTurnId: string | number): TurnSlotState | undefined {
+    const localId = this.engineTurnIdToLocal.get(String(engineTurnId));
+    return localId !== undefined ? this.slots.get(localId) : undefined;
+  }
+
+  openSlots(): readonly TurnSlotState[] {
+    return [...this.slots.values()].filter((s) => s.status === 'open');
+  }
+
+  allSlots(): readonly TurnSlotState[] {
+    return [...this.slots.values()];
+  }
+
   advanceEpoch(): number {
     const prevKey = this.key();
-    if (this.activeSettlement && !this.activeSettlement.settled) {
-      const pending = this.activeSettlement;
-      this.activeSettlement = undefined;
-      pending.settled = true;
-      pending.resolve({
-        status: 'commandRejected',
-        key: prevKey,
-        reason: 'adapter-epoch-advanced',
-        staleEpoch: true,
-      });
+    for (const [turnId, pending] of this.settlementsByTurn.entries()) {
+      if (!pending.settled) {
+        pending.settled = true;
+        pending.resolve({
+          status: 'commandRejected',
+          key: prevKey,
+          reason: 'adapter-epoch-advanced',
+          staleEpoch: true,
+        });
+      }
+      const slot = this.slots.get(turnId);
+      if (slot && slot.status === 'open') {
+        this.slots.set(turnId, { ...slot, status: 'rejected', settledReason: 'adapter-epoch-advanced' });
+      }
     }
+    this.settlementsByTurn.clear();
+    this.activeSettlement = undefined;
     return this.canonical.advanceEpoch();
   }
 
-  /** 启动一次托管回合：仅在非 closed / 非 staleEpoch 且无悬空未决合同时受理。 */
+  /** 启动一次托管回合：仅在非 closed / 非 staleEpoch 时受理；多槽并发互不挤兑，前台重发按旧语义替换前一个前台未决合同。 */
   beginPrompt(opts: BeginPromptOptions = {}): PromptTurnHandle {
     const key = this.key();
     if (this.canonical.isDisposed() || this.lifecycleState === 'closed') {
@@ -186,15 +261,19 @@ export class TurnLifecycleKernel {
       return this.rejectedHandle(key, `stale-epoch:${opts.expectedEpoch}!=${key.adapterEpoch}`, true);
     }
 
+    const slotKind: TurnSlotKind = opts.kind ?? 'foreground';
+    const slotOrigin: TurnOrigin = slotKind === 'foreground' ? 'user' : 'background';
     const turnId = opts.turnId ?? this.nextTurnId + 1;
     if (turnId > this.nextTurnId) this.nextTurnId = turnId;
     else this.nextTurnId += 1;
 
-    if (this.activeSettlement && !this.activeSettlement.settled) {
-      this.activeSettlement.settled = true;
-      this.activeSettlement.resolve({
+    if (slotKind === 'foreground' && this.activeSettlement && !this.activeSettlement.settled) {
+      const prev = this.activeSettlement;
+      prev.settled = true;
+      this.settlementsByTurn.delete(prev.turnId);
+      prev.resolve({
         status: 'commandRejected',
-        key: this.activeSettlement.key,
+        key: prev.key,
         reason: 'superseded-by-new-prompt',
       });
       this.activeSettlement = undefined;
@@ -210,10 +289,24 @@ export class TurnLifecycleKernel {
       settled: false,
       resolve: resolvePromise,
     };
-    this.activeSettlement = entry;
+    this.settlementsByTurn.set(turnId, entry);
+    if (slotKind === 'foreground') {
+      this.activeSettlement = entry;
+    }
+
+    this.slots.set(turnId, {
+      localTurnId: turnId,
+      kind: slotKind,
+      origin: slotOrigin,
+      status: 'open',
+      ...(opts.engineTurnId !== undefined ? { engineTurnId: opts.engineTurnId } : {}),
+    });
+    if (opts.engineTurnId !== undefined) {
+      this.engineTurnIdToLocal.set(opts.engineTurnId, turnId);
+    }
 
     if (opts.emitFrames !== false) {
-      this.emitTurnStarted(turnId);
+      this.emitTurnStarted(turnId, slotKind === 'foreground' ? undefined : slotOrigin);
       this.setStatus('running');
     } else {
       this.lifecycleState = 'running';
@@ -227,7 +320,12 @@ export class TurnLifecycleKernel {
       reject: (reason: string) => {
         if (entry.settled) return;
         entry.settled = true;
+        this.settlementsByTurn.delete(turnId);
         if (this.activeSettlement === entry) this.activeSettlement = undefined;
+        const slot = this.slots.get(turnId);
+        if (slot && slot.status === 'open') {
+          this.slots.set(turnId, { ...slot, status: 'rejected', settledReason: reason });
+        }
         resolvePromise({
           status: 'commandRejected',
           key,
@@ -239,7 +337,12 @@ export class TurnLifecycleKernel {
         if (key.adapterEpoch !== this.canonical.currentEpoch()) {
           if (!entry.settled) {
             entry.settled = true;
+            this.settlementsByTurn.delete(turnId);
             if (this.activeSettlement === entry) this.activeSettlement = undefined;
+            const slot = this.slots.get(turnId);
+            if (slot && slot.status === 'open') {
+              this.slots.set(turnId, { ...slot, status: 'rejected', settledReason: 'stale-epoch-on-settle' });
+            }
             resolvePromise({
               status: 'commandRejected',
               key,
@@ -249,15 +352,34 @@ export class TurnLifecycleKernel {
           }
           return;
         }
-        if (this.canonical.isTurnRetired(turnId)) return;
+        if (this.isSlotLocked(turnId)) return;
         this.emitTurnEnded({ turnId, stopReason, ...extra });
       },
     };
   }
 
-  /** 推进强类型 CanonicalFrame / NormalizedIntent，并维护 6 态与 Prompt 结算。 */
+  /** 推进强类型 CanonicalFrame / NormalizedIntent，并维护多槽隔离、6 态与 Prompt 结算。 */
   ingest(frame: CanonicalFrame, toolOpts?: Omit<ToolCardControllerCallOpts, 'emit'>): void {
+    const frameTurnId =
+      'turnId' in frame && typeof frame.turnId === 'number' ? frame.turnId : undefined;
+    if (frameTurnId !== undefined) {
+      if (frame.kind === 'turn.started' && this.isSlotLocked(frameTurnId)) {
+        this.onLifecycleAnomaly?.(`locked-slot-reopen:${frameTurnId}`, frame);
+        return;
+      }
+      if (
+        (frame.kind === 'text.delta' ||
+          frame.kind === 'thinking.delta' ||
+          frame.kind === 'thinking.promote') &&
+        this.isSlotLocked(frameTurnId)
+      ) {
+        this.onLifecycleAnomaly?.(`late-frame-on-settled-slot:${frame.kind}:${frameTurnId}`, frame);
+        return;
+      }
+    }
+
     const activeTurn = this.canonical.openTurnId();
+    const wasRetired = frame.kind === 'turn.ended' && this.canonical.isTurnRetired(frame.turnId);
     this.canonical.ingest(frame, toolOpts);
 
     if (this.canonical.isDisposed()) {
@@ -266,21 +388,40 @@ export class TurnLifecycleKernel {
     }
 
     switch (frame.kind) {
-      case 'turn.started':
+      case 'turn.started': {
         if (frame.turnId > this.nextTurnId) this.nextTurnId = frame.turnId;
+        if (!this.slots.has(frame.turnId)) {
+          const origin: TurnOrigin = frame.origin ?? 'user';
+          const kind: TurnSlotKind = origin === 'background' ? 'spontaneous-bg' : 'foreground';
+          this.slots.set(frame.turnId, {
+            localTurnId: frame.turnId,
+            kind,
+            origin,
+            status: 'open',
+          });
+        }
         this.lifecycleState = 'running';
         break;
+      }
       case 'session.status':
         this.lifecycleState = frame.status;
-        if (frame.status === 'closed' && this.activeSettlement && !this.activeSettlement.settled) {
-          const pending = this.activeSettlement;
+        if (frame.status === 'closed') {
+          for (const [tid, pending] of this.settlementsByTurn.entries()) {
+            if (!pending.settled) {
+              pending.settled = true;
+              pending.resolve({
+                status: 'commandRejected',
+                key: pending.key,
+                reason: frame.detail ?? 'session-closed',
+              });
+            }
+            const slot = this.slots.get(tid);
+            if (slot && slot.status === 'open') {
+              this.slots.set(tid, { ...slot, status: 'rejected', settledReason: frame.detail ?? 'session-closed' });
+            }
+          }
+          this.settlementsByTurn.clear();
           this.activeSettlement = undefined;
-          pending.settled = true;
-          pending.resolve({
-            status: 'commandRejected',
-            key: pending.key,
-            reason: frame.detail ?? 'session-closed',
-          });
         }
         break;
       case 'permission.request':
@@ -298,29 +439,38 @@ export class TurnLifecycleKernel {
           this.lifecycleState = 'error';
         }
         break;
-      case 'turn.ended':
+      case 'turn.ended': {
+        if (!wasRetired) {
+          const existingSlot = this.slots.get(frame.turnId);
+          this.slots.set(frame.turnId, {
+            localTurnId: frame.turnId,
+            kind: existingSlot?.kind ?? 'foreground',
+            origin: existingSlot?.origin ?? 'user',
+            status: 'settled',
+            settledReason: frame.stopReason,
+            ...(existingSlot?.engineTurnId ? { engineTurnId: existingSlot.engineTurnId } : {}),
+          });
+          const pending = this.settlementsByTurn.get(frame.turnId);
+          if (pending && !pending.settled) {
+            this.settlementsByTurn.delete(frame.turnId);
+            if (this.activeSettlement === pending) this.activeSettlement = undefined;
+            pending.settled = true;
+            pending.resolve({
+              status: 'turnSettled',
+              key: pending.key,
+              turnId: frame.turnId,
+              stopReason: frame.stopReason,
+            });
+          }
+        }
         if (
           (this.lifecycleState === 'running' || this.lifecycleState === 'awaiting') &&
           !this.canonical.hasOpenTurn()
         ) {
           this.lifecycleState = 'idle';
         }
-        if (
-          this.activeSettlement &&
-          !this.activeSettlement.settled &&
-          this.activeSettlement.turnId === frame.turnId
-        ) {
-          const pending = this.activeSettlement;
-          this.activeSettlement = undefined;
-          pending.settled = true;
-          pending.resolve({
-            status: 'turnSettled',
-            key: pending.key,
-            turnId: frame.turnId,
-            stopReason: frame.stopReason,
-          });
-        }
         break;
+      }
     }
   }
 
@@ -376,16 +526,22 @@ export class TurnLifecycleKernel {
   dispose(opts: CanonicalLifecycleDisposeOptions = {}): void {
     this.canonical.dispose(opts);
     this.lifecycleState = 'closed';
-    if (this.activeSettlement && !this.activeSettlement.settled) {
-      const pending = this.activeSettlement;
-      this.activeSettlement = undefined;
-      pending.settled = true;
-      pending.resolve({
-        status: 'commandRejected',
-        key: pending.key,
-        reason: opts.stopReason ?? 'disposed',
-      });
+    for (const [tid, pending] of this.settlementsByTurn.entries()) {
+      if (!pending.settled) {
+        pending.settled = true;
+        pending.resolve({
+          status: 'commandRejected',
+          key: pending.key,
+          reason: opts.stopReason ?? 'disposed',
+        });
+      }
+      const slot = this.slots.get(tid);
+      if (slot && slot.status === 'open') {
+        this.slots.set(tid, { ...slot, status: 'rejected', settledReason: opts.stopReason ?? 'disposed' });
+      }
     }
+    this.settlementsByTurn.clear();
+    this.activeSettlement = undefined;
   }
 
   private rejectedHandle(key: TurnKernelKey, reason: string, staleEpoch: boolean): PromptTurnHandle {

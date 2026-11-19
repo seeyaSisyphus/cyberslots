@@ -14,7 +14,9 @@ import { realpath, stat, readFile, open } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
 import { isBuiltinMcpTool } from '@shared/mcpToolName';
+import { optStr as str } from '@shared/jsonNarrow';
 import type { SubagentTranscriptEntry, WorkflowAgentTranscript } from '@shared/types';
+import { parseClaudeWireLine } from './dialect/wireParse';
 
 /** agentId 严格白名单：实测 76/76 全为 `[A-Za-z0-9-]+`；任何分隔符 / 点号一律拒绝。 */
 const AGENT_ID_RE = /^[A-Za-z0-9-]+$/;
@@ -41,7 +43,7 @@ export function parseWorkflowAgentTranscript(text: string): {
     if (!line.trim()) continue;
     let rec: Record<string, unknown>;
     try {
-      rec = JSON.parse(line) as Record<string, unknown>;
+      rec = parseClaudeWireLine(line);
     } catch {
       // 运行中半行 / 坏行：静默跳过（文件是流式追加的，末尾常有不完整行）。
       continue;
@@ -128,9 +130,6 @@ export async function readWorkflowAgentTranscript(
   }
 }
 
-function str(v: unknown): string | undefined {
-  return typeof v === 'string' && v ? v : undefined;
-}
 function safeJson(v: unknown): string {
   try {
     return JSON.stringify(v);

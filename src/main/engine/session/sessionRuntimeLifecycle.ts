@@ -27,7 +27,6 @@ import {
 } from '../antigravity/antigravityCatalog';
 import { isAntigravityModelUnavailableError } from '../antigravity/antigravityTurnError';
 import { asContextWindowAware, asTelemetryReadable, type FacetedEngineAdapter } from '../EngineAdapter';
-import { shouldAbortRuntimeStart } from '../ir';
 import { auditAdapterCapabilities } from '../engineCapabilityAudit';
 import { attributeStartupError } from '../engineError';
 import { hasUnsettledToolCards } from '../historyRecovery';
@@ -38,10 +37,16 @@ import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from '../sessionCwdB
 import { emitRehomeOutcome, hasConversationalHistory, type CwdRehomeHost } from '../sessionRehome';
 import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import type { SeedStats } from '../historySeed';
+import { resetTurnTransientState } from './sessionLifecycleReset';
 import type { TurnErrorEntry } from './sessionTypes';
 import type { TurnClock } from './turnClock';
 import type { SteerEchoTracker } from './steerEchoTracker';
 import { BackgroundLivenessReconciler } from './backgroundLivenessReconciler';
+import {
+  SessionHandshakeMachine,
+  type RuntimeCurrencyContext,
+  type SessionHandshakeSnapshot,
+} from './sessionHandshakeMachine';
 import { pruneTurnSlotsBeforeEpoch, type InFlightTurnStore } from './inFlightTurnTracker';
 import {
   ADAPTER_DISPOSE_WAIT_MS,
@@ -193,8 +198,23 @@ export class SessionRuntimeLifecycle {
   private spawnQueue: Array<() => void> = [];
   private lastSpawnAt = 0;
   private readonly bgReconciler = new BackgroundLivenessReconciler();
+  private readonly handshakes = new SessionHandshakeMachine();
 
   constructor(private readonly host: RuntimeLifecycleHost) {}
+
+  handshakeState(sessionId: string): SessionHandshakeSnapshot {
+    return this.handshakes.stateOf(sessionId);
+  }
+
+  private currencyContext(s: LiveSession): RuntimeCurrencyContext {
+    return {
+      liveInMap: this.host.sessions.get(s.meta.id),
+      session: s,
+      closing: this.host.closingSessions.has(s.meta.id),
+      undoing: this.host.undoingSessions.has(s.meta.id),
+      shuttingDown: this.host.isShuttingDown(),
+    };
+  }
 
   noteAdapterUse(s: LiveSession): void {
     s.adapterLastUsedAt = Date.now();
@@ -418,27 +438,20 @@ export class SessionRuntimeLifecycle {
         s.modelFailureCount = new Map<string, number>();
       }
 
-      s.deferStartModelsEpoch = epochAtStart;
-      s.pendingStartModelsUpdate = undefined;
-      s.pendingStartThinkingUpdate = undefined;
+      this.handshakes.beginStartup(s, genAtStart, epochAtStart);
       let engineSessionId: string | undefined;
       let pendingModelsUpdate: Extract<EngineEvent, { type: 'models.update' }> | undefined;
       let pendingThinkingUpdate: Extract<EngineEvent, { type: 'thinking.update' }> | undefined;
       try {
         ({ engineSessionId } = await adapter.start());
-        if (s.deferStartModelsEpoch === epochAtStart) {
-          pendingModelsUpdate = s.pendingStartModelsUpdate;
-          pendingThinkingUpdate = s.pendingStartThinkingUpdate;
-        }
       } finally {
-        if (s.deferStartModelsEpoch === epochAtStart) {
-          s.deferStartModelsEpoch = undefined;
-          s.pendingStartModelsUpdate = undefined;
-          s.pendingStartThinkingUpdate = undefined;
-        }
+        const flushed = this.handshakes.takeStartupBuffers(s, epochAtStart);
+        pendingModelsUpdate = flushed.modelsUpdate;
+        pendingThinkingUpdate = flushed.thinkingUpdate;
       }
-      if (s.adapter !== adapter || !this.runtimeStartStillCurrent(s, genAtStart, epochAtStart)) {
+      if (!this.runtimeStartStillCurrent(s, genAtStart, epochAtStart, adapter)) {
         log.info('session', 'engine runtime start raced close, disposing', { sessionId: s.meta.id, engine: s.meta.engine });
+        this.handshakes.markClosed(s.meta.id, s);
         if (s.adapter === adapter) this.detachAdapter(s);
         await adapter.dispose().catch(() => undefined);
         return;
@@ -500,12 +513,14 @@ export class SessionRuntimeLifecycle {
           sessionId: s.meta.id,
           engine: s.meta.engine,
         });
+        this.handshakes.markClosed(s.meta.id, s);
         if (s.adapter === adapter) {
           this.detachAdapter(s);
           await adapter.dispose().catch(() => undefined);
         }
         return;
       }
+      this.handshakes.markReady(s.meta.id, genAtStart, epochAtStart);
       s.meta.status = 'idle';
       this.host.persistMetas();
       log.info('session', 'engine runtime ready', {
@@ -541,6 +556,7 @@ export class SessionRuntimeLifecycle {
           engine: s.meta.engine,
           ms: Date.now() - startTs,
         });
+        this.handshakes.markClosed(s.meta.id, s);
         if (s.adapter === adapter) this.detachAdapter(s);
         if (adapter) await adapter.dispose().catch(() => undefined);
         return;
@@ -584,6 +600,7 @@ export class SessionRuntimeLifecycle {
           sessionId: s.meta.id,
           engine: s.meta.engine,
         });
+        this.handshakes.markClosed(s.meta.id, s);
         if (s.adapter === adapter) this.detachAdapter(s);
         if (adapter) await adapter.dispose().catch(() => undefined);
         return;
@@ -597,6 +614,7 @@ export class SessionRuntimeLifecycle {
             sessionId: s.meta.id,
             engine: s.meta.engine,
           });
+          this.handshakes.markClosed(s.meta.id, s);
           if (adapter) await adapter.dispose().catch(() => undefined);
           return;
         }
@@ -606,6 +624,7 @@ export class SessionRuntimeLifecycle {
             sessionId: s.meta.id,
             engine: s.meta.engine,
           });
+          this.handshakes.markClosed(s.meta.id, s);
           return;
         }
         return this.startRuntimeInner(
@@ -624,6 +643,7 @@ export class SessionRuntimeLifecycle {
         if (!s.modelFailureCount) s.modelFailureCount = new Map<string, number>();
         s.modelFailureCount.set(s.meta.modelId, (s.modelFailureCount.get(s.meta.modelId) ?? 0) + 1);
       }
+      this.handshakes.markClosed(s.meta.id, s);
       this.host.flushBackgroundUsage(s.meta.id, adapter ?? s.adapter);
       this.detachAdapter(s);
       this.reportRuntimeStartFailure(s.meta, Date.now() - startTs, err, adapter ? 'start' : 'build');
@@ -632,37 +652,17 @@ export class SessionRuntimeLifecycle {
     }
   }
 
-  private runtimeStartStillCurrent(s: LiveSession, genAtStart: number, epochAtStart: number): boolean {
-    return (
-      this.host.sessions.get(s.meta.id) === s &&
-      !shouldAbortRuntimeStart(
-        {
-          closing: this.host.closingSessions.has(s.meta.id) || this.host.isShuttingDown(),
-          undoing: this.host.undoingSessions.has(s.meta.id),
-        },
-        genAtStart,
-        s.runtimeGen ?? 0,
-        epochAtStart,
-        s.adapterEpoch ?? 0,
-      )
-    );
+  private runtimeStartStillCurrent(
+    s: LiveSession,
+    genAtStart: number,
+    epochAtStart: number,
+    adapter?: FacetedEngineAdapter,
+  ): boolean {
+    return this.handshakes.isStartupCurrent(this.currencyContext(s), genAtStart, epochAtStart, adapter);
   }
 
   private runtimeStartAliveForHeal(s: LiveSession, genAtStart: number): boolean {
-    return (
-      this.host.sessions.get(s.meta.id) === s &&
-      !s.closedByUser &&
-      !shouldAbortRuntimeStart(
-        {
-          closing: this.host.closingSessions.has(s.meta.id) || this.host.isShuttingDown(),
-          undoing: this.host.undoingSessions.has(s.meta.id),
-        },
-        genAtStart,
-        s.runtimeGen ?? 0,
-        0,
-        0,
-      )
-    );
+    return this.handshakes.isAliveForHeal(this.currencyContext(s), genAtStart);
   }
 
   markRetiredEpoch(s: LiveSession, epoch: number = s.adapterEpoch ?? 0): void {
@@ -682,6 +682,9 @@ export class SessionRuntimeLifecycle {
     this.host.bumpOrderingEpoch(s.meta.id);
     s.adapterEpoch = (s.adapterEpoch ?? 0) + 1;
     pruneTurnSlotsBeforeEpoch(this.host.inFlightTurn, s.meta.id, s.adapterEpoch);
+    if (s.closedByUser || this.host.closingSessions.has(s.meta.id)) {
+      this.handshakes.markClosed(s.meta.id, s);
+    }
     return s.adapterEpoch;
   }
 
@@ -822,6 +825,7 @@ export class SessionRuntimeLifecycle {
     if (!s.adapter || s.starting) return false;
     if (s.meta.status !== 'idle') return false;
     const id = s.meta.id;
+    if (this.handshakes.isStartingOrHandovering(id)) return false;
     if (!sessionPolicyFor(s.meta).suspendable) return false;
     if (this.host.isDispatching(id)) return false;
     if (this.host.hasPendingDispatchAbort(id)) return false;
@@ -868,6 +872,7 @@ export class SessionRuntimeLifecycle {
     const adapter = s.adapter;
     this.host.turnInvariants.evaluateSilentFinalize?.(s.meta.id, s.meta.engine);
     if (!adapter) return;
+    this.handshakes.markClosed(s.meta.id, s);
     this.markRetiredEpoch(s);
     this.bumpAdapterEpoch(s);
     this.host.flushBackgroundUsage(s.meta.id, adapter);
@@ -898,31 +903,32 @@ export class SessionRuntimeLifecycle {
   }
 
   async rehomeRuntime(s: LiveSession, adapter: FacetedEngineAdapter | undefined): Promise<void> {
-    const genAtStart = s.runtimeGen ?? 0;
-    s.meta.status = 'starting';
-    this.host.persistMetas();
-    this.host.forward(s.meta.id, { type: 'session.status', status: 'starting' });
-    this.host.flushBackgroundUsage(s.meta.id, adapter);
-    this.host.checkpointInFlightUsage(s.meta.id, adapter);
-    this.host.resetEngineBgTasks(s);
-    await adapter?.dispose().catch(() => undefined);
-    if ((s.runtimeGen ?? 0) !== genAtStart) {
-      log.info('session', 'engine rehome raced reset, skipping restart', {
-        sessionId: s.meta.id,
-        engine: s.meta.engine,
-      });
-      return;
-    }
-    this.host.turnInvariants.reset(s.meta.id);
-    this.host.inFlightTurn.delete(s.meta.id);
-    this.host.turnOpen.delete(s.meta.id);
-    this.host.turnFresh.delete(s.meta.id);
-    this.host.liveSnippets.delete(s.meta.id);
-    this.host.turnClock.forgetSession(s.meta.id);
-    this.host.turnError.delete(s.meta.id);
-    this.host.userStopPending.delete(s.meta.id);
-    this.bumpAdapterEpoch(s);
-    await this.host.startRuntime(s);
+    await this.handshakes.serializeHandover(
+      s.meta.id,
+      'cwd',
+      s.meta.engine,
+      async () => {
+        const genAtStart = s.runtimeGen ?? 0;
+        s.meta.status = 'starting';
+        this.host.persistMetas();
+        this.host.forward(s.meta.id, { type: 'session.status', status: 'starting' });
+        this.host.flushBackgroundUsage(s.meta.id, adapter);
+        this.host.checkpointInFlightUsage(s.meta.id, adapter);
+        this.host.resetEngineBgTasks(s);
+        await adapter?.dispose().catch(() => undefined);
+        if ((s.runtimeGen ?? 0) !== genAtStart) {
+          log.info('session', 'engine rehome raced reset, skipping restart', {
+            sessionId: s.meta.id,
+            engine: s.meta.engine,
+          });
+          return;
+        }
+        resetTurnTransientState(this.host, s.meta.id);
+        this.bumpAdapterEpoch(s);
+        await this.host.startRuntime(s);
+      },
+      { gen: s.runtimeGen ?? 0, epoch: s.adapterEpoch ?? 0 },
+    );
   }
 
   async disposeAll(): Promise<void> {
@@ -977,6 +983,7 @@ export class SessionRuntimeLifecycle {
       this.host.turnInvariants.evaluateSilentFinalize?.(sessionId, s.meta.engine);
       this.host.turnInvariants.forget(sessionId);
     }
+    this.handshakes.clearAll();
     this.host.runtimeWireRecorders.clear();
     await this.host.messageStore.flushAll();
     await this.host.usageLedger.flush();
@@ -993,29 +1000,38 @@ export class SessionRuntimeLifecycle {
     replayOriginal: boolean,
     activateSlot = true,
   ): Promise<void> {
-    this.host.messageStore.flush(sessionId);
-    await this.host.seedHistoryFor(sessionId, { replayOriginal });
-    const s = this.host.require(sessionId);
-    s.meta.antigravityAccountSlot = slot;
-    s.meta.engineSessionId = undefined;
-    s.meta.engineSessionCwd = undefined;
-    s.meta.towerRetainFromEngineSessionId = undefined;
-    s.modelFailureCount?.clear();
-    this.host.clearSessionRuntimeModels?.(sessionId);
-    await this.host.persistMetasNow();
-    await this.host.close(sessionId);
-    if (activateSlot) this.host.setActiveAccountSlot(slot);
-    this.host.forward(sessionId, {
-      type: 'session.meta',
-      patch: {
-        antigravityAccountSlot: slot,
-        engineSessionId: '',
-        engineSessionCwd: '',
-        modelId: s.meta.modelId,
-        ...(s.meta.effort !== undefined ? { effort: s.meta.effort } : {}),
+    const initial = this.host.require(sessionId);
+    await this.handshakes.serializeHandover(
+      sessionId,
+      'account',
+      initial.meta.engine,
+      async () => {
+        this.host.messageStore.flush(sessionId);
+        await this.host.seedHistoryFor(sessionId, { replayOriginal });
+        const s = this.host.require(sessionId);
+        s.meta.antigravityAccountSlot = slot;
+        s.meta.engineSessionId = undefined;
+        s.meta.engineSessionCwd = undefined;
+        s.meta.towerRetainFromEngineSessionId = undefined;
+        s.modelFailureCount?.clear();
+        this.host.clearSessionRuntimeModels?.(sessionId);
+        await this.host.persistMetasNow();
+        await this.host.close(sessionId);
+        if (activateSlot) this.host.setActiveAccountSlot(slot);
+        this.host.forward(sessionId, {
+          type: 'session.meta',
+          patch: {
+            antigravityAccountSlot: slot,
+            engineSessionId: '',
+            engineSessionCwd: '',
+            modelId: s.meta.modelId,
+            ...(s.meta.effort !== undefined ? { effort: s.meta.effort } : {}),
+          },
+        });
+        void this.host.refreshSwarmSnapshot?.(sessionId);
       },
-    });
-    void this.host.refreshSwarmSnapshot?.(sessionId);
+      { gen: initial.runtimeGen ?? 0, epoch: initial.adapterEpoch ?? 0 },
+    );
   }
 
   private assertManualSwitchPreconditions(s: LiveSession, sessionId: string, targetSlot: AntigravityAccountSlotId): void {
@@ -1124,10 +1140,18 @@ export class SessionRuntimeLifecycle {
     };
 
     try {
+      const runSerialized = (): Promise<void> =>
+        this.handshakes.serializeHandover(
+          sessionId,
+          'account',
+          initial.meta.engine,
+          executeSwitch,
+          { gen: initial.runtimeGen ?? 0, epoch: initial.adapterEpoch ?? 0 },
+        );
       if (recovery.runManualHandover) {
-        await recovery.runManualHandover(sessionId, executeSwitch);
+        await recovery.runManualHandover(sessionId, runSerialized);
       } else {
-        await executeSwitch();
+        await runSerialized();
       }
     } finally {
       if (this.host.sessions.has(sessionId) && !this.host.isShuttingDown()) {

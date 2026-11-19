@@ -102,7 +102,8 @@ export interface LifecycleOpsHost {
     | 'onSessionStatus'
     | 'onSessionClosed'
     | 'onSessionDeleted'
-  >;
+  > &
+    Partial<Pick<SessionQueueCoordinator, 'onUndoSettled'>>;
   readonly scanSettle: Map<string, Promise<void>>;
   getTarget: () => RenderTarget | undefined;
   require: (sessionId: string) => LiveSession;
@@ -555,6 +556,7 @@ export class SessionLifecycleOpsCoordinator {
       );
     }
     this.host.undoingSessions.add(sessionId);
+    let completed = false;
     try {
       const messages = this.host.getMessages(sessionId);
       const idx = messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
@@ -641,6 +643,7 @@ export class SessionLifecycleOpsCoordinator {
         contextSeedChars: s.meta.contextSeed?.length ?? 0,
       });
 
+      completed = true;
       return {
         text: target.text,
         attachments: target.attachments,
@@ -649,6 +652,7 @@ export class SessionLifecycleOpsCoordinator {
       };
     } finally {
       this.host.undoingSessions.delete(sessionId);
+      if (completed) this.host.queueCoordinator?.onUndoSettled?.(sessionId);
       const latest = this.host.sessions.get(sessionId);
       if (latest) this.host.queueCoordinator?.onSessionStatus?.(sessionId, latest.meta.status);
     }

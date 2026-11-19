@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 147951,
+      "max": 149804,
       "updatedAt": "2026-11-18",
-      "reason": "engine 域新增契约 600（回合级状态/用量分槽与收尾不覆写终态）与 601（background 场景生命周期声明与 lost 不算完成）"
+      "reason": "P4.2 annotate contracts 616-619 for cross-end raceViewModel R8, EngineSessionPipeline, SessionHandshakeMachine, SessionPort & D11"
     }
   },
   "history": [
@@ -63,6 +63,13 @@
       "from": 145828,
       "to": 147951,
       "reason": "engine 域新增契约 600（回合级状态/用量分槽与收尾不覆写终态）与 601（background 场景生命周期声明与 lost 不算完成）"
+    },
+    {
+      "at": "2026-11-18",
+      "file": "engine.md",
+      "from": 147951,
+      "to": 149804,
+      "reason": "P4.2 annotate contracts 616-619 for cross-end raceViewModel R8, EngineSessionPipeline, SessionHandshakeMachine, SessionPort & D11"
     }
   ]
 }

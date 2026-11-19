@@ -214,7 +214,7 @@ export class KapEventStream {
       this.host.getCurModel() || this.host.getConfiguredModelId(),
     );
     if (d.nextCtx) this.lastCtx = d.nextCtx;
-    if (d.emit) this.kernel.ingest({ kind: 'usage.update', used: d.emit.used, size: d.emit.size });
+    if (d.emit) this.kernel.applyIntent({ kind: 'usage.update', used: d.emit.used, size: d.emit.size });
     this.setUsageContext(this.usageForTurn(turnId));
   }
 
@@ -238,13 +238,13 @@ export class KapEventStream {
     if (!raw) {
       this.host.setLastGoalStatus(undefined);
       this.host.stopGoalPoll();
-      this.kernel.ingest({ kind: 'goal.update', goal: null });
+      this.kernel.applyIntent({ kind: 'goal.update', goal: null });
       return;
     }
     const goal: GoalInfo = mapGoalInfo(raw);
     this.host.setLastGoalStatus(goal.status);
     this.host.syncGoalPoll(goal.status);
-    this.kernel.ingest({ kind: 'goal.update', goal });
+    this.kernel.applyIntent({ kind: 'goal.update', goal });
   }
 
   private usageForTurn(turnId: number): TurnUsageAccumulator {
@@ -322,7 +322,7 @@ export class KapEventStream {
     const e = decoded.event;
     if (e.kind === 'turn.retry' || e.kind === 'permission.resolved') {
       const frame = decodeKapInternalFrame(e.kind, e.raw);
-      if (frame) this.kernel.ingest(frame);
+      if (frame) this.kernel.applyIntent(frame);
       return;
     }
     if (e.kind === 'background.task.started' || e.kind === 'background.task.terminated') {
@@ -357,7 +357,7 @@ export class KapEventStream {
       case 'thinking.delta': {
         if (!fromMain) return;
         const delta = decodeKapStreamDeltaFrame(e.kind, e.raw, turnId);
-        if (delta) this.kernel.ingest(delta);
+        if (delta) this.kernel.applyIntent(delta);
         return;
       }
       case 'tool.call.started':
@@ -416,12 +416,12 @@ export class KapEventStream {
     if (!goal) {
       this.host.setLastGoalStatus(undefined);
       this.host.stopGoalPoll();
-      this.kernel.ingest({ kind: 'goal.update', goal: null });
+      this.kernel.applyIntent({ kind: 'goal.update', goal: null });
       return;
     }
     this.host.setLastGoalStatus(goal.status);
     this.host.syncGoalPoll(goal.status);
-    this.kernel.ingest({ kind: 'goal.update', goal });
+    this.kernel.applyIntent({ kind: 'goal.update', goal });
   }
 
   private handleTurnStarted(
@@ -521,7 +521,7 @@ export class KapEventStream {
     if (startedToolId) this.host.holdTool(startedToolId);
     const planFrame = decodeKapPlanFrame({ name: e.toolName, args: e.args, display: e.display }, turnId);
     if (planFrame) {
-      this.kernel.ingest(planFrame);
+      this.kernel.applyIntent(planFrame);
       this.planToolCalls.add(startedToolId);
       return;
     }
@@ -547,7 +547,7 @@ export class KapEventStream {
       });
       if (notifyFrame) {
         this.notifyToolCalls.add(toolCallId);
-        this.kernel.ingest(notifyFrame, { cleanTitle: 'never' });
+        this.kernel.applyIntent(notifyFrame, { cleanTitle: 'never' });
       }
       return;
     }
@@ -561,14 +561,14 @@ export class KapEventStream {
       locations: view.locations,
       bgWait,
     });
-    if (startedFrame) this.kernel.ingest(startedFrame);
+    if (startedFrame) this.kernel.applyIntent(startedFrame);
     this.subagentEvents.flushPendingTaskFrames(toolCallId);
   }
 
   private handleToolProgress(p: Json, turnId: number, fromMain: boolean): void {
     if (!fromMain) return;
     const progressFrame = decodeKapToolProgressFrame(p, turnId);
-    if (progressFrame) this.kernel.ingest(progressFrame);
+    if (progressFrame) this.kernel.applyIntent(progressFrame);
   }
 
   private handleToolResult(
@@ -586,7 +586,7 @@ export class KapEventStream {
         toolCallId,
         isError: e.isError,
       });
-      if (notifySettle) this.kernel.ingest(notifySettle, { cleanTitle: 'never' });
+      if (notifySettle) this.kernel.applyIntent(notifySettle, { cleanTitle: 'never' });
       return;
     }
     const towerToolName = this.subagentEvents.towerToolNames.get(toolCallId);
@@ -626,7 +626,7 @@ export class KapEventStream {
         toolName: towerToolName,
         receipt: { brief, merged, existingStatus },
       });
-      if (receiptFrame) this.kernel.ingest(receiptFrame);
+      if (receiptFrame) this.kernel.applyIntent(receiptFrame);
       return;
     }
     this.subagentEvents.agentToolCalls.delete(toolCallId);
@@ -638,7 +638,7 @@ export class KapEventStream {
       output: e.output,
       toolName: towerToolName,
     });
-    if (resultFrame) this.kernel.ingest(resultFrame);
+    if (resultFrame) this.kernel.applyIntent(resultFrame);
   }
   private handleCompactionStarted(): void {
     this.compaction.submit({ kind: 'compaction.control', op: 'clear-reset-target' });
@@ -728,7 +728,7 @@ export class KapEventStream {
       });
       this.finishCompactTurn(compactTurn);
     } else if (type === 'compaction.blocked') {
-      this.kernel.ingest({
+      this.kernel.applyIntent({
         kind: 'error',
         source: 'engine',
         message: L('压缩未执行：引擎正忙或上下文不足', 'Compaction not performed: engine busy or insufficient context'),
@@ -737,7 +737,7 @@ export class KapEventStream {
   }
 
   private handleErrorEvent(p: Json, turnId: number): void {
-    this.kernel.ingest(decodeKapErrorFrame(p, turnId, L('未知错误', 'Unknown error')));
+    this.kernel.applyIntent(decodeKapErrorFrame(p, turnId, L('未知错误', 'Unknown error')));
   }
 
   private onAgentStatus(e: Extract<KapDecodedEvent, { kind: 'agent.status.updated' }>, fromMain: boolean): void {
@@ -755,11 +755,11 @@ export class KapEventStream {
     }
     if (e.swarmMode !== undefined && e.swarmMode !== this.host.getCurSwarm()) {
       this.host.setCurSwarm(e.swarmMode);
-      this.kernel.ingest({ kind: 'swarm.update', active: e.swarmMode });
+      this.kernel.applyIntent({ kind: 'swarm.update', active: e.swarmMode });
     }
     if (e.towerMode !== undefined && e.towerMode !== this.host.getCurTower()) {
       this.host.setCurTower(e.towerMode);
-      this.kernel.ingest({ kind: 'tower.update', active: e.towerMode });
+      this.kernel.applyIntent({ kind: 'tower.update', active: e.towerMode });
     }
     if (e.awaitingApproval) {
       this.host.requestPendingInteractions();

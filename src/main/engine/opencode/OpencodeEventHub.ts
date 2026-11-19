@@ -25,6 +25,7 @@ import { log } from '../../log/logger';
 import type { OpencodeServerHost } from './OpencodeServerHost';
 import { opencodeFetch } from './opencodeHttp';
 import { OC_V2_ROUTES } from './opencodeProtocol';
+import { parseOpencodeSsePayload } from './dialect/wireParse';
 
 /** v2 事件信封（会话键在 `data.sessionID`，全局事件无该字段）。 */
 export interface OpencodeSseEvent {
@@ -306,9 +307,9 @@ export class OpencodeEventHub {
       .map((l) => l.slice(5).trim())
       .join('');
     if (!data) return;
-    let evt: OpencodeSseEvent;
+    let evt: OpencodeSseEvent | undefined;
     try {
-      evt = JSON.parse(data) as OpencodeSseEvent;
+      evt = parseOpencodeSsePayload(data);
     } catch {
       // SSE data 帧解不动 = server 版本换了输出格式，留账后丢弃。
       compatAudit.record('opencode', 'parse-error', 'sse-malformed-json', data);

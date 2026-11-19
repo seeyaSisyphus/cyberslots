@@ -1,0 +1,410 @@
+import type { Dispatch, MutableRefObject, RefObject, SetStateAction } from 'react';
+import { extractFileChips } from '@shared/fileChips';
+import { MOBILE_IMAGE_BASE64_MAX, imageDraftIssue } from '@shared/mobileImagePolicy';
+import {
+  extractSelections,
+  fromSelectionArtifactKind,
+  parseRaceArtifactRefPath,
+  type SelectionChipLabelT,
+} from '@shared/selectionChips';
+import type { RaceArtifactSelection, SteerCancelResult } from '@shared/types';
+
+import { restoreQueuedDocuments } from '../../hooks/useDocumentDrafts';
+import type { MobileMsgKey } from '../../i18n';
+import { RpcError } from '../../rpc/client';
+import type { RemoteSteerQueuedResult, RemoteUserAttachment, SessionRuntimeView, SessionSummary } from '../../rpc/protocol';
+import {
+  attachmentTotalIssue,
+  documentDraftIssue,
+  draftDocumentsFromPayload,
+  mergeAttachmentPayload,
+} from '../../services/attachments';
+import { haptics } from '../../services/haptics';
+import { sendTimeoutMs } from '../../services/images';
+import {
+  client,
+  useRemoteStore,
+  workspaceFileRefs,
+  type DraftDocument,
+  type DraftFileRef,
+  type LocalImage as DraftImage,
+  type QueuedMessage,
+} from '../../store/remoteStore';
+
+/** 从队列项恢复完整的赛马产物选区（内存完整版优先；缺失时按 path + store 缓存重建）。 */
+export function resolveQueueRaceSelections(
+  q: Pick<QueuedMessage, 'localSelections' | 'selections'>,
+): RaceArtifactSelection[] {
+  if (q.localSelections?.length) return q.localSelections;
+  if (!q.selections?.length) return [];
+  const out: RaceArtifactSelection[] = [];
+  const artifacts = useRemoteStore.getState().raceArtifacts;
+  const loadRaceArtifact = useRemoteStore.getState().loadRaceArtifact;
+  for (const ref of q.selections) {
+    if (ref.kind !== 'race_artifact') continue;
+    const parsed = parseRaceArtifactRefPath(ref.path);
+    if (!parsed) continue;
+    const remoteKind = fromSelectionArtifactKind(parsed.artifactKind);
+    const cached = artifacts[`${parsed.raceId}:${remoteKind}`] ?? '';
+    if (!cached) void loadRaceArtifact(parsed.raceId, remoteKind);
+    const rawRange = ref.rangeLabel?.trim() ?? '';
+    const roleLabel = rawRange.startsWith('(') && rawRange.endsWith(')') ? rawRange.slice(1, -1) : rawRange || undefined;
+    out.push({
+      id: ref.id,
+      kind: 'race_artifact',
+      raceId: parsed.raceId,
+      artifactKind: parsed.artifactKind,
+      title: ref.name,
+      ...(roleLabel ? { roleLabel } : {}),
+      text: cached,
+    });
+  }
+  return out;
+}
+
+export interface SessionQueueActionsHost {
+  sessionId: string;
+  session: SessionSummary | undefined;
+  runtime: SessionRuntimeView | undefined;
+  connState: string;
+  turnBusy: boolean;
+  goalCapable: boolean;
+  selLabelT: SelectionChipLabelT;
+  t: (key: MobileMsgKey) => string;
+  showToast: (msg: string) => void;
+  removeQueued: (sessionId: string, id: string) => void;
+  moveQueued: (sessionId: string, from: number, to: number) => void;
+  setQueuedSteering: (sessionId: string, id: string, steering: boolean, steerAcked?: boolean) => void;
+  setInput: (value: string) => void;
+  setImages: (update: DraftImage[] | ((prev: DraftImage[]) => DraftImage[])) => void;
+  setDraftFiles: (sessionId: string, files: DraftFileRef[]) => void;
+  setDraftSelections?: (sessionId: string, selections: RaceArtifactSelection[]) => void;
+  setDocs: Dispatch<SetStateAction<DraftDocument[]>>;
+  setGoalMode: Dispatch<SetStateAction<boolean>>;
+  inputRef: RefObject<HTMLTextAreaElement>;
+  steeringId: string | null;
+  setSteeringId: Dispatch<SetStateAction<string | null>>;
+  cancellingId: string | null;
+  setCancellingId: Dispatch<SetStateAction<string | null>>;
+  localDispatchInFlightRef: MutableRefObject<string | null>;
+  localRetryRef: MutableRefObject<Map<string, { attempts: number; nextAt: number }>>;
+  activeSessionIdRef: MutableRefObject<string>;
+  dispatchedIdsRef: MutableRefObject<Set<string>>;
+  steerBridgeSkipRef: MutableRefObject<Set<string>>;
+  stillQueued: (id: string) => boolean;
+  clearLocalDispatchInFlight: (id: string) => void;
+  restoreFailedLocalQueueItem: (targetSessionId: string, item: QueuedMessage) => void;
+  refreshQueuedSnapshot: () => Promise<void>;
+  refreshQueuedSnapshotFor: (targetSessionId: string) => Promise<void>;
+  deleteQueuedItem: (q: QueuedMessage) => Promise<void>;
+  refetch: (expectId?: string) => Promise<boolean>;
+  doSend: (
+    text: string,
+    imgs?: { mime: string; dataBase64: string }[],
+    previews?: string[],
+    optimistic?: boolean,
+    nonceOverride?: string,
+    silentError?: boolean,
+    fileAtts?: string[],
+    docs?: RemoteUserAttachment[],
+    selections?: RaceArtifactSelection[],
+  ) => Promise<{ ok: boolean; code?: number; nonce?: string }>;
+}
+
+/** 派发本机队列队首项（含超时兜底对账、不可逆错误回填与失败重试退避）。 */
+export function dispatchLocalQueuedAction(host: SessionQueueActionsHost, head: QueuedMessage): void {
+  const { sessionId, session } = host;
+  if (host.localDispatchInFlightRef.current === head.id) return;
+  const headSels = resolveQueueRaceSelections(head);
+  if ((head.documentCount ?? 0) > 0 && !head.documentDatas?.length) {
+    const restored = extractFileChips(head.text, head.fileAttachments ?? []);
+    const restoredSels = extractSelections(restored.text, headSels, host.selLabelT);
+    host.setInput(restoredSels.text);
+    if (restored.chips.length) host.setDraftFiles(sessionId, restored.chips);
+    if (restoredSels.selections.length) host.setDraftSelections?.(sessionId, restoredSels.selections);
+    if (head.imageDatas?.length) {
+      host.setImages(
+        head.imageDatas.map((im) => ({
+          mime: im.mime,
+          dataBase64: im.dataBase64,
+          previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
+        })),
+      );
+    }
+    host.removeQueued(sessionId, head.id);
+    host.showToast(host.t('attachmentQueueDocsLost'));
+    return;
+  }
+  host.localDispatchInFlightRef.current = head.id;
+  const resendGoal = async (): Promise<{ ok: boolean; code?: number }> => {
+    const merged = mergeAttachmentPayload(head.imageDatas, head.documentDatas);
+    if (
+      imageDraftIssue(head.imageDatas ?? [], session?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX }) ||
+      documentDraftIssue(head.documentDatas ?? []) ||
+      attachmentTotalIssue(head.imageDatas, head.documentDatas)
+    ) {
+      return { ok: false, code: -32602 };
+    }
+    try {
+      await client.call(
+        'session.goalSet',
+        {
+          sessionId,
+          text: head.text,
+          nonce: head.retryNonce ?? crypto.randomUUID(),
+          ...(merged ? { attachments: merged } : {}),
+          ...(head.fileAttachments?.length ? { fileAttachments: head.fileAttachments } : {}),
+          ...(headSels.length ? { selections: headSels } : {}),
+        },
+        sendTimeoutMs(merged, 15_000, head.text),
+      );
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, code: err instanceof RpcError ? err.code : undefined };
+    }
+  };
+  const sendHead = (): void => {
+    const reqSessionId = sessionId;
+    if (!host.stillQueued(head.id)) {
+      host.clearLocalDispatchInFlight(head.id);
+      return;
+    }
+    host.dispatchedIdsRef.current.add(head.id);
+    host.removeQueued(reqSessionId, head.id);
+    host.clearLocalDispatchInFlight(head.id);
+    const attempt = head.goal
+      ? resendGoal()
+      : host.doSend(head.text, head.imageDatas, undefined, true, head.retryNonce, true, head.fileAttachments, head.documentDatas, headSels.length ? headSels : undefined);
+    void attempt.then((r) => {
+      if (r.ok) return;
+      const attempts = host.localRetryRef.current.get(head.id)?.attempts ?? 0;
+      if (r.code === 4003 || r.code === -32602) {
+        const restored = extractFileChips(head.text, head.fileAttachments ?? []);
+        const restoredSels = extractSelections(restored.text, headSels, host.selLabelT);
+        const st = useRemoteStore.getState();
+        if (host.activeSessionIdRef.current === reqSessionId) {
+          host.setInput(restoredSels.text);
+          if (restored.chips.length) host.setDraftFiles(reqSessionId, restored.chips);
+          if (restoredSels.selections.length) host.setDraftSelections?.(reqSessionId, restoredSels.selections);
+          if (head.imageDatas?.length) {
+            host.setImages(
+              head.imageDatas.map((im) => ({
+                mime: im.mime,
+                dataBase64: im.dataBase64,
+                previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
+              })),
+            );
+          }
+          if (head.documentDatas?.length) host.setDocs(draftDocumentsFromPayload(head.documentDatas));
+        } else {
+          st.setDraft(reqSessionId, restoredSels.text);
+          if (restored.chips.length) host.setDraftFiles(reqSessionId, restored.chips);
+          if (restoredSels.selections.length) st.setDraftSelections(reqSessionId, restoredSels.selections);
+          if (head.imageDatas?.length) {
+            st.setDraftImages(
+              reqSessionId,
+              head.imageDatas.map((im) => ({
+                mime: im.mime,
+                dataBase64: im.dataBase64,
+                previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
+              })),
+            );
+          }
+        }
+        host.showToast(r.code === 4003 ? host.t('closedDraftRestored') : host.t('attachmentResendBlocked'));
+        return;
+      }
+      if (head.synced) {
+        void host.refreshQueuedSnapshotFor(reqSessionId);
+      } else {
+        host.restoreFailedLocalQueueItem(reqSessionId, head);
+      }
+      if (r.code !== 4009 && attempts <= 1) host.showToast(host.t('queueHeadFailed'));
+    });
+  };
+  if (!head.retryNonce) {
+    sendHead();
+    return;
+  }
+  void (async () => {
+    try {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 700));
+        if (!host.stillQueued(head.id)) return;
+        const ok = await host.refetch(undefined);
+        if (!host.stillQueued(head.id)) return;
+        if (ok) {
+          sendHead();
+          return;
+        }
+      }
+      sendHead();
+    } finally {
+      host.clearLocalDispatchInFlight(head.id);
+    }
+  })();
+}
+
+/** 编辑队列项：回填输入框并移出队列。 */
+export function editQueuedItemAction(host: SessionQueueActionsHost, q: QueuedMessage): void {
+  const { sessionId } = host;
+  haptics.impact('light');
+  if (q.synced && host.connState !== 'ready') {
+    host.showToast(host.t('offlineEditSync'));
+    return;
+  }
+  const fileRefs = workspaceFileRefs(q.fileAttachments) ?? [];
+  const restored = extractFileChips(q.text, fileRefs);
+  const raceSels = resolveQueueRaceSelections(q);
+  const restoredSels = extractSelections(restored.text, raceSels, host.selLabelT);
+  host.setInput(restoredSels.text);
+  host.setDraftFiles(sessionId, restored.chips);
+  host.setDraftSelections?.(sessionId, restoredSels.selections);
+  if (fileRefs.length > restored.chips.length) host.showToast(host.t('documentsQueuedOnDesktop'));
+  if (q.goal && host.goalCapable) host.setGoalMode(true);
+  if (q.imageDatas?.length) {
+    host.setImages(
+      q.imageDatas.map((im) => ({
+        mime: im.mime,
+        dataBase64: im.dataBase64,
+        previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
+      })),
+    );
+  } else {
+    host.setImages([]);
+    if (q.imageCount) host.showToast(host.t('imageKeptInQueue'));
+  }
+  restoreQueuedDocuments(q.documentDatas, q.documentCount, host.setDocs, host.showToast);
+  void host.deleteQueuedItem(q);
+  host.inputRef.current?.focus();
+}
+
+/** Steer：synced 项转发桌面 QueuePanel 同款全语义；本机项走 session.steerQueued。 */
+export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: QueuedMessage): Promise<void> {
+  const { sessionId, session, runtime, connState } = host;
+  if (host.steeringId || q.steering || !session) return;
+  haptics.impact('light');
+  const steerCapable = runtime?.capabilities?.steer ?? true;
+  if (!steerCapable && (host.turnBusy || session.status === 'starting')) {
+    const list = useRemoteStore.getState().queues[sessionId] ?? [];
+    const from = list.findIndex((x) => x.id === q.id);
+    if (from <= 0) {
+      host.showToast(host.t('steerUnsupportedQueued'));
+      return;
+    }
+    host.moveQueued(sessionId, from, 0);
+    if (q.synced && connState === 'ready') {
+      try {
+        await client.call('session.moveQueued', { sessionId, id: q.id, to: 0 }, 30_000);
+      } catch {
+        void host.refreshQueuedSnapshot();
+      }
+    }
+    host.showToast(connState === 'ready' ? host.t('jumpedToHead') : host.t('offlineJumpedHead'));
+    return;
+  }
+  host.setSteeringId(q.id);
+  host.setQueuedSteering(sessionId, q.id, true, false);
+  try {
+    if (q.synced) {
+      await client.call<RemoteSteerQueuedResult>('session.steerQueued', { sessionId, id: q.id, text: q.text, synced: true }, 120_000);
+      host.showToast(host.t('steerRequested'));
+      void host.refreshQueuedSnapshot();
+      return;
+    }
+    if (connState !== 'ready') {
+      const list = useRemoteStore.getState().queues[sessionId] ?? [];
+      const from = list.findIndex((x) => x.id === q.id);
+      if (from > 0) host.moveQueued(sessionId, from, 0);
+      host.setQueuedSteering(sessionId, q.id, false, false);
+      host.showToast(host.t('offlineJumpedHead'));
+      return;
+    }
+    const attachments = mergeAttachmentPayload(q.imageDatas, q.documentDatas);
+    const fileRefs = workspaceFileRefs(q.fileAttachments);
+    const steerSels = resolveQueueRaceSelections(q);
+    const r = await client.call<RemoteSteerQueuedResult>(
+      'session.steerQueued',
+      { sessionId, id: q.id, text: q.text, ...(attachments ? { attachments } : {}), ...(fileRefs?.length ? { fileAttachments: fileRefs } : {}), ...(steerSels.length ? { selections: steerSels } : {}) },
+      120_000,
+    );
+    if (r?.steered) {
+      host.dispatchedIdsRef.current.add(q.id);
+      host.removeQueued(sessionId, q.id);
+      host.showToast(host.t('steerInjected'));
+    } else {
+      host.setQueuedSteering(sessionId, q.id, false, false);
+      const list = useRemoteStore.getState().queues[sessionId] ?? [];
+      const from = list.findIndex((x) => x.id === q.id);
+      if (from > 0) {
+        host.moveQueued(sessionId, from, 0);
+        host.showToast(host.t('jumpedToHead'));
+      } else {
+        host.showToast(host.t('steerUnsupportedQueued'));
+      }
+    }
+  } catch (err) {
+    const rpcPending = q.synced && err instanceof RpcError && err.code === -32000 && err.message === 'timeout';
+    if (!rpcPending) host.setQueuedSteering(sessionId, q.id, false);
+    if (rpcPending) {
+      host.showToast(host.t('steerRequested'));
+      void host.refreshQueuedSnapshot();
+    } else if (err instanceof RpcError && err.code === 4005) {
+      const reqSessionId = sessionId;
+      host.steerBridgeSkipRef.current.add(q.id);
+      host.dispatchedIdsRef.current.add(q.id);
+      host.removeQueued(reqSessionId, q.id);
+      void host.doSend(q.text, q.imageDatas, undefined, true, q.retryNonce, undefined, q.fileAttachments, q.documentDatas).then((r) => {
+        if (r.ok) return;
+        if (q.synced) {
+          void host.refreshQueuedSnapshotFor(reqSessionId);
+        } else {
+          host.restoreFailedLocalQueueItem(reqSessionId, q);
+        }
+      });
+      host.showToast(host.t('sentDirectly'));
+    } else if (err instanceof RpcError && err.code === 4009) {
+      host.showToast(host.t('revertingRetry'));
+    } else {
+      host.showToast(host.t('steerFailed'));
+      void host.refreshQueuedSnapshot();
+    }
+  } finally {
+    host.setSteeringId(null);
+  }
+}
+
+/** 撤回一条「引导中」的 steer。 */
+export async function cancelQueuedItemAction(host: SessionQueueActionsHost, q: QueuedMessage): Promise<void> {
+  const { sessionId, session, runtime } = host;
+  if (!session || host.cancellingId || host.steeringId === q.id || !q.steering || q.steerAcked === false) return;
+  if (runtime?.capabilities?.steerCancel !== true) return;
+  haptics.impact('light');
+  host.setCancellingId(q.id);
+  try {
+    const r = await client.call<{ ok: true; result: SteerCancelResult }>(
+      'session.cancelSteer',
+      { sessionId, messageId: q.id },
+      30_000,
+    );
+    const result = r?.result;
+    if (result === 'cancelled') {
+      host.setQueuedSteering(sessionId, q.id, false, false);
+      host.showToast(host.t('steerWithdrawn'));
+    } else if (result === 'consumed') {
+      host.showToast(host.t('steerInTurn'));
+    } else if (result === 'unsupported') {
+      host.showToast(host.t('steerWithdrawUnsupported'));
+      void host.refreshQueuedSnapshot();
+    } else {
+      host.showToast(host.t('steerWithdrawFailed'));
+      void host.refreshQueuedSnapshot();
+    }
+  } catch (err) {
+    if (err instanceof RpcError && err.code === 4009) host.showToast(host.t('revertingRetry'));
+    else host.showToast(host.t('steerWithdrawFailed'));
+    void host.refreshQueuedSnapshot();
+  } finally {
+    host.setCancellingId(null);
+  }
+}

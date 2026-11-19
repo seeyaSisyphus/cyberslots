@@ -36,6 +36,7 @@ import type { ComputerService, ComputerStreamFrame, ComputerStreamState } from '
 import { computerUseSessionSupported } from '../computer/platform';
 import { log } from '../log/logger';
 import { RemoteError } from './deviceRegistry';
+import { wireClearField } from './RemoteProjectionSubscriber';
 import { SCREENCAST_ERR, type InputUnlockManager } from './inputUnlock';
 
 const SCOPE = 'remote.cast';
@@ -178,7 +179,7 @@ export class ScreencastHub {
         lastDegradeAt: 0,
         lastHealthyAt: Date.now(),
         lastStateJson: '',
-        state: { sessionId, activeKind: null },
+        state: { sessionId, ...wireClearField('activeKind') },
       };
       this.streams.set(sessionId, stream);
     }

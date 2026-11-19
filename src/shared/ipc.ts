@@ -72,7 +72,8 @@ import type { XAgentParentSignal, XAgentTaskPublicView } from './xagent';
 import type { PricingRefreshStatus } from './pricingRefresh';
 import type { RemoteFsListing } from './remote';
 import type { BackgroundTaskSnapshot } from './backgroundTask';
-import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
+import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceRole, RaceRoleConfig } from './race';
+import type { RaceViewModel } from './raceViewModel';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
 import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingAttachResult, WebRecordingSnapshot, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset, WebNotifyEvent } from './webBrowser';
@@ -163,6 +164,8 @@ export const IPC = {
   worktreeMergeAbort: 'worktree:merge-abort',
   /** 合流收尾：ff 基分支 → 可选清理检出/分支 → 可选会话回源目录。 */
   worktreeMergeFinalize: 'worktree:merge-finalize',
+  /** 合流 AI 派发（主进程按模板组装 commit / conflict prompt 并投递）。 */
+  worktreeMergeDispatch: 'worktree:merge-dispatch',
   /** 轻量待合流汇总（只读）：全量 worktree 会话 ahead/merging，筛选用。 */
   worktreePendingSummary: 'worktree:pending-summary',
   /** 程序化快速提交：面板「立即提交」按钮（不经引擎的固定 git 路径）。 */
@@ -247,6 +250,8 @@ export const IPC = {
   piCatalogGet: 'pi:catalog-get',
   antigravityCatalogGet: 'antigravity:catalog-get',
   antigravityAccountsGet: 'antigravity:accounts-get',
+  antigravityAccountRefresh: 'antigravity:account-refresh',
+  antigravityAccountsUpdated: 'antigravity:accounts-updated',
   antigravityAccountAdd: 'antigravity:account-add',
   antigravityAccountRemove: 'antigravity:account-remove',
   antigravityAccountSelect: 'antigravity:account-select',
@@ -746,6 +751,19 @@ export interface WorktreeMergeFinalizeRequest {
   cleanup: boolean;
   /** 会话 cwd/workspaceRoots 反映射回源目录并热重启引擎（清 worktree 身份）。 */
   returnToSource: boolean;
+}
+
+/** 合流 AI 派发（主进程组装脏提交 / 冲突解决 prompt 并走 sessionPrompt 同链投递）。 */
+export interface WorktreeMergeDispatchRequest {
+  sessionId: string;
+  kind: 'commit' | 'conflict';
+  /** 自定义提交标题（仅 kind='commit' 且单个脏仓时注入）。 */
+  title?: string;
+}
+
+export interface WorktreeMergeDispatchResult {
+  accepted: true;
+  messageId: string;
 }
 
 export interface WorktreeMergeFinalizeEntry {
@@ -1292,6 +1310,7 @@ export type SkillProposalTargetOutcome =
 export type SkillProposalSaveFailureCode =
   | 'invalid-request'
   | 'manager-off'
+  | 'skill-manager-off'
   | 'message-not-found'
   | 'not-proposal'
   | 'not-completed'
@@ -1771,6 +1790,8 @@ export interface CyberSlotsApi {
   worktreeMergeAbort(sessionId: string): Promise<void>;
   /** 合流收尾：ff 基分支 + 可选清理 + 可选回源目录。 */
   worktreeMergeFinalize(req: WorktreeMergeFinalizeRequest): Promise<WorktreeMergeFinalizeResult>;
+  /** 合流 AI 派发：由主进程组装 commit / conflict 提示词并投递。 */
+  worktreeMergeDispatch(req: WorktreeMergeDispatchRequest): Promise<WorktreeMergeDispatchResult>;
   /** 轻量待合流汇总（只读）：全量未归档 worktree 会话的 ahead/merging。 */
   worktreePendingSummary(): Promise<WorktreePendingSummary>;
   /** 程序化快速提交（「立即提交」）：固定纯 git 路径，不经引擎。 */
@@ -2003,7 +2024,9 @@ export interface CyberSlotsApi {
   piCatalogGet(force?: boolean): Promise<PiCatalogSnapshot>;
   /** Antigravity ACP 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 ACP 探针。 */
   antigravityCatalogGet(force?: boolean, slot?: number): Promise<AntigravityCatalogSnapshot>;
-  antigravityAccountsGet(refresh?: boolean): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountsGet(refresh?: boolean, prioritySlot?: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountRefresh(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  onAntigravityAccountsUpdated(listener: (snapshot: AntigravityAccountPoolSnapshot) => void): () => void;
   antigravityAccountAdd(): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountRemove(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountSelect(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
@@ -2339,9 +2362,9 @@ export interface CyberSlotsApi {
   onCompatAudit(listener: (snap: CompatAuditSnapshot) => void): () => void;
   // --- 大模型赛马 ---
   /** 发起一场赛马（config → 立即开跑 planning）。 */
-  raceCreate(req: RaceCreateRequest): Promise<RaceGroup>;
-  raceList(): Promise<RaceGroup[]>;
-  raceGet(raceId: string): Promise<RaceGroup | null>;
+  raceCreate(req: RaceCreateRequest): Promise<RaceViewModel>;
+  raceList(): Promise<RaceViewModel[]>;
+  raceGet(raceId: string): Promise<RaceViewModel | null>;
   /** 裁判阶段第一步：用户选定采纳策略（4选1 + 可选评语）→ 裁判出最终方案。 */
   raceAdopt(raceId: string, strategy: RaceAdoptStrategy, comment?: string): Promise<void>;
   /** ④a 反悔：撤回采纳决策（仅裁判尚未出方案时），回到选策略关口。 */

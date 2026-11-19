@@ -18,6 +18,7 @@ import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { asRecord } from '@shared/jsonNarrow';
 import {
   isSwarmAuxiliaryMember,
   isSwarmCoordinator,
@@ -53,12 +54,6 @@ const READ_ONLY_NOFOLLOW_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0
 export interface ReadSwarmSnapshotOptions extends SwarmResolveOptions {
   /** 当前会话的引擎 ACP 进程是否处于存活已启动态；缺省 `false`（冷读保守判 stopped）。 */
   runtimeLive?: boolean;
-}
-
-function asRecord(v: unknown): Record<string, unknown> | undefined {
-  return v !== null && typeof v === 'object' && !Array.isArray(v)
-    ? (v as Record<string, unknown>)
-    : undefined;
 }
 
 function str(v: unknown): string | undefined {

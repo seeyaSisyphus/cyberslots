@@ -3356,13 +3356,12 @@ describe('ShadowGit + ChangeTracker 安全性与精度闭环加固 (Items 1-7)',
     writeFileSync(mainFile, 'v1-for-closed-pending\n');
     tracker.noteEdit('s-host', mainFile, rMain);
     tracker.noteTurnEnded('s-host');
+    const preTurn2Hashes = tracker.keepHashes('s-host', { root: rMain });
+    expect(preTurn2Hashes.length).toBeGreaterThanOrEqual(1);
+    const closedHash = preTurn2Hashes[0];
     await tracker.onTurnStart('s-host', rMain); // pending1 进入 closedPendings，pending2 拍下 v1-for-closed-pending
-    const hostInternals = tracker as unknown as {
-      closedPendings: Map<string, Array<{ hash: string }>>;
-      pendingTurns: Map<string, { hash: string }>;
-    };
-    const closedHash = hostInternals.closedPendings.get('s-host')?.[0]?.hash;
-    const inflightHash = hostInternals.pendingTurns.get('s-host')?.hash;
+    const postTurn2Hashes = tracker.keepHashes('s-host', { root: rMain });
+    const inflightHash = postTurn2Hashes.find((h) => !preTurn2Hashes.includes(h));
     expect(closedHash).toBeTruthy();
     expect(inflightHash).toBeTruthy();
     expect(inflightHash).not.toBe(closedHash);

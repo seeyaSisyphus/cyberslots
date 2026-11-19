@@ -11,17 +11,28 @@ import type { Root } from 'react-dom/client';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { PublicSettings, RemoteRaceGroup } from '../rpc/protocol';
+import type { PublicSettings } from '../rpc/protocol';
+import type { RaceRole } from '@shared/race';
+import type { RaceRoleViewModel, RaceViewModel } from '@shared/raceViewModel';
+import {
+  makeTestRaceViewModel,
+  toTestRemoteRaceGroup,
+  type MakeTestRaceViewModelOptions,
+  type TestRaceGroupOverrides,
+} from '@test/raceViewModelFixture';
 
 vi.mock('../rpc/client', async (importOriginal) =>
   (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), {
-    // races 由用例驱动（直接 setState），故按方法转发到 store 快照。
-    call: async (method: string) => {
+    // raceViewModels 由用例驱动（直接 setState），按方法包装为带 viewModel 的 wire 投影回传。
+    call: async (method: string, params?: unknown) => {
       if (method === 'race.list') {
-        return useRemoteStore.getState().races ?? [];
+        return Object.values(useRemoteStore.getState().raceViewModels ?? {}).map(toTestRemoteRaceGroup);
       }
       if (method === 'race.get') {
-        return useRemoteStore.getState().races?.[0] ?? null;
+        const vms = useRemoteStore.getState().raceViewModels ?? {};
+        const rid = (params as { raceId?: string } | undefined)?.raceId;
+        const vm = (rid ? vms[rid] : undefined) ?? Object.values(vms)[0];
+        return vm ? toTestRemoteRaceGroup(vm) : null;
       }
       if (method === 'session.list') {
         return [];
@@ -35,41 +46,55 @@ import RacePage from './RacePage';
 import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 
-function makeRace(overrides: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
-  return {
-    id: 'race-test-1',
-    prompt: '通读代码并设计架构',
-    stage: 'planning',
-    repairRound: 0,
-    roles: {
-      racerA: {
-        engine: 'codex',
-        modelId: 'deepseek-flash',
-        effort: 'high',
+interface TestRaceOptions extends MakeTestRaceViewModelOptions {
+  roleViewPatches?: Partial<Record<RaceRole, Partial<RaceRoleViewModel>>>;
+}
+
+function makeRace(
+  overrides: TestRaceGroupOverrides = {},
+  vmOverrides: Partial<RaceViewModel<string>> = {},
+  options: TestRaceOptions = {},
+): RaceViewModel<string> {
+  const { roleViewPatches, ...restOptions } = options;
+  const vm = makeTestRaceViewModel(
+    {
+      id: 'race-test-1',
+      prompt: '通读代码并设计架构',
+      stage: 'planning',
+      roles: {
+        racerA: {
+          engine: 'codex',
+          modelId: 'deepseek-flash',
+          effort: 'high',
+        },
+        racerB: {
+          engine: 'kimi',
+          modelId: 'k3-256k',
+          effort: 'high',
+        },
       },
-      racerB: {
-        engine: 'kimi',
-        modelId: 'k3-256k',
-        effort: 'high',
-      },
+      sessions: { racerA: 'sess-a', racerB: 'sess-b' },
+      createdAt: 1000,
+      updatedAt: 2000,
+      ...overrides,
     },
-    sessions: { racerA: 'sess-a', racerB: 'sess-b' },
-    roleViews: {
-      racerA: { active: true, finished: false, status: 'running', activity: '正在规划' },
-      racerB: { active: true, finished: false, status: 'running', activity: '正在规划' },
+    vmOverrides as Partial<RaceViewModel>,
+    {
+      includeBodies: false,
+      sessionStatuses: { racerA: 'running', racerB: 'running' },
+      activities: { racerA: '正在规划', racerB: '正在规划' },
+      ...restOptions,
     },
-    artifacts: {},
-    finalPlanVersion: 0,
-    hasFinalPlan: false,
-    awaitingDecision: false,
-    awaitingFinalize: false,
-    preJudgeReviewing: false,
-    maxRepairRounds: 3,
-    interrupted: false,
-    createdAt: 1000,
-    updatedAt: 2000,
-    ...overrides,
-  };
+  );
+  if (!roleViewPatches) return vm;
+  const roleViews = { ...vm.roleViews };
+  for (const [role, patch] of Object.entries(roleViewPatches)) {
+    const r = role as RaceRole;
+    if (patch && roleViews[r]) {
+      roleViews[r] = { ...roleViews[r]!, ...patch };
+    }
+  }
+  return { ...vm, roleViews };
 }
 
 describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
@@ -79,7 +104,7 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
     // ���物正文缓存跨用例复位，避免缓存命中让「拉取失败」用例变成顺序相关的偶发
-    useRemoteStore.setState({ raceArtifacts: {} });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, raceArtifacts: {} });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -96,7 +121,7 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
   it('进度栏不渲染旧顶栏阶段名与 "1/6"，直接由 6 节点轨道呈现赛程', async () => {
     const race = makeRace({ stage: 'planning', interrupted: false });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -130,7 +155,7 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
       },
     });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -152,7 +177,7 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
   it('正在进行的环节（planning）：当前圆球节点渲染行星环绕天体动效', async () => {
     const race = makeRace({ stage: 'planning', interrupted: false });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -184,16 +209,18 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
   });
 
   it('比赛打断（interrupted=true）：当前时间轴节点不渲染公转中的行星环绕动画', async () => {
-    const race = makeRace({
-      stage: 'planning',
-      interrupted: true,
-      roleViews: {
-        racerA: { active: true, finished: false, status: 'idle' },
-        racerB: { active: true, finished: false, status: 'idle' },
+    const race = makeRace(
+      {
+        stage: 'planning',
+        interrupted: true,
       },
-    });
+      {},
+      {
+        sessionStatuses: { racerA: 'idle', racerB: 'idle' },
+      },
+    );
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -210,16 +237,19 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
   });
 
   it('比赛完成（stage=done）：全部节点已完成，不渲染公转中的行星环绕动画', async () => {
-    const race = makeRace({
-      stage: 'done',
-      interrupted: false,
-      roleViews: {
-        racerA: { active: false, finished: true, status: 'idle' },
-        racerB: { active: false, finished: true, status: 'idle' },
+    const race = makeRace(
+      {
+        stage: 'done',
+        interrupted: false,
+        delivered: true,
       },
-    });
+      {},
+      {
+        sessionStatuses: { racerA: 'idle', racerB: 'idle' },
+      },
+    );
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -235,16 +265,19 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
   });
 
   it('选手对决区：进行中选手引擎图标挂载行星loading效果且无独立小点，已完成选手显示“已冲线 🏁”', async () => {
-    const race = makeRace({
-      stage: 'planning',
-      interrupted: false,
-      roleViews: {
-        racerA: { active: false, finished: true, status: 'idle' },
-        racerB: { active: true, finished: false, status: 'running' },
+    const race = makeRace(
+      {
+        stage: 'planning',
+        interrupted: false,
+        artifacts: { planA: '1' },
       },
-    });
+      {},
+      {
+        sessionStatuses: { racerA: 'idle', racerB: 'running' },
+      },
+    );
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -270,16 +303,23 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
   });
 
   it('选手对决区：Token 用量一律展示为 M/k 紧凑格式，彻底杜绝千分位逗号', async () => {
-    const race = makeRace({
-      stage: 'planning',
-      interrupted: false,
-      roleViews: {
-        racerA: { active: false, finished: true, status: 'idle', inputTokens: 5_391_052, outputTokens: 44_509 },
-        racerB: { active: true, finished: false, status: 'running', inputTokens: 619_307, outputTokens: 9_040 },
+    const race = makeRace(
+      {
+        stage: 'planning',
+        interrupted: false,
+        artifacts: { planA: '1' },
       },
-    });
+      {},
+      {
+        sessionStatuses: { racerA: 'idle', racerB: 'running' },
+        roleViewPatches: {
+          racerA: { inputTokens: 5_391_052, outputTokens: 44_509 },
+          racerB: { inputTokens: 619_307, outputTokens: 9_040 },
+        },
+      },
+    );
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -305,16 +345,19 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
   });
 
   it('选手卡 Token 行尾追加预估费用（主进程算价，按显示币种折算；部分无价只报下限）', async () => {
-    const race = makeRace({
-      stage: 'done',
-      interrupted: false,
-      roleViews: {
-        racerA: { active: false, finished: true, status: 'idle', inputTokens: 43_100, outputTokens: 883, costUsd: 0.05 },
-        racerB: { active: false, finished: true, status: 'idle', inputTokens: 1_000, outputTokens: 20, costUsd: 0.3, costPartial: true },
+    const race = makeRace(
+      { stage: 'done', interrupted: false, delivered: true },
+      {},
+      {
+        sessionStatuses: { racerA: 'idle', racerB: 'idle' },
+        roleViewPatches: {
+          racerA: { inputTokens: 43_100, outputTokens: 883, costUsd: 0.05 },
+          racerB: { inputTokens: 1_000, outputTokens: 20, costUsd: 0.3, costPartial: true },
+        },
       },
-    });
+    );
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -342,14 +385,17 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
     expect(row).toBeTruthy();
 
     // 极小额（<¥0.07）但 costPartial=true 时仍保留「≥」下限符号，不得误标成精确上限
-    const smallPartial = makeRace({
-      stage: 'done',
-      interrupted: false,
-      roleViews: {
-        racerA: { active: false, finished: true, status: 'idle', inputTokens: 100, outputTokens: 10, costUsd: 0.0001, costPartial: true },
+    const smallPartial = makeRace(
+      { stage: 'done', interrupted: false, delivered: true },
+      {},
+      {
+        sessionStatuses: { racerA: 'idle' },
+        roleViewPatches: {
+          racerA: { inputTokens: 100, outputTokens: 10, costUsd: 0.0001, costPartial: true },
+        },
       },
-    });
-    useRemoteStore.setState({ races: [smallPartial] });
+    );
+    useRemoteStore.setState({ raceViewModels: { [smallPartial.id]: smallPartial } });
     await act(async () => {
       root.render(<RacePage raceId="race-test-1" />);
     });
@@ -367,24 +413,29 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
   });
 
   it('仅台账费用（无 token 汇总）与执行角色卡同样展示；极小额不叠「≈」前缀', async () => {
-    const race = makeRace({
-      stage: 'done',
-      interrupted: false,
-      roles: {
-        racerA: { engine: 'codex', modelId: 'deepseek-flash', effort: 'high' },
-        racerB: { engine: 'kimi', modelId: 'k3-256k', effort: 'high' },
-        builder: { engine: 'codex', modelId: 'deepseek-flash', effort: 'high' },
+    const race = makeRace(
+      {
+        stage: 'done',
+        interrupted: false,
+        delivered: true,
+        roles: {
+          racerA: { engine: 'codex', modelId: 'deepseek-flash', effort: 'high' },
+          racerB: { engine: 'kimi', modelId: 'k3-256k', effort: 'high' },
+          builder: { engine: 'codex', modelId: 'deepseek-flash', effort: 'high' },
+        },
+        sessions: { racerA: 'sess-a', racerB: 'sess-b', builder: 'sess-builder' },
       },
-      sessions: { racerA: 'sess-a', racerB: 'sess-b', builder: 'sess-builder' },
-      roleViews: {
-        // 只有费用、没有 turn_end token 汇总：中断回合的台账费用，行仍须出现。
-        racerA: { active: false, finished: true, status: 'idle', costUsd: 0.005 },
-        racerB: { active: false, finished: true, status: 'idle' },
-        builder: { active: false, finished: true, status: 'idle', costUsd: 0.2 },
+      {},
+      {
+        sessionStatuses: { racerA: 'idle', racerB: 'idle', builder: 'idle' },
+        roleViewPatches: {
+          racerA: { costUsd: 0.005 },
+          builder: { costUsd: 0.2 },
+        },
       },
-    });
+    );
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -419,7 +470,7 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
       prompt: '通读代码并设计架构',
     });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [parent as never],
@@ -458,10 +509,10 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
   it('产物列表：产物芯片上展示对应引擎图标与模型名称', async () => {
     const race = makeRace({
       stage: 'judging',
-      artifacts: { planA: true, planB: true },
+      artifacts: { planA: '1', planB: '1' },
     });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -488,17 +539,17 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
         judge: { engine: 'codex', modelId: 'gpt-5' },
       },
       artifacts: {
-        planA: true,
-        rebuttalA: true,
-        planB: true,
-        rebuttalB: true,
-        planC: true,
+        planA: '1',
+        rebuttalA: '1',
+        planB: '1',
+        rebuttalB: '1',
+        planC: '1',
       },
-      hasFinalPlan: true,
+      finalPlan: 'plan',
       finalPlanVersion: 1,
     });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -539,14 +590,14 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
   it('参赛选手标题栏纯净排版：右侧不展示多余的“已采纳方案”文字噪声', async () => {
     const race = makeRace({
       stage: 'done',
-      adoptStrategy: 'adoptA',
+      adopt: { strategy: 'adoptA' },
       roles: {
         racerA: { engine: 'codex', modelId: 'deepseek-flash' },
         racerB: { engine: 'kimi', modelId: 'k3-256k' },
       },
     });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -571,10 +622,10 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
         racerB: { engine: 'kimi', modelId: 'k3-256k' },
         auditor: { engine: 'codex', modelId: 'gpt-5' },
       },
-      audit: { passed: true, issues: [], hasBody: true },
+      audit: { passed: true, issues: [], body: 'full' },
     });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -627,10 +678,10 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
         racerB: { engine: 'kimi', modelId: 'k3-256k' },
         auditor: { engine: 'codex', modelId: 'gpt-5' },
       },
-      audit: { passed: false, issues: ['问题一', '问题二'], hasBody: true },
+      audit: { passed: false, issues: ['问题一', '问题二'], body: 'full' },
     });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -668,17 +719,18 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
   it('产物区：初审推荐存在时提供「初审详情」入口（采纳后仍可达）', async () => {
     const race = makeRace({
       stage: 'judging',
+      preJudgeMode: 'suggest',
       roles: {
         racerA: { engine: 'codex', modelId: 'deepseek-flash' },
         racerB: { engine: 'kimi', modelId: 'k3-256k' },
         preJudge: { engine: 'codex', modelId: 'gpt-5' },
       },
-      artifacts: { planA: true, planB: true },
-      adoptStrategy: 'adoptA',
-      preJudgeRecommendation: { strategy: 'adoptA', summary: 'A 更稳' },
+      artifacts: { planA: '1', planB: '1' },
+      adopt: { strategy: 'adoptA' },
+      preJudgeRecommendation: { strategy: 'adoptA', summary: 'A 更稳', detail: 'detail' },
     });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -704,10 +756,10 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
   it('产物区：无初审推荐时不渲染初审详情入口（不伪造产出物）', async () => {
     const race = makeRace({
       stage: 'judging',
-      artifacts: { planA: true, planB: true },
+      artifacts: { planA: '1', planB: '1' },
     });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -740,7 +792,7 @@ describe('RacePage · 打断态调整角色入口', () => {
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
-    useRemoteStore.setState({ raceArtifacts: {} });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, raceArtifacts: {} });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -754,9 +806,9 @@ describe('RacePage · 打断态调整角色入口', () => {
     vi.restoreAllMocks();
   });
 
-  function setRace(race: RemoteRaceGroup): void {
+  function setRace(race: RaceViewModel<string>): void {
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -867,7 +919,7 @@ describe('RacePage · 打断态调整角色入口', () => {
   });
 
   it('顶栏总控：done 隐藏（已终结无角色可调）', async () => {
-    setRace(makeRace({ stage: 'done', hasFinalPlan: true, delivered: true }));
+    setRace(makeRace({ stage: 'done', finalPlan: 'plan', delivered: true }));
     await act(async () => {
       root.render(<RacePage raceId="race-test-1" />);
     });
@@ -878,13 +930,19 @@ describe('RacePage · 打断态调整角色入口', () => {
     const stopRaceRole = vi.fn().mockResolvedValue(true);
     useRemoteStore.setState({ stopRaceRole });
     setRace(
-      makeRace({
-        stage: 'auditing',
-        interrupted: false,
-        roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
-        sessions: { auditor: 'sess-auditor' },
-        roleViews: { auditor: { active: true, finished: false, status: 'running', activity: '审计中' } },
-      }),
+      makeRace(
+        {
+          stage: 'auditing',
+          interrupted: false,
+          roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
+          sessions: { auditor: 'sess-auditor' },
+        },
+        {},
+        {
+          sessionStatuses: { auditor: 'running' },
+          activities: { auditor: '审计中' },
+        },
+      ),
     );
 
     await act(async () => {
@@ -905,14 +963,20 @@ describe('RacePage · 打断态调整角色入口', () => {
     const stopRaceRole = vi.fn().mockResolvedValue(true);
     useRemoteStore.setState({ stopRaceRole });
     setRace(
-      makeRace({
-        stage: 'building',
-        interrupted: true,
-        error: '自动发送已拦截（会话正忙（running））',
-        roles: { builder: { engine: 'antigravity', modelId: 'gemini-pro-orchestrator' } },
-        sessions: { builder: 'sess-builder' },
-        roleViews: { builder: { active: true, finished: false, status: 'running', activity: '⚙ Read' } },
-      }),
+      makeRace(
+        {
+          stage: 'building',
+          interrupted: true,
+          error: '自动发送已拦截（会话正忙（running））',
+          roles: { builder: { engine: 'antigravity', modelId: 'gemini-pro-orchestrator' } },
+          sessions: { builder: 'sess-builder' },
+        },
+        {},
+        {
+          sessionStatuses: { builder: 'running' },
+          activities: { builder: '⚙ Read' },
+        },
+      ),
     );
 
     await act(async () => {
@@ -996,7 +1060,7 @@ describe('RacePage · 角色区与产物区顺序', () => {
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
-    useRemoteStore.setState({ raceArtifacts: {} });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, raceArtifacts: {} });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -1010,9 +1074,9 @@ describe('RacePage · 角色区与产物区顺序', () => {
     vi.restoreAllMocks();
   });
 
-  async function render(race: RemoteRaceGroup): Promise<string> {
+  async function render(race: RaceViewModel<string>): Promise<string> {
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -1028,7 +1092,7 @@ describe('RacePage · 角色区与产物区顺序', () => {
     const text = await render(
       makeRace({
         stage: 'planning',
-        artifacts: { planA: true, planB: true },
+        artifacts: { planA: '1', planB: '1' },
       }),
     );
     expect(text).toContain('参赛选手');
@@ -1038,14 +1102,17 @@ describe('RacePage · 角色区与产物区顺序', () => {
 
   it('完赛：产物仍最前（赛后回看先看交付物）', async () => {
     const text = await render(
-      makeRace({
-        stage: 'done',
-        artifacts: { planA: true, planB: true, rebuttalA: true, rebuttalB: true },
-        roleViews: {
-          racerA: { active: false, finished: true, status: 'idle' },
-          racerB: { active: false, finished: true, status: 'idle' },
+      makeRace(
+        {
+          stage: 'done',
+          delivered: true,
+          artifacts: { planA: '1', planB: '1', rebuttalA: '1', rebuttalB: '1' },
         },
-      }),
+        {},
+        {
+          sessionStatuses: { racerA: 'idle', racerB: 'idle' },
+        },
+      ),
     );
     expect(text.indexOf('产物')).toBeLessThan(text.indexOf('参赛选手'));
   });
@@ -1057,7 +1124,7 @@ describe('RacePage · 调整角色入口全环节覆盖', () => {
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
-    useRemoteStore.setState({ raceArtifacts: {} });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, raceArtifacts: {} });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -1071,9 +1138,9 @@ describe('RacePage · 调整角色入口全环节覆盖', () => {
     vi.restoreAllMocks();
   });
 
-  async function render(race: RemoteRaceGroup): Promise<HTMLButtonElement[]> {
+  async function render(race: RaceViewModel<string>): Promise<HTMLButtonElement[]> {
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -1088,51 +1155,59 @@ describe('RacePage · 调整角色入口全环节覆盖', () => {
     }) as HTMLButtonElement[];
   }
 
-  const STAGE_ROLES: Partial<Record<RemoteRaceGroup['stage'], Partial<RemoteRaceGroup>>> = {
-    planning: {},
-    rebuttal: {},
+  const STAGE_ROLES: Partial<
+    Record<RaceViewModel<string>['stage'], { group: TestRaceGroupOverrides; options?: TestRaceOptions }>
+  > = {
+    planning: { group: {} },
+    rebuttal: { group: {} },
     judging: {
-      roles: { preJudge: { engine: 'codex', modelId: 'm' }, judge: { engine: 'codex', modelId: 'm' } },
-      sessions: { judge: 'sess-judge' },
-      roleViews: {},
+      group: {
+        roles: { preJudge: { engine: 'codex', modelId: 'm' }, judge: { engine: 'codex', modelId: 'm' } },
+        sessions: { judge: 'sess-judge' },
+      },
     },
     building: {
-      roles: { builder: { engine: 'codex', modelId: 'm' } },
-      sessions: { builder: 'sess-builder' },
-      roleViews: { builder: { active: true, finished: false, status: 'running' } },
+      group: {
+        roles: { builder: { engine: 'codex', modelId: 'm' } },
+        sessions: { builder: 'sess-builder' },
+      },
+      options: { sessionStatuses: { builder: 'running' } },
     },
     auditing: {
-      roles: { auditor: { engine: 'kimi', modelId: 'k3' } },
-      sessions: { auditor: 'sess-auditor' },
-      roleViews: { auditor: { active: true, finished: false, status: 'running' } },
+      group: {
+        roles: { auditor: { engine: 'kimi', modelId: 'k3' } },
+        sessions: { auditor: 'sess-auditor' },
+      },
+      options: { sessionStatuses: { auditor: 'running' } },
     },
     repairing: {
-      roles: { builder: { engine: 'codex', modelId: 'm' }, auditor: { engine: 'kimi', modelId: 'k3' } },
-      sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
-      roleViews: {
-        builder: { active: true, finished: false, status: 'running' },
-        auditor: { active: true, finished: false, status: 'running' },
+      group: {
+        roles: { builder: { engine: 'codex', modelId: 'm' }, auditor: { engine: 'kimi', modelId: 'k3' } },
+        sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
       },
+      options: { sessionStatuses: { builder: 'running', auditor: 'running' } },
     },
   };
 
   it.each(['planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing'] as const)(
     '%s 阶段：页面内有「调整角色」入口',
     async (stage) => {
-      const entries = await render(makeRace({ stage, ...STAGE_ROLES[stage] }));
+      const spec = STAGE_ROLES[stage];
+      const entries = await render(makeRace({ stage, ...spec?.group }, {}, spec?.options));
       expect(entries.length).toBeGreaterThanOrEqual(1);
     },
   );
 
   it('done：无可调角色 → 不出现入口', async () => {
     const entries = await render(
-      makeRace({ stage: 'done', artifacts: { planA: true, planB: true }, delivered: true }),
+      makeRace({ stage: 'done', artifacts: { planA: '1', planB: '1' }, delivered: true }),
     );
     expect(entries).toHaveLength(0);
   });
 
   it('打断态：页面横幅独占入口（角色卡/分组头让位）', async () => {
-    const entries = await render(makeRace({ stage: 'building', interrupted: true, ...STAGE_ROLES.building }));
+    const spec = STAGE_ROLES.building!;
+    const entries = await render(makeRace({ stage: 'building', interrupted: true, ...spec.group }, {}, spec.options));
     // 打断横幅的「调整角色」恰一个，角色卡与分组头不再重复。
     expect(entries).toHaveLength(1);
   });
@@ -1144,7 +1219,7 @@ describe('RacePage · 手动停止后的横幅文案', () => {
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
-    useRemoteStore.setState({ raceArtifacts: {} });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, raceArtifacts: {} });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -1160,17 +1235,19 @@ describe('RacePage · 手动停止后的横幅文案', () => {
 
   it('用户手动停止：错误横幅如实说「已手动停止」；✕ 后改用中性「已停下」，不谎报重启', async () => {
     const msg = '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）';
+    const race = makeRace(
+      {
+        stage: 'building',
+        interrupted: true,
+        error: msg,
+        roles: { builder: { engine: 'codex', modelId: 'm' } },
+        sessions: { builder: 'sess-builder' },
+      },
+      {},
+      { sessionStatuses: { builder: 'closed' } },
+    );
     useRemoteStore.setState({
-      races: [
-        makeRace({
-          stage: 'building',
-          interrupted: true,
-          error: msg,
-          roles: { builder: { engine: 'codex', modelId: 'm' } },
-          sessions: { builder: 'sess-builder' },
-          roleViews: { builder: { active: true, finished: false, status: 'closed' } },
-        }),
-      ],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -1200,7 +1277,7 @@ describe('RacePage · 审计执行过程去重', () => {
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
-    useRemoteStore.setState({ raceArtifacts: {} });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, raceArtifacts: {} });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -1215,15 +1292,20 @@ describe('RacePage · 审计执行过程去重', () => {
   });
 
   it('审计中：实时活动只在审计角色卡出现一次，审计结论卡不重复同播', async () => {
+    const race = makeRace(
+      {
+        stage: 'auditing',
+        roles: { auditor: { engine: 'kimi', modelId: 'k3' } },
+        sessions: { auditor: 'sess-auditor' },
+      },
+      {},
+      {
+        sessionStatuses: { auditor: 'running' },
+        activities: { auditor: '⚙ Read…' },
+      },
+    );
     useRemoteStore.setState({
-      races: [
-        makeRace({
-          stage: 'auditing',
-          roles: { auditor: { engine: 'kimi', modelId: 'k3' } },
-          sessions: { auditor: 'sess-auditor' },
-          roleViews: { auditor: { active: true, finished: false, status: 'running', activity: '⚙ Read…' } },
-        }),
-      ],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -1263,6 +1345,7 @@ describe('RacePage · 选手卡片剔除按钮布局', () => {
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, racesLoaded: true });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -1276,20 +1359,22 @@ describe('RacePage · 选手卡片剔除按钮布局', () => {
   });
 
   it('三人在场时剔除按钮与状态文本同在 ml-auto 右侧容器内，贴靠状态文本', async () => {
-    const race = makeRace({
-      roles: {
-        racerA: { engine: 'codex', modelId: 'deepseek-flash', effort: 'high' },
-        racerB: { engine: 'kimi', modelId: 'k3-256k', effort: 'high' },
-        racerC: { engine: 'omp', modelId: 'claude-3-5', effort: 'high' },
+    const race = makeRace(
+      {
+        roles: {
+          racerA: { engine: 'codex', modelId: 'deepseek-flash', effort: 'high' },
+          racerB: { engine: 'kimi', modelId: 'k3-256k', effort: 'high' },
+          racerC: { engine: 'omp', modelId: 'claude-3-5', effort: 'high' },
+        },
+        sessions: { racerA: 'sess-a', racerB: 'sess-b', racerC: 'sess-c' },
       },
-      sessions: { racerA: 'sess-a', racerB: 'sess-b', racerC: 'sess-c' },
-      roleViews: {
-        racerA: { active: true, finished: false, status: 'running', activity: '正在规划' },
-        racerB: { active: true, finished: false, status: 'running', activity: '正在规划' },
-        racerC: { active: true, finished: false, status: 'running', activity: '正在规划' },
+      {},
+      {
+        sessionStatuses: { racerA: 'running', racerB: 'running', racerC: 'running' },
+        activities: { racerA: '正在规划', racerB: '正在规划', racerC: '正在规划' },
       },
-    });
-    useRemoteStore.setState({ races: [race] });
+    );
+    useRemoteStore.setState({ raceViewModels: { [race.id]: race }, racesLoaded: true });
 
     await act(async () => {
       root.render(<RacePage raceId="race-test-1" />);
@@ -1328,6 +1413,7 @@ describe('RacePage · 顶栏中止二段确认', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, racesLoaded: true });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -1345,7 +1431,7 @@ describe('RacePage · 顶栏中止二段确认', () => {
     const stopRace = vi.fn().mockResolvedValue(true);
     useRemoteStore.setState({ stopRace });
     const race = makeRace({ stage: 'planning', interrupted: false });
-    useRemoteStore.setState({ races: [race] });
+    useRemoteStore.setState({ raceViewModels: { [race.id]: race }, racesLoaded: true });
 
     await act(async () => {
       root.render(<RacePage raceId="race-test-1" />);
@@ -1390,7 +1476,7 @@ describe('RacePage · 顶栏中止二段确认', () => {
     const resumeRace = vi.fn().mockResolvedValue(true);
     useRemoteStore.setState({ resumeRace });
     const race = makeRace({ stage: 'planning', interrupted: true });
-    useRemoteStore.setState({ races: [race] });
+    useRemoteStore.setState({ raceViewModels: { [race.id]: race }, racesLoaded: true });
 
     await act(async () => {
       root.render(<RacePage raceId="race-test-1" />);
@@ -1413,7 +1499,7 @@ describe('RacePage · 顶栏中止二段确认', () => {
     useRemoteStore.setState({ stopRace, resumeRace });
     const raceA = makeRace({ id: 'race-test-1', stage: 'planning', interrupted: false });
     const raceB = makeRace({ id: 'race-test-2', stage: 'planning', interrupted: false });
-    useRemoteStore.setState({ races: [raceA] });
+    useRemoteStore.setState({ raceViewModels: { [raceA.id]: raceA }, racesLoaded: true });
 
     await act(async () => {
       root.render(<RacePage raceId="race-test-1" />);
@@ -1428,7 +1514,7 @@ describe('RacePage · 顶栏中止二段确认', () => {
     expect(stopBtn?.getAttribute('aria-label')).toBe('确认中止？');
 
     // 换场：旧场的武装态不得带到新一场（新场首次点击必须仍是武装，而不是直接中止）。
-    useRemoteStore.setState({ races: [raceA, raceB] });
+    useRemoteStore.setState({ raceViewModels: { [raceA.id]: raceA, [raceB.id]: raceB } });
     await act(async () => {
       root.render(<RacePage raceId="race-test-2" />);
     });
@@ -1444,7 +1530,8 @@ describe('RacePage · 顶栏中止二段确认', () => {
     expect(nextBtn?.getAttribute('aria-label')).toBe('确认中止？');
 
     // 转打断态：武装态复位，按钮直接变成「继续」（恢复不是破坏性动作，单次直通）。
-    useRemoteStore.setState({ races: [raceA, { ...raceB, interrupted: true }] });
+    const raceBInterrupted = makeRace({ id: 'race-test-2', stage: 'planning', interrupted: true });
+    useRemoteStore.setState({ raceViewModels: { [raceA.id]: raceA, [raceB.id]: raceBInterrupted } });
     await act(async () => {
       root.render(<RacePage raceId="race-test-2" />);
     });
@@ -1464,12 +1551,13 @@ describe('RacePage · 顶栏中止二段确认', () => {
       id: 'race-quote-1',
       parentSessionId: 'host-sess-1',
       stage: 'done',
-      hasFinalPlan: true,
+      delivered: true,
+      finalPlan: 'plan',
       finalPlanVersion: 2,
-      artifacts: { rebuttalB: true },
-    } as never);
+      artifacts: { rebuttalB: '1' },
+    });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
       sessions: [{ id: 'host-sess-1', engine: 'codex', title: '宿主对话', status: 'idle', updatedAt: 1 }] as never,
       sessionsLoaded: true,
@@ -1516,13 +1604,13 @@ describe('RacePage · 顶栏中止二段确认', () => {
   });
 });
 
-describe('RacePage · 执行⇄审计闭环细分状态回归（方案 B）', () => {
+describe('RacePage · 终局摘要与同步态及执行⇄审计闭环细分状态回归（方案 B）', () => {
   let container: HTMLDivElement;
   let root: Root;
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
-    useRemoteStore.setState({ raceArtifacts: {} });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, raceArtifacts: {}, racesLoaded: true });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -1536,24 +1624,84 @@ describe('RacePage · 执行⇄审计闭环细分状态回归（方案 B）', ()
     vi.restoreAllMocks();
   });
 
+  it('终局摘要区分 aborted 与 undelivered，且以 racesLoaded 区分同步中与不存在（契约 73/250）', async () => {
+    const aborted = makeRace({
+      id: 'race-aborted',
+      stage: 'done',
+      outcome: 'aborted',
+      delivered: false,
+    });
+    const undelivered = makeRace({
+      id: 'race-undelivered',
+      stage: 'done',
+      outcome: 'undelivered',
+      delivered: false,
+      repairRound: 3,
+      maxRepairRounds: 3,
+      audit: { passed: false, issues: ['still broken'] },
+    });
+
+    const origRefreshRaces = useRemoteStore.getState().refreshRaces;
+    const origLoadRace = useRemoteStore.getState().loadRace;
+    const pendingRefresh = vi.fn(() => new Promise<void>(() => undefined));
+    try {
+      useRemoteStore.setState({
+        raceViewModels: {},
+        racesLoaded: false,
+        refreshRaces: pendingRefresh,
+        loadRace: vi.fn().mockResolvedValue(null),
+      });
+      await act(async () => {
+        root.render(<RacePage raceId="race-missing" />);
+      });
+      expect(container.textContent).toContain('赛马同步中…');
+      expect(container.textContent).not.toContain('赛马不存在或尚未同步');
+
+      useRemoteStore.setState({ raceViewModels: {}, racesLoaded: true });
+      await act(async () => {
+        root.render(<RacePage raceId="race-missing" />);
+      });
+      expect(container.textContent).toContain('赛马不存在或尚未同步');
+
+      useRemoteStore.setState({
+        raceViewModels: { [aborted.id]: aborted, [undelivered.id]: undelivered },
+        racesLoaded: true,
+      });
+      await act(async () => {
+        root.render(<RacePage raceId="race-aborted" />);
+      });
+      expect(container.textContent).toContain('赛马已结束');
+      expect(container.textContent).not.toContain('赛马已终结 · 未交付');
+
+      await act(async () => {
+        root.render(<RacePage raceId="race-undelivered" />);
+      });
+      expect(container.textContent).toContain('赛马已终结 · 未交付');
+    } finally {
+      useRemoteStore.setState({ refreshRaces: origRefreshRaces, loadRace: origLoadRace });
+    }
+  });
+
   it('repairing（repairRound=1）：执行者显「修复中」、审计显「待复审」，无假冲线与假停止/假重试钮', async () => {
+    const vm = makeRace(
+      {
+        stage: 'repairing',
+        repairRound: 1,
+        audit: { passed: false, issues: ['历史问题'], body: 'audit' },
+        roles: {
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
+      },
+      {},
+      {
+        sessionStatuses: { builder: 'running', auditor: 'idle' },
+        activities: { builder: '正在修复', auditor: '一审结论' },
+      },
+    );
     useRemoteStore.setState({
-      races: [
-        makeRace({
-          stage: 'repairing',
-          repairRound: 1,
-          audit: { passed: false, issues: ['历史问题'], hasBody: true },
-          roles: {
-            builder: { engine: 'codex', modelId: 'gpt-5' },
-            auditor: { engine: 'kimi', modelId: 'k3' },
-          },
-          sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
-          roleViews: {
-            builder: { active: true, finished: false, status: 'running', activity: '正在修复' },
-            auditor: { active: false, finished: false, status: 'idle', activity: '一审结论' },
-          },
-        }),
-      ],
+      raceViewModels: { [vm.id]: vm },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -1575,31 +1723,32 @@ describe('RacePage · 执行⇄审计闭环细分状态回归（方案 B）', ()
   });
 
   it('二次审计（auditing, repairRound=1 首轮复审起, 保留旧 FAIL）：执行者显「待审阅」、审计显「复审中」且恢复星轨与停止钮', async () => {
+    const vm = makeRace(
+      {
+        stage: 'auditing',
+        repairRound: 1,
+        audit: { passed: false, issues: ['历史问题'], body: 'audit' },
+        roles: {
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
+      },
+      {},
+      {
+        sessionStatuses: { builder: 'idle', auditor: 'running' },
+        activities: { builder: '修复已完成', auditor: '⚙ Read…' },
+        roleViewPatches: {
+          auditor: {
+            turnElapsedMs: 54_000,
+            turnClockId: 'race-test-1:auditing:auditor:2',
+            stageRoleDurationMs: 928_000,
+          },
+        },
+      },
+    );
     useRemoteStore.setState({
-      races: [
-        makeRace({
-          stage: 'auditing',
-          repairRound: 1,
-          audit: { passed: false, issues: ['历史问题'], hasBody: true },
-          roles: {
-            builder: { engine: 'codex', modelId: 'gpt-5' },
-            auditor: { engine: 'kimi', modelId: 'k3' },
-          },
-          sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
-          roleViews: {
-            builder: { active: false, finished: true, status: 'idle', activity: '修复已完成' },
-            auditor: {
-              active: true,
-              finished: false,
-              status: 'running',
-              activity: '⚙ Read…',
-              turnElapsedMs: 54_000,
-              turnClockId: 'race-test-1:auditing:auditor:2',
-              stageRoleDurationMs: 928_000,
-            },
-          },
-        }),
-      ],
+      raceViewModels: { [vm.id]: vm },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -1628,23 +1777,26 @@ describe('RacePage · 执行⇄审计闭环细分状态回归（方案 B）', ()
   });
 
   it('二次审计前置 changesDigest 窗口（preparing=true + 会话空闲）：审计显「待复审」且不出「已停止」或停止/重试按钮', async () => {
+    const vm = makeRace(
+      {
+        stage: 'auditing',
+        repairRound: 1,
+        preparingRoles: ['auditor'],
+        audit: { passed: false, issues: ['历史问题'], body: 'audit' },
+        roles: {
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
+      },
+      {},
+      {
+        sessionStatuses: { builder: 'idle', auditor: 'idle' },
+        activities: { builder: '修复已完成', auditor: '上轮旧输出' },
+      },
+    );
     useRemoteStore.setState({
-      races: [
-        makeRace({
-          stage: 'auditing',
-          repairRound: 1,
-          audit: { passed: false, issues: ['历史问题'], hasBody: true },
-          roles: {
-            builder: { engine: 'codex', modelId: 'gpt-5' },
-            auditor: { engine: 'kimi', modelId: 'k3' },
-          },
-          sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
-          roleViews: {
-            builder: { active: false, finished: true, status: 'idle', activity: '修复已完成' },
-            auditor: { active: true, finished: false, status: 'idle', preparing: true, activity: '上轮旧输出' },
-          },
-        }),
-      ],
+      raceViewModels: { [vm.id]: vm },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],
@@ -1665,25 +1817,24 @@ describe('RacePage · 执行⇄审计闭环细分状态回归（方案 B）', ()
   });
 
   it('完赛（done）：执行者与审计统一收束为「已冲线 🏁」', async () => {
+    const vm = makeRace(
+      {
+        stage: 'done',
+        delivered: true,
+        outcome: 'delivered',
+        repairRound: 2,
+        audit: { passed: true, issues: [], body: 'ok' },
+        roles: {
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
+      },
+      {},
+      { sessionStatuses: { builder: 'idle', auditor: 'idle' } },
+    );
     useRemoteStore.setState({
-      races: [
-        makeRace({
-          stage: 'done',
-          delivered: true,
-          outcome: 'delivered',
-          repairRound: 2,
-          audit: { passed: true, issues: [], hasBody: true },
-          roles: {
-            builder: { engine: 'codex', modelId: 'gpt-5' },
-            auditor: { engine: 'kimi', modelId: 'k3' },
-          },
-          sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
-          roleViews: {
-            builder: { active: false, finished: true, status: 'idle' },
-            auditor: { active: false, finished: true, status: 'idle' },
-          },
-        }),
-      ],
+      raceViewModels: { [vm.id]: vm },
       racesLoaded: true,
       raceMessages: {},
       sessions: [],

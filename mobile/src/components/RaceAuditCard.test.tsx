@@ -12,32 +12,36 @@ import type { Root } from 'react-dom/client';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { RaceViewModel } from '@shared/raceViewModel';
+import {
+  makeTestRaceViewModel,
+  type MakeTestRaceViewModelOptions,
+  type TestRaceGroupOverrides,
+} from '@test/raceViewModelFixture';
 import RaceAuditCard from './RaceAuditCard';
 import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
-import type { RemoteRaceGroup } from '../rpc/protocol';
 
-function makeRace(overrides: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
-  return {
-    id: 'race-audit-1',
-    prompt: '审计卡 markdown 渲染',
-    stage: 'repairing',
-    repairRound: 1,
-    roles: { auditor: { engine: 'codex', modelId: 'gpt-5' } },
-    sessions: { auditor: 's-auditor' },
-    roleViews: {},
-    artifacts: {},
-    finalPlanVersion: 0,
-    hasFinalPlan: false,
-    awaitingDecision: false,
-    awaitingFinalize: false,
-    preJudgeReviewing: false,
-    maxRepairRounds: 3,
-    interrupted: false,
-    createdAt: 1000,
-    updatedAt: 2000,
-    ...overrides,
-  };
+function makeRace(
+  overrides: TestRaceGroupOverrides = {},
+  options: MakeTestRaceViewModelOptions = {},
+): RaceViewModel<string> {
+  return makeTestRaceViewModel(
+    {
+      id: 'race-audit-1',
+      prompt: '审计卡 markdown 渲染',
+      stage: 'repairing',
+      repairRound: 1,
+      roles: { auditor: { engine: 'codex', modelId: 'gpt-5' } },
+      sessions: { auditor: 's-auditor' },
+      maxRepairRounds: 3,
+      createdAt: 1000,
+      updatedAt: 2000,
+      ...overrides,
+    },
+    {},
+    { includeBodies: false, ...options },
+  );
 }
 
 describe('RaceAuditCard · 问题条目行内 markdown', () => {
@@ -68,7 +72,7 @@ describe('RaceAuditCard · 问题条目行内 markdown', () => {
       root.render(
         <RaceAuditCard
           race={makeRace({
-            audit: { passed: false, issues: ['`QuestionPin.tsx` 的 `onJump` 改为必填'], hasBody: true },
+            audit: { passed: false, issues: ['`QuestionPin.tsx` 的 `onJump` 改为必填'], body: 'full' },
           })}
           onViewArtifact={vi.fn()}
         />,
@@ -91,7 +95,7 @@ describe('RaceAuditCard · 问题条目行内 markdown', () => {
       root.render(
         <RaceAuditCard
           race={makeRace({
-            audit: { passed: false, issues: ['在 `mobile/src` 全量 grep **零命中**'], hasBody: true },
+            audit: { passed: false, issues: ['在 `mobile/src` 全量 grep **零命中**'], body: 'full' },
           })}
           onViewArtifact={vi.fn()}
         />,
@@ -109,7 +113,7 @@ describe('RaceAuditCard · 问题条目行内 markdown', () => {
       root.render(
         <RaceAuditCard
           race={makeRace({
-            audit: { passed: false, issues: ['问题一', '问题二'], hasBody: true },
+            audit: { passed: false, issues: ['问题一', '问题二'], body: 'full' },
           })}
           onViewArtifact={vi.fn()}
         />,
@@ -129,7 +133,7 @@ describe('RaceAuditCard · 问题条目行内 markdown', () => {
     await act(async () => {
       root.render(
         <RaceAuditCard
-          race={makeRace({ stage: 'done', audit: { passed: true, issues: [], hasBody: true } })}
+          race={makeRace({ stage: 'done', audit: { passed: true, issues: [], body: 'full' } })}
           onViewArtifact={vi.fn()}
         />,
       );
@@ -148,7 +152,7 @@ describe('RaceAuditCard · 问题条目行内 markdown', () => {
             audit: {
               passed: false,
               issues: ['问题 1', '问题 2', '问题 3', '问题 4', '问题 5', '问题 6', '问题 7'],
-              hasBody: true,
+              body: '审计报告正文',
             },
           })}
           onViewArtifact={onViewArtifact}
@@ -209,11 +213,10 @@ describe('RaceAuditCard · 审计中让位给审计角色卡', () => {
     await act(async () => {
       root.render(
         <RaceAuditCard
-          race={makeRace({
-            stage: 'auditing',
-            audit: undefined,
-            roleViews: { auditor: { status: 'running', finished: false, active: true, activity: '⚙ Read…' } },
-          })}
+          race={makeRace(
+            { stage: 'auditing', audit: undefined },
+            { sessionStatuses: { auditor: 'running' }, activities: { auditor: '⚙ Read…' } },
+          )}
           onViewArtifact={vi.fn()}
         />,
       );
@@ -226,11 +229,13 @@ describe('RaceAuditCard · 审计中让位给审计角色卡', () => {
     await act(async () => {
       root.render(
         <RaceAuditCard
-          race={makeRace({
-            stage: 'auditing',
-            audit: { passed: false, issues: ['上一轮的旧问题'], hasBody: true },
-            roleViews: { auditor: { status: 'running', finished: false, active: true, activity: '⚙ Read…' } },
-          })}
+          race={makeRace(
+            {
+              stage: 'auditing',
+              audit: { passed: false, issues: ['上一轮的旧问题'], body: 'full' },
+            },
+            { sessionStatuses: { auditor: 'running' }, activities: { auditor: '⚙ Read…' } },
+          )}
           onViewArtifact={vi.fn()}
         />,
       );
@@ -245,11 +250,13 @@ describe('RaceAuditCard · 审计中让位给审计角色卡', () => {
     await act(async () => {
       root.render(
         <RaceAuditCard
-          race={makeRace({
-            stage: 'repairing',
-            audit: { passed: false, issues: ['需修复 A'], hasBody: true },
-            roleViews: { auditor: { status: 'running', finished: false, active: true, activity: '⚙ Read…' } },
-          })}
+          race={makeRace(
+            {
+              stage: 'repairing',
+              audit: { passed: false, issues: ['需修复 A'], body: 'full' },
+            },
+            { sessionStatuses: { auditor: 'running' }, activities: { auditor: '⚙ Read…' } },
+          )}
           onViewArtifact={onViewArtifact}
         />,
       );

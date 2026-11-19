@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MessageSquarePlus, X } from 'lucide-react';
 
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
+import type { RaceViewModel, RaceViewRoleConfig } from '@shared/raceViewModel';
 import { useI18nStore, useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
@@ -15,7 +16,7 @@ import { MdShell } from './MdBody';
 import type { OpenLocalFile } from './MobileMdLink';
 import { EngineIcon } from './EngineIcon';
 import { Sheet } from './Sheet';
-import type { RemoteRaceArtifactKind, RemoteRaceGroup, RemoteRaceRoleConfig } from '../rpc/protocol';
+import type { RemoteRaceArtifactKind } from '../rpc/protocol';
 export default function RaceArtifactSheet({
   raceId,
   kind,
@@ -31,7 +32,7 @@ export default function RaceArtifactSheet({
   raceId: string;
   kind: RemoteRaceArtifactKind | null;
   title: string;
-  roleConfig?: RemoteRaceRoleConfig | null;
+  roleConfig?: RaceViewRoleConfig<string> | null;
   /** claude 别名槽位 → 展示名（race.modelLabels 投影）：把 sonnet 等槽位别名
    *  显示为网关转接后的真实模型名，无映射回落内置友好名。 */
   modelLabels?: Record<string, string>;
@@ -40,7 +41,7 @@ export default function RaceArtifactSheet({
   onClose: () => void;
   /** 产物正文里的本地文件链接出口（宿主会话文件预览）；未传则链接不外跳、不动作。 */
   onOpenFile?: OpenLocalFile;
-  race?: RemoteRaceGroup | null;
+  race?: RaceViewModel<string> | null;
   /** 「引用到对话」回调（可选；传入时底部显示引用条，携带正文、标题与产物类别）。 */
   onQuote?: (text: string, title: string, kind?: RemoteRaceArtifactKind) => void;
 }): JSX.Element {
@@ -57,7 +58,7 @@ export default function RaceArtifactSheet({
     interface ArtifactTabItem {
       kind: RemoteRaceArtifactKind;
       label: string;
-      roleConfig?: RemoteRaceRoleConfig | null;
+      roleConfig?: RaceViewRoleConfig<string> | null;
     }
     const list: ArtifactTabItem[] = [];
     if (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0) {
@@ -102,7 +103,7 @@ export default function RaceArtifactSheet({
 
   const lastKeyRef = useRef('');
   const lastTitleRef = useRef('');
-  const lastRoleConfigRef = useRef<RemoteRaceRoleConfig | null>(null);
+  const lastRoleConfigRef = useRef<RaceViewRoleConfig<string> | null>(null);
   if (effectiveKind) {
     lastKeyRef.current = `${raceId}:${effectiveKind}`;
     lastTitleRef.current = effectiveTitle;

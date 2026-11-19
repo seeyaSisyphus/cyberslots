@@ -37,8 +37,10 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 
+import { isPlainRecord as isObject } from '@shared/jsonNarrow';
 import { dshEncodeSegment, dshSessionDir, decodeDshFrame, scanDshFrames } from '../codec/dshCodec';
 import { zstdCompressFrame } from '../codec/zstdFrames';
+import { parseDshJsonUnknown } from './dialect/wireParse';
 
 /** 修复结果。`not-applicable` = 不是本模块认识的损坏形态（文件未动）。 */
 export type DshHeadRepairStatus = 'repaired' | 'not-applicable' | 'unsupported' | 'failed';
@@ -61,10 +63,6 @@ type JsonObject = Record<string, unknown>;
 
 const SURFACE_TYPES = new Set(['system/message', 'developer/message', 'user/message', 'assistant/message', 'tool/result']);
 const LOG_PATTERN = /^session\.v(\d+)\.jsonl(\.zstd)?$/;
-
-function isObject(value: unknown): value is JsonObject {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function isSeq(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -194,7 +192,7 @@ function readLog(log: LogFile): ParsedLog | { reason: string } {
   if (rows.length === 0) return { reason: 'session log is empty' };
   let header: unknown;
   try {
-    header = JSON.parse(rows[0]!);
+    header = parseDshJsonUnknown(rows[0]!);
   } catch (err) {
     return { reason: `header is not JSON: ${err instanceof Error ? err.message : String(err)}` };
   }
@@ -203,7 +201,7 @@ function readLog(log: LogFile): ParsedLog | { reason: string } {
   for (const row of rows.slice(1)) {
     let event: unknown;
     try {
-      event = JSON.parse(row);
+      event = parseDshJsonUnknown(row);
     } catch (err) {
       return { reason: `event is not JSON: ${err instanceof Error ? err.message : String(err)}` };
     }

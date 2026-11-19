@@ -5,43 +5,48 @@
  *  样式对齐桌面 NewSessionView（分段引擎选择器滑动胶囊 + Chat/Project/Workspace 卡 + Projects/Workspaces
  *  + 选定目标后的隔离 worktree 创建条），引擎/项目列表挂载即预取，弹层打开不再空壳等列表突现。 */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowUpRight, ChevronDown, CircleHelp, GitBranch, MessageSquare, Pencil, Pin, RefreshCw, Settings2, X } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUpRight, ChevronDown, CircleHelp, Pencil, RefreshCw, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
 import { useDisplayConnState } from '../hooks/useConnStateGrace';
-import type { EngineInfo, PendingApproval, RemoteEngineSettingsCatalog, RemoteProjectEntry, RemoteRaceGroup, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult, WorktreePendingSummary } from '../rpc/protocol';
+import type { EngineInfo, PendingApproval, RemoteEngineSettingsCatalog, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreePendingSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, refreshAllOnNavigate, scheduleAutoRefreshAll } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { mergeMobileXAgentSignals, useMobileXAgentStore } from '../store/xagentRemoteActions';
 import { useBackgroundRunningIds } from '../hooks/useBackgroundRunningIds';
-import { SessionCard } from '../components/SessionCard';
 import { SessionListRows, sliceSessionTreeRows, DEFAULT_TREE_LIMIT, TREE_ALL_STEP, TREE_STEP_LIMITS } from '../components/SessionListRows';
 export { sliceSessionTreeRows, DEFAULT_TREE_LIMIT, TREE_ALL_STEP, TREE_STEP_LIMITS };
-import { PositionGroupHeader, StarGlyph, type GroupNewChatTarget } from '../components/PositionGroupHeader';
-import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, BranchRailWrapper, computeMobileRailProps, sortSessions, type SessionSortKey } from '../components/sessionTree';
-import { baseName, timeAgo } from '@shared/format';
-import { raceResumeDirectly, raceTerminalNeedsAttention } from '@shared/race';
-import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
-import { engineLabel, isKnownEngineId, type EngineId } from '@shared/types';
+import { PositionGroupHeader, type GroupNewChatTarget } from '../components/PositionGroupHeader';
+import { mergeSessionUniverse, sortSessions } from '../components/sessionTree';
+import { baseName } from '@shared/format';
+import { compareRaceViewModelPriority, isRaceViewModelDismissed } from '@shared/raceViewModel';
+import { isKnownEngineId } from '@shared/types';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { SwipeRail } from '../components/SwipeRail';
 import { InterruptedTasksCard } from '../components/InterruptedTasksCard';
 import { HomeRaceBatchResumeChip, HomeRaceResumeChip } from '../components/HomeRaceResumeChip';
 import { selectInterruptedCronRuns, useInterruptedStoreVersion } from '../store/interruptedTasks';
 import { mobileRaceHintForSession, raceHostSignals } from '../components/RaceStatusPill';
-import { appendEmptyPositionGroups, groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
+import { type WorkspaceRef } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
-import { EngineIcon } from '../components/EngineIcon';
-import { EnginePicker } from '../components/EnginePicker';
 import { PlanetOrbit } from '../components/PlanetOrbit';
 import { SearchSheet } from '../components/SearchSheet';
 import { canAdoptMobileSearch } from '@shared/searchReturn';
 import { useSearchReturnStore } from '../services/searchReturn';
 import { FolderBrowser } from '../components/FolderBrowser';
 import { WorkspaceCreateSheet } from '../components/WorkspaceCreateSheet';
-import { WorktreeToggle } from '../components/WorktreeToggle';
+import { CollapsibleGroup, GroupNewChatSheet, HomeCreateSheet, PinnedGroup } from '../components/HomeCreateSheets';
+import {
+  groupSessions,
+  PINNED_GROUP_KEY,
+  readStoredCollapsed,
+  readStoredGroupSteps,
+  stageLabelForRace,
+  writeStoredCollapsed,
+  writeStoredGroupSteps,
+} from './homeHelpers';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { HomeConnectState } from '../components/ConnectionRecoveryCard';
 import { Sheet } from '../components/Sheet';
@@ -51,202 +56,15 @@ import { BrandMark } from '../components/BrandMark';
 import { Ic } from '../components/TurnParts';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
-import { useI18nStore, useT, type MobileMsgKey } from '../i18n';
+import { useI18nStore, useT } from '../i18n';
 import { resolveEffectiveDshPreset } from '@shared/dshPresets';
 import { haptics } from '../services/haptics';
-
-const STAGE_KEYS: Record<string, MobileMsgKey> = {
-  planning: 'raceStagePlanning',
-  rebuttal: 'raceStageRebuttal',
-  judging: 'raceStageJudging',
-  building: 'raceStageBuilding',
-  auditing: 'raceStageAuditing',
-  repairing: 'raceStageRepairing',
-  done: 'raceStageDone',
-};
-
-/** 赛马是否处于「正在跑」：未终结且无任何需人工介入的状态。三处消费方
- *  （多场头部 / 展开列表行 / 单场卡片）必须同口径，否则同一场赛马在头部与
- *  列表行会呈现不同的状态指示（星轨 vs 静态点）。 */
-function isRaceRunning(r: RemoteRaceGroup): boolean {
-  return (
-    r.stage !== 'done' &&
-    !r.interrupted &&
-    !r.error &&
-    !r.awaitingDecision &&
-    !r.awaitingFinalize
-  );
-}
-
-/** 赛马紧急度评分（排序优先级 SSOT）：待决策(3) > 异常/未交付(2) > 进行中(1) */
-function racePriorityScore(r: RemoteRaceGroup): number {
-  if (r.awaitingDecision || r.awaitingFinalize) return 3;
-  if (r.error || raceTerminalNeedsAttention(r) || r.interrupted) return 2;
-  return 1;
-}
-
-function compareHomeRace(a: RemoteRaceGroup, b: RemoteRaceGroup): number {
-  const diff = racePriorityScore(b) - racePriorityScore(a);
-  if (diff !== 0) return diff;
-  return b.updatedAt - a.updatedAt;
-}
-
-function stageLabelForRace(
-  race: RemoteRaceGroup,
-  t: (key: MobileMsgKey) => string,
-): string {
-  if (race.error || raceTerminalNeedsAttention(race)) {
-    return t('raceHomeStripError');
-  }
-  if (race.interrupted) {
-    return t('racePillStopped');
-  }
-  if (race.awaitingDecision || race.awaitingFinalize) {
-    return t('raceStageJudging');
-  }
-  if (race.stage === 'planning') {
-    return race.roles?.racerC ? t('raceStagePlanningThree') : t('raceStagePlanning');
-  }
-  if (race.stage === 'building' && race.repairRound) {
-    return t('raceStageRepairing');
-  }
-  return t(STAGE_KEYS[race.stage] ?? 'raceStagePlanning');
-}
-
-const COLLAPSED_STORAGE_KEY = 'cs.mobile.home.collapsedProjects';
-/** 大组阶梯展开阶段（组 key → step）。PWA 生命周期内持久化：
- *  进会话/设置再返回首页时，已展开的档位不得回退成默认 7 条。 */
-const GROUP_STEPS_STORAGE_KEY = 'cs.mobile.home.groupSteps';
-/** 阶段表上限 200 组：历史组 key 不无限堆积（超限丢最早写入项）。 */
-const GROUP_STEPS_MAX_KEYS = 200;
-
-const PINNED_GROUP_KEY = '__pinned__';
-function readStoredCollapsed(): Record<string, boolean> {
-  try {
-    const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, boolean>) : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeStoredCollapsed(value: Record<string, boolean>): void {
-  try {
-    localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(value));
-  } catch {
-    /* 隐私模式等不可写场景静默忽略 */
-  }
-}
-
-/** 读展开阶段：逐项钳到 `[0, TREE_ALL_STEP]`（旧版本阶段表或脏数据不得越界）。 */
-function readStoredGroupSteps(): Record<string, number> {
-  try {
-    const raw = localStorage.getItem(GROUP_STEPS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const out: Record<string, number> = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof v === 'number' && Number.isFinite(v)) {
-        out[k] = Math.max(0, Math.min(TREE_ALL_STEP, Math.floor(v)));
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
-function writeStoredGroupSteps(value: Record<string, number>): void {
-  try {
-    const entries = Object.entries(value);
-    const capped = entries.length > GROUP_STEPS_MAX_KEYS ? Object.fromEntries(entries.slice(-GROUP_STEPS_MAX_KEYS)) : value;
-    localStorage.setItem(GROUP_STEPS_STORAGE_KEY, JSON.stringify(capped));
-  } catch {
-    /* 隐私模式等不可写场景静默忽略 */
-  }
-}
 
 // ── 首页位置记忆（进入会话/设置等深页再返回时恢复）─────────────────
 // HomePage 在 App 的 key=route.page 下会随路由切换卸载/重挂，模块级缓存
 // 让「离开首页前的 tab 与滚动位置」在返回时恢复。手动切 tab 仍保持原有
 // 「滚动位置随分区重置」：restore 只在首页本次挂载的初始 tab 上执行一次。
 let homeSavedScroll = 0;
-
-/** 按位置分组；命名工作区优先于 cwd 项目（worktree 会话归源项目组），纯聊天归「聊天」组。
- *  组序由传入的已排序列表自然决定；标题排序时额外按组名 A-Z 排组。 */
-function groupSessions(
-  sorted: SessionSummary[],
-  workspaces: ReadonlyArray<WorkspaceRef>,
-  sortKey: SessionSortKey,
-  chatLabel = '聊天',
-  /** 传全量会话宇宙 = 补齐空组（开关关闭时）；缺省只显示有可见会话的组。 */
-  emptyUniverse?: ReadonlyArray<SessionSummary>,
-): ProjectGroup<SessionSummary>[] {
-  let result = groupSessionsByProject(sorted, workspaces, chatLabel);
-  if (emptyUniverse) result = appendEmptyPositionGroups(result, emptyUniverse, workspaces);
-  if (sortKey === 'title') {
-    result.sort((a, b) => a.label.localeCompare(b.label, 'zh') || (b.sessions[0]?.updatedAt ?? 0) - (a.sessions[0]?.updatedAt ?? 0));
-  }
-  return result;
-}
-
-/** 首页置顶对话区块：置顶会话从项目/聊天分组中提出，始终显示在列表最上方。 */
-function PinnedGroup({
-  sessions,
-  allSessions,
-  collapsed,
-  onToggle,
-  collapsedBranches,
-  onToggleBranch,
-  label,
-}: {
-  sessions: SessionSummary[];
-  allSessions: SessionSummary[];
-  collapsed: boolean;
-  onToggle: () => void;
-  collapsedBranches: ReadonlySet<string>;
-  onToggleBranch: (id: string) => void;
-  label: string;
-}): JSX.Element {
-  return (
-    <div className="overflow-hidden rounded-sheet">
-      <button
-        onClick={onToggle}
-        title={label}
-        className="flex w-full items-center gap-2 rounded-sheet px-2.5 py-2 text-left"
-        style={{ background: 'color-mix(in srgb, var(--bg-panel) 75%, transparent)', color: 'var(--ink-soft)' }}
-      >
-        <Pin size={14} className="shrink-0 self-center" style={{ color: 'var(--accent)' }} />
-        <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
-          {label}
-        </span>
-        <span className="shrink-0 font-mono text-[11px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-          {sessions.length}
-        </span>
-        <span
-          className="shrink-0 transition-transform duration-200"
-          style={{ transform: collapsed ? 'rotate(0deg)' : 'rotate(90deg)' }}
-        >
-          <Ic name="chevR" size={13} />
-        </span>
-      </button>
-      <CollapsibleGroup open={!collapsed}>
-        <div className="mt-1.5 space-y-2 pl-1">
-          <SessionListRows
-            sessions={sessions}
-            allSessions={allSessions}
-            collapsedBranches={collapsedBranches}
-            onToggleBranch={onToggleBranch}
-          />
-        </div>
-      </CollapsibleGroup>
-    </div>
-  );
-}
-
 
 // ── 新建对话弹层数据缓存（模块级：HomePage 重挂载不丢）──
 // 引擎可用性在桌面侧是 spawn CLI 的秒级重探测，不能每次开弹层/重挂首页都
@@ -294,7 +112,6 @@ export default function HomePage(): JSX.Element {
   const digests = useRemoteStore((s) => s.digests);
   const xagentLiveSignals = useMobileXAgentStore((s) => s.parentSignals);
   const approvals = useRemoteStore((s) => s.approvals);
-  const crons = useRemoteStore((s) => s.crons);
   const cronRuns = useRemoteStore((s) => s.cronRuns);
   useInterruptedStoreVersion();
   // 连接建立中（首连/重连）→ 品牌 logo 播拉霸动效（经 1.5s 瞬态宽限平滑短闪）；已连接/掉线 → 静态 mark
@@ -305,9 +122,10 @@ export default function HomePage(): JSX.Element {
   const refreshAll = useRemoteStore((s) => s.refreshAll);
   const refreshSessions = useRemoteStore((s) => s.refreshSessions);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
-  const races = useRemoteStore((s) => s.races);
+  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
+  const races = useMemo(() => Object.values(raceViewModels ?? {}), [raceViewModels]);
   const activeHomeRaces = useMemo(() => {
-    return (races ?? [])
+    return races
       .filter((r) => {
         // 已归档 / 已删除对话的赛马无需展示到首页
         if (r.parentSessionId) {
@@ -317,9 +135,9 @@ export default function HomePage(): JSX.Element {
         if (r.stage === 'config') return false;
         if (r.stage !== 'done') return true;
         // 终态：只留「需要人工决策」的（修复预算耗尽未交付）与错误/中断。
-        return raceTerminalNeedsAttention(r) || !!r.error || !!r.interrupted;
+        return r.needsAttention || !!r.error || !!r.interrupted;
       })
-      .sort(compareHomeRace);
+      .sort(compareRaceViewModelPriority);
   }, [races, sessions]);
 
   // 赛马提示条的「关闭记忆」：按各自签名过滤未关闭赛马
@@ -327,10 +145,7 @@ export default function HomePage(): JSX.Element {
   const dismissRaceNotice = useRemoteStore((s) => s.dismissRaceNotice);
 
   const visibleHomeRaces = useMemo(() => {
-    return activeHomeRaces.filter((r) => {
-      const sig = raceNoticeDismissed[r.id];
-      return resolveVisibleRaceNotice(r, sig) !== null;
-    });
+    return activeHomeRaces.filter((r) => !isRaceViewModelDismissed(r, raceNoticeDismissed[r.id]));
   }, [activeHomeRaces, raceNoticeDismissed]);
 
   const activeHomeRace = visibleHomeRaces[0];
@@ -341,17 +156,17 @@ export default function HomePage(): JSX.Element {
 
   // 正在关闭的签名（离场动画窗口）：仅当它与当前赛马签名一致时才走离场态
   const [dismissingRaceNoticeSig, setDismissingRaceNoticeSig] = useState<string | null>(null);
-  const homeRaceSig = activeHomeRace ? raceNoticeSignature(activeHomeRace) : '';
+  const homeRaceSig = activeHomeRace?.noticeSignature ?? '';
   const dismissingRaceNotice = dismissingRaceNoticeSig !== null && dismissingRaceNoticeSig === homeRaceSig;
 
   const handleDismissRaceNotice = useCallback((): void => {
     if (!activeHomeRace) return;
-    const sig = raceNoticeSignature(activeHomeRace);
+    const sig = activeHomeRace.noticeSignature;
     setDismissingRaceNoticeSig(sig);
     window.setTimeout(() => {
       setDismissingRaceNoticeSig((cur) => (cur === sig ? null : cur));
-      const latest = (useRemoteStore.getState().races ?? []).find((r) => r.id === activeHomeRace.id);
-      if (!latest || raceNoticeSignature(latest) !== sig) return;
+      const latest = useRemoteStore.getState().raceViewModels?.[activeHomeRace.id];
+      if (!latest || latest.noticeSignature !== sig) return;
       dismissRaceNotice(activeHomeRace.id, sig);
     }, 210);
   }, [activeHomeRace, dismissRaceNotice]);
@@ -368,14 +183,14 @@ export default function HomePage(): JSX.Element {
   // 「本次关掉了谁」反而更差：第二批关闭会覆盖 ref，点旧 toast 的撤销会串味。
   const handleDismissAllVisibleRaces = useCallback((): void => {
     if (visibleHomeRaces.length === 0) return;
-    const targets = visibleHomeRaces.map((r) => ({ id: r.id, sig: raceNoticeSignature(r) }));
+    const targets = visibleHomeRaces.map((r) => ({ id: r.id, sig: r.noticeSignature }));
     setDismissingRaceNoticeSig('multi');
     window.setTimeout(() => {
       setDismissingRaceNoticeSig((cur) => (cur === 'multi' ? null : cur));
-      const latestRaces = useRemoteStore.getState().races ?? [];
+      const latestMap = useRemoteStore.getState().raceViewModels ?? {};
       for (const t of targets) {
-        const cur = latestRaces.find((r) => r.id === t.id);
-        if (cur && raceNoticeSignature(cur) === t.sig) {
+        const cur = latestMap[t.id];
+        if (cur && cur.noticeSignature === t.sig) {
           dismissRaceNotice(t.id, t.sig);
         }
       }
@@ -817,16 +632,16 @@ export default function HomePage(): JSX.Element {
           setNonGitConfirm({
             cwd: opts.cwd,
             workspaceId: opts.workspaceId,
-            label: targetLabel || opts.cwd?.split(/[\\/]/).filter(Boolean).pop() || '当前目录',
+            label: targetLabel || opts.cwd?.split(/[\\/]/).filter(Boolean).pop() || t('currentFolder'),
           });
         }
         // 其余 worktree 类型化错误（WORKTREE_* 前缀）；旧桌面内部错误码被掩码为
         // -32603 internal_error，此时仅凭本次请求带 worktree 归因到隔离创建失败。
         else if (err.message.startsWith('WORKTREE_') || (opts.worktree && err.code === -32603)) showToast(t('worktreeCreateFailed'));
-        else if (err.code === -32602) showToast('参数无效（工作区可能已被删除）');
-        else showToast('新建失败（引擎可能未安装）');
+        else if (err.code === -32602) showToast(t('createInvalidWorkspace'));
+        else showToast(t('createFailedEngine'));
       } else {
-        showToast('新建失败（连接可能已断开）');
+        showToast(t('createFailedConnection'));
       }
       return false;
     } finally {
@@ -835,7 +650,7 @@ export default function HomePage(): JSX.Element {
   };
 
   /** Workspace 卡创建成功：同步本地缓存与新建抽屉列表，直接发起会话创建。 */
-  const handleWorkspaceCreated = async (workspace: RemoteWorkspaceEntry, reused: boolean): Promise<void> => {
+  const handleWorkspaceCreated = async (workspace: RemoteWorkspaceEntry): Promise<void> => {
     workspaceListSeqRef.current += 1; // 使创建前发出的 workspace.list 旧响应作废
     setWorkspaces((prev) => {
       const next = [workspace, ...prev.filter((w) => w.id !== workspace.id)];
@@ -858,7 +673,7 @@ export default function HomePage(): JSX.Element {
       setTrustAsk(null);
       await createSession(opts, targetLabel);
     } catch {
-      showToast('信任确认失败，请重试');
+      showToast(t('trustFailed'));
       setCreatingTarget(null);
     }
   };
@@ -949,7 +764,7 @@ export default function HomePage(): JSX.Element {
             regularSessions,
             workspaces,
             sortKey,
-            isZh ? '聊天' : 'Chats',
+            t('groupChatLabel'),
             hideEmptyGroups ? undefined : treeUniverse,
           )
         : [],
@@ -1157,11 +972,11 @@ export default function HomePage(): JSX.Element {
                 let interruptedCount = 0;
                 const resumableRaceIds: string[] = [];
                 for (const r of visibleHomeRaces) {
-                  if (r.error || raceTerminalNeedsAttention(r)) failedCount += 1;
+                  if (r.error || r.needsAttention) failedCount += 1;
                   else if (r.interrupted) interruptedCount += 1;
-                  if (raceResumeDirectly(r)) resumableRaceIds.push(r.id);
+                  if (r.canResumeDirectly) resumableRaceIds.push(r.id);
                   if (r.awaitingDecision || r.awaitingFinalize) awaitingCount += 1;
-                  if (isRaceRunning(r)) runningCount += 1;
+                  if (r.running) runningCount += 1;
                 }
 
                 return (
@@ -1252,7 +1067,7 @@ export default function HomePage(): JSX.Element {
                       <CollapsibleGroup open={racesExpanded}>
                         <div className="no-scrollbar max-h-[232px] divide-y divide-line/30 overflow-y-auto overscroll-contain border-t border-line/25 px-1 pb-1 pt-0.5">
                           {visibleHomeRaces.map((r) => {
-                            const isBusy = isRaceRunning(r);
+                            const isBusy = r.running;
                             const label = stageLabelForRace(r, t);
                             return (
                               <div key={r.id} className="flex w-full items-center gap-1.5">
@@ -1272,7 +1087,7 @@ export default function HomePage(): JSX.Element {
                                         <BrandSpinner size={12} color="var(--accent)" />
                                       ) : r.awaitingDecision || r.awaitingFinalize ? (
                                         <span className="h-2 w-2 rounded-full bg-accent animate-pulse" />
-                                      ) : r.error || raceTerminalNeedsAttention(r) ? (
+                                      ) : r.error || r.needsAttention ? (
                                         <span className="h-2 w-2 rounded-full bg-err" />
                                       ) : r.interrupted ? (
                                         <span className="h-2 w-2 rounded-full bg-warn" />
@@ -1293,7 +1108,7 @@ export default function HomePage(): JSX.Element {
                                     <ArrowUpRight size={11} className="opacity-75" />
                                   </span>
                                 </button>
-                                {raceResumeDirectly(r) && (
+                                {r.canResumeDirectly && (
                                   <div className="pr-1.5 shrink-0">
                                     <HomeRaceResumeChip raceId={r.id} />
                                   </div>
@@ -1307,7 +1122,7 @@ export default function HomePage(): JSX.Element {
                   </SwipeRail>
                 );
               })() : homeRaceNotice ? (() => {
-                const raceBusy = isRaceRunning(homeRaceNotice);
+                const raceBusy = homeRaceNotice.running;
                 const stageLabel = stageLabelForRace(homeRaceNotice, t);
 
                 return (
@@ -1330,7 +1145,7 @@ export default function HomePage(): JSX.Element {
                           haptics.impact('light');
                           location.hash = `#race/${homeRaceNotice.id}`;
                         }}
-                        className={raceResumeDirectly(homeRaceNotice)
+                        className={homeRaceNotice.canResumeDirectly
                           ? 'flex min-w-0 flex-1 items-center justify-between gap-2 text-left transition active:opacity-90'
                           : 'flex w-full items-center justify-between gap-2.5 p-2.5 text-left transition active:opacity-90'}
                       >
@@ -1346,7 +1161,7 @@ export default function HomePage(): JSX.Element {
                             <span className="text-[14px] leading-none select-none">🏇</span>
                             {raceBusy ? (
                               <PlanetOrbit targetSize={28} />
-                            ) : homeRaceNotice.error || raceTerminalNeedsAttention(homeRaceNotice) ? (
+                            ) : homeRaceNotice.error || homeRaceNotice.needsAttention ? (
                               <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-err ring-1.5 ring-bg-panel" />
                             ) : homeRaceNotice.interrupted ? (
                               <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn ring-1.5 ring-bg-panel" />
@@ -1368,7 +1183,7 @@ export default function HomePage(): JSX.Element {
                         </span>
                       </button>
                     );
-                    if (raceResumeDirectly(homeRaceNotice)) {
+                    if (homeRaceNotice.canResumeDirectly) {
                       return (
                         <div className="flex w-full items-center gap-2 p-2.5">
                           {mainBtn}
@@ -1422,7 +1237,7 @@ export default function HomePage(): JSX.Element {
                           }}
                         >
                           <span className="min-w-0 flex-1 truncate font-medium">
-                            {sess?.title || a.title || '待审批操作'}
+                            {sess?.title || a.title || t('pendingApprovalItem')}
                           </span>
                           <span className="shrink-0 font-mono text-[10px] text-ink-faint">
                             {a.isQuestion ? (isZh ? '向你提问' : 'Question') : (isZh ? '等待授权' : 'Approval')}
@@ -1575,7 +1390,7 @@ export default function HomePage(): JSX.Element {
     {/* 🔍 搜索按钮 */}
     <button
       onClick={toggleSearch}
-      aria-label="搜索会话"
+      aria-label={t('searchSessions')}
       aria-expanded={searchOpen}
       className="flex h-9 w-9 items-center justify-center rounded-full transition-transform active:scale-90"
       style={{
@@ -1614,7 +1429,7 @@ export default function HomePage(): JSX.Element {
     {/* ✦ 新建对话按钮：金色高光圆钮 */}
     <button
       onClick={openCreate}
-      aria-label="新建对话"
+      aria-label={t('newChat')}
       className="flex h-9 w-9 items-center justify-center rounded-full text-white transition-transform active:scale-90"
       style={{
         background: 'var(--accent)',
@@ -1630,159 +1445,28 @@ export default function HomePage(): JSX.Element {
   </div>
 )}
 
-      {/* 组头「在此新建对话」预置面板：引擎选择器 + DSH 模式附翼 + worktree 开关 + 金色主按钮。
-          与 FAB 新建抽屉同源（共用 createCache / createSession / trustAsk / 非 git 降级链），
-          仅把目标从「三卡选一」收敛为已定的项目 cwd / 工作区 workspaceId / 聊天组的普通聊天。 */}
-      <Sheet open={!!groupNewChat} onClose={() => setGroupNewChat(null)} dock>
-        <div className="flex items-start justify-between px-4 pb-2 pt-3">
-          <div className="min-w-0 flex-1 pr-2">
-            <div className="flex items-center gap-1.5 text-[13px] font-medium">
-              <span className="shrink-0 self-center" style={{ color: 'var(--accent)' }}>
-                <StarGlyph size={13} />
-              </span>
-              <span className="min-w-0 truncate" style={{ color: 'var(--ink)' }}>
-                {groupNewChatShown ? t('newChatIn', { name: groupNewChatShown.name }) : t('newChat')}
-              </span>
-            </div>
-            {groupNewChatShown?.kind === 'project' ? (
-              <div className="mt-0.5 truncate font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-                {groupNewChatShown.cwd}
-              </div>
-            ) : groupNewChatShown?.kind === 'workspace' ? (
-              (() => {
-                const folders = groupNewChatShown.folders && groupNewChatShown.folders.length > 0
-                  ? groupNewChatShown.folders
-                  : (groupNewChatShown.firstFolder ? [groupNewChatShown.firstFolder] : []);
-                if (folders.length === 0) {
-                  return (
-                    <div className="mt-0.5 truncate font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-                      {t('newChatInWorkspaceHint', { first: '-', n: groupNewChatShown.folderCount })}
-                    </div>
-                  );
-                }
-                const primary = folders[0];
-                const rest = folders.slice(1);
-                return (
-                  <div className="mt-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 text-[10.5px]">
-                    <span
-                      className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium"
-                      style={{
-                        background: 'color-mix(in srgb, var(--accent) 14%, transparent)',
-                        color: 'var(--accent)',
-                      }}
-                      title={primary}
-                    >
-                      <span className="text-[9px] font-normal opacity-80">{t('workspacePrimaryFolder')} </span>
-                      <span className="max-w-[120px] truncate">{primary}</span>
-                    </span>
-                    {rest.map((f, i) => (
-                      <span
-                        key={`${f}-${i}`}
-                        className="inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 font-mono text-[10px]"
-                        style={{
-                          background: 'var(--bg-input)',
-                          color: 'var(--ink-soft)',
-                        }}
-                        title={f}
-                      >
-                        <span className="max-w-[120px] truncate">{f}</span>
-                      </span>
-                    ))}
-                    {groupNewChatShown.folderCount > 0 && (
-                      <span className="shrink-0 font-mono text-[10px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-                        {isZh ? `共 ${groupNewChatShown.folderCount} 个目录` : `${groupNewChatShown.folderCount} folders`}
-                      </span>
-                    )}
-                  </div>
-                );
-              })()
-            ) : null}
-          </div>
-          <button
-            type="button"
-            onClick={() => setGroupNewChat(null)}
-            aria-label={t('close')}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
-          >
-            <X size={16} />
-          </button>
-        </div>
-        <div className="px-4 pb-3">
-          {engines.length === 0 ? (
-            <div
-              className="flex items-center justify-center gap-2 rounded-xl px-3 py-3 text-[12px]"
-              style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}
-            >
-              {enginesLoading && <BrandSpinner size={13} color="var(--accent)" />} 正在获取引擎…
-            </div>
-          ) : (
-            <EnginePicker
-              engines={engines}
-              engineId={engineId}
-              onSelect={setEngineId}
-              agentPreset={effectiveAgentPreset}
-              dshPresets={dshPresets}
-              onSelectPreset={setAgentPreset}
-            />
-          )}
-        </div>
-        {groupNewChatShown?.kind !== 'chat' && (
-          <div className="px-4 pb-3">
-            <WorktreeToggle checked={worktreeOn} onChange={handleWorktreeToggle} available={true} />
-          </div>
-        )}
-        {trustAsk && (
-          <div className="mx-4 mb-3 rounded-xl px-3 py-2.5" style={{ border: '1px solid var(--warn, #d97706)', background: 'var(--bg-input)' }}>
-            <div className="text-[12px] font-medium">目录尚未受信任</div>
-            <div className="mb-2 mt-0.5 break-all font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-              {trustAsk.cwd}
-            </div>
-            <div className="flex gap-2">
-              <button
-                onClick={() => setTrustAsk(null)}
-                disabled={creating}
-                className="flex-1 rounded-lg py-1.5 text-[12px]"
-                style={{ border: '1px solid var(--line)' }}
-              >
-                {t('cancel')}
-              </button>
-              <button
-                onClick={() => void confirmTrustCreate()}
-                disabled={creating}
-                className="flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-[12px] font-medium text-white transition active:scale-[0.98]"
-                style={{ background: 'var(--accent)', opacity: creating ? 0.85 : 1 }}
-              >
-                {creating ? <BrandSpinner size={13} color="#fff" /> : t('confirm')}
-              </button>
-            </div>
-          </div>
-        )}
-        <div className="px-4 pb-4" style={{ paddingBottom: 'max(16px, env(safe-area-inset-bottom, 0px))' }}>
-          <button
-            type="button"
-            disabled={!engineId || creating}
-            onClick={() => {
-              const target = groupNewChat;
-              if (!target) return;
-              if (target.kind === 'workspace') {
-                void createSession({ cwd: '', workspaceId: target.workspaceId, worktree: worktreeOn }, target.name);
-              } else if (target.kind === 'chat') {
-                // 聊天组无目录：与会话页 FAB 的 Chat 卡同源 —— 不下发 cwd / workspaceId / worktree。
-                void createSession({});
-              } else {
-                void createSession({ cwd: target.cwd, worktree: worktreeOn }, target.name);
-              }
-            }}
-            className="flex w-full items-center justify-center gap-2 rounded-2xl py-3 text-[13.5px] font-medium text-white shadow-sm transition active:scale-[0.98] disabled:opacity-50"
-            style={{ background: 'var(--accent)' }}
-          >
-            {creating ? <BrandSpinner size={14} color="#fff" /> : <StarGlyph size={14} />}
-            {creating
-              ? (creatingTarget?.name ? `正在创建「${creatingTarget.name}」…` : '正在创建…')
-              : t('startChat')}
-          </button>
-        </div>
-      </Sheet>
+      {/* 组头「在此新建对话」预置面板：引擎选择器 + DSH 模式附翼 + worktree 开关 + 金色主按钮。 */}
+      <GroupNewChatSheet
+        groupNewChat={groupNewChat}
+        groupNewChatShown={groupNewChatShown}
+        onClose={() => setGroupNewChat(null)}
+        engines={engines}
+        enginesLoading={enginesLoading}
+        engineId={engineId}
+        onSelectEngine={setEngineId}
+        effectiveAgentPreset={effectiveAgentPreset}
+        dshPresets={dshPresets}
+        onSelectPreset={setAgentPreset}
+        worktreeOn={worktreeOn}
+        onWorktreeToggle={handleWorktreeToggle}
+        trustAsk={trustAsk}
+        onDismissTrustAsk={() => setTrustAsk(null)}
+        onConfirmTrustCreate={() => void confirmTrustCreate()}
+        creating={creating}
+        creatingTarget={creatingTarget}
+        isZh={isZh}
+        onCreateSession={(opts, label) => void createSession(opts, label)}
+      />
 
       {/* 工作区设置框（仅由组行**左滑**露出的 ⚙ 圆钮 / 左滑深滑贯穿打开）：
           目录清单 + 重命名。「×N」微标不再走这里（它只弹只读目录清单，见下一个 Sheet）。 */}
@@ -1891,229 +1575,30 @@ export default function HomePage(): JSX.Element {
         }}
       />
 
-      {/* 新建对话（同桌面 NewSessionView：引擎分段选择器 → Chat/Project/Workspace 卡 + 已有列表）——
-          Sheet dock 贴底抽屉：遮罩淡入 + 整程滑入，关闭反向播放完才卸载 */}
-      <Sheet open={showCreate} onClose={closeCreate} dock>
-        <div className="flex items-center justify-between px-4 pb-2 pt-3 text-[13px] font-medium">
-          <span>{t('newChat')}</span>
-          <button
-            type="button"
-            onClick={closeCreate}
-            aria-label={t('close')}
-            className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
-          >
-            <X size={16} />
-          </button>
-        </div>
-        {/* 引擎选择：桌面同款分段选择器（滑动高亮胶囊；未安装置灰可见不可选）。
-            列表未到时占位提示（挂载已预取，正常点开即在），不再空壳突现。 */}
-        <div className="px-4 pb-3">
-          {engines.length === 0 ? (
-            <div
-              className="flex items-center justify-center gap-2 rounded-xl px-3 py-3 text-[12px]"
-              style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}
-            >
-              {enginesLoading && <BrandSpinner size={13} color="var(--accent)" />} 正在获取引擎…
-            </div>
-          ) : (
-            <EnginePicker
-              engines={engines}
-              engineId={engineId}
-              onSelect={setEngineId}
-              agentPreset={effectiveAgentPreset}
-              dshPresets={dshPresets}
-              onSelectPreset={setAgentPreset}
-            />
-          )}
-        </div>
-        {/* 隔离 worktree 常驻开关 */}
-        <div className="px-4 pb-2">
-          <WorktreeToggle
-            checked={worktreeOn}
-            onChange={handleWorktreeToggle}
-            available={true}
-          />
-        </div>
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-5">
-          {/* Chat / Project / Workspace 三卡（对齐桌面 NewSessionView） */}
-          <div className="grid grid-cols-3 gap-2">
-            <button
-              disabled={!engineId || creating}
-              onClick={() => void createSession({})}
-              className="flex h-full flex-col items-center gap-1.5 rounded-2xl px-2 py-4 shadow-sm transition active:scale-[0.98]"
-              style={{
-                border: creatingTarget?.kind === 'chat'
-                  ? '1px solid var(--accent)'
-                  : '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
-                background: 'var(--bg-input)',
-                opacity: !engineId ? 0.5 : (creating && creatingTarget?.kind !== 'chat' ? 0.6 : 1),
-              }}
-            >
-              {creatingTarget?.kind === 'chat' ? (
-                <BrandSpinner size={20} color="var(--accent)" />
-              ) : (
-                <svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                  <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
-                </svg>
-              )}
-              <span className="text-[13px] font-medium">Chat</span>
-              <span className="text-center text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-                {creatingTarget?.kind === 'chat' ? '正在创建…' : '不绑定目录的普通聊天'}
-              </span>
-            </button>
-            <button
-              disabled={!engineId || creating}
-              onClick={() => setShowBrowser(true)}
-              className="flex h-full flex-col items-center gap-1.5 rounded-2xl px-2 py-4 shadow-sm"
-              style={{ border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg-input)', opacity: !engineId || creating ? 0.5 : 1 }}
-            >
-              <Ic name="folder" size={20} />
-              <span className="text-[13px] font-medium">Project</span>
-              <span className="text-center text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-                浏览并选择一个项目目录
-              </span>
-            </button>
-            <button
-              disabled={!engineId || creating}
-              onClick={openWsCreate}
-              className="flex h-full flex-col items-center gap-1.5 rounded-2xl px-2 py-4 shadow-sm"
-              style={{ border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg-input)', opacity: !engineId || creating ? 0.5 : 1 }}
-            >
-              <svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                <path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" />
-                <path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" />
-                <path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" />
-              </svg>
-              <span className="text-[13px] font-medium">Workspace</span>
-              <span className="text-center text-[10px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-                {t('workspaceCardHint')}
-              </span>
-            </button>
-          </div>
-          {/* 已有 Project（work 会话 cwd 去重，同桌面九宫格纯名块） */}
-          <div>
-            <div className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
-              Projects
-            </div>
-            {projects.length === 0 ? (
-              <div className="rounded-xl px-3 py-2 text-[11.5px]" style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}>
-                暂无项目 — 可用上方 Project 卡浏览电脑文件夹，或等桌面端打开过的项目出现在这里
-              </div>
-            ) : (
-              <div className="grid grid-cols-3 gap-1.5">
-                {projects.map((p) => {
-                  const isThisCreating = creatingTarget?.kind === 'project' && creatingTarget.id === p.cwd;
-                  return (
-                    <button
-                      key={p.cwd}
-                      disabled={!engineId || creating}
-                      onClick={() => void createSession({ cwd: p.cwd, worktree: worktreeOn }, p.name)}
-                      title={p.cwd}
-                      className="inline-flex items-center justify-center gap-1.5 truncate rounded-xl border px-3 py-1.5 text-[12px] font-medium transition active:scale-[0.98]"
-                      style={{
-                        borderColor: isThisCreating ? 'var(--accent)' : 'var(--line)',
-                        background: isThisCreating ? 'color-mix(in srgb, var(--accent) 12%, var(--bg-input))' : 'var(--bg-input)',
-                        color: isThisCreating ? 'var(--accent)' : 'var(--ink)',
-                        opacity: !engineId ? 0.5 : (creating && !isThisCreating ? 0.5 : 1),
-                      }}
-                    >
-                      {isThisCreating && <BrandSpinner size={12} color="var(--accent)" />}
-                      <span className="truncate">{p.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* 已有 Workspace（多目录工作区，路径不外发只显示目录数） */}
-          <div>
-            <div className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
-              Workspaces
-            </div>
-            {workspaces.length === 0 ? (
-              <div className="rounded-xl px-3 py-2 text-[11.5px]" style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}>
-                {t('workspaceEmptyHint')}
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                {workspaces.map((w) => {
-                  const isThisCreating = creatingTarget?.kind === 'workspace' && creatingTarget.id === w.id;
-                  return (
-                    <button
-                      key={w.id}
-                      disabled={!engineId || creating}
-                      onClick={() => void createSession({ cwd: '', workspaceId: w.id, worktree: worktreeOn }, w.name)}
-                      className="flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition active:scale-[0.98]"
-                      style={{
-                        borderColor: isThisCreating ? 'var(--accent)' : 'var(--line)',
-                        background: isThisCreating ? 'color-mix(in srgb, var(--accent) 12%, var(--bg-input))' : 'var(--bg-input)',
-                        opacity: !engineId ? 0.5 : (creating && !isThisCreating ? 0.5 : 1),
-                      }}
-                    >
-                      <span className="shrink-0 self-center" style={{ color: 'var(--accent)' }}>
-                        {isThisCreating ? <BrandSpinner size={14} color="var(--accent)" /> : <Ic name="folder" size={14} />}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: isThisCreating ? 'var(--accent)' : 'var(--ink)' }}>
-                        {w.name}
-                      </span>
-                      <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                        {isThisCreating ? '正在创建…' : `${w.folderCount} 目录`}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {trustAsk && (
-            <div className="view-enter rounded-xl px-3 py-2.5" style={{ border: '1px solid var(--warn, #d97706)', background: 'var(--bg-input)' }}>
-              <div className="text-[12px] font-medium">目录尚未受信任</div>
-              <div className="mb-2 mt-0.5 break-all font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-                {trustAsk.cwd}
-              </div>
-              <div className="flex gap-2">
-                <button
-                  onClick={() => setTrustAsk(null)}
-                  disabled={creating}
-                  className="flex-1 rounded-lg py-1.5 text-[12px]"
-                  style={{ border: '1px solid var(--line)' }}
-                >
-                  {t('cancel')}
-                </button>
-                <button
-                  onClick={() => void confirmTrustCreate()}
-                  disabled={creating}
-                  className="flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-[12px] font-medium text-white transition active:scale-[0.98]"
-                  style={{ background: 'var(--accent)', opacity: creating ? 0.85 : 1 }}
-                >
-                  {creating ? <BrandSpinner size={13} color="#fff" /> : t('confirm')}
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-        {/* 常驻吸底在途状态栏（Sticky Bottom Bar）：脱离滚动流，无论列表多长都恒定在视口内 */}
-        {creating && (
-          <div
-            className="flex shrink-0 items-center justify-center gap-2 border-t px-4 py-2.5 text-[12.5px] font-medium"
-            style={{
-              borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)',
-              background: 'color-mix(in srgb, var(--bg-panel) 92%, transparent)',
-              color: 'var(--ink-soft)',
-              paddingBottom: 'max(10px, env(safe-area-inset-bottom, 0px))',
-            }}
-          >
-            <BrandSpinner size={13} color="var(--accent)" />{' '}
-            <span className="truncate">
-              {worktreeOn
-                ? (creatingTarget?.name ? `正在为「${creatingTarget.name}」准备隔离工作区…` : t('worktreePreparing'))
-                : (creatingTarget?.name ? `正在创建「${creatingTarget.name}」…` : '正在创建…')}
-            </span>
-          </div>
-        )}
-      </Sheet>
+      {/* 新建对话抽屉 */}
+      <HomeCreateSheet
+        open={showCreate}
+        onClose={closeCreate}
+        engines={engines}
+        enginesLoading={enginesLoading}
+        engineId={engineId}
+        onSelectEngine={setEngineId}
+        effectiveAgentPreset={effectiveAgentPreset}
+        dshPresets={dshPresets}
+        onSelectPreset={setAgentPreset}
+        worktreeOn={worktreeOn}
+        onWorktreeToggle={handleWorktreeToggle}
+        creating={creating}
+        creatingTarget={creatingTarget}
+        onCreateSession={(opts, label) => void createSession(opts, label)}
+        onOpenBrowser={() => setShowBrowser(true)}
+        onOpenWsCreate={openWsCreate}
+        projects={projects}
+        workspaces={workspaces}
+        trustAsk={trustAsk}
+        onDismissTrustAsk={() => setTrustAsk(null)}
+        onConfirmTrustCreate={() => void confirmTrustCreate()}
+      />
       {/* 远程目录浏览器：选定目录直接发起创建 */}
       <FolderBrowser
         open={showBrowser}
@@ -2171,24 +1656,6 @@ function Empty({ text }: { text: string }): JSX.Element {
     <div className="flex flex-col items-center gap-2 pt-16 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
       <BrandMark size={22} style={{ color: 'var(--ink-faint)' }} />
       {text}
-    </div>
-  );
-}
-
-/** 分组内容折叠容器：grid-rows 0fr↔1fr 高度过渡，关闭时保留离场动画后再卸载。 */
-function CollapsibleGroup({ open, children }: { open: boolean; children: ReactNode }): JSX.Element | null {
-  const [mounted, setMounted] = useState(open);
-  useLayoutEffect(() => {
-    if (open) {
-      setMounted(true);
-      return;
-    }
-    const id = setTimeout(() => setMounted(false), 240);
-    return () => clearTimeout(id);
-  }, [open]);
-  return (
-    <div className={`collapsible ${open && mounted ? 'open' : ''}`}>
-      <div>{mounted ? children : null}</div>
     </div>
   );
 }

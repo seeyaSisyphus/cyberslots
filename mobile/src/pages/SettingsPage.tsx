@@ -51,6 +51,7 @@ import { MobileSelect } from '../components/SelectSheet';
 import { ModelVisibilitySheet } from '../components/ModelVisibilitySheet';
 import { Segmented } from '../components/Segmented';
 import { SettingAccordionScope, SettingGroup, SettingRow, Toggle } from '../components/SettingRow';
+import { EngineBuiltinAgentsBlock } from '../components/EngineBuiltinAgentsBlock';
 import { SubagentApplyStatusLine } from '../components/SubagentApplyStatusLine';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
@@ -270,144 +271,6 @@ function Section({ title, children }: { title: string; children: ReactNode }): J
       </div>
       <div className="space-y-2">{children}</div>
     </section>
-  );
-}
-
-/** 引擎编译期内置代理（与桌面 SettingsSubagents.EngineBuiltinAgentsBlock 同源同口径）：
- *  claude 内置 Explore 的模型解析被 CLI 硬编码落 opus 别名槽位、Plan 真跟随主模型 —— 本应用
- *  既不注册也不覆盖，但必须如实说出来，否则设置页的「跟随主模型」与引擎实际行为相反即是静默谎言。
- *  引擎侧开关（escapeEnv）不走引擎配置面写入，而是**进程级 env 注入**：勾选集存
- *  settings.builtinAgentSwitches，主进程 spawn 时按台账取变量名注册（值只做选择，用户值
- *  不可能携带任意 env 名 —— 防注入）。
- *  同名接管（takeover）是**第二个**受控口子：把来源角色的 prompt/工具/模型顶到引擎原生
- *  agent 名上注册 —— 代价（引擎只读护栏与 CLAUDE.md 隔离失效）在块内常驻明示，
- *  来源角色不存在时勾选行禁用并点名去恢复模板。 */
-function EngineBuiltinAgentsBlock({
-  engine,
-  commit,
-  modelLabels,
-}: {
-  engine: EngineId;
-  commit: (patch: PublicSettingsPatch) => void;
-  /** 别名槽位 → 展示名（claude；与桌面 claudeModelLabels 同源）：
-   *  内置代理文案「固定 opus 槽位 → {actual}」两端必须显示同一个真实模型名。 */
-  modelLabels?: Record<string, string>;
-}): JSX.Element | null {
-  const t = useT();
-  const settings = useRemoteStore((s) => s.settings);
-  // 下发证据档（主进程 SSOT；hook 必须在早退之前）：无档位不渲染（不编造）。
-  const evidence = useRemoteStore((s) => s.subagentApplyEvidence?.[engine]);
-  const agents = engineBuiltinAgents(engine);
-  if (agents.length === 0) return null;
-  const switches = settings?.builtinAgentSwitches ?? [];
-  const escapeEnvs = agents.map((a) => a.escapeEnv?.name).filter((v): v is string => !!v);
-  /** 开关写入（整体覆盖集合）：空集合会被桌面 sanitize 收敛回 undefined = 不注入任何变量。 */
-  const toggleSwitch = (key: string, on: boolean): void => {
-    const next = on ? [...new Set([...switches, key])] : switches.filter((v) => v !== key);
-    commit({ builtinAgentSwitches: next });
-  };
-  const storedRoles = settings?.subagentRoles?.[engine] ?? [];
-  const takeovers = settings?.builtinAgentTakeovers ?? [];
-  /** 接管写入（整体覆盖集合，与开关集同款纪律）：键 = `<engine>:<AgentId>`；
-   *  只对台账登记了 takeover 的条目开放，来源角色缺失时勾选行禁用（桌面同款语义）。 */
-  const toggleTakeover = (key: string, on: boolean): void => {
-    const next = on ? [...new Set([...takeovers, key])] : takeovers.filter((v) => v !== key);
-    commit({ builtinAgentTakeovers: next });
-  };
-  const hasTakeover = agents.some((a) => !!a.takeover);
-  return (
-    <SettingGroup>
-      <div className="px-4 py-3">
-        <div className="flex items-center gap-2">
-          <span className="text-[12px] font-medium text-ink-soft">{t('engineBuiltinAgentsTitle')}</span>
-          <span className="ml-auto shrink-0 rounded bg-bg-hover px-1.5 py-0.5 text-[10px] text-ink-faint">
-            {t('engineBuiltinAgentsReadonly')}
-          </span>
-        </div>
-        {agents.map((a) => {
-          const takeover = a.takeover;
-          const switchKey = builtinAgentSwitchKey(engine, a.id);
-          // {role} 与桌面同口径：优先角色显示名（用户看到的是「深度探索」），角色缺失时回落 slug。
-          const roleSlug = takeover?.appRoleSlug ?? '';
-          const roleReady = !!roleSlug && storedRoles.some((r) => r.slug === roleSlug);
-          const roleName = storedRoles.find((r) => r.slug === roleSlug)?.displayName ?? roleSlug;
-          const takeoverOn = takeovers.includes(switchKey);
-          return (
-            <div key={a.id} className="mt-2 flex items-start gap-2">
-              <span className="shrink-0 text-[12px] leading-5">{a.icon}</span>
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span className="shrink-0 font-mono text-[11.5px] leading-5 text-ink-soft">{a.id}</span>
-                  {/* {actual}：移动端设置层没有「别名 → 实际模型 id」映射（该映射只随会话
-                      runtime 投影下发），故回落别名自身 —— 与桌面 claudeLabels[alias] ?? alias
-                      的兜底同口径；有网关重映射时桌面多显示实际模型，手机端不猜。 */}
-                  <span className="ml-auto shrink-0 whitespace-nowrap text-[10.5px] leading-5 text-ink-soft">
-                    {a.modelPolicy.kind === 'inherit'
-                      ? t('engineBuiltinAgentInherit')
-                      : t('engineBuiltinAgentAliasCap', {
-                          alias: a.modelPolicy.alias,
-                          actual: modelLabels?.[a.modelPolicy.alias] ?? a.modelPolicy.alias,
-                        })}
-                  </span>
-                </div>
-                <div className="truncate text-[10.5px] leading-4 text-ink-faint" title={a.description}>
-                  {a.description}
-                </div>
-                {/* 引擎侧开关（受控 env 注入）：本应用唯一能改写内置模型策略的口子。
-                    标签用引擎侧真实变量名，值只做选择 —— 用户值不带 env 名，杜绝任意注入。 */}
-                {a.escapeEnv && (
-                  <label className="mt-1 flex items-start gap-2 py-0.5 text-[10.5px] leading-4 text-ink-faint">
-                    <input
-                      type="checkbox"
-                      className="mt-0.5 h-4 w-4 shrink-0"
-                      style={{ accentColor: 'var(--accent)' }}
-                      checked={switches.includes(switchKey)}
-                      onChange={(e) => toggleSwitch(switchKey, e.target.checked)}
-                    />
-                    <span className="min-w-0">{t('engineBuiltinAgentEscapeToggle', { env: a.escapeEnv.name })}</span>
-                  </label>
-                )}
-                {/* 同名接管（默认关闭）：把来源角色的 prompt/工具/模型顶到引擎原生 agent 名上；
-                    来源角色缺失时禁用并点名缺谁（与桌面同款语义，不猜不造定义）。代价提示
-                    在块尾常驻一条（手机端没有悬停，不藏进 tooltip）。 */}
-                {takeover && (
-                  <label className="mt-1 flex items-start gap-2 py-0.5 text-[10.5px] leading-4 text-ink-faint">
-                    <input
-                      type="checkbox"
-                      className="mt-0.5 h-4 w-4 shrink-0 disabled:opacity-50"
-                      style={{ accentColor: 'var(--accent)' }}
-                      disabled={!roleReady && !takeoverOn}
-                      checked={takeoverOn}
-                      onChange={(e) => toggleTakeover(switchKey, e.target.checked)}
-                    />
-                    <span className="min-w-0">{t('engineBuiltinAgentTakeoverToggle', { agent: a.id, role: roleName })}</span>
-                  </label>
-                )}
-                {takeover && !roleReady && (
-                  <p className="mt-0.5 text-[10.5px] leading-4 text-warn">
-                    {t('engineBuiltinAgentTakeoverNeedsRole', { role: roleName })}
-                  </p>
-                )}
-              </div>
-            </div>
-          );
-        })}
-        {hasTakeover && (
-          <p className="mt-2 text-[10.5px] leading-4 text-ink-faint">{t('engineBuiltinAgentTakeoverHint')}</p>
-        )}
-        {evidence && (
-          <p className="mt-2 flex items-center gap-1.5 text-[10.5px] leading-4 text-ink-faint">
-            <span className={'h-1.5 w-1.5 shrink-0 rounded-full ' + (evidence === 'ack' ? 'bg-accent' : 'bg-warn')} />
-            {t(evidence === 'ack' ? 'subagentEvidenceAck' : 'subagentEvidenceAssumed')}
-          </p>
-        )}
-        {escapeEnvs.length > 0 && (
-          <p className="mt-2 text-[10.5px] leading-4 text-ink-faint">
-            {t('engineBuiltinAgentsHint', { env: escapeEnvs.join(' / ') })}
-          </p>
-        )}
-      </div>
-    </SettingGroup>
   );
 }
 
@@ -1106,7 +969,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                         onClick={() => moveEngine(i, -1)}
                         disabled={i === 0}
                         className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-soft hover:bg-bg-hover/80 hover:text-ink disabled:opacity-25 active:scale-90"
-                        aria-label="上移"
+                        aria-label={t('moveUp')}
                       >
                         <ArrowUp size={14} />
                       </button>
@@ -1115,7 +978,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                         onClick={() => moveEngine(i, 1)}
                         disabled={i === engineOrder.length - 1}
                         className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-soft hover:bg-bg-hover/80 hover:text-ink disabled:opacity-25 active:scale-90"
-                        aria-label="下移"
+                        aria-label={t('moveDown')}
                       >
                         <ArrowDown size={14} />
                       </button>
@@ -1509,7 +1372,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                             },
                           })
                         }
-                        placeholder={settings.stt.tencentAsr?.hasSecretKey ? '已配置 (输入可覆盖)' : '••••••••••••••••'}
+                        placeholder={settings.stt.tencentAsr?.hasSecretKey ? t('secretConfigured') : '••••••••••••••••'}
                         className="w-48 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-[12px] font-mono text-ink outline-none transition focus:ring-1 focus:ring-accent"
                       />
                     </div>
@@ -1551,7 +1414,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                             },
                           })
                         }
-                        placeholder="选填"
+                        placeholder={t('optional')}
                         className="w-48 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-[12px] font-mono text-ink outline-none transition focus:ring-1 focus:ring-accent"
                       />
                     </div>

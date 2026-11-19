@@ -14,6 +14,7 @@
  */
 
 import type { EngineEvent, UsageInfo, UsageModelSegment } from '@shared/types';
+import { readEventProducerEpoch } from '../engine/session/commandCausality';
 import type { TurnSettlementKernelProfile } from '../engine/ir/protocolProfile';
 import {
   computeSettleQuietDelayMs,
@@ -74,11 +75,18 @@ export interface TurnSettleOptions {
   /** Optional commandId filter to correlate turn.started/turn.ended with a specific dispatched prompt. */
   expectedCommandId?: string;
   /** Resolves commandId owning a given engine turnId (SessionManager.commandIdForTurn). */
-  commandIdForTurn?: (turnId: number) => string | undefined;
+  commandIdForTurn?: (turnId: number, producerEpoch?: number) => string | undefined;
   /** Optional K2 TurnSettlement profile supplying quietWindowMs / noOpVerifyMs / supportsNoOpReplayGuard. */
   profile?: Pick<TurnSettlementKernelProfile, 'quietWindowMs' | 'noOpVerifyMs' | 'supportsNoOpReplayGuard'>;
   /** Optional clock injection for deterministic testing. */
   now?: () => number;
+  setTimeout?: typeof setTimeout;
+  clearTimeout?: typeof clearTimeout;
+  clock?: {
+    now(): number;
+    setTimeout?: typeof setTimeout;
+    clearTimeout?: typeof clearTimeout;
+  };
   onSettled: (result: TurnSettleResult) => void;
 }
 
@@ -90,7 +98,9 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
   const settleProfile = opts.profile ?? DEFAULT_SETTLE_PROFILE;
   const settleMs = opts.settleMs ?? settleProfile.quietWindowMs;
   const verifyMs = opts.verifyMs ?? settleProfile.noOpVerifyMs;
-  const now = opts.now ?? (() => Date.now());
+  const now = opts.now ?? (opts.clock ? () => opts.clock!.now() : () => Date.now());
+  const scheduleTimeout = opts.setTimeout ?? opts.clock?.setTimeout ?? setTimeout;
+  const cancelTimeout = opts.clearTimeout ?? opts.clock?.clearTimeout ?? clearTimeout;
   const busyMaxWaitMs = opts.busyMaxWaitMs ?? SETTLE_BUSY_MAX_WAIT_MS;
   const runningMaxWaitMs =
     opts.runningMaxWaitMs ?? (opts.busyMaxWaitMs !== undefined ? opts.busyMaxWaitMs * 8 : SETTLE_RUNNING_MAX_WAIT_MS);
@@ -188,7 +198,7 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
   let bgToken = 0;
 
   const clearSettle = (): void => {
-    if (settle) clearTimeout(settle);
+    if (settle) cancelTimeout(settle);
     settle = undefined;
   };
 
@@ -232,7 +242,7 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     if (opts.onUnmarkBgDrain) return opts.onUnmarkBgDrain(sessionId);
     if (!internalBgActive) return false;
     internalBgActive = false;
-    if (internalBgTimer) clearTimeout(internalBgTimer);
+    if (internalBgTimer) cancelTimeout(internalBgTimer);
     internalBgTimer = undefined;
     return true;
   };
@@ -258,7 +268,7 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     }
     if (internalBgActive) return;
     internalBgActive = true;
-    internalBgTimer = setTimeout(() => {
+    internalBgTimer = scheduleTimeout(() => {
       internalBgActive = false;
       internalBgTimer = undefined;
       handleTimeout();
@@ -284,7 +294,7 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     let awaitingSince = 0;
     let runningSince = 0;
     const attempt = (delay: number): void => {
-      settle = setTimeout(() => {
+      settle = scheduleTimeout(() => {
         settle = undefined;
         if (!active) return;
         const blocking = opts.automatedPromptBlockingStatus(sessionId);
@@ -336,16 +346,19 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     attempt(ms);
   };
 
-  const isForeignTurn = (turnId: number | undefined): boolean => {
+  const isForeignTurn = (event: EngineEvent, turnId: number | undefined): boolean => {
     if (!opts.expectedCommandId || turnId === undefined || !opts.commandIdForTurn) return false;
-    const owner = opts.commandIdForTurn(turnId);
+    const envelopeEpoch =
+      readEventProducerEpoch(event) ??
+      (event as { producerEpoch?: number }).producerEpoch;
+    const owner = opts.commandIdForTurn(turnId, envelopeEpoch);
     return owner !== undefined && owner !== opts.expectedCommandId;
   };
 
   const off = opts.subscribe(sessionId, (event: EngineEvent) => {
     if (!active) return;
     if (event.type === 'turn.started') {
-      if (isForeignTurn(event.turnId)) return;
+      if (isForeignTurn(event, event.turnId)) return;
       recoveryToken += 1;
       clearSettle();
       unmarkBgDrain();
@@ -363,7 +376,7 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
       return;
     }
     if (event.type !== 'turn.ended') return;
-    if (isForeignTurn(event.turnId)) return;
+    if (isForeignTurn(event, event.turnId)) return;
     if (event.resolvedModel?.trim()) lastResolvedModel = event.resolvedModel;
     fold(event.usage, event.resolvedModel?.trim() || lastResolvedModel);
     const reason = event.stopReason;

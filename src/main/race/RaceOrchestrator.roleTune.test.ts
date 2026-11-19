@@ -74,6 +74,7 @@ function makeHarness(canned: Record<string, string[]>): Harness {
     prompt: async (sessionId, text) => {
       prompts.push({ sessionId, text });
       const next = queues.get(sessionId)?.shift();
+      if (next === '__HANG__') return;
       lastTranscript.set(sessionId, next ?? '已按方案实施完毕。');
       listeners.get(sessionId)?.('end_turn', undefined, false, undefined);
     },
@@ -198,12 +199,14 @@ describe('赛马按环节调整角色（roleTune）', () => {
   }, 60000);
 
   it('T5 仅思考档变更且审计在跑：落配置但不打断、不重跑', async () => {
-    const { host, spawns, prompts } = makeHarness({});
+    const { host, spawns, prompts } = makeHarness({ 'role-auditor-old': ['__HANG__'] });
     const g = makeGroup({ stage: 'auditing' });
     const orch = new RaceOrchestrator(host, [g]);
-    // 手动把审计会话登记为「在跑」（pendingTurns 有该 id）。
-    // 通过一次未收笔的审计回合实现：注册监听后不弹交卷。
-    (orch as unknown as { pendingTurns: Map<string, () => void> }).pendingTurns.set('role-auditor-old', () => undefined);
+    const inFlight = (orch as unknown as {
+      runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
+    }).runTurn(g, 'role-auditor-old', 'in-flight', ROLES.auditor);
+    inFlight.catch(() => undefined);
+    prompts.length = 0;
 
     orch.updateRole(g.id, 'auditor', { engine: 'codex', modelId: 'm', effort: 'high' });
     await flush();
@@ -212,6 +215,8 @@ describe('赛马按环节调整角色（roleTune）', () => {
     expect(spawns).toHaveLength(0);
     expect(prompts).toHaveLength(0);
     expect(g.roles.auditor.effort).toBe('high');
+    orch.cancel(g.id);
+    await inFlight.catch(() => undefined);
   }, 60000);
 
   it('T7 执行者会话未创建时改 dsh 模式：只落配置，不 spawn、不误重跑', async () => {
@@ -284,14 +289,18 @@ describe('赛马按环节调整角色（roleTune）', () => {
   }, 60000);
 
   it('T6 修复回环里 builder 在跑时改审计员：不重跑本回合，但弃用空闲审计会话（换引擎真生效）', async () => {
-    const { host, spawns, prompts, cancels } = makeHarness({});
+    const { host, spawns, prompts, cancels } = makeHarness({ 'role-builder-1': ['__HANG__'] });
     const g = makeGroup({
       stage: 'repairing',
       repairHistory: [{ round: 1, trigger: { passed: false, issues: ['x'], body: '' }, startedAt: 1 }],
     });
     const orch = new RaceOrchestrator(host, [g]);
     // builder 回合在飞（修复中）。
-    (orch as unknown as { pendingTurns: Map<string, () => void> }).pendingTurns.set('role-builder-1', () => undefined);
+    const inFlight = (orch as unknown as {
+      runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
+    }).runTurn(g, 'role-builder-1', 'repair', ROLES.builder);
+    inFlight.catch(() => undefined);
+    prompts.length = 0;
 
     orch.updateRole(g.id, 'auditor', NEW_CFG);
     await flush();
@@ -304,6 +313,8 @@ describe('赛马按环节调整角色（roleTune）', () => {
     expect(spawns).toHaveLength(0);
     expect(prompts).toHaveLength(0);
     expect(g.stage).toBe('repairing');
+    orch.cancel(g.id);
+    await inFlight.catch(() => undefined);
   }, 60000);
 
   it('T8 守卫放行后新引擎真正上场：修复收尾 → 审计落在按新配置重建的会话上', async () => {
@@ -331,10 +342,8 @@ describe('赛马按环节调整角色（roleTune）', () => {
   }, 60000);
 
   it('T9 选手阶段在飞改引擎：立即叫停旧回合并按新配置重跑该选手（不等链收尾）', async () => {
-    // 2026-10-27 用户报障：执行期没有「更改选手」入口，且改完配置要等整条链收尾
-    // 才生效。口径：选手阶段一律 retryRacer（叫停旧回合 → 弃用旧会话 → 新配置重跑），
-    // 主链仍活着时由 pendingRetry 交接推进权，不误杀其他选手。
     const { host, spawns, prompts, cancels } = makeHarness({
+      'role-racerB-old': ['__HANG__'],
       'role-spawned-1': ['## 方案\n新配置产出的方案'],
     });
     const g = makeGroup({
@@ -343,9 +352,12 @@ describe('赛马按环节调整角色（roleTune）', () => {
       artifacts: {},
     });
     const orch = new RaceOrchestrator(host, [g]);
-    const internals = orch as unknown as { pendingTurns: Map<string, () => void> };
     // 主链活着：另一选手仍在跑。
-    internals.pendingTurns.set('role-racerB-old', () => undefined);
+    const inFlightB = (orch as unknown as {
+      runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
+    }).runTurn(g, 'role-racerB-old', 'plan', ROLES.racerB);
+    inFlightB.catch(() => undefined);
+    prompts.length = 0;
 
     orch.updateRole(g.id, 'racerA', NEW_CFG);
     await flush();
@@ -357,16 +369,21 @@ describe('赛马按环节调整角色（roleTune）', () => {
     expect(prompts.some((p) => p.sessionId === 'role-spawned-1')).toBe(true);
     expect(g.artifacts?.planA).toContain('新配置产出的方案');
     // 主链与其他选手未被误杀。
-    expect(internals.pendingTurns.has('role-racerB-old')).toBe(true);
+    expect(orch.getRoleLiveState(g.id, 'racerB')?.inFlight).toBe(true);
     expect(g.stage).toBe('planning');
+    orch.cancel(g.id);
+    await inFlightB.catch(() => undefined);
   }, 60000);
 
   it('T10 单角色停止：只叫停该角色回合，不结束赛马、不动其他角色', async () => {
-    const { host, cancels } = makeHarness({});
+    const { host, cancels, prompts } = makeHarness({ 'role-auditor-old': ['__HANG__'] });
     const g = makeGroup({ stage: 'auditing' });
     const orch = new RaceOrchestrator(host, [g]);
-    const internals = orch as unknown as { pendingTurns: Map<string, () => void> };
-    internals.pendingTurns.set('role-auditor-old', () => undefined);
+    const inFlight = (orch as unknown as {
+      runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
+    }).runTurn(g, 'role-auditor-old', 'audit', ROLES.auditor);
+    inFlight.catch(() => undefined);
+    prompts.length = 0;
 
     expect(orch.stopRole(g.id, 'auditor')).toBe(true);
     expect(cancels).toEqual(['role-auditor-old']);
@@ -378,6 +395,8 @@ describe('赛马按环节调整角色（roleTune）', () => {
     // 无在飞回合 / 未参赛角色 → 如实 false（RPC 据此回 4009，不假成功）。
     expect(orch.stopRole(g.id, 'builder')).toBe(false);
     expect(orch.stopRole(g.id, 'racerC')).toBe(false);
+    orch.cancel(g.id);
+    await inFlight.catch(() => undefined);
   }, 60000);
 
   it('T12 提前配置（规划阶段改执行者）：只落配置不误伤当前回合；进入执行环节即按新配置建会话', async () => {
@@ -422,15 +441,17 @@ describe('赛马按环节调整角色（roleTune）', () => {
     // M1：先 cancelTurn + 删会话、再查守卫命中就 return → 旧链被 superseded
     // 静默杀死、新链不起、g.error 又已被清 → 双端无横幅、赛马永久静默卡死。
     // 修法：先落配置、过守卫，确认能接管舞台才杀会话。
-    const { host, spawns, prompts, cancels } = makeHarness({});
+    const { host, spawns, prompts, cancels } = makeHarness({ 'role-auditor-old': ['__HANG__'] });
     const g = makeGroup({ stage: 'auditing' });
     const orch = new RaceOrchestrator(host, [g]);
     const internals = orch as unknown as {
-      pendingTurns: Map<string, () => void>;
-      resuming: Set<string>;
+      runtimes: Map<string, { resuming: boolean }>;
+      runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
     };
-    internals.resuming.add(g.id); // 另一条 resume 链正在跑（如另一端点了「重试当前阶段」）
-    internals.pendingTurns.set('role-auditor-old', () => undefined); // 审计回合在飞
+    const inFlight = internals.runTurn(g, 'role-auditor-old', 'audit', ROLES.auditor);
+    inFlight.catch(() => undefined);
+    prompts.length = 0;
+    internals.runtimes.get(g.id)!.resuming = true; // 另一条 resume 链正在跑（如另一端点了「重试当前阶段」）
 
     orch.updateRole(g.id, 'auditor', NEW_CFG);
     await flush();
@@ -442,7 +463,9 @@ describe('赛马按环节调整角色（roleTune）', () => {
     expect(spawns).toHaveLength(0);
     expect(prompts).toHaveLength(0);
     // 没有留下「既无在跑回合、又无 error/interrupted」的静默卡死态。
-    expect(internals.pendingTurns.has('role-auditor-old')).toBe(true);
+    expect(orch.getRoleLiveState(g.id, 'auditor')?.inFlight).toBe(true);
+    orch.cancel(g.id);
+    await inFlight.catch(() => undefined);
   }, 60000);
 });
 
@@ -450,9 +473,9 @@ describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
   it('T11 停止角色后：文案为「已手动停止」，不得谎报「应用重启打断」', async () => {
     // 报障现场：用户点泳道 ■ 停掉选手 B，界面却弹「此赛马被应用重启打断」。
     // 根因：cancelled 走通用失败分支 → 文案「异常结束（cancelled）」+ interrupted
-    // 被当成重启态。修法：cancelled 带 USER_STOP_FLAG，safe 走 user-abort 分支，
-    // 落「已手动停止」文案；interrupted 仍置 true（停摆语义），但双端横幅据
-    // race.error 是否存在改用中性文案。
+    // 被当成重启态。修法：cancelled 构造 RaceControlError('user-abort', ...)，safe 走
+    // user-abort 分支落「已手动停止」文案；interrupted 仍置 true（停摆语义），但双端
+    // 横幅据 race.error 是否存在改用中性文案。
     const listeners = new Map<string, (stopReason: string) => void>();
     const events: Array<{ type: string; message?: string }> = [];
     let spawned = 0;

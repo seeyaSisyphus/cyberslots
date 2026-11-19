@@ -11,20 +11,29 @@ import {
   envelopeCursorKey,
   type EnvelopeCursor,
 } from '@shared/envelopeSequence';
-import type { EngineEventEnvelope } from '@shared/types';
+import type { EngineEventEnvelope, QueuedMessage, SubagentApplyStatus } from '@shared/types';
 
 import { log } from '../../log/logger';
 
 export type DomainEnvelopeBatchSubscriber = (batch: readonly EngineEventEnvelope[]) => void;
 export type SessionClosedSubscriber = (sessionId: string) => void;
+export type OutboxSnapshotSubscriber = (sessionId: string, items: QueuedMessage[]) => void;
+export type OutboxConsumedSubscriber = (sessionId: string, item: QueuedMessage) => void;
+export type SubagentAppliedSubscriber = (status: SubagentApplyStatus) => void;
 
 export interface SessionDomainEventPort {
   onEnvelopeBatch(listener: DomainEnvelopeBatchSubscriber): () => void;
   onSessionClosed(listener: SessionClosedSubscriber): () => void;
   onMetasChanged(listener: () => void): () => void;
+  onOutboxSnapshot(listener: OutboxSnapshotSubscriber): () => void;
+  onOutboxConsumed(listener: OutboxConsumedSubscriber): () => void;
+  onSubagentApplied(listener: SubagentAppliedSubscriber): () => void;
   emitEnvelopeBatch(batch: readonly EngineEventEnvelope[]): void;
   emitSessionClosed(sessionId: string): void;
   emitMetasChanged(): void;
+  emitOutboxSnapshot(sessionId: string, items: QueuedMessage[]): void;
+  emitOutboxConsumed(sessionId: string, item: QueuedMessage): void;
+  emitSubagentApplied(status: SubagentApplyStatus): void;
   clear(): void;
 }
 
@@ -33,6 +42,9 @@ export function createDomainEventPort(): SessionDomainEventPort {
   const batchListeners = new Set<DomainEnvelopeBatchSubscriber>();
   const closedListeners = new Set<SessionClosedSubscriber>();
   const metaListeners = new Set<() => void>();
+  const outboxSnapListeners = new Set<OutboxSnapshotSubscriber>();
+  const outboxConsumedListeners = new Set<OutboxConsumedSubscriber>();
+  const subagentAppliedListeners = new Set<SubagentAppliedSubscriber>();
 
   return {
     onEnvelopeBatch(listener) {
@@ -46,6 +58,18 @@ export function createDomainEventPort(): SessionDomainEventPort {
     onMetasChanged(listener) {
       metaListeners.add(listener);
       return () => metaListeners.delete(listener);
+    },
+    onOutboxSnapshot(listener) {
+      outboxSnapListeners.add(listener);
+      return () => outboxSnapListeners.delete(listener);
+    },
+    onOutboxConsumed(listener) {
+      outboxConsumedListeners.add(listener);
+      return () => outboxConsumedListeners.delete(listener);
+    },
+    onSubagentApplied(listener) {
+      subagentAppliedListeners.add(listener);
+      return () => subagentAppliedListeners.delete(listener);
     },
     emitEnvelopeBatch(batch) {
       if (batch.length === 0) return;
@@ -75,10 +99,40 @@ export function createDomainEventPort(): SessionDomainEventPort {
         }
       }
     },
+    emitOutboxSnapshot(sessionId, items) {
+      for (const listener of [...outboxSnapListeners]) {
+        try {
+          listener(sessionId, items);
+        } catch (err) {
+          log.error('session', 'domain event outboxSnapshot listener failed', { sessionId }, err);
+        }
+      }
+    },
+    emitOutboxConsumed(sessionId, item) {
+      for (const listener of [...outboxConsumedListeners]) {
+        try {
+          listener(sessionId, item);
+        } catch (err) {
+          log.error('session', 'domain event outboxConsumed listener failed', { sessionId }, err);
+        }
+      }
+    },
+    emitSubagentApplied(status) {
+      for (const listener of [...subagentAppliedListeners]) {
+        try {
+          listener(status);
+        } catch (err) {
+          log.error('session', 'domain event subagentApplied listener failed', { engine: status.engine }, err);
+        }
+      }
+    },
     clear() {
       batchListeners.clear();
       closedListeners.clear();
       metaListeners.clear();
+      outboxSnapListeners.clear();
+      outboxConsumedListeners.clear();
+      subagentAppliedListeners.clear();
     },
   };
 }

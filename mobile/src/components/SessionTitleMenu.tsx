@@ -118,7 +118,7 @@ export function SessionTitleMenu({
                   className={ITEM_CLS}
                 >
                   <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🗂</span>
-                  <span>工作区与目录</span>
+                  <span>{t('menuWorkspaceAndDirs')}</span>
                 </button>
               )}
               {session?.chatMode === 'work' && (
@@ -130,7 +130,7 @@ export function SessionTitleMenu({
                   className={ITEM_CLS}
                 >
                   <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">📄</span>
-                  <span>文件与变更</span>
+                  <span>{t('menuFilesAndChanges')}</span>
                 </button>
               )}
               {session?.chatMode === 'work' && (
@@ -142,7 +142,7 @@ export function SessionTitleMenu({
                   className={ITEM_CLS}
                 >
                   <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🖥</span>
-                  <span>终端</span>
+                  <span>{t('menuTerminal')}</span>
                 </button>
               )}
               {liveCapable && (
@@ -229,7 +229,7 @@ export function SessionTitleMenu({
                 className={ITEM_CLS}
               >
                 <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">➕</span>
-                <span>新建定时任务</span>
+                <span>{t('menuCreateCron')}</span>
               </button>
               <button
                 onClick={() => {
@@ -239,7 +239,7 @@ export function SessionTitleMenu({
                 className={ITEM_CLS}
               >
                 <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">⏰</span>
-                <span>查看定时任务</span>
+                <span>{t('menuViewCron')}</span>
               </button>
 
               <div className="my-1 mx-1 border-t border-line/40" />
@@ -255,7 +255,7 @@ export function SessionTitleMenu({
                 className={ITEM_CLS}
               >
                 <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">⏰</span>
-                <span>查看定时任务</span>
+                <span>{t('menuViewCron')}</span>
               </button>
               <div className="my-1 mx-1 border-t border-line/40" />
             </>
@@ -302,7 +302,7 @@ export function SessionTitleMenu({
             className={ITEM_CLS}
           >
             <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">📊</span>
-            <span>用量统计</span>
+            <span>{t('usageTitle')}</span>
           </button>
         </div>
       </div>

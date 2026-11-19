@@ -13,13 +13,14 @@ import { captureTaskPrompt } from '@shared/subagentTranscript';
 
 import { log } from '../../log/logger';
 import { acpText } from '../acp/acpWire';
-import { isRecord, num, str } from './antigravityProtocol';
+import { num, str } from './antigravityProtocol';
 import {
   acpRecordProp,
   canonicalSwarmToolName,
   decodeAntigravitySwarmTasks,
   stripOuterQuotes,
 } from './dialect';
+import { agyRecord } from './dialect/wireParse';
 import type { AntigravitySessionParams } from './antigravitySessionInput';
 import type { AntigravityTurnSuppression } from './antigravityTurnSuppression';
 
@@ -199,12 +200,13 @@ export function acpToolKind(kind: unknown, rawInput?: Record<string, unknown>, t
 function mcpContentText(raw: unknown): string | undefined {
   if (!Array.isArray(raw)) return undefined;
   const parts: string[] = [];
-  for (const item of raw) {
-    if (typeof item === 'string' && item) {
-      parts.push(item);
+  for (const rawItem of raw) {
+    if (typeof rawItem === 'string' && rawItem) {
+      parts.push(rawItem);
       continue;
     }
-    if (!isRecord(item)) continue;
+    const item = agyRecord(rawItem);
+    if (!item) continue;
     if ((item.type === 'text' || item.type === undefined) && typeof item.text === 'string' && item.text) {
       parts.push(item.text);
     }
@@ -212,10 +214,11 @@ function mcpContentText(raw: unknown): string | undefined {
   return parts.length > 0 ? parts.join('\n') : undefined;
 }
 
-function rawOutputText(rawOutput: unknown): string | undefined {
-  if (typeof rawOutput === 'string') return rawOutput;
-  if (Array.isArray(rawOutput)) return mcpContentText(rawOutput);
-  if (!isRecord(rawOutput)) return undefined;
+function rawOutputText(rawOutputRaw: unknown): string | undefined {
+  if (typeof rawOutputRaw === 'string') return rawOutputRaw;
+  if (Array.isArray(rawOutputRaw)) return mcpContentText(rawOutputRaw);
+  const rawOutput = agyRecord(rawOutputRaw);
+  if (!rawOutput) return undefined;
   const direct = str(rawOutput.output) ?? str(rawOutput.text) ?? str(rawOutput.error);
   if (direct) return direct;
   const contentText = mcpContentText(rawOutput.content);
@@ -224,9 +227,10 @@ function rawOutputText(rawOutput: unknown): string | undefined {
     if (typeof rawOutput.result === 'string') return rawOutput.result;
     const nested = rawOutputText(rawOutput.result);
     if (nested) return nested;
-    if (isRecord(rawOutput.result) && Object.keys(rawOutput.result).length > 0) {
+    const resultRec = agyRecord(rawOutput.result);
+    if (resultRec && Object.keys(resultRec).length > 0) {
       try {
-        return JSON.stringify(rawOutput.result);
+        return JSON.stringify(resultRec);
       } catch {
         return undefined;
       }
@@ -247,8 +251,9 @@ function rawOutputText(rawOutput: unknown): string | undefined {
 export function acpToolOutputText(update: Record<string, unknown>): string | undefined {
   const texts: string[] = [];
   const content = Array.isArray(update.content) ? update.content as AcpToolCallContent[] : [];
-  for (const item of content) {
-    if (!isRecord(item) || item.type !== 'content') continue;
+  for (const rawItem of content) {
+    const item = agyRecord(rawItem);
+    if (!item || item.type !== 'content') continue;
     const text = acpText(item.content);
     if (text) texts.push(text);
   }
@@ -296,12 +301,13 @@ function addStructuredConversationId(candidate: unknown, out: Set<string>): void
   if (id && id.length <= 128 && !/\s/.test(id)) out.add(id);
 }
 
-function collectConversationIds(value: unknown, out: Set<string>): void {
-  if (Array.isArray(value)) {
-    for (const item of value) collectConversationIds(item, out);
+function collectConversationIds(rawValue: unknown, out: Set<string>): void {
+  if (Array.isArray(rawValue)) {
+    for (const item of rawValue) collectConversationIds(item, out);
     return;
   }
-  if (!isRecord(value)) return;
+  const value = agyRecord(rawValue);
+  if (!value) return;
   for (const [key, child] of Object.entries(value)) {
     if (/^conversation_?ids?$/i.test(key)) {
       if (Array.isArray(child)) {
@@ -376,8 +382,9 @@ export function acpToolContent(
   const out: Parameters<typeof import('../toolCard').buildToolContent>[0] = {};
   const toolKind = acpToolKind(update.kind, rawInput, str(update.title), updateName);
   const content = Array.isArray(update.content) ? update.content as AcpToolCallContent[] : [];
-  for (const item of content) {
-    if (!isRecord(item) || item.type !== 'diff') continue;
+  for (const rawItem of content) {
+    const item = agyRecord(rawItem);
+    if (!item || item.type !== 'diff') continue;
     const path = str(item.path);
     if (path) {
       out.diff = {
@@ -393,7 +400,7 @@ export function acpToolContent(
   const input = rawInput ?? {};
   const command = antigravityArg(input, 'CommandLine', 'command');
   if (command) out.command = command;
-  const rawOutput = isRecord(update.rawOutput) ? update.rawOutput : undefined;
+  const rawOutput = agyRecord(update.rawOutput);
   const exitCode = num(input.exitCode) ?? num(rawOutput?.exitCode) ?? num(rawOutput?.exit_code);
   if (exitCode !== undefined) out.exitCode = exitCode;
   if (typeof input.content === 'string' && !('old_string' in input)) out.changeKind = 'add';

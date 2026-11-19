@@ -90,7 +90,7 @@ describe('ClaudeAdapter 原生 steer · 前置闸口', () => {
   });
 
   it('★ 旧 CLI 无 msg_lifecycle_v1 → false（拿不到确认，不冒充已送达）', async () => {
-    const { session, adapter, as, frames } = makeAdapter();
+    const { adapter, as, frames } = makeAdapter();
     const promise = adapter.prompt('base');
     await Promise.resolve();
     await Promise.resolve();

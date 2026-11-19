@@ -10,8 +10,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { BrandHero, BrandSpinner } from '../brand';
 
-import type { RaceAdoptStrategy, RaceGroup, RacerRole } from '@shared/race';
+import type { RaceAdoptStrategy, RacerRole } from '@shared/race';
 import { RACER_ROLES } from '@shared/race';
+import { resolveRaceSurfaceActions, type RaceViewModel } from '@shared/raceViewModel';
 import { sliceInheritedHistory } from '@shared/raceContext';
 import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
@@ -31,9 +32,10 @@ import TuneEntryButton from './TuneEntryButton';
 
 const LETTER: Record<RacerRole, 'A' | 'B' | 'C'> = { racerA: 'A', racerB: 'B', racerC: 'C' };
 
-export default function JudgePanel({ race, readOnly = false }: { race: RaceGroup; readOnly?: boolean }): JSX.Element {
+export default function JudgePanel({ race, readOnly = false }: { race: RaceViewModel; readOnly?: boolean }): JSX.Element {
   const t = useT();
   const revokeAdopt = useRaceStore((s) => s.revokeAdopt);
+  const surface = resolveRaceSurfaceActions(race, { platform: 'desktop' });
   // 裁判回合可手动中止（中止后走错误横幅的「↻ 重试当前阶段」重跑）。
   const stopJudge = race.sessions.judge
     ? (): void => void useChatStore.getState().cancelSession(race.sessions.judge!)
@@ -45,7 +47,7 @@ export default function JudgePanel({ race, readOnly = false }: { race: RaceGroup
       <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col">
         {/* 前序参考条（含初审意见与选手方案入口）在无最终方案时同样必须可达。 */}
         <JudgingContextStrip race={race} />
-        {race.finalPlan ? (
+        {race.hasFinalPlan ? (
           <ReviewStep race={race} readOnly />
         ) : (
           <div className="shrink-0 rounded-2xl border border-line bg-bg-panel p-5 text-center text-[12px] text-ink-faint">
@@ -55,8 +57,8 @@ export default function JudgePanel({ race, readOnly = false }: { race: RaceGroup
       </div>
     );
   }
-  if (!race.adopt) return <AdoptStep race={race} />;
-  if (!race.finalPlan)
+  if (!race.adoptStrategy) return <AdoptStep race={race} />;
+  if (!race.hasFinalPlan)
     return (
       <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col">
         {/* 裁判出方案窗口：前序选手方案与初审意见收拢在顶部参考条，全高空间让给裁判泳道。 */}
@@ -64,7 +66,7 @@ export default function JudgePanel({ race, readOnly = false }: { race: RaceGroup
         <Working
           race={race}
           onStop={stopJudge}
-          onRevoke={race.preJudgeMode === 'auto' || race.preJudgeMode === 'designate' ? undefined : () => void revokeAdopt()}
+          onRevoke={surface.banner.showRevokeAdopt ? () => void revokeAdopt() : undefined}
         />
       </div>
     );
@@ -80,30 +82,31 @@ export default function JudgePanel({ race, readOnly = false }: { race: RaceGroup
  *  策略集按在场选手动态生成（剔除者退场：剔 B 后剩 A+C → 只列 A/C 策略）。
  *  AI 初审模式（suggest/auto）下：进入时先显示"AI 评审中"等待态，
  *  推荐产出后显示 banner（结论一行 + 展开/采纳/忽略；详情弹窗由 banner 自持）。 */
-function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
+function AdoptStep({ race }: { race: RaceViewModel }): JSX.Element {
   const t = useT();
   const modelLabel = useEngineModelLabel();
   const adopt = useRaceStore((s) => s.adopt);
   const openTune = useRaceStore((s) => s.openTune);
   const restartPlanning = useRaceStore((s) => s.restartPlanning);
-  const isPreJudging = useRaceStore((s) => !!s.preJudging[race.id]);
+  const isPreJudging = race.preJudgeReviewing;
   const [strategy, setStrategy] = useState<RaceAdoptStrategy | null>(null);
   const [comment, setComment] = useState('');
 
   const preJudge = race.preJudgeRecommendation;
-  const hasPreJudge = !!preJudge;
   // AI 初审推荐到达时自动选中推荐策略（用户可改）。
   useEffect(() => {
     if (preJudge && !strategy) setStrategy(preJudge.strategy);
   }, [preJudge, strategy]);
 
   // AI 初审评审中：显示等待态 + 3 行滚动区播放最新 streaming 输出（可观测性）。
-  const preJudgeActive = race.preJudgeMode && race.preJudgeMode !== 'off' && !hasPreJudge && !race.adopt;
+  const preJudgeActive = race.preJudgeReviewing;
   const preJudgeSessionId = race.sessions?.preJudge;
   const preJudgeTurnStart = useChatStore((s) =>
     preJudgeSessionId ? s.ui[preJudgeSessionId]?.turnStartedAt : undefined,
   );
-  const preJudgeSince = !race.interrupted ? (race.roleAt?.preJudge ?? preJudgeTurnStart ?? race.stageAt) : undefined;
+  const preJudgeSince = !race.interrupted
+    ? (race.roleViews.preJudge?.turnStartedAt ?? preJudgeTurnStart ?? race.stageAt)
+    : undefined;
   const preJudgeMeta = useChatStore((s) => s.sessions.find((m) => m.id === preJudgeSessionId));
   const preJudgeMessages = useChatStore((s) =>
     preJudgeSessionId ? s.ui[preJudgeSessionId]?.messages : undefined,
@@ -152,7 +155,7 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
     );
   }
 
-  const letters = RACER_ROLES.filter((r) => !!race.roles[r] && !race.eliminated?.includes(r)).map((r) => LETTER[r]);
+  const letters = RACER_ROLES.filter((r) => !!race.roles[r] && !race.eliminated.includes(r)).map((r) => LETTER[r]);
   const strategies: RaceAdoptStrategy[] = [
     ...letters.map((l) => `adopt${l}` as RaceAdoptStrategy),
     ...letters.map((l) => `prefer${l}` as RaceAdoptStrategy),
@@ -177,7 +180,7 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
 
       {/* AI 初审意见横幅（结论一行 + 详情 / 采纳 / 忽略；详情弹窗自持）。
           auto 模式下为只读过场（AI 已自动采纳，banner 仅展示推荐 + 查看理由）。 */}
-      {preJudge && <PreJudgeBanner preJudge={preJudge} actions={!isAutoMode} />}
+      {preJudge && <PreJudgeBanner preJudge={preJudge} detail={race.bodies?.preJudgeDetail} actions={!isAutoMode} />}
 
       <div className={`mb-3 grid gap-2 ${letters.length > 2 ? 'grid-cols-3' : 'grid-cols-2'}`}>
         {strategies.map((st) => (
@@ -243,9 +246,11 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
  *  少一处就能少一处漏接线。 */
 function PreJudgeBanner({
   preJudge,
+  detail,
   actions = false,
 }: {
-  preJudge: NonNullable<RaceGroup['preJudgeRecommendation']>;
+  preJudge: NonNullable<RaceViewModel['preJudgeRecommendation']>;
+  detail?: string;
   actions?: boolean;
 }): JSX.Element {
   const t = useT();
@@ -257,7 +262,7 @@ function PreJudgeBanner({
       <div className="mb-3 flex shrink-0 items-center gap-2 rounded-xl border border-accent/30 bg-accent-soft/50 px-3 py-2 text-[12px]">
         <span className="shrink-0 text-[13px]">⚡</span>
         <span className="min-w-0 flex-1 truncate text-ink-soft">
-          <span className="font-medium text-ink">{t('racePreJudgeRecommend')}：</span>
+          <span className="font-medium text-ink">{t('racePreJudgeRecommend')}{t('punctColon')}</span>
           {adoptStrategyLabel(t, preJudge.strategy)}
           {preJudge.summary && <span className="text-ink-faint"> · {preJudge.summary}</span>}
         </span>
@@ -291,7 +296,7 @@ function PreJudgeBanner({
       {zoom && (
         <ArtifactZoom
           title={t('racePreJudgeDetailTitle')}
-          text={preJudge.detail}
+          text={detail || preJudge.summary}
           onClose={() => setZoom(false)}
         />
       )}
@@ -301,23 +306,24 @@ function PreJudgeBanner({
 
 /** 已采纳后顶部单行参考条：把选手方案芯片、AI 初审结论摘要、全文放大与内联双栏对比
  *  收拢进同一条 max-w-3xl 轻质中性栏，释放下方主区给裁判泳道或最终方案。 */
-function JudgingContextStrip({ race }: { race: RaceGroup }): JSX.Element | null {
+function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | null {
   const t = useT();
   const [compareOpen, setCompareOpen] = useState(false);
   const [preJudgeZoom, setPreJudgeZoom] = useState(false);
   const [zoomRacerPlan, setZoomRacerPlan] = useState<{ letter: string; text: string } | null>(null);
 
-  const art = race.artifacts ?? {};
+  const art = race.bodies?.artifacts ?? {};
   const racers = (
     [
       { role: 'racerA' as const, letter: 'A', plan: art.planA, rebuttal: art.rebuttalA },
       { role: 'racerB' as const, letter: 'B', plan: art.planB, rebuttal: art.rebuttalB },
       { role: 'racerC' as const, letter: 'C', plan: art.planC, rebuttal: art.rebuttalC },
     ] as const
-  ).filter((r) => !!race.roles[r.role] && !race.eliminated?.includes(r.role));
+  ).filter((r) => !!race.roles[r.role] && !race.eliminated.includes(r.role));
   const planChips = racers.filter((r): r is (typeof racers)[number] & { plan: string } => Boolean(r.plan));
   const hasAnyArtifact = racers.some((r) => Boolean(r.plan || r.rebuttal));
   const preJudge = race.preJudgeRecommendation;
+  const preJudgeDetail = race.bodies?.preJudgeDetail;
   if (!hasAnyArtifact && !preJudge) return null;
 
   return (
@@ -344,7 +350,7 @@ function JudgingContextStrip({ race }: { race: RaceGroup }): JSX.Element | null 
         {preJudge && (
           <span className="min-w-0 flex-1 truncate text-ink-soft">
             <span className="mr-1 text-[12px]" aria-hidden>⚡</span>
-            <span className="font-medium text-ink">{t('racePreJudgeRecommend')}：</span>
+            <span className="font-medium text-ink">{t('racePreJudgeRecommend')}{t('punctColon')}</span>
             {adoptStrategyLabel(t, preJudge.strategy)}
             {preJudge.summary && <span className="text-ink-faint"> · {preJudge.summary}</span>}
           </span>
@@ -388,7 +394,7 @@ function JudgingContextStrip({ race }: { race: RaceGroup }): JSX.Element | null 
       {preJudgeZoom && preJudge && (
         <ArtifactZoom
           title={t('racePreJudgeDetailTitle')}
-          text={preJudge.detail}
+          text={preJudgeDetail || preJudge.summary}
           onClose={() => setPreJudgeZoom(false)}
         />
       )}
@@ -404,7 +410,7 @@ function JudgingContextStrip({ race }: { race: RaceGroup }): JSX.Element | null 
 }
 
 /** ④c 方案评审：批注修订循环 + 定稿。 */
-function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; stopJudge?: () => void; readOnly?: boolean }): JSX.Element {
+function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceViewModel; stopJudge?: () => void; readOnly?: boolean }): JSX.Element {
   const t = useT();
   const revise = useRaceStore((s) => s.revise);
   const finalize = useRaceStore((s) => s.finalize);
@@ -418,7 +424,9 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
   const [pending, setPending] = useState<'revise' | null>(null);
   const [seenVersion, setSeenVersion] = useState(race.finalPlanVersion);
   const [zoomed, setZoomed] = useState(false);
-  const error = useRaceStore((s) => (s.activeRaceId ? s.errors[s.activeRaceId] : undefined));
+  const error = race.error;
+  const finalPlanText = race.bodies?.finalPlan ?? '';
+  const annotations = race.bodies?.annotations ?? [];
   useEffect(() => {
     if (race.finalPlanVersion !== seenVersion) {
       setSeenVersion(race.finalPlanVersion);
@@ -432,12 +440,12 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
   if (pending) {
     return (
       <div className="flex min-h-0 flex-1 flex-col">
-        {race.annotations.length > 0 && (
+        {annotations.length > 0 && (
           <div className="mb-3 flex shrink-0 items-center justify-between gap-2 rounded-r-lg border-l-2 border-warn bg-bg-input px-3 py-2 text-[12px] text-ink-soft">
             <span className="min-w-0 truncate">
-              {t('raceRecentAnnotation', { note: race.annotations[race.annotations.length - 1] ?? '' })}
+              {t('raceRecentAnnotation', { note: annotations[annotations.length - 1] ?? '' })}
             </span>
-            {race.finalPlan && (
+            {finalPlanText && (
               <button
                 type="button"
                 onClick={() => setZoomed(true)}
@@ -449,10 +457,10 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
           </div>
         )}
         <Working race={race} revising onStop={stopJudge} />
-        {zoomed && race.finalPlan && (
+        {zoomed && finalPlanText && (
           <ArtifactZoom
             title={t('raceJudgePlanTitle', { v: race.finalPlanVersion })}
-            text={race.finalPlan}
+            text={finalPlanText}
             onClose={() => setZoomed(false)}
           />
         )}
@@ -470,8 +478,8 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
           <span className="rounded-md border border-line px-1.5 py-0.5 font-mono text-[10.5px] text-ink-faint">
             v{race.finalPlanVersion}
           </span>
-          {race.adopt && (
-            <span className="text-[11px] text-ink-faint">{t('raceStrategyLabel', { strategy: adoptStrategyLabel(t, race.adopt.strategy) })}</span>
+          {race.adoptStrategy && (
+            <span className="text-[11px] text-ink-faint">{t('raceStrategyLabel', { strategy: adoptStrategyLabel(t, race.adoptStrategy) })}</span>
           )}
           <Tip content={t('raceZoom')}>
           <button
@@ -484,21 +492,21 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
         </div>
         {/* 与选手方案预览同款 markdown 渲染（md-body），不展示原文 */}
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <MdRender text={race.finalPlan ?? ''} className="md-body text-[13px]" a={MdLink} />
+          <MdRender text={finalPlanText} className="md-body text-[13px]" a={MdLink} />
         </div>
       </div>
 
-      {zoomed && race.finalPlan && (
+      {zoomed && finalPlanText && (
         <ArtifactZoom
           title={t('raceJudgePlanTitle', { v: race.finalPlanVersion })}
-          text={race.finalPlan}
+          text={finalPlanText}
           onClose={() => setZoomed(false)}
         />
       )}
 
-      {race.annotations.length > 0 && (
+      {(race.lastAnnotation || race.annotationsCount > 0) && (
         <div className="mt-3 shrink-0 rounded-r-lg border-l-2 border-warn bg-bg-input px-3 py-2 text-[12px] text-ink-soft">
-          {t('raceRecentAnnotation', { note: race.annotations[race.annotations.length - 1] ?? '' })}
+          {t('raceRecentAnnotation', { note: race.lastAnnotation ?? '' })}
         </div>
       )}
 
@@ -556,7 +564,7 @@ function Working({
   onStop,
   onRevoke,
 }: {
-  race: RaceGroup;
+  race: RaceViewModel;
   revising?: boolean;
   onStop?: () => void;
   onRevoke?: () => void;
@@ -571,7 +579,7 @@ function Working({
   const subtitle = cfg
     ? `${ENGINE_LABELS[cfg.engine]} · ${modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel')}${cfg.effort ? ` · ${cfg.effort}` : ''}`
     : '';
-  const strategyName = race.adopt ? adoptStrategyLabel(t, race.adopt.strategy) : '';
+  const strategyName = race.adoptStrategy ? adoptStrategyLabel(t, race.adoptStrategy) : '';
   const badgeText = revising
     ? t('raceJudgeRevisingBadge')
     : race.preJudgeMode === 'auto'

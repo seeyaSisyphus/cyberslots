@@ -1,0 +1,319 @@
+import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
+import {
+  RACE_ROLES,
+  RACER_ROLES,
+  type RaceGroup,
+  type RaceRole,
+  type RaceRoleConfig,
+  type RaceRoleConfigs,
+  type RacerRole,
+} from '@shared/race';
+import {
+  raceCommandAllowed,
+  type RaceRuntimeState,
+  type RaceTransition,
+  type RaceTransitionResult,
+} from '@shared/raceReducer';
+import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
+import { log } from '../log/logger';
+import { automatedPromptBlockedDisplayText } from '../infra/automatedPromptGuard';
+import {
+  classifyChainFailure,
+  isSupersededError,
+} from './raceChainError';
+import type { RoleTurnRunner } from './RoleTurnRunner';
+import type { RaceSessionHost } from './RaceOrchestrator';
+import { L } from '../i18n';
+
+export interface RaceRoleSupportHost {
+  readonly groups: Map<string, RaceGroup>;
+  readonly host: RaceSessionHost;
+  readonly roleRunner: RoleTurnRunner;
+  touch(g: RaceGroup): void;
+  planKeyOf(r: RacerRole): 'planA' | 'planB' | 'planC';
+  rebutKeyOf(r: RacerRole): 'rebuttalA' | 'rebuttalB' | 'rebuttalC';
+  clearInterrupted(g: RaceGroup, emitStage?: boolean, persist?: boolean): boolean;
+  commitTransition(
+    g: RaceGroup,
+    transition: RaceTransition,
+    opts?: { persist?: boolean; emit?: boolean },
+  ): RaceTransitionResult;
+  runtimeOf(raceId: string): RaceRuntimeState;
+  isRoleSessionBusy(sessionId: string | undefined): boolean;
+  setRolePreparing(g: RaceGroup, role: RaceRole, active: boolean): void;
+  ensureRole(g: RaceGroup, role: Exclude<RaceRole, 'preJudge'>): Promise<string>;
+  racerStagePrompt(g: RaceGroup, r: RacerRole): string;
+  runRacerTurn(
+    g: RaceGroup,
+    role: RacerRole,
+    sessionId: string,
+    key: 'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC',
+    prompt: string,
+    attachments?: string[],
+  ): Promise<void>;
+  advanceIfChainDead(g: RaceGroup): void;
+  safe(raceId: string, fn: () => Promise<void>, lane?: RacerRole): Promise<void>;
+  runFuse(g: RaceGroup): Promise<void>;
+  runRevise(g: RaceGroup, annotation: string): Promise<void>;
+  resume(raceId: string): void;
+}
+
+/** 单角色引擎归一/校验 —— 建场 / 载入 / 更新三条入口的**单一真源**：
+ *  退役 id `omp-rpc` 归一为 `omp`；其余未知引擎显式拒绝（绝不猜、不静默跑错引擎）。 */
+export function normalizeRaceRoleConfig(role: RaceRole, cfg: RaceRoleConfig): RaceRoleConfig {
+  const engine = (cfg as { engine?: unknown }).engine;
+  if (engine === LEGACY_ENGINE_ID_OMP_RPC) {
+    log.warn('race', 'legacy omp-rpc engine normalized to omp', { role });
+    return { ...cfg, engine: 'omp' };
+  }
+  if (typeof engine !== 'string' || !Object.hasOwn(ENGINE_LABELS, engine)) {
+    throw new Error(
+      L(`未知引擎: ${String(engine)}（角色 ${role}）`, `Unknown engine: ${String(engine)} (role ${role})`),
+    );
+  }
+  return cfg;
+}
+
+/** 新赛马角色引擎闸口。 */
+export function normalizeRaceCreateRoles(roles: RaceRoleConfigs): RaceRoleConfigs {
+  const out = { ...roles };
+  const index = out as unknown as Record<string, RaceRoleConfig | undefined>;
+  for (const role of [...RACE_ROLES, 'preJudge'] as RaceRole[]) {
+    const cfg = index[role];
+    if (!cfg) continue;
+    index[role] = normalizeRaceRoleConfig(role, cfg);
+  }
+  return out;
+}
+
+/** 重试前调整角色配置（选手 A/B/C、裁判、执行者、审计）。 */
+export function applyRaceUpdateRole(ctx: RaceRoleSupportHost, raceId: string, role: RaceRole, cfg: RaceRoleConfig): void {
+  const g = ctx.groups.get(raceId);
+  if (!g || !raceCommandAllowed(g, { type: 'updateRole', role }).ok) return;
+  cfg = normalizeRaceRoleConfig(role, cfg);
+  const prevCfg = g.roles[role];
+  if (prevCfg) {
+    const locked = role === 'builder' && !!g.sessions.builder;
+    const engineSwitched = cfg.engine !== prevCfg.engine;
+    const mergedPreset =
+      role === 'builder'
+        ? locked
+          ? prevCfg.agentPreset
+          : sanitizeRaceRoleAgentPreset(
+              role,
+              cfg.engine,
+              cfg.agentPreset ?? (engineSwitched ? undefined : prevCfg.agentPreset),
+            )
+        : undefined;
+    cfg = { ...cfg, agentPreset: mergedPreset };
+  }
+  if (role === 'judge') return applyRaceUpdateJudge(ctx, g, cfg);
+  if (role === 'builder') return applyRaceUpdateBuilder(ctx, g, cfg);
+  if (role === 'auditor') return applyRaceUpdateAuditor(ctx, g, cfg);
+  if (!(RACER_ROLES as readonly string[]).includes(role)) return;
+  const racer = role as RacerRole;
+  const prev = g.roles[racer];
+  if (!prev || g.eliminated?.includes(racer)) return;
+  if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
+  const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
+  const prevSession = g.sessions[racer];
+  ctx.roleRunner.wakeRetryWait(raceId, racer);
+  const wasRunning = prevSession ? ctx.isRoleSessionBusy(prevSession) : false;
+  const racerStage = g.stage === 'planning' || g.stage === 'rebuttal';
+  if (respawn && !racerStage) ctx.roleRunner.abortRoleTurn(raceId, racer, 'retire-session');
+  ctx.commitTransition(g, {
+    type: 'role.updateConfig',
+    role: racer,
+    config: cfg,
+    invalidateStageArtifacts: racerStage,
+    retireSession: respawn && !racerStage,
+  });
+  if (!respawn && wasRunning) return;
+  if (racerStage) applyRaceRetryRacer(ctx, raceId, racer);
+}
+
+function applyRaceUpdateJudge(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: RaceRoleConfig): void {
+  const prev = g.roles.judge;
+  if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
+  const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
+  const judgeId = g.sessions.judge;
+  const running = judgeId ? ctx.isRoleSessionBusy(judgeId) : false;
+  if (respawn && judgeId) {
+    ctx.roleRunner.abortRoleTurn(g.id, 'judge', 'retire-session');
+  }
+  ctx.commitTransition(g, { type: 'role.updateConfig', role: 'judge', config: cfg, retireSession: respawn });
+  if (g.stage !== 'judging') return;
+  if (!respawn && running) return;
+  if (g.adopt && !g.finalPlan) {
+    ctx.clearInterrupted(g, true);
+    void ctx.safe(g.id, () => ctx.runFuse(g));
+  } else if (g.finalPlan && g.annotations.length >= g.finalPlanVersion) {
+    ctx.clearInterrupted(g, true);
+    void ctx.safe(g.id, () => ctx.runRevise(g, g.annotations[g.annotations.length - 1]!));
+  }
+}
+
+function applyRaceUpdateBuilder(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: RaceRoleConfig): void {
+  const prev = g.roles.builder;
+  if (
+    prev.engine === cfg.engine &&
+    prev.modelId === cfg.modelId &&
+    prev.effort === cfg.effort &&
+    (prev.agentPreset ?? undefined) === (cfg.agentPreset ?? undefined)
+  ) {
+    return;
+  }
+  const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
+  ctx.commitTransition(g, { type: 'role.updateConfig', role: 'builder', config: cfg });
+  if (g.stage !== 'building' && g.stage !== 'repairing') return;
+  const builderId = g.sessions.builder;
+  const running = ctx.isRoleSessionBusy(builderId);
+  if (!respawn && running) return;
+  if (ctx.runtimeOf(g.id).resuming) return;
+  if (Object.entries(g.sessions).some(([r, sid]) => r !== 'builder' && ctx.isRoleSessionBusy(sid))) return;
+  if (respawn && builderId) {
+    ctx.roleRunner.abortRoleTurn(g.id, 'builder', 'retire-session');
+  }
+  ctx.resume(g.id);
+}
+
+function applyRaceUpdateAuditor(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: RaceRoleConfig): void {
+  const prev = g.roles.auditor;
+  if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
+  const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
+  ctx.commitTransition(g, { type: 'role.updateConfig', role: 'auditor', config: cfg });
+  if (g.stage !== 'auditing' && g.stage !== 'repairing') return;
+  const auditorId = g.sessions.auditor;
+  const preparing = Boolean(g.preparingRoles?.includes('auditor'));
+  const running = ctx.isRoleSessionBusy(auditorId) || preparing;
+  if (!respawn && running) return;
+  if (ctx.runtimeOf(g.id).resuming) return;
+  if (Object.entries(g.sessions).some(([r, sid]) => r !== 'auditor' && ctx.isRoleSessionBusy(sid))) {
+    if (respawn && !running && auditorId) {
+      ctx.roleRunner.abortRoleTurn(g.id, 'auditor', 'retire-session', { cancelHost: false });
+      ctx.touch(g);
+    }
+    return;
+  }
+  if (respawn && auditorId) {
+    ctx.roleRunner.abortRoleTurn(g.id, 'auditor', 'retire-session');
+  }
+  if (preparing) {
+    ctx.commitTransition(g, { type: 'runtime.bumpGeneration' }, { persist: false, emit: false });
+    ctx.setRolePreparing(g, 'auditor', false);
+  }
+  ctx.resume(g.id);
+}
+
+/** 单选手重试：只补跑该选手当前阶段回合。 */
+export function applyRaceRetryRacer(ctx: RaceRoleSupportHost, raceId: string, role: RaceRole): void {
+  const g = ctx.groups.get(raceId);
+  if (!g || !raceCommandAllowed(g, { type: 'retryRacer', role }).ok) return;
+  if (!(RACER_ROLES as readonly string[]).includes(role)) return;
+  const racer = role as RacerRole;
+  if (!g.roles[racer] || g.eliminated?.includes(racer)) return;
+  const key = g.stage === 'planning' ? ctx.planKeyOf(racer) : ctx.rebutKeyOf(racer);
+  if (g.artifacts?.[key]) return;
+  if (ctx.runtimeOf(raceId).retryingRoles.includes(racer)) return;
+  ctx.commitTransition(g, { type: 'runtime.setRetrying', role: racer, active: true }, { persist: false, emit: false });
+  if (g.sessions[racer]) {
+    ctx.roleRunner.abortRoleTurn(raceId, racer, 'retire-session');
+  }
+  ctx.clearInterrupted(g);
+  void ctx
+    .safe(
+      raceId,
+      async () => {
+        const sessionId = await ctx.ensureRole(g, racer);
+        await ctx.runRacerTurn(g, racer, sessionId, key, ctx.racerStagePrompt(g, racer), g.stage === 'planning' ? g.attachments : undefined);
+        ctx.advanceIfChainDead(g);
+      },
+      racer,
+    )
+    .finally(() => {
+      const cur = ctx.groups.get(raceId);
+      if (cur) ctx.commitTransition(cur, { type: 'runtime.setRetrying', role: racer, active: false }, { persist: false, emit: false });
+    });
+}
+
+export async function applyRaceSendSteering(
+  ctx: RaceRoleSupportHost,
+  raceId: string,
+  sessionId: string,
+  text: string,
+  attachments: string[] = [],
+): Promise<{ delivery: 'steered' }> {
+  const g = ctx.groups.get(raceId);
+  if (!g) throw new Error('race_not_found');
+  const role =
+    g.stage === 'building' || g.stage === 'repairing'
+      ? 'builder'
+      : g.stage === 'auditing'
+        ? 'auditor'
+        : undefined;
+  if (!role || g.interrupted || g.sessions[role] !== sessionId || !ctx.roleRunner.hasPendingTurnForSession(raceId, role, sessionId)) {
+    throw new Error('race_not_steerable');
+  }
+  if (!text.trim() && attachments.length === 0) throw new Error('race_empty_steering');
+  const accepted = await ctx.host.steer?.(sessionId, text.trim(), attachments);
+  if (!accepted) throw new Error('race_steer_unsupported');
+  log.info('race', 'steering delivered', { raceId, sessionId, chars: text.length, attachments: attachments.length });
+  return { delivery: 'steered' };
+}
+
+export function handleRaceChainFailure(
+  ctx: RaceRoleSupportHost,
+  raceId: string,
+  err: unknown,
+  lane?: RacerRole,
+): void {
+  if (lane && ctx.runtimeOf(raceId).chainActive) {
+    log.warn('race', 'lane retry failed while stage chain alive', { raceId, role: lane }, err);
+    return;
+  }
+  const cur = ctx.groups.get(raceId);
+  if (cur) {
+    ctx.commitTransition(cur, { type: 'runtime.setChainActive', active: false }, { persist: false, emit: false });
+  }
+  const message = (err instanceof Error ? err.message : String(err)).trim();
+  if (isSupersededError(err)) return;
+  const kind = classifyChainFailure(err);
+  if (kind === 'user-abort') {
+    log.warn('race', 'stage chain stopped by user', { raceId }, err);
+    const g = ctx.groups.get(raceId);
+    if (g) {
+      ctx.commitTransition(g, { type: 'halt.markInterrupted', message });
+    } else {
+      ctx.host.emit(raceId, { type: 'race.error', message });
+    }
+    return;
+  }
+  if (kind === 'builder-rejected-all') {
+    log.warn('race', 'repair stopped for manual review', { raceId }, err);
+    const g = ctx.groups.get(raceId);
+    if (g) {
+      ctx.commitTransition(g, { type: 'halt.markInterrupted', message });
+    } else {
+      ctx.host.emit(raceId, { type: 'race.error', message });
+    }
+    return;
+  }
+  if (kind === 'audit-stalled') {
+    log.warn('race', 'audit stalled for manual review', { raceId }, err);
+    const g = ctx.groups.get(raceId);
+    if (g) {
+      ctx.commitTransition(g, { type: 'halt.markInterrupted', message });
+    } else {
+      ctx.host.emit(raceId, { type: 'race.error', message });
+    }
+    return;
+  }
+  log.error('race', 'stage chain failed', { raceId }, err);
+  const g = ctx.groups.get(raceId);
+  const errText = kind === 'automated-blocked' ? automatedPromptBlockedDisplayText(message) : message;
+  if (g) {
+    ctx.commitTransition(g, { type: 'halt.markInterrupted', message: errText });
+  } else {
+    ctx.host.emit(raceId, { type: 'race.error', message: errText });
+  }
+}

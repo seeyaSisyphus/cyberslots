@@ -1,17 +1,17 @@
 import type { PermissionOptionView } from '@shared/types';
 import { cleanGoalObjective } from '@shared/goal';
 import { L } from '../../i18n';
-import { asRecord } from './kapCommon';
+import { kapRecord } from './dialect/wireParse';
 
 type Json = Record<string, unknown>;
 
 export function planReviewChoices(raw: unknown): { options: PermissionOptionView[]; labels: Map<string, string> } | undefined {
-  const display = asRecord(raw);
+  const display = kapRecord(raw);
   if (!display || display.kind !== 'plan_review' || !Array.isArray(display.options)) return undefined;
   const options: PermissionOptionView[] = [];
   const labels = new Map<string, string>();
   display.options.forEach((entry, index) => {
-    const option = asRecord(entry);
+    const option = kapRecord(entry);
     const label = typeof option?.label === 'string' ? option.label : '';
     if (!label.trim()) return;
     const optionId = `plan:${index}`;

@@ -31,6 +31,7 @@
 import type { SubagentRole } from '@shared/types';
 import { BUILTIN_SUBAGENT_ROLES } from '@shared/subagentPresets';
 import { log } from '../../log/logger';
+import { parseOpencodePlainJsonObject } from './dialect/wireParse';
 
 export interface OpencodeSubagentConfig {
   content: string;
@@ -185,12 +186,7 @@ function parseContentObject(text: string | undefined): Record<string, unknown> |
   if (text === undefined) return undefined;
   const trimmed = text.trim();
   if (!trimmed) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    return isPlainObject(parsed) ? parsed : 'invalid';
-  } catch {
-    return 'invalid';
-  }
+  return parseOpencodePlainJsonObject(trimmed);
 }
 
 /**

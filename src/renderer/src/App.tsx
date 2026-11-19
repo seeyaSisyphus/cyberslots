@@ -6,7 +6,7 @@ import { SIDEBAR_WIDTH_DEFAULT, useSidebarLayoutStore } from './store/sidebarLay
 import { useRaceStore } from './store/raceStore';
 import { useNotificationStore } from './store/notificationStore';
 import type { ResolvedMode, ThemeMode } from '@shared/types';
-import { raceAwaitingDecision, raceHostArchived } from '@shared/race';
+import { isRaceViewModelHostArchived } from '@shared/raceViewModel';
 import { useT } from './i18n';
 import Sidebar from './components/Sidebar';
 import { BrandHero, BrandMark } from './components/brand';
@@ -70,7 +70,7 @@ function useTaskbarBadge(): void {
       sessions.filter(
         (m) => !m.archived && !m.raceId && !m.sidechat && m.derivedKind !== 'xagent' && (m.status === 'awaiting' || m.status === 'error'),
       ).length +
-      Object.values(races).filter((g) => raceAwaitingDecision(g) && !raceHostArchived(g, archivedIds)).length;
+      Object.values(races).filter((g) => g.awaitingDecision && !isRaceViewModelHostArchived(g, archivedIds)).length;
     if (count === 0) {
       void window.cyberslots.badgeSet(null, '');
       return;

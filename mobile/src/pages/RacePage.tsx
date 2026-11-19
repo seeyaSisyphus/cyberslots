@@ -27,17 +27,23 @@ import RaceDecisionCard from '../components/RaceDecisionCard';
 import { RaceRoleElapsed } from '../components/RaceRoleElapsed';
 import RaceStatsCard from '../components/RaceStatsCard';
 import RaceTuneSheet from '../components/RaceTuneSheet';
-import { artifactRoleOf, auditSummaryFallback, buildMobileRaceArtifactSelection, mobileMemberStatus, mobileRaceRolesForStage, mobileRoleDisplayText } from '../components/RaceStatusPill';
-import { RACE_STAGE_ORDER, isTerminalStage, tuneableRolesForStage } from '@shared/race';
+import { artifactRoleOf, auditSummaryFallback, buildMobileRaceArtifactSelection, mobileRoleDisplayText } from '../components/RaceStatusPill';
+import { RACE_STAGE_ORDER, isTerminalStage, type RaceRole, type RaceStage } from '@shared/race';
+import type { RaceMemberStatus } from '@shared/raceMemberStatus';
 import { raceCircuitRank, resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
+import {
+  pitRolesForStageView,
+  resolveRaceAdoptRacer,
+  resolveRaceSurfaceActions,
+} from '@shared/raceViewModel';
 import { fmtCost, fmtTokens } from '@shared/format';
-import type { RemoteRaceArtifactKind, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
+import type { RemoteRaceArtifactKind } from '../rpc/protocol';
 
 /** 阶段轨道节点 = 共享阶段序去掉 `config`（未开跑的配置态不占赛道节点）。
  *  顺序唯一真源在 @shared/race 的 RACE_STAGE_ORDER，端内不再重定义。 */
-const STAGE_ORDER: RemoteRaceStage[] = RACE_STAGE_ORDER.filter((stage) => stage !== 'config');
+const STAGE_ORDER: RaceStage[] = RACE_STAGE_ORDER.filter((stage) => stage !== 'config');
 
-const ROLE_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
+const ROLE_KEYS: Record<RaceRole, MobileMsgKey> = {
   racerA: 'raceRoleRacerA',
   racerB: 'raceRoleRacerB',
   racerC: 'raceRoleRacerC',
@@ -56,7 +62,7 @@ const STRATEGY_KEYS: Record<string, MobileMsgKey> = {
   preferC: 'raceAdoptPreferC',
 };
 
-const STAGE_KEYS: Record<RemoteRaceStage, MobileMsgKey> = {
+const STAGE_KEYS: Record<RaceStage, MobileMsgKey> = {
   config: 'raceStageConfig',
   planning: 'raceStagePlanning',
   rebuttal: 'raceStageRebuttal',
@@ -68,17 +74,7 @@ const STAGE_KEYS: Record<RemoteRaceStage, MobileMsgKey> = {
 };
 
 /** race 尚未同步时的 roles 兜底（hook 需要无条件执行，缺省态退化为空数组）。 */
-const EMPTY_ROLES: ReturnType<typeof mobileRaceRolesForStage> = [];
-
-function laneStatus(
-  view: { finished: boolean; active: boolean; status?: string },
-  hasSession: boolean,
-  interrupted?: boolean,
-): 'running' | 'finished' | 'stopped' | 'waiting' {
-  return mobileMemberStatus(view as never, hasSession, interrupted);
-}
-
-const RACER_LETTER: Partial<Record<RemoteRaceRole, 'A' | 'B' | 'C'>> = { racerA: 'A', racerB: 'B', racerC: 'C' };
+const EMPTY_ROLES: RaceRole[] = [];
 
 /** ✂ 剔除选手：二段确认（武装 3s 自动复位，同桌面 EliminateButton 交互）。
  *  剔除不可逆，由父级保证仅在允许窗口内渲染。 */
@@ -201,7 +197,7 @@ function RacerEngineBadge({
 export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
-  const races = useRemoteStore((s) => s.races ?? []);
+  const race = useRemoteStore((s) => s.raceViewModels?.[raceId]);
   const racesLoaded = useRemoteStore((s) => s.racesLoaded);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
   const loadRace = useRemoteStore((s) => s.loadRace);
@@ -224,15 +220,15 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   useEffect(() => {
     if (!sessionsLoaded) void refreshSessions();
   }, [sessionsLoaded, refreshSessions]);
-  const [laneRole, setLaneRole] = useState<RemoteRaceRole | null>(null);
+  const [laneRole, setLaneRole] = useState<RaceRole | null>(null);
   const [artifactKind, setArtifactKind] = useState<RemoteRaceArtifactKind | null>(null);
   const [artifactTitle, setArtifactTitle] = useState('');
   const [tuneOpen, setTuneOpen] = useState(false);
   // 从角色卡/执行过程抽屉进入时预聚焦该角色（RaceTuneSheet focusRole）；
   // 顶栏总控为全角色（可提前配置后续环节）。
-  const [tuneRole, setTuneRole] = useState<RemoteRaceRole | null>(null);
+  const [tuneRole, setTuneRole] = useState<RaceRole | null>(null);
   const [tuneOverall, setTuneOverall] = useState(false);
-  const openTuneFor = (role?: RemoteRaceRole): void => {
+  const openTuneFor = (role?: RaceRole): void => {
     setTuneRole(role ?? null);
     setTuneOverall(false);
     setTuneOpen(true);
@@ -251,10 +247,9 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   // 换一场赛马或错误内容变化时自动复位。
   const [errorDismissed, setErrorDismissed] = useState(false);
 
-  const race = useMemo(() => races.find((r) => r.id === raceId), [races, raceId]);
   useEffect(() => {
     setErrorDismissed(false);
-  }, [raceId, race?.error]);
+  }, [raceId, race?.error, race?.updatedAt]);
   // 顶栏中止二段确认：点击进入 3s 武装态，再次点击执行中止；3s 未确认自动复位。
   const [stopArmed, setStopArmed] = useState(false);
   useEffect(() => {
@@ -269,14 +264,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     () => (race?.parentSessionId ? sessions.find((s) => s.id === race.parentSessionId) : undefined),
     [sessions, race?.parentSessionId],
   );
-  const adoptedRacer = useMemo<RemoteRaceRole | null>(() => {
-    const strat = race?.adoptStrategy;
-    if (!strat) return null;
-    if (strat === 'adoptA' || strat === 'preferA') return 'racerA';
-    if (strat === 'adoptB' || strat === 'preferB') return 'racerB';
-    if (strat === 'adoptC' || strat === 'preferC') return 'racerC';
-    return null;
-  }, [race?.adoptStrategy]);
+  const adoptedRacer = useMemo(() => resolveRaceAdoptRacer(race), [race]);
 
 
   // 产物分组：每个选手独占一行（包含该选手的方案和反驳），交付产物（最终方案/审计）独立一行。
@@ -288,7 +276,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
       engine?: string;
       modelId?: string;
     };
-    const racerRows: { role: RemoteRaceRole; letter: 'A' | 'B' | 'C'; chips: ChipItem[] }[] = [];
+    const racerRows: { role: RaceRole; letter: 'A' | 'B' | 'C'; chips: ChipItem[] }[] = [];
 
     for (const letter of ['A', 'B', 'C'] as const) {
       const role = `racer${letter}` as const;
@@ -411,7 +399,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
 
   // race 派生值：相关 hook 必须在 early return 之前无条件执行（React Hook 规则，否则 race 从
   // 有到无会切换 hook 数量触发 React #310）；race 缺省时退化为空/空串，渲染分支里不会被用到。
-  const roles = race ? mobileRaceRolesForStage(race, race.stage) : EMPTY_ROLES;
+  const roles = race ? pitRolesForStageView(race, race.stage) : EMPTY_ROLES;
   const racerRoles = useMemo(
     () => roles.filter((r) => r === 'racerA' || r === 'racerB' || r === 'racerC'),
     [roles],
@@ -427,6 +415,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     [roles, race?.stage, race?.preJudgeRecommendation],
   );
   const hasRacerC = Boolean(race?.roles.racerC);
+  const surface = race ? resolveRaceSurfaceActions(race, { platform: 'mobile', errorDismissed }) : null;
 
   if (!race) {
     // 尚未成功同步过 race.list：优先显示加载态并继续轮询，而不是直接
@@ -467,13 +456,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
       </div>
     );
   }
-  // 进度秩（已到达语义）：repairing 视作已到审计段 —— 修复意味着审计跑过并判了 FAIL。
-  const currentIdx = raceCircuitRank(race.stage);
-  // 进度线画到「当前节点」而非「已达秩」：修复回环中审计节点已到达（秩 4），
-  // 但当前节点回到执行（秩 3），线不该越过执行（与桌面 RaceCircuit 连线同口径）。
-  const fillIdx = race.stage === 'repairing' ? raceCircuitRank('building') : currentIdx;
+  // 进度秩（已到达语义）：权威预计算在 RaceViewModel。
+  const currentIdx = race.circuitRank;
+  const fillIdx = race.fillRank;
 
-  const stageShortLabel = (stage: RemoteRaceStage): string => {
+  const stageShortLabel = (stage: RaceStage): string => {
     switch (stage) {
       case 'planning':
         return hasRacerC ? t('raceStageShortPlanningThree') : t('raceStageShortPlanning');
@@ -491,8 +478,6 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         return t(STAGE_KEYS[stage]);
     }
   };
-  // 在场选手数（剔除按钮的「剩余 ≥2」铁规门槛，服务端另有硬校验）。
-  const activeRacers = (['racerA', 'racerB', 'racerC'] as const).filter((r) => race.roles[r] && !race.eliminated?.includes(r)).length;
   const goBack = (): void => {
     if (parentSession) {
       location.hash = `#session/${parentSession.id}`;
@@ -503,12 +488,12 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
 
   // 单角色停止 / 重试（与顶栏「中止」= 整场 aborted 严格解耦）：
   // 角色卡与执行过程抽屉共用同一对动作，避免两处各写一套判定。
-  const stopRoleTurn = (role: RemoteRaceRole): void => {
+  const stopRoleTurn = (role: RaceRole): void => {
     void stopRaceRole(race.id, role).then((ok) => {
       if (!ok) showToast(t('raceDecisionError'));
     });
   };
-  const retryRoleTurn = (role: RemoteRaceRole): void => {
+  const retryRoleTurn = (role: RaceRole): void => {
     const isRacer = role === 'racerA' || role === 'racerB' || role === 'racerC';
     if (isRacer) {
       void retryRacer(race.id, role).then((ok) => {
@@ -572,7 +557,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         </h1>
         {/* 整场总控（契约 350 全局档）：全角色一次可调，允许提前配置后续环节。
             与桌面顶栏同位——中止/继续左侧，两者都是顶栏操作区。 */}
-        {!isTerminalStage(race.stage) && (
+        {surface?.topbar.canTuneOverall && (
           <button
             type="button"
             onClick={openTuneOverall}
@@ -583,7 +568,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
             <SlidersHorizontal size={15} />
           </button>
         )}
-        {!isTerminalStage(race.stage) && (
+        {surface?.topbar.canStopRace && (
           <button
             type="button"
             onClick={() => {
@@ -591,7 +576,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 setStopArmed(false);
                 setErrorDismissed(false);
                 void resumeRace(race.id).then(() => {
-                  const latest = useRemoteStore.getState().races?.find((r) => r.id === race.id);
+                  const latest = useRemoteStore.getState().raceViewModels?.[race.id];
                   if (!latest || !latest.interrupted) showToast(t('racePageResume'));
                 });
               } else if (stopArmed) {
@@ -753,9 +738,8 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
           </div>
         </div>
 
-        {/* 错误横幅（与桌面 RaceView 同语义）：错误正文 + 按窗口给「重选策略 /
-            调整选手 / 重试当前阶段」；✕ 仅隐藏提示，恢复运行后投影自动清场。 */}
-        {race.error && !errorDismissed && (
+        {/* 错误横幅（动作裁决由 resolveRaceSurfaceActions 统一收口）：✕ 仅隐藏提示。 */}
+        {surface?.banner.showError && race.error && (
           <div
             className="mb-3 rounded-2xl px-3 py-2.5"
             style={{
@@ -780,8 +764,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
             </div>
             {!isTerminalStage(race.stage) && (
               <div className="mt-2 flex gap-1.5">
-                {/* 裁判出方案前被中止/报错 → 可反悔回选策略关口（而非按原策略重跑） */}
-                {race.stage === 'judging' && race.adoptStrategy && !race.hasFinalPlan && (
+                {surface.banner.showRevokeAdopt && (
                   <button
                     type="button"
                     onClick={() =>
@@ -795,20 +778,22 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                     <Undo2 size={12} /> {t('raceRevokeAdopt')}
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => openTuneFor()}
-                  className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98]"
-                  style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
-                >
-                  <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
-                </button>
+                {surface.banner.showTuneStage && (
+                  <button
+                    type="button"
+                    onClick={() => openTuneFor()}
+                    className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98]"
+                    style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
+                  >
+                    <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
                     setErrorDismissed(false);
                     void resumeRace(race.id).then(() => {
-                      const latest = useRemoteStore.getState().races?.find((r) => r.id === race.id);
+                      const latest = useRemoteStore.getState().raceViewModels?.[race.id];
                       if (!latest || !latest.interrupted) showToast(t('racePageResume'));
                     });
                   }}
@@ -822,18 +807,8 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
           </div>
         )}
 
-        {/* 干净重启打断态（interrupted 且无 error）的「调整角色」入口：错误横幅的
-            入口门在 `race.error` 上，重启后 error 为空 → 够不着，只能沿用原角色
-            重跑（2026-10-05 用户报障：审计阶段被打断后换不了审计员）。门 =
-            `有可调角色 && interrupted && (!error || errorDismissed)`，单一真源
-            tuneableRolesForStage（与 RaceTuneSheet 可调集合、编排器 updateRole 同
-            口径）覆盖全部环节；与桌面 RaceView 打断横幅同门。错误横幅可见时本横幅
-            让位（`!error`），被用户 ✕ 关掉后由本横幅接管（`errorDismissed`）—— 否则
-            dismiss 后错误横幅与本横幅同时隐藏，换角色入口全灭（与桌面 dismiss 后
-            打断横幅接管的行为对齐）。健康运行中（未打断）不显示，避免误杀在飞回合。 */}
-        {tuneableRolesForStage(race.stage, race.eliminated).length > 0 &&
-          race.interrupted &&
-          (!race.error || errorDismissed) && (
+        {/* 打断横幅（错误横幅关闭或无错误时由 resolveRaceSurfaceActions 裁决展示）。 */}
+        {surface?.banner.showHalted && surface.banner.showTuneStage && (
           <div
             className="mb-3 flex items-center gap-2 rounded-2xl px-3 py-2"
             style={{
@@ -870,13 +845,15 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
           >
             <div className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 font-medium text-ink">
-                <span>{race.delivered ? '✓' : '—'}</span>
+                <span>{race.outcomeKind === 'delivered' || race.outcomeKind === 'overridden' || race.delivered ? '✓' : '—'}</span>
                 <span>
-                  {race.delivered
-                    ? race.auditOverridden
-                      ? t('raceSummaryDoneOverridden')
-                      : t('raceSummaryDoneTitle')
-                    : t('raceSummaryUndelivered')}
+                  {race.outcomeKind === 'overridden' || race.auditOverridden
+                    ? t('raceSummaryDoneOverridden')
+                    : race.outcomeKind === 'delivered' || race.delivered
+                      ? t('raceSummaryDoneTitle')
+                      : race.outcomeKind === 'undelivered'
+                        ? t('raceSummaryUndelivered')
+                        : t('racePageDoneEnded')}
                 </span>
               </span>
               {race.adoptStrategy && (
@@ -905,8 +882,8 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
               {racerRoles.map((role) => {
                 const view = race.roleViews[role];
                 const cfg = race.roles[role];
-                const hasSession = !!race.sessions[role];
-                const status = isTerminalStage(race.stage) && hasSession && !view?.failed ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession, race.interrupted);
+                const hasSession = view?.hasSession ?? Boolean(race.sessions[role]);
+                const status: RaceMemberStatus = view?.memberStatus ?? (hasSession ? 'stopped' : 'waiting');
                 const displayStatus = resolveRaceRoleDisplayStatus({
                   role,
                   stage: race.stage,
@@ -914,20 +891,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                   status,
                 });
                 const statusText = mobileRoleDisplayText(t, displayStatus);
-                const letter = RACER_LETTER[role];
-                const eliminateWindow = race.stage === 'planning' || race.stage === 'rebuttal' || (race.stage === 'judging' && !race.adoptStrategy);
-                const canEliminate = !!letter && eliminateWindow && activeRacers > 2;
-                const stageArtifactKey =
-                  race.stage === 'planning' && letter
-                    ? (`plan${letter}` as const)
-                    : race.stage === 'rebuttal' && letter
-                      ? (`rebuttal${letter}` as const)
-                      : null;
-                const canRetry =
-                  !!letter && stageArtifactKey !== null && !race.artifacts?.[stageArtifactKey] && (status === 'stopped' || view?.status === 'error');
-                const canStop = status === 'running' && hasSession;
-                // 打断态由页面级横幅独占 ⚙（契约 352 单一入口），卡面让位。
-                const canTune = !race.interrupted && tuneableRolesForStage(race.stage, race.eliminated).includes(role);
+                const laneActions = surface?.laneHeader[role];
+                const canEliminate = laneActions?.showEliminate ?? false;
+                const canRetry = laneActions?.showRetry ?? false;
+                const canStop = laneActions?.showStop ?? false;
+                const canTune = laneActions?.showTune ?? false;
                 const isWinner = adoptedRacer === role;
 
                 return (
@@ -1046,8 +1014,8 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
               {executionRoles.map((role) => {
                 const view = race.roleViews[role];
                 const cfg = race.roles[role];
-                const hasSession = !!race.sessions[role];
-                const status = isTerminalStage(race.stage) && hasSession && !view?.failed ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession, race.interrupted);
+                const hasSession = view?.hasSession ?? Boolean(race.sessions[role]);
+                const status: RaceMemberStatus = view?.memberStatus ?? (hasSession ? 'stopped' : 'waiting');
                 const displayStatus = resolveRaceRoleDisplayStatus({
                   role,
                   stage: race.stage,
@@ -1055,11 +1023,10 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                   status,
                 });
                 const statusText = mobileRoleDisplayText(t, displayStatus);
-                const canStop = status === 'running' && hasSession;
-                // 非选手角色没有单角色补跑通道：停止后统一走「重试当前阶段」（resume）。
-                const canRetry = status === 'stopped';
-                // 打断态由页面级横幅独占 ⚙（契约 352 单一入口），卡面让位。
-                const canTune = !race.interrupted && tuneableRolesForStage(race.stage, race.eliminated).includes(role);
+                const laneActions = surface?.laneHeader[role];
+                const canStop = laneActions?.showStop ?? false;
+                const canRetry = laneActions?.showRetry ?? false;
+                const canTune = laneActions?.showTune ?? false;
                 return (
                   <div
                     key={role}

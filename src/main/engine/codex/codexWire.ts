@@ -28,6 +28,7 @@ import {
   extractCodexUserMessageText,
   mapCodexItemStatus,
 } from './dialect';
+import { parseCodexJsonLineOrUndefined } from './dialect/wireParse';
 import { errorMessage } from './rpc';
 
 export type CodexJson = Record<string, unknown>;
@@ -257,13 +258,8 @@ export function hasClaimableNewTask(text: string): boolean {
   for (const line of text.split('\n')) {
     if (!line || line.charCodeAt(0) !== 0x7b) continue;
     if (!line.includes('Message Type: NEW_TASK')) continue;
-    let rec: unknown;
-    try {
-      rec = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (!isAgentMessageRecord(rec)) continue;
+    const rec = parseCodexJsonLineOrUndefined(line);
+    if (!rec || !isAgentMessageRecord(rec)) continue;
     return true;
   }
   return false;

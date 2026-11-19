@@ -205,7 +205,7 @@
 - **设计遗漏**：XAgent 派生会话只规划了「派生一个子会话」，没规划它与父会话的**工作区/隔离/信任继承边界** —— 隔离 worktree 父会话 `shared` 派发会被 `settings.workspaces` 拉回主仓、纯聊天父会话把自己的 scratch 目录当工作区、嵌套 `access:'worktree'` 从源仓 HEAD 起分支而非父检出、跨引擎派发丢失用户已信任状态、`forkFrom` 降级警告只落进随后销毁的隐藏子会话。
 - **纯 bug**：`absorbChanges` 未等待子会话 `scanTurnEnd` 扫描落定就吸纳；`delete` 用字面量路径比较残留会话；Mock Schema 压缩过程丢了 `sequence[].fail` 枚举。
 
-### 13.1 清单预算与 Schema 兼容（契约 605）
+### 13.1 清单预算与 Schema 兼容（契约 621）
 
 - **去重复 + 保约束（`src/main/browser/policy.ts`）**：抽出 `MOCK_SEQUENCE_STEP_PROPERTIES` 供 `sequence.items` 与顶层步骤字段共用，`sequence[].fail` 保留完整 `enum: [...MOCK_ABORT_REASONS]`；header map 收敛为 `HEADER_MAP_SCHEMA = { oneOf: [{ type:'object', additionalProperties: { type:'string' } }] }`，`batch.items` 改 `oneOf` + `urlPattern` 包裹，避免「无 `properties` 的裸 `object` / schema 型 `additionalProperties`」被 Gemini `convertMapToSchema` 判为非法。
 - **`emulate` Schema（`src/main/browser/emulateTool.ts`）**：`geolocation` / `userAgent` / `viewport` 从 `["object","null"]` / `["string","null"]` 改单字符串 `type`，`extraHttpHeaders` 用 `oneOf` 包裹；`reset` 用 `enum` 声明可重置项。运行时仍兼容旧的 `null` 写法。

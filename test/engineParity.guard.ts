@@ -1016,7 +1016,7 @@ export const RENDER_WINDOW_CONSUMERS: readonly RenderWindowConsumer[] = [
   { file: 'src/shared-ui/hooks/useLongBodyFold.ts', names: ['isLongSubagentBody'] },
   // 手机：窗口封装的步长别名、长正文折叠的判定口径、结果摘要复合判据。
   { file: 'mobile/src/components/TailWindow.tsx', names: ['SUBAGENT_TRANSCRIPT_WINDOW'] },
-  { file: 'mobile/src/components/TurnParts.tsx', names: ['shouldRenderSubagentResult'] },
+  { file: 'src/shared/taskCardViewModel.ts', names: ['shouldRenderSubagentResult'] },
   { file: 'mobile/src/components/SubagentTranscript.tsx', names: ['shouldRenderSubagentResult'] },
 ];
 
@@ -1048,7 +1048,7 @@ export function collectRenderWindowViolations(opts?: {
     }
     const imported = new Set<string>();
     // 多行 import 也要认（`[^}]*` 命中换行）：桌面端的 import 列表就是多行的。
-    const re = /import\s*(?:type\s*)?\{([^}]*)\}\s*from\s*'@shared\/subagentTranscript'/g;
+    const re = /import\s*(?:type\s*)?\{([^}]*)\}\s*from\s*'(?:@shared|\.)\/subagentTranscript'/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(src))) {
       for (const piece of m[1]!.split(',')) imported.add(piece.replace(/^\s*type\s+/, '').trim());

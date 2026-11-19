@@ -5,13 +5,15 @@
  * `bridgeMoveQueued`) 在 IPC 拒绝时必须回滚乐观写入并触发 `outboxLoad` 重同步；
  * 若在途中已收到更新的权威快照（`snapshotSeq` 已推进），不得用旧状态覆盖新快照。
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../log/logger', () => ({
   rlog: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+import type { OutboxMutationResult } from '@shared/ipc';
 import type { QueuedMessage } from '@shared/types';
+import { OutboxIpcTestDouble } from '../../../../test/helpers/outboxIpcTestDouble';
 import {
   applyOutboxSnapshot,
   bridgeEnqueue,
@@ -44,15 +46,21 @@ async function flushMicrotasks(): Promise<void> {
   for (let i = 0; i < 6; i += 1) await Promise.resolve();
 }
 
+let dbl: OutboxIpcTestDouble;
+
 describe('outboxBridge F10 · IPC 失败回滚与权威重同步', () => {
   beforeEach(() => {
     resetOutboxBridgeForTest();
+    dbl = new OutboxIpcTestDouble();
+    dbl.installOnWindow();
+  });
+
+  afterEach(() => {
+    dbl.dispose();
   });
 
   it('bridgeEnqueue IPC reject → 回滚乐观项并经 outboxLoad 追齐主进程', async () => {
-    const outboxEnqueue = vi.fn().mockRejectedValue(new Error('ipc lost'));
-    const outboxLoad = vi.fn().mockResolvedValue({});
-    Object.assign(window, { cyberslots: { mainOwnedOutbox: true, outboxEnqueue, outboxLoad } });
+    dbl.api.outboxEnqueue.mockRejectedValueOnce(new Error('ipc lost'));
 
     const st = createStore({});
     bridgeEnqueue(st.set, 's1', 'optimistic-msg', undefined, undefined, { id: 'q1' });
@@ -60,7 +68,7 @@ describe('outboxBridge F10 · IPC 失败回滚与权威重同步', () => {
 
     await flushMicrotasks();
     expect(st.get().queues.s1).toBeUndefined();
-    expect(outboxLoad).toHaveBeenCalledTimes(1);
+    expect(dbl.api.outboxLoad).toHaveBeenCalledTimes(1);
   });
 
   it('bridgeRemoveQueued / bridgeMoveQueued IPC reject → 先回滚再吸收 outboxLoad 权威状态', async () => {
@@ -68,12 +76,12 @@ describe('outboxBridge F10 · IPC 失败回滚与权威重同步', () => {
     const q2: QueuedMessage = { id: 'q2', text: 'second', createdAt: 2 };
     const authItem: QueuedMessage = { id: 'q-auth', text: 'authoritative', createdAt: 3 };
 
-    const outboxRemove = vi.fn().mockRejectedValue(new Error('remove fail'));
-    const outboxMove = vi.fn().mockRejectedValue(new Error('move fail'));
-    const outboxLoad = vi.fn().mockResolvedValueOnce({ s1: [q1, q2] }).mockResolvedValueOnce({ s1: [authItem] });
-    Object.assign(window, {
-      cyberslots: { mainOwnedOutbox: true, outboxRemove, outboxMove, outboxLoad },
-    });
+    dbl.seed('s1', [q1, q2]);
+    dbl.api.outboxRemove.mockRejectedValueOnce(new Error('remove fail'));
+    dbl.api.outboxMove.mockRejectedValueOnce(new Error('move fail'));
+    dbl.api.outboxLoad
+      .mockResolvedValueOnce({ s1: [q1, q2] })
+      .mockResolvedValueOnce({ s1: [authItem] });
 
     const st = createStore({ s1: [q1, q2] });
     bridgeRemoveQueued(st.set, 's1', 'q1');
@@ -88,15 +96,10 @@ describe('outboxBridge F10 · IPC 失败回滚与权威重同步', () => {
   });
 
   it('在途期间若已有更新权威快照抵达（snapshotSeq 变化），迟到 reject 与旧 outboxLoad 不覆盖新快照', async () => {
-    const enqDef = deferred<{ items: QueuedMessage[] }>();
+    const enqDef = deferred<OutboxMutationResult>();
     const loadDef = deferred<Record<string, QueuedMessage[]>>();
-    Object.assign(window, {
-      cyberslots: {
-        mainOwnedOutbox: true,
-        outboxEnqueue: vi.fn(() => enqDef.promise),
-        outboxLoad: vi.fn(() => loadDef.promise),
-      },
-    });
+    dbl.api.outboxEnqueue.mockImplementationOnce(() => enqDef.promise);
+    dbl.api.outboxLoad.mockImplementationOnce(() => loadDef.promise);
 
     const st = createStore({});
     bridgeEnqueue(st.set, 's1', 'optimistic', undefined, undefined, { id: 'q-opt' });

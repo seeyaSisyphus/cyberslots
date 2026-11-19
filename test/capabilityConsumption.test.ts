@@ -66,16 +66,18 @@ describe('Phase 5 · chatStore 不再发必败 IPC', () => {
 
 describe('Phase 5 · 主进程类型化拒绝（不为 unsupported 冷启动引擎）', () => {
   const sm = read('src/main/engine/SessionManager.ts');
+  const runtimeFacade = read('src/main/engine/session/sessionRuntimeFacadeHelpers.ts');
 
-  it('★ SessionManager.compact 的声明拒绝发生在 ensureRuntime 之前', () => {
-    // 窗口 3000：lazy 量词仍停在 compact **自己**的 `\n  }`（上界放宽不改变匹配结果，
-    // 只容纳方法内合法增长的注释/守卫 —— 2026-10-01 加入压缩在途互斥守卫后方法体
-    // 从 ~700 涨到 ~1478 字符，原 900 窗口会把首个 `\n  }` 排除在外而误报「未匹配」）。
-    const m = /async compact\(sessionId: string\): Promise<void> \{[\s\S]{0,3000}?\n  \}/.exec(sm);
-    expect(m, '未匹配到 compact 实现').toBeTruthy();
+  it('★ SessionManager.compact 委托给 compactSessionRuntime，且声明拒绝发生在 ensureRuntime 之前', () => {
+    const shell = /async compact\(sessionId: string\): Promise<void> \{[\s\S]{0,600}?\n  \}/.exec(sm);
+    expect(shell, '未匹配到 SessionManager.compact 委托壳').toBeTruthy();
+    expect(shell![0]).toContain('compactSessionRuntime(');
+
+    const m = /export async function compactSessionRuntime\([\s\S]{0,400}?\): Promise<void> \{[\s\S]{0,3000}?\n\}/.exec(runtimeFacade);
+    expect(m, '未匹配到 compactSessionRuntime 实现').toBeTruthy();
     const body = m![0];
     const declCheck = body.indexOf("capabilityOf(s.meta.engine, 'compact')");
-    const ensure = body.indexOf('await this.ensureRuntime(s)');
+    const ensure = body.indexOf('await deps.ensureRuntime(s)');
     expect(declCheck).toBeGreaterThan(0);
     expect(ensure).toBeGreaterThan(declCheck);
     // 仍保留实例兜底检查（版本门引擎可能构造期摘方法；facet 迁移后经 asCompactable 判定）。
@@ -84,8 +86,8 @@ describe('Phase 5 · 主进程类型化拒绝（不为 unsupported 冷启动引�
   });
 
   it('★ 拒绝是类型化错误（含引擎名与「不支持上下文压缩」），不是静默返回', () => {
-    // 窗口同上门槛（见上一条注释）：lazy 量词只到本方法自己的收尾 `}`。
-    const m = /async compact\(sessionId: string\): Promise<void> \{[\s\S]{0,3000}?\n  \}/.exec(sm);
+    const m = /export async function compactSessionRuntime\([\s\S]{0,400}?\): Promise<void> \{[\s\S]{0,3000}?\n\}/.exec(runtimeFacade);
+    expect(m, '未匹配到 compactSessionRuntime 实现').toBeTruthy();
     expect(m![0]).toMatch(/throw new Error\(L\(`引擎 \$\{s\.meta\.engine\} 不支持上下文压缩`/);
   });
 });

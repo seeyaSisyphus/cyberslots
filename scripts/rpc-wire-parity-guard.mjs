@@ -18,8 +18,8 @@
  * （只打印 INFO）。纯静态读取，不启动 Electron、不连 relay、不调手机。
  *
  * 命令：
- *   node scripts/rpc-wire-parity-guard.mjs                 # 硬门禁（ci-static）；失败 exit 1
- *   node scripts/rpc-wire-parity-guard.mjs --warn          # 只告警（typecheck:web）；失败 exit 0
+ *   node scripts/rpc-wire-parity-guard.mjs                 # 硬门禁（typecheck:web / ci-static）；失败 exit 1
+ *   node scripts/rpc-wire-parity-guard.mjs --warn          # 只告警；失败 exit 0
  *   node scripts/rpc-wire-parity-guard.mjs --report        # 只读清单；exit 0
  *   node scripts/rpc-wire-parity-guard.mjs --json          # 机器可读；exit 0
  *   node scripts/rpc-wire-parity-guard.mjs --selftest      # 封闭夹具 + 接线不变量；失败 exit 1
@@ -134,7 +134,7 @@ function siteLabel(sites) {
  * 双向 method 比较，跳过的文件数由 summaryLine 自陈，避免再次出现「静默丢文件」。
  */
 const PREFILTER_RE =
-  /\.\s*(?:call|pushAll|pushTo|push|handle)\b|\bcase\b|\bmethod\s*[!=]=|[!=]==?\s*method\b|TIMEOUT_OVERRIDES|export const/;
+  /\.\s*(?:call|pushAll|pushTo|push|handle)\b|\bcase\b|\bmethod\s*[!=]=|[!=]==?\s*method\b|TIMEOUT_OVERRIDES|defineRpcRoutes|export const/;
 
 function needsParse(text) {
   return PREFILTER_RE.test(text);
@@ -325,11 +325,10 @@ export function collectDesktopMethods(files) {
     if (!handle) {
       errors.push(`${rpcEntry.rel} 找不到 handle 方法（采集面 fail-closed）`);
     } else {
+      let collectedInHandler = 0;
       const body = handle.body;
       const sw = body && ts.isBlock(body) ? body.statements.find((s) => ts.isSwitchStatement(s)) : null;
-      if (!sw) {
-        errors.push(`${rpcEntry.rel} 的 handle 方法体内找不到 switch(method)（采集面 fail-closed）`);
-      } else {
+      if (sw) {
         for (const clause of sw.caseBlock.clauses) {
           if (!ts.isCaseClause(clause)) continue;
           const value = resolver.resolve(clause.expression);
@@ -338,7 +337,71 @@ export function collectDesktopMethods(files) {
             continue;
           }
           addSite(methods, value, siteOf(rpcEntry, sf, clause));
+          collectedInHandler += 1;
         }
+      }
+
+      // 路由字典模式采集（defineRpcRoutes({ 'method': handler })）：支持 rpcHandler.ts 本身及
+      // 其从 src/main/remote/** 相对导入的分域路由模块。
+      const filesByRel = new Map(files.map((f) => [f.rel, f]));
+      const visitedRouteFiles = new Set();
+      const collectFromRouteObject = (objLit, curEntry, curSf, curResolver) => {
+        for (const prop of objLit.properties) {
+          if (ts.isSpreadAssignment(prop)) continue;
+          if (!ts.isPropertyAssignment(prop) && !ts.isMethodDeclaration(prop)) continue;
+          let keyVal = null;
+          if (ts.isStringLiteral(prop.name) || ts.isNoSubstitutionTemplateLiteral(prop.name)) {
+            keyVal = prop.name.text;
+          } else if (ts.isComputedPropertyName(prop.name)) {
+            keyVal = curResolver.resolve(prop.name.expression);
+            if (keyVal == null) {
+              errors.push(`${siteLabel([siteOf(curEntry, curSf, prop.name)])} 的路由键表达式无法解析（fail-closed）`);
+              continue;
+            }
+          }
+          if (keyVal != null) {
+            addSite(methods, keyVal, siteOf(curEntry, curSf, prop));
+            collectedInHandler += 1;
+          }
+        }
+      };
+      const scanRouteModule = (curEntry) => {
+        if (!curEntry || visitedRouteFiles.has(curEntry.rel)) return;
+        visitedRouteFiles.add(curEntry.rel);
+        const curSf = ensureParsed(curEntry);
+        const curResolver = makeResolver(curEntry);
+        walk(curSf, (node) => {
+          if (
+            ts.isCallExpression(node) &&
+            ts.isIdentifier(node.expression) &&
+            node.expression.text === 'defineRpcRoutes'
+          ) {
+            for (const arg of node.arguments) {
+              const unwrapped = unwrapExpression(arg);
+              if (ts.isObjectLiteralExpression(unwrapped)) {
+                collectFromRouteObject(unwrapped, curEntry, curSf, curResolver);
+              }
+            }
+          }
+        });
+        for (const stmt of curSf.statements) {
+          if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+          const spec = stmt.moduleSpecifier.text;
+          if (!spec.startsWith('.')) continue;
+          const dir = path.posix.dirname(curEntry.rel);
+          const normBase = path.posix.normalize(path.posix.join(dir, spec));
+          for (const cand of [normBase, `${normBase}.ts`, `${normBase}/index.ts`]) {
+            if (cand.startsWith('src/main/remote/') && filesByRel.has(cand)) {
+              scanRouteModule(filesByRel.get(cand));
+              break;
+            }
+          }
+        }
+      };
+      scanRouteModule(rpcEntry);
+
+      if (!sw && collectedInHandler === 0) {
+        errors.push(`${rpcEntry.rel} 的 handle 方法体内找不到 switch(method) 或路由表注册（采集面 fail-closed）`);
       }
     }
   }
@@ -1117,7 +1180,7 @@ function extractAggregateList(text, name) {
  */
 export function checkWiring({ pkgText, gatesText }) {
   const problems = [];
-  const targetSegment = `node ${SELF_REL} --warn`;
+  const targetSegment = `node ${SELF_REL}`;
 
   let pkg = null;
   try {
@@ -1134,13 +1197,13 @@ export function checkWiring({ pkgText, gatesText }) {
       const exact = segments.filter((s) => s === targetSegment);
       const any = segments.filter((s) => s.startsWith(`node ${SELF_REL}`));
       if (exact.length !== 1) {
-        problems.push(`typecheck:web 的 rpc-wire --warn 段应恰好 1 次，实际 ${exact.length} 次`);
+        problems.push(`typecheck:web 的 rpc-wire 硬门禁段应恰好 1 次，实际 ${exact.length} 次`);
       }
       if (any.length !== 1) {
         problems.push(`typecheck:web 的 rpc-wire 段应恰好 1 次（任何模式），实际 ${any.length} 次`);
       }
       for (const segment of any) {
-        if (segment !== targetSegment) problems.push(`typecheck:web 的 rpc-wire 段必须是 --warn 调用，实际：${segment}`);
+        if (segment !== targetSegment) problems.push(`typecheck:web 的 rpc-wire 段必须是硬门禁调用（不得带 --warn/--report），实际：${segment}`);
       }
     }
   }
@@ -1681,12 +1744,17 @@ const FIXTURES = [
     const gatesText = readFileSync(path.join(ROOT, 'scripts', 'run-gates.mjs'), 'utf8');
     expect(checkWiring({ pkgText, gatesText }).length === 0, `真实接线不变量失败：${checkWiring({ pkgText, gatesText }).join('; ')}`);
 
-    const removedWarn = pkgText.replace(' && node scripts/rpc-wire-parity-guard.mjs --warn', '');
-    expect(removedWarn !== pkgText, '反例构造失败：package.json 未摘掉 --warn 段');
-    expect(checkWiring({ pkgText: removedWarn, gatesText }).length > 0, '摘掉 typecheck:web 的 --warn 段未被检出');
+    const removedHard = pkgText.replace(' && node scripts/rpc-wire-parity-guard.mjs', '');
+    expect(removedHard !== pkgText, '反例构造失败：package.json 未摘掉 rpc-wire 硬门禁段');
+    expect(checkWiring({ pkgText: removedHard, gatesText }).length > 0, '摘掉 typecheck:web 的 rpc-wire 硬门禁段未被检出');
 
-    const wrongMode = pkgText.replace('node scripts/rpc-wire-parity-guard.mjs --warn', 'node scripts/rpc-wire-parity-guard.mjs --report');
-    expect(checkWiring({ pkgText: wrongMode, gatesText }).length > 0, '把 --warn 换成 --report 未被检出');
+    const wrongModeWarn = pkgText.replace('node scripts/rpc-wire-parity-guard.mjs', 'node scripts/rpc-wire-parity-guard.mjs --warn');
+    expect(wrongModeWarn !== pkgText, '反例构造失败：package.json 未替换成 --warn');
+    expect(checkWiring({ pkgText: wrongModeWarn, gatesText }).length > 0, '退回 --warn 未被检出');
+
+    const wrongMode = pkgText.replace('node scripts/rpc-wire-parity-guard.mjs', 'node scripts/rpc-wire-parity-guard.mjs --report');
+    expect(wrongMode !== pkgText, '反例构造失败：package.json 未替换成 --report');
+    expect(checkWiring({ pkgText: wrongMode, gatesText }).length > 0, '把硬门禁换成 --report 未被检出');
 
     const prunedAggregate = gatesText.replace(/\n\s*'rpc-parity',/, '');
     expect(prunedAggregate !== gatesText, '反例构造失败：run-gates 未摘掉 ci-static 的 rpc-parity');
@@ -2325,6 +2393,33 @@ function makeUnsubscribe(): () => void {
     );
     expect(legacy.some((f) => f.details.some((d) => d.includes('缺少'))), '旧非零基线缺身份清单时必须 fail-closed');
   }),
+  fixture('30. 路由字典分域分发（defineRpcRoutes）可采集并保持 fail-closed', () =>
+    withUniverse(
+      baseFiles({
+        'src/main/remote/rpcHandler.ts': `import { sessionRoutes } from './rpcSessionRoutes';
+class Handler {
+  private readonly routes = { ...sessionRoutes };
+  async handle(method: string, params: unknown): Promise<unknown> {
+    const route = this.routes[method];
+    if (!route) throw new Error('unknown');
+    return route(params);
+  }
+}
+`,
+        'src/main/remote/rpcSessionRoutes.ts': `export function defineRpcRoutes<T extends Record<string, (p: unknown) => unknown>>(r: T): T { return r; }
+export const sessionRoutes = defineRpcRoutes({
+  'a.ok': () => ({ ok: true }),
+});
+`,
+      }),
+      (root) => {
+        const analysis = analyzeRpcWire(root, { floor: 0 });
+        expect(analysis.structuralErrors.length === 0, `路由字典正例不应报错：${analysis.structuralErrors.join('; ')}`);
+        expect(analysis.desktopMethods.has('a.ok'), '路由字典方法 a.ok 未被采集');
+        expect(failuresOf(analysis).length === 0, '路由字典正例不应有失败');
+      },
+    ),
+  ),
 ];
 
 function cmdSelftest(log = console.log, errorLog = console.error) {

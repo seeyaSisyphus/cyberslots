@@ -43,15 +43,15 @@ describe('buildElicitationStep', () => {
     expect(step.kind).toBe('field');
     if (step.kind !== 'field') return;
     expect(step.requestId).toBe('f1:0');
-    expect(step.event.title).toBe('选模式');
-    expect(step.event.canBack).toBe(false);
+    expect(step.frame.title).toBe('选模式');
+    expect(step.frame.canBack).toBe(false);
     expect(step.options.map((option) => option.optionId)).toEqual(['fast', 'safe', 'skip']);
     expect(step.options.at(-1)?.kind).toBe('reject_once');
     // 未声明时值必须是 undefined（multiSelect 键恒在但值为 undefined，与迁移前逐字一致；
     // prefill / body 走的是展开，键不存在）。
-    expect(step.event.multiSelect).toBeUndefined();
-    expect('prefill' in step.event).toBe(false);
-    expect('body' in step.event).toBe(false);
+    expect(step.frame.multiSelect).toBeUndefined();
+    expect('prefill' in step.frame).toBe(false);
+    expect('body' in step.frame).toBe(false);
   });
 
   it('多字段：标题带 (n/N)，第二问起 canBack=true', () => {
@@ -63,21 +63,21 @@ describe('buildElicitationStep', () => {
     });
     const first = buildElicitationStep({ flowId: 'f1', form: twoFields, index: 0, turnId: 1 });
     const second = buildElicitationStep({ flowId: 'f1', form: twoFields, index: 1, turnId: 1 });
-    expect(first.kind === 'field' && first.event.title).toBe('(1/2) 第一问');
-    expect(second.kind === 'field' && second.event.title).toBe('(2/2) 第二问');
-    expect(second.kind === 'field' && second.event.canBack).toBe(true);
+    expect(first.kind === 'field' && first.frame.title).toBe('(1/2) 第一问');
+    expect(second.kind === 'field' && second.frame.title).toBe('(2/2) 第二问');
+    expect(second.kind === 'field' && second.frame.canBack).toBe(true);
   });
 
   it('body = 表单说明 + 字段说明（空段不占行）', () => {
     const withBody = form({ body: '整单说明' });
     withBody.fields[0]!.description = '字段说明';
     const step = buildElicitationStep({ flowId: 'f1', form: withBody, index: 0, turnId: 1 });
-    expect(step.kind === 'field' && step.event.body).toBe('整单说明\n\n字段说明');
+    expect(step.kind === 'field' && step.frame.body).toBe('整单说明\n\n字段说明');
 
     const onlyFieldDescription = form();
     onlyFieldDescription.fields[0]!.description = '只有字段说明';
     const second = buildElicitationStep({ flowId: 'f1', form: onlyFieldDescription, index: 0, turnId: 1 });
-    expect(second.kind === 'field' && second.event.body).toBe('只有字段说明');
+    expect(second.kind === 'field' && second.frame.body).toBe('只有字段说明');
   });
 
   it('multiSelect / prefill 按字段声明透传（multi 也回给调用方入 registry）', () => {
@@ -88,8 +88,8 @@ describe('buildElicitationStep', () => {
     expect(step.kind).toBe('field');
     if (step.kind !== 'field') return;
     expect(step.multi).toBe(true);
-    expect(step.event.multiSelect).toBe(true);
-    expect(step.event.prefill).toBe('预设值');
+    expect(step.frame.multiSelect).toBe(true);
+    expect(step.frame.prefill).toBe('预设值');
   });
 });
 
@@ -174,7 +174,7 @@ describe('parseElicitationForm', () => {
     });
     expect(parsed?.fields).toHaveLength(1);
     const step = buildElicitationStep({ flowId: 'e1', form: parsed!, index: 0, turnId: 1 });
-    expect(step.kind === 'field' && step.event.title).toBe('<text:length=26>');
+    expect(step.kind === 'field' && step.frame.title).toBe('<text:length=26>');
   });
 
   it('没有对应选项题的独立 q1_other（无选项自由输入题）与非 Other 语义字段不被误折叠', () => {

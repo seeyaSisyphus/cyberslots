@@ -48,25 +48,89 @@ import { captureTaskPrompt } from '@shared/subagentTranscript';
 import type { BackgroundLedger } from '../backgroundLedger';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
+  EngineSessionPipeline,
   TurnLifecycleKernel,
   TurnSettlementController,
+  createLegacyKernelModes,
+  defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
+  type ProtocolProfile,
   type ResolvedProtocolProfile,
-  type TurnSettlementKernelProfile,
 } from '../ir';
+import { kapRecord } from './dialect/wireParse';
 
-const DEFAULT_KIMI_TURN_SETTLEMENT_PROFILE: TurnSettlementKernelProfile = {
-  quietWindowMs: 2_000,
-  selfResumedQuietMs: 0,
-  noOpVerifyMs: 45_000,
-  supportsSpontaneousTurns: true,
-  spontaneousStopReason: 'background',
-  continuationFlagMode: 'spontaneous',
-  supportsNoOpReplayGuard: true,
-  watchdogKillStopReason: 'cancelled',
-  settleOpenQuestionsOnTurnEnd: true,
-};
+export const DEFAULT_KIMI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
+  kernels: createLegacyKernelModes({
+    background: 'authoritative',
+    turnSettlement: 'authoritative',
+    usage: 'authoritative',
+    compaction: 'authoritative',
+    retry: 'authoritative',
+    question: 'authoritative',
+    subagentCard: 'authoritative',
+  }),
+  background: {
+    keyed: true,
+    pendingChannel: true,
+    pendingTtlMs: 30_000,
+    retiredMax: 64,
+    underflowPolicy: 'compensate',
+    survivableAcrossTurnKinds: ['subagent', 'shell', 'other'],
+    scenarioLifecycle: 'spontaneous-two-turn',
+  },
+  turnSettlement: {
+    supportsSpontaneousTurns: true,
+    spontaneousStopReason: 'background',
+    continuationFlagMode: 'spontaneous',
+    supportsNoOpReplayGuard: true,
+    watchdogKillStopReason: 'cancelled',
+    settleOpenQuestionsOnTurnEnd: true,
+  },
+  usage: {
+    accountingSource: 'step-snapshot',
+    rawInputIncludesCache: false,
+    foldSubagentIntoParent: true,
+    allowApproxFallback: false,
+    contextResetOnCompaction: true,
+  },
+  compaction: {
+    mode: 'rest-async',
+    autoTriggersSpontaneousTurn: true,
+    noopMeansCancel: true,
+    requiresProjectionRefreshAfter: false,
+    openCardMode: 'patch',
+    settleCardMode: 'snapshot',
+    allowStandaloneCompleted: false,
+    ignoreStartedDuringActiveTurn: true,
+  },
+  retry: {
+    ownership: 'engine-frames',
+    maxEngineAttempts: 5,
+    supportsCancelRetry: false,
+    retryableStopReasons: ['error'],
+    emitsRetryFrames: true,
+    noticeMode: 'first-per-chain',
+    settleOpenOnTurnEnd: false,
+    defaultMaxAttempts: 5,
+  },
+  question: {
+    flow: 'multi-step-form',
+    settleOpenOnTurnEnd: true,
+    supportsBackNavigation: true,
+    defaultSkipOptionId: 'skip',
+    emitResolvedOnSettleOpen: false,
+    clearFlowsOnSettleOpen: true,
+  },
+  subagentCard: {
+    cardMode: 'patch',
+    closeDebounceMs: 0,
+    splitCardsSupported: false,
+    emitCancelOnInterrupt: true,
+  },
+  versionGates: { supportsConversationV1: true },
+  versionOverrides: [{ range: '<2.6.0', patch: { versionGates: { supportsConversationV1: false } } }],
+});
 import { QuestionFlowController, questionAnswerInputFrom } from '../lifecycle/questionFlowController';
 import { L } from '../../i18n';
 import { compatAudit } from '../compatAudit';
@@ -75,7 +139,6 @@ import type { KapServerHost, KapServerInfo } from './KapServerHost';
 import { displayBody, planReviewChoices, recommendedPlanLabel, recommendedPlanOptionId } from './kapApprovalDisplay';
 import { KapAttachmentAssembler, type FileMeta } from './kapAttachments';
 import {
-  asRecord,
   describeSessionLockError,
   errorMessage,
   KapGoalPoller,
@@ -304,7 +367,8 @@ export class KimiKapAdapter
   private static nextKernelSeq = 0;
 
   private readonly opts: KimiKapAdapterOptions;
-  /** 统一生命周期内核（CanonicalFrame 校验 + 状态收敛 + 工具卡控制器 + EngineEvent 投影）。 */
+  /** 统一会话管线 + 生命周期内核（CanonicalFrame 校验 + 状态收敛 + 工具卡控制器 + EngineEvent 投影）。 */
+  private readonly pipeline: EngineSessionPipeline;
   private readonly kernel: TurnLifecycleKernel;
   /** 工具卡状态控制器（由 `TurnLifecycleKernel` 持有）。 */
   private readonly toolCards: ToolCardController;
@@ -344,25 +408,24 @@ export class KimiKapAdapter
 
   constructor(opts: KimiKapAdapterOptions, emit: EmittedEventSink) {
     this.opts = opts;
-    this.kernel = new TurnLifecycleKernel({
-      sessionId: opts.resumeSessionId ?? `kimi:${opts.cwd}#${++KimiKapAdapter.nextKernelSeq}`,
+    this.pipeline = new EngineSessionPipeline({
       engine: 'kimi',
+      sessionId: opts.resumeSessionId ?? `kimi:${opts.cwd}#${++KimiKapAdapter.nextKernelSeq}`,
       emit,
+      profile: opts.protocolProfile ?? DEFAULT_KIMI_FALLBACK_PROFILE,
       toolCardOptions: {
         getCwd: () => this.opts.cwd,
         cleanTitle: 'always',
       },
     });
+    this.kernel = this.pipeline.turnKernel;
     this.toolCards = this.kernel.toolCards;
-    this.turnSettlement = new TurnSettlementController(
-      opts.protocolProfile?.turnSettlement ?? DEFAULT_KIMI_TURN_SETTLEMENT_PROFILE,
-      this.kernel,
-    );
+    this.turnSettlement = this.pipeline.settlement;
     this.questions = new QuestionFlowController<QuestionFlow>({
       profile: opts.protocolProfile?.question,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
-        this.kernel.ingest({
+        this.kernel.applyIntent({
           kind: 'permission.resolved',
           requestId: event.requestId,
           ...(event.optionId !== undefined ? { optionId: event.optionId } : {}),
@@ -374,7 +437,7 @@ export class KimiKapAdapter
       pendingApprovals: this.pendingApprovals,
       planOptionLabels: this.planOptionLabels,
       ...kapQuestionHost(this.questions),
-      ingest: (frame) => this.kernel.ingest(frame),
+      emitFrame: (frame) => this.kernel.applyIntent(frame),
       markResolved: (id) => this.interactionIngress.markResolved(id),
       audit: (kind, summary) => this.audit(kind, summary),
       resumeWatchdog: () => this.turnWatchdog.resume(),
@@ -386,7 +449,7 @@ export class KimiKapAdapter
     this.interactionResponder = new KapInteractionResponder({
       session: () => ({ sessionId: this.sessionId }),
       post: (path, body) => this.api('POST', path, body),
-      notice: (text) => this.kernel.ingest({ kind: 'system.notice', turnId: -1, text }),
+      notice: (text) => this.kernel.applyIntent({ kind: 'system.notice', turnId: -1, text }),
       audit: (kind, summary) => this.audit(kind, summary),
       resolve: (id, answer) => this.resolveInteraction(id, answer),
     });
@@ -410,7 +473,7 @@ export class KimiKapAdapter
       warn: (msg, data) => log.warn('engine.kimi', msg, data as Record<string, unknown> | undefined),
     };
     const audit = (kind: string, summary: KapAuditSummary): void => this.audit(kind, summary);
-    const notice = (text: string): void => this.kernel.ingest({ kind: 'system.notice', turnId: -1, text });
+    const notice = (text: string): void => this.kernel.applyIntent({ kind: 'system.notice', turnId: -1, text });
     this.attachments = new KapAttachmentAssembler({
       server: () => this.requireServer(),
       log: leafLog,
@@ -472,12 +535,12 @@ export class KimiKapAdapter
         this.interactionIngress.onSubscribed();
       },
       recoverCold: () => void this.recoverColdSubscription(),
-      engineError: (message) => this.kernel.ingest({ kind: 'error', source: 'engine', message }),
+      engineError: (message) => this.kernel.applyIntent({ kind: 'error', source: 'engine', message }),
       audit: (kind, summary) => this.audit(kind, summary),
       hasObservedTurns: () => this.transcriptIngress.knownAgents().length > 0,
     });
     this.subagentEvents = new KapSubagentEvents({
-      ingest: (frame) => this.kernel.ingest(frame),
+      emitFrame: (frame) => this.kernel.applyIntent(frame),
       displayView: (display) => displayView(display),
       getCwd: () => this.opts.cwd,
       getSessionId: () => this.sessionId,
@@ -563,7 +626,7 @@ export class KimiKapAdapter
     );
     this.wsClient = new KapWsClient(
       {
-        ingest: (frame) => this.kernel.ingest(frame),
+        emitFrame: (frame) => this.kernel.applyIntent(frame),
         audit,
         getServerHost: () => this.opts.host,
         getSessionId: () => this.sessionId,
@@ -648,7 +711,7 @@ export class KimiKapAdapter
         const detail = isKapApiError(err) ? `${err.msg} (code ${err.code})` : errorMessage(err);
         log.warn('engine.kimi', 'startup setModel failed — session keeps engine-side model', { sessionId: this.sessionId, model: boundModel, detail });
         compatAudit.record('kimi', 'rejected-method', 'kap startup setModel', detail);
-        this.kernel.ingest({
+        this.kernel.applyIntent({
           kind: 'system.notice',
           turnId: -1,
           text: L(`启动时应用模型失败：${detail}`, `Failed to apply model at startup: ${detail}`),
@@ -663,7 +726,7 @@ export class KimiKapAdapter
         const modelConfigIssue =
           !isKapApiError(err) || err.code === 40001 || /model.*not[ _-]?configured|not[ _-]?configured.*model/i.test(detail);
         if (!modelConfigIssue) return;
-        this.kernel.ingest({
+        this.kernel.applyIntent({
           kind: 'error',
           source: 'engine',
           message: L(`Kimi Code 模型不可用：${detail}`, `Kimi Code model unavailable: ${detail}`),
@@ -693,7 +756,7 @@ export class KimiKapAdapter
         const detail = isKapApiError(err) ? `${err.msg} (code ${err.code})` : errorMessage(err);
         log.warn('engine.kimi', 'startup setMode failed — session stays engine-side manual', { sessionId: this.sessionId, mode: desiredMode, detail });
         compatAudit.record('kimi', 'rejected-method', 'kap startup setMode', detail);
-        this.kernel.ingest({
+        this.kernel.applyIntent({
           kind: 'system.notice',
           turnId: -1,
           text: L(`启动时应用权限模式失败：${detail}`, `Failed to apply permission mode at startup: ${detail}`),
@@ -706,7 +769,7 @@ export class KimiKapAdapter
         const detail = isKapApiError(err) ? `${err.msg} (code ${err.code})` : errorMessage(err);
         log.warn('engine.kimi', 'startup setPlanMode failed — session stays engine-side non-plan', { sessionId: this.sessionId, detail });
         compatAudit.record('kimi', 'rejected-method', 'kap startup setPlanMode', detail);
-        this.kernel.ingest({
+        this.kernel.applyIntent({
           kind: 'system.notice',
           turnId: -1,
           text: L(`启动时应用计划模式失败：${detail}`, `Failed to apply plan mode at startup: ${detail}`),
@@ -744,7 +807,7 @@ export class KimiKapAdapter
         // 空会话不弹红色报错 — 无上下文可丢，降级对用户无感。
         // （跨通道切换 ACP→KAP 的旧 id 也走这里：两侧引擎代际不同。）
         if (!this.opts.quietResumeFallback) {
-          this.kernel.ingest({
+          this.kernel.applyIntent({
             kind: 'error',
             source: 'engine',
             message: `${L('会话恢复失败，已新建会话继续（历史上下文不在引擎侧）', 'Session resume failed — started a new session (history context is not engine-side)')}: ${errorMessage(err)}`,
@@ -796,8 +859,7 @@ export class KimiKapAdapter
         {},
       ).catch(() => undefined);
     }
-    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'disposed', settleOpenTurn: false });
-    this.kernel.dispose({ settleOpenTurn: false, sweepReason: false });
+    this.pipeline.dispose({ settleOpenTurn: false, sweepReason: false });
     this.turnWatchdog.disarm();
     this.wsClient.closeSocket();
   }
@@ -946,7 +1008,7 @@ export class KimiKapAdapter
   private onTurnWatchdogFire(min: number): void {
     if (!this.active) return;
     log.warn('engine.kimi', 'turn watchdog fired — no WS activity', { idleMin: min, turnId: this.turnId, sessionId: this.sessionId });
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'error',
       turnId: this.turnId,
       source: 'client',
@@ -964,7 +1026,7 @@ export class KimiKapAdapter
   private onTurnWatchdogKill(): void {
     if (!this.active) return;
     log.warn('engine.kimi', 'abort failed to recover the turn — restarting shared kap-server', { sessionId: this.sessionId });
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'error',
       turnId: this.turnId,
       source: 'client',
@@ -1014,7 +1076,7 @@ export class KimiKapAdapter
     if (!this.cancelRequested || !this.active?.promptId) return;
     this.cancelRequested = false;
     void this.cancel().catch((err) => {
-      this.kernel.ingest({ kind: 'error', source: 'engine', message: `${L('中止失败：', 'Cancel failed: ')}${errorMessage(err)}` });
+      this.kernel.applyIntent({ kind: 'error', source: 'engine', message: `${L('中止失败：', 'Cancel failed: ')}${errorMessage(err)}` });
     });
   }
 
@@ -1033,7 +1095,7 @@ export class KimiKapAdapter
       agent_config: { permission_mode: mapModeToKap(mode) },
     });
     this.mode = mode;
-    this.kernel.ingest({ kind: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.kernel.applyIntent({ kind: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     // 切到自动档：把在途挂起审批一次性放行（引擎侧 permission_mode 生效前的
     // 兜底，与 dsh / opencode 同款）—— 否则已出卡的审批会一直等用户，
     // yolo 形同虚设。answerPermission 统一出口：回 KAP interaction + 本地
@@ -1054,7 +1116,7 @@ export class KimiKapAdapter
       agent_config: { plan_mode: active },
     });
     this.plan = active;
-    this.kernel.ingest({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
+    this.kernel.applyIntent({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
   }
 
   /** 引擎回声同步权限/plan；plan 仅在开启未确认时重断言，
@@ -1074,7 +1136,7 @@ export class KimiKapAdapter
     this.mode = decision.mode;
     if (decision.reassert) this.reassertMode();
     if (decision.changed) {
-      this.kernel.ingest({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+      this.kernel.applyIntent({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     }
     return decision.changed;
   }
@@ -1097,7 +1159,7 @@ export class KimiKapAdapter
       const now = Date.now();
       if (now - this.lastModeNoticeAt >= 60_000) {
         this.lastModeNoticeAt = now;
-        this.kernel.ingest({
+        this.kernel.applyIntent({
           kind: 'system.notice',
           turnId: -1,
           text: L(`重新应用权限/计划模式失败：${detail}`, `Failed to re-apply permission/plan mode: ${detail}`),
@@ -1114,7 +1176,7 @@ export class KimiKapAdapter
       agent_config: { swarm_mode: active },
     });
     this.curSwarm = active;
-    this.kernel.ingest({ kind: 'swarm.update', active });
+    this.kernel.applyIntent({ kind: 'swarm.update', active });
   }
 
   /** Native tower：塔按对话隔离，fork / 切引擎不迁移。
@@ -1124,7 +1186,7 @@ export class KimiKapAdapter
     if (active && base && base.trim()) agentConfig.tower_base = base.trim();
     await this.api('POST', `/sessions/${this.sessionId}/profile`, { agent_config: agentConfig });
     this.curTower = active;
-    this.kernel.ingest({ kind: 'tower.update', active });
+    this.kernel.applyIntent({ kind: 'tower.update', active });
     // 关塔只清成员展示计数；后台 alive/pending 仍由任务终态或代际 reset 结算。
     if (!active) this.towerBackground.clearMembers();
   }
@@ -1367,7 +1429,7 @@ export class KimiKapAdapter
     }
     if (action === 'clear') {
       this.stopGoalPoll();
-      this.kernel.ingest({ kind: 'goal.update', goal: null });
+      this.kernel.applyIntent({ kind: 'goal.update', goal: null });
       return;
     }
     // 同 setGoal：快照拉取失败（undefined）不发事件，避免误清 GoalBar。
@@ -1437,7 +1499,7 @@ export class KimiKapAdapter
     if (idx + 1 < flow.items.length) {
       // 切换题目：先记账/结清并取回带载荷再收卡，然后出下一题。
       const { echo } = this.questions.recordAnswer(requestId, answerInput);
-      this.kernel.ingest({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
+      this.kernel.applyIntent({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
       this.surfaceQuestionStep(flow, idx + 1);
       return;
     }
@@ -1496,7 +1558,7 @@ export class KimiKapAdapter
         this.desiredPlan = false;
         this.planActiveAck = false;
         const plan = displayBody(item.tool_input_display);
-        if (plan) this.kernel.ingest({ kind: 'plan.document', turnId: this.currentTurn(), text: plan });
+        if (plan) this.kernel.applyIntent({ kind: 'plan.document', turnId: this.currentTurn(), text: plan });
       }
       const title = [toolName, action, display && display.slice(0, 120)].filter(Boolean).join(' · ');
       log.debug('engine.kimi', 'unattended auto-approve (kap)', { requestId, title: title.slice(0, 80) });
@@ -1512,7 +1574,7 @@ export class KimiKapAdapter
           { optionId: 'approve_session', name: L('本会话总是允许', 'Always allow in this session'), kind: 'allow_always' },
           { optionId: 'reject', name: L('拒绝', 'Reject'), kind: 'reject_once' },
         ];
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'permission.request',
       turnId: this.currentTurn(),
       requestId,
@@ -1549,7 +1611,7 @@ export class KimiKapAdapter
     const requestId = `${flow.qid}#${idx}`;
     const rawOpts = Array.isArray(item.options) ? item.options : [];
     const options: PermissionOptionView[] = rawOpts
-      .map(asRecord)
+      .map(kapRecord)
       .filter((o): o is Json => o !== undefined)
       .map((o) => ({
         optionId: String(o.id ?? ''),
@@ -1570,7 +1632,7 @@ export class KimiKapAdapter
       ...(detail ? { header: detail } : {}),
       turnId: this.currentTurn(),
     });
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'permission.request',
       turnId: this.currentTurn(),
       requestId,
@@ -1736,14 +1798,14 @@ export class KimiKapAdapter
     this.eventStream.clearOnTerminate();
     if (this.curSwarm) {
       this.curSwarm = false;
-      this.kernel.ingest({ kind: 'swarm.update', active: false });
+      this.kernel.applyIntent({ kind: 'swarm.update', active: false });
     }
     if (this.curTower) {
       this.curTower = false;
-      this.kernel.ingest({ kind: 'tower.update', active: false });
+      this.kernel.applyIntent({ kind: 'tower.update', active: false });
     }
     this.emitGoal(null);
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'system.notice',
       turnId: -1,
       text: archived
@@ -1757,7 +1819,7 @@ export class KimiKapAdapter
           ),
     });
     if (archived) {
-      this.kernel.ingest({
+      this.kernel.applyIntent({
         kind: 'session.meta',
         patch: { archived: true, archivedAt: Date.now(), unread: false },
       });
@@ -1829,7 +1891,7 @@ export class KimiKapAdapter
   /** `models.update` 的唯一出口 —— `catalog` 必须与 `available` 同帧下发：
    *  三处调用点各自拼装的话，漏带目录的那条路径会让选择器退回裸技术 id。 */
   private emitModels(current: string): void {
-    this.kernel.ingest({ kind: 'models.update', current, available: this.modelCatalog, catalog: this.catalogEntries });
+    this.kernel.applyIntent({ kind: 'models.update', current, available: this.modelCatalog, catalog: this.catalogEntries });
   }
 
   /** skill 目录 → 斜杠菜单（commands.update，与 ACP available_commands 同位）
@@ -1837,12 +1899,12 @@ export class KimiKapAdapter
   private async refreshSkills(): Promise<void> {
     const rawData = await this.api<unknown>('GET', `/sessions/${this.sessionId}/skills`);
     if (this.disposed) return;
-    const data = asRecord(rawData);
+    const data = kapRecord(rawData);
     const rawSkills = Array.isArray(data?.skills) ? data.skills : [];
-    const skills = rawSkills.map(asRecord).filter((s): s is Json => s !== undefined);
+    const skills = rawSkills.map(kapRecord).filter((s): s is Json => s !== undefined);
     // 拦截表统一小写（引擎 normalizeSkillName 小写不敏感；prompt 拦截处同小写比对）。
     this.skillNames = new Set(skills.map((s) => String(s.name ?? '').toLowerCase()).filter(Boolean));
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'commands.update',
       commands: [
         { name: 'compact', description: L('压缩上下文（原生 API）', 'Compact context (native API)') },
@@ -1863,10 +1925,10 @@ export class KimiKapAdapter
     const rawSession = await this.api<unknown>('GET', `/sessions/${this.sessionId}`);
     // 销毁后迟到响应：不得再 emit models/modes/swarm/tower/usage。
     if (this.disposed) return;
-    const s = asRecord(rawSession);
+    const s = kapRecord(rawSession);
     if (!s) return;
-    const cfg = asRecord(s.agent_config);
-    const usage = asRecord(s.usage);
+    const cfg = kapRecord(s.agent_config);
+    const usage = kapRecord(s.usage);
     const model = cfg?.model ?? s.model;
     if (model != null && String(model) !== '') {
       this.curModel = String(model);
@@ -1880,16 +1942,16 @@ export class KimiKapAdapter
     };
     // 初次水合无条件广播一次锚定 UI（值 = 防降级后的权威档）。
     if (!this.syncModeFromEngine(reported)) {
-      this.kernel.ingest({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+      this.kernel.applyIntent({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     }
     const rawSwarm = cfg?.swarm_mode ?? s.swarm_mode;
     this.curSwarm = rawSwarm === true;
-    this.kernel.ingest({ kind: 'swarm.update', active: this.curSwarm });
+    this.kernel.applyIntent({ kind: 'swarm.update', active: this.curSwarm });
     // 塔水合：重连/懒唤醒/冷启动后行条复位（状态类推送必须有一条补拉通道，
     // 否则切会话/重连即丢行条 —— 与影子 git 判拒同教训）。
     const rawTower = cfg?.tower_mode ?? s.tower_mode;
     this.curTower = rawTower === true;
-    this.kernel.ingest({ kind: 'tower.update', active: this.curTower });
+    this.kernel.applyIntent({ kind: 'tower.update', active: this.curTower });
     // 塔成员计数同属「状态类推送」——**必须有补拉**（F4）：`tower.members` 只在计数
     // **变化**时发，而塔成员的存活期可能横跨整个重连窗口；不在这里补一发，桌面端
     // 重连/重载后「N 在跑」归 0 而手机端（有 runtime 回落）显示正确 ⇒ 双端口径分裂。
@@ -1939,7 +2001,7 @@ export class KimiKapAdapter
         res.status,
       );
     }
-    const env = asRecord(rawEnv);
+    const env = kapRecord(rawEnv);
     if (!env) {
       throw new KapApiError(
         res.status,
@@ -2004,10 +2066,10 @@ export class KimiKapAdapter
   private emitApiError(err: unknown, turnId?: number): void {
     const lock = describeSessionLockError(err);
     if (lock) {
-      this.kernel.ingest({ kind: 'error', turnId, source: 'engine', code: lock.code, transient: false, message: lock.message });
+      this.kernel.applyIntent({ kind: 'error', turnId, source: 'engine', code: lock.code, transient: false, message: lock.message });
       return;
     }
-    this.kernel.ingest({ kind: 'error', turnId, source: classifyError(err), message: errorMessage(err) });
+    this.kernel.applyIntent({ kind: 'error', turnId, source: classifyError(err), message: errorMessage(err) });
   }
 
   private requireServer(): KapServerInfo {

@@ -21,6 +21,12 @@ export type AntigravityQuotaWindowId = '5h' | 'weekly';
 
 export const ANTIGRAVITY_QUOTA_CHANNELS: readonly AntigravityQuotaChannel[] = ['thirdParty', 'gemini', 'argon'] as const;
 export const ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL = 'Gemini + Argon';
+/** 额度读数作为「当前权威值」的实时新鲜窗口（30 分钟）；超时后降级为仅作展示参考的历史读数。 */
+export const ANTIGRAVITY_QUOTA_TTL_MS = 30 * 60_000;
+/** 超过 24 小时的陈旧读数不再展示（防止未装 CLI 或多日离线机器投影过期数据）。 */
+export const ANTIGRAVITY_QUOTA_DISPLAY_MAX_MS = 24 * 3_600_000;
+/** `queriedAt` 允许领先本机时钟的容差（5 分钟）；超过即视为不可信读数。 */
+export const ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS = 5 * 60_000;
 
 export function antigravityChannelForModel(modelId: string): AntigravityQuotaModelChannel {
   const id = modelId.trim().toLowerCase().split('/').at(-1) ?? '';
@@ -225,6 +231,8 @@ export interface AntigravityAccountView {
   /** 已登录账号的邮箱（来自 agy token 的 id_token_email；拿不到则缺省）。 */
   email?: string;
   quota?: AntigravityAccountQuotaView;
+  /** 超出 30m 实时有效窗但仍在 24h 内的最近一次已测额度，仅作 UI 展示参考，绝不参与自动选号/模型权限拦截。 */
+  staleQuota?: AntigravityAccountQuotaView;
   error?: string;
   cooldownUntil?: number;
   cooldowns?: Partial<Record<AntigravityQuotaChannel, number>>;
@@ -235,10 +243,18 @@ export interface AntigravityAccountPoolSnapshot {
   activeSlot: AntigravityAccountSlotId;
   accounts: AntigravityAccountView[];
   queriedAt: number;
+  /** 当前主进程账号池实例标识（重启后变化，避免跨重启版本号比对卡死）。 */
+  poolId?: string;
+  /** 同 `poolId` 内单调递增的快照版本号，供前端共享缓存拦截乱序晚到的旧响应。 */
+  revision?: number;
   /** true = 宿主支持多账号隔离与自动切号；false = 共享 OS 凭据，仅默认账号可用。 */
   multiAccountSupported?: boolean;
   /** true = 后台正在刷新额度；前端可据此轮询拿更新，不必阻塞首屏。 */
   refreshing?: boolean;
+  /** 刷新作用域：`'single'` 表示仅单槽刷新（不锁死顶部「全部刷新」按钮），`'all'` 或省略表示整轮刷新。 */
+  refreshingScope?: 'all' | 'single';
+  /** 当前正在排队或执行 `/usage` 探测的槽位列表；刷新收尾时省略。 */
+  refreshingSlots?: AntigravityAccountSlotId[];
 }
 
 /**
@@ -360,6 +376,37 @@ export interface AntigravityOmpQuotaOptions {
   /** 账号卡片标题（槽位名，如「账号 1」）。不传回落到 `Account N`；
    *  绝不从邮箱或凭据推导 —— 本投影只读快照里的槽位/状态/额度字段。 */
   slotLabel?: (slot: AntigravityAccountSlotId) => string;
+  /** 可选当前时间戳（供判定 SWR 占位读数是否已超 30m 实时新鲜窗）。 */
+  now?: number;
+}
+
+/** 提取用于 UI 展示的账号额度（优先实时 `quota`，缺失时回落 24h 内 `staleQuota`）。 */
+export function antigravityDisplayQuota(
+  account: (Pick<AntigravityAccountView, 'configured' | 'quota' | 'staleQuota'> & Partial<Pick<AntigravityAccountView, 'status'>>) | undefined,
+  now = Date.now(),
+): { quota: AntigravityAccountQuotaView; stale: boolean } | undefined {
+  if (!account || account.configured === false) return undefined;
+  const blockedStatus =
+    account.status === 'auth-required' || account.status === 'restricted' || account.status === 'unverified';
+  if (account.quota && account.quota.windows.length > 0) {
+    if (account.quota.queriedAt > 0) {
+      const age = now - account.quota.queriedAt;
+      if (age < -ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS || age > ANTIGRAVITY_QUOTA_DISPLAY_MAX_MS) return undefined;
+      const stale = age >= ANTIGRAVITY_QUOTA_TTL_MS;
+      if (blockedStatus && stale) return undefined;
+      return { quota: account.quota, stale };
+    }
+    return { quota: account.quota, stale: false };
+  }
+  if (blockedStatus) return undefined;
+  if (account.staleQuota && account.staleQuota.windows.length > 0) {
+    if (account.staleQuota.queriedAt > 0) {
+      const age = now - account.staleQuota.queriedAt;
+      if (age < -ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS || age > ANTIGRAVITY_QUOTA_DISPLAY_MAX_MS) return undefined;
+    }
+    return { quota: account.staleQuota, stale: true };
+  }
+  return undefined;
 }
 
 /**
@@ -374,28 +421,37 @@ export function antigravityAccountPoolToOmpQuota(
   options: AntigravityOmpQuotaOptions = {},
 ): OmpQuota {
   const accounts: OmpAccountQuota[] = [];
+  const now = options.now ?? Date.now();
+  const hasExplicitSlots = Array.isArray(snapshot.refreshingSlots);
   for (const account of antigravityVisibleAccounts(snapshot)) {
     // 明确未配置的槽不投影（防止删号后残留的额度缓存继续出现在用量页）。
     if (account.configured === false) continue;
-    const windows = account.quota?.windows;
+    const slotRefreshing =
+      snapshot.refreshing === true && (!hasExplicitSlots || snapshot.refreshingSlots!.includes(account.slot));
+    const display = antigravityDisplayQuota(account, now);
+    const windows = display?.quota.windows;
     if (!windows || windows.length === 0) {
       // 已配置但尚未查回额度的槽先出一张 pending 卡（含后台正在重刷且旧读数已超时的 ready 槽）：
       // 账号名立即可见，额度由后续轮询补齐，避免串行逐槽完成时卡片一个个往外蹦。
       // 已失败/受限/待登录或交互登录中的槽不伪装成「查询中」，交给错误条/设置卡。
       const pendingStatus =
         account.status === 'unknown'
-          ? snapshot.refreshing !== false
-          : snapshot.refreshing === true && account.status === 'ready';
+          ? hasExplicitSlots
+            ? slotRefreshing
+            : snapshot.refreshing !== false
+          : slotRefreshing && account.status === 'ready';
       if (account.configured === true && !account.login && pendingStatus) {
         accounts.push({
+          slot: account.slot,
           label: account.email ?? options.slotLabel?.(account.slot) ?? `Account ${account.slot}`,
           windows: [],
           pending: true,
+          ...(hasExplicitSlots && slotRefreshing ? { refreshing: true } : {}),
         });
       }
       continue;
     }
-    const mergedArgon = antigravityQuotaMergesArgonIntoGemini(account.quota);
+    const mergedArgon = antigravityQuotaMergesArgonIntoGemini(display!.quota);
     const projected: OmpQuotaWindow[] = windows
       .map((bucket) => {
         const channel = ANTIGRAVITY_OMP_CHANNEL[bucket.channel];
@@ -422,8 +478,12 @@ export function antigravityAccountPoolToOmpQuota(
       .sort((a, b) => a.rank[0] - b.rank[0] || a.rank[1] - b.rank[1])
       .map((entry) => entry.window);
     accounts.push({
+      slot: account.slot,
       label: account.email ?? options.slotLabel?.(account.slot) ?? `Account ${account.slot}`,
       windows: projected,
+      ...(hasExplicitSlots && slotRefreshing ? { refreshing: true } : {}),
+      ...(display!.quota.queriedAt > 0 ? { queriedAt: display!.quota.queriedAt } : {}),
+      ...(display!.stale ? { stale: true } : {}),
     });
   }
   return { ok: true, accounts, queriedAt: snapshot.queriedAt };
@@ -485,10 +545,11 @@ export function antigravityQuotaTone(percent: number): AntigravityQuotaTone {
  * - `configured === false` 或无有效额度数据时返回空数组，不展示残留缓存。
  */
 export function antigravityAccountQuotaSummary(
-  account: Pick<AntigravityAccountView, 'configured' | 'quota'> | undefined,
+  account: (Pick<AntigravityAccountView, 'configured' | 'quota' | 'staleQuota'> & Partial<Pick<AntigravityAccountView, 'status'>>) | undefined,
+  now = Date.now(),
 ): AntigravityChannelQuotaSummary[] {
-  if (!account || account.configured === false) return [];
-  const windows = account.quota?.windows;
+  const display = antigravityDisplayQuota(account, now);
+  const windows = display?.quota.windows;
   if (!windows || windows.length === 0) return [];
 
   const byChannel = new Map<AntigravityQuotaChannel, Map<AntigravityQuotaWindowId, number>>();
@@ -503,7 +564,7 @@ export function antigravityAccountQuotaSummary(
     channelMap.set(bucket.window, percent);
   }
 
-  const mergedArgon = antigravityQuotaMergesArgonIntoGemini(account.quota);
+  const mergedArgon = antigravityQuotaMergesArgonIntoGemini(display!.quota);
   const out: AntigravityChannelQuotaSummary[] = [];
   for (const channel of ANTIGRAVITY_QUOTA_CHANNELS) {
     const channelMap = byChannel.get(channel);
@@ -544,6 +605,10 @@ export interface AntigravityPoolQuotaSummary {
   multiAccount: boolean;
   pending: boolean;
   channels: AntigravityPoolChannelItem[];
+  /** true = 聚合通道内至少包含一个 24h 内历史参考读数。 */
+  stale?: boolean;
+  /** 当存在历史参考读数时，取其中最早的采集时间（ms epoch）。 */
+  queriedAt?: number;
 }
 
 /**
@@ -561,22 +626,29 @@ export function antigravityPoolQuotaSummary(
     (a) => a.configured !== false && a.status !== 'unverified',
   );
   const multiAccount = antigravityMultiAccountSupported(pool) && visible.length > 1;
-  const withQuota = visible.filter((a) => (a.quota?.windows.length ?? 0) > 0);
+  const displayOf = (a: AntigravityAccountView): { quota: AntigravityAccountQuotaView; stale: boolean } | undefined =>
+    antigravityDisplayQuota(a, now);
+  const displayQuotaOf = (a: AntigravityAccountView): AntigravityAccountQuotaView | undefined => displayOf(a)?.quota;
+  const withQuota = visible.filter((a) => (displayQuotaOf(a)?.windows.length ?? 0) > 0);
   if (withQuota.length === 0) {
     const pending =
       Boolean(pool.refreshing) &&
       visible.some((a) => (a.status === 'unknown' || a.status === 'ready') && !a.login);
     return { multiAccount, pending, channels: [] };
   }
+  const staleDisplays = withQuota.map((a) => displayOf(a)).filter((d): d is { quota: AntigravityAccountQuotaView; stale: true } => Boolean(d?.stale));
+  const anyStale = staleDisplays.length > 0;
+  const staleTimes = staleDisplays.map((d) => d.quota.queriedAt).filter((t) => t > 0);
+  const oldestStaleAt = staleTimes.length > 0 ? Math.min(...staleTimes) : undefined;
 
   const hasBucket = (a: AntigravityAccountView, ch: AntigravityQuotaChannel): boolean =>
-    Boolean(a.quota?.windows.some((w) => w.channel === ch && Number.isFinite(w.remainingFraction)));
+    Boolean(displayQuotaOf(a)?.windows.some((w) => w.channel === ch && Number.isFinite(w.remainingFraction)));
   const geminiOwners = withQuota.filter((a) => hasBucket(a, 'gemini'));
   const hasStandaloneArgon = withQuota.some((a) => hasBucket(a, 'argon'));
   const collapseMergedArgon =
     !hasStandaloneArgon &&
     geminiOwners.length > 0 &&
-    geminiOwners.every((a) => antigravityQuotaMergesArgonIntoGemini(a.quota));
+    geminiOwners.every((a) => antigravityQuotaMergesArgonIntoGemini(displayQuotaOf(a)));
   const targetChannels: readonly AntigravityQuotaChannel[] = collapseMergedArgon
     ? ['thirdParty', 'gemini']
     : ANTIGRAVITY_QUOTA_CHANNELS;
@@ -591,9 +663,10 @@ export function antigravityPoolQuotaSummary(
     const unavailableRecoveries: number[] = [];
 
     for (const account of withQuota) {
-      const eff = antigravityEffectiveQuotaChannel(account.quota, channel);
+      const q = displayQuotaOf(account);
+      const eff = antigravityEffectiveQuotaChannel(q, channel);
       const byWin = new Map<AntigravityQuotaWindowId, { percent: number; resetsAt?: number }>();
-      for (const w of account.quota?.windows ?? []) {
+      for (const w of q?.windows ?? []) {
         if (w.channel !== eff || !Number.isFinite(w.remainingFraction)) continue;
         const pct = Math.max(0, Math.min(100, Math.round(w.remainingFraction * 100)));
         byWin.set(w.window, { percent: pct, ...(w.resetsAt !== undefined ? { resetsAt: w.resetsAt } : {}) });
@@ -665,7 +738,12 @@ export function antigravityPoolQuotaSummary(
     });
   }
 
-  return { multiAccount, pending: false, channels };
+  return {
+    multiAccount,
+    pending: false,
+    channels,
+    ...(anyStale ? { stale: true, ...(oldestStaleAt !== undefined ? { queriedAt: oldestStaleAt } : {}) } : {}),
+  };
 }
 
 export interface OmpAccountChannelGroup {
@@ -803,6 +881,10 @@ export interface AntigravitySessionSwitchOption {
   channelMissingForModel?: boolean;
   disabledReason?: AntigravitySessionSwitchDisabledReason;
   quotaSummary: AntigravityChannelQuotaSummary[];
+  /** 展示用额度采集时间（含 24h 内参考缓存）。 */
+  quotaQueriedAt?: number;
+  /** true = 该账号当前展示的是超出 30m 实时窗的参考缓存。 */
+  quotaStale?: boolean;
 }
 
 function sessionSwitchOptionGroupRank(opt: AntigravitySessionSwitchOption): number {
@@ -815,19 +897,21 @@ function sessionSwitchOptionGroupRank(opt: AntigravitySessionSwitchOption): numb
  * 派生单会话手动切号候选项（双端 `+` 菜单共用真源）。
  * - 非多账号平台只返回空列表（调用方据此隐藏切号入口）；
  * - 排序：可选兼容账号（Pro 优先 → 未知）→ 当前绑定槽 → 不可用/缺 Pro 或缺通道槽，同组按槽位升序；
- * - 若当前模型要求 Pro（`argon`/`thirdParty`/`hydrogen`/`orchestrator`）或具体通道，依据 `/usage` 禁选不兼容账号。
+ * - 若当前模型要求 Pro（`argon`/`thirdParty`/`hydrogen`/`orchestrator`）或具体通道，依据实时 `/usage` 禁选不兼容账号（过期参考读数不锁死切号）。
  */
 export function antigravitySessionSwitchOptions(
   pool: AntigravityAccountPoolSnapshot | undefined,
   currentSlot: AntigravityAccountSlotId | undefined,
   modelId: string | undefined,
+  now = Date.now(),
 ): AntigravitySessionSwitchOption[] {
   if (!antigravityMultiAccountSupported(pool) || !pool) return [];
   const resolvedCurrent = currentSlot ?? pool.activeSlot;
   const requiresPro = Boolean(modelId && antigravityModelRequiresPro(modelId));
   const options = antigravityVisibleAccounts(pool).map((account): AntigravitySessionSwitchOption => {
     const current = account.slot === resolvedCurrent;
-    const quota = account.quota;
+    const display = antigravityDisplayQuota(account, now);
+    const quota = display && !display.stale ? display.quota : undefined;
     const hasPro = quota && quota.windows.length > 0 ? antigravityQuotaHasProChannels(quota) : undefined;
     const proMissingForModel = requiresPro && hasPro === false;
     const lacksAccess = antigravityQuotaLacksModelAccess(quota, modelId);
@@ -857,7 +941,9 @@ export function antigravitySessionSwitchOptions(
       proMissingForModel,
       ...(channelMissingForModel ? { channelMissingForModel: true } : {}),
       ...(disabledReason ? { disabledReason } : {}),
-      quotaSummary: antigravityAccountQuotaSummary(account),
+      quotaSummary: antigravityAccountQuotaSummary(account, now),
+      ...(display?.quota.queriedAt ? { quotaQueriedAt: display.quota.queriedAt } : {}),
+      ...(display?.stale ? { quotaStale: true } : {}),
     };
   });
   return options.sort((a, b) => {

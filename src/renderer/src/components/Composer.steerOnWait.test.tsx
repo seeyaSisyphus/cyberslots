@@ -22,8 +22,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
-
-import { useChatStore } from '../store/chatStore';
+import { OutboxIpcTestDouble } from '../../../../test/helpers/outboxIpcTestDouble';
+import { resetQueueDispatchForTest, useChatStore } from '../store/chatStore';
+import { bindOutboxSnapshotListener } from '../store/outboxBridge';
 import Composer from './Composer';
 
 const SID = 's-steer-wait';
@@ -51,6 +52,7 @@ const session = (over: Partial<SessionMeta> = {}): SessionMeta => ({
 let container: HTMLDivElement;
 let root: Root;
 let steer: Mock;
+let dbl: OutboxIpcTestDouble;
 
 /** 真实入口：往 contenteditable 写入文本并派发 input（ChipInput.onInput → emit）。 */
 function type(text: string): void {
@@ -87,12 +89,19 @@ const queued = (): { text: string }[] => (useChatStore.getState().queues[SID] ??
 
 describe('Composer · 等待中/塔会话立即注入', () => {
   beforeEach(() => {
-    window.cyberslots = {
-      ...window.cyberslots,
+    resetQueueDispatchForTest();
+    dbl = new OutboxIpcTestDouble({
+      readSessionGate: (sessionId) => {
+        const m = useChatStore.getState().sessions.find((s) => s.id === sessionId);
+        return m ? { exists: true, status: m.status, archived: m.archived === true } : { exists: false };
+      },
+    });
+    dbl.installOnWindow({
       sessionSteer: steer = vi.fn().mockResolvedValue(true),
       worktreeMergePrecheck: vi.fn().mockResolvedValue({ entries: [], dirty: false, mergeable: false, nothingToMerge: true }),
       sessionChangesList: vi.fn().mockResolvedValue([]),
-    } as never;
+    });
+    bindOutboxSnapshotListener(useChatStore.setState);
 
     vi.stubGlobal('electron', {
       ipcRenderer: { invoke: vi.fn().mockResolvedValue(null), on: vi.fn(), removeListener: vi.fn() },
@@ -102,7 +111,7 @@ describe('Composer · 等待中/塔会话立即注入', () => {
       settings: { language: 'zh', browserUse: { enabled: false }, computerUse: false } as never,
       sessions: [session()],
       ui: {},
-      queues: {},
+      queues: dbl.snapshot(),
       sending: {},
       dispatching: {},
       undoing: {},
@@ -124,6 +133,9 @@ describe('Composer · 等待中/塔会话立即注入', () => {
       root.unmount();
     });
     document.body.innerHTML = '';
+    dbl.dispose();
+    resetQueueDispatchForTest();
+    vi.clearAllMocks();
   });
 
   const mount = (): void => {
@@ -189,10 +201,11 @@ describe('Composer · 等待中/塔会话立即注入', () => {
   });
 
   it('已有排队消息：不注入 —— steer 只送新输入会插队（提交顺序倒置），仍走排队', async () => {
+    dbl.seed(SID, [{ id: 'q1', text: '先前排队的消息' }] as never);
     useChatStore.setState({
       sessions: [session()],
       ui: { [SID]: { modes: { planMode: false }, bgPending: { alive: 1, pending: 0 } } } as never,
-      queues: { [SID]: [{ id: 'q1', text: '先前排队的消息' }] } as never,
+      queues: dbl.snapshot(),
     });
     mount();
     type(TEXT);

@@ -1,0 +1,383 @@
+/**
+ * cliUpdateDiscovery —— CLI 升级的位置锚定（npm 全局根 / shim 反查）与版本探测缓存（registry / self check）。
+ * 从 engineCliUpdate.ts 抽出。
+ */
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { delimiter, dirname } from 'node:path';
+
+import type { EngineId } from '@shared/types';
+import { log } from '../log/logger';
+import { npmShimSuffixes, resolveNpmCliJs, resolveNpmCommand } from '../platform/npmExecutable';
+import { isAbsolutePath, isPathWithin, relativePath } from '../util/pathFlavor';
+import type { SelfCheckResult } from './engineCliUpdateParsers';
+import { npmNodeModulesRoots } from './npmGlobal';
+import type { EngineCliSpec, ResolvedCliSpec as ResolvedSpec } from './plugins';
+import { spawnProbe } from './spawnProbe';
+import { resolveSystemNode } from './systemNode';
+
+export interface NpmAnchor {
+  prefix: string;
+  packageName: string;
+  packageRoot: string;
+  entry: string;
+}
+
+export function normalizePath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+/** node_modules 根 → npm prefix（POSIX `<prefix>/lib/node_modules`，Windows `<prefix>/node_modules`）。 */
+export function nodeModulesPrefix(nodeModules: string): string {
+  const n = normalizePath(nodeModules);
+  if (n.endsWith('/lib/node_modules')) return n.slice(0, -'/lib/node_modules'.length);
+  return n.slice(0, -'/node_modules'.length);
+}
+
+/** 把候选绝对路径逐个映射回「哪个 npm 全局根的 node_modules 下的哪个包」（先到优先）。 */
+export function locateNpmAnchor(candidates: ReadonlyArray<string | undefined>): NpmAnchor | undefined {
+  const roots = npmNodeModulesRoots().map((r) => normalizePath(r));
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const norm = normalizePath(raw);
+    for (const nodeModules of roots) {
+      if (!isPathWithin(norm, nodeModules)) continue;
+      const rel = relativePath(nodeModules, norm);
+      if (!rel) continue;
+      const rest = rel.split(/[\\/]/);
+      if (!rest[0]) continue;
+      const packageName = rest[0].startsWith('@') ? `${rest[0]}/${rest[1] ?? ''}` : rest[0];
+      if (!packageName || packageName.endsWith('/')) continue;
+      return {
+        prefix: nodeModulesPrefix(nodeModules),
+        packageName,
+        packageRoot: `${nodeModules}/${packageName}`,
+        entry: norm,
+      };
+    }
+  }
+  return undefined;
+}
+
+/** 从解析产物里挑出「可锚定的绝对路径」候选（managedRoot 优先于 command + args）。 */
+export function anchorCandidates(spec: ResolvedSpec): string[] {
+  const out: string[] = [];
+  if (spec.managedRoot) out.push(spec.managedRoot);
+  for (const p of [spec.command, ...spec.args]) {
+    if (!p) continue;
+    if (!isAbsolutePath(p)) continue;
+    out.push(p);
+  }
+  return out;
+}
+
+function pathShimCandidates(command: string): string[] {
+  if (!command) return [];
+  if (/[\\/]/.test(command)) return [command];
+  const name = command.replace(/\.(cmd|bat|ps1|exe)$/i, '');
+  const out: string[] = [];
+  for (const nodeModules of npmNodeModulesRoots()) {
+    const prefix = nodeModulesPrefix(nodeModules);
+    for (const ext of npmShimSuffixes(process.platform)) {
+      out.push(`${prefix}/${name}${ext}`);
+      out.push(`${prefix}/bin/${name}${ext}`);
+    }
+  }
+  return out;
+}
+
+/** 从 npm shim 文本里抠出它真正启动的包路径（`node_modules\<pkg>\...`）。 */
+export function packageFromShimText(text: string): string | undefined {
+  const m = /node_modules[\\/](@[^\\/\s"']+[\\/][^\\/\s"']+|[^\\/\s"']+)/.exec(text);
+  const hit = m?.[1];
+  return hit ? hit.replace(/\\/g, '/') : undefined;
+}
+
+/** PATH 形态的锚定：读 shim 文本 → 包名 → 在该 prefix 下定位包根。 */
+export function locateAnchorViaShim(command: string, declaredPackage?: string): NpmAnchor | undefined {
+  for (const shim of pathShimCandidates(command)) {
+    let pkg: string | undefined;
+    let entry = normalizePath(shim);
+    try {
+      if (!existsSync(shim)) continue;
+      const real = realpathSync(shim);
+      if (real !== shim) {
+        const fromLink = packageFromShimText(real);
+        if (fromLink) {
+          pkg = fromLink;
+          entry = normalizePath(real);
+        }
+      }
+      if (!pkg) {
+        const st = statSync(shim);
+        if (!st.isFile() || st.size > 256 * 1024) continue;
+        const text = readFileSync(shim, 'utf8');
+        pkg = packageFromShimText(text) ?? declaredPackage;
+      }
+    } catch {
+      continue;
+    }
+    if (!pkg) continue;
+    for (const nodeModules of npmNodeModulesRoots().map((r) => normalizePath(r))) {
+      const prefix = nodeModulesPrefix(nodeModules);
+      if (!isPathWithin(entry, prefix)) continue;
+      const packageRoot = `${nodeModules}/${pkg}`;
+      if (!existsSync(packageRoot)) continue;
+      return { prefix, packageName: pkg, packageRoot, entry };
+    }
+  }
+  return undefined;
+}
+
+// ------------------------------------------------------- npm 全局 prefix
+
+let npmGlobalPrefixCache: string | null | undefined;
+
+export function npmGlobalPrefix(): string | undefined {
+  if (npmGlobalPrefixCache !== undefined) return npmGlobalPrefixCache ?? undefined;
+  try {
+    const launch = npmLaunch(['prefix', '-g']);
+    const res = spawnSync(launch.command, launch.args, {
+      ...(launch.shell ? { shell: true } : {}),
+      ...(launch.env ? { env: launch.env } : {}),
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    const line = (res.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).pop();
+    npmGlobalPrefixCache = line ? normalizePath(line) : null;
+  } catch {
+    npmGlobalPrefixCache = null;
+  }
+  return npmGlobalPrefixCache ?? undefined;
+}
+
+export function resetNpmGlobalPrefixCache(): void {
+  npmGlobalPrefixCache = undefined;
+}
+
+export interface NpmLaunchSpec {
+  command: string;
+  args: string[];
+  shell?: boolean;
+  env?: NodeJS.ProcessEnv;
+  viaNpmCli: boolean;
+}
+
+export function npmLaunch(args: readonly string[], prefix?: string): NpmLaunchSpec {
+  const resolution = resolveNpmCliJs({ platform: process.platform, prefix });
+  if (!resolution) {
+    return { ...resolveNpmCommand({ platform: process.platform, args }), viaNpmCli: false };
+  }
+
+  const systemNode = resolveSystemNode();
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (systemNode) delete env.ELECTRON_RUN_AS_NODE;
+  else env.ELECTRON_RUN_AS_NODE = '1';
+
+  return {
+    ...resolveNpmCommand({
+      platform: process.platform,
+      args,
+      npmCliJs: resolution.npmCliJs,
+      nodePath: systemNode ?? process.execPath,
+    }),
+    env,
+    viaNpmCli: true,
+  };
+}
+
+// --------------------------------------------------------- latest 版本查询
+
+const LATEST_TTL_MS = 10 * 60_000;
+const LATEST_TIMEOUT_MS = 12_000;
+
+interface LatestEntry {
+  value?: string;
+  failedAt?: number;
+}
+const latestCache = new Map<string, LatestEntry>();
+const latestInFlight = new Map<string, Promise<string | undefined>>();
+
+let registryCache: string | undefined;
+export function npmRegistry(): string {
+  if (registryCache !== undefined) return registryCache;
+  let value = 'https://registry.npmjs.org';
+  try {
+    const launch = npmLaunch(['config', 'get', 'registry']);
+    const res = spawnSync(launch.command, launch.args, {
+      ...(launch.shell ? { shell: true } : {}),
+      ...(launch.env ? { env: launch.env } : {}),
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    const line = (res.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).pop();
+    if (line && /^https?:\/\//.test(line)) value = line.replace(/\/+$/, '');
+  } catch {
+    /* 读不到就用官方源 */
+  }
+  registryCache = value;
+  return value;
+}
+
+export function resetNpmRegistryCache(): void {
+  registryCache = undefined;
+}
+
+function registryUrl(packageName: string): string {
+  const base = npmRegistry();
+  const path = packageName.startsWith('@') ? packageName.replace('/', '%2F') : packageName;
+  return `${base}/${path}`;
+}
+
+async function fetchLatest(packageName: string, tag: string): Promise<string | undefined> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), LATEST_TIMEOUT_MS);
+  try {
+    const res = await fetch(registryUrl(packageName), {
+      signal: ctrl.signal,
+      headers: { accept: 'application/json' },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = (await res.json()) as { 'dist-tags'?: Record<string, unknown> };
+    const latest = data['dist-tags']?.[tag];
+    return typeof latest === 'string' && latest.trim() ? latest.trim() : undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function latestFor(packageName: string, force: boolean, tag = 'latest'): Promise<string | undefined> {
+  const key = `${packageName}@${tag}`;
+  const cached = latestCache.get(key);
+  if (!force && cached) {
+    if (cached.value) return Promise.resolve(cached.value);
+    if (cached.failedAt && Date.now() - cached.failedAt < LATEST_TTL_MS) return Promise.resolve(undefined);
+  }
+  const running = latestInFlight.get(key);
+  if (running) return running;
+  const p = fetchLatest(packageName, tag)
+    .then((value) => {
+      latestCache.set(key, value ? { value } : { failedAt: Date.now() });
+      return value;
+    })
+    .catch((err) => {
+      latestCache.set(key, { failedAt: Date.now() });
+      log.warn('engine.update', 'latest version lookup failed', { packageName, tag, registry: npmRegistry() }, err);
+      return undefined;
+    })
+    .finally(() => {
+      if (latestInFlight.get(key) === p) latestInFlight.delete(key);
+    });
+  latestInFlight.set(key, p);
+  return p;
+}
+
+const selfCheckCache = new Map<string, { value?: SelfCheckResult; at?: number; failedAt?: number }>();
+const selfCheckInFlight = new Map<string, Promise<SelfCheckResult | undefined>>();
+let selfCheckGeneration = 0;
+
+export function invalidateSelfCheckCache(): void {
+  selfCheckGeneration++;
+  selfCheckCache.clear();
+  selfCheckInFlight.clear();
+}
+
+export function resetLatestCache(): void {
+  latestCache.clear();
+  latestInFlight.clear();
+  invalidateSelfCheckCache();
+}
+
+// ------------------------------------------------- 自带更新器 check 查询
+
+export function selfSpawnEnv(command: string, prependCommandDir = false): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (command === process.execPath) env.ELECTRON_RUN_AS_NODE = '1';
+  else delete env.ELECTRON_RUN_AS_NODE;
+  if (prependCommandDir && /[\\/]/.test(command)) {
+    const dir = dirname(command);
+    const key = Object.keys(env).find((k) => k.toLowerCase() === 'path') ?? 'PATH';
+    env[key] = env[key] ? `${dir}${delimiter}${env[key]}` : dir;
+  }
+  return env;
+}
+
+function selfCheckKey(engine: EngineId, resolved: ResolvedSpec): string {
+  return `${engine}|${resolved.command}|${resolved.args.join('\u0000')}`;
+}
+
+export function checkSelfUpdate(
+  engine: EngineId,
+  spec: EngineCliSpec,
+  resolved: ResolvedSpec,
+  force: boolean,
+): Promise<SelfCheckResult | undefined> {
+  const updater = spec.selfUpdater;
+  if (!updater?.checkArgs?.length || !updater.parseCheck) return Promise.resolve(undefined);
+  const key = selfCheckKey(engine, resolved);
+  const cached = selfCheckCache.get(key);
+  if (!force && cached) {
+    if (cached.value && cached.at && Date.now() - cached.at < LATEST_TTL_MS) return Promise.resolve(cached.value);
+    if (cached.failedAt && Date.now() - cached.failedAt < LATEST_TTL_MS) return Promise.resolve(undefined);
+  }
+  const running = selfCheckInFlight.get(key);
+  if (running) return running;
+
+  const generation = selfCheckGeneration;
+  const args = [...resolved.args, ...updater.checkArgs];
+  const configuredTimeout = updater.checkTimeoutMs ?? 15_000;
+  const timeoutMs = force ? configuredTimeout : Math.min(configuredTimeout, 5_000);
+  const p = spawnProbe(
+    {
+      command: resolved.command,
+      args,
+      shell: resolved.shell,
+      env: selfSpawnEnv(resolved.command, updater.prependCommandDir),
+    },
+    timeoutMs,
+  )
+    .then((res) => {
+      if (generation !== selfCheckGeneration) return undefined;
+      if (res.timedOut || res.status !== 0) {
+        selfCheckCache.set(key, { failedAt: Date.now() });
+        log.warn('engine.update', 'self-updater check failed', {
+          engine,
+          command: resolved.command,
+          status: res.status,
+          timedOut: res.timedOut,
+          error: res.error,
+        });
+        return undefined;
+      }
+      const parsed = updater.parseCheck!(`${res.stdout}\n${res.stderr}`);
+      if (!parsed) {
+        selfCheckCache.set(key, { failedAt: Date.now() });
+        log.warn('engine.update', 'self-updater check output unparsed', { engine, command: resolved.command });
+        return undefined;
+      }
+      selfCheckCache.set(key, { value: parsed, at: Date.now() });
+      return parsed;
+    })
+    .catch((err) => {
+      if (generation === selfCheckGeneration) selfCheckCache.set(key, { failedAt: Date.now() });
+      log.warn('engine.update', 'self-updater check threw', { engine, command: resolved.command }, err);
+      return undefined;
+    })
+    .finally(() => {
+      if (selfCheckInFlight.get(key) === p) selfCheckInFlight.delete(key);
+    });
+  selfCheckInFlight.set(key, p);
+  return p;
+}
+
+export function npmRegistryForProbe(): string {
+  registryCache = undefined;
+  return npmRegistry();
+}
+
+export function npmGlobalPrefixForProbe(): string | undefined {
+  npmGlobalPrefixCache = undefined;
+  return npmGlobalPrefix();
+}

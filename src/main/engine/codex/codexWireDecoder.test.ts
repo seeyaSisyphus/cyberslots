@@ -2,7 +2,14 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { CanonicalLifecycleKernel, TurnLifecycleKernel, validateCanonicalFrame } from '../ir';
+import {
+  CanonicalLifecycleKernel,
+  EngineSessionPipeline,
+  ShadowDualRunComparator,
+  TurnLifecycleKernel,
+  validateCanonicalFrame,
+} from '../ir';
+import { DEFAULT_CODEX_FALLBACK_PROFILE } from './CodexAdapter';
 import {
   decodeCodexToolUpsertFrame,
   decodeCodexWireFrame,
@@ -227,6 +234,46 @@ describe('codexWireDecoder (pure wire -> CanonicalFrame)', () => {
       for (const frame of frames) {
         expect(validateCanonicalFrame(frame)).toEqual({ ok: true });
       }
+    }
+  });
+
+  it('matches legacy TurnLifecycleKernel path with zero ShadowDualRunComparator mismatches across recorded codex snapshots', () => {
+    if (!existsSync(CODEX_SNAPSHOT_ROOT)) return;
+    const scenarios = readdirSync(CODEX_SNAPSHOT_ROOT, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && existsSync(join(CODEX_SNAPSHOT_ROOT, d.name, 'wire.jsonl')))
+      .map((d) => d.name)
+      .sort();
+
+    expect(scenarios.length).toBeGreaterThan(0);
+    for (const scenario of scenarios) {
+      const comparator = new ShadowDualRunComparator({
+        sessionId: `codex-shadow-${scenario}`,
+        engine: 'codex',
+        kernel: 'turnSettlement',
+      });
+      const legacyKernel = new TurnLifecycleKernel({
+        sessionId: `codex-shadow-legacy-${scenario}`,
+        engine: 'codex',
+        emit: (ev) => comparator.recordLegacy(ev),
+      });
+      const pipeline = new EngineSessionPipeline({
+        engine: 'codex',
+        sessionId: `codex-shadow-pipe-${scenario}`,
+        profile: DEFAULT_CODEX_FALLBACK_PROFILE,
+        emit: () => undefined,
+        shadowComparator: comparator,
+      });
+
+      legacyKernel.beginPrompt({ turnId: 1 });
+      pipeline.beginPrompt({ turnId: 1 });
+      for (const rec of readWireLines(scenario)) {
+        const res = decodeCodexWireResult(rec, { turnId: 1 });
+        legacyKernel.applyDecodeResult(res);
+        pipeline.applyDecodeResult(res);
+      }
+      expect(comparator.summary().mismatched, `scenario ${scenario}`).toBe(0);
+      pipeline.dispose({ settleOpenTurn: false });
+      expect(pipeline.isDisposed()).toBe(true);
     }
   });
 });

@@ -23,6 +23,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Copy, FolderOpen, GitBranch, MessageSquare, RefreshCw, Trash2 } from 'lucide-react';
 
 import type { WorktreeManageBranch, WorktreeManageCheckout, WorktreeManageList } from '@shared/ipc';
+import { stripIpcError } from '@shared/ipcError';
 import { pathBaseName } from '@shared/remote';
 
 import { useLang, useT } from '../i18n';
@@ -42,14 +43,6 @@ type ConfirmTarget =
   | { kind: 'checkout'; item: WorktreeManageCheckout }
   | { kind: 'branch'; item: WorktreeManageBranch }
   | { kind: 'cleanup'; items: WorktreeManageCheckout[] };
-
-/** 剥掉 ipcRenderer.invoke 的错误包装前缀（同 SettingsView 本地口径），只把主进程
- *  的真实原因交给用户。 */
-function stripIpcError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
-  return (m?.[1] || raw).trim();
-}
 
 /** 未合流提交判定（待合流胶囊 / force 闸 / 筛选共用）：有领先提交且未全并入基线。 */
 function hasUnmergedCommits(c: Pick<WorktreeManageCheckout, 'commitsAhead' | 'merged'>): boolean {

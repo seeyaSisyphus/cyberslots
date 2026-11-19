@@ -8,6 +8,7 @@
  *  · 直接复用于 `DshAdapter` 与 `dshWireDecoder.test.ts` 的真实 `wire.jsonl` 回放验证。
  */
 
+import { optStr as strOf } from '@shared/jsonNarrow';
 import { isBuiltinMcpTool } from '@shared/mcpToolName';
 import type {
   GoalInfo,
@@ -37,10 +38,6 @@ import {
   type DshEventsItem,
   type DshModelSelection,
 } from './protocol';
-
-function strOf(v: unknown): string | undefined {
-  return typeof v === 'string' && v ? v : undefined;
-}
 
 /** DSH 工具种类按名兜底（0.1.2 起无 view.kind 词表可透传）。 */
 export function mapDshToolKind(name: string): string {

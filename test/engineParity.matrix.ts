@@ -98,7 +98,7 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     id: 'registry.mcpEngineId',
     kind: 'registry',
     consequence: 'McpEngineId 字面量联合缺项 → MCP 注册表无法投影到该引擎',
-    probe: { kind: 'regex-window', file: 'src/shared/types.ts', anchor: 'export type McpEngineId', window: 4 },
+    probe: { kind: 'regex-window', file: 'src/shared/domain/engine.ts', anchor: 'export type McpEngineId', window: 4 },
     stage: 'P2',
   },
   {

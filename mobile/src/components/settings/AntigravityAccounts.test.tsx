@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import { clearAntigravityPoolCache } from '@shared/antigravityPoolCache';
 
 import { useI18nStore } from '../../i18n';
 import { client } from '../../store/remoteStore';
@@ -15,14 +16,15 @@ vi.mock('../../rpc/client', async (importOriginal) =>
 );
 
 const url = 'https://accounts.google.com/o/oauth2/auth?client_id=FAKE_CLIENT';
+const FRESH_AT = Date.now();
 const pool: AntigravityAccountPoolSnapshot = {
   activeSlot: 1,
-  queriedAt: 1,
+  queriedAt: FRESH_AT,
   accounts: [
     {
       slot: 1, isolated: false, configured: true, status: 'ready', email: 'account1@example.com',
       quota: {
-        queriedAt: 1,
+        queriedAt: FRESH_AT,
         windows: [
           { channel: 'gemini', window: 'weekly', remainingFraction: 0.985 },
           { channel: 'gemini', window: '5h', remainingFraction: 1 },
@@ -40,7 +42,11 @@ const pool: AntigravityAccountPoolSnapshot = {
 
 const callMock = vi.spyOn(client, 'call');
 const roots: Root[] = [];
+beforeEach(() => {
+  clearAntigravityPoolCache(client.call);
+});
 afterEach(async () => {
+  clearAntigravityPoolCache(client.call);
   for (const root of roots.splice(0)) await act(async () => root.unmount());
   document.body.innerHTML = '';
   vi.clearAllMocks();
@@ -135,7 +141,7 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
             configured: true,
             status: 'ready',
             quota: {
-              queriedAt: 1,
+              queriedAt: FRESH_AT,
               windows: [
                 { channel: 'thirdParty', window: '5h', remainingFraction: 0.25 },
                 { channel: 'thirdParty', window: 'weekly', remainingFraction: 0 },
@@ -467,5 +473,112 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
     expect(container.textContent).toContain('正在完成登录');
     expect(container.textContent).not.toContain('已登录，额度查询中');
     expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '切换')).toHaveLength(0);
+  });
+
+  it('24h staleQuota 状态行展示参考时间，单槽刷新只让目标槽旋转', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    const now = Date.now();
+    const staleAt = now - 2 * 3_600_000;
+    const stalePool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: staleAt,
+      multiAccountSupported: true,
+      refreshing: true,
+      refreshingSlots: [2],
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          email: 'm1@example.com',
+          staleQuota: {
+            queriedAt: staleAt,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.55 }],
+          },
+        },
+        {
+          slot: 2,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'm2@example.com',
+          quota: {
+            queriedAt: now,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.9 }],
+          },
+        },
+      ],
+    };
+    callMock.mockImplementation(async (method, params) => {
+      if (method === 'antigravity.accountRefresh') {
+        const slot = (params as { slot: number }).slot;
+        return { ...stalePool, refreshing: true, refreshingSlots: [slot] };
+      }
+      return stalePool;
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<AntigravityAccounts />);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(container.textContent).toContain('55%');
+    expect(container.textContent).toContain('参考 · 2h');
+
+    const slotRefreshBtns = [...container.querySelectorAll<HTMLButtonElement>('button[aria-label="刷新此账号额度"]')];
+    expect(slotRefreshBtns).toHaveLength(2);
+    expect(slotRefreshBtns[0]!.disabled).toBe(false);
+    expect(slotRefreshBtns[1]!.disabled).toBe(true);
+    expect(slotRefreshBtns[1]!.querySelector('svg[aria-label="loading"]')).toBeTruthy();
+
+    await act(async () => {
+      slotRefreshBtns[0]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(client.call).toHaveBeenCalledWith('antigravity.accountRefresh', { slot: 1 }, 60_000);
+  });
+
+  it('refreshingScope 为 single 时顶部刷新按钮可点，为 all 时禁用防连点', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    callMock
+      .mockResolvedValueOnce({
+        activeSlot: 1,
+        queriedAt: FRESH_AT,
+        multiAccountSupported: true,
+        refreshing: true,
+        refreshingScope: 'single',
+        refreshingSlots: [1],
+        accounts: [{ slot: 1, isolated: false, configured: true, status: 'ready', email: 'm1@example.com' }],
+      })
+      .mockResolvedValue({
+        activeSlot: 1,
+        queriedAt: FRESH_AT,
+        multiAccountSupported: true,
+        refreshing: true,
+        refreshingScope: 'all',
+        refreshingSlots: [1],
+        accounts: [{ slot: 1, isolated: false, configured: true, status: 'ready', email: 'm1@example.com' }],
+      });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<AntigravityAccounts />);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+
+    const topBtn = container.querySelector<HTMLButtonElement>('button[aria-label="刷新账号状态"]');
+    expect(topBtn?.disabled).toBe(false);
+
+    await act(async () => {
+      topBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(topBtn?.disabled).toBe(true);
   });
 });

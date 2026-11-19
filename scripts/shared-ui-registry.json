@@ -163,6 +163,40 @@
       "extraExports": ["QUOTA_TONE_CSS"],
       "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "TriStateCheckbox",
+      "shared": "src/shared-ui/components/TriStateCheckbox.tsx",
+      "desktop": "src/renderer/src/components/TriStateCheckbox.tsx",
+      "mobile": "mobile/src/components/TriStateCheckbox.tsx",
+      "exports": ["TriStateCheckbox"],
+      "adapter": {
+        "mobile": "memo 适配器：改用 element=\"div\"（div[role=checkbox]）、iconSize=12、h-5 w-5 与 active:scale-90 触觉圆角；桌面为纯 re-export"
+      },
+      "wrapperBudget": { "lines": 24, "statements": 3, "tokens": 120 },
+      "copyRunTokens": 40
+    },
+    {
+      "name": "EngineBuiltinAgentsBlock",
+      "shared": "src/shared-ui/components/EngineBuiltinAgentsBlock.tsx",
+      "desktop": "src/renderer/src/components/EngineBuiltinAgentsBlock.tsx",
+      "mobile": "mobile/src/components/EngineBuiltinAgentsBlock.tsx",
+      "exports": ["EngineBuiltinAgentsBlock"],
+      "adapter": {
+        "desktop": "memo 适配器：useChatStore + useT 注入文案、claudeModelLabels 与 Tip 描述插槽",
+        "mobile": "memo 适配器：useRemoteStore + useT 注入文案、evidence 与 SettingGroup 容器插槽，compact=true"
+      },
+      "wrapperBudget": { "lines": 56, "statements": 4, "tokens": 340 },
+      "copyRunTokens": 40
+    },
+    {
+      "name": "HighlightText",
+      "shared": "src/shared-ui/components/HighlightText.tsx",
+      "desktop": "src/renderer/src/components/HighlightText.tsx",
+      "mobile": "mobile/src/components/HighlightText.tsx",
+      "exports": ["HighlightText"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
     }
   ]
 }

@@ -57,7 +57,7 @@ function makeHandler(m: SessionMeta, extraRoots: string[]) {
   const sessions = {
     // requireRemoteSession 走 list().find() + isRemoteVisible（非 archived/sidechat/race）。
     list: () => [m],
-    remoteRuntimeSnapshot: () => undefined,
+    runtimeSnapshotFor: () => undefined,
     warmUp: async () => undefined,
     extraRootsOf,
   };

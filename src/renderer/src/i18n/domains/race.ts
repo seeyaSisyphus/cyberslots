@@ -427,7 +427,7 @@ export const en: Record<keyof typeof zh, string> = {
   raceSeedKindVague: "Vague reference — may carry no information",
   raceSeedKindDup: "Duplicates the task description",
   raceSeedTipTitle: "This digest goes to",
-  raceSeedTipWhy: "Builder and Auditor do not receive it: the Builder only follows the final plan (out-of-scope edits land on disk and the auditor cannot see them), so constraints are carried by the judge's 「约束与不做的事」 section.",
+  raceSeedTipWhy: "Builder and Auditor do not receive it: the Builder only follows the final plan (out-of-scope edits land on disk and the auditor cannot see them), so constraints are carried by the judge's 'Constraints & out of scope' section.",
   raceSeedReadback: "{n} context item(s) included",
   raceSeedReadbackTitle: "Context included in this race (read-only, frozen at start)",
   raceSeedReadbackHint: "Context selected and frozen at launch (full history is loaded into independent sessions; user-only requests travel with the task)",

@@ -16,7 +16,6 @@ import {
   Archive,
   ArchiveRestore,
   CalendarX2,
-  Check,
   CheckSquare,
   ChevronDown,
   ChevronRight,
@@ -28,7 +27,6 @@ import {
   Layers,
   List,
   MessageCircle,
-  Minus,
   Search,
   Sparkles,
   Trash2,
@@ -39,7 +37,20 @@ import {
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { timeAgo } from '@shared/format';
-import { isStaleSearch, searchEnterIntent } from '@shared/searchIntent';
+import {
+  clampArchiveCleanupDays,
+  compareArchivedSessions,
+  computeArchiveCleanupCutoff,
+  DEFAULT_ARCHIVE_CLEANUP_DAYS,
+  deriveTriSelectionState,
+  filterExpiredArchivedSessions,
+} from '@shared/archiveModel';
+import { useArchiveController } from '@shared-ui/hooks/useArchiveController';
+import {
+  useSessionSearchController,
+  type AggregatedSessionHits,
+  type SessionSearchFilterMode,
+} from '@shared-ui/hooks/useSessionSearchController';
 import {
   archivedDisplayTimestamp,
   groupSessionsByPosition,
@@ -56,42 +67,15 @@ import { ENGINE_SHORT_LABELS } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
+import { HighlightText } from './HighlightText';
+import { TriStateCheckbox } from './TriStateCheckbox';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
+import { useBatchSessionMutation, type BatchFlowState } from '../hooks/useBatchSessionMutation';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { Tip } from './Tip';
 import { IconButton } from './IconButton';
 import { Select } from './Select';
-
-/** 圆形复选指示器（未选为清爽细圈，全选为实心带勾，半选为实心带减号）。 */
-function SelectionCircle({
-  state,
-  onClick,
-  className = '',
-}: {
-  state: 'checked' | 'indeterminate' | 'unchecked';
-  onClick?: (e: React.MouseEvent) => void;
-  className?: string;
-}): JSX.Element {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition-all duration-150 ${
-        state === 'checked' || state === 'indeterminate'
-          ? 'bg-accent text-white shadow-xs'
-          : 'border border-line/80 bg-transparent hover:border-accent text-transparent'
-      } ${className}`}
-      aria-checked={state === 'checked' ? 'true' : state === 'indeterminate' ? 'mixed' : 'false'}
-    >
-      {state === 'checked' ? (
-        <Check size={10} strokeWidth={3} className="text-white" />
-      ) : state === 'indeterminate' ? (
-        <Minus size={10} strokeWidth={3} className="text-white" />
-      ) : null}
-    </button>
-  );
-}
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 const SEARCH_LIMIT = 200;
@@ -99,15 +83,11 @@ const FLAT_PAGE_SIZE = 50;
 const GROUP_PAGE_SIZE = 50;
 let searchNonce = 0;
 
-type ArchiveSearchMode = 'all' | 'titles' | 'messages';
+type ArchiveSearchMode = SessionSearchFilterMode;
 type ArchiveSortMode = 'archived-desc' | 'archived-asc' | 'updated-desc' | 'updated-asc' | 'created-desc' | 'created-asc' | 'title-asc' | 'title-desc';
 
 /** 单个归档会话在当前搜索词下的聚合命中（与 GlobalSearchDialog 同构）。 */
-interface SessionSearchResult {
-  titleHit?: SearchHit;
-  contentHits: SearchHit[];
-  totalMatches: number;
-}
+type SessionSearchResult = AggregatedSessionHits<SearchHit>;
 
 /** 删除流程类别：父级三类批量流程（清空全部 / 按天清理 / 批量删除）与两个
  *  子级入口（单行删除 / 清空本组）。全部收口到同一个执行器，保证同一时刻
@@ -116,12 +96,7 @@ type DeleteFlowKind = 'clearAll' | 'cleanup' | 'batch' | 'row' | 'group';
 
 /** 删除流程运行态：kind 是流程类别，key 是作用对象（单行 = 会话 id，
  *  清空本组 = 组键），current/total 是实时进度（已处理 / 目标总数）。 */
-interface DeleteFlowState {
-  kind: DeleteFlowKind;
-  key?: string;
-  current: number;
-  total: number;
-}
+type DeleteFlowState = BatchFlowState<DeleteFlowKind>;
 
 /** 删除流程收尾结果：deleted 成功删除数，failed 失败数，kept 保留数
  *  （未处理 + 已跳过 + 失败），aborted 是否被用户中止。 */
@@ -142,14 +117,16 @@ export default function ArchivedView(): JSX.Element | null {
   // 「还原」，快照里已被还原的会话照样被物理删除。现在全部删除入口（含单行
   // 删除 / 清空本组）统一走 runDeleteFlow：同一时刻只允许一个在跑，其余破坏性
   // 与还原入口、关窗动作全部锁定。
-  const flowRef = useRef<DeleteFlowState | null>(null);
-  const [activeFlow, setActiveFlow] = useState<DeleteFlowState | null>(null);
-  /** 中止令牌：循环在两条之间检查；点击「停止」后在途那一条自然收尾。 */
-  const abortRef = useRef(false);
-  const [abortPending, setAbortPending] = useState(false);
+  const {
+    busy: deletingAny,
+    activeFlow,
+    abortPending,
+    run: runBatchMutation,
+    requestAbort,
+  } = useBatchSessionMutation<DeleteFlowKind>();
+  const { busy: batchRestoring, run: runRestoreBatch } = useBatchSessionMutation<'restore'>();
   /** 批量流程结束后的结果条（成功 / 部分失败 / 已中止都如实收尾）。 */
   const [outcome, setOutcome] = useState<DeleteOutcome | null>(null);
-  const deletingAny = activeFlow !== null;
   const clearingAll = activeFlow?.kind === 'clearAll';
   const cleaning = activeFlow?.kind === 'cleanup';
   const batchDeleting = activeFlow?.kind === 'batch';
@@ -160,28 +137,69 @@ export default function ArchivedView(): JSX.Element | null {
   // 排序：默认按归档时间（最近归档在前），支持更新时间/创建时间与标题正倒序。
   const [sortMode, setSortMode] = useState<ArchiveSortMode>('archived-desc');
   const sortedArchived = useMemo(() => sortArchived(archived, sortMode), [archived, sortMode]);
+  const {
+    cleanupDays: days,
+    setCleanupDays: setDays,
+    preview,
+    setPreview,
+    cutoff,
+    cleanupMatches,
+    matchCount,
+    batchMode,
+    setBatchMode,
+    selectedIds,
+    setSelectedIds,
+    toggleSelectOne,
+    selectMultiple,
+    toggleSelectAll: toggleScopeSelectAll,
+    exitBatchMode,
+    triStateOf,
+  } = useArchiveController({ sessions: sortedArchived, preserveOutsideScope: true });
+  const baseSessions = useMemo(
+    () => (preview ? cleanupMatches : sortedArchived),
+    [preview, cleanupMatches, sortedArchived],
+  );
+  const baseSessionIds = useMemo(() => new Set(baseSessions.map((s) => s.id)), [baseSessions]);
+  const executeSearch = useCallback(
+    (text: string) =>
+      window.cyberslots.sessionSearch({
+        query: text,
+        limit: SEARCH_LIMIT,
+        sessionIds: useChatStore.getState().sessions.filter((s) => s.archived).map((s) => s.id),
+      }),
+    [],
+  );
   // 全文搜索：与 GlobalSearchDialog 相同，请求主进程 sessionSearch 后按
   // archived sessionIds 过滤。标题与内容均命中同一会话时按会话聚合展示。
-  const [query, setQuery] = useState('');
-  const [committedQuery, setCommittedQuery] = useState('');
-  const [searchMode, setSearchMode] = useState<ArchiveSearchMode>('all');
-  const [rawHits, setRawHits] = useState<SearchHit[]>([]);
-  const [searching, setSearching] = useState(false);
-  const reqSeqRef = useRef(0);
+  const {
+    query,
+    committedQuery,
+    filterMode: searchMode,
+    setFilterMode: setSearchMode,
+    searching,
+    stale,
+    bySession: hitsBySession,
+    counts: searchCounts,
+    runSearch,
+    handleInputChange,
+    submitSearch,
+  } = useSessionSearchController<SearchHit>({
+    executeSearch,
+    scopeSessionIds: baseSessionIds,
+    filterHitsByMode: true,
+  });
+  const committedQueryRef = useRef(committedQuery);
+  committedQueryRef.current = committedQuery;
   // 按天清理：手动触发（无自动删除——归档的承诺是「数据全保留」）。
   // days 默认 30；cutoff 以 updatedAt（最近活跃）为准。
   const [cleanupOpen, setCleanupOpen] = useState(false);
-  // 预览模式：列表只看「将被删除的会话」，搜索在此子集内继续 AND 过滤；
-  // 但实际删除范围始终是 matchCount 全集，搜索词不会缩小删除范围。
-  const [preview, setPreview] = useState(false);
   // 二次确认弹窗（方案 A：物理删除，不可撤销，无 undo）。
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmCount, setConfirmCount] = useState(0);
   // 「清空全部」独立确认弹窗：数量 + 不可恢复 + 可中止声明。批量高危操作不该
-  // 只靠按钮二段武装，必须有独立确认面（并在执行期就地展示进度与「停止」）。
+  // 只靠按钮二段武装直接开跑，必须有独立确认面（并在执行期就地展示进度与「停止」）。
   const [clearAllConfirmOpen, setClearAllConfirmOpen] = useState(false);
   const [clearAllCount, setClearAllCount] = useState(0);
-  const [days, setDays] = useState(30);
   const [cleanupResult, setCleanupResult] = useState<{ deleted: number; failed: number; kept: number; aborted: boolean } | null>(null);
   // Soft keep-alive：组件本身常驻在 App 树里，关闭弹窗只是 return null，
   // 所有 useState 都还在。这里额外保存列表滚动位置，重开时恢复。
@@ -191,79 +209,12 @@ export default function ArchivedView(): JSX.Element | null {
   const archiveScopeKey = useMemo(() => archived.map((s) => s.id).join('|'), [archived]);
   const archiveScopeDirtyRef = useRef(false);
 
-  // 回车提交检索（与 GlobalSearchDialog 同口径：打字零请求、无防抖）；
-  // scope 变化时也按已提交词重查，保证新归档/刚删除的会话与结果一致。
-  const runSearch = useCallback((text: string, keepOnError = false) => {
-    const q = text.trim();
-    if (!q) {
-      reqSeqRef.current += 1; // 作废在途请求，防止清空后旧结果回流。
-      setRawHits([]);
-      setSearching(false);
-      return;
-    }
-    setSearching(true);
-    const seq = ++reqSeqRef.current;
-    const sessionIds = useChatStore.getState().sessions.filter((s) => s.archived).map((s) => s.id);
-    void (async () => {
-      try {
-        const hits = await window.cyberslots.sessionSearch({ query: q, limit: SEARCH_LIMIT, sessionIds });
-        if (seq !== reqSeqRef.current) return;
-        setRawHits(hits);
-      } catch {
-        if (seq !== reqSeqRef.current) return;
-        if (!keepOnError) setRawHits([]);
-      } finally {
-        if (seq === reqSeqRef.current) setSearching(false);
-      }
-    })();
-  }, []);
-
-  const handleInputChange = (val: string): void => {
-    setQuery(val);
-    // 打字零请求：仅更新输入框视觉值；输入清空立即复位到全量归档列表，不等回车
-    if (!val.trim()) {
-      reqSeqRef.current += 1; // 作废在途请求，防止慢响应把结果写回
-      setCommittedQuery('');
-      setRawHits([]);
-      setSearching(false);
-    }
-  };
-
-  const cutoff = Date.now() - days * 86_400_000;
-  const cleanupMatches = useMemo(
-    () => sortedArchived.filter((s) => s.updatedAt < cutoff),
-    [sortedArchived, cutoff],
-  );
-  const matchCount = cleanupMatches.length;
   // 过滤与高亮一律以已提交搜索词为准（输入框现值只是未提交的编辑态）。
   const q = committedQuery.trim().toLowerCase();
-  // 输入框现值 ≠ 已提交词：结果已过时，列表变暗提示（与 GlobalSearchDialog 同口径）。
-  const stale = isStaleSearch(query, committedQuery);
-  const baseSessions = useMemo(
-    () => (preview ? cleanupMatches : sortedArchived),
-    [preview, cleanupMatches, sortedArchived],
+  const filtered = useMemo(
+    () => (q ? baseSessions.filter((s) => hitsBySession.has(s.id)) : baseSessions),
+    [q, baseSessions, hitsBySession],
   );
-  const baseSessionIds = useMemo(() => new Set(baseSessions.map((s) => s.id)), [baseSessions]);
-  const { filtered, hitsBySession } = useMemo(() => {
-    if (!q) return { filtered: baseSessions, hitsBySession: new Map<string, SessionSearchResult>() };
-
-    const map = new Map<string, SessionSearchResult>();
-    for (const hit of rawHits) {
-      if (!baseSessionIds.has(hit.sessionId)) continue;
-      if (searchMode === 'titles' && hit.kind !== 'title') continue;
-      if (searchMode === 'messages' && hit.kind !== 'content') continue;
-
-      let result = map.get(hit.sessionId);
-      if (!result) {
-        result = { contentHits: [], totalMatches: 0 };
-        map.set(hit.sessionId, result);
-      }
-      result.totalMatches += 1;
-      if (hit.kind === 'title') result.titleHit = hit;
-      else result.contentHits.push(hit);
-    }
-    return { filtered: baseSessions.filter((s) => map.has(s.id)), hitsBySession: map };
-  }, [q, rawHits, searchMode, baseSessions, baseSessionIds]);
   const [groupByPosition, setGroupByPosition] = useState(true);
   const [flatLimit, setFlatLimit] = useState(FLAT_PAGE_SIZE);
   useEffect(() => {
@@ -297,51 +248,15 @@ export default function ArchivedView(): JSX.Element | null {
   const toggleGroup = (key: string): void => {
     setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   };
-  // 批量选择模式：开启后会话左侧出现选择框，支持按项目全选与批量删除/还原。
-  const [batchMode, setBatchMode] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [batchRestoring, setBatchRestoring] = useState(false);
   const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
-
   const allFilteredIds = useMemo(() => filtered.map((s) => s.id), [filtered]);
-  const allSelected = allFilteredIds.length > 0 && allFilteredIds.every((id) => selectedIds.has(id));
-  const someSelected = allFilteredIds.some((id) => selectedIds.has(id));
-
-  const toggleSelectOne = useCallback((id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
-
-  const selectMultiple = useCallback((ids: string[], select: boolean) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      for (const id of ids) {
-        if (select) next.add(id);
-        else next.delete(id);
-      }
-      return next;
-    });
-  }, []);
+  const selectAllState = triStateOf(allFilteredIds);
+  const allSelected = selectAllState === 'checked';
+  const someSelected = selectAllState === 'indeterminate';
 
   const toggleSelectAll = useCallback(() => {
-    if (allSelected) {
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        for (const id of allFilteredIds) next.delete(id);
-        return next;
-      });
-    } else {
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        for (const id of allFilteredIds) next.add(id);
-        return next;
-      });
-    }
-  }, [allSelected, allFilteredIds]);
+    toggleScopeSelectAll(allFilteredIds);
+  }, [toggleScopeSelectAll, allFilteredIds]);
 
   /** 删除流程执行器（唯一入口）——单飞闸口 + 逐条实时对账 + 进度 + 可中止。
    *  · 每条之前重查 live store：目标已不在归档态（被还原 / 被别处删掉）即跳过，
@@ -353,43 +268,25 @@ export default function ArchivedView(): JSX.Element | null {
     targets: SessionMeta[],
     opts?: { key?: string; isTarget?: (fresh: SessionMeta) => boolean },
   ): Promise<DeleteOutcome | null> => {
-    if (flowRef.current || targets.length === 0) return null;
-    const key = opts?.key;
     const stillTarget = opts?.isTarget ?? ((s: SessionMeta) => s.archived);
-    flowRef.current = { kind, key, current: 0, total: targets.length };
-    abortRef.current = false;
-    setAbortPending(false);
-    setActiveFlow({ kind, key, current: 0, total: targets.length });
-    let deleted = 0;
-    let failed = 0;
-    let processed = 0;
-    for (const target of targets) {
-      if (abortRef.current) break;
-      const fresh = useChatStore.getState().sessions.find((s) => s.id === target.id);
-      if (fresh && stillTarget(fresh)) {
-        try {
-          await useChatStore.getState().deleteSession(target.id);
-          deleted += 1;
-        } catch {
-          failed += 1;
-        }
-      }
-      processed += 1;
-      setActiveFlow({ kind, key, current: processed, total: targets.length });
-    }
-    const aborted = abortRef.current;
-    flowRef.current = null;
-    abortRef.current = false;
-    setAbortPending(false);
-    setActiveFlow(null);
-    return { kind, deleted, failed, kept: targets.length - deleted, aborted };
-  };
-
-  /** 「停止」：只置中止令牌，由执行器在两条之间收尾（在途那条不半途打断）。 */
-  const requestAbort = (): void => {
-    if (!flowRef.current) return;
-    abortRef.current = true;
-    setAbortPending(true);
+    const result = await runBatchMutation({
+      kind,
+      key: opts?.key,
+      items: targets,
+      executeItem: async (target) => {
+        const fresh = useChatStore.getState().sessions.find((s) => s.id === target.id);
+        if (!fresh || !stillTarget(fresh)) return 'skipped';
+        await useChatStore.getState().deleteSession(target.id);
+      },
+    });
+    if (!result) return null;
+    return {
+      kind: result.kind,
+      deleted: result.succeeded,
+      failed: result.failed,
+      kept: result.kept,
+      aborted: result.aborted,
+    };
   };
 
   const runBatchDelete = async (): Promise<void> => {
@@ -404,32 +301,24 @@ export default function ArchivedView(): JSX.Element | null {
 
   const runBatchRestore = async (): Promise<void> => {
     if (deletingAny || batchRestoring || selectedIds.size === 0) return;
-    setBatchRestoring(true);
-    try {
-      const targets = [...selectedIds];
-      for (const id of targets) {
-        try {
-          await useChatStore.getState().archiveSession(id, false);
-        } catch {
-          // 忽略单项异常
-        }
-      }
-      setSelectedIds(new Set());
-    } finally {
-      setBatchRestoring(false);
-    }
+    const targets = [...selectedIds];
+    await runRestoreBatch({
+      kind: 'restore',
+      items: targets,
+      executeItem: async (id) => {
+        await useChatStore.getState().archiveSession(id, false);
+      },
+    });
+    setSelectedIds(new Set());
   };
 
   // 重开弹窗不查；只有归档范围变化才对账，失败时保留当前可见现场。
   useEffect(() => {
     if (open) {
       archiveScopeDirtyRef.current = false;
-      runSearch(committedQuery, true);
+      runSearch(committedQueryRef.current, { keepOnError: true });
     } else archiveScopeDirtyRef.current = true;
   }, [archiveScopeKey, runSearch]);
-  useEffect(() => {
-    if (open) runSearch(committedQuery);
-  }, [committedQuery, runSearch]);
 
   // 关闭时不重置浏览状态：搜索词、按天清理面板、天数、预览模式都保留，
   // 重开归档弹窗应回到离开前的样子。只清理「确认弹窗」这类瞬态，避免
@@ -438,7 +327,7 @@ export default function ArchivedView(): JSX.Element | null {
     if (open) {
       if (archiveScopeDirtyRef.current) {
         archiveScopeDirtyRef.current = false;
-        runSearch(committedQuery, true);
+        runSearch(committedQueryRef.current, { keepOnError: true });
       }
       // 列表 DOM 已重新挂载，恢复上次滚动位置（soft keep-alive）。
       const el = listRef.current;
@@ -448,8 +337,7 @@ export default function ArchivedView(): JSX.Element | null {
       setConfirmOpen(false);
       setClearAllConfirmOpen(false);
       setBatchDeleteConfirmOpen(false);
-      setBatchMode(false);
-      setSelectedIds(new Set());
+      exitBatchMode();
     }
   }, [open]);
 
@@ -457,8 +345,7 @@ export default function ArchivedView(): JSX.Element | null {
   // 关闭按钮或 Esc。任一删除流程进行中连 Esc/关闭按钮也一并拦截。
   const closeModal = (): void => {
     if (deletingAny) return;
-    setBatchMode(false);
-    setSelectedIds(new Set());
+    exitBatchMode();
     setBatchDeleteConfirmOpen(false);
     setOutcome(null);
     useChatStore.setState({ archivedOpen: false });
@@ -478,23 +365,11 @@ export default function ArchivedView(): JSX.Element | null {
       return;
     }
     if (batchMode) {
-      setBatchMode(false);
-      setSelectedIds(new Set());
+      exitBatchMode();
       return;
     }
     closeModal();
   };
-  // 分类 tab 的命中计数：只看当前归档范围（普通/按天预览子集）内的命中。
-  const searchCounts = useMemo(() => {
-    let titles = 0;
-    let messages = 0;
-    for (const hit of rawHits) {
-      if (!baseSessionIds.has(hit.sessionId)) continue;
-      if (hit.kind === 'title') titles += 1;
-      else messages += 1;
-    }
-    return { all: titles + messages, titles, messages };
-  }, [rawHits, baseSessionIds]);
   useEscClose(open, close);
   const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
   const confirmTransition = useOverlayTransition(confirmOpen, MOTION_MODAL);
@@ -536,8 +411,11 @@ export default function ArchivedView(): JSX.Element | null {
     setCleanupResult(null);
     // 重试时确认弹窗标题同步到剩余数量；首次执行 matchCount 与 confirmCount 一致。
     setConfirmCount(matchCount);
-    const deadline = Date.now() - days * 86_400_000;
-    const targets = useChatStore.getState().sessions.filter((s) => s.archived && s.updatedAt < deadline);
+    const deadline = computeArchiveCleanupCutoff(days);
+    const targets = filterExpiredArchivedSessions(
+      useChatStore.getState().sessions.filter((s) => s.archived),
+      deadline,
+    );
     const result = await runDeleteFlow('cleanup', targets, {
       // 实时对账：期间被还原、或已被改到截止线之后的会话不再删除。
       isTarget: (fresh) => fresh.updatedAt < deadline,
@@ -558,17 +436,14 @@ export default function ArchivedView(): JSX.Element | null {
   /** 单行删除（worktree 感知的 requestDeleteSession）：同样纳入互斥闸，
    *  在途时其余入口全锁，避免与批量流程并发删除同一条。 */
   const runRowDelete = async (id: string): Promise<void> => {
-    if (flowRef.current) return;
-    flowRef.current = { kind: 'row', key: id, current: 0, total: 1 };
-    setActiveFlow({ kind: 'row', key: id, current: 0, total: 1 });
-    try {
-      await useChatStore.getState().requestDeleteSession(id);
-    } catch {
-      // requestDeleteSession 内部已记 rlog（脏 worktree 会弹确认框交用户决策）。
-    } finally {
-      flowRef.current = null;
-      setActiveFlow(null);
-    }
+    await runBatchMutation({
+      kind: 'row',
+      key: id,
+      items: [id],
+      executeItem: async (targetId) => {
+        await useChatStore.getState().requestDeleteSession(targetId);
+      },
+    });
   };
 
   /** 清空本组：收集谓词与分组同源（由 GroupBlock 传入），循环由统一执行器编排，
@@ -634,8 +509,11 @@ export default function ArchivedView(): JSX.Element | null {
                         aria-label={batchMode ? t('archivedBatchExit') : t('archivedBatchSelect')}
                         disabled={deletingAny}
                         onClick={() => {
-                          setBatchMode(!batchMode);
-                          setSelectedIds(new Set());
+                          if (batchMode) exitBatchMode();
+                          else {
+                            setBatchMode(true);
+                            setSelectedIds(new Set());
+                          }
                         }}
                         className={`rounded-md p-1 transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-40 ${batchMode ? 'bg-accent/15 text-accent' : 'text-ink-faint hover:text-ink'}`}
                       >
@@ -681,9 +559,8 @@ export default function ArchivedView(): JSX.Element | null {
                     onChange={(e) => handleInputChange(e.target.value)}
                     onKeyDown={(e) => {
                       // 回车提交搜索（打字零请求）；与全局搜索同一意图判定真源。
-                      if (e.key === 'Enter' && searchEnterIntent(query, committedQuery) === 'run') {
+                      if (e.key === 'Enter' && submitSearch()) {
                         e.preventDefault();
-                        setCommittedQuery(query.trim());
                         return;
                       }
                       // 有关键词时 Esc 先清空过滤（阻止冒泡，以免直接关掉整个弹窗）。
@@ -806,7 +683,7 @@ export default function ArchivedView(): JSX.Element | null {
                         }}
                         className={`flex select-none items-center gap-1.5 text-[11.5px] font-medium text-ink transition hover:text-accent ${deletingAny ? 'cursor-default opacity-50' : 'cursor-pointer'}`}
                       >
-                        <SelectionCircle
+                        <TriStateCheckbox
                           state={allSelected ? 'checked' : someSelected ? 'indeterminate' : 'unchecked'}
                         />
                         <span>{t('archivedBatchSelected', { n: selectedIds.size })}</span>
@@ -845,10 +722,7 @@ export default function ArchivedView(): JSX.Element | null {
                       )}
                       <button
                         type="button"
-                        onClick={() => {
-                          setBatchMode(false);
-                          setSelectedIds(new Set());
-                        }}
+                        onClick={exitBatchMode}
                         disabled={deletingAny}
                         className="rounded-lg px-2 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-default disabled:opacity-40"
                       >
@@ -874,7 +748,7 @@ export default function ArchivedView(): JSX.Element | null {
                     min={1}
                     value={days}
                     onChange={(e) => {
-                      setDays(Math.max(1, Math.floor(Number(e.target.value)) || 30));
+                      setDays(clampArchiveCleanupDays(e.target.value, DEFAULT_ARCHIVE_CLEANUP_DAYS));
                       setCleanupResult(null);
                     }}
                     className="h-[26px] w-14 shrink-0 self-center rounded-lg border border-line bg-bg-input px-1.5 text-center text-[11.5px] tabular-nums leading-none text-ink outline-none focus:border-accent"
@@ -1323,19 +1197,9 @@ function archiveTimestampBasis(mode: ArchiveSortMode): ArchiveTimestampBasis {
 }
 
 function sortArchived(list: SessionMeta[], mode: ArchiveSortMode): SessionMeta[] {
-  const base = archiveTimestampBasis(mode);
-  const ascending = mode.endsWith('-asc');
-  return [...list].sort((a, b) => {
-    let diff = 0;
-    if (base === 'title') {
-      diff = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
-    } else if (base === 'archived') {
-      diff = (a.archivedAt ?? a.updatedAt) - (b.archivedAt ?? b.updatedAt);
-    } else {
-      diff = (base === 'created' ? a.createdAt : a.updatedAt) - (base === 'created' ? b.createdAt : b.updatedAt);
-    }
-    return ascending ? diff : -diff;
-  });
+  const base = mode.startsWith('title') ? 'title' : mode.startsWith('created') ? 'createdAt' : mode.startsWith('archived') ? 'archivedAt' : 'updatedAt';
+  const dir = mode.endsWith('-asc') ? 'asc' : 'desc';
+  return [...list].sort((a, b) => compareArchivedSessions(a, b, { field: base, dir, numeric: true }));
 }
 
 // ------------------------------------------------------------- grouping
@@ -1421,7 +1285,7 @@ function GroupBlock({
   flowKey: string;
   sessions: SessionMeta[];
   timestampBasis: ArchiveTimestampBasis;
-  searchResults: Map<string, SessionSearchResult>;
+  searchResults: ReadonlyMap<string, SessionSearchResult>;
   searchMode: ArchiveSearchMode;
   searchQuery: string;
   /** 清空时取全量快照重算本组成员（与侧栏批量操作同 idiom，防列表中途变化）。 */
@@ -1458,9 +1322,8 @@ function GroupBlock({
   const remaining = list.length - visibleSessions.length;
 
   const groupSessionIds = useMemo(() => list.map((s) => s.id), [list]);
-  const groupAllSelected = groupSessionIds.length > 0 && groupSessionIds.every((id) => selectedIds?.has(id));
-  const groupSomeSelected = groupSessionIds.some((id) => selectedIds?.has(id));
-  const groupState = groupAllSelected ? 'checked' : groupSomeSelected ? 'indeterminate' : 'unchecked';
+  const groupState = selectedIds ? deriveTriSelectionState(groupSessionIds, selectedIds) : 'unchecked';
+  const groupAllSelected = groupState === 'checked';
 
   /** 本组正在被「清空本组」删除（组头就地显示进度与「停止」）。 */
   const groupProgress = activeFlow?.kind === 'group' && activeFlow.key === flowKey ? activeFlow : null;
@@ -1469,7 +1332,7 @@ function GroupBlock({
     <div className="pb-1">
       <div className="group flex items-center gap-1.5 px-2.5 pb-1 pt-3">
         {batchMode && onSelectMultiple && (
-          <SelectionCircle
+          <TriStateCheckbox
             state={groupState}
             onClick={(e) => {
               e.stopPropagation();
@@ -1612,7 +1475,7 @@ function ArchivedRow({
           className="group flex cursor-pointer items-center gap-2.5 rounded-xl border border-transparent px-3 py-2 transition hover:bg-bg-hover"
         >
           {batchMode && (
-            <SelectionCircle
+            <TriStateCheckbox
               state={selected ? 'checked' : 'unchecked'}
               onClick={(e) => {
                 e.stopPropagation();
@@ -1638,7 +1501,7 @@ function ArchivedRow({
               <button
                 type="button"
                 aria-expanded={!hitsCollapsed}
-                aria-label={`${meta.title}：${hitsCollapsed ? t('searchGroupExpand') : t('searchGroupCollapse')}`}
+                aria-label={`${meta.title}${t('punctColon')}${hitsCollapsed ? t('searchGroupExpand') : t('searchGroupCollapse')}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   setHitsCollapsed((c) => !c);
@@ -1791,34 +1654,4 @@ function SearchModeButton({
 function formatCutoff(ts: number): string {
   const lang = useChatStore.getState().settings?.language ?? 'zh';
   return new Date(ts).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US');
-}
-
-/** 关键词高亮渲染组件（与 GlobalSearchDialog 同款微光强调）。 */
-function HighlightText({ text, query }: { text: string; query: string }): JSX.Element {
-  const q = query.trim().toLowerCase();
-  if (!q) return <>{text}</>;
-
-  const parts: JSX.Element[] = [];
-  const lower = text.toLowerCase();
-  let pos = 0;
-  let partIndex = 0;
-
-  while (pos < text.length) {
-    const idx = lower.indexOf(q, pos);
-    if (idx < 0) {
-      parts.push(<span key={partIndex++}>{text.slice(pos)}</span>);
-      break;
-    }
-    if (idx > pos) {
-      parts.push(<span key={partIndex++}>{text.slice(pos, idx)}</span>);
-    }
-    parts.push(
-      <mark key={partIndex++} className="rounded-[3px] bg-accent/20 px-1 py-0.5 font-medium text-accent">
-        {text.slice(idx, idx + q.length)}
-      </mark>,
-    );
-    pos = idx + q.length;
-  }
-
-  return <>{parts}</>;
 }

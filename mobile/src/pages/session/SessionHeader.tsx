@@ -115,7 +115,7 @@ export function SessionHeader({
           onReturn();
         }}
         className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
-        aria-label="返回首页"
+        aria-label={t('backToHomePage')}
       >
         <Ic name="chevL" size={18} />
       </button>
@@ -131,7 +131,7 @@ export function SessionHeader({
             haptics.impact('light');
             onOpenTitleMenu();
           }}
-          aria-label="对话操作"
+          aria-label={t('chatActions')}
           className="min-w-0 truncate rounded-lg px-1 py-1 text-left text-[14px] font-medium transition-opacity active:opacity-60"
         >
           {session.title}
@@ -181,7 +181,7 @@ export function SessionHeader({
               haptics.impact('light');
               onOpenCron();
             }}
-            aria-label="查看本对话定时任务"
+            aria-label={t('viewChatCrons')}
             className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] transition active:scale-95"
             style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
           >

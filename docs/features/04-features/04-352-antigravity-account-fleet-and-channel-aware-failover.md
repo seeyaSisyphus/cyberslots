@@ -219,3 +219,116 @@
 
 1. 桌面端打开一个 Antigravity 对话 → 输入框 `+` →「切换账号」：浮层宽度足以横排三通道芯片，账号 ID 紧跟「账号 N」且不带 `@gmail.com`，Pro/免费徽标已消失。
 2. 账号行次行完整显示 `Claude 100% · Gemini 100%` 一类通道额度（低额度时数字转黄 / 红），无 `…` 省略号；缺 Pro / 缺通道的账号次行显示不可用原因且整行置灰禁选。
+
+## 10. 2026-11-19 追加：额度新鲜度分层与切号秒开（24h 参考读数只展示 · 逐槽渐进推送 · 脏槽定向探测）
+
+> 2026-11-19 落地。用户报「现在用量里查额度，手动切号时显示额度太慢了，体验很差。怎么权衡」，在「展示更激进（多缓存）」与「探测更克制（少查询）」之间选 **A+B 结合**：展示层给 24 小时内历史读数打参考标并秒先出，探测层只在脏槽 / 跨重置窗时短周期重查，同时把「整轮阻塞」拆成「逐槽推送 + 单槽刷新」。
+
+### 10.1 判据：功能设计遗漏（四处）
+
+1. **只有「实时 / 空白」两态** —— `resolveSnapshotQuotas()` 之前只吐 ≤30m 的 `quota`（且 `resolveSnapshotQuota` 旧实现仅在 `refreshing === true` 时才肯吐旧值），超过 30 分钟的 24h 内读数被直接抹平：打开用量页 / 切号菜单必须从零等串行 `agy -p /usage`（单号 6–8 秒，N 号 = N×8 秒），期间列表只有占位卡。
+2. **手动刷新阻塞整轮** —— `queryAll(force = true, wait = force)` 让「刷新」按钮的 IPC/RPC 必须等最后一个槽查完才返回整包快照，中途先查完的号在 UI 上看不到；手机端 60 秒 RPC 超时直接失败。
+3. **无差别 5 分钟全池重查** —— 未动用、未跨重置窗的干净槽也陪跑，既拖慢也放大「同 IP 连续拉起多账号 `/usage`」的特征。
+4. **双端菜单各自为政** —— 桌面 `useAntigravityMenuPool` 用局部 `useState` 挂在 `+` 菜单上，关掉即销毁、重开重新拉；手机端切号抽屉既无刷新入口也无刷新进度。
+
+### 10.2 三态与共享真源（`src/shared/antigravity.ts`）
+
+- **常量与读法**：`ANTIGRAVITY_QUOTA_TTL_MS = 30 分钟`（实时权威窗）、`ANTIGRAVITY_QUOTA_DISPLAY_MAX_MS = 24 小时`（展示上限）；`AntigravityAccountView.staleQuota` 携带「超出实时窗但仍在 24h 内」的参考读数；`antigravityDisplayQuota(account, now)` 是唯一取数入口，返回 `{ quota, stale }`（`stale` 由 `queriedAt` 年龄判定）；`quota` / `staleQuota` 都必须满足 `-5m ≤ age ≤ 24h`，超 24h 或超前 >5m 一律不展示。
+- **只展示不判定**：`antigravitySessionSwitchOptions()` 用 `display` 只做 UI 标注，`quota` 变量在 `stale` 时置空 → 不判「缺 Pro / 缺通道」、不锁死切号，另透出 `quotaQueriedAt` / `quotaStale`；`antigravityPoolQuotaSummary()` 同样只把参考读数用于展示，并以 `stale` + 最早 `queriedAt` 标注聚合来源。
+- **投影字段**：`OmpAccountQuota` 新增 `slot` / `refreshing` / `queriedAt` / `stale`；`AntigravityAccountPoolSnapshot.refreshingSlots`（显式在排队 / 执行中的槽）让「哪一行在转圈」有唯一真源。
+
+### 10.3 主进程：两态快照 + 非阻塞 + 脏槽调度（`accountQuotaCache.ts` / `accountPool.ts`）
+
+- **两态快照**：`resolveSnapshotQuotas()` 输出 `quota`（≤30m）或 `staleQuota`（≤24h），在缺 CLI / 未配置 / 已登出 / 受限 / 登录中 / 认证阻塞时一律不吐参考读数；`queriedAt` 领先本机时钟超过 `ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS`（5 分钟）视为不可信。
+- **非阻塞刷新**：`queryAll(force, wait, { prioritySlot })` 的 IPC / RPC 调用一律传 `wait = false`，立即返回当前快照并在后台串行推进；`refreshAll` 保留「启动瞬间已在途的同代 `fresh` 探测直接复用」与整体 deadline；`force` 请求若与在途批次撞车，则把本轮未排队/未在飞的槽并入当前批次并标强制（`allBatchForce` + `allBatchProbedSlots`），不并发新起进程、也不排队重跑整轮。
+- **单槽刷新**：`refreshSlot(slot)` 把目标槽插进唯一串行探针队列（`runSerialProbe`；已在在途批次里则提升到队首），立即 `emitPoolUpdated()` 并返回快照；已在执行 / 已排队则幂等返回。
+- **脏槽定向探测**：`markSlotDirty(slot)`（`turn.ended` 任意终态 + 预热收尾调用）；`shouldAutoQuerySlot()` 决定是否重查 —— 干净且未跨 `resetsAt` 的槽 30 分钟长缓存（`CLEAN_AUTO_FRESH_MS`），脏槽 / 跨窗槽只受 60 秒防突发地板（`DIRTY_RETRY_MIN_MS`），失败重试仍受 `FAILURE_RETRY_THROTTLE_MS` 节流；`windowCrossedReset()` 以「旧读数里有窗口在采集之后、当前之前归零」判跨窗。
+- **优先级**：`sortProbeSlotsByPriority()` 按「`prioritySlot` → 非冷却 → 冷却」分组，组内「脏 / 跨窗」优先、再按槽位升序；`prioritySlot` 由调用方透传（桌面会话槽位、手机 `session.antigravityAccountSlot`）。
+
+### 10.4 跨端协议（IPC / RPC）
+
+- 桌面：`antigravity:accounts-get` 增第二参 `prioritySlot`；新增 `antigravity:account-refresh`（单槽）与推送事件 `antigravity:accounts-updated`（preload `onAntigravityAccountsUpdated`）；`src/main/index.ts` 用 `pool.onPoolUpdated` 同时 `webContents.send` 与 `remote.push`。
+- 手机：RPC `antigravity.accounts` 增 `prioritySlot` 且一律 `refresh` 非阻塞，新增 `antigravity.accountRefresh`；事件 `antigravity.accountsUpdated` 进入 `GLOBAL_IDEMPOTENT_METHODS`（断线重连幂等重放），`remoteStore` 收到且 `Array.isArray(p.accounts)` 时写入共享缓存。
+
+### 10.5 双端 UI 与共享缓存（`src/shared/antigravityPoolCache.ts`）
+
+- **共享缓存**：按桥接函数（桌面 `window.cyberslots.antigravityAccountsGet`、手机 `client.call`）分桶的 WeakMap，支持订阅与推送注册；用量页、悬浮小窗、设置账号卡、`+` 切号子菜单 / 手机用量 Tab / 账号设置 / 切号抽屉共用同一份快照，断开 / 切换设备时 `resetAntigravityPoolCache()` 广播 `undefined` 并保留活跃订阅；`clearAntigravityPoolCache()` 仅供测试销毁。
+- **参考标与单槽刷新**：卡片右上角「参考 · <时间>」（`data-account-stale` / `data-antigravity-stale` + `antigravityQuotaStaleHint` 悬浮说明），参考态卡片降饱和；每行可点 `RefreshCw` 单槽刷新（`aria-label` 本地化、转圈用 `BrandSpinner`），刷新中的行来自 `refreshingSlots` ∪ 本地 `pendingSlot`。
+- **非阻塞体验**：打开面板先渲染缓存 / 逐槽推送快照，`refreshing` 期间 1.5s 轮询仅作兜底；手动「全部刷新」不再等待整轮，按钮态由 `refreshing` 驱动。
+
+### 10.6 关键文件
+
+- `src/shared/antigravity.ts` / `src/shared/antigravityPoolCache.ts` / `src/shared/ipc.ts` / `src/shared/types.ts`
+- `src/main/providers/antigravity/{accountPool,accountQuotaCache}.ts` / `src/main/ipc.ts` / `src/main/index.ts` / `src/preload/index.ts`
+- `src/main/remote/{antigravityAccounts,rpcHandler,remoteSessionResume}.ts`
+- `src/renderer/src/components/{UsageQuota,UsageView,AntigravityAccountsCard}.tsx` / `src/renderer/src/components/composer/AntigravityAccountMenu.tsx` / `src/renderer/src/components/Composer.tsx`
+- `mobile/src/components/{UsageStatsTab,MobileAntigravitySessionSwitch,SelectSheet}.tsx` / `mobile/src/components/settings/AntigravityAccounts.tsx` / `mobile/src/store/remoteStore.ts`
+
+### 10.7 边界与非目标
+
+- 参考读数**永不**参与自动切号 / failover / 模型权限 / Pro 判定；30 分钟内实时值的口径与判定逻辑不变。
+- 探测并发仍为**单路串行**（不恢复多路并发），只改「查谁、什么时候查、查完怎么推」；不新增后台定时全池轮询。
+- 不改额度解析（`agy -p /usage` 解析）与 403 永久粘性熔断语义。
+
+### 10.8 验证
+
+- 定向 `npx vitest run` **15 文件 / 231 例全绿**（`src/shared/antigravity.test.ts`、`accountPool.test.ts`、`antigravityWarmup.test.ts`、`SessionManager.antigravity.test.ts`、`rpcHandler.antigravitySwitch.test.ts`、`remoteSessionResume.test.ts`、`UsageQuota.antigravity.test.tsx` 8、`UsageView.chart.test.tsx`、`Composer.addMenuAccount.test.tsx` 5、`AntigravityAccountsCard.test.tsx`、`SessionComposerFooter.antigravitySwitch.test.tsx` 4、`UsageStatsTab.antigravity.test.tsx` 13、`AntigravityAccounts.test.tsx`、`i18nParity.test.ts`、`i18nEnglishPurity.test.ts`）；提交后复跑其中 8 文件 156 例仍全绿；同日修复轮后的终值见 §11.6（15 文件 / 237 例）。
+- 锚点：30m/24h 两态与时钟超前拒绝、`queryAll(false)` 冷启动 0 次 `/usage`、单槽刷新立返且只转该行、脏槽 60s 防抖与 30m 干净宽限、跨 `resetsAt` 触发、`prioritySlot` 排序、`stale` 不锁死切号、逐槽推送快照合并。
+- `npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0；`rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `verify:artifacts` 通过；本对话改动文件 `oxlint` 0 错误；按契约 417 **未跑全量**。
+
+### 10.9 待用户实测
+
+1. 打开桌面端用量页 / 悬浮小窗 / `+` 切号菜单：首屏应立刻出全部账号（历史读数带「参考 · <时间>」），随后逐槽原地刷新为实时值，不再一张张往外蹦。
+2. 点任一账号行的刷新按钮：只有该行转圈，其余行保持可读可点；点「全部刷新」不再整页卡住。
+3. 手机端用量页 / 设置账号 / 会话切号抽屉：下拉出现即见账号，刷新进度与桌面同步（经 `antigravity.accountsUpdated` 推送），单行刷新可用。
+
+### 10.10 行为口诀
+
+**「旧读数可以先看，但要标参考、也只作参考；手动刷新不等整轮，谁先查完谁先亮；干净号半小时不打扰，脏号才六十秒一问」**。
+
+## 11. 2026-11-19 追加：额度快照一致性与刷新作用域收口（A+B 修复轮）
+
+> 2026-11-19 同日审核后修复。用户对 A+B 首版要求「审核 → 修复」。判据：**3 项功能设计遗漏 + 7 项纯代码缺陷**。设计遗漏：① 渐进推送与 1.5s 兜底轮询双源并发，快照没有实例代次/版本序号，晚到的旧响应可覆盖新推送；② 整池刷新与单槽刷新共用一个 `refreshing` 布尔，单槽刷新会误锁「全部刷新」，整轮在途时再点还会排队重跑；③ 后台路径（failover 直查、鉴权失效）更新视图后不广播，已打开面板看不到最新额度。纯代码缺陷（24h 上限未生效、参考缓存落盘被覆盖、切源删订阅、等锁期间已删槽被探测、时钟回拨不重查等）由修复提交登记，不在本功能条目展开。
+
+### 11.1 快照代次与修订号（`src/shared/antigravity.ts` / `src/shared/antigravityPoolCache.ts` / `src/main/providers/antigravity/accountPool.ts`）
+
+- `AntigravityAccountPoolSnapshot` 新增 `poolId`（主进程实例标识，`configure(rootDir)` 时重置）与 `revision`（每次 `snapshot()` 单调自增）。
+- `writeAntigravityPoolCache()` 只在同 `poolId` 且新 `revision` 不小于旧值时才采纳，返回实际采纳快照；双端所有接线统一 `setPool(writeAntigravityPoolCache(...))`，晚到的旧拉取响应不再覆盖新推送。
+- `resetAntigravityPoolCache()` 用于运行期切设备/解绑：清空快照、向存活订阅者广播 `undefined`，保留监听与推送注册；`clearAntigravityPoolCache()` 仅测试销毁桶。
+
+### 11.2 刷新作用域分离（`refreshingScope`）
+
+- 快照新增 `refreshingScope: 'all' | 'single'`：存在在途整轮 = `all`，仅单槽刷新 = `single`；双端六个入口（桌面用量页/悬浮窗/设置卡/`+` 菜单、手机用量页/设置/切号抽屉）只在 `all` 时禁用并转圈顶部「全部刷新」，单槽刷新只亮目标行。
+- `queryAll(force, wait=false)` 与在途批次撞车时：未强制则把未排队/未在飞槽并入并转 `allBatchForce`；已强制则直接复用并可将 `prioritySlot` 提前；`allBatchProbedSlots` 保证同槽本轮不重查。
+
+### 11.3 展示边界与缓存落盘（`src/shared/antigravity.ts` / `accountQuotaCache.ts` / `accountPool.ts`）
+
+- `antigravityDisplayQuota()` 统一 `-5m ≤ age ≤ 24h` 边界：超 24h 或超前 >5m 的 `quota` / `staleQuota` 一律不展示；`antigravitySessionSwitchOptions()` 只在 `display && !display.stale` 时把额度交权限判定，过期读数不再锁死 Pro / 通道切号。
+- `flushQuotaCache()` 改用 `mergeQuotaCacheForFlush()`：仍在 24h 内的 `staleQuotaCache` 与实时 `quotaCache` 合并写盘（同槽实时优先），冷启动单槽刷新/清 pins 不再抹掉其余槽参考缓存。
+- `shouldAutoQuerySlot()` / `selectCachedAutoView()` 的年龄判定统一带 `age >= -5m` 下界，时钟回拨后自动重查自愈，不再永久跳过。
+
+### 11.4 后台更新广播（`accountPool.ts`）
+
+- `noteAuthRequired()` 清 `dirtySlots` / `staleQuotaCache` 后广播；`fetchAccount()` 在非探针队列路径（failover 直查等）成功/失败后也广播。
+- `addSlot` / `removeSlot` / `setActiveSlot` / `refreshSlot` / `cancelLogin` / `logout` 复用同一快照下发，减少不必要的 `revision` 自增。
+
+### 11.5 关键文件
+
+- `src/shared/{antigravity,antigravityPoolCache}.ts` / `src/main/providers/antigravity/{accountPool,accountQuotaCache}.ts`
+- `src/renderer/src/components/{UsageQuota,AntigravityAccountsCard}.tsx` / `src/renderer/src/components/composer/AntigravityAccountMenu.tsx`
+- `mobile/src/store/remoteStore.ts` / `mobile/src/components/{UsageStatsTab,MobileAntigravitySessionSwitch}.tsx` / `mobile/src/components/settings/AntigravityAccounts.tsx`
+
+### 11.6 验证
+
+- 定向 `npx vitest run` **15 文件 / 237 例全绿**，新增锚点：超 24h / 超前 5m 丢弃且不锁切号、`poolId + revision` 防倒灌、`resetAntigravityPoolCache` 广播 `undefined` 保订阅、`refreshingScope='single'` 不锁顶部整刷、`refreshingScope='all'` 防连点、冷启动单槽写盘保留余槽 `staleQuota`、等锁期间 `removeSlot` 不探测已删槽、时钟回拨自愈、`findFailover` / `noteAuthRequired` 广播。
+- `npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0；`rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `verify:artifacts` 通过；本对话 20 个改动文件 `oxlint --type-aware` 0 warning / 0 error；按契约 417 **未跑全量**。
+
+### 11.7 待用户实测
+
+1. 单槽刷新：桌面/手机任选一个账号行点刷新，只有该行转圈，顶部「全部刷新」保持可点；点顶部「全部刷新」进入整轮时按钮转圈禁用，连点不再挂第二轮。
+2. 切源/解绑：手机端打开用量页后切换主机或解绑再配对，存活页面先清空旧账号，随后能收到新主机推送（无需重开页面）。
+3. 24h 参考读数：用 24h 内旧缓存打开用量页/切号菜单，参考读数正常展示但不会锁死 Pro/通道切换；超过 24h 的读数不再显示为实时值。
+
+### 11.8 行为口诀
+
+**「推送和拉取都认版本，旧快照不倒灌；单槽只锁一行，整轮才锁全盘；参考读数 24 小时封顶，切源清空不丢订阅」**。

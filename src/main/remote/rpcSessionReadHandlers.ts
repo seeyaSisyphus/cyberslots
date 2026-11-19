@@ -20,6 +20,7 @@ import { RemoteError } from './deviceRegistry';
 import { USER_IMAGE_RETURN_MAX_BYTES } from './attachmentStore';
 import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
 import { toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
+import { readMessageStampForRemote } from './sessionRuntimeMirror';
 import { SCOPE, requireRemoteSession, requireRemoteSessionOrSidechatAllowArchived, str, type RpcDeps, msgLang, messageBodyOf } from './rpcShared';
 
 /** 运行时目录/思考档位补水合判定已统一收口到 EngineManifest（hydratesRemoteCatalog / hydratesThinkingFallback）。 */
@@ -81,7 +82,7 @@ export function sessionDigests(host: RpcSessionReadHost): SessionDigest[] {
   const out: SessionDigest[] = [];
   for (const meta of host.deps.sessions.list()) {
     if (!isRemoteVisible(meta)) continue;
-    const stamp = host.deps.sessions.messageStampForRemote(meta.id) ?? `${meta.updatedAt}`;
+    const stamp = readMessageStampForRemote(host.deps.sessions, meta.id) ?? `${meta.updatedAt}`;
     const hit = host.digestCache.get(meta.id);
     // runtime 投影（usage / bg）与磁盘缓存解耦，两条路径都要用 → 统一现取一次。
     const runtime = host.deps.service.buildRuntimeView(meta);

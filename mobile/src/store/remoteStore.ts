@@ -12,6 +12,7 @@
 
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
+import { resetAntigravityPoolCache } from '@shared/antigravityPoolCache';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import {
   acceptRuntimeSnapshot,
@@ -46,8 +47,8 @@ import {
   RemoteRacePreJudgeMode,
   RemoteRaceRole,
   RemoteRaceRoleConfig,
+  RaceViewModel,
   RemoteToolActivity,
-  RemoteUserAttachment,
   SafeSessionMeta,
   SessionDigest,
   SessionRuntimeView,
@@ -58,13 +59,24 @@ import {
   WorktreePendingSummary,
 } from '../rpc/protocol';
 import {
-  archivedPatchFor,
   mergeVisibleSessions,
   nextArchivedListEpoch,
   refreshArchivedSessionsAction,
   renameSessionAction,
   upsertSession,
 } from './sessionListReconcile';
+import {
+  applyRemoteStoreEvent,
+  buildQueuedSnapshotList,
+  resolveRefreshAllPatch,
+  type QueuedMessage,
+} from './remoteStoreEvents';
+export type { QueuedMessage };
+import {
+  applyRacePullList,
+  applyRacePullSingle,
+} from './raceSnapshotReducer';
+import type { RaceSnapshotCursor } from '@shared/raceSnapshotSync';
 import {
   RpcClient,
   RpcError,
@@ -99,7 +111,7 @@ import { isContextOverflow } from '@shared/contextWindowNotice';
 import { ackBootVerdicts, clearNavTrail, mark, readNavTrail, takeBootVerdicts } from '../log/bootTrace';
 import { mlog, setSink } from '../log/logger';
 import { translate } from '../i18n';
-import { approvalPushTag, dismissPushNotifications, reconcileActivePushNotifications } from '../pushDismiss';
+import { reconcileActivePushNotifications } from '../pushDismiss';
 import { sendTimeoutMs } from '../services/images';
 import {
   COLD_START_PAGE_LIMIT,
@@ -121,27 +133,36 @@ import { PERSIST_KEY, partializePersistedState, type PersistedState } from './re
 import type { DraftFileChip } from '@shared/fileChips';
 import { isSameRaceArtifactSelection } from '@shared/selectionChips';
 import type { RaceArtifactSelection } from '@shared/types';
-import type { RemoteSelectionRef } from '../rpc/protocol';
-import { isRemoteUploadPath } from '@shared/mobileAttachmentPolicy';
-import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
-import { normalizeDispatchAborted, type DispatchAbortedNotice } from './dispatchAborted';
+import {
+  PLAN_DISMISS_KEY,
+  CHANGES_DISMISS_KEY,
+  SHADOW_DISMISS_KEY,
+  CTX_OVERFLOW_DISMISS_KEY,
+  TOWER_DISMISS_KEY,
+  SWARM_DISMISS_KEY,
+  WORKFLOW_DISMISS_KEY,
+  RACE_NOTICE_DISMISS_KEY,
+  burySession,
+  isSessionBuried,
+  persistDismissedMap,
+  readDismissedMap,
+  reviveSession,
+  stripStaleActivity,
+  workspaceFileRefs,
+} from './remoteStoreHelpers';
+export { workspaceFileRefs };
+import type { DispatchAbortedNotice } from './dispatchAborted';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { MessageWindow } from '../pages/messageWindow';
 import { bumpRaceWindowEpoch, loadOlderRaceMessagesAction, loadRaceMessagesAction, type LoadOlderRaceOptions, type RaceOlderLoadResult } from './raceMessageWindow';
 import {
-  SUBAGENT_APPLY_EVENT,
   SUBAGENT_APPLY_RPC,
   mergeSubagentApplyStatus,
   normalizeSubagentApplyStatus,
   replaceSubagentApplyStatus,
   shouldAnnounceSubagentApply,
 } from '@shared/subagentApply';
-import {
-  applyTaskProgressEvent,
-  applyToolActivityEvent,
-  pruneTaskProgressForSession,
-  type TaskProgressMap,
-} from './taskProgressOverlay';
+import { type TaskProgressMap } from './taskProgressOverlay';
 
 /** 输入框文件引用魔法贴草稿（按会话记忆；类型同共享 fileChips 单实现）。 */
 export type DraftFileRef = DraftFileChip;
@@ -175,47 +196,7 @@ export interface RaceFireInput {
   contextSeed?: string;
   contextRecipe?: import('@shared/raceContext').RaceContextRecipe;
 }
-/** 排队消息（手机端 outbox 镜像）。桌面队列是唯一权威：busy 时发送经
- *  session.enqueue RPC 委托给桌面（synced:true = 已委托，仅展示不本地派发）。
- *  imageDatas / documentDatas 只存内存（base64 体积大，持久化会撑爆 localStorage）——
- *  持久化时剥离并保留 imageCount / documentCount 供徽标提示。 */
-export interface QueuedMessage {
-  id: string;
-  text: string;
-  createdAt: number;
-  imageCount?: number;
-  imageDatas?: RemoteUserAttachment[];
-  /** 非图片附件张数（持久化保留；本体在 documentDatas，纯内存）。 */
-  documentCount?: number;
-  /** 非图片附件载荷（纯内存；编辑回填/补发时与 imageDatas 合并上送）。 */
-  documentDatas?: RemoteUserAttachment[];
-  /** 文件引用魔法贴路径（非图片附件）：session.send/enqueue/steer 透传桌面登记，
-   *  编辑回填时按标记从正文摘除并重建输入框胶囊。体积小可随队列持久化。 */
-  fileAttachments?: string[];
-  /** 选区/赛马产物魔法贴投影（气泡/队列行预览与编辑重建用）。 */
-  selections?: RemoteSelectionRef[];
-  /** 仅内存：手机本机创建的赛马产物完整选区快照（重发/引导/编辑用，持久化时剥离）。 */
-  localSelections?: RaceArtifactSelection[];
-  /** 已委托桌面队列：回合结束由桌面派发；手机端 steer/编辑/删除/排序均实时转发桌面，并以快照对账为准。 */
-  synced?: boolean;
-  /** 引导已注入运行中回合、等待引擎消费（桌面快照推送的瞬态标记）。 */
-  steering?: boolean;
-  /** steer 是否已被引擎受理：false = 仍在途/尚未受理（只显示 spinner，不显示撤回入口）；
-   *  缺省（旧快照）= 已受理。 */
-  steerAcked?: boolean;
-  /** 不确定是否送达的超时兜底项：本地补发时必须复用此 nonce（session.send 超时
-   *  时即原 nonce；session.enqueue 超时时为兜底项新生成），且在补发前先与历史
-   *  对账，若消息已落盘则直接撤单，避免「桌面已接单 + 本机队列又补发」的重复。 */
-  retryNonce?: string;
-  /** 最近一次派发尝试时间戳（不确定结果回插或重复补发时前移，用于拓宽历史对账时间窗上界）。 */
-  retryAt?: number;
-  /** session.enqueue 超时兜底项关联的原 clientId：桌面快照若包含该 id，说明委托
-   *  实际成功，对账时撤掉本机兜底项，防止同一条消息出现 synced/本机两个重复行。 */
-  fallbackForClientId?: string;
-  /** 目标模式提交的队列项：派发时走 session.goalSet（引擎原生 Goal）而非
-   *  session.send；synced 项由桌面队列自带 goal 标记经快照投影回来。 */
-  goal?: boolean;
-}
+// QueuedMessage 已抽至 ./remoteStoreEvents（上文 export type 维持导入面）。
 
 /** 本地待发图片附件（按会话内存草稿，切会话不丢；base64 不持久化到 localStorage）。 */
 export interface LocalImage {
@@ -235,7 +216,7 @@ export interface DraftDocument {
   dataBase64: string;
 }
 
-interface RemoteStore extends PersistedState {
+export interface RemoteStore extends PersistedState {
   /** persist 水合是否完成：zustand v5 水合是微任务异步 —— F5 首帧读到的是
    *  空默认值，路由守卫/连接引导必须等本标记，否则误判「未配对」。 */
   hydrated: boolean;
@@ -287,6 +268,10 @@ interface RemoteStore extends PersistedState {
   runtimeBySession: Record<string, SessionRuntimeView>;
   /** 赛马组投影（race.list）：手机端 RaceStatusPill 数据源；普通会话列表不含角色会话。 */
   races: RemoteRaceGroup[];
+  /** 主进程权威只读 `RaceViewModel` 索引（按 `(producerEpoch, seq)` 单调更新；老桌面缺省时同源兜底）。 */
+  raceViewModels: Record<string, RaceViewModel<string>>;
+  /** 赛马版本游标（raceId → `{ producerEpoch, seq, revision }`）。 */
+  raceCursors: Record<string, RaceSnapshotCursor>;
   /** race.list 至少成功拉取过一次：RacePage 据此区分「同步中」与「真不存在」。 */
   racesLoaded: boolean;
   /** 赛马角色消息缓存（key = raceId:role；按需拉取）。 */
@@ -551,67 +536,6 @@ const messageBodyInflight = new Map<string, Promise<boolean>>();
  *  每次全量刷新（重连/回前台/进页）都必须做同样清扫，否则会话永远停在
  *  「启动中/Working…」、busy 卡死连带本机队列派发也被卡死
  *  （2026-08-26 实测：桌面 07:26 已取消收尾，手机 07:46 仍 busy）。 */
-function stripStaleActivity(
-  summaries: SessionSummary[],
-  dispatching: Record<string, boolean>,
-  streamBySession: Record<string, { turnId: number; text: string; ended?: boolean }>,
-): Partial<Pick<RemoteStore, 'dispatching' | 'streamBySession'>> {
-  let touched = false;
-  const d = { ...dispatching };
-  const s = { ...streamBySession };
-  for (const sum of summaries) {
-    if (sum.status === 'idle' || sum.status === 'error' || sum.status === 'closed') {
-      if (d[sum.id] !== undefined) {
-        delete d[sum.id];
-        touched = true;
-      }
-      if (s[sum.id] !== undefined) {
-        delete s[sum.id];
-        touched = true;
-      }
-    }
-  }
-  return touched ? { dispatching: d, streamBySession: s } : {};
-}
-
-/** 手动关闭待办条的 localStorage 键（按会话 id 键控，重启保留，与桌面端 cs.planDismissed 同构）。 */
-const PLAN_DISMISS_KEY = 'cs.planDismissed';
-/** 手动关闭变更行条的 localStorage 键（按会话 id 键控，重启保留，与桌面端 cs.changesDismissed 同构）。 */
-const CHANGES_DISMISS_KEY = 'cs.changesDismissed';
-/** 手动关闭影子 git 判拒行条的 localStorage 键（同构于桌面端 cs.shadowRefusalDismissed）。 */
-const SHADOW_DISMISS_KEY = 'cs.shadowRefusalDismissed';
-/** 手动关闭「上下文超出模型窗口」行条的 localStorage 键（同构于桌面端 cs.contextOverflowDismissed）。 */
-const CTX_OVERFLOW_DISMISS_KEY = 'cs.contextOverflowDismissed';
-/** 手动关闭塔（Tower）行条的 localStorage 键（同构于桌面端 cs.towerDismissed）。 */
-const TOWER_DISMISS_KEY = 'cs.towerDismissed';
-/** 手动关闭 Swarm 行条的 localStorage 键（同构于桌面端 cs.swarmDismissed）。 */
-const SWARM_DISMISS_KEY = 'cs.swarmDismissed';
-/** 手动关闭 Workflow 行条的 localStorage 键（同构于桌面端 cs.workflowDismissed）。 */
-const WORKFLOW_DISMISS_KEY = 'cs.workflowDismissed';
-/** 手动关闭首页赛马提示条的 localStorage 键（按赛马 id 键控，重启保留）。 */
-const RACE_NOTICE_DISMISS_KEY = 'cs.raceNoticeDismissed';
-
-/** 「已关闭行条签名」读取：解析/校验口径在 @shared/dismissedRails（双端唯一真源），
- *  这里只做 localStorage 读写（shared 不碰 DOM 全局，见 check-reuse 的 R2）。
- *  签名随 shared/planVisibility 的 planSignature 直接读写：历史遗留的旧格式
- *  （"planId|status:content…" / 纯内容快照）不会再匹配新签名，最多触发
- *  一次性行条重现，无需读时清洗。 */
-function readDismissedMap(key: string): Record<string, string | undefined> {
-  try {
-    return parseDismissedSignatures(localStorage.getItem(key));
-  } catch {
-    return {};
-  }
-}
-
-function persistDismissedMap(key: string, val: Record<string, string | undefined>): void {
-  try {
-    localStorage.setItem(key, serializeDismissedSignatures(val));
-  } catch {
-    // ignore
-  }
-}
-
 export const client = new RpcClient();
 
 /** 生效进度快照的乱序防护（模块级，与 store 生命周期同源）。
@@ -623,37 +547,6 @@ export const client = new RpcClient();
  *  回包，避免两次刷新并发时旧回包覆盖新回包。 */
 let subagentApplySnapshotSeq = 0;
 let subagentApplySnapshotPinned: Set<string> | null = null;
-
-/** 归档墓碑（模块级，与 store 同生命周期、不持久化）：左滑归档是乐观移除，但
- *  归档前生成的 session.updated 推送、归档前发出的 session.list 旧快照回包仍会
- *  在途落地（归档自身的 listChanged 对账刷新要双端防抖 ~1.1s 后才发出），把刚
- *  划走的卡片写回首页（复活还不摘 archivedSessions，首页/归档页双列表同现）。
- *  墓碑在乐观移除时立起、各消费点统一拦截；撤销/还原成功即解除；过期自动放行。 */
-const ARCHIVE_TOMBSTONE_MS = 5_000;
-const archiveTombstones = new Map<string, number>();
-
-function burySession(sessionId: string): void {
-  const now = Date.now();
-  for (const [id, until] of archiveTombstones) {
-    if (until <= now) archiveTombstones.delete(id); // 惰性清扫，防长会话累积
-  }
-  archiveTombstones.set(sessionId, now + ARCHIVE_TOMBSTONE_MS);
-}
-
-/** 撤销/还原成功后解除抑制：随后 listChanged → refreshAll 的对账回包要能把会话带回首页。 */
-function reviveSession(sessionId: string): void {
-  archiveTombstones.delete(sessionId);
-}
-
-function isSessionBuried(sessionId: string): boolean {
-  const until = archiveTombstones.get(sessionId);
-  if (until === undefined) return false;
-  if (Date.now() >= until) {
-    archiveTombstones.delete(sessionId);
-    return false;
-  }
-  return true;
-}
 
 /** session.list 请求代次（乱序防护，与 subagentApplySnapshotSeq 同构）：refreshSessions
  *  与 refreshAll 共用一条递增序列——回包落地时若已有更新的 session.list 请求发出，
@@ -687,18 +580,6 @@ function clearCtxOverflowDismissIfResolved(
   const next = { ...get().ctxOverflowDismissed, [sessionId]: undefined };
   persistDismissedMap(CTX_OVERFLOW_DISMISS_KEY, next);
   set({ ctxOverflowDismissed: next });
-}
-
-/**
- * 队列项 `fileAttachments` 清洗：手机上传的非图片文档落在 `remote-attachments`
- * 目录，它们不是工作区文件引用。旧桌面/旧 outbox 可能把它们混进该字段；若原样
- * 透传，编辑队列项会把「文档已完整回填」误报成「部分附件保留在桌面队列中」。
- * 只保留真正的文件魔法贴路径（目录段判据与主进程 settingsProjection 同源）。
- */
-export function workspaceFileRefs(paths: string[] | undefined): string[] | undefined {
-  if (!paths?.length) return undefined;
-  const kept = paths.filter((p) => !isRemoteUploadPath(p));
-  return kept.length > 0 ? kept : undefined;
 }
 
 export const useRemoteStore = create<RemoteStore>()(
@@ -814,6 +695,8 @@ export const useRemoteStore = create<RemoteStore>()(
       engines: [],
       runtimeBySession: {},
       races: [],
+      raceViewModels: {},
+      raceCursors: {},
       racesLoaded: false,
       raceDefaults: null,
       antigravityWarmupStatus: null,
@@ -879,6 +762,7 @@ export const useRemoteStore = create<RemoteStore>()(
         client.resetResumeCursor();
         client.configure(relayUrl, hostId, '');
         resetMobileRuntimeCursors();
+        resetAntigravityPoolCache(client.call);
         client.disconnect();
         client.connect();
       },
@@ -923,8 +807,9 @@ export const useRemoteStore = create<RemoteStore>()(
         client.resetResumeCursor();
         client.disconnect();
         resetMobileRuntimeCursors();
+        resetAntigravityPoolCache(client.call);
         bumpRaceWindowEpoch();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceMessageWindows: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, draftSelections: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], raceViewModels: {}, raceCursors: {}, racesLoaded: false, raceDefaults: null, raceMessages: {}, raceMessageWindows: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, draftSelections: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
       },
 
       refreshAll: async (reason?: string) => {
@@ -957,55 +842,23 @@ export const useRemoteStore = create<RemoteStore>()(
           settle(client.call<RemoteCronTask[]>('cron.list')),
           settle(client.call<PublicSettings>('settings.getPublic')),
         ]);
-        // 链路级不可用（限流 4029 / 未连接与超时 -32000 / 连接生命周期整批 reject 的普通
-        // Error）：本轮**不再追加任何请求**。轮末的 race.list / digests / applyStatus 在
-        // 令牌桶见底、或连接正在重建时同样不可能成功，白白多占三格配额，只会把桶抽得更干
-        // —— 那正是自激回路的燃料。
-        // 普通 `Error` 也算链路级：`RpcClient.rejectAllPending`（onclose / disconnect /
-        // 连接重置）用的正是 `new Error(msg)`，按构造只可能来自连接生命周期，不是服务端应答。
-        const linkLevel = (err: unknown): boolean =>
-          err instanceof RpcError ? err.code === 4029 || err.code === -32000 : true;
-        const linkDown = [sR, aR, apR, nR, cR, stR].some((r) => !r.ok && linkLevel(r.err));
-        // 乱序让位：回包在途期间已有更新的 session.list 请求发出（归档/删除的对账
-        // 刷新），旧 sessions 整表覆盖直接丢弃——其余投影无互踩问题照常落地（旧一档
-        // 的 approvals/notifications 无人再补，丢了反而缺更新）。墓碑过滤与
-        // refreshSessions 同口径：归档前发出的旧快照不把刚划走的卡片写回首页。
-        // 运行时守卫（与 cron.updated 推送路径同口径）：`call<T[]>` 的泛型只是
-        // TS 断言，回包形状异常（服务端故障 / 测试替身对未覆盖方法默认返回 `{}`）
-        // 时直接 set 会把数组字段写成对象、把 settings 冲成 `{}`，下游
-        // `crons.find` / `settings.stt.enabled` 当场崩或静默失效。
-        // 语义：形状不可信（**含请求本身被拒**）→ **保持现值**（不制造新状态）。
-        // 归档档改为「失败保持现值」而非旧实现的 `catch(() => [])`：连接级失败把归档
-        // 列表清空与 `refreshArchivedSessions` 的既定意图（「网络抖动不要清空页面」）相悖。
-        const safeCrons = cR.ok && Array.isArray(cR.v) ? cR.v : get().crons;
-        const safeApprovals = apR.ok && Array.isArray(apR.v) ? apR.v : get().approvals;
-        const safeNotifications = nR.ok && Array.isArray(nR.v) ? nR.v : get().notifications;
-        const safeArchived = aR.ok && Array.isArray(aR.v) ? aR.v : get().archivedSessions;
-        // settings 以 engineOrder 为形状锚（与 settings.updated 推送路径 :1345 同口径）。
-        const safeSettings =
-          stR.ok && stR.v && Array.isArray(stR.v.engineOrder) ? stR.v : get().settings;
-        const archivedPatch = archivedPatchFor(archivedEpoch, get().archivedSessions, safeArchived);
-        if (epoch !== sessionListEpoch) {
-          set({ ...archivedPatch, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings });
-        } else if (sR.ok && Array.isArray(sR.v)) {
-          // 注：此处**不**给 sessions 兜底成 get().sessions —— 形状异常时应整体跳过本次
-          // 对账（保留 dispatching/stream 等本地进行态），而非拿旧列表重跑 stripStaleActivity。
-          // stripStaleActivity 会清「status=idle 且有 dispatching」的条目，而投递在途
-          // （消息在途、回合未开始）时 status 恰为 idle —— 误清会让折叠组星轨不亮。
-          const visible = mergeVisibleSessions(get().sessions, sR.v.filter((s) => !isSessionBuried(s.id)));
-          set({ ...archivedPatch, sessions: visible, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
-        }
+        const { patch, safeNotifications, safeApprovals, ok, linkDown } = resolveRefreshAllPatch(
+          {
+            epoch,
+            currentEpoch: sessionListEpoch,
+            archivedEpoch,
+            results: [sR, aR, apR, nR, cR, stR],
+            isBuried: isSessionBuried,
+          },
+          get(),
+        );
+        if (patch) set(patch);
         reconcileActivePushNotifications(safeNotifications, safeApprovals);
-        // 成功口径 = 六个投影**全部** resolve（与旧实现逐字一致，勿按「列表落地」放宽）：
-        // `HomePage` 的手动下拉刷新会读这个布尔值决定成败触觉与 toast
-        // （`handleManualRefresh` 里 `listRes.value === true`）。用户在限流下等到的必须是
-        // **如实的失败**，不能因为主列表恰好落地就冒认成功。
-        const ok = [sR, aR, apR, nR, cR, stR].every((r) => r.ok);
         if (ok) lastRefreshAllOkAt = Date.now();
         if (!linkDown) {
-          void get().refreshRaces(); // 重连/回前台全量刷新时同步赛马投影，避免 RacePage 短暂空态。
-          void get().refreshDigests(); // 摘要与列表同轮刷新；旧桌面无此方法时静默降级
-          void get().refreshSubagentApplyStatus(); // 生效进度同理：只靠实时事件会漏掉断线窗口
+          void get().refreshRaces();
+          void get().refreshDigests();
+          void get().refreshSubagentApplyStatus();
         }
         return ok;
       },
@@ -1120,17 +973,18 @@ export const useRemoteStore = create<RemoteStore>()(
             15_000,
           );
           const list = Array.isArray(result) ? (result as RemoteRaceGroup[]) : [];
-          if (!sessionId) {
-            set({ races: list, racesLoaded: true });
-          } else {
-            const newIds = new Set(list.map((r) => r.id));
-            const prev = get().races ?? [];
-            const remaining = prev.filter((r) => {
-              const belongs = r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId);
-              return !belongs && !newIds.has(r.id);
-            });
-            set({ races: [...list, ...remaining].sort((a, b) => b.updatedAt - a.updatedAt), racesLoaded: true });
-          }
+          set((s) => ({
+            ...applyRacePullList(
+              {
+                races: s.races ?? [],
+                raceViewModels: s.raceViewModels ?? {},
+                raceCursors: s.raceCursors ?? {},
+              },
+              list,
+              sessionId,
+            ),
+            racesLoaded: true,
+          }));
         } catch (err) {
           // 锁屏/断连（-32000）保留上一次列表：RacePage 回前台仍能渲染；
           // 带 sessionId 的局部刷新失败时也必须保留其它会话的赛马。
@@ -1175,14 +1029,26 @@ export const useRemoteStore = create<RemoteStore>()(
           timeout,
         );
         // 就地插入返回投影，RaceStatusPill 立即出现，无需等下一轮 5s 轮询。
-        set({ races: [result.race, ...(get().races ?? []).filter((r) => r.id !== result.race.id)], racesLoaded: true });
+        set((s) => ({
+          ...applyRacePullSingle(
+            { races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} },
+            result.race,
+          ),
+          racesLoaded: true,
+        }));
         return result;
       },
 
       loadRace: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.get', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)], racesLoaded: true });
+          set((s) => ({
+            ...applyRacePullSingle(
+              { races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} },
+              race,
+            ),
+            racesLoaded: true,
+          }));
         } catch {
           // 页面仍可用本地 races 缓存；无缓存时页面自行展示空态。
         }
@@ -1199,7 +1065,7 @@ export const useRemoteStore = create<RemoteStore>()(
       stopRaceRole: async (raceId, role) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.stopRole', { raceId, role }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           // 无在飞回合 / 旧桌面无此方法：如实返回失败，卡片据此报错而不是装成功。
@@ -1216,7 +1082,7 @@ export const useRemoteStore = create<RemoteStore>()(
       adoptRace: async (raceId, strategy, comment) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.adopt', { raceId, strategy, comment }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1226,7 +1092,7 @@ export const useRemoteStore = create<RemoteStore>()(
       reviseRace: async (raceId, annotation) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.revise', { raceId, annotation }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1236,7 +1102,7 @@ export const useRemoteStore = create<RemoteStore>()(
       finalizeRace: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.finalize', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1300,7 +1166,7 @@ export const useRemoteStore = create<RemoteStore>()(
       overrideRaceAudit: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.overrideAudit', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1310,7 +1176,7 @@ export const useRemoteStore = create<RemoteStore>()(
       eliminateRacer: async (raceId, role) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.eliminateRacer', { raceId, role }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1320,7 +1186,7 @@ export const useRemoteStore = create<RemoteStore>()(
       retryRacer: async (raceId, role) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.retryRacer', { raceId, role }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1330,7 +1196,7 @@ export const useRemoteStore = create<RemoteStore>()(
       acceptPreJudge: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.acceptPreJudge', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1340,7 +1206,7 @@ export const useRemoteStore = create<RemoteStore>()(
       dismissPreJudge: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.dismissPreJudge', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1350,7 +1216,7 @@ export const useRemoteStore = create<RemoteStore>()(
       updateRaceRole: async (raceId, role, cfg) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.updateRole', { raceId, role, cfg }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1360,7 +1226,7 @@ export const useRemoteStore = create<RemoteStore>()(
       restartRacePlanning: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.restartPlanning', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1370,7 +1236,7 @@ export const useRemoteStore = create<RemoteStore>()(
       rerunRaceJudge: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.rerunJudge', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1380,7 +1246,7 @@ export const useRemoteStore = create<RemoteStore>()(
       revokeRaceAdopt: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.revokeAdopt', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
           return true;
         } catch {
           return false;
@@ -1425,8 +1291,8 @@ export const useRemoteStore = create<RemoteStore>()(
         } catch (err) {
           const code = err instanceof RpcError ? err.code : 0;
           if (code === 4011) get().showToast(translate('archiveLockedToast'));
-          else if (code === 4009) get().showToast('会话进行中，无法归档');
-          else get().showToast('归档失败');
+          else if (code === 4009) get().showToast(translate('archiveBusyToast'));
+          else get().showToast(translate('archiveFailed'));
           // 回滚前先解除墓碑：否则回滚用的 refreshSessions 回包同样被滤掉，卡片回不来。
           reviveSession(sessionId);
           void get().refreshSessions(); // 回滚乐观移除并与桌面对齐
@@ -1436,8 +1302,8 @@ export const useRemoteStore = create<RemoteStore>()(
 
         // 归档成功：弹出带「撤销」动作的 Toast
         get().showToast({
-          message: '已归档对话',
-          actionLabel: '撤销',
+          message: translate('archivedChatToast'),
+          actionLabel: translate('undo'),
           onAction: async () => {
             // 撤销 = 收回归档意图，先解除墓碑：随后 listChanged → refreshAll 的对账
             // 回包才能把会话带回首页（否则被墓碑滤掉，撤销后卡片要等下轮刷新才回来）。
@@ -1458,9 +1324,9 @@ export const useRemoteStore = create<RemoteStore>()(
             });
             try {
               await client.call('session.setArchived', { sessionId, archived: false });
-              get().showToast('已恢复对话');
+              get().showToast(translate('restoredChatToast'));
             } catch {
-              get().showToast('恢复失败');
+              get().showToast(translate('restoreFailed'));
               void get().refreshSessions();
               void get().refreshArchivedSessions();
             }
@@ -1595,7 +1461,7 @@ export const useRemoteStore = create<RemoteStore>()(
           // 与 cron.updated 推送路径（Array.isArray 守卫）同口径。
           set({ crons: Array.isArray(crons) ? crons : get().crons });
         } catch (err) {
-          get().showToast(err instanceof RpcError ? err.message : '定时任务保存失败');
+          get().showToast(err instanceof RpcError ? err.message : translate('cronSaveFailed'));
           throw err;
         }
       },
@@ -1605,7 +1471,7 @@ export const useRemoteStore = create<RemoteStore>()(
           const crons = await client.call<RemoteCronTask[]>('cron.delete', { id }, 60_000);
           set({ crons: Array.isArray(crons) ? crons : get().crons });
         } catch (err) {
-          get().showToast(err instanceof RpcError ? err.message : '定时任务删除失败');
+          get().showToast(err instanceof RpcError ? err.message : translate('cronDeleteFailed'));
           throw err;
         }
       },
@@ -1676,210 +1542,15 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       handleEvent: (method, paramsRaw) => {
-        const p = (paramsRaw ?? {}) as Record<string, unknown>;
-        switch (method) {
-          case 'device.metrics': {
-            set({ deviceMetrics: p as unknown as DevicePerformanceMetrics });
-            break;
-          }
-          case 'antigravity.warmup': {
-            set({ antigravityWarmupStatus: p as unknown as AntigravityWarmupStatus });
-            break;
-          }
-          case 'settings.updated': {
-            // 桌面侧任意来源的设置变更（桌面设置页、手机端另一设备）→ 权威投影直接覆盖：
-            // 否则本机 store 会拿着旧快照继续渲染/回写，跨端互相覆盖。
-            // 以 engineOrder 数组做形状校验，异常/空载荷直接忽略，不清空本地设置。
-            if (Array.isArray(p.engineOrder)) set({ settings: p as unknown as PublicSettings });
-            break;
-          }
-          case SUBAGENT_APPLY_EVENT: {
-            // 子代理配置生效进度（引擎级）：主进程是唯一真源，这里只落库 + 到点提示。
-            const status = normalizeSubagentApplyStatus(paramsRaw);
-            if (status) get().setSubagentApplyStatus(status);
-            break;
-          }
-          case 'race.updated':
-            // 编排器事件到达：刷新赛马投影。RacePage 也保留低频轮询兜底。
-            void get().refreshRaces();
-            break;
-          case 'session.listChanged':
-            scheduleListRefresh();
-            break;
-          case 'session.updated': {
-            const summary = p as unknown as SessionSummary;
-            // 归档墓碑：本端刚划走的会话，归档前生成的旧推送在途落地时整条丢弃——
-            // 无条件前插会把卡片复活，且复活不会从 archivedSessions 摘除，造成
-            // 首页/归档页双列表同现。
-            if (isSessionBuried(summary.id)) break;
-            set({
-              sessions: upsertSession(get().sessions, summary),
-            });
-            scheduleDigestRefresh(); // 卡片摘要随状态翻转跟进（防抖合并）
-            // dispatching/stream 残留自愈：会话回到 idle/error/closed 而本地仍标
-            // 执行中（false 事件在断线窗口丢失时），就地清除防「永远执行中」。
-            // stream 不删除只标 ended：最终正文由紧随的 refetch 落盘段接替，
-            // 前缀对齐让 live 气泡无缝让位（删除会造出「正文消失再出现」空窗）。
-            if (
-              summary.status === 'idle' ||
-              summary.status === 'error' ||
-              summary.status === 'closed'
-            ) {
-              const d = { ...get().dispatching };
-              const s = { ...get().streamBySession };
-              const hadD = d[summary.id] !== undefined;
-              const cur = s[summary.id];
-              if (hadD) delete d[summary.id];
-              if (cur && !cur.ended) s[summary.id] = { ...cur, ended: true };
-              if (hadD || (cur && !cur.ended)) set({ dispatching: d, streamBySession: s });
-            }
-            break;
-          }
-          case 'session.dispatchAborted': {
-            const sid = String(p.sessionId);
-            set({ dispatchAborted: { ...get().dispatchAborted, [sid]: normalizeDispatchAborted(p) } });
-            break;
-          }
-          case 'session.dispatching': {
-            const dispatching = { ...get().dispatching, [String(p.sessionId)]: !!p.active };
-            set({ dispatching });
-            scheduleDigestRefresh();
-            break;
-          }
-          case 'session.turnEnded': {
-            // 三段式 refetch 的触发源：invalidate 让 SessionPage 自行按计划重拉。
-            // 流式回显不删除只标 ended：live 气泡继续原位显示，随 refetch 落盘段
-            // 前缀对齐逐段让位、被完全覆盖时自然消失（此前立即删除会造出
-            // 「正文消失回工具页 → 完整结尾再出现」的空窗）。
-            const sid = String(p.sessionId);
-            const cur = get().streamBySession[sid];
-            const streamBySession = { ...get().streamBySession };
-            if (cur) streamBySession[sid] = { ...cur, ended: true };
-            const dispatching = { ...get().dispatching };
-            delete dispatching[sid];
-            set({ streamBySession, dispatching });
-            get().invalidateMessages(sid);
-            scheduleDigestRefresh(); // 回合收口：成果摘要/todo 终态跟进
-            break;
-          }
-          case 'session.invalidate': {
-            // 执行过程可见性：桌面在 tool/plan/thinking 活动时节流推送，
-            // 触发三段式 refetch 拉最新消息（工具行、计划卡、思考卡）。
-            const sid = String(p.sessionId);
-            if (p.reason === 'undo') {
-              get().clearStream(sid);
-              const rt = get().runtimeBySession[sid];
-              // undo 回退：清掉该会话的子代理叠加层与 Swarm 旧快照/隐藏签名（回退后旧状态不得留存）。
-              set({
-                taskProgressByKey: pruneTaskProgressForSession(get().taskProgressByKey, sid),
-                ...(rt
-                  ? {
-                      runtimeBySession: {
-                        ...get().runtimeBySession,
-                        [sid]: { ...rt, swarmSnapshot: undefined, swarmRunning: 0 },
-                      },
-                    }
-                  : {}),
-              });
-              if (sid in get().swarmDismissed) get().dismissSwarm(sid, '');
-            }
-            get().invalidateMessages(sid);
-            break;
-          }
-          case 'session.stream': {
-            const sid = String(p.sessionId);
-            const cur = get().streamBySession[sid];
-            // 页面隐藏时跳过累积（省电）；回到前台由 refetch 收口，不追增量。
-            if (document.hidden) break;
-            const sameTurn = cur && cur.turnId === Number(p.turnId);
-            set({
-              streamBySession: {
-                ...get().streamBySession,
-                [sid]: { turnId: Number(p.turnId), text: (sameTurn ? cur.text : '') + String(p.append ?? '') },
-              },
-            });
-            break;
-          }
-          case 'session.runtime': {
-            const next = foldMobileRuntimePush(p, get().runtimeBySession[String(p.sessionId)]);
-            if (!next) break;
-            set({ runtimeBySession: { ...get().runtimeBySession, [next.sessionId]: next.merged } });
-            if (
-              (!next.merged.swarmSnapshot || next.merged.swarmSnapshot.status === 'not-initialized') &&
-              next.sessionId in get().swarmDismissed
-            ) {
-              get().dismissSwarm(next.sessionId, '');
-            }
-            clearCtxOverflowDismissIfResolved(set, get, next.sessionId, next.usage);
-            break;
-          }
-          case 'usage.update': {
-            const next = foldMobileUsagePush(p, get().runtimeBySession[String(p.sessionId)]);
-            if (next) get().setRuntime(next.sessionId, next.merged);
-            break;
-          }
-          case 'approval.new': {
-            const card = p as unknown as PendingApproval;
-            set({ approvals: [...get().approvals.filter((a) => !(a.sessionId === card.sessionId && a.requestId === card.requestId)), card] });
-            break;
-          }
-          case 'approval.resolved': {
-            const sid = String(p.sessionId);
-            const rid = String(p.requestId);
-            const approvals = get().approvals.filter((a) => !(a.sessionId === sid && a.requestId === rid));
-            set({ approvals });
-            // 审片卡已解决：对应系统通知也不再有效，并按最新权威状态整体对账。
-            void dismissPushNotifications([approvalPushTag(rid)]);
-            reconcileActivePushNotifications(get().notifications, approvals);
-            break;
-          }
-          case 'notification.updated': {
-            const next = Array.isArray(p.items) ? (p.items as RemoteNotificationItem[]) : [];
-            set({ notifications: next });
-            // 任意端已读/清空后，系统通知栏按「未读 + 待审批」的最新权威状态对账。
-            reconcileActivePushNotifications(next, get().approvals);
-            break;
-          }
-          case 'cron.updated':
-            set({ crons: Array.isArray(p.items) ? (p.items as RemoteCronTask[]) : get().crons });
-            break;
-          case 'cron.runsUpdated':
-            // 运行台账全量推送（与 cron.updated 同通道同源）：直接整体替换。
-            set({ cronRuns: Array.isArray(p.runs) ? (p.runs as CronRun[]) : get().cronRuns });
-            break;
-          case 'session.queued': {
-            // 桌面队列快照推送（权威源）：派发/删除/编辑/拖拽/steer 全部实时到达。
-            const qsid = typeof p.sessionId === 'string' ? p.sessionId : '';
-            const qitems = Array.isArray(p.items) ? (p.items as RemoteQueuedItem[]) : [];
-            if (qsid) get().applyQueuedSnapshot(qsid, qitems);
-            break;
-          }
-          case 'session.queueConsumed': {
-            // 桌面派发消费通知（精确信号，先于快照到达）：仅 dispatchNextQueued
-            // 消费时推送，手动删除/编辑不推——SessionPage 据此把消失的队列行
-            // 桥接成消息流 pending 气泡，消除「先 Working… 后气泡」空窗。
-            const csid = typeof p.sessionId === 'string' ? p.sessionId : '';
-            const citem = p.item as RemoteQueueConsumedItem | undefined;
-            if (csid && citem && typeof citem.id === 'string' && typeof citem.text === 'string') {
-              get().noteQueueConsumed(csid, citem);
-            }
-            break;
-          }
-          case 'session.toolActivity': {
-            // browser/computer 工具 acting 投影（LivePill 数据源）：按源落位，
-            // acting=false 边沿即复位（桌面 pushState 边沿推送，天然收口）。
-            set({ toolActivity: applyToolActivityEvent(get().toolActivity, p) });
-            break;
-          }
-          case 'session.taskProgress': {
-            // 子代理 / 工作流卡的 300ms 增量叠加层：手机端过程流实时跟随，
-            // 不必等 2.5s 整窗 refetch（否则步数跳变、抽屉滞后）。
-            set({ taskProgressByKey: applyTaskProgressEvent(get().taskProgressByKey, p) });
-            break;
-          }
-          default:
-            break;
-        }
+        applyRemoteStoreEvent(method, paramsRaw, set, get, {
+          call: client.call.bind(client),
+          scheduleListRefresh,
+          scheduleDigestRefresh,
+          isSessionBuried,
+          clearCtxOverflow: (sid, usage) => clearCtxOverflowDismissIfResolved(set, get, sid, usage),
+          foldRuntimePush: foldMobileRuntimePush,
+          foldUsagePush: foldMobileUsagePush,
+        });
       },
 
       clearStream: (sessionId) => {
@@ -1910,7 +1581,7 @@ export const useRemoteStore = create<RemoteStore>()(
         // 上限拒绝必须让调用方感知（返回 false）——否则调用方继续清输入框/
         // 发 RPC，用户文本从输入框消失却不在任何队列里（静默丢失）。
         if (list.length >= 10) {
-          get().showToast('队列已满（最多 10 条）');
+          get().showToast(translate('queueFull'));
           return false;
         }
         set({ queues: { ...get().queues, [sessionId]: [...list, item] } });
@@ -1943,43 +1614,12 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       applyQueuedSnapshot: (sessionId, items) => {
-        const prev = get().queues[sessionId] ?? [];
-        // 本机未委托条目保留原位（桌面不知道它们）；synced 段整体替换为桌面
-        // 投影（派发/删除/编辑/拖拽/steer 全部实时跟随桌面），同 id 沿用旧
-        // createdAt（历史对账的 60s 匹配窗口依赖它）与 imageDatas（手机自己
-        // 上传的图片 base64 不出主机，桌面只回传 imageCount，编辑回填时需要）。
-        const projectedIds = new Set(items.map((it) => it.id));
-        // 例外：本机兜底项关联的原 clientId 已出现在桌面快照里，说明委托实际
-        // 成功，应撤掉本机项，避免同一消息出现 synced/本机两个重复行。
-        const locals = prev.filter(
-          (q) => !q.synced && !projectedIds.has(q.id) && !(q.fallbackForClientId && projectedIds.has(q.fallbackForClientId)),
-        );
-        const projected: QueuedMessage[] = items.map((it) => {
-          // 优先同 id 旧项；其次可能是「session.enqueue 超时兜底」关联到该
-          // clientId 的本机项，继承它的 createdAt/imageDatas，撤单不丢图。
-          const old = prev.find((q) => q.id === it.id) ?? prev.find((q) => q.fallbackForClientId === it.id);
-          return {
-            id: it.id,
-            text: it.text,
-            createdAt: old?.createdAt ?? Date.now(),
-            imageCount: it.imageCount ?? old?.imageDatas?.length,
-            imageDatas: old?.imageDatas,
-            // 文档张数：桌面投影带 documentCount（remote-upload 非图片附件），
-            // 旧桌面无此字段时沿用本机暂存；documentDatas 本体不出主机。
-            documentCount: it.documentCount ?? old?.documentDatas?.length ?? old?.documentCount,
-            documentDatas: old?.documentDatas,
-            // 文件魔法贴：桌面快照优先，旧桌面（无此字段）回退本机暂存，编辑回填不丢胶囊。
-            // 两侧都先清洗 remote-upload 文档：上传文档不是工作区文件引用。
-            fileAttachments: workspaceFileRefs(it.fileAttachments) ?? workspaceFileRefs(old?.fileAttachments),
-            ...(it.selections?.length ? { selections: it.selections } : old?.selections?.length ? { selections: old.selections } : {}),
-            ...(old?.localSelections?.length ? { localSelections: old.localSelections } : {}),
-            steering: it.steering,
-            steerAcked: it.steerAcked === false ? false : undefined,
-            goal: it.goal || undefined,
-            synced: true,
-          };
+        set({
+          queues: {
+            ...get().queues,
+            [sessionId]: buildQueuedSnapshotList(get().queues[sessionId] ?? [], items),
+          },
         });
-        set({ queues: { ...get().queues, [sessionId]: [...locals, ...projected] } });
       },
 
       noteQueueConsumed: (sessionId, item) => {

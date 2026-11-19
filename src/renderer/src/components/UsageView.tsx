@@ -33,7 +33,7 @@ import {
   Zap,
 } from 'lucide-react';
 
-import { antigravityAccountPoolToOmpQuota, antigravityUsageAccountErrors } from '@shared/antigravity';
+import { antigravityAccountPoolToOmpQuota, antigravityUsageAccountErrors, isAntigravityAccountSlot } from '@shared/antigravity';
 import { formatTrendTickLabel, hourLabel, sameDay, two } from '@shared/dates';
 import type { EngineId, ModelUsageRow, OffpeakTimezone, PricingTier, UsageBucket, UsageStatsResult } from '@shared/types';
 import { windowToDisplay } from '@shared/offpeakWindow';
@@ -46,6 +46,18 @@ import { Tip } from './Tip';
 import { useT, type MsgKey } from '../i18n';
 import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
 import { fmtCost, fmtInt, fmtShort } from '@shared/format';
+import {
+  computeCacheHitPercent,
+  computeFreshInputTokens,
+  dayStart,
+  formatCacheHitPercent,
+  nextModelSortState,
+  resolveUsageRange,
+  sortModelUsageRows,
+  type ModelSortKey,
+  type ModelSortState,
+  type UsageRangePreset,
+} from '@shared/usageAggregation';
 import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
 import { OmpAccountsGrid, QuotaRow, useAntigravityAccountPool, useProviderQuotas } from './UsageQuota';
 import { TimePanel } from './cron/TimePicker';
@@ -62,7 +74,7 @@ const REFRESH_MS = 30_000;
 
 // ---------------------------------------------------------------- range
 
-type RangePreset = 'today' | '1d' | '7d' | '14d' | '30d' | 'custom';
+type RangePreset = UsageRangePreset | 'custom';
 
 interface RangeSel {
   preset: RangePreset;
@@ -72,36 +84,13 @@ interface RangeSel {
   liveEnd?: boolean;
 }
 
-const PRESETS: Array<{ id: Exclude<RangePreset, 'custom'>; key: MsgKey | null }> = [
+const PRESETS: Array<{ id: UsageRangePreset; key: MsgKey | null }> = [
   { id: 'today', key: 'usagePresetToday' },
   { id: '1d', key: null },
   { id: '7d', key: null },
   { id: '14d', key: null },
   { id: '30d', key: null },
 ];
-
-function dayStart(ms: number): number {
-  const d = new Date(ms);
-  d.setHours(0, 0, 0, 0);
-  return d.getTime();
-}
-
-function resolveRange(sel: RangeSel, now = Date.now()): { start: number; end: number } {
-  switch (sel.preset) {
-    case 'today':
-      return { start: dayStart(now), end: now };
-    case '1d':
-      return { start: now - DAY_MS, end: now };
-    case '7d':
-      return { start: dayStart(now - 6 * DAY_MS), end: now };
-    case '14d':
-      return { start: dayStart(now - 13 * DAY_MS), end: now };
-    case '30d':
-      return { start: dayStart(now - 29 * DAY_MS), end: now };
-    case 'custom':
-      return { start: sel.start ?? now - DAY_MS, end: sel.liveEnd ? now : (sel.end ?? now) };
-  }
-}
 
 // ---------------------------------------------------------------- format
 
@@ -141,12 +130,14 @@ export default function UsageView(): JSX.Element | null {
   const {
     pool: antigravityPool,
     refreshing: antigravityRefreshing,
+    refreshingSlot: antigravityRefreshingSlot,
     error: antigravityError,
     refresh: refreshAntigravity,
+    refreshAccount: refreshAntigravityAccount,
   } = useAntigravityAccountPool(open);
 
   const load = useCallback(async (): Promise<void> => {
-    const { start, end } = resolveRange(range);
+    const { start, end } = resolveUsageRange(range);
     try {
       setData(
         await window.cyberslots.usageStats({
@@ -180,9 +171,8 @@ export default function UsageView(): JSX.Element | null {
   const close = (): void => useChatStore.setState({ usageOpen: false });
 
   const totals = data?.totals;
-  const freshInput = Math.max(0, (totals?.inputTokens ?? 0) - (totals?.cachedTokens ?? 0));
-  const hitRate = totals && totals.inputTokens > 0 ? totals.cachedTokens / totals.inputTokens : 0;
-  const hitPercent = Math.max(0, Math.min(100, hitRate * 100));
+  const freshInput = computeFreshInputTokens(totals?.inputTokens ?? 0, totals?.cachedTokens ?? 0);
+  const hitPercent = computeCacheHitPercent(totals?.inputTokens ?? 0, totals?.cachedTokens ?? 0);
   const antigravitySlotLabel = (slot: number): string =>
     antigravityPool?.multiAccountSupported === false ? t('antigravityDefaultAccount') : t('antigravityAccountN', { n: slot });
   const antigravityQuota = antigravityPool
@@ -195,7 +185,7 @@ export default function UsageView(): JSX.Element | null {
 
   const rangeLabel =
     range.preset === 'custom'
-      ? `${fmtDT(resolveRange(range).start)} – ${range.liveEnd ? '…' : fmtDT(resolveRange(range).end)}`
+      ? `${fmtDT(resolveUsageRange(range).start)} – ${range.liveEnd ? '…' : fmtDT(resolveUsageRange(range).end)}`
       : range.preset === 'today'
         ? t('usagePresetToday')
         : range.preset;
@@ -292,7 +282,7 @@ export default function UsageView(): JSX.Element | null {
               <div className="rounded-xl border border-line bg-bg p-3.5">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-ink-faint">{t('usageCacheHitRate')}</span>
-                  <span className="font-semibold tabular-nums text-ok">{hitPercent.toFixed(hitPercent >= 99.95 ? 0 : 1)}%</span>
+                  <span className="font-semibold tabular-nums text-ok">{formatCacheHitPercent(hitPercent)}</span>
                 </div>
                 <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-bg-active">
                   <div className="h-full rounded-full bg-ok transition-[width] duration-500" style={{ width: `${hitPercent}%` }} />
@@ -373,11 +363,17 @@ export default function UsageView(): JSX.Element | null {
               )}
               {antigravityAccountErrors.length > 0 && (
                 <div role="alert" className="mb-2 text-[11px] text-err">
-                  {antigravityAccountErrors.map((account) => `${antigravitySlotLabel(account.slot)} · ${account.error}`).join('；')}
+                  {antigravityAccountErrors.map((account) => `${antigravitySlotLabel(account.slot)} · ${account.error}`).join(t('punctSemicolon'))}
                 </div>
               )}
               {antigravityQuota && antigravityQuota.accounts.length > 0 && (
-                <OmpAccountsGrid data={antigravityQuota} />
+                <OmpAccountsGrid
+                  data={antigravityQuota}
+                  refreshingSlot={antigravityRefreshingSlot}
+                  onRefreshSlot={(slot) => {
+                    if (isAntigravityAccountSlot(slot)) refreshAntigravityAccount(slot);
+                  }}
+                />
               )}
             </div>
           )}
@@ -416,13 +412,6 @@ function MiniStat({ icon, label, value, color }: { icon: React.ReactNode; label:
 
 /** 分模型聚合表 — 模型名 / 请求 / 上行总量 / 实际上行 / 下行 / 缓存率 / 估算费用。
  *  各列点击可排序（再次点击切换升降序），默认按请求次数降序。 */
-type ModelSortKey = 'model' | 'requests' | 'input' | 'fresh' | 'output' | 'cacheRate' | 'cost';
-
-interface ModelSortState {
-  key: ModelSortKey;
-  dir: 'asc' | 'desc';
-}
-
 function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'en' }): JSX.Element {
   const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
   const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
@@ -431,42 +420,13 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
   const [sort, setSort] = useState<ModelSortState>({ key: 'requests', dir: 'desc' });
   const grid = 'grid grid-cols-[minmax(0,1fr)_4.5rem_6rem_6rem_6rem_5rem_5rem] items-center gap-x-3';
 
-  const sorted = useMemo(() => {
-    const pick = (mb: ModelUsageRow): number | string => {
-      switch (sort.key) {
-        case 'model':
-          return mb.model || t('usageDefaultModel');
-        case 'requests':
-          return mb.requests;
-        case 'input':
-          return mb.inputTokens;
-        case 'fresh':
-          return Math.max(0, mb.inputTokens - mb.cachedTokens);
-        case 'output':
-          return mb.outputTokens;
-        case 'cacheRate':
-          return mb.inputTokens > 0 ? mb.cachedTokens / mb.inputTokens : 0;
-        case 'cost':
-          return mb.costUsd;
-      }
-    };
-    const dir = sort.dir === 'asc' ? 1 : -1;
-    return [...rows].sort((a, b) => {
-      const av = pick(a);
-      const bv = pick(b);
-      if (typeof av === 'string') {
-        return dir * av.localeCompare(bv as string, lang === 'zh' ? 'zh-Hans-CN' : 'en', { numeric: true, sensitivity: 'base' });
-      }
-      return dir * ((av as number) - (bv as number));
-    });
-  }, [rows, sort, lang, t]);
+  const sorted = useMemo(
+    () => sortModelUsageRows(rows, sort, { lang, defaultModelLabel: t('usageDefaultModel') }),
+    [rows, sort, lang, t],
+  );
 
   const toggle = (key: ModelSortKey): void => {
-    setSort((prev) => {
-      if (prev.key === key) return { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' };
-      // 模型名默认升序，其余数值列默认降序（最大在前）。
-      return { key, dir: key === 'model' ? 'asc' : 'desc' };
-    });
+    setSort((prev) => nextModelSortState(prev, key));
   };
 
   const head = (label: string, key: ModelSortKey, right = true): JSX.Element => {
@@ -648,9 +608,8 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
         {head(t('usageColCost'), 'cost')}
       </div>
       {sorted.map((mb) => {
-        const fresh = Math.max(0, mb.inputTokens - mb.cachedTokens);
-        const rate = mb.inputTokens > 0 ? mb.cachedTokens / mb.inputTokens : 0;
-        const pct = Math.max(0, Math.min(100, rate * 100));
+        const fresh = computeFreshInputTokens(mb.inputTokens, mb.cachedTokens);
+        const pct = computeCacheHitPercent(mb.inputTokens, mb.cachedTokens);
         return (
           <div key={mb.model || '__default__'} className={`${grid} border-b border-line px-4 py-2.5 last:border-b-0`}>
             <span className="flex min-w-0 items-center gap-2">
@@ -662,7 +621,7 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
             <span className="text-right text-ui tabular-nums text-ink">{fmtShort(fresh, lang)}</span>
             <span className="text-right text-ui tabular-nums text-ink-soft">{fmtShort(mb.outputTokens, lang)}</span>
             <span className="text-right text-ui font-medium tabular-nums text-ok">
-              {pct.toFixed(pct >= 99.95 ? 0 : 1)}%
+              {formatCacheHitPercent(pct)}
             </span>
             <Tip content={pricingTooltip(mb)}>
               <span className="text-right text-ui font-medium tabular-nums text-accent">
@@ -777,7 +736,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
     let mt = 0;
     let mr = 0;
     for (const b of buckets) {
-      if (visible.input) mt = Math.max(mt, Math.max(0, b.inputTokens - b.cachedTokens));
+      if (visible.input) mt = Math.max(mt, computeFreshInputTokens(b.inputTokens, b.cachedTokens));
       if (visible.output) mt = Math.max(mt, b.outputTokens);
       if (visible.cache) mt = Math.max(mt, b.cachedTokens);
       if (visible.req) mr = Math.max(mr, b.requests);
@@ -790,7 +749,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
       const frac = n <= 1 ? 0.5 : i / (n - 1);
       return {
         x: PAD.l + frac * plotW,
-        yIn: PAD.t + (1 - Math.max(0, b.inputTokens - b.cachedTokens) / maxT) * plotH,
+        yIn: PAD.t + (1 - computeFreshInputTokens(b.inputTokens, b.cachedTokens) / maxT) * plotH,
         yOut: PAD.t + (1 - b.outputTokens / maxT) * plotH,
         yCache: PAD.t + (1 - b.cachedTokens / maxT) * plotH,
         yReq: PAD.t + (1 - b.requests / maxR) * plotH,
@@ -932,7 +891,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
         >
           <div className="mb-1 text-[11px] font-medium text-ink">{bucketLabel(hovered.ts)}</div>
           {visible.input && (
-            <TooltipRow color={COLOR_INPUT} label={t('usageInputSeries')} value={fmtShort(Math.max(0, hovered.inputTokens - hovered.cachedTokens), lang)} />
+            <TooltipRow color={COLOR_INPUT} label={t('usageInputSeries')} value={fmtShort(computeFreshInputTokens(hovered.inputTokens, hovered.cachedTokens), lang)} />
           )}
           {visible.output && (
             <TooltipRow color={COLOR_OUTPUT} label={t('usageOutputSeries')} value={fmtShort(hovered.outputTokens, lang)} />
@@ -1004,7 +963,7 @@ function RangePicker({ sel, label, onApply }: { sel: RangeSel; label: string; on
   // 打开时以当前选择初始化草稿
   useEffect(() => {
     if (!open) return;
-    const r = resolveRange(sel);
+    const r = resolveUsageRange(sel);
     setDraftStart(r.start);
     setDraftEnd(r.end);
     setLiveEnd(sel.preset === 'custom' ? (sel.liveEnd ?? false) : false);

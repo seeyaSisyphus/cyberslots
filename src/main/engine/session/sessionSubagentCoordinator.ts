@@ -59,7 +59,7 @@ export interface SubagentHost {
   getPermissionInterceptor: () => ((requestId: string, optionId?: string) => boolean) | undefined;
   dispatchPermissionRoute?: (requestId: string, optionId?: string | string[], note?: string) => boolean;
   resetEngineBgTasks?: (s: LiveSession) => void;
-  getOnSubagentApplyStatus: () => ((status: SubagentApplyStatus) => void) | undefined;
+  emitSubagentApplyStatus: (status: SubagentApplyStatus) => void;
   getOnEngineIdleForCliUpdate: () => ((engine: EngineId) => void) | undefined;
   listEngineIds: () => readonly EngineId[];
   attachHostConfigProviders: (
@@ -201,7 +201,7 @@ export class SessionSubagentCoordinator {
 
   notifySubagentApply(engine: EngineId): void {
     try {
-      this.host.getOnSubagentApplyStatus()?.(this.computeSubagentApplyStatus(engine));
+      this.host.emitSubagentApplyStatus(this.computeSubagentApplyStatus(engine));
     } catch (err) {
       log.warn('session', 'subagent apply status push failed', { engine }, err);
     }

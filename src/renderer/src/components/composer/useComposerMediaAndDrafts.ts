@@ -12,9 +12,9 @@ import {
   selectionRangeLabel,
 } from '../../selections';
 import { useChatStore } from '../../store/chatStore';
+import { useAttachmentDraftPipeline } from '../../hooks/useAttachmentDraftPipeline';
 import { IMAGE_RE } from '../attachments';
 import type { ChipInputHandle } from '../ChipInput';
-import { TREE_NODE_MIME } from '../workspace/FileTree';
 import { stripChipRefs, type Attachment } from './composerHelpers';
 
 export interface UseComposerMediaAndDraftsInput {
@@ -206,81 +206,16 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
     for (const it of items) chipRef.current?.insertFileChip(it.name, it.path, it.dir);
   };
 
-  const addFiles = (fileList: File[]): void => {
-    if (archived) return;
-    const imgs: Attachment[] = [];
-    const refs: Array<{ name: string; path: string }> = [];
-    for (const file of fileList) {
-      const path = window.cyberslots.getPathForFile(file);
-      if (!path) continue;
-      if (IMAGE_RE.test(path)) {
-        if (attachments.some((a) => a.path === path)) continue;
-        imgs.push({ path, name: file.name, isImage: true, preview: URL.createObjectURL(file) });
-      } else {
-        refs.push({ name: file.name, path });
-      }
-    }
-    if (imgs.length) setAttachments((prev) => [...prev, ...imgs]);
-    if (refs.length) insertFileChips(refs);
-  };
-
-  const onDrop = (e: React.DragEvent): void => {
-    e.preventDefault();
-    if (archived) return;
-    const rawNode = e.dataTransfer.getData(TREE_NODE_MIME);
-    if (rawNode) {
-      try {
-        const node = JSON.parse(rawNode) as { name: string; path: string; dir: boolean };
-        if (!node.dir && IMAGE_RE.test(node.path)) {
-          if (!attachments.some((a) => a.path === node.path)) {
-            setAttachments((prev) =>
-              prev.some((a) => a.path === node.path) ? prev : [...prev, { path: node.path, name: node.name, isImage: true }],
-            );
-            void window.cyberslots.attachmentDataUrl(node.path).then((dataUrl) => {
-              if (!dataUrl) return;
-              setAttachments((prev) =>
-                prev.map((a) => (a.path === node.path && !a.preview ? { ...a, preview: dataUrl } : a)),
-              );
-            });
-          }
-        } else {
-          insertFileChips([{ name: node.name, path: node.path, dir: node.dir }]);
-        }
-      } catch {
-        // 损坏的拖拽数据 → 忽略。
-      }
-      return;
-    }
-    addFiles(Array.from(e.dataTransfer.files));
-  };
-
-  const handleImagePaste = (items: DataTransferItem[]): boolean => {
-    if (archived) return true;
-    const imageItems = items.filter((it) => it.type.startsWith('image/'));
-    if (imageItems.length === 0) return false;
-    for (const item of imageItems) {
-      const file = item.getAsFile();
-      if (!file) continue;
-      const preview = URL.createObjectURL(file);
-      void file.arrayBuffer().then(async (buf) => {
-        const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-        const path = await window.cyberslots.attachmentSaveTemp(new Uint8Array(buf), ext);
-        setAttachments((prev) =>
-          prev.some((a) => a.path === path)
-            ? prev
-            : [...prev, { path, name: `${t('pastedImage')}.${ext}`, isImage: true, preview }],
-        );
-      });
-    }
-    return true;
-  };
-
-  const removeAttachment = (path: string): void =>
-    setAttachments((prev) => {
-      const hit = prev.find((a) => a.path === path);
-      if (hit?.preview) URL.revokeObjectURL(hit.preview);
-      return prev.filter((a) => a.path !== path);
-    });
+  const { addFiles, onDrop, handleImagePaste, removeAttachment } = useAttachmentDraftPipeline({
+    attachments,
+    setAttachments,
+    disabled: archived,
+    revokeOnUnmount: false,
+    scopeKey: sessionId,
+    pastedImageLabel: t('pastedImage'),
+    onNonImageFiles: insertFileChips,
+    hydrateDroppedTreeImagePreview: true,
+  });
 
   const syncSelChips = (ids: string[]): void => {
     if (restoringDraft.current) return;

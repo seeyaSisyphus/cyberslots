@@ -57,7 +57,18 @@ import type {
 } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { DialectCensusTracker, TurnLifecycleKernel, TurnSettlementController, type DialectCensusSnapshot, type EmittedEventSink, type ResolvedProtocolProfile } from '../ir';
+import {
+  DialectCensusTracker,
+  EngineSessionPipeline,
+  TurnLifecycleKernel,
+  TurnSettlementController,
+  createLegacyKernelModes,
+  defineProtocolProfile,
+  type DialectCensusSnapshot,
+  type EmittedEventSink,
+  type ProtocolProfile,
+  type ResolvedProtocolProfile,
+} from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type {
   CommandCatalogAware,
@@ -97,6 +108,7 @@ import { splitOpencodeAttachments } from './opencodeAttachments';
 import { buildPermissionAskedFrameFromDecoded } from './opencodePermissionCard';
 import { opencodeFetchWithTimeoutBody } from './opencodeHttp';
 import { EngineRetryTracker } from './engineRetry';
+import { parseOpencodeInjectContextIds, parseOpencodeJsonOrUndefined } from './dialect/wireParse';
 import type { OpencodeServerHost } from './OpencodeServerHost';
 import type { OpencodeV2InjectTransport } from '../codec/opencodeCodec';
 
@@ -179,6 +191,76 @@ function internalDirRules(): Json[] {
   ];
   return internalDirRuleCache;
 }
+
+export const DEFAULT_OPENCODE_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
+  kernels: createLegacyKernelModes({
+    background: 'authoritative',
+    turnSettlement: 'authoritative',
+    usage: 'authoritative',
+    compaction: 'authoritative',
+    retry: 'authoritative',
+    question: 'authoritative',
+    subagentCard: 'authoritative',
+  }),
+  background: {
+    keyed: true,
+    pendingChannel: false,
+    pendingTtlMs: 0,
+    retiredMax: 64,
+    underflowPolicy: 'ignore',
+    survivableAcrossTurnKinds: ['subagent'],
+    scenarioLifecycle: 'spontaneous-two-turn',
+  },
+  turnSettlement: {
+    supportsSpontaneousTurns: true,
+    spontaneousStopReason: 'background',
+    continuationFlagMode: 'spontaneous',
+    supportsNoOpReplayGuard: true,
+  },
+  usage: {
+    accountingSource: 'step-snapshot',
+    rawInputIncludesCache: false,
+    foldSubagentIntoParent: true,
+    allowApproxFallback: false,
+    contextResetOnCompaction: true,
+    supportsNegativeResetDetection: true,
+  },
+  compaction: {
+    mode: 'rest-async',
+    autoTriggersSpontaneousTurn: true,
+    noopMeansCancel: false,
+    requiresProjectionRefreshAfter: true,
+    openCardMode: 'patch',
+    settleCardMode: 'snapshot',
+    includeSummaryContent: true,
+  },
+  retry: {
+    ownership: 'engine-frames',
+    maxEngineAttempts: 5,
+    supportsCancelRetry: false,
+    retryableStopReasons: ['error'],
+    emitsRetryFrames: true,
+    noticeMode: 'first-per-chain',
+    settleOpenOnTurnEnd: true,
+    defaultMaxAttempts: 11,
+    requireActiveOnEnd: true,
+    emitsCancelOnAbort: true,
+  },
+  question: {
+    flow: 'multi-step-form',
+    settleOpenOnTurnEnd: false,
+    supportsBackNavigation: true,
+    defaultSkipOptionId: 'skip',
+    emitResolvedOnSettleOpen: false,
+    clearFlowsOnSettleOpen: true,
+  },
+  subagentCard: {
+    cardMode: 'patch',
+    closeDebounceMs: 0,
+    splitCardsSupported: false,
+    emitCancelOnInterrupt: true,
+  },
+});
 
 export class OpencodeAdapter
   implements
@@ -313,6 +395,7 @@ export class OpencodeAdapter
    *
    *  `SUBAGENT_TOOL` 的非终态/普通终态帧自有 `openedChildCards` / `bgTaskCards.settled` 守卫，
    *  不入本台账（避免 `receipt`/`background` 在合并态回吐给终态帧）。 */
+  private readonly pipeline: EngineSessionPipeline;
   private readonly kernel: TurnLifecycleKernel;
   private readonly toolCards: ToolCardController;
   /** run-time 实时引导、inbox 确认与撤回状态机。 */
@@ -330,42 +413,31 @@ export class OpencodeAdapter
     private readonly hub: OpencodeEventHubLike,
     emit: EmittedEventSink,
   ) {
-    this.kernel = new TurnLifecycleKernel({
-      sessionId: opts.resumeSessionId ?? `opencode:${opts.cwd}#${++OpencodeAdapter.nextKernelSeq}`,
+    this.pipeline = new EngineSessionPipeline({
       engine: 'opencode',
+      sessionId: opts.resumeSessionId ?? `opencode:${opts.cwd}#${++OpencodeAdapter.nextKernelSeq}`,
       emit,
+      profile: opts.protocolProfile ?? DEFAULT_OPENCODE_FALLBACK_PROFILE,
       toolCardOptions: {
         cleanTitle: 'never',
         settledGuard: true,
       },
     });
+    this.kernel = this.pipeline.turnKernel;
     this.toolCards = this.kernel.toolCards;
     this.bg = new BackgroundLedger(
       {
-        emit: (s) => this.kernel.ingest({ kind: 'background.status', ...s }),
+        emit: (s) => this.kernel.applyIntent({ kind: 'background.status', ...s }),
         log: (m, f) => log.info('engine.opencode', m, f),
       },
       opts.protocolProfile?.background ?? { pendingChannel: false },
     );
-    this.turnSettlement = new TurnSettlementController(
-      opts.protocolProfile?.turnSettlement ?? {
-        quietWindowMs: 2_000,
-        selfResumedQuietMs: 0,
-        noOpVerifyMs: 45_000,
-        supportsSpontaneousTurns: true,
-        spontaneousStopReason: 'background',
-        continuationFlagMode: 'spontaneous',
-        supportsNoOpReplayGuard: true,
-        watchdogKillStopReason: 'error',
-        settleOpenQuestionsOnTurnEnd: false,
-      },
-      this.kernel,
-    );
+    this.turnSettlement = this.pipeline.settlement;
     this.questions = new QuestionFlowController<PendingFormFlow>({
       profile: opts.protocolProfile?.question,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
-        this.kernel.ingest({
+        this.kernel.applyIntent({
           kind: 'permission.resolved',
           requestId: event.requestId,
           ...(event.optionId !== undefined ? { optionId: event.optionId } : {}),
@@ -375,7 +447,7 @@ export class OpencodeAdapter
     });
     this.engineRetry = new EngineRetryTracker({
       turnId: () => this.turnId,
-      ingest: (frame) => this.kernel.ingest(frame),
+      ingest: (frame) => this.kernel.applyIntent(frame),
       now: () => Date.now(),
       ...(opts.protocolProfile?.retry ? { retryProfile: opts.protocolProfile.retry } : {}),
     });
@@ -395,7 +467,7 @@ export class OpencodeAdapter
       kernelSink: this.kernel,
       toolCards: this.toolCards,
       emitUsageUpdate: (u) => {
-        this.kernel.ingest({ kind: 'usage.update', ...u });
+        this.kernel.applyIntent({ kind: 'usage.update', ...u });
       },
       api: (path, init) => this.api(path, init),
     });
@@ -407,7 +479,7 @@ export class OpencodeAdapter
       isDisposed: () => this.disposed,
       subscribeHub: (dir, sid, fn) => this.hub.subscribe(dir, sid, fn),
       toolCards: this.toolCards,
-      ingest: (frame) => this.kernel.ingest(frame),
+      emitFrame: (frame) => this.kernel.applyIntent(frame),
       applyDecodeResult: (res) => this.kernel.applyDecodeResult(res),
       census: this.dialectCensus,
       emitToolSingle: (frame) => this.toolCards.emitSettle({ ...frame, mode: 'snapshot' }),
@@ -430,7 +502,7 @@ export class OpencodeAdapter
       questions: this.questions,
       kernel: this.kernel,
       emitQuestionRequest: (req) => {
-        this.kernel.ingest({ kind: 'permission.request', ...req, isQuestion: true });
+        this.kernel.applyIntent({ kind: 'permission.request', ...req, isQuestion: true });
       },
       pauseWatchdog: () => this.turnWatchdog.pause(),
       resumeWatchdog: () => {
@@ -447,7 +519,7 @@ export class OpencodeAdapter
       toolCards: this.toolCards,
       holdTool: (id) => this.turnWatchdog.holdTool(id),
       releaseTool: (id) => this.turnWatchdog.releaseTool(id),
-      emitPlanUpdate: (turnId, entries) => this.kernel.ingest({ kind: 'plan.update', turnId, entries }),
+      emitPlanUpdate: (turnId, entries) => this.kernel.applyIntent({ kind: 'plan.update', turnId, entries }),
       captureSubagentPrompt: (prompt) => captureTaskPrompt(prompt),
       isBgSettled: (callId) => this.subagents.bgTaskCards.get(callId)?.settled === true,
       onSubagentProgress: (callId, name, childId, desc, agent) => {
@@ -471,9 +543,9 @@ export class OpencodeAdapter
       hasActiveTurn: () => this.turnActive,
       ensureLive: () => this.ensureLive(),
       buildAttachments: (attachments) => this.buildAttachments(attachments),
-      ingest: (frame) => this.kernel.ingest(frame),
+      emitFrame: (frame) => this.kernel.applyIntent(frame),
       emitSteerConfirmed: (turnId, messageId) => {
-        this.kernel.ingest({ kind: 'steer.confirmed', turnId, messageId });
+        this.kernel.applyIntent({ kind: 'steer.confirmed', turnId, messageId });
       },
       api: (path, init, timeoutMs) => this.api(path, init, timeoutMs),
     });
@@ -528,7 +600,7 @@ export class OpencodeAdapter
         const dir = firstString((data?.location as Json | undefined)?.directory);
         if (dir) this.applyDirectoryMove(dir);
       } else if (!this.opts.quietResumeFallback) {
-        this.kernel.ingest({
+        this.kernel.applyIntent({
           kind: 'error',
           source: 'engine',
           message: L(`会话恢复失败（HTTP ${res.status}），已新建会话继续`, `Session resume failed (HTTP ${res.status}) — started a new session to continue`),
@@ -563,7 +635,7 @@ export class OpencodeAdapter
       });
     }
     this.emitModels();
-    this.kernel.ingest({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.kernel.applyIntent({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     // 服务端命令清单 → 斜杠面板「引擎命令」组 + prompt 拦截表。best effort。
     await this.refreshCommands().catch(() => undefined);
     // 恢复会话补推上下文水位（v2 resume 不回推 usage）。
@@ -582,7 +654,7 @@ export class OpencodeAdapter
       // 回合进行中服务器停机 = 真错误。**必须带 code/transient**：① 瞬时故障
       //（下次发送自动重启续接），不带则文案里的「中断」命中终态黑名单→永不重试；
       // ② turnError 是单槽，看门狗强杀路径也会走到这里，不带标记会覆盖掉那条。
-      this.kernel.ingest({
+      this.kernel.applyIntent({
         kind: 'error',
         source: 'engine',
         code: 'server-exited',
@@ -620,9 +692,8 @@ export class OpencodeAdapter
     // 由 cancel()（用户主动停止）与引擎侧的会话关闭兜底。
     this.questions.clear();
     // 释放 = 本代内核与工具卡账作废（对齐其余引擎的 dispose 清账点；此后只可能是迟到帧兜底）。
-    this.kernel.dispose({ settleOpenTurn: false });
+    this.pipeline.dispose({ settleOpenTurn: false });
     this.turnWatchdog.disarm();
-    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'disposed', settleOpenTurn: false });
     // 共享 server 不杀 —— host 生命周期由主进程退出流程管理。
   }
 
@@ -795,7 +866,7 @@ export class OpencodeAdapter
       }))
       .filter((c) => c.name);
     this.serverCommands = new Map(commands.map((c) => [c.name.toLowerCase(), c.name]));
-    if (commands.length) this.kernel.ingest({ kind: 'commands.update', commands });
+    if (commands.length) this.kernel.applyIntent({ kind: 'commands.update', commands });
   }
 
   /**
@@ -855,7 +926,7 @@ export class OpencodeAdapter
   private onTurnWatchdogFire(min: number): void {
     if (!this.turnActive) return;
     log.warn('engine.opencode', 'turn watchdog fired — no SSE activity', { idleMin: min, turnId: this.turnId, sessionId: this.sessionID });
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'error',
       turnId: this.turnId,
       source: 'client',
@@ -871,7 +942,7 @@ export class OpencodeAdapter
   private onTurnWatchdogKill(): void {
     if (!this.turnActive) return;
     log.warn('engine.opencode', 'interrupt failed to recover the turn — restarting shared opencode server', { sessionId: this.sessionID });
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'error',
       turnId: this.turnId,
       source: 'client',
@@ -891,7 +962,7 @@ export class OpencodeAdapter
     // 引擎侧必须一并取消：v2 的 pending 表单 Cache `timeToLive = infinity`
     //（`core/form.ts`），不取消就永不回收，中断后模型仍卡在 question 工具上。
     this.questions.settleOpen('cancel', {
-      emitResolved: (state) => this.kernel.ingest({ kind: 'permission.resolved', requestId: state.requestId }),
+      emitResolved: (state) => this.kernel.applyIntent({ kind: 'permission.resolved', requestId: state.requestId }),
       clearFlows: true,
       onFlowCleared: (_flowId, flow) => {
         // 带 message 的 DELETE：question 工具据此返回 ToolFailure（模型可见反馈、继续），
@@ -929,7 +1000,7 @@ export class OpencodeAdapter
 
   async setMode(mode: PermissionMode): Promise<void> {
     this.mode = mode;
-    this.kernel.ingest({ kind: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.kernel.applyIntent({ kind: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     // 切到 auto/yolo 时自动应答所有挂起的权限请求（纯权限轴行为）。
     if (mode === 'auto' || mode === 'yolo') {
       for (const id of [...this.pendingPermissions]) {
@@ -941,7 +1012,7 @@ export class OpencodeAdapter
   /** plan 轴独立开关：下条 prompt 前的 syncSessionSelection 生效；权限档原样保留。 */
   async setPlanMode(active: boolean): Promise<void> {
     this.plan = active;
-    this.kernel.ingest({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
+    this.kernel.applyIntent({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
   }
 
   /**
@@ -992,7 +1063,7 @@ export class OpencodeAdapter
     const routeSession = this.childSessionByPermission.get(requestId) ?? this.sessionID;
     this.pendingPermissions.delete(requestId);
     this.childSessionByPermission.delete(requestId);
-    this.kernel.ingest({ kind: 'permission.resolved', requestId, optionId: optionId ?? 'reject', note });
+    this.kernel.applyIntent({ kind: 'permission.resolved', requestId, optionId: optionId ?? 'reject', note });
     if (this.turnActive) this.kernel.setStatus('running');
     void this.api(ocV2SessionRoute(routeSession, `permission/${encodeURIComponent(requestId)}/reply`), {
       method: 'POST',
@@ -1019,7 +1090,7 @@ export class OpencodeAdapter
       return;
     }
     this.pendingPermissions.add(id);
-    this.kernel.ingest(buildPermissionAskedFrameFromDecoded(permission, this.turnId));
+    this.kernel.applyIntent(buildPermissionAskedFrameFromDecoded(permission, this.turnId));
     this.kernel.setStatus('awaiting');
     this.turnWatchdog.pause();
   }
@@ -1046,7 +1117,7 @@ export class OpencodeAdapter
     await this.ensureLive();
     const res = await this.api(ocV2SessionRoute(this.sessionID, 'compact'), { method: 'POST', body: '{}' });
     if (!res.ok) {
-      this.kernel.ingest({
+      this.kernel.applyIntent({
         kind: 'error',
         source: 'engine',
         message: L('压缩失败 (HTTP ' + res.status + ')', 'Compaction failed (HTTP ' + res.status + ')'),
@@ -1104,7 +1175,7 @@ export class OpencodeAdapter
     const prev = this.currentDirectory;
     this.currentDirectory = next;
     // SessionManager 据此更新 meta.cwd/engineSessionCwd，并重置跨根的变更台账。
-    this.kernel.ingest({ kind: 'session.meta', patch: { cwd: next, engineSessionCwd: next } });
+    this.kernel.applyIntent({ kind: 'session.meta', patch: { cwd: next, engineSessionCwd: next } });
     log.info('engine.opencode', 'session working directory changed', { sessionId: this.sessionID, prev, next });
     // 命令清单按 location 解析；目录/表单读取都走 api()（已用 currentDirectory），无需另拉。
     void this.refreshCommands().catch(() => undefined);
@@ -1186,7 +1257,7 @@ export class OpencodeAdapter
     const res = await this.api(ocV2SessionRoute(this.sessionID));
     if (!res.ok) {
       this.sessionID = await this.createSession();
-      this.kernel.ingest({ kind: 'session.meta', patch: { engineSessionId: this.sessionID } });
+      this.kernel.applyIntent({ kind: 'session.meta', patch: { engineSessionId: this.sessionID } });
     } else {
       // 换代/断线期间可能错过 `session.moved` —— 以服务端 location 对账。
       const data = (res.json as Json | undefined)?.data as Json | undefined;
@@ -1244,7 +1315,7 @@ export class OpencodeAdapter
       case 'session.execution.failed': {
         this.turnSettlement.submit({ kind: 'turn.settlement', op: 'error-flagged' });
         if (!this.cancelRequested) {
-          this.kernel.ingest({
+          this.kernel.applyIntent({
             kind: 'error',
             turnId: this.turnId,
             source: 'provider',
@@ -1276,13 +1347,13 @@ export class OpencodeAdapter
       case 'session.text.delta': {
         if (this.cancelRequested || !this.turnActive || !e.delta) return;
         for (const p of this.splitter.push(e.delta)) {
-          this.kernel.ingest({ kind: p.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId: this.turnId, text: p.text });
+          this.kernel.applyIntent({ kind: p.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId: this.turnId, text: p.text });
         }
         return;
       }
       case 'session.reasoning.delta': {
         if (this.cancelRequested || !this.turnActive) return;
-        if (e.delta) this.kernel.ingest({ kind: 'thinking.delta', turnId: this.turnId, text: e.delta });
+        if (e.delta) this.kernel.applyIntent({ kind: 'thinking.delta', turnId: this.turnId, text: e.delta });
         return;
       }
       case 'session.inbox.enqueued': {
@@ -1411,7 +1482,7 @@ export class OpencodeAdapter
     this.engineRetry.settle(this.cancelRequested ? 'cancelled' : 'exhausted');
     if (stopReason === 'cancelled') this.steers.cancelUnconsumedSteers();
     for (const p of this.splitter.flush()) {
-      this.kernel.ingest({ kind: p.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId: this.turnId, text: p.text });
+      this.kernel.applyIntent({ kind: p.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId: this.turnId, text: p.text });
     }
     const usage = this.usage.finishTurnUsage();
     const backgroundKind = explicitBackgroundKind ?? (wasSpontaneous ? (this.turnSettlement.activeTurn?.backgroundKind ?? 'task') : undefined);
@@ -1434,7 +1505,7 @@ export class OpencodeAdapter
     this.bg.quietReset();
   }
   private emitModels(): void {
-    this.kernel.ingest({ kind: 'models.update', current: this.modelId, available: this.catalog.models.map((m) => m.slug) });
+    this.kernel.applyIntent({ kind: 'models.update', current: this.modelId, available: this.catalog.models.map((m) => m.slug) });
   }
 
   private entryOf(slug: string): (typeof this.catalog.models)[number] | undefined {
@@ -1557,13 +1628,7 @@ export class OpencodeAdapter
       compatAudit.record('opencode', 'protocol-mismatch', path, `HTTP ${res.status} text/html`);
       return { ok: false, status: res.status, json: undefined };
     }
-    let json: unknown;
-    try {
-      json = text ? JSON.parse(text) : undefined;
-    } catch {
-      json = undefined;
-    }
-    return { ok: res.ok, status: res.status, json };
+    return { ok: res.ok, status: res.status, json: parseOpencodeJsonOrUndefined(text) };
   }
 
   /**
@@ -1606,20 +1671,7 @@ export class OpencodeAdapter
           OPENCODE_CONTROL_TIMEOUT_MS,
         );
         if (!res.ok) throw new Error(`GET context → HTTP ${res.status}`);
-        let json: unknown;
-        try {
-          json = JSON.parse(res.text) as unknown;
-        } catch {
-          return [];
-        }
-        const rows = Array.isArray(json)
-          ? json
-          : typeof json === 'object' && json !== null && !Array.isArray(json) && Array.isArray((json as Json).data)
-            ? ((json as Json).data as unknown[])
-            : [];
-        return rows
-          .map((r) => (typeof r === 'object' && r !== null && !Array.isArray(r) ? String((r as Json).id ?? '') : ''))
-          .filter(Boolean);
+        return parseOpencodeInjectContextIds(res.text);
       },
     };
   }

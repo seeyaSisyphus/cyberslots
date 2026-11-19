@@ -1,3 +1,4 @@
+import { isPlainRecord } from '@shared/jsonNarrow';
 import { IR_FRAME_KIND_SET, type CanonicalFrame } from './types';
 
 export type CanonicalValidationResult =
@@ -16,10 +17,6 @@ function isFiniteNum(v: unknown): v is number {
 
 function isNonEmptyStr(v: unknown): v is string {
   return typeof v === 'string' && v.trim().length > 0;
-}
-
-function isPlainRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
 /** 运行时强校验 CanonicalFrame 必填字段与语义不变量。 */

@@ -12,37 +12,34 @@ import { CalendarClock, CalendarOff, Check, File, FolderOpen, ListChecks, Messag
 
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
 import { effortLabel, timeAgo } from '@shared/format';
-import { useChatStore, type DraftAttachment } from '../store/chatStore';
-import { needsPiCatalog } from '../store/piCatalogLoader';
+import { useChatStore } from '../store/chatStore';
 import { rlog } from '../log/logger';
 import { useT } from '../i18n';
 import { BrandHero, BrandSpinner } from './brand';
 import { useLayerTransition } from '../layers/useLayerTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
-import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
+import { ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
 import { Tip } from './Tip';
 import { SlideTabs } from './SlideTabs';
 import { CronBuilder } from './cron/CronBuilder';
 import { cronTaskHasNoSchedule, describeCrons, describeOnce } from '@shared/cronFmt';
+import { computeRunningCronReconcileDiff, taskTargetIds } from '@shared/cronTargets';
 import { defaultOnceAt, OncePicker } from './cron/OncePicker';
 import { SessionPickerModal } from './cron/SessionPickerModal';
 import { CronBoundTargetsTree } from './cron/CronSessionTreeRows';
 import { RunDetailModal } from './cron/RunDetailModal';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
 import { modelDisplayLabel } from '@shared/engineModelCatalog';
-import { useEngineCatalogs } from '../hooks/useEngineCatalogs';
+import { useAttachmentDraftPipeline } from '../hooks/useAttachmentDraftPipeline';
+import { useEngineRoleSelection, usePiCatalogLazyLoad } from '../hooks/useEngineRoleSelection';
 import { withCurrent } from '@shared/modelCatalog';
-import { dshPresetLabel, resolveEffectiveDshPreset } from '@shared/dshPresets';
+import { dshPresetLabel } from '@shared/dshPresets';
+import { useCronEditorController } from '@shared-ui/hooks/useCronEditorController';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { FolderBrowserModal } from './FolderBrowserModal';
 import { Select } from './Select';
 import OverlaySurface from './OverlaySurface';
-
-/** 任务目标会话集合：旧单绑定字段 sessionId + 多目标 sessionIds 合并去重（读侧兼容）。 */
-function taskTargetIds(task: CronTask): string[] {
-  return [...new Set([...(task.sessionId ? [task.sessionId] : []), ...(task.sessionIds ?? [])])];
-}
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 
@@ -185,11 +182,7 @@ export default function ScheduledView(): JSX.Element | null {
       if (prev) {
         const runRec = useChatStore.getState().cronRuns.find((r) => r.taskId === task.id && r.status === 'running');
         if (runRec) {
-          const prevIds = new Set([prev.sessionId, ...(prev.sessionIds ?? [])].filter(Boolean) as string[]);
-          const nextIds = new Set([task.sessionId, ...(task.sessionIds ?? [])].filter(Boolean) as string[]);
-          const known = new Set(runRec.items.flatMap((i) => [i.sessionId, i.originSessionId].filter(Boolean) as string[]));
-          const added = [...nextIds].filter((x) => !prevIds.has(x) && !known.has(x)).length;
-          const removed = runRec.items.filter((i) => i.status === 'pending' && !nextIds.has(i.sessionId)).length;
+          const { added, removed } = computeRunningCronReconcileDiff(prev, task, runRec.items);
           const parts = [
             added > 0 ? t('cronReconcileAdded', { n: added }) : '',
             removed > 0 ? t('cronReconcileRemoved', { n: removed }) : '',
@@ -309,7 +302,8 @@ export default function ScheduledView(): JSX.Element | null {
                   onDelete={() => void deleteCron(t.id)}
                   onNavigate={() => {
                     useChatStore.setState({ cronOpen: false, cronAttachSessionId: null });
-                    if (t.sessionId) useChatStore.getState().selectSession(t.sessionId);
+                    const firstTarget = taskTargetIds(t)[0];
+                    if (firstTarget) useChatStore.getState().selectSession(firstTarget);
                   }}
                 />
               ))}
@@ -544,8 +538,6 @@ function TaskRow({
   );
 }
 
-type RunTarget = 'none' | 'workspace' | 'custom';
-
 function TaskForm({
   task,
   onChange,
@@ -570,221 +562,80 @@ function TaskForm({
   const dshDefaultPreset = useChatStore((s) => s.settings?.engineDefaults?.dsh?.agentPreset);
   const engines = useEngineOrder();
   // 赛马配置同款目录数据源：引擎→模型→思考档位（懒加载 opencode/omp 目录）。
-  const role = useEngineCatalogs(true);
+  const role = useEngineRoleSelection({ enabled: true, engines: [] });
   const kimiModels = useChatStore((s) => s.kimiModels);
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   // dsh 模式清单（与赛马面板同源；目录未到为空数组 = 不渲染模式行）。
   const dshPresets = role.dshCatalog?.presets ?? [];
 
   // 执行目标：无头运行（每次新建无头会话）/ 绑定对话（单目标=会话内任务，
-  // 多目标=批量任务）。编辑态按现有绑定初判；目标列表读取合并
-  // sessionId + sessionIds（旧单绑定兼容），编辑统一写回 sessionIds。
-  const [bindMode, setBindMode] = useState<'headless' | 'bound'>(() =>
-    task.sessionId || task.sessionIds?.length ? 'bound' : 'headless',
-  );
-  const bound = bindMode === 'bound';
-  const targets = useMemo(() => taskTargetIds(task), [task.sessionId, task.sessionIds]);
-  const setTargets = (ids: string[]): void => onChange({ ...task, sessionId: undefined, sessionIds: ids });
-  const [pickerOpen, setPickerOpen] = useState(false);
-  // 并行派发并发窗口（全局设置，记住上次值）：绑定总数不设限，机器负载由该窗口
-  // 保护；在「执行方式=并行」旁就地编辑，对所有并行任务生效。
+  // 多目标=批量任务）。并发窗口、引擎模式、调度类型、dsh 模式与载荷剥离由共享控制器管理。
   const cronConc = useChatStore((s) => s.settings?.cronParallelConcurrency ?? 5);
-  const [concDraft, setConcDraft] = useState(String(cronConc));
-  useEffect(() => setConcDraft(String(cronConc)), [cronConc]);
-  const saveConc = (): void => {
-    const raw = concDraft.trim();
-    const n = Math.round(Number(raw));
-    const next = raw !== '' && Number.isFinite(n) ? Math.max(1, Math.min(20, n)) : 5;
-    setConcDraft(String(next));
-    if (next !== cronConc) void useChatStore.getState().saveSettings({ cronParallelConcurrency: next });
-  };
-  // 引擎方式：跟随各对话 / 统一切换到（switchEngine）。本地模式态与字段解耦 ——
-  // 选「统一切换到」但还没点引擎时也是合法的中间态（保存校验拦截）。
-  const [engineMode, setEngineMode] = useState<'follow' | 'switch'>(() => (task.switchEngine ? 'switch' : 'follow'));
-  // 交接策略（仅「统一切换到」有意义）：由 task.handover 反推两档 —— 'full-or-fail'
-  // 归「失败」档，其余（含历史 {recent:N} 脏值）都归「自动」档。两档语义：
-  // auto（装得下全量 / 装不下 keep-prose 正文全留）| fail（装不下即失败）。
-  // 直接读写 task.handover（提交时按是否切换引擎统一收敛），避免双真源漂移。
-  // 2026-09-27：原第三档「始终只带最近 N 轮」已按用户口径删除（整轮丢弃正文）。
-  const handoverMode: 'auto' | 'fail' = task.handover === 'full-or-fail' ? 'fail' : 'auto';
-  // 自动档写 undefined（= 契约缺省，payload 不落冗余字段）；失败档写字面量。
-  const setHandover = (m: string): void =>
-    onChange({ ...task, handover: m === 'fail' ? 'full-or-fail' : undefined });
-  /** 提交用的交接档（与 setHandover 同源）。 */
-  const submitHandover = (): CronTask['handover'] => (handoverMode === 'fail' ? 'full-or-fail' : undefined);
-  const anyTargetArchived = targets.some((id) => sessions.find((m) => m.id === id)?.archived);
-
-  // 任务类型：重复（cron 计划）/ 一次性（到点跑一回）/ 手动（仅「立即运行」
-  // 触发，无计划）。编辑态按字段初判；切换时另一套配置保留在本对象里，
-  // 提交时才按 kind 剥离（来回切不丢配置）。
-  const [kind, setKind] = useState<'repeat' | 'once' | 'manual'>(() => {
-    if (task.onceAt != null) return 'once';
-    const cs = task.crons?.length ? task.crons : [task.cron];
-    return cs.some((c) => c.trim()) ? 'repeat' : 'manual';
+  const {
+    bindMode,
+    setBindMode,
+    bound,
+    targets,
+    setTargets,
+    pickerOpen,
+    setPickerOpen,
+    concDraft,
+    setConcDraft,
+    saveConc,
+    engineMode,
+    setEngineMode,
+    handoverMode,
+    setHandover,
+    anyTargetArchived,
+    kind,
+    switchKind,
+    targetEngine,
+    effectiveDshPreset,
+    switchHeadlessEngine,
+    switchBoundEngine,
+    applyModelSelection,
+    targetMode,
+    selectTarget,
+    onceInvalid,
+    targetsInvalid,
+    switchInvalid,
+    buildSubmitPayload,
+  } = useCronEditorController({
+    task,
+    onChange,
+    dshPresets,
+    dshDefaultPreset,
+    workspaces,
+    archivedLookup: (id) => !!sessions.find((m) => m.id === id)?.archived,
+    cronParallelConcurrency: cronConc,
+    saveParallelConcurrency: (next) => {
+      void useChatStore.getState().saveSettings({ cronParallelConcurrency: next });
+    },
+    defaultOnceAt,
   });
-  const switchKind = (k: 'repeat' | 'once' | 'manual'): void => {
-    setKind(k);
-    if (k === 'once' && task.onceAt == null) onChange({ ...task, onceAt: defaultOnceAt(), onceAfter: task.onceAfter ?? 'disable' });
-    // 手动 → 重复：无有效 cron 时回填默认计划，CronBuilder 不接空数组。
-    if (k === 'repeat' && !(task.crons?.length ? task.crons : [task.cron]).some((c) => c.trim())) {
-      onChange({ ...task, crons: ['0 9 * * *'], cron: '0 9 * * *' });
-    }
-  };
-  /** 提交载荷：按 kind 剥离另一套字段（一次性/手动无 crons；重复无 onceAt/onceAfter），
-   *  再按执行目标模式收敛目标字段（绑定统一写 sessionIds 并清空旧 sessionId；
-   *  无头剥离全部目标相关字段）。 */
-  const submitPayload = (): CronTask => {
-    const scheduled: CronTask =
-      kind === 'once'
-        ? { ...task, crons: [], cron: '', onceAfter: task.onceAfter ?? 'disable' }
-        : kind === 'manual'
-          ? { ...task, crons: [], cron: '', onceAt: undefined, onceAfter: task.onceAfter ?? 'disable' }
-          : { ...task, onceAt: undefined, onceAfter: undefined };
-    if (bound) {
-      return {
-        ...scheduled,
-        sessionId: undefined,
-        sessionIds: targets,
-        switchEngine: engineMode === 'switch' ? task.switchEngine : undefined,
-        // dsh 模式随目标引擎收敛：非 dsh（含跟随各对话）一律清除，dsh 写生效值。
-        agentPreset: dshPresetFor(engineMode === 'switch' ? task.switchEngine : undefined, task.agentPreset),
-        modelId: engineMode === 'switch' ? task.modelId || undefined : undefined,
-        effort: engineMode === 'switch' ? task.effort || undefined : undefined,
-        // 交接策略只在真发生换引擎时才有意义：未选引擎（或跟随各对话）一律清除。
-        handover: engineMode === 'switch' && task.switchEngine ? submitHandover() : undefined,
-        serial: task.serial ? true : undefined,
-        stopOnError: task.serial && task.stopOnError ? true : undefined,
-      };
-    }
-    return {
-      ...scheduled,
-      sessionId: undefined,
-      sessionIds: undefined,
-      switchEngine: undefined,
-      agentPreset: dshPresetFor(task.engine, task.agentPreset),
-      handover: undefined,
-      serial: undefined,
-      stopOnError: undefined,
-    };
-  };
-  // 启用态一次性任务时间已过期 → 表单侧禁止保存（防误配；主进程不拒过期时间，
-  // 「启用 + 已到期 = 立即补触发」是列表重新启用的合法语义）。
-  const onceInvalid = kind === 'once' && task.enabled !== false && (task.onceAt == null || task.onceAt < Date.now() - 60_000);
-  // 绑定对话模式至少 1 个目标；「统一切换到」必填 switchEngine。
-  const targetsInvalid = bound && targets.length === 0;
-  const switchInvalid = bound && engineMode === 'switch' && !task.switchEngine;
   const saveBlockTip = onceInvalid ? t('cronOncePast') : targetsInvalid ? t('cronNeedTargets') : switchInvalid ? t('cronNeedSwitchEngine') : undefined;
 
   // 附件（含图片预览）：从 task.attachments 恢复 + 新选文件。
-  const [atts, setAtts] = useState<DraftAttachment[]>(() =>
-    (task.attachments ?? []).map((p) => ({
-      path: p,
-      name: p.split(/[\\/]/).pop() ?? p,
-      isImage: IMAGE_RE.test(p),
-    })),
-  );
+  const {
+    attachments: atts,
+    addFiles,
+    onPaste: onPasteImages,
+    removeAttachment: removeAtt,
+  } = useAttachmentDraftPipeline({
+    initialPaths: task.attachments,
+    hydrateInitialPreviews: true,
+    revokeOnUnmount: true,
+    pastedImageLabel: t('pastedImage'),
+    onCommitPaths: (paths) => onChange({ ...task, attachments: paths }),
+  });
   const [lightbox, setLightbox] = useState<number | null>(null);
   // 图片附件（画廊顺序与缩略图一致）。
   const imageAtts = atts.filter((a) => a.isImage);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // atts 的可变镜像：异步粘贴落定后据此追加，避免闭包拿到过期列表。
-  const attsRef = useRef(atts);
-  attsRef.current = atts;
-  // 为已恢复的图片异步加载预览（磁盘路径 → data URL，同 Composer restorePaths）。
-  useEffect(() => {
-    for (const a of atts) {
-      if (!a.isImage || a.preview) continue;
-      // 读盘失败登记 previewFailed（灯箱显「不可用」而非永久占位）。
-      window.cyberslots
-        .attachmentDataUrl(a.path)
-        .then((dataUrl) => {
-          setAtts((prev) =>
-            prev.map((x) => {
-              if (x.path !== a.path || x.preview) return x;
-              return dataUrl ? { ...x, preview: dataUrl, previewFailed: false } : { ...x, previewFailed: true };
-            }),
-          );
-        })
-        .catch(() => {
-          setAtts((prev) => prev.map((x) => (x.path === a.path && !x.preview ? { ...x, previewFailed: true } : x)));
-        });
-    }
-    // 仅挂载时跑一次（form 每次打开重建）。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const commitAtts = (next: DraftAttachment[]): void => {
-    setAtts(next);
-    onChange({ ...task, attachments: next.map((a) => a.path) });
-  };
-  const addFiles = (fileList: File[]): void => {
-    const next = [...atts];
-    for (const file of fileList) {
-      const path = window.cyberslots.getPathForFile(file);
-      if (!path) continue;
-      if (next.some((a) => a.path === path)) continue;
-      const isImage = IMAGE_RE.test(path);
-      next.push({ path, name: file.name, isImage, preview: isImage ? URL.createObjectURL(file) : undefined });
-    }
-    commitAtts(next);
-  };
-  // 粘贴图片（Ctrl+V，同 Composer handleImagePaste）：剪贴板原始图像无文件
-  // 路径，写临时文件拿路径再入附件；命中图片时阻止默认粘贴进正文。
-  const addPastedImage = (file: File): void => {
-    const preview = URL.createObjectURL(file);
-    void file.arrayBuffer().then(async (buf) => {
-      const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-      const path = await window.cyberslots.attachmentSaveTemp(new Uint8Array(buf), ext);
-      if (!path) {
-        URL.revokeObjectURL(preview);
-        return;
-      }
-      const cur = attsRef.current;
-      if (cur.some((a) => a.path === path)) {
-        URL.revokeObjectURL(preview);
-        return;
-      }
-      commitAtts([...cur, { path, name: `${t('pastedImage')}.${ext}`, isImage: true, preview }]);
-    });
-  };
-  const onPasteImages = (e: React.ClipboardEvent): void => {
-    const items = Array.from(e.clipboardData?.items ?? []);
-    const imageItems = items.filter((it) => it.type.startsWith('image/'));
-    if (!imageItems.length) return;
-    e.preventDefault();
-    for (const item of imageItems) {
-      const file = item.getAsFile();
-      if (file) addPastedImage(file);
-    }
-  };
-  const removeAtt = (path: string): void => {
-    const hit = atts.find((a) => a.path === path);
-    if (hit?.preview) URL.revokeObjectURL(hit.preview);
-    commitAtts(atts.filter((a) => a.path !== path));
-  };
 
   // 目标引擎：无头模式为 task.engine，绑定模式切换引擎时为 task.switchEngine。
-  const targetEngine: EngineId | undefined = bound ? (engineMode === 'switch' ? task.switchEngine : undefined) : task.engine;
-  const piModels = useChatStore((s) => s.piModels);
-  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
-  // Pi 目标且目录未就绪 → 懒拉一次（无活会话时主进程一次性只读探针）。
-  useEffect(() => {
-    if (!targetEngine || piModels.length > 0) return;
-    if (!needsPiCatalog(targetEngine)) return;
-    void loadPiCatalog();
-  }, [targetEngine, piModels.length, loadPiCatalog]);
-  // dsh 模式：显示与提交共用同一解析结果（configured = 用户手选/编辑既有值 → 设置默认，
-  // 且必须落在 roster 内；否则 roster isDefault → 首项）。切离 dsh 一律 undefined。
-  const dshPresetFor = (engine: EngineId | undefined, configured: string | undefined): string | undefined => {
-    if (!engineSupportsAgentPreset(engine)) return undefined;
-    const preferred = configured || dshDefaultPreset;
-    // roster 未到（在途 / 拉取失败 / 该引擎段被目录预算放弃）时无法判定有效性：
-    // 原样保留已存值，绝不把既有 agentPreset 擦成空 —— 否则「编辑一个 dsh 任务、
-    // 目录还没拉到就保存」会静默把任务改成跟随默认模式，运行的模式与任务卡不符。
-    if (dshPresets.length === 0) return preferred;
-    return resolveEffectiveDshPreset(dshPresets, preferred);
-  };
-  const effectiveDshPreset = dshPresetFor(targetEngine, task.agentPreset);
+  const piWatch = useMemo(() => (targetEngine ? [targetEngine] : []), [targetEngine]);
+  const { piModels } = usePiCatalogLazyLoad(true, piWatch);
 
   // 模型选项（首项「跟随默认」空值哨兵；持久化但已从目录消失的 modelId 由共享
   // `withCurrent` 补一条可读幽灵行 —— 展示名走 `modelDisplayLabel`，不再裸 slug）。
@@ -818,24 +669,10 @@ function TaskForm({
     [role.snap, role.ocCatalog, role.ompCatalog, piModels, targetEngine, activeModel],
   );
 
-  const switchEngine = (engine: EngineId): void => {
-    if (engine === task.engine) return;
-    // 切入 dsh：按设置默认 + roster 解析出生效值（与显示/提交同一函数）；
-    // 切离 dsh：清除（非 dsh 不携带该字段）。
-    onChange({
-      ...task,
-      engine,
-      agentPreset: dshPresetFor(engine, task.agentPreset),
-      modelId: '',
-      effort: undefined,
-    });
-  };
   const pickModel = (id: string): void => {
     // 换模型后若已选的思考档不在新模型支持列表，重置为跟随默认。
     if (!targetEngine) return;
-    const opts = role.effortOptions(targetEngine, id || role.defaultModel(targetEngine));
-    if (task.effort && opts.length && !opts.includes(task.effort)) onChange({ ...task, modelId: id || undefined, effort: undefined });
-    else onChange({ ...task, modelId: id || undefined });
+    applyModelSelection(id, role.effortOptions(targetEngine, id || role.defaultModel(targetEngine)));
   };
 
   // 思考深度滑块：最左一档 = 跟随默认（effort=undefined），其余映射到档位列表。
@@ -845,12 +682,6 @@ function TaskForm({
     return i >= 0 ? i + 1 : effortOptions.length;
   }, [task.effort, effortOptions]);
 
-  // 运行位置：无 / 工作区 / 自定义文件夹。
-  const targetMode: RunTarget = task.workspaceId && workspaces.some((w) => w.id === task.workspaceId) ? 'workspace' : task.cwd ? 'custom' : 'none';
-  const selectTarget = (val: string): void => {
-    if (val === '__custom__') onChange({ ...task, workspaceId: undefined, cwd: task.cwd || '' });
-    else onChange({ ...task, workspaceId: val || undefined, cwd: '' });
-  };
   const [folderBrowserOpen, setFolderBrowserOpen] = useState(false);
   const settings = useChatStore((s) => s.settings);
 
@@ -936,16 +767,7 @@ function TaskForm({
                       tip: `${ENGINE_LABELS[engine]}${unavailable ? ` · ${t('engineNotInstalled')}` : ''}`,
                     };
                   })}
-                  onChange={(id) => {
-                    const engine = id as EngineId;
-                    onChange({
-                      ...task,
-                      switchEngine: engine,
-                      agentPreset: dshPresetFor(engine, task.agentPreset),
-                      modelId: '',
-                      effort: undefined,
-                    });
-                  }}
+                  onChange={(id) => switchBoundEngine(id as EngineId)}
                 />
                 {/* dsh 模式（仅统一切换到 dsh 时露出）：与无头表单同一套胶囊与解析口径。 */}
                 {engineSupportsAgentPreset(task.switchEngine) && dshPresets.length > 0 && (
@@ -1090,7 +912,7 @@ function TaskForm({
               tip: `${ENGINE_LABELS[engine]}${unavailable ? ` · ${t('engineNotInstalled')}` : ''}`,
             };
           })}
-          onChange={(id) => switchEngine(id as EngineId)}
+          onChange={(id) => switchHeadlessEngine(id as EngineId)}
         />
         {/* dsh 模式（无头任务；与绑定「统一切换到」表单同一套胶囊与解析口径）。 */}
         {engineSupportsAgentPreset(task.engine) && dshPresets.length > 0 && (
@@ -1340,7 +1162,7 @@ function TaskForm({
           </button>
           <Tip content={saveBlockTip}>
             <button
-              onClick={() => onSubmit(submitPayload())}
+              onClick={() => onSubmit(buildSubmitPayload())}
               disabled={saving || !!saveBlockTip}
               className="flex items-center gap-1.5 rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white hover:opacity-90 disabled:opacity-60"
             >
@@ -1407,6 +1229,7 @@ function NewTaskButton({ onCreate }: { onCreate: () => void }): JSX.Element {
  * 样式镜像）：星尘能量轨 + 聚光 Thumb；拉满档（xhigh/max）白矮星高能爆发。
  */
 function EffortSlider({ index, count, onSelect, value }: { index: number; count: number; onSelect: (i: number) => void; value?: string }): JSX.Element {
+  const t = useT();
   const trackRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -1414,7 +1237,7 @@ function EffortSlider({ index, count, onSelect, value }: { index: number; count:
   if (count <= 1) {
     return (
       <p className="py-1 text-[11px] text-ink-faint">
-        该模型只有一个思考深度
+        {t('singleEffortLevel')}
       </p>
     );
   }

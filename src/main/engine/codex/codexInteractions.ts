@@ -25,7 +25,7 @@ import {
 import type { CodexDecodedQuestionItem, CodexDecodedServerRequest } from './dialect';
 
 export interface CodexInteractionsHost {
-  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus'>;
+  readonly kernel: Pick<TurnLifecycleKernel, 'applyIntent' | 'setStatus'>;
   getTurnId(): number;
   isTurnRunning(): boolean;
   isDisposed(): boolean;
@@ -50,7 +50,7 @@ export class CodexInteractions {
       profile: host.questionProfile,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
-        this.host.kernel.ingest({
+        this.host.kernel.applyIntent({
           kind: 'permission.resolved',
           requestId: event.requestId,
           ...(event.optionId !== undefined ? { optionId: event.optionId } : {}),
@@ -129,7 +129,7 @@ export class CodexInteractions {
             ? L('Codex 自动重试中：', 'Codex is retrying: ')
             : L('Codex 提示：', 'Codex: ');
     log.info('engine.codex', 'engine warning surfaced', { method: w.method, chars: body.length });
-    this.host.kernel.ingest({ kind: 'system.notice', turnId: -1, text: `${prefix}${body}` });
+    this.host.kernel.applyIntent({ kind: 'system.notice', turnId: -1, text: `${prefix}${body}` });
   }
 
   handleDecodedServerRequest(req: CodexDecodedServerRequest, rpcRequestId?: number | string): Promise<unknown> {
@@ -182,7 +182,7 @@ export class CodexInteractions {
     this.pendingApprovals.delete(requestId);
     this.forgetRpcRequest(requestId);
     pending.resolve(Array.isArray(optionId) ? (optionId[0] ?? 'cancel') : (optionId ?? 'cancel'));
-    this.host.kernel.ingest({ kind: 'permission.resolved', requestId, optionId, note: noteText });
+    this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId, optionId, note: noteText });
     this.emitQuestionSettled();
   }
 
@@ -232,7 +232,7 @@ export class CodexInteractions {
           finish(decision);
         },
       });
-      this.host.kernel.ingest({
+      this.host.kernel.applyIntent({
         kind: 'permission.request',
         turnId: this.host.getTurnId(),
         requestId,
@@ -298,7 +298,7 @@ export class CodexInteractions {
     const detail = [q.header ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
       .filter(Boolean)
       .join('\n');
-    this.host.kernel.ingest({
+    this.host.kernel.applyIntent({
       kind: 'permission.request',
       turnId: this.host.getTurnId(),
       requestId,
@@ -346,7 +346,7 @@ export class CodexInteractions {
           ? optionId
           : [String(optionId)],
     };
-    this.host.kernel.ingest({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
+    this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
     if (idx + 1 < flow.questions.length) {
       this.surfaceQuestionStep(flow, idx + 1);
       return;
@@ -360,7 +360,7 @@ export class CodexInteractions {
   private cancelQuestionFlow(flow: PendingQuestionFlow, requestId: string, echo?: QuestionAnswerEcho): void {
     this.questions.finishFlow(flow.uiId, { settleOutcome: 'cancelled', emitResolved: false });
     this.forgetRpcRequest(`flow:${flow.uiId}`);
-    this.host.kernel.ingest({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
+    this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
     flow.resolve({ answers: {} });
     this.emitQuestionSettled();
   }

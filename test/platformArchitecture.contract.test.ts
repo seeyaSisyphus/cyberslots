@@ -334,7 +334,7 @@ describe('平台中立叶子不 import electron', () => {
 });
 
 describe('开机自启动只有一个门面，不在宿主里重写平台分支', () => {
-  const HOST_FILES = ['src/main/windowState.ts', 'src/main/ipc.ts', 'src/main/index.ts'];
+  const HOST_FILES = ['src/main/windowState.ts', 'src/main/ipc/system.ipc.ts', 'src/main/index.ts'];
   /** 只允许出现在 `src/main/platform/` 内的实现级名字。 */
   const IMPLEMENTATION_NAMES = [
     'getLoginItemSettings',
@@ -358,8 +358,8 @@ describe('开机自启动只有一个门面，不在宿主里重写平台分支'
         expect(names.has(forbidden), `${rel} 自写了 ${forbidden}（应委托门面）`).toBe(false);
       }
     }
-    expect(callNames('src/main/ipc.ts')).toContain('loginItemStatus');
-    expect(callNames('src/main/ipc.ts')).toContain('setLoginItemEnabled');
+    expect(callNames('src/main/ipc/system.ipc.ts')).toContain('loginItemStatus');
+    expect(callNames('src/main/ipc/system.ipc.ts')).toContain('setLoginItemEnabled');
     expect(callNames('src/main/index.ts')).toContain('healAutostart');
     expect(callNames('src/main/windowState.ts')).not.toContain('setLoginItemSettings');
   });

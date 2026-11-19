@@ -13,6 +13,7 @@ import { L } from '../../i18n';
 import { stripMetaForBroadcast, metaNeedsBroadcastStrip } from '../../tower/towerMigration';
 import { asCommandCatalogAware, type FacetedEngineAdapter } from '../EngineAdapter';
 import type { BackgroundTaskRegistry } from '../backgroundTaskRegistry';
+import type { MessageStartupFacts } from '../messageStore';
 
 /** dsh 子代理转录的快照消息窗口（见 dshTranscript 读取口径）。 */
 export const DSH_TRANSCRIPT_MAX_MESSAGES = 500;
@@ -198,4 +199,28 @@ export function captureDeferredStartEvent(
     return true;
   }
   return false;
+}
+
+export interface SessionManagerClock {
+  now(): number;
+  setTimeout?: typeof setTimeout;
+  clearTimeout?: typeof clearTimeout;
+}
+
+export interface AdapterFactoryContext {
+  meta: SessionMeta;
+  sink: (event: EngineEvent) => void;
+  resumeSessionId?: string;
+  startupFacts?: MessageStartupFacts;
+  adapterEpoch: number;
+}
+
+export interface SessionManagerOptions {
+  adapterFactory?: (
+    engine: EngineId,
+    sessionId: string,
+    ctx: AdapterFactoryContext,
+  ) => FacetedEngineAdapter | Promise<FacetedEngineAdapter>;
+  clock?: SessionManagerClock;
+  idGenerator?: () => string;
 }

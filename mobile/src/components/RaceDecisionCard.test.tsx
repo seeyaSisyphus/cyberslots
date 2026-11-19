@@ -12,7 +12,7 @@ import type { Root } from 'react-dom/client';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { RemoteRaceGroup } from '../rpc/protocol';
+import { makeTestRaceViewModel } from '@test/raceViewModelFixture';
 import RaceDecisionCard from './RaceDecisionCard';
 import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
@@ -48,31 +48,29 @@ describe('RaceDecisionCard · 初审执行过程去重与关口横幅', () => {
   it('AI 初审评审中：决策卡不渲染顶部等待卡，也不再轮询 preJudge 消息', async () => {
     const loadRaceMessages = vi.fn().mockResolvedValue(true);
     useRemoteStore.setState({ raceMessages: {}, loadRaceMessages });
-    const race: RemoteRaceGroup = {
-      id: 'race-judge-1',
-      prompt: '裁判决策测试',
-      stage: 'judging',
-      repairRound: 0,
-      roles: {
-        racerA: { engine: 'codex' },
-        racerB: { engine: 'kimi' },
-        preJudge: { engine: 'codex', modelId: 'deepseek-flash' },
+    const race = makeTestRaceViewModel(
+      {
+        id: 'race-judge-1',
+        prompt: '裁判决策测试',
+        stage: 'judging',
+        preJudgeMode: 'suggest',
+        roles: {
+          racerA: { engine: 'codex' },
+          racerB: { engine: 'kimi' },
+          preJudge: { engine: 'codex', modelId: 'deepseek-flash' },
+        },
+        sessions: { racerA: 'sa', racerB: 'sb', preJudge: 'sp' },
+        artifacts: { planA: '1', planB: '1' },
+        createdAt: 1000,
+        updatedAt: 2000,
       },
-      sessions: { racerA: 'sa', racerB: 'sb', preJudge: 'sp' },
-      roleViews: {
-        preJudge: { active: true, finished: false, status: 'running', activity: '正在评审方案' },
+      {},
+      {
+        includeBodies: false,
+        sessionStatuses: { preJudge: 'running' },
+        activities: { preJudge: '正在评审方案' },
       },
-      artifacts: { planA: true, planB: true },
-      finalPlanVersion: 0,
-      hasFinalPlan: false,
-      awaitingDecision: false,
-      awaitingFinalize: false,
-      preJudgeReviewing: true,
-      maxRepairRounds: 3,
-      interrupted: false,
-      createdAt: 1000,
-      updatedAt: 2000,
-    };
+    );
 
     await act(async () => {
       root.render(<RaceDecisionCard race={race} onViewArtifact={vi.fn()} onTune={vi.fn()} />);
@@ -91,31 +89,29 @@ describe('RaceDecisionCard · 初审执行过程去重与关口横幅', () => {
   it('定稿评审窗口：初审意见横幅外提至方案卡上方，整条点击透传 preJudgeDetail', async () => {
     const onViewArtifact = vi.fn();
     useRemoteStore.setState({ loadRaceArtifact: vi.fn().mockResolvedValue(false) });
-    const race: RemoteRaceGroup = {
-      id: 'race-judge-2',
-      prompt: '定稿窗口测试',
-      stage: 'judging',
-      repairRound: 0,
-      roles: {
-        racerA: { engine: 'codex' },
-        racerB: { engine: 'kimi' },
-        preJudge: { engine: 'codex', modelId: 'deepseek-flash' },
+    const race = makeTestRaceViewModel(
+      {
+        id: 'race-judge-2',
+        prompt: '定稿窗口测试',
+        stage: 'judging',
+        preJudgeMode: 'suggest',
+        roles: {
+          racerA: { engine: 'codex' },
+          racerB: { engine: 'kimi' },
+          preJudge: { engine: 'codex', modelId: 'deepseek-flash' },
+        },
+        sessions: { racerA: 'sa', racerB: 'sb', preJudge: 'sp' },
+        artifacts: { planA: '1', planB: '1' },
+        finalPlan: 'plan',
+        finalPlanVersion: 1,
+        adopt: { strategy: 'adoptA' },
+        preJudgeRecommendation: { strategy: 'adoptA', summary: 'A 更稳', detail: 'detail' },
+        createdAt: 1000,
+        updatedAt: 2000,
       },
-      sessions: { racerA: 'sa', racerB: 'sb', preJudge: 'sp' },
-      roleViews: {},
-      artifacts: { planA: true, planB: true },
-      finalPlanVersion: 1,
-      hasFinalPlan: true,
-      awaitingDecision: false,
-      awaitingFinalize: true,
-      preJudgeReviewing: false,
-      adoptStrategy: 'adoptA',
-      preJudgeRecommendation: { strategy: 'adoptA', summary: 'A 更稳' },
-      maxRepairRounds: 3,
-      interrupted: false,
-      createdAt: 1000,
-      updatedAt: 2000,
-    };
+      {},
+      { includeBodies: false },
+    );
 
     await act(async () => {
       root.render(<RaceDecisionCard race={race} onViewArtifact={onViewArtifact} onTune={vi.fn()} />);
@@ -141,31 +137,27 @@ describe('RaceDecisionCard · 初审执行过程去重与关口横幅', () => {
   // 出方案等待窗口（已采纳、最终方案未出）同样必须有初审入口 —— 桌面 Working
   // 窗口同口径；执行过程由「裁判」角色卡承载，不再叠顶部等待卡。
   it('出方案等待窗口：初审意见横幅常驻，且不渲染「裁判出方案中」等待卡', async () => {
-    const race: RemoteRaceGroup = {
-      id: 'race-judge-3',
-      prompt: '出方案窗口测试',
-      stage: 'judging',
-      repairRound: 0,
-      roles: {
-        racerA: { engine: 'codex' },
-        racerB: { engine: 'kimi' },
-        preJudge: { engine: 'codex', modelId: 'deepseek-flash' },
+    const race = makeTestRaceViewModel(
+      {
+        id: 'race-judge-3',
+        prompt: '出方案窗口测试',
+        stage: 'judging',
+        preJudgeMode: 'suggest',
+        roles: {
+          racerA: { engine: 'codex' },
+          racerB: { engine: 'kimi' },
+          preJudge: { engine: 'codex', modelId: 'deepseek-flash' },
+        },
+        sessions: { racerA: 'sa', racerB: 'sb', preJudge: 'sp' },
+        artifacts: { planA: '1', planB: '1' },
+        adopt: { strategy: 'adoptA' },
+        preJudgeRecommendation: { strategy: 'adoptA', summary: 'A 更稳', detail: 'detail' },
+        createdAt: 1000,
+        updatedAt: 2000,
       },
-      sessions: { racerA: 'sa', racerB: 'sb', preJudge: 'sp' },
-      roleViews: {},
-      artifacts: { planA: true, planB: true },
-      finalPlanVersion: 0,
-      hasFinalPlan: false,
-      awaitingDecision: false,
-      awaitingFinalize: false,
-      preJudgeReviewing: false,
-      adoptStrategy: 'adoptA',
-      preJudgeRecommendation: { strategy: 'adoptA', summary: 'A 更稳' },
-      maxRepairRounds: 3,
-      interrupted: false,
-      createdAt: 1000,
-      updatedAt: 2000,
-    };
+      {},
+      { includeBodies: false },
+    );
 
     await act(async () => {
       root.render(<RaceDecisionCard race={race} onViewArtifact={vi.fn()} onTune={vi.fn()} />);
@@ -184,26 +176,23 @@ describe('RaceDecisionCard · 初审执行过程去重与关口横幅', () => {
       loadRaceArtifact: vi.fn().mockResolvedValue(true),
       raceArtifacts: { 'race-judge-4:finalPlan': '# 一、最终方案\n正文内容' },
     });
-    const baseRace: RemoteRaceGroup = {
-      id: 'race-judge-4',
-      prompt: '主按钮切换测试',
-      stage: 'judging',
-      repairRound: 0,
-      roles: { racerA: { engine: 'codex' }, racerB: { engine: 'kimi' }, judge: { engine: 'codex' } },
-      sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj' },
-      roleViews: {},
-      artifacts: { planA: true, planB: true },
-      finalPlanVersion: 1,
-      hasFinalPlan: true,
-      awaitingDecision: false,
-      awaitingFinalize: true,
-      preJudgeReviewing: false,
-      adoptStrategy: 'preferA',
-      maxRepairRounds: 3,
-      interrupted: false,
-      createdAt: 1000,
-      updatedAt: 2000,
-    };
+    const baseRace = makeTestRaceViewModel(
+      {
+        id: 'race-judge-4',
+        prompt: '主按钮切换测试',
+        stage: 'judging',
+        roles: { racerA: { engine: 'codex' }, racerB: { engine: 'kimi' }, judge: { engine: 'codex' } },
+        sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj' },
+        artifacts: { planA: '1', planB: '1' },
+        finalPlan: 'plan',
+        finalPlanVersion: 1,
+        adopt: { strategy: 'preferA' },
+        createdAt: 1000,
+        updatedAt: 2000,
+      },
+      {},
+      { includeBodies: false },
+    );
 
     await act(async () => {
       root.render(<RaceDecisionCard race={baseRace} onViewArtifact={vi.fn()} onTune={vi.fn()} />);

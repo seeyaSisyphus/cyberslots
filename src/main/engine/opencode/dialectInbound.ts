@@ -7,6 +7,7 @@
  */
 
 import type { PlanEntry, ToolCallContent, ToolCallStatus } from '@shared/types';
+import { asRecord } from '@shared/jsonNarrow';
 import { normalizeErrorRaw, normalizeErrorStatus, type ErrorRawDetail } from '@shared/errorDetail';
 import { L } from '../../i18n';
 import { classifyInboundFrame, type DialectCensusTracker, type WireDecodeResult } from '../ir';
@@ -22,12 +23,6 @@ import {
 } from './opencodeFrames';
 import { TODO_TOOL, todoSnapshot, type TodoSnapshot } from './opencodeProtocol';
 type Json = Record<string, unknown>;
-
-function asRecord(value: unknown): Json | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Json)
-    : undefined;
-}
 
 export interface OpencodeTokenBucket {
   input: number;

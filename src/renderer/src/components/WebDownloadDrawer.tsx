@@ -30,23 +30,13 @@ import { fmtBytes, timeAgoHuman, type RelTimeKey } from '@shared/format';
 import type { WebDownloadCmd, WebDownloadItem } from '@shared/webBrowser';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
-import { useDrawerMaxHeight } from '../hooks/useDrawerMaxHeight';
+import { useResizableDrawerHeight } from '../hooks/useResizableDrawerHeight';
 import FileIcon from './workspace/fileIcons';
 import { Tip } from './Tip';
 import { IconButton } from './IconButton';
 
 const DRAWER_H_KEY = 'cs.webDownloadDrawerHeight';
-const DRAWER_H_MIN = 180;
-const DRAWER_H_MAX = 600;
 const DRAWER_H_DEF = 240;
-
-const clampDrawerHeight = (h: number): number =>
-  Math.max(DRAWER_H_MIN, Math.min(DRAWER_H_MAX, Math.round(h)));
-
-function readDrawerHeight(): number {
-  const saved = Number(localStorage.getItem(DRAWER_H_KEY));
-  return Number.isFinite(saved) && saved >= DRAWER_H_MIN && saved <= DRAWER_H_MAX ? saved : DRAWER_H_DEF;
-}
 
 /** 进度百分比：totalBytes 未知（服务端未给 Content-Length）返回 null = 不确定态。 */
 function percentOf(item: WebDownloadItem): number | null {
@@ -200,11 +190,14 @@ export default function WebDownloadDrawer({
   const t = useT();
   const items = useChatStore((s) => s.webDownloads[sessionId]) ?? [];
   const setWebDownloads = useChatStore((s) => s.setWebDownloads);
-  const [drawerHeight, setDrawerHeight] = useState(readDrawerHeight);
-  const drag = useRef<{ startY: number; startH: number } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
-  const maxAvailH = useDrawerMaxHeight(rootRef);
-  const renderHeight = maxAvailH === null ? drawerHeight : Math.max(0, Math.min(drawerHeight, maxAvailH));
+  const { renderHeight, dragHandleProps } = useResizableDrawerHeight({
+    rootRef,
+    storageKey: DRAWER_H_KEY,
+    defaultHeight: DRAWER_H_DEF,
+    minHeight: 180,
+    maxHeight: 600,
+  });
 
   // 打开即标记已读（清工具条徽标）→ 再拉权威快照
   useEffect(() => {
@@ -250,20 +243,7 @@ export default function WebDownloadDrawer({
       {/* 顶部微细拖动调节把手（防溢出夹紧 + 记忆） */}
       <div
         className="group/drag absolute -top-1.5 left-0 right-0 z-20 flex h-3 cursor-ns-resize items-center justify-center"
-        onPointerDown={(e) => {
-          e.preventDefault();
-          (e.target as HTMLElement).setPointerCapture(e.pointerId);
-          drag.current = { startY: e.clientY, startH: renderHeight };
-        }}
-        onPointerMove={(e) => {
-          const d = drag.current;
-          if (!d) return;
-          const next = clampDrawerHeight(d.startH + (d.startY - e.clientY));
-          setDrawerHeight(next);
-          localStorage.setItem(DRAWER_H_KEY, String(next));
-        }}
-        onPointerUp={() => { drag.current = null; }}
-        onPointerCancel={() => { drag.current = null; }}
+        {...dragHandleProps}
       >
         <div className="h-1 w-10 rounded-full bg-transparent transition-colors group-hover/drag:bg-accent/40" />
       </div>

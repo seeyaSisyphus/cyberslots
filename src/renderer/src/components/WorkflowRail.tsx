@@ -202,7 +202,7 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
                     )}
                   </span>
                   <span className="truncate text-[15px] font-semibold text-ink">
-                    {showListOverview ? `全部工作流 (${state.allWorkflows.length})` : currentWorkflow.name}
+                    {showListOverview ? t('workflowListInline', { n: state.allWorkflows.length }) : currentWorkflow.name}
                   </span>
                   {!showListOverview && (
                     <span
@@ -231,7 +231,7 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
                           setShowListOverview(false);
                         }}
                         className="grid h-7 w-7 place-items-center text-ink-faint hover:text-ink active:bg-bg-hover rounded-l-md transition"
-                        aria-label="上一项工作流"
+                        aria-label={t('workflowPrev')}
                       >
                         <ChevronLeft size={14} />
                       </button>
@@ -241,7 +241,7 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
                           setShowListOverview((v) => !v);
                         }}
                         className="flex items-center gap-1 px-2 h-7 text-[12px] tabular-nums font-medium text-ink hover:text-accent transition"
-                        aria-label="切换工作流概览清单"
+                        aria-label={t('workflowOverviewToggle')}
                       >
                         <span>{currentIdx + 1}/{state.allWorkflows.length}</span>
                         <ChevronDown size={11} className={`shrink-0 opacity-70 transition-transform ${showListOverview ? 'rotate-180' : ''}`} />
@@ -254,7 +254,7 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
                           setShowListOverview(false);
                         }}
                         className="grid h-7 w-7 place-items-center text-ink-faint hover:text-ink active:bg-bg-hover rounded-r-md transition"
-                        aria-label="下一项工作流"
+                        aria-label={t('workflowNext')}
                       >
                         <ChevronRight size={14} />
                       </button>
@@ -268,7 +268,7 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
                       setShowListOverview(false);
                     }}
                     className="grid h-8 w-8 place-items-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                    aria-label="关闭"
+                    aria-label={t('close')}
                   >
                     <X size={16} />
                   </button>
@@ -279,8 +279,8 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
               {showListOverview ? (
                 <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-2">
                   <div className="flex items-center justify-between px-2 pb-1 text-xs text-ink-faint border-b border-line/40 font-medium">
-                    <span>全部工作流清单 ({state.allWorkflows.length})</span>
-                    <span>点击任意工作流直接查看详情卡片</span>
+                    <span>{t('workflowListTitle', { n: state.allWorkflows.length })}</span>
+                    <span>{t('workflowTapToDetail')}</span>
                   </div>
                   {state.allWorkflows.map((w, idx) => {
                     const isSelected = idx === currentIdx;
@@ -323,8 +323,8 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
                               <span className="text-[11px] text-ink-faint tabular-nums font-mono">#{idx + 1}</span>
                             </div>
                             <span className="text-[11px] text-ink-faint">
-                              {w.phaseCount > 0 ? `${w.phaseCount} 阶段 · ` : ''}{w.agentsDone}/{w.agentsTotal} 成员完成
-                              {w.elapsedTimeMs != null ? ` · 耗时 ${fmtElapsed(w.elapsedTimeMs)}` : ''}
+                              {w.phaseCount > 0 ? `${t('workflowPhasesShort', { n: w.phaseCount })} · ` : ''}{t('workflowMembersDone', { done: w.agentsDone, total: w.agentsTotal })}
+                              {w.elapsedTimeMs != null ? t('workflowElapsed', { time: fmtElapsed(w.elapsedTimeMs) }) : ''}
                             </span>
                           </div>
                         </div>

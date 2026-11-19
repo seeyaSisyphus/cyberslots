@@ -32,6 +32,7 @@ import '@xterm/xterm/css/xterm.css';
 import type { RemoteTerminalEntry, RemoteTerminalOpenResult } from '../rpc/protocol';
 import { client } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
+import { translate, useT, type MobileMsgKey } from '../i18n';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { baseName as pathBaseName } from '@shared/format';
 
@@ -51,11 +52,11 @@ const ACCESSORY_KEYS: { label: string; data: string }[] = [
 ];
 
 /** 设计限制说明（头部 ⓘ 弹出）。 */
-const LIMIT_TIPS = [
-  '手机终端是主机上的独立 shell：与桌面终端互不可见，但共用同一文件系统',
-  '关闭本页即结束手机自己的 shell（同桌面关闭标签页）',
-  '断线期间的输出不补发，重连后按回放恢复',
-  '桌面终端仅只读查看，不能输入',
+const LIMIT_TIP_KEYS: MobileMsgKey[] = [
+  'termTipIndependentShell',
+  'termTipCloseEndsShell',
+  'termTipNoBackfill',
+  'termTipDesktopReadOnly',
 ];
 
 type TermViewSource = { kind: 'mine' } | { kind: 'desktop'; terminalId: string; label: string };
@@ -187,7 +188,7 @@ function TermView({
       .catch((err) => {
         if (disposed) return;
         opening = false;
-        term.write(`\r\n\x1b[31m[终端不可用：${err instanceof Error ? err.message : String(err)}]\x1b[0m\r\n`);
+        term.write(`\r\n\x1b[31m${translate('termUnavailable', { err: err instanceof Error ? err.message : String(err) })}\x1b[0m\r\n`);
       });
 
     // 键入 → 120ms 攒批上行（只读视图不建此通道）。
@@ -267,6 +268,7 @@ export default function TerminalOverlay({
   leaving: boolean;
   onClose: () => void;
 }): JSX.Element {
+  const t = useT();
   const [view, setView] = useState<TermViewSource>({ kind: 'mine' });
   const [showInfo, setShowInfo] = useState(false);
   const [showDesk, setShowDesk] = useState(false);
@@ -299,7 +301,7 @@ export default function TerminalOverlay({
   };
 
   const viewing = view.kind === 'desktop';
-  const title = view.kind === 'desktop' ? view.label || '桌面终端' : '终端';
+  const title = view.kind === 'desktop' ? view.label || t('termDesktopTitle') : t('termTitle');
   // 键盘避让：根节点让出系统输入法占高，终端尾部若干行与光标不被键盘压住（resizes-content
   // 生效时 hook 恒 0，零介入；否则由 fit 随容器收缩重排）。
   const kbInset = useKeyboardInset();
@@ -323,7 +325,7 @@ export default function TerminalOverlay({
             haptics.impact('light');
             onClose();
           }}
-          aria-label="关闭终端"
+          aria-label={t('termClose')}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
         >
           <X size={18} />
@@ -332,7 +334,7 @@ export default function TerminalOverlay({
           <span className="truncate text-[14px] font-medium">{title}</span>
           {viewing ? (
             <span className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}>
-              只读
+              {t('termReadOnly')}
             </span>
           ) : (
             cwd && (
@@ -349,7 +351,7 @@ export default function TerminalOverlay({
             setShowDesk(false);
             setShowInfo((v) => !v);
           }}
-          aria-label="终端设计说明"
+          aria-label={t('termInfoTitle')}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
         >
           <Info size={17} />
@@ -357,7 +359,7 @@ export default function TerminalOverlay({
         {/* 桌面终端只读查看 */}
         <button
           onClick={() => (showDesk ? setShowDesk(false) : openDeskMenu())}
-          aria-label="查看桌面终端"
+          aria-label={t('termViewDesktop')}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover"
           style={{ color: viewing ? 'var(--accent)' : 'var(--ink-faint)' }}
         >
@@ -383,13 +385,13 @@ export default function TerminalOverlay({
                 onClick={(e) => e.stopPropagation()}
               >
                 <div className="text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
-                  手机终端的设计限制
+                  {t('termLimitsTitle')}
                 </div>
                 <ul className="mt-2 space-y-1.5">
-                  {LIMIT_TIPS.map((tip) => (
-                    <li key={tip} className="flex gap-1.5 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+                  {LIMIT_TIP_KEYS.map((key) => (
+                    <li key={key} className="flex gap-1.5 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
                       <span style={{ color: 'var(--ink-faint)' }}>·</span>
-                      <span>{tip}</span>
+                      <span>{t(key)}</span>
                     </li>
                   ))}
                 </ul>
@@ -418,33 +420,33 @@ export default function TerminalOverlay({
                   className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
                   style={{ color: 'var(--ink)' }}
                 >
-                  我的终端{!viewing && '（当前）'}
+                  {t('termMine')}{!viewing && t('termCurrent')}
                 </button>
                 {deskTerms === null ? (
                   <div className="px-2.5 py-2 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-                    正在查询…
+                    {t('termQuerying')}
                   </div>
                 ) : deskTerms.length === 0 ? (
                   <div className="px-2.5 py-2 text-[12px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
-                    没有运行中的桌面终端
+                    {t('termNoDesktop')}
                   </div>
                 ) : (
-                  deskTerms.map((t) => {
-                    const active = view.kind === 'desktop' && view.terminalId === t.id;
+                  deskTerms.map((term) => {
+                    const active = view.kind === 'desktop' && view.terminalId === term.id;
                     return (
                       <button
-                        key={t.id}
+                        key={term.id}
                         onClick={() => {
                           haptics.impact('light');
-                          setView({ kind: 'desktop', terminalId: t.id, label: `${cwdBase(t.cwd)} · ${t.id.slice(-4)}` });
+                          setView({ kind: 'desktop', terminalId: term.id, label: `${cwdBase(term.cwd)} · ${term.id.slice(-4)}` });
                           setShowDesk(false);
                         }}
                         className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
                         style={{ color: 'var(--ink)' }}
                       >
                         <span className="truncate">
-                          🖥 {cwdBase(t.cwd)} · {t.id.slice(-4)}
-                          {active && '（当前）'}
+                          🖥 {cwdBase(term.cwd)} · {term.id.slice(-4)}
+                          {active && t('termCurrent')}
                         </span>
                       </button>
                     );

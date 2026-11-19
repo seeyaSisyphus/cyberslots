@@ -108,7 +108,7 @@
 - **compact**：需 ACP 正式压缩入口、完成状态与压缩后水位回流；四项齐全后再恢复适配器方法、native 声明、压缩卡、双端入口与 conformance 正锚点。
 - **Goal**：需创建/暂停/恢复/清除、active/paused/complete/blocked 状态事件、用量与续跑语义；齐全后再恢复 `setGoal` / `controlGoal` / `goal.update` 与双端 GoalBar。
 - **后台任务与异步子代理**：当前身份/终态依赖本地 `transcript_full.jsonl` 的 `GENERIC`/`SYSTEM_MESSAGE`；ACP 仍没有 task_started/task_notification 直连事件。每次升级必须复核转录路径、回执文案、`plannerStep + 1 + callIndex` 关系与 `conversationId` 字段，缺失时只允许有界降级，不得把回执当终态。
-- **原生 fork/delete 与逐子代理用量**：ACP 尚无对应通道，保持 `unsupported`；swarm 仍无 ACP 级 Roster/Posts 事件流，会话级 `setSwarm` 能力面因此保持 `unsupported`、双端不渲染 ⚡ 开关；成员状态与消息板改由宿主**只读**投影 `brain/<engineSessionId>/.system_generated/swarm/` 补齐（见 [04-358](04-358-antigravity-native-swarm-live-board.md)），不虚构任何协议帧。**（逐子代理「过程流」已于 2026-11-15 由本地 brain 转录补齐，见 §13，不再属本条待办。）**
+- **原生 fork/delete 与逐子代理用量**：ACP 尚无对应通道，保持 `unsupported`；swarm 仍无 ACP 级 Roster/Posts 事件流，会话级 `setSwarm` 能力面因此保持 `unsupported`、双端不渲染 ⚡ 开关；成员状态与消息板改由宿主**只读**投影 `brain/<engineSessionId>/.system_generated/swarm/` 补齐（见 [04-358](04-358-antigravity-native-swarm-live-board.md)），不虚构任何协议帧。**（逐子代理「过程流」已于 2026-11-15、模型名已于 2026-11-18 由本地 brain 转录补齐，见 §13 / §20，不再属本条待办；逐子代理用量仍待 ACP 正式通道。）**
 - **费用字段**：`usage_update.cost` 已归一并有模拟测试，但真机 1.5.8 录制未出现；上游补字段后重录再宣称真机费用。
 - **额度**：ACP 需提供账号级剩余量、窗口、重置时间与模型池分项，才能替换 `/usage` 的 stream-json 例外。
 - 每次恢复能力必须同步 `src/shared/engineCapabilities.ts`、适配器、双端入口、能力锚点与 conformance；不得只恢复实现而漏声明，也不得只改声明而假报支持。
@@ -287,6 +287,33 @@
 - **① 统计行按可见产出统一标记（`src/main/engine/antigravity/antigravityTurnEnd.ts`、`AntigravityAdapter.ts`）**：按「本回合是否产出可见内容」统一标记 `showStats: true`（`prepareAntigravityTurnEndMeta`），在插件 `spontaneousShowStats: false` 基线下，既修复自起接续与报错回合漏掉末尾统计行的问题，又避免空回写产生孤立空统计行。
 - **② 自起接续动态延窗与转录交接修复（`src/main/engine/antigravity/antigravityContinuation.ts`、`antigravityTranscriptWatch.ts`）**：`SelfResumedQuietMonitor` 结合本地转录水位动态延窗（`xhigh` 长思考与多步工具不再 30s 被腰斩）；修复 `CHECKPOINT` 转录回合转 ACP 静默收尾卡死、抑制期丢步及 `finishTranscriptTurn` 误吞同批后续步骤的问题。
 
+## 20. 子代理卡模型名：开卡推断 + 本地 brain 转录权威实测（2026-11-18）
+
+### 20.1 背景与判据
+
+用户附子代理卡截图问「agy 引擎的子代理不能显示模型名吗」。核对后确认**能显示，但本端当时没接**：
+
+- 能力表 `SUBAGENT_CARD_FIELDS.antigravity.model` 停留在早期只看 ACP 父流的 `unsupported`（理由「`invoke_subagent` 工具帧不带逐子代理模型元数据」），`subagentViewOf()` 因此只写 `agentType` / `transcriptIds`。
+- agy 子代理把每一步写进 `brain/<childId>/.system_generated/logs/transcript_full.jsonl`，其中 `MODEL / PLANNER_RESPONSE` 行直接带 `model`（含思考档后缀，如 `gemini-4-hydrogen-xhigh` / `gemini-3.8-flash-high`）；`parseAntigravityTranscriptStep()` 当时只取 `thinking` / `content` / `tool_calls` 与 token 三桶，读到了却丢掉。
+- `invoke_subagent` 的 `Model` 入参可显式指定模型（如 `flash`），缺省或传 `inherit` 时实际继承父会话模型 —— 首步转录落盘前只能按此推断，不得冒充实测。
+
+判据：**功能设计遗漏** —— 能力声明只按 ACP 父流规划，漏了本地转录旁路，属契约 282「协议没有 ≠ 本端没读」的又一实例（与 §13 过程流同一类缺口）。
+
+### 20.2 改法
+
+- **转录解析（`antigravityTranscriptWatch.ts`）** —— `parseAntigravityTranscriptStep()` 补读 `PLANNER_RESPONSE.model`，`AntigravityTranscriptStep` 的 planner 步增 `model?: string`。
+- **子代理尾随（`antigravitySubagentTranscript.ts`）** —— 每个 `TrackedChildStream` 维护去重 `modelsUsed`；`AntigravitySubagentTailSnapshot` 增 `model` / `modelsUsed`；`settleChild()` / `interruptAll()` 返回值带模型；`pollChild()` 在无正文 / 无工具行但模型变化时也经 `onProgress` 即时上报（`lastEmittedModelSig` 按模型签名去重，只换模型不重复刷帧）；同卡多成员按出现顺序合并，>1 个模型出 `modelsUsed`。
+- **开卡推断与权威升格（`antigravityToolViews.ts`）** —— `SubagentViewOptions` 增 `fallbackModel`（父会话当前模型）与 `existingSubagent`；`resolveSubagentModelFields()` 按 `engine > configured > inherited` 取源：显式 `Model`（非 `inherit`）→ `configured`，否则父模型 → `inherited`；已有 `engine` 权威值（含 `modelsUsed`）时不被低优先级候选覆盖。
+- **控制器与适配器（`antigravitySubagentController.ts` / `AntigravityAdapter.ts`）** —— `CallProgressMeta` 记录 `model` / `modelsUsed`；`splitTailSnapshot()` 把上一帧模型链与新快照合并（去重、末项为当前值）；实时 `emitCardProgress()`、`settleCompletion()`、`interrupt()` 统一写 `model` + `modelSource:'engine'` + `modelsUsed`，`progress` 仍只含 `line` / `transcript`；`observedSubagentMeta()` 从 kernel 活动卡或 `closedMeta` 回读权威元数据，适配器写卡时传 `existing?.content?.subagent ?? observedSubagentMeta(id)`，跨回合 `toolCards.clear()` 后不回退为推断值。
+- **能力与证据** —— `SUBAGENT_CARD_FIELDS.antigravity.model` 升 `native`（机制理由改写为「ACP 父流不带、子代理本地转录 `PLANNER_RESPONSE.model` 带」）；`test/conformance/capability.subagentCard.test.ts` 新增「模型继承/配置推断与子代理 brain 转录权威升格」锚点并 `cover('antigravity.model')`，`nativesOf('model')` 纳入 antigravity；`test/snapshots/antigravity/subagent/expected.json` 计入开卡 `inherited` 模型；`scripts/engine-certification-ledger.json` 同步证据 sha256。
+
+### 20.3 验证
+
+- 终态定向 `npx vitest run src/main/engine/antigravity/ src/shared/subagentPresets.test.ts test/conformance/capability.subagentCard.test.ts test/snapshot/antigravity.replay.test.ts test/engineCertification.snapshots.test.ts` → **40 文件 / 508 例全绿**（含合并 `main` 后新增的 `/swarm` 套件）。
+- 实现期关联回归 `npx vitest related src/shared/subagentPresets.ts src/main/engine/antigravity/AntigravityAdapter.ts --run` → **688 文件 / 7,143 例（7,140 通过、3 跳过）**，0 失败。
+- `npm run typecheck`（node / web / mobile / tests）与全链静态门禁 exit 0；`npx oxlint` 改动文件 0 warning / 0 error；`engine-fixture-privacy-guard` 通过。
+- 按契约 417 **未跑全量**。**待用户实测**：派发子代理后卡面先显示 `≈` 推断模型，首步转录落盘即变权威模型名；中途换模型显示 `A → B`；收卡后不回退。
+
 ## 21. 自起续跑的配额/终态通知收尾与后台恢复承接（2026-11-18）
 
 ### 21.1 背景与判据
@@ -307,7 +334,6 @@
 - 定向 `npx vitest run src/main/engine/antigravity/antigravityContinuation.test.ts src/main/engine/antigravity/antigravityRecovery.test.ts src/main/engine/antigravity/AntigravityAdapter.continuation.test.ts` → **3 文件 / 67 例全绿**（含 `hasStopNotice` 直接 settle、自起配额文本→`error` 且 `quotaExhausted`、自起第 3 回合配额耗尽→自动切号并以 `xhigh` 发「继续」、cron 无人值守不自动切号但 403 仍熔断）。
 - `npm run typecheck`（node / web / mobile / tests）与全链静态门禁 exit 0；按契约 417 **未跑全量**。
 - **待用户实测**：后台自起回合命中配额时，界面应出现 quota 错误而非「完成」，随后自动切号并继续跑。
-
 
 ## 行为口诀
 

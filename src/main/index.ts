@@ -18,8 +18,15 @@ import { SessionManager } from './engine/SessionManager';
 import { markInterruptedOnQuit } from './engine/sessionInterruptedOnQuit';
 import { compatAudit } from './engine/compatAudit';
 import { enableObservability } from './engine/shadowGitObserver';
-import { CronService } from './cron/CronService';
+import { CronService, sanitizeCronAgentPreset } from './cron/CronService';
+import { normalizeCronHandover } from './cron/cronHandover';
+import { actCronRail, attachCronRail } from './cron/rail';
+import { trustService } from './trust/trustService';
+import { worktreeService } from './worktree/WorktreeService';
 import { RaceManager } from './race/RaceManager';
+import { RaceViewPushCoalescer } from './race/raceViewModel';
+import { readClaudeAliasModelMap } from './engine/claude/resolveClaude';
+import { toRemoteRaceGroup } from './remote/raceProjection';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import { OpencodeEventHub } from './engine/opencode/OpencodeEventHub';
 import { KapServerHost } from './engine/kimi/KapServerHost';
@@ -37,9 +44,10 @@ import { ensureToastShortcut } from './notify/ToastRegistrar';
 import { initNotificationCenter, notificationCenter } from './notify/NotificationCenter';
 import { ensureContextMenuRegistration } from './platform/contextMenu';
 import { setPersistErrorNotifier } from './util/atomicFile';
-import { initRemoteSafely, registerRemoteIpc } from './remote';
+import { attachRemoteProjectionSubscriber, initRemoteSafely, registerRemoteIpc, seedRemoteInitialQueues } from './remote';
 import { createApplicationServices } from './composition/application';
-import { toPublicSettings } from './remote/settingsProjection';
+import { bridgeSessionDomainPort, createDomainEventBus } from './app/domainEventBus';
+import { attachDesktopShellSubscriber } from './app/DesktopShellSubscriber';
 import { warmAntigravityAccountCatalog } from './remote/antigravityAccounts';
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
@@ -56,9 +64,6 @@ import { engineCliUpdateQueued, engineCliUpdateRunning } from './engine/engineCl
 import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { defaultAntigravityWarmupSettings } from '@shared/antigravityWarmup';
 import { isBackgroundRunning } from '@shared/boardSessions';
-import { projectQueuedAttachments } from '@shared/mobileAttachmentPolicy';
-import { toRemoteSelectionRefs } from '@shared/selectionChips';
-import { isRemoteEventVisible, type RemoteQueuedItem } from '@shared/remote';
 import { antigravityAccountPool } from './providers/antigravity/accountPool';
 import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from './providers/antigravity/antigravityQuota';
 import { disposeAntigravityWarmupService, initAntigravityWarmupService } from './engine/antigravity/antigravityWarmup';
@@ -167,6 +172,7 @@ let kapHost: KapServerHost | undefined;
 let dshHost: DshServerHost | undefined;
 let terminal: TerminalService | undefined;
 let race: RaceManager | undefined;
+let remoteRacePushCoalescer: RaceViewPushCoalescer | undefined;
 let browser: BrowserService | undefined;
 let webBrowser: WebBrowserService | undefined;
 let computer: ComputerService | undefined;
@@ -176,6 +182,7 @@ let pet: PetWindow | undefined;
 let tray: Tray | undefined;
 let settingsStore: SettingsStore | undefined;
 let remote: RemoteService | undefined;
+let unsubAgyPool: (() => void) | undefined;
 /** 真实退出路径标记：用户确认退出或系统关机后置位，窗口 close 不再走「缩到托盘」拦截。 */
 let quitting = false;
 /** 系统关机/重启路径：不再阻塞操作系统，也不弹任务确认。 */
@@ -455,7 +462,7 @@ function refreshTrayMenu(): void {
       (m.status === 'running' ||
         m.status === 'starting' ||
         m.status === 'awaiting' ||
-        isBackgroundRunning(m.status, sessions?.remoteBackgroundCounts(m.id), false, sessions?.backgroundTasksSnapshot(m.id)?.tasks)),
+        isBackgroundRunning(m.status, sessions?.backgroundCountsFor(m.id), false, sessions?.backgroundTasksSnapshot(m.id)?.tasks)),
   );
   const recentItems: Electron.MenuItemConstructorOptions[] = recent.length
     ? [
@@ -722,53 +729,10 @@ function startApp(): void {
     enableObservability();
     // 共享 server 引擎的全局子代理配置接线（host spawn 期现取，避免旧快照）。
     sessions.attachHostConfigProviders();
-    // 子代理配置生效进度 → 渲染层（codex/omp 要挂起引擎才生效）：设置页显示
-    // 一行状态；主窗销毁/尚未创建时静默丢弃（重开后会重新入队推送）。
-    sessions.onSubagentApplyStatus = (status) => {
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.subagentApplyStatus, status);
-      // 同一份状态也推给在线手机端（remote 可能未初始化：容错启动下 tap 内为 no-op；
-      // 未启用/无连接时 ingest 内部直接 return）。手机断线期丢的事件由快照 RPC 补齐。
-      remote?.ingestSubagentApplyStatus(status);
-    };
-    const queueLang = (): 'zh' | 'en' => (settings.get().language === 'en' ? 'en' : 'zh');
-    const toRemoteQueuedItem = (q: {
-      id: string;
-      text: string;
-      attachments?: string[];
-      selections?: import('@shared/types').ChatSelection[];
-      steering?: boolean;
-      steerAcked?: boolean;
-      goal?: boolean;
-    }): RemoteQueuedItem => {
-      const selRefs = toRemoteSelectionRefs(q.selections, queueLang());
-      return {
-        id: q.id,
-        text: q.text,
-        ...projectQueuedAttachments(q.attachments),
-        ...(selRefs ? { selections: selRefs } : {}),
-        ...(q.steering ? { steering: true } : {}),
-        ...(q.steerAcked === false ? { steerAcked: false } : {}),
-        ...(q.goal ? { goal: true } : {}),
-      };
-    };
-    sessions.onQueueSnapshot = (sessionId, items) => {
-      remote?.handleQueuesSync([{ sessionId, items: items.map(toRemoteQueuedItem) }]);
-    };
-    sessions.onQueueConsumed = (sessionId, item) => {
-      const selRefs = toRemoteSelectionRefs(item.selections, queueLang());
-      remote?.handleQueueConsumed({
-        sessionId,
-        item: {
-          id: item.id,
-          text: item.text,
-          ...projectQueuedAttachments(item.attachments),
-          ...(selRefs ? { selections: selRefs } : {}),
-          ...(item.goal ? { goal: true } : {}),
-        },
-      });
-    };
+    const domainBus = createDomainEventBus();
+    bridgeSessionDomainPort(domainBus, sessions.domainEvents);
     cron = new CronService(sessions, settings, directUsage);
-    race = new RaceManager(sessions, settings);
+    race = new RaceManager(sessions, settings, { readClaudeAliases: readClaudeAliasModelMap });
     // 会话用量面板的赛马归并：按宿主会话解析其全部赛马的角色会话 id
     // （展示层归并；全局 usageStats 按会话各自聚合不受影响）。
     const raceForUsage = race;
@@ -785,14 +749,36 @@ function startApp(): void {
     // sessions/cron/race 就绪后、remote 与 registerIpc 之前创建；两条传输层入口
     // 只消费它，不得各自再 new（否则双端行为会再次分叉）。
     const application = createApplicationServices({
-      settings, sessions, cron: cron!, race, notifications: notificationCenter(),
+      settings,
+      sessions,
+      cron: cron!,
+      race,
+      notifications: notificationCenter(),
+      domainEvents: domainBus,
+      skillService: getSharedSkillService(settings),
+      managedSkillsRoot: () => join(app.getPath('userData'), 'skills'),
+      worktree: worktreeService,
+      directUsage,
+      xagent: { onParentUserTurn: (sid) => xagent?.onParentUserTurn(sid) },
+      cronAttachRail: (meta, parentId) => attachCronRail(sessions!, cron!, meta, parentId),
+      cronHelpers: {
+        actRail: actCronRail,
+        sanitizeAgentPreset: sanitizeCronAgentPreset,
+        normalizeHandover: normalizeCronHandover,
+      },
+      trust: trustService,
     });
     const agyRoot = join(app.getPath('userData'), 'antigravity');
+    const agyPool = antigravityAccountPool({ rootDir: agyRoot, cliPath: settings.get().antigravityCliPath });
+    unsubAgyPool = agyPool.onPoolUpdated((snapshot) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.antigravityAccountsUpdated, snapshot);
+      remote?.push('antigravity.accountsUpdated', snapshot);
+    });
     const antigravityWarmup = initAntigravityWarmupService({
       rootDir: agyRoot,
       getSettings: () => settings.get().antigravityWarmup ?? defaultAntigravityWarmupSettings(),
       getCliPath: () => settings.get().antigravityCliPath,
-      getPool: () => antigravityAccountPool({ rootDir: agyRoot, cliPath: settings.get().antigravityCliPath }),
+      getPool: () => agyPool,
       quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
     });
     webBrowser = new WebBrowserService(settings);
@@ -866,25 +852,10 @@ function startApp(): void {
       store: xagentStore,
       notify: {
         onTasksChanged: (parentSessionId, tasks) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send(IPC.xagentTasksChanged, { parentSessionId, tasks });
-          }
-          const meta = sessions?.metaOf(parentSessionId);
-          if (meta && isRemoteEventVisible(meta)) {
-            remote?.push('xagent.tasksChanged', { parentSessionId, tasks });
-            remote?.markSessionUpdated(parentSessionId);
-          }
-          refreshTrayMenu();
-          pet?.syncStatus();
+          domainBus.emit({ type: 'xagent.changed', parentSessionId, tasks });
         },
         onAskReturnReady: (parentSessionId, tasks) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send(IPC.xagentAskReturnReady, { parentSessionId, tasks });
-          }
-          const meta = sessions?.metaOf(parentSessionId);
-          if (meta && isRemoteEventVisible(meta)) {
-            remote?.push('xagent.askReturnReady', { parentSessionId, tasks });
-          }
+          domainBus.emit({ type: 'xagent.askReady', parentSessionId, tasks });
         },
       },
     });
@@ -967,16 +938,8 @@ function startApp(): void {
       // IPC 共用同一份业务实现，不在 rpcHandler 内重复拼装。
       application,
       xagent,
+      domainBusAttached: true,
       getMainWindow: () => mainWindow,
-      // 手机端改公开设置（settings.update）→ 推给桌面渲染层重载 settings：
-      //  否则桌面持有旧快照，下次写设置（如引擎默认卡片）会把手机端改动整表写回。
-      onSettingsChanged: (next) => {
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.settingsChanged, next);
-        // 硬件告警阈值：手机端改的阈值必须与桌面路径同口径回流监控单例，
-        // 否则「显示已生效、判定未生效」会静默分裂到下次重启（或桌面任意一次写设置）。
-        applyDeviceThresholds(next);
-        antigravityWarmup.onSettingsUpdated();
-      },
     }, (err) => {
       // 远程只是可选能力：初始化失败绝不影响窗口/IPC/定时任务/托盘。
       log.error('remote.init', 'remote init failed; continuing without remote', undefined, err);
@@ -992,98 +955,108 @@ function startApp(): void {
         });
       }
     });
-    const initialQueueEntries = Object.entries(sessions.outboxSnapshot()).map(([sessionId, items]) => ({
-      sessionId,
-      items: items.map(toRemoteQueuedItem),
-    }));
-    if (initialQueueEntries.length > 0) {
-      remote?.handleQueuesSync(initialQueueEntries);
-    }
-    antigravityWarmup.onStatusChange((status) => {
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.antigravityWarmupUpdated, status);
-      remote?.push('antigravity.warmup', status);
+    attachDesktopShellSubscriber(domainBus, {
+      send: (channel, ...args) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, ...args);
+      },
+      listMetasForBroadcast: () => sessions?.listForBroadcast() ?? [],
+      listCronTasks: () => cron?.list() ?? [],
+      listCronRuns: () => cron?.listRuns() ?? [],
+      refreshTrayMenu,
+      syncPetStatus: () => pet?.syncStatus(),
+      markNotificationReadForRequest: (sessionId, requestId) => {
+        notificationCenter().markReadForRequest(sessionId, requestId);
+      },
+      markNotificationReadForKind: (sessionId, kind) => {
+        notificationCenter().markReadForKind(sessionId, kind);
+      },
+      markNotificationReadForSession: (sessionId) => {
+        notificationCenter().markReadForSession(sessionId);
+      },
+      onParentTurnEnded: (sessionId) => {
+        xagent?.onParentTurnEnded(sessionId);
+      },
+      onParentSessionClosed: (sessionId) => {
+        void xagent?.onParentSessionClosed(sessionId);
+      },
+      applyDeviceThresholds,
+      onAntigravityWarmupSettingsUpdated: () => antigravityWarmup.onSettingsUpdated(),
     });
-    race.setRemoteEmitter((raceId, event) => remote?.push('race.updated', { raceId, event }));
-    // engine:event tap：恢复远程审批同步，并在任何事件路径（桌面审批 / 自动
-    // resolved / turn.ended / contextLost）把源头上已消费的 question 通知置已读，
-    // NotificationCenter.push 会同时回显桌面铃铛与手机通知 tab。
-    const markNotifTap = (batch: EngineEventEnvelope[]): void => {
+    attachRemoteProjectionSubscriber(domainBus, {
+      getRemote: () => remote,
+      settings,
+      sessions,
+    });
+    settings.onChanged((next, before) => domainBus.emit({ type: 'settings.changed', next, before }));
+    seedRemoteInitialQueues(remote, settings, sessions.outboxSnapshot());
+    antigravityWarmup.onStatusChange((status) => {
+      domainBus.emit({ type: 'antigravity.warmupUpdated', status });
+    });
+    domainBus.on('session.eventsBatch', ({ batch }) => {
       for (const env of batch) {
-        try {
-          const ev = env.event;
-          if (ev.type === 'permission.resolved') {
-            notificationCenter().markReadForRequest(env.sessionId, ev.requestId);
-          } else if (ev.type === 'turn.ended' || ev.type === 'session.contextLost') {
-            notificationCenter().markReadForKind(env.sessionId, 'question');
-            if (ev.type === 'turn.ended') {
-              xagent?.onParentTurnEnded(env.sessionId);
-              if (
-                ev.stopReason !== 'error' &&
-                ev.stopReason !== 'cancelled' &&
-                ev.stopReason !== 'interrupted' &&
-                ev.userStopped !== true
-              ) {
-                const meta = sessions?.metaOf(env.sessionId);
-                if (meta && antigravityAccountPoolSupported(meta.engine)) {
-                  antigravityWarmup.noteSlotModelUsed(meta.antigravityAccountSlot ?? 1, ev.resolvedModel ?? meta.modelId);
-                }
-              }
-            }
-          }
-        } catch (err) {
-          log.warn('remote', 'notification tap event failed', { sessionId: env?.sessionId, type: env?.event?.type }, err instanceof Error ? err : undefined);
+        const ev = env.event;
+        if (ev.type !== 'turn.ended') continue;
+        const meta = sessions?.metaOf(env.sessionId);
+        if (!meta || !antigravityAccountPoolSupported(meta.engine)) continue;
+        const usedSlot = meta.antigravityAccountSlot ?? 1;
+        agyPool.markSlotDirty(usedSlot);
+        if (
+          ev.stopReason !== 'error' &&
+          ev.stopReason !== 'cancelled' &&
+          ev.stopReason !== 'interrupted' &&
+          ev.userStopped !== true
+        ) {
+          antigravityWarmup.noteSlotModelUsed(usedSlot, ev.resolvedModel ?? meta.modelId);
         }
       }
-      // 远程服务可能未初始化（容错启动）：tap 照常接线，远程侧自然 no-op。
-      remote?.ingestEngineEvents(batch);
-    };
-    sessions.setEngineEventTap(markNotifTap);
-    // 会话销毁（close/delete/undo/换引擎）的统一清理：通知中心置已读 + 远程侧
-    // 清待审批/runtime 投影。会话本体已由 SessionManager 在 dispose 后发本地
-    // closed（不 forward/不 tap remote），这里只补主进程内的关联资源。
-    sessions.onSessionClosed = (sessionId) => {
-      notificationCenter().markReadForSession(sessionId);
-      remote?.dropSession(sessionId);
-      void xagent?.onParentSessionClosed(sessionId);
-    };
-    const toolTap = (envelope: EngineEventEnvelope): void => {
-      if (envelope.event.type === 'permission.resolved') {
-        notificationCenter().markReadForRequest(envelope.sessionId, envelope.event.requestId);
-      }
-      remote?.ingestEngineEvents([envelope]);
-    };
+    });
+    remoteRacePushCoalescer?.dispose();
+    remoteRacePushCoalescer = new RaceViewPushCoalescer({
+      onFlush: (raceId, event) => {
+        const group = race?.get(raceId);
+        if (!group || !sessions) {
+          domainBus.emit({ type: 'race.updated', raceId, event });
+          return;
+        }
+        const head = race?.nextRemoteViewHead(raceId, group.revision ?? 0);
+        const projected = toRemoteRaceGroup(
+          group,
+          sessions,
+          (sid) => race?.isAwaitingBgDrain(sid) ?? false,
+          readClaudeAliasModelMap,
+          head,
+        );
+        domainBus.emit({
+          type: 'race.updated',
+          raceId,
+          event,
+          wirePayload: {
+            raceId,
+            event,
+            producerEpoch: projected.producerEpoch,
+            seq: projected.seq,
+            revision: projected.revision,
+            viewModel: projected.viewModel,
+            race: projected,
+          },
+        });
+      },
+    });
+    race.setRemoteEmitter((raceId, event) => {
+      remoteRacePushCoalescer?.schedule(raceId, event, event.type === 'race.sync');
+    });
     const forwardExternalToolEnvelope = (envelope: EngineEventEnvelope): void => {
       if (sessions) {
         sessions.emitExternalEnvelope(envelope);
         return;
       }
-      toolTap(envelope);
+      domainBus.emit({ type: 'session.eventsBatch', batch: [envelope] });
     };
     browser.setExternalEmitter(forwardExternalToolEnvelope);
     computer.setExternalEmitter(forwardExternalToolEnvelope);
-    notificationCenter().setOnChanged((items) => remote?.handleNotificationsChanged(items));
-    sessions.onMetasChanged(() => remote?.scheduleListChanged());
-    // 会话台账变更（远程新建/归档、cron 无头会话等）→ 直接推全量列表给渲染层，
-    // 桌面侧栏与主进程台账保持同步（此前远程新建的对话要重启才出现在桌面侧栏；
-    // 改为携带 payload 后渲染层无需再防抖+IPC 回拉，窗口隐藏/后台节流时也不延迟）。
-    // 走 listForBroadcast：**广播**剥掉 contextSeed（切引擎全量交接的种子可达
-    // 1.2M 字符，而渲染层从不消费它）；**落盘不剥** —— sessions.json 是种子的
-    // 持久化真源，剥了重启后新会话首条 prompt 的上下文就丢了。见
-    // SessionManager.projectMetasForBroadcast 的注释。
-    sessions.onMetasChanged(() => {
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.sessionMetasChanged, sessions!.listForBroadcast());
-    });
-    // 定时任务列表变更（任务触发消耗：一次性任务自动停用/删除、lastRunAt/lastResult
-    // 回写；远程编辑等）→ 直接推全量列表给渲染层，总控台 cron 条与定时任务面板
-    // 此前只在挂载时拉一次，主进程侧触发消耗后界面会一直显示陈旧的「即将触发」。
-    cron.onChanged(() => {
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.cronChanged, cron!.list());
-    });
-    // 多目标批量任务的运行台账变更 → 全量推送（封顶 50 条，与 cronChanged 同
-    // 模式直推），定时任务面板的运行记录视图整体替换。
-    cron.onRunsChanged(() => {
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.cronRunsChanged, cron!.listRuns());
-    });
+    notificationCenter().setOnChanged((items) => domainBus.emit({ type: 'notification.updated', items }));
+    cron.onChanged(() => domainBus.emit({ type: 'cron.changed' }));
+    cron.onRunsChanged(() => domainBus.emit({ type: 'cron.runsChanged' }));
     try {
       registerRemoteIpc(remote, settings);
     } catch (err) {
@@ -1098,20 +1071,6 @@ function startApp(): void {
     registerIpc(
       sessions, directUsage, settings, cron, opencodeHost, dshCatalog, terminal, race,
       browser, computer, skillService, pet, webBrowser,
-      // 桌面改设置 → 与手机 RPC 路径同口径广播（渲染层经 onSettingsChanged 重载，
-      // 在线手机端经 settings.updated 覆盖权威投影）。两条写入路径共用同一真源。
-      // `before` 用于「派生投影是否需重算」的 before/after 判定（模型展示黑名单：
-      // 目录缓存与各会话 runtime 都由它派生，漏了就会出现「桌面改了、手机端不更新」）。
-      (next, before) => {
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.settingsChanged, next);
-        // 派生投影的副作用与手机 RPC 同一条链（remote 未启用时自然 no-op；
-        // `before` 缺省时被调方自身容忍，见 applyHiddenModelsSideEffects 注释）。
-        remote?.onSettingsApplied(before, next);
-        remote?.push('settings.updated', toPublicSettings(next));
-        // 硬件告警阈值：随设置广播回流到监控单例（热更新，下一拍生效）。
-        applyDeviceThresholds(next);
-        antigravityWarmup.onSettingsUpdated();
-      },
       // 排队引擎 CLI 升级的终态 → 渲染层（排队期用户可能已离开设置页，
       // 不能只靠他回来重拉；主窗销毁/未创建时静默丢弃）。
       (outcome) => {
@@ -1266,8 +1225,12 @@ function startApp(): void {
         })
         .catch((err) => log.warn('app.shutdown', 'mark interrupted sessions failed', undefined, err));
       remote?.dispose();
+      remoteRacePushCoalescer?.dispose();
+      race?.dispose();
       cron?.stop();
       disposeAntigravityWarmupService();
+      unsubAgyPool?.();
+      unsubAgyPool = undefined;
       opencodeHost?.stop();
       kapHost?.stop();
       dshHost?.stop();

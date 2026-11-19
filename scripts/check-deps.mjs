@@ -22,6 +22,16 @@
  *                        src/main/composition/**、src/main/index.ts、src/preload/**、src/renderer/**、
  *                        mobile/src/** 与包 electron；value / type / dynamic 全拦
  *                        （应用层被桌面 IPC 与手机 RPC 共用，反向认识传输层/客户端即失去跨端复用）
+ *   D10 session-manager-no-engine-import
+ *                        SessionManager.ts 禁止 import 具体引擎适配模块（含 *Shared / providers/<engine>）
+ *   D11 core-no-remote   core / app / cron / race / xagent 禁止 import src/main/remote/**（value / type / dynamic 全拦）
+ *   D12 transport-no-bypass
+ *                        传输层（ipc.ts / remote/**）与客户端不得绕过 ApplicationServices 直连已收口模块
+ *                        （fs/browse / skillProposalStatus / shared/worktreeMergePrompt / shared/sidechat / shared/projects）；
+ *                        remote/rpc*Handlers.ts 对 cron / race / worktree / extension / notify 只许 import type（value / dynamic 拦）
+ *   D13 ipc-composer-no-direct-engine-import
+ *                        src/main/ipc.ts、src/main/ipc/** 与 src/renderer/src/components/Composer.tsx
+ *                        禁止直接 import 具体引擎实现或引擎 UI 子模块（需通过端口/引擎注册中心解耦）
  *
  * 口径：
  *   - 边分三类：value（静态 import / export … from / require）、type（`import type` / 全部说明符
@@ -73,6 +83,9 @@ export const RULES = {
   D8: 'browser-webbrowser-boundary',
   D9: 'app-no-transport',
   D10: 'session-manager-no-engine-import',
+  D11: 'core-no-remote',
+  D12: 'transport-no-bypass',
+  D13: 'ipc-composer-no-direct-engine-import',
 };
 
 // ------------------------------------------------------------------ 扫描与解析
@@ -185,17 +198,46 @@ const isClient = (p) => under(p, 'src/renderer') || under(p, 'mobile/src') || un
 const isBrowser = (p) => under(p, 'src/main/browser');
 const isWebBrowser = (p) => under(p, 'src/main/webbrowser');
 const FEATURES = ['src/main/race', 'src/main/cron'];
-const FEATURE_ALLOWED_IMPORTERS = ['src/main/index.ts', 'src/main/ipc.ts', 'src/main/remote'];
-const CORE_FORBIDDEN = ['src/main/race', 'src/main/cron', 'src/main/remote', 'src/main/ipc.ts', 'src/main/index.ts'];
+const FEATURE_ALLOWED_IMPORTERS = ['src/main/index.ts', 'src/main/ipc.ts', 'src/main/ipc', 'src/main/remote'];
+const CORE_FORBIDDEN = ['src/main/race', 'src/main/cron', 'src/main/remote', 'src/main/ipc.ts', 'src/main/ipc', 'src/main/index.ts'];
 /** D9：应用服务层的反向禁入面（传输层 + 客户端 + 宿主装配/进程入口）。 */
 const APP_FORBIDDEN = [
   'src/main/remote',
   'src/main/ipc.ts',
+  'src/main/ipc',
   'src/main/composition',
   'src/main/index.ts',
   'src/preload',
   'src/renderer',
   'mobile/src',
+];
+/** D11：核心与业务模块禁止反向依赖 remote 传输投影层（value / type / dynamic 全拦）。 */
+const CORE_NO_REMOTE_DIRS = [
+  'src/main/engine',
+  'src/main/app',
+  'src/main/cron',
+  'src/main/race',
+  'src/main/xagent',
+];
+/** D12：已收口至 ApplicationServices 的纯逻辑/真源模块，传输层与客户端不得绕过直连。 */
+const TRANSPORT_FORBIDDEN_DIRECT = [
+  'src/main/fs/browse.ts',
+  'src/main/extension/skillProposalStatus.ts',
+  'src/main/slash/slashService.ts',
+  'src/shared/worktreeMergePrompt.ts',
+  'src/shared/sidechat.ts',
+  'src/shared/projects.ts',
+];
+/** D12：客户端 UI 禁止直接引用已由主进程 ApplicationServices 接管的提示词/护栏模块。 */
+const CLIENT_FORBIDDEN_BYPASS = ['src/shared/worktreeMergePrompt.ts', 'src/shared/sidechat.ts'];
+/** D12：远端分组处理器模块禁止运行时直连已由 ApplicationServices 封装的领域目录（type 放行）。 */
+const RPC_HANDLER_MOD_RE = /^src\/main\/remote\/rpc.*Handlers\.ts$/;
+const RPC_HANDLER_DOMAIN_DIRS = [
+  'src/main/cron',
+  'src/main/race',
+  'src/main/worktree',
+  'src/main/extension',
+  'src/main/notify',
 ];
 
 function adapterOf(p) {
@@ -257,6 +299,32 @@ export function violationsOf(edges) {
     // D10：SessionManager.ts 禁止新增对具体引擎模块（含 *Shared / providers/<engine>）的 import（value / type / dynamic 全拦）。
     if (from === 'src/main/engine/SessionManager.ts' && isConcreteEngineModule(to)) {
       add('D10', e);
+    }
+    // D11：core/app/feature 层禁止 import src/main/remote/**（value / type / dynamic 全拦）。
+    if (CORE_NO_REMOTE_DIRS.some((p) => under(from, p)) && under(to, 'src/main/remote')) {
+      add('D11', e);
+    }
+    // D12：传输层（ipc.ts / ipc/** / remote/**）与客户端不得绕过 ApplicationServices 直连已收口模块；
+    // remote/rpc*Handlers.ts 对已封装领域目录仅允许 type 边。
+    if (from === 'src/main/ipc.ts' || under(from, 'src/main/ipc') || under(from, 'src/main/remote')) {
+      if (TRANSPORT_FORBIDDEN_DIRECT.some((p) => under(to, p))) add('D12', e);
+    }
+    if (RPC_HANDLER_MOD_RE.test(from) && kind !== 'type') {
+      if (RPC_HANDLER_DOMAIN_DIRS.some((p) => under(to, p))) add('D12', e);
+    }
+    if (isClient(from) && CLIENT_FORBIDDEN_BYPASS.some((p) => under(to, p))) {
+      add('D12', e);
+    }
+    // D13：IPC 层与 Composer 禁止新增直接依赖具体引擎目录（仅允许经引擎插件/共享清单端口接入）。
+    if ((under(from, 'src/main/ipc') || from === 'src/main/ipc.ts') && isConcreteEngineModule(to)) {
+      add('D13', e);
+    }
+    if (
+      from === 'src/renderer/src/components/Composer.tsx' &&
+      (isConcreteEngineModule(to) ||
+        /^src\/renderer\/src\/components\/composer\/(?:Antigravity|Codex|Claude|Kimi|Opencode|Omp|Dsh|Pi)/.test(to))
+    ) {
+      add('D13', e);
     }
   }
   return [...out].sort();
@@ -499,6 +567,45 @@ function selftest() {
         'export type SM_T = T;',
       ].join('\n'),
     );
+    // D11：core/app/cron/race/xagent 禁止 import src/main/remote/**（value/type/dynamic 全拦）
+    put('src/main/engine/remoteLeaker.ts', "import { rpc } from '../remote/rpc';\nexport const rl = rpc;\n");
+    put('src/main/cron/remoteTypeLeaker.ts', "import type { R } from '../remote/rpc';\nexport type CR = R;\n");
+    put('src/main/race/remoteDynLeaker.ts', "export const f = () => import('../remote/rpc');\n");
+    put('src/main/xagent/xSvc.ts', 'export const xSvc = 1;\n');
+    put('src/main/xagent/remoteLeaker.ts', "import { rpc } from '../remote/rpc';\nexport const xl = rpc;\n");
+    put('src/main/remote/callsXagent.ts', "import { xSvc } from '../xagent/xSvc';\nexport const cx = xSvc;\n");
+    put('src/main/indexRemoteOk.ts', "import { rpc } from './remote/rpc';\nexport const ir = rpc;\n");
+    // D12：传输层与客户端不得绕过 ApplicationServices 直连已收口模块
+    put('src/main/fs/browse.ts', 'export const browse = 1;\n');
+    put('src/main/extension/skillProposalStatus.ts', 'export type Status = 1;\n');
+    put('src/main/slash/slashService.ts', 'export const listSlashItems = 1;\n');
+    put('src/main/ipc.ts', "import { listSlashItems } from './slash/slashService';\nexport const sl = listSlashItems;\n");
+    put('src/shared/worktreeMergePrompt.ts', 'export const mergePrompt = 1;\n');
+    put('src/shared/sidechat.ts', 'export const guard = 1;\n');
+    put('src/shared/projects.ts', 'export const projects = 1;\n');
+    put('src/main/worktree/svc.ts', 'export const wtSvc = 1;\n');
+    put('src/main/app/okBrowse.ts', "import { browse } from '../fs/browse';\nexport const okB = browse;\n"); // 正例：app→browse
+    put('src/renderer/src/okProjects.ts', "import { projects } from '@shared/projects';\nexport const okP = projects;\n"); // 正例：renderer→projects
+    put('src/main/remote/rpcOkHandlers.ts', "import type { R } from '../race/r';\nexport type RO = R;\n"); // 正例：rpc*Handlers→race type-only
+    put(
+      'src/main/remote/rpcBadHandlers.ts',
+      [
+        "import { browse } from '../fs/browse';",
+        "import type { Status } from '../extension/skillProposalStatus';",
+        "import { wtSvc } from '../worktree/svc';",
+        "export const rb = [browse, wtSvc, () => import('@shared/sidechat')];",
+        'export type RB_S = Status;',
+      ].join('\n'),
+    ); // 反例：transport→browse / skillProposalStatus(type) / sidechat(dynamic) / worktree(value)
+    put('src/renderer/src/badBypass.ts', "import { mergePrompt } from '@shared/worktreeMergePrompt';\nexport const bb = mergePrompt;\n"); // 反例：renderer→worktreeMergePrompt
+    put('mobile/src/badBypass.ts', "import { guard } from '@shared/sidechat';\nexport const mb = guard;\n"); // 反例：mobile→sidechat
+    // D13：IPC 与 Composer 禁止直接依赖具体引擎模块
+    put('src/main/ipc/engine.ipc.ts', "import { T } from '../engine/codex/b';\nexport type IpcBad = T;\n");
+    put('src/renderer/src/components/composer/AntigravityAccountMenu.tsx', 'export const A = 1;\n');
+    put(
+      'src/renderer/src/components/Composer.tsx',
+      "import { A } from './composer/AntigravityAccountMenu';\nexport const C = A;\n",
+    );
     const { files, edges, skippedTests } = buildGraph(tmp);
     const v = violationsOf(edges);
     const has = (rule, from, to) => v.includes(`${rule}|${from}->${to}`);
@@ -543,6 +650,26 @@ function selftest() {
     expect(has('D10', 'src/main/engine/SessionManager.ts', 'src/main/engine/ompShared/s.ts'), 'D10 应拦 SessionManager→ompShared dynamic');
     expect(has('D10', 'src/main/engine/SessionManager.ts', 'src/main/providers/kimi/p.ts'), 'D10 应拦 SessionManager→providers/kimi');
     expect(!has('D10', 'src/main/engine/SessionManager.ts', 'src/main/engine/engineRegistry.ts'), 'D10 不应拦 SessionManager→engineRegistry');
+    expect(has('D11', 'src/main/engine/remoteLeaker.ts', 'src/main/remote/rpc.ts'), 'D11 应拦 engine→remote');
+    expect(has('D11', 'src/main/app/remoteUser.ts', 'src/main/remote/rpc.ts'), 'D11 应拦 app→remote');
+    expect(has('D11', 'src/main/cron/remoteTypeLeaker.ts', 'src/main/remote/rpc.ts'), 'D11 应拦 cron→remote type import');
+    expect(has('D11', 'src/main/race/remoteDynLeaker.ts', 'src/main/remote/rpc.ts'), 'D11 应拦 race→remote dynamic import');
+    expect(has('D11', 'src/main/xagent/remoteLeaker.ts', 'src/main/remote/rpc.ts'), 'D11 应拦 xagent→remote');
+    expect(!has('D11', 'src/main/remote/callsXagent.ts', 'src/main/xagent/xSvc.ts'), 'D11 不应拦 remote→xagent（合法方向）');
+    expect(!has('D11', 'src/main/indexRemoteOk.ts', 'src/main/remote/rpc.ts'), 'D11 不应拦非核心目录→remote');
+    expect(has('D12', 'src/main/remote/rpcBadHandlers.ts', 'src/main/fs/browse.ts'), 'D12 应拦 transport→fs/browse');
+    expect(has('D12', 'src/main/remote/rpcBadHandlers.ts', 'src/main/extension/skillProposalStatus.ts'), 'D12 应拦 transport→skillProposalStatus type');
+    expect(has('D12', 'src/main/ipc.ts', 'src/main/slash/slashService.ts'), 'D12 应拦 ipc.ts→slashService');
+    expect(has('D12', 'src/main/remote/rpcBadHandlers.ts', 'src/shared/sidechat.ts'), 'D12 应拦 transport→sidechat dynamic');
+    expect(has('D12', 'src/main/remote/rpcBadHandlers.ts', 'src/main/worktree/svc.ts'), 'D12 应拦 rpc*Handlers→worktree 值依赖');
+    expect(has('D12', 'src/renderer/src/badBypass.ts', 'src/shared/worktreeMergePrompt.ts'), 'D12 应拦 renderer→worktreeMergePrompt');
+    expect(has('D12', 'mobile/src/badBypass.ts', 'src/shared/sidechat.ts'), 'D12 应拦 mobile→sidechat');
+    expect(!has('D12', 'src/main/app/okBrowse.ts', 'src/main/fs/browse.ts'), 'D12 不应拦 app→fs/browse');
+    expect(!has('D12', 'src/renderer/src/okProjects.ts', 'src/shared/projects.ts'), 'D12 不应拦 renderer→projects');
+    expect(!has('D12', 'src/main/remote/rpcOkHandlers.ts', 'src/main/race/r.ts'), 'D12 不应拦 rpc*Handlers→race type');
+    expect(!has('D12', 'src/main/remote/callsApp.ts', 'src/main/app/svc.ts'), 'D12 不应拦 remote→app');
+    expect(has('D13', 'src/main/ipc/engine.ipc.ts', 'src/main/engine/codex/b.ts'), 'D13 应拦 ipc→具体引擎');
+    expect(has('D13', 'src/renderer/src/components/Composer.tsx', 'src/renderer/src/components/composer/AntigravityAccountMenu.tsx'), 'D13 应拦 Composer→具体引擎 UI 子模块');
     expect(
       skippedTests.includes('src/main/engine/t.test.ts') && skippedTests.includes('src/main/webbrowser/t.test.ts'),
       `测试文件应计入跳过面（实际 ${JSON.stringify(skippedTests)}）`,
@@ -566,7 +693,7 @@ function selftest() {
     for (const f of fails) console.error(`[check-deps selftest] FAIL: ${f}`);
     return 1;
   }
-  console.log('[check-deps selftest] OK（D1–D10 正反例 + 棘轮三态）');
+  console.log('[check-deps selftest] OK（D1–D13 正反例 + 棘轮三态）');
   return 0;
 }
 

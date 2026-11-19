@@ -57,7 +57,7 @@ export interface OpencodeSubagentsHost {
   isDisposed: () => boolean;
   subscribeHub: OpencodeEventHub['subscribe'];
   readonly toolCards: ToolCardController;
-  readonly ingest: CanonicalFrameSink;
+  readonly emitFrame: CanonicalFrameSink;
   readonly applyDecodeResult?: (result: WireDecodeResult) => void;
   readonly census?: DialectCensusTracker;
   emitToolSingle: (frame: {
@@ -557,7 +557,7 @@ export class OpencodeSubagents {
       if (view.stepStartMs) {
         stepDuration = now - view.stepStartMs;
         if (stepDuration > 0 && isCurrentOwner) {
-          this.host.ingest({
+          this.host.emitFrame({
             kind: 'usage.subagent-duration',
             turnId: ownerTurn,
             durationMs: stepDuration,

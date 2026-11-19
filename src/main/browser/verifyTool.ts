@@ -7,6 +7,7 @@
 
 import type { CDPSession, Page } from "playwright-core";
 
+import { isPlainRecord } from "@shared/jsonNarrow";
 import { cutText } from "@shared/text";
 import { countCurrentDocumentErrors } from "../util/documentEvidence";
 import { redactUrlForTool } from "../util/urlRedact";
@@ -208,10 +209,6 @@ export const VERIFY_PAGE_TOOL_DEF: BrowserToolDef = {
     required: ["checks"],
   },
 };
-
-function isPlainRecord(val: unknown): val is Record<string, unknown> {
-  return typeof val === "object" && val !== null && !Array.isArray(val);
-}
 
 function hasTarget(item: Record<string, unknown>): boolean {
   return (

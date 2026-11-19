@@ -56,7 +56,7 @@ function createWsHarness(opts?: {
   let catalogEntries: KimiCatalogModel[] = [];
 
   const host: KapWsClientHost = {
-    ingest: (frame) => kernel.ingest(frame),
+    emitFrame: (frame) => kernel.applyIntent(frame),
     audit: (kind) => audits.push(kind),
     getServerHost: () => ({
       ensure: async () => ({

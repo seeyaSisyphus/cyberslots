@@ -171,7 +171,7 @@ export class PetWindow {
         this.sessions?.isDispatching(s.id),
         isBackgroundRunning(
           s.status,
-          this.sessions?.remoteBackgroundCounts(s.id),
+          this.sessions?.backgroundCountsFor(s.id),
           false,
           this.sessions?.backgroundTasksSnapshot(s.id)?.tasks,
         ),
@@ -280,7 +280,7 @@ export class PetWindow {
         this.sessions.isDispatching(s.id),
         isBackgroundRunning(
           s.status,
-          this.sessions.remoteBackgroundCounts(s.id),
+          this.sessions.backgroundCountsFor(s.id),
           false,
           this.sessions.backgroundTasksSnapshot(s.id)?.tasks,
         ),

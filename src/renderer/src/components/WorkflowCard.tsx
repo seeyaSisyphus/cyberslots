@@ -35,17 +35,15 @@ import {
   Maximize2,
 } from 'lucide-react';
 
-import type { UnifiedMessage, WorkflowPhaseView } from '@shared/types';
+import type { UnifiedMessage } from '@shared/types';
 import { fmtDurationShort, fmtElapsed as fmtDuration, fmtInt, fmtTokens } from '@shared/format';
 import {
   WORKFLOW_OUTCOME_KEYS,
-  workflowSummaryRender,
   type WorkflowOutcomeSegment,
   type WorkflowSummaryRender,
 } from '@shared/workflowOutcome';
 import {
   getWorkflowCardState,
-  isWorkflowHeaderExpanded,
   isWorkflowPhaseVisible,
   setWorkflowAgentOpen,
   subscribeWorkflowCardState,
@@ -57,12 +55,14 @@ import {
 import {
   isWorkflowStatusActive,
   workflowEmptyStateKey,
-  workflowStatusLabelKey,
-  workflowStatusTone,
   type WorkflowStatusTone,
 } from '@shared/workflowStatus';
-import { WORKFLOW_FAILURE_MISSING_KEY, workflowFailureView } from '@shared/workflowFailure';
-import { workflowMemberTally } from '@shared/workflowMembers';
+import { WORKFLOW_FAILURE_MISSING_KEY } from '@shared/workflowFailure';
+import {
+  computeLiveElapsedMs,
+  deriveWorkflowCardViewModel,
+  deriveWorkflowPhaseState,
+} from '@shared/workflowCardViewModel';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useT } from '../i18n';
 import { openExecTranscript } from '../store/execTranscriptStore';
@@ -137,42 +137,54 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   const wf = msg.content?.workflow;
   const active = isWorkflowStatusActive(msg.status);
   const phases = wf?.phases ?? [];
-  // 成员数与「实际会渲染的阶段数」只有共享件一份归一：端内各写 `?? 求和` + `Math.max`
-  // 时，任一端改一处就会让空态、卡头计数与失败原因块对「这张卡有没有成员」给出不同结论
-  // —— Claude 预建 `{ title, agents: [] }` 的空阶段正是这种分叉的入口。
-  const { agentsTotal, memberCount, phaseCount } = workflowMemberTally({
-    agentsTotal: wf?.agentsTotal,
-    phases,
-  });
-  const statusTone = workflowStatusTone(msg.status);
-  const agentsDone = wf?.agentsDone ?? phases.reduce(
-    (n, p) => n + p.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length,
-    0,
-  );
   const usage = wf?.usage;
-  // 工作流说明（脚本 meta.description / 调用入参 description）：**按需揭示的正文，绝不常驻
-  // 卡面**（用户 2026-10-09 裁定「不适合显示」，点按 ⓘ 就地展开）。空白串按缺席处理 ——
-  // 不渲染触发器、不空占位。判空与显示**共用同一份 trim 结果**：只判空不 trim，则
-  // `"  hello\n"` 这类合法非空白串会把首尾空白/空行带进 `whitespace-pre-wrap` 揭示条。
-  const descText = wf?.description?.trim() || undefined;
-  /** 揭示条 id（`aria-controls` 指向它）。按消息 id 派生 —— 同会话内消息 id 唯一。 */
-  const wfDescId = `wf-desc-${msg.id}`;
-  // 卡头/阶段行计数口径（契约 206 单一真源）：**运行态出进度、终态出结局分解** —— 判据与
-  // 文案选择全在 `@shared/workflowOutcome`，本卡只把计划拼成字符串。修复前的计数恒为
-  // `{已落地}/{总数}`，而「已落地」把 failed/cancelled 一并计入分子 ⇒ run 结束时失败成员
-  // 照样进分子，卡头 `41/41` 与右侧「已完成」并排读出来就是「41 个全成功」（用户
-  // 2026-10-07 报障）。端内再写一遍 `active ? a : b` 就是双端口径分叉的起点，严禁。
-  const summary = workflowSummaryRender({ active, agentsDone, agentsTotal, phases });
-  // 失败视图模型（清洗 / 内部兜底串 / 回落 / 摘要去重 / 卡头意图）只有共享件一份实现；
-  // 端内只消费返回值 —— 原因块、空态、卡头与箭头全部由它驱动，避免第二份判据。
-  const failure = workflowFailureView({
+  // 1s 走针（契约 273 同口径，与赛马 rail 的每秒走针一致）：**仅运行态挂定时器**、终态不跑，
+  // 卸载清理。Hook 无条件顶层执行（hooks-guard 硬性守卫），绝不放进条件分支。
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [active]);
+  const runBaseMs = msg.createdAt;
+  const liveMsRef = useRef(0);
+  liveMsRef.current = computeLiveElapsedMs({
+    active,
+    engineDurationMs: usage?.durationMs,
+    nowTick,
+    runBaseMs,
+    lastLiveMs: liveMsRef.current,
+  });
+
+  const {
+    memberCount,
+    phaseCount,
+    descText,
+    statusTone,
+    statusLabelKey,
+    summary,
+    failure,
+    headerExpanded,
+    hasMetaRow,
+    showSweep,
+    displayElapsedMs,
+  } = deriveWorkflowCardViewModel({
     status: msg.status,
+    active,
+    open,
+    cardState,
+    agentsTotal: wf?.agentsTotal,
+    agentsDone: wf?.agentsDone,
+    phases,
+    description: wf?.description,
     error: wf?.error,
     summary: wf?.summary,
-    memberCount,
+    usage,
+    liveElapsedMs: liveMsRef.current,
   });
+  /** 揭示条 id（`aria-controls` 指向它）。按消息 id 派生 —— 同会话内消息 id 唯一。 */
+  const wfDescId = `wf-desc-${msg.id}`;
   const reasonText = failure.text || t(WORKFLOW_FAILURE_MISSING_KEY);
-  const headerExpanded = isWorkflowHeaderExpanded(cardState, failure.headerIntent);
 
   /** 结局分解 → 文案（`成功 39 · 失败 2`）。段序与键名由共享件定，此处只做拼接。 */
   const outcomeText = (segments: readonly WorkflowOutcomeSegment[]): string =>
@@ -190,60 +202,11 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   const phaseText = phaseCount > 0 ? ` · ${t('workflowPhases', { n: phaseCount })}` : '';
   const headerCount = `${countText(summary)}${phaseText}`;
 
-  /** 阶段行计数（同一口径）：运行态 `2/3`、终态该阶段结局分解。终态恒为 `N/N` 的旧式
-   *  在阶段层面同样把失败算成完成 —— 卡头已如实分解，阶段行不得留旧口径。 */
-  const phaseCountText = (phase: WorkflowPhaseView): string => countText(workflowSummaryRender({
-    active,
-    agentsDone: phase.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length,
-    agentsTotal: phase.agents.length,
-    phases: [phase],
-  }));
-  // 1s 走针（契约 273 同口径，与赛马 rail 的每秒走针一致）：**仅运行态挂定时器**、终态不跑，
-  // 卸载清理。Hook 无条件顶层执行（hooks-guard 硬性守卫），绝不放进条件分支。
-  // 走针把「帧驱动跳变」改为「每秒递增」——引擎只在 workflow_agent 帧到达时刷新时间戳，
-  // 帧间本会冻结（用户报障「时间怎么是跳变的」）。
-  const [nowTick, setNowTick] = useState(() => Date.now());
-  useEffect(() => {
-    if (!active) return;
-    const id = setInterval(() => setNowTick(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [active]);
-  // run 墙钟起点取 **msg.createdAt**（卡片创建时落库、messageFold 跨 tool.upsert 保留、
-  // 重挂载后仍在）—— 不用组件内 ref：ref 每次挂载重起表，切会话/冷启动打开在跑的历史
-  // 会话时会重新计时（评审逮出的缺陷）。createdAt 单调且与 run 起点同源。
-  const runBaseMs = msg.createdAt;
-  // 运行态本地走针读数缓存（引擎累计值与本机墙钟取大）。终态**沿用最后一次运行读数**而非
-  // 回落裸引擎值 —— 引擎累计值只在帧到达时刷新、可能落后墙钟，回落会让终态瞬间向后小跳
-  // （如 5.2s → 4.8s，评审逮出）。冷启动直接打开已完成的卡时该 ref 恒 0，自然回落引擎值。
-  const liveMsRef = useRef(0);
-  if (active) liveMsRef.current = Math.max(usage?.durationMs ?? 0, nowTick - runBaseMs);
-  // 子代理执行过程（读盘转录）：点 ⤢ **只置一个单槽目标**，大窗本体由消息流层的
-  // `ExecTranscriptModalHost` 渲染 —— 原先大窗挂在本卡内部，而本卡是回合折叠的子树：
-  // 子代理一终态，`foldFinishedTurns` 把整张卡折进 `Worked for`，卡片连同大窗一起被
-  // 卸载（用户报障「查看时还在执行，完成后自动把弹窗关了」）。目标提成 store 后，
-  // 折叠只影响卡片自己，大窗照旧开着、照旧轮询（契约 150 复用同一模态，不另造）。
+  /** 子代理执行过程（读盘转录）：点 ⤢ **只置一个单槽目标**。 */
   const openExec = (agentId: string, label: string): void =>
     openExecTranscript({ sessionId, msgId: msg.id, kind: 'workflow', agentId, label });
-  // 底缘扫描线门禁（契约 300，与 TaskCard 的 showSweep 同范式）：仅 **运行态且卡头下方确有
-  // 分行内容**时才挂 card-sweep；终态（完成/失败/取消）一律不挂 —— 否则终态卡挂着持续游走的
-  // 金线，会被误读成「仍在运行」。门禁与「下方是否真有分行内容」同源：阶段行只在
-  // `memberCount > 0` 时渲染（`phaseCount` 即实际渲染的阶段数），0 成员时既有实现只留空态句、
-  // 不产阶段行，故不得再用 `phases.length` 把扫描线挂住。旧注释说「阶段行随 hasPhases 恒渲染」
-  // 对 Claude 预建的空阶段已失真。
-  const hasPhases = phaseCount > 0;
-  const hasUsageStats = !!usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0 || liveMsRef.current > 0);
-  // 统计行**只承载读数**（说明触发器已上提到卡头，见卡头条注释）：有读数才渲染该行，零读数
-  // 时整行不渲染 —— 用户 2026-10-12 实拍报障「第二行信息为何是空的，只有后面一个信息图标」：
-  // DSH 的 run 用量只在 run-end 补读（`workflowViewAddUsage` 全零不产 `usage`），运行中的卡
-  // 「有说明、零读数」是**常态**，把 ⓘ 挂在统计行上就会让这行只剩右端一个图标、左侧全空。
-  // 扫描线门禁（契约 300）与「下方是否真有分行内容」同源：卡头恒在（ⓘ 也在卡头），
-  // 故有读数时才算分行内容。
-  const hasMetaRow = hasUsageStats;
-  const hasBottomContent = open || hasPhases || hasMetaRow;
-  const showSweep = active && hasBottomContent;
   // 运行态不出文字（星轨即信号，见卡头注释），故本式只在终态被求值。
-  // 状态词走共享访问器：旧三元把 proposed 落进「已完成」，那是双端各写一份的直接后果。
-  const statusText = t(workflowStatusLabelKey(msg.status));
+  const statusText = t(statusLabelKey);
 
   return (
     <div
@@ -418,9 +381,7 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
             <span className="flex items-center gap-1.5">
               <span className="text-[10px] font-sans uppercase tracking-wider text-ink-faint/70">{t('workflowStatTime')}</span>
               <span className="text-ink-soft tabular-nums font-medium">
-                {fmtDuration(
-                  active ? liveMsRef.current : Math.max(usage.durationMs, liveMsRef.current),
-                )}
+                {fmtDuration(displayElapsedMs)}
               </span>
             </span>
           )}
@@ -455,15 +416,13 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
           <div className="py-2 text-[11.5px] text-ink-faint">{t(workflowEmptyStateKey(msg.status))}</div>
         )}
         {phaseCount > 0 && phases.map((phase, phaseIdx) => {
-          const totalAgents = phase.agents.length;
-          const runningAgents = phase.agents.filter((a) => a.state === 'running').length;
-          const doneAgents = phase.agents.filter((a) => a.state === 'done').length;
-          const failedAgents = phase.agents.filter((a) => a.state === 'failed').length;
-
-          const isPhaseRunning = active && runningAgents > 0;
-          const isPhaseFailed = failedAgents > 0 && !isPhaseRunning;
-          const isPhaseDone = totalAgents > 0 && doneAgents === totalAgents;
-          const isPhaseEmpty = totalAgents === 0;
+          const {
+            summary: phaseSummary,
+            isPhaseRunning,
+            isPhaseFailed,
+            isPhaseDone,
+            isPhaseEmpty,
+          } = deriveWorkflowPhaseState(phase, active);
 
           // 箭头与 aria 反映**此刻是否真的看得见**（卡级折叠 ∧ 阶段折叠，契约 385）
           const phaseVisible = isWorkflowPhaseVisible(cardKey, phase.title);
@@ -514,7 +473,7 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
                             : 'bg-bg-active/60 text-ink-faint'
                     }`}
                   >
-                    {phaseCountText(phase)}
+                    {countText(phaseSummary)}
                   </span>
                   <ChevronRight
                     size={11}

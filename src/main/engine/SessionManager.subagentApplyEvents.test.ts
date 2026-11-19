@@ -208,7 +208,7 @@ describe('子代理配置生效的事件接线', () => {
     });
     sessionManagerSeam(sm).sessions.set('k', live);
     const seen: SubagentApplyStatus[] = [];
-    sm.onSubagentApplyStatus = (s) => seen.push(s);
+    sm.domainEvents.onSubagentApplied((s) => seen.push(s));
 
     sm.requestSubagentApply('kimi');
 
@@ -219,7 +219,7 @@ describe('子代理配置生效的事件接线', () => {
   it('kimi 外部实例接管：不谎报已生效（stop 不调用 + degraded 推送）', () => {
     const { sm, kapHost, settings } = makeSM({ kimiExternal: true });
     const seen: SubagentApplyStatus[] = [];
-    sm.onSubagentApplyStatus = (s) => seen.push(s);
+    sm.domainEvents.onSubagentApplied((s) => seen.push(s));
     // 必须真配了模型才算降级：inherit（没有要写的东西）不是「未应用」。
     settings.get().kimiSubagentModel = { model: 'probe-model', force: false };
 
@@ -257,7 +257,7 @@ describe('子代理配置生效的事件接线', () => {
     injectAlive(sm, metaOf('a', 'omp', 'running'), disposed);
     injectPending(sm, 'omp', ['a']);
     const seen: SubagentApplyStatus[] = [];
-    sm.onSubagentApplyStatus = (s) => seen.push(s);
+    sm.domainEvents.onSubagentApplied((s) => seen.push(s));
 
     sm.pushSubagentApplyStatus();
 
@@ -267,7 +267,7 @@ describe('子代理配置生效的事件接线', () => {
   it('kimi 晚 adopt：外部实例在「改设置之后」才接管 → 立刻推 degraded', () => {
     const { sm, kapHost, settings, fireOwnership } = makeSM();
     const seen: SubagentApplyStatus[] = [];
-    sm.onSubagentApplyStatus = (s) => seen.push(s);
+    sm.domainEvents.onSubagentApplied((s) => seen.push(s));
     settings.get().kimiSubagentModel = { model: 'probe-model', force: false };
 
     // 改设置那一刻 host 还没 adopt（此刻还没有 kimi 会话）→ 判为已生效
@@ -285,7 +285,7 @@ describe('子代理配置生效的事件接线', () => {
   it('kimi 外部实例退出、自有 server 接管 → degraded 自愈归 false', () => {
     const { sm, kapHost, settings, fireOwnership } = makeSM({ kimiExternal: true });
     const seen: SubagentApplyStatus[] = [];
-    sm.onSubagentApplyStatus = (s) => seen.push(s);
+    sm.domainEvents.onSubagentApplied((s) => seen.push(s));
     settings.get().kimiSubagentModel = { model: 'probe-model', force: false };
 
     sm.requestSubagentApply('kimi');

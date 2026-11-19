@@ -34,6 +34,28 @@
         "mobile/src/store/remoteStore.ts"
       ]
     },
+    "73": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/raceViewModel.test.ts",
+        "src/main/remote/raceProjection.test.ts",
+        "src/main/remote/rpcHandler.raceStopRole.test.ts",
+        "mobile/src/components/RaceDecisionCard.test.tsx",
+        "mobile/src/components/RaceLaneSheet.test.tsx",
+        "mobile/src/store/remoteStore.raceFire.test.ts",
+        "mobile/src/pages/RacePage.test.tsx"
+      ],
+      "owner": [
+        "src/shared/raceViewModel.ts",
+        "src/main/race/raceViewModel.ts",
+        "src/main/remote/raceProjection.ts",
+        "src/main/remote/rpcRaceHandlers.ts",
+        "mobile/src/store/remoteStore.ts",
+        "mobile/src/components/RaceDecisionCard.tsx",
+        "mobile/src/components/RaceLaneSheet.tsx",
+        "mobile/src/pages/RacePage.tsx"
+      ]
+    },
     "79": {
       "kind": "visual",
       "verify": [
@@ -477,6 +499,19 @@
         "mobile/src/pages/SessionPage.tsx",
         "mobile/src/pages/HomePage.tsx",
         "src/shared/dshPresets.ts"
+      ]
+    },
+    "271": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/raceViewModel.test.ts",
+        "src/renderer/src/components/race/RaceView.auditCard.test.tsx",
+        "mobile/src/components/RaceAuditCard.test.tsx"
+      ],
+      "owner": [
+        "src/shared/raceViewModel.ts",
+        "src/renderer/src/components/race/RaceView.tsx",
+        "mobile/src/components/RaceAuditCard.tsx"
       ]
     },
     "282": {
@@ -2248,37 +2283,41 @@
     "605": {
       "kind": "invariant",
       "verify": [
-        "src/main/engine/builtinMcpBudget.test.ts"
+        "src/main/webbrowser/webAgentBridgeHost.test.ts",
+        "src/main/browser/bvtFeedbackRegressions.test.ts",
+        "src/main/browser/screenshot.test.ts"
       ],
       "owner": [
-        "src/main/browser/policy.ts",
-        "src/main/computer/policy.ts",
-        "src/main/xagent/XAgentService.ts",
-        "src/main/browser/emulateTool.ts"
+        "src/main/webbrowser/webAgentBridgeHost.ts",
+        "src/main/webbrowser/WebBrowserService.ts",
+        "src/main/browser/screenshot.ts",
+        "src/main/browser/screenshotTool.ts",
+        "src/main/browser/pageTools.ts"
       ]
     },
     "606": {
       "kind": "invariant",
       "verify": [
-        "src/main/engine/session/sessionCoordinators.unit.test.ts"
+        "src/main/webbrowser/oopifTargetTracker.test.ts",
+        "src/main/browser/builtinCdpBridge.test.ts"
       ],
       "owner": [
-        "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
-        "src/main/xagent/ChildRunner.ts",
-        "src/main/engine/SessionManager.ts"
+        "src/main/webbrowser/oopifTargetTracker.ts",
+        "src/main/browser/builtinCdpBridge.ts",
+        "src/main/webbrowser/executionContextCache.ts",
+        "src/main/browser/cdpSessionLedger.ts"
       ]
     },
-    "608": {
+    "607": {
       "kind": "invariant",
       "verify": [
-        "src/shared/sessionTree.test.ts",
-        "src/renderer/src/components/ArchivedView.test.tsx",
-        "mobile/src/pages/ArchivePage.test.tsx"
+        "src/main/browser/verifyTool.test.ts",
+        "src/main/browser/visualCompareTool.test.ts"
       ],
       "owner": [
-        "src/renderer/src/components/ArchivedView.tsx",
-        "mobile/src/pages/ArchivePage.tsx",
-        "src/shared/sessionTree.ts"
+        "src/main/browser/verifyTool.ts",
+        "src/main/browser/visualCompareTool.ts",
+        "src/main/browser/BrowserService.ts"
       ]
     },
     "609": {
@@ -2295,6 +2334,19 @@
         "mobile/src/components/SideChatOverlay.tsx",
         "mobile/src/components/RaceFireSheet.tsx",
         "mobile/src/components/RaceLaneSheet.tsx"
+      ]
+    },
+    "608": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/sessionTree.test.ts",
+        "src/renderer/src/components/ArchivedView.test.tsx",
+        "mobile/src/pages/ArchivePage.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/ArchivedView.tsx",
+        "mobile/src/pages/ArchivePage.tsx",
+        "src/shared/sessionTree.ts"
       ]
     },
     "610": {
@@ -2324,6 +2376,15 @@
         "src/shared/appScrollbar.ts"
       ]
     },
+    "612": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/race/RaceOrchestrator.roleTune.test.ts"
+      ],
+      "owner": [
+        "src/main/race/RaceOrchestrator.ts"
+      ]
+    },
     "614": {
       "kind": "invariant",
       "verify": [
@@ -2348,6 +2409,91 @@
         "src/main/engine/changeTrackerLedgerCodec.ts",
         "src/main/engine/changeTrackerTurnScan.ts",
         "src/main/engine/shadowGitObserver.ts"
+      ]
+    },
+    "616": {
+      "kind": "invariant",
+      "verify": [
+        "test/parity/raceViewModelCrossEnd.test.ts",
+        "src/shared/raceViewModel.test.ts"
+      ],
+      "owner": [
+        "src/shared/raceViewModel.ts",
+        "scripts/check-reuse.mjs"
+      ]
+    },
+    "617": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/p3.slotIsolation.conformance.test.ts",
+        "test/conformance/p3.epochStaleIsolation.conformance.test.ts",
+        "test/conformance/p3.backgroundDrainSettle.conformance.test.ts",
+        "test/conformance/p3.usageRollup.conformance.test.ts",
+        "test/conformance/p3.elicitationShapes.conformance.test.ts",
+        "test/conformance/p3.planDocumentHandover.conformance.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/engineSessionPipeline.ts",
+        "src/main/engine/ir/turnLifecycleKernel.ts",
+        "scripts/engine-lifecycle-bypass-guard.mjs"
+      ]
+    },
+    "618": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/sessionHandshakeMachine.test.ts",
+        "src/main/engine/SessionManager.startResetRace.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionHandshakeMachine.ts",
+        "src/main/engine/session/sessionRuntimeLifecycle.ts"
+      ]
+    },
+    "619": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/p4.virtualEngineExtensibility.conformance.test.ts"
+      ],
+      "owner": [
+        "src/main/app/sessionPort.ts",
+        "src/main/engine/plugins/types.ts",
+        "src/shared/engines/index.ts",
+        "scripts/check-deps.mjs"
+      ]
+    },
+    "620": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/antigravity.test.ts",
+        "mobile/src/components/UsageStatsTab.antigravity.test.tsx"
+      ],
+      "owner": [
+        "src/shared/antigravityPoolCache.ts",
+        "src/shared/antigravity.ts",
+        "src/main/providers/antigravity/accountPool.ts"
+      ]
+    },
+    "621": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/builtinMcpBudget.test.ts"
+      ],
+      "owner": [
+        "src/main/browser/policy.ts",
+        "src/main/computer/policy.ts",
+        "src/main/xagent/XAgentService.ts",
+        "src/main/browser/emulateTool.ts"
+      ]
+    },
+    "622": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/sessionCoordinators.unit.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
+        "src/main/xagent/ChildRunner.ts",
+        "src/main/engine/SessionManager.ts"
       ]
     }
   }

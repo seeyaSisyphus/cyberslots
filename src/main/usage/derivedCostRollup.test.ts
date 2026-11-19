@@ -173,7 +173,7 @@ describe('SessionUsageRuntimeCoordinator.snapshotSessionUsage', () => {
       usageSeedCache: new Map(),
       inFlightTurn: new Map([[sessionId, { turnId: 2, engine: 'kimi', model: 'kimi/k3.1-pro-highspeed[1M]' }]]),
       policyOf: () => ({} as never),
-      messageStampForRemote: () => undefined,
+      messageRevisionStamp: () => undefined,
       getMessages: () => [],
       knownContextWindowFor: () => undefined,
       persistMetas: vi.fn(),

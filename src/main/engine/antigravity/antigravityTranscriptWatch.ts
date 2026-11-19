@@ -46,8 +46,9 @@ import {
   type SelfResumedTranscriptPhase,
 } from './antigravityContinuation';
 import type { AntigravityFailureDetail } from './antigravityFailure';
-import { isRecord, num, str } from './antigravityProtocol';
+import { num, str } from './antigravityProtocol';
 import { canonicalSwarmToolName, stripOuterQuotes } from './dialect';
+import { agyRecord, parseAgyJsonRecord } from './dialect/wireParse';
 
 const INITIAL_TAIL_BYTES = 128 * 1024;
 const READ_CHUNK_BYTES = 256 * 1024;
@@ -213,13 +214,8 @@ function accumulateStepUsage(
 export function parseAntigravityTranscriptStep(line: string): AntigravityTranscriptStep | undefined {
   const trimmed = line.trim();
   if (!trimmed.startsWith('{')) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return undefined;
-  }
-  if (!isRecord(parsed)) return undefined;
+  const parsed = parseAgyJsonRecord(trimmed);
+  if (!parsed) return undefined;
   const stepIndex = num(parsed.step_index);
   if (stepIndex === undefined) return undefined;
   const source = str(parsed.source);
@@ -248,16 +244,13 @@ export function parseAntigravityTranscriptStep(line: string): AntigravityTranscr
   if (source === 'MODEL' && type === 'PLANNER_RESPONSE') {
     const rawCalls = Array.isArray(parsed.tool_calls) ? parsed.tool_calls : [];
     const toolCalls: TranscriptToolCall[] = [];
-    rawCalls.forEach((raw, idx) => {
-      if (!isRecord(raw)) return;
-      const fnRecord = isRecord(raw.function) ? raw.function : undefined;
+    rawCalls.forEach((rawItem, idx) => {
+      const raw = agyRecord(rawItem);
+      if (!raw) return;
+      const fnRecord = agyRecord(raw.function);
       const name = str(raw.name) ?? str(fnRecord?.name);
       if (!name) return;
-      const rawArgs = isRecord(raw.args)
-        ? raw.args
-        : isRecord(fnRecord?.arguments)
-          ? fnRecord.arguments
-          : {};
+      const rawArgs = agyRecord(raw.args) ?? agyRecord(fnRecord?.arguments) ?? {};
       toolCalls.push({
         resultStepIndex: stepIndex + 1 + idx,
         name,

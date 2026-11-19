@@ -24,7 +24,7 @@ const CONTENT_DIALOGS: ReadonlyArray<readonly [string, string]> = [
   ['workspace/SessionWorkspaceDialog.tsx', '会话工作区目录管理'],
   ['WorkspaceDialog.tsx', '工作区新建 / 编辑'],
   ['WorktreeMergePanel.tsx', '合流确认文件清单'],
-  ['MessageItem.tsx', '赛马会话预览大窗'],
+  ['stream/leaves/PlanDocCard.tsx', '赛马会话预览大窗'],
 ];
 
 /** 各文件历史上出现过的「窄于正文列」的弹窗宽度，禁止回退。 */

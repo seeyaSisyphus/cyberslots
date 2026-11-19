@@ -18,10 +18,12 @@ import { SIDECHAT_GUARD, sidechatIsolation, sidechatNeedsGuard } from './sidecha
 const SIDECHAT_CONSUMERS = import.meta.glob(
   [
     // 路由（plan/guard/none）的唯一判点：分支创建期在主进程收口
-    // （`applySidechatDefaults`）。e5dc05cf 起渲染层不再自行判路由。
+    // （`SessionManager` 委托 `applySidechatSessionDefaults`）。
     '/src/main/engine/SessionManager.ts',
-    '/src/main/remote/rpcHandler.ts',
-    '/src/renderer/src/components/SideChatPanel.tsx',
+    '/src/main/engine/session/sessionRuntimeFacadeHelpers.ts',
+    // 拼文（SIDECHAT_GUARD）的唯一判点：Phase 2 起桌面与手机端统一在
+    // 主进程 `SessionDispatchAppService` 前置（渲染层与 RPC 壳不再重复拼文）。
+    '/src/main/app/sessionDispatch.ts',
   ],
   { query: '?raw', import: 'default', eager: true },
 ) as Record<string, string>;
@@ -55,34 +57,35 @@ describe('sidechatIsolation（引擎级三态，判路由）', () => {
 });
 
 describe('双端消费点源码断言（保留的 4 处源码断言之一）', () => {
-  it('★ 主进程 SessionManager 判路由调用 sidechatIsolation（改回硬编码即红）', () => {
-    // 「路由」谓词的真实消费点：e5dc05cf 把 plan 隔离收口到分支创建期
-    // （`SessionManager.applySidechatDefaults`）。chatStore / rpcHandler 不再自行判
-    // 路由 —— 断言跟着搬，避免钉住已删除的旧消费点（那是假红，不是护栏）。
+  it('★ 主进程 SessionManager 判路由委托到 sidechatIsolation（改回硬编码即红）', () => {
+    // 「路由」谓词的真实消费点：分支创建期经 `SessionManager` 委托
+    // `applySidechatSessionDefaults` 调用 `sidechatIsolation` 收口。
     expect(Object.keys(SIDECHAT_CONSUMERS).length, '?raw 源码导入失败').toBe(3);
-    for (const rel of ['/src/main/engine/SessionManager.ts']) {
-      const src = SIDECHAT_CONSUMERS[rel];
-      if (src === undefined) throw new Error(`?raw 源码导入失败：${rel}`);
-      expect(src, `${rel} 未调用 sidechatIsolation`).toContain('sidechatIsolation(');
-      // 可失败性自检：换掉调用名后同一判据必须不再命中（证明断言不是恒真）。
-      expect(src.replaceAll('sidechatIsolation(', 'legacySidechatMode('), '可失败性自检失效').not.toContain(
-        'sidechatIsolation(',
-      );
-    }
+    const managerSrc = SIDECHAT_CONSUMERS['/src/main/engine/SessionManager.ts'];
+    if (managerSrc === undefined) throw new Error('?raw 源码导入失败：/src/main/engine/SessionManager.ts');
+    expect(managerSrc, 'SessionManager 未委托 applySidechatSessionDefaults').toContain('applySidechatSessionDefaults(');
+
+    const helperRel = '/src/main/engine/session/sessionRuntimeFacadeHelpers.ts';
+    const src = SIDECHAT_CONSUMERS[helperRel];
+    if (src === undefined) throw new Error(`?raw 源码导入失败：${helperRel}`);
+    expect(src, `${helperRel} 未调用 sidechatIsolation`).toContain('sidechatIsolation(');
+    // 可失败性自检：换掉调用名后同一判据必须不再命中（证明断言不是恒真）。
+    expect(src.replaceAll('sidechatIsolation(', 'legacySidechatMode('), '可失败性自检失效').not.toContain(
+      'sidechatIsolation(',
+    );
   });
 
-  it('★ 桌面 SideChatPanel 与主进程 rpcHandler 都调用 sidechatNeedsGuard（改回硬编码即红）', () => {
-    // 「拼文」谓词的两个真实消费点：桌面输入框前置拼 guard；主进程发送前
-    // 前置拼 guard（手机端同走该链路）。任一改回 `engine === 'kimi' ||
-    // engine === 'opencode'` 硬编码，本条即红。
-    for (const rel of ['/src/renderer/src/components/SideChatPanel.tsx', '/src/main/remote/rpcHandler.ts']) {
-      const src = SIDECHAT_CONSUMERS[rel];
-      if (src === undefined) throw new Error(`?raw 源码导入失败：${rel}`);
-      expect(src, `${rel} 未调用 sidechatNeedsGuard`).toContain('sidechatNeedsGuard(');
-      // 可失败性自检：换掉调用名后同一判据必须不再命中（证明断言不是恒真）。
-      expect(src.replaceAll('sidechatNeedsGuard(', 'legacyNeedsGuard('), '可失败性自检失效').not.toContain(
-        'sidechatNeedsGuard(',
-      );
-    }
+  it('★ 主进程统一分发入口 sessionDispatch 调用 sidechatNeedsGuard（改回硬编码即红）', () => {
+    // 「拼文」谓词的唯一真实消费点：桌面与手机端发送统一经由 `SessionDispatchAppService`
+    // 在发送前前置 `SIDECHAT_GUARD`。若改回 `engine === 'kimi' || engine === 'opencode'`
+    // 硬编码，本条即红。
+    const rel = '/src/main/app/sessionDispatch.ts';
+    const src = SIDECHAT_CONSUMERS[rel];
+    if (src === undefined) throw new Error(`?raw 源码导入失败：${rel}`);
+    expect(src, `${rel} 未调用 sidechatNeedsGuard`).toContain('sidechatNeedsGuard(');
+    // 可失败性自检：换掉调用名后同一判据必须不再命中（证明断言不是恒真）。
+    expect(src.replaceAll('sidechatNeedsGuard(', 'legacyNeedsGuard('), '可失败性自检失效').not.toContain(
+      'sidechatNeedsGuard(',
+    );
   });
 });

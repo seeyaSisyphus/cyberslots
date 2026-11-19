@@ -15,6 +15,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 
 // 目录数据源会经 chatStore.refreshEngineConfigs 打 IPC（window.cyberslots），
 // 本组只断言「列出哪些角色行」，与目录无关 —— 桩掉避免 unhandled rejection
@@ -46,8 +48,8 @@ const ROLES: RaceGroup['roles'] = {
   auditor: { engine: 'claude', modelId: 'opus' },
 };
 
-function race(stage: RaceGroup['stage'], over: Partial<RaceGroup> = {}): RaceGroup {
-  return {
+function race(stage: RaceGroup['stage'], over: Partial<RaceGroup> = {}): RaceViewModel {
+  return makeTestRaceViewModel({
     id: 'r-tune',
     prompt: '把 X 改成 Y',
     cwd: 'D:/repo',
@@ -61,7 +63,7 @@ function race(stage: RaceGroup['stage'], over: Partial<RaceGroup> = {}): RaceGro
     createdAt: 1,
     updatedAt: 1,
     ...over,
-  } as unknown as RaceGroup;
+  });
 }
 
 beforeEach(() => {
@@ -83,7 +85,7 @@ afterEach(async () => {
   document.body.innerHTML = '';
 });
 
-async function mount(g: RaceGroup, overall = false): Promise<HTMLDivElement> {
+async function mount(g: RaceViewModel, overall = false): Promise<HTMLDivElement> {
   useRaceStore.setState({ tuneOpen: true, tuneOverall: overall, activeRaceId: g.id, races: { [g.id]: g } });
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -186,11 +188,11 @@ describe('RoleTuneDialog 整场总控档', () => {
  * 创建后转只读锁形（给了也改不动在跑的会话）。
  */
 describe('RoleTuneDialog 执行者 dsh 模式', () => {
-  const withDshBuilder = (over: Partial<RaceGroup> = {}): RaceGroup =>
+  const withDshBuilder = (over: Partial<RaceGroup> = {}): RaceViewModel =>
     race('building', {
       roles: { ...ROLES, builder: { engine: 'dsh', modelId: 'm', agentPreset: 'minimal' } },
       ...over,
-    } as Partial<RaceGroup>);
+    });
 
   it('执行者会话未创建 → 模式可切，且预选草稿里的极简模式', async () => {
     const c = await mount(withDshBuilder());
