@@ -2,11 +2,11 @@
 
 > 🆕 **2026-11-19 追加（Antigravity 额度查询与手动切号体验 A+B 平衡 —— 24 小时内参考读数秒先出且只作展示 · 手动/自动刷新改非阻塞逐槽推送 · 脏槽才短周期重查 · 双端单槽刷新与共享快照，详见 [index.md](index.md) 同日条目与 [04-352](04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md) §10）**：用户报「用量里查额度、手动切号时显示额度太慢，体验很差」，选 **A+B 结合**：展示层放宽、探测层更克制。判据：**功能设计遗漏** —— 额度只有「实时 / 空白」两态（>30m 读数不进投影，打开就得等串行 `agy -p /usage`），手动刷新 `wait=true` 阻塞整轮（手机端 60s RPC 超时），且全池 5 分钟无差别重查、双端菜单无共享快照与单槽刷新。落地：
 > - **① 展示与判定分离**：`src/shared/antigravity.ts` 新增 `ANTIGRAVITY_QUOTA_TTL_MS`（30m）/ `ANTIGRAVITY_QUOTA_DISPLAY_MAX_MS`（24h）/ `AntigravityAccountView.staleQuota` / `antigravityDisplayQuota()`；`accountQuotaCache.ts` 的 `resolveSnapshotQuotas()` 产出「实时 `quota` + 参考 `staleQuota`」两态，时钟超前按 `QUOTA_CLOCK_SKEW_MS` 拒绝；自动切号 / failover / Pro 判定仍只认实时 `quota`，`antigravitySessionSwitchOptions()` 对 `quotaStale` 不锁死切号。
-> - **② 非阻塞渐推进**：`queryAll()` 的桌面 IPC 与手机 RPC 调用一律传 `wait=false`（非阻塞）；`accountPool.onPoolUpdated` → IPC `antigravity:accounts-updated` / RPC `antigravity.accountsUpdated`（进 `GLOBAL_IDEMPOTENT_METHODS`）逐槽推送，前端 1.5s 轮询降为兜底。
+> - **② 非阻塞渐推进**：`queryAll(force, wait=false)`，桌面 IPC 与手机 RPC 一律非阻塞；`accountPool.onPoolUpdated` → IPC `antigravity:accounts-updated` / RPC `antigravity.accountsUpdated`（进 `GLOBAL_IDEMPOTENT_METHODS`）逐槽推送，前端 1.5s 轮询降为兜底。
 > - **③ 单槽刷新**：新增 `refreshSlot()`、IPC `antigravity:account-refresh`、RPC `antigravity.accountRefresh`，目标槽插队串行探针前沿；桌面小窗 / 用量页 / 设置账号卡 / `+` 切号菜单与手机端用量页 / 账号设置 / 切号抽屉均支持按行刷新。
 > - **④ 脏槽探测**：`markSlotDirty()` 由 `turn.ended`（任意终态）与预热收尾触发；`CLEAN_AUTO_FRESH_MS`（30m 干净宽限）/ `DIRTY_RETRY_MIN_MS`（60s 脏防抖）/ `windowCrossedReset()` + `sortProbeSlotsByPriority()`（`prioritySlot` → 非冷却 → 冷却，组内脏槽优先）。
 > - **⑤ 双端共享快照**：新增 `src/shared/antigravityPoolCache.ts`（WeakMap 分桶 + 订阅 + 推送注册），断开 / 切换设备时清桶。
-> - **⑥ 验证**：定向 `npx vitest run` **15 文件 / 231 例全绿**（提交后复跑 8 文件 156 例）；`npm run typecheck` 四段 + 全链静态门禁 exit 0；`rpc-wire` / `ipc-surface` parity 与 `verify:artifacts` 通过；按契约 417 **未跑全量**；**待用户实测**。
+> - **⑥ 验证**：定向 `npx vitest run` **15 文件 / 231 例全绿**（本轮复跑 6 文件 145 例）；`npm run typecheck` 四段 + 全链静态门禁 exit 0；`rpc-wire` / `ipc-surface` parity 与 `verify:artifacts` 通过；按契约 417 **未跑全量**；**待用户实测**。
 >
 > 最后更新：2026-11-19（**Antigravity 额度查询与手动切号体验 A+B** —— 24h 参考读数先出 · 逐槽渐进推送 · 单槽刷新 · 脏槽 30m/60s 分层探测 · 双端共享快照 · 定向 231 例全绿，待用户实测）
 
@@ -19,14 +19,10 @@
 >
 > 最后更新：2026-11-19（**英文版界面零中文** —— 双端 329 个新键接入 i18n · en 词典残留与全角标点分流 · 新增英文纯净门禁 · 手机端 2274 例 + 桌面定向 377 例全绿，待用户实测）
 
-> 🆕 **2026-11-18 追加（Antigravity 自起续跑的配额/终态通知收尾与后台恢复承接 —— 配额伪装文本不再冒充正常完成 · 通知到达 1.5s 短确认窗 · 终态细节回落 stderr · 自起回合失败可自动切号并按原思考档「继续」，详见 [index.md](index.md) 同日条目与 [04-342](04-features/04-342-antigravity-acp-boundary.md) §21）**：实测事故（会话 `6da478d6`）—— 自起接续回合里工具已走完一步，下一步请求命中额度限制，agy 直接把 `⚠ Individual quota reached…` 当 assistant 文本经 ACP 吐出且不落盘终态 `PLANNER_RESPONSE`；静默窗到期按 `background` 收尾，界面显示完成、无 quota 错误也不自动切号。判据：**功能设计遗漏** —— 终态判据只覆盖用户 prompt 收尾，漏了自起/转录静默窗出口；恢复器也只在显式 prompt 时持有 attempt。落地：
-> - **① 收尾同源**：`antigravityContinuation.ts` 新增 `settleAntigravitySpontaneousTurnStop` / `hasAntigravitySpontaneousStopNotice` / `computeSelfResumedStopNoticeDelay`，quota → `antigravity-quota-exhausted` 错误、终态 → failure log 或 stderr 尾行解析、正常 → `background`；`finishTranscriptTurn` 与静默窗统一走该 helper。
-> - **② 短确认窗**：自起回合尾部已见配额/终态通知时静默窗压到 `min(quietMs, 1500ms)`，`SelfResumedQuietMonitor` 见 `hasStopNotice` 直接 settle，不再干等转录终态行。
-> - **③ 恢复承接**：`AntigravityRecovery` 以 `lastContext` 保留 `effort` / `unattendedAuto`，`turn.started` 无 attempt 时合成 `TURN_RETRY_TEXT` 重试；`antigravitySessionRecovery` 透出 `meta.effort` 且只对账号池引擎生效。
-> - **④ 失败锁存**：自起/转录回合起手清 `backgroundFailureLatched` 并保留 failure log mark，避免幽灵失败锁存与同帧日志漏读。
-> - **⑤ 验证**：定向 `npx vitest run` **3 文件 / 67 例全绿**；`npm run typecheck` 四段 + 全链静态门禁 exit 0；按契约 417 **未跑全量**。**待用户实测**。
+> 🆕 **2026-11-18 追加（赛马恢复/重跑清错双端同源 · 未交付收官叫停解耦在飞角色 · drain 超时遇活跃后台收敛，详见 [index.md](index.md) 与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md)）**：`clearInterrupted` 扩为同时清 `g.error`（`resume` 过 `busyStageSession` 守卫后统一清错，`planning`/`judging`/`repairing` 复播 `race.stage`；`adoptStrategy`/`rerunJudge`/`reviseJudge`/`revokeAdopt`/`updateJudge` 重跑分支同口径），桌面 `raceStore` 在 `adopt`/`revise`/`acceptPreJudge` 与同阶段复播时清本地 `errors[raceId]`，修复「桌面静默、手机红框常驻」的分裂；`finish(g,'undelivered')` 经新增 `cancelRoleSessions` 停掉已解耦仍在跑的 `builder`/`auditor`（须先于 `emit('race.done')` 的 `bgDrain` 清理），不再「已冲线却仍在改盘烧额度」；`turnSettle` 新增可选 `isBackgroundActive`，`bgDrain` 超时遇后台仍活跃改判 `interrupted`，不再把半成品当正常交卷。属**功能设计遗漏补齐**。
+> - **验证**：定向 34 文件 428 例全绿；`npm run typecheck` 四段 + 全链静态门禁通过、`oxlint --type-aware` 0 error；按契约 417 **未跑全量**；**待用户实测**。
 >
-> 最后更新：2026-11-18（**Antigravity 自起续跑配额/终态收尾与后台恢复承接**
+> 最后更新：2026-11-18（**赛马恢复重跑清错 · 未交付收官叫停 · drain 超时看后台** —— 三处功能设计遗漏补齐 · 定向 34 文件 428 例全绿，待用户实测）
 
 > 🆕 **2026-11-18 追加（切引擎原生超窗放行必须存在自救出路 —— 「超窗行条兜底」升级为「先查活路：能超窗分片压缩，或有更大窗口模型」，引擎能力位 `overflowCompactSupported` + 目录最大可用窗口 `maxModelWindow` 进预检，契约 469 修订，详见 [index.md](index.md) 同日条目与 [04-12](04-features/04-12-engine-layer.md)）**：用户贴会话日志报「从 agy 切到 dsh，超出上下文但没法压缩」。核对主进程日志与 dsh 会话日志坐实死锁：1.8M 原生历史（`branchSeedTokens` 1,795,138 / 目标窗口 1,000,000）切入后，`/compact` 把整段超窗历史一次性塞进单个 `messages` 请求被上游 400 拒回（被包装成「Compaction could not produce a useful summary」），随后发送同样 400；行条提示「换更大模型」，而该引擎目录最大只有 1M —— 两条自救出路同时不存在。判据：**功能设计遗漏** —— 2026-10-23 只规划了「切后超窗行条提示」，漏了「行条指出的自救路径必须真实存在」。落地：
 > - **① 能力位（`src/shared/engines/manifest.ts` / 8 个 `*.manifest.ts` / `index.ts`）**：`EngineManifest.overflowCompactSupported` 编译期必填，仅 `omp` 为 `true`（`/compact` 可对超窗活跃上下文分片 / 降预算压缩），其余 7 引擎 `false`；`engineSupportsOverflowCompact()` 单一谓词。
@@ -37,6 +33,15 @@
 > - **行为口诀**：**「超窗能切，先看有没有活路：能分片压缩，或有更大模型；两样都没有，就回正文全留」**。
 >
 > 最后更新：2026-11-18（**切引擎原生超窗放行必须存在自救出路** —— 引擎能力位 + 目录最大可用窗口进预检 · 契约 469 修订 · 定向 371 例全绿，待用户实测）
+
+> 🆕 **2026-11-18 追加（Antigravity 自起续跑的配额/终态通知收尾与后台恢复承接 —— 配额伪装文本不再冒充正常完成 · 通知到达 1.5s 短确认窗 · 终态细节回落 stderr · 自起回合失败可自动切号并按原思考档「继续」，详见 [index.md](index.md) 同日条目与 [04-342](04-features/04-342-antigravity-acp-boundary.md) §21）**：实测事故（会话 `6da478d6`）—— 自起接续回合里工具已走完一步，下一步请求命中额度限制，agy 直接把 `⚠ Individual quota reached…` 当 assistant 文本经 ACP 吐出且不落盘终态 `PLANNER_RESPONSE`；静默窗到期按 `background` 收尾，界面显示完成、无 quota 错误也不自动切号。判据：**功能设计遗漏** —— 终态判据只覆盖用户 prompt 收尾，漏了自起/转录静默窗出口；恢复器也只在显式 prompt 时持有 attempt。落地：
+> - **① 收尾同源**：`antigravityContinuation.ts` 新增 `settleAntigravitySpontaneousTurnStop` / `hasAntigravitySpontaneousStopNotice` / `computeSelfResumedStopNoticeDelay`，quota → `antigravity-quota-exhausted` 错误、终态 → failure log 或 stderr 尾行解析、正常 → `background`；`finishTranscriptTurn` 与静默窗统一走该 helper。
+> - **② 短确认窗**：自起回合尾部已见配额/终态通知时静默窗压到 `min(quietMs, 1500ms)`，`SelfResumedQuietMonitor` 见 `hasStopNotice` 直接 settle，不再干等转录终态行。
+> - **③ 恢复承接**：`AntigravityRecovery` 以 `lastContext` 保留 `effort` / `unattendedAuto`，`turn.started` 无 attempt 时合成 `TURN_RETRY_TEXT` 重试；`antigravitySessionRecovery` 透出 `meta.effort` 且只对账号池引擎生效。
+> - **④ 失败锁存**：自起/转录回合起手清 `backgroundFailureLatched` 并保留 failure log mark，避免幽灵失败锁存与同帧日志漏读。
+> - **⑤ 验证**：定向 `npx vitest run` **3 文件 / 67 例全绿**；`npm run typecheck` 四段 + 全链静态门禁 exit 0；按契约 417 **未跑全量**。**待用户实测**。
+>
+> 最后更新：2026-11-18（**Antigravity 自起续跑配额/终态收尾与后台恢复承接** —— 配额伪装文本按错误收口 · 1.5s 短确认窗 · stderr 回落 · 自起失败自动切号续跑并继承 `effort` · 定向 67 例全绿，待用户实测）
 
 > 🆕 **2026-11-18 追加（今日用量小窗倒计时尾列加宽 —— 两位数小时 `18h16m` 不再压撞中列百分比 · 尾列 54→62px、中列 50→48px 并补 `gap-x-2` · 小窗 276→292px · 契约 599 修订（尾列按最长倒计时取值），详见 [index.md](index.md) 同日条目与 [04-16](04-features/04-16-usage-stats.md)「今日用量悬浮小窗接入 Antigravity 通道余量」）**：Kimi 周窗同时出现 `95%` 与 `⏱18h16m` 时，倒计时左端压到中列 `%` 右缘 —— 尾列 `54px` 只按 `2h15m` 量级规划。判据：**功能设计遗漏**，三列同轴未规划两位数小时文案。落地：`FLYOUT_QUOTA_GRID_CLS` 改 `grid grid-cols-[1fr_48px_62px] gap-x-2 items-center whitespace-nowrap` 并导出，单账号收拢列同步补 `gap-x-2`，小窗 `276px → 292px`；契约 599 同步改为 `[1fr_48px_62px] + gap-x-2`，并新增「尾列宽度按最长倒计时文案取值、严禁照短文案估算」与「共享网格类须导出常量供测试同源断言」；`UsageQuota.antigravity.test.tsx` 增补 `95%` + `18h16m` 与 5 行共享网格锚点。验证：定向 **1 文件 / 7 例全绿**；`npm run typecheck` 四段 + 全链静态门禁 exit 0（含 `contract-verify` 572 条）；按契约 417 **未跑全量**；**待用户实测**。
 >
