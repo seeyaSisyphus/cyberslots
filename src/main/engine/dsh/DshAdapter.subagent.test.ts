@@ -451,6 +451,7 @@ describe('dsh 子代理任务卡', () => {
     const id = 'child';
     const s = (tail: string): string => `Background subagent ${id} ${tail}`;
     expect(subagentSettlementStatus(s('finished and will do no further work unless you send it more.'))).toBe('completed');
+    expect(subagentSettlementStatus(s('finished. It cannot receive follow-up messages.'))).toBe('completed');
     expect(subagentSettlementStatus(s('was stopped before it finished.'))).toBe('canceled');
     expect(subagentSettlementStatus(s('ran out of room before it finished.'))).toBe('failed');
     expect(subagentSettlementStatus(s('failed before it finished.'))).toBe('failed');

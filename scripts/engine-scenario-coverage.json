@@ -22,26 +22,30 @@
     "pi"
   ],
   "summary": {
-    "covered": 80,
-    "n/a": 9,
-    "extra": 23,
+    "covered": 81,
+    "extra": 46,
+    "n/a": 7,
     "byEngine": {
       "claude": {
         "covered": 14,
-        "total": 14
+        "extra": 4,
+        "total": 18
       },
       "codex": {
         "covered": 13,
-        "total": 13
+        "extra": 4,
+        "total": 17
       },
       "kimi": {
         "covered": 14,
-        "total": 14
+        "extra": 2,
+        "total": 16
       },
       "omp": {
-        "covered": 13,
+        "covered": 14,
+        "extra": 3,
         "n/a": 1,
-        "total": 14
+        "total": 18
       },
       "dsh": {
         "covered": 14,
@@ -50,32 +54,101 @@
       },
       "antigravity": {
         "covered": 12,
+        "extra": 1,
         "n/a": 1,
-        "total": 13
+        "total": 14
       },
       "opencode": {
-        "extra": 14,
+        "extra": 18,
         "n/a": 1,
-        "total": 15
+        "total": 19
       },
       "pi": {
-        "n/a": 6,
-        "extra": 6,
-        "total": 12
+        "n/a": 4,
+        "extra": 11,
+        "total": 15
       }
     },
     "byDriverType": {
-      "adapter": 95,
+      "adapter": 119,
       "normalize-only": 0,
       "production-composition": 8,
-      "adapterEquivalent": 103
+      "adapterEquivalent": 127
     },
     "plannedScenarios": 0,
     "notRecordableScenarios": 1,
-    "driftEngines": 0,
+    "driftEngines": 2,
     "unregisteredDrift": 0
   },
-  "versionDrift": [],
+  "versionDrift": [
+    {
+      "engine": "claude",
+      "registered": true,
+      "versions": [
+        {
+          "engineVersion": "2.1.322",
+          "scenarios": [
+            "approval",
+            "background",
+            "basic-turn",
+            "cancel",
+            "compact",
+            "edit",
+            "plan",
+            "question",
+            "question-multi",
+            "resume",
+            "shell",
+            "shell-error",
+            "steer",
+            "subagent"
+          ]
+        },
+        {
+          "engineVersion": "2.1.326",
+          "scenarios": [
+            "capability-probe",
+            "question-free-text",
+            "steer-ack",
+            "steer-cancel"
+          ]
+        }
+      ]
+    },
+    {
+      "engine": "omp",
+      "registered": true,
+      "versions": [
+        {
+          "engineVersion": "18.22.0",
+          "scenarios": [
+            "capability-probe",
+            "question-free-text",
+            "todowrite"
+          ]
+        },
+        {
+          "engineVersion": "19.0.0",
+          "scenarios": [
+            "approval",
+            "background",
+            "basic-turn",
+            "cancel",
+            "compact",
+            "edit",
+            "question",
+            "question-choice-free-text",
+            "question-multi",
+            "resume",
+            "shell",
+            "shell-error",
+            "steer",
+            "subagent"
+          ]
+        }
+      ]
+    }
+  ],
   "planned": [],
   "notRecordable": [
     {
@@ -118,6 +191,14 @@
     },
     {
       "engine": "claude",
+      "scenario": "capability-probe",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "2.1.326"
+    },
+    {
+      "engine": "claude",
       "scenario": "compact",
       "status": "covered",
       "source": "recorded",
@@ -147,6 +228,14 @@
       "source": "recorded",
       "driverType": "adapter",
       "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "question-free-text",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "2.1.326"
     },
     {
       "engine": "claude",
@@ -187,6 +276,22 @@
       "source": "recorded",
       "driverType": "adapter",
       "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "steer-ack",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "2.1.326"
+    },
+    {
+      "engine": "claude",
+      "scenario": "steer-cancel",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "2.1.326"
     },
     {
       "engine": "claude",
@@ -222,6 +327,14 @@
     },
     {
       "engine": "codex",
+      "scenario": "capability-probe",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "0.169.0"
+    },
+    {
+      "engine": "codex",
       "scenario": "compact",
       "status": "covered",
       "source": "recorded",
@@ -248,6 +361,14 @@
       "engine": "codex",
       "scenario": "question",
       "status": "covered",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "0.169.0"
+    },
+    {
+      "engine": "codex",
+      "scenario": "question-free-text",
+      "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
       "engineVersion": "0.169.0"
@@ -286,8 +407,24 @@
     },
     {
       "engine": "codex",
+      "scenario": "skill-prompt",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "0.169.0"
+    },
+    {
+      "engine": "codex",
       "scenario": "steer",
       "status": "covered",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "0.169.0"
+    },
+    {
+      "engine": "codex",
+      "scenario": "steer-ack",
+      "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
       "engineVersion": "0.169.0"
@@ -334,6 +471,14 @@
     },
     {
       "engine": "kimi",
+      "scenario": "capability-probe",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "2.6.2"
+    },
+    {
+      "engine": "kimi",
       "scenario": "compact",
       "status": "covered",
       "source": "recorded",
@@ -360,6 +505,14 @@
       "engine": "kimi",
       "scenario": "question",
       "status": "covered",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "2.6.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "question-free-text",
+      "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
       "engineVersion": "2.6.2"
@@ -418,7 +571,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "18.22.0"
+      "engineVersion": "19.0.0"
     },
     {
       "engine": "omp",
@@ -426,7 +579,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "18.22.0"
+      "engineVersion": "19.0.0"
     },
     {
       "engine": "omp",
@@ -434,12 +587,20 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "production-composition",
-      "engineVersion": "18.22.0"
+      "engineVersion": "19.0.0"
     },
     {
       "engine": "omp",
       "scenario": "cancel",
       "status": "covered",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "19.0.0"
+    },
+    {
+      "engine": "omp",
+      "scenario": "capability-probe",
+      "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
       "engineVersion": "18.22.0"
@@ -450,7 +611,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "18.22.0"
+      "engineVersion": "19.0.0"
     },
     {
       "engine": "omp",
@@ -458,7 +619,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "18.22.0"
+      "engineVersion": "19.0.0"
     },
     {
       "engine": "omp",
@@ -472,6 +633,22 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
+      "engineVersion": "19.0.0"
+    },
+    {
+      "engine": "omp",
+      "scenario": "question-choice-free-text",
+      "status": "covered",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "19.0.0"
+    },
+    {
+      "engine": "omp",
+      "scenario": "question-free-text",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
       "engineVersion": "18.22.0"
     },
     {
@@ -480,7 +657,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "18.22.0"
+      "engineVersion": "19.0.0"
     },
     {
       "engine": "omp",
@@ -488,7 +665,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "18.22.0"
+      "engineVersion": "19.0.0"
     },
     {
       "engine": "omp",
@@ -496,7 +673,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "18.22.0"
+      "engineVersion": "19.0.0"
     },
     {
       "engine": "omp",
@@ -504,7 +681,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "18.22.0"
+      "engineVersion": "19.0.0"
     },
     {
       "engine": "omp",
@@ -512,12 +689,20 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "18.22.0"
+      "engineVersion": "19.0.0"
     },
     {
       "engine": "omp",
       "scenario": "subagent",
       "status": "covered",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "19.0.0"
+    },
+    {
+      "engine": "omp",
+      "scenario": "todowrite",
+      "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
       "engineVersion": "18.22.0"
@@ -528,7 +713,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -536,7 +721,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -544,7 +729,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -552,7 +737,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "production-composition",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -560,7 +745,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -568,7 +753,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -576,7 +761,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -584,7 +769,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -592,7 +777,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -600,7 +785,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -608,7 +793,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -616,7 +801,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -624,7 +809,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -632,7 +817,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -640,7 +825,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -648,7 +833,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "dsh",
@@ -656,7 +841,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "0.2.2-rc.3"
+      "engineVersion": "0.2.2-rc.5"
     },
     {
       "engine": "antigravity",
@@ -664,7 +849,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.5.8"
+      "engineVersion": "1.5.12"
     },
     {
       "engine": "antigravity",
@@ -672,7 +857,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.5.8"
+      "engineVersion": "1.5.12"
     },
     {
       "engine": "antigravity",
@@ -680,7 +865,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "production-composition",
-      "engineVersion": "1.5.8"
+      "engineVersion": "1.5.12"
     },
     {
       "engine": "antigravity",
@@ -688,7 +873,15 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.5.8"
+      "engineVersion": "1.5.12"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "capability-probe",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "1.5.12"
     },
     {
       "engine": "antigravity",
@@ -702,7 +895,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.5.8"
+      "engineVersion": "1.5.12"
     },
     {
       "engine": "antigravity",
@@ -710,7 +903,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.5.8"
+      "engineVersion": "1.5.12"
     },
     {
       "engine": "antigravity",
@@ -718,7 +911,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.5.8"
+      "engineVersion": "1.5.12"
     },
     {
       "engine": "antigravity",
@@ -726,7 +919,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.5.8"
+      "engineVersion": "1.5.12"
     },
     {
       "engine": "antigravity",
@@ -734,7 +927,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.5.8"
+      "engineVersion": "1.5.12"
     },
     {
       "engine": "antigravity",
@@ -742,7 +935,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.5.8"
+      "engineVersion": "1.5.12"
     },
     {
       "engine": "antigravity",
@@ -750,7 +943,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.5.8"
+      "engineVersion": "1.5.12"
     },
     {
       "engine": "antigravity",
@@ -758,7 +951,7 @@
       "status": "covered",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "1.5.8"
+      "engineVersion": "1.5.12"
     },
     {
       "engine": "opencode",
@@ -794,6 +987,14 @@
     },
     {
       "engine": "opencode",
+      "scenario": "capability-probe",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "2.3.0"
+    },
+    {
+      "engine": "opencode",
       "scenario": "compact",
       "status": "extra",
       "source": "recorded",
@@ -819,6 +1020,14 @@
     {
       "engine": "opencode",
       "scenario": "question",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "2.3.0"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "question-free-text",
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
@@ -864,6 +1073,22 @@
     },
     {
       "engine": "opencode",
+      "scenario": "steer-ack",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "2.3.0"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "steer-cancel",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "2.3.0"
+    },
+    {
+      "engine": "opencode",
       "scenario": "subagent",
       "status": "extra",
       "source": "recorded",
@@ -902,9 +1127,19 @@
     },
     {
       "engine": "pi",
+      "scenario": "capability-probe",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "1.5.2"
+    },
+    {
+      "engine": "pi",
       "scenario": "compact",
-      "status": "n/a",
-      "reason": "pi 的 compact 只按「可压缩的会话内容」判定，单轮长提示词不构成历史：实测单轮 70k / 120k token（335KB / 526KB 提示词）仍回「会话内容太少，无需压缩」，说明阈值看**多轮累积的对话历史**而非单条上下文占用；录制器只跑单轮 prompt，要触发需先有多轮真实会话（成本与稳定性都不可控）。"
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "1.5.2"
     },
     {
       "engine": "pi",
@@ -923,8 +1158,18 @@
     {
       "engine": "pi",
       "scenario": "question",
-      "status": "n/a",
-      "reason": "pi 的提问工具是 `ask`（走 extension_ui_request 的 select/confirm/input/editor），但非交互录制下模型即使被硬性要求也不调用（wire 里连 tool_execution_start 都没有），无法稳定触发。"
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "1.5.2"
+    },
+    {
+      "engine": "pi",
+      "scenario": "question-free-text",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "1.5.2"
     },
     {
       "engine": "pi",
@@ -947,6 +1192,14 @@
       "scenario": "shell-error",
       "status": "n/a",
       "reason": "pi 的 `tool_execution_end` 对非零退出回 `isError:false`（退出码只在 structuredContent 正文里，脱敏后不可判），状态机无法区分成功与失败；与 dsh/agy 同型，录只能产出弱证据。"
+    },
+    {
+      "engine": "pi",
+      "scenario": "skill-prompt",
+      "status": "extra",
+      "source": "recorded",
+      "driverType": "adapter",
+      "engineVersion": "1.5.2"
     },
     {
       "engine": "pi",

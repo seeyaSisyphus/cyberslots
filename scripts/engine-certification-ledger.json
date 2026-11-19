@@ -23,7 +23,7 @@
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",
       "anomalies": [],
-      "evidenceStatus": "live"
+      "evidenceStatus": "superseded"
     },
     {
       "engine": "claude",
@@ -270,7 +270,7 @@
         "filesSha256": "b5e4af777bd793dc1a6eedef722bb9d2062f5df670ee27d21cc3c89d9dc0ba21"
       },
       "rollbackCompatible": true,
-      "evidenceStatus": "live"
+      "evidenceStatus": "superseded"
     },
     {
       "engine": "kimi",
@@ -403,7 +403,7 @@
         "filesSha256": "4ab100f5d4d3932e3345423df59bdf2a47e0f77722fcb66f5a460b08d649d29e"
       },
       "rollbackCompatible": true,
-      "evidenceStatus": "live"
+      "evidenceStatus": "superseded"
     },
     {
       "engine": "kimi",
@@ -460,6 +460,113 @@
       },
       "rollbackCompatible": false,
       "evidenceStatus": "live"
+    },
+    {
+      "engine": "dsh",
+      "version": "0.2.2-rc.5",
+      "scenarios": [
+        "approval",
+        "assistant-stream-text",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "snapshot-projections",
+        "steer",
+        "subagent",
+        "tool-result-v4"
+      ],
+      "evidenceSha256": "d6d8d25ad7103d31bedb486838afa12f8bfe285f211814e52abf33d8039d663a",
+      "recordedAt": "2026-11-19T05:35:30.488Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: dsh 0.2.2-rc.3 -> 0.2.2-rc.5 逐条审阅 17 场景 wire diff：1) 新增 session/modelCatalog default.reasoningEffort 与 modelSelection.{next,lastUsed}.reasoningEffort，本端 parseModelSelection 早已消费该字段，属上游补齐；2) 移除 request/header.adapterDefaults.reasoningEffort，全仓 0 处消费，无适配盲区；3) command/run 增加 source，命令事件在 follow 快照 records[] 与实时 event 两种承载间漂移，两种形态解析器均已覆盖；4) edit 的 tool/result meta 与 cancel 的 source 差异来自模型工具序列波动，非协议变更；上游升级指南唯一影响本端的语义面是 DeepSeek 拒答码 CONTENT_REFUSED，已按 rc.5 契约透传结构化 errorCode 并按终态不盲目重试。 (approval:7, assistant-stream-text:1, background:1, basic-turn:13, cancel:5, compact:8, edit:5, plan:1, question:1, question-multi:1, resume:4, shell:1, shell-error:1, snapshot-projections:1, steer:1, subagent:1, tool-result-v4:1)"
+      ],
+      "revision": {
+        "gitHead": "7beb2583c3457d3c35a2e2baa7169671a5acc522",
+        "dirty": true,
+        "filesSha256": "3a35e7160716f77b243291f509dee9eca97592ff5d66473bed55f4b25897294f"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "omp",
+      "version": "19.0.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "46203b3932c1d356d78963b3cf6a0c37b990630edf9fd212f7067bdb8f1d6b67",
+      "recordedAt": "2026-11-19T09:40:06.591Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: S3审阅确认 omp 18.22.0->19.0.0 全部13场景真实录制与eval驱动(drive=ok)无适配器失明：1) get_state/get_available_models目录字段扩展与slowModeScope移除属provider目录演进；2) 流式消息新增thinkingSignature/partialArgs/streamIndex/responseId并替换textSignature/thoughtSignature属上游推理元数据演进；3) tools.intentTracing在RPC默认关闭致tool_execution_start.intent与arguments.i缺失，适配器已回退args/输出取标题；4) bash工具args新增timeout/cwd/pty/async/notify/name/ready与trace明细扩展；5) subagent新增tasks[].name且partialResult移除details.{op,jobs}、background新增session_settled与async-result明细，两通道均已被OmpTurnLifecycle/OmpSubagentCoordinator正常消费。 (basic-turn:310, edit:325, question:325, question-multi:325, cancel:298, approval:359, shell:359, shell-error:367, subagent:345, background:412, compact:302, resume:302, steer:302)"
+      ],
+      "revision": {
+        "gitHead": "7beb2583c3457d3c35a2e2baa7169671a5acc522",
+        "dirty": true,
+        "filesSha256": "392a2395b7e7cbfb555b13822145e01b182fff21d67081f662db6cbae3816c57"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "antigravity",
+      "version": "1.5.12",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "23bcb2ff749728f1d6086e7b7a7479c6bbbb018e92b64831ed83bcd2c926c29a",
+      "recordedAt": "2026-11-19T09:45:03.039Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: antigravity 1.5.8->1.5.12 Class A 升级逐条审阅 12 场景 wire diff：1) question/question-multi 出站 elicitation 应答不再携带空自由文本占位 q1_other/q2_other（本端伴生字段折叠修复）；2) edit/approval/shell-error/background/question/subagent 的工具入参可选键（Overwrite/IsDaemon/is_multi_select/Model）属模型调用可选参数方差，适配器均不依赖且 12 场景 eval 回放全为 drive=ok；3) user_message_chunk 不再回声首轮用户提示词（适配器仅消费其 SYSTEM_MESSAGE 后台/子代理通知，unclassifiedFrames=0）；4) edit 终态 diff.newText 去除尾随多余换行（对应 1.5.9 修复，仅值长度变化）。 (question:1, question-multi:2, shell-error:4)",
+        "accepted-review: 全部 12 场景（gemini-3.8-flash）probe 录制成功且 CS_SNAPSHOT=eval 真实 AntigravityAdapter 回放全为 drive=ok，零未分类帧、零解析错误，结构差异均为已知客户端修复与模型可选工具参数方差。"
+      ],
+      "revision": {
+        "gitHead": "7beb2583c3457d3c35a2e2baa7169671a5acc522",
+        "dirty": true,
+        "filesSha256": "7a5bb55df30c92a2cc7f28595f540d8388af5552ed8d9f65d207623d19fd17b3"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
     }
   ]
 }

@@ -36,12 +36,12 @@ import type { EngineId } from './types';
  * `test/engineCertification.snapshots.test.ts`。
  */
 export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
-  dsh: ['0.2.2-rc.3'],
+  dsh: ['0.2.2-rc.5'],
   kimi: ['2.6.2'],
-  omp: ['18.22.0'],
+  omp: ['19.0.0'],
   claude: ['2.1.322'],
   codex: ['0.169.0'],
-  antigravity: ['1.5.8'],
+  antigravity: ['1.5.12'],
   // pi：首个 T2 引擎认证 —— 1.5.2 有 `pi/basic-turn` 真机录制（probe 版本），
   // 回放走 `test/piSnapshot.replay.test.ts`（旧 1.4.0 legacy 夹具已被重录取代）。
   pi: ['1.5.2'],

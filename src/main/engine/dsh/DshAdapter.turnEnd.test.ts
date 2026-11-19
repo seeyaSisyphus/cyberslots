@@ -15,6 +15,7 @@ import type { PermissionMode } from '@shared/types';
 
 import { compatAudit } from '../compatAudit';
 import { DshAdapter } from './DshAdapter';
+import { decodeDshNormalizedEvent } from './dshWireDecoder';
 import { normalizeFollowItem, type DshNormalizedEvent } from './protocol';
 import { FakeDshHost, dshAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 const adapters: DshAdapter[] = [];
@@ -79,6 +80,49 @@ describe('dsh turn/end 原因映射', () => {
     const evt = turnEnd(2, { kind: 'forked' });
     expect(evt).toMatchObject({ kind: 'turnEnd', reason: 'forked' });
     expect(stopReason(adapter, evt!)).toBe('error');
+  });
+
+  it('CONTENT_REFUSED 透传结构化 errorCode 至事件流与解码器（v0.2.2-rc.3+ 安全拒答）', () => {
+    const evt = turnEnd(1, {
+      kind: 'error',
+      error: {
+        code: 'CONTENT_REFUSED',
+        message: 'DeepSeek refused to answer under its content safety review.',
+      },
+    });
+    expect(evt).toMatchObject({
+      kind: 'turnEnd',
+      reason: 'error',
+      errorCode: 'CONTENT_REFUSED',
+    });
+
+    const frames = decodeDshNormalizedEvent(evt!, { turnId: 1 });
+    expect(frames).toContainEqual({
+      kind: 'error',
+      turnId: 1,
+      source: 'provider',
+      code: 'CONTENT_REFUSED',
+      message: 'DeepSeek refused to answer under its content safety review.',
+    });
+
+    const events: unknown[] = [];
+    const adapter = new DshAdapter(
+      { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
+      new FakeDshHost(),
+      (e) => events.push(e),
+    );
+    adapters.push(adapter);
+    const seam = dshAdapterSeam(adapter);
+    seam.onEvent({ kind: 'turnStart', sessionId: 'ses1', turn: 1 });
+    seam.onEvent(evt!);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'error',
+        source: 'provider',
+        code: 'CONTENT_REFUSED',
+        message: 'DeepSeek refused to answer under its content safety review.',
+      }),
+    );
   });
 });
 

@@ -425,9 +425,11 @@ function normalizeTurnEnd(sessionId: string, data: Record<string, unknown>): Dsh
   const reason = isObj(data.reason) ? data.reason : {};
   const kind = strOr(reason.kind) ?? '';
   let errorMessage: string | undefined;
+  let errorCode: string | undefined;
   if (kind === 'error') {
     const failure = isObj(reason.error) ? reason.error : {};
     errorMessage = strOr(failure.message) ?? 'unknown engine error';
+    errorCode = strOr(failure.code);
   }
   const mapped: DshTurnEndReason =
     kind === 'completed' ||
@@ -439,7 +441,14 @@ function normalizeTurnEnd(sessionId: string, data: Record<string, unknown>): Dsh
     kind === 'forked'
       ? kind
       : 'unknown';
-  return { kind: 'turnEnd', sessionId, turn: numOr(data.turn) ?? 0, reason: mapped, errorMessage };
+  return {
+    kind: 'turnEnd',
+    sessionId,
+    turn: numOr(data.turn) ?? 0,
+    reason: mapped,
+    errorMessage,
+    ...(errorCode === undefined ? {} : { errorCode }),
+  };
 }
 
 function normalizeRetryScheduled(

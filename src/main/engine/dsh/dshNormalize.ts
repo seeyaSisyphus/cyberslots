@@ -174,6 +174,7 @@ function normalizeWireEvent(sessionId: string, event: unknown): DshNormalizedEve
 export function subagentSettlementStatus(summary: string): 'completed' | 'failed' | 'canceled' | 'unknown' {
   const s = summary.trim();
   if (s.endsWith('finished and will do no further work unless you send it more.')) return 'completed';
+  if (s.endsWith('finished. It cannot receive follow-up messages.')) return 'completed';
   if (s.endsWith('was stopped before it finished.')) return 'canceled';
   if (s.endsWith('ran out of room before it finished.')) return 'failed';
   if (s.endsWith('failed before it finished.') || s.endsWith('declined the task.')) return 'failed';

@@ -238,7 +238,14 @@ export function dispatchDshEvent(host: DshEventHost, evt: DshNormalizedEvent): v
       if (evt.turn && host.getEngineTurn() && evt.turn !== host.getEngineTurn()) return;
       if (evt.errorMessage) {
         host.flagTurnError();
-        host.applyIntent(decodeDshErrorFrame({ turnId: host.getTurnId(), source: 'provider', message: evt.errorMessage }));
+        host.applyIntent(
+          decodeDshErrorFrame({
+            turnId: host.getTurnId(),
+            source: 'provider',
+            message: evt.errorMessage,
+            ...(evt.errorCode === undefined ? {} : { code: evt.errorCode }),
+          }),
+        );
       }
       if (host.isSpontaneous()) {
         host.finishTurn(host.isCancelRequested() ? 'cancelled' : host.isTurnHadError() ? 'error' : 'background', 'task');

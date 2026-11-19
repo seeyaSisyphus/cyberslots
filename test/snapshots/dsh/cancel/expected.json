@@ -198,7 +198,7 @@
               }
             },
             "running": false,
-            "sessionId": "wire-mwjthtd1",
+            "sessionId": "wire-mwn3v71c",
             "updatedAt": "<ts>"
           }
         ],
@@ -267,7 +267,7 @@
               }
             },
             "running": false,
-            "sessionId": "wire-mwjthtd1",
+            "sessionId": "wire-mwn3v71c",
             "updatedAt": "<ts>"
           }
         ],
@@ -345,7 +345,7 @@
       "raw": {
         "args": [
           "<text:length=13>",
-          1794867047659
+          1795065866502
         ],
         "event": "api-session/activity",
         "type": "emit"
@@ -368,7 +368,7 @@
       "seq": 11,
       "sessionId": "<sessionId>",
       "sourceKind": "agent-instructions",
-      "text": "<text:length=8499>",
+      "text": "<text:length=8538>",
       "time": "<ts>"
     },
     {
@@ -377,7 +377,7 @@
       "seq": 12,
       "sessionId": "<sessionId>",
       "sourceKind": "runtime-context",
-      "text": "<text:length=1039>",
+      "text": "<text:length=1040>",
       "time": "<ts>"
     },
     {
@@ -408,7 +408,7 @@
       "time": "<ts>"
     },
     {
-      "attemptId": "wire-mwjthtd1:1",
+      "attemptId": "wire-mwn3v71c:1",
       "kind": "thinkingDelta",
       "sessionId": "<sessionId>",
       "text": "<text:length=3>"

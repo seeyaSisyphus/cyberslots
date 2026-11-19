@@ -233,6 +233,7 @@ export function decodeDshPermissionRequestFrame(input: {
   multiSelect?: boolean;
   body?: string;
   planReviewIntent?: boolean;
+  allowFreeText?: boolean;
 }): CanonicalFrame {
   return {
     kind: 'permission.request',
@@ -245,6 +246,7 @@ export function decodeDshPermissionRequestFrame(input: {
     ...(input.multiSelect !== undefined ? { multiSelect: input.multiSelect } : {}),
     ...(input.body !== undefined ? { body: input.body } : {}),
     ...(input.planReviewIntent !== undefined ? { planReviewIntent: input.planReviewIntent } : {}),
+    ...(input.allowFreeText !== undefined ? { allowFreeText: input.allowFreeText } : {}),
   };
 }
 
@@ -380,7 +382,14 @@ export function decodeDshNormalizedEvent(
     case 'turnEnd': {
       const out: CanonicalFrame[] = [];
       if (evt.errorMessage) {
-        out.push(decodeDshErrorFrame({ turnId, source: 'provider', message: evt.errorMessage }));
+        out.push(
+          decodeDshErrorFrame({
+            turnId,
+            source: 'provider',
+            message: evt.errorMessage,
+            ...(evt.errorCode === undefined ? {} : { code: evt.errorCode }),
+          }),
+        );
       }
       const stopReason =
         evt.reason === 'aborted' || evt.reason === 'interrupted'

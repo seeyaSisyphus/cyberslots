@@ -116,6 +116,7 @@ describe('dshNormalize', () => {
 
   it('subagentSettlementStatus / jobSettlementStatus / parseProjectionsResult / parseContextPressure', () => {
     expect(subagentSettlementStatus('Background subagent a finished and will do no further work unless you send it more.')).toBe('completed');
+    expect(subagentSettlementStatus('Background subagent a finished. It cannot receive follow-up messages.')).toBe('completed');
     expect(subagentSettlementStatus('Background subagent a was stopped before it finished.')).toBe('canceled');
     expect(subagentSettlementStatus('Background subagent a ran out of room before it finished.')).toBe('failed');
     expect(subagentSettlementStatus('unknown prose')).toBe('unknown');

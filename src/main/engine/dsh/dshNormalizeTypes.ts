@@ -86,7 +86,7 @@ export type DshNormalizedEvent =
       planProjection?: { active: boolean } | null;
     }
   | { kind: 'turnStart'; sessionId: string; turn: number; seq?: number; time?: number }
-  | { kind: 'turnEnd'; sessionId: string; turn: number; reason: DshTurnEndReason; errorMessage?: string; seq?: number; time?: number }
+  | { kind: 'turnEnd'; sessionId: string; turn: number; reason: DshTurnEndReason; errorMessage?: string; errorCode?: string; seq?: number; time?: number }
   | { kind: 'textDelta'; sessionId: string; text: string; attemptId?: string; seq?: number; time?: number }
   | { kind: 'thinkingDelta'; sessionId: string; text: string; attemptId?: string; seq?: number; time?: number }
   | { kind: 'assistantBaseline'; sessionId: string; attemptId?: string; text: string; thinking: string }
