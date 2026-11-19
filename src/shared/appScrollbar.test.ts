@@ -82,7 +82,7 @@ describe('appScrollbarCss — 应用滚动条样式表', () => {
   });
 
   it('显式墨色走字面量，缺省/非法墨色回落 CSS 变量再兜底 currentColor', () => {
-    expect(appScrollbarCss(SCROLLBAR_INK_ON_DARK_BACKGROUND)).toContain('#eceae3 14%');
+    expect(appScrollbarCss(SCROLLBAR_INK_ON_DARK_BACKGROUND)).toContain('#cecdc3 14%');
     expect(appScrollbarCss('#37352f')).toContain('#37352f 28%');
     expect(appScrollbarCss(null)).toContain('var(--cs-scrollbar-ink, currentColor)');
     expect(appScrollbarCss(undefined)).toContain('var(--cs-scrollbar-ink, currentColor)');

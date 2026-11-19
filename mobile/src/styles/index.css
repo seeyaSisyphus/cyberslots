@@ -39,9 +39,9 @@
   --bg-hover: #2c2a27;
   --bg-active: #363330;
   --bg-input: #211f1e;
-  --ink: #eceae3;
-  --ink-soft: #c6c2b8;
-  --ink-faint: #a09b92;
+  --ink: #cecdc3;
+  --ink-soft: #b0aca2;
+  --ink-faint: #969188;
   --line: #34312e;
   --accent: #d4a853;
   --accent-soft: #352e20;
@@ -325,6 +325,19 @@ body {
   font-weight: 650;
   color: var(--ink);
   line-height: 1.4;
+}
+
+/* 深色模式正文护眼降亮后，标题与加粗微提亮一档（#e4e2da），链接内加粗保持继承强调色 */
+[data-mode='dark'] .md-body h1,
+[data-mode='dark'] .md-body h2,
+[data-mode='dark'] .md-body h3,
+[data-mode='dark'] .md-body h4,
+[data-mode='dark'] .md-body strong {
+  color: #e4e2da;
+}
+
+[data-mode='dark'] .md-body a strong {
+  color: inherit;
 }
 .md-body h1 {
   font-size: 1.25em;

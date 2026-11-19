@@ -133,7 +133,7 @@ describe('字体系统与排版抗锯齿规范', () => {
     expect(bodyContent).not.toContain('subpixel-antialiased');
   });
 
-  it('深色模式双端墨色具备充足亮芯对比度（≥14:1）与均匀三级明度阶梯，且附属深色面同源', () => {
+  it('深色模式双端墨色采用护眼降亮 + 标题/粗体微提亮分层，具备清晰三级明度阶梯且附属深色面同源', () => {
     const desktopCss = readFileSync(resolve(__dirname, '../src/renderer/src/styles/index.css'), 'utf8');
     const mobileCss = readFileSync(resolve(__dirname, '../mobile/src/styles/index.css'), 'utf8');
 
@@ -145,27 +145,45 @@ describe('字体系统与排版抗锯齿规范', () => {
     expect(mobileDark['ink-soft']).toBe(desktopDark['ink-soft']);
     expect(mobileDark['ink-faint']).toBe(desktopDark['ink-faint']);
 
-    for (const dark of [desktopDark, mobileDark]) {
+    for (const [css, dark] of [
+      [desktopCss, desktopDark],
+      [mobileCss, mobileDark],
+    ] as const) {
       const inkCr = contrastRatio(dark['ink']!, dark['bg']!);
-      // 正文亮芯对比度拉升至 ≥14:1（根治旧 #cecdc3 11:1 在 1x 灰阶抗锯齿下缺亮芯发雾），且 ≤16.5:1 避免纯白眩光
-      expect(inkCr).toBeGreaterThanOrEqual(14);
-      expect(inkCr).toBeLessThanOrEqual(16.5);
+      // 正文主字 --ink 收敛在 VS Code Dark Modern 同级护眼区间（10.5~12.0:1，现 #cecdc3 ≈11.0:1），杜绝 #eceae3 14.6:1 近白扎眼
+      expect(inkCr).toBeGreaterThanOrEqual(10.5);
+      expect(inkCr).toBeLessThanOrEqual(12.0);
 
-      // 三级视觉阶梯在 CIELAB L* 上保持清晰真等距（根治旧 #cecdc3 / #bcb8af ΔL* 仅 7.4 的粘连）
+      // 三级视觉阶梯在 CIELAB L* 上保持清晰等距（ΔL*≥10 且两段差 ≤2，根治旧 #cecdc3 / #bcb8af ΔL* 仅 7.4 的粘连）
       const lInk = cieLightness(dark['ink']!);
       const lSoft = cieLightness(dark['ink-soft']!);
       const lFaint = cieLightness(dark['ink-faint']!);
       const deltaInkSoft = lInk - lSoft;
       const deltaSoftFaint = lSoft - lFaint;
-      expect(deltaInkSoft).toBeGreaterThanOrEqual(12);
-      expect(deltaSoftFaint).toBeGreaterThanOrEqual(12);
+      expect(deltaInkSoft).toBeGreaterThanOrEqual(10);
+      expect(deltaSoftFaint).toBeGreaterThanOrEqual(10);
       expect(Math.abs(deltaInkSoft - deltaSoftFaint)).toBeLessThanOrEqual(2);
 
-      // 占位符 ink-faint 在输入框守在 5.0~6.0:1，且在最亮深色底 --bg-active 上亦满足 WCAG AA ≥4.5:1
+      // 占位符 ink-faint 在输入框守在 5.0~6.0:1（远超 WCAG AA ≥4.5:1），且在最亮深色底 --bg-active 上 ≥4.0:1
       const faintInputCr = contrastRatio(dark['ink-faint']!, dark['bg-input']!);
       expect(faintInputCr).toBeGreaterThanOrEqual(5.0);
       expect(faintInputCr).toBeLessThanOrEqual(6.0);
-      expect(contrastRatio(dark['ink-faint']!, dark['bg-active']!)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(dark['ink-faint']!, dark['bg-active']!)).toBeGreaterThanOrEqual(4.0);
+
+      // 方案 B：深色模式 Markdown 标题（h1~h4）与重点加粗（strong）微提亮至 #e4e2da（对比度 ≈13.5:1，较正文提亮 ΔL*≥6），链接内 strong 继承强调色
+      const cleanCss = stripComments(css);
+      const mdStrongMatch = cleanCss.match(
+        /\[data-mode='dark'\]\s*\.md-body\s+h1[\s\S]*?\[data-mode='dark'\]\s*\.md-body\s+strong\s*\{([^}]+)\}/,
+      );
+      expect(mdStrongMatch).not.toBeNull();
+      const strongColorMatch = mdStrongMatch![1]!.match(/color\s*:\s*(#[0-9a-fA-F]{6})\s*;/);
+      expect(strongColorMatch).not.toBeNull();
+      const strongHex = strongColorMatch![1]!.toLowerCase();
+      expect(strongHex).toBe('#e4e2da');
+      expect(contrastRatio(strongHex, dark['bg']!)).toBeGreaterThanOrEqual(13.0);
+      expect(contrastRatio(strongHex, dark['bg']!)).toBeLessThanOrEqual(14.0);
+      expect(cieLightness(strongHex) - lInk).toBeGreaterThanOrEqual(6);
+      expect(cleanCss).toMatch(/\[data-mode='dark'\]\s*\.md-body\s+a\s+strong\s*\{\s*color\s*:\s*inherit\s*;\s*\}/);
     }
 
     // 附属深色面严格按各自 dark 分支块校验与桌面深色墨色同源
@@ -199,6 +217,6 @@ describe('字体系统与排版抗锯齿规范', () => {
     // 滚动条共享真源暗底墨色同源
     expect(SCROLLBAR_INK_ON_DARK_BACKGROUND.toLowerCase()).toBe(desktopDark['ink']);
     expect(SCROLLBAR_INK_PROBE.toLowerCase()).toContain(desktopDark['ink']!);
-    expect(SCROLLBAR_INK_PROBE.toLowerCase()).not.toContain('#cecdc3');
+    expect(SCROLLBAR_INK_PROBE.toLowerCase()).not.toContain('#eceae3');
   });
 });
