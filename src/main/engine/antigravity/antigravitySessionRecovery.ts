@@ -1,17 +1,23 @@
 import { antigravityAccountPoolSupported, type AntigravityAccountSlotId } from '@shared/antigravity';
 import type { SessionMeta } from '@shared/types';
 
-import type { AntigravityRecoveryPoolPort } from '../../providers/antigravity/ports';
+import type { AntigravityActiveSessionHint, AntigravityRecoveryPoolPort } from '../../providers/antigravity/ports';
 import { AntigravityRecovery } from './antigravityRecovery';
 
 export function createAntigravitySessionRecovery(deps: {
   accountPool: AntigravityRecoveryPoolPort;
   meta: (sessionId: string) => SessionMeta | undefined;
   enabled: (meta: SessionMeta) => boolean;
-  handover: (sessionId: string, slot: AntigravityAccountSlotId, replayOriginal: boolean) => Promise<void>;
+  handover: (
+    sessionId: string,
+    slot: AntigravityAccountSlotId,
+    replayOriginal: boolean,
+    options?: { activateSlot?: boolean; skipSeed?: boolean },
+  ) => Promise<void>;
   announce: (sessionId: string, text: string) => Promise<void>;
   resume: (sessionId: string, text: string, attachments: string[] | undefined, effort: string | undefined) => Promise<void>;
   resumeGoal: (sessionId: string, objective: string, attachments: string[] | undefined) => Promise<void>;
+  activeSessions?: () => readonly AntigravityActiveSessionHint[];
 }): AntigravityRecovery {
   return new AntigravityRecovery({
     session: (sessionId) => {
@@ -30,6 +36,16 @@ export function createAntigravitySessionRecovery(deps: {
     },
     multiAccountSupported: () => deps.accountPool.multiAccountSupported(),
     findFailover: (slot, modelId, context) => deps.accountPool.findFailover(slot, modelId, context),
+    ...(deps.accountPool.pickPreTurnFailover
+      ? { pickPreTurnFailover: (current, modelId, context) => deps.accountPool.pickPreTurnFailover!(current, modelId, context) }
+      : {}),
+    ...(deps.accountPool.markSlotChannelHealthy
+      ? { markSlotChannelHealthy: (slot, modelId) => deps.accountPool.markSlotChannelHealthy!(slot, modelId) }
+      : {}),
+    ...(deps.accountPool.noteQuotaSuspect
+      ? { noteQuotaSuspect: (slot, modelId) => deps.accountPool.noteQuotaSuspect!(slot, modelId) }
+      : {}),
+    ...(deps.activeSessions ? { activeSessions: deps.activeSessions } : {}),
     ...(deps.accountPool.hasSlot ? { hasSlot: (slot) => deps.accountPool.hasSlot!(slot) } : {}),
     ...(deps.accountPool.isLoggedOut ? { isLoggedOut: (slot) => deps.accountPool.isLoggedOut!(slot) } : {}),
     ...(deps.accountPool.isSlotUsable ? { isSlotUsable: (slot) => deps.accountPool.isSlotUsable!(slot) } : {}),
@@ -47,7 +63,7 @@ export function createAntigravitySessionRecovery(deps: {
     activateSlot: (slot) => {
       deps.accountPool.activateSlot(slot);
     },
-    handover: (sessionId, slot, replayOriginal) => deps.handover(sessionId, slot, replayOriginal),
+    handover: (sessionId, slot, replayOriginal, options) => deps.handover(sessionId, slot, replayOriginal, options),
     announce: deps.announce,
     resume: deps.resume,
     resumeGoal: deps.resumeGoal,
