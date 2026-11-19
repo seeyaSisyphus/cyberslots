@@ -2510,8 +2510,7 @@
         "src/main/xagent/ChildRunner.ts",
         "src/main/engine/SessionManager.ts"
       ]
-    }
-,
+    },
     "623": {
       "kind": "visual",
       "verify": [
@@ -2533,6 +2532,23 @@
         "src/main/ipc/engine.ipc.ts",
         "src/main/remote/rpcSessionRoutes.ts",
         "src/renderer/src/components/composer/ComposerAccountSlot.tsx"
+      ]
+    },
+    "626": {
+      "kind": "process",
+      "verify": [
+        "scripts/arch-hub-guard.mjs",
+        "scripts/baseline-ratchet-guard.mjs",
+        "scripts/git-hooks/commit-msg.mjs",
+        "scripts/land.mjs"
+      ],
+      "owner": [
+        "scripts/lib/baselineDiff.mjs",
+        "scripts/lib/gitTrailers.mjs",
+        "src/shared/types.ts",
+        "src/main/ipc.ts",
+        "src/main/remote/rpcHandler.ts",
+        "src/main/app/sessionPort.ts"
       ]
     }
   }
