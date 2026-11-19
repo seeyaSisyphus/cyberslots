@@ -3,6 +3,35 @@
   "description": "接缝路径表（7 大跨模块接缝包）：修改命中接缝触发包时，run-seam-tests.mjs / land.mjs 自动强制跑对应内存级契约与场景回归，避免跨层静默回归。",
   "packs": [
     {
+      "id": "engine-pipeline-conformance",
+      "description": "统一引擎管线、适配器/方言、显式会话端口与引擎注册改动触发 P3/P4 跨引擎一致性套件及旁路/边界守卫",
+      "patterns": [
+        "src/main/engine/ir/**",
+        "src/main/engine/*/*Adapter.ts",
+        "src/main/engine/*/*WireDecoder.ts",
+        "src/main/engine/*/dialect/**",
+        "src/main/engine/*/dialect.ts",
+        "src/main/engine/*/dialectInbound.ts",
+        "src/main/app/sessionPort.ts",
+        "src/shared/engines/**"
+      ],
+      "vitest": [
+        "test/conformance/p3.slotIsolation.conformance.test.ts",
+        "test/conformance/p3.epochStaleIsolation.conformance.test.ts",
+        "test/conformance/p3.backgroundDrainSettle.conformance.test.ts",
+        "test/conformance/p3.usageRollup.conformance.test.ts",
+        "test/conformance/p3.elicitationShapes.conformance.test.ts",
+        "test/conformance/p3.planDocumentHandover.conformance.test.ts",
+        "test/conformance/p4.virtualEngineExtensibility.conformance.test.ts",
+        "src/main/engine/ir/dialectInboundAllEngines.test.ts"
+      ],
+      "scripts": [
+        "scripts/engine-lifecycle-bypass-guard.mjs",
+        "scripts/arch-hub-guard.mjs",
+        "scripts/check-deps.mjs"
+      ]
+    },
+    {
       "id": "engine-ir-lifecycle-session-shared",
       "description": "引擎 IR / 生命周期 / 会话协调 / 共享消息折叠改动手顺追加回放 + conformance + 跨端 parity",
       "patterns": [
@@ -21,9 +50,13 @@
         "test/conformance",
         "test/transcriptCrossEnd.parity.test.tsx",
         "test/streamKernel.imports.test.ts",
-        "test/engineCapabilityEmitParity.test.ts"
+        "test/engineCapabilityEmitParity.test.ts",
+        "src/main/engine/ir/hostControlKernel.model.test.ts",
+        "src/main/engine/ir/protocolProfile.test.ts"
       ],
-      "scripts": []
+      "scripts": [
+        "scripts/engine-lifecycle-bypass-guard.mjs"
+      ]
     },
     {
       "id": "remote-ipc-rpc-parity",
@@ -36,6 +69,8 @@
         "src/main/ipc.ts",
         "src/main/ipc/**",
         "src/main/remote/**",
+        "src/shared/types.ts",
+        "src/shared/domain/**",
         "mobile/src/rpc/**"
       ],
       "vitest": [
@@ -44,7 +79,8 @@
       ],
       "scripts": [
         "scripts/rpc-wire-parity-guard.mjs",
-        "scripts/ipc-surface-parity-guard.mjs"
+        "scripts/ipc-surface-parity-guard.mjs",
+        "scripts/arch-hub-guard.mjs"
       ]
     },
     {
@@ -55,7 +91,8 @@
         "src/main/engine/session/**",
         "src/main/engine/plugins/**",
         "src/main/engine/engineRegistry.ts",
-        "src/main/app/domainEventBus.ts"
+        "src/main/app/domainEventBus.ts",
+        "src/main/app/sessionPort.ts"
       ],
       "vitest": [
         "src/main/engine/SessionManager.contract448.test.ts",
@@ -65,10 +102,14 @@
         "src/main/engine/session/sessionCoordinators.unit.test.ts",
         "src/main/engine/session/sessionQueueCoordinator.auditFixes.test.ts",
         "src/main/engine/session/commandCausality.test.ts",
+        "src/main/engine/session/sessionHandshakeMachine.test.ts",
+        "src/main/engine/SessionManager.startResetRace.test.ts",
+        "src/main/engine/SessionManager.towerSnapshot.test.ts",
         "src/main/engine/adapterConstruction.guard.test.ts"
       ],
       "scripts": [
-        "scripts/check-deps.mjs"
+        "scripts/check-deps.mjs",
+        "scripts/arch-hub-guard.mjs"
       ]
     },
     {
@@ -206,7 +247,10 @@
         "mobile/src/components/RaceAuditCard.test.tsx",
         "test/parity/raceViewModelCrossEnd.test.ts"
       ],
-      "scripts": []
+      "scripts": [
+        "scripts/check-reuse.mjs",
+        "scripts/check-deps.mjs"
+      ]
     },
     {
       "id": "top-rails-composer",

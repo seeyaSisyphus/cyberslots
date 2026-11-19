@@ -126,6 +126,16 @@ function runSelftest() {
   if (!planSeamExecution(['src/shared/topRailsRegistry.ts'], config).matched.some((p) => p.id === 'top-rails-composer')) {
     throw new Error('[check:seam --selftest] 修改 src/shared/topRailsRegistry.ts 未命中 top-rails-composer');
   }
+  const adapterPlan = planSeamExecution(['src/main/engine/claude/ClaudeAdapter.ts'], config);
+  if (!adapterPlan.matched.some((p) => p.id === 'engine-pipeline-conformance')) {
+    throw new Error('[check:seam --selftest] 修改 ClaudeAdapter.ts 未命中 engine-pipeline-conformance');
+  }
+  const portPlan = planSeamExecution(['src/main/app/sessionPort.ts'], config);
+  for (const id of ['session-coordinators', 'engine-pipeline-conformance']) {
+    if (!portPlan.matched.some((p) => p.id === id)) {
+      throw new Error(`[check:seam --selftest] 修改 sessionPort.ts 未同时命中 ${id}`);
+    }
+  }
 
   // 2) 反例（BP-PROC-005）：指向不存在的测试文件必须 fail-closed 报错
   let missingThrew = false;
