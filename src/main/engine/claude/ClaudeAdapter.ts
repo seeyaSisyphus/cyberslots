@@ -338,9 +338,9 @@ export class ClaudeAdapter
       cancelOpenMonitorCards: (onCleanIds) => this.workflows.cancelOpenMonitorCards(onCleanIds),
       countAliveMonitors: () => this.workflows.countAliveMonitors(),
       emitBackgroundStatus: (status) => this.kernel.applyIntent({ kind: 'background.status', ...status }),
-      backgroundProfile: opts.protocolProfile?.background,
-      usageProfile: opts.protocolProfile?.usage,
-      subagentCardProfile: opts.protocolProfile?.subagentCard,
+      backgroundProfile: this.pipeline.profile.background,
+      usageProfile: this.pipeline.profile.usage,
+      subagentCardProfile: this.pipeline.profile.subagentCard,
       finishTurn: (stopReason, startedAt, usage, durationMs, emitIdle) =>
         this.finishTurn(stopReason, startedAt, usage, durationMs, emitIdle),
     });
@@ -379,7 +379,7 @@ export class ClaudeAdapter
       pauseTurnWatchdog: () => this.pauseTurnWatchdog(),
       resumeTurnWatchdog: () => this.resumeTurnWatchdog(),
       onGoalProposalApproved: () => this.goalRuntime.onGoalProposalApproved(),
-      ...(opts.protocolProfile?.question ? { questionProfile: opts.protocolProfile.question } : {}),
+      questionProfile: this.pipeline.profile.question,
     });
 
     this.goalRuntime = new ClaudeGoalRuntime(
@@ -428,8 +428,8 @@ export class ClaudeAdapter
     this.systemRouter = new ClaudeSystemRouter({
       emitFrame: (frame) => this.kernel.applyIntent(frame),
       toolCards: this.toolCards,
-      ...(opts.protocolProfile?.compaction ? { compactionProfile: opts.protocolProfile.compaction } : {}),
-      ...(opts.protocolProfile?.retry ? { retryProfile: opts.protocolProfile.retry } : {}),
+      ...(this.pipeline.profile.compaction ? { compactionProfile: this.pipeline.profile.compaction } : {}),
+      ...(this.pipeline.profile.retry ? { retryProfile: this.pipeline.profile.retry } : {}),
       agentInit: this.agentInit,
       controlPlane: this.controlPlane,
       goalRuntime: this.goalRuntime,
@@ -463,7 +463,7 @@ export class ClaudeAdapter
       {
         kernel: this.kernel,
         turnSettlement: this.turnSettlement,
-        usageProfile: opts.protocolProfile?.usage,
+        usageProfile: this.pipeline.profile.usage,
         toolCards: this.toolCards,
         subagents: this.subagents,
         workflows: this.workflows,
