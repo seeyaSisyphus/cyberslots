@@ -163,6 +163,8 @@
 
 ## 本对话新增 / 完善的内置浏览器能力（弹出窗「激活窗口」唤回前台与落位校验加固 · 顶部自绘手柄可达硬契约，2026-09-17）
 
+> **2026-11-19 演进**：`bringToFront` 时序已由「`show` → `restore` → `focus` 同步三连」改为「`restore` → `show` → `moveTop` → `focus`」并为真实 WM 的异步 restore 补一拍；「激活窗口」按钮与主窗任一程序化打开/导航入口共用同一 `revealPoppedWindow` 收口（详见文末 2026-11-19 小节）。
+
 用户在实际使用内置浏览器弹出窗口时反馈两项核心体验与可用性阻断：① 弹出的独立窗口在开窗过多被掩盖或最小化后，无法在主界面快速找回；② 点击弹出时偶尔顶边弹到视窗外，导致整条自绘拖拽条与系统控制钮悬空，窗口彻底无法移动或关闭。经复现排查，二者分别属于**交互闭环功能设计遗漏**与**无边框窗口几何落位校验缺陷**。全面实施「**弹出窗双向激活与拖拽手柄可达硬契约**」收口并对齐主窗口：
 
 - **弹出占位态「激活窗口」按钮闭环（`src/renderer/src/components/WebBrowserPanel.tsx` / `src/main/webbrowser/WebBrowserService.ts` / `src/shared/ipc.ts` / `src/preload/index.ts`）**：
@@ -476,4 +478,18 @@ SGVsbG8gd29ybGQ…
 - **原样保留**：8px 底部外反圆角与工具栏同色一体的物理形态、未激活页签 14px 细分割线及 `:has()` 隐退、关闭按钮渐进显隐、36px 页签条 + 38px 工具栏几何与 WCO 双侧让位公式（`wcoSafeArea.test.ts` 继续钉住）。
 
 **验证**：`npm run typecheck`（node / web / mobile / tests 四配置 + `hooks-guard` / `airspace-guard` / `ui-guard` / `arch-budget` 等静态守卫）全绿；定向 `npx vitest run src/renderer/src/styles/wcoSafeArea.test.ts src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx src/renderer/src/components/WebBrowserPanel.airspace.test.tsx src/main/webbrowser/popupPlacement.test.ts` → **4 文件 / 152 例全绿**（`#tabs` 双侧让位公式、弹窗聚焦与 airspace 上报均未受影响）；`node scripts/scope-guard.mjs --check --scope .dev/scope-browser-tab.json` 通过（本任务仅两文件）；按契约 417 **未跑全量**。**待用户实测**：弹出窗与内嵌面板各开 ≥2 个页签，切纯白 / 米色 / 暗色三主题 —— 金色顶边应消失，活动页签以中性卡片浮起、底部与工具栏无缝一体，左侧会话胶囊不再被同色金顶边抢视线；未激活页签的细分割线与悬停胶囊照旧。
+
+## 内置浏览器弹出态下主窗任一入口打开/导航自动唤回最前（2026-11-19）
+
+**背景与判据（功能设计遗漏补齐 / 同一交互多入口收口）**：用户反馈「内置浏览器弹出后最小化了，我点击对话里的链接，链接是用内置浏览器打开的，但是内置浏览器没有弹到最前端」。排查确认：弹出态唤回此前只规划了主窗占位面板的「激活窗口」按钮这一条入口；对话链接 / 终端 URL / 网页通知走 `webOpen`、主面板地址栏走 `webNavigate`，两条程序化通道在组已存在时只做导航与 `pushState`，从未把已最小化 / 被遮挡的独立窗唤回；同时 `bringToFront` 以 `show → restore → focus` 同步三连执行，真实 OS 窗口管理器（X11 / Win32）的 restore 异步完成，过早的 focus 会被 WM 吞掉。属**功能设计遗漏**（同一交互的多条入口只规划了一条），按「主窗任一入口打开/导航都要唤回弹出窗」收口。
+
+**落地实现**：
+
+- **程序化入口统一唤回（`src/main/webbrowser/WebBrowserService.ts`）**：`open()` 命中已有组时，导航后调用新增私有 `revealPoppedWindow(g)`；`navigate()` 在 `g.popped` 且弹窗缺失 / 已销毁 / 最小化 / 不可见 / 未聚焦时同样唤回。`revealPoppedWindow` 对存活弹窗执行 `bringToFront`，弹窗已意外销毁则 `popIn(g, true)` 回嵌自愈；「激活窗口」按钮的 `popupFocus()` 改为复用同一入口，不再各写一份。
+- **`bringToFront` 时序与异步二拍**：最小化时先 `restore()`、再按需 `show()`、最后 `moveTop()` + `focus()`；同时挂一次性 `restore` 监听，待 WM 真正解除最小化后补一拍置顶聚焦（若 `restore()` 同步已完成则立即执行、不重复），`closed` 事件与 1s 超时负责清理监听，不留悬挂。
+- **恢复即重排视图 bounds**：弹窗 `restore` 事件触发 `fit()`，重放 `WebContentsView` bounds —— 隐藏期间 `applyViewport` 因 0×0 早退，不重放会留下错位或空白页面。
+- **渲染层弹出态不再展开占位面板（`src/renderer/src/store/chatStoreWebActions.ts`）**：`webOpenInPanel` 先读 `webViews[sessionId]?.popped`：已弹出则保持主窗右侧面板与侧栏不动，只调 `webOpen` 唤起弹窗；若 `webOpen` 期间 `popped` 落回 `false`（主进程异常回嵌），再兜底展开面板承接回嵌视图。
+- **覆盖范围**：对话 Markdown 链接（`ask` 选「内置浏览器」/ `internal` 直开）、终端链接、网页通知、主面板地址栏手动导航、「激活窗口」按钮；内嵌态行为不变。
+
+**测试**：`src/main/webbrowser/webPopupBringToFront.test.ts` **8 例**（最小化后 `open()` 恢复并置顶聚焦、隐藏 + 最小化时空 URL 打开、仅被遮挡不误调 `restore`、`navigate()` 唤回且已聚焦不重复、异步 `restore` 补拍、`popupFocus()` 复用、销毁回嵌自愈、主窗唤起）；`src/renderer/src/store/chatStore.webOpenPopped.test.ts` **3 例**（内嵌态展开面板、弹出态不展开、异常回嵌兜底）。复跑 `npx vitest run src/main/webbrowser/webPopupBringToFront.test.ts src/renderer/src/store/chatStore.webOpenPopped.test.ts` → **11 例全绿**；`npx vitest run --dir src/main/webbrowser` → **37 文件 / 588 例全绿**；修复完成时 `npm run typecheck` 四段 + 全链静态门禁 exit 0；`npx oxlint`（本对话 4 文件）0 问题。真机 Electron（Linux X11/xfwm4）探针覆盖最小化 / 被遮挡 / 最大化后最小化三种前置态，打开链接后弹窗均 `isMinimized=false`、`isFocused=true`、栈序位于主窗之上且 URL 正常加载。按契约 417 **未跑全量**。**待用户实测**：弹出独立窗并最小化 → 回主窗点对话网页链接 → 独立窗恢复、置顶聚焦并加载目标页；主窗保持「已弹出」占位；终端链接 / 网页通知 / 地址栏导航同样唤回。
 

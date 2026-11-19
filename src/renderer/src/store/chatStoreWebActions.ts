@@ -36,10 +36,17 @@ export type ChatWebActions = Pick<
 
 export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebActions {
   return {
-    webOpenInPanel(sessionId, url, expand) {
-      get().setRightPanel(sessionId, { open: true, activeTab: 'web' });
-      if (expand && !get().dockFocus) get().toggleDockFocus();
-      return window.cyberslots.webOpen(sessionId, url);
+    async webOpenInPanel(sessionId, url, expand) {
+      // 已弹出为独立窗口时不再展开主窗「已弹出」占位面板或折叠侧栏；若主进程
+      // 因弹窗意外失效已回嵌，则兜底展开面板以承接回嵌视图。
+      const openPanel = (): void => {
+        get().setRightPanel(sessionId, { open: true, activeTab: 'web' });
+        if (expand && !get().dockFocus) get().toggleDockFocus();
+      };
+      const wasPopped = !!get().webViews[sessionId]?.popped;
+      if (!wasPopped) openPanel();
+      await window.cyberslots.webOpen(sessionId, url);
+      if (wasPopped && !get().webViews[sessionId]?.popped) openPanel();
     },
 
     consumeWebDebugDrawerRequest(sessionId) {

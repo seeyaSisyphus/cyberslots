@@ -825,6 +825,7 @@ export class WebBrowserService {
     if (existing) {
       // 程序化打开（聊天链接 / 终端 URL / 通知）：严格归一化，不享受地址栏的裸路径放宽。
       if (url) this.navigateExisting(existing, url);
+      this.revealPoppedWindow(existing);
       this.pushState(existing);
       return;
     }
@@ -848,6 +849,9 @@ export class WebBrowserService {
     const tab = this.activeTab(g);
     if (tab.dead || tab.frozen) return;
     this.loadTabUrl(g, tab, url, true);
+    if (g.popped && (!g.popup || g.popup.isDestroyed() || g.popup.isMinimized() || !g.popup.isVisible() || !g.popup.isFocused())) {
+      this.revealPoppedWindow(g);
+    }
   }
 
   /** 程序化 URL 导航（非地址栏）：严格只认显式协议。 */
@@ -988,12 +992,51 @@ export class WebBrowserService {
     return next;
   }
 
-  /** 把窗口唤回前台：隐藏先 show、最小化先 restore，再 focus。 */
+  /** 把窗口唤回前台：最小化先 restore、隐藏再 show，最后置顶并 focus（兼容异步 WM restore）。 */
   private bringToFront(win: BrowserWindow): void {
     if (win.isDestroyed()) return;
+    const raise = (): void => {
+      if (win.isDestroyed()) return;
+      if (typeof win.moveTop === 'function') win.moveTop();
+      win.focus();
+    };
+    if (win.isMinimized()) {
+      let restoredSync = true;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = (): void => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        win.off('restore', onRestore);
+        win.off('closed', cleanup);
+      };
+      // 真实 OS 窗口管理器（X11/Win32）的 restore 异步完成：同步阶段窗口可能尚未
+      // 解除最小化/映射，提前调的 moveTop/focus 易被 WM 吞掉；待 restore 完成再补一拍。
+      const onRestore = (): void => {
+        cleanup();
+        if (!restoredSync) raise();
+      };
+      win.once('restore', onRestore);
+      win.once('closed', cleanup);
+      timer = setTimeout(cleanup, 1000);
+      timer.unref?.();
+      win.restore();
+      restoredSync = false;
+      if (!win.isVisible()) win.show();
+      raise();
+      return;
+    }
     if (!win.isVisible()) win.show();
-    if (win.isMinimized()) win.restore();
-    win.focus();
+    raise();
+  }
+
+  /** 弹出态下从主窗发起打开/导航时把独立窗口唤回最前；若独立窗已意外失效则回嵌自愈。 */
+  private revealPoppedWindow(g: WebGroup): void {
+    if (!g.popped) return;
+    if (g.popup && !g.popup.isDestroyed()) {
+      this.bringToFront(g.popup);
+      log.info('web.pop', 'popup brought to front', { sessionId: g.sessionId });
+      return;
+    }
+    this.popIn(g, true);
   }
 
   /** 把主窗唤回前台：popup 回嵌 / 发送报错确认框需要用户在主窗操作。 */
@@ -1003,12 +1046,10 @@ export class WebBrowserService {
 
   /** 弹出窗「激活窗口」（V1.5 §3.3）：把独立窗口唤回前台 —— 开窗太多或已被
    *  最小化时，主窗面板给一个确定性的找回入口，不必去任务栏翻。
-   *  未弹出 / 窗口已销毁静默 no-op（按钮侧靠 popped 禁用，这里兜底）。 */
+   *  未弹出静默 no-op；若弹出窗意外失效则同步回嵌自愈。 */
   popupFocus(sessionId: string): void {
-    const popup = this.groups.get(sessionId)?.popup;
-    if (!popup || popup.isDestroyed()) return;
-    this.bringToFront(popup);
-    log.info('web.pop', 'popup brought to front', { sessionId });
+    const g = this.groups.get(sessionId);
+    if (g) this.revealPoppedWindow(g);
   }
 
   /** 激活主窗并定位到指定会话（popup 顶部会话微胶囊点击）。 */
@@ -1188,6 +1229,7 @@ export class WebBrowserService {
     popup.webContents.once('did-finish-load', attachAndShow);
     setTimeout(attachAndShow, 800);
     popup.on('resize', () => { fit(); this.savePopupBounds(popup); });
+    popup.on('restore', fit);
     popup.on('move', () => this.savePopupBounds(popup));
     // 用户点 X 关 popup = 回嵌 dock（不销毁页面）；destroy() 不触发 close（destroyGroup 路径）
     popup.on('close', () => this.popIn(g, true));

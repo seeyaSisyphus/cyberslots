@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-19 追加（内置浏览器弹出态下主窗任一入口打开/导航自动唤回最前 —— `open`/`navigate` 统一 `revealPoppedWindow` · restore→show→moveTop→focus 与异步二拍 · restore 重放 view bounds · 弹出态不再展开占位面板，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-40-builtin-browser-panel.md](04-features/04-40-builtin-browser-panel.md) 同日条目）**：用户反馈「内置浏览器弹出后最小化了，我点击对话里的链接，链接是用内置浏览器打开的，但是内置浏览器没有弹到最前端」。判据：**功能设计遗漏补齐** —— 弹出态唤回此前只规划了主窗占位面板「激活窗口」一条入口；对话链接 / 终端 URL / 通知走 `webOpen`、地址栏走 `webNavigate`，组已存在时只导航不唤回；`bringToFront` 的 `show → restore → focus` 同步三连也压不住真实 WM 异步 restore。落地：
+> - **① 主进程统一唤回（`src/main/webbrowser/WebBrowserService.ts`）** —— `open()` 命中已有组、`navigate()` 遇弹出且最小化/隐藏/失焦时统一走新增 `revealPoppedWindow()`；弹窗失效则 `popIn` 回嵌自愈，`popupFocus()` 复用同一入口。
+> - **② 时序加固** —— 先 `restore()` 再按需 `show()`，`moveTop()` + `focus()` 收尾；挂一次性 `restore` 监听在 WM 恢复落地后补一拍（同步已完成不重复），`closed` + 1s 超时清理；弹窗 `restore` 时 `fit()` 重放 view bounds。
+> - **③ 渲染层（`src/renderer/src/store/chatStoreWebActions.ts`）** —— 弹出态 `webOpenInPanel` 不再展开主窗占位面板或折叠侧栏；仅当 `webOpen` 期间 `popped` 落回 `false` 时兜底展开。
+> - **④ 验证** —— 定向 `npx vitest run src/main/webbrowser/webPopupBringToFront.test.ts src/renderer/src/store/chatStore.webOpenPopped.test.ts` **11 例全绿**；`npx vitest run --dir src/main/webbrowser` **37 文件 / 588 例全绿**；修复完成时 `npm run typecheck` 四段 + 全链静态门禁 exit 0；真机 Electron 探针三种前置态（最小化 / 遮挡 / 最大化后最小化）均恢复置顶聚焦并正常加载。按契约 417 **未跑全量**。**待用户实测**：弹出并最小化 → 点对话链接 → 独立窗恢复置顶聚焦、加载目标页，主窗保持占位。
+> - **行为口诀**：**「弹出态下谁打开链接谁唤回；restore 是异步的，置顶要等它落地再补一拍」**。
+>
+> 最后更新：2026-11-19（**内置浏览器弹出态主窗任一入口打开/导航自动唤回最前** —— `open`/`navigate` 统一 `revealPoppedWindow` · restore→show→moveTop→focus 异步二拍 · restore 重放 view bounds · 弹出态不再展开占位面板，定向 11 例全绿，待用户实测）
+
 > 🆕 **2026-11-19 追加（移动端后台任务行条子代理行不再外露实时执行过程 —— 展开项第二行按类别分流 · 子代理只留身份与耗时 · 命令/Monitor 进度摘要不变，功能设计收口，详见 [index.md](index.md) 与 [04-features/04-326-cross-engine-background-task-rail-and-monitor.md](04-features/04-326-cross-engine-background-task-rail-and-monitor.md) 同日条目）**：用户提交计划「后台任务 rail，subagent 行里不需要显示实时执行过程」，并附手机端截图 —— 展开的后台任务列表里，子代理行第二行在实时跳 `thinking` / `tool:Grep`。判据：**功能设计收口** —— 展开列表的信息分层只按「有 `progressText` 就外露」一种形态规划，未按类别区分：子代理的实时过程（思考态 / 正在调用的工具）在正文子代理任务卡与过程流里已完整承载，行条再跟随一遍既重复信息又让输入框上方持续跳字。落地：
 > - **① 展开项第二行按类别分流（`mobile/src/components/BackgroundRailPill.tsx`）** —— 进度摘要行改为 `item.progressText && item.kind !== 'subagent'` 才渲染：子代理行只保留第一行的「子代理」类别微胶囊 + 任务标题 + 事件数/耗时；命令 / Monitor / 终端 / 其他类别的进度摘要（如 `compiling...`）照旧。
 > - **② 未改动面（有意保留）** —— 主行摘要（标题 / 事件数 / 耗时走针）、隐藏签名 `backgroundRailItemSignature`（只含活跃任务的 `key:kind:status`）、终态 5s 保留窗与退场、`link.messageId` 锚点定位与左滑隐藏/撤销全部不变；数据层 `progressText` 照旧上行，正文卡与桌面 `BackgroundRail` 详情继续消费。
