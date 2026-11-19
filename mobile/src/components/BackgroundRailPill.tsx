@@ -569,7 +569,9 @@ export default function BackgroundRailPill({
                         {item.title}
                       </span>
                     </div>
-                    {item.progressText && (
+                    {/* 子代理行只保留任务身份与耗时：thinking / tool:xxx 属实时执行过程，
+                        用户明确不需要在后台任务行条里跟随。 */}
+                    {item.progressText && item.kind !== 'subagent' && (
                       <div className="mt-0.5 truncate font-mono text-[10.5px] text-ink-faint">
                         {item.progressText}
                       </div>

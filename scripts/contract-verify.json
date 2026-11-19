@@ -1,5 +1,14 @@
 {
   "contracts": {
+    "630": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/BackgroundRailPill.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/BackgroundRailPill.tsx"
+      ]
+    },
     "625": {
       "kind": "visual",
       "verify": [

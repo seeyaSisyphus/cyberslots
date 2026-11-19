@@ -181,6 +181,23 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     expect(collapsible.textContent).toContain('compiling...');
     expect(collapsible.textContent).toContain('3 事件');
   });
+
+  it('★ 子代理行不展示实时执行过程（thinking / tool:xxx），其他任务行照旧展示进度', () => {
+    render({
+      sessionId: 's1',
+      tasks: [
+        makeTask({ id: 'sa', kind: 'subagent', title: 'Kimi Reviewer', progressText: 'tool:Grep' }),
+        makeTask({ id: 'cmd', kind: 'shell', title: 'npm run build', progressText: 'compiling...' }),
+      ],
+    });
+
+    toggleExpand();
+    const collapsible = host.querySelector('.collapsible') as HTMLElement;
+    expect(collapsible.textContent).toContain('Kimi Reviewer');
+    expect(collapsible.textContent).not.toContain('tool:Grep');
+    expect(collapsible.textContent).toContain('compiling...');
+  });
+
   it('★ 点击行条切换原地折叠展开状态与 aria-expanded', () => {
     render({
       sessionId: 's1',
