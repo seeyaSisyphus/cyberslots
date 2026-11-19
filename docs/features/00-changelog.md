@@ -1,5 +1,16 @@
 # 更新记录
 
+> 🆕 **2026-11-19 追加（字体方案对照复核：VS Code 参考栈核对与六候选同屏实测 —— 维持系统 `"Noto Sans CJK SC"` 优先、`antialiased` 保留，无代码改动，详见 [index.md](index.md) 同日条目与 [04-features/04-127-markdown-typography-and-reading-experience.md](04-features/04-127-markdown-typography-and-reading-experience.md) §6「后续复核」）**：用户追问「VS Code 用的什么字体可以参考吗」并指出仓库内 `vscode` 源码，随后要求「审核方案，选一个最佳效果的」。参考实现核对：工作台 UI 按平台分栈（macOS `-apple-system, BlinkMacSystemFont, "PingFang SC"…`；Windows `"Segoe WPC", "Segoe UI", "Microsoft YaHei"…`；Linux `system-ui, "Ubuntu", "Droid Sans", "Source Han Sans SC"…`，见 `src/vs/workbench/browser/media/style.css`），Chat 面板 `chat.fontFamily` 默认 `default` 继承 UI 字体、默认 13px（`chat.shared.contribution.ts`），编辑器等宽另走 `Menlo / Consolas / Droid Sans Mono`；本机 `fc-match` 实测 `system-ui`、`Source Han Sans SC` 与 `"Noto Sans CJK SC"` 全部落到同一份 `NotoSansCJK-Regular.ttc`，即 VS Code 在本机的实际中文字体与当前实现同源。在 Electron 44 离屏窗口对六组候选做同屏对照（CDP `CSS.getPlatformFontsForNode` 核实真实命中字体 + 逐行核心/边缘像素统计）：
+> - **① 当前 `"Noto Sans CJK SC"` 优先（400）** —— 13px 侧栏实心核心像素 **335**、边缘散射比 **3.71**，15px 正文核心 **1366**、散射比 **1.78**，均为全部 400 字重方案中核心最高 / 散射最低；Dark 下 13px 次级说明核心 **244**、散射比 **8.17**。
+> - **② `system-ui` 优先** —— 本机渲染与 ① 完全一致（同字体同像素），不构成差异项。
+> - **③ `Ubuntu` 等西文栈 + CJK SC / ④ `Noto Sans` 西文 + CJK SC** —— 中点 `·` 与西文变窄（155.2~156.3px vs 164.8px）、核心像素下降（13px 305 / 15px 1234~1320）；跨平台还会把 `Segoe UI` / `-apple-system` 顶到前面，破坏已校准的行内胶囊基线，淘汰。
+> - **⑤ `"Noto Sans SC"` WOFF2 优先** —— Dark 下 13px 次级说明核心像素 **195**（比 ① 少约 20%，即 ① 多约 25%）、散射比 **10.41**（比 ① 高约 27%）边缘更糊；仅白底笔画主观略厚，作偏好备选。
+> - **⑥ CJK SC 正文提权 Medium(500)** —— 正文 500 与侧栏选中态 `font-medium` 撞车、墨量涨约 24%，淘汰。
+> - **`antialiased` 去留** —— Linux（`Xft.rgba: none` + `hintslight`）实测 `antialiased` 与 `subpixel-antialiased` 像素差为 0；收益只在 macOS / Windows 暗底彩边，按契约 48 继续保留。
+> - **结论** —— 维持 ① 不变，**无代码改动**；「感觉更细」实为去掉未对齐像素网格的 0.5~1px 双行灰边（13px `ink 781 vs 753`、15px `2114 vs 2042`，总墨量反而更高），与本机 VS Code 观感一致。
+>
+> 最后更新：2026-11-19（**字体方案对照复核** —— VS Code 参考栈核对 · 六候选同屏实测维持系统 `Noto Sans CJK SC` 优先 · `antialiased` 保留 · 无代码改动）
+
 > 🆕 **2026-11-19 追加（Antigravity 额度查询与手动切号体验 A+B 平衡 —— 24 小时内参考读数秒先出且只作展示 · 手动/自动刷新改非阻塞逐槽推送 · 脏槽才短周期重查 · 双端单槽刷新与共享快照，详见 [index.md](index.md) 同日条目与 [04-352](04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md) §10）**：用户报「用量里查额度、手动切号时显示额度太慢，体验很差」，选 **A+B 结合**：展示层放宽、探测层更克制。判据：**功能设计遗漏** —— 额度只有「实时 / 空白」两态（>30m 读数不进投影，打开就得等串行 `agy -p /usage`），手动刷新 `wait=true` 阻塞整轮（手机端 60s RPC 超时），且全池 5 分钟无差别重查、双端菜单无共享快照与单槽刷新。落地：
 > - **① 展示与判定分离**：`src/shared/antigravity.ts` 新增 `ANTIGRAVITY_QUOTA_TTL_MS`（30m）/ `ANTIGRAVITY_QUOTA_DISPLAY_MAX_MS`（24h）/ `AntigravityAccountView.staleQuota` / `antigravityDisplayQuota()`；`accountQuotaCache.ts` 的 `resolveSnapshotQuotas()` 产出「实时 `quota` + 参考 `staleQuota`」两态，时钟超前按 `QUOTA_CLOCK_SKEW_MS` 拒绝；自动切号 / failover / Pro 判定仍只认实时 `quota`，`antigravitySessionSwitchOptions()` 对 `quotaStale` 不锁死切号。
 > - **② 非阻塞渐推进**：`queryAll(force, wait=false)`，桌面 IPC 与手机 RPC 一律非阻塞；`accountPool.onPoolUpdated` → IPC `antigravity:accounts-updated` / RPC `antigravity.accountsUpdated`（进 `GLOBAL_IDEMPOTENT_METHODS`）逐槽推送，前端 1.5s 轮询降为兜底。
