@@ -124,6 +124,8 @@ describe('SessionPickerModal · 组件交互与渲染（同构 Sidebar 树形导
     reset();
     useChatStore.setState({
       sessions: [],
+      dispatching: {},
+      ui: {},
       settings: {
         ...useChatStore.getState().settings!,
         language: 'zh',
@@ -310,6 +312,38 @@ describe('SessionPickerModal · 组件交互与渲染（同构 Sidebar 树形导
     });
 
     expect(confirmedIds.sort()).toEqual(['p2', 'c1', 'c2'].sort());
+  });
+
+  it('运行、投递在途与后台运行的会话在引擎图标外显示星芒，空闲会话不显示', async () => {
+    useChatStore.setState({
+      sessions: [
+        meta('running', { status: 'running', updatedAt: 4000 }),
+        meta('dispatching', { updatedAt: 3000 }),
+        meta('background', { updatedAt: 2000 }),
+        meta('idle', { updatedAt: 1000 }),
+      ],
+      dispatching: { dispatching: true },
+      ui: { background: { bgPending: { alive: 1, pending: 0 } } } as never,
+    });
+
+    await act(async () => {
+      root = createRoot(host);
+      root.render(
+        <PickerWithRoot
+          open={true}
+          selectedIds={[]}
+          onConfirm={() => undefined}
+          onClose={() => undefined}
+        />,
+      );
+    });
+
+    for (const id of ['running', 'dispatching', 'background']) {
+      const orbit = document.body.querySelector(`[data-session-id="${id}"] .engine-orbit-ring`);
+      expect(orbit, `${id} 必须显示星轨`).not.toBeNull();
+      expect(orbit?.querySelectorAll('.brand-sparkle')).toHaveLength(3);
+    }
+    expect(document.body.querySelector('[data-session-id="idle"] .engine-orbit-ring')).toBeNull();
   });
 
   it('双向管理：已绑定行可取消勾选，确认回调返回勾选全集（整体替换语义）', async () => {

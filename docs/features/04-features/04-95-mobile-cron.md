@@ -116,12 +116,13 @@
 
 - **切换引擎动态展开模型与思考深度**：
   - 绑定会话模式下选择「统一切换到」指定引擎后，表单动态根据 `task.switchEngine` 解析对应引擎的模型目录（`catalog[effectiveEngine].models`）与思考深度选项；
-  - 切换引擎时原子重置 `modelId: undefined` 与 `effort: undefined`，防跨引擎脏配置残留；
+  - 2026-11-19 更新：切换引擎改为载入 `settings.engineDefaults[engine]` 中配置的默认 `modelId` / `effort`（未配置才回到空值跟随默认），不再一律清空；无头与绑定两种切换共用共享 `useCronEditorController`，引擎列表兜底切换也复用同一入口；
   - 任务列表项状态同构展示：未切引擎显示「跟随各对话」，配置了 `switchEngine` 时准确展示目标引擎、模型与思考深度徽标。
 - **失败策略同行排版收口**：
   - 将「执行方式」和「失败策略」各自包裹为独立不可分割的 flex 项（`items-center gap-2`），窄屏折行时整项作为单元向下折行，彻底消除「失败策略」标签与其分段选择器被拆开跨行的断裂问题。
 - **测试覆盖**：
-  - `mobile/src/components/CronSheet.multi.test.tsx` 新增 switchEngine 模式下编辑保存保留并写回 `modelId` / `effort` 载荷单测。
+  - `mobile/src/components/CronSheet.multi.test.tsx` 新增 switchEngine 模式下编辑保存保留并写回 `modelId` / `effort` 载荷单测；
+  - 2026-11-19：`mobile/src/components/CronSheet.boundTree.test.tsx` 新增新建表单切引擎后默认模型 / 思考深度进入保存载荷用例。
 
 ### ⑩ 目标会话选择器树形层级导轨与手风琴折叠（`mobile/src/components/cron/SessionPickerSheet.tsx` / 2026-09-12 追加）
 

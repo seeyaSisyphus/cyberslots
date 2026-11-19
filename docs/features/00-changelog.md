@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-11-19 追加（自动任务切引擎载入引擎默认模型/思考深度 · 绑定对话运行态星轨双端同构，功能设计遗漏补齐，详见 [index.md](index.md)、[04-features/04-09-cron.md](04-features/04-09-cron.md) 与 [04-features/04-354-scheduled-task-session-tree-and-grouping-isomorphism.md](04-features/04-354-scheduled-task-session-tree-and-grouping-isomorphism.md) 同日条目）**：用户提出「自动任务设置切换到 xx 引擎时，模型和思考深度加载出引擎配置的默认模型和思考深度。勾选绑定对话的列表，运行中的对话最好有星芒环绕引擎图标的效果。双端同构」。判据：**功能设计遗漏（两处）** —— ① 切引擎只规划了「清空跨引擎脏配置」，把 `modelId/effort` 原子清空后停在「跟随默认」，漏了「载入该引擎已配置默认值」；② 绑定目标列表只把引擎图标当静态身份标识，未像侧栏 / 首页会话卡那样把运行态星轨收敛到同一图标位。落地：
+> - **① 默认配置随切引擎载入** —— 共享 `useCronEditorController` 新增 `engineDefaults` 输入，无头 / 绑定两种切引擎入口统一写入 `settings.engineDefaults[engine]` 的 `modelId/effort`，未配置则回到空值跟随默认；桌面 `ScheduledView.tsx` 与手机 `CronSheet.tsx` 同源接入，手机端引擎列表兜底切换复用同一入口。
+> - **② 绑定目标运行态星轨** —— 桌面 `SessionPickerModal.tsx` / `CronSessionTreeRows.tsx` 与手机 `SessionPickerSheet.tsx` / `MobileCronTargetTree.tsx` 在引擎图标位复用共享 `PlanetOrbit`（`targetSize=14` / `orbitRadius=10` / 三星芒）；`running`、真实投递在途、后台仍运行的会话显示星轨，空闲会话不显示；桌面用 `useBackgroundRunningIds`，手机用 `isBackgroundRunning(digest.bg, dispatching, bgActive/xagentActive)`。
+> - **③ 验证** —— 双端表单实测断言默认模型 / 思考深度进入保存载荷；星轨覆盖运行 / 投递 / 后台运行并带空闲反例。定向 **46 文件 / 216 例全绿**；临时屏蔽实现后新增用例精确转红，恢复即绿；`npm run typecheck` 四段在本次改动完成时通过。按契约 417 **未跑全量**。**待用户实测**：切引擎后两项显示设置默认值并保存保留；运行 / 投递 / 后台会话的引擎图标有星芒，空闲无。收尾 `npm run build` 与 `scope:check` 被并行会话改动（`src/shared/messageFoldHelpers.ts` 新增引擎字面量比较等 25 项）阻断，非本功能改动。
+> - **行为口诀**：**「切引擎先问这个引擎的默认配置；运行态只认真实在跑，星轨永远贴着引擎图标」**。
+>
+> 最后更新：2026-11-19（**自动任务切引擎载入默认模型/思考深度 + 绑定对话运行态星轨** —— 共享 cron 控制器接入 `engineDefaults` · 双端目标列表复用 `PlanetOrbit`（运行 / 投递 / 后台）· 定向 46 文件 216 例全绿，待用户实测）
+
 > 🆕 **2026-11-19 追加（重启后的旧后台任务不再显示运行中 —— `bgFallbackSettled` 收敛为全视图统一活跃判据 · 真实 Monitor / Workflow / `error` 回合不被误标 · 桌面大窗与双端成员行停表，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-256-engine-background-task-ux-parity.md](04-features/04-256-engine-background-task-ux-parity.md) §14 同日条目）**：用户附手机端截图指出「CyberSlots 重启后，之前的后台任务还显示执行中」。判据：**功能设计遗漏 / 跨视图收口** —— 重启恢复写入的 `bgFallbackSettled` 只被 `TaskCard` 说明与挂起判据消费，卡片、活动组、后台 rail、大窗仍只读原始 `status`，继续转圈/走表/可停止/轮询；实时 `turn.ended` 又只豁免 `content.background`，导致首条事件前的 Monitor、后台 Workflow 被误标，`error` 收尾还会伪取消真实后台卡。落地：
 > - **① 统一活跃判据（新增 `src/shared/toolCallActivity.ts`）** —— `isToolCallActive` / `hasToolCallFallbackSettled` 兼容桌面 `content`、移动顶层与 `task` 投影；`turnFold` / `toolPresentation` / `backgroundRailState` / `workflowRailState` / Monitor/Task view model / `settingsProjection` 及双端卡片、活动组、大窗统一接入；兜底卡显示“状态未知”与既有说明，停止转圈、后台徽标、走表、停止入口与轮询，后续真实帧到达擦标自愈。
 > - **② 真实后台不被误伤** —— `turn.ended` 对 `content.monitor` / `content.workflow` 实时豁免；`error` 回合保留 `background` / `monitor` / `workflow` 原卡（显式取消不变）；已终态但 Workflow 视图脏的卡先走 `healWorkflowCardMessage`；Monitor 投影耗时不再为兜底卡外推。

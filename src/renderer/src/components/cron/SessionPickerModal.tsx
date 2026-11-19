@@ -9,14 +9,17 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, GitBranch, Minus, Search, X } from 'lucide-react';
 
+import { isBackgroundRunning } from '@shared/boardSessions';
 import { rangeMinTs, type TimeRange } from '@shared/dates';
 import { timeAgo } from '@shared/format';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
+import { useBackgroundRunningIds } from '../../hooks/useBackgroundRunningIds';
 import { useT } from '../../i18n';
 import { useLayerTransition } from '../../layers/useLayerTransition';
 import { MOTION_MODAL } from '../../lib/motionTokens';
 import { EngineIcon } from '../EngineIcon';
+import { PlanetOrbit } from '../PlanetOrbit';
 import { Tip } from '../Tip';
 import OverlaySurface from '../OverlaySurface';
 import { SlideTabs } from '../SlideTabs';
@@ -47,6 +50,8 @@ export function SessionPickerModal({
 }): JSX.Element | null {
   const t = useT();
   const sessions = useChatStore((s) => s.sessions);
+  const dispatching = useChatStore((s) => s.dispatching);
+  const backgroundRunningIds = useBackgroundRunningIds();
   const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
   const language = useChatStore((s) => s.settings?.language ?? 'zh');
   const [query, setQuery] = useState('');
@@ -224,6 +229,11 @@ export function SessionPickerModal({
                     {g.visibleRows.map(({ node, railLines, hasChildRowBelow, childrenCollapsed }) => {
                       const m = node.item;
                       const on = checked.has(m.id);
+                      const isDispatching = Boolean(dispatching[m.id]);
+                      const running =
+                        m.status === 'running' ||
+                        isDispatching ||
+                        isBackgroundRunning(m.status, undefined, isDispatching, backgroundRunningIds.has(m.id));
                       const isSwitched = Boolean(
                         node.isBranch && node.parentEngine && node.parentEngine !== m.engine,
                       );
@@ -270,7 +280,12 @@ export function SessionPickerModal({
                                 <span className="text-[10px] font-semibold text-accent">⇄</span>
                               </Tip>
                             )}
-                            <EngineIcon engine={m.engine} size={13} className="text-ink-faint" />
+                            <span className="relative flex h-[18px] w-[18px] shrink-0 items-center justify-center">
+                              <EngineIcon engine={m.engine} size={13} className="text-ink-faint" />
+                              {running && (
+                                <PlanetOrbit targetSize={14} orbitRadius={10} starSizes={[2.1, 1.7, 1.4]} />
+                              )}
+                            </span>
                           </span>
 
                           {/* 标题（剥除尾随括号路径噪声，Tip 保留全量原标题） */}

@@ -765,6 +765,7 @@ function TaskForm({
     onChange,
     dshPresets,
     dshDefaultPreset: settings?.engineDefaults?.dsh?.agentPreset,
+    engineDefaults: settings?.engineDefaults,
     workspaces,
     archivedLookup: (id) => archivedSessions.some((a) => a.id === id),
     cronParallelConcurrency: cronConc,
@@ -835,7 +836,7 @@ function TaskForm({
     const current = engines.find((e) => e.id === task.engine);
     if (!current || !current.available) {
       const first = engines.find((e) => e.available);
-      if (first) onChange({ ...task, engine: first.id, modelId: undefined, effort: undefined });
+      if (first) switchHeadlessEngine(first.id);
     }
     // 只在引擎列表从空→非空时兜底一次；后续用户手动选择不覆盖。
     // eslint-disable-next-line react-hooks/exhaustive-deps
