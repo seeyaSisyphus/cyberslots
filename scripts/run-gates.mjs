@@ -416,6 +416,16 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/arch-budget-guard.mjs', '--selftest'],
   },
+  'arch-hub:selftest': {
+    label: '架构枢纽薄入口与显式端口纯度自检（H1–H4）',
+    cmd: process.execPath,
+    args: ['scripts/arch-hub-guard.mjs', '--selftest'],
+  },
+  'baseline-ratchet:selftest': {
+    label: '全仓基线/白名单注册、结构与防膨胀判据自检',
+    cmd: process.execPath,
+    args: ['scripts/baseline-ratchet-guard.mjs', '--selftest'],
+  },
   'airspace:selftest': {
     label: 'airspace 静态守卫自检（fixed inset-0 / body portal / 棘轮 / allowlist / 空扫描面）',
     cmd: process.execPath,
@@ -740,6 +750,8 @@ const AGGREGATES = {
     'contract-verify:selftest',
     'staged-typecheck:selftest',
     'arch-budget:selftest',
+    'arch-hub:selftest',
+    'baseline-ratchet:selftest',
     'agents-md:selftest',
     'airspace:selftest',
     'airspace:allowlist',

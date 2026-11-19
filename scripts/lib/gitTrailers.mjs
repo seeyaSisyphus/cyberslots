@@ -72,12 +72,21 @@ export function isP2FlipCommit(message, trailers = parseTrailers(message)) {
  *   2. 修改 `test/snapshots/.../expected.json` 必须携带真实 `Behavior-Change:`；
  *   3. P2 翻转/删除提交禁止出现 `expected.json` diff。
  */
-export function validateCommitPolicy({ message, changedFiles = [] }) {
+export function validateCommitPolicy({ message, changedFiles = [], baselineRegressions = [] }) {
   const errors = [];
   const msg = String(message ?? '').trim();
   const subject = msg.split(/\r?\n/u)[0] ?? '';
   const trailers = parseTrailers(msg);
   const expectedFiles = changedFiles.filter(isExpectedSnapshotPath);
+
+  if (baselineRegressions.length > 0) {
+    const reasons = (trailers.get('baseline-regression') ?? []).filter(isValidBehaviorChangeReason);
+    if (reasons.length === 0) {
+      errors.push(
+        `基线/白名单债务膨胀或删除必须在提交信息尾注写明有效 Baseline-Regression: <理由>；检出：${baselineRegressions.slice(0, 3).join('；')}`,
+      );
+    }
+  }
 
   if (expectedFiles.length > 0) {
     if (isP2FlipCommit(msg, trailers)) {

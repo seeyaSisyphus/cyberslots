@@ -28,6 +28,7 @@ import {
   resolveGitCommonDir,
   validateCommitPolicy,
 } from './lib/gitTrailers.mjs';
+import { collectCommitBaselineRegressions } from './lib/baselineDiff.mjs';
 
 /** 合入回执落点：证据留痕目录（不再有任何钩子按它放行/拦截）。 */
 function receiptsDir(gitCommonDir) {
@@ -238,7 +239,8 @@ export function executeLand(options = {}) {
   // 2. 逐提交校验规范 & Behavior-Change / P2 翻转校验（不做跨提交字符串拼接）
   const policyErrors = [];
   for (const c of commits) {
-    for (const err of validateCommitPolicy({ message: c.message, changedFiles: c.files })) {
+    const baselineRegressions = collectCommitBaselineRegressions(cwd, c.sha, c.files);
+    for (const err of validateCommitPolicy({ message: c.message, changedFiles: c.files, baselineRegressions })) {
       policyErrors.push(`${c.sha.slice(0, 8)}: ${err}`);
     }
   }
@@ -528,6 +530,26 @@ function selftest() {
     }
     assert(failedMissingVitest, '缺失 vitest 二进制时必须 fail-closed 拒绝');
     writeFileSync(path.join(wtDir, 'node_modules', 'vitest', 'vitest.mjs'), 'process.exit(0);\n');
+
+    // 7. 基线膨胀在 land 的逐提交策略校验中同样拒绝；合法显式理由才可放行。
+    mkdirSync(path.join(wtDir, 'scripts'), { recursive: true });
+    const oxlintPath = path.join(wtDir, 'scripts', 'oxlint-baseline.json');
+    writeFileSync(oxlintPath, '{"violations":[]}\n');
+    git(wtDir, ['add', 'scripts/oxlint-baseline.json']);
+    git(wtDir, ['commit', '-m', 'chore: seed empty baseline']);
+    writeFileSync(oxlintPath, '{"violations":[{"path":"a.ts","rule":"r","count":1}]}\n');
+    git(wtDir, ['add', 'scripts/oxlint-baseline.json']);
+    git(wtDir, ['commit', '-m', 'chore: expand baseline without reason']);
+    let rejectedBaseline = false;
+    try {
+      executeLand({ cwd: wtDir, skipMerge: true });
+    } catch (err) {
+      if (String(err.message).includes('Baseline-Regression')) rejectedBaseline = true;
+    }
+    assert(rejectedBaseline, 'land 必须拒绝无 Baseline-Regression 的基线膨胀提交');
+    git(wtDir, ['commit', '--amend', '-m', 'chore: expand baseline with reason\n\nBaseline-Regression: temporary debt tracked in #123']);
+    const baselineOk = executeLand({ cwd: wtDir, skipMerge: true });
+    assert(baselineOk.receipt.passed === true, '带有效 Baseline-Regression 的基线膨胀提交应通过 land');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

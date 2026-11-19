@@ -78,7 +78,7 @@ const LEGACY_HOOKS = [
   { name: 'reference-transaction', reason: 'main 合入回执闸已下线，本地 main 提交不再被回执拦截' },
 ];
 
-const SYNC_FILES = ['scripts/git-hooks/commit-msg.mjs', 'scripts/lib/gitTrailers.mjs', 'scripts/lib/gitBypass.mjs'];
+const SYNC_FILES = ['scripts/git-hooks/commit-msg.mjs', 'scripts/lib/gitTrailers.mjs', 'scripts/lib/gitBypass.mjs', 'scripts/lib/baselineDiff.mjs'];
 
 /** 旧版同步过的镜像脚本（对应钩子已下线）：同步时顺手清掉，别留一个没人执行的死副本。 */
 const LEGACY_SYNC_FILES = ['scripts/git-hooks/reference-transaction.mjs'];

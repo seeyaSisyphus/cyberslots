@@ -14,6 +14,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveGitCommonDir, validateCommitPolicy } from '../lib/gitTrailers.mjs';
 import { appendBypassRecord, bypassLogPath } from '../lib/gitBypass.mjs';
+import { collectStagedBaselineRegressions } from '../lib/baselineDiff.mjs';
 
 function stagedFiles(cwd) {
   try {
@@ -27,7 +28,8 @@ function stagedFiles(cwd) {
 export function checkCommitMessageFile(msgFile, cwd = process.cwd(), env = process.env) {
   const message = readFileSync(msgFile, 'utf8');
   const changedFiles = stagedFiles(cwd);
-  const errors = validateCommitPolicy({ message, changedFiles });
+  const baselineRegressions = collectStagedBaselineRegressions(cwd, changedFiles);
+  const errors = validateCommitPolicy({ message, changedFiles, baselineRegressions });
   if (errors.length === 0) return { ok: true, errors: [] };
 
   const bypassReason = String(env.CS_COMMIT_BYPASS_REASON ?? '').trim();
@@ -94,6 +96,28 @@ function selftest() {
     const bypassRes = checkCommitMessageFile(msgPath, tmp, { CS_COMMIT_BYPASS_REASON: 'emergency hotfix', USER: 'tester' });
     const commonDir = resolveGitCommonDir(tmp);
     assert(bypassRes.ok && bypassRes.bypassed === true && existsSync(bypassLogPath(commonDir)), '旁路应放行并写入旁路账本');
+
+    // 8–10. 基线只减不增：收紧零摩擦；膨胀必须显式、非敷衍地说明理由。
+    execFileSync('git', ['commit', '-m', 'chore: seed baseline'], { cwd: tmp, stdio: 'ignore' });
+    mkdirSync(path.join(tmp, 'scripts'), { recursive: true });
+    const oxlintPath = path.join(tmp, 'scripts', 'oxlint-baseline.json');
+    writeFileSync(oxlintPath, '{"violations":[{"path":"a.ts","rule":"r","count":1}]}\n');
+    execFileSync('git', ['add', 'scripts/oxlint-baseline.json'], { cwd: tmp, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'chore: seed oxlint baseline\n\nBaseline-Regression: seed legacy debt for hook selftest'], { cwd: tmp, stdio: 'ignore' });
+    writeFileSync(oxlintPath, '{"violations":[]}\n');
+    execFileSync('git', ['add', 'scripts/oxlint-baseline.json'], { cwd: tmp, stdio: 'ignore' });
+    writeFileSync(msgPath, 'chore: tighten oxlint baseline');
+    assert(checkCommitMessageFile(msgPath, tmp, {}).ok, '收紧基线不带 Baseline-Regression 应放行');
+
+    const expanded = '{"violations":[{"path":"a.ts","rule":"r","count":1},{"path":"b.ts","rule":"r","count":1}]}\n';
+    writeFileSync(oxlintPath, expanded);
+    execFileSync('git', ['add', 'scripts/oxlint-baseline.json'], { cwd: tmp, stdio: 'ignore' });
+    writeFileSync(msgPath, 'chore: expand baseline without reason');
+    assert(!checkCommitMessageFile(msgPath, tmp, {}).ok, '膨胀基线不带 Baseline-Regression 必须被拒');
+    writeFileSync(msgPath, 'chore: expand baseline with empty excuse\n\nBaseline-Regression: none');
+    assert(!checkCommitMessageFile(msgPath, tmp, {}).ok, 'Baseline-Regression: none 必须被拒');
+    writeFileSync(msgPath, 'chore: expand baseline with reason\n\nBaseline-Regression: temporary debt tracked in #123');
+    assert(checkCommitMessageFile(msgPath, tmp, {}).ok, '膨胀基线带有效 Baseline-Regression 应放行');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -101,7 +125,7 @@ function selftest() {
     for (const f of fails) console.error(`[commit-msg selftest] FAIL: ${f}`);
     return 1;
   }
-  console.log('[commit-msg selftest] OK（fix trailers / expected Behavior-Change / P2 flip 禁 expected / 旁路记账）');
+  console.log('[commit-msg selftest] OK（fix trailers / expected Behavior-Change / P2 flip 禁 expected / 旁路记账 / 基线收紧放行与膨胀理由硬门禁）');
   return 0;
 }
 
