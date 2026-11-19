@@ -18,7 +18,7 @@ import {
   type BrowserHostLike,
 } from "./hostTypes";
 import { rebindMockStateOnPageChange, syncSessionMockRoutesToPage } from "./mockTools";
-import type { PageLedger } from "./pageIdentity";
+import type { PageLedger, PageTargetCache } from "./pageIdentity";
 import type { BuiltinPageMeta, PageRef } from "./pageRef";
 import { BUDGET } from "./policy";
 import type { SessionGate } from "./sessionGate";
@@ -34,6 +34,7 @@ export interface BrowserBuiltinPagesHost {
   readonly host: BrowserHostLike;
   readonly pages: Map<string, PageRef>;
   readonly ledger: PageLedger;
+  readonly targetCache: PageTargetCache;
   readonly sessionGate: SessionGate;
   readonly builtinTabEnsureTimeoutMs: number;
   readonly toolTimeoutMs: number;
@@ -184,7 +185,8 @@ export function isBackgroundAgentPageImpl(
   const live = host
     .agentListTabs(sessionId)
     .find((t) => t.targetId === meta.targetId);
-  return !live?.active;
+  const isVisible = live ? (live.visible ?? (live.active && host.agentViewReady(sessionId))) : false;
+  return !isVisible;
 }
 
 /** 后台 agent 页虚拟视口：0×0 WCV 下给页面正常布局视口；meta 缺失时静默跳过。 */
@@ -220,6 +222,11 @@ export function applyBuiltinBackgroundViewportImpl(
   } else {
     host.agentSetBackgroundViewport(sessionId, meta.tabId, width, height);
   }
+  if (meta.owner === "agent" && ref.emulation?.emulateFocus !== false) {
+    void h.getPageCdp(ref, page)
+      .then((cdp) => cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }))
+      .catch(() => undefined);
+  }
 }
 
 /** 显式设置当前页逻辑视口（builtin 走 enableDeviceEmulation + CDP；browser 走 setViewportSize + CDP）。 */
@@ -236,6 +243,7 @@ export async function setPageViewportImpl(
   const mobile = opts.mobile ?? false;
   // 视口/DPR 改变使既有截图像素→CSS 缩放基准失效；清空以防后续 space:"shot" 错算。
   ref.shotScale = undefined;
+  ref.shotClipMap = undefined;
   ref.screenshot = undefined;
   ref.screenshotUrl = undefined;
   ref.screenshotAt = 0;
@@ -417,6 +425,7 @@ export function builtinMetaForTargetImpl(
         epoch: t.epoch,
         owner: t.owner,
         active: t.active,
+        ...(typeof t.visible === "boolean" ? { visible: t.visible } : {}),
         url: t.url,
         title: t.title,
       }
@@ -436,9 +445,12 @@ export function clearBuiltinActionBindingImpl(
   ref.screenshotUrl = undefined;
   ref.screenshotAt = 0;
   ref.shotScale = undefined;
+  ref.shotClipMap = undefined;
   ref.uidRegistry.clear();
   ref.snapPage = undefined;
   ref.lastSnapshotText = undefined;
+  ref.lastSnapshotBoxes = undefined;
+  ref.userTabExplicit = undefined;
   ref.domInfo = undefined;
   ref.domInfoLoaders = undefined;
   ref.sensitiveUids.clear();
@@ -468,8 +480,16 @@ async function findBuiltinPageImpl(
 ): Promise<Page | undefined> {
   const claimed = new Set<Page>();
   for (const r of h.pages.values()) if (r.page) claimed.add(r.page);
+  const cached = h.targetCache.get(targetId) as Page | undefined;
+  if (cached) {
+    if (!cached.isClosed() && !claimed.has(cached) && (await isPageOperationalImpl(cached))) {
+      return cached;
+    }
+    h.targetCache.deletePage(cached);
+  }
   for (const p of [...h.context().pages()].reverse()) {
-    if (p.isClosed() || claimed.has(p)) continue;
+    const mapped = h.targetCache.targetOf(p);
+    if (p.isClosed() || claimed.has(p) || (mapped !== undefined && mapped !== targetId)) continue;
     let cdp: CDPSession | undefined;
     try {
       cdp = await withTimeout(
@@ -482,8 +502,10 @@ async function findBuiltinPageImpl(
         BUILTIN_CDP_PROBE_TIMEOUT_MS,
         "Target.getTargetInfo 超时（候选页面未在预算内就绪）",
       )) as { targetInfo?: { targetId?: string } };
+      const discoveredId = info.targetInfo?.targetId;
+      if (discoveredId) h.targetCache.bind(discoveredId, p);
       if (
-        info.targetInfo?.targetId === targetId &&
+        discoveredId === targetId &&
         (await isPageOperationalImpl(p))
       )
         return p;

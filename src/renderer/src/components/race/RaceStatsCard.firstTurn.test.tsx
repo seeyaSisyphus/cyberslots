@@ -4,11 +4,13 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 import { useChatStore } from '../../store/chatStore';
 import RaceStatsCard from './RaceStatsCard';
 
-function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
-  return {
+function makeRace(overrides: Partial<RaceGroup> = {}): RaceViewModel {
+  return makeTestRaceViewModel({
     id: 'r-desk-stats-1',
     prompt: '桌面首回合统计占位测试',
     cwd: '/repo',
@@ -31,7 +33,7 @@ function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
     createdAt: 1,
     updatedAt: 1,
     ...overrides,
-  };
+  });
 }
 
 describe('desktop RaceStatsCard · 首回合未落账实时占位', () => {
@@ -76,5 +78,25 @@ describe('desktop RaceStatsCard · 首回合未落账实时占位', () => {
     expect(container.textContent).toContain('1m 35s');
     expect(container.textContent).toContain('2m 35s');
     expect(container.textContent).toContain('—');
+  });
+
+  it('未匹配费率阶段不显示 $0.00 / ¥0（展示 —），部分计价时总计前缀 ≥', async () => {
+    useChatStore.setState({ settings: { language: 'zh', displayCurrency: 'cny', cnyRate: 7.2 } as never });
+    await act(async () => {
+      root.render(
+        <RaceStatsCard
+          race={makeRace({
+            stage: 'done',
+            stats: {
+              planning: { durationMs: 60_000, inputTokens: 1_000, outputTokens: 200, costUsd: 1 },
+              building: { durationMs: 30_000, inputTokens: 50_000, outputTokens: 5_000, costUsd: 0 },
+            },
+          })}
+        />,
+      );
+    });
+    expect(container.textContent).toContain('—');
+    expect(container.textContent).toContain('≥¥7.20');
+    expect(container.textContent).not.toContain('¥0');
   });
 });

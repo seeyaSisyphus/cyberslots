@@ -10,7 +10,8 @@
  *  - session.list 并发乱序：后发先回的新回包不被先发后回的旧回包覆盖（epoch）；
  *  - 墓碑 5s 过期自动放行（另一端真还原等真实变化不被永久压制）。
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
+import { useI18nStore } from '../i18n';
 
 import { client, useRemoteStore, type ToastItem } from './remoteStore';
 import type { SessionSummary } from '../rpc/protocol';
@@ -54,6 +55,11 @@ beforeEach(() => {
     refreshRaces: vi.fn().mockResolvedValue(undefined),
     refreshSubagentApplyStatus: vi.fn().mockResolvedValue(undefined),
   });
+});
+
+// 组件/服务文案已接入 i18n：jsdom 的 navigator.language 是 en-US，先把词典钉在中文再断言中文文案。
+beforeAll(() => {
+  useI18nStore.setState({ locale: 'zh' });
 });
 
 describe('归档墓碑：回声不复活刚划走的卡片', () => {

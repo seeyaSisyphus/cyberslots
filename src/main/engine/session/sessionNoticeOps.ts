@@ -13,6 +13,8 @@ export interface NoticeOpsHost {
   readonly pendingGoalDoneMsg: Map<string, UnifiedMessage>;
   readonly bgNoticeBuf: Map<string, BgNoticeEntry>;
   forward: (sessionId: string, event: EngineEvent) => void;
+  nowMs?: () => number;
+  nextId?: () => string;
 }
 
 export function deliverSessionSystemNote(host: NoticeOpsHost, sessionId: string, note: UnifiedMessage): void {
@@ -22,7 +24,13 @@ export function deliverSessionSystemNote(host: NoticeOpsHost, sessionId: string,
 }
 
 export async function appendSessionSystemText(host: NoticeOpsHost, sessionId: string, text: string): Promise<void> {
-  const note: UnifiedMessage = { kind: 'system', id: randomUUID(), turnId: -1, text, createdAt: Date.now() };
+  const note: UnifiedMessage = {
+    kind: 'system',
+    id: host.nextId?.() ?? randomUUID(),
+    turnId: -1,
+    text,
+    createdAt: host.nowMs?.() ?? Date.now(),
+  };
   deliverSessionSystemNote(host, sessionId, note);
   await host.messageStore.whenIdle(sessionId);
 }
@@ -36,13 +44,13 @@ export function announceGoalDone(
   const lang = host.settings.get().language === 'en' ? 'en' : 'zh';
   const doneMsg: UnifiedMessage = {
     kind: 'system',
-    id: randomUUID(),
+    id: host.nextId?.() ?? randomUUID(),
     turnId: -1,
     text:
       lang === 'zh'
         ? `🎯 Goal「${objective}」执行完成 · 用时 ${formatGoalDuration(timeUsedSeconds, 'zh')}`
         : `🎯 Goal "${objective}" completed · took ${formatGoalDuration(timeUsedSeconds, 'en')}`,
-    createdAt: Date.now(),
+    createdAt: host.nowMs?.() ?? Date.now(),
   };
   const status = host.sessions.get(sessionId)?.meta.status;
   if (status === 'running' || status === 'awaiting') {
@@ -83,10 +91,10 @@ export function flushBgNotice(host: NoticeOpsHost, sessionId: string): void {
   const notice: BgDoneNotice = { type: 'bgDone', names: buf.names.slice(0, BG_NOTICE_MAX_NAMES), count: buf.count };
   deliverSessionSystemNote(host, sessionId, {
     kind: 'system',
-    id: randomUUID(),
+    id: host.nextId?.() ?? randomUUID(),
     turnId: -1,
     text,
     notice,
-    createdAt: Date.now(),
+    createdAt: host.nowMs?.() ?? Date.now(),
   });
 }

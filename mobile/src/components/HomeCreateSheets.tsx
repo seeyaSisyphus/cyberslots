@@ -232,7 +232,7 @@ export function GroupNewChatSheet({
             className="flex items-center justify-center gap-2 rounded-xl px-3 py-3 text-[12px]"
             style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}
           >
-            {enginesLoading && <BrandSpinner size={13} color="var(--accent)" />} 正在获取引擎…
+            {enginesLoading && <BrandSpinner size={13} color="var(--accent)" />} {t('loadingEngines')}
           </div>
         ) : (
           <EnginePicker
@@ -252,7 +252,7 @@ export function GroupNewChatSheet({
       )}
       {trustAsk && (
         <div className="mx-4 mb-3 rounded-xl px-3 py-2.5" style={{ border: '1px solid var(--warn, #d97706)', background: 'var(--bg-input)' }}>
-          <div className="text-[12px] font-medium">目录尚未受信任</div>
+          <div className="text-[12px] font-medium">{t('folderNotTrusted')}</div>
           <div className="mb-2 mt-0.5 break-all font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
             {trustAsk.cwd}
           </div>
@@ -296,7 +296,7 @@ export function GroupNewChatSheet({
         >
           {creating ? <BrandSpinner size={14} color="#fff" /> : <StarGlyph size={14} />}
           {creating
-            ? (creatingTarget?.name ? `正在创建「${creatingTarget.name}」…` : '正在创建…')
+            ? (creatingTarget?.name ? t('creatingNamed', { name: creatingTarget.name }) : t('creating'))
             : t('startChat')}
         </button>
       </div>
@@ -370,7 +370,7 @@ export function HomeCreateSheet({
             className="flex items-center justify-center gap-2 rounded-xl px-3 py-3 text-[12px]"
             style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}
           >
-            {enginesLoading && <BrandSpinner size={13} color="var(--accent)" />} 正在获取引擎…
+            {enginesLoading && <BrandSpinner size={13} color="var(--accent)" />} {t('loadingEngines')}
           </div>
         ) : (
           <EnginePicker
@@ -413,7 +413,7 @@ export function HomeCreateSheet({
             )}
             <span className="text-[13px] font-medium">Chat</span>
             <span className="text-center text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-              {creatingTarget?.kind === 'chat' ? '正在创建…' : '不绑定目录的普通聊天'}
+              {creatingTarget?.kind === 'chat' ? t('creating') : t('chatNoFolder')}
             </span>
           </button>
           <button
@@ -425,7 +425,7 @@ export function HomeCreateSheet({
             <Ic name="folder" size={20} />
             <span className="text-[13px] font-medium">Project</span>
             <span className="text-center text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-              浏览并选择一个项目目录
+              {t('browseProjectFolder')}
             </span>
           </button>
           <button
@@ -452,7 +452,7 @@ export function HomeCreateSheet({
           </div>
           {projects.length === 0 ? (
             <div className="rounded-xl px-3 py-2 text-[11.5px]" style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}>
-              暂无项目 — 可用上方 Project 卡浏览电脑文件夹，或等桌面端打开过的项目出现在这里
+              {t('noProjectsHint')}
             </div>
           ) : (
             <div className="grid grid-cols-3 gap-1.5">
@@ -512,7 +512,7 @@ export function HomeCreateSheet({
                       {w.name}
                     </span>
                     <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                      {isThisCreating ? '正在创建…' : `${w.folderCount} 目录`}
+                      {isThisCreating ? t('creating') : t('workspaceFolderCount', { n: w.folderCount })}
                     </span>
                   </button>
                 );
@@ -523,7 +523,7 @@ export function HomeCreateSheet({
 
         {trustAsk && (
           <div className="view-enter rounded-xl px-3 py-2.5" style={{ border: '1px solid var(--warn, #d97706)', background: 'var(--bg-input)' }}>
-            <div className="text-[12px] font-medium">目录尚未受信任</div>
+            <div className="text-[12px] font-medium">{t('folderNotTrusted')}</div>
             <div className="mb-2 mt-0.5 break-all font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
               {trustAsk.cwd}
             </div>
@@ -561,8 +561,8 @@ export function HomeCreateSheet({
           <BrandSpinner size={13} color="var(--accent)" />{' '}
           <span className="truncate">
             {worktreeOn
-              ? (creatingTarget?.name ? `正在为「${creatingTarget.name}」准备隔离工作区…` : t('worktreePreparing'))
-              : (creatingTarget?.name ? `正在创建「${creatingTarget.name}」…` : '正在创建…')}
+              ? (creatingTarget?.name ? t('preparingWorktreeNamed', { name: creatingTarget.name }) : t('worktreePreparing'))
+              : (creatingTarget?.name ? t('creatingNamed', { name: creatingTarget.name }) : t('creating'))}
           </span>
         </div>
       )}

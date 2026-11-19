@@ -11,9 +11,9 @@ import type { MobileMsgKey } from '../i18n/types';
 import { useMonotonicElapsed } from '../hooks/useMonotonicElapsed';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
-import type { RemoteRaceGroup } from '../rpc/protocol';
-import { fmtCost, fmtDurationPadded, fmtTokens } from '@shared/format';
-import { resolveRaceStats, stageAccumulatedMs, type RaceWorkStage } from '@shared/race';
+import { fmtDurationPadded, fmtTokens } from '@shared/format';
+import { formatRaceStatsCost, resolveRaceStats, stageAccumulatedMs, type RaceWorkStage } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
 
 const STAGE_KEY: Record<RaceWorkStage, MobileMsgKey> = {
   planning: 'raceStagePlanning',
@@ -24,18 +24,16 @@ const STAGE_KEY: Record<RaceWorkStage, MobileMsgKey> = {
   repairing: 'raceStageRepairing',
 };
 
-export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.Element | null {
+export default function RaceStatsCard({ race }: { race: RaceViewModel<string> }): JSX.Element | null {
   const t = useT();
   const settings = useRemoteStore((s) => s.settings);
   const currency = (settings?.displayCurrency ?? 'usd') as 'usd' | 'cny';
   const cnyRate = settings?.cnyRate ?? 7.2;
-  // 走针只在「本阶段有 AI 在跑」时启动（stageAt 为空 = 等人工/无在飞回合）。
-  const ticking = race.stage !== 'done' && !race.interrupted && race.stageAt != null;
-  // 优先消费主进程采样的 stageElapsedMs + stageClockId 走契约 347 单调锚点外推，
-  // 老桌面/单测夹具缺省 stageElapsedMs 时退回 stageAccumulatedMs + (now - stageAt)。
+  // 走针只在「本阶段有 AI 在跑」时启动（权威时钟由主进程预计算 stageClock）。
+  const ticking = race.stageClock.running;
   const currentStageElapsedMs = useMonotonicElapsed({
-    elapsedMs: race.stageElapsedMs,
-    clockId: race.stageClockId,
+    elapsedMs: race.stageClock.elapsedMs,
+    clockId: race.stageClock.clockId,
     ticking,
     fallbackBaseMs: stageAccumulatedMs(race.stats, race.stage),
     fallbackSinceMs: race.stageAt,
@@ -53,7 +51,7 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
       </div>
 
       {/* 结构化表头：用时、上行、下行、费用垂直贯通 */}
-      <div className="grid grid-cols-[1fr_56px_52px_52px_44px] items-center gap-x-1.5 pb-1 text-[9.5px] text-ink-faint select-none whitespace-nowrap">
+      <div className="grid grid-cols-[1fr_56px_52px_52px_56px] items-center gap-x-1.5 pb-1 text-[9.5px] text-ink-faint select-none whitespace-nowrap">
         <span className="truncate">{t('raceStatsColStage')}</span>
         <span className="text-right font-mono whitespace-nowrap">{t('raceStatsColTime')}</span>
         <span className="text-right font-mono whitespace-nowrap">↑ {t('raceStatsUp')}</span>
@@ -65,7 +63,7 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
         {rows.map(({ stage, stats: s, settled, durationMs }) => (
           <div
             key={stage}
-            className="grid grid-cols-[1fr_56px_52px_52px_44px] items-center gap-x-1.5 text-[11px]"
+            className="grid grid-cols-[1fr_56px_52px_52px_56px] items-center gap-x-1.5 text-[11px]"
           >
             <span className="truncate font-medium text-ink" style={{ color: 'var(--ink)' }}>
               {stage === 'planning' && hasRacerC ? t('raceStagePlanningThree') : t(STAGE_KEY[stage])}
@@ -95,7 +93,7 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
               {settled ? fmtTokens(s.outputTokens) : '—'}
             </span>
             <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-faint whitespace-nowrap">
-              {settled ? fmtCost(s.costUsd ?? 0, currency, cnyRate) : '—'}
+              {settled ? formatRaceStatsCost(s.costUsd, s.costPartial, currency, cnyRate) : '—'}
             </span>
           </div>
         ))}
@@ -103,7 +101,7 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
 
       {/* 总计行：加顶边线与加粗高亮对齐 */}
       <div
-        className="grid grid-cols-[1fr_56px_52px_52px_44px] items-center gap-x-1.5 border-t pt-2 text-[11px] font-semibold"
+        className="grid grid-cols-[1fr_56px_52px_52px_56px] items-center gap-x-1.5 border-t pt-2 text-[11px] font-semibold"
         style={{ borderColor: 'var(--line)' }}
       >
         <span className="truncate text-ink" style={{ color: 'var(--ink)' }}>
@@ -119,7 +117,7 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
           {anySettled ? fmtTokens(total.outputTokens) : '—'}
         </span>
         <span className="text-right font-mono text-[11px] tabular-nums text-accent whitespace-nowrap">
-          {anySettled ? fmtCost(total.costUsd ?? 0, currency, cnyRate) : '—'}
+          {anySettled ? formatRaceStatsCost(total.costUsd, resolved.costPartial, currency, cnyRate) : '—'}
         </span>
       </div>
     </div>

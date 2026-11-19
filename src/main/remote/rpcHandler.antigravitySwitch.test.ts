@@ -16,9 +16,20 @@ vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-const { hydrateAntigravityAccountCatalog } = vi.hoisted(() => ({
+const { hydrateAntigravityAccountCatalog, mockPool } = vi.hoisted(() => ({
   hydrateAntigravityAccountCatalog: vi.fn(),
+  mockPool: {
+    queryAll: vi.fn(async () => ({ activeSlot: 1, accounts: [], queriedAt: 1, refreshing: true, refreshingSlots: [2, 1] })),
+    refreshSlot: vi.fn(async (slot: number) => ({ activeSlot: 1, accounts: [], queriedAt: 1, refreshing: true, refreshingSlots: [slot] })),
+  },
 }));
+vi.mock('../providers/antigravity/accountPool', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../providers/antigravity/accountPool')>();
+  return {
+    ...actual,
+    antigravityAccountPool: vi.fn(() => mockPool),
+  };
+});
 vi.mock('./antigravityAccounts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./antigravityAccounts')>();
   return {
@@ -181,5 +192,22 @@ describe('RpcHandler · session.switchAntigravityAccount', () => {
       expect((err as RemoteError).code).toBe(4000);
       expect((err as RemoteError).message).toContain('当前对话有回合进行中');
     }
+  });
+
+  it('antigravity.accounts 透传 prioritySlot 非阻塞查询，antigravity.accountRefresh 支持单槽刷新并校验参数', async () => {
+    const h = makeHarness(async (_sid, slot) => makeMeta({ antigravityAccountSlot: slot }));
+    const ctx = { connId: 'conn-1', deviceId: 'dev-1', deviceName: 'Phone' };
+
+    const allRes = await h.handler.handle('antigravity.accounts', { refresh: true, prioritySlot: 2 }, ctx);
+    expect(mockPool.queryAll).toHaveBeenCalledWith(true, false, { prioritySlot: 2 });
+    expect(allRes).toMatchObject({ refreshing: true, refreshingSlots: [2, 1] });
+
+    const singleRes = await h.handler.handle('antigravity.accountRefresh', { slot: 3 }, ctx);
+    expect(mockPool.refreshSlot).toHaveBeenCalledWith(3);
+    expect(singleRes).toMatchObject({ refreshing: true, refreshingSlots: [3] });
+
+    await expect(h.handler.handle('antigravity.accountRefresh', { slot: 'bad' }, ctx)).rejects.toMatchObject({
+      code: -32602,
+    });
   });
 });

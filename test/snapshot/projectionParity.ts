@@ -14,7 +14,11 @@ import { buildFoldCtx } from '../../src/shared/foldContext';
 import { foldMessages, type FoldCtx } from '../../src/shared/messageFold';
 import { diffMessages } from '../../src/shared/messageOps';
 import { buildRenderItems } from '../../src/shared/streamItems';
-import { foldSessionRuntime, type SessionRuntimeFoldState } from '../../src/shared/sessionRuntimeFold';
+import {
+  encodeRuntimeFoldWirePatch,
+  foldSessionRuntime,
+  type SessionRuntimeFoldState,
+} from '../../src/shared/sessionRuntimeFold';
 import { buildStream } from '../../src/shared/turnFold';
 import type { SettingsStore } from '../../src/main/config/settings';
 import { RemoteService, type RemoteServiceDeps } from '../../src/main/remote/remoteService';
@@ -66,13 +70,16 @@ export interface ThreeEndParityResult {
   mainRemoteCount: number;
   desktopRemoteCount: number;
   mobileRemoteCount: number;
+  mainFoldedRuntime: SessionRuntimeFoldState;
+  desktopUi: SessionUiState | undefined;
+  mobileRuntime: SessionRuntimeView | undefined;
 }
 
 export function assertThreeEndProjectionParity(
   engine: EngineId,
   scenario: string,
   events: readonly EngineEvent[],
-  opts: { cwd?: string; modelId?: string } = {},
+  opts: { cwd?: string; modelId?: string; omitRuntimePatch?: boolean } = {},
 ): ThreeEndParityResult {
   const sid = `parity-${engine}-${scenario}`;
   const cwd = opts.cwd ?? '/tmp/parity-work';
@@ -185,11 +192,15 @@ export function assertThreeEndProjectionParity(
     const roundTripped = JSON.parse(JSON.stringify(params ?? {})) as Record<string, unknown>;
     pushedRpcs.push({ method, params: roundTripped });
   };
-  (remoteService as unknown as { markUpdated: () => void }).markUpdated = () => undefined;
+  let mobileObservedStatus: SessionMeta['status'] = mainMeta.status;
+  (remoteService as unknown as { markUpdated: (id: string) => void }).markUpdated = (updatedId) => {
+    if (updatedId === sid) mobileObservedStatus = mainMeta.status;
+  };
 
   let mobileRuntimeView: SessionRuntimeView | undefined;
   let mobileStreamTurnId: number | undefined;
   let mobileStreamText = '';
+  let sawStreamPush = false;
 
   const processPushedRpcs = (): void => {
     while (pushedRpcs.length > 0) {
@@ -201,6 +212,7 @@ export function assertThreeEndProjectionParity(
         const folded = foldMobileUsagePush(rpc.params, mobileRuntimeView);
         if (folded) mobileRuntimeView = folded.merged;
       } else if (rpc.method === 'session.stream') {
+        sawStreamPush = true;
         const tid = Number(rpc.params.turnId ?? 0);
         if (mobileStreamTurnId !== tid) {
           mobileStreamTurnId = tid;
@@ -211,6 +223,8 @@ export function assertThreeEndProjectionParity(
     }
   };
 
+  let hasFlushedTextDelta = false;
+  let sawNonEmptyText = false;
   for (const event of events) {
     if (event.type === 'session.status') mainMeta.status = event.status;
     if (event.type === 'models.update') mainMeta.modelId = event.current;
@@ -219,6 +233,8 @@ export function assertThreeEndProjectionParity(
       mainMeta.planMode = event.planMode;
     }
     if (event.type === 'session.meta') Object.assign(mainMeta, event.patch);
+    if (event.type === 'text.delta' && event.text.length > 0) sawNonEmptyText = true;
+    if (event.type === 'turn.ended' && sawNonEmptyText) hasFlushedTextDelta = true;
 
     const prevMsgs = mainMessages;
     const ctx: FoldCtx = {
@@ -246,7 +262,9 @@ export function assertThreeEndProjectionParity(
       ts: 1_700_000_000_000 + envSeq,
       event,
       ...(ops.length > 0 ? { ops } : {}),
-      ...(rtFold.changed && rtFold.patch ? { runtimePatch: rtFold.patch } : {}),
+      ...(!opts.omitRuntimePatch && rtFold.changed && rtFold.patch
+        ? { runtimePatch: encodeRuntimeFoldWirePatch(rtFold.patch) }
+        : {}),
     };
 
     // 经 JSON 往返后再喂给桌面与移动端投影
@@ -289,10 +307,15 @@ export function assertThreeEndProjectionParity(
 
   const mainStatus = mainRuntime.status ?? mainMeta.status;
   const desktopStatus = desktopSnap.sessions.find((s) => s.id === sid)?.status ?? 'idle';
-  const mobileStatus = mobileRuntimeView?.status ?? mainMeta.status;
+  const mobileStatus = mobileObservedStatus;
   if (mainStatus !== desktopStatus || mainStatus !== mobileStatus) {
     throw new Error(
       `[parity:${engine}/${scenario}] status mismatch: main=${mainStatus}, desktop=${desktopStatus}, mobile=${mobileStatus}`,
+    );
+  }
+  if (hasFlushedTextDelta && (!sawStreamPush || mobileStreamText.length === 0)) {
+    throw new Error(
+      `[parity:${engine}/${scenario}] expected mobile session.stream push on text.delta + turn.ended, got sawStreamPush=${sawStreamPush} len=${mobileStreamText.length}`,
     );
   }
 
@@ -313,13 +336,12 @@ export function assertThreeEndProjectionParity(
       `[parity:${engine}/${scenario}] usage mismatch main=${JSON.stringify(mainUsage)} desktop=${JSON.stringify(desktopUsage)}`,
     );
   }
-  if (mobileRuntimeView !== undefined && JSON.stringify(mainUsage) !== JSON.stringify(mobileUsage)) {
+  if (JSON.stringify(mainUsage) !== JSON.stringify(mobileUsage)) {
     throw new Error(
       `[parity:${engine}/${scenario}] usage mismatch main=${JSON.stringify(mainUsage)} mobile=${JSON.stringify(mobileUsage)}`,
     );
   }
 
-  void mobileStreamText;
   remoteService.dispose();
 
   return {
@@ -332,5 +354,8 @@ export function assertThreeEndProjectionParity(
     mainRemoteCount: mainRemoteMsgs.length,
     desktopRemoteCount: desktopRemoteMsgs.length,
     mobileRemoteCount: mobileRemoteMsgs.length,
+    mainFoldedRuntime: mainRuntime,
+    desktopUi: desktopSnap.ui[sid],
+    mobileRuntime: mobileRuntimeView,
   };
 }

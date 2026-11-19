@@ -32,13 +32,13 @@ import { client, useRemoteStore } from '../store/remoteStore';
 import { useSessionId } from './sessionScope';
 import { resolveUserBubbleLayout } from '@shared/userBubbleLayout';
 
-const STATUS_LABEL: Record<string, string> = {
-  pending: '排队',
-  in_progress: '执行中',
-  completed: '完成',
-  failed: '失败',
-  canceled: '已取消',
-  proposed: '提议',
+const STATUS_LABEL_KEY: Record<string, MobileMsgKey> = {
+  pending: 'statusPending',
+  in_progress: 'statusInProgress',
+  completed: 'statusCompleted',
+  failed: 'statusFailed',
+  canceled: 'statusCanceled',
+  proposed: 'statusProposed',
 };
 
 /** MessageBubble — RemoteMessage 全类型渲染（规格 §5.4）：
@@ -86,6 +86,7 @@ export function MessageBubble({
   const [zoom, setZoom] = useState<string | null>(null);
   // 系统公告需要按本机 locale 渲染（见下方 system 分支）。
   const locale = useI18nStore((s) => s.locale);
+  const t = useT();
   switch (msg.kind) {
     case 'user':
        if (msg.raceResult || isRaceResultText(msg.text)) {
@@ -141,7 +142,7 @@ export function MessageBubble({
         <div className="flex items-baseline gap-2 rounded-xl border px-2.5 py-1.5 text-[11.5px]" style={{ borderColor: 'color-mix(in srgb, var(--line) 70%, transparent)' }}>
           <span style={{ color }}>●</span>
           <span className="min-w-0 flex-1 truncate">{msg.title || msg.toolName || msg.toolKind}</span>
-          <span style={{ color: 'var(--ink-faint)' }}>{STATUS_LABEL[msg.status] ?? msg.status}</span>
+          <span style={{ color: 'var(--ink-faint)' }}>{STATUS_LABEL_KEY[msg.status] ? t(STATUS_LABEL_KEY[msg.status]!) : msg.status}</span>
           {msg.durationMs != null && (
             <span style={{ color: 'var(--ink-faint)' }}>{msg.durationMs >= 1000 ? `${(msg.durationMs / 1000).toFixed(1)}s` : `${msg.durationMs}ms`}</span>
           )}
@@ -417,7 +418,7 @@ function PlanDocCard({
             <Lightbulb size={14} className="text-accent" />
           )}
           <span className="text-[12.5px] font-semibold tracking-wide text-ink-soft">
-            {msg.streaming ? 'Plan (正在规划…)' : 'Plan'}
+            {msg.streaming ? t('planStreaming') : 'Plan'}
           </span>
         </div>
         {!msg.streaming && (
@@ -476,7 +477,7 @@ function PlanDocCard({
           >
             <div className="flex flex-col gap-2 p-2.5">
               {popup.selectedText && (
-                <div className="line-clamp-2 text-[11px] text-ink-soft">「{clampedQuote(popup.selectedText)}」</div>
+                <div className="line-clamp-2 text-[11px] text-ink-soft">{t('punctQuoteOpen')}{clampedQuote(popup.selectedText)}{t('punctQuoteClose')}</div>
               )}
               <textarea
                 ref={popupInputRef}
@@ -513,7 +514,7 @@ function PlanDocCard({
               {annotations.map((a, i) => (
                 <span key={a.id} className="inline-flex max-w-full items-center gap-1 rounded-full border border-line bg-bg-panel py-0.5 pl-1 pr-1 text-[10.5px] text-ink-soft">
                   <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full bg-accent text-[9px] font-bold text-white">{i + 1}</span>
-                  <span className="min-w-0 truncate">{a.selectedText ? `「${clampedQuote(a.selectedText, 12)}」— ` : ''}{a.comment}</span>
+                  <span className="min-w-0 truncate">{a.selectedText ? `${t('punctQuoteOpen')}${clampedQuote(a.selectedText, 12)}${t('punctQuoteClose')}— ` : ''}{a.comment}</span>
                   <button type="button" onClick={() => removeAnnotation(a.id)} className="shrink-0 text-ink-faint hover:text-err">
                     <X size={10} />
                   </button>

@@ -155,21 +155,60 @@ describe('RaceStatsTracker 抽取后的门面 parity', () => {
   });
 });
 
-/** 写权唯一：编排器源码不得直接赋值 stageAt / stats（唯一写者在 raceStatsTracker）。 */
-const STATE_ASSIGN = /(\bstageAt|\bstats)\s*=(?!=)/;
+/** 写权唯一：编排器源码不得直接赋值 stageAt / roleAt / stats（唯一写者在 raceStatsTracker）。 */
+const STATE_ASSIGN = /(\bstageAt|\broleAt|\bstats)\s*=(?!=)/;
 const ORCHESTRATOR_SRC = readFileSync(new URL('./RaceOrchestrator.ts', import.meta.url), 'utf8');
 
 describe('状态写权唯一（契约 448）', () => {
-  it('RaceOrchestrator.ts 不含 stageAt / stats 直接赋值', () => {
+  it('RaceOrchestrator.ts 不含 stageAt / roleAt / stats 直接赋值', () => {
     expect(ORCHESTRATOR_SRC).not.toMatch(STATE_ASSIGN);
   });
 
   it('静态断言自带反例（能红）', () => {
     expect(STATE_ASSIGN.test('g.stats = {};')).toBe(true);
     expect(STATE_ASSIGN.test('g.stageAt = Date.now();')).toBe(true);
+    expect(STATE_ASSIGN.test('g.roleAt = {};')).toBe(true);
     // 读路径与事件载荷不是赋值：不得误报。
     expect(STATE_ASSIGN.test("this.host.emit(g.id, { type: 'race.stats', stats: g.stats });")).toBe(false);
     expect(STATE_ASSIGN.test('const startedAt = g.stageAt;')).toBe(false);
     expect(STATE_ASSIGN.test('if (a === b) return;')).toBe(false);
+  });
+});
+
+/** P1.2：RoleTurnRunner 唯一收管在途回合、重试退避与 bgDrain，编排器内零散装容器操作。 */
+const RUNNER_CONTAINER_RE = /\b(pendingTurns|retryWaits|awaitingBgDrain)\b/;
+
+describe('RoleTurnRunner 生命周期收权（P1.2）', () => {
+  it('RaceOrchestrator.ts 不含 pendingTurns / retryWaits / awaitingBgDrain 直接容器操作', () => {
+    expect(ORCHESTRATOR_SRC).not.toMatch(RUNNER_CONTAINER_RE);
+  });
+
+  it('静态断言自带反例（能红）', () => {
+    expect(RUNNER_CONTAINER_RE.test('this.pendingTurns.set(sid, fn);')).toBe(true);
+    expect(RUNNER_CONTAINER_RE.test('this.retryWaits.get(sid)?.();')).toBe(true);
+    expect(RUNNER_CONTAINER_RE.test('this.awaitingBgDrain.has(sid);')).toBe(true);
+    expect(RUNNER_CONTAINER_RE.test('this.roleRunner.abortRoleTurn(id, role, "supersede");')).toBe(false);
+  });
+});
+
+/** P1.3：业务状态迁移归纯函数 raceReducer 独占，RaceOrchestrator 不得直接改写持久化业务字段或私有双轨集合。 */
+const REDUCER_OWNED_BUSINESS_ASSIGN_RE =
+  /\bg\.(stage|outcome|delivered|interrupted|error|adopt|finalPlan|finalPlanVersion|artifacts|eliminated|roles|repairRound|repairHistory|preJudgeSettled|preJudgeRecommendation|audit|auditOverridden|buildingStartedFor|deliveredReceiptKey)\s*=(?!=)/;
+const LEGACY_RUNTIME_CONTAINER_RE = /\bthis\.(chainActive|resuming|retrying|gen)\b/;
+
+describe('纯 raceReducer 与运行态分离收权（P1.3）', () => {
+  it('RaceOrchestrator.ts 不含业务字段直接赋值与旧运行时散装容器', () => {
+    expect(ORCHESTRATOR_SRC).not.toMatch(REDUCER_OWNED_BUSINESS_ASSIGN_RE);
+    expect(ORCHESTRATOR_SRC).not.toMatch(LEGACY_RUNTIME_CONTAINER_RE);
+  });
+
+  it('静态断言自带反例（能红）', () => {
+    expect(REDUCER_OWNED_BUSINESS_ASSIGN_RE.test('g.stage = "done";')).toBe(true);
+    expect(REDUCER_OWNED_BUSINESS_ASSIGN_RE.test('g.interrupted = true;')).toBe(true);
+    expect(REDUCER_OWNED_BUSINESS_ASSIGN_RE.test('g.auditOverridden = true;')).toBe(true);
+    expect(REDUCER_OWNED_BUSINESS_ASSIGN_RE.test('if (g.stage === "done") return;')).toBe(false);
+    expect(LEGACY_RUNTIME_CONTAINER_RE.test('this.chainActive.add(g.id);')).toBe(true);
+    expect(LEGACY_RUNTIME_CONTAINER_RE.test('this.resuming.has(g.id);')).toBe(true);
+    expect(LEGACY_RUNTIME_CONTAINER_RE.test('this.runtimeOf(g.id).chainActive')).toBe(false);
   });
 });

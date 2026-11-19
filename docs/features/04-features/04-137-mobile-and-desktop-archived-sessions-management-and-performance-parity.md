@@ -188,3 +188,17 @@
 - **涉及文件**：`mobile/src/pages/ArchivePage.tsx`、`mobile/src/pages/ArchivePage.test.tsx`、`mobile/src/hooks/useScrollRestore.ts`、`mobile/src/hooks/useScrollRestore.test.tsx`、`mobile/src/pages/SettingsPage.tsx`。
 - **验证结果**：定向 8 套件 / **87 例全绿**（`ArchivePage`、`ArchivePage.searchSwipe`、`SettingsPage.*` 5 套件、`useScrollRestore`）；新增用例钉住「进入对话卸载 → 返回重新挂载后 scrollTop 恢复」「平铺分页 50 → 60 随卸载一起恢复」「程序化 scroll 不记账 / 用户滚动撤销待定 / 内容长高重贴 / deps 变化重贴」；`npm run typecheck:mobile` 通过，本改动文件 oxlint 0 违规；按契约 417 **未跑全量**。全量 `npm run lint` / `arch-budget-guard` 当前被其他会话在途文件拦红（`QoderAdapter.ts`、`settings.ts` 等），与本次无关。
 - **待用户实测**：手机端归档页向下滚一段（平铺可滚过 50 条、分组可展开「显示剩余」）→ 进入对话 → 返回，应回到离开前的位置且分页不回退；真机滚动惯性/系统返回需实机确认。
+
+### 3.10 双端归档分组与排序基准统一 · 位置组平级混排 · 分组/平铺双视图 · 渐进分页不缩水全选 · 行末时间随排序基准（契约 608，2026-11-18）
+
+- **背景与用户诉求**：用户截图反馈桌面「已归档会话」在「最近归档」排序下，明明有近期归档的项目会话，最近的 Project 组却排在一批 22 天前的 Workspace 组后面；顺带看到组内 `8d` 排在 `7d` 之前、排序下拉右侧出现两个箭头。
+- **根因与判据**：**功能设计遗漏（双端口径撕裂，收口补齐）**。桌面 `ArchivedView` 早期自建 `groupArchived`，把组渲染切成 Workspace → Project → Chats **三段硬拼**，且 Workspace 组直接按 `settings.workspaces` 的**静态配置顺序**遍历、完全无视 `sortMode`；而手机端 `ArchivePage` 早已复用 `@shared/sessionTree` 的 `groupSessionsByPosition`（按已排序列表自然生成组序）。同一份「已归档列表」在两端分组口径不一致，属「排序只对齐了组内会话、没对齐组间容器」的设计遗漏。行末时间倒挂同理：排序按 `archivedAt ?? updatedAt`，行尾却恒显示 `updatedAt`。
+- **落地细节**：
+  1. **分组收口复用共享件（`src/renderer/src/components/ArchivedView.tsx`、`src/shared/sessionTree.ts`）** —— 删除手写的 `groupArchived`，`buildArchivedGroups` 直接调 `groupSessionsByPosition`（`projectKeyOf: sessionProjectKey`），组序完全由组内排首位的会话决定；选标题正/倒序时组间同步按组名（`numeric` + `base` 比较）。新增 `matchesPositionGroup` 让「清空本组」实时快照、批量勾选与分组渲染共用同一成员谓词（含孤儿 `workspaceId` 降级 cwd、worktree 归源仓库），杜绝渲染与批量操作成员漂移。
+  2. **分组 / 平铺双视图** —— 工具栏左侧新增 Folder / List 分段按钮（i18n `viewFolders` / `viewFlat`，`aria-pressed` 语义），默认「分组」；「平铺」取消组聚拢，按所选排序全局一维顺排，并在行首挂归属微徽标（workspace 名 / 项目基名 / 聊天标签，遵守契约 47 绝不暴露 chat 临时 scratch 目录）；「全部折叠 / 全部展开」只在分组模式且组数 > 1 时出现。
+  3. **渐进分页不缩水全选** —— 平铺首批 50 条（`FLAT_PAGE_SIZE`），滚动距底 < 300px 自动续接、底部并挂「展开剩余 N 条」按钮；分组内每 50 条（`GROUP_PAGE_SIZE`）后可「展开剩余 N 条」按 100 递增。分页只影响渲染片，组头三态勾选恒按**整组全量** ids 计算，「清空本组」仍按整组实时快照对账，杜绝「翻页后全选只选到可见片」。
+  4. **行末相对时间随排序基准联动（共享 `archivedDisplayTimestamp`）** —— 归档基准 → `archivedAt ?? updatedAt`、创建基准 → `createdAt ?? updatedAt`、其余（更新时间 / 标题）→ `updatedAt`；桌面按 `archiveTimestampBasis(sortMode)` 派生、手机端按 `sortKey` 派生后逐卡透传 `timestampBasis`。
+  5. **去重箭头** —— 排序下拉移除外层遗留的第二个 `ChevronDown`，只保留 `Select` 自带箭头。
+- **涉及文件**：`src/renderer/src/components/ArchivedView.tsx`、`src/renderer/src/components/ArchivedView.test.tsx`、`src/shared/sessionTree.ts`、`src/shared/sessionTree.test.ts`、`mobile/src/pages/ArchivePage.tsx`、`mobile/src/pages/ArchivePage.test.tsx`。
+- **验证结果**：定向 `npx vitest run src/shared/sessionTree.test.ts mobile/src/pages/projectGroups.test.ts src/renderer/src/components/ArchivedView.test.tsx mobile/src/pages/ArchivePage.test.tsx test/i18nParity.test.ts` → **5 文件 / 51 例全绿**；新增锚点钉住「workspace / project / chat 平级按排序混排而非静态置顶 workspace」「行末相对时间随活动排序基准切换」「大分组分页后组全选仍覆盖整组」「`matchesPositionGroup` 与 `groupSessionsByPosition` 成员口径逐组同源」「`archivedDisplayTimestamp` 缺字段回退 `updatedAt`」；`npm run typecheck` 四段 + 静态门禁（`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md` / `check-deps`）通过；按契约 417 **未跑全量**。
+- **待用户实测**：桌面打开侧栏「已归档」（默认分组 + 最近归档）→ 最新归档的项目组应排在最顶，Workspace 组之间也按归档新旧排；切「平铺」应去掉组头、按全局排序顺排且每行有时间左侧归属名，超过 50 条可滚动续接；切「标题 A → Z」应组头与会话同步按名排序；组内时间应与归档先后一致。手机端归档页切排序后卡片右侧时间同步跟随。

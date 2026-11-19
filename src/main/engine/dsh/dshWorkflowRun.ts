@@ -79,6 +79,8 @@ export class DshWorkflowCoordinator {
   private readonly workflowRunStartedAt = new Map<string, number>();
   /** run-end 错误终态视图暂存到结果帧到达，以补充原始错误正文（测试亦观测此表为空）。 */
   readonly workflowTerminalErrors = new Map<string, WorkflowRunView>();
+  /** callId → 出生 turnId（跨回合异步 agent-end / enrichWorkflowUsage 保真）。 */
+  private readonly workflowTurnIds = new Map<string, number>();
 
   constructor(private readonly host: DshWorkflowHost) {}
 
@@ -87,6 +89,12 @@ export class DshWorkflowCoordinator {
    */
   openWorkflowCard(callId: string, argsText: string): void {
     if (!callId) return;
+    this.workflowTurnIds.set(callId, this.host.getTurnId());
+    while (this.workflowTurnIds.size > 64) {
+      const oldest = this.workflowTurnIds.keys().next().value;
+      if (oldest === undefined) break;
+      this.workflowTurnIds.delete(oldest);
+    }
     const parsed = parseJsonObject(argsText);
     const meta = isObj(parsed?.meta) ? parsed.meta : undefined;
     const name = strOr(meta?.name) ?? 'workflow';
@@ -223,6 +231,7 @@ export class DshWorkflowCoordinator {
     this.workflowCallIds.clear();
     this.workflowRunStartedAt.clear();
     this.workflowTerminalErrors.clear();
+    this.workflowTurnIds.clear();
   }
 
   clearGenerationUsage(): void {
@@ -271,7 +280,7 @@ export class DshWorkflowCoordinator {
   private emitWorkflowView(callId: string, view: WorkflowRunView): void {
     this.host.emitToolUpsert(
       {
-        turnId: this.host.getTurnId(),
+        turnId: this.workflowTurnIds.get(callId) ?? this.host.getTurnId(),
         toolCallId: callId,
         title: view.name,
         toolKind: 'workflow',

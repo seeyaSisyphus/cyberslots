@@ -1,10 +1,10 @@
 {
   "version": 1,
-  "description": "接缝路径表（P0.3）：修改命中高风险接缝时，land.mjs 自动追加对应回放 / 一致性 / 契约包，不依赖代理自选测试。",
+  "description": "接缝路径表（7 大跨模块接缝包）：修改命中接缝触发包时，run-seam-tests.mjs / land.mjs 自动强制跑对应内存级契约与场景回归，避免跨层静默回归。",
   "packs": [
     {
       "id": "engine-ir-lifecycle-session-shared",
-      "description": "引擎 IR / 生命周期 / 会话协调 / 共享消息折叠改动手顺追加全量回放 + conformance + 跨端 parity",
+      "description": "引擎 IR / 生命周期 / 会话协调 / 共享消息折叠改动手顺追加回放 + conformance + 跨端 parity",
       "patterns": [
         "src/main/engine/ir/**",
         "src/main/engine/lifecycle/**",
@@ -33,6 +33,9 @@
         "src/shared/remote/**",
         "src/shared/ipc.ts",
         "src/shared/ipc/**",
+        "src/main/ipc.ts",
+        "src/main/ipc/**",
+        "src/main/remote/**",
         "mobile/src/rpc/**"
       ],
       "vitest": [
@@ -156,6 +159,172 @@
       "scripts": [
         "scripts/check-deps.mjs",
         "scripts/check-reuse.mjs"
+      ]
+    },
+    {
+      "id": "race-cross-end",
+      "description": "赛马共享状态、主进程编排、远程投影与双端组件改动触发确定性对抗旅程 + 双端状态契约测试",
+      "patterns": [
+        "src/shared/race*",
+        "src/main/race/**",
+        "src/main/remote/*race*",
+        "src/main/remote/*Race*",
+        "src/main/remote/raceProjection*",
+        "src/renderer/src/store/raceStore*",
+        "src/renderer/src/components/race/**",
+        "src/renderer/src/components/mission/MissionControl*",
+        "src/renderer/src/components/sidebar/sidebarModel*",
+        "mobile/src/**Race*",
+        "mobile/src/**race*",
+        "mobile/src/pages/HomePage*"
+      ],
+      "vitest": [
+        "test/scenario/race.journey.test.ts",
+        "src/shared/race.test.ts",
+        "src/shared/raceMachine.test.ts",
+        "src/shared/raceViewModel.test.ts",
+        "src/shared/raceSnapshotSync.test.ts",
+        "src/main/race/raceReducer.property.test.ts",
+        "src/main/race/raceViewModel.test.ts",
+        "src/main/race/RoleTurnRunner.test.ts",
+        "src/main/race/RaceManager.bgDrain.test.ts",
+        "src/shared/raceMemberStatus.test.ts",
+        "src/shared/raceRoleState.test.ts",
+        "src/shared/raceNotice.test.ts",
+        "src/shared/raceView.test.ts",
+        "src/main/race/raceChainError.test.ts",
+        "src/main/race/raceStatsTracker.test.ts",
+        "src/main/race/RaceOrchestrator.facade.test.ts",
+        "src/main/race/RaceOrchestrator.outcome.test.ts",
+        "src/main/race/RaceManager.commandGate.test.ts",
+        "src/main/remote/raceProjection.test.ts",
+        "src/renderer/src/store/raceStore.errorSync.test.ts",
+        "mobile/src/store/remoteStore.raceSync.test.ts",
+        "src/renderer/src/components/race/RaceStatusPill.render.test.tsx",
+        "mobile/src/components/RaceStatusPill.render.test.tsx",
+        "src/renderer/src/components/race/RaceView.auditCard.test.tsx",
+        "mobile/src/components/RaceAuditCard.test.tsx",
+        "test/parity/raceViewModelCrossEnd.test.ts"
+      ],
+      "scripts": []
+    },
+    {
+      "id": "top-rails-composer",
+      "description": "Composer / SessionPage / TopRails 行条注册表与控件显隐对齐改动触发跨端轨道顺序与 UI 门禁",
+      "patterns": [
+        "src/renderer/src/components/Composer.tsx",
+        "mobile/src/pages/SessionPage.tsx",
+        "src/shared/topRails*",
+        "src/shared/dismissedRails*",
+        "src/shared-ui/components/Rail*",
+        "src/renderer/src/components/*Rail*",
+        "src/renderer/src/components/*Pill*",
+        "src/renderer/src/components/GoalBar*",
+        "mobile/src/components/*Rail*",
+        "mobile/src/components/*Pill*"
+      ],
+      "vitest": [
+        "test/conformance/rails.conformance.test.ts",
+        "src/shared-ui/components/RailStack.test.tsx",
+        "src/shared-ui/components/RailDismissButton.test.tsx",
+        "src/shared/dismissedRails.test.ts",
+        "src/renderer/src/components/RailAlignment.test.tsx",
+        "src/renderer/src/components/Composer.topRailsOrder.test.tsx",
+        "src/renderer/src/components/Composer.queueAlign.test.tsx",
+        "src/renderer/src/components/ChatColumnAlign.test.tsx",
+        "mobile/src/components/RailRow.test.tsx",
+        "mobile/src/pages/SessionPage.queueAlign.test.tsx"
+      ],
+      "scripts": [
+        "scripts/ui-guard.mjs",
+        "scripts/airspace-guard.mjs"
+      ]
+    },
+    {
+      "id": "worktree-shadow-git",
+      "description": "工作区归属 / Worktree 合流 / 影子 git 安全拒绝改动触发归属与双端拒绝 parity 内存级单测",
+      "patterns": [
+        "src/main/worktree/**",
+        "src/shared/worktree*",
+        "src/shared/shadowGit*",
+        "src/main/engine/*changeTracker*",
+        "src/main/engine/*shadow*",
+        "src/main/domain/worktree*"
+      ],
+      "vitest": [
+        "src/main/worktree/WorktreeOwnership.test.ts",
+        "src/main/engine/SessionManager.worktreeOpsGuard.test.ts",
+        "src/main/engine/SessionManager.shadowGuard.test.ts",
+        "src/main/engine/changeTracker.emptyScope.test.ts",
+        "src/main/engine/changeTracker.baselineFallback.test.ts",
+        "src/main/engine/changeTracker.pathIdentity.test.ts",
+        "src/shared/worktreeMergeError.test.ts",
+        "src/shared/worktreeMergePrompt.test.ts",
+        "src/shared/shadowGitNotice.test.ts",
+        "mobile/src/rpc/shadowRefusalParity.test.ts",
+        "src/main/remote/remoteService.shadowRefusal.test.ts",
+        "src/main/remote/remoteService.worktreeMerge.test.ts"
+      ],
+      "scripts": []
+    },
+    {
+      "id": "usage-pricing-rollup",
+      "description": "用量记账、费率归一化、赛马汇总归并与错峰窗口改动触发内存级算价与归并回归",
+      "patterns": [
+        "src/main/usage/**",
+        "src/shared/usage*",
+        "src/shared/offpeak*",
+        "src/main/remote/*usage*",
+        "src/main/engine/session/*Usage*"
+      ],
+      "vitest": [
+        "src/main/usage/pricing.test.ts",
+        "src/main/usage/pricingAudit.test.ts",
+        "src/main/usage/derivedCostRollup.test.ts",
+        "src/main/usage/usageLedger.test.ts",
+        "src/main/usage/usageLedger.fp.test.ts",
+        "src/main/usage/usageGrouping.test.ts",
+        "src/main/usage/directUsage.test.ts",
+        "src/main/engine/SessionManager.usageGrouping.test.ts",
+        "src/main/engine/SessionManager.usageRowCache.test.ts",
+        "src/main/engine/SessionManager.usageSeed.test.ts",
+        "src/main/race/RaceManager.costKey.test.ts",
+        "src/main/remote/usageProjection.integration.test.ts",
+        "src/shared/usageSummary.test.ts",
+        "src/shared/usageChart.test.ts",
+        "src/shared/offpeakWindow.test.ts"
+      ],
+      "scripts": []
+    },
+    {
+      "id": "engine-catalog-efforts",
+      "description": "引擎目录、模型列表与思考档位能力改动触发双端 catalog/effort 单测与硬编码盘点守卫",
+      "patterns": [
+        "src/shared/*Catalog*",
+        "src/shared/*Efforts*",
+        "src/main/engine/*Catalog*",
+        "src/main/engine/*Effort*",
+        "src/main/engine/modelContextWindow*",
+        "src/renderer/src/effort*",
+        "src/shared-ui/components/ModelList*"
+      ],
+      "vitest": [
+        "src/shared/engineModelCatalog.test.ts",
+        "src/shared/modelCatalog.test.ts",
+        "src/shared/kimiEfforts.test.ts",
+        "src/main/engine/engineCatalogFacade.test.ts",
+        "src/main/engine/engineEffortProviders.test.ts",
+        "src/main/engine/modelContextWindow.test.ts",
+        "src/main/remote/rpcHandler.engineCatalog.test.ts",
+        "src/main/remote/rpcHandler.engineCatalogBudget.test.ts",
+        "src/main/remote/rpcHandler.modelLabels.test.ts",
+        "src/renderer/src/effort.test.ts",
+        "src/renderer/src/store/chatStore.effortsHydration.test.ts",
+        "src/shared-ui/components/ModelList.test.tsx"
+      ],
+      "scripts": [
+        "scripts/check-engine-literals.mjs",
+        "scripts/engine-onboard-inventory.mjs"
       ]
     }
   ]

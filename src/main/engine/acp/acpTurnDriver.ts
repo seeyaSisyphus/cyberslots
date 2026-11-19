@@ -13,6 +13,7 @@ export interface AcpTurnEndMeta {
   readonly error?: { message: string; code?: string; transient?: boolean; quotaExhausted?: boolean };
   readonly backgroundPending?: boolean;
   readonly resolvedModel?: string;
+  readonly showStats?: boolean;
 }
 
 const DEFAULT_ACP_TURN_SETTLEMENT_PROFILE: TurnSettlementKernelProfile = {
@@ -77,6 +78,7 @@ export interface AcpTurnDriverOptions<
   kernel: TurnLifecycleKernel | CanonicalLifecycleKernel;
   watchdog: TurnWatchdog;
   turnSettlement?: TurnSettlementKernelProfile;
+  turnSettlementController?: TurnSettlementController;
   plugins?: readonly AcpTurnPlugin[];
   now?: () => number;
   /** 回合结束前准备附加元数据（如错误、backgroundPending、resolvedModel 等）。 */
@@ -125,8 +127,10 @@ export class AcpTurnDriver<
   constructor(private readonly opts: AcpTurnDriverOptions<TPerm, TConfigOpt>) {
     this.now = opts.now ?? (() => Date.now());
     this.plugins = opts.plugins ?? [];
-    this.turnSettlement = new TurnSettlementController(
-      opts.turnSettlement ?? DEFAULT_ACP_TURN_SETTLEMENT_PROFILE,
+    this.turnSettlement =
+      opts.turnSettlementController ??
+      new TurnSettlementController(
+        opts.turnSettlement ?? DEFAULT_ACP_TURN_SETTLEMENT_PROFILE,
       opts.kernel,
       {
         now: this.now,
@@ -198,12 +202,16 @@ export class AcpTurnDriver<
     }
   }
 
+  resolveTurnId(turnId?: number): number {
+    return turnId ?? this.turnSettlement.turnId;
+  }
+
   waitTurnDone(): Promise<void> {
     if (!this.turnActive) return Promise.resolve();
     return this.turnSettlement.createPromptWaiter();
   }
 
-  finishTurn(stopReason: string): AcpTurnEndContext | undefined {
+  finishTurn(stopReason: string, opts?: { emitIdle?: boolean }): AcpTurnEndContext | undefined {
     if (this.finishing || !this.turnSettlement.isTurnActive()) return undefined;
     const turnId = this.turnSettlement.turnId;
     const startedAt = this.turnSettlement.startedAtMs;
@@ -242,6 +250,7 @@ export class AcpTurnDriver<
         ...(usage === undefined ? {} : { usage }),
         ...(startedAt > 0 && elapsedMs > 0 ? { durationMs: elapsedMs } : {}),
         ...(meta?.resolvedModel ? { resolvedModel: meta.resolvedModel } : {}),
+        ...(meta?.showStats !== undefined ? { showStats: meta.showStats } : {}),
         ...(meta?.error
           ? {
               errorMessage: meta.error.message,
@@ -250,6 +259,7 @@ export class AcpTurnDriver<
               ...(meta.error.quotaExhausted ? { quotaExhausted: true } : {}),
             }
           : {}),
+        ...(opts?.emitIdle !== undefined ? { emitIdle: opts.emitIdle } : {}),
       });
 
       for (const plugin of this.plugins) {
@@ -276,11 +286,11 @@ export class AcpTurnDriver<
     }
   }
 
-  dispose(opts?: { cancelActiveTurn?: boolean }): void {
+  dispose(opts?: { cancelActiveTurn?: boolean; emitIdle?: boolean }): void {
     const cancelActiveTurn = opts?.cancelActiveTurn ?? true;
     if (this.turnActive) {
       if (cancelActiveTurn) {
-        this.finishTurn('cancelled');
+        this.finishTurn('cancelled', opts?.emitIdle !== undefined ? { emitIdle: opts.emitIdle } : undefined);
       } else {
         // 个别引擎（如 Qoder，见契约 529）dispose 只发 session.status=closed，不补 turn.ended。
         this.opts.core.finishTurnUsage();

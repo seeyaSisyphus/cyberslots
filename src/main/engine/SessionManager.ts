@@ -5,6 +5,7 @@
  */
 
 import { app } from 'electron';
+import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { WebContents } from 'electron';
@@ -39,6 +40,8 @@ import type {
   UsageStatsResult,
   WebDebugCard,
   WorkflowAgentTranscript,
+  SwarmBoardView,
+  SwarmSnapshot,
   TowerSnapshot,
   TowerBranchList,
   TowerInboxView,
@@ -122,7 +125,7 @@ import { fetchKimiCatalog, engineEffortsFor as resolveEngineEffortsFor, refreshO
 import type { BrowserToolProvider, ComputerToolProvider } from './toolProviders';
 import type { SettingsStore } from '../config/settings';
 import { trustService, UntrustedWorkspaceError } from '../trust/trustService';
-import { resolveModelContextWindow } from './modelContextWindow';
+import { resolveMaxEngineContextWindow, resolveModelContextWindow } from './modelContextWindow';
 import { notifyWithSession } from '../notify';
 import {
   mapRootToWorktree,
@@ -146,9 +149,16 @@ import {
   buildKimiSecondaryModelConfig,
   codexSubagentOverrideArgsFor,
   engineDescriptorOf,
+  resolvePluginProtocolProfile,
   resolveSubagentDefsForMeta,
 } from './engineRegistry';
-import type { EngineHandoverReceipt, LiveSession, SubagentTranscriptCacheEntry } from './session/sessionTypes';
+import type { TurnSettlementKernelProfile } from './ir';
+import type {
+  EngineHandoverReceipt,
+  LiveSession,
+  SessionManagerOptions,
+  SubagentTranscriptCacheEntry,
+} from './session/sessionTypes';
 import { projectMetasForBroadcast } from './session/sessionTypes';
 import { SessionPersistenceCoordinator, reconcileLoadedMessages } from './session/sessionPersistenceHelpers';
 import { SessionUsageLedgerCoordinator, normalizeModelName, rowSegments } from './session/sessionUsageLedgerCoordinator';
@@ -161,11 +171,11 @@ import type { SessionRuntimeLifecycle } from './session/sessionRuntimeLifecycle'
 import type { SessionSubagentCoordinator } from './session/sessionSubagentCoordinator';
 import type { SessionWorktreeCoordinator } from './session/sessionWorktreeCoordinator';
 import type { SessionLifecycleOpsCoordinator } from './session/sessionLifecycleOpsCoordinator';
+import type { SessionSwarmCoordinator } from './session/sessionSwarmCoordinator';
 import { assembleSessionCoordinators } from './session/sessionCoordinatorAssembly';
 import { createSessionManagerState, type RuntimeSnapEntry } from './session/sessionManagerState';
 import {
   applySidechatSessionDefaults,
-  compactSessionRuntime,
   computeMessageRevisionStamp,
   ensureSessionBgTasks,
   evaluateLongSilenceInvariantsForSessions,
@@ -196,11 +206,19 @@ import {
 } from './session/sessionNoticeOps';
 import { SessionDerivedRegistry } from './session/sessionDerivedRegistry';
 
-export type { EngineHandoverReceipt } from './session/sessionTypes';
+export type {
+  AdapterFactoryContext,
+  EngineHandoverReceipt,
+  SessionManagerClock,
+  SessionManagerOptions,
+} from './session/sessionTypes';
 export { WorkspaceMissingError, projectMetasForBroadcast } from './session/sessionTypes';
 export type { BrowserToolProvider, ComputerToolProvider } from './toolProviders';
+import type { SessionPort } from '../app/sessionPort';
 
-export class SessionManager {
+export class SessionManager implements SessionPort {
+  private readonly nowMs: () => number;
+  private readonly nextId: () => string;
   private readonly persistenceCoordinator: SessionPersistenceCoordinator;
   private readonly usageLedgerCoordinator: SessionUsageLedgerCoordinator;
   private readonly usageRuntimeCoordinator: SessionUsageRuntimeCoordinator;
@@ -213,6 +231,7 @@ export class SessionManager {
   private readonly lifecycleOpsCoordinator: SessionLifecycleOpsCoordinator;
   private readonly derivedRegistry = new SessionDerivedRegistry();
   private readonly towerOps: SessionTowerOps;
+  private readonly swarmCoordinator: SessionSwarmCoordinator;
   private get hostsForRegistry(): EngineHostRefs {
     return {
       kapHost: this.kapHost,
@@ -338,11 +357,19 @@ export class SessionManager {
     return this.runtimeSnaps.get(sessionId);
   }
 
+  remoteRuntimeSnapshot(sessionId: string): RuntimeSnapEntry | undefined {
+    return this.runtimeSnapshotFor(sessionId);
+  }
+
   /** 读取后台任务计数（bgAlive/bgPending）。 */
   backgroundCountsFor(sessionId: string): { alive: number; pending: number } | undefined {
     const rec = this.sessions.get(sessionId);
     if (!rec) return undefined;
     return { alive: rec.bgAlive ?? 0, pending: rec.bgPending ?? 0 };
+  }
+
+  remoteBackgroundCounts(sessionId: string): { alive: number; pending: number } | undefined {
+    return this.backgroundCountsFor(sessionId);
   }
 
   /** 跨引擎后台任务台账快照（`background.task.*` 的权威全量视图）。 */
@@ -356,6 +383,7 @@ export class SessionManager {
       sessionId,
       (id) => this.agyRecovery.isHandovering(id),
       (id, ev) => this.forward(id, ev),
+      (sid, snap) => this.usageRuntimeCoordinator.onBackgroundTasksSnapshot(sid, snap),
     );
   }
 
@@ -363,9 +391,13 @@ export class SessionManager {
     resetSessionEngineBgTasks(s);
   }
 
-  /** 消息修订签名（驻留会话用 store rev，未驻留用磁盘 mtimeMs:size）。 */
+  /** 远程摘要签名：驻留或 pendingEvict 用 store rev；未驻留合并 `.json` 与 `.journal.jsonl`。 */
   messageRevisionStamp(sessionId: string): string | undefined {
     return computeMessageRevisionStamp(this.messageStore, (id) => this.messagesFile(id), sessionId);
+  }
+
+  messageStampForRemote(sessionId: string): string | undefined {
+    return this.messageRevisionStamp(sessionId);
   }
 
   private noteRuntimeSnap(sessionId: string, patch: Partial<RuntimeSnapEntry>): void {
@@ -410,6 +442,9 @@ export class SessionManager {
   /** 会话是否正在执行「回退到某个提问」事务（undo-to-prompt）。 */
   isUndoing(sessionId: string): boolean {
     return this.undoingSessions.has(sessionId);
+  }
+  isCompacting(sessionId: string): boolean {
+    return this.compactingSessions.has(sessionId);
   }
   private batchTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly BATCH_WINDOW_MS = 16;
@@ -502,8 +537,11 @@ export class SessionManager {
     private readonly dshHost: EngineHostRefs['dshHost'],
     private readonly dshCatalog: EngineHostRefs['dshCatalog'],
     private readonly directUsage: DirectUsageRecorder,
+    private readonly options: SessionManagerOptions = {},
   ) {
     const smRef = this;
+    this.nowMs = options.clock ? () => options.clock!.now() : Date.now;
+    this.nextId = options.idGenerator ?? randomUUID;
     this.userDataDir = app.getPath('userData');
     // dsh 宿主是**单连接多逻辑流**：采集必须按帧里的 sessionId 路由到会话采集器，
     // 路由不到就丢（见 runtimeWire/sessionRoute.ts）。tap 常驻但只在有采集器时落帧。
@@ -555,6 +593,18 @@ export class SessionManager {
       refreshOmpCatalog,
       resolveModelContextWindow: (engine, modelId) =>
         resolveModelContextWindow(engine, modelId, { opencodeHost: this.opencodeHost, dshCatalog: this.dshCatalog }),
+      resolveMaxEngineContextWindow: (engine, hiddenSlugs) =>
+        resolveMaxEngineContextWindow(
+          engine,
+          { opencodeHost: this.opencodeHost, dshCatalog: this.dshCatalog },
+          hiddenSlugs,
+        ),
+      supportsRuntimeFork: (engine) =>
+        ENGINE_REGISTRY[engine]?.capability.fork.state === 'native' ||
+        ENGINE_REGISTRY[engine]?.usesRuntimeForkSource === true,
+      nowMs: () => this.nowMs(),
+      nextId: () => this.nextId(),
+      adapterFactoryInjected: Boolean(this.options.adapterFactory),
       resolveSubagentDefsForMeta,
       isShuttingDown: () => this.shuttingDown,
       setShuttingDown: (value) => { this.shuttingDown = value; },
@@ -606,8 +656,8 @@ export class SessionManager {
       notifyTaskComplete: (meta) => this.notifyTaskComplete(meta),
       flushBackgroundUsage: (...args) => this.flushBackgroundUsage(...args),
       checkpointInFlightUsage: (sessionId, adapter) => this.checkpointInFlightUsage(sessionId, adapter),
-      checkpointRow: (turnId, model, apiCalls, input, output, cached, contextUsed, ts, engine, byModel, durationMs, toolCalls, outputDurationMs) =>
-        this.checkpointRow(turnId, model, apiCalls, input, output, cached, contextUsed, ts, engine, byModel, durationMs, toolCalls, outputDurationMs),
+      checkpointRow: (turnId, model, apiCalls, input, output, cached, contextUsed, ts, engine, byModel, durationMs, toolCalls, outputDurationMs, checkpointSource) =>
+        this.checkpointRow(turnId, model, apiCalls, input, output, cached, contextUsed, ts, engine, byModel, durationMs, toolCalls, outputDurationMs, checkpointSource),
       ownUsageCost: (sessionId) => this.ownUsageCost(sessionId),
       bgTasksFor: (sessionId) => this.bgTasksFor(sessionId),
       resetEngineBgTasks: (s) => this.resetEngineBgTasks(s),
@@ -708,6 +758,7 @@ export class SessionManager {
     this.subagentCoordinator = assembled.subagentCoordinator;
     this.worktreeCoordinator = assembled.worktreeCoordinator;
     this.lifecycleOpsCoordinator = assembled.lifecycleOpsCoordinator;
+    this.swarmCoordinator = assembled.swarmCoordinator;
     this.shadowGuard = assembled.shadowGuard;
 
     this.loadPersistedMetas();
@@ -802,8 +853,8 @@ export class SessionManager {
     this.outbox.replaceAll(next);
   }
 
-  commandIdForTurn(sessionId: string, turnId: number): string | undefined {
-    const epoch = this.sessions.get(sessionId)?.adapterEpoch ?? 0;
+  commandIdForTurn(sessionId: string, turnId: number, producerEpoch?: number): string | undefined {
+    const epoch = producerEpoch ?? this.sessions.get(sessionId)?.adapterEpoch ?? 0;
     return this.commandCausality.commandIdForTurn(sessionId, epoch, turnId);
   }
 
@@ -1452,12 +1503,7 @@ export class SessionManager {
   }
 
   async compact(sessionId: string): Promise<void> {
-    return compactSessionRuntime({
-      sessionId,
-      require: (id) => this.require(id),
-      compactingSessions: this.compactingSessions,
-      ensureRuntime: (s) => this.ensureRuntime(s),
-    });
+    return this.lifecycleOpsCoordinator.compact(sessionId);
   }
 
   /** 原生「继续生成」：调用实现了 `Continuable` facet 的适配器，以空 prompt 续跑 上一回合失败且可续的请求（dsh `conversationContinuation`）。 */
@@ -1607,6 +1653,10 @@ export class SessionManager {
   async setSwarm(sessionId: string, active: boolean): Promise<void> {
     return this.promptCoordinator.setSwarm(sessionId, active);
   }
+
+  swarmSnapshotFor(id: string): SwarmSnapshot | null { return this.swarmCoordinator.snapshotFor(id); }
+  swarmBoardFor(id: string): Promise<SwarmBoardView> { return this.swarmCoordinator.boardFor(id); }
+  refreshSwarmSnapshot(id: string, o?: { force?: boolean }): Promise<SwarmSnapshot | null> { return this.swarmCoordinator.refresh(id, o); }
 
   /** 原生塔模式开关（kimi KAP）。 */
   async setTower(sessionId: string, active: boolean, base?: string): Promise<void> {
@@ -1759,7 +1809,7 @@ export class SessionManager {
   }
 
   private evaluateLongSilenceInvariants(): void {
-    evaluateLongSilenceInvariantsForSessions(this.sessions, this.turnInvariants);
+    evaluateLongSilenceInvariantsForSessions(this.sessions, this.turnInvariants, this.nowMs());
   }
 
   private runtimeWireRecorderFor(meta: SessionMeta): RuntimeWireRecorder | undefined {
@@ -1891,7 +1941,7 @@ export class SessionManager {
   }
 
   readonly outbox: OutboxStore;
-  readonly commandCausality = new CommandCausalityTracker();
+  readonly commandCausality = new CommandCausalityTracker(() => this.nowMs(), () => this.nextId());
   private readonly queueCoordinator: SessionQueueCoordinator;
 
   /** 手机端在会话忙碌时排队（session.enqueue RPC）：折进渲染层同一 outbox FIFO */
@@ -2079,6 +2129,8 @@ export class SessionManager {
       pendingGoalDoneMsg: this.pendingGoalDoneMsg,
       bgNoticeBuf: this.bgNoticeBuf,
       forward: (sessionId: string, event: EngineEvent) => this.forward(sessionId, event),
+      nowMs: () => this.nowMs(),
+      nextId: () => this.nextId(),
     };
   }
 
@@ -2392,8 +2444,15 @@ export class SessionManager {
    *  本适配器的 sink 绑定这个号，之后会话只要推进 epoch（close/rehome/suspend/
    *  CLI 升级/engine-exited），它的任何帧都会在 onEngineEvent 入口被丢弃。 */
   private async buildAdapter(meta: SessionMeta, resumeSessionId?: string, startupFacts?: MessageStartupFacts, adapterEpoch = 0): Promise<FacetedEngineAdapter> {
-    const settings = this.settings.get();
     const sink = this.adapterEventSink(meta.id, adapterEpoch);
+    if (this.options.adapterFactory) {
+      const injected = await this.options.adapterFactory(meta.engine, meta.id, { meta, sink, resumeSessionId, startupFacts, adapterEpoch });
+      asSteerBoundaryNotifying(injected)?.setSteerBoundaryListener(() => {
+        if ((this.sessions.get(meta.id)?.adapterEpoch ?? 0) === adapterEpoch) this.turnOrdering.noteSteerBoundary(meta.id);
+      });
+      return injected;
+    }
+    const settings = this.settings.get();
     const extraRoots = this.extraRootsOf(meta.id);
     const builtinMcp = collectBuiltinMcp(this.builtinMcpProviders.values(), {
       sessionId: meta.id,
@@ -2476,8 +2535,9 @@ export class SessionManager {
      *  严禁进 merge 键/内容指纹。 */
     toolCalls?: number,
     outputDurationMs?: number,
+    checkpointSource?: UsageRow['checkpointSource'],
   ): UsageRow {
-    return this.usageRuntimeCoordinator.checkpointRow(turnId, model, calls, input, output, cached, contextUsed, ts, engine, byModel, genMs, toolCalls, outputDurationMs);
+    return this.usageRuntimeCoordinator.checkpointRow(turnId, model, calls, input, output, cached, contextUsed, ts, engine, byModel, genMs, toolCalls, outputDurationMs, checkpointSource);
   }
 
   /** **冲账**：把「引擎已发生、但不属于任何在途回合」的用量落成兜底台账行。 */
@@ -2628,6 +2688,15 @@ export class SessionManager {
     return m ? { engine: m.engine, engineSessionId: m.engineSessionId } : undefined;
   }
 
+  adapterEpochOf(sessionId: string): number {
+    return this.sessions.get(sessionId)?.adapterEpoch ?? 0;
+  }
+
+  turnSettlementProfileFor(sessionId: string, engineVersion?: string): TurnSettlementKernelProfile | undefined {
+    const s = this.sessions.get(sessionId);
+    return s ? resolvePluginProtocolProfile(s.meta.engine, engineVersion)?.turnSettlement : undefined;
+  }
+
   /** 赛马费用估算用的会话模型名（用户选择值，可能为 claude 别名槽位，
    *  调用方须经 SessionManager.normalizeModelName 归一）；会话不存在 → undefined。 */
   sessionModelOf(sessionId: string): string | undefined {
@@ -2645,17 +2714,9 @@ export class SessionManager {
     return s;
   }
 
-  /** 刷新该会话自身的 updatedAt 后落盘 —— 仅限真实对话活动（prompt 派发、
-   *  回合开跑/结束）调用；置顶/锁定/归档/已读/重命名/模型/思考/权限/工作区/
-   *  切引擎等展示态与配置操作一律直接 persistMetas()，绝不刷「最近活动时间」。
-   *  只刷本体：fork / 切引擎子分支的活动不再沿 parentId 链物理改写祖先的
-   *  updatedAt —— 「最近活动时间」属于真实发生对话的那个会话，父卡片不该
-   *  显示「刚刚」（旧实现整链覆写导致父卡时间失真并顶到「已完成」列首）。
-   *  排序期的家族冒泡（computeFamilyTimestamps，list() / search() / 托盘）
-   *  负责让有新进展的分支所在整棵树浮到顶层，父级自身时间保持真实。
-   *  渲染层 chatStore 同规则镜像。 */
+  /** 刷新该会话自身的 updatedAt 后落盘（排序期家族冒泡由 computeFamilyTimestamps 承载）。 */
   private touch(meta: SessionMeta): void {
-    meta.updatedAt = Date.now();
+    meta.updatedAt = this.nowMs();
     this.persistMetas();
   }
 
@@ -2725,6 +2786,8 @@ export class SessionManager {
       commandCausality: sm.commandCausality,
       removeSessionArtifacts: (meta: SessionMeta) => sm.removeSessionArtifacts(meta),
       dropTowerSnapshot: (sessionId: string) => sm.dropTowerSnapshot(sessionId),
+      dropSwarmSnapshot: (sessionId: string) => sm.swarmCoordinator.drop(sessionId),
+      clearSwarm: () => sm.swarmCoordinator.clearAll(),
       getIdleAdapterSweep: () => sm.idleAdapterSweep,
       setIdleAdapterSweep: (timer: ReturnType<typeof setInterval> | null) => { sm.idleAdapterSweep = timer; },
       getUsageCheckpointSweep: () => sm.usageCheckpointSweep,

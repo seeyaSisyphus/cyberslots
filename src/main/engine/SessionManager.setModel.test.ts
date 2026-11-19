@@ -112,4 +112,67 @@ describe('setModel 快照与公告对齐（适配器不在场）', () => {
     await sm.setModel('s3', 'p/glm');
     expect(sessionManagerSeam(sm).runtimeSnaps.get('s3')?.models).toEqual({ current: 'p/glm', available: [] });
   });
+
+  it('启动竞态：warmUp 因旧模型失败时，在途 setModel 立即接管新模型并重跑成功不回滚', async () => {
+    const sm = makeSM();
+    const live = injectSession(sm, metaOf('s4', 'antigravity', { modelId: 'gemini-pro-orchestrator', cwd: '' }));
+    let markFirstStart!: () => void;
+    const firstStartEntered = new Promise<void>((r) => { markFirstStart = r; });
+    let releaseFirstStart!: () => void;
+    const firstStartGate = new Promise<void>((r) => { releaseFirstStart = r; });
+    const startedModels: string[] = [];
+
+    sessionManagerSeam(sm).setBuildAdapter(async (meta) => {
+      startedModels.push(meta.modelId);
+      return makeFakeEngineAdapter({
+        start: async () => {
+          if (meta.modelId === 'gemini-pro-orchestrator') {
+            markFirstStart();
+            await firstStartGate;
+            throw Object.assign(new Error('Unknown model ID: gemini-pro-orchestrator'), {
+              code: 'antigravity-model-unavailable',
+            });
+          }
+          return { engineSessionId: 'conv-new' };
+        },
+        setModel: async () => undefined,
+      });
+    });
+
+    const warmUpPromise = sm.warmUp('s4');
+    await firstStartEntered;
+
+    const setModelPromise = sm.setModel('s4', 'gemini-4-hydrogen');
+    releaseFirstStart();
+
+    await Promise.all([warmUpPromise, setModelPromise]);
+    expect(startedModels).toEqual(['gemini-pro-orchestrator', 'gemini-4-hydrogen']);
+    expect(live.meta.modelId).toBe('gemini-4-hydrogen');
+    expect(live.adapter).toBeDefined();
+    expect(live.desiredModel).toBeUndefined();
+    expect(sessionManagerSeam(sm).runtimeSnaps.get('s4')?.models?.current).toBe('gemini-4-hydrogen');
+  });
+
+  it('启动竞态：旧启动失败后 !s.adapter 且新模型未参与该启动，setModel 隔离旧错并离线切新模型不回滚', async () => {
+    const sm = makeSM();
+    const live = injectSession(sm, metaOf('s5', 'antigravity', { modelId: 'gemini-pro-orchestrator', cwd: '' }));
+    live.modelFailureCount = new Map([['gemini-4-hydrogen', 3]]);
+    let rejectStarting!: (err: Error) => void;
+    live.starting = new Promise<void>((_res, rej) => { rejectStarting = rej; });
+    const events: EngineEventEnvelope[] = [];
+    const unsub = sm.domainEvents.onEnvelopeBatch((batch) => events.push(...batch));
+
+    const p = sm.setModel('s5', 'gemini-4-hydrogen');
+    rejectStarting(new Error('Antigravity ACP connection closed'));
+    await p;
+
+    expect(live.meta.modelId).toBe('gemini-4-hydrogen');
+    expect(live.modelFailureCount?.has('gemini-4-hydrogen')).toBe(false);
+    expect(sessionManagerSeam(sm).runtimeSnaps.get('s5')?.models?.current).toBe('gemini-4-hydrogen');
+    sessionManagerSeam(sm).flushBatchNow();
+    unsub();
+    expect(
+      events.some((e) => e.sessionId === 's5' && e.event.type === 'session.meta' && e.event.patch.modelId === 'gemini-4-hydrogen'),
+    ).toBe(true);
+  });
 });

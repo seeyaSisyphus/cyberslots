@@ -1,40 +1,46 @@
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
-import type {
-  RaceGroup,
-  RaceRole,
-  RaceRoleConfig,
-  RaceRoleConfigs,
-  RacerRole,
+import {
+  RACE_ROLES,
+  RACER_ROLES,
+  type RaceGroup,
+  type RaceRole,
+  type RaceRoleConfig,
+  type RaceRoleConfigs,
+  type RacerRole,
 } from '@shared/race';
-import { RACE_ROLES, RACER_ROLES } from '@shared/race';
-import { raceCommandAllowed } from '@shared/raceMachine';
+import {
+  raceCommandAllowed,
+  type RaceRuntimeState,
+  type RaceTransition,
+  type RaceTransitionResult,
+} from '@shared/raceReducer';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { log } from '../log/logger';
 import { automatedPromptBlockedDisplayText } from '../infra/automatedPromptGuard';
 import {
-  AUDIT_STALL_FLAG,
-  REJECT_ALL_FLAG,
-  USER_STOP_FLAG,
   classifyChainFailure,
-  isNotDeliveredError,
-  shouldRetryTurnError,
+  isSupersededError,
 } from './raceChainError';
+import type { RoleTurnRunner } from './RoleTurnRunner';
 import type { RaceSessionHost } from './RaceOrchestrator';
 import { L } from '../i18n';
 
 export interface RaceRoleSupportHost {
   readonly groups: Map<string, RaceGroup>;
   readonly host: RaceSessionHost;
-  readonly pendingTurns: Map<string, () => void>;
-  readonly retryWaits: Map<string, (userStopped?: boolean) => void>;
-  readonly resuming: Set<string>;
-  readonly retrying: Set<string>;
-  readonly chainActive: Set<string>;
-  readonly gen: Map<string, number>;
+  readonly roleRunner: RoleTurnRunner;
   touch(g: RaceGroup): void;
   planKeyOf(r: RacerRole): 'planA' | 'planB' | 'planC';
   rebutKeyOf(r: RacerRole): 'rebuttalA' | 'rebuttalB' | 'rebuttalC';
-  clearInterrupted(g: RaceGroup): void;
+  clearInterrupted(g: RaceGroup, emitStage?: boolean, persist?: boolean): boolean;
+  commitTransition(
+    g: RaceGroup,
+    transition: RaceTransition,
+    opts?: { persist?: boolean; emit?: boolean },
+  ): RaceTransitionResult;
+  runtimeOf(raceId: string): RaceRuntimeState;
+  isRoleSessionBusy(sessionId: string | undefined): boolean;
+  setRolePreparing(g: RaceGroup, role: RaceRole, active: boolean): void;
   ensureRole(g: RaceGroup, role: Exclude<RaceRole, 'preJudge'>): Promise<string>;
   racerStagePrompt(g: RaceGroup, r: RacerRole): string;
   runRacerTurn(
@@ -50,14 +56,6 @@ export interface RaceRoleSupportHost {
   runFuse(g: RaceGroup): Promise<void>;
   runRevise(g: RaceGroup, annotation: string): Promise<void>;
   resume(raceId: string): void;
-  runTurn(
-    g: RaceGroup,
-    sessionId: string,
-    text: string,
-    cfg: RaceRoleConfig,
-    attachments?: string[],
-    echoMessageId?: string,
-  ): Promise<string>;
 }
 
 /** 单角色引擎归一/校验 —— 建场 / 载入 / 更新三条入口的**单一真源**：
@@ -119,21 +117,17 @@ export function applyRaceUpdateRole(ctx: RaceRoleSupportHost, raceId: string, ro
   if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
   const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
   const prevSession = g.sessions[racer];
-  ctx.retryWaits.get(prevSession ?? '')?.();
-  const wasRunning = prevSession ? (ctx.pendingTurns.has(prevSession) || ctx.retryWaits.has(prevSession)) : false;
+  ctx.roleRunner.wakeRetryWait(raceId, racer);
+  const wasRunning = prevSession ? ctx.isRoleSessionBusy(prevSession) : false;
   const racerStage = g.stage === 'planning' || g.stage === 'rebuttal';
-  g.roles = { ...g.roles, [racer]: cfg };
-  if (respawn && !racerStage) delete g.sessions[racer];
-  const art = { ...g.artifacts };
-  if (g.stage === 'planning') {
-    delete art[ctx.planKeyOf(racer)];
-    delete art[ctx.rebutKeyOf(racer)];
-  } else if (g.stage === 'rebuttal') {
-    delete art[ctx.rebutKeyOf(racer)];
-  }
-  g.artifacts = art;
-  ctx.touch(g);
-  ctx.host.emit(g.id, { type: 'race.artifacts', artifacts: art });
+  if (respawn && !racerStage) ctx.roleRunner.abortRoleTurn(raceId, racer, 'retire-session');
+  ctx.commitTransition(g, {
+    type: 'role.updateConfig',
+    role: racer,
+    config: cfg,
+    invalidateStageArtifacts: racerStage,
+    retireSession: respawn && !racerStage,
+  });
   if (!respawn && wasRunning) return;
   if (racerStage) applyRaceRetryRacer(ctx, raceId, racer);
 }
@@ -142,22 +136,19 @@ function applyRaceUpdateJudge(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: RaceR
   const prev = g.roles.judge;
   if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
   const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
-  g.roles = { ...g.roles, judge: cfg };
   const judgeId = g.sessions.judge;
-  const running = judgeId ? (ctx.pendingTurns.has(judgeId) || ctx.retryWaits.has(judgeId)) : false;
+  const running = judgeId ? ctx.isRoleSessionBusy(judgeId) : false;
   if (respawn && judgeId) {
-    ctx.host.cancelTurn(judgeId);
-    ctx.pendingTurns.get(judgeId)?.();
-    ctx.pendingTurns.delete(judgeId);
-    ctx.retryWaits.get(judgeId)?.();
-    delete g.sessions.judge;
+    ctx.roleRunner.abortRoleTurn(g.id, 'judge', 'retire-session');
   }
-  ctx.touch(g);
+  ctx.commitTransition(g, { type: 'role.updateConfig', role: 'judge', config: cfg, retireSession: respawn });
   if (g.stage !== 'judging') return;
   if (!respawn && running) return;
   if (g.adopt && !g.finalPlan) {
+    ctx.clearInterrupted(g, true);
     void ctx.safe(g.id, () => ctx.runFuse(g));
   } else if (g.finalPlan && g.annotations.length >= g.finalPlanVersion) {
+    ctx.clearInterrupted(g, true);
     void ctx.safe(g.id, () => ctx.runRevise(g, g.annotations[g.annotations.length - 1]!));
   }
 }
@@ -173,20 +164,15 @@ function applyRaceUpdateBuilder(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: Rac
     return;
   }
   const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
-  g.roles = { ...g.roles, builder: cfg };
-  ctx.touch(g);
+  ctx.commitTransition(g, { type: 'role.updateConfig', role: 'builder', config: cfg });
   if (g.stage !== 'building' && g.stage !== 'repairing') return;
   const builderId = g.sessions.builder;
-  const running = builderId ? (ctx.pendingTurns.has(builderId) || ctx.retryWaits.has(builderId)) : false;
+  const running = ctx.isRoleSessionBusy(builderId);
   if (!respawn && running) return;
-  if (ctx.resuming.has(g.id)) return;
-  if (Object.entries(g.sessions).some(([r, sid]) => r !== 'builder' && !!sid && ctx.pendingTurns.has(sid))) return;
+  if (ctx.runtimeOf(g.id).resuming) return;
+  if (Object.entries(g.sessions).some(([r, sid]) => r !== 'builder' && ctx.isRoleSessionBusy(sid))) return;
   if (respawn && builderId) {
-    ctx.host.cancelTurn(builderId);
-    ctx.pendingTurns.get(builderId)?.();
-    ctx.pendingTurns.delete(builderId);
-    ctx.retryWaits.get(builderId)?.();
-    delete g.sessions.builder;
+    ctx.roleRunner.abortRoleTurn(g.id, 'builder', 'retire-session');
   }
   ctx.resume(g.id);
 }
@@ -195,26 +181,26 @@ function applyRaceUpdateAuditor(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: Rac
   const prev = g.roles.auditor;
   if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
   const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
-  g.roles = { ...g.roles, auditor: cfg };
-  ctx.touch(g);
+  ctx.commitTransition(g, { type: 'role.updateConfig', role: 'auditor', config: cfg });
   if (g.stage !== 'auditing' && g.stage !== 'repairing') return;
   const auditorId = g.sessions.auditor;
-  const running = auditorId ? (ctx.pendingTurns.has(auditorId) || ctx.retryWaits.has(auditorId)) : false;
+  const preparing = Boolean(g.preparingRoles?.includes('auditor'));
+  const running = ctx.isRoleSessionBusy(auditorId) || preparing;
   if (!respawn && running) return;
-  if (ctx.resuming.has(g.id)) return;
-  if (Object.entries(g.sessions).some(([r, sid]) => r !== 'auditor' && !!sid && ctx.pendingTurns.has(sid))) {
+  if (ctx.runtimeOf(g.id).resuming) return;
+  if (Object.entries(g.sessions).some(([r, sid]) => r !== 'auditor' && ctx.isRoleSessionBusy(sid))) {
     if (respawn && !running && auditorId) {
-      delete g.sessions.auditor;
+      ctx.roleRunner.abortRoleTurn(g.id, 'auditor', 'retire-session', { cancelHost: false });
       ctx.touch(g);
     }
     return;
   }
   if (respawn && auditorId) {
-    ctx.host.cancelTurn(auditorId);
-    ctx.pendingTurns.get(auditorId)?.();
-    ctx.pendingTurns.delete(auditorId);
-    ctx.retryWaits.get(auditorId)?.();
-    delete g.sessions.auditor;
+    ctx.roleRunner.abortRoleTurn(g.id, 'auditor', 'retire-session');
+  }
+  if (preparing) {
+    ctx.commitTransition(g, { type: 'runtime.bumpGeneration' }, { persist: false, emit: false });
+    ctx.setRolePreparing(g, 'auditor', false);
   }
   ctx.resume(g.id);
 }
@@ -228,16 +214,10 @@ export function applyRaceRetryRacer(ctx: RaceRoleSupportHost, raceId: string, ro
   if (!g.roles[racer] || g.eliminated?.includes(racer)) return;
   const key = g.stage === 'planning' ? ctx.planKeyOf(racer) : ctx.rebutKeyOf(racer);
   if (g.artifacts?.[key]) return;
-  const tag = `${raceId}:${racer}`;
-  if (ctx.retrying.has(tag)) return;
-  ctx.retrying.add(tag);
-  const old = g.sessions[racer];
-  if (old) {
-    ctx.host.cancelTurn(old);
-    ctx.pendingTurns.get(old)?.();
-    ctx.pendingTurns.delete(old);
-    ctx.retryWaits.get(old)?.();
-    delete g.sessions[racer];
+  if (ctx.runtimeOf(raceId).retryingRoles.includes(racer)) return;
+  ctx.commitTransition(g, { type: 'runtime.setRetrying', role: racer, active: true }, { persist: false, emit: false });
+  if (g.sessions[racer]) {
+    ctx.roleRunner.abortRoleTurn(raceId, racer, 'retire-session');
   }
   ctx.clearInterrupted(g);
   void ctx
@@ -250,7 +230,10 @@ export function applyRaceRetryRacer(ctx: RaceRoleSupportHost, raceId: string, ro
       },
       racer,
     )
-    .finally(() => ctx.retrying.delete(tag));
+    .finally(() => {
+      const cur = ctx.groups.get(raceId);
+      if (cur) ctx.commitTransition(cur, { type: 'runtime.setRetrying', role: racer, active: false }, { persist: false, emit: false });
+    });
 }
 
 export async function applyRaceSendSteering(
@@ -268,7 +251,7 @@ export async function applyRaceSendSteering(
       : g.stage === 'auditing'
         ? 'auditor'
         : undefined;
-  if (!role || g.interrupted || g.sessions[role] !== sessionId || !ctx.pendingTurns.has(sessionId)) {
+  if (!role || g.interrupted || g.sessions[role] !== sessionId || !ctx.roleRunner.hasPendingTurnForSession(raceId, role, sessionId)) {
     throw new Error('race_not_steerable');
   }
   if (!text.trim() && attachments.length === 0) throw new Error('race_empty_steering');
@@ -278,112 +261,59 @@ export async function applyRaceSendSteering(
   return { delivery: 'steered' };
 }
 
-function waitRaceRetry(
-  retryWaits: Map<string, (userStopped?: boolean) => void>,
-  sessionId: string,
-  delayMs: number,
-): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      retryWaits.delete(sessionId);
-      resolve();
-    }, delayMs);
-    retryWaits.set(sessionId, (userStopped = false) => {
-      clearTimeout(timer);
-      retryWaits.delete(sessionId);
-      reject(new Error(userStopped ? L('已手动停止该角色回合', 'Role turn stopped manually') + USER_STOP_FLAG : 'superseded'));
-    });
-  });
-}
-
-export async function runRaceTurnWithRetry(
-  ctx: RaceRoleSupportHost,
-  g: RaceGroup,
-  sessionId: string,
-  text: string,
-  cfg: RaceRoleConfig,
-  retryText?: string,
-  attachments?: string[],
-  echoMessageId?: string,
-): Promise<string> {
-  const maxAttempts = retryText ? 3 : 2;
-  const generation = ctx.gen.get(g.id) ?? 0;
-  let redeliverOriginal = false;
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const original = attempt === 1 || redeliverOriginal;
-      return await ctx.runTurn(g, sessionId, original ? text : (retryText ?? text), cfg, original ? attachments : undefined, attempt === 1 ? echoMessageId : undefined);
-    } catch (err) {
-      if (!shouldRetryTurnError(err)) throw err;
-      if (attempt >= maxAttempts) throw err;
-      redeliverOriginal = isNotDeliveredError(err);
-      try {
-        await waitRaceRetry(ctx.retryWaits, sessionId, 1500 * attempt);
-      } catch (waitErr) {
-        if (g.stage === 'done' || (ctx.gen.get(g.id) ?? 0) !== generation) throw new Error('superseded');
-        throw waitErr;
-      }
-      if (g.stage === 'done' || (ctx.gen.get(g.id) ?? 0) !== generation) throw new Error('superseded');
-    }
-  }
-}
-
 export function handleRaceChainFailure(
   ctx: RaceRoleSupportHost,
   raceId: string,
   err: unknown,
   lane?: RacerRole,
 ): void {
-  if (lane && ctx.chainActive.has(raceId)) {
+  if (lane && ctx.runtimeOf(raceId).chainActive) {
     log.warn('race', 'lane retry failed while stage chain alive', { raceId, role: lane }, err);
     return;
   }
-  ctx.chainActive.delete(raceId);
-  const message = err instanceof Error ? err.message : String(err);
-  if (message.includes('superseded')) return;
+  const cur = ctx.groups.get(raceId);
+  if (cur) {
+    ctx.commitTransition(cur, { type: 'runtime.setChainActive', active: false }, { persist: false, emit: false });
+  }
+  const message = (err instanceof Error ? err.message : String(err)).trim();
+  if (isSupersededError(err)) return;
   const kind = classifyChainFailure(err);
   if (kind === 'user-abort') {
-    const text = message.replace(USER_STOP_FLAG, '').trim();
     log.warn('race', 'stage chain stopped by user', { raceId }, err);
     const g = ctx.groups.get(raceId);
     if (g) {
-      g.error = text;
-      g.interrupted = true;
-      ctx.touch(g);
+      ctx.commitTransition(g, { type: 'halt.markInterrupted', message });
+    } else {
+      ctx.host.emit(raceId, { type: 'race.error', message });
     }
-    ctx.host.emit(raceId, { type: 'race.error', message: text });
     return;
   }
   if (kind === 'builder-rejected-all') {
     log.warn('race', 'repair stopped for manual review', { raceId }, err);
-    ctx.host.emit(raceId, {
-      type: 'race.error',
-      message: message.replace(REJECT_ALL_FLAG, '').trim(),
-    });
+    const g = ctx.groups.get(raceId);
+    if (g) {
+      ctx.commitTransition(g, { type: 'halt.markInterrupted', message });
+    } else {
+      ctx.host.emit(raceId, { type: 'race.error', message });
+    }
     return;
   }
   if (kind === 'audit-stalled') {
-    const text = message.replace(AUDIT_STALL_FLAG, '').trim();
     log.warn('race', 'audit stalled for manual review', { raceId }, err);
     const g = ctx.groups.get(raceId);
     if (g) {
-      g.error = text;
-      g.interrupted = true;
-      ctx.touch(g);
+      ctx.commitTransition(g, { type: 'halt.markInterrupted', message });
+    } else {
+      ctx.host.emit(raceId, { type: 'race.error', message });
     }
-    ctx.host.emit(raceId, { type: 'race.error', message: text });
     return;
   }
   log.error('race', 'stage chain failed', { raceId }, err);
   const g = ctx.groups.get(raceId);
-  const blocked = kind === 'automated-blocked';
+  const errText = kind === 'automated-blocked' ? automatedPromptBlockedDisplayText(message) : message;
   if (g) {
-    g.interrupted = true;
-    g.error = blocked ? automatedPromptBlockedDisplayText(message) : message;
-    ctx.touch(g);
+    ctx.commitTransition(g, { type: 'halt.markInterrupted', message: errText });
+  } else {
+    ctx.host.emit(raceId, { type: 'race.error', message: errText });
   }
-  ctx.host.emit(raceId, {
-    type: 'race.error',
-    message: blocked ? automatedPromptBlockedDisplayText(message) : message,
-  });
 }

@@ -3,9 +3,20 @@
  */
 import { join } from 'node:path';
 import { app } from 'electron';
-import { ENGINE_LABELS, type AppSettings, type EngineId, type EngineSwitchHandover, type RaceArtifactSelection, type SessionMeta, type UnifiedMessage } from '@shared/types';
+import { ENGINE_LABELS, type AnnotationSelection, type AppSettings, type ChatSelection, type EngineId, type EngineSwitchHandover, type SessionMeta, type UnifiedMessage } from '@shared/types';
 import type { XAgentRemotePort } from './xagentRpc';
-import { fromSelectionArtifactKind, toSelectionArtifactKind } from '@shared/selectionChips';
+import { extractFileChips } from '@shared/fileChips';
+import {
+  extractSelections,
+  fromSelectionArtifactKind,
+  isAnnotationSelection,
+  isCodeSelection,
+  isRaceArtifactSelection,
+  isTerminalSelection,
+  selectionChipLabeler,
+  toSelectionArtifactKind,
+} from '@shared/selectionChips';
+import { generateTitle } from '../titleGen';
 import { isRemoteVisible, type RemoteMessageBody, type RemoteRaceArtifactKind } from '@shared/remote';
 import type { SettingsStore } from '../config/settings';
 import { toRemoteError } from '../app/appResult';
@@ -276,6 +287,64 @@ export function messageBodyOf(deps: RpcDeps, sessionId: string, messageIdRaw: un
   return toRemoteMessageBody(msg);
 }
 
+/** 首条消息自动命名（远端路径补齐）：桌面渲染层在 sendPromptTo 里做这件事，
+ *  手机 session.send 直达主进程不经渲染层 —— 这里同口径复刻（chatStore.
+ *  autoTitleSession）：仍是默认标题哨兵（新会话 / New chat）时命名；设置为
+ *  AI 生成的等 AI 结果一次性落名（不先落截取式，避免「哨兵→截取→AI」两跳
+ *  闪烁），失败/未配置回退截取式，期间被改名（标题离开哨兵）则放弃，
+ *  绝不阻塞发送。rename 走 sessions.rename → touch，标题经 session.updated
+ *  / listChanged 推回手机。 */
+export function autoTitleRemote(
+  deps: RpcDeps,
+  sessionId: string,
+  text: string,
+  stripFileRefPaths?: readonly string[],
+  stripSelections?: readonly ChatSelection[],
+): void {
+  const sessions = deps.sessions;
+  const meta = sessions.list().find((s) => s.id === sessionId);
+  // 分支（fork / 切引擎）不自动命名：标题继承自源会话，首条消息不该覆盖它。
+  if (!meta || meta.parentId || !(meta.title === '新会话' || meta.title === 'New chat')) return;
+  const startTitle = meta.title;
+  // 魔法贴标记前置的消息：命名时先剥掉已知文件引用与选区标记，防标题变成
+  // 「main.ts(D:/proj/mai…」或「最终方案 v1 (裁判)(race:…」；剥空回退可读名称或原文。
+  let titleText = stripFileRefPaths?.length ? extractFileChips(text, stripFileRefPaths).text : text;
+  if (stripSelections?.length) {
+    titleText = extractSelections(titleText, stripSelections, selectionChipLabeler(msgLang(deps))).text;
+  }
+  if (!titleText.trim()) {
+    const firstSel = stripSelections?.[0];
+    if (firstSel) {
+      if (isRaceArtifactSelection(firstSel)) titleText = firstSel.title;
+      else if (isAnnotationSelection(firstSel)) titleText = firstSel.instruction;
+      else if (isCodeSelection(firstSel) || isTerminalSelection(firstSel)) titleText = firstSel.fileName;
+    }
+    if (!titleText.trim()) titleText = text;
+  }
+  const fallback = titleText.trim().slice(0, 24) || startTitle;
+  const applyFallback = (): void => {
+    const cur = sessions.list().find((s) => s.id === sessionId);
+    if (cur && cur.title === startTitle && fallback !== startTitle) sessions.rename(sessionId, fallback);
+  };
+  const tg = deps.settings.get().titleGen;
+  if (!tg || tg.mode !== 'ai' || !titleText.trim() || !deps.directUsage) {
+    applyFallback();
+    return;
+  }
+  void generateTitle(tg, titleText, deps.directUsage)
+    .then((ai) => {
+      const cur = sessions.list().find((s) => s.id === sessionId);
+      if (!cur || cur.title !== startTitle) return;
+      if (ai) {
+        sessions.rename(sessionId, ai);
+        log.info(SCOPE, 'session auto-titled via remote', { sessionId });
+      } else applyFallback();
+    })
+    .catch((err: unknown) => {
+      log.warn(SCOPE, 'remote auto title failed', { sessionId }, err instanceof Error ? err : undefined);
+      applyFallback();
+    });
+}
 /** 附件根目录（userData/remote-attachments）。 */
 export function attachmentRoot(_deps: RpcDeps): string {
   return join(app.getPath('userData'), 'remote-attachments');
@@ -322,10 +391,11 @@ export function ingestFileAttachments(_deps: RpcDeps, meta: SessionMeta, raw: un
   });
 }
 
-/** session.send 系 selections（赛马产物魔法贴）边界校验。
- *  仅放行 race_artifact，约束总数 ≤ MAX_FILE_ATTACHMENTS、正文 ≤ MAX_SEND_TEXT_CHARS；
- *  若编辑synced队列项回填后未传快照正文，尝试从当前赛马权威群组读取兜底。 */
-export function ingestSelections(deps: RpcDeps, raw: unknown): RaceArtifactSelection[] {
+/** session.send 系 selections（4 类魔法贴选区）边界校验。
+ *  放行 race_artifact / annotation / TerminalSelection / CodeSelection，约束总数 ≤ MAX_FILE_ATTACHMENTS、
+ *  正文 ≤ MAX_SEND_TEXT_CHARS；CodeSelection 强制校验工作区边界，annotation 剥离客户端传入的本地附件路径；
+ *  race_artifact 缺正文时尝试从当前赛马权威群组读取兜底。 */
+export function ingestSelections(deps: RpcDeps, raw: unknown, meta?: SessionMeta): ChatSelection[] {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new RemoteError(-32602, 'invalid_params: selections');
   if (raw.length > MAX_FILE_ATTACHMENTS) throw new RemoteError(-32602, 'invalid_params: too many selections');
@@ -335,37 +405,127 @@ export function ingestSelections(deps: RpcDeps, raw: unknown): RaceArtifactSelec
       throw new RemoteError(-32602, 'invalid_params: selections[]');
     }
     const o = item as Record<string, unknown>;
-    if (o.kind !== 'race_artifact') throw new RemoteError(-32602, 'invalid_params: selections[].kind');
-    const id = str(o.id, 'selections[].id', 128);
-    const raceId = str(o.raceId, 'selections[].raceId', 128);
-    const rawKind = str(o.artifactKind, 'selections[].artifactKind', 32);
-    if (rawKind !== 'preJudge' && !validKinds.includes(rawKind)) {
-      throw new RemoteError(-32602, 'invalid_params: selections[].artifactKind');
+    if (o.kind === 'race_artifact') {
+      const id = str(o.id, 'selections[].id', 128);
+      const raceId = str(o.raceId, 'selections[].raceId', 128);
+      const rawKind = str(o.artifactKind, 'selections[].artifactKind', 32);
+      if (rawKind !== 'preJudge' && !validKinds.includes(rawKind)) {
+        throw new RemoteError(-32602, 'invalid_params: selections[].artifactKind');
+      }
+      const artifactKind = rawKind === 'preJudge' ? 'preJudge' : toSelectionArtifactKind(rawKind as RemoteRaceArtifactKind);
+      const title = str(o.title, 'selections[].title', 256);
+      const roleLabel = optStr(o.roleLabel, 128);
+      let text: string;
+      if (typeof o.text === 'string') {
+        if (o.text.length > MAX_SEND_TEXT_CHARS) throw new RemoteError(-32602, 'invalid_params: selections[].text too long');
+        text = o.text;
+      } else if (o.text === undefined) {
+        text = '';
+      } else {
+        throw new RemoteError(-32602, 'invalid_params: selections[].text');
+      }
+      if (!text) {
+        const group = deps.race?.get(raceId);
+        if (group) text = readRaceArtifactBody(group, fromSelectionArtifactKind(artifactKind));
+      }
+      return {
+        id,
+        kind: 'race_artifact' as const,
+        raceId,
+        artifactKind,
+        title,
+        ...(roleLabel ? { roleLabel } : {}),
+        text,
+      };
     }
-    const artifactKind = rawKind === 'preJudge' ? 'preJudge' : toSelectionArtifactKind(rawKind as RemoteRaceArtifactKind);
-    const title = str(o.title, 'selections[].title', 256);
-    const roleLabel = optStr(o.roleLabel, 128);
-    let text: string;
-    if (typeof o.text === 'string') {
+    if (o.kind === 'annotation') {
+      const id = str(o.id, 'selections[].id', 128);
+      if (!id) throw new RemoteError(-32602, 'invalid_params: selections[].id');
+      const instruction = str(o.instruction, 'selections[].instruction', MAX_SEND_TEXT_CHARS);
+      const url = str(o.url, 'selections[].url', 2048);
+      const selector = optStr(o.selector, 1024);
+      const componentPath = optStr(o.componentPath, 1024);
+      const componentSource = optStr(o.componentSource, 1024);
+      let box: AnnotationSelection['box'];
+      if (o.box !== undefined) {
+        if (!o.box || typeof o.box !== 'object' || Array.isArray(o.box)) {
+          throw new RemoteError(-32602, 'invalid_params: selections[].box');
+        }
+        const b = o.box as Record<string, unknown>;
+        if (
+          typeof b.x !== 'number' || !Number.isFinite(b.x) ||
+          typeof b.y !== 'number' || !Number.isFinite(b.y) ||
+          typeof b.width !== 'number' || !Number.isFinite(b.width) ||
+          typeof b.height !== 'number' || !Number.isFinite(b.height)
+        ) {
+          throw new RemoteError(-32602, 'invalid_params: selections[].box');
+        }
+        box = { x: b.x, y: b.y, width: b.width, height: b.height };
+      }
+      // 显式忽略并剥离客户端传入的 attachmentPath / attachmentPaths，防止越权读取主机任意文件。
+      return {
+        id,
+        kind: 'annotation' as const,
+        instruction,
+        url,
+        ...(selector ? { selector } : {}),
+        ...(componentPath ? { componentPath } : {}),
+        ...(componentSource ? { componentSource } : {}),
+        ...(box ? { box } : {}),
+      };
+    }
+    if (o.kind === undefined && 'termId' in o) {
+      const id = str(o.id, 'selections[].id', 128);
+      if (!id) throw new RemoteError(-32602, 'invalid_params: selections[].id');
+      const termId = str(o.termId, 'selections[].termId', 128);
+      if (!termId) throw new RemoteError(-32602, 'invalid_params: selections[].termId');
+      const cwd = str(o.cwd, 'selections[].cwd', 1024);
+      if (cwd.includes('\0')) throw new RemoteError(-32602, 'invalid_params: selections[].cwd');
+      const fileName = str(o.fileName, 'selections[].fileName', 256);
+      if (typeof o.text !== 'string') throw new RemoteError(-32602, 'invalid_params: selections[].text');
       if (o.text.length > MAX_SEND_TEXT_CHARS) throw new RemoteError(-32602, 'invalid_params: selections[].text too long');
-      text = o.text;
-    } else if (o.text === undefined) {
-      text = '';
-    } else {
-      throw new RemoteError(-32602, 'invalid_params: selections[].text');
+      return {
+        id,
+        termId,
+        cwd,
+        fileName,
+        text: o.text,
+      };
     }
-    if (!text) {
-      const group = deps.race?.get(raceId);
-      if (group) text = readRaceArtifactBody(group, fromSelectionArtifactKind(artifactKind));
+    if (o.kind === undefined && 'path' in o && 'startLine' in o) {
+      const id = str(o.id, 'selections[].id', 128);
+      if (!id) throw new RemoteError(-32602, 'invalid_params: selections[].id');
+      const rawPath = str(o.path, 'selections[].path', 1024);
+      let path = rawPath;
+      if (meta) {
+        try {
+          path = resolveSessionReadFs(meta, rawPath).target;
+        } catch {
+          throw new RemoteError(-32602, 'invalid_params: selection_path', { path: rawPath });
+        }
+      } else if (!rawPath || rawPath.includes('\0')) {
+        throw new RemoteError(-32602, 'invalid_params: selection_path', { path: rawPath });
+      }
+      const fileName = str(o.fileName, 'selections[].fileName', 256);
+      const ext = typeof o.ext === 'string' ? str(o.ext, 'selections[].ext', 32) : '';
+      if (typeof o.startLine !== 'number' || !Number.isInteger(o.startLine) || o.startLine < 1) {
+        throw new RemoteError(-32602, 'invalid_params: selections[].startLine');
+      }
+      if (typeof o.endLine !== 'number' || !Number.isInteger(o.endLine) || o.endLine < o.startLine) {
+        throw new RemoteError(-32602, 'invalid_params: selections[].endLine');
+      }
+      if (typeof o.text !== 'string') throw new RemoteError(-32602, 'invalid_params: selections[].text');
+      if (o.text.length > MAX_SEND_TEXT_CHARS) throw new RemoteError(-32602, 'invalid_params: selections[].text too long');
+      return {
+        id,
+        path,
+        fileName,
+        ext,
+        startLine: o.startLine,
+        endLine: o.endLine,
+        text: o.text,
+      };
     }
-    return {
-      id,
-      kind: 'race_artifact' as const,
-      raceId,
-      artifactKind,
-      title,
-      ...(roleLabel ? { roleLabel } : {}),
-      text,
-    };
+    throw new RemoteError(-32602, 'invalid_params: selections[].kind');
   });
 }

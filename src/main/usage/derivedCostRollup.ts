@@ -30,6 +30,9 @@ export interface DerivedUsageSnapshot {
   calls?: number;
   byModel?: UsageModelSegment[];
   costUsd?: number;
+  genMs?: number;
+  rateMs?: number;
+  rateOutput?: number;
   ts: number;
 }
 
@@ -139,6 +142,15 @@ export function rollupDerivedUsageCost(
       out.race.rateOutput = (out.race.rateOutput ?? 0) + sub.rateOutput;
       out.race.costUsd += sub.cost.costUsd;
       out.race.costPartial = out.race.costPartial || sub.cost.costPartial;
+    } else {
+      // 非赛马派生子会话（如 XAgent）：在途与关闭快照共用 out.ledger 汇总，保障子会话回收前后 calls/token/速率/耗时守恒。
+      out.ledger.calls += sub.rows.calls;
+      out.ledger.input += sub.rows.input;
+      out.ledger.output += sub.rows.output;
+      out.ledger.cached += sub.rows.cached;
+      out.ledger.genMs += sub.genMs;
+      out.ledger.rateMs = (out.ledger.rateMs ?? 0) + sub.rateMs;
+      out.ledger.rateOutput = (out.ledger.rateOutput ?? 0) + sub.rateOutput;
     }
     out.costUsd += sub.cost.costUsd;
     out.costPartial = out.costPartial || sub.cost.costPartial;
@@ -166,6 +178,13 @@ export function rollupDerivedUsageCost(
     if (tokens <= 0 && !hasPrecomputedCost) continue;
 
     foldedCount += 1;
+    out.ledger.calls += snap.calls ?? 1;
+    out.ledger.input += snap.input;
+    out.ledger.output += snap.output;
+    out.ledger.cached += snap.cached;
+    out.ledger.genMs += snap.genMs ?? 0;
+    out.ledger.rateMs = (out.ledger.rateMs ?? 0) + (snap.rateMs ?? 0);
+    out.ledger.rateOutput = (out.ledger.rateOutput ?? 0) + (snap.rateOutput ?? 0);
     const modelName = snap.model?.trim() || 'unknown';
     const row: UsageRow = {
       turnId: undefined,
@@ -189,11 +208,12 @@ export function rollupDerivedUsageCost(
         buckets.add({ ...seg, costUsd: seg === pricedSegs[0] ? snap.costUsd! : 0 });
       }
       out.costUsd += snap.costUsd!;
-      for (const v of buckets.rows()) {
+      const bucketRows = buckets.rows();
+      for (const v of bucketRows) {
         addIntoModelMap(
           modelMap,
           v.model,
-          v === buckets.rows()[0] ? snap.costUsd! : 0,
+          v === bucketRows[0] ? snap.costUsd! : 0,
           v.inputTokens,
           v.outputTokens,
           v.cachedTokens,

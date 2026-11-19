@@ -255,16 +255,22 @@ export function subagentRoleBadge(type: string | undefined, cardTitle?: string):
   return badge;
 }
 
-/** 标题首词是否即类别名（全称，或是类别名的前缀 —— 派发时常把类别名截短写进描述）。
- *  只认单向：首词必须是类别名的前缀。反向（类别名是首词的前缀）不成立 —— 那会把
- *  「Taskbar layout fix」的 `Task` 徽标、「代码审查器崩溃排查」的「代码审查」徽标
- *  一并吞掉：那些首词是普通词/对象名，不是类别。 */
+/** 标题是否已包含类别身份（整串同名、「完整类别名 + 分隔符」起头，或首词为 ≥3 字符的类别缩写前缀）。
+ *  缩写前缀只认单向（首词是类别名的前缀且 ≥3 字符），反向（类别名是无分隔符长首词的前缀）不成立 ——
+ *  那会把「Taskbar layout fix」的 `Task` 徽标、「代码审查器崩溃排查」的「代码审查」徽标一并吞掉。 */
 function titleLeadsWithRole(cardTitle: string, labels: string[]): boolean {
-  const token = cardTitle.trim().split(/[\s·:：,，|/\\]+/, 1)[0]?.toLowerCase() ?? '';
-  if (token.length < 3) return false;
+  const normalizedTitle = cardTitle.trim().toLowerCase();
+  if (!normalizedTitle) return false;
+  const token = normalizedTitle.split(/[\s·:：,，|/\\]+/, 1)[0] ?? '';
   return labels.some((l) => {
     const label = l.trim().toLowerCase();
-    return label.length >= 3 && (label === token || label.startsWith(token));
+    if (!label) return false;
+    if (normalizedTitle === label) return true;
+    if (label.length >= 2 && normalizedTitle.startsWith(label)) {
+      const nextChar = normalizedTitle.slice(label.length, label.length + 1);
+      if (/^[\s·:：,，|/\\—]/.test(nextChar)) return true;
+    }
+    return token.length >= 3 && label.length >= 3 && (label === token || label.startsWith(token));
   });
 }
 

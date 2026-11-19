@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import { inOffpeakAt, inWindow } from '@shared/offpeakWindow';
+import { log } from '../log/logger';
 import { LITELLM_MIRRORS } from './litellmPricing';
 import {
   BUILTIN_TABLE_FOR_TEST,
@@ -21,6 +22,7 @@ import {
   findPricing,
   findPricingWithGatewayFallback,
   modelsDevPricingEntries,
+  noteUnpricedModelUsage,
   pricingFingerprint,
   pricingRefreshStatus,
   pricingTable,
@@ -979,6 +981,52 @@ describe('手动刷新（force 跳过节流）与未定价补价刷新', () => {
       expect(fetchSpy.mock.calls.length).toBe(after);
     } finally {
       vi.unstubAllGlobals();
+      resetPricingRuntimeForTest();
+    }
+  });
+
+  it('内置表含 gemini-4-carbon 费率且 gemini-pro-orchestrator 统一映射至它（无重复内置行）', () => {
+    const carbon = findPricing('gemini-4-carbon', BUILTIN_TABLE_FOR_TEST);
+    const orch = findPricing('gemini-pro-orchestrator', BUILTIN_TABLE_FOR_TEST);
+    expect(carbon).toBeDefined();
+    expect([carbon!.input, carbon!.output, carbon!.cacheRead]).toEqual([2, 10, 0.1]);
+    expect(orch).toBe(carbon);
+    expect(BUILTIN_TABLE_FOR_TEST.filter((e) => e.model === 'gemini-pro-orchestrator')).toHaveLength(0);
+    expect(
+      findPricingWithGatewayFallback('antigravity/gemini-pro-orchestrator', BUILTIN_TABLE_FOR_TEST)?.model,
+    ).toBe('gemini-4-carbon');
+
+    setUserPricing([{ model: 'gemini-4-carbon', input: 5, output: 20, cacheRead: 0.5 }]);
+    try {
+      const overridden = findPricingWithGatewayFallback('antigravity/gemini-pro-orchestrator', pricingTable());
+      expect(overridden?.input).toBe(5);
+      expect(overridden?.output).toBe(20);
+    } finally {
+      setUserPricing([]);
+    }
+  });
+
+  it('noteUnpricedModelUsage 按 (engine, model) 6h 去重记录 pricing.unmatched，且忽略 unknown', () => {
+    resetPricingRuntimeForTest();
+    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    try {
+      noteUnpricedModelUsage('unknown', { engine: 'codex', surface: 'test' });
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      noteUnpricedModelUsage('brand-new-unpriced-alpha[1m]', { engine: 'kimi', surface: 'ownUsageCost' });
+      noteUnpricedModelUsage('brand-new-unpriced-alpha', { engine: 'kimi', surface: 'usageStats' });
+      noteUnpricedModelUsage('brand-new-unpriced-alpha', { engine: 'codex', surface: 'ownUsageCost' });
+
+      const calls = warnSpy.mock.calls.filter((c) => c[1] === 'pricing.unmatched');
+      expect(calls).toHaveLength(2);
+      expect(calls[0]![2]).toMatchObject({ model: 'brand-new-unpriced-alpha', engine: 'kimi', surface: 'ownUsageCost' });
+      expect(calls[1]![2]).toMatchObject({ model: 'brand-new-unpriced-alpha', engine: 'codex', surface: 'ownUsageCost' });
+
+      resetPricingRuntimeForTest();
+      noteUnpricedModelUsage('brand-new-unpriced-alpha', { engine: 'kimi', surface: 'ownUsageCost' });
+      expect(warnSpy.mock.calls.filter((c) => c[1] === 'pricing.unmatched')).toHaveLength(3);
+    } finally {
+      warnSpy.mockRestore();
       resetPricingRuntimeForTest();
     }
   });

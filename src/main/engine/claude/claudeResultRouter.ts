@@ -10,7 +10,7 @@ import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import { type TurnLifecycleKernel, type TurnSettlementController, type UsageKernelProfile } from '../ir';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import { approxUsage, isZeroBreakdown, type UsageBreakdown } from '../turnUsage';
+import { approxUsage, breakdownOf, isZeroBreakdown, type CumulativeUsageSnapshot, type UsageBreakdown } from '../turnUsage';
 import type { ClaudeControlPlane } from './claudeControlPlane';
 import type { ClaudeGoalRuntime } from './claudeGoalRuntime';
 import type { ClaudeMessageRouter } from './claudeMessageRouter';
@@ -28,10 +28,10 @@ import {
   computeTurnUsage,
   mergeWindowUsage,
   type ModelUsageMap,
-  readModelBreakdown,
+  readModelCumulative,
 } from './resultUsage';
 export interface ClaudeResultRouterHost {
-  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus' | 'emitTurnEnded'>;
+  readonly kernel: Pick<TurnLifecycleKernel, 'applyIntent' | 'setStatus' | 'emitTurnEnded'>;
   readonly turnSettlement?: TurnSettlementController;
   readonly usageProfile?: UsageKernelProfile;
   readonly toolCards: ToolCardController;
@@ -55,7 +55,7 @@ export interface ClaudeResultRouterHost {
 }
 
 export class ClaudeResultRouter {
-  readonly lastModelUsage = new Map<string, UsageBreakdown>();
+  readonly lastModelUsage = new Map<string, CumulativeUsageSnapshot>();
   resumeBaselineConsumed: boolean;
   deltaEmptyUsageAudited = false;
   readonly apiCallsReportedByModel = new Map<string, number>();
@@ -71,7 +71,7 @@ export class ClaudeResultRouter {
   seedModelUsageBaseline(modelUsage: ModelUsageMap): void {
     let seeded = false;
     for (const [id, mu] of Object.entries(modelUsage)) {
-      this.lastModelUsage.set(id, readModelBreakdown(mu));
+      this.lastModelUsage.set(id, readModelCumulative(mu));
       seeded = true;
     }
     if (seeded) this.resumeBaselineConsumed = true;
@@ -121,7 +121,7 @@ export class ClaudeResultRouter {
     if (isError) {
       const msg = ev.resultText ?? ev.errorText ?? (subtype || L('运行失败', 'Run failed'));
       if (subtype !== 'error_during_execution') {
-        this.host.kernel.ingest({ kind: 'error', turnId, source: classifyResultError(msg), message: msg });
+        this.host.kernel.applyIntent({ kind: 'error', turnId, source: classifyResultError(msg), message: msg });
       }
     }
     const resultHasUsage = ev.hasUsage;
@@ -263,7 +263,7 @@ export class ClaudeResultRouter {
     this.finishTurn(stopReason, undefined, merged.usage, merged.durationMs);
   }
 
-  finishTurn(stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number): void {
+  finishTurn(stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number, emitIdle = true): void {
     if (stopReason === 'interrupted' && this.host.workflows.monitorCards.size > 0) {
       this.host.workflows.cancelOpenMonitorCards((id) => this.host.subagents.cleanMonitorIds(id));
     }
@@ -280,7 +280,27 @@ export class ClaudeResultRouter {
     this.host.subagents.heldDurationMs = 0;
     this.host.subagents.turnHeld = false;
     this.host.controlPlane.settleOpenQuestions('turn-end');
-    if (!this.host.isPromptActive() && !this.host.hasTurnDone() && !this.host.goalRuntime.injectedTurnActive) return;
+    if (!this.host.isPromptActive() && !this.host.hasTurnDone() && !this.host.goalRuntime.injectedTurnActive) {
+      const postSettle =
+        (usage && (usage.inputTokens || usage.outputTokens || usage.cachedInputTokens) ? usage : undefined) ??
+        inFlightAtFinish;
+      if (postSettle) {
+        if (postSettle.byModel?.length) {
+          for (const seg of postSettle.byModel) {
+            this.host.subagents.backgroundUsage.add(
+              breakdownOf(seg.inputTokens, seg.cachedInputTokens ?? 0, seg.outputTokens),
+              { calls: seg.calls ?? 0, model: seg.model },
+            );
+          }
+        } else {
+          this.host.subagents.backgroundUsage.add(
+            breakdownOf(postSettle.inputTokens ?? 0, postSettle.cachedInputTokens ?? 0, postSettle.outputTokens ?? 0),
+            { calls: postSettle.apiCalls ?? 0 },
+          );
+        }
+      }
+      return;
+    }
 
     const injected = this.host.goalRuntime.injectedTurnActive;
     const compacting = this.host.systemRouter.compactPromptActive;
@@ -322,7 +342,7 @@ export class ClaudeResultRouter {
         ...(finalUsage !== undefined ? { usage: finalUsage } : {}),
         ...(resolvedDuration !== undefined ? { durationMs: resolvedDuration } : {}),
         resolvedModel: this.host.getResolvedModel(),
-        emitIdle: !this.host.isDisposed(),
+        emitIdle: emitIdle && !this.host.isDisposed(),
       });
     } else {
       this.host.kernel.emitTurnEnded({
@@ -335,7 +355,7 @@ export class ClaudeResultRouter {
         durationMs: resolvedDuration,
         resolvedModel: this.host.getResolvedModel(),
       });
-      if (injected && !this.host.isDisposed()) this.host.kernel.setStatus('idle');
+      if (emitIdle && injected && !this.host.isDisposed()) this.host.kernel.setStatus('idle');
     }
     this.host.completeTurnDone();
     this.host.goalRuntime.onTurnFinished(compacting, stopReason);

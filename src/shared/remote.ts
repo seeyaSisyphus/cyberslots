@@ -66,11 +66,19 @@ import type {
   ToolCallStatus,
   TowerInboxMessage,
   TowerInboxView,
+  WebDebugCard,
   WorkflowAgentTranscript,
   WorkflowAgentView,
   WorkflowPhaseView,
   WorkflowRunView,
 } from './types';
+export type {
+  AnnotationSelection,
+  ChatSelection,
+  CodeSelection,
+  TerminalSelection,
+  WebDebugCard,
+};
 import type { AntigravityAccountSlotId } from './antigravity';
 import type { RaceAdoptStrategy, RaceOutcome, RacePreJudgeMode, RaceRole, RaceStage, RaceStats } from './race';
 import type { ErrorDetail } from './errorDetail';
@@ -993,14 +1001,32 @@ export interface RemoteSelectionRef {
   rangeLabel?: string;
   /** 出处：code=文件绝对路径；terminal=cwd；annotation=页面 url。 */
   path: string;
+  /** 代码/终端选区正文超 MAX_SELECTION_CHARS 截断时的标记（仅截断为 true 时附带）。 */
+  truncated?: boolean;
+  /** 批注指令原文（仅 annotation 选区附带）。 */
+  instruction?: string;
+  /** 批注元素选择器（仅 annotation 且存在 selector 时附带）。 */
+  selector?: string;
 }
 
-/** 手机可渲染消息投影：剥附件本体/选区/webDebugCard 与工具正文（图片只给 imageCount，
+/** session.selectionSnapshot 返回：选区完整快照 + 可选批注元素截图 data URL。 */
+export interface RemoteSelectionSnapshotResult {
+  selection: ChatSelection;
+  screenshotDataUrl?: string;
+}
+
+/** session.removeQueued 返回：移除结果；若桌面被删队列项带有选区，一并回带供手机端恢复。 */
+export interface RemoteRemoveQueuedResult {
+  ok: true;
+  selections?: ChatSelection[];
+}
+
+/** 手机可渲染消息投影：剥附件本体/选区正文与工具正文（图片只给 imageCount，
  *  手机上传的文档只给 documentCount / documentNames（去 uuid 前缀的展示名）；
- *  文件引用路径以 fileAttachments 保留供魔法贴切分）；raceResult 以 RemoteRaceResult
- *  精简投影保留（赛马结果卡在手机端同构呈现）。 */
+ *  文件引用路径以 fileAttachments 保留供魔法贴切分）；webDebugCard 元信息按需透传；
+ *  raceResult 以 RemoteRaceResult 精简投影保留（赛马结果卡在手机端同构呈现）。 */
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; raceResult?: RemoteRaceResult }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; webDebugCard?: WebDebugCard; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -1197,6 +1223,15 @@ export interface RemoteTowerSnapshot {
   readAt: number;
 }
 
+export type {
+  SwarmBoardPost as RemoteSwarmBoardPost,
+  SwarmBoardView as RemoteSwarmBoardView,
+  SwarmMemberView as RemoteSwarmMemberView,
+  SwarmPlanThreadView as RemoteSwarmPlanThreadView,
+  SwarmPlanView as RemoteSwarmPlanView,
+  SwarmSnapshot as RemoteSwarmSnapshot,
+} from './swarmRail';
+
 /** 跨引擎后台任务台账的远程投影（`SessionRuntimeView.backgroundTasks` 元素）。
  *  字段名与 `@shared/backgroundTask` 的 `BackgroundTaskView` 保持同构，仅把
  *  `link.toolCallId/messageId` 摊平、裁掉桌面专用的 outputTail/detail/lastEvent
@@ -1283,6 +1318,10 @@ export interface SessionRuntimeView {
   towerSnapshot?: RemoteTowerSnapshot;
   /** 塔的实时在跑成员数（tower.members 事件喂值）。语言无关的计数真源。缺省 = 0。 */
   towerRunning?: number;
+  /** Antigravity 原生 Swarm 只读快照（手机端 SwarmPill 数据源；不含任何本地绝对路径）。 */
+  swarmSnapshot?: import('./swarmRail').SwarmSnapshot;
+  /** Swarm 后台台账中的实时在跑业务成员数（弥补磁盘落盘间隙，缺省 = 0）。 */
+  swarmRunning?: number;
   /** 思考档位值域；model = 值域所属模型（omp 随模型变化，见 effort 解析口径）。 */
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
@@ -1341,6 +1380,8 @@ export interface RemoteRaceRoleView {
   status?: SessionStatus;
   /** 角色会话虽回 idle，但主进程 awaitingBgDrain 或后台子代理/任务仍在运行（双端仍按运行中展示）。 */
   backgroundPending?: boolean;
+  /** 当前阶段链正在前置准备该角色回合（如二审 changesDigest 窗口），尚未向引擎发 prompt。 */
+  preparing?: boolean;
   /** 最新活动摘要（工具/正文/思考，截 60 字）；无消息缺省。 */
   activity?: string;
   /** 该角色当前阶段产物已落盘（冲线判定与桌面 RacePitWall 同口径）。 */
@@ -1430,6 +1471,23 @@ export interface RemoteRaceGroup {
    *  节点补全链路，口径与桌面「角色会话挂接宿主」的冒泡严格同源（契约 250：
    *  只用真实活动时间，不改写任何会话的 updatedAt）。无角色会话时缺省。 */
   activeAt?: number;
+  /** 主进程权威只读视图模型（远程口径：`includeBodies: false`）。 */
+  viewModel?: import('./raceViewModel').RaceViewModel;
+  /** 单调有序快照信封元信息（旧版桌面不下发，手机端兼容回落）。 */
+  producerEpoch?: number;
+  seq?: number;
+  revision?: number;
+}
+
+/** `race.updated` 推送负载：含可选版本化投影，缺省时手机端自动回落全量拉取。 */
+export interface RemoteRaceUpdatedEvent {
+  raceId: string;
+  event?: import('./race').RaceEvent;
+  producerEpoch?: number;
+  seq?: number;
+  revision?: number;
+  viewModel?: import('./raceViewModel').RaceViewModel;
+  race?: RemoteRaceGroup;
 }
 
 /** 手机端赛马默认配置（race.defaults 响应与 settings 公开投影共用）。 */
@@ -1856,6 +1914,30 @@ export interface PairingOffer {
   hostName: string;
 }
 
+export interface RemoteResumeCursor {
+  hostEpoch: string;
+  seq: number;
+}
+
+export interface RemoteReplayEvent {
+  method: string;
+  params: unknown;
+}
+
+export interface RemoteAuthResume {
+  status: 'up-to-date' | 'replayed' | 'stale';
+  hostEpoch: string;
+  seq: number;
+  events?: RemoteReplayEvent[];
+}
+
+export interface RemoteVisibilityResult {
+  ok: true;
+  hostEpoch: string;
+  seq: number;
+  dirtySessionIds: string[];
+}
+
 /** auth 成功响应载荷（deviceToken 仅 type='invite' 返回一次） */
 export interface AuthResult {
   ok: true;
@@ -1867,6 +1949,8 @@ export interface AuthResult {
   deviceToken?: string;
   /** 桌面当前生效的全部中继候选（多归；手机端刷新地址切换列表）。 */
   relays?: string[];
+  /** 1-RTT 游标增量恢复结果（旧桌面缺省）。 */
+  resume?: RemoteAuthResume;
 }
 
 /** 内置局域网中继状态视图（设置页卡片数据源）。 */

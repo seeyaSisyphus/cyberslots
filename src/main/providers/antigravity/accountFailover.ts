@@ -1,5 +1,4 @@
 import {
-  antigravityModelKey,
   antigravityModelRequiresPro,
   antigravityQuotaCandidatePenalty,
   antigravityQuotaHasProChannels,
@@ -14,8 +13,10 @@ import {
 } from '@shared/antigravity';
 
 import { log } from '../../log/logger';
-import { getAntigravityCatalog } from '../../engine/antigravity/antigravityCatalog';
-import { antigravityCliIdentity } from '../../engine/antigravity/resolveAntigravity';
+import {
+  antigravityCatalogKeyForSlot,
+  antigravityCatalogSupportsModel,
+} from '../../engine/antigravity/antigravityCatalog';
 import {
   antigravityChannelForModel,
   antigravityQuotaResetAt,
@@ -67,19 +68,6 @@ export interface AccountFailoverHost {
   isModelKnownUnavailable(slot: AntigravityAccountSlotId, modelId: string): boolean;
 }
 
-function catalogSupportsModel(
-  cliPath: string | undefined,
-  slot: AntigravityAccountSlotId,
-  modelId: string,
-): 'yes' | 'no' | 'unknown' {
-  const key = `${antigravityCliIdentity(cliPath)}#account-${slot}`;
-  const models = getAntigravityCatalog(key)?.models;
-  if (!models || models.length === 0) return 'unknown';
-  const targetKey = antigravityModelKey(modelId);
-  if (!targetKey) return 'unknown';
-  return models.some((m) => antigravityModelKey(m.slug) === targetKey) ? 'yes' : 'no';
-}
-
 export function pickUsableAntigravitySlot(
   host: AccountFailoverHost,
   options?: { excludeSlot?: AntigravityAccountSlotId; modelId?: string },
@@ -99,7 +87,9 @@ export function pickUsableAntigravitySlot(
   for (const slot of host.managedSlots()) {
     if (slot === options?.excludeSlot || !host.isSlotUsable(slot)) continue;
     const knownQuota = host.knownQuota(slot);
-    const catalogSupport = modelId ? catalogSupportsModel(host.cliPath(), slot, modelId) : 'unknown';
+    const catalogSupport = modelId
+      ? antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId)
+      : 'unknown';
     candidates.push({
       slot,
       unavailableRank: modelId && host.isModelKnownUnavailable(slot, modelId) ? 1 : 0,
@@ -205,11 +195,11 @@ export async function evaluateAntigravityFailover(
   if (host.isDisposed()) return { kind: 'unconfirmed' };
   if (host.restricted(current)) return { kind: 'restricted' };
   let isModelUnavailable = (context?.reason ?? 'quota') === 'model-unavailable';
-  if (isModelUnavailable) host.noteModelUnavailable(current, modelId);
 
   const channel = antigravityChannelForModel(modelId);
   const requiresPro = antigravityModelRequiresPro(modelId);
   const sourceStatus = await verifyFailoverSource(host, current, modelId, channel, isModelUnavailable, context);
+  if (isModelUnavailable) host.noteModelUnavailable(current, modelId);
   if (sourceStatus !== 'ok') return sourceStatus;
   // 额度类失败在 /usage 复检时坐实 Pro 掉级（免费 Gemini 仍有余额）：改按模型不可用选号，避免切到免费号后再失败。
   if (
@@ -233,7 +223,7 @@ export async function evaluateAntigravityFailover(
       else continue;
     }
     if (host.isModelKnownUnavailable(slot, modelId)) continue;
-    const catalogSupport = catalogSupportsModel(host.cliPath(), slot, modelId);
+    const catalogSupport = antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId);
     if (catalogSupport === 'no') continue;
     const knownQuota = host.knownQuota(slot);
     if (antigravityQuotaLacksChannel(knownQuota, channel)) continue;
@@ -268,7 +258,7 @@ export async function evaluateAntigravityFailover(
   for (const { slot } of candidates) {
     if (host.isDisposed()) return { kind: 'unconfirmed' };
     if (host.restricted(slot)) return { kind: 'restricted' };
-    const catalogSupport = catalogSupportsModel(host.cliPath(), slot, modelId);
+    const catalogSupport = antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId);
     const cacheSupportsModel =
       !requiresPro ||
       catalogSupport === 'yes' ||

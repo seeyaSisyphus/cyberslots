@@ -3,7 +3,8 @@
  * WorktreeMergePanel 契约测试（git 是唯一状态机，面板按 precheck 数据驱动）：
  * 1. 可合流无冲突：摘要行「N 个提交 → base」+ [合并回 main] → apply readyToFinalize
  *    直通 finalize（cleanup/returnToSource 同真）→ 成功态（✓ + 新基线 tip 短哈希 +
- *    「已回到主目录」文案）；
+ *    「已回到主目录」文案）；成功态定格 600ms 后自动关闭面板并由全局 Toast 承接结果
+ *    （与移动端同口径，不需要二次点击「完成」）；
  * 2. 预演有冲突：[让 AI 解决冲突并合并] → apply conflicted → 冲突解决 prompt 作为
  *    普通用户消息发到本会话（sendPromptTo）→ dispatch 成功即关面板（回对话流看
  *    AI 工作，MergeBar busy 态接管反馈）；dispatch 同步段失败（已归档）→ 留在面板
@@ -24,6 +25,7 @@ import type {
 } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { useToastStore } from '../store/toastStore';
 import WorktreeMergePanel from './WorktreeMergePanel';
 
 const roots: Root[] = [];
@@ -142,6 +144,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   useChatStore.setState({ worktreeMergeSessionId: null });
+  useToastStore.getState().dismiss();
   for (const r of roots.splice(0)) await act(async () => r.unmount());
   for (const c of containers.splice(0)) c.remove();
 });
@@ -188,6 +191,44 @@ describe('WorktreeMergePanel', () => {
     expect(mockFinalize).toHaveBeenCalledWith({ sessionId: 's-wt', cleanup: true, returnToSource: true });
     expect(document.body.textContent).toContain('deadbeef');
     expect(document.body.textContent).toContain('已合并回源仓库');
+  });
+
+  it('合流成功：定格 600ms 后自动关闭面板，结果文案改由全局 Toast 承接（不再要求二次点「完成」）', async () => {
+    mockPrecheck.mockResolvedValue(precheckOf([entry()]));
+    mockApply.mockResolvedValue({
+      entries: [{ sourceRepo: 'C:\\proj', branch: 'cs/task-1', status: 'ready' }],
+      conflicted: false,
+      readyToFinalize: true,
+    } satisfies WorktreeMergeApplyResult);
+    mockFinalize.mockResolvedValue({
+      entries: [{ sourceRepo: 'C:\\proj', branch: 'cs/task-1', status: 'done', baseTip: 'deadbeefcafe' }],
+      ok: true,
+      returned: true,
+    } satisfies WorktreeMergeFinalizeResult);
+
+    await mount();
+    // 只接管合流后的定格倒计时（IPC 的 Promise 链仍走真实微任务）。
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        findButton(document.body as unknown as HTMLDivElement, '合并回 main').click();
+      });
+
+      // 定格期内：成功态仍可见，面板尚未关闭。
+      expect(document.body.textContent).toContain('deadbeef');
+      expect(useChatStore.getState().worktreeMergeSessionId).toBe('s-wt');
+
+      await act(async () => {
+        vi.advanceTimersByTime(600);
+      });
+
+      expect(useChatStore.getState().worktreeMergeSessionId).toBeNull();
+      const toast = useToastStore.getState().active;
+      expect(toast?.kind).toBe('success');
+      expect(toast?.message).toContain('已合并回源仓库');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('预演有冲突：AI 解决入口派发冲突 prompt 后即关面板', async () => {

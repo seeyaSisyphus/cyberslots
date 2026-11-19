@@ -1,4 +1,4 @@
-import { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
+import { ENGINE_CAPABILITIES, ENGINE_TURN_SETTLE_QUIET_MS } from '@shared/engineCapabilities';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
@@ -14,8 +14,8 @@ export const KIMI_PLUGIN: MainEnginePlugin<'kimi'> = {
   certification: ENGINE_CERTIFIED_VERSIONS.kimi,
   protocolProfile: defineProtocolProfile({
     kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
-    background: { keyed: true, pendingChannel: true, pendingTtlMs: 30_000, retiredMax: 64, underflowPolicy: 'compensate', survivableAcrossTurnKinds: ['subagent', 'shell', 'other'] },
-    turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true, watchdogKillStopReason: 'cancelled', settleOpenQuestionsOnTurnEnd: true },
+    background: { keyed: true, pendingChannel: true, pendingTtlMs: 30_000, retiredMax: 64, underflowPolicy: 'compensate', survivableAcrossTurnKinds: ['subagent', 'shell', 'other'], scenarioLifecycle: 'spontaneous-two-turn' },
+    turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.kimi, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true, watchdogKillStopReason: 'cancelled', settleOpenQuestionsOnTurnEnd: true },
     usage: { accountingSource: 'step-snapshot', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false, contextResetOnCompaction: true },
     compaction: { mode: 'rest-async', autoTriggersSpontaneousTurn: true, noopMeansCancel: true, requiresProjectionRefreshAfter: false, openCardMode: 'patch', settleCardMode: 'snapshot', allowStandaloneCompleted: false, ignoreStartedDuringActiveTurn: true },
     retry: { ownership: 'engine-frames', maxEngineAttempts: 5, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: true, noticeMode: 'first-per-chain', settleOpenOnTurnEnd: false, defaultMaxAttempts: 5 },
@@ -67,6 +67,30 @@ export const KIMI_PLUGIN: MainEnginePlugin<'kimi'> = {
       return kapHost.adoptedExternal === true ? 'external' : undefined;
     }
     return kapHost.hasResidualSecondary === true ? 'residual' : undefined;
+  },
+  catalogProvider: {
+    mode: 'cli-probe',
+  },
+  sharedHostLifecycle: {
+    isRunning: ({ kapHost }) => kapHost.running,
+    stopForUpdate: async ({ kapHost }) => {
+      kapHost.stop();
+    },
+    stopSync: ({ kapHost }) => {
+      kapHost.stop();
+    },
+    restartForSubagents: ({ kapHost }) => {
+      if (kapHost.adoptedExternal) return 'external-adopted';
+      kapHost.stop();
+      return 'restarted';
+    },
+    externalEngineRunning: ({ kapHost }) => Boolean(kapHost.adoptedExternal),
+    subagentDegradedReason: (settings, { kapHost }) => {
+      if (buildKimiSecondaryModelConfig(settings) !== undefined) {
+        return kapHost.adoptedExternal === true ? 'external' : undefined;
+      }
+      return kapHost.hasResidualSecondary === true ? 'residual' : undefined;
+    },
   },
   attachConfigProviders: ({ kapHost }, getSettings, notifyApplyChange) => {
     kapHost.setSecondaryModelProvider(() => buildKimiSecondaryModelConfig(getSettings()));

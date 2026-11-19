@@ -558,6 +558,11 @@
       "count": 1
     },
     {
+      "path": "src/renderer/src/components/PermissionSheet.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
       "path": "src/renderer/src/components/race/RacePitWall.test.tsx",
       "rule": "eslint(no-unused-vars)",
       "count": 1

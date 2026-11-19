@@ -209,26 +209,47 @@ function checkDelegation(sf: ts.SourceFile, spec: DelegationSpec): string[] {
   return violations;
 }
 
-function checkIpcDelegations(sf: ts.SourceFile): string[] {
-  const handlers = ipcHandlers(sf);
+const IPC_DOMAIN_FILES = [
+  'src/main/ipc.ts',
+  'src/main/ipc/session.ipc.ts',
+  'src/main/ipc/engine.ipc.ts',
+  'src/main/ipc/race.ipc.ts',
+  'src/main/ipc/cron.ipc.ts',
+  'src/main/ipc/worktree.ipc.ts',
+  'src/main/ipc/extension.ipc.ts',
+  'src/main/ipc/system.ipc.ts',
+] as const;
+
+function checkIpcDelegations(input: ts.SourceFile | readonly ts.SourceFile[]): string[] {
+  const sfs = Array.isArray(input) ? input : [input];
+  const handlers = new Map<string, { node: ts.Node; sf: ts.SourceFile }>();
+  for (const sf of sfs) {
+    for (const [k, node] of ipcHandlers(sf)) {
+      handlers.set(k, { node, sf });
+    }
+  }
+  const fallbackSf = sfs[0];
+  const sSet = handlers.get('settingsSet');
+  const sArch = handlers.get('sessionSetArchived');
+  const sDel = handlers.get('sessionDelete');
   return [
-    ...checkDelegation(sf, {
+    ...checkDelegation(sSet?.sf ?? fallbackSf, {
       label: 'IPC.settingsSet',
-      handler: handlers.get('settingsSet'),
+      handler: sSet?.node,
       expectedChain: 'apps.settings.update',
       argTexts: ['rawPatch'],
       forbidden: COMMON_SIDE_EFFECTS,
     }),
-    ...checkDelegation(sf, {
+    ...checkDelegation(sArch?.sf ?? fallbackSf, {
       label: 'IPC.sessionSetArchived',
-      handler: handlers.get('sessionSetArchived'),
+      handler: sArch?.node,
       expectedChain: 'apps.sessionLifecycle.archive',
       argTexts: ['sessionId', 'archived'],
       forbidden: CASCADE_SIDE_EFFECTS,
     }),
-    ...checkDelegation(sf, {
+    ...checkDelegation(sDel?.sf ?? fallbackSf, {
       label: 'IPC.sessionDelete',
-      handler: handlers.get('sessionDelete'),
+      handler: sDel?.node,
       expectedChain: 'apps.sessionLifecycle.delete',
       argTexts: ['sessionId', 'opts'],
       forbidden: CASCADE_SIDE_EFFECTS,
@@ -279,8 +300,17 @@ const COMMIT2_FORBIDDEN_BYPASS = {
   leaves: ['saveProposal', 'skillProposalStatuses', 'buildCommitPrompt', 'buildConflictResolutionPrompt', 'sidechatNeedsGuard'],
 };
 
-function checkCommit2IpcDelegations(sf: ts.SourceFile): string[] {
-  const handlers = ipcHandlers(sf);
+function collectIpcHandlers(input: ts.SourceFile | readonly ts.SourceFile[]): Map<string, ts.Node> {
+  const sfs = Array.isArray(input) ? input : [input];
+  const handlers = new Map<string, ts.Node>();
+  for (const sf of sfs) {
+    for (const [k, node] of ipcHandlers(sf)) handlers.set(k, node);
+  }
+  return handlers;
+}
+
+function checkCommit2IpcDelegations(input: ts.SourceFile | readonly ts.SourceFile[]): string[] {
+  const handlers = collectIpcHandlers(input);
   return [
     ...checkServiceCallDelegation({
       label: 'IPC.sessionPrompt',
@@ -328,26 +358,26 @@ function checkCommit2IpcDelegations(sf: ts.SourceFile): string[] {
 }
 
 function checkCommit2RpcDelegations(sources: {
-  rpcHandler: ts.SourceFile;
+  sessionRoutes: ts.SourceFile;
   cronSkill: ts.SourceFile;
   worktreeFs: ts.SourceFile;
   race: ts.SourceFile;
 }): string[] {
-  const methods = rpcMethods(sources.rpcHandler);
+  const sessionRouteFns = exportedFunctions(sources.sessionRoutes);
   const cronSkillFns = exportedFunctions(sources.cronSkill);
   const worktreeFns = exportedFunctions(sources.worktreeFs);
   const raceFns = exportedFunctions(sources.race);
   return [
     ...checkServiceCallDelegation({
       label: 'RPC sessionSend',
-      handler: methods.get('sessionSend'),
-      expectedChain: 'this.applications().sessionDispatch.dispatchAsync',
+      handler: sessionRouteFns.get('remoteSessionSend'),
+      expectedChain: 'host.apps.sessionDispatch.dispatchAsync',
       forbidden: COMMIT2_FORBIDDEN_BYPASS,
     }),
     ...checkServiceCallDelegation({
       label: 'RPC sessionSetSubagentModel',
-      handler: methods.get('sessionSetSubagentModel'),
-      expectedChain: 'this.applications().subagentRole.setSessionModel',
+      handler: sessionRouteFns.get('remoteSessionSetSubagentModel'),
+      expectedChain: 'host.apps.subagentRole.setSessionModel',
       forbidden: COMMIT2_FORBIDDEN_BYPASS,
     }),
     ...checkServiceCallDelegation({
@@ -508,7 +538,7 @@ function checkRemoteServiceForwarding(sf: ts.SourceFile): string[] {
 
 describe('跨端应用服务委托契约（真实源码 AST）', () => {
   it('IPC settingsSet / sessionSetArchived / sessionDelete 全部委托应用服务，且不重写公共副作用', () => {
-    expect(checkIpcDelegations(parseFile('src/main/ipc.ts'))).toEqual([]);
+    expect(checkIpcDelegations(IPC_DOMAIN_FILES.map((rel) => parseFile(rel)))).toEqual([]);
   });
 
   it('RPC updateSettings / sessionSetArchived / sessionDelete / sidechatClose 全部委托应用服务，守卫内的只读判定不受影响', () => {
@@ -524,10 +554,10 @@ describe('跨端应用服务委托契约（真实源码 AST）', () => {
   });
 
   it('Commit 2.1 七个应用服务在桌面 IPC 与远程 RPC 全部委托到位且无绕过直调', () => {
-    expect(checkCommit2IpcDelegations(parseFile('src/main/ipc.ts'))).toEqual([]);
+    expect(checkCommit2IpcDelegations(IPC_DOMAIN_FILES.map((rel) => parseFile(rel)))).toEqual([]);
     expect(
       checkCommit2RpcDelegations({
-        rpcHandler: parseFile('src/main/remote/rpcHandler.ts'),
+        sessionRoutes: parseFile('src/main/remote/rpcSessionRoutes.ts'),
         cronSkill: parseFile('src/main/remote/rpcCronSkillHandlers.ts'),
         worktreeFs: parseFile('src/main/remote/rpcWorktreeFsHandlers.ts'),
         race: parseFile('src/main/remote/rpcRaceHandlers.ts'),
@@ -599,14 +629,17 @@ describe('结构契约判据自检（反例必须红）', () => {
   });
 
   it('真实源码副本被改回旧写法时必须红（不是只测合成夹具）', () => {
-    const ipcText = sourceOf('src/main/ipc.ts');
+    const ipcText = sourceOf('src/main/ipc/system.ipc.ts');
     const mutatedIpc = ipcText.replace(
-      'const { patch, next } = apps.settings.update(rawPatch);',
-      'settings.set(rawPatch);\n    const { patch, next } = apps.settings.update(rawPatch);',
+      'const { before, patch, next } = apps.settings.update(rawPatch);',
+      'settings.set(rawPatch);\n    const { before, patch, next } = apps.settings.update(rawPatch);',
     );
     expect(mutatedIpc).not.toBe(ipcText);
     expect(
-      checkIpcDelegations(parseText(mutatedIpc, 'src/main/ipc.ts')).some(
+      checkIpcDelegations([
+        ...IPC_DOMAIN_FILES.filter((f) => f !== 'src/main/ipc/system.ipc.ts').map((f) => parseFile(f)),
+        parseText(mutatedIpc, 'src/main/ipc/system.ipc.ts'),
+      ]).some(
         (v) => v.includes('settingsSet') && v.includes('settings.set'),
       ),
     ).toBe(true);
@@ -757,13 +790,13 @@ describe('结构契约判据自检（反例必须红）', () => {
   });
 
   it('反例：Commit 2.1 七个应用服务缺失委托或绕过直调 → 红', () => {
-    const ipcText = sourceOf('src/main/ipc.ts');
-    const mutatedIpc = ipcText.replace(
+    const wtIpcText = sourceOf('src/main/ipc/worktree.ipc.ts');
+    const mutatedIpc = wtIpcText.replace(
       'handle(IPC.worktreeMergeDispatch, (_e, req: WorktreeMergeDispatchRequest) => apps.worktree.mergeDispatch(req));',
       'handle(IPC.worktreeMergeDispatch, (_e, req: WorktreeMergeDispatchRequest) => buildCommitPrompt(req));',
     );
-    expect(mutatedIpc).not.toBe(ipcText);
-    const ipcViolations = checkCommit2IpcDelegations(parseText(mutatedIpc, 'src/main/ipc.ts'));
+    expect(mutatedIpc).not.toBe(wtIpcText);
+    const ipcViolations = checkCommit2IpcDelegations(parseText(mutatedIpc, 'src/main/ipc/worktree.ipc.ts'));
     expect(ipcViolations.some((v) => v.includes('IPC.worktreeMergeDispatch') && v.includes('缺少对 apps.worktree.mergeDispatch'))).toBe(true);
     expect(ipcViolations.some((v) => v.includes('IPC.worktreeMergeDispatch') && v.includes('buildCommitPrompt'))).toBe(true);
 
@@ -774,7 +807,7 @@ describe('结构契约判据自检（反例必须红）', () => {
     );
     expect(mutatedWt).not.toBe(wtText);
     const rpcViolations = checkCommit2RpcDelegations({
-      rpcHandler: parseFile('src/main/remote/rpcHandler.ts'),
+      sessionRoutes: parseFile('src/main/remote/rpcSessionRoutes.ts'),
       cronSkill: parseFile('src/main/remote/rpcCronSkillHandlers.ts'),
       worktreeFs: parseText(mutatedWt, 'src/main/remote/rpcWorktreeFsHandlers.ts'),
       race: parseFile('src/main/remote/rpcRaceHandlers.ts'),

@@ -106,6 +106,12 @@ export interface PerfTraceReport {
   insights: PerfInsightFinding[];
 }
 
+export interface BuiltinTracingHooks {
+  start(sessionId: string, categories: readonly string[]): Promise<void>;
+  stop(sessionId: string, opts?: { maxEvents?: number; keepRawJson?: boolean }): Promise<{ events: TraceEventRaw[]; truncated: boolean }>;
+  cancel(sessionId: string): Promise<void>;
+}
+
 export interface ActivePerfTrace {
   cdp: CDPSession;
   page: Page;
@@ -120,6 +126,8 @@ export interface ActivePerfTrace {
   abortWait?: () => void;
   onAbortStop?: (cb: () => void) => () => void;
   abortStop?: () => void;
+  builtinStop?: (opts?: { maxEvents?: number }) => Promise<{ events: TraceEventRaw[]; truncated: boolean }>;
+  builtinCancel?: () => Promise<void>;
 }
 
 export interface TraceStreamReadResult {

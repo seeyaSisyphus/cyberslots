@@ -54,8 +54,22 @@
           // 因为进程被杀时不会给任何回调机会。
           // 心跳写在 index.html 内联脚本里（**独立于 bundle**）：bundle 执行失败时
           // 它仍能跑，这正是要覆盖的窗口。
-          var HEARTBEAT_MS = 250;
+          var FAST_HEARTBEAT_MS = 250;
+          var STEADY_HEARTBEAT_MS = 3000;
+          var hbIntervalMs = FAST_HEARTBEAT_MS;
+          var hbTimer = null;
+          var hbUnloaded = false;
           var hb = { n: 0, lastAt: 0, heapPeakMb: 0 };
+          var startHbTimer = function() {
+            if (hbTimer) {
+              clearInterval(hbTimer);
+              hbTimer = null;
+            }
+            if (hbUnloaded) return;
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            hbIntervalMs = (Date.now() - entry.at >= 15000) ? STEADY_HEARTBEAT_MS : FAST_HEARTBEAT_MS;
+            hbTimer = setInterval(writeHb, hbIntervalMs);
+          };
           var writeHb = function() {
             try {
               var now = Math.round(performance.now());
@@ -88,18 +102,44 @@
                     localStorage.setItem('cs_mobile_navs', JSON.stringify(ch));
                   }
                 }
+                if (hbIntervalMs === FAST_HEARTBEAT_MS && Date.now() - entry.at >= 15000) {
+                  startHbTimer();
+                }
               } else {
-                clearInterval(hbTimer);   // 已被新导航取代：停表
+                hbUnloaded = true;
+                if (hbTimer) {
+                  clearInterval(hbTimer);   // 已被新导航取代：停表
+                  hbTimer = null;
+                }
               }
             } catch (e) {}
           };
-          var hbTimer = setInterval(writeHb, HEARTBEAT_MS);
           writeHb();
+          startHbTimer();
+          // 后台暂停高频 localStorage 写入，避免挂起前磁盘刷写加速系统杀进程；回前台补写并恢复节流。
+          try {
+            document.addEventListener('visibilitychange', function() {
+              if (document.visibilityState === 'hidden') {
+                writeHb();
+                if (hbTimer) {
+                  clearInterval(hbTimer);
+                  hbTimer = null;
+                }
+              } else if (!hbUnloaded && !hbTimer) {
+                writeHb();
+                startHbTimer();
+              }
+            });
+          } catch (e) {}
           // 正常卸载时停表并标记（与「被杀」形成对照）。
           // 同心跳：必须写两处（采集层从导航链读）。
           try {
             window.addEventListener('pagehide', function(ev) {
-              clearInterval(hbTimer);
+              if (hbTimer) {
+                clearInterval(hbTimer);
+                hbTimer = null;
+              }
+              if (!ev || !ev.persisted) hbUnloaded = true;
               try {
                 var stop = ev && ev.persisted ? 'bfcache' : 'unload';
                 var b0 = JSON.parse(localStorage.getItem('cs_mobile_boot0') || 'null');
@@ -116,6 +156,12 @@
                   }
                 }
               } catch (e) {}
+            });
+            window.addEventListener('pageshow', function(ev) {
+              if (ev && ev.persisted) {
+                hbUnloaded = false;
+                startHbTimer();
+              }
             });
           } catch (e) {}
 

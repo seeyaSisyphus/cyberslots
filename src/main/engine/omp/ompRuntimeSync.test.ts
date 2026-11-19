@@ -38,14 +38,14 @@ function setup() {
   let sync!: OmpRuntimeSync;
   const transport = { request: requestMock };
   const compactCards = new OmpCompactCards({
-    ingest: (frame) => kernel.ingest(frame),
+    emitFrame: (frame) => kernel.applyIntent(frame),
     turnId: () => 1,
     windows: () => ({ engine: sync.engineContextWindow, fallback: sync.fallbackContextWindow }),
     refreshUsage: (ms) => sync.refreshContextUsage(undefined, ms),
   });
 
   sync = new OmpRuntimeSync({
-    ingest: (f) => kernel.ingest(f),
+    emitFrame: (f) => kernel.applyIntent(f),
     compactCards,
     getInitialModelId: () => 'openai/gpt-5',
     getResumeSessionIdOpt: () => undefined,

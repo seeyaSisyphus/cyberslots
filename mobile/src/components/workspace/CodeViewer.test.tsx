@@ -4,9 +4,15 @@
 import { createRoot } from 'react-dom/client';
 import { act } from 'react-dom/test-utils';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { useI18nStore } from '../../i18n';
 
 import { CodeViewer, type CodeViewerSelection } from './CodeViewer';
 import { computeLineDiff, EMPTY_LINE_DIFF } from '@shared/diffRows';
+
+// 组件/服务文案已接入 i18n：jsdom 的 navigator.language 是 en-US，先把词典钉在中文再断言中文文案。
+beforeAll(() => {
+  useI18nStore.setState({ locale: 'zh' });
+});
 
 describe('CodeViewer 只读渲染', () => {
   it('渲染行号 + hljs token，并给修改块行挂 amber gutter', async () => {

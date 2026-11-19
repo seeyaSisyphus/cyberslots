@@ -314,21 +314,13 @@ describe('AntigravityWarmupSection (Desktop)', () => {
     );
   });
 
-  it('当前账号缺桶时自动补采备用槽模型目录，并按桶过滤 <Select> 模型与思考深度', async () => {
+  it('当前账号缺桶时不主动跨号补采备用槽目录，且对当前目录严格按桶过滤 <Select> 模型与思考深度', async () => {
     const saveSettings = vi.fn().mockResolvedValue(undefined);
     useChatStore.setState({ settings: { language: 'zh' } as never, saveSettings });
-    const slot2Catalog = vi.fn(async (_force?: boolean, slot?: number) => ({
-      models:
-        slot === 2
-          ? [
-              { slug: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', efforts: ['low', 'high'], defaultEffort: 'high' },
-              { slug: 'gemini-4-argon', displayName: 'Gemini 4 Argon', efforts: ['medium', 'high'], defaultEffort: 'medium' },
-            ]
-          : [],
-    }));
+    const slot2Catalog = vi.fn(async () => ({ models: [] }));
     mockDesktopApi({ antigravityCatalogGet: slot2Catalog });
 
-    // Slot 1 是只有 gemini 桶的账号，Slot 2 有 thirdParty/argon
+    // Slot 1 是只有 gemini 桶的账号，Slot 2 有 thirdParty/argon：挂载设置页不得后台唤醒备用槽跑目录探针
     const freeActivePool: AntigravityAccountPoolSnapshot = {
       activeSlot: 1,
       queriedAt: 1,
@@ -353,9 +345,14 @@ describe('AntigravityWarmupSection (Desktop)', () => {
     });
     await flush();
 
-    expect(slot2Catalog).toHaveBeenCalledWith(false, 2);
+    expect(slot2Catalog).not.toHaveBeenCalled();
 
-    // 打开 Claude / GPT 的模型 Select（复用 ModelList）：仅包含 Claude / GPT 模型，不含 Gemini 3 Flash
+    // 当前目录含全桶模型时，打开 Claude / GPT 的模型 Select：仅包含 Claude / GPT 模型，不含 Gemini 3 Flash
+    await act(async () => {
+      root.render(<AntigravityWarmupSection pool={freeActivePool} activeModels={sampleModels} />);
+    });
+    await flush();
+
     const claudeModelTrigger = container.querySelector('[aria-label="Claude / GPT · 模型"]') as HTMLButtonElement;
     expect(claudeModelTrigger).toBeTruthy();
     await act(async () => {
@@ -363,6 +360,7 @@ describe('AntigravityWarmupSection (Desktop)', () => {
     });
     const listText = document.body.textContent ?? '';
     expect(listText).toContain('Claude Sonnet 4.6');
+    expect(listText).not.toContain('Gemini 3 Flash');
 
     const claudeOpt = [...document.body.querySelectorAll('[data-idx]')].find((el) =>
       el.textContent?.includes('Claude Sonnet 4.6'),

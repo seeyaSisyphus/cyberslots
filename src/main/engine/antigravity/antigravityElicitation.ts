@@ -1,10 +1,11 @@
 import type { CreateElicitationRequest, ElicitationContentValue, ElicitationPropertySchema } from '@agentclientprotocol/sdk';
 
-import type { EngineEvent, PermissionOptionView } from '@shared/types';
+import type { PermissionOptionView } from '@shared/types';
 
 import { L } from '../../i18n';
-
-import { isRecord, str } from './antigravityProtocol';
+import type { CanonicalFrame } from '../ir';
+import { str } from './antigravityProtocol';
+import { agyRecord } from './dialect/wireParse';
 
 export interface ElicitationField {
   key: string;
@@ -33,8 +34,9 @@ function appendEnumStrings(out: PermissionOptionView[], values: unknown): void {
 
 function appendConstOptions(out: PermissionOptionView[], options: unknown): void {
   if (!Array.isArray(options)) return;
-  for (const option of options) {
-    if (!isRecord(option) || typeof option.const !== 'string') continue;
+  for (const rawOption of options) {
+    const option = agyRecord(rawOption);
+    if (!option || typeof option.const !== 'string') continue;
     out.push({ optionId: option.const, name: str(option.title) ?? option.const, kind: 'allow_once' });
   }
 }
@@ -43,11 +45,13 @@ function enumOptions(schema: ElicitationPropertySchema): PermissionOptionView[] 
   const out: PermissionOptionView[] = [];
   if ('enum' in schema) appendEnumStrings(out, schema.enum);
   if ('oneOf' in schema) appendConstOptions(out, schema.oneOf);
-  if (schema.type === 'array' && 'items' in schema && isRecord(schema.items)) {
-    const items = schema.items;
-    if ('enum' in items) appendEnumStrings(out, items.enum);
-    if ('anyOf' in items) appendConstOptions(out, items.anyOf);
-    if ('oneOf' in items) appendConstOptions(out, items.oneOf);
+  if (schema.type === 'array' && 'items' in schema) {
+    const items = agyRecord(schema.items);
+    if (items) {
+      if ('enum' in items) appendEnumStrings(out, items.enum);
+      if ('anyOf' in items) appendConstOptions(out, items.anyOf);
+      if ('oneOf' in items) appendConstOptions(out, items.oneOf);
+    }
   }
   if (schema.type === 'boolean') {
     out.push(
@@ -63,12 +67,13 @@ function isCompanionOtherProperty(
   baseKey: string,
   baseProperty: ElicitationPropertySchema,
   baseOptionsCount: number,
-  otherRaw: unknown,
+  otherRawValue: unknown,
   otherRequired: boolean,
 ): boolean {
   if (baseKey.endsWith('_other') || otherRequired) return false;
   if (baseOptionsCount === 0 && baseProperty.type !== 'array') return false;
-  if (!isRecord(otherRaw) || otherRaw.type !== 'string') return false;
+  const otherRaw = agyRecord(otherRawValue);
+  if (!otherRaw || otherRaw.type !== 'string') return false;
   if ('enum' in otherRaw || 'oneOf' in otherRaw || 'items' in otherRaw) return false;
   const title = str(otherRaw.title);
   const desc = str(otherRaw.description);
@@ -78,16 +83,18 @@ function isCompanionOtherProperty(
 }
 
 export function parseElicitationForm(request: CreateElicitationRequest): ElicitationForm | undefined {
-  if (request.mode !== 'form' || !isRecord(request.requestedSchema)) return undefined;
-  const schema = request.requestedSchema;
-  const properties = isRecord(schema.properties) ? schema.properties : {};
+  if (request.mode !== 'form') return undefined;
+  const schema = agyRecord(request.requestedSchema);
+  if (!schema) return undefined;
+  const properties = agyRecord(schema.properties) ?? {};
   const required = new Set(
     Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === 'string') : [],
   );
   const otherByPrimary = new Map<string, string>();
   const foldedOthers = new Set<string>();
-  for (const [key, raw] of Object.entries(properties)) {
-    if (!isRecord(raw)) continue;
+  for (const [key, rawValue] of Object.entries(properties)) {
+    const raw = agyRecord(rawValue);
+    if (!raw) continue;
     const property = raw as ElicitationPropertySchema;
     const otherKey = `${key}_other`;
     if (isCompanionOtherProperty(key, property, enumOptions(property).length, properties[otherKey], required.has(otherKey))) {
@@ -96,8 +103,10 @@ export function parseElicitationForm(request: CreateElicitationRequest): Elicita
     }
   }
   const fields: ElicitationField[] = [];
-  for (const [key, raw] of Object.entries(properties)) {
-    if (foldedOthers.has(key) || !isRecord(raw)) continue;
+  for (const [key, rawValue] of Object.entries(properties)) {
+    if (foldedOthers.has(key)) continue;
+    const raw = agyRecord(rawValue);
+    if (!raw) continue;
     const property = raw as ElicitationPropertySchema;
     const title = str(property.title) ?? key;
     const description = str(property.description);
@@ -177,7 +186,7 @@ export type ElicitationStep =
       requestId: string;
       options: PermissionOptionView[];
       multi: boolean;
-      event: Extract<EngineEvent, { type: 'permission.request' }>;
+      frame: Extract<CanonicalFrame, { kind: 'permission.request' }>;
     };
 
 export function buildElicitationStep(input: {
@@ -200,8 +209,8 @@ export function buildElicitationStep(input: {
     requestId,
     options,
     multi: field.multiSelect,
-    event: {
-      type: 'permission.request',
+    frame: {
+      kind: 'permission.request',
       turnId: input.turnId,
       requestId,
       isQuestion: true,

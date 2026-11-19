@@ -44,6 +44,7 @@ vi.mock('../../src/main/log/logger', () => ({
 
 import { BASELINE_SNAPSHOTS_ROOT, listScenarios } from './replay';
 import { assertThreeEndProjectionParity } from './projectionParity';
+import { useChatStore } from '../../src/renderer/src/store/chatStore';
 
 afterAll(() => {
   rmSync(electronState.dir, { recursive: true, force: true });
@@ -71,13 +72,14 @@ describe('P1.6 三端运行时投影 JSON 往返一致性（主进程 ≡ 桌面
         expect(res.desktopStatus).toBe(res.mainStatus);
         expect(res.mobileStatus).toBe(res.mainStatus);
         expect(res.desktopUsage).toEqual(res.mainUsage);
+        expect(res.mobileUsage).toEqual(res.mainUsage);
         expect(res.desktopRemoteCount).toBe(res.mainRemoteCount);
       });
     }
   }
 
-  // 其余 6 家引擎（antigravity / claude / codex / dsh / kimi / omp）在各自 `.replay.test.ts` 中
-  // 通过 `assertThreeEndProjectionParity` 覆盖全量夹具；此处补充 6 家标准回合与用量边界校验
+  // 其余 6 家引擎（antigravity / claude / codex / dsh / kimi / omp）的真实录屏消息折叠校验见各自
+  // `*.replay.test.ts`；此处覆盖 6 家标准多步回合（含 stream / status / usage / turn.ended）三端投影一致性
   for (const engine of ['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp'] as const satisfies readonly EngineId[]) {
     it(`${engine}：标准多步回合（status + tool + text + usage + turn.ended）三端投影全一致`, () => {
       const sample: EngineEvent[] = [
@@ -119,4 +121,57 @@ describe('P1.6 三端运行时投影 JSON 往返一致性（主进程 ≡ 桌面
       expect(res.mobileRemoteCount).toBe(res.mainRemoteCount);
     });
   }
+
+  it('JSON 往返后运行态字段清零（towerSnapshot / shadowRefusal / retry / goal / thinking）三端一致', () => {
+    const transitionEvents: EngineEvent[] = [
+      { type: 'models.update', current: 'm1', available: ['m1', 'm2'] },
+      { type: 'thinking.update', current: 'high', available: ['low', 'high'], model: 'm1' },
+      { type: 'tower.update', active: true },
+      {
+        type: 'tower.snapshot',
+        snapshot: { status: 'ok', missions: [], roster: [], reviewGate: [], inboxCount: 1, findingsCount: 0, readAt: 10 },
+      },
+      {
+        type: 'session.shadowRefusal',
+        refusal: { at: 10, dir: '/tmp/w', kind: 'dirty', code: 'x', message: 'blocked' },
+      },
+      { type: 'turn.retry.scheduled', retryId: 'r1', turnId: 1, attempt: 1, maxAttempts: 3, nextAt: 5000, message: 'retry' },
+      { type: 'goal.update', goal: { objective: 'ship', status: 'active', tokensUsed: 10, timeUsedSeconds: 5 } },
+      // 显式逐项清零
+      { type: 'tower.update', active: false },
+      { type: 'session.shadowRefusal', refusal: null },
+      { type: 'turn.retry.cancelled', turnId: 1, retryId: 'r1' },
+      { type: 'goal.update', goal: { objective: 'ship', status: 'complete', tokensUsed: 20, timeUsedSeconds: 9 } },
+      { type: 'session.meta', patch: { antigravityAccountSlot: 'slot-2' } },
+    ];
+
+    for (const omitRuntimePatch of [false, true]) {
+      const res = assertThreeEndProjectionParity('antigravity', 'clear-transitions', transitionEvents, {
+        modelId: 'm1',
+        omitRuntimePatch,
+      });
+      const sid = 'parity-antigravity-clear-transitions';
+      const desktopStore = useChatStore.getState();
+
+      expect(res.mainFoldedRuntime.towerSnapshot).toBeUndefined();
+      expect(res.desktopUi?.towerSnapshot).toBeUndefined();
+      expect(res.mobileRuntime?.towerSnapshot).toBeUndefined();
+
+      expect(res.mainFoldedRuntime.shadowRefusal).toBeUndefined();
+      expect(res.desktopUi?.shadowRefusal).toBeUndefined();
+      expect(res.mobileRuntime?.shadowRefusal).toBeUndefined();
+
+      expect(res.mainFoldedRuntime.retry).toBeUndefined();
+      expect(desktopStore.turnRetry[sid]).toBeUndefined();
+      expect(res.mobileRuntime?.retry).toBeUndefined();
+
+      expect(res.mainFoldedRuntime.goal).toBeNull();
+      expect(desktopStore.goals[sid]).toBeUndefined();
+      expect(res.mobileRuntime?.goal).toBeNull();
+
+      expect(res.mainFoldedRuntime.thinking).toBeUndefined();
+      expect(res.desktopUi?.thinking).toBeUndefined();
+      expect(res.mobileRuntime?.thinking).toBeUndefined();
+    }
+  });
 });

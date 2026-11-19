@@ -1,6 +1,10 @@
 import type { SessionConfigOption } from '@agentclientprotocol/sdk';
 
-import { antigravityCanonicalModelId } from '@shared/antigravity';
+import {
+  antigravityCanonicalModelId,
+  antigravityEffortFromModelId,
+  type AntigravityCatalogModelView,
+} from '@shared/antigravity';
 
 import { log } from '../../log/logger';
 import { sleep } from '../../util/async';
@@ -19,8 +23,15 @@ import {
   rememberAntigravityCatalog,
   setAntigravityCatalogAuthority,
 } from './antigravityCatalog';
-import { isAntigravityAuthRequired, isRecord, str } from './antigravityProtocol';
-import { antigravityCliIdentity, antigravityCliMissingMessage, resolveAntigravityCli, type AntigravitySpawnSpec } from './resolveAntigravity';
+import { isAntigravityAuthRequired, str } from './antigravityProtocol';
+import { agyRecord } from './dialect/wireParse';
+import {
+  antigravityCliIdentity,
+  antigravityCliMissingMessage,
+  probeAntigravityVersion,
+  resolveAntigravityCli,
+  type AntigravitySpawnSpec,
+} from './resolveAntigravity';
 
 export const ANTIGRAVITY_CATALOG_PROBE_TIMEOUT_MS = 20_000;
 const FAIL_TTL_MS = 60_000;
@@ -77,16 +88,18 @@ export function canonicalModelOptions(options: SessionConfigOption[]): Array<{ s
   const option = configOption(options, 'model');
   if (!option || !('options' in option) || !Array.isArray(option.options)) return [];
   const out: Array<{ slug: string; name?: string; description?: string }> = [];
-  const push = (item: unknown): void => {
-    if (!isRecord(item)) return;
+  const push = (rawItem: unknown): void => {
+    const item = agyRecord(rawItem);
+    if (!item) return;
     const slug = str(item.value);
     if (!slug) return;
     const name = str(item.name);
     const description = str(item.description);
     out.push({ slug, ...(name ? { name } : {}), ...(description ? { description } : {}) });
   };
-  for (const item of option.options) {
-    const nested = isRecord(item) ? (item as { options?: unknown }).options : undefined;
+  for (const rawItem of option.options) {
+    const item = agyRecord(rawItem);
+    const nested = item ? (item as { options?: unknown }).options : undefined;
     if (Array.isArray(nested)) {
       for (const child of nested) push(child);
     } else {
@@ -96,19 +109,111 @@ export function canonicalModelOptions(options: SessionConfigOption[]): Array<{ s
   return out;
 }
 
+const EFFORT_ORDER: Record<string, number> = {
+  low: 0,
+  medium: 1,
+  high: 2,
+  xhigh: 3,
+  max: 4,
+};
+
+function sortEfforts(efforts: readonly string[]): string[] {
+  return [...efforts].sort((a, b) => (EFFORT_ORDER[a] ?? 99) - (EFFORT_ORDER[b] ?? 99));
+}
+
+function variantEffortsForModel(
+  slug: string,
+  advertised: ReadonlyArray<{ modelId: string; name?: string }>,
+  sourceIds: readonly string[],
+): { efforts: string[]; firstEffort?: string; displayName?: string } {
+  const seen = new Set<string>();
+  let firstEffort: string | undefined;
+  let displayName: string | undefined;
+  for (const item of advertised) {
+    if (!item || typeof item.modelId !== 'string' || !item.modelId || antigravityCanonicalModelId(item.modelId, sourceIds) !== slug) continue;
+    if (!displayName && typeof item.name === 'string' && item.name) displayName = modelNameWithoutEffort(item.name);
+    const effort = antigravityEffortFromModelId(item.modelId, sourceIds);
+    if (!effort) continue;
+    if (!firstEffort) firstEffort = effort;
+    seen.add(effort);
+  }
+  return {
+    efforts: sortEfforts([...seen]),
+    ...(firstEffort ? { firstEffort } : {}),
+    ...(displayName ? { displayName } : {}),
+  };
+}
+
 /** 没有 model configOptions 时的兜底：把 availableModels 的 variant 矩阵按基名折叠。 */
 export function fallbackModelOptions(availableModels: ReadonlyArray<{ modelId: string; name?: string }>): Array<{ slug: string; name?: string }> {
-  const ids = availableModels.map((model) => model.modelId).filter(Boolean);
+  const ids = availableModels
+    .map((model) => (model && typeof model.modelId === 'string' ? model.modelId : ''))
+    .filter(Boolean);
   const seen = new Set<string>();
   const out: Array<{ slug: string; name?: string }> = [];
   for (const model of availableModels) {
-    if (!model.modelId) continue;
+    if (!model || typeof model.modelId !== 'string' || !model.modelId) continue;
     const slug = antigravityCanonicalModelId(model.modelId, ids);
     if (seen.has(slug)) continue;
     seen.add(slug);
-    out.push({ slug, ...(model.name ? { name: model.name } : {}) });
+    out.push({ slug, ...(typeof model.name === 'string' && model.name ? { name: model.name } : {}) });
   }
   return out;
+}
+
+/** 从 ACP `session/new` 响应中直接提取标准化模型目录（供目录探针与单进程预热共用）。 */
+export function extractAntigravityCatalogFromSession(session: {
+  configOptions?: SessionConfigOption[] | null;
+  models?: { availableModels?: ReadonlyArray<{ modelId: string; name?: string }> | null; currentModelId?: string | null } | null;
+}): {
+  models: AntigravityCatalogModelView[];
+  hasVariantMatrix: boolean;
+  initialModel: string;
+} {
+  const configOptions = Array.isArray(session?.configOptions) ? session.configOptions : [];
+  const configModels = canonicalModelOptions(configOptions);
+  const advertised = Array.isArray(session?.models?.availableModels) ? session.models.availableModels : [];
+  const sourceModels: Array<{ slug: string; name?: string; description?: string }> =
+    configModels.length ? configModels : fallbackModelOptions(advertised);
+  const sourceIds = sourceModels.map((model) => model.slug);
+  const initialModel = antigravityCanonicalModelId(
+    str(configOption(configOptions, 'model')?.currentValue) ?? str(session?.models?.currentModelId) ?? '',
+    sourceIds,
+  );
+  const initialThinking = thinkingOf(configOptions);
+  const hasVariantMatrix = advertised.some(
+    (item) =>
+      Boolean(item && typeof item.modelId === 'string' && item.modelId) &&
+      antigravityEffortFromModelId(item.modelId, sourceIds) !== undefined,
+  );
+  const models: AntigravityCatalogModelView[] = sourceModels.slice(0, MAX_MODELS).map((model) => {
+    const variant = hasVariantMatrix ? variantEffortsForModel(model.slug, advertised, sourceIds) : undefined;
+    const hasVariantEfforts = Boolean(variant && variant.efforts.length > 0);
+    const displayName = model.name ? modelNameWithoutEffort(model.name) : variant?.displayName;
+    const efforts = hasVariantEfforts
+      ? variant!.efforts
+      : model.slug === initialModel
+        ? [...initialThinking.efforts]
+        : [];
+    const defaultEffort = hasVariantEfforts
+      ? (variant!.firstEffort ??
+        (model.slug === initialModel &&
+        initialThinking.defaultEffort &&
+        variant!.efforts.includes(initialThinking.defaultEffort)
+          ? initialThinking.defaultEffort
+          : undefined))
+      : model.slug === initialModel
+        ? initialThinking.defaultEffort
+        : undefined;
+    return {
+      slug: model.slug,
+      ...(displayName ? { displayName } : {}),
+      ...(model.description ? { description: model.description } : {}),
+      efforts,
+      ...(defaultEffort ? { defaultEffort } : {}),
+    };
+  });
+  return { models, hasVariantMatrix, initialModel };
 }
 
 export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions = {}): Promise<AntigravityCatalogProbeResult> {
@@ -128,12 +233,13 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
     return Promise.resolve({ ok: false, models: 0, error: message });
   }
   const cliIdentity = options.account?.catalogKey ?? spec.entry ?? antigravityCliIdentity(options.cliPath) ?? spec.command;
+  const knownVersion = options.resolveSpawn ? undefined : probeAntigravityVersion(options.cliPath);
   const env = options.account?.env ?? options.env;
   // 备用槽探针不得改写全局 authority（默认槽才是「当前账号」的权威目录）。
   if (!options.account || options.account.slot === 1) {
     setAntigravityCatalogAuthority(cliIdentity);
   }
-  if (!options.force && getAntigravityCatalog(cliIdentity)) return Promise.resolve(cached(cliIdentity));
+  if (!options.force && getAntigravityCatalog(cliIdentity, knownVersion)) return Promise.resolve(cached(cliIdentity));
   const failed = failedAt.get(cliIdentity);
   if (!options.force && failed && Date.now() - failed < FAIL_TTL_MS) {
     return Promise.resolve({ ok: false, models: 0, error: 'Antigravity catalog probe recently failed', skipped: 'cooldown', cliIdentity });
@@ -162,74 +268,62 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
         },
       });
       const deadline = <T>(promise: Promise<T>, phase: string): Promise<T> => withDeadline(promise, timeoutMs, () => new Error(`Antigravity catalog ${phase} timed out`));
-      await deadline(acpProcess.connection.initialize({
+      const initResult = await deadline(acpProcess.connection.initialize({
         protocolVersion: 1,
-        clientInfo: { name: 'CyberSlots-Catalog', version: '0.1.0' },
+        clientInfo: { name: 'CyberSlots', version: '0.1.0' },
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       }), 'initialize');
+      const initVersion = str(initResult?.agentInfo?.version) ?? knownVersion;
       const session = await deadline(acpProcess.connection.newSession({ cwd: options.cwd ?? process.cwd(), mcpServers: [] }), 'session/new');
-      // 模型身份取 configOptions.model 的 canonical 基名；availableModels 只是
-      // 「基名 × 深度」的展示矩阵，不能直接铺成模型列表。
-      const configModels = canonicalModelOptions(session.configOptions ?? []);
-      const advertised = session.models?.availableModels ?? [];
-      const sourceModels: Array<{ slug: string; name?: string; description?: string }> =
-        configModels.length ? configModels : fallbackModelOptions(advertised);
-      const sourceIds = sourceModels.map((model) => model.slug);
-      const initialModel = antigravityCanonicalModelId(
-        str(configOption(session.configOptions ?? [], 'model')?.currentValue) ?? session.models?.currentModelId ?? '',
-        sourceIds,
-      );
-      const initialThinking = thinkingOf(session.configOptions ?? []);
-      const models = sourceModels.slice(0, MAX_MODELS).map((model) => ({
-        slug: model.slug,
-        ...(model.name ? { displayName: modelNameWithoutEffort(model.name) } : {}),
-        ...(model.description ? { description: model.description } : {}),
-        efforts: model.slug === initialModel ? [...initialThinking.efforts] : [],
-        ...(model.slug === initialModel && initialThinking.defaultEffort ? { defaultEffort: initialThinking.defaultEffort } : {}),
-      }));
-      for (const model of models) {
-        try {
-          await deadline(acpProcess.connection.unstable_setSessionModel({ sessionId: session.sessionId, modelId: model.slug }), 'session/set_model');
-          if ((options.settleMs ?? 60) > 0) await sleep(options.settleMs ?? 60);
-          let configs: SessionConfigOption[] = session.configOptions ?? [];
+      // 模型身份取 configOptions.model 的 canonical 基名；availableModels 是
+      // 「基名 × 深度」矩阵：一旦矩阵已带 variant 后缀（agy 1.5.x 常态），直接从中提取
+      // 全部模型的 efforts 与默认档，免去逐模型 set_model + loadSession 的高频空转风暴。
+      const { models, hasVariantMatrix, initialModel } = extractAntigravityCatalogFromSession(session);
+      if (!hasVariantMatrix) {
+        for (const model of models) {
           try {
-            const loaded = await deadline(acpProcess.connection.loadSession({
-              sessionId: session.sessionId,
-              cwd: options.cwd ?? process.cwd(),
-              mcpServers: [],
-            }), 'session/load');
-            configs = loaded.configOptions ?? configs;
-          } catch {
-            // 老版本/受限服务不返回 loadSession 配置时，用一次幂等的 set_config_option
-            // 读取最新 configOptions（不改变当前值）。
-            const current = configOption(configs, 'thought_level')?.currentValue;
-            if (typeof current === 'string') {
-              const response = await deadline(acpProcess.connection.setSessionConfigOption({
+            await deadline(acpProcess.connection.unstable_setSessionModel({ sessionId: session.sessionId, modelId: model.slug }), 'session/set_model');
+            if ((options.settleMs ?? 60) > 0) await sleep(options.settleMs ?? 60);
+            let configs: SessionConfigOption[] = session.configOptions ?? [];
+            try {
+              const loaded = await deadline(acpProcess.connection.loadSession({
                 sessionId: session.sessionId,
-                configId: 'thought_level',
-                value: current,
-              }), 'session/set_config_option');
-              configs = response.configOptions;
+                cwd: options.cwd ?? process.cwd(),
+                mcpServers: [],
+              }), 'session/load');
+              configs = loaded.configOptions ?? configs;
+            } catch {
+              const current = configOption(configs, 'thought_level')?.currentValue;
+              if (typeof current === 'string') {
+                const response = await deadline(acpProcess.connection.setSessionConfigOption({
+                  sessionId: session.sessionId,
+                  configId: 'thought_level',
+                  value: current,
+                }), 'session/set_config_option');
+                configs = response.configOptions;
+              }
             }
+            const thinking = thinkingOf(configs);
+            model.efforts = thinking.efforts;
+            if (thinking.defaultEffort) model.defaultEffort = thinking.defaultEffort;
+            else delete model.defaultEffort;
+          } catch (error) {
+            compatAudit.record('antigravity', 'rejected-method', `catalog model probe failed: ${model.slug}`, error instanceof Error ? error.message : String(error));
           }
-          const thinking = thinkingOf(configs);
-          model.efforts = thinking.efforts;
-          if (thinking.defaultEffort) model.defaultEffort = thinking.defaultEffort;
-          else delete model.defaultEffort;
-        } catch (error) {
-          compatAudit.record('antigravity', 'rejected-method', `catalog model probe failed: ${model.slug}`, error instanceof Error ? error.message : String(error));
         }
-      }
-      if (initialModel) {
-        await acpProcess.connection.unstable_setSessionModel({ sessionId: session.sessionId, modelId: initialModel }).catch((error) => {
-          compatAudit.record('antigravity', 'rejected-method', 'catalog restore initial model failed', error instanceof Error ? error.message : String(error));
-        });
+        if (initialModel) {
+          await acpProcess.connection.unstable_setSessionModel({ sessionId: session.sessionId, modelId: initialModel }).catch((error) => {
+            compatAudit.record('antigravity', 'rejected-method', 'catalog restore initial model failed', error instanceof Error ? error.message : String(error));
+          });
+        }
       }
       await acpProcess.connection.closeSession({ sessionId: session.sessionId }).catch((error) => {
         compatAudit.record('antigravity', 'rejected-method', 'catalog session/close failed', error instanceof Error ? error.message : String(error));
       });
       if (generations.get(cliIdentity) === currentGeneration) {
-        rememberAntigravityCatalog(models, cliIdentity);
+        if (models.length > 0 || !getAntigravityCatalog(cliIdentity)) {
+          rememberAntigravityCatalog(models, cliIdentity, initVersion);
+        }
         failedAt.delete(cliIdentity);
       }
       log.info('engine.antigravity', 'catalog probe ok', { cliIdentity, models: models.length });

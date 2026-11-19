@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
+import { DESKTOP_TOP_RAIL_ORDER, MOBILE_TOP_RAIL_ORDER } from '../../src/shared/topRailsRegistry';
 import { DESKTOP_RAIL_ALIGNMENT } from '../../src/renderer/src/test-utils/railAlignment';
 
 const ROOT = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
@@ -39,11 +40,14 @@ const MOBILE_RAIL_FILES = [
   'mobile/src/components/InterruptedResumePill.tsx',
   'mobile/src/components/LiveScreenPill.tsx',
   'mobile/src/components/PlanWidget.tsx',
+  'mobile/src/components/QueueRailPill.tsx',
   'mobile/src/components/RaceStatusPill.tsx',
   'mobile/src/components/ShadowGitPill.tsx',
   'mobile/src/components/SwipeRail.tsx',
+  'mobile/src/components/SwarmPill.tsx',
   'mobile/src/components/TowerPill.tsx',
   'mobile/src/components/WorkflowRailPill.tsx',
+  'mobile/src/components/WorktreeMergePill.tsx',
   'mobile/src/pages/SessionPage.tsx',
 ] as const;
 
@@ -101,7 +105,11 @@ export function registryViolations(files: Record<string, string>): string[] {
   const bad: string[] = [];
   for (const [file, src] of Object.entries(files)) {
     const code = stripComments(src);
-    if (!code.includes('const railSlots: RailSlot[] = [')) bad.push(`${file}: 缺行条栈注册表 railSlots`);
+    const hasRegistry =
+      code.includes('const railSlots: RailSlot[] = [') ||
+      code.includes('const railSlots: RailSlot[] = buildDesktopRailSlots(') ||
+      code.includes('const railSlots: RailSlot[] = buildMobileRailSlots(');
+    if (!hasRegistry) bad.push(`${file}: 缺行条栈注册表 railSlots`);
     if (!code.includes('<RailStack slots={railSlots} />')) bad.push(`${file}: 未由 RailStack 渲染注册表`);
     if (/separator=\{[^}]*\|\|/.test(code)) bad.push(`${file}: 仍有手写 separator OR 链（应由 RailStack 推导）`);
   }
@@ -136,8 +144,26 @@ export function orbitIconViolations(files: Record<string, string>, _symbol?: str
   return bad;
 }
 
-/** ⑤ 顺序 = 数组下标：注册表里的 id 序列即契约 80 的相对顺序。 */
+/** ⑤ 顺序 = 声明式注册表序（契约 80：DESKTOP_TOP_RAIL_ORDER / MOBILE_TOP_RAIL_ORDER 或 railSlots 数组下标）。 */
 export function railOrder(src: string): string[] {
+  const desktopStart = src.indexOf('const railSlots: RailSlot[] = buildDesktopRailSlots({');
+  if (desktopStart >= 0) {
+    const end = src.indexOf('\n  });', desktopStart);
+    const body = src.slice(desktopStart, end < 0 ? undefined : end);
+    const keys = new Set([...body.matchAll(/^\s{4}([a-z]+):/gm)].map((m) => m[1]!));
+    return DESKTOP_TOP_RAIL_ORDER.every((k) => keys.has(k)) && keys.size === DESKTOP_TOP_RAIL_ORDER.length
+      ? [...DESKTOP_TOP_RAIL_ORDER]
+      : [];
+  }
+  const mobileStart = src.indexOf('const railSlots: RailSlot[] = buildMobileRailSlots({');
+  if (mobileStart >= 0) {
+    const end = src.indexOf('\n  });', mobileStart);
+    const body = src.slice(mobileStart, end < 0 ? undefined : end);
+    const keys = new Set([...body.matchAll(/^\s{4}([a-z]+):/gm)].map((m) => m[1]!));
+    return MOBILE_TOP_RAIL_ORDER.every((k) => keys.has(k)) && keys.size === MOBILE_TOP_RAIL_ORDER.length
+      ? [...MOBILE_TOP_RAIL_ORDER]
+      : [];
+  }
   const start = src.indexOf('const railSlots: RailSlot[] = [');
   if (start < 0) return [];
   const end = src.indexOf('\n  ];', start);
@@ -222,6 +248,7 @@ describe('rails.conformance · 两端行条栈注册表（契约 80 / 492）', (
       'goal',
       'live',
       'tower',
+      'swarm',
       'shadow',
       'ctx',
       'changes',
@@ -239,6 +266,7 @@ describe('rails.conformance · 两端行条栈注册表（契约 80 / 492）', (
       'workflow',
       'background',
       'tower',
+      'swarm',
       'shadow',
       'ctx',
       'changes',
@@ -255,6 +283,8 @@ describe('rails.conformance · 两端行条栈注册表（契约 80 / 492）', (
         'src/renderer/src/components/BackgroundRail.tsx': read('src/renderer/src/components/BackgroundRail.tsx'),
         'src/renderer/src/components/WorktreeMergeBar.tsx': read('src/renderer/src/components/WorktreeMergeBar.tsx'),
         'mobile/src/components/RaceStatusPill.tsx': read('mobile/src/components/RaceStatusPill.tsx'),
+        'mobile/src/components/SwarmPill.tsx': read('mobile/src/components/SwarmPill.tsx'),
+        'src/renderer/src/components/SwarmRail.tsx': read('src/renderer/src/components/SwarmRail.tsx'),
       }),
     ).toEqual([]);
   });
@@ -288,6 +318,7 @@ const DESKTOP_RAIL_FILES = [
   'src/renderer/src/components/QueuePanel.tsx',
   'src/renderer/src/components/composer/GoalBar.tsx',
   'src/renderer/src/components/race/RaceStatusPill.tsx',
+  'src/renderer/src/components/SwarmRail.tsx',
   'src/renderer/src/components/TowerRail.tsx',
   'src/renderer/src/components/ContextOverflowRail.tsx',
   'src/renderer/src/components/CronRail.tsx',
@@ -458,11 +489,20 @@ export interface RailSlotsInfo {
 }
 
 export function railSlotsInfo(src: string): RailSlotsInfo {
-  const start = src.indexOf('const railSlots: RailSlot[] = [');
-  if (start < 0) return { ids: [], files: [], unresolved: [] };
-  const end = src.indexOf('\n  ];', start);
-  const body = src.slice(start, end < 0 ? undefined : end);
-  const ids = [...body.matchAll(/\bslot\('([a-z]+)'/g)].map((m) => m[1]!);
+  const declStart = src.indexOf('const railSlots: RailSlot[] = buildDesktopRailSlots({');
+  let body = '';
+  let ids: string[] = [];
+  if (declStart >= 0) {
+    const end = src.indexOf('\n  });', declStart);
+    body = src.slice(declStart, end < 0 ? undefined : end);
+    ids = [...body.matchAll(/^\s{4}([a-z]+):/gm)].map((m) => m[1]!);
+  } else {
+    const start = src.indexOf('const railSlots: RailSlot[] = [');
+    if (start < 0) return { ids: [], files: [], unresolved: [] };
+    const end = src.indexOf('\n  ];', start);
+    body = src.slice(start, end < 0 ? undefined : end);
+    ids = [...body.matchAll(/\bslot\('([a-z]+)'/g)].map((m) => m[1]!);
+  }
   const names = new Set([...body.matchAll(/<([A-Z][A-Za-z0-9_]*)/g)].map((m) => m[1]!));
   const imports = [...src.matchAll(/import\s+([^;']+?)\s+from\s+'([^']+)';/g)].map((m) => ({
     clause: m[1]!,

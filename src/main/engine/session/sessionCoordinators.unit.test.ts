@@ -904,6 +904,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
         },
       },
       messageStore: { stamp: () => 'rev-1' },
+      changes: { rebindRoot: async () => undefined, destroyRoot: async () => undefined },
       dispatchingCount: new Map(),
       worktreeOpsBusy: new Set(),
       rehomeTrimCache: new Map(),

@@ -32,7 +32,7 @@ import {
 } from './resolveClaude';
 
 export interface ClaudeAgentInitHost {
-  readonly ingest: CanonicalFrameSink;
+  readonly emitFrame: CanonicalFrameSink;
   readonly toolCards: ToolCardController;
   hasChild: () => boolean;
   send: (obj: Record<string, unknown>) => boolean;
@@ -72,7 +72,7 @@ export class ClaudeAgentInit {
     this.appliedAgentsKey = this.subagentDefs.length || this.builtinSwitches.length ? undefined : '';
     const override = readClaudeEnv()['CLAUDE_CODE_SUBAGENT_MODEL'];
     if (override && claudeSubagentModelOverridesAll(initial.cliEntry) && this.subagentDefs.some((d) => d.model)) {
-      this.host.ingest({ kind: 'subagents.conflict', env: 'CLAUDE_CODE_SUBAGENT_MODEL', active: true });
+      this.host.emitFrame({ kind: 'subagents.conflict', env: 'CLAUDE_CODE_SUBAGENT_MODEL', active: true });
     }
   }
 
@@ -88,7 +88,7 @@ export class ClaudeAgentInit {
     this.pendingAgentsKey = next;
     if (next === this.appliedAgentsKey) return;
     const override = readClaudeEnv()['CLAUDE_CODE_SUBAGENT_MODEL'];
-    this.host.ingest({
+    this.host.emitFrame({
       kind: 'subagents.conflict',
       env: 'CLAUDE_CODE_SUBAGENT_MODEL',
       active: claudeSubagentModelOverridesAll(this.host.getCliEntry()) && !!override && defs.some((d) => d.model),
@@ -270,7 +270,7 @@ export class ClaudeAgentInit {
     );
     this.host.emitSubagentsUpdate({ applied: true, key: this.appliedAgentsKey ?? this.agentsKey(this.subagentDefs), degraded: !ok });
     if (!ok) {
-      this.host.ingest({
+      this.host.emitFrame({
         kind: 'system.notice',
         turnId: -1,
         text: L(
@@ -333,7 +333,7 @@ export class ClaudeAgentInit {
     const parts: string[] = [];
     if (failed.length) parts.push(L(`连接失败：${failed.join('、')}`, `connection failed: ${failed.join(', ')}`));
     if (invalid.length) parts.push(L(`配置无效被跳过：${invalid.join('、')}`, `skipped (invalid config): ${invalid.join(', ')}`));
-    this.host.ingest({
+    this.host.emitFrame({
       kind: 'error',
       source: 'client',
       message: L(

@@ -33,7 +33,7 @@ import {
   Zap,
 } from 'lucide-react';
 
-import { antigravityAccountPoolToOmpQuota, antigravityUsageAccountErrors } from '@shared/antigravity';
+import { antigravityAccountPoolToOmpQuota, antigravityUsageAccountErrors, isAntigravityAccountSlot } from '@shared/antigravity';
 import { formatTrendTickLabel, hourLabel, sameDay, two } from '@shared/dates';
 import type { EngineId, ModelUsageRow, OffpeakTimezone, PricingTier, UsageBucket, UsageStatsResult } from '@shared/types';
 import { windowToDisplay } from '@shared/offpeakWindow';
@@ -59,7 +59,7 @@ import {
   type UsageRangePreset,
 } from '@shared/usageAggregation';
 import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
-import { OmpAccountsGrid, QuotaRow, useAntigravityAccountPool, useOmpQuota, useProviderQuotas } from './UsageQuota';
+import { OmpAccountsGrid, QuotaRow, useAntigravityAccountPool, useProviderQuotas } from './UsageQuota';
 import { TimePanel } from './cron/TimePicker';
 
 // 字符数估算（approx）回合不参与统计；kimi KAP 通道有 turn.step.completed
@@ -127,12 +127,13 @@ export default function UsageView(): JSX.Element | null {
   const [data, setData] = useState<UsageStatsResult | null>(null);
   // 已配 key 供应商的套餐余量/余额（kimi/minimax/deepseek）
   const { quotas, refreshing: quotaRefreshing, refresh: refreshQuotas } = useProviderQuotas(open);
-  const { quota: ompActive, refreshing: ompRefreshing, refresh: refreshOmp } = useOmpQuota(open);
   const {
     pool: antigravityPool,
     refreshing: antigravityRefreshing,
+    refreshingSlot: antigravityRefreshingSlot,
     error: antigravityError,
     refresh: refreshAntigravity,
+    refreshAccount: refreshAntigravityAccount,
   } = useAntigravityAccountPool(open);
 
   const load = useCallback(async (): Promise<void> => {
@@ -340,26 +341,7 @@ export default function UsageView(): JSX.Element | null {
             </div>
           )}
 
-          {/* Oh My Pi 账号额度卡片网格 */}
-          {ompActive?.ok && ompActive.accounts.length > 0 && (
-            <div className="mt-4 rounded-2xl border border-line bg-bg-panel p-5">
-              <div className="mb-3 flex items-center justify-between">
-                <h2 className="text-[15px] font-semibold text-ink">Oh My Pi</h2>
-                <Tip content={t('quotaRefresh')}>
-                  <button
-                    onClick={() => refreshOmp(true)}
-                    disabled={ompRefreshing}
-                    className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:pointer-events-none"
-                  >
-                    {ompRefreshing ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={13} />}
-                  </button>
-                </Tip>
-              </div>
-              <OmpAccountsGrid data={ompActive} />
-            </div>
-          )}
-
-          {/* Antigravity 账号池额度 — 与 Oh My Pi 同构，三通道分组 */}
+          {/* Antigravity 账号池额度（唯一官方 agy 通道；已切断 omp google-antigravity 旁路） */}
           {showAntigravity && (
             <div className="mt-4 rounded-2xl border border-line bg-bg-panel p-5">
               <div className="mb-3 flex items-center justify-between">
@@ -381,11 +363,17 @@ export default function UsageView(): JSX.Element | null {
               )}
               {antigravityAccountErrors.length > 0 && (
                 <div role="alert" className="mb-2 text-[11px] text-err">
-                  {antigravityAccountErrors.map((account) => `${antigravitySlotLabel(account.slot)} · ${account.error}`).join('；')}
+                  {antigravityAccountErrors.map((account) => `${antigravitySlotLabel(account.slot)} · ${account.error}`).join(t('punctSemicolon'))}
                 </div>
               )}
               {antigravityQuota && antigravityQuota.accounts.length > 0 && (
-                <OmpAccountsGrid data={antigravityQuota} />
+                <OmpAccountsGrid
+                  data={antigravityQuota}
+                  refreshingSlot={antigravityRefreshingSlot}
+                  onRefreshSlot={(slot) => {
+                    if (isAntigravityAccountSlot(slot)) refreshAntigravityAccount(slot);
+                  }}
+                />
               )}
             </div>
           )}

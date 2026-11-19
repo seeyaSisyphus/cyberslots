@@ -256,7 +256,7 @@ export default function PlanDocPanel({
         >
           <div className="flex flex-col gap-2 p-2.5">
             <div className="line-clamp-2 text-[11px] text-ink-soft">
-              「{clampedQuote(popup.selectedText)}」
+              {t('punctQuoteOpen')}{clampedQuote(popup.selectedText)}{t('punctQuoteClose')}
             </div>
             <textarea
               ref={inputRef}

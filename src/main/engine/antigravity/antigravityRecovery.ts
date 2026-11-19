@@ -11,6 +11,7 @@ interface Attempt {
   text: string;
   attachments?: string[];
   effort?: string;
+  unattendedAuto?: boolean;
   toolSeen: boolean;
   turnId?: number;
   failedTurnId?: number;
@@ -26,7 +27,7 @@ interface Failure {
 export type AntigravityRecoveryOutcome = 'resumed' | 'cancelled' | 'failed';
 
 export interface AntigravityRecoveryHost {
-  session(sessionId: string): { slot?: AntigravityAccountSlotId; modelId: string } | undefined;
+  session(sessionId: string): { slot?: AntigravityAccountSlotId; modelId: string; effort?: string } | undefined;
   autoSwitchEnabled(sessionId: string): boolean;
   multiAccountSupported?: () => boolean;
   findFailover(
@@ -53,6 +54,7 @@ export interface AntigravityRecoveryHost {
 
 export class AntigravityRecovery {
   private readonly attempts = new Map<string, Attempt>();
+  private readonly lastContext = new Map<string, { effort?: string; unattendedAuto?: boolean }>();
   private readonly failures = new Map<string, Failure>();
   private readonly queuedFailures = new Map<string, { failure: Failure; attempt?: Attempt }>();
   private readonly inFlight = new Map<string, Promise<void>>();
@@ -64,14 +66,22 @@ export class AntigravityRecovery {
 
   constructor(private readonly host: AntigravityRecoveryHost) {}
 
-  notePrompt(sessionId: string, input: { text: string; attachments?: string[]; effort?: string }): void {
+  notePrompt(sessionId: string, input: { text: string; attachments?: string[]; effort?: string; unattendedAuto?: boolean }): void {
     this.attempts.set(sessionId, { ...input, toolSeen: false });
+    this.lastContext.set(sessionId, {
+      ...(input.effort !== undefined ? { effort: input.effort } : {}),
+      ...(input.unattendedAuto ? { unattendedAuto: true } : {}),
+    });
     this.failures.delete(sessionId);
     this.queuedFailures.delete(sessionId);
     this.cancelled.delete(sessionId);
   }
 
   noteSteer(sessionId: string, text: string, attachments?: string[], effort?: string): void {
+    if (effort !== undefined) {
+      const prev = this.lastContext.get(sessionId);
+      this.lastContext.set(sessionId, { ...prev, effort });
+    }
     const attempt = this.attempts.get(sessionId);
     if (!attempt) return;
     attempt.text = text;
@@ -79,20 +89,57 @@ export class AntigravityRecovery {
     attempt.effort = effort ?? attempt.effort;
   }
 
-  noteGoal(sessionId: string, objective: string, attachments?: string[]): void {
-    this.attempts.set(sessionId, { text: `/goal ${objective}`, attachments, toolSeen: false, goalObjective: objective });
+  noteGoal(sessionId: string, objective: string, attachments?: string[], options?: { unattendedAuto?: boolean }): void {
+    const prev = this.lastContext.get(sessionId);
+    this.lastContext.set(sessionId, {
+      ...(prev?.effort !== undefined ? { effort: prev.effort } : {}),
+      ...(options?.unattendedAuto ? { unattendedAuto: true } : {}),
+    });
+    this.attempts.set(sessionId, {
+      text: `/goal ${objective}`,
+      attachments,
+      toolSeen: false,
+      goalObjective: objective,
+      ...(options?.unattendedAuto ? { unattendedAuto: true } : {}),
+    });
     this.failures.delete(sessionId);
     this.queuedFailures.delete(sessionId);
     this.cancelled.delete(sessionId);
   }
 
   private canContinue(sessionId: string, attempt: Attempt): boolean {
-    return !this.disposed && !this.cancelled.has(sessionId) && this.attempts.get(sessionId) === attempt && !!this.host.session(sessionId) && this.host.autoSwitchEnabled(sessionId);
+    return (
+      !this.disposed &&
+      !attempt.unattendedAuto &&
+      !this.cancelled.has(sessionId) &&
+      this.attempts.get(sessionId) === attempt &&
+      !!this.host.session(sessionId) &&
+      this.host.autoSwitchEnabled(sessionId)
+    );
   }
 
   observe(sessionId: string, event: EngineEvent): void {
-    const attempt = this.attempts.get(sessionId);
-    if (event.type === 'turn.started' && attempt) attempt.turnId = event.turnId;
+    let attempt = this.attempts.get(sessionId);
+    if (event.type === 'turn.started') {
+      if (attempt) {
+        attempt.turnId = event.turnId;
+      } else if (!this.inFlight.has(sessionId) && !this.cancelled.has(sessionId)) {
+        const current = this.host.session(sessionId);
+        if (current) {
+          const prev = this.lastContext.get(sessionId);
+          const effort = prev?.effort ?? current.effort;
+          attempt = {
+            text: TURN_RETRY_TEXT,
+            ...(effort !== undefined ? { effort } : {}),
+            ...(prev?.unattendedAuto ? { unattendedAuto: true } : {}),
+            toolSeen: true,
+            turnId: event.turnId,
+          };
+          this.attempts.set(sessionId, attempt);
+        }
+      }
+      return;
+    }
     if (event.type === 'tool.upsert' && attempt && event.toolKind !== 'think' && event.toolKind !== 'compact') attempt.toolSeen = true;
     if (event.type === 'error') {
       if (attempt?.turnId !== undefined && event.turnId !== undefined && attempt.turnId !== event.turnId) return;
@@ -252,21 +299,32 @@ export class AntigravityRecovery {
     return undefined;
   }
 
-  async failoverModelUnavailableSlot(sessionId: string): Promise<
+  async failoverModelUnavailableSlot(
+    sessionId: string,
+    options?: { deferNotice?: boolean },
+  ): Promise<
     | { kind: 'switch'; fromSlot: AntigravityAccountSlotId; toSlot: AntigravityAccountSlotId; modelId: string }
-    | { kind: 'failed' }
+    | { kind: 'failed'; reason?: Exclude<AntigravityFailoverResult['kind'], 'switch'>; notice?: string }
   > {
     if (this.disposed || this.cancelled.has(sessionId) || this.inFlight.has(sessionId)) return { kind: 'failed' };
+    if (this.attempts.get(sessionId)?.unattendedAuto) return { kind: 'failed' };
     const current = this.host.session(sessionId);
-    if (!current || !this.host.autoSwitchEnabled(sessionId)) return { kind: 'failed' };
+    if (!current) return { kind: 'failed' };
     const slot = current.slot ?? 1;
+    if (!this.host.autoSwitchEnabled(sessionId)) {
+      this.host.noteModelUnavailable?.(slot, current.modelId);
+      if (this.host.multiAccountSupported && !this.host.multiAccountSupported()) {
+        return { kind: 'failed', reason: 'model-unavailable' };
+      }
+      return { kind: 'failed' };
+    }
     this.host.noteModelUnavailable?.(slot, current.modelId);
     const decision = await this.host.findFailover(slot, current.modelId, { reason: 'model-unavailable' });
     if (this.disposed || this.cancelled.has(sessionId)) return { kind: 'failed' };
     if (decision.kind !== 'switch') {
       const notice = this.failoverFailureNotice('model-unavailable', current.modelId, decision);
-      if (notice) await this.host.announce(sessionId, notice);
-      return { kind: 'failed' };
+      if (notice && !options?.deferNotice) await this.host.announce(sessionId, notice);
+      return { kind: 'failed', reason: decision.kind, ...(notice ? { notice } : {}) };
     }
     return { kind: 'switch', fromSlot: slot, toSlot: decision.slot, modelId: current.modelId };
   }
@@ -421,6 +479,7 @@ export class AntigravityRecovery {
       log.warn('engine.antigravity', 'recovery dispose deadline', { error: error instanceof Error ? error.message : String(error) });
     });
     this.attempts.clear();
+    this.lastContext.clear();
     this.failures.clear();
     this.cancelled.clear();
   }

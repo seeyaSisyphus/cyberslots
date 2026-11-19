@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,6 +10,10 @@ vi.mock('electron', () => ({
 import { RequestError } from '@agentclientprotocol/sdk';
 import type { AntigravityAccountQuotaView, AntigravityAccountSlotId } from '@shared/antigravity';
 import {
+  ANTIGRAVITY_WARMUP_CROSS_SLOT_GAP_MAX_MS,
+  ANTIGRAVITY_WARMUP_CROSS_SLOT_GAP_MIN_MS,
+  ANTIGRAVITY_WARMUP_STAGGER_MAX_MS,
+  ANTIGRAVITY_WARMUP_STAGGER_MIN_MS,
   defaultAntigravityWarmupSettings,
   mergeAntigravityWarmupPatch,
   type AntigravityWarmupSettings,
@@ -21,8 +25,9 @@ import { validateAndMergeWarmupPatch } from '../../remote/antigravityWarmupRpc';
 import type { AntigravityAccountEnvironment } from '../../providers/antigravity/accountEnvironment';
 import { AntigravityAccountPool } from '../../providers/antigravity/accountPool';
 import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from '../../providers/antigravity/antigravityQuota';
+import { getAntigravityCatalog } from './antigravityCatalog';
 import { AntigravityWarmupService } from './antigravityWarmup';
-import { runAntigravityWarmupPrompt } from './antigravityWarmupExecutor';
+import { runAntigravityWarmupBatch, runAntigravityWarmupPrompt } from './antigravityWarmupExecutor';
 
 const tempDirs: string[] = [];
 const services: AntigravityWarmupService[] = [];
@@ -429,7 +434,8 @@ describe('AntigravityWarmupService', () => {
     const acc1 = status1.accounts.find((a) => a.slot === 1);
     const acc2 = status1.accounts.find((a) => a.slot === 2);
     expect(acc1?.results?.thirdParty?.outcome).toBe('ok');
-    expect(acc1?.results?.thirdParty?.weeklyResetsAt).toBe(paidReset);
+    // 瘦身设计：预热完成后不再立即强查 /usage，weeklyResetsAt 等后续自然查询再回填
+    expect(acc1?.results?.thirdParty?.weeklyResetsAt).toBeUndefined();
     expect(acc2?.results?.thirdParty?.outcome).toBe('skipped-tier');
     expect(acc2?.results?.argon?.outcome).toBe('skipped-tier');
     expect(acc2?.results?.gemini?.outcome).toBe('ok');
@@ -448,6 +454,7 @@ describe('AntigravityWarmupService', () => {
     services.push(svcRestarted);
     await svcRestarted.tickAuto(true);
     expect(execCalls).toHaveLength(3);
+    expect(svcRestarted.status().accounts.find((a) => a.slot === 1)?.results?.thirdParty?.weeklyResetsAt).toBe(paidReset);
 
     // 周限额到期刷新后（resetsAt 已过 + 剩余回到 1.0），再次自动触发一次预热
     now = paidReset + 10_000;
@@ -521,7 +528,7 @@ describe('AntigravityWarmupService', () => {
 
   it('auth-required 后阻塞后续后台 auto 强刷、onQuotaUpdated 串行化且不丢弃并发 runNow、并验证部分合并持久化', async () => {
     const root = tempDir();
-    const now = 1_800_000_000_000;
+    let now = 1_800_000_000_000;
     let queryCount = 0;
 
     // 1. SettingsStore.set + RPC 校验都执行部分字段合并与跨通道拒写
@@ -585,6 +592,9 @@ describe('AntigravityWarmupService', () => {
       getCliPath: () => 'agy',
       getPool: () => pool,
       now: () => now,
+      staggerRangeMs: [0, 0],
+      crossSlotGapRangeMs: [0, 0],
+      startupDelayRangeMs: [0, 0],
       warmCatalog: async () => ({ ok: true, models: 0 }),
       executePrompt: async (opts) => {
         seenCwd = opts.cwd;
@@ -605,25 +615,28 @@ describe('AntigravityWarmupService', () => {
     });
     services.push(svc);
     svc.start();
-    // start() 的首轮 tickAuto(false) 会查额度并进入第一次 executePrompt
+    // 显式触发首轮 tickAuto(false)，验证并发 runNow([1]) 必须串行排队且不被吞掉
+    const autoRunPromise = svc.tickAuto(false);
     await firstStartedPromise;
     // 在首次执行阻塞期间并发发起一次 runNow([1])，必须串行排队且不被吞掉
     const manualRunPromise = svc.runNow([1]);
     releaseFirst();
-    await manualRunPromise;
+    await Promise.all([autoRunPromise, manualRunPromise]);
 
     expect(maxConcurrent).toBe(1);
     expect(callIdx).toBe(2);
-    expect(seenCwd).toBe(join(root, 'warmup-scratch'));
+    expect(seenCwd).toBe(join(root, 'warmup-scratch', 'slot-1'));
 
     // manual runNow([]) 显式空数组不应回落到全账号
     const emptyRes = await svc.runNow([]);
     expect(emptyRes.running).toBe(false);
     expect(callIdx).toBe(2);
 
-    // 若账号 1 当前处于 auth-required（重新触发一次 authRequired 并查 queryCount）：
+    // 若账号 1 当前处于 auth-required（推进越过 6h authRecheckAt 后触发 tickAuto，验证触达 querySlotAccount(pool, 1, false) 且不触发强刷）：
     pool.noteAuthRequired(1);
     const beforeAutoCount = queryCount;
+    await svc.tickAuto(false);
+    now += 6 * 3_600_000 + 60_000;
     await svc.tickAuto(false);
     expect(queryCount).toBe(beforeAutoCount);
   });
@@ -683,7 +696,7 @@ describe('AntigravityWarmupService', () => {
     await svc.runNow([10, 0, -1, 10000, 10]);
     expect(execSlots).toEqual([10]);
     expect(svc.status().accounts).toMatchObject([
-      { slot: 10, results: { gemini: { outcome: 'ok', weeklyResetsAt: paidReset } } },
+      { slot: 10, results: { gemini: { outcome: 'ok' } } },
     ]);
 
     // tickAuto(true)：10 本周期已预热则幂等跳过（不再重复触发），6 未配置也跳过，仅预热 5
@@ -693,7 +706,7 @@ describe('AntigravityWarmupService', () => {
     // status() 必须按数值升序（即使 '10' 先插入且字典序 '10' < '5'，结果仍须为 [5, 10]）
     const status = svc.status();
     expect(status.accounts.map((a) => a.slot)).toEqual([5, 10]);
-    expect(status.accounts[0]?.results?.gemini).toMatchObject({ outcome: 'ok', weeklyResetsAt: paidReset });
+    expect(status.accounts[0]?.results?.gemini).toMatchObject({ outcome: 'ok' });
     expect(status.accounts[1]?.results?.gemini).toMatchObject({ outcome: 'skipped-cooldown', weeklyResetsAt: paidReset });
 
     // 重启后新实例从 warmup-state.json 恢复动态槽位台账并保持同周期幂等
@@ -818,6 +831,8 @@ describe('AntigravityWarmupService', () => {
       getCliPath: () => 'agy',
       getPool: () => pool,
       now: () => now,
+      staggerRangeMs: [0, 0],
+      crossSlotGapRangeMs: [0, 0],
       warmCatalog: async () => ({ ok: true, models: 0 }),
       executePrompt: async () => ({ outcome: 'ok', modelId: 'gemini-3-flash' }),
     });
@@ -896,4 +911,870 @@ describe('AntigravityWarmupService', () => {
     expect(persisted.accounts).toEqual({});
   });
 
+  it('预热执行命中 403 / ToS 受限时立即标记槽位 restricted 并中止该槽后续通道预热', async () => {
+    const root = tempDir();
+    const now = 1_800_000_000_000;
+    const credDir = join(root, 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli');
+    mkdirSync(credDir, { recursive: true });
+    writeFileSync(join(credDir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'slot-2@example.com' }));
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async () => ({
+        queriedAt: now,
+        windows: [
+          { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+          { channel: 'thirdParty', window: 'weekly', remainingFraction: 1 },
+          { channel: 'gemini', window: '5h', remainingFraction: 1 },
+          { channel: 'gemini', window: 'weekly', remainingFraction: 1 },
+        ],
+      }),
+    });
+    pools.push(pool);
+
+    const attemptedChannels: string[] = [];
+    const svc = new AntigravityWarmupService({
+      rootDir: root,
+      getSettings: () =>
+        mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+          enabled: true,
+          slots: [2],
+          channels: { thirdParty: { enabled: true }, gemini: { enabled: true }, argon: { enabled: false } },
+        }),
+      getCliPath: () => 'agy',
+      getPool: () => pool,
+      now: () => now,
+      warmCatalog: async () => ({ ok: true, models: 0 }),
+      executePrompt: async (opts) => {
+        attemptedChannels.push(opts.channel);
+        return {
+          outcome: 'error',
+          error: '403 PERMISSION_DENIED: violation of Terms of Service',
+          restricted: true,
+        };
+      },
+    });
+    services.push(svc);
+
+    await svc.runNow([2]);
+    expect(attemptedChannels).toEqual(['thirdParty']);
+    expect(pool.snapshot().accounts.find((a) => a.slot === 2)?.status).toBe('restricted');
+    expect(pool.isSlotUsable(2)).toBe(false);
+  });
+
+  it('所有启用通道均已处于未来 7d 滚动窗口时，后台轮询期间零次调用 /usage；且预热执行器在含 variant 目录时跳过 loadSession', async () => {
+    const root = tempDir();
+    let now = 1_800_000_000_000;
+    const futureReset = now + 5 * 86_400_000;
+    let usageQueries = 0;
+
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: false,
+      now: () => now,
+      queryUsage: async () => {
+        usageQueries += 1;
+        return {
+          queriedAt: now,
+          windows: [
+            { channel: 'gemini', window: '5h', remainingFraction: 0.9, resetsAt: now + 3_600_000 },
+            { channel: 'gemini', window: 'weekly', remainingFraction: 0.85, resetsAt: futureReset },
+          ],
+        };
+      },
+    });
+    pools.push(pool);
+
+    const svc = new AntigravityWarmupService({
+      rootDir: root,
+      getSettings: () =>
+        mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+          enabled: true,
+          slots: [1],
+          channels: { thirdParty: { enabled: false }, gemini: { enabled: true }, argon: { enabled: false } },
+        }),
+      getCliPath: () => 'agy',
+      getPool: () => pool,
+      now: () => now,
+      staggerRangeMs: [0, 0],
+      crossSlotGapRangeMs: [0, 0],
+      warmCatalog: async () => ({ ok: true, models: 0 }),
+      executePrompt: async () => ({ outcome: 'ok', modelId: 'gemini-3-flash' }),
+    });
+    services.push(svc);
+
+    // 初次无缓存时查 1 次拿到未来 resetsAt
+    await svc.tickAuto(false);
+    expect(usageQueries).toBe(1);
+
+    // 推进 12 小时（远超 6h 保底缓存期，但仍未到 5 天后的 weekly.resetsAt）：不得再拉起 agy -p /usage
+    now += 12 * 3_600_000;
+    await svc.tickAuto(false);
+    expect(usageQueries).toBe(1);
+
+    // 同时验证执行器在 session.models.availableModels 已含 variant 时跳过 loadSession 且上报统一 CyberSlots clientInfo
+    let loadCalls = 0;
+    let initClientInfo: unknown;
+    const variantProc = createFakeAntigravityAcpProcess({
+      pid: 9,
+      initialize: async (params) => {
+        initClientInfo = (params as { clientInfo?: unknown })?.clientInfo;
+        return { protocolVersion: 1, authMethods: [] };
+      },
+      newSession: async () => ({
+        sessionId: 'warmup-variant',
+        configOptions: [
+          { id: 'model', name: 'M', category: 'model', type: 'select', currentValue: 'gemini-3-flash', options: [{ value: 'gemini-3-flash', name: 'Gemini 3 Flash' }] },
+        ],
+        models: {
+          currentModelId: 'gemini-3-flash-low',
+          availableModels: [
+            { modelId: 'gemini-3-flash-low', name: 'Gemini 3 Flash (Low)' },
+            { modelId: 'gemini-3-flash-high', name: 'Gemini 3 Flash (High)' },
+          ],
+        },
+      }),
+      unstable_setSessionModel: async () => ({}),
+      loadSession: async () => {
+        loadCalls += 1;
+        return { configOptions: [] };
+      },
+      setSessionConfigOption: async () => ({ configOptions: [] }),
+      prompt: async () => ({ stopReason: 'end_turn' }),
+      closeSession: async () => ({}),
+    });
+
+    const execRes = await runAntigravityWarmupPrompt({
+      account: fakeAccount(1, root),
+      cwd: root,
+      prompt: 'hi',
+      channel: 'gemini',
+      requestedModelId: 'gemini-3-flash',
+      requestedEffort: 'high',
+      resolveSpawn: () => ({ command: 'agy', args: ['acp'], label: 'agy', installType: 'native' }),
+      createProcess: () => variantProc,
+    });
+    expect(execRes).toEqual({ outcome: 'ok', modelId: 'gemini-3-flash', effort: 'high' });
+    expect(loadCalls).toBe(0);
+    expect(initClientInfo).toEqual({ name: 'CyberSlots', version: '0.1.0' });
+  });
+
+  it('预热 ACP 遭遇 token 刷新 TLS 握手超时报 -32000 时，不标记 authRequired', async () => {
+    const root = tempDir();
+    const account = fakeAccount(2, root);
+    const cliScript = join(root, 'fake-agy-acp.cjs');
+    writeFileSync(
+      cliScript,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const logDir = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log');
+fs.mkdirSync(logDir, { recursive: true });
+fs.writeFileSync(
+  path.join(logDir, 'acp-server-test.log'),
+  'W1118 12:43:45.919964 192 browser.go:256] token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": net/http: TLS handshake timeout\\n',
+);
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, authMethods: [] } }) + '\\n');
+  } else if (msg.method === 'session/new') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } }) + '\\n');
+  }
+});
+`,
+    );
+    chmodSync(cliScript, 0o755);
+
+    const res = await runAntigravityWarmupPrompt({
+      account,
+      cwd: root,
+      prompt: 'hi',
+      channel: 'gemini',
+      resolveSpawn: () => ({ command: process.execPath, args: [cliScript], label: 'agy', installType: 'native' }),
+    });
+    expect(res.outcome).toBe('error');
+    if (res.outcome === 'error') {
+      expect(res.authRequired).toBeUndefined();
+      expect(res.error).toContain('刷新登录态网络超时');
+    }
+  });
+
+  it('已处于 restricted 熔断态的账号槽，自动巡检与手动 runNow 均直接跳过（0 次额度探测与预热）', async () => {
+    const root = tempDir();
+    const now = 1_800_000_000_000;
+    const credDir = join(root, 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli');
+    mkdirSync(credDir, { recursive: true });
+    writeFileSync(join(credDir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'slot-2@example.com' }));
+    let usageCalls = 0;
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async () => {
+        usageCalls += 1;
+        return {
+          queriedAt: now,
+          windows: [
+            { channel: 'gemini', window: '5h', remainingFraction: 1 },
+            { channel: 'gemini', window: 'weekly', remainingFraction: 1 },
+          ],
+        };
+      },
+    });
+    pools.push(pool);
+    pool.markRestricted(2);
+
+    let warmupExecCalls = 0;
+    const svc = new AntigravityWarmupService({
+      rootDir: root,
+      getSettings: () =>
+        mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+          enabled: true,
+          slots: [2],
+          channels: { thirdParty: { enabled: false }, gemini: { enabled: true }, argon: { enabled: false } },
+        }),
+      getCliPath: () => 'agy',
+      getPool: () => pool,
+      now: () => now,
+      warmCatalog: async () => ({ ok: true, models: 0 }),
+      executePrompt: async () => {
+        warmupExecCalls += 1;
+        return { outcome: 'ok', modelId: 'gemini-3-flash' };
+      },
+    });
+    services.push(svc);
+
+    await svc.tickAuto(true);
+    await svc.runNow([2]);
+    expect(usageCalls).toBe(0);
+    expect(warmupExecCalls).toBe(0);
+  });
+
+  it('runAntigravityWarmupBatch 在单个 ACP 进程内依次预热多通道并顺带缓存目录', async () => {
+    const root = tempDir();
+    let createCalls = 0;
+    let initCalls = 0;
+    let newSessionCalls = 0;
+    let closeCalls = 0;
+    let disposed = false;
+    const setModels: string[] = [];
+    const promptModels: string[] = [];
+    let currentModel = 'gemini-3-flash';
+
+    const proc = createFakeAntigravityAcpProcess({
+      pid: 42,
+      initialize: async () => {
+        initCalls += 1;
+        return { protocolVersion: 1, authMethods: [] };
+      },
+      newSession: async () => {
+        newSessionCalls += 1;
+        return {
+          sessionId: 'batch-sess-1',
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'gemini-3-flash',
+              options: [
+                { value: 'gemini-3-flash', name: 'Gemini 3 Flash' },
+                { value: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
+                { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+              ],
+            },
+          ],
+          models: {
+            currentModelId: 'gemini-3-flash-low',
+            availableModels: [
+              { modelId: 'gemini-3-flash-low', name: 'Gemini 3 Flash (Low)' },
+              { modelId: 'gemini-3-flash-high', name: 'Gemini 3 Flash (High)' },
+              { modelId: 'claude-sonnet-4-6-high', name: 'Claude Sonnet 4.6 (High)' },
+              { modelId: 'gemini-4-argon-medium', name: 'Gemini 4 Argon (Medium)' },
+            ],
+          },
+        };
+      },
+      unstable_setSessionModel: async (params) => {
+        const modelId = (params as { modelId: string }).modelId;
+        currentModel = modelId;
+        setModels.push(modelId);
+        return {};
+      },
+      setSessionConfigOption: async () => ({ configOptions: [] }),
+      prompt: async () => {
+        promptModels.push(currentModel);
+        return { stopReason: 'end_turn' };
+      },
+      closeSession: async () => {
+        closeCalls += 1;
+        return {};
+      },
+      onDispose: () => {
+        disposed = true;
+      },
+    });
+
+    const acc = { ...fakeAccount(2, root), catalogKey: `batch-cat-${Date.now()}` };
+    const completed: string[] = [];
+    const batchRes = await runAntigravityWarmupBatch({
+      account: acc,
+      cwd: root,
+      prompt: 'hello',
+      channels: [
+        { channel: 'thirdParty', requestedModelId: 'claude-sonnet-4-6', requestedEffort: 'high' },
+        { channel: 'gemini', requestedModelId: 'gemini-3-flash', requestedEffort: 'low' },
+        { channel: 'argon' },
+      ],
+      interChannelDelayMs: 1,
+      resolveSpawn: () => ({ command: 'agy', args: ['acp'], label: 'agy', installType: 'native' }),
+      createProcess: () => {
+        createCalls += 1;
+        return proc;
+      },
+      onChannelComplete: (ch) => completed.push(ch),
+    });
+
+    expect(createCalls).toBe(1);
+    expect(initCalls).toBe(1);
+    expect(newSessionCalls).toBe(1);
+    expect(closeCalls).toBe(1);
+    expect(disposed).toBe(true);
+    expect(setModels).toEqual(['claude-sonnet-4-6', 'gemini-3-flash', 'gemini-4-argon']);
+    expect(promptModels).toEqual(['claude-sonnet-4-6', 'gemini-3-flash', 'gemini-4-argon']);
+    expect(completed).toEqual(['thirdParty', 'gemini', 'argon']);
+    expect(batchRes).toEqual({
+      thirdParty: { outcome: 'ok', modelId: 'claude-sonnet-4-6', effort: 'high' },
+      gemini: { outcome: 'ok', modelId: 'gemini-3-flash', effort: 'low' },
+      argon: { outcome: 'ok', modelId: 'gemini-4-argon' },
+    });
+    expect(getAntigravityCatalog(acc.catalogKey)?.models.map((m) => m.slug)).toEqual([
+      'gemini-3-flash',
+      'claude-sonnet-4-6',
+      'gemini-4-argon',
+    ]);
+  });
+
+  it('30m~3h 随机错峰、单槽滴灌、20m~40m 跨槽间隔、冷启动静默与跨重启保留计划', async () => {
+    const root = tempDir();
+    let now = 1_800_000_000_000;
+    for (const slot of [2, 3] as const) {
+      const credDir = join(root, 'accounts', `slot-${slot}`, 'home', '.gemini', 'antigravity-cli');
+      mkdirSync(credDir, { recursive: true });
+      writeFileSync(join(credDir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: `s${slot}@example.com` }));
+    }
+
+    let usageCalls = 0;
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async () => {
+        usageCalls += 1;
+        return {
+          queriedAt: now,
+          windows: [
+            { channel: 'gemini', window: '5h', remainingFraction: 1 },
+            { channel: 'gemini', window: 'weekly', remainingFraction: 1 },
+          ],
+        };
+      },
+    });
+    pools.push(pool);
+
+    const ranSlots: number[] = [];
+    let randIdx = 0;
+    const randSeq = [0.1, 0.2, 0.5, 0.8];
+    const makeSvc = () =>
+      new AntigravityWarmupService({
+        rootDir: root,
+        getSettings: () =>
+          mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+            enabled: true,
+            slots: [1, 2, 3],
+            channels: { thirdParty: { enabled: false }, gemini: { enabled: true }, argon: { enabled: false } },
+          }),
+        getCliPath: () => 'agy',
+        getPool: () => pool,
+        now: () => now,
+        random: () => randSeq[randIdx++ % randSeq.length]!,
+        executeBatch: async (opts) => {
+          ranSlots.push(opts.account.slot);
+          return { gemini: { outcome: 'ok', modelId: 'gemini-3-flash' } };
+        },
+      });
+
+    const svc1 = makeSvc();
+    services.push(svc1);
+    svc1.start();
+
+    // 冷启动瞬间（t=0）与 1 分钟内绝不触发任何探测或预热，且 nextCheckAt 落在 [30m, 3h] 区间
+    expect(usageCalls).toBe(0);
+    expect(ranSlots).toEqual([]);
+    const scheduled1 = svc1.status().nextCheckAt;
+    expect(scheduled1).toBeDefined();
+    expect(scheduled1! - now).toBeGreaterThanOrEqual(ANTIGRAVITY_WARMUP_STAGGER_MIN_MS);
+    expect(scheduled1! - now).toBeLessThanOrEqual(ANTIGRAVITY_WARMUP_STAGGER_MAX_MS);
+
+    now += 60_000;
+    await svc1.tickAuto(false);
+    expect(usageCalls).toBe(0);
+    expect(ranSlots).toEqual([]);
+
+    // 重启后恢复已落盘的错峰计划，不会重掷清零
+    svc1.dispose();
+    const svc2 = makeSvc();
+    services.push(svc2);
+    svc2.start();
+    await svc2.tickAuto(false);
+    expect(ranSlots).toEqual([]);
+
+    // 推进到所有 3 个槽均到期（> 3h），单次 tickAuto(false) 也只允许挑 1 个随机槽运行
+    now += ANTIGRAVITY_WARMUP_STAGGER_MAX_MS + 60_000;
+    await svc2.tickAuto(false);
+    expect(ranSlots).toHaveLength(1);
+    expect(usageCalls).toBe(1); // 仅预热前查一次 /usage，无预热后强刷
+
+    // 5 分钟后仍在 20m~40m 跨槽冷却内，再 tick 不得连射第 2 个槽
+    now += 5 * 60_000;
+    await svc2.tickAuto(false);
+    expect(ranSlots).toHaveLength(1);
+
+    // 跨槽冷却过去后，再 tick 只再执行第 2 个槽，且不与第 1 个槽重复
+    now += ANTIGRAVITY_WARMUP_CROSS_SLOT_GAP_MAX_MS + 60_000;
+    await svc2.tickAuto(false);
+    expect(ranSlots).toHaveLength(2);
+    expect(new Set(ranSlots).size).toBe(2);
+    const gap = (svc2.status().nextCheckAt ?? 0) - now;
+    expect(gap).toBeGreaterThanOrEqual(ANTIGRAVITY_WARMUP_CROSS_SLOT_GAP_MIN_MS);
+  });
+
+  it('onQuotaUpdated 不再紧跟触发预热；按 resetsAt + [30m..3h] 预约且不调 warmCatalog', async () => {
+    const root = tempDir();
+    let now = 1_800_000_000_000;
+    const resetAt = now + 2 * 3_600_000;
+    let resetDone = false;
+    let warmCatalogCalls = 0;
+    let usageQueries = 0;
+
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: false,
+      now: () => now,
+      queryUsage: async () => {
+        usageQueries += 1;
+        return {
+          queriedAt: now,
+          windows: [
+            { channel: 'gemini', window: '5h', remainingFraction: 1 },
+            resetDone
+              ? { channel: 'gemini', window: 'weekly', remainingFraction: 1 }
+              : { channel: 'gemini', window: 'weekly', remainingFraction: 0.7, resetsAt: resetAt },
+          ],
+        };
+      },
+    });
+    pools.push(pool);
+
+    const batchPrompts: string[] = [];
+    const svc = new AntigravityWarmupService({
+      rootDir: root,
+      getSettings: () =>
+        mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+          enabled: true,
+          slots: [1],
+          channels: { thirdParty: { enabled: false }, gemini: { enabled: true }, argon: { enabled: false } },
+        }),
+      getCliPath: () => 'agy',
+      getPool: () => pool,
+      now: () => now,
+      random: () => 0.5,
+      startupDelayRangeMs: [0, 0],
+      warmCatalog: async () => {
+        warmCatalogCalls += 1;
+        return { ok: true, models: 0 };
+      },
+      executeBatch: async (opts) => {
+        batchPrompts.push(opts.prompt);
+        return { gemini: { outcome: 'ok', modelId: 'gemini-3-flash' } };
+      },
+    });
+    services.push(svc);
+    svc.start();
+
+    // 外部刷新额度触发 onQuotaUpdated：只记录 future resetsAt + 错峰计划，不立即预热
+    await pool.queryAccount(1, true);
+    expect(batchPrompts).toEqual([]);
+    expect(usageQueries).toBe(1);
+    const wakeAt = svc.status().nextCheckAt!;
+    expect(wakeAt).toBeGreaterThanOrEqual(resetAt + ANTIGRAVITY_WARMUP_STAGGER_MIN_MS);
+    expect(wakeAt).toBeLessThanOrEqual(resetAt + ANTIGRAVITY_WARMUP_STAGGER_MAX_MS);
+
+    // 刚过 resetAt 10 分钟（仍在 30m 最小错峰内）：不查 /usage、不抢跑预热
+    resetDone = true;
+    now = resetAt + 10 * 60_000;
+    await svc.tickAuto(false);
+    expect(usageQueries).toBe(1);
+    expect(batchPrompts).toEqual([]);
+
+    // 到达错峰点后：执行单次批处理预热、不调 warmCatalog、无预热后强刷 /usage，且默认 prompt 池生效
+    now = wakeAt;
+    await svc.tickAuto(false);
+    expect(warmCatalogCalls).toBe(0);
+    expect(usageQueries).toBe(2);
+    expect(batchPrompts).toEqual(['hey']);
+  });
+
+  it('真实对话被动抵扣（noteSlotModelUsed）：已使用的通道免预热，且随后 7d resetsAt 归属不重热', async () => {
+    const root = tempDir();
+    let now = 1_800_000_000_000;
+    const credDir = join(root, 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli');
+    mkdirSync(credDir, { recursive: true });
+    writeFileSync(join(credDir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'used@example.com' }));
+
+    let futureResetAfterUse: number | undefined;
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async () => ({
+        queriedAt: now,
+        windows: [
+          { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+          {
+            channel: 'thirdParty',
+            window: 'weekly',
+            remainingFraction: 1,
+            ...(futureResetAfterUse ? { resetsAt: futureResetAfterUse } : {}),
+          },
+          { channel: 'gemini', window: '5h', remainingFraction: 1 },
+          { channel: 'gemini', window: 'weekly', remainingFraction: 1 },
+        ],
+      }),
+    });
+    pools.push(pool);
+
+    const warmedChannels: string[] = [];
+    const svc = new AntigravityWarmupService({
+      rootDir: root,
+      getSettings: () =>
+        mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+          enabled: true,
+          slots: [2],
+          channels: { thirdParty: { enabled: true }, gemini: { enabled: true }, argon: { enabled: false } },
+        }),
+      getCliPath: () => 'agy',
+      getPool: () => pool,
+      now: () => now,
+      staggerRangeMs: [0, 0],
+      crossSlotGapRangeMs: [0, 0],
+      startupDelayRangeMs: [0, 0],
+      executeBatch: async (opts) => {
+        const res: Partial<Record<'thirdParty' | 'gemini' | 'argon', { outcome: 'ok'; modelId: string }>> = {};
+        for (const req of opts.channels) {
+          warmedChannels.push(req.channel);
+          res[req.channel] = { outcome: 'ok', modelId: req.requestedModelId ?? `${req.channel}-model` };
+        }
+        return res;
+      },
+    });
+    services.push(svc);
+    svc.start();
+
+    // 真实会话刚在槽 2 用 claude-sonnet-4-6 完成过回合 -> thirdParty 应免于预热
+    svc.noteSlotModelUsed(2, 'claude-sonnet-4-6', now);
+    await svc.tickAuto(false);
+    expect(warmedChannels).toEqual(['gemini']);
+
+    // 随后 1 小时才首次通过 /usage 观测到 thirdParty 的 7d resetsAt，也不得再重复预热 thirdParty
+    now += 3_600_000;
+    futureResetAfterUse = now + 7 * 86_400_000 - 3_600_000;
+    await pool.queryAccount(2, true);
+    await svc.tickAuto(true);
+    expect(warmedChannels).toEqual(['gemini']);
+  });
+
+  it('runAntigravityWarmupBatch 拦截伪装为 end_turn 的配额耗尽通知、非 end_turn 停止原因、中途 newSession 失败与 403 熔断尾通道回填', async () => {
+    const root = tempDir();
+    type WarmupCreateOpts = Parameters<NonNullable<Parameters<typeof runAntigravityWarmupBatch>[0]['createProcess']>>[0];
+    let capturedHandlers: WarmupCreateOpts | undefined;
+    let sessSeq = 0;
+    const promptSessionIds: string[] = [];
+
+    const makeCatalogSession = (sessionId: string) => ({
+      sessionId,
+      configOptions: [
+        {
+          id: 'model' as const,
+          name: 'Model',
+          category: 'model' as const,
+          type: 'select' as const,
+          currentValue: 'gemini-3-flash',
+          options: [
+            { value: 'gemini-3-flash', name: 'Gemini 3 Flash' },
+            { value: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
+            { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+          ],
+        },
+      ],
+      models: {
+        currentModelId: 'gemini-3-flash-low',
+        availableModels: [
+          { modelId: 'gemini-3-flash-low', name: 'Gemini 3 Flash (Low)' },
+          { modelId: 'claude-sonnet-4-6-high', name: 'Claude Sonnet 4.6 (High)' },
+          { modelId: 'gemini-4-argon-medium', name: 'Gemini 4 Argon (Medium)' },
+        ],
+      },
+    });
+
+    // 1) assistant 文本含官方配额通知 + end_turn、以及 refusal stopReason 均必须判为 error（不得假阳性 ok）
+    let activeHandlers: WarmupCreateOpts['handlers'] | undefined;
+    const proc1 = createFakeAntigravityAcpProcess({
+      pid: 77,
+      initialize: async () => ({ protocolVersion: 1, authMethods: [] }),
+      newSession: async () => {
+        sessSeq += 1;
+        return makeCatalogSession(`s-${sessSeq}`);
+      },
+      unstable_setSessionModel: async () => ({}),
+      setSessionConfigOption: async () => ({ configOptions: [] }),
+      prompt: async (params) => {
+        const sid = (params as { sessionId: string }).sessionId;
+        promptSessionIds.push(sid);
+        if (sid === 's-1') {
+          await activeHandlers?.sessionUpdate({
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h10m.',
+              },
+            },
+          });
+          return { stopReason: 'end_turn' };
+        }
+        return { stopReason: 'refusal' };
+      },
+      closeSession: async () => ({}),
+    });
+
+    const res1 = await runAntigravityWarmupBatch({
+      account: fakeAccount(2, root),
+      cwd: root,
+      prompt: 'hi',
+      channels: [{ channel: 'thirdParty' }, { channel: 'gemini' }],
+      quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
+      resolveSpawn: () => ({ command: 'agy', args: ['acp'], label: 'agy', installType: 'native' }),
+      createProcess: (opts) => {
+        capturedHandlers = opts;
+        activeHandlers = opts.handlers;
+        return proc1;
+      },
+    });
+    expect(capturedHandlers).toBeDefined();
+    expect(promptSessionIds).toEqual(['s-1', 's-2']);
+    expect(res1.thirdParty).toMatchObject({ outcome: 'error', quotaExhausted: true });
+    expect(res1.gemini).toMatchObject({ outcome: 'error' });
+
+    // 2) 旧版无 variant 矩阵下第 2 通道需切换 effort 时重开 newSession：若第 2 通道 newSession 瞬时失败，第 3 通道必须继续重开新 session，绝不复用第 1 通道已关闭的 sessionId
+    let newSessCount = 0;
+    const seenPromptSessions: string[] = [];
+    const makeLegacySession = (sessionId: string) => ({
+      sessionId,
+      configOptions: [
+        {
+          id: 'model' as const,
+          name: 'Model',
+          category: 'model' as const,
+          type: 'select' as const,
+          currentValue: 'gemini-3-flash',
+          options: [
+            { value: 'gemini-3-flash', name: 'Gemini 3 Flash' },
+            { value: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
+            { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+          ],
+        },
+        {
+          id: 'thought_level' as const,
+          name: 'Thinking',
+          category: 'thought_level' as const,
+          type: 'select' as const,
+          currentValue: 'low',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'high', name: 'High' },
+          ],
+        },
+      ],
+    });
+    const proc2 = createFakeAntigravityAcpProcess({
+      pid: 78,
+      initialize: async () => ({ protocolVersion: 1, authMethods: [] }),
+      newSession: async () => {
+        newSessCount += 1;
+        if (newSessCount === 2) throw new Error('temporary session creation glitch');
+        return makeLegacySession(`clean-${newSessCount}`);
+      },
+      unstable_setSessionModel: async () => ({}),
+      loadSession: async () => makeLegacySession(`clean-${newSessCount}`),
+      setSessionConfigOption: async () => ({ configOptions: [] }),
+      prompt: async (params) => {
+        seenPromptSessions.push((params as { sessionId: string }).sessionId);
+        return { stopReason: 'end_turn' };
+      },
+      closeSession: async () => ({}),
+    });
+    const res2 = await runAntigravityWarmupBatch({
+      account: fakeAccount(2, root),
+      cwd: root,
+      prompt: 'hi',
+      channels: [
+        { channel: 'thirdParty', requestedEffort: 'high' },
+        { channel: 'gemini', requestedEffort: 'low' },
+        { channel: 'argon' },
+      ],
+      quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
+      resolveSpawn: () => ({ command: 'agy', args: ['acp'], label: 'agy', installType: 'native' }),
+      createProcess: () => proc2,
+    });
+    expect(res2.thirdParty).toMatchObject({ outcome: 'ok' });
+    expect(res2.gemini).toMatchObject({ outcome: 'error' });
+    expect(res2.argon).toMatchObject({ outcome: 'ok' });
+    expect(seenPromptSessions).toEqual(['clean-1', 'clean-3']);
+
+    // 3) 第 1 通道报 403 restricted 时立即中断，且为后续未执行通道统一补齐 restricted 错误结果
+    const completedChannels: string[] = [];
+    const proc3 = createFakeAntigravityAcpProcess({
+      pid: 79,
+      initialize: async () => ({ protocolVersion: 1, authMethods: [] }),
+      newSession: async () => makeCatalogSession('s-restricted'),
+      unstable_setSessionModel: async () => ({}),
+      setSessionConfigOption: async () => ({ configOptions: [] }),
+      prompt: async () => {
+        throw new Error('HTTP 403 Forbidden: Violated Terms of Service');
+      },
+      closeSession: async () => ({}),
+    });
+    const res3 = await runAntigravityWarmupBatch({
+      account: fakeAccount(2, root),
+      cwd: root,
+      prompt: 'hi',
+      channels: [{ channel: 'thirdParty' }, { channel: 'gemini' }],
+      quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
+      resolveSpawn: () => ({ command: 'agy', args: ['acp'], label: 'agy', installType: 'native' }),
+      createProcess: () => proc3,
+      onChannelComplete: (ch) => completedChannels.push(ch),
+    });
+    expect(completedChannels).toEqual(['thirdParty', 'gemini']);
+    expect(res3.thirdParty).toMatchObject({ outcome: 'error', restricted: true });
+    expect(res3.gemini).toMatchObject({ outcome: 'error', restricted: true });
+  });
+
+  it('重启缓存过期时 noteSlotModelUsed 保留已持久化 futureReset、runNow 全跳过仍刷新 lastRunAt、/usage 报错退避且退出登录不回写残迹', async () => {
+    const root = tempDir();
+    let now = 1_800_000_000_000;
+    const credDir = join(root, 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli');
+    mkdirSync(credDir, { recursive: true });
+    writeFileSync(join(credDir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'edge@example.com' }));
+
+    const resetAt = now + 5 * 86_400_000;
+    let shouldFailUsage = false;
+    const pool1 = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async () => {
+        if (shouldFailUsage) throw new Error('temporary network error');
+        return {
+          queriedAt: now,
+          windows: [
+            { channel: 'gemini', window: '5h', remainingFraction: 1 },
+            { channel: 'gemini', window: 'weekly', remainingFraction: 1, resetsAt: resetAt },
+          ],
+        };
+      },
+    });
+    pools.push(pool1);
+
+    let batchCount = 0;
+    const makeSvc = (p: AntigravityAccountPool) =>
+      new AntigravityWarmupService({
+        rootDir: root,
+        getSettings: () =>
+          mergeAntigravityWarmupPatch(defaultAntigravityWarmupSettings(), {
+            enabled: true,
+            slots: [2],
+            channels: { thirdParty: { enabled: false }, gemini: { enabled: true }, argon: { enabled: false } },
+          }),
+        getCliPath: () => 'agy',
+        getPool: () => p,
+        now: () => now,
+        staggerRangeMs: [3_600_000, 3_600_000],
+        crossSlotGapRangeMs: [1_200_000, 1_200_000],
+        startupDelayRangeMs: [0, 0],
+        executeBatch: async () => {
+          batchCount += 1;
+          return { gemini: { outcome: 'ok', modelId: 'gemini-3-flash' } };
+        },
+      });
+
+    const svc1 = makeSvc(pool1);
+    services.push(svc1);
+    svc1.start();
+
+    // 先手动预热一次，使台账记录 lastWarmedResetsAt = resetAt, plannedWakeAt = resetAt + 1h，并标脏槽 2
+    const dirtySpy = vi.spyOn(pool1, 'markSlotDirty');
+    await svc1.runNow([2]);
+    expect(batchCount).toBe(1);
+    expect(dirtySpy).toHaveBeenCalledWith(2);
+
+    // 再次手动点击 runNow：全部通道处于 skipped-cooldown，但 lastRunAt 必须刷新且不重跑 executeBatch
+    now += 60_000;
+    const statusAfterSkipRun = await svc1.runNow([2]);
+    expect(batchCount).toBe(1);
+    expect(statusAfterSkipRun.lastRunAt).toBe(now);
+    expect(statusAfterSkipRun.accounts.find((a) => a.slot === 2)?.results?.gemini?.outcome).toBe('skipped-cooldown');
+
+    // 模拟 >30 分钟后重启（quota-cache 已过期，pool2.snapshot() 无 view.quota），此时完成一轮真实对话
+    svc1.dispose();
+    now += 2 * 3_600_000;
+    const pool2 = new AntigravityAccountPool({
+      rootDir: root,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async () => {
+        if (shouldFailUsage) throw new Error('temporary network error');
+        return {
+          queriedAt: now,
+          windows: [
+            { channel: 'gemini', window: '5h', remainingFraction: 1 },
+            { channel: 'gemini', window: 'weekly', remainingFraction: 1, resetsAt: resetAt },
+          ],
+        };
+      },
+    });
+    pools.push(pool2);
+    const svc2 = makeSvc(pool2);
+    services.push(svc2);
+    svc2.start();
+
+    svc2.noteSlotModelUsed(2, 'gemini-3-flash', now);
+    // 由于保留了台账中的 resetAt（5 天后），nextCheckAt 不会退化成 12h 后，且到了 13h 后也不会误触发预热
+    now += 13 * 3_600_000;
+    await svc2.tickAuto(false);
+    expect(batchCount).toBe(1);
+
+    // 推进到 resetAt + 1h 到期时刻，但让 /usage 报错：bumpSlotIfStillDue 必须把 plannedWakeAt 退避 1h，不会留在 <= now
+    now = resetAt + 3_600_000;
+    shouldFailUsage = true;
+    await svc2.tickAuto(false);
+    expect(batchCount).toBe(1);
+    expect(svc2.status().nextCheckAt).toBe(now + 3_600_000);
+  });
 });

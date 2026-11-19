@@ -156,7 +156,7 @@ function MessageList({
     status !== 'awaiting' &&
     !sending &&
     !dispatching &&
-    !(bgPending && bgPending.alive + bgPending.pending > 0);
+    !bgActive;
   const items = useMemo(
     () => buildRenderItems(messages, { taskRunSettled, goalActive, retryPending, turnActive }),
     [messages, taskRunSettled, goalActive, retryPending, turnActive],

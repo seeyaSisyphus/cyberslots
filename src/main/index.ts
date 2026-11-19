@@ -24,6 +24,9 @@ import { actCronRail, attachCronRail } from './cron/rail';
 import { trustService } from './trust/trustService';
 import { worktreeService } from './worktree/WorktreeService';
 import { RaceManager } from './race/RaceManager';
+import { RaceViewPushCoalescer } from './race/raceViewModel';
+import { readClaudeAliasModelMap } from './engine/claude/resolveClaude';
+import { toRemoteRaceGroup } from './remote/raceProjection';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import { OpencodeEventHub } from './engine/opencode/OpencodeEventHub';
 import { KapServerHost } from './engine/kimi/KapServerHost';
@@ -58,6 +61,7 @@ import {
 } from './quitGuard';
 import { QuitFlow, mainWindowCloseAction } from './quitFlow';
 import { engineCliUpdateQueued, engineCliUpdateRunning } from './engine/engineCliUpdate';
+import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { defaultAntigravityWarmupSettings } from '@shared/antigravityWarmup';
 import { isBackgroundRunning } from '@shared/boardSessions';
 import { antigravityAccountPool } from './providers/antigravity/accountPool';
@@ -168,6 +172,7 @@ let kapHost: KapServerHost | undefined;
 let dshHost: DshServerHost | undefined;
 let terminal: TerminalService | undefined;
 let race: RaceManager | undefined;
+let remoteRacePushCoalescer: RaceViewPushCoalescer | undefined;
 let browser: BrowserService | undefined;
 let webBrowser: WebBrowserService | undefined;
 let computer: ComputerService | undefined;
@@ -177,6 +182,7 @@ let pet: PetWindow | undefined;
 let tray: Tray | undefined;
 let settingsStore: SettingsStore | undefined;
 let remote: RemoteService | undefined;
+let unsubAgyPool: (() => void) | undefined;
 /** 真实退出路径标记：用户确认退出或系统关机后置位，窗口 close 不再走「缩到托盘」拦截。 */
 let quitting = false;
 /** 系统关机/重启路径：不再阻塞操作系统，也不弹任务确认。 */
@@ -726,7 +732,7 @@ function startApp(): void {
     const domainBus = createDomainEventBus();
     bridgeSessionDomainPort(domainBus, sessions.domainEvents);
     cron = new CronService(sessions, settings, directUsage);
-    race = new RaceManager(sessions, settings);
+    race = new RaceManager(sessions, settings, { readClaudeAliases: readClaudeAliasModelMap });
     // 会话用量面板的赛马归并：按宿主会话解析其全部赛马的角色会话 id
     // （展示层归并；全局 usageStats 按会话各自聚合不受影响）。
     const raceForUsage = race;
@@ -763,11 +769,16 @@ function startApp(): void {
       trust: trustService,
     });
     const agyRoot = join(app.getPath('userData'), 'antigravity');
+    const agyPool = antigravityAccountPool({ rootDir: agyRoot, cliPath: settings.get().antigravityCliPath });
+    unsubAgyPool = agyPool.onPoolUpdated((snapshot) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.antigravityAccountsUpdated, snapshot);
+      remote?.push('antigravity.accountsUpdated', snapshot);
+    });
     const antigravityWarmup = initAntigravityWarmupService({
       rootDir: agyRoot,
       getSettings: () => settings.get().antigravityWarmup ?? defaultAntigravityWarmupSettings(),
       getCliPath: () => settings.get().antigravityCliPath,
-      getPool: () => antigravityAccountPool({ rootDir: agyRoot, cliPath: settings.get().antigravityCliPath }),
+      getPool: () => agyPool,
       quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
     });
     webBrowser = new WebBrowserService(settings);
@@ -981,7 +992,59 @@ function startApp(): void {
     antigravityWarmup.onStatusChange((status) => {
       domainBus.emit({ type: 'antigravity.warmupUpdated', status });
     });
-    race.setRemoteEmitter((raceId, event) => domainBus.emit({ type: 'race.updated', raceId, event }));
+    domainBus.on('session.eventsBatch', ({ batch }) => {
+      for (const env of batch) {
+        const ev = env.event;
+        if (ev.type !== 'turn.ended') continue;
+        const meta = sessions?.metaOf(env.sessionId);
+        if (!meta || !antigravityAccountPoolSupported(meta.engine)) continue;
+        const usedSlot = meta.antigravityAccountSlot ?? 1;
+        agyPool.markSlotDirty(usedSlot);
+        if (
+          ev.stopReason !== 'error' &&
+          ev.stopReason !== 'cancelled' &&
+          ev.stopReason !== 'interrupted' &&
+          ev.userStopped !== true
+        ) {
+          antigravityWarmup.noteSlotModelUsed(usedSlot, ev.resolvedModel ?? meta.modelId);
+        }
+      }
+    });
+    remoteRacePushCoalescer?.dispose();
+    remoteRacePushCoalescer = new RaceViewPushCoalescer({
+      onFlush: (raceId, event) => {
+        const group = race?.get(raceId);
+        if (!group || !sessions) {
+          domainBus.emit({ type: 'race.updated', raceId, event });
+          return;
+        }
+        const head = race?.nextRemoteViewHead(raceId, group.revision ?? 0);
+        const projected = toRemoteRaceGroup(
+          group,
+          sessions,
+          (sid) => race?.isAwaitingBgDrain(sid) ?? false,
+          readClaudeAliasModelMap,
+          head,
+        );
+        domainBus.emit({
+          type: 'race.updated',
+          raceId,
+          event,
+          wirePayload: {
+            raceId,
+            event,
+            producerEpoch: projected.producerEpoch,
+            seq: projected.seq,
+            revision: projected.revision,
+            viewModel: projected.viewModel,
+            race: projected,
+          },
+        });
+      },
+    });
+    race.setRemoteEmitter((raceId, event) => {
+      remoteRacePushCoalescer?.schedule(raceId, event, event.type === 'race.sync');
+    });
     const forwardExternalToolEnvelope = (envelope: EngineEventEnvelope): void => {
       if (sessions) {
         sessions.emitExternalEnvelope(envelope);
@@ -1162,8 +1225,12 @@ function startApp(): void {
         })
         .catch((err) => log.warn('app.shutdown', 'mark interrupted sessions failed', undefined, err));
       remote?.dispose();
+      remoteRacePushCoalescer?.dispose();
+      race?.dispose();
       cron?.stop();
       disposeAntigravityWarmupService();
+      unsubAgyPool?.();
+      unsubAgyPool = undefined;
       opencodeHost?.stop();
       kapHost?.stop();
       dshHost?.stop();

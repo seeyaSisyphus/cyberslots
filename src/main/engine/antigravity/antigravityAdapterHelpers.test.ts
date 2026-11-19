@@ -86,6 +86,7 @@ describe('antigravityAdapterHelpers', () => {
       isUnattended: () => false,
       isYolo: () => false,
       adoptSelfResumedTurn: () => undefined,
+      markTurnVisibleOutput: () => undefined,
       nextElicitationId: () => 'elicitation-1',
     });
 

@@ -10,6 +10,7 @@ import type {
   PromptDeliveryResult,
   SessionWorktree,
   SlashCommandInfo,
+  SwarmSnapshot,
   TowerSnapshot,
 } from '@shared/types';
 import type { EngineStreamEvent } from '@shared/engineEventOwnership';
@@ -118,6 +119,7 @@ export interface EventRouterHost {
   notifySubagentApply?: (engine: EngineId) => void;
   refreshTowerSnapshot: (sessionId: string) => Promise<TowerSnapshot>;
   dropTowerSnapshot: (sessionId: string) => void;
+  refreshSwarmSnapshot?: (sessionId: string) => Promise<SwarmSnapshot | null>;
   onIncidentTrigger?: (sessionId: string, trigger: 'watchdog-kill' | 'adapter-exit', detail: string) => void;
   emitLiveSnippet: (sessionId: string, snippet: string) => void;
   emitLocal: (sessionId: string, event: EngineEvent) => void;

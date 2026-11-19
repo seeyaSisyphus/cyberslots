@@ -35,6 +35,7 @@ export interface EmulationState {
   userAgent?: string;
   extraHttpHeaderNames?: string[];
   viewport?: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean };
+  emulateFocus?: boolean;
 }
 
 export interface NetworkPresetConfig {
@@ -182,6 +183,10 @@ export const EMULATE_TOOL_DEF: BrowserToolDef = {
         type: "boolean",
         description: "Emulate landscape screen orientation when true, portrait when false.",
       },
+      emulateFocus: {
+        type: "boolean",
+        description: "Emulate a focused page (document.hasFocus() and :focus-visible) even when in background.",
+      },
     },
     additionalProperties: false,
   },
@@ -200,6 +205,7 @@ const EMULATE_KEYS = [
   "viewport",
   "hasTouch",
   "isLandscape",
+  "emulateFocus",
 ] as const;
 
 function validateViewportArg(vp: unknown): string | undefined {
@@ -318,6 +324,9 @@ export function validateEmulateArgs(args: Record<string, unknown>): string | und
   if (args.isLandscape !== undefined && typeof args.isLandscape !== "boolean") {
     return "isLandscape 需为布尔值";
   }
+  if (args.emulateFocus !== undefined && typeof args.emulateFocus !== "boolean") {
+    return "emulateFocus 需为布尔值";
+  }
   const vpErr = validateViewportArg(args.viewport);
   if (vpErr) return vpErr;
   if (isPlainRecord(args.viewport)) {
@@ -370,6 +379,7 @@ export function summarizeEmulateArgs(args: Record<string, unknown>): string {
   }
   if (args.hasTouch !== undefined) parts.push(`touch=${String(args.hasTouch)}`);
   if (args.isLandscape !== undefined) parts.push(`landscape=${String(args.isLandscape)}`);
+  if (args.emulateFocus !== undefined) parts.push(`focus=${String(args.emulateFocus)}`);
   return parts.join(" ");
 }
 
@@ -580,6 +590,12 @@ export async function runEmulateTool(
     }
     state.isLandscape = effectiveLandscape;
     applied.push(`isLandscape=${effectiveLandscape}`);
+  }
+
+  if (typeof args.emulateFocus === "boolean") {
+    await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: args.emulateFocus });
+    state.emulateFocus = args.emulateFocus;
+    applied.push(`emulateFocus=${args.emulateFocus}`);
   }
 
   return textResult(`已应用仿真设置：${applied.join("、")}`);

@@ -29,7 +29,7 @@
 /** 亮底页面的墨色（同主程序 light 皮肤 `--ink`）。 */
 export const SCROLLBAR_INK_ON_LIGHT_BACKGROUND = '#37352f';
 /** 暗底页面的墨色（同主程序 dark 皮肤 `--ink`）。 */
-export const SCROLLBAR_INK_ON_DARK_BACKGROUND = '#cecdc3';
+export const SCROLLBAR_INK_ON_DARK_BACKGROUND = '#eceae3';
 
 /** 墨色白名单：只放行 #rgb / #rrggbb（探测脚本只可能返回上面两个常量，仍做防御）。 */
 const INK_RE = /^(?:#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6})$/;
@@ -75,7 +75,7 @@ export function appScrollbarCss(ink?: string | null): string {
 }
 
 /**
- * 页面墨色探测脚本：自执行表达式，返回 `#37352f` / `#cecdc3` / null。
+ * 页面墨色探测脚本：自执行表达式，返回 `#37352f` / `#eceae3` / null。
  *
  * 判定顺序（从「页面真正画出来的东西」往后退）：
  *   1. html 计算背景（不透明）→ 用它的相对亮度；
@@ -108,7 +108,7 @@ export const SCROLLBAR_INK_PROBE =
   'var prefersDark=false;' +
   'try{prefersDark=typeof matchMedia==="function"&&matchMedia("(prefers-color-scheme: dark)").matches;}catch(e){}' +
   'dark=scheme.indexOf("dark")>=0&&(scheme.indexOf("light")<0||prefersDark);}' +
-  'return dark?"#cecdc3":"#37352f";' +
+  'return dark?"#eceae3":"#37352f";' +
   '}catch(e){return null;}})()';
 
 /**

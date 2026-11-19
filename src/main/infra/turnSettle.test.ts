@@ -9,7 +9,10 @@ import { isNoOpTurnEnd, settleEngineTurn, type TurnSettleResult } from './turnSe
 
 function createHarness(opts?: {
   blockingStatus?: () => string | null | undefined;
+  isBackgroundActive?: () => boolean;
   pendingRecovery?: () => Promise<'resumed' | 'cancelled' | 'failed'> | undefined;
+  onMarkBgDrain?: (sessionId: string, onTimeout: () => void, onCancel?: () => void) => void;
+  onUnmarkBgDrain?: (sessionId: string) => boolean;
   settleMs?: number;
   verifyMs?: number;
   busyMaxWaitMs?: number;
@@ -26,7 +29,10 @@ function createHarness(opts?: {
       };
     },
     automatedPromptBlockingStatus: () => opts?.blockingStatus?.() ?? null,
+    isBackgroundActive: opts?.isBackgroundActive,
     pendingAccountRecovery: opts?.pendingRecovery,
+    onMarkBgDrain: opts?.onMarkBgDrain,
+    onUnmarkBgDrain: opts?.onUnmarkBgDrain,
     settleMs: opts?.settleMs ?? 100,
     verifyMs: opts?.verifyMs ?? 500,
     busyMaxWaitMs: opts?.busyMaxWaitMs ?? 350,
@@ -100,7 +106,7 @@ describe('turnSettle', () => {
     h.off();
   });
 
-  it('defers settlement while automatedPromptBlockingStatus is busy and settles at busyMaxWaitMs cap', async () => {
+  it('defers settlement while automatedPromptBlockingStatus is awaiting and settles as interrupted at busyMaxWaitMs cap', async () => {
     vi.useFakeTimers();
     let busy = true;
     const h = createHarness({ blockingStatus: () => (busy ? 'awaiting' : null), settleMs: 100, busyMaxWaitMs: 350 });
@@ -108,10 +114,28 @@ describe('turnSettle', () => {
     await vi.advanceTimersByTimeAsync(250);
     expect(h.settled).toHaveLength(0);
 
-    // Once cap is exceeded, forces settle even if still busy
+    // Once awaiting cap is exceeded, settles as interrupted (never falsely advances as end_turn)
     await vi.advanceTimersByTimeAsync(300);
     expect(h.settled).toHaveLength(1);
+    expect(h.settled[0]?.stopReason).toBe('interrupted');
     busy = false;
+    h.off();
+  });
+
+  it('never force-settles an actively running/starting session at busyMaxWaitMs cap, settling normally after it finishes', async () => {
+    vi.useFakeTimers();
+    let status: string | null = 'running';
+    const h = createHarness({ blockingStatus: () => status, settleMs: 100, busyMaxWaitMs: 350 });
+    h.emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 1200 });
+    // Even far past busyMaxWaitMs (e.g. 3x), running turn is never falsely settled
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(h.settled).toHaveLength(0);
+
+    // Once engine finishes and becomes unblocked, quiet poll settles cleanly with end_turn
+    status = null;
+    await vi.advanceTimersByTimeAsync(150);
+    expect(h.settled).toHaveLength(1);
+    expect(h.settled[0]?.stopReason).toBe('end_turn');
     h.off();
   });
 
@@ -125,6 +149,64 @@ describe('turnSettle', () => {
     // Trigger background drain fallback timeout -> schedules quiet settle
     await vi.advanceTimersByTimeAsync(250);
     expect(h.settled).toHaveLength(1);
+    h.off();
+  });
+
+  it('clears armed bgDrain timer when continuation turn.started arrives so long continuation turns do not falsely settle', async () => {
+    vi.useFakeTimers();
+    const h = createHarness({ settleMs: 100, bgDrainMaxWaitMs: 400 });
+    h.emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true, durationMs: 1200 });
+    await vi.advanceTimersByTimeAsync(100);
+    // Continuation turn starts before bgDrain timeout
+    h.emit({ type: 'turn.started', turnId: 2 });
+    // Advance well beyond original bgDrainMaxWaitMs — turn is still in flight, must NOT settle!
+    await vi.advanceTimersByTimeAsync(800);
+    expect(h.settled).toHaveLength(0);
+
+    // Continuation turn ends cleanly -> settles once
+    h.emit({
+      type: 'turn.ended',
+      turnId: 2,
+      stopReason: 'end_turn',
+      usage: { inputTokens: 50, outputTokens: 10 },
+      durationMs: 1200,
+    });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(h.settled).toHaveLength(1);
+    expect(h.settled[0]?.stopReason).toBe('end_turn');
+    h.off();
+  });
+
+  it('invokes external onUnmarkBgDrain on turn.started and skips bgDrain timeout settle if session is running', async () => {
+    vi.useFakeTimers();
+    let capturedTimeout: (() => void) | undefined;
+    let unmarkCalls = 0;
+    let blocking: string | null = null;
+    const h = createHarness({
+      blockingStatus: () => blocking,
+      settleMs: 100,
+      bgDrainMaxWaitMs: 400,
+      onMarkBgDrain: (_sid, cb) => {
+        capturedTimeout = cb;
+      },
+      onUnmarkBgDrain: () => {
+        unmarkCalls += 1;
+        return true;
+      },
+    });
+    h.emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true, durationMs: 1200 });
+    expect(capturedTimeout).toBeTypeOf('function');
+
+    // Non-foreign turn.started clears external bgDrain ledger immediately
+    h.emit({ type: 'turn.started', turnId: 2 });
+    expect(unmarkCalls).toBe(1);
+
+    // Even if an external timeout callback fires while blocking==='running', it does not start settleAfter
+    blocking = 'running';
+    capturedTimeout?.();
+    blocking = null;
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.settled).toHaveLength(0);
     h.off();
   });
 
@@ -319,5 +401,126 @@ describe('turnSettle', () => {
     expect(h.settled[0]?.usage.outputTokens).toBe(50);
     expect(h.settled[0]?.usage.byModel).toBeUndefined();
     h.off();
+  });
+
+  it('settles via settleAfter when active bgDrain timeout fires without intervening turn.started (even if blocking was temporarily running)', async () => {
+    vi.useFakeTimers();
+    let capturedTimeout: (() => void) | undefined;
+    let blocking: string | null = 'running';
+    const h = createHarness({
+      blockingStatus: () => blocking,
+      settleMs: 100,
+      bgDrainMaxWaitMs: 400,
+      onMarkBgDrain: (_sid, cb) => {
+        capturedTimeout = cb;
+      },
+      onUnmarkBgDrain: () => true,
+    });
+    h.emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true, durationMs: 1200 });
+    // Repeating backgroundPending must not invalidate the first timeout token
+    h.emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true, durationMs: 1200 });
+
+    // Timeout fires while blocking==='running' -> enters settleAfter polling rather than hanging forever
+    capturedTimeout?.();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(h.settled).toHaveLength(0);
+
+    // Once foreign/running block clears, settleAfter finishes cleanly
+    blocking = null;
+    await vi.advanceTimersByTimeAsync(150);
+    expect(h.settled).toHaveLength(1);
+    expect(h.settled[0]?.stopReason).toBe('end_turn');
+    h.off();
+  });
+
+  it('invokes bgDrain onCancel to settle as cancelled and caps wedged running session at runningMaxWaitMs', async () => {
+    vi.useFakeTimers();
+    let capturedCancel: (() => void) | undefined;
+    const h1 = createHarness({
+      blockingStatus: () => null,
+      settleMs: 100,
+      onMarkBgDrain: (_sid, _to, cancel) => {
+        capturedCancel = cancel;
+      },
+      onUnmarkBgDrain: () => true,
+    });
+    h1.emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true, durationMs: 1200 });
+    capturedCancel?.();
+    expect(h1.settled).toHaveLength(1);
+    expect(h1.settled[0]?.stopReason).toBe('cancelled');
+    h1.off();
+
+    // Stuck running session past runningMaxWaitMs (default 8 * busyMaxWaitMs = 2800ms) hits hard cap
+    let elapsed = 0;
+    const settled2: TurnSettleResult[] = [];
+    let listener2: ((e: EngineEvent) => void) | undefined;
+    const off2 = settleEngineTurn({
+      sessionId: 's-stuck',
+      subscribe: (_sid, fn) => {
+        listener2 = fn;
+        return () => {
+          listener2 = undefined;
+        };
+      },
+      automatedPromptBlockingStatus: () => 'running',
+      settleMs: 100,
+      busyMaxWaitMs: 350,
+      now: () => elapsed,
+      onSettled: (r) => settled2.push(r),
+    });
+    listener2?.({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 1200 });
+    for (let i = 0; i < 31 && settled2.length === 0; i++) {
+      elapsed += 100;
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(settled2).toHaveLength(1);
+    expect(settled2[0]?.stopReason).toBe('interrupted');
+    off2();
+  });
+
+  it('settles as interrupted (never end_turn) when bgDrain timeout expires while background work is still active', async () => {
+    vi.useFakeTimers();
+    // Case 1: foreground is idle, background still active at bgDrainMaxWaitMs -> interrupted
+    const h1 = createHarness({
+      blockingStatus: () => null,
+      isBackgroundActive: () => true,
+      settleMs: 100,
+      bgDrainMaxWaitMs: 400,
+    });
+    h1.emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true, durationMs: 1200 });
+    await vi.advanceTimersByTimeAsync(450);
+    expect(h1.settled).toHaveLength(1);
+    expect(h1.settled[0]?.stopReason).toBe('interrupted');
+    h1.off();
+
+    // Case 2: foreground was running at timeout, enters settleAfter, then turns idle while background is still active -> interrupted
+    let blocking: string | null = 'running';
+    const h2 = createHarness({
+      blockingStatus: () => blocking,
+      isBackgroundActive: () => true,
+      settleMs: 100,
+      bgDrainMaxWaitMs: 400,
+    });
+    h2.emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true, durationMs: 1200 });
+    await vi.advanceTimersByTimeAsync(450);
+    expect(h2.settled).toHaveLength(0);
+    blocking = null;
+    await vi.advanceTimersByTimeAsync(150);
+    expect(h2.settled).toHaveLength(1);
+    expect(h2.settled[0]?.stopReason).toBe('interrupted');
+    h2.off();
+
+    // Case 3: normal turn.ended(backgroundPending=false) does NOT trip on bgDrainTimedOut guard -> end_turn
+    const h3 = createHarness({
+      blockingStatus: () => null,
+      isBackgroundActive: () => true,
+      settleMs: 100,
+      bgDrainMaxWaitMs: 400,
+    });
+    h3.emit({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: false, durationMs: 1200 });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(h3.settled).toHaveLength(1);
+    expect(h3.settled[0]?.stopReason).toBe('end_turn');
+    h3.off();
   });
 });

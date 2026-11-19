@@ -1719,3 +1719,154 @@ describe('CodexAdapter · setGoal（运行时替换 / Live Edit）', () => {
     await session.dispose();
   });
 });
+
+describe('CodexAdapter 多回合并发 / 退出终态 / 跨回合子代理归属与后台用量回归', () => {
+  it('★ 自发后台回合与 prompt 重叠运行：token 分账互推基线，prompt finally 不提前发 idle', async () => {
+    const { session, events } = await makeAdapter();
+    await session.pushNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'bg-1' } });
+    const { done } = await session.startTurn();
+
+    await session.pushNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      turnId: 'bg-1',
+      tokenUsage: {
+        total: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 10 },
+        last: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 10, totalTokens: 110 },
+      },
+    });
+    await session.pushNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      turnId: 'turn-1',
+      tokenUsage: {
+        total: { inputTokens: 600, cachedInputTokens: 0, outputTokens: 60 },
+        last: { inputTokens: 500, cachedInputTokens: 0, outputTokens: 50, totalTokens: 550 },
+      },
+    });
+    await session.pushNotification('turn/completed', {
+      threadId: 'thread-parent',
+      turn: { id: 'turn-1', status: 'completed' },
+    });
+    await done;
+
+    const statusesAfterPrompt = events
+      .filter((e): e is Extract<EngineEvent, { type: 'session.status' }> => e.type === 'session.status')
+      .map((e) => e.status);
+    expect(statusesAfterPrompt.includes('idle')).toBe(false);
+
+    await session.pushNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      turnId: 'bg-1',
+      tokenUsage: {
+        total: { inputTokens: 800, cachedInputTokens: 0, outputTokens: 90 },
+        last: { inputTokens: 200, cachedInputTokens: 0, outputTokens: 30, totalTokens: 230 },
+      },
+    });
+    await session.pushNotification('turn/completed', {
+      threadId: 'thread-parent',
+      turn: { id: 'bg-1', status: 'completed' },
+    });
+
+    const ended = events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(ended).toHaveLength(2);
+    const promptEnd = ended.find((e) => e.stopReason === 'end_turn');
+    const bgEnd = ended.find((e) => e.stopReason === 'background');
+    expect(promptEnd?.turnId).not.toBe(bgEnd?.turnId);
+    expect(promptEnd?.usage).toMatchObject({ inputTokens: 500, outputTokens: 50, apiCalls: 1 });
+    expect(bgEnd?.usage).toMatchObject({ inputTokens: 300, outputTokens: 40, apiCalls: 2 });
+
+    const finalStatuses = events
+      .filter((e): e is Extract<EngineEvent, { type: 'session.status' }> => e.type === 'session.status')
+      .map((e) => e.status);
+    expect(finalStatuses.at(-1)).toBe('idle');
+    await session.dispose();
+  });
+
+  it('★ 进程异常退出叠加 prompt finally：保留 error 终态，不被 idle 覆写', async () => {
+    const { session, events } = await makeAdapter();
+    await session.pushNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'bg-1' } });
+    const { done } = await session.startTurn();
+    session.process()!.emit('exit', 1, null);
+    await done;
+
+    const ended = events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(ended.length).toBeGreaterThanOrEqual(2);
+    expect(ended.every((e) => e.stopReason === 'error')).toBe(true);
+    const statuses = events
+      .filter((e): e is Extract<EngineEvent, { type: 'session.status' }> => e.type === 'session.status')
+      .map((e) => e.status);
+    expect(statuses.at(-1)).toBe('error');
+    await session.dispose();
+  });
+
+  it('★ T1 子代理跨越到 T2 后收卡：卡保留 T1 出生 turnId，用量进 takeBackgroundUsage 不污染 T2', async () => {
+    const { session, events } = await makeAdapter();
+    const t1 = await session.startTurn();
+    await session.pushNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 'turn-1',
+      item: { type: 'collabAgentToolCall', id: 'c-late', tool: 'spawn_agent', status: 'inProgress', receiverThreadIds: ['sub-late'] },
+    });
+    await session.pushNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'turn-1', status: 'completed' } });
+    await t1.done;
+
+    const t1TurnId = (events.find((e) => e.type === 'turn.started') as Extract<EngineEvent, { type: 'turn.started' }>).turnId;
+
+    const t2 = await session.startTurn();
+    await session.pushNotification('item/agentMessage/delta', {
+      threadId: 'sub-late',
+      turnId: 'sub-t',
+      itemId: 'i-late',
+      delta: '跨回合子代理进展',
+    });
+    await session.pushNotification('turn/started', { threadId: 'sub-late', turn: { id: 'sub-t' } });
+    await session.pushNotification('thread/tokenUsage/updated', {
+      threadId: 'sub-late',
+      tokenUsage: {
+        total: { inputTokens: 300, cachedInputTokens: 20, outputTokens: 80 },
+        last: { inputTokens: 300, cachedInputTokens: 20, outputTokens: 80, totalTokens: 400 },
+      },
+    });
+    await session.pushNotification('turn/completed', { threadId: 'sub-late', turn: { id: 'sub-t', status: 'completed' } });
+    await session.pushNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'turn-2', status: 'completed' } });
+    await t2.done;
+
+    const subFrames = upserts(events).filter((e) => e.toolCallId === 'subagent:sub-late');
+    expect(subFrames.length).toBeGreaterThanOrEqual(2);
+    expect(subFrames.every((e) => e.turnId === t1TurnId)).toBe(true);
+    expect(subFrames.at(-1)?.status).toBe('completed');
+
+    const ends = events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    const t2End = ends[1];
+    expect(t2End?.turnId).not.toBe(t1TurnId);
+    expect(t2End?.usage).toBeUndefined();
+
+    expect(session.adapter.takeBackgroundUsage()).toMatchObject({
+      inputTokens: 300,
+      cachedInputTokens: 20,
+      outputTokens: 80,
+      apiCalls: 1,
+    });
+    expect(session.adapter.takeBackgroundUsage()).toBeUndefined();
+    await session.dispose();
+  });
+
+  it('进程崩溃退场（settleOpenTurnsOnExit）会清零 BackgroundLedger，不留 backgroundPending 幽灵挂账', async () => {
+    const { session, events } = await makeAdapter();
+    const t1 = await session.startTurn();
+    await session.pushNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 'turn-1',
+      item: { type: 'collabAgentToolCall', id: 'c-crash', tool: 'spawn_agent', status: 'inProgress', receiverThreadIds: ['sub-crash'] },
+    });
+    expect(events.some((e) => e.type === 'background.status' && e.alive > 0)).toBe(true);
+
+    session.process()!.emit('exit', 1, null);
+    await t1.done;
+
+    const ended = events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(ended.length).toBeGreaterThanOrEqual(1);
+    expect(ended.at(-1)?.stopReason).toBe('error');
+    expect(ended.at(-1)?.backgroundPending).toBe(false);
+    await session.dispose();
+  });
+});

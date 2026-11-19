@@ -199,7 +199,7 @@ export function DataDirCard(): JSX.Element {
         if (busyNow.activeRaces > 0) parts.push(t('dataDirMigrateBusyRaces', { n: busyNow.activeRaces }));
         if (busyNow.runningCrons > 0) parts.push(t('dataDirMigrateBusyCrons', { n: busyNow.runningCrons }));
         setMigFailed(false);
-        setBusyMsg(t('dataDirMigrateBusy', { desc: parts.join('、') }));
+        setBusyMsg(t('dataDirMigrateBusy', { desc: parts.join(t('punctListSep')) }));
         setMigrating(false);
         return;
       }
@@ -376,7 +376,7 @@ export function DataDirCard(): JSX.Element {
                 {migInfo?.nonEmpty && !migrating && <div className="mt-2 text-[11px] leading-5 text-warn">{t('dataDirModalNonEmpty')}</div>}
                 {migInfo?.writeError && !migrating && (
                   <div className="mt-2 text-[11px] leading-5 text-err">
-                    {t('dataDirModalWriteErr')}（{migInfo.writeError}）
+                    {t('dataDirModalWriteErr')}{t('punctParenOpen')}{migInfo.writeError}{t('punctParenClose')}
                   </div>
                 )}
                 {migInfo?.insufficientSpace && !migrating && (

@@ -117,7 +117,7 @@
 卡面展开区渲染「引擎未下发任务书（本次派发未回传任务书原文）」（双端同键同文案），
 并把该标记纳入 `hasDetail`（否则「只有占位」的卡展不开、占位不可达）；绝不猜内容、不塞假任务书。
 
-**卡头元数据来源诚实契约（2026-09-22 追加）**：`ToolCallContent.subagent.modelSource` 三态：`engine`（引擎自报权威值：Claude 的 `tool_use_result.resolvedModel`、Codex `collabAgentToolCall.model`）/ `inherited`（引擎未回报：Codex 未指定模型的 fork/新线程**按**语义继承父模型，适配层以当前主模型兜底并标记来源）/ `configured`（引擎未回报但该子代理绑定了角色，且本应用为此角色配过模型 —— Codex 的 `agents.<role>` 角色模型：比「继承主模型」更准，仍非实测）；**推断值一律以 `≈ ` 前缀 + 弱化色 + Tip 提示渲染，严禁与自报值同形** —— 收口的是「Codex 子代理卡模型徽标整片空白」与「空白被误读为没有模型」两个认知缺口。类别徽标只认引擎事实：Claude 取 `agentType`（引擎侧真实 agent 名，如 `Explore`，且引擎内置台账优先于别家同 slug 角色，避免 `Explore` 被显示成 OpenCode 的 `explore`），Codex 取子线程 `thread/started` 的 `agentRole`（无角色即无徽标，绝不编造类别）。**配置值 ↔ 实际值同屏对账**：适配器在本应用确实为该角色钉过模型时随帧带 `configured`（配置值）与 `drift`（实际值被引擎/网关改写）；卡面对漂移值渲染 `配置 → 实际`（中性墨色 + 提示，双端同口径；**2026-10-08 收口：此前用弱化警示色 + `⚠`，被用户读成「任务报错」，已去警示色与报警符，见本文件 §20 与契约 378**），正常值不加噪声 —— 卡上第一眼就能看到「我配的」与「实际跑的」是否一致，明细另落兼容性审计 `model-drift`。
+**卡头元数据来源诚实契约（2026-09-22 追加）**：`ToolCallContent.subagent.modelSource` 三态：`engine`（引擎自报权威值：Claude 的 `tool_use_result.resolvedModel`、Codex `collabAgentToolCall.model`、Antigravity 子代理本地 brain 转录的 `PLANNER_RESPONSE.model`）/ `inherited`（引擎未回报：Codex 未指定模型的 fork/新线程**按**语义继承父模型；agy 未指定 `Model` 或传 `inherit` 时按父会话当前模型推算。适配层以当前主模型兜底并标记来源）/ `configured`（引擎未回报但该子代理绑定了角色，且本应用为此角色配过模型 —— Codex 的 `agents.<role>` 角色模型、agy 派发入参显式给出的 `Model`：比「继承主模型」更准，仍非实测）；**推断值一律以 `≈ ` 前缀 + 弱化色 + Tip 提示渲染，严禁与自报值同形**（来源按权威序合并：`engine > configured > inherited`，已有权威值绝不被后续推断帧降级，agy 实例见 §24） —— 收口的是「Codex 子代理卡模型徽标整片空白」与「空白被误读为没有模型」两个认知缺口。类别徽标只认引擎事实：Claude 取 `agentType`（引擎侧真实 agent 名，如 `Explore`，且引擎内置台账优先于别家同 slug 角色，避免 `Explore` 被显示成 OpenCode 的 `explore`），Codex 取子线程 `thread/started` 的 `agentRole`（无角色即无徽标，绝不编造类别）。**配置值 ↔ 实际值同屏对账**：适配器在本应用确实为该角色钉过模型时随帧带 `configured`（配置值）与 `drift`（实际值被引擎/网关改写）；卡面对漂移值渲染 `配置 → 实际`（中性墨色 + 提示，双端同口径；**2026-10-08 收口：此前用弱化警示色 + `⚠`，被用户读成「任务报错」，已去警示色与报警符，见本文件 §20 与契约 378**），正常值不加噪声 —— 卡上第一眼就能看到「我配的」与「实际跑的」是否一致，明细另落兼容性审计 `model-drift`。
 **卡面模型徽标显示口径与已知差距（2026-09-28 诊断，未修）**：子代理卡模型徽标直接渲染**引擎上报原文**（`ToolCallContent.subagent.model`；多模型链取 `modelsUsed` 拼接），**不经过** claude 别名展示名映射。而引擎对同一模型存在多种拼写 —— 基础名 / 带 `[1M]`·`[262k]` 等窗口变体标 / 带 provider 前缀（适配器注释实测：同一模型会在 `result.modelUsage` 里以 `k3-256k[1m]` 与 `k3-256k[1M]` 两个键分列）；且实时路径（子代理转发消息 `message.model`，仅空位时写入）与收卡路径（`tool_use_result.resolvedModel`，直接覆盖）取值形状不同，故同一批子代理卡会出现「一张带 `[1M]`、另一张不带」。会话顶栏模型 chip 走另一套口径：槽位 `ANTHROPIC_DEFAULT_<SLOT>_MODEL_NAME` 的展示名（干净名），两处因此不一致。收口方向（待实现；**勿据卡面文案推断模型真实上下文窗口**）：卡面按与统计侧 `normalizeModelName` / `callMatchKey` 同一口径归一（剥 `[...]` 变体标与 provider 前缀；命中别名映射时优先展示名），原文移入悬浮提示。
 2. **桌面端双模阅读（`src/renderer/src/components/SubagentTranscript.tsx` & `MessageItem.tsx`）**：
    - **就地内嵌展开 `SubagentTranscript`**：复用既有 `Collapsible`，展开后渲染 `SubagentTranscriptBody`（默认限高 320px，启用静默滚动与贴底跟随）；
@@ -355,7 +355,7 @@
 各引擎在派发点都能给出类别，此前**全部丢弃或只拼进标题**，用户在双端都分不清一张子代理卡属于哪类 subagent。
 
 - **捕获点（每引擎一处，紧邻 taskPrompt 捕获）** —— Claude `input.subagent_type` / omp `rawInput.agent`（含 fan-out 逐槽位）/ KAP `display.agent_name`（swarm 父卡写 `'swarm'`）/ opencode `input.subagent_type` / Kimi ACP `rawInput.subagent_type`；**Codex 无派发类别，不捕获，UI 自然不显示**。
-- **单一真源** —— `src/shared/subagentPresets.ts` 新增纯函数 `subagentRoleBadge(type, cardTitle?)`：在角色徽标池（内置角色 ⊕ 用户已保存角色）里按 **slug 精确匹配**取 emoji + displayName，未命中回落 `◇` + 原值，空值返回 `null`（调用方不渲染）；**标题首词已是类别名（或类别名前缀）时不再重复渲染**（`cardTitle` 入参即为此 —— 只认单向「首词是类别名前缀」，反向不成立，否则 `Taskbar layout fix` 的 `Task`、`代码审查器崩溃排查` 的「代码审查」都会被误吞）。不 hash、不猜颜色，与 modelBadge 同级的克制徽标。
+- **单一真源** —— `src/shared/subagentPresets.ts` 新增纯函数 `subagentRoleBadge(type, cardTitle?)`：在角色徽标池（内置角色 ⊕ 用户已保存角色）里按 **slug 精确匹配**取 emoji + displayName，未命中回落 `◇` + 原值，空值返回 `null`（调用方不渲染）；**标题已含类别身份时不再重复渲染**（`cardTitle` 入参即为此 —— 整串同名、「完整类别名 + 分隔符」起头、或首词为 ≥3 字符的类别缩写前缀；缩写前缀只认单向，反向不成立，否则 `Taskbar layout fix` 的 `Task`、`代码审查器崩溃排查` 的「代码审查」都会被误吞；`UI Style & Contract Reviewer`、`QA: …` 这类多词 / 首词过短的角色名由整名匹配兜住）。不 hash、不猜颜色，与 modelBadge 同级的克制徽标。
 - **数据链** —— `ToolCallContent.subagent.agentType` → `settingsProjection.toRemoteTaskView` 白名单 → 双端 `RemoteTaskCardView.subagent.agentType`（`src/shared/remote.ts` 与 `mobile/src/rpc/protocol.ts` 手动双写同步，项目惯例）。
 - **渲染** —— 桌面 `MessageItem.tsx` 与移动 `TurnParts.tsx` 卡头同款徽标；抽屉/Modal 头部**不加**（卡面已可见，保持头部克制）。
 
@@ -887,5 +887,15 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 - `src/main/engine/antigravity/` + `capability.subagentCard` + `SessionManager.workflowTranscript` + `engineCapabilities` 定向 **37 文件 / 476 例全绿**。
 - 门禁：`hooks-guard` / `check-reuse` / `ui-guard` / `rpc-wire-parity-guard` / `arch-budget-guard`（新增越界 0、基线增长 0）/ `check-deps` / `check-engine-literals` / `contract-verify` / `agents-md check` 全通过；`oxlint` 改动文件 0 error。
 - 按契约 417 **未跑全量**。**待用户实测**：手机端打开运行中的子代理任务卡，步数应约每 0.3–1s 平滑递增而非数秒一跳；点 `⤢` 打开过程抽屉，新步骤应在几百毫秒内出现；子代理完结后抽屉自动转终态并停止轮询。
+
+## 24. 子代理卡模型徽标：本地转录权威值接入与来源优先级（2026-11-18，功能设计遗漏补齐）
+
+- **背景与判据** —— 用户问「agy 引擎的子代理不能显示模型名吗」。卡头模型徽标的数据链本就支持 `model` / `modelSource` / `modelsUsed`，缺的是 agy 适配器不写：ACP 父流确实不带逐子代理模型，但子代理本地 brain 转录 `PLANNER_RESPONSE.model` 带（引擎侧细节见 [04-342](04-342-antigravity-acp-boundary.md) §20）。这属「协议没有 ≠ 本端没读」（契约 282），不是渲染层缺入口。
+- **来源三态扩展（`modelSource`）** —— `engine` 增加 antigravity 本地转录 `PLANNER_RESPONSE.model`；`configured` 增加 agy `invoke_subagent` 显式 `Model`；`inherited` 增加 agy 未指定 `Model` / 传 `inherit` 时按父会话模型。推断值照旧 `≈` + 弱化色，绝不与实测同形（契约 218 / 378 口径不变）。
+- **写入权威序（防回退）** —— `resolveSubagentModelFields()` 固定 `engine > configured > inherited`：已有权威模型的卡不被后续 ACP 帧降级；跨回合 `toolCards.clear()` 后经 kernel `closedMeta` 回读保活。与契约 386「写入按来源权威序、先到先得不可靠」同源。
+- **多模型链路** —— 同卡多成员 / 单成员跨步切换模型按出现顺序去重聚合 `modelsUsed`，卡面 `A → B`；单一模型不出 `modelsUsed`，保持原单值渲染。实时进度、结算与中断快照三路都写同一份模型元数据，`progress` 字段保持纯净。
+- **能力面与门禁** —— `SUBAGENT_CARD_FIELDS.antigravity.model` 由 `unsupported` 升 `native`；conformance 锚点「模型继承/配置推断与子代理 brain 转录权威升格」覆盖 `inherited` / `configured` / `engine` 三态；回放期望与认证台账 sha256 同步。
+- **顺带收口：同名角色徽标去重** —— `titleLeadsWithRole()` 补「整串同名」与「完整角色名 + 分隔符」两条判据后，`UI Style & Contract Reviewer`、`QA: …` 等首词过短 / 多词角色名不再重复渲染徽标并挤占模型名（§11.3 描述已按当前实现改写）。
+- **验证** —— 终态定向 **40 文件 / 508 例全绿**，实现期关联回归 **688 文件 / 7,143 例（7,140 通过、3 跳过）**；`typecheck` 四配置与全链静态门禁 exit 0、`oxlint` 0/0；按契约 417 **未跑全量**；真机卡面**待用户实测**（开卡 `≈` → 首步落盘权威值；换模型显示链路；收卡不回退）。
 
 > [← 返回功能索引](../index.md)

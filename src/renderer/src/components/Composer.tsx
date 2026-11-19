@@ -63,10 +63,12 @@ import ShadowGitRail from './ShadowGitRail';
 import ContextOverflowRail, { useContextOverflowRailState } from './ContextOverflowRail';
 import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
 import CronRail, { useCronRailState } from './CronRail';
+import SwarmRail, { SwarmBoardModalHost, useSwarmRailState } from './SwarmRail';
 import TowerRail, { useTowerRailState } from './TowerRail';
 import { WorkflowRail, useWorkflowRailState } from './WorkflowRail';
 import { BackgroundRail, useBackgroundRailData } from './BackgroundRail';
 import { anyRailSlotActive, RailStack, type RailSlot } from './RailStack';
+import { buildDesktopRailSlots } from '@shared/topRailsRegistry';
 import { QueuePanel } from './QueuePanel';
 import {
   composerPlaceholderText,
@@ -632,6 +634,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       {/* 切引擎预检判「全量装不下」时的决策框。常挂载（DialogFrame 契约：
           open 驱动 + 离场动画），自身读 store，不占 Composer 的本地 state。 */}
       <EngineSwitchOverDialog />
+      <SwarmBoardModalHost sessionId={sessionId} />
     </>
   );
 }
@@ -679,29 +682,30 @@ export function TopRails({
   // 它既不是「需要你动手」（不压过合流/定时任务），也不是「你改了文件」
   //（不沉到变更条后），与赛马态势同级（见 AGENTS.md 契约 80 的顺序串）。
   const tower = useTowerRailState(sessionId);
+  const swarm = useSwarmRailState(sessionId);
   // Workflow rail: after race, before tower (契约 80: 赛马 → Workflow → 塔)
   const workflowRail = useWorkflowRailState(sessionId);
   // 后台任务 rail：原生台账快照优先，缺省回落到消息流派生（Monitor / 后台 Bash /
   // 异步子代理；Workflow 仍由上面专属 rail 承载）。数据在 Composer 只取一次，
   // 组件只渲染不重复扫描（旧实现组件内再算一遍，每秒全量扫两趟）。
   const backgroundRail = useBackgroundRailData(sessionId);
-  // 行条栈注册表：**顺序 = 数组下标**；`active` 由节点自身推导（同一表达式，无法漂移）。
+  // 行条栈声明式注册表：**顺序 = @shared/topRailsRegistry.DESKTOP_TOP_RAIL_ORDER**（契约 80 / 492）。
   // 桌面行条自带 border-b 单向底线，不参与 separator 推导（手机端由 RailStack 下发）。
-  const slot = (id: string, node: JSX.Element | null | false | undefined): RailSlot => ({ id, active: !!node, render: () => node });
-  const railSlots: RailSlot[] = [
-    slot('merge', mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />),
-    slot('cron', cronRail && <CronRail sessionId={sessionId} />),
-    slot('queue', hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />),
-    slot('plan', hasPlan && <PlanWidget sessionId={sessionId} />),
-    slot('race', hasRace && <RaceStatusPill sessionId={sessionId} />),
-    slot('workflow', workflowRail && <WorkflowRail sessionId={sessionId} />),
-    slot('background', backgroundRail && <BackgroundRail sessionId={sessionId} data={backgroundRail} />),
-    slot('tower', tower && <TowerRail sessionId={sessionId} />),
-    slot('shadow', shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />),
-    slot('ctx', ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />),
-    slot('changes', visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} dismissKey={changesRail.dismissKey} />),
-    slot('goal', hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} />),
-  ];
+  const railSlots: RailSlot[] = buildDesktopRailSlots({
+    merge: mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />,
+    cron: cronRail && <CronRail sessionId={sessionId} />,
+    queue: hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />,
+    plan: hasPlan && <PlanWidget sessionId={sessionId} />,
+    race: hasRace && <RaceStatusPill sessionId={sessionId} />,
+    workflow: workflowRail && <WorkflowRail sessionId={sessionId} />,
+    background: backgroundRail && <BackgroundRail sessionId={sessionId} data={backgroundRail} />,
+    tower: tower && <TowerRail sessionId={sessionId} />,
+    swarm: swarm && <SwarmRail sessionId={sessionId} />,
+    shadow: shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />,
+    ctx: ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />,
+    changes: visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} dismissKey={changesRail.dismissKey} />,
+    goal: hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} />,
+  });
   // 空壳守卫（契约 492 ②）：可见槽位为空时整卡不渲染，杜绝零子节点的带边框空壳。
   if (!anyRailSlotActive(railSlots)) return null;
   return (
@@ -1802,7 +1806,11 @@ export function AddMenu({
   const browserUse = useChatStore((s) => s.settings?.browserUse.enabled ?? false);
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
-  const agyPool = useAntigravityMenuPool(antigravityAccountPoolSupported(meta?.engine), open && !disabled);
+  const agyPool = useAntigravityMenuPool(
+    antigravityAccountPoolSupported(meta?.engine),
+    open && !disabled,
+    meta?.antigravityAccountSlot,
+  );
   // browser/computer 的引擎支持矩阵（每会话 MCP 注入面，MCP_TOOL_SUPPORT）：
   // kimi 走唯一的 KAP 通道（无注入面）；meta 瞬态缺失不置灰。
   const toolSupport: McpToolSupport = !meta ? 'supported' : MCP_TOOL_SUPPORT[meta.engine];

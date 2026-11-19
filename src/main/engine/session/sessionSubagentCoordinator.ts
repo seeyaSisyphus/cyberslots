@@ -75,6 +75,9 @@ export interface SubagentHost {
 
 /** 子代理生效状态机、模型/权限设置与 CLI 升级热停协调器。 */
 export class SessionSubagentCoordinator {
+  private desiredModelSeq = 0;
+  private readonly desiredModelTokens = new Map<string, number>();
+
   constructor(private readonly host: SubagentHost) {}
 
   attachHostConfigProviders(): void {
@@ -242,16 +245,45 @@ export class SessionSubagentCoordinator {
   async setModel(sessionId: string, modelId: string): Promise<void> {
     const s = this.host.require(sessionId);
     const prev = s.meta.modelId;
+    const token = ++this.desiredModelSeq;
+    this.desiredModelTokens.set(sessionId, token);
     s.desiredModel = modelId;
+    s.modelFailureCount?.delete(modelId);
+    const superseded = (): boolean =>
+      this.desiredModelTokens.get(sessionId) !== token || s.desiredModel !== modelId;
     try {
-      if (s.starting) await s.starting;
+      if (s.starting) {
+        let startErr: unknown;
+        try {
+          await s.starting;
+        } catch (err) {
+          startErr = err;
+        }
+        if (superseded()) return;
+        if (startErr !== undefined) {
+          const staleColdFailure = !s.adapter && s.meta.modelId !== modelId;
+          if (!staleColdFailure) throw startErr;
+          log.info('session', 'setModel ignored stale startup failure', {
+            sessionId,
+            from: s.meta.modelId,
+            to: modelId,
+          });
+        }
+      }
+      if (superseded()) return;
       await s.adapter?.setModel(modelId);
+      if (superseded()) return;
       s.meta.modelId = modelId;
     } catch (err) {
+      if (superseded()) return;
       s.meta.modelId = prev;
+      this.host.persistMetas();
       throw err;
     } finally {
-      if (s.desiredModel === modelId) s.desiredModel = undefined;
+      if (this.desiredModelTokens.get(sessionId) === token) {
+        this.desiredModelTokens.delete(sessionId);
+        if (s.desiredModel === modelId) s.desiredModel = undefined;
+      }
     }
     const knownModels = this.host.knownModelsFor(sessionId);
     this.host.noteRuntimeSnap(sessionId, {

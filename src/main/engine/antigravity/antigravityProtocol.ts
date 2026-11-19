@@ -1,9 +1,4 @@
 import type { InitializeResponse } from '@agentclientprotocol/sdk';
-import {
-  isPlainRecord as isRecord,
-  optNum as num,
-  optStr as str,
-} from '@shared/jsonNarrow';
 import { cutText } from '@shared/text';
 
 export interface AntigravityAuthMethod {
@@ -44,11 +39,20 @@ export class AntigravityProtocolError extends Error {
   }
 }
 
-export { isRecord, str, num };
+import { isRecord as agyRecord } from './dialect/wireParse';
+export { isRecord } from './dialect/wireParse';
+
+export function str(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+export function num(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
 
 function optionalRecord(value: unknown, path: string): Record<string, unknown> {
   if (value === undefined || value === null) return {};
-  if (!isRecord(value)) throw new AntigravityProtocolError(`${path} must be an object`);
+  if (!agyRecord(value)) throw new AntigravityProtocolError(`${path} must be an object`);
   return value;
 }
 
@@ -83,7 +87,7 @@ function firstRecord(
 }
 
 export function parseAntigravityInitialize(raw: InitializeResponse | unknown): AntigravityInitializeInfo {
-  if (!isRecord(raw)) throw new AntigravityProtocolError('initialize response must be an object');
+  if (!agyRecord(raw)) throw new AntigravityProtocolError('initialize response must be an object');
   if (typeof raw.protocolVersion !== 'number' || !Number.isInteger(raw.protocolVersion)) {
     throw new AntigravityProtocolError('initialize.protocolVersion must be an integer');
   }
@@ -158,7 +162,7 @@ export function antigravityDiagnostic(error: unknown): string {
 }
 
 export function isAntigravityAuthRequired(error: unknown): boolean {
-  if (!isRecord(error)) return false;
+  if (!agyRecord(error)) return false;
   return error.code === -32000
     && typeof error.message === 'string'
     && error.message.trim().toLowerCase() === 'authentication required';

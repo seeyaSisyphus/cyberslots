@@ -314,6 +314,42 @@
 3. **Tailwind 字体栈加固**：
    - 首项锁定 `'"Noto Sans SC"'`，保留 `-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif` 高韧性系统级回退栈。
 
+### 6. 双端深色模式文字发虚根治：系统 CJK 字体优先与深色三阶墨色重建（2026-11-18 专项收口 · 契约 48 修订 / 契约 611 新增）
+
+用户切换深色模式后附截图报障：「感觉文字有点发虚，是我显示器问题还是代码问题」。
+
+#### 判据结论：显示器无故障，缺陷在代码侧（功能设计遗漏 + 纯 bug）
+
+先按「是硬件还是代码」逐项排除：实测环境为 Linux X11 + 1920×1080（约 92.5 PPI、缩放 1.0，非 HiDPI），`Xft.rgba` 为 `none`、`hintstyle` 为 `hintslight`，显示器无故障特征；同屏系统顶栏（近纯白字）清晰、应用内正文笔画中心亮度峰值仅 204~220/255，差异全部来自应用自身的字体选择与墨色取值。三类根因：
+
+1. **字体栈只规划了「本地打包」一种形态（功能设计遗漏）** —— 2026-10-15 引入 `@fontsource/noto-sans-sc` 时只想到「打包即清晰」，但 Chromium 对 WebFont 走 `FontCustomPlatformData` 管线，**绕过 Linux Fontconfig 的 `hintslight` 纵向网格对齐**；`12~15px` 汉字横画跨在两个物理像素之间，在深色底上发散成灰带。作为反证，本机同版本 Electron 离屏实测 `subpixel-antialiased` 与 `antialiased` **像素差为 0**，说明「改抗锯齿开关」在本环境完全无效，真正的变量是字体来源。
+2. **深色墨色缺亮芯且三级阶梯粘连（功能设计遗漏）** —— 旧 `--ink: #cecdc3` 对 `#1a1918` 仅 **10.99:1**，`--ink-soft: #bcb8af` 与它 CIELAB 明度仅差 **7.4**（主次几乎同亮），灰阶抗锯齿下浅色细笔画再被削薄 0.2~0.3px，观感就是「蒙了一层灰雾」。
+3. **附属面各自硬编码主题值（纯 bug）** —— 内置浏览器批注注入层的 `textarea::placeholder` 取了 `var(--cs-soft)`，直接违反契约 162（占位符必须 `ink-faint`）：提亮后 `--cs-soft` 在 `#211f1e` 上高达 **9.23:1**、贴近正文，占位态与已填文本无法区分。主包 `index.css` 的 `!important` 规则管不到注入世界，同一根因在 2026-09 的「主包占位符过亮」之后二次复发。
+
+#### 收口方案
+
+1. **字体栈改为「系统 CJK 优先 + 内置分片回退」（`tailwind.config.js` / `mobile/tailwind.config.ts` / 双端 `body`）**：首项 `'"Noto Sans CJK SC"'`，次项 `'"Noto Sans SC"'` 内置 WOFF2。Linux 直接命中系统字体拿到 `hintslight` 纵向网格对齐，横画收敛为单像素实线；未安装该系统字体的 Windows / macOS 无缝落回内置分片。换字体前先做了度量核验：两字体行高 `27.9375px`、字宽 `90.0156px` 逐像素一致，墨迹质心差 <0.5px，排版零位移。移动端仅补一份 `fontFamily.sans`（此前无该配置）使显式 `font-sans` 组件与 `body` 同源，PWA 在 Linux 浏览器中同样受益。
+2. **附属页字体栈对齐**：`src/renderer/popup.html`（内置浏览器独立弹窗）、`resources/notify-popup/notify-popup.html`（失焦悬浮通知）、`src/main/webbrowser/annotationLayer.ts`（提取 `UI_FONT` 常量替换注入样式表内 8 处裸 `system-ui`）三处同源前置，杜绝「主窗换了、浮窗还是旧观感」。
+3. **深色三阶墨色重建（双端 `index.css`）**：`--ink: #eceae3`（对 `--bg` **14.58:1**，桌面；移动端 `#1b1814` 上 14.69:1）、`--ink-soft: #c6c2b8`、`--ink-faint: #a09b92`；CIELAB 明度 `92.67 / 78.49 / 64.15`，相邻差 **14.18** 与 **14.34**（互差仅 0.16，真等距），主次层级一眼可分。`--ink-faint` 取值的两条硬约束同时成立：在 `--bg-input`（`#211f1e`）上 **5.94:1**（守在占位符 5.0–6.0:1 区间），在最亮深色底 `--bg-active`（`#363330`）上 **4.54:1**（≥ WCAG AA 4.5:1）—— 后者一次性修好双端全部 `bg-bg-active + text-ink-faint` 计数微胶囊，不必逐组件调类。
+4. **附属面墨色同源**：`src/main/windowTheme.ts` 原生标题栏 `symbol`、`src/main/webbrowser/annotationLayer.ts` 的 `PALETTE.dark`、`src/renderer/popup.html` 的 `--bar-fg` / `--input-fg`、`resources/notify-popup/notify-popup.html` 的 `[data-mode='dark']` 三阶、`src/shared/appScrollbar.ts` 的暗底探测返回值与 `SCROLLBAR_INK_ON_DARK_BACKGROUND` 全部对齐 `#eceae3` 家族（该常量注释原本就声明「同主程序 dark 皮肤 `--ink`」，属实现漂移）。
+5. **批注层占位符回到契约 162**：`textarea::placeholder` 改取 `var(--cs-faint)`（`#a09b92` vs `#211f1e` = 5.94:1），占位态与正文重新分层。
+6. **断言口径加固（`test/typography.test.ts`）**：同源断言改为**按各文件 `dark` 块分块解析**后比对（原实现整文件 `toContain`，其他分支或注释里出现同值即可假通过）；补齐 `--bg-active` AA 断言、CIELAB 等距上界 `|ΔL*₁ − ΔL*₂| ≤ 2`、批注层 `::placeholder` 必须绑定 `--cs-faint`、四类附属面字体栈首项，以及 `appScrollbar` 暗底墨色与本对话同源。
+
+#### 验证与结果
+
+- **离屏真机计算样式探针（本机 Electron 同版本）**：加载真实 `resources/notify-popup/notify-popup.html`（`data-mode="dark"`）与 `src/renderer/popup.html`，`getComputedStyle` 实测 `fontFamily` 均以 `"Noto Sans CJK SC"` 开头，前景色精确为 `rgb(236, 234, 227)`（`#eceae3`）、`rgb(198, 194, 184)`（`#c6c2b8`）、`rgb(160, 155, 146)`（`#a09b92`）。
+- **单测**：开发回合 `npx vitest run test/typography.test.ts src/shared/appScrollbar.test.ts src/main/windowTheme.test.ts src/main/webbrowser/annotationLayer.test.ts src/renderer/src/styles/wcoSafeArea.test.ts src/renderer/src/styles/themeTokens.test.ts test/truncateAxisDecoupling.test.ts` → **7 文件 72 例全绿**（含契约 203 先红自检：未改实现前 `sans[0]`、`4.16 < 4.5`、`#cecdc3` 三处断言精准报红）；文档回合终态复跑 **6 文件 45 例全绿**。按契约 417 **未跑全量**。
+- **门禁**：`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `notes-guard` / `check-deps` / `check-engine-literals` / `contract-verify` / `test-policy-guard`（含 selftest）/ `xagent-boundary-guard`（含 selftest）/ `rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `pricing-check --selftest` 与 `npm run verify:artifacts` 全部通过，`oxlint` 改动文件 0 warn 0 error。
+- **待用户实测**：浅色/深色各查看一遍侧栏 13px 会话列表、`bg-bg-active` 计数胶囊、落地页 12px 说明、15px 正文、输入框占位符，以及失焦通知浮窗、内置浏览器弹窗与批注输入卡 —— 期望汉字横画干脆不再发雾，正文/副标题/占位符三级分明。
+
+#### 后续复核：与 VS Code 字体栈对照的六方案实测（2026-11-19）
+
+用户追问「VS Code 用的什么字体可以参考吗」并提供仓库内 `vscode` 源码。参考实现核对：工作台 UI 按平台分栈（macOS `-apple-system, BlinkMacSystemFont, "PingFang SC"…`；Windows `"Segoe WPC", "Segoe UI", "Microsoft YaHei"…`；Linux `system-ui, "Ubuntu", "Droid Sans", "Source Han Sans SC"…`，见 `src/vs/workbench/browser/media/style.css`），Chat 面板 `chat.fontFamily` 默认 `default` 即继承 UI 字体、默认 13px（`chat.shared.contribution.ts`），编辑器等宽另走 `Menlo / Consolas / Droid Sans Mono`。本机 `fc-match` 实测 `system-ui`、`Source Han Sans SC` 与 `"Noto Sans CJK SC"` 全部落到同一份 `NotoSansCJK-Regular.ttc`，即 VS Code 在本机的实际中文字体与当前实现同源。
+
+在 Electron 44 离屏窗口对六组候选做同屏对照（CDP `CSS.getPlatformFontsForNode` 核实真实命中字体 + 逐行核心/边缘像素统计）：① 当前 `"Noto Sans CJK SC"` 优先（400）；② `system-ui` 优先；③ `Ubuntu` 等西文栈 + CJK SC；④ `Noto Sans` 西文 + CJK SC；⑤ `"Noto Sans SC"` WOFF2 优先；⑥ CJK SC 正文提权 Medium(500)。结论：**维持 ① 不变**——其 13px 侧栏实心核心像素 335、边缘散射比 3.71，15px 正文核心 1366、散射比 1.78，均为全部 400 字重方案中最高/最低；② 在本机与 ① 渲染完全一致；③④ 会让中点 `·` 与西文变窄（155~156px vs 164.8px）并降低核心像素；⑤ 在 Dark 下 13px 次级说明核心像素 195 vs ① 的 244（少约 20%）、边缘散射比 10.41 vs 8.17（更糊）；⑥ 会让正文 500 与选中态 `font-medium` 撞车并显著增墨。`antialiased` 在 Linux（`Xft.rgba: none`）实测与 `subpixel-antialiased` 像素差为 0，仅 macOS / Windows 暗底有彩边收益，继续保留（契约 48）。本复核无代码改动。
+
+> 行为口诀：**「系统 hinting 先上场，内置分片只做备胎；深色不给灰雾字，三级明度等距排队」**。
+
 ---
 
 ## 四、 验证与结果
@@ -322,14 +358,14 @@
    - 桌面端与全仓：`npm run typecheck`（Node + Web + Mobile + 5 道 AST 守卫）零错误全通过；
    - 静态约束与构建：`npm run build` 产物构建成功，字体切片全量入 assets。
 2. **自动化测试与静态 CSS 约束守卫**：
-   - `test/typography.test.ts`（3/3 PASS）：覆盖首选字体、CSS 切片导入与 `antialiased` 守卫断言；
+   - `test/typography.test.ts`（5/5 PASS）：覆盖字体栈首项、CSS 切片导入、`antialiased` 守卫，以及深色三阶亮芯 / 附属面同源 / `--bg-active` AA 断言（见 §6）；
    - `src/renderer/src/styles/mdTableFileChipGuard.test.ts`（2/2 PASS）：断言桌面 18rem 与移动端 ch 封顶；
    - 移动端组件与 Markdown 相关测试：`MessageBubble.fileChip.test.tsx`（9/9 PASS）、`MdCodeBlock.test.tsx`（9/9 PASS）、`MobileMdLink.test.tsx`（8/8 PASS）全量绿灯通过。
 3. **真实 Electron 探针度量结果（`out/renderer/index.html` 离屏加载实测）**：
-   - `fontFamily`: `""Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif"`；
+   - `fontFamily`: `""Noto Sans CJK SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif"`（2026-11-18 字体栈修订后）；
    - `fontSize`: `14px`；
    - `fontSmoothing`: `antialiased`；
-   - `document.fonts.check('14px "Noto Sans SC"')`: `true`（中西文字符即时命中并激活分片，无暗底毛刺）。
+   - `document.fonts.check('14px "Noto Sans CJK SC"')`: `true`（中西文字符即时命中系统 CJK 字体，无暗底毛刺）。
 4. **实际排版与尺寸像素级实测**：
    - **桌面端（768px 视口）**：包含块 768px，`table.width` 从 834.34px 收敛至 716px，向右溢出 0px；第一列 309px 路径自然截断、第二列 77.6px 舒展双行、第三列 328.4px 充裕排版；
    - **移动端（390px 视口实测真实数据对比）**：

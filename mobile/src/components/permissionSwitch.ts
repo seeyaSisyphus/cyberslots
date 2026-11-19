@@ -12,7 +12,7 @@
 import type { PermissionMode } from '@shared/types';
 import { permissionSwitchEffect, type PermissionSwitchEffect } from '@shared/permissionSwitchEffect';
 
-import { translate, useI18nStore, type MobileMsgKey } from '../i18n';
+import { translate, type MobileMsgKey } from '../i18n';
 import type { SessionRuntimeView } from '../rpc/protocol';
 import { getRuntimePushGen } from '../store/remoteRuntimePush';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -54,7 +54,6 @@ export function switchPermissionMode(args: {
       }
     })
     .catch(() => {
-      const en = useI18nStore.getState().locale === 'en';
-      useRemoteStore.getState().showToast(en ? 'Failed to switch' : '切换失败');
+      useRemoteStore.getState().showToast(translate('permissionSwitchFailed'));
     });
 }

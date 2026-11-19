@@ -163,6 +163,8 @@ export class ComputerService {
   private target: WebContents | undefined;
   private status: ComputerServiceStatus = 'off';
   private error: string | undefined;
+  private ensureInFlight: Promise<ComputerPanelState> | undefined;
+  private lifecycleGen = 0;
 
   private screenshot: string | undefined;
   /** 最近一次截图写入时间（审批卡复用判定）。 */
@@ -245,6 +247,7 @@ export class ComputerService {
 
   /** 侧车意外退出钩子：与 BrowserService.onChromeGone 同语义。 */
   private onHostGone(): void {
+    if (this.status === 'off') return;
     log.warn('computer', 'desktop sidecar exited; will auto-relaunch on next call', {});
     this.releaseOwner('侧车退出');
     this.acting.clear();
@@ -634,30 +637,45 @@ export class ComputerService {
       throw new Error('computer use 未开启（settings.computerUse=false）。请在设置中打开后重试。');
     }
     if (this.status === 'running' && this.host.running) return this.getState();
-    if (this.status === 'starting') {
-      // 等待进行中的启动收敛（host 内部已去重，这里只做状态对齐）。
-      await this.host.ensure().catch(() => undefined);
+    if (this.ensureInFlight) return this.ensureInFlight;
+
+    const gen = ++this.lifecycleGen;
+    this.ensureInFlight = (async () => {
+      this.status = 'starting';
+      this.error = undefined;
+      this.pushState();
+      try {
+        await this.host.ensure();
+        if (this.lifecycleGen !== gen) return this.getState();
+        await this.mcp.ensure();
+        if (this.lifecycleGen !== gen) {
+          await this.mcp.close();
+          this.host.stop();
+          return this.getState();
+        }
+        this.status = 'running';
+        log.info('computer', 'service ready', { httpPort: this.mcp.port });
+      } catch (err) {
+        if (this.lifecycleGen === gen) {
+          this.status = 'error';
+          this.error = err instanceof Error ? err.message : String(err);
+          log.error('computer', 'service start failed', {}, err);
+        }
+      }
+      if (this.lifecycleGen === gen) this.pushState();
       return this.getState();
-    }
-    this.status = 'starting';
-    this.error = undefined;
-    this.pushState();
-    try {
-      await this.host.ensure();
-      await this.mcp.ensure();
-      this.status = 'running';
-      log.info('computer', 'service ready', { httpPort: this.mcp.port });
-    } catch (err) {
-      this.status = 'error';
-      this.error = err instanceof Error ? err.message : String(err);
-      log.error('computer', 'service start failed', {}, err);
-    }
-    this.pushState();
-    return this.getState();
+    })().finally(() => {
+      if (this.lifecycleGen === gen) this.ensureInFlight = undefined;
+    });
+    return this.ensureInFlight;
   }
 
   /** 关停（幂等）：拒掉挂起审批 → 停桌面推流 → 关 HTTP → 树杀侧车。 */
   async stop(): Promise<void> {
+    this.lifecycleGen += 1;
+    this.ensureInFlight = undefined;
+    this.error = undefined;
+    this.status = 'off';
     this.broker.rejectAll();
     this.grants.clear();
     this.releaseOwner('服务停止');
@@ -674,7 +692,6 @@ export class ComputerService {
     await this.mcp.close();
     this.host.stop();
     this.acting.clear();
-    this.status = 'off';
     log.info('computer', 'service stopped');
     this.pushState();
   }

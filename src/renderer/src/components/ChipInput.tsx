@@ -26,6 +26,7 @@ import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import type { AnnotationSelection, ChatSelection } from '@shared/types';
 
 import { dataUrlToBlob, type ChipSegment, type ChipDraftSnapshot } from '../chipMarkers';
+import { translate } from '../i18n';
 import { buildBrandLogoNode } from './fileBrandLogos';
 
 export interface ChipInputHandle {
@@ -176,7 +177,7 @@ function createFileChipElement(name: string, path: string, dir?: boolean): HTMLE
   if (!dir) {
     applyBrandLogo(chip, name);
     chip.classList.add('cursor-pointer');
-    chip.title = `${path} · 点击预览文件`;
+    chip.title = `${path}${translate('chipPreviewHint')}`;
   } else {
     chip.title = path;
   }
@@ -193,7 +194,7 @@ function createSelectionChipElement(id: string, name: string, rangeLabel: string
   chip.dataset.selid = id;
   chip.contentEditable = 'false';
   chip.className = 'oc-file-chip oc-sel-chip cursor-pointer';
-  chip.title = `${path} ${rangeLabel} · 点击查看快照内容`;
+  chip.title = `${path} ${rangeLabel}${translate('chipSnapshotHint')}`;
   // 选区引用的也是文件——品牌 logo 与文件胶囊同源（按路径 basename 派生，
   // 未命中保持默认 `</>`）。
   applyBrandLogo(chip, path.split(/[\\/]/).pop() ?? path);

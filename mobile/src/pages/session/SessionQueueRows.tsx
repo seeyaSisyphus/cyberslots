@@ -2,6 +2,7 @@ import type { MutableRefObject, TouchEvent } from 'react';
 import { ArrowUp, FileText, GripVertical, Paperclip, Pencil, Target, Trash2, X } from 'lucide-react';
 import { formatSelectionQueuePreview } from '@shared/selectionChips';
 import type { QueuedMessage } from '../../store/remoteStore';
+import { useT } from '../../i18n';
 import { BrandSpinner } from '../../components/BrandSpinner';
 import { RaceHorse } from '../../components/RaceHorse';
 
@@ -46,6 +47,7 @@ export function SessionQueueRows({
   onEditQueuedItem,
   onDeleteQueuedItem,
 }: SessionQueueRowsProps): JSX.Element {
+  const t = useT();
   return (
     <div
       className="no-scrollbar max-h-40 overflow-y-auto px-3 pb-0.5"
@@ -75,7 +77,7 @@ export function SessionQueueRows({
               onTouchStart={(e) => onGripTouchStart(e, i)}
               className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint cursor-grab active:opacity-60"
               style={{ touchAction: 'none' }}
-              aria-label="拖动排序"
+              aria-label={t('dragToReorder')}
             >
               <GripVertical size={13} />
             </button>
@@ -108,7 +110,7 @@ export function SessionQueueRows({
             {steering && (
               <span className="flex shrink-0 items-center gap-1 self-center text-[11px]" style={{ color: 'var(--accent)' }}>
                 <BrandSpinner size={11} color="var(--accent)" />
-                引导中…
+                {t('steering')}
               </span>
             )}
             {q.steering && steerCancelCapable ? (
@@ -116,7 +118,7 @@ export function SessionQueueRows({
                 <button
                   disabled
                   className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint disabled:opacity-40"
-                  aria-label="引导中"
+                  aria-label={t('steeringAria')}
                 >
                   <BrandSpinner size={12} color="var(--accent)" />
                 </button>
@@ -125,7 +127,7 @@ export function SessionQueueRows({
                   disabled={cancellingId !== null}
                   onClick={() => onCancelQueuedItem(q)}
                   className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint active:opacity-60 disabled:opacity-40"
-                  aria-label="撤回引导"
+                  aria-label={t('withdrawSteering')}
                 >
                   <X size={12} />
                 </button>
@@ -135,7 +137,7 @@ export function SessionQueueRows({
                 disabled={steeringId !== null || q.steering}
                 onClick={() => onSteerQueuedItem(q)}
                 className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint active:opacity-60 disabled:opacity-40"
-                aria-label="引导"
+                aria-label={t('steer')}
               >
                 <ArrowUp size={12} className="rotate-45" />
               </button>
@@ -146,14 +148,14 @@ export function SessionQueueRows({
                 <button
                   onClick={() => onEditQueuedItem(q)}
                   className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint active:opacity-60"
-                  aria-label="编辑"
+                  aria-label={t('goalEdit')}
                 >
                   <Pencil size={12} />
                 </button>
                 <button
                   onClick={() => onDeleteQueuedItem(q)}
                   className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint active:opacity-60"
-                  aria-label="删除"
+                  aria-label={t('delete')}
                 >
                   <Trash2 size={12} />
                 </button>

@@ -66,12 +66,13 @@ export function PermissionWaitRow({ title, onOpen }: { title: string; onOpen: ()
 /** 提问记录卡（桌面 QuestionRecord 同构）：头部（图标 + 模型提问 + 状态）+
  *  加粗问题 + 回答行（✓ 选项名 / Other: 原文 / 跳过灰字）。待答点击弹应答卡。 */
 export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage, { kind: 'ask_user' }>; onOpen: () => void }): JSX.Element {
+  const t = useT();
   const answered = msg.answeredOptionId !== undefined;
   const chosen = msg.options.find((o) => o.optionId === msg.answeredOptionId);
   // 多选作答：按选项顺序 join 展示名（缺名的兜底回 id）。
   const chosenMulti =
     msg.answeredOptionIds && msg.answeredOptionIds.length > 0
-      ? msg.answeredOptionIds.map((id) => msg.options.find((o) => o.optionId === id)?.name ?? id).join('、')
+      ? msg.answeredOptionIds.map((id) => msg.options.find((o) => o.optionId === id)?.name ?? id).join(t('punctListSep'))
       : undefined;
   const skipped = !msg.answeredNote && (chosen ? chosen.kind.startsWith('reject') : msg.answeredOptionId === '__cancelled__');
   return (
@@ -85,7 +86,7 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
           <Ic name="messageCircleQuestion" size={13} />
         </span>
         <span className="text-[13px] font-medium" style={{ color: 'var(--ink-soft)' }}>
-          模型提问
+          {t('modelQuestion')}
         </span>
         <span className="ml-auto flex shrink-0 items-center">
           {!answered ? (
@@ -104,8 +105,8 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
       <div className="space-y-1.5 px-3 py-2.5">
         <div className="scroll-quiet max-h-40 overflow-y-auto text-[13px] font-semibold leading-snug break-words [overflow-wrap:anywhere]">{msg.question}</div>
         {!answered ? (
-          <span className="activity-text block w-full text-left text-[13px]" data-text="等待回答">
-            等待回答
+          <span className="activity-text block w-full text-left text-[13px]" data-text={t('awaitingAnswer')}>
+            {t('awaitingAnswer')}
           </span>
         ) : msg.answeredNote ? (
           <div className="scroll-quiet max-h-32 overflow-y-auto text-[13px] leading-snug" style={{ color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}>
@@ -114,7 +115,7 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
           </div>
         ) : skipped ? (
           <div className="text-[13px]" style={{ color: 'var(--ink-faint)' }}>
-            已跳过
+            {t('questionSkipped')}
           </div>
         ) : (
           <div className="flex items-start gap-1.5 text-[13px] leading-snug" style={{ color: 'var(--ink-soft)' }}>
@@ -203,14 +204,13 @@ export function TurnStats({
   const metaRef = useRef<HTMLDivElement>(null);
   const tokensRef = useRef<HTMLDivElement>(null);
   const u = msg.usage;
-  // 上行 token 归一与速率推导已收敛进 `@shared/turnStatsViewModel`（桌面与移动单实现）。
   const { tokenParts, metaParts } = deriveTurnStatsViewModel({
     usage: u,
     durationMs: msg.durationMs,
     outputDurationMs: msg.outputDurationMs,
     apiDurationMs: msg.apiDurationMs,
     stopReason: msg.stopReason,
-    stoppedLabel: '已停止',
+    stoppedLabel: t('stopped'),
     formatDuration: fmtDurationShort,
     allowApproxContext: false,
   });

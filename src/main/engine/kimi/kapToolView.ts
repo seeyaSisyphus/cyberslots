@@ -9,7 +9,7 @@
 import type { PlanEntry, ToolCallContent } from '@shared/types';
 import { cleanGoalObjective } from '@shared/goal';
 import { L } from '../../i18n';
-import { asRecord } from './kapCommon';
+import { kapRecord } from './dialect/wireParse';
 
 type Json = Record<string, unknown>;
 
@@ -43,7 +43,7 @@ export function displaySummary(raw: unknown): string {
   if (raw == null) return '';
   if (typeof raw === 'string') return raw;
   if (typeof raw !== 'object') return String(raw);
-  const d = asRecord(raw);
+  const d = kapRecord(raw);
   if (!d) return '';
   const kind = String(d.kind ?? '');
   return SUMMARY_BY_KIND.get(kind)?.(d) ?? kind;

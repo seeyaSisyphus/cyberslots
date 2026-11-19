@@ -9,7 +9,7 @@ import { CalendarClock, CalendarOff, Image as ImageIcon, ListChecks, MessageSqua
 import { effortLabel, timeAgo } from '@shared/format';
 import { attachmentKindFor, attachmentMimeForFile, MOBILE_DOCUMENT_BASE64_MAX, MOBILE_DOCUMENT_COUNT_DEFAULT, MOBILE_DOCUMENT_SINGLE_MAX_BYTES } from '@shared/mobileAttachmentPolicy';
 import { engineDisplayLabel } from '@shared/types';
-import { useT, useI18nStore } from '../i18n';
+import { translate, useT, useI18nStore } from '../i18n';
 
 import type { CronRun, EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -223,7 +223,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
       }
       setEditing(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败');
+      setError(err instanceof Error ? err.message : t('saveFailed'));
     } finally {
       setSaving(false);
     }
@@ -331,9 +331,9 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
 
       <ConfirmDialog
         open={!!confirm}
-        title={confirm ? (confirm.kind === 'run' ? '立即运行' : t('cronDelete')) : ''}
-        message={confirm ? (confirm.kind === 'run' ? `立即运行「${confirm.task.name}」？` : deleteConfirmMessage(confirm.task, cronRuns, t)) : ''}
-        confirmLabel={confirm?.kind === 'run' ? '立即运行' : undefined}
+        title={confirm ? (t('cronRunNow')) : ''}
+        message={confirm ? (confirm.kind === 'run' ? t('runNowConfirm', { name: confirm.task.name }) : deleteConfirmMessage(confirm.task, cronRuns, t)) : ''}
+        confirmLabel={confirm?.kind === 'run' ? t('cronRunNow') : undefined}
         danger={confirm?.kind === 'delete'}
         onClose={() => setConfirm(null)}
         onConfirm={() => {
@@ -468,7 +468,7 @@ function TaskRow({
             disabled={!!runningRun || archivedPaused}
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition active:scale-95 active:opacity-60 disabled:opacity-30"
             style={{ color: 'var(--ink-faint)' }}
-            aria-label="立即运行"
+            aria-label={t('cronRunNow')}
           >
             <Play size={13} />
           </button>
@@ -476,7 +476,7 @@ function TaskRow({
             onClick={onEdit}
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition active:scale-95 active:opacity-60"
             style={{ color: 'var(--ink-faint)' }}
-            aria-label="编辑"
+            aria-label={t('goalEdit')}
           >
             <Pencil size={13} />
           </button>
@@ -484,7 +484,7 @@ function TaskRow({
             onClick={onDelete}
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition active:scale-95 active:opacity-60"
             style={{ color: 'var(--ink-faint)' }}
-            aria-label="删除"
+            aria-label={t('delete')}
           >
             <Trash2 size={13} />
           </button>
@@ -546,7 +546,7 @@ function TaskRow({
         )}
         {task.workspaceId && (
           <span className="shrink-0 rounded px-1.5 py-0.5" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
-            工作区
+            {t('workspace')}
           </span>
         )}
         {task.cwd && !task.workspaceId && !scoped && (
@@ -556,7 +556,7 @@ function TaskRow({
         )}
         {!!task.attachments?.length && (
           <span className="shrink-0 rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>
-            {task.attachments.length} 附件
+            {t('attachmentsCount', { n: task.attachments.length })}
           </span>
         )}
       </div>
@@ -569,7 +569,7 @@ function TaskRow({
 
       {/* 任务 prompt 预览 */}
       <div className="mt-1.5 line-clamp-2 pl-9 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
-        {task.prompt || '（无 prompt）'}
+        {task.prompt || t('noPrompt')}
       </div>
 
       {/* 最近一次运行摘要（点击开运行详情）；无运行记录的任务回落旧 lastRunAt 行 */}
@@ -612,6 +612,7 @@ function TaskRow({
 }
 
 function NewTaskButton({ onCreate }: { onCreate: () => void }): JSX.Element {
+  const t = useT();
   return (
     <button
       onClick={onCreate}
@@ -619,7 +620,7 @@ function NewTaskButton({ onCreate }: { onCreate: () => void }): JSX.Element {
       style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}
     >
       <Plus size={13} className="self-center" />
-      新建定时任务
+      {t('menuCreateCron')}
     </button>
   );
 }
@@ -648,7 +649,7 @@ function initCronAtts(attachments?: RemoteCronAttachment[]): CronDraftAttachment
     // 缺这层时旧实现恒 `isImage: true` —— 文档会被渲染成破图缩略图。
     const kind = attachmentKindFor(a.mime, a.name);
     const isImage = kind === 'image';
-    const name = a.name || (isImage ? `图片-${idx + 1}` : `附件-${idx + 1}`);
+    const name = a.name || (isImage ? translate('attachmentImageName', { n: idx + 1 }) : translate('attachmentDocName', { n: idx + 1 }));
     return {
       key: `${name}-${idx}-${a.dataBase64.slice(0, 8)}`,
       name,
@@ -817,7 +818,7 @@ function TaskForm({
       return el ? { start: el.selectionStart, end: el.selectionEnd } : null;
     },
     onError: (message) => {
-      showToast(message || '语音识别出错');
+      showToast(message || t('sttError'));
     },
     // 常驻挂载（只靠 open 控显隐）：识别会话随目标选择变化，不做会话切换复位。
     resetOnSessionChange: false,
@@ -1026,11 +1027,11 @@ function TaskForm({
 
   return (
     <div className="space-y-3.5">
-      <Field label="任务名称">
+      <Field label={t('cronName')}>
         <input
           value={task.name}
           onChange={(e) => onChange({ ...task, name: e.target.value })}
-          placeholder="例如：每天早晨提醒"
+          placeholder={t('taskNamePlaceholder')}
           className="w-full rounded-lg border px-2.5 py-2 text-[13px] outline-none"
           style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
         />
@@ -1231,7 +1232,7 @@ function TaskForm({
 
       {!bound && (
         <>
-          <Field label="引擎">
+          <Field label={t('engine')}>
             <EnginePicker
               engines={engines}
               engineId={task.engine}
@@ -1287,17 +1288,17 @@ function TaskForm({
             )}
           </Field>
 
-          <Field label="运行位置">
+          <Field label={t('runLocationLabel')}>
             <MobileSelect
-              title="选择运行位置"
+              title={t('selectRunLocation')}
               value={targetMode === 'workspace' ? (task.workspaceId ?? '') : targetMode === 'custom' ? '__custom__' : ''}
               options={[
-                { value: '', label: '无' },
+                { value: '', label: t('noneOption') },
                 ...workspaces.map((w) => ({ value: w.id, label: w.name })),
-                { value: '__custom__', label: '自定义目录' },
+                { value: '__custom__', label: t('customDir') },
               ]}
               onChange={(val) => selectTarget(val)}
-              placeholder="无"
+              placeholder={t('noneOption')}
               className="w-full"
             />
             {targetMode === 'custom' && (
@@ -1315,7 +1316,7 @@ function TaskForm({
                   className="shrink-0 rounded-lg border px-3 py-2 text-[12px]"
                   style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)' }}
                 >
-                  浏览
+                  {t('browse')}
                 </button>
               </div>
             )}
@@ -1323,7 +1324,7 @@ function TaskForm({
         </>
       )}
 
-      <Field label="触发计划">
+      <Field label={t('triggerPlanLabel')}>
         <div className="mb-1.5 flex gap-1">
           {(['repeat', 'once', 'manual'] as const).map((k) => (
             <button
@@ -1364,7 +1365,7 @@ function TaskForm({
         )}
       </Field>
 
-      <Field label="Prompt · 附件">
+      <Field label={t('promptAttachmentsLabel')}>
         <VoiceInputOverlay
           active={sttActive}
           ready={sttReady}
@@ -1393,7 +1394,7 @@ function TaskForm({
                     onClick={() => removeAtt(a.key)}
                     className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full text-[10px] text-white"
                     style={{ background: 'var(--err)' }}
-                    aria-label="移除图片"
+                    aria-label={t('removeImage')}
                   >
                     <X size={10} />
                   </button>
@@ -1427,7 +1428,7 @@ function TaskForm({
             onKeyUp={(e) => recordSelection(e.currentTarget)}
             onPaste={onPasteImages}
             rows={4}
-            placeholder="到点后发送给对话/新建会话的提示词…（支持粘贴图片）"
+            placeholder={t('promptPlaceholder')}
             className="no-scrollbar w-full resize-y bg-transparent px-3.5 pt-2.5 text-[13px] outline-none"
             style={{ color: 'var(--ink)' }}
           />
@@ -1451,7 +1452,7 @@ function TaskForm({
               >
                 <Paperclip size={14} />
               </button>
-              <span className="ml-0.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>支持图片 / 文档</span>
+              <span className="ml-0.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>{t('supportsImagesDocs')}</span>
             </div>
             {settings?.stt?.enabled !== false && (
               <button
@@ -1484,7 +1485,7 @@ function TaskForm({
 
       <div className="flex items-center justify-end gap-2 pt-1">
         <button onClick={handleCancel} disabled={saving} className="rounded-lg border px-4 py-1.5 text-[12px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)', opacity: saving ? 0.5 : 1 }}>
-          取消
+          {t('cancel')}
         </button>
         <button
           onClick={handleSubmit}
@@ -1493,7 +1494,7 @@ function TaskForm({
           style={{ background: 'var(--accent)', opacity: canSave ? 1 : 0.5 }}
         >
           {saving && <BrandSpinner size={12} color="#fff" />}
-          保存
+          {t('save')}
         </button>
       </div>
 

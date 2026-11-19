@@ -9,7 +9,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { createPortal } from 'react-dom';
 import { Activity, ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpFromLine, Coins, LayoutGrid, MessageCircle, RefreshCw, Sparkles, Zap } from 'lucide-react';
 
-import type { OmpAccountQuota, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, UsageStatsResult } from '../rpc/protocol';
+import type { OmpAccountQuota, OmpQuotaWindow, ProviderQuotaInfo, UsageStatsResult } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -23,14 +23,21 @@ import {
   antigravityQuotaTone,
   antigravityUsageAccountErrors,
   groupOmpQuotaWindows,
+  isAntigravityAccountSlot,
   isOmpWeeklyWindow,
   ompAccountStatusTone,
   ompChannelMinPercent,
   ompChannelShortName,
   ompWindowPercent,
   type AntigravityAccountPoolSnapshot,
+  type AntigravityAccountSlotId,
 } from '@shared/antigravity';
-import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
+import {
+  readAntigravityPoolCache,
+  subscribeAntigravityPoolCache,
+  writeAntigravityPoolCache,
+} from '@shared/antigravityPoolCache';
+import { countdown, fmtCost, fmtInt, fmtShort, timeAgo } from '@shared/format';
 import { formatTrendTickLabel, sameDay } from '@shared/dates';
 import { engineDisplayLabel, filterKnownEngineIds } from '@shared/types';
 import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
@@ -233,9 +240,11 @@ export default function UsageStatsTab(): JSX.Element {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [quotas, setQuotas] = useState<ProviderQuotaInfo[] | undefined>(undefined);
-  const [omp, setOmp] = useState<OmpQuota | undefined>(undefined);
-  const [antigravityPool, setAntigravityPool] = useState<AntigravityAccountPoolSnapshot | undefined>(undefined);
+  const [antigravityPool, setAntigravityPool] = useState<AntigravityAccountPoolSnapshot | undefined>(() =>
+    readAntigravityPoolCache(client.call),
+  );
   const [antigravityRefreshing, setAntigravityRefreshing] = useState(false);
+  const [antigravityRefreshingSlot, setAntigravityRefreshingSlot] = useState<AntigravityAccountSlotId | undefined>(undefined);
   const [antigravityError, setAntigravityError] = useState<string | undefined>(undefined);
   const [sort, setSort] = useState<ModelSortState>(() => loadSavedModelSort());
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
@@ -277,10 +286,12 @@ export default function UsageStatsTab(): JSX.Element {
       .call<ProviderQuotaInfo[]>('usage.providerQuota', {}, 20_000)
       .then(setQuotas)
       .catch(() => setQuotas([]));
-    void client
-      .call<OmpQuota>('usage.ompQuota', {}, 20_000)
-      .then(setOmp)
-      .catch(() => setOmp({ ok: false, accounts: [], queriedAt: Date.now() }));
+  }, []);
+
+  useEffect(() => {
+    const cached = readAntigravityPoolCache(client.call);
+    if (cached) setAntigravityPool(cached);
+    return subscribeAntigravityPoolCache(client.call, setAntigravityPool);
   }, []);
 
   // Antigravity 账号池走独立的 `antigravity.accounts`：与统计/其他套餐余量互不牵连。
@@ -291,9 +302,26 @@ export default function UsageStatsTab(): JSX.Element {
     setAntigravityError(undefined);
     void client
       .call<AntigravityAccountPoolSnapshot>('antigravity.accounts', { refresh }, 60_000)
-      .then((snapshot) => setAntigravityPool(snapshot))
+      .then((snapshot) => {
+        setAntigravityPool(writeAntigravityPoolCache(client.call, snapshot));
+      })
       .catch((cause: unknown) => setAntigravityError(cause instanceof Error ? cause.message : String(cause)))
       .finally(() => setAntigravityRefreshing(false));
+  }, [antigravityEnabled, connState]);
+
+  const refreshAntigravitySlot = useCallback((slot: AntigravityAccountSlotId): void => {
+    if (!antigravityEnabled || connState !== 'ready') return;
+    setAntigravityRefreshingSlot(slot);
+    setAntigravityError(undefined);
+    void client
+      .call<AntigravityAccountPoolSnapshot>('antigravity.accountRefresh', { slot }, 60_000)
+      .then((snapshot) => {
+        setAntigravityPool(writeAntigravityPoolCache(client.call, snapshot));
+      })
+      .catch((cause: unknown) => setAntigravityError(cause instanceof Error ? cause.message : String(cause)))
+      .finally(() => {
+        setAntigravityRefreshingSlot((cur) => (cur === slot ? undefined : cur));
+      });
   }, [antigravityEnabled, connState]);
 
   useEffect(() => {
@@ -319,7 +347,9 @@ export default function UsageStatsTab(): JSX.Element {
       void client
         .call<AntigravityAccountPoolSnapshot>('antigravity.accounts', { refresh: false }, 60_000)
         .then((snapshot) => {
-          if (!cancelled) setAntigravityPool(snapshot);
+          if (!cancelled) {
+            setAntigravityPool(writeAntigravityPoolCache(client.call, snapshot));
+          }
         })
         .catch(() => undefined);
     }, 1500);
@@ -353,6 +383,8 @@ export default function UsageStatsTab(): JSX.Element {
   );
   // 有真实 quota 的账号才出卡；初次失败且没有快照时仍给一张带错误信息的卡，但跳过未登录/已退出槽位。
   const antigravityAccountErrors = antigravityUsageAccountErrors(antigravityPool);
+  const antigravityBatchRefreshing =
+    antigravityPool?.refreshing === true && antigravityPool.refreshingScope !== 'single';
   const showAntigravity = (antigravityQuota?.accounts.length ?? 0) > 0 || antigravityError !== undefined || antigravityAccountErrors.length > 0;
   const chipCls = (on: boolean): React.CSSProperties => ({
     border: `1px solid ${on ? 'var(--accent)' : 'var(--line)'}`,
@@ -565,21 +597,7 @@ export default function UsageStatsTab(): JSX.Element {
             </div>
           )}
 
-          {/* Oh My Pi 账号额度 */}
-          {omp?.ok && omp.accounts.length > 0 && (
-            <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
-              <h2 className="mb-2 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>Oh My Pi</h2>
-              <div
-                className="divide-y divide-[color-mix(in_srgb,var(--line)_45%,transparent)] overflow-hidden rounded-xl"
-                style={{ background: 'var(--bg-input)' }}
-              >
-                {omp.accounts.map((acc, i) => (
-                  <OmpAccountRow key={acc.label ?? acc.email ?? i} account={acc} lang={lang} />
-                ))}
-              </div>
-            </div>
-          )}
-          {/* Antigravity 账号池额度 — 与 Oh My Pi 同构，三通道分组 */}
+          {/* Antigravity 账号池额度（唯一官方 agy 通道；已切断 omp google-antigravity 旁路） */}
           {showAntigravity && (
             <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
               <div className="mb-2 flex items-center justify-between">
@@ -587,14 +605,14 @@ export default function UsageStatsTab(): JSX.Element {
                 <button
                   type="button"
                   aria-label={t('antigravityRefreshQuotas')}
-                  disabled={antigravityRefreshing || antigravityPool?.refreshing === true || connState !== 'ready'}
+                  disabled={antigravityRefreshing || antigravityBatchRefreshing || connState !== 'ready'}
                   onClick={() => {
                     haptics.impact('light');
                     loadAntigravity(true);
                   }}
                   className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ink-faint)] transition active:scale-95 active:bg-[var(--bg-hover)] disabled:opacity-40"
                 >
-                  {antigravityRefreshing || antigravityPool?.refreshing === true ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={13} />}
+                  {antigravityRefreshing || antigravityBatchRefreshing ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={13} />}
                 </button>
               </div>
               {antigravityError && (
@@ -605,7 +623,7 @@ export default function UsageStatsTab(): JSX.Element {
               )}
               {antigravityAccountErrors.length > 0 && (
                 <div role="alert" className="mb-2 text-[11px]" style={{ color: 'var(--err)' }}>
-                  {antigravityAccountErrors.map((account) => `${antigravitySlotLabel(account.slot)} · ${account.error}`).join('；')}
+                  {antigravityAccountErrors.map((account) => `${antigravitySlotLabel(account.slot)} · ${account.error}`).join(t('punctSemicolon'))}
                 </div>
               )}
               {antigravityQuota && antigravityQuota.accounts.length > 0 && (
@@ -614,7 +632,15 @@ export default function UsageStatsTab(): JSX.Element {
                   style={{ background: 'var(--bg-input)' }}
                 >
                   {antigravityQuota.accounts.map((account, i) => (
-                    <OmpAccountRow key={account.label ?? account.email ?? i} account={account} lang={lang} />
+                    <OmpAccountRow
+                      key={account.label ?? account.email ?? i}
+                      account={account}
+                      lang={lang}
+                      refreshingSlot={antigravityRefreshingSlot}
+                      onRefreshSlot={(slot) => {
+                        if (isAntigravityAccountSlot(slot)) refreshAntigravitySlot(slot);
+                      }}
+                    />
                   ))}
                 </div>
               )}
@@ -732,8 +758,19 @@ function mobileWindowLabel(w: OmpQuotaWindow, lang: string): string {
   return w.windowLabel || w.windowId;
 }
 
-export function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lang: string }): JSX.Element {
+export function OmpAccountRow({
+  account,
+  lang,
+  refreshingSlot,
+  onRefreshSlot,
+}: {
+  account: OmpAccountQuota;
+  lang: string;
+  refreshingSlot?: number;
+  onRefreshSlot?: (slot: number) => void;
+}): JSX.Element {
   const loc = lang === 'zh' ? 'zh' : 'en';
+  const t = useT();
   const groups = groupOmpQuotaWindows(account.windows);
   const title = account.label ?? account.email;
   const statusTone = ompAccountStatusTone(account.windows);
@@ -767,17 +804,40 @@ export function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lan
   const gridCols = hasAnyCd
     ? (lang === 'zh' ? 'grid-cols-[1fr_auto_auto_minmax(60px,auto)]' : 'grid-cols-[1fr_auto_auto_minmax(44px,auto)]')
     : 'grid-cols-[1fr_auto_auto]';
+  const isRefreshingSlot = account.refreshing === true || (account.slot !== undefined && refreshingSlot === account.slot);
+  const canRefreshSlot = onRefreshSlot !== undefined && account.slot !== undefined;
 
   return (
     <div className="px-3 py-3 text-[11.5px]" style={{ background: 'var(--bg-input)' }}>
-      {title && (
+      {(title || account.stale || canRefreshSlot || statusColor) && (
         <div className="mb-2.5 flex items-center justify-between gap-2">
-          <span className="truncate text-[12.5px] font-semibold leading-snug" style={{ color: 'var(--ink)' }}>
-            {title}
+          <span className="min-w-0 truncate text-[12.5px] font-semibold leading-snug" style={{ color: 'var(--ink)' }}>
+            {title ?? '—'}
           </span>
-          {statusColor && (
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: statusColor }} />
-          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {account.stale && account.queriedAt ? (
+              <span data-account-stale className="text-[10px]" style={{ color: 'var(--ink-faint)' }}>
+                {t('antigravityQuotaStale', { time: timeAgo(account.queriedAt, lang) })}
+              </span>
+            ) : null}
+            {canRefreshSlot && (
+              <button
+                type="button"
+                aria-label={t('antigravityRefreshAccount')}
+                disabled={isRefreshingSlot}
+                onClick={() => {
+                  haptics.impact('light');
+                  onRefreshSlot!(account.slot!);
+                }}
+                className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-faint)] transition active:scale-90 active:bg-[var(--bg-hover)] disabled:opacity-40"
+              >
+                {isRefreshingSlot ? <BrandSpinner size={11} color="var(--accent)" /> : <RefreshCw size={12} />}
+              </button>
+            )}
+            {statusColor && (
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: statusColor }} />
+            )}
+          </div>
         </div>
       )}
       <div className={`grid ${gridCols} items-baseline gap-x-2.5 gap-y-0.5 tabular-nums`}>

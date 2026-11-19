@@ -18,7 +18,11 @@ import type { EngineId } from '@shared/types';
 import type { DshCatalogService } from './dsh/DshCatalog';
 import { getPiCatalog } from './pi/piCatalog';
 import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
-import { resolveClaudeActualModelId, resolveClaudeCustomModelId } from './claude/resolveClaude';
+import {
+  readClaudeAliasModelMap,
+  resolveClaudeActualModelId,
+  resolveClaudeCustomModelId,
+} from './claude/resolveClaude';
 import { claudeModelWindows } from './claude/modelWindows';
 import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
 
@@ -211,6 +215,85 @@ export async function resolveModelContextWindow(
     return await MODEL_CONTEXT_WINDOW_RESOLVERS[source](modelId, deps);
   } catch (err) {
     log.warn('session', 'model context window resolve failed', { engine, modelId }, err instanceof Error ? err : undefined);
+    return undefined;
+  }
+}
+
+function maxCatalogWindow<T>(
+  models: readonly T[] | undefined,
+  getSlug: (m: T) => string,
+  getWindow: (m: T) => number | undefined,
+  hiddenSlugs?: ReadonlySet<string>,
+): number | undefined {
+  if (!models?.length) return undefined;
+  let max: number | undefined;
+  for (const m of models) {
+    if (hiddenSlugs?.size && hiddenSlugs.has(getSlug(m))) continue;
+    const w = getWindow(m);
+    if (typeof w === 'number' && Number.isFinite(w) && w > 0 && (max === undefined || w > max)) {
+      max = w;
+    }
+  }
+  return max;
+}
+
+const MODEL_MAX_CONTEXT_WINDOW_RESOLVERS: Record<
+  EngineModelCatalogSource,
+  (deps: ModelContextWindowDeps, hiddenSlugs?: ReadonlySet<string>) => Promise<number | undefined>
+> = {
+  'kimi-catalog': async (_deps, hidden) => {
+    const snap = await readKimiConfigAsync();
+    const all = snap.providers.flatMap((p) => p.models);
+    return maxCatalogWindow(all, (m) => m.alias, (m) => m.maxContextSize, hidden);
+  },
+  'codex-config': async (_deps, hidden) => {
+    const snap = await readCodexConfigAsync();
+    return maxCatalogWindow(snap.catalogModels, (m) => m.slug, (m) => m.contextWindow, hidden);
+  },
+  'omp-catalog': async (_deps, hidden) => {
+    const catalog = await fetchOmpCatalogCached(false);
+    return maxCatalogWindow(catalog?.models, (m) => m.slug, (m) => m.contextWindow, hidden);
+  },
+  'opencode-catalog': async (deps, hidden) => {
+    const catalog = await deps.opencodeHost?.getCatalog(false);
+    return maxCatalogWindow(catalog?.models, (m) => m.slug, (m) => m.contextWindow, hidden);
+  },
+  'dsh-catalog': async (deps, hidden) => {
+    const catalog = await deps.dshCatalog?.get(false);
+    return maxCatalogWindow(catalog?.models, (m) => m.slug, (m) => m.contextWindow, hidden);
+  },
+  'pi-probe': async (_deps, hidden) => {
+    const catalog = getPiCatalog();
+    return maxCatalogWindow(catalog?.models, (m) => m.slug, (m) => m.contextWindow, hidden);
+  },
+  'claude-aliases': async (_deps, hidden) => {
+    const map = readClaudeAliasModelMap();
+    const windows = claudeModelWindows();
+    let max: number | undefined;
+    for (const [slug, entry] of Object.entries(map)) {
+      if (hidden?.size && hidden.has(slug)) continue;
+      const w = windows.lookup(entry.actualId);
+      if (w && w > 0 && (max === undefined || w > max)) max = w;
+    }
+    return max;
+  },
+  'antigravity-probe': async () => undefined,
+};
+
+/** 解析目标引擎目录中可用的**最大**上下文窗口（排除用户在设置中隐藏的模型），
+ *  供原生超窗交接判据判断「切过去后是否真的存在更大窗口模型可换」（契约 469）。 */
+export async function resolveMaxEngineContextWindow(
+  engine: EngineId | undefined,
+  deps: ModelContextWindowDeps,
+  hiddenSlugs?: ReadonlySet<string>,
+): Promise<number | undefined> {
+  if (!engine) return undefined;
+  const source = engineManifest(engine)?.modelCatalogSource;
+  if (!source) return undefined;
+  try {
+    return await MODEL_MAX_CONTEXT_WINDOW_RESOLVERS[source](deps, hiddenSlugs);
+  } catch (err) {
+    log.warn('session', 'max model context window resolve failed', { engine }, err instanceof Error ? err : undefined);
     return undefined;
   }
 }

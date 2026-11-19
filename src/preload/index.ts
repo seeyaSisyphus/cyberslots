@@ -10,6 +10,7 @@ import { IPC } from '@shared/ipc';
 import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateProgress, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, QueuedMessage, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
+import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import type { XAgentTaskPublicView } from '@shared/xagent';
@@ -122,6 +123,8 @@ const api: CyberSlotsApi = {
   sessionGoalSet: (sessionId, objective, attachments, userMessageId) => ipcRenderer.invoke(IPC.sessionGoalSet, sessionId, objective, attachments, userMessageId),
   sessionGoalControl: (sessionId, action) => ipcRenderer.invoke(IPC.sessionGoalControl, sessionId, action),
   sessionSetSwarm: (sessionId, active) => ipcRenderer.invoke(IPC.sessionSetSwarm, sessionId, active),
+  sessionSwarmSnapshot: (sessionId) => ipcRenderer.invoke(IPC.sessionSwarmSnapshot, sessionId),
+  sessionSwarmBoard: (sessionId) => ipcRenderer.invoke(IPC.sessionSwarmBoard, sessionId),
   sessionSetTower: (sessionId, active, base) => ipcRenderer.invoke(IPC.sessionSetTower, sessionId, active, base),
   sessionTowerSnapshot: (sessionId) => ipcRenderer.invoke(IPC.sessionTowerSnapshot, sessionId),
   sessionTowerBranches: (sessionId) => ipcRenderer.invoke(IPC.sessionTowerBranches, sessionId),
@@ -213,7 +216,13 @@ const api: CyberSlotsApi = {
   dshCatalogGet: (force) => ipcRenderer.invoke(IPC.dshCatalogGet, force),
   piCatalogGet: (force) => ipcRenderer.invoke(IPC.piCatalogGet, force),
   antigravityCatalogGet: (force, slot) => ipcRenderer.invoke(IPC.antigravityCatalogGet, force, slot),
-  antigravityAccountsGet: (refresh) => ipcRenderer.invoke(IPC.antigravityAccountsGet, refresh),
+  antigravityAccountsGet: (refresh, prioritySlot) => ipcRenderer.invoke(IPC.antigravityAccountsGet, refresh, prioritySlot),
+  antigravityAccountRefresh: (slot) => ipcRenderer.invoke(IPC.antigravityAccountRefresh, slot),
+  onAntigravityAccountsUpdated: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, snapshot: AntigravityAccountPoolSnapshot): void => listener(snapshot);
+    ipcRenderer.on(IPC.antigravityAccountsUpdated, wrapped);
+    return () => ipcRenderer.removeListener(IPC.antigravityAccountsUpdated, wrapped);
+  },
   antigravityAccountAdd: () => ipcRenderer.invoke(IPC.antigravityAccountAdd),
   antigravityAccountRemove: (slot) => ipcRenderer.invoke(IPC.antigravityAccountRemove, slot),
   antigravityAccountSelect: (slot) => ipcRenderer.invoke(IPC.antigravityAccountSelect, slot),

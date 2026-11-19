@@ -10,6 +10,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import RaceLane from './RaceLane';
+import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 
@@ -274,17 +275,31 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     useChatStore.setState((state) => ({
       ui: {
         ...state.ui,
-        'sess-builder': { ...state.ui['sess-builder']!, bgPending: undefined },
+        'sess-builder': {
+          ...state.ui['sess-builder']!,
+          bgPending: undefined,
+          turnStartedAt: undefined,
+          messages: [
+            { kind: 'user', id: 'u1', turnId: 1, text: '反驳对手方案', createdAt: Date.now() - 42_000 },
+            { kind: 'text', id: 'a1', turnId: 1, text: '反驳正文', createdAt: Date.now() - 10_000, streaming: false },
+            { kind: 'turn_end', id: 'te1', turnId: 1, stopReason: 'end_turn', createdAt: Date.now() - 5_000 },
+          ],
+        },
       },
     }));
     useRaceStore.setState({
       races: {
-        r1: {
-          id: 'r1',
-          stage: 'building',
-          sessions: { builder: 'sess-builder' },
-          bgDrainSessions: ['sess-builder'],
-        } as never,
+        r1: makeTestRaceViewModel(
+          {
+            id: 'r1',
+            stage: 'building',
+            sessions: { builder: 'sess-builder' },
+            bgDrainSessions: ['sess-builder'],
+            roleAt: { builder: Date.now() - 95_000 },
+          },
+          {},
+          { sessionStatuses: { builder: 'idle' } },
+        ),
       },
     });
     await act(async () => {
@@ -302,6 +317,8 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     });
     expect(container.textContent).toContain('进行中');
     expect(container.textContent).not.toContain('已停止');
+    // 前台子回合已落 turn_end 且 turnStartedAt 已清空时，仍按 roleAt 显示本阶段角色用时（1m 35s），不断表
+    expect(container.textContent).toMatch(/1m 3[45]s/);
 
     useRaceStore.setState({ races: {} });
   });
@@ -344,7 +361,7 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     expect(sub?.previousElementSibling?.textContent).toContain('选手 C');
   });
 
-  it('长/多行赛马指令在泳道内默认折叠为单行摘要，点击可展开并可再收起', async () => {
+  it('赛马泳道直接渲染标准提问气泡（不再套单行缩略折叠条，避免双层折叠）', async () => {
     const prevUi = useChatStore.getState().ui['sess-builder']!;
     useChatStore.setState({
       ui: {
@@ -369,23 +386,10 @@ describe('RaceLane · 泳道内容区底部留白', () => {
       root.render(<RaceLane title="选手 B" subtitle="Kimi" badge="B" sessionId="sess-builder" running fill />);
     });
 
-    const toggle = container.querySelector('[data-testid="race-prompt-collapsed"]') as HTMLButtonElement | null;
-    expect(toggle).not.toBeNull();
-    expect(toggle?.textContent).toContain('【只读约束】本轮只做分析与规划。');
-    expect(container.textContent).not.toContain('第二行详细要求正文内容_EXPANDED_DETAIL');
-    expect(container.textContent).toContain('开始分析');
-
-    await act(async () => {
-      toggle?.click();
-    });
     expect(container.querySelector('[data-testid="race-prompt-collapsed"]')).toBeNull();
+    expect(container.textContent).toContain('【只读约束】本轮只做分析与规划。');
     expect(container.textContent).toContain('第二行详细要求正文内容_EXPANDED_DETAIL');
-
-    const collapseBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('收起'));
-    expect(collapseBtn).not.toBeNull();
-    await act(async () => {
-      collapseBtn?.click();
-    });
-    expect(container.querySelector('[data-testid="race-prompt-collapsed"]')).not.toBeNull();
+    expect(container.textContent).toContain('开始分析');
+    expect(Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('收起'))).toBeUndefined();
   });
 });

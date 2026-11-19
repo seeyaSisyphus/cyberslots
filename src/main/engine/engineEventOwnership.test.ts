@@ -134,6 +134,7 @@ const OWNERSHIP: Readonly<Record<string, Ownership>> = {
   'session.dispatching': 'host',
   'session.noteAppended': 'host',
   'session.shadowRefusal': 'host',
+  'swarm.snapshot': 'host',
   'tower.snapshot': 'host',
   // 宿主侧的自动重试编排（SessionManager 决定退避与重投，不是引擎协议帧）。
   'turn.retry.cancelled': 'host',
@@ -184,7 +185,7 @@ describe('契约 487 · EngineEvent 三层归属登记', () => {
   it('★ EngineEvent 已按三层拆为互斥子联合并在 types.ts 复合（不换总线）', () => {
     const { engine, host, product } = unionKindsByLayer();
     expect(engine.length).toBe(30);
-    expect(host.length).toBe(15);
+    expect(host.length).toBe(16);
     expect(product.length).toBe(6);
 
     // 三个子联合互不相交，且每一层成员与 OWNERSHIP 登记一致

@@ -75,6 +75,15 @@ export const DESKTOP_RAIL_ALIGNMENT: RailAlignmentSpec[] = [
     note: '塔：TowerGlyph 类别图标；展开是看板分区，分区内部不走 RailRow',
   },
   {
+    file: 'SwarmRail.tsx',
+    headerRows: 1,
+    interactive: true,
+    subRows: false,
+    dismissible: true,
+    trail: 'chevron',
+    note: 'Swarm：Network 类别图标；展开是计划/成员/消息板摘要分区，分区内部不走 RailRow',
+  },
+  {
     file: 'ShadowGitRail.tsx',
     headerRows: 1,
     interactive: true,

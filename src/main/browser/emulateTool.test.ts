@@ -169,4 +169,19 @@ describe("emulateTool — execution", () => {
     expect(applyBuiltinBackgroundViewport).toHaveBeenCalledWith("s1", ref, page);
     expect(cdpCalls.some((c) => c.method === "Emulation.clearDeviceMetricsOverride")).toBe(false);
   });
+
+  it("emulateFocus 发送 Emulation.setFocusEmulationEnabled 并记录到 state", async () => {
+    const ref = makeRef();
+    const { host, page, cdpCalls } = harness();
+    expect(validateEmulateArgs({ emulateFocus: "yes" })).toContain("布尔");
+    expect(validateEmulateArgs({ emulateFocus: true })).toBeUndefined();
+    expect(summarizeEmulateArgs({ emulateFocus: true })).toContain("focus=true");
+
+    await runEmulateTool(host, "s1", ref, page, { emulateFocus: true });
+    expect(cdpCalls).toContainEqual({
+      method: "Emulation.setFocusEmulationEnabled",
+      params: { enabled: true },
+    });
+    expect(ref.emulation?.emulateFocus).toBe(true);
+  });
 });

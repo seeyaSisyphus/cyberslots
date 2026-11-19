@@ -199,6 +199,7 @@ export function sanitizeBrowserUseSettings(
     devtoolsWhitelist?: unknown;
     agentTabs?: unknown;
     devtoolsReadPolicy?: unknown;
+    toolProfile?: unknown;
   };
   const legacyEnabled = typeof legacy.browserUse === 'boolean' ? legacy.browserUse : undefined;
   const mode = s.mode === 'everyday' ? 'everyday' : s.mode === 'builtin' ? 'builtin' : s.mode === 'managed' ? 'managed'
@@ -207,6 +208,9 @@ export function sanitizeBrowserUseSettings(
     : typeof legacy.browserUseWarmStart === 'boolean' ? legacy.browserUseWarmStart : defaults.warmStart;
   const navRaw = Array.isArray(s.navWhitelist) ? s.navWhitelist : legacy.browserNavWhitelist;
   const devtoolsRaw = Array.isArray(s.devtoolsWhitelist) ? s.devtoolsWhitelist : [];
+  const toolProfile = s.toolProfile === 'full' || s.toolProfile === 'core' || s.toolProfile === 'testing'
+    ? s.toolProfile
+    : defaults.toolProfile;
   return {
     enabled: typeof s.enabled === 'boolean' ? s.enabled : legacyEnabled ?? defaults.enabled,
     mode,
@@ -219,6 +223,7 @@ export function sanitizeBrowserUseSettings(
       .map((x) => x.trim().toLowerCase()),
     agentTabs: typeof s.agentTabs === 'boolean' ? s.agentTabs : defaults.agentTabs,
     devtoolsReadPolicy: s.devtoolsReadPolicy === 'session' || s.devtoolsReadPolicy === 'off' ? s.devtoolsReadPolicy : defaults.devtoolsReadPolicy,
+    ...(toolProfile ? { toolProfile } : {}),
   };
 }
 

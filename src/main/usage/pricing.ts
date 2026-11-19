@@ -168,6 +168,7 @@ const BUILTIN_PRICING: PricingEntry[] = [
   { model: 'gpt-5.4', input: 2.5, output: 15, cacheRead: 0.25 },
   { model: 'gpt-5', input: 1.25, output: 10, cacheRead: 0.125 },
   // Google Gemini
+  { model: 'gemini-4-carbon', input: 2, output: 10, cacheRead: 0.1 },
   { model: 'gemini-3.1-pro', input: 2, output: 12, cacheRead: 0.2 },
   { model: 'gemini-3-pro', input: 2, output: 12, cacheRead: 0.2 },
   { model: 'gemini-3.6-flash', input: 1.5, output: 7.5, cacheRead: 0.15 },
@@ -206,6 +207,7 @@ function queryVariants(model: string): string[] {
   for (const v of [...out]) {
     if (v === 'k3' || v.startsWith('k3-')) out.push(`kimi-${v}`);
     if (v === 'kimi-k3' || v.startsWith('kimi-k3-')) out.push(v.slice('kimi-'.length));
+    if (v === 'gemini-pro-orchestrator') out.push('gemini-4-carbon');
   }
   return [...new Set(out)];
 }
@@ -423,6 +425,8 @@ let cacheUsable = false;
 let lastRefreshError: string | undefined;
 /** 已登记过补价刷新的模型 key（本进程内每模型一次，防读路径把网络放大成风暴）。 */
 const unpricedAttempted = new Set<string>();
+/** 已记录 `pricing.unmatched` 告警的 `(engine, model)` → 上次告警时间（共用 6h 冷却）。 */
+const unmatchedWarnAt = new Map<string, number>();
 /** 上次补价刷新时刻（ms）：全局冷却，多模型同时未命中只拉一次。 */
 let lastUnpricedRefreshAt = 0;
 
@@ -622,6 +626,29 @@ export function requestPricingRefreshFor(model: string): void {
   void refreshModelPricing(file, { force: true });
 }
 
+/** 记录未命中费率表的实际用量样本（按 engine+model 6h 去重告警），并联动触发补价刷新。
+ *  只应在聚合/结算消费侧调用，禁止放进底层 lookupModelPricing 防读风暴。 */
+export function noteUnpricedModelUsage(
+  model: string,
+  opts?: { engine?: string; surface?: string },
+): void {
+  const normalized = stripModelVariantSuffix(model).trim().toLowerCase();
+  if (!normalized || normalized === 'unknown') return;
+  const engineKey = (opts?.engine ?? '').trim().toLowerCase();
+  const warnKey = `${engineKey}\u0000${normalized}`;
+  const now = Date.now();
+  const prev = unmatchedWarnAt.get(warnKey);
+  if (prev === undefined || now - prev >= UNPRICED_REFRESH_COOLDOWN_MS) {
+    unmatchedWarnAt.set(warnKey, now);
+    log.warn('usage', 'pricing.unmatched', {
+      model: normalized,
+      ...(opts?.engine ? { engine: opts.engine } : {}),
+      ...(opts?.surface ? { surface: opts.surface } : {}),
+    });
+  }
+  requestPricingRefreshFor(model);
+}
+
 /** 仅测试用：清空刷新运行态（缓存路径/在线表状态/失败摘要/补价登记与冷却），
  *  避免用例之间互相串味（缓存路径一旦登记，读路径就会真的发起网络）。 */
 export function resetPricingRuntimeForTest(): void {
@@ -630,6 +657,7 @@ export function resetPricingRuntimeForTest(): void {
   cacheUsable = false;
   lastRefreshError = undefined;
   unpricedAttempted.clear();
+  unmatchedWarnAt.clear();
   lastUnpricedRefreshAt = 0;
 }
 

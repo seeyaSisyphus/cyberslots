@@ -66,6 +66,7 @@ export const CLAUDE_MANIFEST = {
   hidesApproxTokens: false,
   glyphScale: 0.814,
   defaultCliChannel: 'npm',
+  overflowCompactSupported: false,
   cwdBoundResume: false,
   hydratesRemoteCatalog: false,
   hydratesThinkingFallback: false,

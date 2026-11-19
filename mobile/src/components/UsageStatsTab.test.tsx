@@ -298,24 +298,9 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
       byEngine: [],
     };
 
-    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+    const spy = vi.spyOn(client, 'call').mockImplementation(async (method) => {
       if (method === 'usage.stats') return mockUsageStats;
       if (method === 'usage.providerQuota') return [];
-      if (method === 'usage.ompQuota') {
-        return {
-          ok: true,
-          queriedAt: Date.now(),
-          accounts: [
-            {
-              email: 'test-google@example.com',
-              windows: [
-                { family: 'claude', windowId: 'daily', windowLabel: 'Daily', remainingFraction: 1, resetsAt: Date.now() + 3600000, status: 'ok' },
-                { family: 'gemini', windowId: 'daily', windowLabel: 'Daily', remainingFraction: 0.79, resetsAt: Date.now() + 7200000, status: 'ok' },
-              ],
-            },
-          ],
-        };
-      }
       if (method === 'antigravity.accounts') return emptyAntigravityPool();
       return null;
     });
@@ -328,12 +313,8 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
       root.render(<UsageStatsTab />);
     });
 
-    expect(host.textContent).toContain('Oh My Pi');
-    expect(host.textContent).toContain('test-google@example.com');
-    expect(host.textContent).toContain('Claude');
-    expect(host.textContent).toContain('Gemini');
-    expect(host.textContent).toContain('100%');
-    expect(host.textContent).toContain('79%');
+    expect(spy.mock.calls.some(([method]) => method === 'usage.ompQuota')).toBe(false);
+    expect(host.textContent).not.toContain('Oh My Pi');
 
     await act(async () => root.unmount());
     host.remove();
@@ -499,8 +480,8 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
     });
 
     const headings = Array.from(host.querySelectorAll('h2')).map((h) => h.textContent?.trim());
-    // 验证标题顺序：模型聚合 -> 套餐余量 -> Oh My Pi -> 使用趋势
-    expect(headings).toEqual(['按模型', '套餐余量', 'Oh My Pi', '使用趋势']);
+    // 验证标题顺序：模型聚合 -> 套餐余量 -> 使用趋势（已切断 Oh My Pi google-antigravity 旁路）
+    expect(headings).toEqual(['按模型', '套餐余量', '使用趋势']);
 
     await act(async () => root.unmount());
     host.remove();

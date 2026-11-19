@@ -20,7 +20,7 @@ import type {
   SessionState,
   TurnFileStat,
 } from './changeTrackerTypes';
-import type { ShadowGit } from './shadowGit';
+import type { ShadowGit, ShadowOpContext } from './shadowGit';
 
 const DIFFSTAT_SCOPE_MAX_PATHS = 200;
 const WINDOWS_ABS_RE = /^[A-Za-z]:[\\/]/;
@@ -53,6 +53,7 @@ export function sharedDiffStat(
   root: string,
   hash: string,
   paths?: readonly string[],
+  ctx?: ShadowOpContext,
 ): Promise<Map<string, DiffEntry>> {
   const scoped = !!paths && paths.length > 0;
   const key = scoped ? root + '|' + hash + '|' + paths!.join('\u0000') : root + '|' + hash;
@@ -61,7 +62,7 @@ export function sharedDiffStat(
   const run = host.diffStatInflight.get(key);
   if (run) return run;
   const p = host.shadow
-    .diffStat(root, hash, scoped ? paths : undefined)
+    .diffStat(root, hash, scoped ? paths : undefined, ctx)
     .then((value) => {
       host.diffStatCache.set(key, { at: Date.now(), value });
       return value;
@@ -77,9 +78,10 @@ export function scopedDiffStat(
   root: string,
   hash: string,
   scope: string[] | undefined,
+  ctx?: ShadowOpContext,
 ): Promise<Map<string, DiffEntry>> {
   if (scope !== undefined && scope.length === 0) return Promise.resolve(new Map<string, DiffEntry>());
-  return sharedDiffStat(host, root, hash, scope);
+  return sharedDiffStat(host, root, hash, scope, ctx);
 }
 
 /** diffStatDetailed 的 5s TTL + 单飞缓存（scoped 时键并入工作树签名）。 */
@@ -88,6 +90,7 @@ export function sharedDiffStatDetailed(
   root: string,
   hash: string,
   paths?: readonly string[],
+  ctx?: ShadowOpContext,
 ): Promise<Map<string, DetailedDiffEntry>> {
   const scoped = !!paths && paths.length > 0;
   const key = scoped
@@ -100,7 +103,7 @@ export function sharedDiffStatDetailed(
   // 签名换键会留下旧键：粗粒度封顶（清空整表），避免长跑无界增长。
   if (host.diffStatDetailedCache.size >= 64) host.diffStatDetailedCache.clear();
   const p = host.shadow
-    .diffStatDetailed(root, hash, scoped ? paths : undefined)
+    .diffStatDetailed(root, hash, scoped ? paths : undefined, ctx)
     .then((value) => {
       host.diffStatDetailedCache.set(key, { at: Date.now(), value });
       return value;
@@ -179,8 +182,8 @@ export async function runListChanges(
     scope,
     touchedSize: s.touched.size,
     needsDetailed: s.touched.size > 0 && hasSessionTurnStats(host, root, sessionId, s.touched.keys()),
-    loadDetailed: (hash) => sharedDiffStatDetailed(host, root, hash, scope),
-    loadPlain: (hash) => scopedDiffStat(host, root, hash, scope),
+    loadDetailed: (hash) => sharedDiffStatDetailed(host, root, hash, scope, { sessionId, caller: 'list' }),
+    loadPlain: (hash) => scopedDiffStat(host, root, hash, scope, { sessionId, caller: 'list' }),
   });
   const index = host.pathIndexFor(root); // 建表一次，替代逐文件全表扫描
   const out: SessionChangeEntry[] = [];
@@ -287,7 +290,13 @@ export async function runAuditListChanges(
   if (extra.length === 0) return { entries, widened: 0 };
   const absPaths = extra.map((rel) => join(root, rel));
   const stat = s.baselineHash
-    ? await scopedDiffStat(host, root, s.baselineHash, computeDiffScopeFor((r, p) => host.relOf(r, p), root, absPaths))
+    ? await scopedDiffStat(
+        host,
+        root,
+        s.baselineHash,
+        computeDiffScopeFor((r, p) => host.relOf(r, p), root, absPaths),
+        { sessionId, caller: 'auditList' },
+      )
     : new Map<string, DiffEntry>();
   let widened = 0;
   for (const rel of extra) {

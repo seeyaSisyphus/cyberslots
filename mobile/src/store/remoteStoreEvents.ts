@@ -1,3 +1,5 @@
+import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import { writeAntigravityPoolCache } from '@shared/antigravityPoolCache';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import { isRemoteUploadPath } from '@shared/mobileAttachmentPolicy';
@@ -17,6 +19,7 @@ import type {
   RemoteNotificationItem,
   RemoteQueuedItem,
   RemoteQueueConsumedItem,
+  RemoteRaceUpdatedEvent,
   RemoteSelectionRef,
   RemoteUserAttachment,
   SessionDigest,
@@ -24,6 +27,8 @@ import type {
   SubagentApplyStatus,
 } from '../rpc/protocol';
 import { normalizeDispatchAborted } from './dispatchAborted';
+import { reduceRaceUpdatedPush } from './raceSnapshotReducer';
+import { clearRuntimeSwarmOnUndo, shouldClearSwarmDismiss } from './remoteRuntimePush';
 import { archivedPatchFor, mergeVisibleSessions, upsertSession } from './sessionListReconcile';
 import { applyTaskProgressEvent, applyToolActivityEvent, pruneTaskProgressForSession } from './taskProgressOverlay';
 import type { RemoteStore } from './remoteStore';
@@ -184,6 +189,7 @@ export function buildQueuedSnapshotList(prev: QueuedMessage[], items: RemoteQueu
 }
 
 export interface RemoteEventDeps {
+  call: <T = unknown>(method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<T>;
   scheduleListRefresh: () => void;
   scheduleDigestRefresh: () => void;
   isSessionBuried: (sessionId: string) => boolean;
@@ -210,6 +216,12 @@ export function applyRemoteStoreEvent(
       set({ antigravityWarmupStatus: p as unknown as AntigravityWarmupStatus });
       break;
     }
+    case 'antigravity.accountsUpdated': {
+      if (Array.isArray(p.accounts)) {
+        writeAntigravityPoolCache(deps.call, p as unknown as AntigravityAccountPoolSnapshot);
+      }
+      break;
+    }
     case 'settings.updated': {
       if (Array.isArray(p.engineOrder)) set({ settings: p as unknown as PublicSettings });
       break;
@@ -219,9 +231,26 @@ export function applyRemoteStoreEvent(
       if (status) get().setSubagentApplyStatus(status);
       break;
     }
-    case 'race.updated':
-      void get().refreshRaces();
+    case 'race.updated': {
+      const payload = p as unknown as RemoteRaceUpdatedEvent;
+      const cur = get();
+      const res = reduceRaceUpdatedPush(
+        {
+          races: cur.races ?? [],
+          raceViewModels: cur.raceViewModels ?? {},
+          raceCursors: cur.raceCursors ?? {},
+        },
+        payload,
+      );
+      if (res.nextState) {
+        set(res.nextState);
+      } else if (res.fetchRaceId) {
+        void get().loadRace(res.fetchRaceId);
+      } else if (res.refetchAll) {
+        void get().refreshRaces();
+      }
       break;
+    }
     case 'session.listChanged':
       deps.scheduleListRefresh();
       break;
@@ -272,8 +301,15 @@ export function applyRemoteStoreEvent(
     }
     case 'session.invalidate': {
       const sid = String(p.sessionId);
-      if (p.reason === 'undo') get().clearStream(sid);
-      if (p.reason === 'undo') set({ taskProgressByKey: pruneTaskProgressForSession(get().taskProgressByKey, sid) });
+      if (p.reason === 'undo') {
+        get().clearStream(sid);
+        const runtimeBySession = clearRuntimeSwarmOnUndo(get().runtimeBySession, sid);
+        set({
+          taskProgressByKey: pruneTaskProgressForSession(get().taskProgressByKey, sid),
+          ...(runtimeBySession ? { runtimeBySession } : {}),
+        });
+        if (sid in get().swarmDismissed) get().dismissSwarm(sid, '');
+      }
       get().invalidateMessages(sid);
       break;
     }
@@ -294,6 +330,9 @@ export function applyRemoteStoreEvent(
       const next = deps.foldRuntimePush(p, get().runtimeBySession[String(p.sessionId)]);
       if (!next) break;
       set({ runtimeBySession: { ...get().runtimeBySession, [next.sessionId]: next.merged } });
+      if (shouldClearSwarmDismiss(next.merged, get().swarmDismissed, next.sessionId)) {
+        get().dismissSwarm(next.sessionId, '');
+      }
       deps.clearCtxOverflow(next.sessionId, next.usage);
       break;
     }

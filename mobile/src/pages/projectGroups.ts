@@ -17,6 +17,7 @@
  */
 
 import { baseName } from '@shared/format';
+import { translate } from '../i18n';
 import { pathKey } from '@shared/remote';
 import { groupSessionsByPosition } from '@shared/sessionTree';
 
@@ -64,7 +65,7 @@ export type WorkspaceRef = Pick<RemoteWorkspaceEntry, 'id' | 'name' | 'folderCou
  *  两端必须给出同一个答案，否则同一会话在两端归属不同。 */
 export function groupSessionsByProject<
   T extends Pick<SessionSummary, 'chatMode' | 'cwd' | 'worktreeSource' | 'workspaceId'>,
->(sorted: T[], workspaces: ReadonlyArray<WorkspaceRef>, chatLabel = '聊天'): ProjectGroup<T>[] {
+>(sorted: T[], workspaces: ReadonlyArray<WorkspaceRef>, chatLabel = translate('groupChatLabel')): ProjectGroup<T>[] {
   return groupSessionsByPosition(sorted, workspaces, {
     chatLabel,
     projectKeyOf: projectRawKey,

@@ -6,7 +6,7 @@
  */
 import { GitFork, ImagePlus, Maximize2, MessageCircle, RotateCcw, SlidersHorizontal, Square } from 'lucide-react';
 import { Tip } from '../Tip';
-import { type ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { type ChangeEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 
 import { BrandHero, BrandSpinner } from '../brand';
 
@@ -21,10 +21,9 @@ import EliminateButton from './EliminateButton';
 import { IconButton } from '../IconButton';
 import MessageList from '../MessageList';
 import { PastedImageTray } from '../PastedImageTray';
-import { UserBubbleCompactContext } from '../stream/leaves/userBubbleCompactContext';
 import { sliceRepairRound } from '@shared/raceTranscript';
 import { sliceInheritedHistory, type RaceHandoverReceipt } from '@shared/raceContext';
-import { isRaceRoleBackgroundPending, isRaceSessionBusy } from '@shared/raceMemberStatus';
+import { findRaceRoleViewBySession, resolveRoleLaneElapsedMs } from '@shared/raceViewModel';
 import { fmtElapsed } from '@shared/format';
 import { findPendingRequest } from '../mission/SessionCard';
 
@@ -57,6 +56,8 @@ export default function RaceLane({
   /** 提供则在头部显示 ⚙ 调整角色（引擎/模型/思考档；保存即停当前回合并按新配置重跑）。 */
   onTune,
   finished,
+  runningLabel,
+  finishedLabel,
   onZoom,
   steeringOpen,
   onSteeringOpenChange,
@@ -64,6 +65,8 @@ export default function RaceLane({
   anchorMessageId,
   hideHeader = false,
   borderless = false,
+  headerTag,
+  headerExtra,
 }: {
   title: string;
   subtitle: string;
@@ -87,6 +90,10 @@ export default function RaceLane({
   onTune?: () => void;
   /** 本阶段产物已落盘 = 真冲线（缺省：!running 视为已冲线，兼容对照区/执行道）。 */
   finished?: boolean;
+  /** 覆盖运行中状态文案（如「修复中 / 复审中」）。 */
+  runningLabel?: string;
+  /** 覆盖已交卷状态文案（如未完赛闭环中的「待审阅」）。 */
+  finishedLabel?: string;
   /** 提供则在头部显示 ⤢ 放大按钮（父层挂 LaneZoom 弹层）；不传零影响。 */
   onZoom?: () => void;
   /** 内嵌追加指令输入框是否展开（受控；hideHeader 泳道由父层按钮控制，如审计卡）。 */
@@ -103,6 +110,10 @@ export default function RaceLane({
   hideHeader?: boolean;
   /** 无边框与无独立底衬（直接融入宿主卡片面板背景，避免嵌套框与内边距叠加）。 */
   borderless?: boolean;
+  /** 泳道头标题右侧轻量标签（如裁判采纳策略胶囊）；传入时由该槽位承担窄屏截断收缩。 */
+  headerTag?: ReactNode;
+  /** 右侧控制簇内的附加动作按钮位（无视忙碌与否均可达，如「重新选择策略」）。 */
+  headerExtra?: ReactNode;
 }): JSX.Element {
   const t = useT();
   const messages = useChatStore((s) => (sessionId ? s.ui[sessionId]?.messages : undefined));
@@ -139,24 +150,31 @@ export default function RaceLane({
   // 显示一行 "Waiting for approval" 却无处可点，阶段链干等到死（2026-08-03
   // kimi 选手 ls 审批卡死 25 分钟事故）。复用总控台同款直批卡按会话应答。
   const pending = useMemo(() => findPendingRequest(scopedMessages), [scopedMessages]);
-  // 会话真实运行态（角色会话已回灌会话表）：有会话但状态未知时
-  // 先当作忙碌（防列表未刷到就闪“已停止”）；没有会话（如调参换
-  // 引擎后待重建）则不存在运行中回合，老实显示已停止 + 重试入口。
+  // 优先读取主进程下发的 RaceRoleViewModel 权威态（含后台挂起与成员状态/角色计时）；
+  // 独立单元测试直接挂载 RaceLane（raceStore 无记录）时回落本地 chatStore。
+  const races = useRaceStore((s) => s.races);
+  const roleEntry = useMemo(
+    () => (sessionId ? findRaceRoleViewBySession(Object.values(races), sessionId) : undefined),
+    [races, sessionId],
+  );
+  const roleView = roleEntry?.roleView;
+  const raceInterrupted = roleEntry?.vm.interrupted === true;
   const status = useChatStore((s) => (sessionId ? s.sessions.find((m) => m.id === sessionId)?.status : undefined));
   const bgPending = useChatStore((s) => (sessionId ? s.ui[sessionId]?.bgPending : undefined));
   const bgTasks = useChatStore((s) => (sessionId ? s.ui[sessionId]?.backgroundTasks?.tasks : undefined));
-  const bgDrain = useRaceStore((s) =>
-    sessionId
-      ? Object.values(s.races).some((r) => !r.interrupted && r.stage !== 'done' && r.bgDrainSessions?.includes(sessionId))
-      : false,
-  );
-  const backgroundPending = bgDrain || isRaceRoleBackgroundPending(sessionId, undefined, bgPending, bgTasks);
-  const busy = running && !!sessionId && isRaceSessionBusy(status, backgroundPending);
+  const roleBusy = roleView
+    ? roleView.memberStatus === 'running' || Boolean(roleView.backgroundPending)
+    : (() => {
+        const bgActive = Boolean(bgPending) || Boolean(bgTasks?.some((b) => b.status === 'running'));
+        if (bgActive && status !== 'error' && status !== 'closed') return true;
+        return status === undefined || status === 'starting' || status === 'running' || status === 'awaiting';
+      })();
+  const busy = running && !!sessionId && roleBusy;
   const done = finished ?? !running;
   // 另一侧空窗：回合正常收笔（status→idle）与产物落盘（race.artifacts）
   // 是两条 IPC 链路，前者先到会闪一帧「已停止」再翻「已冲线」。正常
   // 收笔给一小段宽限期继续算忙碌；宽限内产物仍未落盘（真异常）才落停。
-  // 用户 ■ 中止（stopReason=cancelled）不进宽限，立即显示已停止。
+  // 用户 ■ 中止（stopReason=cancelled）或整场已打断（raceInterrupted）不进宽限，立即显示已停止。
   const lastStopReason = useMemo(() => {
     for (let i = scopedMessages.length - 1; i >= 0; i--) {
       const m = scopedMessages[i];
@@ -164,7 +182,13 @@ export default function RaceLane({
     }
     return undefined;
   }, [scopedMessages]);
-  const settling = running && !done && !busy && status === 'idle' && lastStopReason !== 'cancelled';
+  const settling =
+    running &&
+    !raceInterrupted &&
+    !done &&
+    !busy &&
+    (roleView ? roleView.status === 'idle' : status === 'idle') &&
+    lastStopReason !== 'cancelled';
   const [graceBusy, setGraceBusy] = useState(false);
   useEffect(() => {
     if (!settling) {
@@ -176,17 +200,22 @@ export default function RaceLane({
     return () => window.clearTimeout(t);
   }, [settling]);
   const showBusy = busy || graceBusy;
-  // 当前回合实时用时：优先消费 chatStore idle→busy 盖章的 turnStartedAt（启动/首字节前
-  // 空窗期即刻起步）；若缺失（回看/单测未种入 turnStartedAt），再回落到消息组起点。
+  // 当前角色实时用时：优先读取主进程投影的 stageRoleDurationMs + turnStartedAt；
+  // 独立挂载无 raceStore 记录时回落 chatStore.turnStartedAt 或消息组起点。
   const messageTurnStart = useMemo(() => {
-    for (let i = scopedMessages.length - 1; i >= 0; i--) {
+    let end = scopedMessages.length - 1;
+    while (end >= 0 && scopedMessages[end]?.kind === 'turn_end') end--;
+    for (let i = end; i >= 0; i--) {
       if (scopedMessages[i]?.kind === 'turn_end') return scopedMessages[i + 1]?.createdAt;
     }
     // 首个真实回合还没有边界时，从该回合首条新消息起算；绝不回落宿主时间。
-    return scopedMessages[0]?.createdAt;
+    return end >= 0 ? scopedMessages[0]?.createdAt : undefined;
   }, [scopedMessages]);
   const turnStart = storeTurnStart ?? messageTurnStart;
   const [now, setNow] = useState(() => Date.now());
+  const elapsedMs =
+    resolveRoleLaneElapsedMs(roleView, now) ??
+    (turnStart !== undefined ? Math.max(0, now - turnStart) : undefined);
   useEffect(() => {
     if (!showBusy) return;
     setNow(Date.now());
@@ -273,17 +302,24 @@ export default function RaceLane({
             >
               {badge ?? title.slice(-1)}
             </span>
-            <div className="min-w-0 flex-1 truncate text-[13px] font-semibold text-ink">{title}</div>
+            {headerTag ? (
+              <>
+                <div className="shrink-0 text-[13px] font-semibold text-ink">{title}</div>
+                <div className="min-w-0 flex-1 truncate">{headerTag}</div>
+              </>
+            ) : (
+              <div className="min-w-0 flex-1 truncate text-[13px] font-semibold text-ink">{title}</div>
+            )}
             {/* 右侧状态区 shrink-0 + nowrap：长型号名下移至第二行占满整道宽度，
                 首行只留简短角色名与状态/控制按钮，永不互相挤压换行 */}
             <div className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-ink-faint">
             {done ? (
-              t('raceLaneFinished')
+              finishedLabel ?? t('raceLaneFinished')
             ) : showBusy ? (
               <>
-                <BrandSpinner size={11} color="var(--accent)" /> {t('raceLaneRunning')}
-                {turnStart !== undefined && (
-                  <span className="tabular-nums">· {fmtElapsed(now - turnStart)}</span>
+                <BrandSpinner size={11} color="var(--accent)" /> {runningLabel ?? t('raceLaneRunning')}
+                {elapsedMs !== undefined && (
+                  <span className="tabular-nums">· {fmtElapsed(elapsedMs)}</span>
                 )}
                 {onStop && sessionId && (
                   <Tip content={cancelling ? t('stopping') : t('raceLaneStopTitle')}>
@@ -328,6 +364,7 @@ export default function RaceLane({
                 )}
               </>
             )}
+            {headerExtra}
             {onEliminate && <EliminateButton label={title} onConfirm={onEliminate} />}
             {onTune && (
               <Tip content={t('raceTuneRoleTitle')}>
@@ -344,6 +381,7 @@ export default function RaceLane({
               <Tip content={t('raceZoom')}>
                 <button
                   onClick={onZoom}
+                  aria-label={t('raceZoom')}
                   className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                 >
                   <Maximize2 size={13} />
@@ -473,9 +511,7 @@ export default function RaceLane({
         ) : (
           <div ref={contentRef} className={`flex min-w-0 flex-col gap-3 ${borderless ? 'px-0 pt-1' : 'px-3 pt-3'} pb-6 text-[13px]`} style={{ overflowWrap: 'anywhere' }}>
             {handover && <HandoverHint handover={handover} />}
-            <UserBubbleCompactContext.Provider value={true}>
-              <MessageList sessionId={sessionId} messages={visible} />
-            </UserBubbleCompactContext.Provider>
+            <MessageList sessionId={sessionId} messages={visible} />
           </div>
         )}
       </div>

@@ -1,8 +1,8 @@
 /**
  * RaceStatsTracker — 赛马计时/用量记账叶子模块（契约 448：状态所有权唯一）。
  *
- * 它是 `RaceGroup.stageAt` 与 `RaceGroup.stats` 的**唯一写入者**：编排器只保留
- * 同名的单行委托，服务内不得再出现 `g.stageAt =` / `g.stats =` 赋值（门面测试
+ * 它是 `RaceGroup.stageAt`、`RaceGroup.roleAt` 与 `RaceGroup.stats` 的**唯一写入者**：编排器只保留
+ * 同名的单行委托，服务内不得再出现 `g.stageAt =` / `g.roleAt =` / `g.stats =` 赋值（门面测试
  * 有静态断言）。叶子纪律：只依赖 `@shared` 类型与纯工具，不 import electron /
  * SessionManager / 具体引擎适配器 —— 宿主能力经 {@link RaceStatsHost} 注入。
  *
@@ -34,6 +34,7 @@ function mergeRoleDurations(
 }
 
 function roleForSession(g: RaceGroup, sessionId: string): RaceRole | undefined {
+  if (g.sessions.preJudge === sessionId) return 'preJudge';
   for (const role of RACE_ROLES) {
     if (g.sessions[role] === sessionId) return role;
   }
@@ -61,8 +62,11 @@ export class RaceStatsTracker {
    *  仅负责结转每个角色在本阶段内的累计耗时 `roleDurations`，不干扰阶段墙钟并集。 */
   private readonly roleWindows = new Map<string, Map<number, { startedAt: number; stage: RaceWorkStage; role: RaceRole }>>();
   private windowSeq = 0;
+  private readonly now: () => number;
 
-  constructor(private readonly host: RaceStatsHost) {}
+  constructor(private readonly host: RaceStatsHost, options: { now?: () => number } = {}) {
+    this.now = options.now ?? (() => Date.now());
+  }
 
   /** 恢复/重建时清空全部内存计时窗并落空 stageAt（原构造器的清 stageAt 循环）。
    *  持久化的 stageAt 属于上一进程的计时窗：重启后没有在飞回合（本进程
@@ -74,6 +78,7 @@ export class RaceStatsTracker {
       this.roleWindows.delete(g.id);
       this.busySince.delete(g.id);
       g.stageAt = undefined;
+      delete g.roleAt;
     }
   }
 
@@ -87,7 +92,7 @@ export class RaceStatsTracker {
       windows = new Map();
       this.turnWindows.set(g.id, windows);
     }
-    const startedAt = Date.now();
+    const startedAt = this.now();
     windows.set(id, { startedAt, stage });
     // 首窗开启 = 本阶段从「无 AI 在跑」进入「AI 在跑」：记忙区间起点、置
     // stageAt 起表并广播（态势条/审计卡的走针据此起停）。并发的后续窗
@@ -115,7 +120,7 @@ export class RaceStatsTracker {
       const from = busy?.at ?? win.startedAt;
       // 增量只落进该忙区间所属阶段的桶（跨阶段兜底：阶段被推走时按窗自己的
       // 阶段记账，不污染新阶段）。非工作阶段不开窗，无需在此再判。
-      this.bump(g, busy?.stage ?? win.stage, { durationMs: Math.max(0, Date.now() - from) });
+      this.bump(g, busy?.stage ?? win.stage, { durationMs: Math.max(0, this.now() - from) });
       // 最后一个窗关闭 = 本阶段回到「无 AI 在跑」：停表（stageAt 清空）。
       g.stageAt = undefined;
       this.host.touch(g);
@@ -123,8 +128,9 @@ export class RaceStatsTracker {
     };
   }
 
-  /** 开一个角色级回合耗时窗：回合结束/中止时将该角色在本阶段本次运行的时长
-   *  累加进 `g.stats[stage].roleDurations[role]`（阶段并集 `durationMs` 不重复计）。 */
+  /** 开一个角色级回合耗时窗：在飞期间维护 `g.roleAt[role]` 供双端实时走针
+   *  （覆盖后台挂起等 drain、接续子回合与防抖收口窗），回合结束/中止时将该角色
+   *  在本阶段本次运行的时长累加进 `g.stats[stage].roleDurations[role]`（阶段并集 `durationMs` 不重复计）。 */
   openRoleTurn(g: RaceGroup, sessionId: string): () => void {
     const stage = g.stage;
     const role = roleForSession(g, sessionId);
@@ -135,7 +141,10 @@ export class RaceStatsTracker {
       windows = new Map();
       this.roleWindows.set(g.id, windows);
     }
-    windows.set(id, { startedAt: Date.now(), stage, role });
+    windows.set(id, { startedAt: this.now(), stage, role });
+    if (this.syncRoleAt(g)) {
+      this.host.emit(g.id, { type: 'race.roleTimer', roleAt: g.roleAt });
+    }
     let closed = false;
     return () => {
       if (closed) return;
@@ -145,8 +154,13 @@ export class RaceStatsTracker {
       if (!cur || !win) return;
       cur.delete(id);
       if (cur.size === 0) this.roleWindows.delete(g.id);
-      const ms = Math.max(0, Date.now() - win.startedAt);
-      if (ms > 0) this.bump(g, win.stage, { roleDurations: { [win.role]: ms } });
+      const changed = this.syncRoleAt(g);
+      const ms = Math.max(0, this.now() - win.startedAt);
+      if (ms > 0) {
+        this.bump(g, win.stage, { roleDurations: { [win.role]: ms } });
+      } else if (changed) {
+        this.host.emit(g.id, { type: 'race.roleTimer', roleAt: g.roleAt });
+      }
     };
   }
 
@@ -157,6 +171,7 @@ export class RaceStatsTracker {
     this.closeWindows(g);
     this.closeRoleWindows(g);
     if (!this.turnWindows.has(g.id) && g.stageAt !== undefined) g.stageAt = undefined;
+    if (!this.roleWindows.has(g.id) && g.roleAt !== undefined) delete g.roleAt;
   }
 
   /** 进入新阶段：作废旧阶段的在飞窗口与忙区间，落空 stageAt —— 开新阶段时
@@ -167,6 +182,7 @@ export class RaceStatsTracker {
     this.roleWindows.delete(g.id);
     this.busySince.delete(g.id);
     g.stageAt = undefined;
+    delete g.roleAt;
   }
 
   /** 恢复续跑时清表针。**不动在飞窗口**：本进程正在跑的回合归窗口自己所有，
@@ -206,7 +222,13 @@ export class RaceStatsTracker {
    *  回落按**结算时刻**的 `g.stage` 记账 —— 这是刻意保留的兼容分支：宁可把这笔
    *  用量记在当下这个工作阶段头上，也不让它无声消失（`runTurn` 是唯一调用点，
    *  恒传 `ownerStage`，故该分支只在「起跑于非工作阶段」时生效）。 */
-  recordUsage(g: RaceGroup, usage?: UsageInfo, costUsd?: number, stage?: RaceWorkStage): void {
+  recordUsage(
+    g: RaceGroup,
+    usage?: UsageInfo,
+    costUsd?: number,
+    stage?: RaceWorkStage,
+    costPartial?: boolean,
+  ): void {
     if (!usage || usage.approx) return;
     const target = stage ?? (isWorkStage(g.stage) ? g.stage : undefined);
     if (!target) return;
@@ -214,13 +236,22 @@ export class RaceStatsTracker {
     const outputTokens = usage.outputTokens ?? 0;
     const cachedTokens = Math.min(usage.cachedInputTokens ?? 0, inputTokens);
     if (!inputTokens && !outputTokens) return;
-    this.bump(g, target, { inputTokens, outputTokens, cachedTokens, costUsd });
+    this.bump(g, target, { inputTokens, outputTokens, cachedTokens, costUsd, ...(costPartial ? { costPartial: true } : {}) });
   }
 
   /** 往某阶段的累计桶加增量，随后持久化并推 race.stats。 */
   bump(g: RaceGroup, stage: RaceWorkStage, delta: Partial<RaceStageStats>): void {
     const prev = g.stats?.[stage] ?? { durationMs: 0, inputTokens: 0, outputTokens: 0 };
     const roleDurations = mergeRoleDurations(prev.roleDurations, delta.roleDurations);
+    const hasPrevTokens = prev.inputTokens + prev.outputTokens > 0;
+    const hasDeltaTokens = (delta.inputTokens ?? 0) + (delta.outputTokens ?? 0) > 0;
+    const prevHasCost = prev.costUsd !== undefined && (prev.costUsd > 0 || !hasPrevTokens);
+    const deltaHasCost = delta.costUsd !== undefined;
+    const costUsd = prevHasCost || deltaHasCost ? (prev.costUsd ?? 0) + (delta.costUsd ?? 0) : undefined;
+    const costPartial =
+      Boolean(prev.costPartial || delta.costPartial) ||
+      (prevHasCost && hasDeltaTokens && !deltaHasCost) ||
+      (deltaHasCost && hasPrevTokens && !prevHasCost);
     g.stats = {
       ...g.stats,
       [stage]: {
@@ -228,12 +259,35 @@ export class RaceStatsTracker {
         inputTokens: prev.inputTokens + (delta.inputTokens ?? 0),
         outputTokens: prev.outputTokens + (delta.outputTokens ?? 0),
         cachedTokens: (prev.cachedTokens ?? 0) + (delta.cachedTokens ?? 0),
-        costUsd: (prev.costUsd ?? 0) + (delta.costUsd ?? 0),
+        ...(costUsd !== undefined ? { costUsd } : {}),
+        ...(costPartial ? { costPartial: true } : {}),
         ...(roleDurations ? { roleDurations } : {}),
       },
     };
     this.host.touch(g);
-    this.host.emit(g.id, { type: 'race.stats', stats: g.stats });
+    this.host.emit(g.id, { type: 'race.stats', stats: g.stats, roleAt: g.roleAt });
+  }
+
+  /** 根据当前在飞 roleWindows 重建 `g.roleAt`（返回是否发生变更）。 */
+  private syncRoleAt(g: RaceGroup): boolean {
+    const prev = g.roleAt;
+    const windows = this.roleWindows.get(g.id);
+    if (!windows || !isWorkStage(g.stage)) {
+      delete g.roleAt;
+      return prev !== undefined;
+    }
+    const next: Partial<Record<RaceRole, number>> = {};
+    for (const win of windows.values()) {
+      if (win.stage !== g.stage) continue;
+      const cur = next[win.role];
+      if (cur === undefined || win.startedAt < cur) next[win.role] = win.startedAt;
+    }
+    if (Object.keys(next).length > 0) {
+      g.roleAt = next;
+      return true;
+    }
+    delete g.roleAt;
+    return prev !== undefined;
   }
 
   /** 关并结算所有在飞的角色耗时窗（settleStage 调用）。 */
@@ -241,7 +295,9 @@ export class RaceStatsTracker {
     const windows = this.roleWindows.get(g.id);
     if (!windows) return;
     this.roleWindows.delete(g.id);
-    const now = Date.now();
+    const hadRoleAt = g.roleAt !== undefined;
+    delete g.roleAt;
+    const now = this.now();
     const byStage = new Map<RaceWorkStage, Partial<Record<RaceRole, number>>>();
     for (const win of windows.values()) {
       const ms = Math.max(0, now - win.startedAt);
@@ -252,6 +308,10 @@ export class RaceStatsTracker {
         byStage.set(win.stage, bucket);
       }
       bucket[win.role] = (bucket[win.role] ?? 0) + ms;
+    }
+    if (byStage.size === 0) {
+      if (hadRoleAt) this.host.emit(g.id, { type: 'race.roleTimer', roleAt: undefined });
+      return;
     }
     for (const [stage, roleDurations] of byStage) {
       this.bump(g, stage, { roleDurations });
@@ -267,7 +327,7 @@ export class RaceStatsTracker {
     this.busySince.delete(g.id);
     const all = windows ? [...windows.values()] : [];
     const from = busy?.at ?? all.reduce((min, w) => Math.min(min, w.startedAt), Number.POSITIVE_INFINITY);
-    const ms = Number.isFinite(from) ? Math.max(0, Date.now() - from) : 0;
+    const ms = Number.isFinite(from) ? Math.max(0, this.now() - from) : 0;
     // 阶段归属：优先忙区间自己的阶段（正常路径：收尾发生在原阶段内）；
     // 缺省退回当前阶段，避免把增量丢进非工作阶段。
     const stage = busy?.stage ?? (isWorkStage(g.stage) ? g.stage : all[0]?.stage);

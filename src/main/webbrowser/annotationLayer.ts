@@ -12,6 +12,8 @@
  * DOMContentLoaded。
  */
 
+import { DOM_SOURCE_ATTRIBUTION_HELPERS_JS } from '../../shared/domSourceAttribution';
+
 /** isolated world 内执行的完整源码（IIFE，幂等）。 */
 export const ANNOTATION_LAYER_SRC = `
 (() => {
@@ -78,7 +80,7 @@ export const ANNOTATION_LAYER_SRC = `
   const PALETTE = {
     light: { panel: '#f9f6ea', input: '#fcf8ec', line: '#e9e4d3', ink: '#37352f', soft: '#605e56', faint: '#6f6b62', accent: '#96721f', accentText: '#ffffff', accentSoft: '#f1e8cf', err: '#c5493f', gold: '#96721f', goldFill: 'rgba(150,114,31,.10)', goldFillSoft: 'rgba(150,114,31,.06)', shadow: '0 10px 30px rgba(55,53,47,.14),0 2px 8px rgba(55,53,47,.08)' },
     white: { panel: '#f3f4f6', input: '#ffffff', line: '#e5e7eb', ink: '#1f2328', soft: '#59636e', faint: '#8c959f', accent: '#96721f', accentText: '#ffffff', accentSoft: '#f1e8cf', err: '#c5493f', gold: '#96721f', goldFill: 'rgba(150,114,31,.10)', goldFillSoft: 'rgba(150,114,31,.06)', shadow: '0 10px 30px rgba(31,35,40,.12),0 2px 8px rgba(31,35,40,.06)' },
-    dark: { panel: '#242220', input: '#211f1e', line: '#34312e', ink: '#cecdc3', soft: '#bcb8af', faint: '#969188', accent: '#cea54b', accentText: '#1a1918', accentSoft: '#352e20', err: '#d14d41', gold: '#cea54b', goldFill: 'rgba(206,165,75,.12)', goldFillSoft: 'rgba(206,165,75,.07)', shadow: '0 12px 32px rgba(0,0,0,.5),0 2px 8px rgba(0,0,0,.4)' },
+    dark: { panel: '#242220', input: '#211f1e', line: '#34312e', ink: '#eceae3', soft: '#c6c2b8', faint: '#a09b92', accent: '#cea54b', accentText: '#1a1918', accentSoft: '#352e20', err: '#d14d41', gold: '#cea54b', goldFill: 'rgba(206,165,75,.12)', goldFillSoft: 'rgba(206,165,75,.07)', shadow: '0 12px 32px rgba(0,0,0,.5),0 2px 8px rgba(0,0,0,.4)' },
   };
   function applyTheme() {
     if (!host) return;
@@ -197,95 +199,7 @@ export const ANNOTATION_LAYER_SRC = `
   }
 
   // ------------------------------------------------------------ React 组件树路径
-  // 走 DOM 节点的 __reactFiber$* 自有 key（__REACT_DEVTOOLS_GLOBAL_HOOK__ 是
-  // DevTools 扩展注入的，内置浏览器不存在）。_debugSource 依赖 JSX dev transform。
-  function reactPath(el) {
-    try {
-      const key = Object.keys(el).find((k) => k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0);
-      if (!key) return undefined;
-      let fiber = el[key];
-      const names = [];
-      let source;
-      for (let d = 0; fiber && d < 10; d++) {
-        const ty = fiber.type;
-        if (typeof ty === 'function') {
-          const name = ty.displayName || ty.name;
-          if (name) names.push(name);
-        } else if (ty && typeof ty === 'object') {
-          const name = ty.displayName || ty.name || (ty.render && (ty.render.displayName || ty.render.name));
-          if (name) names.push(name);
-        }
-        if (!source && fiber._debugSource && fiber._debugSource.fileName) {
-          // 原始 fileName:line 透传——路径前缀归一化统一挪主进程做
-          source = fiber._debugSource.fileName + ':' + fiber._debugSource.lineNumber;
-        }
-        fiber = fiber.return;
-      }
-      if (!names.length) return undefined;
-      return { path: names.reverse().join(' > '), source };
-    } catch {
-      return undefined;
-    }
-  }
-
-  // ------------------------------------------------------------ Vue 组件树路径
-  // 优先级：data-v-inspector（vue-devtools vite 插件 / vite-plugin-vue-inspector
-  // 注入，格式 "src/App.vue:5:9"，元素级最精确）> Vue3 __file > Vue2 __file。
-  // source 一律保留原始路径不做剥离，归一化统一在主进程做。
-  function vuePath(el) {
-    try {
-      // 1. data-v-inspector：从 el 沿 DOM 向上找最近的注入属性
-      let inspector;
-      for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-        const v = cur.getAttribute && cur.getAttribute('data-v-inspector');
-        if (v) { inspector = v; break; }
-      }
-      // 2. Vue 3：__vueParentComponent 挂在渲染节点上（拿不到就沿父级向上找）
-      let inst = null;
-      for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-        if (cur.__vueParentComponent) { inst = cur.__vueParentComponent; break; }
-      }
-      if (inst) {
-        const BUILTIN = { Fragment: 1, Teleport: 1, Suspense: 1, Transition: 1, TransitionGroup: 1, KeepAlive: 1, BaseTransition: 1 };
-        const names = [];
-        let file;
-        for (let d = 0; inst && d < 10; d++) {
-          const ty = inst.type || {};
-          const name = ty.__name || ty.name;
-          if (name && !BUILTIN[name]) names.push(name);
-          if (!file && ty.__file) file = ty.__file; // SFC dev 模式注入的绝对路径
-          inst = inst.parent;
-        }
-        if (inspector || names.length || file) {
-          return { path: names.length ? names.reverse().join(' > ') : undefined, source: inspector || file };
-        }
-      }
-      // 3. Vue 2 兜底：el.__vue__ 实例链（拿不到同样沿父级向上找）
-      let vm = null;
-      for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-        if (cur.__vue__) { vm = cur.__vue__; break; }
-      }
-      if (vm) {
-        const names = [];
-        let file;
-        for (let d = 0; vm && d < 10; d++) {
-          const opts = vm.$options || {};
-          const name = opts.name || opts._componentTag;
-          if (name) names.push(name);
-          if (!file && opts.__file) file = opts.__file;
-          vm = vm.$parent;
-        }
-        if (inspector || names.length || file) {
-          return { path: names.length ? names.reverse().join(' > ') : undefined, source: inspector || file };
-        }
-      }
-      // 仅 inspector 命中（组件链缺失）也算拿到 Vue 信息
-      if (inspector) return { path: undefined, source: inspector };
-      return undefined;
-    } catch {
-      return undefined;
-    }
-  }
+  ${DOM_SOURCE_ATTRIBUTION_HELPERS_JS}
 
   // ------------------------------------------------------------ 元素信息
   const STYLE_KEYS = ['display', 'position', 'font-size', 'font-weight', 'color', 'background-color', 'padding', 'margin', 'border-radius', 'gap', 'width', 'height'];
@@ -328,42 +242,43 @@ export const ANNOTATION_LAYER_SRC = `
   }
 
   // ------------------------------------------------------------ UI（shadow DOM 防页面 CSS 串扰）
+  const UI_FONT = '"Noto Sans CJK SC",system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei UI",sans-serif';
   const CSS = [
     ':host{all:initial}',
     '.hl{position:fixed;border:2px solid var(--cs-gold);background:var(--cs-goldFill);border-radius:6px;pointer-events:none;z-index:2147483646;display:none;box-sizing:border-box;transition:left .05s,top .05s,width .05s,height .05s}',
     '.rg{position:fixed;border:1.5px dashed var(--cs-gold);background:var(--cs-goldFillSoft);border-radius:6px;pointer-events:none;z-index:2147483646;display:none;box-sizing:border-box}',
-    '.badge{position:fixed;min-width:20px;height:20px;border-radius:10px;background:var(--cs-accent);color:var(--cs-accentText);font:600 12px/20px system-ui;text-align:center;pointer-events:none;z-index:2147483646;display:none;box-shadow:0 2px 6px rgba(0,0,0,.18)}',
-    '.pickhint{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:var(--cs-panel);color:var(--cs-soft);border:1px solid var(--cs-line);border-radius:999px;padding:5px 14px;font:12px/1.6 system-ui;z-index:2147483646;pointer-events:none;box-shadow:var(--cs-shadow)}',
-    '.card{position:fixed;z-index:2147483647;width:304px;background:var(--cs-panel);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:12px;box-shadow:var(--cs-shadow);padding:12px;display:none;font:13px/1.5 system-ui;pointer-events:auto;box-sizing:border-box;animation:cspop .12s ease-out;cursor:default}',
+    '.badge{position:fixed;min-width:20px;height:20px;border-radius:10px;background:var(--cs-accent);color:var(--cs-accentText);font:600 12px/20px ' + UI_FONT + ';text-align:center;pointer-events:none;z-index:2147483646;display:none;box-shadow:0 2px 6px rgba(0,0,0,.18)}',
+    '.pickhint{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:var(--cs-panel);color:var(--cs-soft);border:1px solid var(--cs-line);border-radius:999px;padding:5px 14px;font:12px/1.6 ' + UI_FONT + ';z-index:2147483646;pointer-events:none;box-shadow:var(--cs-shadow)}',
+    '.card{position:fixed;z-index:2147483647;width:304px;background:var(--cs-panel);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:12px;box-shadow:var(--cs-shadow);padding:12px;display:none;font:13px/1.5 ' + UI_FONT + ';pointer-events:auto;box-sizing:border-box;animation:cspop .12s ease-out;cursor:default}',
     '@keyframes cspop{from{opacity:0;transform:scale(.97)}to{opacity:1;transform:scale(1)}}',
     '.sel{font:11px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--cs-gold);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:8px;letter-spacing:.2px;cursor:default;user-select:none}',
     '.warn{font-size:11px;color:var(--cs-err);margin-bottom:8px;display:none;cursor:default}',
-    'textarea{width:100%;box-sizing:border-box;resize:vertical;min-height:56px;background:var(--cs-input);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:8px;padding:7px 10px;font:12.5px/1.5 system-ui;outline:none;transition:border-color .12s,box-shadow .12s;cursor:text}',
+    'textarea{width:100%;box-sizing:border-box;resize:vertical;min-height:56px;background:var(--cs-input);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:8px;padding:7px 10px;font:12.5px/1.5 ' + UI_FONT + ';outline:none;transition:border-color .12s,box-shadow .12s;cursor:text}',
     'textarea:focus{border-color:var(--cs-accent);box-shadow:0 0 0 2px var(--cs-accentSoft)}',
-    'textarea::placeholder{color:var(--cs-soft)}',
+    'textarea::placeholder{color:var(--cs-faint)}',
     '.paste{display:none;align-items:flex-start;gap:6px;margin:6px 0 0;flex-wrap:wrap;cursor:default}',
     '.paste-strip{display:flex;align-items:flex-start;gap:6px;flex-wrap:wrap}',
     '.paste-th{position:relative;width:40px;height:40px;border-radius:6px;overflow:hidden;border:1px solid var(--cs-line);background:var(--cs-input);flex:0 0 auto}',
     '.paste-th img{width:100%;height:100%;object-fit:cover;display:block}',
-    '.paste-x{position:absolute;top:0;right:0;width:14px;height:14px;padding:0;border:none;border-radius:0 0 0 6px;background:rgba(0,0,0,.55);color:#fff;font:10px/14px system-ui;display:flex;align-items:center;justify-content:center}',
+    '.paste-x{position:absolute;top:0;right:0;width:14px;height:14px;padding:0;border:none;border-radius:0 0 0 6px;background:rgba(0,0,0,.55);color:#fff;font:10px/14px ' + UI_FONT + ';display:flex;align-items:center;justify-content:center}',
     '.paste-x:hover{background:var(--cs-err)}',
     '.paste-note{font-size:11px;color:var(--cs-faint);line-height:1.4;padding-top:1px}',
     '.ce,.di{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--cs-soft);margin:6px 0;cursor:pointer;user-select:none}',
     '.ce input,.di input{accent-color:var(--cs-accent);margin:0;width:13px;height:13px;cursor:pointer}',
     '.row{display:flex;align-items:center;gap:8px;margin-top:8px}',
-    'button{cursor:pointer;border-radius:7px;font:12.5px system-ui;padding:5px 14px;border:1px solid transparent;transition:filter .12s,background .12s}',
+    'button{cursor:pointer;border-radius:7px;font:12.5px ' + UI_FONT + ';padding:5px 14px;border:1px solid transparent;transition:filter .12s,background .12s}',
     '.primary{background:var(--cs-accent);color:var(--cs-accentText);font-weight:500}',
     '.primary:hover{filter:brightness(1.07)}',
     '.ghost{background:transparent;color:var(--cs-soft);border-color:var(--cs-line)}',
     '.ghost:hover{background:var(--cs-accentSoft)}',
     '.hint{margin-left:auto;font-size:11px;color:var(--cs-faint);background:none;border:none;padding:2px 4px;cursor:pointer;font-family:inherit;border-radius:4px;transition:color .12s,background .12s}',
     '.hint:hover{color:var(--cs-ink);background:var(--cs-accentSoft)}',
-    '.recbar{position:fixed;top:12px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;background:var(--cs-panel);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:999px;padding:5px 8px 5px 13px;font:12px/1.6 system-ui;z-index:2147483646;pointer-events:auto;box-shadow:var(--cs-shadow);cursor:default;box-sizing:border-box;animation:cspop .12s ease-out}',
+    '.recbar{position:fixed;top:12px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;background:var(--cs-panel);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:999px;padding:5px 8px 5px 13px;font:12px/1.6 ' + UI_FONT + ';z-index:2147483646;pointer-events:auto;box-shadow:var(--cs-shadow);cursor:default;box-sizing:border-box;animation:cspop .12s ease-out}',
     '.recdot{width:8px;height:8px;border-radius:50%;background:var(--cs-err);flex:0 0 auto;animation:csrec 1.6s ease-in-out infinite}',
     '@keyframes csrec{0%,100%{opacity:1}50%{opacity:.25}}',
     '.recbar.paused .recdot{animation:none;background:var(--cs-faint)}',
     '.rectext{color:var(--cs-soft);white-space:nowrap;font-variant-numeric:tabular-nums}',
-    '.recbtn{background:transparent;color:var(--cs-soft);border:1px solid var(--cs-line);border-radius:999px;padding:2px 11px;font:12px system-ui;cursor:pointer;transition:background .12s,color .12s}',
+    '.recbtn{background:transparent;color:var(--cs-soft);border:1px solid var(--cs-line);border-radius:999px;padding:2px 11px;font:12px ' + UI_FONT + ';cursor:pointer;transition:background .12s,color .12s}',
     '.recbtn:hover{background:var(--cs-accentSoft);color:var(--cs-ink)}',
     '.recbtn.primary{background:var(--cs-accent);color:var(--cs-accentText);border-color:transparent;font-weight:500}',
     '.recbtn.primary:hover{filter:brightness(1.07);background:var(--cs-accent);color:var(--cs-accentText)}',

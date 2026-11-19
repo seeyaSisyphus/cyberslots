@@ -71,17 +71,22 @@ export function withSubagentAttribution(event: ToolUpsertEvent): ToolUpsertEvent
 
 /** 一次编辑工具的内容回执（E2「预测-实际」校验的唯一内容证据）。
  *
- *  只由 `content.diff.path` 绑定：`event.locations` 里的其它路径可能只是工具
+ *  只由 `content.diff.path` / `patch` 显式路径绑定：`event.locations` 里的其它路径可能只是工具
  *  读取/提及的文件，不能拿来当写盘证据。`full` = Write/Create（newText 即完整
- *  文件内容）；`replace` = Edit（oldText 在文件里必须恰好出现一次）。 */
+ *  文件内容）；`replace` = Edit（oldText 单点/全量替换）；`replaceAll` = 明确全量替换；
+ *  `patch` = unified diff / `*** Begin Patch` hunk 集合。 */
 export interface EditReceipt {
   /** 引擎上报的 diff 路径原文（绑定前由调用方规范化后比较）。 */
   path: string;
   /** 产出该回执的工具调用 id（必须与 noteEdit 的 toolCallId 一致）。 */
   toolCallId: string;
-  kind: 'full' | 'replace';
+  kind: 'full' | 'replace' | 'replaceAll' | 'patch';
   oldText?: string;
   newText: string;
+  /** `kind === 'patch'` 时保存单文件 unified diff / `*** Begin Patch` 片段。 */
+  patch?: string;
+  /** `*** Begin Patch` 等无 `\ No newline at end of file` 语法的格式允许末尾换行弹性匹配。 */
+  allowNoTrailingNewline?: boolean;
 }
 
 /** 明确是「整文件写入」的工具名（小写比较）。 */
@@ -99,36 +104,305 @@ const WRITE_TOOL_NAMES = new Set([
 /** 只有 toolKind 与 toolName 都缺失时才允许用标题兜底判 Write/Create。 */
 const WRITE_TITLE_RE = /^(?:writing|creating|写入|创建)/i;
 
+/** 已知只读子代理角色（Explore / Research / Plan / Scout / Reviewer）：
+ *  禁止将同回合主代理的 E2 编辑误废成 `opaqueWrites`。 */
+const READ_ONLY_SUBAGENT_ROLES = new Set([
+  'research',
+  'researcher',
+  'explore',
+  'explorer',
+  'plan',
+  'planner',
+  'scout',
+  'reviewer',
+  'security-reviewer',
+  'code-reviewer',
+  'code-auditor',
+  'read-only',
+  'readonly',
+]);
+
+/** 判断子代理任务卡是否属于已知只读角色。 */
+export function isReadOnlySubagent(event: Pick<ToolUpsertEvent, 'toolKind' | 'content'>): boolean {
+  if (event.toolKind?.toLowerCase() !== 'task') return false;
+  const raw = event.content?.subagent?.agentType?.trim().toLowerCase();
+  if (!raw) return false;
+  return READ_ONLY_SUBAGENT_ROLES.has(raw.slice(raw.lastIndexOf(':') + 1));
+}
+
+interface ParsedHunk {
+  oldStart?: number;
+  oldCount?: number;
+  anchor?: string;
+  oldLines: string[];
+  newLines: string[];
+  plusNoNewline: boolean;
+  atEof: boolean;
+}
+
+function linesMatchAt(lines: readonly string[], start: number, expected: readonly string[]): boolean {
+  if (start < 0 || start + expected.length > lines.length) return false;
+  for (let i = 0; i < expected.length; i += 1) {
+    if (lines[start + i] !== expected[i]) return false;
+  }
+  return true;
+}
+
+function parsePatchHunks(patchText: string): ParsedHunk[] | null {
+  const lines = patchText.replace(/\r\n/g, '\n').split('\n');
+  const hunks: ParsedHunk[] = [];
+  let cur: ParsedHunk | null = null;
+  let lastSide: string | null = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line.startsWith('@@')) {
+      const std = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/.exec(line);
+      const anchor = std ? std[5]?.trim() : line.slice(2).trim();
+      if (cur) hunks.push(cur);
+      cur = {
+        ...(std ? { oldStart: Number(std[1]), oldCount: Number(std[2] ?? 1) } : {}),
+        ...(anchor ? { anchor } : {}),
+        oldLines: [],
+        newLines: [],
+        plusNoNewline: false,
+        atEof: false,
+      };
+      lastSide = null;
+      continue;
+    }
+    if (!cur) {
+      if (line.trim() === '') continue;
+      return null;
+    }
+    if (line === '*** End of File') {
+      cur.atEof = true;
+      continue;
+    }
+    if (line === '\\ No newline at end of file') {
+      if (lastSide === '+') cur.plusNoNewline = true;
+      continue;
+    }
+    if ([' ', '-', '+'].includes(line.slice(0, 1))) {
+      const ch = line[0]!;
+      const body = line.slice(1);
+      if (ch !== '+') cur.oldLines.push(body);
+      if (ch !== '-') cur.newLines.push(body);
+      lastSide = ch;
+    } else if (line === '' && i < lines.length - 1) {
+      // 某些生成器会裁掉空上下文行末尾的空格
+      cur.oldLines.push('');
+      cur.newLines.push('');
+      lastSide = ' ';
+    } else if (line !== '') {
+      return null;
+    }
+  }
+  if (cur) hunks.push(cur);
+  return hunks.length > 0 ? hunks : null;
+}
+
+/** 将单文件 unified diff / `apply_patch` hunk 集合应用到已知基线内容上；模糊或歧义时返回 null。 */
+export function applyPatchReceipt(baseContent: string, patchText: string): string | null {
+  const hunks = parsePatchHunks(patchText);
+  if (!hunks) return null;
+  const normalizedBase = baseContent.replace(/\r\n/g, '\n');
+  const baseEndsWithNl = normalizedBase.endsWith('\n');
+  const lines = normalizedBase === '' ? [] : normalizedBase.split('\n');
+  if (baseEndsWithNl && lines.length > 0) lines.pop();
+
+  let cursor = 0;
+  const out: string[] = [];
+  let noNewlineAtEof = false;
+  let touchedEnd = false;
+
+  for (const hunk of hunks) {
+    if (hunk.oldCount !== undefined && hunk.oldLines.length !== hunk.oldCount) return null;
+    let matchIdx = -1;
+    if (hunk.oldStart && hunk.oldStart - 1 >= cursor && linesMatchAt(lines, hunk.oldStart - 1, hunk.oldLines)) {
+      matchIdx = hunk.oldStart - 1;
+    }
+    if (matchIdx < 0) {
+      if (hunk.oldLines.length === 0) {
+        if (lines.length !== 0 || cursor !== 0) return null;
+        matchIdx = 0;
+      } else if (hunk.atEof) {
+        const eofIdx = lines.length - hunk.oldLines.length;
+        if (eofIdx >= cursor && linesMatchAt(lines, eofIdx, hunk.oldLines)) matchIdx = eofIdx;
+      } else {
+        let searchFrom = cursor;
+        if (hunk.anchor) {
+          const first = lines.findIndex((l, idx) => idx >= cursor && l.includes(hunk.anchor!));
+          if (first >= cursor && first === lines.findLastIndex((l) => l.includes(hunk.anchor!))) {
+            searchFrom = first;
+          }
+        }
+        const matches: number[] = [];
+        for (let i = searchFrom; i <= lines.length - hunk.oldLines.length; i += 1) {
+          if (linesMatchAt(lines, i, hunk.oldLines)) matches.push(i);
+        }
+        if (matches.length !== 1) return null;
+        matchIdx = matches[0]!;
+      }
+    }
+    if (matchIdx < cursor) return null;
+    for (let i = cursor; i < matchIdx; i += 1) out.push(lines[i]!);
+    out.push(...hunk.newLines);
+    cursor = matchIdx + hunk.oldLines.length;
+    if (cursor === lines.length) touchedEnd = true;
+    if (hunk.plusNoNewline) noNewlineAtEof = true;
+  }
+
+  for (let i = cursor; i < lines.length; i += 1) out.push(lines[i]!);
+  if (out.length === 0) return '';
+  const hasNl = !noNewlineAtEof && (touchedEnd || baseEndsWithNl);
+  return out.join('\n') + (hasNl ? '\n' : '');
+}
+
+function parseBeginPatchReceipts(patchText: string, toolCallId: string): EditReceipt[] {
+  const lines = patchText.replace(/\r\n/g, '\n').split('\n');
+  const startIdx = lines.findIndex((l) => l.trim() === '*** Begin Patch');
+  const endIdx = lines.findLastIndex((l) => l.trim() === '*** End Patch');
+  if (startIdx < 0 || endIdx <= startIdx) return [];
+
+  const out: EditReceipt[] = [];
+  let i = startIdx + 1;
+  while (i < endIdx) {
+    const sec = /^\*\*\*\s+(Add|Update|Delete)\s+File:\s*(.+)$/.exec(lines[i++]!);
+    if (!sec) continue;
+    const op = sec[1]!;
+    const path = sec[2]!.trim();
+    const moved = op === 'Update' && lines[i]!.startsWith('*** Move to:');
+    if (moved) i += 1;
+    const body: string[] = [];
+    while (i < endIdx && !/^\*\*\* (?!End of File$)/.test(lines[i]!)) {
+      body.push(lines[i++]!);
+    }
+    if (!path || moved) continue;
+    if (op === 'Delete') {
+      out.push({ path, toolCallId, kind: 'full', newText: '', allowNoTrailingNewline: true });
+    } else if (op === 'Add' && body.every((l) => l.startsWith('+'))) {
+      out.push({
+        path,
+        toolCallId,
+        kind: 'full',
+        newText: body.length > 0 ? `${body.map((l) => l.slice(1)).join('\n')}\n` : '',
+        allowNoTrailingNewline: true,
+      });
+    } else if (op === 'Update') {
+      const patch = body.join('\n').trim();
+      if (patch.includes('@@')) out.push({ path, toolCallId, kind: 'patch', newText: '', patch, allowNoTrailingNewline: true });
+    }
+  }
+  return out;
+}
+
+function parseUnifiedDiffReceipts(patchText: string, toolCallId: string, fallbackPath?: string): EditReceipt[] {
+  const lines = patchText.replace(/\r\n/g, '\n').split('\n');
+  if (!/^(?:---|\+\+\+) /m.test(patchText)) {
+    return fallbackPath && /^@@/m.test(patchText)
+      ? [{ path: fallbackPath, toolCallId, kind: 'patch', newText: '', patch: patchText }]
+      : [];
+  }
+
+  const out: EditReceipt[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (!lines[i]!.startsWith('--- ')) {
+      i += 1;
+      continue;
+    }
+    const oldRaw = lines[i]!.slice(4).split('\t')[0]!.trim();
+    const plusLine = lines[i + 1];
+    if (!plusLine?.startsWith('+++ ')) {
+      i += 1;
+      continue;
+    }
+    const newRaw = plusLine.slice(4).split('\t')[0]!.trim();
+    i += 2;
+    const body: string[] = [];
+    while (i < lines.length && !/^(?:diff --git |--- )/.test(lines[i]!)) {
+      body.push(lines[i++]!);
+    }
+    const path = /^(?:\/dev\/null|a\/)/.test(oldRaw) && newRaw.startsWith('b/') ? newRaw.slice(2) : newRaw;
+    const patch = body.join('\n').trim();
+    if (newRaw !== '/dev/null' && path && patch.includes('@@')) {
+      out.push({ path, toolCallId, kind: 'patch', newText: '', patch });
+    }
+  }
+  return out;
+}
+
+function extractPatchTextFromEvent(
+  event: ToolUpsertEvent,
+  name: string,
+): { text: string; isBeginPatch: boolean; fallbackPath?: string } | undefined {
+  let text = typeof event.content?.patch === 'string' ? event.content.patch : '';
+  if (!text.trim() && (name === 'apply_patch' || name === 'patch')) {
+    const raw = event.content?.text?.trim() ?? '';
+    if (raw.startsWith('*** Begin Patch')) {
+      text = event.content!.text!;
+    } else if (raw.startsWith('{')) {
+      try {
+        const input = (JSON.parse(raw) as { input?: unknown }).input;
+        if (typeof input === 'string') text = input;
+      } catch {
+        /* ignore non-JSON or truncated JSON */
+      }
+    }
+  }
+  if (!text.trim()) return undefined;
+  const fallbackPath =
+    event.content?.diff?.path ??
+    (event.locations?.length === 1 ? event.locations[0] : undefined);
+  return { text, isBeginPatch: text.includes('*** Begin Patch'), fallbackPath };
+}
+
+function editDiffReceiptFor(event: ToolUpsertEvent, toolCallId: string, name: string, kind: string): EditReceipt | undefined {
+  const diff = event.content?.diff;
+  if (typeof diff?.path !== 'string' || !diff.path || typeof diff.newText !== 'string') return undefined;
+  // MultiEdit 的 diff 是多段编辑的聚合（或仅最终片段），无法按事件顺序重放。
+  if (name === 'multiedit' || name === 'multi_edit') return undefined;
+  // 已识别 Edit：只有 old+new 才能构成 replace；缺 old 时不得靠 kind/title 升级成 Write。
+  const full =
+    WRITE_TOOL_NAMES.has(name) ||
+    (name !== 'edit' && kind === 'write') ||
+    (!name && !kind && WRITE_TITLE_RE.test(event.title ?? ''));
+  if (full) return { path: diff.path, toolCallId, kind: 'full', newText: diff.newText };
+  if (typeof diff.oldText !== 'string' || !diff.oldText) return undefined;
+  return { path: diff.path, toolCallId, kind: 'replace', oldText: diff.oldText, newText: diff.newText };
+}
+
 /**
- * 从 tool.upsert 构造内容回执（null = 该工具没有可重放的内容证据）。
+ * 从 tool.upsert 构造全部可重放的内容回执（支持多文件 `apply_patch` 与 `content.patch`）。
+ */
+export function editReceiptsFor(event: ToolUpsertEvent): EditReceipt[] {
+  const toolCallId = (event.toolCallId ?? '').trim();
+  if (!toolCallId) return [];
+  const name = (event.toolName ?? '').trim().toLowerCase();
+  const kind = (event.toolKind ?? '').trim().toLowerCase();
+  const fromDiff = editDiffReceiptFor(event, toolCallId, name, kind);
+  if (fromDiff) return [fromDiff];
+  const patchSrc = extractPatchTextFromEvent(event, name);
+  if (!patchSrc) return [];
+  return patchSrc.isBeginPatch
+    ? parseBeginPatchReceipts(patchSrc.text, toolCallId)
+    : parseUnifiedDiffReceipts(patchSrc.text, toolCallId, patchSrc.fallbackPath);
+}
+
+/**
+ * 从 tool.upsert 构造内容回执（undefined = 该工具没有可重放的内容证据）。
  *
  * 判定顺序（宁可 no-receipt，不可把 Edit 当 Write）：
  *  1. toolName 命中 Write/Create 家族 → full；
  *  2. toolName 是已识别的 Edit/MultiEdit → 永不被 toolKind/title 改判
- *     （MultiEdit 聚合多段编辑，无法链式重放 → no-receipt）；
+ *     （MultiEdit 仅带 content.diff 时无法链式重放 → no-receipt）；
  *  3. toolKind === 'write' → full；
  *  4. toolKind 与 toolName 都缺失时，title 以 writing/creating/写入/创建 开头 → full；
- *  5. 否则只有 oldText（非空）+ newText 同时存在才算 replace。
+ *  5. oldText（非空）+ newText 同时存在 → replace；
+ *  6. 否则若携带完整 `content.patch` 或 `apply_patch` `*** Begin Patch` → patch/full。
  */
 export function editReceiptFor(event: ToolUpsertEvent): EditReceipt | undefined {
-  const toolCallId = (event.toolCallId ?? '').trim();
-  if (!toolCallId) return undefined;
-  const diff = event.content?.diff;
-  if (!diff || typeof diff.path !== 'string' || !diff.path) return undefined;
-  if (typeof diff.newText !== 'string') return undefined;
-  const name = (event.toolName ?? '').trim().toLowerCase();
-  const kind = (event.toolKind ?? '').trim().toLowerCase();
-  // MultiEdit 的 diff 是多段编辑的聚合（或仅最终片段），无法按事件顺序重放。
-  if (name === 'multiedit' || name === 'multi_edit') return undefined;
-  // 已识别 Edit：只有 old+new 才能构成 replace；缺 old 时不得靠 kind/title 升级成 Write。
-  const namedEdit = name === 'edit';
-  let full = WRITE_TOOL_NAMES.has(name);
-  if (!full && !namedEdit && kind === 'write') full = true;
-  if (!full && !name && !kind && WRITE_TITLE_RE.test(event.title ?? '')) full = true;
-  if (full) return { path: diff.path, toolCallId, kind: 'full', newText: diff.newText };
-  const oldText = typeof diff.oldText === 'string' ? diff.oldText : '';
-  if (oldText.length === 0) return undefined;
-  return { path: diff.path, toolCallId, kind: 'replace', oldText, newText: diff.newText };
+  return editReceiptsFor(event)[0];
 }
 
 /** 统一定义的「会写文件/可能间接写文件」的 toolKind。 */
@@ -643,7 +917,15 @@ function mutationPathsForEvent(event: ToolUpsertEvent): string[] | null {
   if (!editish) return null;
   const paths = new Set<string>(event.locations ?? []);
   if (event.content?.diff?.path) paths.add(event.content.diff.path);
+  for (const r of editReceiptsFor(event)) paths.add(r.path);
   return [...paths];
+}
+
+function receiptForPath(receipts: readonly EditReceipt[], targetPath: string, root: string): EditReceipt | undefined {
+  if (receipts.length === 0) return undefined;
+  const ops = pathOpsForPaths(root, targetPath);
+  const targetKey = pathKeyOf(ops.resolve(root, targetPath));
+  return receipts.find((r) => pathKeyOf(pathOpsForPaths(root, r.path).resolve(root, r.path)) === targetKey);
 }
 
 /** 主代理与过程流子代理共用同一条归因入口，SessionManager 只委托、不持有判定分支。 */
@@ -677,11 +959,14 @@ export function trackToolUpsertAttribution(
     }
     const editPaths = mutationPathsForEvent(event);
     const terminalBad = event.status === 'failed' || event.status === 'canceled';
-    if (!terminalBad && (kind === 'task' || editPaths?.length === 0)) sink.noteOpaqueWrite(sessionId);
+    if (!terminalBad && ((kind === 'task' && !isReadOnlySubagent(event)) || editPaths?.length === 0)) {
+      sink.noteOpaqueWrite(sessionId);
+    }
     if (editPaths) {
-      const receipt = editReceiptFor(event);
+      const receipts = editReceiptsFor(event);
       for (const p of editPaths) {
         if (isVirtualPath(p)) continue;
+        const receipt = receiptForPath(receipts, p, root);
         sink.noteEdit(sessionId, p, root, {
           toolCallId: event.toolCallId,
           status: event.status,

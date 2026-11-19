@@ -13,6 +13,7 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import { antigravityAccountPoolToOmpQuota } from '@shared/antigravity';
 import type { OmpAccountQuota, PublicSettings, UsageStatsResult } from '../rpc/protocol';
 import UsageStatsTab, { OmpAccountRow } from './UsageStatsTab';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -187,6 +188,60 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(host.textContent).toContain('Antigravity');
     expect(host.textContent).toContain('账号 1');
     expect(host.textContent).toContain('额度查询中');
+  });
+
+  it('多账号刷新期间（含 ready 无额度占位与旧值保留）首屏齐出全部账号卡，不一个个蹦出', async () => {
+    const fullQuota = accountPool(NOW, 0.72).accounts[0]!.quota!;
+    const firstSnap: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: NOW,
+      multiAccountSupported: true,
+      refreshing: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'a1@example.com', quota: fullQuota },
+        { slot: 2, isolated: true, configured: true, status: 'ready', email: 'a2@example.com' },
+        { slot: 3, isolated: true, configured: true, status: 'unknown', email: 'a3@example.com' },
+      ],
+    };
+    const finalSnap: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: NOW + 5000,
+      multiAccountSupported: true,
+      refreshing: false,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'a1@example.com', quota: fullQuota },
+        { slot: 2, isolated: true, configured: true, status: 'ready', email: 'a2@example.com', quota: accountPool(NOW, 0.35).accounts[0]!.quota! },
+        { slot: 3, isolated: true, configured: true, status: 'ready', email: 'a3@example.com', quota: accountPool(NOW, 0.91).accounts[0]!.quota! },
+      ],
+    };
+
+    let accountCalls = 0;
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return EMPTY_STATS;
+      if (method === 'usage.providerQuota') return [];
+      if (method === 'antigravity.accounts') {
+        accountCalls += 1;
+        return accountCalls === 1 ? firstSnap : finalSnap;
+      }
+      return null;
+    });
+
+    await renderTab();
+
+    // 首屏瞬间 3 个账号全部在位：1 号先显旧读数，2/3 号先出「额度查询中…」
+    expect(host.textContent).toContain('a1@example.com');
+    expect(host.textContent).toContain('a2@example.com');
+    expect(host.textContent).toContain('a3@example.com');
+    expect(host.textContent).toContain('72%');
+    expect(host.textContent).toContain('额度查询中');
+
+    // 1.5s 轮询拿回最终快照后原地补齐全部真实百分比
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 1_600));
+    });
+    expect(host.textContent).toContain('35%');
+    expect(host.textContent).toContain('91%');
+    expect(host.textContent).not.toContain('额度查询中');
   });
 
   it('刷新按钮只刷新账号池，刷新中显示 BrandSpinner 并保留旧快照', async () => {
@@ -451,5 +506,208 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
       .map((el) => (el as HTMLElement).style.background)
       .filter(Boolean);
     expect(statusDots).toEqual(['var(--warn)', 'var(--warn)', 'var(--err)']);
+  });
+
+  it('合并计费池账号（argonInGemini: true）显示为 Gemini + Argon，不重复渲染独立 Argon 行', async () => {
+    const mergedPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 8,
+      queriedAt: NOW,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 8,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'merged@example.com',
+          quota: {
+            queriedAt: NOW,
+            argonInGemini: true,
+            windows: [
+              { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+              { channel: 'thirdParty', window: 'weekly', remainingFraction: 1 },
+              { channel: 'gemini', window: '5h', remainingFraction: 0.99 },
+              { channel: 'gemini', window: 'weekly', remainingFraction: 0.28 },
+            ],
+          },
+        },
+      ],
+    };
+    const projected = antigravityAccountPoolToOmpQuota(mergedPool);
+
+    await act(async () => {
+      root.render(
+        <div className="divide-y">
+          {projected.accounts.map((acc) => (
+            <OmpAccountRow key={acc.label} account={acc} lang="zh" />
+          ))}
+        </div>,
+      );
+    });
+
+    const text = host.textContent ?? '';
+    expect(text).toContain('merged@example.com');
+    expect(text).toContain('Claude');
+    expect(text).toContain('Gemini + Argon');
+    expect(text).toContain('5小时');
+    expect(text).toContain('7天');
+    expect(text).toContain('99%');
+    expect(text).toContain('28%');
+    const tanks = [...host.querySelectorAll('svg[data-quota-level]')].map((el) => ({
+      level: el.getAttribute('data-quota-level'),
+      tone: el.getAttribute('data-quota-tone'),
+    }));
+    expect(tanks).toEqual([
+      { level: '100', tone: 'ok' },
+      { level: '28', tone: 'warn' },
+    ]);
+  });
+
+  it('24h staleQuota 标记、单槽刷新与 antigravity.accountsUpdated 推送实时更新', async () => {
+    const staleAt = NOW - 3 * 3_600_000;
+    const stalePool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: staleAt,
+      multiAccountSupported: true,
+      refreshing: true,
+      refreshingSlots: [2],
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          staleQuota: {
+            queriedAt: staleAt,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.35 }],
+          },
+        },
+        {
+          slot: 2,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          quota: {
+            queriedAt: NOW,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.9 }],
+          },
+        },
+      ],
+    };
+
+    const callSpy = vi.spyOn(client, 'call').mockImplementation(async (method, params) => {
+      if (method === 'usage.stats') return EMPTY_STATS;
+      if (method === 'usage.providerQuota') return [];
+      if (method === 'usage.ompQuota') return { ok: false, accounts: [], queriedAt: NOW };
+      if (method === 'antigravity.accounts') return stalePool;
+      if (method === 'antigravity.accountRefresh') {
+        const slot = (params as { slot: number }).slot;
+        return { ...stalePool, refreshing: true, refreshingSlots: [slot] };
+      }
+      return null;
+    });
+
+    await renderTab();
+
+    expect(host.querySelector('[data-account-stale]')?.textContent).toContain('参考 · 3h');
+    const slotRefreshBtns = [...host.querySelectorAll<HTMLButtonElement>('button[aria-label="刷新此账号额度"]')];
+    expect(slotRefreshBtns).toHaveLength(2);
+    expect(slotRefreshBtns[0]!.disabled).toBe(false);
+    expect(slotRefreshBtns[1]!.disabled).toBe(true);
+    expect(slotRefreshBtns[1]!.querySelector('svg[aria-label="loading"]')).toBeTruthy();
+
+    await act(async () => {
+      slotRefreshBtns[0]!.click();
+      await Promise.resolve();
+    });
+    expect(callSpy).toHaveBeenCalledWith('antigravity.accountRefresh', { slot: 1 }, 60_000);
+
+    // 推送新快照后，立即消除 stale 标记并呈现实时额度
+    await act(async () => {
+      useRemoteStore.getState().handleEvent('antigravity.accountsUpdated', {
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: true,
+        refreshing: false,
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: NOW,
+              windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.95 }],
+            },
+          },
+          stalePool.accounts[1]!,
+        ],
+      });
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain('95%');
+    expect(host.querySelector('[data-account-stale]')).toBeNull();
+  });
+
+  it('unpair() 调用 resetAntigravityPoolCache 清空存活组件快照且保留订阅以接收新主机推送', async () => {
+    const initialPool: AntigravityAccountPoolSnapshot = {
+      poolId: 'host-a',
+      revision: 1,
+      activeSlot: 1,
+      queriedAt: NOW,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          email: 'old-host@example.com',
+          quota: { queriedAt: NOW, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.42 }] },
+        },
+      ],
+    };
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return EMPTY_STATS;
+      if (method === 'usage.providerQuota') return [];
+      if (method === 'usage.ompQuota') return { ok: false, accounts: [], queriedAt: NOW };
+      if (method === 'antigravity.accounts') return initialPool;
+      return null;
+    });
+    await renderTab();
+    expect(host.textContent).toContain('old-host@example.com');
+    expect(host.textContent).toContain('42%');
+
+    // 解绑设备：存活组件应立即清空旧主机快照
+    await act(async () => {
+      useRemoteStore.getState().unpair();
+      await Promise.resolve();
+    });
+    expect(host.textContent).not.toContain('old-host@example.com');
+    expect(host.textContent).not.toContain('42%');
+
+    // 重新连接新主机后，存活组件无需重挂仍能实时收到 antigravity.accountsUpdated 推送
+    await act(async () => {
+      useRemoteStore.getState().handleEvent('antigravity.accountsUpdated', {
+        poolId: 'host-b',
+        revision: 1,
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: true,
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            email: 'new-host@example.com',
+            quota: { queriedAt: NOW, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.97 }] },
+          },
+        ],
+      });
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain('new-host@example.com');
+    expect(host.textContent).toContain('97%');
   });
 });

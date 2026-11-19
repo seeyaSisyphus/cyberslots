@@ -22,6 +22,7 @@ import type { SessionWorkspaceUpdateRequest } from '@shared/ipc';
 import { mergeSessionListTitles, mergeSessionTitle } from '@shared/remote';
 import { shouldAnnounceSubagentApply } from '@shared/subagentApply';
 import { stripIpcError } from '@shared/ipcError';
+import { isSwarmSnapshot } from '@shared/swarmRail';
 import { liveProjectKeys, pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { isAnnotationSelection, isCodeSelection, isRaceArtifactSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
@@ -40,13 +41,17 @@ import {
   announceSystem,
   autoTitleSession,
   bumpSessionUpdatedAt,
+  bumpSwarmRefreshSeq,
   CHANGES_DISMISS_KEY,
+  clearSessionSwarmDismiss,
   COLLAPSED_PROJECTS_KEY,
   COLLAPSED_WORKSPACES_KEY,
+  currentSwarmRefreshSeq,
   HIDE_EMPTY_GROUPS_STORAGE_KEY,
   isDefaultTitle,
   mergeHydratedMessages,
   mutateUi,
+  nextSwarmRefreshSeq,
   normPath,
   pathKeyEq,
   isSameOrUnder,
@@ -65,6 +70,7 @@ import {
   sessionMetasEqual,
   SHADOW_DISMISS_KEY,
   stampTurnStart,
+  SWARM_DISMISS_KEY,
   TOWER_DISMISS_KEY,
   turnErrorRetryInFlight,
   withIpcTimeout,
@@ -222,6 +228,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   dismissedShadowRefusal: readDismissMap(SHADOW_DISMISS_KEY),
   dismissedContextOverflow: readDismissMap(CTX_OVERFLOW_DISMISS_KEY),
   dismissedTower: readDismissMap(TOWER_DISMISS_KEY),
+  dismissedSwarm: readDismissMap(SWARM_DISMISS_KEY),
   workflowDismissed: readDismissMap(WORKFLOW_DISMISS_KEY),
   modelPickerRequests: {},
   changesRefreshTick: {},
@@ -352,7 +359,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     let meta: Awaited<ReturnType<typeof window.cyberslots.sessionCreate>> | undefined;
     try {
       const engineDef = get().settings?.engineDefaults?.[req.engine];
-      meta = await withIpcTimeout(window.cyberslots.sessionCreate(engineDef?.effort ? { ...req, effort: engineDef.effort } : req), '创建会话').catch((err) => {
+      meta = await withIpcTimeout(window.cyberslots.sessionCreate(engineDef?.effort ? { ...req, effort: engineDef.effort } : req), translate('opCreateSession')).catch((err) => {
         // 主进程卡口兜底（预查后被撤信/竞态）：弹信任框重试，不当错误上抛。
         if (String(err?.message ?? err).includes('UNTRUSTED_WORKSPACE')) {
           useTrustStore.getState().requestTrust({ engine: req.engine, cwd: trustCwd, resume: () => get().createSession(req) });
@@ -534,7 +541,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   async forkSession(id) {
     set({ creating: true, creatingEngine: get().sessions.find((s) => s.id === id)?.engine ?? null });
     try {
-      const meta = await withIpcTimeout(window.cyberslots.sessionFork(id), '创建分支');
+      const meta = await withIpcTimeout(window.cyberslots.sessionFork(id), translate('opForkSession'));
       set((s) => ({
         sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
         ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
@@ -558,7 +565,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       // 分支的 plan 隔离与引擎默认思考档由主进程 fork 的 sidechat 路径统一落定
       //（与手机端 sidechat.open 同一条链，见 SessionManager.applySidechatDefaults），
       // 这里只采用返回的最终 meta，不再本地补写 —— 两端各写一份必然漂移。
-      const meta = await withIpcTimeout(window.cyberslots.sessionFork(parentId, { sidechat: true }), '打开侧边对话');
+      const meta = await withIpcTimeout(window.cyberslots.sessionFork(parentId, { sidechat: true }), translate('opOpenSidechat'));
       set((s) => ({
         sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
         ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
@@ -882,6 +889,14 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     const next = { ...get().dismissedTower, [sessionId]: signature };
     persistDismissMap(TOWER_DISMISS_KEY, next);
     set({ dismissedTower: next });
+  },
+
+  dismissSwarm(sessionId, signature) {
+    const next = { ...get().dismissedSwarm };
+    if (signature) next[sessionId] = signature;
+    else delete next[sessionId];
+    persistDismissMap(SWARM_DISMISS_KEY, next);
+    set({ dismissedSwarm: next });
   },
 
   dismissWorkflowRail(sessionId, signature) {
@@ -1299,9 +1314,13 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     set((s) => ({ undoing: { ...s.undoing, [sessionId]: true } }));
     try {
       const removed = await window.cyberslots.sessionUndo(sessionId, messageId);
+      bumpSwarmRefreshSeq(sessionId);
+      clearSessionSwarmDismiss(set, get, sessionId);
       mutateUi(set, sessionId, (ui) => {
         const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
-        return idx < 0 ? ui : { ...ui, messages: ui.messages.slice(0, idx) };
+        return idx < 0
+          ? { ...ui, swarmSnapshot: undefined }
+          : { ...ui, swarmSnapshot: undefined, messages: ui.messages.slice(0, idx) };
       });
       set((s) => ({
         composerDrafts: {
@@ -1356,7 +1375,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       mutateUi(set, activeSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, current: effective } }));
     } catch (err) {
       // Same as setModel: surface failures without optimistic UI updates.
-      showToast({ message: `⚠ 切换权限模式失败：${stripIpcError(err)}`, kind: 'warn' });
+      showToast({ message: translate('switchModeFailed', { msg: stripIpcError(err) }), kind: 'warn' });
       return;
     }
   },
@@ -1379,7 +1398,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       mutateUi(set, activeSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, planMode: effective } }));
     } catch (err) {
       // Same as setMode: surface failures without optimistic UI updates.
-      showToast({ message: `⚠ 切换计划模式失败：${stripIpcError(err)}`, kind: 'warn' });
+      showToast({ message: translate('switchPlanModeFailed', { msg: stripIpcError(err) }), kind: 'warn' });
       return;
     }
   },
@@ -1482,7 +1501,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     return runContinueTurn({
       archived: get().sessions.find((m) => m.id === sessionId)?.archived === true,
       native: () => window.cyberslots.sessionContinue(sessionId),
-      fallback: () => get().sendPromptTo(sessionId, '继续'),
+      fallback: () => get().sendPromptTo(sessionId, translate('continuePrompt')),
       onError: (err) =>
         rlog.warn('chat', 'sessionContinue ipc failed', { sessionId, err: String(err) }),
     });
@@ -1529,6 +1548,40 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     }
   },
 
+  async refreshSwarm(sessionId, opts) {
+    const seq = nextSwarmRefreshSeq(sessionId);
+    const startSession = get().sessions.find((m) => m.id === sessionId);
+    const startEngineSessionId = startSession?.engineSessionId;
+    const startEngine = startSession?.engine;
+    const startSlot = startSession?.antigravityAccountSlot;
+    try {
+      const snap = await window.cyberslots?.sessionSwarmSnapshot?.(sessionId);
+      if (currentSwarmRefreshSeq(sessionId) !== seq) return;
+      const currentSession = get().sessions.find((m) => m.id === sessionId);
+      if (!isSwarmSnapshot(snap) || !currentSession) return;
+      if (
+        currentSession.engine !== startEngine ||
+        currentSession.antigravityAccountSlot !== startSlot ||
+        currentSession.engineSessionId !== startEngineSessionId
+      ) {
+        return;
+      }
+      const prevSnap = get().ui[sessionId]?.swarmSnapshot;
+      if (prevSnap && snap.readAt < prevSnap.readAt) return;
+      if (snap.status === 'not-initialized' && !prevSnap) return;
+      mutateUi(set, sessionId, (ui) => ({ ...ui, swarmSnapshot: snap }));
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      rlog.warn('chat', 'swarm snapshot refresh failed', {
+        sessionId,
+        detail,
+      });
+      if (opts?.surfaceError && currentSwarmRefreshSeq(sessionId) === seq) {
+        showToast({ message: detail, kind: 'warn' });
+      }
+    }
+  },
+
 }));
 
 /** 会话仍是默认标题时按首条消息规则自动命名 —— 赛马直发等「无提问
@@ -1565,9 +1618,6 @@ registerChatRaceBridge({
     useChatStore.setState({ sessions });
   },
   announceSystem,
-  sendRaceResult(sessionId, result) {
-    return useChatStore.getState().sendRaceResult(sessionId, result);
-  },
   getWorkspaceAutoTrust() {
     return useChatStore.getState().settings?.workspaceAutoTrust ?? false;
   },

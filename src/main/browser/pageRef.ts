@@ -27,8 +27,22 @@ export interface BuiltinPageMeta {
   epoch: number;
   owner: "user" | "agent";
   active: boolean;
+  visible?: boolean;
   url: string;
   title: string;
+}
+
+/** 裁剪/元素/整页截图的像素→页面 CSS 视口坐标反映射（供 click_at/hover 默认 space='shot' 使用，不污染整页 shotScale）。 */
+export interface ShotClipMap {
+  originX: number;
+  originY: number;
+  shotW: number;
+  shotH: number;
+  cssW: number;
+  cssH: number;
+  beyondViewport?: boolean;
+  scrollX?: number;
+  scrollY?: number;
 }
 
 /**
@@ -50,6 +64,8 @@ export interface PageRef extends MockRouteBucket {
   screenshotAt: number;
   /** 最近一次截图像素尺寸 → 页面 CSS 视口尺寸（click_at/hover 坐标反算）。 */
   shotScale?: { shotW: number; shotH: number; cssW: number; cssH: number };
+  /** 最近一次裁剪/元素/整页截图的像素 → CSS 视口偏移缩放映射（与整页 shotScale 独立）。 */
+  shotClipMap?: ShotClipMap;
   lastScreenshotSurface?: ScreenshotSurface;
   /** 页面级 CDP 会话缓存（快照/uid 回指/离屏截图共用；换页/清桶时 detach）。 */
   cdp?: CDPSession;
@@ -90,6 +106,10 @@ export interface PageRef extends MockRouteBucket {
   snapPage: Page | undefined;
   /** 最近一次 snapshot 文本（find 的搜索底稿，按会话存）。 */
   lastSnapshotText: string | undefined;
+  /** 最近一次 snapshot({ boxes: true }) 的 uid → 视口矩形（供 visual_compare 差异区归因）。 */
+  lastSnapshotBoxes?: Map<number, { x: number; y: number; width: number; height: number; role?: string; name?: string }>;
+  /** agent 是否显式通过 select_page 选中了 user tab（收起面板时保留该 user tab 状态并切虚拟视口）。 */
+  userTabExplicit?: boolean;
   /** 当前挂起等待 handle_dialog 处理的 JS 对话框（非空时常规 DOM 动作先拦截提示）。 */
   pendingDialog?: PendingDialogEntry;
   /** 本桶增量仿真状态（emulate 工具跨调用合并 CSS 媒体特性/网络/视口用）。 */

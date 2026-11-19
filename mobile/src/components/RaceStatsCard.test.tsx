@@ -11,9 +11,10 @@ import type { Root } from 'react-dom/client';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import type { RemoteRaceGroup } from '../rpc/protocol';
+import { makeTestRaceViewModel } from '@test/raceViewModelFixture';
 import RaceStatsCard from './RaceStatsCard';
 import { useI18nStore } from '../i18n';
+import { useRemoteStore } from '../store/remoteStore';
 
 describe('RaceStatsCard · 赛马统计不换行测试', () => {
   let container: HTMLDivElement;
@@ -34,25 +35,15 @@ describe('RaceStatsCard · 赛马统计不换行测试', () => {
   });
 
   it('用时值与表头均包含 whitespace-nowrap，长用时（1m 23s）不折行', async () => {
-    const race: RemoteRaceGroup = {
+    const race = makeTestRaceViewModel({
       id: 'race-stats-1',
       prompt: '测试赛马统计',
       stage: 'done',
-      repairRound: 0,
       roles: {
         racerA: { engine: 'codex' },
         racerB: { engine: 'kimi' },
       },
       sessions: { racerA: 'sa', racerB: 'sb' },
-      roleViews: {},
-      artifacts: {},
-      finalPlanVersion: 0,
-      hasFinalPlan: false,
-      awaitingDecision: false,
-      awaitingFinalize: false,
-      preJudgeReviewing: false,
-      maxRepairRounds: 3,
-      interrupted: false,
       stats: {
         planning: {
           durationMs: 83_000, // 1m 23s
@@ -63,7 +54,7 @@ describe('RaceStatsCard · 赛马统计不换行测试', () => {
       },
       createdAt: 1000,
       updatedAt: 2000,
-    };
+    }, {}, { includeBodies: false });
 
     await act(async () => {
       root.render(<RaceStatsCard race={race} />);
@@ -92,26 +83,17 @@ describe('RaceStatsCard · 赛马统计不换行测试', () => {
   });
 
   it('进行中的阶段（rebuttal）展示动态用时与 BrandSpinner，绝不显示 0s', async () => {
-    const race: RemoteRaceGroup = {
+    const now = Date.now();
+    const race = makeTestRaceViewModel({
       id: 'race-stats-2',
       prompt: '测试赛马统计',
       stage: 'rebuttal',
-      stageAt: Date.now() - 45_000,
-      repairRound: 0,
+      stageAt: now - 45_000,
       roles: {
         racerA: { engine: 'codex' },
         racerB: { engine: 'kimi' },
       },
       sessions: { racerA: 'sa', racerB: 'sb' },
-      roleViews: {},
-      artifacts: {},
-      finalPlanVersion: 0,
-      hasFinalPlan: false,
-      awaitingDecision: false,
-      awaitingFinalize: false,
-      preJudgeReviewing: false,
-      maxRepairRounds: 3,
-      interrupted: false,
       stats: {
         planning: {
           durationMs: 60_000,
@@ -128,7 +110,7 @@ describe('RaceStatsCard · 赛马统计不换行测试', () => {
       },
       createdAt: 1000,
       updatedAt: 2000,
-    };
+    }, {}, { includeBodies: false, now });
 
     await act(async () => {
       root.render(<RaceStatsCard race={race} />);
@@ -148,32 +130,21 @@ describe('RaceStatsCard · 赛马统计不换行测试', () => {
   it('等人工/无在飞回合（stageAt 缺省）→ 显示「已暂停」且无 loading 动效', async () => {
     // 计时口径：用时只算 AI 跑的时间。等用户决策/审核、故障待处理期间
     // 主进程不置 stageAt（停表），卡片不得显示「进行中」误导为 AI 还在跑。
-    const race: RemoteRaceGroup = {
+    const race = makeTestRaceViewModel({
       id: 'race-stats-paused',
       prompt: '测试赛马停表',
       stage: 'judging',
-      // 关键：stageAt 缺省 = 没有 AI 在跑。
-      repairRound: 0,
       roles: {
         racerA: { engine: 'codex' },
         racerB: { engine: 'kimi' },
       },
       sessions: { racerA: 'sa', racerB: 'sb' },
-      roleViews: {},
-      artifacts: {},
-      finalPlanVersion: 0,
-      hasFinalPlan: false,
-      awaitingDecision: true,
-      awaitingFinalize: false,
-      preJudgeReviewing: false,
-      maxRepairRounds: 3,
-      interrupted: false,
       stats: {
         judging: { durationMs: 42_000, inputTokens: 1_000, outputTokens: 500, costUsd: 0.01 },
       },
       createdAt: 1000,
       updatedAt: 2000,
-    };
+    }, {}, { includeBodies: false });
 
     await act(async () => {
       root.render(<RaceStatsCard race={race} />);
@@ -185,5 +156,40 @@ describe('RaceStatsCard · 赛马统计不换行测试', () => {
     expect(container.querySelectorAll('.brand-sparkle').length).toBe(0);
     // 已入账的用时照常展示（停表不等于清零）。
     expect(container.textContent).toContain('42s');
+  });
+
+  it('未匹配费率的阶段与总计展示「—」而非 ¥0；混合已计价与未计价阶段总计带「≥」下限符号', async () => {
+    const prevSettings = useRemoteStore.getState().settings;
+    useRemoteStore.setState({ settings: { displayCurrency: 'cny', cnyRate: 7.2 } as never });
+    const partialRace = makeTestRaceViewModel({
+      id: 'race-stats-partial',
+      prompt: '部分未计价测试',
+      stage: 'done',
+      roles: { racerA: { engine: 'codex' }, builder: { engine: 'dsh', modelId: 'custom-unpriced' } },
+      sessions: { racerA: 'sa', builder: 'sb' },
+      stats: {
+        planning: { durationMs: 10_000, inputTokens: 10_000, outputTokens: 1_000, costUsd: 1 },
+        building: { durationMs: 20_000, inputTokens: 50_000, outputTokens: 2_000, costUsd: 0 },
+      },
+      createdAt: 1000,
+      updatedAt: 2000,
+    }, {}, { includeBodies: false });
+
+    try {
+      await act(async () => {
+        root.render(<RaceStatsCard race={partialRace} />);
+      });
+
+      expect(container.textContent).toContain('—');
+      expect(container.textContent).toContain('≥¥7.20');
+      expect(container.textContent).not.toContain('¥0');
+      const grids = Array.from(container.querySelectorAll('div[class*="grid-cols-"]'));
+      expect(grids.length).toBe(4);
+      for (const grid of grids) {
+        expect(grid.className).toContain('grid-cols-[1fr_56px_52px_52px_56px]');
+      }
+    } finally {
+      useRemoteStore.setState({ settings: prevSettings });
+    }
   });
 });

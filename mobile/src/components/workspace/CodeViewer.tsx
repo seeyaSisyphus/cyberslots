@@ -17,6 +17,7 @@ import { MessageSquarePlus } from 'lucide-react';
 
 import type { LineDiff } from '@shared/diffRows';
 import { buildHighlightedSource, gutterKind, visualCols } from './sourcePreview';
+import { translate } from '../../i18n';
 
 const ROW_H = 20;
 const OVERSCAN = 30;
@@ -185,7 +186,7 @@ export function CodeViewer({
   if (lines.length === 0 || (lines.length === 1 && lines[0] === '')) {
     return (
       <div className="flex h-full items-center justify-center overflow-auto text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-        空文件
+        {translate('emptyFile')}
       </div>
     );
   }
@@ -228,7 +229,7 @@ export function CodeViewer({
               style={{ background: 'var(--ink)', color: 'var(--bg)' }}
             >
               <MessageSquarePlus size={13} className="shrink-0" />
-              添加到对话
+              {translate('addToChat')}
             </button>
           </div>,
           document.body,

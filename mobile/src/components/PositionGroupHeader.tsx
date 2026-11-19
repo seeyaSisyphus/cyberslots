@@ -104,7 +104,8 @@ export function PositionGroupHeader({
       ? new Set(group.sessions.flatMap((s) => s.workspaceRoots ?? (s.cwd ? [s.cwd] : []))).size
       : 0);
   const dispatching = useRemoteStore((s) => s.dispatching);
-  const races = useRemoteStore((s) => s.races);
+  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
+  const races = useMemo(() => Object.values(raceViewModels ?? {}), [raceViewModels]);
 
   const locallyRead = useRemoteStore((s) => s.locallyRead);
 

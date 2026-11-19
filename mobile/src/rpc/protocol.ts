@@ -13,6 +13,7 @@ import type {
   SessionSummary as SharedSessionSummary,
   SafeSessionMeta as SharedSafeSessionMeta,
   PublicScreencastSettings,
+  RemoteSwarmSnapshot,
   RemoteTowerSnapshot,
   RemoteBackgroundTask,
   RemoteWorkspaceEntry,
@@ -139,7 +140,15 @@ export type {
   RemoteSkillProposalsView,
   RemoteMessageBody,
   RemoteSelectionRef,
+  RemoteSelectionSnapshotResult,
+  RemoteRemoveQueuedResult,
   RemoteUndoResult,
+  RemoteSwarmBoardPost,
+  RemoteSwarmBoardView,
+  RemoteSwarmMemberView,
+  RemoteSwarmPlanThreadView,
+  RemoteSwarmPlanView,
+  RemoteSwarmSnapshot,
   RemoteTowerSnapshot,
   RemoteBackgroundTask,
   SessionDigest,
@@ -201,8 +210,13 @@ export type {
   OmpQuota,
   ModelUsageRow,
   ShadowRefusal as RemoteShadowRefusal,
+  WebDebugCard,
+  CodeSelection,
+  TerminalSelection,
+  AnnotationSelection,
   ChatSelection,
   RaceArtifactSelection,
+  WorkflowAgentTranscript,
 } from '@shared/types';
 export type {
   STTProviderType,
@@ -263,6 +277,11 @@ export interface SessionRuntimeView {
   tower?: boolean;
   towerSnapshot?: RemoteTowerSnapshot;
   towerRunning?: number;
+  /** Antigravity 原生 Swarm 只读看板快照（swarm.snapshot 事件喂值 + 冷启动补拉）。 */
+  swarmSnapshot?: RemoteSwarmSnapshot;
+  /** Swarm 后台台账中的实时在跑业务成员数（缺省 = 0）。 */
+  swarmRunning?: number;
+  /** 思考档位值域；model = 值域所属模型（omp 随模型变化，服务端已按此作废旧模型值域）。 */
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
   capabilities?: SessionCapabilities;
@@ -305,7 +324,27 @@ export type {
   RemoteRaceResult,
   RemoteRaceRoleDefault,
   RemoteRaceRoleView,
+  RemoteRaceUpdatedEvent,
 } from '@shared/remote';
+
+export type {
+  RaceBannerViewModel,
+  RaceBannerSurfaceActions,
+  RaceLaneHeaderSurfaceActions,
+  RacePillSurfaceActions,
+  RacePillViewModel,
+  RaceRoleViewModel,
+  RaceStageBodySurfaceActions,
+  RaceSurfaceActions,
+  RaceSurfacePlatform,
+  RaceTopbarSurfaceActions,
+  RaceViewEnvelopeHead,
+  RaceViewModel,
+  RaceViewRoleConfig,
+  RaceViewStageClock,
+  ResolveRaceSurfaceOptions,
+} from '@shared/raceViewModel';
+export { resolveRaceSurfaceActions } from '@shared/raceViewModel';
 
 /** 赛马角色配置投影：canonical 的 engine 是 EngineId 联合，移端按 string 放宽。 */
 export type RemoteRaceRoleConfig = Omit<SharedRemoteRaceRoleConfig, 'engine'> & { engine: EngineId };

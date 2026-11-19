@@ -13,16 +13,17 @@ import {
   type UsageStatsQuery,
   type UsageStatsResult,
 } from '@shared/types';
-import { stripGatewaySegments, stripModelVariantSuffix } from '@shared/modelName';
 import { isInheritedTurnEnd, normalizeTurnUsage } from '@shared/usageSummary';
-import { isImplausibleContextUsed } from '@shared/usageSeed';
 import { log } from '../../log/logger';
 import { writeJsonAtomic } from '../../util/atomicFile';
 import {
-  estimateRowCostUsd,
-  findPricingWithGatewayFallback,
-  pricingTable,
-} from '../../usage/pricing';
+  computePricedRowSegments,
+  computeRowSegments,
+  normalizeUsageModelKey,
+  type PricedRowSegment,
+  type UsageRowSegment,
+} from '../../usage/effectiveUsageCore';
+import { pricingTable } from '../../usage/pricing';
 import {
   UsageLedger,
   usageRowFpVariants,
@@ -81,124 +82,23 @@ export interface UsageLedgerHost {
   ) => UsageRow[];
 }
 
-/** 计费归一化纯函数：解析别名、剥网关段与 `[1M]` 变体后缀并转小写。 */
+/** 计费归一化纯函数：解析别名、剥网关段与 `[1M]` 变体后缀并转小写（委托 effectiveUsageCore）。 */
 export function normalizeModelName(model: string): string {
-  let name = model.trim();
-  if (!name) return '';
-  name = resolveClaudeActualModelId(name.toLowerCase());
-  const slash = name.indexOf('/');
-  if (slash >= 0 && slash < name.length - 1) name = name.slice(slash + 1);
-  name = stripGatewaySegments(name);
-  name = name.replace(/\[[^\]]*\]/g, '').trim().toLowerCase();
-  return name;
+  return normalizeUsageModelKey(model, resolveClaudeActualModelId);
 }
 
-/** 行 → 按模型分账的归集段（usageStats / ownUsageCost / turnUsageCosts 共用唯一实现）。 */
-export function rowSegments(
-  row: UsageRow,
-): Array<{
-  model: string;
-  display: string;
-  input: number;
-  output: number;
-  cached: number;
-  calls?: number;
-  contextUsed?: number;
-}> {
-  const mainModel = normalizeModelName(row.model);
-  const mainDisplay = stripModelVariantSuffix(resolveClaudeActualModelId(row.display || row.model));
-  const contextUsed = isImplausibleContextUsed(row.contextUsed) ? undefined : row.contextUsed;
-  const segs = row.byModel;
-  if (!segs?.length) {
-    return [
-      {
-        model: mainModel,
-        display: mainDisplay,
-        input: row.input,
-        output: row.output,
-        cached: row.cached,
-        calls: row.calls,
-        contextUsed,
-      },
-    ];
-  }
-  const out = segs.map((s) => {
-    const model = normalizeModelName(s.model);
-    return {
-      model,
-      display: stripModelVariantSuffix(resolveClaudeActualModelId(s.model)),
-      input: s.inputTokens,
-      output: s.outputTokens,
-      cached: s.cachedInputTokens ?? 0,
-      ...(s.calls != null ? { calls: s.calls } : {}),
-      ...(model === mainModel ? { contextUsed } : {}),
-    };
-  });
-  const sum = out.reduce(
-    (a, s) => ({
-      i: a.i + s.input,
-      o: a.o + s.output,
-      c: a.c + s.cached,
-      n: a.n + (s.calls ?? 0),
-    }),
-    { i: 0, o: 0, c: 0, n: 0 },
-  );
-  const ri = row.input - sum.i;
-  const ro = row.output - sum.o;
-  const rc = row.cached - sum.c;
-  const restCalls = row.calls - sum.n;
-  if (ri > 0 || ro > 0 || rc > 0 || restCalls > 0) {
-    const restDisplay = row.display
-      ? mainDisplay
-      : (out.find((s) => s.model === mainModel)?.display ?? mainDisplay);
-    out.push({
-      model: mainModel,
-      display: restDisplay,
-      input: Math.max(0, ri),
-      output: Math.max(0, ro),
-      cached: Math.max(0, rc),
-      ...(restCalls > 0 ? { calls: restCalls } : {}),
-      contextUsed,
-    });
-  }
-  return out;
+/** 行 → 按模型分账的归集段（usageStats / ownUsageCost / snapshotSessionUsage / turnUsageCosts 共用唯一实现）。 */
+export function rowSegments(row: UsageRow): UsageRowSegment[] {
+  return computeRowSegments(row, resolveClaudeActualModelId);
 }
 
-/** 段级计费（USD 口径）。 */
+/** 段级计费（USD 口径，委托 effectiveUsageCore）。 */
 export function priceRowSegments(
   row: UsageRow,
   cnyRate: number,
   table: readonly PricingEntry[],
-): Array<{
-  model: string;
-  display: string;
-  input: number;
-  output: number;
-  cached: number;
-  calls?: number;
-  costUsd: number;
-  pricing?: PricingEntry;
-}> {
-  return rowSegments(row).map((s) => {
-    if (s.input + s.output + s.cached <= 0) return { ...s, costUsd: 0 };
-    const entry =
-      findPricingWithGatewayFallback(s.display, table) ??
-      findPricingWithGatewayFallback(s.model, table);
-    if (!entry) return { ...s, costUsd: 0 };
-    return {
-      ...s,
-      costUsd: estimateRowCostUsd(
-        entry,
-        row.ts,
-        s.input,
-        s.output,
-        s.cached,
-        cnyRate,
-        s.contextUsed,
-      ),
-      pricing: entry,
-    };
-  });
+): PricedRowSegment[] {
+  return computePricedRowSegments(row, cnyRate, table, resolveClaudeActualModelId);
 }
 
 /** 从消息数组抽取 turn_end 用量行（含提问时刻与回合号）。 */
@@ -762,7 +662,7 @@ export class SessionUsageLedgerCoordinator {
     }
     for (const e of this.host.usageLedger.entries()) {
       if (this.host.sessions.has(e.sessionId)) continue;
-      for (const r of e.rows) {
+      for (const r of this.repairLedgerRows(e.sessionId, e.engine, e.rows)) {
         if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
         if (rowFpVariants(r).some((k) => liveRowFp.has(k)) || isDuplicate(r)) continue;
         const rowEngine = r.engine || e.engine;

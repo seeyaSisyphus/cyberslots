@@ -24,6 +24,8 @@ const realScheduler: QuietScheduler = {
   clear: (timer) => clearTimeout(timer as NodeJS.Timeout),
 };
 
+export type SelfResumedWaitOutcome = boolean | 'settle' | 'abort' | { readonly waitMs: number };
+
 export class SelfResumedQuiet {
   private timer: QuietTimer | undefined;
   private epoch = 0;
@@ -34,19 +36,29 @@ export class SelfResumedQuiet {
   ) {}
 
   /** 重新起表：每次有帧/进入挂账都调用（旧的计时器被撤销，保证只有一个在飞）。 */
-  arm(stillWaiting: () => boolean, onQuiet: () => void): void {
+  arm(stillWaiting: () => SelfResumedWaitOutcome, onQuiet: () => void, initialDelayMs?: number): void {
+    this.schedule(initialDelayMs ?? this.quietMs, stillWaiting, onQuiet);
+  }
+
+  private schedule(delayMs: number, stillWaiting: () => SelfResumedWaitOutcome, onQuiet: () => void): void {
     this.cancel();
     const token = this.epoch;
     const timer = this.scheduler.set(() => {
       // Clear/re-arm 后调度层仍可能派发上一代回调：代次不一致即直接丢弃。
       if (token !== this.epoch) return;
       this.timer = undefined;
-      if (stillWaiting()) {
-        this.arm(stillWaiting, onQuiet);
+      const decision = stillWaiting();
+      if (token !== this.epoch || decision === 'abort') return;
+      if (decision === true) {
+        this.schedule(this.quietMs, stillWaiting, onQuiet);
+        return;
+      }
+      if (typeof decision === 'object') {
+        this.schedule(Math.max(0, decision.waitMs), stillWaiting, onQuiet);
         return;
       }
       onQuiet();
-    }, this.quietMs);
+    }, delayMs);
     timer.unref?.();
     this.timer = timer;
   }

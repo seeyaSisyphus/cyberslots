@@ -1,4 +1,4 @@
-import { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
+import { ENGINE_CAPABILITIES, ENGINE_TURN_SETTLE_QUIET_MS } from '@shared/engineCapabilities';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
@@ -19,8 +19,8 @@ export const DSH_PLUGIN: MainEnginePlugin<'dsh'> = {
   certification: ENGINE_CERTIFIED_VERSIONS.dsh,
   protocolProfile: defineProtocolProfile({
     kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
-    background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'workflow'] },
-    turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
+    background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'workflow'], scenarioLifecycle: 'intra-or-spontaneous' },
+    turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.dsh, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
     usage: { accountingSource: 'step-snapshot', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false, contextResetOnCompaction: true },
     compaction: { mode: 'slash-execute', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: true, autoCardDedupMax: 16, openCardMode: 'patch', settleCardMode: 'snapshot' },
     retry: { ownership: 'engine-frames', maxEngineAttempts: 3, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: false, noticeMode: 'first-per-chain', settleOpenOnTurnEnd: false },
@@ -64,6 +64,19 @@ export const DSH_PLUGIN: MainEnginePlugin<'dsh'> = {
   },
   stopSharedHostSync: ({ dshHost }) => {
     dshHost.stop();
+  },
+  catalogProvider: {
+    mode: 'remote-catalog',
+    refresh: ({ dshCatalog }, _settings, force) => dshCatalog.get(Boolean(force)),
+  },
+  sharedHostLifecycle: {
+    isRunning: ({ dshHost }) => dshHost.running,
+    stopForUpdate: async ({ dshHost }) => {
+      dshHost.stop();
+    },
+    stopSync: ({ dshHost }) => {
+      dshHost.stop();
+    },
   },
   checkTargetModelIssue: async (modelId, { dshCatalog }) => {
     const catalog = dshCatalog?.get ? await dshCatalog.get(false) : undefined;

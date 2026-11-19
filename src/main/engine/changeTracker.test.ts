@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -18,8 +18,11 @@ vi.mock('electron', () => ({
 }));
 
 import type { EngineEvent, EngineId } from '@shared/types';
-import { ChangeTracker } from './changeTracker';
+import { ChangeTracker, diagnoseSessionBaseline } from './changeTracker';
+import { editReceiptsFor, trackToolUpsertAttribution } from './fileMutationRisk';
 import { ShadowGit, gitBlobHashHex } from './shadowGit';
+import { shadowEventBus } from './shadowGitObserver';
+import type { ShadowGitAllEvent } from './shadowGitObserver';
 import { SessionManager } from './SessionManager';
 import {
   createTestLiveSession,
@@ -3264,4 +3267,314 @@ describe('ChangeTracker shadow maintenance safety', () => {
     expect(removed.removedRepoNames).toContain(repoName);
     expect(await shadow.listRepos()).not.toContain(repoName);
   });
+});
+
+describe('ShadowGit + ChangeTracker 安全性与精度闭环加固 (Items 1-7)', () => {
+  const secRoot = join(userData, 'security-precision');
+
+  beforeAll(() => {
+    mkdirSync(secRoot, { recursive: true });
+  });
+
+  it('Item 1: mergeTurnsOut / revert / undoRevert 遇到悬空历史快照时转冲突拒改磁盘（绝不删文件或置空）', async () => {
+    const r = join(secRoot, 'item1-merge-dangling');
+    mkdirSync(r, { recursive: true });
+    const target = join(r, 'important.txt');
+    const helper = join(r, 'helper.txt');
+    writeFileSync(target, 'line1\nline2\nline3\nline4\n');
+    writeFileSync(helper, 'h0\n');
+
+    const tracker = new ChangeTracker();
+    const sid = 'item1-dangling';
+    await tracker.markPrompt(sid, r, 'm1');
+    // Turn 1 改 helper，使 Turn 2 的 before 与 baselineHash 不重合。
+    await tracker.onTurnStart(sid, r);
+    writeFileSync(helper, 'h1\n');
+    tracker.noteEdit(sid, helper, r);
+    await tracker.scanTurnEnd(sid, r);
+
+    // Turn 2 改 target 第 2 行。
+    await tracker.onTurnStart(sid, r);
+    writeFileSync(target, 'line1\nsession-edit\nline3\nline4\n');
+    tracker.noteEdit(sid, target, r);
+    await tracker.scanTurnEnd(sid, r);
+
+    // 回合外有并发修改在第 4 行：促使 revert/undoRevert 进入 mergeTurnsOut 三方合并通道。
+    const diskLatest = 'line1\nsession-edit\nline3\nexternal-keep\n';
+    writeFileSync(target, diskLatest);
+
+    const ledgerPath = join(userData, 'changes', `${sid}.json`);
+    const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8')) as { turns: Array<{ before: string; after: string }> };
+    const t2Before = ledger.turns[1]!.before;
+    expect(t2Before).toBeTruthy();
+
+    // 破坏 Turn 2 的 before 快照树对象，模拟历史快照丢失。
+    const gitdir = join(userData, 'shadow-git', ShadowGit.repoNameFor(r));
+    rmSync(join(gitdir, 'objects', t2Before.slice(0, 2), t2Before.slice(2)), { force: true });
+    const shadow = new ShadowGit();
+    expect(await shadow.hasSnapshot(r, t2Before)).toBe(false);
+
+    const revRes = await tracker.revert(sid, r, target);
+    expect(revRes.reverted).toEqual([]);
+    expect(revRes.conflicts).toContain(target);
+    expect(readFileSync(target, 'utf8')).toBe(diskLatest);
+
+    const undoRes = await tracker.undoRevert(sid, r, 'm1');
+    expect(undoRes.reverted).not.toContain(target);
+    expect(undoRes.conflicts).toContain(target);
+    expect(readFileSync(target, 'utf8')).toBe(diskLatest);
+  }, 60000);
+
+  it('Item 2: keepHashes 保活进行中 pendingTurns、closedPendings 与同根 linked 子会话（排除跨根 linked）', async () => {
+    const rMain = join(secRoot, 'item2-main');
+    const rOther = join(secRoot, 'item2-other');
+    mkdirSync(rMain, { recursive: true });
+    mkdirSync(rOther, { recursive: true });
+    const mainFile = join(rMain, 'work.txt');
+    const childFile = join(rMain, 'child.txt');
+    const otherFile = join(rOther, 'other.txt');
+    writeFileSync(mainFile, 'v0\n');
+    writeFileSync(childFile, 'c0\n');
+    writeFileSync(otherFile, 'o0\n');
+
+    const tracker = new ChangeTracker();
+    const shadow = new ShadowGit();
+
+    // 同根挂接子会话 s-child + 跨根挂接子会话 s-cross
+    await tracker.onTurnStart('s-child', rMain);
+    writeFileSync(childFile, 'c1\n');
+    tracker.noteEdit('s-child', childFile, rMain);
+    await tracker.scanTurnEnd('s-child', rMain);
+
+    await tracker.onTurnStart('s-cross', rOther);
+    writeFileSync(otherFile, 'o1\n');
+    tracker.noteEdit('s-cross', otherFile, rOther);
+    await tracker.scanTurnEnd('s-cross', rOther);
+
+    // 主会话先开 Turn 1，改盘后调用 noteTurnEnded 进入 closedPendings（未 scanTurnEnd），再开 Turn 2 拍下新 pending
+    await tracker.onTurnStart('s-host', rMain); // Turn 1 baseline + pending1
+    writeFileSync(mainFile, 'v1-for-closed-pending\n');
+    tracker.noteEdit('s-host', mainFile, rMain);
+    tracker.noteTurnEnded('s-host');
+    const preTurn2Hashes = tracker.keepHashes('s-host', { root: rMain });
+    expect(preTurn2Hashes.length).toBeGreaterThanOrEqual(1);
+    const closedHash = preTurn2Hashes[0];
+    await tracker.onTurnStart('s-host', rMain); // pending1 进入 closedPendings，pending2 拍下 v1-for-closed-pending
+    const postTurn2Hashes = tracker.keepHashes('s-host', { root: rMain });
+    const inflightHash = postTurn2Hashes.find((h) => !preTurn2Hashes.includes(h));
+    expect(closedHash).toBeTruthy();
+    expect(inflightHash).toBeTruthy();
+    expect(inflightHash).not.toBe(closedHash);
+
+    tracker.link('s-host', 's-child', rMain);
+    tracker.link('s-host', 's-cross', rOther);
+
+    const sameRootHashes = tracker.keepHashes('s-host', { root: rMain });
+    const crossHashes = tracker.keepHashes('s-cross', { root: rOther });
+    expect(sameRootHashes).toContain(closedHash!);
+    expect(sameRootHashes).toContain(inflightHash!);
+    for (const ch of tracker.keepHashes('s-child', { root: rMain })) {
+      expect(sameRootHashes).toContain(ch);
+    }
+    for (const oh of crossHashes) {
+      expect(sameRootHashes).not.toContain(oh);
+    }
+
+    // 仅传入 ['s-host'] 执行真实 git gc --prune=now：进行中/已关闭未扫/子会话快照全数存活，不会被误剪。
+    await tracker.gcShadow(rMain, ['s-host']);
+    expect(await shadow.hasSnapshot(rMain, closedHash!)).toBe(true);
+    expect(await shadow.hasSnapshot(rMain, inflightHash!)).toBe(true);
+    for (const ch of tracker.keepHashes('s-child', { root: rMain })) {
+      expect(await shadow.hasSnapshot(rMain, ch)).toBe(true);
+    }
+  }, 60000);
+
+  it('Item 3: 台账 JSON 损坏时保留 *.corrupt.bak 备份并抛出 ledger/load 错误事件', async () => {
+    const r = join(secRoot, 'item3-corrupt');
+    mkdirSync(r, { recursive: true });
+    const changesDir = join(userData, 'changes');
+    mkdirSync(changesDir, { recursive: true });
+    const sid = 'corrupt-ledger-session';
+    writeFileSync(join(changesDir, `${sid}.json`), '{"baselineHash":"abcd", invalid_json', 'utf8');
+
+    const tracker = new ChangeTracker();
+    const events: Array<Extract<ShadowGitAllEvent, { scope: 'ledger' }>> = [];
+    const onEv = (e: ShadowGitAllEvent): void => {
+      if (e.scope === 'ledger') events.push(e);
+    };
+    shadowEventBus.on('shadow-git-event', onEv);
+    try {
+      await tracker.list(sid, r);
+    } finally {
+      shadowEventBus.off('shadow-git-event', onEv);
+    }
+
+    const backups = readdirSync(changesDir).filter((name) => name.startsWith(`${sid}.json.corrupt-`));
+    expect(backups.length).toBeGreaterThanOrEqual(1);
+    const loadErr = events.find((e) => e.phase === 'load' && e.status === 'error' && e.sessionId === sid);
+    expect(loadErr).toBeDefined();
+    expect(loadErr?.backup).toContain('.corrupt-');
+  });
+
+  it('Item 5: diagnoseSessionBaseline 验证全链路引用与深层 subtree/blob 对象缺失', async () => {
+    const r = join(secRoot, 'item5-diagnose');
+    mkdirSync(join(r, 'sub'), { recursive: true });
+    const f = join(r, 'sub', 'deep.ts');
+    writeFileSync(f, 'export const deep = 1;\n');
+
+    const tracker = new ChangeTracker();
+    const sid = 'diag-s1';
+    await tracker.markPrompt(sid, r, 'm1');
+    await tracker.onTurnStart(sid, r);
+    writeFileSync(f, 'export const deep = 2;\n');
+    tracker.noteEdit(sid, f, r);
+    await tracker.scanTurnEnd(sid, r);
+
+    const healthy = await diagnoseSessionBaseline(tracker, sid, r);
+    expect(healthy.baselineAlive).toBe(true);
+    expect(healthy.connectivityOk).toBe(true);
+    expect(healthy.missingObjects).toEqual([]);
+    expect(healthy.invariantIssues).toEqual([]);
+    expect(healthy.allRefsCount).toBeGreaterThanOrEqual(2);
+
+    // 破坏 turns[0].after 树下的深层 blob：顶层 baselineHash 仍存在，diagnoseSessionBaseline 必须报 connectivityOk=false。
+    const ledger = JSON.parse(readFileSync(join(userData, 'changes', `${sid}.json`), 'utf8')) as {
+      turns: Array<{ after: string }>;
+    };
+    const afterTree = ledger.turns[0]!.after;
+    const gitdir = join(userData, 'shadow-git', ShadowGit.repoNameFor(r));
+    const deepBlob = execFileSync('git', ['--git-dir', gitdir, 'rev-parse', `${afterTree}:sub/deep.ts`], {
+      encoding: 'utf8',
+    }).trim();
+    rmSync(join(gitdir, 'objects', deepBlob.slice(0, 2), deepBlob.slice(2)), { force: true });
+
+    const broken = await diagnoseSessionBaseline(tracker, sid, r);
+    expect(broken.baselineAlive).toBe(true);
+    expect(broken.connectivityOk).toBe(false);
+    expect(broken.missingObjects).toContain(deepBlob);
+  }, 60000);
+
+  it('Item 6 & 7: replaceAll / apply_patch / 只读子代理并行归因全部 E2 verified=true，并发回 VerifyEvent 与 sessionId/caller', async () => {
+    const r = join(secRoot, 'item6-7-verify');
+    mkdirSync(join(r, 'src'), { recursive: true });
+    const allFile = join(r, 'src', 'replace-all.ts');
+    const patchFile = join(r, 'src', 'patched.ts');
+    const mismatchFile = join(r, 'src', 'mismatch.ts');
+    const unknownFile = join(r, 'src', 'unknown.ts');
+    writeFileSync(allFile, 'const x = foo + foo;\n');
+    writeFileSync(patchFile, 'const a = 1;\nconst b = 2;\nconst c = 3;\n');
+    writeFileSync(mismatchFile, 'const z = 1;\n');
+    writeFileSync(unknownFile, 'const u = 1;\n');
+
+    const tracker = new ChangeTracker();
+    const sid = 'verify-e2-s1';
+    const captured: ShadowGitAllEvent[] = [];
+    const onEv = (e: ShadowGitAllEvent): void => {
+      if (e.sessionId === sid) captured.push(e);
+    };
+    shadowEventBus.on('shadow-git-event', onEv);
+
+    try {
+      await tracker.onTurnStart(sid, r);
+
+      // 1. replace（多次出现 replace_all 启发式）+ 链式 replaceAll 编辑均能字节级通过
+      writeFileSync(allFile, 'const x = bar + bar;\n');
+      tracker.noteEdit(sid, allFile, r, {
+        toolCallId: 'tc-all',
+        status: 'completed',
+        receipt: { path: allFile, toolCallId: 'tc-all', kind: 'replace', oldText: 'foo', newText: 'bar' },
+      });
+      writeFileSync(allFile, 'const x = baz + baz;\n');
+      tracker.noteEdit(sid, allFile, r, {
+        toolCallId: 'tc-all-2',
+        status: 'completed',
+        receipt: { path: allFile, toolCallId: 'tc-all-2', kind: 'replaceAll', oldText: 'bar', newText: 'baz' },
+      });
+
+      // 2. apply_patch (*** Begin Patch) 编辑
+      const patchText = [
+        '*** Begin Patch',
+        '*** Update File: src/patched.ts',
+        '@@',
+        ' const a = 1;',
+        '-const b = 2;',
+        '+const b = 20;',
+        ' const c = 3;',
+        '*** End Patch',
+      ].join('\n');
+      const receipts = editReceiptsFor({
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-patch',
+        toolKind: 'edit',
+        toolName: 'apply_patch',
+        status: 'completed',
+        content: { text: JSON.stringify({ input: patchText }) },
+      });
+      expect(receipts).toHaveLength(1);
+      writeFileSync(patchFile, 'const a = 1;\nconst b = 20;\nconst c = 3;\n');
+      tracker.noteEdit(sid, patchFile, r, {
+        toolCallId: 'tc-patch',
+        status: 'completed',
+        receipt: receipts[0],
+      });
+
+      // 3. 回执声明 old=1->new=2，但磁盘实际写入 999（并发篡改），mismatch 应拦截出 turns 落入 suspectTurns
+      writeFileSync(mismatchFile, 'const z = 999;\n');
+      tracker.noteEdit(sid, mismatchFile, r, {
+        toolCallId: 'tc-mismatch',
+        status: 'completed',
+        receipt: { path: mismatchFile, toolCallId: 'tc-mismatch', kind: 'replace', oldText: '1', newText: '2' },
+      });
+
+      // 4. 无回执编辑（如 MultiEdit）：应保留归因但标 verified=false (unknown)
+      writeFileSync(unknownFile, 'const u = 2;\n');
+      tracker.noteEdit(sid, unknownFile, r, {
+        toolCallId: 'tc-no-receipt',
+        status: 'completed',
+      });
+
+      // 5. 同回合穿插只读子代理（Explore/research）：不得调用 noteOpaqueWrite 废掉本回合 E2 回执！
+      trackToolUpsertAttribution(tracker, sid, r, {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-ro-subagent',
+        toolKind: 'task',
+        status: 'completed',
+        content: { subagent: { agentType: 'Explore' } },
+      });
+
+      await tracker.scanTurnEnd(sid, r);
+    } finally {
+      shadowEventBus.off('shadow-git-event', onEv);
+    }
+
+    const ledger = JSON.parse(readFileSync(join(userData, 'changes', `${sid}.json`), 'utf8')) as {
+      turns: Array<{ stats?: Record<string, { tier?: string; verified?: boolean }> }>;
+      suspectTurns?: Array<{ files: string[] }>;
+    };
+    const stats = ledger.turns[0]?.stats ?? {};
+    expect(stats['src/replace-all.ts']?.tier).toBe('E2');
+    expect(stats['src/replace-all.ts']?.verified).toBe(true);
+    expect(stats['src/patched.ts']?.tier).toBe('E2');
+    expect(stats['src/patched.ts']?.verified).toBe(true);
+    // 无回执未知项留在 turns 且标 verified=false；不匹配的 mismatch 且无 E3 佐证则从 turns 摘除并落入 suspectTurns
+    expect(stats['src/unknown.ts']?.verified).toBe(false);
+    expect(stats['src/mismatch.ts']).toBeUndefined();
+    expect(ledger.suspectTurns?.[0]?.files).toContain('src/mismatch.ts');
+
+    const verifyEvent = captured.find((e) => e.scope === 'verify' && e.phase === 'turnScan');
+    expect(verifyEvent).toMatchObject({
+      scope: 'verify',
+      phase: 'turnScan',
+      status: 'warn',
+      sessionId: sid,
+      caller: 'scanTurnEnd',
+      verifiedCount: 2,
+      mismatchCount: 1,
+      unknownCount: 1,
+    });
+    expect(captured.some((e) => e.scope === 'snapshot' && e.caller === 'onTurnStart')).toBe(true);
+    expect(captured.some((e) => e.scope === 'snapshot' && e.caller === 'scanTurnEnd')).toBe(true);
+  }, 60000);
 });

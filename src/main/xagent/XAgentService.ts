@@ -312,6 +312,9 @@ export class XAgentService {
     calls?: number;
     byModel?: UsageModelSegment[];
     costUsd?: number;
+    genMs?: number;
+    rateMs?: number;
+    rateOutput?: number;
     ts: number;
   }> {
     const out: Array<{
@@ -324,6 +327,9 @@ export class XAgentService {
       calls?: number;
       byModel?: UsageModelSegment[];
       costUsd?: number;
+      genMs?: number;
+      rateMs?: number;
+      rateOutput?: number;
       ts: number;
     }> = [];
     for (const t of this.deps.store.listByParent(parentSessionId)) {
@@ -342,6 +348,9 @@ export class XAgentService {
         ...(t.usage?.apiCalls !== undefined ? { calls: t.usage.apiCalls } : {}),
         ...(t.usage?.byModel?.length ? { byModel: t.usage.byModel } : {}),
         ...(t.costUsd !== undefined ? { costUsd: t.costUsd } : {}),
+        ...(t.genMs !== undefined ? { genMs: t.genMs } : {}),
+        ...(t.rateMs !== undefined ? { rateMs: t.rateMs } : {}),
+        ...(t.rateOutput !== undefined ? { rateOutput: t.rateOutput } : {}),
         ts: t.endedAt ?? t.updatedAt ?? t.startedAt,
       });
     }

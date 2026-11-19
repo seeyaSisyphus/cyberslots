@@ -61,6 +61,8 @@ import type {
   ScriptExplanation,
   WorkspaceInfo,
   WorkflowAgentTranscript,
+  SwarmSnapshot,
+  SwarmBoardView,
   TowerSnapshot,
 TowerBranchList,
   TowerInboxView,
@@ -70,7 +72,8 @@ import type { XAgentParentSignal, XAgentTaskPublicView } from './xagent';
 import type { PricingRefreshStatus } from './pricingRefresh';
 import type { RemoteFsListing } from './remote';
 import type { BackgroundTaskSnapshot } from './backgroundTask';
-import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
+import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceRole, RaceRoleConfig } from './race';
+import type { RaceViewModel } from './raceViewModel';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
 import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingAttachResult, WebRecordingSnapshot, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset, WebNotifyEvent } from './webBrowser';
@@ -133,6 +136,8 @@ export const IPC = {
   sessionGoalSet: 'session:goal-set',
   sessionGoalControl: 'session:goal-control',
   sessionSetSwarm: 'session:set-swarm',
+  sessionSwarmSnapshot: 'session:swarm-snapshot',
+  sessionSwarmBoard: 'session:swarm-board',
   sessionSetTower: 'session:set-tower',
   sessionTowerSnapshot: 'session:tower-snapshot',
   sessionTowerBranches: 'session:tower-branches',
@@ -245,6 +250,8 @@ export const IPC = {
   piCatalogGet: 'pi:catalog-get',
   antigravityCatalogGet: 'antigravity:catalog-get',
   antigravityAccountsGet: 'antigravity:accounts-get',
+  antigravityAccountRefresh: 'antigravity:account-refresh',
+  antigravityAccountsUpdated: 'antigravity:accounts-updated',
   antigravityAccountAdd: 'antigravity:account-add',
   antigravityAccountRemove: 'antigravity:account-remove',
   antigravityAccountSelect: 'antigravity:account-select',
@@ -1868,6 +1875,10 @@ export interface CyberSlotsApi {
   sessionGoalControl(sessionId: string, action: GoalControlAction): Promise<void>;
   /** 原生 swarm 模式开关（kimi KAP agent_config.swarm_mode）。 */
   sessionSetSwarm(sessionId: string, active: boolean): Promise<void>;
+  /** Antigravity 原生 Swarm 快照补拉与手动刷新（只读，不启动引擎进程）。 */
+  sessionSwarmSnapshot(sessionId: string): Promise<SwarmSnapshot | null>;
+  /** Antigravity 原生 Swarm 消息板全文（只读，不推进引擎已读游标）。 */
+  sessionSwarmBoard(sessionId: string): Promise<SwarmBoardView>;
   /** 原生塔模式开关（kimi KAP agent_config.tower_mode / tower_base）。
    *  **错误原样透出**：塔按对话隔离，失败（实验开关未开 / 特性未装配 /
    *  非主 agent / 实例状态错主）由渲染层按类型化特征归因展示。 */
@@ -2013,7 +2024,9 @@ export interface CyberSlotsApi {
   piCatalogGet(force?: boolean): Promise<PiCatalogSnapshot>;
   /** Antigravity ACP 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 ACP 探针。 */
   antigravityCatalogGet(force?: boolean, slot?: number): Promise<AntigravityCatalogSnapshot>;
-  antigravityAccountsGet(refresh?: boolean): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountsGet(refresh?: boolean, prioritySlot?: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountRefresh(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  onAntigravityAccountsUpdated(listener: (snapshot: AntigravityAccountPoolSnapshot) => void): () => void;
   antigravityAccountAdd(): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountRemove(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountSelect(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
@@ -2349,9 +2362,9 @@ export interface CyberSlotsApi {
   onCompatAudit(listener: (snap: CompatAuditSnapshot) => void): () => void;
   // --- 大模型赛马 ---
   /** 发起一场赛马（config → 立即开跑 planning）。 */
-  raceCreate(req: RaceCreateRequest): Promise<RaceGroup>;
-  raceList(): Promise<RaceGroup[]>;
-  raceGet(raceId: string): Promise<RaceGroup | null>;
+  raceCreate(req: RaceCreateRequest): Promise<RaceViewModel>;
+  raceList(): Promise<RaceViewModel[]>;
+  raceGet(raceId: string): Promise<RaceViewModel | null>;
   /** 裁判阶段第一步：用户选定采纳策略（4选1 + 可选评语）→ 裁判出最终方案。 */
   raceAdopt(raceId: string, strategy: RaceAdoptStrategy, comment?: string): Promise<void>;
   /** ④a 反悔：撤回采纳决策（仅裁判尚未出方案时），回到选策略关口。 */

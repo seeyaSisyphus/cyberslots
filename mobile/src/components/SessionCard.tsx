@@ -14,6 +14,7 @@ import { mobileRaceHintForSession } from './RaceStatusPill';
 import { haptics } from '../services/haptics';
 import { baseName, splitPrefixEmoji } from '@shared/format';
 import { isBackgroundRunning } from '@shared/boardSessions';
+import { isSessionArchiveBlocked } from '@shared/sessionActivity';
 import { useI18nStore, useT } from '../i18n';
 
 /**
@@ -114,9 +115,10 @@ export function SessionCard({
   const xagentActive = useMobileXAgentStore((s) => !!s.parentSignals[session.id]?.active);
   // 赛马寄生会话：宿主自身无回合（idle），但赛马在进行 → 与桌面侧栏 RowIndicator
   // 同口径，用轨道环/黄问号表达赛马状态（raceHint 仅在同名自身无状态时生效）。
-  const races = useRemoteStore((s) => s.races);
+  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
+  const races = useMemo(() => Object.values(raceViewModels ?? {}), [raceViewModels]);
   const sessionRace = useMemo(
-    () => (races ?? []).find((r) => r.parentSessionId === session.id || Object.values(r.sessions).includes(session.id)),
+    () => races.find((r) => r.parentSessionId === session.id || Object.values(r.sessions).includes(session.id)),
     [races, session.id],
   );
   const hasRace = sessionRace != null;
@@ -140,7 +142,11 @@ export function SessionCard({
   // 归档拦截口径与桌面一致（archiveBlockedRace）：赛马在进行即算在档（含等决策/定稿），
   // 与会话自身忙碌同等对待；引擎启动中同样不归档，但它是引擎态、不并入对话 busy；
   // locked 走独立分支，勿并入。
-  const archiveBlocked = busy || engineStarting || raceHint !== null;
+  const archiveBlocked = isSessionArchiveBlocked({
+    status: session.status,
+    dispatching,
+    raceActive: raceHint !== null,
+  });
   const locallyReadAt = useRemoteStore((s) => s.locallyRead[session.id]);
   // 未读是会话自身状态：只有本体 unread 且未被本地已读压制才亮黄点；子孙未读
   // 不冒泡到父行（家族聚合仅用于排序期时间推导）。
@@ -623,8 +629,8 @@ export function SessionCard({
                                 color: 'var(--ink-faint)',
                               }
                         }
-                        title={childrenCollapsed ? '展开分支' : '折叠分支'}
-                        aria-label={childrenCollapsed ? '展开分支' : '折叠分支'}
+                        title={childrenCollapsed ? t('expandBranches') : t('collapseBranches')}
+                        aria-label={childrenCollapsed ? t('expandBranches') : t('collapseBranches')}
                       >
                         <span className="text-[10px]">⑂</span>
                         <span>{childrenCount}</span>
@@ -661,7 +667,7 @@ export function SessionCard({
                       <span
                         className="shrink-0 self-center text-[12px]"
                         style={{ color: raceActive ? 'var(--accent)' : 'var(--ink-faint)' }}
-                        title="赛马"
+                        title={t('raceBadge')}
                       >
                         🏇
                       </span>

@@ -1,4 +1,10 @@
-import { antigravityArg } from './antigravityAcp';
+import {
+  acpSwarmAction,
+  acpSwarmTasksSignature,
+  acpSwarmWorkerName,
+  antigravityArg,
+} from './antigravityAcp';
+import { acpRecordProp } from './dialect';
 
 export interface AntigravitySubagentDispatchEvidence {
   resultStepIndex: number;
@@ -27,6 +33,11 @@ export interface AntigravitySubagentInterruptedCall {
   tracked: string[];
 }
 
+export interface AntigravitySubagentDetachedCall extends AntigravitySubagentCall {
+  transcriptIds: string[];
+  detached: boolean;
+}
+
 export interface AntigravitySubagentInterrupt {
   active: AntigravitySubagentInterruptedCall[];
   unbound: AntigravitySubagentInterruptedCall[];
@@ -38,7 +49,41 @@ interface ActiveCall extends AntigravitySubagentCall {
   results: Map<string, string>;
 }
 
+function normalizeSwarmField(val: unknown): string {
+  if (val === undefined || val === null) return '';
+  if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+    return String(val).trim();
+  }
+  return JSON.stringify(val);
+}
+
+export function sameSwarmAddInput(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  if (acpSwarmAction(a) !== 'add' || acpSwarmAction(b) !== 'add') return false;
+  const briefA = antigravityArg(a, 'brief') ?? '';
+  const briefB = antigravityArg(b, 'brief') ?? '';
+  const tasksA = acpSwarmTasksSignature(a) ?? '';
+  const tasksB = acpSwarmTasksSignature(b) ?? '';
+  if (!briefA && !tasksA) return false;
+  return (
+    briefA === briefB &&
+    tasksA === tasksB &&
+    acpSwarmWorkerName(a) === acpSwarmWorkerName(b) &&
+    normalizeSwarmField(acpRecordProp(a, 'model')) === normalizeSwarmField(acpRecordProp(b, 'model')) &&
+    normalizeSwarmField(acpRecordProp(a, 'workspace', 'workspace_mode')) ===
+      normalizeSwarmField(acpRecordProp(b, 'workspace', 'workspace_mode')) &&
+    normalizeSwarmField(acpRecordProp(a, 'role')) === normalizeSwarmField(acpRecordProp(b, 'role')) &&
+    normalizeSwarmField(acpRecordProp(a, 'n')) === normalizeSwarmField(acpRecordProp(b, 'n')) &&
+    normalizeSwarmField(acpRecordProp(a, 'channels')) ===
+      normalizeSwarmField(acpRecordProp(b, 'channels'))
+  );
+}
+
 function sameBrief(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  const swarmA = acpSwarmAction(a);
+  const swarmB = acpSwarmAction(b);
+  if (swarmA === 'add' || swarmB === 'add') {
+    return sameSwarmAddInput(a, b);
+  }
   const prompt = antigravityArg(a, 'prompt');
   if (!prompt || prompt !== antigravityArg(b, 'prompt')) return false;
   return antigravityArg(a, 'role') === antigravityArg(b, 'role')
@@ -55,6 +100,24 @@ export class AntigravitySubagentLifecycle {
 
   get bindingPendingCount(): number {
     return this.unbound.size;
+  }
+
+  get activeCallCount(): number {
+    return this.active.size;
+  }
+
+  hasActiveMatching(predicate: (rawInput: Record<string, unknown>) => boolean): boolean {
+    for (const call of this.active.values()) {
+      if (predicate(call.rawInput)) return true;
+    }
+    return false;
+  }
+
+  hasUnboundMatching(predicate: (rawInput: Record<string, unknown>) => boolean): boolean {
+    for (const call of this.unbound.values()) {
+      if (predicate(call.rawInput)) return true;
+    }
+    return false;
   }
 
   track(call: AntigravitySubagentCall, childIds: readonly string[]): string[] {
@@ -150,6 +213,30 @@ export class AntigravitySubagentLifecycle {
 
   isBindingPending(callId: string): boolean {
     return this.unbound.has(callId);
+  }
+
+  isCallTracked(callId: string): boolean {
+    return this.active.has(callId);
+  }
+
+  /** 将未收到终态交付的单个子成员从运行账移除；若调用下已无未结清成员，则整体收为 detached 回执。 */
+  detachChild(childId: string): AntigravitySubagentDetachedCall | undefined {
+    const callId = this.childOwners.get(childId);
+    const call = callId ? this.active.get(callId) : undefined;
+    if (!callId || !call?.remaining.delete(childId)) return undefined;
+    this.childOwners.delete(childId);
+    const detached = call.remaining.size === 0;
+    if (detached) {
+      this.active.delete(callId);
+      this.remember(this.detached, callId);
+    }
+    return {
+      callId: call.callId,
+      title: call.title,
+      rawInput: call.rawInput,
+      transcriptIds: [...call.transcriptIds],
+      detached,
+    };
   }
 
   /** 进程重签/异常退出：吐出待取消的卡并把归属账整体复位，允许后续重建。 */

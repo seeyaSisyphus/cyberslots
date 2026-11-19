@@ -1,5 +1,17 @@
 {
-  "violations": [],
+  "violations": [
+    "D13|src/main/ipc.ts->src/main/engine/dsh/DshCatalog.ts",
+    "D13|src/main/ipc.ts->src/main/engine/opencode/OpencodeServerHost.ts",
+    "D13|src/main/ipc/engine.ipc.ts->src/main/engine/antigravity/antigravityCatalogProbe.ts",
+    "D13|src/main/ipc/engine.ipc.ts->src/main/engine/antigravity/antigravityWarmup.ts",
+    "D13|src/main/ipc/engine.ipc.ts->src/main/engine/claude/claudeSkillProposalProbe.ts",
+    "D13|src/main/ipc/engine.ipc.ts->src/main/engine/ompShared/resolveOmp.ts",
+    "D13|src/main/ipc/engine.ipc.ts->src/main/engine/pi/piCatalogProbe.ts",
+    "D13|src/main/ipc/engine.ipc.ts->src/main/providers/antigravity/accountPool.ts",
+    "D13|src/main/ipc/types.ts->src/main/engine/dsh/DshCatalog.ts",
+    "D13|src/main/ipc/types.ts->src/main/engine/opencode/OpencodeServerHost.ts",
+    "D13|src/renderer/src/components/Composer.tsx->src/renderer/src/components/composer/AntigravityAccountMenu.tsx"
+  ],
   "cycles": [],
   "history": [
     {
@@ -91,6 +103,12 @@
       "reason": "Phase 5.1: clear all 11 D10 concrete engine imports from SessionManager",
       "added": 0,
       "removed": 11
+    },
+    {
+      "date": "2026-11-18",
+      "reason": "P4.1 add D13 (merged from main D11) boundary guard locking existing IPC/Composer direct engine imports",
+      "added": 11,
+      "removed": 0
     }
   ]
 }

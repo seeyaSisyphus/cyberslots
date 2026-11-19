@@ -254,3 +254,43 @@
 - `npx vitest run src/main/computer/policy.test.ts src/main/computer/ComputerService.test.ts` → **94/94 全绿**。新增 8 例：`checkImagePoint` 单测 3 例（域内/边界/小数通过；严格小于与负数/NaN 报错且文案含范围与恢复提示；非数值跳过）；集成 5 例（shot 越界 click/type 报错且不调侧车、screen 空间负坐标透传、type focused 分支不受影响、bg handle 越界报错、bg 边界 `(imgW-1,imgH-1)` 不误伤）。R1 去重既有用例同轮全绿。
 - `npm run typecheck:node` 本次改动路径零报错（16 条报错全在并行会话 WIP 文件 `src/main/app` / `src/main/composition` / `src/main/remote/adaptedRpcHandler.ts`）；`oxlint` 定向 0 错误（1 条存量 warning：`COMPUTER_TOOLS` 导入未用，HEAD 即如此）。
 - **待用户实测**：① 同一画面连续 screenshot 不再重复下发整图（第 3 次起强制回图）；② 模型给出截图外坐标（如 `x=1600` 对 1568px 图）时收到「超出截图范围」错误，而非点击屏幕边缘后假成功。
+
+## 2026-11-18 工具层错误扫描 5 项根因收口（标点键与 `++` 组合键 · xdotool 同坐标死等 · 侧车生命周期误报 · 导航期 CDP 错误分级 · 诊断脚本槽位隔离）
+
+> 用户先跑 `/browser-computer-errors` 扫描 browser / computer 工具层报错，再要求「全部处理好」。15 个主进程日志分片（2026-11-04 ~ 2026-11-18）共命中 77 条，交叉补查 `web.*` 与 `renderer-*` 盲区后定位 5 项真实问题。判据：**友好键名表只按字母 / 数字 / `f1`–`f24` / 编辑键规划，漏了 OEM 标点、X11 下划线 keysym 与末尾 `++`** 属功能设计遗漏补齐；其余 4 项为纯实现缺陷（`xdotool --sync` 语义误用、主动停机与意外崩溃共用同一条 exit 分支、并发启动未合并等待、导航期上下文销毁被当致命错误、诊断脚本单 HOME 假设）。
+
+### 1. 友好键名补标点键与末尾 `++`（`DesktopSidecar.py` / `DesktopSidecar.cs`）
+
+- **根因（功能设计遗漏）**：双端 `hotkey` 友好语法只认 `a-z` / `0-9` / `f1`–`f24` / 方向与编辑键。`ctrl+-`（缩小）、`ctrl+=`（放大）、`ctrl+/` 这类常用组合一律报「非法键名」（日志实测 `minus` ×2、`-` ×1），`Page_Down` 这种 X11 keysym 写法也因带下划线被拒（×2）。
+- **落地**：双端同批补 12 组 OEM 标点键（`-`/`minus`/`hyphen`、`=`/`equal`/`equals`/`plus`、`,`、`.`、`/`、`;`、`'`、`[`、`]`、`\`、`` ` ``）与小键盘键名（`add`/`subtract`/`multiply`/`divide`/`decimal`），查表前统一小写并剥离下划线；抽出 `_split_friendly_tokens` / `SplitFriendlyTokens` 把末尾连续 `++` 归一为 `plus`，同时保留 `ctrl+` 仍报空键、`ctrl++a` 仍表示 `Ctrl+Shift+A`。
+- **锚点**：新增 `src/main/computer/DesktopSidecar.test.ts` —— 真 `python3` 进程打桩验证键序，并静态比对 Python `XKEYS` 与 C# `LookupFriendlyKey` 键表对等（守契约 411 双平台同源）。
+
+### 2. 坐标注入去掉 `--sync`（同坐标死等）
+
+- **根因（纯 bug）**：`xdotool mousemove --sync` 的语义是「等指针**离开**原坐标」，指针已在 `(x, y)` 时不产生位移即死等到侧车超时 —— 日志 13 次 4s 超时**全部**落在前一次成功动作的同一坐标上（连点同一按钮、连续滚轮翻页），且超时后真正的 `click` / 滚轮动作根本没发出。
+- **落地**：新增 `_mousemove_argv(x, y)`：去掉 `--sync`（XTest 在同一连接上天然按序 FIFO），负坐标（多屏左置）自动插 `--` 防被当成选项解析。
+- **锚点**：`DesktopSidecar.test.ts` 断言连续两次同坐标调用不带 `--sync`、负坐标命令带 `--`。
+
+### 3. 主动停机不再误报崩溃 + 并发启动合并等待
+
+- **根因（纯 bug ×2）**：① `ComputerHost` 的 `child.once('exit')` 无条件打 `warn 'sidecar exited'` 并触发 `exitHook`，正常退出被当崩溃（日志 9 次，全部紧跟 `stopping sidecar` 10–30ms），把刚置 `off` 的服务刷回 `error`；② `ComputerService.ensure()` 的 `starting` 分支只 `await host.ensure()`，并发调用方在 `host` 就绪、`mcp` 未就绪的间隙读到 `starting` 即假报「受管桌面未就绪：starting」。
+- **落地**：exit 回调先判 `this.child === child` —— 主动 `stop()` 摘除只记 debug 且不 `rejectAll` / 不调 `exitHook`，意外退出与看门狗杀掉仍走崩溃路径（标 `crashed` + warn + 回调）；`ensure()` 引入 `ensureInFlight`（并发调用共用同一启动 Promise，等 `host` + `mcp` 双双落位）与 `lifecycleGen`（`stop()` 推进代次，跨代启动结果不回写状态）；`onHostGone()` 在 `off` 态早退。
+- **锚点**：`ComputerHost.test.ts` 用真 `node` stdio JSONL 桩进程断言「正常停机零 warn 零 `exitHook` / 意外退出必 warn 必回调」；`ComputerService.test.ts` 断言「`mcp.ensure()` 挂起期间并发 `execute()` 仍等到 `running`」与「`ensure` 中途 `stop()` 终态恒 `off` 且无残留 error」。
+
+### 4. 导航期 CDP 上下文销毁分级（`src/main/browser/builtinCdpBridge.ts`）
+
+- **根因（纯 bug）**：跨文档跳转会销毁旧执行上下文，Playwright 内部探测抛 `Execution context was destroyed` / `Cannot find context with specified id`，此前被统一打成 `warn 'browser.host' cdp command failed`（日志 13 条，工具本身均 `ok:true`）并回通用文案，既制造噪音也误导排查方向。
+- **落地**：新增 `benignNavigationCdpError()` 白名单识别这两类，命中降 `debug`（`cdp context gone during navigation`）并按**固定协议常量**回包，绝不透传 `err.message` / URL / token；其余错误保持 `warn` + `Command failed`。
+- **锚点**：`builtinCdpBridge.test.ts` 断言导航类错误不写 `warn`、回包文案不含 URL / token，非导航错误仍 `warn`。
+
+### 5. 诊断脚本穿透槽位隔离定位真实日志（三个 `scan.mjs`）
+
+- **根因（纯 bug）**：`browser-computer-errors` / `xagent-diagnostics` / `perf-diagnostics` 三个扫描器都按「当前 `$HOME` / `$XDG_CONFIG_HOME`」拼 `CyberSlots` 数据目录，而槽位隔离引擎把 `HOME` 指向 `…/CyberSlots/<engine>/accounts/slot-N/home`，探测落空即静默回落仓库下陈旧 `./logs`，给出「0 命中」的假结论（真实命中全在宿主目录）。
+- **落地**：三处统一按「槽位祖先提取（优先读 `data-path.json` 迁移指针）→ 当前平台 userData → OS `userInfo().homedir` → 仓库兜底」排序候选目录并取首个存在者；`browser-computer-errors/scan.mjs` 另补 `cdp command failed` 的 `method=` 明细（不再把 `Runtime.callFunctionOn` 与 `Page.captureScreenshot` 合并成一类）与 `--selftest`（9 项）。
+- **锚点 / 实测**：三个 `--selftest` 分别 9 / 23 / 23 项全绿；无参 `scan.mjs --all` 在槽位隔离会话下直接命中宿主日志目录并拆出 `method=` 两类。
+
+### 验证与待实测
+
+- 定向 `npx vitest run src/main/computer/DesktopSidecar.test.ts src/main/computer/ComputerHost.test.ts src/main/computer/ComputerService.test.ts src/main/computer/policy.test.ts src/main/browser/builtinCdpBridge.test.ts src/main/browser/BrowserServiceBuiltin.test.ts test/xagentLogEvents.skillSync.test.ts` → **7 文件 / 173 例全绿**；按契约 417 **未跑全量**。
+- `node scripts/arch-budget-guard.mjs` OK；`oxlint` 定向 0 error；`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0。
+- **待用户实测**：① 同一坐标连点 / 连续滚轮不再卡 4s，`hotkey Page_Down` / `ctrl+-` / `ctrl+=` 生效（Windows 端需 `csc` 重新编译侧车）；② 正常退出后当天日志不再出现停机瞬间的 `sidecar exited` 两条 warn；③ 内置浏览器跨文档重定向不再刷 `browser.host cdp command failed`。

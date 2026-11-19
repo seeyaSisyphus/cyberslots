@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { projectBackgroundActivity } from '@shared/backgroundTask';
 import { capabilityOf } from '@shared/engineCapabilities';
 import {
   isKnownEngineId,
@@ -80,6 +81,7 @@ export interface PromptHost {
   readonly pendingDispatchMeta: Map<AbortController, { userMessageId?: string; kind: 'prompt' | 'steer' | 'goal' }>;
   readonly retiredPromptMarks: Map<string, Set<string>>;
   readonly undoingSessions: Set<string>;
+  readonly compactingSessions?: ReadonlySet<string>;
   readonly userStopPending: Set<string>;
   readonly turnOpen: Set<string>;
   readonly seedInflight: Map<string, Promise<unknown>>;
@@ -138,6 +140,7 @@ export interface PromptHost {
   onUserPromptDispatched?: (sessionId: string) => void;
   onUserCancel?: (sessionId: string) => void;
   onDispatchingEnded?: (sessionId: string) => void;
+  isCancelling?: (sessionId: string) => boolean;
 }
 
 /** 回合投递、排队状态、斜杠与文档预处理、中止与 Steer / Goal 控制协调器。 */
@@ -176,8 +179,11 @@ export class SessionPromptCoordinator {
       this.host.seedInflight.has(sessionId) ||
       this.host.turnRetryOf(sessionId) !== undefined ||
       goalHasPendingWork(this.host.goalStatus.get(sessionId), ignoreIdleAdapter) ||
-      (s.bgAlive ?? 0) > 0 ||
-      (s.bgPending ?? 0) > 0
+      projectBackgroundActivity({
+        bgAlive: s.bgAlive,
+        bgPending: s.bgPending,
+        tasks: s.bgTasks?.snapshot().tasks,
+      }).anyActive
     );
   }
 
@@ -188,7 +194,9 @@ export class SessionPromptCoordinator {
       s.meta.status === 'running' ||
       s.meta.status === 'awaiting' ||
       s.meta.status === 'starting' ||
-      this.host.worktreeOpsBusy.has(sessionId)
+      this.host.worktreeOpsBusy.has(sessionId) ||
+      this.host.undoingSessions.has(sessionId) ||
+      this.host.compactingSessions?.has(sessionId) === true
     );
   }
 
@@ -356,6 +364,9 @@ export class SessionPromptCoordinator {
   ): Promise<PromptDeliveryResult> {
     if (this.host.undoingSessions.has(sessionId)) {
       throw new Error(L('会话正在回退，请稍候再发送', 'Session is being rolled back — please wait'));
+    }
+    if (this.host.compactingSessions?.has(sessionId)) {
+      throw new Error(L('会话正在压缩上下文，请稍候再发送', 'Session is compacting context — please wait'));
     }
     if (this.worktreeOpBlocking(sessionId)) {
       throw new Error(L('会话正在合流/迁移隔离区，完成后再发送', 'Session is merging/migrating its isolated checkout — send again once finished'));
@@ -530,7 +541,14 @@ export class SessionPromptCoordinator {
     await this.abortable(signal, this.host.turnOrdering.waitCancelQuiescence(sessionId));
     throwIfAborted(signal);
     this.guardAutomatedPrompt(s, origin);
-    this.host.agyRecovery.notePrompt(sessionId, { text, attachments, effort });
+    const unattendedAuto =
+      origin === 'auto' && !skipAccountRecoveryWait && !s.meta.raceId && s.meta.derivedKind !== 'xagent';
+    this.host.agyRecovery.notePrompt(sessionId, {
+      text,
+      attachments,
+      effort,
+      ...(unattendedAuto ? { unattendedAuto: true } : {}),
+    });
     const displayText = userMsgExtras?.displayText ?? text;
     const appendUser = (): void => {
       if (userMessageId) {
@@ -546,6 +564,7 @@ export class SessionPromptCoordinator {
           text: displayText,
           attachments,
           messageId: userMessageId,
+          ...(userMsgExtras?.raceResult ? { raceResult: userMsgExtras.raceResult } : {}),
         });
         this.host.appendUserMessageFromPrompt(sessionId, {
           userMessageId,
@@ -917,6 +936,7 @@ export class SessionPromptCoordinator {
     selections?: ChatSelection[],
   ): Promise<boolean> {
     if (this.host.undoingSessions.has(sessionId)) return false;
+    if (this.host.compactingSessions?.has(sessionId)) return false;
     if (this.worktreeOpBlocking(sessionId)) return false;
     const effectiveMessageId = messageId?.trim() ? messageId : randomUUID();
     const ctrl = new AbortController();

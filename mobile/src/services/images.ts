@@ -4,10 +4,38 @@
  * 发送超时随附件体积缩放、历史用户消息图片的内存级缓存。
  */
 
+import { translate } from '../i18n';
 import type { LocalImage } from '../store/remoteStore';
 import { haptics } from './haptics';
 import { mlog } from '../log/logger';
+import {
+  attachmentKindFor,
+  attachmentMimeForFile,
+  normalizeAttachmentFileName,
+} from '@shared/mobileAttachmentPolicy';
 import { MOBILE_IMAGE_BASE64_MAX, MOBILE_IMAGE_COUNT_DEFAULT } from '@shared/mobileImagePolicy';
+
+/** 可经浏览器 Image + canvas 重采样转码为 image/jpeg 的常见栅格/矢量图片扩展名。 */
+const TRANSCODABLE_IMAGE_EXT_RE = /\.(heic|heif|bmp|avif|svg)$/i;
+
+/**
+ * 判定文件是否应走图片通道（供「添加文件」自动分流与选图判据共用）：
+ * - 共享白名单判为 `'image'`（png/jpg/jpeg/gif/webp，含安卓文件管理器返回空或 octet-stream 的场景）→ true；
+ * - 共享白名单判为 `'document'` → false；
+ * - 其余：仅放行可由 canvas 转码为 JPEG 的已知图片扩展名，或「无扩展名但浏览器声明 `image/*`」的剪贴板/相册图；
+ *   带危险/未知扩展名（如 `.exe`、`.zip`）即使 MIME 被伪报为 `image/*` 也拒绝。
+ */
+export function isRoutableImageFile(file: Pick<File, 'name' | 'type'>): boolean {
+  const cleanName = normalizeAttachmentFileName(file.name);
+  const mime = attachmentMimeForFile(cleanName, file.type);
+  const kind = attachmentKindFor(mime, cleanName);
+  if (kind === 'image') return true;
+  if (kind === 'document') return false;
+  if (TRANSCODABLE_IMAGE_EXT_RE.test(cleanName)) return true;
+  const lastDot = cleanName.lastIndexOf('.');
+  const hasExt = lastDot >= 0 && lastDot < cleanName.length - 1;
+  return !hasExt && mime.startsWith('image/');
+}
 
 /** 选图压缩：jpeg/png/heic 等静态图统一 canvas 重采样为最长边 2048 的 JPEG
  *  （手机原图 2–6MB → 通常 ≤1MB base64）；gif/webp 可能含动画帧，原样保留。
@@ -195,16 +223,29 @@ const fillSlotBase64 = (
     });
     done();
   };
+  const effectiveMime = slot.mime || attachmentMimeForFile(f.name, f.type);
   const fail = (): void => {
+    if (slot.previewUrl.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(slot.previewUrl);
+      } catch {
+        /* ignore */
+      }
+    }
     setImages((list) => list.filter((im) => im.previewUrl !== slot.previewUrl));
-    toast('该图片格式不支持');
+    toast(translate('imageFormatUnsupported'));
     done();
   };
-  if (PASSTHROUGH_MIME.test(f.type)) {
+  if (PASSTHROUGH_MIME.test(effectiveMime)) {
     const reader = new FileReader();
     reader.onload = (): void => {
-      const dataUrl = String(reader.result ?? '');
-      commit([{ b64: dataUrl.slice(dataUrl.indexOf(',') + 1), mime: f.type, dataUrl }]);
+      const rawUrl = String(reader.result ?? '');
+      const b64 = rawUrl.slice(rawUrl.indexOf(',') + 1);
+      if (!b64) {
+        fail();
+        return;
+      }
+      commit([{ b64, mime: effectiveMime, dataUrl: `data:${effectiveMime};base64,${b64}` }]);
     };
     reader.onerror = fail;
     reader.readAsDataURL(f);
@@ -237,14 +278,19 @@ const fillSlotBase64 = (
     }
   };
   img.onerror = (): void => {
-    // 降级尝试 FileReader 转 dataUrl（部分移动浏览器直接解码 heic 或特殊格式时 Image.onerror 但 FileReader 可读）
+    // 仅服务端白名单内的标准图片（png/jpeg/gif/webp）允许降级直读原字节；
+    // heic/bmp 等非白名单格式若浏览器无法解码转成 JPEG，原字节会被主进程拒收或污染会话，必须直接撤下提示。
+    if (attachmentKindFor(effectiveMime, f.name) !== 'image') {
+      fail();
+      return;
+    }
     const reader = new FileReader();
     reader.onload = (): void => {
-      const dataUrl = String(reader.result ?? '');
-      const mime = f.type || 'image/jpeg';
-      const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+      const rawUrl = String(reader.result ?? '');
+      const mime = effectiveMime || 'image/jpeg';
+      const b64 = rawUrl.slice(rawUrl.indexOf(',') + 1);
       if (b64) {
-        commit([{ b64, mime, dataUrl }]);
+        commit([{ b64, mime, dataUrl: `data:${mime};base64,${b64}` }]);
         return;
       }
       fail();
@@ -269,19 +315,20 @@ export const addImageFiles = (
   const byteLimit = options.byteLimit ?? MOBILE_IMAGE_BASE64_MAX;
   const picked = [...files];
   const room = limit - images.length;
-  if (picked.length > room) toast(`最多 ${limit} 张`);
+  if (picked.length > room) toast(translate('imgMaxCount', { n: limit }));
   const accepted = [...images];
   const pending: { slot: LocalImage; file: File }[] = [];
   let passthroughB64 = images.reduce((n, im) => n + (PASSTHROUGH_MIME.test(im.mime) ? im.dataBase64.length : 0), 0);
   let oversized = false;
   for (const f of picked.slice(0, Math.max(0, room))) {
-    // 空 type（安卓部分相册/文件选择器返回）放行 —— 走 canvas 解码探测，
+    const effectiveMime = attachmentMimeForFile(f.name, f.type);
+    // 空 MIME（安卓部分相册/文件选择器对 heic 等返回空串或 octet-stream）放行走 canvas 解码探测，
     // 真非图片会在 img.onerror 被撤下；明确的非图片类型直接拒绝。
-    if (f.type && !f.type.startsWith('image/')) {
-      toast('仅支持图片文件');
+    if (effectiveMime && !effectiveMime.startsWith('image/')) {
+      toast(translate('imageOnlyFiles'));
       continue;
     }
-    if (PASSTHROUGH_MIME.test(f.type)) {
+    if (PASSTHROUGH_MIME.test(effectiveMime)) {
       // base64 ≈ 4/3 × 字节；预留余量按 1.4 估算。
       // 超限**不撤图**（旧实现 continue 会让用户选的图凭空消失）：仍入草稿，
       // 由发送前统一判据阻止发送并提示移除/分条。
@@ -289,11 +336,11 @@ export const addImageFiles = (
       else passthroughB64 += Math.round(f.size * 1.4);
     }
     // 先占位（预览 URL 同步生成保证顺序），编码按批顺序随后进行。
-    const slot: LocalImage = { mime: f.type, dataBase64: '', previewUrl: URL.createObjectURL(f) };
+    const slot: LocalImage = { mime: effectiveMime, dataBase64: '', previewUrl: URL.createObjectURL(f) };
     accepted.push(slot);
     pending.push({ slot, file: f });
   }
-  if (oversized) toast('图片总体积过大');
+  if (oversized) toast(translate('imagesTooLarge'));
   setImages(accepted);
   // 已编码草稿的真实占用 = 整批预算的起点；逐张顺序编码使每张都能看到前序实际占用。
   const budget: BatchBudget = {

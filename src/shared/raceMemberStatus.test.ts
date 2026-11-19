@@ -3,7 +3,7 @@
  *
  * 重点锁死两处历史分叉：
  * - `failed`（AI 初审降级）必须先于 `!active` 判 → 停止态而非等待态；
- * - `interrupted` 先于「忙」判 → 重启打断后成员不再显示运行中。
+ * - 整场 `interrupted` 时，已在飞（starting/running/awaiting）仍按运行中处理，其余收敛为停止态。
  */
 
 import { describe, expect, it } from 'vitest';
@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 import {
   RACE_MEMBER_BUSY_STATUSES,
   isRaceRoleBackgroundPending,
+  isRaceRoleLiveBusy,
   isRaceSessionBusy,
   raceMemberStatus,
   type RaceMemberStatusInput,
@@ -72,10 +73,23 @@ describe('raceMemberStatus · failed（AI 初审降级）', () => {
   });
 });
 
-describe('raceMemberStatus · interrupted（重启打断）', () => {
-  it('打断优先于「忙」：不再显示运行态', () => {
-    expect(raceMemberStatus(input({ interrupted: true, status: 'running' }))).toBe('stopped');
-    expect(raceMemberStatus(input({ interrupted: true, status: 'awaiting' }))).toBe('stopped');
+describe('raceMemberStatus · interrupted（重启打断 vs 本进程真正在飞）', () => {
+  it('真实忙态（starting/running/awaiting）即使带 interrupted 也保持 running（应用重启会把历史置 closed，不会留三态）', () => {
+    expect(raceMemberStatus(input({ interrupted: true, status: 'starting' }))).toBe('running');
+    expect(raceMemberStatus(input({ interrupted: true, status: 'running' }))).toBe('running');
+    expect(raceMemberStatus(input({ interrupted: true, status: 'awaiting' }))).toBe('running');
+    expect(isRaceRoleLiveBusy('running', false, true)).toBe(true);
+    expect(isRaceRoleLiveBusy('awaiting', false, true)).toBe(true);
+  });
+
+  it('打断态下的非运行/未水合/后台残余一律收敛为 stopped', () => {
+    expect(raceMemberStatus(input({ interrupted: true, status: undefined }))).toBe('stopped');
+    expect(raceMemberStatus(input({ interrupted: true, status: 'closed' }))).toBe('stopped');
+    expect(raceMemberStatus(input({ interrupted: true, status: 'idle' }))).toBe('stopped');
+    expect(raceMemberStatus(input({ interrupted: true, status: 'error' }))).toBe('stopped');
+    expect(raceMemberStatus(input({ interrupted: true, status: 'idle', backgroundPending: true }))).toBe('stopped');
+    expect(isRaceRoleLiveBusy(undefined, false, true)).toBe(false);
+    expect(isRaceRoleLiveBusy('idle', true, true)).toBe(false);
   });
 
   it('打断不影响更靠前的 finished / waiting 分支', () => {
@@ -132,5 +146,16 @@ describe('raceMemberStatus · backgroundPending / isRaceSessionBusy / isRaceRole
     expect(isRaceRoleBackgroundPending('s1', undefined, { alive: 0, pending: 1 })).toBe(true);
     expect(isRaceRoleBackgroundPending('s1', undefined, undefined, [{ status: 'running' }])).toBe(true);
     expect(isRaceRoleBackgroundPending('s1', undefined, { alive: 0, pending: 0 }, [{ status: 'completed' }])).toBe(false);
+  });
+});
+
+describe('raceMemberStatus · preparing（阶段内前置准备窗口）', () => {
+  it('非打断态下 idle + preparing=true → waiting，不因复用上轮 idle 会话误闪「已停止」', () => {
+    expect(raceMemberStatus(input({ status: 'idle', preparing: true }))).toBe('waiting');
+  });
+
+  it('打断态或真实在飞回合的优先级高于 preparing', () => {
+    expect(raceMemberStatus(input({ interrupted: true, status: 'idle', preparing: true }))).toBe('stopped');
+    expect(raceMemberStatus(input({ status: 'running', preparing: true }))).toBe('running');
   });
 });

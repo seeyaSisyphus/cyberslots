@@ -52,7 +52,7 @@ import type { ClaudeWorkflows } from './claudeWorkflows';
 const TUI_ONLY_COMMANDS = new Set(['color', 'theme', 'config', 'heapdump', 'team-onboarding']);
 
 export interface ClaudeSystemRouterHost {
-  readonly ingest: CanonicalFrameSink;
+  readonly emitFrame: CanonicalFrameSink;
   readonly toolCards: ToolCardController;
   readonly compactionProfile?: CompactionKernelProfile;
   readonly retryProfile?: RetryKernelProfile;
@@ -84,12 +84,12 @@ export class ClaudeSystemRouter {
   constructor(private readonly host: ClaudeSystemRouterHost) {
     this.compaction = new CompactionKernelController(
       host.compactionProfile ?? DEFAULT_CLAUDE_COMPACTION_PROFILE,
-      host.ingest,
+      host.emitFrame,
       { cardPrefix: 'compact', autoCardPrefix: 'auto-compact' },
     );
     this.retry = new RetryKernelController(
       host.retryProfile ?? DEFAULT_CLAUDE_RETRY_PROFILE,
-      host.ingest,
+      host.emitFrame,
     );
   }
 
@@ -246,7 +246,7 @@ export class ClaudeSystemRouter {
         if (ev.key === 'stop-hook-error' && this.host.goalRuntime.goal?.status === 'active') {
           if (!this.host.goalRuntime.recordStopHookFailure()) return;
           log.warn('engine.claude', 'stop hook error while goal active — continuation may not work');
-          this.host.ingest({
+          this.host.emitFrame({
             kind: 'system.notice',
             turnId: -1,
             text: L(
@@ -311,7 +311,7 @@ export class ClaudeSystemRouter {
     );
     const unique = [...new Set(cmds)];
     if (unique.length) {
-      this.host.ingest({
+      this.host.emitFrame({
         kind: 'commands.update',
         commands: unique.map((name) => ({ name })),
       });
@@ -408,7 +408,10 @@ export class ClaudeSystemRouter {
     const isForeground = ev.isBackgrounded === false;
     if (toolUseId && !isForeground) this.host.subagents.asyncTaskIds.add(toolUseId);
     if (toolUseId && taskId) this.host.subagents.taskIdToToolUse.set(taskId, toolUseId);
-    if (toolUseId && ev.isBackgrounded === true) this.host.subagents.bgTaskToolUses.add(toolUseId);
+    if (toolUseId && ev.isBackgrounded === true) {
+      this.host.subagents.bgTaskToolUses.add(toolUseId);
+      this.host.subagents.recordBgToolTurn(toolUseId);
+    }
     if (
       toolUseId &&
       ev.isBackgrounded === true &&
@@ -417,7 +420,7 @@ export class ClaudeSystemRouter {
     ) {
       const description = ev.description;
       this.host.toolCards.emitOpen({
-        turnId: this.host.getTurnId(),
+        turnId: this.host.subagents.ownerTurnOf(toolUseId),
         toolCallId: toolUseId,
         mode: 'patch',
         ...(description && !this.host.messageRouter.emittedToolIds.has(toolUseId)

@@ -25,12 +25,12 @@ function setup() {
     emit: (e) => events.push(e),
     toolCardOptions: { getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' },
   });
-  const ingest = (f: Parameters<typeof kernel.ingest>[0]) => kernel.ingest(f);
+  const emitFrame = (f: Parameters<typeof kernel.applyIntent>[0]) => kernel.applyIntent(f);
   const toolCards = kernel.toolCards;
   let lastApiInput = 0;
   const agentInit = new ClaudeAgentInit(
     {
-      ingest,
+      emitFrame,
       toolCards,
       hasChild: () => false,
       send: () => true,
@@ -72,7 +72,7 @@ function setup() {
     finishTurn: vi.fn(),
   });
   const router = new ClaudeMessageRouter({
-    ingest,
+    emitFrame,
     toolCards,
     subagents,
     workflows,

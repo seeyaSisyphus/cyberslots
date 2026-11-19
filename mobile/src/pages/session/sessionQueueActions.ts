@@ -211,7 +211,7 @@ export function dispatchLocalQueuedAction(host: SessionQueueActionsHost, head: Q
             );
           }
         }
-        host.showToast(r.code === 4003 ? '会话已关闭，内容已回填输入框' : host.t('attachmentResendBlocked'));
+        host.showToast(r.code === 4003 ? host.t('closedDraftRestored') : host.t('attachmentResendBlocked'));
         return;
       }
       if (head.synced) {
@@ -219,7 +219,7 @@ export function dispatchLocalQueuedAction(host: SessionQueueActionsHost, head: Q
       } else {
         host.restoreFailedLocalQueueItem(reqSessionId, head);
       }
-      if (r.code !== 4009 && attempts <= 1) host.showToast('队首发送失败，稍后重试');
+      if (r.code !== 4009 && attempts <= 1) host.showToast(host.t('queueHeadFailed'));
     });
   };
   if (!head.retryNonce) {
@@ -250,7 +250,7 @@ export function editQueuedItemAction(host: SessionQueueActionsHost, q: QueuedMes
   const { sessionId } = host;
   haptics.impact('light');
   if (q.synced && host.connState !== 'ready') {
-    host.showToast('未连接，无法同步编辑');
+    host.showToast(host.t('offlineEditSync'));
     return;
   }
   const fileRefs = workspaceFileRefs(q.fileAttachments) ?? [];
@@ -272,7 +272,7 @@ export function editQueuedItemAction(host: SessionQueueActionsHost, q: QueuedMes
     );
   } else {
     host.setImages([]);
-    if (q.imageCount) host.showToast('图片附件保留在桌面队列中，仅回填了正文');
+    if (q.imageCount) host.showToast(host.t('imageKeptInQueue'));
   }
   restoreQueuedDocuments(q.documentDatas, q.documentCount, host.setDocs, host.showToast);
   void host.deleteQueuedItem(q);
@@ -289,7 +289,7 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
     const list = useRemoteStore.getState().queues[sessionId] ?? [];
     const from = list.findIndex((x) => x.id === q.id);
     if (from <= 0) {
-      host.showToast('当前引擎不支持即时引导；已在队首，本轮结束后自动发送');
+      host.showToast(host.t('steerUnsupportedQueued'));
       return;
     }
     host.moveQueued(sessionId, from, 0);
@@ -300,7 +300,7 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
         void host.refreshQueuedSnapshot();
       }
     }
-    host.showToast(connState === 'ready' ? '已插队到队首，本轮结束后自动发送' : '未连接 · 已插队到队首');
+    host.showToast(connState === 'ready' ? host.t('jumpedToHead') : host.t('offlineJumpedHead'));
     return;
   }
   host.setSteeringId(q.id);
@@ -308,7 +308,7 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
   try {
     if (q.synced) {
       await client.call<RemoteSteerQueuedResult>('session.steerQueued', { sessionId, id: q.id, text: q.text, synced: true }, 120_000);
-      host.showToast('已请求引导');
+      host.showToast(host.t('steerRequested'));
       void host.refreshQueuedSnapshot();
       return;
     }
@@ -317,7 +317,7 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
       const from = list.findIndex((x) => x.id === q.id);
       if (from > 0) host.moveQueued(sessionId, from, 0);
       host.setQueuedSteering(sessionId, q.id, false, false);
-      host.showToast('未连接 · 已插队到队首');
+      host.showToast(host.t('offlineJumpedHead'));
       return;
     }
     const attachments = mergeAttachmentPayload(q.imageDatas, q.documentDatas);
@@ -331,23 +331,23 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
     if (r?.steered) {
       host.dispatchedIdsRef.current.add(q.id);
       host.removeQueued(sessionId, q.id);
-      host.showToast('已注入当前任务');
+      host.showToast(host.t('steerInjected'));
     } else {
       host.setQueuedSteering(sessionId, q.id, false, false);
       const list = useRemoteStore.getState().queues[sessionId] ?? [];
       const from = list.findIndex((x) => x.id === q.id);
       if (from > 0) {
         host.moveQueued(sessionId, from, 0);
-        host.showToast('已插队到队首，本轮结束后自动发送');
+        host.showToast(host.t('jumpedToHead'));
       } else {
-        host.showToast('当前引擎不支持即时引导；已在队首，本轮结束后自动发送');
+        host.showToast(host.t('steerUnsupportedQueued'));
       }
     }
   } catch (err) {
     const rpcPending = q.synced && err instanceof RpcError && err.code === -32000 && err.message === 'timeout';
     if (!rpcPending) host.setQueuedSteering(sessionId, q.id, false);
     if (rpcPending) {
-      host.showToast('已请求引导');
+      host.showToast(host.t('steerRequested'));
       void host.refreshQueuedSnapshot();
     } else if (err instanceof RpcError && err.code === 4005) {
       const reqSessionId = sessionId;
@@ -362,11 +362,11 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
           host.restoreFailedLocalQueueItem(reqSessionId, q);
         }
       });
-      host.showToast('会话空闲 · 已直接发送');
+      host.showToast(host.t('sentDirectly'));
     } else if (err instanceof RpcError && err.code === 4009) {
-      host.showToast('会话正在回退，请稍候再试');
+      host.showToast(host.t('revertingRetry'));
     } else {
-      host.showToast('引导失败，请重试');
+      host.showToast(host.t('steerFailed'));
       void host.refreshQueuedSnapshot();
     }
   } finally {
@@ -390,19 +390,19 @@ export async function cancelQueuedItemAction(host: SessionQueueActionsHost, q: Q
     const result = r?.result;
     if (result === 'cancelled') {
       host.setQueuedSteering(sessionId, q.id, false, false);
-      host.showToast('已撤回引导，已回到队列');
+      host.showToast(host.t('steerWithdrawn'));
     } else if (result === 'consumed') {
-      host.showToast('已进入当前回合，无法撤回');
+      host.showToast(host.t('steerInTurn'));
     } else if (result === 'unsupported') {
-      host.showToast('当前引擎不支持撤回引导');
+      host.showToast(host.t('steerWithdrawUnsupported'));
       void host.refreshQueuedSnapshot();
     } else {
-      host.showToast('撤回失败，请稍后重试');
+      host.showToast(host.t('steerWithdrawFailed'));
       void host.refreshQueuedSnapshot();
     }
   } catch (err) {
-    if (err instanceof RpcError && err.code === 4009) host.showToast('会话正在回退，请稍候再试');
-    else host.showToast('撤回失败，请稍后重试');
+    if (err instanceof RpcError && err.code === 4009) host.showToast(host.t('revertingRetry'));
+    else host.showToast(host.t('steerWithdrawFailed'));
     void host.refreshQueuedSnapshot();
   } finally {
     host.setCancellingId(null);

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -14,11 +14,17 @@ import {
 
 import {
   ANTIGRAVITY_QUOTA_CACHE_TTL_MS,
+  ANTIGRAVITY_QUOTA_STALE_MAX_MS,
   AntigravityAccountPool,
   disposeAntigravityAccountPool,
   resolveAntigravitySessionAccount,
   type AntigravityAccountPoolOptions,
 } from './accountPool';
+import {
+  antigravityCatalogKeyForSlot,
+  getAntigravityCatalog,
+  rememberAntigravityCatalog,
+} from '../../engine/antigravity/antigravityCatalog';
 import { AntigravityUsageError } from './antigravityQuota';
 import { invalidateAntigravityCliPresence } from '../../engine/antigravity/resolveAntigravity';
 import { createFakeLoginCli, type FakeLoginCli } from './fixtures/fakeLoginCli';
@@ -353,7 +359,7 @@ describe('accountPool · queryAll', () => {
 });
 
 describe('accountPool · /usage 缓存与并发', () => {
-  it('60s 内复用缓存，超过后重新查询；失败结果不进入缓存', async () => {
+  it('5 分钟内复用缓存，超过后重新查询；失败结果不进入缓存', async () => {
     const root = makeRoot();
     const clock = { now: 1000 };
     let calls = 0;
@@ -368,7 +374,7 @@ describe('accountPool · /usage 缓存与并发', () => {
     await pool.queryAccount(1);
     await pool.queryAccount(1);
     expect(calls).toBe(1);
-    clock.now += 59_999;
+    clock.now += 5 * 60_000 - 1;
     await pool.queryAccount(1);
     expect(calls).toBe(1);
     clock.now += 1;
@@ -792,34 +798,73 @@ describe('accountPool · 登录态失效不得变成周期性弹窗', () => {
     await expect(pool.queryAccount(1, true)).resolves.toMatchObject({ status: 'ready' });
     expect(readState(root).accounts?.['1']?.authRequiredAt).toBeUndefined();
     // 标记清掉后自动查询恢复（不再需要 force）。
-    clock.now += 61_000;
+    clock.now += 5 * 60_000 + 1_000;
     await expect(pool.queryAccount(1)).resolves.toMatchObject({ status: 'ready' });
   });
 
-  it('自动整轮刷新有 60s 地板：端上轮询不会无限续命 /usage', async () => {
+  it('Scheme B 智能整轮刷新：干净槽保留 30m 长缓存、脏槽跨 60s 定向重刷、force 不受限', async () => {
     const root = makeRoot();
     const clock = { now: 1000 };
     const queried: number[] = [];
     const pool = makePool(root, async (account) => {
       queried.push(account.slot);
-      return quota(GEMINI_READY);
+      return quota(GEMINI_READY, clock.now);
     }, () => clock.now);
 
     await pool.queryAll(false, true);
     expect(queried).toEqual([1]);
-    // 一轮刚结束，紧随其后的非强制调用只拿快照。
+    // 干净槽位在 30 分钟长缓存内，端上轮询或重开直接复用内存快照，不反复拉起 `/usage`。
     await pool.queryAll(false, true);
-    clock.now += 30_000;
+    clock.now += 5 * 60_000;
     await pool.queryAll(false, true);
     expect(queried).toEqual([1]);
     expect(pool.snapshot().refreshing).not.toBe(true);
-    // 超过地板后才允许自动再刷。
-    clock.now += 31_000;
+    // 跨过 30 分钟后才允许对干净槽自动再刷。
+    clock.now += 25 * 60_000;
     await pool.queryAll(false, true);
     expect(queried).toEqual([1, 1]);
+    // 真实跑过一轮对话标脏后，60s 防突发期内保持缓存，跨过 60s 定向唤醒重查。
+    pool.markSlotDirty(1);
+    clock.now += 59_000;
+    await pool.queryAll(false, true);
+    expect(queried).toEqual([1, 1]);
+    clock.now += 1_000;
+    await pool.queryAll(false, true);
+    expect(queried).toEqual([1, 1, 1]);
     // force 不受地板限制。
     await pool.queryAll(true);
-    expect(queried).toEqual([1, 1, 1]);
+    expect(queried).toEqual([1, 1, 1, 1]);
+  });
+
+  it('冷启动或单槽刚查过且均在 5 分钟缓存内时，queryAll(false) 0ms 直接返回 refreshing=false 且不拉起子进程', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    const clock = { now: 10_000 };
+    writeFileSync(
+      join(root, 'quota-cache.json'),
+      JSON.stringify({
+        version: 1,
+        accounts: {
+          1: quota(GEMINI_READY, clock.now - 2 * 60_000),
+          2: quota(GEMINI_READY, clock.now - 3 * 60_000),
+        },
+      }),
+    );
+    let calls = 0;
+    const pool = makePool(
+      root,
+      async () => {
+        calls += 1;
+        return quota(GEMINI_READY, clock.now);
+      },
+      () => clock.now,
+    );
+
+    const snap = await pool.queryAll(false);
+    expect(snap.refreshing).toBe(false);
+    expect(calls).toBe(0);
+    expect(snap.accounts.find((a) => a.slot === 1)?.quota?.queriedAt).toBe(clock.now - 2 * 60_000);
+    expect(snap.accounts.find((a) => a.slot === 2)?.quota?.queriedAt).toBe(clock.now - 3 * 60_000);
   });
 });
 
@@ -893,6 +938,55 @@ describe('accountPool · restricted 熔断', () => {
     await expect(pool.findFailover(1, 'gemini-3.1-pro-high')).resolves.toEqual({ kind: 'restricted' });
     expect(calls).toBe(1);
     expect(readState(root).accounts?.['1']?.restrictedAt).toBe(1000);
+  });
+
+  it('restrictedAt 永久粘性熔断：跨 48 小时与重启不自动解封、刷新不探测、禁选号，仅手动重新登录可解除', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    let now = 1_000;
+    const queried: number[] = [];
+    const pool1 = makePool(
+      root,
+      async (account) => {
+        queried.push(account.slot);
+        return quota(GEMINI_READY, now);
+      },
+      () => now,
+    );
+    pool1.markRestricted(2);
+    expect(readState(root).accounts?.['2']?.restrictedAt).toBe(1_000);
+
+    // 推进 48 小时（远超原 10 分钟窗口）并从磁盘重新加载账号池
+    now += 48 * 3_600_000;
+    const cli = fakeCli({ exitAfterCode: true });
+    const pool2 = makePool(
+      root,
+      async (account) => {
+        queried.push(account.slot);
+        return quota(GEMINI_READY, now);
+      },
+      () => now,
+    );
+    pool2.configure({ rootDir: root, cliPath: cli.cliPath });
+
+    expect(pool2.isSlotUsable(2)).toBe(false);
+    expect(pool2.snapshot().accounts[1]).toMatchObject({ slot: 2, status: 'restricted' });
+    expect(() => pool2.setActiveSlot(2)).toThrow(/受限/);
+
+    // 无论后台自动探测还是显式强制刷新（force=true），均严禁对受限槽发起 /usage 探测
+    await expect(pool2.queryAccount(2, false)).resolves.toMatchObject({ slot: 2, status: 'restricted' });
+    await expect(pool2.queryAccount(2, true)).resolves.toMatchObject({ slot: 2, status: 'restricted' });
+    await pool2.queryAll(true);
+    expect(queried).toEqual([1]);
+
+    // 用户确认申诉恢复并手动完成重新登录 → 清除 restrictedAt 并恢复可用与选号
+    await pool2.login(2);
+    await pool2.submitLogin(2, 'http://localhost:1456/oauth-callback?code=RECOVERED_CODE_2');
+    await waitFor(() => pool2.snapshot().accounts[1]?.status === 'ready');
+    expect(readState(root).accounts?.['2']?.restrictedAt).toBeUndefined();
+    expect(queried).toEqual([1, 2]);
+    expect(pool2.isSlotUsable(2)).toBe(true);
+    expect(pool2.setActiveSlot(2).activeSlot).toBe(2);
   });
 });
 
@@ -978,6 +1072,115 @@ describe('accountPool · 登录生命周期', () => {
     await pool.cancelLogin(3);
     expect(pool.snapshot().accounts[2]?.login).toBeUndefined();
     await expect(pool.queryAccount(3, true)).resolves.toMatchObject({ slot: 3, status: 'ready' });
+  });
+
+  it('auth-required 槽位发起登录在完成前保持 auth-required（不得提前变成 unknown），取消登录亦不变成 unknown', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 3);
+    writeFileSync(
+      join(root, 'accounts', 'slot-3', 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+      JSON.stringify({ access_token: 'FAKE_ACCESS_TOKEN_NOT_REAL', id_token_email: 'slot3@example.com' }),
+    );
+    const cli = fakeCli({ exitAfterCode: true });
+    const pool = makePool(root, async () => quota(GEMINI_READY, 2000), () => 1000);
+    pool.configure({ rootDir: root, cliPath: cli.cliPath });
+    pool.noteAuthRequired(3);
+    expect(pool.snapshot().accounts[2]).toMatchObject({ slot: 3, status: 'auth-required', email: 'slot3@example.com' });
+
+    const started = await pool.login(3);
+    expect(started.accounts[2]).toMatchObject({
+      slot: 3,
+      configured: true,
+      email: 'slot3@example.com',
+      status: 'auth-required',
+      login: { status: 'waiting-for-code' },
+    });
+
+    const cancelled = await pool.cancelLogin(3);
+    expect(cancelled.accounts[2]).toMatchObject({
+      slot: 3,
+      configured: true,
+      email: 'slot3@example.com',
+      status: 'auth-required',
+    });
+    expect(cancelled.accounts[2]?.login).toBeUndefined();
+
+    await pool.login(3);
+    await pool.submitLogin(3, 'http://localhost:1456/oauth-callback?code=FAKE_REAUTH_3');
+    await waitFor(() => pool.snapshot().accounts[2]?.status === 'ready');
+    expect(readState(root).accounts?.['3']?.authRequiredAt).toBeUndefined();
+  });
+
+  it('冷启动即使带新鲜 quota-cache，已标记 authRequiredAt 的槽仍直接投影为 auth-required', () => {
+    const root = makeRoot();
+    seedCredentials(root, 3);
+    const now = Date.now() + 5_000;
+    seedState(root, { version: 1, activeSlot: 1, accounts: { 3: { authRequiredAt: now - 100 } } });
+    writeFileSync(
+      join(root, 'quota-cache.json'),
+      JSON.stringify({ version: 1, accounts: { 3: quota(GEMINI_READY, now - 50) } }),
+    );
+    const pool = makePool(root, async () => quota(GEMINI_READY, now), () => now);
+    expect(pool.snapshot().accounts[2]).toMatchObject({ slot: 3, status: 'auth-required' });
+  });
+
+  it('真实 /usage 探测遇到 token 刷新 TLS 握手超时回退 OAuth 时，判为临时网络 error 而非粘性 auth-required', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    const cliScript = join(root, 'fake-agy-usage.cjs');
+    const modeFile = join(root, 'mode.txt');
+    writeFileSync(modeFile, 'tls-timeout');
+    writeFileSync(
+      cliScript,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
+if (mode === 'tls-timeout') {
+  const logDir = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log');
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(logDir, 'cli-probe.log'),
+    [
+      'W1118 12:43:45.918798 1 keyring.go:111] keyringAuth: timed out after 10s, skipping keyring auth',
+      'W1118 12:43:45.919964 192 browser.go:256] token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": net/http: TLS handshake timeout',
+      'I1118 12:43:45.918852 1 printmode.go:432] Print mode: triggering interactive OAuth',
+    ].join('\\n'),
+  );
+  process.stderr.write('Authentication required.\\nWaiting for authentication...\\n');
+  setInterval(() => {}, 1000);
+} else {
+  process.stdout.write(JSON.stringify({
+    event: 'result',
+    result: {
+      status: 'SUCCESS',
+      response: '',
+      command: { name: 'usage', data: { groups: [{ name: 'Gemini', buckets: [{ window: '5h', remaining_fraction: 1 }, { window: 'weekly', remaining_fraction: 1 }] }] } },
+    },
+  }) + '\\n');
+}
+`,
+    );
+    chmodSync(cliScript, 0o755);
+
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      cliPath: cliScript,
+      isolatedCredentialsSupported: true,
+    });
+    pools.push(pool);
+
+    const failed = await pool.queryAccount(2, true);
+    expect(failed.status).toBe('error');
+    expect(failed.error).toContain('刷新登录态网络超时');
+    expect(failed.error).toContain('TLS handshake timeout');
+    expect(existsSync(join(root, 'accounts.json'))).toBe(false);
+    expect(pool.isSlotUsable(2)).toBe(true);
+
+    writeFileSync(modeFile, 'ok');
+    const recovered = await pool.queryAccount(2, true);
+    expect(recovered.status).toBe('ready');
+    expect(recovered.quota?.windows).toHaveLength(2);
   });
 });
 
@@ -1393,7 +1596,7 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
     expect(queried).toEqual([3]);
   });
 
-  it('refreshAll 对 8+ 账号舰队限流并发执行（最大 4 路并发）', async () => {
+  it('refreshAll 对 8+ 账号舰队严格串行执行（单并发降噪）', async () => {
     const root = makeRoot();
     for (const s of [2, 3, 4, 5, 6, 7, 8]) seedCredentials(root, s);
     let active = 0;
@@ -1409,8 +1612,7 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
     const snap = await pool.queryAll(true);
     expect(snap.accounts.map((a) => a.slot)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     expect(snap.accounts.every((a) => a.status === 'ready')).toBe(true);
-    expect(maxActive).toBeGreaterThanOrEqual(2);
-    expect(maxActive).toBeLessThanOrEqual(4);
+    expect(maxActive).toBe(1);
   });
 
   it('显式 Individual quota reached 重置时长可兜底 /usage 短时 available，并钉住冷却跨周期查询与重启直到真正恢复', async () => {
@@ -1892,6 +2094,103 @@ describe('accountPool · 额度新鲜度与未安装 CLI', () => {
     expect(pool.snapshot().accounts[0]?.quota).toBeUndefined();
   });
 
+  it('Stale-While-Revalidate：跨 TTL 但 24h 内的旧额度在刷新期间先行占位，成功即刷新、失败或超时结束不冻结', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    const clock = { now: 10_000 + 2 * 3_600_000 };
+    const twoHoursAgo = 10_000;
+    writeFileSync(
+      join(root, 'quota-cache.json'),
+      JSON.stringify({
+        version: 1,
+        accounts: {
+          1: quota([['gemini', '5h', 0.6], ['gemini', 'weekly', 0.8]], twoHoursAgo),
+          2: quota([['gemini', '5h', 0.4], ['gemini', 'weekly', 0.7]], twoHoursAgo),
+        },
+      }),
+    );
+
+    let releaseSlot1!: () => void;
+    let releaseSlot2!: () => void;
+    const slot1Gate = new Promise<void>((resolve) => { releaseSlot1 = resolve; });
+    const slot2Gate = new Promise<void>((resolve) => { releaseSlot2 = resolve; });
+
+    const pool = makePool(
+      root,
+      async (account) => {
+        if (account.slot === 1) {
+          await slot1Gate;
+          return quota([['gemini', '5h', 0.9], ['gemini', 'weekly', 0.95]], clock.now);
+        }
+        await slot2Gate;
+        throw new Error('slot 2 upstream down');
+      },
+      () => clock.now,
+    );
+
+    // 冷启动静止快照不把 2 小时前的读数当实时 quota（不占 queriedAt 也不锁切号/容灾），但立即填入 staleQuota 零秒可见。
+    const cold = pool.snapshot();
+    expect(cold.refreshing).toBe(false);
+    expect(cold.queriedAt).toBe(0);
+    expect(cold.accounts[0]?.quota).toBeUndefined();
+    expect(cold.accounts[1]?.quota).toBeUndefined();
+    expect(cold.accounts[0]?.staleQuota?.windows[0]?.remainingFraction).toBe(0.6);
+    expect(cold.accounts[1]?.staleQuota?.windows[0]?.remainingFraction).toBe(0.4);
+
+    // 触发后台非强制刷新：立即返回 refreshing=true 与 refreshingSlots=[1, 2]，同时两张卡均带着 staleQuota 上屏。
+    const initial = await pool.queryAll(false);
+    expect(initial.refreshing).toBe(true);
+    expect(initial.refreshingSlots).toEqual([1, 2]);
+    expect(initial.accounts[0]?.quota).toBeUndefined();
+    expect(initial.accounts[0]?.staleQuota?.windows[0]?.remainingFraction).toBe(0.6);
+    expect(initial.accounts[1]?.staleQuota?.windows[0]?.remainingFraction).toBe(0.4);
+    expect(antigravityAccountPoolToOmpQuota(initial, { now: clock.now }).accounts[0]).toMatchObject({
+      slot: 1,
+      stale: true,
+      refreshing: true,
+      queriedAt: twoHoursAgo,
+    });
+
+    // 槽 1 刷新成功后原地切换为实时 quota（staleQuota 退场）；槽 2 仍在排队，仍保留 staleQuota 占位。
+    releaseSlot1();
+    await waitFor(() => pool.snapshot().accounts[0]?.status === 'ready');
+    const mid = pool.snapshot();
+    expect(mid.refreshing).toBe(true);
+    expect(mid.refreshingSlots).toEqual([2]);
+    expect(mid.accounts[0]?.quota?.windows[0]?.remainingFraction).toBe(0.9);
+    expect(mid.accounts[0]?.staleQuota).toBeUndefined();
+    expect(mid.accounts[1]?.quota).toBeUndefined();
+    expect(mid.accounts[1]?.staleQuota?.windows[0]?.remainingFraction).toBe(0.4);
+
+    // 槽 2 刷新失败后：实时 quota 仍为 undefined（不拿旧读数参与容灾/切换），同时保留 2h staleQuota 作参考与错误提示共存。
+    releaseSlot2();
+    await waitFor(() => pool.snapshot().refreshing === false);
+    const done = pool.snapshot();
+    expect(done.accounts[1]?.status).toBe('error');
+    expect(done.accounts[1]?.error).toContain('slot 2 upstream down');
+    expect(done.accounts[1]?.quota).toBeUndefined();
+    expect(done.accounts[1]?.staleQuota?.windows[0]?.remainingFraction).toBe(0.4);
+
+    // 超过 24h 上限（ANTIGRAVITY_QUOTA_STALE_MAX_MS）的古早缓存：即使 refreshing=true 也不占位。
+    const ancientRoot = makeRoot();
+    const ancientNow = 10_000 + ANTIGRAVITY_QUOTA_STALE_MAX_MS + 60_000;
+    writeFileSync(
+      join(ancientRoot, 'quota-cache.json'),
+      JSON.stringify({ version: 1, accounts: { 1: quota(GEMINI_READY, 10_000) } }),
+    );
+    let releaseAncient!: () => void;
+    const ancientGate = new Promise<void>((resolve) => { releaseAncient = resolve; });
+    const ancientPool = makePool(ancientRoot, async () => {
+      await ancientGate;
+      return quota(GEMINI_READY, ancientNow);
+    }, () => ancientNow);
+    const ancientSnap = await ancientPool.queryAll(false);
+    expect(ancientSnap.refreshing).toBe(true);
+    expect(ancientSnap.accounts[0]?.quota).toBeUndefined();
+    releaseAncient();
+    await waitFor(() => ancientPool.snapshot().refreshing === false);
+  });
+
   it('冷启动清理无凭据槽的残留额度时同时对齐磁盘（不再每次启动重复读入）', () => {
     const root = makeRoot();
     writeFileSync(
@@ -1988,5 +2287,423 @@ describe('accountPool · 额度新鲜度与未安装 CLI', () => {
       }
       invalidateAntigravityCliPresence();
     }
+  });
+
+  it('argonInGemini 落盘并在冷启动恢复，且支持切入合并池 0ms 秒切与共享 gemini 冷却', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    let clock = 10_000;
+    const queries: number[] = [];
+
+    const slot2Quota = (): AntigravityAccountQuotaView => ({
+      ...quota([
+        ...GEMINI_READY,
+        ['thirdParty', '5h', 1, 90_000],
+        ['thirdParty', 'weekly', 1, 90_000],
+        ['argon', 'weekly', 0.8, 95_000],
+      ], clock),
+    });
+    const slot3MergedQuota = (): AntigravityAccountQuotaView => ({
+      ...quota([
+        ['gemini', '5h', 0.9, 50_000],
+        ['gemini', 'weekly', 0.9, 800_000],
+        ['thirdParty', '5h', 1, 90_000],
+        ['thirdParty', 'weekly', 1, 90_000],
+      ], clock),
+      argonInGemini: true,
+    });
+
+    const pool = makePool(
+      root,
+      async (acc) => {
+        queries.push(acc.slot);
+        if (acc.slot === 1) {
+          return quota([
+            ...GEMINI_READY,
+            ['thirdParty', '5h', 1, 90_000],
+            ['thirdParty', 'weekly', 1, 90_000],
+            ['argon', 'weekly', 0, 70_000],
+          ], clock);
+        }
+        if (acc.slot === 2) return slot2Quota();
+        return slot3MergedQuota();
+      },
+      () => clock,
+    );
+
+    // 1. 先预热各槽视图并验证 quota-cache.json 持久保留 argonInGemini
+    await pool.queryAccount(2, true);
+    await pool.queryAccount(3, true);
+    const cacheRaw = JSON.parse(readFileSync(join(root, 'quota-cache.json'), 'utf8')) as {
+      accounts?: Record<string, AntigravityAccountQuotaView>;
+    };
+    expect(cacheRaw.accounts?.['3']?.argonInGemini).toBe(true);
+
+    // 冷启动恢复新实例，确认 argonInGemini 保留且 gemini-4-argon 可用
+    const restored = makePool(root, async () => slot3MergedQuota(), () => clock);
+    expect(restored.snapshot().accounts.find((a) => a.slot === 3)?.quota?.argonInGemini).toBe(true);
+    expect(restored.isSlotModelUnavailable(3, 'gemini-4-argon')).toBe(false);
+
+    // 2. 独立 Argon 槽（槽 2）与合并池槽（槽 3）均就绪时，优先切到独立 Argon 槽 2
+    await expect(pool.findFailover(1, 'gemini-4-argon-high')).resolves.toEqual({ kind: 'switch', slot: 2 });
+
+    // 3. 槽 2 的 Argon 耗尽后，槽 3 在 30s 缓存期内命中 0ms 秒切（不再额外 spawn 槽 3 查询）
+    clock += 1_000;
+    queries.length = 0;
+    const poolExhausted2 = makePool(
+      root,
+      async (acc) => {
+        queries.push(acc.slot);
+        if (acc.slot === 2) {
+          return quota([
+            ...GEMINI_READY,
+            ['thirdParty', '5h', 1, 90_000],
+            ['thirdParty', 'weekly', 1, 90_000],
+            ['argon', 'weekly', 0, 70_000],
+          ], clock);
+        }
+        return slot3MergedQuota();
+      },
+      () => clock,
+    );
+    await poolExhausted2.queryAccount(3, true);
+    queries.length = 0;
+    await expect(poolExhausted2.findFailover(2, 'gemini-4-argon-high')).resolves.toEqual({ kind: 'switch', slot: 3 });
+    expect(queries).toEqual([2]);
+
+    // 4. 合并池槽（槽 3）跑 gemini-4-argon 触发 gemini 5h 耗尽 → 坐实耗尽切出并把共享 gemini 通道冷却设为 5h 重置时刻
+    const rootExhausted = makeRoot();
+    seedCredentials(rootExhausted, 2);
+    seedCredentials(rootExhausted, 3);
+    seedCredentials(rootExhausted, 4);
+    clock += 1_000;
+    const poolMergedExhausted = makePool(
+      rootExhausted,
+      async (acc) => {
+        if (acc.slot === 3) {
+          return {
+            ...quota([
+              ['gemini', '5h', 0, 50_000],
+              ['gemini', 'weekly', 0.85, 800_000],
+              ['thirdParty', '5h', 1, 90_000],
+              ['thirdParty', 'weekly', 1, 90_000],
+            ], clock),
+            argonInGemini: true,
+          };
+        }
+        if (acc.slot === 4) return slot3MergedQuota();
+        if (acc.slot === 2) {
+          return quota([
+            ...GEMINI_READY,
+            ['thirdParty', '5h', 1, 90_000],
+            ['thirdParty', 'weekly', 1, 90_000],
+            ['argon', 'weekly', 1, 95_000],
+          ], clock);
+        }
+        return quota(GEMINI_READY, clock);
+      },
+      () => clock,
+    );
+    await expect(poolMergedExhausted.findFailover(3, 'gemini-4-argon-high')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    const state = readState(rootExhausted);
+    expect(state.accounts?.['3']).toEqual({
+      cooldownUntil: 50_000,
+      cooldowns: { gemini: 50_000 },
+    });
+    // 冷却期内普通 Gemini 与 Argon 都不得误切回槽 3（即便槽 3 编号小于同样能力的槽 4）
+    await poolMergedExhausted.queryAccount(4, true);
+    expect(poolMergedExhausted.pickUsableSlot({ excludeSlot: 2, modelId: 'gemini-3.8-flash' })).not.toBe(3);
+    expect(poolMergedExhausted.pickUsableSlot({ excludeSlot: 2, modelId: 'gemini-4-argon' })).toBe(4);
+  });
+
+  it('removeSlot / logout 同步清理对应槽位 catalog-cache.json 条目，冷启动修剪已删槽残留', async () => {
+    const root = makeRoot();
+    const cliPath = join(root, 'fake-agy.cjs');
+    const pool = makePool(root, async () => quota(GEMINI_READY), () => 1000);
+    pool.addSlot(); // slot 5
+    seedCredentials(root, 2);
+    seedCredentials(root, 5);
+    const key2 = antigravityCatalogKeyForSlot(cliPath, 2);
+    const key5 = antigravityCatalogKeyForSlot(cliPath, 5);
+    const key8 = antigravityCatalogKeyForSlot(cliPath, 8);
+    rememberAntigravityCatalog([{ slug: 'gemini-4-hydrogen', efforts: ['high'] }], key2);
+    rememberAntigravityCatalog([{ slug: 'gemini-pro-orchestrator', efforts: ['high'] }], key5);
+    rememberAntigravityCatalog([{ slug: 'gemini-4-carbon', efforts: ['high'] }], key8);
+
+    // 构造池时仅 [1,2,3,4,5] 受管，历史遗留的 slot 8 目录自动修剪
+    const poolWithPrune = makePool(root, async () => quota(GEMINI_READY), () => 1000);
+    expect(poolWithPrune.getSlots()).toEqual([1, 2, 3, 4, 5]);
+    expect(getAntigravityCatalog(key8)).toBeUndefined();
+    expect(getAntigravityCatalog(key5)).toBeDefined();
+
+    await poolWithPrune.logout(2);
+    expect(getAntigravityCatalog(key2)).toBeUndefined();
+
+    await poolWithPrune.removeSlot(5);
+    expect(getAntigravityCatalog(key5)).toBeUndefined();
+    const diskCache = JSON.parse(readFileSync(join(root, 'catalog-cache.json'), 'utf8')) as {
+      entries: Record<string, unknown>;
+    };
+    expect(diskCache.entries[key2]).toBeUndefined();
+    expect(diskCache.entries[key5]).toBeUndefined();
+    expect(diskCache.entries[key8]).toBeUndefined();
+  });
+});
+
+describe('Scheme A + Scheme B：智能分层重查、优先级队列、单槽插队与渐进推送', () => {
+  it('只有 dirty 槽或已消耗窗口跨过 resetsAt 的槽才触发后台重查，其余干净槽保持 30m 零唤醒', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    const clock = { now: 100_000 };
+    const queried: number[] = [];
+    const pool = makePool(
+      root,
+      async (account) => {
+        queried.push(account.slot);
+        if (account.slot === 1) return quota([['gemini', '5h', 1, clock.now + 30_000]], clock.now);
+        if (account.slot === 2) return quota([['gemini', '5h', 0.4, clock.now + 90_000]], clock.now);
+        return quota([['gemini', '5h', 0.8, clock.now + 3_600_000]], clock.now);
+      },
+      () => clock.now,
+    );
+
+    await pool.queryAll(true);
+    expect(queried).toEqual([1, 2, 3]);
+    queried.length = 0;
+
+    // 跨越 2 分钟（已跨过 slot 2 的 0.4 resetsAt=190_000，也跨过 slot 1 的满血 resetsAt=130_000）：
+    // 只有槽 2（有消耗且跨过重置时刻）应自动重查；槽 1（满血 100%）与槽 3（未重置）不动！
+    clock.now += 120_000;
+    await pool.queryAll(false, true);
+    expect(queried).toEqual([2]);
+    queried.length = 0;
+
+    // 仅将槽 3 标脏（模拟槽 3 刚完成一轮对话），推进 60s -> 只查槽 3
+    pool.markSlotDirty(3);
+    clock.now += 60_000;
+    await pool.queryAll(false, true);
+    expect(queried).toEqual([3]);
+  });
+
+  it('优先级排序：prioritySlot 最先 → 无冷却槽 → 冷却中槽最后；非阻塞 queryAll(true, false) 合并防并发', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    seedCredentials(root, 4);
+    const clock = { now: 1_000_000 };
+    seedState(root, {
+      version: 1,
+      activeSlot: 1,
+      slots: [1, 2, 3, 4],
+      accounts: {
+        2: { cooldownUntil: clock.now + 300_000, cooldowns: { gemini: clock.now + 300_000 } },
+      },
+    });
+    const order: number[] = [];
+    let inFlightCount = 0;
+    let maxConcurrency = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const pool = makePool(
+      root,
+      async (account) => {
+        order.push(account.slot);
+        inFlightCount += 1;
+        maxConcurrency = Math.max(maxConcurrency, inFlightCount);
+        if (account.slot === 3 && order.length === 1) await firstGate;
+        inFlightCount -= 1;
+        return quota(GEMINI_READY, clock.now);
+      },
+      () => clock.now,
+    );
+
+    const events: boolean[] = [];
+    pool.onPoolUpdated((snap) => {
+      events.push(snap.refreshing === true);
+    });
+
+    // 指定 prioritySlot=3：3 最先执行，其次无冷却 1、4，冷却中 2 最后
+    const snap = await pool.queryAll(true, false, { prioritySlot: 3 });
+    expect(snap.refreshing).toBe(true);
+    expect(snap.refreshingScope).toBe('all');
+    expect(snap.refreshingSlots).toEqual([3, 1, 4, 2]);
+    // 再次并发调用 queryAll(true, false) 立即返回并复用当前强制整轮，不重跑第二轮
+    const snap2 = await pool.queryAll(true, false, { prioritySlot: 3 });
+    expect(snap2.refreshing).toBe(true);
+    expect(snap2.revision).toBeGreaterThan(snap.revision ?? 0);
+
+    releaseFirst();
+    await waitFor(() => pool.snapshot().refreshing === false);
+    expect(order).toEqual([3, 1, 4, 2]);
+    expect(maxConcurrency).toBe(1);
+    expect(events[0]).toBe(true);
+    expect(events[events.length - 1]).toBe(false);
+  });
+
+  it('refreshSlot 单槽重查可将队列中后续槽提前插队，且单独触发时不波及他槽', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    const clock = { now: 2_000_000 };
+    const order: number[] = [];
+    let releaseSlot1!: () => void;
+    const slot1Gate = new Promise<void>((resolve) => {
+      releaseSlot1 = resolve;
+    });
+    const pool = makePool(
+      root,
+      async (account) => {
+        order.push(account.slot);
+        if (account.slot === 1) await slot1Gate;
+        return quota(GEMINI_READY, clock.now);
+      },
+      () => clock.now,
+    );
+
+    const pushed: Array<number[] | undefined> = [];
+    pool.onPoolUpdated((snap) => pushed.push(snap.refreshingSlots));
+
+    const started = await pool.queryAll(true, false);
+    expect(started.refreshingSlots).toEqual([1, 2, 3]);
+    expect(started.refreshingScope).toBe('all');
+
+    // 在槽 1 查询阻塞期间点刷新槽 3：槽 3 立即插队到槽 2 前面，绝不新起并发进程
+    const promoted = await pool.refreshSlot(3);
+    expect(promoted.refreshingSlots).toEqual([1, 3, 2]);
+
+    releaseSlot1();
+    await waitFor(() => pool.snapshot().refreshing === false);
+    expect(order).toEqual([1, 3, 2]);
+
+    // 整轮已歇，单独点一次 refreshSlot(2)：仅 2 进入 refreshingSlots 且 refreshingScope=single，1/3 完全静默
+    order.length = 0;
+    const single = await pool.refreshSlot(2);
+    expect(single.refreshing).toBe(true);
+    expect(single.refreshingScope).toBe('single');
+    expect(single.refreshingSlots).toEqual([2]);
+    await waitFor(() => pool.snapshot().refreshing === false);
+    expect(order).toEqual([2]);
+    expect(pushed.some((slots) => slots?.length === 1 && slots[0] === 2)).toBe(true);
+  });
+
+  it('冷启动单槽刷新写盘保留其余槽 24h staleQuota；等锁期间 removeSlot 不再探测已删槽；时钟回拨自愈；findFailover/noteAuthRequired 广播', async () => {
+    // 1. P0 #2：冷启动仅刷新槽 1 写盘后重建实例，槽 2 的 24h staleQuota 不得被抹掉
+    const root1 = makeRoot();
+    seedCredentials(root1, 2);
+    const clock1 = { now: 10_000 + 2 * 3_600_000 };
+    const twoHoursAgo = 10_000;
+    writeFileSync(
+      join(root1, 'quota-cache.json'),
+      JSON.stringify({
+        version: 1,
+        accounts: {
+          1: quota([['gemini', '5h', 0.6], ['gemini', 'weekly', 0.8]], twoHoursAgo),
+          2: quota([['gemini', '5h', 0.45], ['gemini', 'weekly', 0.75]], twoHoursAgo),
+        },
+      }),
+    );
+    const poolA = makePool(
+      root1,
+      async (account) => {
+        if (account.slot === 1) return quota([['gemini', '5h', 0.9], ['gemini', 'weekly', 0.95]], clock1.now);
+        throw new Error('should not query slot 2');
+      },
+      () => clock1.now,
+    );
+    await poolA.queryAccount(1, true);
+    const poolB = makePool(root1, async () => quota(GEMINI_READY, clock1.now), () => clock1.now);
+    const coldB = poolB.snapshot();
+    expect(coldB.accounts[0]?.quota?.windows[0]?.remainingFraction).toBe(0.9);
+    expect(coldB.accounts[1]?.staleQuota?.windows[0]?.remainingFraction).toBe(0.45);
+
+    // 2. P1 #4 & #6：自动刷新途中移除正在等锁的槽 2 并点击强刷全部 → 槽 2 不被探测/物化，槽 1 不重查，新入槽 3 被补齐
+    const root2 = makeRoot();
+    seedCredentials(root2, 2);
+    seedCredentials(root2, 3);
+    const clock2 = { now: 5_000_000 };
+    writeFileSync(
+      join(root2, 'quota-cache.json'),
+      JSON.stringify({
+        version: 1,
+        accounts: {
+          // 槽 3 在 5m 内已有干净实时缓存，auto 不查，点强刷全部时需补查
+          3: quota(GEMINI_READY, clock2.now - 60_000),
+        },
+      }),
+    );
+    let releaseSlot1!: () => void;
+    const slot1Gate = new Promise<void>((resolve) => {
+      releaseSlot1 = resolve;
+    });
+    const queried2: number[] = [];
+    const pushedSlots2: Array<number[] | undefined> = [];
+    const pool2 = makePool(
+      root2,
+      async (account) => {
+        queried2.push(account.slot);
+        if (account.slot === 1) await slot1Gate;
+        return quota(GEMINI_READY, clock2.now);
+      },
+      () => clock2.now,
+    );
+    pool2.onPoolUpdated((s) => pushedSlots2.push(s.refreshingSlots));
+    await pool2.queryAll(false, false); // auto 排 [1, 2]
+    await waitFor(() => queried2.includes(1));
+    await pool2.removeSlot(2);
+    expect(existsSync(join(root2, 'accounts', 'slot-2'))).toBe(false);
+    // 在途自动刷新期间点强刷全部：补充此前未查的干净槽 3，但不重查槽 1
+    await pool2.queryAll(true, false);
+    releaseSlot1();
+    await waitFor(() => pool2.snapshot().refreshing === false);
+    expect(queried2).toEqual([1, 3]);
+    expect(existsSync(join(root2, 'accounts', 'slot-2'))).toBe(false);
+    expect(pushedSlots2.some((s) => Array.isArray(s) && s[0] === 2)).toBe(false);
+
+    // 3. P1 #7：时钟回拨 >5m（now < quota.queriedAt - 5m）时，queryAll(false, true) 自动重查自愈
+    const root3 = makeRoot();
+    const clock3 = { now: 10_000_000 };
+    let queries3 = 0;
+    const pool3 = makePool(
+      root3,
+      async () => {
+        queries3 += 1;
+        return quota(GEMINI_READY, clock3.now);
+      },
+      () => clock3.now,
+    );
+    await pool3.queryAll(true, true);
+    expect(queries3).toBe(1);
+    clock3.now -= 10 * 60_000; // 时钟回拨 10 分钟
+    expect(pool3.snapshot().accounts[0]?.quota).toBeUndefined();
+    await pool3.queryAll(false, true);
+    expect(queries3).toBe(2);
+    expect(pool3.snapshot().accounts[0]?.quota?.queriedAt).toBe(clock3.now);
+
+    // 4. P2 #8：findFailover 探测与 noteAuthRequired 均推送 onPoolUpdated
+    const root4 = makeRoot();
+    seedCredentials(root4, 2);
+    const clock4 = { now: 20_000_000 };
+    let pool4Updates = 0;
+    const pool4 = makePool(
+      root4,
+      async (account) =>
+        account.slot === 1
+          ? quota(GEMINI_EMPTY, clock4.now)
+          : quota(GEMINI_READY, clock4.now),
+      () => clock4.now,
+    );
+    pool4.onPoolUpdated(() => {
+      pool4Updates += 1;
+    });
+    const failover = await pool4.findFailover(1, 'gemini-3-flash');
+    expect(failover.kind).toBe('switch');
+    expect(pool4Updates).toBeGreaterThanOrEqual(2);
+    const beforeAuth = pool4Updates;
+    pool4.noteAuthRequired(2);
+    expect(pool4Updates).toBe(beforeAuth + 1);
   });
 });

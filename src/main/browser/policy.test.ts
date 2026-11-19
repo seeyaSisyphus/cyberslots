@@ -33,7 +33,7 @@ import {
 } from './policy';
 
 describe('工具清单与分级元数据', () => {
-  it('四十九个原语齐备且每个都带 tier', () => {
+  it('五十个原语齐备且每个都带 tier', () => {
     const names = BROWSER_TOOLS.map((t) => t.name).sort();
     expect(names).toEqual([
       'audit_page',
@@ -83,6 +83,7 @@ describe('工具清单与分级元数据', () => {
       'snapshot',
       'take_screenshot',
       'upload_file',
+      'verify_page',
       'visual_compare',
       'wait_for',
     ]);
@@ -94,6 +95,7 @@ describe('工具清单与分级元数据', () => {
     expect(toolDef('find')!.tier).toBe('read');
     expect(toolDef('take_screenshot')!.tier).toBe('read');
     expect(toolDef('visual_compare')!.tier).toBe('read');
+    expect(toolDef('verify_page')!.tier).toBe('read');
     expect(toolDef('get_css_styles')!.tier).toBe('read');
     expect(toolDef('list_pages')!.tier).toBe('read');
     expect(toolDef('list_mocks')!.tier).toBe('read');
@@ -952,5 +954,24 @@ describe("可视化测试新原语与参数", () => {
     const summary = summarizeArgs("mock_route", batchArgs);
     expect(summary).toContain("/api/secret");
     expect(summary).toContain("fetchReal");
+  });
+
+  it("verify_page 校验断言规范、matrix 边界与安全摘要", () => {
+    const def = toolDef("verify_page")!;
+    expect(validateArgs(def, {})).toContain("checks");
+    expect(validateArgs(def, { checks: [{ kind: "text_present" }] })).toContain("text");
+    expect(
+      validateArgs(def, {
+        checks: [{ kind: "text_present", text: "OK" }, { kind: "console_clean" }],
+        matrix: [{ width: 390, height: 844, mobile: true, name: "mobile" }],
+      }),
+    ).toBeUndefined();
+    expect(decideGate(def, { checks: [{ kind: "console_clean" }] }, [], "default").decision).toBe("allow");
+    expect(
+      summarizeArgs("verify_page", {
+        checks: [{ kind: "text_present", text: "Bearer super-secret-value" }, { kind: "no_horizontal_overflow" }],
+        matrix: [{ width: 390, height: 844 }, { width: 1280, height: 800 }],
+      }),
+    ).toContain("2 项");
   });
 });

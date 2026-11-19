@@ -90,16 +90,16 @@ describe("dropSession — 会话删除时的赛马侧级联", () => {
     const g = await createAndSettle(orch, createReq());
     const sid = g.sessions.racerA!;
 
-    // 模拟一个在途等待：直接登记 pendingTurns（runTurn 内部就是这么做的）。
-    // 注意 dropSession 只负责**唤醒**（调句柄）；摘 onTurnEnded 订阅是
-    // runTurn 里 off() 的职责（wake 句柄的第一个动作就是 off），不在本方法。
-    const wake = vi.fn();
-    (orch as unknown as { pendingTurns: Map<string, () => void> }).pendingTurns.set(sid, wake);
+    const runTurn = (orch as unknown as {
+      runTurn: (g: RaceGroup, sid: string, text: string, cfg: unknown) => Promise<string>;
+    }).runTurn.bind(orch);
+    const pending = runTurn(g, sid, '在途', { engine: 'codex', modelId: 'm' });
+    expect(orch.getRoleLiveState(g.id, 'racerA')?.inFlight).toBe(true);
 
     orch.dropSession(sid);
 
-    expect(wake).toHaveBeenCalledTimes(1);
-    expect((orch as unknown as { pendingTurns: Map<string, () => void> }).pendingTurns.has(sid)).toBe(false);
+    await expect(pending).rejects.toThrow(/superseded/);
+    expect(orch.getRoleLiveState(g.id, 'racerA')).toBeUndefined();
     // 赛马未被结束、stage 未被改写（dropSession 刻意不 finish）。
     expect(g.stage).not.toBe('done');
     expect(g.outcome).toBeUndefined();
@@ -155,7 +155,7 @@ describe("dropSession — 会话删除时的赛马侧级联", () => {
     const pending = runTurn(g, sid, '指令', { engine: 'codex', modelId: 'm' });
 
     // 确认真的挂上了等待（prompt 已发出，但没有任何 turn.ended 会到来）。
-    expect((orch as unknown as { pendingTurns: Map<string, () => void> }).pendingTurns.has(sid)).toBe(true);
+    expect(orch.getRoleLiveState(g.id, 'racerA')?.inFlight).toBe(true);
 
     orch.dropSession(sid);
 
@@ -175,7 +175,7 @@ describe("dropSession — 会话删除时的赛马侧级联", () => {
 
     orch.dropSession(sid);
 
-    expect((orch as unknown as { pendingTurns: Map<string, () => void> }).pendingTurns.has(sid)).toBe(false);
+    expect(orch.getRoleLiveState(g.id, 'racerA')).toBeUndefined();
     // 二次调用不应抛（幂等）。
     expect(() => orch.dropSession(sid)).not.toThrow();
     await pending.catch(() => undefined);

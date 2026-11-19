@@ -1,20 +1,31 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
+  ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL,
+  ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS,
+  ANTIGRAVITY_QUOTA_DISPLAY_MAX_MS,
+  ANTIGRAVITY_QUOTA_TTL_MS,
+  antigravityAccountAvailableChannels,
+  antigravityAccountModelChannels,
   antigravityAccountPoolToOmpQuota,
   antigravityAccountQuotaSummary,
   antigravityAccountRowActions,
   antigravityCanonicalModelId,
+  antigravityDisplayQuota,
+  antigravityEffectiveQuotaChannel,
   antigravityEffortFromModelId,
+  antigravityLoginInProgress,
   antigravityModelKey,
   antigravityModelRequiresPro,
   antigravityMultiAccountSupported,
+  antigravityPoolQuotaSummary,
   antigravityQuotaCandidatePenalty,
   antigravityQuotaExtraHigherChannels,
   antigravityQuotaHasProChannels,
   antigravityQuotaLacksChannel,
   antigravityQuotaLacksModelAccess,
   antigravityQuotaLacksProChannels,
+  antigravityQuotaMergesArgonIntoGemini,
   antigravityQuotaTone,
   antigravitySessionSwitchOptions,
   antigravityUsageAccountErrors,
@@ -29,6 +40,13 @@ import {
   ompWindowPercent,
   type AntigravityAccountPoolSnapshot,
 } from './antigravity';
+import {
+  clearAntigravityPoolCache,
+  readAntigravityPoolCache,
+  resetAntigravityPoolCache,
+  subscribeAntigravityPoolCache,
+  writeAntigravityPoolCache,
+} from './antigravityPoolCache';
 
 const snapshot: AntigravityAccountPoolSnapshot = {
   activeSlot: 1,
@@ -115,6 +133,7 @@ describe('antigravityAccountPoolToOmpQuota', () => {
   it('映射三通道、时间窗、剩余比例与重置时间，并注入槽位标题', () => {
     const quota = antigravityAccountPoolToOmpQuota(snapshot, {
       slotLabel: (slot) => `账号 ${slot}`,
+      now: snapshot.queriedAt,
     });
 
     expect(quota.ok).toBe(true);
@@ -141,14 +160,14 @@ describe('antigravityAccountPoolToOmpQuota', () => {
   });
 
   it('缺省槽位标题回落到 Account N，空快照返回空账号列表', () => {
-    const quota = antigravityAccountPoolToOmpQuota(snapshot);
+    const quota = antigravityAccountPoolToOmpQuota(snapshot, { now: snapshot.queriedAt });
     expect(quota.accounts[0]?.label).toBe('Account 1');
 
     const empty = antigravityAccountPoolToOmpQuota({
       activeSlot: 1,
       queriedAt: 5,
       accounts: [{ slot: 1, isolated: false, status: 'unknown' }],
-    });
+    }, { now: 5 });
     expect(empty).toEqual({ ok: true, accounts: [], queriedAt: 5 });
   });
 
@@ -163,26 +182,41 @@ describe('antigravityAccountPoolToOmpQuota', () => {
         email: 'account1@example.com',
         quota: { queriedAt: 5, windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 0.5 }] },
       }],
-    });
+    }, { now: 5 });
     expect(quota.accounts[0]?.label).toBe('account1@example.com');
   });
 
-  it('已配置但额度未返回的槽先投影为 pending 卡；已失败的槽不伪装查询中', () => {
+  it('已配置但额度未返回的槽（含旧读数超期但后台正在重刷的 ready 槽）统一投影为 pending 卡；非刷新结束或已失败的槽不伪装查询中', () => {
     const quota = antigravityAccountPoolToOmpQuota({
       activeSlot: 1,
       queriedAt: 5,
       refreshing: true,
       accounts: [
         { slot: 1, isolated: false, status: 'unknown', configured: true },
-        { slot: 2, isolated: true, status: 'unknown', configured: true },
+        { slot: 2, isolated: true, status: 'ready', configured: true, email: 'slot2@example.com' },
         { slot: 3, isolated: true, status: 'auth-required', configured: true },
         { slot: 4, isolated: true, status: 'unknown', configured: false },
+        { slot: 5, isolated: true, status: 'error', configured: true, error: 'boom' },
+        { slot: 6, isolated: true, status: 'restricted', configured: true },
+        { slot: 7, isolated: true, status: 'unknown', configured: true, login: { status: 'waiting-for-code' } },
       ],
-    }, { slotLabel: (slot) => `账号 ${slot}` });
+    }, { slotLabel: (slot) => `账号 ${slot}`, now: 5 });
     expect(quota.accounts).toEqual([
-      { label: '账号 1', windows: [], pending: true },
-      { label: '账号 2', windows: [], pending: true },
+      { slot: 1, label: '账号 1', windows: [], pending: true },
+      { slot: 2, label: 'slot2@example.com', windows: [], pending: true },
     ]);
+
+    // refreshing 明确收尾后不再挂出无止境的「查询中」占位卡
+    const settled = antigravityAccountPoolToOmpQuota({
+      activeSlot: 1,
+      queriedAt: 5,
+      refreshing: false,
+      accounts: [
+        { slot: 1, isolated: false, status: 'unknown', configured: true },
+        { slot: 2, isolated: true, status: 'ready', configured: true },
+      ],
+    }, { now: 5 });
+    expect(settled.accounts).toEqual([]);
   });
 
   it('非隔离平台（multiAccountSupported=false）即使槽 2–4 存在快照也只投影默认账号', () => {
@@ -207,7 +241,7 @@ describe('antigravityAccountPoolToOmpQuota', () => {
           quota: { queriedAt: 5, windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 0.5 }] },
         },
       ],
-    });
+    }, { now: 5 });
     expect(quota.accounts.map((a) => a.label)).toEqual(['win@example.com']);
   });
 });
@@ -311,6 +345,43 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       showSelect: false,
       showAuthAction: true,
     });
+
+    const slot2Restricted = { slot: 2, isolated: true, configured: true, status: 'restricted' as const };
+    expect(antigravityAccountRowActions(slot2Restricted, 1, true)).toEqual({
+      active: false,
+      configured: true,
+      needsLogin: true,
+      showSelect: false,
+      showAuthAction: true,
+      showRemove: true,
+    });
+
+    const slot3LoggingIn = {
+      slot: 3,
+      isolated: true,
+      configured: true,
+      email: 'slot3@example.com',
+      status: 'unknown' as const,
+      login: { status: 'waiting-for-code' as const, authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?client_id=FAKE' },
+    };
+    expect(antigravityLoginInProgress(slot3LoggingIn)).toBe(true);
+    expect(antigravityAccountRowActions(slot3LoggingIn, 1, true)).toEqual({
+      active: false,
+      configured: true,
+      needsLogin: true,
+      showSelect: false,
+      showAuthAction: true,
+      showRemove: true,
+    });
+    expect(antigravitySessionSwitchOptions({
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: true,
+      accounts: [slot1Ready, slot3LoggingIn],
+    }, 1, 'gemini-3-flash').find((o) => o.slot === 3)).toMatchObject({
+      selectable: false,
+      disabledReason: 'auth-required',
+    });
   });
 
   it('antigravityAccountQuotaSummary：按通道序与 5h→weekly 排序并计算颜色分级；未配置或无数据返回空数组', () => {
@@ -337,7 +408,7 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
           { channel: 'thirdParty', window: '5h', remainingFraction: Number.NaN },
         ],
       },
-    });
+    }, 1);
     expect(summary).toEqual([
       {
         channel: 'thirdParty',
@@ -563,7 +634,7 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       ],
     };
 
-    const hydrogenOpts = antigravitySessionSwitchOptions(multi, 1, 'gemini-4-hydrogen');
+    const hydrogenOpts = antigravitySessionSwitchOptions(multi, 1, 'gemini-4-hydrogen', 1);
     // 顺序：Pro 可选(3) -> 未知未查完(2) -> 当前绑定槽(1) -> 缺Pro免费/未登录/受限(4,5,6)
     expect(hydrogenOpts.map((o) => o.slot)).toEqual([3, 2, 1, 4, 5, 6]);
     expect(hydrogenOpts.find((o) => o.slot === 3)).toMatchObject({
@@ -593,7 +664,7 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
     expect(hydrogenOpts.find((o) => o.slot === 6)?.disabledReason).toBe('restricted');
 
     // 普通 Gemini 模型允许切到其他已登录免费号
-    const flashOpts = antigravitySessionSwitchOptions(multi, 1, 'gemini-3-flash');
+    const flashOpts = antigravitySessionSwitchOptions(multi, 1, 'gemini-3-flash', 1);
     const slot4Flash = flashOpts.find((o) => o.slot === 4);
     expect(slot4Flash).toMatchObject({
       selectable: true,
@@ -645,7 +716,7 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       ],
     };
 
-    const argonOpts = antigravitySessionSwitchOptions(proSplitPool, 1, 'gemini-4-argon');
+    const argonOpts = antigravitySessionSwitchOptions(proSplitPool, 1, 'gemini-4-argon', 1);
     expect(argonOpts.find((o) => o.slot === 2)).toMatchObject({
       selectable: false,
       proMissingForModel: false,
@@ -657,7 +728,7 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       proMissingForModel: false,
     });
 
-    const claudeOpts = antigravitySessionSwitchOptions(proSplitPool, 1, 'claude-opus-4-6');
+    const claudeOpts = antigravitySessionSwitchOptions(proSplitPool, 1, 'claude-opus-4-6', 1);
     expect(claudeOpts.find((o) => o.slot === 3)).toMatchObject({
       selectable: false,
       proMissingForModel: false,
@@ -689,5 +760,716 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       ],
     });
     expect(out.map((a) => a.slot)).toEqual([1, 2]);
+  });
+
+  it('合并计费池（argonInGemini: true）：通道映射、代价优先级、模型通道与双端投影', () => {
+    const mergedQuota = {
+      queriedAt: 1,
+      argonInGemini: true,
+      windows: [
+        { channel: 'gemini' as const, window: '5h' as const, remainingFraction: 0.99 },
+        { channel: 'gemini' as const, window: 'weekly' as const, remainingFraction: 0.99 },
+        { channel: 'thirdParty' as const, window: '5h' as const, remainingFraction: 1 },
+        { channel: 'thirdParty' as const, window: 'weekly' as const, remainingFraction: 1 },
+      ],
+    };
+    const standaloneArgonQuota = {
+      queriedAt: 1,
+      windows: [
+        ...mergedQuota.windows,
+        { channel: 'argon' as const, window: 'weekly' as const, remainingFraction: 1 },
+      ],
+    };
+    const thirdPartyOnlyQuota = {
+      queriedAt: 1,
+      windows: [
+        { channel: 'gemini' as const, window: '5h' as const, remainingFraction: 1 },
+        { channel: 'thirdParty' as const, window: '5h' as const, remainingFraction: 1 },
+      ],
+    };
+    const freeQuota = {
+      queriedAt: 1,
+      windows: [{ channel: 'gemini' as const, window: '5h' as const, remainingFraction: 1 }],
+    };
+
+    expect(antigravityQuotaMergesArgonIntoGemini(mergedQuota)).toBe(true);
+    expect(antigravityQuotaMergesArgonIntoGemini({ ...standaloneArgonQuota, argonInGemini: true })).toBe(false);
+    expect(antigravityQuotaMergesArgonIntoGemini(freeQuota)).toBe(false);
+    expect(antigravityEffectiveQuotaChannel(mergedQuota, 'argon')).toBe('gemini');
+    expect(antigravityEffectiveQuotaChannel(mergedQuota, 'thirdParty')).toBe('thirdParty');
+    expect(antigravityEffectiveQuotaChannel(thirdPartyOnlyQuota, 'argon')).toBe('argon');
+
+    expect(antigravityQuotaLacksModelAccess(mergedQuota, 'gemini-4-argon')).toBe(false);
+    expect(antigravityQuotaLacksModelAccess(thirdPartyOnlyQuota, 'gemini-4-argon')).toBe(true);
+
+    // 独立 Argon (0) < 合并 Gemini + Argon (1) < 未知 (5) < 免费 (10)
+    expect(antigravityQuotaCandidatePenalty(standaloneArgonQuota, 'gemini-4-argon')).toBe(0);
+    expect(antigravityQuotaCandidatePenalty(mergedQuota, 'gemini-4-argon')).toBe(1);
+    expect(antigravityQuotaCandidatePenalty(undefined, 'gemini-4-argon')).toBe(5);
+    expect(antigravityQuotaCandidatePenalty(freeQuota, 'gemini-4-argon')).toBe(10);
+
+    // 独立桶集合保持原样（不重复预热），模型可用通道集合补齐 argon
+    expect(antigravityAccountAvailableChannels({ quota: mergedQuota })).toEqual(new Set(['gemini', 'thirdParty']));
+    expect(antigravityAccountModelChannels({ quota: mergedQuota })).toEqual(new Set(['gemini', 'thirdParty', 'argon']));
+
+    const mergedPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', quota: freeQuota },
+        { slot: 8, isolated: true, configured: true, status: 'ready', email: 'merged@example.com', quota: mergedQuota },
+      ],
+    };
+    const switchOpts = antigravitySessionSwitchOptions(mergedPool, 1, 'gemini-4-argon', 1);
+    const slot8 = switchOpts.find((o) => o.slot === 8)!;
+    expect(slot8).toMatchObject({
+      selectable: true,
+      hasPro: true,
+      proMissingForModel: false,
+    });
+    expect(slot8.channelMissingForModel).toBeUndefined();
+    expect(slot8.quotaSummary.find((s) => s.channel === 'gemini')).toMatchObject({
+      label: ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL,
+      fullLabel: ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL,
+    });
+
+    const projected = antigravityAccountPoolToOmpQuota(mergedPool, { now: 1 });
+    const mergedAcc = projected.accounts.find((a) => a.label === 'merged@example.com')!;
+    expect(mergedAcc.windows.filter((w) => w.channel === 'gemini').every((w) => w.channelLabel === ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL)).toBe(true);
+    expect(ompChannelShortName('gemini', ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL)).toBe(ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL);
+    expect(ompChannelFullName('gemini', ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL)).toBe(ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL);
+  });
+});
+
+describe('antigravityPoolQuotaSummary · 用量小窗通道总油箱聚合', () => {
+  const NOW = 1_700_000_000_000;
+
+  it('空池、未安装/错误无额度时返回空且不 pending；首次刷新已配置槽时返回 pending', () => {
+    expect(antigravityPoolQuotaSummary(undefined, NOW)).toEqual({
+      multiAccount: false,
+      pending: false,
+      channels: [],
+    });
+    expect(
+      antigravityPoolQuotaSummary(
+        {
+          activeSlot: 1,
+          queriedAt: 0,
+          multiAccountSupported: false,
+          accounts: [{ slot: 1, isolated: false, configured: true, status: 'error', error: 'agy not found' }],
+        },
+        NOW,
+      ),
+    ).toEqual({
+      multiAccount: false,
+      pending: false,
+      channels: [],
+    });
+    expect(
+      antigravityPoolQuotaSummary(
+        {
+          activeSlot: 1,
+          queriedAt: 0,
+          multiAccountSupported: true,
+          refreshing: true,
+          accounts: [
+            { slot: 1, isolated: false, configured: true, status: 'unknown' },
+            { slot: 2, isolated: true, configured: false, status: 'auth-required' },
+          ],
+        },
+        NOW,
+      ),
+    ).toEqual({
+      multiAccount: false,
+      pending: true,
+      channels: [],
+    });
+    expect(
+      antigravityPoolQuotaSummary(
+        {
+          activeSlot: 1,
+          queriedAt: 0,
+          multiAccountSupported: true,
+          refreshing: true,
+          accounts: [
+            { slot: 1, isolated: false, configured: true, status: 'ready' },
+            { slot: 2, isolated: true, configured: true, status: 'ready' },
+          ],
+        },
+        NOW,
+      ),
+    ).toEqual({
+      multiAccount: true,
+      pending: true,
+      channels: [],
+    });
+  });
+
+  it('单账号：按通道 min(5h, 7d) 取木桶余量并提取瓶颈窗 resetsAt 与窗口明细', () => {
+    const r5h = NOW + 3_600_000;
+    const r7d = NOW + 48 * 3_600_000;
+    const summary = antigravityPoolQuotaSummary(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: false,
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: NOW,
+              windows: [
+                { channel: 'thirdParty', window: '5h', remainingFraction: 0.9, resetsAt: r5h },
+                { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.25, resetsAt: r7d },
+                { channel: 'gemini', window: '5h', remainingFraction: 0, resetsAt: r5h },
+                { channel: 'gemini', window: 'weekly', remainingFraction: 0.8, resetsAt: r7d },
+              ],
+            },
+          },
+        ],
+      },
+      NOW,
+    );
+    expect(summary.multiAccount).toBe(false);
+    expect(summary.pending).toBe(false);
+    expect(summary.channels).toEqual([
+      {
+        channel: 'thirdParty',
+        label: 'Claude',
+        fullLabel: 'Claude / GPT',
+        percent: 25,
+        tone: 'warn',
+        availableAccounts: 1,
+        totalAccounts: 1,
+        resetsAt: r7d,
+        singleAccountWindows: [
+          { window: '5h', percent: 90, tone: 'ok' },
+          { window: 'weekly', percent: 25, tone: 'warn' },
+        ],
+      },
+      {
+        channel: 'gemini',
+        label: 'Gemini',
+        fullLabel: 'Gemini',
+        percent: 0,
+        tone: 'err',
+        availableAccounts: 0,
+        totalAccounts: 1,
+        resetsAt: r5h,
+        singleAccountWindows: [
+          { window: '5h', percent: 0, tone: 'err' },
+          { window: 'weekly', percent: 80, tone: 'ok' },
+        ],
+      },
+    ]);
+  });
+
+  it('多账号舰队：免费号不稀释 Pro 通道分母，合并池补齐 Argon，单通道冷却不误伤其他通道，极低非零余量保底 1%', () => {
+    const cdClaude = NOW + 1_800_000;
+    const resetExhausted = NOW + 900_000;
+    const summary = antigravityPoolQuotaSummary(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: true,
+        accounts: [
+          // 槽 1：独立三通道 Pro，Claude 处于 429 冷却（不得误伤 Gemini / Argon）
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            cooldownUntil: cdClaude,
+            cooldowns: { thirdParty: cdClaude },
+            quota: {
+              queriedAt: NOW,
+              windows: [
+                { channel: 'thirdParty', window: '5h', remainingFraction: 0.8 },
+                { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.8 },
+                { channel: 'gemini', window: '5h', remainingFraction: 1 },
+                { channel: 'gemini', window: 'weekly', remainingFraction: 0.6 },
+                { channel: 'argon', window: 'weekly', remainingFraction: 0.01 },
+              ],
+            },
+          },
+          // 槽 2：合并池 Pro（argonInGemini: true），Claude 60%，Gemini+Argon 木桶 40%
+          {
+            slot: 2,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: NOW,
+              argonInGemini: true,
+              windows: [
+                { channel: 'thirdParty', window: '5h', remainingFraction: 0.6 },
+                { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.9 },
+                { channel: 'gemini', window: '5h', remainingFraction: 0.4 },
+                { channel: 'gemini', window: 'weekly', remainingFraction: 0.9 },
+              ],
+            },
+          },
+          // 槽 3：纯免费 Gemini 号（无 Claude / Argon 桶），Gemini 100%
+          {
+            slot: 3,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: NOW,
+              windows: [
+                { channel: 'gemini', window: '5h', remainingFraction: 1 },
+                { channel: 'gemini', window: 'weekly', remainingFraction: 1 },
+              ],
+            },
+          },
+          // 槽 4：受限 Pro 号，Claude/Gemini 有效余量归 0，Argon 耗尽带恢复时间（测试受限号不给虚假自动恢复时间，另设槽 5 测极小保底）
+          {
+            slot: 4,
+            isolated: true,
+            configured: true,
+            status: 'restricted',
+            quota: {
+              queriedAt: NOW,
+              windows: [
+                { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.9 },
+                { channel: 'gemini', window: 'weekly', remainingFraction: 0.9 },
+                { channel: 'argon', window: 'weekly', remainingFraction: 0 },
+              ],
+            },
+          },
+          // 槽 5：独立 Argon 已耗尽但带 resetsAt（用于验证最快恢复时间与 1/4 极小均值 1/4=0.25→1% 保底）
+          {
+            slot: 5,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: NOW,
+              windows: [{ channel: 'argon', window: 'weekly', remainingFraction: 0, resetsAt: resetExhausted }],
+            },
+          },
+        ],
+      },
+      NOW,
+    );
+
+    expect(summary.multiAccount).toBe(true);
+    // Claude：槽 1(冷却→0) + 槽 2(60) + 槽 4(受限→0) = 60 / 3 = 20%，1/3 可用，恢复取槽 1 冷却
+    expect(summary.channels.find((c) => c.channel === 'thirdParty')).toEqual({
+      channel: 'thirdParty',
+      label: 'Claude',
+      fullLabel: 'Claude / GPT',
+      percent: 20,
+      tone: 'warn',
+      availableAccounts: 1,
+      totalAccounts: 3,
+      resetsAt: cdClaude,
+    });
+    // Gemini：槽 1(60) + 槽 2(40) + 槽 3(100) + 槽 4(受限→0) = 200 / 4 = 50%，3/4 可用
+    expect(summary.channels.find((c) => c.channel === 'gemini')).toEqual({
+      channel: 'gemini',
+      label: 'Gemini',
+      fullLabel: 'Gemini',
+      percent: 50,
+      tone: 'ok',
+      availableAccounts: 3,
+      totalAccounts: 4,
+    });
+    // Argon：槽 1(1) + 槽 2(合并→40) + 槽 4(0) + 槽 5(0) = 41 / 4 → 10%，2/4 可用，恢复取槽 5
+    expect(summary.channels.find((c) => c.channel === 'argon')).toEqual({
+      channel: 'argon',
+      label: 'Argon',
+      fullLabel: 'Gemini Argon',
+      percent: 10,
+      tone: 'err',
+      availableAccounts: 2,
+      totalAccounts: 4,
+      resetsAt: resetExhausted,
+    });
+
+    // 附加验证：1/4 极微弱剩余（总和 1 / 4 = 0.25）存在可用号时保底 1%，不谎报 0%
+    const tinySummary = antigravityPoolQuotaSummary(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: true,
+        accounts: [1, 2, 3, 4].map((slot) => ({
+          slot,
+          isolated: slot > 1,
+          configured: true,
+          status: 'ready' as const,
+          quota: {
+            queriedAt: NOW,
+            windows: [{ channel: 'argon' as const, window: 'weekly' as const, remainingFraction: slot === 1 ? 0.01 : 0 }],
+          },
+        })),
+      },
+      NOW,
+    );
+    expect(tinySummary.channels[0]).toMatchObject({
+      channel: 'argon',
+      percent: 1,
+      tone: 'err',
+      availableAccounts: 1,
+      totalAccounts: 4,
+    });
+  });
+
+  it('全池均为 Gemini + Argon 合并计费池且无独立 Argon 时收拢为 Claude + Gemini+ 两行', () => {
+    const summary = antigravityPoolQuotaSummary(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: true,
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: NOW,
+              argonInGemini: true,
+              windows: [
+                { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.8 },
+                { channel: 'gemini', window: '5h', remainingFraction: 0.9 },
+                { channel: 'gemini', window: 'weekly', remainingFraction: 0.5 },
+              ],
+            },
+          },
+          {
+            slot: 2,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            quota: {
+              queriedAt: NOW,
+              argonInGemini: true,
+              windows: [
+                { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.4 },
+                { channel: 'gemini', window: 'weekly', remainingFraction: 0.7 },
+              ],
+            },
+          },
+        ],
+      },
+      NOW,
+    );
+    expect(summary.channels).toEqual([
+      {
+        channel: 'thirdParty',
+        label: 'Claude',
+        fullLabel: 'Claude / GPT',
+        percent: 60,
+        tone: 'ok',
+        availableAccounts: 2,
+        totalAccounts: 2,
+      },
+      {
+        channel: 'gemini',
+        label: 'Gemini+',
+        fullLabel: ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL,
+        percent: 60,
+        tone: 'ok',
+        availableAccounts: 2,
+        totalAccounts: 2,
+      },
+    ]);
+  });
+});
+
+describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不锁死与 WeakMap 缓存隔离', () => {
+  const NOW = 1_700_000_000_000;
+  const STALE_AT = NOW - (ANTIGRAVITY_QUOTA_TTL_MS + 10 * 60_000);
+
+  it('antigravityAccountPoolToOmpQuota 按 refreshingSlots 精确标出正在重刷的槽，并保留 24h staleQuota 与 queriedAt', () => {
+    const projected = antigravityAccountPoolToOmpQuota(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        refreshing: true,
+        refreshingSlots: [2],
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            email: 'fresh@example.com',
+            quota: {
+              queriedAt: NOW - 60_000,
+              windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 0.9 }],
+            },
+          },
+          {
+            slot: 2,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            email: 'stale@example.com',
+            staleQuota: {
+              queriedAt: STALE_AT,
+              windows: [{ channel: 'thirdParty', window: '5h', remainingFraction: 0.5 }],
+            },
+          },
+          {
+            slot: 3,
+            isolated: true,
+            configured: true,
+            status: 'unknown',
+          },
+        ],
+      },
+      { now: NOW, slotLabel: (s) => `账号 ${s}` },
+    );
+
+    expect(projected.accounts).toEqual([
+      {
+        slot: 1,
+        label: 'fresh@example.com',
+        queriedAt: NOW - 60_000,
+        windows: [
+          {
+            family: 'gemini',
+            channel: 'gemini',
+            windowId: 'weekly',
+            windowLabel: 'weekly',
+            remainingFraction: 0.9,
+            resetsAt: undefined,
+            status: 'ok',
+          },
+        ],
+      },
+      {
+        slot: 2,
+        label: 'stale@example.com',
+        refreshing: true,
+        queriedAt: STALE_AT,
+        stale: true,
+        windows: [
+          {
+            family: 'claude',
+            channel: 'claude',
+            channelLabel: 'Claude / GPT',
+            windowId: '5h',
+            windowLabel: '5h',
+            remainingFraction: 0.5,
+            resetsAt: undefined,
+            status: 'ok',
+          },
+        ],
+      },
+    ]);
+    // 槽 3 为 unknown 且不在 refreshingSlots=[2] 中，不再伪装 pending
+    expect(projected.accounts.find((a) => a.slot === 3)).toBeUndefined();
+  });
+
+  it('antigravitySessionSwitchOptions 对 24h stale 读数保留参考展示但绝不锁死 Pro / 通道切换', () => {
+    const opts = antigravitySessionSwitchOptions(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: true,
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            quota: { queriedAt: NOW, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }] },
+          },
+          {
+            // staleQuota 无 thirdParty，但已超 30m：不能按旧读数禁选
+            slot: 2,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            email: 'stale-free@example.com',
+            staleQuota: { queriedAt: STALE_AT, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.8 }] },
+          },
+          {
+            // 前端内存缓存放置超过 30m 的 quota：同样视为 stale，不锁切号
+            slot: 3,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            email: 'aged-cache@example.com',
+            quota: { queriedAt: STALE_AT, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.7 }] },
+          },
+        ],
+      },
+      1,
+      'claude-opus-4-6',
+      NOW,
+    );
+
+    expect(opts.find((o) => o.slot === 2)).toMatchObject({
+      selectable: true,
+      hasPro: undefined,
+      proMissingForModel: false,
+      quotaQueriedAt: STALE_AT,
+      quotaStale: true,
+    });
+    expect(opts.find((o) => o.slot === 3)).toMatchObject({
+      selectable: true,
+      hasPro: undefined,
+      proMissingForModel: false,
+      quotaQueriedAt: STALE_AT,
+      quotaStale: true,
+    });
+  });
+
+  it('antigravityPoolQuotaSummary 在使用 staleQuota 时返回 stale=true 与最早采集时间', () => {
+    const summary = antigravityPoolQuotaSummary(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: true,
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            staleQuota: {
+              queriedAt: STALE_AT,
+              windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 0.6 }],
+            },
+          },
+        ],
+      },
+      NOW,
+    );
+    expect(summary).toMatchObject({
+      stale: true,
+      queriedAt: STALE_AT,
+      pending: false,
+    });
+    expect(summary.channels[0]?.percent).toBe(60);
+  });
+
+  it('antigravityPoolCache 按调用源 WeakMap 隔离、订阅推送且支持 clear', () => {
+    const keyA = () => Promise.resolve(snapshot);
+    const keyB = () => Promise.resolve(snapshot);
+    const listener = vi.fn();
+    const unsub = subscribeAntigravityPoolCache(keyA, listener);
+
+    expect(readAntigravityPoolCache(keyA)).toBeUndefined();
+    writeAntigravityPoolCache(keyA, snapshot);
+    expect(readAntigravityPoolCache(keyA)).toEqual(snapshot);
+    expect(readAntigravityPoolCache(keyB)).toBeUndefined();
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    clearAntigravityPoolCache(keyA);
+    expect(readAntigravityPoolCache(keyA)).toBeUndefined();
+    unsub();
+  });
+
+  it('antigravityDisplayQuota 丢弃超 24h 与超前 >5m 的 quota/staleQuota，且 antigravitySessionSwitchOptions 不锁切号并透传 now', () => {
+    const expiredAt = NOW - ANTIGRAVITY_QUOTA_DISPLAY_MAX_MS - 60_000;
+    const futureAt = NOW + ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS + 60_000;
+
+    expect(
+      antigravityDisplayQuota(
+        {
+          configured: true,
+          quota: { queriedAt: expiredAt, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.4 }] },
+        },
+        NOW,
+      ),
+    ).toBeUndefined();
+    expect(
+      antigravityDisplayQuota(
+        {
+          configured: true,
+          staleQuota: { queriedAt: expiredAt, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.4 }] },
+        },
+        NOW,
+      ),
+    ).toBeUndefined();
+    expect(
+      antigravityDisplayQuota(
+        {
+          configured: true,
+          quota: { queriedAt: futureAt, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.4 }] },
+        },
+        NOW,
+      ),
+    ).toBeUndefined();
+    expect(
+      antigravityDisplayQuota(
+        {
+          configured: true,
+          staleQuota: { queriedAt: futureAt, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.4 }] },
+        },
+        NOW,
+      ),
+    ).toBeUndefined();
+
+    const opts = antigravitySessionSwitchOptions(
+      {
+        activeSlot: 1,
+        queriedAt: NOW,
+        multiAccountSupported: true,
+        accounts: [
+          {
+            slot: 1,
+            isolated: false,
+            configured: true,
+            status: 'ready',
+            quota: { queriedAt: NOW, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }] },
+          },
+          {
+            slot: 2,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            // 超 24h 的古董 quota（仅含 gemini 无 thirdParty）：既不显示过期摘要，也不能再锁死 Pro 切号
+            quota: { queriedAt: expiredAt, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.9 }] },
+          },
+        ],
+      },
+      1,
+      'claude-opus-4-6',
+      NOW,
+    );
+    expect(opts.find((o) => o.slot === 2)).toMatchObject({
+      selectable: true,
+      hasPro: undefined,
+      proMissingForModel: false,
+      quotaSummary: [],
+    });
+    expect(opts.find((o) => o.slot === 2)?.quotaStale).toBeUndefined();
+  });
+
+  it('resetAntigravityPoolCache 向存活订阅者广播 undefined 且保留订阅，writeAntigravityPoolCache 按 poolId+revision 防倒灌', () => {
+    const key = () => Promise.resolve(snapshot);
+    const received: Array<AntigravityAccountPoolSnapshot | undefined> = [];
+    const unsub = subscribeAntigravityPoolCache(key, (s) => received.push(s));
+
+    const snap1: AntigravityAccountPoolSnapshot = { ...snapshot, poolId: 'p1', revision: 2 };
+    const snapStale: AntigravityAccountPoolSnapshot = { ...snapshot, poolId: 'p1', revision: 1 };
+    const snapNextPool: AntigravityAccountPoolSnapshot = { ...snapshot, poolId: 'p2', revision: 1 };
+
+    expect(writeAntigravityPoolCache(key, snap1)).toEqual(snap1);
+    // 同 poolId 低版本号旧快照被丢弃
+    expect(writeAntigravityPoolCache(key, snapStale)).toEqual(snap1);
+    expect(readAntigravityPoolCache(key)).toEqual(snap1);
+
+    // 切设备 / 解绑 reset：通知 undefined 但不断开现有订阅
+    resetAntigravityPoolCache(key);
+    expect(readAntigravityPoolCache(key)).toBeUndefined();
+
+    // 重连到新池（p2, revision=1）仍能实时收到更新
+    expect(writeAntigravityPoolCache(key, snapNextPool)).toEqual(snapNextPool);
+    expect(received).toEqual([snap1, undefined, snapNextPool]);
+
+    clearAntigravityPoolCache(key);
+    unsub();
   });
 });

@@ -22,12 +22,12 @@
 import { realpath } from 'node:fs/promises';
 import * as path from 'node:path';
 
-import { isPlainRecord as isRecord, optStr as str } from '@shared/jsonNarrow';
-import { ompToolKind, ompToolTarget } from '@shared/ompTool';
-import type { SubagentTranscriptEntry, WorkflowAgentTranscript } from '@shared/types';
 
+import type { SubagentTranscriptEntry, WorkflowAgentTranscript } from '@shared/types';
 import { isPathWithin } from '../../util/pathFlavor';
 import { readRange, statSafe } from '../ompShared/subagentUsage';
+import { extractOmpJsonLines, parseOmpSubagentEntries } from './dialect/wireParse';
+export { parseOmpSubagentEntries } from './dialect/wireParse';
 
 /** 首次读取的尾部字节窗口。 */
 export const OMP_SUBAGENT_TRANSCRIPT_MAX_BYTES = 4 * 1024 * 1024;
@@ -54,118 +54,6 @@ export interface OmpSubagentTranscriptReadOptions {
   seqBase?: number;
 }
 
-function safeJson(value: unknown): string {
-  try {
-    return JSON.stringify(value ?? {});
-  } catch {
-    return String(value);
-  }
-}
-
-/** 消息正文：string 或 text block 数组（图片块忽略）。 */
-function messageText(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return '';
-  const parts: string[] = [];
-  for (const block of content) {
-    if (!isRecord(block)) continue;
-    if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text);
-  }
-  return parts.join('\n');
-}
-
-function timestampOf(entry: Record<string, unknown>, message: Record<string, unknown>): number {
-  const iso = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : Number.NaN;
-  if (Number.isFinite(iso)) return iso;
-  const ms = typeof message.timestamp === 'number' ? message.timestamp : Number.NaN;
-  return Number.isFinite(ms) ? ms : 0;
-}
-
-/**
- * 把 OMP session entries 解析成子代理转录条目。纯函数、无 IO。
- *
- * `seqBase` 是**累计已解析条目数**：增量读取时调用方必须传上次返回的 `nextSeq`，
- * 不能用保留数组长度（尾部修剪后会导致 seq 与保留条目撞号）。
- */
-export function parseOmpSubagentEntries(
-  rawEntries: readonly unknown[],
-  opts: { cwd?: string; seqBase?: number } = {},
-): OmpSubagentTranscriptParse {
-  const out: SubagentTranscriptEntry[] = [];
-  let seq = Math.max(0, Math.trunc(opts.seqBase ?? 0));
-  let taskPrompt: string | undefined;
-
-  for (const raw of rawEntries) {
-    if (!isRecord(raw) || raw.type !== 'message') continue;
-    const message = isRecord(raw.message) ? raw.message : undefined;
-    if (!message) continue;
-    const role = typeof message.role === 'string' ? message.role : '';
-    const ts = timestampOf(raw, message);
-
-    if (role === 'user') {
-      // 首条 user 文本 = 派发任务书；转录视图会把它作为流首 user 气泡单独注入，
-      // 因此这里不再产出 user 条目（避免同一任务书出现两次）。
-      if (taskPrompt === undefined) {
-        const text = messageText(message.content);
-        if (text.trim()) taskPrompt = text;
-      }
-      continue;
-    }
-
-    if (role === 'assistant') {
-      const blocks = Array.isArray(message.content) ? message.content : [];
-      for (const block of blocks) {
-        if (!isRecord(block)) continue;
-        if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
-          out.push({ seq: seq++, kind: 'text', text: block.text, ts });
-        } else if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.trim()) {
-          out.push({ seq: seq++, kind: 'think', text: block.thinking, ts });
-        } else if (block.type === 'toolCall' && typeof block.id === 'string' && typeof block.name === 'string') {
-          const args = isRecord(block.arguments) ? block.arguments : undefined;
-          const target = ompToolTarget(block.name, args, opts.cwd);
-          const toolKind = ompToolKind(block.name);
-          out.push({
-            seq: seq++,
-            kind: 'tool_call',
-            text: target ?? block.name,
-            toolName: block.name,
-            ...(toolKind !== undefined ? { toolKind } : {}),
-            input: safeJson(block.arguments),
-            toolCallId: block.id,
-            ts,
-          });
-        }
-      }
-      continue;
-    }
-
-    if (role === 'toolResult') {
-      const toolCallId = str(message.toolCallId);
-      const output = messageText(message.content);
-      out.push({
-        seq: seq++,
-        kind: 'tool_result',
-        ...(toolCallId !== undefined ? { toolCallId } : {}),
-        ...(output ? { output } : {}),
-        ok: message.isError !== true,
-        ts,
-      });
-    }
-  }
-
-  let truncated = false;
-  let retained = out;
-  if (out.length > OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES) {
-    truncated = true;
-    retained = out.slice(out.length - OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES);
-  }
-  return {
-    ...(taskPrompt !== undefined ? { taskPrompt } : {}),
-    entries: retained,
-    nextSeq: seq,
-    truncated,
-  };
-}
 
 /**
  * 解析并校验转写路径。返回 realpath；任何一步失败返回 undefined（调用方降级为
@@ -251,7 +139,7 @@ export async function readOmpSubagentTranscriptFile(
   const complete = text.slice(0, lastNl + 1);
   const nextByte = readStart + Buffer.byteLength(complete, 'utf8');
 
-  const parsed = parseOmpSubagentEntries(parseJsonLines(complete), {
+  const parsed = parseOmpSubagentEntries(extractOmpJsonLines(complete), {
     ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
     ...(opts.seqBase !== undefined ? { seqBase: opts.seqBase } : {}),
   });
@@ -264,19 +152,4 @@ export async function readOmpSubagentTranscriptFile(
     ...(parsed.truncated || droppedHead ? { tooLarge: true } : {}),
     source: 'file',
   };
-}
-
-/** JSONL 文本 → 已解析对象数组（坏行静默跳过；调用方已裁到完整行）。 */
-function parseJsonLines(text: string): unknown[] {
-  const out: unknown[] = [];
-  for (const line of text.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      out.push(JSON.parse(trimmed) as unknown);
-    } catch {
-      // 运行中半行/坏行：跳过这一行，不连累整份读取。
-    }
-  }
-  return out;
 }

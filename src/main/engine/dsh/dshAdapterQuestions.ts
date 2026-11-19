@@ -45,7 +45,7 @@ export interface DshQuestionHost {
   getMode(): PermissionMode;
   isUnattended(): boolean;
   respondEvent(eventId: string, payload: Record<string, unknown>): Promise<{ ok: boolean; reason?: string }>;
-  ingest(frame: CanonicalFrame): void;
+  applyIntent(frame: CanonicalFrame): void;
   pauseWatchdog(): void;
   resumeWatchdog(): void;
 }
@@ -80,8 +80,8 @@ export function answerDshPermission(
     .catch((err) =>
       compatAudit.record('dsh', 'rejected-method', 'respond(approval)', err instanceof Error ? err.message : String(err)),
     );
-  host.ingest(decodeDshPermissionResolvedFrame(requestId, optionId, note?.trim()));
-  if (host.isTurnActive()) host.ingest(decodeDshSessionStatusFrame('running'));
+  host.applyIntent(decodeDshPermissionResolvedFrame(requestId, optionId, note?.trim()));
+  if (host.isTurnActive()) host.applyIntent(decodeDshSessionStatusFrame('running'));
 }
 
 /** 审批瀑布到达：auto/yolo/无人值守自动 allowed-once，否则出卡并暂停看门狗。 */
@@ -98,7 +98,7 @@ export function surfaceDshApproval(
     answerDshPermission(host, evt.eventId, 'once');
     return;
   }
-  host.ingest(
+  host.applyIntent(
     decodeDshPermissionRequestFrame({
       turnId: host.getTurnId(),
       requestId: evt.eventId,
@@ -108,7 +108,7 @@ export function surfaceDshApproval(
       options: decodeDshDefaultPermissionOptions(L),
     }),
   );
-  host.ingest(decodeDshSessionStatusFrame('awaiting'));
+  host.applyIntent(decodeDshSessionStatusFrame('awaiting'));
   host.pauseWatchdog();
 }
 
@@ -201,7 +201,7 @@ export function surfaceDshQuestionStep(
     options,
     turnId,
   });
-  host.ingest(
+  host.applyIntent(
     decodeDshPermissionRequestFrame({
       turnId,
       requestId,
@@ -215,7 +215,7 @@ export function surfaceDshQuestionStep(
       options,
     }),
   );
-  host.ingest(decodeDshSessionStatusFrame('awaiting'));
+  host.applyIntent(decodeDshSessionStatusFrame('awaiting'));
   host.pauseWatchdog();
 }
 
@@ -250,8 +250,8 @@ export function answerDshQuestionStep(
     // 取消整批（含未出卡步骤）：rejected 支应答。
     host.questions.finishFlow(flow.uiId, { settleOutcome: 'cancelled', emitResolved: false });
     void host.respondEvent(flow.eventId, questionCancelOutcome()).catch(() => undefined);
-    host.ingest(decodeDshPermissionResolvedFrame(requestId, optionId));
-    if (host.isTurnActive()) host.ingest(decodeDshSessionStatusFrame('running'));
+    host.applyIntent(decodeDshPermissionResolvedFrame(requestId, optionId));
+    if (host.isTurnActive()) host.applyIntent(decodeDshSessionStatusFrame('running'));
     return;
   }
   host.questions.recordAnswer(
@@ -260,7 +260,7 @@ export function answerDshQuestionStep(
     'answered',
     null,
   );
-  host.ingest(decodeDshPermissionResolvedFrame(requestId, optionId, noteText));
+  host.applyIntent(decodeDshPermissionResolvedFrame(requestId, optionId, noteText));
   if (idx + 1 < flow.questions.length) {
     surfaceDshQuestionStep(host, flow, idx + 1);
     return;
@@ -289,17 +289,17 @@ export function answerDshQuestionStep(
     .catch((err) =>
       compatAudit.record('dsh', 'rejected-method', 'respond(question)', err instanceof Error ? err.message : String(err)),
     );
-  if (host.isTurnActive()) host.ingest(decodeDshSessionStatusFrame('running'));
+  if (host.isTurnActive()) host.applyIntent(decodeDshSessionStatusFrame('running'));
 }
 
 /** 瀑布撤回（他端已答 / 回合取消）— 本端挂起的同单清账收卡。 */
 export function cancelDshWaterfall(host: DshQuestionHost, eventId: string): void {
   if (host.pendingApprovals.delete(eventId)) {
-    host.ingest(decodeDshPermissionResolvedFrame(eventId));
+    host.applyIntent(decodeDshPermissionResolvedFrame(eventId));
     if (host.pendingApprovals.size === 0 && host.questions.pendingCount() === 0) {
       host.resumeWatchdog();
     }
-    if (host.isTurnActive()) host.ingest(decodeDshSessionStatusFrame('running'));
+    if (host.isTurnActive()) host.applyIntent(decodeDshSessionStatusFrame('running'));
     return;
   }
   let finishedAny = false;
@@ -321,7 +321,7 @@ export function cancelDshWaterfall(host: DshQuestionHost, eventId: string): void
 export function resetDshPendingWaterfall(host: DshQuestionHost): void {
   for (const eventId of [...host.pendingApprovals]) {
     host.pendingApprovals.delete(eventId);
-    host.ingest(decodeDshPermissionResolvedFrame(eventId));
+    host.applyIntent(decodeDshPermissionResolvedFrame(eventId));
   }
   for (const flow of [...host.questions.flowValues()]) {
     host.questions.finishFlow(flow.uiId, {

@@ -18,7 +18,7 @@ import { L } from '../i18n';
 import type { LedgerEngineId, UsageRow } from '../usage/usageLedger';
 import { baselineSnapshots, cumulativeRowView, diffLedgerRows } from './claude/cumulativeUsageRepair';
 import type { FacetedEngineAdapter } from './EngineAdapter';
-import { ENGINE_PLUGINS } from './plugins';
+import { ENGINE_PLUGINS, resolvePluginProtocolProfile } from './plugins';
 import {
   buildKimiSecondaryModelConfig,
   buildOpencodeGlobalSubagentConfig,
@@ -31,6 +31,7 @@ export type { EngineAdapterBuildContext, EngineDescriptor, EngineHostRefs, MainE
 export {
   buildKimiSecondaryModelConfig,
   buildOpencodeGlobalSubagentConfig,
+  resolvePluginProtocolProfile,
   resolveSubagentDefsForMeta,
 };
 

@@ -7,7 +7,6 @@
  *  - ＋ 菜单支持从系统相册选图片 / 从系统文件选择器选文档作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ChevronRight, Clock, GitMerge } from 'lucide-react';
 
 import { useQueueDrag } from '../hooks/useQueueDrag';
 import { useVoiceInput } from '../hooks/useVoiceInput';
@@ -22,12 +21,20 @@ import { useLinger } from '../hooks/useLinger';
 import type {
   EngineInfo,
   RemoteSessionChangeEntry,
+  RemoteSwarmBoardView,
   RemoteTowerInboxView,
   RemoteTowerSnapshot,
   SessionLocateResult,
+  WorkflowAgentTranscript,
   WorktreeMergePrecheckRpcResult,
 } from '../rpc/protocol';
-import { client, useRemoteStore, type DraftFileRef, type LocalImage as DraftImage } from '../store/remoteStore';
+import { getRuntimePushGen } from '../store/remoteRuntimePush';
+import {
+  client,
+  useRemoteStore,
+  type DraftFileRef,
+  type LocalImage as DraftImage,
+} from '../store/remoteStore';
 import { DRAFT_DOCUMENT_ACCEPT, draftDocumentsToPayload } from '../services/attachments';
 import { haptics } from '../services/haptics';
 import { addImageFiles } from '../services/images';
@@ -38,8 +45,10 @@ import { dshPresetLabel } from '@shared/dshPresets';
 import { engineDefaultsToGoalSupported, engineSupportsAgentPreset, engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { imageLimitForEngine } from '@shared/mobileImagePolicy';
 import { resolveVisiblePlan } from '@shared/planVisibility';
-import { racesForSession } from '@shared/raceSelect';
+import { raceViewModelsForSession } from '@shared/raceViewModel';
 import { shadowRefusalSignature } from '@shared/shadowGitNotice';
+import { isSessionArchiveBlocked } from '@shared/sessionActivity';
+import { isSwarmSnapshot } from '@shared/swarmRail';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { planModeSupported, type EngineId } from '@shared/types';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
@@ -59,13 +68,16 @@ import { LiveScreenPill } from '../components/LiveScreenPill';
 import { OverlayScrollThumb } from '../components/OverlayScrollThumb';
 import PlanWidget from '../components/PlanWidget';
 import { QuestionPin } from '../components/QuestionPin';
+import { buildMobileRailSlots } from '@shared/topRailsRegistry';
 import MobileRaceStatusPill, { useVisibleMobileRace } from '../components/RaceStatusPill';
-import { RAIL_TOP_LINE, RailChevron, RailIconSlot, RailRow, RailRowButton, RailShell } from '../components/RailRow';
+import { QueueRailPill } from '../components/QueueRailPill';
+import { WorktreeMergePill } from '../components/WorktreeMergePill';
 import { anyRailSlotActive, RailStack, type RailSlot } from '../components/RailStack';
 import { RowIconSlot } from '../components/RowIconSlot';
 import { SessionIdContext } from '../components/sessionScope';
 import { ShadowGitPill } from '../components/ShadowGitPill';
 import { RenderItemNode, buildRenderItems, type StreamRenderContext } from '../components/StreamItems';
+import { SwarmPill, SwarmPillSheets, useSwarmPillView } from '../components/SwarmPill';
 import { TowerPill, useTowerPillView } from '../components/TowerPill';
 import { renderToolStandalone, useTurnTexts } from '../components/TurnParts';
 import WorkflowRailPill from '../components/WorkflowRailPill';
@@ -77,7 +89,6 @@ import { useBackIntercept, useSessionSearchReturn } from './sessionSearchReturn'
 import { SessionComposerFooter } from './session/SessionComposerFooter';
 import { SessionHeader } from './session/SessionHeader';
 import { SessionOverlays } from './session/SessionOverlays';
-import { SessionQueueRows } from './session/SessionQueueRows';
 import {
   EMPTY_ARR,
   LIVE_PILL_LINGER_MS,
@@ -99,7 +110,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const isZh = locale === 'zh';
 
   const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
-  const races = useRemoteStore((s) => (Array.isArray(s.races) ? s.races : (EMPTY_ARR as never)));
+  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
   const archivedLoaded = useRemoteStore((s) => s.archivedLoaded ?? false);
   const restoreArchivedSession = useRemoteStore((s) => s.restoreArchivedSession);
@@ -145,7 +156,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const livePillLinger = useLinger(liveActingNow, LIVE_PILL_LINGER_MS);
   const showLivePill = liveCapable && livePillLinger;
 
-  const sessionRaces = useMemo(() => racesForSession(races ?? [], sessionId), [races, sessionId]);
+  const sessionRaces = useMemo(
+    () => raceViewModelsForSession(Object.values(raceViewModels ?? {}), sessionId),
+    [raceViewModels, sessionId],
+  );
   const unfinishedRace = useMemo(
     () => sessionRaces.find((r) => r.stage !== 'done' && r.stage !== 'config'),
     [sessionRaces],
@@ -270,7 +284,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       return el ? { start: el.selectionStart, end: el.selectionEnd } : null;
     },
     onError: (message, phase) => {
-      showToast(message || (phase === 'start' ? '无法启动语音识别，请检查麦克风权限' : '语音识别出错'));
+      showToast(message || (phase === 'start' ? t('sttStartFailed') : t('sttError')));
     },
   });
   const trackCaret = useCallback(
@@ -484,8 +498,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   });
 
   const bg = runtime?.bg;
-  const bgRunning = !busy && !isStarting && !!bg && bg.alive + bg.pending > 0;
-  const taskRunSettled = !!session && !busy && !(bg && bg.alive + bg.pending > 0);
+  const bgRunning = !busy && !isStarting && hasActiveBackgroundWork(bg, runtime?.backgroundTasks);
+  const taskRunSettled = !!session && !busy && !hasActiveBackgroundWork(bg, runtime?.backgroundTasks);
   const engineStarting =
     sending ||
     (!!session &&
@@ -888,6 +902,37 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const towerView = useTowerPillView(sessionId, towerActive, towerSnapshot, runtime?.towerRunning ?? 0);
   const showTowerPill = !!towerView && !effectiveArchivedView;
 
+  const swarmSnapshot = runtime?.swarmSnapshot;
+  const swarmView = useSwarmPillView(sessionId, swarmSnapshot, runtime?.swarmRunning ?? 0);
+  const showSwarmPill = !!swarmView && !effectiveArchivedView;
+  const swarmRefreshSeqRef = useRef(0);
+  useEffect(() => {
+    swarmRefreshSeqRef.current += 1;
+  }, [sessionId]);
+  const refreshSwarmSnapshot = useCallback(async () => {
+    const reqSeq = ++swarmRefreshSeqRef.current;
+    const reqSessionId = sessionId;
+    const expectedPushGen = getRuntimePushGen(reqSessionId);
+    const startMeta = useRemoteStore.getState().sessions.find((s) => s.id === reqSessionId);
+    const startEngine = startMeta?.engine;
+    const startSlot = startMeta?.antigravityAccountSlot;
+    const snap = await client.call<unknown>('session.swarmSnapshot', { sessionId: reqSessionId }, 30_000);
+    if (!isSwarmSnapshot(snap)) return;
+    if (swarmRefreshSeqRef.current !== reqSeq) return;
+    if (getRuntimePushGen(reqSessionId) !== expectedPushGen) return;
+    const state = useRemoteStore.getState();
+    const curMeta = state.sessions.find((s) => s.id === reqSessionId);
+    if (!curMeta || curMeta.engine !== startEngine || curMeta.antigravityAccountSlot !== startSlot) return;
+    const cur = state.runtimeBySession[reqSessionId];
+    if (!cur) return;
+    if (snap.status === 'not-initialized') {
+      if (reqSessionId in state.swarmDismissed) state.dismissSwarm(reqSessionId, '');
+      if (!cur.swarmSnapshot) return;
+    }
+    if (cur.swarmSnapshot && snap.readAt < cur.swarmSnapshot.readAt) return;
+    setRuntime(reqSessionId, { ...cur, swarmSnapshot: snap }, { expectedPushGen });
+  }, [sessionId, setRuntime]);
+
   const ctxOverflow = useContextOverflowView(sessionId, runtime?.usage);
   const showCtxOverflowPill = !!ctxOverflow && !effectiveArchivedView;
 
@@ -1027,7 +1072,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       // eslint-disable-next-line react-hooks/exhaustive-deps
       [shown, session?.status, turnBusy, sending, enqueuing, tailLoaded, items.length],
     ),
-    tailLabel = enqueuing ? '排队中…' : sending ? '派发中…' : 'Working…',
+    tailLabel = enqueuing ? t('queueingTail') : sending ? t('dispatchingTail') : 'Working…',
     tailVis = useEnterLeave(tailVisible, 50);
   const prevTailRef = useRef({ open: tailState.open, visible: tailVisible });
   useLayoutEffect(() => {
@@ -1065,8 +1110,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       client
         .call<SessionLocateResult>('session.locate', { sessionId }, 10_000)
         .then((r) => {
-          if (r.found && r.reason === 'archived') setMissingNote('该会话已归档，请在电脑端还原后查看');
-          else if (r.found && r.reason) setMissingNote('该会话暂不支持在手机查看');
+          if (r.found && r.reason === 'archived') setMissingNote(t('archivedOnDesktop'));
+          else if (r.found && r.reason) setMissingNote(t('unsupportedOnMobile'));
         })
         .catch(() => undefined);
     }, 4000);
@@ -1125,123 +1170,72 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     ],
   );
 
-  // ── 输入框上方行条栈（契约 80 顺序 · 契约 443 单向顶线 · 契约 492 单一注册表）──
+  // ── 输入框上方行条栈（顺序 = @shared/topRailsRegistry.MOBILE_TOP_RAIL_ORDER · 契约 80 / 443 / 492）──
   const interruptedResume = useInterruptedResumeView(sessionId, session?.interrupted, busy || effectiveArchivedView);
-  const railSlots: RailSlot[] = [
-    {
-      id: 'merge',
+  const railSlots: RailSlot[] = buildMobileRailSlots({
+    merge: {
       active: !!mergeBar,
       render: (separator) =>
         mergeBar ? (
-          <RailShell separator={separator}>
-            <RailRowButton
-              onClick={() => {
-                haptics.impact('light');
-                setMergeOpen(true);
-              }}
-              style={{ color: 'var(--ink-faint)' }}
-            >
-              <RailIconSlot>
-                {turnBusy ? (
-                  <BrandSpinner size={11} color="var(--accent)" />
-                ) : (
-                  <GitMerge size={12} style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink-faint)' }} />
-                )}
-              </RailIconSlot>
-              <span
-                className="min-w-0 flex-1 truncate font-medium"
-                style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink)' }}
-              >
-                {mergeBar.mergeInProgress ? t('worktreeMergeBarConflict') : t('worktreeMergeBarPending', { n: mergeBar.totalAhead })}
-              </span>
-              <span className="ml-auto flex shrink-0 items-center gap-1.5 font-medium" style={{ color: 'var(--accent)' }}>
-                <span className="shrink-0">{t('worktreeMergeOpen')}</span>
-                <RailIconSlot>
-                  <ChevronRight size={12} className="shrink-0" />
-                </RailIconSlot>
-              </span>
-            </RailRowButton>
-          </RailShell>
+          <WorktreeMergePill
+            mergeBar={mergeBar}
+            turnBusy={turnBusy}
+            separator={separator}
+            onOpen={() => {
+              haptics.impact('light');
+              setMergeOpen(true);
+            }}
+          />
         ) : null,
     },
-    {
-      id: 'cron',
+    cron: {
       active: !!cronRail,
       render: (separator) => <CronRail sessionId={sessionId} separator={separator} />,
     },
-    {
-      id: 'queue',
+    queue: {
       active: queueVis.mounted,
       render: (separator) => (
-        <div
-          className={queueVis.leaving ? 'rail-row-out' : ''}
-          style={{
-            borderTop: separator ? RAIL_TOP_LINE : undefined,
-            pointerEvents: queueVis.leaving ? 'none' : undefined,
-          }}
-        >
-          <RailRow key={queueBump} className="queue-bump">
-            <RailRowButton
-              variant="bare"
-              expanded={queueExpanded}
-              onClick={() => (haptics.impact('light'), setQueueExpanded((v) => !v))}
-            >
-              <RailIconSlot className="text-ink-soft">
-                <Clock size={12} />
-              </RailIconSlot>
-              <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-                等待发送 {shownQueue.length}
-              </span>
-              {!queueExpanded && shownQueue[0] && (
-                <span className="min-w-0 max-w-[50%] truncate text-ink-soft">{shownQueue[0].text}</span>
-              )}
-              <span className="min-w-0 flex-1" />
-              <RailChevron expanded={queueExpanded} />
-            </RailRowButton>
-          </RailRow>
-          <div className={`collapsible ${queueExpanded ? 'open' : ''}`}>
-            <div>
-              <SessionQueueRows
-                displayQueue={displayQueue}
-                leavingIds={leavingIds}
-                curQueueIds={curQueueIds}
-                dispatchedIdsRef={dispatchedIdsRef}
-                steeringId={steeringId}
-                cancellingId={cancellingId}
-                steerCancelCapable={steerCancelCapable}
-                dragIndex={dragIndex}
-                dragDy={dragDy}
-                rowRefs={rowRefs}
-                onGripTouchStart={onGripTouchStart}
-                onQueueTouchMove={onQueueTouchMove}
-                onQueueTouchEnd={onQueueTouchEnd}
-                onQueueTouchCancel={onQueueTouchCancel}
-                onCancelQueuedItem={(q) => void cancelQueuedItem(q)}
-                onSteerQueuedItem={(q) => void steerQueuedItem(q)}
-                onEditQueuedItem={editQueuedItem}
-                onDeleteQueuedItem={(q) => void deleteQueuedItem(q)}
-              />
-            </div>
-          </div>
-        </div>
+        <QueueRailPill
+          separator={separator}
+          leaving={queueVis.leaving}
+          queueBump={queueBump}
+          queueExpanded={queueExpanded}
+          onToggleExpand={() => (haptics.impact('light'), setQueueExpanded((v) => !v))}
+          shownQueue={shownQueue}
+          displayQueue={displayQueue}
+          leavingIds={leavingIds}
+          curQueueIds={curQueueIds}
+          dispatchedIdsRef={dispatchedIdsRef}
+          steeringId={steeringId}
+          cancellingId={cancellingId}
+          steerCancelCapable={steerCancelCapable}
+          dragIndex={dragIndex}
+          dragDy={dragDy}
+          rowRefs={rowRefs}
+          onGripTouchStart={onGripTouchStart}
+          onQueueTouchMove={onQueueTouchMove}
+          onQueueTouchEnd={onQueueTouchEnd}
+          onQueueTouchCancel={onQueueTouchCancel}
+          onCancelQueuedItem={(q) => void cancelQueuedItem(q)}
+          onSteerQueuedItem={(q) => void steerQueuedItem(q)}
+          onEditQueuedItem={editQueuedItem}
+          onDeleteQueuedItem={(q) => void deleteQueuedItem(q)}
+        />
       ),
     },
-    {
-      id: 'plan',
+    plan: {
       active: showPlanPill,
       render: (separator) => (
         <PlanWidget sessionId={sessionId} messages={messages} running={sessionRunning} separator={separator} />
       ),
     },
-    {
-      id: 'race',
+    race: {
       active: hasRace,
       render: (separator) => (
         <MobileRaceStatusPill sessionId={sessionId} separator={separator} onOpenFile={canOpenFileRef} />
       ),
     },
-    {
-      id: 'workflow',
+    workflow: {
       active: workflowHasWorkflow,
       render: (separator) => (
         <WorkflowRailPill
@@ -1254,8 +1248,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         />
       ),
     },
-    {
-      id: 'background',
+    background: {
       active: backgroundHasTasks,
       render: (separator) => (
         <BackgroundRailPill
@@ -1272,8 +1265,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         />
       ),
     },
-    {
-      id: 'goal',
+    goal: {
       active: showGoalPill,
       render: (separator) => (
         <GoalStatusPill
@@ -1293,15 +1285,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         />
       ),
     },
-    {
-      id: 'live',
+    live: {
       active: showLivePill,
       render: (separator) => (
         <LiveScreenPill sessionId={sessionId} separator={separator} onOpen={() => setShowLive(true)} />
       ),
     },
-    {
-      id: 'tower',
+    tower: {
       active: showTowerPill,
       render: (separator) => (
         <TowerPill
@@ -1345,22 +1335,40 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         />
       ),
     },
-    {
-      id: 'shadow',
+    swarm: {
+      active: showSwarmPill,
+      render: (separator) => (
+        <SwarmPill
+          sessionId={sessionId}
+          snapshot={swarmSnapshot}
+          runningMembers={runtime?.swarmRunning ?? 0}
+          onRefresh={refreshSwarmSnapshot}
+          onLoadBoard={() => client.call<RemoteSwarmBoardView>('session.swarmBoard', { sessionId }, 30_000)}
+          onLoadTranscript={(agentId) =>
+            client.call<WorkflowAgentTranscript>(
+              'session.workflowTranscript',
+              { sessionId, messageId: 'swarm-board', agentId },
+              30_000,
+            )
+          }
+          onOpenFileRef={canOpenFileRef}
+          separator={separator}
+        />
+      ),
+    },
+    shadow: {
       active: showShadowRefusalPill && !!shadowRefusal,
       render: (separator) =>
         shadowRefusal ? <ShadowGitPill sessionId={sessionId} refusal={shadowRefusal} separator={separator} /> : null,
     },
-    {
-      id: 'ctx',
+    ctx: {
       active: showCtxOverflowPill && !!ctxOverflow,
       render: (separator) =>
         ctxOverflow ? (
           <ContextOverflowPill sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} separator={separator} />
         ) : null,
     },
-    {
-      id: 'changes',
+    changes: {
       active: showChangesPill,
       render: (separator) => (
         <ChangesStatusPill
@@ -1372,15 +1380,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         />
       ),
     },
-    {
-      id: 'interrupted',
+    interrupted: {
       active: !!interruptedResume,
       render: (separator) =>
         interruptedResume ? (
           <InterruptedResumePill sessionId={sessionId} interruptedAt={interruptedResume.at} separator={separator} />
         ) : null,
     },
-  ];
+  });
   const railsVis = useEnterLeave(anyRailSlotActive(railSlots), 200);
 
   if (!listLoaded) {
@@ -1390,7 +1397,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           <BrandHero size={56} />
         </div>
         <span className="hero-in text-[12px]" style={{ animationDelay: '120ms' }}>
-          {connState === 'ready' ? '正在同步会话…' : '正在连接桌面…'}
+          {connState === 'ready' ? t('connSyncingSessions') : t('connWaitingDesktop')}
         </span>
       </div>
     );
@@ -1533,10 +1540,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   >
                     {loadingOlder ? (
                       <>
-                        <BrandSpinner size={11} color="var(--accent)" /> 正在加载历史消息…
+                        <BrandSpinner size={11} color="var(--accent)" /> {t('loadingHistory')}
                       </>
                     ) : (
-                      <span>↑ 上滑或点击加载更早消息</span>
+                      <span>{t('loadEarlierHint')}</span>
                     )}
                   </button>
                 </div>
@@ -1800,6 +1807,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             showToast(t('archiveLockedToast'));
             return;
           }
+          if (
+            isSessionArchiveBlocked({
+              status: session?.status ?? 'idle',
+              dispatching: Boolean(dispatching[sessionId]),
+            })
+          ) {
+            showToast(session?.status === 'starting' ? t('archiveStartingToast') : t('archiveBusyToast'));
+            return;
+          }
           haptics.impact('light');
           setShowTitleMenu(false);
           void archiveSession(sessionId).then(() => {
@@ -1883,6 +1899,21 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         engineSwitchOverOpen={engineSwitchOverOpen}
         setEngineSwitchOverOpen={setEngineSwitchOverOpen}
         onForkToEngine={forkToEngine}
+      />
+      <SwarmPillSheets
+        sessionId={sessionId}
+        snapshot={swarmSnapshot}
+        runningMembers={runtime?.swarmRunning ?? 0}
+        onRefresh={refreshSwarmSnapshot}
+        onLoadBoard={() => client.call<RemoteSwarmBoardView>('session.swarmBoard', { sessionId }, 30_000)}
+        onLoadTranscript={(agentId) =>
+          client.call<WorkflowAgentTranscript>(
+            'session.workflowTranscript',
+            { sessionId, messageId: 'swarm-board', agentId },
+            30_000,
+          )
+        }
+        onOpenFileRef={canOpenFileRef}
       />
     </div>
   );

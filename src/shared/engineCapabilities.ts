@@ -734,8 +734,8 @@ export const ENGINE_CAPABILITIES = {
       '不渲染塔回声控件（与 tower 面同为 unsupported）',
     ),
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'codex.subagentCards：子代理线程事件映射为任务卡'),
-    // 字段级细化：codex 是**唯一产 `subagent.modelSource`** 的引擎（engine/inherited/
-    // configured 三值诚实标注）；不产 stats（子代理用量并入 thread/tokenUsage 汇总池，
+    // 字段级细化：codex 与 antigravity 对未自报阶段诚实标 inherited/configured，权威到达后升格 engine；
+    // 不产 stats（子代理用量并入 thread/tokenUsage 汇总池，
     // 见 CodexAdapter.ts:351/:1559 注释）与 bgTracking。
     // **multi-agent v2 的取证通道**（2026-10-04 实证）：v2 的 `spawn_agent` 只写私有
     // analytics 通道不发公开 item、子线程 `thread/started` 不发给父连接、任务书走
@@ -1760,9 +1760,10 @@ export const SUBAGENT_CARD_FIELDS = {
       'antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）',
       'rawInput.subagent_type/type_name/role 是引擎自报角色类别，按优先级保真映射。',
     ),
-    model: U(
-      'agy ACP 的 invoke_subagent 工具帧不带逐子代理模型元数据，当前会话模型不能冒充子代理模型',
-      '子代理卡不显示模型徽标',
+    model: N(
+      'test/conformance/capability.subagentCard.test.ts',
+      'antigravity.subagentCardFields：模型继承/配置推断与子代理 brain 转录权威升格',
+      '首步转录落盘前按 invoke_subagent 入参 Model 标 configured 或按父会话模型标 inherited（≈）；子代理 brain 转录 PLANNER_RESPONSE.model 落盘后升格为 engine 权威值（多模型聚合成 modelsUsed）。',
     ),
     name: U(
       'agy ACP 的 invoke_subagent 不带逐子代理实例名；type_name/role 是角色类别，不是实例名',

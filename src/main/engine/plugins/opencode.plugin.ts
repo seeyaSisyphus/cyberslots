@@ -1,4 +1,4 @@
-import { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
+import { ENGINE_CAPABILITIES, ENGINE_TURN_SETTLE_QUIET_MS } from '@shared/engineCapabilities';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
@@ -16,8 +16,8 @@ export const OPENCODE_PLUGIN: MainEnginePlugin<'opencode'> = {
   certification: ENGINE_CERTIFIED_VERSIONS.opencode,
   protocolProfile: defineProtocolProfile({
     kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
-    background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent'] },
-    turnSettlement: { supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
+    background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent'], scenarioLifecycle: 'spontaneous-two-turn' },
+    turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.opencode, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
     usage: { accountingSource: 'step-snapshot', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false, contextResetOnCompaction: true, supportsNegativeResetDetection: true },
     compaction: { mode: 'rest-async', autoTriggersSpontaneousTurn: true, noopMeansCancel: false, requiresProjectionRefreshAfter: true, openCardMode: 'patch', settleCardMode: 'snapshot', includeSummaryContent: true },
     retry: { ownership: 'engine-frames', maxEngineAttempts: 5, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: true, noticeMode: 'first-per-chain', settleOpenOnTurnEnd: true, defaultMaxAttempts: 11, requireActiveOnEnd: true, emitsCancelOnAbort: true },
@@ -56,6 +56,23 @@ export const OPENCODE_PLUGIN: MainEnginePlugin<'opencode'> = {
   restartSharedHostForSubagents: ({ opencodeHost }) => {
     opencodeHost.stop();
     return 'restarted';
+  },
+  catalogProvider: {
+    mode: 'remote-catalog',
+    refresh: ({ opencodeHost }, _settings, force) => opencodeHost.getCatalog(Boolean(force)),
+  },
+  sharedHostLifecycle: {
+    isRunning: ({ opencodeHost }) => opencodeHost.running,
+    stopForUpdate: async ({ opencodeHost }) => {
+      opencodeHost.stop();
+    },
+    stopSync: ({ opencodeHost }) => {
+      opencodeHost.stop();
+    },
+    restartForSubagents: ({ opencodeHost }) => {
+      opencodeHost.stop();
+      return 'restarted';
+    },
   },
   attachConfigProviders: ({ opencodeHost }, getSettings) => {
     opencodeHost.setSubagentConfigProvider(() => buildOpencodeGlobalSubagentConfig(getSettings()));

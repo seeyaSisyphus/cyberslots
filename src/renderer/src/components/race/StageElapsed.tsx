@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { fmtElapsed } from '@shared/format';
-import { stageAccumulatedMs, type RaceGroup, type RaceWorkStage } from '@shared/race';
+import type { RaceWorkStage } from '@shared/race';
+import { resolveRaceStageElapsedMs, type RaceViewModel } from '@shared/raceViewModel';
 
 /** 桌面赛马卡片复用每秒刷新节拍（停表时不建定时器）。 */
 export function useRaceNow(ticking: boolean): number {
@@ -32,15 +33,13 @@ export function StageElapsed({
   race,
   stage,
 }: {
-  race: RaceGroup;
+  race: RaceViewModel;
   stage: RaceWorkStage;
 }): JSX.Element | null {
   const isCurrent = race.stage === stage;
-  const ticking = isCurrent && !race.interrupted && race.stageAt != null;
+  const ticking = isCurrent && race.stageClock.running && race.stageClock.startedAt != null;
   const now = useRaceNow(ticking);
-  const accumulated = stageAccumulatedMs(race.stats, stage);
-  const live = isCurrent && !race.interrupted && race.stageAt != null ? Math.max(0, now - race.stageAt) : 0;
-  const totalMs = accumulated + live;
+  const totalMs = resolveRaceStageElapsedMs(race, stage, now);
   if (totalMs <= 0) return null;
   return (
     <span className="font-mono text-[10.5px] font-normal tabular-nums text-ink-faint">

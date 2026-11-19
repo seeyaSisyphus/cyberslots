@@ -27,7 +27,7 @@ import {
 import type { ClaudeDecodedActiveGoal, ClaudeDecodedResult } from './claudeWireDecoder';
 
 export interface ClaudeGoalRuntimeHost {
-  readonly ingest: CanonicalFrameSink;
+  readonly emitFrame: CanonicalFrameSink;
   emitGoalUpdate: (goal: GoalInfo | null) => void;
   emitUsageUpdate: (used: number, size: number) => void;
   hasChild: () => boolean;
@@ -259,7 +259,7 @@ export class ClaudeGoalRuntime {
     this.effortFallbacks.add(requested);
     compatAudit.record('claude', 'rejected-method', `effort:${requested}`, { requested, listed, fallback });
     log.warn('engine.claude', 'effort level rejected by engine, clamping', { requested, listed, fallback });
-    this.host.ingest({
+    this.host.emitFrame({
       kind: 'system.notice',
       turnId: -1,
       text: fallback
@@ -281,13 +281,13 @@ export class ClaudeGoalRuntime {
 
   async setMode(mode: PermissionMode): Promise<void> {
     this.mode = mode;
-    this.host.ingest({ kind: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.host.emitFrame({ kind: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     this.pushPermissionMode();
   }
 
   async setPlanMode(active: boolean): Promise<void> {
     this.plan = active;
-    this.host.ingest({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
+    this.host.emitFrame({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
     this.pushPermissionMode();
   }
 
@@ -314,8 +314,8 @@ export class ClaudeGoalRuntime {
     const prev = this.appliedMode;
     this.mode = prev.mode;
     this.plan = prev.plan;
-    this.host.ingest({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
-    this.host.ingest({
+    this.host.emitFrame({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.host.emitFrame({
       kind: 'system.notice',
       turnId: -1,
       text: L(
@@ -451,7 +451,7 @@ export class ClaudeGoalRuntime {
       log.warn('engine.claude', '/goal command not claimed by a turn');
       this.goal = { ...this.goal, status: 'blocked' };
       this.emitGoalUpdate();
-      this.host.ingest({
+      this.host.emitFrame({
         kind: 'system.notice',
         turnId: -1,
         text: L(
@@ -701,7 +701,7 @@ export class ClaudeGoalRuntime {
         this.goalPauseRequested = false;
         this.goalInterruptCount = 0;
         this.emitGoalUpdate();
-        this.host.ingest({
+        this.host.emitFrame({
           kind: 'system.notice',
           turnId: -1,
           text: L(
@@ -738,7 +738,7 @@ export class ClaudeGoalRuntime {
             timeUsedSeconds: this.goalTimeSeconds(),
           };
           this.emitGoalUpdate();
-          this.host.ingest({
+          this.host.emitFrame({
             kind: 'system.notice',
             turnId: -1,
             text: L(

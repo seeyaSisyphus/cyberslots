@@ -1,6 +1,7 @@
 import { fmtDurationPadded } from '@shared/format';
+import type { RaceRole, RaceStage } from '@shared/race';
+import type { RaceRoleViewModel } from '@shared/raceViewModel';
 import { useMonotonicElapsed } from '../hooks/useMonotonicElapsed';
-import type { RemoteRaceRole, RemoteRaceRoleView, RemoteRaceStage } from '../rpc/protocol';
 
 /**
  * 赛马角色级耗时标签（角色卡 / 泳道抽屉头共用，单一实现）：
@@ -18,9 +19,9 @@ export function RaceRoleElapsed({
   className = 'text-[10.5px] leading-none',
 }: {
   raceId: string;
-  stage: RemoteRaceStage;
-  role: RemoteRaceRole | null | undefined;
-  view: RemoteRaceRoleView | undefined;
+  stage: RaceStage;
+  role: RaceRole | null | undefined;
+  view: RaceRoleViewModel | undefined;
   running: boolean;
   prefix?: string;
   className?: string;

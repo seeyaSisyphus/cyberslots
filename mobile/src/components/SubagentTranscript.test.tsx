@@ -1,7 +1,8 @@
 /** @vitest-environment jsdom */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
+import { useI18nStore } from '../i18n';
 import { SubagentTranscript, SubagentTranscriptSheet } from './SubagentTranscript';
 import { MessageBubble } from './MessageBubble';
 import { TAIL_WINDOW_STEP } from './TailWindow';
@@ -102,6 +103,11 @@ const clickEl = async (el: Element): Promise<void> => {
     el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
 };
+
+// 组件/服务文案已接入 i18n：jsdom 的 navigator.language 是 en-US，先把词典钉在中文再断言中文文案。
+beforeAll(() => {
+  useI18nStore.setState({ locale: 'zh' });
+});
 
 describe('子代理转录懒渲染窗口', () => {
   it('默认只挂载最后 120 条，顶部「显示更早」每次再放 120 条，反复展开可回到最早一条', async () => {

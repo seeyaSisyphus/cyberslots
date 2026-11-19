@@ -145,10 +145,10 @@ export function attachRemoteProjectionSubscriber(
     bus.on('cron.runsChanged', () => {
       deps.getRemote()?.rpc.pushCronRunsUpdated();
     }),
-    bus.on('race.updated', ({ raceId, event }) => {
+    bus.on('race.updated', ({ raceId, event, wirePayload }) => {
       const remote = deps.getRemote();
       if (!remote) return;
-      remote.push('race.updated', { raceId, event });
+      remote.push('race.updated', wirePayload ?? { raceId, event });
     }),
     bus.on('xagent.changed', ({ parentSessionId, tasks }) => {
       const remote = deps.getRemote();

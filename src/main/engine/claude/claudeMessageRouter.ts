@@ -34,7 +34,7 @@ import type {
 import type { ClaudeWorkflows } from './claudeWorkflows';
 import { callMatchKey } from './resultUsage';
 export interface ClaudeMessageRouterHost {
-  readonly ingest: CanonicalFrameSink;
+  readonly emitFrame: CanonicalFrameSink;
   readonly toolCards: ToolCardController;
   readonly subagents: ClaudeSubagents;
   readonly workflows: ClaudeWorkflows;
@@ -155,7 +155,7 @@ export class ClaudeMessageRouter {
     const isBg =
       this.host.subagents.bgTaskToolUses.has(toolUseId) || this.host.subagents.bgSniffedToolUses.has(toolUseId);
     const card = {
-      turnId: this.host.getTurnId(),
+      turnId: this.host.subagents.ownerTurnOf(toolUseId),
       toolCallId: toolUseId,
       mode: 'patch' as const,
       content: {
@@ -173,7 +173,7 @@ export class ClaudeMessageRouter {
     const isBg =
       this.host.subagents.bgTaskToolUses.has(toolCallId) || this.host.subagents.bgSniffedToolUses.has(toolCallId);
     this.host.toolCards.emitOpen({
-      turnId: this.host.getTurnId(),
+      turnId: this.host.subagents.ownerTurnOf(toolCallId),
       toolCallId,
       mode: 'patch',
       content: buildToolContent({ retry, ...(isBg ? { background: true } : {}) }),
@@ -185,7 +185,7 @@ export class ClaudeMessageRouter {
     const isBg =
       this.host.subagents.bgTaskToolUses.has(toolCallId) || this.host.subagents.bgSniffedToolUses.has(toolCallId);
     this.host.toolCards.emitOpen({
-      turnId: this.host.getTurnId(),
+      turnId: this.host.subagents.ownerTurnOf(toolCallId),
       toolCallId,
       mode: 'patch',
       content: { retry: undefined, ...(isBg ? { background: true } : {}) },
@@ -237,7 +237,7 @@ export class ClaudeMessageRouter {
         });
         this.host.subagents.subagentStream(subagentId)?.pushText(text, { line: false });
       } else {
-        this.host.ingest({ kind: 'text.delta', turnId, text });
+        this.host.emitFrame({ kind: 'text.delta', turnId, text });
       }
     } else if (ev.deltaKind === 'thinking') {
       if (subagentId) {
@@ -249,7 +249,7 @@ export class ClaudeMessageRouter {
         });
         this.host.subagents.subagentStream(subagentId)?.pushThink(text, { line: false });
       } else {
-        this.host.ingest({ kind: 'thinking.delta', turnId, text });
+        this.host.emitFrame({ kind: 'thinking.delta', turnId, text });
       }
     }
   }
@@ -331,7 +331,7 @@ export class ClaudeMessageRouter {
         card.model = frameModel;
         this.host.agentInit.auditSubagentModelDrift(subagentId, card);
         this.host.toolCards.emitOpen({
-          turnId: this.host.getTurnId(),
+          turnId: this.host.subagents.ownerTurnOf(subagentId),
           toolCallId: subagentId,
           mode: 'patch',
           content: buildToolContent({ subagent: toSubagentMeta(card) }),
@@ -349,7 +349,7 @@ export class ClaudeMessageRouter {
     if (subagentId && id) boundedSetAdd(this.subagentToolUseIds, id, MAX_SUBAGENT_TOOL_IDS);
     if (!subagentId) {
       if (block.exitPlanText) {
-        this.host.ingest({ kind: 'plan.document', turnId, text: block.exitPlanText });
+        this.host.emitFrame({ kind: 'plan.document', turnId, text: block.exitPlanText });
       }
       if (block.todoEntries?.length) {
         this.host.emitPlanUpdate(turnId, [...block.todoEntries]);
@@ -390,6 +390,7 @@ export class ClaudeMessageRouter {
       if (this.host.subagents.bg.register(id, { title: settledTitle })) {
         this.host.subagents.bgSniffedToolUses.add(id);
         this.host.subagents.bgTaskToolUses.add(id);
+        this.host.subagents.recordBgToolTurn(id, turnId);
         this.host.subagents.bgTaskTitles.set(id, settledTitle);
       }
     }
@@ -397,6 +398,7 @@ export class ClaudeMessageRouter {
     const cardContent = block.cardContent;
     if (block.isMonitor && cardContent?.monitor) {
       this.host.workflows.monitorCards.set(id, {
+        turnId,
         title: bgTitle ?? baseTitle,
         monitor: cardContent.monitor,
         eventCount: 0,
@@ -514,6 +516,7 @@ export class ClaudeMessageRouter {
     if (isError && this.host.subagents.bgSniffedToolUses.delete(id)) {
       this.host.subagents.bgTaskTitles.delete(id);
       this.host.subagents.bgTaskToolUses.delete(id);
+      this.host.subagents.bgToolTurnIds.delete(id);
       this.host.subagents.bg.revoke(id);
       log.info('engine.claude', 'sniffed background launch rejected/failed — start rolled back', {
         alive: this.host.subagents.bg.alive,
@@ -601,7 +604,10 @@ export class ClaudeMessageRouter {
     const explicitAsyncReceipt = !block.structuredSyncResult && (content ?? '').startsWith('Async agent launched successfully');
     if (this.host.subagents.asyncTaskIds.has(id) || block.structuredAsyncLaunched || explicitAsyncReceipt) {
       this.host.subagents.asyncTaskIds.add(id);
-      if (explicitAsyncReceipt) this.host.subagents.bgTaskToolUses.add(id);
+      if (explicitAsyncReceipt) {
+        this.host.subagents.bgTaskToolUses.add(id);
+        this.host.subagents.recordBgToolTurn(id, turnId);
+      }
       if (meta?.outputFile && meta.canReadOutputFile !== false) this.host.subagents.startOutputPolling(id, meta.outputFile);
       this.host.toolCards.emitOpen({
         turnId,

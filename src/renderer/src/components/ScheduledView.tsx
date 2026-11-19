@@ -1229,6 +1229,7 @@ function NewTaskButton({ onCreate }: { onCreate: () => void }): JSX.Element {
  * 样式镜像）：星尘能量轨 + 聚光 Thumb；拉满档（xhigh/max）白矮星高能爆发。
  */
 function EffortSlider({ index, count, onSelect, value }: { index: number; count: number; onSelect: (i: number) => void; value?: string }): JSX.Element {
+  const t = useT();
   const trackRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -1236,7 +1237,7 @@ function EffortSlider({ index, count, onSelect, value }: { index: number; count:
   if (count <= 1) {
     return (
       <p className="py-1 text-[11px] text-ink-faint">
-        该模型只有一个思考深度
+        {t('singleEffortLevel')}
       </p>
     );
   }

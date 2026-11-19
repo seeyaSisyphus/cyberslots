@@ -14,6 +14,7 @@
  */
 
 import type { EngineEvent, UsageInfo, UsageModelSegment } from '@shared/types';
+import { readEventProducerEpoch } from '../engine/session/commandCausality';
 import type { TurnSettlementKernelProfile } from '../engine/ir/protocolProfile';
 import {
   computeSettleQuietDelayMs,
@@ -23,6 +24,7 @@ import { log } from '../log/logger';
 export const BG_DRAIN_MAX_WAIT_MS = 15 * 60_000;
 export const SETTLE_VERIFY_MS = 45_000;
 export const SETTLE_BUSY_MAX_WAIT_MS = 15 * 60_000;
+export const SETTLE_RUNNING_MAX_WAIT_MS = 3 * 60 * 60_000;
 export const DEFAULT_SETTLE_QUIET_MS = 2_000;
 
 const DEFAULT_SETTLE_PROFILE: Pick<
@@ -57,23 +59,34 @@ export interface TurnSettleOptions {
   settleMs?: number;
   /** Extended quiet window for no-op / replay `turn.ended` frames (default `SETTLE_VERIFY_MS`). */
   verifyMs?: number;
-  /** Cap for retrying while `automatedPromptBlockingStatus` remains non-null (default `SETTLE_BUSY_MAX_WAIT_MS`). */
+  /** Cap for retrying while non-running `automatedPromptBlockingStatus` (e.g. awaiting) remains active (default `SETTLE_BUSY_MAX_WAIT_MS`). */
   busyMaxWaitMs?: number;
+  /** Hard safety cap if `automatedPromptBlockingStatus` stays `running`/`starting` forever after turn.ended (default `SETTLE_RUNNING_MAX_WAIT_MS`). */
+  runningMaxWaitMs?: number;
   /** Cap for waiting on `backgroundPending: true` drain (default `BG_DRAIN_MAX_WAIT_MS`). */
   bgDrainMaxWaitMs?: number;
+  /** Optional probe returning true while blocking engine background work or continuation remains active. */
+  isBackgroundActive?: (sessionId: string) => boolean;
   /** Logger scope label (e.g. `'race'`, `'xagent'`, `'session'`). */
   logScope?: string;
   /** Optional external bg-drain ledger hooks (e.g. RaceManager tracks `RaceGroup.bgDrainSessions`). */
-  onMarkBgDrain?: (sessionId: string, onTimeout: () => void) => void;
+  onMarkBgDrain?: (sessionId: string, onTimeout: () => void, onCancel?: () => void) => void;
   onUnmarkBgDrain?: (sessionId: string) => boolean;
   /** Optional commandId filter to correlate turn.started/turn.ended with a specific dispatched prompt. */
   expectedCommandId?: string;
   /** Resolves commandId owning a given engine turnId (SessionManager.commandIdForTurn). */
-  commandIdForTurn?: (turnId: number) => string | undefined;
+  commandIdForTurn?: (turnId: number, producerEpoch?: number) => string | undefined;
   /** Optional K2 TurnSettlement profile supplying quietWindowMs / noOpVerifyMs / supportsNoOpReplayGuard. */
   profile?: Pick<TurnSettlementKernelProfile, 'quietWindowMs' | 'noOpVerifyMs' | 'supportsNoOpReplayGuard'>;
   /** Optional clock injection for deterministic testing. */
   now?: () => number;
+  setTimeout?: typeof setTimeout;
+  clearTimeout?: typeof clearTimeout;
+  clock?: {
+    now(): number;
+    setTimeout?: typeof setTimeout;
+    clearTimeout?: typeof clearTimeout;
+  };
   onSettled: (result: TurnSettleResult) => void;
 }
 
@@ -85,8 +98,12 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
   const settleProfile = opts.profile ?? DEFAULT_SETTLE_PROFILE;
   const settleMs = opts.settleMs ?? settleProfile.quietWindowMs;
   const verifyMs = opts.verifyMs ?? settleProfile.noOpVerifyMs;
-  const now = opts.now ?? (() => Date.now());
+  const now = opts.now ?? (opts.clock ? () => opts.clock!.now() : () => Date.now());
+  const scheduleTimeout = opts.setTimeout ?? opts.clock?.setTimeout ?? setTimeout;
+  const cancelTimeout = opts.clearTimeout ?? opts.clock?.clearTimeout ?? clearTimeout;
   const busyMaxWaitMs = opts.busyMaxWaitMs ?? SETTLE_BUSY_MAX_WAIT_MS;
+  const runningMaxWaitMs =
+    opts.runningMaxWaitMs ?? (opts.busyMaxWaitMs !== undefined ? opts.busyMaxWaitMs * 8 : SETTLE_RUNNING_MAX_WAIT_MS);
   const bgDrainMaxWaitMs = opts.bgDrainMaxWaitMs ?? BG_DRAIN_MAX_WAIT_MS;
   const scope = opts.logScope ?? 'session';
   let settle: NodeJS.Timeout | undefined;
@@ -174,34 +191,14 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     }
   };
 
-  const markBgDrain = opts.onMarkBgDrain
-    ? (onTimeout: () => void) => opts.onMarkBgDrain!(sessionId, onTimeout)
-    : (onTimeout: () => void) => {
-        if (internalBgActive) return;
-        internalBgActive = true;
-        internalBgTimer = setTimeout(() => {
-          internalBgActive = false;
-          internalBgTimer = undefined;
-          onTimeout();
-        }, bgDrainMaxWaitMs);
-        log.info(scope, 'turn withheld pending background drain', { sessionId });
-      };
-
-  const unmarkBgDrain = opts.onUnmarkBgDrain
-    ? () => opts.onUnmarkBgDrain!(sessionId)
-    : () => {
-        if (!internalBgActive) return false;
-        internalBgActive = false;
-        if (internalBgTimer) clearTimeout(internalBgTimer);
-        internalBgTimer = undefined;
-        return true;
-      };
-
   let active = true;
   let recoveryToken = 0;
+  let bgPending = false;
+  let bgDrainTimedOut = false;
+  let bgToken = 0;
 
   const clearSettle = (): void => {
-    if (settle) clearTimeout(settle);
+    if (settle) cancelTimeout(settle);
     settle = undefined;
   };
 
@@ -238,6 +235,47 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     });
   };
 
+  const unmarkBgDrain = (): boolean => {
+    bgPending = false;
+    bgDrainTimedOut = false;
+    bgToken += 1;
+    if (opts.onUnmarkBgDrain) return opts.onUnmarkBgDrain(sessionId);
+    if (!internalBgActive) return false;
+    internalBgActive = false;
+    if (internalBgTimer) cancelTimeout(internalBgTimer);
+    internalBgTimer = undefined;
+    return true;
+  };
+
+  const markBgDrain = (onTimeout: () => void): void => {
+    if (bgPending) return;
+    bgPending = true;
+    bgDrainTimedOut = false;
+    const token = ++bgToken;
+    const handleTimeout = () => {
+      if (!active || token !== bgToken) return;
+      bgPending = false;
+      bgDrainTimedOut = true;
+      onTimeout();
+    };
+    const handleCancel = () => {
+      if (!active || token !== bgToken) return;
+      finish('cancelled');
+    };
+    if (opts.onMarkBgDrain) {
+      opts.onMarkBgDrain(sessionId, handleTimeout, handleCancel);
+      return;
+    }
+    if (internalBgActive) return;
+    internalBgActive = true;
+    internalBgTimer = scheduleTimeout(() => {
+      internalBgActive = false;
+      internalBgTimer = undefined;
+      handleTimeout();
+    }, bgDrainMaxWaitMs);
+    log.info(scope, 'turn withheld pending background drain', { sessionId });
+  };
+
   const watchRecovery = (pending: Promise<'resumed' | 'cancelled' | 'failed'>, quotaExhausted?: boolean): void => {
     const token = ++recoveryToken;
     void pending.then((outcome) => {
@@ -253,23 +291,53 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
 
   const settleAfter = (ms: number): void => {
     clearSettle();
-    let busySince = 0;
+    let awaitingSince = 0;
+    let runningSince = 0;
     const attempt = (delay: number): void => {
-      settle = setTimeout(() => {
+      settle = scheduleTimeout(() => {
         settle = undefined;
         if (!active) return;
-        if (!opts.automatedPromptBlockingStatus(sessionId)) {
+        const blocking = opts.automatedPromptBlockingStatus(sessionId);
+        if (!blocking) {
+          if (bgDrainTimedOut && opts.isBackgroundActive?.(sessionId)) {
+            log.warn(scope, 'background drain remained active after settle wait; settling as interrupted', {
+              sessionId,
+              waitMs: bgDrainMaxWaitMs,
+            });
+            finish('interrupted');
+            return;
+          }
           finish('end_turn');
           return;
         }
-        if (busySince === 0) busySince = now();
-        const waited = now() - busySince;
+        // 前台回合正在运行/启动时（TurnWatchdog 护航），绝不在静默轮询里
+        // 按 busyMaxWaitMs (15m) 误结算；仅设极长安全兜底防 TurnWatchdog 撤防后彻底死锁。
+        if (blocking === 'running' || blocking === 'starting') {
+          awaitingSince = 0;
+          if (runningSince === 0) runningSince = now();
+          const runningWaited = now() - runningSince;
+          if (runningWaited >= runningMaxWaitMs) {
+            log.warn(scope, 'session stayed running past hard settle cap; settling as interrupted', {
+              sessionId,
+              waitMs: runningWaited,
+              blocking,
+            });
+            finish('interrupted');
+            return;
+          }
+          attempt(settleMs);
+          return;
+        }
+        runningSince = 0;
+        if (awaitingSince === 0) awaitingSince = now();
+        const waited = now() - awaitingSince;
         if (waited >= busyMaxWaitMs) {
-          log.warn(scope, 'session stayed busy past the cap; settling with current transcript', {
+          log.warn(scope, 'session stayed busy past the cap; settling as interrupted', {
             sessionId,
             waitMs: waited,
+            blocking,
           });
-          finish('end_turn');
+          finish('interrupted');
           return;
         }
         attempt(settleMs);
@@ -278,18 +346,22 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     attempt(ms);
   };
 
-  const isForeignTurn = (turnId: number | undefined): boolean => {
+  const isForeignTurn = (event: EngineEvent, turnId: number | undefined): boolean => {
     if (!opts.expectedCommandId || turnId === undefined || !opts.commandIdForTurn) return false;
-    const owner = opts.commandIdForTurn(turnId);
+    const envelopeEpoch =
+      readEventProducerEpoch(event) ??
+      (event as { producerEpoch?: number }).producerEpoch;
+    const owner = opts.commandIdForTurn(turnId, envelopeEpoch);
     return owner !== undefined && owner !== opts.expectedCommandId;
   };
 
   const off = opts.subscribe(sessionId, (event: EngineEvent) => {
     if (!active) return;
     if (event.type === 'turn.started') {
-      if (isForeignTurn(event.turnId)) return;
+      if (isForeignTurn(event, event.turnId)) return;
       recoveryToken += 1;
       clearSettle();
+      unmarkBgDrain();
       return;
     }
     if (event.type === 'background.status') {
@@ -304,7 +376,7 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
       return;
     }
     if (event.type !== 'turn.ended') return;
-    if (isForeignTurn(event.turnId)) return;
+    if (isForeignTurn(event, event.turnId)) return;
     if (event.resolvedModel?.trim()) lastResolvedModel = event.resolvedModel;
     fold(event.usage, event.resolvedModel?.trim() || lastResolvedModel);
     const reason = event.stopReason;
@@ -323,6 +395,15 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
       clearSettle();
       markBgDrain(() => {
         if (!active) return;
+        const blocking = opts.automatedPromptBlockingStatus(sessionId);
+        if (!blocking && opts.isBackgroundActive?.(sessionId)) {
+          log.warn(scope, 'background drain wait exceeded while background work still active; settling as interrupted', {
+            sessionId,
+            waitMs: bgDrainMaxWaitMs,
+          });
+          finish('interrupted');
+          return;
+        }
         log.warn(scope, 'background drain wait exceeded; settling withheld role turn with current transcript', {
           sessionId,
           waitMs: bgDrainMaxWaitMs,

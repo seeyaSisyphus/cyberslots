@@ -22,10 +22,11 @@ import type { QuestionFlowController } from '../lifecycle/questionFlowController
 import type { QuestionSettleReason } from '../lifecycle/questionRegistry';
 import type { TurnWatchdog } from '../turnWatchdog';
 import { buildElicitationStep, parseElicitationForm, type ElicitationForm } from './antigravityElicitation';
-import { isRecord, str } from './antigravityProtocol';
+import { str } from './antigravityProtocol';
 import { elicitationAnswersOf } from './antigravityToolViews';
 import { decodeAntigravityPermissionRequestFrame } from './antigravityWireDecoder';
 import { classifyAntigravityAcpMethod } from './dialect';
+import { extractAcpPermissionBody } from './dialect/wireParse';
 
 export interface PendingPermission {
   requestId: string;
@@ -50,6 +51,7 @@ export interface AntigravityInteractionHost {
   isUnattended(): boolean;
   isYolo(): boolean;
   adoptSelfResumedTurn(reason: string): void;
+  markTurnVisibleOutput(): void;
   nextElicitationId(): string;
 }
 
@@ -76,7 +78,7 @@ export class AntigravityInteractionCoordinator {
       permission.resolve({
         outcome: selected !== undefined ? { outcome: 'selected', optionId: selected } : { outcome: 'cancelled' },
       });
-      this.host.kernel.ingest({
+      this.host.kernel.applyIntent({
         kind: 'permission.resolved',
         requestId,
         ...(optionId !== undefined ? { optionId } : {}),
@@ -120,7 +122,7 @@ export class AntigravityInteractionCoordinator {
       },
       'answered',
     );
-    this.host.kernel.ingest({
+    this.host.kernel.applyIntent({
       kind: 'permission.resolved',
       requestId,
       ...(optionId !== undefined ? { optionId } : {}),
@@ -162,8 +164,8 @@ export class AntigravityInteractionCoordinator {
       turnId,
       header: pending.form.title,
     });
-    const { type: _stepType, ...stepRest } = step.event;
-    this.host.kernel.ingest({ kind: 'permission.request', ...stepRest });
+    this.host.markTurnVisibleOutput();
+    this.host.kernel.applyIntent(step.frame);
     this.host.kernel.setStatus('awaiting');
   }
 
@@ -173,9 +175,8 @@ export class AntigravityInteractionCoordinator {
     );
     const options = acpPermissionOptions(params.options);
     const requestId = str(params.toolCall.toolCallId) ?? `permission-${randomUUID()}`;
-    const rawInput = isRecord(params.toolCall.rawInput) ? params.toolCall.rawInput : undefined;
     const title = str(params.toolCall.title) ?? L('需要授权', 'Permission required');
-    const body = str(rawInput?.CommandLine) ?? str(rawInput?.command) ?? str(rawInput?.description);
+    const body = extractAcpPermissionBody(params.toolCall.rawInput);
     const planText = this.host.core.planTextByTool.get(requestId);
     if (!this.host.isTurnActive()) this.host.adoptSelfResumedTurn('permission');
     const decision = planAcpPermission({
@@ -198,7 +199,7 @@ export class AntigravityInteractionCoordinator {
         return { outcome: { outcome: 'cancelled' } };
       }
       compatAudit.record('antigravity', 'protocol-mismatch', 'permission request without options', title);
-      this.host.kernel.ingest({
+      this.host.kernel.applyIntent({
         kind: 'system.notice',
         turnId: this.host.getTurnId(),
         text: L(
@@ -220,7 +221,8 @@ export class AntigravityInteractionCoordinator {
       this.host.core.pendingPermissions.set(requestId, { requestId, resolve });
     });
     this.host.turnWatchdog.pause();
-    this.host.kernel.ingest(
+    this.host.markTurnVisibleOutput();
+    this.host.kernel.applyIntent(
       decodeAntigravityPermissionRequestFrame({
         turnId: this.host.getTurnId(),
         requestId: decision.requestId,
@@ -264,11 +266,11 @@ export class AntigravityInteractionCoordinator {
   cancelPendingRequests(reason: QuestionSettleReason = 'cancel'): void {
     this.host.core.cancelPermissions((requestId, pending) => {
       pending.resolve({ outcome: { outcome: 'cancelled' } });
-      this.host.kernel.ingest({ kind: 'permission.resolved', requestId });
+      this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId });
     });
     for (const [id, pending] of [...this.questions.flowsIterable()]) {
       pending.resolve({ action: 'cancel' });
-      this.host.kernel.ingest({ kind: 'permission.resolved', requestId: `${id}:${pending.index}` });
+      this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId: `${id}:${pending.index}` });
     }
     this.questions.settleOpen(reason, { clearFlows: true });
   }

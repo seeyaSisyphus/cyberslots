@@ -1,5 +1,5 @@
 import type { RpcClient } from '../rpc/client';
-import type { RemoteMessage, RemoteRaceGroup, RemoteRaceRole } from '../rpc/protocol';
+import type { RaceViewModel, RemoteMessage, RemoteRaceGroup, RemoteRaceRole } from '../rpc/protocol';
 import {
   applyOlderSlice,
   canApplyOlderSlice,
@@ -30,6 +30,7 @@ export interface LoadOlderRaceOptions {
 
 export interface RaceMessageSliceState {
   races: RemoteRaceGroup[];
+  raceViewModels?: Record<string, RaceViewModel<string>>;
   raceMessages: Record<string, RemoteMessage[]>;
   raceMessageWindows: Record<string, MessageWindow>;
 }
@@ -53,8 +54,9 @@ export function raceWindowSessionId(
   races: readonly RemoteRaceGroup[],
   raceId: string,
   role: RemoteRaceRole,
+  raceViewModels?: Record<string, RaceViewModel<string>>,
 ): string {
-  const sid = races.find((r) => r.id === raceId)?.sessions?.[role];
+  const sid = raceViewModels?.[raceId]?.sessions?.[role] ?? races.find((r) => r.id === raceId)?.sessions?.[role];
   return sid ? `${raceId}:${role}:${sid}` : `${raceId}:${role}`;
 }
 
@@ -72,7 +74,7 @@ export async function loadRaceMessagesAction(
     if (epoch !== raceWindowEpoch) return false;
     const key = `${raceId}:${role}`;
     set((state) => {
-      const winSid = raceWindowSessionId(state.races, raceId, role);
+      const winSid = raceWindowSessionId(state.races, raceId, role, state.raceViewModels);
       const prev = state.raceMessageWindows[key];
       // 同一次会话且已有前部/尾部缓存、且 total 未退到当前窗口起点之前时融合保留前缀；
       // 重跑/换角色会话或首次加载则以 tail 为起点重建窗口。

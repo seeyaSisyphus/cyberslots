@@ -13,6 +13,8 @@
  * 以及从子线程 rollout 头部取「派发任务书原文」。
  */
 
+import { parseCodexJsonRecordOrUndefined } from './dialect/wireParse';
+
 /** `thread/list` 单条 thread（只取本模块消费的字段；协议为 camelCase）。 */
 export interface CodexThreadMeta {
   /** 子线程 id（`subagent:<id>` 卡的认领键）。 */
@@ -46,20 +48,13 @@ export interface CodexThreadMeta {
 export function isForkedRolloutHead(rolloutText: string): boolean {
   const first = rolloutText.slice(0, rolloutText.indexOf('\n') + 1 || undefined);
   if (!first) return false;
-  let rec: Json;
-  try {
-    rec = JSON.parse(first) as Json;
-  } catch {
-    return false;
-  }
-  if (rec.type !== 'session_meta') return false;
+  const rec = parseCodexJsonRecordOrUndefined(first);
+  if (!rec || rec.type !== 'session_meta') return false;
   const payload = asJson(rec.payload);
   return !!(payload && str(payload.forked_from_id));
 }
 
 import { asRecord as asJson, trimmedStr as str } from '@shared/jsonNarrow';
-
-type Json = Record<string, unknown>;
 
 /**
  * `thread/list` 响应 → 子代理线程元数据索引。
@@ -124,13 +119,8 @@ export function extractSubagentTaskPrompt(rolloutText: string, agentPath: string
   if (!want) return undefined;
   for (const line of rolloutText.split('\n')) {
     if (!line || line.charCodeAt(0) !== 0x7b /* '{' */) continue;
-    let rec: Json;
-    try {
-      rec = JSON.parse(line) as Json;
-    } catch {
-      continue; // 残行 / 非 JSON 行（流式读取的尾部截断）一律跳过
-    }
-    if (rec.type !== 'response_item') continue;
+    const rec = parseCodexJsonRecordOrUndefined(line);
+    if (!rec || rec.type !== 'response_item') continue;
     const payload = asJson(rec.payload);
     if (!payload || payload.type !== 'agent_message') continue;
     const text = agentMessageText(payload.content);

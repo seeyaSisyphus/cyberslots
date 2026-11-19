@@ -63,9 +63,17 @@ export class UidRegistry {
 
 // ---------------------------------------------------------- 快照节点模型
 
+export interface SnapNodeBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  offscreen?: boolean;
+}
+
 /** 折算后的可访问性树节点（value 已在采集侧剥离敏感内容）。 */
 export interface SnapNode {
-  /** `${loaderId}_${backendNodeId}` 唯一键；纯静态节点可缺（无 uid）。 */
+  /** `${loaderId}_${backendNodeId}` 或 `${frameId}@${loaderId}_${backendNodeId}` 唯一键；纯静态节点可缺（无 uid）。 */
   key?: string;
   role: string;
   name: string;
@@ -73,6 +81,11 @@ export interface SnapNode {
   value?: string;
   /** 采集侧判定的敏感输入（password/受保护字段）；用于审批豁免与卡片高亮。 */
   sensitive?: boolean;
+  /** 视口 CSS px 包围盒（boxes=true 时填充）。 */
+  box?: SnapNodeBox;
+  /** 内置浏览器点选 / 批注高亮标记。 */
+  picked?: boolean;
+  annotated?: boolean;
   /** AX 属性（渲染时再经 ATTR_WHITELIST 过滤）。 */
   attrs: Record<string, string | number | boolean>;
   children: SnapNode[];
@@ -119,10 +132,43 @@ export interface RenderOptions {
   targetUid?: number;
   /** 只渲染 interesting 节点（默认 true）。 */
   interestingOnly?: boolean;
+  /** 在每行附带视口 CSS px 包围盒 [box=x,y,w,h]（及 [offscreen]）。 */
+  showBoxes?: boolean;
   /** 输出字符硬上限（超限截断并附 page_info 提示）。 */
   maxChars: number;
   /** 单属性值字符上限。 */
   valueMaxChars: number;
+}
+
+const TEXT_PRUNABLE_PARENT_ROLES = new Set([
+  'button', 'link', 'heading', 'tab', 'menuitem', 'menuitemcheckbox',
+  'menuitemradio', 'checkbox', 'radio', 'switch', 'option', 'treeitem',
+]);
+
+function normText(s: string): string {
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+/** 交互/命名父节点已通过 name 表达完整文案且子级仅是纯重复 StaticText 时剪除冗余子行（节省 30-40% token）。 */
+export function hasRedundantStaticTextChildren(node: SnapNode): boolean {
+  if (!TEXT_PRUNABLE_PARENT_ROLES.has(node.role)) return false;
+  const parentName = normText(node.name);
+  if (!parentName || node.children.length === 0) return false;
+  const parts: string[] = [];
+  for (const child of node.children) {
+    if (
+      child.role !== 'StaticText' ||
+      child.children.length > 0 ||
+      child.picked ||
+      child.annotated ||
+      Object.keys(child.attrs).length > 0
+    ) {
+      return false;
+    }
+    const text = normText(child.name);
+    if (text) parts.push(text);
+  }
+  return parts.length > 0 && normText(parts.join(' ')) === parentName;
 }
 
 export interface RenderResult {
@@ -179,7 +225,7 @@ export function renderSnapshot(roots: SnapNode[], registry: UidRegistry, opts: R
     const keep = !interestingOnly || isInteresting(node);
     let nextLevel = level;
     if (keep) {
-      const line = `${'  '.repeat(level)}${formatLine(node, registry, opts.valueMaxChars)}`;
+      const line = `${'  '.repeat(level)}${formatLine(node, registry, opts.valueMaxChars, opts.showBoxes === true)}`;
       if (total + line.length + 1 > opts.maxChars) {
         truncated = true;
         return;
@@ -189,6 +235,7 @@ export function renderSnapshot(roots: SnapNode[], registry: UidRegistry, opts: R
       rendered++;
       nextLevel = level + 1;
     }
+    if (keep && interestingOnly && hasRedundantStaticTextChildren(node)) return;
     for (const child of node.children) visit(child, nextLevel);
   };
   for (const root of renderRoots) visit(root, 0);
@@ -199,7 +246,12 @@ export function renderSnapshot(roots: SnapNode[], registry: UidRegistry, opts: R
 }
 
 /** 单行格式：`uid=N role "name" value="..." attr=...`（属性白名单 + 单值截断）。 */
-function formatLine(node: SnapNode, registry: UidRegistry, valueMaxChars: number): string {
+function formatLine(
+  node: SnapNode,
+  registry: UidRegistry,
+  valueMaxChars: number,
+  showBoxes = false,
+): string {
   const parts: string[] = [];
   if (node.key) parts.push(`uid=${registry.getOrAssign(node.key)}`);
   parts.push(node.role || 'node');
@@ -211,6 +263,14 @@ function formatLine(node: SnapNode, registry: UidRegistry, valueMaxChars: number
     if (!ATTR_WHITELIST.has(k)) continue;
     if (typeof v === 'string') parts.push(`${k}="${escapeStr(truncateValue(v, valueMaxChars))}"`);
     else parts.push(`${k}=${String(v)}`);
+  }
+  if (node.picked) parts.push('[picked]');
+  if (node.annotated) parts.push('[annotated]');
+  if (showBoxes && node.box) {
+    parts.push(
+      `[box=${Math.round(node.box.x)},${Math.round(node.box.y)},${Math.round(node.box.width)},${Math.round(node.box.height)}]`,
+    );
+    if (node.box.offscreen) parts.push('[offscreen]');
   }
   return parts.join(' ');
 }

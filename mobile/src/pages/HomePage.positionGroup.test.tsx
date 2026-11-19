@@ -18,7 +18,8 @@ vi.mock('../rpc/client', async (importOriginal) =>
 import HomePage, { clearCreateCacheForTest } from './HomePage';
 import { useRemoteStore, client } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
-import type { PublicSettings, RemoteRaceGroup, SessionSummary } from '../rpc/protocol';
+import type { PublicSettings, SessionSummary } from '../rpc/protocol';
+import { makeTestRaceViewModel, toTestRemoteRaceGroup } from '@test/raceViewModelFixture';
 
 const WS = { id: 'ws-demo', name: 'workspace', folderCount: 2 };
 
@@ -85,6 +86,7 @@ describe('HomePage 折叠组左侧图标天体星轨动效 (PlanetOrbit)', () =>
       approvals: [],
       crons: [],
       races: [],
+      raceViewModels: {},
       dispatching: {},
       settings: makeSettings(),
       sessionsLoaded: true,
@@ -97,7 +99,10 @@ describe('HomePage 折叠组左侧图标天体星轨动效 (PlanetOrbit)', () =>
       if (method === 'project.list') return [];
       if (method === 'workspace.list') return [WS];
       if (method === 'worktree.pendingSummary') return {};
-      if (method === 'race.list') return useRemoteStore.getState().races ?? [];
+      if (method === 'race.list') {
+        const vms = Object.values(useRemoteStore.getState().raceViewModels ?? {});
+        return vms.length > 0 ? vms.map(toTestRemoteRaceGroup) : (useRemoteStore.getState().races ?? []);
+      }
       return {};
     });
   });
@@ -225,18 +230,22 @@ describe('HomePage 折叠组左侧图标天体星轨动效 (PlanetOrbit)', () =>
   });
 
   it('折叠态下组内会话有赛马在跑：左侧图标同样激活星轨', async () => {
-    const race = {
-      id: 'race-1',
-      parentSessionId: 's1',
-      stage: 'planning',
-      updatedAt: Date.now(),
-    } as unknown as RemoteRaceGroup;
+    const race = makeTestRaceViewModel(
+      {
+        id: 'race-1',
+        parentSessionId: 's1',
+        stage: 'planning',
+        updatedAt: Date.now(),
+      },
+      {},
+      { includeBodies: false },
+    );
 
     useRemoteStore.setState({
       sessions: [
         makeSession('s1', '任务一', 'D:\\projects\\alpha', { status: 'idle' }),
       ],
-      races: [race],
+      raceViewModels: { [race.id]: race },
     });
     await render();
 

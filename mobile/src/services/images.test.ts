@@ -1,11 +1,23 @@
 /**
  * @vitest-environment jsdom
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
+import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import type { LocalImage } from '../store/remoteStore';
-import { addImageFiles, sendTimeoutMs, triggerImagePicker, IMAGE_SILENT_MAX_SIDE } from './images';
+import {
+  addImageFiles,
+  isRoutableImageFile,
+  sendTimeoutMs,
+  triggerImagePicker,
+  IMAGE_SILENT_MAX_SIDE,
+} from './images';
 import { haptics } from './haptics';
+
+// 组件/服务文案已接入 i18n：jsdom 的 navigator.language 是 en-US，先把词典钉在中文再断言中文文案。
+beforeAll(() => {
+  useI18nStore.setState({ locale: 'zh' });
+});
 
 describe('addImageFiles - 草稿图片与自包含 DataURL 保留', () => {
   const origCreate = URL.createObjectURL;
@@ -307,6 +319,83 @@ describe('triggerImagePicker - 单一派发通道与失手留痕', () => {
       expect(after).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe('isRoutableImageFile 与安卓文件管理器 MIME 兜底', () => {
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+
+  beforeEach(() => {
+    URL.createObjectURL = vi.fn((file: Blob) => `blob:mime-${file instanceof File ? file.name : 'blob'}`);
+    URL.revokeObjectURL = vi.fn();
+  });
+
+  afterEach(() => {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+    vi.restoreAllMocks();
+  });
+
+  it('识别标准图片、空/octet-stream MIME 图片与可转码栅格扩展名，拒绝文档与伪装 MIME 的可执行文件', () => {
+    expect(isRoutableImageFile({ name: 'shot.png', type: 'image/png' })).toBe(true);
+    expect(isRoutableImageFile({ name: 'PHOTO.JPG', type: '' })).toBe(true);
+    expect(isRoutableImageFile({ name: 'anim.gif', type: 'application/octet-stream' })).toBe(true);
+    expect(isRoutableImageFile({ name: 'IMG_0001.HEIC', type: '' })).toBe(true);
+    expect(isRoutableImageFile({ name: 'diagram.bmp', type: 'application/octet-stream' })).toBe(true);
+    expect(isRoutableImageFile({ name: 'paste-blob', type: 'image/png' })).toBe(true);
+
+    expect(isRoutableImageFile({ name: 'spec.pdf', type: 'application/pdf' })).toBe(false);
+    expect(isRoutableImageFile({ name: 'index.ts', type: 'video/mp2t' })).toBe(false);
+    expect(isRoutableImageFile({ name: 'setup.exe ', type: 'image/png' })).toBe(false);
+    expect(isRoutableImageFile({ name: 'archive.zip', type: 'image/jpeg' })).toBe(false);
+  });
+
+  it('安卓文件管理器对 .gif 返回 application/octet-stream 时仍按 image/gif 透传并归一 data URL', async () => {
+    let state: LocalImage[] = [];
+    const setImages = (update: LocalImage[] | ((prev: LocalImage[]) => LocalImage[])): void => {
+      state = typeof update === 'function' ? update(state) : update;
+    };
+    const toast = vi.fn();
+    const file = new File(['GIF89a'], 'banner.gif', { type: 'application/octet-stream' });
+
+    addImageFiles([file], state, setImages, toast);
+    expect(state).toHaveLength(1);
+    expect(state[0]!.mime).toBe('image/gif');
+
+    await vi.waitFor(() => {
+      expect(state[0]?.dataBase64).not.toBe('');
+    });
+    expect(state[0]!.previewUrl).toMatch(/^data:image\/gif;base64,/);
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it('非白名单格式（如 .heic）在浏览器 Image 解码失败时直接撤下并提示，不把原始字节伪装落入草稿', () => {
+    const OrigImage = globalThis.Image;
+    class FailingImage {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(_v: string) {
+        this.onerror?.();
+      }
+    }
+    globalThis.Image = FailingImage as unknown as typeof Image;
+    try {
+      let state: LocalImage[] = [];
+      const setImages = (update: LocalImage[] | ((prev: LocalImage[]) => LocalImage[])): void => {
+        state = typeof update === 'function' ? update(state) : update;
+      };
+      const toast = vi.fn();
+      const heic = new File(['ftypheic'], 'IMG_1.HEIC', { type: 'image/heic' });
+
+      addImageFiles([heic], state, setImages, toast);
+
+      expect(state).toEqual([]);
+      expect(toast).toHaveBeenCalledWith('该图片格式不支持');
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:mime-IMG_1.HEIC');
+    } finally {
+      globalThis.Image = OrigImage;
     }
   });
 });

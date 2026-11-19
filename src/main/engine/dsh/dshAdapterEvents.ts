@@ -110,7 +110,9 @@ export interface DshEventHost {
   isSpontaneous(): boolean;
   flagTurnError(): void;
   openSpontaneousTurn(): void;
+  getEngineTurn(): number | undefined;
   setEngineTurn(turn: number | undefined): void;
+  shouldEmitIdle(): boolean;
   finishTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void;
   stopReasonOf(evt: Extract<DshNormalizedEvent, { kind: 'turnEnd' }>): string;
   announceRetry(evt: Extract<DshNormalizedEvent, { kind: 'retryScheduled' }>): void;
@@ -121,7 +123,7 @@ export interface DshEventHost {
   repairLiveText(text: string, thinking: string): void;
   consumeLiveUsageSeen(): boolean;
   markLiveUsageSeen(): void;
-  applyUsage(usage: DshTokenUsage): void;
+  applyUsage(usage: DshTokenUsage, turn?: number): void;
   setRouted(provider: string, model: string): void;
   setContextMax(size: number): void;
   consumePendingSteer(rpcId: string): void;
@@ -139,7 +141,7 @@ export interface DshEventHost {
   accountDroppedImages(dropped: DshDroppedImage[] | undefined, callId: string): void;
   cardImageDataUrls(refs: DshImageAttachmentRef[] | undefined, callId: string): string[];
   readonly questionHost: DshQuestionHost;
-  ingest(frame: CanonicalFrame): void;
+  applyIntent(frame: CanonicalFrame): void;
   applyDecodeResult(result: WireDecodeResult): void;
 }
 
@@ -211,13 +213,13 @@ export function dispatchDshEvent(host: DshEventHost, evt: DshNormalizedEvent): v
           if (projection !== host.getLiveAgentPreset()) {
             host.setLiveAgentPreset(projection);
             host.setOptsAgentPreset(projection ?? undefined);
-            host.ingest(decodeDshSessionMetaFrame({ agentPreset: projection ?? undefined }));
+            host.applyIntent(decodeDshSessionMetaFrame({ agentPreset: projection ?? undefined }));
           }
         },
         replayEvent: (e) => host.replayEvent(e),
         applyGoalSnapshot: (goal) => host.applyGoalSnapshot(goal),
         applyPlanState: (active) => host.applyPlanState(active),
-        emitTodos: (entries) => host.ingest(decodeDshPlanUpdateFrame(host.getTurnId(), entries)),
+        emitTodos: (entries) => host.applyIntent(decodeDshPlanUpdateFrame(host.getTurnId(), entries)),
         adoptSelection: (sel) => host.adoptSelection(sel),
         emitModels: () => host.emitModels(),
         applyContextPressure: (used, size) => host.applyContextPressure(used, size),
@@ -230,16 +232,17 @@ export function dispatchDshEvent(host: DshEventHost, evt: DshNormalizedEvent): v
       // 无 prompt 在途的回合 = 引擎自发（队列里的 followup 起跑 / 他端驱动）
       // —— 合成回合包络，UI 不装死（opencode/kimi 同族处理）。
       if (!host.isTurnActive()) host.openSpontaneousTurn();
-      host.setEngineTurn(evt.turn);
+      if (!host.getEngineTurn() && evt.turn) host.setEngineTurn(evt.turn);
       return;
     case 'turnEnd': {
+      if (evt.turn && host.getEngineTurn() && evt.turn !== host.getEngineTurn()) return;
       if (evt.errorMessage) {
         host.flagTurnError();
-        host.ingest(decodeDshErrorFrame({ turnId: host.getTurnId(), source: 'provider', message: evt.errorMessage }));
+        host.applyIntent(decodeDshErrorFrame({ turnId: host.getTurnId(), source: 'provider', message: evt.errorMessage }));
       }
       if (host.isSpontaneous()) {
         host.finishTurn(host.isCancelRequested() ? 'cancelled' : host.isTurnHadError() ? 'error' : 'background', 'task');
-        if (!host.isDisposed()) host.ingest(decodeDshSessionStatusFrame('idle'));
+        if (host.shouldEmitIdle()) host.applyIntent(decodeDshSessionStatusFrame('idle'));
         return;
       }
       host.finishTurn(host.stopReasonOf(evt));
@@ -251,12 +254,12 @@ export function dispatchDshEvent(host: DshEventHost, evt: DshNormalizedEvent): v
     case 'textDelta':
       if (!host.isTurnActive() || host.isCancelRequested()) return;
       host.noteLiveDelta('text', evt.attemptId, evt.text);
-      host.ingest(decodeDshStreamDeltaFrame(host.getTurnId(), 'text', evt.text));
+      host.applyIntent(decodeDshStreamDeltaFrame(host.getTurnId(), 'text', evt.text));
       return;
     case 'thinkingDelta':
       if (!host.isTurnActive() || host.isCancelRequested()) return;
       host.noteLiveDelta('thinking', evt.attemptId, evt.text);
-      host.ingest(decodeDshStreamDeltaFrame(host.getTurnId(), 'thinking', evt.text));
+      host.applyIntent(decodeDshStreamDeltaFrame(host.getTurnId(), 'thinking', evt.text));
       return;
     case 'assistantBaseline': {
       // 重连基线 = 进程内 attempt 的累积全文：无活跃 attempt 即清账（该
@@ -273,12 +276,12 @@ export function dispatchDshEvent(host: DshEventHost, evt: DshNormalizedEvent): v
     case 'assistantSettled': {
       // step 级 settlement（assistant/message）：实时帧丢档时的正文/usage 兜底。
       const liveUsageSeen = host.consumeLiveUsageSeen();
-      if (evt.usage && !liveUsageSeen) host.applyUsage(evt.usage);
+      if (evt.usage && !liveUsageSeen) host.applyUsage(evt.usage, evt.turn);
       if (!host.isTurnActive() || host.isCancelRequested()) return;
       if (!host.hasLiveAttempt()) {
         // 全程没收到实时帧（订阅晚于模型调用 / 丢档）：直接补发该 step 全文。
-        if (evt.text) host.ingest(decodeDshStreamDeltaFrame(host.getTurnId(), 'text', evt.text));
-        if (evt.thinking) host.ingest(decodeDshStreamDeltaFrame(host.getTurnId(), 'thinking', evt.thinking));
+        if (evt.text) host.applyIntent(decodeDshStreamDeltaFrame(host.getTurnId(), 'text', evt.text));
+        if (evt.thinking) host.applyIntent(decodeDshStreamDeltaFrame(host.getTurnId(), 'thinking', evt.thinking));
         return;
       }
       host.repairLiveText(evt.text, evt.thinking);
@@ -348,7 +351,7 @@ export function dispatchDshEvent(host: DshEventHost, evt: DshNormalizedEvent): v
       //  ② 工具名只是解释器名（实测某会话 475/475 张 execute 卡标题都是 `pwsh`）→
       //     真正的命令在引擎自己的执行包装里（`try { Invoke-Expression "<cmd>" } …`），
       //     取出来当标签，否则整屏卡面都是同一个词、完全无法分辨。
-      host.ingest(
+      host.applyIntent(
         decodeDshToolCallFrame({
           turnId: host.getTurnId(),
           toolCallId: evt.callId || syntheticCardId(`call-${evt.name}`),
@@ -396,7 +399,7 @@ export function dispatchDshEvent(host: DshEventHost, evt: DshNormalizedEvent): v
       // 前台派发（`started foreground subagent…`）结果就是子代理正文，走普通卡。
       if (host.subagentRuntime.settleSubagentDispatch(evt.callId, evt.text, evt.isError)) return;
       const images = host.cardImageDataUrls(evt.images, evt.callId);
-      host.ingest(
+      host.applyIntent(
         decodeDshToolResultFrame({
           turnId: host.getTurnId(),
           toolCallId: evt.callId || syntheticCardId('result'),
@@ -448,7 +451,7 @@ export function dispatchDshEvent(host: DshEventHost, evt: DshNormalizedEvent): v
       //
       // `status` 值域与 `PlanEntry` 逐字相同（pending|in_progress|completed），
       // 故无需映射（归一化层已收敛未知值到 pending、丢弃空 content 条目）。
-      host.ingest(
+      host.applyIntent(
         decodeDshPlanUpdateFrame(
           host.getTurnId(),
           evt.todos.map((t) => ({ content: t.content, status: t.status })),
@@ -489,7 +492,7 @@ export function dispatchDshEvent(host: DshEventHost, evt: DshNormalizedEvent): v
       // `session.error` 分支）。刻意**不**标 transient：本帧同时覆盖
       // session-not-found 这类需要用户改配置的终态。
       if (host.isTurnActive()) host.flagTurnError();
-      host.ingest(
+      host.applyIntent(
         decodeDshErrorFrame({
           turnId: host.isTurnActive() ? host.getTurnId() : undefined,
           source: 'engine',
@@ -500,7 +503,7 @@ export function dispatchDshEvent(host: DshEventHost, evt: DshNormalizedEvent): v
       return;
     case 'agentError':
       // 无回合位置的活体失败（api-session/error）：公告但不终结当前回合。
-      host.ingest(decodeDshErrorFrame({ source: 'engine', message: evt.message }));
+      host.applyIntent(decodeDshErrorFrame({ source: 'engine', message: evt.message }));
       return;
     case 'unknown': {
       const rawType = evt.frameType.replace(/^(?:event|follow|record|events|waterfall):/u, '') || evt.frameType;

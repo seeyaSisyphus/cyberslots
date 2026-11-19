@@ -10,23 +10,31 @@
 
 import { readFileSync } from 'node:fs';
 
-import type { GoalControlAction, GoalInfo, PlanEntry, SlashCommandInfo } from '@shared/types';
+import type { GoalControlAction, GoalInfo, PlanEntry } from '@shared/types';
 import { classifyOmpCompactRejection } from '@shared/compaction';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { CanonicalFrameSink } from '../ir';
 import type { OmpCompactCards } from './compactCard';
+import { isBlockedOmpProvider } from '../ompShared/resolveOmp';
 import { fetchOmpCatalogCached, ompAudit } from './identity';
 import { decodeOmpModelsFrame, decodeOmpNoticeFrame } from './ompWireDecoder';
+import {
+  extractOmpCommandsArray,
+  extractOmpContextAndWindow,
+  extractOmpDataRecord,
+  extractOmpGoalRecord,
+  extractOmpModelSlugs,
+  extractOmpSavedResumeModel,
+  extractOmpSubRecord,
+} from './dialect/wireParse';
 import { OMP_NO_TIMEOUT, type OmpFrame, type OmpTransport } from './rpcTransport';
 import {
   CATALOG_REQUEST_TIMEOUT_MS,
   CONTROL_REQUEST_TIMEOUT_MS,
   type ActiveTurn,
-  commandInfoFrom,
   goalInfoFrom,
-  isRecord,
   mapOmpTodoPhases,
   mapOmpTodos,
   num,
@@ -39,46 +47,7 @@ import {
 function readSavedResumeModel(resumePath: string): string | undefined {
   if (!resumeSessionFileExists(resumePath)) return undefined;
   try {
-    const raw = readFileSync(resumePath, 'utf8');
-    let saved: string | undefined;
-    let hasExplicitDefault = false;
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let entry: unknown;
-      try {
-        entry = JSON.parse(trimmed);
-      } catch {
-        continue;
-      }
-      if (!isRecord(entry)) continue;
-      if (entry.type === 'model_change') {
-        if (entry.resolvedModelIsFallback === true) continue;
-        const role = str(entry.role) ?? 'default';
-        if (role !== 'default') continue;
-        const explicit = str(entry.model);
-        if (explicit) {
-          saved = explicit;
-          hasExplicitDefault = true;
-        } else {
-          const provider = str(entry.provider);
-          const modelId = str(entry.modelId);
-          if (provider && modelId) {
-            saved = `${provider}/${modelId}`;
-            hasExplicitDefault = true;
-          }
-        }
-      } else if (!hasExplicitDefault && entry.type === 'message' && isRecord(entry.message)) {
-        const msg = entry.message;
-        if (msg.role !== 'assistant') continue;
-        const provider = str(msg.provider);
-        const model = str(msg.model);
-        if (provider && model && model !== '<synthetic>') {
-          saved = `${provider}/${model}`;
-        }
-      }
-    }
-    return saved;
+    return extractOmpSavedResumeModel(readFileSync(resumePath, 'utf8'));
   } catch {
     return undefined;
   }
@@ -122,7 +91,7 @@ export async function validateModelBeforeSpawn(
 }
 
 export interface OmpRuntimeSyncHost {
-  readonly ingest: CanonicalFrameSink;
+  readonly emitFrame: CanonicalFrameSink;
   readonly compactCards: OmpCompactCards;
   getInitialModelId: () => string | undefined;
   getResumeSessionIdOpt: () => string | undefined;
@@ -154,6 +123,7 @@ export class OmpRuntimeSync {
   engineContextWindow = 0;
   fallbackContextWindow = 0;
   lastUsage: { used: number; size: number } | undefined;
+  manualCompactInFlight = false;
   private contextUsageReadSeq = 0;
   private contextUsageAppliedSeq = 0;
   private directoryRefreshInFlight = false;
@@ -210,7 +180,7 @@ export class OmpRuntimeSync {
       ompAudit('protocol-mismatch', 'get_state-without-sessionFile', state);
     }
 
-    this.applyModelInfo(isRecord(state.model) ? state.model : undefined);
+    this.applyModelInfo(extractOmpDataRecord(state.model));
     if (!this.currentModelId && this.modelValues.length > 0) this.currentModelId = this.modelValues[0];
 
     const todoEntries = mapOmpTodoPhases(state.todoPhases);
@@ -254,9 +224,9 @@ export class OmpRuntimeSync {
     }
     this.currentModelId = modelId;
     this.overrideModelId = modelId;
-    this.applyModelInfo(isRecord(res.data) ? res.data : undefined);
+    this.applyModelInfo(extractOmpDataRecord(res.data));
     this.host.emitThinkingUpdate(this.currentThinkingLevel, this.modelEfforts ?? [], this.currentModelId);
-    this.host.ingest(decodeOmpModelsFrame(modelId, this.modelValues));
+    this.host.emitFrame(decodeOmpModelsFrame(modelId, this.modelValues));
     void this.refreshModelCatalog();
     void this.refreshContextUsage('model-switch');
   }
@@ -276,37 +246,43 @@ export class OmpRuntimeSync {
     const closeTurn = (): void => {
       if (!existing) this.host.settleTurn('background', { backgroundKind: 'compact', backgroundPending: false });
     };
-    const res = await transport.request({ type: 'compact' }, { timeoutMs: OMP_NO_TIMEOUT }).catch((err: unknown) => {
-      const detail = err instanceof Error ? err.message : String(err);
-      if (!this.host.isDisposed()) {
-        this.host.compactCards.settleManualFailure(turnId, cardId, 'failed', detail);
+    this.manualCompactInFlight = true;
+    try {
+      const res = await transport.request({ type: 'compact' }, { timeoutMs: OMP_NO_TIMEOUT }).catch((err: unknown) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        if (!this.host.isDisposed()) {
+          this.host.compactCards.settleManualFailure(turnId, cardId, 'failed', detail);
+          closeTurn();
+        }
+        throw err instanceof Error ? err : new Error(detail);
+      });
+      if (res.success !== true) {
+        const detail = str(res.error) ?? L('压缩失败', 'Compaction failed');
+        const rejection = classifyOmpCompactRejection(detail);
+        if (rejection.kind !== 'failed') {
+          this.host.compactCards.settleManualFailure(
+            turnId,
+            cardId,
+            rejection.kind === 'noop' ? 'noop' : 'canceled',
+            L(...rejection.card),
+          );
+          closeTurn();
+          if (rejection.kind === 'noop') throw new Error(L(...rejection.neutral));
+          return;
+        }
+        ompAudit('protocol-mismatch', 'compact-rejected', rejection.detail);
+        this.host.compactCards.settleManualFailure(turnId, cardId, 'failed', rejection.detail);
         closeTurn();
-      }
-      throw err instanceof Error ? err : new Error(detail);
-    });
-    if (res.success !== true) {
-      const detail = str(res.error) ?? L('压缩失败', 'Compaction failed');
-      const rejection = classifyOmpCompactRejection(detail);
-      if (rejection.kind !== 'failed') {
-        this.host.compactCards.settleManualFailure(
-          turnId,
-          cardId,
-          rejection.kind === 'noop' ? 'noop' : 'canceled',
-          L(...rejection.card),
-        );
-        closeTurn();
-        if (rejection.kind === 'noop') throw new Error(L(...rejection.neutral));
         return;
       }
-      ompAudit('protocol-mismatch', 'compact-rejected', rejection.detail);
-      this.host.compactCards.settleManualFailure(turnId, cardId, 'failed', rejection.detail);
+      const dataRec = extractOmpDataRecord(res.data);
+      const before = num(dataRec?.tokensBefore);
+      const after = await this.host.compactCards.readAfter();
+      this.host.compactCards.completeManual(turnId, cardId, before, after);
       closeTurn();
-      return;
+    } finally {
+      this.manualCompactInFlight = false;
     }
-    const before = num(isRecord(res.data) ? res.data.tokensBefore : undefined);
-    const after = await this.host.compactCards.readAfter();
-    this.host.compactCards.completeManual(turnId, cardId, before, after);
-    closeTurn();
   }
 
   async setGoal(objective: string): Promise<void> {
@@ -314,7 +290,7 @@ export class OmpRuntimeSync {
     if (res.success !== true) {
       throw new Error(str(res.error) ?? L('创建目标被引擎拒绝', 'Goal creation rejected by the engine'));
     }
-    this.emitGoal(goalInfoFrom(isRecord(res.data) ? (res.data.goal as Record<string, unknown> | undefined) : undefined));
+    this.emitGoal(goalInfoFrom(extractOmpGoalRecord(res.data)));
   }
 
   async controlGoal(action: GoalControlAction): Promise<void> {
@@ -327,7 +303,7 @@ export class OmpRuntimeSync {
       this.emitGoal(null);
       return;
     }
-    this.emitGoal(goalInfoFrom(isRecord(res.data) ? (res.data.goal as Record<string, unknown> | undefined) : undefined));
+    this.emitGoal(goalInfoFrom(extractOmpGoalRecord(res.data)));
   }
 
   async refreshCommands(): Promise<void> {
@@ -341,8 +317,12 @@ export class OmpRuntimeSync {
         { type: 'get_available_commands' },
         { timeoutMs: CATALOG_REQUEST_TIMEOUT_MS },
       );
-      if (res.success === true && isRecord(res.data) && Array.isArray(res.data.commands)) {
-        this.emitCommands(res.data.commands);
+      if (res.success === true) {
+        const commands = extractOmpCommandsArray(res.data);
+        if (commands.length > 0 || (extractOmpDataRecord(res.data)?.commands && Array.isArray(extractOmpDataRecord(res.data)?.commands))) {
+          this.host.emitFrame({ kind: 'commands.update', commands });
+          this.settleCommandsReady();
+        }
       } else if (res.success !== true) {
         ompAudit('rejected-method', 'get_available_commands', str(res.error) ?? res);
       }
@@ -354,13 +334,8 @@ export class OmpRuntimeSync {
   }
 
   emitCommands(raw: unknown[]): void {
-    const commands: SlashCommandInfo[] = [];
-    for (const item of raw) {
-      if (!isRecord(item)) continue;
-      const info = commandInfoFrom(item);
-      if (info) commands.push(info);
-    }
-    this.host.ingest({ kind: 'commands.update', commands });
+    const commands = extractOmpCommandsArray({ commands: raw });
+    this.host.emitFrame({ kind: 'commands.update', commands });
     this.settleCommandsReady();
   }
 
@@ -385,7 +360,7 @@ export class OmpRuntimeSync {
   }
 
   onGoalUpdated(frame: OmpFrame): void {
-    const goal = isRecord(frame.goal) ? frame.goal : undefined;
+    const goal = extractOmpDataRecord(frame.goal);
     this.emitGoal(goalInfoFrom(goal));
   }
 
@@ -400,7 +375,7 @@ export class OmpRuntimeSync {
   onCommandOutput(frame: OmpFrame): void {
     const text = str(frame.text);
     if (!text) return;
-    this.host.ingest(decodeOmpNoticeFrame(-1, text));
+    this.host.emitFrame(decodeOmpNoticeFrame(-1, text));
   }
 
   onThinkingLevelChanged(frame: OmpFrame): void {
@@ -411,13 +386,13 @@ export class OmpRuntimeSync {
   }
 
   onConfigUpdate(frame: OmpFrame): void {
-    const model = isRecord(frame.model) ? frame.model : undefined;
+    const model = extractOmpDataRecord(frame.model);
     if (model) {
       this.applyModelInfo(model);
       const key = this.modelKeyOf(model);
       if (key) {
         this.currentModelId = key;
-        this.host.ingest(decodeOmpModelsFrame(key, this.modelValues));
+        this.host.emitFrame(decodeOmpModelsFrame(key, this.modelValues));
         void this.refreshContextUsage('model-switch');
       }
     }
@@ -429,7 +404,7 @@ export class OmpRuntimeSync {
 
   onSessionInfoUpdate(frame: OmpFrame): void {
     const title = str(frame.title);
-    if (title) this.host.ingest({ kind: 'session.meta', patch: { title } });
+    if (title) this.host.emitFrame({ kind: 'session.meta', patch: { title } });
   }
 
   onNotice(frame: OmpFrame): void {
@@ -440,7 +415,7 @@ export class OmpRuntimeSync {
       this.host.emitError('engine', message, 'omp-notice-error');
       return;
     }
-    this.host.ingest(decodeOmpNoticeFrame(-1, message));
+    this.host.emitFrame(decodeOmpNoticeFrame(-1, message));
   }
 
   onExtensionError(frame: OmpFrame): void {
@@ -462,10 +437,11 @@ export class OmpRuntimeSync {
       { type: 'get_state' },
       timeoutMs === undefined ? undefined : { timeoutMs },
     );
-    if (res.success !== true || !isRecord(res.data)) {
+    const dataRec = extractOmpDataRecord(res.data);
+    if (res.success !== true || !dataRec) {
       throw new Error(str(res.error) ?? L('omp get_state 失败', 'omp get_state failed'));
     }
-    return res.data;
+    return dataRec;
   }
 
   async refreshContextUsage(
@@ -479,7 +455,7 @@ export class OmpRuntimeSync {
     let context: Record<string, unknown> | undefined;
     try {
       const res = await transport.request({ type: 'get_session_stats' }, reqOpts);
-      context = isRecord(res.data) && isRecord(res.data.contextUsage) ? res.data.contextUsage : undefined;
+      context = extractOmpContextAndWindow(res.data);
     } catch (err: unknown) {
       if (this.host.getTransport() !== transport || this.host.isDisposed()) return undefined;
       const state = await this.getState(timeoutMs, transport).catch((fallbackErr: unknown) => {
@@ -491,7 +467,7 @@ export class OmpRuntimeSync {
         }
         return undefined;
       });
-      context = state && isRecord(state.contextUsage) ? state.contextUsage : undefined;
+      context = extractOmpContextAndWindow(state);
     }
     if (!context || this.host.getTransport() !== transport || this.host.isDisposed()) return undefined;
     const tokens = num(context.tokens);
@@ -517,19 +493,11 @@ export class OmpRuntimeSync {
         ompAudit('rejected-method', 'get_available_models', str(res.error) ?? res);
         return;
       }
-      const models = isRecord(res.data) && Array.isArray(res.data.models) ? res.data.models : [];
-      const values: string[] = [];
-      for (const m of models) {
-        if (!isRecord(m)) continue;
-        const provider = str(m.provider);
-        const id = str(m.id);
-        if (provider && id) values.push(`${provider}/${id}`);
-        else if (id) values.push(id);
-      }
+      const values = extractOmpModelSlugs(res.data, isBlockedOmpProvider);
       if (values.length > 0) {
         this.modelValues = values;
         if (this.currentModelId) {
-          this.host.ingest(decodeOmpModelsFrame(this.currentModelId, values));
+          this.host.emitFrame(decodeOmpModelsFrame(this.currentModelId, values));
         }
       }
     } catch (err) {
@@ -543,7 +511,7 @@ export class OmpRuntimeSync {
     if (!model) return;
     const key = this.modelKeyOf(model);
     if (key) this.currentModelId = key;
-    const thinking = isRecord(model.thinking) ? model.thinking : undefined;
+    const thinking = extractOmpSubRecord(model, 'thinking');
     const efforts =
       thinking && Array.isArray(thinking.efforts)
         ? thinking.efforts.filter((e): e is string => typeof e === 'string')

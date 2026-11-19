@@ -473,4 +473,37 @@ describe('ArchivePage', () => {
     expect(sortDot).toBeTruthy();
     expect(sortDot.style.background).toBe('var(--accent)');
   });
+
+  it('卡片右侧时间戳随当前排序基准联动（按归档时间排展示 archivedAt，按更新时间排展示 updatedAt）', async () => {
+    const DAY = 86_400_000;
+    useRemoteStore.setState({
+      archivedSessions: [
+        {
+          id: 'a-time',
+          title: '移动端时间戳校验',
+          engine: 'codex',
+          status: 'idle',
+          cwd: 'D:/work',
+          chatMode: 'work',
+          updatedAt: Date.now() - 9 * DAY,
+          archivedAt: Date.now() - 2 * 3_600_000,
+        } as never,
+      ],
+    });
+    const container = await mount();
+    const cardText = () => container.querySelector('[data-session-id="a-time"]')?.textContent ?? '';
+
+    expect(cardText()).toContain('2h');
+
+    const sortTrigger = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('最近归档'))!;
+    await act(async () => {
+      sortTrigger.click();
+    });
+    const updatedOption = Array.from(document.body.querySelectorAll('button')).find((b) => b.textContent?.trim() === '最近更新')!;
+    await act(async () => {
+      updatedOption.click();
+    });
+
+    expect(cardText()).toContain('9d');
+  });
 });

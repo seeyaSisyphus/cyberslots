@@ -5,12 +5,13 @@ import { type WorkflowAgentTranscript, coerceEngineId } from '@shared/types';
 import type { RemoteMessage, RemoteMessageBody, RemoteRaceGroup, RemoteRaceDefaults, RemoteRaceCreateResult, RemoteRaceArtifact } from '@shared/remote';
 import { RACE_ADOPT_STRATEGIES, RACE_PRE_JUDGE_MODES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import type { RaceManager } from '../race/RaceManager';
-import { RACER_ROLES, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig, type RacerRole } from '@shared/race';
+import { RACER_ROLES, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RaceGroup, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig, type RacerRole } from '@shared/race';
 import type { ApplicationServices } from '../composition/application';
 import { RemoteError } from './deviceRegistry';
 import { mergeAttachmentParams, raceAttachmentLimits, sessionAttachmentLimits } from './attachmentStore';
 import { toRemoteMessages, toRemoteRaceDefaults } from './settingsProjection';
 import { toRemoteRaceGroup, buildRaceContextSeed } from './raceProjection';
+import { readClaudeAliasModelMap } from '../engine/claude/resolveClaude';
 import { assertRaceMessageVisible, readRaceMessages } from './raceMessageReads';
 import { parseRaceContextRecipe } from '@shared/raceContext';
 import { requireRemoteSession, str, MAX_SEND_TEXT_CHARS, RACE_PROMPT_MAX_CHARS, type RpcDeps, msgLang, messageBodyOf, ingestAttachments, wrapAppRpc, wrapAppRpcSync } from './rpcShared';
@@ -20,16 +21,38 @@ export interface RpcRaceHost {
   readonly apps: ApplicationServices;
 }
 
+function projectRace(
+  host: RpcRaceHost,
+  group: RaceGroup,
+  readAliases?: () => ReturnType<typeof readClaudeAliasModelMap>,
+): RemoteRaceGroup {
+  const race = host.deps.race;
+  const head = race?.remoteViewHead?.(group.id) ?? race?.viewHead?.(group.id) ?? undefined;
+  return toRemoteRaceGroup(
+    group,
+    host.deps.sessions,
+    race ? (sid) => race.isAwaitingBgDrain?.(sid) ?? false : undefined,
+    readAliases,
+    head,
+  );
+}
+
+// ------------------------------------------------------------- 查询实现
+
+/** race.list — 手机端赛马状态投影。普通 session.list 仍排除角色会话；
+ *  本 RPC 是唯一例外，只返回赛马摘要与角色实时视图（状态/活动/token）。 */
 export function raceList(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup[] {
   let sessionId: string | undefined;
   if (params.sessionId !== undefined) {
     if (typeof params.sessionId !== 'string' || !params.sessionId) throw new RemoteError(-32602, 'invalid_params: sessionId');
     sessionId = params.sessionId;
   }
+  let cachedAliases: ReturnType<typeof readClaudeAliasModelMap> | undefined;
+  const readAliases = (): ReturnType<typeof readClaudeAliasModelMap> => (cachedAliases ??= readClaudeAliasModelMap());
   return host.apps.raceControl
     .list()
     .filter((g) => !sessionId || g.parentSessionId === sessionId || Object.values(g.sessions).includes(sessionId))
-    .map((g) => toRemoteRaceGroup(g, host.deps.sessions));
+    .map((g) => projectRace(host, g, readAliases));
 }
 
 export function raceDefaults(host: RpcRaceHost): RemoteRaceDefaults {
@@ -109,8 +132,10 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
       { autoTrustCwd: meta.cwd },
     ),
   );
+  // 首条消息即赛马：宿主会话仍是默认标题时，用赛马任务命名（桌面 raceStore
+  // startRace 的 autoTitleIfDefault 同口径）。
   host.apps.sessionDispatch.autoTitleIfDefault(meta.id, prompt);
-  return { raceId: group.id, race: toRemoteRaceGroup(group, host.deps.sessions) };
+  return { raceId: group.id, race: projectRace(host, group) };
 }
 
 export function requireRace(host: RpcRaceHost, raceId: unknown): { race: RaceManager; group: NonNullable<ReturnType<RaceManager['get']>> } {
@@ -124,7 +149,7 @@ export function requireRace(host: RpcRaceHost, raceId: unknown): { race: RaceMan
 
 export function raceGet(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 export function raceMessages(host: RpcRaceHost, params: Record<string, unknown>): { total: number; items: RemoteMessage[] } {
@@ -176,7 +201,7 @@ export function raceAdopt(host: RpcRaceHost, params: Record<string, unknown>): R
   if (typeof raw !== 'string' || !RACE_ADOPT_STRATEGIES.includes(raw as RaceAdoptStrategy)) throw new RemoteError(-32602, 'invalid_params: strategy');
   const comment = params.comment === undefined ? undefined : str(params.comment, 'comment', 4000).trim() || undefined;
   wrapAppRpcSync(() => host.apps.raceControl.adopt(group.id, raw as RaceAdoptStrategy, comment, { checkAllowed: true }));
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 export function raceRevise(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
@@ -184,13 +209,13 @@ export function raceRevise(host: RpcRaceHost, params: Record<string, unknown>): 
   const annotation = str(params.annotation, 'annotation', 8000).trim();
   if (!annotation) throw new RemoteError(-32602, 'invalid_params: annotation');
   wrapAppRpcSync(() => host.apps.raceControl.revise(group.id, annotation, { checkAllowed: true }));
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 export function raceFinalize(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
   wrapAppRpcSync(() => host.apps.raceControl.finalize(group.id, { checkAllowed: true }));
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 export function raceArtifact(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceArtifact {
@@ -202,33 +227,33 @@ export function raceArtifact(host: RpcRaceHost, params: Record<string, unknown>)
 export function raceOverrideAudit(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
   wrapAppRpcSync(() => host.apps.raceControl.overrideAudit(group.id, { checkAllowed: true }));
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 export function raceEliminateRacer(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
   if (typeof params.role !== 'string' || !(RACER_ROLES as readonly string[]).includes(params.role)) throw new RemoteError(-32602, 'invalid_params: role');
   wrapAppRpcSync(() => host.apps.raceControl.eliminateRacer(group.id, params.role as RacerRole, { checkAllowed: true }));
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 export function raceRetryRacer(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
   if (typeof params.role !== 'string' || !(RACER_ROLES as readonly string[]).includes(params.role)) throw new RemoteError(-32602, 'invalid_params: role');
   wrapAppRpcSync(() => host.apps.raceControl.retryRacer(group.id, params.role as RacerRole, { checkAllowed: true }));
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 export function raceAcceptPreJudge(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
   wrapAppRpcSync(() => host.apps.raceControl.acceptPreJudge(group.id, { checkAllowed: true }));
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 export function raceDismissPreJudge(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
   wrapAppRpcSync(() => host.apps.raceControl.dismissPreJudge(group.id, { checkAllowed: true }));
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 export function raceUpdateRole(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
@@ -245,7 +270,7 @@ export function raceUpdateRole(host: RpcRaceHost, params: Record<string, unknown
   wrapAppRpcSync(() =>
     host.apps.raceControl.updateRole(group.id, role as RaceRole, { engine, modelId, effort, ...(preset ? { agentPreset: preset } : {}) }, { checkAllowed: true }),
   );
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 export function raceStopRole(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
@@ -253,25 +278,25 @@ export function raceStopRole(host: RpcRaceHost, params: Record<string, unknown>)
   const role = params.role;
   if (!(RACE_ROLES as readonly unknown[]).includes(role) && role !== 'preJudge') throw new RemoteError(-32602, 'invalid_params: role');
   wrapAppRpcSync(() => host.apps.raceControl.stopRole(group.id, role as RaceRole, { checkAllowed: true }));
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 export function raceRestartPlanning(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
   wrapAppRpcSync(() => host.apps.raceControl.restartPlanning(group.id, { checkAllowed: true }));
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 export function raceRerunJudge(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
   wrapAppRpcSync(() => host.apps.raceControl.rerunJudge(group.id, { checkAllowed: true }));
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 export function raceRevokeAdopt(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
   wrapAppRpcSync(() => host.apps.raceControl.revokeAdopt(group.id, { checkAllowed: true }));
-  return toRemoteRaceGroup(group, host.deps.sessions);
+  return projectRace(host, group);
 }
 
 /** race.messageBody：赛马泳道同款按需取回。

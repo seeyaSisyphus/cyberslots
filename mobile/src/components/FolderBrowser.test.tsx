@@ -7,6 +7,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import type { RemoteFsListing } from '../rpc/protocol';
 import { FolderBrowser } from './FolderBrowser';
 import { client } from '../store/remoteStore';
+import { useI18nStore } from '../i18n';
 
 /** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
 const roots: Root[] = [];
@@ -15,6 +16,8 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
   let host: HTMLDivElement;
 
   beforeEach(() => {
+    // 组件文案已接入 i18n：jsdom 的 navigator.language 为 en-US，先钉住中文词典再断言中文文案。
+    useI18nStore.setState({ locale: 'zh' });
     vi.restoreAllMocks();
     host = document.createElement('div');
     document.body.appendChild(host);

@@ -164,15 +164,16 @@ describe('UsageView 折线图图例点击显隐', () => {
   });
 
   it('Antigravity 整卡展示三通道，单账号刷新失败保留旧额度并显示原因', async () => {
+    const now = Date.now();
     const pool: AntigravityAccountPoolSnapshot = {
       activeSlot: 1,
-      queriedAt: 1,
+      queriedAt: now,
       accounts: [{
         slot: 1,
         isolated: false,
         status: 'ready',
         quota: {
-          queriedAt: 1,
+          queriedAt: now,
           windows: [
             { channel: 'thirdParty', window: '5h', remainingFraction: 0.82 },
             { channel: 'gemini', window: 'weekly', remainingFraction: 0.4 },
@@ -219,9 +220,10 @@ describe('UsageView 折线图图例点击显隐', () => {
   });
 
   it('未验证账号的能力说明不显示为查询失败', async () => {
+    const now = Date.now();
     window.cyberslots.antigravityAccountsGet = vi.fn(async (): Promise<AntigravityAccountPoolSnapshot> => ({
       activeSlot: 1,
-      queriedAt: 1,
+      queriedAt: now,
       accounts: [{ slot: 2, isolated: true, status: 'unverified', error: 'shared OS credentials' }],
     }));
     const { container } = await mount(<UsageView />);
@@ -235,9 +237,10 @@ describe('UsageView 折线图图例点击显隐', () => {
   });
 
   it('单账号平台无邮箱时显示「默认账号」并过滤隐匿槽位报错', async () => {
+    const now = Date.now();
     window.cyberslots.antigravityAccountsGet = vi.fn(async (): Promise<AntigravityAccountPoolSnapshot> => ({
       activeSlot: 1,
-      queriedAt: 1,
+      queriedAt: now,
       multiAccountSupported: false,
       accounts: [
         {
@@ -245,7 +248,7 @@ describe('UsageView 折线图图例点击显隐', () => {
           isolated: false,
           configured: true,
           status: 'ready',
-          quota: { queriedAt: 1, windows: [{ channel: 'thirdParty', window: '5h', remainingFraction: 0.7 }] },
+          quota: { queriedAt: now, windows: [{ channel: 'thirdParty', window: '5h', remainingFraction: 0.7 }] },
         },
         { slot: 2, isolated: true, status: 'error', error: 'hidden slot error' },
       ],
@@ -262,9 +265,10 @@ describe('UsageView 折线图图例点击显隐', () => {
   });
 
   it('已退出登录的未配置账号（configured === false）即使残留报错也不在用量页显示', async () => {
+    const now = Date.now();
     window.cyberslots.antigravityAccountsGet = vi.fn(async (): Promise<AntigravityAccountPoolSnapshot> => ({
       activeSlot: 1,
-      queriedAt: 1,
+      queriedAt: now,
       multiAccountSupported: true,
       accounts: [
         {
@@ -272,7 +276,7 @@ describe('UsageView 折线图图例点击显隐', () => {
           isolated: false,
           configured: true,
           status: 'ready',
-          quota: { queriedAt: 1, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.9 }] },
+          quota: { queriedAt: now, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.9 }] },
         },
         {
           slot: 5,
@@ -293,5 +297,7 @@ describe('UsageView 折线图图例点击显隐', () => {
     expect(container.textContent).not.toContain('账号 5');
     expect(container.textContent).not.toContain('authentication failed or timed out');
     expect(container.querySelector('[role="alert"]')).toBeNull();
+    // 桌面端打开用量面板不得再自动请求 ompQuota（切断 omp google-antigravity 旁路）
+    expect(window.cyberslots.ompQuota).not.toHaveBeenCalled();
   });
 });

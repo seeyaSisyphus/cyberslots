@@ -32,7 +32,7 @@ export type MainDomainEvent =
   | { type: 'settings.changed'; next: AppSettings; before?: AppSettings }
   | { type: 'cron.changed' }
   | { type: 'cron.runsChanged' }
-  | { type: 'race.updated'; raceId: string; event: RaceEvent }
+  | { type: 'race.updated'; raceId: string; event: RaceEvent; wirePayload?: Record<string, unknown> }
   | { type: 'xagent.changed'; parentSessionId: string; tasks: XAgentTaskPublicView[] }
   | { type: 'xagent.askReady'; parentSessionId: string; tasks: XAgentTaskPublicView[] }
   | { type: 'notification.updated'; items: NotificationCenterItem[] }

@@ -34,7 +34,7 @@
 | 用量环 | `usage.update` | `used`/`size`；手机端只投影 6 个 token 字段（费用不外发） |
 | 错误卡 | `error` + `turn.retry.*` | `source` 决定重试分类；**手机的投影丢弃 retry 字段**（看不到自动重试态） |
 | 压缩卡 | `tool.upsert` `toolKind='compact'` | 标题统一走 `@shared/compaction` 的格式化 |
-| Workflow 卡 | `tool.upsert` `toolKind='workflow'` | ⚠️ **手机端完全没有**（投影未列 `workflow`）→ 新引擎若带新卡片字段，只改桌面 = 手机看不到 |
+| Workflow 卡 | `tool.upsert` `toolKind='workflow'` | 已通过 `toRemoteMessages` 的 `toRemoteWorkflowView(raw)` 投影 `workflow` 到手机端（`WorkflowRailPill` 消费，仅剥除主机路径 `transcriptDir`）；新引擎若带新卡片子字段仍须显式进 `toRemoteMessages` 白名单 |
 | 工具输出图片 | `content.images` | ⚠️ **手机端不可见**（投影未列 `images`） |
 
 ## 三、五处「同数据不同呈现」的双端不对称（改动前必读）
@@ -46,32 +46,35 @@
 5. 审批卡「跳过」的判定：手机靠 `isRejectOption` 字面量匹配（`跳过`/`Skip`/`__cancel__`/`__reject__`）
    —— **适配器给的 optionId/name 落不进这套口径就没有跳过按钮**。
 
-## 四、按引擎硬编码的白名单（新引擎必须人工表态的点）
+## 四、按引擎分支的收敛与剩余白名单（新引擎必须表态的点）
 
-| 位置 | 判定 | 说明 |
+上述多数分支现已收敛进 `EngineManifest`、`@shared/engineCapabilities` 与 `@shared` 具名谓词（契约 450/489：`engineDefaultsToGoalSupported`、`engineSupportsGoalLiveEdit`、`planModeEngineSupported`、`inheritPermissionMode`、`permissionSwitchEffect`、`MCP_TOOL_SUPPORT`），`check-engine-literals` 守卫渲染层字面量：
+
+| 位置 | 判定 / 真源 | 说明 |
 |---|---|---|
-| `Composer` / `mobile SessionPage` | `capabilities?.goal ?? engine === 'codex'` | 快照未到时的兜底（**启动前只有 codex 兜底 true**） |
-| 同上 | `capabilities?.goalLiveEdit ?? engine === 'codex'` | 同上 |
+| `Composer` / `mobile SessionPage` | `capabilities?.goal ?? engineDefaultsToGoalSupported(engine)` | 会话未启动前兜底（仅 `codex` 默认 true；经具名谓词表穷举） |
+| 同上 | `capabilities?.goalLiveEdit ?? engineSupportsGoalLiveEdit(engine)` | `goalLiveEdit` 面 `native` 状态真源派生 |
 | `mobile SessionPage` | `capabilities?.steer ?? true` | 缺省认为可 steer |
-| `Composer` | `PLAN_MODE_SUPPORT[engine] !== false` | Plan 入口 |
+| `Composer` | `planModeEngineSupported(engine)` / `PLAN_MODE_SUPPORT` | Plan 入口 |
 | `Composer` | `MCP_TOOL_SUPPORT[engine]` | 浏览器/电脑控制菜单置灰 |
 | `Composer`/`SettingsView` | i18n 键 `mcpToolUnsupportedHint` | 置灰文案 |
-| `race/RoleTuneDialog`、`RaceFireSheet` | `engine === 'dsh' && role !== 'builder'` | dsh 仅 Builder 可选（只读沙箱下持久 shell 不可用） |
+| 赛马角色与 `agentPreset` | `RoleTuneDialog` / `RaceSetup` / `@shared/race` | 全角色均可选 `dsh`；`agentPreset` 配置项由 `engineSupportsAgentPreset(engine)` + `role === 'builder'` 门控（非 Builder 锁定 `'standard'`） |
+| 对话视图告警约束（契约 590） | **严禁在对话视图挂常驻兼容告警横幅** | `compatAudit` 与 CLI 未认证仅走侧栏齿轮黄点 / 设置 › 引擎诊断卡 / 一次性去重 Toast |
 
-**新引擎落在这些白名单外 = 走兜底分支**。要么显式加入，要么确认兜底可接受并写进矩阵。
+**新引擎落在这些清单外 = 走兜底分支**。要么显式更新 `EngineManifest` / 具名谓词映射，要么确认兜底可接受并写进矩阵。
 
 ## 五、i18n 与注册面
 
-- 桌面：`src/renderer/src/i18n/domains/*`（14 个域；域内 `en` 必须覆盖 `zh` 的键，跨域重键会抛错）。
+- 桌面：`src/renderer/src/i18n/domains/*`（15 个域；域内 `en` 必须覆盖 `zh` 的键，跨域重键会抛错）。
 - 移动端：`mobile/src/i18n/{types,en,zh}.ts`（`MobileTranslations` 接口强制对齐）。
-- 引擎名 / 图标 / 排序：**只改 `ENGINE_LABELS`（shared）与 `ENGINE_GLYPH_PATHS`（shared）**，
-  两端各自的 `EngineIcon` 只做渲染壳。**不要再新增手写引擎名表**（移动端曾有 4 份，漂移出 5 条不一致）。
+- 引擎名 / 图标 / 排序：**只改 `ENGINE_LABELS`（shared）与 `ENGINE_GLYPH_PATHS` / `EngineIcon`（shared，契约 478：使用官方 mark 原样内联与光学等重尺度，严禁自绘近似字形）**，
+  两端各自的 `EngineIcon` 只做渲染壳。**不要再新增手写引擎名表**。
 
 ## 六、UI 侧验收清单
 
 - [ ] 每条 `EngineEvent` 在桌面渲染出预期卡片（新建会话 + 发一轮 + 触发工具/审批/计划/子代理）
-- [ ] 手机端能看到的字段与桌面一致（或已知不对称且有理由）
+- [ ] 手机端能看到的字段与桌面一致（或已知不对称且有理由）；`test/snapshot/projectionParity.test.ts`（`assertBuildStreamProjection` 三端同构校验）通过
 - [ ] `toRemoteMessages` 白名单是否需要为新字段扩容
 - [ ] 引擎在选择器/设置页/侧栏可见（`DEFAULT_ENGINE_ORDER`）
-- [ ] 设置页引擎子页的安装状态/配置卡/系统提示说明三处文案正确
+- [ ] 设置页引擎子页的安装状态/配置卡/系统提示说明三处文案正确；对话视图无常驻兼容横幅（契约 590）
 - [ ] i18n 双端键齐；无空文案（`TrustDialog` 的动态拼 key 曾让两个引擎静默显示空）

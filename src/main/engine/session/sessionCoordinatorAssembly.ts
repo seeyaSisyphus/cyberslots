@@ -54,6 +54,7 @@ import { SessionSubagentCoordinator, type SubagentHost } from './sessionSubagent
 import { SessionWorktreeCoordinator, type WorktreeHost } from './sessionWorktreeCoordinator';
 import { SessionLifecycleOpsCoordinator, type LifecycleOpsHost } from './sessionLifecycleOpsCoordinator';
 import { SessionQueueCoordinator, type QueueCoordinatorHost } from './sessionQueueCoordinator';
+import { SessionSwarmCoordinator } from './sessionSwarmCoordinator';
 import { TurnClock } from './turnClock';
 import { SteerEchoTracker } from './steerEchoTracker';
 import { sessionCatalogReadyFromFile, ShadowGitGuard, type ShadowGitGuardHost } from './shadowGitGuard';
@@ -122,7 +123,12 @@ export interface SessionCoordinatorAssemblyDeps {
   readWorkflowAgentTranscript: (dir: string, agentId: string) => Promise<WorkflowAgentTranscript>;
   refreshOmpCatalog: RuntimeLifecycleHost['refreshOmpCatalog'];
   resolveModelContextWindow: (engine: EngineId, modelId: string) => Promise<number | undefined>;
+  resolveMaxEngineContextWindow?: (engine: EngineId, hiddenSlugs?: ReadonlySet<string>) => Promise<number | undefined>;
+  supportsRuntimeFork?: (engine: EngineId) => boolean;
   resolveSubagentDefsForMeta: (meta: SessionMeta, settings: AppSettings) => ResolvedSubagentDef[];
+  nowMs?: () => number;
+  nextId?: () => string;
+  adapterFactoryInjected?: boolean;
 
   // Manager accessors & delegates
   isShuttingDown: () => boolean;
@@ -211,6 +217,7 @@ export interface SessionCoordinatorAssemblyDeps {
     durationMs?: number,
     toolCalls?: number,
     outputDurationMs?: number,
+    checkpointSource?: UsageRow['checkpointSource'],
   ) => UsageRow;
   ownUsageCost: (sessionId: string) => ReturnType<SessionUsageRuntimeCoordinator['ownUsageCost']>;
   bgTasksFor: (sessionId: string) => BackgroundTaskRegistry | undefined;
@@ -334,6 +341,7 @@ export interface AssembledSessionCoordinators {
   subagentCoordinator: SessionSubagentCoordinator;
   worktreeCoordinator: SessionWorktreeCoordinator;
   lifecycleOpsCoordinator: SessionLifecycleOpsCoordinator;
+  swarmCoordinator: SessionSwarmCoordinator;
   shadowGuard: ShadowGitGuard;
 }
 
@@ -371,13 +379,18 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     });
   });
 
+  const nowMs = deps.nowMs ?? Date.now;
+  const nextId = deps.nextId ?? randomUUID;
+  const isCancelling = (id: string) =>
+    (state.steerCancelInFlight.get(id)?.refs ?? 0) > 0 || state.userStopPending.has(id);
+
   const turnClock = new TurnClock({
     isActiveTurn: (sessionId) => {
       const s = state.sessions.get(sessionId);
       return !!s && (s.meta.status === 'running' || s.meta.status === 'awaiting' || deps.isDispatching(sessionId));
     },
-    now: () => Date.now(),
-    newId: () => randomUUID(),
+    now: () => nowMs(),
+    newId: () => nextId(),
   });
 
   const outbox = new OutboxStore({
@@ -401,6 +414,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     commandCausality: deps.commandCausality,
     isDispatching: deps.isDispatching,
     isUndoing: deps.isUndoing,
+    isCompacting: (sessionId) => state.compactingSessions.has(sessionId),
+    isCancelling,
     isClosing: (sessionId) => state.closingSessions.has(sessionId),
     isAccountHandovering: (sessionId) => deps.agyRecovery.isHandovering(sessionId),
     worktreeOpBlocking: deps.worktreeOpBlocking,
@@ -411,7 +426,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     cancelSteer: deps.cancelSteer,
     setGoal: deps.setGoal,
     onQueueConsumed: (sessionId, item) => eventRouter.domainEvents.emitOutboxConsumed(sessionId, item),
-    newId: () => randomUUID(),
+    newId: () => nextId(),
   });
 
   const steerEcho = new SteerEchoTracker({
@@ -424,6 +439,12 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
   const usageLedger = new UsageLedger(join(deps.userDataDir, 'usage-ledger.json'));
   const usageRollbackLedger = new UsageLedger(join(deps.userDataDir, 'usage-rollback-ledger.json'));
   const usageCheckpointLedger = new UsageLedger(join(deps.userDataDir, 'usage-checkpoint-ledger.json'));
+
+  const swarmCoordinator = new SessionSwarmCoordinator({
+    sessions: state.sessions,
+    userDataDir: deps.userDataDir,
+    forward: deps.forward,
+  });
 
   const persistenceCoordinator = new SessionPersistenceCoordinator({
     sessions: state.sessions,
@@ -497,6 +518,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
       deps.commandCausality.flushDeferredSettlement(sessionId);
       queueCoordinator.onBackgroundIdleTimeout(sessionId);
     },
+    onBackgroundTasksDrained: (sid) => queueCoordinator.onBackgroundIdleTimeout(sid),
   });
 
   eventRouter = new SessionEventRouter({
@@ -589,6 +611,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
           },
       ),
     dropTowerSnapshot: deps.dropTowerSnapshot,
+    refreshSwarmSnapshot: (sessionId) => swarmCoordinator.refresh(sessionId),
     emitLiveSnippet: deps.emitLiveSnippet,
     emitLocal: deps.emitLocal,
     forward: deps.forward,
@@ -601,10 +624,12 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     settings: deps.settings,
     messageStore: deps.messageStore,
     resolveModelContextWindow: deps.resolveModelContextWindow,
+    ...(deps.resolveMaxEngineContextWindow ? { resolveMaxEngineContextWindow: deps.resolveMaxEngineContextWindow } : {}),
     handoverReceipts: state.handoverReceipts,
     forkEngineInflight: state.forkEngineInflight,
     compactingSessions: state.compactingSessions,
     worktree: deps.worktree,
+    ...(deps.supportsRuntimeFork ? { supportsRuntimeFork: deps.supportsRuntimeFork } : {}),
     supportsAgentPreset: deps.registry.supportsAgentPreset,
     checkTargetModelIssue: deps.registry.checkTargetModelIssue,
     runtimeSnaps: state.runtimeSnaps,
@@ -625,6 +650,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     forward: deps.forward,
     forwardPatchedMessage: deps.forwardPatchedMessage,
     documentPlan: deps.documentPlan,
+    resetSwarmOnSwitch: (id) => swarmCoordinator.onUndo(id),
     agyRecovery: deps.agyRecovery,
   });
 
@@ -642,6 +668,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     pendingDispatchMeta: state.pendingDispatchMeta,
     retiredPromptMarks: state.retiredPromptMarks,
     undoingSessions: state.undoingSessions,
+    compactingSessions: state.compactingSessions,
     userStopPending: state.userStopPending,
     turnOpen: state.turnOpen,
     seedInflight: state.seedInflight,
@@ -676,11 +703,12 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     persistMetas: deps.persistMetas,
     forward: deps.forward,
     touch: (meta) => {
-      meta.updatedAt = Date.now();
+      meta.updatedAt = nowMs();
       deps.persistMetas();
     },
     refreshTowerSnapshot: deps.refreshTowerSnapshot,
     commandCausality: deps.commandCausality,
+    isCancelling,
     onUserPromptDispatched: (sessionId) => queueCoordinator.onUserPromptDispatched(sessionId),
     onUserCancel: (sessionId) => queueCoordinator.onUserCancel(sessionId),
     onDispatchingEnded: (sessionId) => queueCoordinator.onDispatchingEnded(sessionId),
@@ -767,11 +795,22 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
       state.runtimeSnaps.set(sessionId, next);
     },
     onRuntimeIdle: (sessionId) => queueCoordinator.onSessionStatus(sessionId, 'idle'),
+    onBackgroundCleared: (sessionId) => {
+      if (state.deferredCompletion.has(sessionId) && !state.turnOpen.has(sessionId)) {
+        deps.scheduleDeferredRealize(sessionId);
+      }
+      queueCoordinator.onBackgroundIdleTimeout(sessionId);
+    },
     bumpOrderingEpoch: (sessionId) => deps.turnOrdering.bumpEpoch(sessionId),
     hasPendingSteer: (sessionId) => deps.turnOrdering.hasPendingSteer(sessionId),
     clearTurnOrdering: () => deps.turnOrdering.clearAll(),
     resetEngineBgTasks: deps.resetEngineBgTasks,
+    hasActiveSwarm: (id) => swarmCoordinator.hasActiveSwarm(id),
+    refreshSwarmSnapshot: (id) => swarmCoordinator.refresh(id),
   });
+  if (deps.adapterFactoryInjected) {
+    Object.defineProperty(runtimeLifecycle, 'lastSpawnAt', { get: () => 0, set: () => undefined });
+  }
 
   subagentCoordinator = new SessionSubagentCoordinator({
     sessions: state.sessions,
@@ -820,6 +859,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     userDataDir: deps.userDataDir,
     trust: deps.trust,
     worktree: deps.worktree,
+    changes: deps.getChanges(),
     notify: deps.notify,
     mapRootToWorktree: deps.mapRootToWorktree,
     mapWorktreeToRoot: deps.mapWorktreeToRoot,
@@ -872,6 +912,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     closingSessions: state.closingSessions,
     closingInFlight: state.closingInFlight,
     undoingSessions: state.undoingSessions,
+    compactingSessions: state.compactingSessions,
+    worktreeOpsBusy: state.worktreeOpsBusy,
     retiredPromptMarks: state.retiredPromptMarks,
     recoveredChangeSessions: state.recoveredChangeSessions,
     queueCoordinator,
@@ -884,6 +926,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     forkWindowFor: deps.forkWindowFor,
     nativeHandover: deps.nativeHandover,
     startRuntime: deps.startRuntime,
+    ensureRuntime: deps.ensureRuntime,
     trackStarting: deps.trackStarting,
     saveMessages: deps.saveMessages,
     getMessages: deps.getMessages,
@@ -920,10 +963,13 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     persistMetas: deps.persistMetas,
     prepareRaceContextHandover: deps.prepareRaceContextHandover,
     forgetSessionRuntimeStateOnClose: deps.forgetSessionRuntimeStateOnClose,
+    isCancelling,
     resetSessionMetaOnUndo: (sessionId) => {
       state.goalClocks.delete(sessionId);
       if (state.goalStatus.delete(sessionId)) deps.forward(sessionId, { type: 'goal.update', goal: null });
+      swarmCoordinator.onUndo(sessionId);
     },
+    refreshSwarmSnapshot: (id, o) => swarmCoordinator.refresh(id, o),
   });
 
   const shadowGuard = new ShadowGitGuard({
@@ -960,6 +1006,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     subagentCoordinator,
     worktreeCoordinator,
     lifecycleOpsCoordinator,
+    swarmCoordinator,
     shadowGuard,
   };
 }

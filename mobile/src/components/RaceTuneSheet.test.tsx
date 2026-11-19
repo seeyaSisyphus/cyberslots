@@ -20,12 +20,14 @@ vi.mock('../rpc/client', async (importOriginal) =>
   (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal<typeof RpcClientModule>()),
 );
 
+import type { RaceRole, RaceStage } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import { makeTestRaceViewModel, type TestRaceGroupOverrides, type TestRaceRoleOverrides } from '@test/raceViewModelFixture';
 import RaceTuneSheet from './RaceTuneSheet';
 import { client } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
-import type { RemoteRaceGroup, RemoteRaceRole, RemoteRaceRoleConfig } from '../rpc/protocol';
 
-const ROLES: Partial<Record<string, RemoteRaceRoleConfig>> = {
+const ROLES: TestRaceRoleOverrides = {
   racerA: { engine: 'codex', modelId: 'm' },
   racerB: { engine: 'kimi', modelId: 'k3' },
   racerC: { engine: 'codex', modelId: 'm' },
@@ -34,25 +36,24 @@ const ROLES: Partial<Record<string, RemoteRaceRoleConfig>> = {
   auditor: { engine: 'claude', modelId: 'opus' },
 };
 
-function race(stage: RemoteRaceGroup['stage'], over: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
-  return {
-    id: 'r-tune',
-    prompt: '把 X 改成 Y',
-    stage,
-    repairRound: 0,
-    roles: ROLES,
-    sessions: {},
-    roleViews: {},
-    finalPlanVersion: 1,
-    hasFinalPlan: stage === 'building' || stage === 'auditing' || stage === 'repairing' || stage === 'done',
-    awaitingDecision: false,
-    awaitingFinalize: false,
-    preJudgeReviewing: false,
-    maxRepairRounds: 3,
-    createdAt: 1,
-    updatedAt: 1,
-    ...over,
-  } as RemoteRaceGroup;
+function race(stage: RaceStage, over: TestRaceGroupOverrides = {}): RaceViewModel<string> {
+  return makeTestRaceViewModel(
+    {
+      id: 'r-tune',
+      prompt: '把 X 改成 Y',
+      stage,
+      roles: ROLES,
+      finalPlanVersion: 1,
+      ...(stage === 'building' || stage === 'auditing' || stage === 'repairing' || stage === 'done'
+        ? { finalPlan: 'plan' }
+        : {}),
+      createdAt: 1,
+      updatedAt: 1,
+      ...over,
+    },
+    {},
+    { includeBodies: false },
+  );
 }
 
 describe('RaceTuneSheet 按环节可调角色', () => {
@@ -99,7 +100,7 @@ describe('RaceTuneSheet 按环节可调角色', () => {
     vi.restoreAllMocks();
   });
 
-  async function mount(g: RemoteRaceGroup, focusRole?: RemoteRaceRole, overall = false): Promise<string> {
+  async function mount(g: RaceViewModel<string>, focusRole?: RaceRole, overall = false): Promise<string> {
     root = createRoot(host);
     await act(async () => {
       root!.render(<RaceTuneSheet race={g} open onClose={() => undefined} focusRole={focusRole} overall={overall} />);
@@ -266,11 +267,11 @@ describe('RaceTuneSheet 按环节可调角色', () => {
   // 执行者 dsh 模式：preset 是创建角色会话时的参数 —— 会话未创建时可调（用户
   // 「builder 都没开始呢，应该可以调整 dsh 模式」），创建后转只读锁形（与桌面
   // RoleTuneDialog 同口径）。
-  const withDshBuilder = (over: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup =>
+  const withDshBuilder = (over: TestRaceGroupOverrides = {}): RaceViewModel<string> =>
     race('building', {
       roles: { ...ROLES, builder: { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'minimal' } },
       ...over,
-    } as Partial<RemoteRaceGroup>);
+    });
 
   it('执行者会话未创建 → 模式可切，预选极简模式', async () => {
     await mount(withDshBuilder());

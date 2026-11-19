@@ -12,6 +12,7 @@ import { ensureZstdReady, zstdBackend, zstdDecompressFrame } from '../codec/zstd
 import {
   applyCompactContextGuardWithProfile,
   settleUsageFromSnapshotsWithProfile,
+  type CumulativeUsageSnapshot,
   type ResolvedProtocolProfile,
   type UsageBreakdown,
 } from '../ir';
@@ -27,6 +28,7 @@ import {
   extractCodexUserMessageText,
   mapCodexItemStatus,
 } from './dialect';
+import { parseCodexJsonLineOrUndefined } from './dialect/wireParse';
 import { errorMessage } from './rpc';
 
 export type CodexJson = Record<string, unknown>;
@@ -256,13 +258,8 @@ export function hasClaimableNewTask(text: string): boolean {
   for (const line of text.split('\n')) {
     if (!line || line.charCodeAt(0) !== 0x7b) continue;
     if (!line.includes('Message Type: NEW_TASK')) continue;
-    let rec: unknown;
-    try {
-      rec = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (!isAgentMessageRecord(rec)) continue;
+    const rec = parseCodexJsonLineOrUndefined(line);
+    if (!rec || !isAgentMessageRecord(rec)) continue;
     return true;
   }
   return false;
@@ -318,9 +315,9 @@ export const buildPlanEntries = buildCodexPlanEntries;
 
 /** 由 `total` 差值与引擎单次快照（`last`）构造结算行（委托 K3 UsageKernel）。 */
 export function settleUsageFromSnapshots(
-  latestTotalUsage: UsageBreakdown | undefined,
+  latestTotalUsage: CumulativeUsageSnapshot | undefined,
   lastTurnUsage: UsageInfo | undefined,
-  baseline: UsageBreakdown | undefined,
+  baseline: CumulativeUsageSnapshot | undefined,
   apiCalls: number,
   profile?: { supportsNegativeResetDetection?: boolean },
 ): UsageInfo | undefined {

@@ -6,12 +6,71 @@
  * BrowserService.ts 的字节棘轮不涨（P0-5 上传接线的预算来源）。
  */
 
-import type { Page } from "playwright-core";
+import type { CDPSession, Page } from "playwright-core";
 
 import { sleep, withTimeout } from "../util/async";
 
+export type NavWaitUntil = "commit" | "domcontentloaded" | "load" | "networkidle";
+
+export const NAV_WAIT_UNTIL_VALUES: readonly NavWaitUntil[] = [
+  "commit",
+  "domcontentloaded",
+  "load",
+  "networkidle",
+];
+
+const MAX_DATA_HTML_CHARS = 512 * 1024;
+
+export function parseNavWaitUntil(raw: unknown): NavWaitUntil | undefined {
+  if (
+    raw === "commit" ||
+    raw === "domcontentloaded" ||
+    raw === "load" ||
+    raw === "networkidle"
+  ) {
+    return raw;
+  }
+  return undefined;
+}
+
+/** 允许 http(s)、about:blank 与不透明源 data:text/html（拒绝 file:/javascript: 等高危协议）。 */
+export function isAllowedNavUrl(url: string): boolean {
+  if (/^https?:\/\//i.test(url)) return true;
+  if (/^about:blank$/i.test(url)) return true;
+  if (/^data:text\/html(?:[;,]|$)/i.test(url) && url.length <= MAX_DATA_HTML_CHARS) {
+    return true;
+  }
+  return false;
+}
+
+export async function applyStaticHtmlHarness(
+  getCdp: (page: Page) => Promise<CDPSession>,
+  page: Page,
+  html: string,
+  timeoutMs: number,
+): Promise<void> {
+  const cur = page.url();
+  if (!cur || cur !== "about:blank") {
+    await page.goto("about:blank", { waitUntil: "domcontentloaded", timeout: timeoutMs }).catch(() => undefined);
+  }
+  const cdp = await getCdp(page);
+  const tree = (await withTimeout(
+    cdp.send("Page.getFrameTree"),
+    NAV_PROBE_TIMEOUT_MS * 3,
+    "读取主帧失败",
+  )) as { frameTree?: { frame?: { id?: string } } };
+  const frameId = tree?.frameTree?.frame?.id;
+  if (!frameId) throw new Error("无法获取主帧 ID，无法注入静态 HTML");
+  await withTimeout(
+    cdp.send("Page.setDocumentContent", { frameId, html }),
+    timeoutMs,
+    "注入静态 HTML 超时",
+  );
+}
+
 /** 探针轮询间隔（动作作用域 waitActionNavigated 复用同一节奏）。 */
 export const NAV_READY_POLL_MS = 500;
+const NAV_COMMIT_POLL_MS = 80;
 /** 「新文档」年龄余量（见 probeNavigatedDocument 的 requireFresh）。 */
 const NAV_READY_FRESH_MS = 250;
 /** 单次探针预算：逐页 CDP 探测 1s（与宿主探测同档，防坏页挂死整条链路）。 */
@@ -25,7 +84,7 @@ const NAV_PROBE_TIMEOUT_MS = 1_000;
  *  execution context 不依赖生命周期事件（同会话 goto 超时后 evaluate 秒回）。
  *  三条件齐备判「本次导航已完成」：
  *    1) 已落在目标 host —— 重定向中间跳的短暂 complete 被此挡住；
- *    2) readyState interactive/complete；
+ *    2) readyState 按 waitUntil 分档（commit 接受 loading/interactive/complete；load 要求 complete）；
  *    3) 当前文档年龄 < goto 已耗时-余量 —— 文档须在本次导航开始后才出现，
  *       防同 host 慢导航时旧文档误判（前两条它同样满足）。
  *  探针命中即放弃 goto 的 promise；goto 自身先 settle 则以它为准 —— 真实网络
@@ -34,34 +93,95 @@ export async function gotoResolvingLostLifecycle(
   page: Page,
   url: string,
   timeoutMs: number,
+  waitUntil: NavWaitUntil = "domcontentloaded",
 ): Promise<void> {
+  const isSpecial = /^about:blank$/i.test(url) || /^data:text\/html/i.test(url);
   let targetHost = "";
-  try {
-    targetHost = new URL(url).hostname.toLowerCase();
-  } catch {
-    targetHost = ""; // 不可解析 → 探针恒 false，交回 goto 自行报错
+  if (!isSpecial) {
+    try {
+      targetHost = new URL(url).hostname.toLowerCase();
+    } catch {
+      targetHost = ""; // 不可解析 → 探针恒 false，交回 goto 自行报错
+    }
   }
   const startedAt = Date.now();
   const gotoPromise = page.goto(url, {
-    waitUntil: "domcontentloaded",
+    waitUntil,
     timeout: timeoutMs,
   });
   const gotoSettled = gotoPromise.then(
     () => true as const,
     () => true as const,
   );
+  const pollMs = waitUntil === "commit" ? NAV_COMMIT_POLL_MS : NAV_READY_POLL_MS;
   for (;;) {
     const settled = await Promise.race([
       gotoSettled,
-      sleep(NAV_READY_POLL_MS).then(() => false as const),
+      sleep(pollMs).then(() => false as const),
     ]);
     if (settled) break;
-    if (await probeNavigatedDocument(page, targetHost, Date.now() - startedAt)) {
+    const elapsed = Date.now() - startedAt;
+    if (waitUntil === "networkidle" && elapsed < Math.min(timeoutMs, 3_000)) {
+      continue;
+    }
+    if (isSpecial) {
+      const specialReady = await withTimeout(
+        page.evaluate(`Boolean(document && document.readyState && (${waitUntil === "commit" ? "true" : "document.readyState !== 'loading'"}))`),
+        NAV_PROBE_TIMEOUT_MS,
+        "special url probe",
+      ).catch(() => false);
+      if (specialReady === true) {
+        gotoPromise.catch(() => undefined);
+        return;
+      }
+      continue;
+    }
+    if (await probeNavigatedDocument(page, targetHost, elapsed, true, waitUntil)) {
       gotoPromise.catch(() => undefined); // 早退后其超时错误无人接 —— 显式吞掉防 unhandled rejection
       return;
     }
   }
   await gotoPromise;
+}
+
+/** reload 同享 waitUntil 分档与内置宿主生命周期丢失探针兜底。 */
+export async function reloadResolvingLostLifecycle(
+  page: Page,
+  timeoutMs: number,
+  waitUntil: NavWaitUntil = "domcontentloaded",
+): Promise<void> {
+  let targetHost = "";
+  try {
+    targetHost = new URL(page.url()).hostname.toLowerCase();
+  } catch {
+    targetHost = "";
+  }
+  const startedAt = Date.now();
+  const reloadPromise = page.reload({
+    waitUntil,
+    timeout: timeoutMs,
+  });
+  const reloadSettled = reloadPromise.then(
+    () => true as const,
+    () => true as const,
+  );
+  const pollMs = waitUntil === "commit" ? NAV_COMMIT_POLL_MS : NAV_READY_POLL_MS;
+  for (;;) {
+    const settled = await Promise.race([
+      reloadSettled,
+      sleep(pollMs).then(() => false as const),
+    ]);
+    if (settled) break;
+    const elapsed = Date.now() - startedAt;
+    if (waitUntil === "networkidle" && elapsed < Math.min(timeoutMs, 3_000)) {
+      continue;
+    }
+    if (await probeNavigatedDocument(page, targetHost, elapsed, true, waitUntil)) {
+      reloadPromise.catch(() => undefined);
+      return;
+    }
+  }
+  await reloadPromise;
 }
 
 /** 文档就绪探针：evaluate 挂了/超时/条件不齐一律视为「未就绪」（false）。
@@ -73,6 +193,7 @@ export async function probeNavigatedDocument(
   targetHost: string,
   elapsedMs: number,
   requireFresh = true,
+  waitUntil: NavWaitUntil = "domcontentloaded",
 ): Promise<boolean> {
   if (!targetHost) return false;
   try {
@@ -94,11 +215,18 @@ export async function probeNavigatedDocument(
       return false;
     }
     if (host !== targetHost) return false;
-    if (st.rs !== "interactive" && st.rs !== "complete") return false;
+    const rsOk =
+      waitUntil === "commit"
+        ? st.rs === "loading" || st.rs === "interactive" || st.rs === "complete"
+        : waitUntil === "load" || waitUntil === "networkidle"
+          ? st.rs === "complete"
+          : st.rs === "interactive" || st.rs === "complete";
+    if (!rsOk) return false;
+    const freshSlack = waitUntil === "commit" ? 20 : NAV_READY_FRESH_MS;
     if (
       requireFresh &&
       (typeof st.ageMs !== "number" ||
-        st.ageMs > elapsedMs - NAV_READY_FRESH_MS)
+        st.ageMs > elapsedMs - freshSlack)
     )
       return false;
     return true;

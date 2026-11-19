@@ -39,6 +39,7 @@ import {
   recommendedLabel,
 } from './askForm';
 import { OMP_UI_REQUEST_CATALOG } from './dialect';
+import { extractOmpControlPlaneArgs } from './dialect/wireParse';
 import { OmpHostToolsBridge, type HostMcpServerSpec, type HostToolCallOutcome } from './hostToolsBridge';
 import { ompAudit } from './identity';
 import type { OmpFrame, OmpTransport } from './rpcTransport';
@@ -54,14 +55,13 @@ import {
   autoResponseFor,
   defaultSingleTitle,
   frameBytes,
-  isRecord,
   singleValueResponse,
   str,
   unknownApproval,
 } from './ompWire';
 
 export interface OmpControlPlaneHost {
-  readonly kernel: Pick<TurnLifecycleKernel, 'ingest' | 'setStatus' | 'applyDecodeResult'>;
+  readonly kernel: Pick<TurnLifecycleKernel, 'applyIntent' | 'setStatus' | 'applyDecodeResult'>;
   readonly census?: DialectCensusTracker;
   readonly turnWatchdog: TurnWatchdog;
   readonly approvalMode: OmpApprovalMode;
@@ -103,7 +103,7 @@ export class OmpControlPlane {
       profile: host.questionProfile,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
-        this.host.kernel.ingest({
+        this.host.kernel.applyIntent({
           kind: 'permission.resolved',
           requestId: event.requestId,
           ...(event.optionId !== undefined ? { optionId: event.optionId } : {}),
@@ -175,7 +175,7 @@ export class OmpControlPlane {
       const message = str(frame.message);
       if (message) {
         if (str(frame.notifyType) === 'error') this.host.emitError('engine', message, 'omp-notify-error');
-        else this.host.kernel.ingest({ kind: 'system.notice', turnId: -1, text: message });
+        else this.host.kernel.applyIntent({ kind: 'system.notice', turnId: -1, text: message });
       }
       return;
     }
@@ -209,14 +209,14 @@ export class OmpControlPlane {
   withdrawPendingInputs(reason: QuestionSettleReason = 'cancel'): void {
     for (const [requestId] of this.pendingApprovals) {
       this.respondUi(requestId, { cancelled: true });
-      this.host.kernel.ingest({ kind: 'permission.resolved', requestId });
+      this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId });
     }
     this.questions.settleOpen(reason, { clearFlows: false });
     for (const [uiId, flow] of this.questions.flowsIterable()) {
       this.respondUi(uiId, { cancelled: true });
       for (let idx = 0; idx < flow.questions.length; idx += 1) {
         const requestId = `${uiId}#${idx}`;
-        this.host.kernel.ingest({
+        this.host.kernel.applyIntent({
           kind: 'permission.resolved',
           requestId,
           ...(this.questions.echo(requestId, SKIP_OPTION_ID) ?? {}),
@@ -225,7 +225,7 @@ export class OmpControlPlane {
     }
     for (const [requestId, pending] of this.pendingSingles) {
       this.respondUi(pending.uiId, { cancelled: true });
-      this.host.kernel.ingest({
+      this.host.kernel.applyIntent({
         kind: 'permission.resolved',
         requestId,
         ...(this.questions.echo(requestId, SKIP_OPTION_ID) ?? {}),
@@ -323,7 +323,7 @@ export class OmpControlPlane {
       canceled: false,
     };
     this.pendingHostCalls.set(callId, pending);
-    const args = isRecord(frame.arguments) ? frame.arguments : {};
+    const args = extractOmpControlPlaneArgs(frame);
     void this.executeHostCall(pending, args).catch((err: unknown) => {
       log.warn('engine.omp', 'host tool call failed', { toolName, detail: String(err) });
     });
@@ -397,7 +397,7 @@ export class OmpControlPlane {
 
   private withdrawRequest(requestId: string): void {
     if (this.pendingApprovals.delete(requestId)) {
-      this.host.kernel.ingest({ kind: 'permission.resolved', requestId });
+      this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId });
       this.host.turnWatchdog.resume();
       return;
     }
@@ -406,7 +406,7 @@ export class OmpControlPlane {
       this.questions.dropStep(requestId);
       this.questions.deleteFlow(step.flowId);
       this.questions.settle(requestId, 'cancelled', { skipOptionId: SKIP_OPTION_ID });
-      this.host.kernel.ingest({
+      this.host.kernel.applyIntent({
         kind: 'permission.resolved',
         requestId,
         ...(this.questions.echo(requestId, SKIP_OPTION_ID) ?? {}),
@@ -419,7 +419,7 @@ export class OmpControlPlane {
         settleOutcome: 'cancelled',
         skipOptionId: SKIP_OPTION_ID,
         emitResolved: (settled, echo) => {
-          this.host.kernel.ingest({ kind: 'permission.resolved', requestId: settled.requestId, ...(echo ?? {}) });
+          this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId: settled.requestId, ...(echo ?? {}) });
         },
       });
       this.host.turnWatchdog.resume();
@@ -429,7 +429,7 @@ export class OmpControlPlane {
     if (single) {
       this.pendingSingles.delete(requestId);
       this.questions.settle(requestId, 'cancelled', { skipOptionId: SKIP_OPTION_ID });
-      this.host.kernel.ingest({
+      this.host.kernel.applyIntent({
         kind: 'permission.resolved',
         requestId,
         ...(this.questions.echo(requestId, SKIP_OPTION_ID) ?? {}),
@@ -455,7 +455,7 @@ export class OmpControlPlane {
     this.host.turnWatchdog.pause();
     const turnId = this.host.getTurnId();
     const body = approvalBody(descriptor);
-    this.host.kernel.ingest({
+    this.host.kernel.applyIntent({
       kind: 'permission.request',
       turnId,
       requestId: id,
@@ -488,7 +488,7 @@ export class OmpControlPlane {
         ompAudit('protocol-mismatch', 'permission-option-unmapped', { requestId, optionId: selected });
       }
     }
-    this.host.kernel.ingest({ kind: 'permission.resolved', requestId, optionId: selected, note });
+    this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId, optionId: selected, note });
     if (this.host.hasActiveTurn()) this.host.kernel.setStatus('running');
   }
 
@@ -577,7 +577,7 @@ export class OmpControlPlane {
         return;
       }
       const { echo } = this.questions.recordAnswer(requestId, { selected: [] }, 'answered', SKIP_OPTION_ID);
-      this.host.kernel.ingest({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
+      this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
       if (flow.questions.length > idx + 1) this.surfaceAskStep(flow, idx + 1);
       else this.finishAskFlow(flow);
       return;
@@ -588,7 +588,7 @@ export class OmpControlPlane {
       this.questions.dropStep(requestId);
       this.questions.deleteFlow(flow.uiId);
       this.respondUi(flow.uiId, { cancelled: true });
-      this.host.kernel.ingest({ kind: 'permission.resolved', requestId });
+      this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId });
       this.settleOpenQuestions('cancel');
       if (this.host.hasActiveTurn()) this.host.kernel.setStatus('running');
       return;
@@ -609,7 +609,7 @@ export class OmpControlPlane {
       'answered',
       SKIP_OPTION_ID,
     );
-    this.host.kernel.ingest({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
+    this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
 
     if (idx + 1 < flow.questions.length) {
       this.surfaceAskStep(flow, idx + 1);
@@ -716,7 +716,7 @@ export class OmpControlPlane {
             ...(noteText === undefined ? {} : { note: noteText }),
           }
         : this.questions.echo(requestId, SKIP_OPTION_ID);
-    this.host.kernel.ingest({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
+    this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
     if (this.host.hasActiveTurn()) this.host.kernel.setStatus('running');
   }
 

@@ -1,14 +1,14 @@
 {
   "version": 1,
-  "generatedAt": "2026-11-17T21:21:00.227Z",
+  "generatedAt": "2026-11-18T07:04:58.415Z",
   "recordEngineIdFiles": [
     "src/main/engine/ir/backgroundShadowParity.test.ts",
     "src/main/engine/plugins/index.ts",
+    "src/shared/domain/engine.ts",
     "src/shared/engineCapabilities.ts",
     "src/shared/engineCertification.ts",
     "src/shared/engineTiers.ts",
     "src/shared/engines/index.ts",
-    "src/shared/types.ts",
     "test/engineCapability.rules.ts",
     "test/engineParity.matrix.ts",
     "test/engineParity.test.ts",

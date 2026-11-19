@@ -713,7 +713,7 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
     );
     const text = container.textContent ?? '';
     expect(text).toContain('Worked'); // 同回合其余过程块照常折叠
-    expect(text).toContain('in background'); // 后台行没有被藏进组/Worked for
+    expect(container.querySelector('[data-badge="shell-bg"]')).toBeTruthy(); // 后台行没有被藏进组/Worked for
   });
 
   it('带图工具入组并随行折叠：折叠态不露缩略图，展开组 + 展开该行才渲染', async () => {

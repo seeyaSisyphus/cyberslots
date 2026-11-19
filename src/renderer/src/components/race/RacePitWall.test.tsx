@@ -11,15 +11,21 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { RaceGroup, RaceStage } from '@shared/race';
-import type { UnifiedMessage } from '@shared/types';
-
-import RacePitWall, {
+import {
   preJudgeVisible,
   raceLatestActivity,
   racePitRolesForStage,
   raceRoleActive,
   raceRoleFinished,
-} from './RacePitWall';
+} from '@shared/raceRoleState';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import type { UnifiedMessage } from '@shared/types';
+import {
+  makeTestRaceViewModel,
+  type MakeTestRaceViewModelOptions,
+} from '../../../../../test/raceViewModelFixture';
+
+import RacePitWall from './RacePitWall';
 import { useChatStore } from '../../store/chatStore';
 
 function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
@@ -46,6 +52,28 @@ function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
     updatedAt: 1,
     ...overrides,
   };
+}
+
+function makeRaceVm(
+  overrides: Partial<RaceGroup> = {},
+  options: MakeTestRaceViewModelOptions = {},
+): RaceViewModel {
+  return makeTestRaceViewModel(
+    {
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5' },
+        racerB: { engine: 'kimi', modelId: 'k3' },
+        racerC: { engine: 'opencode', modelId: 'sonnet' },
+        judge: { engine: 'codex', modelId: 'gpt-5' },
+        builder: { engine: 'codex', modelId: 'gpt-5' },
+        auditor: { engine: 'omp', modelId: 'deepseek' },
+        preJudge: { engine: 'kimi', modelId: 'k3' },
+      },
+      ...overrides,
+    },
+    {},
+    options,
+  );
 }
 
 describe('RacePitWall · racePitRolesForStage', () => {
@@ -171,11 +199,14 @@ describe('RacePitWall · 后台挂起等 drain 运行态', () => {
   });
 
   it('★ 会话回 idle 但处于 bgDrainSessions / 实时后台任务计数时，芯片保持「运行中」不误显示「已停止」', async () => {
-    const race = makeRace({
-      stage: 'building',
-      sessions: { builder: 'sBuild', auditor: 'sAudit' },
-      bgDrainSessions: ['sBuild'],
-    });
+    const race = makeRaceVm(
+      {
+        stage: 'building',
+        sessions: { builder: 'sBuild', auditor: 'sAudit' },
+        bgDrainSessions: ['sBuild'],
+      },
+      { sessionStatuses: { builder: 'idle', auditor: 'idle' } },
+    );
     useChatStore.setState({
       sessions: [
         { id: 'sBuild', engine: 'kimi', title: 'builder', cwd: 'C:/work', chatMode: 'work', modelId: 'k3', permissionMode: 'default', planMode: false, status: 'idle', createdAt: 1, updatedAt: 1, pinned: false },
@@ -202,14 +233,181 @@ describe('RacePitWall · 后台挂起等 drain 运行态', () => {
     expect(builderChip?.textContent).not.toContain('已停止');
 
     // error 状态不被后台挂起掩盖：退回「已停止」
+    const erroredRace = makeRaceVm(
+      {
+        stage: 'building',
+        sessions: { builder: 'sBuild', auditor: 'sAudit' },
+        bgDrainSessions: ['sBuild'],
+      },
+      { sessionStatuses: { builder: 'error', auditor: 'idle' } },
+    );
     await act(async () => {
-      useChatStore.setState((s) => ({
-        sessions: s.sessions.map((m) => (m.id === 'sBuild' ? { ...m, status: 'error' as const } : m)),
-      }));
-      root.render(<RacePitWall race={race} stage="building" live />);
+      root.render(<RacePitWall race={erroredRace} stage="building" live />);
     });
     const builderChipError = [...container.querySelectorAll('button.race-pit-chip')].find((b) => b.textContent?.includes('执行者'));
     expect(builderChipError?.className).not.toContain('race-pit-chip--running');
     expect(builderChipError?.textContent).toContain('已停止');
+  });
+
+  it('interrupted=true 时 closed/idle 收敛为「已停止」，但真在飞（running）保持「进行中」', async () => {
+    const runningRace = makeRaceVm(
+      {
+        stage: 'building',
+        interrupted: true,
+        sessions: { builder: 'sBuild', auditor: 'sAudit' },
+      },
+      { sessionStatuses: { builder: 'running' } },
+    );
+    useChatStore.setState({
+      sessions: [
+        { id: 'sBuild', engine: 'kimi', title: 'builder', cwd: 'C:/work', chatMode: 'work', modelId: 'k3', permissionMode: 'default', planMode: false, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
+      ],
+      ui: {
+        sBuild: { hydrated: true, messages: [], models: { current: 'k3', available: ['k3'] }, modes: { current: 'default', available: ['default'], planMode: false }, commands: [] },
+      },
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(<RacePitWall race={runningRace} stage="building" live />);
+    });
+    const runningChip = [...container.querySelectorAll('button.race-pit-chip')].find((b) => b.textContent?.includes('执行者'));
+    expect(runningChip?.className).toContain('race-pit-chip--running');
+    expect(runningChip?.textContent).toContain('进行中');
+
+    const closedRace = makeRaceVm(
+      {
+        stage: 'building',
+        interrupted: true,
+        sessions: { builder: 'sBuild', auditor: 'sAudit' },
+      },
+      { sessionStatuses: { builder: 'closed' } },
+    );
+    await act(async () => {
+      root.render(<RacePitWall race={closedRace} stage="building" live />);
+    });
+    const closedChip = [...container.querySelectorAll('button.race-pit-chip')].find((b) => b.textContent?.includes('执行者'));
+    expect(closedChip?.className).not.toContain('race-pit-chip--running');
+    expect(closedChip?.textContent).toContain('已停止');
+  });
+
+  it('执行⇄审计闭环细分展示：二审中执行者显「待审阅」（无冲线旗）、审计显「复审中」；修复回环显「修复中 / 待复审」', async () => {
+    const setupSessions = (builderStatus: 'idle' | 'running', auditorStatus: 'idle' | 'running') => {
+      useChatStore.setState({
+        sessions: [
+          { id: 'sBuild', engine: 'codex', title: 'builder', cwd: 'C:/work', chatMode: 'work', modelId: 'gpt-5', permissionMode: 'default', planMode: false, status: builderStatus, createdAt: 1, updatedAt: 1, pinned: false },
+          { id: 'sAudit', engine: 'omp', title: 'auditor', cwd: 'C:/work', chatMode: 'work', modelId: 'deepseek', permissionMode: 'default', planMode: false, status: auditorStatus, createdAt: 1, updatedAt: 1, pinned: false },
+        ],
+        ui: {
+          sBuild: { hydrated: true, messages: [] },
+          sAudit: { hydrated: true, messages: [] },
+        },
+      } as never);
+    };
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    // 1. 修复回环（repairing, repairRound=1, 保留一审 FAIL）
+    setupSessions('running', 'idle');
+    await act(async () => {
+      root.render(
+        <RacePitWall
+          race={makeRaceVm(
+            {
+              stage: 'repairing',
+              repairRound: 1,
+              audit: { passed: false, issues: ['历史问题'] },
+              sessions: { builder: 'sBuild', auditor: 'sAudit' },
+            },
+            { sessionStatuses: { builder: 'running', auditor: 'idle' } },
+          )}
+          stage="repairing"
+          live
+        />,
+      );
+    });
+    const chipsRepair = [...container.querySelectorAll('button.race-pit-chip')];
+    const bldRepair = chipsRepair.find((b) => b.textContent?.includes('执行者'));
+    const audRepair = chipsRepair.find((b) => b.textContent?.includes('审计'));
+    expect(bldRepair?.textContent).toContain('修复中');
+    expect(bldRepair?.className).toContain('race-pit-chip--running');
+    expect(audRepair?.textContent).toContain('待复审');
+    expect(audRepair?.textContent).not.toContain('已停止');
+    expect(audRepair?.textContent).not.toContain('已冲线');
+    expect(container.querySelectorAll('svg line[stroke="currentColor"]').length).toBe(0);
+
+    // 2. 二次审计（auditing, repairRound=1 首轮复审起, 保留一审 FAIL）
+    setupSessions('idle', 'running');
+    await act(async () => {
+      root.render(
+        <RacePitWall
+          race={makeRaceVm(
+            {
+              stage: 'auditing',
+              repairRound: 1,
+              audit: { passed: false, issues: ['历史问题'] },
+              sessions: { builder: 'sBuild', auditor: 'sAudit' },
+            },
+            { sessionStatuses: { builder: 'idle', auditor: 'running' } },
+          )}
+          stage="auditing"
+          live
+        />,
+      );
+    });
+    const chipsAudit2 = [...container.querySelectorAll('button.race-pit-chip')];
+    const bldAudit2 = chipsAudit2.find((b) => b.textContent?.includes('执行者'));
+    const audAudit2 = chipsAudit2.find((b) => b.textContent?.includes('审计'));
+    expect(bldAudit2?.textContent).toContain('待审阅');
+    expect(bldAudit2?.textContent).not.toContain('已冲线');
+    expect(audAudit2?.textContent).toContain('复审中');
+    expect(audAudit2?.className).toContain('race-pit-chip--running');
+    expect(container.querySelectorAll('svg line[stroke="currentColor"]').length).toBe(0);
+
+    // 3. 无会话等待窗口（一审显「等待中」、二审换引擎重建前显「待复审」）与二审 preparingRoles 窗口：绝不谎报「已停止」
+    setupSessions('idle', 'idle');
+    await act(async () => {
+      root.render(
+        <RacePitWall
+          race={makeRaceVm(
+            { stage: 'auditing', repairRound: 0, sessions: { builder: 'sBuild' } },
+            { sessionStatuses: { builder: 'idle' } },
+          )}
+          stage="auditing"
+          live
+        />,
+      );
+    });
+    const audNoSessFirst = [...container.querySelectorAll('button.race-pit-chip')].find((b) => b.textContent?.includes('审计'));
+    expect(audNoSessFirst?.textContent).toContain('等待中');
+    expect(audNoSessFirst?.textContent).not.toContain('已停止');
+
+    await act(async () => {
+      root.render(
+        <RacePitWall
+          race={makeRaceVm(
+            {
+              stage: 'auditing',
+              repairRound: 1,
+              preparingRoles: ['auditor'],
+              audit: { passed: false, issues: ['历史问题'] },
+              sessions: { builder: 'sBuild', auditor: 'sAudit' },
+            },
+            { sessionStatuses: { builder: 'idle', auditor: 'idle' } },
+          )}
+          stage="auditing"
+          live
+        />,
+      );
+    });
+    const audPrepSecond = [...container.querySelectorAll('button.race-pit-chip')].find((b) => b.textContent?.includes('审计'));
+    expect(audPrepSecond?.textContent).toContain('待复审');
+    expect(audPrepSecond?.textContent).not.toContain('已停止');
   });
 });

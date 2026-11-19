@@ -178,6 +178,7 @@ export const zh = {
   usageQuotaChecking: "额度查询中…",
   usageTrendShort: "使用趋势",
   usageNoChartData: "暂无数据",
+  quotaAccountsAvail: "{avail}/{total} 号可用",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -355,4 +356,5 @@ export const en: Record<keyof typeof zh, string> = {
   usageQuotaChecking: "Checking quota…",
   usageTrendShort: "Trend",
   usageNoChartData: "No data",
+  quotaAccountsAvail: "{avail}/{total} accounts available",
 };

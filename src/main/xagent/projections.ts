@@ -229,8 +229,9 @@ function mapStatusToBackgroundTaskStatus(status: XAgentTaskStatus): BackgroundTa
     case 'cancelled':
       return 'canceled';
     case 'failed':
-    case 'timed_out':
       return 'failed';
+    case 'timed_out':
+      return 'timed_out';
   }
 }
 
@@ -277,6 +278,7 @@ export function toHostBackgroundTask(task: XAgentTaskRecord, detail?: { progress
     ...(progressText ? { progressText } : {}),
     ...(lastEvent ? { lastEvent } : {}),
     ...(structuredDetail ? { detail: structuredDetail } : {}),
+    ...(task.status === 'timed_out' ? { timedOut: true } : {}),
     ...(task.error ? { error: task.error } : {}),
   };
 }

@@ -9,6 +9,7 @@ import { DEFAULT_FILTER, useChatStore } from './store/chatStore';
 import { useRaceStore } from './store/raceStore';
 import { useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import type { RaceGroup } from '@shared/race';
+import { makeTestRaceViewModel } from '../../../test/raceViewModelFixture';
 import { installGlobalShortcuts, orderedSessionIds } from './shortcuts';
 
 const meta = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
@@ -85,7 +86,7 @@ describe('快捷键会话导航 · 序列只含侧栏成员', () => {
       });
       useRaceStore.setState({
         races: {
-          r1: { id: 'r1', parentSessionId: 'race-host', stage: 'judging', updatedAt: 200 } as unknown as RaceGroup,
+          r1: makeTestRaceViewModel({ id: 'r1', parentSessionId: 'race-host', stage: 'judging', updatedAt: 200 } as Partial<RaceGroup>),
         },
       });
       // Projects 组：p-bg(bgRunning=0) > p-race(judging awaiting=1) > p-idle(idle=3)

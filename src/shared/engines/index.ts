@@ -96,3 +96,33 @@ export function engineEffortControl(engine: EngineId | string | undefined): Effo
 export function engineAcpEffortCatalog(engine: EngineId | string | undefined): 'antigravity' | undefined {
   return engineManifest(engine)?.acpEffortCatalog;
 }
+
+export function engineSupportsOverflowCompact(engine: EngineId | string | undefined): boolean {
+  return engineManifest(engine)?.overflowCompactSupported === true;
+}
+
+export type CatalogHydrationMode = 'remote-catalog' | 'shared-runtime' | 'cli-probe' | 'static';
+
+export function catalogHydrationMode(engine: EngineId | string | undefined): CatalogHydrationMode {
+  const m = engineManifest(engine);
+  if (!m) return 'static';
+  if (m.sharesOmpRuntimeCatalog) return 'shared-runtime';
+  if (m.usesPiProbeCatalog || m.usesAntigravityProbeCatalog || m.usesCatalogProvider) return 'cli-probe';
+  if (m.hydratesRemoteCatalog) return 'remote-catalog';
+  return 'static';
+}
+
+export type AccountPoolKind = 'antigravity' | 'none';
+
+export function accountPoolKind(engine: EngineId | string | undefined): AccountPoolKind {
+  return engineManifest(engine)?.antigravityAccountPool === true ? 'antigravity' : 'none';
+}
+
+export type LocalArtifactScheme = 'kap-attachment' | 'pdf-inline' | 'file-path';
+
+export function localArtifactScheme(engine: EngineId | string | undefined): LocalArtifactScheme {
+  const ch = engineManifest(engine)?.documentChannel;
+  if (ch === 'kimiKap') return 'kap-attachment';
+  if (ch === 'opencodePdf') return 'pdf-inline';
+  return 'file-path';
+}

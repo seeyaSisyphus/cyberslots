@@ -5,7 +5,8 @@
 import type { GoalInfo } from '@shared/types';
 import { RetryKernelController, type RetryKernelProfile } from '../ir';
 
-import { asRecord, type KapAuditSummary, type KapLeafLogger } from './kapCommon';
+import type { KapAuditSummary, KapLeafLogger } from './kapCommon';
+import { kapRecord } from './dialect/wireParse';
 import type {
   KapConvAgentState,
   KapStoredTurn,
@@ -163,7 +164,7 @@ export function safeJsonKey(value: unknown): string {
 
 /** 兼容 camelCase（内部/2.5）与 snake_case（2.6 Conversation v1）。 */
 export function normalizeStepUsage(value: unknown): StepUsage | undefined {
-  const raw = asRecord(value);
+  const raw = kapRecord(value);
   if (!raw) return undefined;
   return {
     inputOther: Math.max(0, numOf(raw.inputOther ?? raw.input_other) ?? 0),

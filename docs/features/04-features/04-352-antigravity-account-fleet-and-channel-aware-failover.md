@@ -90,7 +90,7 @@
 
 ### 7.4 双端加号菜单
 
-- **桌面**（`Composer.tsx` / `ComposerBars.tsx` / `composer/AntigravityAccountMenu.tsx`）：`+` 菜单新增「切换账号」行（仅多账号平台显示，右侧显示当前账号号），点击进入账号子菜单 —— 当前槽打勾并锁定、Pro/免费徽标、各通道最低额度摘要、刷新额度按钮、忙碌横幅；每行点击调 `window.cyberslots.sessionSwitchAntigravityAccount(sessionId, slot)`，成功后清空本会话可用模型、按新槽 `loadAntigravityCatalog(false, slot)`、Toast 提示并关闭菜单。单账号平台整行不渲染。
+- **桌面**（`Composer.tsx` / `ComposerBars.tsx` / `composer/AntigravityAccountMenu.tsx`）：`+` 菜单新增「切换账号」行（仅多账号平台显示，右侧显示当前账号号），点击进入账号子菜单 —— 当前槽打勾并锁定、首行「账号 N + 账号 ID（略去 `@gmail.com`）」、次行各通道剩余额度芯片（三档着色，见 §9）、刷新额度按钮、忙碌横幅；每行点击调 `window.cyberslots.sessionSwitchAntigravityAccount(sessionId, slot)`，成功后清空本会话可用模型、按新槽 `loadAntigravityCatalog(false, slot)`、Toast 提示并关闭菜单。单账号平台整行不渲染。
 - **手机**（`SessionComposerFooter.tsx` / `MobileAntigravitySessionSwitch.tsx`）：`+` 菜单内嵌「切换账号」行 + `SelectSheet`（≥7 项可搜索），当前槽显示为触发器；忙碌时轻触反馈并 Toast「当前回合进行中，请等待结束或停止后再切换账号」；成功后 `upsertSession` 更新摘要、异步重拉 `session.getRuntime` 刷新模型列表。
 - **i18n**：桌面 `src/renderer/src/i18n/domains/antigravity.ts` 与手机 `mobile/src/i18n/{types,zh,en}.ts` 新增 `antigravitySessionSwitch*` 11 键（菜单 / 标题 / 说明 / 忙碌 / 返回 / 成功 / 失败 / 缺 Pro / 缺通道 / Pro / 免费 / 无可用账号）。
 
@@ -131,3 +131,157 @@
 2. **缺 Pro 禁选**：用一个已坐实免费版的账号 + `hydrogen` / `claude` 等 Pro 模型打开菜单 → 该账号显示「当前模型需要 Pro 会员」且不可选；仅缺具体通道时显示「当前账号缺少该模型通道权限」。
 3. **掉级自动换号**：开启设置里的自动切号，Pro 账号掉级后用 Pro 模型提问 → 首包前自动切到可用 Pro 账号并提示（全部无 Pro 时明确提示换模型或换账号），用户消息不重复发送。
 4. **失效槽位迁移**：移除或退出当前对话绑定的账号后重启应用 / 直接提问 → 会话自动迁到可用账号并带本地上下文继续，被删槽目录不被重建。
+
+## 8. 2026-11-18 追加：独占模型账号退号后的迁槽回落 · 启动途中切模型不回弹 · 种子分叉不再被死运行时堵死
+
+> 2026-11-18 落地。用户报「账号 8 独占模型，账号 8 会员到期了，我退出了账号 8，然后对话就卡住，非要说什么模型不存在，切了模型又自动切回去了，好几个对话报错」。§7.6 的失效槽位自动迁移**只换了槽、没校验目标槽的模型权限**：该账号是唯一下发 `gemini-4-carbon` / `gemini-pro-orchestrator`（`Orchestrator (Carbon)`）的号，退号（登出 + 移除）后 30 余条会话被批量迁到 `slot 1 / 3`，`meta.modelId` 原样保留独占模型 —— 每次点开 / 发送 / 创建分支都冷启动 14–21 秒后撞 `Unknown model ID: gemini-pro-orchestrator`；在启动窗口内点选新模型又被旧启动失败原样抛回渲染层，UI 把 `prevModel` 回滚，呈现「切了又自动切回去」。
+
+### 8.1 判据：功能设计遗漏（三处）+ 台账卫生
+
+1. **迁槽只规划了「换槽 + 本地上下文种子」** —— 漏了「模型权限随账号走」这一维：目标槽目录明确不含原模型时既无回落也无告知，会话永久绑在一个跑不起来的模型上（实测 13 条未归档历史会话仍挂 `gemini-4-carbon` / `gemini-pro-orchestrator`）。同一判据也漏了运行期「全池都不支持该模型」的出口：`findFailover` 返回 `model-unavailable` 后只写一条「请切换到 Pro 账号或更换可用模型」，既不回落到本槽可用模型，也不熔断，每点开一次就重跑 15 秒并再刷一条同样的报错。
+2. **模型切换只规划了「适配器已在跑」一个时钟** —— `setModel` 记下 `desiredModel` 后无条件 `await s.starting`，而 `startRuntimeInner` 全程不看 `desiredModel`，仍拿旧模型撞墙；旧模型启动失败的错误原样抛回 `session:set-model`，渲染层 `catch` 把 UI 与 `meta.modelId` 一起回滚成 `prevModel`。属「切换模型时序只规划单一时钟」的设计遗漏。
+3. **分叉只规划了「需要活运行时分叉」** —— `fork()` 开头无条件 `ensureRuntime(src)`，但 Antigravity `sessions.fork === false`、只走文本种子，源模型一死分支也一起死（连跨引擎分叉都得先绕过它）。
+4. **台账卫生** —— `removeSlot` / `logout` 不清理该槽的 `catalog-cache.json` 条目（删号后目录缓存永久残留）；批量迁槽对冷会话逐个 `close()` + `evict()` + `persistMetasNow()`，实测串行 63 秒阻塞主进程，期间还触发多条 `prompt mark snapshot timed out`。
+
+### 8.2 目录真源回落（`src/main/engine/antigravity/antigravityCatalog.ts`）
+
+- **新增纯函数**：`antigravityCatalogKeyForSlot(cliPath, slot)`（统一 `<cliIdentity>#account-<N>` 键，选号 / 会话 / 账号池共用）、`antigravityCatalogSupportsModel(key, modelId)` 返回 `yes` / `no` / `unknown`（**目录为空或键未知一律 `unknown`，绝不猜**）、`forgetAntigravityCatalog` 与 `pruneAntigravityCatalogSlots(cliPath, validSlots)`（删号后清缓存并同步落盘）。
+- **回落挑选**：`pickAntigravityFallbackModel` —— 先排除当前模型与已标记不可用的 slug，再按「同模型族（`claude` / `gemini` / `gpt`）优先 → 模型名分词前缀与重叠度 → 目录原始序」排序，命中 `engineDefaults[engine].modelId` 时优先采信；挑中后若原思考档不在新模型 `efforts` 内，回落为该模型的 `defaultEffort` 或首档。`resolveAntigravitySlotModelFallback` 是会话层的唯一入口：**仅在目标槽目录明确 `no`、或该槽 / 模型已被标记不可用时**才回落，返回 `fromModelId` / `toModelId` / `toEffort` / `available`；目录未知时不回落（宁可不猜，也不误降级）。
+- **选号复用**：`src/main/providers/antigravity/accountFailover.ts` 的 `pickUsableAntigravitySlot` 与 `evaluateAntigravityFailover` 改调上述两个函数，不再自己拼 `#account-` 键与目录比对。
+
+### 8.3 迁槽统一提交与公告（`src/main/engine/session/sessionRuntimeLifecycle.ts`）
+
+- **单一提交路径**：`maybeFallbackAntigravityModel(s, targetSlot)`（用户正在切换模型时让位，不覆盖 `desiredModel`）+ `commitAntigravitySlotMigration` 把「写 `antigravityAccountSlot` / 清 `engineSessionId`·`engineSessionCwd`·`towerRetainFromEngineSessionId` / 清 `modelFailureCount` 与运行时模型快照 / 落盘 / 推 `session.meta` 与 `models.update` / 系统公告」收成一条路径，三条自动入路（启动前 `reconcileAntigravitySlotBeforeStart`、运行期 `onSlotInvalidated` → `reconcileInvalidatedAntigravitySlot`、启动期 `reconcileUnavailableAntigravitySlots`）共用；手动切号另走前置校验（目标槽 `isSlotModelUnavailable` 为真即明确拒绝并提示换模型 / 换号），不做静默回落。
+- **公告口径**：迁槽且回落时写「账号 N 已移除 / 已退出登录 / 已不可用，已自动将该会话迁移到账号 M；因原模型 X 不可用，已自动回退为 Y，并携带本地上下文继续」；无回落时保持原文案。启动期扫描在 §7.6 基础上补上「槽 2+ 不可用（`isSlotUsable` 为假）」这一判据。
+- **全池无该模型的出口**：`healAntigravityUnavailableAccount` 在 `findFailover` 明确返回 `reason: 'model-unavailable'` 且本槽目录有候选时，回落到目录模型 + 校正思考档并重试一次（公告「所有可用账号均不支持模型 X，已自动回退为 Y 并继续」）；目录未知或无候选时递增 `modelFailureCount`，`warmUp` 以 `limit = supportsModelNotFoundHeal ? 2 : 1` 熔断（Antigravity 为 1），不再每次点开会话都空跑 15 秒刷同一条错。**不变量不变**：只要备用槽可能支持原模型，先切号保模型，确认全池不支持才回落。
+- **冷会话批量迁槽瘦身**：`migrateInvalidAntigravitySessions` 对「已 `closed`、无适配器、无在途启动、无挂起工作」的冷会话跳过 `close()` 与逐条 `persistMetasNow()`（改循环末统一一次落盘），非原常驻会话迁完异步 `evict`，退号不再串行阻塞主进程。
+
+### 8.4 启动途中切模型以用户意图为唯一真源（`sessionRuntimeLifecycle.ts` / `sessionSubagentCoordinator.ts` / `modelHeal.ts`）
+
+- **启动器接管 `desiredModel`**：`startRuntimeInner` 在入口与「建适配器之前」两次把 `s.meta.modelId` 对齐到 `s.desiredModel`（`desiredSwitchBudget = 2`，并清该模型的失败计数）；`catch` 内 `adoptDesiredRetry()` **优先于** `healUnavailableModel` / 账号切号：只要本次失败属启动期模型不可用且用户已在途中选了别的模型，就换新模型重跑，不再拿旧模型去跑 failover，也不把旧模型错误当成新选择的失败。
+- **`setModel` 不再回滚正确选择**：单调 `desiredModelTokens` 让被后续选择取代的在途调用静默退出（`superseded()` 后不写 `meta`、不广播、不抛错）；`await s.starting` 抛错时，若「`!s.adapter` 且 `s.meta.modelId` 从未切到目标模型」判为**旧启动失败**，按离线切模型落盘 + 刷 `runtimeSnaps` + 推 `session.meta` + 同步上下文窗口，不抛错；只有真正切失败才回滚 `prevModel` 并落盘。
+- **统一判据**：`src/main/engine/modelHeal.ts` 新增 `isStartupModelUnavailableError(supportsModelNotFoundHeal, engine, err)`，同时覆盖 omp 的 `Model "<slug>" not found` 与 Antigravity 的 `antigravity-model-unavailable`（`isAntigravityModelUnavailableError`），供启动器与协调器共用。
+
+### 8.5 分支不再被死运行时堵死（`sessionSwitchCoordinator.ts` / `plugins/types.ts` / `plugins/codex.plugin.ts` / `SessionManager.ts`）
+
+- **能力位**：`EngineDescriptor` 新增 `usesRuntimeForkSource`（codex 的惰性分叉采集 `forkSource` 时为真），`SessionManager` 注入 `supportsRuntimeFork = capability.fork.state === 'native' || usesRuntimeForkSource`。
+- **`fork()` 行为**：仅在「源不忙且 `supportsRuntimeFork` 为真」时才 `ensureRuntime(src)`；Antigravity 等「文本种子 / 文件分叉」引擎**不为采集源冷唤醒**。即使真唤醒了，`ensureRuntime` 抛错也只记 warn 并降级 `seedOnly = true`，分支照常创建（不再连带失败）。
+- **分支模型与窗口**：继承槽若明确不支持源模型，按 `resolveAntigravitySlotModelFallback` 回落 `modelId` / `effort`，并按新模型解析上下文窗口（`resolveModelContextWindow` → fork 窗口 → 源窗口），分支首条系统公告写明「账号 N 不支持原模型 X，分支已自动切换为 Y」。
+
+### 8.6 关键文件
+
+`src/main/engine/antigravity/antigravityCatalog.ts`、`src/main/engine/modelHeal.ts`、`src/main/engine/plugins/{types,codex.plugin}.ts`、`src/main/engine/session/{sessionRuntimeLifecycle,sessionSubagentCoordinator,sessionSwitchCoordinator}.ts`、`src/main/engine/SessionManager.ts`、`src/main/providers/antigravity/{accountFailover,accountPool}.ts`、`src/main/engine/antigravity/antigravityCatalog.test.ts`、`src/main/providers/antigravity/accountPool.test.ts`、`src/main/engine/SessionManager.{setModel,antigravity,antigravityHardening,codexFork}.test.ts`。
+
+### 8.7 验证
+
+- **定向单测**：`npx vitest run src/main/engine/antigravity/antigravityCatalog.test.ts src/main/providers/antigravity/accountPool.test.ts src/main/engine/SessionManager.setModel.test.ts src/main/engine/SessionManager.antigravity.test.ts src/main/engine/SessionManager.antigravityHardening.test.ts src/main/engine/SessionManager.codexFork.test.ts` —— **6 文件 / 131 例全绿**（收尾复跑）；本轮全组回归（含 `antigravity/`、`session/`、`test/xagentAntigravityFailover`、`test/snapshot/antigravity.replay` 等）当时为 **59 文件 / 647 例全绿**。
+- **覆盖锚点**：目录回落优先序与同族相似度（`Orchestrator (Carbon)` → `Orchestrator (G1 Pro)`、`claude-sonnet-4-6` → `claude-sonnet-5-5`）、`unknown` 不回落、`forgetAntigravityCatalog` / 启动修剪落盘、`removeSlot` / `logout` 清目录缓存、迁槽同时回落模型并校正思考档、全池不支持时回落重试、无目录时 `warmUp` 熔断、启动竞态下 `setModel` 接管新模型不回滚（两条）、`fork` 期间 `ensureRuntime` 失败降级种子、Antigravity fork 不唤醒源会话且按目标槽目录回落。
+- **静态门禁**：`npm run typecheck` 四段 + 全链静态守卫通过；定向 `oxlint` 124 文件 0 错误。按契约 417 **未跑全量**（`npm run test:full` 未执行）。
+
+### 8.8 待用户实测
+
+1. **退号后旧会话自动收敛**：移除 / 退出绑定独占模型的账号后，打开仍挂该模型的历史会话并直接提问 → 会话自动迁到可用账号、模型自动回落为当前槽可用模型，历史里出现「因原模型 X 不可用，已自动回退为 Y」公告，可直接续聊，不再卡 15 秒报 `Unknown model ID`。
+2. **启动途中切模型不回弹**：点开会触发冷启动的 Antigravity 会话，在启动未就绪期间立刻下拉换模型 → 选择器稳定停在新模型、不会自动弹回旧模型，也不弹旧模型的启动错误。
+3. **分支逃生**：对任意挂失效模型的 Antigravity 历史会话点「创建分支」→ 不再等待源运行时唤醒，分支创建成功且模型为当前槽可用模型（必要时附切换公告）。
+
+### 8.9 行为口诀
+
+**「换槽必查目标目录，未知不猜；用户新选的模型不许被旧启动打回；种子分叉不叫醒死运行时」**。
+
+## 9. 2026-11-18 追加：桌面端手动切号子菜单排版收口（额度独立成行 · 身份行去域名后缀）
+
+> 2026-11-18 落地。桌面端 `+` →「切换账号」子菜单从「单行挤满」改为**双行结构**：首行只放身份（槽位号 + 账号 ID），次行专门放各通道剩余额度或不可用原因；浮层同步加宽到 340px，终结「额度显示不全」。
+
+### 9.1 判据：功能设计遗漏
+
+1. **额度没有独立行位** —— §7.4 的行规划是「账号 N + 邮箱 + 通道额度摘要」拼在**同一条** `truncate` 副标题（`email · Claude 100% · Gemini 100%`），288px（`w-72`）内三通道永远放不下，实机停在 `Claude 100…`；额度真源 `antigravityAccountQuotaSummary` 已被设置页账号卡与手机端切号面板消费（契约 566），桌面切号子菜单只把它当纯文本拼接，从未给过一行专属空间。
+2. **身份行被徽标挤占** —— Pro/免费徽标与「账号 N + 邮箱」同挤首行，本已最窄的一行再被切一刀；而徽标想表达的「该号能否用当前模型」在不可用场景已由 `disabledReason` 文案给出更准的信息。
+
+### 9.2 布局与取值口径（`src/renderer/src/components/composer/AntigravityAccountMenu.tsx`）
+
+- **浮层与滚动**：容器 `w-[340px] max-w-[calc(100vw-32px)]`（原 `w-72`）；列表区 `max-h-64 space-y-0.5 overflow-y-auto overscroll-contain scroll-quiet px-1`，行内边距 `py-2`。
+- **首行身份**：`formatAccountId()` **只**去掉 `@gmail.com` 后缀（大小写不敏感；非 gmail 域邮箱如 `a@example.com` 完整保留），账号 ID 以 `truncate text-[11px] text-ink-faint` 紧贴槽位号同行；右端仍是「✓ 当前使用」或切换中的 `BrandSpinner`。
+- **次行额度**：仅对可用账号渲染，按通道出芯片 —— 通道色点（`thirdParty` 琥珀 / `gemini` 蓝 / `argon` 紫）+ 共享短名 `q.label` + 百分比；百分比走共享真源 `antigravityQuotaTone` 三档着色（`>30%` 绿 / `11–30%` 黄 / `≤10%` 红），容器 `flex-wrap` + `tabular-nums`，折行而非省略；数值取该通道各窗口最小值 `min(5h, 7d)`，与后端「任一窗口归零即通道耗尽」的木桶判定同口径（契约 566）。
+- **优先级**：`disabledReason`（需要 Pro 会员 / 缺通道 / 受限 / 未登录 / 未验证）优先占次行文案位，额度行让位；`quotaSummary` 为空（尚未拉到 `/usage`）时次行不渲染，不展示残留缓存。
+- **徽标**：桌面行不再渲染 Pro/免费徽标（`antigravitySessionSwitchTierPro/Free` 仅手机端继续使用）。
+
+### 9.3 边界
+
+- 本次仅收口**桌面端切号子菜单**；设置页账号卡仍展示完整邮箱与 profile 标注（宽度充裕，无需省略域名），手机端 `MobileAntigravitySessionSwitch` 仍保持「徽标 + 通道额度」单行副标题（`SelectSheet` 窄行内滚动展示），双端形态差异属有意保留。
+- 不改任何额度查询与账号池逻辑，纯渲染层排版。
+
+### 9.4 验证
+
+- 定向单测：`npx vitest run src/renderer/src/components/Composer.addMenuAccount.test.tsx` —— **4 例全绿**；覆盖锚点：`账号 3` 行含去后缀账号 ID `pro.member`、不含 `@gmail.com`、含 `Claude`/`90%` 与 `Gemini`/`100%`、行内无独立 `Pro` 词；`账号 1` 的非 gmail 邮箱 `current-free@example.com` 原样保留。
+- `npx oxlint` 改动文件 0 warning / 0 error；`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0；按契约 417 **未跑全量**。
+
+### 9.5 待用户实测
+
+1. 桌面端打开一个 Antigravity 对话 → 输入框 `+` →「切换账号」：浮层宽度足以横排三通道芯片，账号 ID 紧跟「账号 N」且不带 `@gmail.com`，Pro/免费徽标已消失。
+2. 账号行次行完整显示 `Claude 100% · Gemini 100%` 一类通道额度（低额度时数字转黄 / 红），无 `…` 省略号；缺 Pro / 缺通道的账号次行显示不可用原因且整行置灰禁选。
+
+## 10. 2026-11-19 追加：额度新鲜度分层与切号秒开（24h 参考读数只展示 · 逐槽渐进推送 · 脏槽定向探测）
+
+> 2026-11-19 落地。用户报「现在用量里查额度，手动切号时显示额度太慢了，体验很差。怎么权衡」，在「展示更激进（多缓存）」与「探测更克制（少查询）」之间选 **A+B 结合**：展示层给 24 小时内历史读数打参考标并秒先出，探测层只在脏槽 / 跨重置窗时短周期重查，同时把「整轮阻塞」拆成「逐槽推送 + 单槽刷新」。
+
+### 10.1 判据：功能设计遗漏（四处）
+
+1. **只有「实时 / 空白」两态** —— `resolveSnapshotQuotas()` 之前只吐 ≤30m 的 `quota`（且 `resolveSnapshotQuota` 旧实现仅在 `refreshing === true` 时才肯吐旧值），超过 30 分钟的 24h 内读数被直接抹平：打开用量页 / 切号菜单必须从零等串行 `agy -p /usage`（单号 6–8 秒，N 号 = N×8 秒），期间列表只有占位卡。
+2. **手动刷新阻塞整轮** —— `queryAll(force = true, wait = force)` 让「刷新」按钮的 IPC/RPC 必须等最后一个槽查完才返回整包快照，中途先查完的号在 UI 上看不到；手机端 60 秒 RPC 超时直接失败。
+3. **无差别 5 分钟全池重查** —— 未动用、未跨重置窗的干净槽也陪跑，既拖慢也放大「同 IP 连续拉起多账号 `/usage`」的特征。
+4. **双端菜单各自为政** —— 桌面 `useAntigravityMenuPool` 用局部 `useState` 挂在 `+` 菜单上，关掉即销毁、重开重新拉；手机端切号抽屉既无刷新入口也无刷新进度。
+
+### 10.2 三态与共享真源（`src/shared/antigravity.ts`）
+
+- **常量与读法**：`ANTIGRAVITY_QUOTA_TTL_MS = 30 分钟`（实时权威窗）、`ANTIGRAVITY_QUOTA_DISPLAY_MAX_MS = 24 小时`（展示上限）；`AntigravityAccountView.staleQuota` 携带「超出实时窗但仍在 24h 内」的参考读数；`antigravityDisplayQuota(account, now)` 是唯一取数入口，返回 `{ quota, stale }`（`stale` 由 `queriedAt` 年龄判定）。
+- **只展示不判定**：`antigravitySessionSwitchOptions()` 用 `display` 只做 UI 标注，`quota` 变量在 `stale` 时置空 → 不判「缺 Pro / 缺通道」、不锁死切号，另透出 `quotaQueriedAt` / `quotaStale`；`antigravityPoolQuotaSummary()` 同样只把参考读数用于展示，并以 `stale` + 最早 `queriedAt` 标注聚合来源。
+- **投影字段**：`OmpAccountQuota` 新增 `slot` / `refreshing` / `queriedAt` / `stale`；`AntigravityAccountPoolSnapshot.refreshingSlots`（显式在排队 / 执行中的槽）让「哪一行在转圈」有唯一真源。
+
+### 10.3 主进程：两态快照 + 非阻塞 + 脏槽调度（`accountQuotaCache.ts` / `accountPool.ts`）
+
+- **两态快照**：`resolveSnapshotQuotas()` 输出 `quota`（≤30m）或 `staleQuota`（≤24h），在缺 CLI / 未配置 / 已登出 / 受限 / 登录中 / 认证阻塞时一律不吐参考读数；`queriedAt` 领先本机时钟超过 `QUOTA_CLOCK_SKEW_MS`（5 分钟）视为不可信。
+- **非阻塞刷新**：`queryAll(force, wait, { prioritySlot })` 的 IPC / RPC 调用一律传 `wait = false`，立即返回当前快照并在后台串行推进；`refreshAll` 保留「启动瞬间已在途的同代 `fresh` 探测直接复用」与整体 deadline；`force` 请求若与在途批次撞车则并入 `queuedForce` 队列而不是并发新起进程。
+- **单槽刷新**：`refreshSlot(slot)` 把目标槽插进唯一串行探针队列（`runSerialProbe`；已在在途批次里则提升到队首），立即 `emitPoolUpdated()` 并返回快照；已在执行 / 已排队则幂等返回。
+- **脏槽定向探测**：`markSlotDirty(slot)`（`turn.ended` 任意终态 + 预热收尾调用）；`shouldAutoQuerySlot()` 决定是否重查 —— 干净且未跨 `resetsAt` 的槽 30 分钟长缓存（`CLEAN_AUTO_FRESH_MS`），脏槽 / 跨窗槽只受 60 秒防突发地板（`DIRTY_RETRY_MIN_MS`），失败重试仍受 `FAILURE_RETRY_THROTTLE_MS` 节流；`windowCrossedReset()` 以「旧读数里有窗口在采集之后、当前之前归零」判跨窗。
+- **优先级**：`sortProbeSlotsByPriority()` 按「`prioritySlot` → 非冷却 → 冷却」分组，组内「脏 / 跨窗」优先、再按槽位升序；`prioritySlot` 由调用方透传（桌面会话槽位、手机 `session.antigravityAccountSlot`）。
+
+### 10.4 跨端协议（IPC / RPC）
+
+- 桌面：`antigravity:accounts-get` 增第二参 `prioritySlot`；新增 `antigravity:account-refresh`（单槽）与推送事件 `antigravity:accounts-updated`（preload `onAntigravityAccountsUpdated`）；`src/main/index.ts` 用 `pool.onPoolUpdated` 同时 `webContents.send` 与 `remote.push`。
+- 手机：RPC `antigravity.accounts` 增 `prioritySlot` 且一律 `refresh` 非阻塞，新增 `antigravity.accountRefresh`；事件 `antigravity.accountsUpdated` 进入 `GLOBAL_IDEMPOTENT_METHODS`（断线重连幂等重放），`remoteStore` 收到且 `Array.isArray(p.accounts)` 时写入共享缓存。
+
+### 10.5 双端 UI 与共享缓存（`src/shared/antigravityPoolCache.ts`）
+
+- **共享缓存**：按桥接函数（桌面 `window.cyberslots.antigravityAccountsGet`、手机 `client.call`）分桶的 WeakMap，支持订阅与推送注册；用量页、悬浮小窗、设置账号卡、`+` 切号子菜单 / 手机用量 Tab / 账号设置 / 切号抽屉共用同一份快照，断开 / 切换设备时 `clearAntigravityPoolCache()`。
+- **参考标与单槽刷新**：卡片右上角「参考 · <时间>」（`data-account-stale` / `data-antigravity-stale` + `antigravityQuotaStaleHint` 悬浮说明），参考态卡片降饱和；每行可点 `RefreshCw` 单槽刷新（`aria-label` 本地化、转圈用 `BrandSpinner`），刷新中的行来自 `refreshingSlots` ∪ 本地 `pendingSlot`。
+- **非阻塞体验**：打开面板先渲染缓存 / 逐槽推送快照，`refreshing` 期间 1.5s 轮询仅作兜底；手动「全部刷新」不再等待整轮，按钮态由 `refreshing` 驱动。
+
+### 10.6 关键文件
+
+- `src/shared/antigravity.ts` / `src/shared/antigravityPoolCache.ts` / `src/shared/ipc.ts` / `src/shared/types.ts`
+- `src/main/providers/antigravity/{accountPool,accountQuotaCache}.ts` / `src/main/ipc.ts` / `src/main/index.ts` / `src/preload/index.ts`
+- `src/main/remote/{antigravityAccounts,rpcHandler,remoteSessionResume}.ts`
+- `src/renderer/src/components/{UsageQuota,UsageView,AntigravityAccountsCard}.tsx` / `src/renderer/src/components/composer/AntigravityAccountMenu.tsx` / `src/renderer/src/components/Composer.tsx`
+- `mobile/src/components/{UsageStatsTab,MobileAntigravitySessionSwitch,SelectSheet}.tsx` / `mobile/src/components/settings/AntigravityAccounts.tsx` / `mobile/src/store/remoteStore.ts`
+
+### 10.7 边界与非目标
+
+- 参考读数**永不**参与自动切号 / failover / 模型权限 / Pro 判定；30 分钟内实时值的口径与判定逻辑不变。
+- 探测并发仍为**单路串行**（不恢复多路并发），只改「查谁、什么时候查、查完怎么推」；不新增后台定时全池轮询。
+- 不改额度解析（`agy -p /usage` 解析）与 403 永久粘性熔断语义。
+
+### 10.8 验证
+
+- 定向 `npx vitest run` **15 文件 / 231 例全绿**（`src/shared/antigravity.test.ts`、`accountPool.test.ts`、`antigravityWarmup.test.ts`、`SessionManager.antigravity.test.ts`、`rpcHandler.antigravitySwitch.test.ts`、`remoteSessionResume.test.ts`、`UsageQuota.antigravity.test.tsx` 8、`UsageView.chart.test.tsx`、`Composer.addMenuAccount.test.tsx` 5、`AntigravityAccountsCard.test.tsx`、`SessionComposerFooter.antigravitySwitch.test.tsx` 4、`UsageStatsTab.antigravity.test.tsx` 13、`AntigravityAccounts.test.tsx`、`i18nParity.test.ts`、`i18nEnglishPurity.test.ts`）；提交后复跑其中 8 文件 156 例仍全绿。
+- 锚点：30m/24h 两态与时钟超前拒绝、`queryAll(false)` 冷启动 0 次 `/usage`、单槽刷新立返且只转该行、脏槽 60s 防抖与 30m 干净宽限、跨 `resetsAt` 触发、`prioritySlot` 排序、`stale` 不锁死切号、逐槽推送快照合并。
+- `npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0；`rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `verify:artifacts` 通过；本对话改动文件 `oxlint` 0 错误；按契约 417 **未跑全量**。
+
+### 10.9 待用户实测
+
+1. 打开桌面端用量页 / 悬浮小窗 / `+` 切号菜单：首屏应立刻出全部账号（历史读数带「参考 · <时间>」），随后逐槽原地刷新为实时值，不再一张张往外蹦。
+2. 点任一账号行的刷新按钮：只有该行转圈，其余行保持可读可点；点「全部刷新」不再整页卡住。
+3. 手机端用量页 / 设置账号 / 会话切号抽屉：下拉出现即见账号，刷新进度与桌面同步（经 `antigravity.accountsUpdated` 推送），单行刷新可用。
+
+### 10.10 行为口诀
+
+**「旧读数可以先看，但要标参考、也只作参考；手动刷新不等整轮，谁先查完谁先亮；干净号半小时不打扰，脏号才六十秒一问」**。

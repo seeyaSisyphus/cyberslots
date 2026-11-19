@@ -25,7 +25,7 @@ import { log } from '../../log/logger';
 import { newestNpmPackage } from '../npmGlobal';
 import { kimiSpawnEnv, resolveKimiCli } from './resolveKimi';
 import { kimiEffortDomain } from '@shared/kimiEfforts';
-import { asRecord } from './kapCommon';
+import { kapRecord, parseKapJsonRecord } from './dialect/wireParse';
 
 const READY_TIMEOUT_MS = 30_000;
 
@@ -91,7 +91,7 @@ function scanLiveInstance(home: string): { host: string; port: number; pid: numb
     for (const name of readdirSync(dir)) {
       if (!name.endsWith('.json')) continue;
       try {
-        const doc = JSON.parse(readFileSync(join(dir, name), 'utf8')) as Record<string, unknown>;
+        const doc = parseKapJsonRecord(readFileSync(join(dir, name), 'utf8'));
         const pid = Number(doc.pid ?? 0);
         const port = Number(doc.port ?? 0);
         if (pid > 0 && port > 0 && pidAlive(pid)) {
@@ -373,17 +373,17 @@ export class KapServerHost {
       } catch {
         return this.commitServerMeta(info, failedServerMeta(Date.now(), 'bad-json', res.status));
       }
-      const envelope = asRecord(body);
+      const envelope = kapRecord(body);
       const errorCode = typeof envelope?.code === 'number' ? envelope.code : undefined;
       if (!envelope || envelope.code !== 0) {
         return this.commitServerMeta(info, failedServerMeta(Date.now(), 'bad-json', res.status, errorCode));
       }
-      const data = asRecord(envelope.data);
+      const data = kapRecord(envelope.data);
       const meta: KapServerMeta = {
         ...(typeof data?.server_version === 'string' ? { serverVersion: data.server_version } : {}),
         ...(typeof data?.server_id === 'string' ? { serverId: data.server_id } : {}),
         ...(typeof data?.started_at === 'string' ? { startedAt: data.started_at } : {}),
-        capabilities: asRecord(data?.capabilities) ?? {},
+        capabilities: kapRecord(data?.capabilities) ?? {},
         fetchedAt: Date.now(),
       };
       return this.commitServerMeta(info, meta);
@@ -769,7 +769,7 @@ function explicitOrUndefined(home: string): string | undefined {
 /** 非 2xx 的 `/meta` 错误体可能带业务码；不是 JSON 就只留 HTTP 状态。 */
 async function readResponseErrorCode(res: { json: () => Promise<unknown> }): Promise<number | undefined> {
   try {
-    const body = asRecord(await res.json());
+    const body = kapRecord(await res.json());
     return typeof body?.code === 'number' ? body.code : undefined;
   } catch {
     return undefined;
@@ -807,16 +807,16 @@ function failedServerMeta(
  *  故消费端拿到的是可直接渲染/下发的面板值域。
  *  回包两种形态都收：裸数组与 `{ items: [...] }`。 */
 function parseCatalogItems(data: unknown): KimiCatalogModel[] {
-  const holder = asRecord(data);
+  const holder = kapRecord(data);
   const raw = Array.isArray(data) ? data : Array.isArray(holder?.items) ? holder.items : [];
   const out: KimiCatalogModel[] = [];
   for (const item of raw) {
-    const rec = asRecord(item);
+    const rec = kapRecord(item);
     const model = typeof rec?.model === 'string' ? rec.model : '';
     if (!model) continue;
     const strings = (v: unknown): string[] | undefined =>
       Array.isArray(v) ? v.filter((e): e is string => typeof e === 'string' && e.length > 0) : undefined;
-    const up = asRecord(rec?.upgrade);
+    const up = kapRecord(rec?.upgrade);
     const upgradeModel = typeof up?.model === 'string' ? up.model : '';
     const domain = kimiEffortDomain({
       capabilities: strings(rec?.capabilities),

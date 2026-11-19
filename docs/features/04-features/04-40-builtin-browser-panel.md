@@ -112,10 +112,10 @@
   若 agent 之前正在操作用户可见页，用户在回合中途收起面板，系统检测到可见性丢失后自动转移至 agent 后台页，并通过 `carryBuiltinBackgroundUrl` 将当前 URL 迁移过去继续执行，用户本身的标签页不受任何触碰与干扰。
 - **观测旁路防副作用保障（`BrowserService.ts`）**：
   手机端投屏推流（screencast）、单帧获取等观测旁路标记为 `builtinBackground: "reuse"` 模式，只复用已有后台页，绝不因单纯的外部观测而静默新建后台页；若当前无后台页可用则快速返回错误。
-- **后台截图明确降级引导（`BrowserService.ts`）**：
-  实测证实 Electron WCV 在窗口隐藏、最小化或 0×0 挂载时缺乏真实 display surface，`capturePage` 与 CDP 离屏截图均无法出图。`take_screenshot` 明确抛出友好降级错误：「内置浏览器后台运行中（面板未展开/窗口最小化），无法截图；可改用 snapshot/extract_content 等文本工具」，引导 AI 引擎平滑降级到 DOM/AX 树等文本工具高效完成任务。
+- **后台截图走离屏通道（`BrowserService.ts` / `WebBrowserService.ts` / `webAgentBridgeHost.ts`，2026-11-18 更新）**：
+  早期实测认定 WCV 在窗口隐藏、最小化或 0×0 挂载时缺乏真实 display surface，`capturePage` 与 CDP 离屏截图均无法出图，因此 `take_screenshot` 以友好降级错误引导改用文本工具。后续复核（详见独立模块文档 [04-356-browser-devtools-parity-security-hardening-and-computer-fallback.md](04-356-browser-devtools-parity-security-hardening-and-computer-fallback.md) §7.1）确认：`capturePage` 不可用（在 Windows 上会回读宿主根合成面，即聊天窗口），但保留 **zero-mount**（`OFF` 矩形 + 关后台节流）后 CDP `Page.captureScreenshot({ fromSurface:false })` 能稳定输出目标页图像。因此后台 agent 页截图改为只走离屏 CDP 并回执 `surface=offscreen`；隐藏页显式传 `fromSurface:true` 直接报 `NO_SURFACE`，不再静默返回宿主窗口图像。仅当视图已被彻底摘除（无渲染表面）或参数冲突时才报错，并保留文本工具降级引导。
 - **自动化单测与回归验证**：
-  `src/main/browser/BrowserServiceBuiltin.test.ts` 17 项单元测试全量 PASS，覆盖后台建页、复用、中途交接、CDP 虚拟视口、选择器 force 直投、观测旁路不建页与截图降级提示等全链路分支。
+  `src/main/browser/BrowserServiceBuiltin.test.ts` 17 项单元测试全量 PASS，覆盖后台建页、复用、中途交接、CDP 虚拟视口、选择器 force 直投、观测旁路不建页与截图离屏/降级提示等全链路分支。
 详见独立模块文档 [04-163-browser-and-computer-stability-and-watchdog.md](04-163-browser-and-computer-stability-and-watchdog.md)。
 
 ## 本对话新增 / 完善的内置浏览器能力（弹出窗左上角会话微胶囊与点击定位 · 书签栏按需折叠与更多菜单动效 · 批注光标穿透修复，2026-09-12，Commit `688b5be` / `ca010bd`）

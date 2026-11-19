@@ -20,9 +20,10 @@ import { AddMenu } from './Composer';
 const SID = 's-agy-menu';
 const roots: Root[] = [];
 
+const FRESH_AT = Date.now();
 const multiPool: AntigravityAccountPoolSnapshot = {
   activeSlot: 1,
-  queriedAt: 1_700_000_000_000,
+  queriedAt: FRESH_AT,
   multiAccountSupported: true,
   accounts: [
     {
@@ -32,7 +33,7 @@ const multiPool: AntigravityAccountPoolSnapshot = {
       status: 'ready',
       email: 'current-free@example.com',
       quota: {
-        queriedAt: 1_700_000_000_000,
+        queriedAt: FRESH_AT,
         windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }],
       },
     },
@@ -41,9 +42,9 @@ const multiPool: AntigravityAccountPoolSnapshot = {
       isolated: true,
       configured: true,
       status: 'ready',
-      email: 'pro@example.com',
+      email: 'pro.member@gmail.com',
       quota: {
-        queriedAt: 1_700_000_000_000,
+        queriedAt: FRESH_AT,
         windows: [
           { channel: 'thirdParty', window: '5h', remainingFraction: 0.9 },
           { channel: 'gemini', window: '5h', remainingFraction: 1 },
@@ -57,7 +58,7 @@ const multiPool: AntigravityAccountPoolSnapshot = {
       status: 'ready',
       email: 'free4@example.com',
       quota: {
-        queriedAt: 1_700_000_000_000,
+        queriedAt: FRESH_AT,
         windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }],
       },
     },
@@ -210,6 +211,17 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
     expect(slot4Btn?.disabled).toBe(true);
     expect(slot4Btn?.textContent).toContain('当前模型需要 Pro 会员');
     expect(slot3Btn?.disabled).toBe(false);
+    // 去掉 @gmail.com 后缀并展示各通道剩余额度，不再在首行堆叠 Pro/免费版 标签
+    expect(slot3Btn?.textContent).toContain('pro.member');
+    expect(slot3Btn?.textContent).not.toContain('@gmail.com');
+    expect(slot3Btn?.textContent).toContain('Claude');
+    expect(slot3Btn?.textContent).toContain('90%');
+    expect(slot3Btn?.textContent).toContain('Gemini');
+    expect(slot3Btn?.textContent).toContain('100%');
+    expect(slot3Btn?.textContent).not.toMatch(/\bPro\b/);
+    // 非 gmail.com 邮箱保留完整地址
+    const slot1Btn = buttons.find((b) => (b.textContent ?? '').includes('账号 1'));
+    expect(slot1Btn?.textContent).toContain('current-free@example.com');
 
     await act(async () => {
       slot3Btn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -288,5 +300,112 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
     expect(slot3Btn?.textContent).toContain('当前账号缺少该模型通道权限');
     expect(slot3Btn?.parentElement?.tagName).toBe('SPAN');
     expect(slot3Btn?.parentElement?.className).toContain('block w-full');
+  });
+
+  it('透传 prioritySlot、展示 stale 标记、支持单槽点击刷新并实时响应渐进推送', async () => {
+    const now = Date.now();
+    const staleAt = now - 2 * 3_600_000;
+    let pushListener: ((snap: AntigravityAccountPoolSnapshot) => void) | undefined;
+    const stalePool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: staleAt,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          email: 'slot1@example.com',
+          quota: { queriedAt: now, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }] },
+        },
+        {
+          slot: 3,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'stale3@example.com',
+          staleQuota: { queriedAt: staleAt, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.7 }] },
+        },
+      ],
+    };
+    const refreshSingle = vi.fn(async (slot: number) => ({
+      ...stalePool,
+      refreshing: true,
+      refreshingSlots: [slot],
+    }));
+    Object.defineProperty(window, 'cyberslots', {
+      value: {
+        ...window.cyberslots,
+        antigravityAccountsGet: vi.fn(async () => stalePool),
+        antigravityAccountRefresh: refreshSingle,
+        onAntigravityAccountsUpdated: vi.fn((cb: (snap: AntigravityAccountPoolSnapshot) => void) => {
+          pushListener = cb;
+          return () => {
+            pushListener = undefined;
+          };
+        }),
+      },
+      configurable: true,
+    });
+
+    const container = mountMenu();
+    const plus = container.querySelector('button');
+    act(() => { plus?.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    await flushMicrotasks();
+
+    expect(window.cyberslots.antigravityAccountsGet).toHaveBeenCalledWith(false, 1);
+
+    const menuTrigger = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('切换账号'),
+    );
+    act(() => { menuTrigger?.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    await flushMicrotasks();
+
+    expect(container.querySelector('[data-account-stale]')?.textContent).toContain('参考 · 2h');
+    // staleQuota 不锁死 Pro 切号
+    const slot3Btn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('stale3@example.com'),
+    );
+    expect(slot3Btn?.disabled).toBe(false);
+
+    // 点击槽 3 右侧单槽刷新钮
+    const refreshBtns = Array.from(container.querySelectorAll<HTMLButtonElement>('button[aria-label="刷新此账号额度"]'));
+    expect(refreshBtns).toHaveLength(2);
+    await act(async () => {
+      refreshBtns[0]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(refreshSingle).toHaveBeenCalledWith(3);
+
+    // 主进程推送槽 3 最新实时额度
+    await act(async () => {
+      pushListener?.({
+        activeSlot: 1,
+        queriedAt: now,
+        multiAccountSupported: true,
+        refreshing: false,
+        accounts: [
+          stalePool.accounts[0]!,
+          {
+            slot: 3,
+            isolated: true,
+            configured: true,
+            status: 'ready',
+            email: 'stale3@example.com',
+            quota: {
+              queriedAt: now,
+              windows: [
+                { channel: 'thirdParty', window: '5h', remainingFraction: 0.95 },
+                { channel: 'gemini', window: '5h', remainingFraction: 1 },
+              ],
+            },
+          },
+        ],
+      });
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[data-account-stale]')).toBeNull();
+    expect(container.textContent).toContain('95%');
   });
 });

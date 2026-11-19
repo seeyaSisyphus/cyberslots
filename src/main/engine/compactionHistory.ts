@@ -23,7 +23,7 @@
 
 import { isCompactionFailureText, isCompactionNotice } from '@shared/compaction';
 import { isContextOverflow } from '@shared/contextWindowNotice';
-import { engineManifest } from '@shared/engines';
+import { engineManifest, engineSupportsOverflowCompact } from '@shared/engines';
 import type { EngineId, EngineSwitchPlan, SessionMeta, UnifiedMessage } from '@shared/types';
 import { log } from '../log/logger';
 import {
@@ -617,6 +617,7 @@ export interface SwitchMeasurementResult {
 /** 切引擎纯测量（统一承接压缩历史切片 + 文本种子与原生转录双通道窗口判定）。 */
 export function planSwitchMeasurement(input: SwitchMeasurementInput): SwitchMeasurementResult {
   const { srcMeta, history, engine, targetModel, window, nativeCapable, targetModelIssue, lookupSession } = input;
+  const overflowCompactable = nativeCapable && engineSupportsOverflowCompact(engine);
   if (!history.length) {
     return {
       plan: {
@@ -626,6 +627,7 @@ export function planSwitchMeasurement(input: SwitchMeasurementInput): SwitchMeas
         turns: 0,
         targetModelId: targetModel,
         ...(nativeCapable ? { nativeCapable: true } : {}),
+        ...(overflowCompactable ? { overflowCompactable: true } : {}),
         ...(targetModelIssue ? { targetModelIssue } : {}),
         ...(window && window > 0 ? { window, ratio: 0 } : {}),
       },
@@ -650,6 +652,7 @@ export function planSwitchMeasurement(input: SwitchMeasurementInput): SwitchMeas
     turns: measured.turns,
     targetModelId: targetModel,
     ...(nativeCapable ? { nativeCapable: true } : {}),
+    ...(overflowCompactable ? { overflowCompactable: true } : {}),
     ...(targetModelIssue ? { targetModelIssue } : {}),
   };
 

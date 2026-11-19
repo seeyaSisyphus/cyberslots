@@ -44,25 +44,92 @@ import { killEngineTree } from '../killTree';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   DialectCensusTracker,
+  EngineSessionPipeline,
   reportProtocolIssue,
   TurnLifecycleKernel,
   TurnSettlementController,
+  createLegacyKernelModes,
+  defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
-  type TurnSettlementKernelProfile,
+  type ProtocolProfile,
 } from '../ir';
+import { parseClaudeWireLine } from './dialect/wireParse';
 
-const DEFAULT_CLAUDE_TURN_SETTLEMENT_PROFILE: TurnSettlementKernelProfile = {
-  quietWindowMs: 2_000,
-  selfResumedQuietMs: 0,
-  noOpVerifyMs: 45_000,
-  supportsSpontaneousTurns: true,
-  spontaneousStopReason: 'background',
-  continuationFlagMode: 'held',
-  supportsNoOpReplayGuard: true,
-  watchdogKillStopReason: 'error',
-  settleOpenQuestionsOnTurnEnd: true,
-};
+export const DEFAULT_CLAUDE_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
+  kernels: createLegacyKernelModes({
+    background: 'authoritative',
+    turnSettlement: 'authoritative',
+    usage: 'authoritative',
+    compaction: 'authoritative',
+    retry: 'authoritative',
+    question: 'authoritative',
+    subagentCard: 'authoritative',
+  }),
+  background: {
+    keyed: true,
+    pendingChannel: true,
+    pendingTtlMs: 30_000,
+    retiredMax: 64,
+    underflowPolicy: 'compensate',
+    survivableAcrossTurnKinds: ['subagent', 'monitor', 'local_bash'],
+    scenarioLifecycle: 'held-single-turn',
+  },
+  turnSettlement: {
+    supportsSpontaneousTurns: true,
+    spontaneousStopReason: 'background',
+    continuationFlagMode: 'held',
+    supportsNoOpReplayGuard: true,
+    settleOpenQuestionsOnTurnEnd: true,
+  },
+  usage: {
+    accountingSource: 'cumulative',
+    rawInputIncludesCache: false,
+    foldSubagentIntoParent: true,
+    allowApproxFallback: true,
+    contextResetOnCompaction: true,
+    supportsNegativeResetDetection: true,
+  },
+  compaction: {
+    mode: 'prompt-command',
+    autoTriggersSpontaneousTurn: false,
+    noopMeansCancel: true,
+    requiresProjectionRefreshAfter: false,
+    openCardMode: 'snapshot',
+    settleCardMode: 'patch',
+    reuseCardWithinTurn: true,
+  },
+  retry: {
+    ownership: 'hybrid',
+    maxEngineAttempts: 3,
+    supportsCancelRetry: false,
+    retryableStopReasons: ['error'],
+    emitsRetryFrames: false,
+    noticeMode: 'threshold',
+    noticeThreshold: 3,
+    settleOpenOnTurnEnd: false,
+  },
+  question: {
+    flow: 'multi-step-form',
+    settleOpenOnTurnEnd: true,
+    supportsBackNavigation: true,
+    defaultSkipOptionId: 'skip',
+    emitResolvedOnSettleOpen: false,
+    clearFlowsOnSettleOpen: true,
+  },
+  subagentCard: {
+    cardMode: 'patch',
+    closeDebounceMs: 500,
+    splitCardsSupported: false,
+    emitCancelOnInterrupt: true,
+  },
+  versionGates: { goalCommand: true, forwardSubagentText: true, subagentModelOverridesAll: true },
+  versionOverrides: [
+    { range: '<2.1.0', patch: { versionGates: { goalCommand: false } } },
+    { range: '<2.1.220', patch: { versionGates: { forwardSubagentText: false } } },
+    { range: '>=2.1.251', patch: { versionGates: { subagentModelOverridesAll: false } } },
+  ],
+});
 import type { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { createStdioLineReader } from '../stdioLines';
 import type { TurnUsageAccumulator } from '../turnUsage';
@@ -184,6 +251,7 @@ export class ClaudeAdapter
     },
   });
 
+  private readonly pipeline: EngineSessionPipeline;
   private readonly kernel: TurnLifecycleKernel;
   private readonly turnSettlement: TurnSettlementController;
   readonly dialectCensus = new DialectCensusTracker('claude');
@@ -214,10 +282,11 @@ export class ClaudeAdapter
     this.sessionId = opts.resumeSessionId ? opts.resumeSessionId : opts.forkFromSessionId ? '' : randomUUID();
     if (!opts.resumeSessionId && !opts.forkFromSessionId) this.ownSessionId = true;
 
-    this.kernel = new TurnLifecycleKernel({
-      sessionId: this.sessionId || `claude:${opts.cwd}`,
+    this.pipeline = new EngineSessionPipeline({
       engine: 'claude',
+      sessionId: this.sessionId || `claude:${opts.cwd}`,
       emit,
+      profile: opts.protocolProfile ?? DEFAULT_CLAUDE_FALLBACK_PROFILE,
       toolCardOptions: {
         getCwd: () => this.opts.cwd,
         cleanTitle: 'execute-only',
@@ -229,15 +298,13 @@ export class ClaudeAdapter
         },
       },
     });
+    this.kernel = this.pipeline.turnKernel;
     this.toolCards = this.kernel.toolCards;
-    this.turnSettlement = new TurnSettlementController(
-      opts.protocolProfile?.turnSettlement ?? DEFAULT_CLAUDE_TURN_SETTLEMENT_PROFILE,
-      this.kernel,
-    );
+    this.turnSettlement = this.pipeline.settlement;
 
     this.agentInit = new ClaudeAgentInit(
       {
-        ingest: (frame) => this.kernel.ingest(frame),
+        emitFrame: (frame) => this.kernel.applyIntent(frame),
         toolCards: this.toolCards,
         hasChild: () => !!this.child,
         send: (obj) => this.send(obj),
@@ -247,7 +314,7 @@ export class ClaudeAdapter
         getPlan: () => this.goalRuntime.plan,
         getPendingModePushCount: () => this.goalRuntime.pendingModePushes.size,
         getTurnId: () => this.turnId,
-        emitSubagentsUpdate: (patch) => this.kernel.ingest({ kind: 'subagents.update', ...patch }),
+        emitSubagentsUpdate: (patch) => this.kernel.applyIntent({ kind: 'subagents.update', ...patch }),
       },
       {
         subagentRoles: opts.subagentRoles,
@@ -270,11 +337,12 @@ export class ClaudeAdapter
       tryHandleMonitorNotification: (ev) => this.workflows.tryHandleMonitorNotification(ev),
       cancelOpenMonitorCards: (onCleanIds) => this.workflows.cancelOpenMonitorCards(onCleanIds),
       countAliveMonitors: () => this.workflows.countAliveMonitors(),
-      emitBackgroundStatus: (status) => this.kernel.ingest({ kind: 'background.status', ...status }),
+      emitBackgroundStatus: (status) => this.kernel.applyIntent({ kind: 'background.status', ...status }),
       backgroundProfile: opts.protocolProfile?.background,
       usageProfile: opts.protocolProfile?.usage,
       subagentCardProfile: opts.protocolProfile?.subagentCard,
-      finishTurn: (stopReason, startedAt, usage, durationMs) => this.finishTurn(stopReason, startedAt, usage, durationMs),
+      finishTurn: (stopReason, startedAt, usage, durationMs, emitIdle) =>
+        this.finishTurn(stopReason, startedAt, usage, durationMs, emitIdle),
     });
 
     this.workflows = new ClaudeWorkflows({
@@ -295,8 +363,8 @@ export class ClaudeAdapter
 
     this.controlPlane = new ClaudeControlPlane({
       kernel: this.kernel,
-      emitSteerConfirmed: (turnId, messageId) => this.kernel.ingest({ kind: 'steer.confirmed', turnId, messageId }),
-      emitQuestionCard: (payload) => this.kernel.ingest({ kind: 'permission.request', ...payload, isQuestion: true }),
+      emitSteerConfirmed: (turnId, messageId) => this.kernel.applyIntent({ kind: 'steer.confirmed', turnId, messageId }),
+      emitQuestionCard: (payload) => this.kernel.applyIntent({ kind: 'permission.request', ...payload, isQuestion: true }),
       hasChild: () => !!this.child,
       send: (obj) => this.send(obj),
       hasCapability: (cap) => this.engineCapabilities.has(cap),
@@ -316,9 +384,9 @@ export class ClaudeAdapter
 
     this.goalRuntime = new ClaudeGoalRuntime(
       {
-        ingest: (frame) => this.kernel.ingest(frame),
-        emitGoalUpdate: (goal) => this.kernel.ingest({ kind: 'goal.update', goal: goal ? { ...goal } : null }),
-        emitUsageUpdate: (used, size) => this.kernel.ingest({ kind: 'usage.update', used, size }),
+        emitFrame: (frame) => this.kernel.applyIntent(frame),
+        emitGoalUpdate: (goal) => this.kernel.applyIntent({ kind: 'goal.update', goal: goal ? { ...goal } : null }),
+        emitUsageUpdate: (used, size) => this.kernel.applyIntent({ kind: 'usage.update', used, size }),
         hasChild: () => !!this.child,
         send: (obj) => this.send(obj),
         sendInterrupt: () => this.sendInterrupt(),
@@ -342,7 +410,7 @@ export class ClaudeAdapter
     );
 
     this.messageRouter = new ClaudeMessageRouter({
-      ingest: (frame) => this.kernel.ingest(frame),
+      emitFrame: (frame) => this.kernel.applyIntent(frame),
       toolCards: this.toolCards,
       subagents: this.subagents,
       workflows: this.workflows,
@@ -353,12 +421,12 @@ export class ClaudeAdapter
       updateLastApiInputTokens: (tokens) => {
         this.goalRuntime.lastApiInputTokens = tokens;
       },
-      emitPlanUpdate: (turnId, entries) => this.kernel.ingest({ kind: 'plan.update', turnId, entries }),
+      emitPlanUpdate: (turnId, entries) => this.kernel.applyIntent({ kind: 'plan.update', turnId, entries }),
       captureTaskPrompt: (raw) => captureTaskPrompt(raw),
     });
 
     this.systemRouter = new ClaudeSystemRouter({
-      ingest: (frame) => this.kernel.ingest(frame),
+      emitFrame: (frame) => this.kernel.applyIntent(frame),
       toolCards: this.toolCards,
       ...(opts.protocolProfile?.compaction ? { compactionProfile: opts.protocolProfile.compaction } : {}),
       ...(opts.protocolProfile?.retry ? { retryProfile: opts.protocolProfile.retry } : {}),
@@ -387,7 +455,7 @@ export class ClaudeAdapter
       },
       recordCompactOverflowTokens: (used) => {
         this.goalRuntime.lastApiInputTokens = used;
-        this.kernel.ingest({ kind: 'usage.update', used, size: 0 });
+        this.kernel.applyIntent({ kind: 'usage.update', used, size: 0 });
       },
     });
 
@@ -417,7 +485,7 @@ export class ClaudeAdapter
         },
         clearTurnTimersOnFinish: () => this.clearTurnTimersOnFinish(),
         emitUsageUpdate: (used, size, costUsd) =>
-          this.kernel.ingest({ kind: 'usage.update', used, size, ...(costUsd !== undefined ? { costUsd } : {}) }),
+          this.kernel.applyIntent({ kind: 'usage.update', used, size, ...(costUsd !== undefined ? { costUsd } : {}) }),
       },
       !opts.resumeSessionId,
     );
@@ -438,7 +506,7 @@ export class ClaudeAdapter
     this.kernel.setStatus('starting');
     this.spawnProcess();
     this.announceMeta();
-    this.kernel.ingest({ kind: 'goal.update', goal: null });
+    this.kernel.applyIntent({ kind: 'goal.update', goal: null });
     this.kernel.setStatus('idle');
     return { engineSessionId: this.sessionId };
   }
@@ -446,8 +514,8 @@ export class ClaudeAdapter
   private announceMeta(): void {
     if (this.announcedMeta) return;
     this.announcedMeta = true;
-    this.kernel.ingest({ kind: 'models.update', current: this.modelId, available: readClaudeModelSlugs() });
-    this.kernel.ingest({
+    this.kernel.applyIntent({ kind: 'models.update', current: this.modelId, available: readClaudeModelSlugs() });
+    this.kernel.applyIntent({
       kind: 'modes.update',
       current: this.goalRuntime.mode,
       available: ['default', 'auto', 'yolo'],
@@ -495,12 +563,12 @@ export class ClaudeAdapter
       this.stderrTail.length = 0;
       this.child = undefined;
       this.spawnProcess();
-      this.kernel.ingest({
+      this.kernel.applyIntent({
         kind: 'session.meta',
         patch: { engineSessionId: this.sessionId, ...(quiet ? {} : { resumeDowngraded: true }) },
       });
       if (!quiet) {
-        this.kernel.ingest({
+        this.kernel.applyIntent({
           kind: 'error',
           source: 'engine',
           transient: false,
@@ -522,13 +590,13 @@ export class ClaudeAdapter
     });
     if (this.promptActive || this.goalRuntime.injectedTurnActive) {
       const tail = this.stderrTail.slice(-8).join('\n');
-      this.kernel.ingest({
+      this.kernel.applyIntent({
         kind: 'error',
         source: classifyExit(tail),
         code: 'process exited unexpectedly',
         message: `${L('claude 进程意外退出', 'claude process exited unexpectedly')} (code=${code} signal=${signal ?? 'none'})\n${tail}`.trim(),
       });
-      this.finishTurn('error');
+      this.finishTurn('error', undefined, undefined, undefined, false);
     } else {
       this.emitStartupConfigErrorIfAny();
     }
@@ -541,7 +609,7 @@ export class ClaudeAdapter
     const config = parseClaudeConfigCorruption(fullTail);
     if (!config) return;
     const raw = normalizeErrorRaw(fullTail);
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'error',
       source: 'engine',
       code: 'claude.config.corrupt',
@@ -618,7 +686,7 @@ export class ClaudeAdapter
     child.on('error', (err) => {
       if (this.disposed || this.child !== child) return;
       log.error('engine.claude', 'engine spawn failed', { command: spec.command }, err);
-      this.kernel.ingest({ kind: 'error', source: 'client', message: `${L('无法启动 claude CLI', 'Failed to launch the claude CLI')}: ${err.message}` });
+      this.kernel.applyIntent({ kind: 'error', source: 'client', message: `${L('无法启动 claude CLI', 'Failed to launch the claude CLI')}: ${err.message}` });
       this.kernel.setStatus('error', 'spawn-failed');
     });
     child.on('exit', (code, signal) => {
@@ -689,8 +757,7 @@ export class ClaudeAdapter
     this.systemRouter.dispose();
     this.resultRouter.dispose();
     this.goalRuntime.dispose();
-    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'disposed', settleOpenTurn: false });
-    this.kernel.dispose({ settleOpenTurn: false });
+    this.pipeline.dispose({ settleOpenTurn: false });
     if (this.child) killEngineTree(this.child);
     this.child = undefined;
   }
@@ -817,7 +884,7 @@ export class ClaudeAdapter
   async setModel(modelId: string): Promise<void> {
     this.modelId = modelId;
     this.goalRuntime.onModelChanged();
-    this.kernel.ingest({ kind: 'models.update', current: modelId, available: readClaudeModelSlugs() });
+    this.kernel.applyIntent({ kind: 'models.update', current: modelId, available: readClaudeModelSlugs() });
     if (this.child) {
       this.send({
         type: 'control_request',
@@ -913,7 +980,7 @@ export class ClaudeAdapter
   private handleLine(line: string): void {
     let ev: Record<string, unknown>;
     try {
-      ev = JSON.parse(line) as Record<string, unknown>;
+      ev = parseClaudeWireLine(line);
     } catch {
       if (line.startsWith('{')) compatAudit.record('claude', 'parse-error', 'stdout-malformed-json', line);
       return;
@@ -1026,6 +1093,15 @@ export class ClaudeAdapter
     this.resetPendingOldSessionId = oldId || undefined;
     this.resolvedModel = undefined;
     const activeTurn = this.promptActive || this.goalRuntime.injectedTurnActive;
+    if (!this.promptActive && this.turnSettlement.isTurnActive()) {
+      this.turnSettlement.submit({
+        kind: 'turn.settlement',
+        op: 'turn-finished',
+        stopReason: 'cancelled',
+        emitIdle: false,
+      });
+      this.goalRuntime.injectedTurnActive = false;
+    }
     if (!activeTurn) {
       this.subagents.lastUsage = undefined;
       this.subagents.turnUsage.reset();
@@ -1033,7 +1109,7 @@ export class ClaudeAdapter
       this.resultRouter.clearReportedCallsOnConversationReset();
     }
     const hadPlan = this.messageRouter.resetOnConversationReset(!activeTurn);
-    if (hadPlan) this.kernel.ingest({ kind: 'plan.update', turnId: this.turnId, entries: [] });
+    if (hadPlan) this.kernel.applyIntent({ kind: 'plan.update', turnId: this.turnId, entries: [] });
     this.controlPlane.resetGenerationSteers();
     this.pendingInterruptIds.clear();
     this.cancelRequested = false;
@@ -1051,12 +1127,12 @@ export class ClaudeAdapter
     this.subagents.turnHeld = false;
     this.goalRuntime.resetOnConversationReset();
     this.controlPlane.clearPromptsOnReset();
-    this.kernel.ingest({ kind: 'usage.update', used: 0, size: 0 });
-    this.kernel.ingest({ kind: 'session.meta', patch: { engineSessionId: undefined } });
+    this.kernel.applyIntent({ kind: 'usage.update', used: 0, size: 0 });
+    this.kernel.applyIntent({ kind: 'session.meta', patch: { engineSessionId: undefined } });
     if (!activeTurn) this.kernel.advanceEpoch();
     this.resumeTurnWatchdog();
     this.controlPlane.emitStatusAfterAnswer();
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'system.notice',
       turnId: -1,
       text: L(`对话已重置（${trigger ?? 'unknown'}）`, `Conversation reset (${trigger ?? 'unknown'})`),
@@ -1112,7 +1188,7 @@ export class ClaudeAdapter
       turnId: this.turnId,
       pid: this.child?.pid,
     });
-    this.kernel.ingest({
+    this.kernel.applyIntent({
       kind: 'error',
       turnId: this.turnId,
       source: 'client',
@@ -1125,7 +1201,7 @@ export class ClaudeAdapter
       this.watchdogKillTimer = undefined;
       if ((!this.turnDone && !this.goalRuntime.injectedTurnActive) || !this.child || this.stopKilling) return;
       log.warn('engine.claude', 'interrupt failed to recover the turn — killing engine tree', { pid: this.child.pid });
-      this.kernel.ingest({
+      this.kernel.applyIntent({
         kind: 'error',
         turnId: this.turnId,
         source: 'client',
@@ -1160,7 +1236,7 @@ export class ClaudeAdapter
       if (this.opts.forkFromSessionId && sid !== this.opts.forkFromSessionId) {
         this.opts.forkFromSessionId = undefined;
       }
-      this.kernel.ingest({ kind: 'session.meta', patch: { engineSessionId: sid } });
+      this.kernel.applyIntent({ kind: 'session.meta', patch: { engineSessionId: sid } });
     }
   }
 
@@ -1187,8 +1263,14 @@ export class ClaudeAdapter
   }
   private cancelOpenSubagentCards(): void { this.subagents.cancelOpenSubagentCards(); }
   private expireInternalCommand(): void { this.goalRuntime.expireInternalCommand(); }
-  private finishTurn(stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number): void {
-    this.resultRouter.finishTurn(stopReason, startedAt, usage, durationMs);
+  private finishTurn(
+    stopReason: string,
+    startedAt?: number,
+    usage?: UsageInfo,
+    durationMs?: number,
+    emitIdle = true,
+  ): void {
+    this.resultRouter.finishTurn(stopReason, startedAt, usage, durationMs, emitIdle);
   }
 
   private get pendingAgentsKey(): string | undefined { return this.agentInit.pendingAgentsKey; }

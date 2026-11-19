@@ -1,4 +1,5 @@
 import type { EngineSwitchPlan, UnifiedMessage } from '@shared/types';
+import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { fullHandoverBlocked } from '@shared/engineSwitch';
 import { stripIpcError } from '@shared/ipcError';
@@ -57,6 +58,9 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
         })
         ?.catch(() => undefined);
       if (meta?.capabilities?.tower) void get().refreshTower(id);
+      if (meta && subagentTranscriptFileLayoutOf(meta.engine) === 'antigravity-brain') {
+        void get().refreshSwarm(id);
+      }
       void window.cyberslots.sessionMessagesGet(id).then((persisted) => {
         const messages = persisted;
         const liveMeta = get().sessions.find((m) => m.id === id);
@@ -127,7 +131,7 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       }
       set({ creating: true, creatingEngine: engine });
       try {
-        const meta = await withIpcTimeout(window.cyberslots.sessionForkEngine(id, engine, opts), '切换引擎');
+        const meta = await withIpcTimeout(window.cyberslots.sessionForkEngine(id, engine, opts), translate('opSwitchEngine'));
         const inPlace = meta.id === id;
         set((s) => {
           const draft = s.drafts[id];
@@ -153,7 +157,7 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
         if (!inPlace) void get().loadCron();
       } catch (err) {
         rlog.error('chat', 'sessionForkEngine ipc failed', { sessionId: id, engine }, err);
-        showToast({ message: `⚠ 切换引擎失败：${stripIpcError(err)}`, kind: 'warn' });
+        showToast({ message: translate('switchEngineFailed', { msg: stripIpcError(err) }), kind: 'warn' });
       } finally {
         set({ creating: false, creatingEngine: null, engineSwitch: null });
       }
@@ -165,7 +169,7 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       let plan: EngineSwitchPlan | null = null;
       try {
         try {
-          plan = await withIpcTimeout(window.cyberslots.sessionEngineSwitchPlan(id, engine, opts), '切换引擎预检');
+          plan = await withIpcTimeout(window.cyberslots.sessionEngineSwitchPlan(id, engine, opts), translate('opEngineSwitchPrecheck'));
         } catch (err) {
           rlog.error('chat', 'sessionEngineSwitchPlan ipc failed', { sessionId: id, engine }, err);
           showToast({ message: `${translate('engineSwitchPrecheckFailed')}\n${stripIpcError(err)}`, kind: 'warn' });
@@ -219,7 +223,7 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
             ),
           }));
         }
-        showToast({ message: `⚠ 切换模型失败（${modelId}）：${stripIpcError(err)}`, kind: 'warn' });
+        showToast({ message: translate('switchModelFailed', { model: modelId, msg: stripIpcError(err) }), kind: 'warn' });
       }
     },
 
@@ -228,7 +232,7 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       if (!meta) return;
       const engine = meta.engine;
       if (subagentCapability(engine)?.scope === 'global') {
-        showToast({ message: '该引擎的子代理模型是引擎级设置，请在设置页「子代理角色」中修改', kind: 'warn' });
+        showToast({ message: translate('subagentModelEngineLevel'), kind: 'warn' });
         return;
       }
       const prev = meta.subagentOverrides?.[engine]?.[slug];
@@ -279,7 +283,7 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
             },
           }));
         }
-        showToast({ message: `⚠ 设置子代理模型失败（${slug}）：${stripIpcError(err)}`, kind: 'warn' });
+        showToast({ message: translate('setSubagentModelFailed', { slug, msg: stripIpcError(err) }), kind: 'warn' });
       }
     },
   };

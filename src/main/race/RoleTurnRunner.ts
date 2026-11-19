@@ -1,0 +1,771 @@
+/**
+ * RoleTurnRunner — 赛马单角色回合生命周期与因果归属的唯一持有者。
+ *
+ * 统一收编原分散在 RaceOrchestrator / RaceManager 的 pendingTurns、
+ * retryWaits、awaitingBgDrain 与角色计时窗委托（契约 350 / 569）：
+ *  - 七元因果身份：{ raceId, generation, attemptId, sessionId, commandId, adapterEpoch, turnId }
+ *  - 十态显式尝试状态机：delivering | running | awaiting | bg-drain | settling
+ *    | succeeded | failed | cancelled | interrupted | superseded
+ *  - 旧 generation / attemptId / adapterEpoch 迟到事件入口即丢弃，零状态污染
+ *  - abortRoleTurn('user-stop' | 'supersede' | 'retire-session') 结构化保序：
+ *    ① 叫停在飞回合或仅摘空闲 bgDrain（绝不向 idle 适配器发 adapter.cancel）
+ *    ② 关闭阶段/角色计时窗 ③ 仅在 retire-session 末尾解绑 g.sessions[role]
+ */
+
+import { randomUUID } from 'node:crypto';
+import type { EngineEventEnvelope, UsageInfo } from '@shared/types';
+import type { RaceGroup, RaceRole, RaceRoleConfig, RaceWorkStage } from '@shared/race';
+import { isWorkStage } from '@shared/race';
+import { L } from '../i18n';
+import { log } from '../log/logger';
+import { BG_DRAIN_MAX_WAIT_MS } from '../infra/turnSettle';
+import { isNotDeliveredError, RaceControlError, shouldRetryTurnError } from './raceChainError';
+
+export type RoleTurnAttemptState =
+  | 'delivering'
+  | 'running'
+  | 'awaiting'
+  | 'bg-drain'
+  | 'settling'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted'
+  | 'superseded';
+
+export type RoleAbortMode = 'user-stop' | 'supersede' | 'retire-session';
+
+export interface RoleTurnCausalIdentity {
+  raceId: string;
+  generation: number;
+  attemptId: string;
+  sessionId: string;
+  commandId: string;
+  adapterEpoch: number;
+  turnId?: number;
+}
+
+export interface RoleTurnLiveState {
+  raceId: string;
+  role: RaceRole;
+  sessionId: string;
+  generation: number;
+  attemptId: string;
+  commandId: string;
+  adapterEpoch: number;
+  turnId?: number;
+  state: RoleTurnAttemptState;
+  inFlight: boolean;
+  retryingWait: boolean;
+  bgDrain: boolean;
+  foregroundIdle: boolean;
+  startedAt: number;
+  updatedAt: number;
+}
+
+export interface ExecuteRoleTurnSpec {
+  group: RaceGroup;
+  role: RaceRole;
+  sessionId: string;
+  text: string;
+  cfg: RaceRoleConfig;
+  retryText?: string;
+  attachments?: string[];
+  echoMessageId?: string;
+  /** true = 走瞬时错误自动重试链；false = 仅执行单次尝试（等价原 runTurn）。 */
+  retryOnTransient?: boolean;
+}
+
+export interface RoleTurnRunnerClock {
+  now(): number;
+  setTimeout?: typeof setTimeout;
+  clearTimeout?: typeof clearTimeout;
+}
+
+export interface RoleTurnRunnerOptions {
+  clock?: RoleTurnRunnerClock;
+  idGenerator?: () => string;
+  retryBackoffBaseMs?: number;
+  bgDrainMaxWaitMs?: number;
+}
+
+export interface RoleTurnRunnerHost {
+  prompt(
+    sessionId: string,
+    text: string,
+    effort?: string,
+    attachments?: string[],
+    echoMessageId?: string,
+    commandId?: string,
+  ): Promise<void>;
+  cancelTurn(sessionId: string): void;
+  transcript(sessionId: string): string;
+  onTurnEnded(
+    sessionId: string,
+    cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean, costUsd?: number, costPartial?: boolean) => void,
+    expectedCommandId?: string,
+  ): () => void;
+  isSessionBusy?(sessionId: string): boolean;
+  isForegroundBusy?(sessionId: string): boolean;
+  adapterEpochOf?(sessionId: string): number;
+  commandIdForTurn?(sessionId: string, turnId: number, producerEpoch?: number): string | undefined;
+  subscribeDomainEvents?(listener: (batch: readonly EngineEventEnvelope[]) => void): () => void;
+  onBgDrainChanged?(sessionId: string, awaiting: boolean, emitEvent: boolean): void;
+  openTurnWindow(group: RaceGroup): () => void;
+  openRoleTurnWindow(group: RaceGroup, sessionId: string): () => void;
+  recordUsage(group: RaceGroup, usage?: UsageInfo, costUsd?: number, stage?: RaceWorkStage, costPartial?: boolean): void;
+  currentGeneration(raceId: string): number;
+  isTerminal(raceId: string): boolean;
+  resolveSessionId?(raceId: string, role: RaceRole): string | undefined;
+  onRetireSession?(raceId: string, role: RaceRole, sessionId: string): void;
+}
+
+interface ActiveAttempt {
+  causal: RoleTurnCausalIdentity;
+  role: RaceRole;
+  state: RoleTurnAttemptState;
+  startedAt: number;
+  updatedAt: number;
+  foregroundIdle: boolean;
+  settled: boolean;
+  closeWindow: () => void;
+  offTurnEnded: () => void;
+  supersede: (reason?: RaceControlError) => void;
+  cancelUserStop: () => void;
+}
+
+interface RetryWaitHandle {
+  raceId: string;
+  role: RaceRole;
+  sessionId: string;
+  generation: number;
+  attemptId: string;
+  startedAt: number;
+  abort: (mode: RoleAbortMode) => void;
+}
+
+interface BgDrainEntry {
+  timer: NodeJS.Timeout;
+  onCancel?: () => void;
+}
+
+function roleSlotKey(raceId: string, role: RaceRole): string {
+  return `${raceId}:${role}`;
+}
+
+export class RoleTurnRunner {
+  private readonly clock?: RoleTurnRunnerClock;
+  private readonly nextId: () => string;
+  private readonly retryBackoffBaseMs: number;
+  private readonly bgDrainMaxWaitMs: number;
+  private readonly attempts = new Map<string, ActiveAttempt>();
+  private readonly sessionToKey = new Map<string, string>();
+  private readonly retryWaits = new Map<string, RetryWaitHandle>();
+  private readonly bgDrains = new Map<string, BgDrainEntry>();
+  private offDomainEvents: (() => void) | undefined;
+
+  constructor(
+    private readonly host: RoleTurnRunnerHost,
+    opts: RoleTurnRunnerOptions = {},
+  ) {
+    this.clock = opts.clock;
+    this.nextId = opts.idGenerator ?? randomUUID;
+    this.retryBackoffBaseMs = opts.retryBackoffBaseMs ?? 1500;
+    this.bgDrainMaxWaitMs = opts.bgDrainMaxWaitMs ?? BG_DRAIN_MAX_WAIT_MS;
+    if (host.subscribeDomainEvents) {
+      this.offDomainEvents = host.subscribeDomainEvents((batch) => {
+        this.handleDomainEnvelopes(batch);
+      });
+    }
+  }
+
+  private nowMs(): number {
+    return this.clock ? this.clock.now() : Date.now();
+  }
+
+  /** 将收到的领域事件信封按七元因果身份过滤并推进十态尝试状态机；旧 generation/attemptId/epoch 入口即丢弃。 */
+  handleDomainEnvelopes(batch: readonly EngineEventEnvelope[]): void {
+    for (const envelope of batch) {
+      const slotKey = this.sessionToKey.get(envelope.sessionId);
+      if (!slotKey) continue;
+      const attempt = this.attempts.get(slotKey);
+      if (!attempt || attempt.settled) continue;
+
+      const { causal } = attempt;
+      if (this.host.isTerminal(causal.raceId)) continue;
+      if (this.host.currentGeneration(causal.raceId) !== causal.generation) continue;
+
+      const epoch = envelope.producerEpoch;
+      if (epoch !== undefined && epoch !== causal.adapterEpoch) {
+        continue;
+      }
+
+      const ev = envelope.event;
+      const evTurnId = 'turnId' in ev && typeof ev.turnId === 'number' ? ev.turnId : undefined;
+      if (evTurnId !== undefined) {
+        if (this.host.commandIdForTurn) {
+          const ownerCmd = this.host.commandIdForTurn(causal.sessionId, evTurnId, epoch);
+          if (ownerCmd !== undefined && ownerCmd !== causal.commandId) {
+            continue;
+          }
+        }
+        if (ev.type === 'turn.started') {
+          causal.turnId = evTurnId;
+        } else if (causal.turnId !== undefined && evTurnId !== causal.turnId) {
+          continue;
+        }
+      }
+
+      const now = this.nowMs();
+      if (ev.type === 'turn.started') {
+        attempt.state = 'running';
+        attempt.foregroundIdle = false;
+        attempt.updatedAt = now;
+      } else if (ev.type === 'permission.request') {
+        attempt.state = 'awaiting';
+        attempt.foregroundIdle = false;
+        attempt.updatedAt = now;
+      } else if (ev.type === 'permission.resolved') {
+        if (attempt.state === 'awaiting') {
+          attempt.state = 'running';
+          attempt.updatedAt = now;
+        }
+      } else if (ev.type === 'turn.ended') {
+        if (ev.stopReason === 'cancelled') {
+          attempt.state = 'cancelled';
+        } else if (ev.stopReason === 'error' || ev.stopReason === 'interrupted') {
+          attempt.state = 'interrupted';
+        } else if (ev.backgroundPending === true) {
+          attempt.state = 'bg-drain';
+        } else {
+          attempt.state = 'settling';
+        }
+        attempt.updatedAt = now;
+      } else if (ev.type === 'session.status') {
+        if (ev.status === 'idle') {
+          attempt.foregroundIdle = true;
+        } else if (ev.status === 'awaiting') {
+          attempt.foregroundIdle = false;
+          attempt.state = 'awaiting';
+        } else if (ev.status === 'running' || ev.status === 'starting') {
+          attempt.foregroundIdle = false;
+        }
+        attempt.updatedAt = now;
+      }
+    }
+  }
+
+  /** 执行单角色回合（可选按瞬时错误自动重试）；重试退避与在飞状态全量受 Runner 托管。 */
+  async executeRoleTurn(spec: ExecuteRoleTurnSpec): Promise<string> {
+    if (spec.retryOnTransient === false) {
+      return this.runSingleAttempt(spec.group, spec.role, spec.sessionId, spec.text, spec.cfg, spec.attachments, spec.echoMessageId);
+    }
+
+    const maxAttempts = spec.retryText ? 3 : 2;
+    const raceId = spec.group.id;
+    const generation = this.host.currentGeneration(raceId);
+    let redeliverOriginal = false;
+
+    for (let attempt = 1; ; attempt++) {
+      if (this.host.isTerminal(raceId) || this.host.currentGeneration(raceId) !== generation) {
+        throw new RaceControlError('superseded', 'superseded');
+      }
+      try {
+        const original = attempt === 1 || redeliverOriginal;
+        return await this.runSingleAttempt(
+          spec.group,
+          spec.role,
+          spec.sessionId,
+          original ? spec.text : (spec.retryText ?? spec.text),
+          spec.cfg,
+          original ? spec.attachments : undefined,
+          attempt === 1 ? spec.echoMessageId : undefined,
+        );
+      } catch (err) {
+        if (!shouldRetryTurnError(err)) throw err;
+        if (attempt >= maxAttempts) throw err;
+        redeliverOriginal = isNotDeliveredError(err);
+        try {
+          await this.waitRetry(raceId, spec.role, spec.sessionId, generation, this.retryBackoffBaseMs * attempt);
+        } catch (waitErr) {
+          if (this.host.isTerminal(raceId) || this.host.currentGeneration(raceId) !== generation) {
+            throw new RaceControlError('superseded', 'superseded');
+          }
+          throw waitErr;
+        }
+        if (this.host.isTerminal(raceId) || this.host.currentGeneration(raceId) !== generation) {
+          throw new RaceControlError('superseded', 'superseded');
+        }
+      }
+    }
+  }
+
+  private waitRetry(
+    raceId: string,
+    role: RaceRole,
+    sessionId: string,
+    generation: number,
+    delayMs: number,
+  ): Promise<void> {
+    const { setTimeout: set = setTimeout, clearTimeout: clear = clearTimeout } = this.clock ?? {};
+    const key = roleSlotKey(raceId, role);
+    const attemptId = this.nextId();
+    const startedAt = this.nowMs();
+    return new Promise<void>((resolve, reject) => {
+      const cleanup = (): void => {
+        if (this.retryWaits.get(key)?.attemptId === attemptId) {
+          this.retryWaits.delete(key);
+        }
+      };
+      const timer = set(() => {
+        cleanup();
+        resolve();
+      }, delayMs);
+      this.retryWaits.set(key, {
+        raceId,
+        role,
+        sessionId,
+        generation,
+        attemptId,
+        startedAt,
+        abort: (mode) => {
+          clear(timer);
+          cleanup();
+          reject(
+            mode === 'user-stop'
+              ? new RaceControlError('user-abort', L('已手动停止该角色回合', 'Role turn stopped manually'))
+              : new RaceControlError('superseded', 'superseded'),
+          );
+        },
+      });
+    });
+  }
+
+  private runSingleAttempt(
+    g: RaceGroup,
+    role: RaceRole,
+    sessionId: string,
+    text: string,
+    cfg: RaceRoleConfig,
+    attachments?: string[],
+    echoMessageId?: string,
+  ): Promise<string> {
+    const key = roleSlotKey(g.id, role);
+    // 若同角色槽位仍有未结清旧尝试，先按 superseded 清理后再启动新尝试。
+    if (this.attempts.has(key)) {
+      this.abortRoleTurn(g.id, role, 'supersede', { cancelHost: false });
+    }
+
+    const generation = this.host.currentGeneration(g.id);
+    const adapterEpoch = this.host.adapterEpochOf?.(sessionId) ?? 0;
+    const causal: RoleTurnCausalIdentity = {
+      raceId: g.id,
+      generation,
+      attemptId: this.nextId(),
+      sessionId,
+      commandId: this.nextId(),
+      adapterEpoch,
+    };
+    const ownerStage = isWorkStage(g.stage) ? g.stage : undefined;
+    const closeTurnWindow = this.host.openTurnWindow(g);
+    const closeRoleWindow = this.host.openRoleTurnWindow(g, sessionId);
+    let windowsClosed = false;
+    const closeWindow = (): void => {
+      if (windowsClosed) return;
+      windowsClosed = true;
+      closeRoleWindow();
+      closeTurnWindow();
+    };
+
+    return new Promise<string>((resolve, reject) => {
+      const now = this.nowMs();
+      let off: () => void = () => undefined;
+
+      const detachAttempt = (): void => {
+        if (this.attempts.get(key) === active) {
+          this.attempts.delete(key);
+        }
+        if (this.sessionToKey.get(sessionId) === key) {
+          this.sessionToKey.delete(sessionId);
+        }
+      };
+
+      const finishFailed = (
+        state: RoleTurnAttemptState,
+        err: unknown,
+      ): void => {
+        if (active.settled) return;
+        active.settled = true;
+        active.state = state;
+        active.updatedAt = this.nowMs();
+        detachAttempt();
+        off();
+        closeWindow();
+        reject(err);
+      };
+
+      const active: ActiveAttempt = {
+        causal,
+        role,
+        state: 'delivering',
+        startedAt: now,
+        updatedAt: now,
+        foregroundIdle: false,
+        settled: false,
+        closeWindow,
+        offTurnEnded: () => off(),
+        supersede: (reason) => {
+          finishFailed(
+            'superseded',
+            reason ??
+              new RaceControlError(
+                'superseded',
+                L('角色回合等待被打断（superseded：剔除或重跑）', 'Role turn wait superseded (eliminated or re-run)'),
+              ),
+          );
+        },
+        cancelUserStop: () => {
+          finishFailed(
+            'cancelled',
+            new RaceControlError(
+              'user-abort',
+              L(
+                '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）',
+                'Role turn stopped manually — retry the current stage (optionally adjust the role config first)',
+              ),
+              { stopReason: 'cancelled' },
+            ),
+          );
+        },
+      };
+
+      this.attempts.set(key, active);
+      this.sessionToKey.set(sessionId, key);
+
+      off = this.host.onTurnEnded(
+        sessionId,
+        (stopReason, usage, quotaExhausted, costUsd, costPartial) => {
+          if (active.settled) return;
+          if (this.host.currentGeneration(causal.raceId) !== causal.generation) {
+            active.supersede();
+            return;
+          }
+          const latestEpoch = this.host.adapterEpochOf?.(sessionId);
+          if (latestEpoch !== undefined && latestEpoch < causal.adapterEpoch) {
+            return;
+          }
+
+          active.settled = true;
+          active.updatedAt = this.nowMs();
+          detachAttempt();
+          off();
+          closeWindow();
+          this.host.recordUsage(g, usage, costUsd, ownerStage, costPartial);
+          if (this.host.isTerminal(causal.raceId)) {
+            active.state = 'superseded';
+            reject(
+              new RaceControlError(
+                'superseded',
+                L('角色回合等待被打断（superseded：剔除或重跑）', 'Role turn wait superseded (eliminated or re-run)'),
+              ),
+            );
+            return;
+          }
+
+          if (stopReason === 'cancelled') {
+            active.state = 'cancelled';
+            reject(
+              new RaceControlError(
+                'user-abort',
+                L(
+                  '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）',
+                  'Role turn stopped manually — retry the current stage (optionally adjust the role config first)',
+                ),
+                { stopReason, quotaExhausted },
+              ),
+            );
+            return;
+          }
+          if (stopReason === 'error' || stopReason === 'interrupted') {
+            active.state = stopReason === 'interrupted' ? 'interrupted' : 'failed';
+            reject(
+              new RaceControlError(
+                quotaExhausted ? 'quota-exhausted' : 'turn-failed',
+                L(
+                  `角色回合异常结束（${stopReason}），可重试当前阶段（可先调整选手配置）`,
+                  `Role turn ended abnormally (${stopReason}) — retry the current stage (optionally adjust the racer config first)`,
+                ),
+                { stopReason, quotaExhausted },
+              ),
+            );
+            return;
+          }
+          active.state = 'succeeded';
+          resolve(this.host.transcript(sessionId));
+        },
+        causal.commandId,
+      );
+      active.offTurnEnded = off;
+
+      try {
+        this.host.prompt(sessionId, text, cfg.effort, attachments, echoMessageId, causal.commandId).catch((err) => {
+          finishFailed('failed', err instanceof Error ? err : new Error(String(err)));
+        });
+      } catch (err) {
+        finishFailed('failed', err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  /**
+   * 单角色中止原语：统一取代散落的 `pendingTurns / retryWaits / awaitingBgDrain / delete session` 清理。
+   *  - `'user-stop'`：仅停该角色；空闲 `bg-drain` 下绝不向适配器发 `cancelTurn`（契约 569）
+   *  - `'supersede'`：以 superseded 静默退场并关计时窗，但不解绑 `g.sessions[role]`
+   *  - `'retire-session'`：严格保序 ① 叫停在飞/清退避或空闲 bgDrain → ② 关闭计时窗 → ③ 解绑 `g.sessions[role]`（契约 350）
+   */
+  abortRoleTurn(
+    raceId: string,
+    role: RaceRole,
+    mode: RoleAbortMode,
+    opts?: { cancelHost?: boolean; sessionId?: string; cancelIfIdle?: boolean },
+  ): { stopped: boolean; hadActiveAttempt: boolean } {
+    const key = roleSlotKey(raceId, role);
+    const active = this.attempts.get(key);
+    const retryWait = this.retryWaits.get(key);
+    const sessionId = opts?.sessionId ?? active?.causal.sessionId ?? retryWait?.sessionId ?? this.host.resolveSessionId?.(raceId, role);
+
+    const idleBgDrain =
+      Boolean(sessionId) &&
+      ((active?.state === 'bg-drain' && active.foregroundIdle) ||
+        (this.isAwaitingBgDrain(sessionId!) && !this.isForegroundBusy(sessionId!)));
+
+    if (mode === 'user-stop') {
+      const busy =
+        Boolean(active) ||
+        Boolean(retryWait) ||
+        (Boolean(sessionId) && (this.isAwaitingBgDrain(sessionId!) || Boolean(this.host.isSessionBusy?.(sessionId!))));
+      if (!sessionId || !busy) return { stopped: false, hadActiveAttempt: false };
+
+      if (retryWait) {
+        retryWait.abort('user-stop');
+        return { stopped: true, hadActiveAttempt: true };
+      }
+      if (idleBgDrain) {
+        if (active && !active.settled) {
+          active.cancelUserStop();
+          this.unmarkBgDrain(sessionId);
+        } else {
+          this.consumeIdleBgDrainCancel(sessionId, false);
+        }
+        return { stopped: true, hadActiveAttempt: true };
+      }
+      this.host.cancelTurn(sessionId);
+      return { stopped: true, hadActiveAttempt: Boolean(active) };
+    }
+
+    // 'supersede' | 'retire-session'：严格遵循 ① 叫停/清等待 → ② 关计时窗 → ③ 解绑会话
+    const cancelHost = opts?.cancelHost ?? true;
+    const shouldCallCancel =
+      Boolean(sessionId) &&
+      cancelHost &&
+      !idleBgDrain &&
+      (opts?.cancelIfIdle !== false || Boolean(active) || Boolean(this.host.isSessionBusy?.(sessionId!)));
+
+    if (shouldCallCancel && sessionId) {
+      this.host.cancelTurn(sessionId);
+    } else if (sessionId && idleBgDrain) {
+      this.unmarkBgDrain(sessionId);
+    }
+
+    if (retryWait) {
+      retryWait.abort(mode);
+    }
+    if (active && !active.settled) {
+      active.supersede();
+    } else if (active) {
+      active.closeWindow();
+    }
+
+    if (sessionId && this.bgDrains.has(sessionId)) {
+      this.unmarkBgDrain(sessionId);
+    }
+
+    if (mode === 'retire-session' && sessionId) {
+      this.host.onRetireSession?.(raceId, role, sessionId);
+    }
+
+    return { stopped: Boolean(active || retryWait || shouldCallCancel), hadActiveAttempt: Boolean(active || retryWait) };
+  }
+
+  /** 只唤醒处于重试退避中的等待句柄（不惊动正常在飞回合；供 updateRacer 改思考档时复用）。 */
+  wakeRetryWait(raceId: string, role: RaceRole): boolean {
+    const retryWait = this.retryWaits.get(roleSlotKey(raceId, role));
+    if (!retryWait) return false;
+    retryWait.abort('supersede');
+    return true;
+  }
+
+  /** 叫停整场赛马所有角色回合与退避等待（用于 cancel）。 */
+  abortRaceTurns(raceId: string, mode: RoleAbortMode, opts?: { cancelIfIdle?: boolean }): void {
+    const seenRoles = new Set<RaceRole>();
+    for (const active of [...this.attempts.values()]) {
+      if (active.causal.raceId === raceId) {
+        seenRoles.add(active.role);
+        this.abortRoleTurn(raceId, active.role, mode, opts);
+      }
+    }
+    for (const rw of [...this.retryWaits.values()]) {
+      if (rw.raceId === raceId && !seenRoles.has(rw.role)) {
+        seenRoles.add(rw.role);
+        this.abortRoleTurn(raceId, rw.role, mode, opts);
+      }
+    }
+    const allRoles: RaceRole[] = ['racerA', 'racerB', 'racerC', 'preJudge', 'judge', 'builder', 'auditor'];
+    for (const role of allRoles) {
+      if (seenRoles.has(role)) continue;
+      const sid = this.host.resolveSessionId?.(raceId, role);
+      if (sid && (this.isSessionBusy(sid) || mode === 'retire-session')) {
+        this.abortRoleTurn(raceId, role, mode, { ...opts, sessionId: sid });
+      }
+    }
+  }
+
+  /** 会话被外部删除时，唤醒所有关联赛马中的在飞回合并按 retire-session 顺序清理。 */
+  abortSessionTurns(sessionId: string): void {
+    const key = this.sessionToKey.get(sessionId);
+    if (key) {
+      const active = this.attempts.get(key);
+      if (active) {
+        this.abortRoleTurn(active.causal.raceId, active.role, 'retire-session', { cancelHost: false, sessionId });
+      }
+    }
+    for (const rw of [...this.retryWaits.values()]) {
+      if (rw.sessionId === sessionId) {
+        this.abortRoleTurn(rw.raceId, rw.role, 'retire-session', { cancelHost: false, sessionId });
+      }
+    }
+    this.unmarkBgDrain(sessionId);
+  }
+
+  getRoleLiveState(raceId: string, role: RaceRole): RoleTurnLiveState | undefined {
+    const key = roleSlotKey(raceId, role);
+    const active = this.attempts.get(key);
+    const retryWait = this.retryWaits.get(key);
+    if (active) {
+      return {
+        raceId,
+        role,
+        sessionId: active.causal.sessionId,
+        generation: active.causal.generation,
+        attemptId: active.causal.attemptId,
+        commandId: active.causal.commandId,
+        adapterEpoch: active.causal.adapterEpoch,
+        ...(active.causal.turnId !== undefined ? { turnId: active.causal.turnId } : {}),
+        state: active.state,
+        inFlight: !active.settled,
+        retryingWait: false,
+        bgDrain: active.state === 'bg-drain' || this.isAwaitingBgDrain(active.causal.sessionId),
+        foregroundIdle: active.foregroundIdle,
+        startedAt: active.startedAt,
+        updatedAt: active.updatedAt,
+      };
+    }
+    if (retryWait) {
+      return {
+        raceId,
+        role,
+        sessionId: retryWait.sessionId,
+        generation: retryWait.generation,
+        attemptId: retryWait.attemptId,
+        commandId: retryWait.attemptId,
+        adapterEpoch: this.host.adapterEpochOf?.(retryWait.sessionId) ?? 0,
+        state: 'awaiting',
+        inFlight: true,
+        retryingWait: true,
+        bgDrain: this.isAwaitingBgDrain(retryWait.sessionId),
+        foregroundIdle: true,
+        startedAt: retryWait.startedAt,
+        updatedAt: this.nowMs(),
+      };
+    }
+    return undefined;
+  }
+
+  hasPendingTurnForSession(raceId: string, role: RaceRole, sessionId: string): boolean {
+    const active = this.attempts.get(roleSlotKey(raceId, role));
+    return Boolean(active && !active.settled && active.causal.sessionId === sessionId);
+  }
+
+  isSessionBusy(sessionId: string | undefined): boolean {
+    if (!sessionId) return false;
+    const key = this.sessionToKey.get(sessionId);
+    if (key && this.attempts.has(key)) return true;
+    for (const rw of this.retryWaits.values()) {
+      if (rw.sessionId === sessionId) return true;
+    }
+    return this.bgDrains.has(sessionId) || Boolean(this.host.isSessionBusy?.(sessionId));
+  }
+
+  private isForegroundBusy(sessionId: string): boolean {
+    if (this.host.isForegroundBusy) return this.host.isForegroundBusy(sessionId);
+    return Boolean(this.host.isSessionBusy?.(sessionId));
+  }
+
+  // ------------------------------------------------ awaitingBgDrain 单一真源
+
+  markBgDrain(sessionId: string, onTimeout: () => void, onCancel?: () => void): void {
+    if (this.bgDrains.has(sessionId)) return;
+    const schedule = this.clock?.setTimeout ?? setTimeout;
+    const timer = schedule(() => {
+      this.bgDrains.delete(sessionId);
+      this.host.onBgDrainChanged?.(sessionId, false, true);
+      onTimeout();
+    }, this.bgDrainMaxWaitMs);
+    this.bgDrains.set(sessionId, { timer, onCancel });
+    const key = this.sessionToKey.get(sessionId);
+    const active = key ? this.attempts.get(key) : undefined;
+    if (active && !active.settled) {
+      active.state = 'bg-drain';
+      active.updatedAt = this.nowMs();
+    }
+    this.host.onBgDrainChanged?.(sessionId, true, true);
+    log.info('race', 'role turn withheld pending background drain', { sessionId });
+  }
+
+  unmarkBgDrain(sessionId: string, emitEvent = true): boolean {
+    const entry = this.bgDrains.get(sessionId);
+    if (!entry) return false;
+    const clear = this.clock?.clearTimeout ?? clearTimeout;
+    clear(entry.timer);
+    this.bgDrains.delete(sessionId);
+    this.host.onBgDrainChanged?.(sessionId, false, emitEvent);
+    return true;
+  }
+
+  isAwaitingBgDrain(sessionId: string): boolean {
+    return this.bgDrains.has(sessionId);
+  }
+
+  /** 若会话当前处于空闲 awaitingBgDrain（无适配器前程忙碌），仅摘除挂起并按 cancelled 回调，绝不透传 cancelTurn。 */
+  consumeIdleBgDrainCancel(sessionId: string, foregroundBusy = this.isForegroundBusy(sessionId)): boolean {
+    const entry = this.bgDrains.get(sessionId);
+    if (!entry || foregroundBusy) return false;
+    this.unmarkBgDrain(sessionId);
+    if (entry.onCancel) queueMicrotask(() => entry.onCancel?.());
+    return true;
+  }
+
+  dispose(): void {
+    this.offDomainEvents?.();
+    this.offDomainEvents = undefined;
+    for (const sid of [...this.bgDrains.keys()]) {
+      this.unmarkBgDrain(sid);
+    }
+    for (const rw of [...this.retryWaits.values()]) {
+      rw.abort('supersede');
+    }
+    for (const active of [...this.attempts.values()]) {
+      if (!active.settled) active.supersede();
+    }
+  }
+}

@@ -25,6 +25,7 @@ import type {
   SessionStatus,
   ShadowRefusal,
   SlashCommandInfo,
+  SwarmSnapshot,
   ToolCallContent,
   ToolCallStatus,
   TowerSnapshot,
@@ -55,7 +56,7 @@ export type EngineStreamEvent =
   /** Echo of a user prompt injected outside the renderer (remote direct send /
    *  cron runs / steer). messageId 与主进程 changeTracker 的 undo 快照共用
    *  （steer / 远程直发才有）。 */
-  | { type: 'user.echo'; turnId: number; text: string; attachments?: string[]; selections?: import('./types').ChatSelection[]; messageId?: string; sentAsGoal?: boolean }
+  | { type: 'user.echo'; turnId: number; text: string; attachments?: string[]; selections?: import('./types').ChatSelection[]; messageId?: string; sentAsGoal?: boolean; raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'] }
   /** 引擎确认已真正消费一次 steer 注入（codex：pending input 被 drain 并产出
    *  匹配 client_user_message_id 的 userMessage item）。此前 steer 只是被 RPC
    *  接受、尚未发给 LLM —— 消费方（SessionManager）应借此延迟 user.echo，
@@ -331,6 +332,8 @@ export type HostSessionEvent =
    *  渲染层行条/看板据此渲染；切会话/冷启动/重连走 `tower:snapshot` 补拉
    *  （与 session.shadowRefusal 同教训：缺补拉通道即丢行条）。 */
   | { type: 'tower.snapshot'; snapshot: TowerSnapshot }
+  /** Antigravity 原生 Swarm 只读快照（`brain/<id>/.system_generated/swarm/` 投影）。 */
+  | { type: 'swarm.snapshot'; snapshot: SwarmSnapshot }
   /** 定时任务在绑定会话忙碌时插入排队队列（主进程 → 渲染层指令）——
    *  渲染层折进 outbox（source:'cron' 角标），与用户手打排队同一 FIFO，
    *  当前回合结束后自动出队作为新一轮发送；队列经 outbox.json 落盘不丢。 */
@@ -436,6 +439,7 @@ export const ENGINE_EVENT_OWNERSHIP: Readonly<Record<AnyOwnedEngineEvent['type']
   'session.dispatching': 'host',
   'session.shadowRefusal': 'host',
   'tower.snapshot': 'host',
+  'swarm.snapshot': 'host',
   'cron.enqueue': 'host',
   'remote.enqueue': 'host',
   'remote.steer': 'host',

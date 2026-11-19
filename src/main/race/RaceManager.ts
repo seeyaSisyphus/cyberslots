@@ -14,26 +14,40 @@ import { join } from 'node:path';
 
 import { IPC } from '@shared/ipc';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
-import type { EngineId, UsageInfo } from '@shared/types';
+import type { EngineEventEnvelope, EngineId, UsageInfo } from '@shared/types';
 import { engineManifest } from '@shared/engines';
-import { engineTurnSettleQuietMs } from '@shared/engineCapabilities';
-import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from '@shared/race';
+import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceOutcome, RaceRole, RaceRoleConfig } from '@shared/race';
+import { isTerminalStage, raceOutcome } from '@shared/race';
+import type { RaceViewEnvelopeHead, RaceViewModel } from '@shared/raceViewModel';
 import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
+import { buildRaceResultReport } from '@shared/raceResultReport';
 import { RaceNotDeliveredError } from './raceChainError';
 import { raceImageLimitForEngines } from '@shared/mobileImagePolicy';
+import { projectBackgroundActivity } from '@shared/backgroundTask';
 import type { SessionPort } from '../app/sessionPort';
-import { BG_DRAIN_MAX_WAIT_MS, isNoOpTurnEnd, settleEngineTurn } from '../infra/turnSettle';
+import { isNoOpTurnEnd, settleEngineTurn } from '../infra/turnSettle';
 import type { SettingsStore } from '../config/settings';
 import { automatedPromptBlockedError } from '../infra/automatedPromptGuard';
-import { L } from '../i18n';
+import { L, mainLang } from '../i18n';
 import { log } from '../log/logger';
 import { estimateRowCostUsd, findPricingWithGatewayFallback, pricingTable } from '../usage/pricing';
-import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
+import { RaceOrchestrator, type RaceClock, type RaceOrchestratorOptions, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
 import { RaceRepository } from './RaceRepository';
+import { RaceViewModelProjector, RaceViewPushCoalescer, type ReadClaudeAliasesFn } from './raceViewModel';
 import { inlineOmpLocalArtifacts } from './engineArtifacts';
 import { buildRaceContextSnapshot, isPlanningRole, parseRaceContextRecipe, rebindRaceContextSnapshot, sliceInheritedHistory } from '@shared/raceContext';
 import { RaceHistoryStore } from './raceHistoryStore';
 import { randomUUID } from 'node:crypto';
+
+export type { RaceClock };
+
+export interface RaceManagerOptions extends RaceOrchestratorOptions {
+  settleMsOverride?: number;
+  verifyMsOverride?: number;
+  bgDrainMaxWaitMs?: number;
+  readClaudeAliases?: ReadClaudeAliasesFn;
+  initialEpoch?: number;
+}
 
 /** omp 家族（本地工件内联桥）的**工件目录键**（= `engineArtifacts` 匹配的引擎会话 id）：
  *   · `omp`（ACP）：engineSessionId 就是引擎会话 id，直接用；
@@ -55,6 +69,46 @@ const RACE_SNAPSHOT_RETAIN_MS = 30 * 24 * 60 * 60 * 1000;
 /** 进程内冻结快照 LRU：重试需要最近场次，但不允许长期累积完整工具输出。 */
 const RACE_SNAPSHOT_CACHE_MAX = 8;
 
+function raceRoleLabel(role: RaceRole, lang: 'zh' | 'en'): string {
+  const labels: Record<RaceRole, [string, string]> = {
+    racerA: ['选手 A', 'Racer A'],
+    racerB: ['选手 B', 'Racer B'],
+    racerC: ['选手 C', 'Racer C'],
+    judge: ['裁判', 'Judge'],
+    builder: ['执行者', 'Builder'],
+    auditor: ['审计', 'Auditor'],
+    preJudge: ['AI 初审', 'AI Pre-judge'],
+  };
+  return labels[role][lang === 'en' ? 1 : 0];
+}
+
+function raceDoneAnnouncementText(
+  prompt: string,
+  version: number,
+  outcome: RaceOutcome,
+  lang: 'zh' | 'en',
+): string {
+  const short = prompt.slice(0, 40);
+  if (outcome === 'overridden') {
+    return lang === 'en'
+      ? `🏇 Race complete: “${short}” · results delivered via manual override (audit failed, final plan v${version}). Click 🏇 in the composer to review the whole run and artifacts`
+      : `🏇 赛马完成：「${short}」· 成果已交付（人工放行，审计未通过，最终方案 v${version}）。点输入栏 🏇 可回看全程与产物`;
+  }
+  if (outcome === 'delivered') {
+    return lang === 'en'
+      ? `🏇 Race complete: “${short}” · results delivered (final plan v${version}). Click 🏇 in the composer to review the whole run and artifacts`
+      : `🏇 赛马完成：「${short}」· 成果已交付（最终方案 v${version}）。点输入栏 🏇 可回看全程与产物`;
+  }
+  if (outcome === 'undelivered') {
+    return lang === 'en'
+      ? `🏇 Race not delivered: “${short}” — audit failed and the repair budget is exhausted; you can override or review. Click 🏇 in the composer to review`
+      : `🏇 赛马未交付：「${short}」—— 审计未通过且修复轮次已用尽，可人工放行或回看。点输入栏 🏇 可回看`;
+  }
+  return lang === 'en'
+    ? `🏇 Race stopped: “${short}” (not delivered). Click 🏇 in the composer to review`
+    : `🏇 赛马已停止：「${short}」（未交付）。点输入栏 🏇 可回看`;
+}
+
 function assertRaceImageLimit(count: number, roles: RaceGroup['roles']): void {
   const limit = raceImageLimitForEngines([roles.racerA?.engine, roles.racerB?.engine, roles.racerC?.engine]);
   if (count > limit) throw new Error(L(`图片数量超过本场比赛上限（最多 ${limit} 张，含宿主继承图片）。`, `Too many images for this race (max ${limit}, including inherited images).`));
@@ -63,18 +117,14 @@ function assertRaceImageLimit(count: number, roles: RaceGroup['roles']): void {
 export class RaceManager implements RaceSessionHost {
   private target: WebContents | undefined;
   /** 远程手机端事件出口（index.ts 装配；缺省仅桌面渲染层收事件）。 */
-  private remoteEmitter: ((raceId: string, event: RaceEvent) => void) | undefined;
+  private remoteEmitter: ((raceId: string, event: RaceEvent, envelope: RaceEventEnvelope) => void) | undefined;
   private readonly orchestrator: RaceOrchestrator;
+  private readonly projector: RaceViewModelProjector;
+  /** 远程 WS 推送经 250ms 合并后出队，独立分配单调序号以免被合并的帧制造假 gap。 */
+  private readonly remoteProjector: RaceViewModelProjector;
+  private readonly syncCoalescer: RaceViewPushCoalescer;
+  private readonly offDomainSync: (() => void) | undefined;
   /** 已做过开局账号预检的赛马（每场仅一次，内存态）。 */
-  /** 后台挂起的角色会话：turn.ended 时 backgroundPending=true（引擎后台任务
-   *  存活或待接续）即会话未「消停」——该角色回合暂缓结算、不推进阶段，
-   *  等无挂起回合收尾（典型为后台结果接续回合的 stopReason='background'
-   *  结束）视为真正收尾。随订阅注销/赛马收官/会话删除清理。
-   *  每个挂起带一张绝对超时定时器：引擎账本假阳性/后台任务僵死时 drain
-   *  永远不会来，超时就按现有 transcript 交卷，杜绝赛马永久挂死
-   *  （2026-09-11 codex 初审 wait_agent 回合内消费完子代理结果、接续回合
-   *  不到来导致的死锁事故）。 */
-  private readonly awaitingBgDrain = new Map<string, NodeJS.Timeout>();
 
   private readonly historyStore = new RaceHistoryStore(join(app.getPath('userData'), 'raceContext'));
   /** 冻结快照进程内缓存：不可变内容无需每个角色都同步 readFileSync + JSON.parse。 */
@@ -85,18 +135,28 @@ export class RaceManager implements RaceSessionHost {
     () => join(app.getPath('userData'), 'races.json'),
     (role) => this.defaultEngineFor(role),
   );
+  private readonly nowMs: () => number;
+  private readonly nextId: () => string;
+  private readonly deliveryChains = new Map<string, Promise<void>>();
+  private readonly lastRevisionSent = new Map<string, number>();
 
-  constructor(private readonly sessions: SessionPort, private readonly settings: SettingsStore) {
+  constructor(
+    private readonly sessions: SessionPort,
+    private readonly settings: SettingsStore,
+    private readonly options: RaceManagerOptions = {},
+  ) {
+    this.nowMs = options.clock ? () => options.clock!.now() : Date.now;
+    this.nextId = options.idGenerator ?? randomUUID;
     const { groups: persisted, needsWrite, authoritative } = this.repo.load(new Set(this.sessions.list().map((s) => s.id)));
     // 只有成功解析 races.json 才允许清理；文件缺失/损坏都不是「全部已删除」的授权。
     if (authoritative) {
-      const now = Date.now();
+      const now = this.nowMs();
       const retained = new Set(persisted.filter((g) => g.stage !== 'done' || now - g.updatedAt <= RACE_SNAPSHOT_RETAIN_MS).map((g) => g.id));
       for (const raceId of this.historyStore.retain(retained)) {
         this.historyCache.delete(raceId);
       }
     }
-    this.orchestrator = new RaceOrchestrator(this, persisted);
+    this.orchestrator = new RaceOrchestrator(this, persisted, options);
     this.backfillBuilderLinks(persisted);
     // 历史赛马角色会话的宿主家族挂接补齐（2026-09-25 前的数据没有 parentId，
     // 角色会话活动顶不起宿主行的「最近更新」排序）。幂等：只补尚无挂接者。
@@ -108,6 +168,24 @@ export class RaceManager implements RaceSessionHost {
     // 载入期归一（引擎归一 / 旧形态升级）一次性落盘，避免每次启动重复迁移；
     // 与 sessions.json / cron-tasks.json 的「幂等迁移 + 立即落盘」同纪律。
     if (needsWrite) this.persist(persisted);
+    this.projector = new RaceViewModelProjector(sessions, {
+      isAwaitingBgDrain: (sid) => this.isAwaitingBgDrain(sid),
+      readClaudeAliases: options.readClaudeAliases,
+      initialEpoch: options.initialEpoch,
+      now: this.nowMs,
+    });
+    this.remoteProjector = new RaceViewModelProjector(sessions, {
+      isAwaitingBgDrain: (sid) => this.isAwaitingBgDrain(sid),
+      readClaudeAliases: options.readClaudeAliases,
+      initialEpoch: this.projector.currentEpoch,
+      now: this.nowMs,
+    });
+    this.syncCoalescer = new RaceViewPushCoalescer({
+      onFlush: (raceId, event) => this.emit(raceId, event),
+    });
+    this.offDomainSync = this.sessions.domainEvents?.onEnvelopeBatch((batch) => {
+      this.handleRoleSessionDomainBatch(batch);
+    });
   }
 
   /** Renderer webContents that receives race events. */
@@ -116,8 +194,13 @@ export class RaceManager implements RaceSessionHost {
   }
 
   /** 装配远程推送出口：每个 race event 同时广播到手机端。 */
-  setRemoteEmitter(emitter: (raceId: string, event: RaceEvent) => void): void {
+  setRemoteEmitter(emitter: (raceId: string, event: RaceEvent, envelope: RaceEventEnvelope) => void): void {
     this.remoteEmitter = emitter;
+  }
+
+  dispose(): void {
+    this.offDomainSync?.();
+    this.syncCoalescer.dispose();
   }
 
   // ---------------------------------------------------- public API (IPC)
@@ -132,7 +215,7 @@ export class RaceManager implements RaceSessionHost {
   }
 
   create(req: RaceCreateRequest): RaceGroup {
-    const id = randomUUID();
+    const id = this.nextId();
     const recipe = req.contextRecipe ? parseRaceContextRecipe(req.contextRecipe) : undefined;
     if (req.contextRecipe && !recipe) throw new Error(L('上下文选择格式无效。', 'Invalid race context recipe.'));
     const hasSnapshotRole = Object.entries(req.roles).some(([role, cfg]) => !!cfg && isPlanningRole(role as RaceRole));
@@ -191,85 +274,111 @@ export class RaceManager implements RaceSessionHost {
     return this.orchestrator.get(raceId) ?? null;
   }
 
+  viewModels(opts: { includeBodies?: boolean } = { includeBodies: true }): RaceViewModel[] {
+    return this.orchestrator.list().map((g) => this.projector.projectCurrent(g, opts));
+  }
+
+  viewModel(raceId: string, opts: { includeBodies?: boolean } = { includeBodies: true }): RaceViewModel | null {
+    const g = this.orchestrator.get(raceId);
+    return g ? this.projector.projectCurrent(g, opts) : null;
+  }
+
+  viewHead(raceId: string): RaceViewEnvelopeHead | null {
+    const g = this.orchestrator.get(raceId);
+    return g ? this.projector.currentHead(g.id, g.revision ?? 0) : null;
+  }
+
+  /** 读取远程传输层最近已发布的序列头（供 race.list / race.get / 命令回执对齐，不跳号）。 */
+  remoteViewHead(raceId: string): RaceViewEnvelopeHead | null {
+    const g = this.orchestrator.get(raceId);
+    return g ? this.remoteProjector.currentHead(g.id, g.revision ?? 0) : null;
+  }
+
+  /** 远程合并推送出队时分配下一连续 `(producerEpoch, seq)`。 */
+  nextRemoteViewHead(raceId: string, revision?: number): RaceViewEnvelopeHead {
+    const rev = revision ?? this.orchestrator.get(raceId)?.revision ?? 0;
+    return this.remoteProjector.nextHead(raceId, rev);
+  }
+
   /** 该角色会话是否正处于后台挂起等 drain 窗口（供测试/投影查询）。 */
   isAwaitingBgDrain(sessionId: string): boolean {
-    return this.awaitingBgDrain.has(sessionId);
+    return this.orchestrator.roleRunner.isAwaitingBgDrain(sessionId);
   }
 
   /** 用户选定采纳策略（+可选评语）→ 裁判产出最终方案。 */
   adopt(raceId: string, strategy: RaceAdoptStrategy, comment?: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'adopt' })) return;
     log.info('race', 'adopt strategy', { raceId, strategy, hasComment: !!comment });
-    this.orchestrator.adoptStrategy(raceId, strategy, comment);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.adoptStrategy(raceId, strategy, comment));
   }
 
   revise(raceId: string, annotation: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'revise' })) return;
-    this.orchestrator.reviseJudge(raceId, annotation);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.reviseJudge(raceId, annotation));
   }
 
   finalize(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'finalize' })) return;
     log.info('race', 'finalize plan → building', { raceId });
-    this.orchestrator.finalize(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.finalize(raceId));
   }
 
   /** 重启后继续被打断的赛马（重跑当前阶段）。 */
   resume(raceId: string): void {
     log.info('race', 'resume requested', { raceId });
-    this.orchestrator.resume(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.resume(raceId));
   }
 
   /** 审计未通过时由用户人工放行：接受当前实现并交付。 */
   overrideAudit(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'overrideAudit' })) return;
     log.info('race', 'override audit requested', { raceId });
-    this.orchestrator.overrideAudit(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.overrideAudit(raceId));
   }
 
   /** 重试前调整角色配置（选手 A/B/C、裁判、执行者、审计）。 */
   updateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'updateRole', role })) return;
-    this.orchestrator.updateRole(raceId, role, cfg);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.updateRole(raceId, role, cfg));
   }
 
   /** 单选手重试：只补跑该选手当前阶段回合。 */
   retryRacer(raceId: string, role: RaceRole): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'retryRacer', role })) return;
-    this.orchestrator.retryRacer(raceId, role);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.retryRacer(raceId, role));
   }
 
   /** 单角色停止：只中止该角色当前回合（不终止整场赛马）。返回是否真有在飞回合被停。 */
   stopRole(raceId: string, role: RaceRole): boolean {
     if (!this.rejectIfNotAllowed(raceId, { type: 'stopRole', role })) return false;
-    return this.orchestrator.stopRole(raceId, role);
+    return this.runSynchronizedCommand(raceId, () => this.orchestrator.stopRole(raceId, role));
   }
 
   /** ④a 反悔：撤回采纳决策，回到选策略关口（约束在编排器）。 */
   revokeAdopt(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'revokeAdopt' })) return;
     log.info('race', 'adopt revoked', { raceId });
-    this.orchestrator.revokeAdopt(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.revokeAdopt(raceId));
   }
 
   /** 让裁判按既定策略重新出方案（换裁判引擎后手动重跑）。 */
   rerunJudge(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'rerunJudge' })) return;
-    this.orchestrator.rerunJudge(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.rerunJudge(raceId));
   }
 
   /** 采纳 AI 初审的推荐策略（等同于用推荐策略调 adopt）。 */
   acceptPreJudge(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'acceptPreJudge' })) return;
     log.info('race', 'accept pre-judge requested', { raceId });
-    this.orchestrator.acceptPreJudge(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.acceptPreJudge(raceId));
   }
 
   /** 忽略 AI 初审推荐，回到纯人工 4 选 1。 */
   dismissPreJudge(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'dismissPreJudge' })) return;
     log.info('race', 'dismiss pre-judge requested', { raceId });
-    this.orchestrator.dismissPreJudge(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.dismissPreJudge(raceId));
   }
 
   /** Inject into the current builder/auditor turn; resolve only after actual steer acceptance. */
@@ -281,23 +390,49 @@ export class RaceManager implements RaceSessionHost {
   eliminateRacer(raceId: string, role: RaceRole): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'eliminateRacer', role })) return;
     log.info('race', 'racer eliminated', { raceId, role });
-    this.orchestrator.eliminateRacer(raceId, role);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.eliminateRacer(raceId, role));
   }
 
-  /** 取消会话当前回合（剔除选手时就地叫停；区别于整场 cancel）。 */
+  /** 若角色会话正处于前台空闲的 awaitingBgDrain 窗口，直接摘除挂起并按 cancelled 结算，不触发底层适配器 cancel。 */
+  consumeIdleBgDrainCancel(sessionId: string): boolean {
+    return this.orchestrator.roleRunner.consumeIdleBgDrainCancel(
+      sessionId,
+      Boolean(this.sessions.isSessionBusy?.(sessionId)),
+    );
+  }
+
+  /** 取消会话当前回合（剔除选手/单角色停止时就地叫停；区别于整场 cancel）。
+   *  仅处于 `awaitingBgDrain` 且前台适配层已空闲时，直接摘除挂起并异步按
+   *  `cancelled` 结算 —— 绝不透传空转的 `sessions.cancel`，避免让 Claude 等适配器
+   *  把 `cancelRequested` 污染到下一回合或挂死 15 分钟等待窗。 */
   cancelTurn(sessionId: string): void {
+    if (this.consumeIdleBgDrainCancel(sessionId)) {
+      return;
+    }
     void this.sessions.cancel(sessionId);
   }
 
   /** 裁判选策略前回退：清空产物重跑双规划。 */
   restartPlanning(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'restartPlanning' })) return;
-    this.orchestrator.restartPlanning(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.restartPlanning(raceId));
   }
 
   cancel(raceId: string): void {
     log.info('race', 'race cancelled', { raceId });
-    this.orchestrator.cancel(raceId);
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.cancel(raceId));
+  }
+
+  private runSynchronizedCommand<T>(raceId: string, fn: () => T): T {
+    const result = fn();
+    const after = this.orchestrator.get(raceId);
+    if (after) {
+      const rev = after.revision ?? 0;
+      if (this.lastRevisionSent.get(raceId) !== rev) {
+        this.emit(raceId, { type: 'race.sync' });
+      }
+    }
+    return result;
   }
 
   // ------------------------------------------------ RaceSessionHost impl
@@ -407,25 +542,29 @@ export class RaceManager implements RaceSessionHost {
    *  统计）；含 approx 估算则整体标 approx，由编排器拒记（kimi 不计）。
    *  交卷时按费率表（findPricing + estimateRowCostUsd，与主进程用量统计
    *  同口径）估算 costUsd 一并上报；未匹配费率（如 relay 别名）不传，不计。 */
-  onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean, costUsd?: number) => void, expectedCommandId?: string): () => void {
-    // codex 内部回合的间隔实测可达 3-4s（大任务拆回合、回合间要思考），2s
-    // 静默窗会在执行者还在写文件时误判交卷 → 审计拿到空改动摘要误判 FAIL
-    // （2026-08-08 fork 赛马事故）。codex 放宽到 8s，其余引擎维持 2s。
-    const engine = this.sessions.engineRef(sessionId)?.engine;
-    const settleMs = engine ? engineTurnSettleQuietMs(engine) : 2000;
+  onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean, costUsd?: number, costPartial?: boolean) => void, expectedCommandId?: string): () => void {
+    // 统一从主进程已解析的 ProtocolProfile.turnSettlement 取 K2 回合结算配置（单一真源）。
+    const profile = this.sessions.turnSettlementProfileFor?.(sessionId);
+    const settleMs = this.options.settleMsOverride ?? profile?.quietWindowMs ?? 2000;
+    const verifyMs = this.options.verifyMsOverride ?? profile?.noOpVerifyMs;
     return settleEngineTurn({
       sessionId,
       subscribe: (sid, fn) => this.sessions.subscribe(sid, fn),
       automatedPromptBlockingStatus: (sid) => this.sessions.automatedPromptBlockingStatus(sid),
       pendingAccountRecovery: (sid) => this.sessions.pendingAccountRecovery?.(sid),
+      profile,
       settleMs,
+      verifyMs,
+      clock: this.options.clock,
       logScope: 'race',
       expectedCommandId,
-      commandIdForTurn: (turnId) => this.sessions.commandIdForTurn(sessionId, turnId),
-      onMarkBgDrain: (sid, onTimeout) => this.markBgDrain(sid, onTimeout),
+      commandIdForTurn: (turnId, producerEpoch) => this.sessions.commandIdForTurn(sessionId, turnId, producerEpoch),
+      onMarkBgDrain: (sid, onTimeout, onCancel) => this.markBgDrain(sid, onTimeout, onCancel),
       onUnmarkBgDrain: (sid) => this.unmarkBgDrain(sid),
+      isBackgroundActive: (sid) => this.isBackgroundActive(sid),
       onSettled: ({ stopReason, usage, quotaExhausted, contextUsed, resolvedModel }) => {
-        cb(stopReason, usage, quotaExhausted, this.estimateTurnCostUsd(sessionId, usage, contextUsed, resolvedModel));
+        const est = this.estimateTurnCost(sessionId, usage, contextUsed, resolvedModel);
+        cb(stopReason, usage, quotaExhausted, est.costUsd, est.costPartial);
       },
     });
   }
@@ -474,68 +613,99 @@ export class RaceManager implements RaceSessionHost {
    *  取 `sessionModelOf`（单会话直查）而非 `list().find(...)`：后者每次都要跑
    *  全量家族时间戳排序（`computeFamilyTimestamps`），而本方法在每个角色回合
    *  交卷时都会调用。 */
-  private estimateTurnCostUsd(
+  private estimateTurnCost(
     sessionId: string,
     usage: UsageInfo,
     contextUsed?: number,
     resolvedModel?: string,
-  ): number | undefined {
+  ): { costUsd?: number; costPartial?: boolean } {
     const input = usage.inputTokens ?? 0;
     const output = usage.outputTokens ?? 0;
-    if (!input && !output) return undefined;
+    if (!input && !output) return {};
     const raw = resolvedModel?.trim() || this.sessions.sessionModelOf(sessionId) || '';
     // 先按原始分段查用户专属费率，未命中再按归一计费键查官方裸名条目。
     // 顺序不能反：裸 `deepseek-flash` 在内置表有价时，`wb/g:deepseek-flash`
     // 的用户定制价也必须优先，而不是被内置价抢先短路。
     const table = pricingTable();
-    const normalized = this.sessions.normalizeModelName?.(raw) ?? raw;
-    const entry = findPricingWithGatewayFallback(raw, table) ?? findPricingWithGatewayFallback(normalized, table);
-    if (!entry) return undefined;
+    const now = this.nowMs();
+    const cnyRate = this.settings.get().cnyRate;
+    const lookupEntry = (modelKey: string) => {
+      if (!modelKey) return undefined;
+      const normalized = this.sessions.normalizeModelName?.(modelKey) ?? modelKey;
+      return findPricingWithGatewayFallback(modelKey, table) ?? findPricingWithGatewayFallback(normalized, table);
+    };
+    if (usage.byModel?.length) {
+      let sum = 0;
+      let matched = false;
+      let sawPositiveSeg = false;
+      let missedPositiveSeg = false;
+      for (const seg of usage.byModel) {
+        if (!seg.inputTokens && !seg.outputTokens) continue;
+        sawPositiveSeg = true;
+        const entry = lookupEntry(seg.model.trim() || raw);
+        if (!entry) {
+          missedPositiveSeg = true;
+          continue;
+        }
+        const segCached = Math.min(seg.cachedInputTokens ?? 0, seg.inputTokens);
+        sum += estimateRowCostUsd(entry, now, seg.inputTokens, seg.outputTokens, segCached, cnyRate, contextUsed);
+        matched = true;
+      }
+      if (sawPositiveSeg) {
+        return matched ? { costUsd: sum, ...(missedPositiveSeg ? { costPartial: true } : {}) } : {};
+      }
+    }
+    const entry = lookupEntry(raw);
+    if (!entry) return {};
     const cached = Math.min(usage.cachedInputTokens ?? 0, input);
-    return estimateRowCostUsd(entry, Date.now(), input, output, cached, this.settings.get().cnyRate, contextUsed);
+    return { costUsd: estimateRowCostUsd(entry, now, input, output, cached, cnyRate, contextUsed) };
+  }
+
+  /** 会话是否仍有会阻塞回合交卷的引擎后台任务或待接续结果。 */
+  private isBackgroundActive(sessionId: string): boolean {
+    const counts = this.sessions.remoteBackgroundCounts?.(sessionId);
+    const tasks = this.sessions.backgroundTasksSnapshot?.(sessionId)?.tasks;
+    return projectBackgroundActivity({
+      bgAlive: counts?.alive,
+      bgPending: counts?.pending,
+      tasks,
+    }).blocksTurnCompletion;
   }
 
   /** 登记后台挂起并挂绝对超时（已挂起 = 保持原定时器不重置，日志只记一次）。
    *  超时回调由登记处的订阅闭包提供（拿得到 settle/acc/cb），标记清除即
    *  定时器清除，绝不会过期误火。 */
   private syncBgDrainOnGroup(sessionId: string, awaiting: boolean, emitEvent = true): void {
-    for (const g of this.orchestrator.list()) {
-      if (!Object.values(g.sessions).includes(sessionId)) continue;
-      const prev = g.bgDrainSessions ?? [];
-      const has = prev.includes(sessionId);
-      if (awaiting && !has) g.bgDrainSessions = [...prev, sessionId];
-      else if (!awaiting && has) {
-        const next = prev.filter((id) => id !== sessionId);
-        if (next.length) g.bgDrainSessions = next;
-        else delete g.bgDrainSessions;
-      }
-      if (emitEvent && g.stage !== 'done' && !g.interrupted) {
-        this.emit(g.id, { type: 'race.bgDrain', sessionId, awaiting });
-      }
-      return;
-    }
+    this.orchestrator.syncBgDrain(sessionId, awaiting, emitEvent);
   }
 
-  private markBgDrain(sessionId: string, onTimeout: () => void): void {
-    if (this.awaitingBgDrain.has(sessionId)) return;
-    const timer = setTimeout(() => {
-      this.awaitingBgDrain.delete(sessionId);
-      this.syncBgDrainOnGroup(sessionId, false);
-      onTimeout();
-    }, BG_DRAIN_MAX_WAIT_MS);
-    this.awaitingBgDrain.set(sessionId, timer);
-    this.syncBgDrainOnGroup(sessionId, true);
-    log.info('race', 'role turn withheld pending background drain', { sessionId });
+  private markBgDrain(sessionId: string, onTimeout: () => void, onCancel?: () => void): void {
+    this.orchestrator.roleRunner.markBgDrain(sessionId, onTimeout, onCancel);
   }
 
   /** 摘挂起标记（并清超时定时器）；返回是否曾挂起（语义同原 Set.delete）。 */
   private unmarkBgDrain(sessionId: string, emitEvent = true): boolean {
-    const timer = this.awaitingBgDrain.get(sessionId);
-    if (!timer) return false;
-    clearTimeout(timer);
-    this.awaitingBgDrain.delete(sessionId);
-    this.syncBgDrainOnGroup(sessionId, false, emitEvent);
-    return true;
+    return this.orchestrator.roleRunner.unmarkBgDrain(sessionId, emitEvent);
+  }
+
+  onBgDrainChanged(sessionId: string, awaiting: boolean, emitEvent: boolean): void {
+    this.syncBgDrainOnGroup(sessionId, awaiting, emitEvent);
+  }
+
+  adapterEpochOf(sessionId: string): number {
+    return this.sessions.adapterEpochOf?.(sessionId) ?? 0;
+  }
+
+  commandIdForTurn(sessionId: string, turnId: number, producerEpoch?: number): string | undefined {
+    return this.sessions.commandIdForTurn?.(sessionId, turnId, producerEpoch);
+  }
+
+  subscribeDomainEvents(listener: (batch: readonly EngineEventEnvelope[]) => void): () => void {
+    return this.sessions.domainEvents?.onEnvelopeBatch(listener) ?? (() => undefined);
+  }
+
+  isForegroundBusy(sessionId: string): boolean {
+    return Boolean(this.sessions.isSessionBusy?.(sessionId));
   }
 
   /** 会话删除时的赛马侧级联（由 ipc.ts 的 sessionDelete 处理器接线调用，
@@ -562,33 +732,198 @@ export class RaceManager implements RaceSessionHost {
     return this.sessions.hasSession(sessionId);
   }
 
+  /** 会话是否仍在运行/阻塞或挂起等 drain —— 供 RaceOrchestrator 识别已与 pendingTurns 解耦的在飞回合。 */
+  isSessionBusy(sessionId: string): boolean {
+    return Boolean(this.sessions.isSessionBusy?.(sessionId)) || this.isAwaitingBgDrain(sessionId);
+  }
+
+  /** 等待当前全部宿主交付与公告异步任务收尾（场景测试与退出收尾用）。 */
+  async flushHostDeliveries(): Promise<void> {
+    while (this.deliveryChains.size > 0) {
+      await Promise.allSettled([...this.deliveryChains.values()]);
+    }
+  }
+
   emit(raceId: string, event: RaceEvent): void {
+    if (event.type !== 'race.sync') this.syncCoalescer.cancel(raceId);
     // Builder 会话创建/赛马收官时，把它的变更台账挂到主对话 —— 主对话的
     // 「文件变更」面板从此可看到并直接接受/回退赛马写入（同 cwd 才挂接）。
     if (event.type === 'race.role' && event.role === 'builder') this.linkBuilderToHost(raceId);
+    if (event.type === 'race.eliminated') this.deliverEliminatedAnnouncement(raceId, event.role);
     // 赛马收官（完成/取消/人工放行统一发 race.done）：清掉本场角色会话
-    // 可能残留的后台挂起标记；兜底补一次挂接（旧数据/重启恢复路径）。
+    // 可能残留的后台挂起标记；兜底补一次挂接并由主进程幂等交付结果卡与公告。
     if (event.type === 'race.done') {
+      this.syncCoalescer.cancel(raceId);
       this.clearAwaitingBgDrain(raceId);
       this.linkBuilderToHost(raceId);
+      this.deliverRaceDoneToHost(raceId, event);
     }
-    const envelope: RaceEventEnvelope = { raceId, event, ts: Date.now() };
-    if (this.target && !this.target.isDestroyed()) {
+    const hasTarget = Boolean(this.target && !this.target.isDestroyed());
+    const hasSubscribers = hasTarget || this.remoteEmitter !== undefined;
+    const g = this.orchestrator.get(raceId);
+    if (g) this.lastRevisionSent.set(raceId, g.revision ?? 0);
+    const viewModel = hasSubscribers && g ? this.projector.projectNext(g, { includeBodies: true }) : undefined;
+    const head = viewModel?.head ?? this.projector.nextHead(raceId, g?.revision ?? 0);
+    const envelope: RaceEventEnvelope = {
+      raceId,
+      event,
+      ts: this.nowMs(),
+      producerEpoch: head.producerEpoch,
+      seq: head.seq,
+      revision: head.revision,
+      ...(viewModel ? { viewModel } : {}),
+    };
+    if (hasTarget && this.target) {
       this.target.send(IPC.raceEvent, envelope);
     }
-    this.remoteEmitter?.(raceId, event);
+    this.remoteEmitter?.(raceId, event, envelope);
+  }
+
+  private handleRoleSessionDomainBatch(batch: readonly EngineEventEnvelope[]): void {
+    if (batch.length === 0) return;
+    let roleRaceBySession: Map<string, string> | undefined;
+    for (const env of batch) {
+      const t = env.event.type;
+      const relevant =
+        t === 'session.status' ||
+        t === 'turn.started' ||
+        t === 'turn.ended' ||
+        t === 'text.delta' ||
+        t === 'thinking.delta' ||
+        t === 'tool.upsert' ||
+        t === 'background.status' ||
+        t === 'background.task.upsert' ||
+        t === 'background.task.settled' ||
+        t === 'background.task.lost' ||
+        t === 'background.task.reset' ||
+        t === 'background.tasks' ||
+        t === 'error' ||
+        t === 'session.contextLost';
+      if (!relevant) continue;
+      if (!roleRaceBySession) {
+        roleRaceBySession = new Map<string, string>();
+        for (const g of this.orchestrator.list()) {
+          if (isTerminalStage(g.stage)) continue;
+          for (const sid of Object.values(g.sessions)) {
+            if (sid) roleRaceBySession.set(sid, g.id);
+          }
+        }
+      }
+      if (roleRaceBySession.size === 0) return;
+      const raceId = roleRaceBySession.get(env.sessionId);
+      if (!raceId) continue;
+      const immediate =
+        t === 'error' ||
+        t === 'session.contextLost' ||
+        (env.event.type === 'session.status' && env.event.status === 'error');
+      this.syncCoalescer.schedule(raceId, { type: 'race.sync' }, immediate);
+    }
+  }
+
+  private enqueueHostDelivery(raceId: string, task: () => Promise<void>): void {
+    const prev = this.deliveryChains.get(raceId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(task).finally(() => {
+      if (this.deliveryChains.get(raceId) === next) this.deliveryChains.delete(raceId);
+    });
+    this.deliveryChains.set(raceId, next);
+  }
+
+  private deliverEliminatedAnnouncement(raceId: string, role: RaceRole): void {
+    const g = this.orchestrator.get(raceId);
+    const parentSessionId = g?.parentSessionId;
+    if (!parentSessionId) return;
+    const lang = mainLang();
+    const label = raceRoleLabel(role, lang);
+    const text =
+      lang === 'en'
+        ? `✂ Eliminated ${label} mid-race; remaining racers continue`
+        : `✂ 赛马中已剔除${label}，剩余选手继续比赛`;
+    this.enqueueHostDelivery(raceId, async () => {
+      await (this.sessions as Partial<SessionPort>).appendSystemText?.(parentSessionId, text).catch((err) => {
+        log.warn('race', 'announce eliminated failed', { raceId, role }, err);
+      });
+    });
+  }
+
+  private deliverRaceDoneToHost(raceId: string, event: Extract<RaceEvent, { type: 'race.done' }>): void {
+    const g = this.orchestrator.get(raceId);
+    const parentSessionId = g?.parentSessionId;
+    if (!g || !parentSessionId) return;
+    const outcome: RaceOutcome = raceOutcome(g) ?? (event.overridden ? 'overridden' : event.delivered ? 'delivered' : 'aborted');
+    const receiptKey = `${g.id}:${g.finalPlanVersion}:${outcome}`;
+    if (!this.orchestrator.recordDeliveryReceipt(raceId, receiptKey)) return;
+
+    const lang = mainLang();
+    const finalPlan = g.finalPlan;
+    const prompt = g.prompt;
+    const version = g.finalPlanVersion;
+    const auditPassed = !!g.audit?.passed;
+    const repairRound = g.repairRound;
+    const delivered = event.delivered;
+    const overridden = event.overridden;
+
+    this.enqueueHostDelivery(raceId, async () => {
+      const port = this.sessions as Partial<SessionPort>;
+      const fallbackText = raceDoneAnnouncementText(prompt, version, outcome, lang);
+      if (finalPlan) {
+        const delivery = {
+          delivered,
+          overridden,
+          auditPassed,
+          repairRound,
+          version,
+          finalPlan,
+        };
+        let patched = false;
+        try {
+          patched = Boolean(await port.patchRaceResultCard?.({ sessionId: parentSessionId, raceId, delivery, lang }));
+        } catch (err) {
+          log.warn('race', 'patchRaceResultCard failed on done delivery', { raceId, parentSessionId }, err);
+        }
+        if (patched) {
+          const overrideText =
+            lang === 'en'
+              ? `Race results delivered via manual override (final plan v${version}).`
+              : `赛马成果已人工放行交付（最终方案 v${version}）。`;
+          await port.appendSystemText?.(parentSessionId, overrideText).catch((err) => {
+            log.warn('race', 'append override announcement failed', { raceId, parentSessionId }, err);
+          });
+          return;
+        }
+        const engineText = buildRaceResultReport({ ...delivery, prompt }, lang);
+        const raceResult = { raceId, prompt, ...delivery };
+        try {
+          const deliveryRes = await port.prompt?.(
+            parentSessionId,
+            engineText,
+            undefined,
+            undefined,
+            this.nextId(),
+            'auto',
+            { raceResult },
+          );
+          if (
+            deliveryRes &&
+            typeof deliveryRes === 'object' &&
+            'delivered' in deliveryRes &&
+            deliveryRes.delivered === false &&
+            !deliveryRes.persisted
+          ) {
+            await port.appendSystemText?.(parentSessionId, fallbackText).catch(() => undefined);
+          }
+          return;
+        } catch (err) {
+          log.warn('race', 'deliverRaceDoneToHost prompt failed, falling back to system announcement', { raceId, parentSessionId }, err);
+        }
+      }
+      await port.appendSystemText?.(parentSessionId, fallbackText).catch((err) => {
+        log.warn('race', 'announce done fallback failed', { raceId, parentSessionId }, err);
+      });
+    });
   }
 
   persist(groups: RaceGroup[]): void {
-    // bgDrainSessions 是进程内实时等待账本，绝不写进 races.json 造成重启后假活。
-    const cleaned = groups.some((g) => g.bgDrainSessions !== undefined)
-      ? groups.map((g) => {
-          if (g.bgDrainSessions === undefined) return g;
-          const { bgDrainSessions: _drop, ...rest } = g;
-          return rest;
-        })
-      : groups;
-    this.repo.save(cleaned);
+    this.repo.save(groups);
   }
 
   // ---------------------------------------------------------------- private

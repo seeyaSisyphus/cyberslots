@@ -747,6 +747,7 @@ const U9_LEAF_FILES = [
   'src/renderer/src/components/ChangesBar.tsx',
   'src/renderer/src/components/PlanWidget.tsx',
   'src/renderer/src/components/ShadowGitRail.tsx',
+  'src/renderer/src/components/SwarmRail.tsx',
   'src/renderer/src/components/TowerRail.tsx',
   'src/renderer/src/components/ContextOverflowRail.tsx',
   'src/renderer/src/components/BackgroundRail.tsx',
@@ -759,6 +760,7 @@ const U9_LEAF_FILES = [
   'mobile/src/components/ChangesStatusPill.tsx',
   'mobile/src/components/PlanWidget.tsx',
   'mobile/src/components/ShadowGitPill.tsx',
+  'mobile/src/components/SwarmPill.tsx',
   'mobile/src/components/TowerPill.tsx',
   'mobile/src/components/ContextOverflowPill.tsx',
   'mobile/src/components/BackgroundRailPill.tsx',
@@ -767,6 +769,8 @@ const U9_LEAF_FILES = [
   'mobile/src/components/LiveScreenPill.tsx',
   'mobile/src/components/GoalStatusPill.tsx',
   'mobile/src/components/RaceStatusPill.tsx',
+  'mobile/src/components/WorktreeMergePill.tsx',
+  'mobile/src/components/QueueRailPill.tsx',
 ];
 const U9_CONTAINER_FILES = [
   // 桌面 TopRails 的装配点（QueuePanel / GoalBar 仍内联在 Composer.tsx）

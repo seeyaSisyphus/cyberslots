@@ -6,50 +6,44 @@ import type { Root } from 'react-dom/client';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { RemoteRaceGroup } from '../rpc/protocol';
 import HomePage from './HomePage';
 import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
-
-
+import type { RaceViewModel } from '@shared/raceViewModel';
+import { makeTestRaceViewModel, type TestRaceGroupOverrides } from '@test/raceViewModelFixture';
 
 const globalTarget = globalThis as typeof globalThis & { ResizeObserver: unknown };
 
-function makeRace(overrides: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
-  return {
-    id: 'race-strip-1',
-    prompt: '通读代码并设计架构',
-    stage: 'planning',
-    repairRound: 0,
-    roles: {
-      racerA: {
-        engine: 'codex',
-        modelId: 'deepseek-flash',
-        effort: 'high',
+function makeRace(overrides: TestRaceGroupOverrides = {}): RaceViewModel<string> {
+  return makeTestRaceViewModel(
+    {
+      id: 'race-strip-1',
+      prompt: '通读代码并设计架构',
+      stage: 'planning',
+      roles: {
+        racerA: {
+          engine: 'codex',
+          modelId: 'deepseek-flash',
+          effort: 'high',
+        },
+        racerB: {
+          engine: 'kimi',
+          modelId: 'k3-256k',
+          effort: 'high',
+        },
       },
-      racerB: {
-        engine: 'kimi',
-        modelId: 'k3-256k',
-        effort: 'high',
-      },
+      sessions: { racerA: 'sess-a', racerB: 'sess-b' },
+      createdAt: 1000,
+      updatedAt: 2000,
+      ...overrides,
     },
-    sessions: { racerA: 'sess-a', racerB: 'sess-b' },
-    roleViews: {
-      racerA: { active: true, finished: false, status: 'running', activity: '正在规划' },
-      racerB: { active: true, finished: false, status: 'running', activity: '正在规划' },
+    {},
+    {
+      includeBodies: false,
+      sessionStatuses: { racerA: 'running', racerB: 'running' },
+      activities: { racerA: '正在规划', racerB: '正在规划' },
     },
-    artifacts: {},
-    finalPlanVersion: 0,
-    hasFinalPlan: false,
-    awaitingDecision: false,
-    awaitingFinalize: false,
-    preJudgeReviewing: false,
-    maxRepairRounds: 3,
-    interrupted: false,
-    createdAt: 1000,
-    updatedAt: 2000,
-    ...overrides,
-  };
+  );
 }
 
 describe('HomePage · 赛马条与行星环绕 Loading 测试', () => {
@@ -66,6 +60,7 @@ describe('HomePage · 赛马条与行星环绕 Loading 测试', () => {
       notifications: [],
       crons: [],
       sessionsLoaded: true,
+      raceViewModels: {},
       refreshSessions: vi.fn().mockResolvedValue(undefined),
       refreshRaces: vi.fn().mockResolvedValue(undefined),
     });
@@ -86,7 +81,7 @@ describe('HomePage · 赛马条与行星环绕 Loading 测试', () => {
   it('首页赛马条去文字噪声：不显示“赛马进行中”和“进入赛场”，优先显示标题并在右侧展示环节名', async () => {
     const race = makeRace({ stage: 'planning', prompt: '通读代码并设计架构' });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
     });
 
@@ -110,7 +105,7 @@ describe('HomePage · 赛马条与行星环绕 Loading 测试', () => {
   it('正在进行的赛马：赛马图标圆片上挂载行星公转 loading 动效', async () => {
     const race = makeRace({ stage: 'planning', interrupted: false });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
     });
 
@@ -133,7 +128,7 @@ describe('HomePage · 赛马条与行星环绕 Loading 测试', () => {
   it('赛马被打断时：不渲染活跃公转动画，右侧显示“已停止”', async () => {
     const race = makeRace({ stage: 'planning', interrupted: true });
     useRemoteStore.setState({
-      races: [race],
+      raceViewModels: { [race.id]: race },
       racesLoaded: true,
     });
 
@@ -153,11 +148,11 @@ describe('HomePage · 赛马条与行星环绕 Loading 测试', () => {
 
   it('多场赛马存在时：手风琴聚合卡片默认收起，展示数量与待决策提示，点击展开显示全部赛马', async () => {
     const race1 = makeRace({ id: 'r-1', prompt: '优化内置浏览器网络采集', stage: 'planning', updatedAt: 1000 });
-    const race2 = makeRace({ id: 'r-2', prompt: '重构鉴权模块数据流方案', stage: 'judging', awaitingDecision: true, updatedAt: 2000 });
+    const race2 = makeRace({ id: 'r-2', prompt: '重构鉴权模块数据流方案', stage: 'judging', updatedAt: 2000 });
     const race3 = makeRace({ id: 'r-3', prompt: '修复移动端滚动穿透问题', stage: 'building', updatedAt: 3000 });
 
     useRemoteStore.setState({
-      races: [race1, race2, race3],
+      raceViewModels: { [race1.id]: race1, [race2.id]: race2, [race3.id]: race3 },
       racesLoaded: true,
     });
 
@@ -203,7 +198,7 @@ describe('HomePage · 赛马条与行星环绕 Loading 测试', () => {
     const race2 = makeRace({ id: 'r-2', prompt: '赛马二', stage: 'building', updatedAt: 2000 });
 
     useRemoteStore.setState({
-      races: [race1, race2],
+      raceViewModels: { [race1.id]: race1, [race2.id]: race2 },
       racesLoaded: true,
     });
 

@@ -3,8 +3,8 @@ import type { GoalClock } from '@shared/goalDuration';
 import type { RetryChain } from '../lifecycle/retryChain';
 import type { TurnOutputDurationTracker } from '../outputDuration';
 import type { RuntimeWireRecorder } from '../runtimeWire/recorder';
+import { InFlightTurnTracker } from './inFlightTurnTracker';
 import type { EngineHandoverReceipt, LiveSession, TurnErrorEntry } from './sessionTypes';
-import type { InFlightTurnEntry } from './sessionUsageRuntimeCoordinator';
 
 export interface BgNoticeEntry {
   names: string[];
@@ -74,8 +74,8 @@ export interface SessionStateBags {
   readonly runtimeSnaps: Map<string, RuntimeSnapEntry>;
   /** modes.update 折叠前的 planMode 暂存。 */
   readonly foldPrevPlanMode: Map<string, boolean>;
-  /** 在途兜底记账。 */
-  readonly inFlightTurn: Map<string, InFlightTurnEntry>;
+  /** 在途兜底记账（多槽追踪）。 */
+  readonly inFlightTurn: InFlightTurnTracker;
   /** 每会话最近一次 error 事件。 */
   readonly turnError: Map<string, TurnErrorEntry>;
   /** 每会话进行中的回合级自动重试链。 */
@@ -142,7 +142,7 @@ export function createSessionManagerState(
     undoingSessions: new Set(),
     runtimeSnaps: new Map(),
     foldPrevPlanMode: new Map(),
-    inFlightTurn: new Map(),
+    inFlightTurn: new InFlightTurnTracker(),
     turnError: new Map(),
     retryChains: new Map(),
     retryPromptMarkers: new Map(),

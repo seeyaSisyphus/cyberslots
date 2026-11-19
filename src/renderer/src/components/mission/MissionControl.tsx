@@ -23,9 +23,8 @@ import {
 } from 'lucide-react';
 
 import type { CronRun, CronTask, SessionMeta } from '@shared/types';
-import type { RaceGroup } from '@shared/race';
-import { RACE_STAGE_ORDER, raceAwaitingDecision, raceResumeDirectly, raceTerminalNeedsAttention } from '@shared/race';
-import { raceCircuitRank } from '@shared/raceRoleState';
+import { RACE_STAGE_ORDER } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
 import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
@@ -151,7 +150,7 @@ export default function MissionControl(): JSX.Element {
 
   // 宿主对话已归档或已删除的赛马一并收纳（不进泳道/待办），还原宿主后自动回来。
   const liveSessionIds = useMemo(() => new Set(sessions.filter((s) => !s.archived).map((s) => s.id)), [sessions]);
-  const isHostHidden = (g: RaceGroup): boolean => !!g.parentSessionId && !liveSessionIds.has(g.parentSessionId);
+  const isHostHidden = (g: RaceViewModel): boolean => !!g.parentSessionId && !liveSessionIds.has(g.parentSessionId);
 
   // 进行中泳道稳定排序的上一次快照 — 跨渲染记住列内相对顺序，
   // 新成员才置顶、老成员不动（避免并行会话每回合开跑把卡片重新洗牌）。
@@ -212,7 +211,7 @@ export default function MissionControl(): JSX.Element {
         .filter(
           (g) =>
             !isHostHidden(g) &&
-            ((g.stage !== 'done' && g.stage !== 'config') || raceTerminalNeedsAttention(g)),
+            ((g.stage !== 'done' && g.stage !== 'config') || g.needsAttention),
         )
         .sort((a, b) => b.updatedAt - a.updatedAt),
     [races, liveSessionIds],
@@ -445,19 +444,13 @@ export default function MissionControl(): JSX.Element {
 
 // ------------------------------------------------------------ race strip
 
-function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
+function RaceStrip({ races }: { races: RaceViewModel[] }): JSX.Element {
   const t = useT();
   const [resumingAll, setResumingAll] = useState(false);
   const [resumingIds, setResumingIds] = useState<Set<string>>(new Set());
-  // 恢复失败可见性：errors[raceId] 由编排器 safe() 经 race.error 事件写入，
-  // RaceStrip 不在对话页内没有横幅可依托 —— 就地挂微提示防「点了没动静」。
-  const errors = useRaceStore((s) => s.errors);
 
-  // 计数与批量口径必须排除「等你决策」场次（raceAwaitingDecision）：侧栏/
-  // 待办卡/角标共 5 处均按该谓词排除（契约 94 档位同源）；行内徽标靠分支
-  // 顺序天然规避（waiting 分支在 canResume 之前），计数徽标无分支顺序可依。
   const interruptedRaces = useMemo(
-    () => races.filter((g) => raceResumeDirectly(g) && !raceAwaitingDecision(g)),
+    () => races.filter((g) => g.canResumeDirectly && !g.awaitingDecision),
     [races],
   );
 
@@ -502,7 +495,7 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
             {t('mcRaceInterruptedCount', { n: interruptedRaces.length })}
           </span>
         )}
-        {interruptedRaces.some((g) => errors[g.id]) && (
+        {interruptedRaces.some((g) => Boolean(g.error)) && (
           <Tip content={t('mcRaceResumeFailedHint')} side="bottom">
             <span className="flex items-center gap-1 rounded-full bg-err/10 px-2 py-0.5 text-[10.5px] text-err">
               <CircleAlert size={10} />
@@ -526,9 +519,9 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
       </div>
       <div className="flex flex-col gap-1.5">
         {races.map((g) => {
-          const idx = raceCircuitRank(g.stage);
-          const waiting = raceAwaitingDecision(g);
-          const canResume = raceResumeDirectly(g);
+          const idx = g.circuitRank;
+          const waiting = g.awaitingDecision;
+          const canResume = g.canResumeDirectly;
           return (
             <div
               key={g.id}
@@ -568,7 +561,7 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
                   <span className="shrink-0 animate-pulse rounded-md bg-warn/15 px-1.5 py-0.5 text-[11px] font-medium text-warn whitespace-nowrap">
                     {t('mcRaceDecision')}
                   </span>
-                ) : raceTerminalNeedsAttention(g) ? (
+                ) : g.needsAttention ? (
                   <span className="shrink-0 rounded-md bg-warn/15 px-1.5 py-0.5 text-[11px] font-medium text-warn whitespace-nowrap">
                     {t('mcRaceUndelivered')}
                   </span>
@@ -803,7 +796,7 @@ function CronStrip({ visible, now }: { visible: Array<{ task: CronTask; next: nu
 
 /** 全局条带（赛马泳道 + cron）：只有在至少有一个条带需要渲染时才渲染外层容器，
  *  空态（无赛马且无临近/中断 cron）彻底返回 null，消除幽灵 pb-3（12px）占位。 */
-function GlobalStrips({ liveRaces }: { liveRaces: RaceGroup[] }): JSX.Element | null {
+function GlobalStrips({ liveRaces }: { liveRaces: RaceViewModel[] }): JSX.Element | null {
   const { entries: interruptedEntries, triggerDismiss } = useInterruptedCronEntries();
   const { visible: imminentCron, now: cronNow } = useImminentCronTasks();
 

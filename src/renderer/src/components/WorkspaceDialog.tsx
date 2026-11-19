@@ -227,7 +227,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
               >
                 {folders.length === 0 && (
                   <div className="px-4 py-6 text-center text-ui text-ink-faint">
-                    {t('noFoldersYet')} · 支持拖入文件夹
+                    {t('noFoldersYet')}{t('dropFoldersHint')}
                   </div>
                 )}
                 {folders.map((f) => {

@@ -16,22 +16,32 @@ import type { EngineSwitchHandoverMode, EngineSwitchPlan } from './types';
  * 全量档是否**必须**被窗口闸门拒绝 —— 「预检放行 ⟺ 主进程放行」的唯一判据。
  *
  * 与 `EngineSwitchPlan.tier` 的分工：`tier` 是**测量**（cron 据此降级/失败），本函数是
- * **交互出口**。原生交接可用时，原生转录估算超窗不再是拒绝切换的理由 —— 照常切过去，
- * 由目标会话输入框上方的超窗行条按 `used > size` 如实呈现（契约 272），用户可就地换
- * 更大窗口的模型。但**只有估算真的超过模型窗口本身**才走这条兜底：`(0.75W, W]` 的
- * 预留带切过去后行条不会出现（used ≤ size），静默放行会重演「切后活跃上下文逼近窗口、
- * 压缩被上游 400」的事故（2026-10-23），故这一带仍交给「正文全留」决策框。
+ * **交互出口**。原生交接可用时，只有当「切过去之后用户确实有路可救」才允许无提示地
+ * 切过去，由目标会话输入框上方的超窗行条（契约 272）引导自救：
+ *   1. `plan.estTokens > plan.window`（行条必现，`(0.75W, W]` 预留带不现行条故仍拦）；
+ *   2. 且至少具备一条行条自救出路：目标引擎支持超窗分片压缩（`overflowCompactable`，
+ *      如 omp），或目标引擎目录/已学窗口中存在比 `estTokens` 更大的可用模型（`maxModelWindow > estTokens`）。
+ * 两条出路都不具备时（例如 dsh 最大 1M、历史 1.8M 且 `/compact` 不分片），静默放行
+ * 会把用户关进「继续发包 400、点压缩也 400、也没有更大模型可换」的死锁，故必须拦截
+ * 并交由双端「正文全留」决策框承接。
  *
  * 非原生档语义完全不变：全量文本种子装不下 → 拒绝，由双端「正文全留」框承接。
  */
 export function fullHandoverBlocked(
-  plan: Pick<EngineSwitchPlan, 'tier' | 'nativeCapable' | 'window' | 'estTokens'> | null | undefined,
+  plan:
+    | Pick<EngineSwitchPlan, 'tier' | 'nativeCapable' | 'window' | 'estTokens' | 'overflowCompactable' | 'maxModelWindow'>
+    | null
+    | undefined,
   mode: EngineSwitchHandoverMode = 'full',
 ): boolean {
   if (!plan || mode !== 'full' || plan.tier !== 'over') return false;
   if (plan.nativeCapable !== true) return true;
-  // 原生档：只有「原生转录估算 > 模型窗口」时行条必现，才允许无提示地切过去。
-  return !(plan.window != null && plan.window > 0 && plan.estTokens > plan.window);
+  // 预留带 `(0.75W, W]`：切过去行条不现，仍交「正文全留」框。
+  if (!(plan.window != null && plan.window > 0 && plan.estTokens > plan.window)) return true;
+  // 真超模型窗口 `> W`：必须有超窗可压缩或更大窗口可用模型之一，才可放行给行条兜底。
+  if (plan.overflowCompactable === true) return false;
+  if (plan.maxModelWindow != null && plan.maxModelWindow > plan.estTokens) return false;
+  return true;
 }
 
 /** 全量档是否走原生交接（文件级 encode 或协议级延迟注入）。

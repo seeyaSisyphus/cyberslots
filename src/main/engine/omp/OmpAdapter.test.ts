@@ -1614,3 +1614,133 @@ describe('★ 引擎自动重试与 dispose 的结清顺序', () => {
     expect(turnEnds(events)[0]!.stopReason).toBe('cancelled');
   });
 });
+
+describe('OmpAdapter 自发 2-turn / 跨回合子代理 jsonl 用量 / 退出与销毁终态回归', () => {
+  it('★ prompt_result 后、agent_start 前到达的 custom async-result 不得被 dropLateAfterSettle 误丢，2-turn background 完整收敛', async () => {
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
+    const pending = adapter.prompt('dispatch bg');
+    await flush();
+    const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
+
+    emitFrame({
+      type: 'tool_execution_start',
+      toolCallId: 'call-task-1',
+      toolName: 'task',
+      args: { tasks: [{ id: 't1', description: 'audit bg' }] },
+    });
+    emitFrame({
+      type: 'subagent_lifecycle',
+      payload: { id: 't1', agent: 'reviewer', parentToolCallId: 'call-task-1', detached: true, status: 'started' },
+    });
+    emitFrame({ type: 'agent_end', isTerminal: true, awaitingAsyncWork: true });
+    emitFrame({ type: 'prompt_result', id: promptId, status: 'completed', sessionSettled: false });
+    await pending;
+
+    // 窗口缝隙：prompt_result 已落、agent_start 未起前收到 custom/async-result，不得丢弃。
+    emitFrame(asyncResultEnvelope('t1', '子代理结论'));
+    emitFrame({ type: 'agent_start' });
+    emitFrame({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_delta', delta: '已整合子代理结论完成答复' },
+    });
+    emitFrame(assistantMessageEnd({ input: 100, output: 20, cacheRead: 0, cacheWrite: 0 }));
+    emitFrame({ type: 'agent_end', isTerminal: true, awaitingAsyncWork: false });
+    emitFrame({ type: 'session_settled' });
+
+    const cardFrames = events.filter(
+      (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert' && e.toolCallId === 'call-task-1',
+    );
+    expect(cardFrames.at(-1)?.status).toBe('completed');
+    const ends = turnEnds(events);
+    expect(ends).toHaveLength(2);
+    expect(ends[0]!.backgroundPending).toBe(true);
+    expect(ends[1]).toMatchObject({ stopReason: 'background', backgroundKind: 'task' });
+    expect(ends[1]!.backgroundPending).not.toBe(true);
+    expect(events.filter((e) => e.type === 'session.status').at(-1)).toMatchObject({ status: 'idle' });
+    await adapter.dispose();
+  });
+
+  it('★ T1 子代理转写 jsonl 在 T1 结算后才落盘：不被 T2 openTurn 清零，也不混入 T2，由 takeBackgroundUsage 回收', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omp-bg-jsonl-'));
+    try {
+      const subFile = join(dir, 'sub-t1.jsonl');
+      writeFileSync(subFile, '');
+      const { adapter, emitFrame, events, transport } = await makeAdapter();
+
+      const p1 = adapter.prompt('turn 1');
+      await flush();
+      const pid1 = String(transport.requests.find((r) => r.type === 'prompt')!.id);
+      emitFrame({
+        type: 'subagent_lifecycle',
+        payload: { id: 'sub-t1', agent: 'reviewer', parentToolCallId: 'call-sub-t1', sessionFile: subFile, status: 'started' },
+      });
+      emitFrame({ type: 'prompt_result', id: pid1, status: 'completed', sessionSettled: true });
+      await p1;
+
+      // Turn 1 已结算后，子代理继续写转写并完成，随即 Turn 2 启动。
+      writeFileSync(
+        subFile,
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date().toISOString(),
+          message: { role: 'assistant', model: 'anthropic/claude-sonnet-4-6', usage: { input: 120, output: 30, cacheRead: 10, cacheWrite: 0 } },
+        }) + '\n',
+      );
+      const p2 = adapter.prompt('turn 2');
+      await flush();
+      const pid2 = String(transport.requests.filter((r) => r.type === 'prompt').at(-1)!.id);
+      emitFrame({ type: 'prompt_result', id: pid2, status: 'completed', sessionSettled: true });
+      await p2;
+
+      const ends = turnEnds(events);
+      expect(ends).toHaveLength(2);
+      expect(ends[1]!.usage).toBeUndefined();
+      expect(adapter.takeBackgroundUsage()).toMatchObject({
+        inputTokens: 130,
+        cachedInputTokens: 10,
+        outputTokens: 30,
+        apiCalls: 1,
+      });
+      expect(adapter.takeBackgroundUsage()).toBeUndefined();
+      await adapter.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('★ 进程意外退出：先 emitError 再 turn.ended(error)，最终状态锁定 error 且不为 turn-abandoned', async () => {
+    const { adapter, emitExit, events } = await makeAdapter();
+    const pending = adapter.prompt('run');
+    const outcome = pending.then(
+      () => 'resolved' as const,
+      (err: unknown) => (err instanceof Error ? err.message : String(err)),
+    );
+    await flush();
+
+    emitExit({ code: 1, signal: null, error: new Error('boom') });
+    await expect(outcome).resolves.toBe('boom');
+    const ends = turnEnds(events);
+    expect(ends).toHaveLength(1);
+    expect(ends[0]!.stopReason).toBe('error');
+    const statuses = events
+      .filter((e): e is Extract<EngineEvent, { type: 'session.status' }> => e.type === 'session.status')
+      .map((e) => e.status);
+    expect(statuses.at(-1)).toBe('error');
+    await adapter.dispose();
+  });
+
+  it('★ dispose() 在途 turn 结算不补发 idle，终态维持 closed', async () => {
+    const { adapter, events } = await makeAdapter();
+    const pending = adapter.prompt('run');
+    await flush();
+    events.length = 0;
+    await adapter.dispose();
+    await pending;
+
+    const statuses = events
+      .filter((e): e is Extract<EngineEvent, { type: 'session.status' }> => e.type === 'session.status')
+      .map((e) => e.status);
+    expect(statuses).not.toContain('idle');
+    expect(turnEnds(events).at(-1)?.stopReason).toBe('cancelled');
+  });
+});

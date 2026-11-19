@@ -98,6 +98,7 @@ function createHost(overrides: Partial<PiEventHost> = {}) {
     isTurnActive: () => turnSettlement.isTurnActive(),
     isTurnCancelRequested: () => turnSettlement.isCancelRequested(),
     isSpontaneous: () => turnSettlement.isSpontaneous(),
+    isCompactInFlight: () => false,
     getTurnError: () => turnError,
     setTurnError: (err) => {
       turnError = err;
@@ -126,6 +127,7 @@ function createHost(overrides: Partial<PiEventHost> = {}) {
     },
     settleCurrentTurn: vi.fn(),
     refreshSessionStats: vi.fn(),
+    syncPersistedSessionFile: vi.fn(),
     onSteerBoundary: vi.fn(),
     ...overrides,
   };

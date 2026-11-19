@@ -40,8 +40,8 @@ import { useChatStore, type TerminalTab } from '../store/chatStore';
 import { showToast } from '../store/toastStore';
 import { useRaceStore } from '../store/raceStore';
 import { useNotificationStore } from '../store/notificationStore';
-import { isRaceActive } from '@shared/race';
 import { isSessionBoundToTask } from '@shared/cronTargets';
+import { isRaceViewModelActive } from '@shared/raceViewModel';
 import { fmtTurnElapsed } from '@shared/format';
 import type { UnifiedMessage } from '@shared/types';
 import type { WorktreeInspectResult } from '@shared/ipc';
@@ -129,7 +129,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const archived = !!meta?.archived;
   // 名下有进行中赛马的宿主不可归档（与侧栏行内归档/Sidebar archiveBlocked 同口径）。
   const raceBusy = useRaceStore((s) =>
-    Object.values(s.races).some((g) => g.parentSessionId === sessionId && isRaceActive(g)),
+    Object.values(s.races).some((g) => g.parentSessionId === sessionId && isRaceViewModelActive(g)),
   );
   const ui = useChatStore((s) => s.ui[sessionId]);
   const pending = useChatStore((s) => s.pendingMessages[sessionId]) ?? EMPTY_MESSAGES;

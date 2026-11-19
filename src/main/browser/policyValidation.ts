@@ -10,21 +10,22 @@ import { validateCssStylesArgs } from "./cssStylesTool";
 import { validateGetIssuesArgs, validateMemorySnapshotArgs } from "./diagnosticsTool";
 import { validateEmulateArgs } from "./emulateTool";
 import { validateDragArgs, validateHandleDialogArgs, validateUploadFileArgs } from "./inputTools";
-import {
-  validateMockClearArgs,
-  validateMockEnabledArgs,
-  validateMockListArgs,
-  validateMockRouteArgs,
-} from "./mockRouteSpec";
+import { validateMockClearArgs, validateMockEnabledArgs, validateMockListArgs, validateMockRouteArgs } from "./mockRouteSpec";
+import { validateNavigatePageArgs, validateNewPageArgs, validateReloadArgs } from "./navArgs";
 import { validatePerfAnalyzeArgs, validatePerfStartArgs, validatePerfStopArgs } from "./performanceTool";
 import { validateScreencastStartArgs, validateScreencastStopArgs } from "./screencastTool";
 import { validateTakeScreenshotArgs } from "./screenshotTool";
 import { validateStorageArgs } from "./storageArgs";
+import { validateVerifyPageArgs } from "./verifyTool";
 import { validateVisualCompareArgs } from "./visualCompareTool";
 
 const DELEGATED_VALIDATORS: Readonly<
   Record<string, (args: Record<string, unknown>) => string | undefined>
 > = {
+  navigate_page: validateNavigatePageArgs,
+  reload: validateReloadArgs,
+  new_page: validateNewPageArgs,
+  verify_page: validateVerifyPageArgs,
   get_css_styles: validateCssStylesArgs,
   emulate: validateEmulateArgs,
   take_screenshot: validateTakeScreenshotArgs,
@@ -62,25 +63,6 @@ export function validateArgs(
   const delegated = DELEGATED_VALIDATORS[def.name];
   if (delegated) return delegated(args);
   switch (def.name) {
-    case "navigate_page": {
-      const url = typeof args.url === "string" ? args.url : "";
-      if (!url) return "navigate_page 需要 url 参数";
-      if (!/^https?:\/\//i.test(url))
-        return "仅允许 http(s) 导航（file:/javascript: 等被禁止）";
-      if (args.ignoreCache !== undefined && typeof args.ignoreCache !== "boolean") {
-        return "navigate_page 的 ignoreCache 需要布尔值";
-      }
-      if (args.initScript !== undefined && (typeof args.initScript !== "string" || !args.initScript.trim())) {
-        return "navigate_page 的 initScript 需要非空字符串";
-      }
-      return undefined;
-    }
-    case "reload": {
-      if (args.ignoreCache !== undefined && typeof args.ignoreCache !== "boolean") {
-        return "reload 的 ignoreCache 需要布尔值";
-      }
-      return undefined;
-    }
     case "find": {
       const query = typeof args.query === "string" ? args.query : "";
       if (!query) return "find 需要 query 参数";
@@ -134,49 +116,6 @@ export function validateArgs(
       }
       if (args.mobile !== undefined && typeof args.mobile !== "boolean") {
         return "set_viewport 的 mobile 需要布尔值";
-      }
-      return undefined;
-    }
-    case "new_page": {
-      const url = typeof args.url === "string" ? args.url : "";
-      if (url && !/^https?:\/\//i.test(url))
-        return "new_page 的 url 仅允许 http(s)";
-      if (
-        (args.width !== undefined || args.height !== undefined) &&
-        (typeof args.width !== "number" ||
-          !Number.isFinite(args.width) ||
-          !Number.isInteger(args.width) ||
-          args.width < 1 ||
-          args.width > 4096 ||
-          typeof args.height !== "number" ||
-          !Number.isFinite(args.height) ||
-          !Number.isInteger(args.height) ||
-          args.height < 1 ||
-          args.height > 4096)
-      ) {
-        return "new_page 的 width/height 必须同时为 1-4096 整数";
-      }
-      if (
-        args.deviceScaleFactor !== undefined &&
-        (typeof args.deviceScaleFactor !== "number" ||
-          !Number.isFinite(args.deviceScaleFactor) ||
-          args.deviceScaleFactor < 0.25 ||
-          args.deviceScaleFactor > 4)
-      ) {
-        return "new_page 的 deviceScaleFactor 需在 0.25-4 之间";
-      }
-      if (args.mobile !== undefined && typeof args.mobile !== "boolean") {
-        return "new_page 的 mobile 需要布尔值";
-      }
-      if (args.foreground !== undefined && typeof args.foreground !== "boolean") {
-        return "new_page 的 foreground 需要布尔值";
-      }
-      if (
-        args.isolatedContext !== undefined &&
-        typeof args.isolatedContext !== "boolean" &&
-        (typeof args.isolatedContext !== "string" || !args.isolatedContext.trim())
-      ) {
-        return "new_page 的 isolatedContext 需要布尔值或非空上下文名称字符串";
       }
       return undefined;
     }

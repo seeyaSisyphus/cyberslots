@@ -2,7 +2,7 @@
  * Kimi KAP 主线程事件路由、工具卡派发、压缩合成回合、goal 状态同步与用量账本。
  */
 
-import type { GoalInfo, KimiCatalogModel, PermissionMode } from '@shared/types';
+import type { GoalInfo, KimiCatalogModel, PermissionMode, UsageInfo } from '@shared/types';
 import type { InFlightUsageSnapshot } from '../EngineAdapter';
 import { L } from '../../i18n';
 import {
@@ -43,7 +43,7 @@ import {
   resolveKapContextUpdate,
   type KapContextUpdateInput,
 } from './kapCommon';
-import { TurnUsageAccumulator } from '../turnUsage';
+import { TurnUsageAccumulator, bucketsToBreakdown } from '../turnUsage';
 import { BG_WAIT_TITLE_RE, KAP_MAIN_AGENT_ID, type KapSubagentEvents } from './kapSubagentEvents';
 import { type KapToolView } from './kapToolView';
 import {
@@ -128,6 +128,8 @@ export class KapEventStream {
   lastCtx: { used: number; size: number } | undefined;
 
   private readonly turnUsages = new Map<number, TurnUsageAccumulator>();
+  private readonly settledUsageTurns = new Set<number>();
+  private readonly backgroundUsage: TurnUsageAccumulator;
   private readonly knownEngineTurns = new Map<number, number>();
   private readonly planToolCalls = new Set<string>();
   private readonly notifyToolCalls = new Set<string>();
@@ -145,6 +147,7 @@ export class KapEventStream {
   ) {
     this.dialectCensus = dialectCensus;
     this.usageProfile = usageProfile;
+    this.backgroundUsage = new TurnUsageAccumulator({ profile: this.usageProfile });
     this.turnSettlement =
       turnSettlement ?? new TurnSettlementController(DEFAULT_KIMI_TURN_SETTLEMENT_PROFILE, kernel);
     this.compaction = new CompactionKernelController(
@@ -157,6 +160,7 @@ export class KapEventStream {
     this.planToolCalls.clear();
     this.notifyToolCalls.clear();
     this.turnUsages.clear();
+    this.settledUsageTurns.clear();
     this.knownEngineTurns.clear();
     this.compaction.submit({ kind: 'compaction.control', op: 'reset' });
   }
@@ -166,6 +170,7 @@ export class KapEventStream {
   }
 
   resetTurnUsage(turnId: number): void {
+    this.settledUsageTurns.delete(turnId);
     const usage = new TurnUsageAccumulator({ profile: this.usageProfile });
     this.turnUsages.set(turnId, usage);
     this.setUsageContext(usage);
@@ -175,13 +180,29 @@ export class KapEventStream {
     this.syncUsageContext(undefined, turnId);
     const usage = this.usageForTurn(turnId).finish();
     this.turnUsages.delete(turnId);
+    this.settledUsageTurns.add(turnId);
+    while (this.settledUsageTurns.size > 128) {
+      const oldest = this.settledUsageTurns.values().next().value;
+      if (oldest === undefined) break;
+      this.settledUsageTurns.delete(oldest);
+    }
     return usage;
   }
 
-  snapshotInFlightUsage(): InFlightUsageSnapshot | null {
-    const turnId = this.latestOpenTurn() ?? this.host.getTurnId();
-    this.syncUsageContext(undefined, turnId);
-    return this.usageForTurn(turnId).snapshot();
+  takeBackgroundUsage(): UsageInfo | undefined {
+    return this.backgroundUsage.takeBackground();
+  }
+
+  snapshotInFlightUsage(turnId?: number): InFlightUsageSnapshot | null {
+    if (turnId !== undefined && turnId > 0) {
+      const acc = this.turnUsages.get(turnId);
+      if (!acc) return null;
+      this.syncUsageContext(undefined, turnId);
+      return acc.snapshot();
+    }
+    const targetTurnId = this.latestOpenTurn() ?? this.host.getTurnId();
+    this.syncUsageContext(undefined, targetTurnId);
+    return this.usageForTurn(targetTurnId).snapshot();
   }
 
   syncUsageContext(input?: KapContextUpdateInput, turnId = this.currentTurn()): void {
@@ -193,34 +214,37 @@ export class KapEventStream {
       this.host.getCurModel() || this.host.getConfiguredModelId(),
     );
     if (d.nextCtx) this.lastCtx = d.nextCtx;
-    if (d.emit) this.kernel.ingest({ kind: 'usage.update', used: d.emit.used, size: d.emit.size });
+    if (d.emit) this.kernel.applyIntent({ kind: 'usage.update', used: d.emit.used, size: d.emit.size });
     this.setUsageContext(this.usageForTurn(turnId));
   }
 
   addStepUsage(u: Json | undefined, opts?: { calls?: number; model?: string }, turnId = this.currentTurn()): void {
     if (!u) return;
-    this.usageForTurn(turnId).addRaw(
-      {
-        input: Number(u.inputOther ?? 0),
-        cacheRead: Number(u.inputCacheRead ?? 0),
-        cacheWrite: Number(u.inputCacheCreation ?? 0),
-        output: Number(u.output ?? 0),
-      },
-      opts,
-    );
+    const raw = {
+      input: Number(u.inputOther ?? 0),
+      cacheRead: Number(u.inputCacheRead ?? 0),
+      cacheWrite: Number(u.inputCacheCreation ?? 0),
+      output: Number(u.output ?? 0),
+    };
+    if (!this.turnUsages.has(turnId) && this.settledUsageTurns.has(turnId)) {
+      const b = bucketsToBreakdown(raw, this.backgroundUsage.controller.currentProfile.rawInputIncludesCache);
+      this.backgroundUsage.addBackground(b, opts);
+      return;
+    }
+    this.usageForTurn(turnId).addRaw(raw, opts);
   }
 
   emitGoal(raw: Json | null | undefined): void {
     if (!raw) {
       this.host.setLastGoalStatus(undefined);
       this.host.stopGoalPoll();
-      this.kernel.ingest({ kind: 'goal.update', goal: null });
+      this.kernel.applyIntent({ kind: 'goal.update', goal: null });
       return;
     }
     const goal: GoalInfo = mapGoalInfo(raw);
     this.host.setLastGoalStatus(goal.status);
     this.host.syncGoalPoll(goal.status);
-    this.kernel.ingest({ kind: 'goal.update', goal });
+    this.kernel.applyIntent({ kind: 'goal.update', goal });
   }
 
   private usageForTurn(turnId: number): TurnUsageAccumulator {
@@ -298,7 +322,7 @@ export class KapEventStream {
     const e = decoded.event;
     if (e.kind === 'turn.retry' || e.kind === 'permission.resolved') {
       const frame = decodeKapInternalFrame(e.kind, e.raw);
-      if (frame) this.kernel.ingest(frame);
+      if (frame) this.kernel.applyIntent(frame);
       return;
     }
     if (e.kind === 'background.task.started' || e.kind === 'background.task.terminated') {
@@ -333,7 +357,7 @@ export class KapEventStream {
       case 'thinking.delta': {
         if (!fromMain) return;
         const delta = decodeKapStreamDeltaFrame(e.kind, e.raw, turnId);
-        if (delta) this.kernel.ingest(delta);
+        if (delta) this.kernel.applyIntent(delta);
         return;
       }
       case 'tool.call.started':
@@ -392,12 +416,12 @@ export class KapEventStream {
     if (!goal) {
       this.host.setLastGoalStatus(undefined);
       this.host.stopGoalPoll();
-      this.kernel.ingest({ kind: 'goal.update', goal: null });
+      this.kernel.applyIntent({ kind: 'goal.update', goal: null });
       return;
     }
     this.host.setLastGoalStatus(goal.status);
     this.host.syncGoalPoll(goal.status);
-    this.kernel.ingest({ kind: 'goal.update', goal });
+    this.kernel.applyIntent({ kind: 'goal.update', goal });
   }
 
   private handleTurnStarted(
@@ -497,7 +521,7 @@ export class KapEventStream {
     if (startedToolId) this.host.holdTool(startedToolId);
     const planFrame = decodeKapPlanFrame({ name: e.toolName, args: e.args, display: e.display }, turnId);
     if (planFrame) {
-      this.kernel.ingest(planFrame);
+      this.kernel.applyIntent(planFrame);
       this.planToolCalls.add(startedToolId);
       return;
     }
@@ -523,7 +547,7 @@ export class KapEventStream {
       });
       if (notifyFrame) {
         this.notifyToolCalls.add(toolCallId);
-        this.kernel.ingest(notifyFrame, { cleanTitle: 'never' });
+        this.kernel.applyIntent(notifyFrame, { cleanTitle: 'never' });
       }
       return;
     }
@@ -537,14 +561,14 @@ export class KapEventStream {
       locations: view.locations,
       bgWait,
     });
-    if (startedFrame) this.kernel.ingest(startedFrame);
+    if (startedFrame) this.kernel.applyIntent(startedFrame);
     this.subagentEvents.flushPendingTaskFrames(toolCallId);
   }
 
   private handleToolProgress(p: Json, turnId: number, fromMain: boolean): void {
     if (!fromMain) return;
     const progressFrame = decodeKapToolProgressFrame(p, turnId);
-    if (progressFrame) this.kernel.ingest(progressFrame);
+    if (progressFrame) this.kernel.applyIntent(progressFrame);
   }
 
   private handleToolResult(
@@ -562,7 +586,7 @@ export class KapEventStream {
         toolCallId,
         isError: e.isError,
       });
-      if (notifySettle) this.kernel.ingest(notifySettle, { cleanTitle: 'never' });
+      if (notifySettle) this.kernel.applyIntent(notifySettle, { cleanTitle: 'never' });
       return;
     }
     const towerToolName = this.subagentEvents.towerToolNames.get(toolCallId);
@@ -602,7 +626,7 @@ export class KapEventStream {
         toolName: towerToolName,
         receipt: { brief, merged, existingStatus },
       });
-      if (receiptFrame) this.kernel.ingest(receiptFrame);
+      if (receiptFrame) this.kernel.applyIntent(receiptFrame);
       return;
     }
     this.subagentEvents.agentToolCalls.delete(toolCallId);
@@ -614,7 +638,7 @@ export class KapEventStream {
       output: e.output,
       toolName: towerToolName,
     });
-    if (resultFrame) this.kernel.ingest(resultFrame);
+    if (resultFrame) this.kernel.applyIntent(resultFrame);
   }
   private handleCompactionStarted(): void {
     this.compaction.submit({ kind: 'compaction.control', op: 'clear-reset-target' });
@@ -704,7 +728,7 @@ export class KapEventStream {
       });
       this.finishCompactTurn(compactTurn);
     } else if (type === 'compaction.blocked') {
-      this.kernel.ingest({
+      this.kernel.applyIntent({
         kind: 'error',
         source: 'engine',
         message: L('压缩未执行：引擎正忙或上下文不足', 'Compaction not performed: engine busy or insufficient context'),
@@ -713,7 +737,7 @@ export class KapEventStream {
   }
 
   private handleErrorEvent(p: Json, turnId: number): void {
-    this.kernel.ingest(decodeKapErrorFrame(p, turnId, L('未知错误', 'Unknown error')));
+    this.kernel.applyIntent(decodeKapErrorFrame(p, turnId, L('未知错误', 'Unknown error')));
   }
 
   private onAgentStatus(e: Extract<KapDecodedEvent, { kind: 'agent.status.updated' }>, fromMain: boolean): void {
@@ -731,11 +755,11 @@ export class KapEventStream {
     }
     if (e.swarmMode !== undefined && e.swarmMode !== this.host.getCurSwarm()) {
       this.host.setCurSwarm(e.swarmMode);
-      this.kernel.ingest({ kind: 'swarm.update', active: e.swarmMode });
+      this.kernel.applyIntent({ kind: 'swarm.update', active: e.swarmMode });
     }
     if (e.towerMode !== undefined && e.towerMode !== this.host.getCurTower()) {
       this.host.setCurTower(e.towerMode);
-      this.kernel.ingest({ kind: 'tower.update', active: e.towerMode });
+      this.kernel.applyIntent({ kind: 'tower.update', active: e.towerMode });
     }
     if (e.awaitingApproval) {
       this.host.requestPendingInteractions();

@@ -285,4 +285,49 @@ describe('SettingRow & SettingInfoTip (desktop)', () => {
       expect(btn.className).not.toContain('group-hover/section:opacity-100');
     });
   });
+
+  it('SettingsView 浏览器与桌面子页渲染 MCP 工具集档位并支持跨页搜索 verify_page', async () => {
+    useChatStore.setState({
+      settings: baseSettings(),
+      settingsOpen: true,
+      refreshEngineConfigs: (() => Promise.resolve()) as never,
+    });
+    act(() => {
+      root.render(<SettingsView />);
+    });
+
+    Element.prototype.scrollIntoView = vi.fn();
+    let browserNavBtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('浏览器 / 桌面控制'),
+    );
+    if (!browserNavBtn) {
+      const toolsBtn = [...container.querySelectorAll<HTMLButtonElement>('aside button')].find((b) =>
+        b.textContent?.includes('工具'),
+      );
+      expect(toolsBtn).toBeDefined();
+      await act(async () => {
+        toolsBtn!.click();
+      });
+      browserNavBtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+        b.textContent?.includes('浏览器 / 桌面控制'),
+      );
+    }
+    expect(browserNavBtn).toBeDefined();
+    await act(async () => {
+      browserNavBtn!.click();
+    });
+    expect(container.textContent).toContain('MCP 工具集档位');
+
+    const searchInput = container.querySelector<HTMLInputElement>('aside input');
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(searchInput, 'verify_page');
+      searchInput!.dispatchEvent(new Event('input', { bubbles: true }));
+      vi.advanceTimersByTime(32);
+      await Promise.resolve();
+    });
+    const hit = container.querySelector<HTMLElement>('.settings-search-hit[data-hint-matched="true"]');
+    expect(hit).toBeTruthy();
+    expect(hit!.textContent).toContain('MCP 工具集档位');
+  });
 });

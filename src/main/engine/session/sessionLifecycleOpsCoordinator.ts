@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import type {
   AppSettings,
   ChatSelection,
@@ -14,6 +15,8 @@ import type {
   UnifiedMessage,
 } from '@shared/types';
 import { planModeSupported } from '@shared/types';
+import { capabilityOf } from '@shared/engineCapabilities';
+import { isSessionArchiveBlocked } from '@shared/sessionActivity';
 import type {
   SessionChangeDiff,
   SessionChangeEntry,
@@ -37,7 +40,8 @@ import { recoverHistoricalChangeEvidence } from '../fileMutationRisk';
 import type { MessageStore } from '../messageStore';
 import { buildInitialContextSeed } from '../systemPromptSeed';
 import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLedger';
-import { asSessionLifecycleFacet } from '../EngineAdapter';
+import { asCompactable, asSessionLifecycleFacet } from '../EngineAdapter';
+import { evaluateHostControlCommand, type HostControlState } from '../ir';
 import { applyMarkReadMetaPatch, type MarkReadOptions } from './markReadPatch';
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
 import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
@@ -82,6 +86,8 @@ export interface LifecycleOpsHost {
   readonly closingSessions: Set<string>;
   readonly closingInFlight: Map<string, Promise<void>>;
   readonly undoingSessions: Set<string>;
+  readonly compactingSessions?: Set<string>;
+  readonly worktreeOpsBusy?: Set<string>;
   readonly retiredPromptMarks: Map<string, Set<string>>;
   readonly recoveredChangeSessions: Set<string>;
   readonly queueCoordinator?: Pick<
@@ -92,6 +98,7 @@ export interface LifecycleOpsHost {
     | 'removeRemoteQueued'
     | 'moveRemoteQueued'
     | 'onSessionUnarchived'
+    | 'onSessionStatus'
     | 'onSessionClosed'
     | 'onSessionDeleted'
   > &
@@ -116,11 +123,13 @@ export interface LifecycleOpsHost {
     preset?: string,
   ) => ReturnType<Parameters<typeof prepareRaceHandover>[5]['encodeNative']>;
   startRuntime: (s: LiveSession) => Promise<void>;
+  ensureRuntime?: (s: LiveSession) => Promise<void>;
   trackStarting: (s: LiveSession, p: Promise<void>) => Promise<void>;
   saveMessages: (sessionId: string, messages: UnifiedMessage[]) => Promise<void>;
   getMessages: (sessionId: string) => UnifiedMessage[];
   messagesFile: (sessionId: string) => string;
   isDispatching: (sessionId: string) => boolean;
+  isCancelling?: (sessionId: string) => boolean;
   raceActiveForHost: (sessionId: string) => boolean;
   cancelTurnRetry: (sessionId: string, reason: 'closed', emit?: boolean) => void;
   checkpointInFlightUsage: (sessionId: string, adapter: LiveSession['adapter']) => void;
@@ -162,6 +171,7 @@ export interface LifecycleOpsHost {
   ) => Promise<import('@shared/raceContext').RaceSessionHandover>;
   forgetSessionRuntimeStateOnClose: (sessionId: string) => void;
   resetSessionMetaOnUndo: (sessionId: string) => void;
+  refreshSwarmSnapshot?: (sessionId: string, opts?: { force?: boolean }) => Promise<unknown>;
 }
 
 /** 会话创建、状态开关、关闭/删除、变更账本与回退协调器。 */
@@ -230,6 +240,10 @@ export class SessionLifecycleOpsCoordinator {
         )
       : undefined;
     const initialContextSeed = buildInitialContextSeed(settings.engineDefaults, req.engine);
+    const inheritedAgySlot =
+      req.derivedKind === 'xagent' && req.parentSessionId && antigravityAccountPoolSupported(req.engine)
+        ? this.host.sessions.get(req.parentSessionId)?.meta.antigravityAccountSlot
+        : undefined;
     const meta: SessionMeta = {
       id,
       engine: req.engine,
@@ -242,6 +256,7 @@ export class SessionLifecycleOpsCoordinator {
       derivedKind: req.raceId ? 'raceRole' : req.derivedKind,
       raceId: req.raceId,
       parentId: req.raceId || req.derivedKind === 'xagent' ? req.parentSessionId : undefined,
+      ...(inheritedAgySlot !== undefined ? { antigravityAccountSlot: inheritedAgySlot } : {}),
       ...raceHandoverMetaFields(handover, initialContextSeed, req.engine),
       modelId,
       effort: req.effort || settings.engineDefaults?.[req.engine]?.effort || undefined,
@@ -440,6 +455,15 @@ export class SessionLifecycleOpsCoordinator {
     if (this.host.undoingSessions.has(sessionId)) {
       throw new Error(L('会话正在回退，请勿重复操作', 'Session is already being rolled back'));
     }
+    const ctrl = this.controlState(sessionId, s);
+    const undoDecision = evaluateHostControlCommand(ctrl, 'undo');
+    if (!undoDecision.allowed) {
+      throw new Error(
+        undoDecision.reason === 'compacting'
+          ? L('压缩进行中，结束后才能回退', 'Compaction is in progress — finish it before undoing')
+          : L('工作区操作进行中，请稍候再回退', 'Workspace operation is busy — try again shortly'),
+      );
+    }
     this.host.undoingSessions.add(sessionId);
     let completed = false;
     try {
@@ -538,6 +562,47 @@ export class SessionLifecycleOpsCoordinator {
     } finally {
       this.host.undoingSessions.delete(sessionId);
       if (completed) this.host.queueCoordinator?.onUndoSettled?.(sessionId);
+      const latest = this.host.sessions.get(sessionId);
+      if (latest) this.host.queueCoordinator?.onSessionStatus?.(sessionId, latest.meta.status);
+    }
+  }
+
+  private controlState(sessionId: string, s: LiveSession): HostControlState {
+    return {
+      status: s.meta.status,
+      closing: this.host.closingSessions.has(sessionId),
+      undoing: this.host.undoingSessions.has(sessionId),
+      compacting: this.host.compactingSessions?.has(sessionId) === true,
+      dispatching: this.host.isDispatching(sessionId),
+      worktreeBusy: this.host.worktreeOpsBusy?.has(sessionId) === true,
+      archived: Boolean(s.meta.archived),
+      locked: Boolean(s.meta.locked),
+      cancelling: this.host.isCancelling?.(sessionId) === true,
+    };
+  }
+
+  async compact(sessionId: string): Promise<void> {
+    const s = this.host.require(sessionId);
+    if (capabilityOf(s.meta.engine, 'compact')?.state === 'unsupported') {
+      throw new Error(L(`引擎 ${s.meta.engine} 不支持上下文压缩`, `Engine ${s.meta.engine} does not support context compaction`));
+    }
+    if (this.host.compactingSessions?.has(sessionId)) {
+      throw new Error(L('压缩已在进行中，请等它完成', 'A compaction is already in progress — wait for it to finish'));
+    }
+    if (!evaluateHostControlCommand(this.controlState(sessionId, s), 'compact').allowed) {
+      throw new Error(L('会话忙碌或状态不允许压缩', 'Session is busy — cannot compact right now'));
+    }
+    this.host.compactingSessions?.add(sessionId);
+    try {
+      await (this.host.ensureRuntime ? this.host.ensureRuntime(s) : this.host.startRuntime(s));
+      const compactable = asCompactable(s.adapter);
+      if (!compactable) {
+        throw new Error(L(`引擎 ${s.meta.engine} 不支持上下文压缩`, `Engine ${s.meta.engine} does not support context compaction`));
+      }
+      log.info('session', 'context compaction requested', { sessionId, engine: s.meta.engine });
+      await compactable.compact();
+    } finally {
+      this.host.compactingSessions?.delete(sessionId);
     }
   }
 
@@ -612,7 +677,12 @@ export class SessionLifecycleOpsCoordinator {
     }
     if (
       archived &&
-      (s.meta.status === 'running' || s.meta.status === 'starting' || s.meta.status === 'awaiting')
+      isSessionArchiveBlocked({
+        status: s.meta.status,
+        dispatching: this.host.isDispatching(sessionId),
+        undoing: this.host.undoingSessions.has(sessionId),
+        compacting: this.host.compactingSessions?.has(sessionId) === true,
+      })
     ) {
       throw new Error(
         L(
@@ -620,6 +690,9 @@ export class SessionLifecycleOpsCoordinator {
           'Finish the running turn (or answer the pending prompt) before archiving',
         ),
       );
+    }
+    if (archived && this.host.worktreeOpsBusy?.has(sessionId)) {
+      throw new Error(L('工作区操作进行中，结束后才能归档', 'Finish workspace operations before archiving'));
     }
     if (archived && this.host.raceActiveForHost(sessionId)) {
       throw new Error(
@@ -712,9 +785,10 @@ export class SessionLifecycleOpsCoordinator {
     this.host.markRetiredEpoch(s);
     this.host.closeOrderingSession?.(sessionId);
     this.host.bumpAdapterEpoch(s);
+    const handovering = this.host.isHandovering?.(sessionId) ?? false;
     this.host.clearPendingSteerEcho(sessionId);
     this.host.cancelTurnRetry(sessionId, 'closed', false);
-    this.host.abortPendingDispatches(sessionId);
+    if (!handovering) this.host.abortPendingDispatches(sessionId);
     this.host.clearSubagentTranscriptCache(sessionId);
     this.host.recoveredChangeSessions.delete(sessionId);
     const hadAdapter = !!s.adapter;
@@ -723,7 +797,6 @@ export class SessionLifecycleOpsCoordinator {
     s.adapter = undefined;
     await adapter?.dispose().catch(() => undefined);
     this.host.forgetSessionRuntimeStateOnClose(sessionId);
-    const handovering = this.host.isHandovering?.(sessionId) ?? false;
     this.host.releaseBuiltinMcpSession(sessionId);
     try {
       rmSync(join(this.host.userDataDir, 'claude-mcp', `claude-mcp-${sessionId}.json`), {
@@ -750,6 +823,7 @@ export class SessionLifecycleOpsCoordinator {
       this.host.emitLocal(sessionId, { type: 'session.status', status: 'closed', detail: 'destroyed' });
       this.host.queueCoordinator?.onSessionClosed(sessionId);
       this.host.onSessionClosed(sessionId);
+      void this.host.refreshSwarmSnapshot?.(sessionId, { force: true });
     }
     this.host.pruneSubagentApplyPending(sessionId);
     log.info('session', 'session closed', {

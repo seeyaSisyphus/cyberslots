@@ -5,7 +5,6 @@
  * 驱动内核、看门狗与本地台账。
  */
 
-import { isPlainRecord as isRecord } from '@shared/jsonNarrow';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
@@ -23,6 +22,7 @@ import { decidePiStreamRepair } from './piStreamRepair';
 import { piMessageUsage } from './piTurnAccounting';
 import { buildPiUiCard } from './piUiCard';
 import {
+  extractPiToolEndInput,
   isPiExtensionUIRequest,
   isPiResponse,
   type PiEventFrame,
@@ -40,7 +40,6 @@ import {
   decodePiToolEndFrame,
   decodePiToolStartFrame,
   decodePiToolUpdateFrame,
-  decodePiUiCardToCanonical,
   decodePiUiInbound,
   decodePiUsageFrame,
   type PiDecodedEventInbound,
@@ -89,8 +88,10 @@ export interface PiEventHost {
   readonly stream: PiStreamBuffer;
   getTurnId(): number;
   isTurnActive(): boolean;
+  isCompactInFlight(): boolean;
   isTurnCancelRequested(): boolean;
   isSpontaneous(): boolean;
+  syncPersistedSessionFile(emitMeta: boolean): void;
   getTurnError(): PiTurnErrorState | undefined;
   setTurnError(err: PiTurnErrorState | undefined): void;
   getModelSlug(): string;
@@ -145,10 +146,10 @@ export function handlePiUiRequest(host: PiEventHost, req: PiExtensionUIRequest):
           if (!host.pendingUi.has(requestId)) return;
           host.pendingUi.delete(requestId);
           host.questions.settle(requestId, 'skipped');
-          host.kernel.ingest(decodePiPermissionResolvedFrame(requestId));
+          host.kernel.applyIntent(decodePiPermissionResolvedFrame(requestId));
           if (host.pendingUi.size === 0) host.resumeWatchdog('ui');
           if (host.isTurnActive()) {
-            host.kernel.ingest(decodePiSessionStatusFrame('running'));
+            host.kernel.applyIntent(decodePiSessionStatusFrame('running'));
             host.turnWatchdog.feed();
           }
         }, e.timeout);
@@ -161,13 +162,13 @@ export function handlePiUiRequest(host: PiEventHost, req: PiExtensionUIRequest):
         turnId,
         ...(e.title ? { header: e.title } : {}),
       });
-      host.kernel.ingest(decodePiUiCardToCanonical(card.event));
-      if (host.isTurnActive()) host.kernel.ingest(decodePiSessionStatusFrame('awaiting'));
+      host.kernel.applyIntent(card.frame);
+      if (host.isTurnActive()) host.kernel.applyIntent(decodePiSessionStatusFrame('awaiting'));
       host.pauseWatchdog('ui');
       return;
     }
     case 'notify':
-      host.kernel.ingest(decodePiNoticeFrame(host.getTurnId(), e.message));
+      host.kernel.applyIntent(decodePiNoticeFrame(host.getTurnId(), e.message));
       return;
     case 'ignored':
       log.debug('engine.pi', 'extension ui display request ignored', { method: e.method });
@@ -190,7 +191,7 @@ export function handlePiEvent(host: PiEventHost, frame: PiEventFrame): void {
       return;
     case 'agent_end':
       if (e.willRetry && host.isTurnActive()) {
-        host.kernel.ingest(
+        host.kernel.applyIntent(
           decodePiNoticeFrame(host.getTurnId(), L('Pi 将自动重试本次调用', 'Pi will retry this call automatically')),
         );
       }
@@ -198,7 +199,8 @@ export function handlePiEvent(host: PiEventHost, frame: PiEventFrame): void {
       return;
     case 'agent_settled': {
       host.clearRetryTimer();
-      if (!host.isTurnActive()) return;
+      host.syncPersistedSessionFile(true);
+      if (host.isCompactInFlight() || !host.isTurnActive()) return;
       const cancelRequested = host.isTurnCancelRequested();
       const turnError = host.getTurnError();
       const spontaneous = host.isSpontaneous();
@@ -219,6 +221,7 @@ export function handlePiEvent(host: PiEventHost, frame: PiEventFrame): void {
       host.onSteerBoundary();
       return;
     case 'message_start':
+      host.syncPersistedSessionFile(true);
       host.resumeWatchdog('retry');
       host.turnWatchdog.feed();
       if (e.role === 'assistant') {
@@ -261,7 +264,7 @@ export function handlePiEvent(host: PiEventHost, frame: PiEventFrame): void {
           isAuto: e.reason !== 'manual',
           turnId,
         });
-        host.kernel.ingest(
+        host.kernel.applyIntent(
           decodePiNoticeFrame(turnId, L(`Pi 正在压缩上下文（${e.reason}）`, `Pi is compacting context (${e.reason})`)),
         );
         host.pauseWatchdog('compaction');
@@ -273,14 +276,14 @@ export function handlePiEvent(host: PiEventHost, frame: PiEventFrame): void {
       if (e.errorMessage) {
         host.compaction.submit({ kind: 'compaction.signal', phase: 'failed', isAuto, turnId, reason: e.errorMessage });
         if (e.willRetry) {
-          host.kernel.ingest(
+          host.kernel.applyIntent(
             decodePiNoticeFrame(
               turnId,
               L(`Pi 压缩失败，将自动重试：${e.errorMessage}`, `Pi compaction failed and will retry: ${e.errorMessage}`),
             ),
           );
         } else {
-          host.kernel.ingest(
+          host.kernel.applyIntent(
             decodePiErrorFrame({
               turnId,
               message: L(`Pi 压缩失败：${e.errorMessage}`, `Pi compaction failed: ${e.errorMessage}`),
@@ -290,7 +293,7 @@ export function handlePiEvent(host: PiEventHost, frame: PiEventFrame): void {
         }
       } else if (e.aborted) {
         host.compaction.submit({ kind: 'compaction.signal', phase: 'canceled', isAuto, turnId });
-        host.kernel.ingest(
+        host.kernel.applyIntent(
           decodePiNoticeFrame(turnId, L('Pi 上下文压缩已中止', 'Pi compaction was aborted')),
         );
       } else {
@@ -383,7 +386,7 @@ export function handlePiEvent(host: PiEventHost, frame: PiEventFrame): void {
       host.turnWatchdog.feed();
       return;
     case 'extension_error':
-      host.kernel.ingest(
+      host.kernel.applyIntent(
         decodePiNoticeFrame(
           host.getTurnId(),
           L(`Pi 扩展报错（${e.extensionPath ?? 'unknown'}）：${e.detail}`, `Pi extension error (${e.extensionPath ?? 'unknown'}): ${e.detail}`),
@@ -411,13 +414,13 @@ function handleMessageUpdate(
   const turnId = host.getTurnId();
   if (e.deltaKind === 'text' && e.content) {
     host.stream.text += e.content;
-    host.kernel.ingest(decodePiStreamDeltaFrame(turnId, 'text', e.content));
+    host.kernel.applyIntent(decodePiStreamDeltaFrame(turnId, 'text', e.content));
     host.turnWatchdog.feed();
     return;
   }
   if (e.deltaKind === 'thinking' && e.content) {
     host.stream.thinking += e.content;
-    host.kernel.ingest(decodePiStreamDeltaFrame(turnId, 'thinking', e.content));
+    host.kernel.applyIntent(decodePiStreamDeltaFrame(turnId, 'thinking', e.content));
     host.turnWatchdog.feed();
     return;
   }
@@ -448,7 +451,7 @@ function repairStream(host: PiEventHost, kind: 'text' | 'thinking', authoritativ
     });
     if (!host.stream.repairNoticed) {
       host.stream.repairNoticed = true;
-      host.kernel.ingest(
+      host.kernel.applyIntent(
         decodePiNoticeFrame(
           host.getTurnId(),
           L(
@@ -464,13 +467,14 @@ function repairStream(host: PiEventHost, kind: 'text' | 'thinking', authoritativ
   }
   if (kind === 'text') host.stream.text = authoritative;
   else host.stream.thinking = authoritative;
-  host.kernel.ingest(decodePiStreamDeltaFrame(host.getTurnId(), kind, decision.tail));
+  host.kernel.applyIntent(decodePiStreamDeltaFrame(host.getTurnId(), kind, decision.tail));
 }
 
 function handleMessageEnd(
   host: PiEventHost,
   e: Extract<PiDecodedEventInbound, { kind: 'message_end' }>,
 ): void {
+  host.syncPersistedSessionFile(true);
   if (!host.isTurnActive() || !e.isAssistant) return;
   const accounted = piMessageUsage(
     e.usageBuckets
@@ -490,7 +494,7 @@ function handleMessageEnd(
     host.stream.usage = undefined;
     if (accounted.totals) host.setContextUsed(accounted.totals.total);
     if (accounted.costUsd !== undefined) host.addSessionCostUsd(accounted.costUsd);
-    host.kernel.ingest(
+    host.kernel.applyIntent(
       decodePiUsageFrame(host.getContextUsed(), host.getContextMax(), host.getSessionCostUsd()),
     );
   }
@@ -525,7 +529,7 @@ function emitToolStart(
   _parentToolCallId?: string,
 ): void {
   host.toolArgs.set(id, args);
-  host.kernel.ingest(decodePiToolStartFrame({ turnId: host.getTurnId(), toolCallId: id, toolName: name, args }));
+  host.kernel.applyIntent(decodePiToolStartFrame({ turnId: host.getTurnId(), toolCallId: id, toolName: name, args }));
 }
 
 function handleToolUpdate(
@@ -544,7 +548,7 @@ function handleToolUpdate(
     partialResult: e.partialResult,
   });
   if (!updateFrame) return;
-  host.kernel.ingest(updateFrame);
+  host.kernel.applyIntent(updateFrame);
   host.turnWatchdog.feed();
 }
 
@@ -555,7 +559,7 @@ function handleToolEnd(
   if (!host.isTurnActive() || !e.toolCallId) return;
   host.turnWatchdog.releaseTool(e.toolCallId);
   host.toolProgressAt.delete(e.toolCallId);
-  host.kernel.ingest(
+  host.kernel.applyIntent(
     decodePiToolEndFrame({
       turnId: host.getTurnId(),
       toolCallId: e.toolCallId,
@@ -568,18 +572,13 @@ function handleToolEnd(
 }
 
 function settleToolFromResult(host: PiEventHost, result: unknown): void {
-  if (!isRecord(result)) return;
-  const id = typeof result.toolCallId === 'string' ? result.toolCallId : '';
-  if (!id) return;
-  host.turnWatchdog.releaseTool(id);
-  const name = typeof result.toolName === 'string' ? result.toolName : undefined;
-  host.kernel.ingest(
+  const endInput = extractPiToolEndInput(result);
+  if (!endInput) return;
+  host.turnWatchdog.releaseTool(endInput.toolCallId);
+  host.kernel.applyIntent(
     decodePiToolEndFrame({
       turnId: host.getTurnId(),
-      toolCallId: id,
-      toolName: name,
-      isError: result.isError === true,
-      result,
+      ...endInput,
     }),
   );
 }

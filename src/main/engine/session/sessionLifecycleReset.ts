@@ -4,6 +4,7 @@ import type { ChangeTracker } from '../changeTracker';
 import type { FlightRecorder } from '../runtimeWire/flightRecorder';
 import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import type { CommandCausalityTracker } from './commandCausality';
+import type { InFlightTurnStore } from './inFlightTurnTracker';
 import type { SessionEventRouter } from './sessionEventRouter';
 import type { BgNoticeEntry, SessionStateBags } from './sessionManagerState';
 import type { SessionPersistenceCoordinator } from './sessionPersistenceHelpers';
@@ -19,7 +20,7 @@ export interface TurnTransientResetHost {
   readonly turnInvariants: Pick<TurnInvariantMonitor, 'reset'> & {
     evaluateSilentFinalize?: TurnInvariantMonitor['evaluateSilentFinalize'];
   };
-  readonly inFlightTurn: SessionStateBags['inFlightTurn'];
+  readonly inFlightTurn: InFlightTurnStore;
   readonly turnOpen: SessionStateBags['turnOpen'];
   readonly turnFresh: SessionStateBags['turnFresh'];
   readonly liveSnippets: SessionStateBags['liveSnippets'];
@@ -41,16 +42,18 @@ export interface SessionCloseResetHost extends TurnTransientResetHost {
 }
 
 /** Level 3（Delete 级）全会话资产清理宿主。 */
-export interface SessionDeleteResetHost extends SessionCloseResetHost, SessionStateBags {
+export interface SessionDeleteResetHost extends SessionCloseResetHost, Omit<SessionStateBags, 'inFlightTurn'> {
   readonly flightRecorder: Pick<FlightRecorder, 'forgetSession'>;
   readonly turnInvariants: TurnTransientResetHost['turnInvariants'] & Pick<TurnInvariantMonitor, 'forget' | 'evaluateSilentFinalize'>;
   readonly changes: Pick<ChangeTracker, 'clear'>;
   removeSessionArtifacts: (meta: SessionMeta) => void;
   dropTowerSnapshot: (sessionId: string) => void;
+  dropSwarmSnapshot?: (sessionId: string) => void;
 }
 
 /** 全管理器收尾清理（disposeAll）宿主。 */
 export interface ManagerDisposeStateHost extends SessionDeleteResetHost {
+  clearSwarm?: () => void;
   readonly persistenceCoordinator: Pick<SessionPersistenceCoordinator, 'clearAll'>;
   readonly usageLedgerCoordinator: Pick<SessionUsageLedgerCoordinator, 'clearAll' | 'disposeTimers'>;
   readonly steerEcho: Pick<SteerEchoTracker, 'clearAll'>;
@@ -201,6 +204,7 @@ export function resetSessionDeleteState(
   host.seedErroredTurns.delete(sessionId);
   host.seedInflight.delete(sessionId);
   host.dropTowerSnapshot(sessionId);
+  host.dropSwarmSnapshot?.(sessionId);
   host.runtimeSnaps.delete(sessionId);
 }
 
@@ -213,6 +217,7 @@ export function disposeAllManagerState(host: ManagerDisposeStateHost): void {
   host.queueCoordinator.clearAll();
   host.outbox.dispose();
   host.commandCausality.clearAll();
+  host.clearSwarm?.();
   clearBgNoticeTimers(host.bgNoticeBuf);
   clearDeferredRealizeTimers(host.deferredRealizeTimers);
   host.pendingGoalDoneMsg.clear();

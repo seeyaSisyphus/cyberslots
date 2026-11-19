@@ -28,6 +28,7 @@ import { stripModelVariantSuffix } from '@shared/modelName';
 import { classifyEntry } from '../cliInstallType';
 import { compareSemverTriplet, parseSemverTriplet } from '../semver';
 import { newestNpmPackage } from '../npmGlobal';
+import { parseClaudeAuthJsonTail, parseClaudeBomJson } from './dialect/wireParse';
 import { EngineStartError } from '../engineError';
 import { L } from '../../i18n';
 
@@ -319,13 +320,10 @@ type ClaudeAuthStatus = { loggedIn: boolean; authMethod: 'oauth' | 'apikey' | 'n
 function parseAuthStatus(out: string, status: number | null): ClaudeAuthStatus {
   const text = out.trim();
   // 尽力从输出里抠出 JSON 段（老版本可能夹带其它行）。
-  const jsonStart = text.indexOf('{');
-  if (jsonStart >= 0) {
-    const parsed = JSON.parse(text.slice(jsonStart)) as { loggedIn?: boolean; authMethod?: string };
-    if (parsed.loggedIn) {
-      const oauth = String(parsed.authMethod ?? '').toLowerCase().includes('oauth');
-      return { loggedIn: true, authMethod: oauth ? 'oauth' : 'apikey' };
-    }
+  const parsed = parseClaudeAuthJsonTail(text);
+  if (parsed?.loggedIn) {
+    const oauth = String(parsed.authMethod ?? '').toLowerCase().includes('oauth');
+    return { loggedIn: true, authMethod: oauth ? 'oauth' : 'apikey' };
   }
   // 无 JSON 但退出码 0 且输出含 logged in 字样 → 视为已登录（oauth）。
   if (status === 0 && /logged\s*in|authenticated/i.test(text)) return { loggedIn: true, authMethod: 'oauth' };
@@ -403,7 +401,7 @@ export function readClaudeSettingsEnv(): Record<string, string | undefined> {
     if (claudeEnvCache && claudeEnvCache.mtimeMs === stat.mtimeMs) return claudeEnvCache.env;
     const raw = readFileSync(file, 'utf8');
     // PowerShell 写的 settings.json 常带 UTF-8 BOM — JSON.parse 会直接报错，先剥掉。
-    const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as { env?: Record<string, string | undefined> };
+    const parsed = parseClaudeBomJson<{ env?: Record<string, string | undefined> }>(raw);
     const env = parsed.env ?? {};
     claudeEnvCache = { mtimeMs: stat.mtimeMs, env };
     return env;

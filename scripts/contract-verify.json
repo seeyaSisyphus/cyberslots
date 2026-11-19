@@ -34,6 +34,28 @@
         "mobile/src/store/remoteStore.ts"
       ]
     },
+    "73": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/raceViewModel.test.ts",
+        "src/main/remote/raceProjection.test.ts",
+        "src/main/remote/rpcHandler.raceStopRole.test.ts",
+        "mobile/src/components/RaceDecisionCard.test.tsx",
+        "mobile/src/components/RaceLaneSheet.test.tsx",
+        "mobile/src/store/remoteStore.raceFire.test.ts",
+        "mobile/src/pages/RacePage.test.tsx"
+      ],
+      "owner": [
+        "src/shared/raceViewModel.ts",
+        "src/main/race/raceViewModel.ts",
+        "src/main/remote/raceProjection.ts",
+        "src/main/remote/rpcRaceHandlers.ts",
+        "mobile/src/store/remoteStore.ts",
+        "mobile/src/components/RaceDecisionCard.tsx",
+        "mobile/src/components/RaceLaneSheet.tsx",
+        "mobile/src/pages/RacePage.tsx"
+      ]
+    },
     "79": {
       "kind": "visual",
       "verify": [
@@ -477,6 +499,19 @@
         "mobile/src/pages/SessionPage.tsx",
         "mobile/src/pages/HomePage.tsx",
         "src/shared/dshPresets.ts"
+      ]
+    },
+    "271": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/raceViewModel.test.ts",
+        "src/renderer/src/components/race/RaceView.auditCard.test.tsx",
+        "mobile/src/components/RaceAuditCard.test.tsx"
+      ],
+      "owner": [
+        "src/shared/raceViewModel.ts",
+        "src/renderer/src/components/race/RaceView.tsx",
+        "mobile/src/components/RaceAuditCard.tsx"
       ]
     },
     "282": {
@@ -2166,6 +2201,263 @@
       "owner": [
         "test/snapshot/codex.appServer.replay.test.ts",
         "scripts/engine-wire-recorder.mjs"
+      ]
+    },
+    "599": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/UsageQuota.antigravity.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/UsageQuota.tsx",
+        "src/shared/antigravity.ts"
+      ]
+    },
+    "600": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/ir/turnSettlementKernel.model.test.ts",
+        "src/main/engine/ir/usageKernel.model.test.ts",
+        "src/main/engine/ir/subagentCardKernel.model.test.ts",
+        "src/main/engine/ir/ir.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/turnSettlementKernel.ts",
+        "src/main/engine/ir/usageKernel.ts",
+        "src/main/engine/turnUsage.ts",
+        "src/main/engine/ir/subagentCardKernel.ts",
+        "src/main/engine/ir/turnLifecycleKernel.ts",
+        "src/main/engine/ir/lifecycleKernel.ts"
+      ]
+    },
+    "601": {
+      "kind": "process",
+      "verify": [
+        "scripts/engine-wire-recorder.test.ts",
+        "test/conformance/engineCompatibilityBackground.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/protocolProfile.ts",
+        "scripts/engine-recorders/observer.mjs",
+        "scripts/engine-recorders/constants.mjs"
+      ]
+    },
+    "602": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/raceRoleState.test.ts",
+        "src/main/remote/raceProjection.test.ts"
+      ],
+      "owner": [
+        "src/shared/raceRoleState.ts",
+        "src/shared/raceMemberStatus.ts",
+        "src/main/remote/raceProjection.ts",
+        "src/renderer/src/components/race/RacePitWall.tsx",
+        "mobile/src/pages/RacePage.tsx"
+      ]
+    },
+    "603": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/WorktreeMergePanel.test.tsx",
+        "mobile/src/components/WorktreeMergeSheet.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/WorktreeMergePanel.tsx",
+        "mobile/src/components/WorktreeMergeSheet.tsx"
+      ]
+    },
+    "604": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/pi/PiAdapter.test.ts",
+        "src/main/engine/SessionManager.seedDowngrade.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/pi/PiAdapter.ts",
+        "src/main/engine/plugins/pi.plugin.ts",
+        "src/main/engine/session/sessionRuntimeLifecycle.ts"
+      ]
+    },
+    "605": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/webbrowser/webAgentBridgeHost.test.ts",
+        "src/main/browser/bvtFeedbackRegressions.test.ts",
+        "src/main/browser/screenshot.test.ts"
+      ],
+      "owner": [
+        "src/main/webbrowser/webAgentBridgeHost.ts",
+        "src/main/webbrowser/WebBrowserService.ts",
+        "src/main/browser/screenshot.ts",
+        "src/main/browser/screenshotTool.ts",
+        "src/main/browser/pageTools.ts"
+      ]
+    },
+    "606": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/webbrowser/oopifTargetTracker.test.ts",
+        "src/main/browser/builtinCdpBridge.test.ts"
+      ],
+      "owner": [
+        "src/main/webbrowser/oopifTargetTracker.ts",
+        "src/main/browser/builtinCdpBridge.ts",
+        "src/main/webbrowser/executionContextCache.ts",
+        "src/main/browser/cdpSessionLedger.ts"
+      ]
+    },
+    "607": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/verifyTool.test.ts",
+        "src/main/browser/visualCompareTool.test.ts"
+      ],
+      "owner": [
+        "src/main/browser/verifyTool.ts",
+        "src/main/browser/visualCompareTool.ts",
+        "src/main/browser/BrowserService.ts"
+      ]
+    },
+    "609": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/services/attachments.test.ts",
+        "mobile/src/services/images.test.ts",
+        "mobile/src/pages/SessionPage.fileChips.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/services/attachments.ts",
+        "mobile/src/services/images.ts",
+        "mobile/src/hooks/useDocumentDrafts.ts",
+        "mobile/src/components/SideChatOverlay.tsx",
+        "mobile/src/components/RaceFireSheet.tsx",
+        "mobile/src/components/RaceLaneSheet.tsx"
+      ]
+    },
+    "608": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/sessionTree.test.ts",
+        "src/renderer/src/components/ArchivedView.test.tsx",
+        "mobile/src/pages/ArchivePage.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/ArchivedView.tsx",
+        "mobile/src/pages/ArchivePage.tsx",
+        "src/shared/sessionTree.ts"
+      ]
+    },
+    "610": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/race/RaceStatusPill.render.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/RaceStatusPill.tsx"
+      ]
+    },
+    "611": {
+      "kind": "invariant",
+      "verify": [
+        "test/typography.test.ts",
+        "src/shared/appScrollbar.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/styles/index.css",
+        "mobile/src/styles/index.css",
+        "tailwind.config.js",
+        "mobile/tailwind.config.ts",
+        "src/main/windowTheme.ts",
+        "src/main/webbrowser/annotationLayer.ts",
+        "src/renderer/popup.html",
+        "resources/notify-popup/notify-popup.html",
+        "src/shared/appScrollbar.ts"
+      ]
+    },
+    "612": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/race/RaceOrchestrator.roleTune.test.ts"
+      ],
+      "owner": [
+        "src/main/race/RaceOrchestrator.ts"
+      ]
+    },
+    "614": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.worktreeChanges.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionWorktreeCoordinator.ts",
+        "src/main/engine/SessionManager.ts",
+        "src/main/engine/changeTracker.ts"
+      ]
+    },
+    "615": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/changeTracker.test.ts",
+        "src/main/engine/shadowGit.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/shadowGit.ts",
+        "src/main/engine/changeTracker.ts",
+        "src/main/engine/changeTrackerUndo.ts",
+        "src/main/engine/changeTrackerLedgerCodec.ts",
+        "src/main/engine/changeTrackerTurnScan.ts",
+        "src/main/engine/shadowGitObserver.ts"
+      ]
+    },
+    "616": {
+      "kind": "invariant",
+      "verify": [
+        "test/parity/raceViewModelCrossEnd.test.ts",
+        "src/shared/raceViewModel.test.ts"
+      ],
+      "owner": [
+        "src/shared/raceViewModel.ts",
+        "scripts/check-reuse.mjs"
+      ]
+    },
+    "617": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/p3.slotIsolation.conformance.test.ts",
+        "test/conformance/p3.epochStaleIsolation.conformance.test.ts",
+        "test/conformance/p3.backgroundDrainSettle.conformance.test.ts",
+        "test/conformance/p3.usageRollup.conformance.test.ts",
+        "test/conformance/p3.elicitationShapes.conformance.test.ts",
+        "test/conformance/p3.planDocumentHandover.conformance.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/engineSessionPipeline.ts",
+        "src/main/engine/ir/turnLifecycleKernel.ts",
+        "scripts/engine-lifecycle-bypass-guard.mjs"
+      ]
+    },
+    "618": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/sessionHandshakeMachine.test.ts",
+        "src/main/engine/SessionManager.startResetRace.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionHandshakeMachine.ts",
+        "src/main/engine/session/sessionRuntimeLifecycle.ts"
+      ]
+    },
+    "619": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/p4.virtualEngineExtensibility.conformance.test.ts"
+      ],
+      "owner": [
+        "src/main/app/sessionPort.ts",
+        "src/main/engine/plugins/types.ts",
+        "src/shared/engines/index.ts",
+        "scripts/check-deps.mjs"
       ]
     }
   }

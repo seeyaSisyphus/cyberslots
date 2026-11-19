@@ -20,8 +20,8 @@ function makeHarness(opts: {
     hasActiveTurn: () => opts.activeTurn ?? true,
     ensureLive: async () => undefined,
     buildAttachments: () => ({ files: [], pathNotes: [] }),
-    ingest: (frame) => kernel.ingest(frame),
-    emitSteerConfirmed: (turnId, messageId) => kernel.ingest({ kind: 'steer.confirmed', turnId, messageId }),
+    emitFrame: (frame) => kernel.applyIntent(frame),
+    emitSteerConfirmed: (turnId, messageId) => kernel.applyIntent({ kind: 'steer.confirmed', turnId, messageId }),
     api: async (path, init) => {
       apiCalls.push({ path, init });
       if (opts.api) return opts.api(path, init);

@@ -10,6 +10,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Archive, ArchiveRestore, ArrowUpDown, CalendarX2, CheckSquare, ChevronsUpDown, MessageSquare, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { baseName, timeAgo } from '@shared/format';
+import { archivedDisplayTimestamp, type ArchiveTimestampBasis } from '@shared/sessionTree';
 import type { SessionSummary } from '../rpc/protocol';
 import {
   compareArchivedSessions,
@@ -31,7 +32,7 @@ import { ArchiveCleanupSheet } from '../components/ArchiveCleanupSheet';
 import { TriStateCheckbox } from '../components/TriStateCheckbox';
 import { Ic } from '../components/TurnParts';
 import { haptics } from '../services/haptics';
-import { useI18nStore, useT } from '../i18n';
+import { translate, useI18nStore, useT } from '../i18n';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useScrollRestore } from '../hooks/useScrollRestore';
 
@@ -86,7 +87,7 @@ function readStoredCollapsed(): Record<string, boolean> {
 
 function groupSessions(sorted: SessionSummary[], workspaces: ReadonlyArray<WorkspaceRef>, sortKey: ArchiveSortKey): ProjectGroup<SessionSummary>[] {
   return groupArchivedByPosition(sorted, workspaces, {
-    chatLabel: '聊天',
+    chatLabel: translate('groupChatLabel'),
     projectKeyOf: projectRawKey,
     titleSortDir: sortKey === 'title' ? 'asc' : sortKey === 'titleDesc' ? 'desc' : undefined,
   });
@@ -99,6 +100,7 @@ interface Sample {
 
 const ArchivedCard = memo(function ArchivedCard({
   session,
+  timestampBasis = 'archived',
   busy,
   onOpen,
   onRestore,
@@ -110,6 +112,7 @@ const ArchivedCard = memo(function ArchivedCard({
   swipeKey = session.id,
 }: {
   session: SessionSummary;
+  timestampBasis?: ArchiveTimestampBasis;
   busy: boolean;
   onOpen?: () => void;
   onRestore: () => Promise<boolean>;
@@ -646,7 +649,7 @@ const ArchivedCard = memo(function ArchivedCard({
             </span>
             {/* 右侧相对时间戳 */}
             <span className="shrink-0 self-center pr-1 text-right font-mono text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-              {timeAgo(session.updatedAt, locale)}
+              {timeAgo(archivedDisplayTimestamp(session, timestampBasis), locale)}
             </span>
           </div>
           )}
@@ -661,6 +664,7 @@ const ArchivedCard = memo(function ArchivedCard({
 function GroupSessionList({
   groupKey,
   sessions,
+  timestampBasis,
   busyId,
   locked,
   onOpen,
@@ -672,6 +676,7 @@ function GroupSessionList({
 }: {
   groupKey: string;
   sessions: SessionSummary[];
+  timestampBasis: ArchiveTimestampBasis;
   busyId: string | null;
   /** 全局互斥在途（批量删除/批量还原）：锁死卡片滑动区的还原与删除入口。 */
   locked?: boolean;
@@ -692,6 +697,7 @@ function GroupSessionList({
         <ArchivedCard
           key={s.id}
           session={s}
+          timestampBasis={timestampBasis}
           busy={!!locked || busyId === s.id}
           onOpen={() => onOpen(s.id)}
           onRestore={() => onRestore(s.id)}
@@ -714,7 +720,7 @@ function GroupSessionList({
           className="flex w-full items-center justify-center gap-1.5 rounded-xl py-2 text-[12px] text-ink-faint transition active:scale-[0.98] active:bg-bg-hover active:text-ink"
           style={{ background: 'color-mix(in srgb, var(--bg-hover) 65%, transparent)' }}
         >
-          <span>显示剩余 {remaining} 个会话…</span>
+          <span>{translate('showingRemaining', { n: remaining })}</span>
         </button>
       )}
     </div>
@@ -898,6 +904,13 @@ export default function ArchivePage(): JSX.Element {
     () => (preview ? cleanupMatches : sortedArchived),
     [preview, cleanupMatches, sortedArchived],
   );
+
+  const timestampBasis: ArchiveTimestampBasis =
+    sortKey === 'archivedAt' || sortKey === 'archivedAtAsc'
+      ? 'archived'
+      : sortKey === 'title' || sortKey === 'titleDesc'
+        ? 'title'
+        : 'updated';
 
   const groups = useMemo(() => {
     return groupByProject ? groupSessions(activeSessions, archiveWorkspaces, sortKey) : [];
@@ -1508,7 +1521,7 @@ export default function ArchivePage(): JSX.Element {
         {!archivedLoaded ? (
           <div className="flex h-full flex-col items-center justify-center gap-2" style={{ color: 'var(--ink-faint)' }}>
             <BrandSpinner size={32} color="var(--brand-star)" />
-            <span className="text-[12px]">{connState === 'ready' ? '正在同步归档会话…' : '正在连接桌面…'}</span>
+            <span className="text-[12px]">{connState === 'ready' ? t('syncingArchive') : t('connWaitingDesktop')}</span>
           </div>
         ) : preview && cleanupMatches.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 py-16 text-ink-faint">
@@ -1590,6 +1603,7 @@ export default function ArchivePage(): JSX.Element {
                     <GroupSessionList
                       groupKey={g.key}
                       sessions={g.sessions}
+                      timestampBasis={timestampBasis}
                       busyId={busyId}
                       locked={locked}
                       onOpen={(id) => {
@@ -1616,6 +1630,7 @@ export default function ArchivePage(): JSX.Element {
               <ArchivedCard
                 key={s.id}
                 session={s}
+                timestampBasis={timestampBasis}
                 busy={locked}
                 onOpen={() => {
                   haptics.impact('light');
@@ -1634,7 +1649,7 @@ export default function ArchivePage(): JSX.Element {
             {flatLimit < sortedArchived.length && (
               <div className="flex items-center justify-center py-2 text-[11px] text-ink-faint">
                 <BrandSpinner size={13} color="var(--accent)" />
-                <span className="ml-1.5">已加载 {displayedFlat.length} / {sortedArchived.length}，滑动加载更多…</span>
+                <span className="ml-1.5">{t('loadedProgress', { loaded: displayedFlat.length, total: sortedArchived.length })}</span>
               </div>
             )}
           </>

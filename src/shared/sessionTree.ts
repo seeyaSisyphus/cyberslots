@@ -408,3 +408,39 @@ export function groupSessionsByPosition<
     sessions: g.sessions,
   }));
 }
+
+/**
+ * 判定单条会话是否属于给定的位置分组（与 `groupSessionsByPosition` 共享同一分流逻辑）：
+ * 供归档组头「清空本组」等实时快照对账场景复用，杜绝分组渲染与批量操作成员谓词漂移。
+ */
+export function matchesPositionGroup<T extends PositionSessionInput>(
+  session: T,
+  group: Pick<PositionSessionGroup<unknown>, 'key' | 'kind' | 'workspaceId'>,
+  validWorkspaceIds: ReadonlySet<string>,
+  projectKeyOf?: (session: T) => string,
+): boolean {
+  if (session.workspaceId && validWorkspaceIds.has(session.workspaceId)) {
+    return group.kind === 'workspace' && session.workspaceId === group.workspaceId;
+  }
+  if (group.kind === 'workspace') return false;
+  const raw = session.chatMode === 'work' ? (projectKeyOf ? projectKeyOf(session) : session.cwd ?? '') : '';
+  const key = raw ? pathKey(raw) : '';
+  return group.kind === 'project' ? Boolean(key) && key === group.key : !key;
+}
+
+export type ArchiveTimestampBasis = 'archived' | 'updated' | 'created' | 'title';
+
+/**
+ * 归档会话列表行右侧相对时间戳取值（双端同源）：
+ *  - 按归档时间排（`archived`）→ `archivedAt ?? updatedAt`（消除组内按归档时间排却展示旧 updatedAt 导致的视觉倒挂）；
+ *  - 按创建时间排（`created`）→ `createdAt ?? updatedAt`；
+ *  - 其余（更新时间 / 标题）→ `updatedAt`。
+ */
+export function archivedDisplayTimestamp(
+  session: { updatedAt: number; archivedAt?: number; createdAt?: number },
+  basis: ArchiveTimestampBasis,
+): number {
+  if (basis === 'archived') return session.archivedAt ?? session.updatedAt;
+  if (basis === 'created') return session.createdAt ?? session.updatedAt;
+  return session.updatedAt;
+}

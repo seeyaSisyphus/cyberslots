@@ -7,7 +7,12 @@ import {
   type HostSessionEvent,
   type ProductFeatureEvent,
 } from '@shared/engineEventOwnership';
-import { foldSessionRuntime, type SessionRuntimeFoldState } from '@shared/sessionRuntimeFold';
+import {
+  encodeRuntimeFoldWirePatch,
+  foldSessionRuntime,
+  type RuntimeFoldWirePatch,
+  type SessionRuntimeFoldState,
+} from '@shared/sessionRuntimeFold';
 import type {
   EngineEvent,
   EngineEventEnvelope,
@@ -22,6 +27,7 @@ import type { MessageOp } from '@shared/messageOps';
 import { log } from '../../log/logger';
 import { isBackgroundTaskEvent } from '../backgroundTaskRegistry';
 import type { RetryChain, RetryCancelReason, RetryRecord } from '../lifecycle/retryChain';
+import { markEventProducerEpoch } from './commandCausality';
 import { createDomainEventPort, type SessionDomainEventPort } from './domainEventPort';
 import {
   handleEngineStreamEvent as dispatchEngineStreamEvent,
@@ -33,7 +39,8 @@ import { maybeNotify, notifyGoalComplete, notifyTaskComplete } from './sessionNo
 import { isTowerToolEvent } from './sessionPersistenceHelpers';
 import { SessionRetryRouter } from './sessionRetryRouter';
 import type { EventRouterHost, RuntimeSnap } from './sessionRouterTypes';
-import type { LiveSession } from './sessionTypes';
+import { isSwarmSnapshotTriggerEvent } from './sessionSwarmCoordinator';
+import { captureDeferredStartEvent, type LiveSession } from './sessionTypes';
 
 export type { EventRouterHost, RuntimeSnap };
 
@@ -177,12 +184,14 @@ export class SessionEventRouter {
 
   private handleBackgroundTaskLedgerFrame(sessionId: string, event: EngineEvent): boolean {
     if (!isBackgroundTaskEvent(event)) return false;
+    this.host.turnInvariants.observe(sessionId, this.host.sessions.get(sessionId)?.meta.engine, event);
     this.host.bgTasksFor(sessionId)?.applyEvent(event);
     return true;
   }
 
   onEngineEvent(sessionId: string, event: EngineEvent, adapterEpoch?: number): void {
     if (this.shouldDropStaleEvent(sessionId, event, adapterEpoch)) return;
+    if (captureDeferredStartEvent(this.host.sessions.get(sessionId), event, adapterEpoch)) return;
     if (this.handleBackgroundTaskLedgerFrame(sessionId, event)) return;
 
     event = this.host.withSessionTurnId(sessionId, event);
@@ -194,10 +203,11 @@ export class SessionEventRouter {
     this.host.trackUsageCheckpoint(sessionId, event);
 
     const s = this.host.sessions.get(sessionId);
+    const eventEpoch = adapterEpoch ?? s?.adapterEpoch ?? 0;
     if (s) {
       if (s.adapter) this.host.noteAdapterUse(s);
       if (isEngineStreamEvent(event)) {
-        const res = this.handleEngineStreamEvent(sessionId, s, event);
+        const res = this.handleEngineStreamEvent(sessionId, s, event, eventEpoch);
         if (res.stop) return;
         event = res.event;
       } else if (isProductFeatureEvent(event)) {
@@ -215,6 +225,7 @@ export class SessionEventRouter {
       this.maybeNotify(s.meta, event);
     }
     this.trackTurnText(sessionId, event);
+    markEventProducerEpoch(event, eventEpoch);
     this.host.emitLocal(sessionId, event);
     this.host.forward(sessionId, event);
     if (event.type === 'turn.ended') this.host.turnOrdering.retireTurn(sessionId, event.turnId);
@@ -224,8 +235,9 @@ export class SessionEventRouter {
     sessionId: string,
     s: LiveSession,
     event: EngineStreamEvent,
+    eventEpoch: number = s.adapterEpoch ?? 0,
   ): { stop: true } | { stop: false; event: EngineStreamEvent } {
-    return dispatchEngineStreamEvent(this.handlerDeps, sessionId, s, event);
+    return dispatchEngineStreamEvent(this.handlerDeps, sessionId, s, event, eventEpoch);
   }
 
   private handleProductFeatureEvent(
@@ -263,6 +275,7 @@ export class SessionEventRouter {
       case 'session.dispatchAborted':
       case 'session.dispatching':
       case 'session.shadowRefusal':
+      case 'swarm.snapshot':
       case 'tower.snapshot':
       case 'cron.enqueue':
       case 'remote.enqueue':
@@ -282,7 +295,6 @@ export class SessionEventRouter {
     }
   }
 
-  // ---------------------------------------------------------- notifications
 
   notifyGoalComplete(meta: SessionMeta, objective: string): void {
     notifyGoalComplete(this.host, meta, objective);
@@ -330,6 +342,9 @@ export class SessionEventRouter {
     if (isTowerToolEvent(event)) {
       void this.host.refreshTowerSnapshot(sessionId).catch(() => undefined);
     }
+    if (isSwarmSnapshotTriggerEvent(event)) {
+      void this.host.refreshSwarmSnapshot?.(sessionId).catch(() => undefined);
+    }
     let ops: MessageOp[] | undefined;
     let foldFailed = false;
     if (this.host.sessions.has(sessionId)) {
@@ -355,7 +370,7 @@ export class SessionEventRouter {
       this.host.queueCoordinator?.onUserEcho(sessionId, event.messageId);
     }
     const stamp = this.sequencer.next(sessionId, 'session');
-    let runtimePatch: Partial<SessionRuntimeFoldState> | undefined;
+    let runtimePatch: RuntimeFoldWirePatch | undefined;
     if (!foldFailed) {
       try {
         runtimePatch = this.nextRuntimePatch(sessionId, event);
@@ -445,14 +460,14 @@ export class SessionEventRouter {
     return envelope;
   }
 
-  private nextRuntimePatch(sessionId: string, event: EngineEvent): Partial<SessionRuntimeFoldState> | undefined {
+  private nextRuntimePatch(sessionId: string, event: EngineEvent): RuntimeFoldWirePatch | undefined {
     const meta = this.host.sessions.get(sessionId)?.meta;
     const planModeAllowed = meta ? planModeSupported(meta.engine, meta.agentPreset) : true;
     const prev = this.runtimeFolds.get(sessionId) ?? {};
     const folded = foldSessionRuntime(prev, event, { planModeAllowed });
     if (!folded.changed) return undefined;
     this.runtimeFolds.set(sessionId, folded.state);
-    return folded.patch;
+    return folded.patch ? encodeRuntimeFoldWirePatch(folded.patch) : undefined;
   }
 
   flushBatchNow(): void {

@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { mkdir as mkdirAsync } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { projectBackgroundActivity } from '@shared/backgroundTask';
 import { projectSessionCapabilities } from '@shared/engineCapabilities';
 import { redactErrorRaw } from '@shared/errorDetail';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
@@ -17,6 +18,13 @@ import { log } from '../../log/logger';
 import type { UsageLedger, UsageRow } from '../../usage/usageLedger';
 import { workspacePathKey } from '../../workspace/workspacePaths';
 import type { AntigravityRecovery } from '../antigravity/antigravityRecovery';
+import {
+  antigravityCatalogKeyForSlot,
+  antigravityCatalogViews,
+  pickAntigravityFallbackModel,
+  resolveAntigravitySlotModelFallback,
+  type AntigravitySlotModelFallback,
+} from '../antigravity/antigravityCatalog';
 import { isAntigravityModelUnavailableError } from '../antigravity/antigravityTurnError';
 import { asContextWindowAware, asTelemetryReadable, type FacetedEngineAdapter } from '../EngineAdapter';
 import { auditAdapterCapabilities } from '../engineCapabilityAudit';
@@ -24,15 +32,22 @@ import { attributeStartupError } from '../engineError';
 import { hasUnsettledToolCards } from '../historyRecovery';
 import type { RetryChain } from '../lifecycle/retryChain';
 import type { MessageStartupFacts, MessageStore } from '../messageStore';
-import { isModelNotFoundError, pickReplacementModel } from '../modelHeal';
+import { isModelNotFoundError, isStartupModelUnavailableError, pickReplacementModel } from '../modelHeal';
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from '../sessionCwdBinding';
-import { emitRehomeOutcome, type CwdRehomeHost } from '../sessionRehome';
+import { emitRehomeOutcome, hasConversationalHistory, type CwdRehomeHost } from '../sessionRehome';
 import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import type { SeedStats } from '../historySeed';
 import { resetTurnTransientState } from './sessionLifecycleReset';
 import type { TurnErrorEntry } from './sessionTypes';
 import type { TurnClock } from './turnClock';
 import type { SteerEchoTracker } from './steerEchoTracker';
+import { BackgroundLivenessReconciler } from './backgroundLivenessReconciler';
+import {
+  SessionHandshakeMachine,
+  type RuntimeCurrencyContext,
+  type SessionHandshakeSnapshot,
+} from './sessionHandshakeMachine';
+import { pruneTurnSlotsBeforeEpoch, type InFlightTurnStore } from './inFlightTurnTracker';
 import {
   ADAPTER_DISPOSE_WAIT_MS,
   assertSpawnCwd,
@@ -43,7 +58,7 @@ import {
 
 export interface RuntimeLifecycleHost {
   readonly sessions: Map<string, LiveSession>;
-  readonly settings: { get: () => Pick<AppSettings, 'workspaceAutoTrust' | 'engineDefaults'> };
+  readonly settings: { get: () => Pick<AppSettings, 'workspaceAutoTrust' | 'engineDefaults'> & { antigravityCliPath?: string } };
   readonly userDataDir: string;
   readonly messageStore: Pick<MessageStore, 'readStartupFactsAsync' | 'isResident' | 'evict' | 'flushAll' | 'flush'>;
   readonly turnInvariants: Pick<TurnInvariantMonitor, 'reset' | 'forget'> &
@@ -75,10 +90,7 @@ export interface RuntimeLifecycleHost {
   readonly adapterDisposals: Map<string, Promise<void>>;
   readonly turnIdBase: Map<string, number>;
   readonly lastUsageSnapshot: Map<string, { used: number; size: number }>;
-  readonly inFlightTurn: Map<
-    string,
-    { turnId: number; engine: EngineId; model: string; lastWritten?: { calls: number; input: number; output: number; cached: number } }
-  >;
+  readonly inFlightTurn: InFlightTurnStore;
   readonly turnOpen: Set<string>;
   readonly turnFresh: Set<string>;
   readonly liveSnippets: Map<string, string>;
@@ -133,6 +145,8 @@ export interface RuntimeLifecycleHost {
     byModel?: UsageRow['byModel'],
     durationMs?: number,
     toolCalls?: number,
+    outputDurationMs?: number,
+    checkpointSource?: UsageRow['checkpointSource'],
   ) => UsageRow;
   flushBatch: () => void;
   persistMetas: () => void;
@@ -155,7 +169,10 @@ export interface RuntimeLifecycleHost {
   adapterEpochFor: (s: LiveSession) => number;
   resetModelFailureLimitFor?: (s: LiveSession) => void;
   clearSessionRuntimeModels?: (sessionId: string) => void;
+  hasActiveSwarm?: (sessionId: string) => boolean;
+  refreshSwarmSnapshot?: (sessionId: string) => Promise<unknown>;
   onRuntimeIdle?: (sessionId: string) => void;
+  onBackgroundCleared?: (sessionId: string) => void;
   readonly worktree: {
     ensureAlive: (wt: SessionWorktree) => Promise<void>;
     markOwnership: (wt: SessionWorktree, owner: { sessionId: string; engine: EngineId }) => Promise<void>;
@@ -180,8 +197,24 @@ export class SessionRuntimeLifecycle {
   private activeSpawns = 0;
   private spawnQueue: Array<() => void> = [];
   private lastSpawnAt = 0;
+  private readonly bgReconciler = new BackgroundLivenessReconciler();
+  private readonly handshakes = new SessionHandshakeMachine();
 
   constructor(private readonly host: RuntimeLifecycleHost) {}
+
+  handshakeState(sessionId: string): SessionHandshakeSnapshot {
+    return this.handshakes.stateOf(sessionId);
+  }
+
+  private currencyContext(s: LiveSession): RuntimeCurrencyContext {
+    return {
+      liveInMap: this.host.sessions.get(s.meta.id),
+      session: s,
+      closing: this.host.closingSessions.has(s.meta.id),
+      undoing: this.host.undoingSessions.has(s.meta.id),
+      shuttingDown: this.host.isShuttingDown(),
+    };
+  }
 
   noteAdapterUse(s: LiveSession): void {
     s.adapterLastUsedAt = Date.now();
@@ -207,6 +240,9 @@ export class SessionRuntimeLifecycle {
     }
     if (this.host.closingSessions.has(s.meta.id)) {
       throw new Error(L('会话正在关闭，请稍后重试', 'Session is closing — try again shortly'));
+    }
+    if (this.host.undoingSessions.has(s.meta.id)) {
+      throw new Error(L('会话正在回退，请稍后重试', 'Session is rolling back — try again shortly'));
     }
     const genAtAwait = s.runtimeGen ?? 0;
     let awaitedStarting = false;
@@ -245,6 +281,10 @@ export class SessionRuntimeLifecycle {
     await this.host.agyRecovery.pending(sessionId);
     const s = this.host.sessions.get(sessionId);
     if (!s || s.adapter || !isKnownEngineId(s.meta.engine)) return;
+    if (s.modelFailureCount && s.meta.modelId) {
+      const limit = this.host.supportsModelNotFoundHeal(s.meta.engine) ? 2 : 1;
+      if ((s.modelFailureCount.get(s.meta.modelId) ?? 0) >= limit) return;
+    }
     await this.host.ensureRuntime(s).catch(() => undefined);
   }
 
@@ -254,6 +294,9 @@ export class SessionRuntimeLifecycle {
     }
     if (this.host.closingSessions.has(s.meta.id)) {
       throw new Error(L('会话正在关闭，请稍后重试', 'Session is closing — try again shortly'));
+    }
+    if (this.host.undoingSessions.has(s.meta.id)) {
+      throw new Error(L('会话正在回退，请稍后重试', 'Session is rolling back — try again shortly'));
     }
     if (!isKnownEngineId(s.meta.engine)) {
       throw new Error(
@@ -300,13 +343,26 @@ export class SessionRuntimeLifecycle {
     }
   }
 
-  async startRuntimeInner(s: LiveSession, healBudget = 1, agySwitchBudget = 2): Promise<void> {
+  async startRuntimeInner(
+    s: LiveSession,
+    healBudget = 1,
+    agySwitchBudget = 2,
+    desiredSwitchBudget = 2,
+  ): Promise<void> {
     if (this.host.isShuttingDown()) {
       throw new Error(L('应用正在退出，引擎已停止', 'The app is shutting down — the engine has stopped'));
     }
     if (this.host.closingSessions.has(s.meta.id)) {
       throw new Error(L('会话正在关闭，请稍后重试', 'Session is closing — try again shortly'));
     }
+    if (this.host.undoingSessions.has(s.meta.id)) {
+      throw new Error(L('会话正在回退，请稍后重试', 'Session is rolling back — try again shortly'));
+    }
+    if (s.desiredModel && s.desiredModel !== s.meta.modelId && desiredSwitchBudget > 0) {
+      s.meta.modelId = s.desiredModel;
+      s.modelFailureCount?.delete(s.meta.modelId);
+    }
+    let activeModel = s.meta.modelId;
     s.closedByUser = false;
     const wasResume = !!s.meta.engineSessionId;
     const priorEngineSessionId = s.meta.engineSessionId;
@@ -315,7 +371,7 @@ export class SessionRuntimeLifecycle {
     const genAtStart = s.runtimeGen ?? 0;
     const epochAtStart = s.adapterEpoch ?? 0;
 
-    if (s.modelFailureCount && s.meta.modelId) {
+    if (this.host.supportsModelNotFoundHeal(s.meta.engine) && s.modelFailureCount && s.meta.modelId) {
       const failureCount = s.modelFailureCount.get(s.meta.modelId) ?? 0;
       if (failureCount >= 2) {
         log.warn('session', 'spawn skipped: model consecutive heal failures reached limit', {
@@ -332,6 +388,11 @@ export class SessionRuntimeLifecycle {
       await this.awaitAdapterDisposal(s.meta.id);
       await this.reconcileAntigravitySlotBeforeStart(s, genAtStart, epochAtStart);
       if (!this.runtimeStartStillCurrent(s, genAtStart, epochAtStart)) return;
+      if (s.desiredModel && s.desiredModel !== s.meta.modelId && desiredSwitchBudget > 0) {
+        s.meta.modelId = s.desiredModel;
+        s.modelFailureCount?.delete(s.meta.modelId);
+      }
+      activeModel = s.meta.modelId;
       if (
         s.meta.engineSessionId &&
         !s.meta.forkPendingFromId &&
@@ -377,16 +438,40 @@ export class SessionRuntimeLifecycle {
         s.modelFailureCount = new Map<string, number>();
       }
 
-      const { engineSessionId } = await adapter.start();
-      if (s.adapter !== adapter || !this.runtimeStartStillCurrent(s, genAtStart, epochAtStart)) {
+      this.handshakes.beginStartup(s, genAtStart, epochAtStart);
+      let engineSessionId: string | undefined;
+      let pendingModelsUpdate: Extract<EngineEvent, { type: 'models.update' }> | undefined;
+      let pendingThinkingUpdate: Extract<EngineEvent, { type: 'thinking.update' }> | undefined;
+      try {
+        ({ engineSessionId } = await adapter.start());
+      } finally {
+        const flushed = this.handshakes.takeStartupBuffers(s, epochAtStart);
+        pendingModelsUpdate = flushed.modelsUpdate;
+        pendingThinkingUpdate = flushed.thinkingUpdate;
+      }
+      if (!this.runtimeStartStillCurrent(s, genAtStart, epochAtStart, adapter)) {
         log.info('session', 'engine runtime start raced close, disposing', { sessionId: s.meta.id, engine: s.meta.engine });
+        this.handshakes.markClosed(s.meta.id, s);
         if (s.adapter === adapter) this.detachAdapter(s);
         await adapter.dispose().catch(() => undefined);
         return;
       }
-      s.meta.engineSessionId = engineSessionId;
+      if (pendingModelsUpdate) {
+        this.host.onEngineEvent(s.meta.id, pendingModelsUpdate, epochAtStart);
+      }
+      if (pendingThinkingUpdate) {
+        this.host.onEngineEvent(s.meta.id, pendingThinkingUpdate, epochAtStart);
+      }
+      s.meta.engineSessionId = engineSessionId || undefined;
       s.meta.towerRetainFromEngineSessionId = undefined;
-      if (engineSessionId && s.meta.forkPendingFromId) {
+      if (engineSessionId !== priorEngineSessionId) {
+        this.host.forward(s.meta.id, {
+          type: 'session.meta',
+          patch: { engineSessionId: engineSessionId ?? '' },
+        });
+        void this.host.refreshSwarmSnapshot?.(s.meta.id);
+      }
+      if (s.meta.forkPendingFromId) {
         s.meta.forkPendingFromId = undefined;
         s.meta.forkPendingLastTurnId = undefined;
       }
@@ -402,8 +487,9 @@ export class SessionRuntimeLifecycle {
         wasResume &&
         priorEngineSessionId &&
         !continuedSession &&
-        (!pendingSeed || !isForkBranch) &&
-        startupFacts.hasHistory
+        (!pendingSeed || (!isForkBranch && !s.meta.contextSeedIsHandover)) &&
+        startupFacts.hasHistory &&
+        hasConversationalHistory(this.host.getMessages(s.meta.id))
       ) {
         const seeded = await this.host.seedHistoryFor(s.meta.id);
         if (seeded.wrote) {
@@ -417,7 +503,7 @@ export class SessionRuntimeLifecycle {
           });
           if (wasCwdRehome && seeded.stats) {
             await emitRehomeOutcome(this.host.rehomeHost(), s.meta.id, s.meta.engine, { kind: 'text-seed', stats: seeded.stats });
-          } else {
+          } else if (seeded.stats && seeded.stats.turns > 0) {
             await this.host.announceSeedDowngrade(s.meta.id, s.meta.engine, seeded.stats, seeded.budget ?? 0);
           }
         }
@@ -427,12 +513,14 @@ export class SessionRuntimeLifecycle {
           sessionId: s.meta.id,
           engine: s.meta.engine,
         });
+        this.handshakes.markClosed(s.meta.id, s);
         if (s.adapter === adapter) {
           this.detachAdapter(s);
           await adapter.dispose().catch(() => undefined);
         }
         return;
       }
+      this.handshakes.markReady(s.meta.id, genAtStart, epochAtStart);
       s.meta.status = 'idle';
       this.host.persistMetas();
       log.info('session', 'engine runtime ready', {
@@ -451,12 +539,14 @@ export class SessionRuntimeLifecycle {
         log.warn('session', 'usage seed on start failed', { sessionId: s.meta.id }, err);
       });
       this.host.forward(s.meta.id, { type: 'session.status', status: 'idle' });
+      void this.host.refreshSwarmSnapshot?.(s.meta.id);
       this.host.sweepIdleAdapters();
     } catch (err) {
-      const modelErrorCandidate =
-        (this.host.supportsModelNotFoundHeal(s.meta.engine) &&
-          isModelNotFoundError(err instanceof Error ? err.message : String(err))) ||
-        (antigravityAccountPoolSupported(s.meta.engine) && isAntigravityModelUnavailableError(err));
+      const modelErrorCandidate = isStartupModelUnavailableError(
+        this.host.supportsModelNotFoundHeal(s.meta.engine),
+        s.meta.engine,
+        err,
+      );
       const stillCurrent = modelErrorCandidate
         ? this.runtimeStartAliveForHeal(s, genAtStart)
         : this.runtimeStartStillCurrent(s, genAtStart, epochAtStart);
@@ -466,52 +556,94 @@ export class SessionRuntimeLifecycle {
           engine: s.meta.engine,
           ms: Date.now() - startTs,
         });
+        this.handshakes.markClosed(s.meta.id, s);
         if (s.adapter === adapter) this.detachAdapter(s);
         if (adapter) await adapter.dispose().catch(() => undefined);
         return;
       }
-      if (healBudget > 0 || (antigravityAccountPoolSupported(s.meta.engine) && agySwitchBudget > 0)) {
-        const modelHealed = healBudget > 0 ? await this.healUnavailableModel(s, err, genAtStart) : false;
-        const agyHealed = !modelHealed && agySwitchBudget > 0
-          ? await this.healAntigravityUnavailableAccount(s, err, genAtStart)
-          : false;
-        const healed = modelHealed || agyHealed;
-        if (!this.runtimeStartAliveForHeal(s, genAtStart)) {
-          log.info('session', 'model heal raced close, late failure dropped', {
+      const adoptDesiredRetry = (): 'retry' | 'abort' | 'none' => {
+        if (!modelErrorCandidate || !s.desiredModel || s.desiredModel === activeModel || desiredSwitchBudget <= 0) {
+          return 'none';
+        }
+        if (!this.runtimeStartAliveForHeal(s, genAtStart)) return 'abort';
+        const nextModel = s.desiredModel;
+        log.info('session', 'runtime start model error superseded by desiredModel; retrying', {
+          sessionId: s.meta.id,
+          engine: s.meta.engine,
+          from: activeModel,
+          to: nextModel,
+        });
+        s.meta.modelId = nextModel;
+        s.modelFailureCount?.delete(nextModel);
+        this.host.persistMetas();
+        return 'retry';
+      };
+
+      let desiredAction = adoptDesiredRetry();
+      let modelHealed = false;
+      let agyHealed: 'none' | 'slot-switched' | 'model-healed' = 'none';
+      if (
+        desiredAction === 'none' &&
+        (healBudget > 0 || (antigravityAccountPoolSupported(s.meta.engine) && (agySwitchBudget > 0 || healBudget > 0)))
+      ) {
+        modelHealed = healBudget > 0 ? await this.healUnavailableModel(s, err, genAtStart) : false;
+        if (!modelHealed) {
+          agyHealed = await this.healAntigravityUnavailableAccount(s, err, genAtStart, agySwitchBudget, healBudget);
+        }
+        if (!modelHealed && agyHealed === 'none') {
+          desiredAction = adoptDesiredRetry();
+        }
+      }
+      const healed = modelHealed || agyHealed !== 'none' || desiredAction === 'retry';
+      if (desiredAction === 'abort' || !this.runtimeStartAliveForHeal(s, genAtStart)) {
+        log.info('session', 'model heal raced close, late failure dropped', {
+          sessionId: s.meta.id,
+          engine: s.meta.engine,
+        });
+        this.handshakes.markClosed(s.meta.id, s);
+        if (s.adapter === adapter) this.detachAdapter(s);
+        if (adapter) await adapter.dispose().catch(() => undefined);
+        return;
+      }
+      if (healed) {
+        this.host.flushBackgroundUsage(s.meta.id, adapter ?? s.adapter);
+        this.detachAdapter(s);
+        const epochAfterDetach = s.adapterEpoch ?? 0;
+        if (!this.runtimeStartStillCurrent(s, genAtStart, epochAfterDetach)) {
+          log.info('session', 'model heal retry raced reset after detach, dropped', {
             sessionId: s.meta.id,
             engine: s.meta.engine,
           });
-          if (s.adapter === adapter) this.detachAdapter(s);
+          this.handshakes.markClosed(s.meta.id, s);
           if (adapter) await adapter.dispose().catch(() => undefined);
           return;
         }
-        if (healed) {
-          this.host.flushBackgroundUsage(s.meta.id, adapter ?? s.adapter);
-          this.detachAdapter(s);
-          const epochAfterDetach = s.adapterEpoch ?? 0;
-          if (!this.runtimeStartStillCurrent(s, genAtStart, epochAfterDetach)) {
-            log.info('session', 'model heal retry raced reset after detach, dropped', {
-              sessionId: s.meta.id,
-              engine: s.meta.engine,
-            });
-            if (adapter) await adapter.dispose().catch(() => undefined);
-            return;
-          }
-          if (adapter) await adapter.dispose().catch(() => undefined);
-          if (!this.runtimeStartAliveForHeal(s, genAtStart)) {
-            log.info('session', 'model heal retry raced close, dropped', {
-              sessionId: s.meta.id,
-              engine: s.meta.engine,
-            });
-            return;
-          }
-          return this.startRuntimeInner(
-            s,
-            modelHealed ? healBudget - 1 : healBudget,
-            agyHealed ? agySwitchBudget - 1 : agySwitchBudget,
-          );
+        if (adapter) await adapter.dispose().catch(() => undefined);
+        if (!this.runtimeStartAliveForHeal(s, genAtStart)) {
+          log.info('session', 'model heal retry raced close, dropped', {
+            sessionId: s.meta.id,
+            engine: s.meta.engine,
+          });
+          this.handshakes.markClosed(s.meta.id, s);
+          return;
         }
+        return this.startRuntimeInner(
+          s,
+          modelHealed || agyHealed === 'model-healed' ? Math.max(0, healBudget - 1) : healBudget,
+          agyHealed === 'slot-switched' ? Math.max(0, agySwitchBudget - 1) : agySwitchBudget,
+          desiredAction === 'retry' ? desiredSwitchBudget - 1 : desiredSwitchBudget,
+        );
       }
+      if (
+        antigravityAccountPoolSupported(s.meta.engine) &&
+        isAntigravityModelUnavailableError(err) &&
+        s.meta.modelId &&
+        !s.desiredModel
+      ) {
+        if (!s.modelFailureCount) s.modelFailureCount = new Map<string, number>();
+        s.modelFailureCount.set(s.meta.modelId, (s.modelFailureCount.get(s.meta.modelId) ?? 0) + 1);
+      }
+      this.handshakes.markClosed(s.meta.id, s);
       this.host.flushBackgroundUsage(s.meta.id, adapter ?? s.adapter);
       this.detachAdapter(s);
       this.reportRuntimeStartFailure(s.meta, Date.now() - startTs, err, adapter ? 'start' : 'build');
@@ -520,21 +652,17 @@ export class SessionRuntimeLifecycle {
     }
   }
 
-  private runtimeStartStillCurrent(s: LiveSession, genAtStart: number, epochAtStart: number): boolean {
-    return (
-      this.host.sessions.get(s.meta.id) === s &&
-      (s.runtimeGen ?? 0) === genAtStart &&
-      (s.adapterEpoch ?? 0) === epochAtStart
-    );
+  private runtimeStartStillCurrent(
+    s: LiveSession,
+    genAtStart: number,
+    epochAtStart: number,
+    adapter?: FacetedEngineAdapter,
+  ): boolean {
+    return this.handshakes.isStartupCurrent(this.currencyContext(s), genAtStart, epochAtStart, adapter);
   }
 
   private runtimeStartAliveForHeal(s: LiveSession, genAtStart: number): boolean {
-    return (
-      this.host.sessions.get(s.meta.id) === s &&
-      (s.runtimeGen ?? 0) === genAtStart &&
-      !s.closedByUser &&
-      !this.host.isShuttingDown()
-    );
+    return this.handshakes.isAliveForHeal(this.currencyContext(s), genAtStart);
   }
 
   markRetiredEpoch(s: LiveSession, epoch: number = s.adapterEpoch ?? 0): void {
@@ -553,6 +681,10 @@ export class SessionRuntimeLifecycle {
   bumpAdapterEpoch(s: LiveSession): number {
     this.host.bumpOrderingEpoch(s.meta.id);
     s.adapterEpoch = (s.adapterEpoch ?? 0) + 1;
+    pruneTurnSlotsBeforeEpoch(this.host.inFlightTurn, s.meta.id, s.adapterEpoch);
+    if (s.closedByUser || this.host.closingSessions.has(s.meta.id)) {
+      this.handshakes.markClosed(s.meta.id, s);
+    }
     return s.adapterEpoch;
   }
 
@@ -693,20 +825,34 @@ export class SessionRuntimeLifecycle {
     if (!s.adapter || s.starting) return false;
     if (s.meta.status !== 'idle') return false;
     const id = s.meta.id;
+    if (this.handshakes.isStartingOrHandovering(id)) return false;
     if (!sessionPolicyFor(s.meta).suspendable) return false;
     if (this.host.isDispatching(id)) return false;
     if (this.host.hasPendingDispatchAbort(id)) return false;
     if (this.host.hasPendingSteer(id)) return false;
     if (this.host.steerEcho.hasPending(id)) return false;
     if (this.host.undoingSessions.has(id)) return false;
+    if (this.host.compactingSessions?.has(id)) return false;
     if (this.host.turnOpen.has(id)) return false;
     if (this.host.goalStatus.get(id) && this.host.goalStatus.get(id) !== 'complete') return false;
-    if (s.bgAlive > 0 || s.bgPending > 0) return false;
+    if (
+      projectBackgroundActivity({
+        bgAlive: s.bgAlive,
+        bgPending: s.bgPending,
+        tasks: s.bgTasks?.snapshot().tasks,
+      }).anyActive
+    ) return false;
+    if (this.host.hasActiveSwarm?.(id)) return false;
     if (this.host.messageStore.isResident(id) && hasUnsettledToolCards(this.host.getMessages(id))) return false;
     return true;
   }
 
   sweepIdleAdapters(): void {
+    this.bgReconciler.reconcilePeriodicSweep(this.host.sessions.values(), {
+      forward: (sessionId, event) => this.host.forward(sessionId, event),
+      isHandovering: (sessionId) => this.host.agyRecovery.isHandovering?.(sessionId) === true,
+      onBackgroundCleared: this.host.onBackgroundCleared,
+    });
     const now = Date.now();
     const idle = [...this.host.sessions.values()]
       .filter((s) => this.canSuspendAdapter(s))
@@ -726,11 +872,13 @@ export class SessionRuntimeLifecycle {
     const adapter = s.adapter;
     this.host.turnInvariants.evaluateSilentFinalize?.(s.meta.id, s.meta.engine);
     if (!adapter) return;
+    this.handshakes.markClosed(s.meta.id, s);
     this.markRetiredEpoch(s);
     this.bumpAdapterEpoch(s);
     this.host.flushBackgroundUsage(s.meta.id, adapter);
     this.host.resetEngineBgTasks(s);
     s.adapter = undefined;
+    void this.host.refreshSwarmSnapshot?.(s.meta.id);
     log.info('session', 'suspending engine adapter', {
       sessionId: s.meta.id,
       engine: s.meta.engine,
@@ -755,24 +903,32 @@ export class SessionRuntimeLifecycle {
   }
 
   async rehomeRuntime(s: LiveSession, adapter: FacetedEngineAdapter | undefined): Promise<void> {
-    const genAtStart = s.runtimeGen ?? 0;
-    s.meta.status = 'starting';
-    this.host.persistMetas();
-    this.host.forward(s.meta.id, { type: 'session.status', status: 'starting' });
-    this.host.flushBackgroundUsage(s.meta.id, adapter);
-    this.host.checkpointInFlightUsage(s.meta.id, adapter);
-    this.host.resetEngineBgTasks(s);
-    await adapter?.dispose().catch(() => undefined);
-    if ((s.runtimeGen ?? 0) !== genAtStart) {
-      log.info('session', 'engine rehome raced reset, skipping restart', {
-        sessionId: s.meta.id,
-        engine: s.meta.engine,
-      });
-      return;
-    }
-    resetTurnTransientState(this.host, s.meta.id);
-    this.bumpAdapterEpoch(s);
-    await this.host.startRuntime(s);
+    await this.handshakes.serializeHandover(
+      s.meta.id,
+      'cwd',
+      s.meta.engine,
+      async () => {
+        const genAtStart = s.runtimeGen ?? 0;
+        s.meta.status = 'starting';
+        this.host.persistMetas();
+        this.host.forward(s.meta.id, { type: 'session.status', status: 'starting' });
+        this.host.flushBackgroundUsage(s.meta.id, adapter);
+        this.host.checkpointInFlightUsage(s.meta.id, adapter);
+        this.host.resetEngineBgTasks(s);
+        await adapter?.dispose().catch(() => undefined);
+        if ((s.runtimeGen ?? 0) !== genAtStart) {
+          log.info('session', 'engine rehome raced reset, skipping restart', {
+            sessionId: s.meta.id,
+            engine: s.meta.engine,
+          });
+          return;
+        }
+        resetTurnTransientState(this.host, s.meta.id);
+        this.bumpAdapterEpoch(s);
+        await this.host.startRuntime(s);
+      },
+      { gen: s.runtimeGen ?? 0, epoch: s.adapterEpoch ?? 0 },
+    );
   }
 
   async disposeAll(): Promise<void> {
@@ -786,7 +942,9 @@ export class SessionRuntimeLifecycle {
     this.host.turnError.clear();
     this.host.handoverReceipts.clear();
     for (const [sessionId, inflight] of this.host.inFlightTurn) {
-      const snap = asTelemetryReadable(this.host.sessions.get(sessionId)?.adapter)?.snapshotInFlightUsage?.();
+      const s = this.host.sessions.get(sessionId);
+      if (inflight.adapterEpoch !== undefined && inflight.adapterEpoch < (s?.adapterEpoch ?? 0)) continue;
+      const snap = asTelemetryReadable(s?.adapter)?.snapshotInFlightUsage?.(inflight.rawTurnId);
       if (!snap || snap.inputTokens + snap.outputTokens + snap.cachedInputTokens === 0) continue;
       const row = this.host.checkpointRow(
         inflight.turnId,
@@ -801,6 +959,8 @@ export class SessionRuntimeLifecycle {
         snap.byModel,
         snap.durationMs,
         snap.toolCalls,
+        undefined,
+        'inflight',
       );
       void this.host.usageCheckpointLedger.append(sessionId, inflight.engine, [row], { merge: true });
     }
@@ -823,6 +983,7 @@ export class SessionRuntimeLifecycle {
       this.host.turnInvariants.evaluateSilentFinalize?.(sessionId, s.meta.engine);
       this.host.turnInvariants.forget(sessionId);
     }
+    this.handshakes.clearAll();
     this.host.runtimeWireRecorders.clear();
     await this.host.messageStore.flushAll();
     await this.host.usageLedger.flush();
@@ -833,19 +994,44 @@ export class SessionRuntimeLifecycle {
     await this.host.disposeAccountPool();
   }
 
-  async handoverAntigravityAccount(sessionId: string, slot: AntigravityAccountSlotId, replayOriginal: boolean): Promise<void> {
-    this.host.messageStore.flush(sessionId);
-    await this.host.seedHistoryFor(sessionId, { replayOriginal });
-    const s = this.host.require(sessionId);
-    s.meta.antigravityAccountSlot = slot;
-    s.meta.engineSessionId = undefined;
-    s.meta.engineSessionCwd = undefined;
-    s.meta.towerRetainFromEngineSessionId = undefined;
-    this.host.clearSessionRuntimeModels?.(sessionId);
-    await this.host.persistMetasNow();
-    await this.host.close(sessionId);
-    this.host.setActiveAccountSlot(slot);
-    this.host.forward(sessionId, { type: 'session.meta', patch: { antigravityAccountSlot: slot, engineSessionId: '', engineSessionCwd: '' } });
+  async handoverAntigravityAccount(
+    sessionId: string,
+    slot: AntigravityAccountSlotId,
+    replayOriginal: boolean,
+    activateSlot = true,
+  ): Promise<void> {
+    const initial = this.host.require(sessionId);
+    await this.handshakes.serializeHandover(
+      sessionId,
+      'account',
+      initial.meta.engine,
+      async () => {
+        this.host.messageStore.flush(sessionId);
+        await this.host.seedHistoryFor(sessionId, { replayOriginal });
+        const s = this.host.require(sessionId);
+        s.meta.antigravityAccountSlot = slot;
+        s.meta.engineSessionId = undefined;
+        s.meta.engineSessionCwd = undefined;
+        s.meta.towerRetainFromEngineSessionId = undefined;
+        s.modelFailureCount?.clear();
+        this.host.clearSessionRuntimeModels?.(sessionId);
+        await this.host.persistMetasNow();
+        await this.host.close(sessionId);
+        if (activateSlot) this.host.setActiveAccountSlot(slot);
+        this.host.forward(sessionId, {
+          type: 'session.meta',
+          patch: {
+            antigravityAccountSlot: slot,
+            engineSessionId: '',
+            engineSessionCwd: '',
+            modelId: s.meta.modelId,
+            ...(s.meta.effort !== undefined ? { effort: s.meta.effort } : {}),
+          },
+        });
+        void this.host.refreshSwarmSnapshot?.(sessionId);
+      },
+      { gen: initial.runtimeGen ?? 0, epoch: initial.adapterEpoch ?? 0 },
+    );
   }
 
   private assertManualSwitchPreconditions(s: LiveSession, sessionId: string, targetSlot: AntigravityAccountSlotId): void {
@@ -928,6 +1114,7 @@ export class SessionRuntimeLifecycle {
         type: 'session.meta',
         patch: { antigravityAccountSlot: targetSlot, engineSessionId: '', engineSessionCwd: '', status: s.meta.status },
       });
+      void this.host.refreshSwarmSnapshot?.(sessionId);
       this.host.notifyMetasChanged?.();
       if (hadMessages) {
         const email = recovery.slotEmail?.(targetSlot);
@@ -953,10 +1140,18 @@ export class SessionRuntimeLifecycle {
     };
 
     try {
+      const runSerialized = (): Promise<void> =>
+        this.handshakes.serializeHandover(
+          sessionId,
+          'account',
+          initial.meta.engine,
+          executeSwitch,
+          { gen: initial.runtimeGen ?? 0, epoch: initial.adapterEpoch ?? 0 },
+        );
       if (recovery.runManualHandover) {
-        await recovery.runManualHandover(sessionId, executeSwitch);
+        await recovery.runManualHandover(sessionId, runSerialized);
       } else {
-        await executeSwitch();
+        await runSerialized();
       }
     } finally {
       if (this.host.sessions.has(sessionId) && !this.host.isShuttingDown()) {
@@ -966,23 +1161,62 @@ export class SessionRuntimeLifecycle {
     return this.host.require(sessionId).meta;
   }
 
+  private maybeFallbackAntigravityModel(
+    s: LiveSession,
+    targetSlot: AntigravityAccountSlotId,
+  ): AntigravitySlotModelFallback | undefined {
+    if (s.desiredModel && s.desiredModel !== s.meta.modelId) return undefined;
+    const fallback = resolveAntigravitySlotModelFallback({
+      cliPath: this.host.settings.get().antigravityCliPath,
+      targetSlot,
+      modelId: s.meta.modelId,
+      effort: s.meta.effort,
+      preferredModelId: this.host.settings.get().engineDefaults?.[s.meta.engine]?.modelId,
+      isSlotModelUnavailable: this.host.agyRecovery.isSlotModelUnavailable
+        ? (target, model) => this.host.agyRecovery.isSlotModelUnavailable!(target, model)
+        : undefined,
+    });
+    if (!fallback) return undefined;
+    s.meta.modelId = fallback.toModelId;
+    if (fallback.toEffort !== undefined) s.meta.effort = fallback.toEffort;
+    s.modelFailureCount?.clear();
+    return fallback;
+  }
+
   private async commitAntigravitySlotMigration(
     s: LiveSession,
     fromSlot: AntigravityAccountSlotId,
     toSlot: AntigravityAccountSlotId,
     noticeText: string | undefined,
+    modelFallback?: AntigravitySlotModelFallback,
   ): Promise<void> {
     s.meta.antigravityAccountSlot = toSlot;
     s.meta.engineSessionId = undefined;
     s.meta.engineSessionCwd = undefined;
     s.meta.towerRetainFromEngineSessionId = undefined;
+    s.modelFailureCount?.clear();
     this.host.clearSessionRuntimeModels?.(s.meta.id);
     await this.host.persistMetasNow();
     this.host.setActiveAccountSlot(toSlot);
     this.host.forward(s.meta.id, {
       type: 'session.meta',
-      patch: { antigravityAccountSlot: toSlot, engineSessionId: '', engineSessionCwd: '' },
+      patch: {
+        antigravityAccountSlot: toSlot,
+        engineSessionId: '',
+        engineSessionCwd: '',
+        ...(modelFallback
+          ? { modelId: modelFallback.toModelId, ...(modelFallback.toEffort !== undefined ? { effort: modelFallback.toEffort } : {}) }
+          : {}),
+      },
     });
+    if (modelFallback) {
+      this.host.onEngineEvent(
+        s.meta.id,
+        { type: 'models.update', current: modelFallback.toModelId, available: modelFallback.available },
+        this.host.adapterEpochFor(s),
+      );
+    }
+    void this.host.refreshSwarmSnapshot?.(s.meta.id);
     if (noticeText && this.host.getMessages(s.meta.id).length > 0) {
       await this.host.appendSystemText?.(s.meta.id, noticeText);
     }
@@ -991,6 +1225,7 @@ export class SessionRuntimeLifecycle {
       fromSlot,
       toSlot,
       modelId: s.meta.modelId,
+      ...(modelFallback ? { fromModelId: modelFallback.fromModelId } : {}),
     });
   }
 
@@ -1016,41 +1251,106 @@ export class SessionRuntimeLifecycle {
     this.host.messageStore.flush(s.meta.id);
     await this.host.seedHistoryFor(s.meta.id, { replayOriginal: false });
     if (!this.runtimeStartStillCurrent(s, genAtStart, epochAtStart)) return;
-    await this.commitAntigravitySlotMigration(
-      s,
-      slot,
-      nextSlot,
-      L(
-        `⚠ Antigravity 账号 ${slot} 不可用或已被移除，已自动切换到账号 ${nextSlot} 并交接上下文。`,
-        `⚠ Antigravity account ${slot} is unavailable or removed. Automatically switched to account ${nextSlot} and handed over context.`,
-      ),
-    );
+    const fallback = this.maybeFallbackAntigravityModel(s, nextSlot);
+    const notice = fallback
+      ? L(
+          `⚠ Antigravity 账号 ${slot} 不可用或已被移除，已自动切换到账号 ${nextSlot}，并因原模型 ${fallback.fromModelId} 在新账号不可用自动回退为 ${fallback.toModelId}。`,
+          `⚠ Antigravity account ${slot} is unavailable or removed. Switched to account ${nextSlot} and fell back from unsupported model ${fallback.fromModelId} to ${fallback.toModelId}.`,
+        )
+      : L(
+          `⚠ Antigravity 账号 ${slot} 不可用或已被移除，已自动切换到账号 ${nextSlot} 并交接上下文。`,
+          `⚠ Antigravity account ${slot} is unavailable or removed. Automatically switched to account ${nextSlot} and handed over context.`,
+        );
+    await this.commitAntigravitySlotMigration(s, slot, nextSlot, notice, fallback);
   }
 
   private async healAntigravityUnavailableAccount(
     s: LiveSession,
     err: unknown,
     genAtStart: number,
-  ): Promise<boolean> {
-    if (!antigravityAccountPoolSupported(s.meta.engine)) return false;
-    if (!isAntigravityModelUnavailableError(err)) return false;
+    agySwitchBudget: number,
+    healBudget: number,
+  ): Promise<'none' | 'slot-switched' | 'model-healed'> {
+    if (!antigravityAccountPoolSupported(s.meta.engine)) return 'none';
+    if (!isAntigravityModelUnavailableError(err)) return 'none';
     const failoverFn = this.host.agyRecovery.failoverModelUnavailableSlot;
-    if (!failoverFn) return false;
-    const res = await failoverFn.call(this.host.agyRecovery, s.meta.id);
-    if (res.kind !== 'switch') return false;
-    this.host.messageStore.flush(s.meta.id);
-    await this.host.seedHistoryFor(s.meta.id, { replayOriginal: false });
-    if (!this.runtimeStartAliveForHeal(s, genAtStart)) return false;
-    await this.commitAntigravitySlotMigration(
-      s,
-      res.fromSlot,
-      res.toSlot,
-      L(
-        `⚠ Antigravity 账号 ${res.fromSlot} 的模型 ${res.modelId} 不可用（可能 Pro 会员已失效），已自动切换到账号 ${res.toSlot} 并交接上下文。`,
-        `⚠ Model ${res.modelId} is unavailable on Antigravity account ${res.fromSlot} (Pro membership may have expired). Automatically switched to account ${res.toSlot} and handed over context.`,
-      ),
-    );
-    return true;
+    if (!failoverFn) return 'none';
+    const res =
+      agySwitchBudget > 0
+        ? await failoverFn.call(this.host.agyRecovery, s.meta.id, { deferNotice: true })
+        : ({ kind: 'failed', reason: 'model-unavailable' } as const);
+    if (!this.runtimeStartAliveForHeal(s, genAtStart)) return 'none';
+    if (s.desiredModel && s.desiredModel !== s.meta.modelId) return 'none';
+    if (res.kind === 'switch') {
+      this.host.messageStore.flush(s.meta.id);
+      await this.host.seedHistoryFor(s.meta.id, { replayOriginal: false });
+      if (!this.runtimeStartAliveForHeal(s, genAtStart)) return 'none';
+      if (s.desiredModel && s.desiredModel !== s.meta.modelId) return 'none';
+      await this.commitAntigravitySlotMigration(
+        s,
+        res.fromSlot,
+        res.toSlot,
+        L(
+          `⚠ Antigravity 账号 ${res.fromSlot} 的模型 ${res.modelId} 不可用（可能 Pro 会员已失效），已自动切换到账号 ${res.toSlot} 并交接上下文。`,
+          `⚠ Model ${res.modelId} is unavailable on Antigravity account ${res.fromSlot} (Pro membership may have expired). Automatically switched to account ${res.toSlot} and handed over context.`,
+        ),
+      );
+      return 'slot-switched';
+    }
+    if (res.reason === 'model-unavailable' && healBudget > 0 && !s.desiredModel) {
+      const slot = s.meta.antigravityAccountSlot ?? 1;
+      const cliPath = this.host.settings.get().antigravityCliPath;
+      const key = antigravityCatalogKeyForSlot(cliPath, slot);
+      const preferred = this.host.settings.get().engineDefaults?.[s.meta.engine]?.modelId;
+      const pick = pickAntigravityFallbackModel({
+        cliIdentity: key,
+        currentModelId: s.meta.modelId,
+        currentEffort: s.meta.effort,
+        preferredModelId: preferred,
+        isModelUnavailable: this.host.agyRecovery.isSlotModelUnavailable
+          ? (slug) => this.host.agyRecovery.isSlotModelUnavailable!(slot, slug)
+          : undefined,
+      });
+      if (pick) {
+        const prevModel = s.meta.modelId;
+        const prevEffort = s.meta.effort;
+        const available = antigravityCatalogViews(key).map((m) => m.slug);
+        s.meta.modelId = pick.modelId;
+        if (pick.effort !== undefined) s.meta.effort = pick.effort;
+        this.host.onEngineEvent(
+          s.meta.id,
+          { type: 'models.update', current: pick.modelId, available },
+          this.host.adapterEpochFor(s),
+        );
+        if (s.meta.effort !== prevEffort) {
+          this.host.forward(s.meta.id, {
+            type: 'session.meta',
+            patch: { modelId: pick.modelId, effort: s.meta.effort },
+          });
+        }
+        this.host.persistMetas();
+        if (this.host.getMessages(s.meta.id).length > 0) {
+          await this.host.appendSystemText?.(
+            s.meta.id,
+            L(
+              `⚠ Antigravity 所有可用账号均不支持模型 ${prevModel}，已自动回退为 ${pick.modelId} 并继续。`,
+              `⚠ No usable Antigravity account supports model ${prevModel}. Automatically fell back to ${pick.modelId} and continued.`,
+            ),
+          );
+        }
+        log.warn('session', 'antigravity model unavailable across slots -> fell back to catalog model', {
+          sessionId: s.meta.id,
+          slot,
+          from: prevModel,
+          to: pick.modelId,
+        });
+        return 'model-healed';
+      }
+    }
+    if ('notice' in res && res.notice) {
+      await this.host.appendSystemText?.(s.meta.id, res.notice);
+    }
+    return 'none';
   }
 
   async reconcileInvalidatedAntigravitySlot(
@@ -1087,6 +1387,7 @@ export class SessionRuntimeLifecycle {
     const recovery = this.host.agyRecovery;
     if (!recovery?.pickUsableSlot) return;
     const targets = [...this.host.sessions.values()].filter(predicate);
+    let batchDirty = false;
     for (const s of targets) {
       const pending = recovery.pending?.(s.meta.id);
       if (pending) await pending.catch(() => undefined);
@@ -1110,21 +1411,69 @@ export class SessionRuntimeLifecycle {
           await this.host.cancel?.(s.meta.id).catch(() => undefined);
           if (this.host.sessions.get(s.meta.id) !== s || this.host.isShuttingDown()) return;
         }
-        await this.handoverAntigravityAccount(s.meta.id, nextSlot, false);
+        const fallback = this.maybeFallbackAntigravityModel(s, nextSlot);
+        const coldClosed =
+          !s.adapter &&
+          !s.starting &&
+          s.meta.status === 'closed' &&
+          !this.host.hasPendingWork?.(s.meta.id, false, false);
+        const wasResident = this.host.messageStore.isResident(s.meta.id);
+        if (coldClosed) {
+          this.host.messageStore.flush(s.meta.id);
+          await this.host.seedHistoryFor(s.meta.id, { replayOriginal: false });
+          if (this.host.sessions.get(s.meta.id) !== s || this.host.isShuttingDown()) return;
+          s.meta.antigravityAccountSlot = nextSlot;
+          s.meta.engineSessionId = undefined;
+          s.meta.engineSessionCwd = undefined;
+          s.meta.towerRetainFromEngineSessionId = undefined;
+          s.modelFailureCount?.clear();
+          this.host.clearSessionRuntimeModels?.(s.meta.id);
+          s.runtimeGen = (s.runtimeGen ?? 0) + 1;
+          this.bumpAdapterEpoch(s);
+          batchDirty = true;
+          this.host.persistMetas();
+          this.host.forward(s.meta.id, {
+            type: 'session.meta',
+            patch: {
+              antigravityAccountSlot: nextSlot,
+              engineSessionId: '',
+              engineSessionCwd: '',
+              modelId: s.meta.modelId,
+              ...(s.meta.effort !== undefined ? { effort: s.meta.effort } : {}),
+            },
+          });
+        } else {
+          await this.handoverAntigravityAccount(s.meta.id, nextSlot, false, false);
+        }
+        if (fallback) {
+          this.host.onEngineEvent(
+            s.meta.id,
+            { type: 'models.update', current: fallback.toModelId, available: fallback.available },
+            this.host.adapterEpochFor(s),
+          );
+        }
         if (this.host.getMessages(s.meta.id).length > 0) {
           const reasonZh = reason === 'removed' ? '已移除' : reason === 'logged-out' ? '已退出登录' : '已不可用';
           const reasonEn = reason === 'removed' ? 'was removed' : reason === 'logged-out' ? 'was signed out' : 'became unavailable';
           try {
             await this.host.appendSystemText?.(
               s.meta.id,
-              L(
-                `⚠ Antigravity 账号 ${fromSlot} ${reasonZh}，已自动将该会话迁移到账号 ${nextSlot}，并携带本地上下文继续。`,
-                `⚠ Antigravity account ${fromSlot} ${reasonEn}. Automatically migrated this session to account ${nextSlot} with local context.`,
-              ),
+              fallback
+                ? L(
+                    `⚠ Antigravity 账号 ${fromSlot} ${reasonZh}，已自动将该会话迁移到账号 ${nextSlot}；因原模型 ${fallback.fromModelId} 不可用，已自动回退为 ${fallback.toModelId}，并携带本地上下文继续。`,
+                    `⚠ Antigravity account ${fromSlot} ${reasonEn}. Migrated this session to account ${nextSlot} and fell back from unsupported model ${fallback.fromModelId} to ${fallback.toModelId} with local context.`,
+                  )
+                : L(
+                    `⚠ Antigravity 账号 ${fromSlot} ${reasonZh}，已自动将该会话迁移到账号 ${nextSlot}，并携带本地上下文继续。`,
+                    `⚠ Antigravity account ${fromSlot} ${reasonEn}. Automatically migrated this session to account ${nextSlot} with local context.`,
+                  ),
             );
           } catch (err) {
             log.warn('session', 'antigravity migration notice failed', { sessionId: s.meta.id, toSlot: nextSlot }, err instanceof Error ? err : undefined);
           }
+        }
+        if (coldClosed && !wasResident) {
+          void this.host.messageStore.evict(s.meta.id).catch(() => undefined);
         }
       };
       try {
@@ -1140,6 +1489,9 @@ export class SessionRuntimeLifecycle {
           this.host.onRuntimeIdle?.(s.meta.id);
         }
       }
+    }
+    if (batchDirty && !this.host.isShuttingDown()) {
+      await this.host.persistMetasNow();
     }
   }
 

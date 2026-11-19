@@ -153,6 +153,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   tools: ['settingsTools', 'toolSections', 'toolOverviewHint'],
   'tool-browser': [
     'browserUseSection', 'browserUseLabel', 'browserUseModeLabel', 'browserUseWarmStartLabel',
+    'browserUseToolProfileLabel', 'browserUseToolProfileHint',
     'browserNavWhitelist', 'browserDevtoolsWhitelist', 'computerUseLabel', 'computerUseModeLabel',
     'controlGlowLabel', 'controlGlowHint',
     'mcpEnginesLabel', 'browserUseModeManaged', 'browserUseModeEveryday', 'browserUseModeBuiltin',
@@ -1266,6 +1267,24 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
           <SettingRow label={t('browserUseWarmStartLabel')} hint={t('browserUseWarmStartHint')}>
             <Toggle checked={bu.warmStart} onChange={(v) => commit({ browserUse: { ...bu, warmStart: v } })} />
           </SettingRow>
+          <SettingRow label={t('browserUseToolProfileLabel')} hint={t('browserUseToolProfileHint')}>
+            <Select
+              value={bu.toolProfile === 'core' || bu.toolProfile === 'testing' ? bu.toolProfile : 'full'}
+              onChange={(v) =>
+                commit({
+                  browserUse: {
+                    ...bu,
+                    toolProfile: v === 'core' || v === 'testing' ? v : 'full',
+                  },
+                })
+              }
+              className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
+            >
+              <option value="full">{t('browserUseToolProfileFull')}</option>
+              <option value="testing">{t('browserUseToolProfileTesting')}</option>
+              <option value="core">{t('browserUseToolProfileCore')}</option>
+            </Select>
+          </SettingRow>
           <SettingRow label={t('browserNavWhitelist')} hint={t('browserNavWhitelistHint')}>
             <input
               value={navDraft}
@@ -1335,7 +1354,7 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
             extra={
               explain ? (
                 <div className="rounded-md bg-warn/10 px-2.5 py-1 text-[11px] text-warn">
-                  {ENGINE_LABELS[explain]}：{t('mcpToolUnsupported')}
+                  {ENGINE_LABELS[explain]}{t('punctColon')}{t('mcpToolUnsupported')}
                 </div>
               ) : undefined
             }

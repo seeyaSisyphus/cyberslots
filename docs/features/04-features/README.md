@@ -1,4 +1,4 @@
-本章 327 个功能模块（编号至 4.355）已按模块拆分为独立文件：
+本章 329 个功能模块（编号至 4.359）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -12,7 +12,7 @@
 | 4.8 sidechat / 分支（＋2026-10-28 Codex 原生分叉 rollout 路径自愈与 0.165 配置警告收口） | [04-08-sidechat.md](04-08-sidechat.md) |
 | 4.9 定时任务（Cron） | [04-09-cron.md](04-09-cron.md) |
 | 4.10 设置（全页，按类别分栏） | [04-10-settings.md](04-10-settings.md) |
-| 4.11 主题与窗口 | [04-11-theme-window.md](04-11-theme-window.md) |
+| 4.11 主题与窗口（四档明暗与启动防闪烁 · 白色模式色彩阶梯 · **分段胶囊 `.seg-track` / `.seg-pill` 三肤材质与未选中图标降噪**） | [04-11-theme-window.md](04-11-theme-window.md) |
 | 4.12 引擎层（含 2026-11-10 `turnEnvelope` 自起回合能力面） | [04-12-engine-layer.md](04-12-engine-layer.md) |
 | 4.13 打包与分发（NSIS 安装包 + 免安装 zip，PE 品牌版本资源注入 · 产物完整性双闸口：破坏性步骤前置占用探测 + asarUnpack 判据 · 契约 340 · 桌面-only 构建剖面 `--profile=desktop-only`（跳过移动端构建与中继依赖安装）） | [04-13-packaging.md](04-13-packaging.md) |
 | 4.14 opencode 引擎（第三引擎，HTTP + SSE） | [04-14-opencode.md](04-14-opencode.md) |
@@ -340,3 +340,6 @@
 | 4.354 自动任务绑定对话双端树形缩进与分组同构体系（@shared/sessionTree 共享纯编排 · 桌面左侧栏与移动端首页会话树复用 · 树形导轨与折叠对齐） | [04-354-scheduled-task-session-tree-and-grouping-isomorphism.md](04-354-scheduled-task-session-tree-and-grouping-isomorphism.md) |
 | 4.355 引擎架构第二代（Engine Architecture v2）：Canonical IR 规范内核、无状态 Wire 解码器与 SessionManager 协同器解耦 | [04-355-engine-arch-v2-canonical-ir-and-coordinators.md](04-355-engine-arch-v2-canonical-ir-and-coordinators.md) |
 | 4.356 browser use DevTools / Playwright 对齐三批次（49 原语 · 样式/仿真/截图增强/iframe/多存储/录像/性能 CWV/审计/问题与内存快照/覆盖率/视觉基线比较）· P0–P2 可靠性与隔离（零视口降级/selector 锚定/脚本导航/isolatedContext/mock 挂起与批量）· 长链路可视化证据加固（双阶段文档代次/目标页截图 provenance/clip 裁剪/DOM 探针/本地基线审批）· 对抗审核安全加固（inspect 跨源 TOCTOU/统一保存路径沙箱/截断 JSON 脱敏与脚本协议拦截/跨域提示）· computer use 主屏 GDI/X11 侧车兜底（`capture_screen`） | [04-356-browser-devtools-parity-security-hardening-and-computer-fallback.md](04-356-browser-devtools-parity-security-hardening-and-computer-fallback.md) |
+| 4.357 Antigravity 合并计费池（Gemini + Argon）全链路兼容（`/usage` 合并标记注入 · `antigravityEffectiveQuotaChannel` 通道映射 · 账号池冷却与切号对齐 · OMP 额度同步 · 双端卡池 `Gemini + Argon` 展示） | [04-357-antigravity-merged-argon-pool-compatibility.md](04-357-antigravity-merged-argon-pool-compatibility.md) |
+| 4.358 Antigravity 原生 `/swarm` 协作全链路双端接入（`brain/<engineSessionId>/.system_generated/swarm/` 只读投影 · 锚定 `O_NOFOLLOW` 有界读取 · `SessionSwarmCoordinator` 单飞重读/代次守卫/60s 未读宽限 · `swarm-worker` 后台保活与通用行条去重 · 多波次结项复位 · 桌面 `SwarmRail` + 手机 `SwarmPill` 消息板与成员过程流 · snooze 自动重现） | [04-358-antigravity-native-swarm-live-board.md](04-358-antigravity-native-swarm-live-board.md) |
+| 4.359 browser use 二阶段对标 DevTools / Playwright MCP（`verify_page` 第 50 原语 13 类断言 + 有界重试 + 仅 agent/隔离页的 `matrix` · `visual_compare` YIQ/抗锯齿/`mask`/`diffRegions` 归因/可选 `stabilize` · 快照冗余 `StaticText` 剪枝与 `boxes` 视口盒 · 单帧免全量 `DOM.getDocument` · `includeSnapshot:"diff"` · MCP 工具三档 Profile（full/core/testing） · 内置 CDP 桥 OOPIF iframe 虚拟子会话 / ExecutionContext 缓存重放 / 状态账本断连回滚 / Builtin `contentTracing` 兜底 / 慢 RPC 档位 / O(1) 查页 · 批注复验像素差异热力图与录制导出 Playwright 脚本） | [04-359-builtin-browser-agent-verification-and-cdp-reliability.md](04-359-builtin-browser-agent-verification-and-cdp-reliability.md) |

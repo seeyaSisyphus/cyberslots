@@ -15,17 +15,11 @@ import type { BackgroundLedger } from '../backgroundLedger';
 import { compatAudit } from '../compatAudit';
 import type { DialectCensusTracker, TurnLifecycleKernel } from '../ir';
 import type { buildToolContent } from '../toolCard';
-import { feedUsage } from '../turnUsage';
 import type { TurnWatchdog } from '../turnWatchdog';
 import { resolveAntigravityModelId } from './antigravityAcp';
 import type { AntigravityBackgroundCommandTracker } from './antigravityBackgroundCommandTracker';
-import {
-  antigravityFailureError,
-  antigravityTerminalFailure,
-  parseAntigravityFailureLog,
-  readAntigravityFailureLog,
-  type AntigravityFailureLogMark,
-} from './antigravityFailure';
+import { antigravityTerminalFailure, readAntigravityFailureLog, parseAntigravityFailureLog, antigravityFailureError, type AntigravityFailureLogMark } from './antigravityFailure';
+import { computeSelfResumedStopNoticeDelay } from './antigravityContinuation';
 import { isAntigravityAuthRequired } from './antigravityProtocol';
 import { decidePromptStop } from './antigravityStopPolicy';
 import type { AntigravitySubagentController } from './antigravitySubagentController';
@@ -156,7 +150,16 @@ export interface AntigravityTurnFlowHost {
   markNeedsTranscriptCursorSync(): void;
   classifyTurnError(detail: string): AntigravityTurnError;
   adoptSelfResumedTurn(reason: string): void;
-  armSelfResumedQuiet(): void;
+  getSelfResumedQuietMs(): number;
+  armSelfResumedQuiet(initialDelayMs?: number): void;
+  onAcpFrameForMonitor(): void;
+  markTurnVisibleOutput(): void;
+  applyTurnSummaryUsage(summary: { contextUsed?: number; usage?: UsageInfo }): void;
+  settleSpontaneousTurnStop(
+    tail: string,
+    opts?: { skipTranscriptSync?: boolean; onNormalEnd?: () => void },
+  ): void;
+  onTurnFinishedFromTranscript(): void;
   onUserMessage(text: string): void;
   upsertTool(
     update: Record<string, unknown>,
@@ -245,34 +248,14 @@ export function finishAntigravityTranscriptTurn(
   summary: { contextUsed?: number; usage?: UsageInfo; tailText: string },
 ): void {
   host.markNeedsTranscriptCursorSync();
-  if (!host.getTurnUsageUpdateSeen() && summary.contextUsed !== undefined) {
-    host.core.contextUsed = summary.contextUsed;
-  }
-  if (summary.usage) {
-    feedUsage(host.core.turnUsage, summary.usage, { model: host.getModel() || undefined });
-  }
-  const decision = decidePromptStop({
-    stopReason: 'end_turn',
-    tail: summary.tailText,
-    quotaNotice: host.quota.quotaNotice(summary.tailText) ?? undefined,
-    terminalFailure: antigravityTerminalFailure(summary.tailText),
+  host.applyTurnSummaryUsage(summary);
+  host.settleSpontaneousTurnStop(summary.tailText, {
+    skipTranscriptSync: true,
+    onNormalEnd: () => {
+      host.bgCommands.promoteAtTurnEnd([]);
+      host.onTurnFinishedFromTranscript();
+    },
   });
-  if (decision.kind === 'quota') {
-    compatAudit.record('antigravity', 'protocol-mismatch', 'quota notice returned as assistant text', host.getModel());
-    host.setTurnError(host.classifyTurnError(decision.notice));
-    host.finishTurn('error');
-    return;
-  }
-  if (decision.kind === 'terminal') {
-    const mark = host.getTurnFailureLogMark();
-    const detail = mark ? readAntigravityFailureLog(mark) : undefined;
-    compatAudit.record('antigravity', 'protocol-mismatch', 'agent terminated notice', detail?.kind ?? 'unknown');
-    host.setTurnError(antigravityFailureError(detail));
-    host.finishTurn('error');
-    return;
-  }
-  host.bgCommands.promoteAtTurnEnd([]);
-  host.finishTurn('background');
 }
 
 export function dispatchAntigravitySessionUpdate(
@@ -316,20 +299,39 @@ export function dispatchAntigravitySessionUpdate(
     host.onUserMessage(completion.text);
     return;
   }
-  if (!host.turnActive && kind && SELF_RESUME_UPDATE_KINDS.has(kind)) host.adoptSelfResumedTurn(kind);
-  if (host.selfResumed && !host.hasTurnResponse) host.armSelfResumedQuiet();
+  if (!host.turnActive && kind && SELF_RESUME_UPDATE_KINDS.has(kind)) {
+    host.adoptSelfResumedTurn(kind);
+  } else if (host.selfResumed && !host.hasTurnResponse) {
+    host.onAcpFrameForMonitor();
+    host.armSelfResumedQuiet();
+  }
 
   dispatchAntigravityDecodedUpdate(inbound.decoded, {
     onAgentText: (text) => {
+      host.markTurnVisibleOutput();
       host.appendTurnTextTail(text);
-      host.kernel.ingest({ kind: 'text.delta', turnId: host.turnId, text });
+      host.kernel.applyIntent({ kind: 'text.delta', turnId: host.turnId, text });
+      const noticeDelay = computeSelfResumedStopNoticeDelay(
+        host.selfResumed,
+        host.hasTurnResponse,
+        host.getTurnTextTail(),
+        host.quota,
+        host.getSelfResumedQuietMs(),
+      );
+      if (noticeDelay !== undefined) host.armSelfResumedQuiet(noticeDelay);
     },
-    onAgentThought: (text) => host.kernel.ingest({ kind: 'thinking.delta', turnId: host.turnId, text }),
+    onAgentThought: (text) => {
+      host.markTurnVisibleOutput();
+      host.kernel.applyIntent({ kind: 'thinking.delta', turnId: host.turnId, text });
+    },
     onUserText: (text) => host.onUserMessage(text),
     onToolCall: (update, isUpdate) => host.upsertTool(update, isUpdate),
-    onPlanEntries: (entries) => host.kernel.ingest({ kind: 'plan.update', turnId: host.turnId, entries }),
+    onPlanEntries: (entries) => {
+      if (entries.length > 0) host.markTurnVisibleOutput();
+      host.kernel.applyIntent({ kind: 'plan.update', turnId: host.turnId, entries });
+    },
     onCommands: (commands) => {
-      host.kernel.ingest({ kind: 'commands.update', commands });
+      host.kernel.applyIntent({ kind: 'commands.update', commands });
       host.markCommandsReady();
     },
     onCurrentMode: () => host.announceModes(),
@@ -362,8 +364,10 @@ export function dispatchAntigravitySessionUpdate(
         host.setDroppedModelExpected(undefined);
       }
       host.setModelValue(resolved);
-      host.announceModels();
-      host.announceThinking();
+      if (!host.getDroppedModelExpected()) {
+        host.announceModels();
+        host.announceThinking();
+      }
       host.announceModes();
     },
     onUsage: (usage) => {
@@ -371,6 +375,6 @@ export function dispatchAntigravitySessionUpdate(
       host.core.applyUsageUpdate(usage);
       host.emitUsageUpdate();
     },
-    onSessionInfo: (title) => host.kernel.ingest({ kind: 'session.meta', patch: { title } }),
+    onSessionInfo: (title) => host.kernel.applyIntent({ kind: 'session.meta', patch: { title } }),
   });
 }

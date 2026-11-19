@@ -3,10 +3,13 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 import {
+  EngineSessionPipeline,
+  ShadowDualRunComparator,
   TurnLifecycleKernel,
   validateCanonicalFrame,
   type PureWireDecoder,
 } from '../ir';
+import { DEFAULT_CLAUDE_FALLBACK_PROFILE } from './ClaudeAdapter';
 import {
   decodeClaudeToolUpsertFrame,
   decodeClaudeWireFrame,
@@ -162,5 +165,43 @@ describe('claudeWireDecoder (pure wire -> CanonicalFrame)', () => {
       }
     }
     expect(totalDecoded).toBeGreaterThan(20);
+  });
+
+  it('matches legacy TurnLifecycleKernel path with zero ShadowDualRunComparator mismatches across recorded claude snapshots', () => {
+    const scenarios = readdirSync(CLAUDE_SNAPSHOT_ROOT).filter((entry) =>
+      existsSync(join(CLAUDE_SNAPSHOT_ROOT, entry, 'wire.jsonl')),
+    );
+    expect(scenarios.length).toBeGreaterThan(0);
+
+    for (const scenario of scenarios) {
+      const comparator = new ShadowDualRunComparator({
+        sessionId: `claude-shadow-${scenario}`,
+        engine: 'claude',
+        kernel: 'turnSettlement',
+      });
+      const legacyKernel = new TurnLifecycleKernel({
+        sessionId: `claude-shadow-legacy-${scenario}`,
+        engine: 'claude',
+        emit: (ev) => comparator.recordLegacy(ev),
+      });
+      const pipeline = new EngineSessionPipeline({
+        engine: 'claude',
+        sessionId: `claude-shadow-pipe-${scenario}`,
+        profile: DEFAULT_CLAUDE_FALLBACK_PROFILE,
+        emit: () => undefined,
+        shadowComparator: comparator,
+      });
+
+      legacyKernel.beginPrompt({ turnId: 1 });
+      pipeline.beginPrompt({ turnId: 1 });
+      for (const rec of readWireLines(scenario)) {
+        const res = decodeClaudeWireResult(rec, { turnId: 1, contextWindow: 200000, compactCardId: 'cmp-1' });
+        legacyKernel.applyDecodeResult(res);
+        pipeline.applyDecodeResult(res);
+      }
+      expect(comparator.summary().mismatched, `scenario ${scenario}`).toBe(0);
+      pipeline.dispose({ settleOpenTurn: false });
+      expect(pipeline.isDisposed()).toBe(true);
+    }
   });
 });

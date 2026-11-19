@@ -16,6 +16,7 @@ import { serializeHandoverHistory } from '../compactionHistory';
 import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from '../contextOverflowError';
 import { trackToolUpsertAttribution } from '../fileMutationRisk';
 import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
+import { reconcileEngineExited } from './backgroundLivenessReconciler';
 import { formatLiveTextSnippet, formatToolUpsert } from './sessionPersistenceHelpers';
 import type { EventRouterHost } from './sessionRouterTypes';
 import type { LiveSession } from './sessionTypes';
@@ -34,6 +35,7 @@ export function handleEngineStreamEvent(
   sessionId: string,
   s: LiveSession,
   event: EngineStreamEvent,
+  eventEpoch: number = s.adapterEpoch ?? 0,
 ): { stop: true } | { stop: false; event: EngineStreamEvent } {
   const { host } = deps;
   if (event.type === 'subagents.update' && event.applied) {
@@ -72,7 +74,7 @@ export function handleEngineStreamEvent(
     return { stop: false, event: applyTurnEndedEvent(deps, sessionId, s, event) };
   }
   if (event.type === 'turn.started') {
-    applyTurnStartedEvent(host, deps.hasActiveRetry(sessionId), sessionId, s, event);
+    applyTurnStartedEvent(host, deps.hasActiveRetry(sessionId), sessionId, s, event, eventEpoch);
     return { stop: false, event };
   }
   if (event.type === 'background.status') {
@@ -130,7 +132,15 @@ function applySessionStatusEvent(
         host.bumpAdapterEpoch(s);
       }
     });
-    s.bgTasks?.markLost(L('引擎已退出，任务结果未知', 'Engine exited before the task reported a result'));
+    reconcileEngineExited(s, {
+      forward: (sid, ev) => host.forward(sid, ev),
+      onBackgroundCleared: (sid) => {
+        if (!host.turnOpen.has(sid) && host.deferredCompletion.has(sid)) {
+          host.scheduleDeferredRealize(sid);
+        }
+        host.queueCoordinator?.onBackgroundIdleTimeout(sid);
+      },
+    });
   }
   if (event.status === 'error' && (event.detail === 'engine-exited' || event.detail === 'spawn-failed')) {
     host.onIncidentTrigger?.(sessionId, 'adapter-exit', event.detail);
@@ -406,7 +416,10 @@ function applyTurnStartedEvent(
   sessionId: string,
   s: LiveSession,
   event: Extract<EngineStreamEvent, { type: 'turn.started' }>,
+  eventEpoch: number = s.adapterEpoch ?? 0,
 ): void {
+  const owner = host.turnOrdering.dispatchOwnerFor?.(sessionId, eventEpoch);
+  host.commandCausality?.bindTurnStarted(sessionId, eventEpoch, event.turnId, owner?.commandId);
   host.turnError.delete(sessionId);
   if (s.meta.status !== 'running' && s.meta.status !== 'awaiting') {
     s.meta.status = 'running';

@@ -216,3 +216,97 @@ describe('SessionUsageRuntimeCoordinator.snapshotSessionUsage', () => {
     expect(snap!.costUsd).toBeGreaterThan(0);
   });
 });
+
+describe('derivedCostRollup Batch 1 invariants', () => {
+  function blankCost(): SessionUsageCost {
+    return {
+      costUsd: 0,
+      costPartial: false,
+      byModel: [],
+      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0 },
+      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0, rateMs: 0, rateOutput: 0 },
+    };
+  }
+
+  it('conserves !isRace calls/input/output/cached/genMs/rateMs/rateOutput across live -> closed snapshot rollup', () => {
+    const childId = 'child-xagent-1';
+    const table = pricingTable();
+    const childOwnPrice = priceRowSegments(
+      { ts: 1000, model: 'kimi-k3', display: 'kimi-k3', engine: 'kimi', calls: 4, input: 100_000, output: 2_000, cached: 50_000 },
+      7.2,
+      table,
+    );
+    const childUsd = childOwnPrice.reduce((sum, seg) => sum + seg.costUsd, 0);
+    const ownCost: SessionUsageCost = {
+      costUsd: childUsd,
+      costPartial: false,
+      byModel: [{ model: 'kimi-k3', costUsd: childUsd, input: 100_000, output: 2_000, cached: 50_000 }],
+      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0 },
+      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
+    };
+    const liveOut = rollupDerivedUsageCost('parent-1', blankCost(), [{ id: childId, isRace: false }], [], {
+      ownUsageCost: (id) =>
+        id === childId
+          ? { cost: ownCost, rows: { calls: 4, input: 100_000, output: 2_000, cached: 50_000 }, genMs: 8_000, rateMs: 6_000, rateOutput: 1_800 }
+          : undefined,
+      priceRow: (r) => priceRowSegments(r, 7.2, table),
+      usageGroupingEnabled: false,
+    });
+
+    const closedSnap: DerivedUsageSnapshot = {
+      derivedSessionId: childId,
+      model: 'kimi-k3',
+      engine: 'kimi',
+      calls: 4,
+      input: 100_000,
+      output: 2_000,
+      cached: 50_000,
+      genMs: 8_000,
+      rateMs: 6_000,
+      rateOutput: 1_800,
+      costUsd: childUsd,
+      byModel: [{ model: 'kimi-k3', inputTokens: 100_000, outputTokens: 2_000, cachedInputTokens: 50_000, calls: 4 }],
+      ts: 10_000,
+    };
+    const closedOut = rollupDerivedUsageCost('parent-1', blankCost(), [], [closedSnap], {
+      ownUsageCost: () => undefined,
+      priceRow: (r) => priceRowSegments(r, 7.2, table),
+      usageGroupingEnabled: false,
+    });
+
+    expect(liveOut.costUsd).toBeCloseTo(closedOut.costUsd, 9);
+    expect(liveOut.byModel.map((m) => ({ model: m.model.toLowerCase(), input: m.input, output: m.output, cached: m.cached }))).toEqual(
+      closedOut.byModel.map((m) => ({ model: m.model.toLowerCase(), input: m.input, output: m.output, cached: m.cached })),
+    );
+    expect(liveOut.ledger.calls).toBe(closedOut.ledger.calls);
+    expect(liveOut.ledger.input).toBe(closedOut.ledger.input);
+    expect(liveOut.ledger.output).toBe(closedOut.ledger.output);
+    expect(liveOut.ledger.cached).toBe(closedOut.ledger.cached);
+    expect(liveOut.ledger.genMs).toBe(closedOut.ledger.genMs);
+    expect(liveOut.ledger.rateMs).toBe(closedOut.ledger.rateMs);
+    expect(liveOut.ledger.rateOutput).toBe(closedOut.ledger.rateOutput);
+  });
+
+  it('uses snapshot costUsd fallback for unpriced closed snapshot (bucketRows[0])', () => {
+    const unpricedSnap: DerivedUsageSnapshot = {
+      derivedSessionId: 'child-unpriced',
+      model: 'custom-unpriced-z',
+      engine: 'codex',
+      calls: 2,
+      input: 40_000,
+      output: 1_000,
+      cached: 0,
+      costUsd: 1.75,
+      ts: 12_000,
+    };
+    const rolled = rollupDerivedUsageCost('parent-1', blankCost(), [], [unpricedSnap], {
+      ownUsageCost: () => undefined,
+      priceRow: (r) => priceRowSegments(r, 7.2, pricingTable()),
+      usageGroupingEnabled: false,
+    });
+    expect(rolled.costUsd).toBeCloseTo(1.75, 6);
+    expect(rolled.byModel).toHaveLength(1);
+    expect(rolled.byModel[0]!.model).toBe('custom-unpriced-z');
+    expect(rolled.byModel[0]!.costUsd).toBeCloseTo(1.75, 6);
+  });
+});

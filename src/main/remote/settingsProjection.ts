@@ -431,6 +431,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           documentNames: uploadedDocs.length > 0 ? uploadedDocs.map(displayAttachmentName) : undefined,
           fileAttachments: fileAtts.length > 0 ? fileAtts : undefined,
           selections: selRefs,
+          ...(raw.webDebugCard ? { webDebugCard: raw.webDebugCard } : {}),
           raceResult: raw.raceResult,
         });
         break;

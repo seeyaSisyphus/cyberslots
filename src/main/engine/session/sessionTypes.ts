@@ -3,6 +3,7 @@ import type { Stats } from 'node:fs';
 
 import type {
   AppSettings,
+  EngineEvent,
   EngineId,
   EngineSwitchHandoverMode,
   SessionMeta,
@@ -12,6 +13,7 @@ import { L } from '../../i18n';
 import { stripMetaForBroadcast, metaNeedsBroadcastStrip } from '../../tower/towerMigration';
 import { asCommandCatalogAware, type FacetedEngineAdapter } from '../EngineAdapter';
 import type { BackgroundTaskRegistry } from '../backgroundTaskRegistry';
+import type { MessageStartupFacts } from '../messageStore';
 
 /** dsh 子代理转录的快照消息窗口（见 dshTranscript 读取口径）。 */
 export const DSH_TRANSCRIPT_MAX_MESSAGES = 500;
@@ -42,6 +44,10 @@ export interface LiveSession {
   starting?: Promise<void>;
   /** 用户 setModel 在途的期望模型 — 启动完成回推的快照不得覆盖它。 */
   desiredModel?: string;
+  /** `adapter.start()` 在途锁定的事件世代：start 成功后再冲刷缓冲的 models/thinking，start 抛错则直接丢弃，防止握手默认模型在 setModel 失败前篡改 meta.modelId 与 UI。 */
+  deferStartModelsEpoch?: number;
+  pendingStartModelsUpdate?: Extract<EngineEvent, { type: 'models.update' }>;
+  pendingStartThinkingUpdate?: Extract<EngineEvent, { type: 'thinking.update' }>;
   /** adapter 最近一次真实使用时间（spawn/prompt/事件），空闲 LRU 淘汰依据。 */
   adapterLastUsedAt: number;
   /** 引擎后台任务账本快照（background.status 镜像）。 */
@@ -167,4 +173,54 @@ export type EngineIdKeyed = EngineId;
 export interface RenderTarget {
   isDestroyed(): boolean;
   send(channel: string, ...args: unknown[]): void;
+}
+
+/** 捕获 `adapter.start()` 在途的 `models.update` / `thinking.update` 事件；若命中当前锁定世代则缓冲并合并非空目录，待 start 成功后统一冲刷。 */
+export function captureDeferredStartEvent(
+  live: LiveSession | undefined,
+  event: EngineEvent,
+  adapterEpoch?: number,
+): boolean {
+  if (!live || live.deferStartModelsEpoch === undefined) return false;
+  const effectiveEpoch = adapterEpoch ?? (live.adapterEpoch ?? 0);
+  if (effectiveEpoch !== live.deferStartModelsEpoch) return false;
+  if (event.type === 'models.update') {
+    const prev = live.pendingStartModelsUpdate;
+    const catalog = event.catalog ?? prev?.catalog;
+    live.pendingStartModelsUpdate = {
+      ...event,
+      available: event.available.length ? event.available : (prev?.available ?? []),
+      ...(catalog === undefined ? {} : { catalog }),
+    };
+    return true;
+  }
+  if (event.type === 'thinking.update') {
+    live.pendingStartThinkingUpdate = event;
+    return true;
+  }
+  return false;
+}
+
+export interface SessionManagerClock {
+  now(): number;
+  setTimeout?: typeof setTimeout;
+  clearTimeout?: typeof clearTimeout;
+}
+
+export interface AdapterFactoryContext {
+  meta: SessionMeta;
+  sink: (event: EngineEvent) => void;
+  resumeSessionId?: string;
+  startupFacts?: MessageStartupFacts;
+  adapterEpoch: number;
+}
+
+export interface SessionManagerOptions {
+  adapterFactory?: (
+    engine: EngineId,
+    sessionId: string,
+    ctx: AdapterFactoryContext,
+  ) => FacetedEngineAdapter | Promise<FacetedEngineAdapter>;
+  clock?: SessionManagerClock;
+  idGenerator?: () => string;
 }

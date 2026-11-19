@@ -5,7 +5,9 @@ import { mergedSubagentRoles } from '@shared/subagentPresets';
 import type { DiffComment, SessionMeta, TurnRetryViewState, UnifiedMessage } from '@shared/types';
 import type { WebAnnotation, WebErrorReport, WebExternalAnnotationPayload } from '@shared/webBrowser';
 
+import { translate } from '../i18n';
 import { removePendingMessage as removePendingMessageFromState } from './pendingMessages';
+import { persistDismissMap } from './dismissMap';
 import type {
   ChatGetFn,
   ChatSetFn,
@@ -42,6 +44,37 @@ export const CHANGES_DISMISS_KEY = 'cs.changesDismissed';
 export const SHADOW_DISMISS_KEY = 'cs.shadowRefusalDismissed';
 /** 塔（Tower）行条的关闭记忆键（同构；签名含 mission 状态，塔推进即复活）。 */
 export const TOWER_DISMISS_KEY = 'cs.towerDismissed';
+/** Antigravity Swarm 行条的关闭记忆键（同构；签名含成员状态与板消息序号，有新进展即复活）。 */
+export const SWARM_DISMISS_KEY = 'cs.swarmDismissed';
+
+const swarmRefreshSeq = new Map<string, number>();
+
+export function nextSwarmRefreshSeq(sessionId: string): number {
+  const next = (swarmRefreshSeq.get(sessionId) ?? 0) + 1;
+  swarmRefreshSeq.set(sessionId, next);
+  return next;
+}
+
+export function currentSwarmRefreshSeq(sessionId: string): number | undefined {
+  return swarmRefreshSeq.get(sessionId);
+}
+
+export function bumpSwarmRefreshSeq(sessionId: string): void {
+  swarmRefreshSeq.set(sessionId, (swarmRefreshSeq.get(sessionId) ?? 0) + 1);
+}
+
+export function clearSwarmRefreshSeq(sessionId: string): void {
+  swarmRefreshSeq.delete(sessionId);
+}
+
+export function clearSessionSwarmDismiss(set: ChatSetFn, get: ChatGetFn, sessionId: string): void {
+  const cur = get().dismissedSwarm;
+  if (!cur || !(sessionId in cur)) return;
+  const next = { ...cur };
+  delete next[sessionId];
+  persistDismissMap(SWARM_DISMISS_KEY, next);
+  set({ dismissedSwarm: next });
+}
 /** Workflow 行条的关闭记忆键（同构；签名含工作流态势，任一工作流有进展即复活）。 */
 export const WORKFLOW_DISMISS_KEY = 'cs.workflowDismissed';
 
@@ -168,7 +201,7 @@ export async function withIpcTimeout<T>(p: Promise<T>, label: string, ms: number
     return await Promise.race([
       p,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label}执行超时，请重试`)), ms);
+        timer = setTimeout(() => reject(new Error(translate('ipcTimeout', { label }))), ms);
       }),
     ]);
   } finally {
@@ -219,6 +252,8 @@ export function applySessionMessagesTruncated(
   payload: { sessionId: string; messageId: string },
 ): void {
   const ui = get().ui[payload.sessionId];
+  bumpSwarmRefreshSeq(payload.sessionId);
+  clearSessionSwarmDismiss(set, get, payload.sessionId);
   if (!ui) return;
   const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === payload.messageId);
   // 回退 = 引擎会话被换新（主进程 close → 台账 reset）。即使本端视图里已找不到
@@ -228,6 +263,7 @@ export function applySessionMessagesTruncated(
     ...u,
     backgroundTasks: undefined,
     backgroundRailDismissed: undefined,
+    swarmSnapshot: undefined,
     ...(idx >= 0 ? { messages: u.messages.slice(0, idx) } : {}),
   }));
 }

@@ -16,6 +16,7 @@ import {
 } from '@shared/envelopeSequence';
 import {
   applyRuntimeFoldPatch,
+  decodeRuntimeFoldWirePatch,
   foldSessionRuntime,
   type SessionRuntimeFoldState,
 } from '@shared/sessionRuntimeFold';
@@ -136,7 +137,7 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
       remote.invalidateRuntime(meta.id);
     } else if (env.runtimePatch) {
       const rt = remote.runtimeFor(meta);
-      remote.runtimeCache.set(meta.id, applyRuntimeFoldPatch(rt, env.runtimePatch));
+      remote.runtimeCache.set(meta.id, applyRuntimeFoldPatch(rt, decodeRuntimeFoldWirePatch(env.runtimePatch)));
     } else {
       const cachedEngine = remote.runtimeCacheEngine.get(meta.id);
       const cur = cachedEngine !== undefined && cachedEngine !== meta.engine
@@ -174,6 +175,7 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
     case 'background.status':
     case 'background.tasks':
     case 'session.shadowRefusal':
+    case 'swarm.snapshot':
     case 'tower.snapshot':
     case 'tower.members':
       // 这些事件不写消息文件签名：需 markUpdated 驱动手机端摘要跟进 + pushRuntime 更新 runtime 投影。
@@ -192,7 +194,7 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
       remote.markUpdated(meta.id);
       const engineChanged = typeof ev.patch.engine === 'string';
       if (engineChanged) remote.markUpdated(meta.id);
-      const keys = ['modelId', 'effort', 'capabilities', 'kimiChannel'] as const;
+      const keys = ['modelId', 'effort', 'capabilities', 'kimiChannel', 'antigravityAccountSlot'] as const;
       if (engineChanged || keys.some((k) => k in ev.patch)) {
         remote.pushRuntime(meta);
       }

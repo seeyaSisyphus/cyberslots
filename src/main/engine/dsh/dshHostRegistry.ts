@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 
 import { log } from '../../log/logger';
 import { writeJsonAtomicSync } from '../../util/atomicFile';
+import { parseDshJsonTyped } from './dialect/wireParse';
 
 const execFileAsync = promisify(execFile);
 const TERMINATE_GRACE_MS = 3_000;
@@ -117,7 +118,7 @@ async function terminate(pid: number, expectedIdentity: string): Promise<void> {
 
 function parseEntry(raw: string): DshHostRegistryEntry | undefined {
   try {
-    const value = JSON.parse(raw) as Partial<DshHostRegistryEntry>;
+    const value = parseDshJsonTyped<Partial<DshHostRegistryEntry>>(raw);
     if (value.version !== 1) return undefined;
     if (!Number.isInteger(value.serverPid) || value.serverPid! <= 0) return undefined;
     if (!Number.isInteger(value.ownerPid) || value.ownerPid! <= 0) return undefined;

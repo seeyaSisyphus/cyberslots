@@ -43,6 +43,7 @@ beforeEach(() => {
     connState: 'ready',
     sessionsLoaded: true,
     races: [],
+    raceViewModels: {},
   });
   vi.spyOn(client, 'call').mockImplementation(async (method: string): Promise<unknown> => {
     if (method === 'engine.listAvailable' || method === 'project.list' || method === 'workspace.list') return [];

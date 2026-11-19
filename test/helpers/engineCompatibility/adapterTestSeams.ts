@@ -72,6 +72,7 @@ import type { SteerEchoTracker } from '../../../src/main/engine/session/steerEch
 import type { TurnClock } from '../../../src/main/engine/session/turnClock';
 import type { TurnOrdering } from '../../../src/main/engine/session/turnOrdering';
 import { rowSegments, type UsageRowCacheEntry } from '../../../src/main/engine/session/sessionUsageLedgerCoordinator';
+import type { InFlightTurnStore } from '../../../src/main/engine/session/inFlightTurnTracker';
 import type { TurnInvariantMonitor } from '../../../src/main/engine/turnInvariantMonitor';
 import type { AntigravityAcpClientHandlers, AntigravityAcpProcess } from '../../../src/main/engine/antigravity/AntigravityAcpProcess';
 import { ClaudeAdapter, type ClaudeAdapterOptions } from '../../../src/main/engine/claude/ClaudeAdapter';
@@ -609,7 +610,7 @@ export interface SessionManagerTestSeam {
   readonly turnError: Map<string, TurnErrorEntry>;
   readonly liveSnippets: Map<string, string>;
   readonly userStopPending: Set<string>;
-  readonly inFlightTurn: Map<string, { turnId: number; engine: EngineId; model: string }>;
+  readonly inFlightTurn: InFlightTurnStore;
   readonly closingSessions: Set<string>;
   readonly closingInFlight: Map<string, Promise<void>>;
   readonly undoingSessions: Set<string>;
@@ -789,7 +790,7 @@ export function sessionManagerSeam(sm: SessionManager): SessionManagerTestSeam {
       return Reflect.get(sm, 'userStopPending') as Set<string>;
     },
     get inFlightTurn() {
-      return Reflect.get(sm, 'inFlightTurn') as Map<string, { turnId: number; engine: EngineId; model: string }>;
+      return Reflect.get(sm, 'inFlightTurn') as InFlightTurnStore;
     },
     get closingSessions() {
       return Reflect.get(sm, 'closingSessions') as Set<string>;

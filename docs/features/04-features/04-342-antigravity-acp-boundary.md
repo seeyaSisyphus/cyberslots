@@ -108,7 +108,7 @@
 - **compact**：需 ACP 正式压缩入口、完成状态与压缩后水位回流；四项齐全后再恢复适配器方法、native 声明、压缩卡、双端入口与 conformance 正锚点。
 - **Goal**：需创建/暂停/恢复/清除、active/paused/complete/blocked 状态事件、用量与续跑语义；齐全后再恢复 `setGoal` / `controlGoal` / `goal.update` 与双端 GoalBar。
 - **后台任务与异步子代理**：当前身份/终态依赖本地 `transcript_full.jsonl` 的 `GENERIC`/`SYSTEM_MESSAGE`；ACP 仍没有 task_started/task_notification 直连事件。每次升级必须复核转录路径、回执文案、`plannerStep + 1 + callIndex` 关系与 `conversationId` 字段，缺失时只允许有界降级，不得把回执当终态。
-- **原生 fork/delete 与逐子代理用量**：ACP 尚无对应通道，保持 `unsupported`；swarm 只有成员卡，没有 Roster/Posts 事件流，不虚构 board。**（逐子代理「过程流」已于 2026-11-15 由本地 brain 转录补齐，见 §13，不再属本条待办。）**
+- **原生 fork/delete 与逐子代理用量**：ACP 尚无对应通道，保持 `unsupported`；swarm 仍无 ACP 级 Roster/Posts 事件流，会话级 `setSwarm` 能力面因此保持 `unsupported`、双端不渲染 ⚡ 开关；成员状态与消息板改由宿主**只读**投影 `brain/<engineSessionId>/.system_generated/swarm/` 补齐（见 [04-358](04-358-antigravity-native-swarm-live-board.md)），不虚构任何协议帧。**（逐子代理「过程流」已于 2026-11-15、模型名已于 2026-11-18 由本地 brain 转录补齐，见 §13 / §20，不再属本条待办；逐子代理用量仍待 ACP 正式通道。）**
 - **费用字段**：`usage_update.cost` 已归一并有模拟测试，但真机 1.5.8 录制未出现；上游补字段后重录再宣称真机费用。
 - **额度**：ACP 需提供账号级剩余量、窗口、重置时间与模型池分项，才能替换 `/usage` 的 stream-json 例外。
 - 每次恢复能力必须同步 `src/shared/engineCapabilities.ts`、适配器、双端入口、能力锚点与 conformance；不得只恢复实现而漏声明，也不得只改声明而假报支持。
@@ -258,6 +258,83 @@
 - **待用户实测**：在 `yolo` 模式下启动 Antigravity 会话并派发后台任务，待首轮转入后台并唤醒续跑中途调用 `ask_question`；等待约 2 秒后桌面端与手机端均应弹出可交互提问卡，作答后模型继续完成该回合而非无限卡在 `Run ask_question`。
 - **行为口诀**：**「yolo 不跳真提问，中段唤醒原回合续流；等待挂载不抢收」**。
 
+## 18. ToS 合规收敛与防风控降噪（2026-11-18）
+
+基于对 Google AI Pro / Antigravity 服务条款与反滥用风控信号的审查，对账号接入、额度查询、目录探测、自动预热与后台自动化路径作以下合规收口（对应风险项 #1/#2/#4/#5/#6/#7/#8）：
+
+1. **单轨官方接入：切断 `omp` / `pi` 的 `google-antigravity` 旁路（`src/main/usage/ompQuota.ts`、`resolveOmp.ts`、`ompRuntimeSync.ts`、`piProtocol.ts`、`piCatalogProbe.ts`、`PiAdapter.ts`、`UsageQuota.tsx`、`UsageView.tsx`、手机 `UsageStatsTab.tsx`）**：
+   - `queryOmpQuota()` 永久返回 `{ ok: false, accounts: [] }`，不再拉起 `omp usage --json --provider google-antigravity`；桌面与手机用量页停止请求并移除 Oh My Pi Google 额度卡片。
+   - `isBlockedOmpProvider` / `isAllowedPiModel` 过滤所有 `google-antigravity` 模型条目，确保 Google 账号 100% 仅经过官方 `agy` 二进制运行。
+2. **`restrictedAt` 改为永久粘性熔断（`src/main/providers/antigravity/accountPool.ts`、`src/shared/antigravity.ts`）**：
+   - 移除 10 分钟定时自动解封（`restricted()` 只看 `restrictedAt !== undefined`）；`shouldQuery()` 跳过受限槽；`fetchAccount()` 捕获 `restricted` 立即 `persist()` 落盘。
+   - `antigravityAccountRowActions` 对任一受限槽禁止选号并暴露「登录」，仅在用户确认账号恢复并手动完成重新登录（或退出登录 / 移除槽位）时清除。
+3. **`/usage` 刷新改为严格单路串行（`accountPool.ts`）**：
+   - 移除 `MAX_CONCURRENT_USAGE_QUERIES = 4` 多并发 worker，改为逐槽串行刷新，并在启动 `refreshAll` 时锁定复用在途同代 `fresh` 探测（`reusableInFlight`），避免同毫秒拉起多进程或重复探测。
+4. **周限额预热降频与零 `loadSession`（`src/shared/antigravityWarmup.ts`、`antigravityWarmup.ts`、`antigravityWarmupExecutor.ts`）**：
+   - `ANTIGRAVITY_WARMUP_INTERVAL_MS` 与 `STALE_QUOTA_MS` 由 `5m / 4m` 调整为 **6 小时**；`allEnabledChannelsRollingUntilFutureReset` 在所有启用通道已处于未来 `weekly.resetsAt`（包括视图过期后由持久化 `ledger` 回退推算）时直接休眠至重置时刻，后台 **0 次** `/usage`。
+   - `antigravityWarmupExecutor` 在 `availableModels` 含 variant 时跳过冗余 `loadSession` RPC，ACP `clientInfo` 统一使用 `{ name: 'CyberSlots', version: '0.1.0' }`。
+5. **模型目录探针零切模、磁盘持久化与停用跨号自动补采（`antigravityCatalogProbe.ts`、`antigravityCatalog.ts`、`remote/antigravityAccounts.ts`、`AntigravityWarmupSection.tsx`）**：
+   - 当 `session/new` 返回的 `availableModels` 含 variant 后缀时直接提取每模型的 `efforts` 与 `defaultEffort`（**0 次 `unstable_setSessionModel`、0 次 `loadSession`**），消除 32 模型循环切模风暴，统一上报 `CyberSlots` `clientInfo`。
+   - 目录写入 `catalog-cache.json` 并记录 `cliVersion`，冷启动优先命中磁盘缓存、仅在 CLI 升级或手动强刷时重探；桌面预热页与手机远端目录接口不再自动遍历备用槽运行目录探针。
+6. **备用槽环境变量净化与 XDG 隔离（`src/main/providers/antigravity/accountEnvironment.ts`）**：
+   - 隔离槽（`slot >= 2`）剥离宿主环境残留的 `GOOGLE_APPLICATION_CREDENTIALS`、`GOOGLE_CLOUD_PROJECT`、`GCLOUD_PROJECT`、`CLOUDSDK_*`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`GOOGLE_GENAI_USE_VERTEXAI`、`ANTIGRAVITY_SOURCE_METADATA`、`ANTIGRAVITY_APP_DATA_DIR`，并在槽独立 `home` 内创建并指向 `XDG_CACHE_HOME` / `XDG_DATA_HOME` / `XDG_STATE_HOME`（`0o700`）。
+7. **Cron 无人值守禁自动切号 & XAgent 同槽继承（`antigravityRecovery.ts`、`sessionPromptCoordinator.ts`、`sessionLifecycleOpsCoordinator.ts`）**：
+   - 后台自动定时任务标记 `unattendedAuto`，阻断额度耗尽与模型不可用时的自动跨账号切换（403/ToS 仍正常执行 `markRestricted` 熔断）。
+   - `xagent` 派生的 Antigravity 子会话继承父会话 `antigravityAccountSlot`（经 `antigravityAccountPoolSupported` 能力谓词判定）。
+
+## 19. 统计行闭环与自起接续稳定性收口（2026-11-18）
+
+- **① 统计行按可见产出统一标记（`src/main/engine/antigravity/antigravityTurnEnd.ts`、`AntigravityAdapter.ts`）**：按「本回合是否产出可见内容」统一标记 `showStats: true`（`prepareAntigravityTurnEndMeta`），在插件 `spontaneousShowStats: false` 基线下，既修复自起接续与报错回合漏掉末尾统计行的问题，又避免空回写产生孤立空统计行。
+- **② 自起接续动态延窗与转录交接修复（`src/main/engine/antigravity/antigravityContinuation.ts`、`antigravityTranscriptWatch.ts`）**：`SelfResumedQuietMonitor` 结合本地转录水位动态延窗（`xhigh` 长思考与多步工具不再 30s 被腰斩）；修复 `CHECKPOINT` 转录回合转 ACP 静默收尾卡死、抑制期丢步及 `finishTranscriptTurn` 误吞同批后续步骤的问题。
+
+## 20. 子代理卡模型名：开卡推断 + 本地 brain 转录权威实测（2026-11-18）
+
+### 20.1 背景与判据
+
+用户附子代理卡截图问「agy 引擎的子代理不能显示模型名吗」。核对后确认**能显示，但本端当时没接**：
+
+- 能力表 `SUBAGENT_CARD_FIELDS.antigravity.model` 停留在早期只看 ACP 父流的 `unsupported`（理由「`invoke_subagent` 工具帧不带逐子代理模型元数据」），`subagentViewOf()` 因此只写 `agentType` / `transcriptIds`。
+- agy 子代理把每一步写进 `brain/<childId>/.system_generated/logs/transcript_full.jsonl`，其中 `MODEL / PLANNER_RESPONSE` 行直接带 `model`（含思考档后缀，如 `gemini-4-hydrogen-xhigh` / `gemini-3.8-flash-high`）；`parseAntigravityTranscriptStep()` 当时只取 `thinking` / `content` / `tool_calls` 与 token 三桶，读到了却丢掉。
+- `invoke_subagent` 的 `Model` 入参可显式指定模型（如 `flash`），缺省或传 `inherit` 时实际继承父会话模型 —— 首步转录落盘前只能按此推断，不得冒充实测。
+
+判据：**功能设计遗漏** —— 能力声明只按 ACP 父流规划，漏了本地转录旁路，属契约 282「协议没有 ≠ 本端没读」的又一实例（与 §13 过程流同一类缺口）。
+
+### 20.2 改法
+
+- **转录解析（`antigravityTranscriptWatch.ts`）** —— `parseAntigravityTranscriptStep()` 补读 `PLANNER_RESPONSE.model`，`AntigravityTranscriptStep` 的 planner 步增 `model?: string`。
+- **子代理尾随（`antigravitySubagentTranscript.ts`）** —— 每个 `TrackedChildStream` 维护去重 `modelsUsed`；`AntigravitySubagentTailSnapshot` 增 `model` / `modelsUsed`；`settleChild()` / `interruptAll()` 返回值带模型；`pollChild()` 在无正文 / 无工具行但模型变化时也经 `onProgress` 即时上报（`lastEmittedModelSig` 按模型签名去重，只换模型不重复刷帧）；同卡多成员按出现顺序合并，>1 个模型出 `modelsUsed`。
+- **开卡推断与权威升格（`antigravityToolViews.ts`）** —— `SubagentViewOptions` 增 `fallbackModel`（父会话当前模型）与 `existingSubagent`；`resolveSubagentModelFields()` 按 `engine > configured > inherited` 取源：显式 `Model`（非 `inherit`）→ `configured`，否则父模型 → `inherited`；已有 `engine` 权威值（含 `modelsUsed`）时不被低优先级候选覆盖。
+- **控制器与适配器（`antigravitySubagentController.ts` / `AntigravityAdapter.ts`）** —— `CallProgressMeta` 记录 `model` / `modelsUsed`；`splitTailSnapshot()` 把上一帧模型链与新快照合并（去重、末项为当前值）；实时 `emitCardProgress()`、`settleCompletion()`、`interrupt()` 统一写 `model` + `modelSource:'engine'` + `modelsUsed`，`progress` 仍只含 `line` / `transcript`；`observedSubagentMeta()` 从 kernel 活动卡或 `closedMeta` 回读权威元数据，适配器写卡时传 `existing?.content?.subagent ?? observedSubagentMeta(id)`，跨回合 `toolCards.clear()` 后不回退为推断值。
+- **能力与证据** —— `SUBAGENT_CARD_FIELDS.antigravity.model` 升 `native`（机制理由改写为「ACP 父流不带、子代理本地转录 `PLANNER_RESPONSE.model` 带」）；`test/conformance/capability.subagentCard.test.ts` 新增「模型继承/配置推断与子代理 brain 转录权威升格」锚点并 `cover('antigravity.model')`，`nativesOf('model')` 纳入 antigravity；`test/snapshots/antigravity/subagent/expected.json` 计入开卡 `inherited` 模型；`scripts/engine-certification-ledger.json` 同步证据 sha256。
+
+### 20.3 验证
+
+- 终态定向 `npx vitest run src/main/engine/antigravity/ src/shared/subagentPresets.test.ts test/conformance/capability.subagentCard.test.ts test/snapshot/antigravity.replay.test.ts test/engineCertification.snapshots.test.ts` → **40 文件 / 508 例全绿**（含合并 `main` 后新增的 `/swarm` 套件）。
+- 实现期关联回归 `npx vitest related src/shared/subagentPresets.ts src/main/engine/antigravity/AntigravityAdapter.ts --run` → **688 文件 / 7,143 例（7,140 通过、3 跳过）**，0 失败。
+- `npm run typecheck`（node / web / mobile / tests）与全链静态门禁 exit 0；`npx oxlint` 改动文件 0 warning / 0 error；`engine-fixture-privacy-guard` 通过。
+- 按契约 417 **未跑全量**。**待用户实测**：派发子代理后卡面先显示 `≈` 推断模型，首步转录落盘即变权威模型名；中途换模型显示 `A → B`；收卡后不回退。
+
+## 21. 自起续跑的配额/终态通知收尾与后台恢复承接（2026-11-18）
+
+### 21.1 背景与判据
+
+实测事故（会话 `6da478d6`）：自起接续回合里工具已写入 `PLANNER_RESPONSE(tool_calls)` + `GENERIC(DONE)`，下一步请求模型命中额度限制，agy 直接将 `⚠ Individual quota reached… Resets in 3h45m7s` 当 assistant 文本经 ACP 吐出，且**不再落盘终态 `PLANNER_RESPONSE`**。本端 `armSelfResumedQuiet` 静默窗到期后一律 `finishTurn('background')`，界面显示正常完成、无 quota 错误，也不会触发账号自动切换。
+
+判据：**功能设计遗漏** —— 配额/终态通知的识别（`antigravityStopPolicy.decidePromptStop`）只规划了「用户 prompt 的 `PromptResponse` 收尾」与转录收尾里的一份旧拷贝，漏了「自起 transcript / 静默窗」出口；同时 `AntigravityRecovery` 只在 `notePrompt` / `noteGoal` 时持有 attempt，自起回合开始时没有 attempt，`effort` / `unattendedAuto` 也不跨回合保留，额度错误即使上报也没有可续跑的上下文。
+
+### 21.2 改法
+
+- **① 收尾判据同源（`src/main/engine/antigravity/antigravityContinuation.ts`、`AntigravityAdapter.ts`）** —— 新增 `hasAntigravitySpontaneousStopNotice(tail, quota)`、`computeSelfResumedStopNoticeDelay(...)` 与 `settleAntigravitySpontaneousTurnStop(host)`：quota 通知 → `compatAudit.record('antigravity', 'protocol-mismatch', …)` 后按 `antigravity-quota-exhausted` 错误收尾；终态通知 → 先读 failure log mark，读不到再解析 `stderrTail` 最近 12 行；正常结束才 `bgCommands.promoteAtTurnEnd([])` + `subagents.onTurnFinished(true)` 并落 `background`。`finishTranscriptTurn` 与静默窗 `armSelfResumedQuiet` 全部改走该 helper，不再各自维护判定。
+- **② 通知到达即短窗确认（`antigravityContinuation.ts`、`antigravitySelfResumedQuiet.ts`）** —— 自起回合文本里已出现配额/终态通知且尚无 `turnResponse` 时，`SelfResumedQuiet.arm` 接受 `initialDelayMs`，静默窗压到 `min(quietMs, SELF_RESUMED_STOP_NOTICE_CONFIRM_MS = 1500)`；`SelfResumedQuietMonitor.evaluate` 在 `hasStopNotice()` 为真时直接返回 `settle`（先于转录 `peek`），即使本地转录仍处 `active` 中间态也不再干等整轮 30s～5min（事故里转录永远等不到终态行）。
+- **③ 恢复上下文跨回合承接（`antigravityRecovery.ts`、`antigravitySessionRecovery.ts`）** —— 新增 `lastContext: Map<sessionId, { effort?, unattendedAuto? }>`，由 `notePrompt` / `noteSteer` / `noteGoal` 维护；`observe('turn.started')` 在无 attempt 且非在飞/非已取消时，按 `TURN_RETRY_TEXT`（「继续」）合成重试 attempt，`toolSeen: true`、带最近 `effort`，并继承 `unattendedAuto`（cron 等无人值守任务不自动切号，403 仍熔断）；`antigravitySessionRecovery` 的 `session()` 透出 `meta.effort`，且仅在 `antigravityAccountPoolSupported(meta.engine)` 时返回上下文。
+- **④ 起回合前失败锁存清理（`AntigravityAdapter.ts`）** —— 自起 / 转录采纳回合启动前 `backgroundFailureLatched = false`、`preserveNextFailureLogMark = true`：解除上一轮幽灵失败锁存，同时保留错误日志游标，避免同帧 executor 报错被漏读。
+
+### 21.3 验证
+
+- 定向 `npx vitest run src/main/engine/antigravity/antigravityContinuation.test.ts src/main/engine/antigravity/antigravityRecovery.test.ts src/main/engine/antigravity/AntigravityAdapter.continuation.test.ts` → **3 文件 / 67 例全绿**（含 `hasStopNotice` 直接 settle、自起配额文本→`error` 且 `quotaExhausted`、自起第 3 回合配额耗尽→自动切号并以 `xhigh` 发「继续」、cron 无人值守不自动切号但 403 仍熔断）。
+- `npm run typecheck`（node / web / mobile / tests）与全链静态门禁 exit 0；按契约 417 **未跑全量**。
+- **待用户实测**：后台自起回合命中配额时，界面应出现 quota 错误而非「完成」，随后自动切号并继续跑。
+
 ## 行为口诀
 
-**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流」**
+**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**

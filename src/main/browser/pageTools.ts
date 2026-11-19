@@ -7,9 +7,15 @@
  * 只 import policy 常量、pageIdentity 账本、pageRef 页面桶类型与 hostTypes 接口。
  */
 
-import type { BrowserContext, Page } from "playwright-core";
+import type { BrowserContext, CDPSession, Page } from "playwright-core";
 
-import { BUDGET, truncate } from "./policy";
+import { BUDGET, redactUrlForTool, truncate } from "./policy";
+import {
+  applyStaticHtmlHarness,
+  isAllowedNavUrl,
+  parseNavWaitUntil,
+  type NavWaitUntil,
+} from "./navProbe";
 import {
   pageIdSeq,
   type PageBuiltinKey,
@@ -101,11 +107,25 @@ export interface PageToolHost {
     ref: PageRef,
     isolatedSpec: boolean | string,
   ): Promise<{ context: BrowserContext; key: string; ephemeral: boolean }>;
+  getPageCdp?(ref: PageRef, page: Page): Promise<CDPSession>;
   gotoResolvingLostLifecycle(
     page: Page,
     url: string,
     timeout: number,
+    waitUntil?: NavWaitUntil,
   ): Promise<void>;
+}
+
+function countActivePageScopedMocks(ref: PageRef): number {
+  return (ref.mockRoutes ?? []).filter(
+    (e) => e.active && e.enabled && e.scope !== "session",
+  ).length;
+}
+
+function pageScopedMockDropSuffix(dropped: number): string {
+  return dropped > 0
+    ? `（提示：原标签页 ${dropped} 条 scope="page" Mock 规则在新页不生效；跨标签页拦截请传 scope:"session"）`
+    : "";
 }
 
 function parseIsolatedContextArg(raw: unknown): boolean | string | undefined {
@@ -202,7 +222,7 @@ async function runBuiltinSinglePage(
         ? (await bound.title().catch(() => "")) || tab?.title || ""
         : tab!.title,
       active: true,
-      visible: true,
+      visible: tab?.visible ?? host.host.agentViewReady(sessionId),
       owner: tab?.owner ?? "user",
       origin: "builtin",
       ready: bound !== undefined,
@@ -239,7 +259,7 @@ async function listBrowserPages(
       const isoMeta = ref?.isolatedContextOfPage?.get(p);
       return {
         pageId: rec.id,
-        url: p.url(),
+        url: redactUrlForTool(p.url()),
         title: await p.title().catch(() => ""),
         active: p === active,
         owned: rec.ownsPage,
@@ -267,7 +287,7 @@ async function listAppPages(
     if (p.isClosed() || host.pageActionPending(p, sessionId)) continue;
     list.push({
       pageId: host.ledger.idOf(p) ?? "",
-      url: p.url(),
+      url: redactUrlForTool(p.url()),
       title: await p.title().catch(() => ""),
       active: p === ref.page,
       origin: "app",
@@ -302,11 +322,12 @@ async function runBuiltinListPages(
     if (rec.owner === sessionId && !byTab.has(key))
       byTab.set(key, { id: rec.id, builtin: rec.key });
   }
-  const raw = host.host.agentListTabs(sessionId);
+  const raw = host.host.agentListTabs(sessionId, { includeFrozen: true });
   const ordered = [
     ...raw.filter((t) => t.owner === "agent"),
     ...raw.filter((t) => t.owner === "user"),
   ];
+  const builtinHost = host.host;
   const list = await Promise.all(
     ordered.map(async (t) => {
       const rec = byTab.get(`${t.epoch}:${t.tabId}`);
@@ -315,23 +336,27 @@ async function runBuiltinListPages(
         page && !page.isClosed() && !host.pageActionPending(page, sessionId)
           ? page
           : undefined;
+      const isVisible =
+        t.visible ?? (t.active && builtinHost.agentViewReady(sessionId));
       return {
         ...(rec ? { pageId: rec.id } : {}),
         tabId: t.tabId,
-        url: live ? live.url() : t.url,
+        url: redactUrlForTool(live ? live.url() : t.url),
         title: live
           ? (await live.title().catch(() => "")) || t.title
           : t.title,
         active: live !== undefined && live === current,
-        visible: t.active,
+        visible: isVisible,
         owner: t.owner,
         origin: "builtin",
-        ready: live !== undefined,
-        evidenceScope: t.active ? "visible-page" : "agent-virtual-viewport",
-        ...(!t.active
+        ready: t.frozen ? false : live !== undefined,
+        ...(t.frozen ? { frozen: true } : {}),
+        evidenceScope: isVisible ? "visible-page" : "agent-virtual-viewport",
+        ...(!isVisible
           ? {
-              interactionNote:
-                "后台 agent 页：visible=false（非用户当前活动页）；布局与截图使用虚拟视口，document.visibilityState 需以 env 实测为准，不代表用户当前所见画面。",
+              interactionNote: t.active
+                ? "当前活动标签页（内置浏览器面板未展开或窗口最小化）：visible=false；布局与截图自动走离屏虚拟视口（surface=offscreen），无需展开面板即可捕获真实页面图像。"
+                : "后台 agent 页：visible=false（非用户当前活动页）；布局与截图自动走离屏虚拟视口（surface=offscreen），document.visibilityState 需以 env 实测为准。",
             }
           : {}),
       };
@@ -362,9 +387,15 @@ export async function runSelectPage(
   if (!guard.alive(ref)) return staleResult();
   if ("error" in resolved) return textResult(resolved.error, true);
   const { rec, page } = resolved;
+  const droppedMocks =
+    ref.page && ref.page !== page ? countActivePageScopedMocks(ref) : 0;
+  const mockNote = pageScopedMockDropSuffix(droppedMocks);
   if (rec.origin === "builtin") {
-    // 只切 CDP 动作目标页；用户可视活动 tab 不变。
+    // 只切 CDP 动作目标页；用户可视活动 tab 不变（明确选择 user tab 时记标以备折叠保留）。
     host.setBuiltinActionPage(sessionId, ref, page);
+    if (ref.builtinPageMeta.get(page)?.owner === "user") {
+      ref.userTabExplicit = true;
+    }
     await host.settleDomQuiet(page);
     if (!guard.alive(ref)) return staleResult();
     const title = (await page.title().catch(() => "")) || page.url();
@@ -373,7 +404,7 @@ export async function runSelectPage(
       truncate(
         `已切换动作目标到内置浏览器标签页 pageId=${rec.id}（${title}）`,
         BUDGET.confirmMaxChars,
-      ),
+      ) + mockNote,
     );
   }
   if (ref.page === page) {
@@ -418,7 +449,7 @@ export async function runSelectPage(
     truncate(
       `已切换到标签页 pageId=${rec.id}（${title}）`,
       BUDGET.confirmMaxChars,
-    ),
+    ) + mockNote,
   );
 }
 
@@ -436,8 +467,15 @@ export async function runNewPage(
   if (!guard.alive(ref)) return staleResult();
   const url =
     typeof args.url === "string" && args.url.trim() ? args.url.trim() : "";
-  if (url && !/^https?:\/\//i.test(url))
-    return textResult("new_page 的 url 仅允许 http(s)", true);
+  const html =
+    typeof args.html === "string" && args.html.trim() ? args.html : undefined;
+  const explicitWaitUntil = parseNavWaitUntil(args.waitUntil);
+  const waitUntil: NavWaitUntil = explicitWaitUntil ?? "domcontentloaded";
+  const skipSettle = explicitWaitUntil === "commit" || explicitWaitUntil === "domcontentloaded";
+  if (url && html)
+    return textResult("new_page 的 url 与 html 参数不能同时提供", true);
+  if (url && !isAllowedNavUrl(url))
+    return textResult("new_page 的 url 仅允许 http(s)、about:blank 或 data:text/html", true);
   if (isBuiltinHost(host.host)) {
     if (!host.settings.get().browserUse.agentTabs) {
       return textResult(
@@ -451,6 +489,9 @@ export async function runNewPage(
       ref,
       args,
       url,
+      html,
+      waitUntil,
+      skipSettle,
       timeout,
       tabEnsureTimeoutMs,
       guard,
@@ -465,6 +506,8 @@ export async function runNewPage(
   if (ref.creating) await ref.creating.catch(() => undefined);
   // 等建页期间会话可能已被回收：副作用（关旧页/建新页/导航）前一律复核。
   if (!guard.alive(ref)) return staleResult();
+  const droppedMocks = ref.page ? countActivePageScopedMocks(ref) : 0;
+  const mockNote = pageScopedMockDropSuffix(droppedMocks);
   const isolatedSpec = parseIsolatedContextArg(args.isolatedContext);
   if (isolatedSpec === undefined && ref.page && !ref.page.isClosed() && ref.ownsPage && !ref.isolatedContextOfPage?.has(ref.page))
     await ref.page.close().catch(() => undefined);
@@ -481,10 +524,6 @@ export async function runNewPage(
   } else {
     np = await host.context().newPage();
   }
-  // newPage 返回后立即同步认领，再等 viewport：等待期间其他会话不能把同一页
-  // 认领走（TOCTOU）。viewport 失败不影响归属，仍由本会话持有/回收。
-  // release/stop 在 await 窗口内发生时，迟到页必须安全丢弃（已归他人绝不关），
-  // 绝不把已释放会话的页面留在 context 里。
   if (!guard.alive(ref)) {
     await guard.discard(np);
     if (isoInfo?.ephemeral && isoInfo.context.pages().filter((p) => !p.isClosed()).length === 0) {
@@ -501,7 +540,6 @@ export async function runNewPage(
       (ref.isolatedContextOfPage ??= new Map()).set(np, isoInfo);
     }
   } catch (err) {
-    // 归属冲突（他人页）绝不关闭；桶已回收的迟到页安全丢弃。
     const owner = host.ledger.ownerOf(np);
     if (owner === undefined || owner === sessionId) await guard.discard(np);
     if (isoInfo?.ephemeral && isoInfo.context.pages().filter((p) => !p.isClosed()).length === 0) {
@@ -536,15 +574,22 @@ export async function runNewPage(
     await np.bringToFront().catch(() => undefined);
   }
   await host.syncSessionMocksToPage?.(ref, np);
-  if (url) {
+  if (html && host.getPageCdp) {
+    if (!guard.alive(ref)) {
+      await guard.discard(np);
+      return staleResult();
+    }
+    await applyStaticHtmlHarness((p) => host.getPageCdp!(ref, p), np, html, timeout);
+    if (!skipSettle) await host.settleDomQuiet(np);
+    if (!guard.alive(ref)) return staleResult();
+  } else if (url) {
     // 导航是副作用：先复核，已回收则绝不导航。
     if (!guard.alive(ref)) {
       await guard.discard(np);
       return staleResult();
     }
-    await np.goto(url, { waitUntil: "domcontentloaded", timeout });
-    // 带 url 的新页：load 后补有上限 DOM 静默（空白页天然稳定，不白等）。
-    await host.settleDomQuiet(np);
+    await np.goto(url, { waitUntil, timeout });
+    if (!skipSettle) await host.settleDomQuiet(np);
     if (!guard.alive(ref)) return staleResult();
   }
   await host.refreshPageInfo(ref, np);
@@ -553,7 +598,7 @@ export async function runNewPage(
     truncate(
       `已新建标签页 pageId=${rec.id}（${np.url()}）`,
       BUDGET.confirmMaxChars,
-    ),
+    ) + mockNote,
   );
 }
 
@@ -564,12 +609,17 @@ async function runBuiltinNewPage(
   ref: PageRef,
   args: Record<string, unknown>,
   url: string,
+  html: string | undefined,
+  waitUntil: NavWaitUntil,
+  skipSettle: boolean,
   timeout: number,
   tabEnsureTimeoutMs: number,
   guard: PageExecutionGuard,
 ): Promise<PageToolResult> {
   if (!isBuiltinHost(host.host))
     return textResult("宿主非内置浏览器模式", true);
+  const droppedMocks = ref.page ? countActivePageScopedMocks(ref) : 0;
+  const mockNote = pageScopedMockDropSuffix(droppedMocks);
   const root = host.sessionInfo?.(sessionId)?.root ?? "";
   const isolatedSpec = parseIsolatedContextArg(args.isolatedContext);
   const created = await agentNewTabWithCleanup(
@@ -619,7 +669,19 @@ async function runBuiltinNewPage(
   if (args.foreground === true) {
     fgActivated = host.host.agentActivateTab?.(sessionId, created.tabId)?.ok === true;
   }
-  if (url) {
+  if (html && host.getPageCdp) {
+    if (!guard.alive(ref)) {
+      await closeCreated();
+      return staleResult();
+    }
+    await applyStaticHtmlHarness((p) => host.getPageCdp!(ref, p), page, html, timeout);
+    if (!skipSettle) await host.settleDomQuiet(page);
+    if (!guard.alive(ref)) {
+      await closeCreated();
+      return staleResult();
+    }
+    host.applyBuiltinBackgroundViewport(sessionId, ref, page, vpOpts);
+  } else if (url) {
     // 导航是副作用：先复核再 goto。
     if (!guard.alive(ref)) {
       await closeCreated();
@@ -627,8 +689,8 @@ async function runBuiltinNewPage(
     }
     // 与 navigate_page 同用「导航就绪探针」：内置桥在跨域重定向链上会丢
     // Page.lifecycleEvent，raw page.goto 的 domcontentloaded 档位可能永远不满足。
-    await host.gotoResolvingLostLifecycle(page, url, timeout);
-    await host.settleDomQuiet(page);
+    await host.gotoResolvingLostLifecycle(page, url, timeout, waitUntil);
+    if (!skipSettle) await host.settleDomQuiet(page);
     if (!guard.alive(ref)) {
       await closeCreated();
       return staleResult();
@@ -646,7 +708,7 @@ async function runBuiltinNewPage(
     truncate(
       `已新建${args.foreground === true && fgActivated ? "前台" : "后台"} agent 标签页 pageId=${pageId}（${page.url()}）`,
       BUDGET.confirmMaxChars,
-    ),
+    ) + mockNote,
   );
 }
 
@@ -677,14 +739,20 @@ export async function runShowPage(
     await host.settleDomQuiet(page);
     if (!guard.alive(ref)) return staleResult();
     const title = (await page.title().catch(() => "")) || page.url();
+    const isVisible = activated?.visible ?? false;
     const payload = {
       pageId: rec.id,
       tabId: rec.builtin.tabId,
       activated: activated?.ok ?? false,
-      visible: activated?.visible ?? false,
+      visible: isVisible,
       popped: activated?.popped ?? false,
       title,
       url: page.url(),
+      ...(activated?.ok && !isVisible
+        ? {
+            note: "已切换为当前活动页签，但内置浏览器面板当前未展开（visible=false）；take_screenshot 将自动走离屏虚拟视口（surface=offscreen）采集目标页面图像。",
+          }
+        : {}),
     };
     return textResult(JSON.stringify(payload), !payload.activated);
   }
@@ -727,6 +795,23 @@ export async function runClosePage(
   const pageId = String(args.pageId ?? "");
   const ref = host.refFor(sessionId);
   if (!guard.alive(ref)) return staleResult();
+  const staleReason = host.ledger.staleReason(pageId);
+  const knownRec = host.ledger.get(pageId);
+  if (
+    staleReason === "回合结束，agent 标签页已回收" &&
+    (knownRec?.owner === sessionId ||
+      (!knownRec && host.ledger.ownerOfId(pageId) === sessionId))
+  ) {
+    return textResult(
+      JSON.stringify({
+        pageId,
+        closed: true,
+        alreadyClosed: true,
+        reason: staleReason,
+        message: `标签页 pageId=${pageId} 已在上一回合结束时自动回收，无需重复关闭`,
+      }),
+    );
+  }
   const resolved = await resolvePage(host, sessionId, ref, pageId, "close");
   if (!guard.alive(ref)) return staleResult();
   if ("error" in resolved) return textResult(resolved.error, true);
@@ -906,9 +991,9 @@ export async function resolvePage(
     const owner = host.ledger.ownerOfId(pageId);
     if (owner !== undefined && owner !== sessionId)
       return { error: pageUnavailableText(pageId) };
-    const target = isBuiltinHost(host.host)
+    let target = isBuiltinHost(host.host)
       ? host.host
-          .agentListTabs(sessionId)
+          .agentListTabs(sessionId, op === "select" ? { includeFrozen: true } : undefined)
           .find(
             (t) =>
               t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId,
@@ -916,6 +1001,13 @@ export async function resolvePage(
       : undefined;
     if (!target)
       return { error: pageStaleText(pageId, "标签页已关闭或用户已切换") };
+    if (target.frozen && op === "select" && isBuiltinHost(host.host)) {
+      host.host.agentActivateTab?.(sessionId, target.tabId);
+      target =
+        host.host
+          .agentListTabs(sessionId)
+          .find((t) => t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId) ?? target;
+    }
     const rebound = await host.syncBuiltinPage(
       sessionId,
       ref,
@@ -943,9 +1035,9 @@ export async function resolvePage(
   }
   let page = rec.page as Page;
   if (rec.builtin) {
-    const target = isBuiltinHost(host.host)
+    let target = isBuiltinHost(host.host)
       ? host.host
-          .agentListTabs(sessionId)
+          .agentListTabs(sessionId, op === "select" ? { includeFrozen: true } : undefined)
           .find(
             (t) =>
               t.epoch === rec.builtin!.epoch &&
@@ -955,6 +1047,13 @@ export async function resolvePage(
     if (!target) {
       host.ledger.markStale(pageId, "标签页已关闭或用户已切换");
       return { error: pageStaleText(pageId, "标签页已关闭或用户已切换") };
+    }
+    if (target.frozen && op === "select" && isBuiltinHost(host.host)) {
+      host.host.agentActivateTab?.(sessionId, target.tabId);
+      target =
+        host.host
+          .agentListTabs(sessionId)
+          .find((t) => t.epoch === rec.builtin!.epoch && t.tabId === rec.builtin!.tabId) ?? target;
     }
     if (page.isClosed()) {
       const rebound = await host.syncBuiltinPage(

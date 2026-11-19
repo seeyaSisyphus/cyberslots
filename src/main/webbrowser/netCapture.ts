@@ -510,7 +510,8 @@ export async function onAttachedToTarget(tab: NetCaptureTab, params: Record<stri
   const p = params as { sessionId?: string; targetInfo?: { type?: string } };
   if (!p.sessionId) return;
   const sid = p.sessionId;
-  tab.netSessions.set(sid, p.targetInfo?.type ?? 'unknown');
+  const targetType = p.targetInfo?.type ?? 'unknown';
+  tab.netSessions.set(sid, targetType);
   const dbg = tab.dbg;
   if (!dbg) {
     // 无 dbg：既不能 enable 也不能放行。如实登记为不可取体（下游给出可行动文案），
@@ -518,13 +519,30 @@ export async function onAttachedToTarget(tab: NetCaptureTab, params: Record<stri
     tab.netDisabledSessions.add(sid);
     return;
   }
-  try {
-    await withDeadline(
-      dbg.sendCommand('Network.enable', {}, sid),
+  const isWorker =
+    targetType === 'worker' || targetType === 'service_worker' || targetType === 'shared_worker';
+  const safeEnable = (method: string): Promise<unknown> =>
+    withDeadline(
+      Promise.resolve().then(() => dbg.sendCommand(method, {}, sid)),
       SUBTARGET_ENABLE_TIMEOUT_MS,
-      () => new Error('Network.enable 超时'),
+      () => new Error(`${method} 超时`),
     );
-    tab.netDisabledSessions.delete(sid);
+  try {
+    if (isWorker) {
+      const [netRes] = await Promise.allSettled([
+        safeEnable('Network.enable'),
+        safeEnable('Runtime.enable').catch(() => undefined),
+        safeEnable('Log.enable').catch(() => undefined),
+      ]);
+      if (netRes.status === 'fulfilled') {
+        tab.netDisabledSessions.delete(sid);
+      } else {
+        tab.netDisabledSessions.add(sid);
+      }
+    } else {
+      await safeEnable('Network.enable');
+      tab.netDisabledSessions.delete(sid);
+    }
   } catch {
     /* 该 target 无 Network 域（如 pure worker 的某些类型）/ enable 悬挂：登记为不可取体，仍然要放行 */
     tab.netDisabledSessions.add(sid);

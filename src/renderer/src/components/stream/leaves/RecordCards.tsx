@@ -42,7 +42,7 @@ export function QuestionRecord({ msg }: { msg: Extract<UnifiedMessage, { kind: '
   // 多选作答：按选项顺序 join 展示名（缺名的兜底回 id）。
   const chosenMulti =
     msg.answeredOptionIds && msg.answeredOptionIds.length > 0
-      ? msg.answeredOptionIds.map((id) => msg.options.find((o) => o.optionId === id)?.name ?? id).join('、')
+      ? msg.answeredOptionIds.map((id) => msg.options.find((o) => o.optionId === id)?.name ?? id).join(t('punctListSep'))
       : undefined;
   const skipped = !msg.answeredNote && (chosen ? chosen.kind.startsWith('reject') : msg.answeredOptionId === '__cancelled__');
   return (

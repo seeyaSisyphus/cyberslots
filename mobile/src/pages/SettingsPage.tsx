@@ -969,7 +969,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                         onClick={() => moveEngine(i, -1)}
                         disabled={i === 0}
                         className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-soft hover:bg-bg-hover/80 hover:text-ink disabled:opacity-25 active:scale-90"
-                        aria-label="上移"
+                        aria-label={t('moveUp')}
                       >
                         <ArrowUp size={14} />
                       </button>
@@ -978,7 +978,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                         onClick={() => moveEngine(i, 1)}
                         disabled={i === engineOrder.length - 1}
                         className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-soft hover:bg-bg-hover/80 hover:text-ink disabled:opacity-25 active:scale-90"
-                        aria-label="下移"
+                        aria-label={t('moveDown')}
                       >
                         <ArrowDown size={14} />
                       </button>
@@ -1372,7 +1372,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                             },
                           })
                         }
-                        placeholder={settings.stt.tencentAsr?.hasSecretKey ? '已配置 (输入可覆盖)' : '••••••••••••••••'}
+                        placeholder={settings.stt.tencentAsr?.hasSecretKey ? t('secretConfigured') : '••••••••••••••••'}
                         className="w-48 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-[12px] font-mono text-ink outline-none transition focus:ring-1 focus:ring-accent"
                       />
                     </div>
@@ -1414,7 +1414,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                             },
                           })
                         }
-                        placeholder="选填"
+                        placeholder={t('optional')}
                         className="w-48 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-[12px] font-mono text-ink outline-none transition focus:ring-1 focus:ring-accent"
                       />
                     </div>

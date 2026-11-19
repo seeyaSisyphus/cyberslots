@@ -10,10 +10,11 @@
  * 交付闸（工程环境脱敏确认）与裁图脱离登记仍在 chatStore.deliverWebRecording 内完成。
  */
 
-import { useState } from 'react';
-import { ChevronDown, ChevronUp, Circle, Send, Trash2, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, ChevronDown, ChevronUp, Circle, Copy, Send, Trash2, X } from 'lucide-react';
 
 import type { WebRecordingStep } from '@shared/webBrowser';
+import { generatePlaywrightScript } from '@shared/webRecordingDigest';
 import type { MsgKey } from '../i18n';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
@@ -52,6 +53,20 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
   // 网络明细默认**不附**：它把整轮请求/响应体（脱敏后）落到本机临时文件，属于显式选择
   const [includeNet, setIncludeNet] = useState(false);
   const [busy, setBusy] = useState<'send' | 'tochat' | null>(null);
+  const [copiedPw, setCopiedPw] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
+
+  const copyPlaywright = (): void => {
+    if (steps.length === 0) return;
+    const script = generatePlaywrightScript(steps);
+    void navigator.clipboard?.writeText(script).catch(() => undefined);
+    setCopiedPw(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedPw(false), 1800);
+  };
 
   useEscClose(true, () => { if (!busy) onClose(); });
 
@@ -77,6 +92,16 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
         <Circle size={9} className="shrink-0 text-warn" fill="currentColor" />
         <span className="shrink-0 text-[12px] font-medium text-ink">{t('webRecordReviewTitle')}</span>
         <span className="min-w-0 flex-1 truncate text-[11px] text-ink-faint">{t('webRecordCount', { n: steps.length, m: shotCount })}</span>
+        <Tip content={copiedPw ? t('webRecordCopiedPlaywright') : t('webRecordCopyPlaywright')} side="bottom">
+          <button
+            data-copy-playwright="true"
+            className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
+            disabled={steps.length === 0}
+            onClick={copyPlaywright}
+          >
+            {copiedPw ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
+          </button>
+        </Tip>
         <Tip content={t('webRecordDiscard')} side="bottom">
           <button
             className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-30"

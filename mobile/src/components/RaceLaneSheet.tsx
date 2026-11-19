@@ -20,7 +20,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CircleAlert, GitFork, ImagePlus, MessageCircle, Paperclip, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react';
 
-import type { RemoteMessage, RemoteRaceGroup, RemoteRaceRole, RemoteWorkflowAgentTranscript } from '../rpc/protocol';
+import type { RemoteMessage, RemoteWorkflowAgentTranscript } from '../rpc/protocol';
 import { rpcErrorMessage } from '../rpc/errors';
 import { useI18nStore, useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
@@ -30,10 +30,13 @@ import { BrandHero } from './BrandHero';
 import { BrandSpinner } from './BrandSpinner';
 import { EngineIcon } from './EngineIcon';
 import { RaceRoleElapsed } from './RaceRoleElapsed';
-import { MOBILE_ROLE_KEYS, MOBILE_ROLE_SHORT_KEYS, mobileMemberDotStyle, mobileMemberStatus } from './RaceStatusPill';
+import { MOBILE_ROLE_KEYS, MOBILE_ROLE_SHORT_KEYS, mobileMemberDotStyle, mobileRoleDisplayText } from './RaceStatusPill';
 import { PlanetOrbit } from './PlanetOrbit';
 import { fmtTokens } from '@shared/format';
-import { tuneableRolesForStage } from '@shared/race';
+import type { RaceRole } from '@shared/race';
+import type { RaceMemberStatus } from '@shared/raceMemberStatus';
+import { resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
+import { resolveRaceSurfaceActions, roleStatusForStageView, type RaceViewModel } from '@shared/raceViewModel';
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
 import { Sheet } from './Sheet';
 import { buildRenderItems, type StreamRenderContext } from './StreamItems';
@@ -66,7 +69,7 @@ const EMPTY_ITEMS: ReturnType<typeof buildRenderItems<RemoteMessage>> = [];
  *  触屏上 Enter 不拦截（浏览器原生插入换行），发送只走发送钮（同 SessionPage）。 */
 const TOUCH = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
 
-type LaneState = 'running' | 'finished' | 'stopped' | 'waiting';
+type LaneState = RaceMemberStatus;
 
 export default function RaceLaneSheet({
   raceId,
@@ -76,12 +79,12 @@ export default function RaceLaneSheet({
   onTune,
 }: {
   raceId: string;
-  race: RemoteRaceGroup | undefined;
+  race: RaceViewModel<string> | undefined;
   /** 当前打开的角色；关闭动画期间为 null（内容沿用最后一份）。 */
-  role: RemoteRaceRole | null;
+  role: RaceRole | null;
   onClose: () => void;
   /** 调整当前角色（引擎/模型/思考档）：打开 RaceTuneSheet 并预聚焦该角色。 */
-  onTune?: (role: RemoteRaceRole) => void;
+  onTune?: (role: RaceRole) => void;
 }): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
@@ -97,7 +100,7 @@ export default function RaceLaneSheet({
   const approvals = useRemoteStore((s) => s.approvals);
 
   // 离场动画期间 role 已置 null：沿用最后一份角色 + 缓存消息，避免标题/正文闪空。
-  const lastRoleRef = useRef<RemoteRaceRole | null>(null);
+  const lastRoleRef = useRef<RaceRole | null>(null);
   if (role) lastRoleRef.current = role;
   const shownRole = role ?? lastRoleRef.current;
   const laneKey = shownRole ? `${raceId}:${shownRole}` : '';
@@ -135,10 +138,12 @@ export default function RaceLaneSheet({
   const view = shownRole ? race?.roleViews[shownRole] : undefined;
   const cfg = shownRole ? race?.roles[shownRole] : undefined;
   const sessionId = shownRole ? race?.sessions[shownRole] : undefined;
-  const state: LaneState = shownRole
-    ? race?.stage === 'done' && sessionId && !view?.failed
-      ? 'finished'
-      : mobileMemberStatus(view, !!sessionId, race?.interrupted)
+  const state: LaneState = shownRole && race
+    ? view?.memberStatus ??
+      (() => {
+        const st = roleStatusForStageView(race, shownRole, race.stage);
+        return st === 'done' ? 'finished' : st;
+      })()
     : 'waiting';
 
   // 非运行态泳道（已冲线/已停止/等待）在本次打开的首次拉取成功前**不渲染旧缓存**：
@@ -213,13 +218,14 @@ export default function RaceLaneSheet({
   );
 
   // ── 单角色停止 / 重试 / 换角色 ────────────────────────────────────────
-  // 与顶栏「中止」（race.stop → 整场 aborted）严格区分：这里只动当前角色。
+  // 与顶栏「中止」（race.stop → 整场 aborted）严格区分：动作准入统一消费 resolveRaceSurfaceActions。
   const [roleBusy, setRoleBusy] = useState(false);
-  const canStopRole = !!role && !!sessionId && state === 'running';
-  const canRetryRole = !!role && !!sessionId && state === 'stopped';
+  const surface = race ? resolveRaceSurfaceActions(race, { platform: 'mobile' }) : null;
+  const laneActions = role ? surface?.laneHeader[role] : undefined;
+  const canStopRole = Boolean(role && sessionId && laneActions?.showStop);
+  const canRetryRole = Boolean(role && sessionId && laneActions?.showRetry);
   // 打断态由页面级横幅独占 ⚙（契约 352 单一入口），抽屉内让位。
-  const canTuneRole =
-    !!role && !!race && !race.interrupted && tuneableRolesForStage(race.stage, race.eliminated).includes(role);
+  const canTuneRole = Boolean(role && laneActions?.showTune);
   const stopRoleTurn = async (): Promise<void> => {
     if (!role || roleBusy) return;
     setRoleBusy(true);
@@ -269,9 +275,8 @@ export default function RaceLaneSheet({
   // 只在**正在施工/审计**的角色泳道开放：选手规划/反驳阶段严禁人工插话（会污染
   // 竞赛公平），执行/审计环节才是人机协同的补充通道；角色停跑即无入口。
   const steerRole = shownRole === 'builder' || shownRole === 'auditor' ? shownRole : null;
-  const canSteer = !!role && !!sessionId && !race?.interrupted &&
-    ((steerRole === 'builder' && (race?.stage === 'building' || race?.stage === 'repairing')) ||
-      (steerRole === 'auditor' && race?.stage === 'auditing')) && state === 'running';
+  const activeLaneActions = shownRole ? surface?.laneHeader[shownRole] : undefined;
+  const canSteer = Boolean(role && activeLaneActions?.showSteer);
   const [steerOpen, setSteerOpen] = useState(false);
   const [steerText, setSteerText] = useState('');
   const [steerImages, setSteerImages] = useState<LocalImage[]>([]);
@@ -415,14 +420,16 @@ export default function RaceLaneSheet({
     [cfg?.engine, cfg?.modelId, showToast, state, awaiting, t],
   );
 
-  const stateText =
-    state === 'finished'
-      ? `${t('racePillFinished')} 🏁`
-      : state === 'running'
-        ? t('racePillRunningShort')
-        : state === 'stopped'
-          ? t('racePillStopped')
-          : t('racePillWaiting');
+  const displayStatus =
+    shownRole && race
+      ? resolveRaceRoleDisplayStatus({
+          role: shownRole,
+          stage: race.stage,
+          repairRound: race.repairRound,
+          status: state,
+        })
+      : state;
+  const stateText = mobileRoleDisplayText(t, displayStatus);
   const stateColor = state === 'running' ? 'var(--accent)' : state === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)';
   // 模型位走 engineRoleModelLabel：claude 别名槽位被网关转接时显示真实模型名
   // （裸 sonnet 会被误读成「跑的就是 Sonnet」）。
@@ -529,7 +536,9 @@ export default function RaceLaneSheet({
             </div>
           </div>
           <div className="flex items-center gap-1.5 px-4 pb-2.5 pt-1.5 text-[10.5px]">
-            {(state === 'stopped' || state === 'waiting') && <span style={mobileMemberDotStyle(state)} />}
+            {(state === 'stopped' || state === 'waiting' || displayStatus === 'pending_review') && (
+              <span style={mobileMemberDotStyle(state === 'stopped' ? 'stopped' : 'waiting')} />
+            )}
             <span style={{ color: stateColor, fontWeight: state === 'running' ? 500 : 400 }}>{stateText}</span>
             <RaceRoleElapsed
               raceId={race?.id ?? ''}
@@ -623,7 +632,16 @@ export default function RaceLaneSheet({
               <HiddenAttachmentInput
                 inputRef={steerDocRef}
                 accept={DRAFT_DOCUMENT_ACCEPT}
-                onFiles={(files) => addDocumentFiles(files, steerDocs, setSteerDocs, showToast)}
+                onFiles={(files) =>
+                  addDocumentFiles(files, steerDocs, setSteerDocs, showToast, {
+                    imageTarget: {
+                      images: steerImages,
+                      setImages: setSteerImages,
+                      limit: steerImageLimit,
+                      byteLimit: MOBILE_IMAGE_BASE64_MAX,
+                    },
+                  })
+                }
               />
               <button
                 type="button"

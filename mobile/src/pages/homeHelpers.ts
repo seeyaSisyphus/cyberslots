@@ -1,9 +1,9 @@
-import { raceTerminalNeedsAttention } from '@shared/race';
+import type { RaceViewModel } from '@shared/raceViewModel';
 
 import { TREE_ALL_STEP } from '../components/SessionListRows';
 import type { SessionSortKey } from '../components/sessionTree';
-import type { MobileMsgKey } from '../i18n';
-import type { RemoteRaceGroup, SessionSummary } from '../rpc/protocol';
+import { translate, type MobileMsgKey } from '../i18n';
+import type { SessionSummary } from '../rpc/protocol';
 import { appendEmptyPositionGroups, groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
 
 export const STAGE_KEYS: Record<string, MobileMsgKey> = {
@@ -17,7 +17,7 @@ export const STAGE_KEYS: Record<string, MobileMsgKey> = {
 };
 
 /** 赛马是否处于「正在跑」：未终结且无任何需人工介入的状态。 */
-export function isRaceRunning(r: RemoteRaceGroup): boolean {
+export function isRaceRunning(r: RaceViewModel<string>): boolean {
   return (
     r.stage !== 'done' &&
     !r.interrupted &&
@@ -28,23 +28,23 @@ export function isRaceRunning(r: RemoteRaceGroup): boolean {
 }
 
 /** 赛马紧急度评分（排序优先级 SSOT）：待决策(3) > 异常/未交付(2) > 进行中(1) */
-export function racePriorityScore(r: RemoteRaceGroup): number {
+export function racePriorityScore(r: RaceViewModel<string>): number {
   if (r.awaitingDecision || r.awaitingFinalize) return 3;
-  if (r.error || raceTerminalNeedsAttention(r) || r.interrupted) return 2;
+  if (r.error || r.interrupted) return 2;
   return 1;
 }
 
-export function compareHomeRace(a: RemoteRaceGroup, b: RemoteRaceGroup): number {
+export function compareHomeRace(a: RaceViewModel<string>, b: RaceViewModel<string>): number {
   const diff = racePriorityScore(b) - racePriorityScore(a);
   if (diff !== 0) return diff;
   return b.updatedAt - a.updatedAt;
 }
 
 export function stageLabelForRace(
-  race: RemoteRaceGroup,
+  race: RaceViewModel<string>,
   t: (key: MobileMsgKey) => string,
 ): string {
-  if (race.error || raceTerminalNeedsAttention(race)) {
+  if (race.error || race.needsAttention) {
     return t('raceHomeStripError');
   }
   if (race.interrupted) {
@@ -121,7 +121,7 @@ export function groupSessions(
   sorted: SessionSummary[],
   workspaces: ReadonlyArray<WorkspaceRef>,
   sortKey: SessionSortKey,
-  chatLabel = '聊天',
+  chatLabel = translate('groupChatLabel'),
   emptyUniverse?: ReadonlyArray<SessionSummary>,
 ): ProjectGroup<SessionSummary>[] {
   let result = groupSessionsByProject(sorted, workspaces, chatLabel);

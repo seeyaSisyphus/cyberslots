@@ -10,6 +10,7 @@ import { persistDismissMap } from './dismissMap';
 import { resetOutboxBridgeForTest } from './outboxBridge';
 import {
   bumpSessionUpdatedAt,
+  clearSwarmRefreshSeq,
   isBusyStatus,
   mutateUi,
   removePendingMessage,
@@ -272,4 +273,5 @@ export function cleanupSessionRuntime(sessionId: string): void {
   clearActivityThrottle(sessionId);
   activityTerminalSessions.delete(sessionId);
   activityLatestTurn.delete(sessionId);
+  clearSwarmRefreshSeq(sessionId);
 }

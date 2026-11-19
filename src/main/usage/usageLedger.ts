@@ -32,6 +32,8 @@ export type LedgerEngineId = EngineId | 'vision' | 'titlegen' | 'qoder';
 
 
 /** 从消息文件抽取的单回合用量行（turn_end 折叠）。 */
+export type CheckpointSource = 'message' | 'adapter' | 'inflight';
+
 export interface UsageRow {
   ts: number;
   /** 回合号。用于跨来源（消息文件 / 回退台账）按会话去重。旧台账可能缺省。 */
@@ -71,10 +73,10 @@ export interface UsageRow {
    *  读侧据此跳过二次差分：修复后的值是逐回合增量，与其它增量行无法从数值上
    *  区分，重放会把它当累计再差一次。缺省 = 旧数据（累计口径，需差分）。 */
   usageRepaired?: true;
-  /** **按模型分账**（多模型回合才有：子代理 / 次级模型同回合并发调用）。
-   *  各段之和 ≡ 行总量；`model` 为引擎自报原始名（读时随 `model` 一同归一合桶）。
-   *  缺省 = 单模型回合或旧数据 —— 整行归 `model`（历史口径零变化）。 */
+  /** 按模型分账（多模型回合才有：子代理 / 次级模型同回合并发调用）。 */
   byModel?: UsageModelSegment[];
+  /** 检查点来源权威度（message > adapter > inflight）：只参与合并择优，严禁进 usageRowKey/内容指纹。 */
+  checkpointSource?: CheckpointSource;
   /** 该行携带的派生模型流生成/墙钟时长（ms）：只服务 LLM 耗时展示，可能含
    *  TTFT 或工具区间，严禁充当纯输出速率分母。缺省 = 旧行/无派生流 = 0。
    *  **严禁进入 `usageRowKey` 与内容指纹**（契约 215/298：身份/去重键加字段会让
@@ -131,11 +133,35 @@ export function usageRowFpVariants(r: {
   return normalized === raw ? [raw] : [raw, normalized];
 }
 
-/** merge 模式合并：同标识行取新值（重试/重复回退幂等），按时间排序。 */
+const CHECKPOINT_SOURCE_RANK: Record<CheckpointSource, number> = {
+  inflight: 1,
+  adapter: 2,
+  message: 3,
+};
+
+function rowTotalTokens(r: UsageRow): number {
+  return r.input + r.output + r.cached;
+}
+
+function pickMergedRow(prev: UsageRow | undefined, next: UsageRow): UsageRow {
+  if (!prev) return next;
+  const prevRank = prev.checkpointSource ? CHECKPOINT_SOURCE_RANK[prev.checkpointSource] : 0;
+  const nextRank = next.checkpointSource ? CHECKPOINT_SOURCE_RANK[next.checkpointSource] : 0;
+  if (nextRank !== prevRank) return nextRank > prevRank ? next : prev;
+  const prevTok = rowTotalTokens(prev);
+  const nextTok = rowTotalTokens(next);
+  if (nextTok !== prevTok) return nextTok > prevTok ? next : prev;
+  return next;
+}
+
+/** merge 模式合并：同标识行按来源权威度与 token 单调性择优，按时间排序。 */
 function mergeUsageRows(existing: UsageRow[], incoming: UsageRow[]): UsageRow[] {
   const byKey = new Map<string, UsageRow>();
   for (const r of existing) byKey.set(usageRowKey(r), r);
-  for (const r of incoming) byKey.set(usageRowKey(r), r);
+  for (const r of incoming) {
+    const k = usageRowKey(r);
+    byKey.set(k, pickMergedRow(byKey.get(k), r));
+  }
   return [...byKey.values()].sort((a, b) => a.ts - b.ts);
 }
 

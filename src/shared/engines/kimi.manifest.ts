@@ -41,6 +41,7 @@ export const KIMI_MANIFEST = {
   glyphScale: 0.911,
   defaultCliChannel: 'npm',
   documentChannel: 'kimiKap',
+  overflowCompactSupported: false,
   cwdBoundResume: false,
   hydratesRemoteCatalog: false,
   hydratesThinkingFallback: true,

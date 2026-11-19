@@ -12,6 +12,7 @@
  * 关闭码/服务端错误码），用于手机端远程调试排查；签名与音频内容绝不打印。
  */
 
+import { translate } from '../../i18n';
 import { client } from '../../store/remoteStore';
 import { AudioCapture } from './AudioCapture';
 
@@ -258,7 +259,7 @@ export class STTClient {
 
             // 服务端业务错误（鉴权失败/参数非法/配额耗尽等都走这里）
             if (typeof payload.code === 'number' && payload.code !== 0) {
-              const errMsg = payload.message || `腾讯云 ASR 错误 (code=${payload.code})`;
+              const errMsg = payload.message || translate('tencentAsrError', { code: payload.code });
               lastServerError = `${errMsg} (code=${payload.code})`;
               console.warn('[stt] 服务端返回识别错误', {
                 voiceId: this.voiceId,

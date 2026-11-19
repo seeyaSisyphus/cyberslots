@@ -13,6 +13,7 @@ import {
   type ActionKind,
   type ActionScope,
 } from "./actionScope";
+import { isIncludeSnapshotRequested } from "./actionDeltaHeader";
 import type { BrowserScreencast } from "./browserScreencast";
 import type { ClickUidOptions } from "./browserDomTools";
 import { runGetCssStylesTool } from "./cssStylesTool";
@@ -37,8 +38,14 @@ import {
   runUploadFileTool,
   type InputToolsHost,
 } from "./inputTools";
-import { runMockTool } from "./mockTools";
-import { gotoResolvingLostLifecycle } from "./navProbe";
+import { createMockBodyPathReader, runMockTool } from "./mockTools";
+import {
+  applyStaticHtmlHarness,
+  gotoResolvingLostLifecycle,
+  isAllowedNavUrl,
+  parseNavWaitUntil,
+  reloadResolvingLostLifecycle,
+} from "./navProbe";
 import type { PageLedger } from "./pageIdentity";
 import { appendEnvironmentToErrorResult } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
@@ -48,6 +55,11 @@ import { BUDGET, toolDef, truncate, type BrowserToolDef } from "./policy";
 import { SensitiveWriteApprovalRequired, sensitiveWriteBlocked } from "./probePage";
 import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
 import { runTakeScreenshotTool } from "./screenshotTool";
+import {
+  formatEvalResultText,
+  runScrollPageTool,
+  waitForLateEvalNavigation,
+} from "./scrollPageTool";
 import { runGetIssuesTool, runMemorySnapshotTool } from "./diagnosticsTool";
 import { runCodeCoverageTool } from "./coverageTool";
 import {
@@ -241,6 +253,12 @@ export interface BrowserToolRunHost {
     opts?: { expectedOrigin?: string; signal?: AbortSignal },
   ) => Promise<PageToolResult>;
   runAuditPage: (
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+    args: Record<string, unknown>,
+  ) => Promise<PageToolResult>;
+  runVerifyPage: (
     sessionId: string,
     ref: PageRef,
     page: Page,
@@ -480,11 +498,13 @@ async function runBrowserToolBodyDispatch(
   switch (def.name) {
     case "navigate_page": {
       const url = String(args.url ?? "");
-      if (!/^https?:\/\//i.test(url))
+      const html = typeof args.html === "string" && args.html.trim() ? args.html : undefined;
+      if ((!html && !isAllowedNavUrl(url)) || (url && !isAllowedNavUrl(url)))
         return textResult(
-          "仅允许 http(s) 导航（file:/javascript: 等被禁止）",
+          "仅允许 http(s)、about:blank 或 data:text/html 导航（file:/javascript: 等被禁止）",
           true,
         );
+      const waitUntil = parseNavWaitUntil(args.waitUntil);
       const scope = h.beginActionScope(
         sessionId,
         ref,
@@ -511,13 +531,28 @@ async function runBrowserToolBodyDispatch(
             ref,
             page,
             { ignoreCache, initScript },
-            () => gotoResolvingLostLifecycle(page, url, timeout),
+            async () => {
+              if (html) {
+                if (url && !/^about:blank$/i.test(url)) {
+                  await gotoResolvingLostLifecycle(page, url, timeout, waitUntil ?? "domcontentloaded");
+                }
+                await applyStaticHtmlHarness((p) => h.cdpSession(ref, p), page, html, timeout);
+                return;
+              }
+              await gotoResolvingLostLifecycle(page, url, timeout, waitUntil ?? "domcontentloaded");
+            },
           ),
         { skipWait: () => true },
       );
-      await settleDomQuiet(page);
+      if (waitUntil !== "commit" && waitUntil !== "domcontentloaded") {
+        await settleDomQuiet(page);
+      }
       h.applyBuiltinBackgroundViewport(sessionId, ref, page);
-      await h.refreshPageInfo(ref, page);
+      if (waitUntil === "commit") {
+        await withTimeout(h.refreshPageInfo(ref, page), 250, "refresh title").catch(() => undefined);
+      } else {
+        await h.refreshPageInfo(ref, page);
+      }
       return textResult(
         actionConfirmationText(
           `已导航到 ${page.url()}（${ref.pageTitle ?? ""}）`,
@@ -583,7 +618,7 @@ async function runBrowserToolBodyDispatch(
       const force = args.force === true;
       if (uid === undefined && !selector)
         return textResult("click 需要 uid 或 selector 参数", true);
-      const scope = h.beginActionScope(sessionId, ref, page, "click", args.includeSnapshot === true);
+      const scope = h.beginActionScope(sessionId, ref, page, "click", isIncludeSnapshotRequested(args.includeSnapshot));
       const uidErr =
         uid !== undefined
           ? await h.scoped(sessionId, ref, scope, execution, () =>
@@ -611,7 +646,7 @@ async function runBrowserToolBodyDispatch(
       if (stale()) return textResult("会话已回收或回合已结束，动作未执行", true);
       if (sensitiveBlocked) throw new SensitiveWriteApprovalRequired(page, page.url());
       await annotateRecordingAndRemote(h, sessionId, ref, page, "fill", args, "committed");
-      const scope = h.beginActionScope(sessionId, ref, page, "fill", args.includeSnapshot === true);
+      const scope = h.beginActionScope(sessionId, ref, page, "fill", isIncludeSnapshotRequested(args.includeSnapshot));
       const uidErr =
         uid !== undefined
           ? await h.scoped(sessionId, ref, scope, execution, () => h.fillByUid(ref, page, uid, value))
@@ -630,7 +665,7 @@ async function runBrowserToolBodyDispatch(
       const sensitiveBlocked = await sensitiveWriteBlocked(page, def.name, args, sensitiveApproved);
       if (stale()) return textResult("会话已回收或回合已结束，动作未执行", true);
       if (sensitiveBlocked) throw new SensitiveWriteApprovalRequired(page, page.url());
-      const scope = h.beginActionScope(sessionId, ref, page, "fillForm", args.includeSnapshot === true);
+      const scope = h.beginActionScope(sessionId, ref, page, "fillForm", isIncludeSnapshotRequested(args.includeSnapshot));
       const { filled, failures, unattempted } = await h.scoped(sessionId, ref, scope, execution, async () => {
         let done = 0;
         let attempted = 0;
@@ -684,39 +719,16 @@ async function runBrowserToolBodyDispatch(
       );
     }
     case "scroll_page": {
-      const amount = typeof args.amount === "number" ? args.amount : 600;
-      const dx = args.direction === "left" ? -amount : args.direction === "right" ? amount : 0;
-      const dy = args.direction === "up" ? -amount : args.direction === "down" || !args.direction ? amount : 0;
-      const scope = h.beginActionScope(sessionId, ref, page, "scroll", args.includeSnapshot === true);
-      const selector = typeof args.selector === "string" && args.selector.trim() ? args.selector.trim() : undefined;
-      if (selector) {
-        const probe = await h.scoped(sessionId, ref, scope, execution, () => page.evaluate(`(async () => {
-          const el = document.querySelector(${JSON.stringify(selector)});
-          if (!el) return { ok: false, reason: "selector-not-found" };
-          const before = { left: el.scrollLeft, top: el.scrollTop };
-          el.scrollTo({ left: before.left + ${dx}, top: before.top + ${dy}, behavior: "instant" });
-          await new Promise((resolve) => { requestAnimationFrame(() => resolve(undefined)); });
-          const after = { left: el.scrollLeft, top: el.scrollTop };
-          return {
-            ok: true,
-            selector: ${JSON.stringify(selector)},
-            before,
-            after,
-            moved: before.left !== after.left || before.top !== after.top,
-            atEdge: before.left === after.left && before.top === after.top,
-            clientWidth: el.clientWidth,
-            clientHeight: el.clientHeight,
-            scrollWidth: el.scrollWidth,
-            scrollHeight: el.scrollHeight,
-          };
-        })()`)) as { ok: boolean; reason?: string; selector?: string; before?: { left: number; top: number }; after?: { left: number; top: number }; moved?: boolean; atEdge?: boolean; clientWidth?: number; clientHeight?: number; scrollWidth?: number; scrollHeight?: number };
-        if (!probe?.ok) return textResult(`未找到内层滚动容器：${selector}${outcomeSuffix(scope)}`, true);
-        const base = JSON.stringify({ target: "inner-container", ...probe }) + outcomeSuffix(scope);
-        return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
-      }
-      await h.scoped(sessionId, ref, scope, execution, () => page.mouse.wheel(dx, dy));
-      const base = `已滚动 ${String(args.direction ?? "down")} ${amount}px` + outcomeSuffix(scope);
-      return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
+      const scope = h.beginActionScope(sessionId, ref, page, "scroll", isIncludeSnapshotRequested(args.includeSnapshot));
+      return runScrollPageTool(
+        {
+          scoped: (act) => h.scoped(sessionId, ref, scope, execution, act),
+          outcomeSuffix: () => outcomeSuffix(scope),
+          maybeAppendSnapshot: (base, a) => h.maybeAppendSnapshot(ref, scope.activePage, base, a),
+        },
+        page,
+        args,
+      );
     }
     case "go_back":
     case "go_forward": {
@@ -758,6 +770,7 @@ async function runBrowserToolBodyDispatch(
       );
     }
     case "reload": {
+      const waitUntil = parseNavWaitUntil(args.waitUntil);
       const scope = h.beginActionScope(
         sessionId,
         ref,
@@ -780,13 +793,19 @@ async function runBrowserToolBodyDispatch(
             ref,
             page,
             { ignoreCache },
-            () => page.reload({ waitUntil: "domcontentloaded", timeout }),
+            () => reloadResolvingLostLifecycle(page, timeout, waitUntil ?? "domcontentloaded"),
           ),
         { skipWait: () => true },
       );
-      await settleDomQuiet(page);
+      if (waitUntil !== "commit" && waitUntil !== "domcontentloaded") {
+        await settleDomQuiet(page);
+      }
       h.applyBuiltinBackgroundViewport(sessionId, ref, page);
-      await h.refreshPageInfo(ref, page);
+      if (waitUntil === "commit") {
+        await withTimeout(h.refreshPageInfo(ref, page), 250, "refresh title").catch(() => undefined);
+      } else {
+        await h.refreshPageInfo(ref, page);
+      }
       return textResult(
         actionConfirmationText(
           `已刷新 ${page.url()}（${ref.pageTitle ?? ""}）`,
@@ -848,7 +867,13 @@ async function runBrowserToolBodyDispatch(
           width,
           height,
           appliedTo,
-          ...(builtinMeta ? { visible: builtinMeta.active } : {}),
+          ...(builtinMeta
+            ? {
+                visible:
+                  builtinMeta.visible ??
+                  (builtinMeta.active && isBuiltinHost(h.host) && h.host.agentViewReady(sessionId)),
+              }
+            : {}),
           ...(probed
             ? {
                 env: {
@@ -961,7 +986,7 @@ async function runBrowserToolBodyDispatch(
     case "click_at": {
       const selector = typeof args.selector === "string" && args.selector ? args.selector : undefined;
       const dblClick = args.dblClick === true;
-      const scope = h.beginActionScope(sessionId, ref, page, "clickAt", args.includeSnapshot === true);
+      const scope = h.beginActionScope(sessionId, ref, page, "clickAt", isIncludeSnapshotRequested(args.includeSnapshot));
       const clickPoint = (x: number, y: number): Promise<void> =>
         dblClick ? page.mouse.dblclick(x, y) : page.mouse.click(x, y);
       if (selector) {
@@ -1050,13 +1075,13 @@ async function runBrowserToolBodyDispatch(
     case "press_key": {
       const keys = String(args.keys ?? "");
       if (!keys) return textResult("press_key 需要 keys 参数", true);
-      const scope = h.beginActionScope(sessionId, ref, page, "pressKey", args.includeSnapshot === true);
+      const scope = h.beginActionScope(sessionId, ref, page, "pressKey", isIncludeSnapshotRequested(args.includeSnapshot));
       await h.scoped(sessionId, ref, scope, execution, () => page.keyboard.press(keys));
       return textResult(truncate(`已按键 ${keys}` + outcomeSuffix(scope), BUDGET.confirmMaxChars));
     }
     case "scroll_to_text": {
       const text = String(args.text ?? "");
-      const scope = h.beginActionScope(sessionId, ref, page, "scroll", args.includeSnapshot === true);
+      const scope = h.beginActionScope(sessionId, ref, page, "scroll", isIncludeSnapshotRequested(args.includeSnapshot));
       try {
         await h.scoped(sessionId, ref, scope, execution, () =>
           page.getByText(text, { exact: false }).first().scrollIntoViewIfNeeded({ timeout: 10_000 }),
@@ -1076,6 +1101,7 @@ async function runBrowserToolBodyDispatch(
           decodeImage: h.visualCodec.decodeImage,
           encodePng: h.visualCodec.encodePng,
           admitReadPath: (sid, candidate) => h.admitSavePath!(sid, candidate),
+          cdpSession: (r, p) => h.cdpSession(r, p),
           maxInlineChars: BUDGET.screenshotDataUrlMaxChars,
         },
         sessionId,
@@ -1109,7 +1135,7 @@ async function runBrowserToolBodyDispatch(
         ref,
         page,
         "evaluate",
-        args.includeSnapshot === true,
+        isIncludeSnapshotRequested(args.includeSnapshot),
         true,
         true,
         dialogOpts,
@@ -1151,8 +1177,18 @@ async function runBrowserToolBodyDispatch(
           }),
         { skipWait: () => actionTimedOut },
       );
-      const navTriggered =
+      let navTriggered =
         scope.outcome.navigated || scope.activePage.url() !== beforeUrl;
+      if (
+        destroyedErr !== undefined &&
+        !navTriggered &&
+        !scope.outcome.pageClosed &&
+        !scope.activePage.isClosed()
+      ) {
+        navTriggered =
+          args.allowNavigation === true ||
+          (await waitForLateEvalNavigation(scope.activePage, beforeUrl, 200));
+      }
       if (destroyedErr !== undefined && !navTriggered) {
         throw destroyedErr;
       }
@@ -1181,11 +1217,17 @@ async function runBrowserToolBodyDispatch(
       }
       const normalized = args.mode === "dom-probe" ? redactDomProbeResult(value) : value;
       const text = typeof normalized === "string" ? normalized : JSON.stringify(normalized ?? null);
+      const formatted = formatEvalResultText(
+        sessionId,
+        text,
+        args.mode === "dom-probe",
+        outcomeSuffix(scope),
+      );
       return textResult(
         await h.maybeAppendSnapshot(
           ref,
           scope.activePage,
-          truncate(text, BUDGET.evalResultMaxChars) + outcomeSuffix(scope),
+          formatted,
           args,
         ),
       );
@@ -1218,17 +1260,34 @@ async function runBrowserToolBodyDispatch(
     case "list_mocks":
     case "clear_mocks":
     case "set_mock_enabled":
-      return runMockTool(sessionId, ref, page, def.name, args, () =>
-        !stale() && h.pages.get(sessionId) === ref,
+      return runMockTool(
+        sessionId,
+        ref,
+        page,
+        def.name,
+        args,
+        () => !stale() && h.pages.get(sessionId) === ref,
+        createMockBodyPathReader(h.admitSavePath ? (p) => h.admitSavePath!(sessionId, p) : undefined),
       );
     case "screencast_start":
       return runScreencastStart(h, sessionId, ref, page, args, uploadRealPath);
-    case "performance_start_trace":
+    case "performance_start_trace": {
+      const host = h.host;
+      const builtinTracing =
+        isBuiltinHost(host) && host.startBuiltinTrace && host.stopBuiltinTrace && host.cancelBuiltinTrace
+          ? {
+              start: (sid: string, cats: readonly string[]) => host.startBuiltinTrace!(sid, cats),
+              stop: (sid: string, opts?: { maxEvents?: number; keepRawJson?: boolean }) =>
+                host.stopBuiltinTrace!(sid, opts),
+              cancel: (sid: string) => host.cancelBuiltinTrace!(sid),
+            }
+          : undefined;
       return runPerformanceStartTrace(
         {
           cdpSession: (r, p) => h.cdpSession(r, p),
           refreshPageInfo: (r, p) => h.refreshPageInfo(r, p),
           spill: sessionSpill(h, sessionId),
+          ...(builtinTracing ? { builtinTracing } : {}),
         },
         sessionId,
         ref,
@@ -1236,8 +1295,11 @@ async function runBrowserToolBodyDispatch(
         args,
         TOOL_TIMEOUT_MS,
       );
+    }
     case "audit_page":
       return h.runAuditPage(sessionId, ref, page, args);
+    case "verify_page":
+      return h.runVerifyPage(sessionId, ref, page, args);
     case "get_issues":
       return runGetIssuesTool(
         (r, p) => h.cdpSession(r, p),

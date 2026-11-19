@@ -18,7 +18,7 @@ function makeJobs() {
   const backfillSubagentResults = vi.fn();
   const jobs = new OmpBackgroundJobs({
     bgLedger,
-    ingest: (f) => kernel.ingest(f),
+    emitFrame: (f) => kernel.applyIntent(f),
     getSpawnGen: () => 2,
     getToolTitle: () => 'Read agent://SubA',
     findViewByEngineId: () => undefined,

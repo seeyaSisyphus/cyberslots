@@ -27,7 +27,8 @@ import {
   type WireDecodeResult,
 } from '../ir';
 import type { buildToolContent } from '../toolCard';
-import { isRecord, str } from './antigravityProtocol';
+import { str } from './antigravityProtocol';
+import { agyRecord } from './dialect/wireParse';
 import { ANTIGRAVITY_ACP_METHOD_CATALOG, ANTIGRAVITY_SESSION_UPDATE_CATALOG } from './dialect';
 import { buildAntigravityToolPatch, type ToolPatchInput, type ToolPatchResult } from './antigravityToolPatch';
 import { buildAntigravityTurnEnd, type AntigravityTurnEndInput } from './antigravityTurnEnd';
@@ -52,6 +53,7 @@ export function decodeAntigravityToolFrame(input: {
   hasExisting?: boolean;
   rawInput?: Json;
   existingTitle?: string;
+  existingToolName?: string;
   existingToolKind?: CanonicalToolUpsertFrame['toolKind'];
   extraContent?: ToolContentInput;
   forcedStatus?: ToolCallStatus;
@@ -63,6 +65,7 @@ export function decodeAntigravityToolFrame(input: {
     update: input.update,
     isUpdate: input.isUpdate,
     ...(input.hasExisting === undefined ? {} : { hasExisting: input.hasExisting }),
+    ...(input.existingToolName === undefined ? {} : { existingToolName: input.existingToolName }),
     ...(input.rawInput === undefined ? {} : { rawInput: input.rawInput }),
     ...(input.extraContent === undefined ? {} : { extraContent: input.extraContent }),
     ...(input.subagentOf === undefined ? {} : { subagentOf: input.subagentOf }),
@@ -172,7 +175,7 @@ export function decodeAntigravitySessionUpdateFrames(
     onToolCall: (frame, isUpdate) => {
       const id = str(frame.toolCallId);
       if (!id) return;
-      const rawInput = isRecord(frame.rawInput) ? frame.rawInput : undefined;
+      const rawInput = agyRecord(frame.rawInput);
       const decoded = decodeAntigravityToolFrame({
         turnId,
         id,
@@ -208,34 +211,37 @@ export function decodeAntigravitySessionUpdateFrames(
  * 顶层 Antigravity wire.jsonl 信封解码器（ACP RPC `session/update`、`session/request_permission`、`session/prompt` result -> CanonicalFrame[]）。
  */
 export function decodeAntigravityWireEnvelope(
-  rawEnvelope: unknown,
+  rawEnvelopeInput: unknown,
   ctx: { turnId?: number } = {},
 ): CanonicalFrame[] {
-  if (!isRecord(rawEnvelope)) return [];
+  const rawEnvelope = agyRecord(rawEnvelopeInput);
+  if (!rawEnvelope) return [];
   const msg =
-    rawEnvelope.channel === 'proc' && rawEnvelope.direction === 'in' && isRecord(rawEnvelope.payload)
-      ? rawEnvelope.payload
+    rawEnvelope.channel === 'proc' && rawEnvelope.direction === 'in'
+      ? (agyRecord(rawEnvelope.payload) ?? rawEnvelope)
       : rawEnvelope;
-  if (!isRecord(msg)) return [];
+  if (!agyRecord(msg)) return [];
 
   const turnId = ctx.turnId ?? 1;
   const method = str(msg.method);
+  const msgParams = agyRecord(msg.params);
 
-  if (method === 'session/update' && isRecord(msg.params)) {
-    const update = isRecord(msg.params.update) ? msg.params.update : undefined;
+  if (method === 'session/update' && msgParams) {
+    const update = agyRecord(msgParams.update);
     if (!update) return [];
     const kind = acpSessionUpdateKind(update);
     if (!kind) return [];
     return decodeAntigravitySessionUpdateFrames(update, turnId);
   }
 
-  if (method === 'session/request_permission' && isRecord(msg.params)) {
-    const toolCall = isRecord(msg.params.toolCall) ? msg.params.toolCall : {};
+  if (method === 'session/request_permission' && msgParams) {
+    const toolCall = agyRecord(msgParams.toolCall) ?? {};
     const requestId = str(toolCall.toolCallId) ?? 'permission-1';
     const title = str(toolCall.title) ?? str(toolCall.name) ?? 'Permission required';
-    const rawOpts = Array.isArray(msg.params.options) ? msg.params.options : [];
+    const rawOpts = Array.isArray(msgParams.options) ? msgParams.options : [];
     const options: PermissionOptionView[] = rawOpts
-      .filter((o): o is Json => isRecord(o))
+      .map((o) => agyRecord(o))
+      .filter((o): o is Json => o !== undefined)
       .map((o) => ({
         optionId: str(o.optionId) ?? str(o.id) ?? '',
         name: str(o.name) ?? str(o.label) ?? '',
@@ -253,8 +259,9 @@ export function decodeAntigravityWireEnvelope(
     ];
   }
 
-  if (isRecord(msg.result) && typeof msg.result.stopReason === 'string') {
-    const rawUsage = isRecord(msg.result.usage) ? msg.result.usage : undefined;
+  const msgResult = agyRecord(msg.result);
+  if (msgResult && typeof msgResult.stopReason === 'string') {
+    const rawUsage = agyRecord(msgResult.usage);
     const usage: UsageInfo | undefined = rawUsage
       ? {
           inputTokens: Number(rawUsage.inputTokens ?? 0),
@@ -267,7 +274,7 @@ export function decodeAntigravityWireEnvelope(
       {
         kind: 'turn.ended',
         turnId,
-        stopReason: msg.result.stopReason || 'end_turn',
+        stopReason: msgResult.stopReason || 'end_turn',
         ...(usage === undefined ? {} : { usage }),
       },
     ];
@@ -300,32 +307,35 @@ function decodeAntigravitySessionUpdateResult(
 }
 
 function decodeSingleAntigravityEnvelopeResult(
-  rawEnvelope: unknown,
+  rawEnvelopeInput: unknown,
   ctx: AntigravityWireDecodeContext = {},
 ): WireDecodeResult {
-  if (!isRecord(rawEnvelope)) {
+  const rawEnvelope = agyRecord(rawEnvelopeInput);
+  if (!rawEnvelope) {
     return decodeResult([], [
-      { kind: 'parse-fail', engine: 'antigravity', detail: 'invalid-antigravity-wire-envelope', raw: rawEnvelope, severity: 'error' },
+      { kind: 'parse-fail', engine: 'antigravity', detail: 'invalid-antigravity-wire-envelope', raw: rawEnvelopeInput, severity: 'error' },
     ]);
   }
+  const envelopePayload = agyRecord(rawEnvelope.payload);
   if (typeof rawEnvelope.channel === 'string' && 'payload' in rawEnvelope) {
     if (rawEnvelope.channel !== 'proc' || rawEnvelope.direction !== 'in') return decodeResult([]);
-    if (!isRecord(rawEnvelope.payload)) {
+    if (!envelopePayload) {
       return decodeResult([], [
         { kind: 'parse-fail', engine: 'antigravity', detail: 'invalid-antigravity-wire-envelope', raw: rawEnvelope, severity: 'error' },
       ]);
     }
   }
   const msg =
-    rawEnvelope.channel === 'proc' && rawEnvelope.direction === 'in' && isRecord(rawEnvelope.payload)
-      ? rawEnvelope.payload
+    rawEnvelope.channel === 'proc' && rawEnvelope.direction === 'in' && envelopePayload
+      ? envelopePayload
       : rawEnvelope;
   const turnId = ctx.turnId ?? 1;
   const emitSafeIgnoreIssue = ctx.emitSafeIgnoreIssue ?? true;
   const method = str(msg.method);
+  const msgParams = agyRecord(msg.params);
 
-  if (method === 'session/update' && isRecord(msg.params)) {
-    const update = isRecord(msg.params.update) ? msg.params.update : undefined;
+  if (method === 'session/update' && msgParams) {
+    const update = agyRecord(msgParams.update);
     if (!update) {
       return decodeResult([], [
         { kind: 'parse-fail', engine: 'antigravity', detail: 'session/update without update', raw: msg, severity: 'error' },

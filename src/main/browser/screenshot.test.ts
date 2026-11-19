@@ -190,4 +190,54 @@ describe("BrowserScreenshot", () => {
       captureBeyondViewport: true,
     });
   });
+
+  it("BVT #1/#14：builtin 后台页强制走 CDP fromSurface:false 且回传 surface=offscreen；clip 截图建立 shotClipMap 供 pointerCoordsImpl 精确反算", async () => {
+    const { pointerCoordsImpl } = await import("./browserDomTools");
+    const page = new FakePage("builtin-bg", { url: "https://spa.example/ui/" }) as unknown as Page;
+    const pageShotSpy = vi.fn(async () => Buffer.from("host-desktop"));
+    (page as unknown as { screenshot: unknown }).screenshot = pageShotSpy;
+    const cdpParams: Array<Record<string, unknown>> = [];
+    const cdpSend = vi.fn(async (_method: string, params: Record<string, unknown>) => {
+      cdpParams.push(params);
+      return { data: Buffer.from("target-offscreen").toString("base64") };
+    });
+    const bucket = ref(page);
+    bucket.origin = "builtin";
+    bucket.builtinPageMeta.set(page, {
+      targetId: "builtin-bg",
+      tabId: "tab-agent",
+      epoch: 1,
+      url: "https://spa.example/ui/",
+      title: "SPA",
+      owner: "agent",
+      active: false,
+      visible: false,
+    });
+    const host: ScreenshotHost = {
+      getPageCdp: vi.fn(async () => ({ send: cdpSend }) as never),
+      readImageSize: () => ({ width: 600, height: 300 }),
+      isCurrent: () => true,
+    };
+    const shot = new BrowserScreenshot(host);
+    const hiddenImg = await shot.captureImage(bucket, page);
+    expect(pageShotSpy).not.toHaveBeenCalled();
+    expect(hiddenImg.surface).toBe("offscreen");
+    expect(bucket.lastScreenshotSurface).toBe("offscreen");
+    expect(cdpParams[0]?.fromSurface).toBe(false);
+
+    // clip 截图：shotScale 保持 undefined，但 shotClipMap 可把截图内 (100, 50) 反算到 CSS (120 + 50, 240 + 25) = (170, 265)
+    await shot.captureImage(bucket, page, {
+      clip: { x: 120, y: 240, width: 300, height: 150 },
+    });
+    expect(bucket.shotScale).toBeUndefined();
+    expect(bucket.shotClipMap).toEqual({
+      shotW: 600,
+      shotH: 300,
+      originX: 120,
+      originY: 240,
+      cssW: 300,
+      cssH: 150,
+    });
+    expect(pointerCoordsImpl(bucket, { x: 100, y: 50 })).toEqual({ x: 170, y: 265 });
+  });
 });

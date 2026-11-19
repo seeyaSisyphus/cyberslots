@@ -8,11 +8,13 @@
  * 状态机按 precheck 数据驱动（逐仓条目行 + 汇总按钮区）：
  *   loading → 冲突解决中（mergeInProgress）→ 脏阻断（dirty）→ 无新增提交（nothingToMerge）
  *   → 硬阻断（baseMissing/branchSwitched/checkoutMissing）→ 可合流（mergeable）。
+ * 合流成功（finalize ok）→ 成功态定格 600ms 后自动关闭，结果文案移交全局 Toast
+ * （与移动端 WorktreeMergeSheet 同口径，不需要用户二次点击「完成」）。
  * dirty 态带提交标题输入框 → 编辑类弹窗：主面板禁 click-outside（Esc/关闭钮仍可关）；
  * 嵌套的中止确认框是纯按钮选择，保留 click-outside 关闭。
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, GitBranch, GitMerge, Info, TriangleAlert, X } from 'lucide-react';
 
 import type { WorktreeMergePrecheckEntry } from '@shared/ipc';
@@ -23,6 +25,7 @@ import { useChatStore } from '../store/chatStore';
 import { isLastWorktreeRef } from '../workspaceContext';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
+import { showToast } from '../store/toastStore';
 import { BrandHero, BrandSpinner } from './brand';
 import DialogFrame, { COLUMN_DIALOG_WIDTH } from './DialogFrame';
 import { Tip } from './Tip';
@@ -140,6 +143,23 @@ export default function WorktreeMergePanel(): JSX.Element | null {
   const [titleHovered, setTitleHovered] = useState(false);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const confirmAbortRef = useRef(false);
+  /** 合流成功的自动离场定时器（600ms 定格，与移动端 WorktreeMergeSheet 同口径）。 */
+  const autoCloseTimer = useRef<number | null>(null);
+
+  /** 取消尚未触发的成功自动离场：关面板/换会话/重开时旧的定时器不得关掉新目标。 */
+  const clearAutoClose = useCallback((): void => {
+    if (autoCloseTimer.current !== null) {
+      window.clearTimeout(autoCloseTimer.current);
+      autoCloseTimer.current = null;
+    }
+  }, []);
+
+  // 卸载时清理定时器（组件常挂载，测试或热重载下会真正卸载）。
+  useEffect(() => () => clearAutoClose(), [clearAutoClose]);
+
+  useEffect(() => {
+    clearAutoClose();
+  }, [sessionId, clearAutoClose]);
 
   // 目标会话已从列表消失（删除等）→ 关面板（deleteSession 也会清，双保险）。
   useEffect(() => {
@@ -237,6 +257,16 @@ export default function WorktreeMergePanel(): JSX.Element | null {
                 : 'worktree ai prompt dispatch failed';
       rlog.error('chat', tag, { sessionId: sid }, err);
     },
+    onFinalizeSuccess: (sid, r) => {
+      clearAutoClose();
+      const message = r.returned ? t('worktreeMergeSuccessReturned') : t('worktreeMergeSuccessKept');
+      autoCloseTimer.current = window.setTimeout(() => {
+        autoCloseTimer.current = null;
+        if (useChatStore.getState().worktreeMergeSessionId !== sid) return;
+        showToast({ message, kind: 'success' });
+        useChatStore.getState().closeWorktreeMerge();
+      }, 600);
+    },
     onAfterMutate: () => {
       void useChatStore.getState().refreshWorktreePending();
       useChatStore.getState().bumpWorktreeDirty();
@@ -254,6 +284,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
 
   const close = (): void => {
     if (confirmAbortRef.current) return; // 嵌套确认框的 Esc/backdrop 已由它自己消费
+    clearAutoClose();
     useChatStore.getState().closeWorktreeMerge();
   };
 
@@ -497,7 +528,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
                 <Check size={13} className="shrink-0 self-center text-ok" />
                 <span className="min-w-0 flex-1 truncate text-ui leading-[20px] text-ink">
                   {t('worktreeMergeCommitted', { title: commitOutcome.title })}
-                  <span className="text-ink-faint">（{commitOutcome.hashes}）</span>
+                  <span className="text-ink-faint">{t('punctParenOpen')}{commitOutcome.hashes}{t('punctParenClose')}</span>
                 </span>
               </div>
             )}

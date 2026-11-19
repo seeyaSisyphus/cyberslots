@@ -66,14 +66,22 @@ import type { OmpBackgroundJobs } from './ompBackgroundJobs';
 import type { OmpControlPlane } from './ompControlPlane';
 import type { OmpSubagentBatch } from './ompSubagentBatch';
 import type { OmpSubagentCoordinator } from './ompSubagentCoordinator';
-import { decodeOmpToolCardPayload } from './ompWireDecoder';
+import { decodeOmpToolCardPayload, isOmpCustomMessageEndFrame } from './ompWireDecoder';
+import {
+  extractOmpArgsFields,
+  extractOmpAssistantDelta,
+  extractOmpDetailsJobs,
+  extractOmpErrorFields,
+  extractOmpMessageFields,
+  extractOmpNarrationTexts,
+  extractOmpUsageFields,
+} from './dialect/wireParse';
 import {
   type ActiveTurn,
   CONTROL_REQUEST_TIMEOUT_MS,
   GENERATION_FAILED_RE,
   type TurnFailure,
   asyncJobOf,
-  isRecord,
   num,
   parseTaskResultEnvelopes,
   resolvedToolLocationsFor,
@@ -115,6 +123,9 @@ export interface OmpTurnLifecycleHost {
   ) => void;
   refreshContextUsage: (origin: undefined) => Promise<number | undefined>;
   notifySteerBoundary?: () => void;
+  isManualCompactInFlight?: () => boolean;
+  settlement?: TurnSettlementController;
+  retryKernel?: RetryKernelController;
   turnSettlement?: TurnSettlementKernelProfile;
   retry?: RetryKernelProfile;
 }
@@ -162,17 +173,21 @@ export class OmpTurnLifecycle {
   }
 
   constructor(private readonly host: OmpTurnLifecycleHost) {
-    this.turnSettlement = new TurnSettlementController(
-      host.turnSettlement ?? DEFAULT_OMP_TURN_SETTLEMENT_PROFILE,
-      host.kernel,
-    );
-    this.retryKernel = new RetryKernelController(
-      host.retry ?? DEFAULT_OMP_RETRY_PROFILE,
-      host.kernel,
-    );
+    this.turnSettlement =
+      host.settlement ??
+      new TurnSettlementController(
+        host.turnSettlement ?? DEFAULT_OMP_TURN_SETTLEMENT_PROFILE,
+        host.kernel,
+      );
+    this.retryKernel =
+      host.retryKernel ??
+      new RetryKernelController(
+        host.retry ?? DEFAULT_OMP_RETRY_PROFILE,
+        host.kernel,
+      );
     this.toolPlaceholders = new OmpToolPlaceholderFilter({
       emit: (event) =>
-        this.host.kernel.ingest({
+        this.host.kernel.applyIntent({
           kind: event.type,
           turnId: event.turnId,
           text: event.text,
@@ -182,8 +197,16 @@ export class OmpTurnLifecycle {
     });
   }
 
-  dropLateAfterSettle(type: string): boolean {
+  dropLateAfterSettle(type: string, frame?: OmpFrame): boolean {
     if (!this.promptSettled || this.activeTurn !== undefined) return false;
+    if (
+      type === 'message_end' &&
+      (isOmpCustomMessageEndFrame(frame) ||
+        !this.sessionSettled ||
+        this.host.bgLedger.alive > 0)
+    ) {
+      return false;
+    }
     ompAudit('protocol-mismatch', 'frame-after-settle', { frameType: type });
     return true;
   }
@@ -222,7 +245,7 @@ export class OmpTurnLifecycle {
   }
 
   openTurn(host: boolean, promptId?: string): number {
-    this.host.turnUsage.reset();
+    this.promptSettled = false;
     this.turnTextBuffer = '';
     this.turnTextTail = '';
     this.turnTextSinceTool = '';
@@ -250,15 +273,16 @@ export class OmpTurnLifecycle {
       });
       id = this.turnSettlement.turnId;
     }
+    this.host.turnUsage.openTurn(id);
     this.host.turnWatchdog.arm();
     return id;
   }
 
   onMessageFrame(frame: OmpFrame): void {
-    const event = isRecord(frame.assistantMessageEvent) ? frame.assistantMessageEvent : undefined;
+    const event = extractOmpAssistantDelta(frame);
     if (!event) return;
-    const eventType = str(event.type);
-    const delta = str(event.delta);
+    const eventType = event.type;
+    const delta = event.delta;
     if (delta === undefined) return;
     const turn = this.ensureTurn(false);
     const messageId = str(frame.messageId);
@@ -267,7 +291,7 @@ export class OmpTurnLifecycle {
   }
 
   onMessageEnd(frame: OmpFrame): void {
-    const message = isRecord(frame.message) ? frame.message : undefined;
+    const message = extractOmpMessageFields(frame);
     if (!message) return;
     if (message.role === 'custom') {
       this.onCustomMessage(message);
@@ -302,7 +326,7 @@ export class OmpTurnLifecycle {
     const turn = this.ensureTurn(false);
     this.host.turnWatchdog.holdTool(toolCallId);
     const toolName = str(frame.toolName) ?? '';
-    const args = isRecord(frame.args) ? frame.args : undefined;
+    const args = extractOmpArgsFields(frame);
     const intent = str(frame.intent);
     const content = buildToolContent(toolCardContentFor(toolName, args, intent) ?? {});
     if (toolName === 'task') {
@@ -401,7 +425,7 @@ export class OmpTurnLifecycle {
   }
 
   onTurnEnd(frame: OmpFrame): void {
-    const message = isRecord(frame.message) ? frame.message : undefined;
+    const message = extractOmpMessageFields(frame);
     if (!message || message.role !== 'assistant') return;
     const duration = num(message.duration);
     if (duration !== undefined) this.turnDurationObservedMs = duration;
@@ -425,7 +449,7 @@ export class OmpTurnLifecycle {
     }
     if (!turn) return;
     const status = str(frame.status) ?? 'completed';
-    const error = isRecord(frame.error) ? frame.error : undefined;
+    const error = extractOmpErrorFields(frame);
     if (status === 'error' || error) {
       const message = (error ? str(error.message) : undefined) ?? this.turnFailure?.message ?? L('回合失败', 'Turn failed');
       const retryable = error && typeof error.retryable === 'boolean' ? error.retryable : undefined;
@@ -440,6 +464,7 @@ export class OmpTurnLifecycle {
   }
 
   onSessionSettled(): void {
+    if (this.host.isManualCompactInFlight?.()) return;
     this.sessionSettled = true;
     this.host.background.settleBackgroundJobs();
     this.host.background.settleLostBackgroundTasks();
@@ -518,7 +543,7 @@ export class OmpTurnLifecycle {
 
   settleTurn(
     stopReason: string,
-    extra: { backgroundPending?: boolean; backgroundKind?: 'compact' | 'goal-idle' | 'task'; showStats?: boolean },
+    extra: { backgroundPending?: boolean; backgroundKind?: 'compact' | 'goal-idle' | 'task'; showStats?: boolean; emitIdle?: boolean },
   ): void {
     const turn = this.activeTurn;
     if (!turn) return;
@@ -542,7 +567,7 @@ export class OmpTurnLifecycle {
     this.host.controlPlane.settleOpenQuestions(settleReason);
     this.settleEngineRetry(finalStop);
     this.currentMessageId = undefined;
-    const usage = this.finishUsage();
+    const usage = this.finishUsage(turn.id);
     const durationMs = Date.now() - turn.startedAt;
     const bgPending = extra.backgroundPending || this.host.bgLedger.hasPending();
     this.activeBackgroundPending = false;
@@ -556,6 +581,7 @@ export class OmpTurnLifecycle {
       ...(this.turnDurationObservedMs !== undefined ? { apiDurationMs: this.turnDurationObservedMs } : {}),
       ...(bgPending ? { backgroundPending: true } : {}),
       ...(extra.backgroundKind !== undefined ? { backgroundKind: extra.backgroundKind } : {}),
+      ...(extra.emitIdle !== undefined ? { emitIdle: extra.emitIdle } : {}),
       showStats: extra.showStats === true,
     });
     const pending = this.pendingPrompt;
@@ -566,12 +592,12 @@ export class OmpTurnLifecycle {
     void this.host.refreshContextUsage(undefined);
   }
 
-  finishUsage(): UsageInfo | undefined {
+  finishUsage(turnId?: number): UsageInfo | undefined {
     this.host.batch.harvestSubagentUsage();
     const used = this.host.getLastUsageUsed();
     const max = this.host.getEffectiveContextWindow();
     this.host.turnUsage.setContext(used !== undefined || max !== undefined ? { used, max } : undefined);
-    return this.host.turnUsage.finish();
+    return turnId !== undefined ? this.host.turnUsage.finishTurn(turnId) : this.host.turnUsage.finish();
   }
 
   dispose(): void {
@@ -588,14 +614,8 @@ export class OmpTurnLifecycle {
   }
 
   private promoteNarration(turnId: number, messageId: string | undefined, message: Record<string, unknown>): void {
-    const content = message.content;
-    if (!Array.isArray(content)) return;
-    for (let i = content.length - 1; i >= 0; i--) {
-      const block = content[i];
-      if (!isRecord(block) || block.type !== 'thinking' || block.narration !== true) continue;
-      const text = str(block.thinking);
-      if (text === undefined) continue;
-      this.host.kernel.ingest({
+    for (const text of extractOmpNarrationTexts(message)) {
+      this.host.kernel.applyIntent({
         kind: 'thinking.promote',
         turnId,
         text,
@@ -654,25 +674,18 @@ export class OmpTurnLifecycle {
       this.host.background.settleBackgroundJob(this.host.background.asyncTaskId(r.id), 'task');
     }
     this.host.batch.applyJobSnapshots(message);
-    const details = isRecord(message.details) ? message.details : undefined;
-    if (details && Array.isArray(details.jobs)) {
-      for (const job of details.jobs) {
-        if (isRecord(job)) {
-          const jobId = str(job.jobId) ?? str(job.id);
-          if (jobId && !this.host.batch.findViewByEngineId(jobId)) {
-            const type = str(job.type);
-            this.host.background.settleBackgroundJob(this.host.background.asyncTaskId(jobId), type);
-            const evidence = resultById.get(jobId)?.status ?? str(job.status);
-            if (evidence !== undefined) this.host.background.settleAsyncBackgroundTask(jobId, evidence);
-          }
-        }
+    for (const job of extractOmpDetailsJobs(message).jobs) {
+      if (!this.host.batch.findViewByEngineId(job.id)) {
+        this.host.background.settleBackgroundJob(this.host.background.asyncTaskId(job.id), job.type);
+        const evidence = resultById.get(job.id)?.status ?? job.status;
+        if (evidence !== undefined) this.host.background.settleAsyncBackgroundTask(job.id, evidence);
       }
     }
     this.host.batch.harvestSubagentUsage();
   }
 
   private accountUsage(message: Record<string, unknown>): void {
-    const usage = isRecord(message.usage) ? message.usage : undefined;
+    const usage = extractOmpUsageFields(message);
     if (!usage) return;
     const provider = str(message.provider);
     const model = str(message.model);
@@ -684,7 +697,7 @@ export class OmpTurnLifecycle {
         cacheWrite: num(usage.cacheWrite),
         output: num(usage.output),
       },
-      { calls: 1, ...(modelKey ? { model: modelKey } : {}) },
+      { calls: 1, ...(modelKey ? { model: modelKey } : {}), ...(this.activeTurn ? { turnId: this.activeTurn.id } : {}) },
     );
   }
 
@@ -710,7 +723,7 @@ export class OmpTurnLifecycle {
     extra: { title?: string; status?: ToolCallStatus; content?: ToolCallContent; locations?: readonly string[] },
   ): void {
     if (this.host.batch.batchTaskParents.has(toolCallId)) return;
-    this.host.kernel.ingest(
+    this.host.kernel.applyIntent(
       decodeOmpToolCardPayload({
         turnId,
         toolCallId,

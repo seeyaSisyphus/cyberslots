@@ -6,6 +6,7 @@
  */
 
 import { advanceEnvelopeCursor, type EnvelopeCursor } from '@shared/envelopeSequence';
+import { mergeRemoteRuntimeView } from '@shared/remoteRuntimePatch';
 
 import type { SessionRuntimeView } from '../rpc/protocol';
 
@@ -41,8 +42,7 @@ export function foldMobileRuntimePush(
   // `partial`（会话销毁时的 retry 清除帧）只是**半帧**：整帧替换会把该会话
   // 缓存的 models / usage 抹空，直到下次懒唤醒才有完整投影。半帧一律合并，
   // 完整投影仍整帧替换（保持既有的「缺键即清空」语义）。
-  const base = payload.partial === true ? { ...(prevView ?? ({} as SessionRuntimeView)), ...view } : view;
-  const normalized = base.retry === null ? (({ retry: _dropped, ...rest }) => rest)(base) : base;
+  const normalized = mergeRemoteRuntimeView(prevView, view, payload.partial === true);
   const merged: SessionRuntimeView =
     producerEpoch !== undefined && runtimeSeq !== undefined
       ? { ...normalized, producerEpoch, runtimeSeq }
@@ -95,4 +95,26 @@ export function foldMobileUsagePush(
     ...(producerEpoch !== undefined && runtimeSeq !== undefined ? { producerEpoch, runtimeSeq } : {}),
   };
   return { sessionId: sid, merged };
+}
+
+/** undo 回退时清除单会话的 Swarm 投影，避免旧成员/消息板状态残留。 */
+export function clearRuntimeSwarmOnUndo(
+  runtimeBySession: Record<string, SessionRuntimeView>,
+  sid: string,
+): Record<string, SessionRuntimeView> | undefined {
+  const rt = runtimeBySession[sid];
+  if (!rt) return undefined;
+  return {
+    ...runtimeBySession,
+    [sid]: { ...rt, swarmSnapshot: undefined, swarmRunning: 0 },
+  };
+}
+
+/** 判断单会话 Swarm 是否处于未初始化/清空态且仍留有隐藏签名，用于自动复位 dismiss。 */
+export function shouldClearSwarmDismiss(
+  view: SessionRuntimeView,
+  dismissed: Record<string, string | undefined>,
+  sid: string,
+): boolean {
+  return (!view.swarmSnapshot || view.swarmSnapshot.status === 'not-initialized') && sid in dismissed;
 }

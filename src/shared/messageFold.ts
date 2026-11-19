@@ -89,6 +89,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       // 两者内容一致；若不一致，后到者即用户可见的权威版本）。
       const existingIdx = messages.findIndex((m) => m.id === echoId);
       const prev = existingIdx >= 0 ? messages[existingIdx]! : undefined;
+      const raceResult = event.raceResult ?? (prev?.kind === 'user' ? prev.raceResult : undefined);
       const echo: UnifiedMessage = prev?.kind === 'user'
         ? {
             ...prev,
@@ -96,6 +97,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
             text: event.text,
             attachments: event.attachments,
             ...(event.selections?.length ? { selections: event.selections } : {}),
+            ...(raceResult ? { raceResult } : {}),
             sentAsGoal: event.sentAsGoal || prev.sentAsGoal,
           }
         : {
@@ -105,6 +107,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
             text: event.text,
             attachments: event.attachments,
             ...(event.selections?.length ? { selections: event.selections } : {}),
+            ...(raceResult ? { raceResult } : {}),
             sentAsGoal: event.sentAsGoal || undefined,
             createdAt: now,
           };
@@ -113,7 +116,8 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
         prev.turnId === echo.turnId &&
         prev.text === echo.text &&
         prev.sentAsGoal === echo.sentAsGoal &&
-        prev.selections === echo.selections
+        prev.selections === echo.selections &&
+        prev.raceResult === echo.raceResult
       ) {
         return messages;
       }

@@ -202,4 +202,28 @@ interface RemoteUserAttachment {
 - 类型检查：`npm run typecheck`（node + web 双配置）与 `scripts/hooks-guard.mjs` 零错误通过；
 - 生产打包：`npm run build:mobile` 构建成功。
 
+## 「添加文件」入口选到图片自动分流（2026-11-18 收口，契约 609）
+
+用户实测：手机端 ＋ 菜单「添加文件」（系统文件管理器）里选中一张图片 → 提示「不支持该文件类型」；同一张图点「相册图片」通道正常。**判据：功能设计遗漏**（非纯 bug）—— 手机端把附件规划成「相册图片」与「添加文件」两条互斥管道：
+
+- 「添加文件」的 `DRAFT_DOCUMENT_ACCEPT` 为防 Android 把文档选择器劫持成系统 Photo Picker，**刻意只列非媒体 MIME**（契约 468），但系统文件管理器里照样能点选图片；
+- `addDocumentFiles` 只放行 `attachmentKindFor(...) === 'document'`，图片（`.png/.jpg/.gif/.webp` 判 `'image'`，`.heic/.bmp` 等判 `null`）一律被 `attachmentTypeUnsupported` 顶掉；
+- 桌面端只有一个附件入口，内部按 `IMAGE_RE` 自动分流（`useComposerMediaAndDrafts.addFiles`），手机端漏了这一步对齐。
+
+与具体引擎无关：拦截发生在手机端入草稿阶段，任何引擎都到不了；`DRAFT_DOCUMENT_ACCEPT` 保持原样不变（改回含媒体 MIME 会重新把 Android 弹成相册，见契约 468）。
+
+### 分流实现
+
+- **共享判据 `isRoutableImageFile`（`mobile/src/services/images.ts`）**：`attachmentKindFor` 判 `'image'` → true（含安卓文件管理器返回空串 / `application/octet-stream` 时按扩展名归一的情形）；判 `'document'` → false；其余只放行可由 canvas 转码的已知图片扩展名（`heic/heif/bmp/avif/svg`）或无扩展名但声明 `image/*` 的剪贴板/相册图 —— **伪装成 `image/*` 的 `.exe` / `.zip` 一律拒收**（真正准入仍由服务端白名单与 `attachmentKindFor` 兜底）。
+- **`addDocumentFiles(..., { imageTarget })`（`mobile/src/services/attachments.ts`）**：先把可路由图片整批交 `addImageFiles`（canvas 重采样 → JPEG、引擎感知张数/体积），剩余非图片继续走原有「类型白名单 → 张数 → 单文件 / 合计体积 → 顺序读取」判据；只选了图片时直接返回，不再误报「不支持该文件类型」，也不占文档额度。
+- **五处入口同源**：主会话 ＋ 菜单与长文放大框回形针（`mobile/src/hooks/useDocumentDrafts.ts`，引擎取会话实际引擎 → `imageLimitForEngine`，`omp` 5 张 / 其余 10 张）、分支对话（`SideChatOverlay`）、赛马发起（`RaceFireSheet`，6 张 / ≤5MiB）、赛马泳道引导（`RaceLaneSheet`，按泳道引擎配额）。
+- **解码兜底收紧**：`img.onerror` 的原字节直读降级只对服务端白名单（png/jpeg/gif/webp）开放；`heic` / `bmp` 等非白名单格式在浏览器解不出 JPEG 时直接撤下并提示「该图片格式不支持」，不再把原始字节塞进草稿被主进程拒收或污染会话；临时 `blob:` 预览 URL 同帧回收。
+
+### 验证与边界
+
+- 定向 `npx vitest run mobile/src/services/images.test.ts mobile/src/services/attachments.test.ts mobile/src/pages/SessionPage.fileChips.test.tsx mobile/src/components/RaceFireSheet.attachments.test.tsx mobile/src/components/RaceLaneSheet.test.tsx` → **5 文件 86 例全绿**（含「配置 `imageTarget` 时选中图片自动分流至图片通道，不报『不支持该文件类型』且不受文档满额阻塞」「图 + 文档混选各自入桶，伪装成 `image/*` 的 `.exe` 仍被拒」）。
+- `npm run typecheck`（node / web / mobile / tests 四段 + 静态门禁链）exit 0；按契约 417 **未跑全量**。
+- **待用户实测（真机 PWA）**：① ＋ → 「添加文件」→ 在文件管理器里选一张 `.jpg/.png` → 不再提示「不支持该文件类型」，图片进缩略图栏可正常发送；② 同时选一份 `.pdf` + 一张图 → 文档进文件胶囊、图片进缩略图栏；③ 选 `.exe` / `.zip` → 仍提示「不支持该文件类型」；④ 「相册图片」通道行为不变。
+- **边界**：`DRAFT_DOCUMENT_ACCEPT` 不变，Android 上「添加文件」仍唤起系统文件管理器（不会跳相册）；iOS「文件」App 里选图同样走该分流，但其 `heic` 原图能否转码取决于浏览器 `<img>` 能否解码（解不出时按第 4 条撤下并提示，不静默发坏字节）。
+
 > [← 返回总览](../index.md)

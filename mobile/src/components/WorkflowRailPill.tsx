@@ -219,7 +219,7 @@ export default function WorkflowRailPill({
             setShowListOverview(false);
             setShowDetailSheet(true);
           }}
-          ariaLabel="查看工作流全景"
+          ariaLabel={t('workflowOverview')}
           style={{ color: 'var(--ink-faint)' }}
         >
           {/* 左侧 20px 居中图标槽：专属 Infinity 莫比乌斯环恒在（契约 49 纯净化：不叠公转星芒）。 */}
@@ -281,7 +281,7 @@ export default function WorkflowRailPill({
                   <button
                     type="button"
                     onClick={handlePrev}
-                    aria-label="上一项工作流"
+                    aria-label={t('workflowPrev')}
                     className="grid h-6 w-6 place-items-center text-ink-faint active:bg-bg-hover rounded-l-md"
                   >
                     <ChevronLeft size={13} />
@@ -292,7 +292,7 @@ export default function WorkflowRailPill({
                       haptics.impact('light');
                       setShowListOverview((v) => !v);
                     }}
-                    aria-label="查看全部工作流列表"
+                    aria-label={t('workflowAll')}
                     className="flex items-center gap-0.5 px-1.5 py-0.5 text-[11px] tabular-nums font-medium active:bg-bg-hover rounded transition"
                     style={{ color: showListOverview ? 'var(--accent)' : 'var(--ink)' }}
                   >
@@ -302,7 +302,7 @@ export default function WorkflowRailPill({
                   <button
                     type="button"
                     onClick={handleNext}
-                    aria-label="下一项工作流"
+                    aria-label={t('workflowNext')}
                     className="grid h-6 w-6 place-items-center text-ink-faint active:bg-bg-hover rounded-r-md"
                   >
                     <ChevronRight size={13} />
@@ -318,7 +318,7 @@ export default function WorkflowRailPill({
                   setShowListOverview(false);
                 }}
                 className="grid h-7 w-7 place-items-center rounded-full text-ink-faint hover:bg-bg-hover active:bg-bg-hover"
-                aria-label="关闭"
+                aria-label={t('close')}
               >
                 <X size={15} />
               </button>
@@ -329,8 +329,8 @@ export default function WorkflowRailPill({
           {showListOverview ? (
             <div className="overflow-y-auto flex-1 px-3 py-2.5 space-y-1.5">
               <div className="px-1 pb-1 text-[11px] font-medium text-ink-faint flex items-center justify-between">
-                <span>全部工作流清单 ({state.allWorkflows.length})</span>
-                <span>点击切换卡片</span>
+                <span>{t('workflowListTitle', { n: state.allWorkflows.length })}</span>
+                <span>{t('workflowTapToSwitch')}</span>
               </div>
               {state.allWorkflows.map((w, idx) => {
                 const isSelected = idx === currentIdx;
@@ -378,12 +378,12 @@ export default function WorkflowRailPill({
                         <span className="shrink-0 text-[10.5px] text-ink-faint tabular-nums">#{idx + 1}</span>
                       </div>
                       <div className="flex items-center gap-2 text-[10.5px] text-ink-faint mt-0.5 tabular-nums">
-                        <span>{w.agentsDone}/{w.agentsTotal} 成员</span>
-                        {w.phaseCount > 0 && <span>· {w.phaseCount} 阶段</span>}
+                        <span>{t('workflowMembers', { done: w.agentsDone, total: w.agentsTotal })}</span>
+                        {w.phaseCount > 0 && <span>· {t('workflowPhasesShort', { n: w.phaseCount })}</span>}
                       </div>
                     </div>
                     {isSelected ? (
-                      <span className="text-[11px] font-medium text-accent">当前</span>
+                      <span className="text-[11px] font-medium text-accent">{t('current')}</span>
                     ) : (
                       <ChevronRight size={13} className="text-ink-faint" />
                     )}

@@ -34,7 +34,7 @@ export interface BackgroundCommandMeta {
 
 export interface AntigravityBackgroundCommandTrackerDeps {
   readonly background: BackgroundLedger;
-  readonly ingest: CanonicalFrameSink;
+  readonly emitFrame: CanonicalFrameSink;
   readonly upsertTool: (
     update: Record<string, unknown>,
     isUpdate: boolean,
@@ -210,7 +210,7 @@ export class AntigravityBackgroundCommandTracker {
 
   /** 清空当前世代全部后台命令索引与宿主明细视图。 */
   clear(): void {
-    if (this.detailIds.size > 0) this.deps.ingest({ kind: 'background.task.reset' });
+    if (this.detailIds.size > 0) this.deps.emitFrame({ kind: 'background.task.reset' });
     this.detailIds.clear();
     this.byTask.clear();
     this.byCall.clear();
@@ -257,12 +257,12 @@ export class AntigravityBackgroundCommandTracker {
       source: 'engine',
     };
     this.detailIds.add(taskId);
-    this.deps.ingest({ kind: 'background.task.upsert', task });
+    this.deps.emitFrame({ kind: 'background.task.upsert', task });
   }
 
   private settleDetail(taskId: string, status: BackgroundTaskStatus, exitCode?: number): void {
     if (!this.detailIds.delete(taskId)) return;
-    this.deps.ingest({
+    this.deps.emitFrame({
       kind: 'background.task.settled',
       taskId,
       status,

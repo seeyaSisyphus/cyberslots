@@ -27,10 +27,10 @@
 | BP-ENG-015 | 宽松正则从任意输出嗅出 task id，前台命令被误标后台并卡死 rail | 1 | engine | 回执只认输出头锚定的 `<session>/task-<id>`、仅 execute 入账；终态/取消同源清账 | ✅ 单测锚点 | 2026-11-14 |
 | BP-ENG-016 | 后台自动任务用 force 查询绕过粘性暂停，周期性弹 OAuth 并重复触发同周期动作 | 1 | engine | 后台路径只走非 force 查询；鉴权失效回报粘性暂停；同资源串行队列去重 | ✅ 单测锚点 | 2026-11-15 |
 | BP-ENG-017 | 取消终态通知未识别，后台账本永挂、等待队列不自动发出 | 1 | engine | 终态回执枚举 finished / was canceled 全变体并与发送者同源校验；取消态不期待接续回合 | ⚠️ 观察中 | 2026-11-15 |
-| BP-ENG-020 | 重叠回合共享单槽回合态/账本，续跑被吞且正文与用量串账 | 1 | engine | 回合态与用量按 localTurn/engineTurnId 分槽；settled 槽不再认领；迟到帧归创建回合 | ✅ 单测锚点 | 2026-11-17 |
+| BP-ENG-020 | 重叠回合共享单槽回合态/账本，续跑被吞且正文与用量串账 | 2 | engine | 回合态与用量按 localTurn/engineTurnId 分槽（K2 `spontaneousTurns` / K3 `turnSlots`）；settled 槽不再认领；后到样本进 background 池 | ✅ 单测锚点 | 2026-11-18 |
 | BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 7 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 | ✅ 单测锚点 | 2026-11-10 |
 | BP-BROWSER-006 | 截断 JSON/正文进 URLSearchParams 编码或缺右引号绕过行内脱敏 | 1 | browser | 先全量脱敏再裁尾；`{`/`[` 或无 `=` 禁转 URLSearchParams；行内正则兜底未闭合尾部引号 | ✅ 单测锚点 | 2026-11-17 |
-| BP-BROWSER-007 | 证据/挂起工具用调用意图或完成时刻代替权威状态，假截图、假当前文档、真网回退 | 1 | browser | 文档双阶段+请求时归属；截图目标页/实际 surface/clip 裁剪；hold 独立取消 | ✅ 契约 595/596 + 单测锚点 | 2026-11-17 |
+| BP-BROWSER-007 | 证据/挂起工具用调用意图或完成时刻代替权威状态，假截图、假当前文档、真网回退 | 2 | browser | 文档双阶段+请求时归属；截图绑目标页与真实 surface/物理可见性；hold 独立取消 | ✅ 契约 595/596/605 + 单测锚点 | 2026-11-18 |
 | BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 4 | process | run-gates 派生式可达性判据 + 摘除反例 | ✅ 静态守卫 | 2026-11-10 |
 | BP-PROC-005 | 指定跑的单测文件不存在时 vitest 静默跳过，验收命令整体 exit 0 假绿 | 1 | process | 验收命令逐个文件跑或先断言文件存在；新判定层必须有消费方与 CLI 退出码用例 | ✅ 单测锚点 | 2026-11-11 |
 | BP-UI-005 | 弹窗遮罩手写 bg-black/*，浅色模式呈水泥灰/泥浆黑脏块 | 6 | ui | LayerSurface 作用域默认遮罩 + ui-guard U8 静态零容忍门禁 | ✅ 静态守卫 | 2026-10-29 |
@@ -38,6 +38,7 @@
 | BP-UI-012 | 悬浮浮层触发行用 mouse、浮层用 pointer，跨入后落定成「已离开」致闪关 | 2 | ui | 悬浮两侧统一 pointer 事件族；回归用例按真实派发顺序（pointer 先、mouse 后）断言 | ✅ 单测锚点 | 2026-11-10 |
 | BP-WORKTREE-001 | scoped add 把空 status 当待重试，单个失效路径拖垮整次 diff | 1 | worktree | status 空且非忽略即跳过 pathspec；真实 add 失败仍 ok=false | ✅ 单测锚点 | 2026-11-06 |
 | BP-WORKTREE-002 | 影子 git 残留 index.lock 致基线恒缺，变更清单整栏静默消失 | 1 | worktree | 锁龄超阈值即自愈重试；无 diff 数据时 E2/E3 按 tracked:false 降级展示并提示 | ✅ 契约 578 + 单测锚点 | 2026-11-15 |
+| BP-WORKTREE-003 | 影子 git 读取/写盘失败与「当时不存在」混同：悬空快照被当空串参与合并可删文件或置空，台账半截被当空覆盖 | 1 | worktree | 失败路径必须带可判别的载荷（`showChecked` 三态 `ok/missing/error`，`error` 转 conflict 拒改磁盘）；台账 `writeFileAtomicSync` + 损坏 `retainCorruptCopy` 留证并上抛事件 | ✅ 契约 615 + 单测锚点 | 2026-11-18 |
 | BP-BROWSER-005 | 不可信块内页面文本只按字段净化，`</browser-recording>` 可提前闭合块 | 1 | browser | 页面可控文本统一过 `safeText()` 剥 `<`，新增字段必须走同一出口并补注入回归 | ✅ 单测锚点 | 2026-11-10 |
 | BP-UI-013 | 终端自适应尺寸忽略父容器内边距与滚动条，最右列文字被滚动条遮挡 | 1 | ui | calculateTerminalDimensions 扣除宿主 padding 与 TERMINAL_SCROLLBAR_GUTTER (14px) | ✅ 契约 547 + 单测锚点 | 2026-11-11 |
 | BP-UI-014 | CSS Grid 折叠容器默认 min-width:auto，长单行标题撑破窄侧栏致 loading 与操作外溢 | 1 | ui | .group-collapse 与 inner 显式 min-width:0，nav 补 overflow-x-hidden | ✅ 契约 548 + 单测锚点 | 2026-11-11 |
@@ -47,6 +48,18 @@
 | BP-PROC-007 | 晋级门禁无条件拒结构变化，自检喂 CLEAN 假行使该闸假绿 | 2 | process | 接受标记三处同源放行（只降级 REVIEW，INCONCLUSIVE 不可接受）；自检必须喂真实评估的行级 BLOCKING | ✅ 单测锚点（`scripts/engine-candidate-eval.test.ts` + doctor selftest） | 2026-11-16 |
 | BP-ENG-019 | 回放断言钉了非语义不变量（录制值/版本/事件顺序），重录重放必假红 | 3 | engine | 断言只钉语义不变量：用量/版本从录制或认证清单取，notice 位置比对前归一；禁字面录制值 | ✅ 单测锚点（codex replay） | 2026-11-17 |
 | BP-PROC-008 | 重试函数写着「带退避」实现零等待，连续撞同一限流窗口全败 | 2 | process | 退避 5/10/20/40s（上限 60s）+ 可注入 sleep；selftest 钉退避序列与快慢路径 | ✅ selftest + 单测锚点 | 2026-11-17 |
+| BP-ENG-021 | 适配器启动期间服务端默认模型广播覆盖用户请求模型，setModel 失败后 failover 用错 modelId | 1 | engine | `adapter.start()` 期间缓冲 `models.update`/`thinking.update`，成功后刷新，失败后丢弃；`config_option_update` 检测 `droppedModelExpected` 跳过广播 | ✅ 单测锚点（`SessionManager.antigravity.test.ts` 冷启动 / 运行中掉级） | 2026-11-18 |
+| BP-ENG-022 | `closeSession` 无条件调用 `abortPendingDispatches`，交接切号期间中断在途 dispatch 导致第二发无法发出 | 1 | engine | `closeSession` 中先判 `handovering`，有交接意图时跳过 `abortPendingDispatches` | ✅ 单测锚点（`SessionManager.antigravity.test.ts` 运行中掉级） | 2026-11-18 |
+| BP-ENG-023 | `noteModelUnavailable` 在 `/usage` 额度查询前调用，quota check 发现 Pro 频道后清空刚记录的不可用信息 | 1 | engine | `noteModelUnavailable` 移至 `verifyFailoverSource()` 之后调用，确保额度验证不干扰模型可用性状态 | ✅ 单测锚点（`SessionManager.antigravity.test.ts` 冷启动） | 2026-11-18 |
+| BP-ENG-024 | 回合收尾/进程退出后微任务补发 `idle`，把 `running`/`error`/`closed` 终态覆写成假空闲 | 7 | engine | 收尾一律 `emitIdle:false` + `shouldEmitIdleOnFinally` 守卫；仅无开回合且非 error/closed 才回 idle | ✅ 单测锚点（8 引擎退出/销毁） | 2026-11-18 |
+| BP-ENG-025 | 新增专属通道顺手改通用路径，非目标场景回放基线漂移 | 2 | engine | 专属镜像按 profile 白名单开闸、通用帧零字段回写；改动后必跑全场景回放 | ✅ 回放 + 单测锚点 | 2026-11-18 |
+| BP-ENG-026 | 登录态探测遇 OAuth 刷新 TLS 超时被当终态失效，写粘性标记并永久暂停探测 | 2 | engine | 回读本次探测窗口 CLI 日志：真拒收（`invalid_grant`）才锁号，纯网络错误判 `unavailable` 且不写粘性标记 | ✅ 单测锚点（`accountCliLog` / `accountPool` / `antigravityWarmup`） | 2026-11-18 |
+| BP-ENG-027 | 一次性预热只认 RPC 成功与 `end_turn`，额度耗尽与 403 藏在正文里被记成功 | 1 | engine | 成功判据累积正文尾部并校验 stopReason / 配额通知 / 终止日志；异常附 `stderrTail` 与可判别标记 | ✅ 单测锚点（`antigravityWarmup.test.ts`） | 2026-11-18 |
+| BP-COMPUTER-001 | `xdotool mousemove --sync` 指针已在目标点时死等，同坐标连点/连滚必 4s 超时且动作未发出 | 13 | computer | 坐标注入禁用 `--sync`（XTest 同连接天然 FIFO）；负坐标经 `--` 分隔防被当选项 | ✅ 单测锚点（`DesktopSidecar.test.ts`） | 2026-11-18 |
+| BP-COMPUTER-002 | 侧车门把主动停机当崩溃：正常退出误报 warn 并污染服务态；并发启动未合并等待致假报未就绪 | 2 | computer | exit 回调先判子进程归属分流；`ensure` 用 `ensureInFlight` 合并等待 + `lifecycleGen` 防跨代回写 | ✅ 单测锚点（`ComputerHost.test.ts` / `ComputerService.test.ts`） | 2026-11-18 |
+| BP-BROWSER-008 | 导航期 CDP 上下文销毁被当致命错误：每次跨文档跳转刷 warn 且错误文案误导排查 | 13 | browser | 白名单常量识别 `Execution context was destroyed` / `Cannot find context …`，降 debug 并回固定协议错误 | ✅ 单测锚点（`builtinCdpBridge.test.ts`） | 2026-11-18 |
+| BP-PROC-009 | 诊断脚本按单一 HOME 解析数据目录，槽位隔离环境静默回落仓库陈旧目录并假报 0 命中 | 2 | process | 候选目录按「槽位祖先（含 `data-path.json`）→ 平台 userData → OS realHome → 仓库兜底」排序取首个存在者；`CS_USER_DATA_DIR` 恒最高优先 | ✅ selftest（三个 `scan.mjs --selftest`）+ 影子 git 两脚本定向用例 | 2026-11-18 |
+| BP-UI-015 | 主包占位符/附属面各自取 ink-soft 与旧墨色，主包收敛后注入层与浮窗残留旧值 | 2 | ui | 占位符一律 ink-faint 且覆盖面含注入层/独立弹窗；主题同源断言按各文件 dark 块分块比对，禁全文 toContain | ✅ 契约 162/611 + `test/typography.test.ts` 锚点 | 2026-11-18 |
 
 ## 归档
 

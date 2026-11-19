@@ -39,9 +39,9 @@
   --bg-hover: #2c2a27;
   --bg-active: #363330;
   --bg-input: #211f1e;
-  --ink: #cecdc3;
-  --ink-soft: #bcb8af;
-  --ink-faint: #969188;
+  --ink: #eceae3;
+  --ink-soft: #c6c2b8;
+  --ink-faint: #a09b92;
   --line: #34312e;
   --accent: #d4a853;
   --accent-soft: #352e20;
@@ -200,6 +200,7 @@ body {
   background: var(--bg);
   color: var(--ink);
   font-family:
+    'Noto Sans CJK SC',
     ui-sans-serif,
     system-ui,
     -apple-system,

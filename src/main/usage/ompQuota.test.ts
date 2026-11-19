@@ -1,5 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeCliResponse } from './ompQuota';
+import { normalizeCliResponse, queryOmpQuota } from './ompQuota';
+
+describe('ompQuota - queryOmpQuota 合规短路', () => {
+  it('queryOmpQuota 无论是否 force 均直接返回禁用空结果且不拉起子进程', async () => {
+    const normal = await queryOmpQuota(false);
+    const forced = await queryOmpQuota(true);
+    expect(normal.ok).toBe(false);
+    expect(normal.accounts).toEqual([]);
+    expect(normal.error).toContain('ToS compliance');
+    expect(forced.ok).toBe(false);
+    expect(forced.accounts).toEqual([]);
+  });
+});
 
 describe('ompQuota - normalizeCliResponse', () => {
   it('正确解析并区分 Claude 与 Gemini 系列配额，且 Claude 在前、Gemini 在后', () => {

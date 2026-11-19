@@ -30,6 +30,7 @@ import {
   CLAUDE_TERMINAL_REASON_CATALOG,
   CLAUDE_TOOL_CATALOG,
 } from './dialect';
+import { parseClaudeRecordOrUndefined } from './dialect/wireParse';
 
 /** stdout 行缓冲硬上限（沿用原 8MiB 阈值；帧器按 UTF-8 字节计量）：畸形/洪水输出的堆保护闸。 */
 export const MAX_STDOUT_BUFFER_CHARS = 8 * 1024 * 1024;
@@ -231,6 +232,7 @@ export interface PendingSteerCancel {
 
 /** 子代理（Task 工具）卡状态。 */
 export interface ClaudeSubagentCard {
+  turnId?: number;
   textBuf: string;
   thinkBuf: string;
   tail: string[];
@@ -249,6 +251,7 @@ export interface ClaudeSubagentCard {
 
 /** Monitor 工具卡台账条目。 */
 export interface ClaudeMonitorCard {
+  turnId?: number;
   title: string;
   monitor: MonitorTaskView;
   taskId?: string;
@@ -490,12 +493,8 @@ export function extractAgentOutputMeta(
     }
     if (typeof r !== 'object') continue;
     if (typeof r.content === 'string') {
-      try {
-        const parsed = JSON.parse(r.content) as Record<string, unknown>;
-        if (parsed && typeof parsed === 'object') r = parsed;
-      } catch {
-        /* 纯文本 tool_result，非结构化报告 */
-      }
+      const parsed = parseClaudeRecordOrUndefined(r.content);
+      if (parsed) r = parsed;
     }
     if (!('resolvedModel' in r) && !('modelsUsed' in r) && !('outputFile' in r) && !('totalToolUseCount' in r)) continue;
     const modelsUsed = Array.isArray(r.modelsUsed) ? r.modelsUsed.filter((m): m is string => typeof m === 'string') : undefined;

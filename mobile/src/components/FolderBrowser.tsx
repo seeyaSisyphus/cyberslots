@@ -18,6 +18,7 @@ import { useSheetTrack } from '../hooks/useSheetTrack';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { formatMtime } from '@shared/format';
+import { useT, type MobileMsgKey } from '../i18n';
 import { haptics } from '../services/haptics';
 
 export type FolderViewMode = 'details' | 'grid';
@@ -26,11 +27,11 @@ export type FolderSortMode = 'name-asc' | 'name-desc' | 'mtime-desc' | 'mtime-as
 const STORAGE_VIEW_KEY = 'cyberslots:folder-browser:view';
 const STORAGE_SORT_KEY = 'cyberslots:folder-browser:sort';
 
-const SORT_OPTIONS: Array<{ id: FolderSortMode; label: string }> = [
-  { id: 'name-asc', label: '名称 (A 到 Z)' },
-  { id: 'name-desc', label: '名称 (Z 到 A)' },
-  { id: 'mtime-desc', label: '修改时间 (从新到旧)' },
-  { id: 'mtime-asc', label: '修改时间 (从旧到新)' },
+const SORT_OPTIONS: Array<{ id: FolderSortMode; labelKey: MobileMsgKey }> = [
+  { id: 'name-asc', labelKey: 'folderBrowserSortNameAsc' },
+  { id: 'name-desc', labelKey: 'folderBrowserSortNameDesc' },
+  { id: 'mtime-desc', labelKey: 'folderBrowserSortMtimeDesc' },
+  { id: 'mtime-asc', labelKey: 'folderBrowserSortMtimeAsc' },
 ];
 
 const readSavedView = (): FolderViewMode => {
@@ -64,6 +65,7 @@ export function FolderBrowser({
   /** 是否支持多选与购物车；false 为严格单选模式（隐藏勾选框与购物车） */
   multi?: boolean;
 }): JSX.Element | null {
+  const t = useT();
   const [listing, setListing] = useState<RemoteFsListing | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -105,7 +107,7 @@ export function FolderBrowser({
       .then(setListing)
       .catch((err: unknown) => {
         const code = err && typeof err === 'object' && 'code' in err ? Number((err as { code: unknown }).code) : undefined;
-        setError(code === -32602 ? '目录不可访问或已被移动' : '读取失败（连接可能已断开）');
+        setError(code === -32602 ? t('folderBrowserDirUnavailable') : t('folderBrowserReadFailed'));
       })
       .finally(() => setLoading(false));
   }, []);
@@ -220,10 +222,10 @@ export function FolderBrowser({
         {/* 顶部 Header：字重与操作对称平衡 */}
         <div className="flex items-center justify-between px-4 pb-2.5 pt-3.5">
           <div className="flex items-center gap-2">
-            <span className="text-[14px] font-semibold text-ink">选择电脑上的文件夹</span>
+            <span className="text-[14px] font-semibold text-ink">{t('folderBrowserTitle')}</span>
             {listing && !atRoots && (
               <span className="rounded-md bg-bg-panel px-1.5 py-0.5 text-[10.5px] font-mono text-ink-faint">
-                {sortedDirs.length} 个子目录
+                {t('folderBrowserSubdirCount', { n: sortedDirs.length })}
               </span>
             )}
           </div>
@@ -231,7 +233,7 @@ export function FolderBrowser({
             type="button"
             onClick={onClose}
             className="flex size-7 items-center justify-center rounded-full bg-bg-panel text-ink-soft transition active:scale-90 active:bg-bg-hover hover:text-ink"
-            aria-label="关闭"
+            aria-label={t('close')}
           >
             <X size={14} />
           </button>
@@ -244,7 +246,7 @@ export function FolderBrowser({
             disabled={loading || atRoots}
             // '' 哨兵 = 显式回根层（与首开缺省不同：首开缺省跟随桌面「起始位置」设置）。
             onClick={() => load('')}
-            title="此电脑（盘符列表）"
+            title={t('folderBrowserThisPcTitle')}
             className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line/40 bg-bg-panel/80 text-ink-soft transition active:scale-95 active:bg-bg-hover hover:text-ink disabled:opacity-35"
           >
             <Monitor size={14} />
@@ -253,7 +255,7 @@ export function FolderBrowser({
             type="button"
             disabled={loading || !listing?.parent}
             onClick={() => listing?.parent && load(listing.parent)}
-            title="上级"
+            title={t('folderBrowserUp')}
             className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line/40 bg-bg-panel/80 text-ink-soft transition active:scale-95 active:bg-bg-hover hover:text-ink disabled:opacity-35"
           >
             <ArrowUp size={14} />
@@ -269,7 +271,7 @@ export function FolderBrowser({
               ) : (
                 <Folder size={13} className="shrink-0 text-ink-soft" />
               )}
-              <span className="truncate">{listing == null ? '…' : atRoots ? '此电脑' : listing.path}</span>
+              <span className="truncate">{listing == null ? '…' : atRoots ? t('folderBrowserThisPc') : listing.path}</span>
             </div>
             {loading && <BrandSpinner size={12} color="var(--accent)" />}
           </div>
@@ -281,7 +283,7 @@ export function FolderBrowser({
                 haptics.selection();
                 setSortOpen((v) => !v);
               }}
-              title="排序方式"
+              title={t('folderBrowserSortBy')}
               className={`flex size-8 shrink-0 items-center justify-center rounded-xl border transition active:scale-95 ${
                 sortOpen
                   ? 'border-accent/40 bg-accent/10 text-accent font-medium'
@@ -310,7 +312,7 @@ export function FolderBrowser({
                   onClick={(e) => e.stopPropagation()}
                 >
                   <div className="px-3 py-1.5 text-[10px] font-semibold tracking-wider text-ink-faint uppercase">
-                    排序方式
+                    {t('folderBrowserSortBy')}
                   </div>
                   <div className="space-y-0.5">
                     {SORT_OPTIONS.map((opt) => {
@@ -335,7 +337,7 @@ export function FolderBrowser({
                               : 'text-ink active:bg-bg-hover'
                           }`}
                         >
-                          <span>{opt.label}</span>
+                          <span>{t(opt.labelKey)}</span>
                           {active && <Check size={13} className="shrink-0 text-accent" />}
                         </button>
                       );
@@ -358,7 +360,7 @@ export function FolderBrowser({
                 /* ignore */
               }
             }}
-            title={viewMode === 'grid' ? '详细信息' : '大图标'}
+            title={viewMode === 'grid' ? t('folderBrowserDetails') : t('folderBrowserLargeIcons')}
             className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line/40 bg-bg-panel/80 text-ink-soft transition active:scale-95 hover:text-ink"
           >
             {viewMode === 'grid' ? <List size={14} /> : <LayoutGrid size={14} />}
@@ -368,7 +370,7 @@ export function FolderBrowser({
         <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-1">
           {loading && listing == null && (
             <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-ink-faint">
-              <BrandSpinner size={14} color="var(--accent)" /> 正在读取…
+              <BrandSpinner size={14} color="var(--accent)" /> {t('folderBrowserLoading')}
             </div>
           )}
           {!loading && error && (
@@ -380,13 +382,13 @@ export function FolderBrowser({
                 className="rounded-lg border border-line px-3 py-1.5 text-[12px]"
                 onClick={() => load(listing?.path || undefined)}
               >
-                重试
+                {t('retry')}
               </button>
             </div>
           )}
           {!loading && !error && listing && listing.dirs.length === 0 && (
             <div className="rounded-xl px-3 py-6 text-center text-[12px] text-ink-faint">
-              没有子文件夹了
+              {t('folderBrowserEmpty')}
             </div>
           )}
           {listing && sortedDirs.length > 0 && (
@@ -416,11 +418,11 @@ export function FolderBrowser({
                           aria-label={
                             multi
                               ? isSelected
-                                ? `取消勾选 ${d.name}`
-                                : `勾选 ${d.name}`
+                                ? t('folderBrowserUncheck', { name: d.name })
+                                : t('folderBrowserCheck', { name: d.name })
                               : isSelected
-                                ? `取消选择 ${d.name}`
-                                : `选择 ${d.name}`
+                                ? t('folderBrowserDeselect', { name: d.name })
+                                : t('folderBrowserSelect', { name: d.name })
                           }
                           className="absolute right-1.5 top-1.5 z-10 flex size-6 items-center justify-center rounded-full transition active:scale-90"
                         >
@@ -464,7 +466,7 @@ export function FolderBrowser({
                                 {d.name}
                               </div>
                               <div className="mt-0.5 truncate font-mono text-[10px] text-ink-faint">
-                                {d.mtime ? formatMtime(d.mtime).split(' ')[0] : '文件夹'}
+                                {d.mtime ? formatMtime(d.mtime).split(' ')[0] : t('folderBrowserFolder')}
                               </div>
                             </div>
                           </button>
@@ -492,11 +494,11 @@ export function FolderBrowser({
                           aria-label={
                             multi
                               ? isSelected
-                                ? `取消勾选 ${d.name}`
-                                : `勾选 ${d.name}`
+                                ? t('folderBrowserUncheck', { name: d.name })
+                                : t('folderBrowserCheck', { name: d.name })
                               : isSelected
-                                ? `取消选择 ${d.name}`
-                                : `选择 ${d.name}`
+                                ? t('folderBrowserDeselect', { name: d.name })
+                                : t('folderBrowserSelect', { name: d.name })
                           }
                           className="flex h-12 w-10 shrink-0 items-center justify-center pl-2"
                         >
@@ -540,7 +542,7 @@ export function FolderBrowser({
                                 {d.name}
                               </div>
                               <div className="mt-0.5 flex items-center gap-1 font-mono text-[10.5px] text-ink-faint">
-                                {d.mtime ? formatMtime(d.mtime) : '文件夹'}
+                                {d.mtime ? formatMtime(d.mtime) : t('folderBrowserFolder')}
                               </div>
                             </div>
                             <ChevronRight size={15} className="shrink-0 text-ink-faint/50 transition-transform group-hover:translate-x-0.5 group-hover:text-ink-soft" />
@@ -553,7 +555,7 @@ export function FolderBrowser({
               </div>
               {listing.truncated && (
                 <div className="pt-2 text-center text-[10.5px] text-ink-faint">
-                  子目录过多，仅显示前 1000 个
+                  {t('folderBrowserTruncated')}
                 </div>
               )}
             </>
@@ -565,14 +567,14 @@ export function FolderBrowser({
           <div className="mx-4 mb-2 flex max-h-[36vh] flex-col rounded-2xl bg-bg-panel p-3 shadow-xl">
             <div className="flex items-center justify-between pb-2">
               <span className="text-[12px] font-semibold text-ink">
-                已选文件夹 ({cart.size})
+                {t('folderBrowserSelectedCount', { n: cart.size })}
               </span>
               <button
                 type="button"
                 onClick={clearCart}
                 className="rounded-lg px-2 py-0.5 text-[11px] text-ink-faint transition hover:text-err active:bg-bg-hover"
               >
-                清空
+                {t('clear')}
               </button>
             </div>
             <div className="no-scrollbar min-h-0 flex-1 space-y-1 overflow-y-auto pr-0.5">
@@ -589,7 +591,7 @@ export function FolderBrowser({
                   <button
                     type="button"
                     onClick={(e) => removeFromCart(item.path, e)}
-                    aria-label={`移除 ${item.name}`}
+                    aria-label={t('folderBrowserRemove', { name: item.name })}
                     className="flex size-6 shrink-0 items-center justify-center rounded-lg text-ink-faint transition hover:text-ink active:scale-90"
                   >
                     <X size={13} />
@@ -611,7 +613,7 @@ export function FolderBrowser({
                 <span className="flex size-4 shrink-0 items-center justify-center rounded-full bg-accent text-[10px] font-bold text-bg">
                   {cart.size}
                 </span>
-                <span className="truncate">已选文件夹</span>
+                <span className="truncate">{t('folderBrowserSelected')}</span>
                 <ChevronUp
                   size={13}
                   className={`shrink-0 text-ink-faint transition-transform duration-200 ${
@@ -624,7 +626,7 @@ export function FolderBrowser({
                 onClick={handleConfirm}
                 className="shrink-0 rounded-xl bg-accent px-5 py-2 text-[12.5px] font-medium text-white shadow-sm transition active:scale-[0.98]"
               >
-                确认选择 ({cart.size})
+                {t('folderBrowserConfirmCount', { n: cart.size })}
               </button>
             </>
           ) : (
@@ -644,11 +646,11 @@ export function FolderBrowser({
                   title={selectedDir?.path || listing?.path}
                 >
                   {selectedDir ? (
-                    <span className="font-medium text-accent">已选: {selectedDir.name}</span>
+                    <span className="font-medium text-accent">{t('folderBrowserSelectedName', { name: selectedDir.name })}</span>
                   ) : canPick ? (
                     listing!.path
                   ) : (
-                    '点击进入文件夹后选择'
+                    t('folderBrowserPickHint')
                   )}
                 </span>
               </div>
@@ -658,7 +660,7 @@ export function FolderBrowser({
                 onClick={handleConfirm}
                 className="shrink-0 rounded-xl bg-accent px-5 py-2 text-[12.5px] font-medium text-white shadow-sm transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
               >
-                {selectedDir ? `选择 "${selectedDir.name}"` : '选择此文件夹'}
+                {selectedDir ? t('folderBrowserSelectNamed', { name: selectedDir.name }) : t('folderBrowserSelectThis')}
               </button>
             </>
           )}

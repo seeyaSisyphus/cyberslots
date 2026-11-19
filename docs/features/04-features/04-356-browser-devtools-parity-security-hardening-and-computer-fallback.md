@@ -1,5 +1,7 @@
 # 4.356 browser use DevTools / Playwright 对齐、长链路可视化证据加固及 computer use 主屏侧车兜底
 
+> 2026-11-18 续（§七）：按外部真实 SPA 项目的 15 项可视化测试问题单收口后台截图与可见性语义、导航 `waitUntil` 粒度、静态 HTML harness、Mock 大响应与作用域提示、内层滚动自探测与脚本/录像取证。
+>
 > 2026-11-17 落地：面向内置浏览器与受管/日常浏览器（browser use）补齐 Chrome DevTools MCP / Playwright 常用诊断与操控原语（工具全集扩展至 **49 个原语**，按 `read` / `navigate` / `inspect` / `write` 严格分级）、修复多会话与零视口可靠性问题、完成对抗审核 Track A/B 安全与生命周期加固；续修长链路可视化测试的截图 provenance、文档代次、视觉基线、DOM 探针、挂起 Mock 与录像样本；同时为电脑控制（computer use）补齐 Windows GDI / Linux X11 主屏截图侧车兜底。判据：能力对齐属**新功能建设**，inspect 跨源 TOCTOU / 导出路径沙箱 / 截图 provenance / 后台视口前置 / 本地基线审批属**功能设计遗漏补齐**，`URLSearchParams` 破坏截断 JSON 脱敏、文档代次误判、`clip` 被宿主忽略、`hold+times` 回退真网等属**纯代码 bug**（已登记 [BP-BROWSER-006 / BP-BROWSER-007](../../bug-patterns/index.md)）。
 
 - **关联文档**：[04-330-browser-control-reliability-refactor.md](04-330-browser-control-reliability-refactor.md)（可靠性与生命周期底座）、[04-32-computer-use.md](04-32-computer-use.md)（电脑控制与契约 411 侧车）、[04-40-builtin-browser-panel.md](04-40-builtin-browser-panel.md)（内置浏览器面板）、[04-260-builtin-browser-network-capture-parity.md](04-260-builtin-browser-network-capture-parity.md)（网络采集对齐）、[00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目。
@@ -102,7 +104,7 @@
 
 ### 6.2 截图 provenance 与视口诊断
 
-- **目标页截图（`src/main/browser/screenshot.ts`、`src/main/webbrowser/webAgentBridgeHost.ts`、`builtinCdpBridge.ts`）**：静态截图与录制裁图不再回退 `webContents.capturePage`，统一走目标页 CDP；显式 `fromSurface` 原样透传，回执标明实际 `page` / `offscreen`，默认 `page.screenshot` 无法确认来源时标 `unknown`。
+- **目标页截图（`src/main/browser/screenshot.ts`、`src/main/webbrowser/webAgentBridgeHost.ts`、`builtinCdpBridge.ts`）**：静态截图与录制裁图不再回退 `webContents.capturePage`，统一走目标页 CDP；显式 `fromSurface` 在可见页原样透传，builtin 隐藏/`0×0` 页只允许 `false`、显式 `true` 直接 `NO_SURFACE`（见 §7.1），回执标明实际 `page` / `offscreen`，默认 `page.screenshot` 无法确认来源时标 `unknown`。
 - **文档一致性**：截图开始/结束 URL 变化立即抛 `SCREENSHOT_DOCUMENT_CHANGED`，不落盘、不写截图缓存；回执带脱敏 URL、`capturedAt`、`envProbeTiming=after` 与有界 `env`。
 - **`clip` 兜底**：真实 Electron 实测 offscreen CDP 会忽略 `clip` 返回整帧；宿主按请求 `clip × scale` 计算期望尺寸，PNG/JPEG 尺寸不符时用 `nativeImage.crop` 本地裁剪，越界或 WebP 无法回退时明确报 `INVALID_CLIP`，绝不把整帧冒充裁剪证据。
 - **虚拟视口（`pageEnvironment.ts` / `browserToolRunner.ts` / `webAgentBridgeHost.ts`）**：agent tab 在首个交互与截图前补 1280×800 虚拟视口；普通用户 tab 不被静默仿真；可见 agent tab 不再被每次工具分发的默认视口重置 `set_viewport` preset。工具失败统一附 `pageVisible / innerWidth / innerHeight / zeroViewport / readyState`；`wait_for(visible)` 在 0×0 下返回 `ok:false + degraded:zero-viewport`，不再伪报成功。
@@ -111,7 +113,7 @@
 
 - **第 49 个原语 `visual_compare`（`src/main/browser/visualCompareTool.ts`）**：读取授权基线并截图当前目标页，输出 `match` / `different` / `dimension-mismatch`、`diffPixels` / `diffRatio` 与红色 diff 图；尺寸不同不拉伸。默认/计划模式读取本地基线需审批，auto/yolo 按权限档直通；解码前检查 4,194,304 像素上限，拒绝 `filePath === baselinePath`，容差内 match 不生成 diff，`uid` 等不适用参数直接拒绝。
 - **DOM 探针（`src/main/browser/domProbe.ts`）**：`evaluate_script({ mode:"dom-probe" })` 在页面侧按 3000 字符总预算收缩，始终返回合法 JSON；输出 `visibleErrors`、视口、唯一选择器、元素 rect/client/scroll/overflow 矩阵与关键计算样式；`truncated` / `omittedElements` / `omittedErrors` / `outputChars` 如实标记。URL、标题、错误与元素文本统一经 `redactUrlForTool` + 行内敏感掩码；主帧口径、`script`/`args` 与 mode 互斥由 schema 校验。
-- **内层滚动（`browserToolRunner.ts`）**：`scroll_page({ selector })` 使用 `behavior:"instant"` 并等待下一帧读回位置，返回 `before/after/moved/atEdge` 与实际容器尺寸；非法 direction/amount 在参数层拒绝。
+- **内层滚动（`browserToolRunner.ts`）**：`scroll_page({ selector })` 使用 `behavior:"instant"` 并等待下一帧读回位置，返回 `before/after/moved/atEdge` 与实际容器尺寸（无 `selector` 时自动探测内层容器见 §7.4）；非法 direction/amount 在参数层拒绝。
 
 ### 6.4 挂起 Mock、批量规则与录像样本
 
@@ -126,3 +128,47 @@
 - **真实 Chrome**：DOM 探针输出 2728 字符合法 JSON、省略 27 个元素并保留 5 条可见错误；smooth scroll 实际到 `top=600`；`hold+times=1` 返回 Mock；sequence 第二请求不提前释放 loading；真实 PNG 检出 949 个差异像素；3000×3000 图在分配位图前被拒绝。
 - **真实 Electron 内置后台页**：完整经过 `BuiltinCdpBridge → Playwright → BrowserScreenshot(clip)`；`fromSurface:true` 明确 `NO_SURFACE`，默认路径回退 `offscreen`，最终 200×150 图像中心 BGRA 为 `[0,0,255,255]`，确认来自纯红目标页而非宿主桌面；页面虚拟视口 1280×800。
 - **待用户实测**：公司 Vue3 + Element Plus 项目 12 页、30+ 场景需重新走查，重点覆盖原始错误截图、SPA 路由切换、跨导航旧报错、视觉基线、挂起 loading 与内层滚动。
+
+---
+
+## 七、外部可视化测试问题单（15 项）收口（2026-11-18 续）
+
+> 背景：外部真实项目（Vue 3 SPA，vue-router + `micro-app`，vite dev server，内置浏览器 builtin 模式）按可视化走查流程产出 15 项问题单（P0 5 / P1 6 / P2 4）。判据：截图 provenance 与可见性语义、导航粒度、静态 harness、内层滚动、Mock 作用域提示、脚本落盘属**功能设计遗漏补齐**（原设计只按「可见前台页 + 等网络静默」规划）；隐藏页回读宿主根合成面、裁剪截图后丢失坐标映射属**纯实现缺陷**（并入 [BP-BROWSER-007](../../bug-patterns/index.md)）；`screencast` png/frames 直出属**取证效率优化**。
+
+### 7.1 截图只认目标页 + 可见性语义
+
+- **`isTabVisible` 单一判据（`src/main/webbrowser/webAgentBridgeHost.ts`）**：只有「活动 tab + 宿主窗未销毁/未最小化/未隐藏 + 无弹窗遮罩 + 物理 bounds 非零」才算可见；`agentListTargets` / `agentListTabs` 直接投影该值，`list_pages` 的 `visible` / `evidenceScope` 与 `show_page` 的 `visible` 同源，不再用 `activeTabId` 冒充可见。
+- **zero-mount 保活（`src/main/webbrowser/WebBrowserService.ts`）**：切页时 `owner === 'agent'` 的视图不再 `removeChildView`，而是移到 `OFF` 矩形保持挂载并关闭后台节流；彻底摘除视图会让离屏 CDP 也失去渲染表面（实测 `NO_SURFACE`）。
+- **隐藏页只许离屏（`webAgentBridgeHost.ts`）**：`agentCaptureJpeg` 对不可见/`0×0` 页只尝试 `fromSurface:false`；显式 `fromSurface:true` 直接报 `NO_SURFACE`（Windows DirectComposition 下会回读宿主 `BrowserWindow` 根合成面，即聊天窗口）。缺失挂载时自动补 zero-mount。
+- **builtin 截图统一 CDP（`src/main/browser/screenshot.ts`）**：`ref.origin === "builtin"` 强制走目标页 CDP，回执 `surface=offscreen|page`；`page.screenshot` 退路只保留在非 builtin 且来源不可确认（`unknown`）。`take_screenshot` 回执新增 `targetId=<id>` 供核对归属。
+- **元素裁剪鲁棒（`src/main/browser/screenshotTool.ts`）**：`resolveUidElementClip` 支持 `Text` 节点（`Range` 测量）、同源 `iframe` 偏移累加、`display:contents` 与 open `shadowRoot` 子树联合外接矩形；`0×0` 时返回标签名、`display` 与视口尺寸；仍未命中则报 `INVALID_CLIP` 带节点与视口原因，不再只给「无法读取元素矩形」。
+- **裁剪图坐标映射（`pageRef.ts` / `screenshot.ts` / `browserDomTools.ts`）**：新增独立 `shotClipMap`（`originX/originY/shotW/shotH/cssW/cssH`，整页时附 `beyondViewport`/`scrollX`/`scrollY`）。整页 `shotScale` 仍按原不变量清空，但裁剪/元素/整页截图后默认 `space:"shot"` 的 `click_at`/`hover` 自动按裁剪原点反算；`take_screenshot` 提示文案随 `shotClipMap` 有无切换。
+
+### 7.2 导航粒度与静态 harness
+
+- **`waitUntil` 四档（新增 `src/main/browser/navArgs.ts`、`navProbe.ts`）**：`navigate_page` / `reload` / `new_page` 接受 `commit` / `domcontentloaded` / `load` / `networkidle`；显式 `commit`/`domcontentloaded` 跳过 `settleDomQuiet`，慢请求在途时即可采样 loading/骨架态（默认仍是 `domcontentloaded` + settle）。
+- **静态 harness（`navProbe.ts`）**：`html` 走「先 `about:blank` 再 CDP `Page.setDocumentContent`」，不经过被测应用 history fallback；`navigate_page` / `new_page` 同时放行 `about:blank` 与 `data:text/html`（长度上限），`url` 与 `html` 互斥。
+- **审计脱敏（`navArgs.ts`）**：摘要只写「静态 HTML（N 字符）」或 `data:text/html（N 字符）`，正文绝不进审批面/日志。
+- **导航期脚本收口（`browserToolRunner.ts`）**：`evaluate_script` 检测到上下文销毁时先确认是否真的发生导航（含迟到导航 200ms 窗口），确认后返回 `{navigated:true,url,title,message}`；`allowNavigation:true` 可显式声明；未导航仍抛原错误。
+
+### 7.3 Mock 与网络证据
+
+- **大响应（`mockRouteSpec.ts` / `mockTools.ts` / `BrowserService.ts`）**：`delayMs` 上限从 5s 提到 `30000`；新增 `bodyPath`，经 `admitPath` 准入（工作区/下载/载荷目录）后读取，拒绝 symlink、非普通文件与超 1MiB；`McpLoopback` 的 `/call` 请求体上限按域放宽到 `4MiB`（兑现单步 `1MiB` + base64/batch 封装）。
+- **作用域可见性（`mockTools.ts` / `pageTools.ts` / `networkTool.ts` / `dataTools.ts`）**：`scope:'page'` 注册回执附 `scopeNote`；切页/换页丢弃时记 `droppedPageMockCount`，`new_page`/`select_page` 回执与 `get_network` 的 `evidenceWarnings.inactivePageMockCount` 明确提示「当前页无生效 Mock，跨页请用 `scope:"session"`」。
+- **`waitForHit` 语义（`mockTools.ts`）**：只有显式 `waitForHit:true` 才输出 `matched` / `timedOut`，未开启时不再出现自相矛盾的 `matched:false`。
+- **单文档默认（`networkTool.ts`）**：`get_network` 默认 `includePreviousDocument:false`（只当前主帧文档，与 `get_console` 对齐），跨导航历史需显式 `true`；隐藏数与跨源过滤仍在 `evidenceWarnings` 说明。
+
+### 7.4 内层滚动、脚本落盘与录像直读
+
+- **内层滚动自探测（新增 `src/main/browser/scrollPageTool.ts`）**：无 `selector` 时先在视口中心派发滚轮；`document` 未位移则用 `elementFromPoint` + 祖先链（穿透 open `shadowRoot`）挑最近可滚动容器再滚；等一帧后读回位置，`0×0` 隐藏页用 34ms 兜底（无 rAF），统一返回 `target: document|inner-container`、`selector`、`before/after`、`moved`、`atEdge`。`selector` 模式同走该模块。
+- **超长返回值落盘（`scrollPageTool.ts` 的 `formatEvalResultText`）**：超过 `BUDGET.evalResultMaxChars`（4000）时把完整文本写入载荷目录，返回合法 JSON `{truncated,totalChars,previewChars,filePath,artifactId,preview,outcomeNote?,hint}`；动作附注内嵌 `outcomeNote`，不再让后缀破坏 `JSON.parse`。
+- **录像直出（`screencastTool.ts`）**：`RecordingFormat` 新增 `png`（单帧无损）；`frames` 停止时直接返回 `framePaths[]`（超出上限标 `framePathsTruncated`）与 `manifestPath`；静止页 0 帧兜底优先 `host.captureImage`（builtin 下仍走离屏 CDP），不回退 `page.screenshot`。
+
+### 7.5 幂等与验证
+
+- **跨回合 `close_page`（`pageTools.ts`）**：本会话因「回合结束，agent 标签页已回收」失效的 `pageId` 返回 `{closed:true,alreadyClosed:true,reason,message}`；组重建/跨代陈旧 id 仍报 `已失效`。
+- **回归锚点**：新增 `src/main/browser/bvtFeedbackRegressions.test.ts` 4 例（#3/#4/#5/#6/#7/#9/#10/#11/#14/#15）；`screenshot.test.ts`（surface/`shotClipMap`）、`screenshotTool.test.ts`（`targetId`/元素诊断）、`screencastTool.test.ts`（frames/png）、`mockTools.test.ts`（`bodyPath`/`scopeNote`/`waitForHit`）、`networkTool.test.ts`（单文档默认 + 失效 Mock 告警）、`webAgentBridgeHost.test.ts`（隐藏页 `fromSurface:false`、zero-mount、真实 `visible`）同步扩充。
+- **结果**：定向 `npx vitest run src/main/browser src/main/webbrowser` → **84 文件 / 1395 例全绿**（终态复跑 11 文件 / 325 例）；`npm run typecheck`（node/web/mobile/tests + 全链静态门禁）、`oxlint` 定向 0 error、`verify:artifacts`、`scope:check` 均通过；按契约 417 **未跑全量**。
+- **真实 Electron 探针**：纯红宿主窗 + 绿色 zero-mount 目标页（`x:-10000,y:-10000,0×0`）下，`fromSurface:false` 中心像素为纯目标页色；`fromSurface:true` 在 `0×0` 上超时/回读宿主；`removeChildView` 后两档均失败 → 对应「隐藏只离屏 + zero-mount 保活」。
+- **规范沉淀**：`docs/agents/browser-computer.md` 新增契约 605（隐藏页截图与真实可见性口径），绑定 `webAgentBridgeHost.test.ts` / `bvtFeedbackRegressions.test.ts` / `screenshot.test.ts`。
+- **待用户实测**：Windows 10 真机收起内置浏览器面板后 `new_page` 再 `take_screenshot`，应为目标页且回执 `surface=offscreen targetId=…`；`mock_route({ delayMs: 8000 })` + `reload({ waitUntil:'commit' })` 应立即采到骨架态；`navigate_page({ html })` 应命中静态 harness 而非 SPA 404；`.app-main` 内层滚动应回 `target:"inner-container", moved:true`。

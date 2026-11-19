@@ -520,4 +520,27 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     expect(seed).not.toContain('涉及文件');
     expect(seed).not.toContain('【我的要求】');
   });
+
+  it('AI 初审分段胶囊挂载 seg-track / seg-pill（ease-spring），选中项带 data-active + font-semibold', async () => {
+    renderSetup();
+    await flush();
+
+    const track = [...document.querySelectorAll('.seg-track')].find((el) => el.textContent?.includes('仅建议'));
+    expect(track).toBeTruthy();
+    const pill = track!.querySelector('.seg-pill');
+    expect(pill).toBeTruthy();
+    expect(pill!.className).toContain('ease-spring');
+
+    const offBtn = [...track!.querySelectorAll('button')].find((b) => b.textContent?.includes('关闭'))!;
+    const suggestBtn = [...track!.querySelectorAll('button')].find((b) => b.textContent?.includes('仅建议'))!;
+    expect(offBtn.getAttribute('data-active')).toBe('true');
+    expect(offBtn.className).toContain('font-semibold');
+    expect(offBtn.querySelector('span[aria-hidden]')?.className).toContain('font-semibold');
+    expect(suggestBtn.getAttribute('data-active')).toBe('false');
+
+    click(suggestBtn);
+    expect(suggestBtn.getAttribute('data-active')).toBe('true');
+    expect(suggestBtn.className).toContain('font-semibold');
+    expect(offBtn.getAttribute('data-active')).toBe('false');
+  });
 });

@@ -9,9 +9,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ArrowUpRight, ChevronDown, CircleHelp, Pencil, RefreshCw, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
+import { useDisplayConnState } from '../hooks/useConnStateGrace';
 import type { EngineInfo, PendingApproval, RemoteEngineSettingsCatalog, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreePendingSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
-import { client, refreshAllOnNavigate } from '../store/remoteStore';
+import { client, refreshAllOnNavigate, scheduleAutoRefreshAll } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { mergeMobileXAgentSignals, useMobileXAgentStore } from '../store/xagentRemoteActions';
 import { useBackgroundRunningIds } from '../hooks/useBackgroundRunningIds';
@@ -20,8 +21,7 @@ export { sliceSessionTreeRows, DEFAULT_TREE_LIMIT, TREE_ALL_STEP, TREE_STEP_LIMI
 import { PositionGroupHeader, type GroupNewChatTarget } from '../components/PositionGroupHeader';
 import { mergeSessionUniverse, sortSessions } from '../components/sessionTree';
 import { baseName } from '@shared/format';
-import { raceResumeDirectly, raceTerminalNeedsAttention } from '@shared/race';
-import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
+import { compareRaceViewModelPriority, isRaceViewModelDismissed } from '@shared/raceViewModel';
 import { isKnownEngineId } from '@shared/types';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { SwipeRail } from '../components/SwipeRail';
@@ -39,9 +39,7 @@ import { FolderBrowser } from '../components/FolderBrowser';
 import { WorkspaceCreateSheet } from '../components/WorkspaceCreateSheet';
 import { CollapsibleGroup, GroupNewChatSheet, HomeCreateSheet, PinnedGroup } from '../components/HomeCreateSheets';
 import {
-  compareHomeRace,
   groupSessions,
-  isRaceRunning,
   PINNED_GROUP_KEY,
   readStoredCollapsed,
   readStoredGroupSteps,
@@ -67,7 +65,6 @@ import { haptics } from '../services/haptics';
 // 让「离开首页前的 tab 与滚动位置」在返回时恢复。手动切 tab 仍保持原有
 // 「滚动位置随分区重置」：restore 只在首页本次挂载的初始 tab 上执行一次。
 let homeSavedScroll = 0;
-
 
 // ── 新建对话弹层数据缓存（模块级：HomePage 重挂载不丢）──
 // 引擎可用性在桌面侧是 spawn CLI 的秒级重探测，不能每次开弹层/重挂首页都
@@ -117,16 +114,18 @@ export default function HomePage(): JSX.Element {
   const approvals = useRemoteStore((s) => s.approvals);
   const cronRuns = useRemoteStore((s) => s.cronRuns);
   useInterruptedStoreVersion();
-  // 连接建立中（首连/重连）→ 品牌 logo 播拉霸动效；已连接/掉线 → 静态 mark
+  // 连接建立中（首连/重连）→ 品牌 logo 播拉霸动效（经 1.5s 瞬态宽限平滑短闪）；已连接/掉线 → 静态 mark
   const connState = useRemoteStore((s) => s.connState);
-  const connWorking = connState === 'connecting' || connState === 'reconnecting';
+  const displayConnState = useDisplayConnState();
+  const connWorking = displayConnState === 'connecting' || displayConnState === 'reconnecting';
   const sessionsLoaded = useRemoteStore((s) => s.sessionsLoaded);
   const refreshAll = useRemoteStore((s) => s.refreshAll);
   const refreshSessions = useRemoteStore((s) => s.refreshSessions);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
-  const races = useRemoteStore((s) => s.races);
+  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
+  const races = useMemo(() => Object.values(raceViewModels ?? {}), [raceViewModels]);
   const activeHomeRaces = useMemo(() => {
-    return (races ?? [])
+    return races
       .filter((r) => {
         // 已归档 / 已删除对话的赛马无需展示到首页
         if (r.parentSessionId) {
@@ -136,9 +135,9 @@ export default function HomePage(): JSX.Element {
         if (r.stage === 'config') return false;
         if (r.stage !== 'done') return true;
         // 终态：只留「需要人工决策」的（修复预算耗尽未交付）与错误/中断。
-        return raceTerminalNeedsAttention(r) || !!r.error || !!r.interrupted;
+        return r.needsAttention || !!r.error || !!r.interrupted;
       })
-      .sort(compareHomeRace);
+      .sort(compareRaceViewModelPriority);
   }, [races, sessions]);
 
   // 赛马提示条的「关闭记忆」：按各自签名过滤未关闭赛马
@@ -146,10 +145,7 @@ export default function HomePage(): JSX.Element {
   const dismissRaceNotice = useRemoteStore((s) => s.dismissRaceNotice);
 
   const visibleHomeRaces = useMemo(() => {
-    return activeHomeRaces.filter((r) => {
-      const sig = raceNoticeDismissed[r.id];
-      return resolveVisibleRaceNotice(r, sig) !== null;
-    });
+    return activeHomeRaces.filter((r) => !isRaceViewModelDismissed(r, raceNoticeDismissed[r.id]));
   }, [activeHomeRaces, raceNoticeDismissed]);
 
   const activeHomeRace = visibleHomeRaces[0];
@@ -160,17 +156,17 @@ export default function HomePage(): JSX.Element {
 
   // 正在关闭的签名（离场动画窗口）：仅当它与当前赛马签名一致时才走离场态
   const [dismissingRaceNoticeSig, setDismissingRaceNoticeSig] = useState<string | null>(null);
-  const homeRaceSig = activeHomeRace ? raceNoticeSignature(activeHomeRace) : '';
+  const homeRaceSig = activeHomeRace?.noticeSignature ?? '';
   const dismissingRaceNotice = dismissingRaceNoticeSig !== null && dismissingRaceNoticeSig === homeRaceSig;
 
   const handleDismissRaceNotice = useCallback((): void => {
     if (!activeHomeRace) return;
-    const sig = raceNoticeSignature(activeHomeRace);
+    const sig = activeHomeRace.noticeSignature;
     setDismissingRaceNoticeSig(sig);
     window.setTimeout(() => {
       setDismissingRaceNoticeSig((cur) => (cur === sig ? null : cur));
-      const latest = (useRemoteStore.getState().races ?? []).find((r) => r.id === activeHomeRace.id);
-      if (!latest || raceNoticeSignature(latest) !== sig) return;
+      const latest = useRemoteStore.getState().raceViewModels?.[activeHomeRace.id];
+      if (!latest || latest.noticeSignature !== sig) return;
       dismissRaceNotice(activeHomeRace.id, sig);
     }, 210);
   }, [activeHomeRace, dismissRaceNotice]);
@@ -187,14 +183,14 @@ export default function HomePage(): JSX.Element {
   // 「本次关掉了谁」反而更差：第二批关闭会覆盖 ref，点旧 toast 的撤销会串味。
   const handleDismissAllVisibleRaces = useCallback((): void => {
     if (visibleHomeRaces.length === 0) return;
-    const targets = visibleHomeRaces.map((r) => ({ id: r.id, sig: raceNoticeSignature(r) }));
+    const targets = visibleHomeRaces.map((r) => ({ id: r.id, sig: r.noticeSignature }));
     setDismissingRaceNoticeSig('multi');
     window.setTimeout(() => {
       setDismissingRaceNoticeSig((cur) => (cur === 'multi' ? null : cur));
-      const latestRaces = useRemoteStore.getState().races ?? [];
+      const latestMap = useRemoteStore.getState().raceViewModels ?? {};
       for (const t of targets) {
-        const cur = latestRaces.find((r) => r.id === t.id);
-        if (cur && raceNoticeSignature(cur) === t.sig) {
+        const cur = latestMap[t.id];
+        if (cur && cur.noticeSignature === t.sig) {
           dismissRaceNotice(t.id, t.sig);
         }
       }
@@ -636,16 +632,16 @@ export default function HomePage(): JSX.Element {
           setNonGitConfirm({
             cwd: opts.cwd,
             workspaceId: opts.workspaceId,
-            label: targetLabel || opts.cwd?.split(/[\\/]/).filter(Boolean).pop() || '当前目录',
+            label: targetLabel || opts.cwd?.split(/[\\/]/).filter(Boolean).pop() || t('currentFolder'),
           });
         }
         // 其余 worktree 类型化错误（WORKTREE_* 前缀）；旧桌面内部错误码被掩码为
         // -32603 internal_error，此时仅凭本次请求带 worktree 归因到隔离创建失败。
         else if (err.message.startsWith('WORKTREE_') || (opts.worktree && err.code === -32603)) showToast(t('worktreeCreateFailed'));
-        else if (err.code === -32602) showToast('参数无效（工作区可能已被删除）');
-        else showToast('新建失败（引擎可能未安装）');
+        else if (err.code === -32602) showToast(t('createInvalidWorkspace'));
+        else showToast(t('createFailedEngine'));
       } else {
-        showToast('新建失败（连接可能已断开）');
+        showToast(t('createFailedConnection'));
       }
       return false;
     } finally {
@@ -677,7 +673,7 @@ export default function HomePage(): JSX.Element {
       setTrustAsk(null);
       await createSession(opts, targetLabel);
     } catch {
-      showToast('信任确认失败，请重试');
+      showToast(t('trustFailed'));
       setCreatingTarget(null);
     }
   };
@@ -692,13 +688,18 @@ export default function HomePage(): JSX.Element {
     refreshAllOnNavigate('home-mount');
   }, [refreshAll]);
 
-  // 回前台三通道重拉（含 bfcache 还原与飞行模式恢复的 online）——此前只接了
-  // visibilitychange，恢复场景下列表会停在旧数据。
+  // 回前台三通道重拉（含 bfcache 还原与飞行模式恢复的 online）：
+  // 先等连接就绪（由 client.ensureForegroundConnection 承担 1-RTT 游标/按需刷新），
+  // 仅当首屏尚未拉全或确需补齐待合流角标时再动作，避免与 auth 窗口争抢并发与限流桶。
   useForeground(() => {
-    // 认证窗口零业务 RPC（方案 §6 第 7 条 / I17）：未 ready 时整轮刷新只会在黑洞里
-    // 耗满超时，还可能把正在认证的连接打掉（桌面未认证业务帧累计 4001 后关连接）。
-    if (connState === 'ready') void refreshAll('foreground');
-    fetchPendingMerge();
+    void (async () => {
+      const ok = useRemoteStore.getState().connState === 'ready' ? true : await client.waitReady(6_000);
+      if (!ok || document.visibilityState !== 'visible') return;
+      if (!useRemoteStore.getState().sessionsLoaded) {
+        scheduleAutoRefreshAll('foreground');
+      }
+      fetchPendingMerge();
+    })();
   });
 
   // 赛马状态轮询：race.updated 推送之外的首页兜底（角色回合期间无逐条事件推送，
@@ -763,7 +764,7 @@ export default function HomePage(): JSX.Element {
             regularSessions,
             workspaces,
             sortKey,
-            isZh ? '聊天' : 'Chats',
+            t('groupChatLabel'),
             hideEmptyGroups ? undefined : treeUniverse,
           )
         : [],
@@ -971,11 +972,11 @@ export default function HomePage(): JSX.Element {
                 let interruptedCount = 0;
                 const resumableRaceIds: string[] = [];
                 for (const r of visibleHomeRaces) {
-                  if (r.error || raceTerminalNeedsAttention(r)) failedCount += 1;
+                  if (r.error || r.needsAttention) failedCount += 1;
                   else if (r.interrupted) interruptedCount += 1;
-                  if (raceResumeDirectly(r)) resumableRaceIds.push(r.id);
+                  if (r.canResumeDirectly) resumableRaceIds.push(r.id);
                   if (r.awaitingDecision || r.awaitingFinalize) awaitingCount += 1;
-                  if (isRaceRunning(r)) runningCount += 1;
+                  if (r.running) runningCount += 1;
                 }
 
                 return (
@@ -1066,7 +1067,7 @@ export default function HomePage(): JSX.Element {
                       <CollapsibleGroup open={racesExpanded}>
                         <div className="no-scrollbar max-h-[232px] divide-y divide-line/30 overflow-y-auto overscroll-contain border-t border-line/25 px-1 pb-1 pt-0.5">
                           {visibleHomeRaces.map((r) => {
-                            const isBusy = isRaceRunning(r);
+                            const isBusy = r.running;
                             const label = stageLabelForRace(r, t);
                             return (
                               <div key={r.id} className="flex w-full items-center gap-1.5">
@@ -1086,7 +1087,7 @@ export default function HomePage(): JSX.Element {
                                         <BrandSpinner size={12} color="var(--accent)" />
                                       ) : r.awaitingDecision || r.awaitingFinalize ? (
                                         <span className="h-2 w-2 rounded-full bg-accent animate-pulse" />
-                                      ) : r.error || raceTerminalNeedsAttention(r) ? (
+                                      ) : r.error || r.needsAttention ? (
                                         <span className="h-2 w-2 rounded-full bg-err" />
                                       ) : r.interrupted ? (
                                         <span className="h-2 w-2 rounded-full bg-warn" />
@@ -1107,7 +1108,7 @@ export default function HomePage(): JSX.Element {
                                     <ArrowUpRight size={11} className="opacity-75" />
                                   </span>
                                 </button>
-                                {raceResumeDirectly(r) && (
+                                {r.canResumeDirectly && (
                                   <div className="pr-1.5 shrink-0">
                                     <HomeRaceResumeChip raceId={r.id} />
                                   </div>
@@ -1121,7 +1122,7 @@ export default function HomePage(): JSX.Element {
                   </SwipeRail>
                 );
               })() : homeRaceNotice ? (() => {
-                const raceBusy = isRaceRunning(homeRaceNotice);
+                const raceBusy = homeRaceNotice.running;
                 const stageLabel = stageLabelForRace(homeRaceNotice, t);
 
                 return (
@@ -1144,7 +1145,7 @@ export default function HomePage(): JSX.Element {
                           haptics.impact('light');
                           location.hash = `#race/${homeRaceNotice.id}`;
                         }}
-                        className={raceResumeDirectly(homeRaceNotice)
+                        className={homeRaceNotice.canResumeDirectly
                           ? 'flex min-w-0 flex-1 items-center justify-between gap-2 text-left transition active:opacity-90'
                           : 'flex w-full items-center justify-between gap-2.5 p-2.5 text-left transition active:opacity-90'}
                       >
@@ -1160,7 +1161,7 @@ export default function HomePage(): JSX.Element {
                             <span className="text-[14px] leading-none select-none">🏇</span>
                             {raceBusy ? (
                               <PlanetOrbit targetSize={28} />
-                            ) : homeRaceNotice.error || raceTerminalNeedsAttention(homeRaceNotice) ? (
+                            ) : homeRaceNotice.error || homeRaceNotice.needsAttention ? (
                               <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-err ring-1.5 ring-bg-panel" />
                             ) : homeRaceNotice.interrupted ? (
                               <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn ring-1.5 ring-bg-panel" />
@@ -1182,7 +1183,7 @@ export default function HomePage(): JSX.Element {
                         </span>
                       </button>
                     );
-                    if (raceResumeDirectly(homeRaceNotice)) {
+                    if (homeRaceNotice.canResumeDirectly) {
                       return (
                         <div className="flex w-full items-center gap-2 p-2.5">
                           {mainBtn}
@@ -1236,7 +1237,7 @@ export default function HomePage(): JSX.Element {
                           }}
                         >
                           <span className="min-w-0 flex-1 truncate font-medium">
-                            {sess?.title || a.title || '待审批操作'}
+                            {sess?.title || a.title || t('pendingApprovalItem')}
                           </span>
                           <span className="shrink-0 font-mono text-[10px] text-ink-faint">
                             {a.isQuestion ? (isZh ? '向你提问' : 'Question') : (isZh ? '等待授权' : 'Approval')}
@@ -1389,7 +1390,7 @@ export default function HomePage(): JSX.Element {
     {/* 🔍 搜索按钮 */}
     <button
       onClick={toggleSearch}
-      aria-label="搜索会话"
+      aria-label={t('searchSessions')}
       aria-expanded={searchOpen}
       className="flex h-9 w-9 items-center justify-center rounded-full transition-transform active:scale-90"
       style={{
@@ -1428,7 +1429,7 @@ export default function HomePage(): JSX.Element {
     {/* ✦ 新建对话按钮：金色高光圆钮 */}
     <button
       onClick={openCreate}
-      aria-label="新建对话"
+      aria-label={t('newChat')}
       className="flex h-9 w-9 items-center justify-center rounded-full text-white transition-transform active:scale-90"
       style={{
         background: 'var(--accent)',

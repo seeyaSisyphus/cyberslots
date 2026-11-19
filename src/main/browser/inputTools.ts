@@ -5,6 +5,8 @@
 import type { CDPSession, Dialog, Page } from "playwright-core";
 
 import type { ActionKind, ActionScope } from "./actionScope";
+import { isIncludeSnapshotRequested } from "./actionDeltaHeader";
+import { INCLUDE_SNAPSHOT_PROP } from "./policyCoreSchemas";
 import { resolveSelectorPointInFrames, uploadInFrames } from "./frameTools";
 import type { PageRef } from "./pageRef";
 import type { BrowserToolDef } from "./policy";
@@ -94,10 +96,7 @@ export const DRAG_TOOL_DEF: BrowserToolDef = {
         type: "integer",
         description: "Interpolated mousemove steps during drag (1-50, default 10).",
       },
-      includeSnapshot: {
-        type: "boolean",
-        description: "Append a fresh snapshot to the result (default false).",
-      },
+      includeSnapshot: INCLUDE_SNAPSHOT_PROP,
     },
     additionalProperties: false,
   },
@@ -120,10 +119,7 @@ export const HANDLE_DIALOG_TOOL_DEF: BrowserToolDef = {
         type: "string",
         description: "Optional text to enter when accepting a prompt dialog.",
       },
-      includeSnapshot: {
-        type: "boolean",
-        description: "Append a fresh snapshot after handling the dialog (default false).",
-      },
+      includeSnapshot: INCLUDE_SNAPSHOT_PROP,
     },
     required: ["action"],
     additionalProperties: false,
@@ -289,7 +285,7 @@ export async function runDragTool(
   execution: ExecutionContext,
 ): Promise<PageToolResult> {
   const steps = typeof args.steps === "number" ? args.steps : 10;
-  const scope = h.beginActionScope(sessionId, ref, page, "drag", args.includeSnapshot === true);
+  const scope = h.beginActionScope(sessionId, ref, page, "drag", isIncludeSnapshotRequested(args.includeSnapshot));
   const err = await h.scoped(sessionId, ref, scope, execution, async () => {
     const src = await resolveDragAnchor(
       h,
@@ -392,7 +388,7 @@ export async function runUploadFileTool(
   const uid = typeof args.uid === "number" ? args.uid : undefined;
   const selector = typeof args.selector === "string" ? args.selector : undefined;
   const targetDesc = uid !== undefined ? `uid=${uid}` : String(selector ?? "");
-  const scope = h.beginActionScope(sessionId, ref, page, "upload", args.includeSnapshot === true);
+  const scope = h.beginActionScope(sessionId, ref, page, "upload", isIncludeSnapshotRequested(args.includeSnapshot));
 
   const errMsg = await h.scoped(sessionId, ref, scope, execution, async (): Promise<string | undefined> => {
     try {

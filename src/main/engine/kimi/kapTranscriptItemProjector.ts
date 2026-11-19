@@ -5,7 +5,8 @@
  */
 import type { GoalInfo } from '@shared/types';
 
-import { asRecord, type KapAuditSummary } from './kapCommon';
+import type { KapAuditSummary } from './kapCommon';
+import { kapRecord, parseKapJsonValue } from './dialect/wireParse';
 import {
   goalToLegacySnapshot,
   idOf,
@@ -62,7 +63,7 @@ export function extractKapToolArgs(item: ConversationToolCallItem): { args?: unk
   if (item.input !== undefined && item.input !== null) return { args: item.input };
   if (item.input_text) {
     try {
-      return { args: JSON.parse(item.input_text) as unknown };
+      return { args: parseKapJsonValue(item.input_text) };
     } catch {
       return { description: item.input_text };
     }
@@ -109,7 +110,7 @@ export function scanToolMetadata(
     const item = stored.items.get(itemId);
     if (!item || item.type !== 'tool_call') continue;
     if (Array.isArray(item.agent_refs) && item.agent_refs.length > 0) {
-      recordToolAgentRefs(ctx, agentId, item.item_id, item.agent_refs, asRecord(item.display), discoverChild);
+      recordToolAgentRefs(ctx, agentId, item.item_id, item.agent_refs, kapRecord(item.display), discoverChild);
     }
     if (item.interaction_id && isKapToolInteractionResolved(item)) {
       ctx.resolveInteractionOnce(agentId, item.interaction_id);
@@ -192,7 +193,7 @@ function projectUserItem(
 ): void {
   if (item.placement === 'opener') {
     const started = proj.startedTurns.get(stored.header.turn_id);
-    const originKind = strOf(asRecord(item.origin)?.kind);
+    const originKind = strOf(kapRecord(item.origin)?.kind);
     if (started && originKind) started.originKind = originKind;
     if (Array.isArray(item.prompt_ids) && item.prompt_ids[0] && started && !started.promptId) {
       started.promptId = item.prompt_ids[0];
@@ -283,7 +284,7 @@ function projectToolCallItem(
 ): void {
   const toolCallId = item.item_id;
   if (!toolCallId || proj.toolClosed.has(toolCallId)) return;
-  const display = asRecord(item.display);
+  const display = kapRecord(item.display);
   const displayKind = strOf(display?.kind);
   if (item.name === 'TodoList' || displayKind === 'todo_list') return;
 
@@ -318,8 +319,8 @@ function projectToolCallItem(
 
   const rawProgress =
     strOf(item.note) ??
-    strOf(asRecord(item.fields)?.progress) ??
-    strOf(asRecord(item.fields)?.text) ??
+    strOf(kapRecord(item.fields)?.progress) ??
+    strOf(kapRecord(item.fields)?.text) ??
     (!terminal ? strOf(item.output) : undefined);
   const progressLine = rawProgress ? lastLine(rawProgress) : '';
   if (progressLine && proj.toolProgress.get(toolCallId) !== progressLine) {

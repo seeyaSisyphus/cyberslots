@@ -61,6 +61,7 @@
     "check:ci:static": "node scripts/run-gates.mjs ci-static",
     "check:ci:behavior": "node scripts/run-gates.mjs ci-behavior",
     "check:ci:coverage": "node scripts/run-gates.mjs ci-coverage",
+    "check:seam": "node scripts/run-seam-tests.mjs",
     "check:staged": "node scripts/staged-typecheck.mjs",
     "check:deps": "node scripts/check-deps.mjs",
     "gates:list": "node scripts/run-gates.mjs --list",

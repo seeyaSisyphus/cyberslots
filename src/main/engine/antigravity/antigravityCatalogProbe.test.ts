@@ -16,7 +16,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createFakeAntigravityAcpProcess } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 import { getAntigravityCatalog } from './antigravityCatalog';
-import { warmAntigravityCatalog } from './antigravityCatalogProbe';
+import { extractAntigravityCatalogFromSession, warmAntigravityCatalog } from './antigravityCatalogProbe';
 import type { AntigravityAcpProcess } from './AntigravityAcpProcess';
 import type { AntigravityCredentialSpec as AntigravityAccountEnvironment } from '../../providers/antigravity/ports';
 import type { AntigravitySpawnSpec } from './resolveAntigravity';
@@ -273,6 +273,82 @@ describe('warmAntigravityCatalog · 并发探测按 catalogKey 隔离', () => {
       }),
     ]);
   });
+
+  it('availableModels 含 variant 后缀时直接派生每模型思考档与默认档，零切模零 loadSession，且统一上报 CyberSlots clientInfo', async () => {
+    const key = uniqueKey('zero-switch');
+    let setModelCalls = 0;
+    let loadSessionCalls = 0;
+    let seenClientInfo: unknown;
+
+    const proc = createFakeAntigravityAcpProcess({
+      initialize: async (params) => {
+        seenClientInfo = (params as { clientInfo?: unknown })?.clientInfo;
+        return { protocolVersion: 1, agentInfo: { name: 'antigravity-cli', version: '1.5.8' } };
+      },
+      newSession: async () => ({
+        sessionId: 'session-zero-switch',
+        configOptions: [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'gemini-4-argon',
+            options: [
+              { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+              { value: 'claude-opus-4-6-thinking', name: 'Claude Opus 4.6 (Thinking)' },
+            ],
+          },
+        ],
+        models: {
+          currentModelId: 'gemini-4-argon-medium',
+          availableModels: [
+            { modelId: 'gemini-4-argon-medium', name: 'Gemini 4 Argon (Medium)' },
+            { modelId: 'gemini-4-argon-low', name: 'Gemini 4 Argon (Low)' },
+            { modelId: 'gemini-4-argon-high', name: 'Gemini 4 Argon (High)' },
+            { modelId: 'claude-opus-4-6-thinking-high', name: 'Claude Opus 4.6 (High)' },
+            { modelId: 'claude-opus-4-6-thinking-low', name: 'Claude Opus 4.6 (Low)' },
+          ],
+        },
+      }),
+      unstable_setSessionModel: async () => {
+        setModelCalls += 1;
+        return {};
+      },
+      loadSession: async () => {
+        loadSessionCalls += 1;
+        return { configOptions: [] };
+      },
+      closeSession: async () => ({}),
+    });
+
+    const result = await warmAntigravityCatalog({
+      account: account(1, key),
+      force: true,
+      settleMs: 0,
+      timeoutMs: 2_000,
+      resolveSpawn: () => spawn,
+      createProcess: () => proc,
+    });
+
+    expect(result).toMatchObject({ ok: true, cliIdentity: key, models: 2 });
+    expect(setModelCalls).toBe(0);
+    expect(loadSessionCalls).toBe(0);
+    expect(seenClientInfo).toEqual({ name: 'CyberSlots', version: '0.1.0' });
+    expect(getAntigravityCatalog(key, '1.5.8')?.models).toEqual([
+      expect.objectContaining({
+        slug: 'gemini-4-argon',
+        efforts: ['low', 'medium', 'high'],
+        defaultEffort: 'medium',
+      }),
+      expect.objectContaining({
+        slug: 'claude-opus-4-6-thinking',
+        efforts: ['low', 'high'],
+        defaultEffort: 'high',
+      }),
+    ]);
+    expect(getAntigravityCatalog(key, '1.5.9')).toBeUndefined();
+  });
 });
 
 describe('warmAntigravityCatalog · 未安装 / spawn 同步抛错', () => {
@@ -306,5 +382,61 @@ describe('warmAntigravityCatalog · 未安装 / spawn 同步抛错', () => {
     });
     expect(result).toMatchObject({ ok: false, models: 0, error: 'spawn EINVAL' });
     expect(getAntigravityCatalog(key)).toBeUndefined();
+  });
+
+  it('extractAntigravityCatalogFromSession 可直接复用于从 session/new 提取完整目录（含混合矩阵与无矩阵回退）', () => {
+    const extracted = extractAntigravityCatalogFromSession({
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'gpt-oss-120b-medium',
+          options: [
+            { value: 'gemini-3-flash', name: 'Gemini 3 Flash' },
+            { value: 'gpt-oss-120b-medium', name: 'GPT OSS 120B' },
+          ],
+        },
+        {
+          id: 'thought_level',
+          name: 'Thinking',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'medium',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'medium', name: 'Medium' },
+          ],
+        },
+      ],
+      models: {
+        currentModelId: 'gpt-oss-120b-medium',
+        availableModels: [
+          { modelId: 'gemini-3-flash-low', name: 'Gemini 3 Flash (Low)' },
+          { modelId: 'gemini-3-flash-high', name: 'Gemini 3 Flash (High)' },
+          { modelId: 'gpt-oss-120b-medium', name: 'GPT OSS 120B' },
+        ],
+      },
+    });
+    expect(extracted.hasVariantMatrix).toBe(true);
+    expect(extracted.initialModel).toBe('gpt-oss-120b-medium');
+    expect(extracted.models).toEqual([
+      expect.objectContaining({
+        slug: 'gemini-3-flash',
+        displayName: 'Gemini 3 Flash',
+        efforts: ['low', 'high'],
+        defaultEffort: 'low',
+      }),
+      expect.objectContaining({
+        slug: 'gpt-oss-120b-medium',
+        displayName: 'GPT OSS 120B',
+        efforts: ['low', 'medium'],
+        defaultEffort: 'medium',
+      }),
+    ]);
+
+    const emptyExtracted = extractAntigravityCatalogFromSession({});
+    expect(emptyExtracted).toEqual({ models: [], hasVariantMatrix: false, initialModel: '' });
   });
 });

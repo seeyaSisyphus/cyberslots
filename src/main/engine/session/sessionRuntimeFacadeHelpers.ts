@@ -22,6 +22,7 @@ export function ensureSessionBgTasks(
   sessionId: string,
   isHandovering: (sessionId: string) => boolean,
   forward: (sessionId: string, event: EngineEvent) => void,
+  onBackgroundTasksSnapshot?: (sessionId: string, snapshot: BackgroundTaskSnapshot) => void,
 ): BackgroundTaskRegistry | undefined {
   const rec = sessions.get(sessionId);
   if (!rec) return undefined;
@@ -29,6 +30,7 @@ export function ensureSessionBgTasks(
     if (rec.meta.status === 'closed' && !isHandovering(sessionId)) return undefined;
     rec.bgTasks = new BackgroundTaskRegistry(sessionId, (snapshot) => {
       forward(sessionId, { type: 'background.tasks', snapshot });
+      onBackgroundTasksSnapshot?.(sessionId, snapshot);
     });
   }
   return rec.bgTasks;
@@ -43,20 +45,22 @@ export function resetSessionEngineBgTasks(s: LiveSession): void {
   }
 }
 
-/** 消息修订签名（驻留用 store rev，未驻留用文件 mtimeMs:size）。 */
+/** 远程摘要签名：驻留或 pendingEvict 在飞写链期间用 store rev；未驻留合并 `.json` 与 `.journal.jsonl` 的 mtimeMs:size。 */
 export function computeMessageRevisionStamp(
-  messageStore: Pick<MessageStore, 'isResident' | 'revOf'>,
+  messageStore: Pick<MessageStore, 'revOfIfResident' | 'pendingEvictRev'>,
   messagesFile: (sessionId: string) => string,
   sessionId: string,
 ): string | undefined {
-  if (messageStore.isResident(sessionId)) {
-    return `r${messageStore.revOf(sessionId)}`;
-  }
+  const rev = messageStore.revOfIfResident(sessionId) ?? messageStore.pendingEvictRev?.(sessionId);
+  if (rev !== undefined) return `r${rev}`;
   try {
     const f = messagesFile(sessionId);
-    if (!existsSync(f)) return '0';
-    const st = statSync(f);
-    return `${Math.floor(st.mtimeMs)}:${st.size}`;
+    const jf = f.replace(/\.json$/, '.journal.jsonl');
+    const sStat = existsSync(f) ? statSync(f) : undefined;
+    const jStat = existsSync(jf) ? statSync(jf) : undefined;
+    if (!sStat && !jStat) return '0';
+    const base = sStat ? `${Math.floor(sStat.mtimeMs)}:${sStat.size}` : '0';
+    return jStat ? `${base}+j${Math.floor(jStat.mtimeMs)}:${jStat.size}` : base;
   } catch {
     return undefined;
   }
@@ -137,8 +141,8 @@ export async function compactSessionRuntime(deps: {
 export function evaluateLongSilenceInvariantsForSessions(
   sessions: Map<string, LiveSession>,
   turnInvariants: Pick<TurnInvariantMonitor, 'evaluateSilentFinalize'>,
+  now = Date.now(),
 ): void {
-  const now = Date.now();
   for (const s of sessions.values()) {
     if (!s.adapter || s.meta.status !== 'idle') continue;
     if (now - s.adapterLastUsedAt < 10 * 60_000) continue;
