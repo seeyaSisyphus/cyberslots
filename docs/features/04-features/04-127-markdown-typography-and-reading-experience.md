@@ -330,14 +330,14 @@
 
 1. **字体栈改为「系统 CJK 优先 + 内置分片回退」（`tailwind.config.js` / `mobile/tailwind.config.ts` / 双端 `body`）**：首项 `'"Noto Sans CJK SC"'`，次项 `'"Noto Sans SC"'` 内置 WOFF2。Linux 直接命中系统字体拿到 `hintslight` 纵向网格对齐，横画收敛为单像素实线；未安装该系统字体的 Windows / macOS 无缝落回内置分片。换字体前先做了度量核验：两字体行高 `27.9375px`、字宽 `90.0156px` 逐像素一致，墨迹质心差 <0.5px，排版零位移。移动端仅补一份 `fontFamily.sans`（此前无该配置）使显式 `font-sans` 组件与 `body` 同源，PWA 在 Linux 浏览器中同样受益。
 2. **附属页字体栈对齐**：`src/renderer/popup.html`（内置浏览器独立弹窗）、`resources/notify-popup/notify-popup.html`（失焦悬浮通知）、`src/main/webbrowser/annotationLayer.ts`（提取 `UI_FONT` 常量替换注入样式表内 8 处裸 `system-ui`）三处同源前置，杜绝「主窗换了、浮窗还是旧观感」。
-3. **深色三阶墨色重建（双端 `index.css`）**：`--ink: #eceae3`（对 `--bg` **14.58:1**，桌面；移动端 `#1b1814` 上 14.69:1）、`--ink-soft: #c6c2b8`、`--ink-faint: #a09b92`；CIELAB 明度 `92.67 / 78.49 / 64.15`，相邻差 **14.18** 与 **14.34**（互差仅 0.16，真等距），主次层级一眼可分。`--ink-faint` 取值的两条硬约束同时成立：在 `--bg-input`（`#211f1e`）上 **5.94:1**（守在占位符 5.0–6.0:1 区间），在最亮深色底 `--bg-active`（`#363330`）上 **4.54:1**（≥ WCAG AA 4.5:1）—— 后者一次性修好双端全部 `bg-bg-active + text-ink-faint` 计数微胶囊，不必逐组件调类。
-4. **附属面墨色同源**：`src/main/windowTheme.ts` 原生标题栏 `symbol`、`src/main/webbrowser/annotationLayer.ts` 的 `PALETTE.dark`、`src/renderer/popup.html` 的 `--bar-fg` / `--input-fg`、`resources/notify-popup/notify-popup.html` 的 `[data-mode='dark']` 三阶、`src/shared/appScrollbar.ts` 的暗底探测返回值与 `SCROLLBAR_INK_ON_DARK_BACKGROUND` 全部对齐 `#eceae3` 家族（该常量注释原本就声明「同主程序 dark 皮肤 `--ink`」，属实现漂移）。
-5. **批注层占位符回到契约 162**：`textarea::placeholder` 改取 `var(--cs-faint)`（`#a09b92` vs `#211f1e` = 5.94:1），占位态与正文重新分层。
+3. **深色三阶墨色重建（双端 `index.css`）**：`--ink: #eceae3`（对 `--bg` **14.58:1**，桌面；移动端 `#1b1814` 上 14.69:1）、`--ink-soft: #c6c2b8`、`--ink-faint: #a09b92`；CIELAB 明度 `92.67 / 78.49 / 64.15`，相邻差 **14.18** 与 **14.34**（互差仅 0.16，真等距），主次层级一眼可分。（本项为该轮取值；2026-11-19 用户反馈「深色白文字太亮、扎眼睛」后已护眼降亮至 `#cecdc3 / #b0aca2 / #969188`，并把标题/粗体微提亮到 `#e4e2da`，**现状以 §7 为准**。）`--ink-faint` 取值的两条硬约束同时成立：在 `--bg-input`（`#211f1e`）上 **5.94:1**（守在占位符 5.0–6.0:1 区间），在最亮深色底 `--bg-active`（`#363330`）上 **4.54:1**（≥ WCAG AA 4.5:1）—— 后者一次性修好双端全部 `bg-bg-active + text-ink-faint` 计数微胶囊，不必逐组件调类。
+4. **附属面墨色同源**：`src/main/windowTheme.ts` 原生标题栏 `symbol`、`src/main/webbrowser/annotationLayer.ts` 的 `PALETTE.dark`、`src/renderer/popup.html` 的 `--bar-fg` / `--input-fg`、`resources/notify-popup/notify-popup.html` 的 `[data-mode='dark']` 三阶、`src/shared/appScrollbar.ts` 的暗底探测返回值与 `SCROLLBAR_INK_ON_DARK_BACKGROUND` 全部对齐当时的 `#eceae3` 家族（该常量注释原本就声明「同主程序 dark 皮肤 `--ink`」，属实现漂移；§7 降亮后该家族整体换为 `#cecdc3`）。
+5. **批注层占位符回到契约 162**：`textarea::placeholder` 改取 `var(--cs-faint)`（该轮 `#a09b92` vs `#211f1e` = 5.94:1；§7 降亮后为 `#969188` = 5.24:1），占位态与正文重新分层。
 6. **断言口径加固（`test/typography.test.ts`）**：同源断言改为**按各文件 `dark` 块分块解析**后比对（原实现整文件 `toContain`，其他分支或注释里出现同值即可假通过）；补齐 `--bg-active` AA 断言、CIELAB 等距上界 `|ΔL*₁ − ΔL*₂| ≤ 2`、批注层 `::placeholder` 必须绑定 `--cs-faint`、四类附属面字体栈首项，以及 `appScrollbar` 暗底墨色与本对话同源。
 
 #### 验证与结果
 
-- **离屏真机计算样式探针（本机 Electron 同版本）**：加载真实 `resources/notify-popup/notify-popup.html`（`data-mode="dark"`）与 `src/renderer/popup.html`，`getComputedStyle` 实测 `fontFamily` 均以 `"Noto Sans CJK SC"` 开头，前景色精确为 `rgb(236, 234, 227)`（`#eceae3`）、`rgb(198, 194, 184)`（`#c6c2b8`）、`rgb(160, 155, 146)`（`#a09b92`）。
+- **离屏真机计算样式探针（本机 Electron 同版本）**：加载真实 `resources/notify-popup/notify-popup.html`（`data-mode="dark"`）与 `src/renderer/popup.html`，`getComputedStyle` 实测 `fontFamily` 均以 `"Noto Sans CJK SC"` 开头，前景色精确为 `rgb(236, 234, 227)`（`#eceae3`）、`rgb(198, 194, 184)`（`#c6c2b8`）、`rgb(160, 155, 146)`（`#a09b92`）（该轮值；§7 降亮后同一探针复测为 `rgb(206, 205, 195)` / `rgb(176, 172, 162)` / `rgb(150, 145, 136)`）。
 - **单测**：开发回合 `npx vitest run test/typography.test.ts src/shared/appScrollbar.test.ts src/main/windowTheme.test.ts src/main/webbrowser/annotationLayer.test.ts src/renderer/src/styles/wcoSafeArea.test.ts src/renderer/src/styles/themeTokens.test.ts test/truncateAxisDecoupling.test.ts` → **7 文件 72 例全绿**（含契约 203 先红自检：未改实现前 `sans[0]`、`4.16 < 4.5`、`#cecdc3` 三处断言精准报红）；文档回合终态复跑 **6 文件 45 例全绿**。按契约 417 **未跑全量**。
 - **门禁**：`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `notes-guard` / `check-deps` / `check-engine-literals` / `contract-verify` / `test-policy-guard`（含 selftest）/ `xagent-boundary-guard`（含 selftest）/ `rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `pricing-check --selftest` 与 `npm run verify:artifacts` 全部通过，`oxlint` 改动文件 0 warn 0 error。
 - **待用户实测**：浅色/深色各查看一遍侧栏 13px 会话列表、`bg-bg-active` 计数胶囊、落地页 12px 说明、15px 正文、输入框占位符，以及失焦通知浮窗、内置浏览器弹窗与批注输入卡 —— 期望汉字横画干脆不再发雾，正文/副标题/占位符三级分明。
@@ -349,6 +349,29 @@
 在 Electron 44 离屏窗口对六组候选做同屏对照（CDP `CSS.getPlatformFontsForNode` 核实真实命中字体 + 逐行核心/边缘像素统计）：① 当前 `"Noto Sans CJK SC"` 优先（400）；② `system-ui` 优先；③ `Ubuntu` 等西文栈 + CJK SC；④ `Noto Sans` 西文 + CJK SC；⑤ `"Noto Sans SC"` WOFF2 优先；⑥ CJK SC 正文提权 Medium(500)。结论：**维持 ① 不变**——其 13px 侧栏实心核心像素 335、边缘散射比 3.71，15px 正文核心 1366、散射比 1.78，均为全部 400 字重方案中最高/最低；② 在本机与 ① 渲染完全一致；③④ 会让中点 `·` 与西文变窄（155~156px vs 164.8px）并降低核心像素；⑤ 在 Dark 下 13px 次级说明核心像素 195 vs ① 的 244（少约 20%）、边缘散射比 10.41 vs 8.17（更糊）；⑥ 会让正文 500 与选中态 `font-medium` 撞车并显著增墨。`antialiased` 在 Linux（`Xft.rgba: none`）实测与 `subpixel-antialiased` 像素差为 0，仅 macOS / Windows 暗底有彩边收益，继续保留（契约 48）。本复核无代码改动。
 
 > 行为口诀：**「系统 hinting 先上场，内置分片只做备胎；深色不给灰雾字，三级明度等距排队」**。
+
+### 7. 深色模式正文护眼降亮与标题/粗体微提亮分层（2026-11-19 专项收口 · 契约 611 修订）
+
+用户附深色全屏截图反馈：「我觉得深色模式的白文字太亮了，扎眼睛，怎么调整」。
+
+#### 判据结论：§6 只给了亮度下限、漏了上限（视觉设计收口 / 功能设计遗漏）
+
+§6 的判据是「深色墨色缺亮芯 → 提亮到 ≥14:1」，但**「护眼上限」这一维设计时根本没规划**：字体已切到系统 `Noto Sans CJK SC`，笔画收敛为 1px 锐利实线，不再需要靠抬亮墨色补亮芯；而 `--ink: #eceae3` 对 `--bg` 已达 **14.58:1**（近似纯白）、`--ink-soft: #c6c2b8` 也有 **9.8:1**，满屏正文 / 列表 / 用户气泡同时贴顶亮度，长文阅读即刺眼。参考实现核对：VS Code Dark Modern 的编辑器正文、侧栏与输入框主字统一 `#cccccc`（约 **10.4~11.0:1**）、次级 `#9d9d9d`（约 6.3:1），业界深色正文的护眼落点在 11:1 附近而非 14.6:1。用户选定「正文护眼降亮 + 标题/粗体微提亮分层」（方案 B）作为收口方向。
+
+#### 收口方案
+
+1. **正文三阶护眼降亮（双端 `index.css`）**：`--ink` `#eceae3` → **`#cecdc3`**（对 `#1a1918` **11.0:1**，移动端 `#1b1814` 上 11.07:1）、`--ink-soft` `#c6c2b8` → **`#b0aca2`**（**7.75:1**）、`--ink-faint` `#a09b92` → **`#969188`**（`--bg-input` 上 **5.24:1**，守在占位符 5.0–6.0 区间；最亮深色底 `--bg-active` 上 4.01:1）；CIELAB 明度 `82.23 / 70.42 / 60.35`，相邻差 `11.81` 与 `10.07`（互差 1.74），一级/次级/弱化仍一眼可分，不回到旧的 7.4「主次同亮」。
+2. **标题与重点加粗微提亮分层（方案 B，双端 `index.css`）**：`[data-mode='dark'] .md-body h1~h4` 与 `strong` 单独提亮至 **`#e4e2da`**（对 `--bg` **13.53:1**，CIELAB `89.84`，较正文提亮 **ΔL* 7.61**）：占画面九成的大段正文保持柔和，章节锚点与重点词不靠增重也自然跳出；`[data-mode='dark'] .md-body a strong` 显式 `color: inherit`，加粗链接继续继承品牌金强调色。
+3. **附属深色面一次性同源**：`src/main/windowTheme.ts` 原生标题栏 `symbol`、`src/main/webbrowser/annotationLayer.ts` 的 `PALETTE.dark`、`src/renderer/popup.html` 的 `--bar-fg` / `--input-fg`、`resources/notify-popup/notify-popup.html` 的 `[data-mode='dark']`、`src/shared/appScrollbar.ts` 的 `SCROLLBAR_INK_ON_DARK_BACKGROUND` 与页面墨色探测返回值全部对齐 `#cecdc3` 家族，避免「主窗降亮了、浮窗还是纯白」。
+4. **断言口径同步（`test/typography.test.ts`）**：正文对比度区间由 `14~16.5:1` 改为 **`10.5~12.0:1`**（护眼区间，杜绝回调到近白），阶梯下限 `ΔL* ≥ 10` 且两段互差 ≤2，`--bg-active` 上 `ink-faint` 门槛由 4.5:1 调为 4.0:1（该面为大块底色、非文字承载面），并新增深色标题/粗体 `#e4e2da` 的存在性、对比度 `13.0~14.0:1`、`ΔL* ≥ 6` 与 `a strong { color: inherit }` 断言。
+
+#### 验证与结果
+
+- **离屏真机计算样式探针（本机 Electron 同版本）**：加载真实 `index.css` 与 Markdown 正文，`getComputedStyle` 实测正文 `rgb(206, 205, 195)`、`h3` 与 `strong` `rgb(228, 226, 218)`、链接内加粗 `rgb(212, 168, 83)`、次级 `rgb(176, 172, 162)`、占位符 `rgb(150, 145, 136)`，与 token 定义逐项对齐。
+- **单测**：`npx vitest run test/typography.test.ts src/shared/appScrollbar.test.ts src/renderer/src/styles/themeTokens.test.ts` → **3 文件 32 例全绿**；按契约 417 **未跑全量**。
+- **待用户实测**：深色模式打开含多级标题、列表与加粗词的长对话 —— 正文与左侧会话列表应柔和不扎眼，标题与加粗重点微亮一档可辨，次级说明与输入框占位符仍清晰。
+
+> 行为口诀：**「正文不给纯白脸，标题粗体亮半档；阶梯等距不粘连，长文久看不累眼」**。
 
 ---
 
