@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -11,7 +11,11 @@ import type { FacetedEngineAdapter } from '../EngineAdapter';
 import { QuestionRegistry } from '../lifecycle/questionRegistry';
 import { TurnWatchdog } from '../turnWatchdog';
 import type { AntigravityAdapterOptions } from './AntigravityAdapter';
-import { createAntigravityHarness, waitFor, type AntigravityHarnessOptions } from './fixtures/fakeAgent';
+import {
+  createAntigravityHarness,
+  waitFor,
+  type AntigravityHarnessOptions,
+} from './fixtures/fakeAgent';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -1200,5 +1204,480 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
       code: 'antigravity-model-unavailable',
     });
     expect(of(hDrop.events, 'models.update').map((event) => event.current)).toEqual(['gemini-4-argon']);
+  });
+});
+describe('AntigravityAdapter · run_workflow 聚合卡', () => {
+  const WF_ACP_ID = 'call_wf_probe';
+  const WF_SESSION = '21306894-cc15-4b61-b9ec-e81d8d4ba426';
+  const WF_TASK_ID = `${WF_SESSION}/task-4`;
+  const WF_FAST_ID = '28ac66ae-8915-4b31-92b6-6aff9b963309';
+  const WF_SLOW_ID = '256a2713-f54e-449b-82ef-1fdeef32c298';
+  const WF_DESC = 'Background Probe: Run Fast and Slow agents concurrently';
+  const WF_SCRIPT = 'phase("Background Probe")\nres = await parallel([])\n';
+  const WF_INPUT = { Description: WF_DESC, Script: WF_SCRIPT, WaitMsBeforeAsync: 0 };
+  const WF_SLOW_RESULT = 'SLOW_AGENT_DONE\nReliable software represents the cornerstone.';
+
+  const WF_TASK_LOG_RUNNING = [
+    '- [phase] Background Probe',
+    '- [agent:self] Fast Agent: running',
+    '- [agent:self] Slow Agent: running',
+    '',
+  ].join('\n');
+  const WF_TASK_LOG_IDS = [
+    '- [phase] Background Probe',
+    `- [agent:self] Fast Agent: running (${WF_FAST_ID})`,
+    `- [agent:self] Slow Agent: running (${WF_SLOW_ID})`,
+    '',
+  ].join('\n');
+  const WF_TASK_LOG_DONE = [
+    '- [phase] Background Probe',
+    `- [agent:self] Fast Agent: done (${WF_FAST_ID}): "FAST_AGENT_DONE"`,
+    `- [agent:self] Slow Agent: done (${WF_SLOW_ID}): "SLOW_AGENT_DONE\\nReliable software ...`,
+    '',
+  ].join('\n');
+
+  const WF_PLANNER_ROW = {
+    step_index: 3,
+    source: 'MODEL',
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    tool_calls: [{ name: 'run_workflow', args: WF_INPUT }],
+  };
+  const WF_BACKGROUND_ROW = {
+    step_index: 4,
+    source: 'MODEL',
+    type: 'GENERIC',
+    status: 'RUNNING',
+    content: `Tool is running as a background task with task id: ${WF_TASK_ID}\nTask Description: ${WF_DESC}`,
+  };
+
+  const WF_COMPLETION = {
+    step_index: 6,
+    source: 'SYSTEM',
+    type: 'SYSTEM_MESSAGE',
+    status: 'DONE',
+    content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-19T14:27:28Z sender=${WF_TASK_ID} priority=MESSAGE_PRIORITY_HIGH content=Task id "${WF_TASK_ID}" finished with result:\nWorkflow "${WF_DESC}" completed.\nLogs:\n- [phase] Background Probe\n- [Fast Agent Result]\nFAST_AGENT_DONE\n- [Slow Agent Result]\nSLOW_AGENT_DONE\n</SYSTEM_MESSAGE>`,
+  };
+
+  function writeAt(file: string, text: string): void {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, text, 'utf8');
+  }
+
+  function wfRoot(): string {
+    return mkdtempSync(join(tmpdir(), 'agy-wf-adapter-'));
+  }
+
+  function wfTranscriptPath(appData: string): string {
+    return join(
+      appData,
+      'brain',
+      WF_SESSION,
+      '.system_generated',
+      'logs',
+      'transcript_full.jsonl',
+    );
+  }
+
+  function wfTaskLogPath(appData: string): string {
+    return join(
+      appData,
+      'brain',
+      WF_SESSION,
+      '.system_generated',
+      'tasks',
+      'task-4.log',
+    );
+  }
+
+  function wfChildPath(appData: string, childId: string): string {
+    return join(appData, 'brain', childId, '.system_generated', 'logs', 'transcript_full.jsonl');
+  }
+
+  function wfChildLog(input: {
+    inputTokens: number;
+    cacheReadTokens: number;
+    outputTokens: number;
+    result: string;
+  }): string {
+    return `${[
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        created_at: '2026-11-19T14:00:00Z',
+        content: '<USER_REQUEST>\nDo it\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-19T14:00:04Z',
+        model: 'gemini-3.8-flash-low',
+        input_tokens: input.inputTokens,
+        cache_read_tokens: input.cacheReadTokens,
+        output_tokens: input.outputTokens,
+        tool_calls: [{ name: 'finish', args: { result: input.result } }],
+      }),
+    ].join('\n')}\n`;
+  }
+
+  const workflowCards = (events: EngineEvent[]) =>
+    of(events, 'tool.upsert').filter((event) => event.toolKind === 'workflow');
+  const latestWorkflow = (events: EngineEvent[]) => workflowCards(events).at(-1);
+
+  it('完整 ACP+transcript 时序：单卡、实时成员、最终 Logs、rail 与成员增量账', async () => {
+    const root = wfRoot();
+    const appData = join(root, 'app-data');
+    const txFile = wfTranscriptPath(appData);
+    const taskLog = wfTaskLogPath(appData);
+    writeAt(txFile, '');
+    const h = createAntigravityHarness({
+      sessionId: WF_SESSION,
+      adapter: {
+        permissionMode: 'yolo',
+        selfResumedQuietMs: 100,
+        transcriptPollMs: 10,
+        workflowPollMs: 10,
+        workflowDrainMs: 30_000,
+        acpArgs: ['acp', '--app-data-dir', appData],
+      },
+      promptHandler: `
+        const args = ${JSON.stringify(WF_INPUT)};
+        update({ sessionUpdate: 'tool_call', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'completed', rawInput: args });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('run workflow');
+    expect(of(h.events, 'turn.ended')[0]).toMatchObject({ backgroundPending: true });
+
+    writeAt(taskLog, WF_TASK_LOG_RUNNING);
+    writeAt(
+      txFile,
+      `${[
+        {
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'run_workflow', args: WF_INPUT }],
+        },
+        {
+          step_index: 4,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: `Tool is running as a background task with task id: ${WF_TASK_ID}\nTask Description: ${WF_DESC}\nTask logs are available at: file:///tmp/task-4.log`,
+        },
+      ]
+        .map((step) => JSON.stringify(step))
+        .join('\n')}\n`,
+    );
+
+    await waitFor(
+      () => latestWorkflow(h.events)?.content?.workflow?.phases[0]?.agents.length === 2,
+    );
+    expect(latestWorkflow(h.events)?.content?.workflow?.taskId).toBe(WF_TASK_ID);
+    expect(
+      latestWorkflow(h.events)?.content?.workflow?.phases[0]?.agents.map((agent) => agent.id),
+    ).toEqual([
+      'agy-workflow-pending:0:Fast Agent:0',
+      'agy-workflow-pending:0:Slow Agent:0',
+    ]);
+
+    writeAt(
+      wfChildPath(appData, WF_FAST_ID),
+      wfChildLog({ inputTokens: 100, cacheReadTokens: 10, outputTokens: 20, result: 'FAST_AGENT_DONE' }),
+    );
+    writeAt(
+      wfChildPath(appData, WF_SLOW_ID),
+      wfChildLog({ inputTokens: 200, cacheReadTokens: 20, outputTokens: 30, result: WF_SLOW_RESULT }),
+    );
+    writeAt(taskLog, WF_TASK_LOG_IDS);
+    await waitFor(() => {
+      const ids = latestWorkflow(h.events)?.content?.workflow?.phases[0]?.agents.map((agent) => agent.id);
+      return ids?.[0] === WF_FAST_ID && ids[1] === WF_SLOW_ID;
+    });
+
+    writeAt(taskLog, WF_TASK_LOG_DONE);
+    await waitFor(() =>
+      latestWorkflow(h.events)?.content?.workflow?.phases[0]?.agents.every(
+        (agent) => agent.state === 'done',
+      ) === true,
+    );
+    appendFileSync(txFile, `${JSON.stringify(WF_COMPLETION)}\n`, 'utf8');
+
+    await waitFor(() => latestWorkflow(h.events)?.status === 'completed');
+    const finalCard = latestWorkflow(h.events);
+    expect(finalCard?.content?.workflow).toMatchObject({
+      status: 'completed',
+      phases: [
+        {
+          title: 'Background Probe',
+          agents: [
+            { id: WF_FAST_ID, state: 'done', tokens: 130, resultPreview: 'FAST_AGENT_DONE' },
+            { id: WF_SLOW_ID, state: 'done', tokens: 250, resultPreview: WF_SLOW_RESULT },
+          ],
+        },
+      ],
+      usage: { totalTokens: 380 },
+    });
+    expect(finalCard?.content?.workflow?.usage?.durationMs).toBeGreaterThan(0);
+    expect(workflowCards(h.events).every((card) => card.toolCallId === WF_ACP_ID)).toBe(true);
+    expect(of(h.events, 'tool.upsert').some((card) => card.toolCallId.startsWith('tx_step_'))).toBe(false);
+    expect(of(h.events, 'tool.upsert').some((card) => card.toolName === 'run_workflow' && card.toolKind !== 'workflow')).toBe(false);
+    expect(finalCard?.content?.background).toBe(false);
+    expect(
+      of(h.events, 'background.task.upsert').some((event) => event.task.kind === 'workflow'),
+    ).toBe(true);
+    expect(
+      of(h.events, 'background.task.settled').some(
+        (event) => event.status === 'completed' && event.taskId.includes('workflow'),
+      ),
+    ).toBe(true);
+    expect(of(h.events, 'background.status').some((event) => event.change === 'started')).toBe(true);
+
+    const usage = h.adapter.takeBackgroundUsage();
+    expect(usage).toMatchObject({
+      inputTokens: 330,
+      cachedInputTokens: 30,
+      outputTokens: 50,
+      totalTokens: 380,
+      apiCalls: 2,
+      toolCalls: 2,
+    });
+    expect(usage?.durationMs).toBeGreaterThan(0);
+    expect(usage?.byModel?.some((segment) => segment.model === 'gemini-3.8-flash-low')).toBe(true);
+    expect(h.adapter.takeBackgroundUsage()).toBeUndefined();
+  });
+
+  it('长输出完成通知已在转录中：workflow task 仍保留给尾随器结算，不收空卡', async () => {
+    const root = wfRoot();
+    const appData = join(root, 'app-data');
+    const txFile = wfTranscriptPath(appData);
+    const taskLog = wfTaskLogPath(appData);
+    writeAt(txFile, '');
+    writeAt(taskLog, WF_TASK_LOG_DONE);
+    const completion = {
+      ...WF_COMPLETION,
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-19T16:44:03Z sender=${WF_TASK_ID} priority=MESSAGE_PRIORITY_HIGH content=Task id "${WF_TASK_ID}" finished with result:\nThe tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/output.txt.\n\nHere is a preview with the middle of the output truncated:\nWorkflow "${WF_DESC}" completed.\nLogs:\n- [phase] Background Probe\n- [agent:self] Fast Agent: done (${WF_FAST_ID}): "FAST_AGENT_DONE"\n- [agent:self] Slow Agent: done (${WF_SLOW_ID}): "SLOW_AGENT_DONE"\n</SYSTEM_MESSAGE>`,
+    };
+    const h = createAntigravityHarness({
+      sessionId: WF_SESSION,
+      adapter: {
+        permissionMode: 'yolo',
+        selfResumedQuietMs: 100,
+        transcriptPollMs: 10,
+        workflowPollMs: 10,
+        workflowDrainMs: 30_000,
+        acpArgs: ['acp', '--app-data-dir', appData],
+      },
+      promptHandler: `
+        const args = ${JSON.stringify(WF_INPUT)};
+        fs.appendFileSync(${JSON.stringify(txFile)}, ${JSON.stringify(`${JSON.stringify(WF_PLANNER_ROW)}\n${JSON.stringify(WF_BACKGROUND_ROW)}\n`)});
+        update({ sessionUpdate: 'tool_call', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        result(message.id, { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 110 } });
+        setTimeout(() => {
+          fs.appendFileSync(${JSON.stringify(txFile)}, ${JSON.stringify(`${JSON.stringify(completion)}\n`)});
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'PARENT_CONTINUED' } });
+        }, 20);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+    expect(await h.adapter.start()).toEqual({ engineSessionId: WF_SESSION });
+    await h.adapter.prompt('run workflow');
+    expect(of(h.events, 'turn.ended').at(-1)?.usage).toMatchObject({ apiCalls: 2, apiCallsEstimated: true });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    h.adapter['finishTurn']('background');
+    await waitFor(() => latestWorkflow(h.events)?.status === 'completed');
+    expect(latestWorkflow(h.events)?.content?.workflow?.taskId).toBe(WF_TASK_ID);
+    expect(latestWorkflow(h.events)?.content?.workflow?.phases[0]?.agents.map((agent) => agent.id)).toEqual([
+      WF_FAST_ID,
+      WF_SLOW_ID,
+    ]);
+  });
+
+  it('短 run 的最终 Logs 直接完成，不登记后台', async () => {
+    const root = wfRoot();
+    const appData = join(root, 'app-data');
+    const txFile = wfTranscriptPath(appData);
+    writeAt(txFile, '');
+    const h = createAntigravityHarness({
+      sessionId: WF_SESSION,
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 10,
+        workflowPollMs: 10,
+        workflowDrainMs: 30_000,
+        acpArgs: ['acp', '--app-data-dir', appData],
+      },
+      promptHandler: `
+        const args = ${JSON.stringify(WF_INPUT)};
+        update({ sessionUpdate: 'tool_call', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'completed', rawInput: args });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('short workflow');
+    appendFileSync(
+      txFile,
+      `${[
+        {
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'run_workflow', args: WF_INPUT }],
+        },
+        {
+          step_index: 4,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: `Workflow "${WF_DESC}" completed.\nLogs:\n- [phase] Background Probe\n- [Result]\nPROBE_OK`,
+        },
+      ]
+        .map((step) => JSON.stringify(step))
+        .join('\n')}\n`,
+      'utf8',
+    );
+
+    await waitFor(() => latestWorkflow(h.events)?.status === 'completed');
+    expect(latestWorkflow(h.events)?.content?.workflow?.phases.map((phase) => phase.title)).toEqual([
+      'Background Probe',
+    ]);
+    expect(of(h.events, 'background.task.upsert')).toHaveLength(0);
+    expect(of(h.events, 'background.status').some((event) => event.change === 'started')).toBe(
+      false,
+    );
+  });
+
+  it('审批拒绝：workflow 卡立即 failed，不登记后台', async () => {
+    const h = createAntigravityHarness({
+      promptHandler: `
+        const args = ${JSON.stringify(WF_INPUT)};
+        update({ sessionUpdate: 'tool_call', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'pending', rawInput: args });
+        send({ jsonrpc: '2.0', id: 77, method: 'session/request_permission', params: { sessionId: state.sessionId, toolCall: { toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'pending', rawInput: args }, options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] } });
+      `,
+      responseHandler: `
+        if (message.id === 77 && message.result) {
+          update({ sessionUpdate: 'tool_call_update', toolCallId: '${WF_ACP_ID}', status: 'failed', content: [{ type: 'content', content: { type: 'text', text: 'Permission denied' } }] });
+          result(lastPromptId, { stopReason: 'end_turn' });
+          continue;
+        }
+      `,
+    });
+    cleanups.push(h.cleanup);
+    await h.adapter.start();
+    const turn = h.adapter.prompt('run workflow');
+    await waitFor(() => of(h.events, 'permission.request').length === 1);
+    h.adapter.answerPermission(WF_ACP_ID, 'deny');
+    await turn;
+
+    expect(latestWorkflow(h.events)?.status).toBe('failed');
+    expect(latestWorkflow(h.events)?.content?.workflow?.error).toBe('Permission denied');
+    expect(of(h.events, 'background.task.upsert')).toHaveLength(0);
+    expect(of(h.events, 'background.status').some((event) => event.change === 'started')).toBe(
+      false,
+    );
+  });
+
+  it('cancel：活跃 workflow 卡同批 canceled，rail 与账本成对结算', async () => {
+    const h = createAntigravityHarness({
+      promptHandler: `
+        const args = ${JSON.stringify(WF_INPUT)};
+        update({ sessionUpdate: 'tool_call', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+      `,
+      responseHandler: `
+        if (message.method === 'session/cancel') {
+          result(lastPromptId, { stopReason: 'cancelled' });
+          continue;
+        }
+      `,
+    });
+    cleanups.push(h.cleanup);
+    await h.adapter.start();
+    const turn = h.adapter.prompt('run workflow');
+    await waitFor(() => of(h.events, 'background.status').some((event) => event.change === 'started'));
+    await h.adapter.cancel();
+    await turn;
+
+    expect(latestWorkflow(h.events)?.status).toBe('canceled');
+    expect(
+      latestWorkflow(h.events)?.content?.workflow?.phases.map((phase) => phase.agents.map((agent) => agent.state)),
+    ).toEqual([]);
+    expect(
+      of(h.events, 'background.task.settled').some(
+        (event) => event.status === 'canceled' && event.taskId.includes('workflow'),
+      ),
+    ).toBe(true);
+    expect(of(h.events, 'turn.ended').at(-1)?.stopReason).toBe('cancelled');
+  });
+
+  it('进程退出：活跃 workflow 卡 failed，rail 与账本同批结算', async () => {
+    const h = createAntigravityHarness({
+      promptHandler: `
+        const args = ${JSON.stringify(WF_INPUT)};
+        update({ sessionUpdate: 'tool_call', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        process.exit(7);
+      `,
+    });
+    cleanups.push(h.cleanup);
+    await h.adapter.start();
+    await h.adapter.prompt('run workflow');
+    await waitFor(() => latestWorkflow(h.events)?.status === 'failed');
+
+    expect(latestWorkflow(h.events)?.status).toBe('failed');
+    expect(latestWorkflow(h.events)?.content?.workflow?.error).toBeTruthy();
+    expect(
+      of(h.events, 'background.task.settled').some(
+        (event) => event.status === 'failed' && event.taskId.includes('workflow'),
+      ),
+    ).toBe(true);
+    expect(of(h.events, 'turn.ended').at(-1)?.stopReason).toBe('error');
+  });
+
+  it('dispose：只清理活跃 workflow，不广播终态', async () => {
+    const h = createAntigravityHarness({
+      adapter: { workflowDrainMs: 30_000 },
+      promptHandler: `
+        const args = ${JSON.stringify(WF_INPUT)};
+        update({ sessionUpdate: 'tool_call', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    cleanups.push(h.cleanup);
+    await h.adapter.start();
+    await h.adapter.prompt('run workflow');
+    await waitFor(() => latestWorkflow(h.events)?.status === 'in_progress');
+    const before = workflowCards(h.events).length;
+    const settledBefore = of(h.events, 'background.task.settled').length;
+
+    await h.adapter.dispose();
+    expect(workflowCards(h.events)).toHaveLength(before);
+    expect(of(h.events, 'background.task.settled')).toHaveLength(settledBefore);
+    expect(latestWorkflow(h.events)?.status).toBe('in_progress');
   });
 });

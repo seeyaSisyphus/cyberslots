@@ -21,7 +21,7 @@
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 
-import type { UsageInfo } from '@shared/types';
+import type { ToolCallStatus, UsageInfo } from '@shared/types';
 
 import { isValidSwarmSessionId, resolveSwarmAppDataPath } from '../../swarm/swarmPath';
 
@@ -54,6 +54,24 @@ const INITIAL_TAIL_BYTES = 128 * 1024;
 const READ_CHUNK_BYTES = 256 * 1024;
 export const DEFAULT_TRANSCRIPT_POLL_MS = 350;
 export const DEFAULT_INTERACTION_STALL_MS = 2_500;
+
+export function antigravityTranscriptToolStatus(status: string): ToolCallStatus {
+  switch (status.toUpperCase()) {
+    case 'RUNNING':
+      return 'in_progress';
+    case 'PENDING':
+      return 'pending';
+    case 'ERROR':
+    case 'INVALID':
+      return 'failed';
+    case 'CANCELED':
+    case 'CANCELLED':
+    case 'SKIPPED':
+      return 'canceled';
+    default:
+      return 'completed';
+  }
+}
 
 export interface TranscriptToolCall {
   /** 对应 `GENERIC` 结果步骤号（agy 恒为 `plannerStepIndex + 1 + index`）。 */
@@ -564,6 +582,8 @@ export interface TranscriptWatcherCallbacks {
   onThinking: (text: string) => void;
   onText: (text: string) => void;
   onToolCall: (update: Record<string, unknown>, isUpdate: boolean) => void;
+  /** collectTurnEndRunningTaskIds / syncAfterAcpSpontaneousTurn 的安全步骤（尾随通知留给 watcher）。 */
+  onTurnWindowSteps?: (steps: readonly AntigravityTranscriptStep[]) => void;
   onTurnComplete: (summary: { contextUsed?: number; usage?: UsageInfo; tailText: string }) => void;
   /** 非 yolo 模式下唤醒回合卡在工具确认/提问时，交由适配器发最小 continuation prompt 挂载交互流。 */
   onInteractionStall: () => void;
@@ -904,6 +924,8 @@ export class AntigravityTranscriptWatcher {
       }
     }
 
+    this.cb.onTurnWindowSteps?.(safeSteps);
+
     const running = new Set<string>();
     for (let i = 0; i < safeCount; i += 1) {
       const ev = events[i]!;
@@ -1129,12 +1151,11 @@ export class AntigravityTranscriptWatcher {
       return true;
     }
     this.openedTools.delete(step.stepIndex);
-    const failed = step.status === 'ERROR' || step.status === 'INVALID';
     const text = step.content ?? step.error;
     this.cb.onToolCall(
       {
         toolCallId,
-        status: failed ? 'failed' : 'completed',
+        status: antigravityTranscriptToolStatus(step.status),
         ...(text
           ? { content: [{ type: 'content', content: { type: 'text', text } }] }
           : {}),

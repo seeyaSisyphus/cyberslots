@@ -62,7 +62,7 @@ import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type { QuestionSettleReason } from '../lifecycle/questionRegistry';
 import { isTerminal } from '../lifecycle/toolCardRegistry';
 import type { buildToolContent } from '../toolCard';
-import { feedUsage } from '../turnUsage';
+import { feedUsage, TurnUsageAccumulator } from '../turnUsage';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import {
   createAntigravityAcpProcess,
@@ -120,12 +120,18 @@ import {
   decodeAntigravityModesFrame,
   decodeAntigravityToolFrame,
 } from './antigravityWireDecoder';
-import { AntigravityTranscriptWatcher, DEFAULT_TRANSCRIPT_POLL_MS } from './antigravityTranscriptWatch';
+import { AntigravityTranscriptWatcher, antigravityTranscriptToolStatus, buildTranscriptToolCallUpdate, DEFAULT_TRANSCRIPT_POLL_MS, type AntigravityTranscriptStep } from './antigravityTranscriptWatch';
 import { AntigravitySubagentController, DEFAULT_SUBAGENT_BIND_TIMEOUT_MS } from './antigravitySubagentController';
 import {
   attachAntigravitySubagentSessionFile,
   readAntigravityAdapterSubagentTranscript,
 } from './antigravitySubagentTranscript';
+import { AntigravityWorkflowCoordinator } from './antigravityWorkflow';
+import {
+  clearAntigravityWorkflowIoCache,
+  readAntigravityWorkflowChildTranscript,
+  readAntigravityWorkflowTaskLog,
+} from './antigravityWorkflowIO';
 import {
   ANTIGRAVITY_ACP_VERIFIED_VERSION,
   antigravityCliMissingMessage,
@@ -182,6 +188,9 @@ export interface AntigravityAdapterOptions {
   selfResumedQuietMs?: number;
   backgroundPendingTimeoutMs?: number;
   transcriptPollMs?: number;
+  workflowPollMs?: number;
+  workflowDrainMs?: number;
+  workflowMaxStallMs?: number;
   subagentDispatchBindTimeoutMs?: number;
   interactionStallMs?: number;
   replayQuietMs?: AntigravitySuppressionTiming;
@@ -281,6 +290,10 @@ export class AntigravityAdapter
   private turnError: { message: string; code?: string; transient?: boolean; quotaExhausted?: boolean } | undefined;
   private droppedModelExpected: string | undefined;
   private readonly background: BackgroundLedger;
+  /** workflow / 子代理等派生流「不属于任何在途回合」的携带用量池。 */
+  private readonly backgroundUsage: TurnUsageAccumulator;
+  private backgroundDurationMs = 0;
+  private readonly workflow: AntigravityWorkflowCoordinator;
   private readonly subagents: AntigravitySubagentController;
   private readonly bgCommands: AntigravityBackgroundCommandTracker;
   private readonly turnToolCallIds = new Set<string>();
@@ -367,6 +380,9 @@ export class AntigravityAdapter
       },
     });
     this.kernel = this.pipeline.turnKernel;
+    this.backgroundUsage = new TurnUsageAccumulator({
+      profile: this.pipeline.profile.usage,
+    });
     this.questions = new QuestionFlowController<PendingElicitation>({
       profile: this.pipeline.profile.question,
       emit: (ev) => {
@@ -447,9 +463,13 @@ export class AntigravityAdapter
           this.respawning ||
           this.suppression.adoptionBlocked() ||
           (this.turnActive && !this.transcriptWatcher.isProjectingTurn),
-        hasBackgroundPending: () => this.background.hasPending(),
+        hasBackgroundPending: () =>
+          this.background.hasPending() || this.workflow.hasActiveRuns(),
         isSubagentMessageConsumed: (childId, msg) => this.subagents.isCompletionHandled(childId, msg),
-        onTaskCompletion: (task) => this.bgCommands.settle(task, false),
+        onTaskCompletion: (task) => {
+          if (this.workflow.onTaskCompletion(task, false)) return;
+          this.bgCommands.settle(task, false);
+        },
         onSubagentMessage: (msg) => this.settleSubagentCompletion(msg, false),
         onOpenTurn: () => this.adoptTranscriptTurn(),
         onThinking: (text) => {
@@ -467,6 +487,7 @@ export class AntigravityAdapter
           this.turnWatchdog.feed();
           this.upsertTool(update, isUpdate);
         },
+        onTurnWindowSteps: (steps) => this.consumeTranscriptWindowSteps(steps),
         onCheckpoint: () => this.turnWatchdog.feed(),
         onTurnComplete: (summary) => this.finishTranscriptTurn(summary),
         onInteractionStall: () => {
@@ -497,7 +518,7 @@ export class AntigravityAdapter
           adoptionBlocked: this.suppression.adoptionBlocked(),
           respawning: this.respawning,
           subagentBindingPending: this.subagents.hasUnboundTranscriptBinding,
-          backgroundPending: this.background.hasPending(),
+          backgroundPending: this.background.hasPending() || this.workflow.hasActiveRuns(),
         }),
       isDisposed: () => this.disposed,
       isTurnActive: () => this.turnActive,
@@ -513,6 +534,56 @@ export class AntigravityAdapter
       () => this.opts.turnTimeoutMin || DEFAULT_TURN_WATCHDOG_MIN,
       (minutes) => this.onWatchdogFire(minutes),
       () => this.onWatchdogKill(),
+    );
+    this.workflow = new AntigravityWorkflowCoordinator(
+      {
+        emitFrame: (frame) => this.kernel.applyIntent(frame),
+        holdTool: (key) => {
+          this.turnWatchdog.holdTool(key);
+          if (this.selfResumed) this.liveToolIds.add(key);
+        },
+        releaseTool: (key) => {
+          this.turnWatchdog.releaseTool(key);
+          this.liveToolIds.delete(key);
+        },
+        registerBg: (key, bgOpts) => this.background.register(key, bgOpts),
+        settleBg: (settleOpts) => this.background.settle(settleOpts),
+        readTaskLog: (taskId) =>
+          readAntigravityWorkflowTaskLog(this.sessionId, taskId, {
+            acpArgs: this.acpArgsForSubagent(),
+            ...(this.opts.env ? { env: this.opts.env } : {}),
+          }),
+        readChildTranscript: (childId) =>
+          readAntigravityWorkflowChildTranscript(childId, {
+            acpArgs: this.acpArgsForSubagent(),
+            ...(this.opts.env ? { env: this.opts.env } : {}),
+          }),
+        addBackgroundUsage: (delta, usageOpts) =>
+          this.backgroundUsage.addRaw(delta, usageOpts),
+        addBackgroundDurationMs: (ms) => {
+          this.backgroundDurationMs += ms;
+        },
+        isTurnActive: () => this.turnActive,
+        isDisposed: () => this.disposed,
+        continueTurn: (reason) => this.continueBackgroundTurn(reason),
+        now: () => Date.now(),
+        setTimeout: (fn, ms) => {
+          const timer = setTimeout(fn, ms);
+          timer.unref?.();
+          return timer;
+        },
+        clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+        log: (message, data) => log.info('engine.antigravity', message, data),
+      },
+      {
+        pollMs: this.opts.workflowPollMs ?? this.opts.transcriptPollMs ?? DEFAULT_TRANSCRIPT_POLL_MS,
+        ...(this.opts.workflowDrainMs === undefined
+          ? {}
+          : { drainMs: this.opts.workflowDrainMs }),
+        ...(this.opts.workflowMaxStallMs === undefined
+          ? {}
+          : { maxStallMs: this.opts.workflowMaxStallMs }),
+      },
     );
     const transcriptSyncPlugin: TranscriptSyncPlugin = {
       name: 'transcript-sync',
@@ -543,17 +614,20 @@ export class AntigravityAdapter
         this.turnToolCallIds.clear();
       },
       onBeforeTurnEnd: () => {
+        this.workflow.settlePendingOnTurnEnd();
         this.turnResponse = undefined;
         this.subagents.scheduleBinding();
         this.clearSelfResumed();
       },
       onCancel: () => {
+        this.workflow.cancelAll('canceled', { broadcast: true });
         this.subagents.interrupt();
         if (this.background.hasPending()) this.background.rollback();
         else this.background.quietReset();
         this.bgCommands.clear();
       },
       onDispose: () => {
+        this.workflow.dispose();
         if (this.background.hasPending()) this.background.rollback();
         this.bgCommands.clear();
       },
@@ -580,7 +654,10 @@ export class AntigravityAdapter
           stopReason: endCtx.stopReason,
           hasVisibleOutput: this.turnHasVisibleOutput,
           error,
-          backgroundPending: this.background.hasPending() || this.subagents.hasBindingPending,
+          backgroundPending:
+            this.background.hasPending() ||
+            this.subagents.hasBindingPending ||
+            this.workflow.hasActiveRuns(),
           resolvedModel: this.model || undefined,
         });
       },
@@ -620,6 +697,7 @@ export class AntigravityAdapter
       transcriptWatcher: this.transcriptWatcher,
       quota: this.quota,
       seenToolCallIds: this.seenToolCallIds,
+      hasActiveWorkflowRuns: () => this.workflow.hasActiveRuns(),
       get disposed(): boolean {
         return adapter.disposed;
       },
@@ -966,7 +1044,7 @@ export class AntigravityAdapter
         adoptionBlocked: this.suppression.adoptionBlocked(),
         respawning: this.respawning,
         subagentBindingPending: this.subagents.hasUnboundTranscriptBinding,
-        backgroundPending: this.background.hasPending(),
+        backgroundPending: this.background.hasPending() || this.workflow.hasActiveRuns(),
       })
     ) {
       this.transcriptWatcher.startWatching();
@@ -987,6 +1065,7 @@ export class AntigravityAdapter
   private hasBackgroundWork(): boolean {
     return (
       this.background.hasPending() ||
+      this.workflow.hasActiveRuns() ||
       this.subagents.hasPendingWork ||
       this.bgCommands.byTask.size > 0 ||
       this.bgCommands.unlinked.length > 0
@@ -1178,6 +1257,7 @@ export class AntigravityAdapter
   }
 
   private cancelBackgroundWork(): void {
+    this.workflow.cancelAll('canceled', { broadcast: true });
     this.subagents.interrupt();
     if (this.background.hasPending()) this.background.rollback();
     else this.background.quietReset();
@@ -1188,7 +1268,7 @@ export class AntigravityAdapter
     await cancelAntigravityAdapter({
       turnActive: this.turnActive,
       selfResumed: this.selfResumed,
-      backgroundPending: this.background.hasPending(),
+      backgroundPending: this.background.hasPending() || this.workflow.hasActiveRuns(),
       subagentPending: this.subagents.hasPendingWork,
       bgCommandsByTask: this.bgCommands.byTask.size,
       bgCommandsUnlinked: this.bgCommands.unlinked.length,
@@ -1335,6 +1415,19 @@ export class AntigravityAdapter
     });
   }
 
+  /**
+   * 携带池取走并清空（workflow 成员自耗 + run 墙钟），交 SessionManager 冲进兜底台账。
+   * 取出即清：各轮冲账是互不重叠的增量，不会双计。
+   */
+  takeBackgroundUsage(): UsageInfo | undefined {
+    const usage = this.backgroundUsage.finish();
+    const durationMs = this.backgroundDurationMs;
+    this.backgroundUsage.reset();
+    this.backgroundDurationMs = 0;
+    if (!usage) return durationMs > 0 ? { apiCalls: 0, durationMs } : undefined;
+    return durationMs > 0 ? { ...usage, durationMs } : usage;
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
@@ -1344,6 +1437,26 @@ export class AntigravityAdapter
     this.suppression.suppressPostCancel(this.turnId);
     this.subagents.dispose();
     this.transcriptWatcher.stop();
+    this.workflow.dispose();
+    const leftoverBg = this.backgroundUsage.peek();
+    if (
+      leftoverBg &&
+      (leftoverBg.inputTokens || leftoverBg.outputTokens || leftoverBg.cachedInputTokens)
+    ) {
+      compatAudit.record(
+        'antigravity',
+        'usage-dropped',
+        `workflow usage dropped at dispose: in=${leftoverBg.inputTokens} out=${leftoverBg.outputTokens} cached=${leftoverBg.cachedInputTokens}`,
+      );
+      log.warn('engine.antigravity', 'workflow background usage dropped at dispose (not flushed)', {
+        input: leftoverBg.inputTokens,
+        output: leftoverBg.outputTokens,
+        cached: leftoverBg.cachedInputTokens,
+      });
+    }
+    this.backgroundUsage.reset();
+    this.backgroundDurationMs = 0;
+    clearAntigravityWorkflowIoCache();
     if (this.background.hasPending()) this.background.rollback();
     this.bgCommands.clear();
     const hadPending = this.core.pendingPermissions.size > 0 || this.questions.flowCount > 0;
@@ -1392,7 +1505,9 @@ export class AntigravityAdapter
   }
 
   private peekSelfResumedTranscript(): SelfResumedTranscriptPeek {
-    return this.transcriptWatcher.peekSpontaneousTurnTranscriptState((taskId) => this.bgCommands.byTask.has(taskId));
+    return this.transcriptWatcher.peekSpontaneousTurnTranscriptState(
+      (taskId) => this.bgCommands.byTask.has(taskId) || this.workflow.hasActiveRuns(),
+    );
   }
 
   private adoptSelfResumedTurn(reason: string): void {
@@ -1472,7 +1587,10 @@ export class AntigravityAdapter
   }
 
   private finishTurn(stopReason: string, opts?: { emitIdle?: boolean; skipTranscriptSync?: boolean }): void {
-    if (stopReason === 'cancelled') this.suppressPostCancel();
+    if (stopReason === 'cancelled') {
+      this.workflow.cancelAll('canceled', { broadcast: true });
+      this.suppressPostCancel();
+    }
     if (!this.turnDriver.turnActive) {
       this.transcriptWatcher.finishProjectedTurn();
       return;
@@ -1484,7 +1602,9 @@ export class AntigravityAdapter
         hasTurnResponse: Boolean(this.turnResponse),
         stopReason,
         syncTranscript: () =>
-          this.transcriptWatcher.syncAfterAcpSpontaneousTurn((taskId) => this.bgCommands.byTask.has(taskId)),
+          this.transcriptWatcher.syncAfterAcpSpontaneousTurn(
+            (taskId) => this.bgCommands.byTask.has(taskId) || this.workflow.hasActiveRuns(),
+          ),
         applyTranscriptUsage: (summary) => this.applyTurnSummaryUsage(summary),
         bindSubagentsFromTranscript: () => this.subagents.bindFromTranscript(),
         scheduleSubagentBinding: () => this.subagents.scheduleBinding(),
@@ -1519,6 +1639,7 @@ export class AntigravityAdapter
     }
     const task = parseAntigravityTaskCompletion(text);
     if (task) {
+      if (this.workflow.onTaskCompletion(task, true)) return;
       this.bgCommands.settle(task, true);
       return;
     }
@@ -1566,9 +1687,24 @@ export class AntigravityAdapter
       return;
     }
     const turnId = this.turnDriver.resolveTurnId(ownerTurnId);
-    if (this.turnActive) this.turnToolCallIds.add(id);
     const rawInput = this.core.mergeToolArgs(id, update.rawInput);
     const incomingStatus = acpToolStatus(update.status);
+    const workflowClaimed = this.workflow.handleToolUpdate({
+      id,
+      update,
+      ...(rawInput === undefined ? {} : { rawInput }),
+      isUpdate,
+      ...(incomingStatus === undefined ? {} : { status: incomingStatus }),
+      turnId,
+    });
+    if (this.turnActive) this.turnToolCallIds.add(this.workflow.logicalToolCallId(id));
+    if (workflowClaimed) {
+      this.turnWatchdog.feed();
+      this.seenToolCallIds.add(id);
+      if (incomingStatus !== undefined && isTerminal(incomingStatus)) this.core.toolArgs.delete(id);
+      if (turnId === this.turnId) this.turnHasVisibleOutput = true;
+      return;
+    }
     const existing = this.core.toolCards.get(id);
     const mergedExtra = this.bgCommands.resolveToolUpdateExtra(id, incomingStatus, update, extraContent);
     const decoded = decodeAntigravityToolFrame({
@@ -1617,6 +1753,37 @@ export class AntigravityAdapter
     }
     if (this.selfResumed && (status === 'in_progress' || status === 'pending') && this.subagents.isDetachedFromTurn(id)) {
       this.liveToolIds.delete(id);
+    }
+  }
+
+  private consumeTranscriptWindowSteps(steps: readonly AntigravityTranscriptStep[]): void {
+    for (const step of steps) {
+      if (step.kind === 'planner') {
+        for (const call of step.toolCalls) {
+          if (call.name.toLowerCase() !== 'run_workflow') continue;
+          this.upsertTool(buildTranscriptToolCallUpdate(call, this.opts.cwd), false);
+        }
+        continue;
+      }
+      if (step.kind === 'generic') {
+        const text = step.content ?? step.error;
+        const status = antigravityTranscriptToolStatus(step.status);
+        this.workflow.handleToolUpdate({
+          id: `tx_step_${step.stepIndex}`,
+          update: {
+            toolCallId: `tx_step_${step.stepIndex}`,
+            status,
+            ...(text
+              ? { content: [{ type: 'content', content: { type: 'text', text } }] }
+              : {}),
+          },
+          isUpdate: true,
+          status,
+          turnId: this.turnDriver.resolveTurnId(),
+        });
+        continue;
+      }
+      if (step.kind === 'system' && step.taskCompletion) this.workflow.onTaskCompletion(step.taskCompletion, false);
     }
   }
 
@@ -1741,6 +1908,7 @@ export class AntigravityAdapter
     this.respawning = true;
     const previousProcess = this.process;
     this.process = undefined;
+    this.workflow.cancelAll('canceled', { broadcast: true });
     this.subagents.interrupt();
     if (this.background.hasPending()) this.background.rollback();
     else this.background.quietReset();
@@ -1815,6 +1983,10 @@ export class AntigravityAdapter
   }): void {
     if (this.disposed || this.respawning) return;
     this.transcriptWatcher.stop();
+    this.workflow.cancelAll('failed', {
+      broadcast: true,
+      error: info.error?.message ?? 'Antigravity ACP process exited',
+    });
     this.subagents.interrupt();
     if (this.background.hasPending()) this.background.rollback();
     else this.background.quietReset();
@@ -1866,6 +2038,10 @@ export class AntigravityAdapter
 
   private onWatchdogKill(): void {
     if (!this.turnActive) return;
+    this.workflow.cancelAll('failed', {
+      broadcast: true,
+      error: 'Antigravity turn watchdog timed out',
+    });
     this.turnError = {
       message: L('Antigravity 回合看门狗超时，已终止进程', 'Antigravity turn watchdog timed out; process terminated'),
       code: 'antigravity-watchdog',

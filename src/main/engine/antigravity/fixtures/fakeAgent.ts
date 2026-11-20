@@ -57,6 +57,8 @@ const configOptions = [
 ];
 
 export interface FakeAgentBehavior {
+  /** 覆盖默认 session id；workflow 等依赖真实 UUID 路径的用例必须显式传入。 */
+  sessionId?: string;
   /** 注入 `session/prompt` 处理的 JS 片段（可读 `message` / `promptCount` / `state` / `update` / `result` / `send`）。 */
   promptHandler: string;
   /** 注入任意入站消息处理的 JS 片段（可读 `message` / `promptCount` / `lastPromptId` / `state` / `update` / `result` / `send`）。 */
@@ -74,7 +76,7 @@ export interface FakeAgentBehavior {
 /** 生成 fake ACP agent 的脚本文本（每个请求追加到 `logPath` 供测试核对 wire 面）。 */
 export function fakeAgentSource(logPath: string, behavior: FakeAgentBehavior): string {
   const state = {
-    sessionId: FAKE_AGENT_SESSION_ID,
+    sessionId: behavior.sessionId ?? FAKE_AGENT_SESSION_ID,
     models,
     modes: {
       currentModeId: 'default',

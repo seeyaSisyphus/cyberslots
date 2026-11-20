@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   AntigravityTranscriptWatcher,
   antigravityTranscriptCandidates,
+  antigravityTranscriptToolStatus,
   parseAntigravityTranscriptStep,
 } from './antigravityTranscriptWatch';
 
@@ -691,6 +692,50 @@ describe('antigravityTranscriptWatch', () => {
       outputTokens: 15787,
       apiCalls: 2,
     });
+  });
+
+  it('GENERIC 的取消与跳过保留真实终态，不冒充 completed', () => {
+    expect(antigravityTranscriptToolStatus('CANCELED')).toBe('canceled');
+    expect(antigravityTranscriptToolStatus('CANCELLED')).toBe('canceled');
+    expect(antigravityTranscriptToolStatus('SKIPPED')).toBe('canceled');
+    expect(antigravityTranscriptToolStatus('DONE')).toBe('completed');
+  });
+
+  it('扫描窗口只交付 safeSteps，尾随 task completion 留给 watcher 结算', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-safe-workflow-steps');
+    const taskId = `${sessionId}/task-8`;
+    const windows: string[][] = [];
+    const completions: string[] = [];
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => false,
+      hasBackgroundPending: () => true,
+      onTaskCompletion: (task) => completions.push(task.taskId),
+      onSubagentMessage: () => {},
+      onOpenTurn: () => {},
+      onThinking: () => {},
+      onText: () => {},
+      onToolCall: () => {},
+      onTurnWindowSteps: (steps) => windows.push(steps.map((step) => step.kind)),
+      onTurnComplete: () => {},
+      onInteractionStall: () => {},
+    });
+    watcher.markPromptTurnStart();
+    appendFileSync(file, [
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_workflow', args: { Description: 'workflow' } }] }),
+      JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${taskId}\nTask Description: workflow` }),
+      JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'started', tool_calls: [] }),
+      JSON.stringify({ step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: `<SYSTEM_MESSAGE>\n[Message] sender=${taskId} content=Task id "${taskId}" finished with result:\nWorkflow "workflow" completed.\n</SYSTEM_MESSAGE>` }),
+    ].join('\n') + '\n', 'utf8');
+
+    watcher.syncAfterAcpSpontaneousTurn((id) => id === taskId);
+    expect(windows).toEqual([['planner', 'generic', 'planner']]);
+    expect(completions).toEqual([]);
+    watcher.pollOnce(1_000);
+    expect(completions).toEqual([taskId]);
   });
 
   it('syncAfterAcpSpontaneousTurn 推进游标与步号并抽取用量，同时停在未消费子代理通知前', () => {

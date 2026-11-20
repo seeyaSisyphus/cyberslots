@@ -129,6 +129,7 @@ export interface AntigravityTurnFlowHost {
   readonly transcriptWatcher: AntigravityTranscriptWatcher;
   readonly quota: AntigravityQuotaClassifier;
   readonly seenToolCallIds: Set<string>;
+  hasActiveWorkflowRuns(): boolean;
   readonly disposed: boolean;
   readonly sessionId: string;
   readonly turnId: number;
@@ -286,7 +287,7 @@ export function dispatchAntigravitySessionUpdate(
   });
   const suppressed = host.suppression.shouldSuppressUpdate({
     turnActive: host.turnActive,
-    backgroundPending: host.background.hasPending(),
+    backgroundPending: host.background.hasPending() || host.hasActiveWorkflowRuns(),
     idleUpdatesSuppressed: host.suppression.idleSuppressed,
     isMetaUpdate,
     existingToolUpdate,
