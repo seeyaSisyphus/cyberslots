@@ -1,0 +1,29 @@
+{
+  "description": "claude capability-probe: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "2.1.326",
+  "protocolGen": "claude.stream.v1",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "recordedAt": "2026-11-19T06:20:24.138Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
+  "normalizer": "claude.streamJson",
+  "driverType": "adapter",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  },
+  "capabilityProbe": {
+    "contextWindow": true,
+    "goal": true,
+    "swarm": false,
+    "tower": false,
+    "thinking": false,
+    "errors": [],
+    "builtinAgents": true,
+    "inFlightUsage": true
+  },
+  "modelId": "deepseek-flash"
+}

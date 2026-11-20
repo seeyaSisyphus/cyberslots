@@ -143,6 +143,14 @@ describe('turnRetry 结构化错误码语义（契约 496）', () => {
     }
   });
 
+  it('CONTENT_REFUSED 内容安全拒答走结构化终态码不重试', () => {
+    expect(
+      classifyTurnError('provider', 'DeepSeek refused to answer under its content safety review.', {
+        code: 'CONTENT_REFUSED',
+      }),
+    ).toMatchObject({ retryable: false, reason: 'not-retryable' });
+  });
+
   it('显式 transient:false 与 quotaExhausted 仍压过码白名单', () => {
     expect(
       classifyTurnError('provider', '', { code: 'policyCapacityUnavailable', transient: false }).retryable,

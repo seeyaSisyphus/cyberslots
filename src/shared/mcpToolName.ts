@@ -15,6 +15,8 @@ export const XAGENT_TOOL_NAMES = [
   'agent_spawn',
   'agent_wait',
   'agent_send',
+  'agent_resume',
+  'agent_retask',
   'agent_cancel',
   'agent_status',
 ] as const;
@@ -101,7 +103,7 @@ export function parseMcpToolName(rawName: string | undefined): ParsedMcpToolName
 }
 
 /**
- * 若工具名属于内置 `cyberslots-agents` 的 5 个工具之一，返回其规范工具名；否则返回 undefined。
+ * 若工具名属于内置 `cyberslots-agents` 的 7 个工具之一，返回其规范工具名；否则返回 undefined。
  */
 export function extractXAgentToolName(rawName: string | undefined): XAgentToolName | undefined {
   const parsed = parseMcpToolName(rawName);

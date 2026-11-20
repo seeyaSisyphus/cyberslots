@@ -1488,3 +1488,9 @@ export async function prepareScenario(adapter, args, observer) {
 /** 探针里「档位随 prompt 下发、无 setThinkingLevel facet」的引擎（与能力面 thinkingTier 声明同源）。 */
 const CAPABILITY_PROBE_THINKING_ENGINES = new Set(['omp', 'antigravity']);
 
+/**
+ * goal RPC 在**当前实测版本**不应答的引擎：omp 18.22.0 的 `goal` 控制帧无回包
+ * （conformance anchor 用的是假传输，不能证明活引擎）。跳过 setGoal，避免整份
+ * 探针被一条可选通道挂死；该面维持缺口，不以假证据充数。
+ */
+const CAPABILITY_PROBE_SKIP_GOAL = new Set([]);

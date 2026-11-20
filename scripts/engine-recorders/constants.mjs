@@ -342,6 +342,9 @@ export function writeRecording(outputDir, recorder, meta, options = {}) {
     ...(meta.serverPolicy ? { serverPolicy: meta.serverPolicy } : {}),
     ...(meta.isolation ? { isolation: meta.isolation } : {}),
     ...(Array.isArray(meta.phases) ? { phases: meta.phases } : {}),
+    ...(meta.capabilityProbe && typeof meta.capabilityProbe === 'object'
+      ? { capabilityProbe: meta.capabilityProbe }
+      : {}),
     ...(typeof meta.modelId === 'string' && meta.modelId !== '' ? { modelId: meta.modelId } : {}),
   };
   atomicWriteFile(join(outputDir, 'snapshot.json'), `${JSON.stringify(snapshot, null, 2)}\n`);

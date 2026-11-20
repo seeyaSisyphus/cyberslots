@@ -116,7 +116,9 @@ function createBudgetXAgentService(): XAgentService {
     prompt: async () => undefined,
     steer: async () => false,
     cancel: async () => undefined,
+    closeDerived: async () => undefined,
     closeAndDeleteDerived: async () => undefined,
+    configureDerivedForReuse: async () => undefined,
     subscribe: () => () => undefined,
     transcript: () => '',
     automatedPromptBlockingStatus: () => null,
@@ -169,7 +171,7 @@ describe('built-in MCP tool manifest budget & schema compatibility', () => {
 
     expect(BROWSER_TOOLS).toHaveLength(50);
     expect(COMPUTER_TOOLS).toHaveLength(13);
-    expect(xagentTools).toHaveLength(5);
+    expect(xagentTools).toHaveLength(7);
 
     const xagentBytes = measureWireBytes(xagentTools);
     expect(xagentBytes).toBeLessThanOrEqual(3000);
@@ -190,7 +192,7 @@ describe('built-in MCP tool manifest budget & schema compatibility', () => {
         ...computerTools.map(toWireTool),
         ...xagentTools.map(toWireTool),
       ];
-      expect(allWireTools).toHaveLength(68);
+      expect(allWireTools).toHaveLength(70);
 
       for (const tool of allWireTools) {
         const len = JSON.stringify(tool).length;

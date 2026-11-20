@@ -48,6 +48,8 @@ const TERMINAL_ERROR_CODES = new Set([
   'antigravity-location-unsupported',
   // 模型不可用（例如 Pro 会员掉落导致 hydrogen 模型下线）需切 Pro 账号或换模型，在原账号盲目重试无效。
   'antigravity-model-unavailable',
+  // 内容安全审核拒绝（如 dsh v0.2.2-rc.3+ 上游停止码 CONTENT_REFUSED），同一请求重试只会重复拒答。
+  'content_refused',
 ]);
 
 export interface TurnErrorHints {

@@ -60,6 +60,9 @@ export function createCliHelpers({ scenarioDefinitions, scenarioNames, defaultSc
       protocolGen: undefined,
       description: undefined,
       modelId: undefined,
+      effort: undefined,
+      systemPrompt: undefined,
+      antigravitySlot: undefined,
       cwd: undefined,
       cwdExplicit: false,
       idleTimeoutSec: undefined,
@@ -175,6 +178,23 @@ export function createCliHelpers({ scenarioDefinitions, scenarioNames, defaultSc
           args.modelId = takeValue(argv, i, flag);
           i += 1;
           break;
+        case '--effort':
+          args.effort = takeValue(argv, i, flag);
+          i += 1;
+          break;
+        case '--system-prompt':
+          args.systemPrompt = takeValue(argv, i, flag);
+          i += 1;
+          break;
+        case '--antigravity-slot': {
+          const slot = Number(takeValue(argv, i, flag));
+          if (!Number.isInteger(slot) || slot <= 0) {
+            throw new EngineWireRecorderError(RecorderErrorCode.BAD_ARGS, '--antigravity-slot 必须是正整数');
+          }
+          args.antigravitySlot = slot;
+          i += 1;
+          break;
+        }
         case '--cwd':
           args.cwd = takeValue(argv, i, flag);
           i += 1;
@@ -275,7 +295,7 @@ export function createCliHelpers({ scenarioDefinitions, scenarioNames, defaultSc
       `  node scripts/engine-wire-recorder.mjs --engine ${ENGINE_NAMES.join('|')} --scenario ${scenarioNames.join('|')} \\`,
       '    [--output test/snapshots/<engine>/<scenario>] [--prompt <text>]',
       '    [--engine-version <v>] [--protocol-gen <id>] [--description <text>] [--model-id <id>]',
-      '    [--cwd <dir>] [--isolated-home] [--use-real-home] [--force] [--keep-wire]',
+      '    [--effort <档>] [--system-prompt <text>] [--antigravity-slot <n>] [--cwd <dir>] [--isolated-home] [--use-real-home] [--force] [--keep-wire]',
       '    [--idle-timeout <秒>] [--settle-after-turn <秒>] [--retry <n>] [--skip-preflight]',
       '  node scripts/engine-wire-recorder.mjs --engine <id> --preflight [--model-id <id>]',
       '  node scripts/engine-wire-recorder.mjs --engine <id> --resume-dir <dir> [--scenarios s1,s2] [--retry <n>] [--force]',
@@ -297,6 +317,7 @@ export function createCliHelpers({ scenarioDefinitions, scenarioNames, defaultSc
       '--keep-wire：断言失败时仍把现场写到 wire.failed.jsonl（排障通道；成功路径不受影响，',
       '  绝不把失败录制伪装成 recorded 证据）。engine-doctor 同名开关会一路透传到本命令。',
       '--idle-timeout：多久没任何协议帧就判「引擎无响应」并中止（默认 240s）。',
+      '--effort：思考档（低/中/高，按引擎值域原样下发；同时用于适配器启动参数与 prompt）。',
       '--settle-after-turn：回合结算后再观察 N 秒（默认 0.5s）—— 给「后台任务在回合结束后',
       '  才通知」的引擎留窗口（agy 的转录通知属于这类）。',
     ].join('\n');

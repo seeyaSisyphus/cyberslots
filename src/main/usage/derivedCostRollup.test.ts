@@ -104,6 +104,98 @@ describe('rollupDerivedUsageCost', () => {
     expect(rolled.costUsd).toBe(2.5);
     expect(rolled.byModel).toHaveLength(1);
   });
+
+  it('keeps distinct retask snapshots for the same derived session', () => {
+    const table = pricingTable();
+    const snapshots: DerivedUsageSnapshot[] = [
+      {
+        derivedSessionId: 'child-shared',
+        snapshotKey: 'xagent:task-1',
+        model: 'custom-unpriced-z',
+        engine: 'kimi',
+        input: 100,
+        output: 50,
+        cached: 10,
+        calls: 1,
+        costUsd: 0.25,
+        ts: 1_000,
+      },
+      {
+        derivedSessionId: 'child-shared',
+        snapshotKey: 'xagent:task-2',
+        model: 'custom-unpriced-z',
+        engine: 'kimi',
+        input: 200,
+        output: 100,
+        cached: 20,
+        calls: 2,
+        costUsd: 0.5,
+        ts: 2_000,
+      },
+    ];
+
+    const rolled = rollupDerivedUsageCost('parent-1', emptyCost(), [], snapshots, {
+      ownUsageCost: () => null,
+      priceRow: (r) => priceRowSegments(r, 7.2, table),
+      usageGroupingEnabled: true,
+    });
+
+    expect(rolled.ledger).toMatchObject({ calls: 3, input: 300, output: 150, cached: 30 });
+    expect(rolled.costUsd).toBeCloseTo(0.75, 8);
+  });
+
+  it('counts handover history alongside the live current child, then preserves the same total after close', () => {
+    const table = pricingTable();
+    const snapshots: DerivedUsageSnapshot[] = [
+      {
+        snapshotKey: 'xagent:task-1:before-handover',
+        model: 'custom-unpriced-z',
+        engine: 'kimi',
+        input: 100,
+        output: 40,
+        cached: 10,
+        calls: 2,
+        costUsd: 0.25,
+        ts: 1_000,
+      },
+      {
+        derivedSessionId: 'child-current',
+        snapshotKey: 'xagent:task-1',
+        model: 'custom-unpriced-z',
+        engine: 'kimi',
+        input: 20,
+        output: 5,
+        cached: 2,
+        calls: 1,
+        costUsd: 0.05,
+        ts: 2_000,
+      },
+    ];
+    const deps = {
+      ownUsageCost: (id: string) => id === 'child-current'
+        ? {
+            cost: {
+              ...emptyCost(),
+              costUsd: 0.05,
+              byModel: [{ model: 'custom-unpriced-z', costUsd: 0.05, input: 20, output: 5, cached: 2, unpriced: true }],
+            },
+            rows: { calls: 1, input: 20, output: 5, cached: 2 },
+            genMs: 0,
+            rateMs: 0,
+            rateOutput: 0,
+          }
+        : null,
+      priceRow: (r: UsageRow) => priceRowSegments(r, 7.2, table),
+      usageGroupingEnabled: true,
+    };
+
+    const live = rollupDerivedUsageCost('parent-1', emptyCost(), [{ id: 'child-current', isRace: false }], snapshots, deps);
+    const closed = rollupDerivedUsageCost('parent-1', emptyCost(), [], snapshots, deps);
+    for (const rolled of [live, closed]) {
+      expect(rolled.ledger).toMatchObject({ calls: 3, input: 120, output: 45, cached: 12 });
+      expect(rolled.costUsd).toBeCloseTo(0.3, 8);
+    }
+  });
 });
 
 describe('SessionUsageRuntimeCoordinator.snapshotSessionUsage', () => {

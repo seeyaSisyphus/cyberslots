@@ -2,7 +2,7 @@
  * engine-wire-recorder 各引擎版本探测、Pre-flight 健康探针与运行时驱动表。
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 
 import {
@@ -233,7 +233,7 @@ async function runStandardLifecycle(makeAdapter, { engine, args, observer, recor
   bindScenarioAnswerer(observer, adapter);
   try {
     await adapter.start();
-    await prepareScenario(adapter, args);
+    await prepareScenario(adapter, args, observer);
     await runScenario(adapter, args, observer);
     if (supportsCompact && args.scenario === 'compact') {
       await runCompactPhase(adapter, observer, recorder);
@@ -242,6 +242,32 @@ async function runStandardLifecycle(makeAdapter, { engine, args, observer, recor
     await adapter.dispose().catch(() => undefined);
   }
   return observer.report;
+}
+
+
+/** pi 提问面探针：写一个只在 agent_start 触发一次的扩展，走官方 `ctx.ui` 对话框通道。 */
+function writePiUiProbeExtension(dir, method) {
+  const file = `${dir}/wire-ui-${method}.mjs`;
+  const call =
+    method === 'select'
+      ? "const value = await ctx.ui.select('WIRE question', ['red', 'blue']);"
+      : "const value = await ctx.ui.input('WIRE free text', 'type something...');";
+  writeFileSync(
+    file,
+    [
+      'export default function (pi) {',
+      '  let fired = false;',
+      "  pi.on('agent_start', async (_event, ctx) => {",
+      "    if (fired || ctx.mode !== 'rpc') return;",
+      '    fired = true;',
+      `    ${call}`,
+      "    ctx.ui.notify(`WIRE_UI_ANSWER:${String(value)}`, 'info');",
+      '  });',
+      '}',
+      '',
+    ].join('\n'),
+  );
+  return file;
 }
 
 const ENGINE_RUNNERS = {
@@ -255,6 +281,7 @@ const ENGINE_RUNNERS = {
           sessionId: `wire-${Date.now().toString(36)}`,
           permissionMode: 'default',
           turnTimeoutMin: 10,
+          ...(args.effort ? { effort: args.effort } : {}),
           ...extra,
         },
         host,
@@ -274,7 +301,7 @@ const ENGINE_RUNNERS = {
     const modelId = args.modelId ?? catalog[0]?.model;
     const makeAdapter = (extra = {}) =>
       new mod.KimiKapAdapter(
-        { host, cwd, ...(modelId ? { modelId } : {}), permissionMode: 'default', turnTimeoutMin: 10, ...extra },
+        { host, cwd, ...(modelId ? { modelId } : {}), permissionMode: 'default', turnTimeoutMin: 10, ...(args.effort ? { effort: args.effort } : {}), ...extra },
         observer.emit,
       );
     try {
@@ -294,6 +321,7 @@ const ENGINE_RUNNERS = {
           permissionMode: 'default',
           turnTimeoutMin: 10,
           ...(args.modelId ? { modelId: args.modelId } : {}),
+          ...(args.effort ? { effort: args.effort } : {}),
           createProcess: (options) => createRecordingProcess(spawn, recorder, options, engine),
           ...extra,
         },
@@ -315,10 +343,11 @@ const ENGINE_RUNNERS = {
           cwd,
           permissionMode: 'default',
           turnTimeoutMin: 10,
-          accountSlot: 1,
+          accountSlot: args.antigravitySlot ?? 1,
           credentialIsolated: true,
           quota: mod.DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
           ...(args.modelId ? { modelId: args.modelId } : {}),
+          ...(args.effort ? { effort: args.effort } : {}),
           createProcess: (options) =>
             mod.createAntigravityAcpProcess({ ...options, tap: procTap.tap }),
           ...extra,
@@ -357,6 +386,12 @@ const ENGINE_RUNNERS = {
     };
     const piSessionDir = plan.sessionDir;
     mkdirSync(piSessionDir, { recursive: true });
+    const uiProbeExtension =
+      args.scenario === 'question'
+        ? writePiUiProbeExtension(piSessionDir, 'select')
+        : args.scenario === 'question-free-text'
+          ? writePiUiProbeExtension(piSessionDir, 'input')
+          : undefined;
     const makeAdapter = (extra = {}) =>
       new mod.PiAdapter(
         {
@@ -365,6 +400,9 @@ const ENGINE_RUNNERS = {
           permissionMode: 'default',
           turnTimeoutMin: 10,
           ...(args.modelId ? { modelId: args.modelId } : {}),
+          ...(args.effort ? { effort: args.effort } : {}),
+          ...(args.systemPrompt ? { systemPrompt: args.systemPrompt } : {}),
+          ...(uiProbeExtension ? { extraExtensions: [uiProbeExtension] } : {}),
           createChannel: (options) => tapChannel(mod.createPiProcessChannel(tapOptions(options))),
           ...extra,
         },
@@ -399,6 +437,7 @@ const ENGINE_RUNNERS = {
           permissionMode: 'default',
           turnTimeoutMin: 10,
           ...(args.modelId ? { modelId: args.modelId } : {}),
+          ...(args.effort ? { effort: args.effort } : {}),
           onSseTap: (evt) => recorder.record('ws', 'in', evt),
           ...extra,
         },
@@ -422,7 +461,7 @@ const ENGINE_RUNNERS = {
           }
         })();
         if (activePort !== undefined) ACTIVE_ENGINE_PORTS.add(activePort);
-        await prepareScenario(adapter, args);
+        await prepareScenario(adapter, args, observer);
         await runScenario(adapter, args, observer);
         if (args.scenario === 'compact') await runCompactPhase(adapter, observer, recorder);
       }
@@ -455,6 +494,8 @@ const ENGINE_RUNNERS = {
           cwd,
           sessionDir,
           turnTimeoutMin: 10,
+          ...(args.modelId ? { modelId: args.modelId } : {}),
+          ...(args.effort ? { effort: args.effort } : {}),
           createTransport: (options) => createRecordingOmpTransport(mod.OmpTransport, options, recorder),
           ...extra,
         },

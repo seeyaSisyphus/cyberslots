@@ -71,6 +71,8 @@ describe('mcpToolName', () => {
   });
 
   it('extracts canonical XAgentToolName only for cyberslots-agents tools', () => {
+    expect(extractXAgentToolName('mcp__cyberslots-agents__agent_resume')).toBe('agent_resume');
+    expect(extractXAgentToolName('mcp__cyberslots-agents__agent_retask')).toBe('agent_retask');
     for (const tool of XAGENT_TOOL_NAMES) {
       expect(extractXAgentToolName(`mcp__cyberslots-agents__${tool}`)).toBe(tool);
       expect(extractXAgentToolName(`mcp__cyberslots_agents__${tool}`)).toBe(tool);

@@ -1,12 +1,11 @@
 /**
- * derivedCostRollup — 宿主对话总账的派生子会话用量归并（含已删 XAgent 子会话持久化快照）。
+ * derivedCostRollup — 宿主对话总账的派生子会话用量归并（含已释放 XAgent 子会话持久化快照）。
  *
  * 背景：
- *   - 赛马角色会话与仍在途的 XAgent 子会话在 SessionManager 内保有消息文件，
+ *   - 赛马角色会话与活动 XAgent 子会话在 SessionManager 内保有消息文件，
  *     可直接由 `ownUsageCost(roleId)` 算出详细费用；
- *   - XAgent 子会话结算后立即调用 `closeAndDeleteDerived`，`ownUsageCost(childId)`
- *     自此返回 null；若不在归并时回落到 XAgentTaskStore 落盘的最终 usage 快照，
- *     子代理消耗会从父会话用量气泡里神秘消失。
+ *   - 非活动 XAgent 子会话使用任务快照；handover 前的历史段独立归并，
+ *     避免实时累计与任务快照相互覆盖后漏算或双计。
  */
 import type { EngineId, PricingEntry, SessionUsageCost, UsageModelSegment } from '@shared/types';
 import type { UsageRow } from './usageLedger';
@@ -22,6 +21,7 @@ export interface DerivedOwnUsageResult {
 
 export interface DerivedUsageSnapshot {
   derivedSessionId?: string;
+  snapshotKey?: string;
   model?: string;
   engine?: EngineId;
   input: number;
@@ -89,7 +89,7 @@ function addIntoModelMap(
   modelMap.set(key, cur);
 }
 
-/** 将赛马与非赛马派生子会话（在途 + 已结算已删）的用量/费用归并进宿主 `out`。 */
+/** 将赛马与非赛马派生子会话（活动实时账 + 持久化任务快照）的用量/费用归并进宿主 `out`。 */
 export function rollupDerivedUsageCost(
   parentSessionId: string,
   out: SessionUsageCost,
@@ -171,7 +171,9 @@ export function rollupDerivedUsageCost(
   for (const snap of closedSnapshots) {
     if (snap.derivedSessionId) {
       if (snap.derivedSessionId === parentSessionId || foldedSessionIds.has(snap.derivedSessionId)) continue;
-      foldedSessionIds.add(snap.derivedSessionId);
+      const snapshotKey = snap.snapshotKey ?? snap.derivedSessionId;
+      if (foldedSessionIds.has(snapshotKey)) continue;
+      foldedSessionIds.add(snapshotKey);
     }
     const tokens = snap.input + snap.output + snap.cached;
     const hasPrecomputedCost = typeof snap.costUsd === 'number' && Number.isFinite(snap.costUsd) && snap.costUsd > 0;
