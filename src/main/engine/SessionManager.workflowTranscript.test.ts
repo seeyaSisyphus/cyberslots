@@ -8,7 +8,7 @@
  *  · 锚外路径（../ 逃逸）一律 unavailable，绝不读任意 .jsonl；
  *  · 卡上没有 transcriptIds 时用 get_subagents 解析运行中成员。
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -18,7 +18,13 @@ const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 vi.mock('./modelContextWindow', () => ({ resolveModelContextWindow: async () => 1_000_000 }));
 
-import type { SessionMeta, ToolCallContent, UnifiedMessage, WorkflowAgentTranscript } from '@shared/types';
+import type {
+  SessionMeta,
+  ToolCallContent,
+  UnifiedMessage,
+  WorkflowAgentTranscript,
+  WorkflowAgentView,
+} from '@shared/types';
 
 import {
   createTestLiveSession,
@@ -142,6 +148,90 @@ function appendCard(sm: SessionManager, card: UnifiedMessage): void {
   sessionManagerSeam(sm).messageStore.append('s1', card);
 }
 
+const AGY_CHILD_A = '28ac66ae-8915-4b31-92b6-6aff9b963309';
+const AGY_PARENT = '21306894-cc15-4b61-b9ec-e81d8d4ba426';
+
+function agyMeta(slot = 7): SessionMeta {
+  return makeTestSessionMeta('s1', 'antigravity', {
+    cwd: state.dir,
+    modelId: 'gemini-3.8-flash-low',
+    engineSessionId: AGY_PARENT,
+    antigravityAccountSlot: slot,
+  });
+}
+
+/** 账号槽位隔离的真实 brain 布局：`<userData>/antigravity/accounts/slot-N/home/.gemini/...`。 */
+function writeBrainTranscript(slot: number, childId: string, rows: readonly unknown[]): string {
+  const logs = join(
+    state.dir,
+    'antigravity',
+    'accounts',
+    `slot-${slot}`,
+    'home',
+    '.gemini',
+    'antigravity-cli',
+    'brain',
+    childId,
+    '.system_generated',
+    'logs',
+  );
+  mkdirSync(logs, { recursive: true });
+  const file = join(logs, 'transcript_full.jsonl');
+  writeFileSync(file, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  return file;
+}
+
+/** AGY 子转录首行是派发 USER_INPUT（读盘条目会跳过它），过程从 planner 开始。 */
+const AGY_CHILD_ROWS = [
+  {
+    step_index: 0,
+    source: 'USER_EXPLICIT',
+    type: 'USER_INPUT',
+    status: 'DONE',
+    content: '<USER_REQUEST>\nMEMBER_TASK_BOOK\n</USER_REQUEST>',
+  },
+  {
+    step_index: 1,
+    source: 'MODEL',
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    model: 'gemini-3.8-flash-low',
+    thinking: 'MEMBER_THINK',
+    content: 'MEMBER_PLAN',
+    tool_calls: [{ name: 'read_file', args: { Path: 'notes.md' } }],
+  },
+  {
+    step_index: 2,
+    source: 'MODEL',
+    type: 'GENERIC',
+    status: 'DONE',
+    content: 'MEMBER_TOOL_OUTPUT',
+  },
+];
+
+function workflowCard(agents: WorkflowAgentView[]): TaskCardMessage {
+  return {
+    kind: 'tool_call',
+    id: 'm1',
+    turnId: 1,
+    toolCallId: 'call_wf_1',
+    title: 'run_workflow',
+    toolName: 'run_workflow',
+    toolKind: 'workflow',
+    status: 'completed',
+    createdAt: 1,
+    content: {
+      workflow: {
+        name: 'Background Probe',
+        status: 'completed',
+        phases: [{ title: 'Background Probe', agents }],
+        agentsTotal: agents.length,
+        agentsDone: agents.length,
+      },
+    },
+  };
+}
+
 describe('SessionManager.workflowAgentTranscript（task 卡）', () => {
   it('直接读文件为主：返回完整条目、卡上任务书与 nextByte', async () => {
     const sm = makeSM();
@@ -262,6 +352,96 @@ describe('SessionManager.workflowAgentTranscript（task 卡）', () => {
 });
 
 /**
+ * AGY `run_workflow` 卡：没有 Claude 的 `transcriptDir`，也不是 task 卡的批量成员形态。
+ * 成员就是账号槽位 `brain/<childId>` 下的官方子会话，必须复用 task 卡的读盘 + live 兜底，
+ * 不得落进 DSH host（那会让 ⤢ 恒「暂不可用」）。
+ */
+describe('SessionManager.workflowAgentTranscript（Antigravity run_workflow 卡）', () => {
+  function dshSpy(): ReturnType<typeof vi.fn> {
+    return vi.fn(async () => ({ cursor: 0, events: [], hasMore: false }));
+  }
+
+  it('★ 按 childId 读账号槽位官方 brain 转录：成员任务书 + 过程，source=file，不走 DSH host', async () => {
+    const sm = makeSM();
+    const transcriptFile = writeBrainTranscript(7, AGY_CHILD_A, AGY_CHILD_ROWS);
+    const readSubagentSnapshot = dshSpy();
+    withDshHost(sm, { readSubagentSnapshot });
+    injectSession(sm, agyMeta(), {});
+    appendCard(sm, workflowCard([
+      { id: AGY_CHILD_A, label: 'Fast Agent', state: 'done', promptPreview: 'MEMBER_TASK_BOOK' },
+    ]));
+
+    const r = await sm.workflowAgentTranscript('s1', 'm1', AGY_CHILD_A);
+    expect(r.source).toBe('file');
+    expect(r.taskPrompt).toBe('MEMBER_TASK_BOOK');
+    expect(r.entries.map((e) => e.kind)).toEqual(['think', 'tool_call', 'text', 'tool_result']);
+    expect(r.entries.find((e) => e.kind === 'tool_call')).toMatchObject({
+      toolName: 'read_file',
+      text: 'notes.md',
+    });
+    expect(r.entries.at(-1)).toMatchObject({ kind: 'tool_result', output: 'MEMBER_TOOL_OUTPUT' });
+    expect(r.nextByte).toBeGreaterThan(0);
+    expect(readSubagentSnapshot, 'AGY workflow 卡不得落到 DSH host').not.toHaveBeenCalled();
+
+    // 缓存/增量语义与 task 卡同源：文件追加后再读只补新条目（seq 连续），不重复追加。
+    appendFileSync(
+      transcriptFile,
+      JSON.stringify({ step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'MEMBER_TOOL_OUTPUT_2' }) + '\n',
+    );
+    const again = await sm.workflowAgentTranscript('s1', 'm1', AGY_CHILD_A);
+    expect(again.entries.map((e) => e.seq)).toEqual([0, 1, 2, 3, 4]);
+    expect(again.entries.at(-1)).toMatchObject({ output: 'MEMBER_TOOL_OUTPUT_2' });
+    expect(readSubagentSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('拒绝读取不属于该 workflow 卡的成员，不能凭任意 UUID 越权读 brain', async () => {
+    const sm = makeSM();
+    const readSubagentSnapshot = dshSpy();
+    withDshHost(sm, { readSubagentSnapshot });
+    injectSession(sm, agyMeta(), {});
+    appendCard(sm, workflowCard([
+      { id: AGY_CHILD_A, label: 'Fast Agent', state: 'done', promptPreview: 'MEMBER_TASK_BOOK' },
+    ]));
+
+    const result = await sm.workflowAgentTranscript('s1', 'm1', '256a2713-f54e-449b-82ef-1fdeef32c298');
+    expect(result).toEqual({ entries: [], unavailable: true, source: 'file' });
+    expect(readSubagentSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('官方 brain 转录缺失 → live adapter 兜底一次（source=rpc-fallback）', async () => {
+    const sm = makeSM();
+    const calls: Array<{ subagentId?: string }> = [];
+    const readSubagentSnapshot = dshSpy();
+    withDshHost(sm, { readSubagentSnapshot });
+    injectSession(sm, agyMeta(), {
+      readSubagentTranscript: async (ref): Promise<WorkflowAgentTranscript> => {
+        calls.push(ref);
+        return {
+          entries: [{ seq: 0, kind: 'text', text: 'ADAPTER_FALLBACK', ts: 1 }],
+          nextSeq: 1,
+          source: 'rpc-fallback',
+        };
+      },
+    });
+    appendCard(sm, workflowCard([
+      { id: AGY_CHILD_A, label: 'Fast Agent', state: 'done', promptPreview: 'MEMBER_TASK_BOOK' },
+    ]));
+
+    const r = await sm.workflowAgentTranscript('s1', 'm1', AGY_CHILD_A);
+    expect(r.source).toBe('rpc-fallback');
+    expect(r.taskPrompt).toBe('MEMBER_TASK_BOOK');
+    expect(r.entries[0]).toMatchObject({ text: 'ADAPTER_FALLBACK' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.subagentId).toBe(AGY_CHILD_A);
+
+    const again = await sm.workflowAgentTranscript('s1', 'm1', AGY_CHILD_A);
+    expect(again.entries[0]).toMatchObject({ text: 'ADAPTER_FALLBACK' });
+    expect(calls, 'rpc-fallback 只打一次，后续命中缓存').toHaveLength(1);
+    expect(readSubagentSnapshot, 'AGY workflow 卡不得落到 DSH host').not.toHaveBeenCalled();
+  });
+});
+
+/**
  * 引擎分流：`transcriptDir` 是 Claude Code 专有字段，dsh 从不下发 ——
  * **缺席不等于数据不存在**，必须按引擎走官方 `session/follow` subagent 地址，
  * 且显式抬窗（服务端缺省 maxMessages=50，实测派发任务书在首条会丢）、
@@ -314,6 +494,19 @@ describe('SessionManager.workflowAgentTranscript（引擎分流 / 抬窗 / 截�
 
     expect(r.tooLarge, '服务端声明还有更多时必须如实标注截断').toBe(true);
     expect(r.entries.length).toBeGreaterThan(0);
+  });
+
+  it('非 antigravity 的 workflow 卡仍走原 DSH host（分流靠能力谓词，不按 content.workflow 一刀切）', async () => {
+    const readSubagentSnapshot = vi.fn(async () => ({ cursor: 1, events: DSH_EVENTS, hasMore: false }));
+    const sm = makeSM();
+    withDshHost(sm, { readSubagentSnapshot });
+    injectSession(sm, dshMeta());
+    appendCard(sm, workflowCard([{ id: 'agent-1', label: 'Agent', state: 'done' }]));
+
+    const r = await sm.workflowAgentTranscript('s1', 'm1', 'agent-1');
+
+    expect(readSubagentSnapshot).toHaveBeenCalledTimes(1);
+    expect(r.taskPrompt).toBe('子代理任务书');
   });
 
   it('非 dsh 引擎且无 transcriptDir → unavailable（按引擎分流，绝不把专有字段当唯一判据）', async () => {

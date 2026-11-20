@@ -71,9 +71,22 @@ export function createXAgentSessionPort(
     async cancel(sessionId: string): Promise<void> {
       await sessions.cancel(sessionId);
     },
+    async closeDerived(sessionId: string): Promise<void> {
+      await sessions.close(sessionId);
+    },
     async closeAndDeleteDerived(sessionId: string): Promise<void> {
       await sessions.close(sessionId);
       await sessions.delete(sessionId, { worktreeForce: true });
+    },
+    async configureDerivedForReuse(
+      sessionId: string,
+      config: { modelId?: string; effort?: string; permissionMode: import('@shared/types').PermissionMode },
+    ): Promise<void> {
+      const meta = sessions.metaOf(sessionId);
+      if (!meta) throw new Error('Original child session is no longer available');
+      if (config.modelId && meta.modelId !== config.modelId) await sessions.setModel(sessionId, config.modelId);
+      if (meta.permissionMode !== config.permissionMode) await sessions.setMode(sessionId, config.permissionMode);
+      sessions.setEffort(sessionId, config.effort ?? null);
     },
     subscribe(sessionId: string, listener: (event: EngineEvent) => void): () => void {
       return sessions.subscribe(sessionId, listener);

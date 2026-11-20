@@ -6,13 +6,13 @@
  *   2. 订阅子会话事件：路由审批请求（ApprovalRelay）、更新父会话宿主机后台任务进度；
  *   3. 用共享 `settleEngineTurn` 判定回合真正交卷（含空转帧延长与 bg drain 兜底）；
  *   4. 单任务绝对超时守护（taskTimeoutMin）；
- *   5. 终态即时释放子会话运行时与派生记录（`child.released` 满足 I8 5 分钟 SLA）。
+ *   5. 终态即时释放子会话运行时并保留复用现场；父会话关闭或保留期到期再删除派生记录。
  */
 
-import { cutText } from '@shared/text';
-import type { EngineEvent, UsageInfo } from '@shared/types';
-import { XAGENT_RESULT_MAX_CHARS, type XAgentAccess, type XAgentTaskRecord } from '@shared/xagent';
-import { isXAgentTerminalStatus, mapTurnStopReasonToXAgentStatus, transitionXAgentStatus } from '@shared/xagentStateMachine';
+import { cutTail, cutText } from '@shared/text';
+import type { EngineEvent, UsageInfo, UsageModelSegment } from '@shared/types';
+import { XAGENT_RESULT_MAX_CHARS, type XAgentAccess, type XAgentResumeMode, type XAgentRetaskMode, type XAgentTaskRecord } from '@shared/xagent';
+import { canResumeXAgentTask, findActiveXAgentChildUser, isXAgentTerminalStatus, mapTurnStopReasonToXAgentStatus, transitionXAgentStatus } from '@shared/xagentStateMachine';
 import { settleEngineTurn, type TurnSettleResult } from '../infra/turnSettle';
 import type { ApprovalRelay } from './ApprovalRelay';
 import type { XAgentSessionPort, XAgentSessionUsageSnapshot, XAgentStreamFrame, XAgentSubagentStream } from './ports';
@@ -40,6 +40,19 @@ export interface ChildRunnerHooks {
   settleOverrides?: ChildRunnerSettleOverrides;
 }
 
+export interface ChildRunnerStartOptions {
+  resume?: {
+    mode: XAgentResumeMode;
+    executionPrompt: string;
+    reuseChildSessionId?: string;
+  };
+  retask?: {
+    mode: XAgentRetaskMode;
+    executionPrompt: string;
+    reuseChildSessionId?: string;
+  };
+}
+
 interface ActiveChildRun {
   taskId: string;
   parentSessionId: string;
@@ -51,8 +64,13 @@ interface ActiveChildRun {
   cancelled: boolean;
   timedOut: boolean;
   parentClosed: boolean;
+  preserveForRestart: boolean;
   released: boolean;
-  childDeleted: boolean;
+  childReleased: boolean;
+  usageBaseline?: UsageInfo;
+  costBaseline?: number;
+  usageSubtract?: UsageInfo;
+  costSubtract?: number;
   lastError?: string;
   lastProgressPushAt: number;
   lastActivityNotifyAt?: number;
@@ -73,6 +91,7 @@ interface ActiveChildRun {
 const PROGRESS_THROTTLE_MS = 1_200;
 const ACTIVITY_NOTIFY_THROTTLE_MS = 3_000;
 const CANCEL_ABORT_WAIT_MS = 2_000;
+const RELEASE_WAIT_MS = 5_000;
 
 function totalUsageTokens(usage?: UsageInfo): number {
   if (!usage) return 0;
@@ -81,6 +100,134 @@ function totalUsageTokens(usage?: UsageInfo): number {
 
 function hasPositiveUsageTokens(usage?: UsageInfo): boolean {
   return totalUsageTokens(usage) > 0;
+}
+
+function sumMetric(a?: number, b?: number): number | undefined {
+  return a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
+}
+
+function usageSegments(usage: UsageInfo, fallbackModel?: string): UsageModelSegment[] | undefined {
+  if (usage.byModel?.length) return usage.byModel;
+  if (!fallbackModel || !hasPositiveUsageTokens(usage)) return undefined;
+  return [{
+    model: fallbackModel,
+    inputTokens: usage.inputTokens ?? 0,
+    outputTokens: usage.outputTokens ?? 0,
+    ...(usage.cachedInputTokens !== undefined ? { cachedInputTokens: usage.cachedInputTokens } : {}),
+    ...(usage.apiCalls !== undefined ? { calls: usage.apiCalls } : {}),
+  }];
+}
+
+export function mergeResumedUsage(base: UsageInfo | undefined, incoming: UsageInfo | undefined, fallbackModel?: string): UsageInfo | undefined {
+  if (!base) return incoming;
+  if (!incoming) return base;
+  let byModel: UsageModelSegment[] | undefined;
+  if (base.byModel?.length || incoming.byModel?.length) {
+    const left = usageSegments(base, fallbackModel);
+    const right = usageSegments(incoming, fallbackModel);
+    if (left && right) {
+      const segments = new Map<string, UsageModelSegment>();
+      for (const seg of [...left, ...right]) {
+        const prev = segments.get(seg.model);
+        segments.set(seg.model, prev
+          ? {
+              model: seg.model,
+              inputTokens: prev.inputTokens + seg.inputTokens,
+              outputTokens: prev.outputTokens + seg.outputTokens,
+              cachedInputTokens: sumMetric(prev.cachedInputTokens, seg.cachedInputTokens),
+              calls: sumMetric(prev.calls, seg.calls),
+            }
+          : { ...seg });
+      }
+      const candidate = [...segments.values()];
+      const sums = candidate.reduce(
+        (acc, seg) => ({
+          input: acc.input + seg.inputTokens,
+          output: acc.output + seg.outputTokens,
+          cached: acc.cached + (seg.cachedInputTokens ?? 0),
+        }),
+        { input: 0, output: 0, cached: 0 },
+      );
+      if (
+        sums.input === (base.inputTokens ?? 0) + (incoming.inputTokens ?? 0) &&
+        sums.output === (base.outputTokens ?? 0) + (incoming.outputTokens ?? 0) &&
+        sums.cached === (base.cachedInputTokens ?? 0) + (incoming.cachedInputTokens ?? 0)
+      ) {
+        byModel = candidate;
+      }
+    }
+  }
+  return {
+    ...base,
+    ...incoming,
+    inputTokens: sumMetric(base.inputTokens, incoming.inputTokens),
+    outputTokens: sumMetric(base.outputTokens, incoming.outputTokens),
+    totalTokens: sumMetric(base.totalTokens, incoming.totalTokens),
+    cachedInputTokens: sumMetric(base.cachedInputTokens, incoming.cachedInputTokens),
+    apiCalls: sumMetric(base.apiCalls, incoming.apiCalls),
+    durationMs: sumMetric(base.durationMs, incoming.durationMs),
+    toolCalls: sumMetric(base.toolCalls, incoming.toolCalls),
+    contextUsed: incoming.contextUsed,
+    contextMax: incoming.contextMax,
+    byModel,
+  };
+}
+
+function subtractMetric(current?: number, baseline?: number): number | undefined {
+  return current === undefined && baseline === undefined ? undefined : Math.max(0, (current ?? 0) - (baseline ?? 0));
+}
+
+export function subtractRetaskUsage(current: UsageInfo | undefined, baseline: UsageInfo | undefined, fallbackModel?: string): UsageInfo | undefined {
+  if (!baseline) return current;
+  if (!current) return undefined;
+  let byModel: UsageModelSegment[] | undefined;
+  if (current.byModel?.length || baseline.byModel?.length) {
+    const left = usageSegments(current, fallbackModel);
+    const right = usageSegments(baseline, fallbackModel);
+    if (left && right) {
+      const baseByModel = new Map(right.map((seg) => [seg.model, seg]));
+      const candidate = left.map((seg) => {
+        const base = baseByModel.get(seg.model);
+        return {
+          model: seg.model,
+          inputTokens: Math.max(0, seg.inputTokens - (base?.inputTokens ?? 0)),
+          outputTokens: Math.max(0, seg.outputTokens - (base?.outputTokens ?? 0)),
+          cachedInputTokens: subtractMetric(seg.cachedInputTokens, base?.cachedInputTokens),
+          calls: subtractMetric(seg.calls, base?.calls),
+        };
+      }).filter((seg) => seg.inputTokens + seg.outputTokens + (seg.cachedInputTokens ?? 0) + (seg.calls ?? 0) > 0);
+      const sums = candidate.reduce(
+        (acc, seg) => ({
+          input: acc.input + seg.inputTokens,
+          output: acc.output + seg.outputTokens,
+          cached: acc.cached + (seg.cachedInputTokens ?? 0),
+        }),
+        { input: 0, output: 0, cached: 0 },
+      );
+      if (
+        sums.input === Math.max(0, (current.inputTokens ?? 0) - (baseline.inputTokens ?? 0)) &&
+        sums.output === Math.max(0, (current.outputTokens ?? 0) - (baseline.outputTokens ?? 0)) &&
+        sums.cached === Math.max(0, (current.cachedInputTokens ?? 0) - (baseline.cachedInputTokens ?? 0))
+      ) {
+        byModel = candidate;
+      }
+    }
+  }
+  return {
+    ...current,
+    inputTokens: subtractMetric(current.inputTokens, baseline.inputTokens),
+    outputTokens: subtractMetric(current.outputTokens, baseline.outputTokens),
+    totalTokens: subtractMetric(current.totalTokens, baseline.totalTokens),
+    cachedInputTokens: subtractMetric(current.cachedInputTokens, baseline.cachedInputTokens),
+    apiCalls: subtractMetric(current.apiCalls, baseline.apiCalls),
+    durationMs: subtractMetric(current.durationMs, baseline.durationMs),
+    toolCalls: subtractMetric(current.toolCalls, baseline.toolCalls),
+    byModel,
+  };
+}
+
+export function subtractRetaskCost(current: number | undefined, baseline: number | undefined): number | undefined {
+  return current === undefined && baseline === undefined ? undefined : Math.max(0, (current ?? 0) - (baseline ?? 0));
 }
 
 async function raceWithTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
@@ -114,9 +261,13 @@ export class ChildRunner {
     return !!run && !run.settled;
   }
 
+  async waitForRelease(taskId: string): Promise<void> {
+    await raceWithTimeout(Promise.resolve(this.runs.get(taskId)?.releasePromise).catch(() => undefined), RELEASE_WAIT_MS, undefined);
+  }
+
   private createRun(
     task: XAgentTaskRecord,
-    opts?: { cancelled?: boolean; parentClosed?: boolean; title?: string },
+    opts?: { cancelled?: boolean; parentClosed?: boolean; title?: string; resumed?: boolean },
   ): ActiveChildRun {
     const turnId = this.sessions.currentTurnId?.(task.parentSessionId) ?? 0;
     const run: ActiveChildRun = {
@@ -130,8 +281,13 @@ export class ChildRunner {
       cancelled: !!opts?.cancelled,
       timedOut: false,
       parentClosed: !!opts?.parentClosed,
+      preserveForRestart: false,
       released: false,
-      childDeleted: false,
+      childReleased: false,
+      ...(opts?.resumed && task.usageBeforeHandover ? { usageBaseline: task.usageBeforeHandover } : {}),
+      ...(opts?.resumed && task.costBeforeHandover !== undefined ? { costBaseline: task.costBeforeHandover } : {}),
+      ...(task.usageBaselineForRetask ? { usageSubtract: task.usageBaselineForRetask } : {}),
+      ...(task.costBaselineForRetask !== undefined ? { costSubtract: task.costBaselineForRetask } : {}),
       lastProgressPushAt: 0,
       toolCallCount: 0,
       seenTools: new Map(),
@@ -229,6 +385,7 @@ export class ChildRunner {
     initialPrompt: string,
     attachments: string[] | undefined,
     timeoutMin: number,
+    opts?: ChildRunnerStartOptions,
   ): Promise<void> {
     const title = summarizeXAgentObjective(initialPrompt);
     const parentMeta = this.sessions.metaOf(task.parentSessionId);
@@ -237,40 +394,102 @@ export class ChildRunner {
       return;
     }
 
-    const run = this.createRun(task, { title });
+    if (opts?.resume) {
+      const cur = this.store.get(task.id);
+      if (!cur || !canResumeXAgentTask(cur) || this.hasActive(task.id)) return;
+      const activeUser = cur.childSessionId
+        ? findActiveXAgentChildUser(this.store.listByParent(cur.parentSessionId), cur.childSessionId, cur.id)
+        : undefined;
+      if (activeUser) return;
+      const now = Date.now();
+      task = this.store.update(task.id, {
+        status: 'spawning',
+        closeReason: undefined,
+        error: undefined,
+        resultSummary: undefined,
+        pendingApproval: undefined,
+        endedAt: undefined,
+        releasedAt: undefined,
+        interruptedByRestart: undefined,
+        returnedToParent: false,
+        updatedAt: now,
+        resumeCount: (cur.resumeCount ?? 0) + 1,
+        lastResumeMode: opts.resume.mode,
+        ...(opts.resume.mode === 'restarted_with_handover'
+          ? {
+              usageBeforeHandover: cur.usage,
+              costBeforeHandover: cur.costUsd,
+              usageBaselineForRetask: undefined,
+              costBaselineForRetask: undefined,
+            }
+          : {}),
+      }) ?? cur;
+      xlog('info', 'task.resumed', {
+        taskId: task.id,
+        parentSessionId: task.parentSessionId,
+        childSessionId: opts.resume.reuseChildSessionId,
+        mode: opts.resume.mode,
+        resumeCount: task.resumeCount,
+      });
+    }
+
+    const reuseChildSessionId = opts?.resume?.reuseChildSessionId ?? opts?.retask?.reuseChildSessionId;
+    const executionPrompt = opts?.resume?.executionPrompt ?? opts?.retask?.executionPrompt ?? initialPrompt;
+    const progressLine = opts?.resume
+      ? opts.resume.mode === 'resumed' ? 'Resuming…' : 'Restarting with handover…'
+      : opts?.retask
+        ? opts.retask.mode === 'retasked' ? 'Starting new task…' : 'Restarting with handover…'
+        : undefined;
+    const run = this.createRun(task, { title, resumed: !!opts?.resume });
     this.runs.set(task.id, run);
     this.armTimeout(run, timeoutMin);
     this.sessions.injectHostEvent(
       task.parentSessionId,
-      buildXAgentToolOpenEvent(task, run.turnId, initialPrompt),
+      buildXAgentToolOpenEvent(task, run.turnId, initialPrompt, progressLine ? { progressLine } : undefined),
     );
 
     let childMeta;
     try {
-      const roleTag = task.role ? ` (${task.role})` : '';
-      const parentIsWork = parentMeta.chatMode === 'work';
-      childMeta = await this.sessions.createDerivedSession({
-        engine: task.engine,
-        cwd: parentIsWork ? parentMeta.cwd : '',
-        workspaceId: parentIsWork ? parentMeta.workspaceId : undefined,
-        modelId: task.modelId,
-        effort: task.effort,
-        agentPreset: task.agentPreset,
-        permissionMode: task.permissionMode,
-        planMode: false,
-        worktree: parentIsWork && task.access === 'worktree',
-        title: `Subagent${roleTag}`,
-        parentSessionId: task.parentSessionId,
-        derivedKind: 'xagent',
-      });
+      if (reuseChildSessionId) {
+        await this.sessions.closeDerived(reuseChildSessionId);
+        if (run.settled) return;
+        childMeta = this.sessions.metaOf(reuseChildSessionId);
+        if (!childMeta) throw new Error('Original child session is no longer available');
+        if (!run.preserveForRestart && !run.cancelled && !run.timedOut) {
+          await this.sessions.configureDerivedForReuse(reuseChildSessionId, {
+            ...(task.modelId ? { modelId: task.modelId } : {}),
+            ...(task.effort ? { effort: task.effort } : {}),
+            permissionMode: task.permissionMode,
+          });
+          childMeta = this.sessions.metaOf(reuseChildSessionId) ?? childMeta;
+        }
+      } else {
+        const roleTag = task.role ? ` (${task.role})` : '';
+        const parentIsWork = parentMeta.chatMode === 'work';
+        childMeta = await this.sessions.createDerivedSession({
+          engine: task.engine,
+          cwd: parentIsWork ? parentMeta.cwd : '',
+          workspaceId: parentIsWork ? parentMeta.workspaceId : undefined,
+          modelId: task.modelId,
+          effort: task.effort,
+          agentPreset: task.agentPreset,
+          permissionMode: task.permissionMode,
+          planMode: false,
+          worktree: parentIsWork && task.access === 'worktree',
+          title: `Subagent${roleTag}`,
+          parentSessionId: task.parentSessionId,
+          derivedKind: 'xagent',
+        });
+      }
     } catch (err) {
+      if (run.preserveForRestart) return;
       const msg = err instanceof Error ? err.message : String(err);
       await this.failBeforeChildCreated(task.id, msg, run);
       return;
     }
 
     run.childSessionId = childMeta.id;
-    xlog('info', 'child.created', {
+    xlog('info', reuseChildSessionId ? 'child.resumed' : 'child.created', {
       taskId: task.id,
       parentSessionId: task.parentSessionId,
       childSessionId: childMeta.id,
@@ -280,6 +499,17 @@ export class ChildRunner {
 
     const worktreePath = childMeta.worktree?.entries?.[0]?.path;
     const cur = this.store.get(task.id);
+    if (run.preserveForRestart) {
+      this.store.update(task.id, { childSessionId: childMeta.id, worktreePath });
+      this.store.flushNow();
+      xlog('info', 'child.retained', {
+        taskId: task.id,
+        parentSessionId: task.parentSessionId,
+        childSessionId: childMeta.id,
+        reason: 'application_shutdown',
+      });
+      return;
+    }
     if (run.cancelled || run.timedOut || run.settled || !cur || isXAgentTerminalStatus(cur.status) || !this.sessions.hasSession(task.parentSessionId)) {
       this.store.update(task.id, {
         childSessionId: childMeta.id,
@@ -312,6 +542,7 @@ export class ChildRunner {
         }),
       );
     }
+    this.store.flushNow();
     this.hooks.onTaskChanged(task.id);
 
     this.attachChildSubscriptions(run, childMeta.id, timeoutMin);
@@ -320,12 +551,12 @@ export class ChildRunner {
       taskId: task.id,
       parentSessionId: task.parentSessionId,
       childSessionId: childMeta.id,
-      kind: 'initial',
+      kind: opts?.resume?.mode ?? opts?.retask?.mode ?? 'initial',
     });
 
     try {
-      const res = await this.sessions.prompt(childMeta.id, initialPrompt, attachments, task.effort, 'auto');
-      if (!run.settled && !run.stopGate && !run.cancelled && !run.timedOut && res && typeof res === 'object' && res.delivered === false) {
+      const res = await this.sessions.prompt(childMeta.id, executionPrompt, attachments, task.effort, 'auto');
+      if (!run.settled && !run.stopGate && !run.cancelled && !run.timedOut && !run.preserveForRestart && res && typeof res === 'object' && res.delivered === false) {
         await this.finishTerminal(run, {
           status: 'failed',
           closeReason: 'failed',
@@ -333,7 +564,7 @@ export class ChildRunner {
         });
       }
     } catch (err) {
-      if (!run.settled && !run.stopGate && !run.cancelled && !run.timedOut) {
+      if (!run.settled && !run.stopGate && !run.cancelled && !run.timedOut && !run.preserveForRestart) {
         await this.finishTerminal(run, {
           status: 'failed',
           closeReason: 'failed',
@@ -590,8 +821,8 @@ export class ChildRunner {
     return chosen;
   }
 
-  /** 先取快照再真正 abort 子会话（待有限窗口后才进 finishTerminal 删会话），
-   *  通过 `stopGate` 防止 wait 期间 `handleSettled` 抢跑删会话（B2）。 */
+  /** 先取快照再真正 abort 子会话（待有限窗口后才进 finishTerminal 释放运行时），
+   *  通过 `stopGate` 防止 wait 期间 `handleSettled` 抢跑释放（B2）。 */
   private async terminateWithAbort(
     run: ActiveChildRun,
     opts: {
@@ -647,12 +878,18 @@ export class ChildRunner {
         run.lastObservedModel,
       );
 
+      const hasCumulativeSnapshot = !!(postSnap ?? preSnap);
+      const taskUsage = hasCumulativeSnapshot
+        ? subtractRetaskUsage(picked?.usage, run.usageSubtract, picked?.resolvedModel ?? run.lastObservedModel)
+        : picked?.usage;
+      const taskCostUsd = hasCumulativeSnapshot ? subtractRetaskCost(picked?.costUsd, run.costSubtract) : picked?.costUsd;
+
       await this.finishTerminal(run, {
         status: opts.status,
         closeReason: opts.closeReason,
         ...(opts.error !== undefined ? { error: opts.error } : {}),
-        ...(picked?.usage ? { usage: picked.usage } : {}),
-        ...(picked?.costUsd !== undefined ? { costUsd: picked.costUsd } : {}),
+        ...(taskUsage ? { usage: taskUsage } : {}),
+        ...(taskCostUsd !== undefined ? { costUsd: taskCostUsd } : {}),
         ...(picked?.resolvedModel ? { resolvedModel: picked.resolvedModel } : {}),
         ...(picked?.genMs !== undefined ? { genMs: picked.genMs } : {}),
         ...(picked?.rateMs !== undefined ? { rateMs: picked.rateMs } : {}),
@@ -712,6 +949,10 @@ export class ChildRunner {
             effectiveModel ?? run.lastObservedModel,
           )
         : undefined;
+    const taskUsage = useSnapshot
+      ? subtractRetaskUsage(effectiveUsage, run.usageSubtract, effectiveModel ?? run.lastObservedModel)
+      : effectiveUsage;
+    const taskCostUsd = useSnapshot ? subtractRetaskCost(costUsd, run.costSubtract) : costUsd;
     const error =
       mapped.status === 'failed'
         ? (run.lastError ?? (result.quotaExhausted ? 'Quota exhausted' : 'Subagent failed'))
@@ -722,8 +963,8 @@ export class ChildRunner {
       closeReason: mapped.closeReason,
       resultSummary: summary,
       error,
-      usage: effectiveUsage,
-      costUsd,
+      usage: taskUsage,
+      costUsd: taskCostUsd,
       ...(genMs !== undefined && genMs > 0 ? { genMs } : {}),
       ...(rateMs !== undefined && rateMs > 0 ? { rateMs } : {}),
       ...(rateOutput !== undefined && rateOutput > 0 ? { rateOutput } : {}),
@@ -795,16 +1036,22 @@ export class ChildRunner {
     }
 
     const endedAt = Date.now();
+    const usage = mergeResumedUsage(
+      run.usageBaseline,
+      outcome.usage,
+      outcome.resolvedModel ?? run.lastObservedModel ?? cur.resolvedModel ?? cur.modelId,
+    );
+    const costUsd = sumMetric(run.costBaseline, outcome.costUsd);
     const updated = this.store.update(run.taskId, {
       status: transitionXAgentStatus(cur.status, outcome.status),
       closeReason: outcome.closeReason,
       endedAt,
       pendingApproval: undefined,
       ...(outcome.resolvedModel ? { resolvedModel: outcome.resolvedModel } : {}),
-      ...(outcome.resultSummary !== undefined ? { resultSummary: outcome.resultSummary } : {}),
+      ...(outcome.resultSummary !== undefined ? { resultSummary: outcome.resultSummary, recoverySnapshot: outcome.resultSummary } : {}),
       ...(outcome.error !== undefined ? { error: outcome.error } : {}),
-      ...(outcome.usage ? { usage: outcome.usage } : {}),
-      ...(outcome.costUsd !== undefined ? { costUsd: outcome.costUsd } : {}),
+      ...(usage ? { usage } : {}),
+      ...(costUsd !== undefined ? { costUsd } : {}),
       ...(outcome.genMs !== undefined ? { genMs: outcome.genMs } : {}),
       ...(outcome.rateMs !== undefined ? { rateMs: outcome.rateMs } : {}),
       ...(outcome.rateOutput !== undefined ? { rateOutput: outcome.rateOutput } : {}),
@@ -831,27 +1078,40 @@ export class ChildRunner {
       }
     }
 
-    if (updated) {
-      this.sessions.injectHostEvent(
-        run.parentSessionId,
-        buildHostBackgroundEvent(updated, { lastEvent: outcome.status }),
-      );
-      this.sessions.injectHostEvent(
-        run.parentSessionId,
-        buildXAgentToolTerminalEvent(updated, run.turnId, {
-          title: run.title,
-          resolvedModel: outcome.resolvedModel ?? run.lastObservedModel,
-          text: outcome.resultSummary ?? outcome.error,
-          toolCallCount: run.toolCallCount,
-          transcript: run.stream.transcript,
-        }),
-      );
-    }
-
-    this.hooks.onTaskChanged(run.taskId);
-    this.hooks.onTaskTerminal(run.taskId);
-
+    this.projectionStep(run, () => {
+      if (updated) {
+        this.sessions.injectHostEvent(
+          run.parentSessionId,
+          buildHostBackgroundEvent(updated, { lastEvent: outcome.status }),
+        );
+        this.sessions.injectHostEvent(
+          run.parentSessionId,
+          buildXAgentToolTerminalEvent(updated, run.turnId, {
+            title: run.title,
+            resolvedModel: outcome.resolvedModel ?? run.lastObservedModel,
+            text: outcome.resultSummary ?? outcome.error,
+            toolCallCount: run.toolCallCount,
+            transcript: run.stream.transcript,
+          }),
+        );
+      }
+      this.hooks.onTaskChanged(run.taskId);
+    });
+    this.projectionStep(run, () => this.hooks.onTaskTerminal(run.taskId));
     await this.releaseRun(run, outcome.closeReason);
+  }
+
+  private projectionStep(run: ActiveChildRun, step: () => void): void {
+    try {
+      step();
+    } catch (err) {
+      xlog('warn', 'child.projection_failed', {
+        taskId: run.taskId,
+        parentSessionId: run.parentSessionId,
+        childSessionId: run.childSessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   private cleanupTimersAndSubs(run: ActiveChildRun): void {
@@ -874,21 +1134,58 @@ export class ChildRunner {
     run.unsubEvents = undefined;
   }
 
+  private refreshTerminalUsageAfterClose(run: ActiveChildRun): void {
+    if (!run.childSessionId) return;
+    const task = this.store.get(run.taskId);
+    if (!task || !isXAgentTerminalStatus(task.status)) return;
+    const snapshot = this.sessions.captureUsageSnapshot?.(run.childSessionId);
+    if (!snapshot || (!hasPositiveUsageTokens(snapshot.usage) && snapshot.costUsd === undefined)) return;
+    const model = snapshot.resolvedModel ?? run.lastObservedModel ?? task.resolvedModel ?? task.modelId;
+    const snapshotCost = snapshot.costUsd ?? this.sessions.estimateCostUsd?.(
+      run.childSessionId,
+      snapshot.usage,
+      snapshot.usage.contextUsed,
+      model,
+    );
+    const taskUsage = subtractRetaskUsage(snapshot.usage, run.usageSubtract, model);
+    const usage = mergeResumedUsage(run.usageBaseline, taskUsage, model);
+    const taskCostUsd = subtractRetaskCost(snapshotCost, run.costSubtract);
+    const costUsd = sumMetric(run.costBaseline, taskCostUsd);
+    if (totalUsageTokens(usage) < totalUsageTokens(task.usage)) return;
+    this.store.update(run.taskId, {
+      ...(usage ? { usage } : {}),
+      ...(costUsd !== undefined ? { costUsd } : {}),
+      ...(model ? { resolvedModel: model } : {}),
+      ...(snapshot.genMs !== undefined ? { genMs: snapshot.genMs } : {}),
+      ...(snapshot.rateMs !== undefined ? { rateMs: snapshot.rateMs } : {}),
+      ...(snapshot.rateOutput !== undefined ? { rateOutput: snapshot.rateOutput } : {}),
+    });
+  }
+
   private releaseRun(run: ActiveChildRun, reason: string): Promise<void> {
     const prev = run.releasePromise ?? Promise.resolve();
-    const next = prev.then(async () => {
+    const next = prev.catch(() => undefined).then(async () => {
       this.cleanupTimersAndSubs(run);
-      if (run.childSessionId && !run.childDeleted && this.sessions.hasSession(run.childSessionId)) {
-        run.childDeleted = true;
+      if (run.childSessionId && !run.childReleased && this.sessions.hasSession(run.childSessionId)) {
+        run.childReleased = true;
         try {
-          await this.sessions.closeAndDeleteDerived(run.childSessionId);
+          await raceWithTimeout(
+            (run.parentClosed || reason === 'parent_closed'
+              ? this.sessions.closeAndDeleteDerived(run.childSessionId)
+              : this.sessions.closeDerived(run.childSessionId)
+            ).catch(() => undefined),
+            RELEASE_WAIT_MS,
+            undefined,
+          );
         } catch {
           // ignore
         }
+        this.projectionStep(run, () => this.refreshTerminalUsageAfterClose(run));
       }
       if (!run.released) {
         run.released = true;
         this.store.update(run.taskId, { releasedAt: Date.now() });
+        this.store.flushNow();
         xlog('info', 'child.released', {
           taskId: run.taskId,
           parentSessionId: run.parentSessionId,
@@ -905,29 +1202,79 @@ export class ChildRunner {
     return next;
   }
 
+  async purgeDerivedSession(taskOrId: string | XAgentTaskRecord, reason: 'parent_closed' | 'retention_pruned'): Promise<void> {
+    const task = typeof taskOrId === 'string' ? this.store.get(taskOrId) : taskOrId;
+    if (!task?.childSessionId) return;
+    const taskId = task.id;
+    const run = this.runs.get(taskId);
+    if (run && !run.settled) return;
+    const hasRetainedReference = reason === 'retention_pruned' && this.store.listByParent(task.parentSessionId).some(
+      (candidate) => candidate.id !== task.id && candidate.childSessionId === task.childSessionId,
+    );
+    if (hasRetainedReference) return;
+    if (run) run.childReleased = true;
+    if (this.sessions.hasSession(task.childSessionId)) {
+      try {
+        await raceWithTimeout(
+          this.sessions.closeAndDeleteDerived(task.childSessionId).catch(() => undefined),
+          RELEASE_WAIT_MS,
+          undefined,
+        );
+      } catch {
+        return;
+      }
+    }
+    xlog('info', 'child.released', {
+      taskId,
+      parentSessionId: task.parentSessionId,
+      childSessionId: task.childSessionId,
+      reason,
+    });
+  }
+
   async dispose(): Promise<void> {
     const activeRuns = [...this.runs.values()];
+    const releasable: ActiveChildRun[] = [];
     for (const run of activeRuns) {
       this.cleanupTimersAndSubs(run);
       this.approvals.cancelForTask(run.taskId, 'disposed');
-      if (!run.settled && !run.stopGate && run.childSessionId && this.sessions.hasSession(run.childSessionId)) {
-        const snap = this.sessions.captureUsageSnapshot?.(run.childSessionId);
-        if (snap && hasPositiveUsageTokens(snap.usage)) {
-          const fallbackModel = snap.resolvedModel ?? run.lastObservedModel;
-          const costUsd =
-            snap.costUsd ??
-            this.sessions.estimateCostUsd?.(run.childSessionId, snap.usage, snap.usage.contextUsed, fallbackModel);
-          this.store.update(run.taskId, {
-            usage: snap.usage,
-            ...(costUsd !== undefined ? { costUsd } : {}),
-            ...(snap.genMs !== undefined ? { genMs: snap.genMs } : {}),
-            ...(snap.rateMs !== undefined ? { rateMs: snap.rateMs } : {}),
-            ...(snap.rateOutput !== undefined ? { rateOutput: snap.rateOutput } : {}),
-            ...(fallbackModel ? { resolvedModel: fallbackModel } : {}),
-          });
-        }
+      const retain = !run.settled && !run.stopGate && !run.cancelled && !run.timedOut && !run.parentClosed;
+      if (!retain) {
+        releasable.push(run);
+        continue;
       }
+      run.preserveForRestart = true;
+      if (run.childSessionId && this.sessions.hasSession(run.childSessionId)) {
+        const snap = this.sessions.captureUsageSnapshot?.(run.childSessionId);
+        const fallbackModel = snap?.resolvedModel ?? run.lastObservedModel;
+        const rawSnapshotCost = snap
+          ? snap.costUsd ?? this.sessions.estimateCostUsd?.(run.childSessionId, snap.usage, snap.usage.contextUsed, fallbackModel)
+          : undefined;
+        const snapshotCost = subtractRetaskCost(rawSnapshotCost, run.costSubtract);
+        const snapshotUsage = snap ? subtractRetaskUsage(snap.usage, run.usageSubtract, fallbackModel) : undefined;
+        const usage = snapshotUsage && hasPositiveUsageTokens(snapshotUsage)
+          ? mergeResumedUsage(run.usageBaseline, snapshotUsage, fallbackModel)
+          : undefined;
+        const costUsd = sumMetric(run.costBaseline, snapshotCost);
+        const transcript = this.sessions.transcript(run.childSessionId).trim();
+        this.store.update(run.taskId, {
+          ...(usage ? { usage } : {}),
+          ...(costUsd !== undefined ? { costUsd } : {}),
+          ...(snap?.genMs !== undefined ? { genMs: snap.genMs } : {}),
+          ...(snap?.rateMs !== undefined ? { rateMs: snap.rateMs } : {}),
+          ...(snap?.rateOutput !== undefined ? { rateOutput: snap.rateOutput } : {}),
+          ...(fallbackModel ? { resolvedModel: fallbackModel } : {}),
+          ...(transcript ? { recoverySnapshot: cutTail(transcript, XAGENT_RESULT_MAX_CHARS) } : {}),
+        });
+      }
+      xlog('info', 'child.retained', {
+        taskId: run.taskId,
+        parentSessionId: run.parentSessionId,
+        childSessionId: run.childSessionId,
+        reason: 'application_shutdown',
+      });
+      if (this.runs.get(run.taskId) === run) this.runs.delete(run.taskId);
     }
-    await Promise.all(activeRuns.map((run) => this.releaseRun(run, 'disposed')));
+    await Promise.all(releasable.map((run) => this.releaseRun(run, 'disposed')));
   }
 }

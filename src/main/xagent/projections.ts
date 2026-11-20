@@ -12,7 +12,7 @@ import {
   type ToolCallContent,
   type ToolCallStatus,
 } from '@shared/types';
-import { isXAgentActiveStatus } from '@shared/xagentStateMachine';
+import { canResumeXAgentTask, isXAgentActiveStatus } from '@shared/xagentStateMachine';
 import type { XAgentTaskPublicView, XAgentTaskRecord, XAgentTaskStatus } from '@shared/xagent';
 
 export function xagentToolCallId(taskId: string): string {
@@ -77,6 +77,7 @@ export function buildXAgentToolOpenEvent(
   task: XAgentTaskRecord,
   turnId: number,
   initialPrompt?: string,
+  opts?: { progressLine?: string },
 ): EngineEvent {
   const promptCaptured = initialPrompt !== undefined ? captureTaskPrompt(initialPrompt) : undefined;
   const title = xagentCardTitle(task, initialPrompt);
@@ -85,7 +86,7 @@ export function buildXAgentToolOpenEvent(
     background: true,
     bgTracking: 'live',
     subagent: buildXAgentSubagentMeta(task, { active: true }),
-    progress: { line: 'Spawning…', activity: { at: task.startedAt } },
+    progress: { line: opts?.progressLine ?? 'Spawning…', activity: { at: task.updatedAt } },
   });
   return {
     type: 'tool.upsert',
@@ -215,6 +216,12 @@ export function toPublicTaskView(task: XAgentTaskRecord, now = Date.now()): XAge
     ...(task.usage ? { usage: task.usage } : {}),
     ...(task.costUsd !== undefined ? { costUsd: task.costUsd } : {}),
     ...(task.returnedToParent !== undefined ? { returnedToParent: task.returnedToParent } : {}),
+    ...(canResumeXAgentTask(task) ? { resumable: true } : {}),
+    ...(task.resumeCount !== undefined ? { resumeCount: task.resumeCount } : {}),
+    ...(task.lastResumeMode ? { lastResumeMode: task.lastResumeMode } : {}),
+    ...(task.retaskedFromTaskId ? { retaskedFromTaskId: task.retaskedFromTaskId } : {}),
+    ...(task.supersededByTaskId ? { supersededByTaskId: task.supersededByTaskId } : {}),
+    ...(task.retaskMode ? { retaskMode: task.retaskMode } : {}),
   };
 }
 

@@ -1,15 +1,15 @@
 /**
  * 动态工作流（Workflow 工具）聚合视图的**引擎无关**增删改原语。
  *
- * 背景：Claude Code 与 DSH 两个引擎各自把「一次 workflow 调用 → 大批子代理」
+ * 背景：Claude Code、DSH 与 Antigravity 各自把「一次 workflow 调用 → 大批子代理」
  * 折叠成同一份 `WorkflowRunView`（`@shared/types`），渲染层 `WorkflowCard` 只读
- * `content.workflow`，完全不知道是哪个引擎产的。但两个适配器是平级兄弟类
+ * `content.workflow`，完全不知道是哪个引擎产的。各适配器是平级兄弟类
  * （各自 `implements EngineAdapter`，无共同基类），此前这套折叠逻辑只长在
- * `ClaudeAdapter` 的私有方法里。本模块把它抽出来，供两家共用，避免
+ * `ClaudeAdapter` 的私有方法里。本模块把它抽出来供共用，避免
  * `clone` / `recount` / 分组 / 状态映射三处实现逐渐漂移。
  *
  * **本模块只做纯函数变换**：不 emit、不碰 `this`、不做事件解析。事件源差异
- * （Claude 的 `task_id` 台账 vs DSH 的 `runId↔callId` 台账）留在各自适配器。
+ * （Claude 的 `task_id`、DSH 的 `runId↔callId`、AGY 的 ACP↔任务日志绑定）留在各自适配器。
  *
  * @module workflowView
  */

@@ -25,8 +25,18 @@ export class XAgentTaskStore {
   private persistTimer: NodeJS.Timeout | undefined;
   private dirty = false;
   private lastActivityFlushAt = 0;
+  private pendingPruned: XAgentTaskRecord[] = [];
+  private pruneHandler?: (tasks: XAgentTaskRecord[]) => void;
 
   constructor(private readonly filePath: () => string) {}
+
+  setPruneHandler(handler: (tasks: XAgentTaskRecord[]) => void): void {
+    this.pruneHandler = handler;
+    if (this.pendingPruned.length === 0) return;
+    const pending = this.pendingPruned;
+    this.pendingPruned = [];
+    handler(pending);
+  }
 
   load(now = Date.now()): void {
     const file = this.filePath();
@@ -71,6 +81,8 @@ export class XAgentTaskStore {
           copy.endedAt = copy.endedAt ?? now;
           copy.updatedAt = now;
           copy.pendingApproval = undefined;
+          copy.interruptedByRestart = true;
+          copy.releasedAt = undefined;
           interrupted += 1;
         }
         this.tasks.set(copy.id, copy);
@@ -144,21 +156,29 @@ export class XAgentTaskStore {
   }
 
   private prune(now = Date.now()): void {
+    const keep = new Set<string>();
     if (this.tasks.size <= MAX_PERSISTED_TASKS) {
-      for (const [id, t] of this.tasks.entries()) {
-        if (!isXAgentActiveStatus(t.status) && now - (t.endedAt ?? t.updatedAt) > RETAIN_TERMINAL_MS) {
-          this.tasks.delete(id);
-        }
+      for (const [id, task] of this.tasks) {
+        if (isXAgentActiveStatus(task.status) || now - (task.endedAt ?? task.updatedAt) <= RETAIN_TERMINAL_MS) keep.add(id);
       }
-      return;
+    } else {
+      const sorted = [...this.tasks.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+      for (const task of sorted.slice(0, MAX_PERSISTED_TASKS)) keep.add(task.id);
+      for (const task of this.tasks.values()) {
+        if (isXAgentActiveStatus(task.status)) keep.add(task.id);
+      }
     }
-    const sorted = [...this.tasks.values()].sort((a, b) => b.updatedAt - a.updatedAt);
-    const keep = new Set(sorted.slice(0, MAX_PERSISTED_TASKS).map((t) => t.id));
-    for (const t of this.tasks.values()) {
-      if (isXAgentActiveStatus(t.status)) keep.add(t.id);
+    const removed: XAgentTaskRecord[] = [];
+    for (const [id, task] of this.tasks) {
+      if (keep.has(id)) continue;
+      this.tasks.delete(id);
+      removed.push(task);
     }
-    for (const id of this.tasks.keys()) {
-      if (!keep.has(id)) this.tasks.delete(id);
+    if (removed.length === 0) return;
+    if (this.pruneHandler) {
+      this.pruneHandler(removed);
+    } else {
+      this.pendingPruned.push(...removed);
     }
   }
 

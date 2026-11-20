@@ -24,6 +24,7 @@ interface OwnUsageCost {
 }
 
 import { projectMetasForBroadcast, SessionManager } from './SessionManager';
+import { createXAgentSessionPort } from '../xagent/sessionPortImpl';
 
 describe('SessionManager S2/S3/S4/S5 seams', () => {
   const dirs: string[] = [];
@@ -356,5 +357,46 @@ describe('SessionManager S2/S3/S4/S5 seams', () => {
     expect(segOnly).toBeGreaterThan(0);
     // highspeed costs 2x standard k3.1-pro for same tokens
     expect(snapCost!).toBeGreaterThan(segOnly!);
+  });
+
+  it('S8: reused derived session closes, applies config, and lazily resumes the native engine context', async () => {
+    const { sm, settings } = createTestSessionManager(state.dir, { engineDefaults: {}, mcpManager: false });
+    const seam = sessionManagerSeam(sm);
+    const oldDispose = vi.fn(async () => undefined);
+    const meta = makeTestSessionMeta('child-reuse', 'codex', {
+      cwd: state.dir,
+      chatMode: 'work',
+      modelId: 'gpt-5.4',
+      permissionMode: 'default',
+      engineSessionId: 'native-context',
+      derivedKind: 'xagent',
+      parentId: 'parent-1',
+    });
+    seam.sessions.set(meta.id, createTestLiveSession(meta, { adapter: makeFakeEngineAdapter({ dispose: oldDispose }) }));
+    const resumedAdapter = makeFakeEngineAdapter({
+      start: vi.fn(async () => ({ engineSessionId: 'native-context' })),
+      prompt: vi.fn(async () => undefined),
+    });
+    const buildAdapter = vi.fn(async () => resumedAdapter);
+    seam.setBuildAdapter(buildAdapter);
+    const port = createXAgentSessionPort(sm, settings, (raw) => raw, () => 10);
+
+    await port.closeDerived(meta.id);
+    expect(oldDispose).toHaveBeenCalledTimes(1);
+    await port.configureDerivedForReuse(meta.id, { modelId: 'gpt-5.5', effort: 'high', permissionMode: 'yolo' });
+    const result = await port.prompt(meta.id, 'continue with a new objective', undefined, 'high', 'auto');
+
+    expect(result).toMatchObject({ delivered: true });
+    expect(buildAdapter).toHaveBeenCalledTimes(1);
+    expect(resumedAdapter.start).toHaveBeenCalledTimes(1);
+    expect(resumedAdapter.prompt).toHaveBeenCalledTimes(1);
+    expect(sm.metaOf(meta.id)).toMatchObject({
+      engineSessionId: 'native-context',
+      modelId: 'gpt-5.5',
+      effort: 'high',
+      permissionMode: 'yolo',
+    });
+    expect(seam.sessions.get(meta.id)?.closedByUser).toBe(false);
+    await sm.disposeAll();
   });
 });

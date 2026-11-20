@@ -2,7 +2,7 @@
  * XAgentService — `cyberslots-agents` 跨引擎子代理协调核心服务。
  *
  * 职责：
- *   1. 对 MCP loopback 暴露 5 个工具：`agent_spawn` / `agent_wait` / `agent_send` / `agent_cancel` / `agent_status`；
+ *   1. 对 MCP loopback 暴露 7 个工具：`agent_spawn` / `agent_wait` / `agent_send` / `agent_resume` / `agent_retask` / `agent_cancel` / `agent_status`；
  *   2. 严格执行派单深度限制（depth = 1）、父权限不提权继承、父子所有权校验；
  *   3. 并发不设硬上限（无 queued 态），实时记录 `peak.concurrency`；
  *   4. 协调 ApprovalRelay（审批转发）与 ReturnScheduler（Auto-Return 防抖合并回传）；
@@ -12,12 +12,14 @@
 import { randomUUID } from 'node:crypto';
 import { cutText } from '@shared/text';
 import { extractXAgentToolName } from '@shared/mcpToolName';
-import { XAGENT_MAX_DEPTH, type XAgentParentSignal, type XAgentTaskPublicView, type XAgentTaskRecord } from '@shared/xagent';
-import type { EngineId, UsageModelSegment } from '@shared/types';
+import { XAGENT_MAX_DEPTH, type XAgentParentSignal, type XAgentResumeMode, type XAgentRetaskMode, type XAgentTaskPublicView, type XAgentTaskRecord } from '@shared/xagent';
+import type { EngineId, UsageInfo, UsageModelSegment } from '@shared/types';
 import type { SessionFamilyNode } from '@shared/sessionFamily';
 import {
   checkCanSendToXAgentTask,
+  findActiveXAgentChildUser,
   isXAgentActiveStatus,
+  isXAgentRestartInterrupted,
   isXAgentTerminalStatus,
   summarizeXAgentParentSignal,
   summarizeXAgentParentSignals,
@@ -29,9 +31,10 @@ import {
   type XAgentEngineSnapshot,
 } from '@shared/xagentResolve';
 import { ApprovalRelay } from './ApprovalRelay';
-import { ChildRunner, type ChildRunnerSettleOverrides } from './ChildRunner';
-import type { XAgentCatalogPort, XAgentNotifyPort, XAgentSessionPort, XAgentSettingsPort } from './ports';
+import { ChildRunner, mergeResumedUsage, subtractRetaskCost, subtractRetaskUsage, type ChildRunnerSettleOverrides } from './ChildRunner';
+import type { XAgentCatalogPort, XAgentNotifyPort, XAgentSessionPort, XAgentSessionUsageSnapshot, XAgentSettingsPort } from './ports';
 import { buildHostBackgroundEvent, toPublicTaskView } from './projections';
+import { buildXAgentHandoverPrompt, buildXAgentRetaskHandoverPrompt, buildXAgentRetaskPrompt, XAGENT_RESUME_PROMPT } from './resumePrompt';
 import { ReturnScheduler } from './ReturnScheduler';
 import type { XAgentTaskStore } from './XAgentTaskStore';
 import { xlog } from './xlog';
@@ -67,6 +70,8 @@ export interface XAgentServiceDeps {
   settleOverrides?: ChildRunnerSettleOverrides;
 }
 
+const TERMINAL_USAGE_SNAPSHOT_CACHE_MS = 5_000;
+
 interface PendingWaiter {
   callId: string;
   parentSessionId: string;
@@ -74,6 +79,20 @@ interface PendingWaiter {
   mode: 'all' | 'any';
   resolve: (result: { settled: boolean; timedOut: boolean; reason: string }) => void;
   timer: NodeJS.Timeout;
+}
+
+function sumTaskCost(a?: number, b?: number): number | undefined {
+  return a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
+}
+
+function taskUsageTokens(usage: UsageInfo | undefined): number {
+  return (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0) + (usage?.cachedInputTokens ?? 0);
+}
+
+function maxTaskCost(previous: number | undefined, candidate: number | undefined): number | undefined {
+  if (previous === undefined) return candidate;
+  if (candidate === undefined) return previous;
+  return Math.max(previous, candidate);
 }
 
 function jsonResult(data: unknown, isError = false): McpToolResult {
@@ -90,6 +109,7 @@ export class XAgentService {
   private readonly waiters = new Set<PendingWaiter>();
   private peakConcurrency = 0;
   private cachedEnginesHint = '';
+  private readonly terminalUsageSnapshots = new Map<string, { capturedAt: number; taskUpdatedAt: number; snapshot?: XAgentSessionUsageSnapshot }>();
 
   constructor(private readonly deps: XAgentServiceDeps) {
     this.approvals = new ApprovalRelay(
@@ -110,6 +130,46 @@ export class XAgentService {
       onTaskTerminal: (taskId) => this.onTaskTerminal(taskId),
       settleOverrides: deps.settleOverrides,
     });
+    deps.store.setPruneHandler((tasks) => {
+      this.compactPrunedTasks(tasks);
+      void Promise.all(tasks.map((task) => this.runner.purgeDerivedSession(task, 'retention_pruned'))).catch(() => undefined);
+    });
+  }
+
+  private compactPrunedTasks(removed: readonly XAgentTaskRecord[]): void {
+    const removedIds = new Set(removed.map((task) => task.id));
+    for (const taskId of removedIds) this.terminalUsageSnapshots.delete(taskId);
+    const pending = new Map(removed.map((task) => [task.id, { ...task }]));
+    while (pending.size > 0) {
+      const source = [...pending.values()].find(
+        (task) => !task.retaskedFromTaskId || !pending.has(task.retaskedFromTaskId),
+      ) ?? [...pending.values()].sort((a, b) => a.id.localeCompare(b.id))[0]!;
+      pending.delete(source.id);
+      const usage = mergeResumedUsage(source.usageCarriedForward, source.usage, source.resolvedModel ?? source.modelId);
+      const costUsd = sumTaskCost(source.costCarriedForward, source.costUsd);
+      const descendant = [...pending.values(), ...this.deps.store.listByParent(source.parentSessionId)].find(
+        (candidate) => candidate.retaskedFromTaskId === source.id,
+      );
+      if (!descendant) continue;
+      const carriedUsage = mergeResumedUsage(descendant.usageCarriedForward, usage, source.resolvedModel ?? source.modelId);
+      const carriedCost = sumTaskCost(descendant.costCarriedForward, costUsd);
+      if (pending.has(descendant.id)) {
+        descendant.usageCarriedForward = carriedUsage;
+        descendant.costCarriedForward = carriedCost;
+        descendant.retaskedFromTaskId = source.retaskedFromTaskId;
+      } else {
+        this.deps.store.update(descendant.id, {
+          usageCarriedForward: carriedUsage,
+          costCarriedForward: carriedCost,
+          retaskedFromTaskId: source.retaskedFromTaskId,
+        });
+      }
+    }
+    for (const task of this.deps.store.listAll()) {
+      if (task.supersededByTaskId && removedIds.has(task.supersededByTaskId)) {
+        this.deps.store.update(task.id, { supersededByTaskId: undefined });
+      }
+    }
   }
 
   /** 动态刷新可用引擎摘要，供 MCP `tools/list` 描述嵌入，降低模型幻觉。 */
@@ -168,94 +228,108 @@ export class XAgentService {
       {
         name: 'agent_spawn',
         description:
-          'Async cross-engine spawn (returns taskId).' +
+          'Async spawn (returns taskId).' +
           ' ONLY when user explicitly requests "xagent", cross-engine delegation, or another engine; else prefer the current engine\'s own native subagent.' +
           enginesSuffix +
-          ' Always omit "model" and "effort" unless explicitly requested (never switch variants on retry). Use agent_wait/status/send/cancel.',
+          ' Always omit "model" and "effort" unless requested; never switch variants on retry.',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            engine: { type: 'string', description: 'Target engine ID (optional; defaults to parent engine).' },
+            engine: { type: 'string', description: 'Target engine (default: parent).' },
             model: {
               type: 'string',
-              description: 'OMIT by default; set only if explicitly requested.',
+              description: 'OMIT by default.',
             },
             effort: {
               type: 'string',
-              description: 'OMIT by default; see agent_status.',
+              description: 'OMIT by default.',
             },
-            agent: { type: 'string', description: 'Agent preset.' },
-            role: { type: 'string', description: 'UI role label.' },
-            access: {
-              type: 'string',
-              enum: ['shared', 'worktree'],
-              description: '"shared" (default) or "worktree".',
-            },
-            prompt: { type: 'string', description: 'Task prompt.' },
-            attachments: { type: 'array', items: { type: 'string' }, description: 'File paths.' },
+            agent: { type: 'string' },
+            role: { type: 'string' },
+            access: { type: 'string', enum: ['shared', 'worktree'] },
+            prompt: { type: 'string' },
+            attachments: { type: 'array', items: { type: 'string' } },
           },
           required: ['prompt'],
         },
       },
       {
         name: 'agent_wait',
-        description:
-          'Wait until one or all subagent tasks reach terminal state (or timeout). Marks waited terminal tasks delivered.',
+        description: 'Wait for tasks; waited terminal tasks are delivered.',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            task_ids: {
-              type: 'array',
-              items: { type: 'string' },
-              description: 'Target taskIds (omit for all active tasks).',
-            },
-            task_id: { type: 'string', description: 'Single taskId alias.' },
-            mode: { type: 'string', enum: ['all', 'any'], description: '"all" (default) or "any".' },
-            timeout_sec: {
-              type: 'number',
-              description: 'Max wait seconds (prefer <= 120; tasks still notify on completion).',
-            },
+            task_ids: { type: 'array', items: { type: 'string' } },
+            task_id: { type: 'string' },
+            mode: { type: 'string', enum: ['all', 'any'] },
+            timeout_sec: { type: 'number' },
           },
         },
       },
       {
         name: 'agent_send',
-        description: 'Send a follow-up / steering instruction to an active subagent task.',
+        description: 'Message an active task.',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            task_id: { type: 'string', description: 'Target taskId.' },
-            message: { type: 'string', description: 'Follow-up instruction.' },
+            task_id: { type: 'string' },
+            message: { type: 'string' },
             attachments: { type: 'array', items: { type: 'string' } },
           },
           required: ['task_id', 'message'],
         },
       },
       {
-        name: 'agent_cancel',
-        description: 'Cancel a running/spawning subagent task and release its runtime.',
+        name: 'agent_resume',
+        description:
+          'Resume an interrupted task (resumable=true).',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            task_id: { type: 'string', description: 'Target taskId.' },
-            reason: { type: 'string', description: 'Optional reason.' },
+            task_id: { type: 'string' },
+          },
+          required: ['task_id'],
+        },
+      },
+      {
+        name: 'agent_retask',
+        description: 'Retask a terminal XAgent; returns a new taskId.',
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            task_id: { type: 'string' },
+            prompt: { type: 'string' },
+            attachments: { type: 'array', items: { type: 'string' } },
+          },
+          required: ['task_id', 'prompt'],
+        },
+      },
+      {
+        name: 'agent_cancel',
+        description: 'Cancel an active task.',
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            task_id: { type: 'string' },
+            reason: { type: 'string' },
           },
           required: ['task_id'],
         },
       },
       {
         name: 'agent_status',
-        description:
-          'Get one task status/result, or omit task_id to list all session tasks and available engines (defaultModelId, defaultEffort, supported efforts).',
+        description: 'Get tasks and available engines/models.',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            task_id: { type: 'string', description: 'Optional taskId.' },
+            task_id: { type: 'string' },
           },
         },
       },
@@ -280,6 +354,10 @@ export class XAgentService {
         return this.handleWait(parentSessionId, args, meta?.callId);
       case 'agent_send':
         return this.handleSend(parentSessionId, args);
+      case 'agent_resume':
+        return this.handleResume(parentSessionId, args);
+      case 'agent_retask':
+        return this.handleRetask(parentSessionId, args);
       case 'agent_cancel':
         return this.handleCancel(parentSessionId, args);
       case 'agent_status':
@@ -291,12 +369,26 @@ export class XAgentService {
     return this.deps.store.listByParent(parentSessionId).map((t) => toPublicTaskView(t));
   }
 
-  getDerivedSessionIds(parentSessionId: string): string[] {
-    const ids: string[] = [];
-    for (const t of this.deps.store.listByParent(parentSessionId)) {
-      if (t.childSessionId) ids.push(t.childSessionId);
+  /** 仅供 SessionManager 用量归并注册：XAgent 以任务快照为准，禁止会话级累计覆盖多代任务。 */
+  getDerivedSessionIds(_parentSessionId: string): string[] {
+    return [];
+  }
+
+  private activeChildUser(parentSessionId: string, childSessionId: string, excludeTaskId?: string): XAgentTaskRecord | undefined {
+    return findActiveXAgentChildUser(this.deps.store.listByParent(parentSessionId), childSessionId, excludeTaskId);
+  }
+
+  private usageSnapshotFor(task: XAgentTaskRecord): XAgentSessionUsageSnapshot | undefined {
+    if (!task.childSessionId) return undefined;
+    if (isXAgentActiveStatus(task.status)) return this.deps.sessions.captureUsageSnapshot?.(task.childSessionId);
+    const now = Date.now();
+    const cached = this.terminalUsageSnapshots.get(task.id);
+    if (cached && cached.taskUpdatedAt === task.updatedAt && now - cached.capturedAt < TERMINAL_USAGE_SNAPSHOT_CACHE_MS) {
+      return cached.snapshot;
     }
-    return ids;
+    const snapshot = this.deps.sessions.captureUsageSnapshot?.(task.childSessionId);
+    this.terminalUsageSnapshots.set(task.id, { capturedAt: now, taskUpdatedAt: task.updatedAt, snapshot });
+    return snapshot;
   }
 
   hasActiveTasksForParent(parentSessionId: string): boolean {
@@ -326,6 +418,7 @@ export class XAgentService {
 
   getDerivedUsageSnapshots(parentSessionId: string): Array<{
     derivedSessionId?: string;
+    snapshotKey?: string;
     model?: string;
     engine?: EngineId;
     input: number;
@@ -341,6 +434,7 @@ export class XAgentService {
   }> {
     const out: Array<{
       derivedSessionId?: string;
+      snapshotKey?: string;
       model?: string;
       engine?: EngineId;
       input: number;
@@ -354,27 +448,103 @@ export class XAgentService {
       rateOutput?: number;
       ts: number;
     }> = [];
-    for (const t of this.deps.store.listByParent(parentSessionId)) {
-      const input = t.usage?.inputTokens ?? 0;
-      const output = t.usage?.outputTokens ?? 0;
-      const cached = t.usage?.cachedInputTokens ?? 0;
-      const hasCost = typeof t.costUsd === 'number' && Number.isFinite(t.costUsd) && t.costUsd > 0;
-      if (input + output + cached <= 0 && !hasCost) continue;
-      out.push({
-        ...(t.childSessionId ? { derivedSessionId: t.childSessionId } : {}),
-        model: t.resolvedModel ?? t.modelId,
-        engine: t.engine,
-        input,
-        output,
-        cached,
-        ...(t.usage?.apiCalls !== undefined ? { calls: t.usage.apiCalls } : {}),
-        ...(t.usage?.byModel?.length ? { byModel: t.usage.byModel } : {}),
-        ...(t.costUsd !== undefined ? { costUsd: t.costUsd } : {}),
-        ...(t.genMs !== undefined ? { genMs: t.genMs } : {}),
-        ...(t.rateMs !== undefined ? { rateMs: t.rateMs } : {}),
-        ...(t.rateOutput !== undefined ? { rateOutput: t.rateOutput } : {}),
-        ts: t.endedAt ?? t.updatedAt ?? t.startedAt,
+    const tasks = this.deps.store.listByParent(parentSessionId);
+    const latestByChild = new Map<string, XAgentTaskRecord>();
+    for (const task of tasks) {
+      if (!task.childSessionId) continue;
+      const previous = latestByChild.get(task.childSessionId);
+      const active = isXAgentActiveStatus(task.status);
+      if (
+        !previous ||
+        (active && !isXAgentActiveStatus(previous.status)) ||
+        (active === isXAgentActiveStatus(previous.status) && task.startedAt >= previous.startedAt)
+      ) {
+        latestByChild.set(task.childSessionId, task);
+      }
+    }
+    for (const t of tasks) {
+      let effectiveUsage = t.usage;
+      let effectiveCost = t.costUsd;
+      let effectiveModel = t.resolvedModel ?? t.modelId;
+      let genMs = t.genMs;
+      let rateMs = t.rateMs;
+      let rateOutput = t.rateOutput;
+      if (t.childSessionId && latestByChild.get(t.childSessionId) === t) {
+        const snapshot = this.usageSnapshotFor(t);
+        if (snapshot) {
+          const currentUsage = subtractRetaskUsage(snapshot.usage, t.usageBaselineForRetask, snapshot.resolvedModel ?? effectiveModel);
+          const candidateUsage = mergeResumedUsage(t.usageBeforeHandover, currentUsage, snapshot.resolvedModel ?? effectiveModel);
+          if (!t.usage || taskUsageTokens(candidateUsage) >= taskUsageTokens(t.usage)) {
+            const snapshotCost = snapshot.costUsd ?? this.deps.sessions.estimateCostUsd?.(
+              t.childSessionId,
+              snapshot.usage,
+              snapshot.usage.contextUsed,
+              snapshot.resolvedModel ?? effectiveModel,
+            );
+            effectiveUsage = candidateUsage;
+            effectiveCost = maxTaskCost(t.costUsd, sumTaskCost(t.costBeforeHandover, subtractRetaskCost(snapshotCost, t.costBaselineForRetask)));
+            effectiveModel = snapshot.resolvedModel ?? effectiveModel;
+            genMs = snapshot.genMs ?? genMs;
+            rateMs = snapshot.rateMs ?? rateMs;
+            rateOutput = snapshot.rateOutput ?? rateOutput;
+          }
+        }
+      }
+      const segments: Array<{
+        usage: UsageInfo | undefined;
+        costUsd: number | undefined;
+        childSessionId?: string;
+        snapshotKey: string;
+        includeTiming: boolean;
+      }> = [];
+      if (t.usageCarriedForward) {
+        segments.push({
+          usage: t.usageCarriedForward,
+          costUsd: t.costCarriedForward,
+          snapshotKey: `xagent:${t.id}:carried`,
+          includeTiming: false,
+        });
+      }
+      if (t.usageBeforeHandover) {
+        segments.push({
+          usage: t.usageBeforeHandover,
+          costUsd: t.costBeforeHandover,
+          snapshotKey: `xagent:${t.id}:before-handover`,
+          includeTiming: false,
+        });
+      }
+      segments.push({
+        usage: t.usageBeforeHandover
+          ? subtractRetaskUsage(effectiveUsage, t.usageBeforeHandover, effectiveModel)
+          : effectiveUsage,
+        costUsd: t.usageBeforeHandover ? subtractRetaskCost(effectiveCost, t.costBeforeHandover) : effectiveCost,
+        ...(t.childSessionId ? { childSessionId: t.childSessionId } : {}),
+        snapshotKey: `xagent:${t.id}`,
+        includeTiming: true,
       });
+      for (const segment of segments) {
+        const input = segment.usage?.inputTokens ?? 0;
+        const output = segment.usage?.outputTokens ?? 0;
+        const cached = segment.usage?.cachedInputTokens ?? 0;
+        const hasCost = typeof segment.costUsd === 'number' && Number.isFinite(segment.costUsd) && segment.costUsd > 0;
+        if (input + output + cached <= 0 && !hasCost) continue;
+        out.push({
+          ...(segment.childSessionId ? { derivedSessionId: segment.childSessionId } : {}),
+          snapshotKey: segment.snapshotKey,
+          model: effectiveModel,
+          engine: t.engine,
+          input,
+          output,
+          cached,
+          ...(segment.usage?.apiCalls !== undefined ? { calls: segment.usage.apiCalls } : {}),
+          ...(segment.usage?.byModel?.length ? { byModel: segment.usage.byModel } : {}),
+          ...(segment.costUsd !== undefined ? { costUsd: segment.costUsd } : {}),
+          ...(segment.includeTiming && genMs !== undefined ? { genMs } : {}),
+          ...(segment.includeTiming && rateMs !== undefined ? { rateMs } : {}),
+          ...(segment.includeTiming && rateOutput !== undefined ? { rateOutput } : {}),
+          ts: t.endedAt ?? t.updatedAt ?? t.startedAt,
+        });
+      }
     }
     return out;
   }
@@ -409,12 +579,19 @@ export class XAgentService {
   }
 
   async onParentSessionClosed(parentSessionId: string): Promise<void> {
+    const parentClosedAt = Date.now();
+    for (const task of this.deps.store.listByParent(parentSessionId)) {
+      this.deps.store.update(task.id, { parentClosedAt });
+    }
     this.abortWaitersForParent(parentSessionId, 'parent_closed');
     this.returns.clearParent(parentSessionId, 'parent_closed');
     const active = this.deps.store
       .listByParent(parentSessionId)
       .filter((t) => isXAgentActiveStatus(t.status));
     await Promise.all(active.map((t) => this.runner.cancel(t.id, { parentClosed: true, reason: 'parent_closed' })));
+    await Promise.all(
+      this.deps.store.listByParent(parentSessionId).map((task) => this.runner.purgeDerivedSession(task.id, 'parent_closed')),
+    );
   }
 
   async dispose(): Promise<void> {
@@ -520,12 +697,15 @@ export class XAgentService {
       ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
       ...(role ? { role } : {}),
       access: resolved.access,
+      initialPrompt: prompt,
+      ...(attachments?.length ? { attachments } : {}),
       status: 'spawning',
       startedAt: now,
       updatedAt: now,
     };
 
     this.deps.store.upsert(record);
+    this.deps.store.flushNow();
     xlog('info', 'task.spawned', {
       taskId,
       parentSessionId,
@@ -703,6 +883,296 @@ export class XAgentService {
     return jsonResult({ ok: true, taskId, delivered: true, steered: res.steered === true });
   }
 
+  private async handleResume(parentSessionId: string, args: Record<string, unknown>): Promise<McpToolResult> {
+    const taskId = typeof args.task_id === 'string' ? args.task_id.trim() : '';
+    if (!taskId) {
+      return jsonResult({ ok: false, code: 'invalid_args', error: '"task_id" is required.' }, true);
+    }
+    const task = this.deps.store.get(taskId);
+    if (!task || task.parentSessionId !== parentSessionId) {
+      return jsonResult({ ok: false, code: 'task_not_found', error: `Subagent task "${taskId}" not found in this session.` }, true);
+    }
+    if (task.parentClosedAt !== undefined) {
+      return jsonResult({ ok: false, code: 'source_unavailable', error: 'The parent session was closed; its derived agents cannot be resumed.' }, true);
+    }
+    if (task.supersededByTaskId) {
+      return jsonResult({
+        ok: false,
+        code: 'task_superseded',
+        error: `Task "${taskId}" was superseded by a retask and cannot be resumed.`,
+        supersededByTaskId: task.supersededByTaskId,
+      }, true);
+    }
+    if (isXAgentActiveStatus(task.status)) {
+      return jsonResult({ ok: true, alreadyActive: true, taskId, task: toPublicTaskView(task) });
+    }
+    if (!isXAgentRestartInterrupted(task)) {
+      return jsonResult(
+        { ok: false, code: 'task_not_resumable', error: `Task "${taskId}" is not interrupted by an application restart.`, task: toPublicTaskView(task) },
+        true,
+      );
+    }
+    const activeUser = task.childSessionId ? this.activeChildUser(parentSessionId, task.childSessionId, task.id) : undefined;
+    if (activeUser) {
+      return jsonResult({ ok: false, code: 'agent_busy', error: 'The original agent is running another task; use agent_send for that active task.', activeTaskId: activeUser.id }, true);
+    }
+    const parentMeta = this.deps.sessions.metaOf(parentSessionId);
+    if (!parentMeta) {
+      return jsonResult({ ok: false, code: 'parent_not_found', error: 'Parent session does not exist' }, true);
+    }
+    const depth = parentMeta.derivedKind ? XAGENT_MAX_DEPTH : 0;
+    if (!isCallerEngineSupportedForXAgent(parentMeta.engine, depth)) {
+      return jsonResult({ ok: false, code: depth >= XAGENT_MAX_DEPTH ? 'nested_spawn_forbidden' : 'caller_unsupported' }, true);
+    }
+    const settings = this.deps.settings.getSettings();
+    if (!settings.xagent.enabled) {
+      return jsonResult({ ok: false, code: 'disabled', error: 'Cross-engine subagent delegation is disabled in Settings.' }, true);
+    }
+
+    const reuseChildSessionId = task.childSessionId && this.deps.sessions.hasSession(task.childSessionId)
+      ? task.childSessionId
+      : undefined;
+    let record = task;
+    let mode: XAgentResumeMode = 'resumed';
+    let executionPrompt = XAGENT_RESUME_PROMPT;
+    if (!reuseChildSessionId) {
+      if (!task.initialPrompt?.trim()) {
+        return jsonResult(
+          { ok: false, code: 'checkpoint_unavailable', error: 'The original child session and its persisted task prompt are both unavailable; spawn a new task instead.' },
+          true,
+        );
+      }
+      let catalog: readonly XAgentEngineSnapshot[];
+      try {
+        catalog = await this.deps.catalog.getCatalog();
+      } catch (err) {
+        return jsonResult(
+          { ok: false, code: 'catalog_unavailable', error: err instanceof Error ? err.message : 'Engine catalog unavailable' },
+          true,
+        );
+      }
+      const resolved = resolveXAgentTarget({
+        parentEngine: parentMeta.engine,
+        parentPermissionMode: parentMeta.permissionMode ?? 'default',
+        requestedEngine: task.engine,
+        requestedModel: task.modelId,
+        requestedEffort: task.effort,
+        requestedAgentPreset: task.agentPreset,
+        requestedAccess: task.access,
+        catalog,
+        engineDefaults: settings.engineDefaults,
+      });
+      if (!resolved.ok) {
+        return jsonResult({ ok: false, code: resolved.code, error: resolved.message }, true);
+      }
+      const latest = this.deps.store.get(taskId);
+      if (latest && isXAgentActiveStatus(latest.status)) {
+        return jsonResult({ ok: true, alreadyActive: true, taskId, task: toPublicTaskView(latest) });
+      }
+      if (!latest || !isXAgentRestartInterrupted(latest)) {
+        return jsonResult({ ok: false, code: 'task_not_resumable', error: `Task "${taskId}" is no longer resumable.` }, true);
+      }
+      if (latest.parentClosedAt !== undefined) {
+        return jsonResult({ ok: false, code: 'source_unavailable', error: 'The parent session was closed; its derived agents cannot be resumed.' }, true);
+      }
+      if (latest.supersededByTaskId) {
+        return jsonResult({ ok: false, code: 'task_superseded', error: `Task "${taskId}" was superseded by a retask and cannot be resumed.`, supersededByTaskId: latest.supersededByTaskId }, true);
+      }
+      const latestActiveUser = latest.childSessionId
+        ? this.activeChildUser(parentSessionId, latest.childSessionId, latest.id)
+        : undefined;
+      if (latestActiveUser) {
+        return jsonResult({ ok: false, code: 'agent_busy', error: 'The original agent is running another task; use agent_send for that active task.', activeTaskId: latestActiveUser.id }, true);
+      }
+      mode = 'restarted_with_handover';
+      executionPrompt = buildXAgentHandoverPrompt(latest);
+      record = this.deps.store.update(latest.id, {
+        parentPermissionMode: parentMeta.permissionMode ?? 'default',
+        permissionMode: resolved.permissionMode,
+        engine: resolved.engine,
+        modelId: resolved.modelId,
+        effort: resolved.effort,
+        agentPreset: resolved.agentPreset,
+        access: resolved.access,
+        childSessionId: undefined,
+        worktreePath: undefined,
+      }) ?? latest;
+    }
+
+    void this.runner.start(record, record.initialPrompt ?? 'Interrupted subagent task', mode === 'resumed' ? undefined : record.attachments, settings.xagent.taskTimeoutMin, {
+      resume: { mode, executionPrompt, ...(reuseChildSessionId ? { reuseChildSessionId } : {}) },
+    });
+    const current = this.deps.store.get(taskId) ?? record;
+    return jsonResult({
+      ok: true,
+      taskId,
+      resumeMode: mode,
+      ...(mode === 'restarted_with_handover' ? { degraded: true } : {}),
+      task: toPublicTaskView(current),
+    });
+  }
+
+  private async handleRetask(parentSessionId: string, args: Record<string, unknown>): Promise<McpToolResult> {
+    const sourceTaskId = typeof args.task_id === 'string' ? args.task_id.trim() : '';
+    const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+    if (!sourceTaskId || !prompt) {
+      return jsonResult({ ok: false, code: 'invalid_args', error: 'Both "task_id" and non-empty "prompt" are required.' }, true);
+    }
+    const source = this.deps.store.get(sourceTaskId);
+    if (!source || source.parentSessionId !== parentSessionId) {
+      return jsonResult({ ok: false, code: 'task_not_found', error: `Subagent task "${sourceTaskId}" not found in this session.` }, true);
+    }
+    if (source.closeReason === 'parent_closed' || source.parentClosedAt !== undefined) {
+      return jsonResult({ ok: false, code: 'source_unavailable', error: 'The parent session was closed; its derived agents cannot be retasked.' }, true);
+    }
+    const parentMeta = this.deps.sessions.metaOf(parentSessionId);
+    if (!parentMeta) {
+      return jsonResult({ ok: false, code: 'parent_not_found', error: 'Parent session does not exist' }, true);
+    }
+    const depth = parentMeta.derivedKind ? XAGENT_MAX_DEPTH : 0;
+    if (!isCallerEngineSupportedForXAgent(parentMeta.engine, depth)) {
+      return jsonResult({ ok: false, code: depth >= XAGENT_MAX_DEPTH ? 'nested_spawn_forbidden' : 'caller_unsupported' }, true);
+    }
+    const settings = this.deps.settings.getSettings();
+    if (!settings.xagent.enabled) {
+      return jsonResult({ ok: false, code: 'disabled', error: 'Cross-engine subagent delegation is disabled in Settings.' }, true);
+    }
+    if (isXAgentActiveStatus(source.status)) {
+      return jsonResult({ ok: false, code: 'agent_busy', error: 'The source task is still active; use agent_send instead.', activeTaskId: source.id }, true);
+    }
+    const sibling = source.childSessionId ? this.activeChildUser(parentSessionId, source.childSessionId, source.id) : undefined;
+    if (sibling) {
+      return jsonResult({ ok: false, code: 'agent_busy', error: 'The original agent is running another task; use agent_send for that active task.', activeTaskId: sibling.id }, true);
+    }
+    if (source.supersededByTaskId) {
+      return jsonResult({ ok: false, code: 'task_superseded', error: 'This task was already retasked; retask the newest task in the chain instead.', supersededByTaskId: source.supersededByTaskId }, true);
+    }
+
+    let catalog: readonly XAgentEngineSnapshot[];
+    try {
+      catalog = await this.deps.catalog.getCatalog();
+    } catch (err) {
+      return jsonResult({ ok: false, code: 'catalog_unavailable', error: err instanceof Error ? err.message : 'Engine catalog unavailable' }, true);
+    }
+    const resolved = resolveXAgentTarget({
+      parentEngine: parentMeta.engine,
+      parentPermissionMode: parentMeta.permissionMode ?? 'default',
+      requestedEngine: source.engine,
+      requestedModel: source.modelId,
+      requestedEffort: source.effort,
+      requestedAgentPreset: source.agentPreset,
+      requestedAccess: source.access,
+      catalog,
+      engineDefaults: settings.engineDefaults,
+    });
+    if (!resolved.ok) return jsonResult({ ok: false, code: resolved.code, error: resolved.message }, true);
+
+    await this.runner.waitForRelease(sourceTaskId);
+    const latestSource = this.deps.store.get(sourceTaskId);
+    if (latestSource?.closeReason === 'parent_closed' || latestSource?.parentClosedAt !== undefined) {
+      return jsonResult({ ok: false, code: 'source_unavailable', error: 'The parent session was closed; its derived agents cannot be retasked.' }, true);
+    }
+    if (!latestSource || isXAgentActiveStatus(latestSource.status)) {
+      return jsonResult({ ok: false, code: 'agent_busy', error: 'The source task became active; use agent_send instead.', activeTaskId: sourceTaskId }, true);
+    }
+    const latestSibling = latestSource.childSessionId
+      ? this.activeChildUser(parentSessionId, latestSource.childSessionId, latestSource.id)
+      : undefined;
+    if (latestSibling) {
+      return jsonResult({ ok: false, code: 'agent_busy', error: 'The original agent accepted another task; use agent_send for that active task.', activeTaskId: latestSibling.id }, true);
+    }
+    if (latestSource.supersededByTaskId) {
+      return jsonResult({ ok: false, code: 'task_superseded', error: 'This task was already retasked; retask the newest task in the chain instead.', supersededByTaskId: latestSource.supersededByTaskId }, true);
+    }
+
+    const reuseChildSessionId = latestSource.childSessionId && this.deps.sessions.hasSession(latestSource.childSessionId)
+      ? latestSource.childSessionId
+      : undefined;
+    const mode: XAgentRetaskMode = reuseChildSessionId ? 'retasked' : 'retasked_with_handover';
+    let usageBaseline: XAgentTaskRecord['usage'];
+    let costBaseline: number | undefined;
+    if (reuseChildSessionId) {
+      const snapshot = this.deps.sessions.captureUsageSnapshot?.(reuseChildSessionId);
+      usageBaseline = snapshot?.usage ?? (latestSource.usageBeforeHandover
+        ? subtractRetaskUsage(latestSource.usage, latestSource.usageBeforeHandover, latestSource.resolvedModel ?? latestSource.modelId)
+        : latestSource.usageBaselineForRetask
+          ? mergeResumedUsage(latestSource.usageBaselineForRetask, latestSource.usage, latestSource.resolvedModel ?? latestSource.modelId)
+          : latestSource.usage);
+      costBaseline = snapshot?.costUsd;
+      if (costBaseline === undefined && snapshot && usageBaseline) {
+        costBaseline = this.deps.sessions.estimateCostUsd?.(
+          reuseChildSessionId,
+          usageBaseline,
+          usageBaseline.contextUsed,
+          snapshot.resolvedModel ?? latestSource.resolvedModel ?? latestSource.modelId,
+        );
+      }
+      if (costBaseline === undefined) {
+        costBaseline = latestSource.usageBeforeHandover
+          ? subtractRetaskCost(latestSource.costUsd, latestSource.costBeforeHandover)
+          : latestSource.costBaselineForRetask !== undefined
+            ? sumTaskCost(latestSource.costBaselineForRetask, latestSource.costUsd)
+            : latestSource.costUsd;
+      }
+    }
+
+    const now = Date.now();
+    const taskId = `xa_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const attachments = Array.isArray(args.attachments)
+      ? args.attachments.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : undefined;
+    const record: XAgentTaskRecord = {
+      id: taskId,
+      parentSessionId,
+      parentEngine: parentMeta.engine,
+      parentPermissionMode: parentMeta.permissionMode ?? 'default',
+      permissionMode: resolved.permissionMode,
+      engine: resolved.engine,
+      ...(resolved.modelId ? { modelId: resolved.modelId } : {}),
+      ...(resolved.effort ? { effort: resolved.effort } : {}),
+      ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
+      ...(latestSource.role ? { role: latestSource.role } : {}),
+      access: resolved.access,
+      initialPrompt: prompt,
+      ...(attachments?.length ? { attachments } : {}),
+      ...(reuseChildSessionId ? { childSessionId: reuseChildSessionId } : {}),
+      retaskedFromTaskId: sourceTaskId,
+      retaskMode: mode,
+      ...(usageBaseline ? { usageBaselineForRetask: usageBaseline } : {}),
+      ...(costBaseline !== undefined ? { costBaselineForRetask: costBaseline } : {}),
+      status: 'spawning',
+      startedAt: now,
+      updatedAt: now,
+    };
+    this.deps.store.update(sourceTaskId, { supersededByTaskId: taskId });
+    this.deps.store.upsert(record);
+    this.deps.store.flushNow();
+    xlog('info', 'task.spawned', { taskId, parentSessionId, engine: record.engine, access: record.access, depth: 0 });
+    xlog('info', 'task.retasked', { taskId, parentSessionId, sourceTaskId, childSessionId: reuseChildSessionId, mode });
+
+    const activeNow = this.deps.store.listAll().filter((t) => isXAgentActiveStatus(t.status)).length;
+    if (activeNow > this.peakConcurrency) {
+      this.peakConcurrency = activeNow;
+      xlog('info', 'peak.concurrency', { peak: activeNow, parentSessionId });
+    }
+    this.deps.sessions.injectHostEvent(parentSessionId, buildHostBackgroundEvent(record, { lastEvent: 'spawning' }));
+    this.notifyParent(parentSessionId);
+    const executionPrompt = reuseChildSessionId
+      ? buildXAgentRetaskPrompt(prompt)
+      : buildXAgentRetaskHandoverPrompt(latestSource, prompt);
+    void this.runner.start(record, prompt, attachments, settings.xagent.taskTimeoutMin, {
+      retask: { mode, executionPrompt, ...(reuseChildSessionId ? { reuseChildSessionId } : {}) },
+    });
+    return jsonResult({
+      ok: true,
+      taskId,
+      sourceTaskId,
+      retaskMode: mode,
+      ...(mode === 'retasked_with_handover' ? { degraded: true } : {}),
+      task: toPublicTaskView(this.deps.store.get(taskId) ?? record),
+    });
+  }
+
   private async handleCancel(parentSessionId: string, args: Record<string, unknown>): Promise<McpToolResult> {
     const taskId = typeof args.task_id === 'string' ? args.task_id.trim() : '';
     if (!taskId) {
@@ -841,6 +1311,13 @@ export class XAgentService {
   }
 
   private notifyParent(parentSessionId: string): void {
-    this.deps.notify?.onTasksChanged?.(parentSessionId, this.listTasksForParent(parentSessionId));
+    try {
+      this.deps.notify?.onTasksChanged?.(parentSessionId, this.listTasksForParent(parentSessionId));
+    } catch (err) {
+      xlog('warn', 'child.projection_failed', {
+        parentSessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 }

@@ -29,6 +29,9 @@ export type XAgentCloseReason =
   | 'timed_out'
   | 'parent_closed';
 
+export type XAgentResumeMode = 'resumed' | 'restarted_with_handover';
+export type XAgentRetaskMode = 'retasked' | 'retasked_with_handover';
+
 export interface XAgentSettings {
   enabled: boolean;
   defaultReturnMode: XAgentReturnMode;
@@ -70,6 +73,7 @@ export interface XAgentTaskRecord {
   parentSessionId: string;
   parentEngine: EngineId;
   parentPermissionMode: PermissionMode;
+  parentClosedAt?: number;
   permissionMode: PermissionMode;
   childSessionId?: string;
   engine: EngineId;
@@ -80,6 +84,23 @@ export interface XAgentTaskRecord {
   role?: string;
   access: XAgentAccess;
   worktreePath?: string;
+  initialPrompt?: string;
+  attachments?: string[];
+  /** 退出时保留的最近正文，仅供原子会话丢失后的显性交接降级使用。 */
+  recoverySnapshot?: string;
+  /** 仅由重启加载收敛写入；普通失败、取消与超时不得置位。 */
+  interruptedByRestart?: boolean;
+  resumeCount?: number;
+  lastResumeMode?: XAgentResumeMode;
+  usageBeforeHandover?: UsageInfo;
+  costBeforeHandover?: number;
+  retaskedFromTaskId?: string;
+  supersededByTaskId?: string;
+  retaskMode?: XAgentRetaskMode;
+  usageBaselineForRetask?: UsageInfo;
+  costBaselineForRetask?: number;
+  usageCarriedForward?: UsageInfo;
+  costCarriedForward?: number;
   status: XAgentTaskStatus;
   closeReason?: XAgentCloseReason;
   startedAt: number;
@@ -123,6 +144,12 @@ export interface XAgentTaskPublicView {
   usage?: UsageInfo;
   costUsd?: number;
   returnedToParent?: boolean;
+  resumable?: boolean;
+  resumeCount?: number;
+  lastResumeMode?: XAgentResumeMode;
+  retaskedFromTaskId?: string;
+  supersededByTaskId?: string;
+  retaskMode?: XAgentRetaskMode;
 }
 
 /** 宿主排序/状态冒泡所需的轻量聚合信号（派生自任务账本，绝不改写宿主 `meta.updatedAt`）。 */

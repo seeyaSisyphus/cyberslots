@@ -1,5 +1,5 @@
 /**
- * WorkflowCard — 动态工作流（Claude Code Workflow / DSH workflow）聚合卡。
+ * WorkflowCard — 动态工作流（Claude Code / DSH / Antigravity）聚合卡。
  *
  * 一次 Workflow 工具调用下的大量子代理按 phase 分组展示，不再拆成几十张 TaskCard。
  *
@@ -101,7 +101,7 @@ const CARD_STATUS_CLASS: Record<WorkflowStatusTone, string> = {
   neutral: 'text-ink-faint',
 };
 
-/** Claude Code Workflow / 动态工作流聚合卡：
+/** 动态工作流聚合卡：
  *  一次 Workflow 工具调用下的大量子代理按 phase 分组展示，不再拆成几十张 TaskCard。 */
 export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
   const t = useT();

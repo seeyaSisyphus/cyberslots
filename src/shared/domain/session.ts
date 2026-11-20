@@ -483,7 +483,7 @@ export interface ToolCallContent {
    *  `skillMd` 全文保留、**不截断**（契约 225），保存链路据此产出 canonical SKILL.md。
    *  引擎原文仍保留在 `text`（CLI 自产 tool_result 的固定文本）。 */
   skillProposals?: SkillProposalsView;
-  /** Claude Code Workflow / 动态工作流聚合视图。 */
+  /** 动态工作流聚合视图（Claude Code / DSH / Antigravity）。 */
   workflow?: WorkflowRunView;
   /** Claude Code Monitor 工具的监控任务视图（命令/WS 长驻观察）。 */
   monitor?: MonitorTaskView;
@@ -491,10 +491,10 @@ export interface ToolCallContent {
   images?: string[];
 }
 
-/** Claude Code Workflow 的一个子代理成员状态。 */
+/** 动态工作流的一个子代理成员状态。 */
 export type WorkflowAgentState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 
-/** Claude Code Workflow 的一个子代理成员（来自 `workflow_agent` 快照）。 */
+/** 动态工作流的一个子代理成员（Claude `workflow_agent` / DSH run / AGY task log 的统一视图）。 */
 export interface WorkflowAgentView {
   id: string;
   label: string;
@@ -532,7 +532,7 @@ export interface WorkflowPhaseView {
   agents: WorkflowAgentView[];
 }
 
-/** Claude Code Workflow 的后台运行聚合视图（toolKind='workflow' 卡）。 */
+/** 动态工作流的后台运行聚合视图（toolKind='workflow' 卡）。 */
 export interface WorkflowRunView {
   /** 后台任务 id（task_started 后才有）。 */
   taskId?: string;

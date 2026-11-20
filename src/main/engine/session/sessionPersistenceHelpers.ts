@@ -177,6 +177,29 @@ export class SessionPersistenceCoordinator {
     if (card && sub) {
       return this.taskSubagentTranscript(sessionId, messageId, card, agentId, sub);
     }
+    const workflow = card?.content?.workflow;
+    if (
+      card &&
+      workflow &&
+      subagentTranscriptFileLayoutOf(this.host.sessions.get(sessionId)?.meta.engine) === 'antigravity-brain'
+    ) {
+      // AGY run_workflow 卡既没有 Claude 的 transcriptDir，也不是 task 卡的批量成员形态：
+      // 成员就是 brain/<childId> 下的官方子会话，复用 task 卡的统一读盘与 live 兜底。
+      // 读盘条目会跳过派发用的 USER_INPUT，故任务书取该成员自己的快照（同源解析结果）。
+      const phases = Array.isArray(workflow.phases) ? workflow.phases : [];
+      const member = phases
+        .flatMap((phase) => Array.isArray(phase.agents) ? phase.agents : [])
+        .find((agent) => agent.id === agentId);
+      if (!member) return { entries: [], unavailable: true, source: 'file' };
+      const prompt = member.promptPreview;
+      const readCard =
+        prompt !== undefined && card.content?.taskPrompt === undefined
+          ? { ...card, content: { ...card.content, taskPrompt: prompt } }
+          : card;
+      return this.taskSubagentTranscript(sessionId, messageId, readCard, agentId, {
+        transcriptIds: [agentId],
+      });
+    }
     if (!card && messageId === 'swarm-board' && agentId) {
       const swarmTranscript = await this.swarmMemberTranscript(sessionId, agentId);
       if (swarmTranscript) return swarmTranscript;

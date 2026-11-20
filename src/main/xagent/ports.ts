@@ -80,7 +80,12 @@ export interface XAgentSessionPort {
   ): Promise<{ delivered?: boolean; reason?: string } | void>;
   steer(sessionId: string, text: string, attachments?: string[]): Promise<boolean>;
   cancel(sessionId: string): Promise<void>;
+  closeDerived(sessionId: string): Promise<void>;
   closeAndDeleteDerived(sessionId: string): Promise<void>;
+  configureDerivedForReuse(
+    sessionId: string,
+    config: { modelId?: string; effort?: string; permissionMode: PermissionMode },
+  ): Promise<void>;
   subscribe(sessionId: string, listener: (event: EngineEvent) => void): () => void;
   transcript(sessionId: string): string;
   automatedPromptBlockingStatus(sessionId: string): string | null;

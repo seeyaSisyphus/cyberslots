@@ -17,9 +17,14 @@ import { fileURLToPath } from 'node:url';
 export const KNOWN_EVENTS = [
   'task.spawned',
   'task.rejected',
+  'task.resumed',
+  'task.retasked',
   'child.created',
+  'child.resumed',
+  'child.retained',
   'child.prompted',
   'child.settled',
+  'child.projection_failed',
   'child.released',
   'approval.relayed',
   'approval.relay_inject_failed',
@@ -241,10 +246,27 @@ export function analyzeXAgentLogs(entries, opts = {}) {
           if (activeCount > observedPeakConcurrency) observedPeakConcurrency = activeCount;
         }
       }
-    } else if (event === 'child.created') {
+    } else if (event === 'task.resumed') {
+      const t = taskId ? tasks.get(taskId) : undefined;
+      if (!t) {
+        addViolation('I3', `task.resumed references unknown task ${taskId}`, { taskId, ts });
+      } else {
+        if (t.terminalAt !== undefined && t.releasedAt !== undefined) activeCount += 1;
+        t.terminalAt = undefined;
+        t.terminalEvent = undefined;
+        t.releasedAt = undefined;
+        if (activeCount > observedPeakConcurrency) observedPeakConcurrency = activeCount;
+      }
+    } else if (event === 'task.retasked') {
+      if (!taskId || !tasks.has(taskId)) {
+        addViolation('I3', `task.retasked references unknown task ${taskId}`, { taskId, ts });
+      }
+      const childSessionId = typeof data.childSessionId === 'string' ? data.childSessionId : undefined;
+      if (taskId && childSessionId) childOwners.set(childSessionId, taskId);
+    } else if (event === 'child.created' || event === 'child.resumed') {
       const childSessionId = typeof data.childSessionId === 'string' ? data.childSessionId : undefined;
       if (!taskId || !tasks.has(taskId)) {
-        addViolation('I3', `child.created references unknown task ${taskId}`, { taskId, childSessionId, ts });
+        addViolation('I3', `${event} references unknown task ${taskId}`, { taskId, childSessionId, ts });
       }
       if (childSessionId) {
         const prev = childOwners.get(childSessionId);

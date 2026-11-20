@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -47,10 +47,15 @@ class FakeSessionHarness implements XAgentSessionPort {
   steers: Array<{ sessionId: string; text: string }> = [];
   permissionAnswers: Array<{ sessionId: string; requestId: string; optionId?: string }> = [];
   deletedIds: string[] = [];
+  closedIds: string[] = [];
   cancelledIds: string[] = [];
   lifecycleOps: string[] = [];
   usageSnapshots = new Map<string, XAgentSessionUsageSnapshot>();
   cancelHook?: (sessionId: string) => Promise<void> | void;
+  closeHook?: (sessionId: string) => Promise<void> | void;
+  readonly closingSessions = new Set<string>();
+  readonly closePromises = new Map<string, Promise<void>>();
+  reconfigurations: Array<{ sessionId: string; modelId?: string; effort?: string; permissionMode: PermissionMode }> = [];
   steerSupported = true;
   private childSeq = 0;
 
@@ -129,6 +134,10 @@ class FakeSessionHarness implements XAgentSessionPort {
   async prompt(sessionId: string, text: string, _attachments?: string[], _effort?: string, origin?: 'auto' | 'user') {
     const s = this.sessions.get(sessionId);
     if (!s) return { delivered: false, reason: 'missing_session' };
+    if (this.closingSessions.has(sessionId)) throw new Error('Session is closing');
+    if (origin === 'auto' && (s.meta.status === 'running' || s.meta.status === 'awaiting')) {
+      return { delivered: false, reason: 'AUTOMATED_PROMPT_BLOCKED' };
+    }
     this.prompts.push({ sessionId, text, origin });
     s.meta.status = 'running';
     s.blockingStatus = 'running';
@@ -156,10 +165,46 @@ class FakeSessionHarness implements XAgentSessionPort {
     return this.sessions.has(sessionId) ? this.usageSnapshots.get(sessionId) : undefined;
   }
 
+  async closeDerived(sessionId: string): Promise<void> {
+    const existing = this.closePromises.get(sessionId);
+    if (existing) return existing;
+    this.closingSessions.add(sessionId);
+    const run = (async () => {
+      try {
+        this.lifecycleOps.push(`close:${sessionId}`);
+        this.closedIds.push(sessionId);
+        await this.closeHook?.(sessionId);
+        const s = this.sessions.get(sessionId);
+        if (s) {
+          s.meta.status = 'closed';
+          s.blockingStatus = null;
+        }
+      } finally {
+        this.closingSessions.delete(sessionId);
+        this.closePromises.delete(sessionId);
+      }
+    })();
+    this.closePromises.set(sessionId, run);
+    return run;
+  }
+
   async closeAndDeleteDerived(sessionId: string): Promise<void> {
+    await this.closeDerived(sessionId);
     this.lifecycleOps.push(`delete:${sessionId}`);
     this.deletedIds.push(sessionId);
     this.sessions.delete(sessionId);
+  }
+
+  async configureDerivedForReuse(
+    sessionId: string,
+    config: { modelId?: string; effort?: string; permissionMode: PermissionMode },
+  ): Promise<void> {
+    const s = this.sessions.get(sessionId);
+    if (!s) throw new Error('Original child session is no longer available');
+    this.reconfigurations.push({ sessionId, ...config });
+    if (config.modelId) s.meta.modelId = config.modelId;
+    s.meta.effort = config.effort;
+    s.meta.permissionMode = config.permissionMode;
   }
 
   subscribe(sessionId: string, listener: (event: EngineEvent) => void): () => void {
@@ -208,7 +253,7 @@ class FakeSessionHarness implements XAgentSessionPort {
     this.linkedPairs.push([parentSessionId, childSessionId]);
   }
 
-  estimateCostUsd(_sessionId: string, usage: UsageInfo): number {
+  estimateCostUsd(_sessionId: string, usage: UsageInfo): number | undefined {
     return ((usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)) * 0.00001;
   }
 
@@ -316,6 +361,24 @@ describe('XAgentService', () => {
     return JSON.parse(res.content[0]!.text) as Record<string, unknown>;
   }
 
+  async function simulateApplicationRestart(): Promise<void> {
+    await service.dispose();
+    store = new XAgentTaskStore(() => join(tmpDir, 'xagent-tasks.json'));
+    store.load(Date.now() + 1_000);
+    service = new XAgentService({
+      sessions: harness,
+      catalog: { getCatalog: () => catalogList },
+      settings: { getSettings: () => ({ xagent: settingsState }) },
+      store,
+      notify: {
+        onTasksChanged: (_pid, tasks) => notifications.tasks.push(tasks),
+        onAskReturnReady: (parentSessionId, tasks) => notifications.askReady.push({ parentSessionId, tasks }),
+      },
+      returnDebounceMs: 3_000,
+      settleOverrides: { settleMs: 10, verifyMs: 30, busyMaxWaitMs: 200, bgDrainMaxWaitMs: 200 },
+    });
+  }
+
   it('spawns, waits, settles, links shared changes, releases child runtime, and passes all diagnostic invariants without leaking secrets', async () => {
     harness.addParent('p-1', 'claude', 'auto');
     const secretPrompt = 'SECRET_PROMPT_MARKER_DO_NOT_LOG';
@@ -357,9 +420,10 @@ describe('XAgentService', () => {
     expect(tasks[0]!.status).toBe('completed');
     expect(tasks[0]!.resultSummary).toBe(secretResult);
 
-    // Change linking on shared access + child immediately torn down (I8)
+    // Change linking on shared access + runtime released while the session remains reusable (I8)
     expect(harness.linkedPairs).toEqual([['p-1', childId]]);
-    expect(harness.deletedIds).toContain(childId);
+    expect(harness.closedIds).toContain(childId);
+    expect(harness.deletedIds).not.toContain(childId);
     expect(store.get(taskId)!.releasedAt).toBeDefined();
 
     // Since agent_wait already returned result, Auto-Return must NOT fire a duplicate turn
@@ -540,6 +604,7 @@ describe('XAgentService', () => {
     expect(waitResult.settled).toBe(false);
     expect(waitResult.reason).toBe('parent_closed');
     expect(store.get(spawned.taskId as string)!.closeReason).toBe('parent_closed');
+    expect(harness.deletedIds).toContain(store.get(spawned.taskId as string)!.childSessionId);
 
     const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
     expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
@@ -560,7 +625,7 @@ describe('XAgentService', () => {
     expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
   });
 
-  it('refreshes task updatedAt during child streaming/follow-up/running status and retains parent signal after child deletion', async () => {
+  it('refreshes task updatedAt during child streaming/follow-up/running status and retains parent signal after runtime release', async () => {
     const parent = harness.addParent('p-1', 'claude');
     const initParentUpdatedAt = parent.updatedAt;
 
@@ -592,10 +657,11 @@ describe('XAgentService', () => {
     const t3 = store.get(taskId)!.updatedAt;
     expect(t3).toBeGreaterThan(t2);
 
-    // 4. 终态释放并删除派生子会话后，仍保留宿主冒泡时间戳且 active 转为 false，宿主 meta.updatedAt 不被篡改
+    // 4. 终态关闭运行时并保留派生会话后，仍保留宿主冒泡时间戳且 active 转为 false，宿主 meta.updatedAt 不被篡改
     harness.completeChildTurn(childId, 'all done');
     await vi.advanceTimersByTimeAsync(3_100);
-    expect(harness.deletedIds).toContain(childId);
+    expect(harness.closedIds).toContain(childId);
+    expect(harness.deletedIds).not.toContain(childId);
     const sigAfterRelease = service.listParentSignals()['p-1'];
     expect(sigAfterRelease).toBeDefined();
     expect(sigAfterRelease!.active).toBe(false);
@@ -964,7 +1030,7 @@ describe('XAgentService', () => {
     expect(harness.metaOf(task.childSessionId!)?.effort).toBe('low');
   });
 
-  it('cancels child session BEFORE closing/deleting it and persists snapshot usage, apiCalls, byModel, and costUsd on cancel & timeout', async () => {
+  it('cancels child session BEFORE releasing its runtime and persists snapshot usage, apiCalls, byModel, and costUsd on cancel & timeout', async () => {
     harness.addParent('p-1', 'codex', 'yolo');
     const spawned = parseResult(
       await service.handleToolCall('p-1', 'agent_spawn', {
@@ -988,7 +1054,7 @@ describe('XAgentService', () => {
       resolvedModel: 'kimi/k3.1-pro',
     });
     harness.cancelHook = async (sid) => {
-      // Simulate adapter flushing final increment on abort AND stopGate preventing premature settle-delete
+      // Simulate adapter flushing final increment on abort AND stopGate preventing premature runtime release
       harness.emit(sid, {
         type: 'session.status',
         status: 'closed',
@@ -1014,7 +1080,7 @@ describe('XAgentService', () => {
       await service.handleToolCall('p-1', 'agent_cancel', { task_id: task1.id, reason: 'too slow' }),
     );
     expect(cancelRes.ok).toBe(true);
-    expect(harness.lifecycleOps).toEqual([`cancel:${child1}`, `delete:${child1}`]);
+    expect(harness.lifecycleOps).toEqual([`cancel:${child1}`, `close:${child1}`]);
 
     const afterCancel = store.get(task1.id)!;
     expect(afterCancel.status).toBe('cancelled');
@@ -1031,6 +1097,7 @@ describe('XAgentService', () => {
     expect(service.getDerivedUsageSnapshots('p-1')).toEqual([
       {
         derivedSessionId: child1,
+        snapshotKey: `xagent:${task1.id}`,
         model: 'kimi/k3.1-pro',
         engine: 'kimi',
         input: 1_200_000,
@@ -1068,7 +1135,7 @@ describe('XAgentService', () => {
     };
 
     await vi.advanceTimersByTimeAsync(120 * 60_000 + 50);
-    expect(harness.lifecycleOps).toEqual([`cancel:${child2}`, `delete:${child2}`]);
+    expect(harness.lifecycleOps).toEqual([`cancel:${child2}`, `close:${child2}`]);
     const timedOut = store.get(task2.id)!;
     expect(timedOut.status).toBe('timed_out');
     const hostBg = toHostBackgroundTask(timedOut);
@@ -1122,6 +1189,859 @@ describe('XAgentService', () => {
     expect(JSON.stringify(spawnSpec).length).toBeLessThanOrEqual(1450);
   });
 
+  it.each(['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi'] as const)(
+    'resumes a restart-interrupted %s task with the same taskId and child session',
+    async (engine) => {
+      harness.addParent('p-1', 'claude');
+      catalogList = [{ id: engine, available: true, defaultModelId: 'model-1', models: [{ id: 'model-1' }] }];
+      const spawned = parseResult(
+        await service.handleToolCall('p-1', 'agent_spawn', { engine, prompt: `original ${engine} task` }),
+      );
+      const taskId = spawned.taskId as string;
+      await vi.advanceTimersByTimeAsync(1);
+      const childId = store.get(taskId)!.childSessionId!;
+      harness.sessions.get(childId)!.transcript = 'partial work';
+
+      await simulateApplicationRestart();
+
+      expect(harness.hasSession(childId)).toBe(true);
+      expect(store.get(taskId)).toMatchObject({ status: 'failed', interruptedByRestart: true });
+      const status = parseResult(await service.handleToolCall('p-1', 'agent_status', { task_id: taskId }));
+      expect((status.task as Record<string, unknown>).resumable).toBe(true);
+
+      const resumed = parseResult(await service.handleToolCall('p-1', 'agent_resume', { task_id: taskId }));
+      expect(resumed).toMatchObject({ ok: true, taskId, resumeMode: 'resumed' });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(store.get(taskId)).toMatchObject({ childSessionId: childId, status: 'running', resumeCount: 1 });
+      expect(harness.prompts).toHaveLength(2);
+      expect(harness.prompts[1]).toMatchObject({ sessionId: childId, origin: 'auto' });
+      expect(harness.prompts[1]!.text).toContain('verify whether it already completed');
+
+      const duplicate = parseResult(await service.handleToolCall('p-1', 'agent_resume', { task_id: taskId }));
+      expect(duplicate.alreadyActive).toBe(true);
+      expect(harness.prompts).toHaveLength(2);
+
+      const sent = parseResult(await service.handleToolCall('p-1', 'agent_send', { task_id: taskId, message: 'continue safely' }));
+      expect(sent.ok).toBe(true);
+      expect(harness.steers).toEqual([{ sessionId: childId, text: 'continue safely' }]);
+
+      harness.completeChildTurn(childId, 'finished after restart');
+      await vi.advanceTimersByTimeAsync(150);
+      expect(store.get(taskId)).toMatchObject({ status: 'completed', resultSummary: 'finished after restart' });
+      const afterCompletion = await service.handleToolCall('p-1', 'agent_resume', { task_id: taskId });
+      expect(afterCompletion.isError).toBe(true);
+      expect(parseResult(afterCompletion).code).toBe('task_not_resumable');
+      const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+      expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+    },
+  );
+
+  it('uses an explicit handover when the child is missing and preserves checkpoint usage', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(
+      await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'audit interrupted work' }),
+    );
+    const taskId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const oldChildId = store.get(taskId)!.childSessionId!;
+    harness.sessions.get(oldChildId)!.transcript = 'latest partial output';
+    harness.usageSnapshots.set(oldChildId, {
+      usage: {
+        inputTokens: 100,
+        outputTokens: 40,
+        cachedInputTokens: 10,
+        apiCalls: 2,
+        byModel: [{ model: 'gpt-5.4', inputTokens: 100, outputTokens: 40, cachedInputTokens: 10, calls: 2 }],
+      },
+      resolvedModel: 'gpt-5.4',
+    });
+
+    await simulateApplicationRestart();
+    harness.sessions.delete(oldChildId);
+
+    const resumed = parseResult(await service.handleToolCall('p-1', 'agent_resume', { task_id: taskId }));
+    expect(resumed).toMatchObject({ ok: true, taskId, resumeMode: 'restarted_with_handover', degraded: true });
+    await vi.advanceTimersByTimeAsync(1);
+    const newChildId = store.get(taskId)!.childSessionId!;
+    expect(newChildId).not.toBe(oldChildId);
+    const handoverPrompt = harness.prompts.at(-1)!;
+    expect(handoverPrompt.sessionId).toBe(newChildId);
+    expect(handoverPrompt.text).toContain('audit interrupted work');
+    expect(handoverPrompt.text).toContain('latest partial output');
+    expect(handoverPrompt.text).toContain('explicit handover');
+
+    harness.usageSnapshots.set(newChildId, {
+      usage: {
+        inputTokens: 20,
+        outputTokens: 5,
+        cachedInputTokens: 2,
+        apiCalls: 1,
+        byModel: [{ model: 'gpt-5.4', inputTokens: 20, outputTokens: 5, cachedInputTokens: 2, calls: 1 }],
+      },
+      resolvedModel: 'gpt-5.4',
+    });
+    expect(service.getDerivedSessionIds('p-1')).toEqual([]);
+    expect(service.getDerivedUsageSnapshots('p-1')).toEqual([
+      expect.objectContaining({
+        snapshotKey: `xagent:${taskId}:before-handover`,
+        input: 100,
+        output: 40,
+        cached: 10,
+      }),
+      expect.objectContaining({
+        derivedSessionId: newChildId,
+        snapshotKey: `xagent:${taskId}`,
+        input: 20,
+        output: 5,
+        cached: 2,
+      }),
+    ]);
+    expect(service.getDerivedUsageSnapshots('p-1')[0]).not.toHaveProperty('derivedSessionId');
+    harness.completeChildTurn(newChildId, 'handover complete', { inputTokens: 10, outputTokens: 2, cachedInputTokens: 1, apiCalls: 1 });
+    await vi.advanceTimersByTimeAsync(150);
+
+    const finished = store.get(taskId)!;
+    expect(finished.status).toBe('completed');
+    expect(finished.usage).toMatchObject({ inputTokens: 120, outputTokens: 45, cachedInputTokens: 12, apiCalls: 3 });
+    expect(finished.usage?.byModel).toEqual([
+      { model: 'gpt-5.4', inputTokens: 120, outputTokens: 45, cachedInputTokens: 12, calls: 3 },
+    ]);
+    expect(finished.costUsd).toBeCloseTo(0.00165, 8);
+    expect(finished.lastResumeMode).toBe('restarted_with_handover');
+    const usageSnapshots = service.getDerivedUsageSnapshots('p-1');
+    expect(usageSnapshots).toHaveLength(2);
+    expect(usageSnapshots.reduce((sum, item) => sum + item.input, 0)).toBe(120);
+    expect(usageSnapshots.reduce((sum, item) => sum + item.output, 0)).toBe(45);
+    expect(usageSnapshots.reduce((sum, item) => sum + item.cached, 0)).toBe(12);
+    expect(usageSnapshots.find((item) => item.derivedSessionId === newChildId)).toMatchObject({ input: 20, output: 5, cached: 2 });
+    const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+    expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('serializes concurrent handover resumes without overwriting the winning child', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(
+      await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'concurrent recovery' }),
+    );
+    const taskId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const oldChildId = store.get(taskId)!.childSessionId!;
+    await simulateApplicationRestart();
+    harness.sessions.delete(oldChildId);
+    await service.dispose();
+    store = new XAgentTaskStore(() => join(tmpDir, 'xagent-tasks.json'));
+    store.load(Date.now() + 1_000);
+
+    const catalogGates: Array<(value: readonly XAgentEngineSnapshot[]) => void> = [];
+    service = new XAgentService({
+      sessions: harness,
+      catalog: {
+        getCatalog: () => new Promise<readonly XAgentEngineSnapshot[]>((resolve) => catalogGates.push(resolve)),
+      },
+      settings: { getSettings: () => ({ xagent: settingsState }) },
+      store,
+      notify: {
+        onTasksChanged: (_pid, tasks) => notifications.tasks.push(tasks),
+        onAskReturnReady: (parentSessionId, tasks) => notifications.askReady.push({ parentSessionId, tasks }),
+      },
+      returnDebounceMs: 3_000,
+      settleOverrides: { settleMs: 10, verifyMs: 30, busyMaxWaitMs: 200, bgDrainMaxWaitMs: 200 },
+    });
+
+    const firstPromise = service.handleToolCall('p-1', 'agent_resume', { task_id: taskId });
+    const secondPromise = service.handleToolCall('p-1', 'agent_resume', { task_id: taskId });
+    expect(catalogGates).toHaveLength(2);
+    catalogGates[0]!(catalogList);
+    await vi.advanceTimersByTimeAsync(1);
+    const winningChildId = store.get(taskId)!.childSessionId!;
+    expect(store.get(taskId)!.status).toBe('running');
+    catalogGates[1]!(catalogList);
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+    expect(parseResult(first).resumeMode).toBe('restarted_with_handover');
+    expect(parseResult(second).alreadyActive).toBe(true);
+    expect(store.get(taskId)!.childSessionId).toBe(winningChildId);
+    expect(harness.prompts.filter((p) => p.sessionId === winningChildId)).toHaveLength(1);
+  });
+
+  it('rejects resume when neither the original child nor a persisted checkpoint exists', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(
+      await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'legacy task' }),
+    );
+    const taskId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    await simulateApplicationRestart();
+    store.update(taskId, { childSessionId: undefined, initialPrompt: undefined });
+
+    const result = await service.handleToolCall('p-1', 'agent_resume', { task_id: taskId });
+
+    expect(result.isError).toBe(true);
+    expect(parseResult(result)).toMatchObject({ ok: false, code: 'checkpoint_unavailable' });
+    expect(harness.prompts).toHaveLength(1);
+  });
+
+  it('retasks a completed agent with a new taskId and excludes previous session usage', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(
+      await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'first objective' }),
+    );
+    const oldTaskId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const childId = store.get(oldTaskId)!.childSessionId!;
+    harness.completeChildTurn(childId, 'first result');
+    await vi.advanceTimersByTimeAsync(150);
+    expect(store.get(oldTaskId)).toMatchObject({ status: 'completed', resultSummary: 'first result' });
+    expect(harness.closedIds).toContain(childId);
+    expect(harness.deletedIds).not.toContain(childId);
+
+    const retasked = parseResult(
+      await service.handleToolCall('p-1', 'agent_retask', { task_id: oldTaskId, prompt: 'second objective' }),
+    );
+    const newTaskId = retasked.taskId as string;
+    expect(retasked).toMatchObject({ ok: true, sourceTaskId: oldTaskId, retaskMode: 'retasked' });
+    expect(newTaskId).not.toBe(oldTaskId);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get(newTaskId)).toMatchObject({
+      childSessionId: childId,
+      initialPrompt: 'second objective',
+      retaskedFromTaskId: oldTaskId,
+      usageBaselineForRetask: { inputTokens: 100, outputTokens: 50 },
+    });
+    expect(harness.prompts.at(-1)!.text).toContain('second objective');
+    expect(harness.prompts.at(-1)!.text).toContain('supersedes the previous one');
+
+    harness.usageSnapshots.set(childId, {
+      usage: {
+        inputTokens: 150,
+        outputTokens: 75,
+        cachedInputTokens: 20,
+        apiCalls: 3,
+        byModel: [{ model: 'gpt-5.4', inputTokens: 150, outputTokens: 75, cachedInputTokens: 20, calls: 3 }],
+      },
+      costUsd: 0.00225,
+      resolvedModel: 'gpt-5.4',
+    });
+    harness.completeChildTurn(childId, 'second result', { inputTokens: 10, outputTokens: 5 });
+    await vi.advanceTimersByTimeAsync(150);
+
+    const oldTask = store.get(oldTaskId)!;
+    const newTask = store.get(newTaskId)!;
+    expect(oldTask).toMatchObject({ status: 'completed', resultSummary: 'first result' });
+    expect(newTask).toMatchObject({ status: 'completed', resultSummary: 'second result', retaskMode: 'retasked' });
+    expect(newTask.usage).toMatchObject({ inputTokens: 50, outputTokens: 25, cachedInputTokens: 20, apiCalls: 3 });
+    expect(newTask.usage?.byModel).toEqual([
+      { model: 'gpt-5.4', inputTokens: 50, outputTokens: 25, cachedInputTokens: 20, calls: 3 },
+    ]);
+    expect(newTask.costUsd).toBeCloseTo(0.00075, 8);
+    store.update(oldTaskId, { returnedToParent: true });
+    const derived = service.getDerivedUsageSnapshots('p-1');
+    expect(derived.reduce((sum, item) => sum + item.input, 0)).toBe(150);
+    expect(derived.reduce((sum, item) => sum + item.output, 0)).toBe(75);
+    expect(derived.reduce((sum, item) => sum + (item.costUsd ?? 0), 0)).toBeCloseTo(0.00225, 8);
+
+    harness.usageSnapshots.delete(childId);
+    const third = parseResult(
+      await service.handleToolCall('p-1', 'agent_retask', { task_id: newTaskId, prompt: 'third objective' }),
+    );
+    const thirdTaskId = third.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get(thirdTaskId)).toMatchObject({
+      childSessionId: childId,
+      usageBaselineForRetask: { inputTokens: 150, outputTokens: 75 },
+      costBaselineForRetask: 0.00225,
+    });
+    harness.usageSnapshots.set(childId, {
+      usage: {
+        inputTokens: 200,
+        outputTokens: 100,
+        cachedInputTokens: 30,
+        apiCalls: 5,
+        byModel: [{ model: 'gpt-5.4', inputTokens: 200, outputTokens: 100, cachedInputTokens: 30, calls: 5 }],
+      },
+      costUsd: 0.003,
+      resolvedModel: 'gpt-5.4',
+    });
+    harness.completeChildTurn(childId, 'third result', { inputTokens: 10, outputTokens: 5 });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(store.get(thirdTaskId)!.usage).toMatchObject({ inputTokens: 50, outputTokens: 25, cachedInputTokens: 10, apiCalls: 2 });
+    const derivedAfterThird = service.getDerivedUsageSnapshots('p-1');
+    expect(derivedAfterThird.reduce((sum, item) => sum + item.input, 0)).toBe(200);
+    expect(derivedAfterThird.reduce((sum, item) => sum + item.output, 0)).toBe(100);
+    expect(derivedAfterThird.reduce((sum, item) => sum + (item.costUsd ?? 0), 0)).toBeCloseTo(0.003, 8);
+
+    const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+    expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('retasks a restart-interrupted agent and rejects another objective while that agent is busy', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(
+      await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'interrupted objective' }),
+    );
+    const oldTaskId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const childId = store.get(oldTaskId)!.childSessionId!;
+    const activeSource = await service.handleToolCall('p-1', 'agent_retask', { task_id: oldTaskId, prompt: 'too early' });
+    expect(activeSource.isError).toBe(true);
+    expect(parseResult(activeSource)).toMatchObject({ code: 'agent_busy', activeTaskId: oldTaskId });
+    expect(harness.prompts).toHaveLength(1);
+    await simulateApplicationRestart();
+
+    const retasked = parseResult(
+      await service.handleToolCall('p-1', 'agent_retask', { task_id: oldTaskId, prompt: 'replacement objective' }),
+    );
+    const newTaskId = retasked.taskId as string;
+    expect(retasked.retaskMode).toBe('retasked');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get(oldTaskId)).toMatchObject({ status: 'failed', interruptedByRestart: true });
+    expect(store.get(newTaskId)).toMatchObject({ status: 'running', childSessionId: childId });
+
+    const busy = await service.handleToolCall('p-1', 'agent_retask', { task_id: oldTaskId, prompt: 'concurrent objective' });
+    expect(busy.isError).toBe(true);
+    expect(parseResult(busy)).toMatchObject({ code: 'agent_busy', activeTaskId: newTaskId });
+    expect(harness.prompts).toHaveLength(2);
+    harness.completeChildTurn(childId, 'replacement complete');
+    await vi.advanceTimersByTimeAsync(150);
+    const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+    expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('retasks with an explicit handover when the completed child session is unavailable', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(
+      await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'first objective' }),
+    );
+    const oldTaskId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const oldChildId = store.get(oldTaskId)!.childSessionId!;
+    harness.completeChildTurn(oldChildId, 'first result');
+    await vi.advanceTimersByTimeAsync(150);
+    harness.sessions.delete(oldChildId);
+
+    const retasked = parseResult(
+      await service.handleToolCall('p-1', 'agent_retask', { task_id: oldTaskId, prompt: 'new audit objective' }),
+    );
+    expect(retasked).toMatchObject({ retaskMode: 'retasked_with_handover', degraded: true });
+    await vi.advanceTimersByTimeAsync(1);
+    const newChildId = store.get(retasked.taskId as string)!.childSessionId!;
+    expect(newChildId).not.toBe(oldChildId);
+    expect(harness.prompts.at(-1)!.text).toContain('new audit objective');
+    expect(harness.prompts.at(-1)!.text).toContain('first result');
+    expect(harness.prompts.at(-1)!.text).toContain('explicit handover');
+  });
+
+  it('deletes retained derived sessions on parent close and retention pruning', async () => {
+    harness.addParent('p-1', 'claude');
+    const first = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'parent cleanup' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const firstId = first.taskId as string;
+    const firstChild = store.get(firstId)!.childSessionId!;
+    harness.completeChildTurn(firstChild, 'done');
+    await vi.advanceTimersByTimeAsync(150);
+    expect(harness.hasSession(firstChild)).toBe(true);
+    await service.onParentSessionClosed('p-1');
+    expect(harness.deletedIds).toContain(firstChild);
+    const closedSource = await service.handleToolCall('p-1', 'agent_retask', { task_id: firstId, prompt: 'must not revive' });
+    expect(closedSource.isError).toBe(true);
+    expect(parseResult(closedSource).code).toBe('source_unavailable');
+
+    harness.addParent('p-2', 'claude');
+    const second = parseResult(await service.handleToolCall('p-2', 'agent_spawn', { engine: 'codex', prompt: 'expired cleanup' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const secondId = second.taskId as string;
+    const secondChild = store.get(secondId)!.childSessionId!;
+    harness.completeChildTurn(secondChild, 'done');
+    await vi.advanceTimersByTimeAsync(150);
+    const third = parseResult(await service.handleToolCall('p-2', 'agent_retask', { task_id: secondId, prompt: 'active retask cleanup' }));
+    const thirdId = third.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get(thirdId)!.childSessionId).toBe(secondChild);
+    store.update(secondId, { endedAt: Date.now() - 15 * 24 * 60 * 60_000 });
+    store.flushNow();
+    await Promise.resolve();
+    expect(store.get(secondId)).toBeUndefined();
+    expect(store.get(thirdId)).toMatchObject({
+      usageCarriedForward: { inputTokens: 100, outputTokens: 50 },
+      costCarriedForward: 0.0015,
+    });
+    expect(harness.hasSession(secondChild)).toBe(true);
+    expect(harness.deletedIds).not.toContain(secondChild);
+
+    harness.completeChildTurn(secondChild, 'retask done');
+    await vi.advanceTimersByTimeAsync(150);
+    store.update(thirdId, { endedAt: Date.now() - 15 * 24 * 60 * 60_000 });
+    store.flushNow();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get(thirdId)).toBeUndefined();
+    expect(store.get(secondId)).toBeUndefined();
+    expect(harness.deletedIds).toContain(secondChild);
+  });
+
+  it('rejects resume after retask supersession without interrupting the replacement agent', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'old objective' }));
+    const oldTaskId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const childId = store.get(oldTaskId)!.childSessionId!;
+    await simulateApplicationRestart();
+
+    const retasked = parseResult(await service.handleToolCall('p-1', 'agent_retask', { task_id: oldTaskId, prompt: 'new objective' }));
+    const newTaskId = retasked.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get(newTaskId)).toMatchObject({ status: 'running', childSessionId: childId });
+    expect(store.get(oldTaskId)).toMatchObject({ status: 'failed', supersededByTaskId: newTaskId });
+    expect(parseResult(await service.handleToolCall('p-1', 'agent_status', { task_id: oldTaskId })).task).not.toHaveProperty('resumable');
+
+    const rejected = await service.handleToolCall('p-1', 'agent_resume', { task_id: oldTaskId });
+    expect(rejected.isError).toBe(true);
+    expect(parseResult(rejected)).toMatchObject({ code: 'task_superseded', supersededByTaskId: newTaskId });
+    expect(store.get(newTaskId)).toMatchObject({ status: 'running', childSessionId: childId });
+    expect(harness.prompts).toHaveLength(2);
+
+    store.update(oldTaskId, { supersededByTaskId: undefined });
+    const legacyBusy = await service.handleToolCall('p-1', 'agent_resume', { task_id: oldTaskId });
+    expect(legacyBusy.isError).toBe(true);
+    expect(parseResult(legacyBusy)).toMatchObject({ code: 'agent_busy', activeTaskId: newTaskId });
+    expect(store.get(newTaskId)).toMatchObject({ status: 'running' });
+    store.update(oldTaskId, { supersededByTaskId: newTaskId });
+
+    harness.completeChildTurn(childId, 'replacement done');
+    await vi.advanceTimersByTimeAsync(150);
+    const afterCompletion = await service.handleToolCall('p-1', 'agent_resume', { task_id: oldTaskId });
+    expect(afterCompletion.isError).toBe(true);
+    expect(parseResult(afterCompletion).code).toBe('task_superseded');
+    const retaskAncestor = await service.handleToolCall('p-1', 'agent_retask', { task_id: oldTaskId, prompt: 'ambiguous third objective' });
+    expect(retaskAncestor.isError).toBe(true);
+    expect(parseResult(retaskAncestor).code).toBe('task_superseded');
+    expect(harness.prompts).toHaveLength(2);
+    expect(store.get(newTaskId)).toMatchObject({ status: 'completed', resultSummary: 'replacement done' });
+
+    const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+    expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('compacts an expired ancestor into the retained retask without deleting their shared child', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'old retained objective' }));
+    const oldTaskId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const childId = store.get(oldTaskId)!.childSessionId!;
+    harness.completeChildTurn(childId, 'old result');
+    await vi.advanceTimersByTimeAsync(150);
+    const now = Date.now();
+    for (let index = 0; index < 300; index += 1) {
+      store.upsert({
+        id: `filler-${index}`,
+        parentSessionId: 'p-1',
+        parentEngine: 'claude',
+        parentPermissionMode: 'default',
+        permissionMode: 'default',
+        engine: 'codex',
+        access: 'shared',
+        status: 'completed',
+        closeReason: 'normal',
+        startedAt: now - 10_000 + index,
+        updatedAt: now - 10_000 + index,
+        endedAt: now - 10_000 + index,
+      });
+    }
+
+    const retasked = parseResult(await service.handleToolCall('p-1', 'agent_retask', { task_id: oldTaskId, prompt: 'new objective after capacity prune' }));
+    const newTaskId = retasked.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+
+    store.update(oldTaskId, { endedAt: 1, updatedAt: 1 });
+    store.flushNow();
+    expect(store.get(oldTaskId)).toBeUndefined();
+    expect(store.get(newTaskId)).toMatchObject({
+      status: 'running',
+      childSessionId: childId,
+      retaskedFromTaskId: undefined,
+      usageCarriedForward: { inputTokens: 100, outputTokens: 50 },
+      costCarriedForward: 0.0015,
+    });
+    expect(harness.hasSession(childId)).toBe(true);
+    expect(harness.deletedIds).not.toContain(childId);
+    expect(harness.prompts.at(-1)!.text).toContain('new objective after capacity prune');
+
+    harness.completeChildTurn(childId, 'second generation result');
+    await vi.advanceTimersByTimeAsync(150);
+    const third = parseResult(await service.handleToolCall('p-1', 'agent_retask', { task_id: newTaskId, prompt: 'third generation' }));
+    const thirdTaskId = third.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    store.update(newTaskId, { endedAt: 1, updatedAt: 1 });
+    store.flushNow();
+    expect(store.get(newTaskId)).toBeUndefined();
+    expect(store.get(thirdTaskId)).toMatchObject({
+      status: 'running',
+      childSessionId: childId,
+      retaskedFromTaskId: undefined,
+      usageCarriedForward: { inputTokens: 200, outputTokens: 100 },
+      costCarriedForward: 0.003,
+    });
+    expect(harness.deletedIds).not.toContain(childId);
+  });
+
+  it('waits for the source close, refreshes its final usage, and applies retask configuration before prompting', async () => {
+    const parent = harness.addParent('p-1', 'claude');
+    const spawned = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'first objective' }));
+    const oldTaskId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const childId = store.get(oldTaskId)!.childSessionId!;
+    let releaseClose!: () => void;
+    harness.closeHook = () => new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    harness.completeChildTurn(childId, 'first result');
+    await vi.advanceTimersByTimeAsync(20);
+    expect(store.get(oldTaskId)).toMatchObject({ status: 'completed', usage: { inputTokens: 100, outputTokens: 50 } });
+    expect(harness.closingSessions.has(childId)).toBe(true);
+
+    parent.permissionMode = 'yolo';
+    store.update(oldTaskId, { effort: 'high' });
+    harness.metaOf(childId)!.modelId = 'legacy-model';
+    harness.usageSnapshots.set(childId, {
+      usage: { inputTokens: 120, outputTokens: 60, apiCalls: 2 },
+      costUsd: 0.0018,
+      resolvedModel: 'gpt-5.4',
+    });
+    const retaskPromise = service.handleToolCall('p-1', 'agent_retask', { task_id: oldTaskId, prompt: 'second objective' });
+    await Promise.resolve();
+    expect(harness.prompts).toHaveLength(1);
+    expect(store.listByParent('p-1')).toHaveLength(1);
+
+    harness.closeHook = undefined;
+    releaseClose();
+    const retasked = parseResult(await retaskPromise);
+    const newTaskId = retasked.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(store.get(oldTaskId)).toMatchObject({ usage: { inputTokens: 120, outputTokens: 60, apiCalls: 2 }, costUsd: 0.0018 });
+    expect(store.get(newTaskId)).toMatchObject({
+      status: 'running',
+      childSessionId: childId,
+      permissionMode: 'yolo',
+      effort: 'high',
+      usageBaselineForRetask: { inputTokens: 120, outputTokens: 60, apiCalls: 2 },
+      costBaselineForRetask: 0.0018,
+    });
+    expect(harness.reconfigurations.at(-1)).toEqual({ sessionId: childId, modelId: 'gpt-5.4', effort: 'high', permissionMode: 'yolo' });
+    expect(harness.metaOf(childId)).toMatchObject({ modelId: 'gpt-5.4', effort: 'high', permissionMode: 'yolo' });
+    expect(harness.prompts.at(-1)!.text).toContain('second objective');
+
+    harness.usageSnapshots.set(childId, {
+      usage: { inputTokens: 140, outputTokens: 70, apiCalls: 3 },
+      costUsd: 0.0021,
+      resolvedModel: 'gpt-5.4',
+    });
+    harness.completeChildTurn(childId, 'second result');
+    await vi.advanceTimersByTimeAsync(150);
+    expect(store.get(newTaskId)).toMatchObject({ status: 'completed', usage: { inputTokens: 20, outputTokens: 10, apiCalls: 1 } });
+    expect(store.get(newTaskId)!.costUsd).toBeCloseTo(0.0003, 8);
+    const snapshots = service.getDerivedUsageSnapshots('p-1');
+    expect(snapshots.reduce((sum, item) => sum + item.input, 0)).toBe(140);
+    expect(snapshots.reduce((sum, item) => sum + item.output, 0)).toBe(70);
+    expect(snapshots.reduce((sum, item) => sum + (item.costUsd ?? 0), 0)).toBeCloseTo(0.0021, 8);
+  });
+
+  it('rejects resume after parent close instead of creating an orphan replacement', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'interrupted objective' }));
+    const taskId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    await simulateApplicationRestart();
+    await service.onParentSessionClosed('p-1');
+
+    const result = await service.handleToolCall('p-1', 'agent_resume', { task_id: taskId });
+    expect(result.isError).toBe(true);
+    expect(parseResult(result)).toMatchObject({ code: 'source_unavailable' });
+    expect(store.get(taskId)?.parentClosedAt).toBeDefined();
+    expect(harness.prompts).toHaveLength(1);
+  });
+
+  it('persists a late child binding even when dispose wins the create race', async () => {
+    harness.addParent('p-1', 'claude');
+    const createDerived = harness.createDerivedSession.bind(harness);
+    let releaseCreate!: () => void;
+    harness.createDerivedSession = async (req) => {
+      const meta = await createDerived(req);
+      await new Promise<void>((resolve) => {
+        releaseCreate = resolve;
+      });
+      return meta;
+    };
+    const spawned = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'dispose during create' }));
+    const taskId = spawned.taskId as string;
+    await service.dispose();
+    releaseCreate();
+    await vi.advanceTimersByTimeAsync(1);
+
+    const persisted = JSON.parse(readFileSync(join(tmpDir, 'xagent-tasks.json'), 'utf8')) as { tasks: Array<Record<string, unknown>> };
+    expect(persisted.tasks.find((task) => task.id === taskId)).toMatchObject({ childSessionId: 'child-1' });
+    expect(harness.prompts).toHaveLength(0);
+  });
+
+  it('releases the child runtime even when terminal notification projection throws', async () => {
+    harness.addParent('p-1', 'claude');
+    let throwOnTerminal = false;
+    service = new XAgentService({
+      sessions: harness,
+      catalog: { getCatalog: () => catalogList },
+      settings: { getSettings: () => ({ xagent: settingsState }) },
+      store,
+      notify: {
+        onTasksChanged: () => {
+          if (throwOnTerminal) throw new Error('notification sink failed');
+        },
+      },
+      returnDebounceMs: 3_000,
+      settleOverrides: { settleMs: 10, verifyMs: 30, busyMaxWaitMs: 200, bgDrainMaxWaitMs: 200 },
+    });
+    const spawned = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'terminal projection' }));
+    const taskId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const childId = store.get(taskId)!.childSessionId!;
+    const waitPromise = service.handleToolCall('p-1', 'agent_wait', { task_ids: [taskId] }, { callId: 'wait-projection-failure' });
+    throwOnTerminal = true;
+    harness.completeChildTurn(childId, 'done despite notification failure');
+    await vi.advanceTimersByTimeAsync(150);
+
+    expect(store.get(taskId)).toMatchObject({ status: 'completed', resultSummary: 'done despite notification failure' });
+    expect(store.get(taskId)!.releasedAt).toBeDefined();
+    expect(harness.closedIds).toContain(childId);
+    expect(parseResult(await waitPromise)).toMatchObject({ settled: true, timedOut: false });
+    expect(capturedLogs.some((entry) => entry.msg === 'child.projection_failed')).toBe(true);
+  });
+
+  it('clears a dangling supersession when the replacement task is pruned', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'recoverable source' }));
+    const sourceId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const childId = store.get(sourceId)!.childSessionId!;
+    await simulateApplicationRestart();
+    const replacement = parseResult(await service.handleToolCall('p-1', 'agent_retask', { task_id: sourceId, prompt: 'replacement' }));
+    const replacementId = replacement.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get(sourceId)?.supersededByTaskId).toBe(replacementId);
+
+    harness.completeChildTurn(childId, 'replacement settled');
+    await vi.advanceTimersByTimeAsync(150);
+    store.update(replacementId, { endedAt: 1, updatedAt: 1 });
+    store.flushNow();
+    expect(store.get(replacementId)).toBeUndefined();
+    expect(store.get(sourceId)).toMatchObject({ supersededByTaskId: undefined, childSessionId: childId });
+    expect(harness.deletedIds).not.toContain(childId);
+    expect(parseResult(await service.handleToolCall('p-1', 'agent_status', { task_id: sourceId })).task).toHaveProperty('resumable', true);
+
+    const resumed = await service.handleToolCall('p-1', 'agent_resume', { task_id: sourceId });
+    expect(resumed.isError).toBeFalsy();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get(sourceId)).toMatchObject({ status: 'running', childSessionId: childId });
+  });
+
+  it('bounds the source release wait and lets retask proceed through its own close gate', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'slow close' }));
+    const sourceId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const childId = store.get(sourceId)!.childSessionId!;
+    let releaseClose!: () => void;
+    harness.closeHook = () => new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    harness.completeChildTurn(childId, 'done');
+    await vi.advanceTimersByTimeAsync(20);
+    expect(harness.closingSessions.has(childId)).toBe(true);
+
+    const retaskPromise = service.handleToolCall('p-1', 'agent_retask', { task_id: sourceId, prompt: 'after slow close' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    const retasked = parseResult(await retaskPromise);
+    expect(retasked).toMatchObject({ ok: true, retaskMode: 'retasked' });
+    expect(store.get(retasked.taskId as string)).toMatchObject({ status: 'spawning', childSessionId: childId });
+    expect(harness.prompts.filter((prompt) => prompt.sessionId === childId)).toHaveLength(1);
+
+    harness.closeHook = undefined;
+    releaseClose();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get(retasked.taskId as string)).toMatchObject({ status: 'running' });
+    expect(harness.prompts.filter((prompt) => prompt.sessionId === childId)).toHaveLength(2);
+  });
+
+  it('finishes release and allows retask when the post-close usage refresh throws', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'snapshot failure' }));
+    const sourceId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const childId = store.get(sourceId)!.childSessionId!;
+    const capture = harness.captureUsageSnapshot.bind(harness);
+    let throwSnapshot = false;
+    harness.captureUsageSnapshot = (sessionId) => {
+      if (throwSnapshot) throw new Error('snapshot read failed');
+      return capture(sessionId);
+    };
+    harness.closeHook = () => {
+      throwSnapshot = true;
+    };
+    harness.completeChildTurn(childId, 'done');
+    await vi.advanceTimersByTimeAsync(150);
+
+    expect(store.get(sourceId)).toMatchObject({ status: 'completed' });
+    expect(store.get(sourceId)!.releasedAt).toBeDefined();
+    expect(capturedLogs.some((entry) => entry.msg === 'child.projection_failed')).toBe(true);
+    throwSnapshot = false;
+    harness.closeHook = undefined;
+    const retasked = parseResult(await service.handleToolCall('p-1', 'agent_retask', { task_id: sourceId, prompt: 'after snapshot failure' }));
+    expect(retasked.ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get(retasked.taskId as string)).toMatchObject({ status: 'running', childSessionId: childId });
+  });
+
+  it('uses only the current child segment as the retask baseline after handover', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'handover source' }));
+    const sourceId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const oldChildId = store.get(sourceId)!.childSessionId!;
+    harness.usageSnapshots.set(oldChildId, {
+      usage: { inputTokens: 100, outputTokens: 50, apiCalls: 1 },
+      costUsd: 0.0015,
+      resolvedModel: 'gpt-5.4',
+    });
+    await simulateApplicationRestart();
+    harness.sessions.delete(oldChildId);
+    await service.handleToolCall('p-1', 'agent_resume', { task_id: sourceId });
+    await vi.advanceTimersByTimeAsync(1);
+    const currentChildId = store.get(sourceId)!.childSessionId!;
+    expect(currentChildId).not.toBe(oldChildId);
+    harness.completeChildTurn(currentChildId, 'empty current turn', { inputTokens: 0, outputTokens: 0 });
+    await vi.advanceTimersByTimeAsync(150);
+
+    const retasked = parseResult(await service.handleToolCall('p-1', 'agent_retask', { task_id: sourceId, prompt: 'actual new work' }));
+    const newTaskId = retasked.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.get(newTaskId)).toMatchObject({
+      usageBaselineForRetask: { inputTokens: 0, outputTokens: 0 },
+      costBaselineForRetask: 0,
+    });
+    harness.usageSnapshots.set(currentChildId, {
+      usage: { inputTokens: 50, outputTokens: 25, apiCalls: 1 },
+      costUsd: 0.00075,
+      resolvedModel: 'gpt-5.4',
+    });
+    harness.completeChildTurn(currentChildId, 'new work done', { inputTokens: 0, outputTokens: 0 });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(store.get(newTaskId)).toMatchObject({ status: 'completed', usage: { inputTokens: 50, outputTokens: 25 } });
+  });
+
+  it('recomputes a stale terminal snapshot without allowing a smaller close snapshot to downgrade usage', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'snapshot monotonicity' }));
+    const taskId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const childId = store.get(taskId)!.childSessionId!;
+    harness.closeHook = () => {
+      harness.usageSnapshots.set(childId, {
+        usage: { inputTokens: 100, outputTokens: 50, apiCalls: 1 },
+        costUsd: 0.0015,
+        resolvedModel: 'gpt-5.4',
+      });
+    };
+    harness.completeChildTurn(childId, 'larger turn result', { inputTokens: 1_000, outputTokens: 500, apiCalls: 10 });
+    await vi.advanceTimersByTimeAsync(150);
+    harness.closeHook = undefined;
+
+    expect(store.get(taskId)).toMatchObject({ usage: { inputTokens: 1_000, outputTokens: 500, apiCalls: 10 } });
+    const snapshotReads = vi.spyOn(harness, 'captureUsageSnapshot');
+    expect(service.getDerivedUsageSnapshots('p-1')).toEqual([
+      expect.objectContaining({ input: 1_000, output: 500, calls: 10 }),
+    ]);
+    expect(service.getDerivedUsageSnapshots('p-1')).toEqual([
+      expect.objectContaining({ input: 1_000, output: 500, calls: 10 }),
+    ]);
+    expect(snapshotReads).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(5_001);
+    harness.estimateCostUsd = () => undefined;
+    harness.usageSnapshots.set(childId, {
+      usage: { inputTokens: 1_000, outputTokens: 500, apiCalls: 10 },
+      resolvedModel: 'gpt-5.4',
+    });
+    const withoutPricedRows = service.getDerivedUsageSnapshots('p-1');
+    expect(withoutPricedRows).toEqual([
+      expect.objectContaining({ input: 1_000, output: 500, calls: 10 }),
+    ]);
+    expect(withoutPricedRows[0]!.costUsd).toBeCloseTo(0.015, 12);
+    expect(snapshotReads).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(5_001);
+    harness.usageSnapshots.set(childId, {
+      usage: { inputTokens: 2_000, outputTokens: 1_000, apiCalls: 20 },
+      costUsd: 0.03,
+      resolvedModel: 'gpt-5.4',
+    });
+    expect(service.getDerivedUsageSnapshots('p-1')).toEqual([
+      expect.objectContaining({ input: 2_000, output: 1_000, calls: 20, costUsd: 0.03 }),
+    ]);
+    expect(snapshotReads).toHaveBeenCalledTimes(3);
+  });
+
+  it('compacts shuffled multi-generation records by dependency rather than insertion order', async () => {
+    const makeRecord = (id: string, startedAt: number, retaskedFromTaskId?: string) => ({
+      id,
+      parentSessionId: 'p-1',
+      parentEngine: 'claude' as const,
+      parentPermissionMode: 'default' as const,
+      permissionMode: 'default' as const,
+      engine: 'codex' as const,
+      access: 'shared' as const,
+      status: id === 'task-c' ? 'spawning' as const : 'completed' as const,
+      closeReason: id === 'task-c' ? undefined : 'normal' as const,
+      startedAt,
+      updatedAt: startedAt,
+      endedAt: id === 'task-c' ? undefined : 1,
+      ...(retaskedFromTaskId ? { retaskedFromTaskId } : {}),
+      usage: { inputTokens: 100, outputTokens: 50 },
+      costUsd: 0.0015,
+    });
+    store.upsert(makeRecord('task-c', 100, 'task-b'));
+    store.upsert(makeRecord('task-b', 300, 'task-a'));
+    store.upsert(makeRecord('task-a', 200));
+
+    store.flushNow();
+
+    expect(store.get('task-a')).toBeUndefined();
+    expect(store.get('task-b')).toBeUndefined();
+    expect(store.get('task-c')).toMatchObject({
+      retaskedFromTaskId: undefined,
+      usageCarriedForward: { inputTokens: 200, outputTokens: 100 },
+      costCarriedForward: 0.003,
+    });
+  });
+
+  it('returns agent_cancel within the close timeout even when engine dispose hangs', async () => {
+    harness.addParent('p-1', 'claude');
+    const spawned = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'cancel with hanging dispose' }));
+    const taskId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    let releaseClose!: () => void;
+    harness.closeHook = () => new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+
+    const cancelPromise = service.handleToolCall('p-1', 'agent_cancel', { task_id: taskId });
+    await vi.advanceTimersByTimeAsync(5_000);
+    const cancelled = await cancelPromise;
+    expect(cancelled.isError).toBeFalsy();
+    expect(store.get(taskId)).toMatchObject({ status: 'cancelled' });
+    expect(store.get(taskId)!.releasedAt).toBeDefined();
+
+    harness.closeHook = undefined;
+    releaseClose();
+    await vi.advanceTimersByTimeAsync(1);
+  });
+
   it('propagates genMs/rateMs/rateOutput in getDerivedUsageSnapshots and picks authoritative snapshot whole-source over partial turn result', async () => {
     harness.addParent('p-1', 'codex', 'yolo');
     const spawned = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'kimi', prompt: 'rate check' }));
@@ -1149,6 +2069,7 @@ describe('XAgentService', () => {
     expect(service.getDerivedUsageSnapshots('p-1')).toEqual([
       {
         derivedSessionId: childId,
+        snapshotKey: `xagent:${taskId}`,
         model: 'kimi/k3.1-pro',
         engine: 'kimi',
         input: 800,

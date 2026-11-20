@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  canResumeXAgentTask,
   checkCanSendToXAgentTask,
   isXAgentActiveStatus,
   isXAgentTerminalStatus,
@@ -17,6 +18,23 @@ describe('xagentStateMachine', () => {
     expect(() => transitionXAgentStatus('failed', 'completed')).toThrow();
     expect(isXAgentTerminalStatus('timed_out')).toBe(true);
     expect(isXAgentActiveStatus('awaiting_approval')).toBe(true);
+  });
+
+  it('allows resume only for restart interruptions with a child or prompt checkpoint', () => {
+    const interrupted = {
+      status: 'failed',
+      closeReason: 'failed',
+      interruptedByRestart: true,
+      childSessionId: 'child-1',
+    } as const;
+    expect(canResumeXAgentTask(interrupted)).toBe(true);
+    expect(canResumeXAgentTask({ ...interrupted, childSessionId: undefined })).toBe(false);
+    expect(canResumeXAgentTask({ ...interrupted, childSessionId: undefined, initialPrompt: 'task' })).toBe(true);
+    expect(canResumeXAgentTask({ ...interrupted, interruptedByRestart: undefined })).toBe(false);
+    expect(canResumeXAgentTask({ ...interrupted, parentClosedAt: 1 })).toBe(false);
+    expect(canResumeXAgentTask({ ...interrupted, supersededByTaskId: 'xa-new' })).toBe(false);
+    expect(canResumeXAgentTask({ ...interrupted, status: 'cancelled', closeReason: 'cancelled' })).toBe(false);
+    expect(canResumeXAgentTask({ ...interrupted, status: 'completed', closeReason: 'normal' })).toBe(false);
   });
 
   it('maps turn stop reasons and send preconditions deterministically', () => {

@@ -23,6 +23,8 @@ const XAGENT_VERBS: Record<XAgentToolName, string> = {
   agent_spawn: 'Delegated',
   agent_wait: 'Waited',
   agent_send: 'Messaged',
+  agent_resume: 'Resumed',
+  agent_retask: 'Retasked',
   agent_cancel: 'Cancelled',
   agent_status: 'Checked',
 };
@@ -31,7 +33,7 @@ function xagentTaskCountLabel(tasks: unknown[]): string {
   return `${tasks.length} ${tasks.length === 1 ? 'agent' : 'agents'}`;
 }
 
-/** 格式化 XAgent 5 工具调用结果为 `{ verb, object?, detail? }`；非 XAgent 工具返回 `undefined`。 */
+/** 格式化 XAgent 7 工具调用结果为 `{ verb, object?, detail? }`；非 XAgent 工具返回 `undefined`。 */
 export function formatXAgentMessageView(
   toolName: string | undefined,
   raw: string | undefined,
@@ -82,13 +84,13 @@ export function formatXAgentMessageView(
     }
   }
 
-  for (const key of ['taskId', 'engine', 'modelId', 'role', 'access', 'status', 'closeReason', 'reason'] as const) {
+  for (const key of ['taskId', 'sourceTaskId', 'engine', 'modelId', 'role', 'access', 'status', 'closeReason', 'reason', 'resumeMode', 'retaskMode'] as const) {
     const val = trimmedString(src[key]) ?? trimmedString(rec[key]);
     if (val) lines.push(`${key}: ${val}`);
   }
   const summary = singleTask ? trimmedString(singleTask.resultSummary) : trimmedString(rec.resultSummary);
   if (summary) lines.push(`resultSummary: ${compactValue(summary)}`);
-  for (const key of ['settled', 'timedOut', 'delivered', 'steered', 'cancelled', 'alreadyTerminal'] as const) {
+  for (const key of ['settled', 'timedOut', 'delivered', 'steered', 'cancelled', 'alreadyTerminal', 'alreadyActive', 'degraded'] as const) {
     const bVal = typeof rec[key] === 'boolean' ? rec[key] : singleTask && typeof singleTask[key] === 'boolean' ? singleTask[key] : undefined;
     if (typeof bVal === 'boolean') lines.push(`${key}: ${bVal}`);
   }

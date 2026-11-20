@@ -2,7 +2,7 @@
  * xagentStateMachine — 子任务状态机纯转换守卫与终态映射。
  */
 
-import type { XAgentCloseReason, XAgentParentSignal, XAgentTaskStatus } from './xagent';
+import type { XAgentCloseReason, XAgentParentSignal, XAgentTaskRecord, XAgentTaskStatus } from './xagent';
 
 export type XAgentTerminalStatus = 'completed' | 'failed' | 'cancelled' | 'timed_out';
 
@@ -25,6 +25,42 @@ export function isXAgentTerminalStatus(status: XAgentTaskStatus): boolean {
 
 export function isXAgentActiveStatus(status: XAgentTaskStatus): boolean {
   return !TERMINAL_STATUSES.has(status);
+}
+
+export function findActiveXAgentChildUser<T extends Pick<XAgentTaskRecord, 'id' | 'childSessionId' | 'status'>>(
+  tasks: readonly T[],
+  childSessionId: string,
+  excludeTaskId?: string,
+): T | undefined {
+  return tasks.find(
+    (task) => task.id !== excludeTaskId && task.childSessionId === childSessionId && isXAgentActiveStatus(task.status),
+  );
+}
+
+export function isXAgentRestartInterrupted(
+  task: Pick<XAgentTaskRecord, 'status' | 'closeReason' | 'interruptedByRestart'>,
+): boolean {
+  return task.status === 'failed' && task.closeReason === 'failed' && task.interruptedByRestart === true;
+}
+
+export function canResumeXAgentTask(
+  task: Pick<
+    XAgentTaskRecord,
+    | 'status'
+    | 'closeReason'
+    | 'interruptedByRestart'
+    | 'childSessionId'
+    | 'initialPrompt'
+    | 'parentClosedAt'
+    | 'supersededByTaskId'
+  >,
+): boolean {
+  return (
+    task.parentClosedAt === undefined &&
+    task.supersededByTaskId === undefined &&
+    isXAgentRestartInterrupted(task) &&
+    Boolean(task.childSessionId || task.initialPrompt?.trim())
+  );
 }
 
 export function canTransitionXAgentStatus(from: XAgentTaskStatus, to: XAgentTaskStatus): boolean {
