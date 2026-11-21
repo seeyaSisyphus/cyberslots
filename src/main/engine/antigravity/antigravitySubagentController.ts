@@ -636,11 +636,18 @@ export class AntigravitySubagentController {
     return this.settleCompletion(message, expectContinuation);
   }
 
-  /**
-   * 进程重签 / 异常退出：清定时器、归属与缓冲，但保留控制器可继续使用。
-   * 已绑定/未绑定卡按 `canceled` 收口（保留任务书与 transcriptIds），不伪造 completed。
-   */
+  /** 进程重签 / 异常退出：全部在途卡按取消收口，保留任务书与 transcriptIds。 */
   interrupt(): void {
+    this.settleAll('canceled');
+  }
+
+  /** 账号级终态失败：全部在途卡带同一原因按失败收口，迟到完成不得复活任务。 */
+  failAll(errorMessage: string): void {
+    this.settleAll('failed', errorMessage);
+  }
+
+  private settleAll(status: 'canceled' | 'failed', errorMessage?: string): void {
+    const failed = status === 'failed';
     this.clearBinding();
     this.clearSwarmReconcile();
     const snapshots = this.tailer.interruptAll();
@@ -650,16 +657,20 @@ export class AntigravitySubagentController {
     this.unboundAuxiliary.clear();
     this.revokeAllSwarmExtraWorking();
     this.resetTurnFlags();
-    const { active, unbound } = this.lifecycle.interrupt();
+    const { active, unbound } = this.lifecycle.interrupt({ rememberSettled: failed });
+    if (failed) {
+      for (const call of active) {
+        for (const childId of call.transcriptIds) this.rememberHandled(childId);
+      }
+    }
     this.buffered.clear();
-    // 占位用 terminated 快照收口；真实成员照旧 revoke（未真正跑起来的不得报完成）。
-    for (const call of [...active, ...unbound]) this.settlePlaceholder(call.callId, call.title, 'canceled');
+    for (const call of [...active, ...unbound]) this.settlePlaceholder(call.callId, call.title, status);
     let tracked = 0;
     for (const call of active) {
       for (const childId of call.tracked) {
         tracked += 1;
         this.host.background.revoke(childId);
-        this.settleBgDetail(childId, 'canceled');
+        this.settleBgDetail(childId, status);
       }
     }
     for (const call of [...active, ...unbound]) {
@@ -670,10 +681,14 @@ export class AntigravitySubagentController {
       this.host.upsertTool({
         toolCallId: call.callId,
         title: call.title,
-        status: 'canceled',
+        status,
         rawInput: call.rawInput,
+        ...(errorMessage !== undefined
+          ? { content: [{ type: 'content', content: { type: 'text', text: errorMessage } }] }
+          : {}),
       }, true, {
         background: false,
+        ...(errorMessage !== undefined ? { receipt: false, text: errorMessage } : {}),
         ...(tail.progress ? { progress: tail.progress } : {}),
         ...(call.transcriptIds.length > 0 || tail.model
           ? {
@@ -690,10 +705,10 @@ export class AntigravitySubagentController {
               },
             }
           : {}),
-      }, 'canceled', ownerTurnId);
+      }, status, ownerTurnId);
     }
-    this.cardKernel.submit({ kind: 'subagent.control', op: 'cancel-all', forceEmit: false });
-    log.warn('engine.antigravity', 'subagent dispatch interrupted', {
+    if (!failed) this.cardKernel.submit({ kind: 'subagent.control', op: 'cancel-all', forceEmit: false });
+    log.warn('engine.antigravity', failed ? 'subagent dispatch failed' : 'subagent dispatch interrupted', {
       active: active.length,
       unbound: unbound.length,
       tracked,

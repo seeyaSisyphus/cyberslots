@@ -1256,12 +1256,20 @@ export class AntigravityAdapter
     return classifyAntigravityTurnError(detail, this.quota);
   }
 
-  private cancelBackgroundWork(): void {
-    this.workflow.cancelAll('canceled', { broadcast: true });
-    this.subagents.interrupt();
+  private settleBackgroundWork(status: 'canceled' | 'failed', errorMessage?: string): void {
+    this.workflow.cancelAll(status, {
+      broadcast: true,
+      ...(errorMessage !== undefined ? { error: errorMessage } : {}),
+    });
+    if (status === 'failed') this.subagents.failAll(errorMessage ?? 'Antigravity turn failed');
+    else this.subagents.interrupt();
     if (this.background.hasPending()) this.background.rollback();
     else this.background.quietReset();
     this.bgCommands.clear();
+  }
+
+  private cancelBackgroundWork(): void {
+    this.settleBackgroundWork('canceled');
   }
 
   async cancel(): Promise<void> {
@@ -1615,6 +1623,9 @@ export class AntigravityAdapter
     const projected = this.transcriptWatcher.finishProjectedTurn();
     if (stopReason !== 'cancelled' && projected) {
       this.applyTurnSummaryUsage(projected);
+    }
+    if (stopReason === 'error' && this.turnError?.quotaExhausted === true) {
+      this.settleBackgroundWork('failed', this.turnError.message);
     }
     this.turnDriver.finishTurn(stopReason, opts);
     this.subagents.onTurnFinished(false);

@@ -448,6 +448,57 @@
 - **关键文件**：`src/main/engine/antigravity/antigravityWorkflow.ts`、`antigravityWorkflowLog.ts`、`antigravityWorkflowIO.ts`、`AntigravityAdapter.ts`、`antigravityTranscriptWatch.ts`、`antigravityAdapterTurnFlow.ts`、`src/main/engine/session/sessionPersistenceHelpers.ts`，以及三份新增测试与 `AntigravityAdapter.test.ts` 的 `run_workflow` 组。
 - **行为口诀**：**「ACP 开卡，任务日志补成员，子转录补账；完成通知才是终态，回执与重放都不许冒充结果」**。
 
+## 25. 额度耗尽时在途子代理与工作流的失败收口（2026-11-21）
+
+### 25.1 背景与判据
+
+用户附桌面截图报：agy 额度耗尽（`RESOURCE_EXHAUSTED (code 429): Individual quota reached`）后，5 路 `invoke_subagent` 只读审计子代理一直转圈，对话被晾着无法继续，**归档之后那几张卡还在转**；而子代理卡内看不到任何错误。
+
+现场取证（主进程日志 + 消息库 + ACP 日志 + brain 转录）：
+
+- 5 张子代理卡持久化为 `in_progress + background:true`，且 `content.subagent.ids` 为空 —— 连「单独停止」所需的原生子代理 id 都没有留下；
+- 5 份子代理 `transcript_full.jsonl` 在同一分钟内全部停更，末条既不是完成通知 `SYSTEM_MESSAGE`，也没有写入 429 文本；
+- 同一 ACP 日志里出现 9 个 executor 的 429：4 个与父回合的 4 张错误卡逐一同时，另 5 个与 5 路子代理停更吻合（ACP 日志不带子代理 UUID，不能逐卡绑定，但进程、数量与时刻吻合）；
+- 父回合已按 `error(antigravity-quota-exhausted)` 收尾，`backgroundPending` 却仍为 `true`；其后 4 个接续回合同样以 `backgroundPending:true` 结束；
+- 悬挂账进而把恢复路径堵住：手动换号被 `A turn or task is active in this conversation` 拒绝；归档只改了只读位，旧 slot 的 ACP 进程仍在跑。
+
+代码级根因：AGY 子代理状态机只有**两条**出口 —— 「收到子会话 `send_message` 完成通知即成功收卡」与「显式取消 / 权限重签 / 进程退出即取消收卡」。父回合额度失败走 `finishTurn('error')`，这条路径不碰子代理控制器，也不碰 workflow 协调器。于是子代理停在一个永远不会到达的完成通知上，卡与后台账本双双永挂。并发的 `run_workflow` run 同型：只有取消路径能收它。
+
+判据：**功能设计遗漏** —— 「账号级终态失败（额度耗尽 / 受限）必须把在途派生工作同批按失败结算」这条设计从未被写下来；成功出口与取消出口都有设计，失败出口漏了。
+
+### 25.2 改法
+
+收口口径与既有终态归属契约（契约 210：工具卡终态唯一真源在主进程消息库、视图层不得改判）与子代理执行态微标契约（契约 212：结束即清标）一致 —— 失败终态由**适配器当场结算**产生，卡片与后台账同批落地：
+
+- **① 统一出口（`AntigravityAdapter.ts`）** —— 新增 `settleBackgroundWork(status, errorMessage?)`：workflow `cancelAll(status, { broadcast, error })` → 子代理 `failAll` / `interrupt` → 后台账本 `rollback`（无在途则 `quietReset`）→ `bgCommands.clear()`；原 `cancelBackgroundWork()` 改为它的 `canceled` 分支，用户停止的既有行为不变。
+- **② 额度失败接线** —— `finishTurn` 在 `stopReason === 'error' && turnError?.quotaExhausted === true` 时，于 `turnDriver.finishTurn` **之前**调 `settleBackgroundWork('failed', turnError.message)`，让卡、后台账与 `turn.ended` 同一批落地。判据只认错误对象上的 `quotaExhausted` 标记，**不按错误文案正则**。
+- **③ 子代理失败收口（`antigravitySubagentController.ts`）** —— 抽出 `settleAll(status, errorMessage?)`，`interrupt()` 走 `canceled`、新增 `failAll(errorMessage)` 走 `failed`：卡面 `status:'failed'`、`content.background:false`、`content.receipt:false`、`content.text` 即引擎原始错误（任务书与 `transcriptIds` / `sessionFile` 保留）；占位用 terminated 快照收口、真实成员 `background.revoke`、swarm 明细 `settleBgDetail(status)`。`failed` 分支不再补发 `cancel-all` 内核信号（卡已逐张写终态）。
+- **④ 失败墓碑** —— lifecycle `interrupt({ rememberSettled })` 在失败时把 callId 记入 `settled`，控制器把每个成员 childId 记入 `handled`。迟到的完成通知命中墓碑即返回 `false`：不写卡、不触发父会话接续；同一 callId 的重复派发也被 `track()` 的 settled 判据挡掉。`canceled` **不加**墓碑 —— 进程重签后同 callId 仍可复用。
+- **⑤ 工作流同批** —— workflow 协调器的 `cancelAll` 本就接受 `failed`（进程退出 / 看门狗路径已在用，`antigravityWorkflow.ts` 无需改动），本轮把它接到额度失败同一口径：run 卡、成员与 workflow rail 一起按失败收口并带上原因。
+
+### 25.3 边界
+
+- 只覆盖「父回合以额度错误收尾」这一条：额度通知的识别仍由既有 `decidePromptStop` 的 quota 分支负责，未识别形态照旧记 `protocol-mismatch` 审计。
+- **归档与手动换号的阻塞是悬挂账的症状**：账清掉之后两者都不再被这套残留挡住；本轮**未改归档路径**，归档仍不主动收敛后台任务。
+- 非额度错误保持原语义：仍在跑的子代理继续登记后台、等引擎完成通知，不被连坐判死。
+
+### 25.4 验证
+
+- `AntigravityAdapter.continuation.test.ts` 新增「五个并发子代理遇到额度耗尽时全部失败收卡、显示原因并释放后台等待」：5 张卡全部 `failed` 且卡面正文含 `Individual quota reached`、`turn.ended` 不带 `backgroundPending`、`background.status` 收在 `reset(alive=0, pending=0)`；随后 60ms 写入的迟到完成通知既不把卡翻回 `completed`、也不新开回合（`turn.started` 恒为 2）。
+- `antigravitySubagentController.test.ts` 新增「failAll 将已绑定/未绑定卡按失败收卡，释放账本并拦截迟到完成与重复派发」：已绑定与未绑定两种形态都落 `failed + receipt:false + 原因`；账本归零（真实成员 `revoke`、占位 `settle`）；`complete()` 返回 `false`，重复 `dispatch` 不复活。
+- 同批新增「非额度错误不把仍在运行的子代理误判为失败」：上游终止错误下卡仍 `in_progress + background:true`、`alive=1`。
+- **能红自检**：改前先跑该组用例，5 张卡被迟到通知判成 `completed` 而失败，证明用例真能红；修复后复绿。
+- 定向 `npx vitest run` **6 文件 / 157 例全绿**（`antigravitySubagentController` / `antigravitySubagentLifecycle` / `AntigravityAdapter.continuation` / `AntigravityAdapter` / `antigravityPendingTtl` / `antigravityWorkflow`）；`npm run typecheck` 四段与 `npm run build` 通过；本对话 5 个文件 `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。
+
+### 25.5 存量会话处置（运维动作，不是产品修复）
+
+已归档会话 `统一双端文件变更文案` 的残留按「先核对归属、再让它自己收卡」处置：逐字比对命令行确认是 slot 隔离的 agy ACP 进程后终止该旧进程，走既有「进程退出 → `subagents.interrupt()`」路径收卡 —— 日志 `subagent dispatch interrupted { active: 5, tracked: 5 }`、`ACP process exited { code: 0 }`，消息库中 5 张卡转为 `canceled + background:false`。新代码上线后，同类场景应直接落 `failed` 并带 429 原因，不必再人工杀进程。
+
+### 25.6 关键文件与行为口诀
+
+- **关键文件**：`src/main/engine/antigravity/AntigravityAdapter.ts`（出口收口与额度接线）、`antigravitySubagentController.ts`（`settleAll` / `failAll` / 失败墓碑）、`antigravitySubagentLifecycle.ts`（`interrupt({ rememberSettled })`），以及两份测试的新增组；`antigravityWorkflow.ts` 只复用既有 `cancelAll` 失败态，未改代码。
+- **行为口诀**：**「成功等引擎通知，取消走进程退出，失败必须当场落地：账号级终态要连派生工作一起结清，迟到帧不许复活」**。
+
 ## 行为口诀
 
-**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**
+**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；额度失败要连座收卡，迟到帧不许复活；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**

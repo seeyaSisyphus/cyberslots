@@ -117,6 +117,75 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     }
   });
 
+  it('五个并发子代理遇到额度耗尽时全部失败收卡、显示原因并释放后台等待', async () => {
+    const children = Array.from({ length: 5 }, (_, index) =>
+      `10000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`);
+    const quota = 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h26m40s.';
+    const h = createAntigravityHarness({
+      adapter: { selfResumedQuietMs: 20 },
+      promptHandler: `
+        const children = ${JSON.stringify(children)};
+        for (const [index, childId] of children.entries()) {
+          const toolCallId = 'quota-task-' + index;
+          update({ sessionUpdate: 'tool_call', toolCallId, title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'audit-' + index, Role: 'Auditor ' + index, TypeName: 'research' } });
+          update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "' + childId + '"\\n}' } }] });
+        }
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ ' + ${JSON.stringify(quota)} + '\\n' } }), 15);
+        setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '<SYSTEM_MESSAGE>\\n[Message] sender=' + children[0] + ' content=late-success' } }), 60);
+      `,
+    });
+    cleanups.push(h.cleanup);
+    await h.adapter.start();
+    await h.adapter.prompt('并发派五个子代理');
+    const latestCard = (id: string) => of(h.events, 'tool.upsert').filter((event) => event.toolCallId === id).at(-1);
+
+    await waitFor(() => of(h.events, 'error').length === 1);
+
+    expect(of(h.events, 'error')[0]).toMatchObject({ code: 'antigravity-quota-exhausted', quotaExhausted: true });
+    for (let index = 0; index < children.length; index += 1) {
+      expect(latestCard(`quota-task-${index}`)).toMatchObject({
+        status: 'failed',
+        content: { background: false, receipt: false, taskPrompt: `audit-${index}` },
+      });
+      expect(latestCard(`quota-task-${index}`)?.content?.text).toContain('Individual quota reached');
+    }
+    expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error', quotaExhausted: true });
+    expect(of(h.events, 'turn.ended').at(-1)?.backgroundPending).not.toBe(true);
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(of(h.events, 'turn.started')).toHaveLength(2);
+    expect(latestCard('quota-task-0')).toMatchObject({ status: 'failed' });
+    expect(latestCard('quota-task-0')?.content?.text).not.toContain('late-success');
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 0, pending: 0 });
+  });
+
+  it('非额度错误不把仍在运行的子代理误判为失败', async () => {
+    const childId = '10000000-0000-4000-8000-000000000010';
+    const h = createAntigravityHarness({
+      adapter: { selfResumedQuietMs: 20 },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'other-error-task', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'audit', Role: 'Auditor', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'other-error-task', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\nAgent execution terminated due to error.\\n' } }), 15);
+      `,
+    });
+    cleanups.push(h.cleanup);
+    await h.adapter.start();
+    await h.adapter.prompt('派一个子代理');
+
+    await waitFor(() => of(h.events, 'error').length === 1);
+
+    expect(of(h.events, 'error')[0]).toMatchObject({ code: 'antigravity-upstream-terminated' });
+    expect(of(h.events, 'tool.upsert').filter((event) => event.toolCallId === 'other-error-task').at(-1)).toMatchObject({
+      status: 'in_progress',
+      content: { background: true },
+    });
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 1, pending: 0 });
+  });
+
   it('ACP 空回执通过原生转录绑定五个子会话，逐卡收结果且不生成重复工具卡', async () => {
     const children = Array.from({ length: 5 }, (_, index) =>
       `10000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`);

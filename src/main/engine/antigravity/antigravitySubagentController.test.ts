@@ -619,6 +619,62 @@ describe('AntigravitySubagentController', () => {
     });
   });
 
+  it('failAll 将已绑定/未绑定卡按失败收卡，释放账本并拦截迟到完成与重复派发', () => {
+    const h = createHost();
+    const first = childId(13);
+    const late = childId(14);
+    h.controller.dispatch(
+      { toolCallId: 'task-quota-bound', status: 'in_progress', rawOutput: [{ conversationId: first }] },
+      brief(13),
+      'in_progress',
+      'Auditor 13',
+    );
+    h.controller.dispatch(
+      { toolCallId: 'task-quota-unbound', status: 'completed' },
+      brief(14),
+      'in_progress',
+      'Auditor 14',
+    );
+
+    h.controller.failAll('RESOURCE_EXHAUSTED (code 429): Individual quota reached');
+
+    expect(h.cards.find((card) => card.update.toolCallId === 'task-quota-bound')).toMatchObject({
+      update: { toolCallId: 'task-quota-bound', status: 'failed', rawInput: brief(13) },
+      extra: {
+        background: false,
+        receipt: false,
+        text: 'RESOURCE_EXHAUSTED (code 429): Individual quota reached',
+        subagent: { transcriptIds: [first] },
+      },
+      forcedStatus: 'failed',
+    });
+    expect(h.cards.find((card) => card.update.toolCallId === 'task-quota-unbound')).toMatchObject({
+      update: { toolCallId: 'task-quota-unbound', status: 'failed' },
+      extra: { background: false, receipt: false, text: 'RESOURCE_EXHAUSTED (code 429): Individual quota reached' },
+      forcedStatus: 'failed',
+    });
+    expect(h.settleCalls).toEqual([{
+      key: 'call:task-quota-unbound',
+      title: 'Auditor 14',
+      onUnderflow: 'ignore',
+      expectContinuation: false,
+    }]);
+    expect(h.revokeCalls).toEqual([first]);
+    expect(h.aliveKeys()).toEqual([]);
+    expect(h.controller.hasPendingWork).toBe(false);
+
+    expect(h.controller.complete({ childId: first, text: 'late-success' })).toBe(false);
+    h.controller.dispatch(
+      { toolCallId: 'task-quota-bound', status: 'in_progress', rawOutput: [{ conversationId: late }] },
+      brief(15),
+      'in_progress',
+      'Auditor 15',
+    );
+    expect(h.controller.hasPendingWork).toBe(false);
+    expect(h.aliveKeys()).toEqual([]);
+    expect(h.cards.some((card) => card.update.status === 'completed' && card.extra?.text === 'late-success')).toBe(false);
+  });
+
   it('缓冲过期但 child 已绑定仍补结算', () => {
     vi.useFakeTimers();
     const h = createHost();

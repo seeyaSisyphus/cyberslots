@@ -239,8 +239,8 @@ export class AntigravitySubagentLifecycle {
     };
   }
 
-  /** 进程重签/异常退出：吐出待取消的卡并把归属账整体复位，允许后续重建。 */
-  interrupt(): AntigravitySubagentInterrupt {
+  /** 进程重签/异常退出/终态失败：吐出待结算的卡并复位归属账；失败调用留墓碑防止迟到帧复活。 */
+  interrupt(opts?: { rememberSettled?: boolean }): AntigravitySubagentInterrupt {
     const active = [...this.active.values()].map((call) => ({
       callId: call.callId,
       title: call.title,
@@ -256,6 +256,9 @@ export class AntigravitySubagentLifecycle {
       tracked: [],
     }));
     this.clear();
+    if (opts?.rememberSettled) {
+      for (const call of [...active, ...unbound]) this.remember(this.settled, call.callId);
+    }
     return { active, unbound };
   }
 
