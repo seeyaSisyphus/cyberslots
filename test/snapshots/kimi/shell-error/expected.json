@@ -11,10 +11,9 @@
     "plan.update",
     "usage.update",
     "tool.upsert",
-    "thinking.delta",
+    "text.delta",
     "permission.request",
     "permission.resolved",
-    "text.delta",
     "turn.ended"
   ],
   "events": [
@@ -41,9 +40,9 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=133>",
+      "text": "<text:length=34>",
       "turnId": 1,
-      "type": "thinking.delta"
+      "type": "text.delta"
     },
     {
       "isQuestion": false,
@@ -83,12 +82,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=186>",
-      "turnId": 1,
-      "type": "thinking.delta"
-    },
-    {
-      "text": "<text:length=318>",
+      "text": "<text:length=197>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -101,10 +95,10 @@
         "apiCalls": 2,
         "cachedInputTokens": 22400,
         "contextMax": 1048576,
-        "contextUsed": 21319,
-        "inputTokens": 42249,
-        "outputTokens": 208,
-        "totalTokens": 42457
+        "contextUsed": 21241,
+        "inputTokens": 42259,
+        "outputTokens": 114,
+        "totalTokens": 42373
       }
     },
     {
@@ -122,6 +116,12 @@
       "turnId": 1
     },
     {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=34>",
+      "turnId": 1
+    },
+    {
       "answeredOptionId": "approve",
       "isQuestion": false,
       "kind": "permission",
@@ -135,7 +135,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=318>",
+      "text": "<text:length=197>",
       "turnId": 1
     },
     {
@@ -155,21 +155,15 @@
       "turnId": 1
     },
     {
-      "kind": "thinking",
+      "kind": "text",
       "streaming": false,
-      "text": "<text:length=133>",
-      "turnId": 1
-    },
-    {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=186>",
+      "text": "<text:length=34>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=318>",
+      "text": "<text:length=197>",
       "turnId": 1
     },
     {
@@ -190,8 +184,8 @@
   ],
   "wire": {
     "http": {
-      "GET /api/v1/sessions/<sessionId>": 2,
-      "GET /api/v1/sessions/<sessionId>/goal": 2,
+      "GET /api/v1/sessions/<sessionId>": 1,
+      "GET /api/v1/sessions/<sessionId>/goal": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/interactions/<interactionId>": 1,
@@ -200,55 +194,53 @@
     },
     "recorded": {
       "items": {
-        "assistant_message": 2,
-        "reasoning": 4,
+        "assistant_message": 4,
+        "reasoning": 2,
         "tool_call": 2,
         "user_message": 1
       },
       "wsIn": {
         "agent": 3,
-        "event.session.work_changed": 4,
+        "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 174,
-        "item.ended": 5,
-        "item.started": 4,
+        "item.delta": 82,
+        "item.ended": 6,
+        "item.started": 3,
         "item.updated": 6,
-        "session.meta.updated": 1,
+        "session": 5,
         "task": 4,
         "task.list": 1,
         "todo": 1,
         "turn.ended": 1,
         "turn.started": 1,
         "turn.updated": 2,
-        "turns": 1,
-        "usage": 4
+        "turns": 1
       }
     },
     "replayed": {
       "items": {
-        "assistant_message": 2,
-        "reasoning": 4,
+        "assistant_message": 4,
+        "reasoning": 2,
         "tool_call": 2,
         "user_message": 1
       },
       "wsIn": {
         "agent": 3,
-        "event.session.work_changed": 4,
+        "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.ended": 5,
-        "item.started": 4,
+        "item.ended": 6,
+        "item.started": 3,
         "item.updated": 6,
-        "session.meta.updated": 1,
+        "session": 5,
         "task": 4,
         "task.list": 1,
         "todo": 1,
         "turn.ended": 1,
         "turn.started": 1,
         "turn.updated": 2,
-        "turns": 1,
-        "usage": 4
+        "turns": 1
       }
     }
   }

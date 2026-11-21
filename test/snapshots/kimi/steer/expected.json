@@ -50,12 +50,12 @@
       "type": "session.status"
     },
     {
-      "text": "<text:length=298>",
+      "text": "<text:length=8177>",
       "turnId": 2,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=4982>",
+      "text": "<text:length=5958>",
       "turnId": 2,
       "type": "text.delta"
     },
@@ -68,10 +68,10 @@
         "apiCalls": 1,
         "cachedInputTokens": 20864,
         "contextMax": 1048576,
-        "contextUsed": 21979,
-        "inputTokens": 21036,
-        "outputTokens": 943,
-        "totalTokens": 21979
+        "contextUsed": 23855,
+        "inputTokens": 21053,
+        "outputTokens": 2802,
+        "totalTokens": 23855
       }
     },
     {
@@ -89,7 +89,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=4982>",
+      "text": "<text:length=5958>",
       "turnId": 2
     },
     {
@@ -108,13 +108,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=298>",
+      "text": "<text:length=8177>",
       "turnId": 2
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=4982>",
+      "text": "<text:length=5958>",
       "turnId": 2
     },
     {
@@ -125,8 +125,8 @@
   ],
   "wire": {
     "http": {
-      "GET /api/v1/sessions/<sessionId>": 3,
-      "GET /api/v1/sessions/<sessionId>/goal": 3,
+      "GET /api/v1/sessions/<sessionId>": 1,
+      "GET /api/v1/sessions/<sessionId>/goal": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,
@@ -141,20 +141,19 @@
       },
       "wsIn": {
         "agent": 5,
-        "event.session.work_changed": 4,
+        "context": 4,
         "goal": 1,
-        "item.delta": 940,
+        "item.delta": 2799,
         "item.ended": 4,
         "item.removed": 1,
         "item.started": 3,
-        "session.meta.updated": 2,
+        "session": 6,
         "task.list": 1,
         "todo": 1,
         "turn.ended": 2,
         "turn.started": 2,
         "turn.updated": 2,
-        "turns": 1,
-        "usage": 4
+        "turns": 1
       }
     },
     "replayed": {
@@ -165,19 +164,18 @@
       },
       "wsIn": {
         "agent": 5,
-        "event.session.work_changed": 4,
+        "context": 4,
         "goal": 1,
         "item.ended": 4,
         "item.removed": 1,
         "item.started": 3,
-        "session.meta.updated": 2,
+        "session": 6,
         "task.list": 1,
         "todo": 1,
         "turn.ended": 2,
         "turn.started": 2,
         "turn.updated": 2,
-        "turns": 1,
-        "usage": 4
+        "turns": 1
       }
     }
   }

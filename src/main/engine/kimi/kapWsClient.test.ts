@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, KimiCatalogModel } from '@shared/types';
 import { TurnLifecycleKernel } from '../ir';
 import type { ConversationWsFrame, KapControlResponseFrame, KapFeedFrame } from './kapTranscriptTypes';
@@ -225,5 +225,126 @@ describe('KapWsClient (Conversation v1)', () => {
     legSock.emitFrame('open');
     legSock.emitFrame('message', JSON.stringify({ type: 'response', request_id: 'r1', code: 40930 }));
     await expect(legConnecting).rejects.toThrow(/2\.6\.0/);
+  });
+});
+
+describe('KapWsClient KAP 1.0 (2.7.0) 全局广播与 context 帧', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function makeKap10WsClient() {
+    const calls: string[] = [];
+    const usageFrames: Json[] = [];
+    const workChanged: Json[] = [];
+    const terminated: boolean[] = [];
+    const kernel = new TurnLifecycleKernel({
+      sessionId: 'kap10-ws-test',
+      engine: 'kimi',
+      emit: () => undefined,
+    });
+    const client = new KapWsClient(
+      {
+        emitFrame: (frame) => kernel.applyIntent(frame),
+        audit: () => undefined,
+        getServerHost: () => ({
+          ensure: async () => ({ origin: 'http://127.0.0.1:9', token: 't', gen: 1 }),
+          fetchServerMeta: async () => ({ serverVersion: '2.7.0', capabilities: {}, fetchedAt: Date.now() }),
+        }),
+        getSessionId: () => 'sess-1',
+        isDisposed: () => false,
+        api: async () => ({}),
+        feedWatchdog: () => undefined,
+        onControlResponse: () => undefined,
+        resetSubscriptions: () => undefined,
+        sendSubscriptions: () => undefined,
+        onInteractionFrame: () => undefined,
+        onConversationFrame: () => undefined,
+        onAgentFeedFrame: () => undefined,
+        onTaskFrame: () => undefined,
+        onTaskListFrame: () => undefined,
+        onWorkChanged: (p) => workChanged.push(p),
+        onUsageFrame: (frame) => usageFrames.push(frame),
+        onSessionTerminated: (archived) => terminated.push(archived),
+        onGenerationChanged: () => undefined,
+        onWsClosed: () => undefined,
+        refreshCatalog: async (force) => {
+          calls.push(`catalog:${String(force)}`);
+        },
+        refreshSkills: async () => {
+          calls.push('skills');
+        },
+        refreshStatus: async () => {
+          calls.push('status');
+        },
+        reconcileActivePrompt: async () => undefined,
+        getCurModel: () => 'deepseek/deepseek-flash',
+        getCatalogEntries: () => [],
+        emitModels: () => undefined,
+      },
+      () => new FakeWsSocket(),
+      { onTick: () => undefined },
+    );
+    return { client, calls, usageFrames, workChanged, terminated };
+  }
+
+  it('context 帧触发 onUsageFrame；invalidated(models/plugins) 并存去抖不互盖；config(warnings) 跳过刷新', async () => {
+    vi.useFakeTimers();
+    const h = makeKap10WsClient();
+
+    h.client.onWsMessage({
+      type: 'context',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      context_tokens: 512,
+      max_context_tokens: 8192,
+    });
+    expect(h.usageFrames).toHaveLength(1);
+
+    // invalidated 没有 session_id，且同一窗口内的 models 与 plugins 不能共享同一去抖键。
+    h.client.onWsMessage({ type: 'invalidated', kind: 'models' });
+    h.client.onWsMessage({ type: 'invalidated', kind: 'plugins' });
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(h.calls).toContain('catalog:true');
+    expect(h.calls).toContain('skills');
+    expect(h.client.globalDialectCensus.snapshot().frames.invalidated?.classification).toBe('handled');
+
+    h.calls.length = 0;
+    // config 带 warnings 时仅告警 telemetry，不触发全量刷新
+    h.client.onWsMessage({ type: 'config', config: {}, warnings: ['bad config'] });
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(h.calls).toEqual([]);
+
+    // config 无 warnings / changedFields 时全量刷新目录、skills 与 status
+    h.client.onWsMessage({ type: 'config', config: {} });
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(h.calls).toEqual(['catalog:true', 'skills', 'status']);
+  });
+
+  it('session 全局帧按 target 隔离、传递 work_changed 并在 archived/deleted 时终止', () => {
+    const h = makeKap10WsClient();
+
+    h.client.onWsMessage({
+      type: 'session',
+      change: 'updated',
+      session: { id: 'sess-other', archived: false, pending_interaction: 'approval' },
+    });
+    expect(h.workChanged).toHaveLength(0);
+    expect(h.terminated).toEqual([]);
+
+    h.client.onWsMessage({
+      type: 'session',
+      change: 'updated',
+      session: { id: 'sess-1', archived: false, pending_interaction: 'approval' },
+    });
+    expect(h.workChanged).toHaveLength(1);
+    expect(h.terminated).toEqual([]);
+
+    h.client.onWsMessage({
+      type: 'session',
+      change: 'archived',
+      session: { id: 'sess-1', archived: true },
+    });
+    expect(h.terminated).toEqual([true]);
   });
 });

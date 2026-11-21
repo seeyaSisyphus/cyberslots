@@ -674,9 +674,12 @@ async function sendFrames(server: FakeKapServer, frames: readonly Json[]): Promi
 async function waitForSecondStatus(
   server: FakeKapServer,
   sessionId: string,
-  scenario: ScenarioName,
+  httpResponses: readonly FakeKapRecordedHttp[],
 ): Promise<void> {
-  const minCount = scenario === 'resume' ? 3 : 2;
+  const minCount = httpResponses.filter(
+    (response) => response.method === 'GET' && response.path === `/api/v1/sessions/${sessionId}`,
+  ).length;
+  if (minCount <= 0) return;
   await waitUntil(
     () =>
       server.requests.filter(
@@ -842,7 +845,7 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
   // compact：第一段普通回合跑完后，调公开 compact()（KAP 的压缩接口）。
   if (scenario === 'compact') await withDeadline(rig.driver.compact(), 'compact');
   await rig.driver.settleChanges();
-  await waitForSecondStatus(server, data.sessionId, scenario);
+  await waitForSecondStatus(server, data.sessionId, data.httpResponses);
   await rig.driver.dispose();
   const report = rig.driver.finalize();
 

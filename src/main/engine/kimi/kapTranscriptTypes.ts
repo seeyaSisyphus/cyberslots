@@ -690,7 +690,7 @@ export type ConversationWsFrame =
 
 export interface KapAgentFeedFrame extends ConversationFrameCommon {
   type: 'agent';
-  status: 'idle' | 'running';
+  status: 'idle' | 'running' | 'ended';
   compacting: boolean;
   model?: string;
   thinking?: string;
@@ -701,7 +701,7 @@ export interface KapAgentFeedFrame extends ConversationFrameCommon {
 }
 
 export interface KapUsageFeedFrame extends ConversationFrameCommon {
-  type: 'usage';
+  type: 'usage' | 'context';
   context_tokens: number;
   max_context_tokens?: number;
 }

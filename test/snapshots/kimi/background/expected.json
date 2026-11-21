@@ -44,7 +44,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=131>",
+      "text": "<text:length=187>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -78,7 +78,7 @@
     },
     {
       "status": "completed",
-      "text": "<text:length=390>",
+      "text": "<text:length=405>",
       "toolKind": "execute",
       "toolName": "Bash",
       "turnId": 1,
@@ -98,7 +98,12 @@
       "type": "session.status"
     },
     {
-      "text": "<text:length=97>",
+      "text": "<text:length=729>",
+      "turnId": 2,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=72>",
       "turnId": 2,
       "type": "text.delta"
     },
@@ -111,10 +116,10 @@
         "apiCalls": 1,
         "cachedInputTokens": 21248,
         "contextMax": 1048576,
-        "contextUsed": 21573,
-        "inputTokens": 21541,
-        "outputTokens": 32,
-        "totalTokens": 21573
+        "contextUsed": 21766,
+        "inputTokens": 21578,
+        "outputTokens": 188,
+        "totalTokens": 21766
       }
     },
     {
@@ -130,10 +135,10 @@
         "apiCalls": 2,
         "cachedInputTokens": 22528,
         "contextMax": 1048576,
-        "contextUsed": 21573,
-        "inputTokens": 42377,
-        "outputTokens": 124,
-        "totalTokens": 42501
+        "contextUsed": 21766,
+        "inputTokens": 42398,
+        "outputTokens": 140,
+        "totalTokens": 42538
       }
     },
     {
@@ -145,7 +150,7 @@
     {
       "kind": "tool_call",
       "status": "completed",
-      "text": "<text:length=390>",
+      "text": "<text:length=405>",
       "toolKind": "execute",
       "toolName": "Bash",
       "turnId": 1
@@ -170,7 +175,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=97>",
+      "text": "<text:length=72>",
       "turnId": 2
     },
     {
@@ -188,7 +193,7 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=390>",
+      "detail": "<text:length=405>",
       "kind": "tool_call",
       "status": "completed",
       "toolKind": "execute",
@@ -198,7 +203,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=131>",
+      "text": "<text:length=187>",
       "turnId": 1
     },
     {
@@ -208,9 +213,15 @@
       "turnId": 1
     },
     {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=729>",
+      "turnId": 2
+    },
+    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=97>",
+      "text": "<text:length=72>",
       "turnId": 2
     },
     {
@@ -226,8 +237,8 @@
   ],
   "wire": {
     "http": {
-      "GET /api/v1/sessions/<sessionId>": 2,
-      "GET /api/v1/sessions/<sessionId>/goal": 2,
+      "GET /api/v1/sessions/<sessionId>": 1,
+      "GET /api/v1/sessions/<sessionId>/goal": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,
@@ -237,55 +248,53 @@
       "items": {
         "assistant_message": 4,
         "notification": 1,
-        "reasoning": 4,
+        "reasoning": 5,
         "tool_call": 2,
         "user_message": 1
       },
       "wsIn": {
         "agent": 5,
-        "event.session.work_changed": 7,
+        "context": 6,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 99,
+        "item.delta": 270,
         "item.ended": 8,
-        "item.started": 4,
+        "item.started": 5,
         "item.updated": 5,
-        "session.meta.updated": 1,
+        "session": 8,
         "task": 4,
         "task.list": 1,
         "todo": 1,
         "turn.ended": 2,
         "turn.started": 2,
         "turn.updated": 3,
-        "turns": 1,
-        "usage": 6
+        "turns": 1
       }
     },
     "replayed": {
       "items": {
         "assistant_message": 4,
         "notification": 1,
-        "reasoning": 4,
+        "reasoning": 5,
         "tool_call": 2,
         "user_message": 1
       },
       "wsIn": {
         "agent": 5,
-        "event.session.work_changed": 7,
+        "context": 6,
         "goal": 1,
         "interaction": 3,
         "item.ended": 8,
-        "item.started": 4,
+        "item.started": 5,
         "item.updated": 5,
-        "session.meta.updated": 1,
+        "session": 8,
         "task": 4,
         "task.list": 1,
         "todo": 1,
         "turn.ended": 2,
         "turn.started": 2,
         "turn.updated": 3,
-        "turns": 1,
-        "usage": 6
+        "turns": 1
       }
     }
   }

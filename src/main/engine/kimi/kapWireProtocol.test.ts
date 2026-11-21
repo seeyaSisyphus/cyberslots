@@ -16,6 +16,7 @@ import {
   isControlResponseFrame,
   isConversationFrame,
   isInteractionFrame,
+  isKap10Version,
   KAP_MIN_VERSION,
   nextWireGen,
   parseMajorMinor,
@@ -194,6 +195,7 @@ describe('帧守卫', () => {
 
     expect(isAgentFeedFrame({ type: 'agent' })).toBe(true);
     expect(isAgentFeedFrame({ type: 'usage' })).toBe(true);
+    expect(isAgentFeedFrame({ type: 'context' })).toBe(true);
     expect(isAgentFeedFrame({ type: 'goal' })).toBe(true);
     expect(isAgentFeedFrame({ type: 'todo' })).toBe(true);
     expect(isAgentFeedFrame({ type: 'turns' })).toBe(false);
@@ -254,5 +256,15 @@ describe('代次纯判定', () => {
         metaStartedAt: '2026-10-30T01:00:00.000Z',
       }),
     ).toBe(5);
+  });
+
+  it('isKap10Version：2.7.0+ 判定为 KAP 1.0，2.6.x / 缺失 / 非法均返回 false', () => {
+    expect(isKap10Version('2.7.0')).toBe(true);
+    expect(isKap10Version('2.7.1-canary')).toBe(true);
+    expect(isKap10Version('3.0.0')).toBe(true);
+    expect(isKap10Version('2.6.2')).toBe(false);
+    expect(isKap10Version('2.6.99')).toBe(false);
+    expect(isKap10Version(undefined)).toBe(false);
+    expect(isKap10Version('invalid')).toBe(false);
   });
 });

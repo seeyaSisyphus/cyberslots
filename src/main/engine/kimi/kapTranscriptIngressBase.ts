@@ -80,6 +80,7 @@ import type {
   ConversationTurn,
   ConversationTurnHeader,
   ConversationWsFrame,
+  KapAgentFeedFrame,
   KapFeedFrame,
 } from './kapTranscriptTypes';
 
@@ -282,6 +283,7 @@ export abstract class KapTranscriptIngressBase {
         return;
       }
       case 'usage':
+      case 'context':
         // 上下文水位由 adapter 的 onUsageFrame 专责归一（保留 branchSeedTokens 防清零逻辑）。
         return;
     }
@@ -309,6 +311,10 @@ export abstract class KapTranscriptIngressBase {
   turnFloorFor(agentId: string): number | undefined {
     const s = this.deps.store.stateOf(agentId);
     return s && s.seedMaxOrdinal >= 0 ? s.seedMaxOrdinal : undefined;
+  }
+
+  agentFeedOf(agentId: string): KapAgentFeedFrame | undefined {
+    return this.deps.store.stateOf(agentId)?.agentFeed;
   }
 
   knownAgents(): string[] {

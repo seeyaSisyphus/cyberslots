@@ -89,6 +89,9 @@ export const KAP_GLOBAL_EVENT_CATALOG = defineDialectCatalog({
     'event.plugin.changed': 'refreshes installed skills after plugin change',
     'event.session.archived': 'terminates session when engine archives it externally',
     'event.session.deleted': 'terminates session when engine deletes it externally',
+    invalidated: 'refreshes model catalog or installed skills on KAP 1.0 invalidation',
+    config: 'refreshes catalog, skills, and session status on KAP 1.0 config change/warning',
+    session: 'tracks session activity/pending interaction or external archive/delete in KAP 1.0',
   },
   ignored: {
     'event.workspace.created': 'workspace registry telemetry has no session effect',
@@ -97,6 +100,8 @@ export const KAP_GLOBAL_EVENT_CATALOG = defineDialectCatalog({
     'event.capability.changed': 'capability advertisement telemetry has no session effect',
     'event.config.warning': 'global config warning telemetry',
     'event.di.unit_changed': 'internal DI unit lifecycle telemetry',
+    workspace: 'KAP 1.0 workspace registry lifecycle telemetry has no session effect',
+    'event.host.changed': 'KAP 1.0 remote SSH host registry telemetry has no session effect',
   },
 });
 
@@ -118,6 +123,7 @@ export const KAP_WS_ENVELOPE_CATALOG = defineDialectCatalog({
     'transcript.ops': 'transcript delta batch (frame.upsert / turn.finish)',
     interaction: 'approval or question interaction request/resolution',
     usage: 'token usage and context window update',
+    context: 'KAP 1.0 token usage and context window update',
     goal: 'goal state snapshot',
     'goal.updated': 'goal state snapshot update',
     todo: 'todo/plan entry list update',
@@ -135,6 +141,13 @@ export const KAP_WS_ENVELOPE_CATALOG = defineDialectCatalog({
     'turn.updated': 'intermediate turn metadata update superseded by turn.ended',
     'item.removed': 'cancelled/removed transient conversation item marker',
     'session.meta.updated': 'session metadata refresh marker',
+    'event.session.created': 'session creation ack telemetry',
     'event.session.work_changed': 'work changed wakeup notification',
+    session: 'KAP 1.0 global session broadcast envelope',
+    workspace: 'KAP 1.0 workspace registry broadcast envelope',
+    invalidated: 'KAP 1.0 catalog/plugin invalidation broadcast envelope',
+    config: 'KAP 1.0 config change/warning broadcast envelope',
+    'event.capability.changed': 'capability advertisement broadcast envelope',
+    'event.host.changed': 'remote SSH host registry broadcast envelope',
   },
 });

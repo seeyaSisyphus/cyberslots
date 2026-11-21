@@ -537,7 +537,7 @@ export function decodeKimiWireEnvelope(
     return decodeInteractionWireFrame(msg, turnId);
   }
 
-  if (type === 'usage') {
+  if (type === 'usage' || type === 'context') {
     const p = asRecord(msg.payload) ?? msg;
     const used = numOf(p.context_tokens ?? p.contextTokens ?? p.used);
     const size = numOf(p.max_context_tokens ?? p.maxContextTokens ?? p.size);

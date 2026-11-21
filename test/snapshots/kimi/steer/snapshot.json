@@ -1,10 +1,10 @@
 {
   "description": "kimi steer: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "2.6.2",
+  "engineVersion": "2.7.0",
   "protocolGen": "kimi.kap.conv.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-11-17T00:21:55.851Z",
+  "recordedAt": "2026-11-20T02:26:51.047Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "kimi.kap.wire",
   "driverType": "adapter",

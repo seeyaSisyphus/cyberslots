@@ -39,4 +39,17 @@ describe('kimi dialect catalogs and wire classification', () => {
       { kind: 'parse-fail', engine: 'kimi', detail: 'invalid-kimi-wire-envelope' },
     ]);
   });
+
+  it('classifies KAP 1.0 (2.7.0) context, session, invalidated, config, and host telemetry cleanly', () => {
+    expect(KAP_GLOBAL_EVENT_CATALOG.isHandled('invalidated')).toBe(true);
+    expect(KAP_GLOBAL_EVENT_CATALOG.isHandled('config')).toBe(true);
+    expect(KAP_GLOBAL_EVENT_CATALOG.isHandled('session')).toBe(true);
+    expect(KAP_GLOBAL_EVENT_CATALOG.isIgnored('workspace')).toBe(true);
+    expect(KAP_GLOBAL_EVENT_CATALOG.isIgnored('event.host.changed')).toBe(true);
+
+    expect(KAP_WS_ENVELOPE_CATALOG.isHandled('context')).toBe(true);
+    for (const ignored of ['session', 'workspace', 'invalidated', 'config', 'event.capability.changed', 'event.host.changed']) {
+      expect(KAP_WS_ENVELOPE_CATALOG.isIgnored(ignored)).toBe(true);
+    }
+  });
 });

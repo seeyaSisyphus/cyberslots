@@ -21,6 +21,7 @@ import {
   KapRefreshDebouncer,
   type KapAuditSummary,
 } from './kapCommon';
+import { KAP_GLOBAL_EVENT_CATALOG } from './dialect';
 import { kapRecord, parseKapJsonRecord } from './dialect/wireParse';
 import { classifyKapWsFrame } from './kimiWireDecoder';
 import type { KapInteractionFrame } from './kapInteractionWire';
@@ -140,6 +141,10 @@ export class KapWsClient {
 
   clearGlobalRefresh(): void {
     this.globalRefresh.clear();
+  }
+
+  getServerVersion(): string | undefined {
+    return this.wire?.serverVersion ?? this.lastMeta?.serverVersion;
   }
 
   closeSocket(): void {
@@ -437,9 +442,13 @@ export class KapWsClient {
     if (this.host.isDisposed() || this.terminatedByEngine) return;
     const type = String(msg.type ?? '');
     const payload = (kapRecord(msg.payload) ?? {}) as Json;
-    if (type) {
+    const isGlobalTarget =
+      msg.session_id === KAP_GLOBAL_SESSION_ID ||
+      msg.session_id === '*' ||
+      (msg.session_id === undefined && type !== '' && KAP_GLOBAL_EVENT_CATALOG.classify(type) !== 'unknown');
+    if (type && !isGlobalTarget) {
       const wsIssues = classifyKapWsFrame(type, msg, 'ws', this.globalDialectCensus);
-      if (wsIssues.issues.length > 0 && msg.session_id !== KAP_GLOBAL_SESSION_ID && msg.session_id !== '*') {
+      if (wsIssues.issues.length > 0) {
         reportProtocolIssues(wsIssues.issues);
       }
     }
@@ -476,7 +485,7 @@ export class KapWsClient {
       this.upgradeWire();
       this.host.feedWatchdog();
       this.host.onAgentFeedFrame(msg);
-      if (msg.type === 'usage' && msg.session_id === this.host.getSessionId()) {
+      if ((msg.type === 'usage' || msg.type === 'context') && msg.session_id === this.host.getSessionId()) {
         this.host.onUsageFrame(msg);
       }
       return;
@@ -489,7 +498,7 @@ export class KapWsClient {
       this.host.onTaskListFrame(msg);
       return;
     }
-    if (msg.session_id === KAP_GLOBAL_SESSION_ID || msg.session_id === '*') {
+    if (isGlobalTarget) {
       this.onGlobalEvent(type, Object.keys(payload).length > 0 ? payload : msg);
       return;
     }
@@ -511,68 +520,103 @@ export class KapWsClient {
       return;
     }
     this.host.feedWatchdog();
-    if (type === 'usage') this.host.onUsageFrame(frame ?? p);
+    if (type === 'usage' || type === 'context') this.host.onUsageFrame(frame ?? p);
     else if (type === 'event.session.work_changed') this.host.onWorkChanged(p);
     else if (type === 'session.meta.updated') void this.host.refreshStatus().catch(() => undefined);
+  }
+
+  private scheduleModelCatalogRefresh(p: Json): void {
+    this.globalRefresh.schedule('event.model_catalog.changed', p, async (payload) => {
+      const prevModel = this.host.getCurModel();
+      await this.host.refreshCatalog(true).catch(() => undefined);
+      if (!this.host.getCurModel()) await this.host.refreshStatus();
+      else this.host.emitModels(this.host.getCurModel());
+      const retired = kapRecord(payload.retired_default);
+      const from = typeof retired?.from === 'string' ? retired.from : '';
+      if (from) {
+        await this.host.refreshStatus().catch(() => undefined);
+        const curModel = this.host.getCurModel();
+        const to = typeof retired?.to === 'string' ? retired.to : '';
+        const toLabel = this.host.getCatalogEntries().find((e) => e.model === to)?.displayName ?? to;
+        const fromLabel =
+          typeof retired?.from_display_name === 'string' && retired.from_display_name
+            ? retired.from_display_name
+            : from;
+        if (prevModel !== from && curModel !== from) return;
+        const followed = curModel !== from;
+        this.host.emitFrame({
+          kind: 'system.notice',
+          turnId: -1,
+          text: followed
+            ? L(
+                `模型 ${fromLabel}（${from}）已退役，当前会话已使用 ${toLabel}`,
+                `Model ${fromLabel} (${from}) is retired — this session now uses ${toLabel}`,
+              )
+            : L(
+                `当前模型 ${fromLabel}（${from}）将退役，建议迁移到 ${toLabel}`,
+                `Current model ${fromLabel} (${from}) is retiring — migrate to ${toLabel}`,
+              ),
+        });
+      }
+    });
+  }
+
+  private scheduleConfigRefresh(p: Json, fullRefresh = false): void {
+    const tagged = fullRefresh && !Array.isArray(p.changedFields) ? { ...p, fullRefresh: true } : p;
+    this.globalRefresh.schedule('event.config.changed', tagged, async (payload) => {
+      const full = payload.fullRefresh === true;
+      const rawFields = payload.changedFields;
+      const fields: string[] = Array.isArray(rawFields) ? rawFields.map(String) : [];
+      if (full || fields.includes('models') || fields.includes('providers')) {
+        await this.host.refreshCatalog(true).catch(() => undefined);
+      }
+      if (full || fields.some((f) => f === 'extraSkillDirs' || f === 'mergeAllAvailableSkills' || f === 'skills')) {
+        await this.host.refreshSkills().catch(() => undefined);
+      }
+      await this.host.refreshStatus();
+    });
+  }
+
+  private scheduleSkillsRefresh(): void {
+    this.globalRefresh.schedule('event.plugin.changed', {}, async () => {
+      await this.host.refreshSkills();
+    });
   }
 
   private onGlobalEvent(type: string, p: Json): void {
     if (this.host.isDisposed() || this.terminatedByEngine) return;
     reportProtocolIssues(classifyKapWsFrame(type, p, 'global', this.globalDialectCensus).issues);
     switch (type) {
-      case 'event.model_catalog.changed': {
-        this.globalRefresh.schedule(type, p, async (payload) => {
-          const prevModel = this.host.getCurModel();
-          await this.host.refreshCatalog(true).catch(() => undefined);
-          if (!this.host.getCurModel()) await this.host.refreshStatus();
-          else this.host.emitModels(this.host.getCurModel());
-          const retired = kapRecord(payload.retired_default);
-          const from = typeof retired?.from === 'string' ? retired.from : '';
-          if (from) {
-            await this.host.refreshStatus().catch(() => undefined);
-            const curModel = this.host.getCurModel();
-            const to = typeof retired?.to === 'string' ? retired.to : '';
-            const toLabel = this.host.getCatalogEntries().find((e) => e.model === to)?.displayName ?? to;
-            const fromLabel =
-              typeof retired?.from_display_name === 'string' && retired.from_display_name
-                ? retired.from_display_name
-                : from;
-            if (prevModel !== from && curModel !== from) return;
-            const followed = curModel !== from;
-            this.host.emitFrame({
-              kind: 'system.notice',
-              turnId: -1,
-              text: followed
-                ? L(
-                    `模型 ${fromLabel}（${from}）已退役，当前会话已使用 ${toLabel}`,
-                    `Model ${fromLabel} (${from}) is retired — this session now uses ${toLabel}`,
-                  )
-                : L(
-                    `当前模型 ${fromLabel}（${from}）将退役，建议迁移到 ${toLabel}`,
-                    `Current model ${fromLabel} (${from}) is retiring — migrate to ${toLabel}`,
-                  ),
-            });
-          }
-        });
+      case 'event.model_catalog.changed':
+        this.scheduleModelCatalogRefresh(p);
+        return;
+      case 'invalidated': {
+        const kind = typeof p.kind === 'string' ? p.kind : '';
+        if (kind === 'models') this.scheduleModelCatalogRefresh(p);
+        else if (kind === 'plugins') this.scheduleSkillsRefresh();
         return;
       }
-      case 'event.config.changed': {
-        this.globalRefresh.schedule(type, p, async (payload) => {
-          const fields = Array.isArray(payload.changedFields) ? payload.changedFields.map(String) : [];
-          if (fields.includes('models') || fields.includes('providers')) {
-            await this.host.refreshCatalog(true).catch(() => undefined);
-          }
-          if (fields.some((f) => f === 'extraSkillDirs' || f === 'mergeAllAvailableSkills' || f === 'skills')) {
-            await this.host.refreshSkills().catch(() => undefined);
-          }
-          await this.host.refreshStatus();
-        });
+      case 'event.config.changed':
+        this.scheduleConfigRefresh(p, false);
         return;
-      }
-      case 'event.plugin.changed': {
-        this.globalRefresh.schedule(type, p, async () => {
-          await this.host.refreshSkills();
-        });
+      case 'config':
+        if (Array.isArray(p.warnings) && !Array.isArray(p.changedFields)) return;
+        this.scheduleConfigRefresh(p, true);
+        return;
+      case 'event.plugin.changed':
+        this.scheduleSkillsRefresh();
+        return;
+      case 'session': {
+        const sess = kapRecord(p.session);
+        const target = sess?.id ?? p.sessionId ?? p.session_id;
+        if (target == null || String(target) !== this.host.getSessionId()) return;
+        const change = typeof p.change === 'string' ? p.change : '';
+        if (change === 'archived' || change === 'deleted' || (sess?.archived === true && change !== 'restored')) {
+          this.host.onSessionTerminated(change === 'archived' || sess?.archived === true);
+          return;
+        }
+        this.host.feedWatchdog();
+        if (sess) this.host.onWorkChanged(sess);
         return;
       }
       case 'event.session.archived':

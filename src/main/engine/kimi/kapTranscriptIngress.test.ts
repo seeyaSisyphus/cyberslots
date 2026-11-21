@@ -903,4 +903,41 @@ describe('KapTranscriptIngress turns.failed / resync / 纯函数', () => {
       buildKapInternalEvent('permission.resolved', { requestId: 'r1', optionId: 'approve' }),
     ).toEqual({ type: 'permission.resolved', requestId: 'r1', optionId: 'approve' });
   });
+
+  it('agentFeedOf 与 status=ended：保留 main/子 agent 状态并平滑收尾', () => {
+    const h = makeHarness();
+    h.ingress.onAgentFeedFrame({
+      type: 'agent',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: NOW,
+      status: 'running',
+      compacting: false,
+      model: 'deepseek/deepseek-flash',
+      permission_mode: 'auto',
+      plan_mode: true,
+      swarm_mode: true,
+      tower_mode: true,
+    });
+    expect(h.ingress.agentFeedOf('main')).toMatchObject({
+      swarm_mode: true,
+      tower_mode: true,
+      model: 'deepseek/deepseek-flash',
+    });
+
+    const endedFrame: KapAgentFeedFrame = {
+      type: 'agent',
+      session_id: 'sess-1',
+      agent_id: 'agent-0',
+      event_created_at: NOW,
+      status: 'ended',
+      compacting: false,
+      plan_mode: false,
+      swarm_mode: false,
+      tower_mode: false,
+    };
+    h.ingress.onAgentFeedFrame(endedFrame);
+    expect(h.ingress.agentFeedOf('agent-0')?.status).toBe('ended');
+    expect(h.events.some((e) => e.type === 'agent.status.updated')).toBe(true);
+  });
 });

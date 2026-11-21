@@ -93,6 +93,10 @@ export const ENGINE_DEFAULTS = Object.freeze({
       'decision',
       'option_ids',
       'state_reason',
+      'change',
+      'activity',
+      'last_turn_outcome',
+      'pending_interaction',
     ]),
   }),
   omp: Object.freeze({

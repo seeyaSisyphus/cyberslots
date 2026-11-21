@@ -647,7 +647,8 @@ export class FakeKapServer {
     if (
       method === 'POST' &&
       ((path.startsWith(`/api/v1/sessions/${this.sessionId}/prompts/`) && path.endsWith(':abort')) ||
-        path === `/api/v1/sessions/${this.sessionId}:abort`)
+        path === `/api/v1/sessions/${this.sessionId}:abort` ||
+        path === `/api/v1/sessions/${this.sessionId}:cancel`)
     ) {
       this.sendEnvelope(res, 200, 0, 'ok', {});
       return;

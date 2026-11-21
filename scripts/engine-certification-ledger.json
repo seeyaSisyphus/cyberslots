@@ -459,7 +459,7 @@
         "filesSha256": "3db52d8d301dc3be9d4ec1970fdbc51773e8bb5e7df08962b026b1f0705a771f"
       },
       "rollbackCompatible": false,
-      "evidenceStatus": "live"
+      "evidenceStatus": "superseded"
     },
     {
       "engine": "dsh",
@@ -596,6 +596,42 @@
         "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
         "dirty": true,
         "filesSha256": "b7a89f94bd1bab8550c5c8cd668b4a55052c95351c3d541d794e8168cd745432"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "kimi",
+      "version": "2.7.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "7020efa95a4ee091260a2115ca5bb2ddf3298e3358c473fc436dac6a4b51243b",
+      "recordedAt": "2026-11-20T02:26:51.047Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: KAP 1.0 (kimi 2.7.0) structural schema evolution verified across all 14 scenarios and live capability-probe: context replaces usage WS frame; session global broadcast replaces event.session.created/work_changed/session.meta.updated; invalidated/config replace legacy global events; GET /sessions/:id returns activity/pending_interaction/last_turn_outcome and omits agent_config/usage/main_turn_active; GET /goal removed (WS goal only); session cancel uses :cancel. Adapter preserves 2.6.2 compatibility; 0 unclassified frames. (basic-turn:55, edit:55, question:60, question-multi:55, cancel:64, approval:60, shell:55, shell-error:55, subagent:55, plan:55, resume:55, compact:55, background:55, steer:55)",
+        "accepted-review: All 14 candidate-eval scenarios passed replay drive=ok with 0 unclassified frames and 19/19 native capability coverage; structural BLOCKING diff downgraded via verified KAP 1.0 protocol audit and 2.6.2 rollback compatibility tests pass."
+      ],
+      "revision": {
+        "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
+        "dirty": true,
+        "filesSha256": "8a288d38379638805c1b216bac5dfb381389138e08d27afd26f490599df68998"
       },
       "rollbackCompatible": false,
       "evidenceStatus": "live",

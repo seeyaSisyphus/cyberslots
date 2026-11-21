@@ -112,6 +112,7 @@ export interface KapEventStreamHost {
   setLastMainEngineTurnId(id: number | undefined): void;
   getLastGoalStatus(): string | undefined;
   setLastGoalStatus(status: string | undefined): void;
+  setLastGoal?(goal: GoalInfo | null): void;
   syncGoalPoll(status: string): void;
   stopGoalPoll(): void;
   isTerminated(): boolean;
@@ -237,12 +238,14 @@ export class KapEventStream {
   emitGoal(raw: Json | null | undefined): void {
     if (!raw) {
       this.host.setLastGoalStatus(undefined);
+      this.host.setLastGoal?.(null);
       this.host.stopGoalPoll();
       this.kernel.applyIntent({ kind: 'goal.update', goal: null });
       return;
     }
     const goal: GoalInfo = mapGoalInfo(raw);
     this.host.setLastGoalStatus(goal.status);
+    this.host.setLastGoal?.(goal);
     this.host.syncGoalPoll(goal.status);
     this.kernel.applyIntent({ kind: 'goal.update', goal });
   }
@@ -415,11 +418,13 @@ export class KapEventStream {
   private applyGoalSnapshot(goal: GoalInfo | null): void {
     if (!goal) {
       this.host.setLastGoalStatus(undefined);
+      this.host.setLastGoal?.(null);
       this.host.stopGoalPoll();
       this.kernel.applyIntent({ kind: 'goal.update', goal: null });
       return;
     }
     this.host.setLastGoalStatus(goal.status);
+    this.host.setLastGoal?.(goal);
     this.host.syncGoalPoll(goal.status);
     this.kernel.applyIntent({ kind: 'goal.update', goal });
   }

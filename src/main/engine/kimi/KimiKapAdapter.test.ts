@@ -35,6 +35,10 @@ type AdapterInternals = {
   syncModeFromEngine(reported: { perm?: PermissionMode; plan?: boolean }): boolean;
   surfaceApproval(item: Json): void;
   terminatedByEngine?: boolean;
+  bgTurn?: { localTurn: number; startedAt: number };
+  active?: unknown;
+  reconcileActivePrompt?(): Promise<void>;
+  refreshStatus?(): Promise<void>;
 };
 
 type ApiCall = { method: string; path: string; body?: Json };
@@ -5132,5 +5136,138 @@ describe('子代理历史补种 / 公开面 parity（A-04 / A-02）', () => {
     adapter.answerPermission('q-no-other#0', 'opt-a');
     expect(responded).toHaveLength(1);
     await adapter.dispose();
+  });
+});
+
+describe('KimiKapAdapter KAP 1.0 (2.7.0) 协议演进与双代兼容', () => {
+  it('cancel()：2.7.0 走 :cancel、2.6.2 走 :abort、未知版本 404 回落 :cancel', async () => {
+    const h27 = makeWireAdapter('2.7.0');
+    h27.as.bgTurn = { localTurn: 1, startedAt: Date.now() };
+    await h27.adapter.cancel();
+    expect(h27.calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /sessions/sess-1:cancel']);
+    await h27.adapter.dispose();
+
+    const h26 = makeWireAdapter('2.6.2');
+    h26.as.bgTurn = { localTurn: 1, startedAt: Date.now() };
+    await h26.adapter.cancel();
+    expect(h26.calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /sessions/sess-1:abort']);
+    await h26.adapter.dispose();
+
+    const hFallback = makeAdapter();
+    hFallback.as.api = async (method, path, body) => {
+      hFallback.calls.push({ method, path, body });
+      if (path.endsWith(':abort')) {
+        throw new KapApiError(404, 'Not Found', method, path, 404);
+      }
+      return {};
+    };
+    hFallback.as.bgTurn = { localTurn: 1, startedAt: Date.now() };
+    await hFallback.adapter.cancel();
+    expect(hFallback.calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      'POST /sessions/sess-1:abort',
+      'POST /sessions/sess-1:cancel',
+    ]);
+    await hFallback.adapter.dispose();
+  });
+
+  it('reconcileActivePrompt()：识别 activity=idle/background 收尾，turn 与脱敏占位符保持等待', async () => {
+    for (const [activity, expectSettled] of [
+      ['idle', true],
+      ['background', true],
+      ['turn', false],
+      ['<text:length=4>', false],
+    ] as const) {
+      const { adapter, as } = makeAdapter();
+      let resolved = false;
+      const activePromise = new Promise<string>((resolve) => {
+        as.active = {
+          promptId: 'skill:my-skill',
+          localTurn: 1,
+          startedAt: Date.now(),
+          submitDone: true,
+          resolve: (r: string) => {
+            resolved = true;
+            resolve(r);
+          },
+        };
+      });
+      as.api = async () => ({ activity });
+      await as.reconcileActivePrompt?.();
+      expect(resolved, `activity=${activity}`).toBe(expectSettled);
+      await adapter.dispose();
+      await activePromise;
+    }
+  });
+
+  it('refreshStatus()：2.7.0 跳过 GET /goal 并用 main agent feed 保底 swarm/tower 状态', async () => {
+    const { adapter, as, calls, events } = makeWireAdapter('2.7.0');
+    as.onWsMessage({
+      type: 'agent',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: '2026-11-20T00:00:00.000Z',
+      status: 'running',
+      compacting: false,
+      model: 'deepseek/deepseek-flash',
+      permission_mode: 'auto',
+      plan_mode: true,
+      swarm_mode: true,
+      tower_mode: true,
+    });
+
+    as.api = async (method, path, body) => {
+      calls.push({ method, path, body });
+      if (method === 'GET' && path === '/sessions/sess-1') {
+        return { id: 'sess-1', activity: 'idle', pending_interaction: 'none' };
+      }
+      return {};
+    };
+    events.length = 0;
+
+    await as.refreshStatus?.();
+    expect(calls.some((c) => c.path.endsWith('/goal'))).toBe(false);
+    expect(events.filter((e) => e.type === 'swarm.update').at(-1)).toMatchObject({ active: true });
+    expect(events.filter((e) => e.type === 'tower.update').at(-1)).toMatchObject({ active: true });
+    await adapter.dispose();
+  });
+
+  it('setGoal()：2.7.0 跳过 GET /goal，改目标时基于缓存 lastGoal 先 cancel 再创建', async () => {
+    const { adapter, as, calls } = makeWireAdapter('2.7.0');
+    as.api = async (method, path, body) => {
+      calls.push({ method, path, body });
+      if (method === 'POST' && path === '/sessions/sess-1/prompts') {
+        return { prompt_id: 'p-goal-1' };
+      }
+      return {};
+    };
+    // 无缓存 goal → 直接建 goal（不发 cancel，不打 GET /goal），随后发 starter prompt
+    as.onWsMessage({
+      type: 'goal',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: '2026-11-20T00:00:00.000Z',
+      goal: {
+        id: 'g-1',
+        objective: 'old objective',
+        status: 'active',
+        turns_used: 1,
+        tokens_used: 10,
+        wall_clock_ms: 100,
+      },
+    });
+
+    const p1 = adapter.setGoal('new objective');
+    await new Promise((r) => setTimeout(r, 20));
+    const goalGetCalls = calls.filter((c) => c.method === 'GET' && c.path.endsWith('/goal'));
+    expect(goalGetCalls).toHaveLength(0);
+    const profilePosts = calls
+      .filter((c) => c.method === 'POST' && c.path.endsWith('/profile'))
+      .map((c) => c.body);
+    expect(profilePosts).toEqual([
+      { agent_config: { goal_control: 'cancel' } },
+      { agent_config: { goal_objective: 'new objective' } },
+    ]);
+    await adapter.dispose();
+    await p1;
   });
 });

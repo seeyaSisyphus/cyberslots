@@ -441,7 +441,7 @@ export function projectAgentFeed(
 
   if (next.status === 'running') {
     proj.idleGraceAt = undefined;
-  } else if (next.status === 'idle') {
+  } else if (next.status === 'idle' || next.status === 'ended') {
     if (ctx.hasNonUserLiveTurn(agentId)) proj.idleGraceAt = ctx.now() + IDLE_SETTLE_GRACE_MS;
   }
 }

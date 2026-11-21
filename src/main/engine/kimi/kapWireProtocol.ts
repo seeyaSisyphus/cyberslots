@@ -18,6 +18,8 @@ import type {
 import type { KapInteractionFrame } from './kapInteractionWire';
 /** 2.6.0 起 KAP 切入 Conversation v1；2.5.x 及更早版本明确不支持。 */
 export const KAP_MIN_VERSION = '2.6.0';
+/** 2.7.0 起服务端升级为 KAP 1.0.0（`:cancel`、WS `context`/`session`/`invalidated`/`config`、移除 `/goal`）。 */
+export const KAP_1_0_MIN_VERSION = '2.7.0';
 
 export type KapTransport = 'unknown' | 'v1' | 'unsupported';
 export type KapEventsWire = 'conversation';
@@ -72,6 +74,13 @@ export function isSupportedVersion(raw: string | undefined): boolean {
   const parts = parseVersionParts(raw);
   if (!parts) return false;
   return compareSemver(`${parts.major}.${parts.minor}.${parts.patch}`, KAP_MIN_VERSION) >= 0;
+}
+
+/** 2.7.0+ (KAP 1.0.0) 判别：启用 `session:cancel` 等 1.0 契约并跳过已移除的旧 REST `/goal`。 */
+export function isKap10Version(raw: string | undefined): boolean {
+  const parts = parseVersionParts(raw);
+  if (!parts) return false;
+  return compareSemver(`${parts.major}.${parts.minor}.${parts.patch}`, KAP_1_0_MIN_VERSION) >= 0;
 }
 /**
  * 纯函数 wire 选路（2.6.0+ Conversation v1）：
@@ -158,6 +167,7 @@ export const CONVERSATION_FRAME_TYPES: ReadonlySet<string> = new Set([
 export const AGENT_FEED_FRAME_TYPES: ReadonlySet<string> = new Set([
   'agent',
   'usage',
+  'context',
   'goal',
   'todo',
 ]);
