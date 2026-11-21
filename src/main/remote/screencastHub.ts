@@ -28,6 +28,7 @@ import type {
   RemoteScreencastSubscribeResult,
   RemoteToolActivity,
 } from '@shared/remote';
+import type { RemotePushFn, RemotePushToFn } from '@shared/remoteEventContracts';
 import type { BrowserPanelState, ComputerPanelState, RemoteInputAction } from '@shared/types';
 import type { SettingsStore } from '../config/settings';
 import type { BrowserService } from '../browser/BrowserService';
@@ -116,8 +117,8 @@ export interface ScreencastHubDeps {
   unlock: InputUnlockManager;
   browser?: BrowserService;
   computer?: ComputerService;
-  pushTo: (connId: string, method: string, params: unknown) => void;
-  pushAll: (method: string, params: unknown) => void;
+  pushTo: RemotePushToFn;
+  pushAll: RemotePushFn;
   /** 二进制帧单播（JPEG 原始字节；RemoteService 经腿 sendBinary → relay 原样转发）。 */
   pushBinaryTo: (connId: string, frame: RemoteScreencastFrame, jpeg: Buffer) => void;
   /** 会话远程事件可见性（非归档/非赛马；RemoteService metaOf + isRemoteEventVisible）。 */
@@ -128,6 +129,10 @@ export class ScreencastHub {
   private readonly streams = new Map<string, SessionStream>();
   /** acting 投影的上一份快照（边沿 diff 用）。 */
   private acting: Record<RemoteScreencastKind, ReadonlyMap<string, number>> = {
+    browser: new Map(),
+    computer: new Map(),
+  };
+  private readonly toolActivities: Record<RemoteScreencastKind, Map<string, RemoteToolActivity>> = {
     browser: new Map(),
     computer: new Map(),
   };
@@ -491,9 +496,8 @@ export class ScreencastHub {
     for (const sid of allKeys) {
       const was = prev.get(sid) ?? 0;
       const now = acting.get(sid) ?? 0;
-      if (was === now || !this.deps.isSessionVisible(sid)) continue;
       const summary = now > 0 ? state.actions.find((a) => a.sessionId === sid)?.summary : undefined;
-      const event: RemoteToolActivity = {
+      const activity: RemoteToolActivity = {
         sessionId: sid,
         kind,
         acting: now > 0,
@@ -501,7 +505,10 @@ export class ScreencastHub {
         ...(summary ? { summary } : {}),
         at: Date.now(),
       };
-      this.deps.pushAll('session.toolActivity', event);
+      if (now > 0) this.toolActivities[kind].set(sid, activity);
+      else this.toolActivities[kind].delete(sid);
+      if (was === now || !this.deps.isSessionVisible(sid)) continue;
+      this.deps.pushAll('session.toolActivity', activity);
     }
     // 必须快照拷贝：acting 是 ActingLedger 内部的活 Map（原地增删），持有引用会让
     // 下一次 diff 变成「自己比自己」——边沿事件永远不再触发（实测首条后全静默）。
@@ -515,6 +522,15 @@ export class ScreencastHub {
   /** 某会话当前是否有工具活动（LivePill 之外，手机端订阅前预查可用）。 */
   activityFor(sessionId: string): { browser: number; computer: number } {
     return { browser: this.acting.browser.get(sessionId) ?? 0, computer: this.acting.computer.get(sessionId) ?? 0 };
+  }
+
+  toolActivitiesFor(sessionId: string): RemoteToolActivity[] {
+    const activities: RemoteToolActivity[] = [];
+    for (const kind of ['browser', 'computer'] as const) {
+      const activity = this.toolActivities[kind].get(sessionId);
+      if (activity && activity.running > 0) activities.push({ ...activity });
+    }
+    return activities;
   }
 
   // ------------------------------------------------------------ 手动单帧

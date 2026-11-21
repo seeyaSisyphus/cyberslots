@@ -2695,6 +2695,37 @@
         "src/renderer/src/store/desktopEventProjector.ts",
         "mobile/src/components/SessionCard.tsx"
       ]
+    },
+    "638": {
+      "kind": "invariant",
+      "verify": [
+        "test/integration/remoteSyncFaults.test.ts",
+        "test/integration/remoteSyncProperty.test.ts",
+        "src/shared/remoteSync.test.ts",
+        "src/shared/remoteEventContracts.test.ts",
+        "mobile/src/store/syncRequestGate.test.ts"
+      ],
+      "owner": [
+        "src/shared/remoteSync.ts",
+        "src/shared/remoteEventContracts.ts",
+        "src/main/remote/remoteSyncVersions.ts",
+        "src/main/remote/remoteSessionResume.ts",
+        "src/main/remote/xagentRpc.ts",
+        "mobile/src/store/syncRequestGate.ts",
+        "mobile/src/store/remoteHostProjection.ts"
+      ]
+    },
+    "639": {
+      "kind": "process",
+      "verify": [
+        "scripts/rpc-wire-parity-guard.mjs",
+        "src/shared/remoteEventContracts.test.ts"
+      ],
+      "owner": [
+        "scripts/rpc-wire-parity-guard.mjs",
+        "src/shared/remoteEventContracts.ts",
+        "src/main/remote/remoteSessionResume.ts"
+      ]
     }
   }
 }

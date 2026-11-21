@@ -9,8 +9,9 @@ import {
   registerXAgentRpcTransport,
   resetMobileXAgentStore,
 } from './store/xagentRemoteActions';
+import { remoteSyncGate } from './store/syncRequestGate';
 import { useThemeStore, setStatusBarThemeColor, statusBarColorFor } from './theme';
-import { useT } from './i18n';
+import { useI18nStore, useT } from './i18n';
 import { useEnterLeave } from './hooks/useEnterLeave';
 import { useAutoUpdate } from './hooks/useAutoUpdate';
 import { BOOT_MARKS } from '@shared/bootTrace';
@@ -62,6 +63,11 @@ function parseHash(): Route {
 }
 
 export default function App(): JSX.Element {
+  const locale = useI18nStore((s) => s.locale);
+  useEffect(() => {
+    document.documentElement.lang = locale === 'en' ? 'en' : 'zh-CN';
+    document.title = 'CyberSlots Remote';
+  }, [locale]);
   const [moreOpen, setMoreOpen] = useState(false);
   const moreLastCloseRef = useRef(0);
 
@@ -112,9 +118,9 @@ export default function App(): JSX.Element {
     mark(BOOT_MARKS.mount);
     init();
     registerXAgentRpcTransport(client);
-    const offXAgent = client.onEvent((method, params) => {
+    const offXAgent = client.onEvent((method, params, sync) => {
       if (params && typeof params === 'object') {
-        handleXAgentRemoteEvent(method, params as Record<string, unknown>);
+        handleXAgentRemoteEvent(method, params as Record<string, unknown>, sync);
       }
     });
     const onHash = (): void => setRoute(parseHash());
@@ -160,6 +166,7 @@ export default function App(): JSX.Element {
       }
       return;
     }
+    remoteSyncGate.resetAll();
     resetMobileXAgentStore();
     if (route.page !== 'pair') {
       setRoute({ page: 'pair' });

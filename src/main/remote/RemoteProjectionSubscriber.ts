@@ -7,13 +7,14 @@
  *  - WebSocket 增量补丁清空字段一律写显式 `null`（防 BP-REMOTE-002 吞键）。
  */
 import { projectQueuedAttachments } from '@shared/mobileAttachmentPolicy';
-import { isRemoteEventVisible, type RemoteQueueConsumedItem, type RemoteQueuedItem } from '@shared/remote';
+import { isRemoteEventVisible, type RemoteQueueConsumedItem, type RemoteQueuedItem, type RemoteRaceUpdatedEvent } from '@shared/remote';
 import { toRemoteSelectionRefs } from '@shared/selectionChips';
 import type { AppSettings, QueuedMessage, SessionMeta } from '@shared/types';
 import type { DomainEventBus } from '../app/domainEventBus';
 import type { SettingsStore } from '../config/settings';
 import type { RemoteService } from './remoteService';
 import { toPublicSettings } from './settingsProjection';
+import { stripXAgentTaskPayloadsForRemote } from './xagentRpc';
 
 export interface RemoteProjectionSessionsPort {
   metaOf(sessionId: string): SessionMeta | undefined;
@@ -148,14 +149,17 @@ export function attachRemoteProjectionSubscriber(
     bus.on('race.updated', ({ raceId, event, wirePayload }) => {
       const remote = deps.getRemote();
       if (!remote) return;
-      remote.push('race.updated', wirePayload ?? { raceId, event });
+      const payload = wirePayload
+        ? { ...(wirePayload as Partial<RemoteRaceUpdatedEvent>), raceId }
+        : { raceId, event };
+      remote.push('race.updated', payload);
     }),
     bus.on('xagent.changed', ({ parentSessionId, tasks }) => {
       const remote = deps.getRemote();
       if (!remote) return;
       const meta = deps.sessions.metaOf(parentSessionId);
       if (meta && isRemoteEventVisible(meta)) {
-        remote.push('xagent.tasksChanged', { parentSessionId, tasks });
+        remote.push('xagent.tasksChanged', { parentSessionId, tasks: stripXAgentTaskPayloadsForRemote(tasks) });
         remote.markSessionUpdated(parentSessionId);
       }
     }),
@@ -164,7 +168,7 @@ export function attachRemoteProjectionSubscriber(
       if (!remote) return;
       const meta = deps.sessions.metaOf(parentSessionId);
       if (meta && isRemoteEventVisible(meta)) {
-        remote.push('xagent.askReturnReady', { parentSessionId, tasks });
+        remote.push('xagent.askReturnReady', { parentSessionId, tasks: stripXAgentTaskPayloadsForRemote(tasks) });
       }
     }),
     bus.on('notification.updated', ({ items }) => {

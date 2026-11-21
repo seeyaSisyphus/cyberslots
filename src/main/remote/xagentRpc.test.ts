@@ -13,6 +13,8 @@ import {
   countPendingXAgentAskReturns,
   dispatchXAgentRpc,
   sanitizeXAgentPublicPatch,
+  stripXAgentTaskPayloadsForRemote,
+  xagentDigestFields,
   xagentRuntimeFields,
   type XAgentRemotePort,
 } from './xagentRpc';
@@ -122,5 +124,92 @@ describe('xagentRpc', () => {
     expect(
       await dispatchXAgentRpc('xagent.dispatchReturn', { sessionId: 'p1' }, { xagent: undefined, requireSession: () => meta }),
     ).toEqual({ dispatched: false, count: 0, reason: 'unavailable' });
+  });
+
+  it('xagentDigestFields 区分宿主代理(host)与引擎后台(engineBgActive)并正确聚合 bgActive', () => {
+    const emptyPort = makePort([]);
+    const onlyHostLedger = xagentDigestFields(
+      emptyPort,
+      'p1',
+      [{ status: 'running', owner: 'host' }],
+      { alive: 0, pending: 0 },
+    );
+    expect(onlyHostLedger.engineBgActive).toBeFalsy();
+    expect(onlyHostLedger.xagentActive).toBe(false);
+    expect(onlyHostLedger.bgActive).toBeFalsy();
+
+    const engineLedger = xagentDigestFields(emptyPort, 'p1', [{ status: 'running', owner: 'engine' }], {
+      alive: 0,
+      pending: 0,
+    });
+    expect(engineLedger.engineBgActive).toBe(true);
+    expect(engineLedger.xagentActive).toBe(false);
+    expect(engineLedger.bgActive).toBe(true);
+
+    const aliveBg = xagentDigestFields(emptyPort, 'p1', [], { alive: 1, pending: 0 });
+    expect(aliveBg.engineBgActive).toBe(true);
+    expect(aliveBg.bgActive).toBe(true);
+
+    const runningXAgent = xagentDigestFields(makePort([makeTask('t-run', 'running')]), 'p1', [], {
+      alive: 0,
+      pending: 0,
+    });
+    expect(runningXAgent.engineBgActive).toBeFalsy();
+    expect(runningXAgent.xagentActive).toBe(true);
+    expect(runningXAgent.bgActive).toBe(true);
+  });
+
+  it('dispatchXAgentRpc 仅在读快照(xagent.tasks)打非权威 sync 戳，写命令(dispatchReturn)不打戳', async () => {
+    const port = makePort([makeTask('t1', 'completed')]);
+    const meta = { id: 'p1' } as SessionMeta;
+    const stampSync = vi.fn();
+    const ctx = { xagent: port, requireSession: vi.fn(() => meta) };
+    const rpcCtx = { connId: 'c1', deviceId: 'd1', stampSync };
+
+    await dispatchXAgentRpc('xagent.tasks', { sessionId: 'p1' }, ctx, rpcCtx);
+    expect(stampSync).toHaveBeenCalledTimes(1);
+    expect(stampSync).toHaveBeenCalledWith('xagent', 'p1', false);
+
+    stampSync.mockClear();
+    await dispatchXAgentRpc('xagent.dispatchReturn', { sessionId: 'p1' }, ctx, rpcCtx);
+    expect(stampSync).not.toHaveBeenCalled();
+  });
+
+  it('stripXAgentTaskPayloadsForRemote 与 xagent.tasks RPC 剥离 resultSummary 与 error，防 128KiB 投影爆帧', async () => {
+    const hugeSummary = 'SUM-HEAD-' + 's'.repeat(220_000) + '-SUM-TAIL';
+    const hugeError = 'ERR-LINE-1\n' + 'e'.repeat(5_000) + '\nERR-TAIL';
+    const richTask = makeTask('t-big', 'completed', {
+      resultSummary: hugeSummary,
+      error: hugeError,
+      returnedToParent: true,
+      closeReason: 'normal',
+      usage: { inputTokens: 12, outputTokens: 34 },
+    });
+    const stripped = stripXAgentTaskPayloadsForRemote([richTask]);
+    expect(stripped).toHaveLength(1);
+    expect(stripped[0]!.resultSummary).toBeUndefined();
+    expect(stripped[0]!.error).toBeUndefined();
+    expect('resultSummary' in stripped[0]!).toBe(false);
+    expect('error' in stripped[0]!).toBe(false);
+    expect(stripped[0]).toMatchObject({
+      taskId: 't-big',
+      status: 'completed',
+      returnedToParent: true,
+      closeReason: 'normal',
+      usage: { inputTokens: 12, outputTokens: 34 },
+    });
+
+    const ctx = {
+      xagent: makePort([richTask]),
+      requireSession: vi.fn(() => ({ id: 'p1' }) as SessionMeta),
+    };
+    const rpcRes = (await dispatchXAgentRpc('xagent.tasks', { sessionId: 'p1' }, ctx)) as {
+      tasks: XAgentTaskPublicView[];
+    };
+    expect(rpcRes.tasks).toHaveLength(1);
+    expect(rpcRes.tasks[0]!.resultSummary).toBeUndefined();
+    expect(rpcRes.tasks[0]!.error).toBeUndefined();
+    expect(JSON.stringify(rpcRes)).not.toContain('SUM-HEAD');
+    expect(JSON.stringify(rpcRes)).not.toContain('ERR-LINE-1');
   });
 });

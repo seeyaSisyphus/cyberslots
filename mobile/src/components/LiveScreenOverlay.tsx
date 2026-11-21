@@ -233,6 +233,8 @@ export function LiveScreenOverlay({
 
   useEffect(() => {
     let disposed = false;
+    /** 每次发起订阅自增：断线/切源后旧连接的在途响应（成功或失败）一律丢弃。 */
+    let subscribeGen = 0;
     setPhase('subscribing');
     setStreamState(null);
     lastFrameIdRef.current = 0;
@@ -244,26 +246,57 @@ export function LiveScreenOverlay({
         if (s.sessionId === sessionId) setStreamState(s);
       }
     });
-    // 断线重连后桌面已按 detachConn 清掉旧订阅：重走订阅恢复流（补帧秒显）。
-    const offRefresh = client.onRefresh(() => {
-      if (!disposed) setRetryNonce((n) => n + 1);
-    });
-    client
-      .call<RemoteScreencastSubscribeResult>('screencast.subscribe', { sessionId, kind: desired, binary: true }, 15_000)
-      .then((r) => {
+    /** 重发订阅（preserving 当前 desired / binary 协商，幂等 RPC，不需先 unsubscribe）。 */
+    const subscribe = (): void => {
+      if (disposed) return;
+      const gen = ++subscribeGen;
+      // 桌面 detachConn 会销毁旧流，重连后重建的 SessionStream 的 frameSeq 从 1
+      // 重数：不清零水线会把整条新流当「乱序旧帧」全部丢弃（1-RTT 恢复黑屏根因）。
+      lastFrameIdRef.current = 0;
+      client
+        .call<RemoteScreencastSubscribeResult>('screencast.subscribe', { sessionId, kind: desired, binary: true }, 15_000)
+        .then((r) => {
+          if (disposed || gen !== subscribeGen) return;
+          kindRef.current = r.activeKind;
+          setPhase('live');
+        })
+        .catch((err) => {
+          if (disposed || gen !== subscribeGen) return;
+          setPhase('failed');
+          setStreamState({ sessionId, paused: true, reason: 'error', message: err instanceof Error ? err.message : String(err) });
+        });
+    };
+    // 1-RTT 恢复（resume status = up-to-date / replayed）只 setState('ready') 而
+    // **不触发 onRefresh**，桌面又已按 detachConn 清掉旧订阅 —— 只靠 onRefresh
+    // 会让画面永久停在与新连接无关的旧订阅上。onState 的「进入 ready」与
+    // onRefresh 收敛到同一个微任务重订阅：authenticate 里两者在同一 tick 先后
+    // 触发（setState('ready') 再 emitRefresh），合并成一次，既不依赖事件顺序，
+    // 也不会对同一连接发两次 subscribe（重叠响应由 subscribeGen 丢弃）。
+    let recoverQueued = false;
+    const requestRecover = (): void => {
+      if (disposed || recoverQueued) return;
+      recoverQueued = true;
+      queueMicrotask(() => {
+        recoverQueued = false;
         if (disposed) return;
-        kindRef.current = r.activeKind;
-        setPhase('live');
-      })
-      .catch((err) => {
-        if (disposed) return;
-        setPhase('failed');
-        setStreamState({ sessionId, paused: true, reason: 'error', message: err instanceof Error ? err.message : String(err) });
+        setPhase('subscribing');
+        subscribe();
       });
+    };
+    const offRefresh = client.onRefresh(requestRecover);
+    let prevState = client.state;
+    const offState = client.onState((next) => {
+      const prev = prevState;
+      prevState = next;
+      // 只在「非 ready → ready」的边沿恢复；ready 期间的重连/认证中态不动订阅。
+      if (prev !== 'ready' && next === 'ready') requestRecover();
+    });
+    subscribe();
     return () => {
       disposed = true;
       off();
       offRefresh();
+      offState();
       // 二进制帧 blob URL 全量回收（防泄漏进会话页）。
       for (const u of [...layerBlobRef.current, ...pendingRevokeRef.current]) {
         if (u) URL.revokeObjectURL(u);

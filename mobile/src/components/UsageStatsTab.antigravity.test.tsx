@@ -668,26 +668,38 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
         },
       ],
     };
+    let currentRpcPool: AntigravityAccountPoolSnapshot = initialPool;
     vi.spyOn(client, 'call').mockImplementation(async (method) => {
       if (method === 'usage.stats') return EMPTY_STATS;
       if (method === 'usage.providerQuota') return [];
       if (method === 'usage.ompQuota') return { ok: false, accounts: [], queriedAt: NOW };
-      if (method === 'antigravity.accounts') return initialPool;
+      if (method === 'antigravity.accounts') return currentRpcPool;
       return null;
     });
     await renderTab();
     expect(host.textContent).toContain('old-host@example.com');
     expect(host.textContent).toContain('42%');
 
-    // 解绑设备：存活组件应立即清空旧主机快照
+    // 解绑设备：存活组件应立即清空旧主机快照与设置
+    currentRpcPool = { poolId: 'host-b', revision: 0, activeSlot: 1, queriedAt: NOW, multiAccountSupported: true, accounts: [] };
     await act(async () => {
       useRemoteStore.getState().unpair();
       await Promise.resolve();
     });
+    expect(useRemoteStore.getState().settings).toBeNull();
     expect(host.textContent).not.toContain('old-host@example.com');
     expect(host.textContent).not.toContain('42%');
 
-    // 重新连接新主机后，存活组件无需重挂仍能实时收到 antigravity.accountsUpdated 推送
+    // 重新连接新主机后（新主机下发 settings + accountsUpdated），存活组件无需重挂仍能实时收到新池推送
+    await act(async () => {
+      useRemoteStore.getState().handleEvent('settings.updated', {
+        language: 'zh',
+        displayCurrency: 'usd',
+        cnyRate: 7.2,
+        engineOrder: ['antigravity', 'omp'],
+      });
+      await Promise.resolve();
+    });
     await act(async () => {
       useRemoteStore.getState().handleEvent('antigravity.accountsUpdated', {
         poolId: 'host-b',

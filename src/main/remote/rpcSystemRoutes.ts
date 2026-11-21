@@ -21,10 +21,19 @@ export interface RpcSystemRouteHost {
 
 export function createSystemRoutes(host: RpcSystemRouteHost): RpcRouteTable {
   return defineRpcRoutes({
-    'settings.getPublic': () => host.publicSettings(),
-    [SUBAGENT_APPLY_RPC]: () => host.subagentApplyStatus(),
+    'settings.getPublic': (_params, ctx) => {
+      ctx?.stampSync?.('settings', '*', true);
+      return host.publicSettings();
+    },
+    [SUBAGENT_APPLY_RPC]: (_params, ctx) => {
+      ctx?.stampSync?.('subagentApply', '*', true);
+      return host.subagentApplyStatus();
+    },
     'settings.update': (params) => host.updateSettings(params),
-    'notification.list': () => host.deps.notifications.list(),
+    'notification.list': (_params, ctx) => {
+      ctx?.stampSync?.('notifications', '*', true);
+      return host.deps.notifications.list();
+    },
     'push.config': () => deviceHandlers.pushConfig(host.deviceHost()),
     'push.status': (_params, ctx) => deviceHandlers.pushStatus(host.deviceHost(), ctx),
     'push.list': () => deviceHandlers.pushList(host.deviceHost()),
@@ -32,7 +41,10 @@ export function createSystemRoutes(host: RpcSystemRouteHost): RpcRouteTable {
     'push.register': (params, ctx) => deviceHandlers.pushRegister(host.deviceHost(), params, ctx),
     'push.unregister': (_params, ctx) => deviceHandlers.pushUnregister(host.deviceHost(), ctx),
     'push.test': (_params, ctx) => deviceHandlers.pushTest(host.deviceHost(), ctx),
-    'approval.list': () => host.deps.tracker.list(),
+    'approval.list': (_params, ctx) => {
+      ctx?.stampSync?.('approvals', '*', true);
+      return host.deps.tracker.list();
+    },
     'stt.getTencentSignedUrl': () => deviceHandlers.sttGetTencentSignedUrl(host.deviceHost()),
     'stt.getVertexToken': () => deviceHandlers.sttGetVertexToken(host.deviceHost()),
     'device.ping': (_params, ctx) => {
@@ -63,6 +75,7 @@ export function createSystemRoutes(host: RpcSystemRouteHost): RpcRouteTable {
     'screencast.subscribe': (params, ctx) => deviceHandlers.screencastSubscribe(host.deviceHost(), params, ctx),
     'screencast.unsubscribe': (params, ctx) => deviceHandlers.screencastUnsubscribe(host.deviceHost(), params, ctx),
     'screencast.snapshot': (params) => deviceHandlers.screencastSnapshot(host.deviceHost(), params),
+    'screencast.activity': (params, ctx) => deviceHandlers.screencastActivity(host.deviceHost(), params, ctx),
     'screencast.input': (params, ctx) => deviceHandlers.screencastInput(host.deviceHost(), params, ctx),
     'screencast.unlockInput': (params, ctx) => deviceHandlers.screencastUnlockInput(host.deviceHost(), params, ctx),
     'screencast.stat': (params) => deviceHandlers.screencastStat(host.deviceHost(), params),

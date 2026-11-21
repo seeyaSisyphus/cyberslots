@@ -58,6 +58,33 @@ export function applyToolActivityEvent(curMap: ToolActivityMap, payload: unknown
   return { ...curMap, [sid]: { ...cur, [a.kind]: merged } };
 }
 
+/**
+ * Reconciles a session's authoritative tool-activity snapshot (from `screencast.activity` RPC).
+ * When a kind is present, updates it; when absent, marks/clears any stale `acting: true` entry.
+ */
+export function reconcileToolActivitiesSnapshot(
+  curMap: ToolActivityMap,
+  sessionId: string,
+  activities: readonly RemoteToolActivity[],
+): ToolActivityMap {
+  if (!sessionId) return curMap;
+  const byKind: { browser?: RemoteToolActivity; computer?: RemoteToolActivity } = {};
+  for (const act of activities) {
+    if (!act || act.sessionId !== sessionId) continue;
+    if (act.kind === 'browser' || act.kind === 'computer') {
+      byKind[act.kind] = act;
+    }
+  }
+  const hasAny = Boolean(byKind.browser || byKind.computer);
+  if (!hasAny) {
+    if (!(sessionId in curMap)) return curMap;
+    const next = { ...curMap };
+    delete next[sessionId];
+    return next;
+  }
+  return { ...curMap, [sessionId]: byKind };
+}
+
 export function applyTaskProgressEvent(
   curMap: TaskProgressMap,
   payload: unknown,

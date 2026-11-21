@@ -172,24 +172,73 @@ function TermView({
       else term.write(p.data);
     });
 
-    const openCall = readOnly
-      ? client.call<RemoteTerminalOpenResult>('terminal.attach', { sessionId, terminalId }, 15_000)
-      : client.call<RemoteTerminalOpenResult>('terminal.open', { sessionId, cols: term.cols, rows: term.rows }, 15_000);
-    void openCall
-      .then((r) => {
-        if (disposed) return;
-        if (r.replay) term.write(r.replay);
-        opening = false;
-        if (pendingOut.length > 0) {
-          term.write(pendingOut.join(''));
-          pendingOut.length = 0;
-        }
-      })
-      .catch((err) => {
-        if (disposed) return;
-        opening = false;
-        term.write(`\r\n\x1b[31m${translate('termUnavailable', { err: err instanceof Error ? err.message : String(err) })}\x1b[0m\r\n`);
+    /** 每次发起 open/attach 自增：重连后旧连接的在途响应不得覆盖新一次恢复。 */
+    let openGen = 0;
+    /** ready 代际 / 已恢复代际：同一条连接内 onRefresh 不重复重放全量历史。 */
+    let readyEpoch = 0;
+    let recoveredEpoch = -1;
+    /** 建立/重建输出通道。recover=true 时先清屏再写 replay：桌面端回放缓存是
+     *  全量历史，直接追加会与本地已有缓冲重复；断线期间丢失的尾部也只有 replay 能补回。 */
+    const openNow = (recover: boolean): void => {
+      const gen = ++openGen;
+      opening = true;
+      recoveredEpoch = readyEpoch;
+      if (recover) {
+        // 排队中的输出必早于本次 open/attach 的 replay 快照（同一 ws 上响应先于
+        // 快照之后的推送），已包含在 replay 里 —— 清掉，避免重放后再刷一遍。
+        pendingOut.length = 0;
+      }
+      const openCall = readOnly
+        ? client.call<RemoteTerminalOpenResult>('terminal.attach', { sessionId, terminalId }, 15_000)
+        : client.call<RemoteTerminalOpenResult>('terminal.open', { sessionId, cols: term.cols, rows: term.rows }, 15_000);
+      void openCall
+        .then((r) => {
+          if (disposed || gen !== openGen) return;
+          if (recover) term.reset();
+          if (r.replay) term.write(r.replay);
+          opening = false;
+          if (pendingOut.length > 0) {
+            term.write(pendingOut.join(''));
+            pendingOut.length = 0;
+          }
+        })
+        .catch((err) => {
+          if (disposed || gen !== openGen) return;
+          opening = false;
+          // 恢复失败：允许后续 onRefresh / 下一次 ready 边沿再试。
+          recoveredEpoch = -1;
+          term.write(`\r\n\x1b[31m${translate('termUnavailable', { err: err instanceof Error ? err.message : String(err) })}\x1b[0m\r\n`);
+        });
+    };
+
+    // 1-RTT 恢复（resume status = up-to-date / replayed）只 setState('ready') 而
+    // **不触发 onRefresh**：桌面端断线期丢弃终端输出，不重新 open/attach 就永远
+    // 收不到尾部输出与 replay。onState 的「非 ready → ready」边沿与 onRefresh
+    // 收敛到同一个微任务：authenticate 里两者同 tick 先后触发，只重开一次，
+    // 不会把 replay 写两遍或重复 attach。
+    let recoverQueued = false;
+    const requestRecover = (): void => {
+      if (disposed || recoverQueued) return;
+      // 本代连接已恢复过（且未失败）→ onRefresh（如回前台存活连接）不再重放。
+      if (recoveredEpoch === readyEpoch) return;
+      recoverQueued = true;
+      queueMicrotask(() => {
+        recoverQueued = false;
+        if (!disposed && recoveredEpoch !== readyEpoch) openNow(true);
       });
+    };
+    const offRefresh = client.onRefresh(requestRecover);
+    let prevState = client.state;
+    const offState = client.onState((next) => {
+      const prev = prevState;
+      prevState = next;
+      if (prev !== 'ready' && next === 'ready') {
+        readyEpoch += 1;
+        requestRecover();
+      }
+    });
+
+    openNow(false);
 
     // 键入 → 120ms 攒批上行（只读视图不建此通道）。
     let pendingIn = '';
@@ -232,6 +281,8 @@ function TermView({
       if (!readOnly) sendRef.current = undefined;
       termRef.current = null;
       offEvent();
+      offRefresh();
+      offState();
       dataSub?.dispose();
       ro.disconnect();
       if (flushTimer != null) window.clearTimeout(flushTimer);

@@ -21,7 +21,7 @@ import { USER_IMAGE_RETURN_MAX_BYTES } from './attachmentStore';
 import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
 import { toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
 import { readMessageStampForRemote } from './sessionRuntimeMirror';
-import { SCOPE, requireRemoteSession, requireRemoteSessionOrSidechatAllowArchived, str, type RpcDeps, msgLang, messageBodyOf } from './rpcShared';
+import { SCOPE, requireRemoteSession, requireRemoteSessionOrSidechatAllowArchived, str, type RpcCtx, type RpcDeps, msgLang, messageBodyOf } from './rpcShared';
 
 /** 运行时目录/思考档位补水合判定已统一收口到 EngineManifest（hydratesRemoteCatalog / hydratesThinkingFallback）。 */
 
@@ -32,7 +32,8 @@ export interface RpcSessionReadHost {
   hydrateEngineCatalog(meta: SessionMeta): Promise<void>;
 }
 
-export function sessionList(host: RpcSessionReadHost): SessionSummary[] {
+export function sessionList(host: RpcSessionReadHost, ctx?: RpcCtx): SessionSummary[] {
+  ctx?.stampSync?.('sessions', '*', true);
   const metas = host.deps.sessions.list();
   return metas.filter(isRemoteVisible).map((m) => toSessionSummary(m));
 }
@@ -78,10 +79,18 @@ export async function sessionSearch(host: RpcSessionReadHost, params: Record<str
 /** session.digests — 手机首页卡片批量摘要（上下文占用/todo 进度/当前行）。
  *  只读投影：消息经 getMessages 尾扫、usage 取 RemoteService runtime 缓存；
  *  mtime 签名命中缓存时零磁盘读取。 */
-export function sessionDigests(host: RpcSessionReadHost): SessionDigest[] {
+export function sessionDigests(host: RpcSessionReadHost, params: Record<string, unknown> = {}, ctx?: RpcCtx): SessionDigest[] {
+  if (params.sessionIds !== undefined && !Array.isArray(params.sessionIds)) {
+    throw new RemoteError(-32602, 'invalid_params: sessionIds');
+  }
+  const sessionIds = Array.isArray(params.sessionIds)
+    ? new Set(params.sessionIds.filter((x): x is string => typeof x === 'string' && !!x))
+    : undefined;
+  const scopeKey = sessionIds ? [...sessionIds].sort().join(',') || '(empty)' : '*';
+  ctx?.stampSync?.('digests', scopeKey, !sessionIds);
   const out: SessionDigest[] = [];
   for (const meta of host.deps.sessions.list()) {
-    if (!isRemoteVisible(meta)) continue;
+    if (!isRemoteVisible(meta) || (sessionIds && !sessionIds.has(meta.id))) continue;
     const stamp = readMessageStampForRemote(host.deps.sessions, meta.id) ?? `${meta.updatedAt}`;
     const hit = host.digestCache.get(meta.id);
     // runtime 投影（usage / bg）与磁盘缓存解耦，两条路径都要用 → 统一现取一次。
@@ -103,7 +112,7 @@ export function sessionDigests(host: RpcSessionReadHost): SessionDigest[] {
       ...digest,
       usage: runtime.usage && runtime.usage.size > 0 ? { used: runtime.usage.used, size: runtime.usage.size } : undefined,
       bg: runtime.bg,
-      ...xagentDigestFields(host.deps.xagent, meta.id, runtime.backgroundTasks),
+      ...xagentDigestFields(host.deps.xagent, meta.id, runtime.backgroundTasks, runtime.bg),
     };
     out.push(digest);
   }

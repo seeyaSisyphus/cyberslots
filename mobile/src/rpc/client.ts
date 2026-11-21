@@ -7,7 +7,7 @@
  *  - 关闭码 4001/4004/4029 只触发重连，绝不清 token（仅 auth RPC 的 4001 才清）
  */
 
-import type { AuthResult, Envelope, RemoteScreencastFrame } from './protocol';
+import type { AuthResult, Envelope, RemoteScreencastFrame, RemoteSyncEnvelopeMeta } from './protocol';
 import type { RemoteResumeCursor, RemoteVisibilityResult } from '@shared/remote';
 import { REMOTE_PROTOCOL_VERSION } from './protocol';
 import { parseScreencastBinary } from './screencastBinary';
@@ -401,12 +401,28 @@ interface Listeners {
   refresh: Set<() => void>;
   replaced: Set<() => void>;
   revoked: Set<() => void>;
-  event: Set<(method: string, params: unknown) => void>;
+  event: Set<(method: string, params: unknown, sync?: RemoteSyncEnvelopeMeta) => void>;
   latency: Set<(ms: number | null) => void>;
   /** auth 成功响应携带的桌面中继候选列表（多归地址切换数据源）。 */
   relays: Set<(relays: string[]) => void>;
   /** 回前台探活判死通知（用于联动 RelayFailover，避免 probe-dead 绕过 onLost 被 12s 预算扣留）。 */
   probeDead: Set<() => void>;
+}
+
+const rpcResponseSyncMap = new WeakMap<Promise<unknown>, RemoteSyncEnvelopeMeta>();
+const clientResumeEpochMap = new WeakMap<RpcClient, string>();
+
+export function attachRpcSync<T>(promise: Promise<T>, sync: RemoteSyncEnvelopeMeta | undefined): Promise<T> {
+  if (sync) rpcResponseSyncMap.set(promise, sync);
+  return promise;
+}
+
+export function readRpcSync(promise: Promise<unknown>): RemoteSyncEnvelopeMeta | undefined {
+  return rpcResponseSyncMap.get(promise);
+}
+
+export function readClientResumeEpoch(client: RpcClient): string | undefined {
+  return clientResumeEpochMap.get(client);
 }
 
 function deviceNameFromUA(): string {
@@ -420,7 +436,10 @@ function deviceNameFromUA(): string {
 export class RpcClient {
   private ws: WebSocket | null = null;
   private nextId = 1;
-  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  private pending = new Map<
+    number,
+    { resolve: (v: unknown, sync?: RemoteSyncEnvelopeMeta) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
+  >();
   private listeners: Listeners = { state: new Set(), refresh: new Set(), replaced: new Set(), revoked: new Set(), event: new Set(), latency: new Set(), relays: new Set(), probeDead: new Set() };
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private backoffMs = 1000;
@@ -486,7 +505,7 @@ export class RpcClient {
     return () => this.listeners.revoked.delete(cb);
   }
   /** 业务事件（approval.new / session.turnEnded / …）。 */
-  onEvent(cb: (method: string, params: unknown) => void): () => void {
+  onEvent(cb: (method: string, params: unknown, sync?: RemoteSyncEnvelopeMeta) => void): () => void {
     this.listeners.event.add(cb);
     return () => this.listeners.event.delete(cb);
   }
@@ -513,6 +532,7 @@ export class RpcClient {
   resetResumeCursor(): void {
     this.resumeCursor = null;
     this.lastPingHasResume = false;
+    clientResumeEpochMap.delete(this);
   }
   /** 通知客户端页面可见性变更：隐藏时停 ping 定时器并通知桌面暂停高频流推送；
    *  回到可见时恢复定时心跳（即时探活由 ensureForegroundConnection 承担）。 */
@@ -548,6 +568,7 @@ export class RpcClient {
       rec.seq >= 0
     ) {
       this.resumeCursor = { hostEpoch: rec.hostEpoch, seq: rec.seq };
+      clientResumeEpochMap.set(this, rec.hostEpoch);
       return true;
     }
     return false;
@@ -866,7 +887,7 @@ export class RpcClient {
       mark(BOOT_MARKS.ready);
       if (canResume && (res.resume?.status === 'up-to-date' || res.resume?.status === 'replayed')) {
         for (const ev of res.resume.events ?? []) {
-          for (const cb of this.listeners.event) cb(ev.method, ev.params);
+          for (const cb of this.listeners.event) cb(ev.method, ev.params, ev.sync);
         }
         return;
       }
@@ -943,13 +964,23 @@ export class RpcClient {
       if (!p) return;
       this.pending.delete(rpc.id);
       clearTimeout(p.timer);
-      const resp = rpc as Envelope['rpc'] extends infer _T ? { result?: unknown; error?: { code: number; message: string; data?: unknown } } : never;
+      const resp = rpc as {
+        result?: unknown;
+        error?: { code: number; message: string; data?: unknown };
+        sync?: RemoteSyncEnvelopeMeta;
+      };
       if (resp.error) p.reject(new RpcError(resp.error.code, resp.error.message, resp.error.data));
-      else p.resolve(resp.result);
+      else p.resolve(resp.result, resp.sync);
       return;
     }
     if ('method' in rpc && typeof rpc.method === 'string') {
-      for (const cb of this.listeners.event) cb(rpc.method, rpc.params);
+      if (rpc.method === 'device.revoked') {
+        this.clearToken();
+        for (const cb of this.listeners.revoked) cb();
+        return;
+      }
+      const rpcSync = (rpc as { sync?: RemoteSyncEnvelopeMeta }).sync;
+      for (const cb of this.listeners.event) cb(rpc.method, rpc.params, rpcSync);
     }
   }
 
@@ -960,12 +991,24 @@ export class RpcClient {
     if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new RpcError(-32000, 'not connected'));
     const id = this.nextId++;
     const payload: Envelope = { v: 1, rpc: { jsonrpc: '2.0', id, method, params } };
-    return new Promise<T>((resolve, reject) => {
+    let promise: Promise<T> | undefined;
+    let settledSync: RemoteSyncEnvelopeMeta | undefined;
+    promise = new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new RpcError(-32000, 'timeout'));
       }, timeoutMs ?? TIMEOUT_OVERRIDES[method] ?? DEFAULT_TIMEOUT_MS);
-      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
+      this.pending.set(id, {
+        resolve: (v, sync) => {
+          if (sync) {
+            settledSync = sync;
+            if (promise) rpcResponseSyncMap.set(promise, sync);
+          }
+          resolve(v as T);
+        },
+        reject,
+        timer,
+      });
       try {
         const wire = JSON.stringify(payload);
         // 完整帧安全闸（解压后字节数口径与 relay ⇄ host 的 32MiB 硬闸同源）：
@@ -985,6 +1028,8 @@ export class RpcClient {
         reject(err instanceof Error ? err : new Error('send failed'));
       }
     });
+    if (settledSync) rpcResponseSyncMap.set(promise, settledSync);
+    return promise;
   }
 
   // ----------------------------------------------------------- keepalive

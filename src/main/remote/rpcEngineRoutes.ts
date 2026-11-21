@@ -22,7 +22,7 @@ export interface RpcEngineRouteHost {
 export function createEngineRoutes(host: RpcEngineRouteHost): RpcRouteTable {
   const accountRpc = (method: string) => (params: Record<string, unknown>) =>
     antigravityAccountRpc(method, params, host.deps.settings.get().antigravityCliPath);
-  const warmupRpc = (method: string) => (params: Record<string, unknown>) => antigravityWarmupRpc(method, params);
+  const warmupRpc = (method: string) => (params: Record<string, unknown>, ctx?: RpcCtx) => antigravityWarmupRpc(method, params, ctx);
 
   return defineRpcRoutes({
     'engine.listAvailable': (params) => host.engineList(params.force === true),

@@ -1,8 +1,10 @@
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import { writeAntigravityPoolCache } from '@shared/antigravityPoolCache';
-import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
+import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import { isRemoteUploadPath } from '@shared/mobileAttachmentPolicy';
+import { buildSyncEntityKey } from '@shared/remoteEventContracts';
+import type { RemoteSyncEnvelopeMeta } from '@shared/remoteSync';
 import {
   SUBAGENT_APPLY_EVENT,
   normalizeSubagentApplyStatus,
@@ -30,6 +32,7 @@ import { normalizeDispatchAborted } from './dispatchAborted';
 import { reduceRaceUpdatedPush } from './raceSnapshotReducer';
 import { clearRuntimeSwarmOnUndo, shouldClearSwarmDismiss } from './remoteRuntimePush';
 import { archivedPatchFor, mergeVisibleSessions, upsertSession } from './sessionListReconcile';
+import { remoteSyncGate, type PullToken } from './syncRequestGate';
 import { applyTaskProgressEvent, applyToolActivityEvent, pruneTaskProgressForSession } from './taskProgressOverlay';
 import type { RemoteStore } from './remoteStore';
 
@@ -53,6 +56,8 @@ export interface QueuedMessage {
   localSelections?: RaceArtifactSelection[];
   /** 已委托桌面队列。 */
   synced?: boolean;
+  /** 解除配对 / 换目标保留的未发送本地项，暂停自动派发。 */
+  paused?: boolean;
   /** 引导已注入运行中回合、等待引擎消费（桌面快照推送的瞬态标记）。 */
   steering?: boolean;
   /** steer 是否已被引擎受理：false = 仍在途/尚未受理。 */
@@ -98,9 +103,26 @@ export function stripStaleActivity(
   return touched ? { dispatching: d, streamBySession: s } : {};
 }
 
-export type SettledRpc<T> = { ok: true; v: T } | { ok: false; err: unknown };
+export type SettledRpc<T> = { ok: true; v: T; sync?: RemoteSyncEnvelopeMeta } | { ok: false; err: unknown };
 
-/** 归并 `refreshAll` 的六路并发行情并生成安全 store patch（异常形状保持现值）。 */
+export interface RefreshAllSyncTokens {
+  sessions?: PullToken;
+  approvals?: PullToken;
+  notifications?: PullToken;
+  crons?: PullToken;
+  settings?: PullToken;
+}
+
+function abortRefreshTokens(tokens?: RefreshAllSyncTokens): void {
+  if (!tokens) return;
+  if (tokens.sessions) remoteSyncGate.abortPull(tokens.sessions);
+  if (tokens.approvals) remoteSyncGate.abortPull(tokens.approvals);
+  if (tokens.notifications) remoteSyncGate.abortPull(tokens.notifications);
+  if (tokens.crons) remoteSyncGate.abortPull(tokens.crons);
+  if (tokens.settings) remoteSyncGate.abortPull(tokens.settings);
+}
+
+/** 归并 `refreshAll` 的六路并发行情并生成安全 store patch（过期代次绝不覆盖其他域；同代走版本对账）。 */
 export function resolveRefreshAllPatch(
   params: {
     epoch: number;
@@ -115,6 +137,7 @@ export function resolveRefreshAllPatch(
       SettledRpc<PublicSettings>,
     ];
     isBuried: (id: string) => boolean;
+    syncTokens?: RefreshAllSyncTokens;
   },
   current: RemoteStore,
 ): {
@@ -128,29 +151,109 @@ export function resolveRefreshAllPatch(
   const linkLevel = (err: unknown): boolean =>
     err instanceof RpcError ? err.code === 4029 || err.code === -32000 : true;
   const linkDown = params.results.some((r) => !r.ok && linkLevel(r.err));
-  const safeCrons = cR.ok && Array.isArray(cR.v) ? cR.v : current.crons;
-  const safeApprovals = apR.ok && Array.isArray(apR.v) ? apR.v : current.approvals;
-  const safeNotifications = nR.ok && Array.isArray(nR.v) ? nR.v : current.notifications;
   const safeArchived = aR.ok && Array.isArray(aR.v) ? aR.v : current.archivedSessions;
-  const safeSettings =
-    stR.ok && stR.v && Array.isArray(stR.v.engineOrder) ? stR.v : current.settings;
   const archivedPatch = archivedPatchFor(params.archivedEpoch, current.archivedSessions, safeArchived);
-  let patch: Partial<RemoteStore> | undefined;
+
   if (params.epoch !== params.currentEpoch) {
-    patch = { ...archivedPatch, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings };
-  } else if (sR.ok && Array.isArray(sR.v)) {
-    const visible = mergeVisibleSessions(current.sessions, sR.v.filter((s) => !params.isBuried(s.id)));
-    patch = {
-      ...archivedPatch,
-      sessions: visible,
-      approvals: safeApprovals,
-      notifications: safeNotifications,
-      crons: safeCrons,
-      settings: safeSettings,
-      sessionsLoaded: true,
-      ...stripStaleActivity(visible, current.dispatching, current.streamBySession),
+    abortRefreshTokens(params.syncTokens);
+    const patch = Object.keys(archivedPatch).length > 0 ? archivedPatch : undefined;
+    return {
+      patch,
+      safeNotifications: current.notifications,
+      safeApprovals: current.approvals,
+      ok: params.results.every((r) => r.ok),
+      linkDown,
     };
   }
+
+  const toks = params.syncTokens;
+
+  let safeCrons = current.crons;
+  if (cR.ok && Array.isArray(cR.v)) {
+    if (!toks?.crons || remoteSyncGate.acceptScalarPull(toks.crons, cR.sync).accept) {
+      safeCrons = cR.v;
+    }
+  } else if (toks?.crons) {
+    remoteSyncGate.abortPull(toks.crons);
+  }
+
+  let safeApprovals = current.approvals;
+  if (apR.ok && Array.isArray(apR.v)) {
+    if (toks?.approvals) {
+      const reconciled = remoteSyncGate.resolveCollectionPull(
+        toks.approvals,
+        current.approvals,
+        apR.v,
+        (a) => buildSyncEntityKey(a.sessionId, a.requestId),
+        apR.sync,
+      );
+      if (reconciled.applied) safeApprovals = reconciled.items;
+    } else {
+      safeApprovals = apR.v;
+    }
+  } else if (toks?.approvals) {
+    remoteSyncGate.abortPull(toks.approvals);
+  }
+
+  let safeNotifications = current.notifications;
+  if (nR.ok && Array.isArray(nR.v)) {
+    if (!toks?.notifications || remoteSyncGate.acceptScalarPull(toks.notifications, nR.sync).accept) {
+      safeNotifications = nR.v;
+    }
+  } else if (toks?.notifications) {
+    remoteSyncGate.abortPull(toks.notifications);
+  }
+
+  let safeSettings = current.settings;
+  if (stR.ok && stR.v && Array.isArray(stR.v.engineOrder)) {
+    if (!toks?.settings || remoteSyncGate.acceptScalarPull(toks.settings, stR.sync).accept) {
+      safeSettings = stR.v;
+    }
+  } else if (toks?.settings) {
+    remoteSyncGate.abortPull(toks.settings);
+  }
+
+  let patch: Partial<RemoteStore> | undefined;
+  if (sR.ok && Array.isArray(sR.v)) {
+    const filtered = sR.v.filter((s) => !params.isBuried(s.id));
+    let nextList = filtered;
+    let sessionsApplied = true;
+    if (toks?.sessions) {
+      const reconciled = remoteSyncGate.resolveCollectionPull(
+        toks.sessions,
+        current.sessions,
+        filtered,
+        (s) => s.id,
+        sR.sync,
+      );
+      sessionsApplied = reconciled.applied;
+      nextList = reconciled.items;
+    }
+    if (sessionsApplied) {
+      const visible = mergeVisibleSessions(current.sessions, nextList);
+      patch = {
+        ...archivedPatch,
+        sessions: visible,
+        approvals: safeApprovals,
+        notifications: safeNotifications,
+        crons: safeCrons,
+        settings: safeSettings,
+        sessionsLoaded: true,
+        ...stripStaleActivity(visible, current.dispatching, current.streamBySession),
+      };
+    } else {
+      patch = {
+        ...archivedPatch,
+        approvals: safeApprovals,
+        notifications: safeNotifications,
+        crons: safeCrons,
+        settings: safeSettings,
+      };
+    }
+  } else if (toks?.sessions) {
+    remoteSyncGate.abortPull(toks.sessions);
+  }
+
   return {
     patch,
     safeNotifications,
@@ -190,6 +293,8 @@ export function buildQueuedSnapshotList(prev: QueuedMessage[], items: RemoteQueu
 
 export interface RemoteEventDeps {
   call: <T = unknown>(method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<T>;
+  /** 账号池 WeakMap 缓存键（必须与订阅侧一致，即未经 `.bind()` 的 `client.call` 原函数引用）。 */
+  poolCacheKey?: object;
   scheduleListRefresh: () => void;
   scheduleDigestRefresh: () => void;
   isSessionBuried: (sessionId: string) => boolean;
@@ -205,6 +310,7 @@ export function applyRemoteStoreEvent(
   set: (partial: Partial<RemoteStore>) => void,
   get: () => RemoteStore,
   deps: RemoteEventDeps,
+  sync?: RemoteSyncEnvelopeMeta,
 ): void {
   const p = (paramsRaw ?? {}) as Record<string, unknown>;
   switch (method) {
@@ -213,22 +319,27 @@ export function applyRemoteStoreEvent(
       break;
     }
     case 'antigravity.warmup': {
+      if (!remoteSyncGate.acceptPush('antigravityWarmup', '*', sync).accept) break;
       set({ antigravityWarmupStatus: p as unknown as AntigravityWarmupStatus });
       break;
     }
     case 'antigravity.accountsUpdated': {
       if (Array.isArray(p.accounts)) {
-        writeAntigravityPoolCache(deps.call, p as unknown as AntigravityAccountPoolSnapshot);
+        writeAntigravityPoolCache(deps.poolCacheKey ?? deps.call, p as unknown as AntigravityAccountPoolSnapshot);
       }
       break;
     }
     case 'settings.updated': {
-      if (Array.isArray(p.engineOrder)) set({ settings: p as unknown as PublicSettings });
+      if (!Array.isArray(p.engineOrder)) break;
+      if (!remoteSyncGate.acceptPush('settings', '*', sync).accept) break;
+      set({ settings: p as unknown as PublicSettings });
       break;
     }
     case SUBAGENT_APPLY_EVENT: {
       const status = normalizeSubagentApplyStatus(paramsRaw);
-      if (status) get().setSubagentApplyStatus(status);
+      if (status && remoteSyncGate.acceptPush('subagentApply', status.engine, sync).accept) {
+        get().setSubagentApplyStatus(status);
+      }
       break;
     }
     case 'race.updated': {
@@ -256,7 +367,8 @@ export function applyRemoteStoreEvent(
       break;
     case 'session.updated': {
       const summary = p as unknown as SessionSummary;
-      if (deps.isSessionBuried(summary.id)) break;
+      if (!summary?.id || deps.isSessionBuried(summary.id)) break;
+      if (!remoteSyncGate.acceptPush('sessions', summary.id, sync).accept) break;
       set({
         sessions: upsertSession(get().sessions, summary),
       });
@@ -343,12 +455,16 @@ export function applyRemoteStoreEvent(
     }
     case 'approval.new': {
       const card = p as unknown as PendingApproval;
+      if (!card?.sessionId || !card?.requestId) break;
+      if (!remoteSyncGate.acceptPush('approvals', buildSyncEntityKey(card.sessionId, card.requestId), sync).accept) break;
       set({ approvals: [...get().approvals.filter((a) => !(a.sessionId === card.sessionId && a.requestId === card.requestId)), card] });
       break;
     }
     case 'approval.resolved': {
-      const sid = String(p.sessionId);
-      const rid = String(p.requestId);
+      const sid = String(p.sessionId ?? '');
+      const rid = String(p.requestId ?? '');
+      if (!sid || !rid) break;
+      if (!remoteSyncGate.acceptPush('approvals', buildSyncEntityKey(sid, rid), sync).accept) break;
       const approvals = get().approvals.filter((a) => !(a.sessionId === sid && a.requestId === rid));
       set({ approvals });
       void dismissPushNotifications([approvalPushTag(rid)]);
@@ -356,21 +472,30 @@ export function applyRemoteStoreEvent(
       break;
     }
     case 'notification.updated': {
+      if (!remoteSyncGate.acceptPush('notifications', '*', sync).accept) break;
       const next = Array.isArray(p.items) ? (p.items as RemoteNotificationItem[]) : [];
       set({ notifications: next });
       reconcileActivePushNotifications(next, get().approvals);
       break;
     }
-    case 'cron.updated':
-      set({ crons: Array.isArray(p.items) ? (p.items as RemoteCronTask[]) : get().crons });
+    case 'cron.updated': {
+      if (!Array.isArray(p.items)) break;
+      if (!remoteSyncGate.acceptPush('crons', '*', sync).accept) break;
+      set({ crons: p.items as RemoteCronTask[] });
       break;
-    case 'cron.runsUpdated':
-      set({ cronRuns: Array.isArray(p.runs) ? (p.runs as CronRun[]) : get().cronRuns });
+    }
+    case 'cron.runsUpdated': {
+      if (!Array.isArray(p.runs)) break;
+      if (!remoteSyncGate.acceptPush('cronRuns', '*', sync).accept) break;
+      set({ cronRuns: p.runs as CronRun[] });
       break;
+    }
     case 'session.queued': {
       const qsid = typeof p.sessionId === 'string' ? p.sessionId : '';
+      if (!qsid) break;
+      if (!remoteSyncGate.acceptPush('queues', qsid, sync).accept) break;
       const qitems = Array.isArray(p.items) ? (p.items as RemoteQueuedItem[]) : [];
-      if (qsid) get().applyQueuedSnapshot(qsid, qitems);
+      get().applyQueuedSnapshot(qsid, qitems);
       break;
     }
     case 'session.queueConsumed': {
@@ -382,6 +507,10 @@ export function applyRemoteStoreEvent(
       break;
     }
     case 'session.toolActivity': {
+      const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
+      const kind = p.kind === 'browser' || p.kind === 'computer' ? p.kind : '';
+      if (!sid || !kind) break;
+      if (!remoteSyncGate.acceptPush('toolActivity', buildSyncEntityKey(sid, kind), sync).accept) break;
       set({ toolActivity: applyToolActivityEvent(get().toolActivity, p) });
       break;
     }

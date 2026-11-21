@@ -1492,3 +1492,51 @@ mobile nav result:   0（未在版）   mobile asset result: 0（未在版）
 ### 行为口诀
 
 **「入站静默过半分钟就短探，探死先告知换腿再重建；隐藏停表不推流，回来只补脏会话；宽限一秒半，灯不闪」**。
+
+## 51. 跨端状态同步因果版本化与推送事件契约单一真源（2026-11-21，功能设计遗漏补齐 + 纯 bug 修复，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目 · 契约 638/639）
+
+用户附手机截图报「手机首页这张卡左侧星轨一直在转（运行态），点进去却是完成态」，并追问「桌面端早就完成了，手机列表还是运行态，双端怎么不一致」。逐层取证后确认是**三条独立缺陷叠加**，其中两条属**功能设计遗漏**（跨端「推送 + 拉取」两路各自齐全，但**二者之间的因果顺序**与**快照字段的原子性**从未被设计），一条属**纯 bug**（实现与既有设计不符）。
+
+### 51.1 根因（三层叠加，可独立复现）
+
+- **① 展示聚合布尔把两个独立真源折叠成不可逆的一位**：`xagentDigestFields` 只下发 `bgActive = 普通引擎后台活跃 ‖ 宿主 XAgent 活跃`，手机端 `useMobileXAgentStore.parentSignals`（实时推送写入）与 `remoteStore.digests`（拉取写入）之间没有任何对账，UI 只能做 `digest.bgActive || parentSignals[sid].active` 的**单调 OR 合并（只亮不灭）**；断线窗恰好漏掉 XAgent 终态推送后，`active: true` 在本 PWA 生命周期内永不收敛（`unpair` 才清）。属功能设计遗漏：**没有把「参与断线收敛的快照必须可还原为原子事实」写进投影设计**。
+- **② 逐实体事件被当成全局幂等回放去重（纯 bug）**：`RemoteSessionResume` 的 `GLOBAL_IDEMPOTENT_METHODS` 收了带 `parentSessionId` 的 `xagent.tasksChanged` 与带 `raceId` 的 `race.updated`，重连 1-RTT 回放时每个 key 只保留最后一条 → 多父会话 / 多场赛马交错时，别的实体的终态帧被静默吞掉。发射端注释明写「某父会话完整任务集」，实现与设计不符。
+- **③ 拉取侧裸覆盖，无代次、无在途保护、无生命周期联动（纯 bug）**：`refreshDigests` 直接整表 `set({ digests })`，两个并发 `session.digests` 逆序返回时旧回包会覆盖新状态；在途期间到达的 live 推送不被 pin；归档 / 删除 / 解绑不联动清 XAgent 状态。
+
+同一类「推拉双源」缺陷在本模块历史上已反复出现过（§49 的 1-RTT 回放、契约 485 的审批对账、契约 565 的过程流增量、契约 620 的账号池修订号），说明缺的不是「再补一处补丁」，而是**跨端同步的因果模型与事件契约真源**。
+
+### 51.2 P0 止血（先让症状收敛）
+
+- **原子后台态**：`xagentDigestFields` 新增原子字段 `engineBgActive`（只算普通引擎后台：`projectBackgroundActivity` 的 `engineActive + continuationPending`），与 `xagentActive: boolean` 并列下发；`bgActive` 降级为兼容聚合别名（`engineBgActive || xagentActive`）。`SessionDigest` 同步新增可选 `engineBgActive?: boolean` —— **旧桌面缺省表示「未知」而非 `false`**，手机端据此走补拉而非误判。
+- **逐实体回放去重**：`xagent.tasksChanged` 按 `parentSessionId`、`race.updated` 按 `raceId` 分键（`xagent.askReturnReady` 随后纳入同一契约表按父会话去重）。
+- **digests 对账**：`refreshDigests` 改为 `beginMobileXAgentDigestSync` / `commitMobileXAgentDigestSnapshot` / `finishMobileXAgentDigestSync` 三段式 —— 请求代次丢弃旧回包、在途期间收到 `xagent.tasksChanged` 的父会话进 pin 集并以 live 为准、快照含布尔 `xagentActive` 时权威收敛 `parentSignals`、快照外且未 pin 的已归档/删除父会话裁剪；归档 / 删除成功即 `clearMobileXAgentSession`。
+
+### 51.3 P1 结构收口（把正确做法建成默认坑底）
+
+- **① 推送事件契约单一真源 `@shared/remoteEventContracts`（新建）**：30 条桌面→客户端推送事件的**载荷类型**（`RemoteEventMap`）、投递面（`broadcast` / `unicast` / `both`）、载荷语义（`snapshot` / `entity` / `entity-delete` / `stream` / `ephemeral` / `invalidation` / `edge-event` / `lifecycle`）、消费方（`store` / `overlay` / `client-lifecycle`）、回放策略（`ignore` / `append` / `global-idempotent` / `stream-fold` / `entity-latest` / `entity-latest-unless`，含 `approval.new ↔ approval.resolved` 的 `entityFamily` 配对）与同步车道（`RemoteSyncTargetSpec`）在一处登记，并派生 `isResumeIgnoredMethod` / `isResumeStreamFoldedMethod` / `dedupeKeyForRemoteEvent` / `resolveSyncTargetForRemoteEvent`。`RemoteService.push` / `pushTo` 收窄为泛型 `RemoteEventMethod`（`params` 按方法名检查），`RemoteSessionResume` 删掉本地 `Set` / `switch` 分类表。
+- **② 宿主因果版本 `@shared/remoteSync` + `src/main/remote/remoteSyncVersions.ts`（新建）**：以 `(producerEpoch, revision)` 为**唯一能裁决「快照与推送谁更新」的权威序**（与回放游标 `(hostEpoch, seq)` 严格区分：后者只决定补投哪些帧）。`evaluateRemoteSync` 输出 `ok` / `retired_epoch` / `epoch_mismatch` / `stale_authoritative` / `stale_key` / `invalid_sync` / `legacy_missing_sync` 七态；`reconcileVersionedCollection` / `reconcileVersionedRecord` 覆盖 push-push、push-pull、pull-push、pull-pull 四种交错，且**「缺项即删除」只在快照版本不旧于相关实体时成立**。宿主侧 `RemoteSyncVersionTracker` 绑定当前 `hostEpoch` 打戳（`stampEvent` / `stampAuthoritative`），epoch 变化自动清零。线协议在 `RpcResponse` / `RpcEvent` / `RemoteReplayEvent` 顶层加**可选** `sync`（裸数组 `result` 形状不变），旧手机忽略未知字段、新手机对旧桌面显式走 legacy 路径；`REPLACE_PROTOCOL_VERSION` 不升。
+- **③ 客户端门控 `mobile/src/store/syncRequestGate.ts`（新建）**：`beginPull` / `resolveCollectionPull` / `resolveRecordPull` / `resolveScopedRecordPull` / `acceptScalarPull` / `abortPull` / `resetAll` / `setAuthoritativeEpoch` 统一收口「有 `sync` 走版本仲裁、无 `sync` 走拉取代次 + 在途推送 pin」。已接入的面：`refreshAll` 六路并发（过期代次只放弃本域，不再顺手覆写审批/通知/Cron/设置）、`reconcileApprovals`（按 `(sessionId, requestId)` 分键）、`subagentApply`（按引擎分键 + pin）、`session.getQueued`（按会话）、`screencast.activity`（按 `(sessionId, kind)`）、`session.digests`、`session.list`。
+- **④ 宿主投影所有权 `mobile/src/store/remoteHostProjection.ts`（新建）**：`buildHostProjectionResetPatch` 一次性复位**全部**宿主投影（设置、运行态、审批、通知、Cron 与运行台账、赛马、XAgent、Antigravity 预热、subagent 生效证据、设备指标、消息/流缓存…），取代 `unpair` / `setPairingTarget` 里那份「手写长补丁」（原实现漏清 `subagentApplyEvidence` / `antigravityWarmupStatus` / `settings` / `runtimeBySession` 等）；本机草稿保留、本地未发送队列项标记 `paused`，不会误发到新主机。
+- **⑤ `session.toolActivity` 补权威快照出口**：`ScreencastHub.toolActivitiesFor(sessionId)` + 新 RPC `screencast.activity`（`rpcSystemRoutes` 注册、`rpcDeviceHandlers.screencastActivity` 经 `requireRemoteSession` 校验并打 `('toolActivity', sessionId, false)` 戳）。手机端进入会话页/重连时拉一次，`reconcileToolActivitiesSnapshot` 按 `(sessionId, kind)` 分键对账 —— 断线漏掉 `acting: false` 边沿后 `LiveScreenPill` 不再永久常转。
+- **⑥ 1-RTT 重连恢复**：`LiveScreenOverlay` / `TerminalOverlay` 除 `onRefresh` 外同时消费 `client.onState` 的 `ready` 边沿（同 tick 经微任务合流，只重订阅一次），解决「`up-to-date` / `replayed` 不触发 `onRefresh` → 画面黑屏、终端不补 replay」；投屏侧每次重订阅前重置 `lastFrameIdRef`（桌面 `detachConn` 会销毁 `SessionStream`，新流 `frameSeq` 从 1 起，不重置会把新帧当乱序旧帧全丢），终端侧恢复时先 `term.reset()` 再写 `replay`（避免整段历史重复追加）。
+
+### 51.4 P2 长效治理（门禁 + 故障矩阵）
+
+- **W5 / W6 静态守卫（`scripts/rpc-wire-parity-guard.mjs` 扩展，37 个 `--selftest` fixture）**：W5 双向穷举 —— 桌面实际发射集合与 `REMOTE_EVENT_CONTRACTS` 必须互为子集（漏登记 / 幽灵条目均红）、每条必须声明 `delivery` / `payloadKind` / `consumer` / `replay` 且消费方与移动端断言对齐，允许清单条目必须带 `reason` + `owner` + 未过期 `expiresAt`（防豁免垃圾化）；W6 强制 `remoteSessionResume.ts` 从 `@shared/remoteEventContracts` 取分类、禁止再出现本地事件分类 `Set` 或 ≥3 字面量的多分支 `switch`。
+- **故障矩阵 `test/integration/remoteSyncFaults.test.ts`（D1–D11，新建）+ 性质测试 `test/integration/remoteSyncProperty.test.ts`（`fast-check` 参考模型对拍，新建）+ 夹具 `test/helpers/remoteSyncHarness.ts`（新建）**：用真实 `RemoteSessionResume` / `remoteSyncGate` / `raceSnapshotReducer` / `xagentRemoteActions` / `antigravityPoolCache` 串起「宿主产生序 vs 手机到达序」的 11 个维度（多实体交错回放、双 RPC 逆序、双向 push-RPC 错序、push 乱序与重复投递、`≤ snapRev` 删除与 `> snapRev` 保留、host epoch 重启、老桌面缺 `sync`、`race.list` 成员资格、`toolActivity` 边沿漏推、`unpair` 全量复位、原子 `engineBgActive` 收口 + `device.revoked`）。
+- **顺带修掉的四个同族竞态**：`UsageStatsTab` 的 `usage.stats` / `usage.providerQuota` 拉取加请求代次；`AntigravityWarmup` 的本地编辑态改为**规范值签名 + 脏标记**同步（值等价的新对象不再重置草稿，聚焦未编辑时 blur 采纳服务端值）；`raceSnapshotReducer.applyRacePullList` 支持 `pinnedRaceIds` / `baselineCursors` —— 在途 `race.list` 不再抹掉期间新推送的赛马；`resolveRefreshAllPatch` 过期代次不再越界覆写其它域。
+
+### 51.5 涉及文件
+
+**新建**：`src/shared/remoteSync.ts`、`src/shared/remoteEventContracts.ts`、`src/main/remote/remoteSyncVersions.ts`、`mobile/src/store/syncRequestGate.ts`、`mobile/src/store/remoteHostProjection.ts`、`test/helpers/remoteSyncHarness.ts`、`test/integration/remoteSyncFaults.test.ts`、`test/integration/remoteSyncProperty.test.ts` 及对应单测（`remoteSync.test.ts`、`remoteEventContracts.test.ts`、`remoteSyncVersions.test.ts`、`syncRequestGate.test.ts`、`mobile/src/rpc/client.test.ts`、`remoteStore.digests.test.ts`、`LiveScreenOverlay.reconnect.test.tsx`、`TerminalOverlay.reconnect.test.tsx`、`UsageStatsTab.race.test.tsx`、`AntigravityWarmup.sync.test.tsx`）。
+**改造**：`src/shared/remote.ts`、`src/main/remote/{remoteService,remoteSessionResume,rpcShared,remoteProjectionHelpers,RemoteProjectionSubscriber,xagentRpc,screencastHub,rpcSessionReadHandlers,rpcSessionControlHandlers,rpcCronSkillHandlers,rpcDeviceHandlers,rpcSessionRoutes,rpcSystemRoutes,rpcCronSkillRoutes,rpcEngineRoutes,antigravityWarmupRpc}.ts`、`mobile/src/{App.tsx,pages/session/useSessionMessages.ts,rpc/client.ts,rpc/protocol.ts,store/{remoteStore,remoteStoreEvents,xagentRemoteActions,raceSnapshotReducer,taskProgressOverlay}.ts,components/{LiveScreenOverlay,TerminalOverlay,UsageStatsTab}.tsx,components/settings/AntigravityWarmup.tsx}`、`scripts/rpc-wire-parity-guard.mjs`。
+
+### 51.6 验证
+
+- 定向 **40 文件 342 例全绿**（含 `remoteSync` 31、`remoteEventContracts` 21、`remoteSyncVersions` 7、`syncRequestGate` 15、D1–D11 故障矩阵 11、`fast-check` 性质 6、`remoteSessionResume` 9、`xagentRpc` 5、`screencastHub` 11、`SessionCard.bgBadge` 12、两个叠加层重连 9、`UsageStatsTab` 17、`AntigravityWarmup.sync` 3、`remoteStore.*` 全量）；`npm run typecheck` 四段、`rpc-wire-parity-guard`（`--selftest` 37 fixture、W5 0 问题、W6 0 问题）、`check-reuse`、`arch-budget-guard`、`arch-hub-guard`、`check-deps`、`hooks-guard` 均通过。按契约 417 **未跑全量**。
+- **契约 203 能红自检**（改坏即红、随即还原）：① 从契约表移除 `terminal.data` → W5 报「桌面 push 未登记」退出码 1；② 在 `remoteSessionResume.ts` 塞回本地 `IGNORED_BROADCAST_METHODS` → W6 退出码 1；③ `syncRequestGate.acceptPush` 绕过 `evaluateRemoteSync` → D4/D6 转红；④ 保留 `antigravityWarmupStatus` / 禁用 `baselineCursors` → D10 / D8 转红。
+- **待用户实测**：① 手机端开多个父会话 XAgent 后熄屏断网，等桌面侧子任务完成再回手机（短断线 `replayed` 与长断线 `auth-ok` 各测一次）—— 期望已完成会话星轨立即熄灭、仅真实引擎后台任务仍亮；② 投屏 / 终端叠加层切后台再回来 —— 期望自动重订阅并续帧、终端不重复整段历史；③ 桌面新建赛马同时手机下拉刷新 —— 新赛马不被列表刷新吞掉；④ 用量页快速切筛选、Antigravity 预热页编辑提示词时来推送 —— 期望最后一次选择生效、草稿不被覆盖；⑤ 保留草稿与本地待发队列后取消配对 / 换主机 —— 期望旧主机状态清零、草稿保留、队列暂停不误发。
+
+### 行为口诀
+
+**「推送与快照都要带同一个宿主版本，谁新谁赢；快照只下原子事实，删项只许在快照不旧时成立；重连先补脏再重订阅，切主机整块清、草稿留着不动」**。

@@ -6,12 +6,12 @@
  */
 
 import { sanitizeXAgentSettings, type XAgentParentSignal, type XAgentTaskPublicView } from '@shared/xagent';
-import { isXAgentTerminalStatus } from '@shared/xagentStateMachine';
-import type { BackgroundTaskStatus } from '@shared/backgroundTask';
-import { hasActiveBackgroundWork } from '@shared/toolPresentation';
+import { isXAgentTerminalStatus, summarizeXAgentParentSignal } from '@shared/xagentStateMachine';
+import { projectBackgroundActivity, type BackgroundTaskStatus } from '@shared/backgroundTask';
 import type { SettingsWritePatch } from '@shared/remote';
 import type { AppSettings, SessionMeta } from '@shared/types';
 import { RemoteError } from './deviceRegistry';
+import type { RpcCtx } from './rpcShared';
 
 export interface XAgentRemotePort {
   listTasksForParent(parentSessionId: string): XAgentTaskPublicView[];
@@ -28,6 +28,20 @@ export interface XAgentRpcContext {
 }
 
 const MAX_TASK_ID_CHARS = 128;
+
+/** 远程广播/快照投影剔除结论正文（`resultSummary` / `error`），避免任务变化推送撑爆 128KiB 回放环与中继帧；完整结论仍保留在对话流 `TaskCard` / `session.messageBody` / `agent_wait` / `agent_status`。 */
+export function stripXAgentTaskPayloadsForRemote(tasks: readonly XAgentTaskPublicView[]): XAgentTaskPublicView[] {
+  let changed = false;
+  const out = tasks.map((task) => {
+    if (task.resultSummary === undefined && task.error === undefined) return task;
+    changed = true;
+    const copy = { ...task };
+    delete copy.resultSummary;
+    delete copy.error;
+    return copy;
+  });
+  return changed ? out : [...tasks];
+}
 
 /** 计算会话在 Ask 模式下待手动回传的终态 XAgent 任务数（断线重连/冷启动补救）。 */
 export function countPendingXAgentAskReturns(
@@ -56,13 +70,23 @@ export function xagentRuntimeFields(
 export function xagentDigestFields(
   xagent: XAgentRemotePort | undefined,
   parentSessionId: string,
-  bgTasks: readonly { status: BackgroundTaskStatus }[] | undefined,
-): { bgActive?: boolean; xagentAt?: number } {
-  const signal = xagent?.getParentSignal?.(parentSessionId);
-  const bgActive = hasActiveBackgroundWork(undefined, bgTasks) || Boolean(signal?.active);
+  bgTasks: readonly { status: BackgroundTaskStatus; owner?: 'engine' | 'host' }[] | undefined,
+  bg?: { alive: number; pending: number } | null,
+): { bgActive?: boolean; engineBgActive?: boolean; xagentActive: boolean; xagentAt?: number } {
+  const signal = xagent
+    ? (xagent.getParentSignal
+        ? xagent.getParentSignal(parentSessionId)
+        : summarizeXAgentParentSignal(xagent.listTasksForParent(parentSessionId)))
+    : undefined;
+  const xagentActive = Boolean(signal?.active);
+  const activity = projectBackgroundActivity({ bgAlive: bg?.alive, bgPending: bg?.pending, tasks: bgTasks });
+  const engineBgActive = activity.engineActive > 0 || activity.continuationPending > 0;
+  const bgActive = engineBgActive || xagentActive;
   const xagentAt = signal?.activeAt && signal.activeAt > 0 ? signal.activeAt : undefined;
   return {
     ...(bgActive ? { bgActive: true } : {}),
+    ...(engineBgActive ? { engineBgActive: true } : {}),
+    xagentActive,
     ...(xagentAt !== undefined ? { xagentAt } : {}),
   };
 }
@@ -113,11 +137,13 @@ export async function dispatchXAgentRpc(
   method: string,
   params: Record<string, unknown>,
   ctx: XAgentRpcContext,
+  rpcCtx?: RpcCtx,
 ): Promise<unknown> {
   switch (method) {
     case 'xagent.tasks': {
       const meta = ctx.requireSession(params.sessionId);
-      return { tasks: ctx.xagent ? ctx.xagent.listTasksForParent(meta.id) : [] };
+      rpcCtx?.stampSync?.('xagent', meta.id, false);
+      return { tasks: ctx.xagent ? stripXAgentTaskPayloadsForRemote(ctx.xagent.listTasksForParent(meta.id)) : [] };
     }
     case 'xagent.dispatchReturn': {
       const meta = ctx.requireSession(params.sessionId);

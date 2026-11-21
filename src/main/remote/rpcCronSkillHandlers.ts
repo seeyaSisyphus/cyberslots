@@ -12,14 +12,15 @@ import { log } from '../log/logger';
 import { RemoteError } from './deviceRegistry';
 import { cronAttachmentLimits, splitCronAttachments } from './attachmentStore';
 import { toRemoteCronTask, toSessionSummary } from './settingsProjection';
-import { REMOTE_ENGINE_IDS, SCOPE, requireRemoteSession, assertNotUndoing, str, MAX_SEND_TEXT_CHARS, type RpcDeps, ingestAttachments, wrapAppRpc, wrapAppRpcSync } from './rpcShared';
+import { REMOTE_ENGINE_IDS, SCOPE, requireRemoteSession, assertNotUndoing, str, MAX_SEND_TEXT_CHARS, type RpcCtx, type RpcDeps, ingestAttachments, wrapAppRpc, wrapAppRpcSync } from './rpcShared';
 
 export interface RpcCronSkillHost {
   readonly deps: RpcDeps;
   readonly apps: ApplicationServices;
 }
 
-export function cronList(host: RpcCronSkillHost): RemoteCronTask[] {
+export function cronList(host: RpcCronSkillHost, ctx?: RpcCtx): RemoteCronTask[] {
+  ctx?.stampSync?.('crons', '*', true);
   const metas = host.deps.sessions.list();
   const out: RemoteCronTask[] = [];
   for (const t of host.apps.cron.list()) {
@@ -36,8 +37,9 @@ export function pushCronUpdated(host: RpcCronSkillHost): RemoteCronTask[] {
   return list;
 }
 
-export function cronRuns(host: RpcCronSkillHost, params: Record<string, unknown>): { runs: CronRun[] } {
+export function cronRuns(host: RpcCronSkillHost, params: Record<string, unknown>, ctx?: RpcCtx): { runs: CronRun[] } {
   const taskId = typeof params.taskId === 'string' && params.taskId ? params.taskId : undefined;
+  ctx?.stampSync?.('cronRuns', taskId ?? '*', !taskId);
   const visible = new Set(cronList(host).map((t) => t.id));
   return { runs: host.apps.cron.runsList(taskId).filter((r) => visible.has(r.taskId)) };
 }

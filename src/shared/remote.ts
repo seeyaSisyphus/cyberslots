@@ -17,6 +17,8 @@ import type {
   AntigravityWarmupSettingsPatch,
   AntigravityWarmupStatus,
 } from './antigravityWarmup';
+import type { RemoteSyncEnvelopeMeta } from './remoteSync';
+export type { RemoteSyncEnvelopeMeta };
 export type {
   AntigravityWarmupAccountStatus,
   AntigravityWarmupChannelConfig,
@@ -442,6 +444,12 @@ export interface RemoteToolActivity {
   at: number;
 }
 
+/** screencast.activity 返回：单会话工具活动全量快照（1-RTT 恢复 / 轮询防黏连）。 */
+export interface RemoteToolActivitySnapshot {
+  sessionId: string;
+  activities: RemoteToolActivity[];
+}
+
 /** screencast.subscribe 返回：activeKind=null 表示当前无活动源、订阅已挂起等待。 */
 export interface RemoteScreencastSubscribeResult {
   ok: true;
@@ -493,11 +501,13 @@ export interface RpcResponse {
   id: number;
   result?: unknown;
   error?: { code: number; message: string; data?: unknown };
+  sync?: RemoteSyncEnvelopeMeta;
 }
 export interface RpcEvent {
   jsonrpc: '2.0';
   method: string;
   params: unknown;
+  sync?: RemoteSyncEnvelopeMeta;
 }
 
 // ─── 数据投影 ───
@@ -954,6 +964,8 @@ export interface RemoteTaskCardView {
   eventsDeferred?: true;
   tailDeferred?: true;
   transcriptDeferred?: true;
+  /** 当 task 卡的 `detail` 因超阈值被延迟下发时，标注原 `detail` 是否与 `taskPrompt` 等值（保住 `briefOnly` 判定不因 defer 击穿）。 */
+  detailMatchesTaskPrompt?: true;
   /** 子代理实际模型与执行统计。 */
   subagent?: {
     model?: string;
@@ -1046,10 +1058,9 @@ export type RemoteMessage =
       status: ToolCallStatus;
       durationMs?: number;
       createdAt: number;
-      /** 展开明细（手机端 ToolLine/ShellCard 展开瀑布流，桌面同款）：输出正文尾截 4KB，截断加 … 前缀。 */
+      /** 展开明细（手机端 ToolLine/ShellCard 展开瀑布流，桌面同款）：输出正文：≤`REMOTE_BODY_INLINE_MAX` 全文内联，超限终态走 `detailDeferred` 按需取回（不再尾截）。 */
       detail?: string;
-      /** 明细未随帧下发（终态且超 `REMOTE_BODY_INLINE_MAX`）：见 RemoteTaskCardView 同名字段说明。
-       *  task 卡例外 —— 其 `detail` 是卡面结果摘要（briefOnly 等值比较依赖），恒内联、恒不带本标记。 */
+      /** 明细未随帧下发（终态且超 `REMOTE_BODY_INLINE_MAX`）：展开时经 `session.messageBody` 取回全文（task 卡同样按需下发，配合 `detailMatchesTaskPrompt` 保住 `briefOnly`）。 */
       detailDeferred?: true;
       /** 命令原文未随帧下发（同上；展开时经 `session.messageBody` 取回全文）。 */
       commandDeferred?: true;
@@ -1554,6 +1565,10 @@ export interface SessionDigest {
   bg?: { alive: number; pending: number };
   /** 后台任务台账存在非终态工作（含 XAgent 宿主任务与引擎台账任务，不污染 bg 计数以守契约 502）。 */
   bgActive?: boolean;
+  /** 引擎后台任务原子活跃位（与 xagentActive 正交；旧桌面缺省时消费侧按 bgActive && xagentActive===false 推导）。 */
+  engineBgActive?: boolean;
+  /** 宿主派生 XAgent 实时活跃位（true = 仍有非终态 XAgent 任务；false = 明确无活跃 XAgent；缺省 = 旧桌面未下发）。 */
+  xagentActive?: boolean;
   /** 宿主派生 XAgent 子任务最近活动时间（含未回传/已结算留存时间，纯排序期冒泡用）。 */
   xagentAt?: number;
   /** 最新计划完成度（todo done/total；无 plan 消息缺省）。 */
@@ -1935,6 +1950,7 @@ export interface RemoteResumeCursor {
 export interface RemoteReplayEvent {
   method: string;
   params: unknown;
+  sync?: RemoteSyncEnvelopeMeta;
 }
 
 export interface RemoteAuthResume {

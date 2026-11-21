@@ -17,7 +17,8 @@ import {
   toSelectionArtifactKind,
 } from '@shared/selectionChips';
 import { generateTitle } from '../titleGen';
-import { isRemoteVisible, type RemoteMessageBody, type RemoteRaceArtifactKind } from '@shared/remote';
+import { isRemoteVisible, type RemoteMessageBody, type RemoteRaceArtifactKind, type RemoteSyncEnvelopeMeta } from '@shared/remote';
+import type { RemoteSyncLane } from '@shared/remoteSync';
 import type { SettingsStore } from '../config/settings';
 import { toRemoteError } from '../app/appResult';
 import type { DomainEventBus } from '../app/domainEventBus';
@@ -100,6 +101,10 @@ export interface RpcCtx {
    *  不影响其它 handler。写入约定：只放**低基数**数字/短字符串（便于聚合），
    *  不要塞路径列表或 payload。 */
   diag?: Record<string, unknown>;
+  /** 响应帧可选单调因果版本元数据（由 handler 读状态前通过 `stampSync` 签章）。 */
+  sync?: RemoteSyncEnvelopeMeta;
+  /** 由 RemoteService 注入：在读取宿主权威状态前为响应签发 `(producerEpoch, revision)`。 */
+  stampSync?: (lane: RemoteSyncLane, key?: string, authoritative?: boolean) => RemoteSyncEnvelopeMeta;
 }
 
 /** 目录条目 → 模型展示名表（`slug → displayName`）。与 slug 逐字相同的展示名

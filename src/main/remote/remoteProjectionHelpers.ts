@@ -27,6 +27,7 @@ import {
   type RemoteQueuedItem,
   type SessionRuntimeView,
 } from '@shared/remote';
+import type { RemotePushFn } from '@shared/remoteEventContracts';
 import { readClaudeAliasModelMap } from '../engine/claude/resolveClaude';
 import type { SessionManager } from '../engine/SessionManager';
 import type { NotificationCenter } from '../notify/NotificationCenter';
@@ -107,7 +108,7 @@ export interface RemoteEnvelopeHost {
   invalidateRuntime(sessionId: string): void;
   markUpdated(sessionId: string): void;
   pushRuntime(meta: SessionMeta): void;
-  push(method: string, params: unknown): void;
+  push: RemotePushFn;
   nextRuntimeSeq(sessionId: string): { producerEpoch: number; runtimeSeq: number };
   flushStream(sessionId: string, buf: StreamBuffer): void;
   scheduleTurnEnded(sessionId: string, turnId: number): void;
@@ -385,7 +386,7 @@ export function claudeAliasLabelsImpl(): Record<string, string> {
 export interface RemoteQueueSyncHost {
   isInactive(): boolean;
   queueMirror: Map<string, RemoteQueuedItem[]>;
-  push(method: string, params: unknown): void;
+  push: RemotePushFn;
 }
 
 /** 渲染层队列快照推送（remote:queue-sync IPC）：更新镜像并广播 session.queued。 */
@@ -450,7 +451,7 @@ export interface RemoteListChangedHost {
   setLastListSignature(sig: string): void;
   invalidateRuntime(sessionId: string): void;
   forgetSessionCursors(sessionId: string): void;
-  push(method: string, params: unknown): void;
+  push: RemotePushFn;
 }
 
 /** onMetasChanged 防抖后对账审批/缓存/终端，并在列表结构签名变化时广播 session.listChanged。 */

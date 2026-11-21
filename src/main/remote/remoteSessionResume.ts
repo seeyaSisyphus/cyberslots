@@ -4,8 +4,8 @@
  * 独立叶子模块（无 Electron 依赖，单测可纯内存直跑）：
  *  1. 为所有经 RemoteService.push() 广播的业务事件维护单调递增游标 `(hostEpoch, seq)`
  *     与有界环形缓冲（条数 / 总字节 / 年龄三重封顶）；
- *  2. `session.stream` / `session.taskProgress` 高频增量不入环，仅折合为轻量
- *     `session.invalidate { sessionId }` 占位并向前推进 seq（环内同会话去重不膨胀）；
+ *  2. 事件分类（忽略 / 流式折叠 / 尾部幂等去重键）统一读取 `@shared/remoteEventContracts`
+ *     单一真源，不在本模块重复枚举事件集合；
  *  3. `auth` 携 `resume` 握手时判 `up-to-date` / `replayed`（尾部幂等快照去重） / `stale`；
  *  4. 手机进入后台（`device.setVisibility { hidden: true }`）后，跳过该 conn 的高频流式推送
  *     并记录 `dirtySessionIds`，回到前台时一次性交还，避免中继慢消费者 2MiB 积压判死与后台耗电。
@@ -13,34 +13,19 @@
 import { randomUUID } from 'node:crypto';
 
 import { asRecord } from '@shared/jsonNarrow';
+import {
+  dedupeKeyForRemoteEvent,
+  extractResumeStreamSessionId,
+  isResumeIgnoredMethod,
+  isResumeStreamFoldedMethod,
+} from '@shared/remoteEventContracts';
 import type { RemoteAuthResume, RemoteReplayEvent, RemoteResumeCursor, RemoteVisibilityResult } from '@shared/remote';
+import type { RemoteSyncEnvelopeMeta } from '@shared/remoteSync';
 
 export const MAX_RESUME_EVENTS = 256;
 export const MAX_RESUME_BYTES = 512 * 1024;
 export const MAX_SINGLE_EVENT_BYTES = 128 * 1024;
 export const MAX_RESUME_AGE_MS = 10 * 60_000;
-
-const IGNORED_BROADCAST_METHODS = new Set([
-  'terminal.data',
-  'screencast.frame',
-  'screencast.state',
-  'device.metrics',
-  'device.revoked',
-]);
-
-const STREAM_SUPPRESSED_METHODS = new Set(['session.stream', 'session.taskProgress']);
-
-const GLOBAL_IDEMPOTENT_METHODS = new Set([
-  'settings.updated',
-  'cron.updated',
-  'cron.runsUpdated',
-  'notification.updated',
-  'session.listChanged',
-  'race.updated',
-  'antigravity.warmup',
-  'antigravity.accountsUpdated',
-  'xagent.tasksChanged',
-]);
 
 interface RingEntry {
   seq: number;
@@ -48,6 +33,7 @@ interface RingEntry {
   bytes: number;
   method: string;
   params: unknown;
+  sync?: RemoteSyncEnvelopeMeta;
 }
 
 function sessionIdOf(params: unknown): string | null {
@@ -60,29 +46,9 @@ function isUndoInvalidate(method: string, params: unknown): boolean {
   return asRecord(params)?.reason === 'undo';
 }
 
-function dedupeKeyForEvent(method: string, params: unknown): string | null {
-  if (GLOBAL_IDEMPOTENT_METHODS.has(method)) return `global:${method}`;
-  const rec = asRecord(params);
-  if (!rec) return null;
-  if (method === 'session.updated' && typeof rec.id === 'string' && rec.id) {
-    return `session.updated:${rec.id}`;
-  }
-  if (
-    (method === 'session.queued' || method === 'session.dispatching') &&
-    typeof rec.sessionId === 'string' &&
-    rec.sessionId
-  ) {
-    return `${method}:${rec.sessionId}`;
-  }
-  if (method === 'session.invalidate' && rec.reason !== 'undo' && typeof rec.sessionId === 'string' && rec.sessionId) {
-    return `session.invalidate:${rec.sessionId}`;
-  }
-  return null;
-}
-
-function estimateBytes(method: string, params: unknown): number {
+function estimateBytes(method: string, params: unknown, sync?: RemoteSyncEnvelopeMeta): number {
   try {
-    return Buffer.byteLength(JSON.stringify({ method, params }), 'utf8');
+    return Buffer.byteLength(JSON.stringify(sync ? { method, params, sync } : { method, params }), 'utf8');
   } catch {
     return MAX_SINGLE_EVENT_BYTES + 1;
   }
@@ -112,13 +78,13 @@ export class RemoteSessionResume {
     return { hostEpoch: this.hostEpoch, seq: this.seq };
   }
 
-  recordBroadcast(method: string, params: unknown): void {
-    if (IGNORED_BROADCAST_METHODS.has(method)) return;
-    if (STREAM_SUPPRESSED_METHODS.has(method)) {
-      this.foldStreamEvent(params);
+  recordBroadcast(method: string, params: unknown, sync?: RemoteSyncEnvelopeMeta): void {
+    if (isResumeIgnoredMethod(method)) return;
+    if (isResumeStreamFoldedMethod(method)) {
+      this.foldStreamEvent(method, params);
       return;
     }
-    this.pushRingEntry(method, params);
+    this.pushRingEntry(method, params, sync);
   }
 
   negotiate(rawResume: unknown): RemoteAuthResume {
@@ -146,12 +112,16 @@ export class RemoteSessionResume {
     const keptRev: RemoteReplayEvent[] = [];
     for (let i = slice.length - 1; i >= 0; i -= 1) {
       const item = slice[i]!;
-      const key = dedupeKeyForEvent(item.method, item.params);
+      const key = dedupeKeyForRemoteEvent(item.method, item.params);
       if (key) {
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
       }
-      keptRev.push({ method: item.method, params: item.params });
+      keptRev[keptRev.length] = {
+        method: item.method,
+        params: item.params,
+        ...(item.sync ? { sync: item.sync } : {}),
+      };
     }
     keptRev.reverse();
     return {
@@ -186,8 +156,8 @@ export class RemoteSessionResume {
 
   shouldSuppressForHiddenConn(connId: string, method: string, params: unknown): boolean {
     if (!this.hiddenConns.has(connId)) return false;
-    if (!STREAM_SUPPRESSED_METHODS.has(method)) return false;
-    const sid = sessionIdOf(params);
+    if (!isResumeStreamFoldedMethod(method)) return false;
+    const sid = extractResumeStreamSessionId(method, params);
     if (sid) {
       let set = this.dirtyByConn.get(connId);
       if (!set) {
@@ -209,8 +179,8 @@ export class RemoteSessionResume {
     this.dirtyByConn.clear();
   }
 
-  private foldStreamEvent(params: unknown): void {
-    const sid = sessionIdOf(params);
+  private foldStreamEvent(method: string, params: unknown): void {
+    const sid = extractResumeStreamSessionId(method, params);
     if (!sid) return;
     const ts = this.now();
     // 环尾自该会话上一条边界（turnEnded / undo）以来若已有非 undo 的 session.invalidate，
@@ -236,9 +206,9 @@ export class RemoteSessionResume {
     this.pushRingEntry('session.invalidate', { sessionId: sid });
   }
 
-  private pushRingEntry(method: string, params: unknown): void {
+  private pushRingEntry(method: string, params: unknown, sync?: RemoteSyncEnvelopeMeta): void {
     const ts = this.now();
-    const bytes = estimateBytes(method, params);
+    const bytes = estimateBytes(method, params, sync);
     this.seq += 1;
     if (bytes > MAX_SINGLE_EVENT_BYTES) {
       this.ring = [];
@@ -246,7 +216,14 @@ export class RemoteSessionResume {
       this.floorSeq = this.seq;
       return;
     }
-    this.ring.push({ seq: this.seq, ts, bytes, method, params });
+    this.ring[this.ring.length] = {
+      seq: this.seq,
+      ts,
+      bytes,
+      method,
+      params,
+      ...(sync ? { sync } : {}),
+    };
     this.totalBytes += bytes;
     this.evictOverflow(ts);
   }

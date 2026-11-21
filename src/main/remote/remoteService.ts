@@ -38,6 +38,9 @@ import {
   type EffortFallback,
 } from '@shared/sessionRuntimeSelect';
 import { SUBAGENT_APPLY_EVENT, normalizeSubagentApplyStatus } from '@shared/subagentApply';
+import type { RemoteEventMap, RemoteEventMethod } from '@shared/remoteEventContracts';
+import type { RemoteSyncEnvelopeMeta } from '@shared/remoteSync';
+import { RemoteSyncVersionTracker } from './remoteSyncVersions';
 import {
   REMOTE_PROTOCOL_VERSION,
   isRemoteEventVisible,
@@ -223,6 +226,8 @@ export class RemoteService {
   readonly hub: ScreencastHub;
   /** 1-RTT 游标增量恢复 + 后台连接流式抑制（独立叶子模块）。 */
   readonly resume = new RemoteSessionResume();
+  /** 跨通道单调宿主版本号签发器（`(producerEpoch, revision)` 按 syncLane 跟踪）。 */
+  readonly syncVersions = new RemoteSyncVersionTracker(() => this.resume.currentCursor().hostEpoch);
 
   /** 多归腿表：key = relay URL；每条腿一条出站连接（生命周期/重连自理，relayLeg.ts）。 */
   private legs = new Map<string, RelayLeg>();
@@ -503,6 +508,7 @@ export class RemoteService {
     this.envelopeCursors.clear();
     this.runtimePushSequencer.bumpEpoch();
     this.resume.resetEpoch();
+    this.syncVersions.reset();
     for (const t of this.turnEndedTimers.values()) clearTimeout(t);
     this.turnEndedTimers.clear();
     this.taskProgress.resetTimers();
@@ -748,13 +754,22 @@ export class RemoteService {
       }
       return;
     }
-    const ctx: RpcCtx = { connId, deviceId: conn.deviceId!, deviceName: conn.deviceName };
+    const ctx: RpcCtx = {
+      connId,
+      deviceId: conn.deviceId!,
+      deviceName: conn.deviceName,
+      stampSync: (lane, key = '*', authoritative = true) => {
+        const meta = this.syncVersions.stampAuthoritative(lane, key, authoritative);
+        ctx.sync = meta;
+        return meta;
+      },
+    };
     try {
       const result = await this.rpc.handle(method, params, ctx);
       // null 是合法结果（如 session.undoPreview 无快照时返回 null），必须原样下发；
       // 仅 undefined（void 方法）补空对象，保证响应帧始终带 result 字段。
       // 历史 bug：result ?? {} 把 null 改成 {}，手机端 UndoSheet 读 preview.files.length 直接崩到错误边界。
-      this.respond(connId, id, result === undefined ? {} : result);
+      this.respond(connId, id, result === undefined ? {} : result, ctx.sync);
       const ms = Date.now() - started;
       log.info(SCOPE, 'rpc ok', { method, ms, conn: connId });
       // 慢调用单独留痕（含成因）：`rpc ok` 的行结构与既有分析口径不变，这条是增量。
@@ -871,10 +886,14 @@ export class RemoteService {
   // ------------------------------------------------------------- responses
 
   /** 应答/事件帧都经 conn 所属腿单播（frame.conn 用 relay 视角的原始 connId）。 */
-  private respond(connId: string, id: number, result: unknown): void {
+  private respond(connId: string, id: number, result: unknown, sync?: RemoteSyncEnvelopeMeta): void {
     const conn = this.conns.get(connId);
     if (!conn?.leg || conn.rawConnId === undefined) return;
-    conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc: { jsonrpc: '2.0', id, result } });
+    conn.leg.sendRaw({
+      v: 1,
+      conn: conn.rawConnId,
+      rpc: sync ? { jsonrpc: '2.0', id, result, sync } : { jsonrpc: '2.0', id, result },
+    });
   }
 
   private respondError(connId: string, id: number, code: number, message: string, data?: unknown): void {
@@ -886,22 +905,26 @@ export class RemoteService {
   /** 广播事件：仅发 authed conn，逐 conn 经其所属腿单播 —— 不用 relay 的
    *  conn=undefined 广播（那会把业务事件漏给未认证 conn、且随在线 conn 数重复
    *  送达；多归下各腿 client 也需各自精确送达）。 */
-  push(method: string, params: unknown): void {
-    const payload = sanitizeIncrementalWirePatch(method, params);
-    this.resume.recordBroadcast(method, payload);
+  push<M extends RemoteEventMethod>(method: M, params: RemoteEventMap[M]): void {
+    const payload = sanitizeIncrementalWirePatch(method, params) as RemoteEventMap[M];
+    const sync = this.syncVersions.stampEvent(method, payload);
+    this.resume.recordBroadcast(method, payload, sync);
+    const rpc = sync ? { jsonrpc: '2.0' as const, method, params: payload, sync } : { jsonrpc: '2.0' as const, method, params: payload };
     for (const conn of this.conns.values()) {
       if (!conn.authed || !conn.leg || conn.rawConnId === undefined) continue;
       if (this.resume.shouldSuppressForHiddenConn(conn.connId, method, payload)) continue;
-      conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc: { jsonrpc: '2.0', method, params: payload } });
+      conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc });
     }
   }
 
   /** 单播事件：仅当目标 conn 已认证。 */
-  pushTo(connId: string, method: string, params: unknown): void {
+  pushTo<M extends RemoteEventMethod>(connId: string, method: M, params: RemoteEventMap[M]): void {
     const conn = this.conns.get(connId);
     if (!conn?.authed || !conn.leg || conn.rawConnId === undefined) return;
-    const payload = sanitizeIncrementalWirePatch(method, params);
-    conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc: { jsonrpc: '2.0', method, params: payload } });
+    const payload = sanitizeIncrementalWirePatch(method, params) as RemoteEventMap[M];
+    const sync = this.syncVersions.stampEvent(method, payload);
+    const rpc = sync ? { jsonrpc: '2.0' as const, method, params: payload, sync } : { jsonrpc: '2.0' as const, method, params: payload };
+    conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc });
   }
 
   /** 画面帧二进制单播（去 base64 税）：仅声明 binary 能力的订阅 conn 走此路

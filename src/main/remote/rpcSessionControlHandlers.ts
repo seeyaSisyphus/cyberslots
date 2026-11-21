@@ -169,8 +169,9 @@ export async function sessionMoveQueued(host: RpcSessionControlHost, params: Rec
   return { ok: true };
 }
 
-export function sessionGetQueued(host: RpcSessionControlHost, params: Record<string, unknown>): { sessionId: string; items: RemoteQueuedItem[] } {
+export function sessionGetQueued(host: RpcSessionControlHost, params: Record<string, unknown>, ctx?: RpcCtx): { sessionId: string; items: RemoteQueuedItem[] } {
   const meta = requireRemoteSession(host.deps.sessions, params.sessionId);
+  ctx?.stampSync?.('queues', meta.id, false);
   return { sessionId: meta.id, items: host.deps.service.getQueuedSnapshot(meta.id) };
 }
 

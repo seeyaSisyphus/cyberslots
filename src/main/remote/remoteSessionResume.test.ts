@@ -77,6 +77,36 @@ describe('RemoteSessionResume 游标协商与环形缓冲', () => {
     ]);
   });
 
+  it('xagent.tasksChanged 按 parentSessionId 去重、race.updated 按 raceId 去重，多实体交错互不吞噬', () => {
+    const resume = new RemoteSessionResume();
+    const start = resume.currentCursor();
+
+    resume.recordBroadcast('xagent.tasksChanged', {
+      parentSessionId: 'p1',
+      tasks: [{ taskId: 't1', status: 'running' }],
+    });
+    resume.recordBroadcast('xagent.tasksChanged', {
+      parentSessionId: 'p2',
+      tasks: [{ taskId: 't2', status: 'running' }],
+    });
+    resume.recordBroadcast('race.updated', { raceId: 'r1', seq: 1 });
+    resume.recordBroadcast('race.updated', { raceId: 'r2', seq: 1 });
+    resume.recordBroadcast('xagent.tasksChanged', {
+      parentSessionId: 'p1',
+      tasks: [{ taskId: 't1', status: 'completed' }],
+    });
+    resume.recordBroadcast('race.updated', { raceId: 'r1', seq: 2 });
+
+    const res = resume.negotiate(start);
+    expect(res.status).toBe('replayed');
+    expect(res.events).toEqual([
+      { method: 'xagent.tasksChanged', params: { parentSessionId: 'p2', tasks: [{ taskId: 't2', status: 'running' }] } },
+      { method: 'race.updated', params: { raceId: 'r2', seq: 1 } },
+      { method: 'xagent.tasksChanged', params: { parentSessionId: 'p1', tasks: [{ taskId: 't1', status: 'completed' }] } },
+      { method: 'race.updated', params: { raceId: 'r1', seq: 2 } },
+    ]);
+  });
+
   it('高频 session.stream / session.taskProgress 折叠为单条 session.invalidate 且推进 seq，不挤爆 256 槽环', () => {
     const resume = new RemoteSessionResume();
     resume.recordBroadcast('approval.new', { sessionId: 'other', requestId: 'r0' });
@@ -196,5 +226,53 @@ describe('RemoteSessionResume 后台连接流式抑制与 dirtySessionIds', () =
     expect(resume.shouldSuppressForHiddenConn('r0:c1', 'session.stream', { sessionId: 's1' })).toBe(true);
     resume.clearConn('r0:c1');
     expect(resume.shouldSuppressForHiddenConn('r0:c1', 'session.stream', { sessionId: 's1' })).toBe(false);
+  });
+});
+
+describe('RemoteSessionResume 跨端契约统一真源与 sync 元数据保留', () => {
+  it('按 parentSessionId / raceId / (sessionId,kind) 保真多实体最新帧，approval.resolved 覆盖配对 approval.new', () => {
+    const resume = new RemoteSessionResume();
+    const c0 = resume.currentCursor();
+
+    resume.recordBroadcast(
+      'xagent.tasksChanged',
+      { parentSessionId: 'p1', tasks: [{ taskId: 't1', status: 'running' }] },
+      { lane: 'xagent', producerEpoch: c0.hostEpoch, revision: 1, key: 'p1' },
+    );
+    resume.recordBroadcast(
+      'xagent.tasksChanged',
+      { parentSessionId: 'p2', tasks: [{ taskId: 't2', status: 'completed' }] },
+      { lane: 'xagent', producerEpoch: c0.hostEpoch, revision: 2, key: 'p2' },
+    );
+    resume.recordBroadcast('race.updated', { raceId: 'r1', revision: 1 });
+    resume.recordBroadcast('race.updated', { raceId: 'r2', revision: 1 });
+    resume.recordBroadcast('approval.new', { sessionId: 's1', requestId: 'req-1' });
+    resume.recordBroadcast(
+      'approval.resolved',
+      { sessionId: 's1', requestId: 'req-1', decision: 'allow' },
+      { lane: 'approvals', producerEpoch: c0.hostEpoch, revision: 3, key: 's1\nreq-1' },
+    );
+    resume.recordBroadcast('session.toolActivity', { sessionId: 's1', kind: 'browser', acting: true, running: 1 });
+    resume.recordBroadcast('session.toolActivity', { sessionId: 's1', kind: 'computer', acting: true, running: 1 });
+
+    const res = resume.negotiate(c0);
+    expect(res.status).toBe('replayed');
+    if (res.status !== 'replayed' || !res.events) return;
+
+    expect(res.events).toHaveLength(7);
+    const xagents = res.events.filter((e) => e.method === 'xagent.tasksChanged');
+    expect(xagents.map((e) => (e.params as { parentSessionId: string }).parentSessionId)).toEqual(['p1', 'p2']);
+    expect(xagents[1]?.sync).toEqual({ lane: 'xagent', producerEpoch: c0.hostEpoch, revision: 2, key: 'p2' });
+
+    const races = res.events.filter((e) => e.method === 'race.updated');
+    expect(races.map((e) => (e.params as { raceId: string }).raceId)).toEqual(['r1', 'r2']);
+
+    const approvals = res.events.filter((e) => e.method.startsWith('approval.'));
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0]?.method).toBe('approval.resolved');
+    expect(approvals[0]?.sync?.revision).toBe(3);
+
+    const tools = res.events.filter((e) => e.method === 'session.toolActivity');
+    expect(tools.map((e) => (e.params as { kind: string }).kind)).toEqual(['browser', 'computer']);
   });
 });

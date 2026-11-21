@@ -57,7 +57,11 @@ import {
   CronRailActResult,
   CronRailDecision,
   WorktreePendingSummary,
+  type RemoteSyncEnvelopeMeta,
 } from '../rpc/protocol';
+import { buildSyncEntityKey } from '@shared/remoteEventContracts';
+import { buildHostProjectionResetPatch } from './remoteHostProjection';
+import { remoteSyncGate } from './syncRequestGate';
 import {
   mergeVisibleSessions,
   nextArchivedListEpoch,
@@ -83,6 +87,8 @@ import {
   normalizeRelayUrl,
   orderRelayCandidates,
   probeRelayReachability,
+  readClientResumeEpoch,
+  readRpcSync,
   type ClientState,
   type ReconnectCause,
 } from '../rpc/client';
@@ -163,6 +169,13 @@ import {
   shouldAnnounceSubagentApply,
 } from '@shared/subagentApply';
 import { type TaskProgressMap } from './taskProgressOverlay';
+import {
+  beginMobileXAgentDigestSync,
+  clearMobileXAgentSession,
+  commitMobileXAgentDigestSnapshot,
+  finishMobileXAgentDigestSync,
+  resetMobileXAgentStore,
+} from './xagentRemoteActions';
 
 /** 输入框文件引用魔法贴草稿（按会话记忆；类型同共享 fileChips 单实现）。 */
 export type DraftFileRef = DraftFileChip;
@@ -395,6 +408,8 @@ export interface RemoteStore extends PersistedState {
   /** 撤回采纳决策，回到选策略关口（race.revokeAdopt；仅裁判未出方案时）。 */
   revokeRaceAdopt: (raceId: string) => Promise<boolean>;
   refreshSessions: () => Promise<void>;
+  /** 仅刷新会话域（sessions + archived + digests），不扇出审批/通知/cron/设置。 */
+  refreshSessionDomain: () => Promise<void>;
   /** 拉取已归档会话（归档页；旧桌面无此方法时静默空数组并标记已加载）。 */
   refreshArchivedSessions: () => Promise<void>;
   /** 还原归档到普通会话列表；成功返回 true 并刷新首页列表。 */
@@ -407,7 +422,7 @@ export interface RemoteStore extends PersistedState {
   /** 会话投影局部乐观补丁（cwd/workspaceRoots/status 等）：RPC 权威返回时已按快照
    *  写回，紧跟着的 listChanged/session.list 对账同值收敛；失败路径由调用方回滚。 */
   patchSession: (sessionId: string, patch: Partial<SessionSummary>) => void;
-  /** 拉首页卡片摘要（session.digests）；在途去重，失败静默。 */
+  /** 拉首页卡片摘要（session.digests）；代次守卫 + XAgent 快照对账，失败静默。 */
   refreshDigests: () => Promise<void>;
   /** 归档会话（左滑手势）：乐观移除 + RPC，失败回滚重拉并 toast；锁定会话不可归档。
    *  乐观移除起立 5s 墓碑拦截归档前生成的推送/旧快照回声（见模块头 ARCHIVE_TOMBSTONE_MS），
@@ -440,7 +455,7 @@ export interface RemoteStore extends PersistedState {
   updateSettings: (patch: PublicSettingsPatch) => Promise<void>;
   showToast: (input: ToastInput, opts?: { actionLabel?: string; onAction?: () => void; duration?: number }) => void;
   setRuntime: (sessionId: string, view: SessionRuntimeView, opts?: { expectedPushGen?: number }) => void;
-  handleEvent: (method: string, params: unknown) => void;
+  handleEvent: (method: string, params: unknown, sync?: RemoteSyncEnvelopeMeta) => void;
   clearStream: (sessionId: string) => void;
   invalidateMessages: (sessionId: string) => void;
   enqueueTo: (sessionId: string, item: QueuedMessage) => boolean;
@@ -757,12 +772,22 @@ export const useRemoteStore = create<RemoteStore>()(
         // 配对 = 明确的换设备意图：无条件清旧 token，防止 connect() 的 onopen
         // 用旧 token 抢先 auth 与 invite 认证在同一连接上赛跑（后到者 -32600）。
         const relayCandidates = [...new Set([relayUrl, ...(relays ?? [])].filter((u) => !!u))];
-        set({ deviceToken: '', deviceId: '', relayUrl, hostId, relayCandidates });
+        remoteSyncGate.resetAll();
         client.clearToken();
         client.resetResumeCursor();
         client.configure(relayUrl, hostId, '');
         resetMobileRuntimeCursors();
         resetAntigravityPoolCache(client.call);
+        resetMobileXAgentStore();
+        bumpRaceWindowEpoch();
+        set({
+          deviceToken: '',
+          deviceId: '',
+          relayUrl,
+          hostId,
+          relayCandidates,
+          ...buildHostProjectionResetPatch(get().queues),
+        });
         client.disconnect();
         client.connect();
       },
@@ -803,36 +828,38 @@ export const useRemoteStore = create<RemoteStore>()(
         if (client.isConnected() && get().deviceToken) {
           void client.call('push.unregister', undefined, 5_000).catch(() => undefined);
         }
+        remoteSyncGate.resetAll();
         client.clearToken();
         client.resetResumeCursor();
         client.disconnect();
         resetMobileRuntimeCursors();
         resetAntigravityPoolCache(client.call);
+        resetMobileXAgentStore();
         bumpRaceWindowEpoch();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], raceViewModels: {}, raceCursors: {}, racesLoaded: false, raceDefaults: null, raceMessages: {}, raceMessageWindows: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, draftSelections: {}, toolActivity: {}, taskProgressByKey: {}, subagentApply: {} });
+        set({
+          deviceToken: '',
+          deviceId: '',
+          relayCandidates: [],
+          ...buildHostProjectionResetPatch(get().queues),
+        });
       },
 
       refreshAll: async (reason?: string) => {
         if (reason !== 'manual' && reason !== 'paired') autoRefreshLastAt = Date.now();
         const epoch = ++sessionListEpoch;
         const archivedEpoch = nextArchivedListEpoch();
-        // 触发源归因（2026-10-08 补）：真机只测得到「有突发」（单窗 76 次被限流 ≈ 5.3/s），
-        // 测不到**是谁触发的** —— 这台手机上 refreshAll 有 15 个调用点，逐点猜无法收口。
-        // 这里只累计不落盘（一次整轮 9 个请求，上报本身也会变成负载），由页面就绪时
-        // 汇成一行走 mlog（见 emitRefreshReasons）。
         refreshReasonCounts[reason ?? 'unknown'] = (refreshReasonCounts[reason ?? 'unknown'] ?? 0) + 1;
-        /** 逐请求结算，**不用 Promise.all 六合一**：限流（4029）与未连接/超时（-32000）
-         *  都是**连接级**的临时拒绝 —— 一个请求被拒不代表其余请求也不可用。旧实现任一
-         *  被拒即整批 reject，`sessionsLoaded` 永远不置真、界面钉在加载态；而 SessionPage
-         *  的兜底重试环以 `sessionsLoaded` 为闸，于是「越限流越重试、越重试越限流」自激。
-         *  真机实测（2026-10-07）：单分钟 222 个 RPC、单窗 145 次被限流、连接被拖到
-         *  rttMax 3095ms 后以 1006 断开。
-         *  注意收益边界：**写入仍以 `session.list` 落地为闸**（两个 set 分支即原有口径），
-         *  这里买到的是「单个投影被拒不再拖垮会话列表落地」，不是「六个字段各自独立落地」。 */
+        const syncTokens = {
+          sessions: remoteSyncGate.beginPull('sessions'),
+          approvals: remoteSyncGate.beginPull('approvals'),
+          notifications: remoteSyncGate.beginPull('notifications'),
+          crons: remoteSyncGate.beginPull('crons'),
+          settings: remoteSyncGate.beginPull('settings'),
+        };
         const settle = <T>(
           p: Promise<T>,
-        ): Promise<{ ok: true; v: T } | { ok: false; err: unknown }> =>
-          p.then((v) => ({ ok: true as const, v })).catch((err: unknown) => ({ ok: false as const, err }));
+        ): Promise<{ ok: true; v: T; sync?: RemoteSyncEnvelopeMeta } | { ok: false; err: unknown }> =>
+          p.then((v) => ({ ok: true as const, v, sync: readRpcSync(p) })).catch((err: unknown) => ({ ok: false as const, err }));
 
         const [sR, aR, apR, nR, cR, stR] = await Promise.all([
           settle(client.call<SessionSummary[]>('session.list')),
@@ -849,6 +876,7 @@ export const useRemoteStore = create<RemoteStore>()(
             archivedEpoch,
             results: [sR, aR, apR, nR, cR, stR],
             isBuried: isSessionBuried,
+            syncTokens,
           },
           get(),
         );
@@ -867,14 +895,26 @@ export const useRemoteStore = create<RemoteStore>()(
         if (!client.isConnected()) return Promise.resolve(null);
         if (approvalsReconcileInFlight) return approvalsReconcileInFlight;
         const run = (async (): Promise<PendingApproval[] | null> => {
+          const tok = remoteSyncGate.beginPull('approvals');
           try {
-            const list = await client.call<PendingApproval[]>('approval.list', undefined, 8_000);
-            // 形状守卫生效：回包不是数组（旧桌面/测试替身）时保持现值，别把横幅刷成空。
-            if (!Array.isArray(list)) return null;
-            set({ approvals: list });
-            return list;
+            const req = client.call<PendingApproval[]>('approval.list', undefined, 8_000);
+            const list = await req;
+            if (!Array.isArray(list)) {
+              remoteSyncGate.abortPull(tok);
+              return null;
+            }
+            const res = remoteSyncGate.resolveCollectionPull(
+              tok,
+              get().approvals,
+              list,
+              (a) => buildSyncEntityKey(a.sessionId, a.requestId),
+              readRpcSync(req),
+            );
+            if (!res.applied) return null;
+            set({ approvals: res.items });
+            return res.items;
           } catch {
-            // 断连 / 限流 / 超时：保持现值 —— 由下一次推送或重连刷新纠正。
+            remoteSyncGate.abortPull(tok);
             return null;
           } finally {
             approvalsReconcileInFlight = undefined;
@@ -903,26 +943,34 @@ export const useRemoteStore = create<RemoteStore>()(
       refreshSubagentApplyStatus: async () => {
         const seq = ++subagentApplySnapshotSeq;
         subagentApplySnapshotPinned = new Set();
+        const tok = remoteSyncGate.beginPull('subagentApply');
         try {
-          const res = await client.call<{ statuses?: SubagentApplyStatus[] }>(SUBAGENT_APPLY_RPC, undefined, 30_000);
-          // 已有更晚的一次刷新发出 → 这次回包是旧账，整表替换会把它盖回去。
-          if (seq !== subagentApplySnapshotSeq) return;
+          const req = client.call<{ statuses?: SubagentApplyStatus[] }>(SUBAGENT_APPLY_RPC, undefined, 30_000);
+          const res = await req;
+          const sync = readRpcSync(req);
+          if (seq !== subagentApplySnapshotSeq) {
+            remoteSyncGate.abortPull(tok);
+            return;
+          }
           const list: SubagentApplyStatus[] = [];
           for (const raw of Array.isArray(res?.statuses) ? res.statuses : []) {
             const clean = normalizeSubagentApplyStatus(raw);
             if (clean) list.push(clean);
           }
           const snapshot = replaceSubagentApplyStatus(list);
-          // 在途期间到达过事件的引擎以事件值为准（快照是更早算出来的那份）。
+          const reconciled = remoteSyncGate.resolveRecordPull(tok, get().subagentApply, snapshot, sync, {
+            preserveKey: (engine) => Boolean(subagentApplySnapshotPinned?.has(engine)),
+          });
+          if (!reconciled.applied) return;
           const cur = get().subagentApply;
-          for (const engine of subagentApplySnapshotPinned) {
-            if (cur[engine]) snapshot[engine] = cur[engine];
-            else delete snapshot[engine];
+          const nextMap = { ...reconciled.record };
+          for (const engine of subagentApplySnapshotPinned ?? []) {
+            if (cur[engine]) nextMap[engine] = cur[engine]!;
+            else delete nextMap[engine];
           }
-          set({ subagentApply: snapshot });
+          set({ subagentApply: nextMap });
         } catch (err) {
-          // 旧桌面没有这个方法：清空而不是留着断线期的旧状态（假排队永远不收敛）。
-          // 其余错误（超时/断连）保留现状——下一次事件或刷新会纠正。
+          remoteSyncGate.abortPull(tok);
           if (seq === subagentApplySnapshotSeq && err instanceof RpcError && err.code === -32601) {
             set({ subagentApply: {} });
           }
@@ -932,30 +980,53 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       refreshDigests: async () => {
+        const seq = beginMobileXAgentDigestSync();
+        const tok = remoteSyncGate.beginPull('digests');
         try {
-          const list = await client.call<SessionDigest[]>('session.digests', undefined, 30_000);
-          const next: Record<string, SessionDigest> = {};
-          for (const d of list) next[d.id] = d;
-          set({ digests: next });
+          const req = client.call<SessionDigest[]>('session.digests', undefined, 30_000);
+          const list = await req;
+          const sync = readRpcSync(req);
+          if (!Array.isArray(list)) {
+            remoteSyncGate.abortPull(tok);
+            return;
+          }
+          if (!remoteSyncGate.acceptScalarPull(tok, sync).accept) return;
+          const next = commitMobileXAgentDigestSnapshot(seq, list, get().digests);
+          if (next) set({ digests: next });
         } catch {
+          remoteSyncGate.abortPull(tok);
           /* 静默：老桌面 -32601 / 断连窗口 —— 卡片按缺省渲染 */
+        } finally {
+          finishMobileXAgentDigestSync(seq);
         }
       },
 
       refreshSessions: async () => {
         const epoch = ++sessionListEpoch;
+        const tok = remoteSyncGate.beginPull('sessions');
         try {
-          const sessions = await client.call<SessionSummary[]>('session.list');
-          // 旧回包作废（已有更新请求发出）；墓碑滤掉旧快照里刚划走的会话。
-          // 形状守卫：非数组回包保持现值，勿把 `{}` 写进 sessions（下游 filter 会崩）。
+          const req = client.call<SessionSummary[]>('session.list');
+          const sessions = await req;
+          const sync = readRpcSync(req);
           if (epoch === sessionListEpoch && Array.isArray(sessions)) {
-            const visible = mergeVisibleSessions(get().sessions, sessions.filter((s) => !isSessionBuried(s.id)));
-            set({ sessions: visible, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
+            const filtered = sessions.filter((s) => !isSessionBuried(s.id));
+            const res = remoteSyncGate.resolveCollectionPull(tok, get().sessions, filtered, (s) => s.id, sync);
+            if (res.applied) {
+              const visible = mergeVisibleSessions(get().sessions, res.items);
+              set({ sessions: visible, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
+            }
+          } else {
+            remoteSyncGate.abortPull(tok);
           }
         } catch {
+          remoteSyncGate.abortPull(tok);
           /* 静默 */
         }
         void get().refreshDigests(); // 列表与摘要同轮（sessions tab 回访即刷新卡片）
+      },
+
+      refreshSessionDomain: async () => {
+        await Promise.all([get().refreshSessions(), get().refreshArchivedSessions()]);
       },
 
       refreshArchivedSessions: () =>
@@ -966,6 +1037,7 @@ export const useRemoteStore = create<RemoteStore>()(
         }),
 
       refreshRaces: async (sessionId) => {
+        const baselineCursors = get().raceCursors ?? {};
         try {
           const result = await client.call<unknown>(
             'race.list',
@@ -982,6 +1054,7 @@ export const useRemoteStore = create<RemoteStore>()(
               },
               list,
               sessionId,
+              { baselineCursors },
             ),
             racesLoaded: true,
           }));
@@ -1288,6 +1361,7 @@ export const useRemoteStore = create<RemoteStore>()(
         burySession(sessionId);
         try {
           await client.call('session.setArchived', { sessionId, archived: true });
+          clearMobileXAgentSession(sessionId);
         } catch (err) {
           const code = err instanceof RpcError ? err.code : 0;
           if (code === 4011) get().showToast(translate('archiveLockedToast'));
@@ -1365,6 +1439,7 @@ export const useRemoteStore = create<RemoteStore>()(
         set({ archivedSessions: prev.filter((s) => s.id !== sessionId) });
         try {
           await client.call('session.delete', { sessionId }, 120_000);
+          clearMobileXAgentSession(sessionId);
           get().showToast(translate('archivedDeleteToast'));
           return true;
         } catch {
@@ -1477,15 +1552,23 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       refreshCronRuns: async (taskId) => {
+        const tok = remoteSyncGate.beginPull('cronRuns', taskId ?? '*');
         try {
-          const res = await client.call<{ runs: CronRun[] }>('cron.runs', taskId ? { taskId } : {}, 30_000);
+          const req = client.call<{ runs: CronRun[] }>('cron.runs', taskId ? { taskId } : {}, 30_000);
+          const res = await req;
+          const sync = readRpcSync(req);
           // 旧桌面无此方法 / 响应缺 runs：保留旧快照（cron.runsUpdated 推送自愈）。
-          if (!res || !Array.isArray(res.runs)) return;
+          if (!res || !Array.isArray(res.runs)) {
+            remoteSyncGate.abortPull(tok);
+            return;
+          }
+          if (!remoteSyncGate.acceptScalarPull(tok, sync).accept) return;
           const runs = res.runs;
           // taskId 过滤拉取只覆盖该任务切片，其余任务台账保留；全量拉取整体替换。
           if (taskId) set({ cronRuns: [...get().cronRuns.filter((r) => r.taskId !== taskId), ...runs] });
           else set({ cronRuns: runs });
         } catch {
+          remoteSyncGate.abortPull(tok);
           /* 网络失败：保留旧快照 */
         }
       },
@@ -1499,10 +1582,18 @@ export const useRemoteStore = create<RemoteStore>()(
         if (result.session) get().upsertSession(result.session);
         // 任务归属/列表变了：补拉全量任务，火起来的徽标与候选清单立即对齐
         // （桌面 cron.updated 推送仍会二次自愈，失败不阻断表态）。
+        const tok = remoteSyncGate.beginPull('crons');
         try {
-          const crons = await client.call<RemoteCronTask[]>('cron.list');
-          set({ crons: Array.isArray(crons) ? crons : get().crons });
+          const req = client.call<RemoteCronTask[]>('cron.list');
+          const crons = await req;
+          const sync = readRpcSync(req);
+          if (Array.isArray(crons) && remoteSyncGate.acceptScalarPull(tok, sync).accept) {
+            set({ crons });
+          } else {
+            remoteSyncGate.abortPull(tok);
+          }
         } catch {
+          remoteSyncGate.abortPull(tok);
           /* 忽略：推送自愈 */
         }
         return result;
@@ -1541,16 +1632,24 @@ export const useRemoteStore = create<RemoteStore>()(
         clearCtxOverflowDismissIfResolved(set, get, sessionId, view.usage);
       },
 
-      handleEvent: (method, paramsRaw) => {
-        applyRemoteStoreEvent(method, paramsRaw, set, get, {
-          call: client.call.bind(client),
-          scheduleListRefresh,
-          scheduleDigestRefresh,
-          isSessionBuried,
-          clearCtxOverflow: (sid, usage) => clearCtxOverflowDismissIfResolved(set, get, sid, usage),
-          foldRuntimePush: foldMobileRuntimePush,
-          foldUsagePush: foldMobileUsagePush,
-        });
+      handleEvent: (method, paramsRaw, sync) => {
+        applyRemoteStoreEvent(
+          method,
+          paramsRaw,
+          set,
+          get,
+          {
+            call: client.call.bind(client),
+            poolCacheKey: client.call,
+            scheduleListRefresh,
+            scheduleDigestRefresh,
+            isSessionBuried,
+            clearCtxOverflow: (sid, usage) => clearCtxOverflowDismissIfResolved(set, get, sid, usage),
+            foldRuntimePush: foldMobileRuntimePush,
+            foldUsagePush: foldMobileUsagePush,
+          },
+          sync,
+        );
       },
 
       clearStream: (sessionId) => {
@@ -1753,7 +1852,7 @@ function scheduleListRefresh(): void {
   if (listRefreshTimer) return;
   listRefreshTimer = setTimeout(() => {
     listRefreshTimer = undefined;
-    void useRemoteStore.getState().refreshAll('list-changed');
+    void useRemoteStore.getState().refreshSessionDomain();
   }, 600);
 }
 
@@ -1956,7 +2055,10 @@ export function connStatePatch(state: ClientState): { connState: ClientState; de
 function ensureClientWiring(): void {
   if (!wiringDone) {
     wiringDone = true;
-    client.onState((st) => useRemoteStore.setState(connStatePatch(st)));
+    client.onState((st) => {
+      if (st === 'ready') remoteSyncGate.setAuthoritativeEpoch(readClientResumeEpoch(client));
+      useRemoteStore.setState(connStatePatch(st));
+    });
     // 日志上报出口：连接 ready 即挂上（早于任何业务 RPC）。不用 hydrated 门控 ——
     // 水合是异步的，首屏日志会在门控打开前积压甚至丢上下文。
     // 挂上时顺带把上次异常启动的面包屑送出去（闪退发生在 auth 之前，只能下次启动回传）。
@@ -1981,10 +2083,19 @@ function ensureClientWiring(): void {
     client.onRevoked(() => {
       // 先 stop 再清 token/跳 #pair：撤销是权威结论，supervisor 不得换腿/探测（E15/I11）。
       failover?.stop();
-      useRemoteStore.setState({ deviceToken: '', deviceId: '' });
+      remoteSyncGate.resetAll();
+      resetMobileRuntimeCursors();
+      resetAntigravityPoolCache(client.call);
+      resetMobileXAgentStore();
+      bumpRaceWindowEpoch();
+      useRemoteStore.setState({
+        deviceToken: '',
+        deviceId: '',
+        ...buildHostProjectionResetPatch(useRemoteStore.getState().queues),
+      });
       location.hash = '#pair';
     });
-    client.onEvent((method, params) => useRemoteStore.getState().handleEvent(method, params));
+    client.onEvent((method, params, sync) => useRemoteStore.getState().handleEvent(method, params, sync));
     client.setCanResume(() => useRemoteStore.getState().sessionsLoaded);
     client.onProbeDead(() => failover?.onProbeDead());
     // store 层唯一决策者：状态机只经 deps 触达 client/store，便于 fake deps 单测（§5.3）。

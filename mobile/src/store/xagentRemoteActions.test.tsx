@@ -13,7 +13,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { XAgentReturnMode, XAgentTaskPublicView } from '@shared/xagent';
 import {
+  beginMobileXAgentDigestSync,
   clearMobileXAgentAskReturn,
+  commitMobileXAgentDigestSnapshot,
+  finishMobileXAgentDigestSync,
   handleXAgentRemoteEvent,
   mergeMobileXAgentSignals,
   registerXAgentRpcTransport,
@@ -240,11 +243,129 @@ describe('xagentRemoteActions & useMobileXAgentBridge', () => {
     const merged = mergeMobileXAgentSignals(
       {
         cold: { xagentAt: 4000, bgActive: true },
+        bgOnlyNewDesktop: { xagentAt: 4100, bgActive: true, xagentActive: false },
         [SID]: { xagentAt: 2000, bgActive: false },
       },
       useMobileXAgentStore.getState().parentSignals,
     );
     expect(merged.cold).toEqual({ activeAt: 4000, active: true });
+    expect(merged.bgOnlyNewDesktop).toEqual({ activeAt: 4100, active: false });
     expect(merged[SID]).toEqual({ activeAt: 3500, active: true });
+  });
+
+  it('commitMobileXAgentDigestSnapshot 精确收敛断线期残留的 active:true 并裁剪已归档/删除父会话', () => {
+    handleXAgentRemoteEvent('xagent.tasksChanged', {
+      parentSessionId: SID,
+      tasks: [makeTask('t-run', 'running', { startedAt: 1000, updatedAt: 3500 })],
+    });
+    handleXAgentRemoteEvent('xagent.tasksChanged', {
+      parentSessionId: 's-archived',
+      tasks: [makeTask('t-arch', 'running', { parentSessionId: 's-archived', startedAt: 1000, updatedAt: 2500 })],
+    });
+    useMobileXAgentStore.getState().setAskReturn('s-archived', [
+      makeTask('t-arch-done', 'completed', { parentSessionId: 's-archived' }),
+    ]);
+
+    const seq = beginMobileXAgentDigestSync();
+    const committed = commitMobileXAgentDigestSnapshot(seq, [
+      { id: SID, xagentActive: false, xagentAt: 4200 },
+      { id: 's-bg-only', bgActive: true, xagentActive: false, xagentAt: 3000 },
+    ]);
+    finishMobileXAgentDigestSync(seq);
+
+    expect(committed?.[SID]?.xagentActive).toBe(false);
+    expect(useMobileXAgentStore.getState().parentSignals[SID]).toEqual({ activeAt: 4200, active: false });
+    expect(useMobileXAgentStore.getState().parentSignals['s-bg-only']).toEqual({ activeAt: 3000, active: false });
+    expect(useMobileXAgentStore.getState().parentSignals['s-archived']).toBeUndefined();
+    expect(useMobileXAgentStore.getState().askReturn['s-archived']).toBeUndefined();
+  });
+
+  it('快照在途期间收到 live push：pinned 会话保留 live，其他会话正常按快照收敛', () => {
+    handleXAgentRemoteEvent('xagent.tasksChanged', {
+      parentSessionId: 's-other',
+      tasks: [makeTask('t-o', 'running', { parentSessionId: 's-other', startedAt: 1000, updatedAt: 2000 })],
+    });
+
+    const seq = beginMobileXAgentDigestSync();
+    handleXAgentRemoteEvent('xagent.tasksChanged', {
+      parentSessionId: SID,
+      tasks: [makeTask('t-done', 'completed', { startedAt: 1000, updatedAt: 5000, endedAt: 5000 })],
+    });
+
+    const committed = commitMobileXAgentDigestSnapshot(seq, [
+      { id: SID, bgActive: true, xagentActive: true, xagentAt: 1500 },
+      { id: 's-other', xagentActive: false, xagentAt: 2500 },
+    ]);
+    finishMobileXAgentDigestSync(seq);
+
+    expect(useMobileXAgentStore.getState().parentSignals[SID]).toEqual({ activeAt: 5000, active: false });
+    expect(committed?.[SID]?.xagentActive).toBe(false);
+    expect(committed?.[SID]?.bgActive).toBeUndefined();
+    expect(useMobileXAgentStore.getState().parentSignals['s-other']).toEqual({ activeAt: 2500, active: false });
+  });
+
+  it('老桌面缺省 xagentActive 时不猜 false，走 xagent.tasks 补拉；不支持时不制造假 idle', async () => {
+    handleXAgentRemoteEvent('xagent.tasksChanged', {
+      parentSessionId: SID,
+      tasks: [makeTask('t-run', 'running', { startedAt: 1000, updatedAt: 3500 })],
+    });
+    const callMock = vi.fn().mockResolvedValue({
+      tasks: [makeTask('t-run', 'completed', { startedAt: 1000, updatedAt: 4800, endedAt: 4800 })],
+    });
+    registerXAgentRpcTransport({ call: callMock });
+
+    const seq1 = beginMobileXAgentDigestSync();
+    commitMobileXAgentDigestSnapshot(seq1, [{ id: SID, bgActive: false, xagentAt: 3500 }]);
+    finishMobileXAgentDigestSync(seq1);
+
+    // 同步阶段未直接翻成 false，而是触发 xagent.tasks 对账
+    expect(useMobileXAgentStore.getState().parentSignals[SID]?.active).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(callMock).toHaveBeenCalledWith('xagent.tasks', { sessionId: SID });
+    expect(useMobileXAgentStore.getState().parentSignals[SID]).toEqual({ activeAt: 4800, active: false });
+
+    // 老桌面 xagent.tasks 抛错（-32601）时保留当前实时信号
+    handleXAgentRemoteEvent('xagent.tasksChanged', {
+      parentSessionId: 's-old',
+      tasks: [makeTask('t-old', 'running', { parentSessionId: 's-old', startedAt: 1000, updatedAt: 3500 })],
+    });
+    callMock.mockRejectedValueOnce(new Error('method_not_found'));
+    const seq2 = beginMobileXAgentDigestSync();
+    commitMobileXAgentDigestSnapshot(seq2, [{ id: 's-old', bgActive: false, xagentAt: 3500 }]);
+    finishMobileXAgentDigestSync(seq2);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useMobileXAgentStore.getState().parentSignals['s-old']?.active).toBe(true);
+  });
+
+  it('reset() 使旧在途 xagent.tasks 回包作废且不影响新一轮水合，空 askReturnReady 具备清空语义', async () => {
+    const resolvers: Array<(v: unknown) => void> = [];
+    const callMock = vi.fn().mockImplementation(
+      () => new Promise((res) => { resolvers.push(res); }),
+    );
+    registerXAgentRpcTransport({ call: callMock });
+
+    const p1 = useMobileXAgentStore.getState().hydrateAskReturn(SID, true);
+    resetMobileXAgentStore();
+    const p2 = useMobileXAgentStore.getState().hydrateAskReturn(SID, true);
+    expect(callMock).toHaveBeenCalledTimes(2);
+
+    // 旧在途回包先到：不得写回 store，也不得删掉第二轮在途句柄
+    resolvers[0]!({ tasks: [makeTask('stale-t', 'completed')] });
+    await p1;
+    expect(useMobileXAgentStore.getState().askReturn[SID]).toBeUndefined();
+
+    // 若第二轮仍在途，再次调用同会话水合应复用 p2（未被 p1 finally 误删，不发第 3 次 RPC）
+    const p2Dup = useMobileXAgentStore.getState().hydrateAskReturn(SID, true);
+    expect(callMock).toHaveBeenCalledTimes(2);
+
+    resolvers[1]!({ tasks: [makeTask('fresh-t', 'completed')] });
+    await Promise.all([p2, p2Dup]);
+    expect(useMobileXAgentStore.getState().askReturn[SID]?.map((t) => t.taskId)).toEqual(['fresh-t']);
+
+    // 空 askReturnReady 快照应清空既有 askReturn
+    handleXAgentRemoteEvent('xagent.askReturnReady', { parentSessionId: SID, tasks: [] });
+    expect(useMobileXAgentStore.getState().askReturn[SID]).toBeUndefined();
   });
 });

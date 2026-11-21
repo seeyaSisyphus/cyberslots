@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { translate } from '../../i18n';
 import { useForeground } from '../../hooks/useForeground';
-import type { EngineInfo, RemoteMessage, RemoteQueuedItem } from '../../rpc/protocol';
+import type { EngineInfo, RemoteMessage, RemoteQueuedItem, RemoteToolActivitySnapshot } from '../../rpc/protocol';
+import { buildSyncEntityKey } from '@shared/remoteEventContracts';
+import { readRpcSync } from '../../rpc/client';
+import { remoteSyncGate } from '../../store/syncRequestGate';
+import { reconcileToolActivitiesSnapshot } from '../../store/taskProgressOverlay';
 import { useDispatchAbortedEffect } from '../../store/dispatchAborted';
 import {
   OLDER_PAGE_MAX_WITH_ANCHOR,
@@ -686,12 +690,59 @@ export function useSessionMessages({
   useEffect(() => {
     if (effectiveArchivedView || connState !== 'ready' || !sessionsLoaded) return;
     let alive = true;
-    void client
-      .call<{ sessionId: string; items: RemoteQueuedItem[] }>('session.getQueued', { sessionId }, 20_000)
+    const queuedTok = remoteSyncGate.beginPull('queues', sessionId);
+    const queuedReq = client.call<{ sessionId: string; items: RemoteQueuedItem[] }>('session.getQueued', { sessionId }, 20_000);
+    void queuedReq
       .then((r) => {
-        if (alive && r && Array.isArray(r.items)) applyQueuedSnapshot(sessionId, r.items);
+        const sync = readRpcSync(queuedReq);
+        const decision = remoteSyncGate.acceptScalarPull(queuedTok, sync);
+        if (alive && decision.accept && r && Array.isArray(r.items)) applyQueuedSnapshot(sessionId, r.items);
       })
-      .catch(() => undefined);
+      .catch(() => {
+        remoteSyncGate.abortPull(queuedTok);
+      });
+    const activityTok = remoteSyncGate.beginPull('toolActivity', sessionId);
+    const activityReq = client.call<RemoteToolActivitySnapshot>('screencast.activity', { sessionId }, 8_000);
+    void activityReq
+      .then((snap) => {
+        const sync = readRpcSync(activityReq);
+        if (!alive || !snap || !Array.isArray(snap.activities)) {
+          remoteSyncGate.abortPull(activityTok);
+          return;
+        }
+        const browserKey = buildSyncEntityKey(sessionId, 'browser');
+        const computerKey = buildSyncEntityKey(sessionId, 'computer');
+        const incomingByKey: Record<string, RemoteToolActivitySnapshot['activities'][number]> = {};
+        for (const act of snap.activities) {
+          if (act.sessionId === sessionId && (act.kind === 'browser' || act.kind === 'computer')) {
+            incomingByKey[buildSyncEntityKey(sessionId, act.kind)] = act;
+          }
+        }
+        useRemoteStore.setState((s) => {
+          const curEntry = s.toolActivity[sessionId] ?? {};
+          const curByKey: Record<string, RemoteToolActivitySnapshot['activities'][number]> = {};
+          if (curEntry.browser) curByKey[browserKey] = curEntry.browser;
+          if (curEntry.computer) curByKey[computerKey] = curEntry.computer;
+          const resolved = remoteSyncGate.resolveScopedRecordPull(
+            activityTok,
+            [browserKey, computerKey],
+            curByKey,
+            incomingByKey,
+            sync,
+          );
+          if (!resolved.applied) return {};
+          return {
+            toolActivity: reconcileToolActivitiesSnapshot(
+              s.toolActivity,
+              sessionId,
+              Object.values(resolved.record),
+            ),
+          };
+        });
+      })
+      .catch(() => {
+        remoteSyncGate.abortPull(activityTok);
+      });
     // runtime（模型/思考深度/权限模式）同样在断线窗口丢推送且无对账——已有值时
     // 2.5s 韧性补拉不触发，这里随重连强制刷新一次，避免标签长期停留在旧值。
     const expectedPushGen = getRuntimePushGen(sessionId);

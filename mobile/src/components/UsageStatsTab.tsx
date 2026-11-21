@@ -257,6 +257,19 @@ export default function UsageStatsTab(): JSX.Element {
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const sortBtnRef = useRef<HTMLButtonElement | null>(null);
   const [anchorRect, setAnchorRect] = useState<DOMRect | null>(null);
+  // 并发拉取仲裁：筛选/范围/引擎变化会重发 RPC，慢回包不得覆盖新选择。
+  // 每次 stats 拉取自增 epoch；quota 是独立通道，单独一套 epoch，互不作废。
+  const reqEpochRef = useRef(0);
+  const quotaReqEpochRef = useRef(0);
+  const disposedRef = useRef(false);
+  useEffect(() => {
+    disposedRef.current = false;
+    return () => {
+      disposedRef.current = true;
+      reqEpochRef.current += 1;
+      quotaReqEpochRef.current += 1;
+    };
+  }, []);
 
   const handleOpenSortMenu = (): void => {
     if (sortBtnRef.current) {
@@ -271,6 +284,8 @@ export default function UsageStatsTab(): JSX.Element {
     saveModelSort(newSort);
   };
   const load = useCallback(async (): Promise<void> => {
+    if (disposedRef.current) return;
+    const myEpoch = ++reqEpochRef.current;
     const { start, end } = resolveUsageRange(range);
     setLoading(true);
     try {
@@ -279,20 +294,37 @@ export default function UsageStatsTab(): JSX.Element {
         endTs: end,
         engine: engine === 'all' ? undefined : engine,
       });
-      setData(result);
-      setError(false);
+      // 已有更新的筛选请求发出 → 本回包作废（连 error/loading 也不得提交）。
+      if (!disposedRef.current && myEpoch === reqEpochRef.current) {
+        setData(result);
+        setError(false);
+      }
     } catch {
-      setError(true);
+      if (!disposedRef.current && myEpoch === reqEpochRef.current) {
+        setError(true);
+      }
     } finally {
-      setLoading(false);
+      // 被替换的请求不清 loading：由接替它的最新请求负责收尾；卸载后同样不再写状态。
+      if (!disposedRef.current && myEpoch === reqEpochRef.current) {
+        setLoading(false);
+      }
     }
   }, [engine, range, usageGroupingEnabled]);
 
   const loadQuotas = useCallback((): void => {
+    const myEpoch = ++quotaReqEpochRef.current;
     void client
       .call<ProviderQuotaInfo[]>('usage.providerQuota', {}, 20_000)
-      .then(setQuotas)
-      .catch(() => setQuotas([]));
+      .then((next) => {
+        if (!disposedRef.current && myEpoch === quotaReqEpochRef.current) {
+          setQuotas(next);
+        }
+      })
+      .catch(() => {
+        if (!disposedRef.current && myEpoch === quotaReqEpochRef.current) {
+          setQuotas([]);
+        }
+      });
   }, []);
 
   const loadAvailability = useCallback((force = false): void => {
@@ -345,7 +377,12 @@ export default function UsageStatsTab(): JSX.Element {
   useEffect(() => {
     void load();
     const id = window.setInterval(() => void load(), REFRESH_MS);
-    return () => window.clearInterval(id);
+    return () => {
+      window.clearInterval(id);
+      // 本效应发起的在途请求作废：下一次筛选/范围变化由新请求接管 loading 收尾，
+      // 旧回包不得再写 stats/error。组件卸载时的作废由顶层 disposed effect 负责。
+      reqEpochRef.current += 1;
+    };
   }, [load]);
 
   useEffect(() => {

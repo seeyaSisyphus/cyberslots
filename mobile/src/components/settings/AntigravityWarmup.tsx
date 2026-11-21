@@ -30,6 +30,7 @@ import {
   resolveWarmupChannelSelection,
   sanitizeAntigravityWarmup,
   type AntigravityWarmupChannelResult,
+  type AntigravityWarmupSettings,
   type AntigravityWarmupSettingsPatch,
   type AntigravityWarmupStatus,
 } from '@shared/antigravityWarmup';
@@ -40,7 +41,9 @@ import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { useHaptic } from '../../hooks/useHaptic';
 import { useT } from '../../i18n';
 import type { PublicSettingsPatch, RemoteEngineModelOption } from '../../rpc/protocol';
+import { readRpcSync } from '../../rpc/client';
 import { client, useRemoteStore } from '../../store/remoteStore';
+import { remoteSyncGate } from '../../store/syncRequestGate';
 import { BrandSpinner } from '../BrandSpinner';
 import { MobileSelect } from '../SelectSheet';
 import { SettingGroup, SettingRow, Toggle } from '../SettingRow';
@@ -50,6 +53,22 @@ export interface AntigravityWarmupProps {
   pool: AntigravityAccountPoolSnapshot | undefined;
   models: readonly RemoteEngineModelOption[];
   commit: (patch: PublicSettingsPatch) => void;
+}
+
+/**
+ * 设置快照的稳定取值签名（只含 UI 消费的字段，通道顺序固定）。
+ * 同步本地草稿时用它做值相等判断：对象引用变化但取值等价的重投递不得重置编辑态。
+ */
+function warmupValueSignature(settings: AntigravityWarmupSettings): string {
+  return JSON.stringify([
+    settings.enabled,
+    settings.slots,
+    settings.prompt,
+    ANTIGRAVITY_WARMUP_CHANNELS.map((channel) => {
+      const cfg = settings.channels[channel] ?? { enabled: true };
+      return [channel, cfg.enabled, cfg.modelId ?? '', cfg.effort ?? ''];
+    }),
+  ]);
 }
 
 export function AntigravityWarmup({
@@ -62,6 +81,7 @@ export function AntigravityWarmup({
   const rawWarmup = useRemoteStore((s) => s.settings?.antigravityWarmup);
   const status = useRemoteStore((s) => s.antigravityWarmupStatus);
   const warmup = useMemo(() => sanitizeAntigravityWarmup(rawWarmup), [rawWarmup]);
+  const warmupSignature = useMemo(() => warmupValueSignature(warmup), [warmup]);
 
   const [promptDraft, setPromptDraft] = useState(warmup.prompt);
   const [running, setRunning] = useState(false);
@@ -70,44 +90,55 @@ export function AntigravityWarmup({
   useBackIntercept(resultsOpen, () => setResultsOpen(false));
   const mountedRef = useRef(true);
   const promptFocusedRef = useRef(false);
+  const promptDirtyRef = useRef(false);
   const promptDraftRef = useRef(warmup.prompt);
   const committedPromptRef = useRef(warmup.prompt);
+  const lastSyncedPromptRef = useRef(warmup.prompt);
+  const warmupSignatureRef = useRef(warmupSignature);
   const commitRef = useRef(commit);
   commitRef.current = commit;
 
   useEffect(() => {
+    // 值等价的重投递（新对象、同取值）不动本地编辑态；只有真正变化到 prompt 时才同步。
+    if (warmupSignature === warmupSignatureRef.current) return;
+    warmupSignatureRef.current = warmupSignature;
+    if (warmup.prompt === lastSyncedPromptRef.current) return;
+    lastSyncedPromptRef.current = warmup.prompt;
     committedPromptRef.current = warmup.prompt;
-    if (!promptFocusedRef.current) {
-      promptDraftRef.current = warmup.prompt;
-      setPromptDraft(warmup.prompt);
-    }
-  }, [warmup.prompt]);
+    // 用户正在输入/有未保存草稿：保留本地草稿，失焦或卸载时再冲刷；服务端已同步到 committed。
+    if (promptFocusedRef.current || promptDirtyRef.current) return;
+    promptDraftRef.current = warmup.prompt;
+    setPromptDraft(warmup.prompt);
+  }, [warmup.prompt, warmupSignature]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      // 仅在用户确实改过且未失焦冲刷时提交，避免把「只聚焦未编辑」的旧草稿反写覆盖服务端推送。
       const pending = promptDraftRef.current.trim().slice(0, ANTIGRAVITY_WARMUP_PROMPT_MAX_LEN);
-      if (pending !== committedPromptRef.current) {
+      if (promptDirtyRef.current && pending !== committedPromptRef.current) {
         committedPromptRef.current = pending;
         commitRef.current({ antigravityWarmup: { prompt: pending } });
       }
+      promptDirtyRef.current = false;
     };
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    const statusBeforeFetch = useRemoteStore.getState().antigravityWarmupStatus;
-    void client
-      .call<AntigravityWarmupStatus>('antigravity.warmupStatus', {}, 20_000)
+    const tok = remoteSyncGate.beginPull('antigravityWarmup');
+    const req = client.call<AntigravityWarmupStatus>('antigravity.warmupStatus', {}, 20_000);
+    void req
       .then((snap) => {
-        if (cancelled || !snap) return;
-        // 仅当在途期间没有收到实时推送/手动回包覆盖时才写入初始快照，避免旧结果回滚。
-        if (useRemoteStore.getState().antigravityWarmupStatus === statusBeforeFetch) {
-          useRemoteStore.setState({ antigravityWarmupStatus: snap });
-        }
+        const sync = readRpcSync(req);
+        const decision = remoteSyncGate.acceptScalarPull(tok, sync);
+        if (cancelled || !snap || !decision.accept) return;
+        useRemoteStore.setState({ antigravityWarmupStatus: snap });
       })
-      .catch(() => undefined);
+      .catch(() => {
+        remoteSyncGate.abortPull(tok);
+      });
     return () => {
       cancelled = true;
     };
@@ -132,6 +163,16 @@ export function AntigravityWarmup({
   };
 
   const flushPrompt = (draft: string): void => {
+    const wasDirty = promptDirtyRef.current;
+    promptDirtyRef.current = false;
+    if (!wasDirty) {
+      // 只聚焦未编辑：若期间收到服务端新值，失焦时让视图追上，不把旧草稿写回。
+      if (mountedRef.current && promptDraftRef.current !== committedPromptRef.current) {
+        promptDraftRef.current = committedPromptRef.current;
+        setPromptDraft(committedPromptRef.current);
+      }
+      return;
+    }
     const nextPrompt = draft.trim().slice(0, ANTIGRAVITY_WARMUP_PROMPT_MAX_LEN);
     if (nextPrompt !== committedPromptRef.current) {
       committedPromptRef.current = nextPrompt;
@@ -240,6 +281,7 @@ export function AntigravityWarmup({
             }}
             onChange={(e) => {
               const nextDraft = e.target.value;
+              promptDirtyRef.current = true;
               promptDraftRef.current = nextDraft;
               setPromptDraft(nextDraft);
             }}

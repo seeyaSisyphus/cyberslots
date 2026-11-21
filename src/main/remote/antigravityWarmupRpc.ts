@@ -18,6 +18,7 @@ import {
 import { getAntigravityWarmupService } from '../engine/antigravity/antigravityWarmup';
 import { RemoteError } from './deviceRegistry';
 import { log } from '../log/logger';
+import type { RpcCtx } from './rpcShared';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -58,9 +59,11 @@ export function validateAndMergeWarmupPatch(
 export async function antigravityWarmupRpc(
   method: string,
   params: Record<string, unknown>,
+  ctx?: RpcCtx,
 ): Promise<AntigravityWarmupStatus> {
   const svc = getAntigravityWarmupService();
   if (method === 'antigravity.warmupStatus') {
+    ctx?.stampSync?.('antigravityWarmup', '*', true);
     return svc ? svc.status() : { running: false, activeSlots: [], accounts: [] };
   }
   if (method === 'antigravity.warmupRun') {

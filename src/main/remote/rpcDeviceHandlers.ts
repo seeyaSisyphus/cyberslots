@@ -3,8 +3,9 @@
  */
 import { type SessionUsageCost, type UsageStatsQuery, type UsageStatsResult, type TurnUsageCostRequest, coerceEngineId } from '@shared/types';
 import { inferDeathHypothesis } from '@shared/bootTrace';
-import type { RemoteTerminalOpenResult, RemoteTerminalEntry, RemoteTurnUsageCost, RemotePushDeviceView, RemoteVisibilityResult, WebPushConfig, WebPushPayload, RemoteScreencastSubscribeResult, RemoteScreencastSnapshotResult, RemoteScreencastUnlockResult } from '@shared/remote';
+import type { RemoteTerminalOpenResult, RemoteTerminalEntry, RemoteTurnUsageCost, RemotePushDeviceView, RemoteVisibilityResult, WebPushConfig, WebPushPayload, RemoteScreencastSubscribeResult, RemoteScreencastSnapshotResult, RemoteScreencastUnlockResult, RemoteToolActivitySnapshot } from '@shared/remote';
 import { log, writeMobileLogs, type LogData, type RendererLogEntry } from '../log/logger';
+import { L } from '../i18n';
 import { RemoteError } from './deviceRegistry';
 import { buildTencentAsrWsUrl, generateTencentVoiceId } from '../stt/tencent/TencentAsrAuth';
 import { issueVertexClientToken } from '../stt/vertex/VertexAuth';
@@ -53,7 +54,7 @@ export function pushUnregister(host: RpcDeviceHost, ctx: RpcCtx): { ok: true } {
 export async function pushTest(host: RpcDeviceHost, ctx: RpcCtx): Promise<{ ok: boolean; reason?: 'no_subscription' | 'send_failed' }> {
   const payload: WebPushPayload = {
     title: 'CyberSlots Remote',
-    body: '系统通知已接通，点击回到 CyberSlots。',
+    body: L('系统通知已接通，点击回到 CyberSlots。', 'Notifications are connected. Tap to return to CyberSlots.'),
     url: '#home',
     tag: 'cyberslots:test',
   };
@@ -499,6 +500,13 @@ export function screencastUnsubscribe(host: RpcDeviceHost, params: Record<string
 export function screencastSnapshot(host: RpcDeviceHost, params: Record<string, unknown>): Promise<RemoteScreencastSnapshotResult> {
   const meta = requireRemoteSession(host.deps.sessions, params.sessionId);
   return requireHub(host).snapshot(meta.id);
+}
+
+export function screencastActivity(host: RpcDeviceHost, params: Record<string, unknown>, ctx?: RpcCtx): RemoteToolActivitySnapshot {
+  const meta = requireRemoteSession(host.deps.sessions, params.sessionId);
+  const hub = requireHub(host);
+  ctx?.stampSync?.('toolActivity', meta.id, false);
+  return { sessionId: meta.id, activities: hub.toolActivitiesFor(meta.id) };
 }
 
 /** screencast.input — 触控注入。闸口全在 hub（总开关/源档位/口令放行/坐标反算）；

@@ -307,4 +307,69 @@ describe('ScreencastHub', () => {
     expect(h.pushedBin).toHaveLength(2);
     expect(h.pushedBin[1]!.connId).toBe('c-bin2');
   });
+
+  it('toolActivitiesFor：返回在跑的 browser/computer 活动（含摘要与 running），停跑即排除；activityFor 计数同步归零', () => {
+    const h = makeHarness();
+    h.browser.stateListener!(
+      {
+        actions: [
+          { sessionId: 's1', id: 'a1', tool: 'click', tier: 'write', summary: '点击 登录', at: 1, ok: true },
+          { sessionId: 's2', id: 'a2', tool: 'open', tier: 'read', summary: '打开页面', at: 2, ok: true },
+        ],
+      } as never,
+      new Map([
+        ['s1', 2],
+        ['s2', 1],
+      ]),
+    );
+    h.computer.stateListener!(
+      {
+        actions: [
+          { sessionId: 's1', id: 'c1', tool: 'move', tier: 'write', summary: '移动鼠标', at: 3, ok: true },
+        ],
+      } as never,
+      new Map([['s1', 1]]),
+    );
+
+    // activityFor 保持既有的按源计数语义。
+    expect(h.hub.activityFor('s1')).toEqual({ browser: 2, computer: 1 });
+    expect(h.hub.activityFor('s2')).toEqual({ browser: 1, computer: 0 });
+
+    const activities = h.hub.toolActivitiesFor('s1');
+    expect(activities).toHaveLength(2);
+    expect(activities[0]).toMatchObject({
+      sessionId: 's1',
+      kind: 'browser',
+      acting: true,
+      running: 2,
+      summary: '点击 登录',
+    });
+    expect(activities[1]).toMatchObject({
+      sessionId: 's1',
+      kind: 'computer',
+      acting: true,
+      running: 1,
+      summary: '移动鼠标',
+    });
+    expect(h.hub.toolActivitiesFor('s2')).toEqual([
+      expect.objectContaining({ sessionId: 's2', kind: 'browser', running: 1, summary: '打开页面' }),
+    ]);
+    expect(h.hub.toolActivitiesFor('missing')).toEqual([]);
+
+    // 返回的是快照拷贝：调用方修改不污染 hub 内部状态。
+    activities.pop();
+    expect(h.hub.toolActivitiesFor('s1')).toHaveLength(2);
+
+    // browser 侧停跑（running 归零）：该条目立即从活跃列表消失，computer 不受影响。
+    h.browser.stateListener!({ actions: [] } as never, new Map([['s2', 1]]));
+    expect(h.hub.activityFor('s1')).toEqual({ browser: 0, computer: 1 });
+    expect(h.hub.toolActivitiesFor('s1')).toEqual([
+      expect.objectContaining({ sessionId: 's1', kind: 'computer', running: 1, summary: '移动鼠标' }),
+    ]);
+
+    // computer 侧也停跑：会话不再有工具活动。
+    h.computer.stateListener!({ actions: [] } as never, new Map());
+    expect(h.hub.activityFor('s1')).toEqual({ browser: 0, computer: 0 });
+    expect(h.hub.toolActivitiesFor('s1')).toEqual([]);
+  });
 });

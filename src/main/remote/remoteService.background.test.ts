@@ -33,9 +33,11 @@ const META = {
 
 /** 实时镜像计数（SessionManager.remoteBackgroundCounts 的替身）。 */
 let counts: { alive: number; pending: number } = { alive: 0, pending: 0 };
+let parentSignal: { activeAt: number; active: boolean } | undefined = { activeAt: 8800, active: true };
 
 function makeService(): RemoteService {
   counts = { alive: 0, pending: 0 };
+  parentSignal = { activeAt: 8800, active: true };
   const deps: RemoteServiceDeps = {
     settings: {
       get: () => ({ remote: { enabled: true, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [], deviceTrustHours: 168 } }),
@@ -58,7 +60,7 @@ function makeService(): RemoteService {
     cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
     xagent: {
       listTasksForParent: () => [],
-      getParentSignal: () => ({ activeAt: 8800, active: true }),
+      getParentSignal: () => parentSignal,
       dispatchPendingReturn: async () => ({ dispatched: false, count: 0 }),
       cancelTaskFromUi: async () => false,
       setComposerPresence: () => {},
@@ -157,10 +159,98 @@ describe('RemoteService 后台任务投影', () => {
     const digests = (await svc.rpc.handle('session.digests', {}, { connId: 'c1', deviceId: 'd1' })) as Array<{
       id: string;
       bgActive?: boolean;
+      xagentActive?: boolean;
       xagentAt?: number;
     }>;
     expect(digests).toHaveLength(1);
     expect(digests[0]!.bgActive).toBe(true);
+    expect(digests[0]!.xagentActive).toBe(true);
     expect(digests[0]!.xagentAt).toBe(8800);
+  });
+
+  it('session.digests 精确分离 xagentActive 与普通后台任务 bgActive，且消息 stamp 命中缓存时仍实时刷新', async () => {
+    const svc = makeService();
+    const readDigests = async () =>
+      (await svc.rpc.handle('session.digests', {}, { connId: 'c1', deviceId: 'd1' })) as Array<{
+        id: string;
+        bgActive?: boolean;
+        xagentActive?: boolean;
+        xagentAt?: number;
+      }>;
+
+    // 1) 普通后台为空 + XAgent 活跃 → 两者皆 true
+    parentSignal = { activeAt: 8800, active: true };
+    expect(await readDigests()).toMatchObject([
+      { id: 's1', bgActive: true, xagentActive: true, xagentAt: 8800 },
+    ]);
+
+    // 2) 同消息 stamp 命中 digestCache：普通后台任务仍在跑 + XAgent 已终态 → bgActive=true、xagentActive=false
+    parentSignal = { activeAt: 9100, active: false };
+    svc.ingestEngineEvents([
+      env({
+        type: 'background.tasks',
+        snapshot: {
+          sessionId: 's1',
+          revision: 1,
+          structuralRevision: 1,
+          generation: 1,
+          activeCount: 1,
+          updatedAt: 9100,
+          tasks: [
+            {
+              id: 'bg-1',
+              owner: 'engine',
+              kind: 'shell',
+              engine: 'omp',
+              title: 'watch',
+              status: 'running',
+              cancellable: true,
+              tracking: 'live',
+              source: 'engine',
+              startedAt: 9000,
+              updatedAt: 9100,
+            },
+          ],
+        },
+      }),
+    ]);
+    expect(await readDigests()).toMatchObject([
+      { id: 's1', bgActive: true, xagentActive: false, xagentAt: 9100 },
+    ]);
+
+    // 3) 同消息 stamp 下全部终态 → xagentActive=false、bgActive 省略、xagentAt 保留用于排序冒泡
+    svc.ingestEngineEvents([
+      env({
+        type: 'background.tasks',
+        snapshot: {
+          sessionId: 's1',
+          revision: 2,
+          structuralRevision: 2,
+          generation: 1,
+          activeCount: 0,
+          updatedAt: 9200,
+          tasks: [
+            {
+              id: 'bg-1',
+              owner: 'engine',
+              kind: 'shell',
+              engine: 'omp',
+              title: 'watch',
+              status: 'completed',
+              cancellable: false,
+              tracking: 'live',
+              source: 'engine',
+              startedAt: 9000,
+              updatedAt: 9200,
+              endedAt: 9200,
+            },
+          ],
+        },
+      }),
+    ]);
+    const settled = await readDigests();
+    expect(settled[0]!.bgActive).toBeUndefined();
+    expect(settled[0]!.xagentActive).toBe(false);
+    expect(settled[0]!.xagentAt).toBe(9100);
   });
 });

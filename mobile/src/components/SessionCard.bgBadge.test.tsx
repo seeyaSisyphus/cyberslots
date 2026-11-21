@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SessionCard } from './SessionCard';
 import type { SessionDigest, SessionStatus, SessionSummary } from '../rpc/protocol';
-import { useRemoteStore } from '../store/remoteStore';
+import { client, useRemoteStore } from '../store/remoteStore';
 import { resetMobileXAgentStore, useMobileXAgentStore } from '../store/xagentRemoteActions';
 import { useI18nStore } from '../i18n';
 
@@ -56,6 +56,7 @@ describe('手机端后台任务态：收归左侧引擎圆片（方案 1）', ()
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await act(async () => root.unmount());
     host.remove();
     resetMobileXAgentStore();
@@ -140,6 +141,42 @@ describe('手机端后台任务态：收归左侧引擎圆片（方案 1）', ()
     ]);
     await render(sessionOf('idle'));
     expect(orbit(host)).not.toBeNull();
+  });
+
+  it('全量 refreshDigests 对账 xagentActive=false 后星轨熄灭；普通后台任务仍跑时继续点亮', async () => {
+    useMobileXAgentStore.getState().syncTasks(SID, [
+      {
+        taskId: 'tx-1',
+        parentSessionId: SID,
+        engine: 'claude',
+        access: 'shared',
+        status: 'running',
+        startedAt: 1000,
+        updatedAt: 2000,
+        elapsedMs: 1000,
+      },
+    ]);
+    await render(sessionOf('idle'));
+    expect(orbit(host)).not.toBeNull();
+
+    // 模拟断线漏掉终态推送、重连全量刷新 session.digests：xagentActive=false 且无普通后台任务 → 星轨熄灭
+    const call = vi.spyOn(client, 'call').mockResolvedValueOnce([
+      { id: SID, xagentActive: false, xagentAt: 5000 },
+    ] as never);
+    await act(async () => {
+      await useRemoteStore.getState().refreshDigests();
+    });
+    expect(orbit(host)).toBeNull();
+
+    // XAgent 已终态但普通后台任务仍活跃（bgActive: true, xagentActive: false）→ 星轨继续点亮
+    call.mockResolvedValueOnce([
+      { id: SID, bgActive: true, xagentActive: false, xagentAt: 5000 },
+    ] as never);
+    await act(async () => {
+      await useRemoteStore.getState().refreshDigests();
+    });
+    expect(orbit(host)).not.toBeNull();
+    expect(useMobileXAgentStore.getState().parentSignals[SID]).toEqual({ activeAt: 5000, active: false });
   });
 
   it('运行中/后台等待期间即使 session.unread 为真也不亮未读黄点；收口后恢复', async () => {

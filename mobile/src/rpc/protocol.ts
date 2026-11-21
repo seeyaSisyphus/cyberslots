@@ -76,6 +76,8 @@ export type {
   RemoteScreencastState,
   RemoteScreencastInputRequest,
   RemoteToolActivity,
+  RemoteToolActivitySnapshot,
+  RemoteSyncEnvelopeMeta,
   RemoteScreencastSubscribeResult,
   RemoteScreencastSnapshotResult,
   RemoteScreencastUnlockResult,

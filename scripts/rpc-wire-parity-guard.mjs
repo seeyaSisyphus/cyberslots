@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * rpc-wire-parity-guard — 跨端 RPC/事件 wire parity 门禁（契约 205/344）。
+ * rpc-wire-parity-guard — 跨端 RPC/事件 wire parity 门禁（契约 203/205/344）。
  *
  * 为什么需要它：桌面 `rpcHandler.handle` 的方法面、`remoteService` 的推送面、手机端
  * `client.call` / 事件 `case` / `TIMEOUT_OVERRIDES` 是四份**各自手写**的字符串清单。
@@ -8,13 +8,15 @@
  * 事件没人处理就永远不刷新），运行时没有任何门禁回答「这些名字还对得上吗」。
  * 本门禁做纯静态 AST 对账，把「名字存在」这件事变成可失败、可自检、可棘轮的检查。
  *
- * 四条硬不变量（spec §3.1 W1）：
+ * 六条硬不变量（spec §3.1 W1/W5/W6）：
  *   1. 手机调用面 ⊆ 桌面方法面（rpcHandler switch + remoteService pre-handle 特判）
  *   2. 手机事件面 − relay 允许清单 ⊆ 桌面事件面
  *   3. TIMEOUT_OVERRIDES 的键 ⊆ 桌面方法面（防改名后静默回落到默认超时）
- *   4. 门禁自身可失败、可接线、可棘轮（--selftest 29 组夹具 + 接线不变量）
+ *   4. 桌面 push 面 = REMOTE_EVENT_CONTRACTS 注册面，且契约字段/consumer 对齐
+ *   5. RemoteSessionResume 只经 shared 契约 helper 做事件分类，不维护第二份事件清单
+ *   6. 门禁自身可失败、可接线、可棘轮（--selftest 封闭夹具 + 接线不变量）
  *
- * 明确非目标：不校验参数形状/返回值语义、不校验引擎能力面、不校验桌面独有方法/事件
+ * 明确非目标：不校验参数形状/返回值语义、不校验引擎能力面、不校验桌面独有 RPC 方法
  * （只打印 INFO）。纯静态读取，不启动 Electron、不连 relay、不调手机。
  *
  * 命令：
@@ -68,6 +70,21 @@ const NON_RPC_CALLS = [];
 
 /** 非事件 switch 的 dotted case 数据（反垃圾：条目必须仍命中采集面）。当前为空。 */
 const NON_EVENT_CASES = [];
+
+/** W5：桌面已 push 但暂未登记契约的显式例外。默认无例外，且例外必须可追责、会过期。 */
+const REMOTE_EVENT_CONTRACT_ALLOWLIST = [];
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$/;
+const RESUME_CONTRACT_HELPERS = [
+  'isResumeIgnoredMethod',
+  'isResumeStreamFoldedMethod',
+  'dedupeKeyForRemoteEvent',
+];
+const FORBIDDEN_RESUME_SET_NAMES = new Set([
+  'IGNORED_BROADCAST_METHODS',
+  'STREAM_SUPPRESSED_METHODS',
+  'GLOBAL_IDEMPOTENT_METHODS',
+]);
 
 // ------------------------------------------------------------------ AST 基础
 
@@ -606,6 +623,317 @@ export function collectMobileEvents(files) {
   return { events, dynamicEvents, methodComparisons, errors, rawCaseValues, prefilterSkipped };
 }
 
+// ------------------------------------------------ W5：REMOTE_EVENT_CONTRACTS
+
+function staticPropertyName(name, resolver) {
+  if (!name) return null;
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) return name.text;
+  if (ts.isComputedPropertyName(name)) return resolver.resolve(name.expression);
+  return null;
+}
+
+/** 只抽 REMOTE_EVENT_CONTRACTS 的直接属性；replay/sync 的嵌套键绝不混入事件面。 */
+export function collectRemoteEventContracts(files) {
+  const contracts = new Map();
+  const errors = [];
+  const entry = files.find((f) => f.rel === 'src/shared/remoteEventContracts.ts');
+  if (!entry) {
+    return { contracts, errors: ['缺少 src/shared/remoteEventContracts.ts（W5 契约注册表无法采集）'] };
+  }
+
+  const sf = ensureParsed(entry);
+  const resolver = makeResolver(entry);
+  const declarations = [];
+  for (const stmt of sf.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    if (!stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (ts.isIdentifier(decl.name) && decl.name.text === 'REMOTE_EVENT_CONTRACTS') declarations.push(decl);
+    }
+  }
+  if (declarations.length !== 1) {
+    errors.push(
+      `${entry.rel} 的 export const REMOTE_EVENT_CONTRACTS 声明应恰好 1 个，实际 ${declarations.length} 个（W5 fail-closed）`,
+    );
+    return { contracts, errors };
+  }
+
+  const declaration = declarations[0];
+  const initializer = declaration.initializer && unwrapExpression(declaration.initializer);
+  if (!initializer || !ts.isObjectLiteralExpression(initializer)) {
+    errors.push(`${entry.rel} 的 REMOTE_EVENT_CONTRACTS 必须是对象字面量（W5 fail-closed）`);
+    return { contracts, errors };
+  }
+
+  for (const prop of initializer.properties) {
+    const site = siteOf(entry, sf, prop);
+    if (!ts.isPropertyAssignment(prop)) {
+      errors.push(`${siteLabel([site])} REMOTE_EVENT_CONTRACTS 含非属性赋值条目（W5 无法确定事件契约）`);
+      continue;
+    }
+    const key = staticPropertyName(prop.name, resolver);
+    if (key == null || !DOTTED_RE.test(key)) {
+      errors.push(`${siteLabel([site])} REMOTE_EVENT_CONTRACTS 事件键无法静态解析或不是 dotted 名称`);
+      continue;
+    }
+    if (contracts.has(key)) {
+      errors.push(`${siteLabel([site])} REMOTE_EVENT_CONTRACTS 重复登记 ${key}`);
+      continue;
+    }
+
+    const value = unwrapExpression(prop.initializer);
+    let consumer = null;
+    if (!ts.isObjectLiteralExpression(value)) {
+      errors.push(`${siteLabel([site])} 契约 ${key} 的值必须是对象字面量`);
+    } else {
+      const fields = new Map();
+      for (const field of value.properties) {
+        const name = staticPropertyName(field.name, resolver);
+        if (name == null) continue;
+        if (fields.has(name)) errors.push(`${siteLabel([siteOf(entry, sf, field)])} 契约 ${key} 重复声明 ${name}`);
+        else fields.set(name, field);
+      }
+      for (const required of ['delivery', 'payloadKind', 'consumer', 'replay']) {
+        if (!fields.has(required)) {
+          errors.push(`${siteLabel([site])} 契约 ${key} 缺少必填字段 ${required}`);
+        }
+      }
+      const consumerProp = fields.get('consumer');
+      if (consumerProp) {
+        if (!ts.isPropertyAssignment(consumerProp)) {
+          errors.push(`${siteLabel([siteOf(entry, sf, consumerProp)])} 契约 ${key} 的 consumer 必须是字符串字面量`);
+        } else {
+          consumer = literalString(consumerProp.initializer);
+          if (!['store', 'overlay', 'client-lifecycle'].includes(consumer)) {
+            errors.push(`${siteLabel([siteOf(entry, sf, consumerProp)])} 契约 ${key} 的 consumer 无法静态解析或取值无效`);
+            consumer = null;
+          }
+        }
+      }
+    }
+    contracts.set(key, { site, consumer });
+  }
+  return { contracts, errors };
+}
+
+function validateEventContractAllowlist(allowlist, now) {
+  const problems = [];
+  const allowedEvents = new Set();
+  if (!Array.isArray(allowlist)) {
+    return { problems: ['REMOTE_EVENT_CONTRACT_ALLOWLIST 必须是数组（契约 205 fail-closed）'], allowedEvents };
+  }
+  for (const [index, item] of allowlist.entries()) {
+    const event = item && typeof item.event === 'string' ? item.event : '';
+    const label = event || `#${index + 1}`;
+    let valid = Boolean(event && DOTTED_RE.test(event));
+    if (!valid) problems.push(`W5 允许清单 ${label} 缺少有效 dotted event`);
+    for (const field of ['reason', 'owner']) {
+      if (typeof item?.[field] !== 'string' || !item[field].trim()) {
+        problems.push(`W5 允许清单 ${label} 缺少有效 ${field}（契约 205 反垃圾）`);
+        valid = false;
+      }
+    }
+    const expiresAt = item?.expiresAt;
+    const expiry = typeof expiresAt === 'string' && ISO_DATE_RE.test(expiresAt) ? Date.parse(expiresAt) : NaN;
+    if (!Number.isFinite(expiry)) {
+      problems.push(`W5 允许清单 ${label} 的 expiresAt 不是有效 ISO 日期`);
+      valid = false;
+    } else if (expiry <= now) {
+      problems.push(`W5 允许清单 ${label} 已过期（expiresAt ${expiresAt}）`);
+      valid = false;
+    }
+    if (allowedEvents.has(event)) {
+      problems.push(`W5 允许清单 ${label} 重复登记`);
+      valid = false;
+    }
+    if (valid) allowedEvents.add(event);
+  }
+  return { problems, allowedEvents };
+}
+
+function validateRemoteEventContracts({ contracts, desktopEvents, mobileEvents, allowlist, now }) {
+  const allowlistResult = validateEventContractAllowlist(allowlist, now);
+  const unregisteredDesktopEvents = [...desktopEvents.keys()]
+    .filter((event) => !contracts.has(event) && !allowlistResult.allowedEvents.has(event))
+    .sort();
+  const staleContractEvents = [...contracts.keys()].filter((event) => !desktopEvents.has(event)).sort();
+  const consumerMismatches = [...contracts.entries()]
+    .filter(
+      ([event, contract]) =>
+        contract.consumer === 'store' && desktopEvents.has(event) && !mobileEvents.has(event),
+    )
+    .map(([event]) => event)
+    .sort();
+  const problems = [
+    ...allowlistResult.problems,
+    ...unregisteredDesktopEvents.map(
+      (event) => `桌面 push ${event} 未登记 REMOTE_EVENT_CONTRACTS，且无有效 W5 允许清单条目`,
+    ),
+    ...staleContractEvents.map((event) => `REMOTE_EVENT_CONTRACTS 含幽灵/陈旧事件 ${event}（桌面未 push）`),
+    ...consumerMismatches.map(
+      (event) => `契约 ${event} consumer=store 但手机无事件处理；desktop-only 事件应对齐 overlay/client-lifecycle`,
+    ),
+  ];
+  return {
+    problems,
+    allowlistProblems: allowlistResult.problems,
+    unregisteredDesktopEvents,
+    staleContractEvents,
+    consumerMismatches,
+  };
+}
+
+// ------------------------------------------------ W6：RemoteSessionResume 单一真源
+
+function isMethodDiscriminant(node) {
+  const n = unwrapExpression(node);
+  return (
+    (ts.isIdentifier(n) && n.text === 'method') ||
+    (ts.isPropertyAccessExpression(n) && n.name.text === 'method')
+  );
+}
+
+function comparedEventLiteral(node) {
+  if (!ts.isBinaryExpression(node)) return null;
+  const op = node.operatorToken.kind;
+  if (
+    op !== ts.SyntaxKind.EqualsEqualsToken &&
+    op !== ts.SyntaxKind.EqualsEqualsEqualsToken &&
+    op !== ts.SyntaxKind.ExclamationEqualsToken &&
+    op !== ts.SyntaxKind.ExclamationEqualsEqualsToken
+  ) {
+    return null;
+  }
+  if (isMethodDiscriminant(node.left)) return literalString(node.right);
+  if (isMethodDiscriminant(node.right)) return literalString(node.left);
+  return null;
+}
+
+function ifChainEventLiterals(ifStatement) {
+  const events = new Set();
+  let current = ifStatement;
+  while (current) {
+    walk(current.expression, (node) => {
+      const event = comparedEventLiteral(node);
+      if (event && DOTTED_RE.test(event)) events.add(event);
+    });
+    current = current.elseStatement && ts.isIfStatement(current.elseStatement) ? current.elseStatement : null;
+  }
+  return events;
+}
+
+export function checkRemoteSessionResume(files) {
+  const problems = [];
+  const helpersUsed = new Set();
+  const entry = files.find((f) => f.rel === 'src/main/remote/remoteSessionResume.ts');
+  if (!entry) {
+    return { problems: ['缺少 src/main/remote/remoteSessionResume.ts（W6 无法核验单一真源消费）'], helpersUsed };
+  }
+  const sf = ensureParsed(entry);
+  const helperImports = new Map();
+  const namespaceImports = new Set();
+  let contractImport = false;
+
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    if (stmt.moduleSpecifier.text !== '@shared/remoteEventContracts') continue;
+    contractImport = true;
+    const clause = stmt.importClause;
+    if (!clause || clause.isTypeOnly || !clause.namedBindings) continue;
+    if (ts.isNamespaceImport(clause.namedBindings)) {
+      namespaceImports.add(clause.namedBindings.name.text);
+      continue;
+    }
+    for (const element of clause.namedBindings.elements) {
+      if (element.isTypeOnly) continue;
+      const orig = (element.propertyName ?? element.name).text;
+      if (RESUME_CONTRACT_HELPERS.includes(orig)) helperImports.set(orig, element.name.text);
+    }
+  }
+  if (!contractImport) problems.push('RemoteSessionResume 必须 import @shared/remoteEventContracts（W6）');
+
+  walk(sf, (node) => {
+    if (ts.isCallExpression(node)) {
+      for (const orig of RESUME_CONTRACT_HELPERS) {
+        const local = helperImports.get(orig);
+        const callee = node.expression;
+        if (local && ts.isIdentifier(callee) && callee.text === local) helpersUsed.add(orig);
+        if (
+          ts.isPropertyAccessExpression(callee) &&
+          ts.isIdentifier(callee.expression) &&
+          namespaceImports.has(callee.expression.text) &&
+          callee.name.text === orig
+        ) {
+          helpersUsed.add(orig);
+        }
+      }
+      return;
+    }
+
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Set') {
+      if (node.arguments?.length === 1) {
+        const arg = unwrapExpression(node.arguments[0]);
+        if (ts.isArrayLiteralExpression(arg)) {
+          const events = new Set(arg.elements.map(literalString).filter((event) => event && DOTTED_RE.test(event)));
+          if (events.size >= 2) {
+            problems.push(`${siteLabel([siteOf(entry, sf, node)])} W6 禁止本地硬编码多事件 Set（${events.size} 个事件）`);
+          }
+        }
+      }
+      return;
+    }
+
+    if (
+      (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isPropertyAssignment(node)) &&
+      ts.isIdentifier(node.name)
+    ) {
+      const initializer = node.initializer && unwrapExpression(node.initializer);
+      const isNewSet =
+        initializer && ts.isNewExpression(initializer) && ts.isIdentifier(initializer.expression) && initializer.expression.text === 'Set';
+      const isSetType =
+        !ts.isPropertyAssignment(node) &&
+        node.type &&
+        ts.isTypeReferenceNode(node.type) &&
+        ts.isIdentifier(node.type.typeName) &&
+        node.type.typeName.text === 'Set';
+      if (FORBIDDEN_RESUME_SET_NAMES.has(node.name.text) && (isNewSet || isSetType)) {
+        problems.push(`${siteLabel([siteOf(entry, sf, node)])} W6 禁止本地事件分类 Set ${node.name.text}`);
+      }
+      return;
+    }
+
+    if (ts.isSwitchStatement(node) && isMethodDiscriminant(node.expression)) {
+      const events = new Set();
+      for (const clause of node.caseBlock.clauses) {
+        if (!ts.isCaseClause(clause)) continue;
+        const event = literalString(clause.expression);
+        if (event && DOTTED_RE.test(event)) events.add(event);
+      }
+      if (events.size >= 3) {
+        problems.push(`${siteLabel([siteOf(entry, sf, node)])} W6 禁止本地多事件 switch（${events.size} 个事件）`);
+      }
+      return;
+    }
+
+    if (ts.isIfStatement(node)) {
+      const parent = node.parent;
+      if (ts.isIfStatement(parent) && parent.elseStatement === node) return;
+      const events = ifChainEventLiterals(node);
+      if (events.size >= 3) {
+        problems.push(`${siteLabel([siteOf(entry, sf, node)])} W6 禁止本地多事件 if-chain（${events.size} 个事件）`);
+      }
+    }
+  });
+
+  for (const helper of RESUME_CONTRACT_HELPERS) {
+    if (!helperImports.has(helper) && namespaceImports.size === 0) {
+      problems.push(`RemoteSessionResume 必须从 @shared/remoteEventContracts import ${helper}（W6）`);
+    }
+    if (!helpersUsed.has(helper)) problems.push(`RemoteSessionResume 必须实际调用契约 helper ${helper}（W6）`);
+  }
+  return { problems, helpersUsed };
+}
+
 // ----------------------------------------------------- TIMEOUT_OVERRIDES
 
 export function collectTimeoutOverrideKeys(files) {
@@ -702,6 +1030,8 @@ export function analyzeRpcWire(root, options = {}) {
   const mainEntries = entries.filter((e) => e.rel.startsWith('src/main/'));
   const desktopEventResult = collectDesktopEvents(mainEntries);
   const mobileEventResult = collectMobileEvents(entries);
+  const contractResult = collectRemoteEventContracts(entries);
+  const resumeResult = checkRemoteSessionResume(entries);
   const timeout = collectTimeoutOverrideKeys(entries);
 
   const structuralErrors = [
@@ -715,6 +1045,15 @@ export function analyzeRpcWire(root, options = {}) {
   const desktopMethods = new Set([...desktop.methods.keys(), ...desktop.preHandle.keys()]);
   const desktopEvents = desktopEventResult.events;
   const mobileEvents = mobileEventResult.events;
+  const contractValidation = validateRemoteEventContracts({
+    contracts: contractResult.contracts,
+    desktopEvents,
+    mobileEvents,
+    allowlist: options.eventContractAllowlist ?? REMOTE_EVENT_CONTRACT_ALLOWLIST,
+    now: options.now ?? Date.now(),
+  });
+  const eventContractProblems = [...contractResult.errors, ...contractValidation.problems];
+  const resumeProblems = resumeResult.problems;
   const relayEvents = new Set(RELAY_ALLOWLIST.map((e) => e.event));
 
   const mobileEventNames = [...mobileEvents.keys()];
@@ -753,6 +1092,9 @@ export function analyzeRpcWire(root, options = {}) {
     unresolvedCalls: mobile.unresolved.length,
     staleTimeoutKeys: staleTimeoutKeys.length,
     mobileCallSites: mobile.siteCount,
+    eventContracts: contractResult.contracts.size,
+    eventContractProblems: eventContractProblems.length,
+    resumeProblems: resumeProblems.length,
   };
 
   return {
@@ -764,6 +1106,14 @@ export function analyzeRpcWire(root, options = {}) {
     mobileCalls: mobile.calls,
     desktopEvents,
     mobileEvents,
+    eventContracts: contractResult.contracts,
+    eventContractProblems,
+    eventContractAllowlistProblems: contractValidation.allowlistProblems,
+    unregisteredDesktopEvents: contractValidation.unregisteredDesktopEvents,
+    staleContractEvents: contractValidation.staleContractEvents,
+    consumerMismatches: contractValidation.consumerMismatches,
+    resumeProblems,
+    resumeHelpersUsed: resumeResult.helpersUsed,
     mobileEventsAsserted,
     methodComparisons: mobileEventResult.methodComparisons,
     dynamicEventSites: [...desktopEventResult.dynamicEvents, ...mobileEventResult.dynamicEvents],
@@ -893,6 +1243,14 @@ function evaluateAnalysis(analysis, baseline, meta = {}) {
   if (analysis.relayProblems.length) {
     failures.push({ title: `relay allowlist (${analysis.relayProblems.length})`, details: analysis.relayProblems });
   }
+  const eventContractProblems = analysis.eventContractProblems ?? [];
+  if (eventContractProblems.length) {
+    failures.push({ title: `event contracts W5 (${eventContractProblems.length})`, details: eventContractProblems });
+  }
+  const resumeProblems = analysis.resumeProblems ?? [];
+  if (resumeProblems.length) {
+    failures.push({ title: `remote session resume W6 (${resumeProblems.length})`, details: resumeProblems });
+  }
   if (analysis.missingMethods.length) {
     failures.push({
       title: `missing methods (${analysis.missingMethods.length})`,
@@ -995,6 +1353,8 @@ function summaryLine(analysis) {
     `desktop methods ${c.desktopMethods} (rpcHandler ${analysis.rpcHandlerCaseCount} + pre-handle ${analysis.preHandleCount})` +
     ` | mobile calls ${c.mobileMethods} (${dottedCalls} dotted + ${otherCalls} other) / ${c.mobileCallSites} sites` +
     ` | events desktop ${c.desktopEvents} / mobile ${c.mobileEventsAsserted} asserted (+${analysis.relayCount} relay)` +
+    ` | contracts ${c.eventContracts} (W5 problems ${c.eventContractProblems})` +
+    ` | resume W6 problems ${c.resumeProblems}` +
     ` | missing ${analysis.missingMethods.length + analysis.missingEvents.length}` +
     ` | unresolved ${c.unresolvedCalls}` +
     ` | stale-timeout ${c.staleTimeoutKeys}` +
@@ -1033,6 +1393,10 @@ function printReport(analysis, log) {
     );
   }
   log(`[rpc-wire] INFO timeout keys (${analysis.timeoutKeys.length}, stale ${analysis.staleTimeoutKeys.length})`);
+  log(
+    `[rpc-wire] INFO event contracts (${analysis.eventContracts.size}, W5 problems ${analysis.eventContractProblems.length})` +
+      ` | RemoteSessionResume helpers (${[...analysis.resumeHelpersUsed].sort().join(', ') || '—'})`,
+  );
   log(`[rpc-wire] INFO parsed ${fmtNum(analysis.parsedFiles)} / ${fmtNum(analysis.scannedFiles)} scanned files`);
   log(
     `[rpc-wire] INFO prefilter skipped ${fmtNum(analysis.prefilterSkipped)} files` +
@@ -1053,7 +1417,13 @@ function printReport(analysis, log) {
     log(`[rpc-wire] INFO unresolved calls (${analysis.unresolved.length}):`);
     for (const s of analysis.unresolved) log(`  ${s.file}:${s.line}  unresolved identifier`);
   }
-  for (const problem of [...analysis.structuralErrors, ...analysis.floorProblems, ...analysis.relayProblems]) {
+  for (const problem of [
+    ...analysis.structuralErrors,
+    ...analysis.floorProblems,
+    ...analysis.relayProblems,
+    ...analysis.eventContractProblems,
+    ...analysis.resumeProblems,
+  ]) {
     log(`[rpc-wire] INFO ${problem}`);
   }
 }
@@ -1285,6 +1655,11 @@ function runJson({ root, baselinePath, log = console.log }) {
     dynamicEventSites: analysis.dynamicEventSites,
     floorProblems: analysis.floorProblems,
     relayProblems: analysis.relayProblems,
+    eventContractProblems: analysis.eventContractProblems,
+    unregisteredDesktopEvents: analysis.unregisteredDesktopEvents,
+    staleContractEvents: analysis.staleContractEvents,
+    consumerMismatches: analysis.consumerMismatches,
+    resumeProblems: analysis.resumeProblems,
     desktopOnlyMethods: analysis.desktopOnlyMethods,
     desktopOnlyEvents: analysis.desktopOnlyEvents,
     failures: failures.map((f) => f.title),
@@ -1300,6 +1675,8 @@ function updateBaseline({ root, baselinePath, reason, acceptRegression = false, 
     ...analysis.structuralErrors,
     ...analysis.floorProblems,
     ...analysis.relayProblems,
+    ...analysis.eventContractProblems.map((problem) => `W5：${problem}`),
+    ...analysis.resumeProblems.map((problem) => `W6：${problem}`),
     ...analysis.missingMethods.map((m) => `missing method：${m}`),
     ...analysis.missingEvents.map((e) => `missing event：${e}`),
   ];
@@ -1420,10 +1797,33 @@ function clientSource(entries = [["'a.ok'", '1000']]) {
   return `const TIMEOUT_OVERRIDES: Record<string, number> = { ${entries.map(([k, v]) => `${k}: ${v}`).join(', ')} };\n`;
 }
 
+function remoteEventContractsSource(events = []) {
+  const entries = events.map((item) => {
+    const event = typeof item === 'string' ? item : item.event;
+    const consumer = typeof item === 'string' ? 'store' : (item.consumer ?? 'store');
+    return `  '${event}': {\n    method: '${event}',\n    delivery: 'broadcast',\n    payloadKind: 'entity',\n    consumer: '${consumer}',\n    replay: { kind: 'append' },\n  },`;
+  });
+  return `export const REMOTE_EVENT_CONTRACTS = {\n${entries.join('\n')}\n};\n`;
+}
+
+const REMOTE_SESSION_RESUME_SOURCE = `import {
+  dedupeKeyForRemoteEvent,
+  isResumeIgnoredMethod,
+  isResumeStreamFoldedMethod,
+} from '@shared/remoteEventContracts';
+export function classify(method: string, params: unknown): string | null {
+  if (isResumeIgnoredMethod(method)) return null;
+  if (isResumeStreamFoldedMethod(method)) return null;
+  return dedupeKeyForRemoteEvent(method, params);
+}
+`;
+
 function baseFiles(overrides = {}) {
   return {
     'src/main/remote/rpcHandler.ts': rpcHandlerSource(["'a.ok'"]),
     'src/main/remote/remoteService.ts': remoteServiceSource(),
+    'src/main/remote/remoteSessionResume.ts': REMOTE_SESSION_RESUME_SOURCE,
+    'src/shared/remoteEventContracts.ts': remoteEventContractsSource(),
     'mobile/src/store/remoteStore.ts': mobileStoreSource({ calls: ["client.call('a.ok', {})"] }),
     'mobile/src/rpc/client.ts': clientSource(),
     'mobile/src/events.ts': mobileEventsSource(),
@@ -1483,6 +1883,7 @@ const FIXTURES = [
     withUniverse(
       baseFiles({
         'src/main/remote/remoteService.ts': remoteServiceSource({ pushes: ['e.ok'] }),
+        'src/shared/remoteEventContracts.ts': remoteEventContractsSource(['e.ok']),
         'mobile/src/store/remoteStore.ts': mobileStoreSource({
           calls: ["client.call('a.ok', {})"],
           cases: ["'e.ok'"],
@@ -2179,6 +2580,10 @@ const FIXTURES = [
   }
 }
 `,
+        'src/shared/remoteEventContracts.ts': remoteEventContractsSource([
+          { event: 'e.spaced', consumer: 'overlay' },
+          { event: 'e.spacedAll', consumer: 'overlay' },
+        ]),
       }),
       (root) => {
         const analysis = analyzeRpcWire(root, { floor: 0 });
@@ -2420,6 +2825,195 @@ export const sessionRoutes = defineRpcRoutes({
       },
     ),
   ),
+  fixture('31. W5 桌面 push 未登记契约必须红', () =>
+    withUniverse(
+      baseFiles({
+        'src/main/remote/remoteService.ts': remoteServiceSource({ pushes: ['e.unregistered'] }),
+        'mobile/src/store/remoteStore.ts': mobileStoreSource({
+          calls: ["client.call('a.ok', {})"],
+          cases: ["'e.unregistered'"],
+        }),
+      }),
+      (root) => {
+        const analysis = analyzeRpcWire(root, { floor: 0 });
+        expect(analysis.eventContracts.size === 0, '夹具契约注册表应为空');
+        expect(analysis.unregisteredDesktopEvents.includes('e.unregistered'), 'W5 未采集未登记桌面事件');
+        const failures = failuresOf(analysis);
+        expect(
+          failures.some(
+            (f) => f.title.startsWith('event contracts W5') && f.details.some((d) => d.includes('e.unregistered')),
+          ),
+          '未登记桌面事件未导致 W5 硬失败',
+        );
+      },
+    ),
+  ),
+  fixture('32. W5 幽灵/陈旧契约必须红', () =>
+    withUniverse(
+      baseFiles({
+        'src/shared/remoteEventContracts.ts': remoteEventContractsSource(['e.stale']),
+      }),
+      (root) => {
+        const analysis = analyzeRpcWire(root, { floor: 0 });
+        expect(analysis.eventContracts.has('e.stale'), '夹具契约 e.stale 未被 AST 采集');
+        expect(analysis.staleContractEvents.includes('e.stale'), 'W5 未识别桌面未 push 的幽灵契约');
+        const failures = failuresOf(analysis);
+        expect(
+          failures.some(
+            (f) => f.title.startsWith('event contracts W5') && f.details.some((d) => d.includes('e.stale')),
+          ),
+          '幽灵契约未导致 W5 硬失败',
+        );
+      },
+    ),
+  ),
+  fixture('33. W5 允许清单反垃圾（过期 / 无 reason，未来有效条目可豁免）', () =>
+    withUniverse(
+      baseFiles({
+        'src/main/remote/remoteService.ts': remoteServiceSource({
+          pushes: ['e.expired', 'e.reasonless', 'e.allowed'],
+        }),
+        'mobile/src/store/remoteStore.ts': mobileStoreSource({
+          calls: ["client.call('a.ok', {})"],
+          cases: ["'e.expired'", "'e.reasonless'", "'e.allowed'"],
+        }),
+      }),
+      (root) => {
+        const analysis = analyzeRpcWire(root, {
+          floor: 0,
+          now: Date.parse('2026-01-01T00:00:00.000Z'),
+          eventContractAllowlist: [
+            {
+              event: 'e.expired',
+              reason: '已过期反例',
+              owner: 'remote',
+              expiresAt: '2025-01-01T00:00:00.000Z',
+            },
+            { event: 'e.reasonless', reason: '', owner: 'remote', expiresAt: '2027-01-01' },
+            { event: 'e.allowed', reason: '有效例外', owner: 'remote', expiresAt: '2027-01-01' },
+          ],
+        });
+        expect(
+          analysis.eventContractAllowlistProblems.some((p) => p.includes('e.expired') && p.includes('过期')),
+          '过期 W5 允许清单条目未报红',
+        );
+        expect(
+          analysis.eventContractAllowlistProblems.some((p) => p.includes('e.reasonless') && p.includes('reason')),
+          '无 reason 的 W5 允许清单条目未报红',
+        );
+        expect(
+          analysis.unregisteredDesktopEvents.includes('e.expired') &&
+            analysis.unregisteredDesktopEvents.includes('e.reasonless'),
+          '无效允许清单条目不得豁免未登记事件',
+        );
+        expect(!analysis.unregisteredDesktopEvents.includes('e.allowed'), '未来有效允许清单条目应可豁免');
+        expect(failuresOf(analysis).some((f) => f.title.startsWith('event contracts W5')), '反垃圾问题未导致 W5 硬失败');
+      },
+    ),
+  ),
+  fixture('34. W6 本地硬编码事件 Set 必须红', () =>
+    withUniverse(
+      baseFiles({
+        'src/main/remote/remoteSessionResume.ts': `${REMOTE_SESSION_RESUME_SOURCE}
+const IGNORED_BROADCAST_METHODS = new Set<string>(['session.stream']);
+class NestedClassification {
+  private static readonly LOCAL_EVENTS = new Set(['session.stream', 'session.taskProgress']);
+}
+`,
+      }),
+      (root) => {
+        const analysis = analyzeRpcWire(root, { floor: 0 });
+        expect(
+          analysis.resumeProblems.some((p) => p.includes('IGNORED_BROADCAST_METHODS')),
+          '具名事件分类 Set 未被 W6 检出',
+        );
+        expect(
+          analysis.resumeProblems.some((p) => p.includes('多事件 Set')),
+          '任意 new Set([...]) 多事件硬编码未被 W6 检出',
+        );
+        expect(failuresOf(analysis).some((f) => f.title.startsWith('remote session resume W6')), '硬编码 Set 未导致 W6 硬失败');
+      },
+    ),
+  ),
+  fixture('35. W6 丢弃 shared 契约 import/helper 必须红', () =>
+    withUniverse(
+      baseFiles({
+        'src/main/remote/remoteSessionResume.ts': `export function classify(method: string, params: unknown): string | null {
+  return null;
+}
+`,
+      }),
+      (root) => {
+        const analysis = analyzeRpcWire(root, { floor: 0 });
+        expect(
+          analysis.resumeProblems.some((p) => p.includes('@shared/remoteEventContracts')),
+          '丢弃 shared 契约 import 未被 W6 检出',
+        );
+        for (const helper of RESUME_CONTRACT_HELPERS) {
+          expect(
+            analysis.resumeProblems.some((p) => p.includes(helper)),
+            `丢弃 helper ${helper} 未被 W6 检出`,
+          );
+        }
+        expect(failuresOf(analysis).some((f) => f.title.startsWith('remote session resume W6')), '丢弃契约消费未导致 W6 硬失败');
+      },
+    ),
+  ),
+  fixture('36. W6 本地多事件 if-chain / switch 必须红', () =>
+    withUniverse(
+      baseFiles({
+        'src/main/remote/remoteSessionResume.ts': `${REMOTE_SESSION_RESUME_SOURCE}
+function localIf(method: string): boolean {
+  if (method === 'local.one') return true;
+  else if (method === 'local.two') return true;
+  else if (method === 'local.three') return true;
+  return false;
+}
+function localSwitch(method: string): boolean {
+  switch (method) {
+    case 'switch.one':
+    case 'switch.two':
+    case 'switch.three':
+      return true;
+    default:
+      return false;
+  }
+}
+`,
+      }),
+      (root) => {
+        const analysis = analyzeRpcWire(root, { floor: 0 });
+        expect(analysis.resumeProblems.some((p) => p.includes('if-chain')), '多事件 if-chain 未被 W6 检出');
+        expect(analysis.resumeProblems.some((p) => p.includes('switch')), '多事件 switch 未被 W6 检出');
+        expect(failuresOf(analysis).some((f) => f.title.startsWith('remote session resume W6')), '多事件分类未导致 W6 硬失败');
+      },
+    ),
+  ),
+  fixture('37. W5 必填字段与 store consumer 对齐必须红', () =>
+    withUniverse(
+      baseFiles({
+        'src/main/remote/remoteService.ts': remoteServiceSource({ pushes: ['e.ok'] }),
+        'src/shared/remoteEventContracts.ts': `export const REMOTE_EVENT_CONTRACTS = {
+  'e.ok': {
+    method: 'e.ok',
+    payloadKind: 'entity',
+    consumer: 'store',
+    replay: { kind: 'append' },
+  },
+};
+`,
+      }),
+      (root) => {
+        const analysis = analyzeRpcWire(root, { floor: 0 });
+        expect(
+          analysis.eventContractProblems.some((p) => p.includes('e.ok') && p.includes('delivery')),
+          '缺少 delivery 未被 W5 检出',
+        );
+        expect(analysis.consumerMismatches.includes('e.ok'), 'store 事件无手机处理未被 W5 检出');
+        expect(failuresOf(analysis).some((f) => f.title.startsWith('event contracts W5')), '字段/consumer 问题未导致 W5 硬失败');
+      },
+    ),
+  ),
 ];
 
 function cmdSelftest(log = console.log, errorLog = console.error) {
@@ -2450,7 +3044,7 @@ function printHelp() {
   --warn                                  只告警；失败 exit 0
   --report                                只读清单；exit 0
   --json                                  机器可读；exit 0
-  --selftest                              29 组封闭夹具 + 接线不变量；失败 exit 1
+  --selftest                              ${FIXTURES.length} 组封闭夹具 + 接线不变量；失败 exit 1
   --update-baseline --reason <理由>       生成/更新基线（missing 非空或降地板时 exit 2）
   --accept-regression                     允许降地板（必须与 --update-baseline 同用）
   --help                                  本帮助
@@ -2459,7 +3053,9 @@ function printHelp() {
   1. 手机调用面 ⊆ 桌面方法面（rpcHandler switch + remoteService pre-handle）
   2. 手机事件面 − relay 允许清单 ⊆ 桌面事件面
   3. TIMEOUT_OVERRIDES 的键 ⊆ 桌面方法面
-  4. 计数低于基线 / unresolved 上涨 → 红（棘轮）`);
+  4. 桌面 push 面 = REMOTE_EVENT_CONTRACTS 注册面，必填字段与 consumer 对齐（W5）
+  5. RemoteSessionResume 只经 shared 契约 helper 分类事件（W6）
+  6. 计数低于基线 / unresolved 上涨 → 红（棘轮）`);
 }
 
 function argValue(argv, flag) {

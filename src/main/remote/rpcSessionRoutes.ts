@@ -370,18 +370,18 @@ async function remoteSessionSetSubagentModel(
 }
 
 export function createSessionRoutes(getHost: () => RpcSessionRouteHost): RpcRouteTable {
-  const dispatchXAgent = (method: string) => (params: Record<string, unknown>) => {
+  const dispatchXAgent = (method: string) => (params: Record<string, unknown>, ctx?: RpcCtx) => {
     const { deps } = getHost();
     return dispatchXAgentRpc(method, params, {
       xagent: deps.xagent,
       requireSession: (id) => requireRemoteSession(deps.sessions, id),
-    });
+    }, ctx);
   };
 
   return defineRpcRoutes({
-    'session.list': () => sessionReadHandlers.sessionList(getHost().sessionReadHost()),
+    'session.list': (_params, ctx) => sessionReadHandlers.sessionList(getHost().sessionReadHost(), ctx),
     'session.listArchived': () => sessionReadHandlers.sessionListArchived(getHost().sessionReadHost()),
-    'session.digests': () => sessionReadHandlers.sessionDigests(getHost().sessionReadHost()),
+    'session.digests': (params, ctx) => sessionReadHandlers.sessionDigests(getHost().sessionReadHost(), params, ctx),
     'session.search': (params) => sessionReadHandlers.sessionSearch(getHost().sessionReadHost(), params),
     'session.getMeta': (params) => sessionReadHandlers.sessionGetMeta(getHost().sessionReadHost(), params),
     'session.getMessages': (params) => sessionReadHandlers.sessionGetMessages(getHost().sessionReadHost(), params),
@@ -394,7 +394,7 @@ export function createSessionRoutes(getHost: () => RpcSessionRouteHost): RpcRout
     'session.getUserImages': (params) => sessionReadHandlers.sessionGetUserImages(getHost().sessionReadHost(), params),
     'session.selectionSnapshot': (params) => sessionReadHandlers.sessionSelectionSnapshot(getHost().sessionReadHost(), params),
     'session.getRuntime': (params) => sessionReadHandlers.sessionGetRuntime(getHost().sessionReadHost(), params),
-    'session.getQueued': (params) => sessionControlHandlers.sessionGetQueued(getHost().sessionControlHost(), params),
+    'session.getQueued': (params, ctx) => sessionControlHandlers.sessionGetQueued(getHost().sessionControlHost(), params, ctx),
     'session.locate': (params) => sessionReadHandlers.sessionLocate(getHost().sessionReadHost(), params),
     'session.markPlanImplemented': (params) => sessionReadHandlers.sessionMarkPlanImplemented(getHost().sessionReadHost(), params),
     'trust.confirm': (params) => sessionControlHandlers.trustConfirm(getHost().sessionControlHost(), params),
