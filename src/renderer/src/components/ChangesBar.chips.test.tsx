@@ -156,6 +156,36 @@ describe('变更面板中性标注 chip', () => {
     }
   });
 
+  it('类别图标是变更唯一真源 FileDiff（与手机端 ChangesStatusPill 同一颗）', async () => {
+    stubCyberslotsBridge();
+    const sessionId = 'test-session-changesbar-category-icon';
+    useChatStore.setState({
+      sessions: [
+        {
+          id: sessionId,
+          title: 'test',
+          cwd: '/tmp/test',
+          chatMode: 'work',
+          engine: 'opencode',
+          status: 'idle',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        } as unknown as SessionMeta,
+      ],
+    });
+
+    const { host, root } = await renderInto(
+      <ChangesBar sessionId={sessionId} entries={[entry({ path: 'src/a.ts', name: 'a.ts' })]} dismissKey={'src/a.ts:4:1:1'} />,
+    );
+    try {
+      // 行条靠类别图标认领「这是哪一类」，两端图形必须同源；换成 FileCode2 之类即红。
+      expect(host.querySelector('.lucide-file-diff')).not.toBeNull();
+      expect(host.querySelector('.lucide-file-code-2')).toBeNull();
+    } finally {
+      await cleanup(host, root);
+    }
+  });
+
   it('隐藏按钮以传入的 dismissKey 落库（所见清单与所落键同源，Composer 单实例口径）', async () => {
     stubCyberslotsBridge();
     const sessionId = 'test-session-changesbar-dismiss-key';

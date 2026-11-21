@@ -50,6 +50,7 @@
 
 - `test/i18nParity.test.ts`：新增「共享基座键集/占位符对齐、两端完整保留共享键、`MOBILE_COPY_OVERRIDES` 合法性（非法理由 / 空覆写 / 冗余同文 / 缺占位符 / 静默覆写必红）」与「同一 UI 对象双端同词」；端内 zh↔en 占位符同步检查。
 - `test/conformance/rails.conformance.test.ts`：行条壳真实 JSX（不是只 import）、`RailHeaderRow` 具名插槽、Chevron 不错放图标槽、行高/顶线/按压反馈字面量禁令、`TOP_RAIL_SPECS` 源码落地、槽位 1:1 反查，全部带 `--selftest` 式必红反例。
+- 行条类别图标另留**渲染级锚点**（静态反查之外的第二层）：手机 `mobile/src/components/ChangesStatusPill.test.tsx` 与桌面 `src/renderer/src/components/ChangesBar.chips.test.tsx` 各钉一条 DOM 断言 —— `.lucide-file-diff` 存在且 `.lucide-file-code-2` 不存在，防「JSX 登记对、实际渲染换图标」。
 - `scripts/check-reuse.mjs`：R1 新增「真源目录内重复定义」判据（先筛根内路径再计数，端外 allowlist 副本不再遮蔽根内重复；按文件去重以放行 TypeScript 合法重载；报错带行号），并为新增共享符号登记 denylist；`--selftest` 增加对应正反例。
 - `scripts/split-i18n.mjs`：domain 一旦接入 `@shared/i18n` 展开（`SpreadAssignment`）即 **fail-closed**，拒绝「整目录删除重写」把共享展开键静默吞掉；自检覆盖 spread / 共享 import / 安全目录三类；`--selftest` 挂进 `scripts/run-gates.mjs`。
 
