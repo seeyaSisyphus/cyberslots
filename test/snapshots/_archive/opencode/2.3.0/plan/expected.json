@@ -1,0 +1,46 @@
+[
+  {
+    "text": "<text:length=147>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=125>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=159>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=31>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 12135
+  },
+  {
+    "costUsd": 0.00974325,
+    "size": 0,
+    "type": "usage.update",
+    "used": 12135
+  },
+  {
+    "backgroundPending": false,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 1,
+      "contextUsed": 12135,
+      "inputTokens": 11921,
+      "outputTokens": 214,
+      "totalTokens": 12135
+    }
+  }
+]

@@ -7,13 +7,13 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 11804
+    "used": 12619
   },
   {
-    "costUsd": 0.008982,
+    "costUsd": 0.0030283000000000003,
     "size": 0,
     "type": "usage.update",
-    "used": 11804
+    "used": 12619
   },
   {
     "backgroundPending": false,
@@ -22,10 +22,11 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 1,
-      "contextUsed": 11804,
-      "inputTokens": 11761,
-      "outputTokens": 43,
-      "totalTokens": 11804
+      "cachedInputTokens": 8320,
+      "contextUsed": 12619,
+      "inputTokens": 12613,
+      "outputTokens": 6,
+      "totalTokens": 12619
     }
   },
   {
@@ -46,7 +47,7 @@
   },
   {
     "content": {
-      "text": "已压缩上下文：11804 → ?"
+      "text": "已压缩上下文：12619 → ?"
     },
     "status": "completed",
     "title": "已压缩上下文",
@@ -63,11 +64,11 @@
     "turnId": 2,
     "type": "turn.ended",
     "usage": {
-      "cachedInputTokens": 9866,
-      "contextUsed": 12579,
-      "inputTokens": 12386,
-      "outputTokens": 193,
-      "totalTokens": 12579
+      "cachedInputTokens": 13056,
+      "contextUsed": 13976,
+      "inputTokens": 13721,
+      "outputTokens": 255,
+      "totalTokens": 13976
     }
   },
   {

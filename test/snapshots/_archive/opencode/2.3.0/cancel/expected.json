@@ -1,0 +1,13 @@
+[
+  {
+    "text": "<text:length=94>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "backgroundPending": false,
+    "stopReason": "cancelled",
+    "turnId": 1,
+    "type": "turn.ended"
+  }
+]

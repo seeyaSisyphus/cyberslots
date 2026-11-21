@@ -1,8 +1,8 @@
 [
   {
-    "text": "<text:length=94>",
+    "text": "<text:length=3>",
     "turnId": 1,
-    "type": "text.delta"
+    "type": "thinking.delta"
   },
   {
     "backgroundPending": false,

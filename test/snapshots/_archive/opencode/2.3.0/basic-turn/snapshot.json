@@ -1,0 +1,19 @@
+{
+  "description": "opencode basic-turn: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "2.3.0",
+  "protocolGen": "opencode.sse.v2",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "recordedAt": "2026-11-16T15:41:02.600Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
+  "normalizer": "opencode.onSse",
+  "driverType": "production-composition",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  },
+  "modelId": "google-vertex/gemini-3.8-flash"
+}

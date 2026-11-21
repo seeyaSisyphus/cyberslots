@@ -1,0 +1,51 @@
+[
+  {
+    "entries": [
+      {
+        "content": "<text:length=10>",
+        "status": "in_progress"
+      },
+      {
+        "content": "<text:length=11>",
+        "status": "pending"
+      }
+    ],
+    "turnId": 1,
+    "type": "plan.update"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 11956
+  },
+  {
+    "text": "<text:length=12>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 11989
+  },
+  {
+    "costUsd": 0.011847300000000002,
+    "size": 0,
+    "type": "usage.update",
+    "used": 11989
+  },
+  {
+    "backgroundPending": false,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 2,
+      "cachedInputTokens": 9854,
+      "contextUsed": 11989,
+      "inputTokens": 23765,
+      "outputTokens": 180,
+      "totalTokens": 23945
+    }
+  }
+]

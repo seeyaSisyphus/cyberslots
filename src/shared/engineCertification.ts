@@ -45,14 +45,17 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
   // pi：首个 T2 引擎认证 —— 1.5.2 有 `pi/basic-turn` 真机录制（probe 版本），
   // 回放走 `test/piSnapshot.replay.test.ts`（旧 1.4.0 legacy 夹具已被重录取代）。
   pi: ['1.5.2'],
-  // opencode：2.3.0 经 onSseTap 接缝真机录制 14 个场景（probe 证据，含 todowrite；2.2.7 已归档）。
-  opencode: ['2.3.0'],
+  // opencode：2.3.2 经 onSseTap 接缝真机录制 18 个场景（probe 证据，含 todowrite / compact / resume）
+  // 后先入观察期（2.3.1「shell 超时转后台 + 后台压缩默认开」+ 2.3.2 补丁，event/session 契约零变化）。
+  // 2.3.0 与 2.2.7 已归档（`test/snapshots/_archive/opencode/**`）。
+  opencode: [],
 };
 
 /** 观察期版本清单（晋级先入观察期，自动开启 FlightRecorder 取证，零事故后再转正）。 */
 export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
   antigravity: ['1.5.13'],
   kimi: ['2.7.0'],
+  opencode: ['2.3.2'],
 };
 
 let probationEnabledOverride: boolean | undefined;

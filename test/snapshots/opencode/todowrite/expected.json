@@ -2,11 +2,11 @@
   {
     "entries": [
       {
-        "content": "<text:length=10>",
+        "content": "<text:length=21>",
         "status": "in_progress"
       },
       {
-        "content": "<text:length=11>",
+        "content": "<text:length=18>",
         "status": "pending"
       }
     ],
@@ -16,7 +16,7 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 11956
+    "used": 12726
   },
   {
     "text": "<text:length=12>",
@@ -26,13 +26,13 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 11989
+    "used": 12771
   },
   {
-    "costUsd": 0.011847300000000002,
+    "costUsd": 0.003549964,
     "size": 0,
     "type": "usage.update",
-    "used": 11989
+    "used": 12771
   },
   {
     "backgroundPending": false,
@@ -41,11 +41,11 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 2,
-      "cachedInputTokens": 9854,
-      "contextUsed": 11989,
-      "inputTokens": 23765,
-      "outputTokens": 180,
-      "totalTokens": 23945
+      "cachedInputTokens": 20992,
+      "contextUsed": 12771,
+      "inputTokens": 25410,
+      "outputTokens": 87,
+      "totalTokens": 25497
     }
   }
 ]

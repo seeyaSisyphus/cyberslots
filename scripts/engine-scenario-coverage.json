@@ -1020,7 +1020,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1028,7 +1028,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1036,7 +1036,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "production-composition",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1044,7 +1044,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1052,7 +1052,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1060,7 +1060,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1068,7 +1068,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1076,7 +1076,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1084,7 +1084,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1092,7 +1092,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1100,7 +1100,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1108,7 +1108,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1116,7 +1116,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1130,7 +1130,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1138,7 +1138,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1146,7 +1146,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1154,7 +1154,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "opencode",
@@ -1162,7 +1162,7 @@
       "status": "extra",
       "source": "recorded",
       "driverType": "adapter",
-      "engineVersion": "2.3.0"
+      "engineVersion": "2.3.2"
     },
     {
       "engine": "pi",

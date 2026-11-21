@@ -1,0 +1,32 @@
+[
+  {
+    "text": "<text:length=13>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 12620
+  },
+  {
+    "costUsd": 0.0030289600000000002,
+    "size": 0,
+    "type": "usage.update",
+    "used": 12620
+  },
+  {
+    "backgroundPending": false,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 1,
+      "cachedInputTokens": 8320,
+      "contextUsed": 12620,
+      "inputTokens": 12614,
+      "outputTokens": 6,
+      "totalTokens": 12620
+    }
+  }
+]

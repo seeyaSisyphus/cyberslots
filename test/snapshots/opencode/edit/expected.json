@@ -1,8 +1,28 @@
 [
   {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=51>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=66>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=18>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
     "status": "in_progress",
     "title": "write",
-    "toolCallId": "call_6936356677840783689",
+    "toolCallId": "call_00_ApLFT0m21Jj04kjnLGEJ0753",
     "toolKind": "edit",
     "toolName": "write",
     "turnId": 1,
@@ -17,7 +37,7 @@
     ],
     "status": "in_progress",
     "title": "<path:length=13>",
-    "toolCallId": "call_6936356677840783689",
+    "toolCallId": "call_00_ApLFT0m21Jj04kjnLGEJ0753",
     "toolKind": "edit",
     "toolName": "write",
     "turnId": 1,
@@ -32,7 +52,7 @@
     ],
     "status": "completed",
     "title": "<path:length=13>",
-    "toolCallId": "call_6936356677840783689",
+    "toolCallId": "call_00_ApLFT0m21Jj04kjnLGEJ0753",
     "toolKind": "edit",
     "toolName": "write",
     "turnId": 1,
@@ -41,28 +61,28 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 11948
+    "used": 12737
   },
   {
-    "text": "<text:length=26>",
+    "text": "<text:length=7>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=69>",
+    "text": "<text:length=88>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 11994
+    "used": 12783
   },
   {
-    "costUsd": 0.0119037,
+    "costUsd": 0.003612664,
     "size": 0,
     "type": "usage.update",
-    "used": 11994
+    "used": 12783
   },
   {
     "backgroundPending": false,
@@ -71,11 +91,11 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 2,
-      "cachedInputTokens": 9856,
-      "contextUsed": 11994,
-      "inputTokens": 23742,
-      "outputTokens": 200,
-      "totalTokens": 23942
+      "cachedInputTokens": 20992,
+      "contextUsed": 12783,
+      "inputTokens": 25397,
+      "outputTokens": 123,
+      "totalTokens": 25520
     }
   }
 ]

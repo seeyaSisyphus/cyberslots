@@ -233,7 +233,7 @@
         "filesSha256": "38fbb35231ae6e3dd948ca3c9e6aed2039e83cc54e01a4f6e2ab857eafbfec66"
       },
       "rollbackCompatible": true,
-      "evidenceStatus": "live"
+      "evidenceStatus": "superseded"
     },
     {
       "engine": "dsh",
@@ -602,6 +602,41 @@
       "certificationState": "probation"
     },
     {
+      "engine": "codex",
+      "version": "0.171.0",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "8c3d23a1d8ba95b7acfc7bc2653ddabceab3394c2dd80b4e6c18b0ab8d3c7d55",
+      "recordedAt": "2026-11-20T02:05:36.742Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 已审阅 0.169.0 到 0.171.0 的协议 schema、真实 wire 与同版本 repeat-2：无新增未分类帧，ServerRequest、传输与认证不变；configWarning 减少源于上游配置迁移，question 随机 id、reasoning 数量及 compact 思考增量属于同版本方差；显式钉住录制模型后 plan 方差为 0，model/collaborationMode 与 steer clientUserMessageId 均为录制输入同源且回放已验证。 (basic-turn:70, edit:50, question:56, question-multi:62, cancel:50, approval:56, shell:50, shell-error:50, subagent:50, plan:23, resume:52, compact:50, steer:53)",
+        "accepted-review: 13 场景真实适配器 eval 全部 drive ok，钉住模型的 plan 亦通过；卡片、审批、提问、子代理、resume、compact 与 steer 语义保持，差异仅为配置告警、录制输入显式化和模型输出方差；由 Staging 重算 expected 后进入观察期。"
+      ],
+      "revision": {
+        "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
+        "dirty": true,
+        "filesSha256": "b1a1d8efd077fcb5a02e0c53cab9c97fa728b32a46ef6305957623e3eba4d7c6"
+      },
+      "rollbackCompatible": true,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation"
+    },
+    {
       "engine": "kimi",
       "version": "2.7.0",
       "scenarios": [
@@ -635,6 +670,41 @@
       },
       "rollbackCompatible": false,
       "evidenceStatus": "live",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "codex",
+      "version": "0.171.0",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "ff55e8efc6e4ebff8b1c104e70e055c1b605f8db75996e0db16f2f9c7540df76",
+      "recordedAt": "2026-11-20T02:49:50.328Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 已审阅 0.169.0 到 0.171.0 的协议 schema、真实 wire 与同版本 repeat-2/3：无新增未分类帧，ServerRequest、传输与认证不变；configWarning 减少源于上游配置迁移，question 脱敏 q:id、codex reasoning summary 可选帧与字段、审批进程字段时序可空均按窄口径归一或方差审阅；显式钉住录制模型后 plan 方差为 0，model/collaborationMode 与 steer clientUserMessageId 均为录制输入同源且回放已验证；旧 live 全部场景由唯一写口归档以避免混版。 (approval:6)",
+        "accepted-review: 13 场景真实适配器 eval 全部 drive ok，钉住模型的 plan 亦通过；卡片、审批、提问、子代理、resume、compact 与 steer 语义保持，差异仅为配置告警、录制输入显式化和模型输出方差；由 Staging 重算 expected 后进入观察期。"
+      ],
+      "revision": {
+        "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
+        "dirty": true,
+        "filesSha256": "da63a3ccfc97bc26b84f61827d7aa33a884cb25e4aeb6facfabf14e32c3d613b"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -743,6 +813,46 @@
       "rollbackCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "certified"
+    },
+    {
+      "engine": "opencode",
+      "version": "2.3.2",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "capability-probe",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "steer",
+        "steer-ack",
+        "steer-cancel",
+        "subagent",
+        "todowrite"
+      ],
+      "evidenceSha256": "2fdf43d4d5e20474fc48736f4d8690a9d27ed255c26341323efd3ac847132f98",
+      "recordedAt": "2026-11-20T07:20:08.247Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 2.3.0→2.3.2 是上游补丁（2.3.1 shell 超时转后台+后台压缩默认开启，2.3.2 GPT-6.2 缓存修复）；确定性证据：@opencode/schema 2.3.0 与 2.3.2 的 event.d.ts、session.d.ts、config.d.ts 中事件/会话契约逐字节相同，仅 config 标志位增删（compaction.background 新增、experimental.background_compaction 与 shell_timeout_background 移除），故无新增或消失帧类型。本次 wire 结构差异全部来自探针模型更换：基线 google-vertex/gemini-3.8-flash 的 provider 已不在本机配置（凭据文件缺失），改用 deepseek/deepseek-v4-pro 录制。18 个场景 approval、background、basic-turn、cancel、capability-probe、compact、edit、plan、question、question-free-text、question-multi、resume、shell、steer、steer-ack、steer-cancel、subagent、todowrite 的差异只有三类：① $.data.native.thoughtSignature 消失（vertex 专有原生字段，适配器不消费）② session.reasoning.started/delta/ended 出现（deepseek 推理帧，方言目录已登记且适配器已接）③ session.inbox.enqueued 的 $.data.item.payload.metadata.{source,childID,agent,state} 与 session.renamed/session.usage.updated 的时序有无（模型时序）；censusDiff 新增帧类型为空、未分类帧为空、疑似搬家为 0。 (approval:4, background:10, basic-turn:2, cancel:32, capability-probe:1, compact:2, edit:4, plan:2, question:4, question-free-text:1, question-multi:4, resume:2, shell:4, steer:2, steer-ack:1, steer-cancel:1, subagent:4, todowrite:4)",
+        "accepted-review: 18 个场景（approval、background、basic-turn、cancel、capability-probe、compact、edit、plan、question、question-free-text、question-multi、resume、shell、steer、steer-ack、steer-cancel、subagent、todowrite）全部 drive=ok，run1 vs run2 结构方差=0（variance-cache 按 {engine,version,scenario,modelId}=opencode|2.3.2|deepseek/deepseek-v4-pro 落账 18 条）；staging expected.json 判 SEMANTIC_CHANGED 的原因唯一：探针模型从 google-vertex/gemini-3.8-flash 换成 deepseek/deepseek-v4-pro，导致事件序列在值级重排（reasoning 帧取代部分 text 帧、cancel 在推理中断、session.renamed 时序变化），而帧类型集合与适配器映射均未变；用户可见后果仅为推理流走既有 thinking 通道、cancel 场景由「文本流中中断」变为「推理流中中断」，工具卡/提问卡/审批卡/子代理卡外观与卡片状态机不变，故接受。"
+      ],
+      "revision": {
+        "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
+        "dirty": true,
+        "filesSha256": "8c2aa30c96f2a46287ae3b77ac516667217a81bc69188491ff91a6e597e4e101"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
     }
   ]
 }

@@ -30,9 +30,13 @@ describe('引擎版本认证清单', () => {
     expect(certifiedVersionList(unregistered)).toBeUndefined();
     expect(isVersionCertified(unregistered, undefined)).toBeUndefined();
     expect(isVersionCertified(unregistered, '9.9.9')).toBeUndefined();
-    // opencode 已建体系：清单非空、未登记版本 false（与「无体系」区分）。
-    expect(certifiedVersionList('opencode')).toEqual(['2.3.0']);
-    expect(isVersionCertified('opencode', '2.3.0')).toBe(true);
+    // opencode 已建体系：2.3.2 晋级后进入观察期（certified 为空数组、probation 持有该版本），
+    // 空数组 ≠ 无体系；未登记版本一律 false（与「无体系」的 undefined 区分）。
+    expect(certifiedVersionList('opencode')).toEqual([]);
+    expect(ENGINE_PROBATION_VERSIONS.opencode).toEqual(['2.3.2']);
+    // 观察期版本仍有两个「有证据但未转正」的语义，必须与 certified 分开断言。
+    expect(isVersionCertified('opencode', '2.3.2')).toBe(false);
+    expect(certificationStatusFor('opencode', '2.3.2')).toBe('probation');
     expect(isVersionCertified('opencode', '9.9.9')).toBe(false);
   });
 });

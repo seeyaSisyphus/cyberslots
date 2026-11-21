@@ -1,10 +1,10 @@
 {
   "description": "opencode question-free-text: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "2.3.0",
+  "engineVersion": "2.3.2",
   "protocolGen": "opencode.sse.v2",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-11-19T06:08:27.678Z",
+  "recordedAt": "2026-11-20T07:09:11.209Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "opencode.onSse",
   "driverType": "adapter",
@@ -15,5 +15,5 @@
     "home": "real",
     "cwd": "temp"
   },
-  "modelId": "wb/deepseek-flash"
+  "modelId": "deepseek/deepseek-v4-pro"
 }
