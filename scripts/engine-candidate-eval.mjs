@@ -17,14 +17,14 @@
  *     · 结构层单独用 `buildReport` 对比基线 wire 与候选 wire。
  *   报告里如实写明「expected 未重算」。
  *
- * 候选目录约定：`<from>/<engine>/<scenario>/{wire.jsonl,snapshot.json}`。
+/** 候选目录约定：`<from>/<engine>/<scenario>/{wire.jsonl,snapshot.json}` 或平铺 `<from>/<scenario>/{wire.jsonl,snapshot.json}`。
  * 只把这两个文件复制进 mkdtemp，`CS_SNAPSHOT_ROOT` 指向该临时根；候选原目录只读。
  *
  * 用法：
  *   node scripts/engine-candidate-eval.mjs --engine kimi --from .dev/engine-doctor/kimi-xxx
- *   node scripts/engine-candidate-eval.mjs --engine omp --from <root> --json --timeout 600
+ *   node scripts/engine-candidate-eval.mjs --engine omp --from <root> --json --timeout 600 --stage-expected-diff
  *   node scripts/engine-candidate-eval.mjs --engine codex --from <root> \
- *     --accept-structural-change "<看过哪些帧/字段，为什么可接受>"
+ *     --accept-structural-change "basic-turn 新增 in:ws:usage 与 $.params.usage 字段，属于上游用量上报扩展"
  *   node scripts/engine-candidate-eval.mjs --selftest
  *
  * 退出码：0 = 全部驱动成功且无结构 BLOCKING；1 = 有场景驱动失败或结构 BLOCKING
@@ -107,6 +107,7 @@ export function parseArgs(argv) {
     json: false,
     timeoutSec: DEFAULT_TIMEOUT_SEC,
     acceptStructuralChange: undefined,
+    stageExpectedDiff: false,
     selftest: false,
     dryRun: false,
     help: false,
@@ -122,14 +123,9 @@ export function parseArgs(argv) {
       if (!Number.isFinite(value) || value <= 0) throw new Error('--timeout 必须是正数（秒）');
       args.timeoutSec = value;
     } else if (flag === '--accept-structural-change') {
-      const value = argv[++i];
-      if (typeof value !== 'string' || value.trim() === '' || value.startsWith('--')) {
-        throw new Error(
-          '--accept-structural-change 缺少理由：可以接受结构变化，但必须写明看了什么、为什么可接受',
-        );
-      }
-      args.acceptStructuralChange = value.trim();
-    } else if (flag === '--selftest') args.selftest = true;
+      args.acceptStructuralChange = validateAcceptReason('structural-change', argv[++i]);
+    } else if (flag === '--stage-expected-diff') args.stageExpectedDiff = true;
+    else if (flag === '--selftest') args.selftest = true;
     // 仅供自检/装配验证：跳过 vitest，不伪装成真实驱动结果（报告里标 dryRun）。
     else if (flag === '--dry-run') args.dryRun = true;
     else if (flag === '--help' || flag === '-h') args.help = true;
@@ -172,8 +168,129 @@ function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const MIN_ACCEPT_REASON_LENGTH = 12;
+
+const HOLLOW_REASON_RE =
+  /^(?:ok|okay|yes|yep|y|lgtm|pass|passed|approved?|reviewed?|confirm(?:ed)?|ignore[d]?|skip(?:ped)?|harmless|safe|fine|good|minor|trivial|normal|expected|looks\s*good|no\s*(?:issue|problem|impact|change)s?|tbd|todo|n\/a|na|done|test|x+|1+|已审阅|审阅通过|已确认|确认通过|确认|通过|没问题|没有问题|无问题|无影响|无害|可接受|接受|可以|同意|忽略|跳过|正常|合理|已知|小改动|轻微变化|预期内|常规变化|已核对|已核对全部场景|全[部面]?(?:确认|通过|审阅))[\s.,!?;:()（）【】[\]「」`'"。，！？；：、-]*$/iu;
+
+const TECHNICAL_ANCHOR_RE =
+  /(?:\$\.[A-Za-z0-9_.[\]-]+|(?:in|out):[a-z]+:[^\s，。；（）()]+|[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*|[a-zA-Z_][a-zA-Z0-9_]*\/[a-zA-Z0-9_.-]+|\b(?:basic-turn|edit|question-multi|question|shell-error|shell|subagent|abort|compact|resume|error|usage|wire|events|messages|remoteMessages|remote|stopReason|toolKind|modelId|engineVersion|residualChars|expected|snapshot|reasoning|summary|status|kind|count|available)\b)/i;
+
+const GENERIC_PATH_LEAVES = new Set([
+  'type',
+  'data',
+  'text',
+  'item',
+  'name',
+  'value',
+  'params',
+  'result',
+  'id',
+  'args',
+]);
+
+function extractContextMatchTokens({ scenarios = [], frames = [], paths = [] }) {
+  const patterns = [];
+  for (const scenario of scenarios) {
+    if (typeof scenario === 'string' && scenario.trim() !== '') {
+      patterns.push(new RegExp(`(?<![A-Za-z0-9-])${escapeRegExp(scenario.trim())}(?![A-Za-z0-9-])`, 'i'));
+    }
+  }
+  const substrings = [];
+  for (const frame of frames) {
+    if (typeof frame !== 'string' || frame.trim() === '') continue;
+    const raw = frame.trim();
+    substrings.push(raw);
+    const stripped = raw.replace(/^(?:in|out):[^:]+:/, '');
+    if (stripped.length >= 3) substrings.push(stripped);
+  }
+  for (const path of paths) {
+    if (typeof path !== 'string' || path.trim() === '') continue;
+    const raw = path.trim();
+    substrings.push(raw);
+    const stripped = raw.replace(/^\$\./, '').replace(/\[\]/g, '');
+    if (stripped.length >= 4) substrings.push(stripped);
+    const leaf = stripped.split('.').pop();
+    if (leaf && leaf.length >= 4 && !GENERIC_PATH_LEAVES.has(leaf.toLowerCase())) {
+      substrings.push(leaf);
+    }
+  }
+  return { patterns, substrings };
+}
+
+function textMatchesTokens(text, tokens) {
+  const lower = text.toLowerCase();
+  if (tokens.patterns.some((re) => re.test(text))) return true;
+  if (tokens.substrings.some((sub) => lower.includes(sub.toLowerCase()))) return true;
+  return false;
+}
+
 /**
- * 校验候选根形状，返回场景列表。
+ * 严格校验 `--accept-structural-change` 与 `--accept-review` 的审阅理由：
+ * 拒绝空串、空洞套话、过短字符以及未点名实际受影响场景/帧/字段路径的盖章。
+ */
+export function validateAcceptReason(kind, rawReason, context = undefined) {
+  const label = kind === 'review' ? '--accept-review' : '--accept-structural-change';
+  if (typeof rawReason !== 'string' || rawReason.trim() === '' || rawReason.trim().startsWith('--')) {
+    if (kind === 'review') {
+      throw new Error('--accept-review 缺少理由：接受 REVIEW 评估时必须写明审阅依据');
+    }
+    throw new Error(
+      '--accept-structural-change 缺少理由：可以接受结构变化，但必须写明看了什么、为什么可接受',
+    );
+  }
+  const text = rawReason.trim();
+  if (HOLLOW_REASON_RE.test(text) || text.length < MIN_ACCEPT_REASON_LENGTH) {
+    throw new Error(
+      `${label} 理由过短或为空洞套话（至少 ${MIN_ACCEPT_REASON_LENGTH} 字，且必须点名受影响场景、帧类型或字段路径）：${JSON.stringify(text)}`,
+    );
+  }
+  if (!TECHNICAL_ANCHOR_RE.test(text)) {
+    throw new Error(
+      `${label} 理由缺少具体审阅依据：必须点名至少一个受影响场景（如 basic-turn）、wire 帧（如 in:ws:...）或字段路径（如 $.params.usage）`,
+    );
+  }
+  if (context !== undefined && context !== null) {
+    const byScenario = Array.isArray(context.byScenario) ? context.byScenario : [];
+    if (byScenario.length > 0) {
+      const missing = [];
+      for (const entry of byScenario) {
+        const tokens = extractContextMatchTokens({
+          scenarios: entry?.scenario ? [entry.scenario] : [],
+          frames: entry?.frames ?? [],
+          paths: entry?.paths ?? [],
+        });
+        if (!textMatchesTokens(text, tokens)) {
+          missing.push(entry?.scenario ?? '(unknown)');
+        }
+      }
+      if (missing.length > 0) {
+        throw new Error(
+          `${label} 理由未覆盖实际受影响的场景（缺失：${missing.join(', ')}）：请点名受影响场景或其具体变更帧/字段路径`,
+        );
+      }
+    } else {
+      const scenarios = context.scenarios ?? [];
+      const frames = context.frames ?? [];
+      const paths = context.paths ?? [];
+      if (scenarios.length > 0 || frames.length > 0 || paths.length > 0) {
+        const tokens = extractContextMatchTokens({ scenarios, frames, paths });
+        if (!textMatchesTokens(text, tokens)) {
+          const sample = [...scenarios.slice(0, 3), ...frames.slice(0, 2), ...paths.slice(0, 2)].join(', ');
+          throw new Error(
+            `${label} 理由未引用实际受影响的场景或变更帧/字段（实际：${sample}）`,
+          );
+        }
+      }
+    }
+  }
+  return text;
+}
+
+const FLAT_IGNORED_DIRS = new Set(['eval', 'view', 'staged', 'recordings']);
+
+/**
+ * 校验候选根形状，返回场景列表（同时兼容 `<from>/<engine>/<scenario>` 与平铺 `<from>/<scenario>`）。
  *
  * 缺 `wire.jsonl` / `snapshot.json` 必须当场报错：静默跳过会让「评估通过」变成
  * 「什么都没评估」——这是本脚本最危险的失败模式。
@@ -183,22 +300,49 @@ export function validateCandidateRoot({ from, engine }) {
   const root = resolve(from);
   if (!existsSync(root)) throw new Error(`--from 不存在：${root}`);
   if (!statSync(root).isDirectory()) throw new Error(`--from 不是目录：${root}`);
-  const engineDir = join(root, engine);
-  if (!existsSync(engineDir) || !statSync(engineDir).isDirectory()) {
-    throw new Error(
-      `--from 必须形如 <root>/<engine>/<scenario>/{wire.jsonl,snapshot.json}：` +
-        `缺少引擎目录 ${engineDir}`,
+  const nestedDir = join(root, engine);
+  let engineDir;
+  let layout;
+  let entries;
+  if (existsSync(nestedDir) && statSync(nestedDir).isDirectory()) {
+    engineDir = nestedDir;
+    layout = 'nested';
+    try {
+      entries = readdirSync(engineDir, { withFileTypes: true });
+    } catch (err) {
+      throw new Error(
+        `候选根不可读：${engineDir}（${err instanceof Error ? err.message : String(err)}）`,
+      );
+    }
+  } else {
+    let rootEntries;
+    try {
+      rootEntries = readdirSync(root, { withFileTypes: true });
+    } catch (err) {
+      throw new Error(
+        `候选根不可读：${root}（${err instanceof Error ? err.message : String(err)}）`,
+      );
+    }
+    const flatCandidates = rootEntries.filter(
+      (entry) =>
+        entry.isDirectory() &&
+        !entry.name.startsWith('.') &&
+        !entry.name.startsWith('repeat-') &&
+        !FLAT_IGNORED_DIRS.has(entry.name) &&
+        (existsSync(join(root, entry.name, 'wire.jsonl')) ||
+          existsSync(join(root, entry.name, 'snapshot.json'))),
     );
+    if (flatCandidates.length === 0) {
+      throw new Error(
+        `--from 必须形如 <root>/<engine>/<scenario>/{wire.jsonl,snapshot.json} 或平铺 <root>/<scenario>/{wire.jsonl,snapshot.json}：` +
+          `缺少引擎目录 ${nestedDir}`,
+      );
+    }
+    engineDir = root;
+    layout = 'flat';
+    entries = flatCandidates;
   }
   const scenarios = [];
-  let entries;
-  try {
-    entries = readdirSync(engineDir, { withFileTypes: true });
-  } catch (err) {
-    throw new Error(
-      `候选根不可读：${engineDir}（${err instanceof Error ? err.message : String(err)}）`,
-    );
-  }
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const dir = join(engineDir, entry.name);
@@ -211,7 +355,7 @@ export function validateCandidateRoot({ from, engine }) {
     scenarios.push(entry.name);
   }
   if (scenarios.length === 0) throw new Error(`候选根没有 ${engine} 场景：${engineDir}`);
-  return { root, engineDir, scenarios: scenarios.sort() };
+  return { root, engineDir, layout, scenarios: scenarios.sort() };
 }
 
 /** 解析并校验 replay 测试文件；不存在时给清晰错误（禁止静默跳过）。
@@ -244,14 +388,14 @@ export function resolveVitest(entry = join(ROOT, 'node_modules', 'vitest', 'vite
 }
 
 /** 候选输入哈希（只覆 wire.jsonl + snapshot.json，用于评估与晋级之间的防篡改绑定）。 */
-export function candidateInputSha256(engine, scenarios, root) {
+export function candidateInputSha256(engine, scenarios, root, engineDir = join(root, engine)) {
   const hash = createHash('sha256');
   hash.update(String(engine));
   hash.update('\u0000');
   for (const scenario of [...scenarios].sort()) {
     hash.update(scenario);
     hash.update('\u0000');
-    const dir = join(root, engine, scenario);
+    const dir = join(engineDir, scenario);
     hash.update(readFileSync(join(dir, 'wire.jsonl')));
     hash.update('\u0000');
     hash.update(readFileSync(join(dir, 'snapshot.json')));
@@ -261,9 +405,9 @@ export function candidateInputSha256(engine, scenarios, root) {
 }
 
 /** 把候选场景的 wire/snapshot 复制进临时根（expected 一律不复制）。 */
-export function stageCandidate({ root, engine, scenarios, targetRoot }) {
+export function stageCandidate({ root, engine, engineDir = join(root, engine), scenarios, targetRoot }) {
   for (const scenario of scenarios) {
-    const source = join(root, engine, scenario);
+    const source = join(engineDir, scenario);
     const target = join(targetRoot, engine, scenario);
     mkdirSync(target, { recursive: true });
     for (const file of CANDIDATE_FILES) {
@@ -274,7 +418,13 @@ export function stageCandidate({ root, engine, scenarios, targetRoot }) {
 }
 
 /** 结构对比：基线 wire vs 候选 wire（只读；不走适配器）。 */
-export function compareStructure({ baselineRoot, candidateRoot, engine, scenario }) {
+export function compareStructure({
+  baselineRoot,
+  candidateRoot,
+  candidateEngineDir,
+  engine,
+  scenario,
+}) {
   const baselineDir = join(baselineRoot, engine, scenario);
   if (!existsSync(join(baselineDir, 'wire.jsonl'))) {
     return {
@@ -283,12 +433,23 @@ export function compareStructure({ baselineRoot, candidateRoot, engine, scenario
     };
   }
   try {
-    const report = buildReport(baselineDir, join(candidateRoot, engine, scenario), diffOptionsFor(engine));
+    const candDir = join(candidateEngineDir ?? join(candidateRoot, engine), scenario);
+    const report = buildReport(baselineDir, candDir, diffOptionsFor(engine));
+    const affectedFrames = [...new Set((report.frames ?? []).map((f) => f.label).filter(Boolean))].slice(0, 20);
+    const affectedPaths = [
+      ...new Set(
+        (report.frames ?? [])
+          .flatMap((f) => (f.changes ?? []).map((c) => c.path))
+          .filter(Boolean),
+      ),
+    ].slice(0, 30);
     return {
       skipped: false,
       summary: report.summary,
       verdict: report.verdict,
       frames: report.frames.length,
+      ...(affectedFrames.length > 0 ? { affectedFrames } : {}),
+      ...(affectedPaths.length > 0 ? { affectedPaths } : {}),
     };
   } catch (err) {
     return { skipped: false, error: err instanceof Error ? err.message : String(err) };
@@ -485,27 +646,445 @@ export function recomputeStagedExpected({
   }
 }
 
+const DELTA_EVENT_TYPES = new Set(['text.delta', 'thinking.delta', 'reasoning.delta']);
+const CORE_USAGE_NUMBER_KEYS = new Set(['inputTokens', 'outputTokens', 'totalTokens']);
+const VOLATILE_USAGE_KEY_RE = /^(?:cache|reasoning|duration|cost|latency|elapsed)/i;
+const EXPECTED_DIFF_SAMPLE_CAP = 40;
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function jsonKindOf(value) {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  return typeof value;
+}
+
+function previewJsonValue(value) {
+  const raw = typeof value === 'string' ? value : JSON.stringify(value);
+  return raw.length <= 64 ? JSON.stringify(value) : `${raw.slice(0, 61)}...`;
+}
+
+function normalizeTextLengthTokens(text) {
+  return text.replace(/<text:length=(\d+)>/g, (_, digits) =>
+    Number(digits) === 0 ? '<text:length=0>' : '<text:length=*>',
+  );
+}
+
+function deltaPayloadInfo(item) {
+  for (const field of ['delta', 'text', 'thinking']) {
+    if (typeof item[field] !== 'string') continue;
+    const raw = item[field];
+    const match = /^<text:length=(\d+)>$/.exec(raw);
+    const len = match ? Number(match[1]) : raw.length;
+    return { field, length: len };
+  }
+  return null;
+}
+
+function collapseEventSequence(seq) {
+  if (!Array.isArray(seq)) return seq;
+  const collapsed = [];
+  for (const item of seq) {
+    if (isPlainObject(item) && typeof item.type === 'string' && DELTA_EVENT_TYPES.has(item.type)) {
+      const info = deltaPayloadInfo(item);
+      const turnKey = item.turnId ?? '';
+      const keySig = Object.keys(item).sort().join(',');
+      const prev = collapsed[collapsed.length - 1];
+      if (
+        prev !== undefined &&
+        prev._collapsedDelta === true &&
+        prev.type === item.type &&
+        (prev.turnId ?? '') === turnKey &&
+        prev._keySig === keySig
+      ) {
+        prev._chunkCount += 1;
+        prev._mergedLength += info ? info.length : 0;
+        continue;
+      }
+      const clone = { ...item };
+      if (info !== null) clone[info.field] = '<merged-delta>';
+      Object.defineProperty(clone, '_collapsedDelta', { value: true, enumerable: false });
+      Object.defineProperty(clone, '_keySig', { value: keySig, enumerable: false });
+      clone._chunkCount = 1;
+      clone._mergedLength = info ? info.length : 0;
+      collapsed.push(clone);
+      continue;
+    }
+    collapsed.push(item);
+  }
+  return collapsed;
+}
+
+function pushExpectedChange(target, entry, cap = EXPECTED_DIFF_SAMPLE_CAP) {
+  if (target.length < cap) target.push(entry);
+}
+
+function comparePositiveVolatileNumber(oldNum, newNum, path, out, allowZeroToPositive = false) {
+  if (oldNum === newNum) return;
+  if (!allowZeroToPositive && ((oldNum === 0) !== (newNum === 0))) {
+    out.semanticTotal += 1;
+    pushExpectedChange(out.semanticChanges, `${path}: ${oldNum} -> ${newNum}`);
+    return;
+  }
+  out.valueTotal += 1;
+  pushExpectedChange(out.valueChanges, `${path}: ${oldNum} -> ${newNum}`);
+}
+
+function walkExpectedDiff(oldVal, newVal, path, ctx, out) {
+  if (oldVal === newVal) return;
+
+  const oldKind = jsonKindOf(oldVal);
+  const newKind = jsonKindOf(newVal);
+  if (oldKind !== newKind) {
+    out.semanticTotal += 1;
+    pushExpectedChange(out.semanticChanges, `${path}: type ${oldKind} -> ${newKind}`);
+    return;
+  }
+
+  if (oldKind === 'string') {
+    if (normalizeTextLengthTokens(oldVal) === normalizeTextLengthTokens(newVal)) {
+      out.valueTotal += 1;
+      pushExpectedChange(out.valueChanges, `${path}: ${oldVal} -> ${newVal}`);
+    } else {
+      out.semanticTotal += 1;
+      pushExpectedChange(out.semanticChanges, `${path}: ${previewJsonValue(oldVal)} -> ${previewJsonValue(newVal)}`);
+    }
+    return;
+  }
+
+  if (oldKind === 'boolean') {
+    out.semanticTotal += 1;
+    pushExpectedChange(out.semanticChanges, `${path}: ${String(oldVal)} -> ${String(newVal)}`);
+    return;
+  }
+
+  if (oldKind === 'number') {
+    const key = ctx.key ?? '';
+    if (key === 'residualChars') {
+      out.semanticTotal += 1;
+      pushExpectedChange(out.semanticChanges, `${path}: ${oldVal} -> ${newVal}`);
+      return;
+    }
+    if (ctx.inModels) {
+      out.semanticTotal += 1;
+      pushExpectedChange(out.semanticChanges, `${path}: ${oldVal} -> ${newVal}`);
+      return;
+    }
+    if (ctx.inUsage) {
+      if (VOLATILE_USAGE_KEY_RE.test(key)) {
+        comparePositiveVolatileNumber(oldVal, newVal, path, out, true);
+        return;
+      }
+      if (CORE_USAGE_NUMBER_KEYS.has(key) || (Number.isFinite(oldVal) && Number.isFinite(newVal))) {
+        comparePositiveVolatileNumber(oldVal, newVal, path, out, false);
+        return;
+      }
+    }
+    if (
+      ctx.deltaEventCount === true ||
+      (ctx.inWire && !ctx.inModels) ||
+      (ctx.inCommands && key === 'count') ||
+      key === '_chunkCount' ||
+      key === '_mergedLength' ||
+      key === 'placeholders' ||
+      path === 'remote.eventCount' ||
+      /^(?:durationMs|elapsedMs|latencyMs)$/i.test(key)
+    ) {
+      comparePositiveVolatileNumber(oldVal, newVal, path, out, false);
+      return;
+    }
+    out.semanticTotal += 1;
+    pushExpectedChange(out.semanticChanges, `${path}: ${oldVal} -> ${newVal}`);
+    return;
+  }
+
+  if (oldKind === 'array') {
+    if (ctx.ompTextLengths === true) {
+      const bothNumbers =
+        oldVal.every((x) => typeof x === 'number') && newVal.every((x) => typeof x === 'number');
+      if (bothNumbers && oldVal.length > 0 && newVal.length > 0) {
+        if (JSON.stringify(oldVal) !== JSON.stringify(newVal)) {
+          out.valueTotal += 1;
+          pushExpectedChange(
+            out.valueChanges,
+            `${path}: [${oldVal.join(',')}] -> [${newVal.join(',')}]`,
+          );
+        }
+        return;
+      }
+    }
+    const left = ctx.collapseEvents === true ? collapseEventSequence(oldVal) : oldVal;
+    const right = ctx.collapseEvents === true ? collapseEventSequence(newVal) : newVal;
+    if (left.length !== right.length) {
+      out.semanticTotal += 1;
+      pushExpectedChange(out.semanticChanges, `${path}: length ${left.length} -> ${right.length}`);
+    }
+    const minLen = Math.min(left.length, right.length);
+    for (let i = 0; i < minLen; i += 1) {
+      walkExpectedDiff(
+        left[i],
+        right[i],
+        `${path}[${i}]`,
+        {
+          ...ctx,
+          key: '',
+          collapseEvents: false,
+          ompTextLengths: false,
+          deltaEventCount: false,
+        },
+        out,
+      );
+    }
+    return;
+  }
+
+  if (isPlainObject(oldVal) && isPlainObject(newVal)) {
+    const oldKeys = Object.keys(oldVal).sort();
+    const newKeys = Object.keys(newVal).sort();
+    const newKeySet = new Set(newKeys);
+    const oldKeySet = new Set(oldKeys);
+    for (const k of oldKeys) {
+      if (!newKeySet.has(k)) {
+        out.semanticTotal += 1;
+        pushExpectedChange(out.semanticChanges, `${path}: removed key ${k}`);
+      }
+    }
+    for (const k of newKeys) {
+      if (!oldKeySet.has(k)) {
+        out.semanticTotal += 1;
+        pushExpectedChange(out.semanticChanges, `${path}: added key ${k}`);
+      }
+    }
+    const objType = typeof oldVal.type === 'string' ? oldVal.type : undefined;
+    const isOmpTextObj =
+      Object.prototype.hasOwnProperty.call(oldVal, 'residualChars') &&
+      (Object.prototype.hasOwnProperty.call(oldVal, 'lengths') ||
+        Object.prototype.hasOwnProperty.call(oldVal, 'placeholders'));
+    const nextBaseCtx = {
+      ...ctx,
+      inWire: ctx.inWire || path === 'wire',
+      inUsage: ctx.inUsage || objType === 'usage',
+      inModels: ctx.inModels || objType === 'models.update',
+      inCommands: ctx.inCommands || objType === 'commands.update',
+    };
+    for (const k of oldKeys) {
+      if (!newKeySet.has(k)) continue;
+      const childPath = path === '$' ? k : `${path}.${k}`;
+      const isEventsCountsContainer = childPath === 'events.counts' || path === 'events.counts';
+      walkExpectedDiff(
+        oldVal[k],
+        newVal[k],
+        childPath,
+        {
+          ...nextBaseCtx,
+          key: k,
+          inWire: nextBaseCtx.inWire || k === 'wire',
+          inUsage: nextBaseCtx.inUsage || k === 'usage',
+          inModels: nextBaseCtx.inModels || k === 'models',
+          inCommands: nextBaseCtx.inCommands || k === 'commands',
+          collapseEvents: path === '$' && k === 'events',
+          ompTextLengths: isOmpTextObj && k === 'lengths',
+          deltaEventCount: isEventsCountsContainer && path === 'events.counts' && k.endsWith('.delta'),
+        },
+        out,
+      );
+    }
+  }
+}
+
+/**
+ * 对比基线 `expected.json` 与 staging 重算出的 `expected.json`。
+ *
+ * 自动把 `<text:length=N>`、`events` 连续 `*.delta` 分片、`usage` 正数用量、
+ * `commands.update.count`、OMP `text.lengths`/`placeholders` 与 `wire` 正数帧计数归入 `VALUE_ONLY`；
+ * 把 `eventTypes`、消息 `kind/status/toolKind/stopReason`、`models.update.available`、
+ * `residualChars`、`0<->N` 计数翻转与键增删归入 `SEMANTIC_CHANGED`。
+ */
+export function diffExpectedJson(oldExpected, newExpected) {
+  if (oldExpected === undefined || oldExpected === null) {
+    return {
+      verdict: 'NO_BASELINE',
+      semanticChanges: ['missing baseline expected.json'],
+      valueChanges: [],
+      semanticCount: 1,
+      valueCount: 0,
+    };
+  }
+  if (newExpected === undefined || newExpected === null) {
+    return {
+      verdict: 'SEMANTIC_CHANGED',
+      semanticChanges: ['staged expected.json is missing or invalid'],
+      valueChanges: [],
+      semanticCount: 1,
+      valueCount: 0,
+    };
+  }
+  const out = {
+    semanticChanges: [],
+    valueChanges: [],
+    semanticTotal: 0,
+    valueTotal: 0,
+  };
+  walkExpectedDiff(
+    oldExpected,
+    newExpected,
+    '$',
+    {
+      key: '',
+      inWire: false,
+      inUsage: false,
+      inModels: false,
+      inCommands: false,
+      collapseEvents: Array.isArray(oldExpected) && Array.isArray(newExpected),
+      ompTextLengths: false,
+      deltaEventCount: false,
+    },
+    out,
+  );
+  let verdict = 'CLEAN';
+  if (out.semanticTotal > 0) verdict = 'SEMANTIC_CHANGED';
+  else if (out.valueTotal > 0) verdict = 'VALUE_ONLY';
+  return {
+    verdict,
+    semanticChanges: out.semanticChanges,
+    valueChanges: out.valueChanges,
+    semanticCount: out.semanticTotal,
+    valueCount: out.valueTotal,
+  };
+}
+
+/** 汇总多场景 expected.json 语义 diff：SEMANTIC_CHANGED > NO_BASELINE > VALUE_ONLY > CLEAN。 */
+export function summarizeExpectedDiffs(entries) {
+  const counts = { CLEAN: 0, VALUE_ONLY: 0, SEMANTIC_CHANGED: 0, NO_BASELINE: 0 };
+  const scenarios = [];
+  for (const item of Array.isArray(entries) ? entries : []) {
+    const diff = item?.diff ?? {};
+    const v =
+      diff.verdict === 'SEMANTIC_CHANGED' ||
+      diff.verdict === 'NO_BASELINE' ||
+      diff.verdict === 'VALUE_ONLY' ||
+      diff.verdict === 'CLEAN'
+        ? diff.verdict
+        : 'SEMANTIC_CHANGED';
+    counts[v] += 1;
+    scenarios.push({
+      scenario: item.scenario,
+      verdict: v,
+      semanticCount: diff.semanticCount ?? (diff.semanticChanges?.length ?? 0),
+      valueCount: diff.valueCount ?? (diff.valueChanges?.length ?? 0),
+      semanticChanges: diff.semanticChanges ?? [],
+      valueChanges: diff.valueChanges ?? [],
+    });
+  }
+  let overallVerdict = 'CLEAN';
+  if (counts.SEMANTIC_CHANGED > 0) overallVerdict = 'SEMANTIC_CHANGED';
+  else if (counts.NO_BASELINE > 0) overallVerdict = 'NO_BASELINE';
+  else if (counts.VALUE_ONLY > 0) overallVerdict = 'VALUE_ONLY';
+  return { overallVerdict, counts, scenarios };
+}
+
+/** 读取基线根与 staging 根的 expected.json 并生成场景级语义 diff 摘要。 */
+export function diffExpectedRoot({
+  baselineRoot = BASELINE_SNAPSHOTS_ROOT,
+  stagedRoot,
+  engine,
+  scenarios,
+}) {
+  const entries = scenarios.map((scenario) => {
+    const baseFile = join(baselineRoot, engine, scenario, 'expected.json');
+    const stagedFile = join(stagedRoot, engine, scenario, 'expected.json');
+    const oldExpected = existsSync(baseFile) ? readJsonFile(baseFile) : undefined;
+    const newExpected = existsSync(stagedFile) ? readJsonFile(stagedFile) : undefined;
+    return { scenario, diff: diffExpectedJson(oldExpected, newExpected) };
+  });
+  return summarizeExpectedDiffs(entries);
+}
+
+/** 格式化 expected.json 语义 diff 为紧凑 Markdown 段落（供 candidate-eval 与 doctor 复用）。 */
+export function formatExpectedDiffMarkdown(expectedDiff) {
+  if (expectedDiff === undefined || expectedDiff === null) return [];
+  if (expectedDiff.skipped === true) {
+    return [
+      '',
+      '## Staging Expected Diff',
+      '',
+      `- 状态：已跳过（${expectedDiff.reason ?? 'skipped'}）`,
+    ];
+  }
+  const counts = expectedDiff.counts ?? {};
+  const lines = [
+    '',
+    '## Staging Expected Diff',
+    '',
+    `- 总判定：**${expectedDiff.overallVerdict}**（CLEAN=${counts.CLEAN ?? 0} / VALUE_ONLY=${counts.VALUE_ONLY ?? 0} / SEMANTIC_CHANGED=${counts.SEMANTIC_CHANGED ?? 0} / NO_BASELINE=${counts.NO_BASELINE ?? 0}）`,
+    '',
+    '| 场景 | Expected Diff | 语义变更 | 仅值波动 | 样本 |',
+    '| --- | --- | --- | --- | --- |',
+  ];
+  for (const row of expectedDiff.scenarios ?? []) {
+    const sample =
+      row.semanticChanges?.[0] ??
+      row.valueChanges?.[0] ??
+      '-';
+    lines.push(
+      `| ${row.scenario} | ${row.verdict} | ${row.semanticCount ?? 0} | ${row.valueCount ?? 0} | \`${String(sample).replace(/`/g, "'")}\` |`,
+    );
+  }
+  const semanticRows = (expectedDiff.scenarios ?? []).filter(
+    (row) => (row.semanticChanges?.length ?? 0) > 0,
+  );
+  if (semanticRows.length > 0) {
+    lines.push('', '### 语义变更明细（需高阶模型/人工审阅）');
+    for (const row of semanticRows) {
+      lines.push('', `- **${row.scenario}** (${row.verdict}):`);
+      for (const item of row.semanticChanges.slice(0, 10)) {
+        lines.push(`  - \`${item}\``);
+      }
+      if ((row.semanticCount ?? row.semanticChanges.length) > 10) {
+        lines.push(`  - …共 ${row.semanticCount ?? row.semanticChanges.length} 处`);
+      }
+    }
+  }
+  return lines;
+}
+
 /**
  * 把「已人工审阅并接受的结构变化」记到对应场景的结构判定上（纯函数，selftest 直接钉）。
  *
  * 语义边界（与 SKILL S4 的 `--accept-structural-change` 同源）：
- *  · 只对**可审阅的结构增删**（`verdict === 'BLOCKING'`）生效，且理由必填；
+ *  · 只对**可审阅的结构增删**（`verdict === 'BLOCKING'`）生效，且理由必填且必须过严格校验；
  *  · `skipped`（基线缺失）/ `error`（解析失败）/ `INCONCLUSIVE`（方差吃掉信号）**一律不可接受**
  *    —— 那是「证据不足」，不是「审阅意见」，接受它等于把 fail-closed 换成 fail-open；
  *  · 接受只是把该场景的判定从「结构阻断」降级为「需审阅（REVIEW）」，不改结构差异事实
  *    （`summary` / `structural` 计数原样保留），台账侧仍必须写明理由。
  */
 export function acceptStructuralChanges(rows, reason) {
-  const text = typeof reason === 'string' ? reason.trim() : '';
-  if (text === '') return [];
-  const accepted = [];
+  if (reason === undefined || reason === null || String(reason).trim() === '') return [];
+  const blockingRows = [];
   for (const row of Array.isArray(rows) ? rows : []) {
     const structural = row?.structural;
     if (structural === undefined || structural === null) continue;
     if (structural.verdict !== 'BLOCKING') continue;
     if (structural.skipped === true || structural.error !== undefined) continue;
     if (row.drive !== 'ok') continue;
-    structural.accepted = { kind: 'structural-change', reason: text };
+    blockingRows.push(row);
+  }
+  if (blockingRows.length === 0) {
+    validateAcceptReason('structural-change', reason);
+    return [];
+  }
+  const text = validateAcceptReason('structural-change', reason, {
+    byScenario: blockingRows.map((row) => ({
+      scenario: row.scenario,
+      frames: row.structural.affectedFrames ?? [],
+      paths: row.structural.affectedPaths ?? [],
+    })),
+  });
+  const accepted = [];
+  for (const row of blockingRows) {
+    row.structural.accepted = { kind: 'structural-change', reason: text };
     accepted.push(row.scenario);
   }
   return accepted;
@@ -551,10 +1130,15 @@ function timestampForPath() {
  */
 export function evaluateCandidate(args, io = {}) {
   const engine = args.engine;
-  const { root, scenarios } = validateCandidateRoot({ from: args.from, engine });
+  const { root, engineDir, layout, scenarios } = validateCandidateRoot({ from: args.from, engine });
   // 测试文件在装配阶段就校验：不存在的文件绝不能等到「没跑」才暴露。
   const testFile = resolveReplayTest(engine, io.testFiles ?? ENGINE_REPLAY_TESTS);
-  const vitestEntry = args.dryRun === true ? undefined : resolveVitest(io.vitestEntry);
+  const vitestEntry =
+    args.dryRun === true && args.stageExpectedDiff !== true
+      ? undefined
+      : args.dryRun === true && io.spawnSync === undefined && io.recomputeStagedExpected === undefined
+        ? undefined
+        : resolveVitest(io.vitestEntry);
   const baselineRoot = io.baselineRoot ?? BASELINE_SNAPSHOTS_ROOT;
   const timeoutSec = args.timeoutSec ?? DEFAULT_TIMEOUT_SEC;
   const outDir = resolve(
@@ -565,13 +1149,15 @@ export function evaluateCandidate(args, io = {}) {
   const log = io.log ?? (() => {});
 
   const rows = [];
+  let expectedDiff;
   try {
-    stageCandidate({ root, engine, scenarios, targetRoot: stagedRoot });
-    log(`[candidate-eval] ${engine}: 已装配 ${scenarios.length} 个场景（eval 模式，不写盘）`);
+    stageCandidate({ root, engine, engineDir, scenarios, targetRoot: stagedRoot });
+    log(`[candidate-eval] ${engine}: 已装配 ${scenarios.length} 个场景（${layout}；eval 模式，不写盘）`);
     for (const scenario of scenarios) {
       const structural = compareStructure({
         baselineRoot,
         candidateRoot: root,
+        candidateEngineDir: engineDir,
         engine,
         scenario,
       });
@@ -609,6 +1195,34 @@ export function evaluateCandidate(args, io = {}) {
           `；${structuralLabel}`,
       );
     }
+
+    if (args.stageExpectedDiff === true) {
+      const okScenarios = rows.filter((row) => row.drive === 'ok').map((row) => row.scenario);
+      if (args.dryRun === true && io.recomputeStagedExpected === undefined && io.spawnSync === undefined) {
+        expectedDiff = { skipped: true, reason: 'dry-run 模式未提供 spawnSync，跳过 staging 期望预览' };
+      } else if (okScenarios.length === 0) {
+        expectedDiff = { skipped: true, reason: '无 drive=ok 场景，跳过 staging 期望预览' };
+      } else {
+        const diffStageRoot = join(workRoot, 'staged-expected-diff');
+        stageCandidate({ root, engine, engineDir, scenarios: okScenarios, targetRoot: diffStageRoot });
+        const recompute = io.recomputeStagedExpected ?? recomputeStagedExpected;
+        recompute({
+          engine,
+          scenarios: okScenarios,
+          stagedRoot: diffStageRoot,
+          vitestEntry: io.vitestEntry,
+          testFiles: io.testFiles ?? ENGINE_REPLAY_TESTS,
+          timeoutSec,
+          spawn: io.spawnSync ?? spawnSync,
+        });
+        expectedDiff = diffExpectedRoot({
+          baselineRoot,
+          stagedRoot: diffStageRoot,
+          engine,
+          scenarios: okScenarios,
+        });
+      }
+    }
   } finally {
     rmSync(workRoot, { recursive: true, force: true });
   }
@@ -619,7 +1233,7 @@ export function evaluateCandidate(args, io = {}) {
     const models = new Set();
     const configProfiles = new Set();
     for (const scenario of scenarios) {
-      const meta = readJsonFile(join(root, engine, scenario, 'snapshot.json'));
+      const meta = readJsonFile(join(engineDir, scenario, 'snapshot.json'));
       if (typeof meta?.engineVersion === 'string') versions.add(meta.engineVersion);
       if (typeof meta?.engineVersionSource === 'string') sources.add(meta.engineVersionSource);
       if (typeof meta?.modelId === 'string') models.add(meta.modelId);
@@ -631,7 +1245,7 @@ export function evaluateCandidate(args, io = {}) {
       modelIds: [...models].sort(),
       configProfiles: [...configProfiles].sort(),
       scenarios: [...scenarios].sort(),
-      wireSha256: candidateInputSha256(engine, scenarios, root),
+      wireSha256: candidateInputSha256(engine, scenarios, root, engineDir),
     };
   })();
 
@@ -640,17 +1254,18 @@ export function evaluateCandidate(args, io = {}) {
   const report = {
     engine,
     candidateRoot: root,
+    candidateLayout: layout,
     candidateMeta,
     outDir,
     generatedAt: new Date().toISOString(),
     driveMode: 'eval',
     // 顶层 verdict 与 overall.verdict 同源，便于 --json 消费方直接读。
     verdict,
-    // 纪律事实：候选根 refresh 被 replay.ts 守卫拒绝，expected 未重算。
+    // 纪律事实：基线根 expected 未被触碰；--stage-expected-diff 仅在临时目录预览并随 finally 删除。
     expectedRecomputed: false,
     note:
       '语义层用 CS_SNAPSHOT=eval 驱动（不写盘、不做 expected 逐字节比对）；' +
-      '候选根 refresh 被 test/snapshot/replay.ts 的 assertRecordAllowed 拒绝，expected 未重算。',
+      '候选根 refresh 被 test/snapshot/replay.ts 的 assertRecordAllowed 拒绝，基线 expected 未重算。',
     overall: {
       verdict,
       driveFailed: rows.some((row) => row.drive !== 'ok'),
@@ -674,6 +1289,7 @@ export function evaluateCandidate(args, io = {}) {
             scenarios: acceptedScenarios,
           },
         }),
+    ...(expectedDiff === undefined ? {} : { expectedDiff }),
     scenarios: rows,
     // 覆盖盘面（引擎 × 场景总表汇总）：候选评估只回答「这次候选跑得怎么样」，
     // 覆盖到哪些场景才是判断「这次评估能证明多少」的前提。
@@ -743,6 +1359,7 @@ export function formatMarkdown(report) {
       lines.push('', `> ${row.scenario}：${row.structural.reason}（基线缺失，证据不完整，总判定阻断为 BLOCKED）`);
     }
   }
+  lines.push(...formatExpectedDiffMarkdown(report.expectedDiff));
   lines.push(
     '',
     '## 边界',
@@ -1000,6 +1617,94 @@ export function runSelftest() {
     assert(seenStageEnv?.CS_SNAPSHOT_STAGE === '1', 'staging 必须传 CS_SNAPSHOT_STAGE=1');
     assert(seenStageEnv?.CS_SNAPSHOT_STAGE_ROOT === resolve(stageRoot), 'staging 必须传 CS_SNAPSHOT_STAGE_ROOT');
     assert(stagedResult.scenarios.length === 1, 'staging 应返回 1 个重算场景');
+
+    // 7) validateAcceptReason：拒绝空洞套话、短字符与未点名实际变更场景/帧的理由。
+    for (const badReason of ['ok', '已审阅', 'harmless', 'looks good!', '已核对全部场景']) {
+      let failed = false;
+      try {
+        validateAcceptReason('structural-change', badReason);
+      } catch {
+        failed = true;
+      }
+      assert(failed, `空洞理由必须被拒绝：${badReason}`);
+    }
+    let wrongScenarioRejected = false;
+    try {
+      validateAcceptReason('structural-change', '已核对 basic-turn 的 in:ws:usage 新增字段', {
+        byScenario: [{ scenario: 'edit', frames: ['in:ws:file.patch'], paths: ['$.params.patch'] }],
+      });
+    } catch {
+      wrongScenarioRejected = true;
+    }
+    assert(wrongScenarioRejected, '未覆盖实际受影响场景 edit 的理由必须被拒绝');
+    validateAcceptReason('structural-change', 'edit 场景 in:ws:file.patch 新增 $.params.patch，属上游补丁元数据扩展', {
+      byScenario: [{ scenario: 'edit', frames: ['in:ws:file.patch'], paths: ['$.params.patch'] }],
+    });
+
+    // 8) diffExpectedJson：VALUE_ONLY vs SEMANTIC_CHANGED vs NO_BASELINE（三种 expected 形态）。
+    assert(diffExpectedJson(undefined, {}).verdict === 'NO_BASELINE', '缺失基线 expected 应为 NO_BASELINE');
+    const cleanDiff = diffExpectedJson({ eventTypes: ['turn.started'], usage: { inputTokens: 10 } }, { eventTypes: ['turn.started'], usage: { inputTokens: 10 } });
+    assert(cleanDiff.verdict === 'CLEAN', '同 expected 应为 CLEAN');
+    const valueOnlyDiff = diffExpectedJson(
+      {
+        eventTypes: ['turn.started', 'text.delta', 'usage'],
+        events: [
+          { type: 'text.delta', turnId: 't1', delta: '<text:length=4>' },
+          { type: 'text.done', turnId: 't1', text: '<text:length=4>' },
+          { type: 'usage', inputTokens: 100, outputTokens: 20 },
+        ],
+        messages: [{ kind: 'assistant', status: 'completed', text: '<text:length=4>', stopReason: 'end_turn' }],
+        wire: { in_ws_delta: 3 },
+      },
+      {
+        eventTypes: ['turn.started', 'text.delta', 'usage'],
+        events: [
+          { type: 'text.delta', turnId: 't1', delta: '<text:length=2>' },
+          { type: 'text.delta', turnId: 't1', delta: '<text:length=6>' },
+          { type: 'text.done', turnId: 't1', text: '<text:length=8>' },
+          { type: 'usage', inputTokens: 120, outputTokens: 35 },
+        ],
+        messages: [{ kind: 'assistant', status: 'completed', text: '<text:length=8>', stopReason: 'end_turn' }],
+        wire: { in_ws_delta: 5 },
+      },
+    );
+    assert(valueOnlyDiff.verdict === 'VALUE_ONLY', `仅值/分片/用量差异应为 VALUE_ONLY，实际 ${valueOnlyDiff.verdict}`);
+    const semanticDiff = diffExpectedJson(
+      { eventTypes: ['turn.started'], messages: [{ kind: 'assistant', stopReason: 'end_turn' }] },
+      { eventTypes: ['turn.started'], messages: [{ kind: 'assistant', stopReason: 'max_tokens' }] },
+    );
+    assert(semanticDiff.verdict === 'SEMANTIC_CHANGED', 'stopReason 变更应为 SEMANTIC_CHANGED');
+
+    // 9) 平铺目录 <from>/<scenario> 兼容 + --stage-expected-diff 预览（不碰基线）。
+    const flatRoot = join(temp, 'flat-doctor-out');
+    writeCandidateFixture(flatRoot, '.', 'basic-turn');
+    writeFileSync(join(baseline, 'kimi', 'basic-turn', 'expected.json'), `${JSON.stringify({ eventTypes: ['turn.started'], usage: { inputTokens: 10 } })}\n`);
+    const flatEval = evaluateCandidate(
+      { engine: 'kimi', from: flatRoot, out: join(temp, 'out-flat'), stageExpectedDiff: true, timeoutSec: 5 },
+      {
+        baselineRoot: baseline,
+        testFiles: { kimi: fakeTest },
+        vitestEntry: fakeVitest,
+        spawnSync: (_cmd, argv, opts) => {
+          const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+          writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
+          if (opts?.env?.CS_SNAPSHOT_STAGE === '1') {
+            writeFileSync(
+              join(opts.env.CS_SNAPSHOT_STAGE_ROOT, 'kimi', 'basic-turn', 'expected.json'),
+              `${JSON.stringify({ eventTypes: ['turn.started'], usage: { inputTokens: 42 } })}\n`,
+            );
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        },
+        log: () => {},
+      },
+    );
+    assert(flatEval.candidateLayout === 'flat', '平铺目录应识别为 flat');
+    assert(flatEval.expectedDiff?.overallVerdict === 'VALUE_ONLY', 'stage-expected-diff 应返回 VALUE_ONLY');
+    assert(
+      readFileSync(join(temp, 'out-flat', 'report.md'), 'utf8').includes('## Staging Expected Diff'),
+      'report.md 应渲染 Staging Expected Diff',
+    );
     return true;
   } finally {
     rmSync(temp, { recursive: true, force: true });
@@ -1011,15 +1716,16 @@ function usage() {
     '用法：node scripts/engine-candidate-eval.mjs --engine ' +
     `${CANDIDATE_ENGINES.join('|')} --from <候选根> [--out <报告目录>] [--json] [--timeout 600]\n` +
     '      node scripts/engine-candidate-eval.mjs --selftest\n' +
-    '  --from     候选根，形如 <root>/<engine>/<scenario>/{wire.jsonl,snapshot.json}\n' +
-    '  --out      报告目录（缺省 .dev/engine-candidate-eval/<engine>-<时间戳>/）\n' +
-    '  --json     打印与 report.md 同结构的 JSON\n' +
-    '  --timeout  单个场景 replay 子进程超时（秒，默认 600）\n' +
-    '  --dry-run  仅验证装配、跳过 vitest（自检用；报告会标 dry-run）\n' +
+    '  --from                 候选根，支持 <root>/<engine>/<scenario>/... 或平铺 <root>/<scenario>/...\n' +
+    '  --out                  报告目录（缺省 .dev/engine-candidate-eval/<engine>-<时间戳>/）\n' +
+    '  --json                 打印与 report.md 同结构的 JSON\n' +
+    '  --timeout              单个场景 replay 子进程超时（秒，默认 600）\n' +
+    '  --stage-expected-diff  在临时 staging 目录试算 expected.json 并对比基线（CLEAN/VALUE_ONLY/SEMANTIC_CHANGED）\n' +
+    '  --dry-run              仅验证装配、跳过 vitest（自检用；报告会标 dry-run）\n' +
     '  --accept-structural-change <理由>\n' +
-    '             结构增删经人工逐条审阅后接受（只降级为 REVIEW 并记录理由；\n' +
-    '             INCONCLUSIVE / 基线缺失 / 解析失败严格不可接受）\n' +
-    '  --selftest 反例自检（合成夹具，不依赖真实引擎）'
+    '                         结构增删经人工逐条审阅后接受（必须点名受影响场景/帧或字段，禁止套话；\n' +
+    '                         只降级为 REVIEW，INCONCLUSIVE / 基线缺失 / 解析失败严格不可接受）\n' +
+    '  --selftest             反例自检（合成夹具，不依赖真实引擎）'
   );
 }
 

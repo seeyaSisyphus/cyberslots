@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -648,6 +648,113 @@ describe('台账与派生', () => {
     expect(failCheck.status).toBe('incompatible');
     expect(failCheck.rollbackCompatible).toBe(false);
     expect(failCheck.versions[0].failedScenarios[0].scenario).toBe('basic-turn');
+  });
+
+  it('rejectSemanticExpectedChange 阻断 SEMANTIC_CHANGED 与 NO_BASELINE（零副作用）并放行 VALUE_ONLY', () => {
+    const live = join(temp, 'ed-live');
+    const cand = join(temp, 'ed-cand');
+    const arch = join(temp, 'ed-arch');
+    const ledgerPath = ledgerFile();
+    const certPath = join(temp, 'engineCertification.ts');
+    writeFileSync(
+      certPath,
+      "export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<string, readonly string[]>> = {\n  kimi: ['1.0.0'],\n};\nexport const ENGINE_PROBATION_VERSIONS: Partial<Record<string, readonly string[]>> = {};\n",
+    );
+    fixture(live, 'kimi', 'turn', { version: '1.0.0', provenance: 'probe' });
+    const baseExpected = `${JSON.stringify({
+      eventTypes: ['turn.started', 'text.delta'],
+      usage: { inputTokens: 10 },
+      messages: [{ kind: 'assistant', stopReason: 'end_turn', text: '<text:length=5>' }],
+    })}\n`;
+    writeFileSync(join(live, 'kimi', 'turn', 'expected.json'), baseExpected);
+
+    fixture(cand, 'kimi', 'turn', { version: '1.0.1', provenance: 'probe' });
+    const evaluation = makePassEvaluation(cand, 'kimi', ['turn']);
+
+    expect(() =>
+      promote({
+        candidateRoot: cand,
+        liveRoot: live,
+        archiveRoot: arch,
+        engine: 'kimi',
+        verdict: {
+          blocking: [],
+          rejectSemanticExpectedChange: true,
+          requireExpectedBaseline: true,
+          evaluation,
+        },
+        stageExpected: stageStub(
+          `${JSON.stringify({
+            eventTypes: ['turn.started', 'text.delta'],
+            usage: { inputTokens: 10 },
+            messages: [{ kind: 'assistant', stopReason: 'end_turn', text: '<text:length=5>' }],
+          })}\n`.replace('"end_turn"', '"max_tokens"'),
+        ),
+        ledgerPath,
+        certificationPath: certPath,
+        probation: true,
+        verifyRollback: 'skip',
+      }),
+    ).toThrow(/SEMANTIC_CHANGED/);
+
+    // live/arch/ledger/cert 均未被触碰
+    expect(readFileSync(join(live, 'kimi', 'turn', 'expected.json'), 'utf8')).toBe(baseExpected);
+    expect(readLedger(ledgerPath).entries).toEqual([]);
+    expect(existsSync(join(arch, 'kimi'))).toBe(false);
+    expect(readFileSync(certPath, 'utf8')).toContain("kimi: ['1.0.0']");
+
+    // NO_BASELINE（live 缺少 expected.json）在 requireExpectedBaseline=true 下同样阻断
+    const noBaseLive = join(temp, 'no-base-live');
+    fixture(noBaseLive, 'kimi', 'turn', { version: '1.0.0', provenance: 'probe' });
+    rmSync(join(noBaseLive, 'kimi', 'turn', 'expected.json'));
+    expect(() =>
+      promote({
+        candidateRoot: cand,
+        liveRoot: noBaseLive,
+        archiveRoot: arch,
+        engine: 'kimi',
+        verdict: {
+          blocking: [],
+          rejectSemanticExpectedChange: true,
+          requireExpectedBaseline: true,
+          evaluation,
+        },
+        stageExpected: stageStub(
+          `${JSON.stringify({ eventTypes: ['turn.started'], usage: { inputTokens: 10 } })}\n`,
+        ),
+        ledgerPath,
+        certificationPath: certPath,
+        probation: true,
+        verifyRollback: 'skip',
+      }),
+    ).toThrow(/NO_BASELINE/);
+    expect(readLedger(ledgerPath).entries).toEqual([]);
+
+    const okResult = promote({
+      candidateRoot: cand,
+      liveRoot: live,
+      archiveRoot: arch,
+      engine: 'kimi',
+      verdict: {
+        blocking: [],
+        rejectSemanticExpectedChange: true,
+        requireExpectedBaseline: true,
+        evaluation,
+      },
+      stageExpected: stageStub(
+        `${JSON.stringify({
+          eventTypes: ['turn.started', 'text.delta'],
+          usage: { inputTokens: 48 },
+          messages: [{ kind: 'assistant', stopReason: 'end_turn', text: '<text:length=19>' }],
+        })}\n`,
+      ),
+      ledgerPath,
+      certificationPath: certPath,
+      probation: true,
+      verifyRollback: 'skip',
+    });
+    expect(okResult.expectedDiff.overallVerdict).toBe('VALUE_ONLY');
+    expect(okResult.certificationState).toBe('probation');
   });
 
   it('--selftest 通过（mkdtemp 内，不触碰 test/snapshots）', () => {

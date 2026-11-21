@@ -8,7 +8,13 @@
 - **Fail-closed 门禁**:
   - 版本必须来自现场探针（`engineVersionSource === 'probe'`）；`flag` / `unknown` 只可用于排障对比，严禁 `--promote`。
   - `engine-wire-diff` 遇到非法 JSONL（`skipped > 0`）或解析错误一律判停，不可用 `--accept-structural-change` 绕过；此外会一并扫描 `test/snapshots/<engine>/_incidents/` 帧作方言普查对照。
-  - `--evaluate` 运行 `engine-candidate-eval.mjs`，除校验回放稳定性外还检查版本与 `modelId` 一致性。
+- **`--strict-auto` 与 `--stage-expected-diff` / `--from`**:
+  - `--strict-auto`（面向 `Class-A` 探索/执行阶段）在 `parseArgs` 层硬拒绝 `--accept-structural-change`、`--graduate`、`--engine-version` 与 `--repeat 1`，自动开启 `--stage-expected-diff` 预览；运行期遇到任何 `wire` 结构改动、`moved > 0`、`modelMismatch`、`unclassifiedFrames`、`SEMANTIC_CHANGED` 或 `NO_BASELINE` 即阻断 `--write` 并将诊断与已录样本持久化到 `outDir` 供上级（`Class-B` / `Class-C`）零重录交接。
+  - `--from <dir>` 兼容 `<dir>/<engine>/<scenario>` 与平铺 `<dir>/<scenario>`（含 `repeat-*`），复用已有录制重跑 `diff` / `--evaluate` / `--stage-expected-diff` / `--promote`，完全不重新 spawn 引擎 CLI。
+  - `validateAcceptReason`（由 `engine-candidate-eval.mjs` 导出、两端门禁共享）对 `--accept-structural-change` / `--accept-review` 强制校验最低长度、反套话词典与技术锚点，并按受影响场景核验理由是否点名实际场景、帧类型或字段路径。
+- **`--evaluate` & `diffExpectedJson`**:
+  - `engine-candidate-eval.mjs` 除了校验回放稳定性、版本与 `modelId` 一致性，还支持 `--stage-expected-diff` 在临时 Staging 试算 `expected.json` 并按结构/字段语义对比基线（兼容 `kimi/codex/claude/dsh/antigravity` 标准对象、`omp` 摘要对象及 `opencode/pi` 事件数组三种形态），产出 `CLEAN` / `VALUE_ONLY` / `SEMANTIC_CHANGED` / `NO_BASELINE`。
+  - `promote()` 在其唯一一次 Staging 重算后自动计算 `expectedDiff`；`--strict-auto` 传入 `rejectSemanticExpectedChange` 与 `requireExpectedBaseline`，若遇 `SEMANTIC_CHANGED` 或 `NO_BASELINE` 会在归档/写 `live` 前中止。
 
 ## 2. 按需方差地板与缓存
 - 对 live 基线逐字或结构 `CLEAN` 且同模型（`modelMismatch === false`）的场景，仅需单遍录制（`effectiveRepeat: 1`）。

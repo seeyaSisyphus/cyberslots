@@ -36,6 +36,7 @@ import { fileURLToPath } from 'node:url';
 import {
   ENGINE_REPLAY_TESTS,
   candidateInputSha256,
+  diffExpectedRoot,
   recomputeStagedExpected,
   resolveReplayTest,
   resolveVitest,
@@ -795,6 +796,8 @@ export function verifyArchiveRollbackCompatibility({
  *     rollbackCompatible?: boolean | 'unknown',
  *     evaluation?: Record<string, unknown>,
  *     reviewReason?: string,
+ *     rejectSemanticExpectedChange?: boolean,
+ *     requireExpectedBaseline?: boolean,
  *   },
  *   ledgerPath?: string,
  *   certificationPath?: string | null,
@@ -871,6 +874,33 @@ export function promote({
     const sha = evidenceSha256(engine, scenarios, stagedCandidateRoot);
     if (typeof verdict.evidenceSha256 === 'string' && verdict.evidenceSha256 !== sha) {
       throw new Error(`verdict.evidenceSha256 与候选证据不一致（verdict ${verdict.evidenceSha256}，现场 ${sha}）`);
+    }
+
+    const expectedDiff = diffExpectedRoot({
+      baselineRoot: liveRoot,
+      stagedRoot: stagedCandidateRoot,
+      engine,
+      scenarios,
+    });
+    if (verdict.rejectSemanticExpectedChange === true) {
+      if (expectedDiff.overallVerdict === 'SEMANTIC_CHANGED') {
+        const changedList = expectedDiff.scenarios
+          .filter((item) => item.verdict === 'SEMANTIC_CHANGED')
+          .map((item) => `${item.scenario}: ${item.semanticChanges?.[0] ?? 'semantic drift'}`)
+          .join('；');
+        throw new Error(
+          `staging expected.json 存在语义变更（SEMANTIC_CHANGED），当前策略（--strict-auto）禁止自动晋级：${changedList}`,
+        );
+      }
+      if (verdict.requireExpectedBaseline === true && expectedDiff.overallVerdict === 'NO_BASELINE') {
+        const missingList = expectedDiff.scenarios
+          .filter((item) => item.verdict === 'NO_BASELINE')
+          .map((item) => item.scenario)
+          .join(', ');
+        throw new Error(
+          `staging expected.json 缺少 live 基线（NO_BASELINE：${missingList}），当前策略（--strict-auto）禁止在无基线时自动晋级`,
+        );
+      }
     }
 
     // 防跨版本部分覆盖撕裂旧 live 台账：若旧 live 条目跨多个场景且仅部分在本次被覆盖，拒绝。
@@ -1074,6 +1104,7 @@ export function promote({
         certificationUpdated,
         rollbackCompatible: resolvedRollbackCompatible,
         rollbackCheck,
+        expectedDiff,
         manifestLine: `  ${engine}: ['${version}'],`,
         certificationState: probation ? 'probation' : 'certified',
         nextSteps: certificationUpdated
@@ -1915,6 +1946,72 @@ export function runSelftest() {
     assert(badPromote.rollbackCompatible === false, '归档任一旧版本失败时 rollbackCompatible 必须为 false');
     assert(badPromote.entry.rollbackCompatible === false, '台账条目 rollbackCompatible 必须不可被 verdict 覆盖');
     assert(badPromote.rollbackCheck?.status === 'incompatible', 'rollbackCheck.status 必须为 incompatible');
+
+    // expectedDiff 门禁：rejectSemanticExpectedChange=true 时 SEMANTIC_CHANGED / NO_BASELINE 均阻断且不改 live；VALUE_ONLY 放行。
+    const edCand = join(temp, 'ed-cand');
+    const edLive = join(temp, 'ed-live');
+    const edArch = join(temp, 'ed-arch');
+    const edLedger = join(temp, 'ed-ledger.json');
+    const emptyEdLedger = join(temp, 'ed-ledger-unused.json');
+    writeFixture(edLive, 'kimi', 'turn', { version: '1.0.0', provenance: 'probe', source: 'recorded' });
+    writeLedger({ version: 1, entries: [] }, edLedger);
+    writeFileSync(
+      join(edLive, 'kimi', 'turn', 'expected.json'),
+      `${JSON.stringify({ eventTypes: ['turn.started', 'text.delta'], usage: { inputTokens: 10 }, messages: [{ kind: 'assistant', stopReason: 'end_turn', text: '<text:length=4>' }] })}\n`,
+    );
+    writeFixture(edCand, 'kimi', 'turn', { version: '1.0.1', provenance: 'probe', source: 'recorded' });
+    let semanticBlocked = false;
+    try {
+      promote({
+        candidateRoot: edCand,
+        liveRoot: edLive,
+        archiveRoot: edArch,
+        engine: 'kimi',
+        verdict: {
+          blocking: [],
+          engineVersionSource: 'probe',
+          rejectSemanticExpectedChange: true,
+          requireExpectedBaseline: true,
+          evaluation: makeEvalForSelftest(edCand, 'kimi', ['turn']),
+        },
+        stageExpected: ({ stagedRoot: sRoot }) => {
+          writeFileSync(
+            join(sRoot, 'kimi', 'turn', 'expected.json'),
+            `${JSON.stringify({ eventTypes: ['turn.started', 'tool.call'], usage: { inputTokens: 10 }, messages: [{ kind: 'assistant', stopReason: 'end_turn', text: '<text:length=4>' }] })}\n`,
+          );
+        },
+        ledgerPath: emptyEdLedger,
+        verifyRollback: 'skip',
+      });
+    } catch (err) {
+      semanticBlocked = /SEMANTIC_CHANGED/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(semanticBlocked, 'rejectSemanticExpectedChange=true 时 SEMANTIC_CHANGED 必须阻断 promote');
+    assert(!existsSync(emptyEdLedger), 'expectedDiff 阻断后绝不能写台账');
+    assert(!existsSync(join(edArch, 'kimi', '1.0.0', 'turn')), 'expectedDiff 阻断后绝不能归档 live');
+
+    const valueOkPromote = promote({
+      candidateRoot: edCand,
+      liveRoot: edLive,
+      archiveRoot: edArch,
+      engine: 'kimi',
+      verdict: {
+        blocking: [],
+        engineVersionSource: 'probe',
+        rejectSemanticExpectedChange: true,
+        requireExpectedBaseline: true,
+        evaluation: makeEvalForSelftest(edCand, 'kimi', ['turn']),
+      },
+      stageExpected: ({ stagedRoot: sRoot }) => {
+        writeFileSync(
+          join(sRoot, 'kimi', 'turn', 'expected.json'),
+          `${JSON.stringify({ eventTypes: ['turn.started', 'text.delta'], usage: { inputTokens: 25 }, messages: [{ kind: 'assistant', stopReason: 'end_turn', text: '<text:length=12>' }] })}\n`,
+        );
+      },
+      ledgerPath: edLedger,
+      verifyRollback: 'skip',
+    });
+    assert(valueOkPromote.expectedDiff?.overallVerdict === 'VALUE_ONLY', 'VALUE_ONLY 应在严控模式下放行并写入 expectedDiff');
     return true;
   } finally {
     rmSync(temp, { recursive: true, force: true });

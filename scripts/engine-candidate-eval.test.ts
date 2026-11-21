@@ -13,10 +13,12 @@ import {
   ENGINE_REPLAY_TESTS,
   acceptStructuralChanges,
   aggregateVerdict,
+  diffExpectedJson,
   evaluateCandidate,
   parseArgs,
   resolveReplayTest,
   resolveVitest,
+  validateAcceptReason,
   validateCandidateRoot,
 } from './engine-candidate-eval.mjs';
 
@@ -317,16 +319,25 @@ describe('acceptStructuralChanges', () => {
       { scenario: 'e', drive: 'failed', structural: { skipped: false, verdict: 'BLOCKING', summary: {} } },
       { scenario: 'f', drive: 'ok', structural: { skipped: false, verdict: 'BLOCKING', error: 'parse error' } },
     ];
-    expect(acceptStructuralChanges(rows, '   ')).toEqual([]);
-    expect(rows.every((row) => row.structural.accepted === undefined)).toBe(true);
+    expect(() => acceptStructuralChanges(rows, '已核对场景 a 新增 in:ws:usage 帧与 $.params.usage')).not.toThrow();
+    const rowsFresh = [
+      { scenario: 'a', drive: 'ok', structural: { skipped: false, verdict: 'BLOCKING', summary: {} } },
+      { scenario: 'b', drive: 'ok', structural: { skipped: false, verdict: 'CLEAN', summary: {} } },
+      { scenario: 'c', drive: 'ok', structural: { skipped: true, reason: 'missing baseline' } },
+      { scenario: 'd', drive: 'ok', structural: { skipped: false, verdict: 'INCONCLUSIVE', summary: {} } },
+      { scenario: 'e', drive: 'failed', structural: { skipped: false, verdict: 'BLOCKING', summary: {} } },
+      { scenario: 'f', drive: 'ok', structural: { skipped: false, verdict: 'BLOCKING', error: 'parse error' } },
+    ];
+    expect(acceptStructuralChanges(rowsFresh, '   ')).toEqual([]);
+    expect(rowsFresh.every((row) => row.structural.accepted === undefined)).toBe(true);
 
-    expect(acceptStructuralChanges(rows, '上游新增 usage 帧，已按 diff 逐条确认')).toEqual(['a']);
-    expect(rows[0].structural.accepted?.reason).toBe('上游新增 usage 帧，已按 diff 逐条确认');
+    expect(acceptStructuralChanges(rowsFresh, '已核对场景 a 新增 in:ws:usage 帧与 wire diff')).toEqual(['a']);
+    expect(rowsFresh[0].structural.accepted?.reason).toBe('已核对场景 a 新增 in:ws:usage 帧与 wire diff');
     // 证据不足 / 驱动失败 / 解析失败一律不接受（不许把 fail-closed 换成 fail-open）。
-    expect(rows[2].structural.accepted).toBeUndefined();
-    expect(rows[3].structural.accepted).toBeUndefined();
-    expect(rows[4].structural.accepted).toBeUndefined();
-    expect(rows[5].structural.accepted).toBeUndefined();
+    expect(rowsFresh[2].structural.accepted).toBeUndefined();
+    expect(rowsFresh[3].structural.accepted).toBeUndefined();
+    expect(rowsFresh[4].structural.accepted).toBeUndefined();
+    expect(rowsFresh[5].structural.accepted).toBeUndefined();
   });
 
   it('--accept-structural-change 必须带理由（空值/下一个开关都算缺理由）', () => {
@@ -336,9 +347,221 @@ describe('acceptStructuralChanges', () => {
     expect(() =>
       parseArgs(['--engine', 'kimi', '--from', '/x', '--accept-structural-change', '--json']),
     ).toThrow(/缺少理由/);
+    expect(() =>
+      parseArgs(['--engine', 'kimi', '--from', '/x', '--accept-structural-change', ' 已审阅 ']),
+    ).toThrow(/过短或为空洞套话/);
+    expect(() =>
+      parseArgs(['--engine', 'kimi', '--from', '/x', '--accept-structural-change', 'ok']),
+    ).toThrow(/过短或为空洞套话/);
+    expect(() =>
+      parseArgs(['--engine', 'kimi', '--from', '/x', '--accept-structural-change', '已核对全部场景确认没问题']),
+    ).toThrow(/缺少具体审阅依据/);
     expect(
-      parseArgs(['--engine', 'kimi', '--from', '/x', '--accept-structural-change', ' 已审阅 '])
-        .acceptStructuralChange,
-    ).toBe('已审阅');
+      parseArgs([
+        '--engine',
+        'kimi',
+        '--from',
+        '/x',
+        '--accept-structural-change',
+        '  basic-turn 新增 in:ws:usage 帧，属上游统计扩展  ',
+      ]).acceptStructuralChange,
+    ).toBe('basic-turn 新增 in:ws:usage 帧，属上游统计扩展');
+  });
+
+  it('acceptStructuralChanges 必须覆盖受影响的场景、帧或字段', () => {
+    const rows = [
+      {
+        scenario: 'basic-turn',
+        drive: 'ok',
+        structural: {
+          skipped: false,
+          verdict: 'BLOCKING',
+          summary: {},
+          affectedFrames: ['in:ws:usage'],
+          affectedPaths: ['$.params.usage'],
+        },
+      },
+      { scenario: 'edit', drive: 'ok', structural: { skipped: false, verdict: 'CLEAN', summary: {} } },
+      { scenario: 'shell', drive: 'ok', structural: { skipped: true, reason: 'missing baseline' } },
+      { scenario: 'abort', drive: 'ok', structural: { skipped: false, verdict: 'INCONCLUSIVE', summary: {} } },
+      { scenario: 'question', drive: 'failed', structural: { skipped: false, verdict: 'BLOCKING', summary: {} } },
+      { scenario: 'resume', drive: 'ok', structural: { skipped: false, verdict: 'BLOCKING', error: 'parse error' } },
+    ];
+    expect(acceptStructuralChanges(rows, '   ')).toEqual([]);
+    expect(rows.every((row) => row.structural.accepted === undefined)).toBe(true);
+
+    expect(() => acceptStructuralChanges(rows, '已核对 edit 场景 in:ws:file.patch 变化')).toThrow(
+      /未覆盖实际受影响的场景（缺失：basic-turn）/,
+    );
+    expect(acceptStructuralChanges(rows, '已核对 basic-turn 新增 in:ws:usage 帧与 $.params.usage')).toEqual([
+      'basic-turn',
+    ]);
+    expect(rows[0].structural.accepted?.reason).toBe('已核对 basic-turn 新增 in:ws:usage 帧与 $.params.usage');
+    // 证据不足 / 驱动失败 / 解析失败一律不接受（不许把 fail-closed 换成 fail-open）。
+    expect(rows[2].structural.accepted).toBeUndefined();
+    expect(rows[3].structural.accepted).toBeUndefined();
+    expect(rows[4].structural.accepted).toBeUndefined();
+    expect(rows[5].structural.accepted).toBeUndefined();
+  });
+});
+
+describe('validateCandidateRoot 平铺布局与 diffExpectedJson / --stage-expected-diff', () => {
+  it('同时兼容 <root>/<scenario> 平铺目录（如 engine-doctor 输出目录）', () => {
+    const flatRoot = dir();
+    writeScenario(flatRoot, '.', 'basic-turn');
+    writeScenario(flatRoot, '.', 'edit');
+    mkdirSync(join(flatRoot, 'repeat-1', 'basic-turn'), { recursive: true });
+    const parsed = validateCandidateRoot({ from: flatRoot, engine: 'kimi' });
+    expect(parsed.layout).toBe('flat');
+    expect(parsed.scenarios).toEqual(['basic-turn', 'edit']);
+  });
+
+  it('validateAcceptReason 拒绝无具体锚点与错误场景的审阅说明', () => {
+    expect(() => validateAcceptReason('review', 'looks good')).toThrow(/空洞套话/);
+    expect(() =>
+      validateAcceptReason('review', '已核对 basic-turn 的文本长度与用量变化', {
+        byScenario: [{ scenario: 'edit', frames: ['in:proc:patch'], paths: ['$.patch'] }],
+      }),
+    ).toThrow(/edit/);
+    expect(
+      validateAcceptReason('review', '已核对 basic-turn 仅 <text:length> 与 usage 波动', {
+        byScenario: [{ scenario: 'basic-turn' }],
+      }),
+    ).toContain('basic-turn');
+  });
+
+  it('diffExpectedJson 对三种 expected 形态正确区分 CLEAN / VALUE_ONLY / SEMANTIC_CHANGED / NO_BASELINE', () => {
+    expect(diffExpectedJson(undefined, { events: [] }).verdict).toBe('NO_BASELINE');
+    expect(diffExpectedJson([{ type: 'turn.started' }], [{ type: 'turn.started' }]).verdict).toBe('CLEAN');
+
+    // 标准对象形态（kimi/codex/claude/dsh/antigravity）
+    const stdValueOnly = diffExpectedJson(
+      {
+        eventTypes: ['turn.started', 'text.delta', 'commands.update', 'usage'],
+        events: [
+          { type: 'text.delta', turnId: 't1', delta: '<text:length=5>' },
+          { type: 'commands.update', count: 14 },
+          { type: 'usage', inputTokens: 100, outputTokens: 20 },
+        ],
+        messages: [{ kind: 'assistant', status: 'completed', text: '<text:length=5>', stopReason: 'end_turn' }],
+        wire: { in_ws_delta: 4 },
+      },
+      {
+        eventTypes: ['turn.started', 'text.delta', 'commands.update', 'usage'],
+        events: [
+          { type: 'text.delta', turnId: 't1', delta: '<text:length=3>' },
+          { type: 'text.delta', turnId: 't1', delta: '<text:length=9>' },
+          { type: 'commands.update', count: 16 },
+          { type: 'usage', inputTokens: 135, outputTokens: 31 },
+        ],
+        messages: [{ kind: 'assistant', status: 'completed', text: '<text:length=12>', stopReason: 'end_turn' }],
+        wire: { in_ws_delta: 7 },
+      },
+    );
+    expect(stdValueOnly.verdict).toBe('VALUE_ONLY');
+
+    // omp 对象形态：lengths/placeholders/text.delta 波动允许，residualChars 或非 delta 计数变更阻断
+    const ompValueOnly = diffExpectedJson(
+      {
+        events: { counts: { 'turn.started': 1, 'text.delta': 8 } },
+        messages: { finalizedCount: 1, items: [{ kind: 'assistant', status: 'completed', text: { lengths: [10, 5], placeholders: 2, residualChars: 0 } }] },
+        remote: { eventCount: 9 },
+      },
+      {
+        events: { counts: { 'turn.started': 1, 'text.delta': 14 } },
+        messages: { finalizedCount: 1, items: [{ kind: 'assistant', status: 'completed', text: { lengths: [22], placeholders: 1, residualChars: 0 } }] },
+        remote: { eventCount: 15 },
+      },
+    );
+    expect(ompValueOnly.verdict).toBe('VALUE_ONLY');
+
+    const ompResidualDrift = diffExpectedJson(
+      { messages: { items: [{ text: { lengths: [10], placeholders: 1, residualChars: 0 } }] } },
+      { messages: { items: [{ text: { lengths: [10], placeholders: 1, residualChars: 4 } }] } },
+    );
+    expect(ompResidualDrift.verdict).toBe('SEMANTIC_CHANGED');
+
+    // top-level array 形态（opencode / pi）
+    const piArrayValueOnly = diffExpectedJson(
+      [
+        { type: 'turn.started', turnId: 't1' },
+        { type: 'text.delta', turnId: 't1', delta: 'hello' },
+        { type: 'usage', inputTokens: 50, outputTokens: 10 },
+      ],
+      [
+        { type: 'turn.started', turnId: 't1' },
+        { type: 'text.delta', turnId: 't1', delta: 'hel' },
+        { type: 'text.delta', turnId: 't1', delta: 'lo!' },
+        { type: 'usage', inputTokens: 55, outputTokens: 12 },
+      ],
+    );
+    expect(piArrayValueOnly.verdict).toBe('VALUE_ONLY');
+
+    // models.update.available / wire 键变化 / 0->1 翻转均判为 SEMANTIC_CHANGED
+    expect(
+      diffExpectedJson(
+        [{ type: 'models.update', available: ['m1'] }],
+        [{ type: 'models.update', available: ['m1', 'm2'] }],
+      ).verdict,
+    ).toBe('SEMANTIC_CHANGED');
+    expect(
+      diffExpectedJson(
+        { wire: { a: 1 } },
+        { wire: { a: 1, b: 2 } },
+      ).verdict,
+    ).toBe('SEMANTIC_CHANGED');
+    expect(
+      diffExpectedJson(
+        { messages: [{ kind: 'assistant', stopReason: 'end_turn' }] },
+        { messages: [{ kind: 'assistant', stopReason: 'tool_use' }] },
+      ).verdict,
+    ).toBe('SEMANTIC_CHANGED');
+  });
+
+  it('evaluateCandidate 支持 --stage-expected-diff 与 flat 候选根且不改基线 expected.json', () => {
+    const candidate = dir();
+    const baseline = dir();
+    writeScenario(candidate, '.', 'basic-turn');
+    writeScenario(baseline, 'kimi', 'basic-turn');
+    const baseExpectedPath = join(baseline, 'kimi', 'basic-turn', 'expected.json');
+    const baselineBytes = `${JSON.stringify({ eventTypes: ['turn.started'], usage: { inputTokens: 10 } })}\n`;
+    writeFileSync(baseExpectedPath, baselineBytes);
+
+    const fakeTest = join(dir(), 'kimi.replay.test.ts');
+    writeFileSync(fakeTest, '// fake\n');
+    const fakeVitest = join(dir(), 'vitest.mjs');
+    writeFileSync(fakeVitest, '// fake\n');
+
+    const report = evaluateCandidate(
+      {
+        engine: 'kimi',
+        from: candidate,
+        out: join(dir(), 'out-stage-diff'),
+        stageExpectedDiff: true,
+        timeoutSec: 5,
+      },
+      {
+        baselineRoot: baseline,
+        testFiles: { kimi: fakeTest },
+        vitestEntry: fakeVitest,
+        spawnSync: (_cmd, argv, opts) => {
+          const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+          writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
+          if (opts?.env?.CS_SNAPSHOT_STAGE === '1') {
+            writeFileSync(
+              join(opts.env.CS_SNAPSHOT_STAGE_ROOT, 'kimi', 'basic-turn', 'expected.json'),
+              `${JSON.stringify({ eventTypes: ['turn.started', 'error'], usage: { inputTokens: 10 } })}\n`,
+            );
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        },
+        log: () => {},
+      },
+    );
+    expect(report.candidateLayout).toBe('flat');
+    expect(report.expectedRecomputed).toBe(false);
+    expect(report.expectedDiff?.overallVerdict).toBe('SEMANTIC_CHANGED');
+    expect(readFileSync(baseExpectedPath, 'utf8')).toBe(baselineBytes);
+    expect(readFileSync(join(report.outDir, 'report.md'), 'utf8')).toContain('## Staging Expected Diff');
   });
 });
