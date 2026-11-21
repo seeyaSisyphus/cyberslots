@@ -61,6 +61,7 @@
 | BP-PROC-009 | 诊断脚本按单一 HOME 解析数据目录，槽位隔离环境静默回落仓库陈旧目录并假报 0 命中 | 2 | process | 候选目录按「槽位祖先（含 `data-path.json`）→ 平台 userData → OS realHome → 仓库兜底」排序取首个存在者；`CS_USER_DATA_DIR` 恒最高优先 | ✅ selftest（三个 `scan.mjs --selftest`）+ 影子 git 两脚本定向用例 | 2026-11-18 |
 | BP-UI-015 | 主包占位符/附属面各自取 ink-soft 与旧墨色，主包收敛后注入层与浮窗残留旧值 | 2 | ui | 占位符一律 ink-faint 且覆盖面含注入层/独立弹窗；主题同源断言按各文件 dark 块分块比对，禁全文 toContain | ✅ 契约 162/611 + `test/typography.test.ts` 锚点 | 2026-11-18 |
 | BP-ENG-028 | 启动 TodoList 快照伪造 turnId=0 污染回合锚点，首回合拆号出空统计 | 3 | engine | 无真实所属回合的合成事件省略 turnId；空 active 统计按精确同形收敛 | ✅ 单测锚点（KimiKapAdapter / messageFold / legacyNotes） | 2026-11-19 |
+| BP-REMOTE-003 | 逐实体推送事件被收进全局幂等回放去重，多实体交错互吞终态帧 | 1 | remote | 回放去重键必须按实体分（`parentSessionId`/`raceId`）；事件分类单一真源 + W6 静态守卫 | ✅ 契约 639 + W6 守卫 + 故障矩阵 D1/D4 | 2026-11-21 |
 
 ## 归档
 
