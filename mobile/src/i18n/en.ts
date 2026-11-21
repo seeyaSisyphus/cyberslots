@@ -571,8 +571,11 @@ export const en: MobileTranslations = {
   contextCompactFailed: 'Context compaction failed',
   contextNotCompacted: 'No compaction happened',
   tokensSaved: 'Saved',
-  copyQuestion: 'Copy Prompt',
-  undoToHere: 'Revert to here',
+  // 长按胶囊双按钮共享固定宽度（PromptActionMenu 的 MENU_WIDTH = 210，各占一半），
+  // 英文必须压成单词级动作名，否则两词会折成两行撑破 40px 高的胶囊（真机截图事故）。
+  copyQuestion: 'Copy',
+  undoToHere: 'Revert',
+  undoPromptLabel: 'Original prompt',
   undoConfirmTitle: 'Confirm Revert',
   undoConfirmFiles: 'Confirming will remove this prompt and all messages after it, and revert the following code changes:',
   undoConfirmNoFiles: 'No code changes after this prompt. Confirming will truncate history and refill the prompt into the input box.',

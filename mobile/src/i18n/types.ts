@@ -511,6 +511,7 @@ export interface MobileTranslations {
   tokensSaved: string;
   copyQuestion: string;
   undoToHere: string;
+  undoPromptLabel: string;
   undoConfirmTitle: string;
   undoConfirmFiles: string;
   undoConfirmNoFiles: string;

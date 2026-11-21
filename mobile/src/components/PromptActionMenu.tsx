@@ -115,7 +115,8 @@ export function PromptActionMenu({
           className="flex flex-1 items-center justify-center gap-1.5 rounded-full py-1.5 text-[12.5px] font-medium text-ink active:bg-bg-hover"
         >
           <Copy size={13} className="shrink-0 text-ink-soft" />
-          <span>{t('copyQuestion')}</span>
+          {/* 胶囊高 40px 且宽度写死：文案只许单行，折行会顶破胶囊（真机事故）。 */}
+          <span className="whitespace-nowrap">{t('copyQuestion')}</span>
         </button>
 
         {!hideUndo && (
@@ -145,7 +146,7 @@ export function PromptActionMenu({
               }`}
             >
               <RotateCcw size={13} className={`shrink-0 ${canUndo ? 'text-warn' : 'text-ink-faint'}`} />
-              <span>{t('undoToHere')}</span>
+              <span className="whitespace-nowrap">{t('undoToHere')}</span>
             </button>
           </>
         )}

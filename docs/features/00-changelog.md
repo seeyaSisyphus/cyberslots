@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-21 追加（手机端长按动作胶囊英文文案收短 + 单行保护 —— 英文压成单词级 `Copy` / `Revert` · label `whitespace-nowrap` · 回退确认抽屉「原提问」标签拆独立键，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-19-undo-to-prompt.md](04-features/04-19-undo-to-prompt.md) 同日条目）**：用户附手机实拍截图（英文界面长按自己发的提问）问「就叫 copy 和 revert 就行了吧，不然放不下？」。判据：**功能设计遗漏** —— 长按胶囊宽 `210px` / 高 `40px`，双按钮各约 `93.5px`，扣掉 13px 图标与 6px 间距后每侧文字区约 `74.5px`；该预算只按中文量体裁衣，英文 `Copy Prompt`（约 74.5px）与 `Revert to here`（约 93.5px）超预算折成两行（38px）顶破胶囊；label 无单行约束，回退确认抽屉顶部原提问标签还借用动作键 `copyQuestion` 充当名词标签。落地：
+> - **① 英文（`mobile/src/i18n/en.ts`）** —— `copyQuestion` / `undoToHere` 改为 `Copy` / `Revert`，中文文案逐字不动。
+> - **② 单行（`mobile/src/components/PromptActionMenu.tsx`）** —— 两处 label 加 `whitespace-nowrap`，固定宽胶囊内永不折行。
+> - **③ 标签拆分（`undoPromptLabel`）** —— `mobile/src/i18n/{zh,en}.ts` 与 `types.ts` 新增（zh「原提问」/ en `Original prompt`），`UndoSheet.tsx` 顶部标签改消费它。
+> - **④ 验证** —— 按源码类名复刻胶囊的真 Chrome 布局探针：改前 38px 两行顶满、改后 19px 单行且与胶囊垂直中心对齐（148.0 vs 148.0）；中文回归 50px / 62.5px 仍在按钮内。定向 5 文件 **24 例全绿**；`typecheck:mobile` + `typecheck:tests` + `ui-guard` 通过；按契约 417 **未跑全量**。**待用户实测**：英文界面长按提问 → 单行 `⧉ Copy ｜ ↺ Revert` 不顶破圆角，点 `Revert` 照旧弹确认抽屉。
+> - **行为口诀**：**「固定宽胶囊只收单词级动作名，文案一律单行；名词标签别借动作键」**。
+>
+> 最后更新：2026-11-21（**手机端长按胶囊英文收短 + 单行保护** —— `Copy` / `Revert` · `whitespace-nowrap` · 回退抽屉拆 `undoPromptLabel`，Chrome 胶囊布局探针 + 定向 5 文件 24 例全绿，待用户实测）
+
 > 🆕 **2026-11-21 追加（AGY 动态工作流 `run_workflow` 接入共享 Workflow 视图 —— ACP 开卡 + 官方任务日志实时 phase/成员 + 子会话转录增量用量 · 安全步骤扫描与退休指纹/同名并发/防双计收口，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-342-antigravity-acp-boundary.md](04-features/04-342-antigravity-acp-boundary.md) §24 同日条目）**：用户先问「agy 引擎的 run_workflow 工具，ACP 协议能对接吗？」「像 cc 和 dsh 一样显示 workflow 的视图可以吗？」，随后要求用 `gemini-3.8-flash-low`（low 思考档）跑实测数据并开始对接。判据：**功能设计遗漏** —— 共享 Workflow 视图早已服务 Claude / DSH，AGY 只把 `run_workflow` 当普通工具帧，缺 run/phase/agent 映射、成员转录与后台账本；实测确认 ACP 支持 `/run-workflow` 斜杠命令但不发 phase/agent 明细与 `rawOutput`，需官方任务日志与子会话转录补齐。落地：
 > - **① 协调器（新增 `antigravityWorkflow.ts`）** —— 单张 `toolKind:'workflow'` 卡；pending 不登记，批准后的 `in_progress` 才登记账本与 rail；ACP `completed` 只当回执，真终态认任务日志 / 完成通知；取消、进程退出、回合末 pending 同批收卡结账。
 > - **② 任务日志与解析（新增 `antigravityWorkflowLog.ts` / `antigravityWorkflowIO.ts`）** —— 逐行全等解析 `brain/<session>/.system_generated/tasks/task-N.log` 的 phase 与成员；无 id 用稳定占位、UUID 到达原位替换；结果-only 不清成员；最终 `Logs:` 按 phase + role 回填；读盘由 `sessionUuid/task-N` 推导并 realpath 锚定，拒绝任意 `file://`。

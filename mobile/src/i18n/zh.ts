@@ -573,6 +573,7 @@ export const zh: MobileTranslations = {
   tokensSaved: '释放',
   copyQuestion: '复制提问',
   undoToHere: '回退到此处',
+  undoPromptLabel: '原提问',
   undoConfirmTitle: '确认回退',
   undoConfirmFiles: '确认回退将移除此提问及之后的所有消息，并撤销以下代码变更：',
   undoConfirmNoFiles: '此提问之后无代码变更。确认将移除提问和回复，并将提问内容回填到输入框。',

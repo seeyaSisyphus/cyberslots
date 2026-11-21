@@ -114,7 +114,7 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
           {/* 原提问回顾（轻柔底衬） */}
           {promptText && (
             <div className="rounded-2xl bg-[var(--bg-panel)] p-3.5">
-              <div className="mb-1 text-[11px] font-medium text-[var(--ink-faint)]">{t('copyQuestion')}</div>
+              <div className="mb-1 text-[11px] font-medium text-[var(--ink-faint)]">{t('undoPromptLabel')}</div>
               <div className="line-clamp-3 text-[13px] leading-relaxed text-[var(--ink)]">
                 {promptText}
               </div>
