@@ -398,6 +398,56 @@
 - **待用户实测**：agy 会话执行中（长任务 / 工具执行 / 后台子代理在跑）切模型 → 当前回合不再出现 `Stopped` 与 `⚠ The stream was interrupted...`，正常跑到收尾；模型下拉与统计行显示已切模型；其后的下一条提问按新模型与 systemPrompt 继续。
 - **行为口诀**：**「切模型只改映射，别顺手重开会话；有活在跑就挂着，下一轮发问前再补」**。
 
+## 24. 动态工作流 `run_workflow` 接入共享 Workflow 视图（2026-11-21）
+
+### 24.1 背景与判据
+
+用户先问「agy 引擎的 run_workflow 工具，ACP 协议能对接吗？」，再问「像 cc 和 dsh 一样显示 workflow 的视图可以吗？」，随后要求用 `gemini-3.8-flash-low`（low 思考档）跑实测数据并「开始对接」。
+
+实测 `agy 1.5.12` 的 ACP Server：
+
+- 建会话返回的命令目录含 `run-workflow`，`/run-workflow <任务>` 以普通 `session/prompt` 文本下发，由引擎加载 skill 后内部调用 `run_workflow`；
+- `run_workflow` 工具帧带 `Description` / `Script` / `WaitMsBeforeAsync`，生命周期为 `in_progress → pending → in_progress → completed`，审批走标准 `request_permission`；
+- **ACP 不下发 phase/agent 明细，也没有 `rawOutput`**，只靠 ACP 只能做「脚本 + 审批 + 运行状态」。
+
+官方旁路可补齐视图：
+
+- `brain/<session>/.system_generated/tasks/task-N.log` 先写 `- [phase]` 与 `- [agent:self] ... running`，再补成员 UUID，再逐成员写 `done` / `failed` / `canceled`；
+- 父转录最终 `SYSTEM_MESSAGE` 的 `Logs:` 给出 run 结局与成员结果正文；
+- 子会话 `brain/<childId>/.system_generated/logs/transcript_full.jsonl` 给出任务书、实际模型、planner token 与 `finish` 结果。
+
+判据：**功能设计遗漏** —— 共享 `WorkflowRunView`、双端 Workflow 卡、Workflow rail 与成员 ⤢ 大窗早已服务 Claude / DSH，AGY 侧却只把 `run_workflow` 当普通工具帧，缺 run / phase / agent 映射、成员转录与后台账本，导致同一能力在 AGY 上退化成一张普通工具卡。
+
+### 24.2 改法
+
+- **① 协调器（新增 `src/main/engine/antigravity/antigravityWorkflow.ts`）** —— 持有 ACP `callId` / 转录 `tx_step_N` 别名到 run 的映射；首个 `run_workflow` 帧发单张 `toolKind:'workflow'` 卡。`pending` 只改卡面、不登记后台；批准后的 `in_progress` 才登记共享 `BackgroundLedger`、workflow rail 与看门狗在途账。ACP `completed` 只当派发回执：从未学到 taskId 时经短静默窗按 ACP 结局收口；已有官方任务日志时继续等真实完成证据，不在固定 30s 误杀长 run；绝对静默上界（默认 6h）才按成员实况收口（有在途成员 `failed`，全部 done 则 `completed`）。
+- **② 任务日志解析（新增 `antigravityWorkflowLog.ts`）** —— 逐行全等解析 `- [phase] <title>` 与 `- [agent:self] <role>: <state>[ (<uuid>)][: <result>]`。无 id 的 running 行按 phase + role + 出场次序生成稳定占位 id，UUID 到达后原位替换并保留已补的模型 / 用量；结果-only 快照只更新 phase 标题与结果，**不清空既有成员**；最终 `Logs:` 的 `- [role Result]` 按 phase + role 回填完整正文，未知行只忽略、不猜成员。成员状态映射复用共享 `mapWorkflowAgentState`，生成时长复用共享 `SubagentGenClock`。
+- **③ 官方 IO（新增 `antigravityWorkflowIO.ts`）** —— 任务日志只由 `sessionUuid/task-N` 推导，拒绝任意 `file://`、非法 task 形态与跨会话前缀；子会话转录复用既有 `antigravityTranscriptCandidates` / `resolveAntigravityTranscriptFile`；读写结果过 `realDescendantPath` 锚定在对应会话 brain 目录内；按 mtime/size 缓存，大正文不进模块级缓存，`dispose()` 清理。
+- **④ 适配器接线（`AntigravityAdapter.ts`）** —— `upsertTool` 先让协调器认领 `run_workflow`，认领到就不走普通工具解码（避免 ACP callId 与 `tx_step_N` 双卡）；task completion 先让 workflow 认领，未命中再落原后台命令通道；新增 `settlePendingOnTurnEnd()`（回合结束仍 pending 或未起跑的 run 立即 `canceled`，避免空轮询）、`hasActiveWorkflowRuns()`（并入后台挂起判据）与 `workflowMaxStallMs` 选项；取消 / 进程退出 / 看门狗统一走协调器 `cancelAll`，卡、成员、后台账本与 rail 同批收口。
+- **⑤ 转录扫描窗口（`antigravityTranscriptWatch.ts`）** —— `scanTurnWindow` 区分 safeSteps 与尾随 task completion，`onTurnWindowSteps` **只交付 safeSteps**，尾随完成通知留给 `pollOnce` 的正常路径结算；避免只推进游标却丢失 run 绑定，也避免提前把完成通知当终态。
+- **⑥ 历史 ⤢（`sessionPersistenceHelpers.ts`）** —— 按能力谓词 `subagentTranscriptFileLayoutOf(engine) === 'antigravity-brain'` 分流，复用 task 卡的统一读盘、增量缓存与 live adapter 兜底；先校验 `agentId` 确实属于该卡的 `workflow.phases[].agents`（不凭任意 UUID 越权读 brain），再把成员自己的 `promptPreview` 作为任务书注入读取副本。
+- **⑦ 共享视图零新增** —— 只更新 `workflowView.ts` / `shared/domain/session.ts` / `WorkflowCard.tsx` 中「仅服务 CC/DSH」的注释；桌面 `MessageItem → WorkflowCard`、移动端 `TurnParts` 投影、`workflowRailState` 与 `ExecTranscriptModalHost` 全部原样复用，不新增第二套卡 / rail / 大窗。
+
+### 24.3 生命周期与数据边界
+
+- pending 不登记后台；`in_progress` 才登记；ACP completed 不是终态。只有引擎 task completion、任务日志终态、取消、进程退出或绝对静默上界能收 run。
+- 回合内已结算的 run 进入有界退休台账；转录重放命中退休指纹时只吞帧、不复活旧卡，但**同脚本的新一次真实发起仍允许开新 run**。
+- 审批中的转录回放不把 pending 抢跑成 `in_progress`，也不提前登记后台；同名同脚本并发 run 按 generic 出场顺序各自领取 taskId；ACP 与转录别名只算一次逻辑工具调用（`apiCalls` 不重复加一）。
+- 成员用量按 `childId` 累计快照差分，跨 run 的累计水位由协调器保存，卡面聚合按 `childId` 去重后用 `Math.max` 合并；生成时长只跟同批 token / calls / toolCalls 入账，拿不到时间戳就不报，不用 run 墙钟冒充。
+- `dispose()` 只清理不广播；`cancel` / 进程退出 / 看门狗 / respawn 走「会话仍存活则收卡」路径，卡、成员、账本与 rail 同批收口。
+
+### 24.4 验证
+
+- **真实会话**：`agy 1.5.12` + `gemini-3.8-flash-low`（low 思考档）跑双代理 Workflow，71.5s 完成，13/13 检查为 `true`：单 Workflow callId、无 `tx_step_` 重复卡、两名成员均 `done` 且模型为 low、成员 tokens（14,901 / 15,248）与结果齐全、后台最终 `alive=0 / pending=0`、成员合计 30,149 tokens（input 29,781 / output 368）只入账一次、两份成员转录可读。真实卡片截图见 `.dev/refactor-baseline/agy-workflow/agy-workflow-real-card.png`（`.dev/` 被忽略，不入库）。
+- **定向测试**：17 个测试文件 **401 例全绿**（协调器 19、日志解析 10、IO 8、适配器 61、转录 watcher 18、历史转录 14，其余为共享 Workflow 视图与双端卡既有锚点）；`npm run typecheck` 四段与 `npm run build` 通过；`npm run scope:check` 通过；按契约 417 **未跑全量**。
+- 全仓 `npm run lint` 当时被并行会话的 `scripts/engine-recorders/observer.mjs` 未使用变量阻断；本功能相关文件 `oxlint` 0 warning / 0 error。
+- **待用户实测**：AGY 会话选 low 档输入 `/run-workflow` 并批准 → 单张 Workflow 卡实时出 phase/成员、成员行 ⤢ 有任务书与过程、完成后卡与后台 rail 同批收口；完整 Electron 点击链未在本轮自动化覆盖。
+
+### 24.5 关键文件与行为口诀
+
+- **关键文件**：`src/main/engine/antigravity/antigravityWorkflow.ts`、`antigravityWorkflowLog.ts`、`antigravityWorkflowIO.ts`、`AntigravityAdapter.ts`、`antigravityTranscriptWatch.ts`、`antigravityAdapterTurnFlow.ts`、`src/main/engine/session/sessionPersistenceHelpers.ts`，以及三份新增测试与 `AntigravityAdapter.test.ts` 的 `run_workflow` 组。
+- **行为口诀**：**「ACP 开卡，任务日志补成员，子转录补账；完成通知才是终态，回执与重放都不许冒充结果」**。
+
 ## 行为口诀
 
 **「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**
