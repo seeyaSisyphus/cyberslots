@@ -12,6 +12,7 @@ import {
   ArchiveRestore,
   Bot,
   Bug,
+  CircleAlert,
   CalendarClock,
   CalendarPlus,
   FileDiff,
@@ -205,6 +206,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const [migrateInspect, setMigrateInspect] = useState<WorktreeInspectResult | null>(null);
 
   const persistedMessages = ui?.messages ?? EMPTY_MESSAGES;
+  const hydrated = ui?.hydrated === true;
+  const hydrateError = ui?.hydrateError;
   const messages = useMemo(
     () => (pending.length > 0 ? [...persistedMessages, ...pending] : persistedMessages),
     [persistedMessages, pending],
@@ -887,17 +890,35 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
               <div ref={contentRef} className={`isolate ${CHAT_CONTENT_COLUMN} flex min-h-full min-w-0 flex-col gap-4 py-6`}>
                 {messages.length === 0 && (
                   <div className="flex flex-1 flex-col items-center justify-center gap-3 text-ink-faint">
-                    {/* 大场面拉霸仪式：启动中=等开奖；空会话=拉一把开聊 */}
-                    <BrandHero size={64} />
-                    {meta?.status === 'starting' ? (
-                      /* 启动不阻塞输入 — 消息会在引擎就绪后自动投递 */
-                      <span className="text-[14px]">{t('chatStartingBanner')}</span>
+                    {!hydrated && hydrateError ? (
+                      <>
+                        <CircleAlert size={24} className="text-err" />
+                        <span className="max-w-md text-center text-[14px] text-err">{hydrateError}</span>
+                        <button
+                          type="button"
+                          onClick={() => useChatStore.getState().hydrateSession(sessionId, { force: true })}
+                          className="rounded-md border border-line bg-bg-panel px-3 py-1.5 text-[12px] text-ink transition hover:bg-bg-hover"
+                        >
+                          {t('retry')}
+                        </button>
+                      </>
                     ) : (
-                      <span className="text-[14px]">{t('chatFirstMessage')}</span>
+                      <>
+                        {/* 大场面拉霸仪式：未水合=持续加载；启动中=等开奖；空会话=拉一把开聊 */}
+                        <BrandHero size={64} />
+                        {!hydrated ? (
+                          <span className="text-[14px]">{t('loading')}</span>
+                        ) : meta?.status === 'starting' ? (
+                          /* 启动不阻塞输入 — 消息会在引擎就绪后自动投递 */
+                          <span className="text-[14px]">{t('chatStartingBanner')}</span>
+                        ) : (
+                          <span className="text-[14px]">{t('chatFirstMessage')}</span>
+                        )}
+                      </>
                     )}
                   </div>
                 )}
-                <MessageList sessionId={sessionId} messages={messages} />
+                {(hydrated || messages.length > 0) && <MessageList sessionId={sessionId} messages={messages} />}
               </div>
             </div>
             <TurnRail sessionId={sessionId} scrollRef={scrollRef} onBeforeJump={stick.interrupt} />

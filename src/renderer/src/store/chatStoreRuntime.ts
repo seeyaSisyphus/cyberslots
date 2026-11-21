@@ -72,6 +72,32 @@ const effortWriteChains = new Map<string, Promise<void>>();
 /** 变更面板点击的解析序号：异步多根解析返回时只允许最新一次点击落地。 */
 export const changePreviewSeq = new Map<string, number>();
 
+/** 会话历史加载的单调序号与在途请求（按 bridge 引用去重，避免测试替换 mock 后卡死）。 */
+const hydrateSeq = new Map<string, number>();
+const inFlightHydrate = new Map<string, { seq: number; bridgeFn: unknown }>();
+
+/** 登记一次历史加载请求：非 force 且同 bridge 已有在途请求时返回 null 跳过重复调用。 */
+export function beginHydrateRequest(sessionId: string, bridgeFn: unknown, force: boolean): number | null {
+  const inflight = inFlightHydrate.get(sessionId);
+  if (!force && inflight && inflight.bridgeFn === bridgeFn) return null;
+  const seq = (hydrateSeq.get(sessionId) ?? 0) + 1;
+  hydrateSeq.set(sessionId, seq);
+  inFlightHydrate.set(sessionId, { seq, bridgeFn });
+  return seq;
+}
+
+/** 结束对应序号的历史加载在途标记。 */
+export function finishHydrateRequest(sessionId: string, seq: number): void {
+  if (inFlightHydrate.get(sessionId)?.seq === seq) {
+    inFlightHydrate.delete(sessionId);
+  }
+}
+
+/** 判断加载序号是否仍为该会话最新一次请求（拦截 force / 二次触发后的迟到旧响应）。 */
+export function isLatestHydrateRequest(sessionId: string, seq: number): boolean {
+  return hydrateSeq.get(sessionId) === seq;
+}
+
 /** 选中即预热的防抖与轻量共享运行态标量。 */
 export const chatRuntimeFlags = {
   fsEventNonce: 0,
@@ -274,4 +300,6 @@ export function cleanupSessionRuntime(sessionId: string): void {
   activityTerminalSessions.delete(sessionId);
   activityLatestTurn.delete(sessionId);
   clearSwarmRefreshSeq(sessionId);
+  hydrateSeq.delete(sessionId);
+  inFlightHydrate.delete(sessionId);
 }

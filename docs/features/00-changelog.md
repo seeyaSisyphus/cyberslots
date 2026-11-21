@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-21 追加（打开历史对话先出机器人拉霸加载态 —— `!hydrated` 不再冒充空会话 · 加载失败给错误摘要 + 重试 · 水合在途去重与迟到响应防护，详见 [index.md](index.md) 与 [04-features/04-03-conversation.md](04-features/04-03-conversation.md) 同日条目）**：用户附桌面截图反馈「有时打开历史对话，加载慢了的话先显示成 发送第一条消息开始对话，然后历史才加载出来，加载过程不应该一直是 loading 的机器人拉霸效果吗」。判据：**功能设计遗漏** —— store 里早有 `ui[sessionId].hydrated` 三态真源（未加载 / 在途 / 已加载），但对话视图只按 `messages.length === 0` 一种条件分流，把「历史还在路上」与「真的空会话」合并成同一张空态引导卡，慢加载必然先闪空态再换历史；另一面「加载失败」在视图层从未规划，失败后既无错误提示也无重试入口。落地：
+> - **① 空态与加载态分流（`src/renderer/src/components/ChatView.tsx`）** —— 新增 `hydrated = ui?.hydrated === true` / `hydrateError`；`messages.length === 0` 时 `!hydrated` 渲染同一个 `<BrandHero size={64} />` 槽位 + `t('loading')`（「加载中…」/ `Loading…`），已水合才走既有 `chatStartingBanner` / `chatFirstMessage`；两态共用同一槽位，真为空的历史会话水合完成后节点不重建（拉霸仪式不被腰斩重播）。
+> - **② 失败态与重试** —— `!hydrated && hydrateError` 渲染 `CircleAlert` + 错误摘要 + 「重试」（`hydrateSession(sessionId, { force: true })`）；本地新建会话建立时即 `hydrated: true`，仍直出既有文案。
+> - **③ 消息流门控** —— `<MessageList>` 改为 `(hydrated || messages.length > 0)` 挂载，未水合空视图不再挂列表层，避免底部叠出虚假 `Working…`。
+> - **④ 水合状态机收口（`src/renderer/src/store/chatStoreRuntime.ts` / `chatStoreTypes.ts` / `chatStoreSessionActions.ts`）** —— `SessionUiState` 新增 `hydrateError?: string`；新增 `beginHydrateRequest` / `finishHydrateRequest` / `isLatestHydrateRequest`（单调序号 + bridge 引用比对）：并发非 `force` 复用同一在途请求，`force: true` 起新序号并拒绝迟到旧响应回写，会话已删除丢弃迟到返回；`sessionMessagesGet` / `sessionShadowRefusal` 异常捕获后记 `hydrateError`（`stripIpcError` 摘要 + 中英兜底），**不误标 `hydrated: true`**，重试成功清除；`cleanupSessionRuntime` 一并清理。
+> - **⑤ 验证** —— 定向 13 文件 **85 例全绿**（新增 `chatStore.hydrateLoading.test.ts` 4 例、`ChatView.hydrateLoading.test.tsx` 5 例）；反向自检（临时去掉 `ChatView` 的 `!hydrated` 守卫）→ 该文件 **4/5 精确转红**，恢复即绿；`npm run typecheck` 四段 + 全链静态门禁 **exit 0**；按契约 417 **未跑全量**。**待用户实测**：点开消息较多的旧会话，加载瞬间中央持续是金色拉霸 + 「加载中…」，不闪空态文案、底部无 `Working…`；历史到达后直接显示对话。
+> - **行为口诀**：**「历史在路上先拉霸，别拿空态冒充；加载失败给重试，迟到响应不许回写」**。
+>
+> 最后更新：2026-11-21（**打开历史对话先出机器人拉霸加载态** —— `!hydrated` 不再冒充空会话 · 失败态带错误摘要与重试 · 水合在途去重与迟到响应防护，反向自检 4/5 转红、定向 13 文件 85 例全绿，待用户实测）
+
 > 🆕 **2026-11-21 追加（AGY 切换账号浮层头行水平中线对齐 —— 对称三列标题真居中 · 统一 24px 行盒 · 返回图标 1px 光学补偿 · 窄宽省略收口，详见 [index.md](index.md) 与 [04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md](04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md) §14 同日条目）**：用户附 `+` →「切换本对话账号」浮层截图反馈「back 和返回按钮应该是水平中线对齐的」。判据：**呈现层对齐规范缺失（设计遗漏收口，非纯代码 bug）** —— 头行沿用通用 `flex items-center justify-between`：① 两侧按钮宽度天然不等（返回 ≈44px / 刷新 24px），标题被挤离中轴（组件实测偏右 14px，截图 ≈8px）；② 11px 文字行盒（`py-1` → 16.5px）与 24px 刷新按钮盒心对齐时，文字墨迹心比盒心低 ≈0.8px，13px 箭头按盒心居中 →「‹」比「返回/Back」高约 1px；③ 文案无 `min-w-0`，窄宽无省略收口。落地：
 > - **① 对称三列（`src/renderer/src/components/composer/AntigravityAccountMenu.tsx`）** —— 头行改 `grid grid-cols-[1fr_minmax(0,auto)_1fr] items-center`，返回 `justify-self-start` / 刷新 `justify-self-end`，两侧 1fr 等宽槽让标题落在浮层中轴、两枚按钮镜像。
 > - **② 统一 24px 行盒** —— 返回 `h-6`（去 `py-1`）+ `leading-6`，标题 `leading-6`，刷新本就 `h-6`；行内共用一条水平中线。

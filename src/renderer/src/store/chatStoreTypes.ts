@@ -148,6 +148,8 @@ export interface SessionUiState {
    *  事件（如归档 meta patch）都会预先创建空 ui，曾导致打开归档会话
    *  时历史永远不加载（e2e 实测）。 */
   hydrated?: boolean;
+  /** 最近一次加载持久化历史失败的错误摘要（仅 !hydrated 时展示重试态）。 */
+  hydrateError?: string;
 }
 
 /** 运行中切换设置时，弹出生效说明浮窗的对象类型。 */

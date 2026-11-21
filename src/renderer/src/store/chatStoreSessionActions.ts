@@ -15,7 +15,13 @@ import {
   seedMetaMode,
   withIpcTimeout,
 } from './chatStoreHelpers';
-import { evictSessionHistories, touchHistory } from './chatStoreRuntime';
+import {
+  beginHydrateRequest,
+  evictSessionHistories,
+  finishHydrateRequest,
+  isLatestHydrateRequest,
+  touchHistory,
+} from './chatStoreRuntime';
 import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { confirmPendingMessages } from './pendingMessages';
@@ -34,13 +40,25 @@ export type ChatSessionActions = Pick<
 export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSessionActions {
   return {
     hydrateSession(id, opts) {
-      if (!opts?.force && get().ui[id]?.hydrated) return;
+      const force = !!opts?.force;
+      if (!force && get().ui[id]?.hydrated) return;
+      const bridgeMessagesGet = window.cyberslots?.sessionMessagesGet;
+      if (!bridgeMessagesGet) return;
+      const seq = beginHydrateRequest(id, bridgeMessagesGet, force);
+      if (seq === null) return;
+      if (get().ui[id]?.hydrateError !== undefined) {
+        mutateUi(set, id, (ui) => ({ ...ui, hydrateError: undefined }));
+      }
       const meta = get().sessions.find((m) => m.id === id);
-      void window.cyberslots.sessionShadowRefusal(id).then((refusal) => {
-        if (!get().sessions.some((m) => m.id === id)) return; // 会话已删：丢弃迟到结果
-        mutateUi(set, id, (ui) => ({ ...ui, shadowRefusal: refusal ?? undefined }));
-      });
-      void window.cyberslots?.sessionBackgroundTasks?.(id)
+      void window.cyberslots
+        ?.sessionShadowRefusal?.(id)
+        ?.then((refusal) => {
+          if (!get().sessions.some((m) => m.id === id)) return; // 会话已删：丢弃迟到结果
+          mutateUi(set, id, (ui) => ({ ...ui, shadowRefusal: refusal ?? undefined }));
+        })
+        ?.catch(() => undefined);
+      void window.cyberslots
+        ?.sessionBackgroundTasks?.(id)
         ?.then((snapshot) => {
           if (!get().sessions.some((m) => m.id === id)) return;
           mutateUi(set, id, (ui) => {
@@ -61,56 +79,77 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       if (meta && subagentTranscriptFileLayoutOf(meta.engine) === 'antigravity-brain') {
         void get().refreshSwarm(id);
       }
-      void window.cyberslots.sessionMessagesGet(id).then((persisted) => {
-        const messages = persisted;
-        const liveMeta = get().sessions.find((m) => m.id === id);
-        if (liveMeta && !liveMeta.effort && !get().efforts[id] && (!liveMeta.parentId || !!liveMeta.raceId)) {
-          for (let i = persisted.length - 1; i >= 0; i--) {
-            const stampEffort = (persisted[i] as { effort?: string }).effort;
-            if (stampEffort) {
-              get().setSessionEffort(id, stampEffort);
-              break;
+      void bridgeMessagesGet(id)
+        .then((persisted) => {
+          finishHydrateRequest(id, seq);
+          if (!isLatestHydrateRequest(id, seq)) return;
+          if (!get().sessions.some((m) => m.id === id)) return;
+          const messages = persisted;
+          const liveMeta = get().sessions.find((m) => m.id === id);
+          if (liveMeta && !liveMeta.effort && !get().efforts[id] && (!liveMeta.parentId || !!liveMeta.raceId)) {
+            for (let i = persisted.length - 1; i >= 0; i--) {
+              const stampEffort = (persisted[i] as { effort?: string }).effort;
+              if (stampEffort) {
+                get().setSessionEffort(id, stampEffort);
+                break;
+              }
             }
           }
-        }
-        const commit = (list: UnifiedMessage[]): number => {
-          const live = get().ui[id]?.messages ?? [];
-          const { messages: merged, dropped } = mergeHydratedMessages(list, live);
-          const persistedIds = new Set(list.map((m) => m.id));
-          set((s) => ({
-            ...confirmPendingMessages(s, id, persistedIds),
-            ui: {
-              ...s.ui,
-              [id]: {
-                ...seedMetaMode(s.ui[id], meta),
-                messages: merged,
-                hydrated: true,
+          const commit = (list: UnifiedMessage[]): number => {
+            const live = get().ui[id]?.messages ?? [];
+            const { messages: merged, dropped } = mergeHydratedMessages(list, live);
+            const persistedIds = new Set(list.map((m) => m.id));
+            set((s) => ({
+              ...confirmPendingMessages(s, id, persistedIds),
+              ui: {
+                ...s.ui,
+                [id]: {
+                  ...seedMetaMode(s.ui[id], meta),
+                  messages: merged,
+                  hydrated: true,
+                  hydrateError: undefined,
+                },
               },
-            },
-            efforts: seedEffortsFromMetas(s.efforts, s.sessions),
-          }));
-          return dropped;
-        };
-        const dropped = commit(messages);
-        if (!get().ui[id]?.usage) {
-          const seed = usageSeedFromMessages(get().ui[id]?.messages ?? [], liveMeta?.contextWindow, liveMeta?.branchSeedTokens);
-          if (seed && seed.size > 0) {
-            mutateUi(set, id, (ui) => ({ ...ui, usage: { used: seed.used, size: seed.size } }));
-            clearOverflowDismissIfResolved(set, get, id, seed);
+              efforts: seedEffortsFromMetas(s.efforts, s.sessions),
+            }));
+            return dropped;
+          };
+          const dropped = commit(messages);
+          if (!get().ui[id]?.usage) {
+            const seed = usageSeedFromMessages(
+              get().ui[id]?.messages ?? [],
+              liveMeta?.contextWindow,
+              liveMeta?.branchSeedTokens,
+            );
+            if (seed && seed.size > 0) {
+              mutateUi(set, id, (ui) => ({ ...ui, usage: { used: seed.used, size: seed.size } }));
+              clearOverflowDismissIfResolved(set, get, id, seed);
+            }
           }
-        }
-        touchHistory(id);
-        evictSessionHistories(set, get);
-        if (dropped > 0) {
-          void window.cyberslots
-            .sessionMessagesGet(id)
-            .then((again) => {
-              if (!get().sessions.some((m) => m.id === id)) return;
-              commit(again);
-            })
-            .catch(() => undefined);
-        }
-      });
+          touchHistory(id);
+          evictSessionHistories(set, get);
+          if (dropped > 0) {
+            void bridgeMessagesGet(id)
+              .then((again) => {
+                if (!isLatestHydrateRequest(id, seq)) return;
+                if (!get().sessions.some((m) => m.id === id)) return;
+                commit(again);
+              })
+              .catch(() => undefined);
+          }
+        })
+        .catch((err) => {
+          finishHydrateRequest(id, seq);
+          if (!isLatestHydrateRequest(id, seq)) return;
+          if (!get().sessions.some((m) => m.id === id)) return;
+          rlog.error('chat', 'sessionMessagesGet ipc failed', { sessionId: id }, err);
+          if (!get().ui[id]?.hydrated) {
+            const detail = stripIpcError(err);
+            const fallback =
+              get().settings?.language === 'en' ? 'Failed to load messages' : '加载历史消息失败';
+            mutateUi(set, id, (ui) => ({ ...ui, hydrateError: detail || fallback }));
+          }
+        });
     },
 
     async forkToEngine(id, engine, opts) {
