@@ -144,15 +144,6 @@
       "type": "modes.update"
     },
     {
-      "count": 24,
-      "type": "commands.update"
-    },
-    {
-      "size": 1048576,
-      "type": "usage.update",
-      "used": 0
-    },
-    {
       "available": [
         "gemini-4-neon",
         "gemini-4-argon",
@@ -192,34 +183,43 @@
       "type": "commands.update"
     },
     {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 0
+    },
+    {
+      "count": 24,
+      "type": "commands.update"
+    },
+    {
       "count": 24,
       "type": "commands.update"
     },
     {
       "patch": {
-        "title": "<text:length=39>"
+        "title": "<text:length=24>"
       },
       "type": "session.meta"
     },
     {
-      "text": "<text:length=541><text:length=474>",
+      "text": "<text:length=200>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15733
+      "used": 15326
     },
     {
       "status": "in_progress",
       "subagent": {
-        "agentType": "<text:length=13>",
+        "agentType": "<text:length=16>",
         "idCount": 0,
         "model": "gemini-3.8-flash",
         "modelSource": "inherited"
       },
-      "taskPrompt": "<text:length=37>",
+      "taskPrompt": "<text:length=30>",
       "toolKind": "task",
       "toolName": "<text:length=19>",
       "turnId": 1,
@@ -230,12 +230,12 @@
       "bgTracking": "live",
       "status": "in_progress",
       "subagent": {
-        "agentType": "<text:length=13>",
+        "agentType": "<text:length=16>",
         "idCount": 0,
         "model": "gemini-3.8-flash",
         "modelSource": "inherited"
       },
-      "taskPrompt": "<text:length=37>",
+      "taskPrompt": "<text:length=30>",
       "toolKind": "task",
       "toolName": "<text:length=19>",
       "turnId": 1,
@@ -245,19 +245,24 @@
       "type": "background.status"
     },
     {
-      "text": "<text:length=16><text:length=58>",
+      "text": "<text:length=220>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=1><text:length=74>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 16180
+      "used": 15828
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 16180
+      "used": 15828
     },
     {
       "backgroundPending": true,
@@ -270,18 +275,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 12859,
+            "cachedInputTokens": 12957,
             "calls": 2,
-            "inputTokens": 30928,
-            "outputTokens": 985
+            "inputTokens": 30617,
+            "outputTokens": 537
           }
         ],
-        "cachedInputTokens": 12859,
+        "cachedInputTokens": 12957,
         "contextMax": 1048576,
-        "contextUsed": 16180,
-        "inputTokens": 30928,
-        "outputTokens": 985,
-        "totalTokens": 31913
+        "contextUsed": 15828,
+        "inputTokens": 30617,
+        "outputTokens": 537,
+        "totalTokens": 31154
       }
     },
     {
@@ -296,7 +301,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=541><text:length=474>",
+      "text": "<text:length=200>",
       "turnId": 1
     },
     {
@@ -305,20 +310,26 @@
       "kind": "tool_call",
       "status": "in_progress",
       "subagent": {
-        "agentType": "<text:length=13>",
+        "agentType": "<text:length=16>",
         "idCount": 0,
         "model": "gemini-3.8-flash",
         "modelSource": "inherited"
       },
-      "taskPrompt": "<text:length=37>",
+      "taskPrompt": "<text:length=30>",
       "toolKind": "task",
       "toolName": "<text:length=19>",
       "turnId": 1
     },
     {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=220>",
+      "turnId": 1
+    },
+    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=16><text:length=58>",
+      "text": "<text:length=1><text:length=74>",
       "turnId": 1
     },
     {
@@ -334,18 +345,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 12859,
+            "cachedInputTokens": 12957,
             "calls": 2,
-            "inputTokens": 30928,
-            "outputTokens": 985
+            "inputTokens": 30617,
+            "outputTokens": 537
           }
         ],
-        "cachedInputTokens": 12859,
+        "cachedInputTokens": 12957,
         "contextMax": 1048576,
-        "contextUsed": 16180,
-        "inputTokens": 30928,
-        "outputTokens": 985,
-        "totalTokens": 31913
+        "contextUsed": 15828,
+        "inputTokens": 30617,
+        "outputTokens": 537,
+        "totalTokens": 31154
       }
     }
   ],
@@ -353,7 +364,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=541><text:length=474>",
+      "text": "<text:length=200>",
       "turnId": 1
     },
     {
@@ -361,19 +372,25 @@
       "status": "in_progress",
       "task": {
         "subagent": {
-          "agentType": "<text:length=13>",
+          "agentType": "<text:length=16>",
           "model": "gemini-3.8-flash"
         },
-        "taskPrompt": "<text:length=37>"
+        "taskPrompt": "<text:length=30>"
       },
       "toolKind": "task",
       "toolName": "<text:length=19>",
       "turnId": 1
     },
     {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=220>",
+      "turnId": 1
+    },
+    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=16><text:length=58>",
+      "text": "<text:length=1><text:length=74>",
       "turnId": 1
     },
     {

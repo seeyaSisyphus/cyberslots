@@ -1806,38 +1806,42 @@ export function formatDoctorMarkdown(report) {
 }
 
 /**
- * 解析 `src/shared/engineCertification.ts` 中的认证清单（纯文本读，不触盘/无 tsx 依赖）。
+ * 解析 `src/shared/engineCertification.ts` 中的认证与观察期清单（纯文本读，不触盘/无 tsx 依赖）。
  */
 function readCertifiedManifestMap(certPath = DEFAULT_CERTIFICATION_PATH) {
   const map = new Map();
   if (!existsSync(certPath)) return map;
   const source = readFileSync(certPath, 'utf8');
-  const block = /export const ENGINE_CERTIFIED_VERSIONS[^=]*=\s*\{([\s\S]*?)\n\};/.exec(source);
-  if (!block) return map;
-  for (const m of block[1].matchAll(/^\s*([a-z0-9-]+):\s*\[([^\]]*)\]/gm)) {
-    const engine = m[1];
-    const versions = [...m[2].matchAll(/'([^']+)'/g)].map((item) => item[1]);
-    map.set(engine, versions);
+  for (const manifest of ['ENGINE_CERTIFIED_VERSIONS', 'ENGINE_PROBATION_VERSIONS']) {
+    const block = new RegExp(`export const ${manifest}[^=]*=\\s*\\{([\\s\\S]*?)\\n\\};`).exec(source);
+    if (!block) continue;
+    for (const m of block[1].matchAll(/^\s*([a-z0-9-]+):\s*\[([^\]]*)\]/gm)) {
+      const engine = m[1];
+      const versions = [...m[2].matchAll(/'([^']+)'/g)].map((item) => item[1]);
+      map.set(engine, [...new Set([...(map.get(engine) ?? []), ...versions])]);
+    }
   }
   return map;
 }
 
-/** 从 `.dev/engine-doctor/<engine>-*` 找最近一次落盘 `report.json`（只读）。 */
+/** 从 `.dev/engine-doctor/<engine>-*` 按 `generatedAt` 找最近一次落盘 `report.json`（只读）。 */
 function findLatestDoctorReport(engine, doctorDirRoot = join(ROOT, '.dev', 'engine-doctor')) {
   if (!existsSync(doctorDirRoot)) return undefined;
   const dirs = readdirSync(doctorDirRoot, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && entry.name.startsWith(`${engine}-`))
-    .map((entry) => ({
-      name: entry.name,
-      dir: join(doctorDirRoot, entry.name),
-      reportPath: join(doctorDirRoot, entry.name, 'report.json'),
-    }))
-    .filter((entry) => existsSync(entry.reportPath))
-    .sort((a, b) => a.name.localeCompare(b.name));
+    .map((entry) => {
+      const dir = join(doctorDirRoot, entry.name);
+      const reportPath = join(dir, 'report.json');
+      return { name: entry.name, dir, reportPath, report: readJson(reportPath) };
+    })
+    .filter((entry) => entry.report !== undefined)
+    .sort((a, b) => {
+      const aTime = Date.parse(a.report.generatedAt ?? '') || 0;
+      const bTime = Date.parse(b.report.generatedAt ?? '') || 0;
+      return aTime - bTime || a.name.localeCompare(b.name);
+    });
   const latest = dirs[dirs.length - 1];
-  if (!latest) return undefined;
-  const parsed = readJson(latest.reportPath);
-  return parsed === undefined ? undefined : { dir: latest.dir, report: parsed };
+  return latest === undefined ? undefined : { dir: latest.dir, report: latest.report };
 }
 
 /**
@@ -2343,6 +2347,36 @@ function selftest() {
   // 能跑通并落盘，参数/渲染以外的接线错误（路径、写盘、报告结构）当场能红。
   const tempDir = mkdtempSync(join(tmpdir(), 'cs-engine-doctor-selftest-'));
   try {
+    const statusReports = join(tempDir, 'status-reports');
+    for (const [name, generatedAt] of [
+      ['antigravity-z-old', '2026-01-01T00:00:00.000Z'],
+      ['antigravity-a-new', '2026-01-02T00:00:00.000Z'],
+    ]) {
+      const dir = join(statusReports, name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'report.json'), JSON.stringify({ generatedAt, ok: true, scenarios: [] }));
+    }
+    const statusCertification = join(tempDir, 'status-certification.ts');
+    writeFileSync(
+      statusCertification,
+      "export const ENGINE_CERTIFIED_VERSIONS = {\n  antigravity: [],\n};\n" +
+        "export const ENGINE_PROBATION_VERSIONS = {\n  antigravity: ['9.9.9'],\n};\n",
+    );
+    const latestStatus = getUpgradeStatus({
+      engine: 'antigravity',
+      doctorDirRoot: statusReports,
+      certificationPath: statusCertification,
+      ledgerPath: join(tempDir, 'missing-ledger.json'),
+    });
+    assert(
+      latestStatus.engines[0]?.latestDoctor?.dir === join(statusReports, 'antigravity-a-new'),
+      '状态报告必须按 generatedAt 选最新，不得按目录名误选陈旧方差报告',
+    );
+    assert(
+      latestStatus.engines[0]?.certifiedVersions.includes('9.9.9'),
+      '状态清单必须展示 probation 版本，不得把观察期误报为未进入清单',
+    );
+
     const fakeSpawn = (_command, argv) => {
       const output = argv[argv.indexOf('--output') + 1];
       mkdirSync(output, { recursive: true });

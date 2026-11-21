@@ -1,10 +1,10 @@
 {
   "description": "antigravity resume: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "1.5.12",
+  "engineVersion": "1.5.13",
   "protocolGen": "antigravity.acp.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-11-19T09:44:42.258Z",
+  "recordedAt": "2026-11-20T01:47:39.288Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "antigravity.acp",
   "driverType": "adapter",
@@ -18,11 +18,11 @@
   "phases": [
     {
       "phase": 1,
-      "frames": 21
+      "frames": 22
     },
     {
       "phase": 2,
-      "frames": 22
+      "frames": 21
     }
   ],
   "modelId": "gemini-3.8-flash"

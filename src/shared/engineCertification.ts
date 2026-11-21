@@ -41,7 +41,7 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
   omp: ['19.0.0'],
   claude: ['2.1.322'],
   codex: ['0.169.0'],
-  antigravity: ['1.5.12'],
+  antigravity: [],
   // pi：首个 T2 引擎认证 —— 1.5.2 有 `pi/basic-turn` 真机录制（probe 版本），
   // 回放走 `test/piSnapshot.replay.test.ts`（旧 1.4.0 legacy 夹具已被重录取代）。
   pi: ['1.5.2'],
@@ -50,7 +50,9 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
 };
 
 /** 观察期版本清单（晋级先入观察期，自动开启 FlightRecorder 取证，零事故后再转正）。 */
-export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {};
+export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
+  antigravity: ['1.5.13'],
+};
 
 let probationEnabledOverride: boolean | undefined;
 
@@ -217,9 +219,14 @@ export function certifiedState(
  * 而一个区间只要中间有没录过的版本，那句承诺就是假的（用户装到中间版本时，我们既
  * 不能声称测过、也不该把它当作「区间内已测」）。当前每个引擎只有少数版本有真机
  * 语料，因此本函数返回**有证据的版本集合** + 端点，并保证：
- *   · `versions` 与认证清单逐项一致（排序后）；
+ *   · `versions` 是 certified + probation 的并集（去重、按核心版本排序）——
+ *     观察期版本同样有完整 probe 证据，属于「已测」；
  *   · `min` / `max` 就是集合的两个端点；
- *   · 无认证体系的引擎返回 `undefined`（与 `certifiedVersionList` 同口径）。
+ *   · 只有 certified 与 probation **都** undefined 才是无认证体系，返回 `undefined`；
+ *     两者都存在但合并后为空，仍返回 `undefined`（有体系、零证据）。
+ *
+ * 本函数只服务「已测区间」展示/计划，不改变 `isVersionCertified` 的升级闸语义：
+ * 默认 probationEnabled 下 probation 版本仍不是 certified，一键升级不得借此放行。
  *
  * 消费方（设置页 / 升级计划）据此回答「本机版本是否已测」，而不是靠字符串区间猜。
  */
@@ -241,9 +248,10 @@ function compareCore(a: string, b: string): number {
 }
 
 export function testedRange(engine: EngineId): EngineTestedRange | undefined {
-  const list = ENGINE_CERTIFIED_VERSIONS[engine];
-  if (list === undefined) return undefined;
-  if (list.length === 0) return undefined;
-  const versions = [...list].sort(compareCore);
+  const certified = ENGINE_CERTIFIED_VERSIONS[engine];
+  const probation = ENGINE_PROBATION_VERSIONS[engine];
+  if (certified === undefined && probation === undefined) return undefined;
+  const versions = [...new Set([...(certified ?? []), ...(probation ?? [])])].sort(compareCore);
+  if (versions.length === 0) return undefined;
   return { min: versions[0]!, max: versions[versions.length - 1]!, versions };
 }

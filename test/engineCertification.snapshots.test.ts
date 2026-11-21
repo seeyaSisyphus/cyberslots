@@ -1,8 +1,10 @@
 /**
  * 认证清单与真实录制证据的**双向 + 台账**一致性。
  *
- *   正向：所有 `source: 'recorded'` 夹具的 engineVersion 必须已在
- *         `src/shared/engineCertification.ts` 登记（证据不能超出认证）。
+ *   正向：所有**认证场景集合**内的 `source: 'recorded'` 夹具的 engineVersion 必须已在
+ *         `src/shared/engineCertification.ts` 登记（证据不能超出认证）。认证场景集合 =
+ *         `buildCoverage()` 现算的 covered 场景 ∪ live 台账正式声明的场景；`extra` 辅助
+ *         探针（如 antigravity/capability-probe）不参与认证清单/版本集合。
  *   反向：认证清单里的**每个版本**都必须有 recorded 夹具（认证不能没有证据）。
  *   台账：清单里的每个 `(engine, version)` 必须能在
  *         `scripts/engine-certification-ledger.json` 找到 live 条目，且：
@@ -32,11 +34,12 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { LEDGER_PATH, evidenceSha256, readLedger } from '../scripts/engine-evidence.mjs';
+import { buildCoverage } from '../scripts/engine-scenario-coverage.mjs';
 import { engineDefaults } from '../scripts/engine-wire-recorder.mjs';
 import {
   ENGINE_CERTIFIED_VERSIONS,
@@ -56,6 +59,59 @@ import {
 
 /** 认证只读基线根；显式导入，不经过 `snapshotRoot()` 的环境变量通道。 */
 const CERTIFICATION_ROOT = BASELINE_SNAPSHOTS_ROOT;
+const CERTIFICATION_ROOT_RESOLVED = resolve(CERTIFICATION_ROOT);
+
+function isCertificationRoot(root: string): boolean {
+  return resolve(root) === CERTIFICATION_ROOT_RESOLVED;
+}
+
+let coveredScenariosCache: Map<string, Set<string>> | undefined;
+
+/** 现算 `buildCoverage()` 的 covered 单元格；不读取可能陈旧的 coverage JSON。 */
+function coveredScenariosByEngine(): Map<string, Set<string>> {
+  if (coveredScenariosCache !== undefined) return coveredScenariosCache;
+  const coverage = buildCoverage() as {
+    rows?: Array<{ engine: string; scenario: string; status: string }>;
+  };
+  const byEngine = new Map<string, Set<string>>();
+  for (const row of coverage.rows ?? []) {
+    if (row.status !== 'covered') continue;
+    const set = byEngine.get(row.engine) ?? new Set<string>();
+    set.add(row.scenario);
+    byEngine.set(row.engine, set);
+  }
+  coveredScenariosCache = byEngine;
+  return byEngine;
+}
+
+/**
+ * 认证场景集合 = `buildCoverage()` 现算的 covered 单元格 ∪ live 台账正式声明的场景。
+ *
+ * 为什么不是纯粹只取 covered：
+ *   · T2 引擎没有 G2 必测矩阵，`buildCoverage` 会把 pi/opencode 的 recorded 夹具全标成 `extra`；
+ *   · dsh 的正式台账本身声明了 `assistant-stream-text` / `snapshot-projections` / `tool-result-v4`
+ *     等矩阵外的认证场景，它们同样是 live 台账的一部分。
+ * 两者都在 live 台账里正式声明，漏掉会让 ledger 的 scenarios/sha 集合对不上。
+ * 反过来，`capability-probe` 这类辅助探针不在任何 live 台账的 scenarios 里，因此仍被排除。
+ * 合成临时 root 沿用原逻辑（目录内全部场景），不读取本机 coverage。
+ */
+function certificationScenarioNames(engine: string, root: string = CERTIFICATION_ROOT): string[] {
+  if (!isCertificationRoot(root)) return scenarioNames(engine, root);
+  const formal = new Set(coveredScenariosByEngine().get(engine) ?? []);
+  for (const entry of LEDGER.entries) {
+    if (entry.engine !== engine || !isLiveLedgerEntry(entry)) continue;
+    for (const scenario of entry.scenarios) formal.add(scenario);
+  }
+  return [...formal].sort();
+}
+
+/** 仍逐条读取/校验所有 snapshot；只在真实基线根上把认证集合收敛到 formal 场景。 */
+function certificationFixturesOf(engine: string, root: string = CERTIFICATION_ROOT): FixtureEvidence[] {
+  const fixtures = fixturesOf(engine, root);
+  if (!isCertificationRoot(root)) return fixtures;
+  const allowed = new Set(certificationScenarioNames(engine, root));
+  return fixtures.filter((fixture) => allowed.has(fixture.scenario));
+}
 
 
 interface FixtureEvidence {
@@ -125,10 +181,10 @@ function fixturesOf(engine: string, root: string = CERTIFICATION_ROOT): FixtureE
   });
 }
 
-/** 只统计可认证来源（目前只有 recorded 真机录制）的版本；其余一律不计入。 */
+/** 只统计认证场景集合内可认证来源（目前只有 recorded 真机录制）的版本；extra 辅助夹具不计入。 */
 function recordedVersions(engine: string, root: string = CERTIFICATION_ROOT): string[] {
   const versions = new Set<string>();
-  for (const fixture of fixturesOf(engine, root)) {
+  for (const fixture of certificationFixturesOf(engine, root)) {
     if (isCertifiableSource(fixture.source) && fixture.engineVersion) {
       versions.add(fixture.engineVersion);
     }
@@ -221,7 +277,7 @@ function ledgerShaProblems(
       // 覆盖必须完整：scenarios[] 少一个场景（且同步改 sha）不得通过。
       let onDisk: string[] = [];
       try {
-        onDisk = fixturesOf(engine, root)
+        onDisk = certificationFixturesOf(engine, root)
           .filter(
             (fixture) =>
               isCertifiableSource(fixture.source) && fixture.engineVersion === version,
@@ -314,7 +370,7 @@ function ledgerScenarioProblems(
     }
     let onDisk: string[];
     try {
-      onDisk = fixturesOf(entry.engine, root)
+      onDisk = certificationFixturesOf(entry.engine, root)
         .filter(
           (fixture) =>
             isCertifiableSource(fixture.source) && fixture.engineVersion === entry.version,
@@ -405,7 +461,7 @@ describe('引擎版本认证清单与录制证据', () => {
     // 双向校验的“证据”只指可支撑认证的 probe 证据：legacy-unknown 旧夹具可以
     // 存在（并在台账里如实记录），但不得因为「有 recorded 目录」就被当成已认证。
     for (const engine of snapshotEngines()) {
-      for (const fixture of fixturesOf(engine)) {
+      for (const fixture of certificationFixturesOf(engine)) {
         if (!isCertifiableSource(fixture.source)) continue;
         if (fixture.engineVersionSource !== 'probe') continue;
         expect(
@@ -414,6 +470,29 @@ describe('引擎版本认证清单与录制证据', () => {
         ).toContain(fixture.engineVersion!);
       }
     }
+  });
+
+  it('extra 辅助探针不进入认证场景集：antigravity capability-probe 1.5.12 不污染 1.5.13', () => {
+    const coverage = buildCoverage() as {
+      rows?: Array<{ engine: string; scenario: string; status: string; engineVersion?: string }>;
+    };
+    const rows = coverage.rows ?? [];
+    const covered = rows
+      .filter((row) => row.engine === 'antigravity' && row.status === 'covered')
+      .map((row) => row.scenario)
+      .sort();
+    const probe = rows.find((row) => row.engine === 'antigravity' && row.scenario === 'capability-probe');
+
+    expect(probe).toMatchObject({ status: 'extra', engineVersion: '1.5.12' });
+    expect(covered).not.toContain('capability-probe');
+    expect(certificationScenarioNames('antigravity')).toEqual(covered);
+    expect(recordedVersions('antigravity')).toEqual(['1.5.13']);
+    expect(certifiedFor('antigravity')).toEqual(['1.5.13']);
+
+    // T2 没有 covered 矩阵、dsh 有台账内的矩阵外正式场景：正式集合包含台账场景，但辅助探针仍不得混入。
+    const piFormal = certificationScenarioNames('pi');
+    expect(piFormal).toContain('basic-turn');
+    expect(piFormal).not.toContain('capability-probe');
   });
 
   it('isCertifiableSource：全来源表驱动，只有 recorded 可作认证证据', () => {

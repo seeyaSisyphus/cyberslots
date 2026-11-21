@@ -565,8 +565,41 @@
         "filesSha256": "7a5bb55df30c92a2cc7f28595f540d8388af5552ed8d9f65d207623d19fd17b3"
       },
       "rollbackCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
+    },
+    {
+      "engine": "antigravity",
+      "version": "1.5.13",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "16f41d38b59787a225a4644e3dc3ab4ea618bdf9b8cc2842a20cec30c9645ba9",
+      "recordedAt": "2026-11-20T01:47:58.718Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: antigravity 1.5.12→1.5.13 逐条审阅 12 场景 wire diff：结构变化仅为工具可选入参键 Overwrite / IsDaemon / is_multi_select（及同类 Model 可选键）在 args/rawInput 上的增删，无新增帧类型/方法/能力面。实测同版本重复录制下这些键随模型调用抖动：edit 删 Overwrite(4)、shell/approval 增 IsDaemon(4)、subagent/background 各 1-2 处、question-multi 增 is_multi_select(2)、shell-error 删 IsDaemon(4)；官方 variance-cache 对 12 场景记录同版本结构方差=0。适配器代码全仓 0 引用这些键，12 场景真实 AntigravityAdapter 回放 drive 全 ok、unclassifiedFrames=0、census 无新增/消失帧，故按 Class A 接受结构差异。 (question-multi:2, shell-error:4)"
+      ],
+      "revision": {
+        "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
+        "dirty": true,
+        "filesSha256": "b7a89f94bd1bab8550c5c8cd668b4a55052c95351c3d541d794e8168cd745432"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
     }
   ]
 }

@@ -215,11 +215,19 @@ export function computeCodeRevision(engine, repoRoot = REPO_ROOT) {
   };
 }
 
-/** 原子更新 `src/shared/engineCertification.ts` 中的 `ENGINE_CERTIFIED_VERSIONS` 条目（纯文本替换，保留注释）。 */
-export function updateCertificationManifestText(source, engine, versions) {
+/** 原子更新 `src/shared/engineCertification.ts` 中的 `ENGINE_CERTIFIED_VERSIONS` 条目（纯文本替换，保留注释）。
+ *
+ * `allowEmpty` 只给 probation 晋级用：新版本进入观察期、旧版本被 superseded 后，
+ * 该引擎可能已没有任何 live certified 版本。此时必须写成 `engine: []` 而不是删除 key
+ * —— 删除 key 会让 `certifiedVersionList` 返回 undefined，升级闸把「有体系、零认证」误判成
+ * 「无认证体系」而放行。默认仍拒绝空数组，防止其他调用点静默清空认证。
+ */
+export function updateCertificationManifestText(source, engine, versions, options = {}) {
   if (!/^[a-z0-9-]+$/.test(engine)) throw new Error(`非法引擎名：${engine}`);
   const unique = [...new Set(versions.filter((v) => typeof v === 'string' && v.trim() !== ''))];
-  if (unique.length === 0) throw new Error(`无法为 ${engine} 写入空认证版本数组`);
+  if (unique.length === 0 && options.allowEmpty !== true) {
+    throw new Error(`无法为 ${engine} 写入空认证版本数组`);
+  }
   const formattedList = unique.map((v) => `'${v}'`).join(', ');
   const blockRe =
     /(export const ENGINE_CERTIFIED_VERSIONS(?:\s*:[^=]*)?\s*=\s*\{)([\s\S]*?)(\n\};)/;
@@ -799,6 +807,7 @@ export function verifyArchiveRollbackCompatibility({
  *   vitestEntry?: string,
  *   timeoutSec?: number,
  *   verifyRollback?: 'auto' | 'replay' | 'skip',
+ *   probation?: boolean,
  * }} opts
  */
 export function promote({
@@ -1021,6 +1030,14 @@ export function promote({
           .map((item) => item.version);
         let nextCertText = readFileSync(effectiveCertPath, 'utf8');
         if (probation) {
+          // 旧 live 版本在本次事务里已转 superseded，必须同批从 certified 清单移除；
+          // 即使本引擎只剩观察期版本，也保留 `engine: []` 以维持「有认证体系」的语义。
+          nextCertText = updateCertificationManifestText(
+            nextCertText,
+            engine,
+            liveProbeCertified,
+            { allowEmpty: true },
+          );
           nextCertText = updateProbationManifestText(
             nextCertText,
             engine,
@@ -1096,7 +1113,7 @@ export function graduateProbation({
   ledgerPath = LEDGER_PATH,
   certificationPath = DEFAULT_CERTIFICATION_PATH,
   snapshotsRoot = DEFAULT_SNAPSHOTS_ROOT,
-  incidentsDir,
+  incidentsDir = undefined,
 }) {
   if (!/^[a-z0-9-]+$/.test(String(engine ?? ''))) throw new Error(`非法引擎名：${String(engine)}`);
   if (typeof version !== 'string' || version.trim() === '') throw new Error('转正需要明确指定 version');

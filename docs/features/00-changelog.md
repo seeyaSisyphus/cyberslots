@@ -1,5 +1,16 @@
 # 更新记录
 
+> 🆕 **2026-11-21 追加（agy 引擎 `1.5.12` → `1.5.13` 认证晋级 —— Class A 零适配 · 12 场景真实 wire 晋级观察期 · 晋级事务同批清空已 superseded 的 certified 清单 · `testedRange` 纳入观察期证据 · 状态报告按 `generatedAt` 取最新 · 认证场景集排除 extra 辅助探针，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 同日条目）**：用户提出「agy 引擎又升级了一个小版本，做好对接」。判级 **Class A**（真实 wire 差异仅为工具可选入参键 `Overwrite` / `IsDaemon` / `is_multi_select` 的逐次抖动，无新增帧 / 方法 / 能力面），**适配器零改动**；落地为「12 场景真机录制 + 单写口原子晋级观察期 + 升级工具链四条不变量收口」：
+> - **① 录制、评估、晋级** —— `--preflight`（probe `1.5.13`）→ `engine:doctor --evaluate --fail-on-verdict --retry 2`（12/12 成功、真实适配器回放 `drive=ok`、`unclassifiedFrames=0`）→ `engine:doctor --promote --write`（**观察期，不 `--graduate`**，结构差异带逐条审阅理由）；旧 `1.5.12` 全 12 场景归档，台账 `1.5.12 superseded` / `1.5.13 live probation`，认证清单 `antigravity: []` + 观察期 `['1.5.13']`，覆盖总表 12 格 → `1.5.13`。
+> - **② 晋级事务清单不变量（`scripts/engine-evidence.mjs`）** —— 修 probation 分支只写观察期清单、未把已 superseded 旧版本移出 `ENGINE_CERTIFIED_VERSIONS` 导致认证不变量必红的缺陷；同批同步并允许 `engine: []`（保留「有体系、零认证」语义），补能红回归 + 变异自检。
+> - **③ 已测区间语义（`src/shared/engineCertification.ts`）** —— `testedRange` 改为 certified + probation 并集（观察期同样有 probe 证据），升级闸 `isVersionCertified` 语义不变。
+> - **④ 状态入口取最新（`scripts/engine-doctor.mjs`）** —— `--status` 的最近报告改按 `report.json.generatedAt` 取最新（原按目录名字典序会误选陈旧方差报告），状态表同时展示观察期版本（原只解析 certified 清单会误报「未进入认证清单」）；两条均带 selftest 锚点。
+> - **⑤ 认证场景集（`test/engineCertification.snapshots.test.ts`）** —— 收敛为「`buildCoverage()` 的 `covered` ∪ live 台账场景」，`extra` 辅助探针（`capability-probe`）不再要求进认证清单，正式场景断言零放宽。
+> - **⑥ 验证** —— 定向：认证快照门禁、`engine-evidence`（14 例）、能力探针（20 例）、antigravity 回放（24 例）、production composition（24 例）全绿；`engine-doctor`/`engine-evidence` selftest、`engine-scenario-coverage --check`（134 格 / drift 3 / unregistered 0）通过；隔离 worktree（HEAD + 本次提交文件）`tsc` node / tests **exit 0**；三处变异自检按预期转红后复原；按契约 417 **未跑全量**。**待用户实测**：真实 app 内 agy 1.5.13 普通对话 / 审批 / 提问 / 后台任务与子代理 / 重启 resume 无退化。
+> - **行为口诀**：**「观察期晋级同批清掉 superseded 的 certified；辅助探针不进认证集；状态取 `generatedAt` 不取目录名」**。
+>
+> 最后更新：2026-11-21（**agy 1.5.12 → 1.5.13 认证晋级** —— Class A 零适配 · 12 场景晋级观察期 · 晋级同批清空 superseded certified · `testedRange` 纳入观察期 · 状态报告取最新 · 认证集排除 extra 探针，定向全绿 + 变异自检转红，待用户实测）
+
 > 🆕 **2026-11-21 追加（打开历史对话先出机器人拉霸加载态 —— `!hydrated` 不再冒充空会话 · 加载失败给错误摘要 + 重试 · 水合在途去重与迟到响应防护，详见 [index.md](index.md) 与 [04-features/04-03-conversation.md](04-features/04-03-conversation.md) 同日条目）**：用户附桌面截图反馈「有时打开历史对话，加载慢了的话先显示成 发送第一条消息开始对话，然后历史才加载出来，加载过程不应该一直是 loading 的机器人拉霸效果吗」。判据：**功能设计遗漏** —— store 里早有 `ui[sessionId].hydrated` 三态真源（未加载 / 在途 / 已加载），但对话视图只按 `messages.length === 0` 一种条件分流，把「历史还在路上」与「真的空会话」合并成同一张空态引导卡，慢加载必然先闪空态再换历史；另一面「加载失败」在视图层从未规划，失败后既无错误提示也无重试入口。落地：
 > - **① 空态与加载态分流（`src/renderer/src/components/ChatView.tsx`）** —— 新增 `hydrated = ui?.hydrated === true` / `hydrateError`；`messages.length === 0` 时 `!hydrated` 渲染同一个 `<BrandHero size={64} />` 槽位 + `t('loading')`（「加载中…」/ `Loading…`），已水合才走既有 `chatStartingBanner` / `chatFirstMessage`；两态共用同一槽位，真为空的历史会话水合完成后节点不重建（拉霸仪式不被腰斩重播）。
 > - **② 失败态与重试** —— `!hydrated && hydrateError` 渲染 `CircleAlert` + 错误摘要 + 「重试」（`hydrateSession(sessionId, { force: true })`）；本地新建会话建立时即 `hydrated: true`，仍直出既有文案。

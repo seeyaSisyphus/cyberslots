@@ -779,4 +779,29 @@
 
 **行为口诀**：**「互斥收进纯状态机，在途按槽去重写；子进程退出只清孤儿，文档随代码同步」**。
 
+## agy（antigravity）`1.5.12` → `1.5.13` 认证晋级：Class A 零适配 + 晋级事务与状态入口四条不变量收口（2026-11-21，引擎版本跃迁与工具链功能设计遗漏补齐）
+
+**背景与判据**：用户提出「agy 引擎又升级了一个小版本，做好对接」。按升级 skill 走 S1→S4：`engine:doctor --status` 显示清单 `1.5.12`、台账来源 `probe`、已有未评估候选 → 先零消耗 `engine-wire-recorder --preflight`（probe = `1.5.13`），再 `engine:doctor --evaluate --fail-on-verdict --retry 2` 真机录制 12 个认证场景。判级 **Class A（纯加性/无退化）**：结构差异**只有**工具可选入参键 `Overwrite` / `IsDaemon` / `is_multi_select`（及同类 `Model` 可选键）在 `args` / `rawInput` 上的增删，无新增帧类型 / 方法 / 属性 / 能力面；且同版本 `--repeat 2` 方差实测证明这些键**逐次抖动**（首遍有、次遍 0），故**不把差异归因上游**。适配器全仓 0 处读取这些键 → **生产代码零改动**，落地集中在「录制裁具 + 单写口晋级 + 工具链不变量」。
+
+**改法（六块）**：
+
+- **① 录制、评估、原子晋级（唯一写口）** —— `engine:doctor --promote --write --accept-structural-change "<逐条 diff 理由>"`，**不加 `--graduate`**（默认观察期）：旧 `1.5.12` 全 12 场景归档到 `test/snapshots/_archive/antigravity/1.5.12/`；新 wire / snapshot 落盘、`expected.json` 在隔离 staging 重算（不污染 live）；台账写 `1.5.12 → superseded`、`1.5.13 live`（`certificationState: probation`、`engineVersionSource: probe`、`evidenceSha256` 与现场三件套重算一致）；`evidenceStatus` 与认证清单同批更新。
+- **② 晋级事务的清单不变量（`scripts/engine-evidence.mjs`）** —— probation 分支原先只写 `ENGINE_PROBATION_VERSIONS`，**没有把本次已 superseded 的旧版本从 `ENGINE_CERTIFIED_VERSIONS` 移除** ⇒「清单里的版本必须有 live 台账条目」这条认证不变量必然红（实测 `1.5.12` 留在清单而台账已 superseded，认证门禁 3 例转红）。改为在同一事务内按 live probe 清单同步 certified，并给 `updateCertificationManifestText` 加受控 `allowEmpty`（**写 `engine: []` 而非删 key**：删 key 会让 `certifiedVersionList` 返回 `undefined`，升级闸把「有体系、零认证」误判成「无认证体系」而放行）。补能红回归（probation 后旧版本必须消失、`graduateProbation` 后只留新版本、其他引擎条目不动），变异自检「去掉该同步 → 专测转红」。
+- **③ 已测区间语义（`src/shared/engineCertification.ts` 的 `testedRange`）** —— 该函数只读 certified，刚晋级的观察期版本被报成「未测」，与它刚跑完 12 场景 probe 的事实矛盾；改为 **certified + probation 并集**（去重、按核心版本排序；两者都 `undefined` 才是「无体系」，合并为空仍 `undefined`）。**不改变升级闸语义**：`isVersionCertified` / `certifiedState` 一律不动，默认观察期下 `1.5.13` 仍不得一键升级。
+- **④ 状态入口取最新与观察期展示（`scripts/engine-doctor.mjs`）** —— `--status` 的「最近体检」按目录名**字典序**挑报告，方差子目录（`antigravity-1.5.13-var-*`）恰好排在晋级报告之后 ⇒ 晋级成功仍显示 `RECORDED_NEEDS_EVALUATE`（实测错位）；改为按各 `report.json` 的 `generatedAt` 取最新（同刻再按目录名稳定排序）。同时状态表只解析 certified 清单，把观察期版本误报成「未进入认证清单」；`readCertifiedManifestMap` 改为两清单合并去重展示。两条各带一条能红 selftest 锚点（构造「目录名小的反而更新」的合成报告与 `certified: [] + probation: ['9.9.9']` 的合成清单）。
+- **⑤ 认证场景集排除 extra 辅助探针（`test/engineCertification.snapshots.test.ts`）** —— 认证双向校验把 `capability-probe` 这类**辅助能力探针**当正式认证场景，旧版本探针（`1.5.12`）会反过来要求它进新版本清单，与「能力探针不在 G2 基础矩阵」的既有分类冲突。认证场景集改为「`buildCoverage()` **现算**的 `covered` ∪ live 台账正式声明的场景」（不读可能陈旧的 coverage JSON，也不复制第二份名单）：`dsh` 的矩阵外正式场景与 T2（`pi` / `opencode`）不在 G2 矩阵的正式证据靠台账声明兜住，而 `capability-probe` 不在任何 live 台账 `scenarios` 里故被排除；`extra` 仍由 `engineCapabilityScenarioProbe` 与覆盖总表校验。**`covered` 场景的 probe / 台账 / SHA / 版本断言零放宽**，并补一条能红回归（`antigravity/capability-probe` 为 extra 时不得让 `1.5.12` 污染 `1.5.13` 的认证场景集）。
+- **⑥ 覆盖总表与缺口登记** —— `engine-scenario-coverage.mjs --write` 重生成覆盖总表（antigravity 12 格 → `1.5.13`，`capability-probe` 仍 `extra`/`1.5.12`，drift 3 / unregistered 0）；`engine-scenario-gaps.json` 的 antigravity drift 理由改写为真实现状（辅助探针保留旧版录制、按夹具 `engineVersion` 切片回放）。
+
+**共享工作树的提交面纪律**：`scripts/engine-evidence.mjs` / `scripts/engine-doctor.mjs` / `src/shared/engineCertification.ts` / 台账 / 覆盖总表在本会话期间同时被并行会话改动（codex `0.171.0`、kimi `2.7.0`、opencode `2.3.2`、omp 在途升级）。按契约 359，本次提交以 `git show HEAD:<file>` + **仅本对话编辑**重建这些文件后入索引（`git hash-object -w` + `update-index --cacheinfo`），不夹带他人半成品、不回退他人改动；提交面在隔离 worktree（HEAD + 本次文件）中验证。
+
+**关键文件**：`test/snapshots/antigravity/**`（12 场景三件套 → `1.5.13`）、`test/snapshots/_archive/antigravity/1.5.12/**`、`scripts/engine-certification-ledger.json`、`src/shared/engineCertification.ts`（+ 其单测）、`scripts/engine-evidence.mjs`（+ `scripts/engine-evidence.test.ts`）、`scripts/engine-doctor.mjs`、`test/engineCertification.snapshots.test.ts`、`scripts/engine-scenario-coverage.json`、`scripts/engine-scenario-gaps.json`。
+
+**验证**：隔离 worktree（`git worktree add --detach` 到 HEAD，覆盖本次提交文件与 antigravity 夹具）—— `test/engineCertification.snapshots.test.ts` **23 例全绿**、`scripts/engine-evidence.test.ts` **14 例全绿**、`test/snapshot/antigravity.replay.test.ts` 与 `test/snapshot/productionComposition.smoke.test.ts` **48 例全绿**、`engine-doctor --selftest` / `engine-evidence --selftest` 通过、`engine-scenario-coverage --check` OK（134 格 / covered 81 / extra 46 / drift 3 / unregistered 0）、`tsc -p tsconfig.node.json` 与 `tsc -p test/tsconfig.json` **exit 0**。变异自检三处（probation 分支去掉 certified 同步 / `testedRange` 忽略 probation / 认证集混入 `extra`）均按预期转红后复原。按契约 417 **未跑全量**。
+
+**边界（非本任务）**：`src/shared/engineCertification.test.ts` 的 `certifiedState('omp', '18.22.0')` 断言在**纯净 HEAD 上即失败**（清单已 `19.0.0`，断言未同步），属并行会话在途升级；本提交不改它。`engine:compat:guard` 的红来自并行会话新增测试中的私有旁路（`SessionManager.antigravity.test.ts` / `KimiKapAdapter.test.ts` 等），亦非本任务。
+
+**待用户实测**：真实 app 内 agy `1.5.13` 的普通对话、一次审批、一次提问、后台任务/子代理、重启 resume 均无退化；设置页该引擎应显示观察期版本，且一键升级在观察期结束前不放行。
+
+**行为口诀**：**「观察期晋级同批清掉 superseded 的 certified；辅助探针不进认证集；状态取 `generatedAt` 不取目录名」**。
+
 > [← 返回总览](../index.md)

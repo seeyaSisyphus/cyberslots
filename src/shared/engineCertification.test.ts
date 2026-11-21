@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineId } from './types';
-import { certifiedState, certifiedVersionList, isVersionCertified, testedRange } from './engineCertification';
+import {
+  ENGINE_PROBATION_VERSIONS,
+  certifiedState,
+  certifiedVersionList,
+  certificationStatusFor,
+  isVersionCertified,
+  setProbationEnabledForTest,
+  testedRange,
+} from './engineCertification';
 
 describe('引擎版本认证清单', () => {
   it('只有 probe 证据版本可认证：未登记版本/未知版本一律 false，认证体系始终生效', () => {
@@ -77,12 +85,16 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
 });
 
 describe('testedRange：已测区间由证据集合派生（G5）', () => {
-  it('每个有认证体系的引擎：versions 与认证清单逐项一致，min/max 是端点', () => {
+  it('每个有认证体系的引擎：versions 与 certified+probation 并集一致，min/max 是端点', () => {
     for (const engine of ['dsh', 'kimi', 'omp', 'claude', 'codex', 'antigravity'] as const) {
       const range = testedRange(engine);
       expect(range, `${engine} 缺少 testedRange`).toBeDefined();
       // 顺序由实现决定（按版本核心号），这里只断言**集合一致**，避免与排序细节耦合。
-      expect([...range!.versions].sort()).toEqual([...(certifiedVersionList(engine) ?? [])].sort());
+      // 观察期版本同样有完整 probe 证据，必须计入「已测」。
+      const evidenced = [
+        ...new Set([...(certifiedVersionList(engine) ?? []), ...(ENGINE_PROBATION_VERSIONS[engine] ?? [])]),
+      ].sort();
+      expect([...range!.versions].sort()).toEqual(evidenced);
       expect(range!.min).toBe(range!.versions[0]);
       expect(range!.max).toBe(range!.versions[range!.versions.length - 1]);
       expect(range!.versions).toContain(range!.min);
@@ -90,7 +102,27 @@ describe('testedRange：已测区间由证据集合派生（G5）', () => {
     }
   });
 
-  it('无认证体系的引擎 → undefined（与 certifiedVersionList 同口径）', () => {
+  it('antigravity：certified=[]、probation=[1.5.13] 时 range 含 1.5.13；升级闸不放行 probation', () => {
+    expect(certifiedVersionList('antigravity')).toEqual([]);
+    expect(ENGINE_PROBATION_VERSIONS.antigravity).toEqual(['1.5.13']);
+    const range = testedRange('antigravity');
+    expect(range).toBeDefined();
+    expect(range!.versions).toEqual(['1.5.13']);
+    expect(range!.min).toBe('1.5.13');
+    expect(range!.max).toBe('1.5.13');
+    // 「已测」不等于「已认证」：默认观察期开启时，probation 版本仍不得过一键升级闸。
+    expect(certificationStatusFor('antigravity', '1.5.13')).toBe('probation');
+    expect(isVersionCertified('antigravity', '1.5.13')).toBe(false);
+    // 关闭观察期是老语义（视为 certified），本改动不触碰。
+    setProbationEnabledForTest(false);
+    try {
+      expect(isVersionCertified('antigravity', '1.5.13')).toBe(true);
+    } finally {
+      setProbationEnabledForTest(undefined);
+    }
+  });
+
+  it('只有 certified 与 probation 都 undefined 才是无体系 → undefined', () => {
     // 全部真实引擎都已建体系：用未登记 id 守分支。
     expect(testedRange('unregistered-engine' as EngineId)).toBeUndefined();
   });

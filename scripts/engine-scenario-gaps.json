@@ -229,7 +229,7 @@
     },
     {
       "engine": "antigravity",
-      "reason": "新增能力探针场景在 agy 自动升级后录制（1.5.12）；既有 12 个基线场景仍为 1.5.8。回放按各夹具 engineVersion 切片，下一次整版重录时统一升级。"
+      "reason": "12 个认证场景已在 agy 1.5.13 真机录制并晋级观察期；能力探针场景（capability-probe）保留 1.5.12 录制（属 extra 辅助证据，不进认证场景集）。回放按各夹具 engineVersion 切片。"
     },
     {
       "engine": "omp",

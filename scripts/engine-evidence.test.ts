@@ -9,6 +9,7 @@ import {
   computeCodeRevision,
   evidenceSha256,
   generateLedgerFromFixtures,
+  graduateProbation,
   listArchivedEvidence,
   listEvidenceScenarios,
   promote,
@@ -229,6 +230,74 @@ describe('promote 唯一合法路径', () => {
     expect(v2).toMatchObject({ evidenceStatus: 'live' });
     expect((v2 as { anomalies?: string[] }).anomalies).toContain('accepted-review: 已逐条核对时间字段抖动，语义输出无退化');
     expect(result.ledger.entries).toEqual(entries);
+  });
+
+  it('probation 晋级：superseded 旧版本必须从 certified 清单移除；转正后只保留新版本', () => {
+    const candidateRoot = join(temp, 'candidate');
+    const liveRoot = join(temp, 'live');
+    const archiveRoot = join(temp, 'archive');
+    const ledgerPath = ledgerFile();
+    const certPath = join(temp, 'engineCertification.ts');
+    writeFileSync(
+      certPath,
+      [
+        "export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<string, readonly string[]>> = {",
+        "  demo: ['1.0.0'],",
+        "  other: ['0.9.0'],",
+        "};",
+        '',
+        "export const ENGINE_PROBATION_VERSIONS: Partial<Record<string, readonly string[]>> = {};",
+        '',
+      ].join('\n'),
+    );
+
+    fixture(liveRoot, 'demo', 'turn', { version: '1.0.0', provenance: 'probe' });
+    fixture(candidateRoot, 'demo', 'turn', { version: '2.0.0', provenance: 'probe' });
+    appendLedger(
+      {
+        engine: 'demo',
+        version: '1.0.0',
+        scenarios: ['turn'],
+        evidenceSha256: evidenceSha256('demo', ['turn'], liveRoot),
+        engineVersionSource: 'probe',
+      },
+      ledgerPath,
+    );
+
+    const promoted = promote({
+      candidateRoot,
+      liveRoot,
+      archiveRoot,
+      engine: 'demo',
+      probation: true,
+      verdict: { blocking: [], evaluation: makePassEvaluation(candidateRoot, 'demo', ['turn']) },
+      stageExpected: stageStub('{"staged":true}\n'),
+      ledgerPath,
+      certificationPath: certPath,
+    });
+    expect(promoted.entry.certificationState).toBe('probation');
+    expect(readLedger(ledgerPath).entries.find((item: { version: string }) => item.version === '1.0.0')).toMatchObject({
+      evidenceStatus: 'superseded',
+    });
+
+    const afterProbation = readFileSync(certPath, 'utf8');
+    expect(afterProbation).toMatch(/ENGINE_CERTIFIED_VERSIONS[\s\S]*\n\s*demo: \[\],/);
+    expect(afterProbation).toMatch(/ENGINE_PROBATION_VERSIONS[\s\S]*\n\s*demo: \['2\.0\.0'\],/);
+    expect(afterProbation).not.toMatch(/ENGINE_CERTIFIED_VERSIONS[\s\S]*1\.0\.0/);
+    expect(afterProbation).toMatch(/other: \['0\.9\.0'\]/);
+
+    const graduated = graduateProbation({
+      engine: 'demo',
+      version: '2.0.0',
+      ledgerPath,
+      certificationPath: certPath,
+      snapshotsRoot: liveRoot,
+    });
+    expect(graduated.certificationState).toBe('certified');
+    const afterGraduate = readFileSync(certPath, 'utf8');
+    expect(afterGraduate).toMatch(/ENGINE_CERTIFIED_VERSIONS[\s\S]*\n\s*demo: \['2\.0\.0'\],/);
+    expect(afterGraduate).not.toMatch(/ENGINE_PROBATION_VERSIONS[\s\S]*2\.0\.0/);
+    expect(afterGraduate).toMatch(/other: \['0\.9\.0'\]/);
   });
 
   it('结构 BLOCKING 只有「已人工审阅接受」才放行；INCONCLUSIVE 即便被接受也拒绝', () => {
