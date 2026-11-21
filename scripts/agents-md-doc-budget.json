@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 152680,
-      "updatedAt": "2026-11-19",
-      "reason": "新增契约 634（提问卡自由文本通道匹配与本地拒收）为 omp ask 回退 select 致整回合 abort 事故的强制不变式，已带 4 个真实回归锚点；engine.md 原预算无余量，仅上调到本次实测体积"
+      "max": 153219,
+      "updatedAt": "2026-11-21",
+      "reason": "新增契约 636（控制请求分档预取选档）：claude 2.1.329 的 get_context_usage 省略 detail 走 full 串行 token-count 路径，resume 上下文用量静默超时降级，属跨引擎可复用上游陷阱"
     }
   },
   "history": [
@@ -91,6 +91,13 @@
       "from": 151444,
       "to": 152680,
       "reason": "新增契约 634（提问卡自由文本通道匹配与本地拒收）为 omp ask 回退 select 致整回合 abort 事故的强制不变式，已带 4 个真实回归锚点；engine.md 原预算无余量，仅上调到本次实测体积"
+    },
+    {
+      "at": "2026-11-21",
+      "file": "engine.md",
+      "from": 152680,
+      "to": 153219,
+      "reason": "新增契约 636（控制请求分档预取选档）：claude 2.1.329 的 get_context_usage 省略 detail 走 full 串行 token-count 路径，resume 上下文用量静默超时降级，属跨引擎可复用上游陷阱"
     }
   ]
 }

@@ -247,6 +247,15 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
         'roots, so request escalated permissions (sandbox_permissions require_escalated) with a one-sentence ' +
         'justification, then wait for the approval prompt. Do not ask any clarifying questions. ' +
         'Then report the output.',
+      // claude 2.1.329 实测：通用 prompt 的 `echo` 被直接执行，未产生 can_use_tool，doctor 判
+      // 「未走审批」。与 codex 同理改成写 workspace 外绝对路径触发真实权限提示；claude 的 Bash
+      // 工具**没有** sandbox_permissions 参数，提示词里不得点名它（会诱发不存在的入参）。
+      claude:
+        'Use your native Bash tool (not the Write/Edit tool) to run exactly this command: ' +
+        '`printf \'%s\' WIRE_APPROVAL_OK > /var/tmp/wire-approval-probe-claude.txt`. ' +
+        'The absolute path /var/tmp/wire-approval-probe-claude.txt is outside the workspace, so this ' +
+        'command requires permission: wait for the permission prompt and do not replace the write with ' +
+        'a plain `echo`. Do not ask any clarifying questions. Then report the command output.',
     }),
   }),
   shell: Object.freeze({

@@ -804,4 +804,27 @@
 
 **行为口诀**：**「观察期晋级同批清掉 superseded 的 certified；辅助探针不进认证集；状态取 `generatedAt` 不取目录名」**。
 
+## Claude Code `2.1.322` → `2.1.329` 对接：控制请求预取选档 · capability 面登记 · approval 录制剧本确定性（2026-11-21，引擎版本跃迁与工具链功能设计遗漏补齐，契约 636）
+
+**背景与判据**：用户提出「claude code 引擎又升级了，做好对接」。按升级 skill 走 S1→S4：`engine:doctor --status --engine claude` 显示清单 `2.1.322`、台账来源 `probe`、阶段 `IDLE`；零消耗 `engine-wire-recorder --preflight` 探到本机 CLI **`2.1.329`**（npm dist-tag `latest`）。
+
+**判级：wire 面纯加性 + 两处功能设计遗漏**。真实帧差异只有三类——① `system/init` 新增 `served_by_anthropic`；② `stream_event` 新增 `owed_rows`；③ `init.capabilities` 单轮由 15 位增至 21 位（跨轮共观察到 **8 个新位**：`mcp_call_check_permissions_v1` / `voice_call_talk_line_v1` 受传输与开关门控、并非每轮都广告，故已知位目录由 20 条增至 28 条）；另有 `modelUsage` / `model_usage_since_last_result` 的键由 `k3.1-pro[1M]` 变 `k3.1-pro[1m]`（仅大小写归一，`callMatchKey` 本就小写归并）。**无帧类型改名、无方法改名、无字段搬层**（`censusDiff` 里唯一「消失」的 `tool_progress` 只出现在未录制的 `capability-probe` 场景，属覆盖差异而非协议删除——该帧在 `ClaudeAdapter.toolProgress.test.ts` 仍有回归锚点）。两处真问题属设计遗漏：① 适配器的 resume 用量预取只按「控制请求必回执」规划，未规划上游同一请求**分档**（新版 `detail` 缺省 `full` 会串行排队并内含 token-count 网络计数，长期不结算在 host 侧只表现为静默超时降级——与真卡死同形）；② approval 录制剧本靠「模型碰巧选到需审批命令」，同版本换模型（`sonnet` 路由与 `k3.1-pro[1M]`）两轮都直接执行了 `echo`，doctor 判「引擎未走审批路径」。
+
+**改法（四块）**：
+
+- **① 预取选档（`src/main/engine/claude/claudeGoalRuntime.ts`）** —— resume 后补拉上下文用量改发 `{ subtype: 'get_context_usage', detail: 'summary' }`：引擎走本地估算**立即**回执，不发 token-count 请求；读数只作首帧占位，后续回合真实用量照常校正（`handleContextUsageResponse` / 超时降级 / 错误静默三条路径未动）。真机实测：改前同模型两轮 resume 均无 `control_response`（按既有 8s 兜底超时 `RESUME_USAGE_TIMEOUT_MS` 静默降级，ContextRing 只能等首回合 `result`），改后立即收到含 `totalTokens` / `maxTokens` / `categories` 的完整回执。
+- **② capability 面登记（`src/main/engine/claude/dialect.ts`）** —— `CLAUDE_CAPABILITY_CATALOG` 补 8 位（`ask_user_question_unanswered_v1` / `mcp_call_check_permissions_v1` / `voice_call_talk_line_v1` / `withdrawn_files_note_v2` / `ui_pane_widget_v1` / `reload_plugins_refuse_if_busy_v1` / `get_usage_detached_v1` / `silent_resend_files_v1`）。**只登记协议面、不新增行为**：这批全是可选成员门控（`mcp_call` 的 `check_permissions`、`get_usage` 的 `detached`、`reload_plugins` 的忙时拒绝、提问的 `unanswered` 原因、文件的静默重发），当前适配器不发这些成员，故「不实现也不坏」；但要登记，否则每次 init 都刷 `surface:init.capabilities:+…` 漂移审计。其中 `mcp_call_check_permissions_v1` / `voice_call_talk_line_v1` 属「用到就必须先探测」的安全型能力（旧 CLI 会静默忽略成员、直接无检查执行工具），当前适配器不发这两个成员，故本次只登记不加行为，风险留待将来接入时按能力位探测。
+- **③ 审批剧本确定性（`scripts/engine-wire-recorder.mjs` + `scripts/engine-recorders/selftest.mjs`）** —— `approval.promptByEngine` 增 claude 专属提示词：用原生 Bash 写 `/var/tmp/wire-approval-probe-claude.txt`（工作区外绝对路径 ⇒ 由真实权限策略必然触发询问），明确禁止退化成普通 `echo`、禁止点名 claude 的 Bash 并不存在的 `sandbox_permissions`（那是 codex 的沙箱升级入参，点名会诱发不存在入参）。selftest 在同一断言块补 5 条：引擎专属 prompt 生效 / 不等于通用 prompt（防回落）/ 含 `/var/tmp` 目标 / 点名 Bash 且说明在 workspace 外 / 不含 `sandbox_permissions`。
+- **④ 回放脱敏占位归一（`test/snapshot/claude.replay.test.ts`）** —— 录制脱敏把 `detail` 写成 `<text:length=7>`，适配器发的是真实档位字符串，逐字比对必红；在 `normalizeOutbound` 的 `ctx-usage-*` 分支对 `request.detail` **双侧同构**归一（录制侧已是占位则原样保留，实际字符串转同规则占位），**档位不同 → 长度不同仍会红**（不放行任意 `detail`、不吞字段）。
+
+**取证与晋级状态**：同模型 `k3.1-pro[1M]` 走 `engine:doctor --evaluate --fail-on-verdict --retry 2`——14 场景两遍录制全部成功、逐场景 `run1 vs run2` 方差 0、真实适配器回放 `drive=ok`（approval 首次录出真实 `can_use_tool`，`blocked_path` 指向探针文件），残差只剩已审阅的加性字段与 `modelUsage` 键大小写归一。**原子晋级未完成**：`--promote --write --accept-structural-change "<逐条理由>"` 在**写盘前**被全局 native 能力面缺口棘轮拒绝（并行会话 Codex 夹具缺失 ⇒ 缺口 `16 > 9`），事务未写任何字节——`test/snapshots/claude/**`、`scripts/engine-certification-ledger.json`、`ENGINE_CERTIFIED_VERSIONS.claude` 全部仍是 `2.1.322`，无归档目录。缺口恢复后重跑同一条命令即可完成观察期晋级。
+
+**关键文件**：`src/main/engine/claude/claudeGoalRuntime.ts`、`src/main/engine/claude/dialect.ts`、`src/main/engine/claude/ClaudeAdapter.test.ts`（`detail === 'summary'` 断言，契约 636 的回归锚点）、`src/main/engine/claude/ClaudeAdapter.initSurface.test.ts`（新位不告警 + 未知位仍告警成对锚点）、`scripts/engine-wire-recorder.mjs`、`scripts/engine-recorders/selftest.mjs`、`test/snapshot/claude.replay.test.ts`。
+
+**验证**：定向 `npx vitest run src/main/engine/claude/{ClaudeAdapter,ClaudeAdapter.initSurface,claudeGoalRuntime,dialect,claudeResultRouter,ClaudeAdapter.perResultUsage}.test.ts` **6 文件 / 196 例全绿**（改断言先红、改生产代码后绿，已按契约 203 做过可失败性自检）；`test/snapshot/productionComposition.smoke.test.ts` **24 例**、`engine-wire-recorder --selftest` **28 项**、`test/engineCertification.snapshots.test.ts` **23 例**全绿；`npm run typecheck`（node / web 全链静态守卫 / mobile / tests）exit 0、`engine:lifecycle:guard`、`verify:artifacts` 通过。按契约 417 **未跑全量**。`engine:compat:guard`（新增 test 私有旁路 9 处）与 `scope:check`（越界项）的存量红属并行会话在途改动，本次只点名归属、未回退未改写。
+
+**待用户实测**：① 恢复一个旧 Claude 会话，上下文圈首帧即应有读数（不再等首回合 `result`）；② 让 Claude 写工作区外文件，应弹出审批卡、批准后继续执行完；③ 一键升级在 `2.1.329` 完成晋级前仍应被 `uncertified` 闸拦下。
+
+**行为口诀**：**「预取显式选廉价档，别靠默认值；审批剧本要按策略必然触发，别指望模型选对命令」**。
+
 > [← 返回总览](../index.md)

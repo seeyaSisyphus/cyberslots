@@ -1,9 +1,9 @@
 /**
- * ClaudeAdapter 2.1.311 init 运行时面 + ToolSearch/tool_reference 回归。
+ * ClaudeAdapter 2.1.311 / 2.1.329 init 运行时面 + ToolSearch/tool_reference 回归。
  *
  * 覆盖：
  *  ① `init.tools` 出现 ToolSearch/DeferredToolPlaceholder、`init.capabilities` 出现
- *     2.1.311 新增能力位时**不得**再打 `surface:` 漂移审计；
+ *     2.1.311 与 2.1.329 新增能力位时**不得**再打 `surface:` 漂移审计；
  *  ② ToolSearch 的 `tool_reference` 结果块必须被归一成可读文本（工具名），
  *     否则通用卡只剩文字前缀、用户看不到加载了哪些工具。
  *
@@ -49,6 +49,21 @@ function makeAdapter(opts: Partial<ClaudeAdapterOptions> = {}): Harness {
 
 const line = (ev: Json): string => JSON.stringify(ev);
 
+/** Claude Code 2.1.329 `system/init.capabilities` 相比 2.1.311 新增的 8 个能力位。 */
+const CLAUDE_2_1_329_NEW_CAPABILITIES = [
+  'ask_user_question_unanswered_v1',
+  'mcp_call_check_permissions_v1',
+  'voice_call_talk_line_v1',
+  'withdrawn_files_note_v2',
+  'ui_pane_widget_v1',
+  'reload_plugins_refuse_if_busy_v1',
+  'get_usage_detached_v1',
+  'silent_resend_files_v1',
+] as const;
+
+const recordedDetails = (): string[] =>
+  vi.mocked(compatAudit.record).mock.calls.map((c) => String(c[2]));
+
 beforeEach(() => {
   vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
 });
@@ -60,7 +75,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-describe('ClaudeAdapter 2.1.311 init 运行时面', () => {
+describe('ClaudeAdapter 2.1.311 / 2.1.329 init 运行时面', () => {
   it('ToolSearch / DeferredToolPlaceholder 与 2.1.311 新能力位不再触发 surface 漂移', async () => {
     const as = makeAdapter();
     await as.startTurn();
@@ -79,7 +94,33 @@ describe('ClaudeAdapter 2.1.311 init 运行时面', () => {
       ],
       slash_commands: ['goal'],
     }));
-    const details = vi.mocked(compatAudit.record).mock.calls.map((c) => String(c[2]));
+    const details = recordedDetails();
+    expect(details.filter((d) => d.startsWith('surface:'))).toEqual([]);
+  });
+
+  it('2.1.329 真实 init 的新增能力位已登记，8 条 surface 漂移全部消失', async () => {
+    const as = makeAdapter();
+    await as.startTurn();
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'init',
+      session_id: 's-init-2-1-329',
+      cwd: '.',
+      permissionMode: 'default',
+      tools: ['Bash', 'ToolSearch', 'DeferredToolPlaceholder'],
+      capabilities: [
+        'msg_lifecycle_v1',
+        'interrupt_requeue_taken_v1',
+        'lifecycle_wakeup_source_v1',
+        'mcp_call_result_not_for_model_v1',
+        'ui_surface_v1',
+        ...CLAUDE_2_1_329_NEW_CAPABILITIES,
+      ],
+    }));
+    const details = recordedDetails();
+    for (const cap of CLAUDE_2_1_329_NEW_CAPABILITIES) {
+      expect(details).not.toContain(`surface:init.capabilities:+${cap}`);
+    }
     expect(details.filter((d) => d.startsWith('surface:'))).toEqual([]);
   });
 
@@ -129,7 +170,23 @@ describe('ClaudeAdapter 2.1.311 init 运行时面', () => {
       tools: ['Bash', 'FutureToolX'],
       capabilities: ['msg_lifecycle_v1'],
     }));
-    const details = vi.mocked(compatAudit.record).mock.calls.map((c) => String(c[2]));
+    const details = recordedDetails();
     expect(details).toContain('surface:init.tools:+FutureToolX');
+  });
+
+  it('反向对照：真正未知的能力位仍会留下 surface 审计', async () => {
+    const as = makeAdapter();
+    await as.startTurn();
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'init',
+      session_id: 's-init-unknown-cap',
+      cwd: '.',
+      permissionMode: 'default',
+      tools: ['Bash'],
+      capabilities: ['msg_lifecycle_v1', 'future_capability_v9'],
+    }));
+    const details = recordedDetails();
+    expect(details).toContain('surface:init.capabilities:+future_capability_v9');
   });
 });

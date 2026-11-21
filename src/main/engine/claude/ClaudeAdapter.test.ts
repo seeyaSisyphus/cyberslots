@@ -3501,6 +3501,8 @@ describe('ClaudeAdapter resume 补拉上下文用量（get_context_usage）', ()
     expect(req).toBeTruthy();
     const requestId = String(req!.request_id);
     expect(requestId.startsWith('ctx-usage-')).toBe(true);
+    // detail:'summary' 走引擎本地即时估算（不发 token-count 请求），resume 预取不被串行 API 长时间挂起。
+    expect((req!.request as Json).detail).toBe('summary');
     // success 回执：used=totalTokens、size=maxTokens（与引擎 percentage 同对值），
     // 引擎新鲜帧绝不标 origin（resume-seed 是 SessionManager 种子兜底专属）。
     as.handleLine(line({

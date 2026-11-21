@@ -837,6 +837,32 @@ export async function runSelftest(options = {}) {
           'codex approval prompt 必须要求写 workspace 外绝对路径并申请 escalate（否则沙箱正常时无审批）',
         );
       }
+      // claude 2.1.329 实测：通用 prompt 的 `echo` 被直接执行、不产生 can_use_tool，doctor 判
+      // 「未走审批」。与 codex 同理改成写 workspace 外绝对路径；claude 的 Bash 没有
+      // sandbox_permissions 参数，提示词里禁止出现它。
+      {
+        const claudeApproval = parseArgs(['--engine', 'claude', '--scenario', 'approval']).prompt;
+        assert(
+          claudeApproval === SCENARIO_DEFINITIONS.approval.promptByEngine.claude,
+          'claude approval 应使用引擎专属 prompt（回落到通用 echo 时不会触发审批）',
+        );
+        assert(
+          claudeApproval !== SCENARIO_DEFINITIONS.approval.prompt,
+          'claude approval prompt 不得回落通用 echo prompt',
+        );
+        assert(
+          /\/var\/tmp\/wire-approval-probe-claude\.txt/.test(claudeApproval),
+          'claude approval prompt 必须写 /var/tmp 下 workspace 外的绝对路径（否则会像 echo 一样直接执行）',
+        );
+        assert(
+          /Bash/.test(claudeApproval) && /outside the workspace/.test(claudeApproval),
+          'claude approval prompt 必须点名 native Bash 并说明目标路径在 workspace 外',
+        );
+        assert(
+          !/sandbox_permissions/.test(claudeApproval),
+          'claude approval prompt 不得发明 claude 不支持的 sandbox_permissions 参数',
+        );
+      }
       const custom = parseArgs(['--engine', 'omp', '--scenario', 'edit', '--prompt', 'CUSTOM']);
       assert(custom.prompt === 'CUSTOM', '--prompt 未覆盖默认');
       // --prompt-file：大提示词（compact 实验要 ~10 万 token 历史）走文件，绕开 argv 上限。

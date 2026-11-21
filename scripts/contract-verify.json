@@ -2671,6 +2671,15 @@
         "src/renderer/src/components/ExecTranscriptModalHost.tsx",
         "mobile/src/components/TurnParts.tsx"
       ]
+    },
+    "636": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/claude/ClaudeAdapter.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/claude/claudeGoalRuntime.ts"
+      ]
     }
   }
 }

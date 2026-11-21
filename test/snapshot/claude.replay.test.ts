@@ -1120,6 +1120,21 @@ function normalizeOutbound(frames: readonly Json[], cwd: string, compactCommand 
       }
       // resume 场景：续接后适配器主动问上下文用量（`ctx-usage-<随机>`），同样是随机 id。
       if (typeof normalized.request_id === 'string' && normalized.request_id.startsWith('ctx-usage-')) {
+        // detail 在录制里被脱敏成 `<text:length=N>`，适配器发的是真实档位（summary/full）：
+        // 按同一占位规则双侧同构归一（录制侧已占位则保持；档位不同 → 长度不同仍会红）。
+        const detail = asString(request?.detail);
+        if (request !== undefined && detail !== undefined) {
+          return {
+            ...normalized,
+            request_id: '<ctxUsageId>',
+            request: {
+              ...request,
+              detail: /^<text:length=\d+>$/.test(detail)
+                ? detail
+                : `<text:length=${detail.length}>`,
+            },
+          };
+        }
         return { ...normalized, request_id: '<ctxUsageId>' };
       }
     }

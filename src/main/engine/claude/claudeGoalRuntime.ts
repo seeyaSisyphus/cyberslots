@@ -336,7 +336,9 @@ export class ClaudeGoalRuntime {
     }, RESUME_USAGE_TIMEOUT_MS);
     timer.unref?.();
     this.resumeUsageRequest = { requestId, timer };
-    this.host.send({ type: 'control_request', request_id: requestId, request: { subtype: 'get_context_usage' } });
+    // detail:'summary' 仅用于 resume 的即时预取：引擎走本地估算立即回执，不串行调 token-count API
+    // （默认 detail:'full' 会长时间 pending）。数值只作首帧占位，后续回合真实用量照常校正。
+    this.host.send({ type: 'control_request', request_id: requestId, request: { subtype: 'get_context_usage', detail: 'summary' } });
   }
 
   handleContextUsageResponse(
