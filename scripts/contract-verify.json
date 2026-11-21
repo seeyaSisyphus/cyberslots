@@ -2768,6 +2768,23 @@
         "src/shared/taskCardViewModel.ts",
         "mobile/src/components/TurnParts.tsx"
       ]
+    },
+    "643": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/xagent/XAgentService.test.ts",
+        "src/main/engine/SessionManager.xagentSeams.test.ts",
+        "src/main/usage/derivedCostRollup.test.ts"
+      ],
+      "owner": [
+        "src/main/xagent/XAgentService.ts",
+        "src/main/xagent/ChildRunner.ts",
+        "src/main/xagent/XAgentTaskStore.ts",
+        "src/main/xagent/sessionPortImpl.ts",
+        "src/shared/xagent.ts",
+        "src/shared/xagentStateMachine.ts",
+        "src/main/usage/derivedCostRollup.ts"
+      ]
     }
   }
 }

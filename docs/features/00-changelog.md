@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-21 追加（XAgent 断点续跑与原代理再派发 —— `agent_resume` / `agent_retask` 七工具 · 重启中断沿用原 taskId/子会话 · 终态保留与父关闭/保留期清理 · 多代用量压缩守恒与快照单调，详见 [index.md](index.md) 与 [04-features/04-353-cross-engine-subagent-mcp.md](04-features/04-353-cross-engine-subagent-mcp.md) §15 · 契约 643）**：用户先问「各个 xagent，能在意外中断后提供让 agent 调用使得断点继续的功能吗」，随后追加「再加一个给原有 agent 继续派发新任务的？」。判据：**新增能力 / 功能设计补齐**，补的是原五工具面缺失的重启续跑与原 Agent 复用入口。
+> - **① `agent_resume`** —— 只接受重启中断且未被取代、父会话未关闭的任务；保留原 `taskId`，优先复用原子会话并沿用原生 `engineSessionId`，丢失时显式 `restarted_with_handover`；重复调用幂等。
+> - **② `agent_retask`** —— 只接受终态源任务，生成新 `taskId` 与新卡，旧结果不改写；源任务标记 `supersededByTaskId` 后禁止 resume，同一子会话已有活动任务时返回 `agent_busy`；复用前等待源 release 并同步模型、思考档、权限。
+> - **③ 生命周期与清理** —— 正常完成/取消/超时只关闭运行时并保留子会话，运行中退出保留现场；父关闭或保留期才删除。父关闭先写 `parentClosedAt`；retask 创建即绑定 `childSessionId`；prune 把祖先用量折叠进后代并清悬空 supersede，共享子会话仍被引用时不删。
+> - **④ 用量与可靠性** —— 会话级 live 累计退出 XAgent 归并，仅活动/最新任务读取实时快照，祖先、handover、压缩历史独立；token/费用不降级，终态快照 5 秒缓存；close 等待上限 5 秒，投影/通知异常不阻断 waiter、Auto-Return 与运行时释放。
+> - **⑤ 验证** —— 定向 **15 文件 / 120 例全绿**；真实 SessionManager seam 确认原生 `resumed: true`；`typecheck:node` / `:mobile` / `:tests`、架构/复用/边界/改动面门禁通过，23 个文件定向 `oxlint` 0 告警。完整 `typecheck:web` 被并行会话的 Antigravity 生命周期守卫阻断，按契约 417 **未跑全量**。
+> - **行为口诀**：**「续跑保留原任务身份，再派发生成新任务身份；一个子会话同时只有一个活动目标；保留的是上下文，结清的是用量」**。
+>
+> 最后更新：2026-11-21（**XAgent 断点续跑与原代理再派发** —— 七工具、原 taskId 与原生上下文续跑、终态保留 + 父关闭/保留期清理、多代 prune 用量压缩与快照单调、5 秒 close 上限与投影异常隔离；定向 15 文件 120 例全绿，待用户实测）
+
 > 🆕 **2026-11-21 追加（Antigravity 额度耗尽连座收卡 —— 在途子代理 / 工作流按失败结算 + 失败墓碑，详见 [index.md](index.md) 与 [04-features/04-342-antigravity-acp-boundary.md](04-features/04-342-antigravity-acp-boundary.md) §25 · 契约 210/212）**：用户附桌面截图报「agy 的额度不够，subagent 里面也不显示错误，就一直卡在那里，导致整个对话暂停了也不停，都已经归档了，现在那几个 subagent 还在转」。判据：**功能设计遗漏** —— AGY 子代理状态机只有「子会话 `send_message` 完成通知 → 成功收卡」与「显式取消 / 权限重签 / 进程退出 → 取消收卡」两条出口，父回合额度失败走 `finishTurn('error')` 时既不碰子代理控制器也不碰 workflow 协调器，在途派发就停在一个永不到达的完成通知上；「账号级终态失败必须把在途派生工作同批按失败结算」从未被写成设计。现场取证：5 张卡持久化 `in_progress + background:true`、`content.subagent.ids` 为空、5 份 brain 转录同分钟停更且末尾既无完成通知也无 429、同一 ACP 日志 9 个 executor 429（4 个与父回合错误卡同时、5 个与子代理停更吻合）、父回合 `backgroundPending` 恒 `true` 并连带让手动换号报「A turn or task is active」、归档只改只读位不动 ACP 进程。落地：
 > - **① 统一出口（入口在适配器，口径对齐契约 210/212）** —— `AntigravityAdapter.settleBackgroundWork(status, errorMessage?)` 收口 workflow `cancelAll` → 子代理 `failAll`/`interrupt` → 后台账本 `rollback`/`quietReset` → `bgCommands.clear()`；`cancelBackgroundWork()` 降为它的 `canceled` 分支。
 > - **② 额度失败接线** —— `finishTurn` 在 `error + turnError.quotaExhausted` 时于 `turnDriver.finishTurn` **之前**结算，卡、后台账与 `turn.ended` 同批落地；只认 `quotaExhausted` 标记、不按文案正则，非额度错误不连坐。

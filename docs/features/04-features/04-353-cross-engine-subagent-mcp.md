@@ -1,6 +1,6 @@
 # 4.353 跨引擎子代理（`cyberslots-agents` MCP）—— 一个对话里的 agent 可派单给另一引擎 · 统一实现而非逐引擎对接
 
-> 状态：🟡 待用户实测 · 2026-11-16
+> 状态：🟡 待用户实测 · 2026-11-21
 > 涉及端：主进程领域层（`src/main/xagent/`）+ 共享契约（`src/shared/`）+ 内置 MCP 基础设施（`src/main/infra/`、`src/main/engine/builtinMcp.ts`）+ 消息与折叠投影（`src/shared/turnFold.ts`、`messageFold.ts`、`mcpToolName.ts`）+ 多引擎解码层（Codex / Antigravity / Qoder / Claude / OpenCode / DSH）+ 桌面设置页 + 移动端设置页
 > 影响范围：跨引擎多智能体协同、对话流内联任务卡（TaskCard）、内置 MCP 注入与解码面、子会话派生与审批转发、后台任务 rail、用量/费用归集
 
@@ -34,19 +34,21 @@
 
 ---
 
-## 3. 五个 MCP 工具
+## 3. 七个 MCP 工具
 
 | 工具 | 语义 | 关键行为 |
 | --- | --- | --- |
 | `agent_spawn` | 异步派单，立即返回 `taskId` | `prompt` 必填；可指定 `engine` / `model` / `effort` / `agent`(preset) / `role`(展示标签) / `access`(`shared`\|`worktree`) / `attachments` |
 | `agent_wait` | 阻塞等待终态 | 默认等全部在途任务，`mode:'any'` 等任一；`timeout_sec:0` 退化为纯轮询；单次上限取设置 `waitTimeoutSec`；等待被满足的终态任务标记 `returnedToParent` |
 | `agent_send` | 向运行中的子代理追加/纠偏指令 | 终态、`spawning`、`awaiting_approval` 三态被前置校验拒绝（`checkCanSendToXAgentTask`），走子会话 `steer` 或后续 `prompt` |
-| `agent_cancel` | 取消并释放运行环境 | 终态任务幂等返回 `alreadyTerminal` |
+| `agent_resume` | 重启中断任务的断点续跑 | 只接受 `interruptedByRestart` 且未被取代、父会话未关闭的任务；保留原 `taskId`，优先复用原子会话，丢失时显式 `restarted_with_handover`；重复调用幂等返回 `alreadyActive` |
+| `agent_retask` | 给终态原 Agent 派发新目标 | 生成新 `taskId` 与新任务卡，旧结果不改写；源任务标记 `supersededByTaskId` 后禁止 resume；复用会话时同一 `childSessionId` 只允许一个活动任务，原会话丢失时显式 `retasked_with_handover` |
+| `agent_cancel` | 取消并释放运行环境 | 终态任务幂等返回 `alreadyTerminal`；运行时 close 等待有上限，引擎 dispose 卡住时 MCP 调用仍按上限返回 |
 | `agent_status` | 查单任务 / 不带 `task_id` 列本会话全部任务 + 当前可用引擎与模型 | 清单里嵌「当前可用引擎」摘要，降低模型幻觉 |
 
 `tools/list` 的 description 会带上**实时可用引擎摘要**（`refreshCatalogSummary`，如 `codex(default:gpt-5.1), claude(...)`），避免模型凭空编造引擎名。
 
-工具名归一化统一收在 `@shared/mcpToolName`：剥离 `"Run "` 前缀（如 Antigravity ACP `Run mcp_cyberslots-agents_agent_wait`）、兼容单下划线 `mcp_cyberslots-agents_*`、双下划线 `mcp__*`、点号 `cyberslots-agents.*` 与直连下划线 `cyberslots-agents_*`，新增 `isBuiltinMcpTool` 判定；工具卡呈现（`@shared/toolPresentation`）把 `agent_wait` 归入等待型工具（不挂「执行结果」标签），`@shared/xagentMessageView` 给出 `Delegated / Waited / Messaged / Cancelled / Checked` 统一动词。`agent_wait` 输入 Schema 与 `mcpToolHints` 增加 `timeout_sec <= 120` 推荐，防宿主客户端 MCP 调用超时（~180s）。
+工具名归一化统一收在 `@shared/mcpToolName`：剥离 `"Run "` 前缀（如 Antigravity ACP `Run mcp_cyberslots-agents_agent_wait`）、兼容单下划线 `mcp_cyberslots-agents_*`、双下划线 `mcp__*`、点号 `cyberslots-agents.*` 与直连下划线 `cyberslots-agents_*`，新增 `isBuiltinMcpTool` 判定；工具卡呈现（`@shared/toolPresentation`）把 `agent_wait` 归入等待型工具（不挂「执行结果」标签），`@shared/xagentMessageView` 给出 `Delegated / Waited / Messaged / Resumed / Retasked / Cancelled / Checked` 统一动词。`agent_wait` 输入 Schema 与 `mcpToolHints` 增加 `timeout_sec <= 120` 推荐，防宿主客户端 MCP 调用超时（~180s）。
 
 ---
 
@@ -282,6 +284,41 @@
 - 定向：**24 文件 / 671 例全绿**（XAgent 服务 49、loopback 21、MCP 脚本 13、settings 投影 71、`xagentRpc` 6、远程后台投影、session 协调器、`TurnParts` defer 12、`xagentMessageView` / `xagentReturnPolicy` / `errorDetail` / `turnFold` 等）；Kimi 审核后追加的退避与宿主任务 `error` 两条用例复跑 **3 文件 / 131 例全绿**。
 - 静态：`npm run typecheck` 四段（含 `arch-budget` / `contract-verify` / `hooks-guard` / `ui-guard` / `xagent-boundary` / `verify:artifacts` 守卫链）通过；`agents-md sync` + `check` 通过。按契约 417 **未跑全量**。
 - **待用户实测**：① 派一个产出 20 万字符以上结论的子代理，确认父会话收到的回传、`agent_wait` / `agent_status` 返回、任务卡明细、续跑交接现场全部逐字完整；② `agent_wait` 阻塞等待期间主动断网或取消，确认该任务**没有**被标成已回传，且 Auto-Return 随后补回一份完整结论；③ 让子代理以超大错误失败，手机端「后台任务」不爆帧、点开任务卡仍能取到完整错误全文。
+
+---
+
+## 15. 2026-11-21 新增：XAgent 断点续跑与原代理再派发
+
+用户先问「各个 xagent，能在意外中断后提供让 agent 调用使得断点继续的功能吗」，随后追加「再加一个给原有 agent 继续派发新任务的？」。判据：**新增能力 / 功能设计补齐** —— 原工具面只有 `agent_spawn / agent_wait / agent_send / agent_cancel / agent_status`，既没有应用重启后的任务续跑入口，也没有在旧 Agent 上下文中派发新目标的办法；本轮扩为 7 工具，并由 XAgent 协调层统一覆盖全部目标引擎，不为单个引擎另写恢复逻辑。
+
+### 15.1 工具语义（契约 643）
+
+- **`agent_resume(task_id)`**：只接受 `interruptedByRestart` 的任务；父会话已关闭、任务已被 retask 取代、或同一子会话已有其他活动任务时拒绝。保留原 `taskId` 与任务卡，优先复用原子会话，经现有 `SessionManager.prompt` 懒唤醒并沿用引擎原生 `engineSessionId`；原子会话丢失时走 `restarted_with_handover`，使用原任务书与最近恢复快照新开子会话并显式返回 `degraded: true`。重复调用返回 `alreadyActive`，不重复投递。
+- **`agent_retask(task_id, prompt)`**：只接受终态源任务，生成新 `taskId`、新目标与新任务卡；旧任务的 `resultSummary`、终态与费用不改写。源任务写入 `supersededByTaskId` 后永久禁止 resume；同一 `childSessionId` 已有活动任务时返回 `agent_busy`，要求改用该活动任务的 `agent_send`。原会话存在时复用上下文，丢失时显式 `retasked_with_handover`。
+
+### 15.2 生命周期、清理与复用边界
+
+- **终态与保留期分层**：正常完成、取消、超时只关闭引擎运行时并保留派生子会话；运行中应用退出时保留现场与完整恢复快照；父会话关闭或终态记录超过 14 天（或账本超过 300 条）才真正删除子会话。父关闭先写 `parentClosedAt` 再取消/清理，堵住并发 resume/retask 复活窗口。
+- **复用前等待**：retask 先等待源任务 `releasePromise`（上限 5 秒），再采集当前子会话基线并同步模型、思考档、权限；`close` 本身幂等，MCP handler 不会因引擎 `dispose()` 卡死而无限挂起。取消与保留期清理的 close 等待同样有上限。
+- **取代与 prune 账务**：retask 创建时同步写入 `childSessionId` 与 `supersededByTaskId`，避免同 tick prune 看不到引用；后代仍保留时，prune 把祖先的 `usage` / `costUsd` 与既有 `usageCarriedForward` / `costCarriedForward` 折叠进最近后代，并按依赖顺序处理乱序批次，清除指向已删后继的悬空 `supersededByTaskId`。共享子会话只要仍有账本记录引用就不得删除。
+- **退出持久化**：应用退出期间迟到的 `createDerivedSession` 绑定仍强制 `flushNow()`，重启后不会留下无人引用的子会话。
+
+### 15.3 多代任务用量守恒
+
+- 用量归并改为**任务快照自洽**：`getDerivedSessionIds` 不再返回会话级 live 来源；每个 `childSessionId` 只允许活动任务或 `startedAt` 最新一代读取实时累计快照，祖先读取自身已冻结的任务快照，避免「旧任务回传刷新 `updatedAt` 后抢走当前会话累计」。
+- 任务内拆分为 `usageCarriedForward`、`usageBeforeHandover`、当前段三类独立快照，`snapshotKey` 分别为 `xagent:<id>:carried`、`:before-handover`、`xagent:<id>`，rollup 不会把同一子会话的多代任务误吞。
+- 终态任务也允许重读最新快照，补齐 close 时的后台冲账；token 总量或费用下降时拒绝覆盖，保持单调。终态快照加 5 秒缓存，避免用量面板每次查询都从磁盘加载历史子会话消息。
+- 终态卡片通知、`onTaskTerminal` 与父会话通知分别隔离；任一投影/通知异常都会记录 `child.projection_failed`，但 waiter 结算、Auto-Return 与运行时释放照常执行。
+
+### 15.4 关键文件
+
+`src/main/xagent/{XAgentService,ChildRunner,XAgentTaskStore,ports,sessionPortImpl,projections,resumePrompt}.ts`、`src/shared/{xagent,xagentStateMachine,xagentLogEvents,xagentMessageView,mcpToolName}.ts`、`src/main/usage/derivedCostRollup.ts`、`src/main/engine/mcpToolHints.ts`、`.agents/skills/xagent-diagnostics/scan.mjs`。
+
+### 15.5 验证与待实测
+
+- 定向：**15 文件 / 120 例全绿**，覆盖 8 引擎 resume、retask 复用、handover、终态保留/父关闭清理、乱序多代 prune 压缩、release 超时、终态投递异常、快照重算与不降级、取消上限；真实 `SessionManager` seam 用例日志确认 `resumed: true` 并沿用原 `engineSessionId`。
+- 静态：`typecheck:node`、`typecheck:mobile`、`typecheck:tests`、`arch-budget`、`check-reuse`、`xagent-boundary`、`scope:check` 通过；本批 23 个文件定向 `oxlint` 0 警告 / 0 错误。完整 `typecheck:web` 被并行会话的 `antigravityWorkflowLog.ts` 生命周期守卫阻断，未归因本功能。按契约 417 **未跑全量**。
+- **待用户实测**：① 派一个长 XAgent 后运行中重启应用，让父 Agent 调 `agent_resume`，确认原任务卡恢复、最终结果只回传一次；② 对已完成任务调 `agent_retask`，确认新任务卡沿用原上下文且旧结果与用量不变；③ 连续多代 retask 后等 prune 掉中间任务，确认总用量不变、原 Agent 仍可继续派发；④ 引擎进程卡在 dispose 时点击停止或 retask，确认 MCP 调用按上限返回而非无限挂起。
 
 ---
 
