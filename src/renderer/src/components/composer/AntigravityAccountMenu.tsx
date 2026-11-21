@@ -246,23 +246,28 @@ export function AntigravityAccountSubmenu({
 
   return (
     <div className="w-[340px] max-w-[calc(100vw-32px)] py-0.5">
-      <div className="flex items-center justify-between gap-2 px-2 pb-1">
+      {/* 头行：对称三列（左右 1fr 等宽槽位）→ 标题真正落在浮层水平中线上，返回/刷新两侧镜像。
+          行内所有项锁 24px 行盒（h-6 + leading-6），返回图标再补 1px 光学下移，
+          使「‹」与「返回/Back」墨迹中线、标题、刷新图标共用同一条水平中线。 */}
+      <div className="grid grid-cols-[1fr_minmax(0,auto)_1fr] items-center gap-2 px-2 pb-1">
         <button
           type="button"
           onClick={onBack}
-          className="flex items-center gap-0.5 rounded-lg px-1.5 py-1 text-[11px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          className="flex h-6 min-w-0 items-center justify-self-start gap-0.5 rounded-lg px-1.5 text-[11px] font-medium leading-6 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
         >
-          <ChevronLeft size={13} />
-          <span>{t('antigravitySessionSwitchBack')}</span>
+          <ChevronLeft size={13} className="relative top-px shrink-0" />
+          <span className="truncate">{t('antigravitySessionSwitchBack')}</span>
         </button>
-        <span className="truncate text-[12px] font-semibold text-ink">{t('antigravitySessionSwitchTitle')}</span>
+        <span className="min-w-0 truncate text-center text-[12px] font-semibold leading-6 text-ink">
+          {t('antigravitySessionSwitchTitle')}
+        </span>
         <Tip content={t('antigravityRefreshQuotas')} side="bottom">
           <button
             type="button"
             disabled={refreshing || switchingSlot !== undefined}
             aria-label={t('antigravityRefreshQuotas')}
             onClick={() => void onRefresh()}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint transition enabled:hover:bg-bg-hover enabled:hover:text-ink disabled:opacity-45"
+            className="flex h-6 w-6 shrink-0 items-center justify-center justify-self-end rounded-md text-ink-faint transition enabled:hover:bg-bg-hover enabled:hover:text-ink disabled:opacity-45"
           >
             {refreshing ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={12} />}
           </button>

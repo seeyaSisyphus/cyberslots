@@ -433,3 +433,40 @@ agy 1.5.12 的模型目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `O
 ### 13.11 行为口诀
 
 **「源槽坐实过就别再问一次；快切只认真实缓存与真实成功回合，报过就扣 60 秒嫌疑；轻并发汇聚热槽，过载或余量薄就分流；发问前先零探测预切，403 一出全池不切」**。
+
+## 14. 2026-11-21 追加：账号子菜单头行水平中线对齐（对称三列 · 24px 行盒 · 图标 1px 光学补偿）
+
+> 2026-11-21 落地。桌面端 `+` →「切换本对话账号」子菜单头行从通用 `flex justify-between` 改为**对称三列**：返回箭头 / 标题 / 刷新按钮共用同一条水平中线，标题真正落在浮层中轴。
+
+### 14.1 判据：呈现层对齐规范缺失（设计遗漏收口，非纯代码 bug）
+
+1. **「居中标题」只是错觉** —— 头行沿用通用 `flex items-center justify-between gap-2`，两侧按钮宽度天然不等（返回按钮 ≈44px、刷新按钮 24px），中间标题只能落在**剩余空间**的中央，被挤离浮层中轴：组件实测偏右 14px（用户截图 ≈8px，窄窗更明显）。
+2. **图标与文字不在同一条墨迹中线** —— 返回按钮原本 `py-1` 包 11px 文字，行盒 16.5px，与 24px 刷新按钮盒心对齐后文字墨迹心比盒心低 ≈0.8px；13px `ChevronLeft` 墨迹自身盒心对称，于是「‹」比「返回/Back」高约 1px（用户截图红线所指）。
+3. **无窄宽省略收口** —— 标题与返回文字都没有 `min-w-0`，极端窄宽缺少省略号兜底。
+
+### 14.2 布局与取值口径（`src/renderer/src/components/composer/AntigravityAccountMenu.tsx`）
+
+- **对称三列**：头行 `grid grid-cols-[1fr_minmax(0,auto)_1fr] items-center gap-2 px-2 pb-1`，返回按钮 `justify-self-start`、刷新按钮 `justify-self-end` —— 两侧 1fr 轨道等宽，中间 `auto` 列因此落在浮层中轴，两枚按钮关于中轴镜像。中列用 `minmax(0,auto)` 而非裸 `auto`，让长标题可在槽位内 `truncate`，不被内容宽度顶破。
+- **统一 24px 行盒**：返回按钮 `h-6`（去掉 `py-1`）+ `leading-6`、标题 `leading-6`、刷新按钮本就 `h-6` —— 三项盒心完全重合，不再靠 `py-1` 堆出 24.5px 的非整数行高。
+- **图标 1px 光学补偿**：`ChevronLeft size={13} className="relative top-px shrink-0"`。11px 文字墨迹心天然低于盒心约 1px，补 1px 后「‹」与「返回/Back」墨迹中线重合；用 `relative` 而非 `transform`，不产生合成层、不触发文字灰阶抗锯齿降级。
+- **窄宽收口**：返回文字与标题均 `min-w-0 truncate`。
+
+### 14.3 边界
+
+- 只动桌面端子菜单头行；账号行、额度芯片、忙碌横幅，以及手机端 `MobileAntigravitySessionSwitch` 的 `SelectSheet` 头（由 `MobileSelect` 自带）均不变。
+- 不改任何排序 / 禁用 / 切号逻辑，纯渲染层几何。
+
+### 14.4 验证
+
+- **像素探针**：按组件真实 DOM / 类名 + 真实编译产物 CSS 复刻，Electron 离屏渲染（dpr=1，Noto Sans CJK SC，中英各一组），按墨迹质心与 bbox 中线测量：改前「‹」比文字高 0.8~1px、标题偏右 14px；改后图标-文字墨迹差 **0.19px**（EN）/ **0.75px**（ZH），返回 / 标题 / 刷新三者墨迹中线 **≤0.5px**，标题水平偏移 **-0.5px**。
+- **定向单测**：`npx vitest run src/renderer/src/components/Composer.addMenuAccount.test.tsx src/renderer/src/components/UsageQuota.antigravity.test.tsx` —— **2 文件 / 13 例全绿**（覆盖入口显隐、Pro 禁选原因、忙碌拦截、切号调用与额度卡渲染）。
+- **静态门禁**：`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0；`npx oxlint` 改动文件 0 warning / 0 error；按契约 417 **未跑全量**。
+
+### 14.5 待用户实测
+
+1. 桌面端 Antigravity 多账号对话 → `+` →「切换本对话账号」：头行 `‹ Back/返回`、标题、右侧刷新按钮共用一条水平中线，标题落在浮层正中（不再偏右）。
+2. 窗口缩窄、浮层宽度贴近 `calc(100vw-32px)` 时，标题以省略号收口，不压到返回按钮。
+
+### 14.6 行为口诀
+
+**「头行三列等宽标题才真居中；图标跟文字对齐看墨迹心，不看盒心」**。

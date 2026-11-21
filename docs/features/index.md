@@ -1,5 +1,15 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-21 追加（AGY 切换账号浮层头行水平中线对齐 —— 对称三列标题真居中 · 统一 24px 行盒 · 返回图标 1px 光学补偿 · 窄宽省略收口，呈现层对齐规范缺失收口，详见 [04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md](04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md) §14 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附 `+` →「切换本对话账号」浮层截图反馈「back 和返回按钮应该是水平中线对齐的」。判据：**呈现层对齐规范缺失（设计遗漏收口，非纯代码 bug）** —— 头行沿用通用 `flex items-center justify-between`，从未为「返回 + 居中标题 + 右侧动作」这一组合规划几何：① 两侧按钮宽度天然不等（返回 ≈44px / 刷新 24px），中间标题被挤离中轴（组件实测偏右 14px，用户截图 ≈8px），「居中标题」只是错觉；② 返回按钮 `py-1` 的 11px 文字行盒（16.5px）与 24px 刷新按钮盒心对齐时，文字墨迹心比盒心低 ≈0.8px，而 13px 箭头按盒心居中 →「‹」比「返回/Back」高约 1px；③ 文案无 `min-w-0`，窄宽下没有省略收口。落地：
+> - **① 对称三列（`src/renderer/src/components/composer/AntigravityAccountMenu.tsx`）** —— 头行改 `grid grid-cols-[1fr_minmax(0,auto)_1fr] items-center`，返回 `justify-self-start`、刷新 `justify-self-end`；两侧 1fr 等宽槽让标题落在浮层中轴、两枚按钮镜像；中列 `minmax(0,auto)` 保长文案可截断。
+> - **② 统一 24px 行盒** —— 返回按钮 `h-6`（去掉 `py-1`）+ `leading-6`，标题 `leading-6`，刷新按钮本就 `h-6`，行内所有项共用同一条水平中线。
+> - **③ 图标 1px 光学补偿** —— 13px 箭头墨迹自身盒心对称，11px 文字墨迹心天然低约 1px；`ChevronLeft` 挂 `relative top-px`，让「‹」与「返回/Back」同墨迹中线（用 `relative` 不用 `transform`，不产合成层、不糊字）。
+> - **④ 窄宽收口** —— 返回文字与标题均 `min-w-0 truncate`，极端窄宽不撑破浮层。
+> - **⑤ 验证** —— 按组件真实 DOM/类名 + 真实编译产物 CSS 走 Electron 离屏像素探针（dpr=1、Noto Sans CJK SC、中英各一组）：改前图标比文字高 0.8~1px、标题偏右 14px；改后图标-文字墨迹差 **0.19px**（EN）/ **0.75px**（ZH），返回/标题/刷新三者墨迹中线 **≤0.5px**，标题水平偏移 **-0.5px**。定向 `npx vitest run src/renderer/src/components/Composer.addMenuAccount.test.tsx src/renderer/src/components/UsageQuota.antigravity.test.tsx` **2 文件 / 13 例全绿**；`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0；`npx oxlint` 该文件 0 error；按契约 417 **未跑全量**。**待用户实测**：`+` →「切换本对话账号」，头行 `‹ Back/返回` 与标题、右侧刷新共用一条水平中线，标题落在浮层正中。
+> - **行为口诀**：**「头行三列等宽标题才真居中；图标跟文字对齐看墨迹心，不看盒心」**。
+>
+> 最后更新：2026-11-21（**AGY 切换账号浮层头行中线对齐** —— 对称三列 · 24px 行盒 · 返回图标 1px 光学补偿 · 窄宽省略收口；离屏像素探针实测图标-文字 0.19px、标题偏移 -0.5px，定向 2 文件 13 例全绿，待用户实测）
+
 > 🆕 **2026-11-21 追加（手机端长按动作胶囊英文文案收短 + 单行保护 —— 英文压成单词级 `Copy` / `Revert` · label `whitespace-nowrap` · 回退确认抽屉「原提问」标签拆独立键，功能设计遗漏收口，详见 [04-features/04-19-undo-to-prompt.md](04-features/04-19-undo-to-prompt.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附手机实拍截图（英文界面长按自己发的提问）问「英文版手机端消息长按，就叫 copy 和 revert 就行了吧，不然放不下？」。判据：**功能设计遗漏** —— 长按浮层胶囊（`PromptActionMenu`）宽度写死 `210px`、高 `40px`，双按钮各占约 `93.5px`，扣掉 13px 图标与 6px 间距后每侧文字区只剩约 `74.5px`；该预算只按中文「复制提问 / 回退到此处」量体裁衣，英文 `Copy Prompt`（约 74.5px，正好触线）与 `Revert to here`（约 93.5px）双双超预算 → 折成两行（38px）顶破 40px 胶囊。同步暴露两处配套缺口：label 没有单行约束；回退确认抽屉（`UndoSheet`）顶部原提问标签是借用动作键 `copyQuestion` 充当名词标签。落地：
 > - **① 英文收成单词级动作名（`mobile/src/i18n/en.ts`）** —— `copyQuestion` / `undoToHere` 改为 `Copy` / `Revert`；中文「复制提问 / 回退到此处」逐字不动。
 > - **② label 单行硬约束（`mobile/src/components/PromptActionMenu.tsx`）** —— 两处文案 span 加 `whitespace-nowrap`，固定宽胶囊内永不折行，后续新增语言同样受此护栏。
