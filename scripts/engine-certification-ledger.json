@@ -531,7 +531,7 @@
         "filesSha256": "392a2395b7e7cbfb555b13822145e01b182fff21d67081f662db6cbae3816c57"
       },
       "rollbackCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -667,6 +667,78 @@
         "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
         "dirty": true,
         "filesSha256": "87dfa7cfa7d4971ca0153b272765f6a73abe0eac37d466b2868f9e1e48af113d"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "omp",
+      "version": "19.0.1",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "dbdd3581e594a5e37b0b50966ddc4248c016bb68e9015f1c743c55d5b13c8790",
+      "recordedAt": "2026-11-20T06:36:09.059Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Class-C 终审 omp 19.0.0→19.0.1：协议产物 9/9 文件逐字节相同、未新增或删除任何 wire 帧类型，14 场景真实适配器回放 drive=ok 且 unclassifiedFrames 为空。basic-turn 于 in:rpc:message_update 与 in:rpc:agent_end 新增 $.message.content[].thinking / thinkingSignature / summary 与 $.message.usage.reasoningTokens，是该回合模型实际输出推理块后的可选推理元数据（19.0.0 基线在 background/question 等场景同样携带这些字段，本轮同版本重复录制方差为 0）；subagent 于 in:rpc:subagent_event 与 in:rpc:tool_execution_update 少掉的 $.payload.event.message.content[].thinking、$.partialResult.details.jobs[].widget 与 task 工具 args.tasks[].agent 同属「本次子代理未输出推理块、wait 进度帧更少、模型省略可选 agent 入参」的可选字段缺席（subagent_lifecycle 2/2、subagent_progress 6、task/wait 终态齐全），适配器 agentType 缺省回退 task。其余 approval/background/cancel/compact/edit/question/question-choice-free-text/question-multi/resume/shell/shell-error/steer 仅值面差异（token 数、脱敏文本长度、时间戳），无结构漂移。 (basic-turn:18, subagent:36)",
+        "accepted-review: Class-C 语义终审：background 少一条消息（messages 9→8）且 thinking 与 turn_end 顺序互换；basic-turn thinking.delta 0→44 新增思考块并多一条 thinking 消息；question messages 6→5、shell 与 shell-error 5→6、subagent tool.upsert 30→24 且 transcript 由 2 条降 1 条，全部由「模型本次是否先输出推理块 / 子代理内部工具步数」决定的消息顺序与条数抖动（契约 598 认定的非不变量时序），卡片种类未减（ask_user / tool_call / subagent / turn_end 均在），逐场景比对无缺卡错位；approval/cancel/compact/edit/question-choice-free-text/question-multi/resume/steer 仅 token/用法数值与脱敏长度值差异（VALUE_ONLY），无可感知外观变化。"
+      ],
+      "revision": {
+        "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
+        "dirty": true,
+        "filesSha256": "6214098216dd25a49166a423b7be9af501d37acea35af1f8a636c2e80a2968dd"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "omp",
+      "version": "19.0.1",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "dbdd3581e594a5e37b0b50966ddc4248c016bb68e9015f1c743c55d5b13c8790",
+      "recordedAt": "2026-11-20T06:36:09.059Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Class-C 终审 omp 19.0.0→19.0.1：协议产物 9/9 文件逐字节相同、未新增或删除任何 wire 帧类型，14 场景真实适配器回放 drive=ok 且 unclassifiedFrames 为空。basic-turn 于 in:rpc:message_update 与 in:rpc:agent_end 新增 $.message.content[].thinking / thinkingSignature / summary 与 $.message.usage.reasoningTokens，是该回合模型实际输出推理块后的可选推理元数据（19.0.0 基线在 background/question 等场景同样携带这些字段，本轮同版本重复录制方差为 0）；subagent 于 in:rpc:subagent_event 与 in:rpc:tool_execution_update 少掉的 $.payload.event.message.content[].thinking、$.partialResult.details.jobs[].widget 与 task 工具 args.tasks[].agent 同属「本次子代理未输出推理块、wait 进度帧更少、模型省略可选 agent 入参」的可选字段缺席（subagent_lifecycle 2/2、subagent_progress 6、task/wait 终态齐全），适配器 agentType 缺省回退 task。其余 approval/background/cancel/compact/edit/question/question-choice-free-text/question-multi/resume/shell/shell-error/steer 仅值面差异（token 数、脱敏文本长度、时间戳），无结构漂移。",
+        "accepted-review: Class-C 语义终审：background 少一条消息（messages 9→8）且 thinking 与 turn_end 顺序互换；basic-turn thinking.delta 0→44 新增思考块并多一条 thinking 消息；question messages 6→5、shell 与 shell-error 5→6、subagent tool.upsert 30→24 且 transcript 由 2 条降 1 条，全部由「模型本次是否先输出推理块 / 子代理内部工具步数」决定的消息顺序与条数抖动（契约 598 认定的非不变量时序），卡片种类未减（ask_user / tool_call / subagent / turn_end 均在），逐场景比对无缺卡错位；approval/cancel/compact/edit/question-choice-free-text/question-multi/resume/steer 仅 token/用法数值与脱敏长度值差异（VALUE_ONLY），无可感知外观变化。"
+      ],
+      "revision": {
+        "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
+        "dirty": true,
+        "filesSha256": "83fc75cafdeb27bf8d45faebd1d82f70cc5245957a86dcdb47e158a635c99aa1"
       },
       "rollbackCompatible": false,
       "evidenceStatus": "live",
