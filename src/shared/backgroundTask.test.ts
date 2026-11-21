@@ -7,6 +7,7 @@ import {
   isGenericBackgroundTask,
   isTerminalBackgroundTaskStatus,
   projectBackgroundActivity,
+  shouldDeferTurnCompletion,
   visibleBackgroundTasks,
   type BackgroundTaskStatus,
   type BackgroundTaskView,
@@ -222,5 +223,63 @@ describe('projectBackgroundActivity', () => {
       anyActive: true,
       blocksTurnCompletion: true,
     });
+  });
+
+  it('shouldDeferTurnCompletion：仅在真实等待后台任务/宿主任务/待自动回传时延后完成态', () => {
+    expect(shouldDeferTurnCompletion({ stopReason: 'end_turn', backgroundPending: true })).toBe(true);
+    expect(
+      shouldDeferTurnCompletion({
+        stopReason: 'end_turn',
+        backgroundPending: false,
+        tasks: [task({ id: 'x1', kind: 'subagent', status: 'running', owner: 'host', source: 'derived' })],
+      }),
+    ).toBe(true);
+    expect(
+      shouldDeferTurnCompletion({
+        stopReason: 'end_turn',
+        backgroundPending: false,
+        hasPendingDerivedContinuation: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldDeferTurnCompletion({
+        stopReason: 'end_turn',
+        backgroundPending: false,
+        tasks: [task({ id: 'm1', kind: 'monitor', status: 'running' })],
+      }),
+    ).toBe(false);
+    expect(
+      shouldDeferTurnCompletion({
+        stopReason: 'cancelled',
+        userStopped: true,
+        tasks: [task({ id: 'x1', kind: 'subagent', status: 'running', owner: 'host', source: 'derived' })],
+      }),
+    ).toBe(false);
+    // 即便引擎仍带 backgroundPending=true，用户中止/出错/cancelled/interrupted 也不得延后完成
+    expect(
+      shouldDeferTurnCompletion({
+        stopReason: 'end_turn',
+        userStopped: true,
+        backgroundPending: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldDeferTurnCompletion({
+        stopReason: 'error',
+        backgroundPending: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldDeferTurnCompletion({
+        stopReason: 'cancelled',
+        backgroundPending: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldDeferTurnCompletion({
+        stopReason: 'interrupted',
+        backgroundPending: true,
+      }),
+    ).toBe(false);
   });
 });

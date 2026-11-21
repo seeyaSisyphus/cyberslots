@@ -21,6 +21,7 @@ export class SessionDerivedRegistry {
   readonly derivedSessionResolvers = new Map<string, (parentSessionId: string) => string[]>();
   readonly derivedUsageResolvers = new Map<string, (parentSessionId: string) => DerivedUsageSnapshot[]>();
   readonly derivedActiveResolvers = new Map<string, (parentSessionId: string) => boolean>();
+  readonly derivedContinuationResolvers = new Map<string, (parentSessionId: string) => boolean>();
   readonly derivedFamilyResolvers = new Map<string, () => SessionFamilyNode[]>();
 
   registerDerivedSessionsResolver(kind: string, resolver: (parentSessionId: string) => string[]): () => void {
@@ -44,6 +45,13 @@ export class SessionDerivedRegistry {
     this.derivedActiveResolvers.set(kind, resolver);
     return () => {
       if (this.derivedActiveResolvers.get(kind) === resolver) this.derivedActiveResolvers.delete(kind);
+    };
+  }
+
+  registerDerivedContinuationResolver(kind: string, resolver: (parentSessionId: string) => boolean): () => void {
+    this.derivedContinuationResolvers.set(kind, resolver);
+    return () => {
+      if (this.derivedContinuationResolvers.get(kind) === resolver) this.derivedContinuationResolvers.delete(kind);
     };
   }
 
@@ -73,6 +81,10 @@ export class SessionDerivedRegistry {
 
   hasActiveDerived(sessionId: string): boolean {
     return [...this.derivedActiveResolvers.values()].some((fn) => fn(sessionId));
+  }
+
+  hasPendingDerivedContinuation(sessionId: string): boolean {
+    return [...this.derivedContinuationResolvers.values()].some((fn) => fn(sessionId));
   }
 
   registerSubagentCancelHandler(

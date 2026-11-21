@@ -141,4 +141,25 @@ describe('手机端后台任务态：收归左侧引擎圆片（方案 1）', ()
     await render(sessionOf('idle'));
     expect(orbit(host)).not.toBeNull();
   });
+
+  it('运行中/后台等待期间即使 session.unread 为真也不亮未读黄点；收口后恢复', async () => {
+    const unreadDot = (): Element | null =>
+      host.querySelector('span.rounded-full[style*="var(--accent)"]');
+
+    await render({ ...sessionOf('idle'), unread: true }, { alive: 1, pending: 0 });
+    expect(orbit(host)).not.toBeNull();
+    expect(unreadDot()).toBeNull();
+
+    await render({ ...sessionOf('running'), unread: true });
+    expect(orbit(host)).not.toBeNull();
+    expect(unreadDot()).toBeNull();
+
+    // 等待用户确认（awaiting）时展示问号徽章，同样不得叠加未读金点
+    await render({ ...sessionOf('awaiting'), unread: true });
+    expect(unreadDot()).toBeNull();
+
+    await render({ ...sessionOf('idle'), unread: true }, { alive: 0, pending: 0 });
+    expect(orbit(host)).toBeNull();
+    expect(unreadDot()).not.toBeNull();
+  });
 });

@@ -2680,6 +2680,21 @@
       "owner": [
         "src/main/engine/claude/claudeGoalRuntime.ts"
       ]
+    },
+    "637": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.deferredUnread.test.ts",
+        "src/shared/backgroundTask.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionEventHandlers.ts",
+        "src/main/engine/session/sessionUsageRuntimeCoordinator.ts",
+        "src/main/engine/session/sessionNotifier.ts",
+        "src/shared/backgroundTask.ts",
+        "src/renderer/src/store/desktopEventProjector.ts",
+        "mobile/src/components/SessionCard.tsx"
+      ]
     }
   }
 }

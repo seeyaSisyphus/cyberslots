@@ -251,6 +251,113 @@ describe('desktopEventProjector', () => {
       vi.useRealTimers();
     }
   });
+
+  it('defers unread and completedAt on turn.ended while backgroundPending or active host tasks are running, and suppresses unread when active session receives session.meta', () => {
+    const markReadSpy = vi.fn(async () => {});
+    const win = window as unknown as { cyberslots: Record<string, unknown> };
+    win.cyberslots.sessionMarkRead = markReadSpy;
+    useChatStore.setState({ activeSessionId: 'other-session' });
+
+    const feed = (env: Partial<EngineEventEnvelope> & Pick<EngineEventEnvelope, 'event'>) => {
+      applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+        sessionId: SID,
+        ts: Date.now(),
+        ...env,
+      });
+    };
+
+    feed({ event: { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true } });
+    expect(useChatStore.getState().sessions[0]?.unread).toBe(false);
+    expect(useChatStore.getState().sessions[0]?.completedAt).toBeUndefined();
+
+    // Subsequent plain turn.ended sets unread=true and stamps completedAt for inactive session.
+    feed({ event: { type: 'turn.ended', turnId: 2, stopReason: 'background', backgroundKind: 'task', backgroundPending: false } });
+    expect(useChatStore.getState().sessions[0]?.unread).toBe(true);
+    expect(useChatStore.getState().sessions[0]?.completedAt).toEqual(expect.any(Number));
+
+    // Active host background task in ui.backgroundTasks also defers unread/completedAt.
+    useChatStore.setState({
+      sessions: [baseSession({ unread: false })],
+      ui: {
+        [SID]: {
+          hydrated: true,
+          messages: [],
+          models: { current: 'm0', available: [] },
+          modes: { current: 'default', available: [], planMode: false },
+          commands: [],
+          lastActivityAt: 0,
+          backgroundTasks: {
+            sessionId: SID,
+            revision: 1,
+            structuralRevision: 1,
+            generation: 1,
+            activeCount: 1,
+            updatedAt: 100,
+            tasks: [
+              {
+                id: 'xagent:t1',
+                engine: 'claude',
+                kind: 'subagent',
+                status: 'running',
+                title: 'worker',
+                updatedAt: 100,
+                cancellable: true,
+                tracking: 'live',
+                source: 'derived',
+                owner: 'host',
+              },
+            ],
+          },
+        },
+      },
+    });
+    feed({ event: { type: 'turn.ended', turnId: 3, stopReason: 'end_turn' } });
+    expect(useChatStore.getState().sessions[0]?.unread).toBe(false);
+    expect(useChatStore.getState().sessions[0]?.completedAt).toBeUndefined();
+
+    // Deferred realization via session.meta keeps unread=false and calls markRead when user is currently viewing the session.
+    useChatStore.setState({ activeSessionId: SID });
+    feed({ event: { type: 'session.meta', patch: { unread: true, completedAt: 9999 } } });
+    expect(useChatStore.getState().sessions[0]?.unread).toBe(false);
+    expect(useChatStore.getState().sessions[0]?.completedAt).toBe(9999);
+    expect(markReadSpy).toHaveBeenCalledWith(SID);
+
+    // Authoritative completionDeferred flag from main keeps unread=false & completedAt cleared even when ui has no active tasks.
+    useChatStore.setState({
+      activeSessionId: 'other-session',
+      sessions: [baseSession({ unread: false })],
+      ui: {
+        ...useChatStore.getState().ui,
+        [SID]: {
+          ...useChatStore.getState().ui[SID]!,
+          backgroundTasks: undefined,
+        },
+      },
+    });
+    feed({
+      event: {
+        type: 'turn.ended',
+        turnId: 4,
+        stopReason: 'end_turn',
+        backgroundPending: false,
+        completionDeferred: true,
+      },
+    });
+    expect(useChatStore.getState().sessions[0]?.unread).toBe(false);
+    expect(useChatStore.getState().sessions[0]?.completedAt).toBeUndefined();
+
+    // User-stopped turn with backgroundPending=true never defers completedAt.
+    feed({
+      event: {
+        type: 'turn.ended',
+        turnId: 5,
+        stopReason: 'cancelled',
+        userStopped: true,
+        backgroundPending: true,
+      },
+    });
+    expect(useChatStore.getState().sessions[0]?.completedAt).toEqual(expect.any(Number));
+  });
 });
 
 describe('coalesceEngineEventEnvelopes metadata preservation', () => {

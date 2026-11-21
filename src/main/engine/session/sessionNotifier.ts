@@ -47,7 +47,7 @@ export function maybeNotify(
     ) {
       return;
     }
-    if (event.backgroundPending === true) return;
+    if (event.backgroundPending === true || host.deferredCompletion.has(meta.id)) return;
     notifyTaskComplete(host, meta);
   } else if (event.type === 'permission.request' && prefs.question) {
     host.notify({

@@ -229,6 +229,10 @@ export type EngineStreamEvent =
        *  挂起窗/注入回合被 interrupt 会按 end_turn/background 收尾）——渲染层
        *  据此扣留等待队列、把回合工具卡标取消，与桌面停止按钮同语义。 */
       userStopped?: boolean;
+      /** 主进程在 `applyTurnEndedEvent` 中根据 `shouldDeferTurnCompletion`（含原生
+       *  backgroundPending、在途非 monitor 任务、宿主 XAgent 与 Auto-Return 待回传）
+       *  打上的权威延迟完成标记，使桌面渲染层无需脱离主进程调度上下文重算。 */
+      completionDeferred?: boolean;
     }
   | {
       type: 'error';

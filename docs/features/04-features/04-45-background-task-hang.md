@@ -269,6 +269,39 @@
 
 > **判据为功能设计遗漏收口**：本模块确立了「回合收尾但引擎后台工作未完结 → 会话未消停」的主进程语义（`turn.ended` 带 `backgroundPending` 时不盖 `completedAt`、不发完成通知，等 `alive + pending` 双归零才结案），但**展示层各面此前未消费这一状态**：看板分桶只认 `completedAt`（有历史完成记录的会话掉进「最近完成」、首轮即派发的会话更从看板消失）、侧栏状态筛选把它当「已完成」、桌面萌宠对这类会话完全失明、手机端标题行另挂 spinner 顶开标题列。收口：判据唯一真源落 `@shared/boardSessions.isBackgroundRunning`（仅 `idle`/`closed` 且计数非零），看板 / 侧栏筛选与折叠星轨 / 萌宠任务列表 / 手机端排序与左侧引擎圆片星轨环全部同源消费；「全部停止」只统计并只中止真实回合（严禁对后台挂起会话调 `cancel`，会留下挂账误杀自动接续回合）。详见 [04-339-dual-end-background-running-lane-and-orbit-parity.md](04-339-dual-end-background-running-lane-and-orbit-parity.md) 与 [00-changelog.md](../00-changelog.md) / [index.md](../index.md) 同日条目。
 
+## 2026-11-21 补充（主线程暂停等待后台任务时不提前兑现完成语义 —— 未读金点 / 完成时间 / 完成通知三件套）
+
+> **判据为功能设计遗漏收口（契约 637）**：本模块早已确立「`turn.ended` 带 `backgroundPending` 时不盖 `completedAt`、不报喜」，但**完成语义只被延迟了一半**：① `unread` 在 `deferredCompletion` 登记前后仍被无条件置真；② 宿主级后台任务（XAgent `owner === 'host'`）与待执行的 Auto-Return 回传不进入延迟判据；③ 桌面渲染层 `desktopEventProjector` 自行重算 `unread`/`completedAt`，与主进程的 deferral 上下文分叉（XAgent 子任务先终态、父回合后收尾时桌面会提前亮未读）；④ 归档 / close / delete 未清理延迟状态与兑现定时器，Path B 可在归档后重新标未读；⑤ 移动端停留在会话页时不回写权威已读，「已收口」与「还在等后台」在同一张卡上同时出现星轨与未读金点。用户以手机端截图（左侧星轨在转 + 右侧「Just now」未读点）提问该场景是否应发完成通知，据此收口。
+
+### 延后判据与主进程兑现（`src/shared/backgroundTask.ts`、`src/main/engine/session/*`）
+
+- **单一真源 `shouldDeferTurnCompletion`**（`@shared/backgroundTask`）：
+  - 显式停止与错误收尾（`userStopped` / `stopReason === 'error' | 'cancelled' | 'interrupted'`）**优先判「不延后」**——否则后台归零后 Path B 会失去中止上下文，误补「已完成」通知与未读红点；
+  - 其余任一生效即延后：引擎显式 `backgroundPending === true`、`backgroundPending !== false` 时仍有阻塞交卷的非 `monitor` 引擎任务、`hostActive > 0`（宿主 XAgent 任务）、`hasActiveDerived`、`hasPendingDerivedContinuation`（Auto-Return 待回传）；
+  - `monitor` 类任务不阻塞完成语义（契约 423 语义保持不变）。
+- **`applyTurnEndedEvent`**（`sessionEventHandlers.ts`）：延后期间 `unread` 恒 `false`、不写 `completedAt`、不发通知；`commandCausality.deferTurnSettlement` 与判据同源排除 `cancelled` / `interrupted`；返回事件按需盖章 `completionDeferred: true`（`@shared/engineEventOwnership`），成为渲染层唯一权威来源。
+- **`sessionNotifier.maybeNotify`**：`event.backgroundPending === true || host.deferredCompletion.has(meta.id)` 一律不发 `taskComplete`。
+- **`SessionUsageRuntimeCoordinator`**（Path B）：非 `monitor` 活跃计数独立跟踪（`lastBgNonMonitorActiveCount`）；计数归零且不在回合中时进入 1.5s 静默窗，兑现前多重守卫（`archived` / `hostActive` / `hasActiveDerived` / `turnOpen` / `running`·`awaiting` 直接返回、`starting` / 适配器刚被使用 / 待回传则重置定时器继续等）；兑现时写 `completedAt`、`unread = true`（`error` / 已归档 / `closedByUser` 抑制，引擎自然退出回报 `status='closed'` 仍兑现）、`persistMetas()`、推 `session.meta` 补丁并发一次 `taskComplete`。
+- **生命周期成对清理**：`setArchived(true)` 调 `clearDeferredCompletion`（清集合 + `clearDeferredRealizeTimers`）；`resetSessionCloseState` 同样清 `deferredRealizeTimers`，装配层统一暴露 `clearDeferredCompletion`（`sessionCoordinatorAssembly.ts`）。
+
+### 宿主派生待回传通道（`sessionDerivedRegistry.ts` / `ReturnScheduler.ts` / `XAgentService.ts`）
+
+- `SessionDerivedRegistry.registerDerivedContinuationResolver(kind, resolver)` / `hasPendingDerivedContinuation(sessionId)`，经 `SessionManager` 暴露；`src/main/index.ts` 以 `xagent.hasPendingAutoReturn` 注册 `'xagent'` 解析器。
+- `ReturnScheduler.hasPendingAutoReturn`：`inAutoDispatch`（正在派发）、`always` 模式下未回传且未超 `MAX_AUTO_RETURN_RETRIES`、父会话未 `closed`（除交接中）、有定时器或有待回传任务即真；`ask` / `off` 模式与「本轮已自动回传」为假——保证常规路径既不永久卡住通知，也不在 1.5s 静默窗抢跑。
+
+### 渲染层与移动端（`desktopEventProjector.ts`、双端 `SessionCard`、`mobile/src/store/interruptedTasks.ts`）
+
+- 桌面 `handleTurnEnded`：显式停止优先 → 否则 `event.completionDeferred === true` 权威优先、缺省回落 `shouldDeferTurnCompletion` 本地快照判据；延后期间不写 `unread`/`completedAt`；`session.meta{unread:true}` 到达且用户正停留该会话时立即 `sessionMarkRead` 并本地保持已读。
+- 未读点互斥：桌面 MissionControl 卡片仅在 `!bgRunning && !live`（`live` 含 `awaiting`）时渲染未读点；移动端 `SessionCard.showUnread` 增补 `!busy && !awaitingInput && !bgRunning && !raceAwaiting`。
+- 移动端 `useSessionReadLedger`：停留期间监测 `unread` 由假转真（且会话未归档）即 `markLocallyRead` + `visitSessionMarkRead`（`session.markRead({ keepInterrupted: true })`），把「停留在当前会话」的权威已读补齐。WebPush 侧维持「配对设备全量推送」现状：主进程不追踪手机端当前路由（锁屏/后台等通知是常态），该差异已在契约 637 中只约束会话未读与本机已读回写。
+
+### 验证与待实测
+
+- kimi XAgent 只读审核提出 **4 High + 2 Medium**（判据顺序、归档未清理、`closed` 笼统抑制、桌面缺待回传信号、移动端权威已读、移动端 `awaiting` 互斥）全部修复并补回归。
+- 定向 **13 文件 / 164 例全绿**；新增 `SessionManager.deferredUnread.test.ts` 9 例（原生挂起两段式、Path B 静默兑现、宿主 XAgent、`userStopped` 叠加 `backgroundPending`、归档清理 + Path B 不复活、`monitor` 不阻塞、`hasPendingAutoReturn` 各分支），`src/shared/backgroundTask.test.ts` 覆盖判据优先级。
+- `npm run typecheck` 的 node / web（含 `hooks-guard` / `ui-guard` / `check-reuse` / `arch-budget` / `contract-verify` / 棘轮守卫等）/ mobile 三段通过；tests 段被并行会话在途的 `scripts/engine-evidence.test.ts` 既有 7 条类型错误阻断（与本次改动零交集）。按契约 417 **未跑全量**。
+- **待用户实测**：① 后台任务在跑时点「停止」，后台归零后不得补弹「任务完成」也不得点亮未读；② XAgent 子任务先完成、Auto-Return 3s 窗口内父回合暂停时，双端卡片不得提前亮未读，待接续回合真正收尾才亮一次；③ 后台静默窗内归档该会话，归档后不得复活未读；④ 手机端停留该会话时后台收口，首页不得残留未读金点；`awaiting` 卡片只显示等待问号不叠未读点。
+
 ## 相关
 
 - §4.3 对话流（完成语义 deferral 与挂起回合处理）

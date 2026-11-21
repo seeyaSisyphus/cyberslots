@@ -8,6 +8,7 @@
  * 并避免与 `chatStore.ts` 形成值级循环依赖。
  */
 
+import { shouldDeferTurnCompletion } from '@shared/backgroundTask';
 import {
   classifyEnvelopeSequence,
   envelopeCursorKey,
@@ -271,16 +272,41 @@ function handleTurnEnded(
   }
   useWebAcceptStore.getState().settleTurn(sessionId, event.turnId);
   host.clearCancelling(set, sessionId);
+  const ui = get().ui[sessionId];
+  const explicitStop =
+    event.userStopped === true ||
+    event.stopReason === 'error' ||
+    event.stopReason === 'cancelled' ||
+    event.stopReason === 'interrupted';
+  const deferCompletion =
+    !explicitStop &&
+    (event.completionDeferred === true ||
+      shouldDeferTurnCompletion({
+        stopReason: event.stopReason,
+        userStopped: event.userStopped,
+        backgroundPending: event.backgroundPending,
+        bgAlive: ui?.bgPending?.alive,
+        bgPending: ui?.bgPending?.pending,
+        tasks: ui?.backgroundTasks?.tasks,
+      }));
   const active = get().activeSessionId === sessionId;
-  if (active) void window.cyberslots.sessionMarkRead(sessionId);
+  const prevMeta = get().sessions.find((m) => m.id === sessionId);
+  if (active && (!deferCompletion || prevMeta?.unread || prevMeta?.interrupted)) {
+    void window.cyberslots.sessionMarkRead(sessionId);
+  }
   const retryInFlight = host.turnErrorRetryInFlight(event.stopReason, get().turnRetry[sessionId]);
-  const unread = retryInFlight ? false : !active;
-  const completedAt = Date.now();
+  const unread = retryInFlight ? false : deferCompletion && event.stopReason !== 'error' ? false : !active;
+  const completedAt = deferCompletion ? undefined : Date.now();
   set((s) => ({
     sessions: host.bumpSessionUpdatedAt(
       s.sessions.map((m) =>
         m.id === sessionId
-          ? { ...m, unread, interrupted: active ? undefined : m.interrupted, completedAt }
+          ? {
+              ...m,
+              unread,
+              interrupted: active ? undefined : m.interrupted,
+              ...(completedAt !== undefined ? { completedAt } : {}),
+            }
           : m,
       ),
       sessionId,
@@ -578,22 +604,28 @@ function processDesktopEnvelope(
       }
       return;
     }
-    case 'session.meta':
-      if ('engine' in event.patch || 'antigravityAccountSlot' in event.patch || event.patch.engineSessionId === '') {
+    case 'session.meta': {
+      let patch = event.patch;
+      if (patch.unread === true && get().activeSessionId === sessionId) {
+        void window.cyberslots.sessionMarkRead(sessionId);
+        patch = { ...patch, unread: false };
+      }
+      if ('engine' in patch || 'antigravityAccountSlot' in patch || patch.engineSessionId === '') {
         bumpSwarmRefreshSeq(sessionId);
         clearSessionSwarmDismiss(set, get, sessionId);
       }
       set((s) => {
-        const sessions = s.sessions.map((m) => (m.id === sessionId ? mergeSessionTitle(m, { ...m, ...event.patch }) : m));
+        const sessions = s.sessions.map((m) => (m.id === sessionId ? mergeSessionTitle(m, { ...m, ...patch }) : m));
         let efforts = s.efforts;
-        if ('effort' in event.patch) {
+        if ('effort' in patch) {
           efforts = { ...s.efforts };
-          if (event.patch.effort) efforts[sessionId] = event.patch.effort;
+          if (patch.effort) efforts[sessionId] = patch.effort;
           else delete efforts[sessionId];
         }
         return { sessions, efforts };
       });
       return;
+    }
     case 'swarm.snapshot':
       if (event.snapshot.status === 'not-initialized') {
         bumpSwarmRefreshSeq(sessionId);

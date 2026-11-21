@@ -172,6 +172,52 @@ export interface BackgroundActivityProjection {
   readonly blocksTurnCompletion: boolean;
 }
 
+export interface TurnCompletionDeferralInput {
+  readonly stopReason?: string;
+  readonly userStopped?: boolean;
+  readonly backgroundPending?: boolean;
+  readonly bgAlive?: number;
+  readonly bgPending?: number;
+  readonly tasks?: readonly {
+    status: BackgroundTaskStatus;
+    kind?: BackgroundTaskView['kind'];
+    owner?: BackgroundTaskView['owner'];
+  }[] | null;
+  readonly hasActiveDerived?: boolean;
+  readonly hasPendingDerivedContinuation?: boolean;
+}
+
+/**
+ * 判断 `turn.ended` 是否属于「主线程暂停等待后台任务」：
+ *   - 若用户明确中止或回合报错/取消收尾，一律视为终态，绝不延后（否则后台归零后
+ *     Path B 会失去中止上下文并误补「已完成」通知与未读红点）；
+ *   - 引擎显式上报 `backgroundPending === true`；或
+ *   - 仍有会阻塞回合交卷的引擎后台任务（`backgroundPending !== false` 防旧快照竞态）、
+ *     活跃宿主派生任务（XAgent）或待执行的后台自动回传。
+ */
+export function shouldDeferTurnCompletion(input: TurnCompletionDeferralInput): boolean {
+  if (
+    input.userStopped === true ||
+    input.stopReason === 'error' ||
+    input.stopReason === 'cancelled' ||
+    input.stopReason === 'interrupted'
+  ) {
+    return false;
+  }
+  if (input.backgroundPending === true) return true;
+  const activity = projectBackgroundActivity({
+    bgAlive: input.bgAlive,
+    bgPending: input.bgPending,
+    tasks: input.tasks,
+  });
+  if (input.backgroundPending !== false && activity.blocksTurnCompletion) return true;
+  return (
+    activity.hostActive > 0 ||
+    input.hasActiveDerived === true ||
+    input.hasPendingDerivedContinuation === true
+  );
+}
+
 /**
  * 四路正交后台活性投影（契约 423 Monitor / 契约 502 counts-only 回退）：
  * 区分引擎活跃任务、会阻塞回合延迟收尾/队列派发的非 Monitor 引擎任务、

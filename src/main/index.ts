@@ -882,6 +882,7 @@ function startApp(): void {
     sessions.registerDerivedSessionsResolver('xagent', (parentSessionId) => xagent?.getDerivedSessionIds(parentSessionId) ?? []);
     sessions.registerDerivedUsageResolver('xagent', (parentSessionId) => xagent?.getDerivedUsageSnapshots(parentSessionId) ?? []);
     sessions.registerDerivedActiveResolver('xagent', (parentSessionId) => xagent?.hasActiveTasksForParent(parentSessionId) ?? false);
+    sessions.registerDerivedContinuationResolver('xagent', (parentSessionId) => xagent?.hasPendingAutoReturn(parentSessionId) ?? false);
     sessions.registerDerivedFamilyResolver('xagent', () => xagent?.getDerivedFamilyNodes() ?? []);
     sessions.registerPermissionHandler('xagent:', (requestId, optionId, note) =>
       xagent?.answerPermission(requestId, optionId, note) ?? false,

@@ -4,6 +4,7 @@
  */
 import { randomUUID } from 'node:crypto';
 
+import { projectBackgroundActivity, shouldDeferTurnCompletion } from '@shared/backgroundTask';
 import type { EngineStreamEvent } from '@shared/engineEventOwnership';
 import { cleanGoalObjective } from '@shared/goal';
 import { advanceGoalClock } from '@shared/goalDuration';
@@ -331,13 +332,42 @@ function applyTurnEndedEvent(
   } else {
     host.seedPreserve.delete(sessionId);
   }
-  if (nextEvent.stopReason === 'error' && deps.hasActiveRetry(sessionId)) s.meta.unread = false;
-  else s.meta.unread = true;
-  if (nextEvent.backgroundPending === true) {
+  const tasks = s.bgTasks?.snapshot().tasks;
+  const bgActivity = projectBackgroundActivity({ bgAlive: s.bgAlive, bgPending: s.bgPending, tasks });
+  const hasActiveDerived = host.hasActiveDerived?.(sessionId) === true;
+  const hasPendingContinuation = host.hasPendingDerivedContinuation?.(sessionId) === true;
+  const deferCompletion = shouldDeferTurnCompletion({
+    stopReason: nextEvent.stopReason,
+    userStopped: nextEvent.userStopped,
+    backgroundPending: nextEvent.backgroundPending,
+    bgAlive: s.bgAlive,
+    bgPending: s.bgPending,
+    tasks,
+    hasActiveDerived,
+    hasPendingDerivedContinuation: hasPendingContinuation,
+  });
+  if (nextEvent.stopReason === 'error' && deps.hasActiveRetry(sessionId)) {
+    s.meta.unread = false;
+  } else if (deferCompletion && nextEvent.stopReason !== 'error') {
+    // 主线程只是暂停等待后台任务时，状态仍在执行中/后台等待，不点亮「已完成未查看」金点。
+    s.meta.unread = false;
+  } else {
+    s.meta.unread = true;
+  }
+  if (deferCompletion) {
     host.deferredCompletion.add(s.meta.id);
     log.info('session', 'turn ended with background pending; completion deferred', { sessionId: s.meta.id });
+    if (
+      nextEvent.backgroundPending !== true &&
+      !bgActivity.blocksTurnCompletion &&
+      bgActivity.hostActive === 0 &&
+      !hasActiveDerived &&
+      hasPendingContinuation
+    ) {
+      host.scheduleDeferredRealize(s.meta.id);
+    }
   } else {
-    if (host.deferredCompletion.delete(s.meta.id)) {
+    if (host.clearDeferredCompletion ? host.clearDeferredCompletion(s.meta.id) : host.deferredCompletion.delete(s.meta.id)) {
       log.info('session', 'deferred completion realized on plain turn end', { sessionId: s.meta.id });
       const prefs = host.settings.get().notifications;
       if (
@@ -377,7 +407,13 @@ function applyTurnEndedEvent(
           ? 'aborted'
           : 'completed';
     const errMsg = nextEvent.stopReason === 'error' ? host.turnError.get(sessionId)?.message : undefined;
-    if (nextEvent.backgroundPending === true && nextEvent.userStopped !== true && nextEvent.stopReason !== 'error') {
+    if (
+      nextEvent.backgroundPending === true &&
+      nextEvent.userStopped !== true &&
+      nextEvent.stopReason !== 'error' &&
+      nextEvent.stopReason !== 'cancelled' &&
+      nextEvent.stopReason !== 'interrupted'
+    ) {
       host.commandCausality?.deferTurnSettlement?.(sessionId, epoch, nextEvent.turnId, {
         ok: reason === 'completed',
         reason,
@@ -407,7 +443,9 @@ function applyTurnEndedEvent(
     backgroundKind: nextEvent.backgroundKind,
     retrying,
   });
-  return nextEvent;
+  return deferCompletion && !nextEvent.completionDeferred
+    ? { ...nextEvent, completionDeferred: true }
+    : nextEvent;
 }
 
 function applyTurnStartedEvent(

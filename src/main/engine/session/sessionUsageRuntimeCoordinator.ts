@@ -1,4 +1,4 @@
-import { projectBackgroundActivity, type BackgroundTaskSnapshot } from '@shared/backgroundTask';
+import { isActiveBackgroundTask, projectBackgroundActivity, type BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import {
   type AppSettings,
   type EngineEvent,
@@ -88,6 +88,8 @@ export interface UsageRuntimeHost {
   repairLedgerRows: (sessionId: string, engine: LedgerEngineId, rows: readonly UsageRow[]) => UsageRow[];
   authoritativeRowsFor: (sessionId: string) => AuthoritativeRow[];
   notifyTaskComplete: (meta: SessionMeta) => void;
+  hasActiveDerived?: (sessionId: string) => boolean;
+  hasPendingDerivedContinuation?: (sessionId: string) => boolean;
   onDeferredRealized?: (sessionId: string) => void;
   onBackgroundTasksDrained?: (sessionId: string) => void;
   flushBackgroundUsage: (sessionId: string, adapterOverride?: FacetedEngineAdapter) => void;
@@ -104,6 +106,7 @@ export interface UsageRuntimeHost {
 /** 运行时用量快照、单回合/会话计价、检查点兜底冲账与窗口同步协调器。 */
 export class SessionUsageRuntimeCoordinator {
   private readonly lastBgTaskActiveCount = new Map<string, number>();
+  private readonly lastBgNonMonitorActiveCount = new Map<string, number>();
   private readonly recentCheckpointQuintuples = new Map<string, Array<{ turnId: number; quintuple: string }>>();
 
   constructor(private readonly host: UsageRuntimeHost) {}
@@ -615,27 +618,38 @@ export class SessionUsageRuntimeCoordinator {
 
   onBackgroundTasksSnapshot(sessionId: string, snapshot: BackgroundTaskSnapshot): void {
     const prevActive = this.lastBgTaskActiveCount.get(sessionId) ?? 0;
+    const prevNonMonitorActive = this.lastBgNonMonitorActiveCount.get(sessionId) ?? 0;
     const nextActive = snapshot.activeCount;
+    const nextNonMonitorActive = snapshot.tasks.reduce(
+      (count, task) => (isActiveBackgroundTask(task) && task.kind !== 'monitor' ? count + 1 : count),
+      0,
+    );
     if (nextActive > 0) {
       this.lastBgTaskActiveCount.set(sessionId, nextActive);
+    } else {
+      this.lastBgTaskActiveCount.delete(sessionId);
+    }
+    if (nextNonMonitorActive > 0) {
+      this.lastBgNonMonitorActiveCount.set(sessionId, nextNonMonitorActive);
       return;
     }
-    this.lastBgTaskActiveCount.delete(sessionId);
-    if (prevActive === 0) return;
+    this.lastBgNonMonitorActiveCount.delete(sessionId);
+    const activeDrained = prevActive > 0 && nextActive === 0;
+    const nonMonitorDrained = prevNonMonitorActive > 0 && nextNonMonitorActive === 0;
+    if (!activeDrained && !nonMonitorDrained) return;
     const s = this.host.sessions.get(sessionId);
     if (!s || this.host.turnOpen.has(sessionId)) return;
-    if (
-      projectBackgroundActivity({
-        bgAlive: s.bgAlive,
-        bgPending: s.bgPending,
-        tasks: snapshot.tasks,
-      }).blocksTurnCompletion
-    ) {
+    const bgActivity = projectBackgroundActivity({
+      bgAlive: s.bgAlive,
+      bgPending: s.bgPending,
+      tasks: snapshot.tasks,
+    });
+    if (bgActivity.blocksTurnCompletion || bgActivity.hostActive > 0 || this.host.hasActiveDerived?.(sessionId)) {
       return;
     }
     if (this.host.deferredCompletion.has(sessionId)) {
       this.scheduleDeferredRealize(sessionId);
-    } else {
+    } else if (activeDrained) {
       this.host.onBackgroundTasksDrained?.(sessionId);
     }
   }
@@ -644,7 +658,7 @@ export class SessionUsageRuntimeCoordinator {
     const prev = this.host.deferredRealizeTimers.get(sessionId);
     if (prev) clearTimeout(prev);
     const s0 = this.host.sessions.get(sessionId);
-    if (!s0) return;
+    if (!s0 || s0.meta.archived) return;
     const seenUsedAt = s0.adapterLastUsedAt;
     this.host.deferredRealizeTimers.set(
       sessionId,
@@ -652,22 +666,50 @@ export class SessionUsageRuntimeCoordinator {
         this.host.deferredRealizeTimers.delete(sessionId);
         const s = this.host.sessions.get(sessionId);
         if (!s || !this.host.deferredCompletion.has(sessionId)) return;
-        const blockedByBg = projectBackgroundActivity({
+        if (s.meta.archived) {
+          this.host.deferredCompletion.delete(sessionId);
+          return;
+        }
+        const bgActivity = projectBackgroundActivity({
           bgAlive: s.bgAlive,
           bgPending: s.bgPending,
           tasks: s.bgTasks?.snapshot().tasks,
-        }).blocksTurnCompletion;
-        if (blockedByBg || this.host.turnOpen.has(sessionId)) return;
-        if (s.adapterLastUsedAt !== seenUsedAt) {
+        });
+        if (
+          bgActivity.blocksTurnCompletion ||
+          bgActivity.hostActive > 0 ||
+          this.host.hasActiveDerived?.(sessionId) ||
+          this.host.turnOpen.has(sessionId) ||
+          s.meta.status === 'running' ||
+          s.meta.status === 'awaiting'
+        ) {
+          return;
+        }
+        if (
+          s.meta.status === 'starting' ||
+          s.adapterLastUsedAt !== seenUsedAt ||
+          this.host.hasPendingDerivedContinuation?.(sessionId)
+        ) {
           this.scheduleDeferredRealize(sessionId);
           return;
         }
         this.host.deferredCompletion.delete(sessionId);
         log.info('session', 'background drained and engine quiet; deferred completion realized', { sessionId });
-        s.meta.completedAt = Date.now();
+        const realizedAt = Date.now();
+        s.meta.completedAt = realizedAt;
+        // 只在出错、归档或用户主动销毁（closedByUser）时抑制未读与完成通知；
+        // 引擎自然退出回报 status='closed'（!s.closedByUser）仍应兑现最终完成。
+        const okToNotify = s.meta.status !== 'error' && !s.closedByUser && !s.meta.archived;
+        if (okToNotify) s.meta.unread = true;
         this.host.persistMetas();
+        this.host.forward(sessionId, {
+          type: 'session.meta',
+          patch: { completedAt: realizedAt, ...(okToNotify ? { unread: true } : {}) },
+        });
         const prefs = this.host.settings.get().notifications;
-        if (prefs.taskComplete && !s.meta.title.startsWith('⏰')) this.host.notifyTaskComplete(s.meta);
+        if (okToNotify && prefs.taskComplete && !s.meta.title.startsWith('⏰')) {
+          this.host.notifyTaskComplete(s.meta);
+        }
         this.host.onDeferredRealized?.(sessionId);
       }, DEFERRED_REALIZE_QUIET_MS),
     );

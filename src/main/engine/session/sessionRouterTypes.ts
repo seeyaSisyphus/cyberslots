@@ -109,6 +109,9 @@ export interface EventRouterHost {
   noteRuntimeSnap: (sessionId: string, patch: Partial<RuntimeSnap>) => void;
   syncContextWindowForModel: (sessionId: string, modelId?: string) => void;
   scheduleDeferredRealize: (sessionId: string) => void;
+  clearDeferredCompletion?: (sessionId: string) => boolean;
+  hasActiveDerived?: (sessionId: string) => boolean;
+  hasPendingDerivedContinuation?: (sessionId: string) => boolean;
   queueBgNotice: (sessionId: string, name?: string) => void;
   announceGoalDone: (sessionId: string, objective: string, timeUsedSeconds: number) => void;
   flushPendingSteerEcho: (sessionId: string, messageId: string, turnId?: number) => void;

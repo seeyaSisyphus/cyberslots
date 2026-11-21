@@ -127,6 +127,7 @@ export function SessionCard({
   // starting 是引擎生命周期状态，不算对话进行中：只有 running 或真实投递在途
   // 才给首页卡片「进行中」轨道环/流光。引擎启动中保留归档拦截，但提示单独区分。
   const conversationBusy = session.status === 'running' || dispatching;
+  const awaitingInput = session.status === 'awaiting';
   const engineStarting = session.status === 'starting' && !conversationBusy;
   const busy = conversationBusy || raceHint === 'running';
   const raceAwaiting = raceHint === 'awaiting' && !busy && session.status !== 'error';
@@ -148,9 +149,15 @@ export function SessionCard({
     raceActive: raceHint !== null,
   });
   const locallyReadAt = useRemoteStore((s) => s.locallyRead[session.id]);
-  // 未读是会话自身状态：只有本体 unread 且未被本地已读压制才亮黄点；子孙未读
-  // 不冒泡到父行（家族聚合仅用于排序期时间推导）。
-  const showUnread = !!session.unread && locallyReadAt !== session.updatedAt;
+  // 未读是会话自身状态（语义「已完成未查看」）：只有本体 unread、未被本地已读压制，
+  // 且当前未处于进行中/等待用户确认(awaiting)/后台任务挂起/赛马等待决策时才亮黄点。
+  const showUnread =
+    !!session.unread &&
+    locallyReadAt !== session.updatedAt &&
+    !busy &&
+    !awaitingInput &&
+    !bgRunning &&
+    !raceAwaiting;
   // 隔离 worktree 待合流状态（分支图标默认高亮）：冲突中琥珀、待合流提交/
   // 未提交改动金色、干净/无数据中性灰。dirty===true 判等（旧桌面不返回该
   // 字段，undefined 按 false 处理）。快照更新时仅本会话条目引用变化的卡重渲染。

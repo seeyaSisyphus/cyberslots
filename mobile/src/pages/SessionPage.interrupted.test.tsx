@@ -113,4 +113,29 @@ describe('SessionPage · 重启中断行条与 keepInterrupted 已读豁免', ()
     root = createRoot(host);
     expect(callMock).toHaveBeenCalledWith('session.markRead', { sessionId: SID, keepInterrupted: true });
   });
+
+  it('停留在会话页期间收到 Path B 推来的 unread=true（updatedAt 未变）时立即回写权威已读', async () => {
+    useRemoteStore.setState((s) => ({
+      sessions: s.sessions.map((x) => (x.id === SID ? { ...x, unread: false } : x)),
+    }));
+    await act(async () => {
+      root.render(<SessionPage sessionId={SID} />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    callMock.mockClear();
+
+    await act(async () => {
+      useRemoteStore.setState((s) => ({
+        sessions: s.sessions.map((x) =>
+          x.id === SID ? { ...x, unread: true, completedAt: now + 5000 } : x,
+        ),
+      }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(callMock).toHaveBeenCalledWith('session.markRead', { sessionId: SID, keepInterrupted: true });
+  });
 });

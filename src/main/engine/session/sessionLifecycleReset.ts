@@ -35,6 +35,7 @@ export interface SessionCloseResetHost extends TurnTransientResetHost {
   readonly turnText: SessionStateBags['turnText'];
   readonly foldPrevPlanMode: SessionStateBags['foldPrevPlanMode'];
   readonly deferredCompletion: SessionStateBags['deferredCompletion'];
+  readonly deferredRealizeTimers: SessionStateBags['deferredRealizeTimers'];
   readonly pendingGoalDoneMsg: SessionStateBags['pendingGoalDoneMsg'];
   readonly bgNoticeBuf: SessionStateBags['bgNoticeBuf'];
   readonly eventRouter: Pick<SessionEventRouter, 'forgetRuntimeFold' | 'forgetSession' | 'clearAll'>;
@@ -154,6 +155,7 @@ export function resetSessionCloseState(
   host.turnText.delete(sessionId);
   host.foldPrevPlanMode.delete(sessionId);
   host.deferredCompletion.delete(sessionId);
+  clearDeferredRealizeTimers(host.deferredRealizeTimers, sessionId);
   host.pendingGoalDoneMsg.delete(sessionId);
   host.eventRouter.forgetRuntimeFold(sessionId);
   clearBgNoticeTimers(host.bgNoticeBuf, sessionId);

@@ -44,6 +44,20 @@ export class ReturnScheduler {
     }
   }
 
+  /** 是否仍有待触发或正在派发的自动回传（供 SessionManager 延后完成通知与未读）。 */
+  hasPendingAutoReturn(parentSessionId: string): boolean {
+    if (this.disposed) return false;
+    if (this.inAutoDispatch.has(parentSessionId)) return true;
+    if (this.settings.getSettings().xagent.defaultReturnMode !== 'always') return false;
+    if (this.autoReturnedThisRound.has(parentSessionId)) return false;
+    if (!this.sessions.hasSession(parentSessionId)) return false;
+    const status = this.sessions.statusOf(parentSessionId);
+    if (status === 'closed' && !this.isParentHandovering(parentSessionId)) return false;
+    if (this.timers.has(parentSessionId)) return true;
+    if ((this.autoRetryCounts.get(parentSessionId) ?? 0) >= MAX_AUTO_RETURN_RETRIES) return false;
+    return this.listPendingTasks(parentSessionId).length > 0;
+  }
+
   /** 用户向父会话发起新一轮交互时复位单轮自动回传次数锁。 */
   notifyParentUserTurn(parentSessionId: string): void {
     if (this.inAutoDispatch.has(parentSessionId)) return;

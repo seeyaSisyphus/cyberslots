@@ -99,6 +99,23 @@ describe('SessionCard 完成徽章颜色契约', () => {
     expect(container.querySelector('span.rounded-full.bg-accent')).toBeNull();
   });
 
+  it('进行中或后台任务运行中即使残留 unread=true 也不显示未读黄点', async () => {
+    const runningCard = await mountCard(mockMeta({ status: 'running', unread: true }), 'running');
+    expect(runningCard.querySelector('span.rounded-full.bg-accent')).toBeNull();
+
+    useChatStore.setState({
+      ui: { [ 's-status-1' ]: { hydrated: true, messages: [], bgPending: { alive: 1, pending: 0 } } as unknown as SessionUiState },
+    });
+    const bgContainer = document.createElement('div');
+    document.body.appendChild(bgContainer);
+    const bgRoot = createRoot(bgContainer);
+    roots.push(bgRoot);
+    await act(async () => {
+      bgRoot.render(<SessionCard meta={mockMeta({ status: 'idle', unread: true })} column="running" selected={false} hydrate={true} />);
+    });
+    expect(bgContainer.querySelector('span.rounded-full.bg-accent')).toBeNull();
+  });
+
   for (const status of ['idle', 'closed'] as const) {
     it.each([
       { name: '空 TODO', entries: [] },

@@ -170,6 +170,7 @@ describe('sessionLifecycleReset (L1/L2/L3 convergence)', () => {
     expect(host.turnText.size).toBe(0);
     expect(host.foldPrevPlanMode.size).toBe(0);
     expect(host.deferredCompletion.size).toBe(0);
+    expect(host.deferredRealizeTimers.size).toBe(0);
     expect(host.pendingGoalDoneMsg.size).toBe(0);
     expect(host.bgNoticeBuf.size).toBe(0);
     // L3 durable assets survive close() so restart/resume keeps fallback & seeds

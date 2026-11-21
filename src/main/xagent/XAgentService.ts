@@ -395,6 +395,10 @@ export class XAgentService {
     return this.deps.store.listByParent(parentSessionId).some((t) => isXAgentActiveStatus(t.status));
   }
 
+  hasPendingAutoReturn(parentSessionId: string): boolean {
+    return this.returns.hasPendingAutoReturn(parentSessionId);
+  }
+
   /** 按宿主聚合 XAgent 任务的排序冒泡信号（活跃时间戳 + 是否仍有在途任务）。 */
   listParentSignals(): Record<string, XAgentParentSignal> {
     return summarizeXAgentParentSignals(this.deps.store.listAll());

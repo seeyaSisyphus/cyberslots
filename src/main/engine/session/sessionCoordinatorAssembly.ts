@@ -53,6 +53,7 @@ import { SessionRuntimeLifecycle, type RuntimeLifecycleHost } from './sessionRun
 import { SessionSubagentCoordinator, type SubagentHost } from './sessionSubagentCoordinator';
 import { SessionWorktreeCoordinator, type WorktreeHost } from './sessionWorktreeCoordinator';
 import { SessionLifecycleOpsCoordinator, type LifecycleOpsHost } from './sessionLifecycleOpsCoordinator';
+import { clearDeferredRealizeTimers } from './sessionLifecycleReset';
 import { SessionQueueCoordinator, type QueueCoordinatorHost } from './sessionQueueCoordinator';
 import { SessionSwarmCoordinator } from './sessionSwarmCoordinator';
 import { TurnClock } from './turnClock';
@@ -179,6 +180,7 @@ export interface SessionCoordinatorAssemblyDeps {
   derivedSessionSources: (sessionId: string) => Array<{ id: string; isRace: boolean }>;
   derivedClosedSnapshots: (sessionId: string) => DerivedUsageSnapshot[];
   hasActiveDerived: (sessionId: string) => boolean;
+  hasPendingDerivedContinuation: (sessionId: string) => boolean;
   isScratchChatDir: (meta: SessionMeta) => boolean;
   messagesFile: (sessionId: string) => string;
   diskMtimeMs: (sessionId: string) => number;
@@ -514,12 +516,20 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     ownUsageCost: deps.ownUsageCost,
     derivedSessionSources: deps.derivedSessionSources,
     derivedClosedSnapshots: deps.derivedClosedSnapshots,
+    hasActiveDerived: deps.hasActiveDerived,
+    hasPendingDerivedContinuation: deps.hasPendingDerivedContinuation,
     onDeferredRealized: (sessionId) => {
       deps.commandCausality.flushDeferredSettlement(sessionId);
       queueCoordinator.onBackgroundIdleTimeout(sessionId);
     },
     onBackgroundTasksDrained: (sid) => queueCoordinator.onBackgroundIdleTimeout(sid),
   });
+
+  const clearDeferredCompletion = (sessionId: string): boolean => {
+    const had = state.deferredCompletion.delete(sessionId);
+    clearDeferredRealizeTimers(state.deferredRealizeTimers, sessionId);
+    return had;
+  };
 
   eventRouter = new SessionEventRouter({
     notify: deps.notify,
@@ -590,6 +600,9 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     syncContextWindowForModel: (sessionId, modelId) =>
       deps.syncContextWindowForModel(sessionId, modelId ?? ''),
     scheduleDeferredRealize: deps.scheduleDeferredRealize,
+    clearDeferredCompletion,
+    hasActiveDerived: deps.hasActiveDerived,
+    hasPendingDerivedContinuation: deps.hasPendingDerivedContinuation,
     queueBgNotice: deps.queueBgNotice,
     announceGoalDone: deps.announceGoalDone,
     flushPendingSteerEcho: deps.flushPendingSteerEcho,
@@ -948,6 +961,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     abortPendingDispatches: deps.abortPendingDispatches,
     clearSubagentTranscriptCache: deps.clearSubagentTranscriptCache,
     flushBackgroundUsage: deps.flushBackgroundUsage,
+    clearDeferredCompletion,
     hasActiveDerived: deps.hasActiveDerived,
     isHandovering: (sessionId) => deps.agyRecovery.isHandovering(sessionId),
     closeOrderingSession: (sessionId) => deps.turnOrdering.closeSession(sessionId),

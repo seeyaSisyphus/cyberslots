@@ -639,6 +639,7 @@ export class SessionManager implements SessionPort {
       derivedSessionSources: (sessionId) => this.derivedRegistry.derivedSessionSources(sessionId),
       derivedClosedSnapshots: (sessionId) => this.derivedRegistry.derivedClosedSnapshots(sessionId),
       hasActiveDerived: (sessionId) => this.derivedRegistry.hasActiveDerived(sessionId),
+      hasPendingDerivedContinuation: (sessionId) => this.derivedRegistry.hasPendingDerivedContinuation(sessionId),
       isScratchChatDir: (meta) => this.isScratchChatDir(meta),
       messagesFile: (sessionId) => this.messagesFile(sessionId),
       diskMtimeMs: (sessionId) => this.diskMtimeMs(sessionId),
@@ -915,6 +916,11 @@ export class SessionManager implements SessionPort {
   /** 注册宿主在途派生任务判定器（归档前拦截在跑子代理）。 */
   registerDerivedActiveResolver(kind: string, resolver: (parentSessionId: string) => boolean): () => void {
     return this.derivedRegistry.registerDerivedActiveResolver(kind, resolver);
+  }
+
+  /** 注册宿主派生任务自动回传待处理判定器（阻塞延迟完成兑现与未读点亮）。 */
+  registerDerivedContinuationResolver(kind: string, resolver: (parentSessionId: string) => boolean): () => void {
+    return this.derivedRegistry.registerDerivedContinuationResolver(kind, resolver);
   }
 
   /** 注册派生任务虚拟家族节点提供器（排序期冒泡，不改写宿主 updatedAt）。 */

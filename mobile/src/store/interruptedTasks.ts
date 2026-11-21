@@ -6,7 +6,7 @@
  *  2. 单条/批量 `session.resumeInterrupted` 恢复与本地乐观态对齐；
  *  3. 单条永久关闭提醒（`session.markRead` 清 `interrupted`，桌面同步生效）与首页卡签名暂退。
  */
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { RpcError } from '../rpc/client';
 import type { CronRun, SessionSummary } from '../rpc/protocol';
 import { client, useRemoteStore } from './remoteStore';
@@ -127,12 +127,25 @@ export function visitSessionMarkRead(sessionId: string, refreshSessions: () => P
 /**
  * 会话详情本机已读账：浏览期间持续抑制误标未读黄点，离开时记录最后已读时间戳并同步
  * `session.markRead({ keepInterrupted: true })`，保证不擦除「因重启中断」恢复入口。
+ * 当停留在当前会话期间收到主进程延迟兑现的 `unread=true` 时，立即补发权威已读。
  */
 export function useSessionReadLedger(sessionId: string): void {
   const sessionUpdatedAt = useRemoteStore((s) => s.sessions.find((x) => x.id === sessionId)?.updatedAt);
+  const sessionUnread = useRemoteStore((s) => s.sessions.find((x) => x.id === sessionId)?.unread);
+  const sessionArchived = useRemoteStore((s) => s.sessions.find((x) => x.id === sessionId)?.archivedAt != null);
+  const unreadTrackerRef = useRef<{ sid: string; prevUnread: boolean | undefined } | null>(null);
   useEffect(() => {
     if (sessionUpdatedAt) useRemoteStore.getState().markLocallyRead(sessionId, sessionUpdatedAt);
   }, [sessionId, sessionUpdatedAt]);
+  useEffect(() => {
+    const prev = unreadTrackerRef.current;
+    unreadTrackerRef.current = { sid: sessionId, prevUnread: sessionUnread };
+    if (!prev || prev.sid !== sessionId) return;
+    if (sessionUnread === true && !prev.prevUnread && !sessionArchived) {
+      if (sessionUpdatedAt) useRemoteStore.getState().markLocallyRead(sessionId, sessionUpdatedAt);
+      visitSessionMarkRead(sessionId, useRemoteStore.getState().refreshSessions);
+    }
+  }, [sessionId, sessionUnread, sessionUpdatedAt, sessionArchived]);
   useEffect(
     () => () => {
       const s = useRemoteStore.getState();

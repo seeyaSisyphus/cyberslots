@@ -140,6 +140,7 @@ export interface LifecycleOpsHost {
   abortPendingDispatches: (sessionId: string) => boolean;
   clearSubagentTranscriptCache: (sessionId: string) => void;
   flushBackgroundUsage: (sessionId: string, adapterOverride?: LiveSession['adapter']) => void;
+  clearDeferredCompletion?: (sessionId: string) => boolean;
   hasActiveDerived?: (sessionId: string) => boolean;
   isHandovering?: (sessionId: string) => boolean;
   closeOrderingSession?: (sessionId: string) => void;
@@ -798,6 +799,7 @@ export class SessionLifecycleOpsCoordinator {
     if (archived) {
       s.meta.unread = false;
       this.host.cancelTurnRetry(sessionId, 'closed', false);
+      this.host.clearDeferredCompletion?.(sessionId);
     }
     this.host.persistMetas();
     this.host.forward(sessionId, {

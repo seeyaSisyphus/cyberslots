@@ -395,7 +395,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
               : 'group-hover:pointer-events-none group-hover:opacity-0 group-focus-within:pointer-events-none group-focus-within:opacity-0'
           }`}
         >
-          {meta.unread && !showInterrupted && (
+          {meta.unread && !showInterrupted && !bgRunning && !live && (
             <Tip content={t('unreadOnly')}>
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
             </Tip>
