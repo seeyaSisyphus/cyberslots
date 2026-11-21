@@ -8,6 +8,8 @@
 > - **⑤ 技能分级路由（`.agents/skills/engine-upgrade/**`）** —— `Class-A` 只做侦察 / 录制 / 门禁执行（禁改源码、门禁脚本与回放测试），`Class-B` 做单引擎 `dialect` / 解码器 / `versionOverrides` 修复，`Class-C` 做跨层定级、语义裁决、`--accept-*` 签字与转正；S1–S7 逐步标 `[Class-X]` 并给出最小交接包，不写死模型 / 引擎归属。
 > - **⑥ 验证** —— 定向 **6 文件 / 104 例全绿**、五个工具 `--selftest` 通过、当前 base 上 `npm run typecheck` 四段 exit 0、`verify:artifacts` 与 `test-policy-guard` 通过；按契约 417 **未跑全量**。
 > - **行为口诀**：**「便宜档只跑机械流程与观察期晋级；放行结构变更、改门禁测试、转正、重录一律升级到高阶档签字」**。
+>
+> 最后更新：2026-11-21（**引擎升级工具链模型分级授权** —— 步骤标 `Class-A/B/C` 供发起者自由指派（不写死归属）· `--strict-auto` 十二类阻断 + 两道闸 · `--from` 零重录跨档交接 · `--accept-*` 理由须点名场景/帧/字段 · staging `expected.json` 四判语义 diff 并入 `promote()` 事务（零副作用失败）；定向 104 例 + 五工具 `--selftest` + `typecheck` 四段全绿，待用户实测）
 
 > 🆕 **2026-11-21 追加（codex 引擎 `0.169.0` → `0.171.0` 对接与正式转正 —— Class B 零适配 · 13 场景 + 4 extra 真实 wire 晋级转正 · 晋级工具链三条功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 同日条目）**：用户提出「codex 引擎又升级了，做好对接」，随后裁决「转正吧」。清单 `0.169.0`（probe 台账），零消耗 `--preflight` 探到本机 CLI **`0.171.0`**；`--status` 里的 `BLOCKING (eval=REVIEW)` 实为 `0.169.0` 晋级报告的原始 verdict（人工 `--accept-*` 不回写报告），不是新版本评估失败。判级 **Class B**：`ServerRequest` 方法集零变化、无新增鉴权/传输，新增 `modelProvider/default/set` / `thread/search/partial` / environment 作用域 MCP / OTel header helper / realtime voice / `moderation.display` 均为可选能力，被删字段适配器零消费 → **生产适配器零改动**：
 > - **① 13 场景真机取证** —— 同模型 `wb/g:deepseek-flash` 录制并回放，`drive=ok`、`unclassifiedFrames=0`、native **18/18**；录制一律显式钉模型（不钉会缺 `model` / `collaborationMode`，`plan` 同版本方差被误判成漂移）。
