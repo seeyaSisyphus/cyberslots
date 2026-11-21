@@ -33,6 +33,9 @@ export interface TurnTransientResetHost {
 export interface SessionCloseResetHost extends TurnTransientResetHost {
   readonly turnInvariants: Pick<TurnInvariantMonitor, 'reset' | 'evaluateSilentFinalize'>;
   readonly turnText: SessionStateBags['turnText'];
+  readonly turnTextChunks?: SessionStateBags['turnTextChunks'];
+  readonly turnTextTail?: SessionStateBags['turnTextTail'];
+  readonly liveSnippetAt?: SessionStateBags['liveSnippetAt'];
   readonly foldPrevPlanMode: SessionStateBags['foldPrevPlanMode'];
   readonly deferredCompletion: SessionStateBags['deferredCompletion'];
   readonly deferredRealizeTimers: SessionStateBags['deferredRealizeTimers'];
@@ -43,7 +46,9 @@ export interface SessionCloseResetHost extends TurnTransientResetHost {
 }
 
 /** Level 3（Delete 级）全会话资产清理宿主。 */
-export interface SessionDeleteResetHost extends SessionCloseResetHost, Omit<SessionStateBags, 'inFlightTurn'> {
+export interface SessionDeleteResetHost
+  extends SessionCloseResetHost,
+    Omit<SessionStateBags, 'inFlightTurn' | 'turnTextChunks' | 'turnTextTail' | 'liveSnippetAt'> {
   readonly flightRecorder: Pick<FlightRecorder, 'forgetSession'>;
   readonly turnInvariants: TurnTransientResetHost['turnInvariants'] & Pick<TurnInvariantMonitor, 'forget' | 'evaluateSilentFinalize'>;
   readonly changes: Pick<ChangeTracker, 'clear'>;
@@ -153,6 +158,9 @@ export function resetSessionCloseState(
   host.turnInvariants.evaluateSilentFinalize(sessionId, engine);
   resetTurnTransientState(host, sessionId);
   host.turnText.delete(sessionId);
+  host.turnTextChunks?.delete(sessionId);
+  host.turnTextTail?.delete(sessionId);
+  host.liveSnippetAt?.delete(sessionId);
   host.foldPrevPlanMode.delete(sessionId);
   host.deferredCompletion.delete(sessionId);
   clearDeferredRealizeTimers(host.deferredRealizeTimers, sessionId);
@@ -238,6 +246,9 @@ export function disposeAllManagerState(host: ManagerDisposeStateHost): void {
   host.worktreeOpsBusy.clear();
   host.dispatchingCount.clear();
   host.turnText.clear();
+  host.turnTextChunks?.clear();
+  host.turnTextTail?.clear();
+  host.liveSnippetAt?.clear();
   host.turnOpen.clear();
   host.turnFresh.clear();
   host.turnFallback.clear();

@@ -238,6 +238,8 @@ export type EngineStreamEvent =
       type: 'error';
       turnId?: number;
       message: string;
+      /** 完整脱敏错误正文（保留多行且不按卡面 1000 字截断），供 XAgent 等非卡面消费者保留完整根因。 */
+      fullMessage?: string;
       source: 'client' | 'engine' | 'provider';
       quotaExhausted?: boolean;
       /** 标准错误事实（cause/impact/phase/evidence/messageKey）。新适配器优先填它；

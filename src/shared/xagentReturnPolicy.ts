@@ -2,8 +2,7 @@
  * xagentReturnPolicy — Auto-Return 触发策略与合并回传报文构建（纯函数）。
  */
 
-import { cutText } from './text';
-import { XAGENT_RESULT_MAX_CHARS, XAGENT_RETURN_DEBOUNCE_MS, type XAgentReturnMode, type XAgentTaskStatus } from './xagent';
+import { XAGENT_RETURN_DEBOUNCE_MS, type XAgentReturnMode, type XAgentTaskStatus } from './xagent';
 
 export const COMPOSER_TYPING_ACTIVE_WINDOW_MS = 15_000;
 
@@ -66,9 +65,8 @@ export interface XAgentReturnItem {
   error?: string;
 }
 
-export function formatMergedReturnPrompt(items: readonly XAgentReturnItem[], maxTotalChars = XAGENT_RESULT_MAX_CHARS): string {
+export function formatMergedReturnPrompt(items: readonly XAgentReturnItem[]): string {
   if (items.length === 0) return '';
-  const perItemBudget = Math.max(400, Math.floor((maxTotalChars - 512) / items.length));
   const lines: string[] = [
     `[CyberSlots Background Subagent Results — ${items.length} task(s) finished]`,
     'Review these results and continue helping the user as appropriate:',
@@ -79,15 +77,13 @@ export function formatMergedReturnPrompt(items: readonly XAgentReturnItem[], max
     const sec = Math.max(0, Math.round(item.elapsedMs / 1000));
     lines.push(`### Task \`${item.taskId}\` · ${label} · ${item.status} · ${sec}s`);
     if (item.error) {
-      lines.push(`Error: ${cutText(item.error, perItemBudget)}`);
+      lines.push(`Error: ${item.error}`);
     } else if (item.resultSummary) {
-      const clipped = cutText(item.resultSummary, perItemBudget);
-      lines.push(clipped.length < item.resultSummary.length ? `${clipped}\n…[truncated]` : clipped);
+      lines.push(item.resultSummary);
     } else {
       lines.push('(no output text)');
     }
     lines.push('');
   }
-  const joined = lines.join('\n').trim();
-  return joined.length > maxTotalChars ? `${cutText(joined, maxTotalChars - 16)}\n…[truncated]` : joined;
+  return lines.join('\n').trim();
 }

@@ -734,6 +734,7 @@ export class SessionRuntimeLifecycle {
       type: 'error',
       source: attribution.detail.source ?? 'client',
       message: attribution.message,
+      ...(attribution.fullMessage ? { fullMessage: attribution.fullMessage } : {}),
       detail: attribution.detail,
       transient: false,
     });

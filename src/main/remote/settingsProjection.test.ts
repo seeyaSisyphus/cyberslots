@@ -909,19 +909,36 @@ describe('toRemoteMessages 大正文按需下发（defer）', () => {
     expect(out.commandDeferred).toBeUndefined();
   });
 
-  it('task 卡 detail 恒内联（briefOnly 等值比较依赖），过程流三数组照常 defer', () => {
-    // 终态 task 卡：detail 超阈值也不 defer；transcript 超阈值要 defer。
+  it('task 卡 detail 超过阈值也要 defer，并以 detailMatchesTaskPrompt 保持 briefOnly 等值语义', () => {
+    // 终态 task 卡：detail 超阈值同样 defer（避免 128 KiB 投影帧被长结论塞爆），process 流照常 defer；
+    // 若 detail === taskPrompt，则额外带 detailMatchesTaskPrompt=true 让手机端未拉回 detail 时也能判 briefOnly。
     const tx = Array.from({ length: 200 }, (_, i) => ({ seq: i, kind: 'text' as const, text: 'B'.repeat(300), ts: i }));
     const out = toRemoteMessages([
       toolMsg({ status: 'completed', toolKind: 'task', toolName: 'task', content: { text: LONG, progress: { line: 'L', transcript: tx } } }),
     ])[0];
     if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
-    expect(out.detail).toBe(LONG); // 任务卡摘要恒内联
-    expect(out.detailDeferred).toBeUndefined();
+    expect(out.detail).toBeUndefined();
+    expect(out.detailDeferred).toBe(true);
+    expect(out.task?.detailMatchesTaskPrompt).toBeUndefined();
     expect(out.task?.progress?.transcript).toBeUndefined();
     expect(out.task?.transcriptDeferred).toBe(true);
     // line 恒内联（在途卡进度行依赖），且标记必须与 progress 同帧存在。
     expect(out.task?.progress?.line).toBe('L');
+
+    const rawBriefMatch = toolMsg({
+      status: 'completed',
+      toolKind: 'task',
+      toolName: 'task',
+      content: { text: LONG, taskPrompt: LONG, progress: { line: 'L' } },
+    });
+    const briefMatchOut = toRemoteMessages([rawBriefMatch])[0];
+    if (!briefMatchOut || briefMatchOut.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(briefMatchOut.detail).toBeUndefined();
+    expect(briefMatchOut.detailDeferred).toBe(true);
+    expect(briefMatchOut.task?.detailMatchesTaskPrompt).toBe(true);
+
+    const body = toRemoteMessageBody(rawBriefMatch);
+    expect(body.detail).toBe(LONG);
   });
 
   it('task 卡非终态：过程流全量内联、不带标记', () => {

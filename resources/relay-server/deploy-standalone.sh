@@ -108,7 +108,8 @@ if (!HOST_SECRET || HOST_SECRET.length < 24) {
 }
 
 const HOST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const MAX_PAYLOAD = 8 * 1024 * 1024;
+const MAX_PAYLOAD = 32 * 1024 * 1024;
+const SOFT_PAYLOAD_WARN = 8 * 1024 * 1024;
 const MAX_CLIENTS_PER_HOST = 8;
 const MAX_CONNS_PER_IP = 16;
 const HOST_GONE_GRACE_MS = 5 * 60 * 1000;
@@ -218,7 +219,19 @@ wss.on('connection', (ws, req) => {
     for (const w of pair.clients.values()) sendRaw(w, raw);
   };
 
+  let softWarnAt = 0;
   ws.on('message', (data) => {
+    if (data.length > SOFT_PAYLOAD_WARN && Date.now() - softWarnAt > 60_000) {
+      softWarnAt = Date.now();
+      console.warn('large frame (over soft limit; not rejected)', {
+        hostId,
+        role,
+        conn: connId,
+        bytes: data.length,
+        softLimit: SOFT_PAYLOAD_WARN,
+        hardLimit: MAX_PAYLOAD,
+      });
+    }
     let frame;
     try {
       frame = JSON.parse(data.toString());

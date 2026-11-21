@@ -178,6 +178,18 @@ describe('RemoteService backgroundTasks — 事件投影', () => {
     expect(projected[1]).toMatchObject({ elapsedMs: 23_000, settledAgoMs: 7_000 });
   });
 
+  it('★ 宿主任务（XAgent）超限 error 不随运行时帧下发；普通任务与短 error 原样保留', () => {
+    const huge = 'E'.repeat(200_000);
+    const projected = projectRemoteBackgroundTasks([
+      taskOf({ id: 'xagent:a', owner: 'host', status: 'failed', error: huge }),
+      taskOf({ id: 'xagent:b', owner: 'host', status: 'failed', error: 'short' }),
+      taskOf({ id: 'engine', owner: 'engine', status: 'failed', error: huge }),
+    ]);
+    expect(projected[0]!.error).toBeUndefined();
+    expect(projected[1]!.error).toBe('short');
+    expect(projected[2]!.error).toBe(huge);
+  });
+
   it('投影排除有专属 rail 的 workflow / Tower，普通子代理仍保留', () => {
     const projected = projectRemoteBackgroundTasks([
       taskOf({ id: 'workflow', kind: 'workflow' }),

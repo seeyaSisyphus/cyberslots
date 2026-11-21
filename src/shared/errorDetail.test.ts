@@ -19,6 +19,7 @@ import {
   normalizeErrorSource,
   normalizeErrorMessage,
   normalizeErrorStatus,
+  redactErrorMessage,
   redactErrorRaw,
 } from './errorDetail';
 
@@ -569,6 +570,17 @@ describe('normalizeErrorMessage', () => {
     const out = normalizeErrorMessage('x'.repeat(999) + '😀'.repeat(3))!;
     expect(out).toBe('x'.repeat(999));
     expect(out.includes('\ud83d')).toBe(false);
+  });
+});
+
+describe('redactErrorMessage', () => {
+  it('保留 >1000 字与多行换行，同时执行凭据脱敏', () => {
+    const raw = `line1 token=sk-live-SECRET\n${'E'.repeat(1_500)}-END`;
+    const out = redactErrorMessage(raw)!;
+    expect(out).toContain('\n');
+    expect(out).not.toContain('sk-live-SECRET');
+    expect(out).toContain(`${'E'.repeat(1_500)}-END`);
+    expect(out.length).toBeGreaterThan(1_500);
   });
 });
 

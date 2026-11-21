@@ -9,6 +9,7 @@
 import {
   normalizeErrorMessage,
   normalizeErrorRaw,
+  redactErrorMessage,
   sourceForErrorCause,
   type ErrorCause,
   type ErrorDetail,
@@ -21,15 +22,19 @@ import { L } from '../i18n';
 export interface EngineStartAttribution {
   detail: ErrorDetail;
   message: string;
+  /** 保留多行且不被卡面 1000 字上限截断的完整脱敏错误正文。 */
+  fullMessage?: string;
 }
 
 /** 类型化启动错误：适配器/宿主抛出它，统一处理器原样信任。 */
 export class EngineStartError extends Error {
   readonly detail: ErrorDetail;
+  readonly fullMessage: string;
 
   constructor(detail: ErrorDetail, message: string) {
     super(normalizeErrorMessage(message) ?? message);
     this.name = 'EngineStartError';
+    this.fullMessage = redactErrorMessage(message) ?? this.message;
     // 331：raw 必须在适配层出口完成脱敏 + 截断，不能把结构化 raw 原样信任。
     const raw = normalizeErrorRaw(detail.raw?.text);
     this.detail = { ...detail, ...(raw ? { raw } : {}) };
@@ -48,9 +53,11 @@ function makeAttribution(input: {
   status?: number;
 }): EngineStartAttribution {
   const message = normalizeErrorMessage(input.message) ?? input.message;
+  const fullMessage = redactErrorMessage(input.message) ?? message;
   const raw = normalizeErrorRaw(input.raw);
   return {
     message,
+    ...(fullMessage !== message ? { fullMessage } : {}),
     detail: {
       source: sourceForErrorCause(input.cause),
       cause: input.cause,
@@ -82,7 +89,13 @@ function isSpawnErrno(err: unknown): err is NodeJS.ErrnoException {
  * - unknown：无法判定
  */
 export function attributeStartupError(err: unknown, stage: 'preflight' | 'build' | 'start' | 'unknown'): EngineStartAttribution {
-  if (err instanceof EngineStartError) return { detail: err.detail, message: err.message };
+  if (err instanceof EngineStartError) {
+    return {
+      detail: err.detail,
+      message: err.message,
+      ...(err.fullMessage !== err.message ? { fullMessage: err.fullMessage } : {}),
+    };
+  }
 
   if (isWorkspaceMissing(err)) {
     const cwd = err.cwd ?? '';

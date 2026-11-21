@@ -12,7 +12,6 @@ const helpers = {
       return undefined;
     }
   },
-  compactValue: (value: unknown) => String(value),
 };
 
 describe('xagentMessageView', () => {
@@ -47,6 +46,72 @@ describe('xagentMessageView', () => {
       verb: 'Retasked',
       object: 'xa_new',
       detail: 'taskId: xa_new\nsourceTaskId: xa_old\nretaskMode: retasked_with_handover\ndegraded: true',
+    });
+  });
+
+  it('preserves full multiline and >200-char resultSummary/error without truncation', () => {
+    const line1 = `heading-${'A'.repeat(240)}`;
+    const line2 = `body-${'B'.repeat(12_500)}-TAIL`;
+    const longMultilineSummary = `${line1}\n${line2}`;
+    const longError = `ERR-HEAD-${'E'.repeat(500)}\nERR-TAIL`;
+
+    expect(formatXAgentMessageView(
+      'agent_wait',
+      JSON.stringify({
+        ok: true,
+        settled: true,
+        tasks: [
+          { taskId: 'xa_long', engine: 'kimi', role: 'researcher', status: 'completed', resultSummary: `  ${longMultilineSummary}  ` },
+          { taskId: 'xa_err', engine: 'codex', status: 'failed', error: longError },
+          { taskId: 'xa_blank', engine: 'claude', status: 'completed', resultSummary: '   \n  ' },
+        ],
+      }),
+      helpers,
+    )).toEqual({
+      verb: 'Waited',
+      object: '3 agents',
+      detail: [
+        `- xa_long (researcher · kimi): completed — ${line1}\n  ${line2}`,
+        `- xa_err (codex): failed — ERR-HEAD-${'E'.repeat(500)}\n  ERR-TAIL`,
+        '- xa_blank (claude): completed',
+        'settled: true',
+      ].join('\n'),
+    });
+
+    expect(formatXAgentMessageView(
+      'agent_status',
+      JSON.stringify({
+        ok: true,
+        task: { taskId: 'xa_single', engine: 'kimi', status: 'completed', resultSummary: longMultilineSummary },
+      }),
+      helpers,
+    )).toEqual({
+      verb: 'Checked',
+      object: 'xa_single',
+      detail: [
+        'taskId: xa_single',
+        'engine: kimi',
+        'status: completed',
+        `resultSummary:\n  ${line1}\n  ${line2}`,
+      ].join('\n'),
+    });
+
+    expect(formatXAgentMessageView(
+      'agent_status',
+      JSON.stringify({
+        ok: true,
+        task: { taskId: 'xa_single_err', engine: 'codex', status: 'failed', error: longError, resultSummary: '' },
+      }),
+      helpers,
+    )).toEqual({
+      verb: 'Checked',
+      object: 'xa_single_err',
+      detail: [
+        `Error: ERR-HEAD-${'E'.repeat(500)}\n  ERR-TAIL`,
+        'taskId: xa_single_err',
+        'engine: codex',
+        'status: failed',
+      ].join('\n'),
     });
   });
 });

@@ -18,7 +18,7 @@ import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from '../contextOver
 import { trackToolUpsertAttribution } from '../fileMutationRisk';
 import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
 import { reconcileEngineExited } from './backgroundLivenessReconciler';
-import { formatLiveTextSnippet, formatToolUpsert } from './sessionPersistenceHelpers';
+import { formatLiveTextSnippet, formatToolUpsert, materializeTurnText } from './sessionPersistenceHelpers';
 import type { EventRouterHost } from './sessionRouterTypes';
 import type { LiveSession } from './sessionTypes';
 
@@ -608,12 +608,28 @@ function applyErrorEvent(
   }
 }
 
+const LIVE_TAIL_WINDOW_CHARS = 4_096;
+const LIVE_SNIPPET_THROTTLE_MS = 150;
+
+function hasTurnTextContent(host: EventRouterHost, sessionId: string): boolean {
+  if (host.turnText.get(sessionId)?.trim()) return true;
+  const chunks = host.turnTextChunks?.get(sessionId);
+  if (!chunks || chunks.length === 0) return false;
+  for (let i = chunks.length - 1; i >= 0; i--) {
+    if (chunks[i]?.trim()) return true;
+  }
+  return false;
+}
+
 export function resetTurnTextState(
   host: EventRouterHost,
   sessionId: string,
   opts?: { keepPlanDoc?: boolean },
 ): void {
   host.turnText.set(sessionId, '');
+  host.turnTextChunks?.delete(sessionId);
+  host.turnTextTail?.delete(sessionId);
+  host.liveSnippetAt?.delete(sessionId);
   host.turnFallback.delete(sessionId);
   if (!opts?.keepPlanDoc) host.turnPlanDoc.delete(sessionId);
 }
@@ -623,6 +639,7 @@ export function trackTurnTextEvent(host: EventRouterHost, sessionId: string, eve
     host.turnFresh.add(sessionId);
     host.turnOpen.add(sessionId);
     host.liveSnippets.delete(sessionId);
+    host.liveSnippetAt?.delete(sessionId);
   } else if (event.type === 'text.delta') {
     if (host.turnFresh.delete(sessionId)) {
       resetTurnTextState(host, sessionId);
@@ -634,12 +651,38 @@ export function trackTurnTextEvent(host: EventRouterHost, sessionId: string, eve
       resetTurnTextState(host, sessionId, { keepPlanDoc: true });
       host.turnOpen.add(sessionId);
     }
-    const full = (host.turnText.get(sessionId) ?? '') + event.text;
-    host.turnText.set(sessionId, full);
-    const snip = formatLiveTextSnippet(full);
-    if (snip) {
-      host.liveSnippets.set(sessionId, snip);
-      host.emitLiveSnippet(sessionId, snip);
+    let snippetInput: string;
+    if (host.turnTextChunks) {
+      let chunks = host.turnTextChunks.get(sessionId);
+      const seedTail = !chunks ? (host.turnText.get(sessionId) ?? '') : '';
+      if (!chunks) {
+        chunks = [];
+        host.turnTextChunks.set(sessionId, chunks);
+      }
+      if (event.text) chunks.push(event.text);
+      const prevTail = host.turnTextTail?.get(sessionId) ?? seedTail;
+      let tail = prevTail + event.text;
+      if (tail.length > LIVE_TAIL_WINDOW_CHARS) {
+        const sliceStart = tail.length - LIVE_TAIL_WINDOW_CHARS;
+        const nl = tail.indexOf('\n', sliceStart);
+        tail = nl >= 0 && nl + 1 < tail.length ? tail.slice(nl + 1) : tail.slice(sliceStart);
+      }
+      host.turnTextTail?.set(sessionId, tail);
+      snippetInput = tail;
+    } else {
+      const full = (host.turnText.get(sessionId) ?? '') + event.text;
+      host.turnText.set(sessionId, full);
+      snippetInput = full;
+    }
+    const now = Date.now();
+    const lastAt = host.liveSnippetAt?.get(sessionId) ?? 0;
+    if (!host.liveSnippetAt || now - lastAt >= LIVE_SNIPPET_THROTTLE_MS || !host.liveSnippets.has(sessionId)) {
+      const snip = formatLiveTextSnippet(snippetInput);
+      if (snip) {
+        host.liveSnippetAt?.set(sessionId, now);
+        host.liveSnippets.set(sessionId, snip);
+        host.emitLiveSnippet(sessionId, snip);
+      }
     }
   } else if (event.type === 'tool.upsert') {
     if (
@@ -655,9 +698,11 @@ export function trackTurnTextEvent(host: EventRouterHost, sessionId: string, eve
       if (host.turnFresh.delete(sessionId)) {
         resetTurnTextState(host, sessionId);
       } else {
-        const prev = (host.turnText.get(sessionId) ?? '').trim();
+        const prev = materializeTurnText(host, sessionId).trim();
         if (prev) host.turnFallback.set(sessionId, prev);
         host.turnText.set(sessionId, '');
+        host.turnTextChunks?.delete(sessionId);
+        host.turnTextTail?.delete(sessionId);
       }
     }
   } else if (event.type === 'plan.document') {
@@ -672,7 +717,7 @@ export function trackTurnTextEvent(host: EventRouterHost, sessionId: string, eve
       host.emitLiveSnippet(sessionId, snip);
     }
   } else if (event.type === 'thinking.delta') {
-    if (!host.turnText.get(sessionId)?.trim()) {
+    if (!hasTurnTextContent(host, sessionId)) {
       const thinkSnip = formatLiveTextSnippet(event.text);
       if (thinkSnip) {
         const snip = `思考中: ${thinkSnip}`;
@@ -684,8 +729,12 @@ export function trackTurnTextEvent(host: EventRouterHost, sessionId: string, eve
     host.turnOpen.delete(sessionId);
     host.turnFresh.delete(sessionId);
     host.liveSnippets.delete(sessionId);
+    host.liveSnippetAt?.delete(sessionId);
+    const closedText = materializeTurnText(host, sessionId).trim();
+    host.turnTextChunks?.delete(sessionId);
+    host.turnTextTail?.delete(sessionId);
     const fallback = (host.turnFallback.get(sessionId) ?? '').trim();
-    if (!(host.turnText.get(sessionId) ?? '').trim() && fallback) {
+    if (!closedText && fallback) {
       log.debug('session', 'turn ended without closing text; transcript falls back to pre-tool segment', {
         sessionId,
         fallbackChars: fallback.length,

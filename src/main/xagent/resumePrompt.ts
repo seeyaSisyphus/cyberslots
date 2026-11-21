@@ -31,7 +31,7 @@ export function buildXAgentRetaskHandoverPrompt(source: XAgentTaskRecord, prompt
 
 export function buildXAgentHandoverPrompt(task: XAgentTaskRecord): string {
   const originalPrompt = task.initialPrompt?.trim() ?? '';
-  const snapshot = task.recoverySnapshot?.trim();
+  const snapshot = task.recoverySnapshot?.trim() || task.resultSummary?.trim();
   return [
     'The host application restarted and the original child session is unavailable. This is an explicit handover into a fresh child session, not proof that every previous action completed.',
     'Inspect the current workspace before acting. Before repeating any tool call, file edit, command, network request, or other side effect, verify whether it already completed. Never repeat completed work or blindly retry an action whose outcome is uncertain.',

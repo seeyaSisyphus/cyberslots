@@ -9,9 +9,9 @@
  *   5. 终态即时释放子会话运行时并保留复用现场；父会话关闭或保留期到期再删除派生记录。
  */
 
-import { cutTail, cutText } from '@shared/text';
+import { redactErrorMessage } from '@shared/errorDetail';
 import type { EngineEvent, UsageInfo, UsageModelSegment } from '@shared/types';
-import { XAGENT_RESULT_MAX_CHARS, type XAgentAccess, type XAgentResumeMode, type XAgentRetaskMode, type XAgentTaskRecord } from '@shared/xagent';
+import type { XAgentAccess, XAgentResumeMode, XAgentRetaskMode, XAgentTaskRecord } from '@shared/xagent';
 import { canResumeXAgentTask, findActiveXAgentChildUser, isXAgentTerminalStatus, mapTurnStopReasonToXAgentStatus, transitionXAgentStatus } from '@shared/xagentStateMachine';
 import { settleEngineTurn, type TurnSettleResult } from '../infra/turnSettle';
 import type { ApprovalRelay } from './ApprovalRelay';
@@ -104,6 +104,18 @@ function hasPositiveUsageTokens(usage?: UsageInfo): boolean {
 
 function sumMetric(a?: number, b?: number): number | undefined {
   return a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
+}
+
+function positiveOrUndefined(n: number | undefined): number | undefined {
+  return n !== undefined && n > 0 ? n : undefined;
+}
+
+function compactDefined<T extends Record<string, unknown>>(obj: T): Partial<T> {
+  const out: Partial<T> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) (out as Record<string, unknown>)[k] = v;
+  }
+  return out;
 }
 
 function usageSegments(usage: UsageInfo, fallbackModel?: string): UsageModelSegment[] | undefined {
@@ -565,10 +577,17 @@ export class ChildRunner {
       }
     } catch (err) {
       if (!run.settled && !run.stopGate && !run.cancelled && !run.timedOut && !run.preserveForRestart) {
+        const errMessage =
+          run.lastError ??
+          (err && typeof err === 'object' && 'fullMessage' in err && typeof err.fullMessage === 'string'
+            ? err.fullMessage
+            : err instanceof Error
+              ? (redactErrorMessage(err.message) ?? err.message)
+              : (redactErrorMessage(String(err)) ?? String(err)));
         await this.finishTerminal(run, {
           status: 'failed',
           closeReason: 'failed',
-          error: err instanceof Error ? err.message : String(err),
+          error: errMessage,
         });
       }
     }
@@ -660,7 +679,7 @@ export class ChildRunner {
         return;
       }
       if (event.type === 'error') {
-        run.lastError = event.message;
+        run.lastError = event.fullMessage ?? event.message;
         return;
       }
       if (event.type === 'session.status') {
@@ -887,13 +906,15 @@ export class ChildRunner {
       await this.finishTerminal(run, {
         status: opts.status,
         closeReason: opts.closeReason,
-        ...(opts.error !== undefined ? { error: opts.error } : {}),
-        ...(taskUsage ? { usage: taskUsage } : {}),
-        ...(taskCostUsd !== undefined ? { costUsd: taskCostUsd } : {}),
-        ...(picked?.resolvedModel ? { resolvedModel: picked.resolvedModel } : {}),
-        ...(picked?.genMs !== undefined ? { genMs: picked.genMs } : {}),
-        ...(picked?.rateMs !== undefined ? { rateMs: picked.rateMs } : {}),
-        ...(picked?.rateOutput !== undefined ? { rateOutput: picked.rateOutput } : {}),
+        ...compactDefined({
+          error: opts.error,
+          usage: taskUsage,
+          costUsd: taskCostUsd,
+          resolvedModel: picked?.resolvedModel || undefined,
+          genMs: picked?.genMs,
+          rateMs: picked?.rateMs,
+          rateOutput: picked?.rateOutput,
+        }),
         skipTerminalXlog: true,
       });
     } finally {
@@ -920,7 +941,7 @@ export class ChildRunner {
       mapped.closeReason = 'timed_out';
     }
     const transcript = run.childSessionId ? this.sessions.transcript(run.childSessionId).trim() : '';
-    const summary = transcript ? cutText(transcript, XAGENT_RESULT_MAX_CHARS) : undefined;
+    const summary = transcript || undefined;
     if (result.quotaExhausted && !transcript && mapped.status === 'completed') {
       mapped.status = 'failed';
       mapped.closeReason = 'failed';
@@ -961,15 +982,17 @@ export class ChildRunner {
     await this.finishTerminal(run, {
       status: mapped.status,
       closeReason: mapped.closeReason,
-      resultSummary: summary,
-      error,
-      usage: taskUsage,
-      costUsd: taskCostUsd,
-      ...(genMs !== undefined && genMs > 0 ? { genMs } : {}),
-      ...(rateMs !== undefined && rateMs > 0 ? { rateMs } : {}),
-      ...(rateOutput !== undefined && rateOutput > 0 ? { rateOutput } : {}),
-      resolvedModel: effectiveModel,
-      stopReason: result.stopReason,
+      ...compactDefined({
+        resultSummary: summary,
+        error,
+        usage: taskUsage,
+        costUsd: taskCostUsd,
+        genMs: positiveOrUndefined(genMs),
+        rateMs: positiveOrUndefined(rateMs),
+        rateOutput: positiveOrUndefined(rateOutput),
+        resolvedModel: effectiveModel,
+        stopReason: result.stopReason,
+      }),
     });
   }
 
@@ -1047,14 +1070,17 @@ export class ChildRunner {
       closeReason: outcome.closeReason,
       endedAt,
       pendingApproval: undefined,
-      ...(outcome.resolvedModel ? { resolvedModel: outcome.resolvedModel } : {}),
-      ...(outcome.resultSummary !== undefined ? { resultSummary: outcome.resultSummary, recoverySnapshot: outcome.resultSummary } : {}),
-      ...(outcome.error !== undefined ? { error: outcome.error } : {}),
-      ...(usage ? { usage } : {}),
-      ...(costUsd !== undefined ? { costUsd } : {}),
-      ...(outcome.genMs !== undefined ? { genMs: outcome.genMs } : {}),
-      ...(outcome.rateMs !== undefined ? { rateMs: outcome.rateMs } : {}),
-      ...(outcome.rateOutput !== undefined ? { rateOutput: outcome.rateOutput } : {}),
+      ...(outcome.resultSummary !== undefined ? { recoverySnapshot: undefined } : {}),
+      ...compactDefined({
+        resolvedModel: outcome.resolvedModel || undefined,
+        resultSummary: outcome.resultSummary,
+        error: outcome.error,
+        usage,
+        costUsd,
+        genMs: outcome.genMs,
+        rateMs: outcome.rateMs,
+        rateOutput: outcome.rateOutput,
+      }),
     });
 
     if (!outcome.skipTerminalXlog) {
@@ -1152,14 +1178,14 @@ export class ChildRunner {
     const taskCostUsd = subtractRetaskCost(snapshotCost, run.costSubtract);
     const costUsd = sumMetric(run.costBaseline, taskCostUsd);
     if (totalUsageTokens(usage) < totalUsageTokens(task.usage)) return;
-    this.store.update(run.taskId, {
-      ...(usage ? { usage } : {}),
-      ...(costUsd !== undefined ? { costUsd } : {}),
-      ...(model ? { resolvedModel: model } : {}),
-      ...(snapshot.genMs !== undefined ? { genMs: snapshot.genMs } : {}),
-      ...(snapshot.rateMs !== undefined ? { rateMs: snapshot.rateMs } : {}),
-      ...(snapshot.rateOutput !== undefined ? { rateOutput: snapshot.rateOutput } : {}),
-    });
+    this.store.update(run.taskId, compactDefined({
+      usage,
+      costUsd,
+      resolvedModel: model || undefined,
+      genMs: snapshot.genMs,
+      rateMs: snapshot.rateMs,
+      rateOutput: snapshot.rateOutput,
+    }));
   }
 
   private releaseRun(run: ActiveChildRun, reason: string): Promise<void> {
@@ -1257,15 +1283,15 @@ export class ChildRunner {
           : undefined;
         const costUsd = sumMetric(run.costBaseline, snapshotCost);
         const transcript = this.sessions.transcript(run.childSessionId).trim();
-        this.store.update(run.taskId, {
-          ...(usage ? { usage } : {}),
-          ...(costUsd !== undefined ? { costUsd } : {}),
-          ...(snap?.genMs !== undefined ? { genMs: snap.genMs } : {}),
-          ...(snap?.rateMs !== undefined ? { rateMs: snap.rateMs } : {}),
-          ...(snap?.rateOutput !== undefined ? { rateOutput: snap.rateOutput } : {}),
-          ...(fallbackModel ? { resolvedModel: fallbackModel } : {}),
-          ...(transcript ? { recoverySnapshot: cutTail(transcript, XAGENT_RESULT_MAX_CHARS) } : {}),
-        });
+        this.store.update(run.taskId, compactDefined({
+          usage,
+          costUsd,
+          genMs: snap?.genMs,
+          rateMs: snap?.rateMs,
+          rateOutput: snap?.rateOutput,
+          resolvedModel: fallbackModel || undefined,
+          recoverySnapshot: transcript || undefined,
+        }));
       }
       xlog('info', 'child.retained', {
         taskId: run.taskId,

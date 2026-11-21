@@ -16,7 +16,6 @@ export interface XAgentMessageViewHelpers {
   asRecord: (v: unknown) => Record<string, unknown> | undefined;
   trimmedString: (v: unknown) => string | undefined;
   parseResultJson: (text: string | undefined) => unknown;
-  compactValue: (v: unknown) => string;
 }
 
 const XAGENT_VERBS: Record<XAgentToolName, string> = {
@@ -33,6 +32,10 @@ function xagentTaskCountLabel(tasks: unknown[]): string {
   return `${tasks.length} ${tasks.length === 1 ? 'agent' : 'agents'}`;
 }
 
+function indentContinuation(text: string): string {
+  return text.includes('\n') ? text.replace(/\n/g, '\n  ') : text;
+}
+
 /** 格式化 XAgent 7 工具调用结果为 `{ verb, object?, detail? }`；非 XAgent 工具返回 `undefined`。 */
 export function formatXAgentMessageView(
   toolName: string | undefined,
@@ -45,7 +48,7 @@ export function formatXAgentMessageView(
     (fallbackTitle && /cyberslots[-_]agents/i.test(fallbackTitle) ? extractXAgentToolName(fallbackTitle) : undefined);
   if (!tool) return undefined;
 
-  const { asRecord, trimmedString, parseResultJson, compactValue } = helpers;
+  const { asRecord, trimmedString, parseResultJson } = helpers;
   const verb = XAGENT_VERBS[tool];
   const rec = asRecord(parseResultJson(raw));
   if (!rec) return { verb };
@@ -68,7 +71,7 @@ export function formatXAgentMessageView(
   const lines: string[] = [];
   const err = trimmedString(rec.error) ?? trimmedString(singleTask?.error);
   const code = trimmedString(rec.code);
-  if (err) lines.push(code ? `Error (${code}): ${err}` : `Error: ${err}`);
+  if (err) lines.push(code ? `Error (${code}): ${indentContinuation(err)}` : `Error: ${indentContinuation(err)}`);
 
   if (Array.isArray(rec.tasks)) {
     for (const item of rec.tasks) {
@@ -79,7 +82,7 @@ export function formatXAgentMessageView(
       const st = trimmedString(taskRec.status) ?? '';
       const msgText = trimmedString(taskRec.resultSummary) ?? trimmedString(taskRec.error);
       lines.push(
-        `- ${tid}${who ? ` (${who})` : ''}${st ? `: ${st}` : ''}${msgText ? ` — ${compactValue(msgText)}` : ''}`,
+        `- ${tid}${who ? ` (${who})` : ''}${st ? `: ${st}` : ''}${msgText ? ` — ${indentContinuation(msgText)}` : ''}`,
       );
     }
   }
@@ -89,7 +92,9 @@ export function formatXAgentMessageView(
     if (val) lines.push(`${key}: ${val}`);
   }
   const summary = singleTask ? trimmedString(singleTask.resultSummary) : trimmedString(rec.resultSummary);
-  if (summary) lines.push(`resultSummary: ${compactValue(summary)}`);
+  if (summary) {
+    lines.push(summary.includes('\n') ? `resultSummary:\n  ${indentContinuation(summary)}` : `resultSummary: ${summary}`);
+  }
   for (const key of ['settled', 'timedOut', 'delivered', 'steered', 'cancelled', 'alreadyTerminal', 'alreadyActive', 'degraded'] as const) {
     const bVal = typeof rec[key] === 'boolean' ? rec[key] : singleTask && typeof singleTask[key] === 'boolean' ? singleTask[key] : undefined;
     if (typeof bVal === 'boolean') lines.push(`${key}: ${bVal}`);

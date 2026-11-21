@@ -54,6 +54,8 @@ export interface DeriveTaskCardViewModelInput {
   readonly eventsDeferred?: boolean;
   readonly tailDeferred?: boolean;
   readonly transcriptDeferred?: boolean;
+  readonly detailDeferred?: boolean;
+  readonly detailMatchesTaskPrompt?: boolean;
 }
 
 export type TaskResultLabelKey =
@@ -106,12 +108,18 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
     eventsDeferred,
     tailDeferred,
     transcriptDeferred,
+    detailDeferred,
+    detailMatchesTaskPrompt,
   } = input;
 
   const legacyMembers = transcriptIds ?? subagent?.transcriptIds ?? [];
   const legacyBatch = legacyMembers.length > 1;
   const briefInBubble = Boolean(taskPrompt);
-  const briefOnly = Boolean(summary) && !receipt && (briefInBubble ? summary === taskPrompt : active);
+  const briefOnly = receipt
+    ? false
+    : summary !== undefined
+      ? Boolean(summary) && (briefInBubble ? summary === taskPrompt : active)
+      : Boolean(detailDeferred && detailMatchesTaskPrompt);
   const showResult = shouldRenderSubagentResult({
     summary,
     taskPrompt,
@@ -156,7 +164,8 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
         statsMissing ||
         eventsDeferred ||
         tailDeferred ||
-        transcriptDeferred,
+        transcriptDeferred ||
+        detailDeferred,
     );
   const hasBottomContent = Boolean(progressLine) || Boolean(activity) || (open && hasDetail);
   const showSweep = active && hasBottomContent;

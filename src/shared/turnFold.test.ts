@@ -3473,6 +3473,35 @@ describe('代理间消息类工具人话化（SendMessage / ListAgents）', () =
     expect(toolLabel(waitCall as never)).toEqual({ verb: 'Waited', object: '1 agent' });
     expect(agentMessageDetail(waitCall)).toContain('xt-1 (auditor · codex): completed — done');
 
+    const longLine1 = `line1-${'X'.repeat(240)}`;
+    const longLine2 = `line2-${'Y'.repeat(120)}-END`;
+    const longSummary = `${longLine1}\n${longLine2}`;
+    const longWaitCall = {
+      title: 'agent_wait',
+      toolName: 'mcp__cyberslots_agents__agent_wait',
+      content: {
+        text: JSON.stringify({
+          ok: true,
+          settled: true,
+          tasks: [{ taskId: 'xt-long', engine: 'kimi', role: 'analyst', status: 'completed', resultSummary: longSummary }],
+        }),
+      },
+    };
+    expect(agentMessageDetail(longWaitCall)).toBe(
+      `- xt-long (analyst · kimi): completed — ${longLine1}\n  ${longLine2}\nsettled: true`,
+    );
+
+    expect(agentMessageDetail({
+      title: 'agent_status',
+      toolName: 'mcp:cyberslots-agents:agent_status',
+      content: {
+        text: JSON.stringify({
+          ok: true,
+          task: { taskId: 'xt-single', engine: 'kimi', status: 'completed', resultSummary: longSummary },
+        }),
+      },
+    })).toBe(`taskId: xt-single\nengine: kimi\nstatus: completed\nresultSummary:\n  ${longLine1}\n  ${longLine2}`);
+
     expect(
       toolLabel({
         title: 'agent_send',

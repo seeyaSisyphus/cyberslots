@@ -57,9 +57,6 @@ export const XAGENT_RELEASE_SLA_MS = 5 * 60_000;
 /** Auto-Return 合并防抖窗口（毫秒）。 */
 export const XAGENT_RETURN_DEBOUNCE_MS = 3_000;
 
-/** 单个子任务返回摘要与自动回传正文的最大字符预算。 */
-export const XAGENT_RESULT_MAX_CHARS = 12_000;
-
 export interface XAgentPendingApproval {
   /** 映射到父会话权限系统的复合 ID（`xagent:<taskId>:<childReqId>`）。 */
   requestId: string;

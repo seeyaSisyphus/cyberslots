@@ -74,6 +74,9 @@ export interface EventRouterHost {
   readonly pendingGoalDoneMsg: Map<string, import('@shared/types').UnifiedMessage>;
   readonly steerCancelInFlight: Map<string, { forwarded: boolean; refs: number }>;
   readonly turnText: Map<string, string>;
+  readonly turnTextChunks?: Map<string, string[]>;
+  readonly turnTextTail?: Map<string, string>;
+  readonly liveSnippetAt?: Map<string, number>;
   readonly turnOpen: Set<string>;
   readonly turnFresh: Set<string>;
   readonly turnFallback: Map<string, string>;

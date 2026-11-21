@@ -44,6 +44,11 @@ export interface McpToolResult {
   isError?: boolean;
 }
 
+export interface XAgentToolCallMeta {
+  callId?: string;
+  onDeliverySettled?: (cb: (ok: boolean) => void) => void;
+}
+
 function selectCatalogModelsForStatus(
   models: readonly XAgentCatalogModelEntry[] | undefined,
   defaultModelId: string | undefined,
@@ -341,7 +346,7 @@ export class XAgentService {
     parentSessionId: string,
     rawName: string,
     args: Record<string, unknown>,
-    meta?: { callId?: string },
+    meta?: XAgentToolCallMeta,
   ): Promise<McpToolResult> {
     const toolName = extractXAgentToolName(rawName);
     if (!toolName) {
@@ -351,7 +356,7 @@ export class XAgentService {
       case 'agent_spawn':
         return this.handleSpawn(parentSessionId, args);
       case 'agent_wait':
-        return this.handleWait(parentSessionId, args, meta?.callId);
+        return this.handleWait(parentSessionId, args, meta);
       case 'agent_send':
         return this.handleSend(parentSessionId, args);
       case 'agent_resume':
@@ -744,9 +749,9 @@ export class XAgentService {
   private async handleWait(
     parentSessionId: string,
     args: Record<string, unknown>,
-    rawCallId?: string,
+    meta?: XAgentToolCallMeta,
   ): Promise<McpToolResult> {
-    const callId = rawCallId?.trim() || `w_${randomUUID().slice(0, 8)}`;
+    const callId = meta?.callId?.trim() || `w_${randomUUID().slice(0, 8)}`;
     const mode: 'all' | 'any' = args.mode === 'any' ? 'any' : 'all';
     const settingsTimeout = this.deps.settings.getSettings().xagent.waitTimeoutSec;
     let timeoutSec = settingsTimeout;
@@ -792,13 +797,12 @@ export class XAgentService {
       targets = parentTasks.filter((t) => isXAgentActiveStatus(t.status));
       if (targets.length === 0) {
         const recentTerminal = parentTasks.filter((t) => isXAgentTerminalStatus(t.status) && !t.returnedToParent);
-        this.markReturned(recentTerminal);
-        return jsonResult({
+        return this.deliverWaitResult(parentSessionId, recentTerminal, {
           ok: true,
           settled: true,
           timedOut: false,
           tasks: recentTerminal.map((t) => toPublicTaskView(t)),
-        });
+        }, meta);
       }
     }
 
@@ -807,27 +811,35 @@ export class XAgentService {
       xlog('info', 'wait.started', { parentSessionId, callId, targetCount: targetIdSet.size, mode });
       xlog('info', 'wait.settled', { parentSessionId, callId, reason: 'already_settled', timedOut: false });
       const latestTargets = this.collectTargets(targetIdSet);
-      this.markReturned(latestTargets.filter((t) => isXAgentTerminalStatus(t.status)));
-      return jsonResult({
-        ok: true,
-        settled: true,
-        timedOut: false,
-        tasks: latestTargets.map((t) => toPublicTaskView(t)),
-        ...(missing.length > 0 ? { missing } : {}),
-      });
+      return this.deliverWaitResult(
+        parentSessionId,
+        latestTargets.filter((t) => isXAgentTerminalStatus(t.status)),
+        {
+          ok: true,
+          settled: true,
+          timedOut: false,
+          tasks: latestTargets.map((t) => toPublicTaskView(t)),
+          ...(missing.length > 0 ? { missing } : {}),
+        },
+        meta,
+      );
     }
 
     if (pollOnly) {
       const latestTargets = this.collectTargets(targetIdSet);
-      this.markReturned(latestTargets.filter((t) => isXAgentTerminalStatus(t.status)));
-      return jsonResult({
-        ok: true,
-        settled: false,
-        timedOut: false,
-        reason: 'poll',
-        tasks: latestTargets.map((t) => toPublicTaskView(t)),
-        ...(missing.length > 0 ? { missing } : {}),
-      });
+      return this.deliverWaitResult(
+        parentSessionId,
+        latestTargets.filter((t) => isXAgentTerminalStatus(t.status)),
+        {
+          ok: true,
+          settled: false,
+          timedOut: false,
+          reason: 'poll',
+          tasks: latestTargets.map((t) => toPublicTaskView(t)),
+          ...(missing.length > 0 ? { missing } : {}),
+        },
+        meta,
+      );
     }
 
     xlog('info', 'wait.started', { parentSessionId, callId, targetCount: targetIdSet.size, mode });
@@ -849,15 +861,19 @@ export class XAgentService {
     });
 
     const latestTargets = this.collectTargets(targetIdSet);
-    this.markReturned(latestTargets.filter((t) => isXAgentTerminalStatus(t.status)));
-    return jsonResult({
-      ok: true,
-      settled: outcome.settled,
-      timedOut: outcome.timedOut,
-      reason: outcome.reason,
-      tasks: latestTargets.map((t) => toPublicTaskView(t)),
-      ...(missing.length > 0 ? { missing } : {}),
-    });
+    return this.deliverWaitResult(
+      parentSessionId,
+      latestTargets.filter((t) => isXAgentTerminalStatus(t.status)),
+      {
+        ok: true,
+        settled: outcome.settled,
+        timedOut: outcome.timedOut,
+        reason: outcome.reason,
+        tasks: latestTargets.map((t) => toPublicTaskView(t)),
+        ...(missing.length > 0 ? { missing } : {}),
+      },
+      meta,
+    );
   }
 
   private async handleSend(parentSessionId: string, args: Record<string, unknown>): Promise<McpToolResult> {
@@ -1299,6 +1315,40 @@ export class XAgentService {
       if (t) out.push(t);
     }
     return out;
+  }
+
+  private deliverWaitResult(
+    parentSessionId: string,
+    terminalTasks: readonly XAgentTaskRecord[],
+    payload: Record<string, unknown>,
+    meta?: XAgentToolCallMeta,
+  ): McpToolResult {
+    const unreturnedIds = terminalTasks
+      .filter((t) => !t.returnedToParent && t.closeReason !== 'parent_closed')
+      .map((t) => t.id);
+    if (!meta?.onDeliverySettled) {
+      this.markReturned(terminalTasks);
+      return jsonResult(payload);
+    }
+    meta.onDeliverySettled((ok) => {
+      if (ok) {
+        this.markReturnedByIds(parentSessionId, unreturnedIds);
+      } else if (unreturnedIds.length > 0) {
+        xlog('warn', 'wait.delivery_failed', { parentSessionId, reason: 'transport_aborted', count: unreturnedIds.length });
+        this.returns.schedule(parentSessionId);
+      }
+    });
+    return jsonResult(payload);
+  }
+
+  private markReturnedByIds(parentSessionId: string, ids: readonly string[]): void {
+    if (ids.length === 0) return;
+    const records: XAgentTaskRecord[] = [];
+    for (const id of ids) {
+      const task = this.deps.store.get(id);
+      if (task && task.parentSessionId === parentSessionId) records.push(task);
+    }
+    this.markReturned(records);
   }
 
   private markReturned(tasks: readonly XAgentTaskRecord[]): void {

@@ -21,6 +21,7 @@ import { describe, expect, it } from 'vitest';
 
 const ROOT = join(import.meta.dirname, '..', '..', '..');
 const relaySrc = readFileSync(join(ROOT, 'resources', 'relay-server', 'relay.js'), 'utf8');
+const standaloneRelaySrc = readFileSync(join(ROOT, 'resources', 'relay-server', 'deploy-standalone.sh'), 'utf8');
 const legSrc = readFileSync(join(ROOT, 'src', 'main', 'remote', 'relayLeg.ts'), 'utf8');
 
 /** 从源码里取 `NAME = a * b * c;` / `name: a * b * c,` 的字面量并求值。
@@ -38,18 +39,24 @@ function constOf(src: string, name: string, where: string): number {
 const MIB = 1024 * 1024;
 
 describe('中继单帧上限：relay ⇄ host 同口径', () => {
-  it('relay 与 relayLeg 的 maxPayload 都是 32MiB（只改一处必红）', () => {
+  it('relay、deploy-standalone.sh 与 relayLeg 的 maxPayload 都是 32MiB（只改一处必红）', () => {
     expect(constOf(relaySrc, 'MAX_PAYLOAD', 'relay.js')).toBe(32 * MIB);
+    expect(constOf(standaloneRelaySrc, 'MAX_PAYLOAD', 'deploy-standalone.sh')).toBe(32 * MIB);
     expect(constOf(legSrc, 'maxPayload', 'relayLeg.ts')).toBe(32 * MIB);
   });
 
-  it('软阈值告警存在、严格低于硬闸，且真的挂在 message 处理链上', () => {
-    const hard = constOf(relaySrc, 'MAX_PAYLOAD', 'relay.js');
-    const soft = constOf(relaySrc, 'SOFT_PAYLOAD_WARN', 'relay.js');
-    expect(soft).toBe(8 * MIB);
-    expect(soft).toBeLessThan(hard);
-    // 只声明不接线 = 空转；判定式与日志字段都要在，否则「看见增长趋势」这个目的落空
-    expect(relaySrc).toMatch(/data\.length\s*>\s*SOFT_PAYLOAD_WARN/);
-    expect(relaySrc).toMatch(/bytes:\s*data\.length/);
+  it('软阈值告警在 relay.js 与 deploy-standalone.sh 均存在、严格低于硬闸，且真的挂在 message 处理链上', () => {
+    for (const [label, src] of [
+      ['relay.js', relaySrc],
+      ['deploy-standalone.sh', standaloneRelaySrc],
+    ] as const) {
+      const hard = constOf(src, 'MAX_PAYLOAD', label);
+      const soft = constOf(src, 'SOFT_PAYLOAD_WARN', label);
+      expect(soft).toBe(8 * MIB);
+      expect(soft).toBeLessThan(hard);
+      // 只声明不接线 = 空转；判定式与日志字段都要在，否则「看见增长趋势」这个目的落空
+      expect(src).toMatch(/data\.length\s*>\s*SOFT_PAYLOAD_WARN/);
+      expect(src).toMatch(/bytes:\s*data\.length/);
+    }
   });
 });

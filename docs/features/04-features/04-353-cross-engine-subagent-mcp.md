@@ -69,9 +69,9 @@
 
 - **三档模式**（`XAgentSettings.defaultReturnMode`）：`always` 自动回灌 / `ask` 只点亮 rail 的「回传结果」按钮等用户点 / `off` 不回传（仍可 `agent_wait` 主动取）。
 - **让行条件**：父会话 `running|awaiting|starting` → 延迟 3s 重试；用户在输入框活跃（composer presence，15s 窗口）→ 同样让行，避免把用户正在写的草稿顶掉。
-- **合并防抖**：同一父会话并发完成的多个子任务合并成**一次**回传回合（`formatMergedReturnPrompt`，正文预算 `XAGENT_RESULT_MAX_CHARS = 12000`）。
+- **合并防抖**：同一父会话并发完成的多个子任务合并成**一次**回传回合（`formatMergedReturnPrompt`）；**自 2026-11-21 起不再有正文预算**，结论全文原样回传（见下方 §14）。
 - **防死循环**：每轮用户交互至多自动唤醒父会话 1 次（`notifyParentUserTurn` 复位），自动派发失败最多重试 3 次（`MAX_AUTO_RETURN_RETRIES`）。
-- **不谎报**：`parent_closed` / 已回传过的任务不重复回灌；`ask` 模式下按钮只在真有 `askReturn` 待办时出现。
+- **不谎报**：`parent_closed` / 已回传过的任务不重复回灌；`ask` 模式下按钮只在真有 `askReturn` 待办时出现。`returnedToParent` 只在投递确认成功后置位，投递失败会回滚并补一次 Auto-Return（§14）。
 
 ---
 
@@ -231,6 +231,57 @@
 - 定向：`builtinMcpBudget` / `emulateTool` / `XAgentService` / `sessionCoordinators.unit` / `BrowserServiceBuiltin` **5 文件 / 73 例**终态复跑全绿；同批次完整定向覆盖 25 文件 / 597 例、浏览器补充 10 文件 / 152 例、session 包 8 文件 / 65 例、`engineParity` 32 例全绿。
 - 静态：`npm run typecheck`（node / web / mobile / tests 四段 + 全链守卫）通过；`arch-budget-guard` / `contract-verify` / `xagent-boundary-guard` / `scope:check` / `verify:artifacts` 通过。按契约 417 **未跑全量**。
 - **待用户实测**：重载主进程后新开 Antigravity 会话，确认 `agent_spawn` / `emulate` / `mock_route` 均在工具面且可调用；在隔离 worktree 多根父会话分别以 `shared` / `worktree` 派发跨引擎子代理，确认子会话 `cwd` 不逃逸、变更能在父会话清单看到、父分支缺失时父会话收到降级提示。
+
+---
+
+## 14. 2026-11-21 收口：结论回传零截断 · `agent_wait` 投递结算 · 大正文远端按需取回
+
+用户附手机截图报「xagent 结论回传有长度限制？把这些限制统统去除」—— 截图正文即回传结论在末尾被「摘要长度上限」截断。判据：**主体属功能设计遗漏** —— 「子代理结论必须完整交给父会话」这句语义从未被写成不变式，链路上反而叠了三层内容刀口；`agent_wait` 也从未定义「投递成功」判据。经 Kimi 跨引擎只读审核后用户追加裁定：**XAgent 是通用 MCP，不为某一引擎的帧上限（OMP 1 MiB）做特化处理** —— 目标引擎侧的特化拦截链路整体回退，只保留通用投递确认与失败补救（契约 641 / 642）。
+
+### 14.1 内容刀口全清（契约 641）
+
+- `@shared/xagent` 删除 `XAGENT_RESULT_MAX_CHARS`（原 `12_000`）。
+- `XAgentTaskStore.upsert` / `update` 不再钳长 `resultSummary`；`ChildRunner` 终态直接取完整转录（原 `cutText` 删）、`dispose` 保留完整 `recoverySnapshot`（原 `cutTail` 删，交接续跑拿到的是全文而不是尾巴）。
+- `formatMergedReturnPrompt` 去掉 `maxTotalChars` 总预算与逐条预算，合并回传不再出现 `…[truncated]` 尾标。
+- `formatXAgentMessageView` 去掉 200 字 `compactValue` 单行压缩：多行结论按 `resultSummary:` + 缩进续行原样展开，工具卡明细与 `agent_wait` / `agent_status` 返回都吃同一条。
+- 通用件不再为单一引擎的帧上限回填截断：外部引擎自身的帧上限属该引擎的传输约束，XAgent 侧只做投递确认与失败补救。
+
+### 14.2 `agent_wait` 投递结算与失败回退 Auto-Return（契约 641）
+
+- 通用 loopback 新增 `McpToolCallMeta.onDeliverySettled`（`src/main/infra/mcpLoopback.ts`）：响应**真正写完**（HTTP 200 的 `end` 回调且 `res.writableFinished`）才回调 `true`；`req aborted` / `res error` / 非正常 `close` 回调 `false`；首个结算态获胜且只触发一次，早于回调注册的断连在注册时**立即重放** `false`。
+- `XAgentService.deliverWaitResult` 只在 `true` 时 `markReturned`；`false` 时回滚该批任务的 `returnedToParent` 并立即调度 Auto-Return 补救，日志事件 `wait.delivery_failed`（`@shared/xagentLogEvents` 与 `.agents/skills/xagent-diagnostics` 白名单同步）。三参旧调用保留即时标记的兼容路径。
+- 判定客户端断连**只读传输层中止/关闭事件**，不得用 Node `req.destroyed` —— 读完请求体后 `autoDestroy` 恒为 `true`，实测会把成功响应误挂到超时。
+
+### 14.3 流式正文 O(1) 累计
+
+原实现每次 `text.delta` 都整段拼接并对全文 `split` 求尾部摘要（长结论下近似平方级）。改为 `turnTextChunks` 分块累计 + `materializeTurnText` 结算时拼回 + `LIVE_TAIL_WINDOW_CHARS = 4_096` 有界尾窗，实时摘要只读尾窗，150ms 节流不变。
+
+### 14.4 启动错误全文保留
+
+`EngineStartError.fullMessage` 保留脱敏后的多行原文，XAgent `error` 与失败卡优先取它，不再被 `normalizeErrorMessage` 的 1,000 字单行归一提前吃掉（平台原始错误仍由 `raw` 侧上限单独守护）。
+
+### 14.5 远端大正文按需取回（契约 642）
+
+- `stripXAgentTaskPayloadsForRemote` 剥离 `xagent.tasksChanged` / `xagent.askReturnReady` 里的 `resultSummary` 与 `error`。
+- `session.runtime` 里 `owner:'host'` 后台任务超 `REMOTE_RUNTIME_ERROR_INLINE_MAX`（4,096）的 `error` 不再随帧下发 —— **两条通道同堵**，只堵一条仍会撞 128KiB 回放窗并让中继断连。
+- 手机端 `TaskCard` 接 `detailDeferred`：`detailMatchesTaskPrompt` 保住 `briefOnly` 语义（不重复渲染「结果摘要」段）、`autoFetchKeyRef` 按 key 去重使失败后不自动重试（只留手动重试）、运行中已展开的卡转终态时自动补拉；全文一律经 `session.messageBody` 取回。
+
+### 14.6 账本与通道配套
+
+- 终态不再双存 `resultSummary` + 同文 `recoverySnapshot`（有结论时显式清空快照，无新结论的失败仍保留既有快照）。
+- 写盘失败保留 `dirty` 并按 1s→30s 指数退避重试；**退避期间新更新只标脏**，不得把退避打回 200ms 刷盘。
+- MCP stdio 输出改串行队列（`writeChain`）+ `drain` 背压等待，多个大结果并发时不持续积压内存。
+- `deploy-standalone.sh` 的 `MAX_PAYLOAD` 统一到 32 MiB，与 `relay.js` / `relayLeg.ts` 同源；`relayPayloadLimit.test.ts` 把部署脚本纳入同口径校验（只改一处必红）。
+
+### 14.7 关键文件
+
+`src/shared/xagent.ts`、`src/shared/xagentReturnPolicy.ts`、`src/shared/xagentMessageView.ts`、`src/shared/xagentLogEvents.ts`、`src/shared/errorDetail.ts`、`src/shared/engineEventOwnership.ts`、`src/shared/sessionRuntimeSelect.ts`、`src/shared/taskCardViewModel.ts`、`src/main/xagent/{XAgentService,ChildRunner,XAgentTaskStore,resumePrompt}.ts`、`src/main/infra/{mcpLoopback,mcpServerScript}.ts`、`src/main/engine/{engineError.ts,session/sessionEventHandlers.ts,session/sessionPersistenceHelpers.ts}`、`src/main/remote/{settingsProjection,xagentRpc,RemoteProjectionSubscriber}.ts`、`mobile/src/components/TurnParts.tsx`、`resources/relay-server/deploy-standalone.sh`、`.agents/skills/xagent-diagnostics/scan.mjs`。
+
+### 14.8 验证与待实测
+
+- 定向：**24 文件 / 671 例全绿**（XAgent 服务 49、loopback 21、MCP 脚本 13、settings 投影 71、`xagentRpc` 6、远程后台投影、session 协调器、`TurnParts` defer 12、`xagentMessageView` / `xagentReturnPolicy` / `errorDetail` / `turnFold` 等）；Kimi 审核后追加的退避与宿主任务 `error` 两条用例复跑 **3 文件 / 131 例全绿**。
+- 静态：`npm run typecheck` 四段（含 `arch-budget` / `contract-verify` / `hooks-guard` / `ui-guard` / `xagent-boundary` / `verify:artifacts` 守卫链）通过；`agents-md sync` + `check` 通过。按契约 417 **未跑全量**。
+- **待用户实测**：① 派一个产出 20 万字符以上结论的子代理，确认父会话收到的回传、`agent_wait` / `agent_status` 返回、任务卡明细、续跑交接现场全部逐字完整；② `agent_wait` 阻塞等待期间主动断网或取消，确认该任务**没有**被标成已回传，且 Auto-Return 随后补回一份完整结论；③ 让子代理以超大错误失败，手机端「后台任务」不爆帧、点开任务卡仍能取到完整错误全文。
 
 ---
 

@@ -66,32 +66,35 @@ describe('xagentReturnPolicy', () => {
     ).toEqual({ action: 'skip', reason: 'mode_off' });
   });
 
-  it('formats and safely truncates merged task summaries', () => {
-    const text = formatMergedReturnPrompt(
-      [
-        {
-          taskId: 't1',
-          engine: 'claude',
-          modelId: 'sonnet',
-          role: 'auditor',
-          status: 'completed',
-          elapsedMs: 12_300,
-          resultSummary: 'A'.repeat(2_000),
-        },
-        {
-          taskId: 't2',
-          engine: 'kimi',
-          status: 'failed',
-          elapsedMs: 4_000,
-          error: 'boom',
-        },
-      ],
-      1_200,
-    );
+  it('formats full merged task summaries and errors without length truncation', () => {
+    const longSummary = `${'START-'.repeat(1000)}${'MIDDLE-'.repeat(2000)}${'END!'.repeat(500)}`;
+    const longError = `ERR-${'X'.repeat(15_000)}-TAIL`;
+    expect(longSummary.length).toBeGreaterThan(12_000);
+    expect(longError.length).toBeGreaterThan(12_000);
+
+    const text = formatMergedReturnPrompt([
+      {
+        taskId: 't1',
+        engine: 'claude',
+        modelId: 'sonnet',
+        role: 'auditor',
+        status: 'completed',
+        elapsedMs: 12_300,
+        resultSummary: longSummary,
+      },
+      {
+        taskId: 't2',
+        engine: 'kimi',
+        status: 'failed',
+        elapsedMs: 4_000,
+        error: longError,
+      },
+    ]);
     expect(text).toContain('t1');
     expect(text).toContain('auditor (claude/sonnet)');
+    expect(text).toContain(longSummary);
     expect(text).toContain('t2');
-    expect(text).toContain('Error: boom');
-    expect(text.length).toBeLessThanOrEqual(1_200);
+    expect(text).toContain(`Error: ${longError}`);
+    expect(text).not.toContain('…[truncated]');
   });
 });

@@ -41,6 +41,12 @@ export interface SessionStateBags {
   readonly recoveredChangeSessions: Set<string>;
   /** 主进程侧「当前回合助手正文」缓冲。 */
   readonly turnText: Map<string, string>;
+  /** 分块累加缓冲：流式 delta 只追加分片，结算时再 join，避免 O(n²) 复制。 */
+  readonly turnTextChunks: Map<string, string[]>;
+  /** 流式末尾有界窗口：只用于提取 60 字实时摘要，避免每拍扫描/split 全文。 */
+  readonly turnTextTail: Map<string, string>;
+  /** 实时摘要算子按会话节流时间戳（150ms 窗口）。 */
+  readonly liveSnippetAt: Map<string, number>;
   readonly turnOpen: Set<string>;
   /** 每会话 LLM 输出流耗时跟踪器。 */
   readonly turnOutputDuration: Map<string, TurnOutputDurationTracker>;
@@ -125,6 +131,9 @@ export function createSessionManagerState(
     closingInFlight: new Map(),
     recoveredChangeSessions: new Set(),
     turnText: new Map(),
+    turnTextChunks: new Map(),
+    turnTextTail: new Map(),
+    liveSnippetAt: new Map(),
     turnOpen: new Set(),
     turnOutputDuration: new Map(),
     turnFresh: new Set(),

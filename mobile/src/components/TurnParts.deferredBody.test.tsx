@@ -204,4 +204,103 @@ describe('工具卡大正文按需拉取（defer）', () => {
     // 故断言**取回正文的长度**（BODY = 9 + 8000 + 9 = 8018）而非字面量。
     expect(el.textContent).toContain('8018');
   });
+
+  it('task 卡终态 detail 超阈值（detailDeferred: true）→ 点按先拉取 body.detail 再展开渲染全文', async () => {
+    loadMessageBody.mockImplementationOnce(async (sessionId: string, messageId: string) => {
+      useRemoteStore.setState({
+        messageBodies: { [`${sessionId}:${messageId}`]: { detail: BODY } },
+      });
+      return true;
+    });
+    const el = await render(
+      msg({
+        toolKind: 'task',
+        toolName: 'task',
+        title: '审计代码',
+        detail: undefined,
+        detailDeferred: true,
+      } as Partial<ToolCallMsg>),
+    );
+    expect(el.textContent).not.toContain('BODY-HEAD');
+
+    await act(async () => {
+      cardButton(el)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-defer');
+    expect(el.textContent).toContain('Summary');
+    expect(el.textContent).toContain('8018');
+    await act(async () => {
+      Array.from(el.querySelectorAll('button'))
+        .find((b) => b.textContent?.includes('Show full text'))
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(el.textContent).toContain('BODY-HEAD');
+    expect(el.textContent).toContain('BODY-TAIL');
+  });
+
+  it('task 卡 detailDeferred + detailMatchesTaskPrompt → 保持 briefOnly 语义，不重复渲染 Summary 段', async () => {
+    const el = await render(
+      msg({
+        toolKind: 'task',
+        toolName: 'task',
+        title: '审计代码',
+        detail: undefined,
+        detailDeferred: true,
+        task: {
+          taskPrompt: BODY,
+          detailMatchesTaskPrompt: true,
+          progress: { line: '', transcript: [{ seq: 1, kind: 'text', text: 'TX-MARKER', ts: 1 }] },
+        },
+      } as Partial<ToolCallMsg>),
+    );
+
+    await act(async () => {
+      cardButton(el)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-defer');
+    expect(el.textContent).toContain('TX-MARKER');
+    expect(el.textContent).not.toContain('Summary');
+  });
+
+  it('已展开的在途 task 卡转为终态 detailDeferred: true → 自动补拉正文', async () => {
+    loadMessageBody.mockImplementationOnce(async (sessionId: string, messageId: string) => {
+      useRemoteStore.setState({
+        messageBodies: { [`${sessionId}:${messageId}`]: { detail: BODY } },
+      });
+      return true;
+    });
+    const el = await render(
+      msg({
+        status: 'in_progress',
+        toolKind: 'task',
+        toolName: 'task',
+        title: '审计代码',
+        task: { progress: { line: '运行中', tail: ['step-1'] } },
+      } as Partial<ToolCallMsg>),
+    );
+    await act(async () => {
+      cardButton(el)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(loadMessageBody).not.toHaveBeenCalled();
+
+    await render(
+      msg({
+        status: 'completed',
+        toolKind: 'task',
+        toolName: 'task',
+        title: '审计代码',
+        detail: undefined,
+        detailDeferred: true,
+      } as Partial<ToolCallMsg>),
+    );
+    expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-defer');
+    expect(el.textContent).toContain('8018');
+    await act(async () => {
+      Array.from(el.querySelectorAll('button'))
+        .find((b) => b.textContent?.includes('Show full text'))
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(el.textContent).toContain('BODY-HEAD');
+    expect(el.textContent).toContain('BODY-TAIL');
+  });
 });

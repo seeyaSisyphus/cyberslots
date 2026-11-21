@@ -87,6 +87,7 @@ export interface PersistenceHost {
   readonly settings: { get: () => Pick<AppSettings, 'workspaces'> };
   readonly userDataDir: string;
   readonly turnText: Map<string, string>;
+  readonly turnTextChunks?: Map<string, string[]>;
   readonly turnFallback: Map<string, string>;
   readonly turnPlanDoc: Map<string, string>;
   readonly liveSnippets: Map<string, string>;
@@ -690,7 +691,7 @@ export class SessionPersistenceCoordinator {
   }
 
   transcript(sessionId: string): string {
-    const final = (this.host.turnText.get(sessionId) ?? '').trim();
+    const final = materializeTurnText(this.host, sessionId).trim();
     const fallback = (this.host.turnFallback.get(sessionId) ?? '').trim();
     const planDoc = (this.host.turnPlanDoc.get(sessionId) ?? '').trim();
     const usable = (s: string): string =>
@@ -1091,6 +1092,19 @@ export function formatToolUpsert(event: Extract<EngineEvent, { type: 'tool.upser
     return `正在调用工具: ${name}`;
   }
   return '正在执行工具调度…';
+}
+
+export function materializeTurnText(
+  host: { readonly turnText: Map<string, string>; readonly turnTextChunks?: Map<string, string[]> },
+  sessionId: string,
+): string {
+  const base = host.turnText.get(sessionId) ?? '';
+  const chunks = host.turnTextChunks?.get(sessionId);
+  if (!chunks || chunks.length === 0) return base;
+  const full = base ? base + chunks.join('') : chunks.join('');
+  host.turnText.set(sessionId, full);
+  chunks.length = 0;
+  return full;
 }
 
 export function formatLiveTextSnippet(raw: string, maxLen = 60): string {

@@ -2738,6 +2738,36 @@
         "mobile/src/components/RailRow.tsx",
         "mobile/src/hooks/useRailDismiss.ts"
       ]
+    },
+    "641": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/xagent/XAgentService.test.ts",
+        "src/main/infra/mcpLoopback.test.ts"
+      ],
+      "owner": [
+        "src/main/xagent/XAgentService.ts",
+        "src/main/xagent/ChildRunner.ts",
+        "src/main/xagent/XAgentTaskStore.ts",
+        "src/shared/xagentReturnPolicy.ts",
+        "src/shared/xagentMessageView.ts",
+        "src/main/infra/mcpLoopback.ts"
+      ]
+    },
+    "642": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/remoteService.backgroundTasks.test.ts",
+        "src/main/remote/xagentRpc.test.ts",
+        "src/main/remote/settingsProjection.test.ts",
+        "mobile/src/components/TurnParts.deferredBody.test.tsx"
+      ],
+      "owner": [
+        "src/main/remote/settingsProjection.ts",
+        "src/shared/sessionRuntimeSelect.ts",
+        "src/shared/taskCardViewModel.ts",
+        "mobile/src/components/TurnParts.tsx"
+      ]
     }
   }
 }

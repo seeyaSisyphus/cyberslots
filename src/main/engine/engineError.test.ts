@@ -60,4 +60,26 @@ describe('attributeStartupError', () => {
     expect(a.detail.cause).toBe('engine');
     expect(a.detail.phase).toBe('spawn');
   });
+
+  it('超过 1000 字且多行的启动错误在 fullMessage 中完整保留（含脱敏），message 维持卡面单行收口', () => {
+    const raw = `line1 token=sk-live-SECRET\n${'M'.repeat(1_400)}-END`;
+    const typed = new EngineStartError(
+      { source: 'engine', cause: 'engine', impact: 'blocking', phase: 'spawn', code: 'x' },
+      raw,
+    );
+    expect(typed.message.length).toBeLessThanOrEqual(1_000);
+    expect(typed.message).not.toContain('\n');
+    expect(typed.fullMessage).toContain('\n');
+    expect(typed.fullMessage).not.toContain('sk-live-SECRET');
+    expect(typed.fullMessage).toContain(`${'M'.repeat(1_400)}-END`);
+
+    const attrTyped = attributeStartupError(typed, 'start');
+    expect(attrTyped.fullMessage).toBe(typed.fullMessage);
+
+    const attrPlain = attributeStartupError(new Error(raw), 'start');
+    expect(attrPlain.message.length).toBeLessThanOrEqual(1_000);
+    expect(attrPlain.fullMessage).toContain(`${'M'.repeat(1_400)}-END`);
+    expect(attrPlain.fullMessage).toContain('\n');
+    expect(attrPlain.fullMessage).not.toContain('sk-live-SECRET');
+  });
 });

@@ -23,10 +23,11 @@ import { DEFAULT_DEVICE_MONITOR_CONFIG } from '@shared/deviceMetrics';
 import { type AppSettings, type EngineEvent, type EngineId, type SessionMeta, type TowerSnapshot, type UnifiedMessage, type WorktreeEntry } from '@shared/types';
 import { defaultSTTSettings } from '@shared/stt';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
-import { SessionPersistenceCoordinator, type PersistenceHost } from './sessionPersistenceHelpers';
+import { materializeTurnText, SessionPersistenceCoordinator, type PersistenceHost } from './sessionPersistenceHelpers';
 import { SessionUsageLedgerCoordinator, type UsageLedgerHost } from './sessionUsageLedgerCoordinator';
 import { SessionUsageRuntimeCoordinator, type UsageRuntimeHost } from './sessionUsageRuntimeCoordinator';
 import { SessionEventRouter, type EventRouterHost } from './sessionEventRouter';
+import { resetTurnTextState, trackTurnTextEvent } from './sessionEventHandlers';
 import { SessionSwitchCoordinator, type SwitchHost } from './sessionSwitchCoordinator';
 import { SessionPromptCoordinator, type PromptHost } from './sessionPromptCoordinator';
 import { SessionRuntimeLifecycle, type RuntimeLifecycleHost } from './sessionRuntimeLifecycle';
@@ -1779,5 +1780,75 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
     expect(absorbed).toEqual([
       { hostId: 'parent-absorb', sourceId: 'child-absorb', sourceCwd: root1, afterScan: true },
     ]);
+  });
+
+  it('18. trackTurnTextEvent 分块增量累积 >1 MiB、预节流 4KB 尾窗实时摘要，并以 materializeTurnText 无损拼回', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000);
+    const snippets: string[] = [];
+    const turnText = new Map<string, string>();
+    const turnTextChunks = new Map<string, string[]>();
+    const turnTextTail = new Map<string, string>();
+    const liveSnippets = new Map<string, string>();
+    const liveSnippetAt = new Map<string, number>();
+
+    const host = {
+      turnOpen: new Set<string>(),
+      turnFresh: new Set<string>(),
+      turnText,
+      turnTextChunks,
+      turnTextTail,
+      turnFallback: new Map<string, string>(),
+      turnPlanDoc: new Map<string, string>(),
+      liveSnippets,
+      liveSnippetAt,
+      emitLiveSnippet: (_sid: string, snippet: string) => snippets.push(snippet),
+    } as unknown as Parameters<typeof trackTurnTextEvent>[0];
+
+    trackTurnTextEvent(host, 's-big', { type: 'turn.started', turnId: 1 });
+    // 11,000 chunks * 100 chars ≈ 1.1 MiB（含 CRLF 与多字节字符），模拟高频流式 delta
+    const expectedParts: string[] = [];
+    const chunk = '中文A\r\n' + 'b'.repeat(94) + '\n'; // 100 UTF-16 chars
+    for (let i = 0; i < 11_000; i += 1) {
+      const part = i === 10_999 ? 'FINAL-TAIL-LINE 🚀' : chunk;
+      expectedParts.push(part);
+      trackTurnTextEvent(host, 's-big', { type: 'text.delta', turnId: 1, text: part });
+      // 在前 150ms 窗口内只触发首帧摘要一次
+      if (i === 5_000) vi.setSystemTime(1_200);
+      if (i === 10_998) vi.setSystemTime(1_400);
+    }
+
+    // 150ms 节流生效：11,000 次 delta 只产出了极少数实时摘要，且尾窗有界
+    expect(snippets.length).toBeLessThanOrEqual(5);
+    expect(liveSnippets.get('s-big')).toContain('FINAL-TAIL-LINE 🚀');
+    expect((turnTextTail.get('s-big') ?? '').length).toBeLessThanOrEqual(4_196);
+    expect(turnTextChunks.get('s-big')?.length).toBe(11_000);
+
+    // turn.ended 物化全部块并释放 chunk 缓冲，逐字无损等于原始拼接
+    trackTurnTextEvent(host, 's-big', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    const fullExpected = expectedParts.join('');
+    expect(fullExpected.length).toBeGreaterThan(1_050_000);
+    expect(materializeTurnText(host, 's-big')).toBe(fullExpected);
+    expect(turnText.get('s-big')).toBe(fullExpected);
+    expect(turnTextChunks.has('s-big')).toBe(false);
+    expect(turnTextTail.has('s-big')).toBe(false);
+    expect(liveSnippetAt.has('s-big')).toBe(false);
+
+    // 再测一次半途 tool.upsert 前置落 fallback 与 resetTurnTextState 清理
+    trackTurnTextEvent(host, 's-big', { type: 'turn.started', turnId: 2 });
+    trackTurnTextEvent(host, 's-big', { type: 'text.delta', turnId: 2, text: 'PRE-TOOL' });
+    trackTurnTextEvent(host, 's-big', {
+      type: 'tool.upsert',
+      turnId: 2,
+      toolCallId: 'tc-1',
+      toolName: 'bash',
+      status: 'in_progress',
+      title: 'run',
+    });
+    expect(host.turnFallback.get('s-big')).toBe('PRE-TOOL');
+    resetTurnTextState(host, 's-big');
+    expect(turnText.get('s-big')).toBe('');
+    expect(turnTextChunks.has('s-big')).toBe(false);
+    expect(turnTextTail.has('s-big')).toBe(false);
   });
 });

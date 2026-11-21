@@ -301,6 +301,14 @@ export function redactErrorRaw(raw: string): string {
 /** 卡面正文上限：只约束展示句，不约束 raw 原文。 */
 export const ERROR_MESSAGE_HARD_MAX = 1_000;
 
+/** 完整脱敏错误正文：保留多行且不做 1000 字截断，供 XAgent error 等非单行卡场景消费。 */
+export function redactErrorMessage(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = value.trim();
+  if (!text) return undefined;
+  return redactErrorRaw(text);
+}
+
 /**
  * 归一卡面正文：单行化 → 脱敏 → 硬上限。完整原文仍走 `raw`。
  * 顺序不可颠倒：先截断会把敏感值切成两半逃过正则。

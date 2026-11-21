@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,6 +9,8 @@ import type { EngineEvent, EngineId, PermissionMode, SessionMeta, SessionStatus,
 import type { XAgentEngineSnapshot } from '@shared/xagentResolve';
 import type { XAgentSettings, XAgentTaskPublicView } from '@shared/xagent';
 import { DEFAULT_XAGENT_SETTINGS } from '@shared/xagent';
+import { EngineStartError } from '../engine/engineError';
+import { McpLoopback } from '../infra/mcpLoopback';
 import { log } from '../log/logger';
 import { AgentsMcpProvider } from './agentsMcpProvider';
 import { buildHostBackgroundEvent, toHostBackgroundTask } from './projections';
@@ -2086,5 +2089,372 @@ describe('XAgentService', () => {
 
     const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
     expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('returns and persists full conclusions above 12k chars without truncation across store, wait, status, TaskCard, Auto-Return, and recoverySnapshot', async () => {
+    const longOutput1 = `FIRST-HEAD-${'A'.repeat(13_000)}-MID-${'B'.repeat(12_000)}-FIRST-TAIL`;
+    const longOutput2 = `SECOND-HEAD-${'C'.repeat(15_000)}-SECOND-TAIL`;
+    const longPartial = `PARTIAL-HEAD-${'D'.repeat(14_000)}-PARTIAL-TAIL`;
+    expect(longOutput1.length).toBeGreaterThan(25_000);
+    expect(longOutput2.length).toBeGreaterThan(15_000);
+    expect(longPartial.length).toBeGreaterThan(14_000);
+
+    // 1. XAgentTaskStore direct upsert/update must not clamp resultSummary
+    const now = Date.now();
+    store.upsert({
+      id: 'xa_direct_long',
+      parentSessionId: 'p-direct',
+      parentEngine: 'codex',
+      parentPermissionMode: 'yolo',
+      permissionMode: 'yolo',
+      engine: 'kimi',
+      initialPrompt: 'direct',
+      access: 'shared',
+      status: 'completed',
+      startedAt: now,
+      updatedAt: now,
+      endedAt: now,
+      resultSummary: longOutput1,
+    });
+    expect(store.get('xa_direct_long')?.resultSummary).toBe(longOutput1);
+    store.update('xa_direct_long', { resultSummary: longOutput2 });
+    expect(store.get('xa_direct_long')?.resultSummary).toBe(longOutput2);
+
+    // 2. End-to-end Auto-Return + store + agent_status + inline TaskCard
+    harness.addParent('p-1', 'codex', 'yolo');
+    harness.turnIds.set('p-1', 1);
+    const s1 = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'kimi', role: 'auditor', prompt: 'long auto-return' }));
+    const t1 = s1.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const c1 = store.get(t1)!.childSessionId!;
+
+    harness.completeChildTurn(c1, longOutput1);
+    await vi.advanceTimersByTimeAsync(3_100);
+
+    expect(store.get(t1)?.resultSummary).toBe(longOutput1);
+
+    const status1 = parseResult(await service.handleToolCall('p-1', 'agent_status', { task_id: t1 }));
+    expect((status1.task as Record<string, unknown>).resultSummary).toBe(longOutput1);
+
+    const terminalCard = (harness.hostEvents.get('p-1') ?? []).find(
+      (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> =>
+        e.type === 'tool.upsert' && e.toolCallId === `xagent:${t1}` && e.status === 'completed',
+    );
+    expect(terminalCard?.content?.text).toBe(longOutput1);
+
+    const autoReturnPrompt = harness.prompts.find((p) => p.sessionId === 'p-1' && p.origin === 'auto');
+    expect(autoReturnPrompt?.text).toContain(longOutput1);
+    expect(autoReturnPrompt?.text).not.toContain('…[truncated]');
+
+    // 3. End-to-end agent_wait
+    const s2 = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'codex', prompt: 'long wait' }));
+    const t2 = s2.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const c2 = store.get(t2)!.childSessionId!;
+    const waitPromise = service.handleToolCall('p-1', 'agent_wait', { task_id: t2, timeout_sec: 10 });
+    harness.completeChildTurn(c2, longOutput2);
+    await vi.advanceTimersByTimeAsync(150);
+    const waited = parseResult(await waitPromise);
+    expect(((waited.tasks as Array<Record<string, unknown>>)[0]!).resultSummary).toBe(longOutput2);
+
+    // 4. ChildRunner.dispose preserves full recoverySnapshot for handover resume
+    const s3 = parseResult(await service.handleToolCall('p-1', 'agent_spawn', { engine: 'kimi', prompt: 'long interrupted handover' }));
+    const t3 = s3.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const c3 = store.get(t3)!.childSessionId!;
+    harness.sessions.get(c3)!.transcript = longPartial;
+
+    await simulateApplicationRestart();
+    expect(store.get(t3)?.recoverySnapshot).toBe(longPartial);
+    harness.sessions.delete(c3);
+
+    const resumed = parseResult(await service.handleToolCall('p-1', 'agent_resume', { task_id: t3 }));
+    expect(resumed).toMatchObject({ ok: true, taskId: t3, resumeMode: 'restarted_with_handover' });
+    await vi.advanceTimersByTimeAsync(1);
+    const newC3 = store.get(t3)!.childSessionId!;
+    const handoverPrompt = harness.prompts.findLast((p) => p.sessionId === newC3);
+    expect(handoverPrompt?.text).toContain(longPartial);
+
+    const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+    expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('preserves >200k and >1.05M CJK/emoji conclusions across all wait branches, status, Auto-Return, retask handover, and disk store without duplicating recoverySnapshot', async () => {
+    const megaOutput = `MEGA-CJK-首部-🚀-${'甲乙😀'.repeat(270_000)}-MEGA-END`;
+    const mediumOutput = `MED-220K-${'中'.repeat(220_000)}-MED-TAIL`;
+    expect(megaOutput.length).toBeGreaterThan(1_050_000);
+    expect(mediumOutput.length).toBeGreaterThan(220_000);
+
+    harness.addParent('p-mega', 'claude', 'yolo');
+    harness.turnIds.set('p-mega', 1);
+
+    // 1. active waiter 接收 >1.05M 结论；落盘后恢复不丢失且不重复写 recoverySnapshot
+    const s1 = parseResult(await service.handleToolCall('p-mega', 'agent_spawn', { engine: 'kimi', role: 'auditor', prompt: 'mega task' }));
+    const t1 = s1.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const c1 = store.get(t1)!.childSessionId!;
+
+    const wait1Promise = service.handleToolCall('p-mega', 'agent_wait', { task_id: t1, timeout_sec: 10 });
+    harness.completeChildTurn(c1, megaOutput);
+    await vi.advanceTimersByTimeAsync(150);
+    const wait1 = parseResult(await wait1Promise);
+    expect(((wait1.tasks as Array<Record<string, unknown>>)[0]!).resultSummary).toBe(megaOutput);
+    expect(store.get(t1)?.recoverySnapshot).toBeUndefined();
+
+    // 单查 + 列表查 agent_status 均完整
+    const st1 = parseResult(await service.handleToolCall('p-mega', 'agent_status', { task_id: t1 }));
+    expect((st1.task as Record<string, unknown>).resultSummary).toBe(megaOutput);
+    const list1 = parseResult(await service.handleToolCall('p-mega', 'agent_status', {}));
+    expect(((list1.tasks as Array<Record<string, unknown>>)[0]!).resultSummary).toBe(megaOutput);
+
+    // 落盘后检查原始 JSON 不含 recoverySnapshot，并用新 XAgentTaskStore 实例无损读回
+    store.flushNow();
+    const rawJson = JSON.parse(readFileSync(join(tmpDir, 'xagent-tasks.json'), 'utf8')) as {
+      tasks: Array<Record<string, unknown>>;
+    };
+    const persisted = rawJson.tasks.find((item) => item.id === t1);
+    expect(persisted?.resultSummary).toBe(megaOutput);
+    expect(persisted?.recoverySnapshot).toBeUndefined();
+
+    const reloadedStore = new XAgentTaskStore(() => join(tmpDir, 'xagent-tasks.json'));
+    reloadedStore.load();
+    expect(reloadedStore.get(t1)?.resultSummary).toBe(megaOutput);
+    expect(reloadedStore.get(t1)?.recoverySnapshot).toBeUndefined();
+    reloadedStore.dispose();
+
+    // 2. agent_retask 降级交接（retasked_with_handover）：移除原 child 会话后继承 >1.05M 结论交接新子代
+    harness.sessions.delete(c1);
+    const retasked = parseResult(
+      await service.handleToolCall('p-mega', 'agent_retask', { task_id: t1, prompt: 'continue based on prior conclusion' }),
+    );
+    expect(retasked).toMatchObject({ ok: true, sourceTaskId: t1, retaskMode: 'retasked_with_handover' });
+    await vi.advanceTimersByTimeAsync(1);
+    const tRetask = retasked.taskId as string;
+    const cRetask = store.get(tRetask)!.childSessionId!;
+    const retaskPrompt = harness.prompts.findLast((p) => p.sessionId === cRetask);
+    expect(retaskPrompt?.text).toContain(megaOutput);
+    harness.completeChildTurn(cRetask, 'done-after-handover');
+    await vi.advanceTimersByTimeAsync(150);
+
+    // 3. agent_wait 其余分支：timeout_sec=0 轮询 / already_settled / 无活动时的 recentTerminal
+    const s2 = parseResult(await service.handleToolCall('p-mega', 'agent_spawn', { engine: 'codex', prompt: 'branch task' }));
+    const t2 = s2.taskId as string;
+    await vi.advanceTimersByTimeAsync(1);
+    const c2 = store.get(t2)!.childSessionId!;
+
+    const polled = parseResult(await service.handleToolCall('p-mega', 'agent_wait', { task_id: t2, timeout_sec: 0 }));
+    expect(polled).toMatchObject({ ok: true, settled: false, reason: 'poll' });
+
+    harness.completeChildTurn(c2, mediumOutput);
+    await vi.advanceTimersByTimeAsync(150);
+
+    // 无参数 agent_wait 命中 no-active recentTerminal 分支
+    const recentRes = parseResult(await service.handleToolCall('p-mega', 'agent_wait', {}));
+    expect(recentRes.settled).toBe(true);
+    const recentTask = (recentRes.tasks as Array<Record<string, unknown>>).find((t) => t.taskId === t2);
+    expect(recentTask?.resultSummary).toBe(mediumOutput);
+
+    // 显式传已终态 task_id 命中 already_settled 分支
+    const alreadyRes = parseResult(await service.handleToolCall('p-mega', 'agent_wait', { task_id: t2 }));
+    expect(((alreadyRes.tasks as Array<Record<string, unknown>>)[0]!).resultSummary).toBe(mediumOutput);
+  });
+
+  it('preserves multiline >1000-char EngineStartError into task.error while redacting secrets', async () => {
+    harness.addParent('p-err', 'claude', 'yolo');
+    const longMultilineError = [
+      'LINE-1: bootstrap handshake failed',
+      'Authorization: Bearer sk-live-secret1234567890',
+      `LINE-3-DETAIL: ${'E'.repeat(1_400)}-FINAL-STDERR-TAIL`,
+    ].join('\n');
+
+    const origPrompt = harness.prompt.bind(harness);
+    harness.prompt = async (sessionId, text, attachments, effort, origin) => {
+      if (sessionId.startsWith('child-')) {
+        throw new EngineStartError(
+          { cause: 'provider', impact: 'blocking', phase: 'spawn', code: 'E_START_BIG' },
+          longMultilineError,
+        );
+      }
+      return origPrompt(sessionId, text, attachments, effort, origin);
+    };
+
+    const spawned = parseResult(await service.handleToolCall('p-err', 'agent_spawn', { engine: 'kimi', prompt: 'fail startup' }));
+    const tId = spawned.taskId as string;
+    await vi.advanceTimersByTimeAsync(50);
+
+    const rec = store.get(tId);
+    expect(rec?.status).toBe('failed');
+    expect(rec?.error?.length).toBeGreaterThan(1_200);
+    expect(rec?.error).toContain('LINE-1: bootstrap handshake failed');
+    expect(rec?.error).toContain('\n');
+    expect(rec?.error).toContain('-FINAL-STDERR-TAIL');
+    expect(rec?.error).not.toContain('sk-live-secret1234567890');
+  });
+
+  it('keeps dirty flag and retries persistence with exponential backoff when XAgentTaskStore write fails', async () => {
+    const slotPath = join(tmpDir, 'blocked-store-target');
+    mkdirSync(slotPath); // Linux 下同路径为目录时 atomic rename 必抛 EISDIR，无权限差异
+
+    const retryStore = new XAgentTaskStore(() => slotPath);
+    const largeSummary = 'RETRY-HEAD-' + 'R'.repeat(210_000) + '-RETRY-TAIL';
+    try {
+      const now = Date.now();
+      retryStore.upsert({
+        id: 'xa_retry_1',
+        parentSessionId: 'p-retry',
+        parentEngine: 'codex',
+        parentPermissionMode: 'yolo',
+        permissionMode: 'yolo',
+        engine: 'kimi',
+        initialPrompt: 'persist test',
+        access: 'shared',
+        status: 'completed',
+        startedAt: now,
+        updatedAt: now,
+        endedAt: now,
+        resultSummary: largeSummary,
+      });
+
+      // 第 1 次立即刷盘失败：触发 1_000ms 退避重试
+      retryStore.flushNow();
+      await vi.advanceTimersByTimeAsync(900);
+      // 到 1_000ms 再次失败：触发第 2 次退避 2_000ms
+      await vi.advanceTimersByTimeAsync(200);
+
+      // 解除目录阻塞，验证第 2 次退避到点后自动落盘成功
+      rmSync(slotPath, { recursive: true, force: true });
+      await vi.advanceTimersByTimeAsync(1_850);
+      expect(() => readFileSync(slotPath, 'utf8')).toThrow();
+      await vi.advanceTimersByTimeAsync(200);
+
+      const verifyStore = new XAgentTaskStore(() => slotPath);
+      verifyStore.load();
+      expect(verifyStore.get('xa_retry_1')?.resultSummary).toBe(largeSummary);
+      verifyStore.dispose();
+    } finally {
+      retryStore.dispose();
+    }
+  });
+
+  it('does not cancel the backoff timer when new updates arrive during retry backoff', async () => {
+    const slotPath = join(tmpDir, 'blocked-store-backoff');
+    mkdirSync(slotPath);
+    const backoffStore = new XAgentTaskStore(() => slotPath);
+    const base = {
+      parentSessionId: 'p-backoff',
+      parentEngine: 'codex' as const,
+      parentPermissionMode: 'yolo' as const,
+      permissionMode: 'yolo' as const,
+      engine: 'kimi' as const,
+      initialPrompt: 'backoff test',
+      access: 'shared' as const,
+      status: 'completed' as const,
+    };
+    try {
+      const now = Date.now();
+      backoffStore.upsert({ ...base, id: 'xa_bo_1', startedAt: now, updatedAt: now, endedAt: now });
+      backoffStore.flushNow(); // 失败 → 1_000ms 退避
+      rmSync(slotPath, { recursive: true, force: true }); // 后续写入可成功，才能观察「是否提前重试」
+      await vi.advanceTimersByTimeAsync(100);
+      backoffStore.upsert({ ...base, id: 'xa_bo_2', startedAt: now, updatedAt: now, endedAt: now });
+      // 若新更新把退避打回 200ms 刷盘，此处（距更新 300ms）文件已落盘 → 本断言红。
+      await vi.advanceTimersByTimeAsync(300);
+      expect(() => readFileSync(slotPath, 'utf8')).toThrow();
+      // 原退避到点后携带最新快照落盘（两条都在）。
+      await vi.advanceTimersByTimeAsync(700);
+      const verifyStore = new XAgentTaskStore(() => slotPath);
+      verifyStore.load();
+      expect(verifyStore.get('xa_bo_1')).toBeDefined();
+      expect(verifyStore.get('xa_bo_2')).toBeDefined();
+      verifyStore.dispose();
+    } finally {
+      backoffStore.dispose();
+    }
+  });
+});
+
+describe('XAgentService real McpLoopback delivery settlement', () => {
+  it('leaves returnedToParent unset when agent_wait HTTP response aborts and recovers via Auto-Return', async () => {
+    vi.useRealTimers();
+    const realTmp = mkdtempSync(join(tmpdir(), 'xagent-loop-'));
+    const harness = new FakeSessionHarness();
+    const store = new XAgentTaskStore(() => join(realTmp, 'xagent-tasks.json'));
+    const settingsState: XAgentSettings = { ...DEFAULT_XAGENT_SETTINGS };
+    const service = new XAgentService({
+      sessions: harness,
+      catalog: {
+        getCatalog: () => [{ id: 'kimi', available: true, defaultModelId: 'kimi-k2.5', models: [{ id: 'kimi-k2.5' }] }],
+      },
+      settings: { getSettings: () => ({ xagent: settingsState }) },
+      store,
+      notify: { onTasksChanged: () => undefined, onAskReturnReady: () => undefined },
+      returnDebounceMs: 120,
+      settleOverrides: { settleMs: 10, verifyMs: 20, busyMaxWaitMs: 100, bgDrainMaxWaitMs: 100 },
+    });
+    const loop = new McpLoopback({
+      dir: realTmp,
+      scope: 'xagent.call',
+      serverName: 'cyberslots-agents',
+      manifestJson: () => '[]',
+      serverScript: '// test',
+      maxBodyBytes: 64 * 1024,
+      onCall: (sid, name, args, meta) => service.handleToolCall(sid, name, args, meta),
+    });
+
+    try {
+      await loop.ensure();
+      const token = loop.manifestEnv('p-http').CYBERSLOTS_MCP_TOKEN!;
+      harness.addParent('p-http', 'claude', 'yolo');
+      harness.turnIds.set('p-http', 1);
+
+      const spawnRes = JSON.parse(
+        (await service.handleToolCall('p-http', 'agent_spawn', { engine: 'kimi', prompt: 'http abort test' })).content[0]!.text,
+      ) as { taskId: string };
+      await new Promise((r) => setTimeout(r, 20));
+      const childId = store.get(spawnRes.taskId)!.childSessionId!;
+
+      // 通过真实 McpLoopback 发起 agent_wait HTTP 请求并在完成前主动断开连接
+      const req = httpRequest({
+        host: '127.0.0.1',
+        port: loop.port,
+        method: 'POST',
+        path: '/call',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${token}`,
+          'x-cyberslots-client': 'mcp-stdio pid=1',
+        },
+        agent: false,
+      });
+      req.on('error', () => undefined);
+      req.end(
+        JSON.stringify({
+          sessionId: 'p-http',
+          callId: 'http-wait-1',
+          name: 'agent_wait',
+          args: { task_id: spawnRes.taskId, timeout_sec: 10 },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 30));
+
+      const closed = new Promise<void>((resolve) => req.once('close', () => resolve()));
+      req.destroy();
+      await closed;
+
+      const conclusion = `HTTP-ABORT-RECOVERY-${'H'.repeat(30_000)}-END`;
+      harness.completeChildTurn(childId, conclusion);
+
+      // 等 settleWindow + loopback 回调 + returnDebounceMs
+      await new Promise((r) => setTimeout(r, 300));
+
+      const autoPrompts = harness.prompts.filter((p) => p.sessionId === 'p-http' && p.origin === 'auto');
+      expect(autoPrompts).toHaveLength(1);
+      expect(autoPrompts[0]!.text).toContain(conclusion);
+      expect(store.get(spawnRes.taskId)?.returnedToParent).toBe(true);
+    } finally {
+      await loop.close();
+      await service.dispose();
+      rmSync(realTmp, { recursive: true, force: true });
+    }
   });
 });

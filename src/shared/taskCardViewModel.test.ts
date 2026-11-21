@@ -116,5 +116,43 @@ describe('taskCardViewModel', () => {
     });
     expect(deferredClosed.hasDetail).toBe(true);
     expect(deferredClosed.showSweep).toBe(true);
+
+    const deferredDetail = deriveTaskCardViewModel({
+      active: false,
+      open: false,
+      wait: false,
+      eventsCount: 0,
+      tailLength: 0,
+      transcript: [],
+      detailDeferred: true,
+    });
+    expect(deferredDetail.hasDetail).toBe(true);
+    expect(deferredDetail.hasBottomContent).toBe(false);
+    expect(deferredDetail.briefOnly).toBe(false);
+
+    const deferredDetailOpen = deriveTaskCardViewModel({
+      active: false,
+      open: true,
+      wait: false,
+      eventsCount: 0,
+      tailLength: 0,
+      transcript: [],
+      detailDeferred: true,
+    });
+    expect(deferredDetailOpen.hasBottomContent).toBe(true);
+
+    const deferredBriefMatch = deriveTaskCardViewModel({
+      active: false,
+      open: false,
+      wait: false,
+      taskPrompt: 'brief prompt',
+      detailDeferred: true,
+      detailMatchesTaskPrompt: true,
+      eventsCount: 0,
+      tailLength: 0,
+      transcript: [],
+    });
+    expect(deferredBriefMatch.briefOnly).toBe(true);
+    expect(deferredBriefMatch.resultLabelKey).toBe('subagentResult');
   });
 });

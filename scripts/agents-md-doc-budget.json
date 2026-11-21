@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 153219,
+      "max": 154673,
       "updatedAt": "2026-11-21",
-      "reason": "新增契约 636（控制请求分档预取选档）：claude 2.1.329 的 get_context_usage 省略 detail 走 full 串行 token-count 路径，resume 上下文用量静默超时降级，属跨引擎可复用上游陷阱"
+      "reason": "新增契约 641（跨引擎子代理结论回传零截断与 agent_wait 投递结算）：XAgent 回传链路原有的 12k 字符与 200 字内容刀口须整体废除，且投递失败必须回退 Auto-Return，规则与既有 XAgent 契约（570/580/584）需同处 engine 域"
     }
   },
   "history": [
@@ -98,6 +98,13 @@
       "from": 152680,
       "to": 153219,
       "reason": "新增契约 636（控制请求分档预取选档）：claude 2.1.329 的 get_context_usage 省略 detail 走 full 串行 token-count 路径，resume 上下文用量静默超时降级，属跨引擎可复用上游陷阱"
+    },
+    {
+      "at": "2026-11-21",
+      "file": "engine.md",
+      "from": 153219,
+      "to": 154673,
+      "reason": "新增契约 641（跨引擎子代理结论回传零截断与 agent_wait 投递结算）：XAgent 回传链路原有的 12k 字符与 200 字内容刀口须整体废除，且投递失败必须回退 Auto-Return，规则与既有 XAgent 契约（570/580/584）需同处 engine 域"
     }
   ]
 }

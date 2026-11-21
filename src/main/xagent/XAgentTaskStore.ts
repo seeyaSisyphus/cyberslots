@@ -3,9 +3,8 @@
  */
 
 import { copyFileSync, existsSync, readFileSync } from 'node:fs';
-import { XAGENT_RESULT_MAX_CHARS, type XAgentTaskRecord } from '@shared/xagent';
+import type { XAgentTaskRecord } from '@shared/xagent';
 import { isXAgentActiveStatus } from '@shared/xagentStateMachine';
-import { cutText } from '@shared/text';
 import { SCHEMA_VERSION } from '../config/schemaVersion';
 import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../util/atomicFile';
 import { xlog } from './xlog';
@@ -23,6 +22,8 @@ export class XAgentTaskStore {
   private readOnly = false;
   private disposed = false;
   private persistTimer: NodeJS.Timeout | undefined;
+  private retryTimer: NodeJS.Timeout | undefined;
+  private flushFailures = 0;
   private dirty = false;
   private lastActivityFlushAt = 0;
   private pendingPruned: XAgentTaskRecord[] = [];
@@ -116,10 +117,7 @@ export class XAgentTaskStore {
   }
 
   upsert(task: XAgentTaskRecord): void {
-    const normalized: XAgentTaskRecord = task.resultSummary && task.resultSummary.length > XAGENT_RESULT_MAX_CHARS
-      ? { ...task, resultSummary: cutText(task.resultSummary, XAGENT_RESULT_MAX_CHARS) }
-      : { ...task };
-    this.tasks.set(normalized.id, normalized);
+    this.tasks.set(task.id, { ...task });
     this.scheduleFlush();
   }
 
@@ -131,9 +129,6 @@ export class XAgentTaskStore {
       ...patch,
       updatedAt: patch.updatedAt ?? Date.now(),
     };
-    if (next.resultSummary && next.resultSummary.length > XAGENT_RESULT_MAX_CHARS) {
-      next.resultSummary = cutText(next.resultSummary, XAGENT_RESULT_MAX_CHARS);
-    }
     this.tasks.set(taskId, next);
     this.scheduleFlush();
     return next;
@@ -184,7 +179,8 @@ export class XAgentTaskStore {
 
   private scheduleFlush(): void {
     this.dirty = true;
-    if (this.readOnly || this.disposed || this.persistTimer) return;
+    // 退避中（retryTimer 在场）只标 dirty：由退避定时器携带最新快照到点重试，避免新更新把退避打回 200ms。
+    if (this.readOnly || this.disposed || this.persistTimer || this.retryTimer) return;
     this.persistTimer = setTimeout(() => {
       this.persistTimer = undefined;
       this.flushNow();
@@ -192,13 +188,29 @@ export class XAgentTaskStore {
     this.persistTimer.unref?.();
   }
 
+  private clearRetryTimer(): void {
+    if (!this.retryTimer) return;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+  }
+
+  private scheduleRetry(): void {
+    if (this.disposed || this.readOnly || this.retryTimer) return;
+    const delayMs = Math.min(30_000, 1_000 * 2 ** Math.min(Math.max(0, this.flushFailures - 1), 5));
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      this.flushNow();
+    }, delayMs);
+    this.retryTimer.unref?.();
+  }
+
   flushNow(): void {
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = undefined;
     }
+    this.clearRetryTimer();
     if (!this.dirty || this.readOnly) return;
-    this.dirty = false;
     this.prune();
     try {
       const payload: XAgentTasksFile = {
@@ -206,13 +218,19 @@ export class XAgentTaskStore {
         tasks: [...this.tasks.values()].sort((a, b) => a.startedAt - b.startedAt),
       };
       writeJsonAtomicSync(this.filePath(), payload);
+      this.dirty = false;
+      this.flushFailures = 0;
     } catch (err) {
+      this.dirty = true;
+      this.flushFailures += 1;
       reportPersistError('xagent-tasks', this.filePath(), err);
+      this.scheduleRetry();
     }
   }
 
   dispose(): void {
     this.disposed = true;
     this.flushNow();
+    this.clearRetryTimer();
   }
 }

@@ -31,6 +31,7 @@ export const KNOWN_EVENTS = [
   'approval.resolved',
   'wait.started',
   'wait.settled',
+  'wait.delivery_failed',
   'send.forwarded',
   'task.cancelled',
   'task.timed_out',

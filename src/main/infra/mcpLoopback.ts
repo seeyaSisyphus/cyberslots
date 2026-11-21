@@ -43,7 +43,9 @@ export interface McpToolResult {
 
 export interface McpToolCallMeta {
   /** server.mjs 侧或 loopback 自动分配的调用追踪 id。 */
-  callId: string;
+  callId?: string;
+  /** 响应写回终局回调（HTTP 200 完整写完=true / 序列化失败、断连或写入异常=false）。 */
+  onDeliverySettled?: (cb: (ok: boolean) => void) => void;
 }
 
 export interface McpLoopbackCfg {
@@ -333,10 +335,61 @@ export class McpLoopback {
         });
       }
       const normArgs = normalizeArgs(payload.args);
-      const result = callId
-        ? await this.cfg.onCall(payload.sessionId ?? '', payload.name, normArgs, { callId })
-        : await this.cfg.onCall(payload.sessionId ?? '', payload.name, normArgs);
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
+      let deliveryListener: ((ok: boolean) => void) | undefined;
+      let deliveryOutcome: boolean | undefined;
+      let clientAborted = false;
+      const notifyDelivery = (ok: boolean): void => {
+        if (deliveryOutcome !== undefined) return;
+        deliveryOutcome = ok;
+        try {
+          deliveryListener?.(ok);
+        } catch {
+          // ignore observer failures
+        }
+      };
+      req.once('aborted', () => {
+        clientAborted = true;
+        notifyDelivery(false);
+      });
+      res.once('error', () => notifyDelivery(false));
+      res.once('close', () => {
+        if (!res.writableFinished) {
+          clientAborted = true;
+          notifyDelivery(false);
+        }
+      });
+      const meta: McpToolCallMeta = {
+        ...(callId ? { callId } : {}),
+        onDeliverySettled: (cb) => {
+          deliveryListener = cb;
+          if (deliveryOutcome !== undefined) {
+            try {
+              cb(deliveryOutcome);
+            } catch {
+              // ignore observer failures
+            }
+          }
+        },
+      };
+      try {
+        const passMeta = Boolean(callId) || this.cfg.scope === 'xagent.call';
+        const result = passMeta
+          ? await this.cfg.onCall(payload.sessionId ?? '', payload.name, normArgs, meta)
+          : await this.cfg.onCall(payload.sessionId ?? '', payload.name, normArgs);
+        const json = JSON.stringify(result);
+        // 注：Node Readable 默认 autoDestroy=true，readBody 读完后 req.destroyed 即变 true，不能用作断连判据。
+        if (clientAborted || res.destroyed || res.writableEnded) {
+          notifyDelivery(false);
+          if (!res.destroyed && !res.writableEnded) res.destroy();
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' }).end(json, () => {
+          notifyDelivery(!clientAborted && !res.destroyed && res.writableFinished);
+        });
+      } catch (callErr) {
+        notifyDelivery(false);
+        throw callErr;
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (res.headersSent) {

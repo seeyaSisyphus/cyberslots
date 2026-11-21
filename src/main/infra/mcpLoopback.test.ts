@@ -522,4 +522,84 @@ describe('注册面（脚本物化 / ACP / claude / codex）', () => {
     expect(resOmitted.status).toBe(200);
     expect(receivedMeta[1]).toBeUndefined();
   });
+
+  it('onDeliverySettled：HTTP 200 写完回调 true；客户端中止与序列化失败回调 false（且仅触发一次）', async () => {
+    const settledEvents: boolean[] = [];
+    let releaseSlow!: () => void;
+    let enteredSlow!: () => void;
+    let mode: 'ok' | 'slow-abort' | 'unserializable' = 'ok';
+
+    const loop = makeLoop({
+      scope: 'xagent.call',
+      serverName: 'cyberslots-agents',
+      onCall: async (_sid, _name, _args, meta) => {
+        meta?.onDeliverySettled?.((ok) => settledEvents.push(ok));
+        if (mode === 'slow-abort') {
+          enteredSlow();
+          await new Promise<void>((resolve) => {
+            releaseSlow = resolve;
+          });
+          return { content: [{ type: 'text', text: 'late-after-abort' }] };
+        }
+        if (mode === 'unserializable') {
+          return { content: [{ type: 'text', text: 'x' }], bad: BigInt(1) } as unknown as {
+            content: Array<{ type: 'text'; text: string }>;
+          };
+        }
+        return { content: [{ type: 'text', text: 'delivered-ok' }] };
+      },
+    });
+    await loop.ensure();
+    const token = tokenOf(loop);
+
+    // 1. 正常响应完成 -> true
+    const okRes = await call(loop.port, {
+      token,
+      client: 'mcp-stdio pid=1',
+      body: JSON.stringify({ sessionId: 's1', callId: 'c-ok', name: 'agent_wait', args: {} }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(settledEvents).toEqual([true]);
+
+    // 2. 在途连接被对端断开后再返回 -> false
+    mode = 'slow-abort';
+    settledEvents.length = 0;
+    const slowReady = new Promise<void>((resolve) => {
+      enteredSlow = resolve;
+    });
+    const abortReq = httpRequest({
+      host: '127.0.0.1',
+      port: loop.port,
+      method: 'POST',
+      path: '/call',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token}`,
+        'x-cyberslots-client': 'mcp-stdio pid=1',
+      },
+      agent: false,
+    });
+    abortReq.on('error', () => undefined);
+    abortReq.end(JSON.stringify({ sessionId: 's1', callId: 'c-abort', name: 'agent_wait', args: {} }));
+    await slowReady;
+    const abortedClosed = new Promise<void>((resolve) => abortReq.once('close', () => resolve()));
+    abortReq.destroy();
+    await abortedClosed;
+    // 让服务端事件循环经历一次 I/O poll 读到对端 TCP FIN/RST，再让慢调用返回
+    await new Promise((r) => setTimeout(r, 20));
+    releaseSlow();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(settledEvents).toEqual([false]);
+
+    // 3. 结果 JSON.stringify 抛错 -> 500 + false
+    mode = 'unserializable';
+    settledEvents.length = 0;
+    const badRes = await call(loop.port, {
+      token,
+      client: 'mcp-stdio pid=1',
+      body: JSON.stringify({ sessionId: 's1', callId: 'c-bad', name: 'agent_wait', args: {} }),
+    });
+    expect(badRes.status).toBe(500);
+    expect(settledEvents).toEqual([false]);
+  });
 });

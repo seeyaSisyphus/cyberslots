@@ -99,8 +99,25 @@ const PORTFILE = process.env.CYBERSLOTS_MCP_PORTFILE || '';
 const TOKEN = process.env.CYBERSLOTS_MCP_TOKEN || '';
 const SESSION_ID = process.env.CYBERSLOTS_SESSION_ID || '';
 
+let writeChain = Promise.resolve();
 function send(msg) {
-  process.stdout.write(JSON.stringify(msg) + '\\n');
+  const chunk = JSON.stringify(msg) + '\\n';
+  writeChain = writeChain.then(() => {
+    if (process.stdout.destroyed || !process.stdout.writable) return;
+    if (process.stdout.write(chunk)) return;
+    return new Promise((resolve) => {
+      const done = () => {
+        process.stdout.off('drain', done);
+        process.stdout.off('error', done);
+        process.stdout.off('close', done);
+        resolve();
+      };
+      process.stdout.once('drain', done);
+      process.stdout.once('error', done);
+      process.stdout.once('close', done);
+    });
+  }).catch(() => {});
+  return writeChain;
 }
 
 async function callTool(name, args) {
@@ -150,33 +167,33 @@ rl.on('line', async (line) => {
   if (id === undefined || id === null) return;
   try {
     if (method === 'initialize') {
-      send({ jsonrpc: '2.0', id, result: {
+      await send({ jsonrpc: '2.0', id, result: {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {}, resources: {} },
         serverInfo: { name: SERVER_NAME, version: '0.1.0' },
       } });
     } else if (method === 'ping') {
-      send({ jsonrpc: '2.0', id, result: {} });
+      await send({ jsonrpc: '2.0', id, result: {} });
     } else if (method === 'tools/list') {
-      send({ jsonrpc: '2.0', id, result: { tools: MANIFEST } });
+      await send({ jsonrpc: '2.0', id, result: { tools: MANIFEST } });
     } else if (method === 'tools/call') {
       const result = await callTool(params && params.name, params && params.arguments);
-      send({ jsonrpc: '2.0', id, result });
+      await send({ jsonrpc: '2.0', id, result });
     } else if (method === 'resources/list') {
       // 状态资源：模型常用 list_mcp_resources 探测 server 是否在线 —— 给非空应答，
       // 避免「resources 为空 ⇒ 误判 tools 缺失」（codex 会话实测踩过）。
-      send({ jsonrpc: '2.0', id, result: { resources: [{ uri: STATUS_URI, name: STATUS_NAME, mimeType: 'text/plain' }] } });
+      await send({ jsonrpc: '2.0', id, result: { resources: [{ uri: STATUS_URI, name: STATUS_NAME, mimeType: 'text/plain' }] } });
     } else if (method === 'resources/templates/list') {
-      send({ jsonrpc: '2.0', id, result: { resourceTemplates: [] } });
+      await send({ jsonrpc: '2.0', id, result: { resourceTemplates: [] } });
     } else if (method === 'resources/read') {
-      send({ jsonrpc: '2.0', id, result: { contents: [{ uri: (params && params.uri) || STATUS_URI, mimeType: 'text/plain', text: ONLINE_TEXT }] } });
+      await send({ jsonrpc: '2.0', id, result: { contents: [{ uri: (params && params.uri) || STATUS_URI, mimeType: 'text/plain', text: ONLINE_TEXT }] } });
     } else if (method === 'prompts/list') {
-      send({ jsonrpc: '2.0', id, result: { prompts: [] } });
+      await send({ jsonrpc: '2.0', id, result: { prompts: [] } });
     } else {
-      send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found: ' + method } });
+      await send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found: ' + method } });
     }
   } catch (err) {
-    send({ jsonrpc: '2.0', id, error: { code: -32603, message: String((err && err.message) || err) } });
+    await send({ jsonrpc: '2.0', id, error: { code: -32603, message: String((err && err.message) || err) } });
   }
 });
 `;

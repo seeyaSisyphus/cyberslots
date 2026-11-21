@@ -463,14 +463,16 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
         // 的 8KB 刀口后三者口径一致，不再出现「同一个 diff 的两种形态一截一不截」。
         //
         // 2026-09-26 大正文**按需下发**：终态且超 `REMOTE_BODY_INLINE_MAX` 的输出正文/
-        // 命令原文不随帧，只带 `*Deferred` 标记（展开时经 `session.messageBody` 取全文）。
+        // 命令原文/task 卡结论摘要均只带 `*Deferred` 标记（展开时经 `session.messageBody` 取全文）。
         // 这是**运输时机**的改动，不是内容刀口 —— 数据层仍是全文。
-        // **task 卡例外**：其 detail 是卡面结果摘要，且手机端 `briefOnly` 判定依赖
-        // `summary === taskPrompt` 等值比较，defer 会击穿该比较（见 TurnParts）。
+        // task 卡若原 `detail === taskPrompt`，同帧带 `detailMatchesTaskPrompt: true` 保住手机端 `briefOnly` 判定。
         // 超阈值的终态 `patch` / `diff` 同走按需取回（ACP 引擎常在 `diff` 塞入整份文件前后文，
         // 单条可达 MB 级）；折叠态所需的文件路径（`diff.path`）与 `+N/-N` 增删统计恒随帧保留。
         const taskView = toRemoteTaskView(raw);
-        const detailDeferred = !taskView && shouldDeferBody(raw.content?.text, raw.status);
+        const detailDeferred = shouldDeferBody(raw.content?.text, raw.status);
+        if (detailDeferred && taskView && taskView.taskPrompt && raw.content?.text === taskView.taskPrompt) {
+          taskView.detailMatchesTaskPrompt = true;
+        }
         const commandDeferred = shouldDeferBody(raw.content?.command, raw.status);
         const rawPatch = raw.content?.patch;
         const rawDiff = raw.content?.diff;

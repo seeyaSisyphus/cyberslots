@@ -74,6 +74,9 @@ export interface SelectRuntimeViewCtx {
   now?: number;
 }
 
+/** 宿主任务 error 随 `session.runtime` 内联的字符上限（与 settingsProjection 的 REMOTE_BODY_INLINE_MAX 同值）。 */
+const REMOTE_RUNTIME_ERROR_INLINE_MAX = 4096;
+
 /** Whitelist-project main-process background tasks to remote-safe summaries. */
 export function projectRemoteBackgroundTasks(
   tasks: readonly BackgroundTaskView[],
@@ -104,7 +107,10 @@ export function projectRemoteBackgroundTasks(
       ...(task.progressText !== undefined ? { progressText: task.progressText } : {}),
       ...(task.eventCount !== undefined ? { eventCount: task.eventCount } : {}),
       ...(task.exitCode !== undefined ? { exitCode: task.exitCode } : {}),
-      ...(task.error !== undefined ? { error: task.error } : {}),
+      // 宿主派生任务（XAgent）的失败错误可能极长：超限不随运行时帧下发（TaskCard / session.messageBody 仍可取全文），避免爆帧。
+      ...(task.error !== undefined && !(task.owner === 'host' && task.error.length > REMOTE_RUNTIME_ERROR_INLINE_MAX)
+        ? { error: task.error }
+        : {}),
       ...(task.timedOut !== undefined ? { timedOut: task.timedOut } : {}),
       cancellable: task.cancellable,
       tracking: task.tracking,

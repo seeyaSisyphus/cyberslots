@@ -398,5 +398,40 @@ describe('MCP server 脚本（stdio → HTTP 转发）', () => {
       expect(custom).toContain('AbortSignal.timeout(45000)');
       expect(custom).not.toContain(`AbortSignal.timeout(${MCP_SCRIPT_TIMEOUT_MS})`);
     });
+
+    it('大响应并发写出经串行队列与 stdout drain 背压控制，不交错、不丢包', async () => {
+      const hugeText = `HUGE-${'Z'.repeat(350_000)}-END`;
+      const largeStub = createServer((req, res) => {
+        let body = '';
+        req.on('data', (d) => (body += d));
+        req.on('end', () => {
+          const parsed = JSON.parse(body || '{}') as { args?: { seq?: number } };
+          const seq = parsed.args?.seq ?? 0;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ content: [{ type: 'text', text: `${seq}:${hugeText}` }] }));
+        });
+      });
+      await new Promise<void>((r) => largeStub.listen(0, '127.0.0.1', () => r()));
+      const addr = largeStub.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const portFile = join(dir, 'endpoint-large.json');
+      writeFileSync(portFile, JSON.stringify({ port }), 'utf8');
+
+      expect(BROWSER_MCP.script).toContain("process.stdout.once('drain'");
+      const proc = runScript(file, { CYBERSLOTS_MCP_PORTFILE: portFile });
+      try {
+        proc.send({ jsonrpc: '2.0', id: 101, method: 'tools/call', params: { name: 'wait', arguments: { seq: 1 } } });
+        proc.send({ jsonrpc: '2.0', id: 102, method: 'tools/call', params: { name: 'wait', arguments: { seq: 2 } } });
+        proc.send({ jsonrpc: '2.0', id: 103, method: 'tools/call', params: { name: 'wait', arguments: { seq: 3 } } });
+        const replies = await Promise.all([proc.next(), proc.next(), proc.next()]);
+        const byId = new Map(replies.map((r) => [r.id, r]));
+        expect(byId.get(101)?.result).toEqual({ content: [{ type: 'text', text: `1:${hugeText}` }] });
+        expect(byId.get(102)?.result).toEqual({ content: [{ type: 'text', text: `2:${hugeText}` }] });
+        expect(byId.get(103)?.result).toEqual({ content: [{ type: 'text', text: `3:${hugeText}` }] });
+      } finally {
+        proc.kill();
+        await new Promise((r) => largeStub.close(() => r(undefined)));
+      }
+    }, 60_000);
   });
 });

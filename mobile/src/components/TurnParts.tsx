@@ -699,7 +699,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const events = taskView?.progress?.events ?? body?.progress?.events ?? [];
   const transcript = effective.transcript;
   const tail = taskView?.progress?.tail ?? body?.progress?.tail;
-  const summary = msg.detail;
+  const summary = msg.detail ?? body?.detail;
   const laneWfFetch = useWorkflowTranscriptFetcher();
   const [selectedMemberId, setSelectedMemberId] = useState<string | undefined>(undefined);
   const {
@@ -741,6 +741,8 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     eventsDeferred: taskView?.eventsDeferred,
     tailDeferred: taskView?.tailDeferred,
     transcriptDeferred: taskView?.transcriptDeferred,
+    detailDeferred: msg.detailDeferred,
+    detailMatchesTaskPrompt: taskView?.detailMatchesTaskPrompt,
   });
   const resultLabel = t(resultLabelKey);
   const taskTranscriptId = legacyBatch ? (selectedMemberId ?? legacyMembers[0]) : legacyMembers[0];
@@ -771,9 +773,24 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   });
   // fetch-then-open：**未随帧的字段**还没到手时才先取回、再打开（避免展开区二次长高）。
   const deferredMissing =
+    (!!msg.detailDeferred && summary === undefined) ||
     (!!taskView?.eventsDeferred && events.length === 0) ||
     (!!taskView?.tailDeferred && !tail?.length) ||
     (!!taskView?.transcriptDeferred && effective.rawTranscriptLen === 0);
+  const autoFetchKeyRef = useRef<string | null>(null);
+  const deferredFetchKey = deferredMissing
+    ? `${msg.id}:${sub?.runEpoch ?? ''}:${!!msg.detailDeferred}:${!!taskView?.eventsDeferred}:${!!taskView?.tailDeferred}:${!!taskView?.transcriptDeferred}`
+    : null;
+  useEffect(() => {
+    if (!(open || sheet) || !deferredFetchKey) {
+      autoFetchKeyRef.current = null;
+      return;
+    }
+    if (!bodyLoading && autoFetchKeyRef.current !== deferredFetchKey) {
+      autoFetchKeyRef.current = deferredFetchKey;
+      void ensureBody();
+    }
+  }, [open, sheet, deferredFetchKey, bodyLoading]);
   const openWithBody = (): void => {
     if (open || !deferredMissing) {
       setOpen(!open);
