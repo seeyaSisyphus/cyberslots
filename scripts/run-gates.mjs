@@ -401,6 +401,11 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/check-reuse.mjs', '--selftest'],
   },
+  'split-i18n:selftest': {
+    label: 'i18n 重拆脚本 fail-closed 自检（共享展开 / 裸 spread / 主入口安全）',
+    cmd: process.execPath,
+    args: ['scripts/split-i18n.mjs', '--selftest'],
+  },
   'ui:selftest': {
     label: '界面约定静态守卫自检（U1 原生 title / U2 原生控件 / U3 原生弹窗 / U4 下伸部裁剪）',
     cmd: process.execPath,
@@ -727,6 +732,7 @@ const AGGREGATES = {
     'notes:selftest',
     'hooks:selftest',
     'reuse:selftest',
+    'split-i18n:selftest',
     'ui:selftest',
     'pricing-check:selftest',
     'deps:selftest',

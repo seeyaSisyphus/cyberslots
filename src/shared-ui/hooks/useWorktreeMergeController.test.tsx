@@ -88,6 +88,24 @@ describe('useWorktreeMergeController', () => {
     host.remove();
   });
 
+  it('totalAhead 与行条真源一致：已外部合入的提交不重复计入，未合入仍保留', () => {
+    const state = deriveWorktreeMergeState({
+      data: precheck({
+        entries: [
+          entry({ sourceRepo: '/merged', branch: 'done', commitsAhead: 4, alreadyMerged: true }),
+          entry({ sourceRepo: '/pending', branch: 'next', commitsAhead: 2, alreadyMerged: false }),
+        ],
+      }),
+      result: null,
+      busy: null,
+      cleanup: true,
+      lastRef: true,
+    });
+    expect(state.totalAhead).toBe(2);
+    expect(state.mergeEntries.map((e) => e.sourceRepo)).toEqual(['/pending']);
+    expect(state.anyMerged).toBe(true);
+  });
+
   it('derives views across loading, success, conflict, dirty, nothing, blocked, merge', () => {
     expect(worktreeEntryKey({ sourceRepo: '/r', branch: 'b' })).toBe('/r|b');
     expect(

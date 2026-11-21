@@ -7,7 +7,7 @@ import { useRaceStore } from './store/raceStore';
 import { useNotificationStore } from './store/notificationStore';
 import type { ResolvedMode, ThemeMode } from '@shared/types';
 import { isRaceViewModelHostArchived } from '@shared/raceViewModel';
-import { useT } from './i18n';
+import { useLang, useT } from './i18n';
 import Sidebar from './components/Sidebar';
 import { BrandHero, BrandMark } from './components/brand';
 import ChatView from './components/ChatView';
@@ -95,6 +95,11 @@ function useTaskbarBadge(): void {
 
 export default function App(): JSX.Element {
   const t = useT();
+  const lang = useLang();
+  useEffect(() => {
+    document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
+    document.title = 'CyberSlots';
+  }, [lang]);
   // App 级视图 airspace（赛马主视图）——状态住在 store / 冻结组件里，
   // 只能在 App 顶层登记；view 类 reason 不渲染「网页已隐藏」提示。
   useAppAirspaceViewReasons();

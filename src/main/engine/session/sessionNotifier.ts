@@ -69,7 +69,10 @@ export function maybeNotify(
   } else if (event.type === 'turn.retry.exhausted' && prefs.error) {
     host.notify({
       title: L(`自动重试失败：${meta.title}`, `Auto-retry failed: ${meta.title}`),
-      body: `${event.attempts} 次自动重试后仍失败：${event.message}`.slice(0, 180),
+      body: L(
+        `${event.attempts} 次自动重试后仍失败：${event.message}`,
+        `${event.attempts} automatic retries failed: ${event.message}`,
+      ).slice(0, 180),
       sessionId: meta.id,
       kind: 'error',
     });

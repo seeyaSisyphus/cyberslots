@@ -16,6 +16,7 @@ import type {
   WorktreeQuickCommitEntry,
 } from '@shared/ipc';
 import type { SessionWorktree, WorktreeEntry } from '@shared/types';
+import { hasDirtyWorktreeEntries } from '@shared/worktreeMergeRail';
 
 import { L } from '../i18n';
 import { log } from '../log/logger';
@@ -251,6 +252,7 @@ export async function runMergePrecheck(wt: SessionWorktree): Promise<WorktreeMer
   }
   return {
     entries,
+    // 面板专用：已合入但仍有未提交改动的检出也要提供先提交/阻断入口；与行条 dirty 提示口径不同。
     dirty: entries.some((r) => r.dirtyFiles.length > 0),
     mergeable: entries.some((r) => r.commitsAhead > 0 && !r.alreadyMerged && !r.baseMissing && !r.branchSwitched && !r.checkoutMissing && !(r.baseDirtyFiles && r.baseDirtyFiles.length > 0)),
     nothingToMerge: entries.every((r) => r.commitsAhead === 0 || !!r.alreadyMerged),
@@ -354,22 +356,31 @@ export async function runMergeAbort(wt: SessionWorktree): Promise<void> {
 export async function runPendingSummary(wt: SessionWorktree): Promise<{ ahead: number; merging: boolean; dirty: boolean }> {
   let ahead = 0;
   let merging = false;
-  let dirty = false;
+  const dirtyEntries: Array<{ mergeInProgress: boolean; commitsAhead: number; alreadyMerged: boolean; dirtyFiles: string[] }> = [];
   for (const e of uniqueEntriesByPath(wt.entries)) {
+    let aheadOfBranch = 0;
     try {
-      const absorbed = e.baseBranch ? await gitOk(e.repoRoot, ['merge-base', '--is-ancestor', e.branch, e.baseBranch]) : false;
-      if (!absorbed) ahead += await countBranchCommits(e.repoRoot, e);
+      aheadOfBranch = await countBranchCommits(e.repoRoot, e);
     } catch { /* 分支/基线丢失按 0 计 */ }
+    let absorbed = false;
+    if (aheadOfBranch > 0) {
+      try {
+        absorbed = e.baseBranch ? await gitOk(e.repoRoot, ['merge-base', '--is-ancestor', e.branch, e.baseBranch]) : false;
+      } catch { /* 基线丢失按未合入 */ }
+    }
+    if (!absorbed) ahead += aheadOfBranch;
     try {
       if (await gitOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])) merging = true;
     } catch { /* 检出丢失按非合并态 */ }
-    if (!dirty) {
+    let dirtyFiles: string[] = [];
+    if (!absorbed) {
       try {
-        if ((await dirtyFilesFor(e.path)).length > 0) dirty = true;
+        dirtyFiles = await dirtyFilesFor(e.path);
       } catch { /* 检出丢失按非脏 */ }
     }
+    dirtyEntries.push({ mergeInProgress: false, commitsAhead: 0, alreadyMerged: absorbed, dirtyFiles });
   }
-  return { ahead, merging, dirty };
+  return { ahead, merging, dirty: hasDirtyWorktreeEntries(dirtyEntries) };
 }
 
 /** 程序化快速提交（面板/抽屉「立即提交」）。 */

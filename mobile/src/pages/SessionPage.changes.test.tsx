@@ -96,7 +96,7 @@ describe('SessionPage 文件变更 rail 在运行中自动重现', () => {
     });
     // 旧清单隐藏（关闭键带编辑活动段或裸签名命中）；编辑卡 in_progress 是点击
     // 时的活动，不构成新进展 —— 首屏不弹出。
-    expect(host.textContent).not.toContain('个文件改动');
+    expect(host.textContent).not.toContain('个文件变更');
 
     // 首次工具活动只抢到了尚未 settle 的旧清单；随后才产生新变更。
     await act(async () => {
@@ -106,14 +106,15 @@ describe('SessionPage 文件变更 rail 在运行中自动重现', () => {
     expect(changeCalls.length).toBeGreaterThanOrEqual(2);
     // 编辑证据仍在 in_progress（消息窗尚未更新为终态）：不是新进展，保持隐藏；
     // 真正的重现由下一拍的终态活动 + settle 补拉驱动。
-    expect(host.textContent).not.toContain('个文件改动');
+    expect(host.textContent).not.toContain('个文件变更');
 
     messages = [tool('edit-b', 'completed')];
     await act(async () => {
       useRemoteStore.getState().handleEvent('session.invalidate', { sessionId: SID });
       await vi.advanceTimersByTimeAsync(350);
     });
-    // 终态是关闭之后的新进展：台帐新文件可能未到（settle 慢），行条先带旧清单弹出。    expect(host.textContent).toContain('1 个文件改动');
+    // 终态是关闭之后的新进展：台帐新文件可能未到（settle 慢），行条先带旧清单弹出。
+    expect(host.textContent).toContain('1 个文件变更');
     const settledCalls = changeCalls.length;
 
     entries = [change('D:/demo/a.ts', 1), change('D:/demo/b.ts', 2)];
@@ -121,7 +122,7 @@ describe('SessionPage 文件变更 rail 在运行中自动重现', () => {
       await vi.advanceTimersByTimeAsync(950);
     });
     expect(changeCalls.length).toBe(settledCalls + 1);
-    expect(host.textContent).toContain('2 个文件改动');
+    expect(host.textContent).toContain('2 个文件变更');
     // 关闭记忆未被新清单覆盖（解除隐藏 ≠ 重新落库），旧键在下次真进展前仍有效。
     expect(useRemoteStore.getState().changesDismissed[SID]).toBe(dismissedKeyRef.current);
   });

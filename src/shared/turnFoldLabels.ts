@@ -4,6 +4,7 @@
  */
 
 import { finalizeToolLabel, resolveDirectToolLabel, resolveToolFileTarget } from './ompTool';
+import { asRecord } from './jsonNarrow';
 import { isAgentToolName, splitReadSelector, unwrapReadTitle } from './toolPresentation';
 import type { ToolCallView } from './turnFold';
 import { formatXAgentMessageView } from './xagentMessageView';
@@ -146,10 +147,6 @@ export interface AgentMessageView {
 
 /** 已被明细消费的顶层键（不再重复出现在 `k: v` 尾巴里）。 */
 const AGENT_MESSAGE_CONSUMED = new Set(['success', 'message', 'error', 'resumedAgentId', 'pin']);
-
-function asRecord(v: unknown): Record<string, unknown> | undefined {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
-}
 
 function trimmedString(v: unknown): string | undefined {
   return typeof v === 'string' && v.trim() ? v.trim() : undefined;
@@ -467,7 +464,6 @@ export function agentMessageView(call: { toolName?: string; title?: string; cont
       asRecord,
       trimmedString,
       parseResultJson,
-      compactValue,
     },
     call.title,
   );

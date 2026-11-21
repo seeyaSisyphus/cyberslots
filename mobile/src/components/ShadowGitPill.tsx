@@ -18,7 +18,8 @@ import { shadowRefusalRender, shadowRefusalSignature } from '@shared/shadowGitNo
 import type { RemoteShadowRefusal } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
-import { RailChevron, RailIconSlot, RailRow, RailRowButton } from './RailRow';
+import { useRailDismiss } from '../hooks/useRailDismiss';
+import { RailHeaderRow } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { haptics } from '../services/haptics';
 
@@ -35,56 +36,41 @@ export function ShadowGitPill({
   const dismissed = useRemoteStore((s) => s.shadowRefusalDismissed[sessionId]);
   const dismiss = useRemoteStore((s) => s.dismissShadowRefusal);
   const [open, setOpen] = useState(false);
-  const [dismissingSig, setDismissingSig] = useState<string | null>(null);
 
   const signature = shadowRefusalSignature(refusal);
   // 离场态派生自「正在关闭的签名」：判拒真变化（规模变了）时离场态自动失效，
-  // 行条带新内容原地弹出（与 ChangesStatusPill 同手法）。
-  const dismissing = dismissingSig !== null && dismissingSig === signature;
+  // 行条带新内容原地弹出。落库复核 / 撤销 / 卸载与切会话清理收口到共享状态机。
+  const { dismissing, handleDismiss, handleUndoDismiss } = useRailDismiss({
+    signature,
+    resetKey: sessionId,
+    onCommit: (committedKey) => dismiss(sessionId, committedKey),
+    onUndo: () => dismiss(sessionId, ''),
+  });
   if (dismissed === signature) return null;
 
   const { key, hintKey, params } = shadowRefusalRender(refusal);
 
-  const handleDismiss = (): void => {
-    if (dismissing) return;
-    setDismissingSig(signature);
-    setTimeout(() => {
-      dismiss(sessionId, signature);
-      setDismissingSig(null);
-    }, 210);
-  };
-
   return (
     <SwipeRail
       onDismiss={handleDismiss}
-      onUndoDismiss={() => {
-        dismiss(sessionId, '');
-        setDismissingSig(null);
-      }}
+      onUndoDismiss={handleUndoDismiss}
       dismissToastText={t('shadowRefusalDismissToast')}
       dismissing={dismissing}
       separator={separator}
       style={{ background: 'transparent' }}
     >
       <div className="flex flex-col" style={{ color: 'var(--ink-faint)' }}>
-        <RailRow>
-          <RailRowButton
-            variant="bare"
-            expanded={open}
-            onClick={() => {
-              haptics.impact('light');
-              setOpen((v) => !v);
-            }}
-          >
-            <RailIconSlot style={{ color: 'var(--warn)' }}>
-              <ShieldAlert size={12} />
-            </RailIconSlot>
-            <span className="min-w-0 flex-1 truncate font-medium" style={{ color: 'var(--ink)' }}>
-              {t(key, params)}
-            </span>
-            <RailChevron expanded={open} />
-          </RailRowButton>
-        </RailRow>
+        <RailHeaderRow
+          icon={<ShieldAlert size={12} />}
+          iconStyle={{ color: 'var(--warn)' }}
+          title={t(key, params)}
+          titleClassName="min-w-0 flex-1 truncate"
+          expanded={open}
+          onClick={() => {
+            haptics.impact('light');
+            setOpen((v) => !v);
+          }}
+        />
         <div className={`collapsible ${open ? 'open' : ''}`}>
           <div>
             <div className="px-3 pb-1.5 pl-[38px] text-[11px] leading-5">{t(hintKey)}</div>

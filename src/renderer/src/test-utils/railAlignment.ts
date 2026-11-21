@@ -53,8 +53,8 @@ export const DESKTOP_RAIL_ALIGNMENT: RailAlignmentSpec[] = [
     interactive: true,
     subRows: true,
     dismissible: true,
-    trail: 'chevron',
-    note: '后台任务：Activity 类别图标；主行与任务行指标同落 R-56',
+    trail: 'mixed',
+    note: '后台任务：Activity 类别图标；不可展开时 trail="none"，可展开时 chevron；主行与任务行指标同落 R-56',
   },
   {
     file: 'WorkflowRail.tsx',
@@ -63,7 +63,7 @@ export const DESKTOP_RAIL_ALIGNMENT: RailAlignmentSpec[] = [
     subRows: false,
     dismissible: true,
     trail: 'chevron',
-    note: '工作流：∞ 类别图标 + 星轨；靠尾标箭头表达「可开大窗」，进行中不可隐藏但槽位仍留',
+    note: '工作流：∞ 类别图标（星轨仅限展开清单）；靠尾标箭头表达「可开大窗」，进行中不可隐藏但槽位仍留',
   },
   {
     file: 'TowerRail.tsx',
@@ -81,7 +81,7 @@ export const DESKTOP_RAIL_ALIGNMENT: RailAlignmentSpec[] = [
     subRows: false,
     dismissible: true,
     trail: 'chevron',
-    note: 'Swarm：Network 类别图标；展开是计划/成员/消息板摘要分区，分区内部不走 RailRow',
+    note: 'Swarm：Network 类别图标（不叠星轨）；展开是计划/成员/消息板摘要分区，分区内部不走 RailRow',
   },
   {
     file: 'ShadowGitRail.tsx',

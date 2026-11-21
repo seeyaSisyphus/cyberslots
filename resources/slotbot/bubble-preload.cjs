@@ -53,4 +53,13 @@ contextBridge.exposeInMainWorld('bubbleAPI', {
       }
     });
   },
+  onLanguage: (callback) => {
+    ipcRenderer.on('pet:bubble-language', (_event, lang) => {
+      try {
+        callback(lang);
+      } catch (err) {
+        console.error('bubble language error:', err);
+      }
+    });
+  },
 });

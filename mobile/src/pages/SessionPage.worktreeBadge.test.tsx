@@ -6,7 +6,7 @@
  *    不渲染文本），点按打开合流抽屉（发起 worktree.mergePrecheck）；
  *  - rails 行条：有未合流提交时输入框上方出现「隔离区有 N 个提交待合流」，点按开抽屉。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
@@ -79,6 +79,7 @@ const MERGEABLE_PRECHECK: WorktreeMergePrecheckRpcResult = {
 
 describe('SessionPage 隔离 worktree 合流入口', () => {
   let host: HTMLDivElement;
+  let root: Root;
   let mergePrecheckResult: WorktreeMergePrecheckRpcResult;
 
   beforeEach(() => {
@@ -97,17 +98,21 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
       return {};
     });
     useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ pendingMerge: undefined, crons: [], queues: {} });
     host = document.createElement('div');
     document.body.appendChild(host);
+    root = createRoot(host);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await act(async () => root.unmount());
     host.remove();
+    useRemoteStore.setState({ pendingMerge: undefined, crons: [], queues: {} });
+    vi.restoreAllMocks();
   });
 
   it('worktreeBranch 存在：标题右侧显示图标徽标（分支名进 aria-label，不渲染文本）', async () => {
     seed('sess-wt-1', { worktreeBranch: 'cs/0906-ab12' });
-    const root = createRoot(host);
     await act(async () => {
       root.render(<SessionPage sessionId="sess-wt-1" />);
     });
@@ -116,25 +121,19 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
     expect(badge).not.toBeNull();
     expect(badge!.getAttribute('aria-label')).toContain('cs/0906-ab12');
     expect(badge!.textContent).not.toContain('cs/0906-ab12'); // 分支名默认不外显
-
-    await act(async () => root.unmount());
   });
 
   it('普通会话（无 worktreeBranch）：不显示徽标', async () => {
     seed('sess-wt-2');
-    const root = createRoot(host);
     await act(async () => {
       root.render(<SessionPage sessionId="sess-wt-2" />);
     });
 
     expect(host.querySelector('button[aria-label^="隔离 worktree"]')).toBeNull();
-
-    await act(async () => root.unmount());
   });
 
   it('点按徽标打开合流抽屉：发起 worktree.mergePrecheck 且抽屉标题出现', async () => {
     seed('sess-wt-3', { worktreeBranch: 'cs/0906-ab12' });
-    const root = createRoot(host);
     await act(async () => {
       root.render(<SessionPage sessionId="sess-wt-3" />);
     });
@@ -147,14 +146,11 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
 
     expect(client.call).toHaveBeenCalledWith('worktree.mergePrecheck', { sessionId: 'sess-wt-3' });
     expect(host.textContent).toContain('隔离区合流');
-
-    await act(async () => root.unmount());
   });
 
   it('有待合流提交：rails 行条出现，点按打开合流抽屉', async () => {
     mergePrecheckResult = MERGEABLE_PRECHECK;
     seed('sess-wt-4', { worktreeBranch: 'cs/0906-ab12' });
-    const root = createRoot(host);
     await act(async () => {
       root.render(<SessionPage sessionId="sess-wt-4" />);
     });
@@ -168,8 +164,6 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
     expect(host.textContent).toContain('隔离区合流');
     // 抽屉打开后呈现 merge 态主按钮
     expect([...host.querySelectorAll('button')].some((b) => b.textContent?.includes('合并回 main'))).toBe(true);
-
-    await act(async () => root.unmount());
   });
 
   it('pendingMerge 快照有待合流：precheck 未回前徽标首帧即金色（无灰窗）', async () => {
@@ -185,7 +179,6 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
       return {};
     });
 
-    const root = createRoot(host);
     await act(async () => {
       root.render(<SessionPage sessionId="sess-wt-5" />);
     });
@@ -193,8 +186,6 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
     const badge = host.querySelector('button[aria-label^="隔离 worktree"]') as HTMLButtonElement | null;
     expect(badge).not.toBeNull();
     expect(badge!.style.color).toBe('var(--accent)');
-
-    await act(async () => root.unmount());
   });
 
   it('precheck 回写快照：快照金色但 precheck 干净 → 徽标回落中性灰且快照被纠正', async () => {
@@ -228,7 +219,6 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
     };
     seed('sess-wt-6', { worktreeBranch: 'cs/0906-ab12' });
     useRemoteStore.setState({ pendingMerge: { 'sess-wt-6': { ahead: 2, merging: false, dirty: true } } });
-    const root = createRoot(host);
     await act(async () => {
       root.render(<SessionPage sessionId="sess-wt-6" />);
     });
@@ -239,14 +229,11 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
     expect(badge!.style.color).toBe('var(--ink-soft)');
     // 共享快照被回写纠正（首页卡片/筛选同源受益）
     expect(useRemoteStore.getState().pendingMerge?.['sess-wt-6']).toEqual({ ahead: 0, merging: false, dirty: false });
-
-    await act(async () => root.unmount());
   });
 
   it('合流行条右侧「合并」文本与 ChevronRight 图标在 h-5 w-5 定宽插槽内对齐', async () => {
     mergePrecheckResult = MERGEABLE_PRECHECK;
     seed('sess-wt-5', { worktreeBranch: 'cs/0906-ab12' });
-    const root = createRoot(host);
     await act(async () => {
       root.render(<SessionPage sessionId="sess-wt-5" />);
     });
@@ -264,12 +251,12 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
     await act(async () => {
       root.render(<SessionPage sessionId="sess-wt-5" />);
     });
-    expect(rail!.textContent).toContain('Merge');
-    const rightSlotEn = rail!.querySelector('.ml-auto span.h-5.w-5') as HTMLElement | null;
+    const railEn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('2 commits pending merge')) ?? null;
+    expect(railEn).not.toBeNull();
+    expect(railEn!.textContent).toContain('Merge');
+    const rightSlotEn = railEn!.querySelector('.ml-auto span.h-5.w-5') as HTMLElement | null;
     expect(rightSlotEn).not.toBeNull();
     expect(rightSlotEn!.querySelector('svg')).not.toBeNull();
-
-    await act(async () => root.unmount());
   });
 
   it('当同时存在合流行条与其他 rail 时，合流行条永远在最顶上（第 1 个子元素）', async () => {
@@ -285,7 +272,6 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
       },
     });
 
-    const root = createRoot(host);
     await act(async () => {
       root.render(<SessionPage sessionId="sess-wt-top" />);
     });
@@ -299,7 +285,18 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
 
     // 第 1 个子元素必须是 worktree 合流行条（包含「隔离区有 2 个提交待合流」）
     expect(children[0].textContent).toContain('隔离区有 2 个提交待合流');
+  });
 
-    await act(async () => root.unmount());
+  it('回合进行中（turnBusy=true）仍常驻 GitMerge 类别图标，绝不用 BrandSpinner 顶替（契约 49）', async () => {
+    mergePrecheckResult = MERGEABLE_PRECHECK;
+    seed('sess-wt-busy', { worktreeBranch: 'cs/0906-ab12', status: 'running' });
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="sess-wt-busy" />);
+    });
+
+    const rail = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('隔离区有 2 个提交待合流')) ?? null;
+    expect(rail).not.toBeNull();
+    expect(rail!.querySelector('svg.lucide-git-merge')).not.toBeNull();
   });
 });

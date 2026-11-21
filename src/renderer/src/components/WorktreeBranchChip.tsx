@@ -12,6 +12,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { GitBranch, GitMerge } from 'lucide-react';
 
 import type { SessionWorktree } from '@shared/types';
+import { deriveWorktreeMergeRail, hasDirtyWorktreeEntries } from '@shared/worktreeMergeRail';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
@@ -50,9 +51,10 @@ export default function WorktreeBranchChip({ sessionId, worktree }: { sessionId:
           setPending(null);
           return;
         }
-        const merging = r.entries.some((e) => e.mergeInProgress);
-        const ahead = r.entries.reduce((n, e) => n + (e.alreadyMerged ? 0 : e.commitsAhead), 0);
-        const dirty = r.entries.some((e) => !e.alreadyMerged && e.dirtyFiles.length > 0);
+        const rail = deriveWorktreeMergeRail(r.entries);
+        const merging = rail?.mergeInProgress ?? false;
+        const ahead = rail?.totalAhead ?? 0;
+        const dirty = hasDirtyWorktreeEntries(r.entries);
         setPending(merging || ahead > 0 || dirty ? { merging, ahead, dirty } : null);
       })
       .catch(() => {

@@ -11,7 +11,7 @@
  * 批处理保证）；候选含一次性任务时禁用「复制一份」—— 同一时刻会两侧双触发。
  */
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArrowRightLeft, CalendarClock, ChevronRight, Copy, Hand, X } from 'lucide-react';
+import { ArrowRightLeft, CalendarClock, Copy, Hand, X } from 'lucide-react';
 
 import type { CronRailDecision, CronRailState, RemoteCronTask } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
@@ -19,7 +19,7 @@ import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { BrandSpinner } from './BrandSpinner';
-import { RailIconSlot, RailRowButton, RailShell } from './RailRow';
+import { RailHeaderRow, RailShell } from './RailRow';
 import { Sheet } from './Sheet';
 import { engineDisplayLabel } from '@shared/types';
 import { cronTaskHasNoSchedule, describeCrons, describeOnce } from './cron/cronFmt';
@@ -51,9 +51,12 @@ export function useCronRailView(sessionId: string): CronRailView | null {
 export function CronRail({
   sessionId,
   separator = false,
+  onSheetVisibilityChange,
 }: {
   sessionId: string;
   separator?: boolean;
+  /** 抽屉/ drain 期可见性上抛，保证 RailStack 不会在表态后提前卸载本组件。 */
+  onSheetVisibilityChange?: (visible: boolean) => void;
 }): JSX.Element | null {
   const t = useT();
   const view = useCronRailView(sessionId);
@@ -63,45 +66,59 @@ export function CronRail({
   const [draining, setDraining] = useState(false);
   const cacheRef = useRef<CronRailView | null>(null);
   const drainTimerRef = useRef<number>(0);
-  if (view) cacheRef.current = view;
+  const previousSessionRef = useRef(sessionId);
+  useEffect(() => {
+    if (previousSessionRef.current === sessionId) return;
+    previousSessionRef.current = sessionId;
+    window.clearTimeout(drainTimerRef.current);
+    setOpen(false);
+    setDraining(false);
+    cacheRef.current = null;
+  }, [sessionId]);
+  useEffect(() => {
+    if (view) cacheRef.current = view;
+  }, [view]);
+  useEffect(() => {
+    onSheetVisibilityChange?.(open || draining);
+  }, [open, draining, onSheetVisibilityChange]);
+  useEffect(() => () => onSheetVisibilityChange?.(false), [onSheetVisibilityChange]);
 
   useEffect(() => () => window.clearTimeout(drainTimerRef.current), []);
-
-  const shown = view ?? ((open || draining) ? cacheRef.current : null);
-  if (!view && !shown) return null;
 
   const finishDrain = (): void => {
     setDraining(true);
     window.clearTimeout(drainTimerRef.current);
     drainTimerRef.current = window.setTimeout(() => setDraining(false), 420);
   };
+  useEffect(() => {
+    // 候选被外部删除或被其他分支取走时，与用户表态一样走 drain，别留过期抽屉。
+    if (!view && open && !draining) {
+      setOpen(false);
+      finishDrain();
+    }
+  }, [view, open, draining]);
+
+  const shown = view ?? ((open || draining) ? cacheRef.current : null);
+  if (!view && !shown) return null;
 
   return (
     <>
       {view && (
         <RailShell separator={separator}>
-          <RailRowButton
+          <RailHeaderRow
+            icon={<CalendarClock size={12} style={{ color: 'var(--accent)' }} />}
+            title={t('cronRailTitle', { n: view.tasks.length })}
+            summary={view.tasks.map((x) => x.name).join(' · ')}
+            trailing={
+              <span className="shrink-0 font-medium" style={{ color: 'var(--accent)' }}>
+                {t('cronRailAct')}
+              </span>
+            }
             onClick={() => {
               haptics.impact('light');
               setOpen(true);
             }}
-          >
-            <RailIconSlot>
-              <CalendarClock size={12} style={{ color: 'var(--accent)' }} />
-            </RailIconSlot>
-            <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-              {t('cronRailTitle', { n: view.tasks.length })}
-            </span>
-            <span className="min-w-0 flex-1 truncate" style={{ color: 'var(--ink-faint)' }}>
-              {view.tasks.map((x) => x.name).join(' · ')}
-            </span>
-            <span className="ml-auto flex shrink-0 items-center font-medium" style={{ color: 'var(--accent)' }}>
-              <span className="shrink-0">{t('cronRailAct')}</span>
-              <RailIconSlot>
-                <ChevronRight size={12} className="shrink-0" />
-              </RailIconSlot>
-            </span>
-          </RailRowButton>
+          />
         </RailShell>
       )}
       {shown && (
@@ -226,6 +243,7 @@ function CronRailSheet({
       })
       .catch(() => {
         haptics.notification('error');
+        showToast(t('cronRailFailed'));
         setNotice(t('cronRailFailed'));
       })
       .finally(() => setBusy(null));

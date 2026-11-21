@@ -1,18 +1,19 @@
 /**
  * MobileRaceStatusPill — 手机端输入卡上方的赛马状态横条（贴在输入框上方，比输入框小一点）。
- * 默认收起显示状态摘要，点击原地平滑展开成员态势网格，无需弹出抽屉。
+ * 默认收起显示状态摘要；未完赛整行直达赛马页，正常完赛且已交付时才原地展开产物清单。
  *
  * 数据源 = 桌面 race.list 投影（remoteStore.races）。手机端每 5s 静默
  * 轮询一次（P0，后续 race.updated 推送到达后改为事件驱动 + 兜底轮询）。
  */
 
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArrowLeft, ChevronRight, Eye, MessageSquarePlus } from 'lucide-react';
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { ArrowLeft, Eye, MessageSquarePlus } from 'lucide-react';
 import { useT } from '../i18n';
+import { useAsyncRailDismiss } from '../hooks/useRailDismiss';
 import { useMonotonicElapsed } from '../hooks/useMonotonicElapsed';
 import { useRemoteStore } from '../store/remoteStore';
 import { persistRaceRailDismissed, useRaceRailDismissed } from '../store/raceRailDismiss';
-import { RailChevron, RailIconSlot, RailRow, RailRowButton, RailShell } from './RailRow';
+import { RailChevron, RailHeaderRow, RailShell } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { BrandSpinner } from './BrandSpinner';
 import RaceArtifactSheet from './RaceArtifactSheet';
@@ -397,14 +398,14 @@ function RaceHorseOrbitIcon({
   interrupted?: boolean;
 }): JSX.Element {
   return (
-    <span className="relative flex h-6 w-6 shrink-0 items-center justify-center" aria-hidden>
+    <span className="relative flex h-5 w-5 shrink-0 items-center justify-center" aria-hidden>
       <span className="text-[12px] leading-none select-none">🏇</span>
       {tone === 'error' ? (
         <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-err ring-1 ring-bg-panel" />
       ) : interrupted ? (
         <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-warn ring-1 ring-bg-panel" />
       ) : tone === 'attention' ? (
-        <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-accent animate-pulse ring-1 ring-bg-panel" />
+        <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-accent ring-1 ring-bg-panel" />
       ) : null}
     </span>
   );
@@ -427,27 +428,20 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
   const race = useVisibleMobileRace(sessionId);
   // 隐藏签名 = 关闭那一刻的赛马快照（阶段 / 状态 / updatedAt）；赛马推进后签名变化即自动复活。
   const signature = race?.noticeSignature ?? '';
-  const [dismissingSig, setDismissingSig] = useState<string | null>(null);
-  const dismissing = dismissingSig !== null && dismissingSig === signature;
-  const latestSigRef = useRef(signature);
-  useEffect(() => {
-    latestSigRef.current = signature;
-  }, [signature]);
-  const dismissTimerRef = useRef<number | null>(null);
-  const dismissResolveRef = useRef<((ok: boolean) => void) | null>(null);
-  useEffect(
-    () => () => {
-      if (dismissTimerRef.current !== null) {
-        window.clearTimeout(dismissTimerRef.current);
-        dismissTimerRef.current = null;
-      }
-      if (dismissResolveRef.current) {
-        dismissResolveRef.current(false);
-        dismissResolveRef.current = null;
-      }
-    },
-    [],
-  );
+  // 离场态 / 落库复核 / 撤销 / 卸载与切会话清理全部收口到共享状态机。
+  // 异步版：窗口内赛马有进展 / 撤销 / 卸载时 resolve(false)，SwipeRail 不谎报「已隐藏」。
+  const {
+    dismissing,
+    handleDismiss,
+    handleUndoDismiss,
+  } = useAsyncRailDismiss({
+    signature,
+    resetKey: sessionId,
+    // 点击瞬间同步收起展开态（与旧实现同拍）。
+    onBeforeDismiss: () => setOpen(false),
+    onCommit: (committedKey) => persistRaceRailDismissed(sessionId, committedKey),
+    onUndo: () => persistRaceRailDismissed(sessionId, ''),
+  });
   // P0 轮询：5s 一次。race.updated 推送接入后改为事件驱动，轮询降为 30s 兜底。
   useEffect(() => {
     void refreshRaces(sessionId);
@@ -590,45 +584,6 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
       .finally(() => setResuming(false));
   };
 
-  // 左滑隐藏：落库前复核签名（离场动画窗口内赛马有进展则不落库、不谎报「已隐藏」）。
-  const handleDismiss = (): Promise<boolean> => {
-    if (!signature || dismissing) return Promise.resolve(false);
-    const clickedSig = signature;
-    setOpen(false);
-    setDismissingSig(clickedSig);
-    if (dismissTimerRef.current !== null) window.clearTimeout(dismissTimerRef.current);
-    if (dismissResolveRef.current) {
-      dismissResolveRef.current(false);
-      dismissResolveRef.current = null;
-    }
-    const { promise, resolve } = Promise.withResolvers<boolean>();
-    dismissResolveRef.current = resolve;
-    dismissTimerRef.current = window.setTimeout(() => {
-      dismissTimerRef.current = null;
-      const settledResolve = dismissResolveRef.current;
-      dismissResolveRef.current = null;
-      const committed = latestSigRef.current === clickedSig;
-      if (committed) persistRaceRailDismissed(sessionId, clickedSig);
-      setDismissingSig(null);
-      settledResolve?.(committed);
-    }, 210);
-    return promise;
-  };
-
-  // 撤销隐藏：清掉挂起的落库定时器并删键，行条立刻回来。
-  const handleUndoDismiss = (): void => {
-    if (dismissTimerRef.current !== null) {
-      window.clearTimeout(dismissTimerRef.current);
-      dismissTimerRef.current = null;
-    }
-    if (dismissResolveRef.current) {
-      dismissResolveRef.current(false);
-      dismissResolveRef.current = null;
-    }
-    persistRaceRailDismissed(sessionId, '');
-    setDismissingSig(null);
-  };
-
   return (
     <RailShell separator={separator}>
       <SwipeRail
@@ -638,90 +593,72 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
         dismissing={dismissing}
         style={{ background: 'transparent' }}
       >
-      <RailRow style={{ color: 'var(--ink-faint)' }}>
-        <RailRowButton
-          variant="bare"
-          onClick={canExpandInline ? handleRowClick : handleOpenRace}
-          expanded={canExpandInline ? open : undefined}
-        >
-          {/* 行首唯一 20px 图标槽（与其它行条同轴）：赛场马 + 外侧公转/状态点仍在槽内。 */}
-          <RailIconSlot className="relative overflow-visible">
-            <RaceHorseOrbitIcon
-              running={tone === 'running' && !race.interrupted}
-              tone={tone}
-              interrupted={!!race.interrupted}
-            />
-          </RailIconSlot>
-
-          {/* 任务标题优先展示：独占横向主要视口 */}
-          <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">
-            {race.prompt}
-          </span>
-
-          {/* 右侧展示当前环节名或角色身份 */}
-          <span
-            className="shrink-0 text-[11px] font-medium"
-            style={{
-              color:
-                tone === 'error'
-                  ? 'var(--err)'
-                  : race.interrupted
-                    ? 'var(--warn)'
-                    : tone === 'attention'
-                      ? 'var(--accent)'
+      <RailHeaderRow
+        icon={
+          <RaceHorseOrbitIcon
+            running={tone === 'running' && !race.interrupted}
+            tone={tone}
+            interrupted={!!race.interrupted}
+          />
+        }
+        iconClassName="relative overflow-visible"
+        title={race.prompt}
+        titleClassName="min-w-0 flex-1 truncate text-[12px] text-ink"
+        trailing={
+          <>
+            <span
+              className="shrink-0 text-[11px] font-medium"
+              style={{
+                color:
+                  tone === 'error'
+                    ? 'var(--err)'
+                    : race.interrupted
+                      ? 'var(--warn)'
                       : 'var(--accent)',
-            }}
-          >
-            {stageLabel}
-          </span>
-
-          {elapsed != null && (
-            <span className="shrink-0 font-mono text-[10px] tabular-nums text-ink-faint">
-              {elapsed}
+              }}
+            >
+              {stageLabel}
             </span>
-          )}
-        </RailRowButton>
-        {/* 角色会话支持一键返回发起该赛马的宿主对话 */}
-        {currentRole && race.parentSessionId && (
-          <button
-            type="button"
-            aria-label={t('racePillBackToHost')}
-            onClick={handleBackToHost}
-            className="flex h-5 items-center gap-0.5 shrink-0 px-1 rounded text-[10px] active:bg-bg-hover"
-            style={{ color: 'var(--ink-faint)', border: '1px solid var(--line)' }}
-          >
-            <ArrowLeft size={11} />
-            <span>{t('racePillBackToHost')}</span>
-          </button>
-        )}
-        {/* 一键继续：被打断时就地 resume，不必进赛马页点第二次（与桌面横条同款）。
-            其余状态仍走「查看赛马」进页面在环节上下文里操作。 */}
-        {canResumeDirectly && (
-          <button
-            type="button"
-            aria-label={t('racePageResume')}
-            onClick={handleResume}
-            disabled={resuming}
-            className="flex h-5 shrink-0 items-center gap-1 rounded bg-accent px-2 text-[10.5px] font-semibold text-white transition active:scale-95 disabled:opacity-60"
-          >
-            {resuming && <BrandSpinner size={10} color="#fff" />}
-            {t('racePageResume')}
-          </button>
-        )}
-        {/* 尾标槽（20px、右缘 px-3）与行内主行为同源：未完赛整行（含尾标）直达赛马页，
-            已完赛有最终方案保留原地展开。**删除原 13px `↗`（ArrowUpRight）小图标** ——
-            它与尾标微箭头并排时两个箭头撞脸，且 20×20px 热区在手机上极难点中
-            （2026-11-15 用户报障「从 rail 进入赛马要精准点击那个箭头小图标」，契约 576）。 */}
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-hidden
-          onClick={canExpandInline ? handleRowClick : handleOpenRace}
-          className="flex shrink-0 items-center justify-center transition active:opacity-70"
-        >
-          <RailChevron expanded={canExpandInline && open} />
-        </button>
-      </RailRow>
+            {elapsed != null && (
+              <span className="shrink-0 font-mono text-[10px] tabular-nums text-ink-faint">
+                {elapsed}
+              </span>
+            )}
+          </>
+        }
+        actions={
+          (currentRole && race.parentSessionId) || canResumeDirectly ? (
+            <>
+              {currentRole && race.parentSessionId && (
+                <button
+                  type="button"
+                  aria-label={t('racePillBackToHost')}
+                  onClick={handleBackToHost}
+                  className="flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[10px] active:bg-bg-hover"
+                  style={{ color: 'var(--ink-faint)', border: '1px solid var(--line)' }}
+                >
+                  <ArrowLeft size={11} />
+                  <span>{t('racePillBackToHost')}</span>
+                </button>
+              )}
+              {canResumeDirectly && (
+                <button
+                  type="button"
+                  aria-label={t('racePageResume')}
+                  onClick={handleResume}
+                  disabled={resuming}
+                  className="flex h-5 shrink-0 items-center gap-1 rounded bg-accent px-2 text-[10.5px] font-semibold text-white transition active:scale-95 disabled:opacity-60"
+                >
+                  {resuming && <BrandSpinner size={10} color="#fff" />}
+                  {t('racePageResume')}
+                </button>
+              )}
+            </>
+          ) : undefined
+        }
+        expanded={canExpandInline ? open : undefined}
+        onClick={canExpandInline ? handleRowClick : handleOpenRace}
+      />
 
       {/* 原地展开：仅「正常完赛且已交付最终方案」开放（未完赛整行直达赛马页，契约 576），
           使用 collapsible 机制 */}
@@ -733,7 +670,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
                 {artifacts.map((a) => (
                   <div
                     key={a.kind}
-                    className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] hover:bg-bg-hover transition"
+                    className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] transition"
                   >
                     <span className="text-[12px] leading-none shrink-0">{a.icon}</span>
                     <span className="shrink-0 font-medium text-ink max-w-[130px] truncate">{a.title}</span>
@@ -780,10 +717,10 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
               <button
                 type="button"
                 onClick={handleOpenRace}
-                className="flex w-full items-center justify-between rounded-lg px-2 py-2 text-[11px] font-medium text-ink-soft transition active:opacity-70"
+                className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-[11px] font-medium text-ink-soft transition active:opacity-70"
               >
                 <span>{t('racePillOpen')}</span>
-                <ChevronRight size={12} className="shrink-0 text-ink-faint" />
+                <RailChevron className="shrink-0 text-ink-faint" />
               </button>
             </div>
           </div>

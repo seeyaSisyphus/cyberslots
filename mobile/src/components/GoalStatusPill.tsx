@@ -16,7 +16,7 @@ import type { MobileMsgKey } from '../i18n/types';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
-import { RailIconSlot, RailRow, RailShell } from './RailRow';
+import { RailHeaderRow, RailShell } from './RailRow';
 import { ConfirmDialog } from './ConfirmDialog';
 
 /** 计时锚点台账（模块级，按 sessionId）：换目标/快照值变化 → 重置外推基线；
@@ -173,50 +173,55 @@ export default function GoalStatusPill({
 
   return (
     <RailShell separator={separator}>
-      <RailRow>
-        <RailIconSlot>
-          <Target size={12} style={{ color: active ? 'var(--accent)' : 'var(--ink-faint)' }} />
-        </RailIconSlot>
-        <span className="shrink-0 font-medium leading-[20px]" style={{ color: 'var(--ink)' }}>
-          {t(STATUS_KEY[goal.status] ?? 'goalPillActive')}
-        </span>
-        {/* 轮次进度（dsh / claude）：引擎侧自动续跑的唯一进度语义，紧随状态呈现。
-            总轮次上限为引擎内部 cap，不占主行空间，仅显示当前轮次。
-            使用 font-sans tabular-nums 避免 monospace 对中文字形的基线偏移失真。 */}
-        {(goal.roundsStarted !== undefined || goal.maxGoalRounds !== undefined) && (
-          <span className="shrink-0 font-sans text-[11px] tabular-nums leading-[20px]" style={{ color: 'var(--ink-soft)' }}>
-            {t('goalPillRoundCurrent', { n: goal.roundsStarted ?? 0 })}
+      <RailHeaderRow
+        icon={<Target size={12} style={{ color: active ? 'var(--accent)' : 'var(--ink-faint)' }} />}
+        title={t(STATUS_KEY[goal.status] ?? 'goalPillActive')}
+        titleClassName="shrink-0 leading-[20px]"
+        badge={
+          (goal.roundsStarted !== undefined || goal.maxGoalRounds !== undefined) && (
+            <span className="shrink-0 font-sans text-[11px] tabular-nums leading-[20px]" style={{ color: 'var(--ink-soft)' }}>
+              {t('goalPillRoundCurrent', { n: goal.roundsStarted ?? 0 })}
+            </span>
+          )
+        }
+        main={
+          <button
+            type="button"
+            onClick={() => {
+              haptics.impact('light');
+              setDetailOpen(true);
+            }}
+            className="min-w-0 flex-1 truncate text-left leading-[20px] transition active:opacity-60"
+            style={{ color: 'var(--ink-soft)' }}
+            aria-label={cleanObjective}
+          >
+            {cleanObjective}
+          </button>
+        }
+        trailing={
+          <span className="shrink-0 font-mono text-[10.5px] tabular-nums leading-[20px]" style={{ color: 'var(--ink-faint)' }}>
+            {fmtElapsedSec(entry.shown)}
           </span>
-        )}
-        <button
-          type="button"
-          onClick={() => {
-            haptics.impact('light');
-            setDetailOpen(true);
-          }}
-          className="min-w-0 flex-1 truncate text-left leading-[20px] transition active:opacity-60"
-          style={{ color: 'var(--ink-soft)' }}
-          aria-label={cleanObjective}
-        >
-          {cleanObjective}
-        </button>
-        <span className="shrink-0 font-mono text-[10.5px] tabular-nums leading-[20px]" style={{ color: 'var(--ink-faint)' }}>
-          {fmtElapsedSec(entry.shown)}
-        </span>
-        {!claudeBlockedTerminal &&
-          (goal.status === 'paused'
-            ? actionBtn('resume', t('goalResume'), <Play size={12} />, () => void control('resume'))
-            : actionBtn('pause', t('goalPause'), <Pause size={12} />, () => void control('pause')))}
-        {onEdit && (!busy || goalLiveEdit) &&
-          actionBtn('edit', t('goalEdit'), <Pencil size={12} />, () => {
-            haptics.impact('light');
-            onEdit(cleanObjective);
-          })}
-        {actionBtn('clear', t('goalDelete'), <Trash2 size={12} />, () => {
-          haptics.impact('light');
-          setDeleteOpen(true);
-        }, true)}
-      </RailRow>
+        }
+        actions={
+          <>
+            {!claudeBlockedTerminal &&
+              (goal.status === 'paused'
+                ? actionBtn('resume', t('goalResume'), <Play size={12} />, () => void control('resume'))
+                : actionBtn('pause', t('goalPause'), <Pause size={12} />, () => void control('pause')))}
+            {onEdit && (!busy || goalLiveEdit) &&
+              actionBtn('edit', t('goalEdit'), <Pencil size={12} />, () => {
+                haptics.impact('light');
+                onEdit(cleanObjective);
+              })}
+            {actionBtn('clear', t('goalDelete'), <Trash2 size={12} />, () => {
+              haptics.impact('light');
+              setDeleteOpen(true);
+            }, true)}
+          </>
+        }
+        chevron="none"
+      />
       {/* 引擎自报的「上次评估未通过」原因（claude active_goal.last_reason）：
           只在 active 时存在，是「还在推进」的状态说明而非终态；单行截断，
           完整原因进目标详情弹框（点目标正文）。 */}

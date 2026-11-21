@@ -8,22 +8,171 @@
 //
 // Usage:
 //   node scripts/split-i18n.mjs [dictionarySource.ts] [helperSource.ts]
+//   node scripts/split-i18n.mjs --selftest
 // `dictionarySource.ts` must contain `const zh = {…}` and `const en = {…}`.
 // `helperSource.ts` supplies the helper block copied verbatim into the barrel.
 // The output path is always src/renderer/src/i18n.ts.
 
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
-const root = process.cwd();
-const i18nPath = path.join(root, 'src/renderer/src/i18n.ts');
-const sourcePath = process.argv[2] ?? i18nPath;
-const helperPath = process.argv[3] ?? i18nPath;
-const domainsDir = path.join(root, 'src/renderer/src/i18n/domains');
+/**
+ * 保护既有 `domains/*.ts` 不被重拆脚本静默抹除：
+ * 一旦 domain 文件已经接入 `@shared/i18n` 展开（`SpreadAssignment`），重拆脚本不再
+ * 是无损幂等操作 —— 必须 fail-closed 报错中止，并在删除旧目录前拦截。
+ */
+export function assertDomainsSafeToResplit(domainsDirectory) {
+  if (!fs.existsSync(domainsDirectory)) return;
+  for (const name of fs.readdirSync(domainsDirectory).filter((f) => f.endsWith('.ts')).sort()) {
+    const filePath = path.join(domainsDirectory, name);
+    const src = fs.readFileSync(filePath, 'utf8');
+    const sf = ts.createSourceFile(filePath, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    let hasSharedSpread = src.includes('shared/i18n');
+    const visit = (node) => {
+      if (ts.isSpreadAssignment(node) || ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.expression.getText() === 'Object' && node.expression.name.text === 'assign') {
+        hasSharedSpread = true;
+      }
+      if (ts.isVariableDeclaration(node) && (node.name.text === 'zh' || node.name.text === 'en') && node.initializer) {
+        let init = node.initializer;
+        while (ts.isAsExpression(init) || ts.isSatisfiesExpression(init) || ts.isParenthesizedExpression(init)) init = init.expression;
+        if (!ts.isObjectLiteralExpression(init)) {
+          throw new Error(`split-i18n fail-closed: ${name} 的 ${node.name.text} 不是纯对象字面量，直接重拆可能丢键。`);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    if (hasSharedSpread) {
+      throw new Error(
+        `split-i18n fail-closed: ${name} 已接入 @shared/i18n / 对象展开（SpreadAssignment）；直接重拆会丢失共享展开键，请改为直接编辑对应 domain 与 src/shared/i18n/*.ts。`,
+      );
+    }
+  }
+}
 
-// Comment-group label (inside the zh object) -> domain file.
-const GROUP_TO_DOMAIN = new Map([
+export function collectObjectPropertiesChecked(init, dictName) {
+  const props = [];
+  for (const p of init.properties) {
+    if (ts.isSpreadAssignment(p)) {
+      throw new Error(
+        `split-i18n fail-closed: ${dictName} 含有对象展开（...${p.expression.getText()}），不能按扁平字面量重拆。`,
+      );
+    }
+    if (!ts.isPropertyAssignment(p)) {
+      throw new Error(`split-i18n fail-closed: ${dictName} 含有非普通属性（getter / 方法 / 简写），不能静默丢键。`);
+    }
+    const name = p.name;
+    if (!ts.isIdentifier(name) && !ts.isStringLiteral(name)) {
+      throw new Error(`split-i18n fail-closed: ${dictName} 含有计算属性名，不能静默丢键。`);
+    }
+    props.push({
+      key: name.text,
+      valueText: p.initializer.getText(),
+      line: p.getSourceFile().getLineAndCharacterOfPosition(p.getStart()).line + 1,
+    });
+  }
+  return props;
+}
+
+export function runSelftest() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'split-i18n-selftest-'));
+  try {
+    const safeDir = path.join(tmp, 'safe');
+    fs.mkdirSync(safeDir);
+    fs.writeFileSync(path.join(safeDir, 'a.ts'), 'export const zh = { foo: "bar" };\n');
+    assertDomainsSafeToResplit(safeDir);
+
+    const spreadDir = path.join(tmp, 'spread');
+    fs.mkdirSync(spreadDir);
+    fs.writeFileSync(
+      path.join(spreadDir, 'files.ts'),
+      "import { changesZh } from '@shared/i18n/changes';\nexport const zh = { ...changesZh, a: 'b' };\n",
+    );
+    assert.throws(() => assertDomainsSafeToResplit(spreadDir), /fail-closed/);
+
+    const bareSpreadDir = path.join(tmp, 'bare-spread');
+    fs.mkdirSync(bareSpreadDir);
+    fs.writeFileSync(
+      path.join(bareSpreadDir, 'misc.ts'),
+      "export const zh = { ...otherZh, a: 'b' };\n",
+    );
+    assert.throws(() => assertDomainsSafeToResplit(bareSpreadDir), /fail-closed/);
+
+    const sharedImportDir = path.join(tmp, 'shared-import');
+    fs.mkdirSync(sharedImportDir);
+    fs.writeFileSync(
+      path.join(sharedImportDir, 'swarm.ts'),
+      "import { swarmZh } from '@shared/i18n/swarm';\nexport const zh = swarmZh;\n",
+    );
+    assert.throws(() => assertDomainsSafeToResplit(sharedImportDir), /fail-closed/);
+
+    const relativeSharedDir = path.join(tmp, 'relative-shared');
+    fs.mkdirSync(relativeSharedDir);
+    fs.writeFileSync(
+      path.join(relativeSharedDir, 'changes.ts'),
+      "import { changesZh } from '../../shared/i18n/changes';\nexport const zh = changesZh;\n",
+    );
+    assert.throws(() => assertDomainsSafeToResplit(relativeSharedDir), /fail-closed/);
+
+    const objectAssignDir = path.join(tmp, 'object-assign');
+    fs.mkdirSync(objectAssignDir);
+    fs.writeFileSync(path.join(objectAssignDir, 'a.ts'), 'export const zh = Object.assign({}, otherZh, { a: "1" });\n');
+    assert.throws(() => assertDomainsSafeToResplit(objectAssignDir), /fail-closed/);
+
+    const sfBad = ts.createSourceFile('barrel.ts', 'const zh = { ...zhFiles, a: "1" };', ts.ScriptTarget.Latest, true);
+    const declBad = sfBad.statements[0].declarationList.declarations[0];
+    assert.throws(() => collectObjectPropertiesChecked(declBad.initializer, 'zh'), /fail-closed/);
+
+    const sfComputed = ts.createSourceFile('computed.ts', 'const zh = { ["f" + "oo"]: "x" };', ts.ScriptTarget.Latest, true);
+    const declComputed = sfComputed.statements[0].declarationList.declarations[0];
+    assert.throws(() => collectObjectPropertiesChecked(declComputed.initializer, 'zh'), /fail-closed/);
+
+    const sfShorthand = ts.createSourceFile('shorthand.ts', 'const foo = "x"; const zh = { foo };', ts.ScriptTarget.Latest, true);
+    const declShorthand = sfShorthand.statements[1].declarationList.declarations[0];
+    assert.throws(() => collectObjectPropertiesChecked(declShorthand.initializer, 'zh'), /fail-closed/);
+
+    const sfGood = ts.createSourceFile('flat.ts', 'const zh = { hello: "你好", world: "世界" };', ts.ScriptTarget.Latest, true);
+    const declGood = sfGood.statements[0].declarationList.declarations[0];
+    const props = collectObjectPropertiesChecked(declGood.initializer, 'zh');
+    assert.equal(props.length, 2);
+    assert.deepEqual(props.map((p) => p.key), ['hello', 'world']);
+
+    const dictionaryPath = path.join(tmp, 'src/renderer/src/i18n.ts');
+    fs.mkdirSync(path.dirname(dictionaryPath), { recursive: true });
+    fs.writeFileSync(dictionaryPath, 'sentinel: import must not rewrite this file\n');
+    execFileSync(
+      process.execPath,
+      ['--input-type=module', '-e', `await import(${JSON.stringify(import.meta.url)});`],
+      { cwd: tmp, stdio: 'pipe' },
+    );
+    assert.equal(fs.readFileSync(dictionaryPath, 'utf8'), 'sentinel: import must not rewrite this file\n');
+    console.log('split-i18n --selftest: OK');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+function runMain() {
+  if (process.argv.includes('--selftest')) {
+    runSelftest();
+    return;
+  }
+
+  const root = process.cwd();
+  const i18nPath = path.join(root, 'src/renderer/src/i18n.ts');
+  const sourcePath = process.argv[2] ?? i18nPath;
+  const helperPath = process.argv[3] ?? i18nPath;
+  const domainsDir = path.join(root, 'src/renderer/src/i18n/domains');
+
+  assertDomainsSafeToResplit(domainsDir);
+
+  // Comment-group label (inside the zh object) -> domain file.
+  const GROUP_TO_DOMAIN = new Map([
   ['sidebar sections', 'shell'],
   ['filter menu', 'shell'],
   ['search', 'shell'],
@@ -91,25 +240,12 @@ function findObjectVariable(name) {
 const zhInfo = findObjectVariable('zh');
 const enInfo = findObjectVariable('en');
 
-function collectProperties(init) {
-  const props = [];
-  for (const p of init.properties) {
-    if (!ts.isPropertyAssignment(p)) continue;
-    const name = p.name;
-    if (!ts.isIdentifier(name) && !ts.isStringLiteral(name)) continue;
-    // Values may be string literals, template literals, or string-concatenation
-    // expressions — keep the exact source text in every case.
-    props.push({
-      key: name.text,
-      valueText: p.initializer.getText(sf),
-      line: sf.getLineAndCharacterOfPosition(p.getStart()).line + 1,
-    });
-  }
-  return props;
+function collectProperties(init, dictName) {
+  return collectObjectPropertiesChecked(init, dictName);
 }
 
-const zhProps = collectProperties(zhInfo.init);
-const enProps = collectProperties(enInfo.init);
+const zhProps = collectProperties(zhInfo.init, 'zh');
+const enProps = collectProperties(enInfo.init, 'en');
 if (zhProps.length === 0) {
   throw new Error(
     'source dictionary contains no keys — pass the flat dictionary source, not an already-split barrel',
@@ -271,6 +407,15 @@ function cap(s) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-console.log(`split ${zhProps.length} keys into ${domainNames.length} domains:`);
-for (const domain of domainNames) console.log(`  ${domain}: ${grouped.get(domain).length}`);
-console.log('rewrote src/renderer/src/i18n.ts');
+  console.log(`split ${zhProps.length} keys into ${domainNames.length} domains:`);
+  for (const domain of domainNames) console.log(`  ${domain}: ${grouped.get(domain).length}`);
+  console.log('rewrote src/renderer/src/i18n.ts');
+}
+
+const isMainModule =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+
+if (isMainModule) {
+  runMain();
+}

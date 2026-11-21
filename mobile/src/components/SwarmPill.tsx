@@ -34,6 +34,7 @@ import {
   type SwarmRailSummaryTone,
 } from '@shared/swarmRail';
 import { useBackIntercept } from '../hooks/useBackIntercept';
+import { useAsyncRailDismiss } from '../hooks/useRailDismiss';
 import { useT } from '../i18n';
 import type {
   RemoteSwarmBoardView,
@@ -44,7 +45,7 @@ import { haptics } from '../services/haptics';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import { Md } from './MdBody';
-import { RailChevron, RailIconSlot, RailRow, RailRowButton } from './RailRow';
+import { RailHeaderRow } from './RailRow';
 import { SessionIdContext } from './sessionScope';
 import { Sheet } from './Sheet';
 import { SubagentTranscriptSheet } from './SubagentTranscript';
@@ -164,33 +165,16 @@ export function SwarmPill({
   const showToast = useRemoteStore((s) => s.showToast);
 
   const [open, setOpen] = useState(false);
-  const [dismissingSig, setDismissingSig] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const sheetState = useSyncExternalStore(subscribeSwarmSheet, getSwarmSheetSnapshot);
   const hosted = sheetState.hostCount > 0;
   const sessionSheet = sheetState.sessionId === sessionId ? sheetState.sheet : null;
   const [inlineSheetActive, setInlineSheetActive] = useState(false);
 
-  const dismissTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const dismissResolveRef = useRef<((committed: boolean) => void) | null>(null);
-  const latestSigRef = useRef<string | null>(null);
   const prevSessionIdRef = useRef(sessionId);
-
-  const cancelPendingDismiss = (committed = false): void => {
-    if (dismissTimer.current !== null) {
-      clearTimeout(dismissTimer.current);
-      dismissTimer.current = null;
-    }
-    if (dismissResolveRef.current !== null) {
-      const resolve = dismissResolveRef.current;
-      dismissResolveRef.current = null;
-      resolve(committed);
-    }
-  };
 
   useEffect(
     () => () => {
-      cancelPendingDismiss(false);
       if (swarmSheetState.hostCount === 0 && swarmSheetState.sessionId === sessionId) {
         setActiveSwarmSheet(null, null);
       }
@@ -205,8 +189,6 @@ export function SwarmPill({
   useEffect(() => {
     const prev = prevSessionIdRef.current;
     prevSessionIdRef.current = sessionId;
-    cancelPendingDismiss(false);
-    setDismissingSig(null);
     setOpen(false);
     setRefreshing(false);
     setInlineSheetActive(false);
@@ -224,7 +206,23 @@ export function SwarmPill({
   }, [open, sessionId]);
 
   const view = buildSwarmRailView({ snapshot, runningMembers });
-  latestSigRef.current = view?.signature ?? null;
+  // 隐藏签名与可见性视图同源；视图为空时传空签名（共享状态机对空签名不进入离场态、
+  // 也不落库）。Hook 必须在任何 early return 之前无条件执行。
+  const signature = view?.signature ?? '';
+  // 离场态 / 落库复核 / 撤销 / 卸载与切会话清理全部收口到共享状态机。
+  // 异步版：窗口内态势变化 / 撤销 / 卸载时 resolve(false)，SwipeRail 不谎报「已隐藏」。
+  const {
+    dismissing,
+    handleDismiss,
+    handleUndoDismiss,
+  } = useAsyncRailDismiss({
+    signature,
+    resetKey: sessionId,
+    // 点击瞬间同步收起展开态（与旧实现同拍）。
+    onBeforeDismiss: () => setOpen(false),
+    onCommit: (committedKey) => dismiss(sessionId, committedKey),
+    onUndo: () => dismiss(sessionId, ''),
+  });
 
   const isSwarmActive = Boolean(
     view && (view.runningMembers > 0 || (snapshot?.status === 'ok' && !snapshot.swarmDone)),
@@ -261,35 +259,12 @@ export function SwarmPill({
 
   if (!view) return sheetNode;
 
-  const signature = view.signature;
-  const dismissing = dismissingSig !== null && dismissingSig === signature;
   if (dismissed === signature) return sheetNode;
 
   const degrade = swarmDegradeReason(snapshot);
   const stamp = snapshot?.status === 'ok' ? stampLabel(snapshot.readAt) : null;
   const plan = snapshot?.status === 'ok' ? snapshot.plan : undefined;
   const planTasks = plan && plan.threads.length === 0 && plan.tasks ? Object.entries(plan.tasks) : [];
-
-  const handleDismiss = (): Promise<boolean> => {
-    if (dismissing) return Promise.resolve(false);
-    cancelPendingDismiss(false);
-    setOpen(false);
-    setDismissingSig(signature);
-    return new Promise<boolean>((resolve) => {
-      dismissResolveRef.current = resolve;
-      dismissTimer.current = setTimeout(() => {
-        dismissTimer.current = null;
-        dismissResolveRef.current = null;
-        setDismissingSig(null);
-        if (latestSigRef.current !== signature) {
-          resolve(false);
-          return;
-        }
-        dismiss(sessionId, signature);
-        resolve(true);
-      }, 210);
-    });
-  };
 
   const handleRefresh = (): void => {
     if (!onRefresh || refreshing) return;
@@ -323,41 +298,29 @@ export function SwarmPill({
     <>
       <SwipeRail
         onDismiss={handleDismiss}
-        onUndoDismiss={() => {
-          cancelPendingDismiss(false);
-          dismiss(sessionId, '');
-          setDismissingSig(null);
-        }}
+        onUndoDismiss={handleUndoDismiss}
         dismissToastText={t('swarmDismissToast')}
         dismissing={dismissing}
         separator={separator}
         style={{ background: 'transparent' }}
       >
         <div className="flex flex-col" style={{ color: 'var(--ink-faint)' }}>
-          <RailRow>
-            <RailRowButton
-              variant="bare"
-              expanded={open}
-              onClick={() => {
-                haptics.impact('light');
-                setOpen((v) => !v);
-              }}
-            >
-              <RailIconSlot style={{ color: 'var(--accent)' }}>
-                <Network size={12} />
-              </RailIconSlot>
-              <span className="shrink-0 font-medium leading-[20px]" style={{ color: 'var(--ink)' }}>
-                {t('swarmRailTitle')}
-              </span>
-              {view.title && (
+          <RailHeaderRow
+            icon={<Network size={12} />}
+            iconStyle={{ color: 'var(--accent)' }}
+            title={t('swarmRailTitle')}
+            titleClassName="shrink-0 leading-[20px]"
+            badge={
+              view.title && (
                 <span
                   className="min-w-0 max-w-[38%] truncate rounded-md px-1.5 text-[10.5px] leading-[16px]"
                   style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
                 >
                   {view.title}
                 </span>
-              )}
-              <span className="min-w-0 flex-1" />
+              )
+            }
+            trailing={
               <span data-swarm-rail-summary="1" className="shrink-0 text-[11px] leading-[20px] tabular-nums">
                 {view.summary.map((item, idx) => (
                   <Fragment key={item.kind}>
@@ -368,9 +331,13 @@ export function SwarmPill({
                   </Fragment>
                 ))}
               </span>
-              <RailChevron expanded={open} />
-            </RailRowButton>
-          </RailRow>
+            }
+            expanded={open}
+            onClick={() => {
+              haptics.impact('light');
+              setOpen((v) => !v);
+            }}
+          />
 
           <div className={`collapsible ${open ? 'open' : ''}`}>
             <div>

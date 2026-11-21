@@ -16,6 +16,7 @@ import type {
   WorktreeMergePrecheckEntry,
   WorktreeQuickCommitResult,
 } from '@shared/ipc';
+import { deriveWorktreeMergeRail } from '@shared/worktreeMergeRail';
 
 export type WorktreeMergeBusyKind = 'apply' | 'ai' | 'finalize' | 'abort' | 'commit' | 'done';
 export type WorktreeMergeView = 'loading' | 'success' | 'conflict' | 'dirty' | 'nothing' | 'blocked' | 'merge';
@@ -64,14 +65,16 @@ export function deriveWorktreeMergeState(params: {
   const blockedEntries = entries.filter(isWorktreeBlockedEntry);
   const blockedAny = blockedEntries.length > 0;
   const mergeBases = [...new Set(entries.map((e) => e.baseBranch).filter(Boolean))];
-  const mergeInProgress = entries.some((e) => e.mergeInProgress);
+  const rail = deriveWorktreeMergeRail(entries);
+  const mergeInProgress = rail?.mergeInProgress ?? false;
   const unresolvedFiles = entries
     .filter((e) => e.mergeInProgress)
     .flatMap((e) => e.unresolvedFiles);
+  // 面板专用：已合入但 dirty 的检出仍要提供先提交/阻断入口；行条提示另走 hasDirtyWorktreeEntries。
   const dirtyEntries = entries.filter((e) => e.dirtyFiles.length > 0);
   const mergeEntries = entries.filter((e) => e.commitsAhead > 0 && !e.alreadyMerged);
   const conflictPreview = entries.filter((e) => (e.conflictFiles?.length ?? 0) > 0);
-  const totalAhead = entries.reduce((n, e) => n + e.commitsAhead, 0);
+  const totalAhead = rail?.totalAhead ?? 0;
   const anyMerged = entries.some((e) => e.alreadyMerged);
   const effectiveCleanup = cleanup && lastRef;
   const canUseChatTitle = Boolean(chatTitle && chatTitle !== '新会话' && chatTitle !== 'New chat');

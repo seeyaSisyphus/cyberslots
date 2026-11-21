@@ -27,6 +27,7 @@ import type { SessionManager } from '../engine/SessionManager';
 import { notificationCenter } from '../notify/NotificationCenter';
 import type { NotificationCenterItem } from '@shared/types';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
+import { L } from '../i18n';
 import { getDeviceMonitor } from '../system/deviceMonitor';
 import { log } from '../log/logger';
 import { nonTaskbarWindowOptions, applyFloatingWindowTitle } from '../windowHints';
@@ -180,24 +181,26 @@ export class PetWindow {
       if (lane === 'inbox' && s.status === 'awaiting') {
         tasks.push({
           id: s.id,
-          title: s.title || '等待你的审批',
+          title: s.title || L('等待你的审批', 'Awaiting your approval'),
           kind: 'awaiting',
-          body: '有权限或方案待确认 · 点击快速处理',
+          body: L('有权限或方案待确认 · 点击快速处理', 'Permission or plan needs confirmation · tap to handle'),
         });
       } else if (lane === 'inbox' || lane === 'interrupted') {
         tasks.push({
           id: s.id,
-          title: s.title || '任务遇到异常中断',
+          title: s.title || L('任务遇到异常中断', 'Task interrupted'),
           kind: 'error',
-          body: s.interrupted ? '任务已被手动打断' : '发生执行报错或阻断 · 点击排查问题',
+          body: s.interrupted
+            ? L('任务已被手动打断', 'Task was interrupted manually')
+            : L('发生执行报错或阻断 · 点击排查问题', 'Execution error or blockage · tap to inspect'),
         });
       } else if (lane === 'running') {
         const live = this.sessions?.getLiveSnippet(s.id);
         tasks.push({
           id: s.id,
-          title: s.title || '正在执行任务中',
+          title: s.title || L('正在执行任务中', 'Task in progress'),
           kind: 'working',
-          body: live || '正在思考与处理任务…',
+          body: live || L('正在思考与处理任务…', 'Thinking and working on the task…'),
         });
       }
     }
@@ -230,23 +233,23 @@ export class PetWindow {
 
     if (this.lastMood === 'completed') {
       return {
-        title: '任务已圆满完成 ✦',
-        body: '最新轮次结果就绪 · 点击查看',
+        title: L('任务已圆满完成 ✦', 'Task completed ✦'),
+        body: L('最新轮次结果就绪 · 点击查看', 'Latest results are ready · tap to view'),
         kind: 'completed',
       };
     }
 
     if (this.lastMood === 'analyzing') {
       return {
-        title: '正在深度思考中…',
-        body: '正在分析上下文与策略 · 请稍候',
+        title: L('正在深度思考中…', 'Deep in thought…'),
+        body: L('正在分析上下文与策略 · 请稍候', 'Analyzing context and strategy · please wait'),
         kind: 'analyzing',
       };
     }
 
     return {
-      title: 'SlotBot 伴侣 · 待命中 ✦',
-      body: '所有引擎就绪 · 点击随时唤醒主界面',
+      title: L('SlotBot 伴侣 · 待命中 ✦', 'SlotBot companion · standing by ✦'),
+      body: L('所有引擎就绪 · 点击随时唤醒主界面', 'All engines ready · tap to open the main window'),
       kind: 'info',
     };
   }
@@ -372,8 +375,8 @@ export class PetWindow {
     this.showBubble({
       id: `dev-overload-${metrics.timestamp}`,
       kind: 'error',
-      title: '电脑高负载运转中 ⚡',
-      body: `CPU ${metrics.cpuPercent}% · 内存 ${metrics.memoryPercent}%`,
+      title: L('电脑高负载运转中 ⚡', 'High system load ⚡'),
+      body: L(`CPU ${metrics.cpuPercent}% · 内存 ${metrics.memoryPercent}%`, `CPU ${metrics.cpuPercent}% · memory ${metrics.memoryPercent}%`),
       duration: 6500,
     });
   }

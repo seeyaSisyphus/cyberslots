@@ -6,15 +6,19 @@
  *
  * 样式遵循 rails 行条范式（LiveScreenPill / GoalStatusPill 同款）：
  * 20px 定宽居中图标槽（h-5 w-5）+ gap-1.5，右侧展示 +adds / −dels（真减号 U+2212）。
+ *
+ * 类别图标必须与桌面 ChangesBar 同一颗（`FileDiff`，契约 49 的「按类别认行条」）：
+ * 原先用 FileCode2 是「代码文件」语义，同一行条两端图形不同，用户会当成两个功能。
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { FileCode2 } from 'lucide-react';
+import { useMemo } from 'react';
+import { FileDiff } from 'lucide-react';
 
 import type { RemoteMessage, RemoteSessionChangeEntry } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
+import { useRailDismiss } from '../hooks/useRailDismiss';
 import { changesDismissKey, changesEditActivity, resolveVisibleChanges } from '@shared/changesVisibility';
-import { RailChevron, RailIconSlot, RailRow, RailRowButton } from './RailRow';
+import { RailHeaderRow } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { haptics } from '../services/haptics';
 
@@ -44,24 +48,16 @@ export function ChangesStatusPill({
   );
   // 离场态派生自「正在关闭的签名」：清单真更新或同一回合出现新编辑活动
   // （净行数不变也算）→ 离场态自动失效，行条带新进展原地弹出。
-  const [dismissingSig, setDismissingSig] = useState<string | null>(null);
   const signature = useMemo(() => changesDismissKey(entries, changesActivity), [entries, changesActivity]);
-  const dismissing = dismissingSig !== null && dismissingSig === signature;
-  // 「点击时所见的签名」以 effect 提交（渲染期写 ref 在并发渲染下可能落进
-  // 被丢弃的帧）；210ms 落库窗口内出现新进展则不落旧键（与 PlanWidget 同口径）。
-  const latestSignatureRef = useRef(signature);
-  useEffect(() => {
-    latestSignatureRef.current = signature;
-  }, [signature]);
-  // 离场定时器随卸载清理：窗口内切会话/行条转隐藏时不得对旧会话落库
-  // （BackgroundRailPill 同款 dismissTimerRef 手法 + unmount 收尾）。
-  const dismissTimerRef = useRef<number | null>(null);
-  useEffect(
-    () => () => {
-      if (dismissTimerRef.current !== null) window.clearTimeout(dismissTimerRef.current);
-    },
-    [],
-  );
+  // 离场动画窗口与落库前的签名复核 / 撤销 / 卸载与切会话清理全部收口到共享
+  // 状态机：到点仍停在点击所见快照时，以**到点时复核过的完整签名**（清单 + 最新
+  // 编辑活动）落库，不吞同回合新编辑；窗口内出现新进展则不落旧键。
+  const { dismissing, handleDismiss, handleUndoDismiss } = useRailDismiss({
+    signature,
+    resetKey: sessionId,
+    onCommit: (committedKey) => dismissChanges(sessionId, committedKey),
+    onUndo: () => dismissChanges(sessionId, ''),
+  });
 
   if (!visible) return null;
 
@@ -69,29 +65,6 @@ export function ChangesStatusPill({
   const tracked = visible.filter((c) => c.tracked !== false);
   const adds = tracked.reduce((sum, c) => sum + (c.adds || 0), 0);
   const dels = tracked.reduce((sum, c) => sum + (c.dels || 0), 0);
-
-  const handleDismiss = (): void => {
-    if (dismissing) return;
-    const clickedSig = signature;
-    setDismissingSig(clickedSig);
-    if (dismissTimerRef.current !== null) window.clearTimeout(dismissTimerRef.current);
-    dismissTimerRef.current = window.setTimeout(() => {
-      dismissTimerRef.current = null;
-      // 期间已出现新进展则不落旧关闭键；仍停在点击所见快照时，以最新完整
-      // 签名（清单 + 最新编辑活动）落库，不吞同回合新编辑。
-      if (latestSignatureRef.current === clickedSig) dismissChanges(sessionId, latestSignatureRef.current);
-      setDismissingSig(null);
-    }, 210);
-  };
-
-  const handleUndoDismiss = (): void => {
-    if (dismissTimerRef.current !== null) {
-      window.clearTimeout(dismissTimerRef.current);
-      dismissTimerRef.current = null;
-    }
-    dismissChanges(sessionId, '');
-    setDismissingSig(null);
-  };
 
   return (
     <SwipeRail
@@ -102,30 +75,22 @@ export function ChangesStatusPill({
       separator={separator}
       style={{ background: 'transparent' }}
     >
-      <RailRow>
-        <RailRowButton
-          variant="bare"
-          onClick={() => {
-            haptics.impact('light');
-            onOpen();
-          }}
-        >
-          <RailIconSlot>
-            <FileCode2 size={12} style={{ color: 'var(--ink-soft)' }} />
-          </RailIconSlot>
-          <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-            {t('changesPillCount', { n: count })}
-          </span>
-          <span className="min-w-0 flex-1" />
-          {(adds > 0 || dels > 0) && (
-            <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10.5px] tabular-nums">
+      <RailHeaderRow
+        icon={<FileDiff size={12} style={{ color: 'var(--ink-soft)' }} />}
+        title={t('wsChangesCount', { n: count })}
+        trailing={
+          (adds > 0 || dels > 0) && (
+            <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] tabular-nums">
               {adds > 0 && <span style={{ color: 'var(--ok)' }}>+{adds}</span>}
               {dels > 0 && <span style={{ color: 'var(--err)' }}>−{dels}</span>}
             </div>
-          )}
-          <RailChevron />
-        </RailRowButton>
-      </RailRow>
+          )
+        }
+        onClick={() => {
+          haptics.impact('light');
+          onOpen();
+        }}
+      />
     </SwipeRail>
   );
 }

@@ -38,7 +38,7 @@
  * 居中图标槽 + gap-1.5，整行点按展开，左滑隐藏（SwipeRail）。
  */
 
-import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 
 import {
@@ -59,7 +59,8 @@ import { stampLabel } from '@shared/dates';
 import type { RemoteTowerInboxView, RemoteTowerSnapshot } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
-import { RailChevron, RailIconSlot, RailRow, RailRowButton } from './RailRow';
+import { useRailDismiss } from '../hooks/useRailDismiss';
+import { RailHeaderRow } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Sheet } from './Sheet';
@@ -128,20 +129,6 @@ export function TowerPill({
   const dismissed = useRemoteStore((s) => s.towerDismissed[sessionId]);
   const dismiss = useRemoteStore((s) => s.dismissTower);
   const [open, setOpen] = useState(false);
-  const [dismissingSig, setDismissingSig] = useState<string | null>(null);
-  // 离场动画的 210ms 落账定时器：卸载必须撤销，否则会在组件已卸载后写 store
-  //（迟到的 dismiss 会把「下一条/下一屏」的同一签名行条误标成已关闭；测试里表现为
-  //  跨用例污染 —— 上一个用例的关闭动画把下一个用例的行条直接抹掉）。
-  const dismissTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (dismissTimer.current !== null) {
-        clearTimeout(dismissTimer.current);
-        dismissTimer.current = null;
-      }
-    },
-    [],
-  );
   // 收尾二次确认开关 与 成员死亡解释目标。**必须在 early return 之前**
   // （hook 无条件顶层执行，hooks-guard 硬拦）。
   const [confirmTeardown, setConfirmTeardown] = useState(false);
@@ -156,13 +143,19 @@ export function TowerPill({
 
   const active = tower === true;
   const view = buildTowerRailView({ active, snapshot, runningMembers });
-  if (!view) return null;
+  // 签名与视图同源（view.signature）；视图为空时传空签名（共享状态机对空签名不进入
+  // 离场态、也不落库）。Hook 必须在任何 early return 之前无条件执行。
+  // 离场态派生自「正在关闭的签名」：塔真推进（签名变）时离场态自动失效，行条带新
+  // 内容原地弹出；落库复核 / 撤销 / 卸载与切会话清理收口到共享状态机。
+  const signature = view?.signature ?? '';
+  const { dismissing, handleDismiss, handleUndoDismiss } = useRailDismiss({
+    signature,
+    resetKey: sessionId,
+    onCommit: (committedKey) => dismiss(sessionId, committedKey),
+    onUndo: () => dismiss(sessionId, ''),
+  });
 
-  // 签名与视图同源（view.signature）；不在组件里再算一遍，避免判据分叉。
-  const signature = view.signature;
-  // 离场态派生自「正在关闭的签名」：塔真推进（签名变）时离场态自动失效，
-  // 行条带新内容原地弹出（与 ShadowGitPill / ContextOverflowPill 同手法）。
-  const dismissing = dismissingSig !== null && dismissingSig === signature;
+  if (!view) return null;
   if (dismissed === signature) return null;
 
   const degrade = towerDegradeReason(snapshot);
@@ -172,16 +165,6 @@ export function TowerPill({
   const stamp = snapshot?.status === 'ok' ? stampLabel(snapshot.readAt) : null;
   // 塔忙（有成员在跑）→ 收尾禁用：与桌面同判据（投递式写操作会与塔正在做的事打架）。
   const towerBusy = view.runningMembers > 0;
-
-  const handleDismiss = (): void => {
-    if (dismissing) return;
-    setDismissingSig(signature);
-    dismissTimer.current = setTimeout(() => {
-      dismissTimer.current = null;
-      dismiss(sessionId, signature);
-      setDismissingSig(null);
-    }, 210);
-  };
 
   /** 手动刷新（底栏按钮）：重读 state.json 并把新快照落进 runtime。
    *  失败必须出声 —— 静默失败会让用户以为「数据本来就没变」。 */
@@ -198,42 +181,29 @@ export function TowerPill({
     <>
       <SwipeRail
       onDismiss={handleDismiss}
-      onUndoDismiss={() => {
-        dismiss(sessionId, '');
-        setDismissingSig(null);
-      }}
+      onUndoDismiss={handleUndoDismiss}
       dismissToastText={t('towerDismissToast')}
       dismissing={dismissing}
       separator={separator}
       style={{ background: 'transparent' }}
     >
       <div className="flex flex-col" style={{ color: 'var(--ink-faint)' }}>
-        <RailRow>
-          <RailRowButton
-            variant="bare"
-            expanded={open}
-            onClick={() => {
-              haptics.impact('light');
-              setOpen((v) => !v);
-            }}
-          >
-            <RailIconSlot style={{ color: 'var(--accent)' }}>
-              <TowerGlyph size={12} />
-            </RailIconSlot>
-            <span className="shrink-0 font-medium leading-[20px]" style={{ color: 'var(--ink)' }}>
-              {t('towerRailTitle')}
-            </span>
-            {snapshot?.base && (
+        <RailHeaderRow
+          icon={<TowerGlyph size={12} />}
+          iconStyle={{ color: 'var(--accent)' }}
+          title={t('towerRailTitle')}
+          titleClassName="shrink-0 leading-[20px]"
+          badge={
+            snapshot?.base && (
               <span
                 className="min-w-0 truncate rounded-md px-1.5 font-mono text-[10.5px] leading-[16px]"
                 style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
               >
                 {snapshot.base}
               </span>
-            )}
-            <span className="min-w-0 flex-1" />
-            {/* 收起态右侧态势（方案 A）：与桌面同源（`view.summary`），去 7 态彩球密码串，
-                只出「阻塞预警 · 实时在跑 · 有效合并进度」，右边缘与下方变更条齐平（契约 49）。 */}
+            )
+          }
+          trailing={
             <span data-tower-rail-summary="1" className="shrink-0 text-[11px] leading-[20px] tabular-nums">
               {view.summary.map((item, idx) => (
                 <Fragment key={item.kind}>
@@ -244,9 +214,13 @@ export function TowerPill({
                 </Fragment>
               ))}
             </span>
-            <RailChevron expanded={open} />
-          </RailRowButton>
-        </RailRow>
+          }
+          expanded={open}
+          onClick={() => {
+            haptics.impact('light');
+            setOpen((v) => !v);
+          }}
+        />
         <div className={`collapsible ${open ? 'open' : ''}`}>
           <div>
             <div className="px-3 pb-1.5 pl-[38px] text-[11px] leading-5">

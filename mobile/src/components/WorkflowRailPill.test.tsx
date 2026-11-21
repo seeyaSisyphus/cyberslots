@@ -324,6 +324,9 @@ describe('WorkflowRailPill', () => {
 
     const rowIcon = document.body.querySelector('[data-workflow-list-row="msg-b"] svg');
     expect(rowIcon?.getAttribute('class')).toContain('text-err');
+    const completedRow = document.body.querySelector('[data-workflow-list-row="msg-a"]');
+    expect(completedRow?.textContent).toContain('· 1 阶段');
+    expect(completedRow?.textContent).not.toContain('· ·');
   });
   it('契约 59：按手机系统返回键，先收起工作流清单，再按关闭整个抽屉（绝不离开会话）', async () => {
     const w1 = makeWorkflowMsg('msg-a', 'workflow-a', 'completed', 2, 2);

@@ -43,6 +43,7 @@ export class PetBubbleWindow {
   private isHiding = false;
   private bubbleHideTimer: NodeJS.Timeout | undefined;
   private currentTheme: ResolvedMode | undefined;
+  private offSettingsChanged: (() => void) | undefined;
   constructor(
     private readonly settings: SettingsStore,
     onPick?: (event: PetBubbleClickEvent) => void,
@@ -87,6 +88,9 @@ export class PetBubbleWindow {
       log.info(SCOPE, 'task picked in bubble', { sessionId });
       this.hideBubble();
       this.onBubblePick?.({ sessionId });
+    });
+    this.offSettingsChanged = this.settings.onChanged?.((next) => {
+      if (this.win && !this.win.isDestroyed()) this.win.webContents.send('pet:bubble-language', next.language);
     });
   }
 
@@ -249,6 +253,8 @@ export class PetBubbleWindow {
 
 
   destroy(): void {
+    this.offSettingsChanged?.();
+    this.offSettingsChanged = undefined;
     this.clearDismissTimer();
     if (this.bubbleHideTimer) {
       clearTimeout(this.bubbleHideTimer);
@@ -363,6 +369,7 @@ export class PetBubbleWindow {
     this.win.webContents.on('did-finish-load', () => {
       if (!this.win || this.win.isDestroyed()) return;
       this.win.webContents.send('pet:bubble-theme', this.resolvedTheme());
+      this.win.webContents.send('pet:bubble-language', this.settings.get().language);
       if (this.currentPayload && this.win.isVisible()) {
         const petBounds = this.lastPetBounds;
         if (petBounds) {
@@ -379,7 +386,7 @@ export class PetBubbleWindow {
     });
 
 
-    void this.win.loadFile(join(dir, 'bubble.html')).catch((e) => {
+    void this.win.loadFile(join(dir, 'bubble.html'), { query: { lang: this.settings.get().language } }).catch((e) => {
       log.warn(SCOPE, 'bubble page load failed', undefined, e);
     });
   }

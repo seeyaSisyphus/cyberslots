@@ -1,4 +1,4 @@
-本章 332 个功能模块（编号至 4.362）已按模块拆分为独立文件：
+本章 333 个功能模块（编号至 4.363）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -346,3 +346,4 @@
 | 4.360 架构整改落地与防退化门禁收口（应用服务层 + 领域事件总线 · 共享领域七域类型与双端纯模型/无头控制器 · 27 个巨型文件拆回体量政策 · 依赖边界 D1–D14 与 deps-baseline 清零 · 引擎插件端口补全 D13 · 基线账本守恒校验 · 生命周期旁路进 typecheck:web） | [04-360-architecture-refactor-and-guard-hardening.md](04-360-architecture-refactor-and-guard-hardening.md) |
 | 4.361 架构枢纽纯度守卫与全仓基线防膨胀闭环（H1–H4 结构纯度：barrel 纯 re-export / `ipc.ts` 禁 ipcMain 且紧上限 / `rpcHandler.handle()` 纯字典派发 / `sessionPort.ts` 纯类型端口 · 20 份基线单一判据 `lib/baselineDiff.mjs` + 注册对账守卫 · `commit-msg` 与 `land` 共用同一判据，膨胀或删除必须带 `Baseline-Regression:` 理由 · 新增 P3/P4 跨引擎一致性接缝包 · Pi/Kimi 测试改走公开接口后兼容性基线 132→121，契约 626） | [04-361-arch-hub-and-baseline-ratchet-guards.md](04-361-arch-hub-and-baseline-ratchet-guards.md) |
 | 4.362 Pi 引擎模型展示管理（模型隐藏）双端接入（`piHiddenModels` 第四栏 · 增量 delta 写入与权威值合并 · 主进程选择面过滤 + 管理面全量 `visibility.rows` · 桌面 `PiModelVisibility` 复用 `ModelVisibility` · 手机抽屉 `HIDDEN_MODELS_DELTA_PATCH` 表驱动编译期兜底） | [04-362-pi-model-visibility.md](04-362-pi-model-visibility.md) |
+| 4.363 双端行条（TopRails）规格单一真源与共享 i18n 基座（`TOP_RAIL_SPECS` 图标/文案登记 · 移动端 `RailHeaderRow` 具名插槽 15 行条迁移 · `useRailDismiss` / `useAsyncRailDismiss` 210ms 离场状态机 · `backgroundRailView` / `worktreeMergeRail` 共享投影 · 英文界面零中文覆盖主进程/中继/宠物气泡/popup · 门禁 AST 化与 `--selftest` 反例，契约 206/640） | [04-363-dual-platform-rails-shared-i18n.md](04-363-dual-platform-rails-shared-i18n.md) |

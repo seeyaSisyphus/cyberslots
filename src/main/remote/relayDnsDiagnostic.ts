@@ -11,6 +11,7 @@
  * RelayLeg 顶到设置页，把「环境问题」和「配置问题」在界面上分开。
  */
 import { lookup } from 'node:dns/promises';
+import { L } from '../i18n';
 
 export interface RelayDnsVerdict {
   kind: 'fake-ip' | 'unresolved' | 'ok';
@@ -35,14 +36,20 @@ export function classifyRelayAddress(hostname: string, address: string): RelayDn
   if (!isFakeIpAddress(address)) return { kind: 'ok' };
   return {
     kind: 'fake-ip',
-    message: `中继域名解析到 fake-ip（${address}）—— 代理软件的 DNS 劫持了 ${hostname}，连接发不到中继。给这个域名配一条 hosts 静态映射（指向真实 IP）即可恢复。`,
+    message: L(
+      `中继域名解析到 fake-ip（${address}）—— 代理软件的 DNS 劫持了 ${hostname}，连接发不到中继。给这个域名配一条 hosts 静态映射（指向真实 IP）即可恢复。`,
+      `The relay hostname resolves to fake-ip (${address}); the proxy's DNS hijacked ${hostname}, so the connection cannot reach the relay. Add a static hosts entry for this domain pointing to the real IP to recover.`,
+    ),
   };
 }
 
 export function classifyRelayLookupError(hostname: string, code: string): RelayDnsVerdict {
   return {
     kind: 'unresolved',
-    message: `中继域名解析失败（${code}）—— 本机 DNS 查不到 ${hostname}，先确认网络与 DNS 设置。`,
+    message: L(
+      `中继域名解析失败（${code}）—— 本机 DNS 查不到 ${hostname}，先确认网络与 DNS 设置。`,
+      `Relay DNS resolution failed (${code}); this machine cannot resolve ${hostname}. Check the network and DNS settings first.`,
+    ),
   };
 }
 

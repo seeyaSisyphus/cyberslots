@@ -1,6 +1,8 @@
+import type { SharedI18nKey } from '@shared/i18n/index';
+
 export type MobileLocale = 'zh' | 'en';
 
-export interface MobileTranslations {
+export interface MobileOnlyTranslations {
   // Navigation & Connection
   navSettings: string;
   navManageTools: string;
@@ -99,8 +101,6 @@ export interface MobileTranslations {
   worktreeMergeDone: string;
   worktreeMergeSuccessBtn: string;
   worktreeMergeCleanupDoneBtn: string;
-  worktreeMergeBarPending: string;
-  worktreeMergeBarConflict: string;
   worktreeMergeOpen: string;
   searchPlaceholder: string;
   noSessionsFound: string;
@@ -241,22 +241,12 @@ export interface MobileTranslations {
   goalPillBlocked: string;
   goalPillUsageLimited: string;
   goalPillBudgetLimited: string;
-  goalDetailTitle: string;
   /** 轮次进度（dsh / claude）：`{n}` = 已续跑轮次（「第 N 轮」），`{m}` = 上限。 */
   goalPillRoundCurrent: string;
   goalPillRoundCap: string;
   /** 最近一次 goal 评估未通过的前缀标签（原因原文紧随其后）。 */
   goalPillLastReason: string;
-  goalPause: string;
-  goalResume: string;
-  goalEdit: string;
-  goalDelete: string;
-  goalDeleteTitle: string;
-  goalDeleteBody: string;
-  goalDeleteStopAlso: string;
-  goalDeleteConfirm: string;
   goalOpFailed: string;
-  sentAsGoal: string;
   statusRunning: string;
   statusAwaiting: string;
   statusInterrupted: string;
@@ -323,8 +313,6 @@ export interface MobileTranslations {
   thinkingTime: string;
   planTitle: string;
   planCopy: string;
-  todoLabel: string;
-  todoDismissHint: string;
   todoDismissToast: string;
   railHide: string;
   railUndo: string;
@@ -347,7 +335,6 @@ export interface MobileTranslations {
   subagentStatsUnavailable: string;
   subagentTask: string;
   subagentProcess: string;
-  subagentUsage: string;
   subagentResult: string;
   subagentResultPreview: string;
   subagentMemberRunning: string;
@@ -366,44 +353,14 @@ export interface MobileTranslations {
   subagentLongBody: string;
   subagentLongBodyCollapse: string;
   subagentAutoApproved: string;
-  workflowTask: string;
   workflowDismissToast: string;
-  workflowDone: string;
-  workflowFailed: string;
-  workflowCanceled: string;
   /** 子代理大窗 header 状态徽标（与桌面 workflowAgent* 同词汇，同一事实两端同说）。 */
-  workflowAgentRunning: string;
-  workflowAgentQueued: string;
-  workflowAgentDone: string;
-  workflowAgentFailed: string;
-  workflowAgentCancelled: string;
-  workflowAgents: string;
-  workflowPhases: string;
-  workflowStep: string;
   /** 卡头终态结局分解（源 `@shared/workflowOutcome` 的 WORKFLOW_OUTCOME_KEYS；双端同名键）。 */
-  workflowOutcomeDone: string;
-  workflowOutcomeFailed: string;
-  workflowOutcomeCancelled: string;
-  workflowOutcomePending: string;
-  workflowNoAgents: string;
-  workflowNoAgentsFailed: string;
   /** 失败原因块小标题（与桌面 misc.ts 同键同名）。 */
-  workflowFailureReason: string;
   /** 复制失败原因按钮文案 / aria-label。 */
-  workflowCopyReason: string;
   /** 引擎只给内部兜底串或空串时的本地化兜底句（键名由 @shared/workflowFailure 给出）。 */
-  workflowFailureUnknown: string;
   /** 取消 / 完成终态的零成员中性句（运行态仍用 workflowNoAgents）。 */
-  workflowNoAgentsEnded: string;
-  workflowShowPrompt: string;
-  workflowShowResult: string;
-  workflowViewProcess: string;
-  workflowProcessMissing: string;
-  workflowProcessUnavailable: string;
-  workflowProcessTooLarge: string;
   subagentFullHistoryUnavailableLive: string;
-  workflowCached: string;
-  workflowDescLabel: string;
   /** 工具正文按需取回失败（detailDeferred）时的行尾占位；点按重试。 */
   toolBodyUnavailable: string;
   reviewTitle: string;
@@ -474,9 +431,6 @@ export interface MobileTranslations {
   skillProposalBodyLoading: string;
   skillProposalBodyFailed: string;
   skillProposalRetry: string;
-  workflowStatTokens: string;
-  workflowStatCalls: string;
-  workflowStatTime: string;
   toolCalls: string;
   copyAnswer: string;
   copyConclusion: string;
@@ -503,12 +457,6 @@ export interface MobileTranslations {
   compactStarted: string;
   compactFailed: string;
   compactUnsupported: string;
-  compacting: string;
-  contextCompacted: string;
-  contextAutoCompacted: string;
-  contextCompactFailed: string;
-  contextNotCompacted: string;
-  tokensSaved: string;
   copyQuestion: string;
   undoToHere: string;
   undoPromptLabel: string;
@@ -552,29 +500,6 @@ export interface MobileTranslations {
   mermaidExportPng: string;
   mermaidExportSvg: string;
   mermaidZoomOpen: string;
-  htmlPreviewDoc: string;
-  htmlPreviewFragment: string;
-  htmlPreviewGenerating: string;
-  htmlPreviewShowSource: string;
-  htmlPreviewShowPreview: string;
-  htmlPreviewRefresh: string;
-  htmlPreviewAllowExternal: string;
-  htmlPreviewBlockedExternal: string;
-  htmlPreviewOpenBrowser: string;
-  htmlPreviewSave: string;
-  htmlPreviewFailed: string;
-  htmlPreviewUnsupported: string;
-  htmlPreviewStaticNotice: string;
-  htmlPreviewTooLarge: string;
-  htmlPreviewZoomOpen: string;
-  htmlPreviewZoomIn: string;
-  htmlPreviewZoomOut: string;
-  htmlPreviewZoomFit: string;
-  htmlPreviewZoomReset: string;
-  htmlPreviewGestureMode: string;
-  htmlPreviewInteractMode: string;
-  htmlPreviewGestureHint: string;
-  htmlPreviewTapToZoom: string;
 
   // Sidechat（分支对话）
   sidechatTitle: string;
@@ -721,21 +646,12 @@ export interface MobileTranslations {
   settingEffectPermNone: string;
   subagentInheritUsesRole: string;
   subagentFollowMain: string;
-  engineBuiltinAgentsTitle: string;
-  engineBuiltinAgentsReadonly: string;
-  engineBuiltinAgentInherit: string;
-  engineBuiltinAgentAliasCap: string;
-  engineBuiltinAgentsHint: string;
   /** 引擎内置代理的引擎侧开关行（{env} = 台账里的环境变量名，值只做选择）。 */
-  engineBuiltinAgentEscapeToggle: string;
   /** 同名接管勾选行（{agent} = 引擎原生 agent 名，{role} = 来源角色显示名）。 */
-  engineBuiltinAgentTakeoverToggle: string;
   subagentEvidenceAck: string;
   subagentEvidenceAssumed: string;
   /** 接管代价常驻提示（引擎只读护栏 / CLAUDE.md 隔离不再生效）。 */
-  engineBuiltinAgentTakeoverHint: string;
   /** 来源角色不存在时（{role}）—— 勾选行禁用 + 引导去下方恢复出厂模板。 */
-  engineBuiltinAgentTakeoverNeedsRole: string;
   /** 角色行上的「已被某条启用的接管消费」标记（{agent} = 引擎原生 agent 名）。 */
   subagentRoleTakenOver: string;
   subagentModelDriftTip: string;
@@ -907,19 +823,7 @@ export interface MobileTranslations {
   workspaceFolderCount: string;
   filesTab: string;
   changesTab: string;
-  changesPillCount: string;
-  changesDismissHint: string;
   changesDismissToast: string;
-  shadowRefusalDriveRoot: string;
-  shadowRefusalDriveRootHint: string;
-  shadowRefusalTooLarge: string;
-  shadowRefusalTooLargeHint: string;
-  shadowRefusalRepoTooLarge: string;
-  shadowRefusalRepoTooLargeHint: string;
-  shadowRefusalScanTimeout: string;
-  shadowRefusalScanTimeoutHint: string;
-  shadowRefusalSnapshotFailed: string;
-  shadowRefusalSnapshotFailedHint: string;
   shadowRefusalDismissToast: string;
   browseDir: string;
   noChanges: string;
@@ -1010,7 +914,6 @@ export interface MobileTranslations {
   cronFailPolicy: string;
   cronFailSkip: string;
   cronFailStop: string;
-  cronKindManual: string;
   cronOnceAfter: string;
   cronAfterKeep: string;
   cronAfterDelete: string;
@@ -1075,27 +978,14 @@ export interface MobileTranslations {
   cronRunEmpty: string;
   cronRunSwitch: string;
   cronArchivedPaused: string;
-  cronKindRepeat: string;
-  cronKindOnce: string;
   // Cron rail（定时任务去向：fork / 切引擎产物的一次性把关）
-  cronRailTitle: string;
-  cronRailAct: string;
   cronRailSheetTitle: string;
   cronRailSheetSub: string;
   cronRailOnce: string;
-  cronRailDisabled: string;
-  cronRailDone: string;
-  cronRailMove: string;
   cronRailMoveHint: string;
   cronRailMoveEngineHint: string;
-  cronRailCopy: string;
   cronRailCopyHint: string;
-  cronRailCopyBlocked: string;
-  cronRailKeep: string;
   cronRailKeepHint: string;
-  cronRailRunningLeft: string;
-  cronRailLeft: string;
-  cronRailFailed: string;
   cronRailMovedToast: string;
   cronRailCopiedToast: string;
   cronRailKeepToast: string;
@@ -1567,59 +1457,12 @@ export interface MobileTranslations {
   // 上下文超窗行条（派生状态：占用 > 当前模型窗口；切回大窗口/压缩完成即消失，
   // 绝不落对话流 —— 旧实现写系统公告，换回大模型后历史仍残留误导）。
   // 键名与桌面同名，占位符由 test/i18nParity.test.ts 自动比对。
-  ctxOverflowRail: string;
-  ctxOverflowCompact: string;
-  ctxOverflowCompactHint: string;
-  ctxOverflowDismissHint: string;
   ctxOverflowDismissToast: string;
-  ctxOverflowCompacting: string;
-  ctxOverflowSwitch: string;
 
   // 塔（Tower，kimi 多 Agent 编排）—— 状态、写动作与失败原因。
   // 与桌面同名 key 的**占位符集合必须一致**（test/i18nParity.test.ts 强制）。
-  towerRailTitle: string;
-  towerRailBlocked: string;
-  towerRailRunning: string;
-  towerRailMergedProgress: string;
-  towerRailAllMerged: string;
-  towerRailAllAbandoned: string;
-  towerRailIdle: string;
-  towerRailNoBoard: string;
-  towerInboxCount: string;
-  towerInboxTitle: string;
-  towerInboxLoading: string;
-  towerInboxEmpty: string;
-  towerInboxNotInit: string;
-  towerInboxUnreadable: string;
-  towerInboxOmitted: string;
-  towerSectionMissions: string;
-  towerSectionRoster: string;
-  towerSectionReview: string;
-  towerMissionStatus_planned: string;
-  towerMissionStatus_active: string;
-  towerMissionStatus_completed: string;
-  towerMissionStatus_blocked: string;
-  towerMissionStatus_paused: string;
-  towerMissionStatus_merged: string;
-  towerMissionStatus_abandoned: string;
-  towerRosterKind_worker: string;
-  towerRosterKind_reviewer: string;
-  towerReviewStatus_clean: string;
-  towerReviewMerge_merge: string;
-  towerReviewMerge_fix_then_merge: string;
-  towerReviewMerge_hold: string;
-  towerBlocker: string;
-  towerBlockerMore: string;
-  towerRosterDied: string;
-  towerRosterStopped: string;
-  towerFindingsCount: string;
-  towerSnapshotAt: string;
-  towerSnapshotRefresh: string;
-  towerRailReport: string;
   towerEnter: string;
   towerExit: string;
-  towerTeardown: string;
-  towerBusyHint: string;
   towerSwitchOn: string;
   towerSwitchOff: string;
   towerEnterConfirmTitle: string;
@@ -1628,20 +1471,7 @@ export interface MobileTranslations {
   towerExitConfirmBody: string;
   towerTeardownConfirmTitle: string;
   towerTeardownConfirmBody: string;
-  towerRosterDiedHint: string;
-  towerRosterStoppedHint: string;
   towerDismissToast: string;
-  "towerDegrade_not-initialized": string;
-  "towerDegrade_unowned-legacy": string;
-  "towerDegrade_owned-by-other-session": string;
-  "towerDegrade_version-mismatch": string;
-  "towerDegrade_malformed": string;
-  "towerDegrade_unreadable": string;
-  towerErrExperimentOff: string;
-  towerErrNotAssembled: string;
-  towerErrOwned: string;
-  towerErrNotMain: string;
-  towerErrGeneric: string;
 
   // 文件预览 —— 磁盘文件已被删除（orphan 态；键名与桌面 fpDeleted* 同名，
   // 占位符由 test/i18nParity.test.ts 自动比对）
@@ -1668,26 +1498,7 @@ export interface MobileTranslations {
   deviceAlertDuration: string;
 
   // 后台任务 rail / Monitor 卡（与桌面 misc 域同名键，占位符由 i18nParity 自动比对）
-  bgMonitorWatching: string;
-  bgMonitorDone: string;
-  bgMonitorFailed: string;
-  bgMonitorCanceled: string;
-  bgMonitorTimedOut: string;
-  bgMonitorEvents: string;
-  bgMonitorNoEvents: string;
-  bgMonitorExitCode: string;
-  bgMonitorCopyTarget: string;
-  bgRailTitle: string;
-  bgRailMonitor: string;
-  bgRailCommand: string;
-  bgRailSubagent: string;
-  bgRailOther: string;
-  bgRailEvents: string;
-  bgRailExpand: string;
-  bgRailCollapse: string;
   bgRailDismissToast: string;
-  bgRailDismissHint: string;
-  bgRailRunning: string;
 
   // 会话回合目录抽屉（与桌面 transcript 域同键）
   turnRailPending: string;
@@ -1784,40 +1595,6 @@ export interface MobileTranslations {
   antigravityQuotaStaleHint: string;
   antigravityRefreshAccount: string;
   antigravityAccountRefreshing: string;
-  swarmRailTitle: string;
-  swarmRailRunning: string;
-  swarmRailStopped: string;
-  swarmRailAllDone: string;
-  swarmRailProgress: string;
-  swarmRailReady: string;
-  swarmRailPosts: string;
-  swarmRailDismissHint: string;
-  swarmDismissToast: string;
-  swarmDegrade_malformed: string;
-  swarmDegrade_unreadable: string;
-  swarmRailNoBoard: string;
-  swarmSectionPlan: string;
-  swarmSectionMembers: string;
-  swarmSectionRecentPosts: string;
-  swarmMemberState_working: string;
-  swarmMemberState_done: string;
-  swarmMemberState_waiting: string;
-  swarmMemberState_stopped: string;
-  swarmMemberState_killed: string;
-  swarmRoleCoordinator: string;
-  swarmRoleAuxiliary: string;
-  swarmOpenBoard: string;
-  swarmBoardTitle: string;
-  swarmBoardLoading: string;
-  swarmBoardEmpty: string;
-  swarmBoardOmitted: string;
-  swarmSyncedAt: string;
-  swarmRefresh: string;
-  swarmInspectMember: string;
-  xagentAskReturnReady: string;
-  xagentAskReturnBtn: string;
-  xagentAskReturnFailed: string;
-  xagentCancelTask: string;
   settingsToolXAgent: string;
   settingsToolXAgentHint: string;
   xagentSectionTitle: string;
@@ -2093,13 +1870,9 @@ export interface MobileTranslations {
   loadingHistory: string;
   loadEarlierHint: string;
   workflowOverview: string;
-  workflowPrev: string;
   workflowAll: string;
-  workflowNext: string;
-  workflowListTitle: string;
   workflowTapToSwitch: string;
   workflowMembers: string;
-  workflowPhasesShort: string;
   current: string;
   archiveFailed: string;
   archivedChatToast: string;
@@ -2148,5 +1921,7 @@ export interface MobileTranslations {
 
   noData: string;
 }
+
+export type MobileTranslations = Record<SharedI18nKey, string> & MobileOnlyTranslations;
 
 export type MobileMsgKey = keyof MobileTranslations;

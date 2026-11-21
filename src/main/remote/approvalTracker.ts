@@ -9,6 +9,7 @@
 
 import type { EngineEventEnvelope, SessionMeta } from '@shared/types';
 import { isRemoteVisible, type PendingApproval } from '@shared/remote';
+import { L } from '../i18n';
 
 /** 工具类审批卡寿命上界：服务侧 120s 超时 + 10s 余量（见 pruneExpiredToolCards）。 */
 export const TOOL_APPROVAL_MAX_AGE_MS = 130_000;
@@ -79,9 +80,9 @@ export class ApprovalTracker {
       requestId: questionRequestId,
       isQuestion: true,
       planDocument: true,
-      title: '计划评审',
+      title: L('计划评审', 'Plan review'),
       body: planText,
-      options: [{ optionId: 'Yes', name: '按此计划实施', kind: 'allow_once' }],
+      options: [{ optionId: 'Yes', name: L('按此计划实施', 'Implement this plan'), kind: 'allow_once' }],
       origin: 'engine',
       dangerous: false,
       createdAt: Date.now(),

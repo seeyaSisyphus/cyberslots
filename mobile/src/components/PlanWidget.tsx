@@ -4,13 +4,14 @@
  * 关闭记录完整键 = 清单签名@关闭时回合号（snooze 语义，与桌面一致）：同回合
  * 内容不变保持隐藏；待办真更新（增删改条目/状态翻转）或新回合起跑后自动重新出现。
  */
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Circle, CircleCheck, ListTodo } from 'lucide-react';
-import { RailChevron, RailIconSlot, RailRow, RailRowButton } from './RailRow';
+import { RailHeaderRow } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
+import { useRailDismiss } from '../hooks/useRailDismiss';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { latestTurnId, planDismissKey, planSignature, resolveVisiblePlan } from '@shared/planVisibility';
@@ -38,38 +39,39 @@ export function PlanWidget({
   const dismissPlan = useRemoteStore((s) => s.dismissPlan);
   const plan = resolveVisiblePlan(messages, running, planDismissed);
   const [open, setOpen] = useState(false);
-  // 离场态派生自「正在关闭的签名」：点击 X 记录当前待办签名并播 rail-row-out；
-  // 210ms 窗口内待办若真更新（签名变化）→ 离场态自动失效，行条带新内容原地弹出。
-  const [dismissingSig, setDismissingSig] = useState<string | null>(null);
-  // 关闭键在动画末尾（210ms 后）才落库，届时需用最新数据计算 —— 闭包里的
-  // plan/messages 是点击瞬间的快照，这里持 ref 每渲染刷新锚点。
+  // 关闭键在离场动画末尾才落库，届时需用最新清单复核；回合号则锁定在点击瞬间。
   const latestRef = useRef<{ plan: RemotePlanMsg | null; messages: RemoteMessage[] }>({ plan: null, messages: [] });
-  latestRef.current = { plan, messages };
+  const clickedTurnIdRef = useRef(0);
+  useEffect(() => {
+    latestRef.current = { plan, messages };
+  }, [plan, messages]);
 
   const done = plan?.entries.filter((e) => e.status === 'completed').length ?? 0;
+  // 空签名 = 当前无待办：共享状态机对空签名不进入离场态、不落库。
   const signature = plan ? planSignature(plan) : '';
-  const dismissing = plan !== null && dismissingSig !== null && dismissingSig === signature;
+  // 离场态派生自「正在关闭的签名」：点击 X 记录当前待办签名并播 rail-row-out；
+  // 离场窗口内待办若真更新（签名变化）→ 离场态自动失效，行条带新内容原地弹出。
+  // 落库复核 / 撤销 / 卸载与切会话清理全部收口到共享状态机。
+  const { dismissing, handleDismiss, handleUndoDismiss } = useRailDismiss({
+    signature,
+    resetKey: sessionId,
+    // 点击瞬间的同步副作用：立即收起展开态并通知宿主（与旧实现同拍）。
+    onBeforeDismiss: () => {
+      clickedTurnIdRef.current = latestTurnId(latestRef.current.messages);
+      setOpen(false);
+      onDismiss?.();
+    },
+    // 到点用最新 plan 复核，但回合号必须保持点击时快照：窗口内新回合起跑应让行条复活。
+    resolveCommitKey: (clickedSig) => {
+      const { plan: latestPlan } = latestRef.current;
+      if (!latestPlan || planSignature(latestPlan) !== clickedSig) return null;
+      return planDismissKey(latestPlan, clickedTurnIdRef.current);
+    },
+    onCommit: (committedKey) => dismissPlan(sessionId, committedKey),
+    onUndo: () => dismissPlan(sessionId, ''),
+  });
 
   if (!plan) return null;
-
-  const handleDismiss = (): void => {
-    if (dismissing) return;
-    const clickedSig = signature;
-    setDismissingSig(clickedSig);
-    setOpen(false);
-    onDismiss?.();
-    setTimeout(() => {
-      setDismissingSig(null);
-      const { plan: latestPlan, messages: latestMessages } = latestRef.current;
-      if (!latestPlan || planSignature(latestPlan) !== clickedSig) return;
-      dismissPlan(sessionId, planDismissKey(latestPlan, latestTurnId(latestMessages)));
-    }, 210);
-  };
-
-  const handleUndoDismiss = (): void => {
-    dismissPlan(sessionId, '');
-    setDismissingSig(null);
-  };
 
   return (
     <SwipeRail
@@ -80,28 +82,21 @@ export function PlanWidget({
       separator={separator}
       style={{ background: 'transparent' }}
     >
-      <RailRow>
-        <RailRowButton
-          variant="bare"
-          expanded={open}
-          onClick={() => {
-            haptics.impact('light');
-            setOpen((v) => !v);
-          }}
-        >
-          <RailIconSlot className="text-ink-faint">
-            <ListTodo size={12} />
-          </RailIconSlot>
-          <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-            {t('todoLabel')}
-          </span>
-          <span className="min-w-0 flex-1" />
+      <RailHeaderRow
+        icon={<ListTodo size={12} />}
+        iconClassName="text-ink-faint"
+        title={t('todoLabel')}
+        trailing={
           <span className="shrink-0 font-mono text-[11px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
             {done}/{plan.entries.length}
           </span>
-          <RailChevron expanded={open} />
-        </RailRowButton>
-      </RailRow>
+        }
+        expanded={open}
+        onClick={() => {
+          haptics.impact('light');
+          setOpen((v) => !v);
+        }}
+      />
       {/* 原地展开：使用 collapsible 机制实现平滑动画过渡 */}
       <div className={`collapsible ${open ? 'open' : ''}`}>
         <div>

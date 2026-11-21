@@ -84,6 +84,7 @@ export function useMobileXAgentBridge({
   defaultReturnMode?: XAgentReturnMode;
 }): {
   askReturnCount: number;
+  askReturnKey: string | null;
   askReturnDispatching: boolean;
   dispatchAskReturn: () => Promise<boolean>;
   cancelHostTask: (taskId: string) => Promise<boolean>;
@@ -110,6 +111,12 @@ export function useMobileXAgentBridge({
     ? (storeAskList !== undefined ? storeCount : runtimeCount)
     : 0;
 
+  const askReturnKey = askReturnCount > 0
+    ? storeAskList !== undefined && storeCount > 0
+      ? storeAskList.map((task) => task.taskId).sort().join(',')
+      : `count:${askReturnCount}`
+    : null;
+
   const dispatchAskReturn = useCallback(
     () => (sessionId ? useMobileXAgentStore.getState().dispatchReturn(sessionId) : Promise.resolve(false)),
     [sessionId],
@@ -123,6 +130,7 @@ export function useMobileXAgentBridge({
 
   return {
     askReturnCount,
+    askReturnKey,
     askReturnDispatching,
     dispatchAskReturn,
     cancelHostTask,

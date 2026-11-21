@@ -60,7 +60,7 @@ describe('InterruptedResumePill 会话详情恢复行条', () => {
     expect(host.textContent).toBe('555');
   });
 
-  it('点击行条调 session.resumeInterrupted；点击同级 × 调 session.markRead 永久取消提醒', async () => {
+  it('整行点击调 session.resumeInterrupted；同级 × 与左滑同走可撤销暂退，不永久删除', async () => {
     act(() => root.render(<InterruptedResumePill sessionId="s-1" interruptedAt={555} />));
     expect(host.textContent).toContain('此会话曾因重启中断');
     expect(host.textContent).toContain('继续处理');
@@ -75,12 +75,15 @@ describe('InterruptedResumePill 会话详情恢复行条', () => {
     const dismissBtn = host.querySelector('button[aria-label="关闭提醒"]') as HTMLButtonElement | null;
     await act(async () => {
       dismissBtn?.click();
+      vi.advanceTimersByTime(250);
       await Promise.resolve();
     });
-    expect(callSpy).toHaveBeenCalledWith('session.markRead', { sessionId: 's-1' });
+    expect(callSpy).not.toHaveBeenCalledWith('session.markRead', { sessionId: 's-1' });
+    expect(host.textContent).not.toContain('继续处理');
+    expect(useRemoteStore.getState().toast?.actionLabel).toBeDefined();
   });
 
-  it('左滑暂退写入本地签名后隐藏，撤销立刻恢复', () => {
+  it('左滑暂退写入本地签名后隐藏，撤销立刻恢复', async () => {
     act(() => root.render(<InterruptedResumePill sessionId="s-1" interruptedAt={555} />));
     const track = host.querySelector('.swipe-track') as HTMLElement;
     act(() => {
@@ -88,8 +91,9 @@ describe('InterruptedResumePill 会话详情恢复行条', () => {
       track.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [{ clientX: 60, clientY: 10 }] as never }));
       track.dispatchEvent(new TouchEvent('touchend', { bubbles: true, changedTouches: [{ clientX: 60, clientY: 10 }] as never }));
     });
-    act(() => {
+    await act(async () => {
       vi.advanceTimersByTime(250);
+      await Promise.resolve();
     });
     expect(host.textContent).not.toContain('继续处理');
 

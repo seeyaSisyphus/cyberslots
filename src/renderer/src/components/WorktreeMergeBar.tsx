@@ -6,7 +6,7 @@
  * 返回值同时参与 TopRails 的空壳守卫），本组件只负责行呈现——有待合流提交 /
  * 冲突解决中时浮现，点击开合流面板。
  * 数据时机：进入会话挂载时 + 回合收尾（busy → 其它）各懒跑一次；
- * IPC 失败静默隐藏（只落 rlog）。busy 仅把左侧图标换成 BrandSpinner（会话
+ * IPC 失败静默隐藏（只落 rlog）。左侧恒为 GitMerge 类别图标（会话
  * 忙碌由头部状态等全局指示表达），文案恒为合流状态——不再用「AI 正在处理…」
  * 顶替合流文案：任何编程回合都会 busy，与合流动作无关，实测会误导用户以为
  * AI 正在处理合流。 */
@@ -15,6 +15,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { GitMerge } from 'lucide-react';
 
 import type { WorktreeMergePrecheck } from '@shared/ipc';
+import { deriveWorktreeMergeRail } from '@shared/worktreeMergeRail';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
@@ -24,7 +25,6 @@ export const BUSY_STATUSES = new Set(['running', 'awaiting', 'starting']);
 
 /** 合流条呈现态；null = 不渲染（无待合流提交且无进行中合并 / 非隔离会话 / precheck 失败）。 */
 export interface WorktreeMergeBarState {
-  busy: boolean;
   mergeInProgress: boolean;
   totalAhead: number;
 }
@@ -80,13 +80,13 @@ export function useWorktreeMergeBarState(sessionId: string): WorktreeMergeBarSta
   }, [status, sessionId, isWorktree, refresh]);
 
   if (!isWorktree) return null;
-  const entries = data?.entries ?? [];
-  const mergeInProgress = entries.some((e) => e.mergeInProgress);
-  // 已并入基线（外部合并）的条目不算待合流
-  const totalAhead = entries.reduce((n, e) => n + (e.alreadyMerged ? 0 : e.commitsAhead), 0);
-  if (!mergeInProgress && totalAhead <= 0) return null;
+  const rail = deriveWorktreeMergeRail(data?.entries);
+  if (!rail) return null;
 
-  return { busy: !!(status && BUSY_STATUSES.has(status)), mergeInProgress, totalAhead };
+  return {
+    mergeInProgress: rail.mergeInProgress,
+    totalAhead: rail.totalAhead,
+  };
 }
 
 export default function WorktreeMergeBar({

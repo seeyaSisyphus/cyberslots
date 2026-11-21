@@ -14,14 +14,15 @@
  * 图标槽 + gap-1.5，整行点按压缩，左滑隐藏（SwipeRail）。
  */
 import { useState } from 'react';
-import { ChevronRight, TriangleAlert } from 'lucide-react';
+import { TriangleAlert } from 'lucide-react';
 
 import { contextOverflowSignature, isContextOverflow } from '@shared/contextWindowNotice';
 import { fmtTokens } from '@shared/format';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
+import { useAsyncRailDismiss } from '../hooks/useRailDismiss';
 import { BrandSpinner } from './BrandSpinner';
-import { RailIconSlot, RailRow, RailRowButton } from './RailRow';
+import { RailHeaderRow } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { haptics } from '../services/haptics';
 
@@ -57,85 +58,68 @@ export function ContextOverflowPill({
   const compactCapable = useRemoteStore(
     (s) => s.runtimeBySession[sessionId]?.capabilities?.compact !== false,
   );
-  const [dismissingSig, setDismissingSig] = useState<string | null>(null);
   // 压缩在途（本地瞬态）：失败时 store 内已 toast 原因，行条保留可重试。
   const [compacting, setCompacting] = useState(false);
 
   const signature = contextOverflowSignature(used, size);
   // 离场态派生自「正在关闭的签名」：状态真变化（跨占用桶/换窗口）时离场态自动失效，
-  // 行条带新内容原地弹出（与 ChangesStatusPill / ShadowGitPill 同手法）。
-  const dismissing = dismissingSig !== null && dismissingSig === signature;
+  // 行条带新内容原地弹出。落库复核 / 撤销 / 卸载与切会话清理收口到共享状态机。
+  const { dismissing, handleDismiss, handleUndoDismiss } = useAsyncRailDismiss({
+    signature,
+    resetKey: sessionId,
+    disabled: compacting,
+    onCommit: (committedKey) => dismiss(sessionId, committedKey),
+    onUndo: () => dismiss(sessionId, ''),
+  });
   if (dismissed === signature) return null;
-
-  const handleDismiss = (): void => {
-    if (dismissing) return;
-    setDismissingSig(signature);
-    setTimeout(() => {
-      dismiss(sessionId, signature);
-      setDismissingSig(null);
-    }, 210);
-  };
 
   return (
     <SwipeRail
       onDismiss={handleDismiss}
-      onUndoDismiss={() => {
-        dismiss(sessionId, '');
-        setDismissingSig(null);
-      }}
+      onUndoDismiss={handleUndoDismiss}
       dismissToastText={t('ctxOverflowDismissToast')}
       dismissing={dismissing}
+      disabled={compacting}
       separator={separator}
       style={{ background: 'transparent' }}
     >
-      <RailRow>
-        <RailRowButton
-          variant="bare"
-          disabled={compacting}
-          onClick={() => {
-            if (compacting || !compactCapable) return;
-            haptics.impact('light');
-            setCompacting(true);
-            void compactSession(sessionId)
-              .catch(() => undefined)
-              .finally(() => setCompacting(false));
-          }}
-        >
-          <RailIconSlot style={{ color: 'var(--warn)' }}>
-            <TriangleAlert size={12} />
-          </RailIconSlot>
-          <span className="min-w-0 flex-1 truncate font-medium" style={{ color: 'var(--ink)' }}>
-            {t('ctxOverflowRail', { used: fmtTokens(used), size: fmtTokens(size) })}
-          </span>
-          {/* 动作区：能力门控（不支持的引擎不挂必败入口）+ 在途反馈
-              （压缩是长动作，180s 超时；同族既有做法 = SessionToolbar 的
-              BrandSpinner + 进行中文案，点完必须有受理迹象）。 */}
-          {compactCapable && (
+      <RailHeaderRow
+        icon={<TriangleAlert size={12} />}
+        iconStyle={{ color: 'var(--warn)' }}
+        title={t('ctxOverflowRail', { used: fmtTokens(used), size: fmtTokens(size) })}
+        titleClassName="min-w-0 flex-1 truncate"
+        trailing={
+          compactCapable ? (
             <span className="flex shrink-0 items-center gap-1.5 font-medium" style={{ color: 'var(--accent)' }}>
               {compacting && <BrandSpinner size={11} color="var(--accent)" />}
               <span>{compacting ? t('ctxOverflowCompacting') : t('ctxOverflowCompact')}</span>
             </span>
-          )}
-          <RailIconSlot>
-            <ChevronRight size={12} className="shrink-0" />
-          </RailIconSlot>
-        </RailRowButton>
-        {/* 「换大模型」第二条出路（桌面同构）：dsh 不支持压缩时这是行条上
-            唯一可行的出口（底栏模型胶囊虽然常驻，但契约 272 要求两条出路就地可达）。
-            与整行压缩按钮**互为兄弟**（不嵌套）→ 点它不会冒泡到压缩；
-            左滑露出态下由 SwipeRail 的 capture 层优先收回（本按钮与其同层，不会被拦）。 */}
-        <button
-          type="button"
-          onClick={() => {
-            haptics.impact('light');
-            useRemoteStore.getState().requestModelPicker(sessionId);
-          }}
-          className="shrink-0 self-center rounded-md px-1.5 py-0.5 text-[11px] font-medium active:opacity-60"
-          style={{ color: 'var(--accent)' }}
-        >
-          {t('ctxOverflowSwitch')}
-        </button>
-      </RailRow>
+          ) : undefined
+        }
+        actions={
+          <button
+            type="button"
+            onClick={() => {
+              haptics.impact('light');
+              useRemoteStore.getState().requestModelPicker(sessionId);
+            }}
+            className="shrink-0 self-center rounded-md px-1.5 py-0.5 text-[11px] font-medium active:opacity-60"
+            style={{ color: 'var(--accent)' }}
+          >
+            {t('ctxOverflowSwitch')}
+          </button>
+        }
+        disabled={compacting || !compactCapable}
+        chevron={compactCapable ? 'auto' : 'none'}
+        onClick={() => {
+          if (compacting || !compactCapable) return;
+          haptics.impact('light');
+          setCompacting(true);
+          void compactSession(sessionId)
+            .catch(() => undefined)
+            .finally(() => setCompacting(false));
+        }}
+      />
     </SwipeRail>
   );
 }

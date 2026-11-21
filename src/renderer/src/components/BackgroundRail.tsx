@@ -22,6 +22,14 @@ import {
   type BackgroundTaskView,
 } from '@shared/backgroundTask';
 import { deriveBackgroundTasks, isGenericBackgroundTask } from '@shared/backgroundRailState';
+import {
+  backgroundKindLabelKey,
+  isActiveBackgroundItem,
+  isHostCancellableXAgentTask,
+  mergeAskReturnSignature,
+  resolveBackgroundCountsState,
+  selectPrimaryBackgroundItem,
+} from '@shared/backgroundRailView';
 import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { showToast } from '../store/toastStore';
@@ -90,6 +98,11 @@ export function useBackgroundRailData(sessionId: string): BackgroundRailData | n
     const at = Date.now();
     const nativeAll = (snapshot?.tasks ?? EMPTY_TASKS).filter(isGenericBackgroundTask);
     const native = visibleBackgroundTasks(nativeAll, at);
+    const countsState = resolveBackgroundCountsState({
+      counts: bgPending,
+      hasTaskLedger: snapshot !== undefined && snapshot.structuralRevision > 0,
+      visibleItemCount: native.length,
+    });
     if (native.length > 0) {
       return { tasks: native, signature: backgroundTaskSignature(nativeAll), source: 'native' };
     }
@@ -98,18 +111,6 @@ export function useBackgroundRailData(sessionId: string): BackgroundRailData | n
     // `content.background` 工具卡。旧实现只认任务级明细，于是输入框说「后台任务运行中」、
     // rail 却整条消失（2026-10-31 kimi 跑后台全量测试的实证）。计数与 placeholder 同源，
     // 必须同样可见 —— 但**只在台账缺席时**（台账存在时计数已由台账解释，见下）。
-    const countsOnly = (): BackgroundRailData | null => {
-      const alive = bgPending?.alive ?? 0;
-      const pending = bgPending?.pending ?? 0;
-      if (alive + pending <= 0) return null;
-      return {
-        tasks: [],
-        // 计数进签名：手动隐藏后任务数再变（新增/结算）即重现，与任务级签名同语义。
-        signature: `bgPending:${alive}:${pending}`,
-        source: 'counts',
-        counts: { alive, pending },
-      };
-    };
     // 注册表确实上报过任务（structuralRevision > 0）→ 以原生为准：可见列表为空就是
     // 「没有通用后台任务」，**绝不回落消息派生**（否则已 lost / 已终态的任务会被正文里
     // 那张 `content.background:true` 的卡重新派生为 running），也**不再出 counts-only
@@ -118,24 +119,35 @@ export function useBackgroundRailData(sessionId: string): BackgroundRailData | n
     // 未上报过（claude/codex/opencode 等）才用消息派生 + 计数兜底。
     if (snapshot && snapshot.structuralRevision > 0) return null;
     const derived = deriveBackgroundTasks(messages, at, engine);
-    if (derived.length === 0) return countsOnly();
+    if (derived.length === 0) {
+      if (!countsState.countsOnly) return null;
+      return {
+        tasks: [],
+        signature: countsState.countsSignature,
+        source: 'counts',
+        counts: countsState.counts,
+      };
+    }
     return { tasks: derived, signature: backgroundTaskSignature(derived), source: 'derived' };
   }, [snapshot, messages, bgPending, now, engine]);
 
   const data = useMemo<BackgroundRailData | null>(() => {
     if (!askReturn || askReturn.length === 0) return baseData;
-    const askSuffix = `|ask:${askReturn.map((t) => t.taskId).join(',')}`;
+    const signature = mergeAskReturnSignature(
+      baseData?.signature ?? null,
+      askReturn.map((task) => task.taskId).join(','),
+    );
     if (!baseData) {
       return {
         tasks: [],
-        signature: `xagent${askSuffix}`,
+        signature,
         source: 'native',
         askReturnCount: askReturn.length,
       };
     }
     return {
       ...baseData,
-      signature: `${baseData.signature}${askSuffix}`,
+      signature,
       askReturnCount: askReturn.length,
     };
   }, [baseData, askReturn]);
@@ -173,17 +185,7 @@ function elapsedOf(task: BackgroundTaskView, now: number): number | undefined {
 }
 
 function kindLabel(kind: BackgroundTaskKind, t: ReturnType<typeof useT>): string {
-  switch (kind) {
-    case 'monitor':
-      return t('bgRailMonitor');
-    case 'subagent':
-      return t('bgRailSubagent');
-    case 'shell':
-    case 'terminal':
-      return t('bgRailCommand');
-    default:
-      return t('bgRailOther');
-  }
+  return t(backgroundKindLabelKey(kind));
 }
 
 function formatTaskDetailMeta(detail: BackgroundTaskView['detail'], currency: 'usd' | 'cny'): string | null {
@@ -210,15 +212,17 @@ export function BackgroundRail({
   const [open, setOpen] = useState(false);
   const [detailId, setDetailId] = useState<string | null>(null);
 
-  const activeTasks = data.tasks.filter((task) => !isTerminalBackgroundTaskStatus(task.status));
-  const current = activeTasks[activeTasks.length - 1] ?? data.tasks[data.tasks.length - 1];
+  const activeTasks = data.tasks.filter(isActiveBackgroundItem);
+  const current = selectPrimaryBackgroundItem(data.tasks);
 
   // 计数兜底（source='counts'）：只有 alive/pending，没有可列的任务明细 ——
   // 行条仍要出现（与输入框 placeholder 同源），但不可展开（没有内容可展开）。
-  const countsTotal = data.counts ? data.counts.alive + data.counts.pending : 0;
-  const countsOnly = data.tasks.length === 0 && countsTotal > 0;
-  const askReturnCount = data.askReturnCount ?? 0;
-  const hasAskReturn = askReturnCount > 0;
+  const { countsTotal, countsOnly, askCount: askReturnCount, hasAskReturn } = resolveBackgroundCountsState({
+    counts: data.counts,
+    hasTaskLedger: false,
+    visibleItemCount: data.tasks.length,
+    askReturnCount: data.askReturnCount,
+  });
   if (!current && !countsOnly && !hasAskReturn) return null;
 
   const expandable = data.tasks.length > 0;
@@ -307,8 +311,7 @@ export function BackgroundRail({
               task.lastEvent != null ||
               task.exitCode != null ||
               task.error != null;
-            const canCancelXAgent =
-              task.owner === 'host' && task.cancellable === true && task.id.startsWith('xagent:');
+            const canCancelXAgent = isHostCancellableXAgentTask(task);
             return (
               <div key={task.id}>
                 <div className="group/task relative">

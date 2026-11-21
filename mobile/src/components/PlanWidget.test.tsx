@@ -173,6 +173,36 @@ describe('PlanWidget 移动端待办行条组件', () => {
     expect(dismissedKey).toBe('pending:优化性能@1');
   });
 
+  it('离场窗口内新回合起跑：落库仍用点击时回合号，旧隐藏记录不延续到新回合', () => {
+    const msgs: RemoteMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '第一轮', createdAt: 100 },
+      {
+        kind: 'plan',
+        id: 'p1',
+        turnId: 1,
+        createdAt: 200,
+        entries: [{ status: 'pending', content: '任务A' }],
+      },
+    ];
+    renderWidget({ sessionId: 's1', messages: msgs, running: true });
+    const closeBtn = host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement;
+    act(() => {
+      closeBtn.click();
+    });
+
+    const nextTurnMsgs: RemoteMessage[] = [
+      ...msgs,
+      { kind: 'user', id: 'u2', turnId: 2, text: '第二轮', createdAt: 300 },
+    ];
+    renderWidget({ sessionId: 's1', messages: nextTurnMsgs, running: true });
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+
+    expect(useRemoteStore.getState().planDismissed['s1']).toBe('pending:任务A@1');
+    expect(host.textContent).toContain('待办');
+  });
+
   it('关闭后新回合起跑（引擎未重推 plan）时行条随新一轮工作复活', () => {
     const msgs: RemoteMessage[] = [
       { kind: 'user', id: 'u1', turnId: 1, text: '第一轮', createdAt: 100 },

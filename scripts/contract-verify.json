@@ -2726,6 +2726,18 @@
         "src/shared/remoteEventContracts.ts",
         "src/main/remote/remoteSessionResume.ts"
       ]
+    },
+    "640": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/rails.conformance.test.ts",
+        "mobile/src/hooks/useRailDismiss.test.tsx"
+      ],
+      "owner": [
+        "src/shared/topRailsRegistry.ts",
+        "mobile/src/components/RailRow.tsx",
+        "mobile/src/hooks/useRailDismiss.ts"
+      ]
     }
   }
 }

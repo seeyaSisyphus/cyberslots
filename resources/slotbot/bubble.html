@@ -425,7 +425,7 @@
           <div class="single-top">
             <span id="single-icon" class="status-icon"></span>
             <span id="single-title"></span>
-            <button id="single-dismiss" class="dismiss-btn" type="button" title="关闭">
+            <button id="single-dismiss" class="dismiss-btn" type="button" title="Close">
               <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
                 <path d="M3 3L9 9M9 3L3 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
               </svg>
@@ -438,12 +438,12 @@
         <div id="drawer-view">
           <div class="drawer-header">
             <div class="drawer-summary">
-              <span id="drawer-title" class="drawer-title">活跃任务</span>
+              <span id="drawer-title" class="drawer-title">Active tasks</span>
               <span id="drawer-count" class="drawer-count"></span>
               <span id="drawer-meta" class="drawer-meta"></span>
             </div>
             <div class="drawer-actions">
-              <button id="drawer-dismiss" class="dismiss-btn" type="button" title="关闭">
+              <button id="drawer-dismiss" class="dismiss-btn" type="button" title="Close">
                 <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
                   <path d="M3 3L9 9M9 3L3 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
                 </svg>
@@ -471,6 +471,33 @@
       var drawerCount = document.getElementById('drawer-count');
       var drawerMeta = document.getElementById('drawer-meta');
       var taskList = document.getElementById('task-list');
+      var LANG = new URLSearchParams(location.search).get('lang') === 'en' ? 'en' : 'zh';
+      var TEXT = {
+        close: { zh: '关闭', en: 'Close' },
+        active: { zh: '活跃任务', en: 'Active tasks' },
+        awaiting: { zh: '待审批', en: 'Awaiting approval' },
+        awaitingShort: { zh: '待审', en: 'Review' },
+        working: { zh: '运行中', en: 'Running' },
+        workingShort: { zh: '运行', en: 'Run' },
+        errors: { zh: '异常任务', en: 'Errors' },
+        errorShort: { zh: '异常', en: 'Error' },
+        unnamed: { zh: '未命名任务', en: 'Untitled task' },
+      };
+      function textOf(key) {
+        return TEXT[key][LANG];
+      }
+      function applyLanguage(next) {
+        LANG = next === 'en' ? 'en' : 'zh';
+        document.documentElement.lang = LANG === 'en' ? 'en' : 'zh-CN';
+        singleDismiss.title = textOf('close');
+        drawerDismiss.title = textOf('close');
+        drawerTitle.textContent = textOf('active');
+        if (currentPayload && currentPayload.tasks) renderTaskSummary(currentPayload.tasks);
+      }
+      if (window.bubbleAPI && window.bubbleAPI.onLanguage) {
+        window.bubbleAPI.onLanguage(applyLanguage);
+      }
+      applyLanguage(LANG);
 
       var currentPayload = null;
       var isExpanded = false;
@@ -595,16 +622,16 @@
         }
 
         var parts = [];
-        if (awaitingCount > 0) parts.push({ label: '待审批', tag: '待审', count: awaitingCount });
-        if (workingCount > 0) parts.push({ label: '运行中', tag: '运行', count: workingCount });
-        if (errorCount > 0) parts.push({ label: '异常任务', tag: '异常', count: errorCount });
+        if (awaitingCount > 0) parts.push({ label: textOf('awaiting'), tag: textOf('awaitingShort'), count: awaitingCount });
+        if (workingCount > 0) parts.push({ label: textOf('working'), tag: textOf('workingShort'), count: workingCount });
+        if (errorCount > 0) parts.push({ label: textOf('errors'), tag: textOf('errorShort'), count: errorCount });
 
         drawerCount.textContent = String(tasks.length);
         if (parts.length === 1) {
           drawerTitle.textContent = parts[0].label;
           drawerMeta.textContent = '';
         } else {
-          drawerTitle.textContent = '活跃任务';
+          drawerTitle.textContent = textOf('active');
           var metaText = [];
           for (var j = 0; j < parts.length; j++) {
             metaText.push(parts[j].count + ' ' + parts[j].tag);
@@ -637,13 +664,13 @@
 
           var titleSpan = document.createElement('span');
           titleSpan.className = 'task-row-title';
-          titleSpan.textContent = item.title || '未命名任务';
+          titleSpan.textContent = item.title || textOf('unnamed');
           headDiv.appendChild(titleSpan);
 
           if (item.kind === 'awaiting' || item.kind === 'error') {
             var tagSpan = document.createElement('span');
             tagSpan.className = 'task-row-tag ' + item.kind;
-            tagSpan.textContent = item.kind === 'awaiting' ? '待审批' : '异常';
+            tagSpan.textContent = item.kind === 'awaiting' ? textOf('awaiting') : textOf('errorShort');
             headDiv.appendChild(tagSpan);
           }
 

@@ -12,6 +12,7 @@ import WebSocket from 'ws';
 
 import type { RelayEnvelope } from '@shared/remote';
 import { log } from '../log/logger';
+import { L } from '../i18n';
 import { diagnoseRelayDns } from './relayDnsDiagnostic';
 
 const SCOPE = 'remote';
@@ -347,7 +348,12 @@ export class RelayLeg {
     if (code === 4003 || code === 4000) {
       this.replacedBackoff = true;
       this.lastError =
-        code === 4003 ? 'host secret rejected by relay — 请核对 relay 的 RELAY_HOST_SECRET 与设置页 Secret 是否一致' : 'relay rejected host params';
+        code === 4003
+          ? L(
+              'host secret rejected by relay — 请核对 relay 的 RELAY_HOST_SECRET 与设置页 Secret 是否一致',
+              'host secret rejected by relay — check that RELAY_HOST_SECRET matches the Secret on the Settings page',
+            )
+          : 'relay rejected host params';
       this.cb.onState();
     }
     if (!this.cb.alive()) return;

@@ -20,6 +20,7 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { L } from '../i18n';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
@@ -261,7 +262,10 @@ export class LanRelayService {
       if (stderrTail.includes('EADDRINUSE')) this.maybeReclaimPort();
       const backoff = Math.min(RESTART_BACKOFF_MAX_MS, RESTART_DELAY_MS * 2 ** Math.min(this.restarts, 5));
       const delayMs = Math.round(backoff * (0.8 + Math.random() * 0.4));
-      this.lastError = 'relay 已退出（' + code + '），' + Math.round(delayMs / 1000) + 's 后自动重试'; // 成功 spawn 时清空
+      this.lastError = L(
+        'relay 已退出（' + code + '），' + Math.round(delayMs / 1000) + 's 后自动重试',
+        'relay exited (code ' + code + '); retrying in ' + Math.round(delayMs / 1000) + 's',
+      ); // 成功 spawn 时清空
       this.restarts += 1;
       this.restartTimer = setTimeout(() => {
         this.restartTimer = undefined;

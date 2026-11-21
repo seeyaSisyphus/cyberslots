@@ -10,6 +10,8 @@
  *
  *   · `RailShell`     —— 单向顶线外框（契约 443：每行只和「上方是否真有行条」，
  *                        由 RailStack 的 separator 下发，**禁止**行条自己算）；
+ *   · `RailHeaderRow` —— 主行具名插槽壳：icon 必填，固定首尾槽与按钮层级，
+ *                        自动分流整行按钮 / 主行按钮+兄弟动作 / 非整行混合控件；
  *   · `RailRow`       —— 34px 行容器（不响应点击；供「行内还有兄弟动作」的行条）；
  *   · `RailRowButton` —— 可点行（`full` 整宽带内边距 / `bare` 行内弹性可点区）；
  *   · `RailIconSlot`  —— 左缘 20px 居中图标槽（首字同轴，契约 49）；
@@ -149,8 +151,8 @@ export function RailIconSlot({
 /** 右缘尾标占位槽（20px，与 `RailChevron` / 行内动作图标槽同宽）：
  *  展开行的指标（事件数 / 耗时 / 排期）必须与主行同类元素落在同一条右缘线上 ——
  *  没有这个占位，指标就会向右顶进箭头槽 20px，主行与展开行逐行错位。 */
-export function RailTrailSpacer(): JSX.Element {
-  return <span className="flex h-5 w-5 shrink-0 items-center justify-center" aria-hidden />;
+export function RailTrailSpacer({ className = '' }: { className?: string }): JSX.Element {
+  return <span className={`flex h-5 w-5 shrink-0 items-center justify-center ${className}`.trim()} aria-hidden />;
 }
 
 /** 行条「类别 chip」的唯一视觉（细描边 + 次级文字）。
@@ -168,8 +170,150 @@ export function RailChevron({ expanded = false, className = '' }: { expanded?: b
   );
 }
 
-/** 行条类别图标的「进行态」叠层几何：比 20px 插槽略大一圈、但不侵入相邻文字列
- *  （半径 12 + 星芒 2.2 = 14.2 < 16 —— 插槽半宽 10 + gap 6）。 */
+interface RailHeaderRowBaseProps {
+  /** 行首类别图标（必填）：统一挂载 20px 定宽居中槽。 */
+  icon: ReactNode;
+  iconClassName?: string;
+  iconStyle?: CSSProperties;
+  iconAttrs?: Record<`data-${string}`, string>;
+  /** 静态标题；弹性/截断标题用 titleClassName 覆盖默认的 shrink-0。 */
+  title?: ReactNode;
+  titleClassName?: string;
+  titleStyle?: CSSProperties;
+  /** 标题右侧的计数、状态或轻量徽标。 */
+  badge?: ReactNode;
+  /** 弹性摘要列。 */
+  summary?: ReactNode;
+  summaryClassName?: string;
+  /** 主行右侧的状态、指标或导航文案（纯展示；交互控件归 actions/main）。 */
+  trailing?: ReactNode;
+  /** 独立交互控件：存在时主行自动改为 bare 按钮，杜绝 button 嵌套。 */
+  actions?: ReactNode;
+  expanded?: boolean;
+  ariaLabel?: string;
+  disabled?: boolean;
+  /** auto = 有 onClick 时同源可点、无 onClick 时静默；spacer = 只保留 20px 尾槽。 */
+  chevron?: 'auto' | 'spacer' | 'none';
+  className?: string;
+  style?: CSSProperties;
+}
+
+export type RailHeaderRowProps = RailHeaderRowBaseProps &
+  (
+    | {
+        /** 独立交互主内容（例如 Goal 的目标详情按钮）：与整行 onClick 互斥，从类型上杜绝按钮嵌套。 */
+        main: ReactNode;
+        onClick?: undefined;
+      }
+    | {
+        main?: undefined;
+        onClick?: () => void;
+      }
+  );
+
+/** 移动端主行唯一具名插槽壳：固定首尾槽、DOM 顺序与按钮层级。 */
+export function RailHeaderRow({
+  icon,
+  iconClassName,
+  iconStyle,
+  iconAttrs,
+  title,
+  titleClassName = 'shrink-0',
+  titleStyle,
+  badge,
+  summary,
+  summaryClassName = 'min-w-0 flex-1 truncate',
+  main,
+  trailing,
+  actions,
+  onClick,
+  expanded,
+  ariaLabel,
+  disabled,
+  chevron = 'auto',
+  className = '',
+  style,
+}: RailHeaderRowProps): JSX.Element {
+  const hasActions = actions != null && actions !== false;
+  const hasTrailing = trailing != null && trailing !== false;
+  const fullButton = onClick !== undefined && !hasActions;
+  const showChevron = chevron !== 'none';
+  const body = (
+    <>
+      <RailIconSlot attrs={iconAttrs} className={iconClassName} style={iconStyle}>
+        {icon}
+      </RailIconSlot>
+      {title != null && (
+        <span className={`${titleClassName} font-medium`} style={{ color: 'var(--ink)', ...titleStyle }}>
+          {title}
+        </span>
+      )}
+      {badge}
+      {summary != null && <span className={summaryClassName}>{summary}</span>}
+      {main}
+      {(hasTrailing || (fullButton && showChevron)) && (
+        <span className="ml-auto flex shrink-0 items-center gap-1.5">
+          <span className="min-w-0 flex-1" />
+          {trailing}
+          {fullButton && chevron === 'auto' && <RailChevron expanded={expanded} />}
+          {fullButton && chevron === 'spacer' && <RailTrailSpacer />}
+        </span>
+      )}
+    </>
+  );
+  const rowStyle = { color: 'var(--ink-faint)', ...style };
+
+  if (fullButton) {
+    return (
+      <RailRowButton
+        onClick={onClick}
+        expanded={expanded}
+        ariaLabel={ariaLabel}
+        disabled={disabled}
+        className={className}
+        style={rowStyle}
+      >
+        {body}
+      </RailRowButton>
+    );
+  }
+
+  const pushRight = !onClick && !hasTrailing ? 'ml-auto' : '';
+
+  return (
+    <RailRow className={className} style={rowStyle}>
+      {onClick ? (
+        <RailRowButton
+          variant="bare"
+          onClick={onClick}
+          expanded={expanded}
+          ariaLabel={ariaLabel}
+          disabled={disabled}
+        >
+          {body}
+        </RailRowButton>
+      ) : (
+        body
+      )}
+      {hasActions ? actions : null}
+      {showChevron && chevron === 'spacer' && <RailTrailSpacer className={pushRight} />}
+      {showChevron && chevron === 'auto' && onClick && (
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-hidden
+          disabled={disabled}
+          onClick={onClick}
+          className={`flex shrink-0 items-center justify-center ${RAIL_PRESS}`}
+        >
+          <RailChevron expanded={expanded} />
+        </button>
+      )}
+      {showChevron && chevron === 'auto' && !onClick && <RailChevron expanded={expanded} className={pushRight} />}
+    </RailRow>
+  );
+}
+
 /**
  * 行条左缘类别图标插槽。
  *

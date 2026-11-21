@@ -555,7 +555,7 @@ function showPermissionAsk(ask: WebPermissionAsk): void {
   extRowApp.style.display = isExternal ? '' : 'none';
   if (isExternal) {
     extApp.textContent = ask.appName
-      ? `${ask.appName}${ask.scheme ? `（${ask.scheme}://）` : ''}`
+      ? `${ask.appName}${ask.scheme ? `(${ask.scheme}://)` : ''}`
       : (ask.scheme ? `${ask.scheme}://` : (ask.url ?? ''));
   }
   extRowUrl.style.display = isExternal && ask.url ? '' : 'none';

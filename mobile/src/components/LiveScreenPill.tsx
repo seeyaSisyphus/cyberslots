@@ -8,12 +8,12 @@
  * 样式遵循 rails 行条范式（GoalStatusPill 同款）：20px 定宽图标槽 + gap-1.5，
  * acting = BrandSpinner（会话状态图标统一映射：执行中一律 Lv1）。
  */
-import { ChevronRight, Globe, Monitor } from 'lucide-react';
+import { Globe, Monitor } from 'lucide-react';
 
 import { useRemoteStore } from '../store/remoteStore';
 import type { RemoteToolActivity } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
-import { RailIconSlot, RailRowButton, RailShell } from './RailRow';
+import { RailHeaderRow, RailShell } from './RailRow';
 import { haptics } from '../services/haptics';
 import { useT } from '../i18n';
 
@@ -54,36 +54,35 @@ export function LiveScreenPill({
       : t('livePillComputerRecent');
   return (
     <RailShell separator={separator}>
-      <RailRowButton
+      <RailHeaderRow
+        icon={
+          kind === 'browser' ? (
+            <Globe size={12} style={{ color: 'var(--accent)' }} />
+          ) : (
+            <Monitor size={12} style={{ color: 'var(--accent)' }} />
+          )
+        }
+        title={
+          <>
+            <BrandSpinner size={11} color={acting ? 'var(--accent)' : 'var(--ink-faint)'} spinning={acting} />
+            <span>{label}</span>
+          </>
+        }
+        titleClassName="flex shrink-0 items-center gap-1.5"
+        summary={
+          pick.summary ? <span style={{ color: 'var(--ink-soft)' }}>{pick.summary}</span> : undefined
+        }
+        summaryClassName="min-w-0 flex-1 truncate text-[11px]"
+        trailing={
+          <span className="shrink-0 font-medium" style={{ color: 'var(--accent)' }}>
+            {t('livePillOpen')}
+          </span>
+        }
         onClick={() => {
           haptics.impact('light');
           onOpen();
         }}
-        style={{ color: 'var(--ink-faint)' }}
-      >
-        <RailIconSlot>
-          {kind === 'browser' ? (
-            <Globe size={12} style={{ color: 'var(--accent)' }} />
-          ) : (
-            <Monitor size={12} style={{ color: 'var(--accent)' }} />
-          )}
-        </RailIconSlot>
-        <BrandSpinner size={11} color={acting ? 'var(--accent)' : 'var(--ink-faint)'} spinning={acting} />
-        <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-          {label}
-        </span>
-        {pick.summary && (
-          <span className="min-w-0 flex-1 truncate text-[11px]" style={{ color: 'var(--ink-soft)' }}>
-            {pick.summary}
-          </span>
-        )}
-        <span className="ml-auto flex shrink-0 items-center gap-1.5 font-medium" style={{ color: 'var(--accent)' }}>
-          <span className="shrink-0">{t('livePillOpen')}</span>
-          <RailIconSlot className="text-accent">
-            <ChevronRight size={12} className="shrink-0" />
-          </RailIconSlot>
-        </span>
-      </RailRowButton>
+      />
     </RailShell>
   );
 }

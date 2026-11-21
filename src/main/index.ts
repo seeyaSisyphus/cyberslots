@@ -697,15 +697,21 @@ function startApp(): void {
     if (corrupt.settings) {
       notificationCenter().record({
         kind: 'error',
-        title: '设置文件已损坏，已从默认配置启动',
-        body: 'settings.json 无法解析（损坏副本已保留为 settings.json.corrupt-* 供人工恢复）。远程控制身份与已配对设备保存在独立的 remote-identity.json，不受本次损坏影响。',
+        title: L('设置文件已损坏，已从默认配置启动', 'Settings file corrupted; started with defaults'),
+        body: L(
+          'settings.json 无法解析（损坏副本已保留为 settings.json.corrupt-* 供人工恢复）。远程控制身份与已配对设备保存在独立的 remote-identity.json，不受本次损坏影响。',
+          'settings.json could not be parsed (a corrupted copy was preserved as settings.json.corrupt-* for manual recovery). Remote identity and paired devices are stored separately in remote-identity.json and are unaffected.',
+        ),
       });
     }
     if (corrupt.identity) {
       notificationCenter().record({
         kind: 'error',
-        title: '远程控制身份数据损坏',
-        body: 'remote-identity.json 无法解析（损坏副本已保留为 remote-identity.json.corrupt-*）。hostId / Host Secret / 已配对设备无法恢复，请在设置页重新配置并重新配对手机。',
+        title: L('远程控制身份数据损坏', 'Remote control identity data is corrupted'),
+        body: L(
+          'remote-identity.json 无法解析（损坏副本已保留为 remote-identity.json.corrupt-*）。hostId / Host Secret / 已配对设备无法恢复，请在设置页重新配置并重新配对手机。',
+          'remote-identity.json could not be parsed (a corrupted copy was preserved as remote-identity.json.corrupt-*). hostId / Host Secret / paired devices cannot be recovered. Reconfigure them in Settings and pair your phone again.',
+        ),
       });
     }
     // 启动期清扫上次运行残留的引擎共享宿主（kimi / opencode）：应用被硬杀/崩溃后

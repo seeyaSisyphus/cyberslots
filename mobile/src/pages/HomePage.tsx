@@ -9,6 +9,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ArrowUpRight, ChevronDown, CircleHelp, Pencil, RefreshCw, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
+import { useAsyncRailDismiss } from '../hooks/useRailDismiss';
 import { useDisplayConnState } from '../hooks/useConnStateGrace';
 import type { EngineInfo, PendingApproval, RemoteEngineSettingsCatalog, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreePendingSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
@@ -154,55 +155,53 @@ export default function HomePage(): JSX.Element {
   // 多赛马手风琴展开状态（默认收起，多场聚合展示；用户可点按展开/收起）
   const [racesExpanded, setRacesExpanded] = useState(false);
 
-  // 正在关闭的签名（离场动画窗口）：仅当它与当前赛马签名一致时才走离场态
-  const [dismissingRaceNoticeSig, setDismissingRaceNoticeSig] = useState<string | null>(null);
-  const homeRaceSig = activeHomeRace?.noticeSignature ?? '';
-  const dismissingRaceNotice = dismissingRaceNoticeSig !== null && dismissingRaceNoticeSig === homeRaceSig;
+  const {
+    dismissing: dismissingRaceNotice,
+    handleDismiss: handleDismissRaceNotice,
+    handleUndoDismiss: handleUndoRaceNoticeDismiss,
+  } = useAsyncRailDismiss({
+    signature: activeHomeRace?.noticeSignature ?? '',
+    resetKey: 'home-race-single',
+    onCommit: (committedKey) => {
+      if (activeHomeRace) dismissRaceNotice(activeHomeRace.id, committedKey);
+    },
+    onUndo: () => {
+      if (activeHomeRace) dismissRaceNotice(activeHomeRace.id, '');
+    },
+  });
 
-  const handleDismissRaceNotice = useCallback((): void => {
-    if (!activeHomeRace) return;
-    const sig = activeHomeRace.noticeSignature;
-    setDismissingRaceNoticeSig(sig);
-    window.setTimeout(() => {
-      setDismissingRaceNoticeSig((cur) => (cur === sig ? null : cur));
-      const latest = useRemoteStore.getState().raceViewModels?.[activeHomeRace.id];
-      if (!latest || latest.noticeSignature !== sig) return;
-      dismissRaceNotice(activeHomeRace.id, sig);
-    }, 210);
-  }, [activeHomeRace, dismissRaceNotice]);
-
-  const handleUndoRaceNoticeDismiss = useCallback((): void => {
-    setDismissingRaceNoticeSig(null);
-    if (activeHomeRace) dismissRaceNotice(activeHomeRace.id, '');
-  }, [activeHomeRace, dismissRaceNotice]);
-
-  // 多赛马批量关闭全部（左滑外层卡片一键 Snooze 当前全部可见赛马）。
-  // 撤销**刻意依赖闭包捕获**（与单场路径同机制）：SwipeRail 把 onUndoDismiss
-  // 作为函数对象存进 toast，此刻闭包里的 visibleHomeRaces 仍是关闭前的非空
-  // 快照（关闭在 210ms 后才落库），故撤销能精确还原这一批。改用 ref 记
-  // 「本次关掉了谁」反而更差：第二批关闭会覆盖 ref，点旧 toast 的撤销会串味。
-  const handleDismissAllVisibleRaces = useCallback((): void => {
-    if (visibleHomeRaces.length === 0) return;
-    const targets = visibleHomeRaces.map((r) => ({ id: r.id, sig: r.noticeSignature }));
-    setDismissingRaceNoticeSig('multi');
-    window.setTimeout(() => {
-      setDismissingRaceNoticeSig((cur) => (cur === 'multi' ? null : cur));
+  // 批量关闭保留点击时目标集；到点只提交签名仍未变化的目标，全部失效则不落库。
+  // 撤销闭包由共享 hook 按本次触发锁定，第二批关闭不会让旧 Toast 撤错批次。
+  const multiRaceTargetsRef = useRef<Array<{ id: string; sig: string }>>([]);
+  const multiRaceUndoRef = useRef<Array<{ id: string; sig: string }>>([]);
+  const {
+    dismissing: dismissingAllVisibleRaces,
+    handleDismiss: handleDismissAllVisibleRaces,
+    handleUndoDismiss: handleUndoDismissAllVisibleRaces,
+  } = useAsyncRailDismiss({
+    signature: visibleHomeRaces.length > 0 ? 'multi' : '',
+    resetKey: 'home-race-multi',
+    onBeforeDismiss: () => {
+      multiRaceTargetsRef.current = visibleHomeRaces.map((r) => ({ id: r.id, sig: r.noticeSignature }));
+    },
+    resolveCommitKey: () => {
       const latestMap = useRemoteStore.getState().raceViewModels ?? {};
-      for (const t of targets) {
-        const cur = latestMap[t.id];
-        if (cur && cur.noticeSignature === t.sig) {
-          dismissRaceNotice(t.id, t.sig);
-        }
-      }
-    }, 210);
-  }, [visibleHomeRaces, dismissRaceNotice]);
-
-  const handleUndoDismissAllVisibleRaces = useCallback((): void => {
-    setDismissingRaceNoticeSig(null);
-    for (const r of visibleHomeRaces) {
-      dismissRaceNotice(r.id, '');
-    }
-  }, [visibleHomeRaces, dismissRaceNotice]);
+      const targets = multiRaceTargetsRef.current.filter((target) => {
+        const current = latestMap[target.id];
+        return current && current.noticeSignature === target.sig;
+      });
+      return targets.length > 0 ? JSON.stringify(targets) : null;
+    },
+    onCommit: (committedKey) => {
+      const targets = JSON.parse(committedKey) as Array<{ id: string; sig: string }>;
+      multiRaceUndoRef.current = targets;
+      for (const target of targets) dismissRaceNotice(target.id, target.sig);
+    },
+    onUndo: () => {
+      for (const target of multiRaceUndoRef.current) dismissRaceNotice(target.id, '');
+      multiRaceUndoRef.current = [];
+    },
+  });
   // 新建对话（同桌面 NewSessionView）：选引擎 → Chat 直建 / Project / Workspace；
   // 已有项目/工作区点选为创建目标（出现 worktree 创建条），或经 fs.browse 浏览桌面任意文件夹选定。
   const [showCreate, setShowCreate] = useState(false);
@@ -984,7 +983,7 @@ export default function HomePage(): JSX.Element {
                     onDismiss={handleDismissAllVisibleRaces}
                     onUndoDismiss={handleUndoDismissAllVisibleRaces}
                     dismissToastText={t('raceNoticeDismissToast')}
-                    dismissing={dismissingRaceNoticeSig === 'multi'}
+                    dismissing={dismissingAllVisibleRaces}
                     className="rounded-[18px]"
                     style={{
                       background: 'color-mix(in srgb, var(--accent) 10%, var(--bg-panel))',

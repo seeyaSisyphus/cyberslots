@@ -608,6 +608,23 @@ describe('buildBackgroundRailItems / 签名', () => {
     expect(later!.elapsedMs).toBe(5000); // 锚点外推：2000 + 3s
   });
 
+  it('★ 迟到帧源值更大也不让显示耗时回拨（单调钳制）', () => {
+    const clock = createBackgroundRailClock();
+    expect(clock.advance('native:task-1', 'elapsed', 10_000, NOW)).toBe(10_000);
+    expect(clock.advance('native:task-1', 'elapsed', 10_000, NOW + 4000)).toBe(14_000);
+    // 旧投影迟到：源值从 10s 涨到 12s，但按当前锚点已应显示 14s，不得退回 12s。
+    expect(clock.advance('native:task-1', 'elapsed', 12_000, NOW + 4000)).toBe(14_000);
+  });
+
+  it('★ 收帧锚点按当前任务集回收：删除的任务重新出现时从最新源值重新起锚', () => {
+    const clock = createBackgroundRailClock();
+    clock.advance('native:a', 'elapsed', 1000, NOW);
+    clock.advance('native:b', 'elapsed', 2000, NOW);
+    clock.prune(new Set(['native:a']));
+    expect(clock.advance('native:b', 'elapsed', 2000, NOW + 1000)).toBe(2000);
+    expect(clock.advance('native:a', 'elapsed', 1000, NOW + 1000)).toBe(2000);
+  });
+
   it('★ 终态保留窗按收帧锚点外推（远端 updatedAt 偏差不导致立刻消失/长期滞留）', () => {
     const clock = createBackgroundRailClock();
     const task = makeTask({ status: 'completed', updatedAt: NOW + 300_000, settledAgoMs: 0 });

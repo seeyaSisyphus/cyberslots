@@ -53,6 +53,7 @@ import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { planModeSupported, type EngineId } from '@shared/types';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { computeWorkflowRailState, resolveVisibleWorkflowRail } from '@shared/workflowRailState';
+import { deriveWorktreeMergeRail, hasDirtyWorktreeEntries } from '@shared/worktreeMergeRail';
 import { HiddenAttachmentInput } from '../components/AttachmentDraftRow';
 import BackgroundRailPill, { useBackgroundRailVisible } from '../components/BackgroundRailPill';
 import { BackToBottom } from '../components/BackToBottom';
@@ -817,9 +818,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         setMergePrecheck(res);
         const p = res.precheck;
         if (p) {
-          const ahead = p.entries.reduce((n, e) => n + (e.alreadyMerged ? 0 : e.commitsAhead), 0);
-          const merging = p.entries.some((e) => e.mergeInProgress);
-          const dirty = p.entries.some((e) => !e.alreadyMerged && e.dirtyFiles.length > 0);
+          const rail = deriveWorktreeMergeRail(p.entries);
+          const ahead = rail?.totalAhead ?? 0;
+          const merging = rail?.mergeInProgress ?? false;
+          const dirty = hasDirtyWorktreeEntries(p.entries);
           const cur = useRemoteStore.getState().pendingMerge;
           useRemoteStore.setState({ pendingMerge: { ...(cur ?? {}), [sid]: { ahead, merging, dirty } } });
         }
@@ -841,10 +843,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const mergeBar = useMemo(() => {
     const p = mergePrecheck?.precheck;
     if (!p || !isWorktreeSession) return null;
-    const mergeInProgress = p.entries.some((e) => e.mergeInProgress);
-    const totalAhead = p.entries.reduce((n, e) => n + (e.alreadyMerged ? 0 : e.commitsAhead), 0);
-    if (!mergeInProgress && totalAhead <= 0) return null;
-    return { mergeInProgress, totalAhead };
+    return deriveWorktreeMergeRail(p.entries);
   }, [mergePrecheck, isWorktreeSession]);
 
   const wtPendingSeed = useRemoteStore((s) => (session?.worktreeBranch ? s.pendingMerge?.[sessionId] : undefined));
@@ -945,6 +944,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const showPlanPill = visiblePlan !== null && !effectiveArchivedView;
 
   const cronRail = useCronRailView(sessionId);
+  const [cronSheetVisibility, setCronSheetVisibility] = useState<{ sessionId: string | null; visible: boolean }>({
+    sessionId: null,
+    visible: false,
+  });
+  const handleCronSheetVisibility = useCallback((visible: boolean) => {
+    setCronSheetVisibility({ sessionId, visible });
+  }, [sessionId]);
   const workflowDismissed = useRemoteStore((s) => s.workflowDismissed[sessionId]);
   const workflowHasWorkflow = useMemo(
     () => resolveVisibleWorkflowRail(computeWorkflowRailState(msgWindow.items), workflowDismissed) !== null,
@@ -961,11 +967,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   });
   const xagentAskReturnCount = effectiveArchivedView ? 0 : xagentBridge.askReturnCount;
   const backgroundHasTasks = useBackgroundRailVisible({
+    sessionId,
     tasks: runtime?.backgroundTasks,
     messages: msgWindow.items,
     bg: runtime?.bg,
     dismissed: backgroundRailDismissed,
     askReturnCount: xagentAskReturnCount,
+    askReturnKey: effectiveArchivedView ? null : xagentBridge.askReturnKey,
   });
 
   // ── 展示列表与回合折叠管线（必须在早退分支之前）──
@@ -1179,7 +1187,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         mergeBar ? (
           <WorktreeMergePill
             mergeBar={mergeBar}
-            turnBusy={turnBusy}
             separator={separator}
             onOpen={() => {
               haptics.impact('light');
@@ -1189,8 +1196,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         ) : null,
     },
     cron: {
-      active: !!cronRail,
-      render: (separator) => <CronRail sessionId={sessionId} separator={separator} />,
+      active: !!cronRail || (cronSheetVisibility.visible && cronSheetVisibility.sessionId === sessionId),
+      render: (separator) => (
+        <CronRail key={sessionId} sessionId={sessionId} separator={separator} onSheetVisibilityChange={handleCronSheetVisibility} />
+      ),
     },
     queue: {
       active: queueVis.mounted,
@@ -1257,6 +1266,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           tasks={runtime?.backgroundTasks}
           bg={runtime?.bg}
           askReturnCount={xagentAskReturnCount}
+          askReturnKey={effectiveArchivedView ? null : xagentBridge.askReturnKey}
           askReturnDispatching={xagentBridge.askReturnDispatching}
           onDispatchAskReturn={xagentBridge.dispatchAskReturn}
           onCancelHostTask={xagentBridge.cancelHostTask}

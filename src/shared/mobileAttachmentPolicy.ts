@@ -161,7 +161,7 @@ export function normalizeAttachmentFileName(raw: string | undefined): string {
 
 /** 文件名的扩展名（小写、无点）；支持 `.env` 这类点开头文件名，其余未知返回 ''。
  *  基于 `normalizeAttachmentFileName` 归一后的 basename —— 与落盘名看到同一个名字。 */
-function extOf(name: string | undefined): string {
+function attachmentExtOf(name: string | undefined): string {
   const base = normalizeAttachmentFileName(name);
   if (!base) return '';
   const dot = base.lastIndexOf('.');
@@ -190,7 +190,7 @@ function lookupMimeByExt(ext: string): string | undefined {
 }
 
 export function attachmentMimeForFile(name: string, browserMime?: string): string {
-  const byExt = lookupMimeByExt(extOf(name));
+  const byExt = lookupMimeByExt(attachmentExtOf(name));
   if (byExt) return byExt;
   return normalizeMime(browserMime);
 }
@@ -206,7 +206,7 @@ export function attachmentMimeForFile(name: string, browserMime?: string): strin
  * - 两者都无法识别 → null。
  */
 export function attachmentKindFor(mime: string, name?: string): MobileAttachmentKind | null {
-  const ext = extOf(name);
+  const ext = attachmentExtOf(name);
   if (ext) {
     if (DENIED_EXTENSIONS.has(ext)) return null;
     const byExt = lookupMimeByExt(ext);

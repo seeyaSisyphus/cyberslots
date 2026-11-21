@@ -4,7 +4,7 @@
  * 1. commitsAhead 合计 > 0 → 中性态「隔离区有 N 个提交待合流」+ 右侧合并钮；
  * 2. 任一条目 mergeInProgress → 琥珀态「冲突解决中…」；
  * 3. 两者都不满足 / precheck 失败 / 非 worktree 会话 → 不渲染；
- * 4. 会话 busy → 图标换 BrandSpinner，文案恒为合流状态（不再用「AI 正在处理…」顶替）；
+ * 4. 会话 busy → 图标恒为 GitMerge，文案恒为合流状态（不再用「AI 正在处理…」顶替）；
  * 5. 点击条（含右侧钮）→ openWorktreeMerge(sessionId)；
  * 6. 回合收尾（busy → idle）自动重拉 precheck。
  */
@@ -163,7 +163,7 @@ describe('WorktreeMergeBar', () => {
     expect(mockPrecheck).not.toHaveBeenCalled();
   });
 
-  it('会话 busy：图标换 BrandSpinner，文案恒为合流状态（不用「AI 正在处理…」顶替）', async () => {
+  it('会话 busy：图标恒为 GitMerge，文案恒为合流状态（不用「AI 正在处理…」顶替）', async () => {
     useChatStore.setState({ sessions: [wtSession({ status: 'running' })] });
     mockPrecheck.mockResolvedValue(precheckOf([entry({ commitsAhead: 2 })]));
     const container = await mount();

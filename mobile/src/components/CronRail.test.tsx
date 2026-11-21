@@ -64,9 +64,9 @@ const okResult = (over: Partial<CronRailActResult> = {}): CronRailActResult => (
 
 const mockAct = vi.fn();
 
-async function mount(): Promise<void> {
+async function mount(onSheetVisibilityChange?: (visible: boolean) => void): Promise<void> {
   await act(async () => {
-    root.render(<CronRail sessionId="s-child" />);
+    root.render(<CronRail sessionId="s-child" onSheetVisibilityChange={onSheetVisibilityChange} />);
   });
 }
 
@@ -113,6 +113,7 @@ afterEach(() => {
   document.body.innerHTML = '';
   localStorage.clear();
   useRemoteStore.setState({ actCronRail: originalActCronRail, sessions: [], crons: [] });
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -135,6 +136,73 @@ describe('CronRail 移动端「自动任务去向」行条', () => {
     expect(findButton('移动到本对话')).toBeTruthy();
     expect(findButton('复制一份')).toBeTruthy();
     expect(findButton('保持原样')).toBeTruthy();
+  });
+
+  it('抽屉打开/卸载时上抛可见性，RailStack 不会在表态后提前硬切抽屉', async () => {
+    const events: boolean[] = [];
+    await mount((visible) => events.push(visible));
+    expect(events.at(-1)).toBe(false);
+    const row = host.querySelector('button') as HTMLButtonElement;
+    await act(async () => {
+      row.click();
+    });
+    expect(events.at(-1)).toBe(true);
+
+    await act(async () => {
+      root.render(<div />);
+    });
+    expect(events.at(-1)).toBe(false);
+  });
+
+  it('表态后 drain 420ms 内抽屉不硬切，缓存与可见性到点才释放', async () => {
+    vi.useFakeTimers();
+    mockAct.mockImplementation(async () => {
+      const result = okResult({ applied: ['t1', 't2'] });
+      settleRail('move');
+      return result;
+    });
+    const events: boolean[] = [];
+    await mount((visible) => events.push(visible));
+    await act(async () => {
+      (host.querySelector('button') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      findButton('移动到本对话')?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(events.at(-1)).toBe(true);
+    expect(document.body.textContent).toContain('自动任务去向');
+    expect(document.body.textContent).toContain('每日巡检');
+    await act(async () => {
+      vi.advanceTimersByTime(420);
+      await Promise.resolve();
+    });
+    expect(events.at(-1)).toBe(false);
+  });
+
+  it('候选被外部取走时同样走 420ms drain，过期抽屉不长期滞留', async () => {
+    vi.useFakeTimers();
+    const events: boolean[] = [];
+    await mount((visible) => events.push(visible));
+    await act(async () => {
+      (host.querySelector('button') as HTMLButtonElement).click();
+    });
+    expect(events.at(-1)).toBe(true);
+
+    await act(async () => {
+      useRemoteStore.setState({
+        sessions: [session({ cronRail: { from: 's-src', taskIds: ['t1', 't2'], decision: 'keep', at: 2 } })],
+      });
+    });
+    expect(events.at(-1)).toBe(true);
+    expect(document.body.textContent).toContain('自动任务去向');
+    await act(async () => {
+      vi.advanceTimersByTime(420);
+      await Promise.resolve();
+    });
+    expect(events.at(-1)).toBe(false);
   });
 
   it('候选含一次性任务：「复制一份」禁用并给出理由，点击不动主进程', async () => {

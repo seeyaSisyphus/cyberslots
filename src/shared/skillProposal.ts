@@ -17,6 +17,8 @@
  */
 
 /** 提案类型：新建技能 / 改进既有技能。 */
+import { asRecord } from './jsonNarrow';
+
 export type SkillProposalKind = 'new' | 'improvement';
 
 /** 单条技能提案（字段名与引擎 SDK 对齐；`skillMd` 为完整原文，不截断 —— 契约 225）。 */
@@ -108,10 +110,6 @@ export function rebuildSkillMd(name: string, description: string, skillMd: strin
   const trimmed = body.replace(/^(?:[ \t]*\r?\n)+/, '').replace(/\s+$/, '');
   const head = `---\nname: ${name}\ndescription: ${yamlQuoted(description)}\n---\n`;
   return trimmed ? `${head}\n${trimmed}\n` : `${head}\n`;
-}
-
-function asRecord(v: unknown): Record<string, unknown> | undefined {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
 }
 
 function trimmedString(v: unknown): string | undefined {

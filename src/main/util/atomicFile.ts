@@ -18,6 +18,7 @@ import { copyFileSync, promises as fsp, readdirSync, renameSync, rmSync, writeFi
 import { basename, dirname, join } from 'node:path';
 
 import { log } from '../log/logger';
+import { L } from '../i18n';
 
 /** Windows 下 tmp→目标 的原子 rename 偶发 EPERM/EACCES/EBUSY（杀软/索引器短暂
  *  占用目标文件），退避重试通常几十到几百毫秒自愈。 */
@@ -161,11 +162,19 @@ export function reportPersistError(scope: string, file: string, err: unknown): v
   lastNotifyAt.set(key, now);
   try {
     notifier?.({
-      title: code === 'ENOSPC' ? '磁盘已满，数据写入失败' : '数据写入失败',
+      title: code === 'ENOSPC'
+        ? L('磁盘已满，数据写入失败', 'Disk full; data write failed')
+        : L('数据写入失败', 'Data write failed'),
       body:
         code === 'ENOSPC'
-          ? '系统盘空间不足，设置/通知等数据无法保存（更改可能在重启后丢失）。请清理磁盘后重试。'
-          : `状态文件写入失败：${basename(file)}。更改可能在重启后丢失，请检查磁盘与权限。`,
+          ? L(
+              '系统盘空间不足，设置/通知等数据无法保存（更改可能在重启后丢失）。请清理磁盘后重试。',
+              'The system disk is full, so settings and notification data cannot be saved (changes may be lost after restart). Free some disk space and try again.',
+            )
+          : L(
+              `状态文件写入失败：${basename(file)}。更改可能在重启后丢失，请检查磁盘与权限。`,
+              `Could not write state file ${basename(file)}. Changes may be lost after restart. Check disk space and permissions.`,
+            ),
     });
   } catch {
     /* 通知器自身失败不再放大 */

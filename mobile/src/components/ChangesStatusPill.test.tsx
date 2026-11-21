@@ -3,7 +3,7 @@
  *
  * ChangesStatusPill 规格单测：
  * 1. 空清单时整行不渲染；
- * 2. 有变更时渲染文件改动数量及增删统计（真减号 U+2212 契约）；
+ * 2. 有变更时渲染文件变更数量及增删统计（真减号 U+2212 契约）；
  * 3. 点击整行按钮触发 onOpen 回调；
  * 4. separator 控制顶部细分割线样式；
  * 5. 点击 X 关闭按钮调用 dismissChanges 并播放 rail-row-out 离场动画后卸载；
@@ -71,11 +71,14 @@ describe('ChangesStatusPill 移动端输入框上方变更行条', () => {
     expect(host.firstChild).toBeNull();
   });
 
-  it('有变更时正常渲染文件改动文案，且点击整行触发 onOpen', () => {
+  it('有变更时正常渲染文件变更文案，且点击整行触发 onOpen', () => {
     const onOpen = vi.fn();
     renderPill({ sessionId: 's1', entries: [entry('D:/demo/a.ts', 42, 8), entry('D:/demo/b.ts', 1)], onOpen });
 
-    expect(host.textContent).toContain('2 个文件改动');
+    expect(host.textContent).toContain('2 个文件变更');
+    // 类别图标与桌面 ChangesBar 同一颗（FileDiff）；换回 FileCode2 等「代码文件」语义即红。
+    expect(host.querySelector('.lucide-file-diff')).not.toBeNull();
+    expect(host.querySelector('.lucide-file-code-2')).toBeNull();
     expect(host.textContent).toContain('+43');
     // 真减号 U+2212 契约
     expect(host.textContent).toContain('\u22128');
@@ -95,7 +98,7 @@ describe('ChangesStatusPill 移动端输入框上方变更行条', () => {
 
   it('adds = 0 且 dels = 0 时不渲染数字统计块', () => {
     renderPill({ sessionId: 's1', entries: [entry('D:/demo/a.ts', 0, 0)], onOpen: () => undefined });
-    expect(host.textContent).toContain('1 个文件改动');
+    expect(host.textContent).toContain('1 个文件变更');
     expect(host.textContent).not.toContain('+');
     expect(host.textContent).not.toContain('\u2212');
   });
@@ -113,7 +116,7 @@ describe('ChangesStatusPill 移动端输入框上方变更行条', () => {
   it('英文模式下文案正确展示', () => {
     useI18nStore.getState().setLocale('en');
     renderPill({ sessionId: 's1', entries: [entry('D:/demo/a.ts', 10, 2), entry('D:/demo/b.ts', 0, 0)], onOpen: () => undefined });
-    expect(host.textContent).toContain('2 files modified');
+    expect(host.textContent).toContain('2 file change(s)');
     expect(host.textContent).toContain('+10');
     expect(host.textContent).toContain('\u22122');
   });
@@ -127,7 +130,7 @@ describe('ChangesStatusPill 移动端输入框上方变更行条', () => {
 
   it('点击 X 关闭按钮播放离场动画后卸载，并记录关闭签名', () => {
     renderPill({ sessionId: 's1', entries: [entry('D:/demo/a.ts', 3, 1)], onOpen: () => undefined });
-    expect(host.textContent).toContain('1 个文件改动');
+    expect(host.textContent).toContain('1 个文件变更');
 
     const closeBtn = host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement;
     act(() => {
@@ -160,7 +163,7 @@ describe('ChangesStatusPill 移动端输入框上方变更行条', () => {
 
     // 行数变化 → 签名变化：自动重新出现
     renderPill({ sessionId: 's1', entries: [entry('D:/demo/a.ts', 5, 1)], onOpen: () => undefined });
-    expect(host.textContent).toContain('1 个文件改动');
+    expect(host.textContent).toContain('1 个文件变更');
     expect(host.textContent).toContain('+5');
 
     // 再关闭后新增文件 → 签名变化：又重新出现
@@ -174,7 +177,7 @@ describe('ChangesStatusPill 移动端输入框上方变更行条', () => {
     expect(host.innerHTML).toBe('');
 
     renderPill({ sessionId: 's1', entries: [entry('D:/demo/a.ts', 5, 1), entry('D:/demo/b.ts', 2)], onOpen: () => undefined });
-    expect(host.textContent).toContain('2 个文件改动');
+    expect(host.textContent).toContain('2 个文件变更');
   });
 
   it('关闭动画进行中清单真更新：离场态自动失效，行条原地弹出展示新内容', () => {
@@ -196,7 +199,7 @@ describe('ChangesStatusPill 移动端输入框上方变更行条', () => {
     act(() => {
       vi.advanceTimersByTime(250);
     });
-    expect(host.textContent).toContain('1 个文件改动');
+    expect(host.textContent).toContain('1 个文件变更');
     expect(host.textContent).toContain('+9');
   });
 
@@ -214,7 +217,7 @@ describe('ChangesStatusPill 移动端输入框上方变更行条', () => {
 
     // 同一回合新编辑调用：台账尚未 settle，行数签名仍相同 → 行条重现。
     renderPill({ sessionId: 's1', entries, messages: [editMsg('edit-2')], onOpen: () => undefined });
-    expect(host.textContent).toContain('1 个文件改动');
+    expect(host.textContent).toContain('1 个文件变更');
     expect(useRemoteStore.getState().changesDismissed.s1).toBe(dismissed);
 
     void act(() => (host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement).click());
@@ -245,7 +248,7 @@ describe('ChangesStatusPill 移动端输入框上方变更行条', () => {
     void act(() => (host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement).click());
     renderPill({ sessionId: 's1', entries, messages: [editMsg('edit-2')], onOpen: () => undefined });
     void act(() => vi.advanceTimersByTime(250));
-    expect(host.textContent).toContain('1 个文件改动');
+    expect(host.textContent).toContain('1 个文件变更');
     expect(useRemoteStore.getState().changesDismissed.s1).toBeUndefined();
   });
 

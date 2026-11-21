@@ -134,9 +134,11 @@ export function SwipeRail({
     if (result instanceof Promise) {
       // 异步落库型调用方（如 workflow rail 的 210ms 离场复核）：只在真正落库后弹
       // Toast；签名已变 / 撤销 / 卸载时 resolve(false)，不谎报「已隐藏」。
-      void result.then((committed) => {
-        if (committed) notify();
-      });
+      void result
+        .then((committed) => {
+          if (committed) notify();
+        })
+        .catch(() => undefined);
       return;
     }
     if (result !== false) notify();

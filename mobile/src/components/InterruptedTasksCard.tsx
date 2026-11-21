@@ -26,6 +26,7 @@ import {
   writeInterruptedSnooze,
 } from '../store/interruptedTasks';
 import { haptics } from '../services/haptics';
+import { useRailDismiss } from '../hooks/useRailDismiss';
 import { BrandSpinner } from './BrandSpinner';
 import { EngineIcon } from './EngineIcon';
 import { SwipeRail } from './SwipeRail';
@@ -66,7 +67,6 @@ export function InterruptedTasksCard({
   const [expanded, setExpanded] = useState(false);
   const [resumingIds, setResumingIds] = useState<Record<string, boolean>>({});
   const [resumingAll, setResumingAll] = useState(false);
-  const [dismissingSig, setDismissingSig] = useState<string | null>(null);
 
   const interruptedSessions = useMemo<SessionSummary[]>(() => {
     return sessions
@@ -90,18 +90,14 @@ export function InterruptedTasksCard({
     [interruptedSessions, interruptedRuns],
   );
 
+  const { dismissing, handleDismiss: handleCardSnooze, handleUndoDismiss } = useRailDismiss({
+    signature,
+    resetKey: 'interrupted-card',
+    onCommit: (committedKey) => writeInterruptedSnooze(committedKey),
+    onUndo: () => writeInterruptedSnooze(''),
+  });
+
   if (totalCount === 0 || snoozedSig === signature) return null;
-
-  const dismissing = dismissingSig !== null && dismissingSig === signature;
-
-  const handleCardSnooze = (): void => {
-    if (dismissing) return;
-    setDismissingSig(signature);
-    setTimeout(() => {
-      writeInterruptedSnooze(signature);
-      setDismissingSig(null);
-    }, 210);
-  };
 
   const setItemBusy = (key: string, busy: boolean): void => {
     setResumingIds((prev) => {
@@ -331,10 +327,7 @@ export function InterruptedTasksCard({
   return (
     <SwipeRail
       onDismiss={handleCardSnooze}
-      onUndoDismiss={() => {
-        writeInterruptedSnooze('');
-        setDismissingSig(null);
-      }}
+      onUndoDismiss={handleUndoDismiss}
       dismissToastText={t('interruptedDismissToast')}
       dismissing={dismissing}
       className="mb-3 rounded-[18px]"

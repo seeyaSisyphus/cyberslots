@@ -401,6 +401,18 @@ const REPEAT_DENYLIST = [
   'classifyRaceSnapshotPush',
   'classifyRaceSnapshotPull',
   'fallbackRemoteGroupToViewModel',
+  'deriveWorktreeMergeRail',
+  'hasDirtyWorktreeEntries',
+  'backgroundKindLabelKey',
+  'isHostCancellableXAgentTask',
+  'isActiveBackgroundItem',
+  'selectPrimaryBackgroundItem',
+  'normalizeNativeBackgroundItem',
+  'normalizeDerivedBackgroundItem',
+  'backgroundRailItemSignature',
+  'mergeAskReturnSignature',
+  'resolveBackgroundCountsState',
+  'resolveBackgroundRailViewState',
 ];
 
 /**
@@ -1008,7 +1020,11 @@ function scriptKindOf(file) {
 
 /** 变量声明是否是「函数定义」（箭头 / 函数表达式）——纯值声明不算重定义。 */
 function isFunctionInitializer(init) {
-  return ts.isArrowFunction(init) || ts.isFunctionExpression(init);
+  let expr = init;
+  while (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isSatisfiesExpression(expr)) {
+    expr = expr.expression;
+  }
+  return ts.isArrowFunction(expr) || ts.isFunctionExpression(expr);
 }
 
 /**
@@ -1115,6 +1131,8 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
 
   /** R3 用：成对协议文件的导出声明（relPath → Map<name, { norm, line }>）。 */
   const parityDecls = new Map();
+  const r1Declarations = new Map();
+  const r1Reported = new Set();
 
   for (const { path: relPath, text } of sources) {
     const sf = ts.createSourceFile(
@@ -1134,6 +1152,29 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
     // 测试文件不参与 R1：用例里写个本地 sleep/stub 不会造成生产侧漂移。
     const isTest = /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(relPath);
     const rootsHint = SINGLE_SOURCE_ROOTS.join(' / ');
+    const functionDeclCounts = new Map();
+    for (const st of sf.statements) {
+      if (ts.isFunctionDeclaration(st) && st.name) functionDeclCounts.set(st.name.text, (functionDeclCounts.get(st.name.text) ?? 0) + 1);
+    }
+    const overloadNames = new Set(
+      [...functionDeclCounts].filter(([, count]) => count > 1).map(([name]) => name),
+    );
+
+    for (const st of (isTest ? [] : sf.statements)) {
+      const names = [];
+      if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && st.name) names.push(st.name.text);
+      else if (ts.isVariableStatement(st)) {
+        for (const d of st.declarationList.declarations) {
+          if (ts.isIdentifier(d.name) && d.initializer && isFunctionInitializer(d.initializer)) names.push(d.name.text);
+        }
+      }
+      for (const name of names) {
+        if (!REPEAT_DENYLIST.includes(name)) continue;
+        const paths = r1Declarations.get(name) ?? new Map();
+        paths.set(relPath, sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1);
+        r1Declarations.set(name, paths);
+      }
+    }
 
     // ---- R4 markdown 渲染唯一壳（两端渲染层，排除测试与壳定义处）
     // 走 AST 而非正则：`pre:` 在 TS 里还可能是参数类型标注（`function f(pre: HTMLElement)`，
@@ -1445,14 +1486,18 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
 
       // ---- R1 重复定义
       if (!inSingleSource && !isTest) {
-        if (ts.isFunctionDeclaration(node) && node.name && REPEAT_DENYLIST.includes(node.name.text)) {
-          if (!allowed(node.name.text, relPath)) {
+        if (ts.isFunctionDeclaration(node) && node.name && node.body && !overloadNames.has(node.name.text) && REPEAT_DENYLIST.includes(node.name.text)) {
+          const key = `${relPath}|${node.name.text}`;
+          if (!allowed(node.name.text, relPath) && !r1Reported.has(key)) {
+            r1Reported.add(key);
             violations.push(
               `${relPath}:${at(node)}: R1 重复定义 ${node.name.text}() — 唯一实现必须位于 ${rootsHint}`,
             );
           }
         } else if (ts.isClassDeclaration(node) && node.name && REPEAT_DENYLIST.includes(node.name.text)) {
-          if (!allowed(node.name.text, relPath)) {
+          const key = `${relPath}|${node.name.text}`;
+          if (!allowed(node.name.text, relPath) && !r1Reported.has(key)) {
+            r1Reported.add(key);
             violations.push(
               `${relPath}:${at(node)}: R1 重复定义 class ${node.name.text} — 唯一实现必须位于 ${rootsHint}`,
             );
@@ -1463,6 +1508,9 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
             if (!REPEAT_DENYLIST.includes(d.name.text)) continue;
             if (!isFunctionInitializer(d.initializer)) continue;
             if (allowed(d.name.text, relPath)) continue;
+            const key = `${relPath}|${d.name.text}`;
+            if (r1Reported.has(key)) continue;
+            r1Reported.add(key);
             violations.push(
               `${relPath}:${at(d)}: R1 重复定义 ${d.name.text}() — 唯一实现必须位于 ${rootsHint}`,
             );
@@ -1590,6 +1638,19 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
           `${pair.projection}: R3 allowlist 条目已过期：${entry.symbol} 两端现已一致 —— 请从 PARITY_ALLOWLIST 删除该条目（否则它继续豁免未来的新分叉）`,
         );
       }
+    }
+  }
+
+  // R1 根内重复：真源目录也不能成为「同名第二实现」的盲区。端外副本仍由上方
+  // 逐文件判据处理；此处只统计根内路径，allowlist 的端外豁免不会把根内重复一并放过。
+  for (const [symbol, paths] of r1Declarations) {
+    const rootPaths = [...paths].filter(([relPath]) =>
+      SINGLE_SOURCE_ROOTS.some((root) => relPath === root || relPath.startsWith(`${root}/`)),
+    );
+    if (rootPaths.length < 2) continue;
+    for (const [relPath, line] of rootPaths) {
+      if (allowed(symbol, relPath)) continue;
+      violations.push(`${relPath}:${line}: R1 真源目录内重复定义 ${symbol}() — 全仓只允许一份实现`);
     }
   }
 
@@ -4921,7 +4982,20 @@ function selftest() {
     // 跨端统计 / 赛马 ViewModel 锁定符号：在非真源目录再实现必须红。
     { path: 'src/renderer/src/fakeTurnStats.ts', text: 'export function deriveTurnStatsViewModel() { return {}; }\n' },
     { path: 'src/renderer/src/fakeRaceActions.ts', text: 'export function resolveRaceSurfaceActions() { return {}; }\n' },
+    // TopRails / worktreeMerge / BackgroundRail 新真源的专属锚点：端内同名再实现必须红。
+    { path: 'src/renderer/src/fakeTopRails.ts', text: 'export function buildDesktopRailSlots() { return []; }\n' },
+    { path: 'mobile/src/pages/fakeMergeRail.ts', text: 'export const deriveWorktreeMergeRail = () => null;\n' },
+    { path: 'mobile/src/pages/fakeMergeRailWrapped.ts', text: 'export const deriveWorktreeMergeRail = ((() => null));\n' },
+    { path: 'mobile/src/components/fakeBackgroundRail.ts', text: 'export function resolveBackgroundRailViewState() { return null; }\n' },
   ];
+  // 全量 R1 符号锚点：任何名字拼错或从名单漏删都会让预期计数失真并直接红。
+  for (const symbol of REPEAT_DENYLIST) {
+    bad.push({
+      path: `src/renderer/src/__fake__/${symbol}.ts`,
+      text: `export function ${symbol}() { return null; }\n`,
+    });
+  }
+
   const good = [
     { path: 'src/shared/format.ts', text: "import type { X } from './types';\nexport function timeAgo(): string { return ''; }\n" },
     { path: 'src/renderer/src/components/Good.tsx', text: "import { timeAgo } from '@shared/format';\nexport const x = timeAgo();\n" },
@@ -4944,6 +5018,10 @@ function selftest() {
     { path: 'src/shared/jsonNarrow.ts', text: 'export function isPlainRecord(v: unknown): boolean { return Boolean(v); }\n' },
     { path: 'src/shared/turnStatsViewModel.ts', text: 'export function deriveTurnStatsViewModel() { return {}; }\n' },
     { path: 'src/shared/raceViewModel.ts', text: 'export function resolveRaceSurfaceActions() { return {}; }\n' },
+    // 新真源目录中的同名定义合法（专属正例，防止 denylist 误伤源头）。
+    { path: 'src/shared/topRailsRegistry.ts', text: 'export function buildDesktopRailSlots() { return []; }\n' },
+    { path: 'src/shared/worktreeMergeRail.ts', text: 'export const deriveWorktreeMergeRail = () => null;\n' },
+    { path: 'src/shared/backgroundRailView.ts', text: 'export function resolveBackgroundRailViewState() { return null; }\n' },
     // 测试文件不参与 R1（用例里的本地桩无害）
     { path: 'src/main/util/async.test.ts', text: 'function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
   ];
@@ -4954,7 +5032,38 @@ function selftest() {
   if (badViolations.length !== bad.length) {
     failures.push(`合成违例应命中 ${bad.length} 条，实际 ${badViolations.length} 条：\n${badViolations.join('\n')}`);
   }
+  for (const fixture of bad) {
+    if (!badViolations.some((v) => v.includes(fixture.path))) {
+      failures.push(`合成违例未被逐路径命中：${fixture.path}`);
+    }
+  }
   if (goodViolations.length) failures.push(`合成正例不应报错：\n${goodViolations.join('\n')}`);
+
+  const rootDuplicateViolations = checkSources([
+    { path: 'src/shared/a.ts', text: 'export function deriveWorktreeMergeRail() { return null; }\n' },
+    { path: 'src/shared/b.ts', text: 'export const deriveWorktreeMergeRail = () => null;\n' },
+  ]);
+  if (rootDuplicateViolations.length !== 2) {
+    failures.push(`真源目录内两个同名实现应各报一条，实际 ${rootDuplicateViolations.length} 条：\n${rootDuplicateViolations.join('\n')}`);
+  }
+  const allowlistOutsideRootDuplicates = checkSources([
+    { path: 'src/shared/a.ts', text: 'export function killProcessTree(pid: number): void { void pid; }\n' },
+    { path: 'src/shared/b.ts', text: 'export const killProcessTree = (pid: number): void => { void pid; };\n' },
+    { path: 'src/main/platform/processTree.ts', text: 'export function killProcessTree(pid: number): void { void pid; }\n' },
+  ]);
+  if (allowlistOutsideRootDuplicates.length !== 2) {
+    failures.push(`端外 allowlist 副本不得遮蔽根内重复：期望 2 条，实际 ${allowlistOutsideRootDuplicates.length} 条`);
+  }
+
+  const overloadViolations = checkSources([
+    {
+      path: 'src/renderer/src/overload.ts',
+      text: 'export function deriveWorktreeMergeRail(x: number): null;\nexport function deriveWorktreeMergeRail(x: string): null;\nexport function deriveWorktreeMergeRail() { return null; }\n',
+    },
+  ]);
+  if (overloadViolations.length !== 0) {
+    failures.push(`同文件 TypeScript 重载不应误报：\n${overloadViolations.join('\n')}`);
+  }
 
   // ---- R4 markdown 渲染唯一壳（反例自检：裸 <ReactMarkdown 与自写 pre: 必须报红）
   const r4Bad = [

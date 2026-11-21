@@ -13,31 +13,31 @@
  * 自动重新出现；纯内存记忆，不跨重启。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Bot, ChevronRight, Radar, Square, TerminalSquare } from 'lucide-react';
+import { Activity, Bot, Radar, Square, TerminalSquare } from 'lucide-react';
 
 import { fmtDurationShort } from '@shared/format';
+import { isTerminalBackgroundTaskStatus, type BackgroundTaskStatus } from '@shared/backgroundTask';
+import { computeBackgroundRailState, isGenericBackgroundTask } from '@shared/backgroundRailState';
 import {
-  isActiveBackgroundTask,
-  isTerminalBackgroundTaskStatus,
-  type BackgroundTaskKind,
-  type BackgroundTaskStatus,
-} from '@shared/backgroundTask';
-import {
-  computeBackgroundRailState,
-  isGenericBackgroundTask,
-  type BackgroundTaskKind as DerivedBackgroundTaskKind,
-  type BackgroundRailTask as DerivedBackgroundRailTask,
-} from '@shared/backgroundRailState';
-import type { RemoteBackgroundTask, ToolCallStatus } from '../rpc/protocol';
+  backgroundKindLabelKey,
+  isActiveBackgroundItem,
+  normalizeDerivedBackgroundItem,
+  normalizeNativeBackgroundItem,
+  resolveBackgroundRailViewState,
+  selectPrimaryBackgroundItem,
+  type BackgroundRailItem,
+  type BackgroundRailKind,
+} from '@shared/backgroundRailView';
+import type { RemoteBackgroundTask } from '../rpc/protocol';
 import { useT, type MobileMsgKey } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
+import { useAsyncRailDismiss } from '../hooks/useRailDismiss';
 import {
   RAIL_KIND_CHIP,
   RAIL_PRESS,
   RailChevron,
+  RailHeaderRow,
   RailIconSlot,
-  RailRow,
-  RailRowButton,
   RailTrailSpacer,
 } from './RailRow';
 import { SwipeRail } from './SwipeRail';
@@ -46,29 +46,8 @@ import { haptics } from '../services/haptics';
 /** 终态任务在 rail 上的保留窗口（与 @shared/backgroundTask.visibleBackgroundTasks 同口径）。 */
 export const BACKGROUND_RAIL_TERMINAL_GRACE_MS = 5000;
 
-/** 统一任务视图的 kind：原生台账九种 + 消息派生的 `command`。 */
-export type BackgroundRailKind = BackgroundTaskKind | DerivedBackgroundTaskKind;
-
-/** 行条与抽屉共用的任务形状（原生台账 / 消息派生在此归一）。 */
-export interface BackgroundRailItem {
-  /** 稳定键：来源前缀防 native id 与消息 id 撞车。 */
-  key: string;
-  kind: BackgroundRailKind;
-  status: BackgroundTaskStatus | ToolCallStatus;
-  title: string;
-  progressText?: string;
-  /** 失败态错误摘要（展开列表展示，同桌面 BackgroundRail）。 */
-  error?: string;
-  eventCount?: number;
-  elapsedMs?: number;
-  /** 终态落定时刻（**本地时钟**：由收帧锚点换算，仅终态原生任务有值）。
-   *  保留窗口按 `now - settledAt` 计算，全程本地时钟，不跨端减时间戳。 */
-  settledAt?: number;
-  /** 正文定位锚点（原生 = link.messageId；派生 = 消息 id）；缺省 = 只展开详情。 */
-  messageId?: string;
-  /** Host-owned（如 `xagent:<taskId>`）且当前可中止时的原始任务 id。 */
-  hostCancelId?: string;
-}
+export { backgroundRailItemSignature } from '@shared/backgroundRailView';
+export type { BackgroundRailItem, BackgroundRailKind } from '@shared/backgroundRailView';
 
 /**
  * 收帧时钟（契约 347/44）：主进程投影的 `elapsedMs` / `settledAgoMs` 是**投影时刻**
@@ -78,6 +57,8 @@ export interface BackgroundRailItem {
 export interface BackgroundRailClock {
   /** 源年龄 → 当前年龄（本地外推）。源缺失返回 undefined。 */
   advance(key: string, field: 'elapsed' | 'settled', src: number | undefined, now: number): number | undefined;
+  /** 丢弃已不在当前任务集里的锚点，避免长会话无限累积。 */
+  prune(keys: ReadonlySet<string>): void;
 }
 
 export function createBackgroundRailClock(): BackgroundRailClock {
@@ -86,6 +67,9 @@ export function createBackgroundRailClock(): BackgroundRailClock {
     { elapsed?: { src: number; at: number }; settled?: { src: number; at: number } }
   >();
   return {
+    prune(keys) {
+      for (const key of anchors.keys()) if (!keys.has(key)) anchors.delete(key);
+    },
     advance(key, field, src, now) {
       if (src === undefined) return undefined;
       let rec = anchors.get(key);
@@ -94,6 +78,11 @@ export function createBackgroundRailClock(): BackgroundRailClock {
         anchors.set(key, rec);
       }
       const prev = rec[field];
+      if (prev) {
+        const shown = prev.src + Math.max(0, now - prev.at);
+        const candidate = (src > prev.src ? src : prev.src) + Math.max(0, now - (src > prev.src ? now : prev.at));
+        if (candidate < shown) return shown;
+      }
       if (!prev || src > prev.src) rec[field] = { src, at: now };
       const anchor = rec[field]!;
       return anchor.src + Math.max(0, now - anchor.at);
@@ -117,6 +106,8 @@ export interface BackgroundRailPillProps {
   onLocate?: (msgId: string) => void;
   /** `ask` 模式已就绪待手动回传的子代理结果数。 */
   askReturnCount?: number;
+  /** 稳定任务 id 集（缺列表时由共享签名退回数量）。 */
+  askReturnKey?: string | null;
   /** 回传 RPC 是否在途。 */
   askReturnDispatching?: boolean;
   /** 点击主行「回传结果 (N)」触发回传；返回 false 时由行条弹失败提示。 */
@@ -141,66 +132,13 @@ function kindIcon(kind: BackgroundRailKind): JSX.Element {
 }
 
 function kindLabel(kind: BackgroundRailKind, t: (key: MobileMsgKey) => string): string {
-  switch (kind) {
-    case 'monitor':
-      return t('bgRailMonitor');
-    case 'subagent':
-      return t('bgRailSubagent');
-    case 'command':
-    case 'shell':
-    case 'terminal':
-      return t('bgRailCommand');
-    default:
-      return t('bgRailOther');
-  }
-}
-
-function nativeRailItem(task: RemoteBackgroundTask, now: number, clock?: BackgroundRailClock): BackgroundRailItem {
-  const active = isActiveBackgroundTask(task);
-  const key = `native:${task.id}`;
-  const elapsedMs = active
-    ? (clock?.advance(key, 'elapsed', task.elapsedMs, now) ?? task.elapsedMs)
-    : task.elapsedMs;
-  // 终态保留窗：主进程投影的 `settledAgoMs` 是投影时刻的年龄，收帧后本地外推。
-  const settledAgoMs = active
-    ? undefined
-    : (clock?.advance(key, 'settled', task.settledAgoMs, now) ?? task.settledAgoMs);
-  const hostCancelId =
-    task.owner === 'host' && task.cancellable === true && task.id.startsWith('xagent:')
-      ? task.id
-      : undefined;
-  return {
-    key,
-    kind: task.kind,
-    status: task.status,
-    title: task.title,
-    progressText: task.progressText,
-    ...(task.error !== undefined ? { error: task.error } : {}),
-    eventCount: task.eventCount,
-    elapsedMs,
-    settledAt: settledAgoMs !== undefined ? now - settledAgoMs : undefined,
-    messageId: task.messageId,
-    ...(hostCancelId !== undefined ? { hostCancelId } : {}),
-  };
-}
-
-function derivedRailItem(task: DerivedBackgroundRailTask): BackgroundRailItem {
-  return {
-    key: `derived:${task.messageId}`,
-    kind: task.kind,
-    status: task.status,
-    title: task.title,
-    progressText: task.detail,
-    eventCount: task.eventCount,
-    elapsedMs: task.elapsedTimeMs,
-    messageId: task.messageId,
-  };
+  return t(backgroundKindLabelKey(kind));
 }
 
 /** 原生任务是否仍在 rail 可见窗口内：活跃任务常驻，终态任务保留 5s 后淡出。 */
 function isVisibleRailItem(item: BackgroundRailItem, now: number): boolean {
   if (!isTerminalBackgroundTaskStatus(item.status as BackgroundTaskStatus)) return true;
-  return item.settledAt !== undefined && now - item.settledAt <= BACKGROUND_RAIL_TERMINAL_GRACE_MS;
+  return item.settledAt !== undefined && now - item.settledAt < BACKGROUND_RAIL_TERMINAL_GRACE_MS;
 }
 
 /**
@@ -216,10 +154,26 @@ export function buildBackgroundRailItems(
   clock?: BackgroundRailClock,
 ): BackgroundRailItem[] {
   if (tasks !== undefined) {
-    return tasks.filter(isGenericBackgroundTask).map((task) => nativeRailItem(task, now, clock));
+    const mapped = tasks.filter(isGenericBackgroundTask).map((task) => {
+      const active = isActiveBackgroundItem(task);
+      const key = `native:${task.id}`;
+      const elapsedMs = active
+        ? (clock?.advance(key, 'elapsed', task.elapsedMs, now) ?? task.elapsedMs)
+        : task.elapsedMs;
+      // 终态保留窗：主进程投影的 `settledAgoMs` 是投影时刻的年龄，收帧后本地外推。
+      const settledAgoMs = active
+        ? undefined
+        : (clock?.advance(key, 'settled', task.settledAgoMs, now) ?? task.settledAgoMs);
+      return normalizeNativeBackgroundItem(task, {
+        elapsedMs,
+        settledAt: settledAgoMs !== undefined ? now - settledAgoMs : undefined,
+      });
+    });
+    clock?.prune(new Set(mapped.map((item) => item.key)));
+    return mapped;
   }
   const state = computeBackgroundRailState(messages, now);
-  return state ? state.tasks.map(derivedRailItem) : [];
+  return state ? state.tasks.map(normalizeDerivedBackgroundItem) : [];
 }
 
 /** 当前应展示的任务：活跃任务 + 终态保留窗口内的任务。 */
@@ -239,57 +193,52 @@ export function visibleBackgroundRailItems(
  * 计数就由台账解释 —— 条目全被专属 rail（workflow / 塔）过滤掉时再出一行不可展开的
  * 「后台任务 · 运行中」，就是与专属 rail 重复的死行（2026-11-04 dsh workflow 实证）。
  */
-/** 统一推导 rail 当前签名：tasks / countsOnly 保持原口径，并叠加 `|ask:N` 防隐藏后新结果漏弹出。 */
-function computeBackgroundRailSignature(args: {
-  allItems: readonly BackgroundRailItem[];
-  countsOnly: boolean;
-  bg: { alive: number; pending: number } | undefined;
-  askCount: number;
-}): string {
-  const base = args.countsOnly
-    ? `bgPending:${args.bg!.alive}:${args.bg!.pending}`
-    : backgroundRailItemSignature(args.allItems);
-  if (args.askCount <= 0) return base;
-  return base ? `${base}|ask:${args.askCount}` : `xagent|ask:${args.askCount}`;
-}
-
 export function hasVisibleBackgroundRail(args: {
   tasks: readonly RemoteBackgroundTask[] | undefined;
   messages: readonly unknown[];
   bg: { alive: number; pending: number } | undefined;
   dismissed: string | undefined;
   askReturnCount?: number;
+  askReturnKey?: string | null;
   now?: number;
   clock?: BackgroundRailClock;
 }): boolean {
   const now = args.now ?? Date.now();
   const allItems = buildBackgroundRailItems(args.tasks, args.messages, now, args.clock);
   const visible = visibleBackgroundRailItems(allItems, now);
-  const countsTotal = args.bg ? args.bg.alive + args.bg.pending : 0;
-  const countsOnly = args.tasks === undefined && visible.length === 0 && countsTotal > 0;
-  const askCount = Math.max(0, args.askReturnCount ?? 0);
-  if (visible.length === 0 && !countsOnly && askCount <= 0) return false;
-  // 签名用全量任务（含已退场终态）：退场不是「任务变化」，不得让已隐藏行条复现。
-  const signature = computeBackgroundRailSignature({
+  const state = resolveBackgroundRailViewState({
     allItems,
-    countsOnly,
-    bg: args.bg,
-    askCount,
+    visibleItemCount: visible.length,
+    counts: args.bg,
+    hasTaskLedger: args.tasks !== undefined,
+    askReturnCount: args.askReturnCount,
+    askReturnKey: args.askReturnKey,
   });
-  return signature !== args.dismissed;
+  if (!state.active) return false;
+  // 签名用全量任务（含已退场终态）：退场不是「任务变化」，不得让已隐藏行条复现。
+  return state.signature !== args.dismissed;
 }
 
 /** 封装会话页行条可见性与终态 5s 自动退场定时器，与 `BackgroundRailPill` 同源并控制页面体积。 */
 export function useBackgroundRailVisible(args: {
+  sessionId?: string;
   tasks: readonly RemoteBackgroundTask[] | undefined;
   messages: readonly unknown[];
   bg: { alive: number; pending: number } | undefined;
   dismissed: string | undefined;
   askReturnCount?: number;
+  askReturnKey?: string | null;
 }): boolean {
   const [clockTick, setClockTick] = useState(0);
   const clockRef = useRef<BackgroundRailClock | null>(null);
   if (!clockRef.current) clockRef.current = createBackgroundRailClock();
+  const clockSessionRef = useRef(args.sessionId);
+  useEffect(() => {
+    if (clockSessionRef.current === args.sessionId) return;
+    clockSessionRef.current = args.sessionId;
+    clockRef.current = createBackgroundRailClock();
+    setClockTick((n) => n + 1);
+  }, [args.sessionId]);
 
   useEffect(() => {
     const tasks = args.tasks ?? [];
@@ -300,7 +249,7 @@ export function useBackgroundRailVisible(args: {
       (item) =>
         isTerminalBackgroundTaskStatus(item.status as BackgroundTaskStatus) &&
         item.settledAt !== undefined &&
-        now - item.settledAt <= BACKGROUND_RAIL_TERMINAL_GRACE_MS,
+        now - item.settledAt < BACKGROUND_RAIL_TERMINAL_GRACE_MS,
     );
     if (!expiring) return;
     const timer = setTimeout(() => setClockTick((n) => n + 1), 1000);
@@ -315,26 +264,11 @@ export function useBackgroundRailVisible(args: {
         bg: args.bg,
         dismissed: args.dismissed,
         askReturnCount: args.askReturnCount,
+        askReturnKey: args.askReturnKey,
         clock: clockRef.current ?? undefined,
       }),
-    [args.tasks, args.bg?.alive, args.bg?.pending, args.messages, args.dismissed, args.askReturnCount, clockTick],
+    [args.tasks, args.bg?.alive, args.bg?.pending, args.messages, args.dismissed, args.askReturnCount, args.askReturnKey, clockTick],
   );
-}
-
-/** 结构签名：只含**活跃**任务的身份 / 类型 / 状态，顺序无关；进度与耗时不得入签名。
- *  终态任务不计入 —— 它们退场（保留窗结束 / 主进程剪枝）不是「任务变化」，计入会
- *  让已隐藏的行条无端重新弹出；活跃任务进入终态时签名本来就会变化。 */
-export function backgroundRailItemSignature(items: readonly BackgroundRailItem[]): string {
-  return items
-    .filter((item) => isActiveRailItem(item))
-    .map((item) => `${item.key}:${item.kind}:${item.status}`)
-    .sort()
-    .join('|');
-}
-
-/** 活跃判据（终态任务在保留窗口内仍展示，但不计入「运行中」）。 */
-function isActiveRailItem(item: BackgroundRailItem): boolean {
-  return !isTerminalBackgroundTaskStatus(item.status as BackgroundTaskStatus);
 }
 
 export default function BackgroundRailPill({
@@ -345,6 +279,7 @@ export default function BackgroundRailPill({
   separator = false,
   onLocate,
   askReturnCount = 0,
+  askReturnKey = null,
   askReturnDispatching = false,
   onDispatchAskReturn,
   onCancelHostTask,
@@ -354,37 +289,45 @@ export default function BackgroundRailPill({
   const dismiss = useRemoteStore((s) => s.dismissBackgroundRail);
   const showToast = useRemoteStore((s) => s.showToast);
   const [open, setOpen] = useState(false);
-  const [dismissingSig, setDismissingSig] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   // 收帧锚点表：跨渲染保持（源年龄只在前进时重锚，迟到/重复帧不回拨）。
   const clockRef = useRef<BackgroundRailClock | null>(null);
   if (!clockRef.current) clockRef.current = createBackgroundRailClock();
   const clock = clockRef.current;
-  /** 210ms 离场动画的定时器：撤销必须在它落账前取消，否则撤销后仍会隐藏。 */
-  const dismissTimerRef = useRef<number | null>(null);
+  const clockSessionRef = useRef(sessionId);
+  useEffect(() => {
+    if (clockSessionRef.current === sessionId) return;
+    clockSessionRef.current = sessionId;
+    clockRef.current = createBackgroundRailClock();
+    setNow(Date.now());
+  }, [sessionId]);
 
   const allItems = useMemo(
     () => buildBackgroundRailItems(tasks, messages ?? [], now, clock),
     [tasks, messages, now, clock],
   );
   const items = useMemo(() => visibleBackgroundRailItems(allItems, now), [allItems, now]);
-  const activeCount = useMemo(() => items.filter(isActiveRailItem).length, [items]);
+  const activeCount = useMemo(() => items.filter(isActiveBackgroundItem).length, [items]);
   // 计数兜底：**没有任务级台账**的引擎（claude / codex / opencode）仍在报在途 →
   // 出 counts-only 行条（与输入框 placeholder 同一计数源），不可展开（没有内容可展开）。
   // 台账存在时（`tasks !== undefined`）不走这条路：条目为空就是「没有通用后台任务」，
   // 在途计数可能全属专属 rail（dsh workflow / 塔），出了也是重复的死行。
-  const countsTotal = bg ? bg.alive + bg.pending : 0;
-  const countsOnly = tasks === undefined && items.length === 0 && countsTotal > 0;
-  const askCount = Math.max(0, askReturnCount);
-  const hasAskReturn = askCount > 0;
-  // 签名用全量任务（含已退场终态）：退场不是「任务变化」，不得让已隐藏行条复现。
-  const signature = computeBackgroundRailSignature({
-    allItems,
+  const {
+    countsTotal,
     countsOnly,
-    bg,
     askCount,
+    hasAskReturn,
+    signature,
+    active,
+  } = resolveBackgroundRailViewState({
+    allItems,
+    visibleItemCount: items.length,
+    counts: bg,
+    hasTaskLedger: tasks !== undefined,
+    askReturnCount,
+    askReturnKey,
   });
-  const active = items.length > 0 || countsOnly || hasAskReturn;
+  // 签名用全量任务（含已退场终态）：退场不是「任务变化」，不得让已隐藏行条复现。
   const needsTick = items.length > 0 || countsOnly;
 
   useEffect(() => {
@@ -396,40 +339,26 @@ export default function BackgroundRailPill({
   }, [needsTick]);
 
   // 离场态派生自「正在关闭的签名」：任务真变化（新增/状态跃迁）时离场态自动
-  // 失效，行条带新内容原地弹出（与 ShadowGitPill / ChangesStatusPill 同手法）。
-  const dismissing = dismissingSig !== null && dismissingSig === signature;
+  // 失效，行条带新内容原地弹出；落库复核 / 撤销 / 卸载与切会话清理全部
+  // 收口到共享状态机。
+  const { dismissing, handleDismiss, handleUndoDismiss } = useAsyncRailDismiss({
+    signature,
+    resetKey: sessionId,
+    // 点击瞬间同步收起展开态（与旧实现同拍）。
+    onBeforeDismiss: () => setOpen(false),
+    onCommit: (committedKey) => dismiss(sessionId, committedKey),
+    onUndo: () => dismiss(sessionId, ''),
+  });
 
   if (!active) return null;
   if (dismissed === signature) return null;
 
-  const current = items.filter(isActiveRailItem).at(-1) ?? items[items.length - 1];
+  const current = selectPrimaryBackgroundItem(items);
 
   const locate = (messageId: string): void => {
     haptics.impact('light');
     setOpen(false);
     onLocate?.(messageId);
-  };
-
-  const handleDismiss = (): void => {
-    if (dismissing) return;
-    const clickedSig = signature;
-    setDismissingSig(clickedSig);
-    setOpen(false);
-    if (dismissTimerRef.current !== null) window.clearTimeout(dismissTimerRef.current);
-    dismissTimerRef.current = window.setTimeout(() => {
-      dismissTimerRef.current = null;
-      dismiss(sessionId, clickedSig);
-      setDismissingSig(null);
-    }, 210);
-  };
-
-  const handleUndoDismiss = (): void => {
-    if (dismissTimerRef.current !== null) {
-      window.clearTimeout(dismissTimerRef.current);
-      dismissTimerRef.current = null;
-    }
-    dismiss(sessionId, '');
-    setDismissingSig(null);
   };
 
   const expandable = items.length > 0;
@@ -455,35 +384,6 @@ export default function BackgroundRailPill({
     });
   };
 
-  const rowSummary = (
-    <>
-      <RailIconSlot className="text-accent">
-        <Activity size={12} strokeWidth={2} />
-      </RailIconSlot>
-      <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-        {t('bgRailTitle')}
-      </span>
-      {badgeCount > 1 && (
-        <span className="shrink-0 text-[10.5px] font-normal tabular-nums text-ink-faint">
-          ({badgeCount})
-        </span>
-      )}
-      <span className="min-w-0 flex-1 truncate font-medium text-ink">
-        {primaryTitle}
-      </span>
-      {!countsOnly && current?.eventCount != null && (
-        <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
-          {t('bgRailEvents', { n: current.eventCount })}
-        </span>
-      )}
-      {!countsOnly && current?.elapsedMs != null && (
-        <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
-          {fmtDurationShort(current.elapsedMs)}
-        </span>
-      )}
-    </>
-  );
-
   const askReturnBtn = hasAskReturn ? (
     <button
       type="button"
@@ -508,44 +408,41 @@ export default function BackgroundRailPill({
       separator={separator}
       style={{ background: 'transparent' }}
     >
-      {!expandable ? (
-        <RailRow style={{ color: 'var(--ink-faint)' }}>
-          {rowSummary}
-          {askReturnBtn}
-          <RailTrailSpacer />
-        </RailRow>
-      ) : hasAskReturn ? (
-        <RailRow style={{ color: 'var(--ink-faint)' }}>
-          <RailRowButton
-            variant="bare"
-            expanded={open}
-            ariaLabel={open ? t('bgRailCollapse') : t('bgRailExpand')}
-            style={{ color: 'var(--ink-faint)' }}
-            onClick={toggleOpen}
-          >
-            {rowSummary}
-          </RailRowButton>
-          {askReturnBtn}
-          <button
-            type="button"
-            aria-label={open ? t('bgRailCollapse') : t('bgRailExpand')}
-            onClick={toggleOpen}
-            className={`flex h-5 w-5 shrink-0 items-center justify-center ${RAIL_PRESS}`}
-          >
-            <RailChevron expanded={open} />
-          </button>
-        </RailRow>
-      ) : (
-        <RailRowButton
-          expanded={open}
-          ariaLabel={open ? t('bgRailCollapse') : t('bgRailExpand')}
-          style={{ color: 'var(--ink-faint)' }}
-          onClick={toggleOpen}
-        >
-          {rowSummary}
-          <RailChevron expanded={open} />
-        </RailRowButton>
-      )}
+      <RailHeaderRow
+        icon={<Activity size={12} strokeWidth={2} />}
+        iconClassName="text-accent"
+        title={t('bgRailTitle')}
+        badge={
+          badgeCount > 1 && (
+            <span className="shrink-0 text-[10.5px] font-normal tabular-nums text-ink-faint">
+              ({badgeCount})
+            </span>
+          )
+        }
+        summary={primaryTitle}
+        summaryClassName="min-w-0 flex-1 truncate font-medium text-ink"
+        trailing={
+          !countsOnly && (current?.eventCount != null || current?.elapsedMs != null) ? (
+            <>
+              {current.eventCount != null && (
+                <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
+                  {t('bgRailEvents', { n: current.eventCount })}
+                </span>
+              )}
+              {current.elapsedMs != null && (
+                <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
+                  {fmtDurationShort(current.elapsedMs)}
+                </span>
+              )}
+            </>
+          ) : undefined
+        }
+        actions={askReturnBtn}
+        expanded={expandable ? open : undefined}
+        ariaLabel={expandable ? (open ? t('bgRailCollapse') : t('bgRailExpand')) : undefined}
+        onClick={expandable ? toggleOpen : undefined}
+        chevron={expandable ? 'auto' : 'spacer'}
+      />
 
       {/* 原地展开：使用 .collapsible 实现平滑手风琴折叠展开，零视口破坏；
           内嵌滚动容器必须挂 .no-scrollbar（契约 49）：.scroll-quiet 会占 4px 滚动条槽位，
@@ -642,13 +539,7 @@ export default function BackgroundRailPill({
                       style={{ color: 'var(--ink)' }}
                     >
                       {infoBody}
-                      {item.messageId ? (
-                        <RailIconSlot className="text-ink-faint self-center">
-                          <ChevronRight size={12} className="shrink-0" />
-                        </RailIconSlot>
-                      ) : (
-                        <RailTrailSpacer />
-                      )}
+                      {item.messageId ? <RailChevron className="self-center" /> : <RailTrailSpacer />}
                     </button>
                   )}
                 </div>

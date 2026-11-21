@@ -7,7 +7,7 @@ import { Clock } from 'lucide-react';
 import { useT } from '../i18n';
 import { SessionQueueRows } from '../pages/session/SessionQueueRows';
 import type { QueuedMessage } from '../store/remoteStore';
-import { RAIL_TOP_LINE, RailChevron, RailIconSlot, RailRow, RailRowButton } from './RailRow';
+import { RailHeaderRow, RailShell } from './RailRow';
 
 export interface QueueRailPillProps {
   separator?: boolean;
@@ -64,32 +64,22 @@ export function QueueRailPill({
 }: QueueRailPillProps): JSX.Element {
   const t = useT();
   return (
-    <div
+    <RailShell
+      separator={separator}
       className={leaving ? 'rail-row-out' : ''}
-      style={{
-        borderTop: separator ? RAIL_TOP_LINE : undefined,
-        pointerEvents: leaving ? 'none' : undefined,
-      }}
+      style={{ pointerEvents: leaving ? 'none' : undefined }}
     >
-      <RailRow key={queueBump} className="queue-bump">
-        <RailRowButton
-          variant="bare"
+      <div key={queueBump} className="queue-bump">
+        <RailHeaderRow
+          icon={<Clock size={12} />}
+          iconClassName="text-ink-soft"
+          title={t('waitingToSend', { n: shownQueue.length })}
+          summary={!queueExpanded && shownQueue[0] ? shownQueue[0].text : undefined}
+          summaryClassName="min-w-0 max-w-[50%] truncate text-ink-soft"
           expanded={queueExpanded}
           onClick={onToggleExpand}
-        >
-          <RailIconSlot className="text-ink-soft">
-            <Clock size={12} />
-          </RailIconSlot>
-          <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-            {t('waitingToSend', { n: shownQueue.length })}
-          </span>
-          {!queueExpanded && shownQueue[0] && (
-            <span className="min-w-0 max-w-[50%] truncate text-ink-soft">{shownQueue[0].text}</span>
-          )}
-          <span className="min-w-0 flex-1" />
-          <RailChevron expanded={queueExpanded} />
-        </RailRowButton>
-      </RailRow>
+        />
+      </div>
       <div className={`collapsible ${queueExpanded ? 'open' : ''}`}>
         <div>
           <SessionQueueRows
@@ -114,6 +104,6 @@ export function QueueRailPill({
           />
         </div>
       </div>
-    </div>
+    </RailShell>
   );
 }
