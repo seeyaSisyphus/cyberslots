@@ -234,6 +234,23 @@ function promptTextOf(outPayloads: readonly Json[]): string {
   throw new Error(`${ENGINE}: 录制缺少 out turn/start input 正文，无法回放 prompt`);
 }
 
+/**
+ * 录制里钉住的模型 id（`--model-id` 录制时落进 `thread/start.params.model`）。
+ * 回放必须同源补进 `CodexAdapterOptions.modelId`，否则出站 `thread/start` 缺 `model`，
+ * 与录制帧对不上（eval 判失败）。旧录制没有该字段 → 返回 undefined，回放保持原样。
+ * resume 第二段没有 `thread/start`，回退到 `turn/start.params.model`；只接受非空 string。
+ */
+function recordedModelId(outPayloads: readonly Json[]): string | undefined {
+  for (const method of ['thread/start', 'turn/start']) {
+    for (const payload of outPayloads) {
+      if (payload.method !== method) continue;
+      const modelId = asString(asRecord(payload.params)?.model);
+      if (modelId !== undefined) return modelId;
+    }
+  }
+  return undefined;
+}
+
 /** 录制里 thread/start 响应回填的真实 threadId（分流与 turn/start 都依赖它）。 */
 function recordedThreadId(inPayloads: readonly Json[]): string {
   for (const payload of inPayloads) {
@@ -275,6 +292,19 @@ function recordedSteerText(outPayloads: readonly Json[]): string | undefined {
     const first = Array.isArray(input) ? asRecord(input[0]) : undefined;
     const text = asString(first?.text);
     if (text !== undefined) return text;
+  }
+  return undefined;
+}
+
+/**
+ * 从录制 out 的 `turn/steer` 提取请求方消息 id（原样回放，出站帧才能逐字对齐）。
+ * 旧录制里该字段是 `null`（未带消息 id）→ 返回 undefined，回放按「不传」处理。
+ */
+function recordedSteerMessageId(outPayloads: readonly Json[]): string | undefined {
+  for (const payload of outPayloads) {
+    if (payload.method !== 'turn/steer') continue;
+    const messageId = asString(asRecord(payload.params)?.clientUserMessageId);
+    if (messageId !== undefined) return messageId;
   }
   return undefined;
 }
@@ -580,6 +610,8 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
   const outPayloads = procPayloads(frames, 'out');
   if (inPayloads.length === 0) throw new Error(`${scenario}: 录制没有 direction:'in' 的 proc 帧`);
   if (outPayloads.length === 0) throw new Error(`${scenario}: 录制没有 direction:'out' 的 proc 帧`);
+  // 录制钉了模型就同源回放（旧录制没有 model → undefined，握手/回合帧与从前完全一致）。
+  const modelIdFromRecording = recordedModelId(outPayloads);
   // compact 连第一段一起回放：prompt 正文取自第一段的 turn/start（第二段只有
   // `thread/compact/start`，没有 turn/start）。
   const promptText =
@@ -600,6 +632,7 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
       cwd,
       cliEntry: cli.cliEntry,
       permissionMode: 'default',
+      ...(modelIdFromRecording ? { modelId: modelIdFromRecording } : {}),
       ...(scenario === 'resume' ? { resumeThreadId: threadId } : {}),
       // 回放不应被墙钟看门狗干扰（帧全部瞬间到达；看门狗只测真实静默）。
       turnTimeoutMin: 0,
@@ -618,6 +651,7 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
   const controller: ControllerState = { answered: 0, cancelled: false };
   let steerSent = false;
   const steerText = recordedSteerText(outPayloads);
+  const steerMessageId = recordedSteerMessageId(outPayloads);
   const questionAnswers = recordedQuestionAnswers(outPayloads);
   let questionIndex = 0;
   const approvalDecision = recordedApprovalDecision(outPayloads);
@@ -639,7 +673,7 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
       (event.type === 'thinking.delta' || event.type === 'text.delta')
     ) {
       steerSent = true;
-      void driver.steer(steerText ?? '').catch(() => undefined);
+      void driver.steer(steerText ?? '', undefined, steerMessageId).catch(() => undefined);
       return;
     }
     // cancel 场景：首条思考/正文增量到达后触发真实停止（适配器发 turn/interrupt）。
@@ -1142,15 +1176,33 @@ function summarizeWire(data: ScenarioData, requests: readonly Json[]): Json {
   };
 }
 
-/** 把 `system.notice` 事件统一提前（与 expected 比对前的稳定化；位置不是语义不变量）。 */
+/**
+ * 把 `system.notice` 统一提前（与 expected 比对前的稳定化；位置不是语义不变量）。
+ * `events` 按事件对象的 `type` 判定，`eventTypes`（类型名序列）按字符串判定；两字段独立处理，
+ * 缺任一不报错。只搬 notice，条数、重复项、内容与其余元素的相对顺序都保持不变。
+ */
 function canonicalizeNoticeOrder(value: unknown): Json {
   if (typeof value !== 'object' || value === null) return value as Json;
   const record = value as Json;
+  const noticeFirst = <T>(items: readonly T[], isNotice: (item: T) => boolean): T[] => [
+    ...items.filter(isNotice),
+    ...items.filter((item) => !isNotice(item)),
+  ];
   const events = Array.isArray(record.events) ? (record.events as Json[]) : undefined;
-  if (events === undefined) return record;
-  const isNotice = (event: unknown): boolean =>
-    typeof event === 'object' && event !== null && (event as { type?: unknown }).type === 'system.notice';
-  return { ...record, events: [...events.filter(isNotice), ...events.filter((event) => !isNotice(event))] };
+  const eventTypes = Array.isArray(record.eventTypes) ? (record.eventTypes as unknown[]) : undefined;
+  if (events === undefined && eventTypes === undefined) return record;
+  const canonical: Json = { ...record };
+  if (events !== undefined) {
+    canonical.events = noticeFirst(
+      events,
+      (event) =>
+        typeof event === 'object' && event !== null && (event as { type?: unknown }).type === 'system.notice',
+    );
+  }
+  if (eventTypes !== undefined) {
+    canonical.eventTypes = noticeFirst(eventTypes, (type) => type === 'system.notice');
+  }
+  return canonical;
 }
 
 function summarizeRun(

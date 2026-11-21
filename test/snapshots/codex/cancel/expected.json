@@ -2,10 +2,10 @@
   "eventTypes": [
     "session.status",
     "background.status",
-    "system.notice",
     "models.update",
     "modes.update",
     "turn.started",
+    "system.notice",
     "thinking.delta",
     "turn.ended"
   ],
@@ -18,10 +18,7 @@
       "type": "background.status"
     },
     {
-      "type": "system.notice"
-    },
-    {
-      "current": "",
+      "current": "wb/g:deepseek-flash",
       "type": "models.update"
     },
     {
@@ -40,9 +37,6 @@
     {
       "status": "running",
       "type": "session.status"
-    },
-    {
-      "type": "system.notice"
     },
     {
       "type": "system.notice"
@@ -69,14 +63,6 @@
       "turnId": -1
     },
     {
-      "kind": "system",
-      "turnId": -1
-    },
-    {
-      "kind": "system",
-      "turnId": -1
-    },
-    {
       "kind": "thinking",
       "streaming": false,
       "text": "<text:length=2>",
@@ -91,14 +77,6 @@
     }
   ],
   "remoteMessages": [
-    {
-      "kind": "system",
-      "turnId": -1
-    },
-    {
-      "kind": "system",
-      "turnId": -1
-    },
     {
       "kind": "system",
       "turnId": -1
@@ -141,6 +119,7 @@
         "params": {
           "approvalPolicy": "on-request",
           "cwd": "<cwd>",
+          "model": "wb/g:deepseek-flash",
           "sandbox": "workspace-write"
         }
       },
@@ -149,12 +128,21 @@
         "method": "turn/start",
         "params": {
           "approvalPolicy": "on-request",
+          "collaborationMode": {
+            "mode": "default",
+            "settings": {
+              "developer_instructions": null,
+              "model": "wb/g:deepseek-flash",
+              "reasoning_effort": null
+            }
+          },
           "input": [
             {
               "text": "<text:length=110>",
               "type": "text"
             }
           ],
+          "model": "wb/g:deepseek-flash",
           "threadId": "<uuid>"
         }
       },
@@ -169,23 +157,23 @@
     ],
     "recorded": {
       "channels": {
-        "proc:in": 19,
+        "proc:in": 18,
         "proc:out": 5
       },
       "in": {
         "account/rateLimits/updated": 1,
-        "configWarning": 1,
         "item/completed": 1,
         "item/reasoning/summaryPartAdded": 1,
         "item/reasoning/summaryTextDelta": 1,
         "item/started": 2,
         "remoteControl/status/changed": 1,
         "result": 4,
+        "thread/settings/updated": 1,
         "thread/started": 1,
         "thread/status/changed": 2,
         "turn/completed": 1,
         "turn/started": 1,
-        "warning": 2
+        "warning": 1
       },
       "out": {
         "initialize": 1,
@@ -194,10 +182,10 @@
         "turn/interrupt": 1,
         "turn/start": 1
       },
-      "total": 24
+      "total": 23
     },
     "replayed": {
-      "frames": 19,
+      "frames": 18,
       "unmatched": []
     }
   }

@@ -912,17 +912,27 @@ export function promote({
 
     try {
       const archived = [];
-      for (const scenario of scenarios) {
+      // 归档必须枚举 live 下全部真实场景，而不是只枚举候选：旧版本里 candidate 之外
+      // 的场景若留在 live，会与新版本混住（coverage unregisteredDrift）且证据丢失。
+      // 例外：与本次晋级同版本、又不在候选内的场景是新录的额外证据（capability-probe
+      // 等 extra 辅助夹具），不是旧版残留 —— 留在 live，不归档也不删除；旧版本 extras
+      // 仍按上述规则归档。
+      for (const scenario of listEvidenceScenarios(liveRoot, engine)) {
         const liveDir = join(liveRoot, engine, scenario);
         const liveExists = existsSync(liveDir);
-        liveTouched.push({ scenario, liveDir, existed: liveExists });
-        if (!liveExists) continue;
+        if (!liveExists) {
+          liveTouched.push({ scenario, liveDir, existed: false });
+          continue;
+        }
+        const meta = readScenarioMeta(liveDir);
+        const oldVersion = meta?.engineVersion ?? 'unknown';
+        if (!promotedSet.has(scenario) && oldVersion === version) continue;
+
+        liveTouched.push({ scenario, liveDir, existed: true });
         const backupLive = join(liveBackupDir, scenario);
         mkdirSync(dirname(backupLive), { recursive: true });
         cpSync(liveDir, backupLive, { recursive: true });
 
-        const meta = readScenarioMeta(liveDir);
-        const oldVersion = meta?.engineVersion ?? 'unknown';
         const target = join(archive, engine, oldVersion, scenario);
         const archiveExisted = existsSync(target);
         const backupArchive = join(archiveBackupDir, oldVersion, scenario);
@@ -988,6 +998,7 @@ export function promote({
       };
       const appended = appendLedger(entry, ledgerPath);
       const archivedVersions = new Set(archived.map((item) => item.version));
+      const archivedScenarioSet = new Set(archived.map((item) => item.scenario));
       let superseded = false;
       const entries = appended.entries.map((item) => {
         if (
@@ -995,7 +1006,7 @@ export function promote({
           item.version !== version &&
           archivedVersions.has(item.version) &&
           (item.evidenceStatus ?? 'live') === 'live' &&
-          item.scenarios.every((scenario) => promotedSet.has(scenario))
+          item.scenarios.every((scenario) => archivedScenarioSet.has(scenario))
         ) {
           superseded = true;
           return { ...item, evidenceStatus: 'superseded' };
@@ -1382,6 +1393,163 @@ export function runSelftest() {
     assert(readLedger(ledgerPath).entries[0].evidenceStatus === 'superseded', '归档旧版本必须转 superseded');
     assert(readLedger(ledgerPath).entries[1].engineVersionSource === 'probe', '晋级条目必须是 probe');
     assert(readLedger(ledgerPath).entries[1].evidenceStatus === 'live', '新版本必须是唯一 live');
+
+    // 回归：live 里存在 candidate 之外的旧场景时，必须一并归档（按各自旧版本入档），
+    // 不能因为只遍历候选而把它留在 live 造成新旧版本混住、证据丢失。
+    const strayDir = join(temp, 'stray-live');
+    const strayLive = join(strayDir, 'live');
+    const strayCand = join(strayDir, 'cand');
+    const strayArch = join(strayDir, 'arch');
+    const strayLedger = join(strayDir, 'ledger.json');
+    writeFixture(strayLive, 'demo', 'turn', { version: '1.0.0', provenance: 'probe', source: 'recorded' });
+    writeFixture(strayLive, 'demo', 'legacy-only', { version: '0.9.0', provenance: 'probe', source: 'recorded' });
+    writeFixture(strayCand, 'demo', 'turn', {
+      version: '2.0.0',
+      provenance: 'probe',
+      source: 'recorded',
+      recordedAt: '2026-11-16T08:00:00.000Z',
+    });
+    writeLedger({ version: 1, entries: [
+      {
+        engine: 'demo',
+        version: '1.0.0',
+        scenarios: ['turn'],
+        evidenceSha256: evidenceSha256('demo', ['turn'], strayLive),
+        engineVersionSource: 'probe',
+        evidenceStatus: 'live',
+      },
+      {
+        engine: 'demo',
+        version: '0.9.0',
+        scenarios: ['legacy-only'],
+        evidenceSha256: evidenceSha256('demo', ['legacy-only'], strayLive),
+        engineVersionSource: 'probe',
+        evidenceStatus: 'live',
+      },
+    ] }, strayLedger);
+
+    const strayPromoted = promote({
+      candidateRoot: strayCand,
+      liveRoot: strayLive,
+      archiveRoot: strayArch,
+      engine: 'demo',
+      verdict: {
+        blocking: [],
+        engineVersionSource: 'probe',
+        evaluation: makeEvalForSelftest(strayCand, 'demo', ['turn']),
+      },
+      stageExpected: stageStub,
+      ledgerPath: strayLedger,
+    });
+    assert(
+      listEvidenceScenarios(strayLive, 'demo').join(',') === 'turn',
+      'candidate 之外的旧 live 场景必须从 live 移除',
+    );
+    assert(
+      readFileSync(join(strayLive, 'demo', 'turn', 'snapshot.json'), 'utf8').includes('"2.0.0"'),
+      'candidate 必须正常写入 live',
+    );
+    assert(
+      existsSync(join(strayArch, 'demo', '1.0.0', 'turn', 'wire.jsonl')),
+      '候选同名的旧 live 场景必须归档到旧版本目录',
+    );
+    assert(
+      existsSync(join(strayArch, 'demo', '0.9.0', 'legacy-only', 'wire.jsonl')),
+      'candidate 之外的旧 live 场景必须完整归档到其真实版本目录',
+    );
+    assert(
+      strayPromoted.archived.some((item) => item.scenario === 'legacy-only' && item.version === '0.9.0'),
+      'archived 返回值必须包含 candidate 之外的旧场景',
+    );
+    const strayEntries = readLedger(strayLedger).entries;
+    assert(
+      strayEntries.filter((item) => item.evidenceStatus === 'live').map((item) => item.version).join(',') === '2.0.0',
+      '台账必须只有 candidate 版本是 live，旧版本不得残留 live 条目（台账撕裂）',
+    );
+    assert(
+      strayEntries.find((item) => item.version === '1.0.0')?.evidenceStatus === 'superseded' &&
+        strayEntries.find((item) => item.version === '0.9.0')?.evidenceStatus === 'superseded',
+      '已归档旧版本的台账条目必须转 superseded',
+    );
+
+    // 回归：与本次晋级同版本、但不在候选内的 live 辅助场景是新录的额外证据，
+    // 必须留在 live；旧版本 extras 仍归档；候选场景即使同版本也照常归档再写回。
+    const extraDir = join(temp, 'extra-scope');
+    const extraLive = join(extraDir, 'live');
+    const extraCand = join(extraDir, 'cand');
+    const extraArch = join(extraDir, 'arch');
+    const extraLedger = join(extraDir, 'ledger.json');
+    writeFixture(extraLive, 'demo', 'turn', { version: '2.0.0', provenance: 'probe', source: 'recorded' });
+    writeFixture(extraLive, 'demo', 'extra', { version: '2.0.0', provenance: 'probe', source: 'recorded' });
+    writeFixture(extraLive, 'demo', 'legacy', { version: '1.0.0', provenance: 'probe', source: 'recorded' });
+    writeFixture(extraCand, 'demo', 'turn', {
+      version: '2.0.0',
+      provenance: 'probe',
+      source: 'recorded',
+      recordedAt: '2026-11-17T08:00:00.000Z',
+    });
+    writeLedger({ version: 1, entries: [{
+      engine: 'demo',
+      version: '1.0.0',
+      scenarios: ['legacy'],
+      evidenceSha256: evidenceSha256('demo', ['legacy'], extraLive),
+      engineVersionSource: 'probe',
+      evidenceStatus: 'live',
+    }] }, extraLedger);
+
+    const extraPromoted = promote({
+      candidateRoot: extraCand,
+      liveRoot: extraLive,
+      archiveRoot: extraArch,
+      engine: 'demo',
+      verdict: {
+        blocking: [],
+        engineVersionSource: 'probe',
+        evaluation: makeEvalForSelftest(extraCand, 'demo', ['turn']),
+      },
+      stageExpected: stageStub,
+      ledgerPath: extraLedger,
+    });
+    assert(
+      existsSync(join(extraLive, 'demo', 'extra', 'wire.jsonl')),
+      '同版本且不在候选内的 live 辅助场景必须保留在 live',
+    );
+    assert(
+      !existsSync(join(extraArch, 'demo', '2.0.0', 'extra')),
+      '同版本 live 辅助场景不得被归档',
+    );
+    assert(
+      listEvidenceScenarios(extraLive, 'demo').join(',') === 'extra,turn',
+      '晋级后 live 只应保留辅助场景与候选场景',
+    );
+    assert(
+      readFileSync(join(extraLive, 'demo', 'turn', 'snapshot.json'), 'utf8').includes('"2.0.0"') &&
+        readFileSync(join(extraLive, 'demo', 'turn', 'expected.json'), 'utf8') === '{"ok":true}\n',
+      'candidate 必须写入 live 并采用 staging 重算的 expected.json',
+    );
+    assert(
+      existsSync(join(extraArch, 'demo', '2.0.0', 'turn', 'wire.jsonl')),
+      '候选场景即使与本次晋级同版本也必须照常归档旧三件套',
+    );
+    assert(
+      existsSync(join(extraArch, 'demo', '1.0.0', 'legacy', 'wire.jsonl')),
+      '旧版本 extra 场景仍必须归档',
+    );
+    assert(
+      !extraPromoted.archived.some((item) => item.scenario === 'extra') &&
+        extraPromoted.archived.some((item) => item.scenario === 'legacy' && item.version === '1.0.0') &&
+        extraPromoted.archived.some((item) => item.scenario === 'turn' && item.version === '2.0.0'),
+      'archived 返回值必须只含 legacy 与同名候选场景，不含同版本辅助场景',
+    );
+    const extraLiveEntries = readLedger(extraLedger).entries.filter(
+      (item) => item.engine === 'demo' && (item.evidenceStatus ?? 'live') === 'live',
+    );
+    assert(
+      extraLiveEntries.length === 1 &&
+        extraLiveEntries[0].version === '2.0.0' &&
+        extraLiveEntries[0].scenarios.join(',') === 'turn',
+      'live 台账只允许包含本次候选场景（辅助场景不写台账）',
+    );
 
     // 幂等：同一批再 append 不新增条目。
     const ledgerBefore = readLedger(ledgerPath);

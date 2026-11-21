@@ -67,6 +67,9 @@ function normalizeDynamic(text) {
     // 会话/消息 id 每次录制都不同（opencode 的 `/api/session/<id>/...` 尤其明显），
     // 必须归一，否则「同版本重录」永远被判成结构化差异。
     .replace(/\/api\/session\/[^/?#]+/g, '/api/session/<session>')
+    // 提问答案的 key 是每次交互生成的 `<q:hash>`：必须归一，否则同版本重录会把
+    // `answers` 的动态键当成结构增删（实测 question run1/run3 structural=6）。
+    .replace(/<q:[0-9a-f]+>/gi, '<q:id>')
     .replace(/\b(?:ses|msg|call|evt|run|child)_[A-Za-z0-9]{4,}\b/g, '<id>')
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>');
 }
@@ -148,7 +151,7 @@ function flatten(shape, path, out) {
   entry.add(shape.kind);
   out.set(path, entry);
   if (shape.kind === 'object') {
-    for (const [key, child] of shape.fields) flatten(child, `${path}.${key}`, out);
+    for (const [key, child] of shape.fields) flatten(child, `${path}.${normalizeDynamic(key)}`, out);
   } else if (shape.kind === 'array') {
     for (const [key, child] of shape.items) flatten(child, `${path}[]${key === '[]' ? '' : `.${key}`}`, out);
   }
@@ -336,7 +339,7 @@ function collectScalarValues(value, path, out, seen) {
     if (seen.has(value)) return;
     const nextSeen = new Set(seen).add(value);
     for (const [key, child] of Object.entries(value)) {
-      collectScalarValues(child, `${path}.${key}`, out, nextSeen);
+      collectScalarValues(child, `${path}.${normalizeDynamic(key)}`, out, nextSeen);
     }
     return;
   }
@@ -876,6 +879,20 @@ export function classify(report) {
   return report?.byteIdentical === false ? 'REVIEW' : 'CLEAN';
 }
 
+/** 结构路径噪声过滤：只作用于结构（不是整帧），空表原样返回。 */
+function filterStructurePaths(structure, noisePaths) {
+  if (noisePaths.length === 0) return structure;
+  const filtered = new Map();
+  for (const [label, paths] of structure) {
+    const kept = new Map();
+    for (const [path, kinds] of paths) {
+      if (!noisePaths.some((pattern) => pattern.test(path))) kept.set(path, kinds);
+    }
+    filtered.set(label, kept);
+  }
+  return filtered;
+}
+
 export function buildReport(oldInput, newInput, options = {}) {
   const oldPath = resolveWire(oldInput);
   const newPath = resolveWire(newInput);
@@ -883,6 +900,9 @@ export function buildReport(oldInput, newInput, options = {}) {
   const newBytes = readFileSync(newPath);
   const ignoreChannels = new Set(options.ignoreChannels ?? []);
   const noiseLabels = (options.noiseLabels ?? []).map((pattern) =>
+    pattern instanceof RegExp ? pattern : new RegExp(String(pattern)),
+  );
+  const noisePaths = (options.noisePaths ?? []).map((pattern) =>
     pattern instanceof RegExp ? pattern : new RegExp(String(pattern)),
   );
   const filter = (wire) => {
@@ -898,8 +918,8 @@ export function buildReport(oldInput, newInput, options = {}) {
   };
   const oldWire = filter(readWireFrames(oldPath));
   const newWire = filter(readWireFrames(newPath));
-  const oldStructure = buildStructure(oldWire.frames);
-  const newStructure = buildStructure(newWire.frames);
+  const oldStructure = filterStructurePaths(buildStructure(oldWire.frames), noisePaths);
+  const newStructure = filterStructurePaths(buildStructure(newWire.frames), noisePaths);
   const frames = diffStructures(oldStructure, newStructure);
   const valueOnly = countValueChanges(
     oldStructure,
@@ -1046,6 +1066,58 @@ export function runSelftest() {
     );
     assertSelftest(multi.summary.structural > 0, '同一叶子搬到多处不得把新增分支抵扣成 0');
     assertSelftest(multi.verdict === 'BLOCKING', `新增分支应 BLOCKING，实际 ${multi.verdict}`);
+
+    // question 答案的 key 每次交互都是新的 `<q:hash>`：归一后不得再制造结构增删，
+    // 但整个 out result 帧仍要参与比较（键内新增字段必须照常阻断）。
+    const answers = (qid, extra = {}) => ({
+      channel: 'rpc',
+      direction: 'out',
+      payload: {
+        id: 0,
+        result: { answers: { [qid]: { answers: ['yes'], ...extra } } },
+      },
+    });
+    const questionKeys = buildReport(
+      make([answers('<q:a757c998bd5d>')]),
+      make([answers('<q:fec0d3393027>')]),
+    );
+    assertSelftest(questionKeys.summary.structural === 0, 'question answers 动态键必须归一到同一结构路径');
+    assertSelftest(questionKeys.verdict !== 'BLOCKING', `q 键归一后不得 BLOCKING，实际 ${questionKeys.verdict}`);
+    const questionExtra = buildReport(
+      make([answers('<q:a757c998bd5d>')]),
+      make([answers('<q:fec0d3393027>', { extra: true })]),
+    );
+    assertSelftest(questionExtra.summary.structural > 0, 'answers 帧不得被整体忽略：键内新增字段仍须结构阻断');
+    assertSelftest(questionExtra.verdict === 'BLOCKING', `answers 键内新增字段应 BLOCKING，实际 ${questionExtra.verdict}`);
+
+    // noisePaths 只过滤目标路径（item.summary 及其 [] 叶子），邻近/同名前缀字段照常阻断。
+    const codexItem = (summary, extra = {}) => ({
+      channel: 'proc',
+      direction: 'in',
+      payload: {
+        method: 'item/completed',
+        params: { item: { type: 'reasoning', summary, content: [], ...extra } },
+      },
+    });
+    const summaryNoise = { noisePaths: [/^\$\.params\.item\.summary(?:\[\].*)?$/] };
+    const summaryOnly = buildReport(make([codexItem([])]), make([codexItem(['x'])]), summaryNoise);
+    assertSelftest(summaryOnly.summary.structural === 0, 'noisePaths 必须过滤 item.summary 的 [] 叶子结构变化');
+    const summaryNeighbor = buildReport(
+      make([codexItem([], { summaryNote: 'a' })]),
+      make([codexItem(['x'])]),
+      summaryNoise,
+    );
+    assertSelftest(summaryNeighbor.summary.structural > 0, 'noisePaths 必须锚定：邻近字段增删仍须计入结构');
+    assertSelftest(summaryNeighbor.verdict === 'BLOCKING', `邻近字段删除应 BLOCKING，实际 ${summaryNeighbor.verdict}`);
+    const summaryObjectChild = buildReport(
+      make([codexItem([], { summary: { text: 'a' } })]),
+      make([codexItem(['x'])]),
+      summaryNoise,
+    );
+    assertSelftest(summaryObjectChild.summary.structural > 0, 'noisePaths 只允许 [] 叶子：summary 对象子路径仍须阻断');
+    const summaryDefault = buildReport(make([codexItem([])]), make([codexItem(['x'])]));
+    assertSelftest(summaryDefault.summary.structural > 0, '默认未传 noisePaths 时 item.summary 结构变化仍须阻断');
+    assertSelftest(summaryDefault.verdict === 'BLOCKING', `默认选项下 summary 结构变化应 BLOCKING，实际 ${summaryDefault.verdict}`);
 
     const identical = buildReport(make([select(['A'])]), make([select(['A'])]));
     assertSelftest(identical.verdict === 'CLEAN', `逐字节一致应 CLEAN，实际 ${identical.verdict}`);

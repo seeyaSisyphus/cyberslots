@@ -1,10 +1,10 @@
 {
   "description": "codex skill-prompt: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "0.169.0",
+  "engineVersion": "0.171.0",
   "protocolGen": "codex.appserver.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-11-19T06:17:58.299Z",
+  "recordedAt": "2026-11-20T03:27:06.096Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "codex.appServer",
   "driverType": "adapter",
@@ -14,5 +14,6 @@
   "isolation": {
     "home": "real",
     "cwd": "temp"
-  }
+  },
+  "modelId": "wb/g:deepseek-flash"
 }

@@ -38,7 +38,6 @@ import {
   candidateInputSha256,
   diffOptionsFor,
   evaluateCandidate,
-  recomputeStagedExpected,
 } from './engine-candidate-eval.mjs';
 import {
   DEFAULT_CERTIFICATION_PATH,
@@ -946,24 +945,12 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
       );
     }
 
-    // 始终从候选 wire 在隔离 staging 重算 expected.json（忽略候选目录可能残留的任何 expected.json）。
-    const stageFn = io.stageExpected ?? recomputeStagedExpected;
-    stageFn({
-      engine,
-      scenarios: names,
-      stagedRoot: viewRoot,
-      testFiles: io.testFiles,
-      timeoutSec: args.timeoutSec,
-      spawn: io.evalSpawnSync,
-    });
-    for (const s of names) {
-      if (!existsSync(join(viewRoot, engine, s, 'expected.json'))) {
-        throw new Error(`staging 期望重算完成后仍缺少 ${engine}/${s}/expected.json`);
-      }
-    }
+    // expected.json 的重算、三元 sha 校验与落盘全部交给唯一写口 promote()：它会在自己的
+    // 隔离 staging 根强制重算一遍。外层再预重算并预传 sha 会引入两次 expected 的非确定性
+    // （codex 0.171.0 实测两跑字节不同，必然报「verdict.evidenceSha256 与候选证据不一致」）
+    // 并重复消耗候选；因此这里不预重算、不预传 verdict.evidenceSha256，让 promote 现场
+    // 算出的 sha 成为唯一口径。promote 成功返回即证明 staging 重算与校验已完成。
     const stagedExpected = true;
-
-    const sha = (io.evidenceSha256 ?? evidenceSha256)(engine, names, viewRoot);
     const anomalyEntry =
       acceptReason === undefined
         ? undefined
@@ -981,7 +968,6 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
       engine,
       verdict: {
         blocking,
-        evidenceSha256: sha,
         engineVersionSource: 'probe',
         evaluation: report.evaluation,
         ...(reviewReason === undefined ? {} : { reviewReason }),
@@ -1007,7 +993,7 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
       version,
       models: [...modelSet],
       scenarios: names,
-      evidenceSha256: result?.entry?.evidenceSha256 ?? sha,
+      evidenceSha256: result?.entry?.evidenceSha256 ?? null,
       archived: result?.archived ?? archived,
       rollbackCompatible: result?.rollbackCompatible ?? result?.entry?.rollbackCompatible ?? 'unknown',
       rollbackCheck: result?.rollbackCheck ?? null,
@@ -2626,6 +2612,35 @@ function selftest() {
       return { stagedRoot, scenarios: stScenarios.map((s) => ({ scenario: s, passed: 1 })) };
     };
 
+    // 模拟真实 promote 的强制 staging：只复制 {wire,snapshot} → 调 stageExpected 重算
+    // expected.json → 现场算三元 sha。自检口径是「doctor 不预算，promote 仍必须算」。
+    const stagePromoteCandidate = (input) => {
+      const promoteScenarios = readdirSync(join(input.candidateRoot, input.engine), { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort();
+      const stagedRoot = mkdtempSync(join(tmpdir(), 'cs-doctor-selftest-promote-stage-'));
+      try {
+        for (const scenario of promoteScenarios) {
+          const target = join(stagedRoot, input.engine, scenario);
+          mkdirSync(target, { recursive: true });
+          for (const file of ['wire.jsonl', 'snapshot.json']) {
+            cpSync(join(input.candidateRoot, input.engine, scenario, file), join(target, file));
+          }
+        }
+        input.stageExpected({ engine: input.engine, scenarios: promoteScenarios, stagedRoot });
+        for (const scenario of promoteScenarios) {
+          assert(
+            existsSync(join(stagedRoot, input.engine, scenario, 'expected.json')),
+            'promote staging 重算后仍缺少 expected.json',
+          );
+        }
+        return evidenceSha256(input.engine, promoteScenarios, stagedRoot);
+      } finally {
+        rmSync(stagedRoot, { recursive: true, force: true });
+      }
+    };
+
     const promoteReport = runDoctor(
       {
         engine: 'kimi',
@@ -2797,8 +2812,12 @@ function selftest() {
     );
     assert(diffCalls === 1 && diffAuto2.scenarios[0].varianceCacheHit === true, '命中方差缓存应跳过重复录制');
 
-    // 录缺 expected.json 时，--promote --write 自动经 staging 重算 expected.json 并调 promote()（不碰基线根）。
-    let stagedCalled = false;
+    // --promote --write：expected.json 的重算与三元 sha 必须由唯一写口 promote() 在它自己的
+    // staging 里完成。doctor 外层不得预算、不得预传 sha —— 否则两次重算的非确定性会让
+    // 「verdict.evidenceSha256 与候选证据不一致」成为必现故障（codex 0.171.0 事故）。
+    let stageCalls = 0;
+    let stageCallsBeforePromote;
+    let shaComputedInPromote;
     let promoteCall;
     const writeReport = runDoctor(
       {
@@ -2814,15 +2833,17 @@ function selftest() {
         snapshotsRoot: baselineRoot,
         evaluate: passEval,
         stageExpected: (input) => {
-          stagedCalled = true;
+          stageCalls += 1;
           return fakeStage(input);
         },
         evalSpawnSync: fakeEvalSpawn,
         log: () => {},
         promote: (input) => {
           promoteCall = input;
+          stageCallsBeforePromote = stageCalls;
+          shaComputedInPromote = stagePromoteCandidate(input);
           return {
-            entry: { evidenceSha256: input.verdict.evidenceSha256 },
+            entry: { evidenceSha256: shaComputedInPromote },
             ledger: { entries: [{}] },
             archived: [],
             certificationUpdated: true,
@@ -2832,17 +2853,27 @@ function selftest() {
         },
       },
     );
-    assert(stagedCalled === true, '--promote --write 缺少 expected.json 时必须自动在 staging 重算');
-    assert(writeReport.promotion?.stagedExpected === true, '报告必须记录 stagedExpected=true');
+    assert(stageCallsBeforePromote === 0, 'doctor 外层不得预重算 expected.json（唯一重算点在 promote）');
+    assert(stageCalls === 1, 'promote 必须调用 stageExpected 且只重算一次');
+    assert(writeReport.promotion?.stagedExpected === true, '报告必须记录 stagedExpected=true（promote 成功即证明已重算）');
     assert(promoteCall !== undefined, '--promote --write 必须调用 promote()');
     assert(promoteCall.verdict.blocking.length === 0, 'verdict.blocking 必须为空');
     assert(promoteCall.verdict.engineVersionSource === 'probe', 'verdict 来源必须是 probe');
-    assert(/^[0-9a-f]{64}$/.test(promoteCall.verdict.evidenceSha256), 'verdict 必须带三件套 sha');
+    assert(
+      promoteCall.verdict.evidenceSha256 === undefined,
+      'doctor 不得预传 verdict.evidenceSha256（必须由 promote 现场重算）',
+    );
+    assert(
+      writeReport.promotion?.evidenceSha256 === shaComputedInPromote,
+      'promotion.evidenceSha256 必须取 promote 返回的 entry.evidenceSha256',
+    );
     assert(promoteCall.liveRoot === baselineRoot, 'promote 的 liveRoot 传错');
     assert(writeReport.promotion?.written === true, '--promote --write 后 written 必须为 true');
 
-    // 即使候选目录事先带有 expected.json，--promote --write 仍必须在 staging 重新计算 expected.json（不信任预置 expected）。
-    let prebakedStageCalled = false;
+    // 即使候选目录事先带有 expected.json，promote 仍必须在 staging 重新计算 expected.json
+    // （不信任预置 expected）；doctor 同样不得替它预算。
+    let prebakedStageCalls = 0;
+    let prebakedStageBeforePromote;
     const prebakedSpawn = (cmd, argv) => {
       const out = probeSpawn(cmd, argv);
       const output = argv[argv.indexOf('--output') + 1];
@@ -2863,21 +2894,28 @@ function selftest() {
         snapshotsRoot: baselineRoot,
         evaluate: passEval,
         stageExpected: (input) => {
-          prebakedStageCalled = true;
+          prebakedStageCalls += 1;
           return fakeStage(input);
         },
         log: () => {},
-        promote: (input) => ({
-          entry: { evidenceSha256: input.verdict.evidenceSha256 },
-          ledger: { entries: [{}] },
-          archived: [],
-          certificationUpdated: true,
-          manifestLine: `  kimi: ['2.0.0'],`,
-          nextSteps: [],
-        }),
+        promote: (input) => {
+          prebakedStageBeforePromote = prebakedStageCalls;
+          return {
+            entry: { evidenceSha256: stagePromoteCandidate(input) },
+            ledger: { entries: [{}] },
+            archived: [],
+            certificationUpdated: true,
+            manifestLine: `  kimi: ['2.0.0'],`,
+            nextSteps: [],
+          };
+        },
       },
     );
-    assert(prebakedStageCalled === true && prebakedReport.promotion?.stagedExpected === true, '候选已有 expected.json 时仍必须在 staging 重算');
+    assert(prebakedStageBeforePromote === 0, '候选已有 expected.json 时 doctor 也不得预重算');
+    assert(
+      prebakedStageCalls === 1 && prebakedReport.promotion?.stagedExpected === true,
+      '候选已有 expected.json 时 promote 仍必须在 staging 重算',
+    );
 
     // REVIEW 评估没有 --accept-review 时必须拒绝；提供 --accept-review 才放行。
     const reviewEval = (evalArgs, evalIo) => passEval(evalArgs, evalIo, 'REVIEW');
@@ -2922,6 +2960,10 @@ function selftest() {
       },
     );
     assert(reviewOk.promotion?.written === true && reviewPromoteCall?.verdict.reviewReason === '已逐条确认仅时间戳/动态文案差异', '提供 --accept-review 时必须放行并传递审阅理由');
+    assert(
+      reviewOk.promotion?.evidenceSha256 === null,
+      'promote 未返回 entry.evidenceSha256 时 promotion.evidenceSha256 必须为 null（不得回退引用已删除的预算 sha）',
+    );
 
     // 结构变化未审阅时：dry-run 必须列出 blocking，--write 必须拒绝，
     // 带 --accept-structural-change 才放行且理由进 anomalies（防「重录一次就把漂移烤成真值」）。

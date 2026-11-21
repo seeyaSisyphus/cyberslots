@@ -1,0 +1,295 @@
+{
+  "eventTypes": [
+    "session.status",
+    "background.status",
+    "system.notice",
+    "models.update",
+    "modes.update",
+    "turn.started",
+    "text.delta",
+    "usage.update",
+    "turn.ended",
+    "tool.upsert"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "type": "background.status"
+    },
+    {
+      "type": "system.notice"
+    },
+    {
+      "type": "system.notice"
+    },
+    {
+      "current": "",
+      "type": "models.update"
+    },
+    {
+      "current": "default",
+      "planMode": false,
+      "type": "modes.update"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "type": "system.notice"
+    },
+    {
+      "text": "<text:length=1><text:length=3><text:length=5><text:length=3><text:length=2>",
+      "turnId": 1,
+      "type": "text.delta"
+    },
+    {
+      "size": 950000,
+      "type": "usage.update",
+      "used": 13238
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 1,
+        "cachedInputTokens": 3200,
+        "contextMax": 950000,
+        "contextUsed": 13238,
+        "inputTokens": 13232,
+        "outputTokens": 6,
+        "totalTokens": 13238
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 2,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "in_progress",
+      "toolKind": "compact",
+      "turnId": 2,
+      "type": "tool.upsert"
+    },
+    {
+      "size": 950000,
+      "type": "usage.update",
+      "used": 13238
+    },
+    {
+      "size": 950000,
+      "type": "usage.update",
+      "used": 8843
+    },
+    {
+      "size": 950000,
+      "type": "usage.update",
+      "used": 8382
+    },
+    {
+      "status": "completed",
+      "toolKind": "compact",
+      "turnId": 2,
+      "type": "tool.upsert"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "background",
+      "turnId": 2,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 3,
+        "cachedInputTokens": 3712,
+        "contextMax": 950000,
+        "contextUsed": 13238,
+        "inputTokens": 8507,
+        "outputTokens": 336,
+        "totalTokens": 8843
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=1><text:length=3><text:length=5><text:length=3><text:length=2>",
+      "turnId": 1
+    },
+    {
+      "backgroundPending": false,
+      "engine": "codex",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 1,
+        "cachedInputTokens": 3200,
+        "contextMax": 950000,
+        "contextUsed": 13238,
+        "inputTokens": 13232,
+        "outputTokens": 6,
+        "totalTokens": 13238
+      }
+    },
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "compact",
+      "turnId": 2
+    }
+  ],
+  "remoteMessages": [
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=1><text:length=3><text:length=5><text:length=3><text:length=2>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    },
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "compact",
+      "turnId": 2
+    }
+  ],
+  "scenario": "compact",
+  "wire": {
+    "outbound": [
+      {
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "capabilities": {
+            "experimentalApi": true
+          },
+          "clientInfo": {
+            "name": "cyberslots",
+            "title": "CyberSlots",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "method": "initialized"
+      },
+      {
+        "id": 2,
+        "method": "thread/start",
+        "params": {
+          "approvalPolicy": "on-request",
+          "cwd": "<cwd>",
+          "sandbox": "workspace-write"
+        }
+      },
+      {
+        "id": 3,
+        "method": "turn/start",
+        "params": {
+          "approvalPolicy": "on-request",
+          "input": [
+            {
+              "text": "<text:length=60>",
+              "type": "text"
+            }
+          ],
+          "threadId": "<uuid>"
+        }
+      },
+      {
+        "id": 4,
+        "method": "thread/compact/start",
+        "params": {
+          "threadId": "<uuid>"
+        }
+      }
+    ],
+    "recorded": {
+      "channels": {
+        "proc:in": 37,
+        "proc:out": 5
+      },
+      "in": {
+        "account/rateLimits/updated": 4,
+        "configWarning": 1,
+        "item/agentMessage/delta": 5,
+        "item/completed": 3,
+        "item/started": 3,
+        "remoteControl/status/changed": 1,
+        "result": 4,
+        "thread/readState/changed": 1,
+        "thread/started": 1,
+        "thread/status/changed": 4,
+        "thread/tokenUsage/updated": 4,
+        "turn/completed": 2,
+        "turn/started": 2,
+        "warning": 2
+      },
+      "out": {
+        "initialize": 1,
+        "initialized": 1,
+        "thread/compact/start": 1,
+        "thread/start": 1,
+        "turn/start": 1
+      },
+      "total": 42
+    },
+    "replayed": {
+      "frames": 37,
+      "unmatched": []
+    }
+  }
+}

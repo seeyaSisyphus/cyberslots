@@ -370,7 +370,7 @@
         "filesSha256": "603a83571fba118de46b8450e0caef1dae6c70695d599eb3f0d60114a779c420"
       },
       "rollbackCompatible": true,
-      "evidenceStatus": "live"
+      "evidenceStatus": "superseded"
     },
     {
       "engine": "omp",
@@ -636,6 +636,41 @@
       "rollbackCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "probation"
+    },
+    {
+      "engine": "codex",
+      "version": "0.171.0",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "308002335cbfb92464e0a986798c125ff04dd01d69a4df1958d47eadd0a41425",
+      "recordedAt": "2026-11-20T03:32:23.843Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 用户明确裁决 codex 0.171.0 转正；此前已审阅协议 schema 与同版本 repeat-2/3：无新增未分类帧，ServerRequest、传输与认证不变；question 脱敏 q:id、codex reasoning summary 可选形状和审批进程字段时序可空按窄口径归一或方差审阅；显式钉住模型后 plan 方差为 0，回放已验证，旧 live 全量归档，同版本 extra 辅助证据保留。 (subagent:12)",
+        "accepted-review: 用户明确裁决结束观察期；此前 13 场景真实适配器 eval 全部 drive ok，四个 extra 场景已补齐且 native 18/18，正式转正仍由本次 Staging 重算 expected、原子台账同步与回滚自检共同校验。"
+      ],
+      "revision": {
+        "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
+        "dirty": true,
+        "filesSha256": "87dfa7cfa7d4971ca0153b272765f6a73abe0eac37d466b2868f9e1e48af113d"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
     }
   ]
 }

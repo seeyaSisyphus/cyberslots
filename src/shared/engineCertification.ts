@@ -40,7 +40,7 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
   kimi: [],
   omp: ['19.0.0'],
   claude: ['2.1.322'],
-  codex: ['0.169.0'],
+  codex: ['0.171.0'],
   antigravity: [],
   // pi：首个 T2 引擎认证 —— 1.5.2 有 `pi/basic-turn` 真机录制（probe 版本），
   // 回放走 `test/piSnapshot.replay.test.ts`（旧 1.4.0 legacy 夹具已被重录取代）。

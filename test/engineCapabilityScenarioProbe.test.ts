@@ -19,7 +19,7 @@ const EXPECTED: Record<string, string[]> = {
   'question-choice-free-text': ['omp'],
   'steer-ack': ['codex', 'opencode', 'claude'],
   'steer-cancel': ['opencode', 'claude'],
-  'skill-prompt': ['pi'],
+  'skill-prompt': ['codex', 'pi'],
 };
 
 interface SnapshotMeta {

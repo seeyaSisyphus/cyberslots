@@ -1,0 +1,294 @@
+{
+  "eventTypes": [
+    "session.status",
+    "background.status",
+    "system.notice",
+    "models.update",
+    "modes.update",
+    "turn.started",
+    "thinking.delta",
+    "tool.upsert",
+    "usage.update",
+    "text.delta",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "type": "background.status"
+    },
+    {
+      "type": "system.notice"
+    },
+    {
+      "current": "",
+      "type": "models.update"
+    },
+    {
+      "current": "default",
+      "planMode": false,
+      "type": "modes.update"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "type": "system.notice"
+    },
+    {
+      "type": "system.notice"
+    },
+    {
+      "text": "<text:length=2><text:length=5><text:length=7><text:length=1><text:length=5><text:length=4><text:length=8><text:length=7><text:length=5><text:length=2><text:length=4><text:length=5><text:length=1><text:length=4><text:length=5><text:length=8><text:length=4><text:length=5><text:length=1><text:length=5><text:length=4><text:length=4><text:length=2><text:length=1><text:length=5><text:length=7><text:length=6><text:length=8><text:length=5><text:length=4><text:length=3><text:length=4><text:length=1><text:length=3><text:length=7><text:length=4><text:length=5><text:length=1><text:length=3><text:length=5><text:length=7><text:length=1><text:length=4><text:length=2><text:length=2><text:length=6><text:length=6><text:length=5><text:length=8><text:length=9><text:length=10><text:length=1><text:length=4><text:length=4><text:length=9><text:length=5><text:length=1><text:length=4><text:length=5><text:length=8><text:length=6><text:length=6><text:length=8><text:length=1><text:length=7><text:length=4><text:length=7><text:length=1><text:length=5><text:length=7><text:length=1>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "command": "<text:length=59>",
+      "status": "in_progress",
+      "toolKind": "execute",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "command": "<text:length=59>",
+      "status": "failed",
+      "text": "<text:length=73>",
+      "toolKind": "execute",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "size": 950000,
+      "type": "usage.update",
+      "used": 13563
+    },
+    {
+      "text": "<text:length=4><text:length=6><text:length=8><text:length=1><text:length=7><text:length=8><text:length=5><text:length=5><text:length=1><text:length=1><text:length=4><text:length=6><text:length=1><text:length=8><text:length=4><text:length=4><text:length=4><text:length=1><text:length=7><text:length=3><text:length=7><text:length=1>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=7><text:length=3><text:length=3><text:length=4><text:length=1><text:length=3><text:length=2><text:length=4><text:length=1><text:length=6><text:length=2><text:length=3><text:length=6><text:length=6><text:length=7><text:length=4><text:length=1><text:length=5><text:length=1><text:length=3><text:length=4><text:length=5><text:length=3><text:length=2><text:length=1><text:length=1><text:length=2><text:length=3><text:length=5><text:length=2><text:length=1><text:length=3><text:length=5><text:length=8><text:length=3><text:length=2><text:length=3><text:length=1><text:length=2><text:length=4><text:length=1><text:length=6><text:length=2><text:length=3><text:length=6><text:length=6><text:length=7><text:length=4><text:length=1><text:length=3><text:length=5><text:length=5><text:length=3><text:length=10><text:length=3><text:length=3><text:length=8><text:length=4><text:length=4><text:length=4><text:length=4><text:length=1>",
+      "turnId": 1,
+      "type": "text.delta"
+    },
+    {
+      "size": 950000,
+      "type": "usage.update",
+      "used": 13714
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 16640,
+        "contextMax": 950000,
+        "contextUsed": 13714,
+        "inputTokens": 26890,
+        "outputTokens": 387,
+        "totalTokens": 27277
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=2><text:length=5><text:length=7><text:length=1><text:length=5><text:length=4><text:length=8><text:length=7><text:length=5><text:length=2><text:length=4><text:length=5><text:length=1><text:length=4><text:length=5><text:length=8><text:length=4><text:length=5><text:length=1><text:length=5><text:length=4><text:length=4><text:length=2><text:length=1><text:length=5><text:length=7><text:length=6><text:length=8><text:length=5><text:length=4><text:length=3><text:length=4><text:length=1><text:length=3><text:length=7><text:length=4><text:length=5><text:length=1><text:length=3><text:length=5><text:length=7><text:length=1><text:length=4><text:length=2><text:length=2><text:length=6><text:length=6><text:length=5><text:length=8><text:length=9><text:length=10><text:length=1><text:length=4><text:length=4><text:length=9><text:length=5><text:length=1><text:length=4><text:length=5><text:length=8><text:length=6><text:length=6><text:length=8><text:length=1><text:length=7><text:length=4><text:length=7><text:length=1><text:length=5><text:length=7><text:length=1>",
+      "turnId": 1
+    },
+    {
+      "command": "<text:length=59>",
+      "kind": "tool_call",
+      "status": "failed",
+      "text": "<text:length=73>",
+      "toolKind": "execute",
+      "turnId": 1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=4><text:length=6><text:length=8><text:length=1><text:length=7><text:length=8><text:length=5><text:length=5><text:length=1><text:length=1><text:length=4><text:length=6><text:length=1><text:length=8><text:length=4><text:length=4><text:length=4><text:length=1><text:length=7><text:length=3><text:length=7><text:length=1>",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=7><text:length=3><text:length=3><text:length=4><text:length=1><text:length=3><text:length=2><text:length=4><text:length=1><text:length=6><text:length=2><text:length=3><text:length=6><text:length=6><text:length=7><text:length=4><text:length=1><text:length=5><text:length=1><text:length=3><text:length=4><text:length=5><text:length=3><text:length=2><text:length=1><text:length=1><text:length=2><text:length=3><text:length=5><text:length=2><text:length=1><text:length=3><text:length=5><text:length=8><text:length=3><text:length=2><text:length=3><text:length=1><text:length=2><text:length=4><text:length=1><text:length=6><text:length=2><text:length=3><text:length=6><text:length=6><text:length=7><text:length=4><text:length=1><text:length=3><text:length=5><text:length=5><text:length=3><text:length=10><text:length=3><text:length=3><text:length=8><text:length=4><text:length=4><text:length=4><text:length=4><text:length=1>",
+      "turnId": 1
+    },
+    {
+      "backgroundPending": false,
+      "engine": "codex",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 16640,
+        "contextMax": 950000,
+        "contextUsed": 13714,
+        "inputTokens": 26890,
+        "outputTokens": 387,
+        "totalTokens": 27277
+      }
+    }
+  ],
+  "remoteMessages": [
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=2><text:length=5><text:length=7><text:length=1><text:length=5><text:length=4><text:length=8><text:length=7><text:length=5><text:length=2><text:length=4><text:length=5><text:length=1><text:length=4><text:length=5><text:length=8><text:length=4><text:length=5><text:length=1><text:length=5><text:length=4><text:length=4><text:length=2><text:length=1><text:length=5><text:length=7><text:length=6><text:length=8><text:length=5><text:length=4><text:length=3><text:length=4><text:length=1><text:length=3><text:length=7><text:length=4><text:length=5><text:length=1><text:length=3><text:length=5><text:length=7><text:length=1><text:length=4><text:length=2><text:length=2><text:length=6><text:length=6><text:length=5><text:length=8><text:length=9><text:length=10><text:length=1><text:length=4><text:length=4><text:length=9><text:length=5><text:length=1><text:length=4><text:length=5><text:length=8><text:length=6><text:length=6><text:length=8><text:length=1><text:length=7><text:length=4><text:length=7><text:length=1><text:length=5><text:length=7><text:length=1>",
+      "turnId": 1
+    },
+    {
+      "command": "<text:length=59>",
+      "detail": "<text:length=73>",
+      "kind": "tool_call",
+      "status": "failed",
+      "toolKind": "execute",
+      "turnId": 1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=4><text:length=6><text:length=8><text:length=1><text:length=7><text:length=8><text:length=5><text:length=5><text:length=1><text:length=1><text:length=4><text:length=6><text:length=1><text:length=8><text:length=4><text:length=4><text:length=4><text:length=1><text:length=7><text:length=3><text:length=7><text:length=1>",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=7><text:length=3><text:length=3><text:length=4><text:length=1><text:length=3><text:length=2><text:length=4><text:length=1><text:length=6><text:length=2><text:length=3><text:length=6><text:length=6><text:length=7><text:length=4><text:length=1><text:length=5><text:length=1><text:length=3><text:length=4><text:length=5><text:length=3><text:length=2><text:length=1><text:length=1><text:length=2><text:length=3><text:length=5><text:length=2><text:length=1><text:length=3><text:length=5><text:length=8><text:length=3><text:length=2><text:length=3><text:length=1><text:length=2><text:length=4><text:length=1><text:length=6><text:length=2><text:length=3><text:length=6><text:length=6><text:length=7><text:length=4><text:length=1><text:length=3><text:length=5><text:length=5><text:length=3><text:length=10><text:length=3><text:length=3><text:length=8><text:length=4><text:length=4><text:length=4><text:length=4><text:length=1>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "scenario": "shell-error",
+  "wire": {
+    "outbound": [
+      {
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "capabilities": {
+            "experimentalApi": true
+          },
+          "clientInfo": {
+            "name": "cyberslots",
+            "title": "CyberSlots",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "method": "initialized"
+      },
+      {
+        "id": 2,
+        "method": "thread/start",
+        "params": {
+          "approvalPolicy": "on-request",
+          "cwd": "<cwd>",
+          "sandbox": "workspace-write"
+        }
+      },
+      {
+        "id": 3,
+        "method": "turn/start",
+        "params": {
+          "approvalPolicy": "on-request",
+          "input": [
+            {
+              "text": "<text:length=267>",
+              "type": "text"
+            }
+          ],
+          "threadId": "<uuid>"
+        }
+      }
+    ],
+    "recorded": {
+      "channels": {
+        "proc:in": 184,
+        "proc:out": 4
+      },
+      "in": {
+        "account/rateLimits/updated": 2,
+        "configWarning": 1,
+        "item/agentMessage/delta": 62,
+        "item/completed": 5,
+        "item/reasoning/summaryPartAdded": 2,
+        "item/reasoning/summaryTextDelta": 93,
+        "item/started": 5,
+        "remoteControl/status/changed": 1,
+        "result": 3,
+        "thread/readState/changed": 1,
+        "thread/started": 1,
+        "thread/status/changed": 2,
+        "thread/tokenUsage/updated": 2,
+        "turn/completed": 1,
+        "turn/started": 1,
+        "warning": 2
+      },
+      "out": {
+        "initialize": 1,
+        "initialized": 1,
+        "thread/start": 1,
+        "turn/start": 1
+      },
+      "total": 188
+    },
+    "replayed": {
+      "frames": 184,
+      "unmatched": []
+    }
+  }
+}

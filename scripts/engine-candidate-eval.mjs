@@ -56,13 +56,19 @@ const ROOT = resolve(HERE, '..');
 /** 结构对比时忽略的「模型行为可选帧」（按引擎）：这些帧的有无不代表协议/适配器退化。 */
 export const DIFF_NOISE_LABELS = Object.freeze({
   opencode: Object.freeze([/^in:ws:session\.reasoning\./, /^in:ws:session\.renamed$/]),
+  // codex 只有这两种 reasoning 摘要帧是模型可选行为；其它 reasoning 帧仍照常判定。
+  codex: Object.freeze([/^in:proc:item\/reasoning\/(?:summaryPartAdded|summaryTextDelta)$/]),
 });
+
+/** codex 的 `item.summary` 是模型可选 reasoning 摘要：只放过该路径及其 `[]` 叶子。 */
+const CODEX_NOISE_PATHS = Object.freeze([/^\$\.params\.item\.summary(?:\[\].*)?$/]);
 
 /** 构造引擎统一的 wire 结构对比选项（忽略瞬时 http 传输与模型行为可选噪声）。 */
 export function diffOptionsFor(engine) {
   return {
     ignoreChannels: ['http'],
     noiseLabels: DIFF_NOISE_LABELS[engine] ?? [],
+    noisePaths: engine === 'codex' ? CODEX_NOISE_PATHS : [],
   };
 }
 
@@ -872,6 +878,87 @@ export function runSelftest() {
     assert(ePattern.test('omp 真实录制回放 > edit 终态 locations 与 ChangeTracker'), 'edit 模式必须命中空格边界用例');
     assert(diffOptionsFor('opencode').ignoreChannels.includes('http'), 'diffOptionsFor 必须统一忽略 http 通道');
     assert(diffOptionsFor('opencode').noiseLabels.length > 0, 'diffOptionsFor(opencode) 必须保留噪声正则表');
+
+    // 5b) 引擎噪声表：普通引擎默认无 noisePaths；codex 只放过两类 reasoning 摘要帧与
+    // item.summary 路径（含 [] 叶子），邻近字段/其它 reasoning 帧仍阻断。
+    assert(diffOptionsFor('kimi').noisePaths.length === 0, '普通引擎默认 noisePaths 必须为空');
+    const codexOptions = diffOptionsFor('codex');
+    assert(codexOptions.noisePaths.length === 1, 'codex 必须只提供 item.summary 噪声路径');
+    const summaryPath = codexOptions.noisePaths[0];
+    assert(summaryPath.test('$.params.item.summary'), 'codex noisePaths 必须命中 item.summary 根路径');
+    assert(summaryPath.test('$.params.item.summary[]'), 'codex noisePaths 必须命中 item.summary 数组叶子');
+    assert(summaryPath.test('$.params.item.summary[].text'), 'codex noisePaths 必须命中 [] 叶子的子路径');
+    assert(!summaryPath.test('$.params.item.summaryNote'), 'codex noisePaths 必须锚定，不得匹配邻近字段');
+    assert(!summaryPath.test('$.params.item.summary.text'), 'codex noisePaths 只允许 [] 叶子，对象子路径必须阻断');
+    assert(
+      codexOptions.noiseLabels.some((pattern) => pattern.test('in:proc:item/reasoning/summaryPartAdded')),
+      'codex 必须忽略 summaryPartAdded 可选帧',
+    );
+    assert(
+      codexOptions.noiseLabels.some((pattern) => pattern.test('in:proc:item/reasoning/summaryTextDelta')),
+      'codex 必须忽略 summaryTextDelta 可选帧',
+    );
+    assert(
+      !codexOptions.noiseLabels.some((pattern) => pattern.test('in:proc:item/reasoning/contentDelta')),
+      'codex 不得忽略其它 reasoning 帧',
+    );
+
+    const stableFrame = {
+      channel: 'proc',
+      direction: 'in',
+      payload: { method: 'turn/started', params: { threadId: 't' } },
+    };
+    const summaryPart = {
+      channel: 'proc',
+      direction: 'in',
+      payload: {
+        method: 'item/reasoning/summaryPartAdded',
+        params: { threadId: 't', itemId: 'rs', summaryIndex: 0 },
+      },
+    };
+    const summaryDelta = {
+      channel: 'proc',
+      direction: 'in',
+      payload: {
+        method: 'item/reasoning/summaryTextDelta',
+        params: { threadId: 't', itemId: 'rs', summaryIndex: 0, delta: 'x' },
+      },
+    };
+    const completedFrame = (summary, extra = {}) => ({
+      channel: 'proc',
+      direction: 'in',
+      payload: {
+        method: 'item/completed',
+        params: { item: { type: 'reasoning', summary, content: [], ...extra } },
+      },
+    });
+    const wireText = (frames) => frames.map((frame) => `${JSON.stringify(frame)}\n`).join('');
+    const codexOld = join(temp, 'codex-old');
+    const codexNew = join(temp, 'codex-new');
+    writeCandidateFixture(codexOld, 'codex', 'shell', {
+      wire: wireText([stableFrame, summaryPart, completedFrame([])]),
+    });
+    writeCandidateFixture(codexNew, 'codex', 'shell', {
+      wire: wireText([stableFrame, summaryDelta, completedFrame(['x'])]),
+    });
+    const codexReport = buildReport(
+      join(codexOld, 'codex', 'shell'),
+      join(codexNew, 'codex', 'shell'),
+      codexOptions,
+    );
+    assert(codexReport.summary.structural === 0, 'codex 两类可选摘要帧与 item.summary 不得造成结构阻断');
+    assert(codexReport.verdict !== 'BLOCKING', `codex 可选摘要差异不得 BLOCKING，实际 ${codexReport.verdict}`);
+    const codexNear = join(temp, 'codex-near');
+    writeCandidateFixture(codexNear, 'codex', 'shell', {
+      wire: wireText([stableFrame, summaryPart, completedFrame([], { adjacent: 1 })]),
+    });
+    const codexNearReport = buildReport(
+      join(codexNear, 'codex', 'shell'),
+      join(codexNew, 'codex', 'shell'),
+      codexOptions,
+    );
+    assert(codexNearReport.summary.structural > 0, 'codex 邻近字段增删仍须结构阻断');
+    assert(codexNearReport.verdict === 'BLOCKING', `codex 邻近字段删除应 BLOCKING，实际 ${codexNearReport.verdict}`);
 
     // 6) recomputeStagedExpected：拒绝指向基线根；staging 模式下带 STAGE_ROOT 写盘成功。
     rejected = false;

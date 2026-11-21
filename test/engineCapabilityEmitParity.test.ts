@@ -127,7 +127,6 @@ const SNAPSHOT_UNRECORDED_NATIVE_CELLS: PartialEngineMap<Readonly<Partial<Record
   codex: {
     planStream: 'codex plan snapshot flips planMode without turn/plan/updated frame; covered by executable anchor',
     subagentCardFields: 'codex subagent wire snapshot emits task card without subagent metadata object; covered by subagentCard anchor',
-    steerAck: 'codex steer wire snapshot did not record pending drain steer.confirmed; covered by executable anchor',
   },
   opencode: {
     steerAck: 'opencode steer wire snapshot lacks steer.confirmed ack; covered by executable anchor',
