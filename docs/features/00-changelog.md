@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-11-22 追加（手机端子代理过程抽屉顶栏两层排版 —— 元信息与停止 / ✕ 同处第一行 · 长标题与实例名独占全宽，详见 [index.md](index.md) 与 [04-features/04-218-subagent-execution-process-transcript-and-zoom.md](04-features/04-218-subagent-execution-process-transcript-and-zoom.md) §25 · 契约 647）**：用户附手机端截图问「subagent 标题栏，右侧怎么空了一块」。判据：**功能设计遗漏** —— `SubagentTranscriptSheet` 顶栏只规划了「左列堆三行（元信息 / 标题 / 实例名）+ 右侧停止 / ✕ 顶对齐」，移动端标题 `break-words` 折行后右列按钮下方空出一条竖向空白，与桌面大窗（标题单行 `truncate`）也未对齐。
+> - **① 顶栏拆两层** —— 外层去掉 `flex items-start`：第一行 `flex items-center justify-between` 只放元信息（`truncate`）与右侧动作簇（停止 + ✕，`shrink-0`）；标题（`break-words [overflow-wrap:anywhere]`，空标题不渲染空行）与实例名（`truncate font-mono`）下沉为独立全宽行。
+> - **② 行为零变化** —— `canCancel` / `cancelBusy` 门控、`aria-label`、`h-7` 命中尺寸、停止 / 关闭调用链与顶栏下缘分割线均不动，只改排版。
+> - **③ 验证** —— 新增 `mobile/src/components/SubagentTranscript.test.tsx`「SubagentTranscriptSheet 顶栏两层排版」；定向 2 文件 / 24 例全绿，`npm run typecheck` 四段 + 守卫链通过。按契约 417 **未跑全量**，待用户实测。
+> - **行为口诀**：**「顶栏第一行只放元信息与动作，长标题与身份名各占整行」**。
+>
+> 最后更新：2026-11-22（**手机端子代理抽屉顶栏两层排版** —— 元信息与动作同排、长标题 / 实例名独占全宽、消除空白竖条；定向 2 文件 24 例 + `typecheck` 四段全绿，待用户实测）
+
 > 🆕 **2026-11-22 追加（`engine:doctor --status` 阶段真源收口 —— 认证台账 + 清单唯一真源 · `.dev` 报告降级为观测 · 无 `.dev`/新检出/CI 不再整表错报 `IDLE`，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) · 契约 646）**：用户要求核实「把 `--status`（`getUpgradeStatus`）从『扫 `.dev/engine-doctor` 目录挑一份报告』改为『以认证台账为唯一真源推导阶段』，报告只用于发现比 live 更新的候选与填充『最近体检』列」。核实属实：清空 `.dev` 后 `getUpgradeStatus()` 对全部 8 引擎返回 `IDLE`（台账 live 条目与两清单齐全却未被读）；带 `.dev` 时也只会给笼统的 `PROMOTED`，正式认证与观察期不可区分，且新候选 / live 复验失败会被更早的晋级报告盖住。判据：**功能设计遗漏** —— 状态入口从未定义「进度真源」。
 > - **① 真源与纯函数** —— `readCertificationManifests()` 分别解析 `ENGINE_CERTIFIED_VERSIONS` / `ENGINE_PROBATION_VERSIONS`；纯函数 `deriveStage({ liveEntry, certifiedVersions, probationVersions, pendingReport })`：无 live → `NOT_RECORDED`；来源非 `probe` 或 `evidenceStatus ≠ live` → `PROMOTED_UNVERIFIED`；观察期 → `PROMOTED_PROBATION`；命中认证清单 → `CERTIFIED`。
 > - **② 报告只做两件事** —— 填「最近体检」列；用显式候选版本（`promotion.version` / `evaluation.candidateMeta.engineVersions`）发现比 live 更新的候选，**只在 `≠ live` 时**才允许覆盖为 `RECORD_FAILED` / `INCONCLUSIVE` / `BLOCKED_STRUCTURAL_DIFF` / `EVAL_BLOCKED` / `EVALUATED_READY_FOR_PROMOTE` / `RECORDED_NEEDS_EVALUATE`；**严禁**读 `scenarios[].engineVersion`（live 混有旧版辅助探针：omp `19.1.0` + `18.22.0`、agy `1.5.14` + `1.5.12`）。

@@ -2816,6 +2816,15 @@
       "owner": [
         "scripts/engine-doctor.mjs"
       ]
+    },
+    "647": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/SubagentTranscript.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/SubagentTranscript.tsx"
+      ]
     }
   }
 }

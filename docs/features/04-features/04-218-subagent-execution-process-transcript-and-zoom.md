@@ -898,4 +898,22 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 - **顺带收口：同名角色徽标去重** —— `titleLeadsWithRole()` 补「整串同名」与「完整角色名 + 分隔符」两条判据后，`UI Style & Contract Reviewer`、`QA: …` 等首词过短 / 多词角色名不再重复渲染徽标并挤占模型名（§11.3 描述已按当前实现改写）。
 - **验证** —— 终态定向 **40 文件 / 508 例全绿**，实现期关联回归 **688 文件 / 7,143 例（7,140 通过、3 跳过）**；`typecheck` 四配置与全链静态门禁 exit 0、`oxlint` 0/0；按契约 417 **未跑全量**；真机卡面**待用户实测**（开卡 `≈` → 首步落盘权威值；换模型显示链路；收卡不回退）。
 
+## 25. 手机端子代理过程抽屉顶栏两层排版（2026-11-22，功能设计遗漏收口，契约 647）
+
+### 25.1 用户诉求与判据（顶栏只规划了「左列堆三行 + 右侧按钮列」，漏了长标题折行）
+
+用户附手机端截图问「subagent 标题栏，右侧怎么空了一块」。原 `SubagentTranscriptSheet` 顶栏是 `flex items-start` + 左列 `flex-1`：左列里堆「子代理任务 · 执行过程」/ 标题 / 实例名三行，`停止` 与 `✕` 作为右侧兄弟节点顶对齐 —— 标题一旦折行（移动端用 `break-words` 不截断），右列按钮下方就空出一条与标题等高的空白竖条。判据：**功能设计遗漏** —— 顶栏只规划了「元信息与标题在左、动作在右」这一种形态，既没规划长标题折行，也没与桌面大窗对齐（`SubagentTranscriptModal` 的标题是单行 `truncate`）；与契约 39「提问卡标题行独占全宽、不得与右上角控制按钮同排挤压」同源。
+
+### 25.2 改法（`mobile/src/components/SubagentTranscript.tsx` · `SubagentTranscriptSheet`，仅排版）
+
+- 顶栏外层由 `flex items-start` 改为普通块，拆两层：**第一行** `flex items-center justify-between` 只放元信息（`min-w-0 flex-1 truncate`）与右侧动作簇（`停止` + `✕`，`shrink-0`，`h-7` 命中尺寸不变）；
+- **标题与实例名下沉为独立全宽行** —— 标题 `mt-1 text-[14px] font-medium leading-snug break-words [overflow-wrap:anywhere]`（空标题不渲染空行），实例名 `mt-0.5 truncate font-mono text-[10.5px]` 紧随其下；
+- **行为零变化**：`canCancel` / `cancelBusy` 门控、`aria-label`、停止 / 关闭的调用链（契约 343）与顶栏下缘 `border-b border-line/50` 全部照旧。
+
+### 25.3 验证
+
+- 新增锚点 `mobile/src/components/SubagentTranscript.test.tsx`「SubagentTranscriptSheet 顶栏两层排版」：断言顶栏第一行含「子代理任务 · 执行过程」+ 停止 + ✕ 且**不含**长标题与实例名，标题元素在顶栏外壳内为独立子节点并带 `break-words`。
+- 定向 `npx vitest run mobile/src/components/SubagentTranscript.test.tsx mobile/src/components/TurnParts.taskProgress.test.tsx` → **2 文件 / 24 例全绿**；`npm run typecheck`（node / web / mobile / tests 四段含守卫链）通过。按契约 417 **未跑全量**。
+- **待用户实测**：手机端打开标题较长的运行中子代理抽屉 → 顶栏第一行为「子代理任务 · 执行过程」+ 停止 / ✕，标题与实例名整行折行，右侧不再出现空白竖条。
+
 > [← 返回功能索引](../index.md)

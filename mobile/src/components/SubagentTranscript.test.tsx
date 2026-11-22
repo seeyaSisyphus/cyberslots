@@ -499,3 +499,45 @@ describe('子代理转录 · 旧 omp 污染自愈', () => {
     expect(host.textContent).not.toContain('"cwd"');
   });
 });
+
+describe('SubagentTranscriptSheet 顶栏两层排版', () => {
+  it('元信息与停止/关闭按钮同处第一行，长标题与实例名独占下方全宽不与右侧按钮同列挤压', async () => {
+    const longTitle = '请以资深架构师身份审核工作区中的远程控制多通道可扩展传输架构实现细节';
+    await act(async () => {
+      root.render(
+        <SubagentTranscriptSheet
+          open={true}
+          title={longTitle}
+          name="Architecture & Code Reviewer"
+          canCancel
+          onCancel={() => {}}
+          onClose={() => {}}
+          entries={TEST_ENTRIES}
+          closed={false}
+          taskId="header-layout"
+        />,
+      );
+    });
+
+    const closeBtn = document.body.querySelector('button[aria-label="关闭"]') as HTMLButtonElement | null;
+    const stopBtn = document.body.querySelector('button[aria-label="停止"]') as HTMLButtonElement | null;
+    expect(closeBtn).not.toBeNull();
+    expect(stopBtn).not.toBeNull();
+
+    // 顶栏第一行包含「子代理任务 · 执行过程」与右侧操作按钮，不含 title / name
+    const topBar = closeBtn!.closest('.flex.items-center.justify-between') as HTMLElement | null;
+    expect(topBar).not.toBeNull();
+    expect(topBar!.textContent).toContain('子代理任务 · 执行过程');
+    expect(topBar!.contains(stopBtn!)).toBe(true);
+    expect(topBar!.textContent).not.toContain(longTitle);
+    expect(topBar!.textContent).not.toContain('Architecture & Code Reviewer');
+
+    // 标题与实例名位于顶栏外壳内的独立全宽行（紧随 topBar 之后）
+    const header = topBar!.parentElement!;
+    expect(header.textContent).toContain(longTitle);
+    expect(header.textContent).toContain('Architecture & Code Reviewer');
+    const titleEl = Array.from(header.children).find((el) => el.textContent === longTitle) as HTMLElement | undefined;
+    expect(titleEl).toBeDefined();
+    expect(titleEl!.className).toContain('break-words');
+  });
+});

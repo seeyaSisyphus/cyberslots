@@ -211,27 +211,42 @@ export function SubagentTranscriptSheet({
   useBackIntercept(open, onClose, { modal: 'subagent-transcript' });
   return (
     <Sheet open={open} onClose={onClose} dock portal cardClassName="h-[82vh] p-0" dismissable={false}>
-      <div className="flex shrink-0 items-start gap-2 border-b border-line/50 px-4 py-3">
-        <div className="min-w-0 flex-1">
-          <div className="mb-1 text-[10.5px] text-ink-faint">{t('subagentTask')} · {t('subagentProcess')}</div>
-          <div className="text-[14px] font-medium text-ink break-words">{title}</div>
-          {name && (
-            <div className="mt-0.5 truncate font-mono text-[10.5px] text-ink-faint">{name}</div>
-          )}
+      <div className="shrink-0 border-b border-line/50 px-4 py-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0 flex-1 truncate text-[10.5px] text-ink-faint">
+            {t('subagentTask')} · {t('subagentProcess')}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {canCancel && onCancel && (
+              <button
+                type="button"
+                onClick={onCancel}
+                disabled={cancelBusy === true}
+                aria-label={t(cancelBusy === true ? 'subagentCancelling' : 'subagentCancel')}
+                className="flex h-7 shrink-0 items-center gap-1 rounded-full border border-line/60 px-2.5 text-[11px] text-ink-soft transition active:scale-95 active:bg-bg-hover disabled:opacity-60"
+              >
+                {cancelBusy === true ? <BrandSpinner size={11} /> : <Square size={11} />}
+                <span>{t(cancelBusy === true ? 'subagentCancelling' : 'subagentCancel')}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={t('close')}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
+            >
+              <Ic name="x" size={15} />
+            </button>
+          </div>
         </div>
-        {canCancel && onCancel && (
-          <button
-            type="button"
-            onClick={onCancel}
-            disabled={cancelBusy === true}
-            aria-label={t(cancelBusy === true ? 'subagentCancelling' : 'subagentCancel')}
-            className="mt-0.5 flex h-7 shrink-0 items-center gap-1 rounded-full border border-line/60 px-2.5 text-[11px] text-ink-soft transition active:scale-95 active:bg-bg-hover disabled:opacity-60"
-          >
-            {cancelBusy === true ? <BrandSpinner size={11} /> : <Square size={11} />}
-            <span>{t(cancelBusy === true ? 'subagentCancelling' : 'subagentCancel')}</span>
-          </button>
+        {title && (
+          <div className="mt-1 text-[14px] font-medium leading-snug text-ink break-words [overflow-wrap:anywhere]">
+            {title}
+          </div>
         )}
-        <button type="button" onClick={onClose} aria-label={t('close')} className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint active:scale-90 active:bg-bg-hover"><Ic name="x" size={15} /></button>
+        {name && (
+          <div className="mt-0.5 truncate font-mono text-[10.5px] text-ink-faint">{name}</div>
+        )}
       </div>
       <SubagentTranscriptBody {...props} showMissing />
     </Sheet>
