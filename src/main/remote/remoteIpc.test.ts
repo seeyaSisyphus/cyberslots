@@ -158,6 +158,7 @@ describe('service=undefined — 降级注册', () => {
       relayExtraUrls: ['wss://b.example/ws'],
       relays: [],
       lanRelay: { enabled: false, running: false, url: null },
+      tailscaleRelay: { enabled: false, running: false, state: 'disabled', url: null, pwaUrl: null },
       hostId: 'host-1',
       hostSecretPresent: true,
       devices: [],
@@ -236,5 +237,73 @@ describe('service 非空 — 行为与现状一致（纯委托）', () => {
     expect(handleQueuesSync).toHaveBeenCalledTimes(1);
     send.get(IPC.remoteQueueConsumed)!({}, { sessionId: 's', item: {} });
     expect(handleQueueConsumed).toHaveBeenCalledTimes(1);
+  });
+
+  it('remoteConfigure 支持 tailscaleRelayEnabled 与清空 relayUrl；无 VPS 地址但有可用内置中继时允许生成配对码', async () => {
+    const view = { enabled: true, connected: true } as RemoteStatusView;
+    const store = settingsStore({ enabled: true, relayUrl: 'wss://old.example/ws', hostId: 'h1', hostSecretEncrypted: 'enc' });
+    let hasRelay = true;
+    const service = {
+      statusView: vi.fn(() => view),
+      updateConfig: vi.fn(),
+      hasPairingRelay: vi.fn(() => hasRelay),
+      pairing: {
+        invalidate: vi.fn(),
+        generateInvite: vi.fn(() => ({ pairingCode: 'cyberslots-pair:v1:abc', expiresAt: 12345 })),
+      },
+      registry: { list: vi.fn(() => []) },
+      webPush: { list: vi.fn(() => []) },
+    } as unknown as RemoteService;
+
+    registerRemoteIpc(service, store);
+
+    await call(IPC.remoteConfigure, { enabled: true, relayUrl: '', tailscaleRelayEnabled: true });
+    expect(store.get().remote?.relayUrl).toBe('');
+    expect(store.get().remote?.tailscaleRelayEnabled).toBe(true);
+    expect(service.updateConfig).toHaveBeenCalled();
+
+    // 非空非法 URL 仍拒绝
+    await expect(call(IPC.remoteConfigure, { enabled: true, relayUrl: 'http://invalid' }) as Promise<unknown>).rejects.toThrow('invalid relayUrl');
+
+    // 无 VPS 地址但内置 Tailscale/LAN 中继就绪 → 允许生成配对码
+    await expect(call(IPC.remoteGeneratePairing)).resolves.toEqual({ pairingCode: 'cyberslots-pair:v1:abc', expiresAt: 12345 });
+
+    // 两者都没有 → 明确拒绝
+    hasRelay = false;
+    await expect(call(IPC.remoteGeneratePairing) as Promise<unknown>).rejects.toThrow('relayUrl invalid');
+
+    // 可扩展 providers 补丁：支持任意通道（如 cloudflare）启用/修改/清除并保持兼容布尔对齐
+    await call(IPC.remoteConfigure, {
+      enabled: true,
+      providers: {
+        tailscale: { enabled: false },
+        cloudflare: { enabled: true, options: { mode: 'quick' } },
+      },
+    });
+    expect(store.get().remote?.tailscaleRelayEnabled).toBeUndefined();
+    expect(store.get().remote?.providers).toEqual({
+      tailscale: { enabled: false },
+      cloudflare: { enabled: true, options: { mode: 'quick' } },
+    });
+
+    await call(IPC.remoteConfigure, { enabled: true, providers: { cloudflare: null } });
+    expect(store.get().remote?.providers?.cloudflare).toBeUndefined();
+  });
+
+  it('remoteExportLanCert 通过统一 exportProviderCert("lan") 端口委托导出', async () => {
+    const view = { enabled: true, connected: false } as RemoteStatusView;
+    const exportProviderCert = vi.fn(() => 'CERT-PEM-DATA');
+    const service = {
+      statusView: vi.fn(() => view),
+      exportProviderCert,
+      registry: { list: vi.fn(() => []) },
+      webPush: { list: vi.fn(() => []) },
+    } as unknown as RemoteService;
+    const { dialog } = await import('electron');
+    (dialog.showSaveDialog as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ canceled: true });
+
+    registerRemoteIpc(service, settingsStore());
+    expect(await call(IPC.remoteExportLanCert)).toBeNull();
+    expect(exportProviderCert).toHaveBeenCalledWith('lan');
   });
 });

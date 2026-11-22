@@ -15,7 +15,7 @@ import type { NotificationCenter } from '../notify/NotificationCenter';
 import type { RemoteHost } from '../remoteHost';
 import { log } from '../log/logger';
 import { RemoteService, type RemoteServiceDeps } from './remoteService';
-import { LanRelayService } from './lanRelay';
+import { registerDefaultRelayProviders } from './providerRegistry';
 
 export { registerRemoteIpc } from './remoteIpc';
 export { isSecretStorageAvailable } from './secretStore';
@@ -32,24 +32,21 @@ type RemoteInitDeps = RemoteServiceDeps & {
   getMainWindow: () => BrowserWindow | undefined;
 };
 
-/** LanRelay 的异步失败链会走 onStateChange -> syncLegs；异常若逃逸到异步回调，
+/** 通道提供方的异步失败链会走 onStateChange -> syncLegs；异常若逃逸到异步回调，
  *  initRemoteSafely 的同步 try/catch 捕获不到，会变成 unhandledRejection。 */
 function safeSyncLegs(svc: RemoteService): () => void {
   return () => {
     try {
       svc.syncLegs();
     } catch (err) {
-      log.warn(SCOPE, 'lan relay state change failed', undefined, err);
+      log.warn(SCOPE, 'relay provider state change failed', undefined, err);
     }
   };
 }
 
 export function initRemoteService(deps: RemoteInitDeps): RemoteService {
   const service = new RemoteService(deps, deps.getMainWindow);
-  // 内置局域网中继（多归本机腿）：状态变化直接驱动腿对账（syncLegs 内含 pushStatus）。
-  const lanRelay = new LanRelayService({ settings: deps.settings, onStateChange: safeSyncLegs(service) });
-  service.setLanRelay(lanRelay);
-  lanRelay.sync();
+  registerDefaultRelayProviders(service, { settings: deps.settings, onStateChange: safeSyncLegs(service) });
   return service;
 }
 
@@ -61,8 +58,8 @@ export function initRemoteService(deps: RemoteInitDeps): RemoteService {
  * 远程只是可选能力，它挂掉不能拖垮窗口、IPC 注册、定时任务与托盘。
  *
  * 失败处理：
- *  - RemoteService 构造成功后、LanRelay 阶段失败：先 dispose 已构造的 service
- *    （摘除 terminal tap / cron 订阅 / deviceMonitor / powerMonitor / hub 定时器），
+ *  - RemoteService 构造成功后、通道提供方阶段失败：先 dispose 已构造的 service
+ *    （摘除已注册通道 / terminal tap / cron 订阅 / 设备监控 / powerMonitor / hub 定时器），
  *    再记录并回调；dispose 自身抛错只留痕。
  *  - RemoteService 构造中途抛错：没有可 dispose 的实例；构造期已注册的 terminal tap
  *    可幂等清掉（`deps.terminal?.setRemoteTap(undefined)`），cron / deviceMonitor /
@@ -74,9 +71,7 @@ export function initRemoteSafely(deps: RemoteInitDeps, onError: (err: unknown) =
   try {
     const svc = new RemoteService(deps, deps.getMainWindow);
     service = svc;
-    const lanRelay = new LanRelayService({ settings: deps.settings, onStateChange: safeSyncLegs(svc) });
-    svc.setLanRelay(lanRelay);
-    lanRelay.sync();
+    registerDefaultRelayProviders(svc, { settings: deps.settings, onStateChange: safeSyncLegs(svc) });
     return svc;
   } catch (err) {
     if (service) {

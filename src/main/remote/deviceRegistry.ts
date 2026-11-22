@@ -108,19 +108,28 @@ export class DeviceRegistry {
   /** 完整 remote 设置组（含 tokenHash；仅持久化路径使用）。 */
   private raw(): RemoteSettings {
     const r = this.settings.get().remote;
+    const providers = r?.providers
+      ? Object.fromEntries(
+          Object.entries(r.providers).map(([id, cfg]) => [
+            id,
+            {
+              ...cfg,
+              ...(cfg.options ? { options: { ...cfg.options } } : {}),
+            },
+          ]),
+        )
+      : undefined;
     return {
+      // 契约 34：全量透传非受管扩展字段（providers / relayExtraUrls / mobileTheme 等），
+      // 防止未来新增通道配置在 touchLastSeen 等回写路径被白名单静默抹掉。
+      ...(r ?? {}),
       enabled: r?.enabled ?? false,
       relayUrl: r?.relayUrl ?? '',
       hostId: r?.hostId ?? '',
       hostSecretEncrypted: r?.hostSecretEncrypted ?? '',
       devices: Array.isArray(r?.devices) ? [...r.devices] : [],
       deviceTrustHours: sanitizeDeviceTrustHours(r?.deviceTrustHours),
-      // 非受管字段必须透传 —— 白名单重建会丢字段（relayExtraUrls/mobileTheme/
-      // mobileLanguage/lanRelayEnabled 曾被每次 touchLastSeen 静默抹掉）。
-      ...(Array.isArray(r?.relayExtraUrls) && r.relayExtraUrls.length ? { relayExtraUrls: [...r.relayExtraUrls] } : {}),
-      ...(r?.mobileTheme ? { mobileTheme: r.mobileTheme } : {}),
-      ...(r?.mobileLanguage ? { mobileLanguage: r.mobileLanguage } : {}),
-      ...(r?.lanRelayEnabled ? { lanRelayEnabled: true } : {}),
+      ...(providers ? { providers } : {}),
     };
   }
 

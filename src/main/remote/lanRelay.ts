@@ -1,7 +1,7 @@
 /**
  * LanRelayService — 应用内置局域网中继（multi-homing 的本机腿）。
  *
- * 开关 settings.remote.lanRelayEnabled 打开后：
+ * 开关 settings.remote.providers.lan.enabled（兼容 lanRelayEnabled）打开后：
  *  1. userData/remote-lan/ 下生成自签证书（SAN = 当前全部 LAN IPv4 + 127.0.0.1 + localhost，
  *     basicConstraints cA:true 便于手机按「CA 证书」安装；IP 集合变化自动重签 —— 手机端
  *     需重新安装证书，UI 有提示；建议路由器 DHCP 保留固定 IP）。
@@ -19,8 +19,6 @@
  * 日志 scope remote.lanrelay：只记生命周期/退出码/错误摘要；证书与密钥内容不落日志。
  */
 
-import { spawn, type ChildProcess } from 'node:child_process';
-import { L } from '../i18n';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
@@ -28,11 +26,13 @@ import { join } from 'node:path';
 import { app } from 'electron';
 import selfsigned from 'selfsigned';
 
-import type { LanRelayView } from '@shared/remote';
-import type { SettingsStore } from '../config/settings';
+import { isRemoteProviderEnabled, type LanRelayView, type RemoteRelayProviderView } from '@shared/remote';
+import { L } from '../i18n';
 import { log } from '../log/logger';
 import { writeFileAtomicSync } from '../util/atomicFile';
 import { reclaimOrphanedRelay } from './lanRelayReclaim';
+import { ManagedRelayProcess } from './managedRelayProcess';
+import type { RelayLegSpec, RelayTransportContext, RelayTransportProvider } from './relayProvider';
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
 
 const SCOPE = 'remote.lanrelay';
@@ -43,21 +43,15 @@ const CERT_DAYS = 825;
 /** 子进程意外退出的重启上限/间隔（端口占用等持续错误不会无限锤）。 */
 // 只留兜底：relay 是局域网核心功能，不再因重启次数放弃，改指数退避自愈。
 const MAX_RESTARTS = Number.POSITIVE_INFINITY;
-const RESTART_DELAY_MS = 3_000;
-const RESTART_BACKOFF_MAX_MS = 60_000;
-const HEALTHY_RUN_MS = 60_000;
 
-interface LanRelayDeps {
-  settings: SettingsStore;
-  /** 运行态变化（启动/退出/地址就绪）→ RemoteService.syncLegs + pushStatus。 */
-  onStateChange: () => void;
-}
+type LanRelayDeps = RelayTransportContext;
 
-export class LanRelayService {
-  private child?: ChildProcess;
-  private restarts = 0;
-  private childStartedAt = 0;
-  private restartTimer?: NodeJS.Timeout;
+export class LanRelayService implements RelayTransportProvider {
+  readonly id = 'lan';
+  readonly kind = 'lan' as const;
+  readonly priority = 20;
+
+  private readonly proc = new ManagedRelayProcess();
   private disposed = false;
   /** 地址就绪（子进程已拉起）后的 wss URL；null = 未运行/无局域网 IPv4。 */
   private url: string | null = null;
@@ -66,12 +60,22 @@ export class LanRelayService {
   private certIps: string[] = [];
   private certPem?: string;
   private starting = false;
+  private activeSecret?: string;
   /** EADDRINUSE 回收节流：退避重试循环会反复撞占用，探测+杀进程每分钟最多一次。 */
   private lastReclaimAt = 0;
 
   constructor(private readonly deps: LanRelayDeps) {}
 
   // ------------------------------------------------------------ public API
+
+  legSpecs(): RelayLegSpec[] {
+    if (!this.url) return [];
+    return [{ url: this.url, kind: this.kind, ...(this.certPem ? { ca: this.certPem } : {}) }];
+  }
+
+  advertisedUrls(): string[] {
+    return this.phoneUrls();
+  }
 
   /** RemoteService 生效中继列表注入点：桌面腿地址（环回，不落盘、不受 IP 变化影响）。 */
   activeUrl(): string | null {
@@ -100,6 +104,26 @@ export class LanRelayService {
     };
   }
 
+  statusView(): LanRelayView {
+    return this.view();
+  }
+
+  statusSummary(): RemoteRelayProviderView {
+    const v = this.view();
+    return {
+      id: this.id,
+      kind: this.kind,
+      enabled: v.enabled,
+      running: v.running,
+      url: v.url,
+      ...(v.error ? { error: v.error } : {}),
+    };
+  }
+
+  exportCertificatePem(): string {
+    return this.exportCertPem();
+  }
+
   /** 导出手机端安装用证书（cert.pem 内容）；证书未生成（未启用过）时抛错。 */
   exportCertPem(): string {
     const pem = this.certPem ?? (existsSync(this.certPath) ? readFileSync(this.certPath, 'utf8') : undefined);
@@ -107,15 +131,28 @@ export class LanRelayService {
     return pem;
   }
 
-  /** 设置变更/启动时调用：按「远程已启用 + lanRelayEnabled + secret 可用」对账。 */
+  /** 设置变更/启动时调用：按远程总开关、Provider 开关与当前密钥对账；密钥轮换必须重启子进程。 */
   sync(): void {
     if (this.disposed) return;
     if (!this.enabled()) {
       this.stop();
       return;
     }
-    if (this.child || this.starting) return; // 已在运行/启动中
+    if (this.starting) return;
     const ips = lanIps();
+    if (this.proc.isRunning()) {
+      let currentSecret: string;
+      try {
+        currentSecret = decryptSecret(this.deps.settings.get().remote!.hostSecretEncrypted);
+      } catch (err) {
+        this.stop();
+        this.setError('host secret unavailable');
+        log.warn(SCOPE, 'host secret decrypt failed; lan relay stopped', undefined, err);
+        return;
+      }
+      if (currentSecret === this.activeSecret && arraysEqual(this.certIps, ips)) return;
+      this.stop();
+    }
     if (ips.length === 0) {
       this.setError('no LAN IPv4 address');
       return;
@@ -140,7 +177,7 @@ export class LanRelayService {
 
   private enabled(): boolean {
     const r = this.deps.settings.get().remote;
-    return !!r?.enabled && r.lanRelayEnabled === true && !!r.hostSecretEncrypted && isSecretStorageAvailable();
+    return !!r?.enabled && isRemoteProviderEnabled(r, this.id) && !!r.hostSecretEncrypted && isSecretStorageAvailable();
   }
 
   private get dir(): string {
@@ -177,7 +214,7 @@ export class LanRelayService {
     this.certIps = sorted;
     this.certPem = pems.cert;
     // 重签后证书内容变了：运行中的子进程必须重启才能加载新证书。
-    if (this.child) this.stop();
+    if (this.proc.isRunning()) this.stop();
   }
 
   private readMeta(): string[] | undefined {
@@ -189,7 +226,7 @@ export class LanRelayService {
     }
   }
 
-  private spawnRelay(): void {
+  private spawnRelay(isRestart = false): void {
     if (this.disposed || !this.enabled()) return;
     let secret: string;
     try {
@@ -199,82 +236,59 @@ export class LanRelayService {
       log.warn(SCOPE, 'host secret decrypt failed; lan relay stays offline', undefined, err);
       return;
     }
-    const script = app.isPackaged
-      ? join(process.resourcesPath, 'relay-server', 'relay.js')
-      : join(app.getAppPath(), 'resources', 'relay-server', 'relay.js');
-    const staticDir = app.isPackaged
-      ? join(process.resourcesPath, 'relay-server', 'mobile')
-      : join(app.getAppPath(), 'mobile', 'dist');
-    const child = spawn(process.execPath, [script], {
-      env: {
-        ...process.env,
-        ELECTRON_RUN_AS_NODE: '1',
-        RELAY_HOST_SECRET: secret,
-        RELAY_PORT: String(LAN_RELAY_PORT),
+    this.activeSecret = secret;
+    const launchOpts = {
+      port: LAN_RELAY_PORT,
+      secret,
+      maxRestarts: MAX_RESTARTS,
+      extraEnv: {
         RELAY_TLS_CERT: this.certPath,
         RELAY_TLS_KEY: this.keyPath,
-        RELAY_STATIC_DIR: staticDir,
         // 父死自杀看门狗：主进程崩溃/强杀时 relay 子进程探活失败自行退出，不留孤儿占端口。
         RELAY_PARENT_PID: String(process.pid),
       },
-      stdio: ['ignore', 'ignore', 'pipe'],
-      windowsHide: true,
-    });
-    this.child = child;
-    this.childStartedAt = Date.now();
-    this.url = `wss://127.0.0.1:${LAN_RELAY_PORT}`; // 桌面腿走环回；手机腿用 LAN IP（同证书 SAN 覆盖）
-    this.lastError = undefined;
-    let stderrTail = '';
-    child.stderr?.on('data', (d: Buffer) => {
-      stderrTail = (stderrTail + d.toString('utf8')).slice(-2048); // 只留尾部摘要
-    });
-    child.on('error', (err) => {
-      this.setError(`spawn failed: ${err.message}`);
-    });
-    child.on('exit', (code, signal) => {
-      if (this.child !== child) return; // 旧实例（主动 stop 后）
-      this.child = undefined;
-      this.url = null;
-      // Node 崩溃转储的尾行只是版本号（"Node.js vX.Y.Z"）；优先取首个 Error 行
-      // 作为真实原因（如 Cannot find module / EADDRINUSE）——转储首行的
-      // "node:events:NNN" 只是 throw 位置，不是原因；兜底尾行。
-      const lines = stderrTail
-        .trim()
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean);
-      const detail = (
-        lines.find((l) => l.startsWith('Error')) ??
-        lines.find((l) => l.startsWith('node:')) ??
-        lines[lines.length - 1]
-      )?.slice(0, 120);
-      log.warn(SCOPE, 'lan relay exited', { code, signal, detail });
-      if (this.disposed || !this.enabled()) {
+      shouldRestart: () => !this.disposed && this.enabled(),
+      onSpawned: () => {
+        this.url = `wss://127.0.0.1:${LAN_RELAY_PORT}`; // 桌面腿走环回；手机腿用 LAN IP（同证书 SAN 覆盖）
+        this.lastError = undefined;
+        log.info(SCOPE, 'lan relay spawned', { port: LAN_RELAY_PORT, ips: this.certIps });
         this.deps.onStateChange();
-        return;
-      }
-      if (this.restarts >= MAX_RESTARTS) {
-        this.setError(`relay exited (code ${code})${detail ? ` — ${detail}` : ''}`);
-        return;
-      }
-      if (Date.now() - this.childStartedAt > HEALTHY_RUN_MS) this.restarts = 0;
-      // 端口被崩溃残留的孤儿/僵尸 relay 占用：触发异步回收（节流），随后正常退避重试。
-      if (stderrTail.includes('EADDRINUSE')) this.maybeReclaimPort();
-      const backoff = Math.min(RESTART_BACKOFF_MAX_MS, RESTART_DELAY_MS * 2 ** Math.min(this.restarts, 5));
-      const delayMs = Math.round(backoff * (0.8 + Math.random() * 0.4));
-      this.lastError = L(
-        'relay 已退出（' + code + '），' + Math.round(delayMs / 1000) + 's 后自动重试',
-        'relay exited (code ' + code + '); retrying in ' + Math.round(delayMs / 1000) + 's',
-      ); // 成功 spawn 时清空
-      this.restarts += 1;
-      this.restartTimer = setTimeout(() => {
-        this.restartTimer = undefined;
-        if (!this.disposed && this.enabled()) this.spawnRelay();
-      }, delayMs);
-      this.deps.onStateChange();
-    });
-    log.info(SCOPE, 'lan relay spawned', { port: LAN_RELAY_PORT, ips: this.certIps });
-    this.deps.onStateChange();
+      },
+      onSpawnError: (err: Error) => {
+        this.setError(`spawn failed: ${err.message}`);
+      },
+      onExit: ({ code, signal, detail, stderrTail, delayMs, exhausted }: {
+        code: number | null;
+        signal: NodeJS.Signals | null;
+        detail?: string;
+        stderrTail: string;
+        delayMs?: number;
+        exhausted: boolean;
+      }) => {
+        this.url = null;
+        log.warn(SCOPE, 'lan relay exited', { code, signal, detail });
+        if (this.disposed || !this.enabled()) {
+          this.deps.onStateChange();
+          return;
+        }
+        if (exhausted) {
+          this.setError(`relay exited (code ${code})${detail ? ` — ${detail}` : ''}`);
+          return;
+        }
+        // 端口被崩溃残留的孤儿/僵尸 relay 占用：触发异步回收（节流），随后正常退避重试。
+        if (stderrTail.includes('EADDRINUSE')) this.maybeReclaimPort();
+        if (delayMs !== undefined) {
+          this.lastError = L(
+            'relay 已退出（' + code + '），' + Math.round(delayMs / 1000) + 's 后自动重试',
+            'relay exited (code ' + code + '); retrying in ' + Math.round(delayMs / 1000) + 's',
+          ); // 成功 spawn 时清空
+        }
+        this.deps.onStateChange();
+      },
+      onRestartTick: () => this.spawnRelay(true),
+    };
+    if (isRestart) this.proc.restart(launchOpts);
+    else this.proc.start(launchOpts);
   }
 
   /** EADDRINUSE 自愈：回收崩溃残留的孤儿/僵尸 relay（节流、异步；随后退避重试自然接管）。 */
@@ -288,23 +302,11 @@ export class LanRelayService {
   }
 
   private stop(): void {
-    if (this.restartTimer) clearTimeout(this.restartTimer);
-    this.restartTimer = undefined;
-    const child = this.child;
-    this.child = undefined;
     const hadUrl = this.url !== null;
     this.url = null;
-    if (child) {
-      child.removeAllListeners();
-      child.stderr?.removeAllListeners();
-      try {
-        child.kill();
-      } catch {
-        /* already gone */
-      }
-    }
+    this.proc.stop();
+    this.activeSecret = undefined;
     this.lastError = undefined;
-    this.restarts = 0;
     if (hadUrl) this.deps.onStateChange();
   }
 

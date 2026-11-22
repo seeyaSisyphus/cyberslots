@@ -44,17 +44,22 @@ import { RemoteSyncVersionTracker } from './remoteSyncVersions';
 import {
   REMOTE_PROTOCOL_VERSION,
   isRemoteEventVisible,
+  isRemoteProviderEnabled,
   isRemoteVisible,
+  isValidRemoteProviderId,
   sanitizeDeviceTrustHours,
   type EngineInfo,
+  type LanRelayView,
   type PendingApproval,
   type RelayEnvelope,
   type RemoteNotificationItem,
   type RemoteQueueConsumedItem,
   type RemoteQueuedItem,
+  type RemoteRelayProviderView,
   type RemoteScreencastFrame,
   type RemoteStatusView,
   type SessionRuntimeView,
+  type TailscaleRelayView,
   type WebPushPayload,
 } from '@shared/remote';
 import { encodeScreencastBinary, screencastHeaderFromFrame } from '@shared/screencastBinary';
@@ -78,7 +83,14 @@ import { DeviceRegistry, RemoteError, tokenFingerprint } from './deviceRegistry'
 import { DeviceTransferManager } from './deviceTransfer';
 import { PairingManager } from './pairingManager';
 import { RelayLeg, type RelayLegCallbacks } from './relayLeg';
-import type { LanRelayService } from './lanRelay';
+import { ConfiguredExtraRelayProvider, ConfiguredPrimaryRelayProvider } from './configuredRelayProvider';
+import {
+  collectOrderedAdvertisedUrls,
+  collectOrderedLegSpecs,
+  sortRelayProviders,
+  type RelayLegSpec,
+  type RelayTransportProvider,
+} from './relayProvider';
 import { ApprovalTracker } from './approvalTracker';
 import { toSessionSummary } from './settingsProjection';
 import { readRemoteBackgroundCounts, readRemoteRuntimeSnapshot } from './sessionRuntimeMirror';
@@ -232,8 +244,10 @@ export class RemoteService {
   /** 多归腿表：key = relay URL；每条腿一条出站连接（生命周期/重连自理，relayLeg.ts）。 */
   private legs = new Map<string, RelayLeg>();
   private legSeq = 0;
-  /** 内置局域网中继（initRemoteService 组装后注入；关停/IP 变化经 onStateChange 回调 syncLegs）。 */
-  private lanRelay?: LanRelayService;
+  /** 通道提供方注册表（VPS 主/额外地址、Tailscale、LAN 及未来新通道统一注册，零具体类耦合）。 */
+  private readonly providers = new Map<string, RelayTransportProvider>();
+  /** 当前对账生效腿的元数据快照（key = leg URL；用于 CA 注入与状态视图下发来源 kind/label）。 */
+  private legMeta = new Map<string, RelayLegSpec>();
   /** 凭据/开关指纹（enabled|hostId|hostSecretEncrypted）：变化 → syncLegs 全腿重建
    *  （hostSecret 轮换必须用新 Authorization 重握手；无关设置变更保活既有连接）。 */
   private credsFingerprint = '';
@@ -303,11 +317,17 @@ export class RemoteService {
   ) {
     this.registry = new DeviceRegistry(deps.settings);
     this.transfer = new DeviceTransferManager(this.registry);
-    this.pairing = new PairingManager(this.registry, () => ({
-      relayUrl: this.settings().relayUrl,
-      hostId: this.settings().hostId,
-      relays: this.advertisedRelayUrls(),
-    }));
+    // 将基于设置手填的 VPS 主/额外中继也注册为标准通道，与 Tailscale/LAN 共用同一套对账/排序契约。
+    this.registerProvider(new ConfiguredPrimaryRelayProvider(() => this.settings()));
+    this.registerProvider(new ConfiguredExtraRelayProvider(() => this.settings()));
+    this.pairing = new PairingManager(this.registry, () => {
+      const relays = this.advertisedRelayUrls();
+      return {
+        relayUrl: this.settings().relayUrl || relays[0] || '',
+        hostId: this.settings().hostId,
+        relays,
+      };
+    });
     this.webPush = new WebPushService();
     this.inputUnlock = new InputUnlockManager(deps.settings);
     this.hub = new ScreencastHub({
@@ -400,12 +420,13 @@ export class RemoteService {
 
   private enabled(): boolean {
     const r = this.deps.settings.get().remote;
-    return !!r?.enabled && !!r.hostSecretEncrypted && isSecretStorageAvailable();
+    return !this.disposed && !!r?.enabled && !!r.hostSecretEncrypted && isSecretStorageAvailable();
   }
 
   private settings(): NonNullable<ReturnType<SettingsStore['get']>['remote']> & { relayExtraUrls: string[] } {
     const r = this.deps.settings.get().remote;
     return {
+      ...(r ?? {}),
       enabled: r?.enabled ?? false,
       relayUrl: r?.relayUrl ?? '',
       hostId: r?.hostId ?? '',
@@ -418,20 +439,22 @@ export class RemoteService {
     };
   }
 
-  /** 生效中继列表（桌面腿）= 主地址 + 内置局域网中继（环回，运行中才有）+ 额外地址；
-   *  去重、剔空；主地址永远第一。 */
-  private effectiveRelayUrls(): string[] {
-    const cfg = this.settings();
-    const lanUrl = this.lanRelay?.activeUrl();
-    return [...new Set([cfg.relayUrl, ...(lanUrl ? [lanUrl] : []), ...cfg.relayExtraUrls].filter((u) => !!u))];
+  private orderedProviders(): RelayTransportProvider[] {
+    return sortRelayProviders(this.providers.values());
   }
 
-  /** 手机端候选列表（配对码 / auth 响应）：主地址 + 本机中继的全部 LAN 地址 + 额外地址。
-   *  与桌面腿列表分开 —— 环回地址对手机无意义，手机要用 LAN IP。 */
+  private reportProviderError(provider: RelayTransportProvider, error: unknown): void {
+    log.warn(SCOPE, 'relay provider operation failed', { providerId: provider.id }, error);
+  }
+
+  /** 手机端候选列表（配对码 / auth 响应）：按已注册通道优先级聚合全部对外可接入 wss 地址。 */
   private advertisedRelayUrls(): string[] {
-    const cfg = this.settings();
-    const lanUrls = this.lanRelay?.phoneUrls() ?? [];
-    return [...new Set([cfg.relayUrl, ...lanUrls, ...cfg.relayExtraUrls].filter((u) => !!u))];
+    return collectOrderedAdvertisedUrls(this.providers.values(), (provider, err) => this.reportProviderError(provider, err));
+  }
+
+  /** 是否存在可用于生成配对码的有效中继（任一已注册通道提供了对外候选地址）。 */
+  hasPairingRelay(): boolean {
+    return this.enabled() && this.advertisedRelayUrls().length > 0;
   }
 
   /** 任一腿连通即在线（聚合状态）。 */
@@ -453,8 +476,8 @@ export class RemoteService {
       }
     },
     alive: () => !this.disposed && this.enabled(),
-    // 内置局域网中继的自签证书逐腿注入（其余腿走默认证书库）。
-    resolveCa: (url) => this.lanRelay?.caFor(url),
+    // 通道腿自带自定义 CA（如局域网自签证书）；其余走系统默认证书库。
+    resolveCa: (url) => this.legMeta.get(url)?.ca,
     onMessage: (leg, data) => this.onLegMessage(leg, data),
     // 重连后该腿所有旧 conn 状态失效；手机收到 relay.peerConnected 会重新 auth。
     onOpen: (leg) => {
@@ -470,14 +493,19 @@ export class RemoteService {
 
   /** 以当前设置为准对账腿集合：凭据/开关指纹变化 → 全腿重建（新 secret 重握手）；
    *  地址列表变化 → 增删对应腿；无关设置变更（主题/信任时长等）保活既有连接，
-   *  手机端不再被全场踢下线重认证。public：LanRelayService 状态变化时回调对齐。 */
+   *  手机端不再被全场踢下线重认证。public：通道提供方状态变化时回调对齐。 */
   syncLegs(): void {
+    if (this.disposed) return;
     const cfg = this.settings();
     const enabled = this.enabled();
     const fp = `${enabled}|${cfg.hostId}|${cfg.hostSecretEncrypted}`;
     const restartAll = fp !== this.credsFingerprint;
     this.credsFingerprint = fp;
-    const urls = enabled ? this.effectiveRelayUrls() : [];
+    const specs = enabled
+      ? collectOrderedLegSpecs(this.providers.values(), (provider, err) => this.reportProviderError(provider, err))
+      : [];
+    this.legMeta = new Map(specs.map((s) => [s.url, s]));
+    const urls = specs.map((s) => s.url);
     const keep = new Set(urls);
     for (const [url, leg] of [...this.legs]) {
       if (restartAll || !keep.has(url)) {
@@ -497,9 +525,10 @@ export class RemoteService {
     this.pushStatus();
   }
 
-  /** 设置变更后调用：按新配置对账腿集合（syncLegs 内含增删/重建与 pushStatus）；
+  /** 设置变更后调用：按新配置对账各通道与腿集合（syncLegs 内含增删/重建与 pushStatus）；
    *  无关设置变更保活既有连接，禁用时全腿拆除并清空全部状态。 */
   updateConfig(): void {
+    if (this.disposed) return;
     // 通知中心全量对账：禁用期间积压的旧通知不补发系统通知。
     this.knownNotificationIds = new Set(this.deps.notifications.list?.().map((i) => i.id) ?? []);
     this.runtimeCache.clear();
@@ -518,22 +547,42 @@ export class RemoteService {
       this.hub.stopAll();
       this.inputUnlock.clearAll('remote disabled');
     }
-    this.lanRelay?.sync(); // 内置局域网中继按开关对账（异步就绪后 onStateChange → syncLegs）
+    for (const provider of this.orderedProviders()) {
+      try {
+        provider.sync();
+      } catch (err) {
+        this.reportProviderError(provider, err);
+      }
+    }
     this.syncLegs();
   }
 
-  /** initRemoteService 组装后注入内置局域网中继（可选）。 */
-  setLanRelay(lanRelay: LanRelayService): void {
-    this.lanRelay = lanRelay;
+  /** 注册或替换远程传输通道提供方；替换时先换表再销毁旧实例，回调不会复活旧通道。 */
+  registerProvider(provider: RelayTransportProvider): void {
+    if (this.disposed) throw new Error('remote service disposed');
+    if (!isValidRemoteProviderId(provider.id)) throw new Error('invalid provider id');
+    const previous = this.providers.get(provider.id);
+    if (previous === provider) return;
+    this.providers.set(provider.id, provider);
+    if (previous) {
+      try {
+        previous.dispose();
+      } catch (err) {
+        this.reportProviderError(previous, err);
+      }
+      this.syncLegs();
+    }
   }
 
-  /** 导出内置局域网中继的手机端安装证书；未启用/未生成时抛错。 */
-  exportLanCert(): string {
-    if (!this.lanRelay) throw new Error('lan relay unavailable');
-    return this.lanRelay.exportCertPem();
+  /** 导出指定通道的手机安装证书（如 lan）；未启用/未支持时抛错。 */
+  exportProviderCert(providerId: string): string {
+    const provider = this.providers.get(providerId);
+    if (!provider?.exportCertificatePem) throw new Error(`${providerId} relay cert unavailable`);
+    return provider.exportCertificatePem();
   }
 
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
     this.hub.dispose();
     this.inputUnlock.clearAll('dispose');
@@ -547,7 +596,13 @@ export class RemoteService {
     this.offDeviceMetrics?.();
     this.offDeviceMetrics = undefined;
     this.attachedTerminals.clear();
-    this.lanRelay?.dispose();
+    for (const provider of this.orderedProviders()) {
+      try {
+        provider.dispose();
+      } catch (err) {
+        this.reportProviderError(provider, err);
+      }
+    }
     for (const leg of this.legs.values()) leg.dispose();
     this.legs.clear();
     powerMonitor.off('resume', this.onPowerWake);
@@ -1470,20 +1525,52 @@ export class RemoteService {
     const cfg = this.settings();
     const legs = [...this.legs.values()];
     const connected = legs.some((l) => l.connected);
+    const defaultLan: LanRelayView = { enabled: false, running: false, url: null };
+    const defaultTailscale: TailscaleRelayView = { enabled: false, running: false, state: 'disabled', url: null, pwaUrl: null };
+    const lanRelay = (this.providers.get('lan')?.statusView?.() as LanRelayView | undefined) ?? defaultLan;
+    const tailscaleRelay =
+      (this.providers.get('tailscale')?.statusView?.() as TailscaleRelayView | undefined) ?? defaultTailscale;
+    const relayProviders: RemoteRelayProviderView[] = [];
+    for (const provider of this.orderedProviders()) {
+      try {
+        const summary = provider.statusSummary?.();
+        if (summary) relayProviders.push({ ...summary, id: provider.id, kind: provider.kind });
+      } catch (err) {
+        this.reportProviderError(provider, err);
+        relayProviders.push({
+          id: provider.id,
+          kind: provider.kind,
+          enabled: isRemoteProviderEnabled(this.deps.settings.get().remote, provider.id),
+          running: false,
+          state: 'error',
+          url: null,
+          error: err instanceof Error ? err.message : String(err),
+          capabilities: { retry: true },
+        });
+      }
+    }
     return {
       enabled: cfg.enabled,
       connected,
       relayUrl: cfg.relayUrl,
       relayExtraUrls: cfg.relayExtraUrls,
-      relays: legs.map((l) => ({
-        url: l.url,
-        connected: l.connected,
-        reconnectAttempt: l.connected ? 0 : l.reconnectAttempt,
-        ...(l.lastError ? { lastError: l.lastError } : {}),
-      })),
+      relays: legs.map((l) => {
+        const meta = this.legMeta.get(l.url);
+        return {
+          url: l.url,
+          ...(meta ? { kind: meta.kind } : {}),
+          ...(meta?.label ? { label: meta.label } : {}),
+          connected: l.connected,
+          reconnectAttempt: l.connected ? 0 : l.reconnectAttempt,
+          ...(l.lastError ? { lastError: l.lastError } : {}),
+        };
+      }),
       hostId: cfg.hostId,
       hostSecretPresent: !!cfg.hostSecretEncrypted,
-      lanRelay: this.lanRelay?.view() ?? { enabled: false, running: false, url: null },
+      lanRelay,
+      tailscaleRelay,
+      relayProviders,
+      canGeneratePairing: this.hasPairingRelay(),
       devices: this.registry.list(),
       deviceTrustHours: cfg.deviceTrustHours,
       mobileTheme: cfg.mobileTheme ?? 'dark',

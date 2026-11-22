@@ -18,6 +18,7 @@ import type {
   AntigravityWarmupStatus,
 } from './antigravityWarmup';
 import type { RemoteSyncEnvelopeMeta } from './remoteSync';
+import { cutText } from './text';
 export type { RemoteSyncEnvelopeMeta };
 export type {
   AntigravityWarmupAccountStatus,
@@ -56,6 +57,9 @@ import type {
   ProviderQuotaInfo,
   QuotaTierInfo,
   RaceArtifactSelection,
+  RemoteProviderOptionValue,
+  RemoteProviderSetting,
+  RemoteSettings,
   ReviewFindings,
   SessionCapabilities,
   ShadowRefusal,
@@ -164,6 +168,186 @@ export { type PairedDevicePublic, type RemoteDeviceRecord } from './types';
 export type { OmpAccountQuota, OmpModelFamily, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, QuotaTierInfo };
 
 export const REMOTE_PROTOCOL_VERSION = 1;
+/** Tailscale Serve 通道固定使用的本机回环与外部 HTTPS 端口（避开 443 与 LAN 9190）。 */
+export const TAILSCALE_RELAY_PORT = 9191;
+
+/** 远程传输通道归属类型：内置类型 + 开放 string 扩展（新增通道无需改枚举即可透传）。 */
+export type RelayTransportKind = 'primary' | 'tailscale' | 'lan' | 'extra' | (string & {});
+
+const PROVIDER_ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const PROTO_POLLUTE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** 校验远程通道 id 格式（防原型链污染与非法键）。 */
+export function isValidRemoteProviderId(id: string): boolean {
+  return PROVIDER_ID_RE.test(id) && !PROTO_POLLUTE_KEYS.has(id);
+}
+
+/**
+ * 读取指定通道是否启用（单一真源）：
+ * 优先读取 `settings.remote.providers[id].enabled`，未显式配置时回落兼容旧版顶层布尔字段。
+ */
+export function isRemoteProviderEnabled(
+  remote: Pick<RemoteSettings, 'providers' | 'lanRelayEnabled' | 'tailscaleRelayEnabled'> | undefined,
+  providerId: string,
+): boolean {
+  if (!remote || !isValidRemoteProviderId(providerId)) return false;
+  const entry = remote.providers && Object.prototype.hasOwnProperty.call(remote.providers, providerId)
+    ? remote.providers[providerId]
+    : undefined;
+  if (entry && typeof entry.enabled === 'boolean') return entry.enabled;
+  if (providerId === 'lan') return remote.lanRelayEnabled === true;
+  if (providerId === 'tailscale') return remote.tailscaleRelayEnabled === true;
+  return false;
+}
+
+/** 消毒单个通道 options 对象；无有效键值时返回 undefined。 */
+export function sanitizeRemoteProviderOptions(raw: unknown): Record<string, RemoteProviderOptionValue> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, RemoteProviderOptionValue> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isValidRemoteProviderId(k)) continue;
+    if (typeof v === 'string') {
+      out[k] = cutText(v, 512);
+      count += 1;
+    } else if (typeof v === 'number' && Number.isFinite(v)) {
+      out[k] = v;
+      count += 1;
+    } else if (typeof v === 'boolean') {
+      out[k] = v;
+      count += 1;
+    }
+    if (count >= 16) break;
+  }
+  return count > 0 ? out : undefined;
+}
+
+/** 消毒 `settings.remote.providers` 映射；全空则返回 undefined。 */
+export function sanitizeRemoteProvidersMap(raw: unknown): Record<string, RemoteProviderSetting> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, RemoteProviderSetting> = {};
+  let count = 0;
+  for (const [id, entryRaw] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isValidRemoteProviderId(id)) continue;
+    if (!entryRaw || typeof entryRaw !== 'object' || Array.isArray(entryRaw)) continue;
+    const rec = entryRaw as Record<string, unknown>;
+    const hasBoolEnabled = typeof rec.enabled === 'boolean';
+    const options = sanitizeRemoteProviderOptions(rec.options);
+    if (!hasBoolEnabled && !options) continue;
+    out[id] = {
+      ...(hasBoolEnabled ? { enabled: rec.enabled as boolean } : {}),
+      ...(options ? { options } : {}),
+    };
+    count += 1;
+    if (count >= 16) break;
+  }
+  return count > 0 ? out : undefined;
+}
+
+/** `remote:configure` 提交的单个通道配置补丁形态（与 `RemoteConfigureRequest.providers` 对齐）。 */
+export interface RemoteProviderPatchInput {
+  enabled?: boolean;
+  options?: Record<string, string | number | boolean | null>;
+}
+
+/**
+ * 合并可扩展通道配置补丁与兼容布尔开关（`lanRelayEnabled` / `tailscaleRelayEnabled`）：
+ * 保持新旧两套写入字段与 `isRemoteProviderEnabled` 单一真源始终一致；
+ * 同一请求冲突时显式 `providers[id].enabled` 优先，legacy 字段只补丁未覆盖的通道。
+ */
+export function applyRemoteProviderConfigPatch(
+  current: Pick<RemoteSettings, 'providers' | 'lanRelayEnabled' | 'tailscaleRelayEnabled'>,
+  patch: {
+    providers?: Record<string, RemoteProviderPatchInput | null>;
+    lanRelayEnabled?: boolean;
+    tailscaleRelayEnabled?: boolean;
+  },
+): Pick<RemoteSettings, 'providers' | 'lanRelayEnabled' | 'tailscaleRelayEnabled'> {
+  const nextProviders: Record<string, RemoteProviderSetting> = current.providers
+    ? Object.fromEntries(
+        Object.entries(current.providers).map(([k, v]) => [
+          k,
+          { ...v, ...(v.options ? { options: { ...v.options } } : {}) },
+        ]),
+      )
+    : {};
+  let lanRelayEnabled = current.lanRelayEnabled === true ? true : undefined;
+  let tailscaleRelayEnabled = current.tailscaleRelayEnabled === true ? true : undefined;
+  const explicitEnabledProviders = new Set<string>();
+
+  if (patch.providers !== undefined) {
+    if (!patch.providers || typeof patch.providers !== 'object' || Array.isArray(patch.providers)) {
+      throw new Error('invalid providers');
+    }
+    for (const [id, entryPatch] of Object.entries(patch.providers)) {
+      if (!isValidRemoteProviderId(id)) throw new Error('invalid provider id');
+      if (entryPatch === null) {
+        explicitEnabledProviders.add(id);
+        delete nextProviders[id];
+        if (id === 'lan') lanRelayEnabled = undefined;
+        if (id === 'tailscale') tailscaleRelayEnabled = undefined;
+        continue;
+      }
+      if (!entryPatch || typeof entryPatch !== 'object' || Array.isArray(entryPatch)) {
+        throw new Error('invalid provider config');
+      }
+      if (entryPatch.enabled !== undefined && typeof entryPatch.enabled !== 'boolean') {
+        throw new Error('invalid provider enabled');
+      }
+      const prev = Object.prototype.hasOwnProperty.call(nextProviders, id) ? nextProviders[id]! : {};
+      const mergedOptionsRaw: Record<string, unknown> = { ...(prev.options ?? {}) };
+      if (entryPatch.options !== undefined) {
+        if (!entryPatch.options || typeof entryPatch.options !== 'object' || Array.isArray(entryPatch.options)) {
+          throw new Error('invalid provider options');
+        }
+        for (const [ok, ov] of Object.entries(entryPatch.options)) {
+          if (!isValidRemoteProviderId(ok)) throw new Error('invalid provider option key');
+          if (ov === null) delete mergedOptionsRaw[ok];
+          else mergedOptionsRaw[ok] = ov;
+        }
+      }
+      const cleanOptions = sanitizeRemoteProviderOptions(mergedOptionsRaw);
+      const nextEnabled = typeof entryPatch.enabled === 'boolean' ? entryPatch.enabled : prev.enabled;
+      if (nextEnabled === undefined && !cleanOptions) {
+        delete nextProviders[id];
+      } else {
+        nextProviders[id] = {
+          ...(nextEnabled !== undefined ? { enabled: nextEnabled } : {}),
+          ...(cleanOptions ? { options: cleanOptions } : {}),
+        };
+      }
+      if (typeof entryPatch.enabled === 'boolean') {
+        explicitEnabledProviders.add(id);
+        if (id === 'lan') lanRelayEnabled = entryPatch.enabled ? true : undefined;
+        if (id === 'tailscale') tailscaleRelayEnabled = entryPatch.enabled ? true : undefined;
+      }
+    }
+  }
+
+  if (patch.lanRelayEnabled !== undefined && !explicitEnabledProviders.has('lan')) {
+    lanRelayEnabled = patch.lanRelayEnabled === true ? true : undefined;
+    const existing = Object.prototype.hasOwnProperty.call(nextProviders, 'lan') ? nextProviders.lan : undefined;
+    if (existing) {
+      if (existing.options) nextProviders.lan = { ...existing, enabled: patch.lanRelayEnabled === true };
+      else delete nextProviders.lan;
+    }
+  }
+  if (patch.tailscaleRelayEnabled !== undefined && !explicitEnabledProviders.has('tailscale')) {
+    tailscaleRelayEnabled = patch.tailscaleRelayEnabled === true ? true : undefined;
+    const existing = Object.prototype.hasOwnProperty.call(nextProviders, 'tailscale') ? nextProviders.tailscale : undefined;
+    if (existing) {
+      if (existing.options) nextProviders.tailscale = { ...existing, enabled: patch.tailscaleRelayEnabled === true };
+      else delete nextProviders.tailscale;
+    }
+  }
+
+  const sanitizedProviders = sanitizeRemoteProvidersMap(nextProviders);
+  return {
+    ...(sanitizedProviders ? { providers: sanitizedProviders } : {}),
+    ...(lanRelayEnabled ? { lanRelayEnabled: true } : {}),
+    ...(tailscaleRelayEnabled ? { tailscaleRelayEnabled: true } : {}),
+  };
+}
 
 /** 设备信任窗口（滑动，按小时计）：距上次成功认证/活跃超过该时长后，
  *  该设备令牌自动过期并从台账移除，手机需重新扫码。 */
@@ -1991,9 +2175,65 @@ export interface LanRelayView {
   error?: string;
 }
 
+export type TailscaleRelayState =
+  | 'disabled'
+  | 'checking'
+  | 'running'
+  | 'not_installed'
+  | 'not_running'
+  | 'magicdns_disabled'
+  | 'serve_disabled'
+  | 'permission_denied'
+  | 'error';
+
+/** Tailscale Serve 免费加密通道状态视图（设置页卡片数据源）。 */
+export interface TailscaleRelayView {
+  enabled: boolean;
+  running: boolean;
+  state: TailscaleRelayState;
+  /** 手机端 wss 地址（wss://<dnsName>:9191）；未就绪为 null。 */
+  url: string | null;
+  /** 手机浏览器打开 PWA 的 https 地址（https://<dnsName>:9191）；未就绪为 null。 */
+  pwaUrl: string | null;
+  /** 本机 Tailscale MagicDNS 域名（去尾点）。 */
+  dnsName?: string;
+  /** 若 Tailnet 尚未开启 Serve / HTTPS，CLI 返回的控制台开启链接。 */
+  actionUrl?: string;
+  error?: string;
+}
+
+/** 通用可扩展通道状态视图（未来新通道自动生成设置卡片，无需强耦合修改 RemoteStatusView 顶层字段）。 */
+export interface RemoteRelayProviderView {
+  id: string;
+  kind: RelayTransportKind;
+  /** 通道展示名（UI 兜底标签）。 */
+  label?: string;
+  /** 通道说明文案。 */
+  hint?: string;
+  enabled: boolean;
+  running: boolean;
+  state?: string;
+  /** 手机端可用接入 wss 地址（首个）；未就绪为 null。 */
+  url: string | null;
+  /** 手机浏览器访问 PWA 的 https 地址（若有）。 */
+  pwaUrl?: string | null;
+  /** 需要用户在外部网页授权的链接（若有）。 */
+  actionUrl?: string;
+  error?: string;
+  /** 通用卡片交互能力声明。 */
+  capabilities?: {
+    qr?: boolean;
+    retry?: boolean;
+  };
+}
+
 /** 单条 relay 出站连接（腿）的状态视图：多归时每条地址一腿。 */
 export interface RemoteRelayLegView {
   url: string;
+  /** 腿所属通道类型（由注册表提供，UI 直接消费、不再按端口号反推）。 */
+  kind?: RelayTransportKind;
+  /** 通道可读展示名（未来新通道可直接声明标签）。 */
+  label?: string;
   connected: boolean;
   reconnectAttempt: number;
   lastError?: string;
@@ -2009,8 +2249,14 @@ export interface RemoteStatusView {
   relayExtraUrls: string[];
   /** 每腿连接状态明细（含主地址腿）。 */
   relays: RemoteRelayLegView[];
-  /** 内置局域网中继状态（设置页卡片）。 */
+  /** 内置局域网中继状态（设置页专卡）。 */
   lanRelay: LanRelayView;
+  /** Tailscale Serve 加密通道状态（设置页专卡）。 */
+  tailscaleRelay: TailscaleRelayView;
+  /** 已注册的传输通道摘要列表（供扩展通道通用 UI 与诊断统一读取）。 */
+  relayProviders?: RemoteRelayProviderView[];
+  /** 是否存在任一可用于生成配对码的通道（主进程裁决单一真源）。 */
+  canGeneratePairing?: boolean;
   hostId: string;
   /** hostSecret 是否已生成（渲染层据此启用「显示」按钮；值本身永不外发）。 */
   hostSecretPresent: boolean;

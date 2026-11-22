@@ -184,8 +184,9 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   'tool-title': ['titleGen', 'titleGenProgram', 'titleGenAi', 'titleGenBaseUrl', 'titleGenApiKey', 'titleGenModel'],
   'tool-worktree': ['worktreePromptCommitLabel', 'worktreePromptConflictLabel', 'worktreePromptReset', 'wtManageSection', 'wtManageBranchesSection'],
   'tool-remote': [
-    'remoteEnableLabel', 'remoteRelayUrl', 'remoteDeviceTrustLabel', 'remoteMobilePrefsTitle',
-    'remoteHostSecret', 'remoteGenerateQr', 'remoteDevices', 'remotePushDevices',
+    'remoteEnableLabel', 'remoteRelaysSection', 'remoteRelayUrl', 'remoteTailscaleLabel', 'remoteLanRelayLabel',
+    'remoteDeviceTrustLabel', 'remoteMobilePrefsTitle', 'remoteCastLabel',
+    'remotePairingSection', 'remoteHostSecret', 'remoteGenerateQr', 'remoteDevices', 'remotePushDevices',
   ],
 };
 

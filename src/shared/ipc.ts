@@ -1600,6 +1600,12 @@ export interface TrustCheckResult {
   source: 'store' | 'engine' | 'exempt';
 }
 
+/** 单个可扩展远程传输通道的配置补丁（null 表示移除该字段/选项）。 */
+export interface RemoteProviderConfigurePatch {
+  enabled?: boolean;
+  options?: Record<string, string | number | boolean | null>;
+}
+
 /** remoteConfigure 请求：启用/停用远程 + 可选更新 relay 地址与设备信任时长。 */
 export interface RemoteConfigureRequest {
   enabled: boolean;
@@ -1607,8 +1613,12 @@ export interface RemoteConfigureRequest {
   relayUrl?: string;
   /** 额外中继地址（多归）：整体替换；仅 ws:// wss://、与主地址去重、最多 4 条。省略 = 保持当前值。 */
   relayExtraUrls?: string[];
-  /** 内置局域网中继开关；省略 = 保持当前值。 */
+  /** 可扩展通道配置补丁（按通道 id 合并，值为 null 移除对应通道配置）；新通道统一走此入口。 */
+  providers?: Record<string, RemoteProviderConfigurePatch | null>;
+  /** 兼容旧版：内置局域网中继开关；省略 = 保持当前值。 */
   lanRelayEnabled?: boolean;
+  /** 兼容旧版：Tailscale Serve 免费加密通道开关；省略 = 保持当前值。 */
+  tailscaleRelayEnabled?: boolean;
   /** true = 强制生成新 hostSecret 覆盖旧值（旧密钥立即失效，需同步 VPS env）。 */
   rotateSecret?: boolean;
   /** 设备信任窗口（小时，1–8760）；省略 = 保持当前值。 */

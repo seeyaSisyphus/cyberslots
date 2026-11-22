@@ -443,6 +443,14 @@ export interface RemoteDeviceRecord extends PairedDevicePublic {
   tokenHash: string;
 }
 
+export type RemoteProviderOptionValue = string | number | boolean;
+
+/** 单个远程传输通道的持久化设置条目（用于 settings.remote.providers 按通道 id 索引）。 */
+export interface RemoteProviderSetting {
+  enabled?: boolean;
+  options?: Record<string, RemoteProviderOptionValue>;
+}
+
 /** 远程控制设置组（settings.remote）。 */
 export interface RemoteSettings {
   enabled: boolean;
@@ -451,8 +459,12 @@ export interface RemoteSettings {
   /** 额外中继地址（多归 multi-homing）：桌面同时连接 relayUrl + 本列表全部地址；
    *  手机端经配对码/auth 响应获得候选列表，可手动切换（如家中局域网 relay / 外出 VPS relay）。 */
   relayExtraUrls?: string[];
-  /** 应用内置局域网中继开关（本机腿；自签证书 + 内置 spawn relay.js，见 lanRelay.ts）。 */
+  /** 可扩展传输通道配置映射（按通道 id 索引；新增通道写这里，无需再向顶层平铺字段）。 */
+  providers?: Record<string, RemoteProviderSetting>;
+  /** 兼容旧版：应用内置局域网中继开关（新写入与读取经 @shared/remote 的 isRemoteProviderEnabled 对齐）。 */
   lanRelayEnabled?: boolean;
+  /** 兼容旧版：Tailscale Serve 免费加密通道开关（新写入与读取经 @shared/remote 的 isRemoteProviderEnabled 对齐）。 */
+  tailscaleRelayEnabled?: boolean;
   /** 本机在 relay 侧的标识（首次启用 randomUUID()，非秘密；注册权在 hostSecret）。 */
   hostId: string;
   /** Electron safeStorage 加密后的 base64；解密失败 = 远程拒绝启用（fail closed）。 */

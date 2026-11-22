@@ -65,16 +65,26 @@ describe('DeviceRegistry', () => {
     expect(sanitizeDeviceTrustHours(999999)).toBe(24 * 365);
   });
 
-  it('touchLastSeen 重写设置时透传非受管字段（lanRelayEnabled 等不被抹掉）', () => {
+  it('touchLastSeen 重写设置时透传非受管字段（lanRelayEnabled / tailscaleRelayEnabled 等不被抹掉）', () => {
     const store = fakeStore(remote());
     const reg = new DeviceRegistry(store);
     const issued = reg.issueDeviceToken('Phone');
-    // 模拟配置页打开局域网中继后，手机 ping 触发节流的 lastSeenAt 落盘。
+    // 模拟配置页打开局域网中继、Tailscale 与扩展通道后，手机 ping 触发节流的 lastSeenAt 落盘。
     store._peek().remote.lanRelayEnabled = true;
+    store._peek().remote.tailscaleRelayEnabled = true;
+    store._peek().remote.providers = {
+      tailscale: { enabled: true },
+      cloudflare: { enabled: true, options: { mode: 'named' } },
+    };
     reg.touchLastSeen(issued.device.deviceId);
-    // 首调必写（无节流基线）：白名单重建不得丢字段。
+    // 首调必写（无节流基线）：全量透传不得丢任何扩展通道字段。
     const after = store._peek().remote;
     expect(after.lanRelayEnabled).toBe(true);
+    expect(after.tailscaleRelayEnabled).toBe(true);
+    expect(after.providers).toEqual({
+      tailscale: { enabled: true },
+      cloudflare: { enabled: true, options: { mode: 'named' } },
+    });
     expect(after.devices[0]!.lastSeenAt).toBeGreaterThan(issued.device.pairedAt - 1);
   });
 });

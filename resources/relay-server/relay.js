@@ -18,8 +18,11 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { isIP } = require('net');
 const { WebSocketServer } = require('ws');
 const PORT = parseInt(process.env.RELAY_PORT || '9090', 10);
+const HOST = process.env.RELAY_HOST || undefined;
+const TRUST_LOCAL_PROXY_IP = process.env.RELAY_TRUST_PROXY_IP === '1';
 const HOST_SECRET = process.env.RELAY_HOST_SECRET || '';
 // 可选内置 TLS（局域网多归 wss）：两个 PEM 路径同时提供才生效。
 const TLS_CERT = process.env.RELAY_TLS_CERT || '';
@@ -65,7 +68,7 @@ const MAX_PAYLOAD = 32 * 1024 * 1024;
 const SOFT_PAYLOAD_WARN = 8 * 1024 * 1024;
 const MAX_CLIENTS_PER_HOST = 8; // 单 host 最多 8 台手机
 const MAX_CONNS_PER_IP = 16; // 单 IP 总连接数上限（含 host/client）
-const HOST_GONE_GRACE_MS = 5 * 60 * 1000; // host 失联后给存量 client 的宽限期
+const HOST_GONE_GRACE_MS = Math.max(50, Number.parseInt(process.env.RELAY_HOST_GONE_GRACE_MS || '300000', 10) || 300_000); // host 失联后给存量 client 的宽限期
 // 慢消费者清场：ws 待发字节连续两拍（≈30~60s）超阈值，说明下行链路劣化或对端 doze ——
 // TCP FIFO 下所有新帧（含 ping/pong 与 ping 回包）都排在陈年老数据后面，RTT 秒级且永不自愈。
 // 阈值远低于单帧上限（32MiB），合法大帧的瞬时突发不会连续两拍超限，不误杀。
@@ -142,7 +145,14 @@ function serveStatic(req, res) {
     return;
   }
 
-  const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  let urlPath;
+  try {
+    urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end('Bad Request');
+    return;
+  }
   let safePath = path.normalize(urlPath).replace(/^(\.\.[/\\])+/, '');
   if (safePath === '/' || safePath === '\\' || !safePath) safePath = '/index.html';
 
@@ -252,15 +262,16 @@ function serveStatic(req, res) {
 }
 
 const wss = (() => {
+  const onListening = () => console.log(`relay listening on :${PORT}${TLS_CERT ? ' (tls)' : ''}`);
   if (TLS_CERT && TLS_KEY) {
     const https = require('https');
     const server = https.createServer({ cert: fs.readFileSync(TLS_CERT), key: fs.readFileSync(TLS_KEY) }, serveStatic);
-    server.listen(PORT);
+    server.listen(PORT, HOST, onListening);
     return new WebSocketServer({ server, maxPayload: MAX_PAYLOAD, perMessageDeflate: PER_MESSAGE_DEFLATE });
   }
   const http = require('http');
   const server = http.createServer(serveStatic);
-  server.listen(PORT);
+  server.listen(PORT, HOST, onListening);
   return new WebSocketServer({ server, maxPayload: MAX_PAYLOAD, perMessageDeflate: PER_MESSAGE_DEFLATE });
 })();
 // hostId → { host, clients: Map<connId, ws>, hostGoneAt? }
@@ -296,11 +307,24 @@ function closePair(hostId, pair) {
   for (const w of pair.clients.values()) {
     if (w.readyState === 1) w.close(4001, 'host gone');
   }
-  peers.delete(hostId);
+  if (peers.get(hostId) === pair) peers.delete(hostId);
+}
+
+function clientIpFromReq(req) {
+  const remote = req.socket.remoteAddress || 'unknown';
+  if (
+    TRUST_LOCAL_PROXY_IP &&
+    (remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1')
+  ) {
+    const xff = req.headers['x-forwarded-for'];
+    const first = typeof xff === 'string' ? xff.split(',')[0].trim() : '';
+    if (first && isIP(first)) return first;
+  }
+  return remote;
 }
 
 wss.on('connection', (ws, req) => {
-  const ip = req.socket.remoteAddress || 'unknown';
+  const ip = clientIpFromReq(req);
   if ((ipCount.get(ip) ?? 0) >= MAX_CONNS_PER_IP) {
     ws.close(4029, 'too many connections');
     return;
@@ -308,7 +332,14 @@ wss.on('connection', (ws, req) => {
   ipCount.set(ip, (ipCount.get(ip) ?? 0) + 1);
   ws.ip = ip;
 
-  const url = new URL(req.url, 'http://relay.invalid');
+  let url;
+  try {
+    url = new URL(req.url, 'http://relay.invalid');
+  } catch {
+    ws.close(4000, 'invalid request url');
+    decIp(ip);
+    return;
+  }
   const role = url.searchParams.get('role');
   const hostId = (url.searchParams.get('id') || '').toLowerCase();
 
@@ -491,7 +522,7 @@ wss.on('connection', (ws, req) => {
       pair.clients.delete(connId);
       toHost(relayFrame('relay.peerGone', { role: 'client', conn: connId }));
     }
-    if (!pair.host && pair.clients.size === 0) peers.delete(hostId);
+    if (!pair.host && pair.clients.size === 0 && peers.get(hostId) === pair) peers.delete(hostId);
   });
 
   ws.on('error', () => {});
@@ -545,5 +576,3 @@ setInterval(() => {
     }
   }
 }, HEARTBEAT_INTERVAL_MS);
-
-console.log(`relay listening on :${PORT}${TLS_CERT ? ' (tls)' : ''}`);

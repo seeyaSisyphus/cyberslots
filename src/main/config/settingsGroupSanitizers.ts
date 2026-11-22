@@ -7,7 +7,7 @@ import type {
   RemoteSettings,
   UsageGroupingSettings,
 } from '@shared/types';
-import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin } from '@shared/remote';
+import { sanitizeDeviceTrustHours, sanitizeRemoteProvidersMap, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { defaultSTTSettings, resolveVertexCredentialsPatch, type STTProviderType, type STTSettings } from '@shared/stt';
 import { WEB_VIEWPORT_PRESETS, type WebBrowserSettings } from '@shared/webBrowser';
 
@@ -36,7 +36,10 @@ export function sanitizeRemoteSettings(raw: unknown): RemoteSettings | undefined
     ...(mobileLanguage ? { mobileLanguage } : {}),
   };
   out.enabled = r.enabled === true; // 非布尔一律 false
+  const providers = sanitizeRemoteProvidersMap(r.providers);
+  if (providers) out.providers = providers;
   if (r.lanRelayEnabled === true) out.lanRelayEnabled = true;
+  if (r.tailscaleRelayEnabled === true) out.tailscaleRelayEnabled = true;
   if (typeof r.relayUrl === 'string') {
     try {
       const u = new URL(r.relayUrl);

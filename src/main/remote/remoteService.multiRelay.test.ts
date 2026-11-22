@@ -199,4 +199,180 @@ describe('RemoteService 多归（multi-homing）', () => {
     expect(svc.statusView().relays).toEqual([]);
     svc.dispose();
   });
+
+  it('Tailscale Serve 注入：零 VPS 主地址时兜底进 PairingOffer.relay、双端各自用回环与 ts.net 地址', () => {
+    const remote: RemoteSettings = {
+      enabled: true,
+      relayUrl: '',
+      tailscaleRelayEnabled: true,
+      hostId: 'b1ee489f-60a4-4670-82ef-2f341d21f032',
+      hostSecretEncrypted: 'encrypted',
+      devices: [],
+      deviceTrustHours: 168,
+    };
+    const svc = new RemoteService(
+      {
+        settings: settingsStore(remote),
+        sessions: {} as RemoteServiceDeps['sessions'],
+        notifications: {} as RemoteServiceDeps['notifications'],
+        cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
+      },
+      () => undefined,
+    );
+    const tsRelay = {
+      id: 'tailscale',
+      kind: 'tailscale' as const,
+      priority: 10,
+      legSpecs: () => [{ url: 'ws://127.0.0.1:9191', kind: 'tailscale' as const }],
+      advertisedUrls: () => ['wss://my-pc.tail1234.ts.net:9191'],
+      statusView: () => ({
+        enabled: true,
+        running: true,
+        state: 'running' as const,
+        url: 'wss://my-pc.tail1234.ts.net:9191',
+        pwaUrl: 'https://my-pc.tail1234.ts.net:9191',
+        dnsName: 'my-pc.tail1234.ts.net',
+      }),
+      sync: vi.fn(),
+      dispose: vi.fn(),
+    };
+    svc.registerProvider(tsRelay);
+    svc.updateConfig();
+
+    const legs = (svc as unknown as { legs: Map<string, unknown> }).legs;
+    expect([...legs.keys()]).toEqual(['ws://127.0.0.1:9191']);
+    expect(svc.hasPairingRelay()).toBe(true);
+    const { offer } = svc.pairing.generateInvite();
+    expect(offer.relay).toBe('wss://my-pc.tail1234.ts.net:9191');
+    expect(offer.relays).toEqual(['wss://my-pc.tail1234.ts.net:9191']);
+    expect(svc.statusView().tailscaleRelay.running).toBe(true);
+    expect(svc.statusView().relays[0]?.kind).toBe('tailscale');
+    expect(svc.statusView().canGeneratePairing).toBe(true);
+    expect(tsRelay.sync).toHaveBeenCalledTimes(1);
+
+    svc.dispose();
+    expect(tsRelay.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('扩展演练：注册第 3 个虚拟隧道通道（如 cloudflare）无需改 RemoteService 即可接入腿排序、自定义 CA、配对与清理', () => {
+    const remote: RemoteSettings = {
+      enabled: true,
+      relayUrl: '',
+      relayExtraUrls: ['wss://fallback.example.com/ws'],
+      hostId: 'b1ee489f-60a4-4670-82ef-2f341d21f032',
+      hostSecretEncrypted: 'encrypted',
+      devices: [],
+      deviceTrustHours: 168,
+    };
+    const svc = new RemoteService(
+      {
+        settings: settingsStore(remote),
+        sessions: {} as RemoteServiceDeps['sessions'],
+        notifications: {} as RemoteServiceDeps['notifications'],
+        cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
+      },
+      () => undefined,
+    );
+    const cfProvider = {
+      id: 'cloudflare',
+      kind: 'cloudflare',
+      priority: 30,
+      legSpecs: () => [{ url: 'ws://127.0.0.1:9192', kind: 'cloudflare', label: 'Cloudflare Tunnel', ca: 'CUSTOM-PEM' }],
+      advertisedUrls: () => ['wss://demo.trycloudflare.com'],
+      statusSummary: () => ({
+        id: 'cloudflare',
+        kind: 'cloudflare',
+        label: 'Cloudflare Tunnel',
+        enabled: true,
+        running: true,
+        url: 'wss://demo.trycloudflare.com',
+        pwaUrl: 'https://demo.trycloudflare.com',
+        capabilities: { qr: true, retry: true },
+      }),
+      exportCertificatePem: () => 'CUSTOM-PEM',
+      sync: vi.fn(),
+      dispose: vi.fn(),
+    };
+
+    svc.registerProvider(cfProvider);
+    svc.updateConfig();
+
+    const legs = (svc as unknown as { legs: Map<string, unknown> }).legs;
+    // priority 30 < extra priority 100：自定义隧道自动排在额外中继之前
+    expect([...legs.keys()]).toEqual(['ws://127.0.0.1:9192', 'wss://fallback.example.com/ws']);
+    const view = svc.statusView();
+    expect(view.relays).toEqual([
+      expect.objectContaining({ url: 'ws://127.0.0.1:9192', kind: 'cloudflare', label: 'Cloudflare Tunnel' }),
+      expect.objectContaining({ url: 'wss://fallback.example.com/ws', kind: 'extra' }),
+    ]);
+    expect(view.relayProviders).toEqual([
+      expect.objectContaining({ id: 'cloudflare', label: 'Cloudflare Tunnel', pwaUrl: 'https://demo.trycloudflare.com' }),
+    ]);
+    expect(view.canGeneratePairing).toBe(true);
+    expect(svc.exportProviderCert('cloudflare')).toBe('CUSTOM-PEM');
+    const { offer } = svc.pairing.generateInvite();
+    expect(offer.relay).toBe('wss://demo.trycloudflare.com');
+    expect(offer.relays).toEqual(['wss://demo.trycloudflare.com', 'wss://fallback.example.com/ws']);
+
+    svc.dispose();
+    expect(cfProvider.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('Provider 替换销毁旧实例；dispose 后迟到回调与重复清理均不会复活 RelayLeg', () => {
+    const svc = makeService();
+    const previous = {
+      id: 'cloudflare',
+      kind: 'cloudflare',
+      legSpecs: () => [],
+      advertisedUrls: () => [],
+      sync: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const next = {
+      id: 'cloudflare',
+      kind: 'cloudflare',
+      legSpecs: () => [{ url: 'ws://127.0.0.1:9192', kind: 'cloudflare' }],
+      advertisedUrls: () => [],
+      sync: vi.fn(),
+      dispose: vi.fn(),
+    };
+    svc.registerProvider(previous);
+    svc.registerProvider(next);
+    expect(previous.dispose).toHaveBeenCalledTimes(1);
+    expect((svc as unknown as { legs: Map<string, unknown> }).legs.has('ws://127.0.0.1:9192')).toBe(true);
+
+    svc.updateConfig();
+    expect((svc as unknown as { legs: Map<string, unknown> }).legs.has('ws://127.0.0.1:9192')).toBe(true);
+    svc.dispose();
+    expect(next.dispose).toHaveBeenCalledTimes(1);
+    expect((svc as unknown as { legs: Map<string, unknown> }).legs.size).toBe(0);
+
+    svc.syncLegs();
+    svc.updateConfig();
+    svc.dispose();
+    expect(next.dispose).toHaveBeenCalledTimes(1);
+    expect((svc as unknown as { legs: Map<string, unknown> }).legs.size).toBe(0);
+  });
+
+  it('单个扩展通道抛错不阻断其他通道，注册 id 在入口处校验', () => {
+    const svc = makeService();
+    const broken = {
+      id: 'cloudflare',
+      kind: 'cloudflare',
+      legSpecs: () => { throw new Error('spec boom'); },
+      advertisedUrls: () => { throw new Error('advertise boom'); },
+      statusSummary: () => { throw new Error('status boom'); },
+      sync: () => { throw new Error('sync boom'); },
+      dispose: vi.fn(),
+    };
+    svc.registerProvider(broken);
+    expect(() => svc.updateConfig()).not.toThrow();
+    const view = svc.statusView();
+    expect(view.relays.map((leg) => leg.url)).toEqual(['wss://vps.example.com/ws']);
+    expect(view.relayProviders).toEqual([
+      expect.objectContaining({ id: 'cloudflare', state: 'error', running: false, error: 'status boom' }),
+    ]);
+    expect(() => svc.registerProvider({ ...broken, id: 'invalidId' })).toThrow('invalid provider id');
+    svc.dispose();
+  });
 });

@@ -20,9 +20,12 @@ const h = vi.hoisted(() => ({
   lanCtor: vi.fn(),
   lanSync: vi.fn(),
   lanDispose: vi.fn(),
+  tsCtor: vi.fn(),
+  tsSync: vi.fn(),
+  tsDispose: vi.fn(),
   dispose: vi.fn(),
   syncLegs: vi.fn(),
-  setLanRelay: vi.fn(),
+  registerProvider: vi.fn(),
 }));
 
 vi.mock('../log/logger', () => ({
@@ -33,7 +36,7 @@ vi.mock('./remoteService', () => {
   class RemoteService {
     dispose = h.dispose;
     syncLegs = h.syncLegs;
-    setLanRelay = h.setLanRelay;
+    registerProvider = h.registerProvider;
     constructor(...args: unknown[]) {
       h.remoteCtor(...args);
     }
@@ -52,12 +55,24 @@ vi.mock('./lanRelay', () => {
   return { LanRelayService };
 });
 
+vi.mock('./tailscaleRelay', () => {
+  class TailscaleRelayService {
+    sync = h.tsSync;
+    dispose = h.tsDispose;
+    constructor(...args: unknown[]) {
+      h.tsCtor(...args);
+    }
+  }
+  return { TailscaleRelayService };
+});
+
 // index.ts 的两个 re-export 会拉进 electron 依赖；本文件只关心组装工厂。
 vi.mock('./remoteIpc', () => ({ registerRemoteIpc: vi.fn() }));
 vi.mock('./secretStore', () => ({ isSecretStorageAvailable: () => true }));
 
 import { log } from '../log/logger';
 import { LanRelayService } from './lanRelay';
+import { TailscaleRelayService } from './tailscaleRelay';
 import { initRemoteSafely, initRemoteService } from './index';
 
 function makeDeps(): Parameters<typeof initRemoteSafely>[0] {
@@ -80,9 +95,12 @@ describe('initRemoteSafely — 成功路径', () => {
     // 第二个构造参数必须是 deps.getMainWindow（状态推送依赖它）。
     expect(h.remoteCtor.mock.calls[0]?.[1]).toBe(deps.getMainWindow);
     expect(h.lanCtor).toHaveBeenCalledTimes(1);
-    expect(h.setLanRelay).toHaveBeenCalledTimes(1);
-    expect(h.setLanRelay.mock.calls[0]?.[0]).toBeInstanceOf(LanRelayService);
+    expect(h.tsCtor).toHaveBeenCalledTimes(1);
+    expect(h.registerProvider).toHaveBeenCalledTimes(2);
+    expect(h.registerProvider.mock.calls[0]?.[0]).toBeInstanceOf(LanRelayService);
     expect(h.lanSync).toHaveBeenCalledTimes(1);
+    expect(h.registerProvider.mock.calls[1]?.[0]).toBeInstanceOf(TailscaleRelayService);
+    expect(h.tsSync).toHaveBeenCalledTimes(1);
     expect(onError).not.toHaveBeenCalled();
     expect(h.dispose).not.toHaveBeenCalled();
   });
@@ -130,6 +148,18 @@ describe('initRemoteSafely — 失败路径永不抛出', () => {
   it('lanRelay.sync 抛错：同样 dispose 已构造的 service 并返回 undefined', () => {
     const err = new Error('lan sync boom');
     h.lanSync.mockImplementationOnce(() => {
+      throw err;
+    });
+    const onError = vi.fn();
+
+    expect(initRemoteSafely(makeDeps(), onError)).toBeUndefined();
+    expect(h.dispose).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(err);
+  });
+
+  it('TailscaleRelay 构造或 sync 抛错：dispose 已构造的 service 并返回 undefined', () => {
+    const err = new Error('ts sync boom');
+    h.tsSync.mockImplementationOnce(() => {
       throw err;
     });
     const onError = vi.fn();
@@ -195,11 +225,14 @@ describe('LanRelay onStateChange — 异步失败链不逃逸', () => {
 });
 
 describe('initRemoteService — 原语义保留', () => {
-  it('成功返回实例并注入 LanRelay', () => {
+  it('成功返回实例并注册默认通道', () => {
     const service = initRemoteService(makeDeps());
     expect(service).toBeDefined();
-    expect(h.setLanRelay).toHaveBeenCalledTimes(1);
+    expect(h.registerProvider).toHaveBeenCalledTimes(2);
+    expect(h.registerProvider.mock.calls[0]?.[0]).toBeInstanceOf(LanRelayService);
+    expect(h.registerProvider.mock.calls[1]?.[0]).toBeInstanceOf(TailscaleRelayService);
     expect(h.lanSync).toHaveBeenCalledTimes(1);
+    expect(h.tsSync).toHaveBeenCalledTimes(1);
   });
 
   it('构造失败仍向上抛（严格契约不变）', () => {

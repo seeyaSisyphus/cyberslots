@@ -356,19 +356,56 @@ describe('远程身份分离（remote-identity.json）', () => {
         hostSecretEncrypted: REMOTE_SECRET,
         devices: [REMOTE_DEVICE],
         deviceTrustHours: 168,
+        tailscaleRelayEnabled: true,
       },
     });
 
     const identity = JSON.parse(readFileSync(join(dir, 'remote-identity.json'), 'utf8')) as { hostId: string };
     expect(identity.hostId).toBe(REMOTE_HOST_ID);
-    const disk = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as { remote: { hostId: string; devices: unknown[] } };
+    const disk = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as { remote: { hostId: string; devices: unknown[]; tailscaleRelayEnabled?: boolean } };
     expect(disk.remote.hostId).toBe('');
     expect(disk.remote.devices).toEqual([]);
+    expect(disk.remote.tailscaleRelayEnabled).toBe(true);
 
     // 新实例（模拟重启）从身份文件恢复，不依赖 settings.json
     const restarted = new SettingsStore(dir);
     expect(restarted.get().remote?.hostId).toBe(REMOTE_HOST_ID);
     expect(restarted.get().remote?.devices).toHaveLength(1);
+    expect(restarted.get().remote?.tailscaleRelayEnabled).toBe(true);
+  });
+
+  it('remote.providers 消毒：保留合法扩展通道配置、拒绝原型链保留键与非法条目并可重启恢复', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-settings-'));
+    dirs.push(dir);
+    writeFileSync(
+      join(dir, 'settings.json'),
+      JSON.stringify({
+        schemaVersion: SCHEMA_VERSION,
+        remote: {
+          enabled: true,
+          relayUrl: '',
+          hostId: REMOTE_HOST_ID,
+          hostSecretEncrypted: REMOTE_SECRET,
+          devices: [],
+          deviceTrustHours: 168,
+          providers: {
+            tailscale: { enabled: true },
+            cloudflare: { enabled: true, options: { mode: 'quick', retries: 2 } },
+            constructor: { enabled: true },
+            '123bad': { enabled: true },
+            emptyObj: {},
+          },
+        },
+      }),
+      'utf8',
+    );
+    const loaded = new SettingsStore(dir);
+    expect(loaded.get().remote?.providers).toEqual({
+      tailscale: { enabled: true },
+      cloudflare: { enabled: true, options: { mode: 'quick', retries: 2 } },
+    });
+    const restarted = new SettingsStore(dir);
+    expect(restarted.get().remote?.providers).toEqual(loaded.get().remote?.providers);
   });
 
   it('settings.json 被截断（ENOSPC 半截写复刻）：留证 + 回退默认 + 身份不受连坐', () => {

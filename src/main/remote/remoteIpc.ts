@@ -13,7 +13,7 @@ import { writeFileSync } from 'node:fs';
 import { BrowserWindow, dialog, ipcMain } from 'electron';
 import { DialogDirKey, rememberDirFrom, withRememberedDir } from '../dialogDir';
 
-import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin, REMOTE_PROTOCOL_VERSION, type RemotePushDeviceView, type RemoteQueueConsumedItem, type RemoteQueuedItem, type RemoteStatusView } from '@shared/remote';
+import { applyRemoteProviderConfigPatch, sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin, REMOTE_PROTOCOL_VERSION, type RemotePushDeviceView, type RemoteQueueConsumedItem, type RemoteQueuedItem, type RemoteStatusView } from '@shared/remote';
 import type { RemoteConfigureRequest, RemotePairingResult, RemoteScreencastInputConfigureRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { RemoteSettings, RemoteScreencastInputSettings } from '@shared/types';
@@ -69,6 +69,7 @@ function degradedStatusView(settings: SettingsStore): RemoteStatusView {
     relayExtraUrls: Array.isArray(cfg?.relayExtraUrls) ? cfg.relayExtraUrls.filter((u): u is string => typeof u === 'string' && !!u) : [],
     relays: [],
     lanRelay: { enabled: false, running: false, url: null },
+    tailscaleRelay: { enabled: false, running: false, state: 'disabled', url: null, pwaUrl: null },
     hostId: cfg?.hostId ?? '',
     hostSecretPresent: !!cfg?.hostSecretEncrypted,
     devices: [],
@@ -98,15 +99,20 @@ export function registerRemoteIpc(service: RemoteService | undefined, settings: 
     if (!req || typeof req.enabled !== 'boolean') throw new Error('invalid request');
     const cur = settings.get().remote;
     // safeStorage 不可用：拒绝启用（fail closed），绝不回退明文。
-    if (req.enabled && !isSecretStorageAvailable()) {
+    if (req.enabled && cur?.enabled !== true && !isSecretStorageAvailable()) {
       log.warn(SCOPE, 'enable rejected: safeStorage unavailable');
       throw new Error('safeStorage unavailable');
     }
     let next: RemoteSettings = cur ?? emptyRemote();
     if (req.relayUrl !== undefined) {
-      const url = sanitizeRelayUrl(req.relayUrl);
-      if (!url) throw new Error('invalid relayUrl');
-      next = { ...next, relayUrl: url };
+      const trimmed = req.relayUrl.trim();
+      if (trimmed === '') {
+        next = { ...next, relayUrl: '' };
+      } else {
+        const url = sanitizeRelayUrl(trimmed);
+        if (!url) throw new Error('invalid relayUrl');
+        next = { ...next, relayUrl: url };
+      }
     }
     if (req.relayExtraUrls !== undefined) {
       if (!Array.isArray(req.relayExtraUrls)) throw new Error('invalid relayExtraUrls');
@@ -123,8 +129,14 @@ export function registerRemoteIpc(service: RemoteService | undefined, settings: 
     if (req.deviceTrustHours !== undefined) {
       next = { ...next, deviceTrustHours: sanitizeDeviceTrustHours(req.deviceTrustHours) };
     }
-    if (req.lanRelayEnabled !== undefined) {
-      next = { ...next, lanRelayEnabled: req.lanRelayEnabled === true || undefined };
+    if (req.providers !== undefined || req.lanRelayEnabled !== undefined || req.tailscaleRelayEnabled !== undefined) {
+      const mergedProviders = applyRemoteProviderConfigPatch(next, {
+        ...(req.providers !== undefined ? { providers: req.providers } : {}),
+        ...(req.lanRelayEnabled !== undefined ? { lanRelayEnabled: req.lanRelayEnabled } : {}),
+        ...(req.tailscaleRelayEnabled !== undefined ? { tailscaleRelayEnabled: req.tailscaleRelayEnabled } : {}),
+      });
+      const { providers: _p, lanRelayEnabled: _l, tailscaleRelayEnabled: _t, ...rest } = next;
+      next = { ...rest, ...mergedProviders };
     }
     if (req.mobileTheme !== undefined) {
       next = { ...next, mobileTheme: req.mobileTheme };
@@ -132,14 +144,11 @@ export function registerRemoteIpc(service: RemoteService | undefined, settings: 
     if (req.mobileLanguage !== undefined) {
       next = { ...next, mobileLanguage: req.mobileLanguage };
     }
-    if (req.enabled) {
-      if (!next.hostId) next = { ...next, hostId: randomUUID() }; // 首次启用生成 hostId
-      if (!next.hostSecretEncrypted || req.rotateSecret === true) {
-        // 首次启用或显式轮换：生成 hostSecret 并 safeStorage 加密落盘；
-        // 明文只经 remoteGetHostSecret 给本地设置页复制（同步 VPS /etc/relay.env）。
-        next = { ...next, hostSecretEncrypted: encryptSecret(generateHostSecret()) };
-        log.info(SCOPE, 'host secret generated', { rotated: req.rotateSecret === true });
-      }
+    if (req.enabled && !next.hostId) next = { ...next, hostId: randomUUID() }; // 首次启用生成 hostId
+    if ((req.enabled || req.rotateSecret === true) && (!next.hostSecretEncrypted || req.rotateSecret === true)) {
+      // 首次启用或显式轮换：生成 hostSecret 并 safeStorage 加密落盘；轮换不隐式改变总开关。
+      next = { ...next, hostSecretEncrypted: encryptSecret(generateHostSecret()) };
+      log.info(SCOPE, 'host secret generated', { rotated: req.rotateSecret === true });
     }
     next = { ...next, enabled: req.enabled };
     settings.set({ remote: next });
@@ -160,7 +169,7 @@ export function registerRemoteIpc(service: RemoteService | undefined, settings: 
     const svc = requireService();
     const cfg = settings.get().remote;
     if (!cfg?.enabled) throw new Error('remote disabled');
-    if (!sanitizeRelayUrl(cfg.relayUrl)) throw new Error('relayUrl invalid');
+    if (!sanitizeRelayUrl(cfg.relayUrl) && !svc.hasPairingRelay?.()) throw new Error('relayUrl invalid');
     const { pairingCode, expiresAt } = svc.pairing.generateInvite(); // 新码作废旧码
     return { pairingCode, expiresAt };
   });
@@ -168,7 +177,7 @@ export function registerRemoteIpc(service: RemoteService | undefined, settings: 
   /** 导出内置局域网中继证书（手机安装用）：保存对话框落盘 cert.pem；取消返回 null。 */
   handle(IPC.remoteExportLanCert, async (e): Promise<string | null> => {
     const svc = requireService();
-    const pem = svc.exportLanCert(); // 未启用/未生成时向上抛
+    const pem = svc.exportProviderCert('lan'); // 未启用/未生成时向上抛
     const win = BrowserWindow.fromWebContents(e.sender);
     const res = await dialog.showSaveDialog(win ?? BrowserWindow.getAllWindows()[0]!, {
       title: 'CyberSlots LAN Relay Certificate',
