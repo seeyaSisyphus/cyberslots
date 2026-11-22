@@ -2206,26 +2206,215 @@ export function formatDoctorMarkdown(report) {
 }
 
 /**
- * 解析 `src/shared/engineCertification.ts` 中的认证与观察期清单（纯文本读，不触盘/无 tsx 依赖）。
+ * 分别解析 `src/shared/engineCertification.ts` 中的认证清单与观察期清单（纯文本读，不触盘/无 tsx 依赖）。
  */
-function readCertifiedManifestMap(certPath = DEFAULT_CERTIFICATION_PATH) {
-  const map = new Map();
-  if (!existsSync(certPath)) return map;
+function readCertificationManifests(certPath = DEFAULT_CERTIFICATION_PATH) {
+  const certified = new Map();
+  const probation = new Map();
+  if (!existsSync(certPath)) return { certified, probation };
   const source = readFileSync(certPath, 'utf8');
-  for (const manifest of ['ENGINE_CERTIFIED_VERSIONS', 'ENGINE_PROBATION_VERSIONS']) {
-    const block = new RegExp(`export const ${manifest}[^=]*=\\s*\\{([\\s\\S]*?)\\n\\};`).exec(source);
+  for (const [manifest, target] of [
+    ['ENGINE_CERTIFIED_VERSIONS', certified],
+    ['ENGINE_PROBATION_VERSIONS', probation],
+  ]) {
+    const block = new RegExp(`export const ${manifest}[^=]*=\\s*\\{([\\s\\S]*?)\\};`).exec(source);
     if (!block) continue;
-    for (const m of block[1].matchAll(/^\s*([a-z0-9-]+):\s*\[([^\]]*)\]/gm)) {
+    for (const m of block[1].matchAll(/(?:^|\n)\s*([a-z0-9-]+):\s*\[([^\]]*)\]/g)) {
       const engine = m[1];
       const versions = [...m[2].matchAll(/'([^']+)'/g)].map((item) => item[1]);
-      map.set(engine, [...new Set([...(map.get(engine) ?? []), ...versions])]);
+      target.set(engine, [...new Set([...(target.get(engine) ?? []), ...versions])]);
     }
   }
-  return map;
+  return { certified, probation };
 }
 
 /** 从 `.dev/engine-doctor/<engine>-*` 按 `generatedAt` 找最近一次落盘 `report.json`（只读）。 */
-function findLatestDoctorReport(engine, doctorDirRoot = join(ROOT, '.dev', 'engine-doctor')) {
+/**
+ * 选定「代表当前进度」的那份体检报告。
+ *
+ * 优先返回**已写入的晋级事务**（`promotion.written === true`）里最新的一份，且版本要与
+ * live 台账一致；只有在没有这种报告时才退回最新一份。
+ *
+ * 为什么不能只看时间戳：晋级成功之后再跑一次 `--evaluate`（复验、审阅、CI 都常见）会
+ * 产生一份不带 promotion 的新报告，状态机就会从 PROMOTED 倒退回「尚未晋级」，把下一
+ * 个会话引向一次根本不需要的重复晋级事务。live 台账才是权威事实，报告只是它的观测。
+ */
+
+/**
+ * 报告**显式声明**的候选版本集合（`promotion.version` / `evaluation.candidateMeta.engineVersions`）。
+ *
+ * 刻意不读逐场景 `scenarios[].engineVersion`：那份集合会混入「同一引擎 live 里留着的
+ * 旧版辅助夹具」（omp 19.0.1 + 18.22.0 探针、agy 1.5.14 + 1.5.12 探针），把"重新评估
+ * 当前 live 版本"误判成"新候选"。只认显式声明，判据单一。
+ */
+function reportExplicitVersions(report) {
+  const versions = new Set();
+  const add = (value) => {
+    if (typeof value === 'string' && value !== '') versions.add(value);
+  };
+  add(report?.promotion?.version);
+  for (const version of report?.evaluation?.candidateMeta?.engineVersions ?? []) add(version);
+  return versions;
+}
+
+/** 这份报告是否"健康到可以代表当前 live 版本"（失败/阻断/不可归因都不算）。 */
+function isHealthyReport(report) {
+  if (report?.ok !== true) return false;
+  if (report.inconclusive === true) return false;
+  if (report.diffBlocking === true) return false;
+  const verdict = report.evaluation?.verdict;
+  return verdict !== 'BLOCKED' && verdict !== 'ERROR';
+}
+
+/** 报告是否来自「已写入且通过（含已审阅接受结构变化）」的当前 live 晋级事务。 */
+function isAcceptedLivePromotion(report, liveVersion) {
+  return (
+    report?.promotion?.written === true &&
+    report?.ok === true &&
+    report?.inconclusive !== true &&
+    report?.evaluation?.verdict !== 'BLOCKED' &&
+    report?.evaluation?.verdict !== 'ERROR' &&
+    (liveVersion === undefined || report?.promotion?.version === liveVersion)
+  );
+}
+
+/** 从一份体检报告推导候选或复验异常阶段（不返回 PROMOTED）。 */
+function reportCandidateStage(report) {
+  if (!report.ok) return 'RECORD_FAILED';
+  if (report.inconclusive === true) return 'INCONCLUSIVE';
+  if (report.diffBlocking) return 'BLOCKED_STRUCTURAL_DIFF';
+  if (report.evaluation?.verdict === 'BLOCKED' || report.evaluation?.verdict === 'ERROR') {
+    return 'EVAL_BLOCKED';
+  }
+  if (report.evaluation?.verdict === 'PASS' || report.evaluation?.verdict === 'REVIEW') {
+    return 'EVALUATED_READY_FOR_PROMOTE';
+  }
+  return 'RECORDED_NEEDS_EVALUATE';
+}
+
+/** 报告是否显式声明了不同于 live 版本的候选版本（严禁读 scenarios[].engineVersion）。 */
+function reportHasDistinctCandidate(report, liveVersion) {
+  if (report === undefined || report === null) return false;
+  const explicit = reportExplicitVersions(report);
+  return (
+    explicit.size > 0 &&
+    (liveVersion === undefined || [...explicit].some((version) => version !== liveVersion))
+  );
+}
+
+/**
+ * 以认证台账 + 认证清单为唯一真源推导引擎当前阶段（纯函数）。
+ *
+ * 规则：
+ *   1. 无 live 条目 → `NOT_RECORDED`
+ *   2. live 但 `engineVersionSource !== 'probe'` 或 `evidenceStatus !== 'live'` → `PROMOTED_UNVERIFIED`
+ *   3. live 且 `certificationState === 'probation'` 或命中 `probationVersions` → `PROMOTED_PROBATION`
+ *   4. live 且命中 `certifiedVersions` → `CERTIFIED`
+ *   5. 其余（live probe 未在清单登记）→ `PROMOTED_UNVERIFIED`
+ *
+ * `pendingReport` 仅在两种情况允许覆盖上述真源阶段：
+ *   ① 显式候选版本存在且不等于 live 版本 → 覆盖为候选阶段；
+ *   ② live 版本的复验报告（非已写入晋级报告）健康门失败 → 体现复验异常。
+ *
+ * @param {{
+ *   liveEntry?: Record<string, any>;
+ *   certifiedVersions?: readonly string[];
+ *   probationVersions?: readonly string[];
+ *   pendingReport?: Record<string, any>;
+ * }} [input]
+ */
+export function deriveStage({
+  liveEntry,
+  certifiedVersions = [],
+  probationVersions = [],
+  pendingReport = undefined,
+} = {}) {
+  const certifiedList = Array.isArray(certifiedVersions) ? certifiedVersions : [];
+  const probationList = Array.isArray(probationVersions) ? probationVersions : [];
+
+  let baseStage;
+  if (!liveEntry) {
+    baseStage = 'NOT_RECORDED';
+  } else if (
+    liveEntry.engineVersionSource !== 'probe' ||
+    (liveEntry.evidenceStatus ?? 'live') !== 'live'
+  ) {
+    baseStage = 'PROMOTED_UNVERIFIED';
+  } else if (
+    liveEntry.certificationState === 'probation' ||
+    probationList.includes(liveEntry.version)
+  ) {
+    baseStage = 'PROMOTED_PROBATION';
+  } else if (certifiedList.includes(liveEntry.version)) {
+    baseStage = 'CERTIFIED';
+  } else {
+    baseStage = 'PROMOTED_UNVERIFIED';
+  }
+
+  if (pendingReport === undefined || pendingReport === null) {
+    return baseStage;
+  }
+
+  const liveVersion = liveEntry?.version;
+  if (reportHasDistinctCandidate(pendingReport, liveVersion)) {
+    return reportCandidateStage(pendingReport);
+  }
+
+  if (
+    liveEntry &&
+    !isAcceptedLivePromotion(pendingReport, liveVersion) &&
+    !isHealthyReport(pendingReport)
+  ) {
+    return reportCandidateStage(pendingReport);
+  }
+
+  return baseStage;
+}
+
+function deriveNextCommand(engine, stage, liveEntry) {
+  switch (stage) {
+    case 'NOT_RECORDED':
+      return `node scripts/engine-doctor.mjs --engine ${engine}`;
+    case 'PROMOTED_UNVERIFIED':
+      if (
+        liveEntry !== undefined &&
+        liveEntry.engineVersionSource === 'probe' &&
+        (liveEntry.evidenceStatus ?? 'live') === 'live'
+      ) {
+        return `node scripts/engine-doctor.mjs --engine ${engine} --promote --write`;
+      }
+      return `node scripts/engine-doctor.mjs --engine ${engine} --evaluate`;
+    case 'PROMOTED_PROBATION':
+      return `node scripts/engine-doctor.mjs --engine ${engine} --promote --graduate --write`;
+    case 'CERTIFIED':
+      return `node scripts/run-gates.mjs engine-upgrade --engine ${engine}`;
+    case 'RECORD_FAILED':
+      return `node scripts/engine-doctor.mjs --engine ${engine} --keep-wire`;
+    case 'INCONCLUSIVE':
+      return `node scripts/engine-doctor.mjs --engine ${engine} --repeat 3`;
+    case 'BLOCKED_STRUCTURAL_DIFF':
+      return `node scripts/engine-doctor.mjs --engine ${engine} --promote --accept-structural-change "<审阅理由>" --write`;
+    case 'EVAL_BLOCKED': {
+      const replayFile =
+        engine === 'pi'
+          ? 'test/piSnapshot.replay.test.ts'
+          : `test/snapshot/${engine === 'codex' ? 'codex.appServer' : engine}.replay.test.ts`;
+      return `npx vitest run ${replayFile}`;
+    }
+    case 'EVALUATED_READY_FOR_PROMOTE':
+      return `node scripts/engine-doctor.mjs --engine ${engine} --promote --write`;
+    case 'RECORDED_NEEDS_EVALUATE':
+      return `node scripts/engine-doctor.mjs --engine ${engine} --evaluate`;
+    default:
+      return `node scripts/engine-doctor.mjs --engine ${engine}`;
+  }
+}
+
+function findLatestDoctorReport(
+  engine,
+  doctorDirRoot = join(ROOT, '.dev', 'engine-doctor'),
+  liveVersion = undefined,
+) {
   if (!existsSync(doctorDirRoot)) return undefined;
   const dirs = readdirSync(doctorDirRoot, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && entry.name.startsWith(`${engine}-`))
@@ -2240,13 +2429,42 @@ function findLatestDoctorReport(engine, doctorDirRoot = join(ROOT, '.dev', 'engi
       const bTime = Date.parse(b.report.generatedAt ?? '') || 0;
       return aTime - bTime || a.name.localeCompare(b.name);
     });
-  const latest = dirs[dirs.length - 1];
-  return latest === undefined ? undefined : { dir: latest.dir, report: latest.report };
+  const newest = dirs[dirs.length - 1];
+  if (newest === undefined) return undefined;
+  const promoted = dirs.filter(
+    (entry) =>
+      entry.report.promotion?.written === true &&
+      (liveVersion === undefined || entry.report.promotion?.version === liveVersion),
+  );
+  const latestPromoted = promoted[promoted.length - 1];
+  if (latestPromoted === undefined || latestPromoted === newest) {
+    return { dir: newest.dir, report: newest.report };
+  }
+  // 最新报告比「已写入的晋级」更新，分三种情形：
+  //   ① 讲的是**另一个版本**（显式声明的候选 ≠ live）→ 一个待晋级的新候选，必须用它，
+  //      否则状态机会把新候选藏起来并报 CERTIFIED / PROMOTED_PROBATION；
+  //   ② 讲的是 live 版本且**健康** → 只是晋级后补跑的复验，回退到晋级报告，避免最近体检列丢失晋级记录；
+  //   ③ 讲的是 live 版本但**失败/阻断/不可归因** → 必须用它，否则"复验发现坏了"会被
+  //      旧的晋级报告盖住（假绿）。
+  const explicit = reportExplicitVersions(newest.report);
+  const isOtherVersion =
+    liveVersion !== undefined && [...explicit].some((version) => version !== liveVersion);
+  const preferPromoted = !isOtherVersion && isHealthyReport(newest.report);
+  const chosen = preferPromoted ? latestPromoted : newest;
+  return { dir: chosen.dir, report: chosen.report };
 }
 
 /**
  * 单引擎 / 全引擎升级进度汇总（`--status`）：
- *   只读聚合：当前所处阶段、缺项证据与唯一推荐下一步命令。
+ *   只读聚合：以认证台账 + 清单为真源推导阶段、缺项证据与唯一推荐下一步命令。
+ *
+ * @param {{
+ *   engine?: string;
+ *   out?: string;
+ *   doctorDirRoot?: string;
+ *   ledgerPath?: string;
+ *   certificationPath?: string;
+ * }} [options]
  */
 export function getUpgradeStatus({
   engine,
@@ -2255,14 +2473,17 @@ export function getUpgradeStatus({
   ledgerPath = LEDGER_PATH,
   certificationPath = DEFAULT_CERTIFICATION_PATH,
 } = {}) {
-  const certifiedMap = readCertifiedManifestMap(certificationPath);
+  const { certified: certifiedManifest, probation: probationManifest } =
+    readCertificationManifests(certificationPath);
   const coverage = buildCoverage();
   const ledger = existsSync(ledgerPath) ? readLedger(ledgerPath) : { version: 1, entries: [] };
   const allEngines = engine !== undefined ? [engine] : [...new Set([...DOCTOR_ENGINES, ...DOCTOR_T2_ENGINES])];
 
   const engines = allEngines.map((eng) => {
     const tier = DOCTOR_ENGINES.includes(eng) ? 1 : 2;
-    const certifiedVersions = certifiedMap.get(eng) ?? [];
+    const certifiedOnlyVersions = certifiedManifest.get(eng) ?? [];
+    const probationVersions = probationManifest.get(eng) ?? [];
+    const certifiedVersions = [...new Set([...certifiedOnlyVersions, ...probationVersions])];
     const liveLedger = ledger.entries.find(
       (item) => item.engine === eng && (item.evidenceStatus ?? 'live') === 'live',
     );
@@ -2274,43 +2495,50 @@ export function getUpgradeStatus({
     const latest =
       explicitReport !== undefined
         ? { dir: resolve(out), report: explicitReport }
-        : findLatestDoctorReport(eng, doctorDirRoot);
+        : findLatestDoctorReport(eng, doctorDirRoot, liveLedger?.version);
     const rep = latest?.report;
+
+    const explicitVersions = rep === undefined ? [] : [...reportExplicitVersions(rep)];
+    const pendingCandidateVersions = explicitVersions.filter((v) => v !== liveLedger?.version);
+    const isPendingCandidate = reportHasDistinctCandidate(rep, liveLedger?.version);
+    const isRecheckAbnormal =
+      rep !== undefined &&
+      liveLedger !== undefined &&
+      !isPendingCandidate &&
+      !isAcceptedLivePromotion(rep, liveLedger.version) &&
+      !isHealthyReport(rep);
+
+    const baseStage = deriveStage({
+      liveEntry: liveLedger,
+      certifiedVersions: certifiedOnlyVersions,
+      probationVersions,
+    });
+    const stage = deriveStage({
+      liveEntry: liveLedger,
+      certifiedVersions: certifiedOnlyVersions,
+      probationVersions,
+      pendingReport: rep,
+    });
+    const nextCommand = deriveNextCommand(eng, stage, liveLedger);
 
     const missingEvidence = [];
     if (certifiedVersions.length === 0) missingEvidence.push('未进入 engineCertification.ts 认证清单');
-    if (liveLedger === undefined) missingEvidence.push('缺少 live 认证台账条目');
-    else if (liveLedger.engineVersionSource !== 'probe') {
+    if (liveLedger === undefined) {
+      missingEvidence.push('缺少 live 认证台账条目');
+    } else if (liveLedger.engineVersionSource !== 'probe') {
       missingEvidence.push(`live 台账版本来源=${liveLedger.engineVersionSource}（非 probe）`);
+    } else if ((liveLedger.evidenceStatus ?? 'live') !== 'live') {
+      missingEvidence.push(`live 台账 evidenceStatus=${liveLedger.evidenceStatus}（非 live）`);
+    } else if (
+      !certifiedOnlyVersions.includes(liveLedger.version) &&
+      !probationVersions.includes(liveLedger.version) &&
+      liveLedger.certificationState !== 'probation'
+    ) {
+      missingEvidence.push(`live 版本 ${liveLedger.version} 未在 engineCertification.ts 清单中登记`);
     }
     if (missingCoverage.length > 0) missingEvidence.push(`覆盖缺口: ${missingCoverage.join(', ')}`);
     if (blockedCoverage.length > 0) missingEvidence.push(`blocked 场景: ${blockedCoverage.join(', ')}`);
-
-    let stage = 'IDLE';
-    let nextCommand = `node scripts/engine-doctor.mjs --engine ${eng}`;
-    if (rep !== undefined) {
-      if (!rep.ok) {
-        stage = 'RECORD_FAILED';
-        nextCommand = `node scripts/engine-doctor.mjs --engine ${eng} --keep-wire`;
-      } else if (rep.inconclusive === true) {
-        stage = 'INCONCLUSIVE';
-        nextCommand = `node scripts/engine-doctor.mjs --engine ${eng} --repeat 3`;
-      } else if (rep.promotion?.written === true) {
-        stage = 'PROMOTED';
-        nextCommand = `npx vitest run test/engineCertification.snapshots.test.ts`;
-      } else if (rep.diffBlocking) {
-        stage = 'BLOCKED_STRUCTURAL_DIFF';
-        nextCommand = `node scripts/engine-doctor.mjs --engine ${eng} --promote --accept-structural-change "<审阅理由>" --write`;
-      } else if (rep.evaluation?.verdict === 'BLOCKED' || rep.evaluation?.verdict === 'ERROR') {
-        stage = 'EVAL_BLOCKED';
-        nextCommand = `npx vitest run test/snapshot/${eng === 'pi' ? '../piSnapshot' : eng}.replay.test.ts`;
-      } else if (rep.evaluation?.verdict === 'PASS' || rep.evaluation?.verdict === 'REVIEW') {
-        stage = 'EVALUATED_READY_FOR_PROMOTE';
-        nextCommand = `node scripts/engine-doctor.mjs --engine ${eng} --promote --write`;
-      } else {
-        stage = 'RECORDED_NEEDS_EVALUATE';
-        nextCommand = `node scripts/engine-doctor.mjs --engine ${eng} --promote --write`;
-      }
+    if (rep !== undefined && isPendingCandidate) {
       if (rep.evaluation === undefined && rep.ok) {
         missingEvidence.push('最新体检尚未执行语义评估（--evaluate）');
       }
@@ -2318,13 +2546,22 @@ export function getUpgradeStatus({
         missingEvidence.push('最新候选尚未通过 --promote --write 晋级');
       }
     }
+    if (isRecheckAbnormal) {
+      missingEvidence.push(
+        `live 版本复验异常（verdict=${String(rep.verdict ?? (rep.ok ? 'UNKNOWN' : 'FAILED'))}, eval=${String(rep.evaluation?.verdict ?? '-')}）`,
+      );
+    }
 
     return {
       engine: eng,
       tier: `T${tier}`,
       certifiedVersions,
+      certifiedOnlyVersions,
+      probationVersions,
       ledgerVersion: liveLedger?.version ?? null,
       ledgerSource: liveLedger?.engineVersionSource ?? null,
+      ledgerEvidenceStatus: liveLedger?.evidenceStatus ?? null,
+      ledgerCertificationState: liveLedger?.certificationState ?? null,
       recordedAt: liveLedger?.recordedAt ?? null,
       revision: liveLedger?.revision ?? null,
       latestDoctor: rep === undefined
@@ -2336,8 +2573,12 @@ export function getUpgradeStatus({
             evaluationVerdict: rep.evaluation?.verdict ?? null,
             promoted: rep.promotion?.written === true,
             candidateVersions: [...new Set((rep.scenarios ?? []).map((s) => s.engineVersion).filter(Boolean))],
+            explicitCandidateVersions: explicitVersions,
           },
+      baseStage,
       stage,
+      pendingCandidateVersions,
+      recheckAbnormal: isRecheckAbnormal,
       missingEvidence,
       nextCommand,
     };
@@ -2355,7 +2596,7 @@ export function formatStatusMarkdown(status) {
   ];
   for (const row of status.engines) {
     const latest = row.latestDoctor
-      ? `${row.latestDoctor.verdict} (eval=${row.latestDoctor.evaluationVerdict ?? '-'})`
+      ? `${row.latestDoctor.verdict ?? '-'} (eval=${row.latestDoctor.evaluationVerdict ?? '-'})`
       : '-';
     lines.push(
       `| ${row.engine} | ${row.tier} | ${row.certifiedVersions.join(',') || '-'} | ${row.ledgerSource ?? '-'} | ${row.stage} | ${latest} | \`${row.nextCommand}\` |`,
@@ -2805,6 +3046,18 @@ function selftest() {
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, 'report.json'), JSON.stringify({ generatedAt, ok: true, scenarios: [] }));
     }
+    // 后续补充跑的那份评估报告必须**声明它讲的是哪个版本**（真实报告由
+    // `evaluation.candidateMeta.engineVersions` 带上）；否则无法区分「重新评估当前 live
+    // 版本」与「一个新候选」，状态机只能保守地选最新。
+    writeFileSync(
+      join(statusReports, 'antigravity-a-new', 'report.json'),
+      JSON.stringify({
+        generatedAt: '2026-01-02T00:00:00.000Z',
+        ok: true,
+        scenarios: [],
+        evaluation: { verdict: 'PASS', candidateMeta: { engineVersions: ['9.9.9'] } },
+      }),
+    );
     const statusCertification = join(tempDir, 'status-certification.ts');
     writeFileSync(
       statusCertification,
@@ -2825,6 +3078,323 @@ function selftest() {
       latestStatus.engines[0]?.certifiedVersions.includes('9.9.9'),
       '状态清单必须展示 probation 版本，不得把观察期误报为未进入清单',
     );
+
+    // 晋级成功后再跑一次 --evaluate 会产出一份不带 promotion 的更新报告；状态机不得
+    // 因此从 PROMOTED 倒退（live 台账才是权威）。反例：有 promotion 的旧报告 + 更新的
+    // 评估报告 → 仍应选那份**已写入且版本与 live 一致**的报告。
+    const liveLedgerPath = join(tempDir, 'status-ledger.json');
+    writeFileSync(
+      liveLedgerPath,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            engine: 'antigravity',
+            version: '9.9.9',
+            scenarios: ['basic-turn'],
+            evidenceSha256: '0'.repeat(64),
+            engineVersionSource: 'probe',
+            evidenceStatus: 'live',
+          },
+        ],
+      }),
+    );
+    const promoteDir = join(statusReports, 'antigravity-c-promote');
+    mkdirSync(promoteDir, { recursive: true });
+    writeFileSync(
+      join(promoteDir, 'report.json'),
+      JSON.stringify({
+        generatedAt: '2026-01-01T12:00:00.000Z',
+        ok: true,
+        scenarios: [],
+        promotion: { written: true, version: '9.9.9' },
+      }),
+    );
+    const afterPromote = getUpgradeStatus({
+      engine: 'antigravity',
+      doctorDirRoot: statusReports,
+      certificationPath: statusCertification,
+      ledgerPath: liveLedgerPath,
+    });
+    assert(
+      afterPromote.engines[0]?.latestDoctor?.dir === promoteDir,
+      '晋级后补跑的 --evaluate 不得把状态机从 PROMOTED 倒退（应选已写入且版本=live 的报告）',
+    );
+    const mismatchedLedgerPath = join(tempDir, 'status-ledger-mismatch.json');
+    writeFileSync(
+      mismatchedLedgerPath,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            engine: 'antigravity',
+            version: '9.9.8',
+            scenarios: ['basic-turn'],
+            evidenceSha256: '0'.repeat(64),
+            engineVersionSource: 'probe',
+            evidenceStatus: 'live',
+          },
+        ],
+      }),
+    );
+    const versionMismatch = getUpgradeStatus({
+      engine: 'antigravity',
+      doctorDirRoot: statusReports,
+      certificationPath: statusCertification,
+      ledgerPath: mismatchedLedgerPath,
+    });
+    assert(
+      versionMismatch.engines[0]?.latestDoctor?.dir === join(statusReports, 'antigravity-a-new'),
+      '（反例）版本不符的旧晋级报告不得冒充当前进度：应退回最新报告',
+    );
+
+    // 反向反例：晋级之后又出现了**另一个版本**的候选（如 9.9.10 已录但未晋级）。
+    // 此时 live 台账仍是 9.9.9，绝不能因为「有已写入的 9.9.9 报告」就把新候选藏起来；
+    // 必须用最新报告，让状态机如实指向待晋级的新版本。
+    const nextCandidateDir = join(statusReports, 'antigravity-d-next');
+    mkdirSync(nextCandidateDir, { recursive: true });
+    writeFileSync(
+      join(nextCandidateDir, 'report.json'),
+      JSON.stringify({
+        generatedAt: '2026-01-03T00:00:00.000Z',
+        ok: true,
+        verdict: 'CLEAN',
+        scenarios: [{ scenario: 'basic-turn', status: 'recorded', engineVersion: '9.9.10' }],
+        evaluation: { verdict: 'PASS', candidateMeta: { engineVersions: ['9.9.10'] } },
+      }),
+    );
+    const pendingNextVersion = getUpgradeStatus({
+      engine: 'antigravity',
+      doctorDirRoot: statusReports,
+      certificationPath: statusCertification,
+      ledgerPath: liveLedgerPath,
+    });
+    assert(
+      pendingNextVersion.engines[0]?.latestDoctor?.dir === nextCandidateDir,
+      '（反例）出现了新版本候选时不得被「已晋级版本」的报告遮蔽（否则状态机报 PROMOTED 而新候选失踪）',
+    );
+
+    // 反例：晋级后补跑的 live 版本复验**失败**（ok:false）。这种报告必须自己上台 ——
+    // 否则「复验发现坏了」会被更早的 PROMOTED 报告盖住，报出假绿。
+    const failedRecheckDir = join(statusReports, 'antigravity-e-failed');
+    mkdirSync(failedRecheckDir, { recursive: true });
+    writeFileSync(
+      join(failedRecheckDir, 'report.json'),
+      JSON.stringify({
+        generatedAt: '2026-01-04T00:00:00.000Z',
+        ok: false,
+        verdict: 'BLOCKING',
+        scenarios: [],
+        evaluation: { verdict: 'REVIEW', candidateMeta: { engineVersions: ['9.9.9'] } },
+      }),
+    );
+    const failedRecheck = getUpgradeStatus({
+      engine: 'antigravity',
+      doctorDirRoot: statusReports,
+      certificationPath: statusCertification,
+      ledgerPath: liveLedgerPath,
+    });
+    assert(
+      failedRecheck.engines[0]?.latestDoctor?.dir === failedRecheckDir,
+      '（反例）live 版本的复验失败报告不得被旧晋级报告遮蔽（会报出假 PROMOTED）',
+    );
+    // 反例 d) 强化：live 版本的复验报告 ok:false 不得报 PROMOTED/CERTIFIED/PROMOTED_PROBATION
+    assert(
+      failedRecheck.engines[0]?.stage === 'RECORD_FAILED' &&
+        !['PROMOTED', 'CERTIFIED', 'PROMOTED_PROBATION'].includes(failedRecheck.engines[0]?.stage),
+      `（反例 d）live 复验 ok:false 不得报 PROMOTED/CERTIFIED（实际=${String(failedRecheck.engines[0]?.stage)}）`,
+    );
+    // 反例 c) 强化：出现显式候选（≠ live）且 eval=PASS → 阶段必须是 pending（EVALUATED_READY_FOR_PROMOTE），不得 PROMOTED
+    assert(
+      pendingNextVersion.engines[0]?.stage === 'EVALUATED_READY_FOR_PROMOTE',
+      `（反例 c）显式新候选 eval=PASS 必须为 EVALUATED_READY_FOR_PROMOTE（实际=${String(pendingNextVersion.engines[0]?.stage)}）`,
+    );
+    // 反例 a) doctorDirRoot 为空目录 + live 台账 1.6.0 + probation 清单 → 阶段必须是 PROMOTED_PROBATION（不得 IDLE）
+    const emptyDoctorDir = join(tempDir, 'empty-doctor-dir');
+    mkdirSync(emptyDoctorDir, { recursive: true });
+    const piLedgerPath = join(tempDir, 'pi-ledger.json');
+    const piProbCertPath = join(tempDir, 'pi-prob-cert.ts');
+    writeFileSync(
+      piLedgerPath,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            engine: 'pi',
+            version: '1.6.0',
+            scenarios: ['basic-turn'],
+            evidenceSha256: '0'.repeat(64),
+            engineVersionSource: 'probe',
+            evidenceStatus: 'live',
+            certificationState: 'probation',
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      piProbCertPath,
+      "export const ENGINE_CERTIFIED_VERSIONS = {\n  pi: [],\n};\nexport const ENGINE_PROBATION_VERSIONS = {\n  pi: ['1.6.0'],\n};\n",
+    );
+    const piProbStatus = getUpgradeStatus({
+      engine: 'pi',
+      doctorDirRoot: emptyDoctorDir,
+      ledgerPath: piLedgerPath,
+      certificationPath: piProbCertPath,
+    });
+    assert(
+      piProbStatus.engines[0]?.stage === 'PROMOTED_PROBATION',
+      `（反例 a）空目录 + live 1.6.0 + probation 必须为 PROMOTED_PROBATION（实际=${String(piProbStatus.engines[0]?.stage)}）`,
+    );
+    // 反例 b) 同上但清单里是 certified → CERTIFIED
+    const piCertPath = join(tempDir, 'pi-cert.ts');
+    const piCertLedgerPath = join(tempDir, 'pi-cert-ledger.json');
+    writeFileSync(
+      piCertLedgerPath,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            engine: 'pi',
+            version: '1.6.0',
+            scenarios: ['basic-turn'],
+            evidenceSha256: '0'.repeat(64),
+            engineVersionSource: 'probe',
+            evidenceStatus: 'live',
+            certificationState: 'certified',
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      piCertPath,
+      "export const ENGINE_CERTIFIED_VERSIONS = {\n  pi: ['1.6.0'],\n};\nexport const ENGINE_PROBATION_VERSIONS = {};\n",
+    );
+    const piCertStatus = getUpgradeStatus({
+      engine: 'pi',
+      doctorDirRoot: emptyDoctorDir,
+      ledgerPath: piCertLedgerPath,
+      certificationPath: piCertPath,
+    });
+    assert(
+      piCertStatus.engines[0]?.stage === 'CERTIFIED',
+      `（反例 b）空目录 + live 1.6.0 + certified 必须为 CERTIFIED（实际=${String(piCertStatus.engines[0]?.stage)}）`,
+    );
+    // 反例 e) live 条目 engineVersionSource='legacy-unknown' → PROMOTED_UNVERIFIED；无 live 条目 → NOT_RECORDED
+    const legacyLedgerPath = join(tempDir, 'legacy-ledger.json');
+    writeFileSync(
+      legacyLedgerPath,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            engine: 'dsh',
+            version: '0.1.7-rc.2',
+            scenarios: ['basic-turn'],
+            evidenceSha256: '0'.repeat(64),
+            engineVersionSource: 'legacy-unknown',
+            evidenceStatus: 'live',
+          },
+        ],
+      }),
+    );
+    const legacyStatus = getUpgradeStatus({
+      engine: 'dsh',
+      doctorDirRoot: emptyDoctorDir,
+      ledgerPath: legacyLedgerPath,
+      certificationPath: piCertPath,
+    });
+    assert(
+      legacyStatus.engines[0]?.stage === 'PROMOTED_UNVERIFIED',
+      `（反例 e）legacy-unknown live 条目必须为 PROMOTED_UNVERIFIED（实际=${String(legacyStatus.engines[0]?.stage)}）`,
+    );
+    assert(
+      deriveStage({
+        liveEntry: {
+          engine: 'dsh',
+          version: '0.2.2-rc.5',
+          engineVersionSource: 'probe',
+          evidenceStatus: 'superseded',
+        },
+        certifiedVersions: ['0.2.2-rc.5'],
+        probationVersions: [],
+      }) === 'PROMOTED_UNVERIFIED',
+      '（反例 e）evidenceStatus !== live 必须为 PROMOTED_UNVERIFIED',
+    );
+    assert(
+      deriveStage({ liveEntry: undefined, certifiedVersions: [], probationVersions: [] }) === 'NOT_RECORDED',
+      '无 live 条目必须为 NOT_RECORDED',
+    );
+    // 禁止读 scenarios[].engineVersion 判候选版本（omp 19.0.1+18.22.0 / agy 1.5.14+1.5.12 辅助探针防误判）
+    assert(
+      deriveStage({
+        liveEntry: {
+          engine: 'omp',
+          version: '19.0.1',
+          engineVersionSource: 'probe',
+          evidenceStatus: 'live',
+          certificationState: 'certified',
+        },
+        certifiedVersions: ['19.0.1'],
+        probationVersions: [],
+        pendingReport: {
+          ok: true,
+          verdict: 'CLEAN',
+          scenarios: [
+            { scenario: 'basic-turn', engineVersion: '19.0.1' },
+            { scenario: 'capability-probe', engineVersion: '18.22.0' },
+          ],
+          evaluation: { verdict: 'PASS', candidateMeta: { engineVersions: ['19.0.1'] } },
+        },
+      }) === 'CERTIFIED',
+      'scenarios[] 混入旧版辅助探针不得误判为 pending 候选',
+    );
+    // 已写入晋级事务且接受过结构差异（promotion.written=true + diffBlocking=true）不得误报复验异常
+    assert(
+      deriveStage({
+        liveEntry: {
+          engine: 'dsh',
+          version: '0.2.2-rc.5',
+          engineVersionSource: 'probe',
+          evidenceStatus: 'live',
+          certificationState: 'certified',
+        },
+        certifiedVersions: ['0.2.2-rc.5'],
+        probationVersions: [],
+        pendingReport: {
+          ok: true,
+          verdict: 'BLOCKING',
+          diffBlocking: true,
+          inconclusive: false,
+          evaluation: { verdict: 'REVIEW', candidateMeta: { engineVersions: ['0.2.2-rc.5'] } },
+          promotion: { written: true, version: '0.2.2-rc.5' },
+        },
+      }) === 'CERTIFIED',
+      '已写入的 live 晋级报告（含已审阅 diffBlocking）不得误报为复验异常',
+    );
+    // 反例 f) 删除 .dev 目录（doctorDirRoot 不存在）后 --status 仍给出正确阶段与可执行下一步命令
+    const deletedDotDevStatus = getUpgradeStatus({
+      doctorDirRoot: join(tempDir, 'nonexistent-dot-dev', 'engine-doctor'),
+    });
+    assert(deletedDotDevStatus.engines.length === 8, '（反例 f）无 .dev 时必须覆盖全部 8 引擎');
+    for (const item of deletedDotDevStatus.engines) {
+      assert(item.latestDoctor === null, `（反例 f）无 .dev 时 ${item.engine} 的 latestDoctor 必须为 null`);
+      assert(
+        item.stage !== 'IDLE' &&
+          ['CERTIFIED', 'PROMOTED_PROBATION', 'PROMOTED_UNVERIFIED', 'NOT_RECORDED'].includes(item.stage),
+        `（反例 f）无 .dev 时 ${item.engine} 阶段非法：${String(item.stage)}`,
+      );
+      assert(
+        typeof item.nextCommand === 'string' &&
+          item.nextCommand.startsWith('node ') &&
+          !item.nextCommand.includes('.dev'),
+        `（反例 f）${item.engine} 下一步命令必须可执行且不依赖 .dev：${String(item.nextCommand)}`,
+      );
+      const tokens = item.nextCommand.split(/\s+/);
+      assert(existsSync(resolve(ROOT, tokens[1])), `（反例 f）命令目标脚本不存在：${tokens[1]}`);
+      if (tokens[1] === 'scripts/engine-doctor.mjs') {
+        parseArgs(tokens.slice(2));
+      }
+    }
 
     const fakeSpawn = (_command, argv) => {
       const output = argv[argv.indexOf('--output') + 1];

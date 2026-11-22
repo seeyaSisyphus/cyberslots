@@ -788,7 +788,7 @@
 - **① 录制、评估、原子晋级（唯一写口）** —— `engine:doctor --promote --write --accept-structural-change "<逐条 diff 理由>"`，**不加 `--graduate`**（默认观察期）：旧 `1.5.12` 全 12 场景归档到 `test/snapshots/_archive/antigravity/1.5.12/`；新 wire / snapshot 落盘、`expected.json` 在隔离 staging 重算（不污染 live）；台账写 `1.5.12 → superseded`、`1.5.13 live`（`certificationState: probation`、`engineVersionSource: probe`、`evidenceSha256` 与现场三件套重算一致）；`evidenceStatus` 与认证清单同批更新。
 - **② 晋级事务的清单不变量（`scripts/engine-evidence.mjs`）** —— probation 分支原先只写 `ENGINE_PROBATION_VERSIONS`，**没有把本次已 superseded 的旧版本从 `ENGINE_CERTIFIED_VERSIONS` 移除** ⇒「清单里的版本必须有 live 台账条目」这条认证不变量必然红（实测 `1.5.12` 留在清单而台账已 superseded，认证门禁 3 例转红）。改为在同一事务内按 live probe 清单同步 certified，并给 `updateCertificationManifestText` 加受控 `allowEmpty`（**写 `engine: []` 而非删 key**：删 key 会让 `certifiedVersionList` 返回 `undefined`，升级闸把「有体系、零认证」误判成「无认证体系」而放行）。补能红回归（probation 后旧版本必须消失、`graduateProbation` 后只留新版本、其他引擎条目不动），变异自检「去掉该同步 → 专测转红」。
 - **③ 已测区间语义（`src/shared/engineCertification.ts` 的 `testedRange`）** —— 该函数只读 certified，刚晋级的观察期版本被报成「未测」，与它刚跑完 12 场景 probe 的事实矛盾；改为 **certified + probation 并集**（去重、按核心版本排序；两者都 `undefined` 才是「无体系」，合并为空仍 `undefined`）。**不改变升级闸语义**：`isVersionCertified` / `certifiedState` 一律不动，默认观察期下 `1.5.13` 仍不得一键升级。
-- **④ 状态入口取最新与观察期展示（`scripts/engine-doctor.mjs`）** —— `--status` 的「最近体检」按目录名**字典序**挑报告，方差子目录（`antigravity-1.5.13-var-*`）恰好排在晋级报告之后 ⇒ 晋级成功仍显示 `RECORDED_NEEDS_EVALUATE`（实测错位）；改为按各 `report.json` 的 `generatedAt` 取最新（同刻再按目录名稳定排序）。同时状态表只解析 certified 清单，把观察期版本误报成「未进入认证清单」；`readCertifiedManifestMap` 改为两清单合并去重展示。两条各带一条能红 selftest 锚点（构造「目录名小的反而更新」的合成报告与 `certified: [] + probation: ['9.9.9']` 的合成清单）。
+- **④ 状态入口取最新与观察期展示（`scripts/engine-doctor.mjs`）** —— `--status` 的「最近体检」按目录名**字典序**挑报告，方差子目录（`antigravity-1.5.13-var-*`）恰好排在晋级报告之后 ⇒ 晋级成功仍显示 `RECORDED_NEEDS_EVALUATE`（实测错位）；改为按各 `report.json` 的 `generatedAt` 取最新（同刻再按目录名稳定排序）。同时状态表只解析 certified 清单，把观察期版本误报成「未进入认证清单」；`readCertificationManifests` 分别解析 `ENGINE_CERTIFIED_VERSIONS` / `ENGINE_PROBATION_VERSIONS`，状态表与阶段推导各取所需、合并展示。两条各带一条能红 selftest 锚点（构造「目录名小的反而更新」的合成报告与 `certified: [] + probation: ['9.9.9']` 的合成清单）。
 - **⑤ 认证场景集排除 extra 辅助探针（`test/engineCertification.snapshots.test.ts`）** —— 认证双向校验把 `capability-probe` 这类**辅助能力探针**当正式认证场景，旧版本探针（`1.5.12`）会反过来要求它进新版本清单，与「能力探针不在 G2 基础矩阵」的既有分类冲突。认证场景集改为「`buildCoverage()` **现算**的 `covered` ∪ live 台账正式声明的场景」（不读可能陈旧的 coverage JSON，也不复制第二份名单）：`dsh` 的矩阵外正式场景与 T2（`pi` / `opencode`）不在 G2 矩阵的正式证据靠台账声明兜住，而 `capability-probe` 不在任何 live 台账 `scenarios` 里故被排除；`extra` 仍由 `engineCapabilityScenarioProbe` 与覆盖总表校验。**`covered` 场景的 probe / 台账 / SHA / 版本断言零放宽**，并补一条能红回归（`antigravity/capability-probe` 为 extra 时不得让 `1.5.12` 污染 `1.5.13` 的认证场景集）。
 - **⑥ 覆盖总表与缺口登记** —— `engine-scenario-coverage.mjs --write` 重生成覆盖总表（antigravity 12 格 → `1.5.13`，`capability-probe` 仍 `extra`/`1.5.12`，drift 3 / unregistered 0）；`engine-scenario-gaps.json` 的 antigravity drift 理由改写为真实现状（辅助探针保留旧版录制、按夹具 `engineVersion` 切片回放）。
 
@@ -876,5 +876,34 @@
 **边界（非本任务）**：未新增编号契约 —— `agents-md sync` 会重生成 `docs/agents/INDEX.md`，当前 `docs/agents/process.md` 带有并行会话在途的契约修订，同步会把他人半成品夹进本次提交，故本轮把该规范写在 skill（其自然归属）而非 `docs/agents/*.md`，留待专门文档会话沉淀契约并绑定测试。`engine:compat:guard` 与 `scope:check` 的存量红项属并行会话在途改动，只点名归属、未回退未改写。
 
 **行为口诀**：**「日常升级按难度分档授权 —— 便宜档只跑机械流程与观察期晋级，凡是要『放行结构变更 / 改门禁测试 / 转正 / 重录』就升级到高阶档签字」**。
+
+## `engine:doctor --status` 阶段真源收口：认证台账 + 清单唯一真源 · 报告降级为观测 · 无 `.dev` 不再整表错报 `IDLE`（2026-11-22，功能设计遗漏补齐，契约 646）
+
+**背景与判据**：用户要求核实「把 `--status`（`getUpgradeStatus`）从『扫 `.dev/engine-doctor` 目录挑一份报告』改为『以认证台账为唯一真源推导阶段』，报告只用于发现比 live 更新的候选与填充『最近体检』列」，属实且值得做。实测缺陷：把 `doctorDirRoot` 指向不存在的目录后，`getUpgradeStatus()` 对全部 **8 引擎**都返回 `IDLE`（台账里 live 条目、`engineCertification.ts` 清单齐全，却完全没被读）；即使带 `.dev`，阶段也只是笼统的 `PROMOTED` —— 正式认证（`certified`）与观察期（`probation`）在状态表上不可区分；同时「晋级后又出现新候选」与「live 版本复验失败」都会被更早的晋级报告盖住（假绿）。判据：**功能设计遗漏** —— 状态入口从未定义「进度真源」，实现默认把「最近一次体检报告」当成了进度本身，于是新检出 / CI / 清过 `.dev` 的机器必然得到错误结论。
+
+**改法（四块）**：
+
+- **① 真源与纯函数（`scripts/engine-doctor.mjs`）** —— `readCertifiedManifestMap` 拆为 `readCertificationManifests()`，分别解析 `ENGINE_CERTIFIED_VERSIONS` / `ENGINE_PROBATION_VERSIONS`；新增纯函数 `deriveStage({ liveEntry, certifiedVersions, probationVersions, pendingReport })`：无 live 条目 → `NOT_RECORDED`；`engineVersionSource ≠ 'probe'` 或 `evidenceStatus ≠ 'live'` → `PROMOTED_UNVERIFIED`；`certificationState: 'probation'` 或命中观察期清单 → `PROMOTED_PROBATION`；命中认证清单 → `CERTIFIED`；其余 live probe 未登记 → `PROMOTED_UNVERIFIED`。
+- **② 报告只做两件事** —— 填充「最近体检」列；用**显式**候选版本（`promotion.version` / `evaluation.candidateMeta.engineVersions`）发现「比 live 更新的候选」，**只在 `≠ live` 版本时**才允许覆盖成 `RECORD_FAILED` / `INCONCLUSIVE` / `BLOCKED_STRUCTURAL_DIFF` / `EVAL_BLOCKED` / `EVALUATED_READY_FOR_PROMOTE` / `RECORDED_NEEDS_EVALUATE`。**严禁**读 `scenarios[].engineVersion` 判候选：live 里混着旧版辅助探针（omp `19.1.0` + `18.22.0`、agy `1.5.14` + `1.5.12`），按逐场景版本取并集会把「重新评估当前 live 版本」误判成新候选。
+- **③ 复验异常与「晋级后补跑」双向不遮蔽** —— live 版本的复验报告若 `ok:false` / `inconclusive` / `diffBlocking` / `eval ∈ {BLOCKED,ERROR}`，阶段必须体现复验异常（`missingEvidence` 同步点名 `live 版本复验异常（verdict=…, eval=…）`）；反之已写入且版本 = live 的晋级报告（含人工审阅接受的 `diffBlocking`）不得被后续补跑的 `--evaluate` 顶掉。`findLatestDoctorReport` 仍是「按 `generatedAt` 取最新 + 优先已写入且版本 = live 的晋级报告」，但三种情形强制用最新：显式候选 ≠ live、live 版本复验不健康、没有任何已写入晋级报告。
+- **④ CLI 表面兼容 + 命令可执行** —— 表格七列（引擎/档位/清单版本/台账来源/阶段/最近体检/下一步建议命令）与 `--json` / `--out <dir>` / `--engine` 全部保留；`stage` 只**新增**取值（`NOT_RECORDED` / `PROMOTED_UNVERIFIED` / `PROMOTED_PROBATION` / `CERTIFIED`），旧 `IDLE` / `PROMOTED` 不再产出（全仓无按这两个字符串判断的消费方）；JSON 只**加**字段（`certifiedOnlyVersions` / `probationVersions` / `ledgerEvidenceStatus` / `ledgerCertificationState` / `baseStage` / `pendingCandidateVersions` / `recheckAbnormal` / `latestDoctor.explicitCandidateVersions`）。`deriveNextCommand` 按阶段给**不依赖 `.dev`** 的可执行命令（`CERTIFIED` → `run-gates.mjs engine-upgrade`、`PROMOTED_PROBATION` → `--promote --graduate --write`、`PROMOTED_UNVERIFIED` → `--evaluate` / `--promote --write`、`NOT_RECORDED` → 直接体检），并修正 `EVAL_BLOCKED` 的回放文件名（codex → `codex.appServer.replay.test.ts`、pi → `test/piSnapshot.replay.test.ts`）。
+
+**`--status` 前后对比（真实台账，8 引擎）**：
+
+| 引擎 | 改造前（有 `.dev`） | 改造后（有 `.dev`） | 改造前（无 `.dev`） | 改造后（无 `.dev`） |
+| --- | --- | --- | --- | --- |
+| `dsh` / `kimi` / `omp` / `codex` | `PROMOTED` | `CERTIFIED` | `IDLE` | `CERTIFIED` |
+| `claude` | `BLOCKED_STRUCTURAL_DIFF` | `BLOCKED_STRUCTURAL_DIFF`（候选 `2.1.329` 仍如实待审） | `IDLE` | `CERTIFIED`（live `2.1.322`） |
+| `antigravity` / `pi` / `opencode` | `PROMOTED` | `PROMOTED_PROBATION` | `IDLE` | `PROMOTED_PROBATION` |
+
+无 `.dev` 时「最近体检」列如实为 `-`，下一步命令仍可执行（selftest 逐条校验命令首词脚本存在、`engine-doctor` 参数可解析）。
+
+**关键文件**：`scripts/engine-doctor.mjs`（`readCertificationManifests` / `reportExplicitVersions` / `isHealthyReport` / `isAcceptedLivePromotion` / `reportCandidateStage` / `reportHasDistinctCandidate` / `deriveStage` / `deriveNextCommand` / `findLatestDoctorReport` / `getUpgradeStatus` / `formatStatusMarkdown` / selftest）、`test/engineDoctorStatus.test.ts`、`test/tsconfig.json`。
+
+**验证**：新增 `test/engineDoctorStatus.test.ts` **7 例**与 `engine-doctor --selftest` 的 a–f 反例 —— a) 空目录 + live `1.6.0` + probation → `PROMOTED_PROBATION`（不得 `IDLE`）；b) 同上 certified → `CERTIFIED`；c) 显式候选 `9.9.9` ≠ live `9.9.8` 且 `eval=PASS` → `EVALUATED_READY_FOR_PROMOTE`；d) live 复验 `ok:false` → `RECORD_FAILED`（不得 `PROMOTED`/`CERTIFIED`/`PROMOTED_PROBATION`）；e) `legacy-unknown` / `superseded` / 无 live → `PROMOTED_UNVERIFIED` / `PROMOTED_UNVERIFIED` / `NOT_RECORDED`；f) 删 `.dev` 后 8 引擎阶段有效且命令可执行。另含「`scenarios[]` 混入旧版辅助探针不得误判候选」与「已写入且接受结构差异的晋级报告不得误报复验异常」两条边界。定向 `npx vitest run test/engineDoctorStatus.test.ts test/engineCertification.snapshots.test.ts test/engineScenarioCoverageTable.test.ts` **3 文件 / 39 例全绿**；`node scripts/engine-doctor.mjs --selftest`、`npx oxlint scripts/engine-doctor.mjs test/engineDoctorStatus.test.ts` 0 告警、`npm run typecheck:node` / `:web` / `:mobile` 通过（`typecheck:tests` 的存量红项来自并行会话在途文件，本会话文件 0 错）。按契约 417 **未跑全量**。
+
+**待用户实测**：在清过 `.dev` 的机器或 CI 上跑 `npm run engine:doctor -- --status`，应看到与认证清单一致的 `CERTIFIED` / `PROMOTED_PROBATION`，而不是整表 `IDLE`；再跑一次 `--status --json` 确认新字段存在且原有字段未变。
+
+**行为口诀**：**「阶段只看台账与清单；报告只是体检记录，改不了认证事实」**。
 
 > [← 返回总览](../index.md)
