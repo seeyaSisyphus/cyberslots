@@ -12,6 +12,15 @@ export interface PaneProps {
   commit: (patch: Partial<AppSettings>) => void;
 }
 
+/** 独立设置卡片与表单控件共享样式真源，保持各子页与远程卡片材质/按键手感一致。 */
+export const SETTINGS_CARD_CLS = 'rounded-xl border border-line bg-bg-panel px-4 py-3';
+export const SETTINGS_INPUT_CLS =
+  'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui text-ink outline-none transition focus:border-accent placeholder:text-ink-faint';
+export const SETTINGS_BTN_GHOST_CLS =
+  'shrink-0 rounded-lg border border-line bg-bg px-3 py-1.5 text-ui text-ink transition hover:bg-bg-hover active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40';
+export const SETTINGS_BTN_ACCENT_CLS =
+  'shrink-0 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40';
+
 // -------------------------------------------------------------- primitives
 export function Section({
   title,

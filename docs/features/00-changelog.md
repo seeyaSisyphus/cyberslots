@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-23 追加（白色主题远程设置整页泛黄与排版松散根治 —— 设置搜索命中锚点收口 + 白色肤高亮改走冷色 · 远程设置页四段分层重排，详见 [index.md](index.md)、[04-features/04-10-settings.md](04-features/04-10-settings.md) 与 [04-features/04-11-theme-window.md](04-features/04-11-theme-window.md) · 契约 648）**：用户附白色主题「设置 › 工具 › 远程连接」截图问「白色主题，怎么远程设置还黄色。而且样式这么丑」。判据：**功能设计遗漏** —— 高亮锚点只规划了「向上找最像配置行的祖先」（`data-settings-section` 仍记分、边框识别只认 `border-line`），命中提示条或散落段落时冒泡到整个 `<section>`，整页被罩进淡金底 + 金描边；白色肤自新增以来从未为 `.settings-search-hit` / `.search-flash` 规划白色档，直接继承米色肤的品牌金；远程页则未规划页面层级（同名 `Section` 重复标题、卡片底色混用、幽灵按钮无底色、中继地址缺行标题、PIN 状态胶囊把按钮挤折行）。
+> - **① 命中锚点（`SettingRow.tsx`）** —— `data-settings-section` 只作上溯边界（评分 0 + 收集阶段显式跳过，文本命中与 `data-settings-hint` 同口径）；边框卡片识别放宽为任意 `border*`，`mb-2.5` / `mb-1.5` 兜底改为 `<p>` 兜底；`SettingGroup` 挂 `data-settings-group` 并统一 `bg-bg-panel`。
+> - **② 白色肤高亮（`index.css`）** —— `search-flash-pulse-white` 关键帧（`--info` 12%）；`[data-mode='white']` 下命中改 `--info` 6% 底 + 28% 内描边、命中 ⓘ 转 `--info`；分节标题命中补 `0.25rem / 0.5rem` 呼吸内边距 + `box-shadow: none`；分组内首 / 末行命中补 `0.7rem` 同心圆角。表面阶梯 token 与 `--accent` 本体不动。
+> - **③ 远程页分层（`SettingsRemote.tsx` + `SettingsRemoteLan.tsx` / `SettingsRemoteTailscale.tsx` / `SettingsRemoteProviderCard.tsx`）** —— 删重复分节壳，收为「顶部核心开关组 → 中继与连接通道 → 手机端界面偏好 → 配对与设备」；Relay URL 恢复行标题、连接态收右上角胶囊、分腿列表按固定标签列对齐；卡片统一 `bg-bg-panel`、幽灵按钮改 `bg-bg`；PIN 行改左标题 + 圆点状态 / 右侧按钮单行；二维码按钮消费 `canGeneratePairing`，无可用中继时禁用并就地提示。
+> - **④ 样式真源（`SettingsPrimitives.tsx`）** —— 新增 `SETTINGS_CARD_CLS` / `SETTINGS_INPUT_CLS` / `SETTINGS_BTN_GHOST_CLS` / `SETTINGS_BTN_ACCENT_CLS`，远程四文件与各子页共用。
+> - **⑤ 验证** —— 定向 11 文件 / **64 例全绿**；`npm run build`（含 `typecheck` 四段 + 全链静态守卫）exit 0；`scope-guard` 通过。按契约 417 **未跑全量**，白色主题观感**待用户实测**。
+> - **行为口诀**：**「命中只落在行、标题、卡片或段落上，绝不整节染框；白底不用品牌金做底色高亮」**。
+>
+> 最后更新：2026-11-23（**白色主题远程设置去黄与排版收口** —— 命中锚点不再冒泡整节、白色肤高亮改走 `--info`、分节标题补呼吸区、远程页四段分层与样式单一真源；定向 11 文件 64 例 + `npm run build` 全绿，待用户实测）
+
 > 🆕 **2026-11-22 追加（手机端子代理过程抽屉顶栏两层排版 —— 元信息与停止 / ✕ 同处第一行 · 长标题与实例名独占全宽，详见 [index.md](index.md) 与 [04-features/04-218-subagent-execution-process-transcript-and-zoom.md](04-features/04-218-subagent-execution-process-transcript-and-zoom.md) §25 · 契约 647）**：用户附手机端截图问「subagent 标题栏，右侧怎么空了一块」。判据：**功能设计遗漏** —— `SubagentTranscriptSheet` 顶栏只规划了「左列堆三行（元信息 / 标题 / 实例名）+ 右侧停止 / ✕ 顶对齐」，移动端标题 `break-words` 折行后右列按钮下方空出一条竖向空白，与桌面大窗（标题单行 `truncate`）也未对齐。
 > - **① 顶栏拆两层** —— 外层去掉 `flex items-start`：第一行 `flex items-center justify-between` 只放元信息（`truncate`）与右侧动作簇（停止 + ✕，`shrink-0`）；标题（`break-words [overflow-wrap:anywhere]`，空标题不渲染空行）与实例名（`truncate font-mono`）下沉为独立全宽行。
 > - **② 行为零变化** —— `canCancel` / `cancelBusy` 门控、`aria-label`、`h-7` 命中尺寸、停止 / 关闭调用链与顶栏下缘分割线均不动，只改排版。

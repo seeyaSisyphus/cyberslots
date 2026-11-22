@@ -23,7 +23,7 @@ export function SettingGroup({
   className?: string;
 }): JSX.Element {
   return (
-    <div className={`divide-y divide-line/60 rounded-xl border border-line bg-bg-panel/40 ${className}`}>
+    <div data-settings-group className={`divide-y divide-line/60 rounded-xl border border-line bg-bg-panel ${className}`}>
       {children}
     </div>
   );
@@ -146,14 +146,16 @@ export function Toggle({
 function settingsRowScore(el: HTMLElement): number {
   if (el.hasAttribute('data-settings-section-title')) return 8;
   if (el.hasAttribute('data-settings-row')) return 7;
-  if (el.hasAttribute('data-settings-section')) return 1;
+  // data-settings-section 只作上溯边界，绝不能作为命中目标（否则无行包装的提示文本会把整块分节框染成高亮框）。
+  if (el.hasAttribute('data-settings-section')) return 0;
   const cls = typeof el.className === 'string' ? el.className.split(/\s+/) : [];
-  if (cls.includes('rounded-xl') && cls.includes('border-line')) return 6;
-  if (cls.includes('rounded-lg') && cls.includes('border-line')) return 5;
+  const hasBorder = cls.some((c) => c === 'border' || c.startsWith('border-'));
+  if (cls.includes('rounded-xl') && hasBorder) return 6;
+  if (cls.includes('rounded-lg') && hasBorder) return 5;
   if (el.tagName === 'LABEL') return 4;
   if (cls.includes('flex') && cls.includes('items-center') && cls.includes('justify-between')) return 4;
   if (cls.includes('rounded-lg')) return 2;
-  if (cls.includes('mb-2.5') || cls.includes('mb-1.5')) return 1;
+  if (el.tagName === 'P') return 1;
   return 0;
 }
 
@@ -187,7 +189,7 @@ function collectSettingsSearchHits(pane: HTMLElement, rawQuery: string): HTMLEle
     const parent = node.parentElement;
     if (value && parent instanceof HTMLElement && value.toLocaleLowerCase().includes(q)) {
       const hit = settingsHitForText(parent, pane);
-      if (hit && !seen.has(hit)) {
+      if (hit && !hit.hasAttribute('data-settings-section') && !seen.has(hit)) {
         seen.add(hit);
         hits.push(hit);
       }
@@ -198,8 +200,8 @@ function collectSettingsSearchHits(pane: HTMLElement, rawQuery: string): HTMLEle
   pane.querySelectorAll<HTMLElement>('[data-settings-hint]').forEach((el) => {
     const hintText = el.getAttribute('data-settings-hint') ?? '';
     if (!hintText.toLocaleLowerCase().includes(q)) return;
-    const hit = settingsHitForText(el, pane) ?? el;
-    if (!seen.has(hit)) {
+    const hit = settingsHitForText(el, pane) ?? (el.hasAttribute('data-settings-section') ? null : el);
+    if (hit && !hit.hasAttribute('data-settings-section') && !seen.has(hit)) {
       seen.add(hit);
       hit.setAttribute('data-hint-matched', 'true');
       hits.push(hit);

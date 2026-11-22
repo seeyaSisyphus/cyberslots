@@ -218,4 +218,13 @@ describe('主题语义色 token 完备性', () => {
     const bubbleHtml = readFileSync(resolve(__dirname, '../../../../resources/slotbot/bubble.html'), 'utf8');
     expect(bubbleHtml.toLowerCase()).toContain(`--bg-panel: ${extractVar(':root', '--bg-panel').toLowerCase()}`);
   });
+
+  it('白色模式（[data-mode="white"]）下设置搜索高亮改用冷色 --info，禁止在白底渲染黄框与压扁标题胶囊', () => {
+    const cleanCss = DESKTOP_CSS.replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(cleanCss).toMatch(/\[data-mode=['"]white['"]\]\s+\.settings-search-hit\s*\{[^}]*var\(--info\)/);
+    expect(cleanCss).not.toMatch(/\[data-mode=['"]white['"]\]\s+\.settings-search-hit\s*\{[^}]*var\(--accent/);
+    expect(cleanCss).toMatch(/\[data-mode=['"]white['"]\]\s+\.search-flash\s*\{[^}]*search-flash-pulse-white/);
+    expect(cleanCss).toMatch(/\.settings-search-hit\[data-settings-section-title\]\s*\{[^}]*box-shadow:\s*none/);
+    expect(cleanCss).toMatch(/\[data-settings-group\]\s*>\s*\.settings-search-hit\[data-settings-row\]/);
+  });
 });

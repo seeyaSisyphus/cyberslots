@@ -45,5 +45,11 @@
   - ④ **守卫（`src/renderer/src/styles/themeTokens.test.ts`）** —— 新增静态用例：八档浅色 token 明度严格单调递减、`--bg` ↔ `--bg-canvas` `≥ 1.09:1`、逐档断言 `R > G > B` 且 `R - G === G - B`、`R - B ∈ [2, 6]`，并按文件读取断言 `windowTheme.ts` / `NotifyPopupWindow.ts` / `annotationLayer.ts` / `notify-popup.html` / `popup.html` / `bubble.html` 与 `:root` 同值同源（改一处漏一处即红，防浮窗留旧色）。
   - **验证** —— 定向 `npx vitest run src/renderer/src/styles/themeTokens.test.ts test/typography.test.ts src/main/windowTheme.test.ts` → **3 文件 / 19 例全绿**；`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0；按契约 417 **未跑全量**。**待用户实测**：浅色主题下主对话区与输入框为清透暖白（不再像套了一层黄滤镜）、左侧会话栏为干净暖云石且与主区圆角分界清晰、选中行 / 用户气泡 / 代码块不显泥土黄。
   - **行为口诀**：**「暖不等于黄：三通道要等差，`R - B` 守在 2~6；纸张最白、画布次之，差一档就够分层」**。
+- **白色肤设置搜索高亮去黄（2026-11-23 追加，视觉设计遗漏补齐，契约 648）**：用户在白色主题的「远程连接」设置页截图里问「白色主题，怎么远程设置还黄色」。根因是白色肤只覆盖了表面阶梯 token，设置搜索的常驻命中底 + 内描边（`.settings-search-hit`）与 2s 脉冲引导（`.search-flash`）仍在用米色肤的 `--accent-soft` / `--accent`，白底上等于给整行刷一层品牌金；叠加分节标题命中无内边距，还被压成紧贴文字的细黄条。改法（只改高亮色相与命中锚点，**表面阶梯 token 与品牌金 `--accent` 本体不动**，金仍只用于主操作按钮与选中态）：
+  - **① 冷色高光（`src/renderer/src/styles/index.css`）** —— 新增 `@keyframes search-flash-pulse-white`（`--info` 12%），`[data-mode='white'] .search-flash` 改 `animation-name` 指向它；`[data-mode='white'] .settings-search-hit` 改 `--info` 6% 底 + 28% 内描边，命中行 ⓘ 图标转 `--info`。
+  - **② 标题命中不再压扁** —— `.settings-search-hit[data-settings-section-title]` 补 `0.25rem / 0.5rem` 呼吸内边距并用负外边距抵消布局位移（净占高不变）、`box-shadow: none`；`[data-settings-group]` 内首 / 末行命中行补 `0.7rem` 同心圆角，与外层 `rounded-xl` 不打架。
+  - **③ 守卫** —— `src/renderer/src/styles/themeTokens.test.ts` 新增静态用例：白色肤 `.settings-search-hit` 必须命中 `var(--info)` 且不得出现 `var(--accent`，`.search-flash` 必须指向白色档关键帧，标题命中必须 `box-shadow: none`，分组行圆角选择器必须在位；`src/renderer/src/components/SettingRow.test.tsx` 同批钉住「命中不冒泡整节」。
+  - **验证** —— 定向 `npx vitest run src/renderer/src/styles/themeTokens.test.ts src/renderer/src/components/SettingRow.test.tsx` 全绿（本会话总计 11 文件 / 64 例）；`npm run build`（含 `typecheck` 四段 + 全链静态守卫）exit 0。按契约 417 **未跑全量**，白色主题观感**待用户实测**。
+  - **行为口诀**：**「白底不叠品牌金：高亮走冷色 `--info`，金色只留主操作；标题命中给呼吸，不给紧绑条」**。
 
 > [← 返回总览](../index.md)

@@ -2825,6 +2825,17 @@
       "owner": [
         "mobile/src/components/SubagentTranscript.tsx"
       ]
+    },
+    "648": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/SettingRow.test.tsx",
+        "src/renderer/src/styles/themeTokens.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/components/SettingRow.tsx",
+        "src/renderer/src/styles/index.css"
+      ]
     }
   }
 }

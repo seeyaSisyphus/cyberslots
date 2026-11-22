@@ -8,7 +8,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useChatStore } from '../store/chatStore';
-import { SettingGroup, SettingRow } from './SettingRow';
+import { SettingGroup, SettingRow, applySettingsSearchHighlights } from './SettingRow';
 import SettingsView, { Section } from './SettingsView';
 
 let container: HTMLDivElement;
@@ -329,5 +329,39 @@ describe('SettingRow & SettingInfoTip (desktop)', () => {
     const hit = container.querySelector<HTMLElement>('.settings-search-hit[data-hint-matched="true"]');
     expect(hit).toBeTruthy();
     expect(hit!.textContent).toContain('MCP 工具集档位');
+  });
+
+  it('搜索命中非 border-line 的提示框或散落段落时，绝不能把整块 data-settings-section 染成高亮框', () => {
+    act(() => {
+      root.render(
+        <div>
+          <Section title="连接配置">
+            <SettingGroup>
+              <SettingRow label="启用同步">
+                <span>开</span>
+              </SettingRow>
+              <SettingRow label="超时时长">
+                <span>30</span>
+              </SettingRow>
+            </SettingGroup>
+            <p className="text-xs text-ink-faint">说明：包含 remote 关键字的辅助段落</p>
+            <div className="rounded-xl border border-warn/40 bg-warn/10 px-4 py-3 text-[12px] text-warn">
+              关闭窗口将退出应用，remote 服务会中断
+            </div>
+          </Section>
+        </div>,
+      );
+    });
+
+    const group = container.querySelector<HTMLElement>('[data-settings-group]');
+    expect(group).toBeTruthy();
+    expect(group!.className).toContain('bg-bg-panel');
+
+    const hits = applySettingsSearchHighlights(container, 'remote');
+    expect(hits.length).toBe(2);
+    const section = container.querySelector<HTMLElement>('section[data-settings-section]')!;
+    expect(section.classList.contains('settings-search-hit')).toBe(false);
+    expect(hits.every((el) => !el.hasAttribute('data-settings-section'))).toBe(true);
+    expect(hits.some((el) => el.textContent?.includes('remote 服务会中断'))).toBe(true);
   });
 });
