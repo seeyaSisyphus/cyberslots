@@ -479,7 +479,7 @@ describe('引擎版本认证清单与录制证据', () => {
     }
   });
 
-  it('extra 辅助探针不进入认证场景集：antigravity capability-probe 1.5.12 不污染 1.5.13', () => {
+  it('extra 辅助探针不进入认证场景集：antigravity capability-probe 1.5.12 不污染 1.5.14', () => {
     const coverage = buildCoverage() as {
       rows?: Array<{ engine: string; scenario: string; status: string; engineVersion?: string }>;
     };
@@ -493,8 +493,8 @@ describe('引擎版本认证清单与录制证据', () => {
     expect(probe).toMatchObject({ status: 'extra', engineVersion: '1.5.12' });
     expect(covered).not.toContain('capability-probe');
     expect(certificationScenarioNames('antigravity')).toEqual(covered);
-    expect(recordedVersions('antigravity')).toEqual(['1.5.13']);
-    expect(certifiedFor('antigravity')).toEqual(['1.5.13']);
+    expect(recordedVersions('antigravity')).toEqual(['1.5.14']);
+    expect(certifiedFor('antigravity')).toEqual(['1.5.14']);
 
     // T2 没有 covered 矩阵、dsh 有台账内的矩阵外正式场景：正式集合包含台账场景，但辅助探针仍不得混入。
     const piFormal = certificationScenarioNames('pi');

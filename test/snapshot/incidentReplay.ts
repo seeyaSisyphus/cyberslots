@@ -472,7 +472,9 @@ export async function replayIncidentDir(
             permissionMode: 'default',
             turnTimeoutMin: 0,
             createChannel: (opts) => channel.attach(opts),
-            probeVersion: () => '1.5.2',
+            // 与 `PI_MIN_VERSION` 同步：事故回放也要模拟**受支持**的 pi（≥1.6.0），
+            // 否则版本门会在回放前就把适配器挡掉，回放变成永红。
+            probeVersion: () => '1.6.0',
             resolveSpawn: (args) => ({ command: 'pi', args }),
           },
           eventSource.emit,

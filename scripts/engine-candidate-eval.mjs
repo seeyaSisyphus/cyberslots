@@ -95,13 +95,37 @@ const OMP_NOISE_PATHS = Object.freeze([
   /^\$(?:\.payload\.event)?\.assistantMessageEvent\.(?:block|partial\.content\[\]|partial\.usage)\.(?:thinking|thinkingSignature|summary|reasoningTokens)$/,
 ]);
 
+/**
+ * agy（antigravity）的工具入参**可选键族**：`IsDaemon`（shell / 后台判定）、`Overwrite`（edit）、
+ * `Model`（task 子代理）、`is_multi_select`（提问表单）。它们由**模型**决定「这次工具调用给不给
+ * 这个键」，同版本连录两遍也会翻转。
+ *
+ * 证据（1.5.14 真机，agy 1.5.13→1.5.14 跃迁实测）：同一版本连录两遍 —— question-multi 的 run1
+ * 不带 `is_multi_select`、run2 带 `false`；shell-error 的 run1 带 `IsDaemon`、run2 不带；
+ * subagent 的 run1 带 `Model`、run2 不带。三条键（共 8 处路径）在同版本内随机翻转，第 2 遍复录
+ * 与 live 基线逐字节同形 —— 属模型行为方差，不是版本漂移。1.5.12→1.5.13 的同一批键此前也已
+ * 按「模型可选入参方差」记入认证台账 anomalies。适配器与方言目录全仓 0 引用这四个键。
+ *
+ * 只锚定这四个键在 `session/update` / `session/request_permission` 的 `args`/`rawInput` 同形
+ * 路径；同一层的其它入参（Command / FilePath / Content 等）与问卷的其它字段仍照常阻断。
+ */
+const ANTIGRAVITY_NOISE_PATHS = Object.freeze([
+  /^\$\.params\.(?:update|toolCall)\.(?:args|rawInput)(?:\.questions\[\])?\.(?:IsDaemon|Overwrite|Model|is_multi_select)$/,
+]);
 
 /** 构造引擎统一的 wire 结构对比选项（忽略瞬时 http 传输与模型行为可选噪声）。 */
 export function diffOptionsFor(engine) {
   return {
     ignoreChannels: ['http'],
     noiseLabels: DIFF_NOISE_LABELS[engine] ?? [],
-    noisePaths: engine === 'codex' ? CODEX_NOISE_PATHS : engine === 'omp' ? OMP_NOISE_PATHS : [],
+    noisePaths:
+      engine === 'codex'
+        ? CODEX_NOISE_PATHS
+        : engine === 'omp'
+          ? OMP_NOISE_PATHS
+          : engine === 'antigravity'
+            ? ANTIGRAVITY_NOISE_PATHS
+            : [],
     optionalLeafPaths: engine === 'pi' ? PI_OPTIONAL_LEAF_PATHS : [],
   };
 }
@@ -1646,6 +1670,37 @@ export function runSelftest() {
       assert(!ompMatches(path), `omp noisePaths 不得放过 ${path}（进度载荷/正文/真结构）`);
     }
 
+    // 5e) agy 的工具入参可选键族（模型决定给不给）：只放过 IsDaemon / Overwrite / Model /
+    // is_multi_select 在 args/rawInput 同形路径上的增删，同层的其它入参仍必须阻断结构判定。
+    const agyOptions = diffOptionsFor('antigravity');
+    assert(agyOptions.noisePaths.length === 1, 'antigravity 必须只提供一条工具入参可选键噪声路径');
+    const agyMatches = (path) => agyOptions.noisePaths.some((pattern) => pattern.test(path));
+    for (const path of [
+      '$.params.update.args.IsDaemon',
+      '$.params.update.rawInput.IsDaemon',
+      '$.params.toolCall.args.IsDaemon',
+      '$.params.toolCall.rawInput.IsDaemon',
+      '$.params.update.args.Overwrite',
+      '$.params.update.rawInput.Overwrite',
+      '$.params.update.args.Model',
+      '$.params.update.rawInput.Model',
+      '$.params.update.args.questions[].is_multi_select',
+      '$.params.update.rawInput.questions[].is_multi_select',
+    ]) {
+      assert(agyMatches(path), `antigravity noisePaths 必须命中模型可选工具入参 ${path}`);
+    }
+    for (const path of [
+      '$.params.update.args.Command',
+      '$.params.update.args.Content',
+      '$.params.toolCall.args.FilePath',
+      '$.params.update.args.questions[]',
+      '$.params.update.args.questions[].options[]',
+      '$.params.update.args.questions[].is_multi_select_extra',
+      '$.params.update.status',
+      '$.params.usage.InputTokens',
+    ]) {
+      assert(!agyMatches(path), `antigravity noisePaths 不得放过 ${path}（真结构 / 邻接字段）`);
+    }
 
     const stableFrame = {
       channel: 'proc',

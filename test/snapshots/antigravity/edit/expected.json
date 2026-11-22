@@ -203,14 +203,14 @@
       "type": "session.meta"
     },
     {
-      "text": "<text:length=274>",
+      "text": "<text:length=195>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15364
+      "used": 14930
     },
     {
       "locations": [
@@ -288,19 +288,19 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=40><text:length=72><text:length=43>",
+      "text": "<text:length=82><text:length=89><text:length=2>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15530
+      "used": 15165
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15530
+      "used": 15165
     },
     {
       "backgroundPending": false,
@@ -313,18 +313,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 12945,
+            "cachedInputTokens": 12513,
             "calls": 2,
-            "inputTokens": 30434,
-            "outputTokens": 460
+            "inputTokens": 29568,
+            "outputTokens": 527
           }
         ],
-        "cachedInputTokens": 12945,
+        "cachedInputTokens": 12513,
         "contextMax": 1048576,
-        "contextUsed": 15530,
-        "inputTokens": 30434,
-        "outputTokens": 460,
-        "totalTokens": 30894
+        "contextUsed": 15165,
+        "inputTokens": 29568,
+        "outputTokens": 527,
+        "totalTokens": 30095
       }
     },
     {
@@ -336,7 +336,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=274>",
+      "text": "<text:length=195>",
       "turnId": 1
     },
     {
@@ -367,7 +367,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=40><text:length=72><text:length=43>",
+      "text": "<text:length=82><text:length=89><text:length=2>",
       "turnId": 1
     },
     {
@@ -383,18 +383,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 12945,
+            "cachedInputTokens": 12513,
             "calls": 2,
-            "inputTokens": 30434,
-            "outputTokens": 460
+            "inputTokens": 29568,
+            "outputTokens": 527
           }
         ],
-        "cachedInputTokens": 12945,
+        "cachedInputTokens": 12513,
         "contextMax": 1048576,
-        "contextUsed": 15530,
-        "inputTokens": 30434,
-        "outputTokens": 460,
-        "totalTokens": 30894
+        "contextUsed": 15165,
+        "inputTokens": 29568,
+        "outputTokens": 527,
+        "totalTokens": 30095
       }
     }
   ],
@@ -402,7 +402,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=274>",
+      "text": "<text:length=195>",
       "turnId": 1
     },
     {
@@ -429,7 +429,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=40><text:length=72><text:length=43>",
+      "text": "<text:length=82><text:length=89><text:length=2>",
       "turnId": 1
     },
     {

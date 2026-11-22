@@ -194,7 +194,7 @@
     },
     {
       "patch": {
-        "title": "<text:length=34>"
+        "title": "<text:length=31>"
       },
       "type": "session.meta"
     },
@@ -206,12 +206,12 @@
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15018
+      "used": 14590
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15018
+      "used": 14590
     },
     {
       "backgroundPending": false,
@@ -225,15 +225,15 @@
         "byModel": [
           {
             "calls": 1,
-            "inputTokens": 14963,
-            "outputTokens": 55
+            "inputTokens": 14539,
+            "outputTokens": 51
           }
         ],
         "contextMax": 1048576,
-        "contextUsed": 15018,
-        "inputTokens": 14963,
-        "outputTokens": 55,
-        "totalTokens": 15018
+        "contextUsed": 14590,
+        "inputTokens": 14539,
+        "outputTokens": 51,
+        "totalTokens": 14590
       }
     },
     {
@@ -262,15 +262,15 @@
         "byModel": [
           {
             "calls": 1,
-            "inputTokens": 14963,
-            "outputTokens": 55
+            "inputTokens": 14539,
+            "outputTokens": 51
           }
         ],
         "contextMax": 1048576,
-        "contextUsed": 15018,
-        "inputTokens": 14963,
-        "outputTokens": 55,
-        "totalTokens": 15018
+        "contextUsed": 14590,
+        "inputTokens": 14539,
+        "outputTokens": 51,
+        "totalTokens": 14590
       }
     }
   ],

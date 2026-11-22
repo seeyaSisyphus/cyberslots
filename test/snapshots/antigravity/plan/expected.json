@@ -259,24 +259,24 @@
       "type": "session.meta"
     },
     {
-      "text": "<text:length=218>",
+      "text": "<text:length=242>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=10><text:length=153><text:length=130><text:length=119><text:length=57>",
+      "text": "<text:length=76><text:length=135><text:length=113><text:length=137><text:length=108>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 16236
+      "used": 15905
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 16236
+      "used": 15905
     },
     {
       "backgroundPending": false,
@@ -290,15 +290,15 @@
         "byModel": [
           {
             "calls": 1,
-            "inputTokens": 15788,
-            "outputTokens": 448
+            "inputTokens": 15363,
+            "outputTokens": 542
           }
         ],
         "contextMax": 1048576,
-        "contextUsed": 16236,
-        "inputTokens": 15788,
-        "outputTokens": 448,
-        "totalTokens": 16236
+        "contextUsed": 15905,
+        "inputTokens": 15363,
+        "outputTokens": 542,
+        "totalTokens": 15905
       }
     },
     {
@@ -310,13 +310,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=218>",
+      "text": "<text:length=242>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=10><text:length=153><text:length=130><text:length=119><text:length=57>",
+      "text": "<text:length=76><text:length=135><text:length=113><text:length=137><text:length=108>",
       "turnId": 1
     },
     {
@@ -333,15 +333,15 @@
         "byModel": [
           {
             "calls": 1,
-            "inputTokens": 15788,
-            "outputTokens": 448
+            "inputTokens": 15363,
+            "outputTokens": 542
           }
         ],
         "contextMax": 1048576,
-        "contextUsed": 16236,
-        "inputTokens": 15788,
-        "outputTokens": 448,
-        "totalTokens": 16236
+        "contextUsed": 15905,
+        "inputTokens": 15363,
+        "outputTokens": 542,
+        "totalTokens": 15905
       }
     }
   ],
@@ -349,13 +349,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=218>",
+      "text": "<text:length=242>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=10><text:length=153><text:length=130><text:length=119><text:length=57>",
+      "text": "<text:length=76><text:length=135><text:length=113><text:length=137><text:length=108>",
       "turnId": 1
     },
     {

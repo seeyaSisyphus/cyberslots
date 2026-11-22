@@ -598,7 +598,7 @@
         "filesSha256": "b7a89f94bd1bab8550c5c8cd668b4a55052c95351c3d541d794e8168cd745432"
       },
       "rollbackCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -669,7 +669,7 @@
         "filesSha256": "8a288d38379638805c1b216bac5dfb381389138e08d27afd26f490599df68998"
       },
       "rollbackCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -855,6 +855,39 @@
       "certificationState": "probation"
     },
     {
+      "engine": "antigravity",
+      "version": "1.5.14",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "39db49700a3ad6f1c407e6d449f9dec7dc65d92d11766c47779660480d35f492",
+      "recordedAt": "2026-11-22T01:41:11.949Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: 全面审阅 12 场景（approval、background、basic-turn、cancel、edit、plan、question、question-multi、resume、shell、shell-error、subagent）staging expected.json 与 live 基线的全部语义差异：①usage.update 的 used 上下文计数（28 处）属同模型不同回合的自然 token 差；②models.update / modes.update / thinking.update / commands.update / usage.update 元数据帧到达顺序互换属 I/O 时序（如 background events[18..19]、cancel events[14..19] 的 type 轮换），eventTypes 集合未变；③shell-error 本次真实录到 agent_thought_chunk，IR 多 1 条 thinking.delta 使 events 36→37 并整体后移（events[24].status pending→in_progress 系位移假象），subagent 多 2 条 events 系 text.delta 分片与一次额外 usage.update；④messages[].text 的 text:length 分片数差（approval/background/question-multi/shell）是模型流式分块差异。12 场景真实 AntigravityAdapter 回放 drive 全 ok、无解析错误、无未分类帧，toolKind/kind/stopReason 等语义字段零丢失。"
+      ],
+      "revision": {
+        "gitHead": "6379aef1128bdd67fdf8fdb335237945361e75c0",
+        "dirty": true,
+        "filesSha256": "dade43694a44ab9259026badd92873d9c7a8b42334e6c632e1f0d21fb1dd044c"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
+    },
+    {
       "engine": "pi",
       "version": "1.6.0",
       "scenarios": [
@@ -920,6 +953,41 @@
       "certificationState": "probation"
     },
     {
+      "engine": "kimi",
+      "version": "2.7.2",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "3f6b92f58e6f522551b85340b3ef521d84e7b61c622bbf5d4db3e20c61a40523",
+      "recordedAt": "2026-11-22T01:42:03.757Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: 逐场景核对 14 个场景的 staging expected.json 差异：approval、background、basic-turn、cancel、compact、edit、plan、question、question-multi、resume、shell、shell-error、steer、subagent —— wire 结构判定全部为 0（相对 2.7.0 基线零结构变化），语义差异全部集中在 eventTypes 事件相对位置、text.delta 与 thinking.delta 的流式切片条数与顺序、_mergedLength / text 长度、usage.contextUsed 等单次录制的字面值（契约 598 明确不作不变量），另有 subagent 的 text 长度 122→201、question 的选项文案属模型自选内容（选项条数未变）。14/14 场景 drive=ok、0 未分类帧、19/19 native 能力面覆盖，卡片/提问/审批/子代理外观无字段级变化。"
+      ],
+      "revision": {
+        "gitHead": "6379aef1128bdd67fdf8fdb335237945361e75c0",
+        "dirty": true,
+        "filesSha256": "08ae89623ebedd363bd11f98de485254139e8a8944da58819591d7293b520336"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "certified"
+    },
+    {
       "engine": "pi",
       "version": "1.6.0",
       "scenarios": [
@@ -947,6 +1015,41 @@
       "rollbackCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "probation"
+    },
+    {
+      "engine": "kimi",
+      "version": "2.7.2",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "90d8c6a5d936273dd92e57f677f71764fd7f4434ef112e33ede8287ee1367926",
+      "recordedAt": "2026-11-22T01:42:03.757Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: 逐场景核对 14 个场景重算后的 staging expected.json：approval、background、basic-turn、cancel、compact、edit、plan、question、question-multi、resume、shell、shell-error、steer、subagent —— wire 结构判定仍为 0（录制证据未变），差异来自适配器下线 KAP 1.0 已删除的 REST GET /sessions/<id>/goal 与 2.5 usage/transcript 旧路径：expected 只少 wire.http 的 goal 调用记录（steer 场景另有 turn.ended / turn_end 的相对位置与 eventTypes 顺序变化，属契约 598 非不变量，已由 kimi.replay 的 normalizeTurnEndOrder 双侧归一，条数与内容不变）；14/14 场景 drive=ok、0 未分类帧、19/19 native 能力面覆盖。"
+      ],
+      "revision": {
+        "gitHead": "6379aef1128bdd67fdf8fdb335237945361e75c0",
+        "dirty": true,
+        "filesSha256": "af3b3d5d13d2428c4fbe2f87c9cf67b4fecd9f640aa3a52f2555b7ffb1db77d4"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
     },
     {
       "engine": "omp",
