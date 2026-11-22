@@ -1,0 +1,290 @@
+{
+  "eventTypes": [
+    "session.status",
+    "models.update",
+    "modes.update",
+    "swarm.update",
+    "tower.update",
+    "tower.members",
+    "commands.update",
+    "turn.started",
+    "plan.update",
+    "usage.update",
+    "tool.upsert",
+    "permission.request",
+    "permission.resolved",
+    "background.status",
+    "background.task.upsert",
+    "text.delta",
+    "background.task.settled",
+    "thinking.delta",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "in_progress",
+      "toolName": "Bash",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "isQuestion": false,
+      "multiSelect": false,
+      "optionIds": [
+        "approve",
+        "approve_session",
+        "reject"
+      ],
+      "type": "permission.request"
+    },
+    {
+      "status": "awaiting",
+      "type": "session.status"
+    },
+    {
+      "status": "in_progress",
+      "toolKind": "execute",
+      "toolName": "Bash",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "type": "permission.resolved"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "completed",
+      "text": "<text:length=391>",
+      "toolKind": "execute",
+      "toolName": "Bash",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "text": "<text:length=10>",
+      "turnId": 1,
+      "type": "text.delta"
+    },
+    {
+      "turnId": 2,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "text": "<text:length=506>",
+      "turnId": 2,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=68>",
+      "turnId": 2,
+      "type": "text.delta"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "background",
+      "turnId": 2,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 1,
+        "cachedInputTokens": 21248,
+        "contextMax": 1048576,
+        "contextUsed": 21641,
+        "inputTokens": 21500,
+        "outputTokens": 141,
+        "totalTokens": 21641
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 22528,
+        "contextMax": 1048576,
+        "contextUsed": 21641,
+        "inputTokens": 42343,
+        "outputTokens": 93,
+        "totalTokens": 42436
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "text": "<text:length=391>",
+      "toolKind": "execute",
+      "toolName": "Bash",
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "__cancelled__",
+      "isQuestion": false,
+      "kind": "permission",
+      "optionIds": [
+        "approve",
+        "approve_session",
+        "reject"
+      ],
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=10>",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=68>",
+      "turnId": 2
+    },
+    {
+      "engine": "kimi",
+      "kind": "turn_end",
+      "stopReason": "background",
+      "turnId": 2
+    },
+    {
+      "engine": "kimi",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "remoteMessages": [
+    {
+      "detail": "<text:length=391>",
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "execute",
+      "toolName": "Bash",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=10>",
+      "turnId": 1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=506>",
+      "turnId": 2
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=68>",
+      "turnId": 2
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "background",
+      "turnId": 2
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "wire": {
+    "http": {
+      "GET /api/v1/sessions/<sessionId>": 1,
+      "GET /api/v1/sessions/<sessionId>/goal": 1,
+      "GET /api/v1/sessions/<sessionId>/skills": 1,
+      "POST /api/v1/sessions": 1,
+      "POST /api/v1/sessions/<sessionId>/profile": 1,
+      "POST /api/v1/sessions/<sessionId>/prompts": 1
+    },
+    "recorded": {
+      "items": {
+        "assistant_message": 4,
+        "notification": 1,
+        "reasoning": 4,
+        "tool_call": 2,
+        "user_message": 1
+      },
+      "wsIn": {
+        "agent": 5,
+        "context": 6,
+        "goal": 1,
+        "interaction": 3,
+        "item.delta": 177,
+        "item.ended": 8,
+        "item.started": 4,
+        "item.updated": 5,
+        "session": 8,
+        "task": 4,
+        "task.list": 1,
+        "todo": 1,
+        "turn.ended": 2,
+        "turn.started": 2,
+        "turn.updated": 3,
+        "turns": 1
+      }
+    },
+    "replayed": {
+      "items": {
+        "assistant_message": 4,
+        "notification": 1,
+        "reasoning": 4,
+        "tool_call": 2,
+        "user_message": 1
+      },
+      "wsIn": {
+        "agent": 5,
+        "context": 6,
+        "goal": 1,
+        "interaction": 3,
+        "item.ended": 8,
+        "item.started": 4,
+        "item.updated": 5,
+        "session": 8,
+        "task": 4,
+        "task.list": 1,
+        "todo": 1,
+        "turn.ended": 2,
+        "turn.started": 2,
+        "turn.updated": 3,
+        "turns": 1
+      }
+    }
+  }
+}

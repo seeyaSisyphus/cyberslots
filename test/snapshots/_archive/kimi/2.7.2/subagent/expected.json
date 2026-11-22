@@ -1,0 +1,237 @@
+{
+  "eventTypes": [
+    "session.status",
+    "models.update",
+    "modes.update",
+    "swarm.update",
+    "tower.update",
+    "tower.members",
+    "commands.update",
+    "turn.started",
+    "plan.update",
+    "usage.update",
+    "tool.upsert",
+    "text.delta",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "in_progress",
+      "toolName": "Agent",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "status": "in_progress",
+      "text": "<text:length=201>",
+      "toolKind": "task",
+      "toolName": "Agent",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "status": "in_progress",
+      "toolKind": "task",
+      "toolName": "subagent",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "status": "completed",
+      "text": "<text:length=201>",
+      "toolKind": "task",
+      "toolName": "subagent",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "status": "completed",
+      "text": "<text:length=315>",
+      "toolKind": "task",
+      "toolName": "subagent",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "text": "<text:length=75>",
+      "turnId": 1,
+      "type": "text.delta"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 3,
+        "byModel": [
+          {
+            "cachedInputTokens": 1408,
+            "calls": 1,
+            "inputTokens": 15722,
+            "model": "deepseek/deepseek-flash",
+            "outputTokens": 5
+          }
+        ],
+        "cachedInputTokens": 23936,
+        "contextMax": 1048576,
+        "contextUsed": 21324,
+        "inputTokens": 58086,
+        "outputTokens": 161,
+        "totalTokens": 58247
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "background": false,
+      "kind": "tool_call",
+      "receipt": false,
+      "status": "completed",
+      "subagent": {
+        "agentType": "coder",
+        "model": "deepseek/deepseek-flash",
+        "transcriptIds": [
+          "agent-0"
+        ]
+      },
+      "taskPrompt": "<text:length=201>",
+      "text": "<text:length=315>",
+      "toolKind": "task",
+      "toolName": "subagent",
+      "transcript": [
+        {
+          "kind": "text",
+          "seq": 1,
+          "text": "<text:length=11>"
+        }
+      ],
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=75>",
+      "turnId": 1
+    },
+    {
+      "engine": "kimi",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "remoteMessages": [
+    {
+      "detail": "<text:length=315>",
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "task",
+      "toolName": "subagent",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=75>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "wire": {
+    "http": {
+      "GET /api/v1/sessions/<sessionId>": 1,
+      "GET /api/v1/sessions/<sessionId>/agents/agent-0/turns": 1,
+      "GET /api/v1/sessions/<sessionId>/goal": 1,
+      "GET /api/v1/sessions/<sessionId>/skills": 1,
+      "POST /api/v1/sessions": 1,
+      "POST /api/v1/sessions/<sessionId>/profile": 1,
+      "POST /api/v1/sessions/<sessionId>/prompts": 1
+    },
+    "recorded": {
+      "items": {
+        "assistant_message": 4,
+        "reasoning": 3,
+        "tool_call": 2,
+        "user_message": 2
+      },
+      "wsIn": {
+        "agent": 5,
+        "context": 7,
+        "goal": 1,
+        "item.delta": 109,
+        "item.ended": 7,
+        "item.started": 3,
+        "item.updated": 3,
+        "session": 3,
+        "task": 4,
+        "task.list": 2,
+        "todo": 2,
+        "turn.ended": 2,
+        "turn.started": 1,
+        "turn.updated": 3,
+        "turns": 2
+      }
+    },
+    "replayed": {
+      "items": {
+        "assistant_message": 4,
+        "reasoning": 3,
+        "tool_call": 2,
+        "user_message": 2
+      },
+      "wsIn": {
+        "agent": 5,
+        "context": 7,
+        "goal": 1,
+        "item.ended": 7,
+        "item.started": 3,
+        "item.updated": 3,
+        "session": 3,
+        "task": 4,
+        "task.list": 2,
+        "todo": 2,
+        "turn.ended": 2,
+        "turn.started": 1,
+        "turn.updated": 3,
+        "turns": 2
+      }
+    }
+  }
+}

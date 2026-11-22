@@ -65,7 +65,7 @@ function createWsHarness(opts?: {
         gen: 1,
       }),
       fetchServerMeta: async () => ({
-        serverVersion: opts?.serverVersion ?? '2.6.2',
+        serverVersion: opts?.serverVersion ?? '2.7.2',
         serverId: opts?.serverId ?? 'srv-1',
         startedAt: '2026-10-01T00:00:00Z',
         capabilities: {},
@@ -88,7 +88,7 @@ function createWsHarness(opts?: {
     onTaskFrame: (m) => taskFrames.push(m),
     onTaskListFrame: (m) => taskListFrames.push(m),
     onWorkChanged: () => undefined,
-    onUsageFrame: () => undefined,
+    onContextFrame: () => undefined,
     onSessionTerminated: (archived) => terminated.push(archived),
     onGenerationChanged: () => {
       genChanges += 1;
@@ -132,18 +132,18 @@ function createWsHarness(opts?: {
 }
 
 describe('KapWsClient (Conversation v1)', () => {
-  it('refreshWireProfile 识别 2.6.x server 并拒绝 < 2.6.0 旧版本', async () => {
-    const okHarness = createWsHarness({ serverVersion: '2.6.2' });
+  it('refreshWireProfile 识别 2.7.2+ server 并拒绝低于 2.7.2 的旧版本', async () => {
+    const okHarness = createWsHarness({ serverVersion: '2.7.2' });
     await expect(
       okHarness.client.refreshWireProfile({ origin: 'http://127.0.0.1:9', token: 't', gen: 1 }, 'start'),
     ).resolves.toBe(false);
     expect(okHarness.client.wire?.transport).toBe('v1');
-    expect(okHarness.client.wire?.majorMinor).toEqual({ major: 2, minor: 6 });
+    expect(okHarness.client.wire?.majorMinor).toEqual({ major: 2, minor: 7 });
 
     const oldHarness = createWsHarness({ serverVersion: '2.5.2' });
     await expect(
       oldHarness.client.refreshWireProfile({ origin: 'http://127.0.0.1:9', token: 't', gen: 1 }, 'start'),
-    ).rejects.toThrow(/2\.6\.0/);
+    ).rejects.toThrow(/2\.7\.2/);
   });
 
   it('onWsMessage 分发 conversation / feed / task / task.list / response / 裸 pong 及匹配会话的全局归档终态', () => {
@@ -224,11 +224,11 @@ describe('KapWsClient (Conversation v1)', () => {
     const legSock = legacyHarness.getSocket()!;
     legSock.emitFrame('open');
     legSock.emitFrame('message', JSON.stringify({ type: 'response', request_id: 'r1', code: 40930 }));
-    await expect(legConnecting).rejects.toThrow(/2\.6\.0/);
+    await expect(legConnecting).rejects.toThrow(/2\.7\.2/);
   });
 });
 
-describe('KapWsClient KAP 1.0 (2.7.0) 全局广播与 context 帧', () => {
+describe('KapWsClient KAP 1.0 全局广播与 context 帧', () => {
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -249,7 +249,7 @@ describe('KapWsClient KAP 1.0 (2.7.0) 全局广播与 context 帧', () => {
         audit: () => undefined,
         getServerHost: () => ({
           ensure: async () => ({ origin: 'http://127.0.0.1:9', token: 't', gen: 1 }),
-          fetchServerMeta: async () => ({ serverVersion: '2.7.0', capabilities: {}, fetchedAt: Date.now() }),
+          fetchServerMeta: async () => ({ serverVersion: '2.7.2', capabilities: {}, fetchedAt: Date.now() }),
         }),
         getSessionId: () => 'sess-1',
         isDisposed: () => false,
@@ -264,7 +264,7 @@ describe('KapWsClient KAP 1.0 (2.7.0) 全局广播与 context 帧', () => {
         onTaskFrame: () => undefined,
         onTaskListFrame: () => undefined,
         onWorkChanged: (p) => workChanged.push(p),
-        onUsageFrame: (frame) => usageFrames.push(frame),
+        onContextFrame: (frame) => usageFrames.push(frame),
         onSessionTerminated: (archived) => terminated.push(archived),
         onGenerationChanged: () => undefined,
         onWsClosed: () => undefined,
@@ -288,7 +288,7 @@ describe('KapWsClient KAP 1.0 (2.7.0) 全局广播与 context 帧', () => {
     return { client, calls, usageFrames, workChanged, terminated };
   }
 
-  it('context 帧触发 onUsageFrame；invalidated(models/plugins) 并存去抖不互盖；config(warnings) 跳过刷新', async () => {
+  it('context 帧触发 onContextFrame；invalidated(models/plugins) 并存去抖不互盖；config(warnings) 跳过刷新', async () => {
     vi.useFakeTimers();
     const h = makeKap10WsClient();
 

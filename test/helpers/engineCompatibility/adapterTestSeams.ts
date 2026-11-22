@@ -290,7 +290,7 @@ export class FakeKapHost extends KapServerHost {
   fakeAdoptedExternal = false;
   stopCalls = 0;
   private readonly fakeInfo: KapServerInfo = { origin: 'http://127.0.0.1:1', token: 'fake-token', gen: 1 };
-  private fakeMeta: KapServerMeta = { serverVersion: '2.6.0', capabilities: {}, fetchedAt: Date.now() };
+  private fakeMeta: KapServerMeta = { serverVersion: '2.7.2', capabilities: {}, fetchedAt: Date.now() };
   private fakeCatalog: KimiCatalogModel[] = [
     { model: 'kimi-fake-1', provider: 'fake', displayName: 'Kimi Fake 1', maxContextSize: 200_000 },
   ];
@@ -1300,7 +1300,7 @@ export function createFakeKimiSession(
 
   const host: KapServerHostLike = {
     ensure: async () => ({ origin: 'http://127.0.0.1:1', token: 'fake-token', gen: 1 }),
-    fetchServerMeta: async () => ({ serverVersion: '2.6.2', capabilities: {}, fetchedAt: Date.now() }),
+    fetchServerMeta: async () => ({ serverVersion: '2.7.2', capabilities: {}, fetchedAt: Date.now() }),
     fetchModelCatalog: async () => [{ model: 'kimi-fake-1', provider: 'fake', displayName: 'Kimi Fake 1', maxContextSize: 200_000 }],
     stop: () => undefined,
   };
@@ -1436,7 +1436,7 @@ export function createFakeKimiSession(
       }),
     pushUsageFeed: (contextTokens, maxContextTokens = 200_000, agentId = 'main') =>
       push({
-        type: 'usage',
+        type: 'context',
         session_id: sessionId,
         agent_id: agentId,
         event_created_at: new Date().toISOString(),

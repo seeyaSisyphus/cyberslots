@@ -39,7 +39,7 @@
     },
     {
       "status": "in_progress",
-      "text": "<text:length=122>",
+      "text": "<text:length=201>",
       "toolKind": "task",
       "toolName": "Agent",
       "turnId": 1,
@@ -66,7 +66,7 @@
     },
     {
       "status": "completed",
-      "text": "<text:length=122>",
+      "text": "<text:length=201>",
       "toolKind": "task",
       "toolName": "subagent",
       "turnId": 1,
@@ -81,7 +81,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=30>",
+      "text": "<text:length=75>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -96,17 +96,17 @@
           {
             "cachedInputTokens": 1408,
             "calls": 1,
-            "inputTokens": 15702,
+            "inputTokens": 15722,
             "model": "deepseek/deepseek-flash",
             "outputTokens": 5
           }
         ],
         "cachedInputTokens": 23936,
         "contextMax": 1048576,
-        "contextUsed": 21281,
-        "inputTokens": 58045,
-        "outputTokens": 118,
-        "totalTokens": 58163
+        "contextUsed": 21324,
+        "inputTokens": 58086,
+        "outputTokens": 161,
+        "totalTokens": 58247
       }
     },
     {
@@ -127,7 +127,7 @@
           "agent-0"
         ]
       },
-      "taskPrompt": "<text:length=122>",
+      "taskPrompt": "<text:length=201>",
       "text": "<text:length=315>",
       "toolKind": "task",
       "toolName": "subagent",
@@ -143,7 +143,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=30>",
+      "text": "<text:length=75>",
       "turnId": 1
     },
     {
@@ -165,7 +165,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=30>",
+      "text": "<text:length=75>",
       "turnId": 1
     },
     {
@@ -178,7 +178,6 @@
     "http": {
       "GET /api/v1/sessions/<sessionId>": 1,
       "GET /api/v1/sessions/<sessionId>/agents/agent-0/turns": 1,
-      "GET /api/v1/sessions/<sessionId>/goal": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,
@@ -195,7 +194,7 @@
         "agent": 5,
         "context": 7,
         "goal": 1,
-        "item.delta": 66,
+        "item.delta": 109,
         "item.ended": 7,
         "item.started": 3,
         "item.updated": 3,

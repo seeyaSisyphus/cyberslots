@@ -1,7 +1,7 @@
 /**
- * Kap wire 选路单测 —— kimi-code 2.6.0 Conversation v1 基准（契约 505）。
+ * Kap wire 选路单测 —— kimi-code 2.7.2 KAP 1.0 基准（契约 505）。
  *
- * 2.6.0 起只保留 Conversation v1：`/meta.server_version` 低于 2.6.0 → unsupported；
+ * KAP 1.0 只保留 Conversation v1：`/meta.server_version` 低于 2.7.2 → unsupported；
  * 收到旧服务端 `server_hello` / `code: 40930` → unsupported；版本缺失时 `unknown` 是
  * 显式未决态，首条 Conversation / feed 帧到达后升级到 `v1`。
  */
@@ -16,7 +16,6 @@ import {
   isControlResponseFrame,
   isConversationFrame,
   isInteractionFrame,
-  isKap10Version,
   KAP_MIN_VERSION,
   nextWireGen,
   parseMajorMinor,
@@ -47,21 +46,21 @@ describe('版本解析（只比 major.minor）', () => {
 });
 
 describe(`selectKapWire：${KAP_MIN_VERSION} Conversation v1 基准`, () => {
-  it('meta 2.6.x → v1 / conversation / interaction', () => {
-    const wire = selectKapWire({ meta: meta('2.6.2'), gen: 3 });
+  it('meta 2.7.2.x → v1 / conversation / interaction', () => {
+    const wire = selectKapWire({ meta: meta('2.7.2'), gen: 3 });
     expect(wire).toMatchObject({
       transport: 'v1',
       events: 'conversation',
       interaction: 'interaction',
       source: 'meta',
       gen: 3,
-      serverVersion: '2.6.2',
-      majorMinor: { major: 2, minor: 6 },
+      serverVersion: '2.7.2',
+      majorMinor: { major: 2, minor: 7 },
     });
   });
 
-  it('meta 2.5.x / 2.4.x → unsupported', () => {
-    for (const ver of ['2.5.2', '2.4.1', '1.9.0']) {
+  it('meta 低于 2.7.2（2.7.1 / 2.6.x / 2.5.x / 1.9.0）→ unsupported', () => {
+    for (const ver of ['2.7.1', '2.6.2', '2.5.2', '1.9.0']) {
       const wire = selectKapWire({ meta: meta(ver), gen: 3 });
       expect(wire.transport).toBe('unsupported');
       expect(wire.serverVersion).toBe(ver);
@@ -194,7 +193,7 @@ describe('帧守卫', () => {
     expect(isConversationFrame({ type: 'transcript.ops' })).toBe(false);
 
     expect(isAgentFeedFrame({ type: 'agent' })).toBe(true);
-    expect(isAgentFeedFrame({ type: 'usage' })).toBe(true);
+    expect(isAgentFeedFrame({ type: 'usage' })).toBe(false); // 2.5 扁平 usage 帧已随最低版本下线
     expect(isAgentFeedFrame({ type: 'context' })).toBe(true);
     expect(isAgentFeedFrame({ type: 'goal' })).toBe(true);
     expect(isAgentFeedFrame({ type: 'todo' })).toBe(true);
@@ -258,13 +257,4 @@ describe('代次纯判定', () => {
     ).toBe(5);
   });
 
-  it('isKap10Version：2.7.0+ 判定为 KAP 1.0，2.6.x / 缺失 / 非法均返回 false', () => {
-    expect(isKap10Version('2.7.0')).toBe(true);
-    expect(isKap10Version('2.7.1-canary')).toBe(true);
-    expect(isKap10Version('3.0.0')).toBe(true);
-    expect(isKap10Version('2.6.2')).toBe(false);
-    expect(isKap10Version('2.6.99')).toBe(false);
-    expect(isKap10Version(undefined)).toBe(false);
-    expect(isKap10Version('invalid')).toBe(false);
-  });
 });

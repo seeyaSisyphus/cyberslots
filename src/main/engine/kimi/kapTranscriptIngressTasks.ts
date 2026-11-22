@@ -130,9 +130,9 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
   }
 
   /**
-   * 扁平 `task` 帧（KAP 2.5 的 task 实体线，**没有** transcript op 包装）→ 同一套
-   * task 投影。帧上 `parent_tool_call_id` 替代 transcript 线的 `agentRefs` 成为
-   * 父卡绑定证据（transcript wire 没有该字段，见 kapSubagentPolicy 注释）。
+   * 扁平 `task` 帧（KAP 1.0 的 task 实体线，**没有** transcript op 包装）→ 同一套
+   * task 投影。帧上 `parent_tool_call_id` 是父卡绑定证据（与 turn header 的
+   * `agent_refs` 二选一，见 kapSubagentPolicy 注释）。
    *
    * 这里只补齐「父 ref + 任务实体」，spawn / 终态 / 去重 / live 缓冲回放全部复用
    * `processTask` —— 绝不在适配器侧另写一套子代理状态机。`ownerAgentId` 是发起
@@ -192,8 +192,8 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
   /**
    * `task.list` 全量快照 → 同一套 per-agent 任务投影（只动 owner 自己的切片）。
    *
-   * 2.5 的 reset 快照没有 tasks 键，`task.list` 是冷启动 / 重连 / 热重启**唯一**的
-   * 任务种子（`subscribe` 内同步入队、ack 前到齐）。语义「replaces the client list」：
+   * `turns` 快照不携带任务，`task.list` 是冷启动 / 重连 / 热重启**唯一**的任务种子
+   * （`subscribe` 应答内同步入队、ack 前到齐）。语义「replaces the client list」：
    * 有则补种，**已登记**（进过账本）且缺席者 2s 宽限后收 lost。
    * 结算只能是 `lost` 不是 `completed` —— 断线期间结束 / 引擎进程被 kill / ghost
    * 无法区分，`lost` 是唯一诚实标签（`kapBackgroundTaskTerminalStatus('lost')→'lost'`）。

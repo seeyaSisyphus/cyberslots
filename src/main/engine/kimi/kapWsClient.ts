@@ -1,6 +1,6 @@
 /**
  * Kimi KAP WebSocket 连接管理、心跳保活、断线重连、冷订阅恢复、
- * 全局事件路由与 Conversation v1 / feed / task 帧分发（kimi-code 2.6.0+）。
+ * 全局事件路由与 Conversation v1 / feed / task 帧分发（kimi-code 2.7.2 / KAP 1.0）。
  */
 
 import WebSocket from 'ws';
@@ -74,7 +74,7 @@ export interface KapWsClientHost {
   onTaskFrame(msg: Json): void;
   onTaskListFrame(msg: Json): void;
   onWorkChanged(p: Json): void;
-  onUsageFrame(frame: Json): void;
+  onContextFrame(frame: Json): void;
   onSessionTerminated(archived: boolean): void;
   onGenerationChanged(): void;
   onWsClosed(): void;
@@ -141,10 +141,6 @@ export class KapWsClient {
 
   clearGlobalRefresh(): void {
     this.globalRefresh.clear();
-  }
-
-  getServerVersion(): string | undefined {
-    return this.wire?.serverVersion ?? this.lastMeta?.serverVersion;
   }
 
   closeSocket(): void {
@@ -485,8 +481,8 @@ export class KapWsClient {
       this.upgradeWire();
       this.host.feedWatchdog();
       this.host.onAgentFeedFrame(msg);
-      if ((msg.type === 'usage' || msg.type === 'context') && msg.session_id === this.host.getSessionId()) {
-        this.host.onUsageFrame(msg);
+      if (msg.type === 'context' && msg.session_id === this.host.getSessionId()) {
+        this.host.onContextFrame(msg);
       }
       return;
     }
@@ -503,7 +499,7 @@ export class KapWsClient {
       return;
     }
     if (msg.session_id === this.host.getSessionId()) {
-      this.onSessionEvent(type, payload, msg);
+      this.onSessionEvent(type);
     }
   }
 
@@ -514,15 +510,12 @@ export class KapWsClient {
     }
   }
 
-  private onSessionEvent(type: string, p: Json, frame: Json): void {
+  private onSessionEvent(type: string): void {
     if (type === 'event.session.archived' || type === 'event.session.deleted') {
       this.host.onSessionTerminated(type === 'event.session.archived');
       return;
     }
     this.host.feedWatchdog();
-    if (type === 'usage' || type === 'context') this.host.onUsageFrame(frame ?? p);
-    else if (type === 'event.session.work_changed') this.host.onWorkChanged(p);
-    else if (type === 'session.meta.updated') void this.host.refreshStatus().catch(() => undefined);
   }
 
   private scheduleModelCatalogRefresh(p: Json): void {

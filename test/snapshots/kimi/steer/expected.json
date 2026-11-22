@@ -10,9 +10,9 @@
     "turn.started",
     "plan.update",
     "usage.update",
-    "turn.ended",
     "thinking.delta",
-    "text.delta"
+    "text.delta",
+    "turn.ended"
   ],
   "events": [
     {
@@ -32,16 +32,6 @@
       "type": "session.status"
     },
     {
-      "backgroundPending": false,
-      "stopReason": "end_turn",
-      "turnId": 1,
-      "type": "turn.ended"
-    },
-    {
-      "status": "idle",
-      "type": "session.status"
-    },
-    {
       "turnId": 2,
       "type": "turn.started"
     },
@@ -50,12 +40,12 @@
       "type": "session.status"
     },
     {
-      "text": "<text:length=8177>",
+      "text": "<text:length=1040>",
       "turnId": 2,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=5958>",
+      "text": "<text:length=4966>",
       "turnId": 2,
       "type": "text.delta"
     },
@@ -68,11 +58,21 @@
         "apiCalls": 1,
         "cachedInputTokens": 20864,
         "contextMax": 1048576,
-        "contextUsed": 23855,
-        "inputTokens": 21053,
-        "outputTokens": 2802,
-        "totalTokens": 23855
+        "contextUsed": 22204,
+        "inputTokens": 21052,
+        "outputTokens": 1152,
+        "totalTokens": 22204
       }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended"
     },
     {
       "status": "idle",
@@ -81,15 +81,9 @@
   ],
   "messages": [
     {
-      "engine": "kimi",
-      "kind": "turn_end",
-      "stopReason": "end_turn",
-      "turnId": 1
-    },
-    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=5958>",
+      "text": "<text:length=4966>",
       "turnId": 2
     },
     {
@@ -97,36 +91,41 @@
       "kind": "turn_end",
       "stopReason": "background",
       "turnId": 2
+    },
+    {
+      "engine": "kimi",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
     }
   ],
   "remoteMessages": [
     {
-      "kind": "turn_end",
-      "stopReason": "end_turn",
-      "turnId": 1
-    },
-    {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=8177>",
+      "text": "<text:length=1040>",
       "turnId": 2
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=5958>",
+      "text": "<text:length=4966>",
       "turnId": 2
     },
     {
       "kind": "turn_end",
       "stopReason": "background",
       "turnId": 2
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
     }
   ],
   "wire": {
     "http": {
       "GET /api/v1/sessions/<sessionId>": 1,
-      "GET /api/v1/sessions/<sessionId>/goal": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,
@@ -143,7 +142,7 @@
         "agent": 5,
         "context": 4,
         "goal": 1,
-        "item.delta": 2799,
+        "item.delta": 1149,
         "item.ended": 4,
         "item.removed": 1,
         "item.started": 3,

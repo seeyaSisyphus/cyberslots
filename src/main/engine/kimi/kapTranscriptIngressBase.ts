@@ -1,5 +1,5 @@
 /**
- * kapTranscriptIngressBase —— KAP Conversation v1 & feed frames（kimi-code 2.6.0+）
+ * kapTranscriptIngressBase —— KAP Conversation v1 & feed frames（kimi-code 2.7.2 / KAP 1.0）
  * → 既有内部事件词汇的唯一翻译基类。
  *
  * 边界：
@@ -282,9 +282,8 @@ export abstract class KapTranscriptIngressBase {
         this.processTodo(agentId, this.deps.store.stateOf(agentId), items);
         return;
       }
-      case 'usage':
       case 'context':
-        // 上下文水位由 adapter 的 onUsageFrame 专责归一（保留 branchSeedTokens 防清零逻辑）。
+        // 上下文水位由 adapter 的 onContextFrame 专责归一（保留 branchSeedTokens 防清零逻辑）。
         return;
     }
   }

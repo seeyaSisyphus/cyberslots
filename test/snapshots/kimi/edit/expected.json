@@ -11,7 +11,6 @@
     "plan.update",
     "usage.update",
     "tool.upsert",
-    "thinking.delta",
     "text.delta",
     "turn.ended"
   ],
@@ -39,11 +38,6 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=419>",
-      "turnId": 1,
-      "type": "thinking.delta"
-    },
-    {
       "locations": [
         "<cwd>/WIRE_EDIT.txt"
       ],
@@ -62,14 +56,14 @@
         "<cwd>/WIRE_EDIT.txt"
       ],
       "status": "completed",
-      "text": "<text:length=108>",
+      "text": "<text:length=31>",
       "toolKind": "edit",
       "toolName": "Write",
       "turnId": 1,
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=121>",
+      "text": "<text:length=92>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -80,12 +74,12 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 22528,
+        "cachedInputTokens": 22400,
         "contextMax": 1048576,
-        "contextUsed": 21353,
-        "inputTokens": 42378,
-        "outputTokens": 225,
-        "totalTokens": 42603
+        "contextUsed": 21190,
+        "inputTokens": 42221,
+        "outputTokens": 88,
+        "totalTokens": 42309
       }
     },
     {
@@ -100,7 +94,7 @@
         "<cwd>/WIRE_EDIT.txt"
       ],
       "status": "completed",
-      "text": "<text:length=108>",
+      "text": "<text:length=31>",
       "toolKind": "edit",
       "toolName": "Write",
       "turnId": 1
@@ -108,7 +102,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=121>",
+      "text": "<text:length=92>",
       "turnId": 1
     },
     {
@@ -120,7 +114,7 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=108>",
+      "detail": "<text:length=31>",
       "kind": "tool_call",
       "locations": [
         "<cwd>/WIRE_EDIT.txt"
@@ -131,15 +125,9 @@
       "turnId": 1
     },
     {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=419>",
-      "turnId": 1
-    },
-    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=121>",
+      "text": "<text:length=92>",
       "turnId": 1
     },
     {
@@ -151,7 +139,6 @@
   "wire": {
     "http": {
       "GET /api/v1/sessions/<sessionId>": 1,
-      "GET /api/v1/sessions/<sessionId>/goal": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,
@@ -160,7 +147,7 @@
     "recorded": {
       "items": {
         "assistant_message": 2,
-        "reasoning": 3,
+        "reasoning": 2,
         "tool_call": 2,
         "user_message": 1
       },
@@ -168,9 +155,9 @@
         "agent": 3,
         "context": 4,
         "goal": 1,
-        "item.delta": 182,
+        "item.delta": 46,
         "item.ended": 5,
-        "item.started": 3,
+        "item.started": 2,
         "item.updated": 2,
         "session": 3,
         "task.list": 1,
@@ -184,7 +171,7 @@
     "replayed": {
       "items": {
         "assistant_message": 2,
-        "reasoning": 3,
+        "reasoning": 2,
         "tool_call": 2,
         "user_message": 1
       },
@@ -193,7 +180,7 @@
         "context": 4,
         "goal": 1,
         "item.ended": 5,
-        "item.started": 3,
+        "item.started": 2,
         "item.updated": 2,
         "session": 3,
         "task.list": 1,

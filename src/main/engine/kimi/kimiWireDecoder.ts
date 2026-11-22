@@ -518,26 +518,11 @@ export function decodeKimiWireEnvelope(
     return text ? [{ kind: 'system.notice', turnId, text }] : [];
   }
 
-  if (type === 'transcript.ops') {
-    const inner = asRecord(msg.payload) ?? msg;
-    const ops = Array.isArray(inner.ops) ? inner.ops : [];
-    if (targetAgent && typeof inner.agent_id === 'string' && inner.agent_id !== targetAgent) {
-      return [];
-    }
-    const frames: CanonicalFrame[] = [];
-    for (const rawOp of ops) {
-      const op = asRecord(rawOp);
-      if (!op) continue;
-      decodeTranscriptOp(op, turnId, frames);
-    }
-    return frames;
-  }
-
   if (type === 'interaction') {
     return decodeInteractionWireFrame(msg, turnId);
   }
 
-  if (type === 'usage' || type === 'context') {
+  if (type === 'context') {
     const p = asRecord(msg.payload) ?? msg;
     const used = numOf(p.context_tokens ?? p.contextTokens ?? p.used);
     const size = numOf(p.max_context_tokens ?? p.maxContextTokens ?? p.size);
@@ -698,64 +683,6 @@ function decodeConversationToolUpdate(
   });
 }
 
-function decodeTranscriptOp(op: Json, turnId: number, out: CanonicalFrame[]): void {
-  const kind = String(op.op ?? '');
-  if (kind === 'frame.upsert') {
-    const frame = asRecord(op.frame);
-    if (!frame) return;
-    const fKind = String(frame.kind ?? '');
-    if (fKind === 'text' && typeof frame.text === 'string' && frame.text.length > 0) {
-      out.push({ kind: 'text.delta', turnId, text: frame.text });
-      return;
-    }
-    if (fKind === 'thinking' && typeof frame.text === 'string' && frame.text.length > 0) {
-      out.push({ kind: 'thinking.delta', turnId, text: frame.text });
-      return;
-    }
-    if (fKind === 'tool') {
-      const toolCallId = nonEmptyId(frame.toolCallId ?? frame.frameId);
-      if (!toolCallId) return;
-      const status = normalizeWireToolStatus(frame.status);
-      const output = frame.output == null ? undefined : stringifyOutputFull(frame.output);
-      const content = buildToolContent({ text: output });
-      out.push({
-        kind: 'tool.upsert',
-        mode: status === 'in_progress' || status === 'pending' || status === undefined ? 'patch' : 'snapshot',
-        turnId,
-        toolCallId,
-        ...(typeof frame.toolName === 'string' ? { toolName: frame.toolName } : {}),
-        ...(typeof frame.title === 'string' ? { title: frame.title } : {}),
-        ...(status === undefined ? {} : { status }),
-        ...(content === undefined ? {} : { content }),
-      });
-    }
-    return;
-  }
-
-  if (kind === 'append') {
-    const target = asRecord(op.target);
-    if (target?.type !== 'frame' || typeof op.text !== 'string' || op.text.length === 0) return;
-    const frameId = String(target.frameId ?? '');
-    // `t0.1.f0` thinking/text delta without prior metadata is decoded as text.delta at wire boundary;
-    // thinking vs text disambiguation stays stateful per frameId inside KapTranscriptIngressBase.
-    if (frameId.length > 0) {
-      out.push({ kind: 'text.delta', turnId, text: op.text });
-    }
-    return;
-  }
-
-  if (kind === 'turn.upsert') {
-    const turn = asRecord(op.turn);
-    if (!turn) return;
-    const state = String(turn.status ?? turn.state ?? '');
-    if (state === 'running' || state === 'in_progress') {
-      out.push({ kind: 'turn.started', turnId });
-    } else if (state === 'completed' || state === 'ended' || state === 'cancelled' || state === 'error') {
-      out.push({ kind: 'turn.ended', turnId, stopReason: state === 'ended' ? 'completed' : state });
-    }
-  }
-}
-
 function decodeInteractionWireFrame(msg: Json, turnId: number): CanonicalFrame[] {
   const requestId = nonEmptyId(msg.interaction_id ?? msg.requestId);
   if (!requestId) return [];
@@ -790,25 +717,6 @@ function decodeInteractionWireFrame(msg: Json, turnId: number): CanonicalFrame[]
         : {}),
     },
   ];
-}
-
-function normalizeWireToolStatus(raw: unknown): ToolCallStatus | undefined {
-  switch (raw) {
-    case 'pending':
-    case 'in_progress':
-    case 'completed':
-    case 'failed':
-    case 'canceled':
-      return raw;
-    case 'running':
-      return 'in_progress';
-    case 'error':
-      return 'failed';
-    case 'cancelled':
-      return 'canceled';
-    default:
-      return undefined;
-  }
 }
 
 export interface KimiWireDecodeContext {

@@ -2,8 +2,8 @@
  * kimi 公开驱动技术验证（P0）。
  *
  * 走真实 `KimiKapAdapter.start()/prompt()/cancel()/dispose()`：REST 走真实
- * `fetch`，事件走真实 `ws` 与 2.6 Conversation v1 wire（subscribe → response →
- * turn.* / item.* / agent / task）。对端是本机 Fake KAP（HTTP + WebSocket），
+ * `fetch`，事件走真实 `ws` 与 2.7.2（KAP 1.0）Conversation v1 wire（subscribe → response →
+ * turn.* / item.* / agent / context / task）。对端是本机 Fake KAP（HTTP + WebSocket），
  * 不 spawn 真 CLI；所有合成帧带 `synthetic: true`，**不是** recorded cassette。
  *
  * 下游断言仍由共享 `EngineTestDriver` 完成：真实 `foldMessages` →
@@ -398,7 +398,7 @@ function remoteTextBodies(rig: KimiPublicPipeline): string[] {
 }
 
 describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
-  it('start 走 2.6 meta / POST /sessions / WS Conversation v1 握手 / 订阅 response，普通回合折叠到消息与远程投影', async () => {
+  it('start 走 2.7.2 meta / POST /sessions / WS Conversation v1 握手 / 订阅 response，普通回合折叠到消息与远程投影', async () => {
     const rig = await makeRig();
     const started = await rig.driver.start();
     await rig.server.waitForSubscription();
@@ -423,7 +423,6 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
         'POST /api/v1/sessions',
         `GET /api/v1/sessions/${rig.sessionId}`,
         `GET /api/v1/sessions/${rig.sessionId}/skills`,
-        `GET /api/v1/sessions/${rig.sessionId}/goal`,
       ]),
     );
     const createSession = rig.server.requests.find(
@@ -1341,7 +1340,8 @@ describe('kimi 公开驱动：真实 KAP wire + 真实下游管线', () => {
     const messagesBefore = JSON.stringify(rig.driver.messages);
     const remoteBefore = JSON.stringify(rig.driver.remoteMessages);
     const statusGate = rig.server.holdNextStatus();
-    rig.server.sendSessionEvent('session.meta.updated');
+    // KAP 1.0 的全局 `config` 帧是 refreshStatus 的触发面（2.6 的 session.meta.updated 已下线）。
+    rig.server.sendRecordedFrame({ type: 'config', changedFields: [] });
     await withDeadline(statusGate.entered, 'held status request');
 
     const disposing = rig.driver.dispose();

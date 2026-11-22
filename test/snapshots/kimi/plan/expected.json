@@ -32,12 +32,12 @@
       "type": "session.status"
     },
     {
-      "text": "<text:length=945>",
+      "text": "<text:length=380>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=1089>",
+      "text": "<text:length=649>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -50,10 +50,10 @@
         "apiCalls": 1,
         "cachedInputTokens": 1408,
         "contextMax": 1048576,
-        "contextUsed": 22208,
-        "inputTokens": 21758,
-        "outputTokens": 450,
-        "totalTokens": 22208
+        "contextUsed": 21992,
+        "inputTokens": 21757,
+        "outputTokens": 235,
+        "totalTokens": 21992
       }
     },
     {
@@ -65,7 +65,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=1089>",
+      "text": "<text:length=649>",
       "turnId": 1
     },
     {
@@ -79,13 +79,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=945>",
+      "text": "<text:length=380>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=1089>",
+      "text": "<text:length=649>",
       "turnId": 1
     },
     {
@@ -97,7 +97,6 @@
   "wire": {
     "http": {
       "GET /api/v1/sessions/<sessionId>": 1,
-      "GET /api/v1/sessions/<sessionId>/goal": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 2,
@@ -113,7 +112,7 @@
         "agent": 4,
         "context": 3,
         "goal": 1,
-        "item.delta": 447,
+        "item.delta": 232,
         "item.ended": 3,
         "item.started": 2,
         "session": 3,

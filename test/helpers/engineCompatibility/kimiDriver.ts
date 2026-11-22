@@ -6,11 +6,11 @@
  *    不读私有字段、不做 `as unknown as` / `as any` / `@ts-ignore`；
  *  · 适配器内部走**真实** `fetch` 与 `ws` 客户端：本驱动的本地 HTTP + WebSocket
  *    服务就是 KAP 对端，Conversation v1 `subscribe`/`response`、REST `/sessions`、
- *    `turns`/`turn.*`/`item.*`/`agent`/`usage`/`goal`/`todo`/`interaction` 都按
- *    2.6.2 wire 形状真实收发；
+ *    `turns`/`turn.*`/`item.*`/`agent`/`context`/`goal`/`todo`/`interaction` 都按
+ *    2.7.2 (KAP 1.0) wire 形状真实收发；
  *  · `KapServerHost` 用结构子类替换公开方法（`ensure` / `fetchServerMeta` /
  *    `fetchModelCatalog`），不绕过类型、不 spawn 真 CLI；
- *  · 本驱动发出的所有帧都带 `synthetic: true` —— 它们是**合成**的 2.6 wire 帧，
+ *  · 本驱动发出的所有帧都带 `synthetic: true` —— 它们是**合成**的 2.7.2 wire 帧，
  *    不是真机录制，不得当作 recorded cassette 使用。
  *
  * 事件仍交给共享 `EngineTestDriver`：真实 `foldMessages` → `ChangeTracker` →
@@ -49,7 +49,7 @@ type Json = Record<string, unknown>;
 export const FAKE_KAP_SESSION_ID = 'fake-kap-session';
 export const FAKE_KAP_PROMPT_ID = 'fake-kap-prompt';
 const FAKE_KAP_TOKEN = 'fake-kap-token';
-const FAKE_KAP_ORIGIN_VERSION = '2.6.2';
+const FAKE_KAP_ORIGIN_VERSION = '2.7.2';
 
 export interface FakeKapRequest {
   method: string;
@@ -378,13 +378,6 @@ export class FakeKapServer {
     );
   }
 
-  sendUsageFeed(contextTokens: number, maxContextTokens = 200_000, agentId = 'main'): number {
-    return this.sendConvFrame(
-      { type: 'usage', context_tokens: contextTokens, max_context_tokens: maxContextTokens },
-      agentId,
-    );
-  }
-
   sendGoalFeed(goal?: Json, agentId = 'main'): number {
     return this.sendConvFrame(
       { type: 'goal', ...(goal === undefined ? {} : { goal }) },
@@ -420,7 +413,7 @@ export class FakeKapServer {
     });
   }
 
-  /** 会话控制帧（如 `session.meta.updated`）。 */
+  /** 会话作用域事件帧（如 `event.session.archived` / `event.session.deleted`）。 */
   sendSessionEvent(type: string, payload: Json = {}): number {
     return this.broadcast({
       type,

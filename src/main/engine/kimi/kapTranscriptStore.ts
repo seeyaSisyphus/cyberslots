@@ -1,5 +1,5 @@
 /**
- * KapTranscriptStore — KAP Conversation v1（kimi-code 2.6.0+）逐 agent 实体存储。
+ * KapTranscriptStore — KAP Conversation v1（kimi-code 2.7.2 / KAP 1.0）逐 agent 实体存储。
  *
  * 与上游 `packages/kap-server/src/protocol/conversation.ts` 精确对齐：
  * - 以 `turn_id` 为 turn 主键、`item_id` 为 item 主键，保留 `ordinal` 顺序；

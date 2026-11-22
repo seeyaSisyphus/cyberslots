@@ -41,7 +41,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=511>",
+      "text": "<text:length=368>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -75,7 +75,7 @@
     },
     {
       "status": "completed",
-      "text": "<text:length=75>",
+      "text": "<text:length=98>",
       "toolName": "AskUserQuestion",
       "turnId": 1,
       "type": "tool.upsert"
@@ -94,10 +94,10 @@
         "apiCalls": 2,
         "cachedInputTokens": 22528,
         "contextMax": 1048576,
-        "contextUsed": 21314,
-        "inputTokens": 42368,
-        "outputTokens": 225,
-        "totalTokens": 42593
+        "contextUsed": 21312,
+        "inputTokens": 42366,
+        "outputTokens": 218,
+        "totalTokens": 42584
       }
     },
     {
@@ -109,7 +109,7 @@
     {
       "kind": "tool_call",
       "status": "completed",
-      "text": "<text:length=75>",
+      "text": "<text:length=98>",
       "toolKind": "other",
       "toolName": "AskUserQuestion",
       "turnId": 1
@@ -140,7 +140,7 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=75>",
+      "detail": "<text:length=98>",
       "kind": "tool_call",
       "status": "completed",
       "toolKind": "other",
@@ -150,7 +150,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=511>",
+      "text": "<text:length=368>",
       "turnId": 1
     },
     {
@@ -195,7 +195,6 @@
   "wire": {
     "http": {
       "GET /api/v1/sessions/<sessionId>": 1,
-      "GET /api/v1/sessions/<sessionId>/goal": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/interactions/<interactionId>": 1,
@@ -214,7 +213,7 @@
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 190,
+        "item.delta": 183,
         "item.ended": 5,
         "item.started": 3,
         "item.updated": 3,

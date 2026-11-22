@@ -1,10 +1,10 @@
 {
   "description": "kimi capability-probe: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "2.6.2",
+  "engineVersion": "2.7.2",
   "protocolGen": "kimi.kap.conv.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-11-19T06:13:36.352Z",
+  "recordedAt": "2026-11-22T02:31:03.563Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "kimi.kap.wire",
   "driverType": "adapter",
@@ -32,6 +32,5 @@
     ],
     "forked": true,
     "inFlightUsage": false
-  },
-  "modelId": "deepseek/deepseek-flash"
+  }
 }

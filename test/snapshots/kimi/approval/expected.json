@@ -14,7 +14,6 @@
     "text.delta",
     "permission.request",
     "permission.resolved",
-    "thinking.delta",
     "turn.ended"
   ],
   "events": [
@@ -41,7 +40,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=26>",
+      "text": "<text:length=73>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -83,12 +82,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=98>",
-      "turnId": 1,
-      "type": "thinking.delta"
-    },
-    {
-      "text": "<text:length=89>",
+      "text": "<text:length=55>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -101,10 +95,10 @@
         "apiCalls": 2,
         "cachedInputTokens": 22400,
         "contextMax": 1048576,
-        "contextUsed": 21189,
-        "inputTokens": 42205,
-        "outputTokens": 112,
-        "totalTokens": 42317
+        "contextUsed": 21172,
+        "inputTokens": 42211,
+        "outputTokens": 96,
+        "totalTokens": 42307
       }
     },
     {
@@ -124,7 +118,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=26>",
+      "text": "<text:length=73>",
       "turnId": 1
     },
     {
@@ -141,7 +135,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=89>",
+      "text": "<text:length=55>",
       "turnId": 1
     },
     {
@@ -163,19 +157,13 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=26>",
-      "turnId": 1
-    },
-    {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=98>",
+      "text": "<text:length=73>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=89>",
+      "text": "<text:length=55>",
       "turnId": 1
     },
     {
@@ -197,7 +185,6 @@
   "wire": {
     "http": {
       "GET /api/v1/sessions/<sessionId>": 1,
-      "GET /api/v1/sessions/<sessionId>/goal": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/interactions/<interactionId>": 1,
@@ -207,7 +194,7 @@
     "recorded": {
       "items": {
         "assistant_message": 4,
-        "reasoning": 3,
+        "reasoning": 2,
         "tool_call": 2,
         "user_message": 1
       },
@@ -216,9 +203,9 @@
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 69,
+        "item.delta": 54,
         "item.ended": 6,
-        "item.started": 4,
+        "item.started": 3,
         "item.updated": 6,
         "session": 5,
         "task": 4,
@@ -233,7 +220,7 @@
     "replayed": {
       "items": {
         "assistant_message": 4,
-        "reasoning": 3,
+        "reasoning": 2,
         "tool_call": 2,
         "user_message": 1
       },
@@ -243,7 +230,7 @@
         "goal": 1,
         "interaction": 3,
         "item.ended": 6,
-        "item.started": 4,
+        "item.started": 3,
         "item.updated": 6,
         "session": 5,
         "task": 4,

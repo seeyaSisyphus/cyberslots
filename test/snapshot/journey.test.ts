@@ -867,7 +867,7 @@ describe('P1.5 journey 复合场景（能力面裁剪 + 19 条不变量 + 台账
           if (Object.keys(extra).length > 0) pipe.beginNewAdapterEpoch();
           const host = new KapServerHost();
           host.ensure = async () => kap.info;
-          host.fetchServerMeta = async () => ({ serverVersion: '2.6.2', supportsConversationV1: true });
+          host.fetchServerMeta = async () => ({ serverVersion: '2.7.2' });
           host.fetchModelCatalog = async () => ({ defaultModel: 'kimi/k2', models: [] });
           return new KimiKapAdapter(
             { host, cwd, permissionMode: 'default', turnTimeoutMin: 0, ...extra },

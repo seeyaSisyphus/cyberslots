@@ -11,13 +11,13 @@
     "plan.update",
     "usage.update",
     "tool.upsert",
-    "thinking.delta",
     "permission.request",
     "permission.resolved",
     "background.status",
     "background.task.upsert",
     "text.delta",
     "background.task.settled",
+    "thinking.delta",
     "turn.ended"
   ],
   "events": [
@@ -42,11 +42,6 @@
       "toolName": "Bash",
       "turnId": 1,
       "type": "tool.upsert"
-    },
-    {
-      "text": "<text:length=187>",
-      "turnId": 1,
-      "type": "thinking.delta"
     },
     {
       "isQuestion": false,
@@ -78,7 +73,7 @@
     },
     {
       "status": "completed",
-      "text": "<text:length=405>",
+      "text": "<text:length=391>",
       "toolKind": "execute",
       "toolName": "Bash",
       "turnId": 1,
@@ -98,12 +93,12 @@
       "type": "session.status"
     },
     {
-      "text": "<text:length=729>",
+      "text": "<text:length=506>",
       "turnId": 2,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=72>",
+      "text": "<text:length=68>",
       "turnId": 2,
       "type": "text.delta"
     },
@@ -116,10 +111,10 @@
         "apiCalls": 1,
         "cachedInputTokens": 21248,
         "contextMax": 1048576,
-        "contextUsed": 21766,
-        "inputTokens": 21578,
-        "outputTokens": 188,
-        "totalTokens": 21766
+        "contextUsed": 21641,
+        "inputTokens": 21500,
+        "outputTokens": 141,
+        "totalTokens": 21641
       }
     },
     {
@@ -135,10 +130,10 @@
         "apiCalls": 2,
         "cachedInputTokens": 22528,
         "contextMax": 1048576,
-        "contextUsed": 21766,
-        "inputTokens": 42398,
-        "outputTokens": 140,
-        "totalTokens": 42538
+        "contextUsed": 21641,
+        "inputTokens": 42343,
+        "outputTokens": 93,
+        "totalTokens": 42436
       }
     },
     {
@@ -150,7 +145,7 @@
     {
       "kind": "tool_call",
       "status": "completed",
-      "text": "<text:length=405>",
+      "text": "<text:length=391>",
       "toolKind": "execute",
       "toolName": "Bash",
       "turnId": 1
@@ -175,7 +170,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=72>",
+      "text": "<text:length=68>",
       "turnId": 2
     },
     {
@@ -193,17 +188,11 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=405>",
+      "detail": "<text:length=391>",
       "kind": "tool_call",
       "status": "completed",
       "toolKind": "execute",
       "toolName": "Bash",
-      "turnId": 1
-    },
-    {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=187>",
       "turnId": 1
     },
     {
@@ -215,13 +204,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=729>",
+      "text": "<text:length=506>",
       "turnId": 2
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=72>",
+      "text": "<text:length=68>",
       "turnId": 2
     },
     {
@@ -238,7 +227,6 @@
   "wire": {
     "http": {
       "GET /api/v1/sessions/<sessionId>": 1,
-      "GET /api/v1/sessions/<sessionId>/goal": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,
@@ -248,7 +236,7 @@
       "items": {
         "assistant_message": 4,
         "notification": 1,
-        "reasoning": 5,
+        "reasoning": 4,
         "tool_call": 2,
         "user_message": 1
       },
@@ -257,9 +245,9 @@
         "context": 6,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 270,
+        "item.delta": 177,
         "item.ended": 8,
-        "item.started": 5,
+        "item.started": 4,
         "item.updated": 5,
         "session": 8,
         "task": 4,
@@ -275,7 +263,7 @@
       "items": {
         "assistant_message": 4,
         "notification": 1,
-        "reasoning": 5,
+        "reasoning": 4,
         "tool_call": 2,
         "user_message": 1
       },
@@ -285,7 +273,7 @@
         "goal": 1,
         "interaction": 3,
         "item.ended": 8,
-        "item.started": 5,
+        "item.started": 4,
         "item.updated": 5,
         "session": 8,
         "task": 4,

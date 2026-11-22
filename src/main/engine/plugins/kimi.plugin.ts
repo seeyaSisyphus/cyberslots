@@ -21,8 +21,6 @@ export const KIMI_PLUGIN: MainEnginePlugin<'kimi'> = {
     retry: { ownership: 'engine-frames', maxEngineAttempts: 5, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: true, noticeMode: 'first-per-chain', settleOpenOnTurnEnd: false, defaultMaxAttempts: 5 },
     question: { flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: false, clearFlowsOnSettleOpen: true },
     subagentCard: { cardMode: 'patch', closeDebounceMs: 0, splitCardsSupported: false, emitCancelOnInterrupt: true },
-    versionGates: { supportsConversationV1: true },
-    versionOverrides: [{ range: '<2.6.0', patch: { versionGates: { supportsConversationV1: false } } }],
   }),
   supportsAgentPreset: false,
   hasNativeAccountRecovery: false,

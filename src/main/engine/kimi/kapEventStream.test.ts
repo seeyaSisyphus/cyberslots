@@ -92,8 +92,6 @@ function createEventStreamHarness() {
     setLastGoalStatus: (s) => {
       lastGoalStatus = s;
     },
-    syncGoalPoll: () => undefined,
-    stopGoalPoll: () => undefined,
     isTerminated: () => false,
     holdTool: () => undefined,
     releaseTool: () => undefined,

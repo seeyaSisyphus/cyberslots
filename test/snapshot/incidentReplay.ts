@@ -572,7 +572,7 @@ export async function replayIncidentDir(
         kapServer = await FakeKapServer.start({ sessionId: 'kap-incident' });
         const host = new KapServerHost();
         host.ensure = async () => kapServer!.info;
-        host.fetchServerMeta = async () => ({ serverVersion: '2.6.2', supportsConversationV1: true });
+        host.fetchServerMeta = async () => ({ serverVersion: '2.7.2' });
         adapter = new KimiKapAdapter(
           { host, cwd, permissionMode: 'default', turnTimeoutMin: 0 },
           eventSource.emit,

@@ -1,10 +1,10 @@
 {
   "description": "kimi shell: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "2.7.0",
+  "engineVersion": "2.7.2",
   "protocolGen": "kimi.kap.conv.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-11-20T02:21:48.809Z",
+  "recordedAt": "2026-11-22T01:26:41.455Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "kimi.kap.wire",
   "driverType": "adapter",

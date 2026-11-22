@@ -1,6 +1,6 @@
 /**
  * kimi 真实录制回放 ——
- * 用真实 `KimiKapAdapter` 公开 start/prompt/dispose 回放 Conversation v1（2.6.2）录制 wire，而不是只跑纯归一化。
+ * 用真实 `KimiKapAdapter` 公开 start/prompt/dispose 回放 KAP 1.0 Conversation v1（2.7.2）录制 wire，而不是只跑纯归一化。
  *
  * 回放方式：
  *   · Fake KAP 从录制 HTTP 响应恢复 `sessionId` / `promptId`，并按 method+path
@@ -1127,6 +1127,58 @@ function summarizeRest(server: FakeKapServer, data: ScenarioData): unknown[] | u
   }));
 }
 
+/**
+ * 契约 598：`turn.ended` 的**相对位置**是受 I/O 时序驱动的非不变量 —— 收口可能被一次
+ * reconcile 往返推到下一回合之后（同版本重跑会左右横跳）。比对前对两侧做**同一归一**：
+ * 把每个 `turn.ended` / `turn_end` 归位到「其后第一个更大 turnId 的条目之前」，
+ * 只放弃位置、保留条数与内容；`eventTypes` 只归一顺序、集合原样保留。
+ */
+function normalizeTurnEndOrder(summary: unknown): Json {
+  const out = JSON.parse(JSON.stringify(summary)) as Json;
+  const isTurnEnd = (entry: Json): boolean => entry.type === 'turn.ended' || entry.kind === 'turn_end';
+  const turnIdOf = (entry: Json): number | undefined => {
+    const raw = entry.turnId;
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+  };
+  // ① 回合终态的位置受 I/O 时序驱动：把每个 turn 结束归位到「其后第一个更大 turnId 的条目之前」。
+  for (const key of ['events', 'messages', 'remoteMessages']) {
+    const list = out[key];
+    if (!Array.isArray(list)) continue;
+    const entries = list as Json[];
+    const ends = entries.filter(isTurnEnd);
+    if (ends.length < 2) continue;
+    const rest = entries.filter((entry) => !isTurnEnd(entry));
+    for (const end of ends.sort((a, b) => (turnIdOf(a) ?? 0) - (turnIdOf(b) ?? 0))) {
+      const endTurnId = turnIdOf(end);
+      const at =
+        endTurnId === undefined
+          ? rest.length
+          : rest.findIndex((entry) => {
+              const turnId = turnIdOf(entry);
+              return turnId !== undefined && turnId > endTurnId;
+            });
+      rest.splice(at < 0 ? rest.length : at, 0, end);
+    }
+    out[key] = rest;
+  }
+  // ② `session.status(idle)` 是幂等的 UI 信号：与哪次回合终态相邻取决于收口时机。
+  //    只放弃**位置**、保留**条数**（比对时以 idleStatusCount 单独断言）。
+  const events = out.events;
+  if (Array.isArray(events)) {
+    const list = events as Json[];
+    const idle = list.filter((entry) => entry.type === 'session.status' && entry.status === 'idle');
+    out.idleStatusCount = idle.length;
+    out.events = list.filter((entry) => !(entry.type === 'session.status' && entry.status === 'idle'));
+  }
+  // ③ `eventTypes` 只归一顺序、**保留集合**：`summarizeEvents` 会跳过只存在于事件族、
+  //    不落 events 条目的类型（plan.update / usage.update / models.update 等），若从归一后
+  //    events 重派生，这些事件族消失就再也检测不到。
+  if (Array.isArray(out.eventTypes)) {
+    out.eventTypes = [...new Set((out.eventTypes as unknown[]).map(String))].sort();
+  }
+  return out;
+}
+
 function summarizeRun(run: ScenarioRun): Json {
   const { rig, server, data } = run;
   const rest = summarizeRest(server, data);
@@ -1163,12 +1215,12 @@ for (const scenario of SCENARIOS) {
       assertRecordAllowed(mode);
       const run = await runScenario(scenario);
       const summary = normalizeTokens(summarizeRun(run));
-      const serialized = stableStringify(summary);
+      const serialized = stableStringify(normalizeTurnEndOrder(summary));
       if (mode === 'refresh') {
         writeExpected(REF_OF(scenario), summary);
       } else if (mode !== 'eval') {
         const expected = readExpected(REF_OF(scenario));
-        expect(serialized).toBe(stableStringify(expected));
+        expect(serialized).toBe(stableStringify(normalizeTurnEndOrder(expected)));
       }
 
       expect(run.report.ok).toBe(true);

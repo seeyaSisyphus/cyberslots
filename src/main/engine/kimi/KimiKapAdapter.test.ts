@@ -350,19 +350,20 @@ describe('KimiKapAdapter 工具卡缓存实例隔离 / disposed 迟到响应', (
 
   it('dispose 后迟到的 status 响应不再 emit models/modes/swarm/tower/usage/goal', async () => {
     const { adapter, as, events } = makeEventAdapter();
-    let releaseStatus!: (value: Json) => void;
-    const status = new Promise<Json>((resolve) => {
-      releaseStatus = resolve;
-    });
+    const { promise: status, resolve: releaseStatus } = Promise.withResolvers<Json>();
+    const { promise: requested, resolve: markRequested } = Promise.withResolvers<void>();
     as.api = async (method, path) => {
-      if (path === '/sessions/sess-1') return status;
-      if (path.endsWith('/goal')) {
-        return { objective: 'late goal', status: 'active', tokensUsed: 1, timeUsedSeconds: 1 };
+      if (path === '/sessions/sess-1') {
+        markRequested();
+        return status;
       }
       return {};
     };
 
-    as.onWsMessage({ type: 'session.meta.updated', session_id: 'sess-1', payload: {} });
+    // KAP 1.0 的全局 `config` 帧是 refreshStatus 的触发面（2.6 的 session.meta.updated 已下线）。
+    // 必须先等 GET 真的发出，否则 dispose 后 release 的是无人等待的 Promise，用例空转。
+    as.onWsMessage({ type: 'config', changedFields: [] });
+    await requested;
     await adapter.dispose();
     releaseStatus({
       model: 'late-model',
@@ -2045,14 +2046,14 @@ describe('KimiKapAdapter 回合用量口径', () => {
     void adapter.dispose();
   });
 
-  it('2.5 扁平 usage 帧 + step 步级测量：subscribe 首帧 used=0 只记窗口不冲种子，步级完成即时推 usage.update 并写入 turn.ended.contextUsed，尾随同值 usage 帧去重', () => {
+  it('context 帧 + step 步级测量：subscribe 首帧 used=0 只记窗口不冲种子，步级完成即时推 usage.update 并写入 turn.ended.contextUsed，尾随同值 context 帧去重', () => {
     const { adapter, as, events } = makeEventAdapter();
     const usageUpdates = () =>
       events.filter((e): e is Extract<EngineEvent, { type: 'usage.update' }> => e.type === 'usage.update');
 
     // ① subscribe_v2 首包：context_tokens=0 只记窗口上限，不向外发 used=0（防冲掉交接种子 branchSeedTokens）
     as.onWsMessage({
-      type: 'usage',
+      type: 'context',
       session_id: 'sess-1',
       agent_id: 'main',
       context_tokens: 0,
@@ -2063,7 +2064,7 @@ describe('KimiKapAdapter 回合用量口径', () => {
     // ② 回合启动后引擎推首帧入站占用（used > 0）→ 立即发 usage.update
     as.onEvent('turn.started', { turnId: 9 });
     as.onWsMessage({
-      type: 'usage',
+      type: 'context',
       session_id: 'sess-1',
       agent_id: 'main',
       context_tokens: 15,
@@ -2073,7 +2074,7 @@ describe('KimiKapAdapter 回合用量口径', () => {
 
     // ③ 子代理的扁平 usage 帧（agent_id !== 'main'）绝不污染主会话占用环
     as.onWsMessage({
-      type: 'usage',
+      type: 'context',
       session_id: 'sess-1',
       agent_id: 'agent-0',
       context_tokens: 15_708,
@@ -2100,9 +2101,9 @@ describe('KimiKapAdapter 回合用量口径', () => {
       contextMax: 1_048_576,
     });
 
-    // ⑥ 尾随到达的同值扁平 usage 帧去重，不重复发射
+    // ⑥ 尾随到达的同值 context 帧去重，不重复发射
     as.onWsMessage({
-      type: 'usage',
+      type: 'context',
       session_id: 'sess-1',
       agent_id: 'main',
       context_tokens: 20_931,
@@ -2112,10 +2113,10 @@ describe('KimiKapAdapter 回合用量口径', () => {
     void adapter.dispose();
   });
 
-  it('compaction.completed：2.5 无 /status 时凭 tokensAfter 与已知窗口直接回灌 usage.update', () => {
+  it('compaction.completed：凭 tokensAfter 与已知窗口直接回灌 usage.update', () => {
     const { adapter, as, events } = makeEventAdapter();
     as.onWsMessage({
-      type: 'usage',
+      type: 'context',
       session_id: 'sess-1',
       agent_id: 'main',
       context_tokens: 320_000,
@@ -4117,7 +4118,7 @@ describe('KimiKapAdapter v1 subscribe / 2s response 看护（B2/B3/M7）', () =>
     await new Promise<void>((resolve) => wss.close(() => resolve()));
   });
 
-  it('2.5.x 低于 2.6 baseline → refreshWireProfile 明确抛出版本错误', async () => {
+  it('2.5.x 低于 2.7.2 baseline → refreshWireProfile 明确抛出版本错误', async () => {
     const host = new (class extends KapServerHost {
       override async fetchServerMeta(): Promise<KapServerMeta> {
         return {
@@ -4135,12 +4136,12 @@ describe('KimiKapAdapter v1 subscribe / 2s response 看护（B2/B3/M7）', () =>
     };
     await expect(
       internals.refreshWireProfile({ origin: 'http://x', token: 't', gen: 1 }, 'start'),
-    ).rejects.toThrow(/2\.6\.0/);
+    ).rejects.toThrow(/2\.7\.2/);
     await adapter.dispose();
   });
 
   it('无关 request_id 的 response 不得误当 subscribe 回执（按 request_id 关联）', async () => {
-    const { adapter, as, events, socket } = makeWireAdapter('2.6.2');
+    const { adapter, as, events, socket } = makeWireAdapter('2.7.2');
     const subscribeId = JSON.parse(socket.sent[0]!).request_id as string;
     as.subscriptions.onResponse({ type: 'response', request_id: 'other-id', code: 0 });
     expect(socket.sent).toHaveLength(1);
@@ -4153,7 +4154,7 @@ describe('KimiKapAdapter v1 subscribe / 2s response 看护（B2/B3/M7）', () =>
   it('v1 subscribe 2s 无 response → 重发一次 subscribe，再超时显式 error（不降级）', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, events, socket } = makeWireAdapter('2.6.2');
+      const { adapter, events, socket } = makeWireAdapter('2.7.2');
       expect(socket.sent.filter((x) => JSON.parse(x).type === 'subscribe')).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(2_100);
       expect(socket.sent.filter((x) => JSON.parse(x).type === 'subscribe')).toHaveLength(2);
@@ -4168,7 +4169,7 @@ describe('KimiKapAdapter v1 subscribe / 2s response 看护（B2/B3/M7）', () =>
   });
 
   it('v1 response 非 0 错误码（首次失败重试一次，再失败显式 reject error）', async () => {
-    const { adapter, as, events, socket } = makeWireAdapter('2.6.2');
+    const { adapter, as, events, socket } = makeWireAdapter('2.7.2');
     const firstId = JSON.parse(socket.sent[0]!).request_id as string;
     as.subscriptions.onResponse({ type: 'response', request_id: firstId, code: 50000, msg: 'boom' });
     expect(socket.sent).toHaveLength(2);
@@ -4178,27 +4179,28 @@ describe('KimiKapAdapter v1 subscribe / 2s response 看护（B2/B3/M7）', () =>
     await adapter.dispose();
   });
 
-  it('v1 work_changed.pending_interaction → 重发 subscribe 触发 pending 回放', async () => {
-    const { adapter, as, socket } = makeWireAdapter('2.6.2');
+  it('KAP 1.0 session 广播带 pending_interaction → 重发 subscribe 触发 pending 回放', async () => {
+    const { adapter, as, socket } = makeWireAdapter('2.7.2');
     expect(socket.sent.filter((x) => JSON.parse(x).type === 'subscribe')).toHaveLength(1);
+    // 2.7.2 的真实形状：无顶层 session_id（全局广播），pending_interaction 在 session 内。
     as.onWsMessage({
-      type: 'event.session.work_changed',
-      session_id: 'sess-1',
-      payload: { pending_interaction: 'approval' },
+      type: 'session',
+      change: 'updated',
+      session: { id: 'sess-1', activity: 'idle', pending_interaction: 'approval' },
     });
     expect(socket.sent.filter((x) => JSON.parse(x).type === 'subscribe')).toHaveLength(2);
     await adapter.dispose();
   });
 
   it('v1 agent.status.updated.awaiting_approval → 重发 subscribe 补拉', async () => {
-    const { adapter, as, socket } = makeWireAdapter('2.6.2');
+    const { adapter, as, socket } = makeWireAdapter('2.7.2');
     as.onEvent('agent.status.updated', { phase: { kind: 'awaiting_approval' } });
     expect(socket.sent.filter((x) => JSON.parse(x).type === 'subscribe')).toHaveLength(2);
     await adapter.dispose();
   });
 
   it('v1 40401 重试两次后显式 error + 终止，不静默', async () => {
-    const { adapter, as, events, socket } = makeWireAdapter('2.6.2');
+    const { adapter, as, events, socket } = makeWireAdapter('2.7.2');
     as.api = async (method, path) => {
       if (method === 'GET' && path.startsWith('/sessions/sess-1')) return { archived: false };
       return {};
@@ -4913,9 +4915,9 @@ describe('KimiKapAdapter v1 长工具输出 / resync / meta 身份 / legacy erro
     const { adapter } = makeEventAdapter();
     const meta = (over: Json): Json => ({ capabilities: {}, fetchedAt: Date.now(), ...over });
     const seq = [
-      meta({ serverVersion: '2.6.0', serverId: 'srv-1', startedAt: 't1' }),
+      meta({ serverVersion: '2.7.2', serverId: 'srv-1', startedAt: 't1' }),
       meta({ failure: 'timeout' }),
-      meta({ serverVersion: '2.6.0', serverId: 'srv-1', startedAt: 't2' }),
+      meta({ serverVersion: '2.7.2', serverId: 'srv-1', startedAt: 't2' }),
     ];
     const host = {
       fetchServerMeta: async () => seq.shift(),
@@ -5140,34 +5142,19 @@ describe('子代理历史补种 / 公开面 parity（A-04 / A-02）', () => {
 });
 
 describe('KimiKapAdapter KAP 1.0 (2.7.0) 协议演进与双代兼容', () => {
-  it('cancel()：2.7.0 走 :cancel、2.6.2 走 :abort、未知版本 404 回落 :cancel', async () => {
-    const h27 = makeWireAdapter('2.7.0');
+  it('cancel()：KAP 1.0 会话级中止只走 :cancel（2.6 的 :abort 已随最低版本下线）', async () => {
+    const h27 = makeWireAdapter('2.7.2');
     h27.as.bgTurn = { localTurn: 1, startedAt: Date.now() };
     await h27.adapter.cancel();
     expect(h27.calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /sessions/sess-1:cancel']);
     await h27.adapter.dispose();
 
-    const h26 = makeWireAdapter('2.6.2');
-    h26.as.bgTurn = { localTurn: 1, startedAt: Date.now() };
-    await h26.adapter.cancel();
-    expect(h26.calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /sessions/sess-1:abort']);
-    await h26.adapter.dispose();
-
-    const hFallback = makeAdapter();
-    hFallback.as.api = async (method, path, body) => {
-      hFallback.calls.push({ method, path, body });
-      if (path.endsWith(':abort')) {
-        throw new KapApiError(404, 'Not Found', method, path, 404);
-      }
-      return {};
-    };
-    hFallback.as.bgTurn = { localTurn: 1, startedAt: Date.now() };
-    await hFallback.adapter.cancel();
-    expect(hFallback.calls.map((c) => `${c.method} ${c.path}`)).toEqual([
-      'POST /sessions/sess-1:abort',
-      'POST /sessions/sess-1:cancel',
-    ]);
-    await hFallback.adapter.dispose();
+    // 元信息缺失（unknown 代际）同样只打 :cancel，绝不回退到已删除的 :abort。
+    const hUnknown = makeAdapter();
+    hUnknown.as.bgTurn = { localTurn: 1, startedAt: Date.now() };
+    await hUnknown.adapter.cancel();
+    expect(hUnknown.calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /sessions/sess-1:cancel']);
+    await hUnknown.adapter.dispose();
   });
 
   it('reconcileActivePrompt()：识别 activity=idle/background 收尾，turn 与脱敏占位符保持等待', async () => {

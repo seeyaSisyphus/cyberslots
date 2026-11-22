@@ -98,9 +98,6 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
     const dshOld = resolvePluginProtocolProfile('dsh', '0.1.3-alpha.1');
     expect(dshOld?.versionGates?.protocolCompatible).toBe(true);
     expect(dshOld?.versionGates?.nativeHandoverAvailable).toBe(false);
-
-    const kimiLegacy = resolvePluginProtocolProfile('kimi', '2.5.2');
-    expect(kimiLegacy?.versionGates?.supportsConversationV1).toBe(false);
   });
 
   it('declares background.scenarioLifecycle across all 8 MainEnginePlugins', () => {

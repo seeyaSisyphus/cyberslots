@@ -12,8 +12,7 @@
  *  - REST 信封 { code, msg, data, request_id }，code 0 = 成功。
  *  - goal / plan / permission 的写路径是 POST /sessions/{id}/profile
  *    的 agent_config（prompts 路由只消费 model/thinking/permission）。
- *  - WS 鉴权走子协议 `kimi-code.bearer.<token>`；2.5 的 transcript 帧无顶层
- *    seq/epoch，逐 agent seq 在 payload 内。
+ *  - WS 鉴权走子协议 `kimi-code.bearer.<token>`；KAP 1.0 帧无顶层 seq/epoch。
  */
 
 import WebSocket from 'ws';
@@ -122,8 +121,6 @@ export const DEFAULT_KIMI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProf
     splitCardsSupported: false,
     emitCancelOnInterrupt: true,
   },
-  versionGates: { supportsConversationV1: true },
-  versionOverrides: [{ range: '<2.6.0', patch: { versionGates: { supportsConversationV1: false } } }],
 });
 import { QuestionFlowController, questionAnswerInputFrom } from '../lifecycle/questionFlowController';
 import { L } from '../../i18n';
@@ -135,7 +132,7 @@ import { KapAttachmentAssembler, type FileMeta } from './kapAttachments';
 import {
   describeSessionLockError,
   errorMessage,
-  KapGoalPoller,
+
   isKapApiError,
   KapApiError,
   kapErrorFromEnvelope,
@@ -164,7 +161,7 @@ import {
   KapTranscriptIngress,
 } from './kapTranscriptIngress';
 import { KapTranscriptStore } from './kapTranscriptStore';
-import { isKap10Version, type KapServerMeta, type KapWireProfile } from './kapWireProtocol';
+import type { KapServerMeta, KapWireProfile } from './kapWireProtocol';
 import {
   KapInteractionLifecycle,
   KapInteractionResponder,
@@ -181,7 +178,7 @@ import { KapWsClient } from './kapWsClient';
 
 type Json = Record<string, unknown>;
 
-const GOAL_POLL_INTERVAL_MS = 30_000;
+
 const OCCUPIED_RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const;
 
 export {
@@ -326,20 +323,8 @@ export class KimiKapAdapter
   private lastMainEngineTurnId: number | undefined;
   /** 最近一次 goal.updated 的状态 — bgTurn 收尾判「引擎是否还会自起下一轮」用。 */
   private lastGoalStatus: string | undefined;
-  /** 最近一次已知 Goal 快照 — KAP 1.0 下 GET /goal 404 时替代探测既有 Goal。 */
+  /** 最近一次已知 Goal 快照 — 只由 WS `goal` 帧更新（KAP 1.0 无 REST 快照）。 */
   private lastGoal: GoalInfo | null = null;
-  /** 本进程观测到 GET /sessions/:id/goal 返回 404 时置位，后续跳过轮询与探测。 */
-  private goalRestUnsupported = false;
-  /** active goal 快照轮询定时器（见 GOAL_POLL_INTERVAL_MS 注释）。 */
-  private readonly goalPoller = new KapGoalPoller({
-    intervalMs: GOAL_POLL_INTERVAL_MS,
-    isDisposed: () => this.disposed,
-    onStart: () => log.debug('engine.kimi', 'goal snapshot polling on', { sessionId: this.sessionId, intervalMs: GOAL_POLL_INTERVAL_MS }),
-    fetch: async () => {
-      const snap = await this.fetchGoalSnapshot();
-      if (snap) this.emitGoal(snap);
-    },
-  });
   /** 引擎自发回合（goal continuation / 压缩 / cron）— 不经 prompt() 发起。 */
   private readonly bgTurns = new Map<number, KapBackgroundTurn>();
   private get bgTurn(): KapBackgroundTurn | undefined {
@@ -610,8 +595,6 @@ export class KimiKapAdapter
         setLastGoal: (goal) => {
           this.lastGoal = goal;
         },
-        syncGoalPoll: (status) => this.syncGoalPoll(status),
-        stopGoalPoll: () => this.stopGoalPoll(),
         isTerminated: () => this.terminatedByEngine,
         holdTool: (id) => this.turnWatchdog.holdTool(id),
         releaseTool: (id) => this.turnWatchdog.releaseTool(id),
@@ -643,7 +626,7 @@ export class KimiKapAdapter
         onTaskFrame: (msg) => this.subagentEvents.onTaskFrame(msg),
         onTaskListFrame: (msg) => this.subagentEvents.onTaskListFrame(msg),
         onWorkChanged: (p) => this.onEvent('event.session.work_changed', p),
-        onUsageFrame: (frame) => this.syncUsageContext({ source: 'usage-frame', frame }),
+        onContextFrame: (frame) => this.syncUsageContext({ source: 'context-frame', frame }),
         onSessionTerminated: (archived) => this.onSessionTerminatedByEngine(archived),
         onGenerationChanged: () => {
           this.transcriptIngress.resetAll();
@@ -838,7 +821,6 @@ export class KimiKapAdapter
     this.transcriptIngress.dispose();
     // 全局事件去抖定时器不随 adapter 存活 —— 销毁即清，防回调打到已销毁会话。
     this.wsClient.clearGlobalRefresh();
-    this.stopGoalPoll();
     this.subagentEvents.disposeCleanup();
     // 契约 202「禁止半迁移」：先结算活跃 prompt 回合再 dispose kernel（否则 dispose
     // 会先置 disposed=true，导致 prompt continuation 的 turn.ended 被吞）。
@@ -850,7 +832,7 @@ export class KimiKapAdapter
       // 尽力中止在途回合；共享 server 不归本 adapter 停。
       // ⚠ skill 槽的记账键是 'skill:<name>' 合成键，拼进 URL 只会吃 40402
       //（prompt not found）—— 有引擎真值（turn.started 带回）时用它，没有则退
-      // 会话级 abort（幂等，40903 已结束静默）。
+      // 会话级 `:cancel`（幂等；错误静默）。
       const promptId = rawPromptId.startsWith('skill:') ? enginePromptId : rawPromptId;
       if (promptId) {
         void this.api('POST', `/sessions/${this.sessionId}/prompts/${promptId}:abort`, {}).catch(() => undefined);
@@ -1053,13 +1035,13 @@ export class KimiKapAdapter
     }
     this.cancelAllInteractions();
     if (this.active) {
-      // skill 激活回合无 prompt id — 用会话级 abort；40903 = 已结束（幂等）静默。
+      // skill 激活回合无 prompt id — 用会话级 cancel；40903 = 已结束（幂等）静默。
       if (this.active.promptId && !this.active.promptId.startsWith('skill:')) {
         await this.api('POST', `/sessions/${this.sessionId}/prompts/${this.active.promptId}:abort`, {}).catch(
           () => undefined,
         );
       } else {
-        // prompt id 尚未返回（提交请求在途）：记账补发 + 先用会话级 abort/cancel 兜底。
+        // prompt id 尚未返回（提交请求在途）：记账补发 + 先用会话级 cancel 兜底。
         this.cancelRequested = true;
         await this.cancelSessionFallback();
       }
@@ -1070,41 +1052,9 @@ export class KimiKapAdapter
     }
   }
 
-  private isKap10Server(): boolean {
-    return isKap10Version(this.wsClient.getServerVersion());
-  }
-
-  private supportsGoalRest(): boolean {
-    return !this.goalRestUnsupported && !this.isKap10Server();
-  }
-
+  /** KAP 1.0 唯一的会话级中止面是 `POST /sessions/:id:cancel`（2.6 的 `:abort` 已上游删除）。 */
   private async cancelSessionFallback(): Promise<void> {
-    if (this.isKap10Server()) {
-      await this.api('POST', `/sessions/${this.sessionId}:cancel`, {}).catch(() => undefined);
-      return;
-    }
-    try {
-      await this.api('POST', `/sessions/${this.sessionId}:abort`, {});
-    } catch (err) {
-      if (
-        isKapApiError(err) &&
-        (err.httpStatus === 404 || err.httpStatus === 400 || err.code === 404 || err.code === 400)
-      ) {
-        await this.api('POST', `/sessions/${this.sessionId}:cancel`, {}).catch(() => undefined);
-      }
-    }
-  }
-
-  private async fetchGoalSnapshot(): Promise<Json | null | undefined> {
-    if (!this.supportsGoalRest()) return undefined;
-    try {
-      return await this.api<Json | null>('GET', `/sessions/${this.sessionId}/goal`);
-    } catch (err) {
-      if (isKapApiError(err) && (err.httpStatus === 404 || err.code === 404)) {
-        this.goalRestUnsupported = true;
-      }
-      return undefined;
-    }
+    await this.api('POST', `/sessions/${this.sessionId}:cancel`, {}).catch(() => undefined);
   }
 
   /** prompt id 迟到时补发空窗期记账的中止；失败显性化（无调用方可接异常）。 */
@@ -1403,7 +1353,7 @@ export class KimiKapAdapter
   // ----------------------------------------------------------------- goal
   // Fully native: agent-core-v2 goal service（CreateGoal/UpdateGoal 工具 +
   // goal driver 自动续跑），写路径 = profile agent_config 的 goal_objective /
-  // goal_control，状态经 goal.updated 事件 + GET /sessions/{id}/goal 推拉。
+  // goal_control，状态只走 WS `goal` 帧（KAP 1.0 已下线 REST `GET /sessions/{id}/goal`）。
 
   async setGoal(objective: string): Promise<void> {
     // 同一次 profile 更新里带上 model — applyAgentConfig 先 setModel 再
@@ -1413,17 +1363,8 @@ export class KimiKapAdapter
     // 已有 goal 时 profile 面无 replace（40913 GOAL_ALREADY_EXISTS，实测）
     // —— 先 cancel 再建（对齐 codex clear+set）。但 busy 时 cancel 会连坐
     // 取消在跑回合（kimi cancelGoal 停 live turn），编辑先拦下。
-    const existingSnap = await this.fetchGoalSnapshot();
-    const hasExistingGoal =
-      existingSnap !== undefined
-        ? Boolean(existingSnap)
-        : !this.supportsGoalRest() && this.lastGoal !== null;
-    const existingObjective =
-      existingSnap !== undefined
-        ? (existingSnap ? String(existingSnap.objective ?? '') : '')
-        : !this.supportsGoalRest() && this.lastGoal
-          ? this.lastGoal.objective
-          : '';
+    const hasExistingGoal = this.lastGoal !== null;
+    const existingObjective = this.lastGoal ? this.lastGoal.objective : '';
     if (hasExistingGoal) {
       if (busy) {
         throw new Error(L('已有进行中的 Goal，请先停止当前回合再改目标', 'A goal is already running — stop the current turn before changing it'));
@@ -1444,10 +1385,7 @@ export class KimiKapAdapter
       }
       throw err;
     }
-    // WS 也会推 goal.updated — 这里主动拉一次保证 GoalBar 无空窗。拉取失败
-    // 或 KAP 1.0 不支持 REST /goal 时不发事件：WS 推送会补上正确快照。
-    const snap = await this.fetchGoalSnapshot();
-    if (snap !== undefined) this.emitGoal(snap);
+    // GoalBar 靠 WS `goal` 帧点亮（KAP 1.0 不再有 REST 快照可拉），不在此伪造事件。
     // kimi 的 createGoal 自身不起回合（实测：设完会话一直 idle）——官方
     // kimi-web 建 goal 后把 objective 当普通 prompt 发出做 starter turn
     // （handleTurnLaunched 认领为 goal 驱动回合，之后 driver 自动续跑）。
@@ -1472,32 +1410,16 @@ export class KimiKapAdapter
       throw err;
     }
     if (action === 'clear') {
-      this.stopGoalPoll();
       this.lastGoal = null;
       this.lastGoalStatus = undefined;
       this.kernel.applyIntent({ kind: 'goal.update', goal: null });
       return;
     }
-    // 同 setGoal：快照拉取失败（undefined）不发事件，避免误清 GoalBar。
-    const snap = await this.fetchGoalSnapshot();
-    if (snap !== undefined) this.emitGoal(snap);
+    // pause / resume 的状态由 WS `goal` 帧回推，这里不补发（避免与推送打架）。
   }
 
   private emitGoal(raw: Json | null | undefined): void {
     this.eventStream.emitGoal(raw);
-  }
-
-  private stopGoalPoll(): void {
-    this.goalPoller.stop();
-  }
-
-  /** goal active 时保证轮询在跑、非 active 停止（幂等；KAP 1.0 不支持 REST /goal 时停用）。 */
-  private syncGoalPoll(status: string): void {
-    if (!this.supportsGoalRest()) {
-      this.stopGoalPoll();
-      return;
-    }
-    this.goalPoller.sync(status);
   }
 
   // ------------------------------------------------------------ interaction
@@ -1847,7 +1769,6 @@ export class KimiKapAdapter
     // 终态后不再执行任何目录/配置/插件刷新（定时器可能仍在途）。
     this.wsClient.clearGlobalRefresh();
     this.turnWatchdog.disarm();
-    this.stopGoalPoll();
     this.interactionIngress.resetAll();
     this.transcriptIngress.resetAll();
     // 契约 202「禁止半迁移」：清空本实例的工具卡状态机（KAP 协议 diff/command 结构数据）。
@@ -1986,16 +1907,16 @@ export class KimiKapAdapter
     if (this.disposed) return;
     const s = kapRecord(rawSession);
     if (!s) return;
+    // KAP 1.0 的 `GET /sessions/:id` 只回会话元信息（不再带 agent_config / usage），
+    // 档位与模型的权威来源是 WS `agent` feed 帧。
     const feed = this.transcriptIngress.agentFeedOf('main');
-    const cfg = kapRecord(s.agent_config);
-    const usage = kapRecord(s.usage);
-    const model = cfg?.model ?? s.model ?? feed?.model;
+    const model = feed?.model;
     if (model != null && String(model) !== '') {
       this.curModel = String(model);
     }
     this.emitModels(this.curModel);
-    const rawPerm = cfg?.permission_mode ?? s.permission ?? feed?.permission_mode;
-    const rawPlan = cfg?.plan_mode ?? s.plan_mode ?? feed?.plan_mode;
+    const rawPerm = feed?.permission_mode;
+    const rawPlan = feed?.plan_mode;
     const reported = {
       perm: rawPerm != null ? mapKapPerm(String(rawPerm)) : undefined,
       plan: typeof rawPlan === 'boolean' ? rawPlan : undefined,
@@ -2004,14 +1925,14 @@ export class KimiKapAdapter
     if (!this.syncModeFromEngine(reported)) {
       this.kernel.applyIntent({ kind: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     }
-    const rawSwarm = cfg?.swarm_mode ?? s.swarm_mode ?? feed?.swarm_mode;
+    const rawSwarm = feed?.swarm_mode;
     if (typeof rawSwarm === 'boolean') {
       this.curSwarm = rawSwarm;
     }
     this.kernel.applyIntent({ kind: 'swarm.update', active: this.curSwarm });
     // 塔水合：重连/懒唤醒/冷启动后行条复位（状态类推送必须有一条补拉通道，
     // 否则切会话/重连即丢行条 —— 与影子 git 判拒同教训）。
-    const rawTower = cfg?.tower_mode ?? s.tower_mode ?? feed?.tower_mode;
+    const rawTower = feed?.tower_mode;
     if (typeof rawTower === 'boolean') {
       this.curTower = rawTower;
     }
@@ -2022,14 +1943,8 @@ export class KimiKapAdapter
     // 强制广播（跳过去重）：水合语义是「把权威值重新告诉 UI」，
     // 渲染层可能刚重启、内存里并没有这个值。
     this.towerBackground.refreshMembers();
-    const rawUsed = usage?.context_tokens ?? s.context_tokens;
-    const rawSize = usage?.context_limit ?? s.max_context_tokens;
-    this.syncUsageContext({ source: 'status', rawUsed, rawSize });
-    // 活跃 goal（重连/懒唤醒后 GoalBar 复位；KAP 1.0 无 REST /goal 时跳过）。
-    const goal = await this.fetchGoalSnapshot();
-    // 销毁后迟到 goal 响应：不得再 emit goal.updated。
-    if (this.disposed) return;
-    if (goal) this.emitGoal(goal);
+    // 上下文水位与活跃 goal 都由 subscribe 后的 WS `context` / `goal` 帧复位
+    // （KAP 1.0 的会话详情不再带 usage，REST goal 也已下线）。
   }
 
   /** 附件装配委托（私有 shim：测试仍可覆写 this.uploadFile，旧 6 例注入点继续生效）。 */

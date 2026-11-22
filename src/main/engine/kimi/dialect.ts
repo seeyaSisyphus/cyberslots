@@ -107,6 +107,10 @@ export const KAP_GLOBAL_EVENT_CATALOG = defineDialectCatalog({
 
 /**
  * Kimi KAP WebSocket (conversation v1 / wire.jsonl) 顶层信封目录（供 PureWireDecoder 与录制回放校验）。
+ *
+ * ⚠ 2.5/2.6 独有信封（扁平 `usage`、`transcript.ops`、`transcript.reset`）**故意不登记**：
+ * 它们已被 KAP 1.0 下线，本程序也没有消费点。留在 `handled` 会让「已删解码路径的旧帧」
+ * 被判为已处理并静默丢弃；落到 `unknown` 才能让录制体检（未分类帧阻断晋级）真的报警。
  */
 export const KAP_WS_ENVELOPE_CATALOG = defineDialectCatalog({
   engine: 'kimi',
@@ -120,9 +124,7 @@ export const KAP_WS_ENVELOPE_CATALOG = defineDialectCatalog({
     'item.updated': 'conversation item tool progress/output patch',
     'item.delta': 'conversation streaming text/output delta',
     notice: 'user notice or error banner',
-    'transcript.ops': 'transcript delta batch (frame.upsert / turn.finish)',
     interaction: 'approval or question interaction request/resolution',
-    usage: 'token usage and context window update',
     context: 'KAP 1.0 token usage and context window update',
     goal: 'goal state snapshot',
     'goal.updated': 'goal state snapshot update',
@@ -132,7 +134,6 @@ export const KAP_WS_ENVELOPE_CATALOG = defineDialectCatalog({
   ignored: {
     server_hello: 'websocket connection handshake frame',
     ack: 'websocket subscription/command ack frame',
-    'transcript.reset': 'transcript initial snapshot frame',
     response: 'JSON-RPC style request acknowledgement in WS log',
     ping: 'websocket heartbeat frame',
     'task.list': 'background task inventory snapshot',

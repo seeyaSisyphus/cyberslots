@@ -94,7 +94,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=65>",
+      "text": "<text:length=53>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -112,10 +112,10 @@
         "apiCalls": 2,
         "cachedInputTokens": 22528,
         "contextMax": 1048576,
-        "contextUsed": 21320,
-        "inputTokens": 42410,
-        "outputTokens": 173,
-        "totalTokens": 42583
+        "contextUsed": 21300,
+        "inputTokens": 42390,
+        "outputTokens": 154,
+        "totalTokens": 42544
       }
     },
     {
@@ -201,7 +201,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=65>",
+      "text": "<text:length=53>",
       "turnId": 1
     },
     {
@@ -239,7 +239,6 @@
   "wire": {
     "http": {
       "GET /api/v1/sessions/<sessionId>": 1,
-      "GET /api/v1/sessions/<sessionId>/goal": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/interactions/<interactionId>": 1,
@@ -258,7 +257,7 @@
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 138,
+        "item.delta": 119,
         "item.ended": 5,
         "item.started": 3,
         "item.updated": 3,

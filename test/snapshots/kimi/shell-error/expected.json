@@ -11,9 +11,10 @@
     "plan.update",
     "usage.update",
     "tool.upsert",
-    "text.delta",
     "permission.request",
     "permission.resolved",
+    "thinking.delta",
+    "text.delta",
     "turn.ended"
   ],
   "events": [
@@ -38,11 +39,6 @@
       "toolName": "Bash",
       "turnId": 1,
       "type": "tool.upsert"
-    },
-    {
-      "text": "<text:length=34>",
-      "turnId": 1,
-      "type": "text.delta"
     },
     {
       "isQuestion": false,
@@ -82,7 +78,12 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=197>",
+      "text": "<text:length=302>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=236>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -95,10 +96,10 @@
         "apiCalls": 2,
         "cachedInputTokens": 22400,
         "contextMax": 1048576,
-        "contextUsed": 21241,
-        "inputTokens": 42259,
-        "outputTokens": 114,
-        "totalTokens": 42373
+        "contextUsed": 21319,
+        "inputTokens": 42256,
+        "outputTokens": 190,
+        "totalTokens": 42446
       }
     },
     {
@@ -116,12 +117,6 @@
       "turnId": 1
     },
     {
-      "kind": "text",
-      "streaming": false,
-      "text": "<text:length=34>",
-      "turnId": 1
-    },
-    {
       "answeredOptionId": "approve",
       "isQuestion": false,
       "kind": "permission",
@@ -135,7 +130,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=197>",
+      "text": "<text:length=236>",
       "turnId": 1
     },
     {
@@ -155,15 +150,15 @@
       "turnId": 1
     },
     {
-      "kind": "text",
+      "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=34>",
+      "text": "<text:length=302>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=197>",
+      "text": "<text:length=236>",
       "turnId": 1
     },
     {
@@ -185,7 +180,6 @@
   "wire": {
     "http": {
       "GET /api/v1/sessions/<sessionId>": 1,
-      "GET /api/v1/sessions/<sessionId>/goal": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/interactions/<interactionId>": 1,
@@ -194,8 +188,8 @@
     },
     "recorded": {
       "items": {
-        "assistant_message": 4,
-        "reasoning": 2,
+        "assistant_message": 2,
+        "reasoning": 3,
         "tool_call": 2,
         "user_message": 1
       },
@@ -204,8 +198,8 @@
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 82,
-        "item.ended": 6,
+        "item.delta": 157,
+        "item.ended": 5,
         "item.started": 3,
         "item.updated": 6,
         "session": 5,
@@ -220,8 +214,8 @@
     },
     "replayed": {
       "items": {
-        "assistant_message": 4,
-        "reasoning": 2,
+        "assistant_message": 2,
+        "reasoning": 3,
         "tool_call": 2,
         "user_message": 1
       },
@@ -230,7 +224,7 @@
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.ended": 6,
+        "item.ended": 5,
         "item.started": 3,
         "item.updated": 6,
         "session": 5,

@@ -276,16 +276,12 @@ describe('kimiWireDecoder (pure wire -> CanonicalFrame)', () => {
     }
   });
 
-  it('decodes KAP 1.0 context feed identically to usage feed with no protocol issues', () => {
+  it('decodes KAP 1.0 context feed with no protocol issues（2.5 扁平 usage 帧已下线）', () => {
     const contextRes = decodeKimiWireResult(
       { type: 'context', session_id: 's1', agent_id: 'main', context_tokens: 1200, max_context_tokens: 8192 },
       { turnId: 1 },
     );
-    const usageRes = decodeKimiWireResult(
-      { type: 'usage', session_id: 's1', agent_id: 'main', context_tokens: 1200, max_context_tokens: 8192 },
-      { turnId: 1 },
-    );
     expect(contextRes.issues).toEqual([]);
-    expect(contextRes.intents).toEqual(usageRes.intents);
+    expect(contextRes.intents).toEqual([{ kind: 'usage.update', used: 1200, size: 8192 }]);
   });
 });

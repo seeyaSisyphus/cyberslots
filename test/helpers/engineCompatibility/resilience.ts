@@ -26,8 +26,8 @@ import {
 } from './driver';
 import { FakeKapServer } from './kimiDriver';
 
-/** 与 Fake KAP 的 `meta.server_version` 保持一致；低于 2.6.0 会被判 unsupported。 */
-export const RESILIENCE_KAP_VERSION = '2.6.2';
+/** 与 Fake KAP 的 `meta.server_version` 保持一致；低于 2.7.2 会被判 unsupported。 */
+export const RESILIENCE_KAP_VERSION = '2.7.2';
 
 /**
  * 可在重连时换到新 fake server 的宿主。

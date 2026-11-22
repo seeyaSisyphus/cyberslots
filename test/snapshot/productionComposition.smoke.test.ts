@@ -1142,7 +1142,7 @@ async function wireHttpEngineBoundary(
     cleanups.push(() => kapServer.close());
     vi.spyOn(deps.kapHost, 'ensure').mockResolvedValue(kapServer.info);
     vi.spyOn(deps.kapHost, 'fetchServerMeta').mockResolvedValue({
-      serverVersion: '2.6.2',
+      serverVersion: '2.7.2',
       serverId: 'fake-kap-server',
       startedAt: '2026-01-01T00:00:00.000Z',
       capabilities: { websocket: true, file_upload: true, fs_query: true, mcp: true, tasks: true },

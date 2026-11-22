@@ -413,37 +413,6 @@ export class KapRefreshDebouncer {
   }
 }
 
-/** active goal 快照轮询：active 期间保证在跑，非 active 停止（幂等）。 */
-export class KapGoalPoller {
-  private timer: NodeJS.Timeout | undefined;
-
-  constructor(
-    private readonly opts: {
-      intervalMs: number;
-      isDisposed: () => boolean;
-      onStart: () => void;
-      fetch: () => Promise<void>;
-    },
-  ) {}
-
-  sync(status: string): void {
-    if (this.opts.isDisposed() || status !== 'active') {
-      this.stop();
-      return;
-    }
-    if (this.timer) return;
-    this.opts.onStart();
-    this.timer = setInterval(() => void this.opts.fetch(), this.opts.intervalMs);
-  }
-
-  stop(): void {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = undefined;
-    }
-  }
-}
-
 // ------------------------------------------------------- v2 订阅协调（B3/M7）
 
 export interface KapSubscriptionSocket {
@@ -466,11 +435,11 @@ export interface KapSubscriptionHost {
 const SUBSCRIBE_ACK_TIMEOUT_MS = 2_000;
 
 /**
- * Conversation v1 WS `subscribe` 协调与 2s `response` 看护（kimi-code 2.6.0 基准）。
+ * Conversation v1 WS `subscribe` 协调与 2s `response` 看护（kimi-code 2.7.2 / KAP 1.0 基准）。
  * - 默认订阅 `['main']`，后续发现子代理 `agent_id` 时调用 `subscribeAgent(id)` 增量加订；
  * - response 超时/失败 → 重试一次 subscribe，仍失败 → 显式 error；
  * - 40401（会话不存在）在无 turns 证据时转交 `recoverCold()` 终止会话；
- * - 旧 server（< 2.6.0 或发来 `server_hello` / 40930）直接拒绝。
+ * - 旧 server（< 2.7.2 或发来 `server_hello` / 40930）直接拒绝。
  */
 export class KapSubscriptionCoordinator {
   private ackTimer: NodeJS.Timeout | undefined;
@@ -670,7 +639,7 @@ export class KapTranscriptCatchup {
   }
 }
 
-// --------------------------------------------------- 上下文水位归一（2.5 usage 帧 + step 测量）
+// --------------------------------------------------- 上下文水位归一（context 帧 + step 测量）
 
 export interface KapContextState {
   used: number;
@@ -678,11 +647,10 @@ export interface KapContextState {
 }
 
 export type KapContextUpdateInput =
-  | { source: 'usage-frame'; frame?: Record<string, unknown> }
+  | { source: 'context-frame'; frame?: Record<string, unknown> }
   | { source: 'step'; stepUsage?: Record<string, unknown>; calls?: unknown }
   | { source: 'compaction'; rawUsed?: unknown; rawSize?: unknown }
   | { source: 'agent-status'; rawUsed?: unknown; rawSize?: unknown }
-  | { source: 'status'; rawUsed?: unknown; rawSize?: unknown };
 
 function finiteNonNeg(raw: unknown): number | undefined {
   if (raw == null || raw === '') return undefined;
@@ -707,8 +675,8 @@ function resolveKapContextSize(
 }
 
 /**
- * 归一 Kimi 上下文占用更新（覆盖 2.5 扁平 `type:'usage'` 帧、`turn.step.completed` 步级测量、
- * `compaction.completed` 压缩后水位、`agent.status.updated` 与 `/status` 水合）。
+ * 归一 Kimi 上下文占用更新（覆盖 WS `context` 帧、`turn.step.completed` 步级测量、
+ * `compaction.completed` 压缩后水位与 `agent.status.updated`）。
  */
 export function resolveKapContextUpdate(
   input?: KapContextUpdateInput,
@@ -719,7 +687,7 @@ export function resolveKapContextUpdate(
 ): { nextCtx?: KapContextState; emit?: KapContextState } {
   if (!input) return {};
   switch (input.source) {
-    case 'usage-frame': {
+    case 'context-frame': {
       const f = input.frame;
       if (!f) return {};
       const rawAgent = f.agent_id ?? f.agentId;
@@ -768,13 +736,6 @@ export function resolveKapContextUpdate(
       const size = resolveKapContextSize(input.rawSize, lastCtx, catalogEntries, modelId);
       if (size <= 0) return {};
       if (lastCtx?.used === used && lastCtx?.size === size) return {};
-      const next = { used, size };
-      return { nextCtx: next, emit: next };
-    }
-    case 'status': {
-      const used = finiteNonNeg(input.rawUsed ?? 0) ?? 0;
-      const size = finiteNonNeg(input.rawSize ?? 0) ?? 0;
-      if (size <= 0) return {};
       const next = { used, size };
       return { nextCtx: next, emit: next };
     }
