@@ -2796,6 +2796,16 @@
         "scripts/engine-doctor.mjs",
         "scripts/engine-evidence.mjs"
       ]
+    },
+    "645": {
+      "kind": "invariant",
+      "verify": [
+        "test/engineMinSupported.guard.test.ts",
+        "scripts/engine-evidence.test.ts"
+      ],
+      "owner": [
+        "scripts/engine-evidence.mjs"
+      ]
     }
   }
 }

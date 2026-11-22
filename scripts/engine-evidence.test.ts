@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   appendLedger,
   computeCodeRevision,
+  effectiveWireCompatible,
   evidenceSha256,
   generateLedgerFromFixtures,
   graduateProbation,
@@ -588,9 +589,9 @@ describe('台账与派生', () => {
     ).toEqual(['approval-options-tokenized']);
   });
 
-  it('rollbackCompatible 合法性校验 & verifyArchiveRollbackCompatibility（兼容 / 不兼容 / 无归档）', () => {
+  it('rollbackCompatible / wireCompatible 合法性校验 & verifyArchiveRollbackCompatibility 四组合矩阵与无归档', () => {
     const ledgerPath = ledgerFile();
-    const badEntry: Parameters<typeof appendLedger>[0] = JSON.parse(
+    const badRollback: Parameters<typeof appendLedger>[0] = JSON.parse(
       JSON.stringify({
         engine: 'demo',
         version: '1.0.0',
@@ -599,55 +600,178 @@ describe('台账与派生', () => {
         rollbackCompatible: 'maybe',
       }),
     ) as Parameters<typeof appendLedger>[0];
-    expect(() => appendLedger(badEntry, ledgerPath)).toThrow(/rollbackCompatible/);
+    expect(() => appendLedger(badRollback, ledgerPath)).toThrow(/rollbackCompatible/);
 
+    const badWire: Parameters<typeof appendLedger>[0] = JSON.parse(
+      JSON.stringify({
+        engine: 'demo',
+        version: '1.0.0',
+        scenarios: ['turn'],
+        evidenceSha256: 'a'.repeat(64),
+        wireCompatible: 'maybe',
+      }),
+    ) as Parameters<typeof appendLedger>[0];
+    expect(() => appendLedger(badWire, ledgerPath)).toThrow(/wireCompatible/);
+
+    // 历史条目缺少 wireCompatible 时不重写磁盘，读侧按 'unknown' 解释。
+    appendLedger(
+      {
+        engine: 'demo',
+        version: '1.0.0',
+        scenarios: ['turn'],
+        evidenceSha256: 'a'.repeat(64),
+      },
+      ledgerPath,
+    );
+    const legacyLoaded = readLedger(ledgerPath).entries[0];
+    expect(legacyLoaded.wireCompatible).toBeUndefined();
+    expect(effectiveWireCompatible(legacyLoaded)).toBe('unknown');
+
+    // c) 无归档 → 两者 'unknown'，status:'no-archive'
     const emptyCheck = verifyArchiveRollbackCompatibility({
       archiveRoot: join(temp, 'no-arch'),
       engine: 'kimi',
     });
     expect(emptyCheck.status).toBe('no-archive');
     expect(emptyCheck.rollbackCompatible).toBe('unknown');
+    expect(emptyCheck.wireCompatible).toBe('unknown');
 
-    const archiveRoot = join(temp, 'arch');
-    fixture(archiveRoot, 'kimi', 'basic-turn', { version: '0.9.0', provenance: 'probe' });
-    // note: listArchivedEvidence expects <archive>/<engine>/<version>/<scenario>
-    const archVerDir = join(temp, 'arch-ver', 'kimi', '0.9.0', 'basic-turn');
-    writeFileSync(join(temp, 'vitest.mjs'), '// stub');
-    writeFileSync(join(temp, 'kimi.replay.test.ts'), '// stub');
-    const srcDir = join(archiveRoot, 'kimi', 'basic-turn');
-    mkdirSync(archVerDir, { recursive: true });
-    for (const file of ['wire.jsonl', 'snapshot.json']) {
-      writeFileSync(join(archVerDir, file), readFileSync(join(srcDir, file)));
-    }
+    const vitestStub = join(temp, 'vitest.mjs');
+    const replayTestStub = join(temp, 'replay.test.ts');
+    writeFileSync(vitestStub, '// stub');
+    writeFileSync(replayTestStub, '// stub');
 
+    const makeArchive = (engine: string, version: string) => {
+      const srcRoot = join(temp, `src-${engine}-${version}`);
+      fixture(srcRoot, engine, 'basic-turn', { version, provenance: 'probe' });
+      const archRoot = join(temp, `arch-${engine}-${version}`);
+      const archVerDir = join(archRoot, engine, version, 'basic-turn');
+      mkdirSync(archVerDir, { recursive: true });
+      for (const file of ['wire.jsonl', 'snapshot.json']) {
+        writeFileSync(join(archVerDir, file), readFileSync(join(srcRoot, engine, 'basic-turn', file)));
+      }
+      return archRoot;
+    };
+
+    const okSpawn = () => (_cmd: string, argv: string[]) => {
+      const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+      if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const failSpawn = () => (_cmd: string, argv: string[]) => {
+      const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+      if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 0, numFailedTests: 1 }));
+      return { status: 1, stdout: '', stderr: 'wire decode error' };
+    };
+
+    // 组合 1：version >= minSupported 且 wire 回放成功 → (true, true), status:'compatible'
+    const kimi272Arch = makeArchive('kimi', '2.7.2');
+    const kimiSeenEnvs: Array<Record<string, string | undefined> | undefined> = [];
     const okCheck = verifyArchiveRollbackCompatibility({
-      archiveRoot: join(temp, 'arch-ver'),
+      archiveRoot: kimi272Arch,
       engine: 'kimi',
-      vitestEntry: join(temp, 'vitest.mjs'),
-      testFiles: { kimi: join(temp, 'kimi.replay.test.ts') },
-      evalSpawnSync: (_cmd: string, argv: string[]) => {
-        const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
-        if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
-        return { status: 0, stdout: '', stderr: '' };
+      vitestEntry: vitestStub,
+      testFiles: { kimi: replayTestStub },
+      evalSpawnSync: (cmd: string, argv: string[], opts?: { env?: Record<string, string | undefined> }) => {
+        kimiSeenEnvs.push(opts?.env);
+        return okSpawn()(cmd, argv);
       },
     });
-    expect(okCheck.status).toBe('verified');
+    expect(okCheck.status).toBe('compatible');
     expect(okCheck.rollbackCompatible).toBe(true);
+    expect(okCheck.wireCompatible).toBe(true);
+    expect(okCheck.versions[0]).toMatchObject({ version: '2.7.2', runnable: true, wireCompatible: true });
+    expect(kimiSeenEnvs[0]?.CS_REPLAY_PROBE_FLOOR).toBeUndefined();
 
-    const failCheck = verifyArchiveRollbackCompatibility({
-      archiveRoot: join(temp, 'arch-ver'),
+    // 组合 2：version >= minSupported 但 wire 回放失败 → (true, false), status:'wire-incompatible'
+    const wireFailCheck = verifyArchiveRollbackCompatibility({
+      archiveRoot: kimi272Arch,
       engine: 'kimi',
-      vitestEntry: join(temp, 'vitest.mjs'),
-      testFiles: { kimi: join(temp, 'kimi.replay.test.ts') },
-      evalSpawnSync: (_cmd: string, argv: string[]) => {
-        const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
-        if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 0, numFailedTests: 1 }));
-        return { status: 1, stdout: '', stderr: 'wire decode error' };
+      vitestEntry: vitestStub,
+      testFiles: { kimi: replayTestStub },
+      evalSpawnSync: failSpawn(),
+    });
+    expect(wireFailCheck.status).toBe('wire-incompatible');
+    expect(wireFailCheck.rollbackCompatible).toBe(true);
+    expect(wireFailCheck.wireCompatible).toBe(false);
+    expect(wireFailCheck.versions[0]).toMatchObject({ version: '2.7.2', runnable: true, wireCompatible: false });
+    expect(wireFailCheck.versions[0].failedScenarios[0].scenario).toBe('basic-turn');
+
+    // 组合 3（a）：归档 1.5.2 + pi 最低 1.6.0 + 回放成功 → (false, true), status:'unsupported-version'
+    const pi152Arch = makeArchive('pi', '1.5.2');
+    const piSeenEnvs: Array<Record<string, string | undefined> | undefined> = [];
+    const unsupportedCheck = verifyArchiveRollbackCompatibility({
+      archiveRoot: pi152Arch,
+      engine: 'pi',
+      vitestEntry: vitestStub,
+      testFiles: { pi: replayTestStub },
+      evalSpawnSync: (cmd: string, argv: string[], opts?: { env?: Record<string, string | undefined> }) => {
+        piSeenEnvs.push(opts?.env);
+        return okSpawn()(cmd, argv);
       },
     });
-    expect(failCheck.status).toBe('incompatible');
-    expect(failCheck.rollbackCompatible).toBe(false);
-    expect(failCheck.versions[0].failedScenarios[0].scenario).toBe('basic-turn');
+    expect(unsupportedCheck.status).toBe('unsupported-version');
+    expect(unsupportedCheck.rollbackCompatible).toBe(false);
+    expect(unsupportedCheck.wireCompatible).toBe(true);
+    expect(unsupportedCheck.versions[0]).toMatchObject({
+      version: '1.5.2',
+      runnable: false,
+      wireCompatible: true,
+    });
+    expect(piSeenEnvs[0]?.CS_REPLAY_PROBE_FLOOR).toBe('1');
+
+    // 组合 4（b）：同版本区间但 wire 回放失败 → (false, false), status:'incompatible'
+    const bothFailCheck = verifyArchiveRollbackCompatibility({
+      archiveRoot: pi152Arch,
+      engine: 'pi',
+      vitestEntry: vitestStub,
+      testFiles: { pi: replayTestStub },
+      evalSpawnSync: failSpawn(),
+    });
+    expect(bothFailCheck.status).toBe('incompatible');
+    expect(bothFailCheck.rollbackCompatible).toBe(false);
+    expect(bothFailCheck.wireCompatible).toBe(false);
+    expect(bothFailCheck.versions[0]).toMatchObject({
+      version: '1.5.2',
+      runnable: false,
+      wireCompatible: false,
+    });
+    expect(bothFailCheck.versions[0].failedScenarios[0].scenario).toBe('basic-turn');
+
+    // promote() 同批写入 rollbackCompatible=false 与 wireCompatible=true 到台账条目
+    const piLive = join(temp, 'pi-live');
+    const piCand = join(temp, 'pi-cand');
+    const piArch = join(temp, 'pi-arch');
+    const piLedger = ledgerFile();
+    fixture(piLive, 'pi', 'basic-turn', { version: '1.5.2', provenance: 'probe' });
+    fixture(piCand, 'pi', 'basic-turn', { version: '1.6.0', provenance: 'probe' });
+    const piPromoted = promote({
+      candidateRoot: piCand,
+      liveRoot: piLive,
+      archiveRoot: piArch,
+      engine: 'pi',
+      verdict: {
+        blocking: [],
+        evaluation: makePassEvaluation(piCand, 'pi', ['basic-turn']),
+      },
+      stageExpected: stageStub(),
+      ledgerPath: piLedger,
+      testFiles: { pi: replayTestStub },
+      vitestEntry: vitestStub,
+      evalSpawnSync: okSpawn(),
+    });
+    expect(piPromoted.rollbackCompatible).toBe(false);
+    expect(piPromoted.wireCompatible).toBe(true);
+    expect(piPromoted.entry).toMatchObject({
+      rollbackCompatible: false,
+      wireCompatible: true,
+    });
+    expect(readLedger(piLedger).entries[0]).toMatchObject({
+      engine: 'pi',
+      version: '1.6.0',
+      rollbackCompatible: false,
+      wireCompatible: true,
+    });
   });
 
   it('rejectSemanticExpectedChange 阻断 SEMANTIC_CHANGED 与 NO_BASELINE（零副作用）并放行 VALUE_ONLY', () => {

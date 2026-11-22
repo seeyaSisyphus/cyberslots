@@ -109,10 +109,16 @@ function compareSemver(a, b) {
   return String(a).localeCompare(String(b));
 }
 
+/**
+ * @param {unknown} raw
+ * @param {string} label
+ * @returns {Record<string, string>}
+ */
 function normalizeMinSupportedMap(raw, label) {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error(`${label} 必须是 JSON 对象`);
   }
+  /** @type {Record<string, string>} */
   const out = {};
   for (const [engine, version] of Object.entries(raw)) {
     if (typeof engine !== 'string' || engine.trim() === '') {
@@ -126,7 +132,11 @@ function normalizeMinSupportedMap(raw, label) {
   return out;
 }
 
-/** 读取脚本侧最低支持版本表（单一真源）；缺失或非法格式 fail-closed。 */
+/**
+ * 读取脚本侧最低支持版本表（单一真源）；缺失或非法格式 fail-closed。
+ * @param {string} [minSupportedPath]
+ * @returns {Record<string, string>}
+ */
 export function readMinSupported(minSupportedPath = MIN_SUPPORTED_PATH) {
   if (!existsSync(minSupportedPath)) {
     throw new Error(`缺少最低支持版本配置 ${minSupportedPath}`);
@@ -140,14 +150,23 @@ export function readMinSupported(minSupportedPath = MIN_SUPPORTED_PATH) {
   return normalizeMinSupportedMap(raw, minSupportedPath);
 }
 
-/** 判定归档版本是否满足产品最低支持版本（无下限返回 true；不可解析 version fail-closed 返回 false）。 */
+/**
+ * 判定归档版本是否满足产品最低支持版本（无下限返回 true；不可解析 version fail-closed 返回 false）。
+ * @param {unknown} version
+ * @param {string | undefined} minSupportedVersion
+ * @returns {boolean}
+ */
 export function isVersionRunnable(version, minSupportedVersion) {
   if (minSupportedVersion === undefined) return true;
   if (typeof version !== 'string' || parseSemver(version) === undefined) return false;
   return compareSemver(version, minSupportedVersion) >= 0;
 }
 
-/** 历史台账条目缺少 `wireCompatible` 时按 `'unknown'` 解释（不重写旧条目）。 */
+/**
+ * 历史台账条目缺少 `wireCompatible` 时按 `'unknown'` 解释（不重写旧条目）。
+ * @param {{ wireCompatible?: boolean | 'unknown' } | undefined} entry
+ * @returns {boolean | 'unknown'}
+ */
 export function effectiveWireCompatible(entry) {
   return entry?.wireCompatible ?? 'unknown';
 }
@@ -221,6 +240,14 @@ function assertEntryShape(entry, label) {
     entry.rollbackCompatible !== 'unknown'
   ) {
     throw new Error(`${label} 的 rollbackCompatible 必须是 boolean 或 'unknown'`);
+  }
+  if (
+    entry.wireCompatible !== undefined &&
+    entry.wireCompatible !== true &&
+    entry.wireCompatible !== false &&
+    entry.wireCompatible !== 'unknown'
+  ) {
+    throw new Error(`${label} 的 wireCompatible 必须是 boolean 或 'unknown'`);
   }
   if (
     entry.certificationState !== undefined &&
@@ -432,7 +459,9 @@ export function appendLedger(entry, ledgerPath = LEDGER_PATH) {
     (existingLive.evidenceSha256 ?? existingLive.sha) === (entry.evidenceSha256 ?? entry.sha) &&
     [...existingLive.scenarios].sort().join('\u0000') === scenarios.join('\u0000') &&
     existingRev === nextRev &&
-    existingLive.certificationState === entry.certificationState
+    existingLive.certificationState === entry.certificationState &&
+    (existingLive.rollbackCompatible ?? undefined) === (entry.rollbackCompatible ?? undefined) &&
+    (existingLive.wireCompatible ?? undefined) === (entry.wireCompatible ?? undefined)
   ) {
     return ledger;
   }
@@ -447,6 +476,7 @@ export function appendLedger(entry, ledgerPath = LEDGER_PATH) {
     anomalies: [...(entry.anomalies ?? [])],
     ...(entry.revision === undefined ? {} : { revision: entry.revision }),
     ...(entry.rollbackCompatible === undefined ? {} : { rollbackCompatible: entry.rollbackCompatible }),
+    ...(entry.wireCompatible === undefined ? {} : { wireCompatible: entry.wireCompatible }),
     evidenceStatus: 'live',
     ...(entry.certificationState === undefined ? {} : { certificationState: entry.certificationState }),
   };
@@ -668,9 +698,11 @@ function pickRecordedAt(metas, fallback = null) {
 }
 
 /**
- * 验证归档旧 live 证据在当前适配器上的回滚兼容性：
- * 对 archiveRoot/<engine>/<version>/<scenario> 用 `CS_SNAPSHOT=eval` + `CS_SNAPSHOT_ROOT`
- * 逐版本回放验证，结论写进 `rollbackCompatible`（true | false | 'unknown'）。
+ * 验证归档旧 live 证据在当前适配器上的产品支持与 wire 兼容性：
+ *   - `rollbackCompatible`：归档版本是否全部 ≥ 引擎最低支持版本（`scripts/engine-min-supported.json`，无下限则为 true；不含 wire 解析结论）；
+ *   - `wireCompatible`：对 `archiveRoot/<engine>/<version>/<scenario>` 用 `CS_SNAPSHOT=eval` + `CS_SNAPSHOT_ROOT`
+ *     逐版本回放验证当前适配器能否消费旧 wire（低于最低支持的版本回放时自动注入 `CS_REPLAY_PROBE_FLOOR=1`）；
+ *   - `versions[]` 每项包含 `{ version, scenarios, runnable, wireCompatible, compatible, passedScenarios, failedScenarios }`。
  *
  * 原则：未真实跑到回放测试（如合成引擎名 demo、未传 evalSpawnSync 的临时根目录、或 skip）
  * 时不得伪造 true，必须诚实标为 'unknown'。
@@ -685,6 +717,8 @@ function pickRecordedAt(metas, fallback = null) {
  *   vitestEntry?: string,
  *   verifyArchive?: Function,
  *   mode?: 'auto' | 'replay' | 'skip',
+ *   minSupportedPath?: string,
+ *   minSupported?: Record<string, string>,
  * }} opts
  */
 export function verifyArchiveRollbackCompatibility({
@@ -697,11 +731,20 @@ export function verifyArchiveRollbackCompatibility({
   vitestEntry,
   verifyArchive,
   mode = 'auto',
+  minSupportedPath = MIN_SUPPORTED_PATH,
+  minSupported = undefined,
 }) {
+  const minTable =
+    minSupported === undefined
+      ? readMinSupported(minSupportedPath)
+      : normalizeMinSupportedMap(minSupported, 'minSupported');
+  const minVersion = Object.prototype.hasOwnProperty.call(minTable, engine) ? minTable[engine] : undefined;
+
   const archivedItems = listArchivedEvidence(archiveRoot).filter((item) => item.engine === engine);
   if (archivedItems.length === 0) {
     return {
       rollbackCompatible: 'unknown',
+      wireCompatible: 'unknown',
       status: 'no-archive',
       versions: [],
       reason: 'archive 目录无历史版本证据',
@@ -719,10 +762,13 @@ export function verifyArchiveRollbackCompatibility({
   if (mode === 'skip') {
     return {
       rollbackCompatible: 'unknown',
+      wireCompatible: 'unknown',
       status: 'unverified',
       versions: sortedVersions.map((version) => ({
         version,
         scenarios: byVersion.get(version).map((item) => item.scenario),
+        runnable: isVersionRunnable(version, minVersion),
+        wireCompatible: 'unknown',
         compatible: 'unknown',
         passedScenarios: [],
         failedScenarios: [],
@@ -743,26 +789,47 @@ export function verifyArchiveRollbackCompatibility({
   for (const version of sortedVersions) {
     const items = byVersion.get(version);
     const scenarios = items.map((item) => item.scenario);
+    const runnable = isVersionRunnable(version, minVersion);
 
     if (typeof verifyArchive === 'function') {
-      const res = verifyArchive({ engine, version, scenarios, archiveRoot, liveRoot });
-      if (res?.skipped === true || res?.compatible === 'unknown') {
+      const res = verifyArchive({
+        engine,
+        version,
+        scenarios,
+        archiveRoot,
+        liveRoot,
+        runnable,
+        minVersion,
+        replayProbeFloor: !runnable,
+      });
+      if (
+        res?.skipped === true ||
+        res?.wireCompatible === 'unknown' ||
+        (res?.wireCompatible === undefined && res?.compatible === 'unknown')
+      ) {
         versionResults.push({
           version,
           scenarios,
+          runnable,
+          wireCompatible: 'unknown',
           compatible: 'unknown',
           passedScenarios: [],
           failedScenarios: [],
           ...(res?.reason ? { reason: res.reason } : {}),
         });
-      } else if (res?.ok === true || res?.compatible === true) {
+      } else if (res?.wireCompatible === true || res?.ok === true || res?.compatible === true) {
+        const reason =
+          res?.reason ??
+          (!runnable ? `版本 ${version} 低于最低支持 ${minVersion}（wire 回放通过）` : undefined);
         versionResults.push({
           version,
           scenarios,
-          compatible: true,
+          runnable,
+          wireCompatible: true,
+          compatible: runnable,
           passedScenarios: Array.isArray(res?.passedScenarios) ? res.passedScenarios : scenarios,
           failedScenarios: [],
-          ...(res?.reason ? { reason: res.reason } : {}),
+          ...(reason ? { reason } : {}),
         });
       } else {
         const failedScenarios = Array.isArray(res?.failedScenarios)
@@ -774,6 +841,8 @@ export function verifyArchiveRollbackCompatibility({
         versionResults.push({
           version,
           scenarios,
+          runnable,
+          wireCompatible: false,
           compatible: false,
           passedScenarios: Array.isArray(res?.passedScenarios) ? res.passedScenarios : [],
           failedScenarios,
@@ -787,6 +856,8 @@ export function verifyArchiveRollbackCompatibility({
       versionResults.push({
         version,
         scenarios,
+        runnable,
+        wireCompatible: 'unknown',
         compatible: 'unknown',
         passedScenarios: [],
         failedScenarios: [],
@@ -816,6 +887,13 @@ export function verifyArchiveRollbackCompatibility({
           );
         }
       }
+      const baseSpawn = evalSpawnSync ?? spawnSync;
+      const replaySpawn = (cmd, argv, spawnOpts) => {
+        const nextEnv = { ...(spawnOpts?.env ?? {}) };
+        if (!runnable) nextEnv.CS_REPLAY_PROBE_FLOOR = '1';
+        else delete nextEnv.CS_REPLAY_PROBE_FLOOR;
+        return baseSpawn(cmd, argv, { ...spawnOpts, env: nextEnv });
+      };
       const passedScenarios = [];
       const failedScenarios = [];
       for (const scenario of scenarios) {
@@ -826,49 +904,80 @@ export function verifyArchiveRollbackCompatibility({
           stagedRoot,
           workRoot,
           timeoutSec,
-          spawn: evalSpawnSync ?? spawnSync,
+          spawn: replaySpawn,
           mode: 'eval',
         });
         if (drive.status === 'ok') passedScenarios.push(scenario);
         else failedScenarios.push({ scenario, error: drive.error ?? `drive=${drive.status}` });
       }
+      const wireOk = failedScenarios.length === 0;
       versionResults.push({
         version,
         scenarios,
-        compatible: failedScenarios.length === 0,
+        runnable,
+        wireCompatible: wireOk,
+        compatible: runnable && wireOk,
         passedScenarios,
         failedScenarios,
+        ...(!runnable && wireOk
+          ? { reason: `版本 ${version} 低于最低支持 ${minVersion}（wire 回放通过）` }
+          : {}),
       });
     } finally {
       rmSync(workRoot, { recursive: true, force: true });
     }
   }
 
-  const hasFalse = versionResults.some((item) => item.compatible === false);
-  const allTrue = versionResults.length > 0 && versionResults.every((item) => item.compatible === true);
-  if (hasFalse) {
-    const bad = versionResults
-      .filter((item) => item.compatible === false)
-      .map((item) => `${item.version}(${item.failedScenarios.map((f) => f.scenario).join(',')})`);
+  const hasWireFalse = versionResults.some((item) => item.wireCompatible === false);
+  const allWireTrue =
+    versionResults.length > 0 && versionResults.every((item) => item.wireCompatible === true);
+  if (!hasWireFalse && !allWireTrue) {
     return {
-      rollbackCompatible: false,
-      status: 'incompatible',
+      rollbackCompatible: 'unknown',
+      wireCompatible: 'unknown',
+      status: 'unverified',
       versions: versionResults,
-      reason: `归档历史版本在当前适配器回放失败：${bad.join('；')}`,
+      reason: versionResults.find((item) => item.reason)?.reason ?? '部分归档版本未验证',
     };
   }
-  if (allTrue) {
+  const wireCompatible = !hasWireFalse;
+  const rollbackCompatible = versionResults.every((item) => item.runnable === true);
+  if (rollbackCompatible && wireCompatible) {
     return {
       rollbackCompatible: true,
-      status: 'verified',
+      wireCompatible: true,
+      status: 'compatible',
       versions: versionResults,
+    };
+  }
+  const bad = versionResults
+    .filter((item) => item.wireCompatible === false)
+    .map((item) => `${item.version}(${item.failedScenarios.map((f) => f.scenario).join(',')})`);
+  const unsupported = versionResults.filter((item) => !item.runnable).map((item) => item.version);
+  if (!rollbackCompatible && wireCompatible) {
+    return {
+      rollbackCompatible: false,
+      wireCompatible: true,
+      status: 'unsupported-version',
+      versions: versionResults,
+      reason: `归档版本低于最低支持版本（wire 回放通过）：${unsupported.join('；')}`,
+    };
+  }
+  if (rollbackCompatible && !wireCompatible) {
+    return {
+      rollbackCompatible: true,
+      wireCompatible: false,
+      status: 'wire-incompatible',
+      versions: versionResults,
+      reason: `归档历史版本在当前适配器回放失败（版本仍受支持）：${bad.join('；')}`,
     };
   }
   return {
-    rollbackCompatible: 'unknown',
-    status: 'unverified',
+    rollbackCompatible: false,
+    wireCompatible: false,
+    status: 'incompatible',
     versions: versionResults,
-    reason: versionResults.find((item) => item.reason)?.reason ?? '部分归档版本未验证',
+    reason: `归档历史版本不受支持且在当前适配器回放失败（低于最低支持：${unsupported.join('、')}；回放失败：${bad.join('；')}）`,
   };
 }
 
@@ -890,6 +999,7 @@ export function verifyArchiveRollbackCompatibility({
  *     anomalies?: string[],
  *     recordedAt?: string,
  *     rollbackCompatible?: boolean | 'unknown',
+ *     wireCompatible?: boolean | 'unknown',
  *     evaluation?: Record<string, unknown>,
  *     reviewReason?: string,
  *     rejectSemanticExpectedChange?: boolean,
@@ -907,6 +1017,8 @@ export function verifyArchiveRollbackCompatibility({
  *   timeoutSec?: number,
  *   verifyRollback?: 'auto' | 'replay' | 'skip',
  *   probation?: boolean,
+ *   minSupportedPath?: string,
+ *   minSupported?: Record<string, string>,
  * }} opts
  */
 export function promote({
@@ -928,6 +1040,8 @@ export function promote({
   verifyRollback,
   probation = false,
   preserveScenarios = [],
+  minSupportedPath = MIN_SUPPORTED_PATH,
+  minSupported = undefined,
   /**
    * 写进台账 `entry.scenarios` 的**正式场景**集合（默认 = 全部候选）。
    *
@@ -1140,11 +1254,17 @@ export function promote({
         vitestEntry,
         verifyArchive,
         mode: verifyRollback,
+        minSupportedPath,
+        minSupported,
       });
       const resolvedRollbackCompatible =
         rollbackCheck.rollbackCompatible === true || rollbackCheck.rollbackCompatible === false
           ? rollbackCheck.rollbackCompatible
           : (verdict.rollbackCompatible ?? 'unknown');
+      const resolvedWireCompatible =
+        rollbackCheck.wireCompatible === true || rollbackCheck.wireCompatible === false
+          ? rollbackCheck.wireCompatible
+          : (verdict.wireCompatible ?? 'unknown');
 
       const firstMeta = readScenarioMeta(join(liveRoot, engine, scenarios[0]));
       const resolvedRevision = revision ?? verdict.revision ?? computeCodeRevision(engine);
@@ -1166,6 +1286,7 @@ export function promote({
         anomalies: baseAnomalies,
         revision: resolvedRevision,
         rollbackCompatible: resolvedRollbackCompatible,
+        wireCompatible: resolvedWireCompatible,
         evidenceStatus: 'live',
         certificationState: probation ? 'probation' : 'certified',
       };
@@ -1250,6 +1371,7 @@ export function promote({
         writtenScenarios: [...scenarios],
         certificationUpdated,
         rollbackCompatible: resolvedRollbackCompatible,
+        wireCompatible: resolvedWireCompatible,
         rollbackCheck,
         expectedDiff,
         manifestLine: `  ${engine}: ['${version}'],`,
@@ -2100,6 +2222,7 @@ export function runSelftest() {
     assert(txOk.entry.recordedAt === '2026-11-13T08:00:00.000Z', '晋级条目必须写入真实 recordedAt');
     assert(txOk.entry.revision && 'filesSha256' in txOk.entry.revision, '晋级条目必须写入代码 revision');
     assert(txOk.rollbackCompatible === 'unknown', '未注册 replay 的 demo 引擎回滚兼容度不得伪造 true');
+    assert(txOk.wireCompatible === 'unknown', '未注册 replay 的 demo 引擎 wire 兼容度不得伪造 true');
 
     // 观察期 probation -> 事故阻断转正 -> 零事故转正
     const probDir = join(temp, 'prob-tx');
@@ -2167,8 +2290,8 @@ export function runSelftest() {
     writeFileSync(rbTestFile, '// stub test\n');
     writeFileSync(rbVitest, '// stub vitest\n');
     writeLedger({ version: 1, entries: [] }, rbLedger);
-    writeFixture(rbLive, 'kimi', 'turn', { version: '1.0.0', provenance: 'probe', source: 'recorded' });
-    writeFixture(rbCand, 'kimi', 'turn', { version: '2.0.0', provenance: 'probe', source: 'recorded' });
+    writeFixture(rbLive, 'kimi', 'turn', { version: '2.7.2', provenance: 'probe', source: 'recorded' });
+    writeFixture(rbCand, 'kimi', 'turn', { version: '2.8.0', provenance: 'probe', source: 'recorded' });
 
     const seenEvalEnvs = [];
     const seenStageEnvs = [];
@@ -2201,13 +2324,17 @@ export function runSelftest() {
     });
     assert(seenStageEnvs.length === 1, 'promote 必须先走隔离 staging 重算 expected.json');
     assert(okPromote.rollbackCompatible === true, '归档回放全部通过时 rollbackCompatible 必须为 true');
+    assert(okPromote.wireCompatible === true, '归档回放全部通过时 wireCompatible 必须为 true');
     assert(okPromote.entry.rollbackCompatible === true, '台账条目必须落盘 rollbackCompatible=true');
+    assert(okPromote.entry.wireCompatible === true, '台账条目必须落盘 wireCompatible=true');
+    assert(okPromote.rollbackCheck?.status === 'compatible', 'status 必须为 compatible');
     assert(seenEvalEnvs.length === 1 && seenEvalEnvs[0]?.CS_SNAPSHOT === 'eval', '归档验证必须传 CS_SNAPSHOT=eval');
     assert(typeof seenEvalEnvs[0]?.CS_SNAPSHOT_ROOT === 'string' && seenEvalEnvs[0].CS_SNAPSHOT_ROOT.length > 0, '归档验证必须传 CS_SNAPSHOT_ROOT');
+    assert(seenEvalEnvs[0]?.CS_REPLAY_PROBE_FLOOR === undefined, '版本满足下限时不传 CS_REPLAY_PROBE_FLOOR');
 
-    // 负例：旧归档回放失败 → rollbackCompatible 必须为 false，不能被 verdict.rollbackCompatible=true 掩盖。
-    writeFixture(rbCand, 'kimi', 'turn', { version: '3.0.0', provenance: 'probe', source: 'recorded' });
-    const badPromote = promote({
+    // 组合 2：归档版本满足下限但 wire 回放失败 → rollbackCompatible=true, wireCompatible=false, status='wire-incompatible'
+    writeFixture(rbCand, 'kimi', 'turn', { version: '2.9.0', provenance: 'probe', source: 'recorded' });
+    const wireFailPromote = promote({
       candidateRoot: rbCand,
       liveRoot: rbLive,
       archiveRoot: rbArch,
@@ -2215,19 +2342,89 @@ export function runSelftest() {
       verdict: {
         blocking: [],
         engineVersionSource: 'probe',
-        rollbackCompatible: true,
+        rollbackCompatible: false,
+        wireCompatible: true,
         evaluation: makeEvalForSelftest(rbCand, 'kimi', ['turn']),
       },
       stageExpected: stageStub,
       ledgerPath: rbLedger,
       verifyArchive: ({ version }) =>
-        version === '1.0.0'
-          ? { ok: false, failedScenarios: [{ scenario: 'turn', error: 'legacy v1 wire broken' }] }
+        version === '2.7.2'
+          ? { ok: false, failedScenarios: [{ scenario: 'turn', error: 'legacy wire broken' }] }
           : { ok: true },
     });
-    assert(badPromote.rollbackCompatible === false, '归档任一旧版本失败时 rollbackCompatible 必须为 false');
-    assert(badPromote.entry.rollbackCompatible === false, '台账条目 rollbackCompatible 必须不可被 verdict 覆盖');
-    assert(badPromote.rollbackCheck?.status === 'incompatible', 'rollbackCheck.status 必须为 incompatible');
+    assert(wireFailPromote.rollbackCompatible === true, '版本达标但 wire 失败时 rollbackCompatible 仍为 true');
+    assert(wireFailPromote.wireCompatible === false, 'wire 失败时 wireCompatible 必须为 false');
+    assert(wireFailPromote.entry.wireCompatible === false, '台账条目 wireCompatible 必须不可被 verdict 覆盖');
+    assert(wireFailPromote.rollbackCheck?.status === 'wire-incompatible', 'rollbackCheck.status 必须为 wire-incompatible');
+
+    // 组合 3 & 4：归档 1.5.2 < pi 1.6.0，wire 成功 → (false, true) unsupported-version；wire 失败 → (false, false) incompatible
+    const piLive = join(rbRoot, 'pi-live');
+    const piCand = join(rbRoot, 'pi-cand');
+    const piArch = join(rbRoot, 'pi-arch');
+    const piLedger = join(rbRoot, 'pi-ledger.json');
+    const piTestFile = join(rbRoot, 'pi.replay.test.ts');
+    writeFileSync(piTestFile, '// stub pi test\n');
+    writeLedger({ version: 1, entries: [] }, piLedger);
+    writeFixture(piLive, 'pi', 'turn', { version: '1.5.2', provenance: 'probe', source: 'recorded' });
+    writeFixture(piCand, 'pi', 'turn', { version: '1.6.0', provenance: 'probe', source: 'recorded' });
+    const piEvalEnvs = [];
+    const piUnsupportedPromote = promote({
+      candidateRoot: piCand,
+      liveRoot: piLive,
+      archiveRoot: piArch,
+      engine: 'pi',
+      verdict: {
+        blocking: [],
+        engineVersionSource: 'probe',
+        evaluation: makeEvalForSelftest(piCand, 'pi', ['turn']),
+      },
+      stageExpected: stageStub,
+      ledgerPath: piLedger,
+      testFiles: { pi: piTestFile },
+      vitestEntry: rbVitest,
+      evalSpawnSync: (_cmd, argv, opts) => {
+        piEvalEnvs.push(opts?.env);
+        const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+        if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert(piUnsupportedPromote.rollbackCompatible === false, 'pi 1.5.2 < 1.6.0 时 rollbackCompatible 必须为 false');
+    assert(piUnsupportedPromote.wireCompatible === true, 'pi 1.5.2 回放通过时 wireCompatible 必须为 true');
+    assert(piUnsupportedPromote.rollbackCheck?.status === 'unsupported-version', 'status 必须为 unsupported-version');
+    assert(piEvalEnvs[0]?.CS_REPLAY_PROBE_FLOOR === '1', '低于下限的归档回放必须显式注入 CS_REPLAY_PROBE_FLOOR=1');
+
+    const piBothBad = verifyArchiveRollbackCompatibility({
+      archiveRoot: piArch,
+      engine: 'pi',
+      testFiles: { pi: piTestFile },
+      vitestEntry: rbVitest,
+      evalSpawnSync: (_cmd, argv) => {
+        const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+        if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 0, numFailedTests: 1 }));
+        return { status: 1, stdout: '', stderr: 'pi wire fail' };
+      },
+    });
+    assert(piBothBad.rollbackCompatible === false && piBothBad.wireCompatible === false, '低于下限且回放失败必须双 false');
+    assert(piBothBad.status === 'incompatible', '双 false 状态必须为 incompatible');
+
+    let badWireRejected = false;
+    try {
+      appendLedger(
+        {
+          engine: 'demo',
+          version: '1.0.0',
+          scenarios: ['turn'],
+          evidenceSha256: 'a'.repeat(64),
+          wireCompatible: 'maybe',
+        },
+        piLedger,
+      );
+    } catch (err) {
+      badWireRejected = /wireCompatible/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(badWireRejected, 'assertEntryShape 必须拒绝非法 wireCompatible');
 
     // expectedDiff 门禁：rejectSemanticExpectedChange=true 时 SEMANTIC_CHANGED / NO_BASELINE 均阻断且不改 live；VALUE_ONLY 放行。
     const edCand = join(temp, 'ed-cand');

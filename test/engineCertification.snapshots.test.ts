@@ -38,7 +38,12 @@ import { join, resolve } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { LEDGER_PATH, evidenceSha256, readLedger } from '../scripts/engine-evidence.mjs';
+import {
+  LEDGER_PATH,
+  effectiveWireCompatible,
+  evidenceSha256,
+  readLedger,
+} from '../scripts/engine-evidence.mjs';
 import { buildCoverage } from '../scripts/engine-scenario-coverage.mjs';
 import { engineDefaults } from '../scripts/engine-wire-recorder.mjs';
 import {
@@ -211,6 +216,8 @@ interface CertificationLedgerEntry {
   anomalies?: string[];
   recordedAt?: string | null;
   sanitizerPolicy?: string;
+  rollbackCompatible?: boolean | 'unknown';
+  wireCompatible?: boolean | 'unknown';
 }
 
 const LEDGER_EVIDENCE_FILES = ['wire.jsonl', 'expected.json', 'snapshot.json'] as const;
@@ -697,6 +704,23 @@ describe('引擎版本认证清单与录制证据', () => {
   it('台账：omp@18.14.0 必须显式 anomalies', () => {
     expect(ledgerAnomalyProblems(LEDGER.entries), '台账 anomaly 校验失败').toEqual([]);
   });
+
+  it('台账：rollbackCompatible / wireCompatible 合法三态校验，历史缺省视为 unknown', () => {
+    const validStates = new Set<unknown>([true, false, 'unknown']);
+    for (const entry of LEDGER.entries as CertificationLedgerEntry[]) {
+      if (entry.rollbackCompatible !== undefined) {
+        expect(validStates.has(entry.rollbackCompatible)).toBe(true);
+      }
+      if (entry.wireCompatible !== undefined) {
+        expect(validStates.has(entry.wireCompatible)).toBe(true);
+      }
+      const effWire = effectiveWireCompatible(entry);
+      expect(validStates.has(effWire)).toBe(true);
+      if (entry.wireCompatible === undefined) {
+        expect(effWire).toBe('unknown');
+      }
+    }
+  });
 });
 
 /**
@@ -963,5 +987,23 @@ describe('认证台账校验器（合成证据，防止空台账让断言空转�
       anomalies: ['approval-options-tokenized'],
     });
     expect(ledgerAnomalyProblems([acknowledged])).toEqual([]);
+  });
+
+  it('readLedger 拒绝非法 wireCompatible，历史条目缺省按 unknown 解释且不报错', () => {
+    const ledgerPath = join(synthRoot, 'wire-compat-ledger.json');
+    writeScenario('dsh', 'basic-turn');
+    const legacyEntry = entryFor('dsh', '0.2.2-rc.1', ['basic-turn']);
+    writeFileSync(ledgerPath, JSON.stringify({ version: 1, entries: [legacyEntry] }, null, 2));
+    const parsedLegacy = readLedger(ledgerPath);
+    expect(effectiveWireCompatible(parsedLegacy.entries[0])).toBe('unknown');
+
+    writeFileSync(
+      ledgerPath,
+      JSON.stringify({
+        version: 1,
+        entries: [{ ...legacyEntry, wireCompatible: 'maybe' }],
+      }),
+    );
+    expect(() => readLedger(ledgerPath)).toThrow(/wireCompatible/);
   });
 });

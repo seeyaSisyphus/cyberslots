@@ -33,6 +33,7 @@
     "packTarget.test.ts",
     "lockGuard.test.ts",
     "engineCertification.snapshots.test.ts",
+    "engineMinSupported.guard.test.ts",
     // 认证覆盖守恒：每个引擎要么有 recorded 证据、要么在缺口清单里写明理由（防静默遗漏）。
     "engineCertificationCoverage.test.ts",
     // 场景覆盖守恒：基线之外的 recorded 场景必须在缺口清单里登记 kind+reason（防死夹具腐烂）。
