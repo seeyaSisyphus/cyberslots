@@ -91,8 +91,8 @@ export class McpLoopback {
 
   /** 懒启动 HTTP 出口（幂等、可重试）。
    *
-   *  审计修正 ①：listen 失败必须清 http 状态 —— 旧实现把失败的 server 留在
-   *  `this.http` 上，之后每次 ensure() 都早退，「重试」实际是永久不可用
+   *  审计修正 ①：listen / endpoint 落盘失败必须清 http 状态 —— 旧实现把失败的
+   *  server 留在 `this.http` 上，之后每次 ensure() 都早退，「重试」实际是永久不可用
    *  （本次运行内该域工具全挂）。
    *  审计修正 ②：close 在途时到达的 ensure 先等 close 收尾再重新 listen，
    *  不与「正在关监听」重叠。 */
@@ -296,11 +296,17 @@ export class McpLoopback {
       log.warn(this.cfg.scope, 'mcp loopback server error', {}, err);
     });
     const address = server.address();
-    this.http = server;
-    this.httpPort = typeof address === 'object' && address ? address.port : 0;
+    const httpPort = typeof address === 'object' && address ? address.port : 0;
     // 端点落盘：MCP 脚本每次调用现读（spec 创建早于 HTTP 拉起的竞态解）。
     // 裸写被截断会让 JSON.parse 失败且本函数不会重写 → 本次运行内工具永久不可用，故原子写。
-    writeJsonAtomicSync(this.endpointFile(), { port: this.httpPort });
+    try {
+      writeJsonAtomicSync(this.endpointFile(), { port: httpPort });
+    } catch (err) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      throw err;
+    }
+    this.http = server;
+    this.httpPort = httpPort;
     log.info(this.cfg.scope, 'mcp loopback listening', { port: this.httpPort });
   }
 

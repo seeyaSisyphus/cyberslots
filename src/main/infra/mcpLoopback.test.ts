@@ -7,7 +7,7 @@
  *  · args 双重编码容错（字符串形态能解则解）；
  *  · /call body 上限按域取：browser/computer 64KB 超限拒绝；vision 32MB 接受
  *    约 1MB 的 dataUrl 图片（旧实现三域共用 64KB → 真实截图全被拒）；
- *  · listen 失败后清 http 状态，下一次 ensure 可重试成功（审计 ①）；
+ *  · listen / endpoint 落盘失败后清 http 状态，下一次 ensure 可重试成功（审计 ①）；
  *  · close 与 ensure 并发不丢 endpoint（close 收尾绝不删新 listener 的 endpoint）；
  *  · close 关端口 + 删 endpoint.json（幂等）；close 后 ensure 可重新拉起；
  *  · forgetSession 只删本会话 claude 配置与 codex manifest（全局单份文件绝不动）；
@@ -18,7 +18,7 @@
  * 不依赖 electron：目录由用例传入临时目录，logger 走 mock。
  */
 
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { request as httpRequest } from 'node:http';
 import { createConnection, Server as NetServer } from 'node:net';
@@ -263,6 +263,31 @@ describe('生命周期（ensure / close）', () => {
     expect(loop.port).toBeGreaterThan(0);
     const health = await call(loop.port, { method: 'GET', path: '/health' });
     expect(health.status).toBe(200);
+  });
+
+  it('endpoint 写失败回滚 listener：下一次 ensure 重写陈旧端口并恢复真实调用', async () => {
+    const loop = makeLoop();
+    const endpoint = join(dir, 'endpoint.json');
+    mkdirSync(endpoint);
+
+    await expect(loop.ensure()).rejects.toThrow();
+    expect(loop.port).toBe(0);
+
+    rmSync(endpoint, { recursive: true, force: true });
+    writeFileSync(endpoint, JSON.stringify({ port: 1 }));
+    await loop.ensure();
+
+    expect(loop.port).toBeGreaterThan(0);
+    expect(JSON.parse(readFileSync(endpoint, 'utf8'))).toEqual({ port: loop.port });
+    const health = await call(loop.port, { method: 'GET', path: '/health' });
+    expect(health.status).toBe(200);
+    const response = await call(loop.port, {
+      token: tokenOf(loop),
+      client: 'mcp-stdio pid=1',
+      body: JSON.stringify({ sessionId: 's1', name: 'agent_status', args: {} }),
+    });
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.body)).toEqual({ content: [{ type: 'text', text: 'ok' }] });
   });
 
   it('listening 后的 server error 走持久监听留痕（不会变成 unhandled error）', async () => {
