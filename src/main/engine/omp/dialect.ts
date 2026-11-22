@@ -21,7 +21,7 @@ export const OMP_FRAME_CATALOG = defineDialectCatalog({
     session_settled: 'reconciles late settled state',
     auto_compaction_start: 'opens auto compaction card',
     auto_compaction_end: 'settles auto compaction card and refreshes usage',
-    extension_ui_request: 'handles approval, ask, single-value prompt, notify, and cancel RPCs',
+    extension_ui_request: 'handles approval, ask, HTML form, single-value prompt, notify, and cancel RPCs',
     host_tool_call: 'invokes registered host MCP tool via bridge',
     host_tool_cancel: 'cancels in-flight host MCP tool call',
     host_uri_request: 'rejects unsupported host URI resource request',
@@ -80,6 +80,7 @@ export const OMP_UI_REQUEST_CATALOG = defineDialectCatalog({
   handled: {
     select: 'routes approval prompts or single-select option prompts',
     ask: 'starts multi-step rich ask question flow',
+    form: 'renders one HTML <form> as a multi-step field flow (omp 19.1.0+ ask tool)',
     confirm: 'prompts binary confirmation',
     input: 'prompts single-line/free-form text input',
     editor: 'prompts editor text input',

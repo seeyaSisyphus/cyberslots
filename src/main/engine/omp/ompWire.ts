@@ -33,6 +33,7 @@ import {
 import type { AskQuestion, GenericQuestion } from './askForm';
 import { approvalBucket } from './approvalMode';
 import type { HostMcpServerSpec } from './hostToolsBridge';
+import type { OmpFormField } from './ompHtmlForm';
 import type { OmpFrame, OmpTransportFactory } from './rpcTransport';
 
 import {
@@ -143,12 +144,38 @@ export interface PendingApproval {
 
 /** 富 `ask` 帧的整单流程（逐问出卡，收齐后一次性 `answers[]`）。 */
 export interface AskFlow {
+  kind: 'ask';
   /** 引擎侧整单 request id（应答用它，不是逐问卡的 requestId）。 */
   uiId: string;
   questions: AskQuestion[];
   /** 已出到第几问。 */
   step: number;
 }
+
+/**
+ * `omp 19.1.0` HTML `<form>` 提问帧的整单流程（逐字段出卡，收齐后一次性 `{data}`）。
+ *
+ * 与 `AskFlow` 共用 `QuestionFlowController`：`questions` 承载字段列表，
+ * `answerPermission` 按 `kind` 分流到 `answerFormStep`。
+ */
+export interface OmpFormFlow {
+  kind: 'form';
+  uiId: string;
+  questions: OmpFormField[];
+  step: number;
+  /** 无法在卡面渲染的块数（`<img>`/`<svg>`），出卡时提示用户。 */
+  droppedBlocks: number;
+  /** 无 `name` 被跳过的控件数（引擎不会为它们生成提交键）。 */
+  droppedControls: number;
+  /**
+   * `<input type=hidden>` 的 `[name, value]`：引擎自己的提交语义是「hidden 值先铺底」，
+   * 回包时必须一并带上（否则模型拿到的 `data` 少键，与终端内渲染的表单不等价）。
+   */
+  hidden: Array<[string, string]>;
+}
+
+/** 控制面登记的所有「逐问/逐字段」流程。 */
+export type OmpFlow = AskFlow | OmpFormFlow;
 
 /** 单值帧（select/confirm/input/editor）的挂起项。 */
 export interface PendingSingle {

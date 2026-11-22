@@ -612,6 +612,221 @@ describe('OmpAdapter 提问', () => {
   });
 });
 
+// ---------------------------------------------------------------- HTML form（omp 19.1.0+）
+
+/**
+ * `omp 19.1.0` 起 RPC 宿主无条件提供 `ui.formDialog`，`ask` 工具改发整张 HTML `<form>`。
+ * 帧样本是 19.1.0 真机原文（`ask` 工具实际产出的表单），逐字节保真。
+ *
+ * 钉住的契约：
+ *   · `method:"form"` 必须被识别（历史行为是 `unknown` → 立即 `cancelled` → 提问被取消）；
+ *   · 表单按字段降维成逐问卡，收齐后**一次整单** `{data:{name:value}}`；
+ *   · 提交值语义与引擎一致：单选 → 字符串，复选组 → 数组，文本 → 文本；
+ *   · 必填字段**不给 skip**（引擎对 required 硬校验，空值会让整卡失败）；
+ *   · 未渲染块（img/svg）计数并在正文提示，不静默吞掉。
+ */
+describe('OmpAdapter HTML form（19.1.0 起 ask 工具）', () => {
+  /** 真机样本：`question` 场景。 */
+  const SINGLE_CHOICE_HTML = `<form>
+  <fieldset>
+    <legend>Which code review mode do you prefer?</legend>
+    <label><input type="radio" name="mode" value="strict" checked> Strict: every issue must be fixed</label>
+    <label><input type="radio" name="mode" value="balanced"> Balanced: block only critical issues</label>
+    <label><input type="radio" name="mode" value="suggestions"> Suggestions only: no blocking</label>
+  </fieldset>
+</form>`;
+
+  /** 真机样本：`question-multi` 场景。 */
+  const MULTI_CHOICE_HTML = `<form>
+  <fieldset>
+    <legend>Which color do you prefer?</legend>
+    <label><input type="radio" name="color" value="red" checked> red</label>
+    <label><input type="radio" name="color" value="blue"> blue</label>
+  </fieldset>
+  <fieldset>
+    <legend>Which size do you prefer?</legend>
+    <label><input type="radio" name="size" value="small" checked> small</label>
+    <label><input type="radio" name="size" value="large"> large</label>
+  </fieldset>
+</form>`;
+
+  /** 真机样本：`question-free-text` 场景。 */
+  const FREE_TEXT_HTML = `<form>
+  <label>What is the most recent thing you have been working on? <input type="text" name="recent_work" placeholder="Type your answer here"></label>
+</form>`;
+
+  it('单选表单 → 一张卡（题干取 legend、optionId 是提交值），作答后回一次 data', async () => {
+    const { adapter, as, events, transport } = await makeAdapter();
+    as.handleFrame({ type: 'extension_ui_request', id: 'form-1', method: 'form', html: SINGLE_CHOICE_HTML });
+    const cards = uiRequests(events);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ requestId: 'form-1#0', isQuestion: true, allowFreeText: true });
+    expect(cards[0]!.title).toBe('Which code review mode do you prefer?');
+    expect(cards[0]!.options.map((option) => option.optionId)).toEqual([
+      'strict',
+      'balanced',
+      'suggestions',
+      'skip',
+    ]);
+
+    adapter.answerPermission('form-1#0', 'balanced');
+    expect(uiResponses(transport)).toEqual([
+      { type: 'extension_ui_response', id: 'form-1', data: { mode: 'balanced' } },
+    ]);
+  });
+
+  it('两字段表单 → 逐问出卡（(n/N) + canBack），收齐后一次 data', async () => {
+    const { adapter, as, events, transport } = await makeAdapter();
+    as.handleFrame({ type: 'extension_ui_request', id: 'form-2', method: 'form', html: MULTI_CHOICE_HTML });
+    const first = uiRequests(events);
+    expect(first).toHaveLength(1);
+    expect(first[0]!.title).toBe('(1/2) Which color do you prefer?');
+    expect(first[0]!.canBack).toBeUndefined();
+
+    adapter.answerPermission('form-2#0', 'blue');
+    expect(uiResponses(transport)).toHaveLength(0);
+
+    const second = uiRequests(events)[1]!;
+    expect(second).toMatchObject({ requestId: 'form-2#1', canBack: true });
+    expect(second.title).toBe('(2/2) Which size do you prefer?');
+
+    adapter.answerPermission('form-2#1', 'large');
+    expect(uiResponses(transport)).toEqual([
+      { type: 'extension_ui_response', id: 'form-2', data: { color: 'blue', size: 'large' } },
+    ]);
+  });
+
+  it('文本字段 → 无选项卡 + allowFreeText，作答进 data 且 permission.resolved 带 note', async () => {
+    const { adapter, as, events, transport } = await makeAdapter();
+    as.handleFrame({ type: 'extension_ui_request', id: 'form-3', method: 'form', html: FREE_TEXT_HTML });
+    const cards = uiRequests(events);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.title).toBe('What is the most recent thing you have been working on?');
+    expect(cards[0]!.allowFreeText).toBe(true);
+    expect(cards[0]!.options.map((option) => option.optionId)).toEqual(['skip']);
+    expect(cards[0]!.body).toContain('Type your answer here');
+
+    adapter.answerPermission('form-3#0', undefined, 'WIRE_FREE_TEXT_ANSWER');
+    expect(uiResponses(transport)).toEqual([
+      { type: 'extension_ui_response', id: 'form-3', data: { recent_work: 'WIRE_FREE_TEXT_ANSWER' } },
+    ]);
+    expect(resolved(events).find((item) => item.requestId === 'form-3#0')).toMatchObject({
+      note: 'WIRE_FREE_TEXT_ANSWER',
+    });
+  });
+
+  it('复选组 → multiSelect 卡，提交值按数组回包', async () => {
+    const { adapter, as, events, transport } = await makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'form-4',
+      method: 'form',
+      html: `<form><fieldset><legend>Pick</legend>
+        <label><input type="checkbox" name="f" value="a" checked> A</label>
+        <label><input type="checkbox" name="f" value="b"> B</label>
+      </fieldset></form>`,
+    });
+    expect(uiRequests(events)[0]!.multiSelect).toBe(true);
+    adapter.answerPermission('form-4#0', ['a', 'b']);
+    expect(uiResponses(transport)).toEqual([
+      { type: 'extension_ui_response', id: 'form-4', data: { f: ['a', 'b'] } },
+    ]);
+  });
+
+  it('必填字段不给 skip（引擎 required 是硬校验，空值会让整卡失败）', async () => {
+    const { as, events } = await makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'form-5',
+      method: 'form',
+      html: `<form><label>Days <input type="number" name="ttl" min="1" required></label></form>`,
+    });
+    const card = uiRequests(events)[0]!;
+    expect(card.options.map((option) => option.optionId)).toEqual([]);
+    expect(card.allowFreeText).toBe(true);
+  });
+
+  it('回上一题：__back__ → 同 id 重出前一题卡，改答后以新值回包', async () => {
+    const { adapter, as, events, transport } = await makeAdapter();
+    as.handleFrame({ type: 'extension_ui_request', id: 'form-6', method: 'form', html: MULTI_CHOICE_HTML });
+    adapter.answerPermission('form-6#0', 'red');
+    expect(uiRequests(events)[1]!.requestId).toBe('form-6#1');
+    adapter.answerPermission('form-6#1', '__back__');
+    const again = uiRequests(events)[2]!;
+    expect(again.requestId).toBe('form-6#0');
+    adapter.answerPermission('form-6#0', 'blue');
+    adapter.answerPermission('form-6#1', 'small');
+    expect(uiResponses(transport)).toEqual([
+      { type: 'extension_ui_response', id: 'form-6', data: { color: 'blue', size: 'small' } },
+    ]);
+  });
+
+  it('UI 关闭卡面 → 整单 cancelled（不递交半张表单）', async () => {
+    const { adapter, as, events, transport } = await makeAdapter();
+    as.handleFrame({ type: 'extension_ui_request', id: 'form-7', method: 'form', html: MULTI_CHOICE_HTML });
+    expect(uiRequests(events)).toHaveLength(1);
+    adapter.answerPermission('form-7#0');
+    expect(uiResponses(transport)).toEqual([{ type: 'extension_ui_response', id: 'form-7', cancelled: true }]);
+  });
+
+  it('无人值守：按引擎预选值直接回 data（不出卡）', async () => {
+    const { as, events, transport } = await makeAdapter({ unattended: true });
+    as.handleFrame({ type: 'extension_ui_request', id: 'form-8', method: 'form', html: SINGLE_CHOICE_HTML });
+    expect(uiRequests(events)).toHaveLength(0);
+    expect(uiResponses(transport)).toEqual([
+      { type: 'extension_ui_response', id: 'form-8', data: { mode: 'strict' } },
+    ]);
+  });
+
+  it('无字段表单 → 显式取消（不静默悬挂）', async () => {
+    const { as, transport } = await makeAdapter();
+    as.handleFrame({ type: 'extension_ui_request', id: 'form-9', method: 'form', html: '<form></form>' });
+    expect(uiResponses(transport)).toEqual([{ type: 'extension_ui_response', id: 'form-9', cancelled: true }]);
+  });
+
+  it('hidden 输入并入提交数据；无名控件被跳过且如实提示（引擎不会为其生成键）', async () => {
+    const { adapter, as, events, transport } = await makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'form-11',
+      method: 'form',
+      html: `<form><input type="hidden" name="trace" value="abc">
+        <fieldset><legend>Mode</legend>
+          <label><input type="radio" name="mode" value="a"> A</label>
+          <label><input type="radio" name="mode" value="b" checked> B</label>
+        </fieldset>
+        <label>Loose <input type="text"></label></form>`,
+    });
+    // 无名控件不出卡（作答无处提交），但整单不能因此被取消。
+    const cards = uiRequests(events);
+    expect(cards.map((card) => card.requestId)).toEqual(['form-11#0']);
+    expect(cards[0]!.body).toMatch(/未命名控件|unnamed control/i);
+    adapter.answerPermission('form-11#0', 'a');
+    expect(uiResponses(transport)).toEqual([
+      {
+        type: 'extension_ui_response',
+        id: 'form-11',
+        // hidden 先铺底、字段覆盖同名键、无名控件不落键（上游 requestRpcFormDialog 同口径）。
+        data: { trace: 'abc', mode: 'a' },
+      },
+    ]);
+  });
+
+  it('未渲染块（img/svg）在正文提示，不静默吞掉', async () => {
+    const { as, events } = await makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'form-10',
+      method: 'form',
+      html: `<form><p>before</p><img src="https://example.test/a.png" alt="diagram">
+        <svg><title>t</title></svg><label><input type="text" name="q"></label></form>`,
+    });
+    const card = uiRequests(events)[0]!;
+    expect(card.body).toContain('before');
+    expect(card.body).toMatch(/图片|image/i);
+  });
+});
+
 // ---------------------------------------------------------------- 宿主工具
 
 describe('OmpAdapter 宿主工具桥', () => {

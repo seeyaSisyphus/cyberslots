@@ -973,12 +973,12 @@ export const ENGINE_CAPABILITIES = {
     askUserForm: N(
       'test/conformance/capability.anchors.test.ts',
       'omp.askUserForm：rpc-ui ask 富帧出 permission.request 提问卡',
-      '`--mode rpc-ui` 下 `set_ask_dialog{enabled:true}` 为 `ui.askDialog` 开启整单富帧 `extension_ui_request{method:"ask",questions[]}`（raw/25/ask-hosttools）；但 `omp 18.22+` 的 HTML `<form>` `ask` 工具因 RPC 无 `ui.formDialog`，会落入逐字段回退 `{method:"select",options:[...,"Other (type your own)"]}` + `input`/`editor`；审批是同传输的另一形态 `{method:"select",options:["Approve","Deny"]}`（raw/25/approval），靠选项集合精确分流。',
+      '`--mode rpc-ui` 下 `set_ask_dialog{enabled:true}` 为 `ui.askDialog` 开启整单富帧 `extension_ui_request{method:"ask",questions[]}`（raw/25/ask-hosttools）。**`omp 19.1.0` 起 RPC 宿主无条件提供 `ui.formDialog`**，`ask` 工具因此改发整张 HTML `<form>`（`{method:"form",html}`，无 opt-in）：适配器按字段降维成逐问卡并一次性回 `{data:{字段:提交值}}`（`ompHtmlForm` 解析，口径对齐上游 `html-form/parse.ts`）。19.1.0 之前仍可能是逐字段回退 `{method:"select",options:[...,"Other (type your own)"]}` + `input`/`editor`（RPC 无 formDialog 时）。审批是同传输的另一形态 `{method:"select",options:["Approve","Deny"]}`（raw/25/approval），靠选项集合精确分流。',
     ),
     askUserFreeText: N(
       'test/snapshot/omp.replay.test.ts',
-      'question-choice-free-text：真实回退 select 自由文本两步接力并完成回合',
-      '富帧 `ask` 直接写入 `customInput`；回退 `select`（含 `Other (type your own)`）走两步接力：先回 `Other` 选项再自动回填紧随的 `input`/`editor` 帧（不出第二张卡），绝不把自由文本塞进 `select.value`；原生 `input`/`editor` 直接以 `note` 回 `value`。',
+      'question-choice-free-text：原生提问自由文本端到端作答并完成回合',
+      '富帧 `ask` 直接写入 `customInput`；`method:"form"`（19.1.0+）把自由文本作为该字段的提交值（单选=字符串、复选组=数组），宿主自备"Other"位（只有引擎 `other` 为真时才可给，凭空多给会让引擎 `parseFormChoice` 抛错）；回退 `select`（含 `Other (type your own)`）走两步接力：先回 `Other` 选项再自动回填紧随的 `input`/`editor` 帧（不出第二张卡），绝不把自由文本塞进 `select.value`；原生 `input`/`editor` 直接以 `note` 回 `value`。',
     ),
     planStream: N(
       'test/conformance/capability.anchors.test.ts',

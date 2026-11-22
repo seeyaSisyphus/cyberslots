@@ -30,6 +30,7 @@ import {
   WireRecorder,
   createIsolationPlan,
   defaultPathTokens,
+  formHtmlSkeleton,
   sanitizeForWire,
 } from './sanitizer.mjs';
 import {
@@ -600,6 +601,54 @@ export async function runSelftest(options = {}) {
       );
       mustNotContain(JSON.stringify(recorder.lines), 'SECRET', 'approval wire');
       mustNotContain(JSON.stringify(recorder.lines), '/home/user', 'approval wire');
+    });
+
+    await check('OMP HTML form 保真：表单骨架入 wire（字段/选项值/预选位可回放），题干与自然语言属性占位', async () => {
+      const html = [
+        '<form>',
+        '  <fieldset>',
+        '    <legend>SECRET legend</legend>',
+        '    <label><input type="radio" name="mode" value="strict" checked> SECRET option</label>',
+        '    <label><input type="radio" name="mode" value="balanced"> SECRET option 2</label>',
+        '  </fieldset>',
+        '  <label>SECRET label <input type="number" name="ttl" value="30" min="1" required></label>',
+        '  <img src="https://example.test/a.png" alt="SECRET alt">',
+        '  <svg><title>SECRET svg</title></svg>',
+        '</form>',
+      ].join('\n');
+      const sanitized = sanitizeForWire(
+        { type: 'extension_ui_request', id: 'ui-form', method: 'form', html },
+        { pathTokens },
+      );
+      mustNotContain(sanitized.html, 'SECRET', 'form wire');
+      mustNotContain(sanitized.html, 'example.test', 'form wire');
+      // 结构必须留在夹具里，否则回放只剩一张空表单（提问证据退化成"取消"）。
+      for (const needle of [
+        '<form>',
+        '</form>',
+        '<fieldset>',
+        '</fieldset>',
+        '<legend>',
+        'name="mode"',
+        'type="radio"',
+        'value="strict"',
+        'checked',
+        'name="ttl"',
+        'required',
+        '<img>',
+      ]) {
+        assert(sanitized.html.includes(needle), `form 骨架丢失了结构片段 ${needle}`);
+      }
+      // `<svg>` 内是任意 XML：整棵子树丢弃，避免把图示正文当结构落盘。
+      assert(!sanitized.html.includes('<svg>'), 'form 骨架不得保留 svg 子树');
+      // 同一输入恒等（夹具稳定，不因重录抖动）。
+      assert(
+        formHtmlSkeleton(html) === formHtmlSkeleton(html),
+        'form 骨架必须确定性（同输入同输出）',
+      );
+      // 非 form 帧里的同名 `html` 键照旧走通用脱敏，不开后门。
+      const plain = sanitizeForWire({ html: 'SECRET free html' }, { pathTokens });
+      assert(plain.html.startsWith('<text:length='), '非 form 帧的 html 键必须照旧占位');
     });
 
     await check('OMP pending response 纳入 drain（dispose 后迟到 response 也先记完）', async () => {

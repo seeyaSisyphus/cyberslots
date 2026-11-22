@@ -518,6 +518,148 @@ function sanitizeString(value, key, options, flags) {
 }
 
 /**
+ * `extension_ui_request{method:"form"}` 的 HTML 表单骨架：**结构保真、正文脱敏**。
+ *
+ * 为什么不整段占位：`omp 19.1.0` 起 `ask` 工具改发整张 HTML `<form>`，回放要能重新
+ * 解析出同样的字段（名字/类型/选项值/预选位/必填），否则夹具退化成"一张空表单"，
+ * 提问场景的回放证据就没了（适配器只会回 cancelled）。
+ *
+ * 口径：
+ *   · 标签只保留表单语义白名单（其余标签整对丢弃，正文仍会按文本占位）；
+ *   · 属性只保留结构白名单，值必须过 token 正则，否则 `<text:length=N>`；
+ *   · 文本节点一律 `<text:length=N>`（题干/选项文案/占位提示都属自然语言）；
+ *   · `<script>`/`<style>`/`<template>`/`<svg>` 整棵子树跳过（`<svg>` 内是任意 XML）。
+ */
+const FORM_SKELETON_TAGS = new Set([
+  'form',
+  'fieldset',
+  'legend',
+  'label',
+  'input',
+  'select',
+  'option',
+  'textarea',
+  'p',
+  'ul',
+  'ol',
+  'li',
+  'pre',
+  'table',
+  'thead',
+  'tbody',
+  'tfoot',
+  'tr',
+  'td',
+  'th',
+  'br',
+  'img',
+  'svg',
+]);
+
+const FORM_SKELETON_ATTRS = new Set([
+  'type',
+  'name',
+  'value',
+  'checked',
+  'selected',
+  'required',
+  'multiple',
+  'disabled',
+  'rows',
+  'min',
+  'max',
+  'minlength',
+  'maxlength',
+  'for',
+]);
+
+const FORM_SKELETON_SKIP_SUBTREE = new Set(['script', 'style', 'template', 'svg']);
+
+const FORM_SKELETON_ATTR_RE = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+
+function formSkeletonAttrs(source) {
+  const kept = new Map();
+  if (!source) return '';
+  FORM_SKELETON_ATTR_RE.lastIndex = 0;
+  let match;
+  while ((match = FORM_SKELETON_ATTR_RE.exec(source)) !== null) {
+    const name = String(match[1] ?? '').toLowerCase();
+    if (!name || !FORM_SKELETON_ATTRS.has(name) || kept.has(name)) continue;
+    const raw = match[2] ?? match[3] ?? match[4];
+    if (raw === undefined) {
+      kept.set(name, ` ${name}`);
+      continue;
+    }
+    const value = STRUCTURAL_TOKEN_RE.test(raw) ? raw : `<text:length=${raw.length}>`;
+    kept.set(name, ` ${name}="${value.replace(/"/g, '&quot;')}"`);
+  }
+  return [...kept.keys()]
+    .sort()
+    .map((name) => kept.get(name))
+    .join('');
+}
+
+export function formHtmlSkeleton(html) {
+  if (typeof html !== 'string' || html === '') return html;
+  const pieces = [];
+  const pushText = (text) => {
+    const collapsed = text.replace(/\s+/g, ' ').trim();
+    if (collapsed) pieces.push(`<text:length=${collapsed.length}>`);
+  };
+  let cursor = 0;
+  let skipTag;
+  while (cursor < html.length) {
+    const lt = html.indexOf('<', cursor);
+    if (lt < 0) {
+      if (skipTag === undefined) pushText(html.slice(cursor));
+      break;
+    }
+    if (lt > cursor && skipTag === undefined) pushText(html.slice(cursor, lt));
+    if (html.startsWith('<!--', lt)) {
+      const end = html.indexOf('-->', lt + 4);
+      cursor = end < 0 ? html.length : end + 3;
+      continue;
+    }
+    const gt = html.indexOf('>', lt + 1);
+    if (gt < 0) {
+      if (skipTag === undefined) pushText(html.slice(lt));
+      break;
+    }
+    const inner = html.slice(lt + 1, gt).trim();
+    cursor = gt + 1;
+    if (inner.startsWith('!') || inner.startsWith('?')) continue;
+    const closing = inner.startsWith('/');
+    const body = (closing ? inner.slice(1) : inner).trim();
+    const selfClosing = !closing && body.endsWith('/');
+    const core = (selfClosing ? body.slice(0, -1) : body).trim();
+    const spaceAt = core.search(/[\s/]/);
+    const name = (spaceAt < 0 ? core : core.slice(0, spaceAt)).trim().toLowerCase();
+    if (!/^[a-z][a-z0-9:-]*$/.test(name)) continue;
+    if (skipTag !== undefined) {
+      if (closing && name === skipTag) skipTag = undefined;
+      continue;
+    }
+    if (!closing && FORM_SKELETON_SKIP_SUBTREE.has(name)) {
+      const sameLine = html.indexOf(`</${name}`, cursor - 1);
+      if (sameLine < 0) {
+        skipTag = name;
+        continue;
+      }
+      const closeGt = html.indexOf('>', sameLine);
+      cursor = closeGt < 0 ? html.length : closeGt + 1;
+      continue;
+    }
+    if (!FORM_SKELETON_TAGS.has(name)) continue;
+    if (closing) {
+      pieces.push(`</${name}>`);
+      continue;
+    }
+    pieces.push(`<${name}${formSkeletonAttrs(spaceAt < 0 ? '' : core.slice(spaceAt))}>`);
+  }
+  return pieces.join('');
+}
+
+/**
  * 递归脱敏：返回新值，不修改入参。结构（键/数组长度/块类型）保留；
  * 敏感键传播到整个子树；body 只作用于该键的字符串值，不吞掉子键语义。
  *
@@ -572,8 +714,15 @@ export function sanitizeForWire(value, options = {}, depth = 0, flags = { sensit
       typeof value.type === 'string' && (value.type === 'tool_use' || value.type === 'tool_call');
     const toolFrame = typeof value.type === 'string' && /^session\.tool\./.test(value.type);
     const itemUpdatedFrame = typeof value.type === 'string' && value.type === 'item.updated';
+    // omp 19.1.0+ 的 `method:"form"` 提问帧：`html` 必须结构保真（否则回放退化成空表单），
+    // 正文/自然语言属性由 `formHtmlSkeleton` 占位。
+    const formRequestFrame = value.type === 'extension_ui_request' && value.method === 'form';
     for (const [key, item] of Object.entries(value)) {
       const outKey = pseudoAnswerKeys ? answerKeyPseudonym(key) : key;
+      if (formRequestFrame && normalizeKey(key) === 'html' && typeof item === 'string') {
+        out[outKey] = formHtmlSkeleton(item);
+        continue;
+      }
       if (
         (toolUseBlock || flags.toolName === true) &&
         normalizeKey(key) === 'name' &&

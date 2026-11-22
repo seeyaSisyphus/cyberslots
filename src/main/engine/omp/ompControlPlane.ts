@@ -44,10 +44,18 @@ import { OMP_UI_REQUEST_CATALOG } from './dialect';
 import { extractOmpControlPlaneArgs } from './dialect/wireParse';
 import { OmpHostToolsBridge, type HostMcpServerSpec, type HostToolCallOutcome } from './hostToolsBridge';
 import { ompAudit } from './identity';
+import {
+  isOmpFormArrayChoice,
+  ompFormDefaultData,
+  ompFormFieldValue,
+  parseOmpFormHtml,
+} from './ompHtmlForm';
 import type { OmpFrame, OmpTransport } from './rpcTransport';
 import {
   type AskFlow,
   CONTROL_REQUEST_TIMEOUT_MS,
+  type OmpFlow,
+  type OmpFormFlow,
   type PendingApproval,
   type PendingHostCall,
   type PendingSingle,
@@ -96,7 +104,7 @@ export interface OmpControlPlaneHost {
 
 export class OmpControlPlane {
   private readonly pendingApprovals = new Map<string, PendingApproval>();
-  private readonly questions: QuestionFlowController<AskFlow>;
+  private readonly questions: QuestionFlowController<OmpFlow>;
   private readonly pendingSingles = new Map<string, PendingSingle>();
   /** 回退 select 选了「自定义」触发的两步接力：等待紧随其后的 input/editor 帧自动回填，不再出第二张卡。 */
   private pendingSelectOtherNote:
@@ -110,7 +118,7 @@ export class OmpControlPlane {
   private readonly pendingHostCalls = new Map<string, PendingHostCall>();
 
   constructor(private readonly host: OmpControlPlaneHost) {
-    this.questions = new QuestionFlowController<AskFlow>({
+    this.questions = new QuestionFlowController<OmpFlow>({
       profile: host.questionProfile,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
@@ -180,6 +188,11 @@ export class OmpControlPlane {
       this.onAskRequest(id, frame);
       return;
     }
+    if (method === 'form') {
+      this.pendingSelectOtherNote = undefined;
+      this.onFormRequest(id, frame);
+      return;
+    }
     if (method === 'confirm') {
       this.pendingSelectOtherNote = undefined;
       this.onSingleValueRequest(id, frame);
@@ -220,7 +233,11 @@ export class OmpControlPlane {
     const step = this.questions.pendingStep(requestId);
     if (step) {
       this.host.turnWatchdog.resume();
-      this.answerAskStep(step.flow, step.idx, requestId, optionId, noteText);
+      if (step.flow.kind === 'form') {
+        this.answerFormStep(step.flow, step.idx, requestId, optionId, noteText);
+      } else {
+        this.answerAskStep(step.flow, step.idx, requestId, optionId, noteText);
+      }
       return;
     }
     const single = this.pendingSingles.get(requestId);
@@ -541,7 +558,7 @@ export class OmpControlPlane {
       this.respondUi(id, { answers: questions.map((question) => autoAnswerFor(question)) });
       return;
     }
-    const flow: AskFlow = { uiId: id, questions, step: 0 };
+    const flow: AskFlow = { kind: 'ask', uiId: id, questions, step: 0 };
     this.questions.beginFlow(id, flow);
     this.surfaceAskStep(flow, 0);
   }
@@ -662,6 +679,213 @@ export class OmpControlPlane {
     });
     this.questions.deleteFlow(flow.uiId);
     this.respondUi(flow.uiId, { answers });
+    if (this.host.hasActiveTurn()) this.host.kernel.setStatus('running');
+  }
+
+  // ------------------------------------------------------------------ HTML form（omp 19.1.0+）
+
+  /**
+   * `omp 19.1.0` 起 RPC 宿主无条件提供 `ui.formDialog`，`ask` 工具因此改发整张 HTML
+   * `<form>`（`extension_ui_request{method:"form",html}`），不再走逐字段回退。
+   * 这里把表单**按字段**降维成既有逐问卡：语义（字段名/选项值/必填）与引擎一致，
+   * 只是不再一次性渲染整版式（`<img>`/`<svg>` 无法在卡面渲染，计数后提示）。
+   */
+  private onFormRequest(id: string, frame: OmpFrame): void {
+    const html = str(frame.html);
+    if (!html) {
+      ompAudit('protocol-mismatch', 'form-without-html', frame);
+      this.respondUi(id, { cancelled: true });
+      return;
+    }
+    const parsed = parseOmpFormHtml(html);
+    if (parsed.fields.length === 0) {
+      // 一个可作答字段都没有（模型写了非法表单）：退出提问，由引擎把取消交回模型。
+      ompAudit('parse-error', 'form-without-fields', frame);
+      this.respondUi(id, { cancelled: true });
+      return;
+    }
+    if (parsed.droppedBlocks > 0) {
+      ompAudit('protocol-mismatch', 'form-block-dropped', {
+        requestId: id,
+        dropped: parsed.droppedBlocks,
+      });
+    }
+    if (parsed.droppedControls > 0) {
+      // 无名控件引擎不会提交（`data` 里没有它的键），本端也不出卡：如实记账。
+      ompAudit('protocol-mismatch', 'form-control-unnamed', {
+        requestId: id,
+        dropped: parsed.droppedControls,
+      });
+    }
+    if (this.host.getUnattended()) {
+      log.info('engine.omp', 'unattended: auto-answering HTML form with its defaults', {
+        requestId: id,
+        fields: parsed.fields.length,
+      });
+      this.respondUi(id, { data: ompFormDefaultData(parsed) });
+      return;
+    }
+    const flow: OmpFormFlow = {
+      kind: 'form',
+      uiId: id,
+      questions: parsed.fields,
+      step: 0,
+      droppedBlocks: parsed.droppedBlocks,
+      droppedControls: parsed.droppedControls,
+      hidden: parsed.hidden,
+    };
+    this.questions.beginFlow(id, flow);
+    this.surfaceFormStep(flow, 0);
+  }
+
+  private surfaceFormStep(flow: OmpFormFlow, idx: number): void {
+    const field = flow.questions[idx];
+    if (!field) return;
+    flow.step = idx;
+    const requestId = `${flow.uiId}#${idx}`;
+    const fieldOptions = field.kind === 'choice' ? field.options : [];
+    const options: PermissionOptionView[] = fieldOptions.map((option) => ({
+      optionId: option.value,
+      name: option.label,
+      kind: 'allow_once',
+    }));
+    // 必填项不给「跳过」：引擎对 required 是硬校验（`fieldError` 抛错），
+    // 递上空值会让整张提问卡失败；用户仍可用卡面关闭（= 取消整表单）。
+    // 选项值恰好等于 `skip` 哨兵时不加跳过项（否则真实选项会被当哨兵过滤掉）。
+    if (!field.required && !fieldOptions.some((option) => option.value === SKIP_OPTION_ID)) {
+      options.push({ optionId: SKIP_OPTION_ID, name: L('跳过', 'Skip'), kind: 'reject_once' });
+    }
+    this.questions.openStep(requestId, flow.uiId, flow, idx, {
+      options,
+      multi: field.kind === 'choice' && isOmpFormArrayChoice(field),
+      turnId: this.host.getTurnId(),
+    });
+    const bodyLines: string[] = [];
+    for (const line of field.context) bodyLines.push(line);
+    if (flow.droppedBlocks > 0) {
+      bodyLines.push(
+        L(
+          `（表单含 ${flow.droppedBlocks} 个图片/图示块，客户端未渲染）`,
+          `(${flow.droppedBlocks} image/diagram block(s) in this form are not rendered here)`,
+        ),
+      );
+    }
+    if (flow.droppedControls > 0) {
+      bodyLines.push(
+        L(
+          `（表单含 ${flow.droppedControls} 个未命名控件，引擎不接受其作答，已跳过）`,
+          `(${flow.droppedControls} unnamed control(s) skipped: the engine does not accept answers for them)`,
+        ),
+      );
+    }
+    if (field.kind === 'text') {
+      if (field.placeholder) {
+        bodyLines.push(L(`占位提示：${field.placeholder}`, `Placeholder: ${field.placeholder}`));
+      }
+      if (field.value) bodyLines.push(L(`预填：${field.value}`, `Prefilled: ${field.value}`));
+    }
+    const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
+    this.host.turnWatchdog.pause();
+    this.host.emitQuestionRequest({
+      turnId: this.host.getTurnId(),
+      requestId,
+      ...(field.kind === 'choice' && isOmpFormArrayChoice(field) ? { multiSelect: true } : {}),
+      ...(idx > 0 ? { canBack: true } : {}),
+      allowFreeText: field.kind === 'text' || field.other,
+      title: `${prefix}${field.question}`,
+      ...(bodyLines.length > 0 ? { body: bodyLines.join('\n') } : {}),
+      options,
+    });
+    this.host.kernel.setStatus('awaiting');
+  }
+
+  private answerFormStep(
+    flow: OmpFormFlow,
+    idx: number,
+    requestId: string,
+    optionId: string | string[] | undefined,
+    note: string | undefined,
+  ): void {
+    const noteText = note?.trim() || undefined;
+    if (!this.questions.pendingStep(requestId)) {
+      this.questions.dropStep(requestId);
+      this.questions.settle(requestId, 'cancelled', { skipOptionId: SKIP_OPTION_ID });
+      return;
+    }
+    const raw = Array.isArray(optionId) ? optionId.filter((item) => typeof item === 'string') : optionId;
+    const selectedRaw: string[] = raw === undefined ? [] : Array.isArray(raw) ? raw : [raw];
+
+    if (!noteText && selectedRaw.length === 1 && selectedRaw[0] === ASK_BACK_OPTION_ID) {
+      if (idx > 0) {
+        this.questions.handleBack(requestId, { emitResolved: true });
+        this.surfaceFormStep(flow, idx - 1);
+        return;
+      }
+      const { echo } = this.questions.recordAnswer(requestId, { selected: [] }, 'answered', SKIP_OPTION_ID);
+      this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId, ...(echo ?? {}) });
+      if (flow.questions.length > idx + 1) this.surfaceFormStep(flow, idx + 1);
+      else this.finishFormFlow(flow);
+      return;
+    }
+
+    if (!noteText && selectedRaw.length === 0) {
+      // 卡面被关掉：整张表单按取消回引擎（引擎把取消当「用户没作答」）。
+      this.questions.settle(requestId, 'cancelled', { skipOptionId: SKIP_OPTION_ID });
+      this.questions.dropStep(requestId);
+      this.questions.deleteFlow(flow.uiId);
+      this.respondUi(flow.uiId, { cancelled: true });
+      this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId });
+      this.settleOpenQuestions('cancel');
+      if (this.host.hasActiveTurn()) this.host.kernel.setStatus('running');
+      return;
+    }
+
+    const field = flow.questions[idx];
+    const selected = selectedRaw.filter((id) => id !== SKIP_OPTION_ID);
+    const { echo } = this.questions.recordAnswer(
+      requestId,
+      {
+        selected,
+        ...(noteText === undefined ? {} : { custom: noteText }),
+      },
+      'answered',
+      SKIP_OPTION_ID,
+    );
+    this.host.kernel.applyIntent({
+      kind: 'permission.resolved',
+      requestId,
+      ...(selected.length > 0 ? { optionId: selected.length === 1 ? selected[0] : selected } : {}),
+      ...(noteText === undefined ? {} : { note: noteText }),
+      ...(echo ?? {}),
+    });
+    if (!field) {
+      this.questions.dropStep(requestId);
+      return;
+    }
+    if (idx + 1 < flow.questions.length) {
+      this.surfaceFormStep(flow, idx + 1);
+      return;
+    }
+    this.finishFormFlow(flow);
+  }
+
+  private finishFormFlow(flow: OmpFormFlow): void {
+    // 与引擎同口径（上游 `requestRpcFormDialog` → `data`）：hidden 先铺底，
+    // **无名控件不产生键**，字段值覆盖同名 hidden。
+    const data: Record<string, string | number | string[]> = {};
+    for (const [name, value] of flow.hidden) data[name] = value;
+    for (const [idx, field] of flow.questions.entries()) {
+      if (!field.name) continue;
+      const answer = this.questions.getQuestion(`${flow.uiId}#${idx}`)?.answer;
+      const value = ompFormFieldValue(field, {
+        options: answer === undefined ? [] : [...answer.selected],
+        ...(answer?.custom === undefined ? {} : { note: answer.custom }),
+      });
+      if (value === undefined) continue;
+      data[field.name] = value;
+    }
+    this.questions.deleteFlow(flow.uiId);
+    this.respondUi(flow.uiId, { data });
     if (this.host.hasActiveTurn()) this.host.kernel.setStatus('running');
   }
 
@@ -866,7 +1090,8 @@ export class OmpControlPlane {
     response:
       | { value?: string; cancelled?: boolean }
       | { confirmed?: boolean; cancelled?: boolean }
-      | { answers: Array<{ id: string; selectedOptions: string[]; customInput?: string }> },
+      | { answers: Array<{ id: string; selectedOptions: string[]; customInput?: string }> }
+      | { data: Record<string, string | number | string[]> },
   ): void {
     this.respondUiLike({ type: 'extension_ui_response', id, ...response });
   }

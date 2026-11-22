@@ -488,6 +488,42 @@ async function waitForPermissionAt(
   return eventsOf(harness.driver.events, 'permission.request')[index]!;
 }
 
+/** 一次回合里允许应答的审批上限（防止录制异常时死循环）。 */
+const MAX_REPLAY_APPROVALS = 8;
+
+/**
+ * 等第 n 个审批到达，或回合先收口（返回 undefined）。
+ *
+ * 录制里模型派发 task 的次数不固定（19.1.0 实测同一场景会出现 1 次或 2 次），
+ * 回放侧必须「来一个答一个」才能把回合走完；把次数钉进断言属于契约 598 禁止的
+ * 字面量断言。
+ */
+async function waitForApprovalOrSettled(
+  harness: OmpTestHarness,
+  index: number,
+  isSettled: () => boolean,
+): Promise<{ requestId: string; optionId: string } | undefined> {
+  try {
+    await vi.waitFor(
+      () => {
+        if (isSettled()) return;
+        expect(
+          eventsOf(harness.driver.events, 'permission.request').length,
+          `未等到第 ${index + 1} 个 permission.request`,
+        ).toBeGreaterThan(index);
+      },
+      { timeout: 15_000 },
+    );
+  } catch {
+    return undefined;
+  }
+  if (isSettled()) return undefined;
+  const event = eventsOf(harness.driver.events, 'permission.request')[index];
+  const optionId = event?.options[0]?.optionId;
+  if (event === undefined || optionId === undefined) return undefined;
+  return { requestId: event.requestId, optionId };
+}
+
 async function waitForActivity(harness: OmpTestHarness): Promise<void> {
   await vi.waitFor(() => {
     const active = harness.driver.events.some(
@@ -791,19 +827,30 @@ describe('omp 真实录制回放', () => {
 
     const questionUiId = question.requestId.split('#')[0];
     // 18.18.6 把提问从 `ask`（answers 数组）改成 `select`（单个 value）：
-    // 断言必须按**入站 method** 分流，否则升级当天会把「协议换了形状」误报成适配器坏了。
+    // 19.1.0 起 RPC 宿主无条件提供 `ui.formDialog`，`ask` 工具改发整张 HTML `<form>`
+    // （作答 `{data:{字段:值}}`）。断言必须按**入站 method** 分流，否则升级当天会把
+    // 「协议换了形状」误报成适配器坏了。
     const askFrame = fake.inbound.find(
       (frame) => frame.type === 'extension_ui_request' && frame.method === 'ask',
     );
     const selectFrame = fake.inbound.find(
       (frame) => frame.type === 'extension_ui_request' && frame.method === 'select',
     );
-    expect(askFrame !== undefined || selectFrame !== undefined).toBe(true);
+    const formFrame = fake.inbound.find(
+      (frame) => frame.type === 'extension_ui_request' && frame.method === 'form',
+    );
+    expect(askFrame !== undefined || selectFrame !== undefined || formFrame !== undefined).toBe(true);
     const outboundResponse = fake.outbound.find(
       (frame) => frame.type === 'extension_ui_response' && frame.id === questionUiId,
     );
     expect(outboundResponse).toBeTruthy();
-    if (askFrame !== undefined) {
+    if (formFrame !== undefined) {
+      // form 形态：一次性回 `{data}`，值是所选选项的**提交值**（不是卡面文案）。
+      const data = (outboundResponse as { data?: Record<string, unknown> }).data;
+      expect(data).toBeTruthy();
+      expect(Object.values(data!)).toContain(firstOption);
+      expect((outboundResponse as { answers?: unknown }).answers).toBeUndefined();
+    } else if (askFrame !== undefined) {
       expect(outboundResponse).toMatchObject({
         answers: [{ selectedOptions: [firstOption] }],
       });
@@ -830,7 +877,7 @@ describe('omp 真实录制回放', () => {
     else if (mode !== 'eval') expect(actual, 'question 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(QUESTION_REF)));
   });
 
-  it('question-choice-free-text：真实回退 select 自由文本两步接力并完成回合', async () => {
+  it('question-choice-free-text：原生提问自由文本端到端作答并完成回合', async () => {
     const mode = snapshotMode();
     assertRecordAllowed(mode);
     const env = makeEnv();
@@ -842,9 +889,16 @@ describe('omp 真实录制回放', () => {
     const promptPromise = harness.driver.prompt('replay question-choice-free-text prompt');
     void promptPromise.catch(() => undefined);
     const question = await waitForPermission(harness, true);
+    // 必须**收到帧之后**再判形态：19.1.0 起自由文本走 HTML `<form>`
+    // （"Other" 是宿主自备的自由文本位，不再是一个显式选项）。
+    const formSurface = fake.inbound.some(
+      (frame) => frame.type === 'extension_ui_request' && frame.method === 'form',
+    );
     expect(question.isQuestion).toBe(true);
     expect(question.allowFreeText).toBe(true);
-    expect(question.options.some((o) => o.optionId === 'Other (type your own)')).toBe(true);
+    if (!formSurface) {
+      expect(question.options.some((o) => o.optionId === 'Other (type your own)')).toBe(true);
+    }
     harness.driver.answerPermission(question.requestId, undefined, 'WIRE_FREE_TEXT_ANSWER');
     await promptPromise;
 
@@ -854,9 +908,17 @@ describe('omp 真实录制回放', () => {
     expect(questionRequests).toHaveLength(1);
 
     const uiResponses = fake.outbound.filter((frame) => frame.type === 'extension_ui_response');
-    expect(uiResponses).toHaveLength(2);
-    expect(uiResponses[0]).toMatchObject({ value: 'Other (type your own)' });
-    expect(uiResponses[1]).toMatchObject({ value: 'WIRE_FREE_TEXT_ANSWER' });
+    if (formSurface) {
+      // 单字段表单：一次 `{data}` 把自由文本作为该字段的值提交。
+      expect(uiResponses).toHaveLength(1);
+      expect(JSON.stringify((uiResponses[0] as { data?: unknown }).data)).toContain(
+        'WIRE_FREE_TEXT_ANSWER',
+      );
+    } else {
+      expect(uiResponses).toHaveLength(2);
+      expect(uiResponses[0]).toMatchObject({ value: 'Other (type your own)' });
+      expect(uiResponses[1]).toMatchObject({ value: 'WIRE_FREE_TEXT_ANSWER' });
+    }
     expect(fake.contractViolations).toEqual([]);
     expect(fake.replayErrors).toEqual([]);
     assertPromptCorrespondence(harness, plan);
@@ -1305,16 +1367,44 @@ describe('omp 真实录制回放', () => {
     void promptPromise.catch(() => undefined);
     // 该录制里 task 派发前有一次审批（omp 18.14 的 select 带 session 选项，
     // 适配器按通用单值卡收下，仍走公开 answerPermission）。
-    const approval = await waitForPermission(harness);
-    const firstOption = approval.options[0]?.optionId;
-    expect(firstOption).toBeTruthy();
-    harness.driver.answerPermission(approval.requestId, firstOption);
+    //
+    // 一次回合里模型**可能派发多次 task**（实测 19.1.0 会出现两次，每次一条审批）——
+    // 每张审批都必须应答，否则整局会停在挂起审批上、回合永不收口。所以这里逐条应答
+    // 直到回合收口，而不是把「只有一次审批」钉进断言（契约 598：不钉模型行为字面量）。
+    let promptSettled = false;
+    void promptPromise.then(
+      () => {
+        promptSettled = true;
+      },
+      () => {
+        promptSettled = true;
+      },
+    );
+    const answeredApprovals: Array<{ requestId: string; optionId: string }> = [];
+    for (let index = 0; index < MAX_REPLAY_APPROVALS && !promptSettled; index += 1) {
+      const next = await waitForApprovalOrSettled(harness, index, () => promptSettled);
+      if (next === undefined) break;
+      harness.driver.answerPermission(next.requestId, next.optionId);
+      answeredApprovals.push(next);
+    }
     await promptPromise;
+    expect(answeredApprovals.length, 'subagent 录制里应当至少有一次 task 审批').toBeGreaterThan(0);
 
+    const firstApproval = answeredApprovals[0]!;
+    const firstOption = firstApproval.optionId;
     const outboundResponse = fake.outbound.find(
-      (frame) => frame.type === 'extension_ui_response' && frame.id === approval.requestId,
+      (frame) => frame.type === 'extension_ui_response' && frame.id === firstApproval.requestId,
     );
     expect(outboundResponse).toMatchObject({ value: firstOption });
+    // 每一次被应答的审批都必须真的发出出站回执（不得有一条沉默挂起）。
+    for (const answered of answeredApprovals) {
+      expect(
+        fake.outbound.find(
+          (frame) => frame.type === 'extension_ui_response' && frame.id === answered.requestId,
+        ),
+        `审批 ${answered.requestId} 缺少出站回执`,
+      ).toBeTruthy();
+    }
     // 子代理过程流与终态来自真实 wire（lifecycle started→completed + progress 多帧）。
     expect(
       fake.inbound.filter((frame) => frame.type === 'subagent_progress').length,
@@ -1331,16 +1421,22 @@ describe('omp 真实录制回放', () => {
 
     await settleAndDispose(harness);
     const ends = eventsOf(harness.driver.events, 'turn.ended');
-    expect(ends).toHaveLength(1);
-    expect(ends[0]!.stopReason).toBe('end_turn');
+    // 回合数由「模型派发了几次 task」决定，不是协议不变量：只要求至少收口一次，
+    // 且**最后一次**是正常 end_turn（没有卡在 cancelled/error 上）。
+    expect(ends.length).toBeGreaterThanOrEqual(1);
+    expect(ends[ends.length - 1]!.stopReason).toBe('end_turn');
 
-    const taskCard = harness.driver.messages.find(
+    // 录制里模型可能先派发一次失败的 task 再重试成功（19.1.0 实测两次 task，
+    // 第一条 isError:true）。子代理场景的语义不变量是「至少有一张 task 卡走到 completed」，
+    // 不是「第一张 task 卡一定成功」—— 后者是模型重试行为的字面量。
+    const taskCards = harness.driver.messages.filter(
       (message): message is Extract<UnifiedMessage, { kind: 'tool_call' }> =>
         message.kind === 'tool_call' && message.toolName === 'task',
     );
-    expect(taskCard, '未找到 task 子代理卡').toBeTruthy();
+    expect(taskCards.length, '未找到 task 子代理卡').toBeGreaterThan(0);
+    const taskCard = taskCards.find((card) => card.status === 'completed');
+    expect(taskCard, '未找到走到 completed 的 task 子代理卡').toBeTruthy();
     expect(taskCard!.content?.taskPrompt).toMatch(/^<text:length=\d+>$/);
-    expect(taskCard!.status).toBe('completed');
     expect(taskCard!.content?.subagent?.model).toBeTruthy();
     expect(taskCard!.content?.subagent?.modelSource).toBe('engine');
     const lifecycleAgent = fake.inbound

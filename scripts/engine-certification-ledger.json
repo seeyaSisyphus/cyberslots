@@ -811,7 +811,7 @@
         "filesSha256": "83fc75cafdeb27bf8d45faebd1d82f70cc5245957a86dcdb47e158a635c99aa1"
       },
       "rollbackCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -853,6 +853,42 @@
       "rollbackCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "probation"
+    },
+    {
+      "engine": "omp",
+      "version": "19.1.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "e4856d944213a018228e551f1bfe4cd73741ccb657444c5329b6a8ed86685fe7",
+      "recordedAt": "2026-11-22T02:59:35.088Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Class-C 终审 omp 19.0.1→19.1.0：上游协议产物 diff 为纯加性（$defs +7/-0，属性删除 0、required 删除 0、无类型变化、无搬家），14 场景真实适配器回放 drive=ok 且 unclassifiedFrames 为空。in:rpc:response 新增 $.data.configuredThinkingLevel、$.data.thinkingLevels、$.data.model.compat.uncachedInstructions 等 8 处可选会话状态字段，适配器既有的 config_update / thinking_level_changed 通道照常消费，未接的新字段不影响现有展示；question、question-multi、question-choice-free-text 的 in:rpc:extension_ui_request 由 select 回退帧换成 method:form 帧，是本轮主动适配（新增 ompHtmlForm 解析、逐字段提问卡、一次 {data} 应答），故 form 相关路径新增而 select 相关路径消失，属同一处有意替换；basic-turn、edit、cancel、approval、shell、shell-error、subagent、background、compact、resume、steer 仅有上述 response 可选字段及其子路径新增。 (basic-turn:8, edit:8, question:12, question-multi:13, cancel:8, approval:8, shell:8, shell-error:8, subagent:36, background:8, compact:8, question-choice-free-text:35, resume:8, steer:8)",
+        "accepted-review: Class-C 语义终审 omp 19.0.1→19.1.0：question / question-multi / question-choice-free-text 的 SEMANTIC_CHANGED 来自本轮有意的提问面替换 —— answeredOptionId 由脱敏占位串变成选项真实提交值、Other 由显式第 4 个选项改为卡面自由文本位，卡片数量与种类未减；edit / shell / shell-error / background / subagent 的 messages 条数与 thinking、turn_end 相对顺序变化，由模型本次是否先输出推理块、子代理内部工具步数、是否轮询 wait 进度决定，属契约 598 认定的非不变量时序，逐场景比对无缺卡错位（ask_user / tool_call / subagent / turn_end 均在）；approval、cancel、compact、basic-turn、resume、steer 仅 token 数与脱敏文本长度的 VALUE_ONLY 差异，无可感知外观变化。"
+      ],
+      "revision": {
+        "gitHead": "6379aef1128bdd67fdf8fdb335237945361e75c0",
+        "dirty": true,
+        "filesSha256": "1d99ac042c08ff048420d803a91e5b3cb6d8e4e02fac89a3c2ccb4475e3daca6"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
     }
   ]
 }

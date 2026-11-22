@@ -63,12 +63,30 @@ export const DIFF_NOISE_LABELS = Object.freeze({
 /** codex 的 `item.summary` 是模型可选 reasoning 摘要：只放过该路径及其 `[]` 叶子。 */
 const CODEX_NOISE_PATHS = Object.freeze([/^\$\.params\.item\.summary(?:\[\].*)?$/]);
 
+/**
+ * omp 的推理块元数据族（与 pi 同源的上游实现，字段更全）：`thinking` / `thinkingSignature`
+ * / `summary` / `usage.reasoningTokens`，且出现在**四种**快照形态里 —— 普通消息
+ *（`$.message` / `$.messages[]`）、流式增量（`$.assistantMessageEvent.block`）、子代理事件
+ * 与 wait 进度的镜像（`$.payload.event.*`）。
+ *
+ * 证据：同一 19.1.0 版本连录两遍，`compact` run1 带推理块、run2 不带，结构方差 18；
+ * `subagent` 同样因推理块有无产生 12 处方差。两者都与协议/适配器无关。
+ *
+ * 刻意**不**放过 `$.partialResult.details.{op,jobs[]}` 与 `$.payload.progress.streaming`：
+ * 那是 task/wait 的进度载荷，适配器会消费它出子代理卡，上游真改名必须继续被拦住。
+ */
+const OMP_NOISE_PATHS = Object.freeze([
+  /^\$(?:\.payload\.event)?\.(?:message|messages\[\])\.(?:content\[\]\.(?:thinking|thinkingSignature|summary)|usage\.reasoningTokens)$/,
+  /^\$(?:\.payload\.event)?\.assistantMessageEvent\.(?:block|partial\.content\[\]|partial\.usage)\.(?:thinking|thinkingSignature|summary|reasoningTokens)$/,
+]);
+
+
 /** 构造引擎统一的 wire 结构对比选项（忽略瞬时 http 传输与模型行为可选噪声）。 */
 export function diffOptionsFor(engine) {
   return {
     ignoreChannels: ['http'],
     noiseLabels: DIFF_NOISE_LABELS[engine] ?? [],
-    noisePaths: engine === 'codex' ? CODEX_NOISE_PATHS : [],
+    noisePaths: engine === 'codex' ? CODEX_NOISE_PATHS : engine === 'omp' ? OMP_NOISE_PATHS : [],
   };
 }
 
@@ -1519,6 +1537,42 @@ export function runSelftest() {
       !codexOptions.noiseLabels.some((pattern) => pattern.test('in:proc:item/reasoning/contentDelta')),
       'codex 不得忽略其它 reasoning 帧',
     );
+
+    // 5d) omp 同理：只放过推理块元数据族（四种快照形态），wait/task 进度载荷与正文必须继续阻断。
+    const ompOptions = diffOptionsFor('omp');
+    assert(ompOptions.noisePaths.length === 2, 'omp 必须只提供推理块噪声路径（消息快照 + 流式/镜像两族）');
+    const ompMatches = (path) => ompOptions.noisePaths.some((pattern) => pattern.test(path));
+    for (const path of [
+      '$.message.content[].thinking',
+      '$.message.content[].thinkingSignature',
+      '$.message.content[].summary',
+      '$.message.usage.reasoningTokens',
+      '$.messages[].content[].thinking',
+      '$.messages[].usage.reasoningTokens',
+      '$.assistantMessageEvent.block.thinking',
+      '$.assistantMessageEvent.block.summary',
+      '$.payload.event.message.content[].thinking',
+      '$.payload.event.messages[].content[].thinking',
+      '$.payload.event.message.usage.reasoningTokens',
+      '$.payload.event.assistantMessageEvent.partial.content[].thinking',
+      '$.payload.event.assistantMessageEvent.partial.usage.reasoningTokens',
+    ]) {
+      assert(ompMatches(path), `omp noisePaths 必须命中推理块元数据 ${path}`);
+    }
+    for (const path of [
+      '$.partialResult.details.op',
+      '$.partialResult.details.jobs[]',
+      '$.partialResult.details.jobs[].status',
+      '$.payload.progress.streaming',
+      '$.message.content[].text',
+      '$.message.content[].toolCallId',
+      '$.message.usage.totalTokens',
+      '$.assistantMessageEvent.toolCall.arguments.pty',
+      '$.payload.event.message.content[].text',
+    ]) {
+      assert(!ompMatches(path), `omp noisePaths 不得放过 ${path}（进度载荷/正文/真结构）`);
+    }
+
 
     const stableFrame = {
       channel: 'proc',
