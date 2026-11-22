@@ -2785,6 +2785,17 @@
         "src/shared/xagentStateMachine.ts",
         "src/main/usage/derivedCostRollup.ts"
       ]
+    },
+    "644": {
+      "kind": "process",
+      "verify": [
+        "scripts/engine-doctor.mjs",
+        "scripts/engine-evidence.mjs"
+      ],
+      "owner": [
+        "scripts/engine-doctor.mjs",
+        "scripts/engine-evidence.mjs"
+      ]
     }
   }
 }
