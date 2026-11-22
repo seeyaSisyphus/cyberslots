@@ -8,75 +8,6 @@
     "type": "session.status"
   },
   {
-    "costUsd": 0.02,
-    "size": 200000,
-    "type": "usage.update",
-    "used": 5882
-  },
-  {
-    "status": "in_progress",
-    "title": "<text:length=18>",
-    "toolCallId": "call_00_ET_RAvC9B5CHqMeIWLV567Z0630",
-    "toolKind": "other",
-    "toolName": "<text:length=4>",
-    "turnId": 1,
-    "type": "tool.upsert"
-  },
-  {
-    "content": {
-      "command": "<text:length=18>"
-    },
-    "status": "in_progress",
-    "title": "<text:length=18>",
-    "toolCallId": "call_00_ET_RAvC9B5CHqMeIWLV567Z0630",
-    "toolKind": "execute",
-    "toolName": "bash",
-    "turnId": 1,
-    "type": "tool.upsert"
-  },
-  {
-    "content": {
-      "text": "<text:length=14>"
-    },
-    "status": "completed",
-    "toolCallId": "call_00_ET_RAvC9B5CHqMeIWLV567Z0630",
-    "toolKind": "execute",
-    "toolName": "bash",
-    "turnId": 1,
-    "type": "tool.upsert"
-  },
-  {
-    "content": {
-      "text": "<text:length=14>"
-    },
-    "status": "completed",
-    "toolCallId": "call_00_ET_RAvC9B5CHqMeIWLV567Z0630",
-    "toolKind": "execute",
-    "toolName": "bash",
-    "turnId": 1,
-    "type": "tool.upsert"
-  },
-  {
-    "text": "<text:length=7>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=7>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=1>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=2>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
     "text": "<text:length=1>",
     "turnId": 1,
     "type": "text.delta"
@@ -87,22 +18,22 @@
     "type": "text.delta"
   },
   {
-    "text": "<text:length=2>",
+    "text": "<text:length=4>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=2>",
+    "text": "<text:length=5>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=2>",
+    "text": "<text:length=8>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=3>",
+    "text": "<text:length=4>",
     "turnId": 1,
     "type": "text.delta"
   },
@@ -120,7 +51,116 @@
     "costUsd": 0.02,
     "size": 200000,
     "type": "usage.update",
-    "used": 5914
+    "used": 5905
+  },
+  {
+    "status": "in_progress",
+    "title": "<text:length=18>",
+    "toolCallId": "call_00_ET_KdwCdJkWRcwncmBLho1o1553",
+    "toolKind": "other",
+    "toolName": "<text:length=4>",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "command": "<text:length=18>"
+    },
+    "status": "in_progress",
+    "title": "<text:length=18>",
+    "toolCallId": "call_00_ET_KdwCdJkWRcwncmBLho1o1553",
+    "toolKind": "execute",
+    "toolName": "bash",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "text": "<text:length=14>"
+    },
+    "status": "completed",
+    "toolCallId": "call_00_ET_KdwCdJkWRcwncmBLho1o1553",
+    "toolKind": "execute",
+    "toolName": "bash",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "text": "<text:length=14>"
+    },
+    "status": "completed",
+    "toolCallId": "call_00_ET_KdwCdJkWRcwncmBLho1o1553",
+    "toolKind": "execute",
+    "toolName": "bash",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "text": "<text:length=7>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=7>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=4>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 5938
   },
   {
     "durationMs": 0,
@@ -131,19 +171,19 @@
       "apiCalls": 2,
       "byModel": [
         {
-          "cachedInputTokens": 10496,
+          "cachedInputTokens": 6144,
           "calls": 2,
-          "inputTokens": 11741,
+          "inputTokens": 11781,
           "model": "wb/g:deepseek-flash",
-          "outputTokens": 55
+          "outputTokens": 62
         }
       ],
-      "cachedInputTokens": 10496,
+      "cachedInputTokens": 6144,
       "contextMax": 200000,
-      "contextUsed": 5914,
-      "inputTokens": 11741,
-      "outputTokens": 55,
-      "totalTokens": 11796
+      "contextUsed": 5938,
+      "inputTokens": 11781,
+      "outputTokens": 62,
+      "totalTokens": 11843
     }
   },
   {

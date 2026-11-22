@@ -1,5 +1,5 @@
 /**
- * piProtocol — Pi（`@earendil-works/pi-coding-agent` ≥ 1.4.0）RPC 协议的**纯归一层**。
+ * piProtocol — Pi（`@earendil-works/pi-coding-agent` ≥ 1.6.0）RPC 协议的**纯归一层**。
  *
  * 分层纪律（本目录的存在理由）：
  *   · 本文件只做「wire 帧 → 本端归一形状」的**纯函数**变换，不碰进程、不碰事件总线、

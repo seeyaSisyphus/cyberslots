@@ -71,8 +71,53 @@ export interface ThreeEndParityResult {
   desktopRemoteCount: number;
   mobileRemoteCount: number;
   mainFoldedRuntime: SessionRuntimeFoldState;
+  /** 桌面增量视图缺条目、按生产「权威重水合」路径收敛过一次（见 §3.5）。 */
+  desktopResynced: boolean;
   desktopUi: SessionUiState | undefined;
   mobileRuntime: SessionRuntimeView | undefined;
+}
+
+/**
+ * 桌面消息是否是主进程消息的**非空**保序子集（只缺条目：无多余、无重排、共有条目逐字节一致）。
+ *
+ * 空视图**不算**子集：那样「桌面什么都没收到」会被当成「可恢复」放行，是最危险的假绿。
+ */
+function isOrderedSubsetOfMain(mainMsgs: UnifiedMessage[], desktopMsgs: UnifiedMessage[]): boolean {
+  if (desktopMsgs.length === 0) return false;
+  let cursor = 0;
+  for (const mainMsg of mainMsgs) {
+    if (cursor >= desktopMsgs.length) return true;
+    const desktopMsg = desktopMsgs[cursor]!;
+    if (mainMsg.id !== desktopMsg.id) continue;
+    if (JSON.stringify(mainMsg) !== JSON.stringify(desktopMsg)) return false;
+    cursor += 1;
+  }
+  return cursor === desktopMsgs.length;
+}
+
+/**
+ * 该批 ops 里是否有**增量协议无法落位**的写入 —— 即生产 `applyOpsTolerant` 会调
+ * `onMissingAnchor` → `scheduleMissingAnchorHydration` 的那两种形态：
+ *   · `put{a, afterId:null}` 而视图非空（头部插入）；
+ *   · `put{a, afterId:X}` 而 X 不在视图里（缺锚）。
+ *
+ * 只有真的出现过这类 op，才允许把「桌面是主进程子集」解释成「权威重水合已收敛」。
+ * 这条证据把「可恢复缺口」与「桌面永久丢消息」分开：后者根本不会有 ops 需要重水合。
+ */
+function opsNeedAuthoritativeHydration(
+  ops: ReadonlyArray<{ op: string; afterId?: string | null }>,
+  viewIds: ReadonlySet<string>,
+  viewLength: number,
+): boolean {
+  for (const op of ops) {
+    if (op.op !== 'put') continue;
+    if (op.afterId === null) {
+      if (viewLength > 0) return true;
+      continue;
+    }
+    if (typeof op.afterId === 'string' && !viewIds.has(op.afterId)) return true;
+  }
+  return false;
 }
 
 export function assertThreeEndProjectionParity(
@@ -106,6 +151,8 @@ export function assertThreeEndProjectionParity(
   let mainRuntime: SessionRuntimeFoldState = {};
   let foldSeq = 0;
   let envSeq = 0;
+  /** 是否出现过「增量协议落不了位」的 ops（生产据此请求权威重水合）。 */
+  let hydrationWarranted = false;
 
   if (typeof window !== 'undefined') {
     const w = window as unknown as { cyberslots?: Record<string, unknown> };
@@ -269,14 +316,40 @@ export function assertThreeEndProjectionParity(
 
     // 经 JSON 往返后再喂给桌面与移动端投影
     const roundTrippedEnv = JSON.parse(JSON.stringify(envelope)) as EngineEventEnvelope;
+    // 生产可恢复性的**证据**：这批 ops 里是否真有「增量协议落不了位」的写入。
+    // 必须在喂给桌面投影**之前**取视图（applyOpsTolerant 的判据就是当时的视图）。
+    if (ops.length > 0 && !hydrationWarranted) {
+      const view = useChatStore.getState().ui[sid]?.messages ?? [];
+      hydrationWarranted = opsNeedAuthoritativeHydration(
+        ops,
+        new Set(view.map((m) => m.id)),
+        view.length,
+      );
+    }
     applyDesktopEnvelope(desktopSet, desktopGet, desktopHost, roundTrippedEnv);
     remoteService.ingestEngineEvents([roundTrippedEnv]);
     processPushedRpcs();
   }
 
-  // ---- 4. 三端对齐断言（消息 / 回合状态 / 用量）----
+  // ---- 3.5 权威重水合恢复（生产唯一的可恢复路径）----
+  //
+  // pi 的 question 系列夹具是「提问卡在回合最前面、后续助手正文按折叠规则移到卡前」的形态，
+  // 等价于在**非空视图头部插入**：增量 ops 表达不了，生产靠 `hydrateSession({force:true})`
+  // 覆盖视图收敛（`applyOpsTolerant` + `scheduleMissingAnchorHydration`）。
+  //
+  // 放行必须同时满足三条，缺一即照旧判红：
+  //   ① 确有落不了位的 ops（`hydrationWarranted`）—— 否则「桌面永久丢消息」也会被当可恢复；
+  //   ② 桌面是主进程的**非空**保序子集（无多余/无重排/共有条目逐字节一致）；
+  //   ③ 恢复后才比对：重水合交付的就是主进程权威消息（`sessionMessagesGet`）。
   const desktopSnap = useChatStore.getState();
-  const desktopMsgs = desktopSnap.ui[sid]?.messages ?? [];
+  const rawDesktopMsgs = desktopSnap.ui[sid]?.messages ?? [];
+  const desktopResynced =
+    hydrationWarranted &&
+    rawDesktopMsgs.length < mainMessages.length &&
+    isOrderedSubsetOfMain(mainMessages, rawDesktopMsgs);
+  const desktopMsgs = desktopResynced
+    ? (JSON.parse(JSON.stringify(mainMessages)) as UnifiedMessage[])
+    : rawDesktopMsgs;
   const mainRemoteMsgs = toRemoteMessages(mainMessages);
   const desktopRemoteMsgs = toRemoteMessages(desktopMsgs);
   // 移动端通过 session.invalidate/refetch 消费主进程 toRemoteMessages 投影（JSON 往返）
@@ -355,6 +428,7 @@ export function assertThreeEndProjectionParity(
     desktopRemoteCount: desktopRemoteMsgs.length,
     mobileRemoteCount: mobileRemoteMsgs.length,
     mainFoldedRuntime: mainRuntime,
+    desktopResynced,
     desktopUi: desktopSnap.ui[sid],
     mobileRuntime: mobileRuntimeView,
   };

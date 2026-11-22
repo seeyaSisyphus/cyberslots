@@ -126,7 +126,7 @@ describe('P1.4 事故取证回放与非认证回归', () => {
     const flightRecorder = new FlightRecorder({
       userDataDir: () => userData,
       getRecorder: (sid) => (sid === sessionId ? wireRecorder : undefined),
-      getSessionInfo: () => ({ engine, engineVersion: '1.5.2', cwd }),
+      getSessionInfo: () => ({ engine, engineVersion: '1.6.0', cwd }),
     });
     const monitor = new TurnInvariantMonitor({
       consoleHighlight: false,
@@ -149,7 +149,7 @@ describe('P1.4 事故取证回放与非认证回归', () => {
         permissionMode: 'default',
         turnTimeoutMin: 0,
         createChannel: createPiRuntimeTap(wireRecorder, (opts) => channel.attach(opts)),
-        probeVersion: () => '1.5.2',
+        probeVersion: () => '1.6.0',
         resolveSpawn: (args) => ({ command: 'pi', args }),
       },
       (event: EngineEvent) => monitor.observe(sessionId, engine, event),
@@ -190,7 +190,7 @@ describe('P1.4 事故取证回放与非认证回归', () => {
     const flightRecorder = new FlightRecorder({
       userDataDir: () => userData,
       getRecorder: (sid) => (sid === sessionId ? wireRecorder : undefined),
-      getSessionInfo: () => ({ engine, engineVersion: '1.5.2', cwd }),
+      getSessionInfo: () => ({ engine, engineVersion: '1.6.0', cwd }),
     });
     const off = addProtocolIssueListener((issue, severity) => {
       if (severity !== 'warn' && severity !== 'error') return;
@@ -213,7 +213,7 @@ describe('P1.4 事故取证回放与非认证回归', () => {
           permissionMode: 'default',
           turnTimeoutMin: 0,
           createChannel: createPiRuntimeTap(wireRecorder, (opts) => channel.attach(opts)),
-          probeVersion: () => '1.5.2',
+          probeVersion: () => '1.6.0',
           resolveSpawn: (args) => ({ command: 'pi', args }),
         },
         () => undefined,
@@ -250,7 +250,7 @@ describe('P1.4 事故取证回放与非认证回归', () => {
     const flightRecorder = new FlightRecorder({
       userDataDir: () => userData,
       getRecorder: (sid) => (sid === sessionId ? wireRecorder : undefined),
-      getSessionInfo: () => ({ engine, engineVersion: '1.5.2', cwd }),
+      getSessionInfo: () => ({ engine, engineVersion: '1.6.0', cwd }),
     });
     const monitor = new TurnInvariantMonitor({
       consoleHighlight: false,
@@ -273,7 +273,7 @@ describe('P1.4 事故取证回放与非认证回归', () => {
         permissionMode: 'default',
         turnTimeoutMin: 0,
         createChannel: createPiRuntimeTap(wireRecorder, (opts) => channel.attach(opts)),
-        probeVersion: () => '1.5.2',
+        probeVersion: () => '1.6.0',
         resolveSpawn: (args) => ({ command: 'pi', args }),
       },
       (event: EngineEvent) => monitor.observe(sessionId, engine, event),

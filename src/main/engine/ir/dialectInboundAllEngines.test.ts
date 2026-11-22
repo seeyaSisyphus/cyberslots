@@ -157,7 +157,7 @@ describe('P1.1 / P1.2: 8/8 dialect census, unknown-frame issue, and WireDecoder 
         sessionDir: '/tmp/pi-dialect-test',
         turnTimeoutMin: 0,
         createChannel: (opts) => piChannel.attach(opts),
-        probeVersion: () => '1.4.0',
+        probeVersion: () => '1.6.0',
         resolveSpawn: (args) => ({ command: 'pi', args }),
       },
       () => undefined,

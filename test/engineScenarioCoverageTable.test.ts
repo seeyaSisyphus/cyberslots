@@ -117,9 +117,9 @@ describe('引擎×场景 覆盖总表', () => {
     expect(byEngine.opencode?.covered ?? 0).toBe(0);
     expect(byEngine.opencode?.extra ?? 0).toBeGreaterThan(0);
     expect(byEngine.pi?.covered ?? 0).toBe(0);
-    // pi 已重录六个场景（basic-turn / edit / shell / cancel / steer / resume），全部记
-    // extra（T2 不进基线要求）。
-    expect(byEngine.pi?.extra ?? 0).toBe(6);
+    // pi 已重录 11 个场景（basic-turn / cancel / capability-probe / compact / edit / question /
+    // question-free-text / resume / shell / skill-prompt / steer），全部记 extra（T2 不进基线要求）。
+    expect(byEngine.pi?.extra ?? 0).toBe(11);
     expect(byEngine.pi?.legacy ?? 0).toBe(0);
   });
 

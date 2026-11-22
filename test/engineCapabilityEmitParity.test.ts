@@ -152,9 +152,15 @@ const SNAPSHOT_UNRECORDED_NATIVE_CELLS: PartialEngineMap<Readonly<Partial<Record
     steerAck: 'dsh steer wire snapshot lacks steer.confirmed ack; covered by executable anchor',
   },
   pi: {
-    askUserForm: 'pi 6-scenario wire corpus has no extension_ui question; covered by executable anchor',
-    turnEnvelope: 'pi 6-scenario wire corpus has no async background follow-up turn; covered by executable anchor',
-    thinkingTier: 'pi 6-scenario wire corpus has no set_thinking_level switch; covered by executable anchor',
+    // 1.6.0 的 11 场景语料已真实产出 askUserForm（question / question-free-text 的
+    // extension_ui_request{select|input} → permission.request{isQuestion:true}）与
+    // turnEnvelope（compact 的 background/compact 自发收尾回合），两条陈旧豁免已删除。
+    // thinkingTier 仍缺，且缺的不是「触发不了」而是「观测点不在回合内」：pi 的档位是适配器
+    // 从 `get_state.thinkingLevel` / `get_available_thinking_levels` 推导的 startup
+    // `thinking.update`（`PiAdapter.start()` 里 emitThinking），回放把启动段事件整体切片；
+    // 语料里唯一一次 `out:set_thinking_level` 也发生在启动窗口，且 11 份 wire **一条**
+    // `thinking_level_changed` 入站帧都没有 —— 轮内无档位切换可观测。
+    thinkingTier: 'pi wire corpus has no in-turn set_thinking_level switch (startup-only, sliced by replay); covered by executable anchor',
   },
 };
 

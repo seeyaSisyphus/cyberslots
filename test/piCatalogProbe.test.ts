@@ -2,7 +2,7 @@
  * piCatalogProbe 定向回归 —— 无活会话时的只读模型目录探针。
  *
  * 全部走假通道（零 spawn / 零凭据），钉住四件事：
- *  ① 版本门：低于 1.4.0 直接跳过，不 spawn；
+ *  ① 版本门：低于 1.6.0 直接跳过，不 spawn（新下限含可行动升级文案）；
  *  ② 启动参数：no-session/no-extensions/no-mcp/no-tools/no-approve 与临时 cwd；
  *  ③ 成功：`get_available_models` 归一进进程级 `piCatalog` 缓存；
  *  ④ 失败：短 TTL 冷却 + `force` 绕过，避免设置页每次重开都白起进程。
@@ -33,10 +33,10 @@ afterEach(() => {
   resetPiCatalogProbe();
 });
 
-const okVersion = async (): Promise<string> => '1.4.0';
+const okVersion = async (): Promise<string> => '1.6.0';
 
 describe('warmPiCatalog', () => {
-  it('★ 1.4.0 + 假通道：拉目录 → 归一进 piCatalog 缓存，探针参数无副作用', async () => {
+  it('★ 1.6.0 + 假通道：拉目录 → 归一进 piCatalog 缓存，探针参数无副作用', async () => {
     const channel = new FakePiChannel();
     let spawnArgs: string[] = [];
     const result = await warmPiCatalog({
@@ -69,11 +69,11 @@ describe('warmPiCatalog', () => {
     expect(cached?.models[0]?.contextWindow).toBe(200_000);
   });
 
-  it('★ 版本低于 1.4.0：跳过且不 spawn（版本门在解析/启动之前）', async () => {
+  it('★ 版本低于 1.6.0：跳过且不 spawn（版本门在解析/启动之前）', async () => {
     let spawned = false;
     const result = await warmPiCatalog({
       cwd,
-      probeVersion: async () => '1.3.9',
+      probeVersion: async () => '1.5.2',
       resolveSpawn: () => {
         spawned = true;
         return { command: 'fake-pi', args: [] };
@@ -83,6 +83,10 @@ describe('warmPiCatalog', () => {
     expect(result.ok).toBe(false);
     expect(result.skipped).toBe('version');
     expect(spawned).toBe(false);
+    // 文案必须**可行动**（含升级命令），与适配器版本门同一句话：设置页只显示 error，
+    // 光说「older than 1.6.0」用户不知道下一步做什么。
+    expect(result.error).toMatch(/npm i -g/);
+    expect(result.error).toContain('1.6.0');
     expect(getPiCatalog()).toBeUndefined();
   });
 
@@ -140,7 +144,7 @@ describe('warmPiCatalog', () => {
         timeoutMs: 60,
         probeVersion: async () => {
           versionProbed = true;
-          return '1.4.0';
+          return '1.6.0';
         },
         resolveSpawn: () => ({ command: 'fake-pi', args: [] }),
         createChannel: () => {

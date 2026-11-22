@@ -1225,7 +1225,7 @@ export const ENGINE_CAPABILITIES = {
       '上下文丢失提示由通用 error 卡承载',
     ),
   },
-  // ---------------------------------------------------------------- pi（1.4.0）
+  // ---------------------------------------------------------------- pi（1.6.0）
   // 官方协议事实（`/home/user/ai-agent/engines/pi` @ 58c0b02，docs/rpc*.md +
   // src/modes/rpc/rpc-types.ts）：无权限面、无 plan/todo、无子代理、无后台任务、
   // 无 goal/swarm/tower、无上下文丢失事件、无原生文档 part、无协议级历史注入。
@@ -1352,10 +1352,10 @@ export const ENGINE_CAPABILITIES = {
     thinkingTier: N(
       'test/conformance/capability.anchors.test.ts',
       'pi.thinkingTier：get_available_thinking_levels + thinking_level_changed 归一为 thinking.update',
-      '`get_available_thinking_levels` 返回当前模型支持的档（非 reasoning 模型只有 off；xhigh/max 需 thinkingLevelMap 显式映射）；`thinking_level_changed` 是权威回声。1.4.0 的 `set_thinking_level` 默认 session-only，不写用户全局设置。',
+      '`get_available_thinking_levels` 返回当前模型支持的档（非 reasoning 模型只有 off；xhigh/max 需 thinkingLevelMap 显式映射）；`thinking_level_changed` 是权威回声。`set_thinking_level` 默认 session-only，不写用户全局设置（1.4.0 起如此，1.6.0 未变）。',
     ),
     steerAck: E(
-      'SessionManager.steerInner：pi 不打 steerConfirmable（1.4.0 的 steer 不回声 per-message id；官方在 message_start **之前**就移出队列并发 queue_update，文本匹配必然晚一拍）→ 受理后挂起，在工具终态与下段新输出之间（无输出则 turn_end 前）回显',
+      'SessionManager.steerInner：pi 不打 steerConfirmable（steer 不回声 per-message id，1.6.0 同；官方在 message_start **之前**就移出队列并发 queue_update，文本匹配必然晚一拍）→ 受理后挂起，在工具终态与下段新输出之间（无输出则 turn_end 前）回显',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'pi 负锚点：不产 steer.confirmed（无 per-message id，且官方队列顺序使文本匹配不可用）' },
       { file: 'test/piSteerEcho.test.ts', title: 'pi 降级路径：工具终态后、下段输出前回显，不伪造确认也不重复派发' },
     ),

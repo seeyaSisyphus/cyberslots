@@ -1,0 +1,164 @@
+[
+  {
+    "turnId": 1,
+    "type": "turn.started"
+  },
+  {
+    "status": "running",
+    "type": "session.status"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 5882
+  },
+  {
+    "status": "in_progress",
+    "title": "<text:length=18>",
+    "toolCallId": "call_00_ET_RAvC9B5CHqMeIWLV567Z0630",
+    "toolKind": "other",
+    "toolName": "<text:length=4>",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "command": "<text:length=18>"
+    },
+    "status": "in_progress",
+    "title": "<text:length=18>",
+    "toolCallId": "call_00_ET_RAvC9B5CHqMeIWLV567Z0630",
+    "toolKind": "execute",
+    "toolName": "bash",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "text": "<text:length=14>"
+    },
+    "status": "completed",
+    "toolCallId": "call_00_ET_RAvC9B5CHqMeIWLV567Z0630",
+    "toolKind": "execute",
+    "toolName": "bash",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "text": "<text:length=14>"
+    },
+    "status": "completed",
+    "toolCallId": "call_00_ET_RAvC9B5CHqMeIWLV567Z0630",
+    "toolKind": "execute",
+    "toolName": "bash",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "text": "<text:length=7>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=7>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "Pi 返回的正文与已显示内容不一致，已保留已显示内容（不拼接错字）",
+    "turnId": 1,
+    "type": "system.notice"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 5914
+  },
+  {
+    "durationMs": 0,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 2,
+      "byModel": [
+        {
+          "cachedInputTokens": 10496,
+          "calls": 2,
+          "inputTokens": 11741,
+          "model": "wb/g:deepseek-flash",
+          "outputTokens": 55
+        }
+      ],
+      "cachedInputTokens": 10496,
+      "contextMax": 200000,
+      "contextUsed": 5914,
+      "inputTokens": 11741,
+      "outputTokens": 55,
+      "totalTokens": 11796
+    }
+  },
+  {
+    "status": "idle",
+    "type": "session.status"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 1200
+  },
+  {
+    "detail": "disposed",
+    "status": "closed",
+    "type": "session.status"
+  }
+]

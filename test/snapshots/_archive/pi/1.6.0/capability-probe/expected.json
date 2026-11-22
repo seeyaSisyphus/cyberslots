@@ -1,0 +1,83 @@
+[
+  {
+    "turnId": 1,
+    "type": "turn.started"
+  },
+  {
+    "status": "running",
+    "type": "session.status"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=4>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "Pi 返回的正文与已显示内容不一致，已保留已显示内容（不拼接错字）",
+    "turnId": 1,
+    "type": "system.notice"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 5846
+  },
+  {
+    "durationMs": 0,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 1,
+      "byModel": [
+        {
+          "calls": 1,
+          "inputTokens": 5840,
+          "model": "wb/g:deepseek-flash",
+          "outputTokens": 6
+        }
+      ],
+      "contextMax": 200000,
+      "contextUsed": 5846,
+      "inputTokens": 5840,
+      "outputTokens": 6,
+      "totalTokens": 5846
+    }
+  },
+  {
+    "status": "idle",
+    "type": "session.status"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 1200
+  },
+  {
+    "detail": "disposed",
+    "status": "closed",
+    "type": "session.status"
+  }
+]

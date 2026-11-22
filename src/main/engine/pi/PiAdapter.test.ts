@@ -44,7 +44,7 @@ function makeAdapter(overrides: Partial<PiAdapterOptions> = {}, channel = new Fa
     permissionMode: 'default',
     turnTimeoutMin: 0,
     createChannel: (opts) => channel.attach(opts),
-    probeVersion: () => '1.4.0',
+    probeVersion: () => '1.6.0',
     resolveSpawn: (args) => ({ command: 'pi', args }),
     ...overrides,
   };
@@ -459,7 +459,7 @@ describe('PiAdapter · steer 与扩展 UI', () => {
   it('steer：无在途回合返回 false；在途时按 disposition 受理（不伪造确认）', async () => {
     const h = makeAdapter();
     await h.adapter.start();
-    // 诚实降级：1.4.0 的 steer 不回声 per-message id → 不打 steerConfirmable。
+    // 诚实降级：steer 不回声 per-message id（1.4.0 起，1.6.0 同）→ 不打 steerConfirmable。
     expect((h.adapter as unknown as { steerConfirmable?: boolean }).steerConfirmable).toBeUndefined();
     expect(await h.adapter.steer('later')).toBe(false);
     const done = h.adapter.prompt('hi');

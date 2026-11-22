@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-22 追加（Pi 1.6.0 最低支持与晋级工具 formal/auxiliary 拆分 —— 11 场景真机语料 · 单遍晋级 6 正式 + 5 辅助 · 版本门文案单一真源，详见 [index.md](index.md) 与 [04-features/04-336-pi-engine.md](04-features/04-336-pi-engine.md)）**：用户要求「pi 最低支持抬到 1.6.0；晋级工具把正式场景和辅助探针拆开，一次晋级就能同时守住能力面证据与认证口径」。判据：**功能设计遗漏** —— 版本底线仍停在 1.4.0（全部真机夹具已按 1.6.0 重录，旧版未取证却会被放行）；晋级工具把「写入 live」与「台账正式集」当同一集合（T2 全量晋级会把辅助探针写进 `entry.scenarios`）；版本门文案在适配器与目录探针各一份，设置页看不到升级命令。
+> - **① 版本底线与文案** —— `PI_MIN_VERSION` 1.4.0 → 1.6.0；`piVersionGateMessage()` 成为唯一文案真源（适配器抛错 + 目录探针 `error` 共用，带升级命令）；`resolvePi.spawn.test.ts` 钉住 1.6.0 放行 / 1.5.2 拒绝，8 个测试夹具的 `probeVersion` 同步抬升。
+> - **② 11 场景语料与认证** —— 1.6.0 重录 11 场景（含 compact / question / question-free-text / skill-prompt / capability-probe 新增 expected），1.5.2 全量归档；`ENGINE_CERTIFIED_VERSIONS.pi` 收为 `[]`、`ENGINE_PROBATION_VERSIONS.pi = ['1.6.0']`；live 台账只声明 6 个正式场景，另外 5 个辅助探针留 live 不进认证集；`rollbackCompatible:false` 如实反映 1.5.2 低于新版本门。
+> - **③ 晋级工具拆分** —— `engine-doctor` 新增 `deriveFormalScenarios()`（显式 > live 台账 ∩ 候选 > 全部候选）与 `preservedAuxiliaryScenarios()`（旧版辅助探针留在 live；只有 **live** 台账声明能剥夺保留资格，superseded 不算）；`engine-evidence.promote()` 接 `preserveScenarios` / `ledgerScenarios`，全部候选写 live、台账只写正式集、sha 只覆盖正式集，并校验正式集 ⊆ 候选；报告分列「写入 live」与「台账正式场景」。
+> - **④ 体检与录制可靠性** —— `engine-wire-diff` 新增 `optionalLeafPaths`（pi `thinking`/`thinkingSignature` 只豁免一侧缺席的 string 存在性翻转，类型退化仍 BLOCKING）与 `extension_ui_request:<missing-method>` 哨兵；录制观察器接受 pi 的 `session.meta.patch.engineSessionId` 锚点并复核第二段有效会话 id，防「续接变新建」；`compact` 回放改用 `driver.compact()` 并断言 `background/compact` 终态；pi question 投影钉住权威重水合；能力面豁免删除已覆盖的 `askUserForm` / `turnEnvelope`。
+> - **⑤ 验证** —— 定向 **27 文件 / 535 例全绿**；`engine-doctor` / `engine-evidence` / `engine-candidate-eval` / `engine-wire-diff` 四个 `--selftest` 全过；`npm run typecheck` 四段通过。按契约 417 **未跑全量**。
+> - **行为口诀**：**「版本门只认已取证的唯一下限；一次晋级写全 live，台账只声明正式集；辅助证据不进认证，也绝不许被工具自己归档掉」**。
+>
+> 最后更新：2026-11-22（**Pi 1.6.0 最低支持 + 晋级工具 formal/auxiliary 拆分** —— 11 场景重录、1.5.2 归档、6 正式 + 5 辅助、`--formal-scenarios` / 保留名单 / sha 同口径、版本门文案单一真源、optional-leaf / 缺 method 哨兵、resume 锚点复核、compact 回放语义锚点、question 权威重水合；定向 27 文件 535 例 + 4 selftest + typecheck 四段全绿，待用户实测）
+
 > 🆕 **2026-11-21 追加（XAgent 断点续跑与原代理再派发 —— `agent_resume` / `agent_retask` 七工具 · 重启中断沿用原 taskId/子会话 · 终态保留与父关闭/保留期清理 · 多代用量压缩守恒与快照单调，详见 [index.md](index.md) 与 [04-features/04-353-cross-engine-subagent-mcp.md](04-features/04-353-cross-engine-subagent-mcp.md) §15 · 契约 643）**：用户先问「各个 xagent，能在意外中断后提供让 agent 调用使得断点继续的功能吗」，随后追加「再加一个给原有 agent 继续派发新任务的？」。判据：**新增能力 / 功能设计补齐**，补的是原五工具面缺失的重启续跑与原 Agent 复用入口。
 > - **① `agent_resume`** —— 只接受重启中断且未被取代、父会话未关闭的任务；保留原 `taskId`，优先复用原子会话并沿用原生 `engineSessionId`，丢失时显式 `restarted_with_handover`；重复调用幂等。
 > - **② `agent_retask`** —— 只接受终态源任务，生成新 `taskId` 与新卡，旧结果不改写；源任务标记 `supersededByTaskId` 后禁止 resume，同一子会话已有活动任务时返回 `agent_busy`；复用前等待源 release 并同步模型、思考档、权限。

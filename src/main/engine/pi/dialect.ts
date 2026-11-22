@@ -28,6 +28,11 @@ export const PI_EVENT_CATALOG = defineDialectCatalog({
     summarization_retry_attempt_start: 'feeds turn watchdog during summarization retry attempt',
     summarization_retry_finished: 'feeds turn watchdog after summarization retry completes',
     extension_error: 'audits extension error and surfaces non-blocking notice',
+    // 帧类型级登记（语义分派真值在 `PI_UI_METHOD_CATALOG`）：`PiAdapter` 入站分发先用
+    // `isPiExtensionUIRequest` 把它交给 `decodePiUiInbound`，**不会**进 `decodePiEventInbound`。
+    // 这里仍须登记，因为升级体检的帧普查按「帧类型键」判未分类 —— 缺这一格会让 question
+    // 系列夹具里的该帧永远被判 `unclassifiedFrames`，从而阻断任何一次晋级。
+    extension_ui_request: 'dispatched through PI_UI_METHOD_CATALOG before event decoding',
   },
   ignored: {
     entry_appended: 'custom session entry append telemetry has no adapter card surface',

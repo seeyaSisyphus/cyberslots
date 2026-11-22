@@ -5,7 +5,7 @@
  * 传输与请求关联在 `./PiTransport`，CLI/版本/MCP 注入在 `./resolvePi`。
  * 协议帧类型不泄漏到 `SessionManager`（后者只认 `EngineEvent`）。
  *
- * 回合边界（1.4.0 官方语义，写错会静默提前收尾）：
+ * 回合边界（官方语义自 1.4.0 稳定，写错会静默提前收尾）：
  *   · `prompt` 的 `response` 只表示**被受理**（`data.disposition`：
  *     `started` / `queued` / `handled`），不是回合结束；
  *   · `agent_end` 只是**一次低层 run** 结束 —— 自动重试、溢出恢复、压缩、
@@ -19,9 +19,10 @@
  * 快照（差分后进 inFlight 槽，`message_end` 时清槽，绝不双计）。
  *
  * 无原生面（如实缺席，不做 no-op 冒充）：权限/计划/子代理/后台任务/goal/swarm/
- * tower/上下文丢失事件/原生文档附件/历史注入。模型与思考档切换走 1.4.0 的
- * **会话级** `set_model` / `set_thinking_level`（默认 `persist:false`，不写用户
- * 全局设置；`set_auto_compaction` / `set_auto_retry` 会写全局，**禁止调用**）。
+ * tower/上下文丢失事件/原生文档附件/历史注入。模型与思考档切换走**会话级**
+ * `set_model` / `set_thinking_level`：1.6.0 的 RPC 面直接调 `session.setModel()` /
+ * `session.setThinkingLevel()`，**没有持久化开关**（`dist/modes/rpc/rpc-mode.js` 实证），
+ * 不写用户全局设置；`set_auto_compaction` / `set_auto_retry` 会写全局，**禁止调用**。
  */
 
 import { existsSync, mkdirSync } from 'node:fs';
@@ -948,7 +949,7 @@ export class PiAdapter
 
   /** 引导注入（Pi `steer`）：仅在有在途回合时可用。
    *
-   *  **不伪造 `steer.confirmed`**（契约 446）：1.4.0 的 steer 不回声任何 per-message
+   *  **不伪造 `steer.confirmed`**（契约 446）：1.6.0 的 steer 仍不回声任何 per-message
    *  id，且官方在 `message_start` 之前就先把该文本移出队列并发 `queue_update`
    *  （`core/agent-session.ts` 的 `_handleAgentEvent`）—— 文本匹配永远晚一拍，会把
    *  「已消费」误判成「被丢弃」。故本适配器**不设** `steerConfirmable`：

@@ -40,8 +40,16 @@ const COMMAND_CATALOG_RECORDED_ENGINES = new Set(['opencode', 'omp', 'dsh', 'pi'
  * 场景观察器：三引擎共用的事件断言台账 + 自动作答。
  * 只消费公开 EngineEvent；自动作答只调公开 `answerPermission`，不碰适配器私有态。
  */
-export function createScenarioObserver(scenario) {
+export function createScenarioObserver(scenario, engine) {
   const TERMINAL_BG_STATUSES = new Set(['completed', 'failed', 'canceled', 'lost']);
+  /**
+   * 是否接受 `session.meta.patch.engineSessionId` 作为会话锚点兜底。
+   *
+   * 只有**延迟落盘**引擎需要：pi 的 CLI 到首条消息才创建 `.jsonl`，`start()` 按纪律
+   * 不暴露未落盘的 id，锚点只能从随后那条 `session.meta` 补丁取。无差别放开会让
+   * 其它引擎「`start()` 该回 id 却回归成空串」的故障被这条兜底掩盖，故按引擎白名单。
+   */
+  const allowMetaSessionId = engine === 'pi';
   const report = {
     scenario,
     started: 0,
@@ -149,6 +157,15 @@ export function createScenarioObserver(scenario) {
     }
     if (event?.type === 'session.started' && typeof event.engineSessionId === 'string' && event.engineSessionId) {
       report.engineSessionId = event.engineSessionId;
+    } else if (
+      allowMetaSessionId &&
+      event?.type === 'session.meta' &&
+      typeof event.patch?.engineSessionId === 'string' &&
+      event.patch.engineSessionId
+    ) {
+      // 延迟落盘引擎（pi）在 `.jsonl` 真正建好那一刻只发 `session.meta` 补丁；
+      // 没有这条，resume 录制永远拿不到可续接的 id，白烧一轮 token 才报错。
+      report.engineSessionId = event.patch.engineSessionId;
     }
     switch (event?.type) {
       case 'turn.started': {
@@ -436,6 +453,18 @@ export async function runResumePhases({ engine, args, observer, recorder, makeAd
       );
     }
     await runScenario(second, { ...args, prompt: resumePrompt }, observer);
+    // 第二段收尾后的**有效**会话 id：延迟落盘引擎在 start() 时可能还拿不到 id（续接静默
+    // 退化成新建会话也长这样），随后那条 `session.meta` 才是真相。只信 start() 会漏掉
+    // 「续接变新建」；这里用 runScenario 之后的最新锚点复核一次。
+    const phase2EffectiveId =
+      (typeof secondStarted?.engineSessionId === 'string' && secondStarted.engineSessionId) ||
+      observer.report.engineSessionId;
+    if (phase2EffectiveId !== resumeSessionId) {
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.RECORD_FAILED,
+        `resume: 第二段的有效会话 id 与第一段不一致（${phase2EffectiveId} ≠ ${resumeSessionId}），等于新建会话`,
+      );
+    }
   } finally {
     await second.dispose().catch(() => undefined);
   }

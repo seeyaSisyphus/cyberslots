@@ -42,9 +42,12 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
   claude: ['2.1.322'],
   codex: ['0.171.0'],
   antigravity: [],
-  // pi：首个 T2 引擎认证 —— 1.5.2 有 `pi/basic-turn` 真机录制（probe 版本），
-  // 回放走 `test/piSnapshot.replay.test.ts`（旧 1.4.0 legacy 夹具已被重录取代）。
-  pi: ['1.5.2'],
+  // pi：T2 引擎 —— 1.6.0 在「1.5.2 → 1.6.0」跃迁里录得 11 个真机场景（probe 证据）并晋级
+  // 观察期；正式台账只声明 6 个基础场景（basic-turn / cancel / edit / resume / shell / steer），
+  // capability-probe / compact / question / question-free-text / skill-prompt 是辅助探针与
+  // 能力面证据，留在 live 但不进正式集。1.5.2 已归档 superseded；
+  // 回放走 `test/piSnapshot.replay.test.ts`。
+  pi: [],
   // opencode：2.3.2 经 onSseTap 接缝真机录制 18 个场景（probe 证据，含 todowrite / compact / resume）
   // 后先入观察期（2.3.1「shell 超时转后台 + 后台压缩默认开」+ 2.3.2 补丁，event/session 契约零变化）。
   // 2.3.0 与 2.2.7 已归档（`test/snapshots/_archive/opencode/**`）。
@@ -56,6 +59,7 @@ export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string
   antigravity: ['1.5.13'],
   kimi: ['2.7.0'],
   opencode: ['2.3.2'],
+  pi: ['1.6.0'],
 };
 
 let probationEnabledOverride: boolean | undefined;

@@ -363,7 +363,9 @@ const ENGINE_RUNNERS = {
 
   async pi({ mod, args, recorder, cwd, plan }) {
     process.env.PI_NODE = process.env.PI_NODE ?? process.execPath;
-    const observer = createScenarioObserver(args.scenario);
+    // 传引擎 id：pi 是**延迟落盘**引擎（首条消息才建 .jsonl），observer 需要允许
+    // 用 `session.meta.patch.engineSessionId` 兜底会话锚点，否则 resume 录制必然失败。
+    const observer = createScenarioObserver(args.scenario, 'pi');
     const tapOptions = (options) => ({
       ...options,
       onFrame: (frame) => {

@@ -1,6 +1,6 @@
 /**
  * piMcp — 把 CyberSlots 的 MCP 来源（内置 browser/computer 工具服务 + 用户
- * MCP 注册表）归一成 Pi 的 `mcpServers` 配置形状（1.4.0 `docs/mcp.md`）。
+ * MCP 注册表）归一成 Pi 的 `mcpServers` 配置形状（`docs/mcp.md`，1.6.0 与 1.4.0 同形）。
  *
  * 通道选择（为什么不是配置文件）：Pi 的配置文件只有用户全局 `~/.pi/agent/mcp.json`
  * 与项目 `.pi/mcp.json`（后者需 project trust，且会在用户仓库落文件）。两者都越过

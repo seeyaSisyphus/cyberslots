@@ -34,6 +34,7 @@ import { PiProcessTransport, type PiChannel, type PiTransportOptions } from './P
 import {
   NodeVersionProbeTimeout,
   PI_MIN_VERSION,
+  piVersionGateMessage,
   piCliIdentity,
   piModelViews,
   piSpawnEnv,
@@ -246,7 +247,8 @@ async function probeOnce(
         ok: false,
         models: 0,
         skipped: 'version',
-        error: `Pi CLI ${version} is older than ${PI_MIN_VERSION}`,
+        // 与适配器同一个文案（含升级命令）：设置页只渲染 `error`，光说「older than」不可执行。
+        error: piVersionGateMessage(version),
       };
     }
 

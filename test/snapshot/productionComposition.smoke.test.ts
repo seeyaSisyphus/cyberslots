@@ -935,7 +935,7 @@ vi.mock('node:child_process', async () => {
     spawnSync: (command: string, args: readonly string[] = [], options?: unknown) => {
       const joined = `${command} ${args.join(' ')}`;
       if (args.includes('--version')) {
-        if (/fake-pi\.js/.test(joined)) return { status: 0, stdout: '1.5.2\n', stderr: '', pid: 1, output: [] };
+        if (/fake-pi\.js/.test(joined)) return { status: 0, stdout: '1.6.0\n', stderr: '', pid: 1, output: [] };
         if (/fake-agy\.js/.test(joined)) return { status: 0, stdout: '1.5.8\n', stderr: '', pid: 1, output: [] };
         if (/fake-claude\.js/.test(joined)) return { status: 0, stdout: '2.1.100 (Claude Code)\n', stderr: '', pid: 1, output: [] };
         if (/codex/.test(joined)) return { status: 0, stdout: 'codex-cli 0.145.0\n', stderr: '', pid: 1, output: [] };

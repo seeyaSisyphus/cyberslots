@@ -1,0 +1,19 @@
+{
+  "description": "pi question: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "1.5.2",
+  "protocolGen": "pi.rpc.v1",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "recordedAt": "2026-11-19T06:46:39.379Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
+  "normalizer": "pi.replayEvents",
+  "driverType": "adapter",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  },
+  "modelId": "deepseek/deepseek-flash"
+}

@@ -6,7 +6,7 @@
  *
  * 与 omp 的 `rpcTransport` **刻意不共用**：omp 的传输层硬性要求 v2 协商
  * （`ready` → `negotiate_protocol{2}` → `set_event_filter{delta}` → `rpc_chunk`
- * 分片重组），而 Pi 1.4.0 **没有** `ready` / `negotiate` / `rpc_chunk` ——
+ * 分片重组），而 Pi RPC 面**没有** `ready` / `negotiate` / `rpc_chunk`（1.6.0 同）——
  * 套用会把「没有协商」误判成「引擎起不来」。两条协议只在「LF 切行」这一层相同，
  * 那一层已经提取为共享件 `../stdioLines`，这里直接复用。
  *

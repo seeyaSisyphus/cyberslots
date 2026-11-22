@@ -724,7 +724,8 @@ describe('P1.5 journey 复合场景（能力面裁剪 + 19 条不变量 + 台账
             permissionMode: 'default',
             turnTimeoutMin: 0,
             createChannel: (opts) => ch.attach(opts),
-            probeVersion: () => '1.5.2',
+            // 与 `PI_MIN_VERSION` 同步（≥1.6.0）：否则版本门会把这条 pi journey 挡在 start()。
+            probeVersion: () => '1.6.0',
             resolveSpawn: (args) => ({ command: 'pi', args }),
             ...extra,
           },

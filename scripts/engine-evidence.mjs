@@ -47,6 +47,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..');
 export const LEDGER_PATH = join(HERE, 'engine-certification-ledger.json');
+export const MIN_SUPPORTED_PATH = join(HERE, 'engine-min-supported.json');
 export const DEFAULT_SNAPSHOTS_ROOT = resolve(HERE, '..', 'test', 'snapshots');
 export const DEFAULT_CERTIFICATION_PATH = resolve(HERE, '..', 'src', 'shared', 'engineCertification.ts');
 
@@ -54,7 +55,102 @@ export const DEFAULT_CERTIFICATION_PATH = resolve(HERE, '..', 'src', 'shared', '
 export const EVIDENCE_FILES = ['wire.jsonl', 'expected.json', 'snapshot.json'];
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+const SEMVER_RE = /^\s*v?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\s*$/;
 const EVIDENCE_STATUSES = new Set(['live', 'superseded', 'evicted']);
+
+function parseSemver(raw) {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const m = SEMVER_RE.exec(trimmed);
+  if (!m) return undefined;
+  const prereleaseRaw = m[4] ?? null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3] ?? 0),
+    prerelease: prereleaseRaw ? prereleaseRaw.split('.') : null,
+  };
+}
+
+function comparePrereleaseSegments(a, b) {
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i += 1) {
+    const sa = a[i];
+    const sb = b[i];
+    if (sa === undefined) return -1;
+    if (sb === undefined) return 1;
+    const isNumA = /^\d+$/.test(sa);
+    const isNumB = /^\d+$/.test(sb);
+    if (isNumA && isNumB) {
+      const diff = Number(sa) - Number(sb);
+      if (diff !== 0) return diff;
+    } else if (isNumA !== isNumB) {
+      return isNumA ? -1 : 1;
+    } else if (sa !== sb) {
+      return sa < sb ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (pa && pb) {
+    if (pa.major !== pb.major) return pa.major - pb.major;
+    if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+    if (pa.patch !== pb.patch) return pa.patch - pb.patch;
+    if (!pa.prerelease && !pb.prerelease) return 0;
+    if (!pa.prerelease) return 1;
+    if (!pb.prerelease) return -1;
+    return comparePrereleaseSegments(pa.prerelease, pb.prerelease);
+  }
+  return String(a).localeCompare(String(b));
+}
+
+function normalizeMinSupportedMap(raw, label) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`${label} 必须是 JSON 对象`);
+  }
+  const out = {};
+  for (const [engine, version] of Object.entries(raw)) {
+    if (typeof engine !== 'string' || engine.trim() === '') {
+      throw new Error(`${label} 存在非法引擎名`);
+    }
+    if (typeof version !== 'string' || parseSemver(version) === undefined) {
+      throw new Error(`${label} 的 ${engine} 最低版本不是合法 semver：${String(version)}`);
+    }
+    out[engine] = version.trim();
+  }
+  return out;
+}
+
+/** 读取脚本侧最低支持版本表（单一真源）；缺失或非法格式 fail-closed。 */
+export function readMinSupported(minSupportedPath = MIN_SUPPORTED_PATH) {
+  if (!existsSync(minSupportedPath)) {
+    throw new Error(`缺少最低支持版本配置 ${minSupportedPath}`);
+  }
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(minSupportedPath, 'utf8'));
+  } catch (err) {
+    throw new Error(`最低支持版本配置 ${minSupportedPath} 非法 JSON：${String(err)}`);
+  }
+  return normalizeMinSupportedMap(raw, minSupportedPath);
+}
+
+/** 判定归档版本是否满足产品最低支持版本（无下限返回 true；不可解析 version fail-closed 返回 false）。 */
+export function isVersionRunnable(version, minSupportedVersion) {
+  if (minSupportedVersion === undefined) return true;
+  if (typeof version !== 'string' || parseSemver(version) === undefined) return false;
+  return compareSemver(version, minSupportedVersion) >= 0;
+}
+
+/** 历史台账条目缺少 `wireCompatible` 时按 `'unknown'` 解释（不重写旧条目）。 */
+export function effectiveWireCompatible(entry) {
+  return entry?.wireCompatible ?? 'unknown';
+}
 
 function evidencePath(root, engine, scenario, file) {
   return join(root, engine, scenario, file);
@@ -831,6 +927,18 @@ export function promote({
   timeoutSec,
   verifyRollback,
   probation = false,
+  preserveScenarios = [],
+  /**
+   * 写进台账 `entry.scenarios` 的**正式场景**集合（默认 = 全部候选）。
+   *
+   * 为什么要与候选集合分开：T2 引擎（pi/opencode）的体检默认录「现场全部夹具」，
+   * 里面含 `capability-probe` / `question` 这类**辅助能力面证据**。它们必须写进 live
+   * （否则能力面证据与缺口棘轮当场失守），但**不该**被声明成本版本的正式认证场景 ——
+   * 否则 `test/engineCertification.snapshots.test.ts` 的「辅助探针不进认证集」不变量
+   * 会在一次默认全量晋级后失真，且台账会把探针当正式证据做 SHA/版本断言。
+   * 约束：非空、全是字符串、且必须是候选集合的子集（台账不得声明没写进 live 的场景）。
+   */
+  ledgerScenarios = undefined,
 }) {
   if (verdict === null || typeof verdict !== 'object' || Array.isArray(verdict)) {
     throw new Error('promote 需要 verdict 报告（禁止无 verdict 晋级）');
@@ -841,7 +949,27 @@ export function promote({
   if (verdict.blocking.length > 0) {
     throw new Error(`verdict.blocking 非空（${verdict.blocking.length} 项），拒绝晋级`);
   }
+  if (!Array.isArray(preserveScenarios) || preserveScenarios.some((s) => typeof s !== 'string')) {
+    throw new Error('preserveScenarios 必须是场景名字符串数组（辅助探针保留名单）');
+  }
   const { scenarios, version } = assertCandidate(candidateRoot, engine, verdict);
+  const formalScenarios = (() => {
+    if (ledgerScenarios === undefined) return [...scenarios].sort();
+    if (!Array.isArray(ledgerScenarios) || ledgerScenarios.length === 0) {
+      throw new Error('ledgerScenarios 必须是非空场景名数组（不传则默认取全部候选）');
+    }
+    if (ledgerScenarios.some((s) => typeof s !== 'string' || s === '')) {
+      throw new Error('ledgerScenarios 只能包含非空场景名');
+    }
+    const candidateSet = new Set(scenarios);
+    const outside = ledgerScenarios.filter((s) => !candidateSet.has(s));
+    if (outside.length > 0) {
+      throw new Error(
+        `ledgerScenarios 含候选之外的场景（${outside.join(', ')}）：台账不得声明没写进 live 的正式场景`,
+      );
+    }
+    return [...new Set(ledgerScenarios)].sort();
+  })();
   const candidateMetas = scenarios.map((s) => readScenarioMeta(join(candidateRoot, engine, s)));
   const recordedAt = pickRecordedAt(candidateMetas, null);
   if (recordedAt === null || Number.isNaN(Date.parse(recordedAt))) {
@@ -871,7 +999,9 @@ export function promote({
       }
     }
 
-    const sha = evidenceSha256(engine, scenarios, stagedCandidateRoot);
+    // SHA 只覆盖**台账声明的正式场景**：`test/engineCertification.snapshots.test.ts`
+    // 正是按 `entry.scenarios` 重算 sha 的，按候选全集算会与台账口径分叉。
+    const sha = evidenceSha256(engine, formalScenarios, stagedCandidateRoot);
     if (typeof verdict.evidenceSha256 === 'string' && verdict.evidenceSha256 !== sha) {
       throw new Error(`verdict.evidenceSha256 与候选证据不一致（verdict ${verdict.evidenceSha256}，现场 ${sha}）`);
     }
@@ -942,11 +1072,19 @@ export function promote({
 
     try {
       const archived = [];
+      const preservedLive = [];
+      const preserveSet = new Set(preserveScenarios);
       // 归档必须枚举 live 下全部真实场景，而不是只枚举候选：旧版本里 candidate 之外
       // 的场景若留在 live，会与新版本混住（coverage unregisteredDrift）且证据丢失。
-      // 例外：与本次晋级同版本、又不在候选内的场景是新录的额外证据（capability-probe
-      // 等 extra 辅助夹具），不是旧版残留 —— 留在 live，不归档也不删除；旧版本 extras
-      // 仍按上述规则归档。
+      // 两类例外（都不归档、不删除）：
+      //   1) 与本次晋级同版本、又不在候选内的场景 —— 是新录的额外证据（capability-probe
+      //      等 extra 辅助夹具），不是旧版残留；
+      //   2) 调用方显式声明的 `preserveScenarios` —— **旧版本的辅助探针**。它们不参与
+      //      认证场景集，却承担 native 能力面证据：晋级时把它们一起归档等于「工具自己
+      //      把能力面证据弄丢」，下一次 doctor 算 native 缺口棘轮就会因证据缺失而红
+      //      （agy 1.5.13→1.5.14 实测：capability-probe 被归档后引擎少了 1 格证据）。
+      //      调用方按「coverage=extra ∧ 台账未声明」判定谁属于这一类。
+      // 其余旧版本场景仍按上述规则归档。
       for (const scenario of listEvidenceScenarios(liveRoot, engine)) {
         const liveDir = join(liveRoot, engine, scenario);
         const liveExists = existsSync(liveDir);
@@ -956,7 +1094,10 @@ export function promote({
         }
         const meta = readScenarioMeta(liveDir);
         const oldVersion = meta?.engineVersion ?? 'unknown';
-        if (!promotedSet.has(scenario) && oldVersion === version) continue;
+        if (!promotedSet.has(scenario) && (oldVersion === version || preserveSet.has(scenario))) {
+          if (preserveSet.has(scenario)) preservedLive.push({ scenario, version: oldVersion });
+          continue;
+        }
 
         liveTouched.push({ scenario, liveDir, existed: true });
         const backupLive = join(liveBackupDir, scenario);
@@ -985,7 +1126,7 @@ export function promote({
         cpSync(join(stagedCandidateRoot, engine, scenario), target, { recursive: true });
       }
 
-      const liveSha = evidenceSha256(engine, scenarios, liveRoot);
+      const liveSha = evidenceSha256(engine, formalScenarios, liveRoot);
       if (liveSha !== sha) throw new Error('晋级后重算 sha 与候选不一致（写盘过程被篡改）');
       if (testFailAfterStep === 'live') throw new Error('injected-tx-failure: after-live');
 
@@ -1015,7 +1156,9 @@ export function promote({
       const entry = {
         engine,
         version,
-        scenarios,
+        // 台账只声明**正式**场景；候选里多出来的辅助探针仍已写入 live（上游证据链完整），
+        // 但不进认证集合，也不参与 sha（sha 与 scenarios 必须同集合，认证测试按此重算）。
+        scenarios: formalScenarios,
         evidenceSha256: liveSha,
         recordedAt,
         engineVersionSource: 'probe',
@@ -1101,6 +1244,10 @@ export function promote({
         entry,
         ledger,
         archived,
+        preserved: preservedLive,
+        // 调用方（doctor 报告）据此说明「写了多少 live / 台账声明多少正式」。
+        ledgerScenarios: formalScenarios,
+        writtenScenarios: [...scenarios],
         certificationUpdated,
         rollbackCompatible: resolvedRollbackCompatible,
         rollbackCheck,
@@ -1581,6 +1728,141 @@ export function runSelftest() {
         extraLiveEntries[0].scenarios.join(',') === 'turn',
       'live 台账只允许包含本次候选场景（辅助场景不写台账）',
     );
+
+    // 回归：**旧版本**辅助探针（不参与认证场景集、但承担 native 能力面证据）必须能
+    // 经 preserveScenarios 保留在 live —— 否则一次升级就把能力面证据归档掉，下一次
+    // doctor 的 native 缺口棘轮会因「工具自己弄丢证据」而红（agy 1.5.13→1.5.14 实测）。
+    // 未声明的旧版本场景仍必须归档（保留通道只给辅助夹具，不给旧版正式场景）。
+    const keepDir = join(temp, 'preserve-scope');
+    const keepLive = join(keepDir, 'live');
+    const keepCand = join(keepDir, 'cand');
+    const keepArch = join(keepDir, 'arch');
+    const keepLedger = join(keepDir, 'ledger.json');
+    writeFixture(keepLive, 'demo', 'turn', { version: '1.0.0', provenance: 'probe', source: 'recorded' });
+    writeFixture(keepLive, 'demo', 'probe', { version: '0.9.0', provenance: 'probe', source: 'recorded' });
+    writeFixture(keepCand, 'demo', 'turn', {
+      version: '2.0.0',
+      provenance: 'probe',
+      source: 'recorded',
+      recordedAt: '2026-11-17T08:00:00.000Z',
+    });
+    writeLedger({ version: 1, entries: [{
+      engine: 'demo',
+      version: '1.0.0',
+      scenarios: ['turn'],
+      evidenceSha256: evidenceSha256('demo', ['turn'], keepLive),
+      engineVersionSource: 'probe',
+      evidenceStatus: 'live',
+    }] }, keepLedger);
+
+    const keepPromoted = promote({
+      candidateRoot: keepCand,
+      liveRoot: keepLive,
+      archiveRoot: keepArch,
+      engine: 'demo',
+      verdict: {
+        blocking: [],
+        engineVersionSource: 'probe',
+        evaluation: makeEvalForSelftest(keepCand, 'demo', ['turn']),
+      },
+      stageExpected: stageStub,
+      ledgerPath: keepLedger,
+      preserveScenarios: ['probe'],
+    });
+    assert(
+      existsSync(join(keepLive, 'demo', 'probe', 'wire.jsonl')) &&
+        readFileSync(join(keepLive, 'demo', 'probe', 'snapshot.json'), 'utf8').includes('"0.9.0"'),
+      '声明为 preserveScenarios 的旧版本辅助探针必须原样留在 live（版本保持旧值）',
+    );
+    assert(
+      !existsSync(join(keepArch, 'demo', '0.9.0', 'probe')),
+      '被保留的旧版本辅助探针不得被归档',
+    );
+    assert(
+      existsSync(join(keepArch, 'demo', '1.0.0', 'turn', 'wire.jsonl')),
+      '未声明的旧版本正式场景仍必须归档（保留通道不得变成全景放行）',
+    );
+    assert(
+      keepPromoted.preserved.length === 1 &&
+        keepPromoted.preserved[0].scenario === 'probe' &&
+        keepPromoted.preserved[0].version === '0.9.0' &&
+        !keepPromoted.archived.some((item) => item.scenario === 'probe'),
+      'preserved 返回值必须如实记录被保留的辅助探针，且不得混进 archived',
+    );
+
+    // 正式/全量拆分：候选里的辅助探针**写进 live**，但**不进台账正式集**与 sha。
+    // 这是 T2 引擎（pi/opencode）一次默认全量晋级就能守住「辅助探针不冒充认证场景」的关键；
+    // 反例（ledgerScenarios 越界）必须当场拒绝，不能让台账声明没写进 live 的场景。
+    const splitDir = join(temp, 'formal-split');
+    const splitLive = join(splitDir, 'live');
+    const splitCand = join(splitDir, 'cand');
+    const splitLedger = join(splitDir, 'ledger.json');
+    writeFixture(splitCand, 'demo', 'turn', {
+      version: '3.0.0',
+      provenance: 'probe',
+      source: 'recorded',
+      recordedAt: '2026-11-18T08:00:00.000Z',
+    });
+    writeFixture(splitCand, 'demo', 'probe', {
+      version: '3.0.0',
+      provenance: 'probe',
+      source: 'recorded',
+      recordedAt: '2026-11-18T08:00:01.000Z',
+    });
+    // `readLedger` 对「文件缺失」是 fail-closed（不当成空台账），先落一份空台账。
+    writeLedger({ version: 1, entries: [] }, splitLedger);
+    const splitResult = promote({
+      candidateRoot: splitCand,
+      liveRoot: splitLive,
+      archiveRoot: join(splitDir, 'arch'),
+      engine: 'demo',
+      verdict: {
+        blocking: [],
+        engineVersionSource: 'probe',
+        evaluation: makeEvalForSelftest(splitCand, 'demo', ['turn', 'probe']),
+      },
+      stageExpected: stageStub,
+      ledgerPath: splitLedger,
+      ledgerScenarios: ['turn'],
+    });
+    assert(
+      existsSync(join(splitLive, 'demo', 'probe', 'wire.jsonl')),
+      '辅助探针必须仍写入 live（能力面证据不能因台账拆分而丢失）',
+    );
+    assert(
+      splitResult.entry.scenarios.join(',') === 'turn',
+      '台账只允许声明正式场景（辅助探针不得混入 entry.scenarios）',
+    );
+    assert(
+      splitResult.entry.evidenceSha256 === evidenceSha256('demo', ['turn'], splitLive),
+      'sha 必须与台账声明的正式集合同口径（认证测试按 entry.scenarios 重算）',
+    );
+    const splitWrite = readLedger(splitLedger).entries.find((entry) => entry.engine === 'demo');
+    assert(splitWrite?.scenarios.join(',') === 'turn', '落盘台账条目同样只含正式场景');
+    assert(
+      splitResult.writtenScenarios.join(',') === 'probe,turn' && splitResult.ledgerScenarios.join(',') === 'turn',
+      '返回值必须能区分「写入 live 的全集」与「台账声明的正式集」',
+    );
+    let splitRejected = false;
+    try {
+      promote({
+        candidateRoot: splitCand,
+        liveRoot: join(splitDir, 'live2'),
+        archiveRoot: join(splitDir, 'arch2'),
+        engine: 'demo',
+        verdict: {
+          blocking: [],
+          engineVersionSource: 'probe',
+          evaluation: makeEvalForSelftest(splitCand, 'demo', ['turn', 'probe']),
+        },
+        stageExpected: stageStub,
+        ledgerPath: join(splitDir, 'ledger2.json'),
+        ledgerScenarios: ['turn', 'not-in-candidate'],
+      });
+    } catch (err) {
+      splitRejected = /候选之外/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(splitRejected, 'ledgerScenarios 含候选之外的场景必须被拒绝（台账不得声明未写入 live 的场景）');
 
     // 幂等：同一批再 append 不新增条目。
     const ledgerBefore = readLedger(ledgerPath);

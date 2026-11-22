@@ -74,6 +74,13 @@ describe('P1.6 三端运行时投影 JSON 往返一致性（主进程 ≡ 桌面
         expect(res.desktopUsage).toEqual(res.mainUsage);
         expect(res.mobileUsage).toEqual(res.mainUsage);
         expect(res.desktopRemoteCount).toBe(res.mainRemoteCount);
+        // 权威重水合必须**显式**发生：只在 `applyOpsTolerant` 落不了位时（pi 的提问卡先于
+        // 助手正文 = 非空视图头部插入）。任何其它场景突然需要重水合 → 立刻红，逼人审新增
+        // 的 op 形态，而不是让恢复静默兜底。反过来，这里也把「本该恢复却永不自愈」的
+        // 缺口钉住：名单内场景若不再需要恢复（说明折叠/op 语义变了）同样会红。
+        expect(res.desktopResynced, `${engine}/${scenario} 的权威重水合期望与实际不符`).toBe(
+          engine === 'pi' && (scenario === 'question' || scenario === 'question-free-text'),
+        );
       });
     }
   }

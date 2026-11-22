@@ -19,7 +19,9 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
+  PI_MIN_VERSION,
   PI_NPM_PACKAGE,
+  assertPiProtocolVersion,
   findPiOnPath,
   nodeVersionSupported,
   parsePiShimEntry,
@@ -237,6 +239,23 @@ describe('resolvePi · Node 版本门与入口类型', () => {
     expect(nodeVersionSupported('22.19.0')).toBe(true);
     expect(nodeVersionSupported('v24.20.0')).toBe(true);
     expect(nodeVersionSupported('bogus')).toBe(false);
+  });
+
+  /**
+   * 支持下限的回归锚点（用户决策：pi 最低支持 1.6.0）。
+   *
+   * 为什么必须钉：`assertPiProtocolVersion` 只在 `PiAdapter.start()` 里守门，一旦有人
+   * 把下限改回 1.4/1.5，产品就会用**未取证**的旧版本跑真实会话（当前全部真机夹具与
+   * 观察期认证都是 1.6.0）。反向也钉：下限那一版必须放行，否则升级后连自己都起不来。
+   */
+  it('★ assertPiProtocolVersion：1.6.0 是下限（1.5.2 拒绝并给升级指引；未知版本放行）', () => {
+    expect(PI_MIN_VERSION).toBe('1.6.0');
+    expect(() => assertPiProtocolVersion('1.6.0')).not.toThrow();
+    expect(() => assertPiProtocolVersion('1.6.1')).not.toThrow();
+    expect(() => assertPiProtocolVersion('1.5.2')).toThrow(/1\.6\.0/);
+    expect(() => assertPiProtocolVersion('1.4.0')).toThrow(/升级|Upgrade/);
+    // 探针失败（undefined）不等于版本旧：放行，由后续协议帧暴露问题。
+    expect(() => assertPiProtocolVersion(undefined)).not.toThrow();
   });
 
   it('★ 显式路径指向目录：给可行动错误（不是 spawn EISDIR）', () => {

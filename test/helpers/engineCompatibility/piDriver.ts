@@ -8,7 +8,7 @@
  *   · 入站帧仍走适配器真实的 `onFrame` 入口（`FakePiChannel.emit`），不是绕过它直发事件；
  *   · 事件交给共享驱动：真实 `foldMessages` → `ChangeTracker` → `toRemoteMessages`。
  *
- * 帧形状取自 `src/main/engine/pi/fixtures/fakeChannel.ts` 与 1.4.0 官方 wire
+ * 帧形状取自 `src/main/engine/pi/fixtures/fakeChannel.ts` 与官方 wire（1.4.0 起未变）
  * （`message_update{assistantMessageEvent:{type:'text_delta'}}`、
  * `tool_execution_start/end`、唯一回合静止边界 `agent_settled`）。
  */
@@ -87,7 +87,7 @@ export class PiTestDriver extends EngineTestDriver {
       // 看门狗在测试里没有意义，关闭避免长定时器。
       turnTimeoutMin: 0,
       createChannel: (transport) => channel.attach(transport),
-      probeVersion: () => '1.5.2',
+      probeVersion: () => '1.6.0',
       resolveSpawn: (args) => ({ command: 'pi', args }),
     };
     const adapter = new PiAdapter(adapterOptions, source.emit);

@@ -46,6 +46,7 @@ import {
   LEDGER_PATH,
   computeCodeRevision,
   evidenceSha256,
+  listEvidenceScenarios,
   promote as promoteEvidence,
   readLedger,
 } from './engine-evidence.mjs';
@@ -192,6 +193,66 @@ export function scenariosFor(engine) {
   );
 }
 
+/**
+ * 晋级时「必须留在 live」的辅助场景（纯函数，doctor 与自检共用）。
+ *
+ * 规则：live 里存在、不在本次候选、不是 live 台账声明的正式场景、且在覆盖表里是
+ * `extra`（能力面证据而非 G2 矩阵格）。
+ *
+ * 为什么 `declaredInLiveLedger` 只收 **live** 条目：superseded 条目是历史证据记录，
+ * 它声明过的辅助探针早已不是正式场景；若把它也算作「已声明」，工具会在下一次晋级时
+ * 把这些场景从保留名单里剔除并归档出 live —— 自己弄丢能力面证据，下轮体检的
+ * native 缺口棘轮随即报红。
+ */
+export function preservedAuxiliaryScenarios({
+  candidateNames,
+  declaredInLiveLedger,
+  liveScenarios,
+  auxiliary,
+}) {
+  return liveScenarios.filter(
+    (scenario) =>
+      !candidateNames.has(scenario) && !declaredInLiveLedger.has(scenario) && auxiliary.has(scenario),
+  );
+}
+
+/** 某引擎 **live** 台账条目正式声明的场景集合（superseded / evicted 不计）。 */
+export function liveLedgerScenarios(engine, ledgerPath = LEDGER_PATH) {
+  const set = new Set();
+  if (!existsSync(ledgerPath)) return set;
+  for (const entry of readLedger(ledgerPath).entries ?? []) {
+    if (entry.engine !== engine) continue;
+    if ((entry.evidenceStatus ?? 'live') !== 'live') continue;
+    for (const scenario of Array.isArray(entry.scenarios) ? entry.scenarios : []) set.add(scenario);
+  }
+  return set;
+}
+
+
+/**
+ * 推导「写进台账的正式场景集合」（纯函数，doctor 与自检共用）。
+ *
+ * 与候选集合（写进 live 的全部录制）分开的原因：T2 引擎的体检默认录现场全部夹具，
+ * 里面含 `capability-probe` / `question` 这类**辅助能力面证据**。它们必须在 live 里，
+ * 但不该被声明成本版本的正式认证场景（否则「辅助探针不进认证集」不变量在一次默认
+ * 全量晋级后失真，sha 口径也会与认证测试分叉）。
+ *
+ * 优先级：
+ *   ① 显式 `--formal-scenarios`（调用方明确指定）；
+ *   ② 现有 **live** 台账声明过的场景 ∩ 候选（沿用上一次的正式集，升级不改变口径）；
+ *   ③ 都没有 → 全部候选（首次晋级与老行为一致）。
+ * 结果永远 ⊆ 候选；交集为空时退回候选（避免把一次正常晋级卡死）。
+ */
+export function deriveFormalScenarios({ candidateNames, liveLedgerScenarios, explicit }) {
+  const candidates = [...candidateNames];
+  if (Array.isArray(explicit) && explicit.length > 0) return [...new Set(explicit)];
+  if (liveLedgerScenarios !== undefined && liveLedgerScenarios.size > 0) {
+    const kept = candidates.filter((scenario) => liveLedgerScenarios.has(scenario)).sort();
+    if (kept.length > 0) return kept;
+  }
+  return [...candidates].sort();
+}
+
 /** 重复录制上限：再多也只是烧 token，方差地板 n<=5 足够暴露时序/文案抖动。 */
 export const MAX_REPEAT = 5;
 /** 单场景瞬态失败（上游 5xx/流断开）的自动重试上限；与 --repeat（方差测量）语义不同。 */
@@ -280,6 +341,12 @@ export function parseArgs(argv) {
     else if (flag === '--stage-expected-diff') args.stageExpectedDiff = true;
     else if (flag === '--strict-auto') args.strictAuto = true;
     else if (flag === '--promote') args.promote = true;
+    else if (flag === '--formal-scenarios') {
+      args.formalScenarios = argv[++i]
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean);
+    }
     else if (flag === '--status') args.status = true;
     else if (flag === '--accept-structural-change') {
       const value = argv[++i];
@@ -366,6 +433,9 @@ export function parseArgs(argv) {
     args.evaluate = true;
   }
   if (args.write && !args.promote) throw new Error('--write 只能与 --promote 一起使用');
+  if (args.formalScenarios !== undefined && !args.promote) {
+    throw new Error('--formal-scenarios 只能与 --promote 一起使用（它决定台账声明的正式场景集）');
+  }
   if (args.acceptStructuralChange !== undefined && !args.promote) {
     throw new Error('--accept-structural-change 只能与 --promote 一起使用（它记录晋级时对结构变化的审阅理由）');
   }
@@ -1053,6 +1123,42 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
       };
     });
     const manifestLine = `  ${engine}: ['${version}'],`;
+    // 辅助探针保留名单：live 里存在、但**不在本次候选**、且既不是 coverage 的正式覆盖格
+    // （status=extra）又没有被**live** 台账条目正式声明的场景 —— capability-probe 这类
+    // native 能力面证据。它们必须在晋级时留在 live：归档掉等于工具自己弄丢证据，
+    // 下一次 doctor 的 native 缺口棘轮立即转红（agy 1.5.13→1.5.14 实测踩到）。
+    //
+    // `evidenceStatus` 必须过滤：superseded 条目是**历史证据记录**，它声明过的辅助探针
+    // 早已不是「正式场景」，却会在下一次晋级时把同名场景从保留名单里排除，于是工具
+    // 主动把能力面证据归档出 live、下轮体检棘轮报红。同一引擎做过一次同版本子集晋级
+    // （如 pi 1.6.0 的两遍）就会踩到。
+    // 合成夹具根（selftest）不参与判定，避免读真实仓库的 coverage。
+    const preserveScenarios = (() => {
+      if (snapshotsRoot !== SNAPSHOTS) return [];
+      try {
+        return preservedAuxiliaryScenarios({
+          candidateNames: new Set(names),
+          declaredInLiveLedger: liveLedgerScenarios(engine),
+          liveScenarios: listEvidenceScenarios(snapshotsRoot, engine),
+          auxiliary: new Set(
+            (buildCoverage().rows ?? [])
+              .filter((row) => row.engine === engine && row.status === 'extra')
+              .map((row) => row.scenario),
+          ),
+        });
+      } catch {
+        // 覆盖表/台账读不动时降级为「不保留」：保留是防证据自伤的护栏，不该反过来
+        // 阻断晋级主流程（此时行为与旧版一致：旧版本非候选场景按原规则归档）。
+        return [];
+      }
+    })();
+
+    // 台账正式集：显式 > 现有 live 台账声明 ∩ 候选 > 全部候选（详见 deriveFormalScenarios）。
+    const formalScenarios = deriveFormalScenarios({
+      candidateNames: new Set(names),
+      liveLedgerScenarios: args.formalScenarios === undefined ? liveLedgerScenarios(engine) : undefined,
+      explicit: args.formalScenarios,
+    });
 
     if (args.write !== true) {
       const missing = ['expected.json'].filter((file) =>
@@ -1069,6 +1175,8 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
         evidenceSha256: sha ?? null,
         missingFiles: missing,
         archived,
+        preservedScenarios: preserveScenarios,
+        formalScenarios,
         manifestLine,
         structural,
         parseErrors,
@@ -1149,6 +1257,8 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
         ...(anomalyEntry === undefined ? {} : { anomalies: [anomalyEntry] }),
       },
       probation: args.graduate !== true,
+      preserveScenarios,
+      ledgerScenarios: formalScenarios,
       timeoutSec: args.timeoutSec,
       ...(io.stageExpected === undefined ? {} : { stageExpected: io.stageExpected }),
       ...(io.evalSpawnSync === undefined ? {} : { evalSpawnSync: io.evalSpawnSync }),
@@ -1170,6 +1280,9 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
       scenarios: names,
       evidenceSha256: result?.entry?.evidenceSha256 ?? null,
       archived: result?.archived ?? archived,
+      preservedScenarios: result?.preserved ?? [],
+      formalScenarios: result?.ledgerScenarios ?? formalScenarios,
+      writtenScenarios: result?.writtenScenarios ?? names,
       rollbackCompatible: result?.rollbackCompatible ?? result?.entry?.rollbackCompatible ?? 'unknown',
       rollbackCheck: result?.rollbackCheck ?? null,
       ...(result?.expectedDiff === undefined ? {} : { expectedDiff: result.expectedDiff }),
@@ -2001,7 +2114,9 @@ export function formatDoctorMarkdown(report) {
       '',
       `- 模式：${promotion.written === true ? '已执行（--write）' : 'dry-run（未落盘）'}`,
       `- 目标版本：${promotion.version}`,
-      `- 场景：${promotion.scenarios.join(', ')}`,
+      `- 写入 live 的场景：${(promotion.writtenScenarios ?? promotion.scenarios).join(', ')}`,
+      // 台账正式集与写入集分开：辅助探针进 live 但不进认证集（T2 一次默认全量晋级即可守住）。
+      `- 台账正式场景：${(promotion.formalScenarios ?? promotion.scenarios).join(', ')}`,
       `- evidenceSha256：${promotion.evidenceSha256 ?? '(缺少 expected.json，未计算)'}`,
     );
     if (promotion.missingFiles?.length > 0) {
@@ -2467,6 +2582,55 @@ function selftest() {
   assert(
     (t1Fast.skippedSlow ?? []).sort().join(',') === 'compact,resume',
     '--exclude-slow 跳过的场景要记录在 skippedSlow',
+  );
+  // 辅助探针保留名单：只有 **live** 台账声明能剥夺保留资格。
+  // 反例（pi 1.6.0 两遍晋级的真实事故形态）：若干辅助场景在 superseded 条目里被声明过，
+  // 若把它们也算作「已声明」，下一次晋级会把能力面证据归档出 live，下轮体检棘轮报红。
+  // 台账正式集推导：显式 > live 台账声明 ∩ 候选 > 全部候选。
+  assert(
+    deriveFormalScenarios({
+      candidateNames: new Set(['basic-turn', 'capability-probe', 'resume']),
+      liveLedgerScenarios: new Set(['basic-turn', 'resume']),
+      explicit: undefined,
+    }).join(',') === 'basic-turn,resume',
+    '正式集应沿用 live 台账声明（辅助探针不冒充正式场景）',
+  );
+  assert(
+    deriveFormalScenarios({
+      candidateNames: new Set(['basic-turn', 'capability-probe']),
+      liveLedgerScenarios: undefined,
+      explicit: ['capability-probe'],
+    }).join(',') === 'capability-probe',
+    '显式 --formal-scenarios 必须优先',
+  );
+  assert(
+    deriveFormalScenarios({
+      candidateNames: new Set(['basic-turn', 'capability-probe']),
+      liveLedgerScenarios: new Set(['old-version-scenario']),
+      explicit: undefined,
+    }).join(',') === 'basic-turn,capability-probe',
+    '（反例）live 声明与候选无交集时必须退回全部候选，不得产出空正式集',
+  );
+
+  const preserved = preservedAuxiliaryScenarios({
+    candidateNames: new Set(['basic-turn']),
+    declaredInLiveLedger: new Set(['basic-turn', 'shell']),
+    liveScenarios: ['basic-turn', 'capability-probe', 'question', 'shell'],
+    auxiliary: new Set(['capability-probe', 'question', 'shell']),
+  });
+  assert(
+    preserved.join(',') === 'capability-probe,question',
+    `辅助探针保留名单只应剔除候选与 live 声明，实际 ${preserved.join(',')}`,
+  );
+  const shadowedBySuperseded = preservedAuxiliaryScenarios({
+    candidateNames: new Set(['basic-turn']),
+    declaredInLiveLedger: new Set(['basic-turn', 'shell', 'capability-probe']),
+    liveScenarios: ['basic-turn', 'capability-probe', 'question', 'shell'],
+    auxiliary: new Set(['capability-probe', 'question', 'shell']),
+  });
+  assert(
+    shadowedBySuperseded.join(',') === 'question',
+    '（反例）被声明的辅助场景必须从保留名单剔除 —— 若把 superseded 条目也传进来，这就是 pi 丢证据的形态',
   );
   bad = false;
   try {
@@ -4122,7 +4286,7 @@ function main() {
       `用法：node scripts/engine-doctor.mjs --engine ${DOCTOR_ENGINES.join('|')}（T2：${DOCTOR_T2_ENGINES.join('|')}） [--candidate <bin目录> | --from <已录制目录>] ` +
         `[--scenarios ${DOCTOR_SCENARIOS.join(',')}] [--out <dir>] [--engine-version <v>] ` +
         `[--timeout 600] [--repeat 1-${MAX_REPEAT}] [--retry 0-${MAX_RETRY}] [--evaluate] [--stage-expected-diff] [--strict-auto] [--promote [--write]] ` +
-        `[--accept-structural-change <理由>] [--accept-review <理由>] [--json] [--fail-on-verdict]\n` +
+        `[--formal-scenarios <a,b>] [--accept-structural-change <理由>] [--accept-review <理由>] [--json] [--fail-on-verdict]\n` +
         `      node scripts/engine-doctor.mjs --status [--engine <engine>] [--out <dir>] [--json]\n` +
         `      node scripts/engine-doctor.mjs --selftest\n` +
         `  --from <目录> 复用既有录制目录（支持 <dir>/<scenario> 或 <dir>/<engine>/<scenario>）重跑评估/晋级，不重新 spawn CLI\n` +
@@ -4134,6 +4298,9 @@ function main() {
         `  --strict-auto Class-A 严控模式：禁止 --accept-structural-change / --graduate / --engine-version / --repeat 1，\n` +
         `                且遇到 diffBlocking / modelMismatch / unclassifiedFrames / SEMANTIC_CHANGED / NO_BASELINE 立即阻断并提示转交高阶（Class-B/C）\n` +
         `  --promote     打印晋级迁移计划（归档哪个版本/写哪些场景/清单建议行），不落盘\n` +
+        `  --formal-scenarios <a,b>\n` +
+        `                台账声明的**正式**场景集（默认沿用现 live 台账声明 ∩ 候选，否则取全部候选）；\n` +
+        `                候选里多出的辅助探针仍写入 live，但不进认证集、不参与 evidenceSha256\n` +
         `  --write       仅与 --promote 同用；真正调用 engine-evidence 的 promote()\n` +
         `                （要求录制的 engineVersionSource 全为 probe，显式 --engine-version 会被拒绝）\n` +
         `  --accept-structural-change <理由>\n` +

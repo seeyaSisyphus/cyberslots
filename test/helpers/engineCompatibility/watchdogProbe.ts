@@ -246,7 +246,7 @@ export async function createPiWatchdogPipeline(options: {
     permissionMode: 'default',
     turnTimeoutMin: PROBE_TURN_TIMEOUT_MIN,
     createChannel: (transport) => channel.attach(transport),
-    probeVersion: () => '1.5.2',
+    probeVersion: () => '1.6.0',
     resolveSpawn: (args) => ({ command: 'pi', args }),
   };
   const adapter = new PiAdapter(adapterOptions, source.emit);

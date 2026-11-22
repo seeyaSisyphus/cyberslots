@@ -1,5 +1,5 @@
 /**
- * Pi 适配器会话回放 —— 把 1.4.0 的**真实 stdout 帧**经 `PiAdapter` 跑一遍，
+ * Pi 适配器会话回放 —— 把真机录制的**真实 stdout 帧**经 `PiAdapter` 跑一遍（当前语料 1.6.0），
  * 与 `expected.json` 逐字段比对。
  *
  * 与 `PiAdapter.test.ts` 的分工：那个文件逐条验证「某个已知形态映射正确」；
@@ -31,6 +31,8 @@ vi.mock('electron', () => ({
 }));
 
 import { parsePiFrame } from '../src/main/engine/pi/piProtocol';
+import { PI_MIN_VERSION } from '../src/main/engine/pi/resolvePi';
+import { compareSemver } from '../src/main/engine/semver';
 import { createEngineEventSource, EngineTestDriver } from './helpers/engineCompatibility/driver';
 
 import { PiAdapter } from '../src/main/engine/pi/PiAdapter';
@@ -47,6 +49,27 @@ import {
   type ReplayDriverType,
   type ScenarioRef,
 } from './snapshot/replay';
+
+
+/**
+ * 回放用的探针版本 = 夹具自报的现场探测版本。
+ *
+ * 默认**不做下限 clamp**：归档夹具（如 `_archive/pi/1.5.2`）也会被这条测试回放，
+ * 低于 `PI_MIN_VERSION` 时由 `assertPiProtocolVersion` 如实拒绝 —— 让默认回归与认证测试
+ * 看到真实版本失败。仅当显式传入 `CS_REPLAY_PROBE_FLOOR=1`（如归档 wire 消费能力验证）时，
+ * 才把低于 `PI_MIN_VERSION` 的探针版本抬到 `PI_MIN_VERSION`，以便测试当前适配器能否继续消费旧 wire。
+ */
+export function replayProbeVersion(scenario: string): string {
+  const recorded = readMeta({ engine: ENGINE, scenario }).engineVersion ?? '';
+  if (
+    process.env.CS_REPLAY_PROBE_FLOOR === '1' &&
+    recorded &&
+    compareSemver(recorded, PI_MIN_VERSION) < 0
+  ) {
+    return PI_MIN_VERSION;
+  }
+  return recorded;
+}
 
 const ENGINE = 'pi';
 export const PI_REPLAY_DRIVER_TYPE: ReplayDriverType = 'adapter';
@@ -79,7 +102,9 @@ async function replayScenario(scenario: string, frames: unknown[]) {
       permissionMode: 'default',
       turnTimeoutMin: 0,
       createChannel: (opts) => channel.attach(opts),
-      probeVersion: () => '1.5.2',
+      // 版本号取夹具自报值（见 `replayProbeVersion`）：默认不做下限 clamp，只有显式传
+      // `CS_REPLAY_PROBE_FLOOR=1` 时才把低于下限的版本抬到 `PI_MIN_VERSION` 以验证旧 wire。
+      probeVersion: () => replayProbeVersion(scenario),
       resolveSpawn: (args) => ({ command: 'pi', args }),
     },
     (e) => eventSource.emit(e),
@@ -96,7 +121,10 @@ async function replayScenario(scenario: string, frames: unknown[]) {
   // 它们由 `get_state`/`get_available_models` 的**应答**决定，而应答在 replay 里
   // 由夹具默认表给出（wire.jsonl 只录 stdout 事件帧）。
   const startupEventCount = driver.events.length;
-  const turn = driver.prompt('list files');
+  // compact 夹具的第二段是**压缩回合**（`out compact` → `compaction_start/end`），
+  // 不是 prompt 回合：必须用 `driver.compact()` 驱动。早先一律用 prompt 驱动，
+  // 压缩场景在等一个永不到来的 `turn.started`，只能以 60s 超时假红。
+  const turn = scenario === 'compact' ? driver.compact() : driver.prompt('list files');
   await Promise.resolve();
   for (const raw of frames) {
     // 两种夹具形态都接受：
@@ -111,7 +139,15 @@ async function replayScenario(scenario: string, frames: unknown[]) {
     // 让适配器的异步收尾（refreshSessionStats 等）插进来，保持事件顺序稳定。
     await Promise.resolve();
   }
-  await turn.catch(() => undefined);
+  if (scenario === 'compact') {
+    // 压缩回合的失败必须冒泡：`catch(() => undefined)` 会把「压缩根本没跑起来」
+    // 吞成「回放通过」，而 compact 恰好是唯一由适配器主动发 `compact` 命令的场景。
+    await turn;
+    expect(channel.last('compact'), 'compact 场景必须真实下发 out:compact').toBeDefined();
+  } else {
+    // prompt 形态的语料允许在帧流结束时仍未结算（录制截断），按既有口径吞掉。
+    await turn.catch(() => undefined);
+  }
   await driver.dispose({ waitForSettle: true });
   await driver.settleChanges();
   const report = driver.finalize();
@@ -159,6 +195,19 @@ describe(`pi 适配器会话回放（${scenarios.length} 个场景）`, () => {
       expect(driver.messages.every((m) => typeof m.id === 'string' && m.id.length > 0)).toBe(true);
       expect(driver.remoteMessages.every((m) => typeof m.id === 'string' && m.id.length > 0)).toBe(true);
       assertBuildStreamProjection(driver.messages, driver.remoteMessages, `pi/${scenario}`);
+
+      // 压缩场景的语义锚点必须**先于** mode 分支：eval / refresh 会提前 return，
+      // 若把断言放在逐字节比对之后，工具链最常走的 eval 路径就完全看不到压缩语义。
+      // `compact` 由适配器主动下发，收尾是 `stopReason:background + backgroundKind:compact`
+      // 的自发回合（渲染层据此补发排队消息），退化成普通 end_turn 就是真回归。
+      if (scenario === 'compact') {
+        const ended = actual.filter((event) => event.type === 'turn.ended');
+        expect(ended.length, 'compact 没有 turn.ended').toBeGreaterThan(0);
+        expect(
+          ended.some((event) => event.stopReason === 'background' && event.backgroundKind === 'compact'),
+          'compact 终态必须是 background/compact（不是普通 end_turn）',
+        ).toBe(true);
+      }
 
       if (mode === 'refresh') {
         // 只有显式 `CS_SNAPSHOT=refresh CS_SNAPSHOT_ALLOW_WRITE=1` 才会走到这里

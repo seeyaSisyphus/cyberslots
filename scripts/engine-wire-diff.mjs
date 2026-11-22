@@ -700,7 +700,14 @@ export function inboundClassificationKeys(engine, frame) {
       if (v.type === 'ready' || v.type === 'response' || v.type === 'rpc_chunk') return [];
       if (typeof v.type !== 'string') return [];
       const keys = [v.type];
-      if (v.type === 'extension_ui_request' && typeof v.method === 'string') keys.push(v.method);
+      if (v.type === 'extension_ui_request') {
+        // 包装帧的分类真值是**方法**：有 method 时把方法一并纳入普查键；缺 method
+        // （畸形/上游改名/空串）时推一个不在任何方言目录里的哨兵键 —— 只认外层
+        // 类型会让「UI 请求形态坏了」的帧静默通过普查（外层类型已在 catalog.all）。
+        keys.push(
+          typeof v.method === 'string' && v.method !== '' ? v.method : 'extension_ui_request:<missing-method>',
+        );
+      }
       return keys;
     }
     case 'opencode':
@@ -893,6 +900,51 @@ function filterStructurePaths(structure, noisePaths) {
   return filtered;
 }
 
+/**
+ * 「可缺席叶子」的收窄豁免：与 `noisePaths` 的区别就是**不删路径**。
+ *
+ * `noisePaths` 在 diff 之前把路径从两侧结构里摘掉，因此该路径上的 `type-changed`
+ * （`string → object|null|number`）也会一并消失 —— 对「适配器实际消费的字段」来说
+ * 这等于把最该看见的类型退化放行。`optionalLeafPaths` 改为 diff 之后逐条裁决：
+ *   · 只豁免 `added` / `removed`（同一路径一侧缺席）；
+ *   · 且存在的那一侧**恰好是单个 `string`**（纯标量可选元数据）；
+ *   · 两侧都出现但类型集合不同（`type-changed`）→ 照常计入结构；
+ *   · 该路径之外的同帧其它变化 → 照常计入结构。
+ *
+ * 适用对象是「模型可选输出」的元数据：`pi` 的 `content[].thinking/thinkingSignature`、
+ * omp/agy 的同类推理块字段。用 `noisePaths` 处理它们会连类型契约一起放过。
+ *
+ * 返回类型显式标注（而不是靠推断）：`buildReport().frames` 的元素类型会流进
+ * `scripts/engine-wire-diff.test.ts` 的回调参数，退化成 `any` 会直接打红 TS7006。
+ *
+ * @param {Array<{
+ *   label: string,
+ *   labelFrom?: string,
+ *   changes: Array<{ change: string, path: string, before?: string, after?: string, movedFrom?: string }>,
+ * }>} frames
+ * @param {RegExp[]} optionalLeafPaths
+ * @returns {Array<{
+ *   label: string,
+ *   labelFrom?: string,
+ *   changes: Array<{ change: string, path: string, before?: string, after?: string, movedFrom?: string }>,
+ * }>}
+ */
+function dropOptionalLeafChanges(frames, optionalLeafPaths) {
+  if (optionalLeafPaths.length === 0) return frames;
+  const kept = [];
+  for (const frame of frames) {
+    const changes = (frame.changes ?? []).filter((change) => {
+      if (change.change !== 'added' && change.change !== 'removed') return true;
+      if (!optionalLeafPaths.some((pattern) => pattern.test(change.path))) return true;
+      const present = change.change === 'added' ? change.after : change.before;
+      return present !== 'string';
+    });
+    if (changes.length === 0) continue;
+    kept.push(changes.length === frame.changes.length ? frame : { ...frame, changes });
+  }
+  return kept;
+}
+
 export function buildReport(oldInput, newInput, options = {}) {
   const oldPath = resolveWire(oldInput);
   const newPath = resolveWire(newInput);
@@ -903,6 +955,9 @@ export function buildReport(oldInput, newInput, options = {}) {
     pattern instanceof RegExp ? pattern : new RegExp(String(pattern)),
   );
   const noisePaths = (options.noisePaths ?? []).map((pattern) =>
+    pattern instanceof RegExp ? pattern : new RegExp(String(pattern)),
+  );
+  const optionalLeafPaths = (options.optionalLeafPaths ?? []).map((pattern) =>
     pattern instanceof RegExp ? pattern : new RegExp(String(pattern)),
   );
   const filter = (wire) => {
@@ -920,7 +975,7 @@ export function buildReport(oldInput, newInput, options = {}) {
   const newWire = filter(readWireFrames(newPath));
   const oldStructure = filterStructurePaths(buildStructure(oldWire.frames), noisePaths);
   const newStructure = filterStructurePaths(buildStructure(newWire.frames), noisePaths);
-  const frames = diffStructures(oldStructure, newStructure);
+  const frames = dropOptionalLeafChanges(diffStructures(oldStructure, newStructure), optionalLeafPaths);
   const valueOnly = countValueChanges(
     oldStructure,
     newStructure,
@@ -1119,6 +1174,42 @@ export function runSelftest() {
     assertSelftest(summaryDefault.summary.structural > 0, '默认未传 noisePaths 时 item.summary 结构变化仍须阻断');
     assertSelftest(summaryDefault.verdict === 'BLOCKING', `默认选项下 summary 结构变化应 BLOCKING，实际 ${summaryDefault.verdict}`);
 
+    // optionalLeafPaths：只豁免「一侧缺席、另一侧是单个 string」的存在性翻转。
+    const piMessage = (content) => ({
+      channel: 'rpc',
+      direction: 'in',
+      payload: { type: 'message_end', message: { role: 'assistant', content } },
+    });
+    const piLeaf = { optionalLeafPaths: [/^\$\.message\.content\[\]\.(?:thinking|thinkingSignature)$/] };
+    const leafMissing = buildReport(
+      make([piMessage([{ type: 'text', text: 'a' }])]),
+      make([piMessage([{ type: 'text', text: 'a', thinking: 'x' }])]),
+      piLeaf,
+    );
+    assertSelftest(leafMissing.summary.structural === 0, 'optionalLeafPaths 必须豁免 thinking 的存在性翻转');
+    assertSelftest(leafMissing.verdict !== 'BLOCKING', `仅可选叶子缺席不得 BLOCKING，实际 ${leafMissing.verdict}`);
+    // 同路径类型退化（string → object）绝不能被豁免：适配器实际消费该字段。
+    const leafTypeChanged = buildReport(
+      make([piMessage([{ type: 'text', text: 'a', thinking: 'x' }])]),
+      make([piMessage([{ type: 'text', text: 'a', thinking: { blocks: [] } }])]),
+      piLeaf,
+    );
+    assertSelftest(
+      leafTypeChanged.summary.structural > 0,
+      'optionalLeafPaths 不得吞掉同路径 type-changed（string → object）',
+    );
+    assertSelftest(
+      leafTypeChanged.verdict === 'BLOCKING',
+      `thinking 类型退化应 BLOCKING，实际 ${leafTypeChanged.verdict}`,
+    );
+    // 同帧的其它新增字段必须继续阻断（豁免按路径而非按帧）。
+    const neighborAdded = buildReport(
+      make([{ channel: 'rpc', direction: 'in', payload: { type: 'message_end', message: { role: 'assistant', content: [], responseModel: 'm' } } }]),
+      make([{ channel: 'rpc', direction: 'in', payload: { type: 'message_end', message: { role: 'assistant', content: [], responseModel: 'm', thinking: 'x' } } }]),
+      piLeaf,
+    );
+    assertSelftest(neighborAdded.summary.structural > 0, 'optionalLeafPaths 不得放过同帧其它路径的新增');
+
     const identical = buildReport(make([select(['A'])]), make([select(['A'])]));
     assertSelftest(identical.verdict === 'CLEAN', `逐字节一致应 CLEAN，实际 ${identical.verdict}`);
 
@@ -1153,6 +1244,36 @@ export function runSelftest() {
     assertSelftest(cd.fieldDiffs.known_ev?.addedFields.includes('b'), 'census diff 应列出同帧新增字段');
     assertSelftest(cd.unclassifiedFrames.includes('brand_new_unclassified'), 'census diff 应拦截未分类帧');
     assertSelftest(cd.fieldOnlyUncoveredFrames.includes('known_ign'), 'census diff 应标出现场出现过但基线未覆盖的帧');
+
+    // 包装帧缺子派发键：外层类型已在 catalog.all 里也**不得**静默通过（哨兵键必须现身）。
+    const wrapperCatalog = {
+      handled: new Set(['extension_ui_request', 'select']),
+      ignored: new Set(),
+      all: new Set(['extension_ui_request', 'select']),
+    };
+    const uiFrames = (value) => ({ direction: 'in', channel: 'rpc', value });
+    const wrapper = buildWireCensusDiff({
+      engine: 'pi',
+      knownTypes: wrapperCatalog,
+      baselineFrames: [uiFrames({ type: 'extension_ui_request', method: 'select' })],
+      candidateFrames: [uiFrames({ type: 'extension_ui_request', method: 'select' })],
+      incidentFrames: [],
+    });
+    assertSelftest(
+      wrapper.unclassifiedFrames.length === 0,
+      `已知 UI 方法不得被判未分类，实际 ${wrapper.unclassifiedFrames.join(',')}`,
+    );
+    const missingMethod = buildWireCensusDiff({
+      engine: 'pi',
+      knownTypes: wrapperCatalog,
+      baselineFrames: [uiFrames({ type: 'extension_ui_request', method: 'select' })],
+      candidateFrames: [uiFrames({ type: 'extension_ui_request' })],
+      incidentFrames: [],
+    });
+    assertSelftest(
+      missingMethod.unclassifiedFrames.includes('extension_ui_request:<missing-method>'),
+      '包装帧缺 method 必须由哨兵键拦下（外层类型已知不等于帧合法）',
+    );
     return true;
   } finally {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });

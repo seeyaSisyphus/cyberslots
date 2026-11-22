@@ -31,7 +31,7 @@
     "costUsd": 0.02,
     "size": 200000,
     "type": "usage.update",
-    "used": 5825
+    "used": 5841
   },
   {
     "durationMs": 0,
@@ -42,17 +42,19 @@
       "apiCalls": 1,
       "byModel": [
         {
+          "cachedInputTokens": 4736,
           "calls": 1,
-          "inputTokens": 5821,
+          "inputTokens": 5837,
           "model": "wb/g:deepseek-flash",
           "outputTokens": 4
         }
       ],
+      "cachedInputTokens": 4736,
       "contextMax": 200000,
-      "contextUsed": 5825,
-      "inputTokens": 5821,
+      "contextUsed": 5841,
+      "inputTokens": 5837,
       "outputTokens": 4,
-      "totalTokens": 5825
+      "totalTokens": 5841
     }
   },
   {

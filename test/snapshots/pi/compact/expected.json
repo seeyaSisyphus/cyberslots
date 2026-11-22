@@ -1,0 +1,66 @@
+[
+  {
+    "origin": "compaction",
+    "turnId": 1,
+    "type": "turn.started"
+  },
+  {
+    "status": "running",
+    "type": "session.status"
+  },
+  {
+    "text": "Pi 正在压缩上下文（manual）",
+    "turnId": 1,
+    "type": "system.notice"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 1200
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 1200
+  },
+  {
+    "backgroundKind": "compact",
+    "durationMs": 0,
+    "stopReason": "background",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 1,
+      "byModel": [
+        {
+          "calls": 1,
+          "inputTokens": 30000,
+          "model": "anthropic/claude-sonnet-4",
+          "outputTokens": 1000
+        }
+      ],
+      "contextMax": 200000,
+      "contextUsed": 1200,
+      "inputTokens": 30000,
+      "outputTokens": 1000,
+      "totalTokens": 31000
+    }
+  },
+  {
+    "status": "idle",
+    "type": "session.status"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 1200
+  },
+  {
+    "detail": "disposed",
+    "status": "closed",
+    "type": "session.status"
+  }
+]

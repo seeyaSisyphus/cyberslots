@@ -1779,11 +1779,11 @@ describe('锚点 · omp（RPC 壳 --mode rpc-ui，oh-my-pi 唯一接入形态）
   });
 });
 
-// ---------------------------------------------------------------- pi（1.4.0 RPC）
+// ---------------------------------------------------------------- pi（1.6.0 RPC；协议面自 1.4.0 未变）
 
 /**
  * Pi 的锚点助手：假通道 + 真实 `PiAdapter` 事件路径（零 spawn / 零凭据）。
- * 帧形状取自 1.4.0 官方文档（rpc-commands.md / json.md / rpc-extension-ui.md）。
+ * 帧形状取自官方文档（rpc-commands.md / json.md / rpc-extension-ui.md；1.4.0→1.6.0 未变）。
  */
 function pi(): {
   adapter: PiAdapter;
@@ -1800,7 +1800,7 @@ function pi(): {
       permissionMode: 'default',
       turnTimeoutMin: 0,
       createChannel: (opts) => channel.attach(opts),
-      probeVersion: () => '1.5.2',
+      probeVersion: () => '1.6.0',
       resolveSpawn: (args) => ({ command: 'pi', args }),
     },
     (e) => events.push(e),
@@ -1832,7 +1832,7 @@ function piAssistant(opts: {
   };
 }
 
-describe('capability anchors · pi（1.4.0 原生面）', () => {
+describe('capability anchors · pi（1.6.0 原生面）', () => {
   it('pi.steer：在途回合 steer 命令按 disposition 判定受理', async () => {
     const { adapter, channel, start } = pi();
     await start();

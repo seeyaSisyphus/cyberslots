@@ -64,6 +64,21 @@ export const DIFF_NOISE_LABELS = Object.freeze({
 const CODEX_NOISE_PATHS = Object.freeze([/^\$\.params\.item\.summary(?:\[\].*)?$/]);
 
 /**
+ * pi 的 `content[].thinking` / `thinkingSignature` 是**模型可选推理块**元数据。
+ *
+ * 证据：同一 1.6.0 版本连录两遍，resume 的 run1 带推理块、run2 不带，结构方差 6 ——
+ * 「本回合模型有没有先输出思考块」与协议/适配器无关。
+ *
+ * 走 `optionalLeafPaths` 而**不是** `noisePaths`：这两个字段是 `PiAdapter` 实际消费的
+ * 正文元数据（`repairStream` 读 `content[].thinking`），用 noisePaths 会在 diff 前把
+ * 路径摘掉，连 `string → object/null` 的类型退化也一起放过。收窄后只豁免「一侧缺席、
+ * 另一侧是单个 string」的存在性翻转，类型变化与同帧其它字段照常阻断。
+ */
+const PI_OPTIONAL_LEAF_PATHS = Object.freeze([
+  /^\$\.(?:message|messages\[\])\.content\[\]\.thinking(?:Signature)?$/,
+]);
+
+/**
  * omp 的推理块元数据族（与 pi 同源的上游实现，字段更全）：`thinking` / `thinkingSignature`
  * / `summary` / `usage.reasoningTokens`，且出现在**四种**快照形态里 —— 普通消息
  *（`$.message` / `$.messages[]`）、流式增量（`$.assistantMessageEvent.block`）、子代理事件
@@ -87,6 +102,7 @@ export function diffOptionsFor(engine) {
     ignoreChannels: ['http'],
     noiseLabels: DIFF_NOISE_LABELS[engine] ?? [],
     noisePaths: engine === 'codex' ? CODEX_NOISE_PATHS : engine === 'omp' ? OMP_NOISE_PATHS : [],
+    optionalLeafPaths: engine === 'pi' ? PI_OPTIONAL_LEAF_PATHS : [],
   };
 }
 
@@ -1537,6 +1553,63 @@ export function runSelftest() {
       !codexOptions.noiseLabels.some((pattern) => pattern.test('in:proc:item/reasoning/contentDelta')),
       'codex 不得忽略其它 reasoning 帧',
     );
+
+    // 5c) pi 只豁免模型可选推理块元数据的**存在性翻转**（optionalLeafPaths），
+    // 且必须用真实 buildReport 证明：类型退化与同帧其它新增仍判 BLOCKING。
+    const piOptions = diffOptionsFor('pi');
+    assert(piOptions.noisePaths.length === 0, 'pi 不得用 noisePaths（那会连类型退化一起放过）');
+    assert(piOptions.optionalLeafPaths.length === 1, 'pi 必须只提供一条推理块可选叶子路径');
+    const piLeafPath = piOptions.optionalLeafPaths[0];
+    for (const path of [
+      '$.message.content[].thinking',
+      '$.message.content[].thinkingSignature',
+      '$.messages[].content[].thinking',
+      '$.messages[].content[].thinkingSignature',
+    ]) {
+      assert(piLeafPath.test(path), `pi optionalLeafPaths 必须命中 ${path}`);
+    }
+    for (const path of [
+      '$.message.responseModel',
+      '$.message.content[].text',
+      '$.messages.content[].thinking',
+      '$.message[].content[].thinking',
+    ]) {
+      assert(!piLeafPath.test(path), `pi optionalLeafPaths 不得命中 ${path}`);
+    }
+    const piMsg = (content) => ({
+      channel: 'rpc',
+      direction: 'in',
+      payload: { type: 'message_end', message: { role: 'assistant', content } },
+    });
+    // 反例必须走**真实** buildReport（正则自证不算）：临时 wire 文件逐条落盘。
+    let piWireSeq = 0;
+    const piWire = (payloads) => {
+      const dir = join(temp, `pi-leaf-${(piWireSeq += 1)}`);
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, 'wire.jsonl');
+      writeFileSync(file, payloads.map((p) => `${JSON.stringify(p)}\n`).join(''));
+      return file;
+    };
+    const piBaseline = piMsg([{ type: 'text', text: 'a' }]);
+    const optionalLeafOnly = buildReport(
+      piWire([piBaseline]),
+      piWire([piMsg([{ type: 'text', text: 'a', thinking: 'x' }])]),
+      piOptions,
+    );
+    assert(optionalLeafOnly.summary.structural === 0, 'pi 推理块的存在性翻转必须归零');
+    const piTypeDegraded = buildReport(
+      piWire([piMsg([{ type: 'text', text: 'a', thinking: 'x' }])]),
+      piWire([piMsg([{ type: 'text', text: 'a', thinking: { blocks: [] } }])]),
+      piOptions,
+    );
+    assert(piTypeDegraded.summary.structural > 0, 'pi thinking 的 string → object 必须仍判结构变化');
+    assert(piTypeDegraded.verdict === 'BLOCKING', `pi thinking 类型退化应 BLOCKING，实际 ${piTypeDegraded.verdict}`);
+    const piNeighborField = buildReport(
+      piWire([{ channel: 'rpc', direction: 'in', payload: { type: 'message_end', message: { role: 'assistant', content: [], responseModel: 'm' } } }]),
+      piWire([{ channel: 'rpc', direction: 'in', payload: { type: 'message_end', message: { role: 'assistant', content: [], responseModel: 'm', thinking: 'x' } } }]),
+      piOptions,
+    );
+    assert(piNeighborField.summary.structural > 0, '跨层同名字段（$.message.thinking）不得被豁免');
 
     // 5d) omp 同理：只放过推理块元数据族（四种快照形态），wait/task 进度载荷与正文必须继续阻断。
     const ompOptions = diffOptionsFor('omp');

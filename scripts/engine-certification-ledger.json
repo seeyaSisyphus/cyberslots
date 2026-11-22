@@ -198,7 +198,7 @@
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
       "anomalies": [],
-      "evidenceStatus": "live"
+      "evidenceStatus": "superseded"
     },
     {
       "engine": "opencode",
@@ -849,6 +849,100 @@
         "gitHead": "32344362a4ff20157ea4d617657fd689542d7540",
         "dirty": true,
         "filesSha256": "8c2aa30c96f2a46287ae3b77ac516667217a81bc69188491ff91a6e597e4e101"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "pi",
+      "version": "1.6.0",
+      "scenarios": [
+        "basic-turn",
+        "cancel",
+        "capability-probe",
+        "edit",
+        "question",
+        "question-free-text",
+        "resume",
+        "shell",
+        "skill-prompt",
+        "steer"
+      ],
+      "evidenceSha256": "be8c7fa76fee4420838a3f4008e3df201419623f465fd772db3d9cbe063edcd8",
+      "recordedAt": "2026-11-22T01:38:25.661Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Class-C 审阅 pi 1.5.2→1.6.0：候选 10 场景真实适配器回放 drive=ok，帧普查无新增/消失帧类型、无未分类帧，结构差异只有两处纯加性元数据 —— ① capability-probe 的 in:rpc:agent_end / in:rpc:message_end / in:rpc:turn_end 新增 $.messages[].responseModel 与 $.message.responseModel：pi 1.6.0 在助手消息上回报实际服务的模型名，PiAdapter 只读 message.model / provider 投影 models.update，不读该字段，故无任何行为或卡片变化；② resume 的 in:rpc:agent_end 新增 $.messages[].content[].thinking 与 $.messages[].content[].thinkingSignature：本轮模型输出了推理块，1.5.2 基线同场景没有推理块，属可选字段缺席而非字段搬家或改名。另说明口径：基线 capability-probe 是 --effort low 录制，doctor 默认不带 effort 会缺 out:rpc:set_thinking_level，本轮该辅助探针已按同口径重录（重录 wire 帧型与基线逐项一致），因此剩余差异只剩上述 responseModel。 (capability-probe:3)",
+        "accepted-review: Class-C 终审 staging expected.json 与 10 场景结构判定：cancel 结构 0 且 staging expected 判定 CLEAN（与 1.5.2 基线逐项一致，取消终态仍为 turn.ended{cancelled}），无差异；其余 9 个场景逐条核对如下。basic-turn 的 $[4].used 5825→5841 与 $[5].usage 新增 cachedInputTokens，源于 in:rpc:message_end 的 $.message.usage.cacheRead 由 0 变 4736（本轮命中 prompt cache），适配器只在 cacheRead>0 时投影可选字段 cachedInputTokens，用户可见后果仅用量卡多一栏缓存命中；edit / shell 的差异是同一提示词下模型行为不同（edit 本轮 2 次工具调用 vs 基线 3 次、text.delta 61 块 vs 57 块），事件数组按序比对必然错位，属内容非不变量；steer 仅 $.usage 数字 7933→7947 与 8200→8267（+14 / +67 token）；resume 差异为新一轮 thinking.delta 与基线那条「Pi 返回的正文与已显示内容不一致」system.notice 缺位（本轮正文逐字对上，告警不应出现），其结构判定已按 reasoning 可选字段口径归零。capability-probe / question / question-free-text / skill-prompt 的 NO_BASELINE 是该四个历史 extra 夹具只有 wire+snapshot 没有 expected.json，本轮 staging 重算首次落盘，属覆盖增益。结论：卡片 / 提问 / 审批 / 子代理外观零变化，仅用量数字与可选缓存字段变化，接受。"
+      ],
+      "revision": {
+        "gitHead": "6379aef1128bdd67fdf8fdb335237945361e75c0",
+        "dirty": true,
+        "filesSha256": "a32c23c0737a0b8c46a8bc25cdc875ac1e4bbbb2a6063759e4dc146595989096"
+      },
+      "rollbackCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "pi",
+      "version": "1.6.0",
+      "scenarios": [
+        "basic-turn",
+        "cancel",
+        "capability-probe",
+        "compact",
+        "edit",
+        "question",
+        "question-free-text",
+        "resume",
+        "shell",
+        "skill-prompt",
+        "steer"
+      ],
+      "evidenceSha256": "49501aabd42ecc1df04c150d32c9e79ecfebfe68d877e2acafa7adea2c200593",
+      "recordedAt": "2026-11-22T01:38:38.461Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Class-C 审阅 pi 1.5.2→1.6.0：候选 11 场景真实适配器回放 drive=ok，帧普查无新增/消失帧类型、无未分类帧，结构差异只有一处纯加性元数据 —— capability-probe 与 compact 的 in:rpc:agent_end / in:rpc:message_end / in:rpc:turn_end 新增 $.messages[].responseModel 与 $.message.responseModel：pi 1.6.0 在助手消息上回报实际服务的模型名，PiAdapter 只读 message.model / provider 投影 models.update，不读该字段，故无任何行为或卡片变化。同版本方差核对：这两个场景 run1 vs run2 结构方差均为 0，差异可归因版本。另说明两点口径：① 基线 capability-probe 是 --effort low 录制，doctor 默认不带 effort 会缺 out:rpc:set_thinking_level，该辅助探针已按同口径重录（重录 wire 帧型与基线逐项一致）；② resume 的 in:rpc:agent_end 里 content[].thinking / thinkingSignature 是模型可选推理块元数据，同版本连录两遍就时有时无（结构方差 6），已按 diffOptionsFor('pi') 的 noisePaths 归零，不作为结构漂移。 (compact:3)",
+        "accepted-review: Class-C 终审 staging expected.json 与 10 场景结构判定：cancel 结构 0 且 staging expected 判定 CLEAN（与 1.5.2 基线逐项一致，取消终态仍为 turn.ended{cancelled}），无差异；其余 9 个场景逐条核对如下。basic-turn 的 $[4].used 5825→5841 与 $[5].usage 新增 cachedInputTokens，源于 in:rpc:message_end 的 $.message.usage.cacheRead 由 0 变 4736（本轮命中 prompt cache），适配器只在 cacheRead>0 时投影可选字段 cachedInputTokens，用户可见后果仅用量卡多一栏缓存命中；edit / shell 的差异是同一提示词下模型行为不同（edit 本轮 2 次工具调用 vs 基线 3 次、text.delta 61 块 vs 57 块），事件数组按序比对必然错位，属内容非不变量；steer 仅 $.usage 数字 7933→7947 与 8200→8267（+14 / +67 token）；resume 差异为新一轮 thinking.delta 与基线那条「Pi 返回的正文与已显示内容不一致」system.notice 缺位（本轮正文逐字对上，告警不应出现），其结构判定已按 reasoning 可选字段口径归零。capability-probe / question / question-free-text / skill-prompt 的 NO_BASELINE 是该四个历史 extra 夹具只有 wire+snapshot 没有 expected.json，本轮 staging 重算首次落盘，属覆盖增益。结论：卡片 / 提问 / 审批 / 子代理外观零变化，仅用量数字与可选缓存字段变化，接受。"
+      ],
+      "revision": {
+        "gitHead": "6379aef1128bdd67fdf8fdb335237945361e75c0",
+        "dirty": true,
+        "filesSha256": "b17dcbf98cb331fc8924e2d20ed602c11254d3d66a54f0a8aed57e5bb285903c"
+      },
+      "rollbackCompatible": true,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "pi",
+      "version": "1.6.0",
+      "scenarios": [
+        "basic-turn",
+        "cancel",
+        "edit",
+        "resume",
+        "shell",
+        "steer"
+      ],
+      "evidenceSha256": "4dfb0beea928e567cdb9b9f6bdf3fd47c02c55e50fcf0daca49f881417d46850",
+      "recordedAt": "2026-11-22T01:38:25.661Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Class-C 审阅 pi 1.5.2→1.6.0：候选 11 场景真实适配器回放 drive=ok，帧普查无新增/消失帧类型、无未分类帧，结构差异只有一处纯加性元数据 —— capability-probe 与 compact 的 in:rpc:agent_end / in:rpc:message_end / in:rpc:turn_end 新增 $.messages[].responseModel 与 $.message.responseModel：pi 1.6.0 在助手消息上回报实际服务的模型名，PiAdapter 只读 message.model / provider 投影 models.update，不读该字段，故无任何行为或卡片变化。同版本方差核对：这两个场景 run1 vs run2 结构方差均为 0，差异可归因版本。另说明两点口径：① 基线 capability-probe 是 --effort low 录制，doctor 默认不带 effort 会缺 out:rpc:set_thinking_level，该辅助探针已按同口径重录（重录 wire 帧型与基线逐项一致）；② resume 的 in:rpc:agent_end 里 content[].thinking / thinkingSignature 是模型可选推理块元数据，同版本连录两遍就时有时无（结构方差 6），已按 diffOptionsFor('pi') 的 noisePaths 归零，不作为结构漂移。 (compact:3)",
+        "accepted-review: Class-C 终审 staging expected.json 与 10 场景结构判定：cancel 结构 0 且 staging expected 判定 CLEAN（与 1.5.2 基线逐项一致，取消终态仍为 turn.ended{cancelled}），无差异；其余 9 个场景逐条核对如下。basic-turn 的 $[4].used 5825→5841 与 $[5].usage 新增 cachedInputTokens，源于 in:rpc:message_end 的 $.message.usage.cacheRead 由 0 变 4736（本轮命中 prompt cache），适配器只在 cacheRead>0 时投影可选字段 cachedInputTokens，用户可见后果仅用量卡多一栏缓存命中；edit / shell 的差异是同一提示词下模型行为不同（edit 本轮 2 次工具调用 vs 基线 3 次、text.delta 61 块 vs 57 块），事件数组按序比对必然错位，属内容非不变量；steer 仅 $.usage 数字 7933→7947 与 8200→8267（+14 / +67 token）；resume 差异为新一轮 thinking.delta 与基线那条「Pi 返回的正文与已显示内容不一致」system.notice 缺位（本轮正文逐字对上，告警不应出现），其结构判定已按 reasoning 可选字段口径归零。capability-probe / question / question-free-text / skill-prompt 的 NO_BASELINE 是该四个历史 extra 夹具只有 wire+snapshot 没有 expected.json，本轮 staging 重算首次落盘，属覆盖增益。结论：卡片 / 提问 / 审批 / 子代理外观零变化，仅用量数字与可选缓存字段变化，接受。",
+        "rollback-unsupported: 1.5.2 低于 PI_MIN_VERSION(1.6.0)，归档回放被版本门拒绝；产品拒绝启动 <1.6.0 的 pi，故该 live 版本不支持回滚到归档的 1.5.2"
+      ],
+      "revision": {
+        "gitHead": "6379aef1128bdd67fdf8fdb335237945361e75c0",
+        "dirty": true,
+        "filesSha256": "48c142ad5886311c6df57a182ebfbad54ab116926c077dd35cbc6b74aff3f15a"
       },
       "rollbackCompatible": false,
       "evidenceStatus": "live",

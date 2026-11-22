@@ -3,14 +3,14 @@
  *
  * 协议知识留在这里（红线 11「差异三分类」的**参数化注入**）：
  *   · 跑哪条版本命令（`pi --version` → 裸版本号一行）；
- *   · 最低支持版本（1.4.0：`agent_settled` / `prompt.disposition` /
+ *   · 最低支持版本（1.6.0；`agent_settled` / `prompt.disposition` /
  *     `get_available_thinking_levels` / delta-only `message_update` 等本适配器依赖的
- *     协议面都在这一版定型）；
+ *     协议面自 1.4.0 定型后未变，1.5.2→1.6.0 的 `rpc-types.d.ts` 逐字节相同）；
  *   · 安装形态与升级目标（npm 全局包 / PATH 裸命令）。
  * 状态机（成功缓存 / 失败 TTL / 入参变化作废 / 同键 in-flight 去重）一律走共享件
  * `../cliVersionProbe`，本文件不写第二份。
  *
- * 运行环境：Pi 1.4.0 要求 Node ≥ 22.19.0，Electron 内置 Node 版本不足 —— 与 kimi
+ * 运行环境：Pi 1.6.0 要求 Node ≥ 22.19.0（1.4.0→1.6.0 未变），Electron 内置 Node 版本不足 —— 与 kimi
  * 同款，npm 形态必须用**系统 Node**（`resolveSystemNode('PI_NODE')`）启动其 cli.js；
  * 找不到系统 Node 时给出可行动错误，不静默降级到内置 Node（那会在引擎里炸出
  * 语法/API 不支持，且错误看起来像「Pi 坏了」）。
@@ -36,10 +36,16 @@ import type { SpawnSpec } from '../cliSpawnSpec';
 /** 官方包名（1.x 起由 `@mariozechner/*` 迁到 `@earendil-works/*`；旧包已 deprecated）。 */
 export const PI_NPM_PACKAGE = '@earendil-works/pi-coding-agent';
 
-/** 最低支持版本：本适配器依赖的协议面（`agent_settled` / disposition /
- *  `get_available_thinking_levels` / delta-only `message_update`）自 1.4.0 起齐全。
- *  更旧的版本**显式拒绝并给可行动升级提示**（不是「静默降级成少事件」）。 */
-export const PI_MIN_VERSION = '1.4.0';
+/** 最低支持版本：1.6.0。
+ *
+ *  为什么不是更低的 1.4.0/1.5.x：本适配器依赖的协议面（`agent_settled` / disposition /
+ *  `get_available_thinking_levels` / delta-only `message_update`）自 1.4.0 起就齐全，
+ *  所以「支持到多低」不是协议能力问题，而是**维护面**决定 —— 1.6.0 是当前唯一有
+ *  真机录制与观察期认证的版本（`test/snapshots/pi/**` 全为 1.6.0）；更旧的版本没有
+ *  证据可回溯（1.5.2 已归档 superseded：`test/snapshots/_archive/pi/1.5.2`），继续放任
+ *  **显式拒绝并给可行动升级提示**（不是「静默降级成少事件」）。
+ *  1.5.2→1.6.0 的 `modes/rpc/rpc-types.d.ts` 逐字节相同，抬门槛不带任何协议适配缺口。 */
+export const PI_MIN_VERSION = '1.6.0';
 
 export interface PiSpawnSpec extends SpawnSpec {
   /** 安装形态（升级定位用；与 spawn 路径同一份解析结果）。 */
@@ -309,7 +315,8 @@ export function piCliIdentity(explicitPath?: string, opts?: { timeoutMs?: number
  *
  *  **不写、不改** `PI_CODING_AGENT_DIR`：用户自己的 `~/.pi/agent`（凭据、models.json、
  *  settings.json）由 Pi 自己读写；本程序只经 RPC 的**会话级**通道改模型/档位
- *  （1.4.0 的 `set_model` / `set_thinking_level` 默认 `persist:false`，不落全局）。 */
+ *  （会话级生效、不写用户全局设置：1.6.0 的 RPC 面 `set_thinking_level` 直接调
+ *  `session.setThinkingLevel()`，没有持久化开关，`modes/rpc/rpc-mode.js` 实证）。 */
 export function piSpawnEnv(): NodeJS.ProcessEnv {
   return { ...process.env };
 }
@@ -318,7 +325,7 @@ export function piSpawnEnv(): NodeJS.ProcessEnv {
 const cliProbe = createCliVersionProbe<string | undefined>({
   resolve: (explicitPath) => resolvePiCli(['--version'], explicitPath),
   timeoutMs: 10_000,
-  // `pi --version` 输出裸版本号（`1.4.0`）；容忍前后空白与 `v` 前缀，强制完整段边界。
+  // `pi --version` 输出裸版本号（`1.6.0`）；容忍前后空白与 `v` 前缀，强制完整段边界。
   parse: (out) => parseCliSemverToken(out, { anchorStart: true }),
   cacheKey: (explicitPath) => explicitPath?.trim() ?? '',
 });
@@ -382,7 +389,20 @@ export async function readPiSnapshotAsync(explicitPath?: string): Promise<PiConf
   };
 }
 
-/** 版本门：低于 1.4.0 给**可行动**错误（而不是让适配器在缺事件的状态下静默跑）。
+/**
+ * 版本门文案（**唯一真源**）：适配器抛错与目录探针的 `error` 都用它。
+ *
+ * 为什么必须共用：目录探针的错误会直接显示在设置页（`SettingsPi` 渲染 `snap.error`），
+ * 只说「older than 1.6.0」用户不知道下一步做什么；带上升级命令才叫可行动。
+ */
+export function piVersionGateMessage(version: string): string {
+  return L(
+    `Pi CLI 版本过旧（${version}，最低 ${PI_MIN_VERSION}）。请升级：npm i -g ${PI_NPM_PACKAGE}（或运行 pi update self）`,
+    `Pi CLI is too old (${version}, minimum ${PI_MIN_VERSION}). Upgrade with: npm i -g ${PI_NPM_PACKAGE} (or run pi update self)`,
+  );
+}
+
+/** 版本门：低于 {@link PI_MIN_VERSION} 给**可行动**错误（而不是让适配器在缺事件的状态下静默跑）。
  *
  *  未知版本（探测失败但 CLI 能起）**放行**：探针失败不等于版本旧，硬拒会把
  *  「PATH 里有 pi 但 `--version` 输出格式变了」误判成不可用。 */
@@ -390,12 +410,7 @@ export function assertPiProtocolVersion(version: string | undefined): void {
   if (!version) return;
   if (compareVersions(version, PI_MIN_VERSION) >= 0) return;
   log.warn('engine.pi', 'unsupported pi CLI version', { version, min: PI_MIN_VERSION });
-  throw new Error(
-    L(
-      `Pi CLI 版本过旧（${version}，最低 ${PI_MIN_VERSION}）。请升级：npm i -g ${PI_NPM_PACKAGE}（或运行 pi update self）`,
-      `Pi CLI is too old (${version}, minimum ${PI_MIN_VERSION}). Upgrade with: npm i -g ${PI_NPM_PACKAGE} (or run pi update self)`,
-    ),
-  );
+  throw new Error(piVersionGateMessage(version));
 }
 
 /** 会话文件根目录（本程序自持；**不落**用户的 `~/.pi/agent/sessions`）。
@@ -425,7 +440,7 @@ export function piAgentDir(): string {
  *  **未覆盖能力**：本扩展固定 `exposure:'direct'`（与其它引擎的 MCP 注入语义一致）；
  *  Pi 原生 codemode / deferred / tool_search 工具发现路径**未接入**（属显式未覆盖项）。
  *
- *  为什么走扩展而不是写配置文件：1.4.0 的 MCP 配置面只有 `~/.pi/agent/mcp.json`
+ *  为什么走扩展而不是写配置文件：1.6.0 的 MCP 配置面只有 `~/.pi/agent/mcp.json`（1.4.0 同）
  *  （**用户全局**，本程序不写）与 `.pi/mcp.json`（项目级，需 project trust，且会在
  *  用户仓库里落文件）。官方文档明示扩展可在**当前会话**注册服务器且「不保存」
  *  （`docs/extensions.md#mcp-servers`）——这正是本程序需要的 per-session 注入面。
