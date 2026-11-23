@@ -7,6 +7,7 @@ import {
   antigravityFailureError,
   antigravityTerminalFailure,
   parseAntigravityFailureLog,
+  parseAntigravityTerminalNotice,
   readAntigravityFailureLog,
   type AntigravityFailureDetail,
   type AntigravityFailureLogMark,
@@ -51,6 +52,25 @@ export function parseAntigravitySubagentMessage(text: string): AntigravitySubage
   if (!content) return undefined;
   const cleaned = (content[1] ?? '').replace(TRAILING_TAG_RE, '').trim();
   return { childId: sender[1], text: cleaned };
+}
+
+export interface AntigravitySubagentFailure {
+  childId: string;
+  workerName: string;
+  detail: string;
+}
+
+const SUBAGENT_FAILURE_RE =
+  /^The subagent Swarm Worker \(([^()\r\n]+)\) \(worker\) with id "([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})" encountered an error and has either stopped or failed to start execution:\s*([\s\S]+)$/i;
+
+export function parseAntigravitySubagentFailure(text: string): AntigravitySubagentFailure | undefined {
+  if (!text.includes('<SYSTEM_MESSAGE>') || !text.includes('[Message]')) return undefined;
+  const content = MESSAGE_CONTENT_RE.exec(text);
+  if (!content) return undefined;
+  const cleaned = (content[1] ?? '').replace(TRAILING_TAG_RE, '').trim();
+  const match = SUBAGENT_FAILURE_RE.exec(cleaned);
+  if (!match?.[1] || !match[2] || !match[3]) return undefined;
+  return { workerName: match[1], childId: match[2], detail: match[3].trim() };
 }
 
 export interface IdleTranscriptWatchState {
@@ -217,11 +237,12 @@ export interface SpontaneousTurnStopHost {
 }
 
 export function settleAntigravitySpontaneousTurnStop(host: SpontaneousTurnStopHost): void {
+  const terminalFailure = antigravityTerminalFailure(host.tail);
   const decision = decidePromptStop({
     stopReason: 'end_turn',
     tail: host.tail,
     quotaNotice: host.quota.quotaNotice(host.tail) ?? undefined,
-    terminalFailure: antigravityTerminalFailure(host.tail),
+    terminalFailure,
   });
   if (decision.kind === 'quota') {
     compatAudit.record('antigravity', 'protocol-mismatch', 'quota notice returned as assistant text', host.model);
@@ -232,7 +253,8 @@ export function settleAntigravitySpontaneousTurnStop(host: SpontaneousTurnStopHo
   if (decision.kind === 'terminal') {
     const detail =
       (host.failureLogMark ? readAntigravityFailureLog(host.failureLogMark) : undefined) ??
-      parseAntigravityFailureLog((host.stderrTail ?? []).slice(-12).join('\n'));
+      parseAntigravityFailureLog((host.stderrTail ?? []).slice(-12).join('\n')) ??
+      parseAntigravityTerminalNotice(terminalFailure);
     compatAudit.record('antigravity', 'protocol-mismatch', 'agent terminated notice', detail?.kind ?? 'unknown');
     host.setTurnError(antigravityFailureError(detail));
     host.finishTurn('error');

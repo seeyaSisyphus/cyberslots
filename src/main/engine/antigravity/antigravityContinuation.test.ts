@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   SelfResumedQuietMonitor,
+  parseAntigravitySubagentFailure,
   parseAntigravitySubagentMessage,
+  settleAntigravitySpontaneousTurnStop,
   type SelfResumedTranscriptPeek,
 } from './antigravityContinuation';
 
@@ -29,6 +31,22 @@ describe('parseAntigravitySubagentMessage', () => {
       childId: CHILD,
       text: '',
     });
+  });
+});
+
+describe('parseAntigravitySubagentFailure', () => {
+  it('只认父转录原生 Swarm Worker 失败通知，保留 Worker 身份与完整错误', () => {
+    const detail = 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).';
+    const text = `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-23T05:55:35Z sender=system priority=MESSAGE_PRIORITY_HIGH content=The subagent Swarm Worker (opencode-agy-dsh-fixer) (worker) with id "${CHILD}" encountered an error and has either stopped or failed to start execution: ${detail}\n</SYSTEM_MESSAGE>`;
+    expect(parseAntigravitySubagentFailure(text)).toEqual({
+      childId: CHILD,
+      workerName: 'opencode-agy-dsh-fixer',
+      detail,
+    });
+    expect(parseAntigravitySubagentMessage(text)).toBeUndefined();
+    expect(parseAntigravitySubagentFailure(text.replaceAll('<SYSTEM_MESSAGE>', '').replaceAll('</SYSTEM_MESSAGE>', ''))).toBeUndefined();
+    expect(parseAntigravitySubagentFailure(text.replace(' (worker)', ''))).toBeUndefined();
+    expect(parseAntigravitySubagentFailure(text.replace('Swarm Worker', 'Assistant'))).toBeUndefined();
   });
 });
 
@@ -196,5 +214,27 @@ describe('SelfResumedQuietMonitor', () => {
       }),
     ).toBe('settle');
     expect(peekTranscript).not.toHaveBeenCalled();
+  });
+});
+
+describe('settleAntigravitySpontaneousTurnStop', () => {
+  it('无日志/stderr 时对末尾 ⚠ UNAUTHENTICATED (code 401) 兜底解析为 transient token-expired', () => {
+    const setTurnError = vi.fn();
+    const finishTurn = vi.fn();
+    settleAntigravitySpontaneousTurnStop({
+      tail: '⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials. Expected OAuth 2 access token.',
+      model: 'gemini-4-hydrogen',
+      quota: { quotaNotice: () => undefined, classifyAccountError: () => 'unavailable' },
+      classifyTurnError: () => ({ message: 'unused' }),
+      setTurnError,
+      finishTurn,
+    });
+    expect(setTurnError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 'antigravity-token-expired',
+        transient: true,
+      }),
+    );
+    expect(finishTurn).toHaveBeenCalledWith('error');
   });
 });

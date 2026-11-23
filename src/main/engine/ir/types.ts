@@ -117,6 +117,7 @@ export type CanonicalFrame =
       alive: number;
       pending: number;
       title?: string;
+      expectContinuation?: false;
     }
   | { kind: 'background.task.upsert'; task: BackgroundTaskView }
   | {

@@ -9,6 +9,7 @@ import {
   antigravityFailureLogMark,
   antigravityTerminalFailure,
   parseAntigravityFailureLog,
+  parseAntigravityTerminalNotice,
   readAntigravityFailureLog,
 } from './antigravityFailure';
 
@@ -46,6 +47,27 @@ describe('antigravityFailure · 通用终止与真实错误提取', () => {
     expect(antigravityFailureError(detail).quotaExhausted).toBeUndefined();
   });
 
+  it('通用 429 归 transient，官方 Individual quota 通知仍归硬额度', () => {
+    const generic = parseAntigravityFailureLog(
+      'E1123 13:50:02.211187 13043 errorreport.go:307] agent executor error: generating and executing: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).',
+    );
+    expect(generic).toMatchObject({ kind: 'transient' });
+    expect(antigravityFailureError(generic)).toMatchObject({ code: 'antigravity-transient', transient: true });
+    expect(antigravityFailureError(generic).quotaExhausted).toBeUndefined();
+
+    const official = parseAntigravityTerminalNotice(
+      '⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h7m24s.',
+    );
+    expect(official).toMatchObject({ kind: 'quota' });
+    expect(antigravityFailureError(official)).toMatchObject({ code: 'antigravity-quota-exhausted', quotaExhausted: true });
+  });
+
+  it('从真实执行器 INTERNAL 日志提取上游失败', () => {
+    expect(parseAntigravityFailureLog(
+      'E1123 13:50:02.211187 13043 errorreport.go:307] agent executor error: generating and executing: INTERNAL (code 500): backend failure',
+    )).toEqual({ kind: 'upstream', detail: 'INTERNAL (code 500): backend failure' });
+  });
+
   it('从真实 400 日志提取地区限制，而不是只显示通用终止', () => {
     const log = 'E1110 16:24:53.739492 684 errorreport.go:273] agent executor error: generating and executing: FAILED_PRECONDITION (code 400): User location is not supported for the API use.';
     expect(parseAntigravityFailureLog(log)).toEqual({
@@ -62,6 +84,16 @@ describe('antigravityFailure · 通用终止与真实错误提取', () => {
   it('后台 FetchConfig / ListExperiments 的地区 403 不冒充本回合真实错误', () => {
     const log = 'W1110 16:25:17 code_assist_client.go:429] AICode FetchConfig failed: "403 Forbidden" LOCATION_NOT_ELIGIBLE Detected location: CN';
     expect(parseAntigravityFailureLog(log)).toBeUndefined();
+  });
+
+  it.each([
+    'E1123 13:50:02.211187 13043 errorreport.go:282] Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo": net/http: TLS handshake timeout',
+    'E1123 13:57:06.732176 19421 errorreport.go:282] Post "https://daily-cloudcode-pa.googleapis.com/v1internal:recordTrajectoryAnalytics": EOF',
+    'E1123 13:58:06.732176 19421 errorreport.go:282] Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo": UNAVAILABLE',
+    'E1123 13:59:06.732176 19421 errorreport.go:282] Failed to poll ListExperiments: UNAVAILABLE',
+    'E1123 14:00:06.732176 19421 errorreport.go:100] minor internal error ignored',
+  ])('后台辅助 RPC 与小写 internal 噪音不触发回合失败：%s', (line) => {
+    expect(parseAntigravityFailureLog(line)).toBeUndefined();
   });
 
   it('地区限制错误条显示地区码与原始错误，并明确不应切换账号', () => {
@@ -150,6 +182,36 @@ describe('pollAntigravityFailureLog', () => {
       code: 'antigravity-model-unavailable',
       transient: false,
     });
+  });
+
+  it('识别末尾 ⚠ UNAUTHENTICATED (code 401) 终止提示行，并区分回合中 access token 过期与真正登录失效', () => {
+    const notice =
+      '⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.';
+    expect(antigravityTerminalFailure(`已完成检查。\n${notice}\n`)).toBe(notice);
+    expect(antigravityTerminalFailure(`${notice} 正文引用而已`)).toBeUndefined();
+    expect(antigravityTerminalFailure('⚠ Agent execution terminated due to error.')).toBe(
+      '⚠ Agent execution terminated due to error.',
+    );
+
+    const logLine =
+      'E1123 14:27:39.914543 1024078 errorreport.go:307] agent executor error: generating and executing: UNAUTHENTICATED (code 401): Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential.';
+    const expiredDetail = parseAntigravityFailureLog(logLine);
+    expect(expiredDetail).toMatchObject({ kind: 'token-expired' });
+    expect(antigravityFailureError(expiredDetail)).toMatchObject({
+      code: 'antigravity-token-expired',
+      transient: true,
+    });
+    expect(antigravityFailureError(expiredDetail).message).toContain('自动刷新并重试');
+
+    const revokedLog = `${logLine}\nW1123 14:27:40.000000 1024078 browser.go:265] oauth2: "invalid_grant" Token has been expired or revoked.`;
+    const revokedDetail = parseAntigravityFailureLog(revokedLog);
+    expect(revokedDetail).toMatchObject({ kind: 'auth' });
+    const revokedErr = antigravityFailureError(revokedDetail);
+    expect(revokedErr.code).toBe('antigravity-auth-required');
+    expect(revokedErr.transient).toBeUndefined();
+
+    expect(parseAntigravityTerminalNotice(notice)).toMatchObject({ kind: 'token-expired' });
+    expect(parseAntigravityTerminalNotice('⚠ Agent execution terminated due to error.')).toBeUndefined();
   });
 });
 

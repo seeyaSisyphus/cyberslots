@@ -5,6 +5,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { TURN_RETRY_TEXT } from '../turnRetry';
+import { parseAntigravityQuotaResetMs } from '../../providers/antigravity/antigravityQuota';
 import type {
   AntigravityActiveSessionHint,
   AntigravityFailoverContext,
@@ -28,6 +29,8 @@ interface Failure {
   code?: string;
   turnId?: number;
   quotaExhausted?: boolean;
+  modelId?: string;
+  quotaResetMs?: number;
 }
 
 export type AntigravityRecoveryOutcome = 'resumed' | 'cancelled' | 'failed';
@@ -140,6 +143,29 @@ export class AntigravityRecovery {
   observe(sessionId: string, event: EngineEvent): void {
     let attempt = this.attempts.get(sessionId);
     if (event.type === 'turn.started') {
+      if (event.origin === 'continuation' && this.inFlight.has(sessionId) && !this.cancelled.has(sessionId)) {
+        const current = this.host.session(sessionId);
+        if (current) {
+          const prev = this.lastContext.get(sessionId);
+          const effort = prev?.effort ?? current.effort;
+          this.attempts.set(sessionId, {
+            text: TURN_RETRY_TEXT,
+            ...(effort !== undefined ? { effort } : {}),
+            ...(prev?.unattendedAuto ? { unattendedAuto: true } : {}),
+            toolSeen: true,
+            turnId: event.turnId,
+          });
+          this.failures.delete(sessionId);
+          this.queuedFailures.delete(sessionId);
+          void this.host.cancelProbe(current.slot ?? 1).catch((error: unknown) => {
+            log.warn('engine.antigravity', 'cancel superseded account probe failed', {
+              sessionId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
+        return;
+      }
       if (attempt) {
         attempt.turnId = event.turnId;
       } else if (!this.inFlight.has(sessionId) && !this.cancelled.has(sessionId)) {
@@ -162,16 +188,31 @@ export class AntigravityRecovery {
     if (event.type === 'tool.upsert' && attempt && event.toolKind !== 'think' && event.toolKind !== 'compact') attempt.toolSeen = true;
     if (event.type === 'error') {
       if (attempt?.turnId !== undefined && event.turnId !== undefined && attempt.turnId !== event.turnId) return;
-      this.failures.set(sessionId, { code: event.code, turnId: event.turnId, quotaExhausted: event.quotaExhausted });
-      if (event.quotaExhausted === true || event.code === 'antigravity-quota-exhausted') {
-        const current = this.host.session(sessionId);
-        if (current) {
-          this.host.noteQuotaSuspect?.(current.slot ?? 1, current.modelId);
-        }
-      }
+      const quotaResetMs = parseAntigravityQuotaResetMs(event.message);
+      this.failures.set(sessionId, {
+        code: event.code,
+        turnId: event.turnId,
+        quotaExhausted: event.quotaExhausted,
+        ...(quotaResetMs !== undefined ? { quotaResetMs } : {}),
+      });
       return;
     }
     if (event.type !== 'turn.ended') return;
+    const endedFailure = this.failures.get(sessionId);
+    const endedFailureMatches =
+      endedFailure !== undefined &&
+      (endedFailure.turnId === undefined || event.turnId === undefined || endedFailure.turnId === event.turnId);
+    if (
+      event.stopReason === 'error' &&
+      (attempt?.turnId === undefined || event.turnId === undefined || attempt.turnId === event.turnId) &&
+      ((endedFailureMatches && (endedFailure?.quotaExhausted === true || endedFailure?.code === 'antigravity-quota-exhausted')) ||
+        event.quotaExhausted === true)
+    ) {
+      const current = this.host.session(sessionId);
+      if (current) {
+        this.host.noteQuotaSuspect?.(current.slot ?? 1, event.resolvedModel || current.modelId);
+      }
+    }
     if (event.userStopped === true) {
       void this.cancel(sessionId);
       return;
@@ -208,16 +249,14 @@ export class AntigravityRecovery {
     if (attempt?.failedTurnId === event.turnId) return;
     if (attempt) attempt.failedTurnId = event.turnId;
     const previous = this.failures.get(sessionId);
-    const failure = previous && (previous.turnId === undefined || event.turnId === undefined || previous.turnId === event.turnId)
+    const previousFailure = previous && (previous.turnId === undefined || event.turnId === undefined || previous.turnId === event.turnId)
       ? previous
       : { quotaExhausted: event.quotaExhausted };
+    const failure: Failure = {
+      ...previousFailure,
+      ...(event.resolvedModel ? { modelId: event.resolvedModel } : {}),
+    };
     this.failures.delete(sessionId);
-    if (failure.quotaExhausted === true || failure.code === 'antigravity-quota-exhausted') {
-      const current = this.host.session(sessionId);
-      if (current) {
-        this.host.noteQuotaSuspect?.(current.slot ?? 1, event.resolvedModel || current.modelId);
-      }
-    }
     if (this.inFlight.has(sessionId)) {
       this.queuedFailures.set(sessionId, { failure, attempt });
       return;
@@ -497,6 +536,7 @@ export class AntigravityRecovery {
     }
     const reason: 'quota' | 'model-unavailable' = modelUnavailableFailure ? 'model-unavailable' : 'quota';
     const slot = current.slot ?? 1;
+    const modelId = failure.modelId || current.modelId;
     let outcome: AntigravityRecoveryOutcome = 'failed';
     let resolveOutcome!: (value: AntigravityRecoveryOutcome) => void;
     const outcomePromise = new Promise<AntigravityRecoveryOutcome>((resolve) => {
@@ -517,10 +557,11 @@ export class AntigravityRecovery {
             ));
         return;
       }
-      if (modelUnavailableFailure) this.host.noteModelUnavailable?.(slot, current.modelId);
+      if (modelUnavailableFailure) this.host.noteModelUnavailable?.(slot, modelId);
       const activeSessions = this.host.activeSessions?.();
-      const decision = await this.host.findFailover(slot, current.modelId, {
+      const decision = await this.host.findFailover(slot, modelId, {
         ...(modelUnavailableFailure ? { reason: 'model-unavailable' as const } : {}),
+        ...(failure.quotaResetMs !== undefined ? { quotaResetMs: failure.quotaResetMs } : {}),
         sessionId,
         ...(activeSessions !== undefined ? { activeSessions } : {}),
       });
@@ -529,7 +570,7 @@ export class AntigravityRecovery {
         return;
       }
       if (decision.kind !== 'switch') {
-        const notice = this.failoverFailureNotice(reason, current.modelId, decision);
+        const notice = this.failoverFailureNotice(reason, modelId, decision);
         if (notice) await this.host.announce(sessionId, notice);
         return;
       }
@@ -558,8 +599,8 @@ export class AntigravityRecovery {
         sessionId,
         modelUnavailableFailure
           ? L(
-              `⚠ Antigravity 账号 ${slot} 的模型 ${current.modelId} 已不可用（可能 Pro 会员已失效），已切换到账号 ${decision.slot}，并在原会话内交接续跑。`,
-              `⚠ Antigravity confirmed model ${current.modelId} is unavailable on account ${slot} (Pro membership may have expired). Switched to account ${decision.slot} and resumed in the same chat.`,
+              `⚠ Antigravity 账号 ${slot} 的模型 ${modelId} 已不可用（可能 Pro 会员已失效），已切换到账号 ${decision.slot}，并在原会话内交接续跑。`,
+              `⚠ Antigravity confirmed model ${modelId} is unavailable on account ${slot} (Pro membership may have expired). Switched to account ${decision.slot} and resumed in the same chat.`,
             )
           : L(
               `⚠ Antigravity 已坐实账号 ${slot} 的当前模型通道额度耗尽，切换到账号 ${decision.slot}，并在原会话内交接续跑。`,
@@ -572,8 +613,9 @@ export class AntigravityRecovery {
       this.inFlight.delete(sessionId);
       this.inFlightOutcomes.delete(sessionId);
       const wasCancelled = this.cancelled.has(sessionId);
+      const superseded = this.attempts.get(sessionId) !== attempt;
       this.cancelled.delete(sessionId);
-      if (wasCancelled || this.disposed) outcome = 'cancelled';
+      if (wasCancelled || this.disposed || superseded) outcome = 'cancelled';
       const next = this.queuedFailures.get(sessionId);
       this.queuedFailures.delete(sessionId);
       if (next && !this.disposed && !wasCancelled && this.attempts.get(sessionId) === next.attempt) {

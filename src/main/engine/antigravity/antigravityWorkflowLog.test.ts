@@ -12,6 +12,7 @@ import {
 const SESSION_ID = '21306894-cc15-4b61-b9ec-e81d8d4ba426';
 const FAST_ID = '28ac66ae-8915-4b31-92b6-6aff9b963309';
 const SLOW_ID = '256a2713-f54e-449b-82ef-1fdeef32c298';
+const RESEARCH_ID = '221a01cc-5635-4c9c-9879-427457fc9748';
 
 const SLOW_RESULT = [
   'SLOW_AGENT_DONE',
@@ -231,6 +232,39 @@ describe('antigravityWorkflowLog', () => {
     expect(final[0]!.agents[1]!.resultPreview).not.toBe(SLOW_RESULT);
   });
 
+  it('解析 research / image-generator / 自定义代理与同 phase 混排的 self 成员', () => {
+    const researchLabel = 'Track 1: Screenshot, fromSurface, NO_SURFACE, pageVisible,…';
+    const researchResult = `agent "${RESEARCH_ID}": the agent ended without calling finish`;
+    const text = [
+      '- [phase] Mixed Agents',
+      `- [agent:research] ${researchLabel}: error (${RESEARCH_ID}): ${researchResult}`,
+      `- [agent:image-generator] Render Image: done (${SLOW_ID}): "image.png"`,
+      '- [agent:custom_reviewer] Review: running',
+      '- [agent:self] Local Summary: queued',
+      `- [agent:research] Track 2: pending (${SESSION_ID})`,
+      '',
+    ].join('\n');
+
+    const agents = parseAntigravityWorkflowTaskLog(text)[0]!.agents;
+    expect(agents.map((agent) => agent.label)).toEqual([
+      researchLabel,
+      'Render Image',
+      'Review',
+      'Local Summary',
+      'Track 2',
+    ]);
+    expect(agents.map((agent) => agent.state)).toEqual([
+      'failed',
+      'done',
+      'running',
+      'queued',
+      'queued',
+    ]);
+    expect(agents[0]).toMatchObject({ id: RESEARCH_ID, resultPreview: researchResult });
+    expect(agents[1]).toMatchObject({ id: SLOW_ID, resultPreview: 'image.png' });
+    expect(agents[4]).toMatchObject({ id: SESSION_ID });
+  });
+
   it('多 phase、同名 role 按出场次序编号，失败/取消状态与长结果不丢正文', () => {
     const longResult = `line-1\nline-2\n${'x'.repeat(5000)}`;
     const text = [
@@ -292,6 +326,10 @@ describe('antigravityWorkflowLog', () => {
       '- [agent:self] Ghost: running trailing',
       '- random - [agent:self] Fake: running',
       '- [agent:self] NoColon running',
+      '- [agent:] Ghost: running',
+      '- [agent:   ] Ghost: running',
+      '- [agent: self] Ghost: running',
+      '- [agent:self ] Ghost: running',
       '- [agent:self] Real: running',
       '',
     ].join('\n');
@@ -347,6 +385,25 @@ describe('antigravityWorkflowLog', () => {
     expect(taskPhases.map((phase) => phase.title)).toEqual(['Background Probe']);
     expect(taskPhases[0]!.agents).toEqual([]);
     expect(parseAntigravityWorkflowCompletionLogs('Workflow "x" completed.')).toBeUndefined();
+  });
+
+  it('completion Logs 遇到 research 汇总行时封闭前一个 Result，不污染结果正文', () => {
+    const completion = [
+      `Workflow "Mixed Agents" failed.`,
+      'Logs:',
+      '- [phase] Mixed Agents',
+      '- [Track 1 Result]',
+      'BEFORE_AGENT_SUMMARY',
+      `- [agent:research] Track 1: error (${FAST_ID}): agent "${FAST_ID}": the agent ended without calling finish`,
+      'AFTER_AGENT_SUMMARY_MUST_NOT_ENTER_RESULT',
+      '</SYSTEM_MESSAGE>',
+    ].join('\n');
+
+    const logs = parseAntigravityWorkflowCompletionLogs(completion);
+    expect(logs?.sections).toEqual([
+      { title: 'Track 1 Result', phaseTitle: 'Mixed Agents', text: 'BEFORE_AGENT_SUMMARY' },
+    ]);
+    expect(logs?.logs).toContain('- [agent:research] Track 1:');
   });
 
   it('子转录累计快照：任务书、实际模型、四桶累计、planner/工具调用数与 finish result', () => {

@@ -492,3 +492,30 @@
 - 完整 `npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0；`oxlint` 对本对话文件 0 error；按契约 417 **未跑全量**。
 - **待用户实测**：重启 CyberSlots 后打开原会话，旧后台命令/子代理/Monitor/Workflow 卡显示“状态未知”、不转圈、不显示后台徽标，后台任务行条不复活；新启动的后台任务、Monitor、Workflow 仍正常显示运行，并在后续真实帧到达后恢复/收口。
 - **行为口诀**：**「兜底标只说明本应用没收到终态：所有活跃面一起停，真实后台与 error 回合不许误伤；后续引擎帧一到就自愈」**。
+
+## 十五、2026-11-23 追加：取消 / 非续跑结算不得播「后台任务已完成」（公告语义与取消语义分家）
+
+### 15.1 问题事实与判据
+
+用户附截图问「最后一行小字说后台任务完成了，但正文后台任务卡还在运行、后台任务 rail 也还在、主进程也没有自动接续」。逐毫秒还原（会话 `59d28f7c`，`agy` slot-6）：
+
+- `13:56:51` 模型用 `manage_task(kill)` 取消 Turn 6 的旧工作流 `task-19`（`13:57:01` 取消、`13:57:19` 转录落盘），但 Turn 8 期间 `isBusyOnAcp()` 暂停转录轮询，这条取消通知整整 30 分钟没被消费，`task-19` 一直挂在后台账本里（每分钟一条 `workflow completion still pending after quiet window`）。
+- `14:27:40` Turn 8 收尾，转录窗口终于把 `task-19` 交给 `workflow.onTaskCompletion` → `settleRun(..., 'canceled')` → `settleBg({expectContinuation:false})`；当时 `background.status` 只发 `change:'terminated'`，会话层见到 `terminated && status==='running'` 就排队公告，1.2 秒防抖后在 Turn 9 的红卡之后写进一条**无名**「后台任务已完成…将在本轮结束后自动接续」。
+- 真正还在跑的是另一条 `ELECTRON_RUN_AS_NODE` 探针命令（`task-138`）：进程从未退出（`ps` 可见、`task-138.log` 0 字节），Turn 8 收尾时被 `promoteAtTurnEnd` 晋升到后台命令台账，于是正文卡与 rail 继续计时，也没有任何接续回合。
+
+判据：**功能设计遗漏 + 取消语义误用** —— `terminated` 一个事实承担了两种语义（「完成且会自起接续」与「不会再续跑」），公告只看 `terminated`；取消路径复用 `settle` 产出 `terminated`；标题取原始命令；异常收尾不回撤已排队的公告定时器。
+
+### 15.2 改法
+
+1. **`expectContinuation?: false` 上线** —— `BackgroundKernel.statusEvent` / `applyTerminal`（含 `applyContinuationClaim` 的残留清零）与 `BackgroundLedger` 快照透传该标记，`EngineStreamEvent` / `ir/types` 双端类型同步；`sessionEventHandlers.applyBackgroundStatusEvent` 只在 `event.expectContinuation !== false` 时排队公告。
+2. **取消走 `revoke`** —— `antigravityBackgroundCommandTracker` 的 `resolveToolUpdateExtra`（工具帧 `canceled`）与 `settle(task.canceled)` 改调 `background.revoke(ledgerKey)`（只减 `alive`、不发 `terminated`、不触发 `continueTurn`）；`antigravityWorkflow.settleRun` 在 `status === 'canceled'` 且宿主提供 `revokeBg` 时走 `revokeBg(run.ledgerKey)`；`AntigravityAdapter` 接 `revokeBg: (key) => this.background.revoke(key)`，并在 `manage_task(kill)` 完成帧上即时 `onTaskCancelled(taskId)`，不再等活跃回合结束后的转录通知。
+3. **标题单行化与继承** —— `compactBgCommandTitle`（`shellCommandTitle` + 取首行 + ≤60 字）统一用于 `track` / `settle` / `promoteAtTurnEnd` / `resolveToolUpdateExtra` / rail 明细；`applyTerminal` 在结算未显式给 `title` 时继承 `liveEntry.title`，不再退化成无名公告。
+4. **异常收尾撤回** —— 新增可选 `cancelBgNotice`（`SessionManager.clearBgNoticeTimers`）：`turn.ended` 为 `cancelled` / `interrupted` / `userStopped` 或非延后 `error` 时撤回该会话尚未落盘的 1.2 秒公告，避免红卡后再冒「已完成」。
+
+### 15.3 验证与待实测
+
+- `backgroundLedger.test.ts`：`expectContinuation:false` 随帧透传、`title` 继承；`antigravityBackgroundCommandTracker.test.ts`：取消发 `reset` 不发 `terminated` 且不 `continueTurn`、多行命令标题被压成单行；`antigravityWorkflow.test.ts`：注入 `revokeBg` 后 `onTaskCancelled` 与 `cancelAll(canceled)` 都只 `revoke` 不 `settle`；`SessionManager.messageStore.test.ts`：`expectContinuation:false` 不排队公告、取消 / 非延后 error 收尾撤回公告（该文件本轮被并行会话的 `settings.onChanged` 装配缺口整体阻断，属仓库级已知红项，非本模块改动引入）。
+- 定向 19 文件 / **287 例**（本模块相关全绿）；本次改动文件 `oxlint` 0/0；按契约 417 **未跑全量**。
+- **待用户实测**：取消后台命令 / `run_workflow` 后不再出现「后台任务已完成」；真正会唤醒主回合的后台任务结束时公告带单行标题；主回合随后取消或报错时 1.2 秒内不再补公告。
+
+**行为口诀**：**「取消走 revoke，不接续就别报完成；公告只说人写标题」**。

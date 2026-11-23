@@ -1258,6 +1258,13 @@ describe('AntigravityAdapter · run_workflow 聚合卡', () => {
     status: 'DONE',
     content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-19T14:27:28Z sender=${WF_TASK_ID} priority=MESSAGE_PRIORITY_HIGH content=Task id "${WF_TASK_ID}" finished with result:\nWorkflow "${WF_DESC}" completed.\nLogs:\n- [phase] Background Probe\n- [Fast Agent Result]\nFAST_AGENT_DONE\n- [Slow Agent Result]\nSLOW_AGENT_DONE\n</SYSTEM_MESSAGE>`,
   };
+  const WF_CANCEL_COMPLETION = {
+    step_index: 7,
+    source: 'SYSTEM',
+    type: 'SYSTEM_MESSAGE',
+    status: 'DONE',
+    content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-23T15:30:00Z sender=${WF_TASK_ID} priority=MESSAGE_PRIORITY_HIGH content=Task id "${WF_TASK_ID}" was canceled with result:\nWorkflow "${WF_DESC}" canceled.\n</SYSTEM_MESSAGE>`,
+  };
 
   function writeAt(file: string, text: string): void {
     mkdirSync(dirname(file), { recursive: true });
@@ -1599,6 +1606,87 @@ describe('AntigravityAdapter · run_workflow 聚合卡', () => {
     expect(of(h.events, 'background.status').some((event) => event.change === 'started')).toBe(
       false,
     );
+  });
+
+  it('活跃 Turn 2 内 manage_task(kill) 完成即取消 research workflow，迟到转录通知不重复结算', async () => {
+    const root = wfRoot();
+    const appData = join(root, 'app-data');
+    const txFile = wfTranscriptPath(appData);
+    const taskLog = wfTaskLogPath(appData);
+    writeAt(txFile, '');
+    writeAt(taskLog, [
+      '- [phase] Background Probe',
+      `- [agent:research] Track 1: Screenshot: running (${WF_FAST_ID})`,
+      '',
+    ].join('\n'));
+    const h = createAntigravityHarness({
+      sessionId: WF_SESSION,
+      adapter: {
+        permissionMode: 'yolo',
+        selfResumedQuietMs: 20,
+        transcriptPollMs: 10,
+        workflowPollMs: 10,
+        workflowDrainMs: 30_000,
+        acpArgs: ['acp', '--app-data-dir', appData],
+      },
+      promptHandler: `
+        if (promptCount === 1) {
+          const args = ${JSON.stringify(WF_INPUT)};
+          update({ sessionUpdate: 'tool_call', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'completed', rawInput: args });
+          result(message.id, { stopReason: 'end_turn' });
+          continue;
+        }
+        fs.appendFileSync(${JSON.stringify(txFile)}, ${JSON.stringify(`${JSON.stringify(WF_CANCEL_COMPLETION)}\n`)});
+        const killArgs = { Action: 'kill', TaskId: '${WF_TASK_ID}' };
+        update({ sessionUpdate: 'tool_call', toolCallId: 'call_manage_kill', title: 'Run manage_task', status: 'in_progress', rawInput: killArgs });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'call_manage_kill', status: 'completed' });
+        setTimeout(() => result(message.id, { stopReason: 'end_turn' }), 500);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('run workflow');
+    writeAt(txFile, `${[WF_PLANNER_ROW, WF_BACKGROUND_ROW].map((row) => JSON.stringify(row)).join('\n')}\n`);
+    await waitFor(() => {
+      const workflow = latestWorkflow(h.events)?.content?.workflow;
+      return workflow?.taskId === WF_TASK_ID && workflow.phases[0]?.agents[0]?.id === WF_FAST_ID;
+    });
+    expect(latestWorkflow(h.events)?.status).toBe('in_progress');
+
+    const turn2 = h.adapter.prompt('cancel workflow');
+    await waitFor(() => of(h.events, 'tool.upsert').filter((event) => event.toolCallId === 'call_manage_kill').at(-1)?.status === 'completed');
+
+    expect(latestWorkflow(h.events)?.status).toBe('canceled');
+    expect(latestWorkflow(h.events)?.content?.workflow?.phases[0]?.agents[0]).toMatchObject({
+      id: WF_FAST_ID,
+      label: 'Track 1: Screenshot',
+      state: 'cancelled',
+    });
+    const manageCard = of(h.events, 'tool.upsert').filter((event) => event.toolCallId === 'call_manage_kill').at(-1);
+    expect(manageCard).toMatchObject({
+      title: 'Run manage_task',
+      status: 'completed',
+    });
+    expect(of(h.events, 'background.task.settled').filter((event) => event.status === 'canceled')).toHaveLength(1);
+    expect(
+      of(h.events, 'turn.ended').some((event) => event.turnId === manageCard?.turnId),
+      '必须在 manage_task 所属活跃回合结束前完成收口',
+    ).toBe(false);
+
+    const workflowFrameCount = workflowCards(h.events).length;
+    const settledCount = of(h.events, 'background.task.settled').length;
+    await turn2;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(workflowCards(h.events)).toHaveLength(workflowFrameCount);
+    expect(of(h.events, 'background.task.settled')).toHaveLength(settledCount);
+    expect(of(h.events, 'turn.ended').filter((event) => event.turnId === manageCard?.turnId)).toHaveLength(1);
+    expect(of(h.events, 'turn.ended').find((event) => event.turnId === manageCard?.turnId)?.stopReason).toBe('end_turn');
+    expect(of(h.events, 'error')).toHaveLength(0);
   });
 
   it('cancel：活跃 workflow 卡同批 canceled，rail 与账本成对结算', async () => {

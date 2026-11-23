@@ -31,6 +31,7 @@ export interface BackgroundStatusSnapshot {
   alive: number;
   pending: number;
   title?: string;
+  expectContinuation?: false;
 }
 
 export interface BackgroundLedgerHost {
@@ -274,6 +275,7 @@ export class BackgroundLedger {
         alive: ev.alive,
         pending: ev.pending,
         ...(ev.title !== undefined ? { title: ev.title } : {}),
+        ...(ev.expectContinuation === false ? { expectContinuation: false } : {}),
       };
       this.shadow?.recordKernel({ type: 'background.status', ...snap });
       this.host.emit(snap);

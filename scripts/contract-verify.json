@@ -2893,6 +2893,21 @@
         "src/main/engine/claude/claudeGoalRuntime.ts",
         "src/main/engine/claude/claudeControlPlane.ts"
       ]
+    },
+    "654": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/backgroundLedger.test.ts",
+        "src/main/engine/antigravity/antigravityBackgroundCommandTracker.test.ts",
+        "src/main/engine/SessionManager.messageStore.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/backgroundKernel.ts",
+        "src/main/engine/backgroundLedger.ts",
+        "src/main/engine/session/sessionEventHandlers.ts",
+        "src/main/engine/antigravity/antigravityBackgroundCommandTracker.ts",
+        "src/main/engine/antigravity/antigravityWorkflow.ts"
+      ]
     }
   }
 }

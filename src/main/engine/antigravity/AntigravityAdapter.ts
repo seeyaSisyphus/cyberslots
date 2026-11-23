@@ -70,9 +70,10 @@ import {
   type AntigravityAcpProcessOptions,
 } from './AntigravityAcpProcess';
 import { acpConfigValues as configValues, acpToolStatus } from '../acp/acpWire';
-import { resolveAntigravityModelId, resumeOrLoadAntigravitySession } from './antigravityAcp';
+import { acpToolOutputText, resolveAntigravityModelId, resumeOrLoadAntigravitySession } from './antigravityAcp';
 import { AntigravityBackgroundCommandTracker } from './antigravityBackgroundCommandTracker';
 import {
+  extractAntigravityManageTaskKill,
   parseAntigravityTaskCompletion,
   parseAntigravityTaskWaitInput,
   type OpenExecuteToolSummary,
@@ -84,9 +85,11 @@ import {
   canResumeIdleTranscriptWatch,
   hasAntigravitySpontaneousStopNotice,
   isSelfResumedTurnBusy,
+  parseAntigravitySubagentFailure,
   parseAntigravitySubagentMessage,
   runAntigravityInteractionContinuation,
   settleAntigravitySpontaneousTurnStop,
+  type AntigravitySubagentFailure,
   type AntigravitySubagentMessage,
   type SelfResumedTranscriptPeek,
 } from './antigravityContinuation';
@@ -135,6 +138,7 @@ import {
 import {
   ANTIGRAVITY_ACP_VERIFIED_VERSION,
   antigravityCliMissingMessage,
+  antigravitySpawnEnv,
   antigravityVersionAtLeast,
   probeAntigravityVersion,
   resolveAntigravityCli,
@@ -162,6 +166,8 @@ const NOOP_QUOTA_CLASSIFIER: AntigravityQuotaClassifier = {
 export const SELF_RESUMED_QUIET_MS = 30_000;
 /** 后台任务/子代理全结清后，等待 agy 将接续 PLANNER_RESPONSE 写入转录的保鲜期限（SSOT 定义于 `antigravityContinuation`）。 */
 export { ANTIGRAVITY_BG_PENDING_TIMEOUT_MS };
+
+const EXECUTOR_FAILURE_ATTRIBUTION_WAIT_MS = 1_000;
 
 type AntigravitySessionState = NewSessionResponse | (LoadSessionResponse & Partial<NewSessionResponse>);
 
@@ -287,6 +293,10 @@ export class AntigravityAdapter
   private turnFailureLogMark: AntigravityFailureLogMark | undefined;
   private preserveNextFailureLogMark = false;
   private backgroundFailureLatched = false;
+  private pendingExecutorFailure: AntigravityFailureDetail | undefined;
+  private pendingExecutorFailureAt = 0;
+  private pendingExecutorFailureTimer: NodeJS.Timeout | undefined;
+  private readonly workerFailureCredits = new Map<string, number>();
   private turnError: { message: string; code?: string; transient?: boolean; quotaExhausted?: boolean } | undefined;
   private droppedModelExpected: string | undefined;
   private readonly background: BackgroundLedger;
@@ -471,6 +481,7 @@ export class AntigravityAdapter
           this.bgCommands.settle(task, false);
         },
         onSubagentMessage: (msg) => this.settleSubagentCompletion(msg, false),
+        onSubagentFailure: (failure) => this.settleSubagentFailure(failure),
         onOpenTurn: () => this.adoptTranscriptTurn(),
         onThinking: (text) => {
           this.turnWatchdog.feed();
@@ -494,6 +505,7 @@ export class AntigravityAdapter
           void this.runInteractionContinuationPrompt();
         },
         onBackgroundTaskStarted: (taskId) => this.bgCommands.linkUnlinked(taskId),
+        hasPendingExecutorFailure: () => this.pendingExecutorFailure !== undefined,
         pollExecutorFailure: () => this.pollExecutorFailure(),
         onExecutorFailure: (detail) => this.finishTranscriptFailure(detail),
       },
@@ -547,6 +559,7 @@ export class AntigravityAdapter
           this.liveToolIds.delete(key);
         },
         registerBg: (key, bgOpts) => this.background.register(key, bgOpts),
+        revokeBg: (key) => this.background.revoke(key),
         settleBg: (settleOpts) => this.background.settle(settleOpts),
         readTaskLog: (taskId) =>
           readAntigravityWorkflowTaskLog(this.sessionId, taskId, {
@@ -778,8 +791,8 @@ export class AntigravityAdapter
       command: spec.command,
       args: spec.args,
       cwd: this.opts.cwd,
-      env: this.opts.env,
-      ...(spec.shell ? { shell: true } : {}),
+      env: antigravitySpawnEnv(spec, this.opts.env),
+      shell: spec.shell === true,
       handlers: {
         sessionUpdate: async (params) => this.onSessionUpdate(params),
         requestPermission: async (params) => this.onPermissionRequest(params),
@@ -1443,6 +1456,8 @@ export class AntigravityAdapter
     this.suppression.clearPromptPrepare();
     this.suppression.cancelReplaySettlements();
     this.suppression.suppressPostCancel(this.turnId);
+    this.clearPendingExecutorFailure();
+    this.workerFailureCredits.clear();
     this.subagents.dispose();
     this.transcriptWatcher.stop();
     this.workflow.dispose();
@@ -1643,6 +1658,11 @@ export class AntigravityAdapter
   }
 
   private onUserMessage(text: string): void {
+    const subagentFailure = parseAntigravitySubagentFailure(text);
+    if (subagentFailure) {
+      this.settleSubagentFailure(subagentFailure);
+      return;
+    }
     const waiting = parseAntigravityTaskWaitInput(text);
     if (waiting) {
       this.bgCommands.markWaiting(waiting);
@@ -1657,6 +1677,33 @@ export class AntigravityAdapter
     const message = parseAntigravitySubagentMessage(text);
     if (!message) return;
     this.settleSubagentCompletion(message, true);
+  }
+
+  private settleSubagentFailure(failure: AntigravitySubagentFailure): void {
+    if (!this.subagents.failWorker(failure)) return;
+    if (this.pendingExecutorFailure?.detail === failure.detail) {
+      this.clearPendingExecutorFailure();
+    } else {
+      this.workerFailureCredits.delete(failure.detail);
+      this.workerFailureCredits.set(failure.detail, (this.workerFailureCredits.get(failure.detail) ?? 0) + 1);
+      while (this.workerFailureCredits.size > 32) {
+        const oldest = this.workerFailureCredits.keys().next().value;
+        if (oldest === undefined) break;
+        this.workerFailureCredits.delete(oldest);
+      }
+    }
+    log.info('engine.antigravity', 'subagent failure received', {
+      childId: failure.childId,
+      turnActive: this.turnActive,
+    });
+  }
+
+  private consumeWorkerFailureCredit(detail: string): boolean {
+    const count = this.workerFailureCredits.get(detail) ?? 0;
+    if (count <= 0) return false;
+    if (count === 1) this.workerFailureCredits.delete(detail);
+    else this.workerFailureCredits.set(detail, count - 1);
+    return true;
   }
 
   private settleSubagentCompletion(message: AntigravitySubagentMessage, adoptOverAcp: boolean): void {
@@ -1756,6 +1803,22 @@ export class AntigravityAdapter
     if (turnId === this.turnId && !this.seenToolCallIds.has(id)) this.turnHasVisibleOutput = true;
     this.seenToolCallIds.add(id);
     if (!this.suppression.postCancel) {
+      const outputText = acpToolOutputText(update);
+      const killedTaskId = extractAntigravityManageTaskKill({
+        toolName: decoded.toolFrame.toolName ?? existing?.toolName,
+        title: effectiveTitle,
+        ...(rawInput ? { rawInput } : {}),
+        status,
+        outputText,
+      });
+      if (
+        killedTaskId &&
+        !this.workflow.onTaskCancelled(killedTaskId) &&
+        this.bgCommands.byTask.has(killedTaskId)
+      ) {
+        const output = outputText ?? `Task "${killedTaskId}" cancelled.`;
+        this.bgCommands.settle({ taskId: killedTaskId, text: output, output, canceled: true }, false);
+      }
       this.subagents.dispatch(update, rawInput, status, effectiveTitle, mergedExtra?.receipt === false);
     }
     if (this.selfResumed) this.subagents.scheduleBinding();
@@ -1769,6 +1832,10 @@ export class AntigravityAdapter
 
   private consumeTranscriptWindowSteps(steps: readonly AntigravityTranscriptStep[]): void {
     for (const step of steps) {
+      if (step.kind === 'system' && step.subagentFailure) {
+        this.settleSubagentFailure(step.subagentFailure);
+        continue;
+      }
       if (step.kind === 'planner') {
         for (const call of step.toolCalls) {
           if (call.name.toLowerCase() !== 'run_workflow') continue;
@@ -1825,7 +1892,31 @@ export class AntigravityAdapter
   }
 
   private resetFailureLogMark(): void {
+    this.workerFailureCredits.clear();
     this.turnFailureLogMark = antigravityFailureLogMark(antigravityCliLogDir(this.opts.env), this.process?.pid);
+  }
+
+  private clearPendingExecutorFailure(): void {
+    this.pendingExecutorFailure = undefined;
+    this.pendingExecutorFailureAt = 0;
+    if (this.pendingExecutorFailureTimer) clearTimeout(this.pendingExecutorFailureTimer);
+    this.pendingExecutorFailureTimer = undefined;
+  }
+
+  private armPendingExecutorFailureTimer(): void {
+    if (this.pendingExecutorFailureTimer || this.disposed) return;
+    this.pendingExecutorFailureTimer = setTimeout(() => {
+      this.pendingExecutorFailureTimer = undefined;
+      if (!this.pendingExecutorFailure || this.disposed) return;
+      if (this.subagents.hasPendingWork) {
+        this.armPendingExecutorFailureTimer();
+        return;
+      }
+      const pending = this.pendingExecutorFailure;
+      this.clearPendingExecutorFailure();
+      this.finishTranscriptFailure(pending);
+    }, EXECUTOR_FAILURE_ATTRIBUTION_WAIT_MS);
+    this.pendingExecutorFailureTimer.unref?.();
   }
 
   private pollExecutorFailure(): AntigravityFailureDetail | undefined {
@@ -1836,7 +1927,25 @@ export class AntigravityAdapter
       this.process?.pid,
     );
     this.turnFailureLogMark = polled.mark;
-    return this.backgroundFailureLatched ? undefined : polled.detail;
+    if (this.backgroundFailureLatched) return undefined;
+    const detail = polled.detail;
+    if (detail?.kind === 'quota' || detail?.kind === 'transient') {
+      if (this.consumeWorkerFailureCredit(detail.detail)) return undefined;
+      if (this.subagents.hasPendingWork || !this.pendingExecutorFailure) {
+        if (!this.pendingExecutorFailure) this.pendingExecutorFailureAt = Date.now();
+        this.pendingExecutorFailure = detail;
+        this.armPendingExecutorFailureTimer();
+        return undefined;
+      }
+    }
+    if (this.pendingExecutorFailure && this.subagents.hasPendingWork) return undefined;
+    if (this.pendingExecutorFailure && Date.now() - this.pendingExecutorFailureAt < EXECUTOR_FAILURE_ATTRIBUTION_WAIT_MS) return undefined;
+    if (this.pendingExecutorFailure) {
+      const pending = this.pendingExecutorFailure;
+      this.clearPendingExecutorFailure();
+      return pending;
+    }
+    return detail;
   }
 
   private finishTranscriptFailure(detail: AntigravityFailureDetail): void {

@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { antigravityBackgroundTaskId, parseAntigravityTaskCompletion, parseAntigravityTaskWaitInput } from './antigravityBackgroundTask';
+import {
+  antigravityBackgroundTaskId,
+  extractAntigravityManageTaskKill,
+  parseAntigravityTaskCompletion,
+  parseAntigravityTaskWaitInput,
+} from './antigravityBackgroundTask';
 
 describe('antigravityBackgroundTask', () => {
   it('只从真实后台回执头提取 task id，前台命令输出或源码引用绝不误判', () => {
@@ -65,5 +70,94 @@ describe('antigravityBackgroundTask', () => {
     expect(parseAntigravityTaskCompletion('<SYSTEM_MESSAGE>\n[Message] sender=session/task-2 content=Task id "session/task-1" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>')).toBeUndefined();
     expect(parseAntigravityTaskCompletion('用户消息：继续')).toBeUndefined();
     expect(parseAntigravityTaskCompletion('<SYSTEM_MESSAGE>\n[Message] sender=41f7a528-f383-4340-bd5f-cab108c14233 content=done')).toBeUndefined();
+  });
+
+  describe('extractAntigravityManageTaskKill', () => {
+    const taskId = 'session/task-19';
+
+    it('只认 completed 的 manage_task，并兼容 Action 大小写与三种工具身份字段', () => {
+      expect(extractAntigravityManageTaskKill({
+        toolName: 'manage_task',
+        rawInput: { Action: 'KILL', TaskId: taskId },
+        status: 'completed',
+      })).toBe(taskId);
+      expect(extractAntigravityManageTaskKill({
+        title: '  Run Manage_Task  ',
+        rawInput: { action: ' kill ', task_id: taskId },
+        status: 'completed',
+      })).toBe(taskId);
+      expect(extractAntigravityManageTaskKill({
+        rawInput: { name: 'manage_task', Action: 'Kill', taskId },
+        status: 'completed',
+      })).toBe(taskId);
+    });
+
+    it('rawInput 未给 Action 时只凭精确取消回执兜底', () => {
+      expect(extractAntigravityManageTaskKill({
+        toolName: 'run manage_task',
+        status: 'completed',
+        outputText: `Task "${taskId}" cancelled.`,
+      })).toBe(taskId);
+      expect(extractAntigravityManageTaskKill({
+        toolName: 'manage_task',
+        rawInput: { Action: ' ' },
+        status: 'completed',
+        outputText: `Task "${taskId}" canceled.`,
+      })).toBe(taskId);
+      expect(extractAntigravityManageTaskKill({
+        toolName: 'manage_task',
+        status: 'completed',
+        outputText: `Task id "${taskId}" was canceled with result:`,
+      })).toBeUndefined();
+    });
+
+    it.each(['status', 'list', 'send_input'])('显式 Action=%s 不借取消文本误杀', (action) => {
+      expect(extractAntigravityManageTaskKill({
+        toolName: 'manage_task',
+        rawInput: { Action: action, TaskId: taskId },
+        status: 'completed',
+        outputText: `Task "${taskId}" cancelled.`,
+      })).toBeUndefined();
+    });
+
+    it.each(['in_progress', 'failed'])('工具状态为 %s 时放行', (status) => {
+      expect(extractAntigravityManageTaskKill({
+        toolName: 'manage_task',
+        rawInput: { Action: 'kill', TaskId: taskId },
+        status,
+      })).toBeUndefined();
+    });
+
+    it.each([
+      'manage_task error: execution failed',
+      'Task not found: session/task-19',
+      'invalid TaskId',
+      'Error: task could not be cancelled',
+      'Failed: task was not canceled',
+    ])('明确失败输出不误杀：%s', (outputText) => {
+      expect(extractAntigravityManageTaskKill({
+        toolName: 'manage_task',
+        rawInput: { Action: 'kill', TaskId: taskId },
+        status: 'completed',
+        outputText,
+      })).toBeUndefined();
+    });
+
+    it('非 manage_task 或模糊子串工具名一律放行', () => {
+      expect(extractAntigravityManageTaskKill({
+        toolName: 'run_manage_task',
+        title: 'Run manage_task_now',
+        rawInput: { name: 'manage_task_status', Action: 'kill', TaskId: taskId },
+        status: 'completed',
+      })).toBeUndefined();
+    });
+
+    it.each(['task-19', 'session/task-', 'session/task-19 extra', 'session/other-19'])('非法 taskId 放行：%s', (TaskId) => {
+      expect(extractAntigravityManageTaskKill({
+        toolName: 'manage_task',
+        rawInput: { Action: 'kill', TaskId },
+        status: 'completed',
+      })).toBeUndefined();
+    });
   });
 });

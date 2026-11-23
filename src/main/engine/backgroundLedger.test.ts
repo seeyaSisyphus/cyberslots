@@ -34,18 +34,26 @@ describe('backgroundLedger 不变量', () => {
     expect(events.map((e) => e.change)).toEqual(['started', 'terminated', 'reset']);
   });
 
-  it('★ expectContinuation:false：终态只减 alive，不产生待接续 pending（Monitor 口径）', () => {
+  it('★ expectContinuation:false：终态只减 alive、透传 expectContinuation:false 并继承 register 标题', () => {
     const { ledger, events } = makeLedger({ pendingChannel: true, pendingTtlMs: 30_000 });
-    ledger.register('m');
+    ledger.register('m', { title: 'Monitor 观察' });
     ledger.settle({ key: 'm', onUnderflow: 'ignore', expectContinuation: false });
     expect(ledger.alive).toBe(0);
     expect(ledger.pending).toBe(0);
-    expect(events.at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 0 });
+    expect(events.at(-1)).toMatchObject({
+      change: 'terminated',
+      alive: 0,
+      pending: 0,
+      title: 'Monitor 观察',
+      expectContinuation: false,
+    });
 
-    // 缺省档不变：普通后台任务终态仍进 pending（等引擎自起的接续回合认领）。
-    ledger.register('a');
+    // 缺省档不变：普通后台任务终态仍进 pending（等引擎自起的接续回合认领），且不带 expectContinuation: false。
+    ledger.register('a', { title: '后台编译' });
     ledger.settle({ key: 'a', onUnderflow: 'ignore' });
     expect(ledger.pending).toBe(1);
+    expect(events.at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 1, title: '后台编译' });
+    expect('expectContinuation' in events.at(-1)!).toBe(false);
   });
 
   it('alive 地板不为负：重复终态 / 无登记终态都不产生负数', () => {

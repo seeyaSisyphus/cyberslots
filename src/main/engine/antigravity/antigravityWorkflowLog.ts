@@ -25,7 +25,7 @@ export const ANTIGRAVITY_WORKFLOW_TOOL_TITLE = 'Run run_workflow';
 const PENDING_AGENT_PREFIX = 'agy-workflow-pending:';
 const UUID_SOURCE = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
 const AGENT_LINE_RE = new RegExp(
-  `^- \\[agent:self\\] (.+?): (running|done|failed|error|canceled|cancelled|stopped|pending|queued)(?: \\((${UUID_SOURCE})\\))?(?:: (.*))?$`,
+  `^- \\[agent:[^\\]\\s](?:[^\\]]*[^\\]\\s])?\\] (.+?): (running|done|failed|error|canceled|cancelled|stopped|pending|queued)(?: \\((${UUID_SOURCE})\\))?(?:: (.*))?$`,
 );
 const PHASE_LINE_RE = /^- \[phase\] (.+)$/;
 const LOGS_MARKER_RE = /^Logs:[ \t]*$/m;
@@ -108,7 +108,7 @@ export interface AntigravityWorkflowTaskLogOptions {
 /**
  * 官方 `task-<n>.log` 全量快照 → `WorkflowPhaseView[]`。
  *
- * 语法只认 `- [phase] <title>` 与 `- [agent:self] <role>: <state>[ (<uuid>)][: <result>]`；
+ * 语法只认 `- [phase] <title>` 与 `- [agent:<type>] <role>: <state>[ (<uuid>)][: <result>]`；
  * 其余行（日志正文、`- [<role> Result]` 结果块、残缺行）一律忽略。同一 phase + role
  * 按出场次序编号，因而无 id 快照与随后补 UUID 的快照能稳定命中同一成员。
  */

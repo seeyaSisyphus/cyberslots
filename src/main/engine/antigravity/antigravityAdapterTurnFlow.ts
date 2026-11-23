@@ -18,7 +18,14 @@ import type { buildToolContent } from '../toolCard';
 import type { TurnWatchdog } from '../turnWatchdog';
 import { resolveAntigravityModelId } from './antigravityAcp';
 import type { AntigravityBackgroundCommandTracker } from './antigravityBackgroundCommandTracker';
-import { antigravityTerminalFailure, readAntigravityFailureLog, parseAntigravityFailureLog, antigravityFailureError, type AntigravityFailureLogMark } from './antigravityFailure';
+import {
+  antigravityTerminalFailure,
+  readAntigravityFailureLog,
+  parseAntigravityFailureLog,
+  parseAntigravityTerminalNotice,
+  antigravityFailureError,
+  type AntigravityFailureLogMark,
+} from './antigravityFailure';
 import { computeSelfResumedStopNoticeDelay } from './antigravityContinuation';
 import { isAntigravityAuthRequired } from './antigravityProtocol';
 import { decidePromptStop } from './antigravityStopPolicy';
@@ -182,11 +189,12 @@ export async function resolveAntigravityTurnDecision(
   stopReason: string,
 ): Promise<void> {
   const tail = host.getTurnTextTail();
+  const terminalFailure = antigravityTerminalFailure(tail);
   const decision = decidePromptStop({
     stopReason,
     tail,
     quotaNotice: host.quota.quotaNotice(tail) ?? undefined,
-    terminalFailure: antigravityTerminalFailure(tail),
+    terminalFailure,
   });
   if (decision.kind !== 'unknown') {
     host.kernel.applyDecodeResult(
@@ -223,6 +231,7 @@ export async function resolveAntigravityTurnDecision(
       detail = readAntigravityFailureLog(mark);
     }
     detail ??= parseAntigravityFailureLog(host.getStderrTail().slice(-12).join('\n'));
+    detail ??= parseAntigravityTerminalNotice(terminalFailure);
     compatAudit.record('antigravity', 'protocol-mismatch', 'agent terminated notice', detail?.kind ?? 'unknown');
     host.setTurnError(antigravityFailureError(detail));
     host.finishTurn('error');

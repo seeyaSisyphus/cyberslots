@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 157195,
+      "max": 158213,
       "updatedAt": "2026-11-23",
-      "reason": "新增契约 652（外部 CLI 启动解析与 shell 参数边界：PATH 裸命令/shim 必须解析真实入口 + 数组直传 + shell-spawn-guard 登记兜底棘轮 + ELECTRON_RUN_AS_NODE）与 653（resume 会话身份回执校验：首帧 id 不符即中止降级补种，绝不静默采纳空会话）：2026-11-23 Windows 自定义 ccode + 多行 system prompt 经 shell 拼接导致 --resume 丢失、静默失忆事故的机制收口，属跨引擎通用不变式；engine.md 原预算已无余量，仅上调到本次实测体积"
+      "reason": "新增契约 654（后台任务「无接续结算」与完成公告分离：expectContinuation:false 上线、取消走 revoke、标题单行化与台账继承、异常收尾撤回未落盘公告）：2026-11-23 取消后台任务仍播「已完成」且 401 被误判登录失效事故的跨引擎语义收口；engine.md 原预算已无余量，仅上调到本次实测体积"
     }
   },
   "history": [
@@ -119,6 +119,13 @@
       "from": 155350,
       "to": 157195,
       "reason": "新增契约 652（外部 CLI 启动解析与 shell 参数边界：PATH 裸命令/shim 必须解析真实入口 + 数组直传 + shell-spawn-guard 登记兜底棘轮 + ELECTRON_RUN_AS_NODE）与 653（resume 会话身份回执校验：首帧 id 不符即中止降级补种，绝不静默采纳空会话）：2026-11-23 Windows 自定义 ccode + 多行 system prompt 经 shell 拼接导致 --resume 丢失、静默失忆事故的机制收口，属跨引擎通用不变式；engine.md 原预算已无余量，仅上调到本次实测体积"
+    },
+    {
+      "at": "2026-11-23",
+      "file": "engine.md",
+      "from": 157195,
+      "to": 158213,
+      "reason": "新增契约 654（后台任务「无接续结算」与完成公告分离：expectContinuation:false 上线、取消走 revoke、标题单行化与台账继承、异常收尾撤回未落盘公告）：2026-11-23 取消后台任务仍播「已完成」且 401 被误判登录失效事故的跨引擎语义收口；engine.md 原预算已无余量，仅上调到本次实测体积"
     }
   ]
 }

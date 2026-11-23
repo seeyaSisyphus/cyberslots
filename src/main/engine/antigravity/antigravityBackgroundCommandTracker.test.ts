@@ -118,4 +118,44 @@ describe('AntigravityBackgroundCommandTracker', () => {
     // Prevent unused vi import warning check
     expect(vi).toBeDefined();
   });
+
+  it('canceled task revokes ledger without terminated/continueTurn, and sanitizes multiline titles', () => {
+    const multilineCmd = 'bash -lc "\necho step1\necho step2\n"';
+    const ctx = makeTracker({
+      commandArgs: { 'call-cancel': multilineCmd },
+      openTools: [{ id: 'call-promote', title: multilineCmd, command: multilineCmd, status: 'in_progress' }],
+    });
+
+    ctx.tracker.track(
+      {
+        toolCallId: 'call-cancel',
+        content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: sess/task-10' } }],
+      },
+      'in_progress',
+      multilineCmd,
+    );
+    const startedEv = ctx.events.find(
+      (e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status' && e.change === 'started',
+    );
+    expect(startedEv?.title).not.toContain('\n');
+
+    ctx.tracker.settle({ taskId: 'sess/task-10', text: 'cancelled', output: '', canceled: true }, true);
+    expect(ctx.continueReasons).toEqual([]);
+    expect(ctx.events.some((e) => e.type === 'background.status' && e.change === 'terminated')).toBe(false);
+    expect(ctx.events.some((e) => e.type === 'background.status' && e.change === 'reset')).toBe(true);
+    expect(ctx.events.some((e) => e.type === 'background.task.settled' && e.taskId === 'sess/task-10' && e.status === 'canceled')).toBe(true);
+
+    // Direct canceled tool update & promoted multiline title
+    ctx.tracker.promoteAtTurnEnd([]);
+    const promotedEv = ctx.events.filter(
+      (e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status' && e.change === 'started',
+    ).at(-1);
+    expect(promotedEv?.title).not.toContain('\n');
+
+    const beforeTerminated = ctx.events.filter((e) => e.type === 'background.status' && e.change === 'terminated').length;
+    ctx.tracker.resolveToolUpdateExtra('call-promote', 'canceled', { toolCallId: 'call-promote' }, { text: 'aborted' });
+    expect(ctx.events.filter((e) => e.type === 'background.status' && e.change === 'terminated')).toHaveLength(beforeTerminated);
+    expect(ctx.events.filter((e) => e.type === 'background.status').at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+    expect(ctx.events.some((e) => e.type === 'background.task.settled' && e.taskId === 'call:call-promote' && e.status === 'canceled')).toBe(true);
+  });
 });

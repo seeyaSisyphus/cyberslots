@@ -685,6 +685,7 @@ export class SessionManager implements SessionPort {
       syncContextWindowForModel: (sessionId, modelId) => this.syncContextWindowForModel(sessionId, modelId),
       scheduleDeferredRealize: (sessionId) => this.scheduleDeferredRealize(sessionId),
       queueBgNotice: (sessionId, name) => this.queueBgNotice(sessionId, name),
+      cancelBgNotice: (sessionId) => this.clearBgNoticeTimers(sessionId),
       announceGoalDone: (sessionId, objective, timeUsedSeconds) => this.announceGoalDone(sessionId, objective, timeUsedSeconds),
       flushPendingSteerEcho: (sessionId, messageId, turnId) => this.flushPendingSteerEcho(sessionId, messageId, turnId),
       cancelPendingSteerEcho: (sessionId, messageId) => this.cancelPendingSteerEcho(sessionId, messageId),

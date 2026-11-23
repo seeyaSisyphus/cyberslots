@@ -853,6 +853,43 @@ describe('SessionManager × messageStore 接线', () => {
     }
   });
 
+  it('后台任务完成公告：expectContinuation:false 不入队，且异常/取消结束回合撤销未落盘公告', async () => {
+    vi.useFakeTimers();
+    try {
+      const sm = makeSM();
+      injectSession(sm, 's1', 'antigravity');
+      (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!.meta.status = 'running';
+      fire(sm, 's1', {
+        type: 'background.status',
+        change: 'terminated',
+        alive: 0,
+        pending: 0,
+        title: 'monitor',
+        expectContinuation: false,
+      });
+      await vi.advanceTimersByTimeAsync(1300);
+      expect(sm.getMessages('s1').filter((m) => m.kind === 'system')).toHaveLength(0);
+
+      // 合法续跑公告入队后，若本轮在 1200ms 合并窗内以 error（非延迟完成）或 userStopped 收尾，应撤销定时器
+      fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+      (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!.meta.status = 'running';
+      fire(sm, 's1', { type: 'background.status', change: 'terminated', alive: 0, pending: 1, title: '任务丙' });
+      fire(sm, 's1', { type: 'error', turnId: 1, source: 'provider', message: 'boom', code: 'antigravity-upstream-terminated' });
+      fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
+      await vi.advanceTimersByTimeAsync(1300);
+      expect(sm.getMessages('s1').filter((m) => m.kind === 'system' && (m as { notice?: { type?: string } }).notice?.type === 'bgDone')).toHaveLength(0);
+
+      fire(sm, 's1', { type: 'turn.started', turnId: 2 });
+      (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!.meta.status = 'running';
+      fire(sm, 's1', { type: 'background.status', change: 'terminated', alive: 0, pending: 1, title: '任务丁' });
+      fire(sm, 's1', { type: 'turn.ended', turnId: 2, stopReason: 'cancelled', userStopped: true });
+      await vi.advanceTimersByTimeAsync(1300);
+      expect(sm.getMessages('s1').filter((m) => m.kind === 'system' && (m as { notice?: { type?: string } }).notice?.type === 'bgDone')).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('渲染层全程不在场（窗口销毁/冻结）：磁盘仍完整记录整回合', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'claude');

@@ -346,6 +346,14 @@ function applyTurnEndedEvent(
     hasActiveDerived,
     hasPendingDerivedContinuation: hasPendingContinuation,
   });
+  if (
+    nextEvent.userStopped === true ||
+    nextEvent.stopReason === 'cancelled' ||
+    nextEvent.stopReason === 'interrupted' ||
+    (nextEvent.stopReason === 'error' && !deferCompletion)
+  ) {
+    host.cancelBgNotice?.(sessionId);
+  }
   if (nextEvent.stopReason === 'error' && deps.hasActiveRetry(sessionId)) {
     s.meta.unread = false;
   } else if (deferCompletion && nextEvent.stopReason !== 'error') {
@@ -490,7 +498,11 @@ function applyBackgroundStatusEvent(
   ) {
     host.scheduleDeferredRealize(sessionId);
   }
-  if (event.change === 'terminated' && (s.meta.status === 'running' || s.meta.status === 'starting')) {
+  if (
+    event.change === 'terminated' &&
+    event.expectContinuation !== false &&
+    (s.meta.status === 'running' || s.meta.status === 'starting')
+  ) {
     host.queueBgNotice(sessionId, event.title?.trim() || undefined);
   }
   if (event.alive === 0 && event.pending === 0) host.flushEngineSubagentApply(s.meta.engine);

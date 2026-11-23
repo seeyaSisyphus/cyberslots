@@ -239,6 +239,60 @@ describe('AntigravityRecovery · 受控切号与同会话续跑', () => {
     expect(host.handover).not.toHaveBeenCalled();
     expect(host.resume).not.toHaveBeenCalled();
   });
+
+  it('官方硬额度按回合 resolvedModel 与显式 reset 进入安全切号判断', async () => {
+    const { host, recovery } = harness();
+    recovery.notePrompt('s', { text: 'task' });
+    recovery.observe('s', { type: 'turn.started', turnId: 1 });
+    recovery.observe('s', {
+      ...quotaError,
+      message: 'Antigravity quota is exhausted: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h7m24s.',
+    });
+    recovery.observe('s', { ...quotaEnded, resolvedModel: 'claude-sonnet-5-5-high' });
+    await recovery.pending('s');
+    expect(host.findFailover).toHaveBeenCalledWith(1, 'claude-sonnet-5-5-high', {
+      sessionId: 's',
+      quotaResetMs: 4_044_000,
+    });
+    expect(host.handover).toHaveBeenCalledWith('s', 2, true);
+  });
+
+  it('原生 continuation 作废旧恢复且保留新 attempt；恢复器 origin:user 续跑不误判', async () => {
+    const { host, recovery } = harness();
+    const decisions: Array<(result: AntigravityFailoverResult) => void> = [];
+    host.findFailover = vi.fn(() => new Promise<AntigravityFailoverResult>((resolve) => { decisions.push(resolve); }));
+    recovery.notePrompt('s', { text: 'first' });
+    recovery.observe('s', quotaError);
+    recovery.observe('s', quotaEnded);
+    const firstOutcome = recovery.pendingOutcome('s');
+
+    recovery.observe('s', { type: 'turn.started', turnId: 2, origin: 'continuation' });
+    expect(host.cancelProbe).toHaveBeenCalledWith(1);
+    decisions[0]?.({ kind: 'switch', slot: 2 });
+    await expect(firstOutcome).resolves.toBe('cancelled');
+    expect(host.handover).not.toHaveBeenCalled();
+    expect(host.resume).not.toHaveBeenCalled();
+
+    recovery.observe('s', { ...quotaError, turnId: 2 });
+    recovery.observe('s', { ...quotaEnded, turnId: 2 });
+    decisions[1]?.({ kind: 'switch', slot: 3 });
+    await recovery.pending('s');
+    expect(host.handover).toHaveBeenCalledWith('s', 3, false);
+    expect(host.resume).toHaveBeenCalledWith('s', '继续', undefined, undefined);
+
+    const own = harness();
+    own.recovery.notePrompt('s', { text: 'own' });
+    own.recovery.observe('s', quotaError);
+    own.recovery.observe('s', quotaEnded);
+    own.host.resume = vi.fn(async () => {
+      own.recovery.observe('s', { type: 'turn.started', turnId: 2, origin: 'user' });
+    });
+    await expect(own.recovery.pendingOutcome('s')).resolves.toBe('resumed');
+    expect(own.host.cancelProbe).not.toHaveBeenCalled();
+    expect(own.host.handover).toHaveBeenCalledTimes(1);
+    expect(own.host.resume).toHaveBeenCalledTimes(1);
+    expect(own.host.announce).toHaveBeenCalledTimes(1);
+  });
 });
 
 
@@ -621,21 +675,21 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
     recovery.observe('s', { type: 'turn.ended', turnId: 5, stopReason: 'end_turn' });
     expect(markSlotChannelHealthy).not.toHaveBeenCalled();
 
-    // 5) 配额耗尽报错即使 autoSwitchEnabled=false 也在 error 事件到达时立即调用 noteQuotaSuspect（不依赖 turn.ended）
+    // 5) 配额怀疑在 turn.ended 结算；error 到达时不提前污染主会话当前模型通道
     recovery.observe('s', { type: 'turn.started', turnId: 6 });
     recovery.observe('s', { ...quotaError, turnId: 6 });
-    expect(noteQuotaSuspect).toHaveBeenCalledTimes(1);
-    expect(noteQuotaSuspect).toHaveBeenCalledWith(3, 'claude-sonnet-4-6');
-    // 随后即使 userStopped=true 提前返回，前序 error 已经完成了疑似打点
+    expect(noteQuotaSuspect).not.toHaveBeenCalled();
     recovery.observe('s', { type: 'turn.ended', turnId: 6, stopReason: 'error', userStopped: true });
     expect(noteQuotaSuspect).toHaveBeenCalledTimes(1);
+    expect(noteQuotaSuspect).toHaveBeenCalledWith(3, 'claude-sonnet-4-6');
 
-    // 6) turn.ended 携带 resolvedModel 时补充精化打点
+    // 6) turn.ended 携带 resolvedModel 时按实际执行模型打点
     noteQuotaSuspect.mockClear();
     recovery.observe('s', { type: 'turn.started', turnId: 7 });
     recovery.observe('s', { ...quotaError, turnId: 7 });
-    expect(noteQuotaSuspect).toHaveBeenCalledWith(3, 'claude-sonnet-4-6');
+    expect(noteQuotaSuspect).not.toHaveBeenCalled();
     recovery.observe('s', { ...quotaEnded, turnId: 7, resolvedModel: 'claude-opus-4-6' });
+    expect(noteQuotaSuspect).toHaveBeenCalledTimes(1);
     expect(noteQuotaSuspect).toHaveBeenLastCalledWith(3, 'claude-opus-4-6');
   });
 

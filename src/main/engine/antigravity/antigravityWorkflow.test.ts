@@ -865,6 +865,68 @@ describe('antigravityWorkflow 协调器', () => {
     })).toBe(false);
   });
 
+  it('manage_task kill 即时结算 research workflow，补读最终日志与子转录，迟到取消通知幂等', () => {
+    const h = createHarness();
+    h.openRunning();
+    h.claimTranscript();
+    h.startTask();
+    h.taskLogs.set(TASK_ID, [
+      '- [phase] Background Probe',
+      `- [agent:research] Track 1: Screenshot: running (${FAST_ID})`,
+      '',
+    ].join('\n'));
+    h.childLogs.set(FAST_ID, childLog({
+      inputTokens: 40,
+      cacheReadTokens: 5,
+      outputTokens: 15,
+      result: 'PARTIAL_RESEARCH_RESULT',
+    }));
+    expect(h.timerCount()).toBeGreaterThan(0);
+    expect(h.coordinator.onTaskCancelled(`${WF_SESSION}/task-99`)).toBe(false);
+
+    expect(h.coordinator.onTaskCancelled(TASK_ID)).toBe(true);
+    const card = h.latestCard();
+    expect(card?.status).toBe('canceled');
+    expect(card?.content?.workflow).toMatchObject({
+      taskId: TASK_ID,
+      status: 'canceled',
+      usage: { totalTokens: 60 },
+      phases: [{
+        agents: [{
+          id: FAST_ID,
+          label: 'Track 1: Screenshot',
+          state: 'cancelled',
+          tokens: 60,
+          toolCalls: 1,
+          resultPreview: 'PARTIAL_RESEARCH_RESULT',
+        }],
+      }],
+    });
+    expect(h.timerCount()).toBe(0);
+    expect(h.bgSettles).toEqual([{ key: 'workflow:1', onUnderflow: 'ignore', expectContinuation: false }]);
+    expect(h.released).toEqual(['workflow:1']);
+    expect(h.frames.filter((frame) => frame.kind === 'background.task.settled')).toHaveLength(1);
+    expect(h.frames.find((frame) => frame.kind === 'background.task.settled')).toMatchObject({ status: 'canceled' });
+    expect(h.coordinator.hasActiveRuns()).toBe(false);
+
+    const frameCount = h.frames.length;
+    const usageCount = h.usage.length;
+    expect(h.coordinator.onTaskCompletion({
+      taskId: TASK_ID,
+      text: `Task id "${TASK_ID}" was canceled with result:\nWorkflow "${DESC}" canceled.`,
+      output: '',
+      canceled: true,
+    }, false)).toBe(true);
+    expect(h.coordinator.onTaskCancelled(TASK_ID)).toBe(true);
+    h.advance(5_000);
+    expect(h.frames).toHaveLength(frameCount);
+    expect(h.usage).toHaveLength(usageCount);
+    expect(h.bgSettles).toHaveLength(1);
+
+    h.coordinator.dispose();
+    expect(h.coordinator.onTaskCancelled(TASK_ID)).toBe(false);
+  });
+
   it('final 幂等：重复 task completion / ACP completed 不再发帧、不再结算账本', () => {
     const h = createHarness();
     h.openRunning();
@@ -886,5 +948,72 @@ describe('antigravityWorkflow 协调器', () => {
     h.advance(5_000);
     expect(h.toolFrames()).toHaveLength(afterFirst);
     expect(h.bgSettles).toHaveLength(settles);
+  });
+
+  it('注入 revokeBg 时：onTaskCancelled 与 cancelAll(canceled) 调用 revokeBg 而非 settleBg', () => {
+    const runCancelFlow = (mode: 'task-cancelled' | 'cancel-all') => {
+      const bgRevokes: string[] = [];
+      const bgSettles: Array<{ key: string; expectContinuation?: boolean }> = [];
+      const host: AntigravityWorkflowHost = {
+        emitFrame: () => undefined,
+        holdTool: () => undefined,
+        releaseTool: () => undefined,
+        registerBg: () => true,
+        revokeBg: (key) => {
+          bgRevokes.push(key);
+          return true;
+        },
+        settleBg: (opts) => bgSettles.push(opts),
+        readTaskLog: () => undefined,
+        readChildTranscript: () => undefined,
+        addBackgroundUsage: () => undefined,
+        addBackgroundDurationMs: () => undefined,
+        isTurnActive: () => false,
+        isDisposed: () => false,
+        continueTurn: () => undefined,
+        now: () => 1_000,
+        setTimeout: () => 1,
+        clearTimeout: () => undefined,
+      };
+      const coord = new AntigravityWorkflowCoordinator(host, { pollMs: 100, drainMs: 1_000, maxStallMs: 60_000 });
+      coord.handleToolUpdate({
+        id: ACP_ID,
+        update: { sessionUpdate: 'tool_call', title: 'Run run_workflow', status: 'in_progress' },
+        rawInput: ACP_INPUT,
+        isUpdate: false,
+        status: 'in_progress',
+        turnId: 1,
+      });
+      coord.handleToolUpdate({
+        id: TX_ID,
+        update: { status: 'in_progress', rawInput: TRANSCRIPT_INPUT },
+        rawInput: TRANSCRIPT_INPUT,
+        isUpdate: false,
+        status: 'in_progress',
+        turnId: 1,
+      });
+      coord.handleToolUpdate({
+        id: TX_ID,
+        update: {
+          status: 'in_progress',
+          content: [{ type: 'content', content: { type: 'text', text: `Tool is running as a background task with task id: ${TASK_ID}\nTask Description: ${DESC}` } }],
+        },
+        isUpdate: true,
+        status: 'in_progress',
+        turnId: 1,
+      });
+      if (mode === 'task-cancelled') coord.onTaskCancelled(TASK_ID);
+      else coord.cancelAll('canceled', { broadcast: true });
+      coord.dispose();
+      return { bgRevokes, bgSettles };
+    };
+
+    const byKill = runCancelFlow('task-cancelled');
+    expect(byKill.bgRevokes).toEqual(['workflow:1']);
+    expect(byKill.bgSettles).toEqual([]);
+
+    const byAbort = runCancelFlow('cancel-all');
+    expect(byAbort.bgRevokes).toEqual(['workflow:1']);
+    expect(byAbort.bgSettles).toEqual([]);
   });
 });

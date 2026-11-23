@@ -47,7 +47,7 @@ import {
   isExplicitNonSwarmTool,
   isInvokeSubagent,
 } from './antigravityAcp';
-import type { AntigravitySubagentMessage } from './antigravityContinuation';
+import type { AntigravitySubagentFailure, AntigravitySubagentMessage } from './antigravityContinuation';
 import { str } from './antigravityProtocol';
 import { AntigravitySubagentLifecycle, sameSwarmAddInput } from './antigravitySubagentLifecycle';
 import {
@@ -641,6 +641,23 @@ export class AntigravitySubagentController {
     this.settleAll('canceled');
   }
 
+  failWorker(failure: AntigravitySubagentFailure): boolean {
+    const handledKey = `worker-failure:${failure.childId}:${failure.detail}`;
+    if (this.handled.has(handledKey)) return false;
+    this.rememberHandled(handledKey);
+    if (this.lifecycle.hasChild(failure.childId)) {
+      this.detachParkedChild(failure.childId, failure);
+      return true;
+    }
+    this.host.background.settle({
+      key: failure.childId,
+      onUnderflow: 'ignore',
+      expectContinuation: false,
+    });
+    this.settleBgDetail(failure.childId, 'failed');
+    return true;
+  }
+
   /** 账号级终态失败：全部在途卡带同一原因按失败收口，迟到完成不得复活任务。 */
   failAll(errorMessage: string): void {
     this.settleAll('failed', errorMessage);
@@ -1141,7 +1158,7 @@ export class AntigravitySubagentController {
     return this.swarmExtraWorking.size > 0 || this.hasActiveSwarmLifecycleCalls();
   }
 
-  private detachParkedChild(childId: string): void {
+  private detachParkedChild(childId: string, failure?: AntigravitySubagentFailure): void {
     const detached = this.lifecycle.detachChild(childId);
     if (!detached) return;
     this.buffered.delete(childId);
@@ -1156,7 +1173,7 @@ export class AntigravitySubagentController {
       onUnderflow: 'ignore',
       expectContinuation: false,
     });
-    this.settleBgDetail(childId, 'completed');
+    this.settleBgDetail(childId, failure ? 'failed' : 'completed');
     if (!detached.detached) {
       if (prevMeta && tail.model) {
         this.callMeta.set(detached.callId, {
@@ -1170,16 +1187,20 @@ export class AntigravitySubagentController {
     this.callMeta.delete(detached.callId);
     const primaryId = detached.transcriptIds[0];
     const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
-    const subagent = subagentViewOf(detached.rawInput, {}, 'completed');
+    const status = failure ? 'failed' : 'completed';
+    const ownerTurnId = prevMeta?.turnId ?? this.cardKernel.getTurnId(detached.callId) ?? this.host.getTurnId?.();
+    const subagent = subagentViewOf(detached.rawInput, {}, status);
     this.cardKernel.submit({
       kind: 'subagent.signal',
       phase: 'settled',
       toolCallId: detached.callId,
+      ...(failure && ownerTurnId !== undefined ? { turnId: ownerTurnId } : {}),
       title: detached.title,
-      status: 'completed',
+      status,
+      ...(failure ? { summary: failure.detail } : {}),
       isBackground: false,
-      receipt: true,
-      bgTracking: 'detached',
+      receipt: !failure,
+      bgTracking: failure ? 'live' : 'detached',
       immediate: true,
       transcriptIds: [...detached.transcriptIds],
       ...(sessionFile ? { sessionFile } : {}),
@@ -1193,14 +1214,16 @@ export class AntigravitySubagentController {
       {
         toolCallId: detached.callId,
         title: detached.title,
-        status: 'completed',
+        status,
         rawInput: detached.rawInput,
+        ...(failure ? { content: [{ type: 'content', content: { type: 'text', text: failure.detail } }] } : {}),
       },
       true,
       {
         background: false,
-        receipt: true,
-        bgTracking: 'detached',
+        receipt: !failure,
+        bgTracking: failure ? 'live' : 'detached',
+        ...(failure ? { text: failure.detail } : {}),
         ...(tail.progress ? { progress: tail.progress } : {}),
         subagent: {
           ...(subagent ?? {}),
@@ -1215,7 +1238,8 @@ export class AntigravitySubagentController {
             : {}),
         },
       },
-      undefined,
+      failure ? status : undefined,
+      failure ? ownerTurnId : undefined,
     );
   }
 

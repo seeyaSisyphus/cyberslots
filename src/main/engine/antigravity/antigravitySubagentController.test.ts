@@ -207,6 +207,39 @@ describe('AntigravitySubagentController', () => {
     expect(h.aliveKeys()).toEqual([child]);
   });
 
+  it('原生 Worker 失败只结算目标成员，不连坐 sibling，最后成员以原始错误收卡且通知幂等', () => {
+    const h = createHost();
+    const first = childId(1);
+    const second = childId(2);
+    h.controller.dispatch(
+      { toolCallId: 'task-1', status: 'in_progress', rawOutput: [{ conversationId: first }, { conversationId: second }] },
+      brief(1),
+      'in_progress',
+      'Auditor 1',
+    );
+    const failure = {
+      childId: first,
+      workerName: 'platform-fixer',
+      detail: 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).',
+    };
+
+    expect(h.controller.failWorker(failure)).toBe(true);
+    expect(h.aliveKeys()).toEqual([second]);
+    expect(h.settleCalls.at(-1)).toMatchObject({ key: first, expectContinuation: false });
+    expect(h.cards).toHaveLength(0);
+
+    expect(h.controller.failWorker({ ...failure, childId: second })).toBe(true);
+    expect(h.aliveKeys()).toEqual([]);
+    expect(h.cards.at(-1)).toMatchObject({
+      forcedStatus: 'failed',
+      update: { toolCallId: 'task-1', status: 'failed' },
+      extra: { background: false, receipt: false, text: failure.detail },
+    });
+    const settleCount = h.settleCalls.length;
+    expect(h.controller.failWorker({ ...failure, childId: second })).toBe(false);
+    expect(h.settleCalls).toHaveLength(settleCount);
+  });
+
   it('完成通知只收对应卡，清掉 background/receipt 并覆盖正文', () => {
     const h = createHost();
     const first = childId(1);

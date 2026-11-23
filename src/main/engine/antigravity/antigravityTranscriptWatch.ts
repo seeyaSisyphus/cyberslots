@@ -40,7 +40,9 @@ import {
   type AntigravityTaskCompletion,
 } from './antigravityBackgroundTask';
 import {
+  parseAntigravitySubagentFailure,
   parseAntigravitySubagentMessage,
+  type AntigravitySubagentFailure,
   type AntigravitySubagentMessage,
   type SelfResumedTranscriptPeek,
   type SelfResumedTranscriptPhase,
@@ -86,6 +88,7 @@ export type AntigravityTranscriptStep =
       stepIndex: number;
       taskCompletion?: AntigravityTaskCompletion;
       subagentMessage?: AntigravitySubagentMessage;
+      subagentFailure?: AntigravitySubagentFailure;
     }
   | {
       kind: 'checkpoint';
@@ -241,13 +244,15 @@ export function parseAntigravityTranscriptStep(line: string): AntigravityTranscr
 
   if (source === 'SYSTEM' && type === 'SYSTEM_MESSAGE') {
     const content = str(parsed.content) ?? '';
-    const taskCompletion = parseAntigravityTaskCompletion(content);
-    const subagentMessage = taskCompletion ? undefined : parseAntigravitySubagentMessage(content);
+    const subagentFailure = parseAntigravitySubagentFailure(content);
+    const taskCompletion = subagentFailure ? undefined : parseAntigravityTaskCompletion(content);
+    const subagentMessage = taskCompletion || subagentFailure ? undefined : parseAntigravitySubagentMessage(content);
     return {
       kind: 'system',
       stepIndex,
       ...(taskCompletion ? { taskCompletion } : {}),
       ...(subagentMessage ? { subagentMessage } : {}),
+      ...(subagentFailure ? { subagentFailure } : {}),
     };
   }
 
@@ -577,6 +582,7 @@ export interface TranscriptWatcherCallbacks {
   isSubagentMessageConsumed?: (childId: string, msg?: AntigravitySubagentMessage) => boolean;
   onTaskCompletion: (task: AntigravityTaskCompletion) => void;
   onSubagentMessage: (msg: AntigravitySubagentMessage) => void;
+  onSubagentFailure?: (failure: AntigravitySubagentFailure) => void;
   /** 开起转录投影回合；若被适配器抑制闸门拒绝必须返回 false，避免在已退役 turnId 上空放帧。 */
   onOpenTurn: () => boolean | number | void;
   onThinking: (text: string) => void;
@@ -589,6 +595,8 @@ export interface TranscriptWatcherCallbacks {
   onInteractionStall: () => void;
   /** ACP 回合末极窄竞态迟到落盘的后台任务启动步骤，用于反查绑定已晋升的命令行卡片。 */
   onBackgroundTaskStarted?: (taskId: string) => void;
+  /** 进程错误已暂存、等待 Worker 归属或后台全部结清后的最终仲裁。 */
+  hasPendingExecutorFailure?: () => boolean;
   /** 无 ACP 响应流时轮询进程执行器日志中的致命错误（如自起接续回合内 429 额度耗尽）。 */
   pollExecutorFailure?: () => AntigravityFailureDetail | undefined;
   /** 进程执行器日志出现终态错误且尚未通过转录步骤收尾时的兜底结清回调。 */
@@ -1016,7 +1024,7 @@ export class AntigravityTranscriptWatcher {
       if (this.cb.isBusyOnAcp()) return;
     }
 
-    if (this.projectingTurn || this.stalledPlanner || this.cb.hasBackgroundPending()) {
+    if (this.projectingTurn || this.stalledPlanner || this.cb.hasBackgroundPending() || this.cb.hasPendingExecutorFailure?.()) {
       const failure = this.cb.pollExecutorFailure?.();
       if (failure) {
         this.stopTimer();
@@ -1038,7 +1046,8 @@ export class AntigravityTranscriptWatcher {
   private consumeStep(step: AntigravityTranscriptStep, now: number): boolean {
     if (step.kind === 'system') {
       this.consumedUnseenSteps = true;
-      if (step.taskCompletion) this.cb.onTaskCompletion(step.taskCompletion);
+      if (step.subagentFailure) this.cb.onSubagentFailure?.(step.subagentFailure);
+      else if (step.taskCompletion) this.cb.onTaskCompletion(step.taskCompletion);
       else if (step.subagentMessage) this.cb.onSubagentMessage(step.subagentMessage);
       return true;
     }
@@ -1178,7 +1187,7 @@ export class AntigravityTranscriptWatcher {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.pollOnce();
-      if (this.projectingTurn || this.stalledPlanner || this.cb.hasBackgroundPending()) {
+      if (this.projectingTurn || this.stalledPlanner || this.cb.hasBackgroundPending() || this.cb.hasPendingExecutorFailure?.()) {
         this.scheduleNext();
       }
     }, this.pollMs);

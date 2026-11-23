@@ -116,6 +116,7 @@ export interface EventRouterHost {
   hasActiveDerived?: (sessionId: string) => boolean;
   hasPendingDerivedContinuation?: (sessionId: string) => boolean;
   queueBgNotice: (sessionId: string, name?: string) => void;
+  cancelBgNotice?: (sessionId: string) => void;
   announceGoalDone: (sessionId: string, objective: string, timeUsedSeconds: number) => void;
   flushPendingSteerEcho: (sessionId: string, messageId: string, turnId?: number) => void;
   cancelPendingSteerEcho: (sessionId: string, messageId: string) => void;

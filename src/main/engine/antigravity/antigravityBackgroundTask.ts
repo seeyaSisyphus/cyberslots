@@ -1,9 +1,15 @@
+import { antigravityArg } from './antigravityAcp';
+import { str } from './antigravityProtocol';
+
 const BACKGROUND_START_RE = /^(?:Created At:[^\r\n]*\r?\n)*Tool is running as a background task with task id:[ \t]*([^\s"'`]+\/task-[A-Za-z0-9_-]+)[ \t]*(?=\r?\n|$)/i;
 const TASK_SENDER_RE = /\bsender=([^\s]+\/task-\d+)\b/i;
 const TASK_RESULT_RE = /Task id "([^"]+)" (finished|was cancel(?:ed|led)) with result:/i;
 const RESULT_PREFIX_RE = /^Task id "[^"]+" (?:finished|was cancel(?:ed|led)) with result:\r?\n?/i;
 const TRAILING_TAG_RE = /\s*<\/SYSTEM_MESSAGE>\s*$/i;
 const EXIT_CODE_RE = /Command exited with code (\d+)/i;
+const MANAGE_TASK_CANCEL_RE = /\bTask\s+"([^"\s]+\/task-[A-Za-z0-9_-]+)"\s+cancel(?:ed|led)\./i;
+const MANAGE_TASK_ERROR_RE = /\b(?:error|failed|not found|invalid)\b/i;
+const MANAGE_TASK_ID_RE = /^[^\s"'`]+\/task-[A-Za-z0-9_-]+$/;
 
 export type AntigravityTaskOutcome = 'completed' | 'failed' | 'canceled';
 
@@ -13,6 +19,36 @@ export interface AntigravityTaskCompletion {
   output: string;
   exitCode?: number;
   canceled?: boolean;
+}
+
+/** 只从已完成 manage_task(kill) 的真实工具帧提取取消目标，失败回执与非 kill 动作一律放行。 */
+export function extractAntigravityManageTaskKill(input: {
+  toolName?: string;
+  title?: string;
+  rawInput?: Record<string, unknown>;
+  status?: string;
+  outputText?: string;
+}): string | undefined {
+  if (input.status !== 'completed') return undefined;
+  const isManageTask = [input.toolName, input.title, str(input.rawInput?.name)].some((value) => {
+    const normalized = value?.trim().toLowerCase();
+    return normalized === 'manage_task' || normalized === 'run manage_task';
+  });
+  if (!isManageTask) return undefined;
+
+  const output = input.outputText ?? '';
+  const cancelMatch = MANAGE_TASK_CANCEL_RE.exec(output);
+  const action = antigravityArg(input.rawInput, 'Action', 'action')?.trim().toLowerCase();
+  if (action) {
+    if (action !== 'kill') return undefined;
+  } else if (!cancelMatch) {
+    return undefined;
+  }
+  if (output && !cancelMatch && MANAGE_TASK_ERROR_RE.test(output)) return undefined;
+
+  const taskId = antigravityArg(input.rawInput, 'TaskId', 'taskId', 'task_id')?.trim() || cancelMatch?.[1];
+  if (!taskId || !MANAGE_TASK_ID_RE.test(taskId)) return undefined;
+  return taskId;
 }
 
 /** agy run_command 的后台回执只在正文里给出 task id，不能从 WaitMsBeforeAsync 猜测。 */

@@ -2288,6 +2288,124 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
       quotaExhausted: true,
     });
   });
+
+  it.each([
+    { order: '进程日志先到', logFirst: true },
+    { order: '原生通知先到', logFirst: false },
+  ])('Swarm Worker 通用 429（$order）只收目标卡，不冒充主会话错误或连坐 sibling', async ({ logFirst }) => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-worker-quota-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+    const first = '10000000-0000-4000-8000-000000000001';
+    const second = '10000000-0000-4000-8000-000000000002';
+    const detail = 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).';
+    const nativeNotice = `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-23T05:55:35Z sender=system priority=MESSAGE_PRIORITY_HIGH content=The subagent Swarm Worker (platform-fixer) (worker) with id "${first}" encountered an error and has either stopped or failed to start execution: ${detail}\n</SYSTEM_MESSAGE>`;
+    const h = createAntigravityHarness({
+      adapter: {
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        env: { ...process.env, GEMINI_HOME: geminiDir },
+        selfResumedQuietMs: 30,
+        transcriptPollMs: 10,
+      },
+      responseHandler: `
+        if (message.method === 'initialize') {
+          const path = require('node:path');
+          const dir = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log');
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, 'acp-server-test-' + process.pid + '.log'), '');
+        }
+      `,
+      promptHandler: `
+        const children = ${JSON.stringify([first, second])};
+        for (const [index, childId] of children.entries()) {
+          const toolCallId = 'worker-quota-' + index;
+          update({ sessionUpdate: 'tool_call', toolCallId, title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'audit-' + index, Role: 'Auditor ' + index, TypeName: 'research' } });
+          update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "' + childId + '"\\n}' } }] });
+        }
+        const path = require('node:path');
+        const logFile = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log', 'acp-server-test-' + process.pid + '.log');
+        const logLine = 'E1123 errorreport.go:307] agent executor error: generating and executing: ${detail}\\n';
+        const nativeRow = ${JSON.stringify(JSON.stringify({ step_index: 10, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: nativeNotice }) + '\n')};
+        if (${logFirst}) fs.appendFileSync(logFile, logLine);
+        else fs.appendFileSync(${JSON.stringify(transcriptFile)}, nativeRow);
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          if (${logFirst}) fs.appendFileSync(${JSON.stringify(transcriptFile)}, nativeRow);
+          else fs.appendFileSync(logFile, logLine);
+        }, 40);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('派两个 Worker');
+    await waitFor(() => of(h.events, 'tool.upsert').filter((event) => event.toolCallId === 'worker-quota-0').at(-1)?.status === 'failed');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    expect(of(h.events, 'error')).toHaveLength(0);
+    expect(of(h.events, 'turn.ended')).toHaveLength(1);
+    expect(of(h.events, 'tool.upsert').filter((event) => event.toolCallId === 'worker-quota-0').at(-1)).toMatchObject({
+      status: 'failed',
+      content: { background: false, receipt: false, text: detail },
+    });
+    expect(of(h.events, 'tool.upsert').filter((event) => event.toolCallId === 'worker-quota-1').at(-1)).toMatchObject({
+      status: 'in_progress',
+      content: { background: true },
+    });
+  });
+
+  it('无 Worker 归属证据的主会话通用 429 在证据窗后按 transient 收口，不冒充硬额度', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-main-generic-429-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+    const detail = 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).';
+    const h = createAntigravityHarness({
+      adapter: {
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        env: { ...process.env, GEMINI_HOME: geminiDir },
+        selfResumedQuietMs: 30,
+        transcriptPollMs: 10,
+      },
+      responseHandler: `
+        if (message.method === 'initialize') {
+          const path = require('node:path');
+          const dir = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log');
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, 'acp-server-test-' + process.pid + '.log'), '');
+        }
+      `,
+      promptHandler: `
+        const path = require('node:path');
+        const logFile = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log', 'acp-server-test-' + process.pid + '.log');
+        fs.appendFileSync(logFile, 'E1123 errorreport.go:307] agent executor error: generating and executing: ${detail}\\n');
+        update({ sessionUpdate: 'tool_call', toolCallId: 'main-generic-shell', kind: 'execute', title: 'sleep', status: 'in_progress', rawInput: { CommandLine: 'sleep 5' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'main-generic-shell', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: ${FAKE_AGENT_SESSION_ID}/task-main-generic' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('主会话任务');
+
+    await waitFor(() => of(h.events, 'error').length === 1, 3_000);
+    expect(of(h.events, 'error')[0]).toMatchObject({ code: 'antigravity-transient', transient: true });
+    expect(of(h.events, 'error')[0]?.quotaExhausted).toBeUndefined();
+    expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error' });
+    expect(of(h.events, 'turn.ended').at(-1)?.quotaExhausted).toBeUndefined();
+  });
 });
 
 describe('AntigravityAdapter · turnFlowHost live getters across self-resume', () => {

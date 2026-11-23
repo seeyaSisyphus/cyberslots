@@ -523,6 +523,25 @@ Swarm 场景下两者叠加即成循环：Worker 429 → 主会话红卡 → `/u
 
 **遗留（需代码回合处理）**：`src/main/engine/turnRetry.engineCodes.test.ts` 的冻结表红了 —— 新增的 transient 分支与 `code: 'antigravity-quota-exhausted'` 同行窗口（±6 行）相邻，扫描出 `antigravity-quota-exhausted|transient-true` 未登记组合。正确修法是把 transient 分支与 quota 分支拉开（调整分支顺序），**不得**用 `CS_RETRY_CODES=refresh` 把额度码登记成「瞬时可重试」语义。本期为文档/提交流程，未改代码。
 
+## 27. 2026-11-23：回合中 OAuth access token 过期（401）的识别、分层与自动恢复
+
+**背景**：用户附会话截图问「我登录态有效的为何报 401」。现场（slot-6，`agy 1.5.14`）：`13:27:23` 刷新出的 access token 自然过期时刻是 `14:27:22`；Turn 8 从 `13:52:16` 连跑 35 分钟，`14:25:15` 仍在正常出帧，`14:27:40` 执行器仍用旧 token 发起请求 → 服务端回 `UNAUTHENTICATED (code 401)`；`agy` 把该错误压成普通 assistant 正文 + `end_turn` 返回。宿主当时只认 `⚠ Agent execution terminated due to error.` / `⚠ NOT_FOUND (code 404)` / `⚠ agent executor error:` 三种终止形态，于是先把它当成正常 `end_turn` 收尾；350ms 后空闲转录轮询才从 `acp-server` 日志捞出 401 行，另起一个空 Turn 9 打红卡，并把「回合中令牌过期」误判成「登录失效」（提示重新登录、不重试）。同一日志里 2.7 秒后 `browser.go:265` 已用 refresh token 刷新成功（新期限 `15:27:41`）；同日另一会话的 5 个跨过期线的执行器 goroutine 在同一秒集体 401，而新起的 goroutine 全部正常 —— 属 `agy` 执行器复用旧 token，不是用户凭据失效。
+
+**判据**：**功能设计遗漏** —— 终止判定只按「通用终止句 + 资源不存在」规划，未按「gRPC 官方状态行」规划；错误分类只按「401 = 未认证」规划，未区分「会话中 access token 自然过期（可刷新、可重试）」与「refresh token 被吊销 / 未登录（需重新登录）」。
+
+**实现**：
+
+- **识别（`antigravityFailure.ts`）**：`TERMINAL_GRPC_NOTICE_RE` 只认末尾整行的 `⚠ <大写 gRPC 状态> (code NNN): <可打印 ASCII>`（正文中间引用、带中文尾巴都不算），`antigravityTerminalFailure` 与旧终止句二选一返回；新增 `parseAntigravityTerminalNotice(notice)`，日志尚未落盘 / 为空时也能直接从这条状态行定案。
+- **兜底接线（`antigravityAdapterTurnFlow.ts` / `antigravityContinuation.ts`）**：`decision.kind === 'terminal'` 时 `readAntigravityFailureLog` → `parseAntigravityFailureLog(stderr 尾部)` → `parseAntigravityTerminalNotice(terminalFailure)` 三级兜底，不再出现「先按 `end_turn` 收、再补一个空回合」的错位。
+- **分层（`antigravityFailure.ts`）**：`OAUTH_TOKEN_EXPIRED_RE` 命中「`UNAUTHENTICATED` + `(code 401)` / `invalid authentication credentials` / `OAuth 2 access token`」，且同一日志窗不含 `AUTH_REVOKED_RE`（`invalid_grant` / `invalid_client` / `unauthorized_client` / `Token has been expired or revoked` / `not logged into` / `not signed in` / `authentication required` / `login required`）→ `kind: 'token-expired'` → `antigravity-token-expired`、`transient: true`（走既有自动重试链，新回合自然用刷新后的 token）；有吊销证据仍 `kind: 'auth'` → `antigravity-auth-required`、不可重试。日志过滤只认执行器行（`agent executor error` / `failed to construct executor` / `generating and executing`），后台辅助 RPC（`fetchUserInfo` / `recordTrajectoryAnalytics` / `ListExperiments` / `FetchConfig`）与 `errorreport` 噪音不参与。
+- **文案**：`antigravity-token-expired` 明确「访问令牌在回合中过期（登录态仍有效，将自动刷新并重试）」，不再引导重新登录。
+
+**验证**：`antigravityFailure.test.ts` 锁「状态行识别 + 正文引用不误判 + 401 分层（过期 vs `invalid_grant`）+ 后台噪音不触发」；`antigravityContinuation.test.ts` 锁「无日志 / 无 stderr 时仍按 `antigravity-token-expired` 收 error 回合」；`turnRetry.engineCodes.test.ts` 冻结表新增 `antigravity-token-expired|transient-true`（`CS_RETRY_CODES=refresh`）。定向 19 文件 / **287 例全绿**；末次改动后复测 `AntigravityAdapter` + `AntigravityAdapter.continuation` **106 例全绿**；本次改动文件 `oxlint` 0/0。按契约 417 **未跑全量**；真机跨 1 小时 OAuth 过期**待用户实测**。
+
+**关键文件**：`src/main/engine/antigravity/antigravityFailure.ts`、`antigravityAdapterTurnFlow.ts`、`antigravityContinuation.ts`、`scripts/engine-retry-codes.json`。
+
+**行为口诀**：**「gRPC 状态行也是证据；401 只是令牌过期，吊销才叫掉登录」**。
+
 ## 行为口诀
 
 **「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；额度失败要连座收卡，迟到帧不许复活；Worker 失败只收自己那张卡，通用 429 只是暂时不是没额度；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**

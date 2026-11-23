@@ -34,6 +34,7 @@ export interface BackgroundStatusConclusion {
   readonly alive: number;
   readonly pending: number;
   readonly title?: string;
+  readonly expectContinuation?: false;
 }
 
 export interface BackgroundCeilingExpiredInfo {
@@ -131,6 +132,7 @@ function statusEvent(
   change: BackgroundStatusChange,
   state: BackgroundKernelState,
   title?: string,
+  expectContinuation?: false,
 ): BackgroundStatusConclusion {
   return {
     kind: 'background.status',
@@ -138,6 +140,7 @@ function statusEvent(
     alive: state.aliveCount,
     pending: state.pendingCount,
     ...(title !== undefined ? { title } : {}),
+    ...(expectContinuation === false ? { expectContinuation: false } : {}),
   };
 }
 
@@ -199,6 +202,8 @@ function applyTerminal(
     return { state, events: [], expiredKeys: [], nextDeadlineMs: undefined };
   }
   const effectiveKey = profile.keyed ? key : undefined;
+  const liveEntry = effectiveKey !== undefined ? state.live.get(effectiveKey) : undefined;
+  const resolvedTitle = title ?? liveEntry?.title;
   const underflow = underflowOverride ?? profile.underflowPolicy;
   let nextLive = state.live;
   let nextRetired = state.retired;
@@ -233,7 +238,7 @@ function applyTerminal(
   };
   return {
     state: nextState,
-    events: [statusEvent('terminated', nextState, title)],
+    events: [statusEvent('terminated', nextState, resolvedTitle, expectContinuation === false ? false : undefined)],
     expiredKeys: [],
     nextDeadlineMs: nextWakeupMs(nextState),
   };
@@ -300,7 +305,7 @@ function applyContinuationClaim(
     };
     return {
       state: nextState,
-      events: [statusEvent('terminated', nextState)],
+      events: [statusEvent('terminated', nextState, undefined, false)],
       expiredKeys: [],
       nextDeadlineMs: nextWakeupMs(nextState),
     };

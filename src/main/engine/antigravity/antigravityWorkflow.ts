@@ -55,6 +55,7 @@ export interface AntigravityWorkflowHost {
   holdTool(key: string): void;
   releaseTool(key: string): void;
   registerBg(key: string, opts: { title: string }): boolean;
+  revokeBg?(key: string): boolean | void;
   settleBg(opts: {
     key: string;
     onUnderflow: 'ignore' | 'compensate';
@@ -315,6 +316,18 @@ export class AntigravityWorkflowCoordinator {
       broadcast: true,
     });
     if (adoptOverAcp && wasRegistered) this.host.continueTurn('workflow-task');
+    return true;
+  }
+
+  /** manage_task(kill) 的工具完成帧可直接收口，无需等待活跃回合后的转录通知。 */
+  onTaskCancelled(taskId: string): boolean {
+    if (this.disposed) return false;
+    if (this.retiredTasks.has(taskId)) return true;
+    const run = this.findRun((candidate) => !candidate.final && candidate.taskId === taskId);
+    if (!run) return false;
+    this.clearRunTimers(run);
+    this.refreshTaskLog(run);
+    this.settleRun(run, 'canceled', { expectContinuation: false, broadcast: true });
     return true;
   }
 
@@ -862,13 +875,17 @@ export class AntigravityWorkflowCoordinator {
     if (opts.broadcast && !this.host.isDisposed()) {
       this.emit(run, 'snapshot');
       if (wasRegistered) {
-        this.host.settleBg({
-          key: run.ledgerKey,
-          onUnderflow: 'ignore',
-          ...(opts.expectContinuation !== undefined
-            ? { expectContinuation: opts.expectContinuation }
-            : {}),
-        });
+        if (status === 'canceled' && this.host.revokeBg) {
+          this.host.revokeBg(run.ledgerKey);
+        } else {
+          this.host.settleBg({
+            key: run.ledgerKey,
+            onUnderflow: 'ignore',
+            ...(opts.expectContinuation !== undefined
+              ? { expectContinuation: opts.expectContinuation }
+              : {}),
+          });
+        }
         this.settleRail(run, status, opts.error);
       }
     }

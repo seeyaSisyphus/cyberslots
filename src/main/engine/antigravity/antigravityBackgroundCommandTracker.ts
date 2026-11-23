@@ -32,6 +32,14 @@ export interface BackgroundCommandMeta {
   command?: string;
 }
 
+const MAX_BG_TITLE_LEN = 60;
+
+/** 契约 199：公告与后台任务条只取单行简洁标题，禁止原始多行命令体进入。 */
+function compactBgCommandTitle(raw: string): string {
+  const firstLine = shellCommandTitle(raw).split(/\r?\n/, 1)[0]?.trim() || raw.split(/\r?\n/, 1)[0]?.trim() || raw.trim();
+  return firstLine.length > MAX_BG_TITLE_LEN ? `${firstLine.slice(0, MAX_BG_TITLE_LEN - 1)}…` : firstLine;
+}
+
 export interface AntigravityBackgroundCommandTrackerDeps {
   readonly background: BackgroundLedger;
   readonly emitFrame: CanonicalFrameSink;
@@ -74,15 +82,18 @@ export class AntigravityBackgroundCommandTracker {
     const receiptTaskId = antigravityBackgroundTaskId(acpToolOutputText(update) ?? '');
     if (incomingStatus === 'completed' && receiptTaskId) return extraContent;
     this.removeMeta(tracked);
-    this.deps.background.settle({
-      key: tracked.ledgerKey,
-      onUnderflow: 'ignore',
-      expectContinuation: false,
-    });
-    this.settleDetail(
-      tracked.ledgerKey,
-      incomingStatus === 'canceled' ? 'canceled' : incomingStatus === 'failed' ? 'failed' : 'completed',
-    );
+    if (incomingStatus === 'canceled') {
+      this.deps.background.revoke(tracked.ledgerKey);
+      this.settleDetail(tracked.ledgerKey, 'canceled');
+    } else {
+      this.deps.background.settle({
+        key: tracked.ledgerKey,
+        title: compactBgCommandTitle(tracked.command ?? tracked.title),
+        onUnderflow: 'ignore',
+        expectContinuation: false,
+      });
+      this.settleDetail(tracked.ledgerKey, incomingStatus === 'failed' ? 'failed' : 'completed');
+    }
     if (tracked.taskId) recordBoundedTaskId(this.settledTaskIds, tracked.taskId);
     return { background: false, ...extraContent };
   }
@@ -120,7 +131,7 @@ export class AntigravityBackgroundCommandTracker {
       this.byTask.set(taskId, meta);
       this.byCall.set(callId, meta);
     }
-    this.deps.background.register(taskId, { title });
+    this.deps.background.register(taskId, { title: compactBgCommandTitle(meta.command ?? meta.title) });
     this.upsertDetail(taskId, meta, 'running');
   }
 
@@ -155,8 +166,25 @@ export class AntigravityBackgroundCommandTracker {
       this.closeToolCard(meta.callId, meta.title, meta.command, task);
     }
     const ledgerKey = meta ? meta.ledgerKey : task.taskId;
+    if (task.canceled === true) {
+      const revoked = this.deps.background.revoke(ledgerKey);
+      recordBoundedTaskId(this.settledTaskIds, task.taskId);
+      if (!revoked) return;
+      this.deps.clearFailureLatch();
+      this.settleDetail(ledgerKey, 'canceled', task.exitCode);
+      log.info('engine.antigravity', 'background command canceled', {
+        taskId: task.taskId,
+        turnActive: this.deps.isTurnActive(),
+        canceled: true,
+        exitCode: task.exitCode,
+        via: adoptOverAcp ? 'acp' : 'transcript',
+      });
+      return;
+    }
+    const displayTitle = meta ? compactBgCommandTitle(meta.command ?? meta.title) : undefined;
     const settled = this.deps.background.settle({
       key: ledgerKey,
+      ...(displayTitle ? { title: displayTitle } : {}),
       onUnderflow: 'compensate',
       expectContinuation: shouldExpectBackgroundContinuation(this.deps.isTurnActive(), adoptOverAcp, task),
     });
@@ -167,7 +195,7 @@ export class AntigravityBackgroundCommandTracker {
     log.info('engine.antigravity', 'background command completion received', {
       taskId: task.taskId,
       turnActive: this.deps.isTurnActive(),
-      canceled: task.canceled === true,
+      canceled: false,
       exitCode: task.exitCode,
       via: adoptOverAcp ? 'acp' : 'transcript',
     });
@@ -203,7 +231,7 @@ export class AntigravityBackgroundCommandTracker {
       if (taskId) this.byTask.set(taskId, meta);
       else this.unlinked.push(meta);
       this.deps.upsertTool({ toolCallId: tool.id, status: tool.status }, true, { background: true });
-      this.deps.background.register(ledgerKey, { title: tool.title });
+      this.deps.background.register(ledgerKey, { title: compactBgCommandTitle(tool.command ?? tool.title) });
       this.upsertDetail(ledgerKey, meta, 'running');
     }
   }
@@ -247,7 +275,7 @@ export class AntigravityBackgroundCommandTracker {
       engine: 'antigravity',
       kind: 'shell',
       status,
-      title: shellCommandTitle(meta.command ?? meta.title),
+      title: compactBgCommandTitle(meta.command ?? meta.title),
       startedAt: now,
       updatedAt: now,
       ...(progressText ? { progressText } : {}),

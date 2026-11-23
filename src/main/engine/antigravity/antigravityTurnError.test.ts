@@ -30,6 +30,21 @@ describe('classifyAntigravityTurnError', () => {
     expect(result.transient).toBeUndefined();
   });
 
+  it('通用 RESOURCE_EXHAUSTED 429 不冒充套餐额度耗尽，官方硬额度通知仍归 quota', () => {
+    const generic = classifyAntigravityTurnError(
+      'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).',
+      DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
+    );
+    expect(generic).toMatchObject({ code: 'antigravity-transient', transient: true });
+    expect(generic.quotaExhausted).toBeUndefined();
+
+    const official = classifyAntigravityTurnError(
+      'RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h7m24s.',
+      DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
+    );
+    expect(official).toMatchObject({ code: 'antigravity-quota-exhausted', quotaExhausted: true });
+  });
+
   it('限流 429 归 transient', () => {
     const result = classifyAntigravityTurnError('rate limit hit (429)', DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER);
     expect(result.code).toBe('antigravity-transient');

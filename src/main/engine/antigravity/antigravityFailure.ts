@@ -4,13 +4,23 @@ import { join } from 'node:path';
 
 import { L } from '../../i18n';
 import { antigravityDiagnostic } from './antigravityProtocol';
-import { isAntigravityModelUnavailableDetail } from './antigravityTurnError';
+import { isAntigravityGenericResourceExhausted, isAntigravityModelUnavailableDetail } from './antigravityTurnError';
 
 const TERMINAL_FAILURE_PATTERN =
   /(?:^|\n)\s*(?:⚠?\s*(?:Agent execution terminated due to error\.|NOT_FOUND \(code 404\): Requested entity was not found\.)|⚠\s+(?:agent executor error|failed to construct executor):[^\n]+)\s*$/i;
+const TERMINAL_GRPC_NOTICE_RE =
+  /(?:^|\n)\s*⚠\s+(?:FAILED_PRECONDITION|PERMISSION_DENIED|RESOURCE_EXHAUSTED|UNAUTHENTICATED|INVALID_ARGUMENT|INTERNAL|UNAVAILABLE)\s+\(code\s+\d{3}\):[\x20-\x7E]+\s*$/;
 const LOG_TAIL_BYTES = 128 * 1024;
+const GRPC_STATUS_RE =
+  /\b((?:FAILED_PRECONDITION|PERMISSION_DENIED|RESOURCE_EXHAUSTED|UNAUTHENTICATED|INVALID_ARGUMENT|NOT_FOUND|INTERNAL|UNAVAILABLE)\b.*)$/;
+const EXECUTOR_LINE_RE = /agent executor error|failed to construct executor|generating and executing/i;
+const BACKGROUND_NOISE_RE = /(?::(?:fetchUserInfo|recordTrajectoryAnalytics)\b|\b(?:ListExperiments|FetchConfig)\b)/i;
+const AUTH_REVOKED_RE =
+  /invalid_grant|invalid_client|unauthorized_client|token has been expired or revoked|not logged into|not signed in|authentication required|login required/i;
+const OAUTH_TOKEN_EXPIRED_RE =
+  /\bUNAUTHENTICATED\b.*(?:\(code\s+401\)|invalid authentication credentials|oauth\s*2\s+access token)/i;
 
-export type AntigravityFailureKind = 'location' | 'quota' | 'auth' | 'model-unavailable' | 'upstream';
+export type AntigravityFailureKind = 'location' | 'quota' | 'transient' | 'auth' | 'token-expired' | 'model-unavailable' | 'upstream';
 
 export interface AntigravityFailureDetail {
   kind: AntigravityFailureKind;
@@ -34,6 +44,7 @@ export interface AntigravityFailureError {
 
 /** 真实日志原因 → 双端统一错误条文案与恢复器认识的错误码。 */
 export function antigravityFailureError(detail?: AntigravityFailureDetail): AntigravityFailureError {
+  if (detail?.kind === 'token-expired') return antigravityTokenExpiredError(detail);
   if (detail?.kind === 'location') {
     const region = detail.location ? `（${detail.location}）` : '';
     return {
@@ -42,6 +53,16 @@ export function antigravityFailureError(detail?: AntigravityFailureDetail): Anti
         `Google rejected Antigravity: the current network location${region} is not supported. Use a supported-region network exit; switching accounts will not help. Upstream error: ${detail.detail}`,
       ),
       code: 'antigravity-location-unsupported',
+    };
+  }
+  if (detail?.kind === 'transient') {
+    return {
+      message: L(
+        `Antigravity 上游暂时返回 429（未坐实套餐额度耗尽）：${detail.detail}`,
+        `Antigravity upstream returned a transient 429 (plan quota exhaustion unconfirmed): ${detail.detail}`,
+      ),
+      code: 'antigravity-transient',
+      transient: true,
     };
   }
   if (detail?.kind === 'quota') {
@@ -84,26 +105,77 @@ export function antigravityFailureError(detail?: AntigravityFailureDetail): Anti
 
 /** agy 会把部分上游错误压成普通 assistant 文本 + end_turn；只认末尾完整的终止句或官方状态行。 */
 export function antigravityTerminalFailure(text: string): string | undefined {
-  return TERMINAL_FAILURE_PATTERN.exec(text)?.[0].trim();
+  return (TERMINAL_FAILURE_PATTERN.exec(text) ?? TERMINAL_GRPC_NOTICE_RE.exec(text))?.[0].trim();
+}
+
+function extractDetectedLocation(text: string): string | undefined {
+  return /Detected location:\s*([A-Z]{2})/i.exec(text)?.[1];
+}
+
+function buildLocationFailure(detail: string, detected?: string): AntigravityFailureDetail {
+  return {
+    kind: 'location',
+    detail: antigravityDiagnostic(detail),
+    ...(detected ? { location: detected } : {}),
+  };
+}
+
+function classifyAntigravityGrpcDetail(
+  raw: string,
+  contextText?: string,
+  detectedLocation?: string,
+): AntigravityFailureDetail {
+  if (/LOCATION_NOT_ELIGIBLE/i.test(raw)) {
+    return buildLocationFailure(raw, detectedLocation ?? extractDetectedLocation(contextText ?? raw));
+  }
+  const detail = antigravityDiagnostic(raw);
+  if (isAntigravityGenericResourceExhausted(detail)) return { kind: 'transient', detail };
+  if (/RESOURCE_EXHAUSTED|quota|usage limit/i.test(detail)) return { kind: 'quota', detail };
+  if (OAUTH_TOKEN_EXPIRED_RE.test(detail) && !AUTH_REVOKED_RE.test(contextText ?? detail)) {
+    return { kind: 'token-expired', detail };
+  }
+  if (/UNAUTHENTICATED|authentication required|not signed in/i.test(detail)) return { kind: 'auth', detail };
+  if (isAntigravityModelUnavailableDetail(detail)) return { kind: 'model-unavailable', detail };
+  return { kind: 'upstream', detail };
+}
+
+/** 当日志尚未落盘或为空时，直接解析末尾官方状态行（例如 `⚠ UNAUTHENTICATED (code 401): ...`）。 */
+export function parseAntigravityTerminalNotice(notice: string | undefined): AntigravityFailureDetail | undefined {
+  if (!notice) return undefined;
+  const detected = extractDetectedLocation(notice);
+  const locationPhrase = /User location is not supported for the API use\.|Your location is not eligible for this service at this time\./i.exec(notice);
+  if (locationPhrase) return buildLocationFailure(locationPhrase[0], detected);
+  const match = GRPC_STATUS_RE.exec(notice);
+  if (match?.[1]) return classifyAntigravityGrpcDetail(match[1], notice, detected);
+  const executorMatch = /((?:failed to construct executor|agent executor error):\s*.+)$/i.exec(notice);
+  if (!executorMatch?.[1]) return undefined;
+  const detail = antigravityDiagnostic(executorMatch[1]);
+  if (isAntigravityModelUnavailableDetail(detail)) return { kind: 'model-unavailable', detail };
+  return { kind: 'upstream', detail };
+}
+
+function antigravityTokenExpiredError(detail: AntigravityFailureDetail): AntigravityFailureError {
+  return {
+    message: L(
+      `Antigravity 访问令牌在回合中过期（登录态仍有效，将自动刷新并重试）：${detail.detail}`,
+      `Antigravity access token expired mid-turn (login is still valid; will auto-refresh and retry): ${detail.detail}`,
+    ),
+    code: 'antigravity-token-expired',
+    transient: true,
+  };
 }
 
 /** 解析 agy 自身日志尾部中的白名单错误行；普通正文即使包含相同单词也不参与。 */
 export function parseAntigravityFailureLog(text: string): AntigravityFailureDetail | undefined {
-  const detected = /Detected location:\s*([A-Z]{2})/i.exec(text)?.[1];
-  const locationError = (detail: string): AntigravityFailureDetail => ({
-    kind: 'location',
-    detail: antigravityDiagnostic(detail),
-    ...(detected ? { location: detected } : {}),
-  });
-  // 只看 errorreport / agent executor 行；后台 FetchConfig / ListExperiments 的 403
-  // 与当前回合失败无关，不能拿来冒充真实原因。
+  const detected = extractDetectedLocation(text);
+  // 只看执行器错误；errorreport 里的后台辅助 RPC 与当前回合失败无关。
   const lines = text
     .split(/\r?\n/)
-    .filter((line) => /agent executor error|failed to construct executor|generating and executing|errorreport\.go/i.test(line));
+    .filter((line) => EXECUTOR_LINE_RE.test(line) || (/errorreport\.go/i.test(line) && !BACKGROUND_NOISE_RE.test(line)));
   for (const line of lines.reverse()) {
     const locationPhrase = /User location is not supported for the API use\.|Your location is not eligible for this service at this time\./i.exec(line);
-    if (locationPhrase) return locationError(locationPhrase[0]);
-    const match = /((?:FAILED_PRECONDITION|PERMISSION_DENIED|RESOURCE_EXHAUSTED|UNAUTHENTICATED|INVALID_ARGUMENT|NOT_FOUND|INTERNAL|UNAVAILABLE)\b.*)$/i.exec(line);
+    if (locationPhrase) return buildLocationFailure(locationPhrase[0], detected);
+    const match = GRPC_STATUS_RE.exec(line);
     if (!match?.[1]) {
       const executorMatch = /((?:failed to construct executor|agent executor error):\s*.+)$/i.exec(line);
       if (!executorMatch?.[1]) continue;
@@ -111,13 +183,7 @@ export function parseAntigravityFailureLog(text: string): AntigravityFailureDeta
       if (isAntigravityModelUnavailableDetail(detail)) return { kind: 'model-unavailable', detail };
       return { kind: 'upstream', detail };
     }
-    const raw = match[1];
-    if (/LOCATION_NOT_ELIGIBLE/i.test(raw)) return locationError(raw);
-    const detail = antigravityDiagnostic(raw);
-    if (/RESOURCE_EXHAUSTED|quota|usage limit/i.test(detail)) return { kind: 'quota', detail };
-    if (/UNAUTHENTICATED|authentication required|not signed in/i.test(detail)) return { kind: 'auth', detail };
-    if (isAntigravityModelUnavailableDetail(detail)) return { kind: 'model-unavailable', detail };
-    return { kind: 'upstream', detail };
+    return classifyAntigravityGrpcDetail(match[1], text, detected);
   }
   return undefined;
 }

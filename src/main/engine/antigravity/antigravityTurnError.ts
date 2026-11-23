@@ -49,6 +49,14 @@ export interface AntigravityTurnError {
   modelUnavailable?: boolean;
 }
 
+export function isAntigravityGenericResourceExhausted(detail: string): boolean {
+  return (
+    /RESOURCE_EXHAUSTED\s*\(code\s*429\)/i.test(detail) &&
+    /Resource has been exhausted\s*\(e\.g\.\s*check quota\)/i.test(detail) &&
+    !/Individual quota reached/i.test(detail)
+  );
+}
+
 export function classifyAntigravityTurnError(
   detail: string,
   quota: AntigravityQuotaClassifier = NOOP_QUOTA_CLASSIFIER,
@@ -70,6 +78,16 @@ export function classifyAntigravityTurnError(
       ),
       code: 'antigravity-account-restricted',
       transient: false,
+    };
+  }
+  if (isAntigravityGenericResourceExhausted(detail)) {
+    return {
+      message: L(
+        `Antigravity 上游暂时返回 429（未坐实套餐额度耗尽）：${detail}`,
+        `Antigravity upstream returned a transient 429 (plan quota exhaustion unconfirmed): ${detail}`,
+      ),
+      code: 'antigravity-transient',
+      transient: true,
     };
   }
   if (/resource_exhausted|resource has been exhausted|quota|usage limit/i.test(detail)) {
