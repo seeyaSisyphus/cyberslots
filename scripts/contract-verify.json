@@ -2919,6 +2919,15 @@
         "mobile/src/components/SwarmPill.tsx",
         "src/renderer/src/components/SwarmRail.tsx"
       ]
+    },
+    "656": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/dsh/DshServerHost.error.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/dsh/DshServerHost.ts"
+      ]
     }
   }
 }

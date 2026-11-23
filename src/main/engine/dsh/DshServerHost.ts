@@ -104,7 +104,7 @@ const followLabel = (t: DshFollowTarget): string => (t.kind === 'session' ? t.se
 /** 把 dsh stderr 压成「根因首行 + 末 6 行栈尾」；纯函数，便于单测。 */
 export function formatDshStderrTail(lines: readonly string[]): string {
   const tail = lines.slice(-6);
-  const head = lines.find((line) => /^(?:Error:|error:|YAMLException)|EACCES|ENOTDIR|failed to (?:parse|read) overlay/.test(line));
+  const head = lines.find((line) => /^\s*(?:Error:|error:|YAMLException)|EACCES|ENOTDIR|failed to (?:parse|read) overlay/.test(line));
   return head && !tail.includes(head) ? [head, ...tail].join('\n') : tail.join('\n');
 }
 
@@ -362,7 +362,16 @@ export class DshServerHost {
         if (settled) return;
         settled = true;
         clearInterval(timer);
-        reject(new Error(`${msg}\n${this.stderrHeadTail()}`));
+        reject(new EngineStartError(
+          {
+            source: 'engine',
+            cause: 'engine',
+            impact: 'blocking',
+            phase: 'ready',
+            code: 'engine.startup',
+          },
+          `${msg}\n${this.stderrHeadTail()}`,
+        ));
       };
       const onError = (err: Error): void => {
         if (settled) return;

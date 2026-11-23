@@ -66,6 +66,7 @@
 | BP-UI-017 | 离场动画窗口内不复核最新签名/禁用态，Toast 与落库不一致、撤销串批次 | 5 | ui | 统一离场状态机：到点复核状态、Promise 必结算、撤销锁在落库后才更新；Toast 只在落库成功后弹 | ✅ 单测锚点（useRailDismiss 27 例） | 2026-11-21 |
 | BP-ENG-029 | MCP 监听已建立但 endpoint 写失败仍标就绪，后续调用永远打旧端口 | 2 | engine | 资源初始化全成功后才发布就绪；失败关闭监听并清状态，补旧端口重试锚点 | ✅ 单测锚点（mcpLoopback endpoint 写失败） | 2026-11-22 |
 | BP-ENG-030 | 日志正则按子串嗅状态词，URL 里的 `v1internal` 被当 INTERNAL 凭空打红卡 | 1 | engine | 状态词前置 `\b` 且大小写敏感；只认执行器行，`fetchUserInfo` / `ListExperiments` 等后台 RPC 噪音排除 | ✅ 单测锚点（`antigravityFailure.test.ts`） | 2026-11-23 |
+| BP-ENG-031 | 诊断正文根因行按行首锚定，缩进 `Error:` 漏匹配只剩末 N 行栈尾 | 1 | engine | 根因提取容忍前导空白；就绪前失败抛 `EngineStartError` 归 `engine/ready`，不让通用归因标 `app.startup` | ✅ 单测锚点（`DshServerHost.error.test.ts`）+ 契约 656 | 2026-11-23 |
 
 ## 归档
 

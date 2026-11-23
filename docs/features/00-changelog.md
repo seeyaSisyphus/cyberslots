@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-11-23 追加（DSH 会话报错追因 —— 托管宿主就绪前失败不再冒充 `app.startup` · 诊断根因行不再被末 6 行吞掉，详见 [index.md](index.md) 同日条目与 [04-features/04-47-dsh-engine.md](04-features/04-47-dsh-engine.md) 的 2026-11-23 小节 · 契约 656）**：用户附截图问「这个 dsh 的对话总报这个错误」。报错卡只有 6 行插件表、真因不见，徽标还把这回事算成本程序启动失败。真因在引擎侧：`$DSH_HOME/.credentials.yaml.lock` 的 **0 字节孤儿锁**（盘写满时建出空文件即失败），而引擎僵尸锁接管要求锁内容带 PID，空文件永远不自愈 → 必选插件 `connection` 超时 30s 失败、`dsh web` 退码 1；本程序不代删引擎凭据文件。
+> - **① 判据：功能设计遗漏 + 一处纯实现缺陷** —— 归因矩阵只规划了「引擎已 spawn、握手期抛错」，而共享宿主在 `createAdapter` 的 `build` 阶段就被 `ensure()` 拉起，就绪前失败抛裸 `Error` → 被归成 `app.startup`；`formatDshStderrTail` 的根因行按 `^Error:` 锚定、不容忍前导空白，而引擎把根因缩进打印。
+> - **② 落地（`src/main/engine/dsh/DshServerHost.ts`）** —— 就绪前失败改抛 `EngineStartError`（`engine` / `ready` / `engine.startup`，正文仍含「根因首行 + 末 6 行栈尾」）；根因正则改为 `^\s*(?:Error:|error:|YAMLException)|EACCES|ENOTDIR|failed to (?:parse|read) overlay`。
+> - **③ 验证** —— 两条新回归先在旧实现上变红；`DshServerHost.error.test.ts` 8 例 + `engineError.test.ts` 6 例全绿；真机 `dsh web` 就绪行 → token 换 Cookie `303` 且带 `Set-Cookie` → 进程退出、锁未再生；`typecheck` 四段全绿。按契约 417 **未跑全量**；报错呈现随下次构建生效、应用内重发**待用户实测**。
+> - **行为口诀**：**「引擎在就绪前死掉算引擎的账，别记到 app 头上；诊断根因先剥缩进再匹配，末 N 行顶不了真因」**。
+>
+> 最后更新：2026-11-23（**DSH 启动失败归因与诊断根因透出** —— 就绪前失败改抛 `EngineStartError` 归 `engine/ready`、缩进 `Error:` 根因行不再被吞；定向 2 文件 14 例 + 真机 `dsh web` 认证交换 303，待用户实测）
+
 > 🆕 **2026-11-23 追加（Swarm 行条协作计划区排版收口 —— `threads[].id` 内部 slug 不再当人读列 · 长键改自适应上限截断，详见 [index.md](index.md) 同日条目与 [04-features/04-358-antigravity-native-swarm-live-board.md](04-features/04-358-antigravity-native-swarm-live-board.md) §5.1 · 契约 655）**：用户附手机端截图问「antigravity swarm 的 rail 里 plan 那块换行是不是乱了」。现场：`Plan` 区每行左侧被撑成 `t-` / `platform-` / `engines` 三行并横向溢出 28px 窄列，三条 `threads` 占掉九行，把下方「成员」区提前顶进 `max-h` 裁切。
 > - **① 判据：显示列按理想样本规划（功能设计遗漏）+ 一处纯实现缺陷** —— 行渲染只按测试夹具的 `id: 'T1'` 规划了「左 id 列 + 右标题」，写死 `w-7` / `w-8` 且没挂截断；真实 `swarm_pane` 写的是 `t-platform-engines` 一类 kebab slug，浏览器按连字符折行，`items-baseline` 又让后两行悬在标题下方。`th.id` 双端零下游消费（成员名与消息板 `@` 走 roster `name`），原生看板也只渲染 `title` 与任务数。
 > - **② 双端落地** —— `plan.threads` 行只留 `th.title` + 右侧任务数，`id` 退化为 `key` / `data-swarm-plan-thread`；手机标题与描述 `min-w-0 flex-1 break-words`，桌面保持 `truncate` + `<Tip onlyOverflow>`；`plan.tasks` 回退行保留成员名，改 `min-w-0 max-w-[120px]` / `max-w-[150px]` `shrink-0 truncate` + `data-swarm-plan-task`，桌面补键名 Tip。

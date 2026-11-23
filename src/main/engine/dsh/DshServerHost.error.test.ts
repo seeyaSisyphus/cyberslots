@@ -3,6 +3,7 @@ import type { ChildProcess } from 'node:child_process';
 import { describe, expect, it, vi } from 'vitest';
 
 import { MemoryChildProcess } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
+import { EngineStartError, attributeStartupError } from '../engineError';
 import { DshServerHost, formatDshStderrTail, type DshServerInfo } from './DshServerHost';
 
 describe('DSH stderr 首尾保留', () => {
@@ -24,9 +25,56 @@ describe('DSH stderr 首尾保留', () => {
     expect(out).toContain('Node.js v24.20.0');
   });
 
+  it('插件诊断的缩进 Error 根因不得被末 6 行吞掉', () => {
+    const root = '    Error: atomic-write: timed out waiting for the writer lock at /home/user/.dsh/.credentials.yaml.lock';
+    const out = formatDshStderrTail([
+      'Failed plugins (1):',
+      '  connection (required)',
+      root,
+      '        at withFileLock (file:///dsh-atomic-write/lib/index.js:208:37)',
+      'Plugins waiting for services (6):',
+      '  session-log-download  connection',
+      '  open-in-app           connection',
+      '  directory-picker      connection',
+      '  session-controller    fileUploads',
+      '  file-upload           connection',
+      '  ui-deliverables       connection, sessionController',
+    ]);
+    expect(out.split('\n')[0]).toBe(root);
+    expect(out).toContain('ui-deliverables');
+  });
+
   it('没有根因行时退化为末 6 行', () => {
     const out = formatDshStderrTail(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
     expect(out.split('\n')).toEqual(['b', 'c', 'd', 'e', 'f', 'g']);
+  });
+});
+
+describe('DSH 启动错误归因', () => {
+  it('就绪前退出即使发生在 build 阶段也归 engine/ready，并保留 stderr 根因', async () => {
+    const host = Object.create(DshServerHost.prototype) as DshServerHost;
+    Object.assign(host, {
+      stderrTail: ['    Error: atomic-write: timed out waiting for the writer lock'],
+    });
+    const waitReadyLine = Reflect.get(host, 'waitReadyLine');
+    if (typeof waitReadyLine !== 'function') throw new Error('waitReadyLine 不可调用');
+    const child = new MemoryChildProcess('dsh');
+    const pending: Promise<string> = waitReadyLine.call(host, child);
+    child.emitExit(1);
+    const error = await pending.then(
+      () => { throw new Error('提前退出不应就绪'); },
+      (reason: unknown) => reason,
+    );
+    expect(error).toBeInstanceOf(EngineStartError);
+    if (!(error instanceof EngineStartError)) return;
+    const attribution = attributeStartupError(error, 'build');
+    expect(attribution.detail).toMatchObject({
+      source: 'engine',
+      cause: 'engine',
+      phase: 'ready',
+      code: 'engine.startup',
+    });
+    expect(attribution.fullMessage).toContain('atomic-write: timed out waiting for the writer lock');
   });
 });
 
