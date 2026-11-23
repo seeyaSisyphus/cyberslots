@@ -6,6 +6,7 @@ import { app } from 'electron';
 import { ENGINE_LABELS, type AnnotationSelection, type AppSettings, type ChatSelection, type EngineId, type EngineSwitchHandover, type SessionMeta, type UnifiedMessage } from '@shared/types';
 import type { XAgentRemotePort } from './xagentRpc';
 import { extractFileChips } from '@shared/fileChips';
+import { canSessionTriggerXAgent, isXAgentDispatchUnavailableError, sanitizeXAgentDispatch, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 import {
   extractSelections,
   fromSelectionArtifactKind,
@@ -50,6 +51,7 @@ export const REMOTE_ENGINE_IDS = Object.keys(ENGINE_LABELS) as EngineId[];
 
 /** 将应用层 / 领域层异常转为传输层 RemoteError 抛出。 */
 export function throwAsRemoteError(err: unknown): never {
+  if (isXAgentDispatchUnavailableError(err)) throw new RemoteError(4012, 'xagent_dispatch_unavailable');
   if (err instanceof RemoteError) throw err;
   const spec = toRemoteError(err);
   throw new RemoteError(spec.code, spec.message, spec.data);
@@ -394,6 +396,20 @@ export function ingestFileAttachments(_deps: RpcDeps, meta: SessionMeta, raw: un
       throw new RemoteError(-32602, 'invalid_params: file_attachment', { path: s });
     }
   });
+}
+
+export function ingestXAgentDispatch(
+  raw: unknown,
+  meta: SessionMeta,
+  settings: SettingsStore,
+): XAgentDispatchSpec | undefined {
+  if (raw === undefined) return undefined;
+  const spec = sanitizeXAgentDispatch(raw);
+  if (!spec) throw new RemoteError(-32602, 'invalid_params: xagentDispatch');
+  if (!canSessionTriggerXAgent({ ...meta, xagentEnabled: settings.get().xagent?.enabled })) {
+    throw new RemoteError(4012, 'xagent_dispatch_unavailable');
+  }
+  return spec;
 }
 
 /** session.send 系 selections（4 类魔法贴选区）边界校验。

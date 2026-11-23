@@ -9,6 +9,7 @@ import type { EngineId, PartialEngineMap, CodexMultiAgentVersion, SubagentTransc
 import type { SessionWorktree } from './worktree';
 import type { UsageInfo } from './usage';
 import type { BrowserActionPreview, ComputerActionPreview } from './ui';
+import type { XAgentDispatchSpec } from '../xagentDispatch';
 
 /** Session permission mode — 纯审批轴；plan 已拆为独立开关 SessionMeta.planMode（两轴正交，修复进/出 plan 丢权限档）。 */
 export type PermissionMode = 'default' | 'auto' | 'yolo';
@@ -665,6 +666,8 @@ export interface QueuedMessage {
   attachments?: string[];
   /** 随消息排队的选区引用（发送时与正文一起序列化）。 */
   selections?: ChatSelection[];
+  /** 本队列项挂载的单次跨引擎委派目标。 */
+  xagentDispatch?: XAgentDispatchSpec;
   /** 已成功注入引擎、等待真正消费确认（codex steer.confirmed → user.echo）。
    *  期间不参与自动派发、按钮禁用，避免同一消息被二次发送。 */
   steering?: boolean;
@@ -731,6 +734,8 @@ export type UnifiedMessage =
       steer?: boolean;
       /** 该条提问是作为 Goal 发送的（气泡下方标注 Sent as goal）。 */
       sentAsGoal?: boolean;
+      /** 该条提问请求的单次跨引擎委派（仅元数据，调度信封不进消息正文）。 */
+      xagentDispatch?: XAgentDispatchSpec;
       /** 内置浏览器调试数据魔法贴（raw 报告在 text；UI 摘要展示）。 */
       webDebugCard?: WebDebugCard;
       /** 赛马结果汇报：UI 渲染为可折叠卡片（最终方案 + 执行结果），

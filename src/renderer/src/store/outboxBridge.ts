@@ -5,6 +5,9 @@
 import type { ChatSelection, EngineEvent, EngineId, QueuedMessage, SessionMeta, SteerCancelResult } from '@shared/types';
 import { useTrustStore } from './trustStore';
 import { rlog } from '../log/logger';
+import { isXAgentDispatchUnavailableError, XAGENT_DISPATCH_UNAVAILABLE } from '@shared/xagentDispatch';
+import { showToast } from './toastStore';
+import { translate } from '../i18n';
 
 export interface OutboxBridgeState {
   sessions: SessionMeta[];
@@ -18,6 +21,7 @@ type BridgeGet<S extends OutboxBridgeState> = () => S & {
 };
 
 let unsubOutboxSnapshot: (() => void) | undefined;
+let unsubOutboxDispatchNotice: (() => void) | undefined;
 const snapshotSeq = new Map<string, number>();
 
 const MAIN_OWNED_QUEUE_EVENTS = new Set<string>([
@@ -34,7 +38,9 @@ export function isMainOwnedQueueEvent(event: EngineEvent): boolean {
 
 export function resetOutboxBridgeForTest(): void {
   unsubOutboxSnapshot?.();
+  unsubOutboxDispatchNotice?.();
   unsubOutboxSnapshot = undefined;
+  unsubOutboxDispatchNotice = undefined;
   snapshotSeq.clear();
 }
 
@@ -75,13 +81,20 @@ export function applyOutboxSnapshot<S extends OutboxBridgeState>(set: BridgeSet<
 
 export function bindOutboxSnapshotListener<S extends OutboxBridgeState>(set: BridgeSet<S>): void {
   unsubOutboxSnapshot?.();
-  if (typeof window === 'undefined' || typeof window.cyberslots?.onOutboxSnapshot !== 'function') {
-    unsubOutboxSnapshot = undefined;
-    return;
+  unsubOutboxDispatchNotice?.();
+  unsubOutboxSnapshot = undefined;
+  unsubOutboxDispatchNotice = undefined;
+  if (typeof window === 'undefined') return;
+  if (typeof window.cyberslots?.onOutboxSnapshot === 'function') {
+    unsubOutboxSnapshot = window.cyberslots.onOutboxSnapshot((sessionId, items) => {
+      applyOutboxSnapshot(set, sessionId, items);
+    });
   }
-  unsubOutboxSnapshot = window.cyberslots.onOutboxSnapshot((sessionId, items) => {
-    applyOutboxSnapshot(set, sessionId, items);
-  });
+  if (typeof window.cyberslots?.onOutboxDispatchNotice === 'function') {
+    unsubOutboxDispatchNotice = window.cyberslots.onOutboxDispatchNotice(() => {
+      showToast({ message: translate('xagentQueueUnavailable'), kind: 'warn' });
+    });
+  }
 }
 
 function handleBridgeFailure<S extends OutboxBridgeState>(
@@ -112,7 +125,8 @@ export function bridgeEnqueue<S extends OutboxBridgeState>(
   text: string,
   attachments?: string[],
   selections?: ChatSelection[],
-  extra?: { id?: string; source?: QueuedMessage['source']; cronTaskName?: string; goal?: boolean },
+  extra?: { id?: string; source?: QueuedMessage['source']; cronTaskName?: string; goal?: boolean; xagentDispatch?: QueuedMessage['xagentDispatch'] },
+  onError?: (error: unknown) => void,
 ): void {
   const id = extra?.id ?? crypto.randomUUID();
   const seq = nextSnapshotSeq(sessionId);
@@ -124,6 +138,7 @@ export function bridgeEnqueue<S extends OutboxBridgeState>(
     source: extra?.source,
     cronTaskName: extra?.cronTaskName,
     goal: extra?.goal,
+    xagentDispatch: extra?.xagentDispatch,
     createdAt: Date.now(),
   };
   let prevQueue: QueuedMessage[] | undefined;
@@ -144,9 +159,14 @@ export function bridgeEnqueue<S extends OutboxBridgeState>(
       source: extra?.source,
       cronTaskName: extra?.cronTaskName,
       goal: extra?.goal,
+      xagentDispatch: extra?.xagentDispatch,
     })
     .then((res) => applyIfCurrentSeq(set, sessionId, seq, res.items))
-    .catch((err) => handleBridgeFailure(set, sessionId, prevQueue, seq, 'outboxEnqueue', err));
+    .catch((err) => {
+      if (isXAgentDispatchUnavailableError(err)) showToast({ message: translate('xagentUnavailable'), kind: 'warn' });
+      handleBridgeFailure(set, sessionId, prevQueue, seq, 'outboxEnqueue', err);
+      onError?.(err);
+    });
 }
 
 export function bridgeRemoveQueued<S extends OutboxBridgeState>(set: BridgeSet<S>, sessionId: string, id: string): void {
@@ -236,7 +256,8 @@ export async function bridgeSteerQueued<S extends OutboxBridgeState>(
   if (res.outcome === 'rejected') {
     if (res.fallbackToQueue === 'moved') return 'moved';
     if (res.fallbackToQueue === 'head') return 'head';
-    if (res.error) rlog.warn('chat', 'outboxSteer rejected', { sessionId, error: res.error });
+    if (res.error === XAGENT_DISPATCH_UNAVAILABLE) showToast({ message: translate('xagentQueueUnavailable'), kind: 'warn' });
+  else if (res.error) rlog.warn('chat', 'outboxSteer rejected', { sessionId, error: res.error });
     return 'none';
   }
   return 'none';

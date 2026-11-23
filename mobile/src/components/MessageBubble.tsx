@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Info, Lightbulb, Play, Copy, Check, Target, Terminal, Trash2, X, RefreshCw } from 'lucide-react';
+import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Info, Lightbulb, Play, Copy, Check, Terminal, Trash2, X, RefreshCw } from 'lucide-react';
 
 import type { RemoteMessage, RemoteRaceResult } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
@@ -31,6 +31,7 @@ import { RpcError } from '../rpc/client';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useSessionId } from './sessionScope';
 import { resolveUserBubbleLayout } from '@shared/userBubbleLayout';
+import { UserMessageFlagBadge } from './UserMessageFlagBadge';
 
 const STATUS_LABEL_KEY: Record<string, MobileMsgKey> = {
   pending: 'statusPending',
@@ -918,12 +919,7 @@ function UserMessageBubble({
           </button>
         )}
         </div>
-        {msg.sentAsGoal && (
-          <div className="mt-1 flex items-center justify-end gap-1 pr-1 text-[11px] text-ink-faint">
-            <Target size={10} />
-            {t('sentAsGoal')}
-          </div>
-        )}
+        <UserMessageFlagBadge sentAsGoal={msg.sentAsGoal} xagentDispatch={msg.xagentDispatch} />
       </div>
       <Lightbox
         srcs={previews ?? []}

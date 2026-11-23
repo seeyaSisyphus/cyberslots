@@ -18,6 +18,7 @@ import type {
   AntigravityWarmupStatus,
 } from './antigravityWarmup';
 import type { RemoteSyncEnvelopeMeta } from './remoteSync';
+import type { XAgentDispatchSpec } from './xagentDispatch';
 import { cutText } from './text';
 export type { RemoteSyncEnvelopeMeta };
 export type {
@@ -973,6 +974,8 @@ export interface RemoteUndoPreview {
 /** session.undo 返回（被移除的提问文本与附件，供输入框回填）。 */
 export interface RemoteUndoResult {
   text: string;
+  /** 被移除提问携带的单次跨引擎委派目标；回填时剥离旧 dispatchId。 */
+  xagentDispatch?: XAgentDispatchSpec;
   /** 桌面磁盘路径 —— 仅桌面端可直接用；手机端用 images 字段回填。 */
   attachments?: string[];
   /** 被移除提问携带的选区引用快照（桌面端回填输入框用；手机端无选区胶囊概念，忽略即可）。 */
@@ -1222,6 +1225,7 @@ export interface RemoteSelectionSnapshotResult {
 export interface RemoteRemoveQueuedResult {
   ok: true;
   selections?: ChatSelection[];
+  xagentDispatch?: XAgentDispatchSpec;
 }
 
 /** 手机可渲染消息投影：剥附件本体/选区正文与工具正文（图片只给 imageCount，
@@ -1229,7 +1233,7 @@ export interface RemoteRemoveQueuedResult {
  *  文件引用路径以 fileAttachments 保留供魔法贴切分）；webDebugCard 元信息按需透传；
  *  raceResult 以 RemoteRaceResult 精简投影保留（赛马结果卡在手机端同构呈现）。 */
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; webDebugCard?: WebDebugCard; raceResult?: RemoteRaceResult }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; xagentDispatch?: XAgentDispatchSpec; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; webDebugCard?: WebDebugCard; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -1827,6 +1831,8 @@ export interface RemoteQueuedItem {
   fileAttachments?: string[];
   /** 选区/赛马产物魔法贴投影（marker 预计算供手机端队列预览与编辑回填，不含快照正文）。 */
   selections?: RemoteSelectionRef[];
+  /** 本队列项挂载的单次跨引擎委派目标。 */
+  xagentDispatch?: XAgentDispatchSpec;
   /** 引导已注入、等待引擎消费（user.echo）——手机行内显示「引导中」。 */
   steering?: boolean;
   /** steer 是否已被引擎受理：false = 仍在途/尚未受理（手机端只显示 spinner，
@@ -1857,6 +1863,8 @@ export interface RemoteQueueConsumedItem {
   fileAttachments?: string[];
   /** 选区/赛马产物魔法贴投影（桥接 pending 气泡切分胶囊，不出正文）。 */
   selections?: RemoteSelectionRef[];
+  /** 被消费队列项携带的单次跨引擎委派目标。 */
+  xagentDispatch?: XAgentDispatchSpec;
   /** 该队列项按 Goal 派发（手机桥接气泡带 sentAsGoal 语义）。 */
   goal?: boolean;
 }
@@ -1900,6 +1908,8 @@ export type {
 } from './ipc';
 
 export interface PublicSettings {
+  /** 宿主支持的结构化 XAgent UI 委派协议版本；缺省 = 旧宿主不支持。 */
+  xagentDispatchVersion?: number;
   themeMode: string;
   language: string;
   closeBehavior: 'quit' | 'tray';

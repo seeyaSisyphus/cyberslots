@@ -21,6 +21,7 @@ import type {
 } from '@shared/types';
 import { sanitizeAntigravityWarmup } from '@shared/antigravityWarmup';
 import { sanitizeXAgentSettings } from '@shared/xagent';
+import { sanitizeXAgentDispatch, XAGENT_DISPATCH_SPEC_VERSION, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 import { RACE_DEFAULT_ROLES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
@@ -427,6 +428,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           createdAt: raw.createdAt,
           steer: raw.steer,
           sentAsGoal: raw.sentAsGoal,
+          ...(raw.xagentDispatch ? { xagentDispatch: raw.xagentDispatch } : {}),
           imageCount: imgN > 0 ? imgN : undefined,
           documentCount: uploadedDocs.length > 0 ? uploadedDocs.length : undefined,
           documentNames: uploadedDocs.length > 0 ? uploadedDocs.map(displayAttachmentName) : undefined,
@@ -921,6 +923,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     ompHiddenModels: s.ompHiddenModels ?? [],
     piHiddenModels: s.piHiddenModels ?? [],
     xagent: sanitizeXAgentSettings(s.xagent),
+    xagentDispatchVersion: XAGENT_DISPATCH_SPEC_VERSION,
     stt,
     // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。
     // computerEnabled 叠加平台能力门禁（与 ScreencastHub 同一真源）——平台不支持时
@@ -1021,4 +1024,9 @@ export function pickQueueSelectionFields(it: { selections?: unknown }): { select
       typeof (s as RemoteSelectionRef).path === 'string',
   );
   return refs.length > 0 ? { selections: refs } : {};
+}
+
+export function pickQueueXAgentFields(it: { xagentDispatch?: unknown }): { xagentDispatch?: XAgentDispatchSpec } {
+  const spec = sanitizeXAgentDispatch(it.xagentDispatch);
+  return spec ? { xagentDispatch: spec } : {};
 }

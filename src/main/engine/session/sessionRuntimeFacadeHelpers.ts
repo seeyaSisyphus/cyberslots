@@ -84,6 +84,11 @@ export function pushOutboxSnapshotToTarget(
   target.send(IPC.outboxSnapshot, sessionId, items);
 }
 
+export function pushOutboxDispatchNoticeToTarget(target: RenderTarget | undefined, sessionId: string): void {
+  if (!target || target.isDestroyed?.()) return;
+  target.send(IPC.outboxDispatchNotice, sessionId);
+}
+
 export function pushAllOutboxSnapshotsToTarget(
   target: RenderTarget | undefined,
   snapshot: Record<string, QueuedMessage[]>,

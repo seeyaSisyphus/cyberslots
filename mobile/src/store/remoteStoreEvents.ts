@@ -10,6 +10,7 @@ import {
   normalizeSubagentApplyStatus,
 } from '@shared/subagentApply';
 import type { RaceArtifactSelection } from '@shared/types';
+import { sanitizeXAgentDispatch, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 
 import { approvalPushTag, dismissPushNotifications, reconcileActivePushNotifications } from '../pushDismiss';
 import { RpcError } from '../rpc/client';
@@ -70,6 +71,8 @@ export interface QueuedMessage {
   fallbackForClientId?: string;
   /** 目标模式提交的队列项。 */
   goal?: boolean;
+  /** 本队列项挂载的单次跨引擎委派目标。 */
+  xagentDispatch?: XAgentDispatchSpec;
 }
 
 /** 队列项 `fileAttachments` 清洗：只保留真正的工作区文件引用，排除上传文档。 */
@@ -285,6 +288,7 @@ export function buildQueuedSnapshotList(prev: QueuedMessage[], items: RemoteQueu
       steering: it.steering,
       steerAcked: it.steerAcked === false ? false : undefined,
       goal: it.goal || undefined,
+      xagentDispatch: sanitizeXAgentDispatch(it.xagentDispatch ?? old?.xagentDispatch),
       synced: true,
     };
   });

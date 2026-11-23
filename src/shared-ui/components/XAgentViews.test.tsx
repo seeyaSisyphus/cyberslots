@@ -1,0 +1,151 @@
+// @vitest-environment jsdom
+import { act, type ReactNode } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { MAX_XAGENT_DISPATCH_TARGETS } from '@shared/xagentDispatch';
+import { QueueFlagBadgeView } from './QueueFlagBadgeView';
+import { UserMessageFlagBadgeView } from './UserMessageFlagBadgeView';
+import { XAgentDraftRowView } from './XAgentDraftRowView';
+
+let host: HTMLDivElement | null = null;
+let root: Root | null = null;
+
+async function mount(node: ReactNode): Promise<HTMLDivElement> {
+  if (root) {
+    const prev = root;
+    root = null;
+    await act(async () => prev.unmount());
+  }
+  host?.remove();
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  await act(async () => {
+    root!.render(node);
+  });
+  return host;
+}
+
+afterEach(async () => {
+  if (root) {
+    const prev = root;
+    root = null;
+    await act(async () => prev.unmount());
+  }
+  host?.remove();
+  host = null;
+});
+
+describe('XAgentDraftRowView', () => {
+  it('returns null when empty and hides + button when adding is disabled or at target limit', async () => {
+    const empty = await mount(
+      <XAgentDraftRowView
+        chips={[]}
+        onEdit={vi.fn()}
+        onRemove={vi.fn()}
+        onAdd={vi.fn()}
+        addLabel="Add"
+        removeLabel="Remove"
+        platform="desktop"
+      />,
+    );
+    expect(empty.innerHTML).toBe('');
+
+    const disabled = await mount(
+      <XAgentDraftRowView
+        chips={[{ key: 'claude', engine: 'claude', label: 'Claude' }]}
+        canAdd={false}
+        onEdit={vi.fn()}
+        onRemove={vi.fn()}
+        onAdd={vi.fn()}
+        addLabel="Add target"
+        removeLabel="Remove target"
+        platform="mobile"
+      />,
+    );
+    expect(disabled.textContent).toContain('Claude');
+    expect(disabled.querySelector('button[aria-label="Add target"]')).toBeNull();
+
+    const fullChips = Array.from({ length: MAX_XAGENT_DISPATCH_TARGETS }, (_, i) => ({
+      key: `e${i}`,
+      engine: 'codex' as const,
+      label: `Engine ${i}`,
+    }));
+    const full = await mount(
+      <XAgentDraftRowView
+        chips={fullChips}
+        onEdit={vi.fn()}
+        onRemove={vi.fn()}
+        onAdd={vi.fn()}
+        addLabel="Add target"
+        removeLabel="Remove target"
+        platform="desktop"
+      />,
+    );
+    expect(full.querySelector('button[aria-label="Add target"]')).toBeNull();
+  });
+
+  it('wires edit, remove, add callbacks and injects engine icons cleanly', async () => {
+    const onEdit = vi.fn();
+    const onRemove = vi.fn();
+    const onAdd = vi.fn();
+    const chip = { key: 'claude', engine: 'claude' as const, label: 'Claude', override: 'opus · max' };
+    const el = await mount(
+      <XAgentDraftRowView
+        chips={[chip]}
+        onEdit={onEdit}
+        onRemove={onRemove}
+        onAdd={onAdd}
+        addLabel="Add target"
+        removeLabel="Remove target"
+        engineIcon={(engine) => <span data-engine-icon={engine} />}
+        platform="mobile"
+        hasAttachmentsAbove
+      />,
+    );
+
+    expect(el.querySelector('[data-engine-icon="claude"]')).toBeTruthy();
+    expect(el.textContent).toContain('· opus · max');
+
+    const buttons = [...el.querySelectorAll('button')];
+    await act(async () => {
+      buttons[0]!.click();
+      el.querySelector<HTMLButtonElement>('button[aria-label="Remove target: Claude"]')!.click();
+      el.querySelector<HTMLButtonElement>('button[aria-label="Add target"]')!.click();
+    });
+    expect(onEdit).toHaveBeenCalledWith(chip);
+    expect(onRemove).toHaveBeenCalledWith(chip);
+    expect(onAdd).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('UserMessageFlagBadgeView & QueueFlagBadgeView', () => {
+  it('renders right-aligned Goal and XAgent flags under user bubbles only when set', async () => {
+    const empty = await mount(<UserMessageFlagBadgeView />);
+    expect(empty.innerHTML).toBe('');
+
+    const both = await mount(
+      <UserMessageFlagBadgeView goalLabel="Sent as goal" xagentLabel="Cross-engine · Claude" />,
+    );
+    const wrap = both.firstElementChild as HTMLElement;
+    expect(wrap.className).toContain('justify-end');
+    expect(wrap.className).toContain('mt-1');
+    expect(both.textContent).toContain('Sent as goal');
+    expect(both.textContent).toContain('Cross-engine · Claude');
+    expect(both.querySelectorAll('svg')).toHaveLength(2);
+  });
+
+  it('renders QueueFlagBadgeView for Goal and multi-target XAgent counts', async () => {
+    const empty = await mount(<QueueFlagBadgeView />);
+    expect(empty.innerHTML).toBe('');
+
+    const one = await mount(<QueueFlagBadgeView xagentCount={1} />);
+    expect(one.querySelector('svg')).toBeTruthy();
+    expect(one.textContent).toBe('');
+
+    const multi = await mount(<QueueFlagBadgeView goal xagentCount={3} />);
+    expect(multi.querySelectorAll('svg')).toHaveLength(2);
+    expect(multi.textContent).toContain('3');
+  });
+});

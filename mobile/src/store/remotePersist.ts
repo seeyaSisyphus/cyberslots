@@ -14,6 +14,7 @@
 
 import type { DraftFileChip } from '@shared/fileChips';
 import type { RemoteSelectionRef, RemoteUserAttachment } from '@shared/remote';
+import { sanitizeXAgentDispatch, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 
 /** persist 键名（逐字保持，改名会让存量凭据/队列/草稿全部静默丢失）。 */
 export const PERSIST_KEY = 'cyberlots-remote';
@@ -45,6 +46,7 @@ interface ProjectableQueuedMessage {
   retryNonce?: string;
   retryAt?: number;
   fallbackForClientId?: string;
+  xagentDispatch?: XAgentDispatchSpec;
 }
 
 /** 持久化投影后的队列项（imageDatas / documentDatas 已剥离，其余字段逐字保留）。 */
@@ -60,6 +62,7 @@ interface PersistedQueuedMessage {
   retryNonce?: string;
   retryAt?: number;
   fallbackForClientId?: string;
+  xagentDispatch?: XAgentDispatchSpec;
 }
 
 export interface PersistedState {
@@ -112,6 +115,7 @@ export function partializePersistedState(s: PersistedState): PersistedState {
             retryNonce: q.retryNonce,
             ...(q.retryAt !== undefined ? { retryAt: q.retryAt } : {}),
             fallbackForClientId: q.fallbackForClientId,
+            ...(sanitizeXAgentDispatch(q.xagentDispatch) ? { xagentDispatch: sanitizeXAgentDispatch(q.xagentDispatch) } : {}),
           }),
         ),
       ]),

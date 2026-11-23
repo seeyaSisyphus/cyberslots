@@ -15,6 +15,7 @@ const ALL_PRESENT: Record<ComposerBarItemId, boolean> = {
   swarm: true,
   tower: true,
   race: true,
+  xagent: true,
   goal: true,
 };
 
@@ -52,7 +53,7 @@ describe('resolveComposerBarLayout', () => {
   });
 
   it('progressively collapses inactive items in base priority order (goal → race → tower → swarm → permission → plan)', () => {
-    expect(COMPOSER_BAR_BASE_PRIORITY).toEqual(['plan', 'permission', 'swarm', 'tower', 'race', 'goal']);
+    expect(COMPOSER_BAR_BASE_PRIORITY).toEqual(['plan', 'permission', 'swarm', 'tower', 'race', 'xagent', 'goal']);
 
     const collapsedAtWidth = (cardWidth: number): ComposerBarItemId[] => {
       const r = resolveComposerBarLayout({
@@ -68,6 +69,7 @@ describe('resolveComposerBarLayout', () => {
         swarm: r.hideSwarm,
         tower: r.hideTower,
         race: r.hideRace,
+        xagent: r.hideXAgent,
         goal: r.hideGoal,
       };
       return COMPOSER_BAR_BASE_PRIORITY.filter((id) => map[id]);
@@ -82,7 +84,7 @@ describe('resolveComposerBarLayout', () => {
       const expectedTail = COMPOSER_BAR_BASE_PRIORITY.slice(COMPOSER_BAR_BASE_PRIORITY.length - hidden.length);
       expect(hidden).toEqual(expectedTail);
     }
-    expect(prevCount).toBe(6);
+    expect(prevCount).toBe(7);
   });
 
   it('allocates budget only to engine-supported (present) items and zeroes out bar* flags for unsupported items', () => {
@@ -93,10 +95,11 @@ describe('resolveComposerBarLayout', () => {
       swarm: false,
       tower: false,
       race: true,
+      xagent: false,
       goal: true,
     };
 
-    // 在 510px 宽度下：若 6 项全存在，goal 已被挤入 + 菜单；但仅 3 项存在时，空间充裕，goal 仍保留在底栏
+    // 在 510px 宽度下：若 7 项全存在，goal 已被挤入 + 菜单；但仅 4 项存在时，空间充裕，goal 仍保留在底栏
     const fullAt510 = resolveComposerBarLayout({
       cardWidth: 510,
       present: ALL_PRESENT,
@@ -153,14 +156,14 @@ describe('resolveComposerBarLayout', () => {
   it('adapts to model label length and sheds effort label before crushing the model name, then ContextRing at extreme narrow width', () => {
     // 短模型名（"o3"）比长模型名（"DeepSeek V4.1 Flash"）在相同中等宽度下能多保留左侧开关
     const shortModel = resolveComposerBarLayout({
-      cardWidth: 560,
+      cardWidth: 600,
       present: ALL_PRESENT,
       modelLabel: 'o3',
       effortLabel: 'High',
       hasContextRing: true,
     });
     const longModel = resolveComposerBarLayout({
-      cardWidth: 560,
+      cardWidth: 600,
       present: ALL_PRESENT,
       modelLabel: 'DeepSeek V4.1 Flash',
       effortLabel: 'Max',

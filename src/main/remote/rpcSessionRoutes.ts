@@ -36,6 +36,7 @@ import {
   ingestAttachments,
   ingestFileAttachments,
   ingestSelections,
+  ingestXAgentDispatch,
   modelLabelsFrom,
   msgLang,
   requireRemoteSession,
@@ -43,7 +44,6 @@ import {
   str,
   throwAsRemoteError,
   wrapAppRpc,
-  wrapAppRpcSync,
   type RpcCtx,
   type RpcDeps,
 } from './rpcShared';
@@ -102,27 +102,33 @@ export async function remoteSessionSend(
   // 附件（手机图片 + 文档）：先分类校验再落盘，失败即整个请求报错（不产生半条消息）。
   // 文件引用（魔法贴）：会话工作区边界校验（resolveSessionFs），合并进消息附件。
   const fileRefPaths = ingestFileAttachments(deps, meta, params.fileAttachments);
+  const xagentDispatch = ingestXAgentDispatch(params.xagentDispatch, meta, deps.settings);
   const attachmentPaths = [
     ...(await ingestAttachments(deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
     ...fileRefPaths,
   ];
   const effort = deps.service.promptEffort(meta);
   const engineText = (selections.length ? serializeSelections(selections) : '') + text;
-  // sidechat 护栏拼文、autoTitle、xagent 通知全部统一由 SessionDispatchAppService.dispatchAsync 收口。
-  const result = wrapAppRpcSync(() =>
-    host.apps.sessionDispatch.dispatchAsync({
+  const messageId = randomUUID();
+  const delivery = await wrapAppRpc(() =>
+    host.apps.sessionDispatch.prompt({
       sessionId: meta.id,
       text: engineText,
       attachments: attachmentPaths.length ? attachmentPaths : undefined,
       effort,
+      userMessageId: messageId,
       origin: 'user',
       selections: selections.length ? selections : undefined,
       displayText: text,
+      xagentDispatch,
+      ack: 'dispatch',
       enforceIdleGate: true,
       autoTitle: true,
       fileRefPaths,
     }),
   );
+  if (!delivery.delivered) throw new RemoteError(-32000, 'prompt_not_delivered');
+  const result = { accepted: true as const, messageId };
   log.info(SCOPE, 'session send accepted', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length });
 
   const entry: SendInFlightEntry = { promise: Promise.resolve(result) };

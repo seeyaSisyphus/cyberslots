@@ -1,4 +1,5 @@
 import type { ChatSelection, QueuedMessage } from '@shared/types';
+import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 
 export const MAX_OUTBOX_PER_SESSION = 200;
 
@@ -11,6 +12,7 @@ export interface OutboxEnqueueInput {
   text: string;
   attachments?: string[];
   selections?: ChatSelection[];
+  xagentDispatch?: XAgentDispatchSpec;
   source?: QueuedMessage['source'];
   goal?: boolean;
   cronTaskName?: string;

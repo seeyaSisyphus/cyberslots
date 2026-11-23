@@ -11,7 +11,7 @@
  */
 
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
-import { modelDisplayLabel, modelOptionsFromWire, type WireModelOption } from '@shared/modelCatalog';
+import { deriveEngineTargetModel } from '../engineTargetModel';
 import type { RaceBuilderAgentPreset } from '@shared/raceSettings';
 import { engineLabel as getEngineLabel, type EngineId as SharedEngineId } from '@shared/types';
 import type { SelectOption } from '../SelectSheet';
@@ -73,52 +73,24 @@ export function deriveRaceRoleFieldState(input: DeriveRaceRoleFieldInput): Deriv
 
   const selectableEngines = [...engines];
 
-  const catalogEntry = catalog[value.engine];
-  const modelEntries = catalogEntry?.models ?? [];
-  // 判定是否需要 Claude 别名改写只看 wire 数据 `modelLabels`（契约 311 零引擎字面量）。
-  const claudeLabels = catalogEntry?.modelLabels;
-  const claudeLabelOf = (modelValue: string): string =>
-    modelDisplayLabel(modelValue, { claudeAliases: claudeLabels, lang: locale });
-
-  const wireModels: WireModelOption[] = modelEntries.map((m) =>
-    claudeLabels ? { ...m, label: claudeLabelOf(m.value) } : m,
-  );
-  const normalizedModels = modelOptionsFromWire(wireModels, {
-    current: value.modelId ?? '',
-    ...(allowEmptyDefault ? { sentinelValue: '' } : {}),
-    labelFor: claudeLabels ? claudeLabelOf : undefined,
+  const derived = deriveEngineTargetModel({
+    engine: value.engine,
+    modelId: value.modelId,
+    effort: value.effort,
+    catalog,
+    locale,
+    allowEmptyDefault,
+    showAgentPreset,
+    followModelLabel,
+    followEffortLabel,
   });
-
-  const models: SelectOption[] = allowEmptyDefault
-    ? [{ value: '', label: followModelLabel }, ...normalizedModels]
-    : normalizedModels;
-
-  const selectedModel = value.modelId
-    ? modelEntries.find((m) => m.value === value.modelId)
-    : undefined;
-  const effortValues = value.modelId
-    ? (selectedModel?.efforts ?? [])
-    : allowEmptyDefault
-      ? (catalogEntry?.defaultEfforts ?? [])
-      : [];
-
-  const efforts: SelectOption[] = effortValues.map((e) => ({ value: e, label: e }));
-  if (value.effort && !efforts.some((o) => o.value === value.effort)) {
-    efforts.push({ value: value.effort, label: value.effort });
-  }
-  if (allowEmptyDefault) {
-    efforts.unshift({ value: '', label: followEffortLabel });
-  }
-
-  const effortDisabled = allowEmptyDefault ? efforts.length <= 1 : efforts.length === 0;
+  const { models, efforts, effortDisabled } = derived;
 
   const engineShortText = getEngineLabel(value.engine as SharedEngineId, { short: true });
-  const modelShortText = value.modelId
-    ? (normalizedModels.find((o) => o.value === value.modelId)?.label ?? value.modelId)
-    : '';
+  const modelShortText = derived.modelShortText;
   const effortText = value.effort || '';
 
-  const supportsPreset = showAgentPreset && engineSupportsAgentPreset(value.engine);
+  const supportsPreset = derived.supportsPreset;
   // 执行者的 preset 只在建会话前可改；会话建好后转只读（与桌面 RoleTuneDialog 同口径）。
   const presetWing: 'editable' | 'readonly' | 'none' = !supportsPreset
     ? 'none'

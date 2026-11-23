@@ -24,6 +24,7 @@ export interface PendingSteerBoundary {
   text: string;
   attachments?: string[];
   selections?: import('@shared/types').ChatSelection[];
+  xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec;
   activeTurnId?: number;
   boundaryReady?: boolean;
 }
@@ -315,6 +316,7 @@ export class TurnOrdering {
         text: item.text,
         attachments: item.attachments,
         ...(item.selections?.length ? { selections: item.selections } : {}),
+        ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
         messageId: item.messageId,
       });
     }

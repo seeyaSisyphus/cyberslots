@@ -1,5 +1,6 @@
 import { useEffect, useRef, type MutableRefObject } from 'react';
 import type { ChatSelection } from '@shared/types';
+import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { ChipDraftSnapshot } from '../../chipMarkers';
 import { escapeAttr, splitChipMarkers } from '../../chipMarkers';
 import type { MsgKey, TParams } from '../../i18n';
@@ -28,6 +29,8 @@ export interface UseComposerMediaAndDraftsInput {
   setAttachments: React.Dispatch<React.SetStateAction<Attachment[]>>;
   restoreAttachmentPaths: (paths: string[]) => void;
   setGoalMode: (v: boolean) => void;
+  setXagentOpen: (open: boolean) => void;
+  onXAgentSpecChange: (spec?: XAgentDispatchSpec) => void;
   chipRef: MutableRefObject<ChipInputHandle | null>;
   draftSnapshotRef: MutableRefObject<ChipDraftSnapshot | null>;
   restoredDraft: MutableRefObject<boolean>;
@@ -46,6 +49,8 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
     setAttachments,
     restoreAttachmentPaths,
     setGoalMode,
+    setXagentOpen,
+    onXAgentSpecChange,
     chipRef,
     draftSnapshotRef,
     restoredDraft,
@@ -102,10 +107,16 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
     }
     restoredDraft.current = true;
     restoreMessage(undoDraft.text, undoDraft.attachments, undoDraft.selections);
-    if (undoDraft.goal && goalCapable) setGoalMode(true);
+    if (undoDraft.goal) {
+      onXAgentSpecChange(undefined);
+      setXagentOpen(false);
+    } else {
+      onXAgentSpecChange(undoDraft.xagentDispatch);
+    }
+    setGoalMode(!!undoDraft.goal && goalCapable);
     chipRef.current?.focus();
     useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
-  }, [undoDraft, sessionId, archived, goalCapable]);
+  }, [undoDraft, sessionId, archived, goalCapable, onXAgentSpecChange]);
 
   // 普通草稿恢复：有序快照优先，旧附件清单仅作兼容。
   useEffect(() => {

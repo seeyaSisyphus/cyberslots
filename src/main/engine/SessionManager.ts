@@ -183,6 +183,7 @@ import {
   injectSessionHostEvent,
   patchRuntimeSnapEntry,
   pushAllOutboxSnapshotsToTarget,
+  pushOutboxDispatchNoticeToTarget,
   pushOutboxSnapshotToTarget,
   resetSessionEngineBgTasks,
   seedSessionUsageOnStart,
@@ -621,6 +622,7 @@ export class SessionManager implements SessionPort {
       dispatchPermissionRoute: (requestId, optionId, note) => this.permissionRouter.dispatch(requestId, optionId, note),
       singleActiveSessionForEngine: (engine) => this.singleActiveSessionForEngine(engine),
       pushOutboxSnapshot: (sessionId, items) => this.pushOutboxSnapshot(sessionId, items),
+      pushOutboxDispatchNotice: (sessionId) => this.pushOutboxDispatchNotice(sessionId),
       require: (sessionId) => this.require(sessionId),
       policyOf: (meta) => this.policyOf(meta),
       isDispatching: (sessionId) => this.isDispatching(sessionId),
@@ -818,6 +820,10 @@ export class SessionManager implements SessionPort {
 
   private pushOutboxSnapshot(sessionId: string, items: QueuedMessage[]): void {
     pushOutboxSnapshotToTarget(this.target, sessionId, items);
+  }
+
+  private pushOutboxDispatchNotice(sessionId: string): void {
+    pushOutboxDispatchNoticeToTarget(this.target, sessionId);
   }
 
   private pushAllOutboxSnapshots(): void {
@@ -1095,7 +1101,7 @@ export class SessionManager implements SessionPort {
     origin: PromptOrigin = 'user',
     /** 渲染层组装的完整用户消息字段（选区魔法贴/网页调试卡/赛马结果卡）——主进程据此把
      *  用户消息落库（渲染层不再负责落盘）。 */
-    userMsgExtras?: { selections?: ChatSelection[]; webDebugCard?: WebDebugCard; raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult']; displayText?: string },
+    userMsgExtras?: Parameters<SessionPromptCoordinator['prompt']>[6],
     ack?: 'dispatch',
     skipAccountRecoveryWait = false,
     commandId?: string,
@@ -1594,7 +1600,7 @@ export class SessionManager implements SessionPort {
   async undoToMessage(
     sessionId: string,
     messageId: string,
-  ): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[]; sentAsGoal?: boolean }> {
+  ): ReturnType<SessionLifecycleOpsCoordinator['undoToMessage']> {
     return this.lifecycleOpsCoordinator.undoToMessage(sessionId, messageId);
   }
 
@@ -1606,8 +1612,9 @@ export class SessionManager implements SessionPort {
     messageId?: string,
     displayText?: string,
     selections?: ChatSelection[],
+    dispatchSpec?: Parameters<SessionPromptCoordinator['steer']>[6],
   ): Promise<boolean> {
-    return this.promptCoordinator.steer(sessionId, text, attachments, messageId, displayText, selections);
+    return this.promptCoordinator.steer(sessionId, text, attachments, messageId, displayText, selections, dispatchSpec);
   }
 
   /** 撤回一条已被引擎受理、尚未消费的 steer（「引导中」撤回）。 */
@@ -1959,7 +1966,7 @@ export class SessionManager implements SessionPort {
     attachments?: string[],
     clientId?: string,
     goal?: boolean,
-    extras: { selections?: ChatSelection[] } = {},
+    extras: Parameters<SessionLifecycleOpsCoordinator['enqueueRemote']>[5] = {},
   ): Promise<boolean> {
     return this.lifecycleOpsCoordinator.enqueueRemote(sessionId, text, attachments, clientId, goal, extras);
   }

@@ -21,6 +21,7 @@ import type {
 } from './types';
 import { planModeSupported } from './types';
 import { isEngineProbeNotice } from './engineProbeNotice';
+import { xagentDispatchSignature } from './xagentDispatch';
 import { buildErrorDetail, normalizeErrorMessage } from './errorDetail';
 import { isTerminalToolStatus } from './workflowSettle';
 import {
@@ -90,6 +91,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       const existingIdx = messages.findIndex((m) => m.id === echoId);
       const prev = existingIdx >= 0 ? messages[existingIdx]! : undefined;
       const raceResult = event.raceResult ?? (prev?.kind === 'user' ? prev.raceResult : undefined);
+      const xagentDispatch = event.xagentDispatch ?? (prev?.kind === 'user' ? prev.xagentDispatch : undefined);
       const echo: UnifiedMessage = prev?.kind === 'user'
         ? {
             ...prev,
@@ -98,6 +100,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
             attachments: event.attachments,
             ...(event.selections?.length ? { selections: event.selections } : {}),
             ...(raceResult ? { raceResult } : {}),
+            ...(xagentDispatch ? { xagentDispatch } : {}),
             sentAsGoal: event.sentAsGoal || prev.sentAsGoal,
           }
         : {
@@ -108,6 +111,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
             attachments: event.attachments,
             ...(event.selections?.length ? { selections: event.selections } : {}),
             ...(raceResult ? { raceResult } : {}),
+            ...(xagentDispatch ? { xagentDispatch } : {}),
             sentAsGoal: event.sentAsGoal || undefined,
             createdAt: now,
           };
@@ -117,7 +121,8 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
         prev.text === echo.text &&
         prev.sentAsGoal === echo.sentAsGoal &&
         prev.selections === echo.selections &&
-        prev.raceResult === echo.raceResult
+        prev.raceResult === echo.raceResult &&
+        xagentDispatchSignature(prev.xagentDispatch) === xagentDispatchSignature(echo.xagentDispatch)
       ) {
         return messages;
       }

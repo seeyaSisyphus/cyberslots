@@ -36,6 +36,7 @@ import { isLegacyContextOverflowNote } from '@shared/contextWindowNotice';
 import { isLegacyStrippedNote } from '@shared/legacyNotes';
 import { isCompactionFailureText } from '@shared/compaction';
 import { sliceInheritedHistory } from '@shared/raceContext';
+import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
 import { L } from '../../i18n';
@@ -138,6 +139,7 @@ export class SessionPersistenceCoordinator {
       webDebugCard?: WebDebugCard;
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       sentAsGoal?: boolean;
+      xagentDispatch?: XAgentDispatchSpec;
     },
   ): void {
     if (!opts.userMessageId) return;
@@ -152,6 +154,7 @@ export class SessionPersistenceCoordinator {
         webDebugCard: opts.webDebugCard,
         raceResult: opts.raceResult,
         sentAsGoal: opts.sentAsGoal || undefined,
+        xagentDispatch: opts.xagentDispatch,
         createdAt: Date.now(),
       });
       log.debug('session', 'user message persisted', {

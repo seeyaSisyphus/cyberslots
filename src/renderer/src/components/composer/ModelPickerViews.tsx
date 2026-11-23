@@ -160,6 +160,7 @@ export function ModelCatalogView({
   onQueryChange,
   onPick,
   onHover,
+  title,
 }: {
   choices: ModelOption[];
   modelQuery: string;
@@ -167,12 +168,13 @@ export function ModelCatalogView({
   onBack: () => void;
   onQueryChange: (v: string) => void;
   onPick: (id: string) => void;
-  onHover: (slug: string | null) => void;
+  onHover?: (slug: string | null) => void;
+  title?: string;
 }): JSX.Element {
   const t = useT();
   const shown = filterModelOptions(choices, modelQuery);
   return (
-    <div className="flex flex-col">
+    <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center gap-1.5 border-b border-line/60 px-2.5 pb-2 pt-1.5">
         <button
           onClick={onBack}
@@ -204,7 +206,7 @@ export function ModelCatalogView({
             )}
           </div>
         ) : (
-          <span className="ml-auto pr-1 text-[11px] font-medium text-ink-faint">{t('model')}</span>
+          <span className="ml-auto pr-1 text-[11px] font-medium text-ink-faint">{title ?? t('model')}</span>
         )}
       </div>
 

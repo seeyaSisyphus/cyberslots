@@ -11,6 +11,7 @@
  */
 
 import type { BackgroundTaskSnapshot, BackgroundTaskStatus, BackgroundTaskView } from './backgroundTask';
+import type { XAgentDispatchSpec } from './xagentDispatch';
 import type { ErrorDetail, ErrorRawDetail } from './errorDetail';
 import type {
   BrowserActionPreview,
@@ -56,7 +57,7 @@ export type EngineStreamEvent =
   /** Echo of a user prompt injected outside the renderer (remote direct send /
    *  cron runs / steer). messageId 与主进程 changeTracker 的 undo 快照共用
    *  （steer / 远程直发才有）。 */
-  | { type: 'user.echo'; turnId: number; text: string; attachments?: string[]; selections?: import('./types').ChatSelection[]; messageId?: string; sentAsGoal?: boolean; raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'] }
+  | { type: 'user.echo'; turnId: number; text: string; attachments?: string[]; selections?: import('./types').ChatSelection[]; xagentDispatch?: XAgentDispatchSpec; messageId?: string; sentAsGoal?: boolean; raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'] }
   /** 引擎确认已真正消费一次 steer 注入（codex：pending input 被 drain 并产出
    *  匹配 client_user_message_id 的 userMessage item）。此前 steer 只是被 RPC
    *  接受、尚未发给 LLM —— 消费方（SessionManager）应借此延迟 user.echo，
@@ -166,7 +167,7 @@ export type EngineStreamEvent =
    *  完成语义。change = 本次变化来源（started/terminated=任务生命周期，
    *  timeout=待接续超时兜底清零，reset=引擎启动归零自愈）；alive = 存活后台
    *  任务数，pending = 已完成但结果接续回合尚未开始的任务数。 */
-  | { type: 'background.status'; change: 'started' | 'terminated' | 'timeout' | 'reset'; alive: number; pending: number; title?: string }
+  | { type: 'background.status'; change: 'started' | 'terminated' | 'timeout' | 'reset'; alive: number; pending: number; title?: string; expectContinuation?: false }
   /** 跨引擎后台任务台账（主进程 `BackgroundTaskRegistry` 的增量帧 / 快照）。
    *  `background.task.*` 是**单任务**增量：upsert 合并、settled 结算、lost 为
    *  引擎连接丢失时全量标失联、reset 为会话重置清空；`background.tasks` 是

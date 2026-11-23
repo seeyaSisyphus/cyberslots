@@ -30,6 +30,7 @@ import type {
   WebDebugCard,
 } from '@shared/types';
 import type { DirectUsageRecorder } from '../usage/directUsage';
+import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { OutboxMoveDirection } from '../outbox/types';
 import { log } from '../log/logger';
 import { generateTitle } from '../titleGen';
@@ -55,6 +56,7 @@ export interface SessionDispatchPort {
       webDebugCard?: WebDebugCard;
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       displayText?: string;
+      xagentDispatch?: XAgentDispatchSpec;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
@@ -68,6 +70,7 @@ export interface SessionDispatchPort {
     messageId?: string,
     displayText?: string,
     selections?: ChatSelection[],
+    xagentDispatch?: XAgentDispatchSpec,
   ): Promise<boolean>;
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   enqueueRemote?(
@@ -76,7 +79,7 @@ export interface SessionDispatchPort {
     attachments?: string[],
     clientId?: string,
     goal?: boolean,
-    extras?: { selections?: ChatSelection[]; displayText?: string },
+    extras?: { selections?: ChatSelection[]; displayText?: string; xagentDispatch?: XAgentDispatchSpec },
   ): Promise<unknown>;
   steerRemoteQueued?(sessionId: string, id: string, text: string): Promise<boolean>;
   removeRemoteQueued?(sessionId: string, id: string): Promise<boolean>;
@@ -146,6 +149,7 @@ export interface DispatchPromptInput {
   webDebugCard?: WebDebugCard;
   raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
   displayText?: string;
+  xagentDispatch?: XAgentDispatchSpec;
   enginePrefix?: string;
   ack?: 'dispatch';
   skipAccountRecoveryWait?: boolean;
@@ -166,6 +170,7 @@ export interface DispatchSteerInput {
   messageId?: string;
   displayText?: string;
   selections?: ChatSelection[];
+  xagentDispatch?: XAgentDispatchSpec;
 }
 
 export interface DispatchEnqueueInput {
@@ -176,6 +181,7 @@ export interface DispatchEnqueueInput {
   goal?: boolean;
   selections?: ChatSelection[];
   displayText?: string;
+  xagentDispatch?: XAgentDispatchSpec;
 }
 
 export interface DispatchGoalInput {
@@ -268,6 +274,7 @@ export class SessionDispatchAppService {
           webDebugCard?: WebDebugCard;
           raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
           displayText?: string;
+          xagentDispatch?: XAgentDispatchSpec;
         }
       | undefined;
     ack: 'dispatch' | undefined;
@@ -309,6 +316,7 @@ export class SessionDispatchAppService {
       input.selections?.length ||
       input.webDebugCard !== undefined ||
       input.raceResult !== undefined ||
+      input.xagentDispatch !== undefined ||
       effectiveDisplayText !== undefined;
 
     const extras = hasExtras
@@ -316,6 +324,7 @@ export class SessionDispatchAppService {
           ...(input.selections?.length ? { selections: input.selections } : {}),
           ...(input.webDebugCard !== undefined ? { webDebugCard: input.webDebugCard } : {}),
           ...(input.raceResult !== undefined ? { raceResult: input.raceResult } : {}),
+          ...(input.xagentDispatch !== undefined ? { xagentDispatch: input.xagentDispatch } : {}),
           ...(effectiveDisplayText !== undefined ? { displayText: effectiveDisplayText } : {}),
         }
       : undefined;
@@ -401,6 +410,7 @@ export class SessionDispatchAppService {
       input.messageId,
       input.displayText,
       input.selections,
+      input.xagentDispatch,
     ]);
   }
 
@@ -413,10 +423,11 @@ export class SessionDispatchAppService {
       throw new AppCodedError('internal', 'enqueueRemote unavailable');
     }
     const extras =
-      input.selections?.length || input.displayText !== undefined
+      input.selections?.length || input.displayText !== undefined || input.xagentDispatch !== undefined
         ? {
             ...(input.selections?.length ? { selections: input.selections } : {}),
             ...(input.displayText !== undefined ? { displayText: input.displayText } : {}),
+            ...(input.xagentDispatch !== undefined ? { xagentDispatch: input.xagentDispatch } : {}),
           }
         : undefined;
     return this.deps.sessions.enqueueRemote(

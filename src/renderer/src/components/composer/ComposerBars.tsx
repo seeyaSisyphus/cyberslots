@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import {
   ArrowUp,
+  Bot,
   ClipboardList,
   Clock,
   CornerDownRight,
@@ -536,6 +537,8 @@ export function AddMenuItems({
   raceRunning,
   unfinishedRacesCount,
   goalOn,
+  xagentOn = false,
+  xagentSummary,
   antigravitySwitch,
   onClose,
   onPickFiles,
@@ -545,6 +548,7 @@ export function AddMenuItems({
   onToggleSwarm,
   onHandleRace,
   onToggleGoal,
+  onOpenXAgent,
 }: {
   expanded: boolean;
   blockedHint: string | undefined;
@@ -558,6 +562,8 @@ export function AddMenuItems({
   raceRunning: boolean;
   unfinishedRacesCount: number;
   goalOn: boolean;
+  xagentOn?: boolean;
+  xagentSummary?: string;
   antigravitySwitch?: React.ReactNode;
   onClose: () => void;
   onPickFiles: () => void;
@@ -567,6 +573,7 @@ export function AddMenuItems({
   onToggleSwarm: () => void;
   onHandleRace: () => void;
   onToggleGoal?: () => void;
+  onOpenXAgent?: () => void;
 }): JSX.Element {
   const t = useT();
   const item =
@@ -689,6 +696,26 @@ export function AddMenuItems({
                   {t('interrupted')}
                 </span>
               ) : null}
+            </button>
+          )}
+
+          {collapsed.xagentCollapsedVisible && (
+            <button
+              onClick={() => {
+                onClose();
+                onOpenXAgent?.();
+              }}
+              className={`${item} justify-between`}
+            >
+              <span className="flex items-center gap-2">
+                <Bot size={13} className={xagentOn ? 'text-accent' : 'text-ink-faint'} />
+                <span>{t('xagentTitle')}</span>
+              </span>
+              {xagentOn && xagentSummary && (
+                <span className="max-w-[96px] truncate rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                  {xagentSummary}
+                </span>
+              )}
             </button>
           )}
 

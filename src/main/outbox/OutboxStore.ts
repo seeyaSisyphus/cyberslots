@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import type { ChatSelection, QueuedMessage } from '@shared/types';
+import { sanitizeXAgentDispatch, XAgentDispatchUnavailableError } from '@shared/xagentDispatch';
 
 import { L } from '../i18n';
 import { log } from '../log/logger';
@@ -26,6 +27,8 @@ function cloneItem(m: QueuedMessage): QueuedMessage {
   };
   if (m.attachments?.length) copy.attachments = [...m.attachments];
   if (m.selections?.length) copy.selections = cloneSelections(m.selections);
+  const xagentDispatch = sanitizeXAgentDispatch(m.xagentDispatch);
+  if (xagentDispatch) copy.xagentDispatch = xagentDispatch;
   if (m.steering !== undefined) copy.steering = m.steering;
   if (m.steerAcked !== undefined) copy.steerAcked = m.steerAcked;
   if (m.source !== undefined) copy.source = m.source;
@@ -68,6 +71,8 @@ export function sanitizeOutboxRecord(
         if (obj.steering === true) item.steering = true;
         if (typeof obj.steerAcked === 'boolean') item.steerAcked = obj.steerAcked;
       }
+      const xagentDispatch = sanitizeXAgentDispatch(obj.xagentDispatch);
+      if (xagentDispatch) item.xagentDispatch = xagentDispatch;
       if (obj.source === 'cron' || obj.source === 'auto') item.source = obj.source;
       if (obj.goal === true) item.goal = true;
       if (typeof obj.cronTaskName === 'string' && obj.cronTaskName) item.cronTaskName = obj.cronTaskName;
@@ -138,6 +143,12 @@ export class OutboxStore {
 
   enqueue(input: OutboxEnqueueInput): { items: QueuedMessage[]; item: QueuedMessage; deduplicated: boolean } {
     this.ensureLoaded();
+    if (input.xagentDispatch !== undefined) {
+      if (input.goal) throw new XAgentDispatchUnavailableError('goal_conflict');
+      if (!input.text.trim() && !input.attachments?.length && !input.selections?.length) {
+        throw new XAgentDispatchUnavailableError('empty_prompt');
+      }
+    }
     const list = this.queues.get(input.sessionId) ?? [];
     const dedupKey = input.id ?? input.clientId;
     if (dedupKey) {
@@ -164,6 +175,9 @@ export class OutboxStore {
     };
     if (input.attachments?.length) item.attachments = [...input.attachments];
     if (input.selections?.length) item.selections = cloneSelections(input.selections);
+    const xagentDispatch = sanitizeXAgentDispatch(input.xagentDispatch);
+    if (input.xagentDispatch !== undefined && !xagentDispatch) throw new XAgentDispatchUnavailableError('invalid_spec');
+    if (xagentDispatch) item.xagentDispatch = xagentDispatch;
     if (input.source) item.source = input.source;
     if (input.goal) item.goal = true;
     if (input.cronTaskName) item.cronTaskName = input.cronTaskName;

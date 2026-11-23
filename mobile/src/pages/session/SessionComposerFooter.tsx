@@ -48,6 +48,9 @@ import { ContextRing, ModelEffortPicker, TowerSwitch } from '../../components/Se
 import { SlashSheet } from '../../components/SlashSheet';
 import { Ic } from '../../components/TurnParts';
 import { VoiceInputOverlay } from '../../components/VoiceInputOverlay';
+import { XAgentTriggerMenuItem, XAgentQuickButton } from '../../components/XAgentTriggerMenuItem';
+import { XAgentDraftRow } from '../../components/XAgentDraftRow';
+import type { XAgentDraftChipViewModel } from '@shared-ui/hooks/useXAgentDraftController';
 import { TOUCH } from './sessionScrollHelpers';
 
 export interface EnterLeaveState {
@@ -81,6 +84,13 @@ export interface SessionComposerFooterProps {
   onOpenSelectionChip?: (sel: RaceArtifactSelection) => void;
   onRemoveSelectionChip?: (id: string) => void;
   hasAttachmentRows: boolean;
+  xagentCapable: boolean;
+  xagentActive: boolean;
+  xagentSummary?: string;
+  xagentChips: readonly XAgentDraftChipViewModel[];
+  onOpenXAgent: () => void;
+  onEditXAgentChip: (chip: XAgentDraftChipViewModel) => void;
+  onRemoveXAgentChip: (chip: XAgentDraftChipViewModel) => void;
   inputRef: RefObject<HTMLTextAreaElement>;
   fileInputRef: RefObject<HTMLInputElement>;
   engineBtnRef: RefObject<HTMLButtonElement>;
@@ -179,6 +189,13 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     onOpenSelectionChip,
     onRemoveSelectionChip,
     hasAttachmentRows,
+    xagentCapable,
+    xagentActive,
+    xagentSummary,
+    xagentChips,
+    onOpenXAgent,
+    onEditXAgentChip,
+    onRemoveXAgentChip,
     inputRef,
     fileInputRef,
     engineBtnRef,
@@ -249,10 +266,11 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     onRequestDeleteArchived,
   } = props;
 
+  const hasAnyDraftRows = hasAttachmentRows || xagentChips.length > 0;
   const { draftRowClass, textareaClass, enterKeyHint } = resolveMobileComposerViewProps({
     touch: TOUCH,
     expanded: showExpandedInput,
-    hasAttachmentRows,
+    hasAttachmentRows: hasAnyDraftRows,
   });
 
   return (
@@ -320,6 +338,18 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
               removeLabel={t('removeSelectionRef')}
               onOpen={onOpenSelectionChip}
               onRemove={onRemoveSelectionChip}
+            />
+          )}
+          {xagentChips.length > 0 && (
+            <XAgentDraftRow
+              chips={xagentChips}
+              canAdd={xagentCapable}
+              onEdit={onEditXAgentChip}
+              onRemove={onRemoveXAgentChip}
+              onAdd={onOpenXAgent}
+              addLabel={t('xagentAddTarget')}
+              removeLabel={t('xagentRemoveTarget')}
+              hasAttachmentsAbove={hasAttachmentRows}
             />
           )}
           <textarea
@@ -392,7 +422,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                   aria-label={t('sessionOptions')}
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition active:bg-bg-hover active:scale-90"
                   style={{
-                    color: isPlan || goalMode ? 'var(--accent)' : 'var(--ink-soft)',
+                    color: isPlan || goalMode || xagentActive ? 'var(--accent)' : 'var(--ink-soft)',
                   }}
                 >
                   <Plus size={16} strokeWidth={2} />
@@ -583,6 +613,16 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                           </>
                         )}
 
+                        {xagentCapable && (
+                          <XAgentTriggerMenuItem
+                            active={xagentActive}
+                            summary={xagentSummary}
+                            onOpen={() => {
+                              setShowMore(false);
+                              onOpenXAgent();
+                            }}
+                          />
+                        )}
                         <MobileAntigravitySessionSwitch
                           sessionId={sessionId}
                           session={session}
@@ -633,6 +673,9 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                 >
                   <Target size={14.5} />
                 </button>
+              )}
+              {xagentCapable && xagentActive && (
+                <XAgentQuickButton onOpen={onOpenXAgent} />
               )}
             </div>
             <div className="min-w-0 flex-1" />

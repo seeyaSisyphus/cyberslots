@@ -8,6 +8,7 @@ import { railsScheduledEn, railsScheduledZh, type RailsScheduledI18nKey } from '
 import { sharedUiEn, sharedUiZh, type SharedUiI18nKey } from './sharedUi';
 import { swarmEn, swarmZh, type SwarmI18nKey } from './swarm';
 import { worktreeRailEn, worktreeRailZh, type WorktreeRailI18nKey } from './worktreeRail';
+import { xagentDispatchEn, xagentDispatchZh, type XAgentDispatchI18nKey } from './xagentDispatch';
 
 export {
   changesEn,
@@ -24,6 +25,8 @@ export {
   swarmZh,
   worktreeRailEn,
   worktreeRailZh,
+  xagentDispatchEn,
+  xagentDispatchZh,
 };
 export type {
   ChangesI18nKey,
@@ -33,6 +36,7 @@ export type {
   SharedUiI18nKey,
   SwarmI18nKey,
   WorktreeRailI18nKey,
+  XAgentDispatchI18nKey,
 };
 
 export const sharedI18nZh = {
@@ -43,6 +47,7 @@ export const sharedI18nZh = {
   ...railsScheduledZh,
   ...sharedUiZh,
   ...worktreeRailZh,
+  ...xagentDispatchZh,
 } as const;
 
 export type SharedI18nKey = keyof typeof sharedI18nZh;
@@ -55,4 +60,5 @@ export const sharedI18nEn: Record<SharedI18nKey, string> = {
   ...railsScheduledEn,
   ...sharedUiEn,
   ...worktreeRailEn,
+  ...xagentDispatchEn,
 };

@@ -57,10 +57,14 @@ import type { TurnClock } from './turnClock';
 import type { TurnOrdering } from './turnOrdering';
 import type { CommandCausalityTracker } from './commandCausality';
 import { awaitFirstCommandCatalog, type EngineHandoverReceipt, type LiveSession } from './sessionTypes';
+import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
+import { XAgentDispatchUnavailableError } from '@shared/xagentDispatch';
+import { applyXAgentDispatchEnvelope } from './xagentPromptEnvelope';
 
 export interface PromptHost {
   readonly sessions: Map<string, LiveSession>;
-  readonly settings: { get: () => Pick<AppSettings, 'documentAttachments'> };
+  readonly settings: { get: () => Pick<AppSettings, 'documentAttachments' | 'xagent'> };
+  readonly newId?: () => string;
   readonly messageStore: Pick<MessageStore, 'remove'>;
   readonly changes: Pick<ChangeTracker, 'dropMark' | 'markPrompt'>;
   readonly agyRecovery: Pick<SessionAccountRecovery, 'pending' | 'notePrompt' | 'cancel' | 'noteSteer' | 'noteGoal'> &
@@ -128,6 +132,7 @@ export interface PromptHost {
       webDebugCard?: WebDebugCard;
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       sentAsGoal?: boolean;
+      xagentDispatch?: XAgentDispatchSpec;
     },
   ) => void;
   effectiveWorkspaceRoots: (meta: SessionMeta) => string[];
@@ -385,6 +390,7 @@ export class SessionPromptCoordinator {
       webDebugCard?: WebDebugCard;
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       displayText?: string;
+      xagentDispatch?: XAgentDispatchSpec;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait = false,
@@ -427,6 +433,20 @@ export class SessionPromptCoordinator {
             L('已归档不能继续输入，若需要输入请还原归档', 'This chat is archived — restore it before sending messages'),
           );
       }
+    }
+    if (userMsgExtras?.xagentDispatch !== undefined) {
+      if (!live) throw new XAgentDispatchUnavailableError('session_not_found');
+      const prepared = applyXAgentDispatchEnvelope({
+        meta: live.meta,
+        xagentEnabled: this.host.settings.get().xagent?.enabled,
+        text,
+        attachments,
+        selections: userMsgExtras.selections,
+        extras: userMsgExtras,
+        newId: this.host.newId ?? randomUUID,
+      });
+      text = prepared.text;
+      userMsgExtras = prepared.extras;
     }
     if (!this.host.retryPromptMarkers.has(sessionId)) this.host.cancelTurnRetry(sessionId, 'superseded');
     if (origin === 'user') this.host.onUserPromptDispatched?.(sessionId);
@@ -571,6 +591,7 @@ export class SessionPromptCoordinator {
       webDebugCard?: WebDebugCard;
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       displayText?: string;
+      xagentDispatch?: XAgentDispatchSpec;
     },
     dispatchState?: { markPersisted: () => void; setPhase: (p: 'marking') => void },
     commandId?: string,
@@ -617,6 +638,7 @@ export class SessionPromptCoordinator {
           text: displayText,
           attachments,
           messageId: userMessageId,
+          ...(userMsgExtras?.xagentDispatch ? { xagentDispatch: userMsgExtras.xagentDispatch } : {}),
           ...(userMsgExtras?.raceResult ? { raceResult: userMsgExtras.raceResult } : {}),
         });
         this.host.appendUserMessageFromPrompt(sessionId, {
@@ -626,6 +648,7 @@ export class SessionPromptCoordinator {
           selections: userMsgExtras?.selections,
           webDebugCard: userMsgExtras?.webDebugCard,
           raceResult: userMsgExtras?.raceResult,
+          xagentDispatch: userMsgExtras?.xagentDispatch,
         });
         dispatchState?.markPersisted();
       }
@@ -1020,10 +1043,27 @@ export class SessionPromptCoordinator {
     messageId?: string,
     displayText?: string,
     selections?: ChatSelection[],
+    xagentDispatch?: XAgentDispatchSpec,
   ): Promise<boolean> {
     if (this.host.undoingSessions.has(sessionId)) return false;
     if (this.host.compactingSessions?.has(sessionId)) return false;
     if (this.worktreeOpBlocking(sessionId)) return false;
+    if (xagentDispatch !== undefined) {
+      const live = this.host.sessions.get(sessionId);
+      if (!live) throw new XAgentDispatchUnavailableError('session_not_found');
+      const prepared = applyXAgentDispatchEnvelope({
+        meta: live.meta,
+        xagentEnabled: this.host.settings.get().xagent?.enabled,
+        text,
+        attachments,
+        selections,
+        extras: { displayText, xagentDispatch },
+        newId: this.host.newId ?? randomUUID,
+      });
+      text = prepared.text;
+      displayText = prepared.extras?.displayText;
+      xagentDispatch = prepared.extras?.xagentDispatch;
+    }
     const effectiveMessageId = messageId?.trim() ? messageId : randomUUID();
     const ctrl = new AbortController();
     this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId: effectiveMessageId, kind: 'steer' });
@@ -1033,7 +1073,7 @@ export class SessionPromptCoordinator {
       this.untrackPendingDispatchAbort(sessionId, ctrl);
     };
     try {
-      return await this.steerInner(sessionId, text, attachments, effectiveMessageId, ctrl.signal, markDispatched, displayText, selections);
+      return await this.steerInner(sessionId, text, attachments, effectiveMessageId, ctrl.signal, markDispatched, displayText, selections, xagentDispatch);
     } catch (err) {
       if (ctrl.signal.aborted && !dispatched) return false;
       throw err;
@@ -1078,6 +1118,7 @@ export class SessionPromptCoordinator {
     markDispatched: () => void,
     displayText?: string,
     selections?: ChatSelection[],
+    xagentDispatch?: XAgentDispatchSpec,
   ): Promise<boolean> {
     throwIfAborted(signal);
     const s = this.host.require(sessionId);
@@ -1102,7 +1143,7 @@ export class SessionPromptCoordinator {
     throwIfAborted(signal);
     const preTurnOpen = this.host.turnOpen.has(sessionId);
     if (confirmable) {
-      this.trackPendingSteerEcho(sessionId, messageId, echoText, sendAttachments, selections);
+      this.trackPendingSteerEcho(sessionId, messageId, echoText, sendAttachments, selections, xagentDispatch);
     }
     try {
       if (s.meta.cwd) {
@@ -1119,7 +1160,10 @@ export class SessionPromptCoordinator {
     }
     if (!ok) return false;
     this.host.agyRecovery.noteSteer(sessionId, text, attachments, s.meta.effort);
-    const selExtra = selections?.length ? { selections } : {};
+    const selExtra = {
+      ...(selections?.length ? { selections } : {}),
+      ...(xagentDispatch !== undefined ? { xagentDispatch } : {}),
+    };
     if (!confirmable) {
       const postTurnOpen = this.host.turnOpen.has(sessionId);
       if (preTurnOpen && !postTurnOpen) {
@@ -1155,8 +1199,8 @@ export class SessionPromptCoordinator {
     return `${sessionId}\u0000${messageId}`;
   }
 
-  trackPendingSteerEcho(sessionId: string, messageId: string, text: string, attachments?: string[], selections?: ChatSelection[]): void {
-    this.host.steerEcho.track(sessionId, messageId, text, attachments, selections);
+  trackPendingSteerEcho(sessionId: string, messageId: string, text: string, attachments?: string[], selections?: ChatSelection[], xagentDispatch?: XAgentDispatchSpec): void {
+    this.host.steerEcho.track(sessionId, messageId, text, attachments, selections, xagentDispatch);
   }
 
   cancelPendingSteerEcho(sessionId: string, messageId: string): void {

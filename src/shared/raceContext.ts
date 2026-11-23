@@ -137,7 +137,7 @@ export function buildRaceContextSnapshot(
       currentId = included.has(m.id) ? m.id : undefined;
       if (!currentId) continue;
       const text = (recipe.editedTexts?.[m.id] ?? (m.raceResult ? m.raceResult.prompt : m.text)).trim();
-      const { raceResult: _raceResult, sentAsGoal: _sentAsGoal, steer: _steer, ...userMessage } = m;
+      const { raceResult: _raceResult, sentAsGoal: _sentAsGoal, steer: _steer, xagentDispatch: _xagentDispatch, ...userMessage } = m;
       if (!text && !m.attachments?.length) {
         currentId = undefined;
         continue;

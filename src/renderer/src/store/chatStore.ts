@@ -12,6 +12,7 @@ import { setI18nLang } from '../i18nLang';
 // 瞬态操作反馈统一出口（契约 306）：失败/回执这类**一次性 UI 反馈**绝不落消息流，
 // 一律走全局轻量 Toast（严禁 announceSystem → sessionAppendNote 持久化落盘）。
 import { showCompactSessionError, showToast } from './toastStore';
+import { isXAgentDispatchUnavailableError, withoutXAgentDispatchId, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 import { runContinueTurn } from './continueTurnAction';
 import { clearXAgentAskReturn } from './xagentStore';
 import { translate } from '../i18n';
@@ -202,6 +203,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   cancelling: {},
   undoing: {},
   composerDrafts: {},
+  draftXAgent: {},
   composerAppends: {},
   drafts: {},
   draftAttachments: {},
@@ -962,13 +964,13 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     }
   },
 
-  async sendPrompt(text, attachments, selections) {
+  async sendPrompt(text, attachments, selections, xagentDispatch?: XAgentDispatchSpec) {
     const { activeSessionId } = get();
     if (!activeSessionId) return;
-    await get().sendPromptTo(activeSessionId, text, attachments, undefined, selections);
+    await get().sendPromptTo(activeSessionId, text, attachments, undefined, selections, undefined, 'user', undefined, xagentDispatch);
   },
 
-  async sendPromptTo(sessionId, text, attachments, enginePrefix, selections, webDebugCard, origin = 'user', ack?: 'dispatch') {
+  async sendPromptTo(sessionId, text, attachments, enginePrefix, selections, webDebugCard, origin = 'user', ack?: 'dispatch', xagentDispatch?: XAgentDispatchSpec) {
     const { efforts } = get();
     // 任何经渲染层的新发送都视为用户/队列接管：清掉重试终态（含 exhausted）。
     set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
@@ -998,7 +1000,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     if (origin === 'auto') {
       const status = get().sessions.find((m) => m.id === sessionId)?.status;
       if (status === 'running' || status === 'awaiting') {
-        get().enqueueTo(sessionId, typedText, attachments, selections, { source: 'auto' });
+        get().enqueueTo(sessionId, typedText, attachments, selections, { source: 'auto', xagentDispatch });
         return;
       }
     }
@@ -1010,6 +1012,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       attachments,
       selections: selections?.length ? selections : undefined,
       webDebugCard,
+      xagentDispatch,
       createdAt: Date.now(),
     };
     // 乐观气泡先上屏；落库由主进程承载（userMessageId 同 id，ops 回声原位替换）。
@@ -1077,7 +1080,25 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         // 用户消息完整字段随调用下发：主进程权威消息库据此落库（渲染层只是视图）。
         selections: userMsg.selections,
         webDebugCard: userMsg.webDebugCard,
+        xagentDispatch: userMsg.xagentDispatch,
       }).catch((err) => {
+        if (isXAgentDispatchUnavailableError(err)) {
+          removePendingMessage(set, sessionId, userMsg.id);
+          set((s) => ({
+            composerDrafts: {
+              ...s.composerDrafts,
+              [sessionId]: {
+                text: typedText,
+                attachments,
+                selections,
+                xagentDispatch: withoutXAgentDispatchId(xagentDispatch),
+                nonce: Date.now(),
+              },
+            },
+          }));
+          showToast({ message: translate('xagentUnavailable'), kind: 'warn' });
+          return;
+        }
         // workspaceTrust 卡口兜底（历史会话懒唤醒触发）：撤回乐观气泡，
         // 弹信任框，确认信任后整体重发本条（避免重复消息）。
         if (String(err?.message ?? err).includes('UNTRUSTED_WORKSPACE')) {
@@ -1090,7 +1111,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
             useTrustStore.getState().requestTrust({
               engine: m.engine,
               cwd: m.cwd,
-              resume: () => get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, undefined, origin, ack),
+              resume: () => get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, undefined, origin, ack, xagentDispatch),
             });
           }
           return;
@@ -1099,7 +1120,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         // 转入同一 FIFO 队列，等空闲后自动补发 —— 自动消息不丢也不硬闯。
         if (String(err?.message ?? err).includes(AUTOMATED_PROMPT_BLOCKED) && origin === 'auto') {
           removePendingMessage(set, sessionId, userMsg.id);
-          get().enqueueTo(sessionId, typedText, attachments, selections, { source: 'auto' });
+          get().enqueueTo(sessionId, typedText, attachments, selections, { source: 'auto', xagentDispatch });
           return;
         }
         // superseded（并发总闸拒绝）由调用方按场景静默吞，
@@ -1325,7 +1346,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       set((s) => ({
         composerDrafts: {
           ...s.composerDrafts,
-          [sessionId]: { text: removed.text, attachments: removed.attachments, selections: removed.selections, goal: removed.sentAsGoal || undefined, nonce: Date.now() },
+          [sessionId]: { text: removed.text, attachments: removed.attachments, selections: removed.selections, goal: removed.sentAsGoal || undefined, xagentDispatch: withoutXAgentDispatchId(removed.xagentDispatch), nonce: Date.now() },
         },
       }));
     } catch (err) {
@@ -1493,7 +1514,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     const msgs = ui?.hydrated ? ui.messages : await window.cyberslots.sessionMessagesGet(sessionId);
     const lastUser = [...msgs].reverse().find((m) => m.kind === 'user');
     if (!lastUser || lastUser.kind !== 'user') return false;
-    await get().sendPromptTo(sessionId, lastUser.text, lastUser.attachments, undefined, lastUser.selections);
+    await get().sendPromptTo(sessionId, lastUser.text, lastUser.attachments, undefined, lastUser.selections, undefined, 'user', undefined, lastUser.xagentDispatch);
     return true;
   },
 

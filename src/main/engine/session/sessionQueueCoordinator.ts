@@ -3,6 +3,7 @@ import { projectBackgroundActivity } from '@shared/backgroundTask';
 import type { OutboxMutationResult, QueueSteerOutcome } from '@shared/ipc';
 import { serializeSelections } from '@shared/selectionChips';
 import type { ChatSelection, PromptDeliveryResult, QueuedMessage, SessionStatus } from '@shared/types';
+import { isXAgentDispatchUnavailableError, XAGENT_DISPATCH_UNAVAILABLE, XAgentDispatchUnavailableError, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 
 import type { SteerCancelResult } from '../EngineAdapter';
 import type { PromptOrigin } from '../automatedPromptGuard';
@@ -58,6 +59,7 @@ export interface QueueCoordinatorHost {
     userMsgExtras?: {
       selections?: ChatSelection[];
       displayText?: string;
+      xagentDispatch?: XAgentDispatchSpec;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
@@ -71,6 +73,7 @@ export interface QueueCoordinatorHost {
     messageId?: string,
     displayText?: string,
     selections?: ChatSelection[],
+    xagentDispatch?: XAgentDispatchSpec,
   ): Promise<boolean>;
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   setGoal(
@@ -83,6 +86,8 @@ export interface QueueCoordinatorHost {
     extras?: { selections?: ChatSelection[]; displayText?: string },
   ): Promise<void>;
   onQueueConsumed?(sessionId: string, item: QueuedMessage): void;
+  onQueueDispatchError?(sessionId: string, item: QueuedMessage, error: unknown): void;
+  canDispatchXAgent?(sessionId: string): boolean;
   newId(): string;
   dispatchDelayMs?: number;
 }
@@ -104,6 +109,7 @@ export class SessionQueueCoordinator {
   private readonly queueDispatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly queueDispatchArmed = new Set<string>();
   private readonly inFlightPreAccept = new Map<string, { itemId: string; commandId?: string }>();
+  private readonly blockedHeadBySession = new Map<string, string>();
   private readonly dispatchDelayMs: number;
 
   constructor(private readonly host: QueueCoordinatorHost) {
@@ -115,6 +121,9 @@ export class SessionQueueCoordinator {
   }
 
   enqueue(input: OutboxEnqueueInput): OutboxMutationResult {
+    if (input.xagentDispatch !== undefined && !input.goal && this.host.canDispatchXAgent?.(input.sessionId) === false) {
+      throw new XAgentDispatchUnavailableError('session_capability');
+    }
     const candidateCommandId = input.commandId?.trim() || randomUUID();
     const res = this.host.outbox.enqueue({ ...input, commandId: candidateCommandId });
     const commandId = res.deduplicated
@@ -164,7 +173,7 @@ export class SessionQueueCoordinator {
     attachments?: string[],
     clientId?: string,
     goal?: boolean,
-    extras: { selections?: ChatSelection[] } = {},
+    extras: { selections?: ChatSelection[]; xagentDispatch?: XAgentDispatchSpec } = {},
   ): Promise<boolean> {
     this.enqueue({
       sessionId,
@@ -173,6 +182,7 @@ export class SessionQueueCoordinator {
       text,
       attachments,
       selections: extras.selections?.length ? extras.selections : undefined,
+      xagentDispatch: extras.xagentDispatch,
       goal: goal || undefined,
     });
     return true;
@@ -190,6 +200,10 @@ export class SessionQueueCoordinator {
     if (res.removed?.commandId) {
       this.host.commandCausality.settleCommand(res.removed.commandId, 'cancelled');
     }
+    if (res.removed) {
+      this.clearBlockedHead(sessionId, res.removed.id);
+      this.tryDispatchNext(sessionId, { noRetry: true });
+    }
     return {
       sessionId,
       items: res.items,
@@ -205,11 +219,19 @@ export class SessionQueueCoordinator {
     if (res.removed?.commandId) {
       this.host.commandCausality.settleCommand(res.removed.commandId, 'cancelled');
     }
+    if (res.removed) {
+      this.clearBlockedHead(sessionId, res.removed.id);
+      this.tryDispatchNext(sessionId, { noRetry: true });
+    }
     return true;
   }
 
   move(sessionId: string, itemId: string, direction: OutboxMoveDirection): OutboxMutationResult {
     const res = this.host.outbox.move(sessionId, itemId, direction);
+    if (res.moved) {
+      this.blockedHeadBySession.delete(sessionId);
+      this.tryDispatchNext(sessionId, { noRetry: true });
+    }
     return {
       sessionId,
       items: res.items,
@@ -222,11 +244,16 @@ export class SessionQueueCoordinator {
     if (!target || target.steering) {
       throw new Error('queued item not found or currently steering');
     }
-    this.host.outbox.move(sessionId, itemId, to);
+    const res = this.host.outbox.move(sessionId, itemId, to);
+    if (res.moved) {
+      this.blockedHeadBySession.delete(sessionId);
+      this.tryDispatchNext(sessionId, { noRetry: true });
+    }
     return true;
   }
 
   async steerQueued(sessionId: string, itemId: string): Promise<OutboxMutationResult> {
+    this.clearBlockedHead(sessionId, itemId);
     const s = this.host.sessions.get(sessionId);
     const list = this.host.outbox.get(sessionId);
     if (!s || s.meta.archived) {
@@ -295,6 +322,7 @@ export class SessionQueueCoordinator {
             'user',
             {
               ...(item.selections?.length ? { selections: item.selections } : {}),
+              ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
               displayText: item.text,
             },
             'dispatch',
@@ -321,9 +349,10 @@ export class SessionQueueCoordinator {
           sessionId,
           items: this.host.outbox.get(sessionId),
           outcome: 'rejected',
-          error: err instanceof Error ? err.message : String(err),
+          error: isXAgentDispatchUnavailableError(err) ? XAGENT_DISPATCH_UNAVAILABLE : err instanceof Error ? err.message : String(err),
         };
       }
+      this.clearBlockedHead(sessionId, itemId);
       const consumed = this.host.outbox.consumeById(sessionId, itemId);
       return {
         sessionId,
@@ -343,8 +372,19 @@ export class SessionQueueCoordinator {
     let ok = false;
     try {
       const engineText = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
-      ok = await this.host.steer(sessionId, engineText, item.attachments, item.id, item.text, item.selections);
+      ok = await this.host.steer(sessionId, engineText, item.attachments, item.id, item.text, item.selections, item.xagentDispatch);
     } catch (err) {
+      if (isXAgentDispatchUnavailableError(err)) {
+        if (item.commandId) this.host.commandCausality.detachSteeredCommand(item.commandId);
+        this.host.outbox.setSteering(sessionId, itemId, false);
+        return {
+          sessionId,
+          items: this.host.outbox.get(sessionId),
+          outcome: 'rejected',
+          error: XAGENT_DISPATCH_UNAVAILABLE,
+          commandId: item.commandId,
+        };
+      }
       log.warn('session', 'queued steer rpc failed', { sessionId, itemId }, err);
     }
 
@@ -385,6 +425,7 @@ export class SessionQueueCoordinator {
       throw new Error('queued item not found');
     }
     if (res.outcome === 'rejected' && !res.fallbackToQueue) {
+      if (res.error === XAGENT_DISPATCH_UNAVAILABLE) throw new XAgentDispatchUnavailableError('session_capability');
       throw new Error(res.error ?? 'steer rejected');
     }
     return true;
@@ -428,6 +469,12 @@ export class SessionQueueCoordinator {
       items: this.host.outbox.get(sessionId),
       cancelResult,
     };
+  }
+
+  onDispatchCapabilityRestored(): void {
+    const sessionIds = [...this.blockedHeadBySession.keys()];
+    this.blockedHeadBySession.clear();
+    for (const sessionId of sessionIds) this.tryDispatchNext(sessionId, { noRetry: true });
   }
 
   onUserPromptDispatched(sessionId: string): void {
@@ -509,6 +556,7 @@ export class SessionQueueCoordinator {
   onSteerConfirmed(sessionId: string, messageId: string): void {
     const item = this.host.outbox.get(sessionId).find((m) => m.id === messageId && m.steering);
     if (!item) return;
+    this.clearBlockedHead(sessionId, messageId);
     this.host.outbox.consumeById(sessionId, messageId);
   }
 
@@ -560,6 +608,7 @@ export class SessionQueueCoordinator {
     }
     this.inFlightPreAccept.clear();
     this.userStopLatch.clear();
+    this.blockedHeadBySession.clear();
   }
 
   isUserStopped(sessionId: string): boolean {
@@ -573,6 +622,11 @@ export class SessionQueueCoordinator {
     const queue = this.host.outbox.get(sessionId);
     const nextItem = queue.find((m) => !m.steering);
     if (!nextItem) return;
+    const blockedHead = this.blockedHeadBySession.get(sessionId);
+    if (blockedHead) {
+      if (blockedHead === nextItem.id) return;
+      this.blockedHeadBySession.delete(sessionId);
+    }
 
     if (this.userStopLatch.has(sessionId)) {
       log.debug('session', 'outbox dispatch skipped: user-stopped latch', { sessionId, queueLength: queue.length });
@@ -614,6 +668,7 @@ export class SessionQueueCoordinator {
       if (this.userStopLatch.has(sessionId)) return;
       const head = this.host.outbox.get(sessionId).find((m) => !m.steering);
       if (!head) return;
+      if (this.blockedHeadBySession.get(sessionId) === head.id) return;
       if (currentSession.meta.archived && head.source !== 'cron' && head.source !== 'auto') return;
       if (this.blockReason(sessionId, currentSession)) {
         if (!opts?.noRetry) this.tryDispatchNext(sessionId);
@@ -637,6 +692,7 @@ export class SessionQueueCoordinator {
       if (accepted) return;
       accepted = true;
       this.inFlightPreAccept.delete(sessionId);
+      this.clearBlockedHead(sessionId, item.id);
       const res = this.host.outbox.consumeById(sessionId, item.id);
       const consumedItem = res.removed ?? item;
       try {
@@ -667,6 +723,7 @@ export class SessionQueueCoordinator {
         origin,
         {
           ...(item.selections?.length ? { selections: item.selections } : {}),
+          ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
           displayText: item.text,
         },
         undefined,
@@ -689,6 +746,15 @@ export class SessionQueueCoordinator {
       });
       this.host.commandCausality.onDispatchRequeued(item.commandId);
     } catch (err) {
+      if (isXAgentDispatchUnavailableError(err)) {
+        if (accepted) this.host.outbox.requeueFront(sessionId, item);
+        this.clearDispatchTimer(sessionId);
+        this.host.commandCausality.onDispatchRequeued(item.commandId);
+        const firstBlockedNotice = this.blockedHeadBySession.get(sessionId) !== item.id;
+        this.blockedHeadBySession.set(sessionId, item.id);
+        if (firstBlockedNotice) this.host.onQueueDispatchError?.(sessionId, item, err);
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (!accepted) {
         log.warn('session', 'outbox dispatch failed before engine acceptance; item kept queued', {
@@ -737,6 +803,10 @@ export class SessionQueueCoordinator {
       }).blocksTurnCompletion
     ) return 'background';
     return null;
+  }
+
+  private clearBlockedHead(sessionId: string, itemId: string): void {
+    if (this.blockedHeadBySession.get(sessionId) === itemId) this.blockedHeadBySession.delete(sessionId);
   }
 
   private clearDispatchTimer(sessionId: string): void {

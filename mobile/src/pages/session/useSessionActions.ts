@@ -11,6 +11,7 @@ import {
   type TouchEvent,
 } from 'react';
 import { fullHandoverBlocked } from '@shared/engineSwitch';
+import { withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import { extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { extractSelections, isRaceArtifactSelection, selectionChipLabeler } from '@shared/selectionChips';
 import { engineDisplayLabel, type RaceArtifactSelection } from '@shared/types';
@@ -57,6 +58,7 @@ export interface UseSessionActionsParams {
   goalCapable: boolean;
   goalMode: boolean;
   setGoalMode: Dispatch<SetStateAction<boolean>>;
+  setXagentOpen: Dispatch<SetStateAction<boolean>>;
   showEnginePicker: boolean;
   setShowEnginePicker: Dispatch<SetStateAction<boolean>>;
   headerDshPresetId: string;
@@ -180,6 +182,7 @@ export function useSessionActions({
   goalCapable,
   goalMode,
   setGoalMode,
+  setXagentOpen,
   showEnginePicker,
   setShowEnginePicker,
   headerDshPresetId,
@@ -341,11 +344,15 @@ export function useSessionActions({
 
   const toggleGoalMode = (active: boolean): void => {
     if (!goalCapable) return;
-    if (active && isPlan) {
-      void client
-        .call('session.setPlanMode', { sessionId, active: false }, 60_000)
-        .then(() => fetchRuntimeGuarded())
-        .catch(() => undefined);
+    if (active) {
+      useRemoteStore.getState().setDraftXAgent(sessionId, undefined);
+      setXagentOpen(false);
+      if (isPlan) {
+        void client
+          .call('session.setPlanMode', { sessionId, active: false }, 60_000)
+          .then(() => fetchRuntimeGuarded())
+          .catch(() => undefined);
+      }
     }
     setGoalMode(active);
   };
@@ -787,6 +794,7 @@ export function useSessionActions({
       // 切走后再回来时先使目标会话缓存失效，仅回填目标会话的草稿槽，避免污染当前会话窗口/输入态。
       if (activeSessionIdRef.current !== reqSessionId) {
         store.invalidateMessages(reqSessionId);
+        store.setDraftXAgent(reqSessionId, res.sentAsGoal ? undefined : withoutXAgentDispatchId(res.xagentDispatch));
         if (restoredSels.text) store.setDraft(reqSessionId, restoredSels.text);
         if (restored.chips.length) setDraftFiles(reqSessionId, restored.chips);
         if (restoredSels.selections.length) store.setDraftSelections(reqSessionId, restoredSels.selections);
@@ -817,13 +825,15 @@ export function useSessionActions({
         commitWindow(newWin);
       }
 
+      store.setDraftXAgent(reqSessionId, res.sentAsGoal ? undefined : withoutXAgentDispatchId(res.xagentDispatch));
+      if (res.sentAsGoal) setXagentOpen(false);
+      setGoalMode(!!res.sentAsGoal && goalCapable);
       if (restoredSels.text) {
         setInput(restoredSels.text);
         focusInputAtEnd(inputRef, restoredSels.text.length);
       }
       if (restored.chips.length) setDraftFiles(reqSessionId, restored.chips);
       if (restoredSels.selections.length) store.setDraftSelections(reqSessionId, restoredSels.selections);
-      if (res.sentAsGoal && goalCapable) setGoalMode(true);
       if (res.images?.length) {
         setImages(
           res.images.map((url) => {
@@ -874,7 +884,7 @@ export function useSessionActions({
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [undoTarget, undoing, sessionId, showToast, t, goalCapable]);
+  }, [undoTarget, undoing, sessionId, showToast, t, goalCapable, setXagentOpen]);
 
   return {
     dshPresets,

@@ -83,6 +83,7 @@ describe('F8 · 移动端队列发送/引导失败恢复守卫', () => {
       const dispatchedIdsRef = useRef(new Set<string>());
       const steerBridgeSkipRef = useRef(new Set<string>());
       const [goalMode, setGoalMode] = React.useState(false);
+      const [, setXagentOpen] = React.useState(false);
       const [docs, setDocs] = React.useState<never[]>([]);
       const [steeringId, setSteeringId] = React.useState<string | null>(null);
       const [cancellingId, setCancellingId] = React.useState<string | null>(null);
@@ -95,6 +96,7 @@ describe('F8 · 移动端队列发送/引导失败恢复守卫', () => {
         tailLoadedRef,
         goalMode,
         setGoalMode,
+        setXagentOpen,
         goalCapable: true,
         goalLiveEdit: false,
         cancelSkipRef,
@@ -265,6 +267,7 @@ describe('F9 · 移动端回退切会话竞态隔离', () => {
         items: [{ id: `u-${sid}`, kind: 'user', text: 'hello', createdAt: 1 } as never],
       };
       const [goalMode, setGoalMode] = React.useState(false);
+      const [, setXagentOpen] = React.useState(false);
       const [showEnginePicker, setShowEnginePicker] = React.useState(false);
       const [, setShowPlanTip] = React.useState(false);
       const [, setShowGoalTip] = React.useState(false);
@@ -278,6 +281,7 @@ describe('F9 · 移动端回退切会话竞态隔离', () => {
         goalCapable: true,
         goalMode,
         setGoalMode,
+        setXagentOpen,
         showEnginePicker,
         setShowEnginePicker,
         headerDshPresetId: 'default',

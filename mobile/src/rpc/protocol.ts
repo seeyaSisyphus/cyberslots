@@ -488,6 +488,7 @@ export interface PublicSettings {
   ompHiddenModels?: string[];
   piHiddenModels?: string[];
   xagent?: XAgentSettings;
+  xagentDispatchVersion?: number;
 }
 
 export interface RemoteCronTask {

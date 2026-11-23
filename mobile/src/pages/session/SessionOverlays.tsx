@@ -32,6 +32,9 @@ import SideChatOverlay from '../../components/SideChatOverlay';
 import { TurnOutlineSheet } from '../../components/TurnOutlineSheet';
 import { UndoSheet } from '../../components/UndoSheet';
 import WorktreeMergeSheet from '../../components/WorktreeMergeSheet';
+import { XAgentConfigSheet } from '../../components/XAgentConfigSheet';
+import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
+import type { EngineId } from '@shared/types';
 import { WorkspaceFilesSheet } from '../../components/workspace/WorkspaceFilesSheet';
 import { WorkspaceSheet } from '../../components/WorkspaceSheet';
 import { haptics } from '../../services/haptics';
@@ -89,6 +92,11 @@ export interface SessionOverlaysProps {
   setShowEnginePicker: (open: boolean) => void;
   showEnginePicker: boolean;
   engines: EngineInfo[];
+  xagentOpen: boolean;
+  onCloseXAgent: () => void;
+  xagentSpec?: XAgentDispatchSpec;
+  onXAgentSpecChange: (spec?: XAgentDispatchSpec) => void;
+  xagentFocusEngine?: EngineId;
   dshPresets: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
   forkingEngine: string | null;
   engineSwitchPlanning: string | null;
@@ -204,6 +212,11 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
     setShowEnginePicker,
     showEnginePicker,
     engines,
+    xagentOpen,
+    onCloseXAgent,
+    xagentSpec,
+    onXAgentSpecChange,
+    xagentFocusEngine,
     dshPresets,
     forkingEngine,
     engineSwitchPlanning,
@@ -602,6 +615,15 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
           onToast={showToast}
         />
       )}
+
+      <XAgentConfigSheet
+        open={xagentOpen}
+        onClose={onCloseXAgent}
+        spec={xagentSpec}
+        onChange={onXAgentSpecChange}
+        engines={engines}
+        focusEngine={xagentFocusEngine}
+      />
 
       <UndoSheet
         open={!!undoTarget}

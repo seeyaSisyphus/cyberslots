@@ -13,7 +13,7 @@
  */
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
-import { Braces, Check, ChevronDown, ChevronUp, Copy, Database, Globe, RotateCcw, Target, TerminalSquare } from 'lucide-react';
+import { Braces, Check, ChevronDown, ChevronUp, Copy, Database, Globe, RotateCcw, TerminalSquare } from 'lucide-react';
 
 import type { UndoPreview } from '@shared/ipc';
 import { escapeHtml } from '@shared/text';
@@ -32,6 +32,7 @@ import UndoConfirmDialog from '../../UndoConfirmDialog';
 import { UserAttachments } from '../../UserAttachments';
 import { uploadedDocumentNames, UserDocumentChips } from '../../UserDocumentChips';
 import { FileChip } from './MdCode';
+import { UserMessageFlagBadge } from '../../UserMessageFlagBadge';
 
 // ------------------------------------------------------ user attachments
 // 图片附件区（缩略图 / 灯箱 / 读盘失败退化为文件 chip）已整体外移到叶子模块
@@ -489,12 +490,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
             </>
           )}
         </div>
-        {msg.sentAsGoal && (
-          <div className="mt-1 flex items-center justify-end gap-1 pr-1 text-[11px] text-ink-faint">
-            <Target size={10} />
-            {t('sentAsGoal')}
-          </div>
-        )}
+        <UserMessageFlagBadge sentAsGoal={msg.sentAsGoal} xagentDispatch={msg.xagentDispatch} />
       </div>
       {/* 操作行常驻占位在气泡下方（hover 才显现，避免悬浮时布局跳动）：
           纯图标 + title 悬浮提示 — 复制提问 / 回退到此处。 */}

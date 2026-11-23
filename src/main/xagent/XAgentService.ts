@@ -34,6 +34,7 @@ import { ApprovalRelay } from './ApprovalRelay';
 import { ChildRunner, mergeResumedUsage, subtractRetaskCost, subtractRetaskUsage, type ChildRunnerSettleOverrides } from './ChildRunner';
 import type { XAgentCatalogPort, XAgentNotifyPort, XAgentSessionPort, XAgentSessionUsageSnapshot, XAgentSettingsPort } from './ports';
 import { buildHostBackgroundEvent, toPublicTaskView } from './projections';
+import { asDeduplicatedSpawnResult, dispatchTaskResult, findReusableDispatchTask, inFlightDispatchKey } from './dispatchSpawn';
 import { buildXAgentHandoverPrompt, buildXAgentRetaskHandoverPrompt, buildXAgentRetaskPrompt, XAGENT_RESUME_PROMPT } from './resumePrompt';
 import { ReturnScheduler } from './ReturnScheduler';
 import type { XAgentTaskStore } from './XAgentTaskStore';
@@ -112,6 +113,7 @@ export class XAgentService {
   private readonly runner: ChildRunner;
   private readonly returns: ReturnScheduler;
   private readonly waiters = new Set<PendingWaiter>();
+  private readonly inFlightDispatchSpawns = new Map<string, Promise<McpToolResult>>();
   private peakConcurrency = 0;
   private cachedEnginesHint = '';
   private readonly terminalUsageSnapshots = new Map<string, { capturedAt: number; taskUpdatedAt: number; snapshot?: XAgentSessionUsageSnapshot }>();
@@ -253,6 +255,8 @@ export class XAgentService {
             agent: { type: 'string' },
             role: { type: 'string' },
             access: { type: 'string', enum: ['shared', 'worktree'] },
+            dispatch_id: { type: 'string', description: 'Optional UI delegation idempotency key (≤64 chars).' },
+            target_index: { type: 'integer', minimum: 0, description: 'Optional zero-based target index used with dispatch_id.' },
             prompt: { type: 'string' },
             attachments: { type: 'array', items: { type: 'string' } },
           },
@@ -622,6 +626,23 @@ export class XAgentService {
   }
 
   private async handleSpawn(parentSessionId: string, args: Record<string, unknown>): Promise<McpToolResult> {
+    const flightKey = inFlightDispatchKey(parentSessionId, args);
+    if (!flightKey) return this.handleSpawnInner(parentSessionId, args);
+    const pending = this.inFlightDispatchSpawns.get(flightKey);
+    if (pending) {
+      const previous = asDeduplicatedSpawnResult(await pending);
+      return previous ?? this.handleSpawn(parentSessionId, args);
+    }
+    const flight = Promise.resolve().then(() => this.handleSpawnInner(parentSessionId, args));
+    this.inFlightDispatchSpawns.set(flightKey, flight);
+    try {
+      return await flight;
+    } finally {
+      if (this.inFlightDispatchSpawns.get(flightKey) === flight) this.inFlightDispatchSpawns.delete(flightKey);
+    }
+  }
+
+  private async handleSpawnInner(parentSessionId: string, args: Record<string, unknown>): Promise<McpToolResult> {
     const parentMeta = this.deps.sessions.metaOf(parentSessionId);
     if (!parentMeta) {
       xlog('warn', 'task.rejected', { parentSessionId, reason: 'parent_not_found' });
@@ -657,6 +678,21 @@ export class XAgentService {
       return jsonResult({ ok: false, code: 'invalid_args', error: 'Missing required non-empty "prompt" string.' }, true);
     }
 
+    const rawDispatchId = args.dispatch_id;
+    const dispatchId = typeof rawDispatchId === 'string' ? rawDispatchId.trim() : undefined;
+    if (rawDispatchId !== undefined && (!dispatchId || dispatchId.length > 64 || !/^[A-Za-z0-9_-]+$/.test(dispatchId))) {
+      return jsonResult({ ok: false, code: 'invalid_args', error: 'Invalid "dispatch_id" (expected ≤64 chars matching [A-Za-z0-9_-]).' }, true);
+    }
+    const targetIndex = args.target_index === undefined ? 0 : args.target_index;
+    if (typeof targetIndex !== 'number' || !Number.isInteger(targetIndex) || targetIndex < 0) {
+      return jsonResult({ ok: false, code: 'invalid_args', error: 'Invalid "target_index" (expected a non-negative integer).' }, true);
+    }
+    const dispatchKey = dispatchId ? `${dispatchId}:${targetIndex}` : undefined;
+    if (dispatchKey) {
+      const existing = findReusableDispatchTask(this.deps.store.listByParent(parentSessionId), dispatchKey);
+      if (existing) return jsonResult(dispatchTaskResult(existing));
+    }
+
     let catalog: readonly XAgentEngineSnapshot[];
     try {
       catalog = await this.deps.catalog.getCatalog();
@@ -670,6 +706,10 @@ export class XAgentService {
         },
         true,
       );
+    }
+    if (dispatchKey) {
+      const existing = findReusableDispatchTask(this.deps.store.listByParent(parentSessionId), dispatchKey);
+      if (existing) return jsonResult(dispatchTaskResult(existing));
     }
     const resolved = resolveXAgentTarget({
       parentEngine: parentMeta.engine,
@@ -705,6 +745,7 @@ export class XAgentService {
       ...(resolved.effort ? { effort: resolved.effort } : {}),
       ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
       ...(role ? { role } : {}),
+      ...(dispatchKey ? { dispatchKey } : {}),
       access: resolved.access,
       initialPrompt: prompt,
       ...(attachments?.length ? { attachments } : {}),

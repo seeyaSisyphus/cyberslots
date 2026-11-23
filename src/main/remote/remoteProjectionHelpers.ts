@@ -37,7 +37,7 @@ import type { ApprovalTracker } from './approvalTracker';
 import type { RelayLeg } from './relayLeg';
 import { MAX_SEND_TEXT_CHARS, REMOTE_TERMINAL_PREFIX } from './rpcHandler';
 import { projectEnvelopeResync, projectSessionOrderingEvent } from './sessionOrderingProjection';
-import { pickQueueAttachmentFields, pickQueueSelectionFields } from './settingsProjection';
+import { pickQueueAttachmentFields, pickQueueSelectionFields, pickQueueXAgentFields } from './settingsProjection';
 import type { TaskProgressCoalescer } from './taskProgressCoalescer';
 
 const SCOPE = 'remote';
@@ -406,6 +406,7 @@ export function handleQueuesSyncImpl(
         text: it.text,
         ...pickQueueAttachmentFields(it),
         ...pickQueueSelectionFields(it),
+        ...pickQueueXAgentFields(it),
         steering: it.steering === true ? true : undefined,
         steerAcked: it.steerAcked === false ? false : undefined,
         goal: it.goal === true ? true : undefined,
@@ -434,6 +435,7 @@ export function handleQueueConsumedImpl(
       text: it.text.slice(0, MAX_SEND_TEXT_CHARS),
       ...pickQueueAttachmentFields(it),
       ...pickQueueSelectionFields(it),
+      ...pickQueueXAgentFields(it),
       goal: it.goal === true ? true : undefined,
     },
   });

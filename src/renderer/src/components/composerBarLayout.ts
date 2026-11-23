@@ -23,7 +23,7 @@ import { hiddenModelSlugs, modelPickerFallback } from './modelPickerFallback';
 import { usePermissionModes } from './permissionModes';
 import { racesForComposer } from './race/RaceStatusPill';
 
-export type ComposerBarItemId = 'plan' | 'permission' | 'swarm' | 'tower' | 'race' | 'goal';
+export type ComposerBarItemId = 'plan' | 'permission' | 'swarm' | 'tower' | 'race' | 'xagent' | 'goal';
 
 /** 基础留存优先级（从高到低：越靠前越晚收起，越靠后越早进 + 菜单，对齐契约 240）。 */
 export const COMPOSER_BAR_BASE_PRIORITY: readonly ComposerBarItemId[] = [
@@ -32,6 +32,7 @@ export const COMPOSER_BAR_BASE_PRIORITY: readonly ComposerBarItemId[] = [
   'swarm',
   'tower',
   'race',
+  'xagent',
   'goal',
 ];
 
@@ -51,7 +52,7 @@ export interface ComposerBarLayoutInput {
   /** 输入框卡片当前宽度（px）。 */
   cardWidth: number;
   /** 各左侧模式开关是否由当前引擎/会话支持（false = 不渲染，不占槽位也不进 + 菜单）。 */
-  present: Record<ComposerBarItemId, boolean>;
+  present: Readonly<Partial<Record<ComposerBarItemId, boolean>>>;
   /** 各左侧模式开关当前是否处于激活态（激活项优先保留在底栏）。 */
   active?: Partial<Record<ComposerBarItemId, boolean>>;
   /** 长文收放按钮当前是否在底栏内联显示。 */
@@ -68,6 +69,7 @@ export interface ComposerBarLayoutInput {
 
 export interface ComposerBarLayoutResult {
   hideGoal: boolean;
+  hideXAgent: boolean;
   hideRace: boolean;
   hideTower: boolean;
   hideSwarm: boolean;
@@ -81,19 +83,21 @@ export interface ComposerBarLayoutResult {
   barSwarm: boolean;
   barTower: boolean;
   barRace: boolean;
+  barXAgent: boolean;
   barGoal: boolean;
   barContextRing: boolean;
 }
 
 const HIDE_KEY_BY_ID: Record<
   ComposerBarItemId,
-  'hidePlan' | 'hidePermission' | 'hideSwarm' | 'hideTower' | 'hideRace' | 'hideGoal'
+  'hidePlan' | 'hidePermission' | 'hideSwarm' | 'hideTower' | 'hideRace' | 'hideXAgent' | 'hideGoal'
 > = {
   plan: 'hidePlan',
   permission: 'hidePermission',
   swarm: 'hideSwarm',
   tower: 'hideTower',
   race: 'hideRace',
+  xagent: 'hideXAgent',
   goal: 'hideGoal',
 };
 
@@ -157,6 +161,7 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
     swarm: false,
     tower: false,
     race: false,
+    xagent: false,
     goal: false,
   };
 
@@ -202,6 +207,7 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
 
   return {
     hideGoal: hiddenMap.goal,
+    hideXAgent: hiddenMap.xagent,
     hideRace: hiddenMap.race,
     hideTower: hiddenMap.tower,
     hideSwarm: hiddenMap.swarm,
@@ -209,12 +215,13 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
     hidePlan: hiddenMap.plan,
     hideEffort,
     hideContextRing,
-    barPermission: present.permission && !hiddenMap.permission,
-    barPlan: present.plan && !hiddenMap.plan,
-    barSwarm: present.swarm && !hiddenMap.swarm,
-    barTower: present.tower && !hiddenMap.tower,
-    barRace: present.race && !hiddenMap.race,
-    barGoal: present.goal && !hiddenMap.goal,
+    barPermission: present.permission === true && !hiddenMap.permission,
+    barPlan: present.plan === true && !hiddenMap.plan,
+    barSwarm: present.swarm === true && !hiddenMap.swarm,
+    barTower: present.tower === true && !hiddenMap.tower,
+    barRace: present.race === true && !hiddenMap.race,
+    barXAgent: present.xagent === true && !hiddenMap.xagent,
+    barGoal: present.goal === true && !hiddenMap.goal,
     barContextRing: hasContextRing && !hideContextRing,
   };
 }
@@ -231,6 +238,9 @@ export interface AddMenuCollapsedInput {
   swarmOn: boolean;
   hideRace: boolean;
   raceActive: boolean;
+  hideXAgent?: boolean;
+  xagentCapable?: boolean;
+  xagentActive?: boolean;
   hideGoal: boolean;
   goalCapable: boolean;
   goalOn: boolean;
@@ -241,6 +251,7 @@ export interface AddMenuCollapsedState {
   permCollapsedVisible: boolean;
   swarmCollapsedVisible: boolean;
   raceCollapsedVisible: boolean;
+  xagentCollapsedVisible: boolean;
   goalCollapsedVisible: boolean;
   hasAnyCollapsed: boolean;
   hasActiveCollapsed: boolean;
@@ -255,16 +266,18 @@ export function resolveAddMenuCollapsedState(input: AddMenuCollapsedInput): AddM
   const permCollapsedVisible = input.hidePermission && input.permVisible;
   const swarmCollapsedVisible = input.hideSwarm && input.swarmCapable;
   const raceCollapsedVisible = input.hideRace;
+  const xagentCollapsedVisible = input.hideXAgent === true && input.xagentCapable === true;
   const goalCollapsedVisible = input.hideGoal && input.goalCapable;
 
   const hasAnyCollapsed =
-    planVisible || permCollapsedVisible || swarmCollapsedVisible || raceCollapsedVisible || goalCollapsedVisible;
+    planVisible || permCollapsedVisible || swarmCollapsedVisible || raceCollapsedVisible || xagentCollapsedVisible || goalCollapsedVisible;
 
   const hasActiveCollapsed =
     (planVisible && input.isPlan) ||
     (permCollapsedVisible && input.permActive) ||
     (swarmCollapsedVisible && input.swarmOn) ||
     (raceCollapsedVisible && input.raceActive) ||
+    (xagentCollapsedVisible && input.xagentActive) ||
     (goalCollapsedVisible && input.goalOn);
 
   return {
@@ -272,6 +285,7 @@ export function resolveAddMenuCollapsedState(input: AddMenuCollapsedInput): AddM
     permCollapsedVisible,
     swarmCollapsedVisible,
     raceCollapsedVisible,
+    xagentCollapsedVisible,
     goalCollapsedVisible,
     hasAnyCollapsed,
     hasActiveCollapsed,
@@ -301,6 +315,8 @@ export function useComposerBarLayout(
     showGoal: boolean;
     goalMode: boolean;
     goalActive: boolean;
+    xagentCapable?: boolean;
+    xagentActive?: boolean;
     showCornerToggle: boolean;
   },
 ): ComposerBarLayoutResult {
@@ -404,6 +420,7 @@ export function useComposerBarLayout(
       swarm: swarmCapable,
       tower: towerCapable,
       race: true,
+      xagent: opts.xagentCapable,
       goal: opts.showGoal,
     },
     active: {
@@ -412,6 +429,7 @@ export function useComposerBarLayout(
       swarm: swarmOn,
       tower: towerOn,
       race: raceActive,
+      xagent: opts.xagentActive,
       goal: opts.goalMode || opts.goalActive,
     },
     showCornerToggle: opts.showCornerToggle,

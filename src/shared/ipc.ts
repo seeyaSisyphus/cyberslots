@@ -5,6 +5,7 @@
  */
 
 import type { DerivedSessionKind } from './sessionPolicy';
+import type { XAgentDispatchSpec } from './xagentDispatch';
 import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId, AntigravityCatalogModelView } from './antigravity';
 import type { AntigravityWarmupStatus } from './antigravityWarmup';
 import type {
@@ -534,6 +535,7 @@ export const IPC = {
   outboxLoad: 'outbox:load',
   outboxSave: 'outbox:save',
   outboxSnapshot: 'outbox:snapshot',
+  outboxDispatchNotice: 'outbox:dispatch-notice',
   outboxEnqueue: 'outbox:enqueue',
   outboxRemove: 'outbox:remove',
   outboxMove: 'outbox:move',
@@ -906,6 +908,8 @@ export interface SessionPromptRequest {
   ack?: 'dispatch';
   /** 因果关联命令 ID（enqueue / dispatch / turn settlement 统一关联）。 */
   commandId?: string;
+  /** 本次提问挂载的单次跨引擎委派目标（displayText 不含调度信封）。 */
+  xagentDispatch?: XAgentDispatchSpec;
   /** 渲染层组装的用户消息完整字段（选区魔法贴/网页调试卡/赛马结果卡）——
    *  主进程权威消息库据此把用户消息落库（渲染层只是视图，不再落盘）。 */
   selections?: ChatSelection[];
@@ -920,6 +924,7 @@ export interface OutboxEnqueueRequest {
   text: string;
   attachments?: string[];
   selections?: ChatSelection[];
+  xagentDispatch?: XAgentDispatchSpec;
   source?: QueuedMessage['source'];
   goal?: boolean;
   cronTaskName?: string;
@@ -1870,10 +1875,10 @@ export interface CyberSlotsApi {
   sessionMessageExists(sessionId: string, messageId: string): Promise<boolean>;
   /** 执行回退：还原文件 + 截断消息 + 重置引擎上下文；返回被移除的提问供回填
    *（sentAsGoal 标记供回填时恢复目标模式 —— goal 提问重发仍走 setGoal 编辑语义）。 */
-  sessionUndo(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[]; sentAsGoal?: boolean }>;
+  sessionUndo(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[]; sentAsGoal?: boolean; xagentDispatch?: XAgentDispatchSpec }>;
   /** Steer the in-flight turn; resolves false when not steerable.
    *  displayText = 回显/落库用的显示文本（选区信封等机器前缀不进气泡）；缺省 = text。 */
-  sessionSteer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string): Promise<boolean>;
+  sessionSteer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string, selections?: ChatSelection[], xagentDispatch?: XAgentDispatchSpec): Promise<boolean>;
   /** 撤回一条已被引擎受理、尚未消费的 steer（「引导中」撤回）。
    *  · `'cancelled'`  —— 已撤回（队列项保留在原位置，清 steering 标记后按普通排队项派发）；
    *  · `'consumed'`   —— 已进入当前回合，无法撤回（渲染层如实提示，不删除队列项）；
@@ -2478,6 +2483,7 @@ export interface CyberSlotsApi {
   outboxSteer(sessionId: string, itemId: string): Promise<OutboxMutationResult>;
   outboxCancelSteer(sessionId: string, itemId: string): Promise<OutboxMutationResult>;
   onOutboxSnapshot(listener: (sessionId: string, items: QueuedMessage[]) => void): () => void;
+  onOutboxDispatchNotice(listener: (sessionId: string) => void): () => void;
   // --- 硬件健康度监控（CPU / 内存） ---
   deviceGetMetrics(): Promise<DevicePerformanceMetrics | null>;
   onDeviceMetrics(listener: (metrics: DevicePerformanceMetrics) => void): () => void;

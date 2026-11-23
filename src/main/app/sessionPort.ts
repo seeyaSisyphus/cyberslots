@@ -10,6 +10,7 @@ import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import type { CancelSessionResult, SessionCreateRequest, SessionRaceResultPatchRequest } from '@shared/ipc';
 import type { RaceGroup } from '@shared/race';
 import type { RaceContextSnapshot } from '@shared/raceContext';
+import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type {
   ChatSelection,
   EngineEvent,
@@ -91,6 +92,7 @@ export interface SessionCommandPort {
       webDebugCard?: WebDebugCard;
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       displayText?: string;
+      xagentDispatch?: XAgentDispatchSpec;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
@@ -105,6 +107,7 @@ export interface SessionCommandPort {
     messageId?: string,
     displayText?: string,
     selections?: ChatSelection[],
+    xagentDispatch?: XAgentDispatchSpec,
   ): Promise<boolean>;
   rename(sessionId: string, title: string): void;
   setModel(sessionId: string, modelId: string): Promise<void>;

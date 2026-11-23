@@ -1,5 +1,6 @@
 import type { MutableRefObject } from 'react';
 import type { ChatSelection } from '@shared/types';
+import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { MsgKey } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { showToast } from '../../store/toastStore';
@@ -24,7 +25,9 @@ export interface ComposerSendContext {
   setGoalMode: (v: boolean) => void;
   setCtxFullOpen: (v: boolean) => void;
   collapseExpanded: () => void;
-  sendPrompt: (text: string, attachments?: string[], selections?: ChatSelection[]) => Promise<void>;
+  sendPrompt: (text: string, attachments?: string[], selections?: ChatSelection[], xagentDispatch?: XAgentDispatchSpec) => Promise<void>;
+  xagentDispatch?: XAgentDispatchSpec;
+  clearXAgentDraft?: () => void;
   t: (key: MsgKey) => string;
   force?: boolean;
 }
@@ -81,15 +84,16 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
   if (ctx.injectable) {
     void useChatStore
       .getState()
-      .steerLive(ctx.sessionId, fullText, paths, sels)
+      .steerLive(ctx.sessionId, fullText, paths, sels, ctx.xagentDispatch)
       .then((r) => {
         if (r === 'steered') showToast({ message: ctx.t('injectedIntoRunningTurn') });
       })
       .catch(() => undefined);
   } else if (ctx.inFlight) {
-    useChatStore.getState().enqueue(fullText, paths, sels);
+    useChatStore.getState().enqueue(fullText, paths, sels, ctx.xagentDispatch);
   } else {
-    void ctx.sendPrompt(fullText, paths, sels);
+    void ctx.sendPrompt(fullText, paths, sels, ctx.xagentDispatch);
   }
+  ctx.clearXAgentDraft?.();
   ctx.chipRef.current?.focus();
 }

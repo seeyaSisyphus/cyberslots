@@ -7,16 +7,19 @@
  * 本文件不再手写任何行条壳类名。
  */
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Clock, GripVertical, Paperclip, Pencil, Target, Trash2, X } from 'lucide-react';
+import { ArrowUp, Clock, GripVertical, Paperclip, Pencil, Trash2, X } from 'lucide-react';
 
 import type { ChatSelection } from '@shared/types';
+import { formatXAgentDelegationLabel, sanitizeXAgentDispatch } from '@shared/xagentDispatch';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
+import { engineLabel } from './EngineIcon';
 import { isAnnotationSelection, isRaceArtifactSelection } from '../selections';
 import { RailHeaderRow, RailHint, RailLeadIcon, railRowClass } from './railRow';
 import { Tip } from './Tip';
+import { QueueFlagBadge } from './QueueFlagBadge';
 
 const EMPTY_QUEUE: QueuedMessage[] = [];
 
@@ -111,12 +114,20 @@ export function QueuePanel({
                   {item.text}
                 </span>
               </Tip>
-              {item.goal && (
-                // goal 队列项角标（与移动端 `!!q.goal` 同款）：busy 时 goal 提交
-                //（含 GoalBar 编辑）入 FIFO 是既定设计，但无标识会被误认为普通消息。
-                <Tip content={t('queueGoalTip')} side="bottom">
-                  <span className="flex shrink-0 items-center self-center rounded bg-bg-panel px-1 py-0.5 text-[10px] text-accent">
-                    <Target size={10} />
+              {((sanitizeXAgentDispatch(item.xagentDispatch)?.targets.length ?? 0) > 0 || item.goal) && (
+                <Tip
+                  content={
+                    sanitizeXAgentDispatch(item.xagentDispatch)?.targets.length
+                      ? formatXAgentDelegationLabel(item.xagentDispatch, {
+                          prefix: t('xagentRequested'),
+                          engineLabel: (engine) => engineLabel(engine, { short: true }),
+                        })
+                      : t('queueGoalTip')
+                  }
+                  side="bottom"
+                >
+                  <span className="inline-flex shrink-0 items-center self-center">
+                    <QueueFlagBadge goal={item.goal} xagentDispatch={item.xagentDispatch} />
                   </span>
                 </Tip>
               )}

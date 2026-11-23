@@ -79,6 +79,8 @@ export interface XAgentTaskRecord {
   effort?: string;
   agentPreset?: string;
   role?: string;
+  /** UI 单次委派的幂等键：`<dispatchId>:<targetIndex>`，仅活跃/成功任务参与去重。 */
+  dispatchKey?: string;
   access: XAgentAccess;
   worktreePath?: string;
   initialPrompt?: string;

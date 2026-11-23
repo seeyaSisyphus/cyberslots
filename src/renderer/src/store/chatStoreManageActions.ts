@@ -258,6 +258,8 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
         ),
         draftAttachments: Object.fromEntries(Object.entries(s.draftAttachments).filter(([k]) => k !== id)),
         draftSegments: Object.fromEntries(Object.entries(s.draftSegments).filter(([k]) => k !== id)),
+        draftXAgent: Object.fromEntries(Object.entries(s.draftXAgent).filter(([k]) => k !== id)),
+        composerDrafts: Object.fromEntries(Object.entries(s.composerDrafts).filter(([k]) => k !== id)),
       }));
       persistDismissMap(PLAN_DISMISS_KEY, get().planDismissed);
       persistDismissMap(CHANGES_DISMISS_KEY, get().dismissedChanges);

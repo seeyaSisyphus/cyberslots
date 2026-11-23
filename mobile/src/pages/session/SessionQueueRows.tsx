@@ -1,10 +1,11 @@
 import type { MutableRefObject, TouchEvent } from 'react';
-import { ArrowUp, FileText, GripVertical, Paperclip, Pencil, Target, Trash2, X } from 'lucide-react';
+import { ArrowUp, FileText, GripVertical, Paperclip, Pencil, Trash2, X } from 'lucide-react';
 import { formatSelectionQueuePreview } from '@shared/selectionChips';
 import type { QueuedMessage } from '../../store/remoteStore';
 import { useT } from '../../i18n';
 import { BrandSpinner } from '../../components/BrandSpinner';
 import { RaceHorse } from '../../components/RaceHorse';
+import { QueueFlagBadge } from '../../components/QueueFlagBadge';
 
 export interface SessionQueueRowsProps {
   displayQueue: readonly QueuedMessage[];
@@ -90,11 +91,7 @@ export function SessionQueueRows({
                 {q.selections.filter((s) => s.kind === 'race_artifact').length > 1 ? q.selections.filter((s) => s.kind === 'race_artifact').length : null}
               </span>
             )}
-            {!!q.goal && (
-              <span className="flex shrink-0 items-center self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--accent)' }}>
-                <Target size={10} />
-              </span>
-            )}
+            <QueueFlagBadge goal={q.goal} xagentDispatch={q.xagentDispatch} />
             {!!q.imageCount && (
               <span className="flex shrink-0 items-center gap-1 self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}>
                 <Paperclip size={10} className="translate-y-[0.5px]" />

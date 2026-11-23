@@ -127,6 +127,19 @@ describe('OutboxStore', () => {
     store.dispose();
   });
 
+  it('rejects goal conflicts and empty XAgent prompts before mutating the queue', () => {
+    const store = new OutboxStore();
+    const xagentDispatch = { version: 1 as const, targets: [{ engine: 'codex' as const }] };
+    expect(() => store.enqueue({ sessionId: 's1', text: 'both', goal: true, xagentDispatch })).toThrow('goal_conflict');
+    expect(() => store.enqueue({ sessionId: 's1', text: '  ', xagentDispatch })).toThrow('empty_prompt');
+    expect(store.get('s1')).toEqual([]);
+
+    expect(() => store.enqueue({
+      sessionId: 's1', id: 'with-attachment', text: '', attachments: ['/repo/a.png'], xagentDispatch,
+    })).not.toThrow();
+    expect(store.get('s1')[0]?.xagentDispatch).toEqual(xagentDispatch);
+  });
+
   it('sanitizeOutboxRecord drops malformed entries and preserves optional metadata cleanly', () => {
     let seq = 0;
     const map = sanitizeOutboxRecord(

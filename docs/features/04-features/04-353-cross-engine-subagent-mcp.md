@@ -322,6 +322,75 @@
 
 ---
 
+## 16. 2026-11-23 新增：双端界面触发（桌面输入框按钮 / 移动端加号菜单）
+
+用户先问「现在 xagent 只能自然语言触发，怎么给桌面和移动端设计一套界面触发的方式呢？交互要自然简单，界面要优雅美观」，随后逐条收敛边界：**不要 `@` 提及**、**不要绕过主代理的直派旁路**（子会话看不到父会话历史、任务卡与回传因果会断链）、**不做 XAgent worktree**（统一 `access: 'shared'`，隔离交给既有 Race / 会话 worktree）、**不要自动选引擎、必须手动指定**、**复用已有引擎选择器**。判据：**功能设计补齐** —— 原设计只规划了 MCP 自然语言触发面（契约 584「明确点名才走 xagent」），缺「发令前」的结构化入口；若只补 UI 不补协议，就会退化成把参数串塞进用户正文，或让模型自行猜引擎与模型。
+
+### 16.1 交互心智
+
+单次生效的「委派模式」，与 `Goal` 同构：选 1~N 个目标引擎（可微调模型 / 思考档 / DSH 模式）→ 照常输入正文（移动端可直接语音）→ 发送。消息仍交给当前主代理，主进程在正文前附加一段**不可见**的版本化调度信封；发完即清空，不污染下一条普通追问。与输入态 `goalMode` 双向互斥，与 `Plan`、运行态 `goalActive` 兼容。
+
+### 16.2 共享契约（`src/shared/xagentDispatch.ts`）
+
+- `XAgentDispatchSpec` v1：`targets` 最多 **6** 个、`engine` **必填**（无「自动」语义）、可选 `modelId` / `effort` / `agentPreset`、可选 `dispatchId`（`[A-Za-z0-9_-]{1,64}`）。
+- `sanitizeXAgentDispatch`：拒绝 `access` / `worktree` 注入、未知引擎、重复引擎、非法 `dispatchId`；`agentPreset` 仅在 `engineSupportsAgentPreset(engine)` 时保留（契约 311/450）；可选 `availableEngines` 过滤。
+- `canSessionTriggerXAgent`：复用 `sessionPolicyFor`（归档 / sidechat / 旧 `raceId` / 派生会话一律不可用）+ `isCallerEngineSupportedForXAgent(engine, 0)`，`xagentEnabled === false` 关闭，`hostDispatchVersion` 低于 v1 时关闭。
+- `formatXAgentDispatchEnvelope`：版本化英文信封，强制调用 `cyberslots-agents`（不得走原生子代理）、`access: "shared"`、未指定的 `model` / `effort` / `agent` 一律 `OMIT`（沿用引擎默认，契约 584）、每个目标带 `target_index`，多目标并行。
+- `withoutXAgentDispatchId`：撤回 / 重发 / 队列编辑回填时剥离旧幂等键，避免新发送被旧任务去重吞掉。
+- 双端共享文案：`src/shared/i18n/xagentDispatch.ts`（中英 13 键，`{n}` 插值一致）。
+
+### 16.3 主进程唯一拼文点与失败语义
+
+`src/main/engine/session/xagentPromptEnvelope.ts` 提供 `applyXAgentDispatchEnvelope`，由 `sessionPromptCoordinator` 在**直发 / `steer` / 主进程自动出队 / 远程 `session.send`** 四条路径上各调用且只调用一次：
+
+- `displayText`、自动标题、消息落库、`user.echo`、steer 回显、远程消息投影全部保持用户原文，不含信封；`xagentDispatch` 作为结构化字段随消息 / 队列项 / 撤回结果透传。
+- 能力复验失败（总开关关闭、切到不支持引擎、归档 / sidechat / 派生会话、旧宿主）抛 `XAgentDispatchUnavailableError`，**绝不静默剥离后按普通消息发出**；空正文且无附件 / 选区同样硬拒（只选引擎不写文字不能发送）。
+- Electron IPC 会丢掉自定义 `code`，`isXAgentDispatchUnavailableError` 同时匹配 `instanceof`、`.code`、`message` 哨兵与字符串，保证渲染层 / 远程层都能识别。
+
+### 16.4 派单幂等（`src/main/xagent/dispatchSpawn.ts` + `XAgentService.ts`）
+
+`agent_spawn` 新增可选 `dispatch_id` / `target_index`（`additionalProperties: false` 不变）。`handleSpawn` 在 `await getCatalog()` **之前**同步注册 `(parentSessionId, dispatchId:targetIndex)` 单飞表，`finally` 清理，并在异步窗口后复核账本：活跃与 `completed` 任务直接返回 `deduplicated: true` 的同一 `taskId`；`failed` / `cancelled` / `timed_out` 允许重试。并发重复调用不会双倍派生子会话。
+
+### 16.5 队列、阻断与撤回
+
+- `OutboxStore.enqueue` 拒收 `goal` 与 `xagentDispatch` 并存、以及空正文（无文本 / 附件 / 选区）却带 spec 的入队。
+- `SessionQueueCoordinator`：入队前复验能力；阻断队首记入 `blockedHeadBySession`，同一项不重复重试，删除 / 移走 / 手动 `steerQueued` / `settings.xagent.enabled` 重开后清记并唤醒下一条，避免 500ms 空转。
+- 阻断反馈改**瞬态**通道 `IPC.outboxDispatchNotice` → 桌面 Toast，不再往消息库写持久化系统公告（契约 306）；手动 steer 失败只由返回值驱动 Toast，不重复落盘。
+- 撤回（`undoToMessage`）、`turnOrdering`、`steerEchoTracker`、`messageFold`（按 `xagentDispatchSignature` 深比较）与 `pendingMessages` 中止回填全链路保留 spec 并剥离旧 `dispatchId`。
+
+### 16.6 桌面 UI
+
+- 底栏 `<Bot>`（`src/renderer/src/components/composer/XAgentTriggerSlot.tsx`）纳入 `composerBarLayout` 的 `AnimatedBarItem` 优先级（`plan / permission / swarm / tower / race / xagent / goal`）；窄栏退入 `+` 菜单，激活态优先留存；按钮 `buttonRef` 与浮层锚点 `anchorRef` 分离，避免隐藏按钮覆写 `+` 菜单锚点导致浮层漂移。
+- `XAgentPopover`：`PopoverSurface`（`open={menuOpen}` + `leaving`）+ 短名 2 列引擎网格（**无「自动选引擎」**）+ 多目标切换胶囊 + 折叠的「模型与思考深度」（复用 `ModelCatalogView`，思考档走 `EFFORT_LABEL_KEYS` 中性墨色，DSH 模式仅 `engineSupportsAgentPreset` 时展示）+ 达上限禁用未选引擎、已选但不可用引擎仍可取消。
+- 卡内 `XAgentDraftRow`（输入卡内部顶端，不破 `TopRails` 咬合，契约 70）；未选目标仅开浮层时 `xagentActive` 保持 false，避免误亮 `+` 金点与闪现快捷钮。
+- `UserMessageFlagBadge` / `QueueFlagBadge`（`@shared-ui` 薄包装）同批收编 `sentAsGoal` 与 XAgent（契约 202）：气泡下方「已请求跨引擎委派 · Codex · Claude」、队列行 `Bot` 徽标 + 多目标计数。
+- 关闭 XAgent 或切到不支持引擎时，已存在的目标芯片仍**可见可删**（只隐藏 `+` 与配置入口），杜绝「看不见也删不掉」的死锁草稿。
+
+### 16.7 移动端 UI
+
+- `+` 会话选项菜单新增 `XAgentTriggerMenuItem`（等高行 + `h-5 w-5` 图标槽 + 右侧状态微标），动作顺序 `haptics → setShowMore(false) → 开抽屉`；激活态 `+` 变 `--accent` 并在右侧钉出 32px 快捷 `<Bot>` 钮（`onPointerDown` 防软键盘收起）。菜单项不依赖 `runtime.modes`，冷启动 / 离线也能打开。
+- `XAgentConfigSheet`：`Sheet dock`（无 grabber、无硬线、`dismissable={false}`、`useBackIntercept`、安全区由 Sheet 自带）+ 暂存 `draft`（点「应用」提交、`X` / 返回丢弃、点「清除」直接清空关闭）。引擎选择**直接复用 `EnginePicker`**（向后兼容扩展 `selectedIds` / `maxSelected` 多选：短名 `DSH` / `Claude Code` 不截断、未安装置灰、选中抬升胶囊）；多目标胶囊位于 Inset Grouped Card 外；模型 / 思考档 / DSH 模式复用 `SelectSheet`（`dismissable={false}`），目录经 `useEngineSettingsCatalog` + `engineTargetModel.ts` 展示人类可读名称（与赛马共用中性目录原语，赛马默认档逻辑零回退）。
+- 卡内 `XAgentDraftRow` 芯片行计入 `hasAnyDraftRows`（顶距收紧），但**不计入** `hasSendableContent`（纯选引擎禁发）；`hasComposerActivity` 含 `xagentOpen || xagentController.active`，Auto-Return 让行。
+- 队列行 `SessionQueueRows` 切入 `QueueFlagBadge`；气泡 `MessageBubble` 切入 `UserMessageFlagBadge`；移动端未安装 `xagentDispatchVersion` 的旧宿主隐藏全部入口（fail-closed）。
+
+### 16.8 远程与离线
+
+- `PublicSettings.xagentDispatchVersion = 1` 能力投影；`canMobileSessionTriggerXAgent` 在 `session` / `settings` 未就绪或版本不足时一律 false。
+- `session.send` / `session.enqueue` / `session.steerQueued` 透传 spec；`ingestXAgentDispatch` 在落盘附件**之前**校验；`4012`（`xagent_dispatch_unavailable`）在 `throwAsRemoteError` 单点映射，`synced: true` 的 steer 不再退化成 `-32000`。
+- 移动端 `remotePersist` 持久化队列项 spec，水合时 `sanitizeXAgentDispatch` 清洗；`4012` 暂停本机队首（`nextAt: Infinity`）且 `busy` 翻转不触发重派（防 RPC 风暴），失败项用 `findLocalHeadMove` 归位本机段队首；`4003` / 发送失败还原完整草稿（文本 + 附件 + 选区 + 目标）。
+
+### 16.9 关键文件
+
+`src/shared/xagentDispatch.ts`、`src/shared/i18n/xagentDispatch.ts`、`src/main/engine/session/xagentPromptEnvelope.ts`、`src/main/xagent/dispatchSpawn.ts`、`src/main/xagent/XAgentService.ts`、`src/main/outbox/{OutboxStore,types}.ts`、`src/main/engine/session/{sessionPromptCoordinator,sessionQueueCoordinator,sessionCoordinatorAssembly,sessionRuntimeFacadeHelpers,steerEchoTracker,turnOrdering}.ts`、`src/main/remote/{rpcShared,rpcSessionRoutes,rpcSessionControlHandlers,settingsProjection,RemoteProjectionSubscriber}.ts`、`src/shared-ui/{hooks/useXAgentDraftController.ts,components/{XAgentDraftRowView,UserMessageFlagBadgeView,QueueFlagBadgeView}.tsx}`、`src/renderer/src/components/{XAgentDraftRow,UserMessageFlagBadge,QueueFlagBadge}.tsx`、`src/renderer/src/components/composer/{XAgentTriggerSlot,XAgentPopover}.tsx`、`mobile/src/components/{XAgentConfigSheet,XAgentTriggerMenuItem,XAgentDraftRow,engineTargetModel}.tsx`、`mobile/src/pages/session/xagentMobileCapability.ts`。
+
+### 16.10 验证与待实测
+
+- 定向：**25 文件 / 229 例全绿**（`xagentDispatch` / `xagentPromptEnvelope` / `xagentDispatchFlow` / `xagentDispatchRpc` / `XAgentService.dispatchIdempotency` / `OutboxStore` / `XAgentUi` / `XAgentMobileUi` / `EnginePicker` / `SessionPage.queueAndUndoGuards` / `composerBarLayout` / `chatStore.steerLive` / `outboxBridge.rollback` / i18n 与 parity）。
+- 静态：`tsc` web / mobile / tests / node 四段 + 23 项守卫（`hooks-guard` / `check-reuse` / `ui-guard` / `arch-budget` / `check-deps` / `xagent-boundary` / `rpc-wire` / `ipc-surface` / `arch-hub` 等）通过；XAgent 相关文件 `oxlint` 0 告警。按契约 417 **未跑全量**。
+- **待用户实测**：① 桌面点底栏 `<Bot>` 选 2 个引擎并各改模型，发送后确认子代理按指定引擎派发、气泡下方与队列行徽标正确；② 窄窗把按钮挤进 `+` 菜单后打开，确认浮层锚定不漂移；③ 排队后关闭 XAgent，确认队首保留并弹提示、无重复系统公告；④ 移动端 `+` → 「跨引擎子代理」确认与「新建对话」同款引擎网格、无「自动选择」、取消全部勾选仍可应用清空；⑤ 撤回该消息，确认目标芯片随正文回到草稿。
+
+---
+
 ## 相关
 
 - §4.156 跨引擎子代理/后台派发回执正名与后台活跃生命周期契约（任务卡语义、后台活跃态）

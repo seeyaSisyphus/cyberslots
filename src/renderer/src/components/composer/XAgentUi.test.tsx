@@ -1,0 +1,277 @@
+// @vitest-environment jsdom
+import { act, useRef, useState } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { EngineId, QueuedMessage, SessionMeta, UnifiedMessage } from '@shared/types';
+import { OutboxIpcTestDouble } from '../../../../../test/helpers/outboxIpcTestDouble';
+import { useXAgentDraftController } from '@shared-ui/hooks/useXAgentDraftController';
+import { resetQueueDispatchForTest, useChatStore } from '../../store/chatStore';
+import { useToastStore } from '../../store/toastStore';
+import { resolveDesktopComposerClasses } from '../ComposerExpandShell';
+import { engineLabel } from '../EngineIcon';
+import MessageItem, { canUndoMessage } from '../MessageItem';
+import { QueuePanel } from '../QueuePanel';
+import { resolveAddMenuCollapsedState, resolveComposerBarLayout, COMPOSER_BAR_BASE_PRIORITY } from '../composerBarLayout';
+import { XAgentTriggerSlot } from './XAgentTriggerSlot';
+
+const SID = 's-xagent-ui';
+
+const baseSession = (over: Partial<SessionMeta> = {}): SessionMeta => ({
+  id: SID,
+  engine: 'claude',
+  title: 'Desktop XAgent',
+  cwd: '/repo',
+  chatMode: 'work',
+  modelId: 'sonnet',
+  permissionMode: 'default',
+  planMode: false,
+  status: 'idle',
+  createdAt: 0,
+  updatedAt: 0,
+  pinned: false,
+  ...over,
+});
+
+const roots: Root[] = [];
+const hosts: HTMLElement[] = [];
+
+async function cleanupDom(): Promise<void> {
+  for (const r of roots.splice(0)) await act(async () => r.unmount());
+  for (const h of hosts.splice(0)) h.remove();
+  document.body.innerHTML = '';
+}
+
+let dbl: OutboxIpcTestDouble | undefined;
+
+beforeEach(() => {
+  resetQueueDispatchForTest();
+  useToastStore.getState().dismiss();
+  dbl = new OutboxIpcTestDouble();
+  dbl.installOnWindow();
+  Object.assign(window.cyberslots, {
+    attachmentDataUrl: async () => 'data:image/png;base64,aGk=',
+    antigravityCatalogGet: vi.fn(async () => ({ models: [] })),
+    engineConfigsGet: vi.fn(async () => ({ codex: null, claude: null, kimi: null })),
+    opencodeCatalog: vi.fn(async () => ({ models: [], settled: true })),
+    ompCatalog: vi.fn(async () => ({ models: [], settled: true })),
+    dshCatalog: vi.fn(async () => ({ models: [], presets: [], settled: true })),
+    piCatalog: vi.fn(async () => ({ models: [], settled: true })),
+    listEngineCatalogs: vi.fn(async () => ({})),
+    refreshPiCatalog: vi.fn(async () => ({})),
+    sessionPrompt: vi.fn(async () => ({ delivered: true })),
+    sessionSteer: vi.fn(async () => true),
+  });
+  useChatStore.setState({
+    sessions: [baseSession()],
+    engineAvailability: {
+      claude: true,
+      codex: true,
+      dsh: true,
+      omp: true,
+      antigravity: true,
+      pi: false,
+      opencode: true,
+      kimi: true,
+    } as never,
+    queues: {},
+    composerDrafts: {},
+  });
+});
+
+afterEach(async () => {
+  await cleanupDom();
+  dbl?.dispose();
+  dbl = undefined;
+});
+
+function TriggerHarness() {
+  const spec = useChatStore((s) => s.composerDrafts[SID]?.xagentDispatch);
+  const setSpec = (next: ReturnType<typeof useXAgentDraftController>['spec']): void => {
+    useChatStore.setState((s) => ({
+      composerDrafts: { ...s.composerDrafts, [SID]: { text: '', nonce: 1, xagentDispatch: next } },
+    }));
+  };
+  const controller = useXAgentDraftController({
+    spec,
+    onChange: setSpec,
+    engineLabel: (engine) => engineLabel(engine, { short: true }),
+  });
+  const anchorRef = useRef<HTMLButtonElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(true);
+  const [active, setActive] = useState<EngineId | undefined>('codex');
+  return (
+    <XAgentTriggerSlot
+      controller={controller}
+      open={open}
+      onOpenChange={setOpen}
+      activeEngine={active}
+      onActiveEngine={setActive}
+      anchorRef={anchorRef}
+      buttonRef={buttonRef}
+    />
+  );
+}
+
+describe('Desktop XAgent UI components & store guards', () => {
+  it('renders XAgentTriggerSlot + XAgentPopover with short labels, no auto-select, and disables unavailable unselected pi', async () => {
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    hosts.push(el);
+    const root = createRoot(el);
+    roots.push(root);
+
+    useChatStore.setState({
+      composerDrafts: {
+        [SID]: { text: '', nonce: 1, xagentDispatch: { version: 1, targets: [{ engine: 'codex' }, { engine: 'claude' }] } },
+      },
+    });
+
+    await act(async () => {
+      root.render(<TriggerHarness />);
+    });
+    await act(async () => {});
+
+    // Trigger button shows numeric badge when > 1 targets
+    const triggerBtn = el.querySelector('button[aria-label="跨引擎子代理"]');
+    expect(triggerBtn?.textContent).toContain('2');
+
+    // Popover renders short engine labels in document.body portal, omits auto-select, and disables unavailable Pi
+    expect(document.body.textContent).toContain(engineLabel('codex', { short: true }));
+    expect(document.body.textContent).toContain(engineLabel('dsh', { short: true }));
+    expect(document.body.textContent).not.toContain('自动选引擎');
+    expect(document.body.textContent).not.toContain('Auto-select engine');
+    const piBtn = [...document.body.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === engineLabel('pi', { short: true }));
+    expect(piBtn).toBeDefined();
+    expect(piBtn?.disabled).toBe(true);
+
+    // Toggling DSH adds a 3rd target and clicking Codex unselects it cleanly
+    const dshBtn = [...document.body.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === 'DSH');
+    expect(dshBtn).toBeDefined();
+    await act(async () => {
+      dshBtn!.click();
+    });
+    expect(useChatStore.getState().composerDrafts[SID]?.xagentDispatch?.targets.map((t) => t.engine)).toEqual(['codex', 'claude', 'dsh']);
+  });
+
+  it('places XAgent delegation indicator below UserBubble and shows QueueFlagBadge in QueuePanel', async () => {
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    hosts.push(el);
+    const root = createRoot(el);
+    roots.push(root);
+
+    const spec = { version: 1 as const, targets: [{ engine: 'codex' as const }, { engine: 'claude' as const }] };
+    const msg: UnifiedMessage = {
+      kind: 'user',
+      id: 'u-xa-1',
+      turnId: 1,
+      text: 'Review this module',
+      createdAt: Date.now(),
+      xagentDispatch: spec,
+    };
+    const queued: QueuedMessage = {
+      id: 'q-xa-1',
+      text: 'Wait for turn',
+      createdAt: Date.now(),
+      xagentDispatch: spec,
+    };
+    useChatStore.setState({ queues: { [SID]: [queued] } });
+
+    await act(async () => {
+      root.render(
+        <div>
+          <QueuePanel sessionId={SID} onEditItem={vi.fn()} />
+          <MessageItem msg={msg} sessionId={SID} />
+        </div>,
+      );
+    });
+
+    expect(el.textContent).toContain('已请求跨引擎委派');
+    expect(el.textContent).toContain('2');
+    const indicator = [...el.querySelectorAll('div')].find(
+      (d) => d.textContent?.includes('已请求跨引擎委派') && d.className.includes('justify-end'),
+    );
+    expect(indicator).toBeTruthy();
+    expect(canUndoMessage({ archived: false, busy: false, undoing: false, sentAsGoal: msg.sentAsGoal, isRaceRole: false, turnId: msg.turnId }).enabled).toBe(true);
+  });
+
+  it('steerLive and sendPromptTo restore draft and warn on Electron IPC XAGENT_DISPATCH_UNAVAILABLE errors without .code', async () => {
+    useChatStore.setState({ sessions: [baseSession({ status: 'running' })] });
+    (window.cyberslots.sessionSteer as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error("Error invoking remote method 'session:steer': XAgentDispatchUnavailableError: XAGENT_DISPATCH_UNAVAILABLE: session_capability"),
+    );
+
+    const outcome = await useChatStore
+      .getState()
+      .steerLive(SID, 'Check architecture', undefined, undefined, { version: 1, dispatchId: 'old-id', targets: [{ engine: 'codex' }] });
+
+    expect(outcome).toBe('blocked');
+    expect(useChatStore.getState().queues[SID]).toBeUndefined();
+    expect(useChatStore.getState().composerDrafts[SID]?.xagentDispatch).toEqual({
+      version: 1,
+      targets: [{ engine: 'codex' }],
+    });
+    expect(useToastStore.getState().active?.message).toContain('不可用');
+
+    useToastStore.getState().dismiss();
+    useChatStore.setState({ sessions: [baseSession({ status: 'idle' })], composerDrafts: {}, pendingMessages: {} });
+    (window.cyberslots.sessionPrompt as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error("Error invoking remote method 'session:prompt': XAgentDispatchUnavailableError: XAGENT_DISPATCH_UNAVAILABLE: session_capability"),
+    );
+    await useChatStore
+      .getState()
+      .sendPromptTo(SID, 'Direct send check', undefined, undefined, undefined, undefined, 'user', undefined, {
+        version: 1,
+        dispatchId: 'old-direct',
+        targets: [{ engine: 'claude' }],
+      });
+    expect(useChatStore.getState().pendingMessages[SID] ?? []).toHaveLength(0);
+    expect(useChatStore.getState().composerDrafts[SID]?.xagentDispatch).toEqual({
+      version: 1,
+      targets: [{ engine: 'claude' }],
+    });
+    expect(useToastStore.getState().active?.message).toContain('不可用');
+  });
+
+  it('tightens top padding when hasImages is true for visual draft rows', () => {
+    const withRows = resolveDesktopComposerClasses({ expanded: false, showCornerToggle: false, archived: false, hasImages: true });
+    const plain = resolveDesktopComposerClasses({ expanded: false, showCornerToggle: false, archived: false, hasImages: false });
+    expect(withRows.inputClass).toContain('pt-1.5');
+    expect(plain.inputClass).toContain('pt-3');
+  });
+
+  it('pins active xagent trigger longer and exposes xagentCollapsedVisible in + menu when narrow', () => {
+    expect(COMPOSER_BAR_BASE_PRIORITY).toContain('xagent');
+    const narrow = resolveComposerBarLayout({
+      cardWidth: 300,
+      present: { plan: true, xagent: true, goal: true },
+      active: { xagent: true },
+      modelLabel: 'Claude Opus 4.5',
+      effortLabel: 'Max',
+    });
+    expect(narrow.hideGoal).toBe(true);
+    const collapsed = resolveAddMenuCollapsedState({
+      hidePlan: false,
+      planEngineSupported: true,
+      isPlan: false,
+      hidePermission: false,
+      permVisible: true,
+      permActive: false,
+      hideSwarm: false,
+      swarmCapable: false,
+      swarmOn: false,
+      hideRace: false,
+      raceActive: false,
+      hideXAgent: true,
+      xagentCapable: true,
+      xagentActive: true,
+      hideGoal: false,
+      goalCapable: true,
+      goalOn: false,
+    });
+    expect(collapsed.xagentCollapsedVisible).toBe(true);
+    expect(collapsed.hasActiveCollapsed).toBe(true);
+  });
+});

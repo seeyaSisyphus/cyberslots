@@ -96,7 +96,7 @@ export function resolveDesktopComposerClasses(opts: {
   // 左右内边距走共享列几何单一真源（`COMPOSER_INPUT_PX` = 16px 视觉切点，契约 111）；
   // 彻底废除破坏排版的全局 pr-11 让位，收放按钮统一收敛至底栏工具区，正文右边缘全程垂直齐平。
   const inputHeight = opts.expanded ? 'min-h-0 flex-1' : 'max-h-32';
-  const inputClass = `no-scrollbar min-h-[3.25rem] overflow-y-auto pb-1 pt-3 text-body ${COMPOSER_INPUT_PX} ${inputHeight}`;
+  const inputClass = `no-scrollbar min-h-[3.25rem] overflow-y-auto pb-1 ${opts.hasImages ? 'pt-1.5' : 'pt-3'} text-body ${COMPOSER_INPUT_PX} ${inputHeight}`;
   return { imagesRowClass, inputClass };
 }
 

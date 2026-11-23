@@ -8,6 +8,8 @@ import {
   type SelectionChipLabelT,
 } from '@shared/selectionChips';
 import type { RaceArtifactSelection, SteerCancelResult } from '@shared/types';
+import { withoutXAgentDispatchId } from '@shared/xagentDispatch';
+import { canMobileSessionTriggerXAgent } from './xagentMobileCapability';
 
 import { restoreQueuedDocuments } from '../../hooks/useDocumentDrafts';
 import type { MobileMsgKey } from '../../i18n';
@@ -81,6 +83,7 @@ export interface SessionQueueActionsHost {
   setDraftSelections?: (sessionId: string, selections: RaceArtifactSelection[]) => void;
   setDocs: Dispatch<SetStateAction<DraftDocument[]>>;
   setGoalMode: Dispatch<SetStateAction<boolean>>;
+  setXagentOpen: Dispatch<SetStateAction<boolean>>;
   inputRef: RefObject<HTMLTextAreaElement>;
   steeringId: string | null;
   setSteeringId: Dispatch<SetStateAction<string | null>>;
@@ -94,6 +97,7 @@ export interface SessionQueueActionsHost {
   stillQueued: (id: string) => boolean;
   clearLocalDispatchInFlight: (id: string) => void;
   restoreFailedLocalQueueItem: (targetSessionId: string, item: QueuedMessage) => void;
+  pauseLocalXAgentQueueItem: (targetSessionId: string, item: QueuedMessage, notify?: boolean) => void;
   refreshQueuedSnapshot: () => Promise<void>;
   refreshQueuedSnapshotFor: (targetSessionId: string) => Promise<void>;
   deleteQueuedItem: (q: QueuedMessage) => Promise<void>;
@@ -108,6 +112,7 @@ export interface SessionQueueActionsHost {
     fileAtts?: string[],
     docs?: RemoteUserAttachment[],
     selections?: RaceArtifactSelection[],
+    xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec,
   ) => Promise<{ ok: boolean; code?: number; nonce?: string }>;
 }
 
@@ -116,12 +121,21 @@ export function dispatchLocalQueuedAction(host: SessionQueueActionsHost, head: Q
   const { sessionId, session } = host;
   if (host.localDispatchInFlightRef.current === head.id) return;
   const headSels = resolveQueueRaceSelections(head);
+  if (head.xagentDispatch) {
+    const st = useRemoteStore.getState();
+    const currentSession = st.sessions.find((item) => item.id === sessionId) ?? session;
+    if (!canMobileSessionTriggerXAgent(currentSession, st.settings)) {
+      host.pauseLocalXAgentQueueItem(sessionId, head, st.settings !== null);
+      return;
+    }
+  }
   if ((head.documentCount ?? 0) > 0 && !head.documentDatas?.length) {
     const restored = extractFileChips(head.text, head.fileAttachments ?? []);
     const restoredSels = extractSelections(restored.text, headSels, host.selLabelT);
     host.setInput(restoredSels.text);
     if (restored.chips.length) host.setDraftFiles(sessionId, restored.chips);
     if (restoredSels.selections.length) host.setDraftSelections?.(sessionId, restoredSels.selections);
+    useRemoteStore.getState().setDraftXAgent(sessionId, withoutXAgentDispatchId(head.xagentDispatch));
     if (head.imageDatas?.length) {
       host.setImages(
         head.imageDatas.map((im) => ({
@@ -174,7 +188,7 @@ export function dispatchLocalQueuedAction(host: SessionQueueActionsHost, head: Q
     host.clearLocalDispatchInFlight(head.id);
     const attempt = head.goal
       ? resendGoal()
-      : host.doSend(head.text, head.imageDatas, undefined, true, head.retryNonce, true, head.fileAttachments, head.documentDatas, headSels.length ? headSels : undefined);
+      : host.doSend(head.text, head.imageDatas, undefined, true, head.retryNonce, true, head.fileAttachments, head.documentDatas, headSels.length ? headSels : undefined, head.xagentDispatch);
     void attempt.then((r) => {
       if (r.ok) return;
       const attempts = host.localRetryRef.current.get(head.id)?.attempts ?? 0;
@@ -211,7 +225,12 @@ export function dispatchLocalQueuedAction(host: SessionQueueActionsHost, head: Q
             );
           }
         }
+        st.setDraftXAgent(reqSessionId, head.goal ? undefined : withoutXAgentDispatchId(head.xagentDispatch));
         host.showToast(r.code === 4003 ? host.t('closedDraftRestored') : host.t('attachmentResendBlocked'));
+        return;
+      }
+      if (r.code === 4012) {
+        host.pauseLocalXAgentQueueItem(reqSessionId, head, attempts <= 1);
         return;
       }
       if (head.synced) {
@@ -260,8 +279,10 @@ export function editQueuedItemAction(host: SessionQueueActionsHost, q: QueuedMes
   host.setInput(restoredSels.text);
   host.setDraftFiles(sessionId, restored.chips);
   host.setDraftSelections?.(sessionId, restoredSels.selections);
+  useRemoteStore.getState().setDraftXAgent(sessionId, q.goal ? undefined : withoutXAgentDispatchId(q.xagentDispatch));
+  if (q.goal) host.setXagentOpen(false);
+  host.setGoalMode(!!q.goal && host.goalCapable);
   if (fileRefs.length > restored.chips.length) host.showToast(host.t('documentsQueuedOnDesktop'));
-  if (q.goal && host.goalCapable) host.setGoalMode(true);
   if (q.imageDatas?.length) {
     host.setImages(
       q.imageDatas.map((im) => ({
@@ -284,6 +305,15 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
   const { sessionId, session, runtime, connState } = host;
   if (host.steeringId || q.steering || !session) return;
   haptics.impact('light');
+  if (q.xagentDispatch) {
+    const st = useRemoteStore.getState();
+    const currentSession = st.sessions.find((item) => item.id === sessionId) ?? session;
+    if (!canMobileSessionTriggerXAgent(currentSession, st.settings)) {
+      if (!q.synced) host.pauseLocalXAgentQueueItem(sessionId, q, st.settings !== null);
+      else host.showToast(host.t('xagentQueueUnavailable'));
+      return;
+    }
+  }
   const steerCapable = runtime?.capabilities?.steer ?? true;
   if (!steerCapable && (host.turnBusy || session.status === 'starting')) {
     const list = useRemoteStore.getState().queues[sessionId] ?? [];
@@ -303,6 +333,7 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
     host.showToast(connState === 'ready' ? host.t('jumpedToHead') : host.t('offlineJumpedHead'));
     return;
   }
+  const steerSels = resolveQueueRaceSelections(q);
   host.setSteeringId(q.id);
   host.setQueuedSteering(sessionId, q.id, true, false);
   try {
@@ -322,10 +353,9 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
     }
     const attachments = mergeAttachmentPayload(q.imageDatas, q.documentDatas);
     const fileRefs = workspaceFileRefs(q.fileAttachments);
-    const steerSels = resolveQueueRaceSelections(q);
     const r = await client.call<RemoteSteerQueuedResult>(
       'session.steerQueued',
-      { sessionId, id: q.id, text: q.text, ...(attachments ? { attachments } : {}), ...(fileRefs?.length ? { fileAttachments: fileRefs } : {}), ...(steerSels.length ? { selections: steerSels } : {}) },
+      { sessionId, id: q.id, text: q.text, ...(attachments ? { attachments } : {}), ...(fileRefs?.length ? { fileAttachments: fileRefs } : {}), ...(steerSels.length ? { selections: steerSels } : {}), ...(q.xagentDispatch ? { xagentDispatch: q.xagentDispatch } : {}) },
       120_000,
     );
     if (r?.steered) {
@@ -349,20 +379,33 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
     if (rpcPending) {
       host.showToast(host.t('steerRequested'));
       void host.refreshQueuedSnapshot();
+    } else if (err instanceof RpcError && err.code === 4012) {
+      if (!q.synced) host.pauseLocalXAgentQueueItem(sessionId, q);
+      else {
+        host.showToast(host.t('xagentQueueUnavailable'));
+        void host.refreshQueuedSnapshot();
+      }
     } else if (err instanceof RpcError && err.code === 4005) {
       const reqSessionId = sessionId;
       host.steerBridgeSkipRef.current.add(q.id);
       host.dispatchedIdsRef.current.add(q.id);
       host.removeQueued(reqSessionId, q.id);
-      void host.doSend(q.text, q.imageDatas, undefined, true, q.retryNonce, undefined, q.fileAttachments, q.documentDatas).then((r) => {
-        if (r.ok) return;
-        if (q.synced) {
-          void host.refreshQueuedSnapshotFor(reqSessionId);
-        } else {
-          host.restoreFailedLocalQueueItem(reqSessionId, q);
+      void host.doSend(q.text, q.imageDatas, undefined, true, q.retryNonce, true, q.fileAttachments, q.documentDatas, steerSels.length ? steerSels : undefined, q.xagentDispatch).then((r) => {
+        if (r.ok) {
+          host.showToast(host.t('sentDirectly'));
+          return;
         }
+        if (r.code === 4012 && !q.synced) {
+          host.pauseLocalXAgentQueueItem(reqSessionId, q);
+          return;
+        }
+        if (q.synced) void host.refreshQueuedSnapshotFor(reqSessionId);
+        else host.restoreFailedLocalQueueItem(reqSessionId, q);
+        if (r.code === 4012) host.showToast(host.t('xagentQueueUnavailable'));
+        else if (r.code === 4003) host.showToast(host.t('sessionClosed'));
+        else if (r.code === 4009) host.showToast(host.t('revertingRetry'));
+        else host.showToast(host.t('queueHeadFailed'));
       });
-      host.showToast(host.t('sentDirectly'));
     } else if (err instanceof RpcError && err.code === 4009) {
       host.showToast(host.t('revertingRetry'));
     } else {

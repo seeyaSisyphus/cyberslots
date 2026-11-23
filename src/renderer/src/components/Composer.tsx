@@ -6,7 +6,7 @@
  * status line, and click-to-compact context ring.
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ColumnOverlay from './ColumnOverlay';
 import {
@@ -15,7 +15,9 @@ import {
   Target,
 } from 'lucide-react';
 
-import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported, type ChatSelection, type McpToolSupport, type PermissionMode, type TowerBranchList } from '@shared/types';
+import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported, engineLabel, type ChatSelection, type EngineId, type McpToolSupport, type PermissionMode, type TowerBranchList } from '@shared/types';
+import { canSessionTriggerXAgent, withoutXAgentDispatchId } from '@shared/xagentDispatch';
+import { useXAgentDraftController } from '@shared-ui/hooks/useXAgentDraftController';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
 import { COMPOSER_BAR_PL, COMPOSER_TOP_RAILS_MX } from './chatColumnLayout';
 import { engineDefaultsToGoalSupported, engineSupportsGoalLiveEdit, engineSupportsMagicKeywords } from '@shared/engineCapabilities';
@@ -27,6 +29,7 @@ import { useRaceStore } from '../store/raceStore';
 import { useT, useLang, raceStageKey } from '../i18n';
 import { useComposerDraft } from '../hooks/useComposerDraft';
 import { useXAgentComposerPresence } from '../hooks/useXAgentComposerPresence';
+import { useEngineModelLabel } from '../hooks/useEngineCatalogs';
 import { DESKTOP_INPUT_OVERFLOW_HEIGHT, useComposerExpand } from '../hooks/useComposerExpand';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
@@ -95,6 +98,8 @@ import {
   TowerBasePickerBody,
 } from './composer/ComposerBars';
 import { executeComposerSend } from './composer/composerSendAction';
+import { XAgentTriggerSlot } from './composer/XAgentTriggerSlot';
+import { XAgentDraftRow } from './XAgentDraftRow';
 import { GoalBar } from './composer/GoalBar';
 import {
   ModelCatalogView,
@@ -178,6 +183,40 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 原 goal 继续任务，不入 FIFO 队列；不支持的引擎 busy 提交仍排队、GoalBar
   //  编辑按钮 busy 时隐藏。未启动过时按引擎能力表兜底（goalLiveEdit native 仅 codex）。
   const goalLiveEdit = meta?.capabilities?.goalLiveEdit ?? engineSupportsGoalLiveEdit(meta?.engine);
+  const xagentEnabled = useChatStore((s) => s.settings?.xagent?.enabled);
+  const canXAgent = canSessionTriggerXAgent({ ...meta, xagentEnabled });
+  const xagentSessionCapable = canSessionTriggerXAgent({ ...meta, xagentEnabled: true });
+  const xagentSpec = useChatStore((s) => s.draftXAgent[sessionId]);
+  const xagentModelLabel = useEngineModelLabel();
+  const onXAgentSpecChange = useCallback((next: typeof xagentSpec): void => {
+    useChatStore.setState((state) => {
+      if (!next) {
+        if (!(sessionId in state.draftXAgent)) return state;
+        const draftXAgent = { ...state.draftXAgent };
+        delete draftXAgent[sessionId];
+        return { draftXAgent };
+      }
+      return { draftXAgent: { ...state.draftXAgent, [sessionId]: next } };
+    });
+  }, [sessionId]);
+  const xagentController = useXAgentDraftController({
+    spec: xagentSpec,
+    onChange: onXAgentSpecChange,
+    engineLabel: (engine) => engineLabel(engine, { short: true }),
+    modelLabel: (target) => xagentModelLabel(target.engine, target.modelId),
+    effortLabel: (effort) => EFFORT_LABEL_KEYS[effort] ? t(EFFORT_LABEL_KEYS[effort]!) : effort,
+  });
+  const [xagentOpen, setXagentOpen] = useState(false);
+  const [xagentAutoExpandParams, setXagentAutoExpandParams] = useState(false);
+  const [activeXAgentEngine, setActiveXAgentEngine] = useState<EngineId | undefined>();
+  const xagentTriggerRef = useRef<HTMLButtonElement>(null);
+  const xagentPlusRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (canXAgent) return;
+    setXagentOpen(false);
+    setXagentAutoExpandParams(false);
+    if (meta && !xagentSessionCapable) onXAgentSpecChange(undefined);
+  }, [canXAgent, meta, onXAgentSpecChange, xagentSessionCapable]);
   const sendKey = useChatStore((s) => s.settings?.sendKey ?? 'enter');
   const sendPrompt = useChatStore((s) => s.sendPrompt);
   const selections = useChatStore((s) => s.selections[sessionId] ?? NO_SELECTIONS);
@@ -231,7 +270,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 中止钮 —— 鼠标原地左键即停、草稿原样保留；指针移开 / 回合收尾 / 草稿清空 /
   // 切会话自动翻回。空输入时本就显示停止钮，无需翻面（canFlipStop 依赖 busy）。
   const hasDraft = !!text.trim() || attachments.length > 0 || selections.length > 0;
-  useXAgentComposerPresence(sessionId, text, hasDraft, archived);
+  const hasComposerActivity = hasDraft || xagentOpen || xagentController.active;
+  useXAgentComposerPresence(sessionId, text, hasComposerActivity, archived);
   const canFlipStop = busy && hasDraft;
   const [stopFlip, setStopFlip] = useState(false);
   // 翻回（unflip）时给时钟钮一次入场动画：只在「曾翻面」的路径点亮，正常挂载不播。
@@ -273,6 +313,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     setAttachments,
     restoreAttachmentPaths,
     setGoalMode,
+    setXagentOpen,
+    onXAgentSpecChange,
     chipRef,
     draftSnapshotRef,
     restoredDraft,
@@ -299,6 +341,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       setCtxFullOpen,
       collapseExpanded,
       sendPrompt,
+      xagentDispatch: xagentController.spec,
+      clearXAgentDraft: xagentController.clear,
       t,
       force: opts?.force,
     });
@@ -320,15 +364,27 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     showGoal,
     goalMode,
     goalActive,
+    xagentCapable: canXAgent,
+    xagentActive: xagentController.active,
     showCornerToggle: showCornerToggle && !archived,
   });
   // 压缩能力（与移动端 SessionToolbar 同解：`!== false`）—— undefined（会话未启动过）
   // 按支持处理，启动后快照纠正。用于 CtxFullDialog 的前置入口收敛。
   const compactCapable = meta?.capabilities?.compact !== false;
+  const onXAgentOpenChange = useCallback((next: boolean): void => {
+    setXagentOpen(next);
+    if (!next) setXagentAutoExpandParams(false);
+    if (next) setGoalMode(false);
+  }, []);
+  const xagentAnchorRef = barLayout.hideXAgent ? xagentPlusRef : xagentTriggerRef;
   const toggleGoalMode = (): void => {
     if (archived) return;
     if (!goalCapable) return; // 兜底：控件本不渲染，仅防能力快照竞态
     if (isPlan) void useChatStore.getState().setPlanMode(false); // 互斥：退出 Plan
+    if (!goalMode) {
+      xagentController.clear();
+      setXagentOpen(false);
+    }
     setGoalMode((v) => !v);
     chipRef.current?.focus();
   };
@@ -370,7 +426,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     expanded,
     showCornerToggle,
     archived,
-    hasImages: images.length > 0,
+    hasImages: images.length > 0 || xagentController.active,
   });
 
   return (
@@ -392,13 +448,17 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               if (archived) return;
               // 编辑 = 回填目标到输入框并进入目标模式，改完点发送即 UpdateGoal
               setText(goalText);
+              onXAgentSpecChange(undefined);
+              setXagentOpen(false);
               setGoalMode(true);
               chipRef.current?.focus();
             }}
             onEditItem={(item) => {
               if (archived) return;
               media.restoreMessage(item.text, item.attachments, item.selections);
-              if (item.goal) setGoalMode(true); // goal 队列项编辑后仍以 goal 提交
+              onXAgentSpecChange(item.goal ? undefined : withoutXAgentDispatchId(item.xagentDispatch));
+              if (item.goal) setXagentOpen(false);
+              setGoalMode(!!item.goal);
               useChatStore.getState().removeQueued(sessionId, item.id);
               chipRef.current?.focus();
             }}
@@ -443,6 +503,27 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                 />
               ))}
             </div>
+          )}
+
+          {xagentController.chips.length > 0 && (
+            <XAgentDraftRow
+              chips={xagentController.chips}
+              canAdd={canXAgent}
+              onEdit={(chip) => {
+                if (!canXAgent) {
+                  showToast({ message: t('xagentUnavailable'), kind: 'warn' });
+                  return;
+                }
+                if (chip.engine) setActiveXAgentEngine(chip.engine);
+                setXagentAutoExpandParams(true);
+                onXAgentOpenChange(true);
+              }}
+              onRemove={(chip) => chip.engine ? xagentController.removeTarget(chip.engine) : xagentController.clear()}
+              onAdd={() => onXAgentOpenChange(true)}
+              addLabel={t('xagentAddTarget')}
+              removeLabel={t('xagentRemoveTarget')}
+              hasAttachmentsAbove={images.length > 0}
+            />
           )}
 
           {/* 代码选区引用改为行内胶囊（见 insertSelectionChip），不再占卡片行 */}
@@ -493,6 +574,14 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               disabled={archived}
               hideGoal={barLayout.hideGoal}
               hideRace={barLayout.hideRace}
+              hideXAgent={barLayout.hideXAgent}
+              xagentCapable={canXAgent}
+              xagentActive={xagentController.active}
+              xagentSummary={xagentController.chips.length > 1
+                ? t('xagentTargetCount', { n: xagentController.chips.length })
+                : xagentController.chips[0]?.label}
+              onOpenXAgent={() => onXAgentOpenChange(true)}
+              xagentAnchorRef={xagentPlusRef}
               hideSwarm={barLayout.hideSwarm}
               swarmCapable={swarmCapable}
               hidePermission={barLayout.hidePermission}
@@ -551,6 +640,21 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             <AnimatedBarItem visible={barLayout.barRace}>
               <RaceToggle sessionId={sessionId} />
             </AnimatedBarItem>
+
+            {canXAgent && (
+              <AnimatedBarItem visible={barLayout.barXAgent}>
+                <XAgentTriggerSlot
+                  controller={xagentController}
+                  open={xagentOpen}
+                  onOpenChange={onXAgentOpenChange}
+                  activeEngine={activeXAgentEngine}
+                  onActiveEngine={setActiveXAgentEngine}
+                  anchorRef={xagentAnchorRef}
+                  buttonRef={xagentTriggerRef}
+                  autoExpandParams={xagentAutoExpandParams}
+                />
+              </AnimatedBarItem>
+            )}
 
             {/* Goal: 独立平滑动画展开/收起 */}
             <AnimatedBarItem visible={barLayout.barGoal}>
@@ -1754,6 +1858,12 @@ export function AddMenu({
   disabled = false,
   hideGoal = false,
   hideRace = false,
+  hideXAgent = false,
+  xagentCapable = false,
+  xagentActive = false,
+  xagentSummary,
+  onOpenXAgent,
+  xagentAnchorRef,
   hideSwarm = false,
   swarmCapable = false,
   hidePermission = false,
@@ -1775,6 +1885,12 @@ export function AddMenu({
   disabled?: boolean;
   hideGoal?: boolean;
   hideRace?: boolean;
+  hideXAgent?: boolean;
+  xagentCapable?: boolean;
+  xagentActive?: boolean;
+  xagentSummary?: string;
+  onOpenXAgent?: () => void;
+  xagentAnchorRef?: React.RefObject<HTMLButtonElement>;
   hideSwarm?: boolean;
   swarmCapable?: boolean;
   hidePermission?: boolean;
@@ -1875,6 +1991,9 @@ export function AddMenu({
     swarmOn,
     hideRace,
     raceActive: unfinishedRaces.length > 0,
+    hideXAgent,
+    xagentCapable,
+    xagentActive,
     hideGoal,
     goalCapable,
     goalOn,
@@ -1883,6 +2002,7 @@ export function AddMenu({
     <div className={`relative ${className ?? ''}`}>
       <Tip content={t('addMenu')}>
         <button
+          ref={xagentAnchorRef}
           onClick={() => setOpen(!open)}
           disabled={disabled}
           className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition ${disabled ? 'cursor-not-allowed text-ink-faint opacity-50' : open ? 'bg-bg-hover text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
@@ -1924,6 +2044,9 @@ export function AddMenu({
               raceRunning={raceRunning}
               unfinishedRacesCount={unfinishedRaces.length}
               goalOn={goalOn}
+              xagentOn={xagentActive}
+              xagentSummary={xagentSummary}
+              onOpenXAgent={onOpenXAgent}
               antigravitySwitch={
                 <ComposerAccountAddMenuRow
                   meta={meta}

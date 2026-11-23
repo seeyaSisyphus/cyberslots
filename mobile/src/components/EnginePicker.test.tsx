@@ -359,4 +359,38 @@ describe('EnginePicker 公共组件', () => {
     expect(onSelect).not.toHaveBeenCalled();
     expect(onSelectPreset).not.toHaveBeenCalled();
   });
+
+  it('selectedIds 多选模式：支持多选高亮、达到 maxSelected 禁点未选项、保留已选不可用引擎可取消且不展开 DSH 附翼', async () => {
+    const onSelect = vi.fn();
+    await act(async () => {
+      root.render(
+        <EnginePicker
+          engines={MOCK_ENGINES}
+          engineId="claude"
+          selectedIds={['claude', 'kimi']}
+          maxSelected={2}
+          dshPresets={MOCK_DSH_PRESETS}
+          onSelect={onSelect}
+        />,
+      );
+    });
+
+    const buttons = Array.from(host.querySelectorAll('button'));
+    const claudeBtn = buttons.find((b) => (b.textContent ?? '').trim() === 'Claude Code');
+    const kimiBtn = buttons.find((b) => (b.textContent ?? '').trim() === 'Kimi Code');
+    const dshBtn = buttons.find((b) => (b.textContent ?? '').trim() === 'DSH');
+    expect(claudeBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(kimiBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(kimiBtn?.disabled).toBe(false);
+    expect(dshBtn?.disabled).toBe(true);
+    // 多选模式下不展开 DSH 附翼
+    expect(buttons.find((b) => (b.textContent ?? '').trim() === '标准')).toBeUndefined();
+
+    await act(async () => {
+      kimiBtn?.click();
+      dshBtn?.click();
+    });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith('kimi');
+  });
 });

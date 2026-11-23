@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from 'react';
 import { composeWithFileChips } from '@shared/fileChips';
+import { withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import { MOBILE_IMAGE_BASE64_MAX, imageDraftIssue, imageLimitForEngine } from '@shared/mobileImagePolicy';
 import {
   composeWithSelections,
@@ -42,6 +43,8 @@ import {
   type SessionQueueActionsHost,
 } from './sessionQueueActions';
 import { LOCAL_QUEUE_RETRY_MAX_MS, LOCAL_QUEUE_TICK_MS } from './sessionScrollHelpers';
+import { findLocalHeadMove } from '../localQueueReconcile';
+import { canMobileSessionTriggerXAgent } from './xagentMobileCapability';
 
 export interface UseSessionSendAndQueueParams {
   sessionId: string;
@@ -52,6 +55,7 @@ export interface UseSessionSendAndQueueParams {
   tailLoadedRef: MutableRefObject<boolean>;
   goalMode: boolean;
   setGoalMode: Dispatch<SetStateAction<boolean>>;
+  setXagentOpen: Dispatch<SetStateAction<boolean>>;
   goalCapable: boolean;
   goalLiveEdit: boolean;
   cancelSkipRef: MutableRefObject<boolean>;
@@ -113,6 +117,7 @@ export interface UseSessionSendAndQueueResult {
     fileAtts?: string[],
     docs?: RemoteUserAttachment[],
     selections?: RaceArtifactSelection[],
+    xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec,
   ) => Promise<{ ok: boolean; code?: number; nonce?: string }>;
   send: (explicitText?: string) => Promise<void>;
   refreshQueuedSnapshot: () => Promise<void>;
@@ -131,6 +136,7 @@ export function useSessionSendAndQueue({
   tailLoadedRef,
   goalMode,
   setGoalMode,
+  setXagentOpen,
   goalCapable,
   goalLiveEdit,
   cancelSkipRef,
@@ -173,6 +179,10 @@ export function useSessionSendAndQueue({
   const moveQueued = useRemoteStore((s) => s.moveQueued);
   const setQueuedSteering = useRemoteStore((s) => s.setQueuedSteering);
   const applyQueuedSnapshot = useRemoteStore((s) => s.applyQueuedSnapshot);
+  const xagentDispatch = useRemoteStore((s) => s.draftXAgent[sessionId]);
+  const setDraftXAgent = useRemoteStore((s) => s.setDraftXAgent);
+  const settings = useRemoteStore((s) => s.settings);
+  const canTriggerXAgentNow = canMobileSessionTriggerXAgent(session, settings);
 
   const [sending, setSending] = useState(false);
   /** busy 路径 session.enqueue 的 RPC 在途锁：防快速连点产生重复排队项。 */
@@ -197,8 +207,13 @@ export function useSessionSendAndQueue({
     files: DraftFileRef[],
     docList: RemoteUserAttachment[],
     sels?: RaceArtifactSelection[],
+    spec?: import('@shared/xagentDispatch').XAgentDispatchSpec,
+    goal = false,
   ): void => {
     restoreDrafts(stripSelMarkers(msgText, sels), imgs, files, docList, sels);
+    setGoalMode(goal && goalCapable);
+    if (goal) setXagentOpen(false);
+    setDraftXAgent(sessionId, goal ? undefined : withoutXAgentDispatchId(spec));
   };
 
   /** 桌面权威队列补拉（按显式 targetSessionId）：远端操作失败或 4005 兜底失败时重新对齐，不靠乐观残留硬撑。 */
@@ -224,8 +239,15 @@ export function useSessionSendAndQueue({
     const meta = st.sessions.find((x) => x.id === targetSessionId);
     if (!meta || !!meta.archivedAt || meta.status === 'closed') return;
     if (deletedQueueIdsRef.current.has(item.id)) return;
-    if ((st.queues[targetSessionId] ?? []).some((x) => x.id === item.id)) return;
-    enqueueTo(targetSessionId, item);
+    if (!(st.queues[targetSessionId] ?? []).some((x) => x.id === item.id)) enqueueTo(targetSessionId, item);
+    const move = findLocalHeadMove(useRemoteStore.getState().queues[targetSessionId] ?? [], item.id);
+    if (move) moveQueued(targetSessionId, move.from, move.to);
+  };
+
+  const pauseLocalXAgentQueueItem = (targetSessionId: string, item: QueuedMessage, notify = true): void => {
+    restoreFailedLocalQueueItem(targetSessionId, item);
+    localRetryRef.current.set(item.id, { attempts: 99, nextAt: Number.POSITIVE_INFINITY });
+    if (notify) showToast(t('xagentQueueUnavailable'));
   };
 
   const awaiting = session?.status === 'awaiting';
@@ -251,8 +273,17 @@ export function useSessionSendAndQueue({
     fileAtts?: string[],
     docsArg?: RemoteUserAttachment[],
     selectionsArg?: RaceArtifactSelection[],
+    xagentDispatchArg?: import('@shared/xagentDispatch').XAgentDispatchSpec,
   ): Promise<{ ok: boolean; code?: number; nonce?: string }> => {
     if (!session) return { ok: false };
+    if (xagentDispatchArg) {
+      const st = useRemoteStore.getState();
+      const currentSession = st.sessions.find((item) => item.id === sessionId) ?? session;
+      if (!canMobileSessionTriggerXAgent(currentSession, st.settings)) {
+        if (!silentError) showToast(t('xagentUnavailable'));
+        return { ok: false, code: 4012 };
+      }
+    }
     // 发送前统一判据（张数/编码完成/体积）：不可发送时绝不清空草稿、不创建乐观气泡。
     const draftIssue = imageDraftIssue(imgs ?? [], session.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
     if (draftIssue) {
@@ -294,6 +325,7 @@ export function useSessionSendAndQueue({
           documentNames: docsArg?.length ? docsArg.map((d) => d.name ?? '') : undefined,
           fileAttachments: files,
           ...(selRefs ? { selections: selRefs } : {}),
+          ...(xagentDispatchArg ? { xagentDispatch: xagentDispatchArg } : {}),
         },
       ]);
       if (previewsList?.length) setPreviews((pv) => ({ ...pv, [localId]: previewsList }));
@@ -309,6 +341,7 @@ export function useSessionSendAndQueue({
           ...(attachments ? { attachments } : {}),
           ...(files ? { fileAttachments: files } : {}),
           ...(sels ? { selections: sels } : {}),
+          ...(xagentDispatchArg ? { xagentDispatch: xagentDispatchArg } : {}),
         },
         sendTimeoutMs(attachments, 15_000, text),
       );
@@ -335,6 +368,7 @@ export function useSessionSendAndQueue({
             documentNames: docsArg?.length ? docsArg.map((d) => d.name ?? '') : undefined,
             fileAttachments: files,
             ...(selRefs ? { selections: selRefs } : {}),
+            ...(xagentDispatchArg ? { xagentDispatch: xagentDispatchArg } : {}),
           },
         ]);
         if (previewsList?.length) setPreviews((pv) => ({ ...pv, [expectId]: previewsList }));
@@ -362,6 +396,8 @@ export function useSessionSendAndQueue({
           showToast(t('messageTooLong'));
         } else if (code === -32602 && err instanceof RpcError && err.message.includes('frame_too_large')) {
           showToast(t('messageTooLarge'));
+        } else if (code === 4012) {
+          showToast(t('xagentUnavailable'));
         } else if (code !== 4009) {
           showToast(t('sendFailed')); // 4009 由调用方转排队
         }
@@ -381,10 +417,11 @@ export function useSessionSendAndQueue({
     files?: DraftFileRef[],
     docsArg?: RemoteUserAttachment[],
     selectionsArg?: RaceArtifactSelection[],
+    xagentDispatchArg?: import('@shared/xagentDispatch').XAgentDispatchSpec,
   ): boolean => {
     const sels = selectionsArg?.length ? selectionsArg : undefined;
     const selRefs = toRemoteSelectionRefs(sels, lang);
-    const ok = enqueueTo(sessionId, {
+    const item: QueuedMessage = {
       id: crypto.randomUUID(),
       text,
       createdAt: Date.now(),
@@ -398,8 +435,19 @@ export function useSessionSendAndQueue({
       retryNonce: fallback?.retryNonce,
       fallbackForClientId: fallback?.fallbackForClientId,
       goal: goal || undefined,
-    });
-    if (ok) setQueueExpanded(true);
+      ...(xagentDispatchArg ? { xagentDispatch: xagentDispatchArg } : {}),
+    };
+    const ok = enqueueTo(sessionId, item);
+    if (ok) {
+      setQueueExpanded(true);
+      if (xagentDispatchArg) {
+        const st = useRemoteStore.getState();
+        const currentSession = st.sessions.find((entry) => entry.id === sessionId) ?? session;
+        if (!canMobileSessionTriggerXAgent(currentSession, st.settings)) {
+          pauseLocalXAgentQueueItem(sessionId, item, st.settings !== null);
+        }
+      }
+    }
     return ok;
   };
 
@@ -464,12 +512,12 @@ export function useSessionSendAndQueue({
       const code = err instanceof RpcError ? err.code : undefined;
       if (code === 4009) {
         if (enqueueLocal(text, imgs, undefined, true, files, docPayload, sels)) showToast(t('queuedBusy'));
-        else restoreDraftClean(text, imgs, files, docPayload, sels);
+        else restoreDraftClean(text, imgs, files, docPayload, sels, undefined, true);
       } else if (code === -32000 || code === undefined) {
         if (enqueueLocal(text, imgs, { retryNonce: nonce }, true, files, docPayload, sels)) showToast(t('queuedUnstable'));
-        else restoreDraftClean(text, imgs, files, docPayload, sels);
+        else restoreDraftClean(text, imgs, files, docPayload, sels, undefined, true);
       } else {
-        restoreDraftClean(text, imgs, files, docPayload, sels);
+        restoreDraftClean(text, imgs, files, docPayload, sels, undefined, true);
         if (goalCapable) setGoalMode(true);
         if (code === 4003) showToast(t('sessionClosed'));
         else showToast(err instanceof RpcError && err.message ? err.message.slice(0, 100) : t('goalCreateFailed'));
@@ -495,16 +543,17 @@ export function useSessionSendAndQueue({
       files.length ? files.map((f) => f.path) : undefined,
       docPayload.length ? docPayload : undefined,
       sels.length ? sels : undefined,
+      xagentDispatch,
     );
     if (!r.ok) {
       if (r.code === 4009) {
-        if (enqueueLocal(text, imgs, undefined, undefined, files, docPayload, sels)) showToast(t('queuedBusy'));
-        else restoreDraftClean(text, imgs, files, docPayload, sels);
+        if (enqueueLocal(text, imgs, undefined, undefined, files, docPayload, sels, xagentDispatch)) showToast(t('queuedBusy'));
+        else restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch);
       } else if (r.code === -32000 || r.code === undefined) {
-        if (enqueueLocal(text, imgs, { retryNonce: r.nonce }, undefined, files, docPayload, sels)) showToast(t('queuedUnstable'));
-        else restoreDraftClean(text, imgs, files, docPayload, sels);
+        if (enqueueLocal(text, imgs, { retryNonce: r.nonce }, undefined, files, docPayload, sels, xagentDispatch)) showToast(t('queuedUnstable'));
+        else restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch);
       } else {
-        restoreDraftClean(text, imgs, files, docPayload, sels);
+        restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch);
       }
     }
   };
@@ -542,9 +591,10 @@ export function useSessionSendAndQueue({
     if (asGoal) setGoalMode(false);
     haptics.impact('light');
     if (connState !== 'ready') {
-      if (!enqueueLocal(text, images, undefined, asGoal, fileChips, docPayload, sels)) return;
+      const xagentBlocked = !!xagentDispatch && !canTriggerXAgentNow;
+      if (!enqueueLocal(text, images, undefined, asGoal, fileChips, docPayload, sels, asGoal ? undefined : xagentDispatch)) return;
       clearDrafts();
-      showToast(t('queuedLocal'));
+      if (!xagentBlocked || useRemoteStore.getState().settings === null) showToast(t('queuedLocal'));
       return;
     }
     if (queueBusy && !(asGoal && goalLiveEdit)) {
@@ -552,6 +602,14 @@ export function useSessionSendAndQueue({
       const files = fileChips;
       const atts = mergeAttachmentPayload(imgs, docPayload);
       const fileAtts: string[] | undefined = files.length ? files.map((f) => f.path) : undefined;
+      const queuedXAgentDispatch = asGoal ? undefined : xagentDispatch;
+      if (queuedXAgentDispatch && !canTriggerXAgentNow) {
+        if (enqueueLocal(text, imgs, undefined, false, files, docPayload, sels, queuedXAgentDispatch)) {
+          clearDrafts();
+          if (useRemoteStore.getState().settings === null) showToast(t('queuedLocal'));
+        }
+        return;
+      }
       const clientId = crypto.randomUUID();
       const enqueued = enqueueTo(sessionId, {
         id: clientId,
@@ -565,6 +623,7 @@ export function useSessionSendAndQueue({
         ...(selRefs ? { selections: selRefs } : {}),
         ...(sels.length ? { localSelections: sels } : {}),
         goal: asGoal || undefined,
+        ...(queuedXAgentDispatch ? { xagentDispatch: queuedXAgentDispatch } : {}),
         synced: true,
       });
       if (!enqueued) return;
@@ -582,6 +641,7 @@ export function useSessionSendAndQueue({
             ...(fileAtts ? { fileAttachments: fileAtts } : {}),
             ...(sels.length ? { selections: sels } : {}),
             ...(asGoal ? { goal: true } : {}),
+            ...(queuedXAgentDispatch ? { xagentDispatch: queuedXAgentDispatch } : {}),
           },
           sendTimeoutMs(atts, 20_000, text),
         );
@@ -589,19 +649,22 @@ export function useSessionSendAndQueue({
       } catch (err) {
         removeQueued(sessionId, clientId);
         const code = err instanceof RpcError ? err.code : undefined;
-        if (code === 4005) {
+        if (code === 4012) {
+          restoreDraftClean(text, imgs, files, docPayload, sels, queuedXAgentDispatch);
+          showToast(t('xagentUnavailable'));
+        } else if (code === 4005) {
           if (asGoal) void sendGoal(text);
           else void sendDirect(text, { quiet: true });
         } else if (code === 4003) {
-          restoreDraftClean(text, imgs, files, docPayload, sels);
+          restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch, asGoal);
           showToast(t('sessionClosed'));
         } else if (code === 4009) {
-          restoreDraftClean(text, imgs, files, docPayload, sels);
+          restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch, asGoal);
           showToast(t('revertingRetry'));
         } else {
           const uncertain = code === -32000 || code === undefined;
-          if (!enqueueLocal(text, imgs, uncertain ? { retryNonce: crypto.randomUUID(), fallbackForClientId: clientId } : undefined, asGoal, files, docPayload, sels)) {
-            restoreDraftClean(text, imgs, files, docPayload, sels);
+          if (!enqueueLocal(text, imgs, uncertain ? { retryNonce: crypto.randomUUID(), fallbackForClientId: clientId } : undefined, asGoal, files, docPayload, sels, asGoal ? undefined : xagentDispatch)) {
+            restoreDraftClean(text, imgs, files, docPayload, sels, xagentDispatch, asGoal);
           } else {
             showToast(t('queuedLocalAutoSend'));
           }
@@ -642,6 +705,7 @@ export function useSessionSendAndQueue({
     setDraftSelections,
     setDocs,
     setGoalMode,
+    setXagentOpen,
     inputRef,
     steeringId,
     setSteeringId,
@@ -655,6 +719,7 @@ export function useSessionSendAndQueue({
     stillQueued,
     clearLocalDispatchInFlight,
     restoreFailedLocalQueueItem,
+    pauseLocalXAgentQueueItem,
     refreshQueuedSnapshot: () => refreshQueuedSnapshotFor(sessionId),
     refreshQueuedSnapshotFor,
     deleteQueuedItem,
@@ -677,7 +742,9 @@ export function useSessionSendAndQueue({
       return;
     }
     const head = queue?.[0];
-    if (!head || head.synced) return;
+    if (!head || head.synced || head.paused || localDispatchInFlightRef.current) return;
+    const rec = localRetryRef.current.get(head.id);
+    if (rec && Date.now() < rec.nextAt) return;
     dispatchLocalQueued(head);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [busy, connState]);
@@ -691,7 +758,7 @@ export function useSessionSendAndQueue({
       const st = useRemoteStore.getState();
       if (st.connState !== 'ready' || busyNowRef.current || cancelSkipRef.current) return;
       const head = st.queues[sessionId]?.[0];
-      if (!head || head.synced || localDispatchInFlightRef.current) return;
+      if (!head || head.synced || head.paused || localDispatchInFlightRef.current) return;
       const now = Date.now();
       const rec = localRetryRef.current.get(head.id);
       if (rec && now < rec.nextAt) return;
@@ -707,6 +774,25 @@ export function useSessionSendAndQueue({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
+
+  useEffect(() => {
+    if (!canTriggerXAgentNow) return;
+    let unblocked = false;
+    for (const [id, rec] of localRetryRef.current.entries()) {
+      if (!Number.isFinite(rec.nextAt)) {
+        localRetryRef.current.delete(id);
+        unblocked = true;
+      }
+    }
+    if (!unblocked) return;
+    const st = useRemoteStore.getState();
+    if (st.connState !== 'ready' || busyNowRef.current || cancelSkipRef.current) return;
+    const head = st.queues[sessionId]?.[0];
+    if (!head || head.synced || head.paused || localDispatchInFlightRef.current) return;
+    const rec = localRetryRef.current.get(head.id);
+    if (rec && Date.now() < rec.nextAt) return;
+    dispatchRef.current(head);
+  }, [sessionId, canTriggerXAgentNow]);
 
   /** 桌面权威队列补拉：远端操作失败时重新对齐，不靠乐观残留硬撑。 */
   const refreshQueuedSnapshot = useCallback((): Promise<void> => {

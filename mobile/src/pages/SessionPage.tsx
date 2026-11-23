@@ -16,6 +16,7 @@ import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useAnchoredPopup } from '../hooks/useAnchoredPopup';
 import { useDripText } from '../hooks/useDripText';
 import { useMobileXAgentBridge } from '../hooks/useMobileXAgentComposerPresence';
+import { useEngineSettingsCatalog } from '../hooks/useEngineSettingsCatalog';
 import { useTurnCosts } from '../hooks/useTurnCosts';
 import { useLinger } from '../hooks/useLinger';
 import type {
@@ -50,7 +51,12 @@ import { shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { isSessionArchiveBlocked } from '@shared/sessionActivity';
 import { isSwarmSnapshot } from '@shared/swarmRail';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
-import { planModeSupported, type EngineId } from '@shared/types';
+import { normalizeEngineId, planModeSupported, engineLabel, type EngineId } from '@shared/types';
+import { canSessionTriggerXAgent } from '@shared/xagentDispatch';
+import { canMobileSessionTriggerXAgent } from './session/xagentMobileCapability';
+import { xagentModelLabel } from '../components/engineTargetModel';
+import { effortLabel } from '@shared/format';
+import { useXAgentDraftController } from '@shared-ui/hooks/useXAgentDraftController';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { computeWorkflowRailState, resolveVisibleWorkflowRail } from '@shared/workflowRailState';
 import { deriveWorktreeMergeRail, hasDirtyWorktreeEntries } from '@shared/worktreeMergeRail';
@@ -182,6 +188,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const draftSelections = useRemoteStore((s) => s.draftSelections[sessionId]);
   const setDraftSelections = useRemoteStore((s) => s.setDraftSelections);
   const removeDraftSelection = useRemoteStore((s) => s.removeDraftSelection);
+  const [goalMode, setGoalMode] = useState(false);
+  const xagentSpec = useRemoteStore((s) => s.draftXAgent[sessionId]);
+  const setDraftXAgent = useRemoteStore((s) => s.setDraftXAgent);
+  const onXAgentSpecChange = useCallback((next: typeof xagentSpec): void => {
+    if (next) setGoalMode(false);
+    setDraftXAgent(sessionId, next);
+  }, [sessionId, setDraftXAgent]);
   const input = draft;
   const setInput = useCallback((v: string): void => setDraft(sessionId, v), [sessionId, setDraft]);
 
@@ -236,8 +249,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const { clear: clearDraftStorage, restore: restoreDrafts } = useDraftInputActions(sessionId, setInput, setImages, setDraftFiles, setDocs, setDraftSelections);
   const clearDrafts = useCallback((): void => {
     clearDraftStorage();
+    onXAgentSpecChange(undefined);
     collapseExpandedInput();
-  }, [clearDraftStorage, collapseExpandedInput]);
+  }, [clearDraftStorage, collapseExpandedInput, onXAgentSpecChange]);
   const removeDraftImage = useCallback(
     (previewUrl: string): void => {
       haptics.impact('light');
@@ -319,10 +333,36 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const returnFromSession = useSessionSearchReturn(sessionId, effectiveArchivedView);
   const sessionCrons = useMemo(() => crons.filter((c) => c.sessionId === sessionId), [crons, sessionId]);
 
-  const [goalMode, setGoalMode] = useState(false);
+  const [xagentOpen, setXagentOpen] = useState(false);
+  const [xagentFocusEngine, setXagentFocusEngine] = useState<EngineId | undefined>();
   const goalCapable = runtime?.capabilities?.goal ?? engineDefaultsToGoalSupported(session?.engine);
   const goalLiveEdit = runtime?.capabilities?.goalLiveEdit ?? engineSupportsGoalLiveEdit(session?.engine);
   const planCapable = session ? planModeSupported(session.engine as EngineId, session.agentPreset) : false;
+  const sessionEngineId = normalizeEngineId(session?.engine);
+  const canXAgent = canMobileSessionTriggerXAgent(session, settings, effectiveArchivedView);
+  const xagentSessionCapable = canSessionTriggerXAgent({
+    ...session,
+    engine: sessionEngineId,
+    archived: effectiveArchivedView,
+    xagentEnabled: true,
+    hostDispatchVersion: 1,
+  });
+  const xagentCatalog = useEngineSettingsCatalog(xagentOpen || !!xagentSpec);
+  const xagentController = useXAgentDraftController({
+    spec: xagentSpec,
+    onChange: onXAgentSpecChange,
+    engineLabel: (engine) => engineLabel(engine, { short: true }),
+    modelLabel: (target) => xagentModelLabel(target, xagentCatalog, locale, t('xagentFollowDefault'), t('xagentFollowDefault')),
+    effortLabel,
+  });
+  useEffect(() => {
+    setXagentOpen(false);
+  }, [sessionId]);
+  useEffect(() => {
+    if (canXAgent) return;
+    setXagentOpen(false);
+    if (session && settings && !xagentSessionCapable) onXAgentSpecChange(undefined);
+  }, [canXAgent, onXAgentSpecChange, session, settings, xagentSessionCapable]);
 
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
@@ -464,6 +504,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     tailLoadedRef,
     goalMode,
     setGoalMode,
+    setXagentOpen,
     goalCapable,
     goalLiveEdit,
     cancelSkipRef,
@@ -524,7 +565,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           : 'Running';
 
   const hasAttachmentRows = images.length > 0 || fileChips.length > 0 || docs.length > 0 || selectionChips.length > 0;
-  const hasDraft = !!(input.trim() || sttActive || hasAttachmentRows);
+  const hasSendableContent = !!(input.trim() || sttActive || hasAttachmentRows);
+  const hasComposerActivity = hasSendableContent || xagentOpen || xagentController.active;
+  const hasDraft = hasSendableContent;
   const canFlipStop = inFlight && hasDraft && !!(turnBusy && session && (session.status === 'running' || awaiting));
 
   const {
@@ -622,6 +665,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     goalCapable,
     goalMode,
     setGoalMode,
+    setXagentOpen,
     showEnginePicker,
     setShowEnginePicker,
     headerDshPresetId,
@@ -960,7 +1004,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const xagentBridge = useMobileXAgentBridge({
     sessionId,
     text: input,
-    hasDraft,
+    hasDraft: hasComposerActivity,
     paused: effectiveArchivedView || !session,
     runtimeAskCount: runtime?.xagentAskReturnCount,
     defaultReturnMode: settings?.xagent?.defaultReturnMode,
@@ -1269,7 +1313,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           askReturnKey={effectiveArchivedView ? null : xagentBridge.askReturnKey}
           askReturnDispatching={xagentBridge.askReturnDispatching}
           onDispatchAskReturn={xagentBridge.dispatchAskReturn}
-          onCancelHostTask={xagentBridge.cancelHostTask}
           separator={separator}
           onLocate={(msgId) => void handleJumpToTurn(msgId, 'center')}
         />
@@ -1283,6 +1326,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           separator={separator}
           onEdit={(objective) => {
             setInput(objective);
+            onXAgentSpecChange(undefined);
+            setXagentOpen(false);
             if (goalCapable) setGoalMode(true);
             setTimeout(() => {
               const textarea = inputRef.current;
@@ -1671,6 +1716,27 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             removeDraftSelection(sessionId, id);
           }}
           hasAttachmentRows={hasAttachmentRows}
+          xagentCapable={canXAgent}
+          xagentActive={xagentController.active}
+          xagentSummary={xagentController.chips.map((chip) => chip.label).join(' · ') || undefined}
+          xagentChips={xagentController.chips}
+          onOpenXAgent={() => {
+            if (!canXAgent) {
+              showToast(t('xagentUnavailable'));
+              return;
+            }
+            setXagentFocusEngine(undefined);
+            setXagentOpen(true);
+          }}
+          onEditXAgentChip={(chip) => {
+            if (!canXAgent) {
+              showToast(t('xagentUnavailable'));
+              return;
+            }
+            setXagentFocusEngine(chip.engine);
+            setXagentOpen(true);
+          }}
+          onRemoveXAgentChip={(chip) => chip.engine ? xagentController.removeTarget(chip.engine) : xagentController.clear()}
           inputRef={inputRef}
           fileInputRef={fileInputRef}
           engineBtnRef={engineBtnRef}
@@ -1719,7 +1785,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           towerCapable={towerCapable}
           towerActive={towerActive}
           onTogglePlanMode={togglePlanMode}
-          onToggleGoalMode={toggleGoalMode}
+          onToggleGoalMode={(active) => {
+            if (active) setXagentOpen(false);
+            toggleGoalMode(active);
+          }}
           onSetTowerMode={setTowerMode}
           setShowPlanTip={setShowPlanTip}
           setShowGoalTip={setShowGoalTip}
@@ -1842,6 +1911,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         setShowEnginePicker={setShowEnginePicker}
         showEnginePicker={showEnginePicker}
         engines={engines}
+        xagentOpen={xagentOpen}
+        onCloseXAgent={() => setXagentOpen(false)}
+        xagentSpec={xagentSpec}
+        onXAgentSpecChange={onXAgentSpecChange}
+        xagentFocusEngine={xagentFocusEngine}
         dshPresets={dshPresets}
         forkingEngine={forkingEngine}
         engineSwitchPlanning={engineSwitchPlanning}

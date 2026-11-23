@@ -138,6 +138,7 @@ import {
 import { PERSIST_KEY, partializePersistedState, type PersistedState } from './remotePersist';
 import type { DraftFileChip } from '@shared/fileChips';
 import { isSameRaceArtifactSelection } from '@shared/selectionChips';
+import { sanitizeXAgentDispatch, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { RaceArtifactSelection } from '@shared/types';
 import {
   PLAN_DISMISS_KEY,
@@ -319,6 +320,8 @@ export interface RemoteStore extends PersistedState {
    *  气泡后随即 dismiss；纯内存瞬态，不持久化。 */
   consumedQueued: Record<string, RemoteQueueConsumedItem[]>;
   drafts: Record<string, string>;
+  /** 每个会话下一次发送挂载的单次 XAgent 委派草稿（纯内存，不进入 cookieSubset）。 */
+  draftXAgent: Record<string, XAgentDispatchSpec | undefined>;
   /** 输入框未发送图片草稿（按会话记忆，切会话不丢；纯内存，重启不保留）。 */
   draftImages: Record<string, LocalImage[]>;
   /** 输入框未发送非图片附件草稿（按会话记忆；纯内存，重启不保留）。 */
@@ -471,6 +474,7 @@ export interface RemoteStore extends PersistedState {
   /** 移除已桥接/已失效的消费通知（SessionPage 桥接成 pending 气泡后调用）。 */
   dismissConsumedQueued: (sessionId: string, ids: string[]) => void;
   setDraft: (sessionId: string, text: string) => void;
+  setDraftXAgent: (sessionId: string, spec?: XAgentDispatchSpec) => void;
   setDraftImages: (
     sessionId: string,
     images: LocalImage[] | ((prev: LocalImage[]) => LocalImage[]),
@@ -725,6 +729,7 @@ export const useRemoteStore = create<RemoteStore>()(
       queues: {},
       consumedQueued: {},
       drafts: {},
+      draftXAgent: {},
       draftImages: {},
       draftDocs: {},
       draftFiles: {},
@@ -1749,6 +1754,18 @@ export const useRemoteStore = create<RemoteStore>()(
         set({ drafts });
       },
 
+      setDraftXAgent: (sessionId, spec) => {
+        const next = sanitizeXAgentDispatch(spec);
+        if (!next) {
+          if (!(sessionId in get().draftXAgent)) return;
+          const draftXAgent = { ...get().draftXAgent };
+          delete draftXAgent[sessionId];
+          set({ draftXAgent });
+          return;
+        }
+        set({ draftXAgent: { ...get().draftXAgent, [sessionId]: next } });
+      },
+
       setDraftImages: (sessionId, images) => {
         const cur = get().draftImages[sessionId] ?? [];
         const next = typeof images === 'function' ? images(cur) : images;
@@ -1812,6 +1829,24 @@ export const useRemoteStore = create<RemoteStore>()(
       // persist 泛型从「(state: PersistedState)」反推 T，把整个 store 收窄成
       // PersistedState（set/get 只剩 10 个键）。
       partialize: (s: RemoteStore) => partializePersistedState(s),
+      merge: (persisted, current) => {
+        const state = persisted && typeof persisted === 'object' ? persisted as Partial<RemoteStore> : {};
+        const queues = Object.fromEntries(Object.entries(state.queues ?? {}).map(([sessionId, list]) => [
+          sessionId,
+          (Array.isArray(list) ? list : []).map((item) => {
+            const next = { ...item };
+            const spec = sanitizeXAgentDispatch(item.xagentDispatch);
+            if (spec) next.xagentDispatch = spec;
+            else delete next.xagentDispatch;
+            return next;
+          }),
+        ]));
+        const draftXAgent = Object.fromEntries(Object.entries(state.draftXAgent ?? {}).flatMap(([sessionId, raw]) => {
+          const spec = sanitizeXAgentDispatch(raw);
+          return spec ? [[sessionId, spec]] : [];
+        }));
+        return { ...current, ...state, queues, draftXAgent };
+      },
       onRehydrateStorage: () => () => {
         // 水合完成（微任务级）：置位标记并接线（ensureClientWiring 幂等，见模块尾部）。
         useRemoteStore.setState({ hydrated: true });

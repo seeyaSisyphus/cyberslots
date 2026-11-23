@@ -116,8 +116,8 @@ const api: CyberSlotsApi = {
   sessionUndoPreview: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndoPreview, sessionId, messageId),
   sessionMessageExists: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionMessageExists, sessionId, messageId),
   sessionUndo: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndo, sessionId, messageId),
-  sessionSteer: (sessionId, text, attachments, messageId, displayText) =>
-    ipcRenderer.invoke(IPC.sessionSteer, sessionId, text, attachments, messageId, displayText),
+  sessionSteer: (sessionId, text, attachments, messageId, displayText, selections, xagentDispatch) =>
+    ipcRenderer.invoke(IPC.sessionSteer, sessionId, text, attachments, messageId, displayText, selections, xagentDispatch),
   sessionCancelSteer: (sessionId, messageId) =>
     ipcRenderer.invoke(IPC.sessionCancelSteer, sessionId, messageId),
   sessionGoalSet: (sessionId, objective, attachments, userMessageId) => ipcRenderer.invoke(IPC.sessionGoalSet, sessionId, objective, attachments, userMessageId),
@@ -557,6 +557,11 @@ const api: CyberSlotsApi = {
       listener(sessionId, items);
     ipcRenderer.on(IPC.outboxSnapshot, wrapped);
     return () => ipcRenderer.removeListener(IPC.outboxSnapshot, wrapped);
+  },
+  onOutboxDispatchNotice: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, sessionId: string): void => listener(sessionId);
+    ipcRenderer.on(IPC.outboxDispatchNotice, wrapped);
+    return () => ipcRenderer.removeListener(IPC.outboxDispatchNotice, wrapped);
   },
 
   // HTML 代码块预览（cs-preview:// 自定义协议）：发布/释放 + 两个出口。

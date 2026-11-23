@@ -44,6 +44,7 @@ import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import type { SessionAccountRecovery } from '../engineAccountRecovery';
 import type { CommandCausalityTracker } from './commandCausality';
 import { SessionPromptCoordinator, type PromptHost } from './sessionPromptCoordinator';
+import { canSessionTriggerXAgent, isXAgentDispatchUnavailableError } from '@shared/xagentDispatch';
 import { SessionPersistenceCoordinator } from './sessionPersistenceHelpers';
 import { SessionUsageLedgerCoordinator } from './sessionUsageLedgerCoordinator';
 import { SessionUsageRuntimeCoordinator } from './sessionUsageRuntimeCoordinator';
@@ -145,6 +146,7 @@ export interface SessionCoordinatorAssemblyDeps {
   dispatchPermissionRoute: (requestId: string, optionId?: string | string[], note?: string) => boolean;
   singleActiveSessionForEngine: (engine: EngineId) => string | undefined;
   pushOutboxSnapshot: (sessionId: string, items: QueuedMessage[]) => void;
+  pushOutboxDispatchNotice: (sessionId: string) => void;
   require: (sessionId: string) => LiveSession;
   policyOf: (meta: Pick<SessionMeta, 'raceId' | 'sidechat' | 'derivedKind'>) => SessionPolicy;
   isDispatching: (sessionId: string) => boolean;
@@ -165,6 +167,7 @@ export interface SessionCoordinatorAssemblyDeps {
       webDebugCard?: WebDebugCard;
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       displayText?: string;
+      xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
@@ -254,6 +257,7 @@ export interface SessionCoordinatorAssemblyDeps {
   syncContextWindowForModel: (sessionId: string, modelId: string) => void;
   scheduleDeferredRealize: (sessionId: string) => void;
   queueBgNotice: (sessionId: string, name?: string) => void;
+  cancelBgNotice?: (sessionId: string) => void;
   announceGoalDone: (sessionId: string, objective: string, timeUsedSeconds: number) => void;
   flushPendingSteerEcho: (sessionId: string, messageId: string, turnId?: number) => void;
   cancelPendingSteerEcho: (sessionId: string, messageId: string) => void;
@@ -428,7 +432,19 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     cancelSteer: deps.cancelSteer,
     setGoal: deps.setGoal,
     onQueueConsumed: (sessionId, item) => eventRouter.domainEvents.emitOutboxConsumed(sessionId, item),
+    onQueueDispatchError: (sessionId, _item, error) => {
+      if (isXAgentDispatchUnavailableError(error)) deps.pushOutboxDispatchNotice(sessionId);
+    },
+    canDispatchXAgent: (sessionId) => {
+      const meta = state.sessions.get(sessionId)?.meta;
+      return !!meta && canSessionTriggerXAgent({ ...meta, xagentEnabled: deps.settings.get().xagent?.enabled });
+    },
     newId: () => nextId(),
+  });
+  const offSettingsChanged = deps.settings.onChanged((next, before) => {
+    if (before?.xagent?.enabled === false && next.xagent?.enabled !== false) {
+      queueCoordinator.onDispatchCapabilityRestored();
+    }
   });
 
   const steerEcho = new SteerEchoTracker({
@@ -608,6 +624,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     hasActiveDerived: deps.hasActiveDerived,
     hasPendingDerivedContinuation: deps.hasPendingDerivedContinuation,
     queueBgNotice: deps.queueBgNotice,
+    cancelBgNotice: deps.cancelBgNotice,
     announceGoalDone: deps.announceGoalDone,
     flushPendingSteerEcho: deps.flushPendingSteerEcho,
     cancelPendingSteerEcho: deps.cancelPendingSteerEcho,
@@ -674,6 +691,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
   const promptCoordinator = new SessionPromptCoordinator({
     sessions: state.sessions,
     settings: deps.settings,
+    newId: () => nextId(),
     messageStore: deps.messageStore,
     get changes() { return deps.getChanges(); },
     agyRecovery: deps.agyRecovery,
@@ -1013,7 +1031,10 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
   changes.onShadowRecovered = (root) => shadowGuard.clearRefusal(root);
 
   return {
-    offProtocolIssue,
+    offProtocolIssue: () => {
+      offProtocolIssue();
+      offSettingsChanged();
+    },
     turnClock,
     outbox,
     queueCoordinator,

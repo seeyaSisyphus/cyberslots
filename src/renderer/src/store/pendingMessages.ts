@@ -1,4 +1,5 @@
 import type { EngineEvent, EngineEventEnvelope, PromptOrigin, UnifiedMessage } from '@shared/types';
+import { withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import type { ChatState } from './chatStoreTypes';
 import { rlog } from '../log/logger';
 
@@ -158,6 +159,7 @@ export function applySessionDispatchAborted(
         text: target.text,
         attachments: target.attachments,
         selections: target.selections,
+        xagentDispatch: withoutXAgentDispatchId(target.xagentDispatch),
         nonce: Date.now(),
       },
     },

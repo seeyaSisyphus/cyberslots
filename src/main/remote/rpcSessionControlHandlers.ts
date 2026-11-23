@@ -2,6 +2,7 @@
  * rpcSessionControlHandlers — 队列、打断、压缩、预热、分叉、引擎切换与审批控制 RPC。
  */
 import { isAntigravityAccountSlot } from '@shared/antigravity';
+import { isXAgentDispatchUnavailableError } from '@shared/xagentDispatch';
 import { canCompactSession } from '@shared/sessionActivity';
 import { type EngineSwitchPlan, type GoalControlAction, type SessionMeta, type SteerCancelResult, type SwarmBoardView, type SwarmSnapshot, type TowerInboxView, type TowerSnapshot, coerceEngineId } from '@shared/types';
 import { isRemoteVisible, type EngineInfo, type RemoteQueuedItem, type RemoteRemoveQueuedResult, type RemoteSteerQueuedResult, type SidechatOpenResult, type SessionSummary, type SessionRuntimeView } from '@shared/remote';
@@ -16,7 +17,7 @@ import { RemoteError } from './deviceRegistry';
 import { sessionAttachmentLimits } from './attachmentStore';
 import { serializeSelections } from '@shared/selectionChips';
 import { toSafeMeta, toSessionSummary } from './settingsProjection';
-import { SCOPE, type RpcCtx, requireRemoteSession, requireRemoteSessionOrSidechat, requireRemoteSessionOrSidechatAllowArchived, assertNotUndoing, str, MAX_SEND_TEXT_CHARS, MAX_APPROVAL_NOTE_CHARS, optStr, parseHandover, META_FLAG_OPS, type RpcDeps, ingestAttachments, ingestFileAttachments, ingestSelections, wrapAppRpc } from './rpcShared';
+import { SCOPE, type RpcCtx, requireRemoteSession, requireRemoteSessionOrSidechat, requireRemoteSessionOrSidechatAllowArchived, assertNotUndoing, str, MAX_SEND_TEXT_CHARS, MAX_APPROVAL_NOTE_CHARS, optStr, parseHandover, META_FLAG_OPS, type RpcDeps, ingestAttachments, ingestFileAttachments, ingestSelections, ingestXAgentDispatch, wrapAppRpc } from './rpcShared';
 
 export interface RpcSessionControlHost {
   readonly deps: RpcDeps;
@@ -61,6 +62,8 @@ export async function sessionEnqueue(host: RpcSessionControlHost, params: Record
   if (!busy && !sessions.isDispatching(meta.id)) throw new RemoteError(4005, 'not_busy');
   const clientId = params.clientId === undefined ? undefined : str(params.clientId, 'clientId', 64);
   const goal = params.goal === true;
+  const xagentDispatch = ingestXAgentDispatch(params.xagentDispatch, meta, host.deps.settings);
+  if (goal && xagentDispatch) throw new RemoteError(-32602, 'invalid_params: xagentDispatch');
   const attachmentPaths = [
     ...(await ingestAttachments(host.deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
     ...ingestFileAttachments(host.deps, meta, params.fileAttachments),
@@ -73,9 +76,11 @@ export async function sessionEnqueue(host: RpcSessionControlHost, params: Record
       clientId,
       goal,
       ...(selections.length ? { selections } : {}),
+      ...(xagentDispatch ? { xagentDispatch } : {}),
     });
   } catch (err) {
     log.warn(SCOPE, 'session enqueue renderer ack failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
+    if (isXAgentDispatchUnavailableError(err)) throw new RemoteError(4012, 'xagent_dispatch_unavailable');
     throw new RemoteError(-32000, 'desktop_queue_unavailable');
   }
   log.info(SCOPE, 'session enqueued via remote', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length, goal });
@@ -99,6 +104,7 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
       await host.apps.sessionDispatch.steerRemoteQueued(meta.id, id, text);
     } catch (err) {
       log.warn(SCOPE, 'queued steer execution failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
+      if (isXAgentDispatchUnavailableError(err)) throw new RemoteError(4012, 'xagent_dispatch_unavailable');
       throw new RemoteError(-32000, 'desktop_queue_unavailable');
     }
     log.info(SCOPE, 'queued steer forwarded via remote', { sessionId: meta.id, chars: text.length });
@@ -106,18 +112,20 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
   }
   const busy = meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting';
   if (!busy && !sessions.isDispatching(meta.id)) throw new RemoteError(4005, 'not_busy');
+  const xagentDispatch = ingestXAgentDispatch(params.xagentDispatch, meta, host.deps.settings);
   const attachmentPaths = [
     ...(await ingestAttachments(host.deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
     ...ingestFileAttachments(host.deps, meta, params.fileAttachments),
   ];
   const engineText = (selections.length ? serializeSelections(selections) : '') + text;
-  const steered = await host.apps.sessionDispatch.steer({
+  const steered = await wrapAppRpc(() => host.apps.sessionDispatch.steer({
     sessionId: meta.id,
     text: engineText,
     attachments: attachmentPaths.length ? attachmentPaths : undefined,
     messageId: id,
     ...(selections.length ? { displayText: text, selections } : {}),
-  });
+    ...(xagentDispatch ? { xagentDispatch } : {}),
+  }));
   log.info(SCOPE, 'queued steer via remote', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length, steered });
   return { ok: true, steered };
 }
@@ -150,7 +158,11 @@ export async function sessionRemoveQueued(host: RpcSessionControlHost, params: R
     throw new RemoteError(-32000, 'desktop_queue_unavailable');
   }
   log.info(SCOPE, 'queued item removed via remote', { sessionId: meta.id });
-  return existing?.selections?.length ? { ok: true, selections: existing.selections } : { ok: true };
+  return {
+    ok: true,
+    ...(existing?.selections?.length ? { selections: existing.selections } : {}),
+    ...(existing?.xagentDispatch ? { xagentDispatch: existing.xagentDispatch } : {}),
+  };
 }
 
 export async function sessionMoveQueued(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<{ ok: true }> {

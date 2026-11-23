@@ -10,6 +10,7 @@ import type {
   WorktreePendingSummary,
 } from '@shared/ipc';
 import type { SettingsWritePatch } from '@shared/remote';
+import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type {
   AppSettings,
   BrowserPanelState,
@@ -257,7 +258,9 @@ export interface ChatState {
   undoing: Record<string, boolean>;
   /** 回退后待回填输入框的提问（nonce 驱动 Composer 侧 effect）。
    *  goal = 被回退的提问是 goal 发送的：回填时恢复目标模式，重发仍走 setGoal。 */
-  composerDrafts: Record<string, { text: string; attachments?: string[]; selections?: ChatSelection[]; goal?: boolean; nonce: number } | undefined>;
+  composerDrafts: Record<string, { text: string; attachments?: string[]; selections?: ChatSelection[]; goal?: boolean; xagentDispatch?: XAgentDispatchSpec; nonce: number } | undefined>;
+  /** 每个会话下一次发送挂载的单次 XAgent 委派草稿（纯内存）。 */
+  draftXAgent: Record<string, XAgentDispatchSpec | undefined>;
   /**
    * 录制复核「放入输入框」的**追加载荷**（非破坏性）：文本插到当前光标、图片并进
    * 附件行；与 composerDrafts（整体回填，会覆盖现有草稿与胶囊）刻意分开 ——
@@ -621,7 +624,7 @@ export interface ChatState {
    *（切点由主进程按预检同一个函数算）。用户显式选定，同样清决策态。 */
   confirmEngineSwitchKeepProse(): Promise<void>;
   compactSession(): Promise<void>;
-  sendPrompt(text: string, attachments?: string[], selections?: ChatSelection[]): Promise<void>;
+  sendPrompt(text: string, attachments?: string[], selections?: ChatSelection[], xagentDispatch?: XAgentDispatchSpec): Promise<void>;
   sendPromptTo(
     sessionId: string,
     text: string,
@@ -631,6 +634,7 @@ export interface ChatState {
     webDebugCard?: WebDebugCard,
     origin?: PromptOrigin,
     ack?: 'dispatch',
+    xagentDispatch?: XAgentDispatchSpec,
   ): Promise<void>;
   /** 赛马结果汇报：向宿主对话发一条特殊 user 消息（UI 渲染为卡片），
    *  同时把完整赛马结果（最终方案 + 执行结果）发给引擎，使 AI 上下文
@@ -712,8 +716,9 @@ export interface ChatState {
     text: string,
     attachments?: string[],
     selections?: ChatSelection[],
-  ): Promise<'steered' | 'queued' | 'sent'>;
-  enqueue(text: string, attachments?: string[], selections?: ChatSelection[]): void;
+    xagentDispatch?: XAgentDispatchSpec,
+  ): Promise<'steered' | 'queued' | 'sent' | 'blocked'>;
+  enqueue(text: string, attachments?: string[], selections?: ChatSelection[], xagentDispatch?: XAgentDispatchSpec): void;
   /** Enqueue into a specific session（PermissionSheet 补充说明 / 定时任务忙碌插入用）。
    *  extra.source='cron' 时队列项带 ⏰ 定时任务角标。 */
   enqueueTo(
@@ -721,7 +726,7 @@ export interface ChatState {
     text: string,
     attachments?: string[],
     selections?: ChatSelection[],
-    extra?: Partial<Pick<QueuedMessage, 'id' | 'source' | 'cronTaskName' | 'goal'>>,
+    extra?: Partial<Pick<QueuedMessage, 'id' | 'source' | 'cronTaskName' | 'goal' | 'xagentDispatch'>>,
   ): void;
   removeQueued(sessionId: string, id: string): void;
   moveQueued(sessionId: string, from: number, to: number): void;

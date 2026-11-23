@@ -197,6 +197,48 @@
       "exports": ["HighlightText"],
       "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "XAgentDraftRow",
+      "shared": "src/shared-ui/components/XAgentDraftRowView.tsx",
+      "desktop": "src/renderer/src/components/XAgentDraftRow.tsx",
+      "mobile": "mobile/src/components/XAgentDraftRow.tsx",
+      "exports": ["XAgentDraftRowView"],
+      "publicExports": { "XAgentDraftRow": "XAgentDraftRowView" },
+      "adapter": {
+        "desktop": "memo 适配器：注入桌面 EngineIcon 与 platform=desktop",
+        "mobile": "memo 适配器：注入移动 EngineIcon 与 platform=mobile"
+      },
+      "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 260 },
+      "copyRunTokens": 40
+    },
+    {
+      "name": "UserMessageFlagBadge",
+      "shared": "src/shared-ui/components/UserMessageFlagBadgeView.tsx",
+      "desktop": "src/renderer/src/components/UserMessageFlagBadge.tsx",
+      "mobile": "mobile/src/components/UserMessageFlagBadge.tsx",
+      "exports": ["UserMessageFlagBadgeView"],
+      "publicExports": { "UserMessageFlagBadge": "UserMessageFlagBadgeView" },
+      "adapter": {
+        "desktop": "memo 适配器：useT 注入 Goal 标签与 XAgent 委派摘要",
+        "mobile": "memo 适配器：useT 注入 Goal 标签与 XAgent 委派摘要"
+      },
+      "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 260 },
+      "copyRunTokens": 40
+    },
+    {
+      "name": "QueueFlagBadge",
+      "shared": "src/shared-ui/components/QueueFlagBadgeView.tsx",
+      "desktop": "src/renderer/src/components/QueueFlagBadge.tsx",
+      "mobile": "mobile/src/components/QueueFlagBadge.tsx",
+      "exports": ["QueueFlagBadgeView"],
+      "publicExports": { "QueueFlagBadge": "QueueFlagBadgeView" },
+      "adapter": {
+        "desktop": "memo 适配器：sanitizeXAgentDispatch 计算目标数，委托 QueueFlagBadgeView",
+        "mobile": "memo 适配器：移动端纯展示，无 Tip"
+      },
+      "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 260 },
+      "copyRunTokens": 40
     }
   ]
 }

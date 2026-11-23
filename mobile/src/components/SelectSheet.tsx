@@ -39,6 +39,7 @@ export interface SelectSheetProps<T extends string = string> {
   searchPlaceholder?: string;
   emptyText?: string;
   portal?: boolean;
+  dismissable?: boolean;
   /** 列表渲染风格：`model` = 模型目录专用（等宽 provider 组头 + 当前值强调色 ✓），
    *  与对话内「模型 & 思考深度」抽屉**共用** `ModelList`；缺省 = 通用选择器。 */
   listStyle?: 'default' | 'model';
@@ -56,6 +57,7 @@ export function SelectSheet<T extends string = string>({
   searchPlaceholder,
   emptyText,
   portal = true,
+  dismissable,
   listStyle = 'default',
 }: SelectSheetProps<T>): JSX.Element | null {
   const t = useT();
@@ -114,6 +116,7 @@ export function SelectSheet<T extends string = string>({
       onClose={handleClose}
       dock
       portal={portal}
+      dismissable={dismissable}
       cardClassName="bg-bg text-ink max-h-[82vh]"
     >
       {/* 标题栏 */}

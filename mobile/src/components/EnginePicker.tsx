@@ -1,4 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Check } from 'lucide-react';
 import type { EngineId } from '@shared/types';
 import { engineLabel, isKnownEngineId } from '@shared/types';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
@@ -40,6 +41,8 @@ export interface EnginePickerProps {
   /** 整体禁用（如会话切引擎预检 / fork 在途单飞锁期间）。 */
   disabled?: boolean;
   className?: string;
+  selectedIds?: readonly string[];
+  maxSelected?: number;
 }
 
 /**
@@ -57,15 +60,19 @@ export function EnginePicker({
   unavailableMode = 'hide',
   disabled = false,
   className = '',
+  selectedIds,
+  maxSelected,
 }: EnginePickerProps): JSX.Element {
   const t = useT();
+  const multi = selectedIds !== undefined;
   const locale = useI18nStore((s) => s.locale);
   const visibleEngines = useMemo(() => {
     // 旧桌面宿主仍会投影已退役引擎 id（engine.listAvailable）：字形/展示名已同批删除，
     // 留在网格里就是「原始 id + 空白图标」。展示层按在册集合收敛（桌面 useEngineOrder 同口径）。
     const known = engines.filter((e) => isKnownEngineId(e.id));
-    return unavailableMode === 'disable' ? known : known.filter((e) => e.available);
-  }, [engines, unavailableMode]);
+    if (unavailableMode === 'disable') return known;
+    return known.filter((e) => e.available || (multi && selectedIds?.includes(e.id)));
+  }, [engines, multi, selectedIds, unavailableMode]);
   const options = useMemo(
     () =>
       visibleEngines.map((e) => ({
@@ -81,7 +88,7 @@ export function EnginePicker({
   const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
 
   useLayoutEffect(() => {
-    const el = btnRefs.current[engineId];
+    const el = multi ? null : btnRefs.current[engineId];
     if (!el) {
       setPill(null);
       return;
@@ -99,14 +106,14 @@ export function EnginePicker({
     const ro = new ResizeObserver(sync);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [engineId, options]);
+  }, [engineId, multi, options]);
 
   // 锁存最后一次非空的 presets，避免在折叠离场动画期间内容突变成空白（契约 265）。
   const lastPresetsRef = useRef(dshPresets);
   if (dshPresets && dshPresets.length > 0) {
     lastPresetsRef.current = dshPresets;
   }
-  const showDshPreset = engineSupportsAgentPreset(engineId) && !!dshPresets && dshPresets.length > 0;
+  const showDshPreset = !multi && engineSupportsAgentPreset(engineId) && !!dshPresets && dshPresets.length > 0;
   const presetsToRender = showDshPreset ? dshPresets : lastPresetsRef.current;
 
   return (
@@ -122,7 +129,7 @@ export function EnginePicker({
           因此调整 engineOrder（重排引擎）后各列仍然严格对齐；
           若用 flex-wrap，列轴会随上一个按钮的文字宽度漂移，换序即错位。 */}
       <div className="relative grid grid-cols-2 items-center gap-0.5 p-1 min-[360px]:grid-cols-3">
-        {pill && (
+        {!multi && pill && (
           <div
             className="pointer-events-none absolute rounded-xl bg-bg transition-all duration-240 ease-[cubic-bezier(0.32,0.72,0,1)]"
             style={{
@@ -135,14 +142,17 @@ export function EnginePicker({
           />
         )}
         {options.map((o) => {
-          const active = o.id === engineId;
-          const itemDisabled = disabled || o.disabled;
+          const selected = multi && selectedIds?.includes(o.id);
+          const atLimit = multi && !selected && (selectedIds?.length ?? 0) >= (maxSelected ?? Number.POSITIVE_INFINITY);
+          const active = multi ? selected : o.id === engineId;
+          const itemDisabled = disabled || (multi ? !selected && (o.disabled || atLimit) : o.disabled);
           return (
             <button
               key={o.id}
               type="button"
               disabled={itemDisabled}
-              title={o.disabled ? `${o.label}${t('raceNotInstalled')}` : undefined}
+              aria-pressed={multi ? active : undefined}
+              title={o.disabled && !selected ? `${o.label}${t('raceNotInstalled')}` : undefined}
               ref={(el) => {
                 btnRefs.current[o.id] = el;
               }}
@@ -154,7 +164,7 @@ export function EnginePicker({
               className={`relative z-10 flex w-full min-w-0 items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-[12px] font-medium transition ${
                 itemDisabled
                   ? 'cursor-not-allowed text-ink-faint opacity-40'
-                  : `active:scale-[0.98] ${active ? 'text-ink' : 'text-ink-soft'}`
+                  : `active:scale-[0.98] ${active ? 'text-ink' : 'text-ink-soft'} ${multi && active ? 'bg-bg shadow-[0_1px_4px_rgba(0,0,0,.18)]' : ''}`
               }`}
             >
               {/* 定宽图标插槽：字形墨迹已在 EngineIcon 内做光学归一（墨迹最大边铺满视窗）
@@ -163,6 +173,7 @@ export function EnginePicker({
                 <span className="flex h-4 w-4 shrink-0 items-center justify-center">{o.icon}</span>
               )}
               <span className="min-w-0 truncate">{o.label}</span>
+              {multi && active ? <Check size={12} className="shrink-0 text-accent" /> : null}
             </button>
           );
         })}
