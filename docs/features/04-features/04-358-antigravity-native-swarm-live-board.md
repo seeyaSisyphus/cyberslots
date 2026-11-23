@@ -79,6 +79,13 @@
 - **snooze 语义**：关闭签名只含标题 / 结项 / 成员状态 / `headSeq` / `postCount` / 实时在跑数，不含 `readAt`——同一态势保持隐藏，成员增减、新帖上板或整组结项自动重现；`undo` / 引擎或槽位切换时清隐藏记忆。
 - **降级诚实**：`malformed` / `unreadable` 显示对应提示而不是空看板；`killed` / `stopped` 成员即使 `swarmDone` 也不显示绿色「已完成」；中文界面不残留裸 `worker`（角色徽标「协调者 / 守护」）。
 
+### 5.1 协作计划区排版：内部键不上屏 + 长键上限截断（2026-11-23）
+
+- **现场与判据**：用户附手机端截图问「rail 的 plan 那块换行怎么乱了」——`Plan` 区每行左侧被撑成 `t-` / `platform-` / `engines` 三行并横向溢出窄列，三条线程占掉九行，把下方「成员」区提前顶进滚动限高（手机 `max-h-[min(46dvh,400px)]` / 桌面 `max-h-[440px]`）裁切。根因是**显示列按理想样本规划**（功能设计遗漏）：行渲染照测试夹具的 `threads[].id = 'T1'` 规划了「左 id 列 + 右标题」，给 `th.id` 写死 `w-7`（28px）/ `w-8`（32px）且未挂截断，而 `swarm_pane` 规范产出的是 `t-platform-engines` 一类 kebab slug，浏览器按连字符折行，`items-baseline` 又让后两行悬在标题下方。`th.id` 在双端零下游消费（成员名与消息板 `@` 走 roster `name`），原生看板（`hive.js`）也只渲染 `title` 与任务数、`id` 仅作折叠态内部键——渲染它等同于把内部键当人读列（叠加**定宽列 + 缺截断**的纯实现缺陷）。
+- **改法（双端同构）**：`plan.threads` 行只留 `th.title` + 右侧任务数，`id` 退化为 React `key` 与 `data-swarm-plan-thread` 锚点；手机端标题/描述用 `min-w-0 flex-1 break-words`（窄屏自然换行），桌面端保持 `truncate` + `<Tip onlyOverflow={!th.goal}>`（有 `goal` 时 Tip 常显）。`plan.tasks` 回退分支（`threads` 为空时按成员名成列）保留人读的成员名，写死的 `w-7` / `w-8` 换成 `min-w-0 max-w-[120px]`（手机）/ `max-w-[150px]`（桌面）`shrink-0 truncate` + `data-swarm-plan-task`，桌面另补 `<Tip content={taskKey} onlyOverflow>`。
+- **回归锚点**：`mobile/src/components/SwarmPill.test.tsx` / `src/renderer/src/components/SwarmRail.test.tsx` 夹具换真实长 slug（`t-platform-engines` / `opencode-agy-dsh-fixer`），断言行文本不含该 slug、标题与计数在位、`plan.tasks` 键名走 `truncate` 且不再带 `w-7` / `w-8`；契约 655。
+- **验证**：定向 3 文件 / **34 例全绿**（`SwarmPill` 5 / `SwarmRail` 6 / `rails.conformance` 23）；4 个改动文件 `oxlint` 0 告警 0 错误、`ui-guard` U1–U9 全 OK、`npm run typecheck` 四段全绿。按契约 417 **未跑全量**；双端观感与真机会话**待用户实测**。
+
 ## 6. 行为口诀
 
 **「磁盘只读投影、宿主发事件；一个真源两端口径，专属成员去重但仍保活；结项看板不看单帖，多波次必须复位」**。

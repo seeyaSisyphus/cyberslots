@@ -363,9 +363,8 @@ export function SwarmPill({
                             </div>
                           )}
                           {plan.threads.map((th) => (
-                            <div key={th.id} className="flex items-baseline gap-1.5">
-                              <span className="w-7 shrink-0 font-mono text-[10.5px]">{th.id}</span>
-                              <span className="min-w-0 flex-1 truncate" style={{ color: 'var(--ink)' }}>
+                            <div key={th.id} data-swarm-plan-thread={th.id} className="flex items-baseline gap-1.5">
+                              <span className="min-w-0 flex-1 break-words" style={{ color: 'var(--ink)' }}>
                                 {th.title}
                               </span>
                               {th.tasks.length > 0 && (
@@ -374,9 +373,11 @@ export function SwarmPill({
                             </div>
                           ))}
                           {planTasks.map(([taskKey, taskDesc]) => (
-                            <div key={taskKey} className="flex items-baseline gap-1.5">
-                              <span className="w-7 shrink-0 truncate font-mono text-[10.5px]">{taskKey}</span>
-                              <span className="min-w-0 flex-1 truncate" style={{ color: 'var(--ink)' }}>
+                            <div key={taskKey} data-swarm-plan-task={taskKey} className="flex items-baseline gap-1.5">
+                              <span className="min-w-0 max-w-[120px] shrink-0 truncate font-mono text-[10.5px]">
+                                {taskKey}
+                              </span>
+                              <span className="min-w-0 flex-1 break-words" style={{ color: 'var(--ink)' }}>
                                 {taskDesc}
                               </span>
                             </div>

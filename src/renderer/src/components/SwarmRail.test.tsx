@@ -69,7 +69,7 @@ function makeSnapshot(over: Partial<SwarmSnapshot> = {}): SwarmSnapshot {
     plan: {
       goalTitle: '统一魔法贴胶囊',
       goalLine: '双端视觉与交互对齐',
-      threads: [{ id: 'T1', title: '胶囊渲染与灯箱', tasks: ['T1.1', 'T1.2'] }],
+      threads: [{ id: 't-platform-engines', title: '胶囊渲染与灯箱', tasks: ['T1.1', 'T1.2'] }],
     },
     readAt: 1_763_458_920_000,
     ...over,
@@ -164,6 +164,11 @@ describe('SwarmRail (Desktop)', () => {
 
     expect(container.textContent).toContain('协作计划');
     expect(container.textContent).toContain('统一魔法贴胶囊');
+    expect(container.textContent).toContain('胶囊渲染与灯箱');
+    const threadRow = container.querySelector('[data-swarm-plan-thread="t-platform-engines"]');
+    expect(threadRow).not.toBeNull();
+    expect(threadRow?.textContent).not.toContain('t-platform-engines');
+    expect(threadRow?.textContent).toContain('2');
     expect(container.textContent).toContain('成员');
     expect(container.textContent).toContain('worker-ui');
     expect(container.textContent).toContain('守护');
@@ -278,7 +283,7 @@ describe('SwarmRail (Desktop)', () => {
           swarmSnapshot: makeSnapshot({
             plan: {
               goalTitle: 'Plan Tasks Fallback',
-              tasks: { A1: 'Verify desktop fallback card' },
+              tasks: { 'opencode-agy-dsh-fixer': 'Verify desktop fallback card' },
               threads: [],
             },
           }),
@@ -290,8 +295,13 @@ describe('SwarmRail (Desktop)', () => {
     await act(async () => {
       headerBtn.click();
     });
-    expect(container.textContent).toContain('A1');
-    expect(container.textContent).toContain('Verify desktop fallback card');
+    const taskRow = container.querySelector('[data-swarm-plan-task="opencode-agy-dsh-fixer"]');
+    expect(taskRow).not.toBeNull();
+    expect(taskRow?.textContent).toContain('opencode-agy-dsh-fixer');
+    expect(taskRow?.textContent).toContain('Verify desktop fallback card');
+    const taskKeySpan = taskRow?.querySelector('span');
+    expect(taskKeySpan?.className).toContain('truncate');
+    expect(taskKeySpan?.className).not.toContain('w-8');
 
     // m.model 设值时即使在无溢出的 jsdom 环境也能悬停显示 model Tooltip
     const memberSpan = [...container.querySelectorAll('span')].find((el) => el.textContent === 'worker-ui');

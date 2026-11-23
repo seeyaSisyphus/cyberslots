@@ -2908,6 +2908,17 @@
         "src/main/engine/antigravity/antigravityBackgroundCommandTracker.ts",
         "src/main/engine/antigravity/antigravityWorkflow.ts"
       ]
+    },
+    "655": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/SwarmPill.test.tsx",
+        "src/renderer/src/components/SwarmRail.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/SwarmPill.tsx",
+        "src/renderer/src/components/SwarmRail.tsx"
+      ]
     }
   }
 }

@@ -271,10 +271,7 @@ export default function SwarmRail({ sessionId }: { sessionId: string }): JSX.Ele
                     </div>
                   )}
                   {plan.threads.map((th) => (
-                    <div key={th.id} className="flex items-baseline gap-2 py-0.5">
-                      <span className="w-8 shrink-0 font-mono text-[10.5px] leading-[18px] text-ink-faint">
-                        {th.id}
-                      </span>
+                    <div key={th.id} data-swarm-plan-thread={th.id} className="flex items-baseline gap-2 py-0.5">
                       <Tip content={th.goal ? `${th.title} — ${th.goal}` : th.title} onlyOverflow={!th.goal}>
                         <span className="min-w-0 flex-1 truncate text-[11.5px] leading-[18px] text-ink">
                           {th.title}
@@ -288,10 +285,12 @@ export default function SwarmRail({ sessionId }: { sessionId: string }): JSX.Ele
                     </div>
                   ))}
                   {planTasks.map(([taskKey, taskDesc]) => (
-                    <div key={taskKey} className="flex items-baseline gap-2 py-0.5">
-                      <span className="w-8 shrink-0 truncate font-mono text-[10.5px] leading-[18px] text-ink-faint">
-                        {taskKey}
-                      </span>
+                    <div key={taskKey} data-swarm-plan-task={taskKey} className="flex items-baseline gap-2 py-0.5">
+                      <Tip content={taskKey} onlyOverflow>
+                        <span className="min-w-0 max-w-[150px] shrink-0 truncate font-mono text-[10.5px] leading-[18px] text-ink-faint">
+                          {taskKey}
+                        </span>
+                      </Tip>
                       <Tip content={taskDesc} onlyOverflow>
                         <span className="min-w-0 flex-1 truncate text-[11.5px] leading-[18px] text-ink">
                           {taskDesc}

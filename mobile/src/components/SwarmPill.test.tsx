@@ -55,7 +55,7 @@ function makeSnapshot(over: Partial<RemoteSwarmSnapshot> = {}): RemoteSwarmSnaps
     ],
     plan: {
       goalTitle: '统一魔法贴胶囊',
-      threads: [{ id: 'T1', title: '胶囊渲染与灯箱', tasks: ['T1.1', 'T1.2'] }],
+      threads: [{ id: 't-platform-engines', title: '胶囊渲染与灯箱', tasks: ['T1.1', 'T1.2'] }],
     },
     readAt: 1_763_458_920_000,
     ...over,
@@ -132,6 +132,11 @@ describe('SwarmPill (Mobile)', () => {
     });
     expect(onRefresh).toHaveBeenCalledTimes(1);
     expect(host.textContent).toContain('协作计划');
+    expect(host.textContent).toContain('胶囊渲染与灯箱');
+    const threadRow = host.querySelector('[data-swarm-plan-thread="t-platform-engines"]');
+    expect(threadRow).not.toBeNull();
+    expect(threadRow?.textContent).not.toContain('t-platform-engines');
+    expect(threadRow?.textContent).toContain('2');
     expect(host.textContent).toContain('成员');
     expect(host.textContent).toContain('最近消息');
     const rpcInspectBtn = host.querySelector('[data-swarm-inspect="worker-rpc"]');
@@ -266,7 +271,7 @@ describe('SwarmPill (Mobile)', () => {
     const fallbackSnap = makeSnapshot({
       plan: {
         goalTitle: 'Fallback Plan',
-        tasks: { T9: 'Render mobile plan.tasks entry' },
+        tasks: { 'opencode-agy-dsh-fixer': 'Render mobile plan.tasks entry' },
         threads: [],
       },
     });
@@ -299,8 +304,13 @@ describe('SwarmPill (Mobile)', () => {
     await act(async () => {
       rowBtn.click();
     });
-    expect(host.textContent).toContain('T9');
-    expect(host.textContent).toContain('Render mobile plan.tasks entry');
+    const taskRow = host.querySelector('[data-swarm-plan-task="opencode-agy-dsh-fixer"]');
+    expect(taskRow).not.toBeNull();
+    expect(taskRow?.textContent).toContain('opencode-agy-dsh-fixer');
+    expect(taskRow?.textContent).toContain('Render mobile plan.tasks entry');
+    const taskKeySpan = taskRow?.querySelector('span');
+    expect(taskKeySpan?.className).toContain('truncate');
+    expect(taskKeySpan?.className).not.toContain('w-7');
 
     // 打开消息板：首帧展示 BrandSpinner，Sheet 不带 high 遮罩且 dismissable=false（点遮罩不关闭）
     const openBoardBtn = host.querySelector('[data-swarm-open-board="1"]') as HTMLButtonElement;
