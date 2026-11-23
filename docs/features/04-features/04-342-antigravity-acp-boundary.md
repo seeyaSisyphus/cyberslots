@@ -421,7 +421,7 @@
 ### 24.2 改法
 
 - **① 协调器（新增 `src/main/engine/antigravity/antigravityWorkflow.ts`）** —— 持有 ACP `callId` / 转录 `tx_step_N` 别名到 run 的映射；首个 `run_workflow` 帧发单张 `toolKind:'workflow'` 卡。`pending` 只改卡面、不登记后台；批准后的 `in_progress` 才登记共享 `BackgroundLedger`、workflow rail 与看门狗在途账。ACP `completed` 只当派发回执：从未学到 taskId 时经短静默窗按 ACP 结局收口；已有官方任务日志时继续等真实完成证据，不在固定 30s 误杀长 run；绝对静默上界（默认 6h）才按成员实况收口（有在途成员 `failed`，全部 done 则 `completed`）。
-- **② 任务日志解析（新增 `antigravityWorkflowLog.ts`）** —— 逐行全等解析 `- [phase] <title>` 与 `- [agent:self] <role>: <state>[ (<uuid>)][: <result>]`。无 id 的 running 行按 phase + role + 出场次序生成稳定占位 id，UUID 到达后原位替换并保留已补的模型 / 用量；结果-only 快照只更新 phase 标题与结果，**不清空既有成员**；最终 `Logs:` 的 `- [role Result]` 按 phase + role 回填完整正文，未知行只忽略、不猜成员。成员状态映射复用共享 `mapWorkflowAgentState`，生成时长复用共享 `SubagentGenClock`。
+- **② 任务日志解析（新增 `antigravityWorkflowLog.ts`）** —— 逐行全等解析 `- [phase] <title>` 与 `- [agent:<type>] <role>: <state>[ (<uuid>)][: <result>]`（`<type>` 自 2026-11-23 起全类型放行，见 §28；此前只认 `[agent:self]`）。无 id 的 running 行按 phase + role + 出场次序生成稳定占位 id，UUID 到达后原位替换并保留已补的模型 / 用量；结果-only 快照只更新 phase 标题与结果，**不清空既有成员**；最终 `Logs:` 的 `- [role Result]` 按 phase + role 回填完整正文，未知行只忽略、不猜成员。成员状态映射复用共享 `mapWorkflowAgentState`，生成时长复用共享 `SubagentGenClock`。
 - **③ 官方 IO（新增 `antigravityWorkflowIO.ts`）** —— 任务日志只由 `sessionUuid/task-N` 推导，拒绝任意 `file://`、非法 task 形态与跨会话前缀；子会话转录复用既有 `antigravityTranscriptCandidates` / `resolveAntigravityTranscriptFile`；读写结果过 `realDescendantPath` 锚定在对应会话 brain 目录内；按 mtime/size 缓存，大正文不进模块级缓存，`dispose()` 清理。
 - **④ 适配器接线（`AntigravityAdapter.ts`）** —— `upsertTool` 先让协调器认领 `run_workflow`，认领到就不走普通工具解码（避免 ACP callId 与 `tx_step_N` 双卡）；task completion 先让 workflow 认领，未命中再落原后台命令通道；新增 `settlePendingOnTurnEnd()`（回合结束仍 pending 或未起跑的 run 立即 `canceled`，避免空轮询）、`hasActiveWorkflowRuns()`（并入后台挂起判据）与 `workflowMaxStallMs` 选项；取消 / 进程退出 / 看门狗统一走协调器 `cancelAll`，卡、成员、后台账本与 rail 同批收口。
 - **⑤ 转录扫描窗口（`antigravityTranscriptWatch.ts`）** —— `scanTurnWindow` 区分 safeSteps 与尾随 task completion，`onTurnWindowSteps` **只交付 safeSteps**，尾随完成通知留给 `pollOnce` 的正常路径结算；避免只推进游标却丢失 run 绑定，也避免提前把完成通知当终态。
@@ -541,6 +541,29 @@ Swarm 场景下两者叠加即成循环：Worker 429 → 主会话红卡 → `/u
 **关键文件**：`src/main/engine/antigravity/antigravityFailure.ts`、`antigravityAdapterTurnFlow.ts`、`antigravityContinuation.ts`、`scripts/engine-retry-codes.json`。
 
 **行为口诀**：**「gRPC 状态行也是证据；401 只是令牌过期，吊销才叫掉登录」**。
+
+## 28. 2026-11-23：动态工作流成员按 `[agent:<type>]` 全类型解析 + 取消帧即时收口
+
+**背景**：用户附会话截图问「antigravity 的 run workflow 卡怎么显示等待 subagent，是对接出问题了吗」。现场（会话 `59d28f7c`，`agy 1.5.14`，slot-6）：`/run-workflow` 让模型用 `type_name="research"` 扇出 6 路只读核查；官方 `brain/<session>/.system_generated/tasks/task-19.log` 里 6 条 `- [agent:research] Track N: …: running (<uuid>)` 随后逐条转 `error (<uuid>): agent "…" ended without calling finish`，而卡片 `phases[0].agents` 恒为 `[]`、`agentsTotal/Done` 恒 `0/0`，卡片 `in_progress` + 零成员 → `workflowEmptyStateKey('in_progress')` 的 `workflowNoAgents`（「等待子代理…」）。同一会话另有两处同屏症状：`13:50:02` 弹出 `internal:fetchUserInfo` 红框（6 个子代理实际都在跑），以及 `13:56:51` 模型 `manage_task(kill)` 取消后卡片直到整轮结束前仍挂 `in_progress`（主日志每分钟一条 `workflow completion still pending after quiet window`）。
+
+**判据**：**功能设计遗漏** —— §24 的任务日志语法只按 2026-11-21 那次实测样本（成员全是 `[agent:self]`）写死，把引擎 `agent(type_name=…)` 的任意类型（`research` / `image-generator` / 自定义 reviewer）当成未知行；同一个文件对 `Logs:` 汇总行的判据早已是 `startsWith('agent:')`，两处口径分叉。取消侧同理：只规划了「回合结束后的转录完成通知」一条证据通道，未规划「ACP 工具帧本身已带 kill 结果」（活跃回合内转录轮询暂停，通知会被整整推迟到回合收尾）。红框属**纯代码 bug**（状态词子串误匹配 URL 片段），按避坑库登记，不占功能正文。
+
+**实现**：
+
+- **① 语法按形状放行（`antigravityWorkflowLog.ts`）** —— `AGENT_LINE_RE` 从 `^- \[agent:self\] …` 改为 `^- \[agent:[^\]\s](?:[^\]]*[^\]\s])?\] …`（`<type>` 非空且首尾无空白），捕获组序号保持 `label / state / uuid / result` 不变；phase 行、无 id 占位、UUID 原位替换、`- [role Result]` 结果回填与 `Logs:` 汇总行隔离（`parseAntigravityWorkflowCompletionLogs` 复用同一正则）全部沿用 §24 逻辑，只放宽成员类型。`[agent:]` / `[agent:   ]` / `[agent: self]` / `[agent:self ]` 等非法形态仍按未知行忽略，不猜不截断（契约 225）。成员转录、模型与用量随 `childId` 正常采集。
+- **② 取消帧即时收口（`antigravityBackgroundTask.ts` / `antigravityWorkflow.ts` / `AntigravityAdapter.ts`）** —— 新增纯函数 `extractAntigravityManageTaskKill`：只在 `status === 'completed'` 生效，工具身份须与 `manage_task` / `Run manage_task` 全等（`toolName` / `title` / `rawInput.name` 任一），动作由 `Action`（大小写、首尾空白归一）定为 `kill`、无 `Action` 时只认 `Task "<id>" cancel(ed|led).` 精确回执兜底，taskId 须匹配 `<scope>/task-<id>` 形态，且输出含 `error` / `failed` / `not found` / `invalid` 的失败回执（含 `could not be cancelled` 一类否定取消词）一律放行。命中后 `AntigravityWorkflowCoordinator.onTaskCancelled(taskId)`：`clearRunTimers` → `refreshTaskLog` 补读一次任务日志与子转录 → `settleRun(run, 'canceled', { expectContinuation: false, broadcast: true })`（卡 / 成员 / rail / 后台账本同批收口；取消结算走 `revokeBg` 只减 `alive`，见 [04-256 §15](04-256-engine-background-task-ux-parity.md)）→ 退休台账记下 taskId，迟到的转录取消通知按幂等吞掉。`AntigravityAdapter.upsertTool` 在 `!suppression.postCancel` 内接线（只调一次 `acpToolOutputText`），workflow 未命中且台账有该 task 才回落 `bgCommands.settle(canceled)`，`manage_task` 自身卡保持 `completed`。取消不改写为 `terminated`、不排队接续公告的消费端语义见 [04-256 §15](04-256-engine-background-task-ux-parity.md)。
+- **③ 红框误判（纯 bug，`antigravityFailure.ts`）** —— 日志行过滤先按 `agent executor error` / `failed to construct executor` / `generating and executing` 认执行器行，`errorreport.go` 行再排除后台辅助 RPC（`fetchUserInfo` / `recordTrajectoryAnalytics` / `ListExperiments` / `FetchConfig`）；gRPC 状态词匹配加前置 `\b` 并去掉 `/i`，`v1internal:fetchUserInfo` 里的 `internal` 不再被当成 `INTERNAL`。根因与修法登记为避坑库 `BP-ENG-030`。
+
+**验证**：
+
+- 定向 7 文件 / **169 例全绿**：`antigravityWorkflowLog.test.ts` 12、`antigravityWorkflow.test.ts` 21、`antigravityWorkflowIO.test.ts` 8、`antigravityBackgroundTask.test.ts` 22、`antigravityBackgroundCommandTracker.test.ts` 3、`AntigravityAdapter.test.ts` 62、`AntigravityAdapter.continuation.test.ts` 41；`antigravityFailure.test.ts` 另 **18 例全绿**（收尾复跑该两文件 31 例全绿）。按当前 HEAD（后续会话补入取消 `revoke` / 401 分层用例）复跑同 7 文件 **172 例全绿**。新增用例均先在旧实现上验证会红（`[agent:research]` 全类型、失败回执不误杀、Turn 2 活跃期内卡与 rail 即时 `canceled`）。
+- **真实日志回放**：slot-6 `task-19.log` 解出 1 phase / **6 个 `research` 成员**（各带真实 UUID，状态 `failed`）；`acp-server` 日志 23 条 `errorreport` 中 5 条 `fetchUserInfo` 全部返回 `undefined`，仅 2 条真执行器 401 命中。
+- 本次 5 个源文件 `oxlint` **0 warning / 0 error**，`node scripts/check-deps.mjs` OK（0 违规 / 0 环），`npm run typecheck:node` 收尾复跑全绿。按契约 417 **未跑全量**。
+- **待用户实测**：① 用 `type_name="research"`（或任意自定义类型）跑 `/run-workflow` → 卡片立即出成员数与逐成员进度，不再 `0/0` + 「等待子代理…」；② 活跃回合中让模型 `manage_task(kill)` 取消该 run → 卡片与 rail 在工具帧完成瞬间收口为已取消，无需等整轮结束。
+
+**关键文件**：`src/main/engine/antigravity/antigravityWorkflowLog.ts`、`antigravityBackgroundTask.ts`、`antigravityWorkflow.ts`、`AntigravityAdapter.ts`、`antigravityFailure.ts` 及各自测试。
+
+**行为口诀**：**「成员类型按语法放行，别按样本写死；取消证据在工具帧，别等整轮转录」**。
 
 ## 行为口诀
 

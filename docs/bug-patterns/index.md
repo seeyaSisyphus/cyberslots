@@ -65,6 +65,7 @@
 | BP-UI-016 | 重置类 effect 挂载首帧即执行，清空刚初始化的收帧锚点/抽屉缓存 | 2 | ui | 重置只在 prev 键真变化时执行；锚点/缓存按当前集合回收，补「首帧不重置」与「重挂后重新起锚」用例 | ✅ 单测锚点（BackgroundRailPill / CronRail） | 2026-11-21 |
 | BP-UI-017 | 离场动画窗口内不复核最新签名/禁用态，Toast 与落库不一致、撤销串批次 | 5 | ui | 统一离场状态机：到点复核状态、Promise 必结算、撤销锁在落库后才更新；Toast 只在落库成功后弹 | ✅ 单测锚点（useRailDismiss 27 例） | 2026-11-21 |
 | BP-ENG-029 | MCP 监听已建立但 endpoint 写失败仍标就绪，后续调用永远打旧端口 | 2 | engine | 资源初始化全成功后才发布就绪；失败关闭监听并清状态，补旧端口重试锚点 | ✅ 单测锚点（mcpLoopback endpoint 写失败） | 2026-11-22 |
+| BP-ENG-030 | 日志正则按子串嗅状态词，URL 里的 `v1internal` 被当 INTERNAL 凭空打红卡 | 1 | engine | 状态词前置 `\b` 且大小写敏感；只认执行器行，`fetchUserInfo` / `ListExperiments` 等后台 RPC 噪音排除 | ✅ 单测锚点（`antigravityFailure.test.ts`） | 2026-11-23 |
 
 ## 归档
 
