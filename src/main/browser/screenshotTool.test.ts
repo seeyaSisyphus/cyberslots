@@ -254,7 +254,8 @@ describe("screenshotTool — execution", () => {
     const host: TakeScreenshotHost = {
       cdpSession: async () => cdp,
       captureJpeg: vi.fn(async () => {
-        ref.lastScreenshotSurface = "offscreen";
+        ref.lastScreenshotSurface = "page";
+        ref.lastScreenshotProvenance = "cdp-surface";
         return "jpeg-b64";
       }),
       captureImage: vi.fn(async () => ({
@@ -262,7 +263,8 @@ describe("screenshotTool — execution", () => {
         base64: "cG5n",
         format: "png" as const,
         mimeType: "image/png",
-        surface: "offscreen" as const,
+        surface: "page" as const,
+        provenance: "cdp-surface" as const,
       })),
       isCurrent: () => true,
       maxInlineChars: 1000,
@@ -271,8 +273,26 @@ describe("screenshotTool — execution", () => {
     const okShot = await runTakeScreenshotTool(host, ref, page, {});
     expect(okShot.isError).toBeUndefined();
     const noteText = okShot.content[1]?.type === "text" ? okShot.content[1].text : "";
-    expect(noteText).toContain("surface=offscreen");
+    expect(noteText).toContain("surface=page");
+    expect(noteText).toContain("provenance=cdp-surface");
     expect(noteText).toContain("targetId=target-vue-spa");
+
+    // NO_SURFACE hint 不再误导传 captureBeyondViewport=true，并提示勿强传 fromSurface=false
+    const noSurfaceHost: TakeScreenshotHost = {
+      ...host,
+      captureJpeg: vi.fn(async () => {
+        throw new Error("NO_SURFACE: renderer unavailable");
+      }),
+    };
+    const noSurfRes = await runTakeScreenshotTool(noSurfaceHost, ref, page, {});
+    expect(noSurfRes.isError).toBe(true);
+    const noSurfJson = JSON.parse(noSurfRes.content[0]?.type === "text" ? noSurfRes.content[0].text : "{}") as {
+      errorCode: string;
+      hint?: string;
+    };
+    expect(noSurfJson.errorCode).toBe("NO_SURFACE");
+    expect(noSurfJson.hint).toContain("fromSurface=false");
+    expect(noSurfJson.hint).not.toContain("captureBeyondViewport=true");
 
     const zeroRect = await runTakeScreenshotTool(host, ref, page, { uid, format: "png" });
     expect(zeroRect.isError).toBe(true);

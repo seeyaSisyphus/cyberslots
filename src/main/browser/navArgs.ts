@@ -79,6 +79,9 @@ export function validateReloadArgs(args: Record<string, unknown>): string | unde
   if (args.ignoreCache !== undefined && typeof args.ignoreCache !== "boolean") {
     return "reload 的 ignoreCache 需要布尔值";
   }
+  if (args.initScript !== undefined && (typeof args.initScript !== "string" || !args.initScript.trim())) {
+    return "reload 的 initScript 需要非空字符串";
+  }
   return validateWaitUntil("reload", args.waitUntil);
 }
 

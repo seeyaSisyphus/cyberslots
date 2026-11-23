@@ -803,6 +803,10 @@ async function runBrowserToolBodyDispatch(
         dialogOpts,
       );
       const ignoreCache = args.ignoreCache === true;
+      const initScript =
+        typeof args.initScript === "string" && args.initScript.trim()
+          ? args.initScript
+          : undefined;
       await h.scoped(
         sessionId,
         ref,
@@ -813,7 +817,7 @@ async function runBrowserToolBodyDispatch(
             (r, p) => h.cdpSession(r, p),
             ref,
             page,
-            { ignoreCache },
+            { ignoreCache, ...(initScript ? { initScript } : {}) },
             () => reloadResolvingLostLifecycle(page, timeout, waitUntil ?? "domcontentloaded"),
           ),
         { skipWait: () => true },
@@ -897,6 +901,9 @@ async function runBrowserToolBodyDispatch(
           ...(builtinMeta
             ? {
                 visible:
+                  (isBuiltinHost(h.host)
+                    ? h.host.agentListTabs?.(sessionId)?.find((t) => t.tabId === builtinMeta.tabId)?.visible
+                    : undefined) ??
                   builtinMeta.visible ??
                   (builtinMeta.active && isBuiltinHost(h.host) && h.host.agentViewReady(sessionId)),
               }

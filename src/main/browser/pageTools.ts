@@ -353,11 +353,11 @@ async function runBuiltinListPages(
         ready: t.frozen ? false : live !== undefined,
         ...(t.frozen ? { frozen: true } : {}),
         evidenceScope: isVisible ? "visible-page" : "agent-virtual-viewport",
-        ...(!isVisible
+          ...(!isVisible
           ? {
               interactionNote: t.active
-                ? "当前活动标签页（内置浏览器面板未展开或窗口最小化）：visible=false；布局与截图自动走离屏虚拟视口（surface=offscreen），无需展开面板即可捕获真实页面图像。"
-                : "后台 agent 页：visible=false（非用户当前活动页）；布局与截图自动走离屏虚拟视口（surface=offscreen），document.visibilityState 需以 env 实测为准。",
+                ? "当前活动标签页（内置浏览器面板未展开或窗口最小化）：visible=false；布局与截图自动走后台虚拟视口（fromSurface=true，surface=page），无需展开面板即可捕获真实页面图像。"
+                : "后台 agent 页：visible=false（非用户当前活动页）；布局与截图自动走后台虚拟视口（fromSurface=true，surface=page），document.visibilityState 需以 env 实测为准。",
             }
           : {}),
       };
@@ -686,8 +686,11 @@ async function runBuiltinNewPage(
     delete ref.emulation.viewport;
   }
   let fgActivated = false;
+  let fgVisible = false;
   if (args.foreground === true) {
-    fgActivated = host.host.agentActivateTab?.(sessionId, created.tabId)?.ok === true;
+    const fgRes = host.host.agentActivateTab?.(sessionId, created.tabId);
+    fgActivated = fgRes?.ok === true;
+    fgVisible = fgRes?.visible === true;
   }
   if (html && host.getPageCdp) {
     if (!guard.alive(ref)) {
@@ -744,11 +747,17 @@ async function runBuiltinNewPage(
     return staleResult();
   }
   const pageId = host.ledger.idOf(page) ?? "";
+  const fgNote =
+    args.foreground === true && fgActivated && !fgVisible
+      ? "（已切换为活动标签页，但内置浏览器面板未展开，当前 visible=false，截图将走后台虚拟视口）"
+      : "";
   return textResult(
     truncate(
       `已新建${args.foreground === true && fgActivated ? "前台" : "后台"} agent 标签页 pageId=${pageId}（${page.url()}）`,
       BUDGET.confirmMaxChars,
-    ) + mockNote,
+    ) +
+      fgNote +
+      mockNote,
   );
 }
 
@@ -790,7 +799,7 @@ export async function runShowPage(
       url: page.url(),
       ...(activated?.ok && !isVisible
         ? {
-            note: "已切换为当前活动页签，但内置浏览器面板当前未展开（visible=false）；take_screenshot 将自动走离屏虚拟视口（surface=offscreen）采集目标页面图像。",
+            note: "已切换为当前活动页签，但内置浏览器面板当前未展开（visible=false）；take_screenshot 将自动走后台虚拟视口（fromSurface=true，surface=page）采集目标页面图像。",
           }
         : {}),
     };

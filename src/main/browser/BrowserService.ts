@@ -472,6 +472,7 @@ export class BrowserService {
         {
           resolvePage: async () => this.sessionPage(sessionId, ref, "reuse"),
           getMeta: () => ({ title: ref.pageTitle, url: redactUrlForMeta(ref.pageUrl) }),
+          origin: ref.origin,
           overlay: {
             origin: ref.origin,
             uidBox: (page, uid) => this.rectByUid(ref, page, uid),
@@ -1585,7 +1586,7 @@ export class BrowserService {
         this.resolveProbePage(sessionId, toolName, args),
       requestApproval: (sessionId, def, args, reason, memKey) =>
         this.requestApproval(sessionId, def, args, reason, memKey),
-      deniedByApproval: (summary) => this.deniedByApproval(summary),
+      deniedByApproval: (summary, hint) => this.deniedByApproval(summary, hint),
       recordAction: (def, summary, ms, ok, error, sessionId) =>
         this.recordAction(def, summary, ms, ok, error, sessionId),
       run: (
@@ -2501,8 +2502,8 @@ export class BrowserService {
     return approved;
   }
   /** 审批未通过出口（断连/拒绝文案见 approvalText.ts）。 */
-  private deniedByApproval(summary: string): { error: string; result: ToolResult } {
-    const d = approvalDenial(summary, !!this.pwBrowser?.isConnected());
+  private deniedByApproval(summary: string, hint?: string): { error: string; result: ToolResult } {
+    const d = approvalDenial(summary, !!this.pwBrowser?.isConnected(), hint);
     return { error: d.error, result: textResult(d.text, true) };
   }
 

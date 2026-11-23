@@ -422,7 +422,7 @@ describe("BrowserScreencast × ActionOverlay 生命周期", () => {
     expect(h.frames.length).toBe(0);
   });
 
-  it("cast 帧事件：onFrame 发图并 ack 同一 sessionId", async () => {
+  it("cast 帧事件：onFrame 发图带 captureSource='cast' 并 ack 同一 sessionId；builtin poll 模式走 fromSurface=true", async () => {
     const h = makeCast();
     await h.cast.start();
     h.cdp.emit("Page.screencastFrame", {
@@ -432,9 +432,49 @@ describe("BrowserScreencast × ActionOverlay 生命周期", () => {
     });
 
     expect(h.frames).toHaveLength(1);
-    expect(h.frames[0]).toMatchObject({ data: "aGVsbG8=", deviceWidth: 320, deviceHeight: 200 });
+    expect(h.frames[0]).toMatchObject({
+      data: "aGVsbG8=",
+      deviceWidth: 320,
+      deviceHeight: 200,
+      captureSource: "cast",
+    });
     expect(h.sent).toContain("Page.screencastFrameAck");
     await h.cast.stop();
+
+    // origin="builtin" 的 poll 模式必须走 fromSurface:true（Windows 防误抓宿主窗口）；非 builtin 维持 false
+    vi.useFakeTimers();
+    for (const [origin, expectedFromSurface] of [["builtin", true], ["browser", false]] as const) {
+      const page = new FakePage(`poll-${origin}`, { url: "https://cast.example/", evaluate: async () => true });
+      const shotParams: unknown[] = [];
+      const base = fakeCdpSession(page);
+      const cdp = {
+        send: async (method: string, params?: unknown) => {
+          if (method === "Page.startScreencast") throw new Error("start rejected");
+          if (method === "Page.captureScreenshot") shotParams.push(params);
+          return base.send(method, params);
+        },
+        detach: () => base.detach(),
+        on: (ev: string, cb: (...a: Any[]) => void) => base.on(ev, cb),
+        off: (ev: string, cb: (...a: Any[]) => void) => base.off(ev, cb),
+      };
+      page.ctx = { newCDPSession: () => cdp };
+      const frames: ScreencastFrameOut[] = [];
+      const cast = new BrowserScreencast(
+        {
+          resolvePage: async () => asPage(page),
+          getMeta: () => ({ title: "t", url: "https://cast.example/" }),
+          origin,
+        },
+        { ...PROFILE },
+        (f) => frames.push(f),
+        () => undefined,
+      );
+      await cast.start();
+      await vi.waitFor(() => expect(frames.length).toBeGreaterThanOrEqual(1));
+      expect(shotParams[0]).toMatchObject({ fromSurface: expectedFromSurface });
+      expect(frames[0]?.captureSource).toBe("poll");
+      await cast.stop();
+    }
   });
 
   it("poll 连续失败降频后，恢复成功立即回到正常 interval", async () => {

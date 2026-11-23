@@ -104,7 +104,7 @@
 
 ### 6.2 截图 provenance 与视口诊断
 
-- **目标页截图（`src/main/browser/screenshot.ts`、`src/main/webbrowser/webAgentBridgeHost.ts`、`builtinCdpBridge.ts`）**：静态截图与录制裁图不再回退 `webContents.capturePage`，统一走目标页 CDP；显式 `fromSurface` 在可见页原样透传，builtin 隐藏/`0×0` 页只允许 `false`、显式 `true` 直接 `NO_SURFACE`（见 §7.1），回执标明实际 `page` / `offscreen`，默认 `page.screenshot` 无法确认来源时标 `unknown`。
+- **目标页截图（`src/main/browser/screenshot.ts`、`src/main/webbrowser/webAgentBridgeHost.ts`、`builtinCdpBridge.ts`）**：静态截图与录制裁图不再回退 `webContents.capturePage`，统一走目标页 CDP；显式 `fromSurface` 在可见页原样透传，回执标明实际 `page` / `offscreen`，默认 `page.screenshot` 无法确认来源时标 `unknown`。**（2026-11-23 纠偏）** 本节原文「builtin 隐藏/`0×0` 页只允许 `false`、显式 `true` 直接 `NO_SURFACE`」是**反向假设**：真机像素探针证明 Windows 上文 Electron 里 `fromSurface:false` 才是回读宿主窗口、`true` 才是目标页合成面（Linux/静止页 `true` 需配一次 `webContents.invalidate()`），现行为见 §7.1 与契约 605。
 - **文档一致性**：截图开始/结束 URL 变化立即抛 `SCREENSHOT_DOCUMENT_CHANGED`，不落盘、不写截图缓存；回执带脱敏 URL、`capturedAt`、`envProbeTiming=after` 与有界 `env`。
 - **`clip` 兜底**：真实 Electron 实测 offscreen CDP 会忽略 `clip` 返回整帧；宿主按请求 `clip × scale` 计算期望尺寸，PNG/JPEG 尺寸不符时用 `nativeImage.crop` 本地裁剪，越界或 WebP 无法回退时明确报 `INVALID_CLIP`，绝不把整帧冒充裁剪证据。
 - **虚拟视口（`pageEnvironment.ts` / `browserToolRunner.ts` / `webAgentBridgeHost.ts`）**：agent tab 在首个交互与截图前补 1280×800 虚拟视口；普通用户 tab 不被静默仿真；可见 agent tab 不再被每次工具分发的默认视口重置 `set_viewport` preset。工具失败统一附 `pageVisible / innerWidth / innerHeight / zeroViewport / readyState`；`wait_for(visible)` 在 0×0 下返回 `ok:false + degraded:zero-viewport`，不再伪报成功。
@@ -126,7 +126,7 @@
 - **定向回归**：`npx vitest run src/main/browser src/main/webbrowser` → **83 文件 / 1385 例全部通过**；`npm run typecheck`（node/web/mobile/tests + 全链门禁）、`oxlint --type-aware`（187 文件 0 error）、`check-deps` / `arch-budget` / `hooks-guard` / `check-reuse` / `verify:artifacts` 全部通过。按契约 417 **未跑全量**。
 - **变异自检**：临时恢复 `hold+times` 回退真网、same-document 推进代次、允许基线覆盖三处旧行为，对应用例均先变红；恢复实现后转绿。
 - **真实 Chrome**：DOM 探针输出 2728 字符合法 JSON、省略 27 个元素并保留 5 条可见错误；smooth scroll 实际到 `top=600`；`hold+times=1` 返回 Mock；sequence 第二请求不提前释放 loading；真实 PNG 检出 949 个差异像素；3000×3000 图在分配位图前被拒绝。
-- **真实 Electron 内置后台页**：完整经过 `BuiltinCdpBridge → Playwright → BrowserScreenshot(clip)`；`fromSurface:true` 明确 `NO_SURFACE`，默认路径回退 `offscreen`，最终 200×150 图像中心 BGRA 为 `[0,0,255,255]`，确认来自纯红目标页而非宿主桌面；页面虚拟视口 1280×800。
+- **真实 Electron 内置后台页（2026-11-23 纠偏）**：完整经过 `BuiltinCdpBridge → Playwright → BrowserScreenshot(clip)`；现行口径为 `fromSurface:true`（配 20ms `invalidate`）取目标页、显式 `false` fail-closed，最终 200×150 图像中心 BGRA 为目标页纯色、虚拟视口 1280×800。原文「`fromSurface:true` 明确 `NO_SURFACE`、默认回退 `offscreen`」是反向假设，仅作历史记录保留。
 - **待用户实测**：公司 Vue3 + Element Plus 项目 12 页、30+ 场景需重新走查，重点覆盖原始错误截图、SPA 路由切换、跨导航旧报错、视觉基线、挂起 loading 与内层滚动。
 
 ---
@@ -139,8 +139,8 @@
 
 - **`isTabVisible` 单一判据（`src/main/webbrowser/webAgentBridgeHost.ts`）**：只有「活动 tab + 宿主窗未销毁/未最小化/未隐藏 + 无弹窗遮罩 + 物理 bounds 非零」才算可见；`agentListTargets` / `agentListTabs` 直接投影该值，`list_pages` 的 `visible` / `evidenceScope` 与 `show_page` 的 `visible` 同源，不再用 `activeTabId` 冒充可见。
 - **zero-mount 保活（`src/main/webbrowser/WebBrowserService.ts`）**：切页时 `owner === 'agent'` 的视图不再 `removeChildView`，而是移到 `OFF` 矩形保持挂载并关闭后台节流；彻底摘除视图会让离屏 CDP 也失去渲染表面（实测 `NO_SURFACE`）。
-- **隐藏页只许离屏（`webAgentBridgeHost.ts`）**：`agentCaptureJpeg` 对不可见/`0×0` 页只尝试 `fromSurface:false`；显式 `fromSurface:true` 直接报 `NO_SURFACE`（Windows DirectComposition 下会回读宿主 `BrowserWindow` 根合成面，即聊天窗口）。缺失挂载时自动补 zero-mount。
-- **builtin 截图统一 CDP（`src/main/browser/screenshot.ts`）**：`ref.origin === "builtin"` 强制走目标页 CDP，回执 `surface=offscreen|page`；`page.screenshot` 退路只保留在非 builtin 且来源不可确认（`unknown`）。`take_screenshot` 回执新增 `targetId=<id>` 供核对归属。
+- **隐藏页只许目标页合成面（`webAgentBridgeHost.ts`，2026-11-23 纠偏）**：`agentCaptureJpeg` 对不可见/`0×0` 页只尝试 `fromSurface:true`（截图发出后 20ms 补一次 `webContents.invalidate()` 触发合成器提交），显式 `fromSurface:false` 直接 fail-closed 报 `NO_SURFACE`；缺失挂载时自动补 zero-mount（含「活动 tab 视图已丢失」）。原文「隐藏页只尝试 `fromSurface:false`、显式 `true` 报 `NO_SURFACE`」已被真机像素探针推翻（Windows 下 `false` 回读的正是宿主聊天窗口），详见 [04-40-builtin-browser-panel.md](04-40-builtin-browser-panel.md) 的 2026-11-23 小节。
+- **builtin 截图统一 CDP（`src/main/browser/screenshot.ts`）**：`ref.origin === "builtin"` 强制走目标页 CDP 且不回退 `fromSurface:false`，回执 `surface=page|offscreen` 与 `provenance=cdp-surface|cdp-offscreen|playwright-page`（后者与 `requestedFromSurface` 配套，2026-11-23 新增）；`page.screenshot` 退路只保留在非 builtin 且来源不可确认（`unknown`）。`take_screenshot` 回执新增 `targetId=<id>` 供核对归属。
 - **元素裁剪鲁棒（`src/main/browser/screenshotTool.ts`）**：`resolveUidElementClip` 支持 `Text` 节点（`Range` 测量）、同源 `iframe` 偏移累加、`display:contents` 与 open `shadowRoot` 子树联合外接矩形；`0×0` 时返回标签名、`display` 与视口尺寸；仍未命中则报 `INVALID_CLIP` 带节点与视口原因，不再只给「无法读取元素矩形」。
 - **裁剪图坐标映射（`pageRef.ts` / `screenshot.ts` / `browserDomTools.ts`）**：新增独立 `shotClipMap`（`originX/originY/shotW/shotH/cssW/cssH`，整页时附 `beyondViewport`/`scrollX`/`scrollY`）。整页 `shotScale` 仍按原不变量清空，但裁剪/元素/整页截图后默认 `space:"shot"` 的 `click_at`/`hover` 自动按裁剪原点反算；`take_screenshot` 提示文案随 `shotClipMap` 有无切换。
 
@@ -167,11 +167,11 @@
 ### 7.5 幂等与验证
 
 - **跨回合 `close_page`（`pageTools.ts`）**：本会话因「回合结束，agent 标签页已回收」失效的 `pageId` 返回 `{closed:true,alreadyClosed:true,reason,message}`；组重建/跨代陈旧 id 仍报 `已失效`。
-- **回归锚点**：新增 `src/main/browser/bvtFeedbackRegressions.test.ts` 4 例（#3/#4/#5/#6/#7/#9/#10/#11/#14/#15）；`screenshot.test.ts`（surface/`shotClipMap`）、`screenshotTool.test.ts`（`targetId`/元素诊断）、`screencastTool.test.ts`（frames/png）、`mockTools.test.ts`（`bodyPath`/`scopeNote`/`waitForHit`）、`networkTool.test.ts`（单文档默认 + 失效 Mock 告警）、`webAgentBridgeHost.test.ts`（隐藏页 `fromSurface:false`、zero-mount、真实 `visible`）同步扩充。
+- **回归锚点**：新增 `src/main/browser/bvtFeedbackRegressions.test.ts` 4 例（#3/#4/#5/#6/#7/#9/#10/#11/#14/#15）；`screenshot.test.ts`（surface/`shotClipMap`）、`screenshotTool.test.ts`（`targetId`/元素诊断）、`screencastTool.test.ts`（frames/png）、`mockTools.test.ts`（`bodyPath`/`scopeNote`/`waitForHit`）、`networkTool.test.ts`（单文档默认 + 失效 Mock 告警）、`webAgentBridgeHost.test.ts`（隐藏页 `fromSurface:true`、显式 `false` 报 `NO_SURFACE`、zero-mount、真实 `visible`）同步扩充。
 - **结果**：定向 `npx vitest run src/main/browser src/main/webbrowser` → **84 文件 / 1395 例全绿**（终态复跑 11 文件 / 325 例）；`npm run typecheck`（node/web/mobile/tests + 全链静态门禁）、`oxlint` 定向 0 error、`verify:artifacts`、`scope:check` 均通过；按契约 417 **未跑全量**。
-- **真实 Electron 探针**：纯红宿主窗 + 绿色 zero-mount 目标页（`x:-10000,y:-10000,0×0`）下，`fromSurface:false` 中心像素为纯目标页色；`fromSurface:true` 在 `0×0` 上超时/回读宿主；`removeChildView` 后两档均失败 → 对应「隐藏只离屏 + zero-mount 保活」。
-- **规范沉淀**：`docs/agents/browser-computer.md` 新增契约 605（隐藏页截图与真实可见性口径），绑定 `webAgentBridgeHost.test.ts` / `bvtFeedbackRegressions.test.ts` / `screenshot.test.ts`。
-- **待用户实测**：Windows 10 真机收起内置浏览器面板后 `new_page` 再 `take_screenshot`，应为目标页且回执 `surface=offscreen targetId=…`；`mock_route({ delayMs: 8000 })` + `reload({ waitUntil:'commit' })` 应立即采到骨架态；`navigate_page({ html })` 应命中静态 harness 而非 SPA 404；`.app-main` 内层滚动应回 `target:"inner-container", moved:true`。
+- **真实 Electron 探针（2026-11-23 纠偏）**：纯红宿主窗 + 绿色 zero-mount 目标页（`0×0` 与 `x:-10000,y:-10000` 两种挂载）下，`fromSurface:true`（配 20ms `invalidate`）中心像素为纯目标页色且尺寸等于仿真视口，`fromSurface:false` 在 Windows 上文 Electron 返回宿主窗口；`removeChildView` 后两档均失败 → 对应「隐藏页只认目标页合成面 + zero-mount 保活」。探针脚本：`scripts/verify-wcv-capture.mjs`（共 8 组，含移动视口 / 滚动 / 最小化 / screencast / 摘除）。原文「`fromSurface:false` 取目标页、`true` 超时/回读宿主」的当年结论已标为反向，不复用。
+- **规范沉淀**：`docs/agents/browser-computer.md` 新增契约 605（隐藏页截图与真实可见性口径），绑定 `webAgentBridgeHost.test.ts` / `bvtFeedbackRegressions.test.ts` / `screenshot.test.ts`；**2026-11-23 按真实语义重写**该契约并绑定新增的 `src/main/util/captureSurfacePolicy.test.ts`（策略单一真源）。
+- **待用户实测**：Windows 10 真机收起内置浏览器面板后 `new_page` 再 `take_screenshot`，应为目标页且回执 `surface=page provenance=cdp-surface targetId=…`（显式 `fromSurface:false` 应报 `NO_SURFACE`）；`mock_route({ delayMs: 8000 })` + `reload({ waitUntil:'commit' })` 应立即采到骨架态；`navigate_page({ html })` 应命中静态 harness 而非 SPA 404；`.app-main` 内层滚动应回 `target:"inner-container", moved:true`。
 
 ---
 

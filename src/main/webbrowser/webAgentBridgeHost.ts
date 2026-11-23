@@ -11,6 +11,7 @@ import { cutText } from '../../shared/text';
 import { WEB_AGENT_DEFAULT_VIEWPORT, type WebConsoleEntry, type WebNetworkEntry, type WebTabOwner } from '../../shared/webBrowser';
 import { log } from '../log/logger';
 import { withTimeout } from '../util/async';
+import { isStructuredCaptureError, planBuiltinWcvCapture } from '../util/captureSurfacePolicy';
 import { captureFlagsOf, agentNetworkEntries, isTargetExposed, type CaptureFlags } from './captureDebugger';
 import { netEntryId } from './netEntryId';
 import type { NetBodyFetchOptions } from './netBodyFetch';
@@ -60,8 +61,6 @@ export interface AgentViewportOptions {
 }
 
 const DEFAULT_AGENT_VIEWPORT = WEB_AGENT_DEFAULT_VIEWPORT;
-const CDP_CAPTURE_TIMEOUT_MS = 4_000;
-const CDP_OFFSCREEN_CAPTURE_TIMEOUT_MS = 3_000;
 const MAX_CAPTURE_PIXELS = 16_777_216;
 
 function encodeCaptureWithClip(
@@ -454,7 +453,18 @@ export class WebAgentBridgeHost {
     if (!hit) throw new Error('目标标签页不存在或已切换（活动 tab 已变更）');
     const dbg = await this.env.ensureDebugger(hit.g, hit.tab);
     this.env.markAgentInput(hit.tab, method);
-    return targetSessionId ? dbg.sendCommand(method, params, targetSessionId) : dbg.sendCommand(method, params);
+    const res = await (targetSessionId
+      ? dbg.sendCommand(method, params, targetSessionId)
+      : dbg.sendCommand(method, params));
+    // 静止后台 0×0 WCV 启用 screencast 时触发一次非侵入式合成器失效，避免迟迟不出首帧而跌落 poll 档
+    if (method === 'Page.startScreencast' && !targetSessionId && !this.isTabVisible(hit.g, hit.tab)) {
+      try {
+        hit.tab.view?.webContents.invalidate?.();
+      } catch {
+        /* ignore */
+      }
+    }
+    return res;
   }
 
   agentGetExecutionContexts(webContentsId: number) {
@@ -514,34 +524,38 @@ export class WebAgentBridgeHost {
     if (clip && clip.width * clip.height * (clip.scale ?? 1) ** 2 > MAX_CAPTURE_PIXELS) {
       throw new Error(`INVALID_CLIP: clip 像素超过 ${MAX_CAPTURE_PIXELS} 上限`);
     }
-    if (hit.tab.owner === 'agent' || hit.tab.agentViewport) this.reapplyTabAgentViewport(hit.g, hit.tab);
     let lastCdpError: unknown;
     const b = view.getBounds();
     const tabVisible = this.isTabVisible(hit.g, hit.tab);
-    if (!tabVisible && opts.fromSurface === true) {
-      throw new Error(
-        'NO_SURFACE: 当前标签页未在前台可见区域渲染（面板未展开/后台标签页/窗口最小化），无法使用 fromSurface=true（避免误抓宿主窗口）；请省略 fromSurface 或传 fromSurface=false',
-      );
+    const plan = planBuiltinWcvCapture({ tabVisible, requestedFromSurface: opts.fromSurface });
+    if (!plan.ok) {
+      throw new Error(plan.message);
     }
     if (!tabVisible) {
       this.ensureTabMountedForOffscreen(hit.g, hit.tab);
     }
     // 后台 0×0 / clip+scale / captureBeyondViewport / webp：仅对 agent tab 或显式 pinned tab 补设虚拟视口，绝不静默改写普通 user tab。
     const canVirtualize = hit.tab.owner === 'agent' || !!hit.tab.agentViewport;
+    const needsEmulation = (!tabVisible && canVirtualize) || (tabVisible && !!hit.tab.agentViewport?.pinned);
     if (!tabVisible && canVirtualize) {
       if (!hit.tab.agentViewport) {
         hit.tab.agentViewport = { ...DEFAULT_AGENT_VIEWPORT };
       }
-      this.applyTabAgentViewport(hit.g, hit.tab);
+      this.applyTabAgentViewport(hit.g, hit.tab, { skipCdp: true });
+    } else if (tabVisible && hit.tab.agentViewport?.pinned) {
+      this.reapplyTabAgentViewport(hit.g, hit.tab, { skipCdp: true });
     }
     const dbg = await this.env.ensureDebugger(hit.g, hit.tab).catch(() => null);
     if (dbg) {
-      if (!tabVisible && canVirtualize) {
+      if (needsEmulation) {
         const vp = hit.tab.agentViewport ?? DEFAULT_AGENT_VIEWPORT;
         await dbg.sendCommand('Emulation.setDeviceMetricsOverride', {
           width: vp.width, height: vp.height, deviceScaleFactor: vp.deviceScaleFactor,
           mobile: vp.mobile, screenWidth: vp.width, screenHeight: vp.height,
         }).catch(() => undefined);
+        if (hit.tab.owner === 'agent') {
+          await dbg.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => undefined);
+        }
       }
       const cdpParams: Record<string, unknown> = {
         format,
@@ -549,35 +563,42 @@ export class WebAgentBridgeHost {
         ...(clip ? { clip: { ...clip, scale: clip.scale ?? 1 } } : {}),
         ...(opts.captureBeyondViewport ? { captureBeyondViewport: true } : {}),
       };
-      // 关键防污染红线：隐藏/0×0 WCV 挂在主窗 contentView 下时，Chromium Aura 的 fromSurface:true
-      // 会回读父窗口根合成面（宿主聊天窗口桌面）；非可见态只允许走渲染器自身离屏帧 fromSurface:false。
-      const attempts: ReadonlyArray<readonly [boolean, number]> =
-        typeof opts.fromSurface === 'boolean'
-          ? [[opts.fromSurface, opts.fromSurface ? CDP_CAPTURE_TIMEOUT_MS : CDP_OFFSCREEN_CAPTURE_TIMEOUT_MS]]
-          : tabVisible
-            ? [[true, CDP_CAPTURE_TIMEOUT_MS], [false, CDP_OFFSCREEN_CAPTURE_TIMEOUT_MS]]
-            : [[false, CDP_OFFSCREEN_CAPTURE_TIMEOUT_MS]];
-      for (const [fromSurface, budget] of attempts) {
+      for (const { fromSurface, timeoutMs } of plan.attempts) {
+        let settled = false;
+        const nudgeTimer = !tabVisible && fromSurface
+          ? setTimeout(() => {
+              if (!settled && !view.webContents.isDestroyed()) {
+                try {
+                  view.webContents.invalidate?.();
+                } catch {
+                  /* ignore */
+                }
+              }
+            }, 20)
+          : undefined;
         try {
           const res = await withTimeout(
             dbg.sendCommand('Page.captureScreenshot', { ...cdpParams, fromSurface }) as Promise<{ data?: string }>,
-            budget,
+            timeoutMs,
             'CAPTURE_TIMEOUT',
           );
           if (res?.data) return encodeCaptureWithClip(res.data, format, q, clip);
         } catch (err) {
           lastCdpError = err;
+        } finally {
+          settled = true;
+          if (nudgeTimer !== undefined) clearTimeout(nudgeTimer);
         }
       }
+    }
+    if (isStructuredCaptureError(lastCdpError)) {
+      throw lastCdpError;
     }
     if (!tabVisible || b.width <= 0 || b.height <= 0) {
       const code = !hit.tab.agentViewport ? 'ZERO_VIEWPORT' : 'NO_SURFACE';
       throw new Error(
-        `${code}: 内置浏览器后台运行中（面板未展开/窗口最小化），无法截图；可调用 show_page 置前台，或改用 set_viewport/文本工具`,
+        `${code}: 内置浏览器后台页暂不可捕获（面板未展开/窗口最小化/锁屏）；可展开面板、解锁桌面或调用 show_page / set_viewport 后重试`,
       );
-    }
-    if (lastCdpError instanceof Error && /CAPTURE_TIMEOUT|INVALID_CLIP|ZERO_VIEWPORT|NO_SURFACE/.test(lastCdpError.message)) {
-      throw lastCdpError;
     }
     throw new Error('CAPTURE_EMPTY: 截图失败或返回空帧');
   }
@@ -685,18 +706,18 @@ export class WebAgentBridgeHost {
     } catch {
       /* ignore */
     }
-    if (tab.id !== g.activeTabId && !tab.zeroMounted) {
-      const popupHost = g.popped && g.popup && !g.popup.isDestroyed() ? g.popup : null;
-      const mainHost = this.env.getWin();
-      const host = popupHost ?? (mainHost && !mainHost.isDestroyed() ? mainHost : null);
-      if (host) {
-        try {
-          host.contentView.addChildView(view);
-          view.setBounds(OFF);
-          tab.zeroMounted = true;
-        } catch (err) {
-          log.warn('web.view', 'ensureTabMountedForOffscreen failed', { sessionId: g.sessionId, tabId: tab.id }, err);
-        }
+    const popupHost = g.popped && g.popup && !g.popup.isDestroyed() ? g.popup : null;
+    const mainHost = this.env.getWin();
+    const host = popupHost ?? (mainHost && !mainHost.isDestroyed() ? mainHost : null);
+    const children = (host?.contentView as { children?: unknown[] } | undefined)?.children;
+    const activeDetached = tab.id === g.activeTabId && Array.isArray(children) && !children.includes(view);
+    if (host && ((tab.id !== g.activeTabId && !tab.zeroMounted) || activeDetached)) {
+      try {
+        host.contentView.addChildView(view);
+        view.setBounds(OFF);
+        if (tab.id !== g.activeTabId) tab.zeroMounted = true;
+      } catch (err) {
+        log.warn('web.view', 'ensureTabMountedForOffscreen failed', { sessionId: g.sessionId, tabId: tab.id }, err);
       }
     }
   }
@@ -792,14 +813,14 @@ export class WebAgentBridgeHost {
     }
   }
 
-  reapplyTabAgentViewport(g: WebGroup, tab: WebTab): void {
+  reapplyTabAgentViewport(g: WebGroup, tab: WebTab, opts?: { skipCdp?: boolean }): void {
     const vp = tab.agentViewport;
     if (!vp) return;
     if (!vp.pinned && this.isTabVisible(g, tab)) return;
-    this.applyTabAgentViewport(g, tab);
+    this.applyTabAgentViewport(g, tab, opts);
   }
 
-  private applyTabAgentViewport(g: WebGroup, tab: WebTab): void {
+  private applyTabAgentViewport(g: WebGroup, tab: WebTab, opts?: { skipCdp?: boolean }): void {
     const vp = tab.agentViewport;
     const wc = tab.view?.webContents;
     if (!vp || !wc || wc.isDestroyed() || !wc.getURL()) return;
@@ -815,7 +836,7 @@ export class WebAgentBridgeHost {
     } catch (err) {
       log.warn('web.view', 'agent background viewport failed', { sessionId: g.sessionId, tabId: tab.id }, err);
     }
-    if (tab.dbg?.isAttached()) {
+    if (!opts?.skipCdp && tab.dbg?.isAttached()) {
       void tab.dbg.sendCommand('Emulation.setDeviceMetricsOverride', {
         width: vp.width,
         height: vp.height,

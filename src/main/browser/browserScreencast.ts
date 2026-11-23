@@ -5,10 +5,10 @@
  * - cast 模式：`Page.startScreencast`（jpeg，maxWidth/maxHeight 等比缩放）；
  *   pacer 时间节流 latest-wins 合并，**ack 跟着发送/丢弃走**（CDP 不 ack 不发
  *   下一帧 = 天然产帧背压，节流窗口内的旧帧立即 ack 释放 Chromium）。
- * - poll 兜底：cast 挂起（最小化遮挡停帧 / 内置 WCV 不产帧）时切
- *   `Page.captureScreenshot { fromSurface:false }` 低频轮询 —— 离屏渲染出帧，
- *   最小化也能出图（复用 captureJpegOffscreen 已验证链路）；连续失败才报
- *   paused/occluded（内置宿主面板收起 view 0×0 即此态）。
+ * - poll 兜底：cast 挂起（最小化遮挡停帧 / 内置 WCV 静止页不出帧）时切
+ *   `Page.captureScreenshot` 低频轮询 —— 策略由 `pollScreenshotParams` 统一决定
+ *   （`origin === 'builtin'` 用 `fromSurface:true`，防 Windows 下误抓宿主聊天窗口；
+ *   受管 Chrome/桌面应用保持 `fromSurface:false`）；连续失败才报 paused/occluded。
  * - 帧几何：JPEG SOF 头零依赖解析真实像素尺寸 + CDP metadata 的 CSS 视口尺寸
  *   一并外发，手机端据此把触控落点反算回 CSS 视口坐标。
  */
@@ -17,6 +17,7 @@ import type { CDPSession, Page } from "playwright-core";
 
 import { log } from "../log/logger";
 import { withTimeout } from "../util/async";
+import { pollScreenshotParams, type CaptureOrigin } from "../util/captureSurfacePolicy";
 import { stripUrlSensitive } from "../util/urlRedact";
 import {
   ActionOverlay,
@@ -58,6 +59,8 @@ export interface ScreencastFrameOut {
   deviceHeight?: number;
   title?: string;
   url?: string;
+  /** 帧采集来源：cast 推送 vs poll 主动抓取。 */
+  captureSource?: "cast" | "poll";
 }
 
 export interface ScreencastStateOut {
@@ -73,6 +76,8 @@ export interface BrowserScreencastDeps {
   resolvePage: () => Promise<Page>;
   /** 每帧读取标题/URL（已脱敏）。 */
   getMeta: () => { title?: string; url?: string };
+  /** 页面来源：供 poll 兜底选择合法的 fromSurface 策略（builtin 必须 true）。 */
+  origin?: CaptureOrigin;
   /** 动作标注几何；缺省 = 该 cast 不注入（computer/测试路径）。 */
   overlay?: ActionOverlayDeps;
 }
@@ -291,6 +296,7 @@ export class BrowserScreencast {
       ...(f.deviceHeight ? { deviceHeight: f.deviceHeight } : {}),
       ...(meta.title ? { title: meta.title } : {}),
       ...(meta.url ? { url: meta.url } : {}),
+      captureSource: "cast",
     });
   }
 
@@ -317,11 +323,7 @@ export class BrowserScreencast {
     let timer: NodeJS.Timeout | undefined;
     try {
       const res = await Promise.race([
-        this.cdp.send("Page.captureScreenshot", {
-          format: "jpeg",
-          quality: this.profile.quality,
-          fromSurface: false,
-        }),
+        this.cdp.send("Page.captureScreenshot", pollScreenshotParams(this.deps.origin, this.profile.quality)),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error("poll screenshot timed out")), 6000);
         }),
@@ -339,7 +341,10 @@ export class BrowserScreencast {
       }
       const buf = Buffer.from(res.data, "base64");
       const size = jpegSize(buf);
-      const vp = this.page && !this.page.isClosed() ? this.page.viewportSize() : null;
+      const vp =
+        this.page && !this.page.isClosed() && typeof this.page.viewportSize === "function"
+          ? this.page.viewportSize()
+          : null;
       const meta = this.deps.getMeta();
       this.lastSentAt = Date.now();
       this.emitResumed();
@@ -351,6 +356,7 @@ export class BrowserScreencast {
         ...(vp?.height ? { deviceHeight: vp.height } : {}),
         ...(meta.title ? { title: meta.title } : {}),
         ...(meta.url ? { url: meta.url } : {}),
+        captureSource: "poll",
       });
     } catch (err) {
       if (this.stopped) return;

@@ -112,6 +112,9 @@ function createBuiltinService(wsRoot = "") {
       return {
         send: async (method: string, params?: unknown) => {
           cdpSent.push({ tag: p.tag, method, params });
+          if (method === "Page.addScriptToEvaluateOnNewDocument") {
+            return { identifier: "init-bvt-1" };
+          }
           return base.send(method, params);
         },
         detach: () => base.detach(),
@@ -239,7 +242,8 @@ describe("BVT 实测问题单端到端回归（#3 / #4 / #5 / #6 / #7 / #9 / #10
       note?: string;
     };
     expect(shown).toMatchObject({ activated: true, visible: false });
-    expect(shown.note).toContain("surface=offscreen");
+    expect(shown.note).toContain("fromSurface=true");
+    expect(shown.note).toContain("surface=page");
 
     const vpRes = JSON.parse(textOf(await svc.execute("s1", "set_viewport", { width: 1440, height: 900 }))) as {
       visible: boolean;
@@ -419,5 +423,83 @@ describe("BVT 实测问题单端到端回归（#3 / #4 / #5 / #6 / #7 / #9 / #10
     } finally {
       await svc.stop();
     }
+  });
+
+  it("Windows 反馈闭环：new_page(foreground) 面板收起提示、set_viewport 实时 visible、reload({initScript})、get_network(includeBody) 拒绝可行动提示", async () => {
+    const { svc, addPage, cdpSent } = createBuiltinService();
+    const p1 = addPage(
+      new FakePage("target-wfb", {
+        url: "http://localhost:5173/ui/",
+        goto: "navigate",
+        evaluate: (fn) =>
+          String(fn) === "true"
+            ? true
+            : { pageVisible: true, readyState: "complete", innerWidth: 375, innerHeight: 812, devicePixelRatio: 2 },
+      }),
+    );
+    (p1 as unknown as { reload: (o?: { waitUntil?: string }) => Promise<null> }).reload = async () => null;
+    agentNewTab.mockResolvedValue({ targetId: "target-wfb", tabId: "tab-wfb" });
+    agentActivateTab.mockReturnValue({ ok: true, visible: false, popped: false });
+    agentListTabs.mockReturnValue([
+      {
+        targetId: "target-wfb",
+        tabId: "tab-wfb",
+        epoch: 1,
+        sessionId: "s1",
+        webContentsId: 51,
+        url: p1.currentUrl,
+        title: "WFB",
+        owner: "agent",
+        active: true,
+        visible: false,
+      },
+    ]);
+
+    // 1) new_page(foreground:true) 在内置面板收起态（visible=false）必须诚实说明 visible=false
+    const fgNew = await svc.execute("s1", "new_page", { url: "http://localhost:5173/ui/", foreground: true });
+    expect(fgNew.isError).toBeUndefined();
+    expect(textOf(fgNew)).toContain("visible=false");
+
+    // 2) set_viewport 的 visible 取实时 agentListTabs 状态而非过期的 builtinPageMeta.visible
+    await svc.execute("s1", "snapshot", {});
+    agentListTabs.mockReturnValue([
+      {
+        targetId: "target-wfb",
+        tabId: "tab-wfb",
+        epoch: 1,
+        sessionId: "s1",
+        webContentsId: 51,
+        url: p1.currentUrl,
+        title: "WFB",
+        owner: "agent",
+        active: true,
+        visible: true,
+      },
+    ]);
+    const vpRes = JSON.parse(textOf(await svc.execute("s1", "set_viewport", { width: 375, height: 812, mobile: true }))) as {
+      visible: boolean;
+    };
+    expect(vpRes.visible).toBe(true);
+
+    // 3) reload({ initScript }) 通过 Page.addScriptToEvaluateOnNewDocument 注入并在 finally 移除
+    cdpSent.length = 0;
+    const reloadRes = await svc.execute("s1", "reload", { initScript: "window.__reloadedMock = true;" });
+    expect(reloadRes.isError).toBeUndefined();
+    expect(cdpSent.some((c) => c.method === "Page.addScriptToEvaluateOnNewDocument")).toBe(true);
+    expect(cdpSent.some((c) => c.method === "Page.removeScriptToEvaluateOnNewDocument")).toBe(true);
+
+    // 4) get_network({ includeBody: true }) 审批被拒时给出 includeBody=false / devtoolsWhitelist 指引（断连不误用用户拒绝文案）
+    svc.bindSessionResolver((() => ({ engine: "kimi", permissionMode: "auto", root: "" })) as never);
+    svc.attach({
+      send: (_ch: string, payload: unknown) => {
+        const reqId = (payload as { event?: { requestId?: string } } | null)?.event?.requestId;
+        if (reqId) queueMicrotask(() => svc.answerPermission(reqId, "deny"));
+      },
+      isDestroyed: () => false,
+    } as never);
+    const netDenied = await svc.execute("s1", "get_network", { includeBody: true });
+    expect(netDenied.isError).toBe(true);
+    expect(textOf(netDenied)).toContain("includeBody=false");
+    expect(textOf(netDenied)).toContain("devtoolsWhitelist");
   });
 });

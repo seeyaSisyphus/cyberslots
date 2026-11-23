@@ -484,6 +484,9 @@ export async function runVisualCompareTool(
     url: redactUrlForTool(current.pageUrl ?? page.url()),
     ...(current.capturedAt !== undefined ? { capturedAt: current.capturedAt } : {}),
     surface: current.surface ?? ref.lastScreenshotSurface ?? "unknown",
+    ...((current.provenance ?? ref.lastScreenshotProvenance)
+      ? { provenance: current.provenance ?? ref.lastScreenshotProvenance }
+      : {}),
     envProbeTiming: "after",
     ...(env ? { env } : {}),
     ...(env?.zeroViewport || (env?.readyState && env.readyState !== "complete")

@@ -33,7 +33,7 @@ const ONE_BY_ONE_JPEG = Buffer.from(
 );
 
 class FakeCdp extends EventEmitter {
-  send = vi.fn(async () => ({}));
+  send = vi.fn(async (_method: string, _params?: unknown): Promise<unknown> => ({}));
   detach = vi.fn(async () => {});
 }
 
@@ -392,10 +392,16 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
     expect(summarizeScreencastArgs("screencast_stop", { filePath: output, format: "html" })).toContain("+首末帧");
   });
 
-  it("BVT #8：frames 模式直接回传 framePaths[] 与 manifestPath；png 模式走离屏安全 captureImage 直出单帧 PNG", async () => {
+  it("BVT #8：frames 模式回传 framePaths[]、manifestPath 与 captureModes；showOverlay=false 时 builtin poll 仍透传 origin 走 fromSurface:true；png 模式直出单帧 PNG", async () => {
     const cdp = new FakeCdp();
+    cdp.send.mockImplementation(async (method: string) => {
+      if (method === "Page.startScreencast") throw new Error("stalled");
+      if (method === "Page.captureScreenshot") return { data: ONE_BY_ONE_JPEG.toString("base64") };
+      return {};
+    });
     const page = makePage(cdp);
     const ref = makeRef();
+    ref.origin = "builtin";
     const fakePng = Buffer.from(
       "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAADklEQVR4nGP4z8DAwMAAAggB/5X+2AAAAABJRU5ErkJggg==",
       "base64",
@@ -405,30 +411,44 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
       base64: fakePng.toString("base64"),
       format: "png" as const,
       mimeType: "image/png",
-      surface: "offscreen" as const,
+      surface: "page" as const,
+      provenance: "cdp-surface" as const,
     }));
     const host: ScreencastToolHost = { ...makeHost(), captureImage };
     const dir = mkdtempSync(join(tmpdir(), "cs-rec-bvt8-"));
     tempDirs.push(dir);
 
     const framesDir = join(dir, "frames");
-    await runScreencastStart(host, "s1", ref, page, { format: "frames" });
-    ref.recording!.frames.push(
-      { data: ONE_BY_ONE_JPEG, ts: 1000, width: 640, height: 480 },
-      { data: ONE_BY_ONE_JPEG, ts: 1200, width: 640, height: 480 },
-    );
+    await runScreencastStart(host, "s1", ref, page, { format: "frames", showOverlay: false });
+    await vi.waitFor(() => expect(ref.recording!.frames.length).toBeGreaterThanOrEqual(1));
+    const pollCall = (cdp.send.mock.calls as Array<[string, unknown]>).find((c) => c[0] === "Page.captureScreenshot");
+    expect(pollCall?.[1]).toMatchObject({ fromSurface: true });
+    ref.recording!.frames.push({
+      data: ONE_BY_ONE_JPEG,
+      ts: 1200,
+      width: 640,
+      height: 480,
+      source: "cast",
+    });
     const framesRes = await runScreencastStop("s1", ref, { format: "frames" }, framesDir);
     const framesMeta = JSON.parse((framesRes.content[0] as { text: string }).text) as {
       framePaths: string[];
       manifestPath: string;
+      captureModes: { cast: number; poll: number; fallback: number };
     };
-    expect(framesMeta.framePaths).toEqual([
-      join(framesDir, "frame-0001.jpg"),
-      join(framesDir, "frame-0002.jpg"),
-    ]);
+    expect(framesMeta.framePaths[0]).toBe(join(framesDir, "frame-0001.jpg"));
     expect(framesMeta.manifestPath).toBe(join(framesDir, "manifest.json"));
+    expect(framesMeta.captureModes.poll).toBeGreaterThanOrEqual(1);
+    expect(framesMeta.captureModes.cast).toBeGreaterThanOrEqual(1);
+    const manifestJson = JSON.parse(readFileSync(framesMeta.manifestPath, "utf8")) as {
+      captureModes: { poll: number; cast: number; fallback: number };
+      frames: Array<{ source?: string }>;
+    };
+    expect(manifestJson.captureModes).toEqual(framesMeta.captureModes);
+    expect(manifestJson.frames[0]?.source).toBe("poll");
 
     // 静止页面 0 帧结束且指定 format:'png' → 走 host.captureImage 产出真实 PNG，无需手工剥离 MJPEG
+    cdp.send.mockImplementation(async () => ({}));
     const pngPath = join(dir, "snap.png");
     await runScreencastStart(host, "s1", ref, page, { format: "png" }, pngPath);
     const pngRes = await runScreencastStop("s1", ref, { format: "png" }, pngPath);
@@ -439,12 +459,14 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
       sampleFramePath: string;
       width: number;
       height: number;
+      captureModes: { cast: number; poll: number; fallback: number };
     };
     expect(captureImage).toHaveBeenCalledWith(ref, page, { format: "png" });
     expect(pngMeta.format).toBe("png");
     expect(pngMeta.sampleFramePath).toBe(pngPath);
     expect(pngMeta.width).toBe(2);
     expect(pngMeta.height).toBe(2);
+    expect(pngMeta.captureModes).toEqual({ cast: 0, poll: 0, fallback: 1 });
     expect(readFileSync(pngPath).subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   });
 });

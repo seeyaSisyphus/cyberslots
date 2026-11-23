@@ -192,7 +192,7 @@ describe("BrowserScreenshot", () => {
     });
   });
 
-  it("BVT #1/#14：builtin 后台页强制走 CDP fromSurface:false 且回传 surface=offscreen；clip 截图建立 shotClipMap 供 pointerCoordsImpl 精确反算", async () => {
+  it("BVT #1/#14：builtin 页默认走 CDP fromSurface:true 并回传 provenance=cdp-surface（绝不回fallback到 false 或污染 preferOffscreen）；clip 截图建立 shotClipMap 供 pointerCoordsImpl 精确反算", async () => {
     const { pointerCoordsImpl } = await import("./browserDomTools");
     const page = new FakePage("builtin-bg", { url: "https://spa.example/ui/" }) as unknown as Page;
     const pageShotSpy = vi.fn(async () => Buffer.from("host-desktop"));
@@ -200,7 +200,7 @@ describe("BrowserScreenshot", () => {
     const cdpParams: Array<Record<string, unknown>> = [];
     const cdpSend = vi.fn(async (_method: string, params: Record<string, unknown>) => {
       cdpParams.push(params);
-      return { data: Buffer.from("target-offscreen").toString("base64") };
+      return { data: Buffer.from("target-surface").toString("base64") };
     });
     const bucket = ref(page);
     bucket.origin = "builtin";
@@ -220,11 +220,21 @@ describe("BrowserScreenshot", () => {
       isCurrent: () => true,
     };
     const shot = new BrowserScreenshot(host);
+    // 即便受管模式把 preferOffscreen 翻成 true，builtin 也绝不受污染
+    (shot as unknown as { preferOffscreen: boolean }).preferOffscreen = true;
     const hiddenImg = await shot.captureImage(bucket, page);
     expect(pageShotSpy).not.toHaveBeenCalled();
-    expect(hiddenImg.surface).toBe("offscreen");
-    expect(bucket.lastScreenshotSurface).toBe("offscreen");
-    expect(cdpParams[0]?.fromSurface).toBe(false);
+    expect(hiddenImg.surface).toBe("page");
+    expect(hiddenImg.requestedFromSurface).toBe(true);
+    expect(hiddenImg.provenance).toBe("cdp-surface");
+    expect(bucket.lastScreenshotSurface).toBe("page");
+    expect(bucket.lastScreenshotProvenance).toBe("cdp-surface");
+    expect(cdpParams[0]?.fromSurface).toBe(true);
+
+    // builtin 下 fromSurface:true 失败时，绝不静默降级尝试 fromSurface:false
+    cdpSend.mockRejectedValueOnce(new Error("CAPTURE_TIMEOUT: stalled"));
+    await expect(shot.captureImage(bucket, page)).rejects.toThrow("CAPTURE_TIMEOUT");
+    expect(cdpSend).toHaveBeenCalledTimes(2); // 第 1 次成功 + 第 2 次失败（无第 3 次 fromSurface:false）
 
     // clip 截图：shotScale 保持 undefined，但 shotClipMap 可把截图内 (100, 50) 反算到 CSS (120 + 50, 240 + 25) = (170, 265)
     await shot.captureImage(bucket, page, {

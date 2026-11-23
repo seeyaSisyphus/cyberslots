@@ -836,6 +836,8 @@ describe('新增能力策略校验与摘要（P0/P1/P2）', () => {
 
     expect(validateArgs(toolDef('reload')!, { ignoreCache: true })).toBeUndefined();
     expect(validateArgs(toolDef('reload')!, { ignoreCache: 1 })).toMatch(/ignoreCache/);
+    expect(validateArgs(toolDef('reload')!, { initScript: 'window.__reloaded=1;' })).toBeUndefined();
+    expect(validateArgs(toolDef('reload')!, { initScript: '' })).toMatch(/initScript/);
 
     expect(validateArgs(toolDef('evaluate_script')!, { script: '(a, b) => a', args: [{ uid: 1 }, 'x', 2, true, null] })).toBeUndefined();
     expect(validateArgs(toolDef('evaluate_script')!, { script: '1', args: [{ uid: 0 }] })).toMatch(/args/);

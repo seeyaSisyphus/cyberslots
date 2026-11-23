@@ -590,7 +590,7 @@ export async function runTakeScreenshotTool(
         error: message,
         hint:
           code === "NO_SURFACE" || code === "ZERO_VIEWPORT"
-            ? "当前后台页面可能未分配渲染 surface 或视口为 0；可尝试传入 captureBeyondViewport=true、先调用 set_viewport，或用 show_page 置前台后重截。"
+            ? "当前后台页面渲染 surface 不可用或视口为 0（可能由宿主窗口最小化/锁屏或 0×0 视口引起）；可先调用 set_viewport、展开内置浏览器面板或调用 show_page 后重试，请勿在后台页强制传 fromSurface=false。"
             : undefined,
       }),
       true,
@@ -608,10 +608,11 @@ export async function runTakeScreenshotTool(
   }
 
   const surface = captured.surface ?? ref.lastScreenshotSurface ?? "unknown";
+  const provenance = captured.provenance ?? ref.lastScreenshotProvenance;
   const env = await probePageEnvironment(page);
   const capturedUrl = captured.pageUrl ?? (typeof page.url === "function" ? page.url() : "");
   const builtinTargetId = ref.builtinPageMeta?.get(page)?.targetId;
-  const evidence = `surface=${surface}${builtinTargetId ? ` targetId=${builtinTargetId}` : ""} url=${redactUrlForTool(capturedUrl)} capturedAt=${captured.capturedAt ?? Date.now()} envProbeTiming=after${env ? ` ${pageEnvironmentNote(env)}` : ""}`;
+  const evidence = `surface=${surface}${provenance ? ` provenance=${provenance}` : ""}${builtinTargetId ? ` targetId=${builtinTargetId}` : ""} url=${redactUrlForTool(capturedUrl)} capturedAt=${captured.capturedAt ?? Date.now()} envProbeTiming=after${env ? ` ${pageEnvironmentNote(env)}` : ""}`;
 
   const clipCoordHint = ref.shotClipMap
     ? `click_at/hover 默认按本裁剪图坐标自动换算回页面视口坐标；若使用页面 CSS 坐标请传 space:"css"`

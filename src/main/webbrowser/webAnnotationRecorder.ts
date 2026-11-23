@@ -719,9 +719,10 @@ export class WebAnnotationRecorder {
     const dbg = view.webContents.debugger;
     if (!dbg.isAttached()) return null;
     try {
+      // 契约 605：WebContentsView 截图必须走 fromSurface:true（Windows 下 false 会捕获宿主窗口）
       const result = await dbg.sendCommand('Page.captureScreenshot', {
         format: 'png',
-        fromSurface: false,
+        fromSurface: true,
         captureBeyondViewport: true,
         clip: { ...clip, scale: 1 },
       }) as { data?: string };

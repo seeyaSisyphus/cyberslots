@@ -21,11 +21,12 @@ export interface ApprovalDenial {
 export function approvalDenial(
   summary: string,
   connected: boolean,
+  hint?: string,
 ): ApprovalDenial {
   if (connected) {
     return {
       error: APPROVAL_DENIED_TEXT,
-      text: `动作被拒绝：${summary}`,
+      text: hint ? `动作被拒绝：${summary}（${hint}）` : `动作被拒绝：${summary}`,
     };
   }
   return {

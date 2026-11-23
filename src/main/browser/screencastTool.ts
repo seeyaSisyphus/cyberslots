@@ -39,6 +39,7 @@ export interface AgentRecordingFrame {
   width: number;
   height: number;
   url?: string;
+  source?: "cast" | "poll" | "fallback";
 }
 
 export interface AgentRecordingSession {
@@ -541,6 +542,7 @@ export async function runScreencastStart(
     {
       resolvePage: async () => page,
       getMeta: () => ({ title: ref.pageTitle, url: redactUrlForMeta(page.url()) }),
+      origin: ref.origin,
       ...(args.showOverlay === false
         ? {}
         : {
@@ -560,6 +562,7 @@ export async function runScreencastStart(
         width: frame.width,
         height: frame.height,
         url: frame.url,
+        source: frame.captureSource ?? "cast",
       });
     },
     () => undefined,
@@ -656,6 +659,7 @@ export async function runScreencastStop(
             width: size?.width ?? session.profile.maxWidth,
             height: size?.height ?? session.profile.maxHeight,
             url: redactUrlForMeta(session.page.url()),
+            source: "fallback",
           });
         }
       } catch {
@@ -722,6 +726,11 @@ export async function runScreencastStop(
     let exportedManifestPath: string | undefined;
     let pngSizeOverride: { width: number; height: number } | undefined;
 
+    const captureModes = { cast: 0, poll: 0, fallback: 0 };
+    for (const f of session.frames) {
+      captureModes[f.source ?? "cast"] += 1;
+    }
+
     if (format === "html") {
       writeAtomicBinary(outPath, Buffer.from(renderHtmlReplay(session.frames, session.startedAt), "utf8"));
     } else if (format === "mjpeg") {
@@ -751,7 +760,14 @@ export async function runScreencastStop(
     } else if (format === "frames") {
       mkdirSync(outPath, { recursive: true });
       writtenFramePaths = [];
-      const manifest: Array<{ file: string; ts: number; width: number; height: number; url?: string }> = [];
+      const manifest: Array<{
+        file: string;
+        ts: number;
+        width: number;
+        height: number;
+        url?: string;
+        source?: "cast" | "poll" | "fallback";
+      }> = [];
       for (let i = 0; i < session.frames.length; i++) {
         const f = session.frames[i]!;
         const name = `frame-${String(i + 1).padStart(4, "0")}.jpg`;
@@ -763,7 +779,14 @@ export async function runScreencastStop(
         }
         writeAtomicBinary(framePath, f.data);
         writtenFramePaths.push(framePath);
-        manifest.push({ file: name, ts: f.ts, width: f.width, height: f.height, ...(f.url ? { url: f.url } : {}) });
+        manifest.push({
+          file: name,
+          ts: f.ts,
+          width: f.width,
+          height: f.height,
+          ...(f.url ? { url: f.url } : {}),
+          ...(f.source ? { source: f.source } : {}),
+        });
       }
       let manifestPath = join(outPath, "manifest.json");
       if (chosenPath) {
@@ -775,7 +798,17 @@ export async function runScreencastStop(
       writeAtomicBinary(
         manifestPath,
         Buffer.from(
-          JSON.stringify({ startedAt: session.startedAt, durationMs, frameCount: session.frames.length, frames: manifest }, null, 2),
+          JSON.stringify(
+            {
+              startedAt: session.startedAt,
+              durationMs,
+              frameCount: session.frames.length,
+              captureModes,
+              frames: manifest,
+            },
+            null,
+            2,
+          ),
           "utf8",
         ),
       );
@@ -823,6 +856,7 @@ export async function runScreencastStop(
         format,
         frameCount: format === "png" ? 1 : session.frames.length,
         droppedFrames: session.droppedFrames,
+        captureModes,
         durationMs,
         width: pngSizeOverride?.width ?? last.width,
         height: pngSizeOverride?.height ?? last.height,

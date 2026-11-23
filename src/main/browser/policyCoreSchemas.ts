@@ -115,11 +115,11 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
-        url: { type: "string", description: "http(s)/about:blank/data:text/html URL (optional if html set)." },
+        url: { type: "string", description: "http(s)/about:blank/data:text/html URL (optional with html)." },
         html: STATIC_HTML_PROP,
         waitUntil: NAV_WAIT_UNTIL_PROP,
-        ignoreCache: { type: "boolean", description: "Bypass cache (default false)." },
-        initScript: { type: "string", description: "JS injected before page scripts run." },
+        ignoreCache: { type: "boolean", description: "Bypass cache." },
+        initScript: { type: "string", description: "One-shot JS before this nav." },
         ...DIALOG_ACTION_PROPS,
       },
       anyOf: [{ required: ["url"] }, { required: ["html"] }],
@@ -252,12 +252,13 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "reload",
     tier: "write",
-    description: "Reload current page (default waitUntil='domcontentloaded').",
+    description: "Reload page (default waitUntil='domcontentloaded').",
     inputSchema: {
       type: "object",
       properties: {
         waitUntil: NAV_WAIT_UNTIL_PROP,
-        ignoreCache: { type: "boolean", description: "Bypass cache (default false)." },
+        ignoreCache: { type: "boolean", description: "Bypass cache." },
+        initScript: { type: "string", description: "One-shot JS before reload." },
         ...DIALOG_ACTION_PROPS,
       },
     },
@@ -423,15 +424,15 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     name: "take_screenshot",
     tier: "read",
     description:
-      "Capture target page/element/clip screenshot (returns surface=page/offscreen diagnostics; optionally save to authorized filePath).",
+      "Capture page/element/clip screenshot (with surface diagnostics; optional filePath).",
     inputSchema: {
       type: "object",
       properties: {
         format: { type: "string", enum: ["png", "jpeg", "webp"], description: "Format (default jpeg)." },
         quality: { type: "number", description: "Quality 0-100 (jpeg/webp)." },
-        fullPage: { type: "boolean", description: "Full scrollable page (default false)." },
+        fullPage: { type: "boolean", description: "Full page." },
         uid: UID_PROP,
-        filePath: { type: "string", description: "Authorized path (workspace/downloads/browser-payloads)." },
+        filePath: { type: "string", description: "Authorized save path." },
         clip: {
           type: "object",
           description: "Clip rect (CSS px).",
@@ -444,23 +445,22 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
           },
           required: ["x", "y", "width", "height"],
         },
-        captureBeyondViewport: { type: "boolean", description: "Capture beyond viewport via CDP." },
-        fromSurface: { type: "boolean", description: "false = offscreen fallback." },
+        captureBeyondViewport: { type: "boolean", description: "Capture beyond viewport." },
+        fromSurface: { type: "boolean", description: "Default true; hidden tabs forbid false." },
       },
     },
   },
   {
     name: "visual_compare",
     tier: "read",
-    description:
-      "Compare target page/element pixels with baseline (YIQ delta, optional AA filter, masks, Top-5 diff regions). Use take_screenshot(filePath) for baseline.",
+    description: "Pixel diff vs baseline (YIQ, AA filter, masks, Top-5 diff regions).",
     inputSchema: {
       type: "object",
       properties: {
-        baselinePath: { type: "string", description: "Baseline image path (workspace/downloads/browser-payloads)." },
+        baselinePath: { type: "string", description: "Baseline image path." },
         filePath: { type: "string" },
-        threshold: { type: "number", minimum: 0, maximum: 1, description: "YIQ tolerance 0..1 (default 0.1)." },
-        maxDiffRatio: { type: "number", minimum: 0, maximum: 1, description: "Max diff ratio (default 0)." },
+        threshold: { type: "number", minimum: 0, maximum: 1, description: "YIQ 0..1 (default 0.1)." },
+        maxDiffRatio: { type: "number", minimum: 0, maximum: 1, description: "Max diff 0..1 (default 0)." },
         uid: { type: "integer", minimum: 1 },
         selector: { type: "string" },
         ignoreAntialiasing: { type: "boolean" },
@@ -486,7 +486,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
           },
         },
         stabilize: { type: "boolean" },
-        fullPage: { type: "boolean", description: "Full page (default false)." },
+        fullPage: { type: "boolean", description: "Full page." },
         clip: {
           type: "object",
           description: "Clip rect matching baseline.",
@@ -500,7 +500,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
           required: ["x", "y", "width", "height"],
         },
         captureBeyondViewport: { type: "boolean" },
-        fromSurface: { type: "boolean", description: "false = offscreen capture." },
+        fromSurface: { type: "boolean", description: "Default true; hidden tabs forbid false." },
       },
       required: ["baselinePath"],
     },
@@ -609,14 +609,17 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
-        limit: { type: "number", description: "Max entries (default 100, max 1000)." },
+        limit: { type: "number", description: "Max entries (100/1000)." },
         since: { type: "number", description: "Epoch ms filter." },
         method: { type: "string", description: "HTTP method filter." },
         urlPattern: { type: "string", description: "URL substring/*-wildcard." },
-        resourceTypes: { type: "array", items: { type: "string" }, description: "Resource types (xhr, fetch, ...)." },
+        resourceTypes: { type: "array", items: { type: "string" }, description: "Types (xhr, fetch, ...)." },
         includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
-        includeBody: { type: "boolean", description: "Include buffered response bodies (default false)." },
-        clear: { type: "boolean", description: "Clear after reading (default false)." },
+        includeBody: {
+          type: "boolean",
+          description: "Include bodies (default false; needs approval/whitelist).",
+        },
+        clear: { type: "boolean", description: "Clear after read." },
       },
     },
   },

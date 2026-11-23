@@ -103,7 +103,7 @@ export interface BrowserExecuteHost {
     reason: string,
     memKey?: string,
   ) => Promise<boolean>;
-  deniedByApproval: (summary: string) => { error: string; result: PageToolResult };
+  deniedByApproval: (summary: string, hint?: string) => { error: string; result: PageToolResult };
   recordAction: (
     def: BrowserToolDef,
     summary: string,
@@ -323,7 +323,12 @@ export async function executeBrowserToolImpl(
           memKey,
         );
         if (!approved) {
-          const denied = h.deniedByApproval(summary);
+          const denied = h.deniedByApproval(
+            summary,
+            networkBody
+              ? "读取网络响应体受权限闸保护；可改用 includeBody=false 读取请求头/状态码，或在内置浏览器设置中将该域名加入 devtoolsWhitelist / 手动批准审批卡"
+              : undefined,
+          );
           error = denied.error;
           return denied.result;
         }

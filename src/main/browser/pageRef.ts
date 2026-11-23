@@ -16,6 +16,7 @@ import type { PendingDialogEntry } from "./inputTools";
 import type { AgentRecordingSession } from "./screencastTool";
 import type { ActivePerfTrace, PerfTraceReport } from "./performanceTool";
 import type { ScreenshotSurface } from "./screenshot";
+import type { CaptureProvenance } from "../util/captureSurfacePolicy";
 import type { CdpIssueCollectorState } from "./diagnosticsTool";
 import type { CodeCoverageSession } from "./coverageTool";
 
@@ -67,6 +68,7 @@ export interface PageRef extends MockRouteBucket {
   /** 最近一次裁剪/元素/整页截图的像素 → CSS 视口偏移缩放映射（与整页 shotScale 独立）。 */
   shotClipMap?: ShotClipMap;
   lastScreenshotSurface?: ScreenshotSurface;
+  lastScreenshotProvenance?: CaptureProvenance;
   /** 页面级 CDP 会话缓存（快照/uid 回指/离屏截图共用；换页/清桶时 detach）。 */
   cdp?: CDPSession;
   /** 缓存 CDP 会话绑定的页面（防换页后误用旧会话）。 */

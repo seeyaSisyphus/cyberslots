@@ -7,6 +7,12 @@ import type { CDPSession, Page } from "playwright-core";
 
 import { log } from "../log/logger";
 import { withTimeout } from "../util/async";
+import {
+  describeCaptureSurface,
+  planBrowserCdpCapture,
+  type CaptureProvenance,
+  type CaptureSurfaceLabel,
+} from "../util/captureSurfacePolicy";
 import type { PageRef } from "./pageRef";
 import { BUDGET } from "./budget";
 
@@ -26,7 +32,7 @@ export interface ScreenshotCaptureOptions {
   fromSurface?: boolean;
 }
 
-export type ScreenshotSurface = "page" | "offscreen" | "unknown";
+export type ScreenshotSurface = CaptureSurfaceLabel;
 
 /** 默认 JPEG 截图超出 inline 预算时的渐进压缩质量阶梯（先降质量，仍超预算才丢弃）。 */
 export const JPEG_BUDGET_FALLBACK_QUALITIES = [35, 25] as const;
@@ -37,6 +43,8 @@ export interface CapturedImageResult {
   format: ScreenshotFormat;
   mimeType: string;
   surface?: ScreenshotSurface;
+  requestedFromSurface?: boolean;
+  provenance?: CaptureProvenance;
   pageUrl?: string;
   capturedAt?: number;
 }
@@ -156,36 +164,38 @@ export class BrowserScreenshot {
     const initialUrl = page.url();
     let buf: Buffer | undefined;
     let surface: ScreenshotSurface = "unknown";
+    let requestedFromSurface: boolean | undefined;
+    let provenance: CaptureProvenance | undefined;
     let bestErr: unknown;
     let resolvedClip: { x: number; y: number; width: number; height: number } | undefined = opts?.clip
       ? { x: opts.clip.x, y: opts.clip.y, width: opts.clip.width, height: opts.clip.height }
       : undefined;
-    const builtinMeta = ref.origin === "builtin" ? ref.builtinPageMeta.get(page) : undefined;
-    const builtinHidden =
-      builtinMeta !== undefined && (builtinMeta.visible ?? builtinMeta.active) === false;
+    const cdpPlan = planBrowserCdpCapture({
+      origin: ref.origin,
+      requestedFromSurface: opts?.fromSurface,
+      preferOffscreen: this.preferOffscreen,
+    });
     const forceCdp =
       ref.origin === "builtin" ||
       opts?.captureBeyondViewport === true ||
       opts?.clip?.scale !== undefined ||
       opts?.fromSurface !== undefined;
     const tryCdp = async (): Promise<void> => {
-      const attempts = opts?.fromSurface !== undefined
-        ? [opts.fromSurface]
-        : builtinHidden
-          ? [false]
-          : this.preferOffscreen
-            ? [false, true]
-            : [true, false];
-      for (const fromSurface of attempts) {
+      for (const fromSurface of cdpPlan.attempts) {
         try {
           const off = await this.captureOffscreen(ref, page, opts, format, quality, fromSurface);
           if (off?.buf) {
             buf = off.buf;
             if (off.clip) resolvedClip = off.clip;
-            surface = fromSurface ? "page" : "offscreen";
-            if (!builtinHidden) this.preferOffscreen = !fromSurface;
-            if (!fromSurface && !builtinHidden) {
-              log.info("browser", "screenshot recovered via offscreen CDP fallback");
+            const desc = describeCaptureSurface("cdp", fromSurface);
+            surface = desc.surface;
+            requestedFromSurface = desc.requestedFromSurface;
+            provenance = desc.provenance;
+            if (cdpPlan.updatePreferOffscreen) {
+              this.preferOffscreen = !fromSurface;
+              if (!fromSurface) {
+                log.info("browser", "screenshot recovered via offscreen CDP fallback");
+              }
             }
             return;
           }
@@ -194,7 +204,7 @@ export class BrowserScreenshot {
         }
       }
     };
-    if (this.preferOffscreen || forceCdp) await tryCdp();
+    if ((ref.origin !== "builtin" && this.preferOffscreen) || forceCdp) await tryCdp();
     if (!buf && ref.origin !== "builtin" && !opts?.captureBeyondViewport && opts?.fromSurface === undefined) {
       try {
         buf = await page.screenshot({
@@ -205,13 +215,16 @@ export class BrowserScreenshot {
           animations: "disabled",
           ...(opts?.clip ? { clip: opts.clip } : {}),
         });
-        surface = "unknown";
+        const desc = describeCaptureSurface("playwright");
+        surface = desc.surface;
+        requestedFromSurface = desc.requestedFromSurface;
+        provenance = desc.provenance;
         this.preferOffscreen = false;
       } catch (err) {
         bestErr = preferShotError(bestErr, err);
       }
     }
-    if (!buf && !this.preferOffscreen && !forceCdp) await tryCdp();
+    if (!buf && (ref.origin === "builtin" || !this.preferOffscreen) && !forceCdp) await tryCdp();
     if (!buf || buf.byteLength === 0) throw bestErr ?? new Error("CAPTURE_EMPTY: 截图失败或返回空帧");
     if (page.url() !== initialUrl) {
       throw new Error("SCREENSHOT_DOCUMENT_CHANGED: 截图期间页面 URL 已变化，已丢弃无法与目标文档对齐的图像");
@@ -223,6 +236,7 @@ export class BrowserScreenshot {
     const base64 = buf.toString("base64");
     if (this.host.isCurrent(ref, page)) {
       ref.lastScreenshotSurface = surface;
+      ref.lastScreenshotProvenance = provenance;
       // 裁剪/超视口/整页截图不适用整页像素→CSS缩放：清掉整页 shotScale，改写独立 shotClipMap 供 click_at 反算。
       if (opts?.clip || opts?.captureBeyondViewport || opts?.fullPage) {
         ref.shotScale = undefined;
@@ -244,6 +258,8 @@ export class BrowserScreenshot {
       format,
       mimeType: mimeTypeForFormat(format),
       surface,
+      ...(requestedFromSurface !== undefined ? { requestedFromSurface } : {}),
+      ...(provenance ? { provenance } : {}),
       pageUrl: initialUrl,
       capturedAt: Date.now(),
     };

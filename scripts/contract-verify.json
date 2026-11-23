@@ -2283,11 +2283,13 @@
     "605": {
       "kind": "invariant",
       "verify": [
+        "src/main/util/captureSurfacePolicy.test.ts",
         "src/main/webbrowser/webAgentBridgeHost.test.ts",
         "src/main/browser/bvtFeedbackRegressions.test.ts",
         "src/main/browser/screenshot.test.ts"
       ],
       "owner": [
+        "src/main/util/captureSurfacePolicy.ts",
         "src/main/webbrowser/webAgentBridgeHost.ts",
         "src/main/webbrowser/WebBrowserService.ts",
         "src/main/browser/screenshot.ts",
