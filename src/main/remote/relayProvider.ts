@@ -35,8 +35,8 @@ export interface RelayTransportProvider {
   legSpecs(): RelayLegSpec[];
   /** 手机端可连接的候选 wss 地址列表（写入 PairingOffer 与 auth.relays）。 */
   advertisedUrls(): string[];
-  /** 按当前配置对账启停。 */
-  sync(): void;
+  /** 按当前配置对账启停（force=true 表示显式重试，可打断在途等待窗口）。 */
+  sync(opts?: { force?: boolean }): void;
   /** 销毁回收（停用或主进程退出时调用）。 */
   dispose(): void;
   /** 可选通用通道摘要（用于可扩展设置卡片渲染，无需改动 RemoteStatusView 顶层结构）。 */

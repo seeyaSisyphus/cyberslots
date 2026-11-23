@@ -26,7 +26,7 @@ import { join } from 'node:path';
 import { app } from 'electron';
 import selfsigned from 'selfsigned';
 
-import { isRemoteProviderEnabled, type LanRelayView, type RemoteRelayProviderView } from '@shared/remote';
+import { isRemoteProviderEnabled, LAN_RELAY_PORT, type LanRelayEndpoint, type LanRelayView, type RemoteRelayProviderView } from '@shared/remote';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { writeFileAtomicSync } from '../util/atomicFile';
@@ -36,8 +36,6 @@ import type { RelayLegSpec, RelayTransportContext, RelayTransportProvider } from
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
 
 const SCOPE = 'remote.lanrelay';
-/** 固定端口：避开手动部署 relay 常用的 9090。 */
-const LAN_RELAY_PORT = 9190;
 /** 自签证书有效期上限（iOS 对 825 天以上的服务器证书直接拒信）。 */
 const CERT_DAYS = 825;
 /** 子进程意外退出的重启上限/间隔（端口占用等持续错误不会无限锤）。 */
@@ -56,8 +54,9 @@ export class LanRelayService implements RelayTransportProvider {
   /** 地址就绪（子进程已拉起）后的 wss URL；null = 未运行/无局域网 IPv4。 */
   private url: string | null = null;
   private lastError?: string;
-  /** 当前证书覆盖的 IP 集合（排序后比较，变化即重签）。 */
+  /** 当前证书覆盖的 IP 集合（按优先度排序；比对集合时归一化排序）。 */
   private certIps: string[] = [];
+  private endpoints: LanRelayEndpoint[] = [];
   private certPem?: string;
   private starting = false;
   private activeSecret?: string;
@@ -82,9 +81,10 @@ export class LanRelayService implements RelayTransportProvider {
     return this.url;
   }
 
-  /** 手机端候选地址：本机中继的全部 LAN IPv4 地址（运行中才有；证书 SAN 已覆盖）。 */
+  /** 手机端候选地址：本机中继的全部 LAN IPv4 地址（物理网卡优先，证书 SAN 已覆盖）。 */
   phoneUrls(): string[] {
     if (this.url === null) return [];
+    if (this.endpoints.length > 0) return this.endpoints.map((e) => e.url);
     return this.certIps.map((ip) => `wss://${ip}:${LAN_RELAY_PORT}`);
   }
 
@@ -94,12 +94,16 @@ export class LanRelayService implements RelayTransportProvider {
   }
 
   view(): LanRelayView {
-    const phoneUrl = this.phoneUrls()[0] ?? null;
+    const running = this.url !== null && !this.lastError;
+    const primary = running ? this.endpoints[0] : undefined;
+    const phoneUrl = running ? (primary?.url ?? this.phoneUrls()[0] ?? null) : null;
+    const pwaUrl = running ? (primary?.pwaUrl ?? (phoneUrl ? phoneUrl.replace(/^wss:/, 'https:') : null)) : undefined;
     return {
       enabled: this.enabled(),
-      running: this.url !== null && !this.lastError,
-      // 展示手机应填的 LAN 地址（桌面腿走环回是内部细节，不展示）。
+      running,
       url: phoneUrl,
+      ...(pwaUrl ? { pwaUrl } : {}),
+      ...(running && this.endpoints.length > 0 ? { endpoints: this.endpoints } : {}),
       ...(this.lastError ? { error: this.lastError } : {}),
     };
   }
@@ -116,6 +120,7 @@ export class LanRelayService implements RelayTransportProvider {
       enabled: v.enabled,
       running: v.running,
       url: v.url,
+      ...(v.pwaUrl ? { pwaUrl: v.pwaUrl } : {}),
       ...(v.error ? { error: v.error } : {}),
     };
   }
@@ -139,7 +144,8 @@ export class LanRelayService implements RelayTransportProvider {
       return;
     }
     if (this.starting) return;
-    const ips = lanIps();
+    const endpoints = lanEndpoints();
+    const ips = endpoints.map((e) => e.ip);
     if (this.proc.isRunning()) {
       let currentSecret: string;
       try {
@@ -150,13 +156,19 @@ export class LanRelayService implements RelayTransportProvider {
         log.warn(SCOPE, 'host secret decrypt failed; lan relay stopped', undefined, err);
         return;
       }
-      if (currentSecret === this.activeSecret && arraysEqual(this.certIps, ips)) return;
+      if (currentSecret === this.activeSecret && arraysEqual([...this.certIps].sort(), [...ips].sort())) {
+        this.endpoints = endpoints;
+        this.certIps = ips;
+        return;
+      }
       this.stop();
     }
     if (ips.length === 0) {
+      this.endpoints = [];
       this.setError('no LAN IPv4 address');
       return;
     }
+    this.endpoints = endpoints;
     this.starting = true;
     void this.ensureCert(ips)
       .then(() => this.spawnRelay())
@@ -201,7 +213,7 @@ export class LanRelayService implements RelayTransportProvider {
     const sorted = [...ips].sort();
     const cached = this.readMeta();
     if (cached && arraysEqual(cached, sorted) && existsSync(this.certPath) && existsSync(this.keyPath)) {
-      this.certIps = sorted;
+      this.certIps = [...ips];
       this.certPem = readFileSync(this.certPath, 'utf8');
       return;
     }
@@ -211,7 +223,7 @@ export class LanRelayService implements RelayTransportProvider {
     writeFileAtomicSync(this.certPath, pems.cert);
     writeFileAtomicSync(this.keyPath, pems.private);
     writeFileAtomicSync(this.metaPath, JSON.stringify({ ips: sorted, createdAt: Date.now() }));
-    this.certIps = sorted;
+    this.certIps = [...ips];
     this.certPem = pems.cert;
     // 重签后证书内容变了：运行中的子进程必须重启才能加载新证书。
     if (this.proc.isRunning()) this.stop();
@@ -331,14 +343,46 @@ function isPrivateLanIp(ip: string): boolean {
   return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 
-function lanIps(): string[] {
-  const out = new Set<string>();
-  for (const list of Object.values(networkInterfaces())) {
+const VIRTUAL_IFACE_PREFIX_RE = /^(docker\d*|br-[0-9a-f]+|veth|virbr\d*|vmnet\d*|vboxnet\d*|wsl|tailscale\d*|utun\d*|tun\d*|tap\d*|wg\d*|zt|lo\b)/i;
+const VIRTUAL_IFACE_NAME_RE = /(vethernet|wsl|hyper-v|docker|vmware|virtualbox|tailscale|zerotier|loopback|bluetooth|clash|mihomo|sing-box)/i;
+
+function isVirtualInterfaceName(iface: string): boolean {
+  const name = iface.trim();
+  return VIRTUAL_IFACE_PREFIX_RE.test(name) || VIRTUAL_IFACE_NAME_RE.test(name);
+}
+
+function subnetPriority(ip: string): number {
+  if (ip.startsWith('192.168.')) return 0;
+  if (ip.startsWith('10.')) return 1;
+  return 2;
+}
+
+function lanEndpoints(): LanRelayEndpoint[] {
+  const byIp = new Map<string, LanRelayEndpoint>();
+  for (const [iface, list] of Object.entries(networkInterfaces())) {
+    const virtual = isVirtualInterfaceName(iface);
     for (const ni of list ?? []) {
-      if (ni.family === 'IPv4' && !ni.internal && isPrivateLanIp(ni.address)) out.add(ni.address);
+      if (ni.family !== 'IPv4' || ni.internal || !isPrivateLanIp(ni.address)) continue;
+      const existing = byIp.get(ni.address);
+      if (existing && !existing.virtual) continue;
+      byIp.set(ni.address, {
+        ip: ni.address,
+        iface,
+        url: `wss://${ni.address}:${LAN_RELAY_PORT}`,
+        pwaUrl: `https://${ni.address}:${LAN_RELAY_PORT}`,
+        ...(virtual ? { virtual: true } : {}),
+      });
     }
   }
-  return [...out].sort();
+  return [...byIp.values()].sort((a, b) => {
+    const av = a.virtual ? 1 : 0;
+    const bv = b.virtual ? 1 : 0;
+    if (av !== bv) return av - bv;
+    const as = subnetPriority(a.ip);
+    const bs = subnetPriority(b.ip);
+    if (as !== bs) return as - bs;
+    return a.ip.localeCompare(b.ip);
+  });
 }
 
 function arraysEqual(a: string[], b: string[]): boolean {

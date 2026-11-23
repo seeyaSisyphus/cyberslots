@@ -13,7 +13,7 @@ import { writeFileSync } from 'node:fs';
 import { BrowserWindow, dialog, ipcMain } from 'electron';
 import { DialogDirKey, rememberDirFrom, withRememberedDir } from '../dialogDir';
 
-import { applyRemoteProviderConfigPatch, sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin, REMOTE_PROTOCOL_VERSION, type RemotePushDeviceView, type RemoteQueueConsumedItem, type RemoteQueuedItem, type RemoteStatusView } from '@shared/remote';
+import { applyRemoteProviderConfigPatch, isValidRemoteProviderId, sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin, REMOTE_PROTOCOL_VERSION, type RemotePushDeviceView, type RemoteQueueConsumedItem, type RemoteQueuedItem, type RemoteStatusView } from '@shared/remote';
 import type { RemoteConfigureRequest, RemotePairingResult, RemoteScreencastInputConfigureRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { RemoteSettings, RemoteScreencastInputSettings } from '@shared/types';
@@ -150,10 +150,13 @@ export function registerRemoteIpc(service: RemoteService | undefined, settings: 
       next = { ...next, hostSecretEncrypted: encryptSecret(generateHostSecret()) };
       log.info(SCOPE, 'host secret generated', { rotated: req.rotateSecret === true });
     }
+    if (req.retryProviderId !== undefined && (typeof req.retryProviderId !== 'string' || !isValidRemoteProviderId(req.retryProviderId))) {
+      throw new Error('invalid provider id');
+    }
     next = { ...next, enabled: req.enabled };
     settings.set({ remote: next });
     if (!req.enabled) svc.pairing.invalidate(); // 停用时作废未消费的邀请码
-    svc.updateConfig();
+    svc.updateConfig(req.retryProviderId ? { forceProviderId: req.retryProviderId } : undefined);
     log.info(SCOPE, 'configured', { enabled: req.enabled, relayUrlChanged: req.relayUrl !== undefined });
     return svc.statusView();
   });

@@ -7,13 +7,14 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { Bell, BellOff, RefreshCw, X } from 'lucide-react';
+import { Bell, BellOff, Compass, RefreshCw, X } from 'lucide-react';
 import QRCode from 'qrcode';
 
+import { buildRemoteSetupPrompt } from '@shared/remoteSetupPrompt';
 import type { AppSettings } from '@shared/types';
 import { DEVICE_TRUST_HOURS_MAX, DEVICE_TRUST_HOURS_MIN, type RemotePushDeviceView, type RemoteRelayLegView, type RemoteStatusView } from '@shared/remote';
 import type { RemoteConfigureRequest, RemoteScreencastInputConfigureRequest } from '@shared/ipc';
-import { useT } from '../i18n';
+import { useLang, useT } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { rlog } from '../log/logger';
 import { confirmAction } from '../store/confirmStore';
@@ -21,6 +22,7 @@ import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { SettingGroup, SettingInfoTip, SettingRow } from './SettingRow';
 import {
+  type PaneProps,
   Section,
   Segmented,
   SETTINGS_BTN_ACCENT_CLS,
@@ -30,8 +32,11 @@ import {
   Toggle,
 } from './SettingsPrimitives';
 import { LanRelayCard } from './SettingsRemoteLan';
+import { RemotePromptTipButton } from './SettingsRemotePromptTip';
 import { GenericRelayProviderCard } from './SettingsRemoteProviderCard';
 import { TailscaleRelayCard } from './SettingsRemoteTailscale';
+import { RemoteSetupWizard } from './SettingsRemoteWizard';
+import { detectRendererPlatform, shouldAutoOpenWizard } from './settingsRemoteWizardModel';
 /** 已由定制专卡渲染的内建通道 id；其余通道由 GenericRelayProviderCard 自动渲染。 */
 const BESPOKE_PROVIDER_IDS = new Set(['tailscale', 'lan']);
 
@@ -64,9 +69,23 @@ function legLabel(leg: RemoteRelayLegView, status: RemoteStatusView, t: ReturnTy
   return String(kind);
 }
 
-export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Element {
+export function RemoteSection({
+  settings,
+  commit,
+  searchQuery,
+}: {
+  settings: AppSettings;
+  commit?: PaneProps['commit'];
+  searchQuery?: string;
+}): JSX.Element {
   const t = useT();
+  const lang = useLang();
+  const platform = detectRendererPlatform();
   const [status, setStatus] = useState<RemoteStatusView | null>(null);
+  const wizardInitRef = useRef(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [advancedExpanded, setAdvancedExpanded] = useState(false);
+  const baselineDeviceIdsRef = useRef<Set<string>>(new Set());
   const statusPushVersion = useRef(0);
   const configureSeq = useRef(0);
   // relayUrl 草稿：输入过程不落盘，Enter/blur 提交。
@@ -103,21 +122,28 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
   const [pinNotice, setPinNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    // 先订阅再拉取：订阅前的状态变更不会漏（规格 4.9）。
-    const unsub = window.cyberslots.onRemoteStatus((s) => {
-      statusPushVersion.current += 1;
+    const applyStatus = (s: RemoteStatusView): void => {
       setStatus(s);
       setRelayDraft((prev) => (draftTouched.current ? prev : s.relayUrl));
       setTrustDraft((prev) => (trustTouched.current ? prev : String(s.deviceTrustHours)));
+      if (!wizardInitRef.current) {
+        wizardInitRef.current = true;
+        const autoOpen = shouldAutoOpenWizard(s);
+        setWizardOpen(autoOpen);
+        if (autoOpen) baselineDeviceIdsRef.current = new Set(s.devices.map((d) => d.deviceId));
+      }
+    };
+    // 先订阅再拉取：订阅前的状态变更不会漏（规格 4.9）。
+    const unsub = window.cyberslots.onRemoteStatus((s) => {
+      statusPushVersion.current += 1;
+      applyStatus(s);
     });
     const pushAtStart = statusPushVersion.current;
     void window.cyberslots
       .remoteGetStatus()
       .then((s) => {
         if (statusPushVersion.current !== pushAtStart) return;
-        setStatus(s);
-        setRelayDraft((prev) => (draftTouched.current ? prev : s.relayUrl));
-        setTrustDraft((prev) => (trustTouched.current ? prev : String(s.deviceTrustHours)));
+        applyStatus(s);
       })
       .catch(() => undefined);
     void window.cyberslots
@@ -198,7 +224,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
     setExtraDraft('');
   };
 
-  const configureProvider = (id: string, v: boolean): void => {
+  const configureProvider = (id: string, v: boolean, retry = false): void => {
     const requestId = (providerRequestSeq.current.get(id) ?? 0) + 1;
     providerRequestSeq.current.set(id, requestId);
     setProviderErrors((current) => {
@@ -206,11 +232,15 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
       delete next[id];
       return next;
     });
-    void requestConfigure({ enabled: status?.enabled ?? false, providers: { [id]: { enabled: v } } })
+    void requestConfigure({
+      enabled: status?.enabled ?? false,
+      providers: { [id]: { enabled: v } },
+      ...(retry ? { retryProviderId: id } : {}),
+    })
       .then(() => {
         if (providerRequestSeq.current.get(id) !== requestId) return;
         if (id === 'lan') setLanCertSaved(null);
-        rlog.info('remote', 'relay provider toggled', { id, enabled: v });
+        rlog.info('remote', 'relay provider toggled', { id, enabled: v, retry });
       })
       .catch((err) => {
         if (providerRequestSeq.current.get(id) === requestId) {
@@ -412,9 +442,96 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
       : status.connected
         ? t('remoteStatusConnected')
         : `${t('remoteStatusConnecting')}${status.reconnectAttempt > 1 ? ` (#${status.reconnectAttempt})` : ''}`;
+  const showFullSettings = !wizardOpen || advancedExpanded || Boolean(searchQuery?.trim());
+  const vpsPrompt = buildRemoteSetupPrompt({ channel: 'vps', lang, platform });
+
+  const openWizard = (): void => {
+    baselineDeviceIdsRef.current = new Set(status.devices.map((d) => d.deviceId));
+    setWizardOpen(true);
+  };
 
   return (
     <div className="space-y-6">
+      {wizardOpen ? (
+        <RemoteSetupWizard
+          status={status}
+          settings={settings}
+          commit={commit}
+          baselineDeviceIds={baselineDeviceIdsRef.current}
+          relayDraft={relayDraft}
+          relayInvalid={relayInvalid}
+          isWs={isWs}
+          onRelayDraftChange={(val) => {
+            draftTouched.current = true;
+            setRelayDraft(val);
+          }}
+          onCommitRelayUrl={commitRelayUrl}
+          onConfigure={async (req) => {
+            setProviderErrors((current) => {
+              if (!('wizard' in current)) return current;
+              const next = { ...current };
+              delete next.wizard;
+              return next;
+            });
+            try {
+              await requestConfigure(req);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              setProviderErrors((current) => ({
+                ...current,
+                wizard: t('remoteProviderConfigureFailed').replace('{error}', msg),
+              }));
+              rlog.error('remote', 'wizard configure failed', undefined, err);
+            }
+          }}
+          onRetryProvider={(id) => configureProvider(id, true, true)}
+          onExportLanCert={() => void exportLanCert()}
+          lanCertSaved={lanCertSaved}
+          lanCertError={lanCertError}
+          providerErrors={providerErrors}
+          secretShown={secretShown}
+          secretValue={secretValue}
+          secretError={secretError}
+          onShowSecret={() => void showSecret()}
+          onCopy={(text, key) => void copyText(text, key)}
+          isCopied={isCopied}
+          qrBusy={qrBusy}
+          qrDataUrl={qrDataUrl}
+          qrCountdown={qrCountdown}
+          qrError={qrError}
+          onGenerateQr={() => void generateQr()}
+          onDismiss={() => {
+            setWizardOpen(false);
+            setAdvancedExpanded(false);
+          }}
+        />
+      ) : (
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={openWizard}
+            className={`inline-flex items-center gap-1.5 ${SETTINGS_BTN_GHOST_CLS}`}
+          >
+            <Compass size={13} className="text-accent" />
+            <span>{t('remoteWizardOpen')}</span>
+          </button>
+        </div>
+      )}
+
+      {wizardOpen && (
+        <div className="flex justify-center">
+          <button
+            type="button"
+            onClick={() => setAdvancedExpanded((v) => !v)}
+            className={SETTINGS_BTN_GHOST_CLS}
+          >
+            {advancedExpanded ? t('remoteWizardAdvancedHide') : t('remoteWizardAdvancedShow')}
+          </button>
+        </div>
+      )}
+
+      {showFullSettings && (
+      <>
       {/* 总开关与设备信任窗口 */}
       <SettingGroup>
         <SettingRow label={t('remoteEnableLabel')} hint={t('remoteEnableHint')}>
@@ -442,10 +559,15 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
         </SettingRow>
       </SettingGroup>
 
-      {/* closeBehavior=quit 提醒：关窗即退出，远程不可用 */}
+      {/* closeBehavior=quit 提醒：仅 Windows 支持缩到托盘，其余系统提示保持窗口开启 */}
       {status.enabled && settings.closeBehavior === 'quit' && (
-        <div data-settings-row className="rounded-xl border border-warn/35 bg-warn/10 px-4 py-3 text-[12px] leading-5 text-warn">
-          {t('remoteQuitWarn')}
+        <div data-settings-row className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warn/35 bg-warn/10 px-4 py-3 text-[12px] leading-5 text-warn">
+          <span className="min-w-0 flex-1">{platform === 'win32' ? t('remoteQuitWarn') : t('remoteWizardKeepOpenTip')}</span>
+          {platform === 'win32' && commit && (
+            <button type="button" onClick={() => commit({ closeBehavior: 'tray' })} className={SETTINGS_BTN_GHOST_CLS}>
+              {t('remoteQuitSwitchTray')}
+            </button>
+          )}
         </div>
       )}
 
@@ -454,15 +576,26 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
         <div className="space-y-3">
           {/* 主中继地址 + 分腿实时状态 + 多归地址 */}
           <div data-settings-row data-settings-hint={t('remoteRelayUrlHint')} className={`group/row ${SETTINGS_CARD_CLS}`}>
-            <div className="flex items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-1 text-ui font-medium text-ink">
                 <span>{t('remoteRelayUrl')}</span>
                 <SettingInfoTip content={t('remoteRelayUrlHint')} />
               </div>
-              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-line bg-bg px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft">
-                <StatusDot status={status} />
-                <span>{statusLabel}</span>
-              </span>
+              <div className="flex items-center gap-2">
+                <RemotePromptTipButton
+                  label={t('remoteVpsPromptBtn')}
+                  tipTitle={t('remoteVpsPromptTipTitle')}
+                  prompt={vpsPrompt}
+                  copyKey="vps-prompt"
+                  isCopied={isCopied}
+                  onCopy={(text, key) => void copyText(text, key)}
+                  compact
+                />
+                <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-line bg-bg px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft">
+                  <StatusDot status={status} />
+                  <span>{statusLabel}</span>
+                </span>
+              </div>
             </div>
             <input
               value={relayDraft}
@@ -544,7 +677,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
             isCopied={isCopied}
             onCopy={(text, key) => void copyText(text, key)}
             onToggle={(v) => configureProvider('tailscale', v)}
-            onRetry={() => configureProvider('tailscale', true)}
+            onRetry={() => configureProvider('tailscale', true, true)}
           />
 
           {/* 局域网中继（内置本机腿）：wss 自签证书，手机安装一次证书后局域网直连 */}
@@ -570,7 +703,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
               isCopied={isCopied}
               onCopy={(text, key) => void copyText(text, key)}
               onToggle={configureProvider}
-              onRetry={(id) => configureProvider(id, true)}
+              onRetry={(id) => configureProvider(id, true, true)}
             />
           ))}
         </div>
@@ -926,6 +1059,8 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
           </div>
         </div>
       </Section>
+      </>
+      )}
     </div>
   );
 }

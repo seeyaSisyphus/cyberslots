@@ -18,6 +18,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
+import { RELAY_MAX_PAYLOAD_MIB } from '@shared/remote';
+import { buildRemoteSetupPrompt } from '@shared/remoteSetupPrompt';
 
 const ROOT = join(import.meta.dirname, '..', '..', '..');
 const relaySrc = readFileSync(join(ROOT, 'resources', 'relay-server', 'relay.js'), 'utf8');
@@ -58,5 +60,14 @@ describe('中继单帧上限：relay ⇄ host 同口径', () => {
       expect(src).toMatch(/data\.length\s*>\s*SOFT_PAYLOAD_WARN/);
       expect(src).toMatch(/bytes:\s*data\.length/);
     }
+  });
+
+  it('VPS 配置提示词提及的 RELAY_* 环境变量与单帧上限与 relay.js 源码完全一致', () => {
+    const prompt = buildRemoteSetupPrompt({ channel: 'vps', lang: 'zh', platform: 'linux' });
+    for (const envName of ['RELAY_HOST', 'RELAY_PORT', 'RELAY_TRUST_PROXY_IP', 'RELAY_STATIC_DIR', 'RELAY_HOST_SECRET']) {
+      expect(relaySrc).toContain(envName);
+      expect(prompt).toContain(envName);
+    }
+    expect(constOf(relaySrc, 'MAX_PAYLOAD', 'relay.js')).toBe(RELAY_MAX_PAYLOAD_MIB * MIB);
   });
 });

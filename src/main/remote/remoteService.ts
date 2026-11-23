@@ -527,7 +527,7 @@ export class RemoteService {
 
   /** 设置变更后调用：按新配置对账各通道与腿集合（syncLegs 内含增删/重建与 pushStatus）；
    *  无关设置变更保活既有连接，禁用时全腿拆除并清空全部状态。 */
-  updateConfig(): void {
+  updateConfig(opts?: { forceProviderId?: string }): void {
     if (this.disposed) return;
     // 通知中心全量对账：禁用期间积压的旧通知不补发系统通知。
     this.knownNotificationIds = new Set(this.deps.notifications.list?.().map((i) => i.id) ?? []);
@@ -549,7 +549,7 @@ export class RemoteService {
     }
     for (const provider of this.orderedProviders()) {
       try {
-        provider.sync();
+        provider.sync(opts?.forceProviderId === provider.id ? { force: true } : undefined);
       } catch (err) {
         this.reportProviderError(provider, err);
       }
@@ -935,6 +935,10 @@ export class RemoteService {
     const latestMetrics = getDeviceMonitor().getLatestMetrics();
     if (latestMetrics) {
       this.pushTo(conn.connId, 'device.metrics', latestMetrics);
+    }
+    if (type === 'invite' || type === 'transfer') {
+      // 新设备入列：立即推送状态快照，确保桌面配对向导与设备列表实时收到更新。
+      this.pushStatus();
     }
   }
 

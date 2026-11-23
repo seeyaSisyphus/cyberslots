@@ -767,6 +767,16 @@ export interface MobileOnlyTranslations {
   pairFailed: string;
   pairSuccess: string;
   scanHelp: string;
+  pairWhereToGet: string;
+  pairWhereToGetSteps: string;
+  pairScannedEntryUrl: string;
+  pairCameraDenied: string;
+  pairErrHostOffline: string;
+  pairErrCapacity: string;
+  pairErrMixedContent: string;
+  pairErrTailscale: string;
+  pairErrLanCert: string;
+  pairErrTimeout: string;
 
   // Workspace & Files
   workspaceTitle: string;

@@ -171,6 +171,12 @@ export type { OmpAccountQuota, OmpModelFamily, OmpQuota, OmpQuotaWindow, Provide
 export const REMOTE_PROTOCOL_VERSION = 1;
 /** Tailscale Serve 通道固定使用的本机回环与外部 HTTPS 端口（避开 443 与 LAN 9190）。 */
 export const TAILSCALE_RELAY_PORT = 9191;
+/** 内置局域网自签 wss 中继固定端口（避开手动部署常用的 9090）。 */
+export const LAN_RELAY_PORT = 9190;
+/** 手动自建 VPS relay 默认本机监听端口。 */
+export const VPS_RELAY_DEFAULT_PORT = 9090;
+/** Relay ⇄ Host 协议单帧解压后硬上限（MiB，与 relay.js / relayLeg.ts 同口径）。 */
+export const RELAY_MAX_PAYLOAD_MIB = 32;
 
 /** 远程传输通道归属类型：内置类型 + 开放 string 扩展（新增通道无需改枚举即可透传）。 */
 export type RelayTransportKind = 'primary' | 'tailscale' | 'lan' | 'extra' | (string & {});
@@ -2176,12 +2182,25 @@ export interface AuthResult {
   resume?: RemoteAuthResume;
 }
 
+/** 单个内置局域网中继端点（多网卡按优先度排序）。 */
+export interface LanRelayEndpoint {
+  ip: string;
+  iface?: string;
+  url: string;
+  pwaUrl: string;
+  virtual?: boolean;
+}
+
 /** 内置局域网中继状态视图（设置页卡片数据源）。 */
 export interface LanRelayView {
   enabled: boolean;
   running: boolean;
-  /** 手机端应使用的 wss 地址（首个 LAN IPv4）；未运行/无局域网地址为 null。 */
+  /** 手机端应使用的 wss 地址（优先物理局域网 IPv4）；未运行/无局域网地址为 null。 */
   url: string | null;
+  /** 手机浏览器打开内置 PWA 的 https 地址（优先物理局域网 IPv4）；未运行为 null/省略。 */
+  pwaUrl?: string | null;
+  /** 本机全部可用私网端点（物理网卡优先，虚拟网卡降权）。 */
+  endpoints?: LanRelayEndpoint[];
   error?: string;
 }
 
@@ -2209,6 +2228,8 @@ export interface TailscaleRelayView {
   dnsName?: string;
   /** 若 Tailnet 尚未开启 Serve / HTTPS，CLI 返回的控制台开启链接。 */
   actionUrl?: string;
+  /** true = 正在 120s 授权等待窗口内，网页批准后自动绿灯；省略/false = 已结束需重试。 */
+  awaitingApproval?: boolean;
   error?: string;
 }
 

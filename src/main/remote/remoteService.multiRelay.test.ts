@@ -33,7 +33,8 @@ vi.mock('ws', () => {
 });
 
 import type { RemoteSettings } from '@shared/types';
-import { REMOTE_PROTOCOL_VERSION } from '@shared/remote';
+import { IPC } from '@shared/ipc';
+import { REMOTE_PROTOCOL_VERSION, type RemoteStatusView } from '@shared/remote';
 import type { SettingsStore } from '../config/settings';
 import { RemoteService, type RemoteServiceDeps } from './remoteService';
 
@@ -373,6 +374,51 @@ describe('RemoteService 多归（multi-homing）', () => {
       expect.objectContaining({ id: 'cloudflare', state: 'error', running: false, error: 'status boom' }),
     ]);
     expect(() => svc.registerProvider({ ...broken, id: 'invalidId' })).toThrow('invalid provider id');
+    svc.dispose();
+  });
+
+  it('invite 配对消费认证成功后立即向桌面推送最新 statusView（含新配对设备）', () => {
+    const remote: RemoteSettings = {
+      enabled: true,
+      relayUrl: 'wss://vps.example.com/ws',
+      hostId: 'b1ee489f-60a4-4670-82ef-2f341d21f032',
+      hostSecretEncrypted: 'encrypted',
+      devices: [],
+      deviceTrustHours: 168,
+    };
+    const send = vi.fn();
+    const fakeWin = { isDestroyed: () => false, webContents: { isLoading: () => false, send } } as never;
+    const svc = new RemoteService(
+      {
+        settings: settingsStore(remote),
+        sessions: {} as RemoteServiceDeps['sessions'],
+        notifications: {} as RemoteServiceDeps['notifications'],
+        cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
+      },
+      () => fakeWin,
+    );
+    const { offer } = svc.pairing.generateInvite();
+    const conn: ConnStateLike = {
+      connId: 'r0:c2',
+      rawConnId: 'c2',
+      leg: { sendRaw: vi.fn() },
+      authed: false,
+      authFailures: 0,
+      lastSeenAt: Date.now(),
+      rate: { tokens: 90, lastAt: Date.now(), overLimitStreak: 0 },
+    };
+    (svc as unknown as { conns: Map<string, ConnStateLike> }).conns.set(conn.connId, conn);
+    (svc as unknown as { handleAuth: (c: ConnStateLike, id: number, p: Record<string, unknown>) => void }).handleAuth(conn, 7, {
+      token: offer.invite,
+      type: 'invite',
+      deviceName: 'iPhone 16',
+      protocolVersion: REMOTE_PROTOCOL_VERSION,
+    });
+
+    const statusPushes = send.mock.calls.filter(([ch]) => ch === IPC.remoteStatusChanged);
+    expect(statusPushes.length).toBeGreaterThanOrEqual(1);
+    const latest = statusPushes[statusPushes.length - 1]![1] as RemoteStatusView;
+    expect(latest.devices.map((d) => d.deviceName)).toContain('iPhone 16');
     svc.dispose();
   });
 });

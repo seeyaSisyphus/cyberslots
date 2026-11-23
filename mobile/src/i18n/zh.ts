@@ -753,6 +753,16 @@ const mobileOnlyZh: MobileOnlyTranslations = {
   pairFailed: '配对失败，请检查配对码或中继地址是否有效',
   pairSuccess: '配对成功',
   scanHelp: '请将相机对准桌面「设置 - 远程连接」生成的二维码',
+  pairWhereToGet: '从哪获取配对码？',
+  pairWhereToGetSteps: '在电脑端打开 CyberSlots → 设置 → 工具 → 远程连接 → 完成通道启用后，点击「生成配对二维码」并用本页扫描。',
+  pairScannedEntryUrl: '你扫到的是网页入口地址码，请先用电脑端的「生成配对二维码」再扫描。',
+  pairCameraDenied: '无法打开相机（需 HTTPS 与相机权限）；也可在下方粘贴配对码连接。',
+  pairErrHostOffline: '中继可达，但电脑端 CyberSlots 尚未连上中继。请检查电脑端状态是否为绿色已连接。',
+  pairErrCapacity: '电脑端已达最大手机连接上限，请在电脑端撤销旧设备或稍后重试。',
+  pairErrMixedContent: '当前 HTTPS 页面拦截了 ws:// 明文地址，请在电脑端改用 wss://、Tailscale 或局域网加密通道。',
+  pairErrTailscale: '无法连接 Tailscale 通道（*.ts.net），请确认手机已开启 Tailscale 并登录同一账号。',
+  pairErrLanCert: '无法连接局域网加密通道，请确认与电脑在同一 Wi-Fi，且手机已安装并信任电脑端导出的 .crt 证书。',
+  pairErrTimeout: '连接中继超时，请检查手机网络与电脑端通道状态后重试。',
 
   // Workspace & Files
   workspaceTitle: '工作区',

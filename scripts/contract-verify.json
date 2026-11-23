@@ -2928,6 +2928,31 @@
       "owner": [
         "src/main/engine/dsh/DshServerHost.ts"
       ]
+    },
+    "657": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/relayProvider.test.ts",
+        "src/main/remote/remoteService.multiRelay.test.ts",
+        "src/renderer/src/components/SettingsRemoteProvider.test.tsx"
+      ],
+      "owner": [
+        "src/main/remote/relayProvider.ts",
+        "src/main/remote/providerRegistry.ts",
+        "src/main/remote/configuredRelayProvider.ts",
+        "src/main/remote/remoteService.ts",
+        "src/shared/remote.ts"
+      ]
+    },
+    "658": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/remoteSetupPrompt.test.ts"
+      ],
+      "owner": [
+        "src/shared/remoteSetupPrompt.ts",
+        "src/renderer/src/components/SettingsRemotePromptTip.tsx"
+      ]
     }
   }
 }

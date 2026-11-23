@@ -15,6 +15,7 @@ import type { RemoteStatusView } from '@shared/remote';
 import { applySettingsSearchHighlights } from './SettingRow';
 import { RemoteSection } from './SettingsRemote';
 import { LanRelayCard } from './SettingsRemoteLan';
+import { RemotePromptTipButton } from './SettingsRemotePromptTip';
 import { GenericRelayProviderCard } from './SettingsRemoteProviderCard';
 
 let roots: Array<{ root: Root; el: HTMLElement }> = [];
@@ -405,5 +406,225 @@ describe('LanRelayCard / GenericRelayProviderCard / RemoteSection 可扩展解�
     expect(hits.length).toBeGreaterThan(0);
     const sections = [...el.querySelectorAll<HTMLElement>('section[data-settings-section]')];
     expect(sections.every((sec) => !sec.classList.contains('settings-search-hit'))).toBe(true);
+  });
+
+  it('LanRelayCard 暴露 pwaUrl 时支持多网卡端点选择与入口二维码切换，未运行禁止导出证书', async () => {
+    const onCopy = vi.fn();
+    const el = mount(
+      <LanRelayCard
+        remoteEnabled={true}
+        lanRelay={{
+          enabled: true,
+          running: true,
+          url: 'wss://192.168.1.20:9190',
+          pwaUrl: 'https://192.168.1.20:9190',
+          endpoints: [
+            { ip: '192.168.1.20', iface: 'wlan0', url: 'wss://192.168.1.20:9190', pwaUrl: 'https://192.168.1.20:9190' },
+            { ip: '10.0.0.5', iface: 'vEthernet', url: 'wss://10.0.0.5:9190', pwaUrl: 'https://10.0.0.5:9190', virtual: true },
+          ],
+        }}
+        lanCertSaved={null}
+        isCopied={() => false}
+        onCopy={onCopy}
+        onToggle={vi.fn()}
+        onExportCert={vi.fn()}
+      />,
+    );
+
+    const ep2Btn = el.querySelector<HTMLButtonElement>('button[aria-label="10.0.0.5 (vEthernet)"]')!;
+    act(() => {
+      ep2Btn.click();
+    });
+    expect(el.textContent).toContain('https://10.0.0.5:9190');
+
+    const qrBtn = [...el.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes('入口二维码'))!;
+    await act(async () => {
+      qrBtn.click();
+      await Promise.resolve();
+    });
+    expect(h.toDataURL).toHaveBeenCalledWith('https://10.0.0.5:9190', { width: 196, margin: 1 });
+    expect(el.querySelector('img[alt="LAN PWA URL QR"]')).not.toBeNull();
+
+    const elStopped = mount(
+      <LanRelayCard
+        remoteEnabled={true}
+        lanRelay={{ enabled: true, running: false, url: null }}
+        lanCertSaved={null}
+        isCopied={() => false}
+        onCopy={vi.fn()}
+        onToggle={vi.fn()}
+        onExportCert={vi.fn()}
+      />,
+    );
+    const exportDisabled = [...elStopped.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('导出手机证书'),
+    )!;
+    expect(exportDisabled.disabled).toBe(true);
+  });
+
+  it('RemotePromptTipButton 页内不平铺正文，支持一键复制且点击预览钮通过 Tip 弹出脱敏内容', async () => {
+    const onCopy = vi.fn();
+    const promptText = '# 脱敏提示词\nRELAY_HOST_SECRET=<YOUR_HOST_SECRET>';
+    const el = mount(
+      <RemotePromptTipButton
+        label="AI 配置提示词"
+        tipTitle="自建 VPS 中继部署提示词"
+        prompt={promptText}
+        copyKey="vps-tip"
+        isCopied={() => false}
+        onCopy={onCopy}
+      />,
+    );
+
+    // 初始页内绝不平铺提示词正文
+    expect(el.textContent).not.toContain('RELAY_HOST_SECRET=');
+    expect(document.body.textContent).not.toContain('RELAY_HOST_SECRET=');
+
+    const copyBtn = el.querySelector<HTMLButtonElement>('button[aria-label="AI 配置提示词"]')!;
+    act(() => {
+      copyBtn.click();
+    });
+    expect(onCopy).toHaveBeenCalledWith(promptText, 'vps-tip');
+
+    const previewBtn = el.querySelector<HTMLButtonElement>('button[aria-label="预览提示词内容"]')!;
+    await act(async () => {
+      previewBtn.click();
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).toContain('RELAY_HOST_SECRET=<YOUR_HOST_SECRET>');
+    expect(document.body.textContent).toContain('已脱敏：不含密钥、设备令牌与公网 IP');
+  });
+
+  it('新用户未配置态自动展开向导、点击方案自动联动总开关，支持搜索强展、配对完成与 Windows 托盘切换', async () => {
+    const writeText = vi.fn(async (_text: string) => undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', configurable: true });
+
+    let statusListener: ((s: RemoteStatusView) => void) | null = null;
+    const initialStatus = baseStatus({ enabled: false, connected: false, hostId: '', hostSecretPresent: false });
+    const remoteConfigure = vi.fn(async () => initialStatus);
+    const commit = vi.fn();
+
+    window.cyberslots = new Proxy(
+      {
+        onRemoteStatus: (cb: (s: RemoteStatusView) => void) => {
+          statusListener = cb;
+          return () => {
+            statusListener = null;
+          };
+        },
+        remoteGetStatus: async () => initialStatus,
+        remotePushList: async () => [],
+        remoteConfigure,
+        remoteGeneratePairing: async () => ({ pairingCode: 'cyberslots-pair:v1:abc', expiresAt: Date.now() + 600_000 }),
+      } as unknown as typeof window.cyberslots,
+      {
+        get(target, prop) {
+          if (prop in target) return Reflect.get(target, prop);
+          return () => Promise.resolve(undefined);
+        },
+      },
+    );
+
+    const el = mount(<RemoteSection settings={{ closeBehavior: 'quit' } as never} commit={commit} searchQuery="" />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 初次未配置默认展开向导，高级区块默认收起，默认 Tailscale 面板直接暴露开启检测按钮
+    expect(el.textContent).toContain('远程控制快速向导');
+    expect(el.querySelectorAll('[data-settings-section-title]')).toHaveLength(0);
+
+    const enableTsBtn = [...el.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('启用并检测 Tailscale'),
+    )!;
+    expect(enableTsBtn).toBeTruthy();
+    await act(async () => {
+      enableTsBtn.click();
+      await Promise.resolve();
+    });
+    expect(remoteConfigure).toHaveBeenCalledWith({
+      enabled: true,
+      providers: { tailscale: { enabled: true } },
+    });
+
+    // 切选自建 VPS：自动回滚未就绪的 Tailscale 并保持总开关启用，就地暴露 AI 配置提示词（页内无正文、点击直接复制）
+    const vpsOption = el.querySelector<HTMLButtonElement>('button[data-wizard-option="vps"]')!;
+    await act(async () => {
+      vpsOption.click();
+      await Promise.resolve();
+    });
+    expect(remoteConfigure).toHaveBeenLastCalledWith({
+      enabled: true,
+      providers: { tailscale: { enabled: false } },
+    });
+    expect(el.textContent).toContain('AI 配置提示词');
+    expect(el.textContent).not.toContain('RELAY_HOST_SECRET=<YOUR_HOST_SECRET>');
+
+    const vpsPromptBtn = el.querySelector<HTMLButtonElement>('button[aria-label="AI 配置提示词"]')!;
+    await act(async () => {
+      vpsPromptBtn.click();
+      await Promise.resolve();
+    });
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText.mock.calls[0]?.[0]).toContain('<YOUR_HOST_SECRET>');
+
+    // 模拟主进程推送新设备配对成功 + 通道绿灯
+    await act(async () => {
+      statusListener?.(
+        baseStatus({
+          enabled: true,
+          connected: true,
+          relayUrl: 'wss://vps.example.com/ws',
+          relays: [{ url: 'wss://vps.example.com/ws', kind: 'primary', connected: true, reconnectAttempt: 0 }],
+          canGeneratePairing: true,
+          devices: [{ deviceId: 'dev-new', deviceName: 'iPhone 16', pairedAt: 100, lastSeenAt: 100 }],
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(el.textContent).toContain('配对成功！手机「iPhone 16」已连接');
+    const trayBtn = [...el.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('一键改为关闭时缩到托盘'),
+    )!;
+    act(() => {
+      trayBtn.click();
+    });
+    expect(commit).toHaveBeenCalledWith({ closeBehavior: 'tray' });
+
+    // 搜索关键词时同步强展下方 3 个常规分节，绝不漏搜
+    const elSearched = mount(<RemoteSection settings={{ closeBehavior: 'tray' } as never} commit={commit} searchQuery="触控" />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(elSearched.querySelectorAll('[data-settings-section-title]')).toHaveLength(3);
+  });
+
+  it('safeStorage 不可用与 remote unavailable 态显示前置阻断而非向导操作', async () => {
+    const blocked = baseStatus({ enabled: false, connected: false, safeStorageAvailable: false });
+    window.cyberslots = new Proxy(
+      {
+        onRemoteStatus: () => () => undefined,
+        remoteGetStatus: async () => blocked,
+        remotePushList: async () => [],
+      } as unknown as typeof window.cyberslots,
+      {
+        get(target, prop) {
+          if (prop in target) return Reflect.get(target, prop);
+          return () => Promise.resolve(undefined);
+        },
+      },
+    );
+
+    const el = mount(<RemoteSection settings={{ closeBehavior: 'tray' } as never} />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(el.textContent).toContain('safeStorage');
+    expect(el.querySelector('button[data-wizard-option="tailscale"]')).toBeNull();
   });
 });

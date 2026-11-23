@@ -1624,6 +1624,8 @@ export interface RemoteConfigureRequest {
   lanRelayEnabled?: boolean;
   /** 兼容旧版：Tailscale Serve 免费加密通道开关；省略 = 保持当前值。 */
   tailscaleRelayEnabled?: boolean;
+  /** 显式重试指定通道（强制重新探测/拉起；不传则不打断正在等审批的通道）。 */
+  retryProviderId?: string;
   /** true = 强制生成新 hostSecret 覆盖旧值（旧密钥立即失效，需同步 VPS env）。 */
   rotateSecret?: boolean;
   /** 设备信任窗口（小时，1–8760）；省略 = 保持当前值。 */

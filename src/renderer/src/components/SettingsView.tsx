@@ -184,7 +184,8 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   'tool-title': ['titleGen', 'titleGenProgram', 'titleGenAi', 'titleGenBaseUrl', 'titleGenApiKey', 'titleGenModel'],
   'tool-worktree': ['worktreePromptCommitLabel', 'worktreePromptConflictLabel', 'worktreePromptReset', 'wtManageSection', 'wtManageBranchesSection'],
   'tool-remote': [
-    'remoteEnableLabel', 'remoteRelaysSection', 'remoteRelayUrl', 'remoteTailscaleLabel', 'remoteLanRelayLabel',
+    'remoteEnableLabel', 'remoteWizardTitle', 'remoteWizardOpen', 'remoteVpsPromptBtn', 'remoteTailscalePromptBtn',
+    'remoteRelaysSection', 'remoteRelayUrl', 'remoteTailscaleLabel', 'remoteLanRelayLabel',
     'remoteDeviceTrustLabel', 'remoteMobilePrefsTitle', 'remoteCastLabel',
     'remotePairingSection', 'remoteHostSecret', 'remoteGenerateQr', 'remoteDevices', 'remotePushDevices',
   ],
@@ -621,7 +622,7 @@ export default function SettingsView(): JSX.Element | null {
             {category === 'storage' && <StoragePane settings={settings} commit={commit} />}
             {category === 'pricing' && <PricingPane settings={settings} commit={commit} />}
             {category === 'tools' && <ToolsOverviewPane onOpenTool={setCategory} />}
-            {isTool(category) && <ToolPane tool={category} settings={settings} commit={commit} />}
+            {isTool(category) && <ToolPane tool={category} settings={settings} commit={commit} searchQuery={settingsQuery} />}
             {category === 'engines' && <EnginesOverviewPane settings={settings} commit={commit} onOpenEngine={setCategory} />}
             {isEngine(category) && <EnginePane engine={category} />}
             {category === 'race' && <RacePane settings={settings} commit={commit} />}
@@ -1163,7 +1164,7 @@ function ToolsOverviewPane({ onOpenTool }: { onOpenTool: (id: ToolId) => void })
 }
 
 /** 工具子页路由 — 每工具一个独立设置页（原 ToolsPane 拆开，避免单页过长）。 */
-function ToolPane({ tool, settings, commit }: { tool: ToolId } & PaneProps): JSX.Element {
+function ToolPane({ tool, settings, commit, searchQuery }: { tool: ToolId; searchQuery?: string } & PaneProps): JSX.Element {
   switch (tool) {
     case 'tool-browser':
       return <BrowserDesktopSection settings={settings} commit={commit} />;
@@ -1190,7 +1191,7 @@ function ToolPane({ tool, settings, commit }: { tool: ToolId } & PaneProps): JSX
         </>
       );
     case 'tool-remote':
-      return <RemoteSection settings={settings} />;
+      return <RemoteSection settings={settings} commit={commit} searchQuery={searchQuery} />;
     case 'tool-voice':
       return <VoiceSection settings={settings} commit={commit} />;
   }

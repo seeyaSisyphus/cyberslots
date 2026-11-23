@@ -467,6 +467,7 @@ export class TailscaleRelayService implements RelayTransportProvider {
       pwaUrl: running && this.dnsName ? `https://${this.dnsName}:${TAILSCALE_RELAY_PORT}` : null,
       ...(this.dnsName ? { dnsName: this.dnsName } : {}),
       ...(this.actionUrl ? { actionUrl: this.actionUrl } : {}),
+      ...(enabled && this.state === 'serve_disabled' && this.activeServeHandle ? { awaitingApproval: true } : {}),
       ...(this.lastError ? { error: this.lastError } : {}),
     };
   }
@@ -491,7 +492,7 @@ export class TailscaleRelayService implements RelayTransportProvider {
   }
 
   /** 设置变更/启动/重试时调用：按远程总开关、Provider 开关与当前密钥对账。 */
-  sync(): void {
+  sync(opts?: { force?: boolean }): void {
     if (this.disposed) return;
     if (!this.enabled()) {
       this.syncGen += 1;
@@ -511,11 +512,15 @@ export class TailscaleRelayService implements RelayTransportProvider {
     }
 
     // 已经健康运行且密钥未轮换：幂等保活。
-    if (this.state === 'running' && this.runtime.isRelayRunning() && this.activeSecret === secret) {
+    if (!opts?.force && this.state === 'running' && this.runtime.isRelayRunning() && this.activeSecret === secret) {
       return;
     }
     // 正在检查/拉起同一组密钥：避免重复并发探测。
-    if (this.state === 'checking' && this.activeSecret === secret) {
+    if (!opts?.force && this.state === 'checking' && this.activeSecret === secret) {
+      return;
+    }
+    // 正在 120s 网页授权窗口等待批准：普通配置保存不得打断在途 CLI 进程。
+    if (!opts?.force && this.state === 'serve_disabled' && this.activeServeHandle && this.activeSecret === secret) {
       return;
     }
 

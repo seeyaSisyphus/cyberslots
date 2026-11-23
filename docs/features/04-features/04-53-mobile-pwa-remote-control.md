@@ -1540,3 +1540,108 @@ mobile nav result:   0（未在版）   mobile asset result: 0（未在版）
 ### 行为口诀
 
 **「推送与快照都要带同一个宿主版本，谁新谁赢；快照只下原子事实，删项只许在快照不旧时成立；重连先补脏再重订阅，切主机整块清、草稿留着不动」**。
+
+## 52. 零 VPS 远程通道（Tailscale Serve）与可扩展通道提供方（2026-11-22/23，功能设计遗漏补齐 · 契约 657）
+
+用户问「开源发布要用户自备 VPS，远程功能门槛太高，我记得有个 T 开头的免费通道」；确认是 **Tailscale Serve**（WireGuard 加密 + 自动签发正规 HTTPS + 仅 Tailnet 内可见，Personal 档免费）后要求「基于 Tailscale Serve 落地」，并追加「Tailscale 和 VPS 的架构要做到高内聚低耦合，以后增加新通道不冲击现有架构」。
+
+### 52.1 判据
+
+- **功能设计遗漏一：通道接入方式只有「手工接线」一种**。原实现里 `RemoteService` 逐个持有 `LanRelayService` 具体类，`effectiveRelayUrls` / `advertisedRelayUrls` / `resolveCa` / `updateConfig` / `dispose` / `statusView` 各自点名拼接；配置与状态也平铺在共享层（`relayUrl` + `lanRelayEnabled` + 具体视图字段）。后果不是「少一处抽象」，而是**每加一条同类通道要改 8–10 处**（settings / ipc / sanitizer / 组装根 ×2 / 服务聚合 / 设置页标签与判断 / i18n），且前端只能靠「端口号 9191」反推通道来源。
+- **功能设计遗漏二：无 VPS 用户没有一等路径**。远程页把「中继地址」当唯一主入口、配对码按钮只在有可用中继时才亮，内置通道被当成附属分线。
+- 手机端**不需要改动**即接入新通道（`relayUrl` + `relayCandidates` 多归候选 + 探活换腿本来就是 URL 维度），这一点在落地时被保留为硬约束。
+
+### 52.2 通道本体：Tailscale Serve
+
+- `src/main/remote/tailscaleRelay.ts`（新建）：跨平台 CLI 探测（`platformTailscaleCandidates`）→ `tailscale status --json` 解析（`parseTailscaleStatusJson`）得 `Self.DNSName` 与 `BackendState` → 状态机 `not_installed` / `not_running` / `checking` / `permission_denied` / `magicdns_disabled` / `serve_disabled` / `running` / `error` → 固定端口 `TAILSCALE_RELAY_PORT = 9191`（避开 443 与 LAN 的 9190）。
+- 拉起**只绑回环**的明文 `relay.js`（`RELAY_HOST=127.0.0.1` + `RELAY_TRUST_PROXY_IP=1`，同时托管手机端 PWA 静态资源），再由 TLS 终结在最外层：`tailscale serve --bg --https=9191 http://127.0.0.1:9191`。
+- Tailnet 未开启 Serve / HTTPS 时 CLI 会打印授权链接并阻塞等待网页批准（最长 120s）：服务流式捕获该链接放进 `actionUrl`，视图额外下发 `awaitingApproval`；停用 / 退出只执行 `tailscale serve --https=9191 off`，**绝不用 `serve reset`**（会误删用户其它 Serve / Funnel 规则）。
+- `resources/relay-server/relay.js`：新增 `RELAY_HOST`（支持只绑 `127.0.0.1`）与 `RELAY_TRUST_PROXY_IP=1`（**仅**当底层 socket 来自 loopback 且首跳地址通过 `isIP` 校验时才采信 `X-Forwarded-For`，否则回落 socket 远端地址 —— 否则任意伪造头即可无限开限流桶）；`listen(PORT, HOST, onListening)` 改为端口真正就绪后再输出日志。同时收口两处健壮性：畸形 URI / WS URL 逐请求 `400` / 关连接（不再打崩进程）、`peers` 删除前做对象身份校验（旧 pair 迟到的 `close` 不再误删重连后的新 pair）。
+- 子进程托管抽成 `src/main/remote/managedRelayProcess.ts`（新建）：spawn、退避自愈、端口探活、`close` 收口、错误摘要解析；LAN 与 Tailscale 共用，LAN 保留原有父进程看门狗与端口回收。
+
+### 52.3 提供方抽象：`RelayTransportProvider` 注册表
+
+- `src/main/remote/relayProvider.ts`（新建）：`RelayTransportProvider` 只暴露 `id` / `priority` / `sync({ force })` / `dispose` / `legSpecs()` / `advertisedUrls()` / `view()` / 可选证书导出；聚合函数 `collectOrderedLegSpecs` / `collectOrderedAdvertisedUrls` 做稳定排序 + URL 去重（重复地址保留高优先级的元信息与自定义 `ca`）。
+- `configuredRelayProvider.ts`（新建）：把原先内联在 `RemoteService` 里的 VPS 主地址（`primary`，优先级 0）与额外中继（`extra`，100）正式收进同一抽象；Tailscale 10 / LAN 20 同接口接入，`providerRegistry.ts` 统一注册内建通道，`index.ts` 的两处组装不再各抄一遍。
+- `RemoteService` 改为持有一张通道表：`registerProvider` / `exportProviderCert(id)` / `syncLegs`，腿集合、CA 查找、配对候选、`hasPairingRelay`、状态投影、`dispose` 全部循环派生；单通道 `sync` / `dispose` 异常被隔离并记告警，不再拖垮全部通道；`dispose` 后通道回调不再重建腿，替换同 id 提供方时先换表再销毁旧实例并立即对账。
+- 配置通用化（`@shared/remote`）：`RemoteSettings.providers[id] = { enabled, options? }`，`RemoteConfigureRequest.providers[id] | null`；`isRemoteProviderEnabled` **以 `providers[id]` 为准**，legacy 顶层布尔（`lanRelayEnabled` / `tailscaleRelayEnabled`）只作双向兼容别名写入，同请求冲突时 `providers` 胜、`null` 删除不被 legacy 复活；`isValidRemoteProviderId` 拒绝原型链保留键与非法字符，`options` 截断不劈开 UTF-16 代理对。`DeviceRegistry.raw()` 改为全量透传 `settings.remote` 上的非受管扩展字段（契约 34，避免 `touchLastSeen` 抹掉未来通道配置）。
+- 状态通用化：`RemoteStatusView.relayProviders[]`（通用卡自动渲染）、每条腿带 `kind` / `label`（前端不再靠端口号猜来源）、`canGeneratePairing` 由主进程权威下发。
+- 设置页拆成 `SettingsRemoteTailscale.tsx` / `SettingsRemoteLan.tsx` / `SettingsRemoteProviderCard.tsx`（通用卡：开关、地址复制、可选入口二维码、重试），`SettingsRemote.tsx` 只负责编排。
+
+### 52.4 顺带收口的健壮性（纯 bug，不进功能正文）
+
+`tailscale serve off/on` 竞态（快速关→开残留映射、`off` 失败清标记后不再回收）、异步启动拒绝形成 unhandled rejection、重启探活续体在子进程退出后复活 `localUrl`、LAN Host Secret 轮换与运行中 IP 变化不重启、设置页配对二维码逆序生成展示过期码、前端配置回包逆序覆盖新状态、PIN 保存/清除假成功 —— 均在 `ded045d9` 一轮内按「串行等待 / 代次裁决 / 成功才清标记」收口。
+
+### 52.5 涉及文件
+
+`resources/relay-server/relay.js`；`src/main/remote/`：`configuredRelayProvider.ts`（新）、`providerRegistry.ts`（新）、`relayProvider.ts`（新）、`managedRelayProcess.ts`（新）、`tailscaleRelay.ts`（新）、`lanRelay.ts`、`remoteService.ts`、`remoteIpc.ts`、`index.ts`、`deviceRegistry.ts`；`src/main/config/settingsGroupSanitizers.ts`；`src/shared/{remote.ts,ipc.ts,domain/settings.ts}`；`src/renderer/src/components/{SettingsRemote,SettingsRemoteLan,SettingsRemoteProviderCard,SettingsRemoteTailscale,SettingsView}.tsx`、`src/renderer/src/i18n/domains/settings.ts`。
+
+### 52.6 验证
+
+`npm run typecheck` 四段 + 全链静态守卫通过；定向 `vitest` **24 文件 210 例全绿**（含 `relayProvider`、`managedRelayProcess`、`lanRelayLifecycle`、`relayPairLifecycle`、`relayLoopback`、`tailscaleRelay`、`remoteService.multiRelay`（含合成第三通道接入演练）、`remoteIpc`、`SettingsRemoteProvider`、`i18nParity` / `i18nEnglishPurity`）。按契约 417 **未跑全量**。
+
+### 52.7 待用户实测
+
+① 无 VPS 地址启用 Tailscale，确认出现 `https://<节点名>.ts.net:9191` 且可生成配对码；停用后 `tailscale serve status` 中 9191 映射消失、快速关→开无残留。② 启用局域网中继、导出并安装证书后配对；轮换 Host Secret 或切换本机网络/IP 后确认子进程换新密钥、通告新地址。
+
+### 行为口诀
+
+**「通道只注册不要再接线，腿集合与状态全循环派生；回环才信转发头，停通道只 off 不 reset」**。
+
+## 53. 新用户远程配置向导 + AI 提示词 Tip + 手机端配对探活（2026-11-23，功能设计遗漏补齐 + 纯 bug 修复 · 契约 657/658）
+
+用户问「新用户怎么引导配置远程」，设计稿评审后给出终版口径：**「也不需要展示提示词，就放个可以 tip 弹出内容和一键复制的即可，不需要一键会话。实施。界面要优雅，架构要高内聚低耦合」**。
+
+### 53.1 判据
+
+- **功能设计遗漏（主）**：首配没有任何场景分流 —— 一进页面就是总开关 + 看似必填的中继框 + 高级项（额外中继 / Host Secret / 触控口令）平铺；总开关关闭时子通道开关全部灰掉却不说为什么；「打开手机网页」与「扫码配对」割裂在两处，LAN 甚至没有入口二维码；Tailscale 的「正在等网页授权」与「授权窗口已超时、需去控制台开通」在视图上无法区分。属**系统设计时漏掉了「首配体验」这一层**。
+- **纯 bug（同期收口，不进功能正文）**：`handleAuth` 消费 `invite` / `transfer` 后不推状态（桌面永远收不到「已配对」）、LAN 多网卡按字典序取首个（`10.x` / `172.17.x` 的 Docker / WSL 虚拟口排真实 `192.168.x` 之前）、配对期停掉换腿后只盲连 `relays[0]`、Tailscale 授权等待期被任意 `remoteConfigure` 打断、手机端配对超时把 `4004`（桌面离线）/ 证书未信任 / 混合内容 / Tailscale 未连一律报成 `Relay connection timeout`、配对失败后不 `disconnect()` 导致后台继续重连。
+
+### 53.2 向导（`SettingsRemoteWizard.tsx` + `settingsRemoteWizardModel.ts`）
+
+- **触发**：`shouldAutoOpenWizard` 只在「从未配对 + 无任何可用通道 + 无既有通道开关」时自动展开一次（`wizardOpen` 由首帧 `status` 初始化一次，不会因中途连通而自己收起）；老用户随时可用右上角「配置向导」重开；`getWizardBlocker` 先拦 `remote unavailable`（契约 449 降级态）与 `safeStorage` 不可用，避免点按钮静默报错。
+- **四步**：`选方式 → 通道就绪 → 手机打开 → 扫码配对`，顶部进度条按真实状态点灯。
+- **Step 1 三场景卡**：Tailscale Serve（推荐）/ 局域网直连（同 Wi-Fi）/ 自建中继 VPS（进阶）。点选即在同一次配置里带上 `enabled: true` + `providers[id].enabled: true`；切离本向导自启但未就绪的通道时自动回滚（不动用户原有的其它通道）。
+- **Step 2 分场景自检**：Tailscale 两项勾选（客户端与登录态 / HTTPS Serve）+ Linux `--operator` 授权命令复制 + 控制台入口 + 重新检测（`awaitingApproval` 时显等待态而非「已超时」）；LAN 两项勾选（本机中继 / 手机证书）+ 多网卡芯片选择 + 分平台安装步骤（强调**先装证书再打开入口页**，否则 Chrome 禁用 SW / PWA、iOS 独立 PWA 拒绝 WSS）；VPS 展示 Host Secret（只读真源 → 由用户自己写入服务器 `/etc/relay.env`）+ `wss://` 地址提交 + 主腿实时状态与错误（4003 / fake-ip 直接复用既有诊断文案）。就绪判定一律走 `isSelectedChannelReady` 的**单腿**核验（`connected && !lastError`），不看聚合 `canGeneratePairing`。
+- **Step 3**：展示所选通道 `pwaUrl`（Tailscale `https://<dns>.ts.net:9191`、LAN `https://<ip>:9190`、VPS 由 `wss://` 推导）与入口二维码 + 复制，并给「先添加到主屏幕再配对」一句提示。
+- **Step 4**：就地生成配对二维码（与页面底部共用同一份状态，不重复持有），`detectNewPairedDevice` 按打开向导时的设备基线增量识别新设备 → 完成横幅；`closeBehavior === 'quit'` 时仅在 Windows 提供「一键改为缩到托盘」，其它平台提示保持窗口开启。
+- **与设置页搜索共存**：`RemoteSection` 接收 `searchQuery`，有搜索词时强制展开高级区（`SettingsView` 的页内高亮靠扫可见 DOM，折叠会让命中为零）；向导自身不用 `<Section>`，保住「远程页恰好 3 个分节标题」的既有断言。
+
+### 53.3 提示词真源与 Tip（`src/shared/remoteSetupPrompt.ts` + `SettingsRemotePromptTip.tsx`）
+
+- `buildRemoteSetupPrompt({ channel: 'vps' | 'tailscale', lang, platform, state?, errorSummary? })`：纯函数、零平台依赖，端口与单帧载荷直接引用 `TAILSCALE_RELAY_PORT` / `VPS_RELAY_DEFAULT_PORT` / `RELAY_MAX_PAYLOAD_MIB`，杜绝手抄漂移。
+- **零凭据红线**：一律占位符 `<YOUR_HOST_SECRET>` / `<YOUR_DOMAIN>` / `<YOUR_VPS_IP>`；带入的界面错误摘要经 `sanitizePromptContextLine` 剥控制符、抹 `Bearer` / `SECRET=` / URL token / UUID / 长令牌并截断；提示词要求 AI 不索要真实密钥、不用会进 shell history 的 `echo` 写密钥、不 `cat /etc/relay.env`，由用户从桌面设置页复制后离线写入 `chmod 600` 的 `/etc/relay.env`。
+- **护栏清单**：Tailscale 禁 `serve reset` / 禁 `funnel` / 禁另起一份 `relay.js` 抢 9191；VPS 禁公网 `ws://` 与开放 9090、禁覆盖既有 Caddy/Nginx 站点、禁 `curl -k`、禁 `/assets/*` 回落 `index.html`（防 2026-09-26 白屏）；代理 TUN 开启时禁强杀代理内核、禁擅自开 DNS 覆写；并明确要求从本机 `resources/relay-server/{relay.js,package.json,mobile/}` 取正源，**不要**跑仓库里过期的 `deploy-standalone.sh` / `install.sh`。
+- `RemotePromptTipButton`：主按钮**点击即一键复制**（复制成功换勾 + 「已复制」），悬停经 `<Tip interactive>` 打开只读预览，右侧眼睛按钮经 `<Tip pinOnClick>` 固定浮层（Esc / 点外关闭），浮层内还有复制按钮；标题旁常驻「已脱敏」徽标。**页内绝不平铺提示词正文**，`en` 分支保持纯英文零 CJK。
+- 落位：VPS 通道卡与向导 VPS 步骤常驻「AI 配置提示词」；Tailscale 仅在真实卡点态（`not_installed` / `not_running` / `permission_denied` / `error`）出现「AI 排障提示词」，运行态只在底部留轻量入口；LAN 不设主路径入口（动作都在手机系统设置里）。
+
+### 53.4 主进程配合
+
+- `remoteService.handleAuth`：`invite` / `transfer` 配对成功后 `pushStatus()`（新增设备即时进 `status.devices`）。
+- `RemoteConfigureRequest.retryProviderId`（校验 `isValidRemoteProviderId`）→ `updateConfig({ forceProviderId })` → `provider.sync({ force: true })`：显式「重新检测」才强制重探。
+- `tailscaleRelay.sync({ force })`：非强制时对 `running` / `checking` / **`serve_disabled` 且 `activeServeHandle` 在途** 三种态幂等短路，普通配置变更不再打断等授权；`view()` 增 `awaitingApproval`。
+- `lanRelay`：`lanEndpoints()` 按「非虚拟网卡优先 → `192.168.x` > `10.x` > `172.16-31.x`」排序（`docker*` / `vEthernet` / WSL / Hyper-V / VM / Tailscale / VPN 等虚拟口降权），`view()` 透出 `endpoints[]` 与 `pwaUrl`，证书 IP 集合按排序集合比对避免无谓重签。
+
+### 53.5 手机端配对（`mobile/src/pages/PairPage.tsx`）
+
+- 未安装为独立 PWA 时在配对卡下方挂 `InstallCard`（此前只挂在配对后的设置页，且启动时已 `preventDefault` 掉原生安装横幅）。
+- 「从哪获取配对码？」折叠指引（桌面 设置 → 工具 → 远程连接 → 生成配对二维码）。
+- **先探活再连**：对 `[offer.relay, ...offer.relays]` 并发 `probeRelayReachability`，命中首个 `reachable` 即中止其余并连它；全部失败按 `host-offline` / `capacity` / 全 `invalid`（混合内容）/ 含 `ts.net`（Tailscale 未连）/ 私网地址（证书未信任）/ 超时给出专用文案，并 `client.disconnect()` 停止后台重连。
+- 扫码框误扫到 `http(s)://` 入口码时提示「这是入口网址二维码，请回桌面点『生成配对二维码』」；相机权限被拒单独提示；两条配对分支统一 `await finishPair(...)`。
+
+### 53.6 涉及文件
+
+**新建**：`src/shared/remoteSetupPrompt.ts`、`src/renderer/src/components/{settingsRemoteWizardModel.ts,SettingsRemoteWizard.tsx,SettingsRemotePromptTip.tsx}`、`mobile/src/pages/PairPage.test.tsx` 与对应单测（`remoteSetupPrompt.test.ts`、`settingsRemoteWizardModel.test.ts`）。
+**改造**：`src/shared/{remote.ts,ipc.ts}`、`src/main/remote/{relayProvider,remoteService,remoteIpc,lanRelay,tailscaleRelay}.ts`、`src/renderer/src/components/{SettingsRemote,SettingsRemoteLan,SettingsRemoteTailscale,SettingsView}.tsx`、`src/renderer/src/i18n/domains/settings.ts`、`mobile/src/pages/PairPage.tsx`、`mobile/src/i18n/{types,zh,en}.ts`。
+
+### 53.7 验证
+
+`npm run typecheck` 四段 + 全链静态守卫全绿（`arch-budget-guard` 新增越界 0、`ui-guard` U1–U9 OK、`i18nEnglishPurity` 零 CJK、`ipc-surface-parity` / `rpc-wire-parity` 通过）；本轮 28 个改动文件 `scope-guard` 通过；定向 `vitest` **16 文件 131 例全绿**（`remoteSetupPrompt` 3、`settingsRemoteWizardModel` 4、`lanRelayLifecycle` 3、`lanRelayWiring` 4、`relayPayloadLimit` 3、`tailscaleRelay`、`remoteService.multiRelay` 10、`remoteIpc` 16、`relayProvider` 7、`index` 12、`SettingsRemoteProvider`、`SettingsRemoteTailscale` 2、`SettingsView.keepAlive` 6、`PairPage` 3、`i18nParity`、`i18nEnglishPurity` 11）。按契约 417 **未跑全量**。
+
+### 53.8 待用户实测
+
+① 桌面「设置 → 远程连接」未配置态自动展开向导，点「启用并检测 Tailscale」/ 切「自建中继 VPS」，悬停与点击眼睛看 Tip 预览、点主按钮一键复制（内容应无任何真实密钥/IP）。② 启用局域网中继导出证书，手机装信任后用入口二维码打开 PWA 再扫配对码，确认桌面完成横幅即时出现、手机未安装时配对页出现安装卡；故意扫入口码应提示「这是入口网址二维码」。③ 真机 Tailscale：`awaitingApproval` → 网页批准 → 运行态地址与二维码出现；点重新检测触发强制重探；停用后 `tailscale serve status` 中 9191 消失。
+
+### 行为口诀
+
+**「先分流再开通道，就绪看单腿；提示词只给 Tip 与一键复制、绝不带真凭据；配对先探活再连，等授权别打断」**。

@@ -1,17 +1,21 @@
 /** PairPage — 扫码 / 粘贴配对或迁移码。
  *  jsQR + getUserMedia（HTTPS）；支持 cyberslots-pair:v1:<base64url>（桌面 QR）
- *  与 cyberslots-transfer:v1:<base64url>（已配对页签 → 独立 PWA 的一次性迁移票）。 */
+ *  与 cyberslots-transfer:v1:<base64url>（已配对页签 → 独立 PWA 的一次性迁移票）。
+ *  配对前先经 probeRelayReachability 并发探测全部候选地址，命中首个可达地址再建连并给出精准诊断。 */
 
 import { useEffect, useRef, useState } from 'react';
 import jsQR from 'jsqr';
 
+import { installState, subscribeInstall, type InstallState } from '../install';
 import type { DeviceTransferCode, PairingOffer } from '../rpc/protocol';
-import { client } from '../store/remoteStore';
-import { useRemoteStore } from '../store/remoteStore';
+import { probeRelayReachability, type RelayProbeResult } from '../rpc/client';
+import { client, useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
 import { readClipboardText } from '../services/clipboard';
 import { BrandMark } from '../components/BrandMark';
 import { BrandSpinner } from '../components/BrandSpinner';
+import { InstallCard } from '../components/InstallCard';
+
 type PastedCode = { kind: 'pair'; offer: PairingOffer } | { kind: 'transfer'; transfer: DeviceTransferCode };
 
 function decodePayload(raw: string): unknown {
@@ -44,6 +48,61 @@ function parsePastedCode(raw: string): PastedCode | null {
   return null;
 }
 
+function isPrivateLanRelayUrl(raw: string): boolean {
+  try {
+    const host = new URL(raw).hostname.replace(/^\[|\]$/g, '');
+    if (host.endsWith('.local')) return true;
+    const parts = host.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n))) return false;
+    const [a, b] = parts;
+    return a === 10 || (a === 172 && b! >= 16 && b! <= 31) || (a === 192 && b === 168);
+  } catch {
+    return false;
+  }
+}
+
+async function probeCandidates(candidates: string[], hostId: string): Promise<{ bestUrl: string | null; results: RelayProbeResult[] }> {
+  if (candidates.length === 0) return { bestUrl: null, results: [] };
+  const ctrl = new AbortController();
+  return new Promise((resolve) => {
+    const results: RelayProbeResult[] = [];
+    let settled = false;
+    for (const url of candidates) {
+      void probeRelayReachability(url, hostId, { timeoutMs: 4_500, signal: ctrl.signal })
+        .catch(() => ({ url, status: 'unreachable' as const, ms: 0 }))
+        .then((res) => {
+          if (settled) return;
+          results.push(res);
+          if (res.status === 'reachable') {
+            settled = true;
+            ctrl.abort();
+            resolve({ bestUrl: res.url, results });
+            return;
+          }
+          if (results.length >= candidates.length) {
+            settled = true;
+            resolve({ bestUrl: null, results });
+          }
+        });
+    }
+  });
+}
+
+function pickProbeErrorKey(results: RelayProbeResult[], candidates: string[]):
+  | 'pairErrHostOffline'
+  | 'pairErrCapacity'
+  | 'pairErrMixedContent'
+  | 'pairErrTailscale'
+  | 'pairErrLanCert'
+  | 'pairErrTimeout' {
+  if (results.some((r) => r.status === 'host-offline')) return 'pairErrHostOffline';
+  if (results.some((r) => r.status === 'capacity')) return 'pairErrCapacity';
+  if (results.length > 0 && results.every((r) => r.status === 'invalid')) return 'pairErrMixedContent';
+  if (candidates.some((u) => /\.ts\.net(?::|\/|$)/i.test(u))) return 'pairErrTailscale';
+  if (candidates.some((u) => isPrivateLanRelayUrl(u))) return 'pairErrLanCert';
+  return 'pairErrTimeout';
+}
+
 export default function PairPage(): JSX.Element {
   const t = useT();
   const showToast = useRemoteStore((s) => s.showToast);
@@ -54,11 +113,14 @@ export default function PairPage(): JSX.Element {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [camOn, setCamOn] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [instState, setInstState] = useState<InstallState>(() => installState());
   const [storageInfo, setStorageInfo] = useState('');
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number>(0);
+  const mountedRef = useRef(true);
 
   const stopCam = (): void => {
     cancelAnimationFrame(rafRef.current);
@@ -67,7 +129,14 @@ export default function PairPage(): JSX.Element {
     setCamOn(false);
   };
 
-  useEffect(() => stopCam, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopCam();
+    };
+  }, []);
+  useEffect(() => subscribeInstall(() => setInstState(installState())), []);
 
   useEffect(() => {
     const local = ((): string => {
@@ -120,17 +189,26 @@ export default function PairPage(): JSX.Element {
     setBusy(true);
     setError('');
     try {
+      const primary = code.kind === 'pair' ? code.offer.relay : code.transfer.relay;
+      const extra = code.kind === 'pair' ? code.offer.relays : code.transfer.relays;
+      const hostId = code.kind === 'pair' ? code.offer.hostId : code.transfer.hostId;
+      const candidates = Array.from(new Set([primary, ...(extra ?? [])].map((u) => u.trim()).filter(Boolean)));
+      const probed = await probeCandidates(candidates, hostId);
+      if (!probed.bestUrl) {
+        setError(t(pickProbeErrorKey(probed.results, candidates)));
+        return;
+      }
+
+      setPairingTarget(probed.bestUrl, hostId, candidates);
+      await waitForRelay();
       if (code.kind === 'pair') {
-        setPairingTarget(code.offer.relay.replace(/^ws/, 'ws'), code.offer.hostId, code.offer.relays);
-        await waitForRelay();
-        finishPair(await client.pairWithInvite(code.offer.invite, deviceName.trim() || 'phone'));
+        await finishPair(await client.pairWithInvite(code.offer.invite, deviceName.trim() || 'phone'));
       } else {
-        setPairingTarget(code.transfer.relay.replace(/^ws/, 'ws'), code.transfer.hostId, code.transfer.relays);
-        await waitForRelay();
-        finishPair(await client.pairWithTransfer(code.transfer.ticket, deviceName.trim() || 'phone'));
+        await finishPair(await client.pairWithTransfer(code.transfer.ticket, deviceName.trim() || 'phone'));
       }
       showToast(t('connConnected'));
     } catch (err) {
+      client.disconnect();
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg.toLowerCase().includes('invalid') || msg.toLowerCase().includes('transfer') ? t('pairFailed') : msg);
     } finally {
@@ -154,37 +232,77 @@ export default function PairPage(): JSX.Element {
     }
   };
 
-  const startCam = async (): Promise<void> => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
-      streamRef.current = stream;
-      setCamOn(true);
-      const video = videoRef.current!;
-      video.srcObject = stream;
-      await video.play();
-      const canvas = canvasRef.current!;
-      const tick = (): void => {
-        if (video.readyState >= video.HAVE_ENOUGH_DATA) {
-          canvas.width = video.videoWidth;
-          canvas.height = video.videoHeight;
-          const ctx = canvas.getContext('2d')!;
+  const connectRef = useRef<(code: PastedCode) => Promise<void>>(async () => undefined);
+  connectRef.current = connect;
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  useEffect(() => {
+    if (!camOn) return;
+    const stream = streamRef.current;
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!stream || !video || !canvas) return;
+    let cancelled = false;
+    video.srcObject = stream;
+    const tick = (): void => {
+      if (cancelled) return;
+      if (video.readyState >= video.HAVE_ENOUGH_DATA) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
           ctx.drawImage(video, 0, 0);
           const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
           const code = jsQR(img.data, img.width, img.height);
           if (code) {
             const parsed = parsePastedCode(code.data);
             if (parsed) {
-              void connect(parsed);
+              void connectRef.current(parsed);
+              return;
+            }
+            if (/^https?:\/\//i.test(code.data.trim())) {
+              stopCam();
+              setError(tRef.current('pairScannedEntryUrl'));
               return;
             }
           }
         }
-        rafRef.current = requestAnimationFrame(tick);
-      };
+      }
       rafRef.current = requestAnimationFrame(tick);
+    };
+    void video
+      .play()
+      .then(() => {
+        if (!cancelled) rafRef.current = requestAnimationFrame(tick);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          stopCam();
+          setError(tRef.current('pairCameraDenied'));
+        }
+      });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafRef.current);
+    };
+  }, [camOn]);
+
+  const startCam = async (): Promise<void> => {
+    setError('');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      if (!mountedRef.current) {
+        stream.getTracks().forEach((trk) => trk.stop());
+        return;
+      }
+      streamRef.current = stream;
+      setCamOn(true);
     } catch {
-      setError(t('pairFailed'));
-      setCamOn(false);
+      if (mountedRef.current) {
+        setError(t('pairCameraDenied'));
+        setCamOn(false);
+      }
     }
   };
 
@@ -198,6 +316,18 @@ export default function PairPage(): JSX.Element {
           {t('pairSubtitle')}
           {storageInfo && <span className="mt-1 block font-mono text-[10px] text-ink-faint opacity-60">{storageInfo}</span>}
         </p>
+        <button
+          type="button"
+          onClick={() => setHelpOpen((v) => !v)}
+          className="mt-2 text-[12px] font-medium text-accent transition hover:opacity-80"
+        >
+          {t('pairWhereToGet')}
+        </button>
+        {helpOpen && (
+          <p className="mt-2 rounded-xl border border-line/60 bg-bg-panel/80 px-3.5 py-2.5 text-left text-[12px] leading-relaxed text-ink-soft">
+            {t('pairWhereToGetSteps')}
+          </p>
+        )}
       </div>
 
       {/* 扫码卡片 */}
@@ -284,6 +414,9 @@ export default function PairPage(): JSX.Element {
           {busy ? <BrandSpinner size={14} color="var(--accent)" /> : t('pairSubmit')}
         </button>
       </div>
+
+      {/* 未安装独立 PWA 时，配对页同样展示安装卡避免 beforeinstallprompt 被静默拦截后找不到入口 */}
+      {instState !== 'installed' && <InstallCard />}
     </div>
   );
 }

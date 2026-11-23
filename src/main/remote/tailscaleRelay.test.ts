@@ -318,6 +318,7 @@ describe('TailscaleRelayService 状态机与生命周期', () => {
     await flushAsync();
 
     expect(svc.view().state).toBe('serve_disabled');
+    expect(svc.view().awaitingApproval).toBe(true);
     expect(svc.view().actionUrl).toBe('https://login.tailscale.com/f/serve?node=xyz');
     expect(svc.activeUrl()).toBeNull();
 
@@ -524,6 +525,42 @@ describe('TailscaleRelayService 状态机与生命周期', () => {
     finishOff();
     await flushAsync();
     expect(harness.startServeCalls).toHaveLength(2);
+    expect(svc.view().running).toBe(true);
+    svc.dispose();
+  });
+
+  it('serve_disabled 等待网页授权期间普通 sync() 不打断在途进程，仅 sync({ force: true }) 才重试', async () => {
+    const store = makeStore();
+    const harness = makeFakeHarness();
+    const cancelSpy = vi.fn();
+    let resolveServe!: (res: TailscaleCommandResult) => void;
+    harness.setServeImpl((onActionUrl) => {
+      queueMicrotask(() => onActionUrl('https://login.tailscale.com/f/serve?node=keep'));
+      return {
+        promise: new Promise<TailscaleCommandResult>((resolve) => {
+          resolveServe = resolve;
+        }),
+        cancel: cancelSpy,
+      };
+    });
+    const svc = new TailscaleRelayService({ settings: store, onStateChange: vi.fn(), cli: harness.cli, runtime: harness.runtime });
+
+    svc.sync();
+    await flushAsync();
+    expect(svc.view().awaitingApproval).toBe(true);
+
+    svc.sync();
+    await flushAsync();
+    expect(cancelSpy).not.toHaveBeenCalled();
+    expect(harness.startServeCalls).toHaveLength(1);
+
+    svc.sync({ force: true });
+    await flushAsync();
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(harness.startServeCalls).toHaveLength(2);
+
+    resolveServe({ code: 0, stdout: 'Success.\n', stderr: '' });
+    await flushAsync();
     expect(svc.view().running).toBe(true);
     svc.dispose();
   });

@@ -759,6 +759,16 @@ const mobileOnlyEn: MobileOnlyTranslations = {
   pairFailed: 'Pairing failed. Please check your code or relay URL.',
   pairSuccess: 'Pairing succeeded',
   scanHelp: 'Align your camera with the pairing QR on desktop Settings > Remote Access',
+  pairWhereToGet: 'Where do I get a pairing code?',
+  pairWhereToGetSteps: 'On desktop CyberSlots, open Settings → Tools → Remote Access, enable a channel until green, then click Generate pairing QR.',
+  pairScannedEntryUrl: 'That is the web app entry QR. Click "Generate pairing QR" on desktop and scan that code instead.',
+  pairCameraDenied: 'Camera unavailable (requires HTTPS and permission). You can paste the pairing code below instead.',
+  pairErrHostOffline: 'Relay reached, but your desktop CyberSlots is offline from the relay. Check desktop connection status.',
+  pairErrCapacity: 'Relay client limit reached. Revoke unused devices on desktop or try again later.',
+  pairErrMixedContent: 'This HTTPS page blocks insecure ws:// URLs. Switch to wss://, Tailscale, or LAN TLS on desktop.',
+  pairErrTailscale: 'Cannot reach the Tailscale tunnel (*.ts.net). Make sure Tailscale is connected on your phone with the same account.',
+  pairErrLanCert: 'Cannot reach LAN TLS relay. Verify the same Wi-Fi and that you installed & trusted the exported .crt certificate on your phone.',
+  pairErrTimeout: 'Relay connection timed out. Check your network and desktop remote status, then try again.',
 
   // Workspace & Files
   workspaceTitle: 'Workspace',
