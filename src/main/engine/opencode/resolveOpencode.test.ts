@@ -14,12 +14,20 @@
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join, win32 } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { CliResolveFileSystem } from '../../platform/cliExecutable';
+import { clearSystemNodeCache } from '../systemNode';
 import { isOpencodeV2, opencodeMajor } from './opencodeProtocol';
-import { parseOpencodeVersion, rejectNonV2, resolveOpencodeCli } from './resolveOpencode';
+import {
+  opencodeSpawnEnv,
+  parseOpencodeVersion,
+  readOpencodeSnapshot,
+  rejectNonV2,
+  resolveOpencodeCli,
+} from './resolveOpencode';
 
 // 安装形态测试要隔离开发机真实的 npm 全局根；版本解析测试不受影响。
 const npmStub = vi.hoisted(() => ({
@@ -82,6 +90,10 @@ describe('resolveOpencodeCli — 安装形态（升级定位用）', () => {
   const originalHome = process.env.HOME;
   const originalUserProfile = process.env.USERPROFILE;
   const originalLocalAppData = process.env.LOCALAPPDATA;
+  const originalPath = process.env.PATH;
+  const originalPathWin = process.env.Path;
+  const originalOpencodeNode = process.env.OPENCODE_NODE;
+  const originalRunAsNode = process.env.ELECTRON_RUN_AS_NODE;
   let home = '';
 
   /** Windows 的 homedir() 读 USERPROFILE，不是 HOME；三个都要隔离，否则
@@ -99,6 +111,15 @@ describe('resolveOpencodeCli — 安装形态（升级定位用）', () => {
     else process.env.USERPROFILE = originalUserProfile;
     if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
     else process.env.LOCALAPPDATA = originalLocalAppData;
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    if (originalPathWin === undefined) delete process.env.Path;
+    else process.env.Path = originalPathWin;
+    if (originalOpencodeNode === undefined) delete process.env.OPENCODE_NODE;
+    else process.env.OPENCODE_NODE = originalOpencodeNode;
+    if (originalRunAsNode === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
+    else process.env.ELECTRON_RUN_AS_NODE = originalRunAsNode;
+    clearSystemNodeCache();
     if (home) rmSync(home, { recursive: true, force: true });
     npmStub.roots = [];
     npmStub.newest = undefined;
@@ -133,12 +154,108 @@ describe('resolveOpencodeCli — 安装形态（升级定位用）', () => {
     expect(spec.installType).toBe('npm');
   });
 
-  it('显式原生路径 → native；裸命令名 → path', () => {
+  it('显式原生路径 → native；裸命令名 → path；缺失显式路径不回落自动探测', () => {
     home = mkdtempSync(join(tmpdir(), 'cs-opencode-home-'));
-    const nativeBin = join(home, 'custom', process.platform === 'win32' ? 'opencode.exe' : 'opencode');
+    setHome(home);
+    const nativeBin = join(home, '.opencode', 'bin', process.platform === 'win32' ? 'opencode.exe' : 'opencode');
     mkdirSync(dirname(nativeBin), { recursive: true });
     writeFileSync(nativeBin, '');
-    expect(resolveOpencodeCli([], nativeBin).installType).toBe('native');
+    const customBin = join(home, 'custom', process.platform === 'win32' ? 'opencode.exe' : 'opencode');
+    mkdirSync(dirname(customBin), { recursive: true });
+    writeFileSync(customBin, '');
+    expect(resolveOpencodeCli([], customBin).installType).toBe('native');
     expect(resolveOpencodeCli([], 'opencode-custom').installType).toBe('path');
+    const missingCustom = join(home, 'missing', 'opencode');
+    expect(resolveOpencodeCli(['serve'], `"${missingCustom}"`)).toMatchObject({
+      command: missingCustom,
+      args: ['serve'],
+      shell: false,
+      installType: 'path',
+    });
+  });
+
+  it('JS 入口优先系统 Node 并清除 ELECTRON_RUN_AS_NODE，无系统 Node 回退 process.execPath 时注入 ELECTRON_RUN_AS_NODE=1', () => {
+    home = mkdtempSync(join(tmpdir(), 'cs-opencode-js-'));
+    setHome(home);
+    const jsEntry = join(home, 'node_modules', '@opencode', 'cli', 'bin', 'opencode.js');
+    mkdirSync(dirname(jsEntry), { recursive: true });
+    writeFileSync(jsEntry, '#!/usr/bin/env node\n');
+    const fakeNode = join(home, process.platform === 'win32' ? 'node.exe' : 'node');
+    writeFileSync(fakeNode, '');
+
+    process.env.OPENCODE_NODE = fakeNode;
+    process.env.ELECTRON_RUN_AS_NODE = '1';
+    clearSystemNodeCache();
+    const withSystemNode = resolveOpencodeCli(['serve'], jsEntry);
+    expect(withSystemNode.command).toBe(fakeNode);
+    expect(withSystemNode.args).toEqual([jsEntry, 'serve']);
+    expect(withSystemNode.installType).toBe('npm');
+    expect(withSystemNode.env?.ELECTRON_RUN_AS_NODE).toBeUndefined();
+    expect(opencodeSpawnEnv(withSystemNode, { ELECTRON_RUN_AS_NODE: '1', PATH: '' }).ELECTRON_RUN_AS_NODE).toBeUndefined();
+
+    // 若找不到任何系统 Node，则回退 process.execPath 并显式注入 ELECTRON_RUN_AS_NODE=1
+    delete process.env.OPENCODE_NODE;
+    delete process.env.ELECTRON_RUN_AS_NODE;
+    process.env.PATH = home;
+    process.env.Path = home;
+    // 用不存在的系统 node.exe 路径覆盖：确保即使宿主机器装有全局 node，下面直接验证 opencodeSpawnEnv(execPath)
+    expect(opencodeSpawnEnv({ command: process.execPath }, { PATH: '' }).ELECTRON_RUN_AS_NODE).toBe('1');
+  });
+
+  it('未解包 .cmd / .ps1 shim 归类 path（含 symlink→.cmd）且快照 cliPath 展示脚本路径', () => {
+    const virtualFs = (files: Record<string, { text?: string; realpath?: string }>): CliResolveFileSystem => {
+      const entries = new Map(Object.entries(files).map(([k, v]) => [win32.normalize(k).toLowerCase(), { path: k, ...v }]));
+      const lookup = (p: string) => entries.get(win32.normalize(p).toLowerCase());
+      return {
+        isFile: (p) => lookup(p) !== undefined,
+        accessExecutable: () => undefined,
+        readFile: (p) => Buffer.from(lookup(p)?.text ?? ''),
+        realpath: (p) => lookup(p)?.realpath ?? lookup(p)?.path ?? p,
+      };
+    };
+
+    const opts = {
+      platform: 'win32' as const,
+      env: { Path: 'C:\\tools', PATHEXT: '.EXE;.CMD;.PS1' },
+      fileSystem: virtualFs({
+        'C:\\tools\\opencode.ps1': { text: '& "$PSScriptRoot\\opencode.cmd" $args\n' },
+        'C:\\tools\\opencode.cmd': { text: '@echo off\r\nSET CUSTOM=1\r\necho hi\r\n' },
+        'C:\\tools\\custom.ps1': { text: 'Write-Output "custom"\n' },
+      }),
+    };
+    expect(resolveOpencodeCli(['serve'], 'C:\\tools\\opencode.ps1', opts)).toMatchObject({
+      command: 'C:\\tools\\opencode.cmd',
+      shell: true,
+      installType: 'path',
+    });
+    expect(resolveOpencodeCli(['serve'], 'C:\\tools\\custom.ps1', opts)).toMatchObject({
+      command: 'powershell.exe',
+      args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\tools\\custom.ps1', 'serve'],
+      shell: false,
+      installType: 'path',
+    });
+
+    home = mkdtempSync(join(tmpdir(), 'cs-opencode-snap-'));
+    setHome(home);
+    const binDir = join(home, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const shimTarget = join(home, 'node_modules', '@opencode', 'cli', 'bin', 'opencode.js');
+    mkdirSync(dirname(shimTarget), { recursive: true });
+    writeFileSync(shimTarget, '// js\n');
+    const pathShim =
+      process.platform === 'win32'
+        ? join(binDir, 'opencode.cmd')
+        : join(binDir, 'opencode');
+    if (process.platform === 'win32') {
+      writeFileSync(pathShim, '"%~dp0\\..\\node_modules\\@opencode\\cli\\bin\\opencode.js" %*\r\n');
+    } else {
+      writeFileSync(pathShim, '#!/usr/bin/env node\n');
+    }
+    process.env.PATH = `${binDir}${delimiter}${originalPath ?? ''}`;
+    process.env.Path = process.env.PATH;
+    if (process.platform === 'win32') {
+      const snap = readOpencodeSnapshot();
+      expect(snap.cliPath).toBe(shimTarget);
+    }
   });
 });

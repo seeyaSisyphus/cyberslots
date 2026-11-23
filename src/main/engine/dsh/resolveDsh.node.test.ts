@@ -11,9 +11,9 @@
  * `--version` 报的是 Electron 自身版本（44.5.1 / 旧版 33.x），绝不能当 Node 版本。
  */
 
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // 闸口只跑 `node --version`；按命令名回造版本号，避免真 spawn。
@@ -31,10 +31,21 @@ function probeVersion(spec: { command: string; env?: NodeJS.ProcessEnv }): strin
   const nodeMode = !!spec.env?.ELECTRON_RUN_AS_NODE;
   if (spec.command === 'electron') return nodeMode ? 'v24.21.0' : 'v44.5.1'; // Node 模式才报内置 Node 真值
   if (spec.command === 'electron-33') return nodeMode ? 'v20.18.0' : 'v33.2.1'; // 旧 Electron 33 的内置 Node
+  if (spec.command.includes('dsh')) return 'dsh 0.1.6';
   return spec.command.replace(/^node-/, 'v');
 }
 
-import { assertDshNodeRuntime, resolveDshCliForUpdate } from './resolveDsh';
+import { clearSystemNodeCache } from '../systemNode';
+import {
+  assertDshNodeRuntime,
+  assertDshProtocolVersion,
+  dshInstalledStatic,
+  dshNativeHandoverAvailable,
+  noteDshResolveInput,
+  readDshSnapshotAsync,
+  resolveDshCliForUpdate,
+  resolveDshLaunch,
+} from './resolveDsh';
 
 describe('assertDshNodeRuntime · 源码树 Node 下限 = 24.9', () => {
   it('24.9 与更高版本放行', async () => {
@@ -114,5 +125,83 @@ describe('resolveDshCliForUpdate · 升级锚定的形态判定', () => {
       installType: 'path',
       shell: true,
     });
+  });
+
+  it('PATH 裸命令 cliPath 在 5 处消费者同源（启动/静态安装/原生交接/快照/升级锚定）且缺失显式路径不静默回落', async () => {
+    const prevPath = process.env.PATH;
+    const prevPathWin = process.env.Path;
+    const prevDshNode = process.env.DSH_NODE;
+    const prevRunAsNode = process.env.ELECTRON_RUN_AS_NODE;
+    const root = temp();
+    const binDir = join(root, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const fakeNode = join(root, process.platform === 'win32' ? 'node.exe' : 'node');
+    writeFileSync(fakeNode, '');
+
+    try {
+      let bareCmd: string;
+      let expectedTarget: string;
+      let expectedUpdateInstallType: 'npm' | 'path';
+      if (process.platform === 'win32') {
+        bareCmd = 'dsh-next';
+        expectedTarget = join(root, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
+        mkdirSync(dirname(expectedTarget), { recursive: true });
+        writeFileSync(expectedTarget, '// bin\n');
+        const cmdShim = join(binDir, 'dsh-next.cmd');
+        writeFileSync(cmdShim, '"%~dp0\\..\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js" %*\r\n');
+        expectedUpdateInstallType = 'path';
+      } else {
+        bareCmd = 'dsh-next';
+        expectedTarget = join(root, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
+        mkdirSync(dirname(expectedTarget), { recursive: true });
+        writeFileSync(expectedTarget, '#!/usr/bin/env node\n');
+        const link = join(binDir, 'dsh-next');
+        symlinkSync(expectedTarget, link);
+        chmodSync(expectedTarget, 0o755);
+        expectedUpdateInstallType = 'npm';
+      }
+
+      process.env.PATH = `${binDir}${delimiter}${prevPath ?? ''}`;
+      process.env.Path = process.env.PATH;
+      process.env.DSH_NODE = fakeNode;
+      process.env.ELECTRON_RUN_AS_NODE = '1';
+      clearSystemNodeCache();
+
+      const launch = resolveDshLaunch({ cliPath: bareCmd }, ['web', '--port', '3080']);
+      expect(launch.command).toBe(fakeNode);
+      expect(launch.args).toEqual([expectedTarget, 'web', '--port', '3080']);
+      expect(launch.requiresNodeCheck).toBe(true);
+      expect(launch.env?.ELECTRON_RUN_AS_NODE).toBeUndefined();
+
+      expect(dshInstalledStatic({ cliPath: bareCmd })).toBe(true);
+      const snap = await readDshSnapshotAsync({ cliPath: bareCmd });
+      expect(snap.installed).toBe(true);
+      expect(snap.cliPath).toBe(join(binDir, process.platform === 'win32' ? 'dsh-next.cmd' : 'dsh-next'));
+      expect(snap.version).toBe('0.1.6');
+      noteDshResolveInput({ cliPath: bareCmd });
+      expect(dshNativeHandoverAvailable()).toBe(true);
+
+      const updateSpec = resolveDshCliForUpdate({ cliPath: bareCmd });
+      expect(updateSpec.installType).toBe(expectedUpdateInstallType);
+      await expect(assertDshProtocolVersion({ cliPath: bareCmd })).resolves.toBeUndefined();
+
+      // 显式缺失路径不得静默回落到 sourceDir
+      const src = join(root, 'src-tree');
+      mkdirSync(join(src, 'apps', 'cli', 'src'), { recursive: true });
+      writeFileSync(join(src, 'apps', 'cli', 'src', 'bin.ts'), '// bin\n');
+      const missingCli = join(root, 'no-such', 'dsh');
+      expect(resolveDshLaunch({ cliPath: missingCli, sourceDir: src }, ['web']).command).toBe(missingCli);
+      expect(dshInstalledStatic({ cliPath: missingCli, sourceDir: src })).toBe(false);
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevPathWin === undefined) delete process.env.Path;
+      else process.env.Path = prevPathWin;
+      if (prevDshNode === undefined) delete process.env.DSH_NODE;
+      else process.env.DSH_NODE = prevDshNode;
+      if (prevRunAsNode === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
+      else process.env.ELECTRON_RUN_AS_NODE = prevRunAsNode;
+      clearSystemNodeCache();
+    }
   });
 });

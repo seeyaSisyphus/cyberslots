@@ -1,6 +1,6 @@
 {
   "note": "引擎错误码 → 重试判定冻结表（由 turnRetry.engineCodes.test.ts 生成）。改语义需显式 refresh 并评审 diff。",
-  "generatedAt": "2026-11-16T08:35:09.746Z",
+  "generatedAt": "2026-11-23T07:54:09.964Z",
   "rows": [
     {
       "code": "antigravity-account-restricted",
@@ -160,7 +160,18 @@
       "retryable": false,
       "reason": "not-retryable",
       "files": [
-        "src/main/engine/antigravity/AntigravityAdapter.ts"
+        "src/main/engine/antigravity/antigravityAdapterTurnFlow.ts"
+      ]
+    },
+    {
+      "code": "antigravity-token-expired",
+      "hints": [
+        "transient-true"
+      ],
+      "retryable": true,
+      "reason": "engine-transient",
+      "files": [
+        "src/main/engine/antigravity/antigravityFailure.ts"
       ]
     },
     {
@@ -249,7 +260,7 @@
       "retryable": false,
       "reason": "not-retryable",
       "files": [
-        "src/main/engine/dsh/DshAdapter.ts",
+        "src/main/engine/dsh/dshAdapterEvents.ts",
         "src/main/engine/dsh/dshWireDecoder.ts"
       ]
     },
@@ -464,6 +475,17 @@
       ]
     },
     {
+      "code": "resume-session-mismatch",
+      "hints": [
+        "transient-false"
+      ],
+      "retryable": false,
+      "reason": "not-retryable",
+      "files": [
+        "src/main/engine/claude/ClaudeAdapter.ts"
+      ]
+    },
+    {
       "code": "server-exited",
       "hints": [
         "transient-true"
@@ -575,6 +597,7 @@
         "src/main/engine/claude/ClaudeAdapter.ts",
         "src/main/engine/codex/CodexAdapter.ts",
         "src/main/engine/dsh/DshAdapter.ts",
+        "src/main/engine/ir/turnSettlementKernel.ts",
         "src/main/engine/kimi/KimiKapAdapter.ts",
         "src/main/engine/omp/OmpAdapter.ts",
         "src/main/engine/opencode/OpencodeAdapter.ts"

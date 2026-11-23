@@ -403,7 +403,7 @@ export class CodexAdapter
           command: spec.command,
           args: spec.args,
           cwd: this.opts.cwd,
-          env: codexSpawnEnv(spec.managedRoot),
+          env: codexSpawnEnv(spec.managedRoot, spec.command),
           shell: spec.shell ?? false,
         })
       : spawnCodexProcess(spec, this.opts.cwd));

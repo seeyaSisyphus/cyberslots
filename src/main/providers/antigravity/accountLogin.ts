@@ -9,7 +9,11 @@ import { cutText } from '@shared/text';
 import { awaitEngineTreeExit, killEngineTree } from '../../engine/killTree';
 import type { AntigravityAccountEnvironment } from './accountEnvironment';
 import { antigravityDiagnostic } from '../../engine/antigravity/antigravityProtocol';
-import { resolveAntigravityCli, antigravityCliMissingMessage } from '../../engine/antigravity/resolveAntigravity';
+import {
+  antigravityCliMissingMessage,
+  antigravitySpawnEnv,
+  resolveAntigravityCli,
+} from '../../engine/antigravity/resolveAntigravity';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 
@@ -104,7 +108,7 @@ export function startAntigravityLogin(options: {
   try {
     child = spawn(spec.command, spec.args, {
       cwd: process.cwd(),
-      env: loginEnv.env,
+      env: antigravitySpawnEnv(spec, loginEnv.env),
       shell: spec.shell === true,
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],

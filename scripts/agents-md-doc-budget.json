@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 155350,
-      "updatedAt": "2026-11-22",
-      "reason": "新增契约 644（引擎晋级正式集与辅助探针分离）：promote 写盘集合与台账正式集必须分离，旧版 extra 辅助探针不得被晋级归档，属跨引擎晋级流程的强制不变式；engine.md 原预算无余量，仅上调到本次实测体积"
+      "max": 157195,
+      "updatedAt": "2026-11-23",
+      "reason": "新增契约 652（外部 CLI 启动解析与 shell 参数边界：PATH 裸命令/shim 必须解析真实入口 + 数组直传 + shell-spawn-guard 登记兜底棘轮 + ELECTRON_RUN_AS_NODE）与 653（resume 会话身份回执校验：首帧 id 不符即中止降级补种，绝不静默采纳空会话）：2026-11-23 Windows 自定义 ccode + 多行 system prompt 经 shell 拼接导致 --resume 丢失、静默失忆事故的机制收口，属跨引擎通用不变式；engine.md 原预算已无余量，仅上调到本次实测体积"
     }
   },
   "history": [
@@ -112,6 +112,13 @@
       "from": 154673,
       "to": 155350,
       "reason": "新增契约 644（引擎晋级正式集与辅助探针分离）：promote 写盘集合与台账正式集必须分离，旧版 extra 辅助探针不得被晋级归档，属跨引擎晋级流程的强制不变式；engine.md 原预算无余量，仅上调到本次实测体积"
+    },
+    {
+      "at": "2026-11-23",
+      "file": "engine.md",
+      "from": 155350,
+      "to": 157195,
+      "reason": "新增契约 652（外部 CLI 启动解析与 shell 参数边界：PATH 裸命令/shim 必须解析真实入口 + 数组直传 + shell-spawn-guard 登记兜底棘轮 + ELECTRON_RUN_AS_NODE）与 653（resume 会话身份回执校验：首帧 id 不符即中止降级补种，绝不静默采纳空会话）：2026-11-23 Windows 自定义 ccode + 多行 system prompt 经 shell 拼接导致 --resume 丢失、静默失忆事故的机制收口，属跨引擎通用不变式；engine.md 原预算已无余量，仅上调到本次实测体积"
     }
   ]
 }

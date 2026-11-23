@@ -514,6 +514,7 @@ export class OmpAdapter
       {
         command: spec.command,
         args: spec.args,
+        shell: spec.shell,
         cwd: this.opts.cwd,
         env: ompSpawnEnv(),
         onFrame: (frame) => this.handleFrame(frame),

@@ -12,15 +12,28 @@
 import { spawn, spawnSync } from 'node:child_process';
 
 import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix, win32 } from 'node:path';
 
 import { optBool as bool, optNum as num, optStr as str } from '@shared/jsonNarrow';
 import type { OmpCatalog, OmpConfigSnapshot, OmpModelEntry } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { CliInstallType } from '../cliInstallType';
+import {
+  hasCustomShimEnvironment,
+  isJsEntry,
+  isRegularFile,
+  isShimScript,
+  resolveCliEntry,
+  resolveCommandOnPath,
+  resolveExplicitCliTarget,
+  unwrapPackageShim,
+  type CliResolveFileSystem,
+  type CliResolveOptions,
+} from '../../platform/cliExecutable';
+import { isWindowsPath } from '../../util/pathFlavor';
+import { classifyEntry, type CliInstallType } from '../cliInstallType';
 import type { SpawnSpec } from '../cliSpawnSpec';
 
 /** omp 安装形态：原生 exe（走自带更新器）/ npm+bun shim / PATH shell —— 升级目标定位用。 */
@@ -29,37 +42,217 @@ export type OmpInstallType = CliInstallType;
 /** resolveOmpCli 产物：SpawnSpec + 安装形态。 */
 export interface OmpSpawnSpec extends SpawnSpec {
   installType: OmpInstallType;
+  /** npm+bun 托管包根（…/@oh-my-pi/pi-coding-agent）— 防止 bun.exe 抢走升级锚点。 */
+  managedRoot?: string;
 }
 
-export function resolveOmpCli(extraArgs: string[], explicitPath?: string): OmpSpawnSpec {
-  const userBin = join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'omp.exe' : 'omp');
+const BUN_SHIM_READ_LIMIT = 64 * 1024;
+
+function readCandidateText(filePath: string, fileSystem?: CliResolveFileSystem): string | undefined {
+  try {
+    const buf = fileSystem ? fileSystem.readFile(filePath) : readFileSync(filePath);
+    return buf.subarray(0, BUN_SHIM_READ_LIMIT).toString('utf8').replace(/^\uFEFF/, '');
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveCandidateRealPath(candidate: string, fileSystem?: CliResolveFileSystem): string {
+  try {
+    return fileSystem ? fileSystem.realpath(candidate) : realpathSync(candidate);
+  } catch {
+    return candidate;
+  }
+}
+
+function inspectBunCandidate(
+  candidate: string | undefined,
+  opts: CliResolveOptions,
+): { exe?: string; customEnv?: boolean } {
+  if (!candidate) return {};
+  const platform = opts.platform ?? process.platform;
+  const realCandidate = resolveCandidateRealPath(candidate, opts.fileSystem);
+  if (!isShimScript(realCandidate)) {
+    if ((platform !== 'win32' || /\.exe$/i.test(realCandidate)) && isRegularFile(candidate, opts.fileSystem)) {
+      return { exe: candidate };
+    }
+    return {};
+  }
+  if (!isRegularFile(realCandidate, opts.fileSystem)) return {};
+  const text = readCandidateText(realCandidate, opts.fileSystem);
+  if (text !== undefined && hasCustomShimEnvironment(text)) {
+    return { customEnv: true };
+  }
+  const target = unwrapPackageShim(realCandidate, opts);
+  if (target && /\.exe$/i.test(target)) return { exe: target };
+  if (/\.ps1$/i.test(realCandidate)) {
+    const psResolved = resolveCliEntry(realCandidate, [], { ...opts, unwrappedShimPolicy: 'reject' });
+    if (psResolved && !psResolved.shell && /\.exe$/i.test(psResolved.command)) {
+      return { exe: psResolved.command };
+    }
+    return {};
+  }
+  const ops = isWindowsPath(realCandidate) || (platform === 'win32' && !posix.isAbsolute(realCandidate)) ? win32 : posix;
+  const sibling = ops.join(ops.dirname(realCandidate), 'bun.exe');
+  return isRegularFile(sibling, opts.fileSystem) ? { exe: sibling } : {};
+}
+
+function findRealBunExe(opts: CliResolveOptions, preferredShim?: string): string | undefined {
+  if (preferredShim) {
+    const preferred = inspectBunCandidate(preferredShim, opts);
+    if (preferred.customEnv) return undefined;
+  }
+  const env = opts.env ?? process.env;
+  const ops = (opts.platform ?? process.platform) === 'win32' ? win32 : posix;
+  const npmBunCmd = env.APPDATA ? ops.join(env.APPDATA, 'npm', 'bun.cmd') : undefined;
+  const pathHit = resolveCommandOnPath('bun', opts);
+  const seen = new Set<string>();
+  for (const candidate of [pathHit, preferredShim, npmBunCmd]) {
+    if (!candidate) continue;
+    const key = ops === win32 ? candidate.toLowerCase() : candidate;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const result = inspectBunCandidate(candidate, opts);
+    if (result.customEnv) return undefined;
+    if (result.exe) return result.exe;
+  }
+  return undefined;
+}
+
+function ompManagedRootFromEntry(entryPath: string, platform: NodeJS.Platform): string | undefined {
+  const ops = isWindowsPath(entryPath) || platform === 'win32' ? win32 : posix;
+  const normalized = ops.normalize(entryPath);
+  const match = /^(.*[/\\]node_modules)[/\\](@[^/\\]+[/\\][^/\\]+|[^/\\]+)(?:[/\\]|$)/i.exec(normalized);
+  if (!match) return undefined;
+  return ops.join(match[1]!, match[2]!);
+}
+
+function resolveOmpEntry(
+  entry: string,
+  extraArgs: string[],
+  opts: CliResolveOptions,
+): OmpSpawnSpec {
+  const platform = opts.platform ?? process.platform;
+  const resolved = resolveCliEntry(entry, extraArgs, {
+    ...opts,
+    buildJsSpec: (realPath, args) => {
+      const bunExe = findRealBunExe(opts);
+      if (!bunExe) return undefined;
+      return {
+        command: bunExe,
+        args: [realPath, ...args],
+        label: `bun ${realPath}`,
+        shell: false,
+      };
+    },
+  });
+  if (!resolved) {
+    return {
+      command: entry,
+      args: extraArgs,
+      label: entry,
+      shell: false,
+      installType: isShimScript(entry) ? 'path' : classifyEntry(entry),
+    };
+  }
+  const managedRoot = isJsEntry(resolved.realPath)
+    ? ompManagedRootFromEntry(resolved.realPath, platform)
+    : undefined;
+  return {
+    command: resolved.command,
+    args: resolved.args,
+    label: resolved.label,
+    shell: resolved.shell,
+    ...(managedRoot ? { managedRoot } : {}),
+    installType: isShimScript(resolved.realPath) && !resolved.unwrapped ? 'path' : classifyEntry(resolved.realPath),
+  };
+}
+
+export function resolveOmpCli(
+  extraArgs: string[],
+  explicitPath?: string,
+  opts: CliResolveOptions = {},
+): OmpSpawnSpec {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const ops = platform === 'win32' ? win32 : posix;
+  const explicitTarget = resolveExplicitCliTarget(explicitPath, opts);
+  if (explicitTarget) {
+    if (explicitTarget.kind === 'file') return resolveOmpEntry(explicitTarget.path, extraArgs, opts);
+    return {
+      command: explicitTarget.path,
+      args: extraArgs,
+      label: `${explicitTarget.path} (custom)`,
+      shell: explicitTarget.bare,
+      installType: 'path',
+    };
+  }
+  const home = (platform === 'win32' ? env.USERPROFILE || env.HOME : env.HOME) || homedir();
+  const userBin = ops.join(home, '.local', 'bin', platform === 'win32' ? 'omp.exe' : 'omp');
   const candidates = [
-    explicitPath,
-    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'omp', 'omp.exe') : undefined,
+    env.LOCALAPPDATA ? ops.join(env.LOCALAPPDATA, 'omp', 'omp.exe') : undefined,
     // 用 homedir() 而不是 HOME：Windows 上 HOME 常缺失（或来自 Git Bash 的 POSIX 路径）。
     userBin,
   ].filter((p): p is string => !!p);
   for (const bin of candidates) {
-    if (existsSync(bin)) return { command: bin, args: extraArgs, label: bin, installType: 'native' };
+    if (isRegularFile(bin, opts.fileSystem)) return resolveOmpEntry(bin, extraArgs, opts);
   }
   // npm 安装形态（本机实测）：omp.cmd 依赖 bun.exe，Electron 环境只解析到
-  // bun.cmd/bun.ps1；直接用 npm bun.cmd 启动 package 的 cli.js。
-  if (process.platform === 'win32' && process.env.APPDATA) {
-    const npmDir = join(process.env.APPDATA, 'npm');
-    const bunCmd = join(npmDir, 'bun.cmd');
-    const cliJs = join(npmDir, 'node_modules', '@oh-my-pi', 'pi-coding-agent', 'dist', 'cli.js');
-    if (existsSync(bunCmd) && existsSync(cliJs)) {
-      return { command: bunCmd, args: [cliJs, ...extraArgs], label: 'bun pi-coding-agent (npm)', shell: true, installType: 'npm' };
+  // bun.cmd/bun.ps1；能找到真实 bun.exe 时直接启动 package 的 cli.js。
+  if (platform === 'win32' && env.APPDATA) {
+    const npmDir = ops.join(env.APPDATA, 'npm');
+    const bunCmd = ops.join(npmDir, 'bun.cmd');
+    const cliJs = ops.join(npmDir, 'node_modules', '@oh-my-pi', 'pi-coding-agent', 'dist', 'cli.js');
+    const managedRoot = ops.join(npmDir, 'node_modules', '@oh-my-pi', 'pi-coding-agent');
+    if (isRegularFile(cliJs, opts.fileSystem)) {
+      const bunExe = findRealBunExe(opts, bunCmd);
+      if (bunExe) {
+        return {
+          command: bunExe,
+          args: [cliJs, ...extraArgs],
+          label: 'bun pi-coding-agent (npm)',
+          shell: false,
+          installType: 'npm',
+          managedRoot,
+        };
+      }
+      if (isRegularFile(bunCmd, opts.fileSystem)) {
+        return {
+          command: bunCmd,
+          args: [cliJs, ...extraArgs],
+          label: 'bun pi-coding-agent (npm)',
+          shell: true,
+          installType: 'npm',
+          managedRoot,
+        };
+      }
     }
   }
+  const pathHit = resolveCommandOnPath('omp', opts);
+  if (pathHit) return resolveOmpEntry(pathHit, extraArgs, opts);
   return { command: 'omp', args: extraArgs, label: 'omp (PATH)', shell: true, installType: 'path' };
 }
 
+function isBunCommand(command: string): boolean {
+  const ops = isWindowsPath(command) ? win32 : posix;
+  const base = ops.basename(command).toLowerCase();
+  return base === 'bun' || base === 'bun.exe' || base === 'bun.cmd' || base === 'bun.bat';
+}
+
+function ompCliPathFromSpec(spec: OmpSpawnSpec): string | undefined {
+  if (spec.command === 'omp' && spec.shell) return undefined;
+  if (spec.command === 'powershell.exe' && spec.args[0] === '-NoProfile' && spec.args[3] === '-File' && spec.args[4]) {
+    return spec.args[4];
+  }
+  if (spec.args[0] && isJsEntry(spec.args[0]) && (spec.managedRoot || isBunCommand(spec.command))) {
+    return spec.args[0];
+  }
+  return spec.command;
+}
 
 /** omp CLI 安装位置探测（设置页快照用；找不到返回 undefined）。 */
-export function findOmpBinary(explicitPath?: string): string | undefined {
-  const spec = resolveOmpCli([], explicitPath);
-  return spec.command === 'omp' && spec.shell ? undefined : spec.command;
+export function findOmpBinary(explicitPath?: string, opts?: CliResolveOptions): string | undefined {
+  return ompCliPathFromSpec(resolveOmpCli([], explicitPath, opts));
 }
 
 /**
@@ -141,7 +334,7 @@ function buildOmpSnapshot(explicitPath: string | undefined, version: string | un
     const spec = resolveOmpCli([], explicitPath);
     snap.installed = version !== undefined;
     snap.version = version;
-    snap.cliPath = spec.shell ? undefined : spec.command;
+    snap.cliPath = ompCliPathFromSpec(spec);
     // 探不到版本时附上根因（典型：omp 18.14.0 要求 Bun >= 1.4.4）。只作展示，
     // 不改 installed 语义 —— 引擎可用性仍以「能起 CLI」为准。
     if (snap.installed === false) {

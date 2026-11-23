@@ -33,7 +33,7 @@ export interface ClaudeGoalRuntimeHost {
   hasChild: () => boolean;
   send: (obj: Record<string, unknown>) => boolean;
   sendInterrupt: () => void;
-  captureSession: (rawId: unknown) => void;
+  captureSession: (rawId: unknown) => boolean | void;
   getTurnId: () => number;
   isDisposed: () => boolean;
   isPromptActive: () => boolean;
@@ -203,21 +203,24 @@ export class ClaudeGoalRuntime {
     this.effort = effort;
     await new Promise<void>((resolve) => {
       let settled = false;
+      let timer: NodeJS.Timeout | undefined;
       const done = (resultText?: string): void => {
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
+        timer = undefined;
         this.internalCommandDone = undefined;
         resolve();
         this.settleEngineIdleWaiters();
         if (resultText) this.reconcileEffort(effort, resultText);
       };
       this.internalCommandDone = done;
-      this.host.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `/effort ${effort}` }] } });
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         this.expireInternalCommand();
         done();
       }, INTERNAL_COMMAND_TIMEOUT_MS);
       timer.unref?.();
+      this.host.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `/effort ${effort}` }] } });
     });
   }
 
@@ -405,6 +408,7 @@ export class ClaudeGoalRuntime {
     if (!text) throw new Error(L('goal 目标不能为空', 'Goal objective must not be empty'));
     if (this.host.isDisposed()) throw new Error('claude session disposed');
     await this.waitEngineQuiesce();
+    let claimedPromise!: Promise<boolean>;
     try {
       clearTimeout(this.goalCompletionTimer);
       this.goalCompletionTimer = undefined;
@@ -438,15 +442,29 @@ export class ClaudeGoalRuntime {
       this.goalHookBroken = false;
       this.emitGoalUpdate();
       this.goalCommandPending = true;
-      this.host.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `/goal ${text}` }] } });
+      let timer: NodeJS.Timeout | undefined;
+      claimedPromise = new Promise<boolean>((resolve) => {
+        const settle = (ok: boolean): void => {
+          if (timer) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          resolve(ok);
+        };
+        this.goalCommandWaiters.push(settle);
+        timer = setTimeout(() => this.settleGoalCommand(false), 8_000);
+        timer.unref?.();
+      });
+      try {
+        this.host.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `/goal ${text}` }] } });
+      } catch (err) {
+        this.settleGoalCommand(false);
+        throw err;
+      }
     } finally {
       this.releaseEngineStdin();
     }
-    const claimed = await new Promise<boolean>((resolve) => {
-      this.goalCommandWaiters.push(resolve);
-      const timer = setTimeout(() => this.settleGoalCommand(false), 8_000);
-      timer.unref?.();
-    });
+    const claimed = await claimedPromise;
     if (!claimed && this.goal?.status === 'active' && this.goal.objective === text) {
       const msg = L('目标命令未被引擎消费（8s 无回合开始）', 'Goal command was not consumed by the engine (no turn started within 8s)');
       compatAudit.record('claude', 'rejected-method', '/goal set', msg);
@@ -535,7 +553,7 @@ export class ClaudeGoalRuntime {
       log.info('engine.claude', 'ignoring late active_goal from reset conversation', { sessionId: sid });
       return;
     }
-    this.host.captureSession(sid);
+    if (this.host.captureSession(sid) === false) return;
     this.goalAuthority = true;
     if (!ev.hasValue) {
       compatAudit.record('claude', 'parse-error', 'active_goal:missing-value', ev.auditRaw ?? ev);
@@ -621,6 +639,23 @@ export class ClaudeGoalRuntime {
     this.settleEngineIdleWaiters();
   }
 
+  rollbackPendingGoalOnMismatch(): void {
+    if (!this.goalCommandPending && this.goalCommandWaiters.length === 0) return;
+    clearTimeout(this.goalCompletionTimer);
+    this.goalCompletionTimer = undefined;
+    this.clearedGoalObjective = undefined;
+    if (this.goal) {
+      this.goal = null;
+      this.goalAccumMs = 0;
+      this.goalResumedAt = 0;
+      this.goalTokensAccum = 0;
+      this.goalPauseRequested = false;
+      this.goalInterruptCount = 0;
+      this.emitGoalUpdate();
+    }
+    this.settleGoalCommand(false);
+  }
+
   async waitEngineQuiesce(promptMode = false): Promise<void> {
     for (;;) {
       if (this.host.isDisposed()) throw new Error('claude session disposed');
@@ -659,20 +694,25 @@ export class ClaudeGoalRuntime {
     if (!this.host.hasChild() || this.host.isDisposed()) return Promise.resolve();
     return new Promise<void>((resolve) => {
       let settled = false;
+      let timer: NodeJS.Timeout | undefined;
       const done = (): void => {
         if (settled) return;
         settled = true;
-        this.internalCommandDone = undefined;
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (this.internalCommandDone === done) this.internalCommandDone = undefined;
         resolve();
         this.settleEngineIdleWaiters();
       };
       this.internalCommandDone = done;
-      this.host.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: cmd }] } });
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         this.expireInternalCommand();
         done();
       }, INTERNAL_COMMAND_TIMEOUT_MS);
       timer.unref?.();
+      this.host.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: cmd }] } });
     });
   }
 

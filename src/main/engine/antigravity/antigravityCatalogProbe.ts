@@ -28,6 +28,7 @@ import { agyRecord } from './dialect/wireParse';
 import {
   antigravityCliIdentity,
   antigravityCliMissingMessage,
+  antigravitySpawnEnv,
   probeAntigravityVersion,
   resolveAntigravityCli,
   type AntigravitySpawnSpec,
@@ -260,8 +261,8 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
         command: spec.command,
         args: spec.args,
         cwd: options.cwd ?? process.cwd(),
-        env,
-        ...(spec.shell ? { shell: true } : {}),
+        env: antigravitySpawnEnv(spec, env),
+        shell: spec.shell === true,
         handlers: {
           sessionUpdate: async () => undefined,
           requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),

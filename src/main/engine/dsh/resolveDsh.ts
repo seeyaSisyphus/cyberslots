@@ -11,7 +11,7 @@
  *      由闸口按真值拒绝），spawn 前过
  *      assertDshNodeRuntime 版本闸口；cwd 钉在 sourceDir 让 tsx 依赖解析命中
  *      源码树的 node_modules）；
- *   3. PATH 上的 `dsh`（shell 解析 .cmd shim）。
+ *   3. PATH 上的 `dsh`（真实入口 / 安全 shim 解包；找不到才保留 shell 兼容兜底）。
  *
  * 只读既有会话与凭据；**仅为跨引擎交接写入本会话自己的新会话文件**
  * （`src/main/engine/codec/dshCodec` 合成的 `<sessions>/<projectKey>/<id>/session.v3.jsonl.zstd`，
@@ -31,6 +31,14 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
+import {
+  isJsEntry,
+  resolveCliEntry,
+  resolveCommandOnPath,
+  resolveExplicitCliTarget,
+  stripSurroundingQuotes,
+  type CliResolveOptions,
+} from '../../platform/cliExecutable';
 import { resolveSystemNode as sharedResolveSystemNode } from '../systemNode';
 import { classifyEntry, type CliInstallType } from '../cliInstallType';
 
@@ -109,13 +117,17 @@ export async function assertDshProtocolVersion(input: DshResolveInput): Promise<
   if (!version || isDshProtocolCompatible(version)) return;
   // 来源标签与 resolveDshLaunch 同优先级（显式 CLI > 源码树 > PATH），
   // 报错里点名旧版本来自哪里、修哪里（PATH 上的旧全局安装是最常见的坑）。
-  const cli = input.cliPath?.trim();
+  const explicit = input.cliPath ? stripSurroundingQuotes(input.cliPath) : '';
+  const explicitTarget = resolveExplicitCliTarget(input.cliPath);
   const src = input.sourceDir?.trim();
-  const from = cli && existsSync(cli)
-    ? cli
-    : src && existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts'))
-      ? L(`源码目录 ${src}`, `source dir ${src}`)
-      : 'PATH';
+  const from =
+    explicitTarget?.kind === 'file'
+      ? explicitTarget.path
+      : explicit
+        ? explicit
+        : src && existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts'))
+          ? L(`源码目录 ${src}`, `source dir ${src}`)
+          : 'PATH';
   throw new Error(L(
     `dsh 版本 ${version} 过旧（来源：${from}）：0.1.3-alpha.1 起会话流改为 assistant-stream 实时帧 + assistant/message settlement，错误码与 commands/execute 参数同步换名。请升级该 dsh，或在设置页把「CLI 路径 / 源码目录」指向 ≥${MIN_DSH_VERSION} 的安装`,
     `dsh ${version} is too old (from: ${from}): since 0.1.3-alpha.1 the session stream uses assistant-stream frames plus assistant/message settlements, with renamed error codes and commands/execute arguments. Upgrade it, or point Settings → CLI path / source dir at a ≥${MIN_DSH_VERSION} install`,
@@ -161,18 +173,64 @@ async function doAssertNodeRuntime(command: string, env?: NodeJS.ProcessEnv): Pr
   const ok = !!m && (Number(m[1]) > MIN_NODE_MAJOR || (Number(m[1]) === MIN_NODE_MAJOR && Number(m[2]) >= MIN_NODE_MINOR));
   if (!ok) {
     throw new Error(L(
-      `dsh 源码树形态需要系统 Node ≥${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}（当前: ${version || '未找到系统 Node'}）。请安装 Node ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}+ 或设 DSH_NODE 环境变量指向它`,
-      `dsh source-tree mode requires system Node ≥${MIN_NODE_MAJOR}.${MIN_NODE_MINOR} (found: ${version || 'no system Node'}). Install Node ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}+ or point the DSH_NODE env var at it`,
+      `dsh 需要 Node ≥${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}（当前: ${version || '未找到系统 Node'}）。请安装 Node ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}+ 或设 DSH_NODE 环境变量指向它`,
+      `dsh requires Node ≥${MIN_NODE_MAJOR}.${MIN_NODE_MINOR} (found: ${version || 'no system Node'}). Install Node ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}+ or point the DSH_NODE env var at it`,
     ));
   }
 }
 
+function isNodeRuntimeCommand(command: string): boolean {
+  return command === process.execPath || /(?:^|[\\/])node(?:\.exe)?$/i.test(command);
+}
+
+function resolveDshEntry(entry: string, extraArgs: string[], opts: CliResolveOptions): DshLaunchSpec {
+  const resolved = resolveCliEntry(entry, extraArgs, {
+    ...opts,
+    buildJsSpec: (realPath, args) => {
+      const node = resolveSystemNode();
+      const command = node ?? process.execPath;
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      if (node) delete env.ELECTRON_RUN_AS_NODE;
+      else env.ELECTRON_RUN_AS_NODE = '1';
+      return {
+        command,
+        args: [realPath, ...args],
+        label: `node ${realPath}`,
+        shell: false,
+        env,
+      };
+    },
+  });
+  if (!resolved) throw new Error(`Cannot resolve dsh CLI entry: ${entry}`);
+  const requiresNodeCheck = Boolean(
+    resolved.args[0] && isJsEntry(resolved.args[0]) && isNodeRuntimeCommand(resolved.command),
+  );
+  return {
+    command: resolved.command,
+    args: resolved.args,
+    label: resolved.label,
+    shell: resolved.shell,
+    ...(resolved.env ? { env: resolved.env } : {}),
+    ...(requiresNodeCheck ? { requiresNodeCheck: true } : {}),
+  };
+}
+
 /** 解析启动形态：extraArgs 为 `web --port … --no-open` 等 CLI 实参。 */
-export function resolveDshLaunch(input: DshResolveInput, extraArgs: string[]): DshLaunchSpec {
-  // 1) 显式 CLI 路径。
-  const cli = input.cliPath?.trim();
-  if (cli && existsSync(cli)) {
-    return { command: cli, args: extraArgs, label: cli };
+export function resolveDshLaunch(
+  input: DshResolveInput,
+  extraArgs: string[],
+  opts: CliResolveOptions = {},
+): DshLaunchSpec {
+  // 1) 显式 CLI 路径或 PATH 裸命令（设置了即采纳，不再静默回落源码树或默认 PATH）。
+  const explicitTarget = resolveExplicitCliTarget(input.cliPath, opts);
+  if (explicitTarget) {
+    if (explicitTarget.kind === 'file') return resolveDshEntry(explicitTarget.path, extraArgs, opts);
+    return {
+      command: explicitTarget.path,
+      args: extraArgs,
+      label: `${explicitTarget.path} (custom)`,
+      shell: explicitTarget.bare,
+    };
   }
   // 2) 源码树形态（仅显式配置且 bin.ts 存在时）。跑系统 Node（Electron 自带
   // Node 版本不够）；找不到系统 Node 时回退 Electron 运行时，由版本闸口报可读错。
@@ -200,7 +258,8 @@ export function resolveDshLaunch(input: DshResolveInput, extraArgs: string[]): D
       };
     }
   }
-  // 3) PATH 兜底（shell 解析 dsh / dsh.cmd）。
+  const pathHit = resolveCommandOnPath('dsh', opts);
+  if (pathHit) return resolveDshEntry(pathHit, extraArgs, opts);
   return { command: 'dsh', args: extraArgs, label: 'dsh (PATH)', shell: true };
 }
 
@@ -224,8 +283,12 @@ export interface DshUpdateResolved {
  *   · PATH `dsh`：`path`（由 shim 反查 npm 全局根）。
  */
 export function resolveDshCliForUpdate(input: DshResolveInput): DshUpdateResolved {
-  const cli = input.cliPath?.trim();
-  if (cli && existsSync(cli)) {
+  const explicitTarget = resolveExplicitCliTarget(input.cliPath);
+  if (explicitTarget) {
+    if (explicitTarget.kind === 'missing') {
+      return { command: explicitTarget.path, args: [], installType: 'path', shell: explicitTarget.bare };
+    }
+    const cli = explicitTarget.path;
     // Windows npm shim：不能按 .cmd 所在目录判 native，交给 shim 内容反查。
     if (/\.(cmd|bat|ps1)$/i.test(cli)) {
       return { command: cli, args: [], installType: 'path', shell: true };
@@ -339,8 +402,8 @@ function readSourceVersion(src: string): string | undefined {
 
 /** CLI 可定位性（不 spawn 的纯静态判定：显式路径 / 源码树 / PATH 未证否）。 */
 export function dshInstalledStatic(input: DshResolveInput): boolean {
-  const cli = input.cliPath?.trim();
-  if (cli) return existsSync(cli);
+  const explicitTarget = resolveExplicitCliTarget(input.cliPath);
+  if (explicitTarget) return explicitTarget.kind === 'file';
   const src = input.sourceDir?.trim();
   if (src && existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts'))) return true;
   return cliProbe.peek() !== undefined; // PATH 形态以版本探测结果为准（未探测时不证否；peek 只读不 spawn）
@@ -416,11 +479,15 @@ export async function readDshSnapshotAsync(input: DshResolveInput): Promise<DshC
     // —— 故本函数**不需要**再显式发布一次，别在这里重复。
     const version = await probeVersionAsync(input);
     snap.version = version;
-    const cli = input.cliPath?.trim();
+    const explicitTarget = resolveExplicitCliTarget(input.cliPath);
     const src = input.sourceDir?.trim();
-    if (cli && existsSync(cli)) {
-      snap.cliPath = cli;
-      snap.installed = true; // 显式路径存在即视为已安装（版本探测失败不否决）
+    if (explicitTarget) {
+      if (explicitTarget.kind === 'file') {
+        snap.cliPath = explicitTarget.path;
+        snap.installed = true; // 显式路径存在即视为已安装（版本探测失败不否决）
+      } else {
+        snap.installed = false;
+      }
     } else if (src && existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts'))) {
       snap.cliPath = join(src, 'apps', 'cli', 'src', 'bin.ts');
       snap.installed = true;

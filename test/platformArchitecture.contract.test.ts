@@ -143,10 +143,10 @@ const REQUIRED_FAMILIES: Array<{ label: string; pattern: RegExp; min: number }> 
   },
   { label: '技能 / 斜杠目录解析', pattern: /^src\/main\/(?:extension|slash)\/[\w.-]+\.test\.ts$/u, min: 5 },
   {
-    label: '引擎平台面（codec / Claude / npm / PATH / CLI 升级）',
+    label: '引擎平台面（codec / Claude / npm / PATH / CLI 入口与升级）',
     pattern:
-      /^src\/main\/(?:engine\/codec\/dshCodec|engine\/claude\/ClaudeAdapter\.pathIdentity|engine\/npmGlobal|engine\/pi\/resolvePi\.spawn|engine\/engineCliUpdate|platform\/npmExecutable|platform\/processEnv)\.test\.ts$/u,
-    min: 7,
+      /^src\/main\/(?:engine\/codec\/dshCodec|engine\/claude\/ClaudeAdapter\.pathIdentity|engine\/npmGlobal|engine\/pi\/resolvePi\.spawn|engine\/engineCliUpdate|platform\/npmExecutable|platform\/processEnv|platform\/cliExecutable)\.test\.ts$/u,
+    min: 8,
   },
   { label: 'omp 子代理转录', pattern: /^src\/main\/engine\/omp\/subagentTranscript\.test\.ts$/u, min: 1 },
   { label: '文件监听', pattern: /^src\/main\/fs\/fileWatcher\.test\.ts$/u, min: 1 },
@@ -165,7 +165,7 @@ const REQUIRED_FAMILIES: Array<{ label: string; pattern: RegExp; min: number }> 
 ];
 
 /** 清单规模下界（棘轮）：当前实际条数，只能加不能减 —— 删任何一条都会低于它。 */
-const MIN_PLATFORM_FILES = 44;
+const MIN_PLATFORM_FILES = 45;
 
 /** 从 runner 的真实导出取清单（避免合同测试自己再抄一份执行逻辑）。 */
 function loadPlatformFiles(): string[] {
@@ -320,6 +320,7 @@ describe('平台中立叶子不 import electron', () => {
     'src/main/platform/processTree.ts',
     'src/main/platform/shellProfile.ts',
     'src/main/platform/npmExecutable.ts',
+    'src/main/platform/cliExecutable.ts',
     'src/main/platform/xdgDesktopEntry.ts',
   ];
 
@@ -391,6 +392,9 @@ describe('关键共享 API 全仓单实现', () => {
     { name: 'isPathWithinIdentity', file: 'src/main/util/pathIdentity.ts' },
     { name: 'stripExtendedPathPrefix', file: 'src/main/util/pathFlavor.ts' },
     { name: 'createAutostartFacade', file: 'src/main/platform/autostart/core.ts' },
+    { name: 'resolveCommandOnPath', file: 'src/main/platform/cliExecutable.ts' },
+    { name: 'unwrapPackageShim', file: 'src/main/platform/cliExecutable.ts' },
+    { name: 'resolveCliEntry', file: 'src/main/platform/cliExecutable.ts' },
   ];
 
   it('路径身份与自启动内核只在声明的真源文件里定义', () => {

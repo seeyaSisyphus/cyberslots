@@ -2860,6 +2860,39 @@
         "src/renderer/src/components/workspace/SessionWorkspaceDialog.tsx",
         "mobile/src/components/WorkspaceSheet.tsx"
       ]
+    },
+    "652": {
+      "kind": "process",
+      "verify": [
+        "scripts/shell-spawn-guard.mjs",
+        "src/main/platform/cliExecutable.test.ts",
+        "src/main/engine/cliSpawnBoundary.test.ts"
+      ],
+      "owner": [
+        "src/main/platform/cliExecutable.ts",
+        "src/main/engine/claude/resolveClaude.ts",
+        "src/main/engine/codex/resolveCodex.ts",
+        "src/main/engine/kimi/resolveKimi.ts",
+        "src/main/engine/opencode/resolveOpencode.ts",
+        "src/main/engine/ompShared/resolveOmp.ts",
+        "src/main/engine/pi/resolvePi.ts",
+        "src/main/engine/antigravity/resolveAntigravity.ts",
+        "src/main/engine/dsh/resolveDsh.ts"
+      ]
+    },
+    "653": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/claude/ClaudeAdapter.nativeHandoverResume.test.ts",
+        "src/main/engine/claude/ClaudeAdapter.resumeMissing.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/claude/ClaudeAdapter.ts",
+        "src/main/engine/claude/claudeSystemRouter.ts",
+        "src/main/engine/claude/claudeResultRouter.ts",
+        "src/main/engine/claude/claudeGoalRuntime.ts",
+        "src/main/engine/claude/claudeControlPlane.ts"
+      ]
     }
   }
 }

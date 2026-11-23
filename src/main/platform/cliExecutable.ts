@@ -1,0 +1,630 @@
+import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
+import { posix, win32 } from 'node:path';
+
+import { isWindowsPath } from '../util/pathFlavor';
+import { pathEntriesFor } from './processEnv';
+
+export interface CliResolveFileSystem {
+  isFile(path: string): boolean;
+  accessExecutable(path: string): void;
+  readFile(path: string): Buffer;
+  realpath(path: string): string;
+}
+
+export interface CliResolveOptions {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  fileSystem?: CliResolveFileSystem;
+  requireExecutable?: boolean;
+}
+
+export interface CliCommandSpec {
+  command: string;
+  args: string[];
+  label: string;
+  shell?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface ResolvedCliEntry extends CliCommandSpec {
+  realPath: string;
+  unwrapped: boolean;
+}
+
+export interface ResolveCliEntryOptions extends CliResolveOptions {
+  nodeRuntime?: string;
+  buildJsSpec?: (filePath: string, extraArgs: string[]) => CliCommandSpec | undefined;
+  fallbackJsLookup?: (dirname: string) => string | undefined;
+  unwrappedShimPolicy?: 'reject' | 'shell';
+}
+
+function nodeIsFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+const nodeFileSystem: CliResolveFileSystem = {
+  isFile: nodeIsFile,
+  accessExecutable: (filePath) => accessSync(filePath, constants.X_OK),
+  readFile: (filePath) => readFileSync(filePath),
+  realpath: (filePath) => realpathSync(filePath),
+};
+
+export function stripSurroundingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2) {
+    const quote = trimmed[0];
+    if ((quote === '"' || quote === "'") && trimmed.endsWith(quote) && !trimmed.slice(1, -1).includes(quote)) {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
+export function isBareCommand(command: string): boolean {
+  return command.length > 0 && !/[\\/]/.test(command) && !/^[A-Za-z]:/.test(command);
+}
+
+export function isJsEntry(filePath: string): boolean {
+  return /\.(mjs|cjs|js)$/i.test(filePath);
+}
+
+export function isShimScript(filePath: string): boolean {
+  return /\.(cmd|bat|ps1)$/i.test(filePath);
+}
+
+export function isRegularFile(filePath: string, fileSystem: CliResolveFileSystem = nodeFileSystem): boolean {
+  return fileSystem.isFile(filePath);
+}
+
+export type ExplicitCliTarget =
+  | { kind: 'file'; path: string }
+  | { kind: 'missing'; path: string; bare: boolean };
+
+/**
+ * Resolves a user-configured explicit CLI entry (file path, Windows extensionless
+ * file path, or bare PATH command) without silently falling back to auto-detection.
+ */
+export function resolveExplicitCliTarget(
+  explicitEntry: string | undefined,
+  opts: CliResolveOptions = {},
+): ExplicitCliTarget | undefined {
+  const explicit = explicitEntry ? stripSurroundingQuotes(explicitEntry) : '';
+  if (!explicit) return undefined;
+  const fileSystem = opts.fileSystem ?? nodeFileSystem;
+  if (isRegularFile(explicit, fileSystem)) return { kind: 'file', path: explicit };
+  const platform = opts.platform ?? process.platform;
+  if (platform === 'win32' && /[\\/]/.test(explicit) && !/\.(?:exe|com|cmd|bat|ps1|js|mjs|cjs)$/i.test(explicit)) {
+    for (const extension of ['.exe', '.com', '.cmd', '.bat', '.ps1']) {
+      const candidate = `${explicit}${extension}`;
+      if (isRegularFile(candidate, fileSystem)) return { kind: 'file', path: candidate };
+    }
+  }
+  if (isBareCommand(explicit)) {
+    const hit = resolveCommandOnPath(explicit, opts);
+    return hit ? { kind: 'file', path: hit } : { kind: 'missing', path: explicit, bare: true };
+  }
+  return { kind: 'missing', path: explicit, bare: false };
+}
+
+function readEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string): string | undefined {
+  const exact = env[key];
+  if (exact !== undefined) return exact;
+  const lower = key.toLowerCase();
+  const hit = Object.keys(env).find((name) => name.toLowerCase() === lower && env[name] !== undefined);
+  return hit ? env[hit] : undefined;
+}
+
+function windowsExtensions(command: string, env: NodeJS.ProcessEnv): string[] {
+  if (/\.(exe|com|cmd|bat|ps1|js|mjs|cjs)$/i.test(command)) return [''];
+  const supported = ['.com', '.exe', '.bat', '.cmd', '.ps1'];
+  const configured = (readEnvCaseInsensitive(env, 'PATHEXT') ?? '')
+    .split(';')
+    .map((extension) => extension.trim().toLowerCase())
+    .filter(Boolean);
+  let extensions = configured.filter((extension) => supported.includes(extension));
+  if (extensions.length === 0) extensions = ['.exe', '.com', '.cmd', '.bat', '.ps1'];
+  if (!extensions.includes('.ps1')) extensions.push('.ps1');
+  return extensions;
+}
+
+export function resolveCommandOnPath(command: string, opts: CliResolveOptions = {}): string | undefined {
+  if (!isBareCommand(command)) return undefined;
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const fileSystem = opts.fileSystem ?? nodeFileSystem;
+  const entries = pathEntriesFor(env, platform);
+  if (platform === 'win32') {
+    for (const entry of entries) {
+      for (const extension of windowsExtensions(command, env)) {
+        const candidate = win32.join(entry, `${command}${extension}`);
+        if (fileSystem.isFile(candidate)) return candidate;
+      }
+    }
+    return undefined;
+  }
+  for (const entry of entries) {
+    const candidate = posix.join(entry, command);
+    if (!fileSystem.isFile(candidate)) continue;
+    if (opts.requireExecutable === false) return candidate;
+    try {
+      fileSystem.accessExecutable(candidate);
+      return candidate;
+    } catch {
+      // A non-executable namesake does not participate in POSIX PATH lookup.
+    }
+  }
+  return undefined;
+}
+
+const SHIM_READ_LIMIT = 64 * 1024;
+const ALLOWED_SHIM_ENV = new Set(['dp0', '_prog', 'pathext', 'node_path', '_applied', 'basedir']);
+const BASE_VAR_PREFIX_RE = /^(?:%dp0%|%~dp0|\$\{?(?:basedir|PSScriptRoot)\}?)/i;
+const PS_ENV_ASSIGN_RE = /\$env:([A-Za-z_][A-Za-z0-9_]*)\s*(?:\+=|=(?!=))/gi;
+const PS_BRACED_ENV_ASSIGN_RE = /\$\{env:([^}\r\n]+)\}\s*(?:\+=|=(?!=))/gi;
+const PS_SET_ITEM_ENV_RE = /\b(?:Set-Item|New-Item|Set-Content|si)\b[^\r\n;|&]*?(?:["']|\b)Env:(?:[\\/])?([^\s"';|&)]*)/gi;
+const PS_ENV_API_RE = /\[(?:System\.)?Environment\]::SetEnvironmentVariable\b/i;
+const BATCH_SET_RE = /(?:^|[(\s&|])@?set(?:\s+\/[ap])?\s+"?([A-Za-z_][A-Za-z0-9_-]*)"?\s*(?:[+\-*/%&|^]?=(?!=))/gi;
+const BATCH_SETX_RE = /(?:^|[(\s&|])@?setx(?:\s+\/[mk])?\s+"?([A-Za-z_][A-Za-z0-9_.-]*)"?(?=\s|$)/gi;
+
+type ShimScriptKind = 'cmd' | 'ps1' | 'unknown';
+
+interface InvocationToken {
+  value: string;
+  quoted: boolean;
+}
+
+/**
+ * Strips UTF-8 BOM, blank lines, batch `@echo off`/`rem`/`::` comments, and
+ * PowerShell `#` / `<#...#>` comments before analyzing shim statements.
+ */
+function activeShimLines(text: string): string[] {
+  const withoutBom = text.replace(/^\uFEFF/, '');
+  const lines: string[] = [];
+  let inPsBlockComment = false;
+  for (const rawLine of withoutBom.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    if (inPsBlockComment) {
+      const closeIdx = line.indexOf('#>');
+      if (closeIdx < 0) continue;
+      line = line.slice(closeIdx + 2).trim();
+      inPsBlockComment = false;
+      if (!line) continue;
+    }
+    if (/^@?echo\s+off$/i.test(line)) continue;
+    if (/^@?rem(?:\s|$)/i.test(line)) continue;
+    if (line.startsWith('::') || line.startsWith('#')) continue;
+    while (true) {
+      const openIdx = line.indexOf('<#');
+      if (openIdx < 0) break;
+      const closeIdx = line.indexOf('#>', openIdx + 2);
+      if (closeIdx < 0) {
+        line = line.slice(0, openIdx).trim();
+        inPsBlockComment = true;
+        break;
+      }
+      line = `${line.slice(0, openIdx)} ${line.slice(closeIdx + 2)}`.trim();
+    }
+    if (!line) continue;
+    lines.push(line);
+  }
+  return lines;
+}
+
+function stripPsInlineComment(line: string): string {
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (quote) {
+      if (quote === '"' && ch === '`') {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#') return line.slice(0, i).trim();
+  }
+  return line;
+}
+
+function hasUnquotedDoubleAmp(line: string): boolean {
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '&' && line[i + 1] === '&') return true;
+  }
+  return false;
+}
+
+function hasUnquotedChainOp(line: string): boolean {
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '&' || ch === '|') return true;
+  }
+  return false;
+}
+
+export function hasCustomShimEnvironment(text: string): boolean {
+  for (const line of activeShimLines(text)) {
+    for (const match of line.matchAll(PS_ENV_ASSIGN_RE)) {
+      const name = match[1]?.toLowerCase();
+      if (name && !ALLOWED_SHIM_ENV.has(name)) return true;
+    }
+    for (const match of line.matchAll(PS_BRACED_ENV_ASSIGN_RE)) {
+      const name = match[1]?.trim().toLowerCase();
+      if (!name || !ALLOWED_SHIM_ENV.has(name)) return true;
+    }
+    for (const match of line.matchAll(PS_SET_ITEM_ENV_RE)) {
+      const name = match[1]?.trim().toLowerCase();
+      if (!name || !ALLOWED_SHIM_ENV.has(name)) return true;
+    }
+    if (PS_ENV_API_RE.test(line)) return true;
+    for (const match of line.matchAll(BATCH_SET_RE)) {
+      const name = match[1]?.toLowerCase();
+      if (name && !ALLOWED_SHIM_ENV.has(name)) return true;
+    }
+    for (const match of line.matchAll(BATCH_SETX_RE)) {
+      const name = match[1]?.toLowerCase();
+      if (name && !ALLOWED_SHIM_ENV.has(name)) return true;
+    }
+  }
+  return false;
+}
+
+function readShimText(shimPath: string, fileSystem: CliResolveFileSystem): string | undefined {
+  try {
+    return fileSystem.readFile(shimPath).subarray(0, SHIM_READ_LIMIT).toString('utf8').replace(/^\uFEFF/, '');
+  } catch {
+    return undefined;
+  }
+}
+
+function pathOpsFor(filePath: string, platform: NodeJS.Platform) {
+  if (isWindowsPath(filePath)) return win32;
+  return platform === 'win32' && !posix.isAbsolute(filePath) ? win32 : posix;
+}
+
+function tokenizeInvocation(body: string): InvocationToken[] | undefined {
+  const tokens: InvocationToken[] = [];
+  let current = '';
+  let inToken = false;
+  let quoted = false;
+  let quoteChar: '"' | "'" | undefined;
+
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i]!;
+    if (quoteChar) {
+      if (ch === quoteChar) quoteChar = undefined;
+      else current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quoteChar = ch;
+      inToken = true;
+      quoted = true;
+      continue;
+    }
+    if (ch === '&' || ch === '|' || ch === ';' || ch === '>' || ch === '<') {
+      return undefined;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push({ value: current, quoted });
+        current = '';
+        inToken = false;
+        quoted = false;
+      }
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+
+  if (quoteChar) return undefined;
+  if (inToken) tokens.push({ value: current, quoted });
+  return tokens;
+}
+
+function isJsInterpreterToken(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith('-')) return false;
+  if (/^%_prog%$/i.test(trimmed)) return true;
+  const stripped = trimmed.replace(BASE_VAR_PREFIX_RE, '');
+  const segments = stripped.split(/[\\/]+/).filter(Boolean);
+  const base = (segments[segments.length - 1] ?? '').toLowerCase();
+  return (
+    base === 'node' ||
+    base === 'node.exe' ||
+    base === 'node$exe' ||
+    base === 'nodejs' ||
+    base === 'nodejs.exe' ||
+    base === 'bun' ||
+    base === 'bun.exe' ||
+    base === 'bun$exe'
+  );
+}
+
+function extractPurePassthroughTarget(line: string, scriptKind: ShimScriptKind): string | undefined {
+  let body = scriptKind === 'ps1' ? line : line.replace(/^@\s*/, '');
+  if (scriptKind !== 'ps1') {
+    body = body.replace(/^endLocal\s*&\s*goto\s+#_undefined_#\s*2>NUL\s*\|\|\s*title\s+%COMSPEC%\s*&\s*/i, '');
+  }
+  if (scriptKind !== 'cmd') {
+    body = body.replace(/^\$input\s*\|\s*/i, '').replace(/^&\s*/, '');
+  }
+  const tokens = tokenizeInvocation(body);
+  if (!tokens || tokens.length < 2 || tokens.length > 3) return undefined;
+  const last = tokens[tokens.length - 1]!;
+  if (last.quoted) return undefined;
+  if (scriptKind === 'cmd' && last.value !== '%*') return undefined;
+  if (scriptKind === 'ps1' && !/^\$args$/i.test(last.value)) return undefined;
+  if (scriptKind === 'unknown' && last.value !== '%*' && !/^\$args$/i.test(last.value)) return undefined;
+
+  if (tokens.length === 2) {
+    const target = tokens[0]!.value;
+    return target && !target.startsWith('-') ? target : undefined;
+  }
+  const [interp, target] = [tokens[0]!, tokens[1]!];
+  if (!isJsInterpreterToken(interp.value) || !isJsEntry(target.value)) return undefined;
+  return target.value;
+}
+
+function hasDisallowedCall(line: string): boolean {
+  for (const match of line.matchAll(/(?:^|[(\s&|])@?call\s+([^\s&|)]+)/gi)) {
+    const target = match[1]?.toLowerCase();
+    if (target !== ':find_dp0') return true;
+  }
+  return false;
+}
+
+function isAllowedBatchBoilerplate(line: string): boolean {
+  if (hasUnquotedDoubleAmp(line) || hasDisallowedCall(line)) return false;
+  if (/^:[^\s]+$/.test(line)) return true;
+  if (/^@?goto\s+[^\s&|]+$/i.test(line)) return true;
+  if (/^@?exit(?:\s+\/b)?(?:\s+(?:\d+|%\w+%))?$/i.test(line)) return true;
+  if (/^@?(?:setlocal|endlocal)(?:\s+(?:enabledelayedexpansion|disabledelayedexpansion|enableextensions|disableextensions))?$/i.test(line)) {
+    return true;
+  }
+  if (/^@?call\s+:find_dp0$/i.test(line)) return true;
+  if (/^(?:\)\s*else\s*\(|else\s*\(|\))$/i.test(line)) return true;
+  if (/^@?set(?:\s+\/[ap])?\s+"?[A-Za-z_][A-Za-z0-9_-]*"?\s*=/i.test(line) && !hasUnquotedChainOp(line)) {
+    return true;
+  }
+  if (/^@?if\s+(?:not\s+)?(?:exist|defined)\s+[^&|()]+?\($/i.test(line)) return true;
+  if (/^@?if\b/i.test(line) && /\bset\b/i.test(line) && !hasUnquotedChainOp(line)) return true;
+  return false;
+}
+
+function isAllowedPs1Boilerplate(line: string): boolean {
+  if (hasUnquotedDoubleAmp(line)) return false;
+  if (/^(?:\}[ \t]*else(?:if\b[^;]*)?[ \t]*\{|else[ \t]*\{|\{|\})$/i.test(line)) return true;
+  if (/^exit(?:\s+(?:\d+|\$[A-Za-z_][A-Za-z0-9_]*))?$/i.test(line)) return true;
+  if (/^if\s*\(.+\)\s*\{$/i.test(line) && !/\$args\b/i.test(line) && !hasUnquotedChainOp(line) && !hasUnquotedSemicolon(line)) {
+    return true;
+  }
+  if (/^\$(?:\{[^}]+\}|[A-Za-z_][A-Za-z0-9_:]*)\s*=/i.test(line) && !hasUnquotedChainOp(line) && !hasUnquotedSemicolon(line)) {
+    return true;
+  }
+  return false;
+}
+
+function hasUnquotedSemicolon(line: string): boolean {
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ';') return true;
+  }
+  return false;
+}
+
+function isAllowedBoilerplateLine(line: string, scriptKind: ShimScriptKind): boolean {
+  if (scriptKind === 'cmd') return isAllowedBatchBoilerplate(line);
+  if (scriptKind === 'ps1') return isAllowedPs1Boilerplate(line);
+  return isAllowedBatchBoilerplate(line) || isAllowedPs1Boilerplate(line);
+}
+
+function scriptKindOf(shimPath: string): ShimScriptKind {
+  if (/\.ps1$/i.test(shimPath)) return 'ps1';
+  if (/\.(?:cmd|bat)$/i.test(shimPath)) return 'cmd';
+  return 'unknown';
+}
+
+/**
+ * Extracts pure passthrough target tokens from a shim script, rejecting any
+ * script that runs extra commands (`call`, `&&`, side-effect lines) or passes
+ * extra flags / interpreter pre-args.
+ */
+function inspectShimPassthrough(text: string, shimPath: string): string[] {
+  const scriptKind = scriptKindOf(shimPath);
+  const targets: string[] = [];
+  for (const rawLine of activeShimLines(text)) {
+    const line = scriptKind === 'ps1' ? stripPsInlineComment(rawLine) : rawLine;
+    if (!line) continue;
+    const target = extractPurePassthroughTarget(line, scriptKind);
+    if (target !== undefined) {
+      targets.push(target);
+      continue;
+    }
+    if (!isAllowedBoilerplateLine(line, scriptKind)) return [];
+  }
+  return targets;
+}
+
+function resolveAnchoredPath(rawTarget: string, shimPath: string, platform: NodeJS.Platform): string | undefined {
+  const shimOps = pathOpsFor(shimPath, platform);
+  if (BASE_VAR_PREFIX_RE.test(rawTarget)) {
+    let relative = rawTarget.replace(BASE_VAR_PREFIX_RE, '').replace(/^[\\/]+/, '');
+    if (shimOps === posix) relative = relative.replace(/\\/g, '/');
+    return shimOps.normalize(shimOps.join(shimOps.dirname(shimPath), relative));
+  }
+  if (isWindowsPath(rawTarget)) return win32.normalize(rawTarget);
+  if (posix.isAbsolute(rawTarget)) {
+    return shimOps === win32 ? win32.normalize(rawTarget) : posix.normalize(rawTarget);
+  }
+  return undefined;
+}
+
+function unwrapPackageShimFromTargets(
+  rawTargets: string[],
+  shimPath: string,
+  platform: NodeJS.Platform,
+  fileSystem: CliResolveFileSystem,
+): string | undefined {
+  const shimOps = pathOpsFor(shimPath, platform);
+  const normalizedShimDir = shimOps.normalize(shimOps.dirname(shimPath)).replace(/[\\/]+$/, '');
+  const inBinDir = /[\\/]node_modules[\\/]\.bin$/i.test(normalizedShimDir);
+
+  for (const raw of rawTargets) {
+    if (!/\.(?:js|mjs|cjs|exe)$/i.test(raw)) continue;
+    const target = resolveAnchoredPath(raw, shimPath, platform);
+    if (!target) continue;
+    if (!inBinDir && !/[\\/]node_modules[\\/]/i.test(target)) continue;
+    if (fileSystem.isFile(target)) return target;
+  }
+  return undefined;
+}
+
+export function unwrapPackageShim(shimPath: string, opts: CliResolveOptions = {}): string | undefined {
+  const fileSystem = opts.fileSystem ?? nodeFileSystem;
+  const text = readShimText(shimPath, fileSystem);
+  if (!text || hasCustomShimEnvironment(text)) return undefined;
+  const platform = opts.platform ?? process.platform;
+  const rawTargets = inspectShimPassthrough(text, shimPath);
+  if (rawTargets.length === 0) return undefined;
+  return unwrapPackageShimFromTargets(rawTargets, shimPath, platform, fileSystem);
+}
+
+function resolvePs1SiblingFallback(
+  realPath: string,
+  rawTargets: string[],
+  platform: NodeJS.Platform,
+  fileSystem: CliResolveFileSystem,
+): string | undefined {
+  if (rawTargets.length === 0) return undefined;
+  const ops = pathOpsFor(realPath, platform);
+  const base = realPath.replace(/\.ps1$/i, '');
+  const baseNorm = ops.normalize(base);
+  const exeSibling = ops.normalize(`${base}.exe`);
+  const cmdSibling = ops.normalize(`${base}.cmd`);
+  const sameTarget = (a: string, b: string): boolean => (ops === win32 ? a.toLowerCase() === b.toLowerCase() : a === b);
+
+  for (const raw of rawTargets) {
+    const target = resolveAnchoredPath(raw, realPath, platform);
+    if (!target) continue;
+    if (sameTarget(target, exeSibling) && fileSystem.isFile(exeSibling)) return exeSibling;
+    if (sameTarget(target, cmdSibling) && fileSystem.isFile(cmdSibling)) return cmdSibling;
+    if (sameTarget(target, baseNorm)) {
+      for (const extension of ['.exe', '.cmd']) {
+        const sibling = ops.normalize(`${base}${extension}`);
+        if (fileSystem.isFile(sibling)) return sibling;
+      }
+    }
+  }
+  return undefined;
+}
+
+function unwrappablePs1Spec(realPath: string, extraArgs: string[]): ResolvedCliEntry {
+  return {
+    command: 'powershell.exe',
+    args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', realPath, ...extraArgs],
+    label: `powershell ${realPath}`,
+    shell: false,
+    realPath,
+    unwrapped: false,
+  };
+}
+
+export function resolveCliEntry(
+  filePath: string,
+  extraArgs: string[],
+  opts: ResolveCliEntryOptions = {},
+): ResolvedCliEntry | undefined {
+  const fileSystem = opts.fileSystem ?? nodeFileSystem;
+  let realPath = filePath;
+  try {
+    realPath = fileSystem.realpath(filePath);
+  } catch {
+    // Keep the original path for diagnostics when realpath is unavailable.
+  }
+  const buildJs = (target: string, unwrapped: boolean): ResolvedCliEntry | undefined => {
+    const spec = opts.buildJsSpec
+      ? opts.buildJsSpec(target, extraArgs)
+      : {
+          command: opts.nodeRuntime ?? process.execPath,
+          args: [target, ...extraArgs],
+          label: `node ${target}`,
+          shell: false,
+        };
+    return spec ? { ...spec, realPath: target, unwrapped } : undefined;
+  };
+  if (isJsEntry(realPath)) return buildJs(realPath, false);
+  if (isShimScript(realPath)) {
+    const platform = opts.platform ?? process.platform;
+    const ops = pathOpsFor(realPath, platform);
+    const shimText = readShimText(realPath, fileSystem);
+    const hasCustomEnv = shimText !== undefined && hasCustomShimEnvironment(shimText);
+    const passthroughTargets = shimText && !hasCustomEnv ? inspectShimPassthrough(shimText, realPath) : [];
+    const target =
+      (!hasCustomEnv && passthroughTargets.length > 0
+        ? unwrapPackageShimFromTargets(passthroughTargets, realPath, platform, fileSystem)
+        : undefined) ?? (!hasCustomEnv ? opts.fallbackJsLookup?.(ops.dirname(realPath)) : undefined);
+    if (target) {
+      if (isJsEntry(target)) {
+        const jsSpec = buildJs(target, true);
+        if (jsSpec) return jsSpec;
+      }
+      if (/\.exe$/i.test(target)) {
+        return { command: target, args: extraArgs, label: target, shell: false, realPath: target, unwrapped: true };
+      }
+    }
+    if (/\.ps1$/i.test(realPath) && !hasCustomEnv && shimText !== undefined) {
+      const sibling = resolvePs1SiblingFallback(realPath, passthroughTargets, platform, fileSystem);
+      if (sibling) return resolveCliEntry(sibling, extraArgs, opts);
+    }
+    if (opts.unwrappedShimPolicy === 'reject') return undefined;
+    if (/\.ps1$/i.test(realPath)) return unwrappablePs1Spec(realPath, extraArgs);
+    return {
+      command: realPath,
+      args: extraArgs,
+      label: realPath,
+      shell: /\.(cmd|bat)$/i.test(realPath),
+      realPath,
+      unwrapped: false,
+    };
+  }
+  return { command: filePath, args: extraArgs, label: filePath, shell: false, realPath, unwrapped: false };
+}

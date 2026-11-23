@@ -63,6 +63,7 @@ export const PLATFORM_TEST_FILES = [
   'src/main/engine/npmGlobal.test.ts',
   'src/main/platform/npmExecutable.test.ts',
   'src/main/platform/processEnv.test.ts',
+  'src/main/platform/cliExecutable.test.ts',
   'src/main/engine/pi/resolvePi.spawn.test.ts',
   'src/main/engine/engineCliUpdate.test.ts',
   // omp 子代理转录（路径与平台无关的纯逻辑回归）

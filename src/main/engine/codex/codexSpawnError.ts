@@ -12,7 +12,7 @@ export function spawnCodexProcess(spec: CodexSpawnSpec, cwd: string): ChildProce
     return spawn(spec.command, spec.args, {
       cwd,
       shell: spec.shell ?? false,
-      env: codexSpawnEnv(spec.managedRoot),
+      env: codexSpawnEnv(spec.managedRoot, spec.command),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, // 防止 Windows 下闪出 cmd 控制台窗口
     });

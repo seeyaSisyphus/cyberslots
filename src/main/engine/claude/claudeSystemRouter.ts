@@ -62,7 +62,7 @@ export interface ClaudeSystemRouterHost {
   readonly messageRouter: ClaudeMessageRouter;
   readonly subagents: ClaudeSubagents;
   readonly workflows: ClaudeWorkflows;
-  captureSession: (rawId: unknown) => void;
+  captureSession: (rawId: unknown) => boolean | void;
   setEngineCapabilities: (caps: Set<string>) => void;
   clearOwnSessionId: () => void;
   setResolvedModel: (model: string) => void;
@@ -191,7 +191,7 @@ export class ClaudeSystemRouter {
   }
 
   handleSystem(ev: ClaudeDecodedSystemEvent, sessionId?: string): void {
-    this.host.captureSession(sessionId);
+    if (this.host.captureSession(sessionId) === false) return;
     switch (ev.subtype) {
       case 'command_lifecycle':
         this.host.controlPlane.handleCommandLifecycle(ev.payload);

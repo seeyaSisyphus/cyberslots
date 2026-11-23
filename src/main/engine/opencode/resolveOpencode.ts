@@ -7,27 +7,38 @@
  * 这里两个包名都列，取版本最高者 —— 与 npmGlobal 的「多根择优」口径一致。
  *
  * 解析顺序：显式设置路径 → npm 全局安装 exe（@opencode/cli 优先，回退
- * opencode-ai）→ PATH shim（shell 解析 opencode / opencode.cmd）。
+ * opencode-ai）→ PATH 真实入口 / 安全 shim 解包。
  */
 
 import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix, win32 } from 'node:path';
 
 import type { OpencodeConfigSnapshot } from '@shared/types';
+import {
+  isJsEntry,
+  isRegularFile,
+  isShimScript,
+  resolveCliEntry,
+  resolveCommandOnPath,
+  resolveExplicitCliTarget,
+  type CliResolveOptions,
+} from '../../platform/cliExecutable';
 import { classifyEntry } from '../cliInstallType';
 import type { SpawnSpec } from '../cliSpawnSpec';
 import { compareVersions, newestNpmPackage, npmNodeModulesRoots } from '../npmGlobal';
+import { resolveSystemNode } from '../systemNode';
 import { isOpencodeV2 } from './opencodeProtocol';
 
-export type OpencodeSpawnSpec = SpawnSpec;
+export interface OpencodeSpawnSpec extends SpawnSpec {
+  env?: NodeJS.ProcessEnv;
+}
 
 /** npm 包的 bin 文件名在**所有平台**都是 `opencode.exe`（v2 包实测：
  *  Linux/macOS 下也是这个名字，只是 ELF/Mach-O 本体）。 */
 const NPM_BIN = 'opencode.exe';
-/** install script 的原生二进制名：POSIX 无扩展名，Windows 带 .exe。 */
-const NATIVE_BIN = process.platform === 'win32' ? 'opencode.exe' : 'opencode';
+
 
 /**
  * npm 包名候选（v2 在前）——`newestNpmPackage` 每次只查一个包名，这里逐个查并取
@@ -47,16 +58,29 @@ function globalExeCandidates(): string[] {
   return out;
 }
 
+function pickEnv(env: NodeJS.ProcessEnv, key: string): string | undefined {
+  const exact = env[key];
+  if (exact !== undefined) return exact;
+  const lower = key.toLowerCase();
+  const hit = Object.keys(env).find((name) => name.toLowerCase() === lower);
+  return hit ? env[hit] : undefined;
+}
+
 /** install script 的原生落点（不在 npm 全局根里，旧实现完全不认）。
  *  官方脚本在 POSIX 装 `~/.opencode/bin/opencode`，Windows 装
  *  `%USERPROFILE%\.opencode\bin\opencode.exe`；另兼容 `~/.local/bin` 与
  *  `%LOCALAPPDATA%\opencode\bin` 这类用户级布局。 */
-function nativeExeCandidates(): string[] {
-  const home = homedir();
+function nativeExeCandidates(opts: CliResolveOptions = {}): string[] {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const ops = platform === 'win32' ? win32 : posix;
+  const nativeBin = platform === 'win32' ? 'opencode.exe' : 'opencode';
+  const home = (platform === 'win32' ? pickEnv(env, 'USERPROFILE') || pickEnv(env, 'HOME') : env.HOME) || homedir();
+  const localAppData = platform === 'win32' ? pickEnv(env, 'LOCALAPPDATA') : undefined;
   return [
-    join(home, '.opencode', 'bin', NATIVE_BIN),
-    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'opencode', 'bin', NATIVE_BIN) : undefined,
-    join(home, '.local', 'bin', NATIVE_BIN),
+    ops.join(home, '.opencode', 'bin', nativeBin),
+    localAppData ? ops.join(localAppData, 'opencode', 'bin', nativeBin) : undefined,
+    ops.join(home, '.local', 'bin', nativeBin),
   ].filter((p): p is string => !!p);
 }
 
@@ -71,24 +95,87 @@ function bestManagedInstall(): { packageRoot: string; version: string } | undefi
   return best;
 }
 
-export function resolveOpencodeCli(extraArgs: string[], explicitEntry?: string): OpencodeSpawnSpec {
-  const explicit = explicitEntry?.trim();
-  if (explicit && existsSync(explicit)) {
-    return { command: explicit, args: extraArgs, label: explicit, installType: classifyEntry(explicit) };
+export function opencodeSpawnEnv(
+  spec: Pick<OpencodeSpawnSpec, 'command' | 'env'>,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv, ...spec.env };
+  if (spec.command === process.execPath) {
+    env.ELECTRON_RUN_AS_NODE = '1';
+  } else {
+    delete env.ELECTRON_RUN_AS_NODE;
+  }
+  return env;
+}
+
+function resolveOpencodeEntry(entry: string, extraArgs: string[], opts: CliResolveOptions): OpencodeSpawnSpec {
+  const nodeRuntime = resolveSystemNode('OPENCODE_NODE') ?? process.execPath;
+  const resolved = resolveCliEntry(entry, extraArgs, {
+    ...opts,
+    buildJsSpec: (realPath, args) => ({
+      command: nodeRuntime,
+      args: [realPath, ...args],
+      label: `node ${realPath}`,
+      shell: false,
+    }),
+  });
+  if (!resolved) throw new Error(`Cannot resolve opencode CLI entry: ${entry}`);
+  const needsElectronEnv = resolved.command === process.execPath;
+  const shouldCleanElectronEnv = !needsElectronEnv && process.env.ELECTRON_RUN_AS_NODE !== undefined;
+  const env = needsElectronEnv || shouldCleanElectronEnv ? opencodeSpawnEnv(resolved) : undefined;
+  return {
+    command: resolved.command,
+    args: resolved.args,
+    label: resolved.label,
+    shell: resolved.shell,
+    ...(env ? { env } : {}),
+    installType:
+      isShimScript(resolved.realPath) && !resolved.unwrapped
+        ? 'path'
+        : classifyEntry(resolved.realPath),
+  };
+}
+
+export function resolveOpencodeCli(
+  extraArgs: string[],
+  explicitEntry?: string,
+  opts: CliResolveOptions = {},
+): OpencodeSpawnSpec {
+  const explicitTarget = resolveExplicitCliTarget(explicitEntry, opts);
+  if (explicitTarget) {
+    if (explicitTarget.kind === 'file') return resolveOpencodeEntry(explicitTarget.path, extraArgs, opts);
+    return {
+      command: explicitTarget.path,
+      args: extraArgs,
+      label: explicitTarget.path,
+      shell: explicitTarget.bare,
+      installType: 'path',
+    };
   }
 
   // Pick the highest-version global npm install across every known npm root.
+  const platform = opts.platform ?? process.platform;
+  const ops = platform === 'win32' ? win32 : posix;
   const managed = bestManagedInstall();
-  const exe = managed ? join(managed.packageRoot, 'bin', NPM_BIN) : undefined;
-  if (exe && existsSync(exe)) {
-    return { command: exe, args: extraArgs, label: `${exe} (${managed!.version})`, installType: 'npm' };
+  const exe = managed ? ops.join(managed.packageRoot, 'bin', NPM_BIN) : undefined;
+  if (exe && isRegularFile(exe, opts.fileSystem)) {
+    return {
+      command: exe,
+      args: extraArgs,
+      label: `${exe} (${managed!.version})`,
+      shell: false,
+      installType: 'npm',
+    };
   }
   // install script 的原生落点：不在 npm 全局根，旧实现会直接落到 PATH 兜底
   // （Electron 未继承 PATH 时甚至显示「未安装」）。
-  for (const bin of nativeExeCandidates()) {
-    if (existsSync(bin)) return { command: bin, args: extraArgs, label: bin, installType: 'native' };
+  for (const bin of nativeExeCandidates(opts)) {
+    if (isRegularFile(bin, opts.fileSystem)) {
+      return { command: bin, args: extraArgs, label: bin, shell: false, installType: 'native' };
+    }
   }
-  // PATH 兜底（shell 解析 opencode / opencode.cmd）。
+  const pathHit = resolveCommandOnPath('opencode', opts);
+  if (pathHit) return resolveOpencodeEntry(pathHit, extraArgs, opts);
   return { command: 'opencode', args: extraArgs, label: 'opencode (PATH)', shell: true, installType: 'path' };
 }
 
@@ -156,6 +243,21 @@ export function rejectNonV2(version: string | undefined): string | undefined {
   );
 }
 
+function opencodeCliPathFromSpec(spec: OpencodeSpawnSpec): string | undefined {
+  if (spec.shell) return undefined;
+  const psFileIdx = /^powershell(?:\.exe)?$/i.test(spec.command) ? spec.args.indexOf('-File') : -1;
+  const psFileArg = psFileIdx >= 0 ? spec.args[psFileIdx + 1] : undefined;
+  if (psFileArg) return psFileArg;
+  if (
+    spec.args[0] &&
+    isJsEntry(spec.args[0]) &&
+    (spec.command === process.execPath || /(?:^|[\\/])(?:node|nodejs|bun)(?:\.exe)?$/i.test(spec.command))
+  ) {
+    return spec.args[0];
+  }
+  return spec.command;
+}
+
 /** 静态只读快照（不启动 server）：CLI 安装状态/版本/全局配置文件存在性。 */
 function buildOpencodeSnapshot(version: string | undefined): OpencodeConfigSnapshot {
   const snap: OpencodeConfigSnapshot = { installed: false };
@@ -171,7 +273,7 @@ function buildOpencodeSnapshot(version: string | undefined): OpencodeConfigSnaps
       globalExeCandidates().some((p) => existsSync(p)) ||
       nativeExeCandidates().some((p) => existsSync(p));
     snap.version = version;
-    snap.cliPath = spec.shell ? undefined : spec.command;
+    snap.cliPath = opencodeCliPathFromSpec(spec);
     // 全局 opencode.json（~/.config/opencode）— 仅展示，永不写入。
     // v2 仍是同一位置（`global-roots.ts`：XDG_CONFIG_HOME || ~/.config，app="opencode"），
     // 另支持 OPENCODE_CONFIG_DIR 覆盖（此处按默认路径展示，与 v1 展示口径一致）。

@@ -1,8 +1,15 @@
-import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { posix, win32 } from 'node:path';
 
 import { L } from '../../i18n';
+import {
+  isRegularFile,
+  isShimScript,
+  resolveCliEntry,
+  resolveCommandOnPath,
+  resolveExplicitCliTarget,
+  type CliResolveOptions,
+} from '../../platform/cliExecutable';
 import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { classifyEntry, type CliInstallType } from '../cliInstallType';
 import type { SpawnSpec } from '../cliSpawnSpec';
@@ -13,6 +20,7 @@ export const ANTIGRAVITY_ACP_VERIFIED_VERSION = '1.5.3';
 export interface AntigravitySpawnSpec extends SpawnSpec {
   entry?: string;
   installType: CliInstallType;
+  env?: NodeJS.ProcessEnv;
   /** 定位不到 agy（PATH/托管目录/显式路径全落空）：`command` 只是占位，**调用方不得 spawn**，
    *  必须改用 {@link antigravityCliMissingMessage} 给可读的「未安装」文案。 */
   missing?: boolean;
@@ -24,31 +32,27 @@ export interface AntigravityCliSnapshot {
   cliPath?: string;
 }
 
-function isExecutableFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
+function binaryNames(platform: NodeJS.Platform): string[] {
+  return platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy.bat', 'agy'] : ['agy'];
+}
+
+function pickEnv(env: NodeJS.ProcessEnv, key: string): string | undefined {
+  const exact = env[key];
+  if (exact !== undefined) return exact;
+  const lower = key.toLowerCase();
+  const hit = Object.keys(env).find((name) => name.toLowerCase() === lower);
+  return hit ? env[hit] : undefined;
+}
+
+function homeCandidates(opts: CliResolveOptions): string[] {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const ops = platform === 'win32' ? win32 : posix;
+  const home = (platform === 'win32' ? pickEnv(env, 'USERPROFILE') || pickEnv(env, 'HOME') : env.HOME) || homedir();
+  const out = binaryNames(platform).map((name) => ops.join(home, '.local', 'bin', name));
+  if (platform === 'win32') {
+    out.push(ops.join(pickEnv(env, 'APPDATA') ?? ops.join(home, 'AppData', 'Roaming'), 'npm', 'agy.cmd'));
   }
-}
-
-function binaryNames(): string[] {
-  return process.platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy.bat', 'agy'] : ['agy'];
-}
-
-function homeCandidates(): string[] {
-  const home = homedir();
-  const out = binaryNames().map((name) => join(home, '.local', 'bin', name));
-  if (process.platform === 'win32') {
-    out.push(join(process.env.APPDATA ?? join(home, 'AppData', 'Roaming'), 'npm', 'agy.cmd'));
-  }
-  return out;
-}
-
-function pathCandidates(): string[] {
-  const roots = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
-  const out: string[] = [];
-  for (const root of roots) for (const name of binaryNames()) out.push(join(root, name));
   return out;
 }
 
@@ -92,30 +96,37 @@ export function antigravityCliMissing(explicitPath?: string): boolean {
 export function invalidateAntigravityCliPresence(): void {
   presenceCache = undefined;
 }
-export function findAntigravityBinary(explicitPath?: string): string | undefined {
-  const explicit = explicitPath?.trim();
-  if (explicit) {
-    if (isExecutableFile(explicit)) return explicit;
-    if (!/[\\/]/.test(explicit)) return explicit;
+export function antigravitySpawnEnv(
+  spec: Pick<AntigravitySpawnSpec, 'command'>,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  if (spec.command === process.execPath) {
+    env.ELECTRON_RUN_AS_NODE = '1';
+  } else {
+    delete env.ELECTRON_RUN_AS_NODE;
   }
-  for (const path of [...homeCandidates(), ...pathCandidates()]) {
-    if (isExecutableFile(path)) return path;
-  }
-  return undefined;
+  return env;
 }
 
-function windowsNodeScript(entry: string): string {
-  const shim = readFileSync(entry, 'utf8');
-  const relative = shim.match(/node_modules[/\\][^\r\n"']+?\.(?:c|m)?js/i)?.[0];
-  const script = relative ? join(dirname(entry), ...relative.split(/[\\/]/)) : undefined;
-  if (!script || !isExecutableFile(script)) {
-    throw new Error(`Cannot resolve the JavaScript entry from ${entry}; configure agy.exe or the CLI JavaScript entry instead`);
+export function findAntigravityBinary(explicitPath?: string, opts: CliResolveOptions = {}): string | undefined {
+  const explicitTarget = resolveExplicitCliTarget(explicitPath, opts);
+  if (explicitTarget) {
+    if (explicitTarget.kind === 'file') return explicitTarget.path;
+    return explicitTarget.bare ? explicitTarget.path : undefined;
   }
-  return script;
+  for (const candidate of homeCandidates(opts)) {
+    if (isRegularFile(candidate, opts.fileSystem)) return candidate;
+  }
+  return resolveCommandOnPath('agy', opts);
 }
 
-export function resolveAntigravityCli(extraArgs: string[], explicitPath?: string): AntigravitySpawnSpec {
-  const entry = findAntigravityBinary(explicitPath);
+export function resolveAntigravityCli(
+  extraArgs: string[],
+  explicitPath?: string,
+  opts: CliResolveOptions = {},
+): AntigravitySpawnSpec {
+  const entry = findAntigravityBinary(explicitPath, opts);
   if (!entry) {
     // 定位不到 agy：**绝不**回落成 `agy.cmd` 直接 spawn —— Node ≥20 在 Windows 上
     // 拒绝直接起 `.cmd`/`.bat`（同步抛 `spawn EINVAL`），会把「未安装」伪装成
@@ -129,30 +140,39 @@ export function resolveAntigravityCli(extraArgs: string[], explicitPath?: string
       missing: true,
     };
   }
-  const script = /\.(?:c|m)?js$/i.test(entry)
-    ? entry
-    : process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(entry) ? windowsNodeScript(entry) : undefined;
-  if (script) {
-    const node = resolveSystemNode('AGY_NODE') ?? process.execPath;
-    return {
-      command: node,
-      args: [script, ...extraArgs],
+  const resolved = resolveCliEntry(entry, extraArgs, {
+    ...opts,
+    unwrappedShimPolicy: 'reject',
+    buildJsSpec: (script, args) => ({
+      command: resolveSystemNode('AGY_NODE') ?? process.execPath,
+      args: [script, ...args],
       label: `node ${entry}`,
-      entry,
-      installType: classifyEntry(entry),
-    };
+    }),
+  });
+  if (!resolved) {
+    throw new Error(`Cannot resolve the JavaScript entry from ${entry}; configure agy.exe or the CLI JavaScript entry instead`);
   }
+  const needsElectronEnv = resolved.command === process.execPath;
+  const shouldCleanElectronEnv = !needsElectronEnv && process.env.ELECTRON_RUN_AS_NODE !== undefined;
+  const env = needsElectronEnv || shouldCleanElectronEnv ? antigravitySpawnEnv(resolved) : undefined;
   return {
-    command: entry,
-    args: extraArgs,
-    label: entry,
+    command: resolved.command,
+    args: resolved.args,
+    label: resolved.label,
     entry,
-    installType: classifyEntry(entry),
+    ...(env ? { env } : {}),
+    installType:
+      isShimScript(resolved.realPath) && !resolved.unwrapped
+        ? 'path'
+        : classifyEntry(resolved.realPath),
   };
 }
 
 const cliProbe = createCliVersionProbe<string | undefined>({
-  resolve: (explicitPath) => resolveAntigravityCli(['--version'], explicitPath),
+  resolve: (explicitPath) => {
+    const spec = resolveAntigravityCli(['--version'], explicitPath);
+    return { ...spec, env: antigravitySpawnEnv(spec) };
+  },
   timeoutMs: 10_000,
   parse: (stdout) => parseCliSemverToken(stdout, { anchorStart: true, anchorEnd: true }),
   cacheKey: (explicitPath) => explicitPath?.trim() ?? '',

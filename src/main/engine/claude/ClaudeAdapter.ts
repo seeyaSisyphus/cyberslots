@@ -230,6 +230,10 @@ export class ClaudeAdapter
   private watchdogKilling = false;
   private stopKillTimer: NodeJS.Timeout | undefined;
   private stopKilling = false;
+  private expectedResumeSessionId: string | undefined;
+  private resumeMismatchAborted = false;
+  private quietResumeFallback: boolean;
+  private promptPreSyncContext: { isManualCompact: boolean } | undefined;
   private resetPendingOldSessionId: string | undefined;
   private readonly pendingInterruptIds = new Set<string>();
   private readonly stderrTail: string[] = [];
@@ -271,6 +275,7 @@ export class ClaudeAdapter
   ) {
     this.modelId = opts.modelId || 'default';
     this.skillProposals = opts.skillProposals === true;
+    this.quietResumeFallback = opts.quietResumeFallback === true;
     this.sessionId = opts.resumeSessionId ? opts.resumeSessionId : opts.forkFromSessionId ? '' : randomUUID();
     if (!opts.resumeSessionId && !opts.forkFromSessionId) this.ownSessionId = true;
 
@@ -472,6 +477,7 @@ export class ClaudeAdapter
         isPromptActive: () => this.promptActive,
         hasTurnDone: () => !!this.turnDone,
         completeTurnDone: () => {
+          this.promptActive = false;
           this.turnDone?.();
           this.turnDone = undefined;
         },
@@ -543,7 +549,8 @@ export class ClaudeAdapter
       code !== 0 &&
       this.stderrTail.some((l) => l.includes('No conversation found'))
     ) {
-      const quiet = this.opts.quietResumeFallback === true;
+      const quiet = this.quietResumeFallback;
+      this.quietResumeFallback = false;
       log.warn('engine.claude', 'resume target missing, falling back to a fresh session', {
         staleSessionId: this.sessionId,
         code,
@@ -623,6 +630,10 @@ export class ClaudeAdapter
   }
 
   private spawnProcess(): void {
+    this.resumeMismatchAborted = false;
+    this.stdoutReader.reset();
+    this.expectedResumeSessionId =
+      !this.opts.forkFromSessionId && !this.ownSessionId && this.sessionId ? this.sessionId : undefined;
     if (this.hasSpawnedOnce) {
       this.kernel.advanceEpoch();
     } else {
@@ -663,12 +674,23 @@ export class ClaudeAdapter
       pid: child.pid,
       resumed: !!this.opts.resumeSessionId && !this.ownSessionId,
       mcpServers: this.opts.mcpServerNames,
+      shell: spec.shell ?? false,
     });
+    if (spec.shell === true && this.opts.systemPrompt && /[\r\n]/.test(this.opts.systemPrompt)) {
+      log.warn('engine.claude', 'shell launch with multiline system prompt may truncate trailing CLI arguments', {
+        command: spec.command,
+        resumed: !!this.expectedResumeSessionId,
+      });
+    }
 
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (d: string) => this.stdoutReader.push(d));
+    child.stdout.on('data', (d: string) => {
+      if (this.disposed || this.child !== child) return;
+      this.stdoutReader.push(d);
+    });
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (d: string) => {
+      if (this.disposed || this.child !== child) return;
       for (const line of d.split(/\r?\n/)) {
         if (!line.trim()) continue;
         this.stderrTail.push(line);
@@ -756,50 +778,78 @@ export class ClaudeAdapter
 
   // ------------------------------------------------------------- actions
 
+  private openPromptTurnSlot(isManualCompact: boolean): void {
+    const turnId = this.turnSettlement.turnId + 1;
+    this.systemRouter.startManualCompactPrompt(isManualCompact, turnId);
+    this.promptActive = true;
+    this.systemRouter.resetOnTurnStart();
+    this.goalRuntime.clearGoalCompletionTimer();
+    this.messageRouter.resetOnTurnStart();
+    this.kernel.beginPrompt({ turnId, emitFrames: false });
+    this.turnSettlement.submit({
+      kind: 'turn.settlement',
+      op: 'prompt-dispatched',
+      turnId,
+      exactTurnId: true,
+      origin: isManualCompact ? 'compaction' : 'user',
+    });
+  }
+
   async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
     if (this.disposed) throw new Error('claude session disposed');
     if (this.promptActive) throw new Error(L('回合进行中，无法发送', 'Turn in flight — cannot send'));
     await this.goalRuntime.waitEngineQuiesce(true);
     this.restartForPendingAgents();
+    let turnPromise: Promise<void> | undefined;
     try {
       if (!this.child) this.spawnProcess();
-      if (this.goalRuntime.needsEffortSync(effort)) {
-        await this.goalRuntime.applyEffort(effort!);
-      }
-      const turnId = this.turnSettlement.turnId + 1;
       const isManualCompact =
         this.systemRouter.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
-      this.systemRouter.startManualCompactPrompt(isManualCompact, turnId);
+      if (this.goalRuntime.needsEffortSync(effort)) {
+        this.promptPreSyncContext = { isManualCompact };
+        try {
+          await this.goalRuntime.applyEffort(effort!);
+        } finally {
+          this.promptPreSyncContext = undefined;
+        }
+        if (this.resumeMismatchAborted) return;
+      }
       const pendingCancel = this.cancelRequested;
-      this.promptActive = true;
-      this.systemRouter.resetOnTurnStart();
-      this.goalRuntime.clearGoalCompletionTimer();
-      this.messageRouter.resetOnTurnStart();
-      this.kernel.beginPrompt({ turnId, emitFrames: false });
-      this.turnSettlement.submit({
-        kind: 'turn.settlement',
-        op: 'prompt-dispatched',
-        turnId,
-        exactTurnId: true,
-        origin: isManualCompact ? 'compaction' : 'user',
-      });
       const content = this.buildUserContent(text, attachments);
-      this.send({ type: 'user', message: { role: 'user', content } });
-      if (pendingCancel) {
+      this.openPromptTurnSlot(isManualCompact);
+      turnPromise = new Promise<void>((resolve) => {
+        this.turnDone = () => {
+          this.turnDone = undefined;
+          this.promptActive = false;
+          resolve();
+        };
+      });
+      try {
+        this.send({ type: 'user', message: { role: 'user', content } });
+      } catch (err) {
+        this.turnDone = undefined;
+        this.promptActive = false;
+        throw err;
+      }
+      if (this.resumeMismatchAborted) {
+        if (this.turnDone) {
+          this.turnDone();
+        } else {
+          this.promptActive = false;
+        }
+        return;
+      }
+      if (pendingCancel && this.turnDone) {
         this.sendInterrupt();
       }
     } finally {
       this.goalRuntime.releaseEngineStdin();
     }
-    await new Promise<void>((resolve) => {
-      this.turnDone = () => {
-        this.turnDone = undefined;
-        this.promptActive = false;
-        resolve();
-      };
+    if (this.turnDone) {
       this.watchdogPaused = false;
       this.armTurnWatchdog();
-    });
+    }
+    await turnPromise;
   }
 
   private buildUserContent(text: string, attachments?: string[]): Array<Record<string, unknown>> {
@@ -977,7 +1027,7 @@ export class ClaudeAdapter
       if (line.startsWith('{')) compatAudit.record('claude', 'parse-error', 'stdout-malformed-json', line);
       return;
     }
-    if (this.stopKilling || this.watchdogKilling) return;
+    if (this.stopKilling || this.watchdogKilling || this.resumeMismatchAborted) return;
     this.lastActivityAt = Date.now();
     this.armTurnWatchdog();
     const decoded = decodeClaudeInboundObject(ev, {
@@ -985,6 +1035,7 @@ export class ClaudeAdapter
       cwd: this.opts.cwd,
     });
     const e = decoded.event;
+    if (e.kind !== 'conversation_reset' && !this.captureSession(e.sessionId)) return;
     if (e.kind === 'stream_event' || e.kind === 'assistant' || e.kind === 'user' || e.kind === 'result') {
       this.systemRouter.resetOnProgressFrame();
     }
@@ -1082,6 +1133,7 @@ export class ClaudeAdapter
     const at = ev.timestamp;
     this.sessionId = randomUUID();
     this.ownSessionId = true;
+    this.expectedResumeSessionId = undefined;
     this.resetPendingOldSessionId = oldId || undefined;
     this.resolvedModel = undefined;
     const activeTurn = this.promptActive || this.goalRuntime.injectedTurnActive;
@@ -1216,13 +1268,20 @@ export class ClaudeAdapter
     this.stopKillTimer = undefined;
   }
 
-  private captureSession(raw: unknown): void {
+  private captureSession(raw: unknown): boolean {
     const sid = str(raw);
     if (sid && this.resetPendingOldSessionId) {
-      if (sid === this.resetPendingOldSessionId) return;
+      if (sid === this.resetPendingOldSessionId) return true;
       this.resetPendingOldSessionId = undefined;
     }
-    if (sid && sid !== this.sessionId) {
+    if (!sid) return true;
+    const expected = this.expectedResumeSessionId;
+    if (expected) {
+      this.expectedResumeSessionId = undefined;
+      if (sid !== expected) return this.handleResumeSessionMismatch(expected, sid);
+    }
+    this.quietResumeFallback = false;
+    if (sid !== this.sessionId) {
       this.sessionId = sid;
       this.ownSessionId = false;
       if (this.opts.forkFromSessionId && sid !== this.opts.forkFromSessionId) {
@@ -1230,6 +1289,72 @@ export class ClaudeAdapter
       }
       this.kernel.applyIntent({ kind: 'session.meta', patch: { engineSessionId: sid } });
     }
+    return true;
+  }
+
+  private handleResumeSessionMismatch(expected: string, actual: string): boolean {
+    if (this.quietResumeFallback) {
+      this.quietResumeFallback = false;
+      log.warn('engine.claude', 'resume session_id mismatch on empty session; adopting engine session', {
+        expected,
+        actual,
+      });
+      this.sessionId = actual;
+      this.ownSessionId = false;
+      this.kernel.applyIntent({ kind: 'session.meta', patch: { engineSessionId: actual } });
+      return true;
+    }
+    log.warn('engine.claude', 'resume session_id mismatch — aborting empty session and downgrading to local history seed', {
+      expected,
+      actual,
+      promptActive: this.promptActive,
+    });
+    compatAudit.record('claude', 'protocol-mismatch', 'resume:session-id-mismatch', { expected, actual });
+    this.resumeMismatchAborted = true;
+    this.stdoutReader.reset();
+    if (this.child) {
+      const stale = this.child;
+      this.child = undefined;
+      killEngineTree(stale);
+    }
+    this.goalRuntime.clearResumeUsageRequest();
+    this.agentInit.resetGenerationState({ resetMcpFailureReported: false, resetAppliedKey: false });
+    this.goalRuntime.rollbackPendingGoalOnMismatch();
+    if (this.goalRuntime.internalCommandDone) {
+      const done = this.goalRuntime.internalCommandDone;
+      this.goalRuntime.internalCommandDone = undefined;
+      done('');
+    }
+    const nextSessionId = randomUUID();
+    this.sessionId = nextSessionId;
+    this.ownSessionId = true;
+    this.stderrTail.length = 0;
+    const preSync = this.promptPreSyncContext;
+    this.promptPreSyncContext = undefined;
+    if (!this.promptActive && preSync) {
+      this.openPromptTurnSlot(preSync.isManualCompact);
+    }
+    this.kernel.applyIntent({
+      kind: 'session.meta',
+      patch: { engineSessionId: nextSessionId, resumeDowngraded: true },
+    });
+    this.kernel.applyIntent({
+      kind: 'error',
+      ...(this.promptActive ? { turnId: this.turnId } : {}),
+      source: 'engine',
+      transient: false,
+      code: 'resume-session-mismatch',
+      message: L(
+        '引擎未能恢复目标会话（返回了新的空会话，历史上下文未加载），已中止本次请求；再次发送时将自动从本地重播历史上下文。',
+        'The engine failed to resume the target session (opened a fresh empty session without history). This request was aborted; local history will be replayed automatically on your next message.',
+      ),
+    });
+    if (this.promptActive) {
+      this.finishTurn('error', undefined, undefined, undefined, true);
+    } else {
+      this.kernel.setStatus('idle');
+    }
+    return false;
   }
 
   private send(obj: Record<string, unknown>): boolean {
@@ -1262,6 +1387,7 @@ export class ClaudeAdapter
     durationMs?: number,
     emitIdle = true,
   ): void {
+    if (stopReason !== 'error') this.quietResumeFallback = false;
     this.resultRouter.finishTurn(stopReason, startedAt, usage, durationMs, emitIdle);
   }
 

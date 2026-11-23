@@ -54,6 +54,7 @@ import {
 import { decidePromptStop } from './antigravityStopPolicy';
 import {
   antigravityCliMissingMessage,
+  antigravitySpawnEnv,
   probeAntigravityVersion,
   resolveAntigravityCli,
   type AntigravitySpawnSpec,
@@ -397,8 +398,8 @@ export async function runAntigravityWarmupBatch(
       command: spec.command,
       args: spec.args,
       cwd: options.cwd,
-      env: options.account.env,
-      ...(spec.shell ? { shell: true } : {}),
+      env: antigravitySpawnEnv(spec, options.account.env),
+      shell: spec.shell === true,
       handlers: {
         sessionUpdate: async (params) => {
           const update = params?.update;

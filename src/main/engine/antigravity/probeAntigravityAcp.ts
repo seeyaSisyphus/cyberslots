@@ -12,7 +12,12 @@ import {
   parseAntigravityInitialize,
   type AntigravityInitializeInfo,
 } from './antigravityProtocol';
-import { antigravityCliMissingMessage, resolveAntigravityCli, type AntigravitySpawnSpec } from './resolveAntigravity';
+import {
+  antigravityCliMissingMessage,
+  antigravitySpawnEnv,
+  resolveAntigravityCli,
+  type AntigravitySpawnSpec,
+} from './resolveAntigravity';
 
 export type AntigravityAcpProbeResult =
   | { status: 'initialized'; initialize: AntigravityInitializeInfo; sessionUpdates: SessionNotification[] }
@@ -47,8 +52,8 @@ export async function probeAntigravityAcp(options: AntigravityAcpProbeOptions = 
     command: spec.command,
     args: spec.args,
     cwd,
-    env: options.env,
-    ...(spec.shell ? { shell: true } : {}),
+    env: antigravitySpawnEnv(spec, options.env),
+    shell: spec.shell === true,
     handlers: {
       sessionUpdate: async (params) => {
         sessionUpdates.push(params);

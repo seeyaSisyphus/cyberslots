@@ -59,15 +59,24 @@ export function locateNpmAnchor(candidates: ReadonlyArray<string | undefined>): 
   return undefined;
 }
 
-/** 从解析产物里挑出「可锚定的绝对路径」候选（managedRoot 优先于 command + args）。 */
+/** 从解析产物里挑出「可锚定的绝对路径」候选（managedRoot 优先，解释器驱动 JS 时脚本入口优先于解释器）。 */
 export function anchorCandidates(spec: ResolvedSpec): string[] {
   const out: string[] = [];
-  if (spec.managedRoot) out.push(spec.managedRoot);
-  for (const p of [spec.command, ...spec.args]) {
-    if (!p) continue;
-    if (!isAbsolutePath(p)) continue;
-    out.push(p);
-  }
+  const pushUnique = (value: string | undefined): void => {
+    if (!value || !isAbsolutePath(value) || out.includes(value)) return;
+    out.push(value);
+  };
+  pushUnique(spec.managedRoot);
+  const absArgs = spec.args.filter((p) => Boolean(p) && isAbsolutePath(p));
+  const scriptArgs = absArgs.filter((p) => /\.(?:mjs|cjs|js)$/i.test(p));
+  const otherArgs = absArgs.filter((p) => !/\.(?:mjs|cjs|js)$/i.test(p));
+  const cmdIsInterpreter =
+    isAbsolutePath(spec.command) && /(?:^|[\\/])(?:node|nodejs|bun)(?:\.exe)?$/i.test(spec.command);
+  const ordered =
+    cmdIsInterpreter && scriptArgs.length > 0
+      ? [...scriptArgs, ...otherArgs, spec.command]
+      : [spec.command, ...absArgs];
+  for (const p of ordered) pushUnique(p);
   return out;
 }
 

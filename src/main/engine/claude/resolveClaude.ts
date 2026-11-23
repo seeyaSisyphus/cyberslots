@@ -6,58 +6,100 @@
  * cli.js + claude.cmd shim）或 native 安装（`claude install`）落
  * %LOCALAPPDATA%\Programs 或用户自定义目录并入 PATH。
  * 解析优先：显式路径 → npm 全局 cli.js（用自带 Node 直跑，绕开 .cmd shim）
- * → PATH shim（claude，shell=true — .cmd 在 Node 20.12+ 需 shell）。
+ * → native 安装 → PATH 真实文件。PATH 上的标准包管理器 shim 仅在不覆盖
+ * 用户环境设置时解包，使命令行参数始终可按数组直传。
  *
  * 认证真源是 CLI 自身（`claude login` 的 OAuth token 存 keychain，或
  * ANTHROPIC_API_KEY 环境变量）；本程序永不读写凭据，只静态探测布尔态。
  */
 
 import { spawnSync } from 'node:child_process';
-
-import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
-import { spawnProbe } from '../spawnProbe';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix, win32 } from 'node:path';
 
 import { errorActualTypeOf } from '@shared/errorDetail';
 import type { ClaudeConfigSnapshot } from '@shared/types';
-import type { SpawnSpec } from '../cliSpawnSpec';
-import { builtinAgentEnvOverrides } from '@shared/subagentPresets';
 import { stripModelVariantSuffix } from '@shared/modelName';
-import { classifyEntry } from '../cliInstallType';
-import { compareSemverTriplet, parseSemverTriplet } from '../semver';
-import { newestNpmPackage } from '../npmGlobal';
-import { parseClaudeAuthJsonTail, parseClaudeBomJson } from './dialect/wireParse';
-import { EngineStartError } from '../engineError';
+import { builtinAgentEnvOverrides } from '@shared/subagentPresets';
 import { L } from '../../i18n';
+import {
+  isRegularFile,
+  isShimScript,
+  resolveCliEntry,
+  resolveCommandOnPath,
+  resolveExplicitCliTarget,
+  stripSurroundingQuotes,
+  unwrapPackageShim,
+  type CliResolveFileSystem,
+  type CliResolveOptions,
+} from '../../platform/cliExecutable';
+import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
+import { classifyEntry } from '../cliInstallType';
+import type { SpawnSpec } from '../cliSpawnSpec';
+import { EngineStartError } from '../engineError';
+import { newestNpmPackage } from '../npmGlobal';
+import { compareSemverTriplet, parseSemverTriplet } from '../semver';
+import { spawnProbe } from '../spawnProbe';
+import { parseClaudeAuthJsonTail, parseClaudeBomJson } from './dialect/wireParse';
 
-/** 判定入口是否为 JS 脚本（需用 Node 直跑）。 */
-function isJsEntry(p: string): boolean {
-  return /\.(mjs|cjs|js)$/i.test(p);
+export { resolveCommandOnPath } from '../../platform/cliExecutable';
+export type { CliResolveFileSystem as ClaudeResolveFileSystem };
+type ResolveClaudeOptions = CliResolveOptions;
+export type { ResolveClaudeOptions };
+
+export function unwrapClaudePackageShim(shimPath: string, opts: ResolveClaudeOptions = {}): string | undefined {
+  return unwrapPackageShim(shimPath, opts);
+}
+
+export function resolveClaudeEntryFile(
+  filePath: string,
+  extraArgs: string[],
+  opts: ResolveClaudeOptions = {},
+): SpawnSpec {
+  const resolved = resolveCliEntry(filePath, extraArgs, {
+    ...opts,
+    buildJsSpec: (realPath, args) => ({
+      command: process.execPath,
+      args: [realPath, ...args],
+      label: `node ${realPath}`,
+      shell: false,
+    }),
+  });
+  if (!resolved) throw new Error(`Cannot resolve Claude CLI entry: ${filePath}`);
+  return {
+    command: resolved.command,
+    args: resolved.args,
+    label: resolved.label,
+    shell: resolved.shell,
+    installType:
+      isShimScript(resolved.realPath) && !resolved.unwrapped ? 'path' : classifyEntry(resolved.realPath),
+  };
 }
 
 export function resolveClaudeCli(extraArgs: string[], explicitEntry?: string): SpawnSpec {
+  return resolveClaudeCliWithOptions(extraArgs, explicitEntry);
+}
+
+export function resolveClaudeCliWithOptions(
+  extraArgs: string[],
+  explicitEntry?: string,
+  opts: ResolveClaudeOptions = {},
+): SpawnSpec {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
   // 用户自定义启动命令/路径（设置页）— 一旦非空就优先且始终采纳，
   // 不再回落自动探测（否则用户会困惑为何设了却没生效）。
-  const custom = explicitEntry?.trim();
-  if (custom) {
-    // 1) 已存在的文件路径：JS 脚本走 Node，.cmd/.bat 走 shell，其余（.exe/native）直跑。
-    if (existsSync(custom)) {
-      const isShim = /\.(cmd|bat|ps1)$/i.test(custom);
-      // `.cmd/.bat/.ps1` 是包管理器 shim，不是原生二进制：归 PATH 形态，升级时
-      // 先尝试按 shim 反查 npm 全局根，锚不到再委托更新器。
-      const installType = isShim ? 'path' : classifyEntry(custom);
-      if (isJsEntry(custom)) {
-        return { command: process.execPath, args: [custom, ...extraArgs], label: `node ${custom}`, installType };
-      }
-      const needsShell = /\.(cmd|bat)$/i.test(custom);
-      return { command: custom, args: extraArgs, label: custom, shell: needsShell, installType };
-    }
-    // 2) 非现有文件：当作 PATH 上的命令名（如 `cc`、`cc.cmd`），经 shell 解析。
-    //    注：shell 别名（PowerShell Set-Alias / bash alias）不是可执行文件，
-    //    spawn/cmd.exe 无法解析 — 需用真实可执行文件/shim 或完整路径。
-    return { command: custom, args: extraArgs, label: `${custom} (custom)`, shell: true, installType: 'path' };
+  const explicitTarget = resolveExplicitCliTarget(explicitEntry, opts);
+  if (explicitTarget) {
+    if (explicitTarget.kind === 'file') return resolveClaudeEntryFile(explicitTarget.path, extraArgs, opts);
+    return {
+      command: explicitTarget.path,
+      args: extraArgs,
+      label: `${explicitTarget.path} (custom)`,
+      shell: explicitTarget.bare,
+      installType: 'path',
+    };
   }
 
   // 在所有 npm 全局根中挑最高版本的 @anthropic-ai/claude-code。
@@ -65,7 +107,7 @@ export function resolveClaudeCli(extraArgs: string[], explicitEntry?: string): S
   const managed = newestNpmPackage('@anthropic-ai/claude-code');
   if (managed) {
     const cliJs = join(managed.packageRoot, 'cli.js');
-    if (existsSync(cliJs)) {
+    if (isRegularFile(cliJs, opts.fileSystem)) {
       return {
         command: process.execPath,
         args: [cliJs, ...extraArgs],
@@ -76,7 +118,7 @@ export function resolveClaudeCli(extraArgs: string[], explicitEntry?: string): S
     // v2 包在**所有平台**的 bin 都是 `bin/claude.exe`（Linux/macOS 下是 ELF/Mach-O）。
     // 旧实现只在 win32 探测，POSIX 上会把 npm 安装误判成 PATH/原生。
     const nativeExe = join(managed.packageRoot, 'bin', 'claude.exe');
-    if (existsSync(nativeExe)) {
+    if (isRegularFile(nativeExe, opts.fileSystem)) {
       return {
         command: nativeExe,
         args: extraArgs,
@@ -89,17 +131,22 @@ export function resolveClaudeCli(extraArgs: string[], explicitEntry?: string): S
   // native 安装的常见落点（用户级）。Windows 新版 `claude install` 落在
   // `%USERPROFILE%\.local\bin\claude.exe`（旧候选只写了无扩展名的 `claude`，
   // 直接探测会漏，只能靠 PATH 兜底 → 被误报成「经 PATH 解析」）。
-  const nativeNames = process.platform === 'win32' ? ['claude.exe', 'claude'] : ['claude'];
+  const pathOps = platform === 'win32' ? win32 : posix;
+  const homeDir = (platform === 'win32' ? pickEnv(env, 'USERPROFILE') || pickEnv(env, 'HOME') : env.HOME) || homedir();
+  const localAppData = platform === 'win32' ? pickEnv(env, 'LOCALAPPDATA') : undefined;
+  const nativeNames = platform === 'win32' ? ['claude.exe', 'claude'] : ['claude'];
   const nativeCandidates = [
     // 新版 `claude install` 的官方落点优先（旧安装器才会落在 Programs\claude）。
-    ...nativeNames.map((name) => join(homedir(), '.local', 'bin', name)),
-    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Programs', 'claude', 'claude.exe') : undefined,
+    ...nativeNames.map((name) => pathOps.join(homeDir, '.local', 'bin', name)),
+    localAppData ? pathOps.join(localAppData, 'Programs', 'claude', 'claude.exe') : undefined,
   ].filter((p): p is string => !!p);
   for (const bin of nativeCandidates) {
-    if (existsSync(bin)) return { command: bin, args: extraArgs, label: bin, installType: 'native' };
+    if (isRegularFile(bin, opts.fileSystem)) return { command: bin, args: extraArgs, label: bin, installType: 'native' };
   }
 
-  // 兑底：PATH shim（claude / claude.cmd）。shell=true 让 Windows 正确解析 .cmd。
+  const pathHit = resolveCommandOnPath('claude', opts);
+  if (pathHit) return resolveClaudeEntryFile(pathHit, extraArgs, opts);
+
   return { command: 'claude', args: extraArgs, label: 'claude (PATH)', shell: true, installType: 'path' };
 }
 
@@ -270,7 +317,7 @@ const cliProbe = createCliVersionProbe<string | undefined>({
   // 输出形如 `2.1.220 (Claude Code)` 或 `2.1.220-rc.1 (Claude Code)`（强制首尾边界与四段保留）。
   parse: (out) => parseCliSemverToken(out),
   // 自定义启动命令改变 → 旧缓存作废（否则设置改了也不生效）。
-  cacheKey: (explicitEntry) => explicitEntry?.trim() ?? '',
+  cacheKey: (explicitEntry) => (explicitEntry ? stripSurroundingQuotes(explicitEntry.trim()).trim() : ''),
 });
 
 function probeVersion(explicitEntry?: string): string | undefined {
@@ -355,7 +402,7 @@ async function probeAuthAsync(explicitEntry?: string): Promise<ClaudeAuthStatus>
   if (process.env.ANTHROPIC_API_KEY) return { loggedIn: true, authMethod: 'apikey' };
   try {
     const spec = resolveClaudeCli(['auth', 'status'], explicitEntry);
-    const res = await spawnProbe(spec, 10_000);
+    const res = await spawnProbe({ ...spec, env: claudeSpawnEnv(spec) }, 10_000);
     return parseAuthStatus(res.stdout, res.status);
   } catch {
     /* auth 探测失败 — 回落 none */
@@ -519,10 +566,19 @@ function buildClaudeSnapshot(
     const spec = resolveClaudeCli([], explicitEntry);
     snap.installed = version !== undefined;
     snap.version = version;
-    // cliPath 展示：Node 跑 cli.js → 脚本路径；非 shell 直跑 → 命令；
+    const psFileIdx = /^powershell(?:\.exe)?$/i.test(spec.command) ? spec.args.indexOf('-File') : -1;
+    const psFileArg = psFileIdx >= 0 ? spec.args[psFileIdx + 1] : undefined;
+    const cleanExplicit = explicitEntry ? stripSurroundingQuotes(explicitEntry.trim()).trim() : '';
+    // cliPath 展示：Node 跑 cli.js → 脚本路径；PowerShell 包装 .ps1 → 脚本路径；非 shell 直跑 → 命令；
     // shell 模式（.cmd/自定义命令名）→ 显示原始命令供诊断。
     snap.cliPath =
-      spec.command === process.execPath ? spec.args[0] : spec.shell ? explicitEntry?.trim() || spec.command : spec.command;
+      spec.command === process.execPath
+        ? spec.args[0]
+        : psFileArg
+          ? psFileArg
+          : spec.shell
+            ? cleanExplicit || spec.command
+            : spec.command;
     // 别名映射整表（SSOT：readClaudeAliasModelMap）→ 派生 modelLabels：
     // 只含被网关重定向的槽位（全空 = undefined 回落内置别名展示）。
     const map = readClaudeAliasModelMap();

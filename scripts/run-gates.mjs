@@ -573,6 +573,16 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/xagent-boundary-guard.mjs', '--selftest'],
   },
+  'shell-spawn': {
+    label: '契约 408 外部 CLI shell 启动守卫（S1 零容忍 / S2 兜底棘轮）',
+    cmd: process.execPath,
+    args: ['scripts/shell-spawn-guard.mjs'],
+  },
+  'shell-spawn:selftest': {
+    label: '契约 408 shell 启动守卫自检（反例 / 正例 / 双处接线）',
+    cmd: process.execPath,
+    args: ['scripts/shell-spawn-guard.mjs', '--selftest'],
+  },
   // 跨平台定向测试（Windows/Linux 同 SHA）：清单唯一真源在 scripts/test-platform.mjs，
   // 本门禁只负责编排（契约 344）。CI 的 platform job 在两个 OS 上调用同一聚合；
   // CI 的全量 lane 只在 windows-latest 跑，故本门禁不是「Linux 全量」的替代品。
@@ -766,6 +776,8 @@ const AGGREGATES = {
     'test-policy:selftest',
     'xagent-boundary',
     'xagent-boundary:selftest',
+    'shell-spawn',
+    'shell-spawn:selftest',
     'stream-kernel:guard',
     'precommit:guard',
     'precommit:selftest',

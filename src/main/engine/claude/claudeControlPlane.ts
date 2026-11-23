@@ -46,7 +46,7 @@ export interface ClaudeControlPlaneHost {
   hasChild: () => boolean;
   send: (obj: Record<string, unknown>) => boolean;
   hasCapability: (capability: string) => boolean;
-  captureSession: (rawId: unknown) => void;
+  captureSession: (rawId: unknown) => boolean | void;
   buildUserContent: (text: string, attachments?: string[]) => Array<Record<string, unknown>>;
   getMode: () => PermissionMode;
   isUnattended: () => boolean;
@@ -504,7 +504,7 @@ export class ClaudeControlPlane {
 
   /** `command_lifecycle` 命运帧：确认/撤销本端投递的 steer。 */
   handleCommandLifecycle(ev: ClaudeDecodedCommandLifecycle): void {
-    this.host.captureSession(ev.sessionId);
+    if (this.host.captureSession(ev.sessionId) === false) return;
     const uuid = ev.commandUuid;
     const state = ev.state;
     if (!uuid || !state) return;

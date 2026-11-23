@@ -8,7 +8,7 @@ import { createStdioLineReader } from '../stdioLines';
 import { bucketsToBreakdown, usageFromBreakdown } from '../turnUsage';
 import { num, str } from './antigravityProtocol';
 import { agyRecord, parseAgyJsonRecord } from './dialect/wireParse';
-import { antigravityCliMissingMessage, resolveAntigravityCli } from './resolveAntigravity';
+import { antigravityCliMissingMessage, antigravitySpawnEnv, resolveAntigravityCli } from './resolveAntigravity';
 
 export interface AntigravityHeadlessStep {
   conversationId?: string;
@@ -84,7 +84,7 @@ export function runAntigravityHeadless(options: AntigravityHeadlessOptions): Ant
   if (spec.missing) throw new Error(antigravityCliMissingMessage(options.cliPath));
   const child = spawn(spec.command, spec.args, {
     cwd: options.cwd,
-    env: options.env ?? process.env,
+    env: antigravitySpawnEnv(spec, options.env),
     shell: spec.shell === true,
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe'],

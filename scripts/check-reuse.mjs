@@ -288,12 +288,15 @@ const REPEAT_DENYLIST = [
   // 平台叶子（真源 src/main/platform）：进程树 / shell profile / npm 可执行与
   // PATH 条目只允许一份实现；消费者（killTree / engineCliUpdate / npmGlobal /
   // systemNode）只许 import。`src/main/platform` **不是** SINGLE_SOURCE_ROOTS，
-  // 这四个符号的真源文件在 DIVERGENCE_ALLOWLIST 里按 symbol + 唯一 file 精确豁免；
+  // 这些符号的真源文件在 DIVERGENCE_ALLOWLIST 里按 symbol + 唯一 file 精确豁免；
   // 同目录的其它文件（或别的符号）再写一份照样违规。
   'killProcessTree',
   'resolveShellProfile',
   'resolveNpmCliJs',
   'pathEntriesFor',
+  'resolveCommandOnPath',
+  'unwrapPackageShim',
+  'resolveCliEntry',
   'readJsonFile',
   'handleIpc',
   'summarizeIpcArgs',
@@ -451,6 +454,21 @@ const DIVERGENCE_ALLOWLIST = [
     symbol: 'pathEntriesFor',
     file: 'src/main/platform/processEnv.ts',
     reason: '主进程平台能力叶子（PATH 条目解析只此一份实现）',
+  },
+  {
+    symbol: 'resolveCommandOnPath',
+    file: 'src/main/platform/cliExecutable.ts',
+    reason: '主进程平台能力叶子（跨引擎 PATH 可执行文件查找只此一份实现）',
+  },
+  {
+    symbol: 'unwrapPackageShim',
+    file: 'src/main/platform/cliExecutable.ts',
+    reason: '主进程平台能力叶子（标准包管理器 shim 安全解包只此一份实现）',
+  },
+  {
+    symbol: 'resolveCliEntry',
+    file: 'src/main/platform/cliExecutable.ts',
+    reason: '主进程平台能力叶子（跨引擎 CLI 入口/shim/脚本解析只此一份实现）',
   },
   // 目录浏览只此一份实现（Stage 2 收口到 src/main/fs/browse.ts，禁止在 remote/renderer 再抄）
   {
@@ -4971,8 +4989,10 @@ function selftest() {
     { path: 'src/main/engine/FakeShell.ts', text: 'export function resolveShellProfile(): { executable: string } { return { executable: "sh" }; }\n' },
     { path: 'src/main/engine/FakeNpm.ts', text: 'export function resolveNpmCliJs(): string | undefined { return undefined; }\n' },
     { path: 'src/main/engine/FakeEnv.ts', text: 'export function pathEntriesFor(env: Record<string, string | undefined>, platform: string): string[] { return [String(env.PATH) + platform]; }\n' },
-    // 同一 platform 目录里的**第二个**文件再写 killProcessTree 也必须红（symbol+file 精确豁免）。
+    { path: 'src/main/engine/FakeCliEntry.ts', text: 'export function resolveCliEntry(filePath: string): unknown { return filePath; }\n' },
+    // 同一 platform 目录里的**第二个**文件再写 killProcessTree / resolveCliEntry 也必须红（symbol+file 精确豁免）。
     { path: 'src/main/platform/other.ts', text: 'export function killProcessTree(pid: number): void { void pid; }\n' },
+    { path: 'src/main/platform/otherCli.ts', text: 'export function resolveCliEntry(filePath: string): unknown { return filePath; }\n' },
     // 其它 denylist 符号在 platform 目录也不能绕过（目录不再整体豁免）。
     { path: 'src/main/platform/fakeSleep.ts', text: 'function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
     // Stage 2 新增锁定符号：目录浏览 / approvalGate / jsonNarrow / deriveProjects 在非真源目录再实现必须红。
@@ -5012,6 +5032,7 @@ function selftest() {
     { path: 'src/main/platform/shellProfile.ts', text: 'export function resolveShellProfile(): { executable: string } { return { executable: "sh" }; }\n' },
     { path: 'src/main/platform/npmExecutable.ts', text: 'export function resolveNpmCliJs(): string | undefined { return undefined; }\n' },
     { path: 'src/main/platform/processEnv.ts', text: 'export function pathEntriesFor(env: Record<string, string | undefined>, platform: string): string[] { return [String(env.PATH) + platform]; }\n' },
+    { path: 'src/main/platform/cliExecutable.ts', text: 'export function resolveCommandOnPath(command: string): string | undefined { return command; }\nexport function unwrapPackageShim(shimPath: string): string | undefined { return shimPath; }\nexport function resolveCliEntry(filePath: string): unknown { return filePath; }\n' },
     // Stage 2 新增锁定真源正例
     { path: 'src/main/fs/browse.ts', text: 'export async function listDirs(p: string) { return { path: p }; }\n' },
     { path: 'src/main/infra/approvalGate.ts', text: 'export function hostMatchesWhitelist(h: string): boolean { return Boolean(h); }\n' },

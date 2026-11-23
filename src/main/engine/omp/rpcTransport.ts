@@ -73,6 +73,7 @@ export interface OmpExit {
 export interface OmpTransportOptions {
   command: string;
   args: string[];
+  shell?: boolean;
   cwd: string;
   env: NodeJS.ProcessEnv;
   /** 帧 tap：**在 start() 之前**由适配器注册，故启动期帧（ready 后续的
@@ -201,8 +202,9 @@ export class OmpTransport {
    *   · `set_event_filter` 回执 `success !== true` → 抛。
    */
   async start(): Promise<void> {
-    const { command, args, cwd, env, readyTimeoutMs } = this.options;
+    const { command, args, shell, cwd, env, readyTimeoutMs } = this.options;
     const child = spawn(command, args, {
+      ...(shell ? { shell: true } : {}),
       cwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],

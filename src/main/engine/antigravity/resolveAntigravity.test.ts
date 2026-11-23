@@ -1,13 +1,16 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { CliResolveFileSystem } from '../../platform/cliExecutable';
+import { clearSystemNodeCache } from '../systemNode';
 import {
   ANTIGRAVITY_ACP_VERIFIED_VERSION,
   antigravityCliMissing,
   antigravityCliMissingMessage,
+  antigravitySpawnEnv,
   antigravityVersionAtLeast,
   findAntigravityBinary,
   invalidateAntigravityCliPresence,
@@ -68,6 +71,59 @@ describe('resolveAntigravity', () => {
     } finally {
       platform.mockRestore();
     }
+  });
+
+  it('antigravitySpawnEnv 在 process.execPath 时注入 ELECTRON_RUN_AS_NODE=1，其余形态清除且保留账号隔离 env', () => {
+    const accountEnv = { HOME: '/isolated/slot-2', GEMINI_HOME: '/isolated/slot-2/.gemini', ELECTRON_RUN_AS_NODE: '1' };
+    expect(antigravitySpawnEnv({ command: process.execPath }, { HOME: '/isolated/slot-2' })).toEqual({
+      HOME: '/isolated/slot-2',
+      ELECTRON_RUN_AS_NODE: '1',
+    });
+    expect(antigravitySpawnEnv({ command: '/usr/bin/node' }, accountEnv)).toEqual({
+      HOME: '/isolated/slot-2',
+      GEMINI_HOME: '/isolated/slot-2/.gemini',
+    });
+    expect(antigravitySpawnEnv({ command: 'C:\\tools\\agy.exe' }, accountEnv).ELECTRON_RUN_AS_NODE).toBeUndefined();
+
+    const prevAgyNode = process.env.AGY_NODE;
+    try {
+      const dir = mkdtempSync(join(tmpdir(), 'agy-node-env-'));
+      dirs.push(dir);
+      const nodeBin = join(dir, process.platform === 'win32' ? 'node.exe' : 'node');
+      writeFileSync(nodeBin, '');
+      process.env.AGY_NODE = nodeBin;
+      clearSystemNodeCache();
+      const jsFile = join(dir, 'node_modules', 'agy-cli', 'dist', 'agy.cjs');
+      mkdirSync(join(dir, 'node_modules', 'agy-cli', 'dist'), { recursive: true });
+      writeFileSync(jsFile, '// js\n');
+      const spec = resolveAntigravityCli(['acp'], jsFile);
+      expect(spec.command).toBe(nodeBin);
+      expect(spec.installType).toBe('npm');
+      expect(spec.env).toBeUndefined();
+    } finally {
+      if (prevAgyNode === undefined) delete process.env.AGY_NODE;
+      else process.env.AGY_NODE = prevAgyNode;
+      clearSystemNodeCache();
+    }
+  });
+
+  it('带引号的显式路径与 Windows 无后缀路径正确解析', () => {
+    const files = new Map<string, string>([['c:\\tools\\agy.exe', '']]);
+    const fsStub: CliResolveFileSystem = {
+      isFile: (p) => files.has(win32.normalize(p).toLowerCase()),
+      accessExecutable: () => undefined,
+      readFile: () => Buffer.from(''),
+      realpath: (p) => p,
+    };
+    const opts = { platform: 'win32' as const, env: { PATHEXT: '.EXE;.CMD' }, fileSystem: fsStub };
+    expect(resolveAntigravityCli(['acp'], '  "C:\\tools\\agy.exe"  ', opts)).toMatchObject({
+      command: 'C:\\tools\\agy.exe',
+      installType: 'native',
+    });
+    expect(resolveAntigravityCli(['acp'], 'C:\\tools\\agy', opts)).toMatchObject({
+      command: 'C:\\tools\\agy.exe',
+      installType: 'native',
+    });
   });
 });
 

@@ -231,7 +231,12 @@ export class OpencodeServerHost {
     // Windows 环境变量名大小写不敏感：父环境可能已有 `OpenCode_Password` 等变体，
     // 与显式大写键形成重复项（子进程环境块重复名解析未定义）。先按大写比较清掉
     // 三个名字的所有变体，再写入本次生成的凭据。
-    const env: NodeJS.ProcessEnv = { ...process.env };
+    const env: NodeJS.ProcessEnv = { ...process.env, ...spec.env };
+    if (spec.command === process.execPath) {
+      env.ELECTRON_RUN_AS_NODE = '1';
+    } else {
+      delete env.ELECTRON_RUN_AS_NODE;
+    }
     if (process.platform === 'win32') {
       for (const key of Object.keys(env)) {
         const upper = key.toUpperCase();

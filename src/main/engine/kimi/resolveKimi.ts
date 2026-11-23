@@ -13,9 +13,16 @@
  * ACP 连接。若系统未安装独立 Node，才回退 Electron 自身。
  */
 
-import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
+import {
+  isRegularFile,
+  isShimScript,
+  resolveCliEntry,
+  resolveCommandOnPath,
+  resolveExplicitCliTarget,
+  type CliResolveOptions,
+} from '../../platform/cliExecutable';
 import { classifyEntry } from '../cliInstallType';
 import type { SpawnSpec } from '../cliSpawnSpec';
 import { newestNpmPackage } from '../npmGlobal';
@@ -23,17 +30,51 @@ import { resolveSystemNode } from '../systemNode';
 
 export type { SpawnSpec };
 
-export function resolveKimiCli(extraArgs: string[], explicitEntry?: string): SpawnSpec {
-  const explicit = explicitEntry?.trim();
-  const systemNode = resolveSystemNode('KIMI_NODE');
-  const nodeRuntime = systemNode ?? process.execPath;
-
-  if (explicit && existsSync(explicit)) {
-    return {
+function resolveKimiEntry(
+  entry: string,
+  extraArgs: string[],
+  nodeRuntime: string,
+  opts: CliResolveOptions,
+  version?: string,
+): SpawnSpec {
+  const suffix = version ? ` (${version})` : '';
+  const resolved = resolveCliEntry(entry, extraArgs, {
+    ...opts,
+    buildJsSpec: (realPath, args) => ({
       command: nodeRuntime,
-      args: [explicit, ...extraArgs],
-      label: `node ${explicit}`,
-      installType: classifyEntry(explicit),
+      args: [realPath, ...args],
+      label: `node ${realPath}${suffix}`,
+      shell: false,
+    }),
+  });
+  if (!resolved) throw new Error(`Cannot resolve Kimi CLI entry: ${entry}`);
+  return {
+    command: resolved.command,
+    args: resolved.args,
+    label: resolved.label,
+    shell: resolved.shell,
+    installType:
+      isShimScript(resolved.realPath) && !resolved.unwrapped
+        ? 'path'
+        : classifyEntry(resolved.realPath),
+  };
+}
+
+export function resolveKimiCli(
+  extraArgs: string[],
+  explicitEntry?: string,
+  opts: CliResolveOptions = {},
+): SpawnSpec {
+  const nodeRuntime = resolveSystemNode('KIMI_NODE') ?? process.execPath;
+  const explicitTarget = resolveExplicitCliTarget(explicitEntry, opts);
+  if (explicitTarget) {
+    if (explicitTarget.kind === 'file') return resolveKimiEntry(explicitTarget.path, extraArgs, nodeRuntime, opts);
+    return {
+      command: explicitTarget.path,
+      args: extraArgs,
+      label: `${explicitTarget.path} (custom)`,
+      shell: explicitTarget.bare,
+      installType: 'path',
     };
   }
 
@@ -41,15 +82,11 @@ export function resolveKimiCli(extraArgs: string[], explicitEntry?: string): Spa
   // (%APPDATA%\npm, %LOCALAPPDATA%\nodejs, %ProgramFiles%\nodejs, PATH…).
   const managed = newestNpmPackage('@moonshot-ai/kimi-code');
   const entry = managed ? join(managed.packageRoot, 'dist', 'main.mjs') : undefined;
-  if (entry && existsSync(entry)) {
-    return {
-      command: nodeRuntime,
-      args: [entry, ...extraArgs],
-      label: `node ${entry} (${managed!.version})`,
-      installType: 'npm',
-    };
+  if (entry && isRegularFile(entry, opts.fileSystem)) {
+    return resolveKimiEntry(entry, extraArgs, nodeRuntime, opts, managed!.version);
   }
-  // Last resort — PATH shim via shell (works when npm bin dir is on PATH).
+  const pathHit = resolveCommandOnPath('kimi', opts);
+  if (pathHit) return resolveKimiEntry(pathHit, extraArgs, nodeRuntime, opts);
   return { command: 'kimi', args: extraArgs, label: 'kimi (PATH)', shell: true, installType: 'path' };
 }
 

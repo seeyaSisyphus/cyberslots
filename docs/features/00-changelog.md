@@ -1,5 +1,17 @@
 # 更新记录
 
+> 🆕 **2026-11-23 追加（外部 CLI 启动解析统一与 Claude 原生交接会话身份校验 —— PATH 裸命令 / Windows shim 一律解析真实入口后数组直传 · 契约 408 从散文变机械门禁 · resume 首帧会话 id 对不上就中止降级补种，详见 [index.md](index.md) 同日条目与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 的 2026-11-23 小节 · 契约 652/653）**：用户在 Windows 把 Claude Code 启动命令改成 PATH 裸命令 `ccode`，DSH → Claude Code 原生交接后历史整段丢失。现场：合成 transcript 确实（**874,609 字符 / 2 回合 / 175 次工具调用**）、启动也确实带 `resumed: true`，但 Claude 实际开了另一个只含末轮提问的空会话；对原合成 transcript 本地 `/context` 能读出约 **125k tokens**，证明是 `--resume` 未生效。最小复现：含 `--append-system-prompt "probe first\n\nprobe second"` + `--resume <id>` 时，`shell:true` 启动丢弃 resume、`shell:false` 保持原 id。判据：**机制收口缺口 + 一处纯实现缺陷** —— 契约 408 已存在但缺公共底座与门禁，8 个引擎解析器仍各自 `shell:true` 兜底；而「原生交接不写 `contextSeed`」与「`captureSession()` 信任预设 resume id」叠加，把参数截断放大成无报错失忆。
+> - **① 共享平台原语** —— 新增 `src/main/platform/cliExecutable.ts`：`resolveCommandOnPath` / `resolveExplicitCliTarget` / `unwrapPackageShim` / `hasCustomShimEnvironment` / `resolveCliEntry`（不可解包 `.ps1` → `powershell.exe -File`，仍 `shell:false`），`check-reuse` 锁死真源。
+> - **② 8 引擎迁移** —— claude / codex / kimi / opencode / omp / pi / antigravity / dsh 统一走共享件；`installType` 按 shim 解包结果归类；`dsh` 裸 `cliPath` 五处同源（此前静默关掉原生交接能力）。
+> - **③ Electron-as-Node 环境显式化** —— `process.execPath` 注入 `ELECTRON_RUN_AS_NODE=1`，改系统 Node 时删除残留（新增 `opencodeSpawnEnv` / `antigravitySpawnEnv`）。
+> - **④ Claude resume 首帧身份校验** —— 错配即中断 + 杀树 + 换新 id + `resumeDowngraded` 补种 + 不可重试错 `resume-session-mismatch`；`/effort` 预同步期错配不投正文；旧代输出按进程身份丢弃；`quietResumeFallback` 建连后清零。
+> - **⑤ OMP 升级锚定防御** —— `managedRoot` 指向 `@oh-my-pi/pi-coding-agent`；解释器场景 JS 入口优先于 `command`；`bun.cmd` 自定义环境不旁路。
+> - **⑥ 门禁与回归** —— 新增 `scripts/shell-spawn-guard.mjs`（S1 零容忍 / S2 登记棘轮 / 拦计算属性与常量折叠 spread 等绕过），双处接线；新增 `cliSpawnBoundary.test.ts` 覆盖 8 引擎真实 shim 与 `shell` 透传；`platformArchitecture.contract.test.ts` 下界 44 → 45。
+> - **⑦ 验证** —— `npm run typecheck` 四段全绿（含 `shell-spawn-guard --selftest` / `check-reuse --selftest` / `contract-verify`）；定向 **25 文件 / 339 例全绿**；本会话 35 文件 `oxlint` 0 告警；按契约 417 **未跑全量**，Windows 真机**待用户实测**。
+> - **行为口诀**：**「命令名先解析成真实文件，参数永远数组直传；resume 回执对不上号就中止降级补种，绝不认下空会话」**。
+>
+> 最后更新：2026-11-23（**外部 CLI 启动解析统一 + Claude 原生交接身份校验** —— 共享 `cliExecutable` 原语与 8 引擎迁移、`.ps1` 转 PowerShell `-File`、Electron-as-Node 显式注入/清理、OMP 升级锚定防御、契约 408 机械门禁；resume 首帧 id 错配改中止 + `resumeDowngraded` 补种；`typecheck` 四段 + 定向 25 文件 339 例全绿，Windows 真机待用户实测）
+
 > 🆕 **2026-11-23 追加（会话工作区草稿编辑 —— 增删目录 / 切 active 先暂存 · 一次「应用并重启」只热重启一次 · 桌面与手机同构，详见 [index.md](index.md)、[04-features/04-01-session-sidebar.md](04-features/04-01-session-sidebar.md) 与 [04-features/04-54-mobile-workspace-adjust-remote-trust.md](04-features/04-54-mobile-workspace-adjust-remote-trust.md) 的 2026-11-23 小节 · 契约 651）**：用户问「惯例对话的工作区，移除项目或者改 active 时每点一次都重启一次引擎，不能做成像添加项目类似的先选择最后确认后再生效重启引擎吗？怎么设计？」。判据：**功能设计遗漏** —— 会话工作区编辑只规划了「即时生效」一种形态：`removeRoot` / `switchActive` 逐次调用 `sessionWorkspaceUpdate`，而该入口成员 / active 有变化就 `retireAdapter` 重建引擎进程，于是「移除 B → active 切到 C → 添加 D」一次编辑连杀三次引擎；同一弹窗的「添加项目」却是「先选、最后一次性提交」。修法不是给重启加防抖，而是把编辑态与已生效态分离。
 > - **① 桌面草稿层（`src/renderer/src/components/workspace/SessionWorkspaceDialog.tsx`）** —— `baseMembers` / `baseActiveCwd` 为已生效基线，`draftMembers` / `draftActiveCwd` 为待应用草稿：移除、切 active、管理页「加入待应用清单」均零 IPC；移除当前 active 时暂选剩余首项；页脚改「待应用：新增 N · 移除 M · active 待切到 X」+「取消」/「应用并重启」，`dirty` 为假时应用禁用；单项目「添加项目」保持一次确认提交。
 > - **② 桌面并发保护** —— `externallyChanged` 按基线逐项比对 `workspaceRoots` / `cwd`：未 dirty 时静默重建草稿（`committedSignature` 驱动），已 dirty 则红条提示重开并禁用应用；`ambiguous` 与信任确认重试都携带完整 `members + activeCwd`（`pending` 存三元组）。

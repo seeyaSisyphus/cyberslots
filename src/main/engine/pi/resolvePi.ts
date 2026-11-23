@@ -17,15 +17,25 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { join, win32 } from 'node:path';
 
 import type { PiConfigModelView, PiConfigSnapshot } from '@shared/types';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import { pathEntriesFor } from '../../platform/processEnv';
+import {
+  isJsEntry,
+  isRegularFile,
+  resolveCliEntry,
+  resolveCommandOnPath,
+  stripSurroundingQuotes,
+  unwrapPackageShim,
+  type CliResolveFileSystem,
+  type CliResolveOptions,
+} from '../../platform/cliExecutable';
+import { isWindowsPath, pathOps } from '../../util/pathFlavor';
 import { compareVersions, newestNpmPackage } from '../npmGlobal';
 import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import type { CliInstallType } from '../cliInstallType';
@@ -63,14 +73,8 @@ interface ResolvedEntry {
   entry: string;
 }
 
-function isFile(path: string): boolean {
-  try {
-    // 目录不是可执行入口：显式 piCliPath 指到目录时必须落到「可行动错误」而不是
-    // spawn EACCES/EISDIR（existsSync 对目录也返回 true）。
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
+export interface PiResolveOptions extends CliResolveOptions {
+  timeoutMs?: number;
 }
 
 /** Pi 1.4 的最低 Node 版本（官方 package.json engines）。 */
@@ -139,41 +143,26 @@ function assertNodeVersion(node: string, timeoutMs = 5_000): void {
  *   · `"$PSScriptRoot/node_modules/.../cli.js"` / `"$basedir/.../cli.js"`（.ps1）
  * 返回绝对路径（存在才返回）；解析不出返回 undefined（调用方给可行动错误，**不回落 shell**）。
  */
-export function parsePiShimEntry(shimPath: string): string | undefined {
-  let text: string;
-  try {
-    // shim 是几百字节的文本；上限防御（读不到/非文本即放弃解析）。
-    if (statSync(shimPath).size > 64 * 1024) return undefined;
-    text = readFileSync(shimPath, 'utf8');
-  } catch {
-    return undefined;
-  }
-  const dir = dirname(shimPath);
-  const m = text.match(/([^\s"'`=]+?cli\.js)/i);
-  if (!m) return undefined;
-  let raw = m[1]!
-    .replace(/%~?dp0%?/gi, dir)
-    .replace(/%dp0%/gi, dir)
-    .replace(/\$PSScriptRoot/gi, dir)
-    .replace(/\$basedir/gi, dir);
-  // shim 里的路径是 Windows 分隔符；Node 在 Windows 上也接受 `/`，统一成正斜杠
-  // 后再判断绝对/相对（否则 POSIX 上解析 Windows 形态 shim 的测试与跨平台复核会失败）。
-  raw = raw.replace(/\\/g, '/');
-  // 绝对路径也要 `resolve()` 归一（shim 里常见 `bin/../lib/...`）——否则同一入口
-  // 在不同拼法下比较不相等（fork/版本缓存都会受影响）。
-  const resolved = /^[A-Za-z]:[\\/]/.test(raw) || isAbsolute(raw) ? resolve(raw) : resolve(dir, raw.replace(/^[\\/]+/, ''));
-  return isFile(resolved) ? resolved : undefined;
+export function parsePiShimEntry(shimPath: string, opts: CliResolveOptions = {}): string | undefined {
+  const target = unwrapPackageShim(shimPath, opts);
+  return target && isJsEntry(target) ? target : undefined;
 }
 
 /** shim 同目录/上级的 npm 包布局兜底（shim 内容被改写/压缩时仍能找到入口）。 */
-function findSiblingCliJs(dir: string): string | undefined {
+function findSiblingCliJs(
+  dir: string,
+  platform: NodeJS.Platform,
+  fileSystem?: CliResolveFileSystem,
+): string | undefined {
+  const ops = platform === 'win32' || isWindowsPath(dir) ? win32 : pathOps(dir);
+  const pkgSegments = PI_NPM_PACKAGE.split('/');
   const candidates = [
-    join(dir, 'node_modules', PI_NPM_PACKAGE, 'dist', 'bundle', 'cli.js'),
-    join(dir, '..', 'node_modules', PI_NPM_PACKAGE, 'dist', 'bundle', 'cli.js'),
-    join(dir, '..', 'lib', 'node_modules', PI_NPM_PACKAGE, 'dist', 'bundle', 'cli.js'),
+    ops.join(dir, 'node_modules', ...pkgSegments, 'dist', 'bundle', 'cli.js'),
+    ops.join(dir, '..', 'node_modules', ...pkgSegments, 'dist', 'bundle', 'cli.js'),
+    ops.join(dir, '..', 'lib', 'node_modules', ...pkgSegments, 'dist', 'bundle', 'cli.js'),
   ];
-  for (const c of candidates) {
-    if (isFile(c)) return resolve(c);
+  for (const candidate of candidates) {
+    if (isRegularFile(candidate, fileSystem)) return candidate;
   }
   return undefined;
 }
@@ -199,43 +188,36 @@ function nodeSpec(jsPath: string, entry: string, timeoutMs?: number): ResolvedEn
  *  · `.cmd/.bat/.ps1` → 解析 shim 里的 cli.js（或同目录 npm 布局）→ node + cli.js；
  *  · 原生可执行（`.exe` / 无扩展名的二进制）→ 直接执行（argv 原样传递）。
  *  解析不出返回 undefined（调用方报可行动错误，**绝不回落 `shell:true`**）。 */
-export function resolvePiEntry(entryPath: string, timeoutMs?: number): ResolvedEntry | undefined {
-  let target = entryPath;
-  try {
-    target = realpathSync(entryPath);
-  } catch {
-    /* 非符号链接/不可读：按原路径继续判断 */
-  }
-  const ext = extname(target).toLowerCase();
-  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') return nodeSpec(target, entryPath, timeoutMs);
-  if (ext === '.cmd' || ext === '.bat' || ext === '.ps1') {
-    const js = parsePiShimEntry(entryPath) ?? findSiblingCliJs(dirname(entryPath));
-    if (js) return nodeSpec(js, entryPath, timeoutMs);
-    if (ext === '.ps1') {
-      // PowerShell shim 旁边通常有同名 .cmd（npm 生成两者）—— 再解析一次。
-      const cmd = `${entryPath.slice(0, -4)}.cmd`;
-      if (isFile(cmd)) {
-        const jsFromCmd = parsePiShimEntry(cmd) ?? findSiblingCliJs(dirname(cmd));
-        if (jsFromCmd) return nodeSpec(jsFromCmd, cmd, timeoutMs);
-      }
-    }
-    return undefined;
-  }
-  // 原生二进制 / 带 shebang 的脚本：直接执行（spawn 的 argv 数组，不经 shell）。
-  return { command: entryPath, args: [], label: entryPath, installType: 'native', entry: entryPath };
+export function resolvePiEntry(
+  entryPath: string,
+  timeoutMs?: number,
+  opts: CliResolveOptions = {},
+): ResolvedEntry | undefined {
+  const resolved = resolveCliEntry(entryPath, [], {
+    ...opts,
+    unwrappedShimPolicy: 'reject',
+    fallbackJsLookup: (dir) => findSiblingCliJs(dir, opts.platform ?? process.platform, opts.fileSystem),
+    buildJsSpec: (jsPath, args) => {
+      const spec = nodeSpec(jsPath, entryPath, timeoutMs);
+      return { command: spec.command, args: [...spec.args, ...args], label: spec.label };
+    },
+  });
+  if (!resolved) return undefined;
+  return {
+    command: resolved.command,
+    args: resolved.args,
+    label: resolved.label,
+    installType: isJsEntry(resolved.realPath) ? 'npm' : 'native',
+    entry: entryPath,
+  };
 }
 
 /** 在 PATH 里找 Pi 入口（Windows 按 PATHEXT 常见顺序；POSIX 只认 `pi`）。 */
-export function findPiOnPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const dirs = pathEntriesFor(env, process.platform);
-  const names = process.platform === 'win32' ? ['pi.exe', 'pi.cmd', 'pi.bat', 'pi.ps1', 'pi'] : ['pi'];
-  for (const dir of dirs) {
-    for (const name of names) {
-      const p = join(dir, name);
-      if (isFile(p)) return p;
-    }
-  }
-  return undefined;
+export function findPiOnPath(
+  env: NodeJS.ProcessEnv = process.env,
+  opts: Omit<CliResolveOptions, 'env' | 'requireExecutable'> = {},
+): string | undefined {
+  return resolveCommandOnPath('pi', { ...opts, env, requireExecutable: false });
 }
 
 /** 定位 Pi CLI 并产出 spawn spec（不 spawn、**永不 shell**）。
@@ -244,15 +226,15 @@ export function findPiOnPath(env: NodeJS.ProcessEnv = process.env): string | und
  *  每条路径都先解析成「node + cli.js」或原生二进制；解析不出就抛可行动错误
  *  （指向 cli.js / 重装），**绝不**用 `shell:true` 兜底（契约 408：参数边界）。
  *  刻意**不**读 `~/.pi` 的任何文件：本程序只经官方 CLI 面与 Pi 交互。 */
-export function resolvePiCli(extraArgs: string[], explicitPath?: string, opts?: { timeoutMs?: number }): PiSpawnSpec {
-  const explicit = explicitPath?.trim();
+export function resolvePiCli(extraArgs: string[], explicitPath?: string, opts?: PiResolveOptions): PiSpawnSpec {
+  const explicit = explicitPath ? stripSurroundingQuotes(explicitPath) : undefined;
   if (explicit) {
-    if (!isFile(explicit)) {
+    if (!isRegularFile(explicit, opts?.fileSystem)) {
       throw new Error(
         L(`Pi CLI 路径不存在或不是可执行文件：${explicit}`, `Pi CLI path does not exist or is not an executable file: ${explicit}`),
       );
     }
-    const spec = resolvePiEntry(explicit, opts?.timeoutMs);
+    const spec = resolvePiEntry(explicit, opts?.timeoutMs, opts);
     if (!spec) {
       throw new Error(
         L(
@@ -265,9 +247,9 @@ export function resolvePiCli(extraArgs: string[], explicitPath?: string, opts?: 
   }
   // **PATH 优先于 npm 全局根**：用户 shell 里实际运行的 `pi` 才是要接的那一份；
   // 只查 npm 根会让一个未被 PATH 引用的旧全局安装遮住更新的 PATH 入口（版本门误拒）。
-  const onPath = findPiOnPath();
+  const onPath = findPiOnPath(opts?.env ?? process.env, opts);
   if (onPath) {
-    const spec = resolvePiEntry(onPath, opts?.timeoutMs);
+    const spec = resolvePiEntry(onPath, opts?.timeoutMs, opts);
     if (spec) {
       return {
         ...spec,
@@ -280,7 +262,7 @@ export function resolvePiCli(extraArgs: string[], explicitPath?: string, opts?: 
   const hit = newestNpmPackage(PI_NPM_PACKAGE);
   if (hit) {
     const cliJs = join(hit.packageRoot, 'dist', 'bundle', 'cli.js');
-    if (isFile(cliJs)) {
+    if (isRegularFile(cliJs, opts?.fileSystem)) {
       const spec = nodeSpec(cliJs, cliJs, opts?.timeoutMs);
       return { ...spec, args: [...spec.args, ...extraArgs] };
     }

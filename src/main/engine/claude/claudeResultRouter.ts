@@ -41,7 +41,7 @@ export interface ClaudeResultRouterHost {
   readonly goalRuntime: ClaudeGoalRuntime;
   readonly messageRouter: ClaudeMessageRouter;
   readonly systemRouter: ClaudeSystemRouter;
-  captureSession: (rawId: unknown) => void;
+  captureSession: (rawId: unknown) => boolean | void;
   getResetPendingOldSessionId: () => string | undefined;
   getModelId: () => string;
   getResolvedModel: () => string | undefined;
@@ -86,7 +86,7 @@ export class ClaudeResultRouter {
   }
 
   handleResult(ev: ClaudeDecodedResult): void {
-    this.host.captureSession(ev.sessionId);
+    if (this.host.captureSession(ev.sessionId) === false) return;
     const resultSessionId = ev.sessionId;
     const resetOld = this.host.getResetPendingOldSessionId();
     if (resultSessionId && resetOld && resultSessionId === resetOld) {
