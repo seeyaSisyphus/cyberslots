@@ -2849,6 +2849,17 @@
         "src/renderer/src/components/BackgroundRail.tsx",
         "mobile/src/components/BackgroundRailPill.tsx"
       ]
+    },
+    "651": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/workspace/SessionWorkspaceDialog.test.tsx",
+        "mobile/src/components/WorkspaceSheet.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/workspace/SessionWorkspaceDialog.tsx",
+        "mobile/src/components/WorkspaceSheet.tsx"
+      ]
     }
   }
 }

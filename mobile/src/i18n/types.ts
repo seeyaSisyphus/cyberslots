@@ -795,6 +795,10 @@ export interface MobileOnlyTranslations {
   workspaceRemove: string;
   workspaceAlreadyIn: string;
   workspaceUpdated: string;
+  workspacePendingSummary: string;
+  workspacePendingActiveBadge: string;
+  workspaceApplyChanges: string;
+  workspaceExternalChanged: string;
   workspaceAdjustFailed: string;
   workspaceCreating: string;
   startingSession: string;

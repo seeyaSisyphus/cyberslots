@@ -1,15 +1,12 @@
 /**
  * WorkspaceSheet — 手机端会话级工作区调整（对应桌面 SessionWorkspaceDialog）。
  *
- * 查看/切换工作目录/移除目录/经 fs.browse 浏览添加；全部动作走
+ * 查看/暂存工作目录切换、移除与浏览添加；底部一次应用走
  * session.workspaceUpdate 唯一入口（桌面侧含信任门、指纹绑定工作区实体、
  * 引擎热重启续接）。ambiguous = 同集合命中多个工作区实体，选一个重试；
  * untrusted = 新根未过信任门，确认后 trust.confirm 再重试原动作。
- * 展示与交互三条纪律：① 隔离会话的检出路径一律经 worktreeEntries 换回源仓库名/源路径
- * （cs-MMDD-xxxx 检出目录名对用户无意义）；② 切目录引发的后台引擎热重启对用户透明——
- * 反馈内聚到目标行（副标题「正在同步引擎…」500ms 防闪），抽屉布局零位移，绝不插入
- * 底部动态行把弹窗顶起再跌落；③ RPC 返回即乐观 patchSession 写回 cwd/status，消除
- * refreshSessions 回流前的旧态空窗（旧实现 acting=false 撞上 store 旧 idle → 二连闪）。
+ * 隔离会话的检出路径一律经 worktreeEntries 换回源仓库名/源路径；RPC 返回即
+ * patchSession 写回 cwd/status 并关闭抽屉，避免 refreshSessions 回流前的旧态空窗。
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -29,12 +26,9 @@ import { useKeyboardInset } from '../hooks/useKeyboardInset';
 /** 与桌面 SessionWorkspaceDialog 同口径的路径比较键。 */
 const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 
-/** 「同步引擎」防闪定时器句柄的具名契约（模块内自用，禁止 ReturnType<typeof> 裸露）。 */
-type SyncDelayTimer = ReturnType<typeof setTimeout>;
-
 interface UpdateArgs {
-  members?: string[];
-  activeCwd?: string;
+  members: string[];
+  activeCwd: string;
   workspaceId?: string;
 }
 
@@ -59,16 +53,12 @@ export function WorkspaceSheet({
   const [roots, setRoots] = useState<string[]>(() =>
     meta.workspaceRoots?.length ? [...meta.workspaceRoots] : meta.cwd ? [meta.cwd] : [],
   );
+  const [baseRoots, setBaseRoots] = useState<string[]>(() =>
+    meta.workspaceRoots?.length ? [...meta.workspaceRoots] : meta.cwd ? [meta.cwd] : [],
+  );
+  const [baseActiveCwd, setBaseActiveCwd] = useState(meta.cwd ?? '');
+  const [activeCwd, setActiveCwd] = useState(meta.cwd ?? '');
   const [acting, setActing] = useState(false);
-  /** 当前在途动作锁定的目标目录（切目录=该目录；增删=本次提交整体，null=空闲）。
-   *  行内反馈与并发互斥都锚在它上面，不再用全局遮罩。 */
-  const [actingRoot, setActingRoot] = useState<string | null>(null);
-  /** 切目录在途超过 500ms 才亮出「正在同步引擎…」副标题——热重启通常数百毫秒内
-   *  完成，瞬时不亮字消除「闪现一行又消失」的二次打扰。 */
-  const [syncingSlow, setSyncingSlow] = useState(false);
-  const syncTimerRef = useRef<SyncDelayTimer | null>(null);
-  /** 乐观 cwd：apply 成功后立即更新徽标归属，不等 onChanged 的父级回流。 */
-  const [optimisticCwd, setOptimisticCwd] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [ambiguous, setAmbiguous] = useState<RemoteWorkspaceEntry[] | null>(null);
   const [trustAsk, setTrustAsk] = useState<{ engine: string; cwd: string } | null>(null);
@@ -85,55 +75,36 @@ export function WorkspaceSheet({
     onClose();
   };
 
-  // 状态取实时值：meta 是打开抽屉时的快照（仅 onChanged 才换），引擎热重启完成后的
-  // status 回流必须走 store 订阅——否则「会话进行中」提示在重启结束后残留不消。
   const liveStatus = useRemoteStore((s) => s.sessions.find((x) => x.id === meta.id)?.status);
   const status = liveStatus ?? meta.status;
-  // 交互闸门只看「回合在途」：主进程 sessionWorkspaceUpdate 对 starting/running/awaiting
-  // 一律拒绝，但切目录引发的 starting 是本抽屉自己触发的后台热重启——RPC 已返回成功、
-  // cwd 已落账，对用户透明即可；拦截上一轮热重启的残余窗口靠 actingRoot 乐观补丁收口
-  //（patchSession 已把 status 写成 starting，此处仍要把它当可交互态，不能锁死面板）。
   const turnBusy = status === 'running' || status === 'awaiting';
-  // 当前 cwd 的单一真源链：RPC 成功的乐观补丁 > 打开时的 meta 快照。
-  // 徽标归属随行内反馈即时翻转，不等父级 onChanged 回流。
-  const activeCwd = optimisticCwd ?? meta.cwd;
-  const actionLock = acting || !!actingRoot;
+  const addedCount = roots.filter((r) => !baseRoots.some((b) => normPath(b) === normPath(r))).length;
+  const removedCount = baseRoots.filter((b) => !roots.some((r) => normPath(r) === normPath(b))).length;
+  const activeChanged = normPath(activeCwd) !== normPath(baseActiveCwd);
+  const dirty = addedCount > 0 || removedCount > 0 || activeChanged;
 
   /** 隔离会话的检出路径（userData\worktrees\…\cs-MMDD-xxxx）对用户无意义：
    *  展示换回源仓库名/源路径；直通目录（非 git，未隔离）不在映射内，原样展示。 */
   const sourceOf = (root: string): string =>
     meta.worktreeEntries?.find((e) => normPath(e.path) === normPath(root))?.sourceRepo ?? root;
 
-  // 组件常驻保活挂动画状态机：重开时按最新 meta 复位内部态
-  //（原先随关闭整体卸载自然复位，现只在 open 翻真时同步；onChanged 路径已自行 setRoots）。
+  // 组件常驻保活挂动画状态机：重开时按最新 meta 重建草稿与比较基线。
   useEffect(() => {
     if (!open) return;
-    setRoots(meta.workspaceRoots?.length ? [...meta.workspaceRoots] : meta.cwd ? [meta.cwd] : []);
-    setOptimisticCwd(null);
-    setActingRoot(null);
+    const committed = meta.workspaceRoots?.length ? [...meta.workspaceRoots] : meta.cwd ? [meta.cwd] : [];
+    setRoots(committed);
+    setBaseRoots(committed);
+    setBaseActiveCwd(meta.cwd ?? '');
+    setActiveCwd(meta.cwd ?? '');
     setShowAdd(false);
     setAmbiguous(null);
     setTrustAsk(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  const clearSyncTimer = (): void => {
-    if (syncTimerRef.current) {
-      clearTimeout(syncTimerRef.current);
-      syncTimerRef.current = null;
-    }
-    setSyncingSlow(false);
-  };
-
   const apply = async (args: UpdateArgs): Promise<void> => {
     if (acting) return;
     setActing(true);
-    // 切目录在途超 500ms 才亮副标题：热重启多数在数百毫秒内收口，瞬时不亮字。
-    // 增删目录（members）走全局 acting 互斥，不锚定单行。
-    if (args.activeCwd) {
-      setActingRoot(args.activeCwd);
-      syncTimerRef.current = setTimeout(() => setSyncingSlow(true), 500);
-    }
     try {
       pendingRef.current = args;
       const r = await client.call<RemoteSessionWorkspaceUpdateResult>(
@@ -149,13 +120,12 @@ export function WorkspaceSheet({
         setTrustAsk({ engine: r.untrusted.engine, cwd: r.untrusted.cwd });
         return;
       }
-      const nextCwd = r.meta.cwd ?? args.activeCwd ?? null;
+      const nextCwd = r.meta.cwd ?? args.activeCwd;
       const nextRoots = r.meta.workspaceRoots?.length ? [...r.meta.workspaceRoots] : r.meta.cwd ? [r.meta.cwd] : [];
       setRoots(nextRoots);
-      setOptimisticCwd(nextRoots.find((x) => nextCwd && normPath(x) === normPath(nextCwd)) ?? null);
-      // 乐观补丁消除 store 旧态空窗：acting=false 与 refreshSessions 回流之间，
-      // liveStatus 若仍停在旧 idle 会让面板把刚触发的热重启误判成「已就绪」。
-      // 主进程 rehomeRuntime 在 RPC return 前已同步置 status='starting'，此补丁与其同值。
+      setBaseRoots(nextRoots);
+      setActiveCwd(nextCwd);
+      setBaseActiveCwd(nextCwd);
       patchSession(meta.id, {
         cwd: r.meta.cwd,
         workspaceId: r.meta.workspaceId,
@@ -163,20 +133,14 @@ export function WorkspaceSheet({
         status: r.meta.status,
       });
       onChanged(r.meta);
-      // 切换目录给「已切到 X」的定向确认；增删目录给通用的「工作区已更新」。
-      if (args.activeCwd && !args.members) {
-        showToast(t('workspaceSwitchedTo', { name: baseName(sourceOf(r.meta.cwd ?? args.activeCwd)) }));
-      } else {
-        showToast(t('workspaceUpdated'));
-      }
+      showToast(t('workspaceUpdated'));
+      close();
     } catch (err) {
       const code = err instanceof RpcError ? err.code : undefined;
       if (code === 4009) showToast(t('workspaceBusyTurn'));
       else showToast((err instanceof Error ? err.message : '') || t('workspaceAdjustFailed'));
     } finally {
       setActing(false);
-      setActingRoot(null);
-      clearSyncTimer();
     }
   };
 
@@ -196,12 +160,14 @@ export function WorkspaceSheet({
   };
 
   const switchActive = (root: string): void => {
-    if (!actionLock && !turnBusy && normPath(root) !== normPath(activeCwd)) void apply({ activeCwd: root });
+    if (!acting && !turnBusy && normPath(root) !== normPath(activeCwd)) setActiveCwd(root);
   };
 
   const removeRoot = (root: string): void => {
-    if (actionLock || turnBusy || roots.length <= 1) return;
-    void apply({ members: roots.filter((r) => normPath(r) !== normPath(root)) });
+    if (acting || turnBusy || roots.length <= 1) return;
+    const next = roots.filter((r) => normPath(r) !== normPath(root));
+    setRoots(next);
+    if (normPath(activeCwd) === normPath(root)) setActiveCwd(next[0]!);
   };
 
   const addToRoots = (dir: string, all?: string[]): void => {
@@ -212,7 +178,24 @@ export function WorkspaceSheet({
       showToast(t('workspaceAlreadyIn'));
       return;
     }
-    void apply({ members: [...roots, ...toAdd] });
+    setRoots([...roots, ...toAdd]);
+  };
+
+  const submitDraft = (): void => {
+    if (!dirty || acting || turnBusy || status === 'starting') return;
+    const latest = useRemoteStore.getState().sessions.find((session) => session.id === meta.id);
+    if (latest?.workspaceRoots) {
+      const latestRoots = latest.workspaceRoots;
+      const stale =
+        latestRoots.length !== baseRoots.length ||
+        latestRoots.some((root, index) => normPath(root) !== normPath(baseRoots[index] ?? '')) ||
+        normPath(latest.cwd ?? '') !== normPath(baseActiveCwd);
+      if (stale) {
+        showToast(t('workspaceExternalChanged'));
+        return;
+      }
+    }
+    void apply({ members: roots, activeCwd });
   };
 
   if (!mounted) return null;
@@ -256,7 +239,8 @@ export function WorkspaceSheet({
                   disabled={acting}
                   onClick={() => {
                     setAmbiguous(null);
-                    void apply({ ...(pendingRef.current ?? {}), workspaceId: w.id });
+                    const pending = pendingRef.current;
+                    if (pending) void apply({ ...pending, workspaceId: w.id });
                   }}
                   className="flex w-full items-center gap-2 rounded-2xl bg-bg-panel p-3 text-left transition active:scale-[0.98] active:bg-bg-hover"
                 >
@@ -316,39 +300,35 @@ export function WorkspaceSheet({
               <div className="space-y-1.5">
                 {roots.map((r) => {
                   const isActive = normPath(r) === normPath(activeCwd);
-                  const rowPending = actingRoot !== null && normPath(actingRoot) === normPath(r);
-                  const rowLocked = actionLock && !rowPending;
                   return (
                     <div key={r} className="flex items-center gap-2.5 rounded-2xl bg-bg-panel p-3">
                       <span className="text-[13px]">📁</span>
-                      <button className="min-w-0 flex-1 text-left" onClick={() => switchActive(r)} disabled={rowLocked || turnBusy} title={sourceOf(r)}>
+                      <button className="min-w-0 flex-1 text-left" onClick={() => switchActive(r)} disabled={acting || turnBusy} title={sourceOf(r)}>
                         <span className="block truncate text-[12.5px] font-medium text-ink">{baseName(sourceOf(r))}</span>
                         <span className="block truncate text-[10px] text-ink-faint">
-                          {isActive ? t('workspaceCurrentDir') : rowPending && syncingSlow ? t('workspaceSyncingEngine') : sourceOf(r)}
+                          {isActive ? (activeChanged ? t('workspacePendingActiveBadge') : t('workspaceCurrentDir')) : sourceOf(r)}
                         </span>
                       </button>
                       {isActive ? (
                         <span className="flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-medium" style={{ background: 'var(--accent)', color: '#fff' }}>
-                          {rowPending && <BrandSpinner size={10} color="#fff" />}
-                          {t('workspaceActiveBadge')}
+                          {activeChanged ? t('workspacePendingActiveBadge') : t('workspaceActiveBadge')}
                         </span>
                       ) : (
                         <button
                           onClick={() => switchActive(r)}
-                          disabled={rowLocked || turnBusy}
+                          disabled={acting || turnBusy}
                           className="flex shrink-0 items-center gap-1 rounded-lg bg-bg-hover px-2.5 py-1 text-[11px] font-medium text-ink transition active:scale-95"
-                          style={{ opacity: rowLocked || turnBusy ? 0.4 : 1 }}
+                          style={{ opacity: acting || turnBusy ? 0.4 : 1 }}
                           title={t('workspaceSetActiveHint')}
                         >
-                          {rowPending && <BrandSpinner size={10} color="var(--accent)" />}
                           {t('workspaceSwitch')}
                         </button>
                       )}
                       <button
                         onClick={() => removeRoot(r)}
-                        disabled={rowLocked || turnBusy || roots.length <= 1}
+                        disabled={acting || turnBusy || roots.length <= 1}
                         className="shrink-0 p-1 text-[13px] text-ink-faint transition active:scale-90"
-                        style={{ opacity: rowLocked || turnBusy || roots.length <= 1 ? 0.35 : 1 }}
+                        style={{ opacity: acting || turnBusy || roots.length <= 1 ? 0.35 : 1 }}
                         title={roots.length <= 1 ? t('workspaceKeepOne') : t('workspaceRemove')}
                       >
                         ✕
@@ -359,7 +339,7 @@ export function WorkspaceSheet({
               </div>
               <button
                 onClick={() => setShowAdd(true)}
-                disabled={actionLock || turnBusy}
+                disabled={acting || turnBusy}
                 className="mt-1.5 flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[12px]"
               >
                 <span>➕</span>
@@ -372,6 +352,25 @@ export function WorkspaceSheet({
                   {t('workspaceBusyTurn')}
                 </div>
               )}
+            </div>
+            <div className="flex shrink-0 items-center gap-2.5 px-4 pb-4 pt-2">
+              <span className="min-w-0 flex-1 truncate text-[10.5px] text-ink-faint">
+                {dirty ? t('workspacePendingSummary') : ''}
+              </span>
+              <button
+                onClick={close}
+                className="shrink-0 rounded-xl bg-bg-panel px-3.5 py-2 text-[12.5px] font-medium text-ink transition active:scale-[0.98]"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                onClick={submitDraft}
+                disabled={!dirty || acting || turnBusy || status === 'starting'}
+                className="flex shrink-0 items-center gap-1.5 rounded-xl bg-accent px-3.5 py-2 text-[12.5px] font-medium text-white transition active:scale-[0.98] disabled:opacity-40"
+              >
+                {acting && <BrandSpinner size={11} color="#fff" />}
+                {t('workspaceApplyChanges')}
+              </button>
             </div>
           </>
         )}

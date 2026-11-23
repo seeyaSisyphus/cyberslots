@@ -3,17 +3,14 @@
  *
  * WorkspaceSheet 工作区抽屉测试：
  * 1. 隔离会话：检出路径（userData\worktrees\…\cs-MMDD-xxxx）换回源仓库名/源路径展示；
- * 2. 切目录引发的后台热重启对用户透明：starting 不锁面板、不弹底部提示行（零布局位移）；
+ * 2. active/增删目录先存草稿，应用时仅发一次完整请求；净无变化不提交；
  * 3. 回合在途（running/awaiting）仍拦截交互并给出「会话进行中」提示；
- * 4. store 旧态空窗：apply 成功后乐观 patchSession 写回 cwd/status，acting=false 撞上
- *    旧 idle 不再把刚触发的热重启误判成「已就绪」（二连闪回归）。
+ * 4. apply 成功后 patchSession 写回 cwd/status 并关闭，消除 refreshSessions 回流前旧态空窗。
  */
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
-import type * as RpcClientModule from '../rpc/client';
-
 
 
 vi.mock('../rpc/client', async (importOriginal) =>
@@ -57,6 +54,7 @@ describe('WorkspaceSheet 工作区抽屉', () => {
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
+    vi.mocked(client.call).mockClear();
     useRemoteStore.setState({ sessions: [] });
     host = document.createElement('div');
     document.body.appendChild(host);
@@ -134,7 +132,7 @@ describe('WorkspaceSheet 工作区抽屉', () => {
     expect(addBtn?.disabled).toBe(false);
   });
 
-  it('切目录成功后乐观补丁写回 store：cwd 与 status 立即更新，无需等 refreshSessions', async () => {
+  it('切 active 先进入草稿，应用时仅发一次完整请求并写回 store', async () => {
     const DIR_A = 'D:\\repo\\alpha';
     const DIR_B = 'D:\\repo\\beta';
     useRemoteStore.setState({ sessions: [makeStoreSession('idle')] });
@@ -148,33 +146,89 @@ describe('WorkspaceSheet 工作区抽屉', () => {
       return {};
     });
     const onChanged = vi.fn();
+    const onClose = vi.fn();
     await act(async () => {
       root = createRoot(host);
       root.render(
-        <WorkspaceSheet open meta={makeMeta({ cwd: DIR_A, workspaceRoots: [DIR_A, DIR_B], status: 'idle' })} onClose={() => undefined} onChanged={onChanged} />,
+        <WorkspaceSheet open meta={makeMeta({ cwd: DIR_A, workspaceRoots: [DIR_A, DIR_B], status: 'idle' })} onClose={onClose} onChanged={onChanged} />,
       );
     });
     await act(async () => {});
 
-    // 点击 DIR_B 行的「切换」
     const rows = [...host.querySelectorAll('.rounded-2xl')];
     const rowB = rows.find((r) => r.textContent?.includes('beta'));
     const switchBtn = [...(rowB?.querySelectorAll('button') ?? [])].find((b) => b.textContent?.trim() === '切换');
     expect(switchBtn).toBeDefined();
     await act(async () => {
       switchBtn!.click();
+    });
+
+    expect(rpcSpy).not.toHaveBeenCalled();
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(rowB?.textContent).toContain('待切换');
+
+    const applyBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('应用并重启'));
+    expect(applyBtn?.disabled).toBe(false);
+    await act(async () => {
+      applyBtn!.click();
       await Promise.resolve();
     });
 
-    // onChanged 收到新 meta；store 里的会话被乐观补丁更新为 starting + 新 cwd
-    expect(onChanged).toHaveBeenCalled();
+    expect(rpcSpy).toHaveBeenCalledTimes(1);
+    expect(rpcSpy).toHaveBeenCalledWith('session.workspaceUpdate', {
+      sessionId: SID,
+      members: [DIR_A, DIR_B],
+      activeCwd: DIR_B,
+    }, 60_000);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
     const stored = useRemoteStore.getState().sessions.find((s) => s.id === SID);
     expect(stored?.status).toBe('starting');
     expect(stored?.cwd).toBe(DIR_B);
-    // 徽标归属立即翻转：DIR_B 行显示「工作中」，DIR_A 行恢复「切换」按钮
     expect(rowB?.textContent).toContain('工作中');
-    const rowA = rows.find((r) => r.textContent?.includes('alpha'));
-    expect(rowA?.textContent).toContain('切换');
     rpcSpy.mockRestore();
+  });
+
+  it('active 切走再切回属于净无变化：应用禁用且不发请求', async () => {
+    const DIR_A = 'D:\\repo\\alpha';
+    const DIR_B = 'D:\\repo\\beta';
+    const rpcSpy = vi.mocked(client.call);
+    await mount(makeMeta({ cwd: DIR_A, workspaceRoots: [DIR_A, DIR_B], status: 'idle' }));
+    const applyBtn = () => [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('应用并重启'));
+    const switchTo = (name: string) => {
+      const row = [...host.querySelectorAll('.rounded-2xl')].find((r) => r.textContent?.includes(name));
+      const btn = [...(row?.querySelectorAll('button') ?? [])].find((b) => b.textContent?.trim() === '切换');
+      expect(btn).toBeDefined();
+      btn!.click();
+    };
+
+    await act(async () => switchTo('beta'));
+    expect(applyBtn()?.disabled).toBe(false);
+    await act(async () => switchTo('alpha'));
+    expect(applyBtn()?.disabled).toBe(true);
+    expect(rpcSpy).not.toHaveBeenCalled();
+  });
+
+  it('草稿期间另一端正改 active：应用被拦截且不发请求', async () => {
+    const DIR_A = 'D:\\repo\\alpha';
+    const DIR_B = 'D:\\repo\\beta';
+    const showToast = vi.fn();
+    useRemoteStore.setState({ showToast });
+    const rpcSpy = vi.mocked(client.call);
+    await mount(makeMeta({ cwd: DIR_A, workspaceRoots: [DIR_A, DIR_B], status: 'idle' }));
+    const rowB = [...host.querySelectorAll('.rounded-2xl')].find((r) => r.textContent?.includes('beta'));
+    const switchBtn = [...(rowB?.querySelectorAll('button') ?? [])].find((b) => b.textContent?.trim() === '切换');
+    await act(async () => switchBtn!.click());
+
+    await act(async () => {
+      useRemoteStore.setState({
+        sessions: [makeMeta({ cwd: DIR_B, workspaceRoots: [DIR_A, DIR_B], status: 'idle' }) as unknown as SessionSummary],
+      });
+    });
+    const applyBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('应用并重启'));
+    await act(async () => applyBtn!.click());
+
+    expect(rpcSpy).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledWith('工作区已在其他位置更新，请重新打开后再编辑');
   });
 });

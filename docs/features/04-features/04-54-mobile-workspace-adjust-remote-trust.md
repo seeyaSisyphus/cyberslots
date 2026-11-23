@@ -263,6 +263,15 @@ const confirmTrustCreate = async (): Promise<void> => {
 )}
 ```
 
+## 2026-11-23 草稿编辑与单次应用（功能设计收口 · 契约 651）
+
+桌面侧先改（见 [04-01 会话级工作区](04-01-session-sidebar.md) 同日小节），手机端同步同构：原先 `WorkspaceSheet` 与桌面老实现一样「点一次提交一次」，而 `session.workspaceUpdate` 一旦成员 / active 变化就重建引擎进程——一次编辑（移除 B → active 切到 C → 添加 D）会连杀三次引擎；同一抽屉的「浏览电脑文件夹添加」也是提交后才生效，交互口径不一致。修法不是防抖，而是把**编辑态与已生效态分离**。
+
+- **草稿态**：`mobile/src/components/WorkspaceSheet.tsx` 新增 `baseRoots` / `baseActiveCwd`（已生效基线）与 `roots` / `activeCwd`（待应用草稿）。`switchActive` / `removeRoot` / `addToRoots` 均只改草稿、零 RPC；移除当前 active 时草稿自动暂选剩余首项；「已切到 X」改用行内「待切换」微标（`workspacePendingActiveBadge`），原逐项提交时代的 `actingRoot` / `syncingSlow`（行内「正在同步引擎…」）全套下线。
+- **单次应用**：底部固定操作区——左侧 `workspacePendingSummary`（「有未应用的更改」）+「取消」+「应用并重启」（`workspaceApplyChanges`）；`dirty` 为假（切走又切回 / 移除又加回）时应用禁用；`turnBusy`（running / awaiting）与 `status === 'starting'` 时禁用；只有点击应用才构造完整 `{ members: roots, activeCwd }` 发出一发 `session.workspaceUpdate`（仍走 60s 超时与 4009 busy 映射）。成功后 `patchSession` 写回 `cwd` / `workspaceRoots` / `status`、`onChanged(meta)`、Toast `workspaceUpdated` 并关闭抽屉（不再保留抽屉）。
+- **陈旧草稿拦截**：应用前读 store 最新会话，将其 `workspaceRoots` / `cwd` 与基线逐项比对，命中差异即 Toast `workspaceExternalChanged`（「工作区已在其他位置更新，请重新打开后再编辑」）且不发 RPC——桌面端同时改了状态，两端同时编辑不会用旧草稿覆盖新状态。
+- **文案与回归锚点**：`mobile/src/i18n/{zh,en,types}.ts` 新增 `workspacePendingSummary` / `workspacePendingActiveBadge` / `workspaceApplyChanges` / `workspaceExternalChanged`；`mobile/src/components/WorkspaceSheet.test.tsx` 扩到 8 例（切 active 先入草稿零 RPC → 应用时一次完整请求并写回 store、切走再切回净无变化不发请求、草稿期间外部改 active 被拦下且不发请求，其余展示 / 忙碌 / 透明重启用例保留）。定向双端 + i18n 守卫 4 文件 41 例全绿，按契约 417 **未跑全量**；手机端观感**待用户实测**。
+
 ## 验证
 
 - 桌面 `npm run typecheck`（Node + Web 双配置）与 hooks-guard 零错误通过

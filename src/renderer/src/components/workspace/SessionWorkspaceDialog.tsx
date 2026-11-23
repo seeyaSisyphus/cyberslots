@@ -3,9 +3,9 @@
  *
  * 由 ChatView 标题栏「⋯」菜单进入：
  * - add：搜索/多选已有项目，或浏览文件夹添加（浏览项显式展示在列表顶部）
- * - manage：当前目录列表，切换 active、移除项目、继续添加
+ * - manage：当前目录列表，暂存 active 切换、移除与添加，最后一次应用
  *
- * 所有操作只影响当前会话；同集合已有工作区自动复用绑定。
+ * 所有操作只影响当前会话；同集合已有工作区自动复用绑定。单项目直接添加仍一次确认提交。
  */
 
 import { useLayoutEffect, useMemo, useState } from 'react';
@@ -56,7 +56,7 @@ export default function SessionWorkspaceDialog({
   const dispatching = useChatStore((s) => !!(s.sending[sessionId] || s.dispatching[sessionId]));
   const sessionWorkspaceUpdate = useChatStore((s) => s.sessionWorkspaceUpdate);
 
-  const roots = sessionWorkspaceRoots(meta, workspace);
+  const committedRoots = sessionWorkspaceRoots(meta, workspace);
   const busyReason: 'starting' | 'running' | 'awaiting' | null =
     meta.status === 'starting'
       ? 'starting'
@@ -80,24 +80,48 @@ export default function SessionWorkspaceDialog({
   const [view, setView] = useState<View>(initialView);
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
-  const [pending, setPending] = useState<{ members: string[] } | null>(null);
-  const [ambiguityFrom, setAmbiguityFrom] = useState<View>('add');
+  const [baseMembers, setBaseMembers] = useState<string[]>(committedRoots);
+  const [baseActiveCwd, setBaseActiveCwd] = useState(meta.cwd);
+  const [draftMembers, setDraftMembers] = useState<string[]>(committedRoots);
+  const [draftActiveCwd, setDraftActiveCwd] = useState(meta.cwd);
+  const [pending, setPending] = useState<{ members: string[]; activeCwd: string; closeOnSuccess: boolean } | null>(null);
   const [ambiguous, setAmbiguous] = useState<WorkspaceInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [acting, setActing] = useState(false);
   const [browserModalOpen, setBrowserModalOpen] = useState(false);
   const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
+  const roots = draftMembers;
+  const addedCount = draftMembers.filter((m) => !baseMembers.some((b) => normPath(b) === normPath(m))).length;
+  const removedCount = baseMembers.filter((b) => !draftMembers.some((m) => normPath(m) === normPath(b))).length;
+  const activeChanged = normPath(draftActiveCwd) !== normPath(baseActiveCwd);
+  const dirty = addedCount > 0 || removedCount > 0 || activeChanged;
+  const externallyChanged =
+    committedRoots.length !== baseMembers.length ||
+    committedRoots.some((root, index) => normPath(root) !== normPath(baseMembers[index] ?? '')) ||
+    normPath(meta.cwd) !== normPath(baseActiveCwd);
+  const committedSignature = JSON.stringify([committedRoots.map(normPath), normPath(meta.cwd)]);
 
   useLayoutEffect(() => {
     if (!open) return;
     setView(initialView);
     setQuery('');
     setSelected([]);
+    setBaseMembers(committedRoots);
+    setBaseActiveCwd(meta.cwd);
+    setDraftMembers(committedRoots);
+    setDraftActiveCwd(meta.cwd);
     setPending(null);
     setAmbiguous(null);
-    setAmbiguityFrom(initialView);
     setError(null);
   }, [open, initialView]);
+
+  useLayoutEffect(() => {
+    if (!open || dirty || acting) return;
+    setBaseMembers(committedRoots);
+    setBaseActiveCwd(meta.cwd);
+    setDraftMembers(committedRoots);
+    setDraftActiveCwd(meta.cwd);
+  }, [open, committedSignature, dirty, acting]);
 
   const candidates = useMemo(() => {
     const existing = new Set(roots.map(normPath));
@@ -137,9 +161,10 @@ export default function SessionWorkspaceDialog({
   if (!mounted) return null;
 
   const applyMembers = async (
-    members: string[] | undefined,
+    members: string[],
+    activeCwd: string,
     workspaceId: string | undefined,
-    activeCwd?: string,
+    closeOnSuccess: boolean,
   ): Promise<void> => {
     setActing(true);
     setError(null);
@@ -150,15 +175,20 @@ export default function SessionWorkspaceDialog({
         return;
       }
       if (res?.ambiguous) {
-        setAmbiguityFrom(view);
         setAmbiguous(res.ambiguous);
         return;
       }
       setPending(null);
       setAmbiguous(null);
-      if (members) {
-        setSelected([]);
-        setQuery('');
+      setSelected([]);
+      setQuery('');
+      if (closeOnSuccess) {
+        onClose();
+      } else {
+        setBaseMembers(members);
+        setBaseActiveCwd(activeCwd);
+        setDraftMembers(members);
+        setDraftActiveCwd(activeCwd);
         setView('manage');
       }
     } catch (err) {
@@ -195,27 +225,45 @@ export default function SessionWorkspaceDialog({
   };
 
   const removeRoot = (root: string): void => {
-    if (busy || roots.length <= 1) return;
+    if (busy || acting || roots.length <= 1) return;
     const members = roots.filter((r) => normPath(r) !== normPath(root));
-    setPending({ members });
-    void applyMembers(members, undefined);
+    setDraftMembers(members);
+    if (normPath(draftActiveCwd) === normPath(root)) setDraftActiveCwd(members[0]!);
   };
 
   const switchActive = (root: string): void => {
-    if (busy || normPath(root) === normPath(meta.cwd)) return;
-    void applyMembers(undefined, undefined, root);
+    if (busy || acting || normPath(root) === normPath(draftActiveCwd)) return;
+    setDraftActiveCwd(root);
   };
 
   const pickAmbiguous = (ws: WorkspaceInfo): void => {
     if (!pending) return;
-    void applyMembers(pending.members, ws.id);
+    void applyMembers(pending.members, pending.activeCwd, ws.id, pending.closeOnSuccess);
+  };
+
+  const stageSelected = (): void => {
+    const members = [...roots, ...selected.filter((p) => !roots.some((r) => normPath(r) === normPath(p)))];
+    setDraftMembers(members);
+    setSelected([]);
+    setQuery('');
+    setView('manage');
   };
 
   const submitAdd = (): void => {
     if (!selected.length || acting) return;
-    const members = [...roots, ...selected.filter((p) => !roots.some((r) => normPath(r) === normPath(p)))];
-    setPending({ members });
-    void applyMembers(members, undefined);
+    if (initialView === 'add' && !dirty && roots.length === 1) {
+      const members = [...roots, ...selected.filter((p) => !roots.some((r) => normPath(r) === normPath(p)))];
+      setPending({ members, activeCwd: draftActiveCwd, closeOnSuccess: false });
+      void applyMembers(members, draftActiveCwd, undefined, false);
+      return;
+    }
+    stageSelected();
+  };
+
+  const submitDraft = (): void => {
+    if (!dirty || acting || busy || externallyChanged) return;
+    setPending({ members: roots, activeCwd: draftActiveCwd, closeOnSuccess: true });
+    void applyMembers(roots, draftActiveCwd, undefined, true);
   };
 
   const backdropCls = stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in';
@@ -240,7 +288,11 @@ export default function SessionWorkspaceDialog({
           </button>
         </div>
 
-        {error && <div className="mx-4 mt-2 rounded-lg bg-err/10 px-3 py-1.5 text-[11.5px] text-err">{error}</div>}
+        {(error || (dirty && externallyChanged)) && (
+          <div className="mx-4 mt-2 rounded-lg bg-err/10 px-3 py-1.5 text-[11.5px] text-err">
+            {error ?? t('slotExternalChanged')}
+          </div>
+        )}
 
         {/* 内容区包一层 relative：会话忙时整面盖老虎机等待幕（替代原先左下角的小字提示） */}
         <div className="relative flex min-h-0 flex-1 flex-col">
@@ -357,7 +409,7 @@ export default function SessionWorkspaceDialog({
               </button>
               <div className="flex-1" />
               {roots.length > 1 && (
-                <button onClick={() => setView('manage')} className="rounded-lg px-2.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">
+                <button onClick={stageSelected} className="rounded-lg px-2.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">
                   {t('slotBackToManage')}
                 </button>
               )}
@@ -370,7 +422,9 @@ export default function SessionWorkspaceDialog({
                 className="flex items-center gap-1.5 rounded-lg bg-ink px-3.5 py-1.5 text-ui font-medium text-bg transition hover:opacity-85 disabled:opacity-40"
               >
                 {acting && <BrandSpinner size={11} color="var(--bg)" />}
-                {t('slotAddSelected', { n: selected.length })}
+                {initialView === 'add' && !dirty && roots.length === 1
+                  ? t('slotAddSelected', { n: selected.length })
+                  : t('slotStageSelected', { n: selected.length })}
               </button>
             </div>
           </>
@@ -382,17 +436,19 @@ export default function SessionWorkspaceDialog({
 
             <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
               {roots.map((root) => {
-                const active = normPath(root) === normPath(meta.cwd);
+                const active = normPath(root) === normPath(draftActiveCwd);
+                const pendingAdd = !baseMembers.some((b) => normPath(b) === normPath(root));
                 const removable = roots.length > 1;
                 const src = sourceOf(meta, root);
+                const activeLabel = active && activeChanged ? t('slotPendingActiveBadge') : t('slotActive');
                 return (
                   <div
                     key={root}
                     className={`group flex items-center gap-1 rounded-lg px-1.5 py-1 transition ${active ? 'bg-accent/10' : 'hover:bg-bg-hover'}`}
                   >
-                    <Tip content={`${src}${active ? ` · ${t('slotActive')}` : ''}`} side="top">
+                    <Tip content={`${src}${active ? ` · ${activeLabel}` : ''}`} side="top">
                       <button
-                        disabled={busy}
+                        disabled={busy || acting}
                         onClick={() => switchActive(root)}
                         className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md px-1 py-1 text-left disabled:opacity-50"
                       >
@@ -403,7 +459,9 @@ export default function SessionWorkspaceDialog({
                         <span className="min-w-0 flex-1 truncate text-ui text-ink">{baseName(src)}</span>
                         <span className="max-w-40 shrink-0 truncate font-mono text-[10px] text-ink-faint">{src}</span>
                         {active ? (
-                          <span className="shrink-0 rounded bg-accent/15 px-1.5 py-0.5 text-[9.5px] font-medium text-accent">{t('slotActive')}</span>
+                          <span className="shrink-0 rounded bg-accent/15 px-1.5 py-0.5 text-[9.5px] font-medium text-accent">{activeLabel}</span>
+                        ) : pendingAdd ? (
+                          <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 text-[9.5px] text-ink-faint">{t('slotPendingAddBadge')}</span>
                         ) : (
                           <span className="shrink-0 rounded px-1.5 py-0.5 text-[9.5px] text-ink-faint opacity-0 transition group-hover:opacity-100">
                             {t('slotSetActive')}
@@ -414,7 +472,7 @@ export default function SessionWorkspaceDialog({
                     {removable && (
                       <Tip content={t('slotRemove')} side="top">
                         <button
-                          disabled={busy}
+                          disabled={busy || acting}
                           onClick={() => removeRoot(root)}
                           className="flex size-6 shrink-0 items-center justify-center rounded text-ink-faint opacity-0 transition hover:bg-err/10 hover:text-err group-hover:opacity-100 disabled:opacity-0"
                         >
@@ -429,16 +487,28 @@ export default function SessionWorkspaceDialog({
 
             <div className="flex items-center gap-2 border-t border-line px-4 py-2.5">
               <button
-                disabled={busy}
+                disabled={busy || acting}
                 onClick={() => setView('add')}
-                className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
+                className="flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
               >
                 <FolderPlus size={13} />
                 {t('slotAddFromManage')}
               </button>
-              <div className="flex-1" />
-              <button onClick={onClose} className="rounded-lg px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
-                {t('close')}
+              <div className="min-w-0 flex-1 truncate text-[10.5px] text-ink-faint">
+                {addedCount + removedCount > 0 && t('slotPendingChanges', { added: addedCount, removed: removedCount })}
+                {addedCount + removedCount > 0 && activeChanged ? ' · ' : ''}
+                {activeChanged && t('slotPendingActive', { name: baseName(sourceOf(meta, draftActiveCwd)) })}
+              </div>
+              <button onClick={onClose} className="shrink-0 rounded-lg px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
+                {t('cancel')}
+              </button>
+              <button
+                disabled={!dirty || acting || busy || externallyChanged}
+                onClick={submitDraft}
+                className="flex shrink-0 items-center gap-1.5 rounded-lg bg-ink px-3.5 py-1.5 text-ui font-medium text-bg transition hover:opacity-85 disabled:opacity-40"
+              >
+                {acting && <BrandSpinner size={11} color="var(--bg)" />}
+                {t('slotApplyChanges')}
               </button>
             </div>
           </>
