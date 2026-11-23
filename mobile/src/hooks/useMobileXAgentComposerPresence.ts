@@ -87,7 +87,6 @@ export function useMobileXAgentBridge({
   askReturnKey: string | null;
   askReturnDispatching: boolean;
   dispatchAskReturn: () => Promise<boolean>;
-  cancelHostTask: (taskId: string) => Promise<boolean>;
 } {
   useMobileXAgentComposerPresence(sessionId, text, hasDraft, paused);
 
@@ -122,17 +121,10 @@ export function useMobileXAgentBridge({
     [sessionId],
   );
 
-  const cancelHostTask = useCallback(
-    (taskId: string) =>
-      sessionId ? useMobileXAgentStore.getState().cancelTask(sessionId, taskId) : Promise.resolve(false),
-    [sessionId],
-  );
-
   return {
     askReturnCount,
     askReturnKey,
     askReturnDispatching,
     dispatchAskReturn,
-    cancelHostTask,
   };
 }

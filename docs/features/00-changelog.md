@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-23 追加（后台任务 rail 的 subagent 行去掉中止按钮 —— 桌面 / 手机双端收口 · 行条只报态势，取消只留正文内联任务卡一个入口，详见 [index.md](index.md)、[04-features/04-326-cross-engine-background-task-rail-and-monitor.md](04-features/04-326-cross-engine-background-task-rail-and-monitor.md) §十六与 [04-features/04-353-cross-engine-subagent-mcp.md](04-features/04-353-cross-engine-subagent-mcp.md) §6 · 契约 649）**：用户要求「后台任务 rail 里，subagent 那行不要放暂停按钮」。判据：**功能设计收口**（非纯代码 bug）—— rail 的既定心智是「只看不跳、零视口破坏」的态势条，XAgent 双端界面触发批次却把「单条中止」塞进展开行尾部：同一取消动作在正文内联任务卡 / 子代理过程抽屉之外多出第二个入口，移动端还为按钮把展开行切成「主行 + 20px 中止钮」双栏，与行壳 `h-5 w-5` 尾槽、右侧 32px 隐藏槽的几何守卫争位。
+> - **① 桌面（`src/renderer/src/components/BackgroundRail.tsx`）** —— 删除展开行的 `RailTrailingAction`（`Square` 图标 + `useXAgentStore.cancelTask`）与 `isHostCancellableXAgentTask` 导入，展开行回到「主行可点定位 / 就地展开详情」单一形态。
+> - **② 手机（`mobile/src/components/BackgroundRailPill.tsx`）** —— `hostCancelId` 双栏分支整套移除，展开行统一为单按钮（尾部 `RailChevron` / `RailTrailSpacer` 槽位不变）；`onCancelHostTask` prop 与 `Square` 导入删除。
+> - **③ 桥接（`mobile/src/hooks/useMobileXAgentComposerPresence.ts`）** —— `useMobileXAgentBridge` 不再返回 `cancelHostTask`。
+> - **④ 能力保留** —— 宿主取消通道 `registerSubagentCancelHandler('xagent:', …)`、正文内联 `TaskCard` 停止按钮、子代理过程抽屉全部不动；`src/shared/backgroundRailView.ts` 的 `isHostCancellableXAgentTask` / `hostCancelId` 仍产出，只是 rail 不再消费。
+> - **⑤ 验证** —— 定向 4 文件 / **56 例全绿**（`BackgroundRail.xagent` 5 + `BackgroundRailPill` 31 + `BackgroundRail` 10 + `xagentRemoteActions` 10），新断言「展开行无 `[data-xagent-cancel]` 且失败任务的 error 摘要仍可就地展开」已先在旧实现上确认会红；`npm run typecheck` 四段通过。按契约 417 **未跑全量**，双端观感**待用户实测**。
+> - **行为口诀**：**「行条报态势，正文做动作；一个动作只留一个入口」**。
+>
+> 最后更新：2026-11-23（**后台任务 rail 去掉 subagent 行中止按钮** —— 桌面 `RailTrailingAction` 与手机 `hostCancelId` 双栏同步移除、`useMobileXAgentBridge.cancelHostTask` 下线、取消入口收归正文内联任务卡 / 过程抽屉；定向 4 文件 56 例 + `typecheck` 四段全绿，待用户实测）
+
 > 🆕 **2026-11-23 追加（XAgent 双端界面触发 —— 桌面输入框按钮 + 移动端加号菜单 · 手动指定目标引擎 · 信封单点注入与队列 / 撤回 / 远程全链路透传，详见 [index.md](index.md) 与 [04-features/04-353-cross-engine-subagent-mcp.md](04-features/04-353-cross-engine-subagent-mcp.md) §16）**：用户问「现在 xagent 只能自然语言触发，怎么给桌面和移动端设计一套界面触发的方式呢？交互要自然简单，界面要优雅美观」，随后逐条收敛：**不要 `@` 提及**、**不要绕过主代理的直派旁路**（会丢掉主对话上下文与回传因果）、**不做 XAgent worktree**（统一 `access: 'shared'`）、**不要自动选引擎、必须手动指定**、**复用已有引擎选择器**。判据：**功能设计补齐** —— 原设计只规划了 MCP 自然语言触发面（契约 584「明确点名才走 xagent」），缺「发令前」的结构化入口；只补 UI 不补协议会退化成把参数串塞进用户正文、或让模型自行猜引擎与模型。
 > - **① 共享契约（`src/shared/xagentDispatch.ts` + `src/shared/i18n/xagentDispatch.ts`）** —— `XAgentDispatchSpec` v1（`targets` ≤ 6、`engine` 必填、可选 `modelId` / `effort` / `agentPreset` / `dispatchId`）；`sanitizeXAgentDispatch` 拒绝 `access` / `worktree` 注入与非法 `dispatchId`；`canSessionTriggerXAgent` 复用 `sessionPolicyFor` + `isCallerEngineSupportedForXAgent` 并支持 `hostDispatchVersion` 门控；`formatXAgentDispatchEnvelope` 生成版本化信封（强制 `agent_spawn`、`access: "shared"`、缺省字段 `OMIT`）；`withoutXAgentDispatchId` 供撤回 / 重发剥离旧幂等键。
 > - **② 唯一拼文点（`xagentPromptEnvelope.ts` + `sessionPromptCoordinator.ts`）** —— 直发 / `steer` / 主进程自动出队 / 远程 `session.send` 全部且只拼一次；`displayText`、自动标题、落库、`user.echo`、steer 回显、远程投影保持纯净；能力复验失败抛 `XAgentDispatchUnavailableError`（IPC 边界按 `message` 哨兵识别），空正文且无附件 / 选区硬拒，绝不静默降级。

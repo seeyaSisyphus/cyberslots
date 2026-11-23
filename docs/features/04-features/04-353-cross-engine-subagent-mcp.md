@@ -84,7 +84,7 @@
   - **动态流式转录**：通过 `ports.ts` / `sessionPortImpl.ts` 接入 `SubagentStream`，子会话流式 thinking/tool/text 经增量节流推送至 `progress.transcript` 与进度行。
   - **审批与模型漂移**：子会话 `session.meta` 模型修正时动态发射模型漂移补丁；子会话挂起权限时同步将卡片行置为 `Awaiting approval: ...`，批准后自动恢复 `Running…`。
   - **终态与跨回合折算**：`buildXAgentToolTerminalEvent` 冲洗转录并转换为终态卡（`status: 'completed'|'failed'|'canceled'`），清空 `background: false` 与 `subagent.ids: []`，附带完整 `stats`（tokens、耗时、工具调用次数）；父会话回合先行收尾时卡片在后台保持运行态，不被过早折叠，待终态到达时就地更新同卡 ID。
-  - **宿主独立取消通道**：`SessionManager` 与 `sessionPromptCoordinator` 开放 `registerSubagentCancelHandler('xagent:', ...)`，点击内联卡或后台 rail 的停止按钮时，由宿主直接拦截取消对应子代理，即使父引擎没有原生适配器或不支持 `cancelSubagent` 也可正常终止。
+  - **宿主独立取消通道**：`SessionManager` 与 `sessionPromptCoordinator` 开放 `registerSubagentCancelHandler('xagent:', ...)`，点击正文内联任务卡的停止按钮时，由宿主直接拦截取消对应子代理，即使父引擎没有原生适配器或不支持 `cancelSubagent` 也可正常终止（后台任务 rail 自 2026-11-23 起不再提供该按钮，见 [04-326](04-326-cross-engine-background-task-rail-and-monitor.md) §十六）。
   - **重启中断收敛**：`historyRecovery.ts` 在 `restart` 模式下识别 `toolCallId.startsWith('xagent:')` 的非终态卡，即使所在父回合已有 `end_turn` 也强行收敛为 `canceled` 并清空后台与活动 ID，杜绝重启后卡片永久转圈。
 - **多引擎 MCP 解码与分类防碰撞**：
   - **Codex**：`codexWireDecoder.ts` 补齐 MCP 工具返回的 `content` / `structuredContent` / `error.message` 文本抽取与耗时映射。
@@ -92,7 +92,7 @@
   - **Qoder**：`qoderProtocol.ts` 拦截 `"Run mcp_*"` 避免被前缀规则误判为命令行。
   - **Claude / OpenCode / DSH**：`claudeWire` / `workflowTranscript` / `opencodeFrames` / `dshWireDecoder` / `dshTranscript` 引入 `isBuiltinMcpTool` 白名单短路，防止内置工具名（如 find、screenshot）落入子串规则被错分类。
 - **宿主后台任务（`owner: 'host'`）**：`projections.toHostBackgroundTask` 把子任务投影成父会话的后台任务视图（标题 = 引擎短名 + 角色 + 模型），经 `injectHostEvent` 注入父会话 rail；`BackgroundTaskView.owner` 新增该字段，**引擎进程重启/断连的 `reset` / `markLost` 不得抹掉宿主任务**（它们不归引擎管）。
-- **rail 行（`BackgroundRail.tsx`）**：宿主任务可展开看进度/耗时/令牌/费用，可单条取消（`xagent:cancel`）；`ask` 模式待回传时行条即便没有在跑任务也**仍可见**（不挡输入），行内直接给「回传结果 (n)」按钮。
+- **rail 行（`BackgroundRail.tsx`）**：宿主任务可展开看进度/耗时/令牌/费用，**只报态势、不提供单条中止**（原 `xagent:cancel` 尾部按钮已于 2026-11-23 移除，见 [04-326](04-326-cross-engine-background-task-rail-and-monitor.md) §十六）；`ask` 模式待回传时行条即便没有在跑任务也**仍可见**（不挡输入），行内直接给「回传结果 (n)」按钮。
 - **排序冒泡（`XAgentParentSignal`）**：`listParentSignals` / `getDerivedFamilyNodes` 由账本派生 `activeAt`（活跃时刻）与 `active`（是否仍有在途任务），以虚拟家族节点 `__xagent__<parentId>` 参与 `derivedFamilyTimestamps` —— 宿主会话因此按「子代理刚有进展」浮到最近更新前列，但**绝不改写宿主自身 `meta.updatedAt`**；子会话被释放删除后，账本仍保留到终态 14 天，排序位次不回落。
 - **用量与费用**：`getDerivedUsageSnapshots` 把子任务 tokens / `costUsd` 归集到父会话用量视图（`estimateCostUsd` 走既有计价表）。
 

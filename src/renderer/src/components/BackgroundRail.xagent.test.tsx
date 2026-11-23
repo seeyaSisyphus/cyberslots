@@ -138,12 +138,7 @@ describe('BackgroundRail XAgent integration + xagentStore + useXAgentComposerPre
     expect(el.querySelector('[data-xagent-return-btn]')).toBeNull();
   });
 
-  it('shows host-owned cancel button on running xagent task row, strips xagent: prefix, and expands error hint', async () => {
-    const cancelSpy = vi.fn().mockResolvedValue(true);
-    (window as { cyberslots?: unknown }).cyberslots = {
-      xagentCancel: cancelSpy,
-    };
-
+  it('does not render a cancel button on subagent rows and still expands error hint', () => {
     seedChatUi({
       sessionId: SESSION_ID,
       revision: 1,
@@ -190,17 +185,9 @@ describe('BackgroundRail XAgent integration + xagentStore + useXAgentComposerPre
       headerBtn!.click();
     });
 
-    const cancelBtn = el.querySelector<HTMLButtonElement>('[data-xagent-cancel="xagent:task-run-1"]');
-    expect(cancelBtn).not.toBeNull();
-    expect(el.querySelector('[data-xagent-cancel="xagent:task-err-2"]')).toBeNull();
+    expect(el.querySelector('[data-xagent-cancel]')).toBeNull();
 
-    await act(async () => {
-      cancelBtn!.click();
-      await Promise.resolve();
-    });
-    expect(cancelSpy).toHaveBeenCalledWith('task-run-1', SESSION_ID);
-
-    // Clicking the failed task row reveals its inline error hint without calling cancel
+    // Clicking the failed task row reveals its inline error hint
     const rowButtons = [...el.querySelectorAll<HTMLButtonElement>('[data-rail-lead]')].map((n) => n.closest('button'));
     const errRow = rowButtons.find((b) => b?.textContent?.includes('kimi: analyze trace'));
     expect(errRow).toBeTruthy();

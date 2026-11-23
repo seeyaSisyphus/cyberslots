@@ -13,7 +13,7 @@
  * 自动重新出现；纯内存记忆，不跨重启。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Bot, Radar, Square, TerminalSquare } from 'lucide-react';
+import { Activity, Bot, Radar, TerminalSquare } from 'lucide-react';
 
 import { fmtDurationShort } from '@shared/format';
 import { isTerminalBackgroundTaskStatus, type BackgroundTaskStatus } from '@shared/backgroundTask';
@@ -112,8 +112,6 @@ export interface BackgroundRailPillProps {
   askReturnDispatching?: boolean;
   /** 点击主行「回传结果 (N)」触发回传；返回 false 时由行条弹失败提示。 */
   onDispatchAskReturn?: () => Promise<boolean>;
-  /** 展开区点击 host-owned（如 xagent:）任务的中止钮。 */
-  onCancelHostTask?: (taskId: string) => Promise<boolean>;
 }
 
 function kindIcon(kind: BackgroundRailKind): JSX.Element {
@@ -282,7 +280,6 @@ export default function BackgroundRailPill({
   askReturnKey = null,
   askReturnDispatching = false,
   onDispatchAskReturn,
-  onCancelHostTask,
 }: BackgroundRailPillProps): JSX.Element | null {
   const t = useT();
   const dismissed = useRemoteStore((s) => s.backgroundRailDismissed[sessionId]);
@@ -504,44 +501,15 @@ export default function BackgroundRailPill({
               };
               return (
                 <div key={item.key}>
-                  {item.hostCancelId ? (
-                    <div
-                      className="flex w-full items-start gap-1.5 rounded-xl px-2 py-1.5 text-[11.5px]"
-                      style={{ color: 'var(--ink)' }}
-                    >
-                      <button
-                        type="button"
-                        onClick={handleItemClick}
-                        className={`flex min-w-0 flex-1 items-start gap-1.5 text-left ${RAIL_PRESS}`}
-                      >
-                        {infoBody}
-                      </button>
-                      <button
-                        type="button"
-                        data-xagent-cancel={item.hostCancelId}
-                        aria-label={t('xagentCancelTask')}
-                        title={t('xagentCancelTask')}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          haptics.impact('medium');
-                          void onCancelHostTask?.(item.hostCancelId!);
-                        }}
-                        className={`flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint hover:text-err ${RAIL_PRESS}`}
-                      >
-                        <Square size={10} />
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={handleItemClick}
-                      className={`flex w-full items-start gap-1.5 rounded-xl px-2 py-1.5 text-left text-[11.5px] ${RAIL_PRESS}`}
-                      style={{ color: 'var(--ink)' }}
-                    >
-                      {infoBody}
-                      {item.messageId ? <RailChevron className="self-center" /> : <RailTrailSpacer />}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={handleItemClick}
+                    className={`flex w-full items-start gap-1.5 rounded-xl px-2 py-1.5 text-left text-[11.5px] ${RAIL_PRESS}`}
+                    style={{ color: 'var(--ink)' }}
+                  >
+                    {infoBody}
+                    {item.messageId ? <RailChevron className="self-center" /> : <RailTrailSpacer />}
+                  </button>
                 </div>
               );
             })}

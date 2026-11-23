@@ -11,7 +11,7 @@
  * 按任务结构签名比对 —— 任务集合/状态真变化即自动重现。
  */
 import { useEffect, useMemo, useState } from 'react';
-import { Activity, Bot, Radar, Square, TerminalSquare } from 'lucide-react';
+import { Activity, Bot, Radar, TerminalSquare } from 'lucide-react';
 
 import { fmtCost, fmtDurationShort, fmtTokens } from '@shared/format';
 import {
@@ -25,7 +25,6 @@ import { deriveBackgroundTasks, isGenericBackgroundTask } from '@shared/backgrou
 import {
   backgroundKindLabelKey,
   isActiveBackgroundItem,
-  isHostCancellableXAgentTask,
   mergeAskReturnSignature,
   resolveBackgroundCountsState,
   selectPrimaryBackgroundItem,
@@ -43,7 +42,6 @@ import {
   RailMetrics,
   RailRow,
   RailTrail,
-  RailTrailingAction,
 } from './railRow';
 
 const NO_MESSAGES: UnifiedMessage[] = [];
@@ -311,7 +309,6 @@ export function BackgroundRail({
               task.lastEvent != null ||
               task.exitCode != null ||
               task.error != null;
-            const canCancelXAgent = isHostCancellableXAgentTask(task);
             return (
               <div key={task.id}>
                 <div className="group/task relative">
@@ -336,16 +333,6 @@ export function BackgroundRail({
                     </RailMetrics>
                     <RailTrail />
                   </RailRow>
-                  {canCancelXAgent && (
-                    <RailTrailingAction
-                      label={t('xagentCancelTask')}
-                      attrs={{ 'data-xagent-cancel': task.id }}
-                      onClick={() => void useXAgentStore.getState().cancelTask(task.id.slice('xagent:'.length), sessionId)}
-                      className="hover:text-err"
-                    >
-                      <Square size={10} />
-                    </RailTrailingAction>
-                  )}
                 </div>
                 {!messageId && detailOpen && hasDetail && (
                   <RailHint className="space-y-0.5 pb-1 text-[11px] leading-[16px] text-ink-faint">

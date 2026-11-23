@@ -60,7 +60,7 @@
 
 - **只有 omp RPC 接原生台账**；claude/codex/kimi/opencode/dsh 仍走消息派生兜底（后续按引擎逐步接 `backgroundTasks` 能力面）。
 - **Monitor 事件 wire 形态来自 2.1.296 二进制/schema 证据**，尚未跑真实 Monitor 探针；解析是防御式的（三种入口 + 八种 watchId 键名），建议后续补真机探针固定帧序。
-- **rail 不带逐任务取消按钮**：omp RPC 的 `cancel_subagent` 已有独立入口（后台子代理大窗），未接进 rail；Monitor 卡也未提供停止按钮（停止走模型/引擎侧）。
+- **rail 不带逐任务取消按钮**：omp RPC 的 `cancel_subagent` 已有独立入口（后台子代理大窗），未接进 rail；Monitor 卡也未提供停止按钮（停止走模型/引擎侧）。2026-11-23 起宿主 xagent 任务同口径收口 —— 展开行不再渲染中止钮（见 §十六，契约 649）。
 - **omp 任务只有 `link.toolCallId`，没有 `link.messageId`**：桌面/手机对无卡任务只能就地展开详情，不能定位正文。
 - **`eventCount` 语义未拆**：omp 子代理取 `toolCount`（工具调用数），文案仍是「N 事件」；跨引擎语义不完全一致。
 - **桌面 rail 定位只滚动、无闪烁高亮**；桌面 rail 的隐藏/重现 hook 无组件级回归测试（移动端 pill 有 17 例）。
@@ -206,3 +206,22 @@
 1. kimi 会话让 Agent 在后台跑长命令 → 行条显示真实任务标题 + 耗时，右侧出现 chevron，点按原地展开明细列表。
 2. dsh 会话只跑 `/workflow` → 通用「后台任务」行条**整行消失**，只保留 workflow 专属行条；再起一个后台子代理 → 通用行条出现该子代理标题并可展开。
 3. claude / codex / opencode 会话仍按计数兜底出 counts-only 行条（不可展开，属预期）。
+
+## 十六、rail 行条不放逐任务中止按钮（2026-11-23，交互收口，契约 649）
+
+用户指出「后台任务 rail 里，subagent 那行不要放暂停按钮」。
+
+**判据：功能设计收口**（不是纯代码 bug）—— rail 的既定心智是「只看不跳、零视口破坏」的态势条（本文 §五 与 `BackgroundRail.tsx` 文件头注释同一口径），而 XAgent 双端界面触发批次又把「单条中止」塞进了展开行尾部：同一取消动作在正文内联任务卡 / 子代理过程抽屉之外多出第二个入口，移动端还为按钮把展开行切成「主行按钮 + 20px 中止钮」双栏，与 §十 定下的行壳几何（`h-5 w-5` 尾槽、右侧 32px 隐藏槽）争位。收口方式：rail 只报态势，取消回到有正文锚点的那一处。
+
+**落地**：
+
+1. **桌面（`src/renderer/src/components/BackgroundRail.tsx`）** —— 删掉展开行的 `RailTrailingAction`（`Square` 图标 + `useXAgentStore.cancelTask(task.id.slice('xagent:'.length), sessionId)` 调用）与 `isHostCancellableXAgentTask` 导入；展开行回到「主行可点定位 / 就地展开详情」单一形态。
+2. **手机（`mobile/src/components/BackgroundRailPill.tsx`）** —— `hostCancelId` 分支整套移除（不再「主行按钮 + 右侧中止钮」双栏），展开行统一为单按钮，尾部 `RailChevron` / `RailTrailSpacer` 槽位不变；`onCancelHostTask` prop 删除，`Square` 导入移除。
+3. **桥接（`mobile/src/hooks/useMobileXAgentComposerPresence.ts`）** —— `useMobileXAgentBridge` 不再返回 `cancelHostTask`。
+4. **能力保留** —— `registerSubagentCancelHandler('xagent:', …)` 宿主取消通道、正文内联 `TaskCard` 停止按钮、子代理过程抽屉全部不动；`src/shared/backgroundRailView.ts` 的 `isHostCancellableXAgentTask` / `hostCancelId` 仍产出，本轮只是没有 rail 消费方。
+
+**验证**：定向 4 文件 / **56 例全绿**（`BackgroundRail.xagent.test.tsx` 5、`BackgroundRailPill.test.tsx` 31、`BackgroundRail.test.tsx` 10、`xagentRemoteActions.test.tsx` 10）；新断言「subagent 展开行不渲染中止钮（`[data-xagent-cancel]` 为 `null`）且失败任务的 error 摘要仍可就地展开」已先在旧实现上确认会红；`npm run typecheck` 四段通过。按契约 417 **未跑全量**。
+
+**待用户实测**：桌面与手机各派一个子代理，展开后台任务 rail 的 subagent 行 → 行内只有任务信息与正文定位，没有停止按钮；需要中止时点正文内联任务卡的停止按钮或进过程抽屉。
+
+**行为口诀**：**「行条报态势，正文做动作；一个动作只留一个入口」**。

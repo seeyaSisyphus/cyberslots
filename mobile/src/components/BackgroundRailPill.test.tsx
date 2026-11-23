@@ -405,8 +405,7 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     expect(showToast).toHaveBeenCalledWith('回传结果失败，请重试');
   });
 
-  it('★ 仅 owner=host & cancellable & xagent: 前缀任务渲染中止钮，并展示失败任务 error 摘要', async () => {
-    const onCancel = vi.fn().mockResolvedValue(true);
+  it('★ subagent 展开行不渲染中止钮，并展示失败任务 error 摘要', () => {
     render({
       sessionId: 's1',
       tasks: [
@@ -437,21 +436,12 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
           title: 'engine owned subagent',
         }),
       ],
-      onCancelHostTask: onCancel,
     });
 
     toggleExpand();
-    const cancelBtn = host.querySelector<HTMLButtonElement>('[data-xagent-cancel="xagent:task-run-1"]');
-    expect(cancelBtn).not.toBeNull();
-    expect(host.querySelector('[data-xagent-cancel="xagent:task-err-2"]')).toBeNull();
-    expect(host.querySelector('[data-xagent-cancel="native-engine-3"]')).toBeNull();
+    expect(host.querySelector('[data-xagent-cancel]')).toBeNull();
+    expect(host.textContent).toContain('claude: inspect logs');
     expect(host.textContent).toContain('child crashed with exit 1');
-
-    await act(async () => {
-      cancelBtn!.click();
-      await Promise.resolve();
-    });
-    expect(onCancel).toHaveBeenCalledWith('xagent:task-run-1');
   });
 
   it('★ 展开列表滚动容器使用 no-scrollbar 且尾部槽位与主行等宽（事件/耗时垂直对齐，契约 49）', () => {
@@ -464,7 +454,7 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
           id: 'xagent:t3',
           owner: 'host',
           cancellable: true,
-          title: 'host-cancel',
+          title: 'host-owned',
           eventCount: 4,
           elapsedMs: 5000,
         }),
@@ -477,7 +467,7 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     expect(listBox!.className).toContain('no-scrollbar');
     expect(listBox!.className).not.toContain('scroll-quiet');
 
-    // 三种展开行形态（无锚点 / 有锚点跳转 / host 可中止）尾部均保持 h-5 w-5 槽位，与主行 RailChevron 同宽
+    // 无锚点 / 有锚点跳转 / host-owned 任务的尾部均保持 h-5 w-5 槽位，与主行 RailChevron 同宽
     const itemRows = Array.from(listBox!.children) as HTMLElement[];
     expect(itemRows).toHaveLength(3);
     for (const row of itemRows) {
