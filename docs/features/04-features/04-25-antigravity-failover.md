@@ -80,3 +80,16 @@
 - **永久粘性熔断**：`accountPool.ts` 的 `restricted()` 移除 10 分钟自动恢复，403/ToS 命中后持久化锁死、`shouldQuery` 跳过、`antigravityAccountRowActions` 对受限槽隐藏「切换」并暴露「登录」，仅手动完成重登 / 退出 / 移除槽位解除。
 - **单路串行 `/usage`**：`refreshAll` 移除 4 路并发工作器，改为逐槽串行刷新并锁定复用在途同代 `fresh` 探测（`reusableInFlight`）。
 - **无人值守定时任务禁自动切号 & XAgent 同槽继承**：`sessionPromptCoordinator` 对非 `race` / 非 `xagent` 的 `auto` 定时任务标记 `unattendedAuto`，阻断 `antigravityRecovery` 在额度耗尽与模型不可用时的自动跨账号轮换（403/ToS 仍照常执行 `markRestricted`）；`sessionLifecycleOpsCoordinator` 让 `xagent` 派生的 Antigravity 子会话继承父会话 `antigravityAccountSlot`。
+
+## 2026-11-23：恢复器按回合实际模型 + 官方 reset + 原生自起仲裁
+
+**背景**：会话 7 张 429 红卡与 6 条「未能通过 `/usage` 坐实额度耗尽」灰条排查途中，发现恢复链本身还有三处设计缺口（详见 [04-342-antigravity-acp-boundary.md](04-342-antigravity-acp-boundary.md) §26 的完整现场）。**切号门槛不放宽**：仍然是「硬错误 + `/usage` 坐实」双证据才切，provider 侧 `accountFailover.ts` / `accountPool.ts` **未改一行**。
+
+**判据**：前两项属**功能设计遗漏**（判定输入维度缺失），第三项是**纯代码竞态**（同一 attempt 被新旧两条链共用后又被旧 `finally` 删除）：
+
+1. **模型身份取错来源**：`recover()` 一律用 `current.modelId`（会话当前模型）去 `findFailover`。Worker / 协调器换过模型时，报错通道与主会话当前模型并不一致，会同时造成错误归因、错误额度判断与错误通道健康状态。现改为优先取 `turn.ended.resolvedModel`（`failure.modelId || current.modelId`），`noteModelUnavailable` / 公告文案同源。
+2. **官方 reset 未接线**：`AntigravityFailoverContext.quotaResetMs` 早已存在，但生产恢复链从未传值，导致官方硬额度也可能退化成 `unconfirmed`。现由 `error` 事件用 `parseAntigravityQuotaResetMs(event.message)` 提取并随 failure 透传（例：`Resets in 1h7m24s` → `4_044_000`）。
+3. **额度打点时机**：`noteQuotaSuspect` 原在 `error` 到达时按主会话当前模型打点，会先污染错误的通道；现改在 `turn.ended` 按 `resolvedModel` 定点结算（`userStopped` 也照样结算）。
+4. **原生自起竞态**：原生 `turn.started { origin: 'continuation' }` 在 `/usage` 在途时到达，旧实现把它改绑到旧 `attempt`，旧恢复 `finally` 再删掉这条 `attempt`，于是下一个失败回合在 `recover()` 的 `!attempt` 早退处彻底丢失恢复。现由原生 continuation **取代**旧恢复：新建 attempt、清空 `queuedFailures`、`cancelProbe()` 中止旧探测；旧恢复 `finally` 判 `superseded` 记 `cancelled`，迟到返回 `switch` 也过不了 `canContinue()`，绝不 handover / resume。恢复器自己 `origin: 'user'` 的成功续跑不触发该分支。
+
+**验证**：`antigravityRecovery.test.ts` 新增「官方硬额度按回合 resolvedModel 与显式 reset 进入安全切号判断」（断言 `findFailover(1, 'claude-sonnet-5-5-high', { sessionId: 's', quotaResetMs: 4_044_000 })`）、「原生 continuation 作废旧恢复且保留新 attempt；恢复器 origin:user 续跑不误判」（旧探测 `cancelProbe`、旧 decision 返回 `switch` 也不交接、新 attempt 随后失败仍能切到槽 3 并续跑；自身续跑恰好一次 handover / resume / 公告），并把 Signal 打点用例改为「`error` 不提前打点、`turn.ended` 按实际模型打点」。定向 10 文件 / **314 例全绿**；`npm run typecheck` 四段（node / web + 全链静态守卫 / mobile / tests）全绿。按契约 417 **未跑全量**。**待用户实测**：多账号 + 官方硬额度（`Individual quota reached … Resets in …`）时，确认切号后公告里显示的是真正耗尽的模型通道，且原生自起接续不再吞掉下一次恢复。

@@ -499,6 +499,30 @@
 - **关键文件**：`src/main/engine/antigravity/AntigravityAdapter.ts`（出口收口与额度接线）、`antigravitySubagentController.ts`（`settleAll` / `failAll` / 失败墓碑）、`antigravitySubagentLifecycle.ts`（`interrupt({ rememberSettled })`），以及两份测试的新增组；`antigravityWorkflow.ts` 只复用既有 `cancelAll` 失败态，未改代码。
 - **行为口诀**：**「成功等引擎通知，取消走进程退出，失败必须当场落地：账号级终态要连派生工作一起结清，迟到帧不许复活」**。
 
+## 26. 2026-11-23：Worker 429 归属与 429 分层（错误管线补齐）
+
+**背景**：用户附会话截图问「查这个对话为何很多这样的错误」。该会话在 13:55–14:42 共出现 **7 张 `RESOURCE_EXHAUSTED (code 429)` 红卡 + 6 条「未能通过 `/usage` 坐实额度耗尽」灰条**，而最后一条用户输入只有一句「好了吗」。
+
+**判据**：属**功能设计遗漏** —— 错误管线只按「单主会话、单模型、单回合」规划：
+
+1. `AntigravityAdapter` 的进程日志轮询（`pollExecutorFailure` / `finishTranscriptFailure`）只按时间窗口与错误文本匹配，**从不校验错误属于哪个 Worker / 任务 / 模型**，命中的第一条即 `finishTurn('error')`；
+2. `antigravityFailure` / `antigravityTurnError` 把裸 `RESOURCE_EXHAUSTED` 直接确诊为「套餐额度耗尽」并置 `quotaExhausted`，结论强于上游证据（上游原文只到 `Resource has been exhausted (e.g. check quota)`）。
+
+Swarm 场景下两者叠加即成循环：Worker 429 → 主会话红卡 → `/usage` 未坐实 → 不切号不重放 → agy 原生 `self-resumed` 接续 → 再 429。
+
+**现场证据**（父 / 子转录 + 主日志交叉核对）：Worker `opencode-agy-dsh-fixer` 转录内共 **64 次通用 429**（8 批 × 8 次），跨 `claude-opus` / `gemini-hydrogen` / `gemini-argon` / `claude-sonnet` 都失败；协调器 14:39 已把 Worker 切到 `claude-sonnet-5-5-high`，主会话仍是 `gemini-4-hydrogen` —— 所以「上游 429 为真」与「主会话 Gemini 通道 `/usage` 未坐实」可以同时成立，不能归因为单通道额度耗尽。
+
+**实现**：
+
+- **分层（`antigravityTurnError.ts:52`、`antigravityFailure.ts:132`）**：`isAntigravityGenericResourceExhausted` 只认「`RESOURCE_EXHAUSTED (code 429)` + `Resource has been exhausted (e.g. check quota)` + 不含 `Individual quota reached`」；命中 → `kind: 'transient'`、`code: 'antigravity-transient'`、`transient: true`，**不设 `quotaExhausted`**（因而既不探 `/usage`，也不切号、不连坐后台）。官方 `Individual quota reached … Resets in …` 仍 `kind: 'quota'` → `antigravity-quota-exhausted`。
+- **归属（`antigravityContinuation.ts:66`、`antigravityTranscriptWatch.ts:247`、`antigravitySubagentController.ts:644`）**：`parseAntigravitySubagentFailure` 只认父转录 `SYSTEM_MESSAGE` 里的 `The subagent Swarm Worker (<name>) (worker) with id "<uuid>" encountered an error … execution:` 原生失败通知（必须同时满足 `Swarm Worker` + `(worker)` + 合法会话 UUID + 完整结构）；转录步骤新增 `subagentFailure`，`consumeStep` 与 `consumeTranscriptWindowSteps` 双路消费；控制器 `failWorker()` 只把目标 child 从账本摘出并按 `failed` 收卡（带原始错误正文、`receipt: false`），批派中其他成员继续运行，**不再走 `failAll()` 连坐**；重复通知按 `childId + detail` 幂等，未知 child 也消费而不升级成主会话错误。
+- **仲裁（`AntigravityAdapter.ts:1682` / `:1906` / `:1928`）**：进程日志里的 `quota` / `transient` 两类错误先暂存 —— Worker 通知先到则记一次性 credit（按脱敏正文为键、上限 32），后到同文日志被抵销；日志先到则等原生归属，后台全部结清仍无归属时由 `armPendingExecutorFailureTimer()`（`EXECUTOR_FAILURE_ATTRIBUTION_WAIT_MS = 1s` 证据窗）按主会话错误收口；`hasPendingExecutorFailure` 让转录 watcher 在暂存期继续轮询，`dispose()` 与新一轮 `resetFailureLogMark()` 清空暂存与 credit。
+- **不属于本层**：agy 自己的 8 次重试与协调器换模仍归引擎所有；宿主**不新增**「失败 N 次杀整个 Swarm」一类阈值熔断 —— 那会把其他健康 Worker 一并误杀。
+
+**验证**：`antigravityTurnError.test.ts` / `antigravityFailure.test.ts` 给出通用 429 与官方硬额度成对锚点；`antigravityContinuation.test.ts` 锁解析零误判（缺包装 / 缺 `(worker)` / 非 `Swarm Worker` 一律放行）；`antigravitySubagentController.test.ts` 锁单 Worker 结算与重复通知幂等；`AntigravityAdapter.continuation.test.ts` 给出「进程日志先到」「原生通知先到」「无归属证据的主会话 429」三条端到端。定向 10 文件 / **314 例全绿**；`npm run typecheck` 四段（node / web + 全链静态守卫 / mobile / tests）全绿；本次 13 个文件 `oxlint` 0/0。按契约 417 **未跑全量**；真机 429 场景**待用户实测**。
+
+**遗留（需代码回合处理）**：`src/main/engine/turnRetry.engineCodes.test.ts` 的冻结表红了 —— 新增的 transient 分支与 `code: 'antigravity-quota-exhausted'` 同行窗口（±6 行）相邻，扫描出 `antigravity-quota-exhausted|transient-true` 未登记组合。正确修法是把 transient 分支与 quota 分支拉开（调整分支顺序），**不得**用 `CS_RETRY_CODES=refresh` 把额度码登记成「瞬时可重试」语义。本期为文档/提交流程，未改代码。
+
 ## 行为口诀
 
-**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；额度失败要连座收卡，迟到帧不许复活；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**
+**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；额度失败要连座收卡，迟到帧不许复活；Worker 失败只收自己那张卡，通用 429 只是暂时不是没额度；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**
