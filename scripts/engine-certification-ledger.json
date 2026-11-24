@@ -1084,7 +1084,7 @@
         "filesSha256": "1d99ac042c08ff048420d803a91e5b3cb6d8e4e02fac89a3c2ccb4475e3daca6"
       },
       "rollbackCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -1127,6 +1127,43 @@
       "wireCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "probation"
+    },
+    {
+      "engine": "omp",
+      "version": "19.1.1",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "f1644fa1875109e6e7fe6bc4e774e74f3d5580bda671cfc2f5230f930ec83fc6",
+      "recordedAt": "2026-11-24T01:42:24.142Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Class-C 终审 omp 19.1.0→19.1.1：engine:protocol:diff v19.1.0→v19.1.1 的生成协议产物 9/9 文件逐字节相同（$defs/required/properties 零增删、无类型变化、无搬家），14 场景真机录制（engineVersionSource=probe，探针 deepseek/deepseek-v4-pro）真实适配器回放全部 drive=ok、unclassifiedFrames 为空。系统性结构新增只有 in:rpc:response 里的模型兼容性元数据：basic-turn、edit、question、question-multi、cancel、approval、shell、shell-error、subagent、background、compact、question-choice-free-text、resume、steer 全部 14 场景都新增 $.data.model.compat.splitToolCalls、$.data.model.compat.whenThinking.splitToolCalls、$.data.models[].compat.splitToolCalls、$.data.models[].compat.whenThinking.splitToolCalls 四个纯加性 boolean（上游 openai-completions 的 tool-call 消息拆分重放开关），src/main/engine/omp/** 对 model.compat 零读取点，不进卡片/提问/审批/子代理任何用户可见面。question 的 out:rpc:extension_ui_response 由 $.data.session 变为 $.data.focus 是模型自撰 HTML 表单的字段名不同（同一表单一次性提交的单键），question-multi、question-choice-free-text 同批无此差异，适配器按字段名原样回传。subagent 的 in:rpc:subagent_progress 少 $.payload.progress.streaming（可选对象，仅当进度快照瞬间有在途流式调用时出现）、in:rpc:tool_execution_update 少 $.partialResult.details.jobs[].contextTokens（可选数值），两项本应用均零消费点（全目录 grep 无读取），属进度快照时刻差异而非版本移除。用户后果为零。 (basic-turn:4, edit:4, question:6, question-multi:4, cancel:4, approval:4, shell:4, shell-error:4, subagent:7, background:4, compact:4, question-choice-free-text:4, resume:4, steer:4)",
+        "accepted-review: Class-C 语义终审 omp 19.1.0→19.1.1：14 场景回放 drive=ok、断言零违例，Staging expected.json 只有 5 个场景 SEMANTIC_CHANGED，且全部落在契约 598 的非不变量面。approval 的 events.counts.tool.upsert 5→6：工具调用名册不变（仍为单张 bash 卡，tool_execution_start 只有 bash 一次），多出的一条是同卡的过程补丁帧。edit、question 的 messages 5→6：本轮模型先输出一段 thinking 再出正文（messages[3].kind text→thinking、turn_end 顺延一位），remote 投影同构变化；question 的 answeredOptionId dev→race 来自模型自撰的 ask 表单选项 id（表单字段名 session→focus 同源），卡片形态与作答链路不变。question-choice-free-text 的 messages 6→5：少一段 thinking/正文气泡，提问作答与自由文本回填不变。subagent 的 tool.upsert 32→29、messages 10→11、transcript 2→1、transcriptIds ReplySubagentOk→EchoSubagentOk、stats.totalDurationMs/totalTokens 差异：子代理 id 是模型自起名，转录条数与思考块由本轮模型是否先推理决定，用量本身逐回合浮动；task 卡、wait 卡、审批卡与子代理终态计数未减，展开区仍有过程流转录。basic-turn、cancel、compact、background、question-multi、resume、shell、shell-error、steer 均为 VALUE_ONLY（思考/正文 delta 计数、token 与脱敏文本长度、contextUsed 数值浮动）。无可感知外观或交互变化。"
+      ],
+      "revision": {
+        "gitHead": "66060f9048edf49b0bfb081289755a7d16c8e405",
+        "dirty": true,
+        "filesSha256": "9a041d3e9449cb2de758692b97ff4c46da0c36ebb72107d1b315d00a4019b448"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
     }
   ]
 }

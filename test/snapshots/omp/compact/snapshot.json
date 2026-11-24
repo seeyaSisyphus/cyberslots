@@ -1,10 +1,10 @@
 {
   "description": "omp compact: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "19.1.0",
+  "engineVersion": "19.1.1",
   "protocolGen": "omp.rpc.v2",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-11-22T02:55:47.369Z",
+  "recordedAt": "2026-11-24T01:28:51.616Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "omp.rpc.frame",
   "driverType": "adapter",
@@ -18,7 +18,7 @@
   "phases": [
     {
       "phase": 1,
-      "frames": 75
+      "frames": 92
     },
     {
       "phase": 2,
