@@ -9,12 +9,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, GitBranch, Minus, Search, X } from 'lucide-react';
 
-import { isBackgroundRunning } from '@shared/boardSessions';
 import { rangeMinTs, type TimeRange } from '@shared/dates';
 import { timeAgo } from '@shared/format';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
-import { useBackgroundRunningIds } from '../../hooks/useBackgroundRunningIds';
+import { useSessionActivityMap } from '../../hooks/useSessionActivity';
 import { useT } from '../../i18n';
 import { useLayerTransition } from '../../layers/useLayerTransition';
 import { MOTION_MODAL } from '../../lib/motionTokens';
@@ -50,8 +49,7 @@ export function SessionPickerModal({
 }): JSX.Element | null {
   const t = useT();
   const sessions = useChatStore((s) => s.sessions);
-  const dispatching = useChatStore((s) => s.dispatching);
-  const backgroundRunningIds = useBackgroundRunningIds();
+  const activityMap = useSessionActivityMap();
   const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
   const language = useChatStore((s) => s.settings?.language ?? 'zh');
   const [query, setQuery] = useState('');
@@ -229,11 +227,7 @@ export function SessionPickerModal({
                     {g.visibleRows.map(({ node, railLines, hasChildRowBelow, childrenCollapsed }) => {
                       const m = node.item;
                       const on = checked.has(m.id);
-                      const isDispatching = Boolean(dispatching[m.id]);
-                      const running =
-                        m.status === 'running' ||
-                        isDispatching ||
-                        isBackgroundRunning(m.status, undefined, isDispatching, backgroundRunningIds.has(m.id));
+                      const running = activityMap.get(m.id)?.isRunning ?? false;
                       const isSwitched = Boolean(
                         node.isBranch && node.parentEngine && node.parentEngine !== m.engine,
                       );

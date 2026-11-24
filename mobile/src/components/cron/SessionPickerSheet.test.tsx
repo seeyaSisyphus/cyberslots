@@ -32,8 +32,10 @@ vi.mock('../../rpc/client', async (importOriginal) =>
 
 import { SessionPickerSheet } from './SessionPickerSheet';
 import { useRemoteStore } from '../../store/remoteStore';
+import { useMobileXAgentStore } from '../../store/xagentRemoteActions';
 import { useI18nStore } from '../../i18n';
 import type { SessionSummary } from '../../rpc/protocol';
+import { activityRace } from '@test/sessionActivityHookFixture';
 
 const DAY = 86_400_000;
 const NOW = Date.now();
@@ -109,8 +111,10 @@ describe('SessionPickerSheet 分组 / 组头全选 / 时间筛选', () => {
       archivedSessions: [] as never,
       dispatching: {},
       digests: {},
+      raceViewModels: {},
       settings: {} as never,
     });
+    useMobileXAgentStore.setState({ parentSignals: {} });
     confirmed = null;
     root = null;
     host = document.createElement('div');
@@ -339,25 +343,78 @@ describe('SessionPickerSheet 分组 / 组头全选 / 时间筛选', () => {
     expect(document.body.textContent).toContain('派生分支');
   });
 
-  it('运行、投递在途与后台运行的会话在引擎图标外显示星芒，空闲会话不显示', async () => {
+  it('运行、投递在途、后台运行与宿主赛马活跃态在引擎图标外显示星芒；等待人工/被打断不显示', async () => {
     useRemoteStore.setState({
       sessions: [
         mkSession({ id: 'running', title: '运行中', status: 'running', updatedAt: NOW }),
         mkSession({ id: 'dispatching', title: '投递中', updatedAt: NOW - 1000 }),
         mkSession({ id: 'background', title: '后台运行', updatedAt: NOW - 2000 }),
-        mkSession({ id: 'idle', title: '空闲', updatedAt: NOW - 3000 }),
+        mkSession({ id: 'race-planning', title: '赛马规划', updatedAt: NOW - 3000 }),
+        mkSession({ id: 'race-building', title: '赛马构建', updatedAt: NOW - 4000 }),
+        mkSession({ id: 'race-judging-preview', title: '赛马初审', updatedAt: NOW - 5000 }),
+        mkSession({ id: 'race-awaiting', title: '赛马待定', updatedAt: NOW - 6000 }),
+        mkSession({ id: 'race-interrupted', title: '赛马被打断', updatedAt: NOW - 7000 }),
+        mkSession({ id: 'race-mixed', title: '赛马混合', updatedAt: NOW - 8000 }),
+        mkSession({ id: 'idle', title: '空闲', updatedAt: NOW - 9000 }),
       ] as never,
       dispatching: { dispatching: true },
-      digests: { background: { id: 'background', bg: { alive: 1, pending: 0 } } } as never,
+      digests: { background: { id: 'background', bg: { alive: 1, pending: 0 } } },
+      // 赛马在挂载前就已存在：选择器首帧即点亮，不依赖挂载后的状态跳变。
+      raceViewModels: {
+        rp: activityRace({ id: 'rp', host: 'race-planning', stage: 'planning', updatedAt: 100 }),
+        rb: activityRace({ id: 'rb', host: 'race-building', stage: 'building', updatedAt: 200 }),
+        rj: activityRace({
+          id: 'rj',
+          host: 'race-judging-preview',
+          stage: 'judging',
+          preJudgeMode: 'auto',
+          updatedAt: 300,
+        }),
+        ra: activityRace({
+          id: 'ra',
+          host: 'race-awaiting',
+          stage: 'judging',
+          awaitingDecision: true,
+          updatedAt: 400,
+        }),
+        ri: activityRace({
+          id: 'ri',
+          host: 'race-interrupted',
+          stage: 'building',
+          interrupted: true,
+          updatedAt: 500,
+        }),
+        rm1: activityRace({
+          id: 'rm1',
+          host: 'race-mixed',
+          stage: 'judging',
+          awaitingDecision: true,
+          updatedAt: 600,
+        }),
+        rm2: activityRace({ id: 'rm2', host: 'race-mixed', stage: 'building', updatedAt: 700 }),
+      },
     });
     await render([]);
 
-    for (const id of ['running', 'dispatching', 'background']) {
+    for (const id of [
+      'running',
+      'dispatching',
+      'background',
+      'race-planning',
+      'race-building',
+      'race-judging-preview',
+      'race-mixed',
+    ]) {
       const orbit = document.body.querySelector(`[data-session-id="${id}"] .engine-orbit-ring`);
       expect(orbit, `${id} 必须显示星轨`).not.toBeNull();
       expect(orbit?.querySelectorAll('.brand-sparkle')).toHaveLength(3);
     }
-    expect(document.body.querySelector('[data-session-id="idle"] .engine-orbit-ring')).toBeNull();
+    for (const id of ['race-awaiting', 'race-interrupted', 'idle']) {
+      expect(
+        document.body.querySelector(`[data-session-id="${id}"] .engine-orbit-ring`),
+        `${id} 不得显示星轨`,
+      ).toBeNull();
+    }
   });
 
   it('Project 组头样式呈现为独立 Section Header，包含 Accent 文件夹图标与微胶囊选择计数', async () => {

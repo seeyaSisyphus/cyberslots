@@ -13,7 +13,6 @@
 import { useMemo, useState, type MouseEvent, type ReactNode } from 'react';
 import { ChevronRight, Folder, Layers, MessageSquare, X } from 'lucide-react';
 
-import { isBackgroundRunning } from '@shared/boardSessions';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import {
   arrangeSessionTree,
@@ -27,8 +26,7 @@ import {
 } from '@shared/sessionTree';
 import type { EngineId, SessionMeta, WorkspaceInfo } from '@shared/types';
 import { useT } from '../../i18n';
-import { useBackgroundRunningIds } from '../../hooks/useBackgroundRunningIds';
-import { useChatStore } from '../../store/chatStore';
+import { useSessionActivityMap } from '../../hooks/useSessionActivity';
 import { sessionProjectKey } from '../../workspaceContext';
 import { CollapsibleGroup } from '../CollapsibleGroup';
 import { EngineIcon } from '../EngineIcon';
@@ -192,8 +190,7 @@ export function CronBoundTargetsTree({
   onRemove: (id: string) => void;
 }): JSX.Element | null {
   const t = useT();
-  const dispatching = useChatStore((s) => s.dispatching);
-  const backgroundRunningIds = useBackgroundRunningIds();
+  const activityMap = useSessionActivityMap();
   const [collapsedBranches, setCollapsedBranches] = useState<Set<string>>(() => new Set());
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
 
@@ -275,11 +272,7 @@ export function CronBoundTargetsTree({
               <div className="space-y-0">
                 {g.visibleRows.map(({ node, railLines, hasChildRowBelow, childrenCollapsed }) => {
                   const m = node.item;
-                  const isDispatching = Boolean(dispatching[m.id]);
-                  const running =
-                    m.status === 'running' ||
-                    isDispatching ||
-                    isBackgroundRunning(m.status, undefined, isDispatching, backgroundRunningIds.has(m.id));
+                  const running = activityMap.get(m.id)?.isRunning ?? false;
                   const isSwitched = Boolean(
                     node.isBranch && node.parentEngine && node.parentEngine !== m.engine,
                   );

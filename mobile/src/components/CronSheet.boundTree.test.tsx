@@ -29,8 +29,10 @@ vi.mock('../rpc/client', async (importOriginal) =>
 
 import CronSheet from './CronSheet';
 import { client, useRemoteStore } from '../store/remoteStore';
+import { useMobileXAgentStore } from '../store/xagentRemoteActions';
 import { useI18nStore } from '../i18n';
 import type { RemoteCronTask, SessionSummary } from '../rpc/protocol';
+import { activityRace } from '@test/sessionActivityHookFixture';
 
 function typeNative(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
   const prototype = el instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
@@ -63,6 +65,8 @@ describe('CronSheet · 手机端绑定目标树形分组与导轨同构', () => 
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ raceViewModels: {}, digests: {}, dispatching: {} });
+    useMobileXAgentStore.setState({ parentSignals: {} });
     (client.call as ReturnType<typeof vi.fn>).mockClear();
     host = document.createElement('div');
     document.body.appendChild(host);
@@ -73,7 +77,7 @@ describe('CronSheet · 手机端绑定目标树形分组与导轨同构', () => 
     document.body.innerHTML = '';
   });
 
-  async function openTaskEdit(): Promise<ReturnType<typeof createRoot>> {
+  async function openTaskEdit(beforeEdit?: () => void): Promise<ReturnType<typeof createRoot>> {
     const root = createRoot(host);
     await act(async () => {
       root.render(<CronSheet open={true} onClose={() => undefined} />);
@@ -81,6 +85,9 @@ describe('CronSheet · 手机端绑定目标树形分组与导轨同构', () => 
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
+    // 面板挂载会 refreshAll()（含 race.list）；夹具在树打开前一刻写入，模拟「打开前
+    // 赛马已在跑」的首帧场景，而不是等树渲染后再靠 store 跳变点亮。
+    beforeEdit?.();
     const editBtn = [...host.querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === '编辑');
     expect(editBtn).toBeDefined();
     await act(async () => {
@@ -153,9 +160,29 @@ describe('CronSheet · 手机端绑定目标树形分组与导轨同构', () => 
     await act(async () => root.unmount());
   });
 
-  it('已绑定目标中仅运行会话的引擎图标挂载星芒', async () => {
-    const running = mkSession({ id: 'running', title: '运行目标', status: 'running', updatedAt: 2000 });
-    const idle = mkSession({ id: 'idle', title: '空闲目标', updatedAt: 1000 });
+  it('已绑定目标中运行、投递、后台与宿主赛马活跃态挂载星芒；等待人工/被打断不挂载', async () => {
+    const running = mkSession({ id: 'running', title: '运行目标', status: 'running', updatedAt: 9000 });
+    const idle = mkSession({ id: 'idle', title: '空闲目标', updatedAt: 0 });
+    const dispatching = mkSession({ id: 'dispatching', title: '投递目标', updatedAt: 8000 });
+    const background = mkSession({ id: 'background', title: '后台目标', updatedAt: 7000 });
+    const racePlanning = mkSession({ id: 'race-planning', title: '赛马规划', updatedAt: 5000 });
+    const raceBuilding = mkSession({ id: 'race-building', title: '赛马构建', updatedAt: 4000 });
+    const raceJudgingPreview = mkSession({ id: 'race-judging-preview', title: '赛马初审', updatedAt: 3000 });
+    const raceAwaiting = mkSession({ id: 'race-awaiting', title: '赛马待定', updatedAt: 2000 });
+    const raceInterrupted = mkSession({ id: 'race-interrupted', title: '赛马被打断', updatedAt: 1500 });
+    const raceMixed = mkSession({ id: 'race-mixed', title: '赛马混合', updatedAt: 1000 });
+    const targetIds = [
+      'running',
+      'idle',
+      'dispatching',
+      'background',
+      'race-planning',
+      'race-building',
+      'race-judging-preview',
+      'race-awaiting',
+      'race-interrupted',
+      'race-mixed',
+    ];
     const task: RemoteCronTask = {
       id: 't-running',
       name: '运行星轨',
@@ -166,22 +193,88 @@ describe('CronSheet · 手机端绑定目标树形分组与导轨同构', () => 
       cwd: '',
       enabled: true,
       createdAt: 1,
-      sessionIds: ['running', 'idle'],
+      sessionIds: targetIds,
     };
     useRemoteStore.setState({
       settings: {} as never,
-      sessions: [running, idle] as never,
+      sessions: [
+        running,
+        idle,
+        dispatching,
+        background,
+        racePlanning,
+        raceBuilding,
+        raceJudgingPreview,
+        raceAwaiting,
+        raceInterrupted,
+        raceMixed,
+      ] as never,
       archivedSessions: [] as never,
-      dispatching: {},
-      digests: {},
+      dispatching: { dispatching: true },
+      digests: { background: { id: 'background', bg: { alive: 1, pending: 0 } } },
       crons: [task] as never,
       cronRuns: [] as never,
     });
 
-    const root = await openTaskEdit();
-    expect(host.querySelector('[data-session-id="running"] .engine-orbit-ring')).not.toBeNull();
-    expect(host.querySelectorAll('[data-session-id="running"] .brand-sparkle')).toHaveLength(3);
-    expect(host.querySelector('[data-session-id="idle"] .engine-orbit-ring')).toBeNull();
+    const root = await openTaskEdit(() => {
+      // 赛马在绑定树打开前就已存在：首帧即点亮，不依赖树挂载后的状态跳变。
+      useRemoteStore.setState({
+        raceViewModels: {
+          rp: activityRace({ id: 'rp', host: 'race-planning', stage: 'planning', updatedAt: 100 }),
+          rb: activityRace({ id: 'rb', host: 'race-building', stage: 'building', updatedAt: 200 }),
+          rj: activityRace({
+            id: 'rj',
+            host: 'race-judging-preview',
+            stage: 'judging',
+            preJudgeMode: 'auto',
+            updatedAt: 300,
+          }),
+          ra: activityRace({
+            id: 'ra',
+            host: 'race-awaiting',
+            stage: 'judging',
+            awaitingDecision: true,
+            updatedAt: 400,
+          }),
+          ri: activityRace({
+            id: 'ri',
+            host: 'race-interrupted',
+            stage: 'building',
+            interrupted: true,
+            updatedAt: 500,
+          }),
+          rm1: activityRace({
+            id: 'rm1',
+            host: 'race-mixed',
+            stage: 'judging',
+            awaitingDecision: true,
+            updatedAt: 600,
+          }),
+          rm2: activityRace({ id: 'rm2', host: 'race-mixed', stage: 'building', updatedAt: 700 }),
+        },
+      });
+    });
+    for (const id of [
+      'running',
+      'dispatching',
+      'background',
+      'race-planning',
+      'race-building',
+      'race-judging-preview',
+      'race-mixed',
+    ]) {
+      expect(
+        host.querySelector(`[data-session-id="${id}"] .engine-orbit-ring`),
+        `${id} 必须显示星轨`,
+      ).not.toBeNull();
+      expect(host.querySelectorAll(`[data-session-id="${id}"] .brand-sparkle`)).toHaveLength(3);
+    }
+    for (const id of ['race-awaiting', 'race-interrupted', 'idle']) {
+      expect(
+        host.querySelector(`[data-session-id="${id}"] .engine-orbit-ring`),
+        `${id} 不得显示星轨`,
+      ).toBeNull();
+    }
     await act(async () => root.unmount());
   });
 

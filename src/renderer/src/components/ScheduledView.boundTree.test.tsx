@@ -16,9 +16,12 @@ import type { CronTask, SessionMeta, WorkspaceInfo } from '@shared/types';
 import LayerRoot from '../layers/LayerRoot';
 import { reset } from '../layers/layerStore';
 import { useAirspaceStore } from '../store/airspaceStore';
-import { useChatStore } from '../store/chatStore';
+import { useChatStore, type SessionUiState } from '../store/chatStore';
 import { useOverlayHostStore } from '../store/overlayHostStore';
+import { useRaceStore } from '../store/raceStore';
+import { useXAgentStore } from '../store/xagentStore';
 import ScheduledView from './ScheduledView';
+import { activityRace } from '../../../../test/sessionActivityHookFixture';
 
 let container: HTMLDivElement;
 let root: Root | null = null;
@@ -39,6 +42,21 @@ function session(id: string, patch: Partial<SessionMeta> = {}): SessionMeta {
     pinned: false,
     ...patch,
   };
+}
+
+/** 引擎后台任务快照（活跃计数 1）——后台活跃位走 ui.bgPending，与生产同口径。 */
+function uiWithBackground(ids: readonly string[]): Record<string, SessionUiState> {
+  const ui: Record<string, SessionUiState> = {};
+  for (const id of ids) {
+    ui[id] = {
+      messages: [],
+      models: { current: '', available: [] },
+      modes: { current: 'default', available: ['default'], planMode: false },
+      commands: [],
+      bgPending: { alive: 1, pending: 0 },
+    };
+  }
+  return ui;
 }
 
 function stubBridge(cronSave?: (t: CronTask) => Promise<CronTask | CronTask[]>): void {
@@ -109,8 +127,11 @@ beforeEach(() => {
     },
     sessions: [],
     dispatching: {},
+    sending: {},
     ui: {},
   });
+  useRaceStore.setState({ races: {} });
+  useXAgentStore.setState({ parentSignals: {} });
 });
 
 afterEach(async () => {
@@ -271,10 +292,72 @@ describe('ScheduledView.boundTree · 桌面绑定目标树形分组与同构导�
     expect(saved?.effort).toBe('high');
   });
 
-  it('已绑定目标中仅运行会话的引擎图标挂载星芒', async () => {
-    const running = session('running', { title: '运行目标', status: 'running', updatedAt: 2000 });
-    const idle = session('idle', { title: '空闲目标', updatedAt: 1000 });
-    useChatStore.setState({ sessions: [running, idle] });
+  it('已绑定目标中运行、投递、后台、本地 sending 与宿主赛马活跃态挂载星芒；等待人工/被打断不挂载', async () => {
+    const running = session('running', { title: '运行目标', status: 'running', updatedAt: 9000 });
+    const idle = session('idle', { title: '空闲目标', updatedAt: 0 });
+    const dispatching = session('dispatching', { title: '投递目标', updatedAt: 8000 });
+    const background = session('background', { title: '后台目标', updatedAt: 7000 });
+    const sending = session('sending', { title: '发送目标', updatedAt: 6000 });
+    const racePlanning = session('race-planning', { title: '赛马规划', updatedAt: 5000 });
+    const raceBuilding = session('race-building', { title: '赛马构建', updatedAt: 4000 });
+    const raceJudgingPreview = session('race-judging-preview', { title: '赛马初审', updatedAt: 3000 });
+    const raceAwaiting = session('race-awaiting', { title: '赛马待定', updatedAt: 2000 });
+    const raceInterrupted = session('race-interrupted', { title: '赛马被打断', updatedAt: 1500 });
+    const raceMixed = session('race-mixed', { title: '赛马混合', updatedAt: 1000 });
+    useChatStore.setState({
+      sessions: [
+        running,
+        idle,
+        dispatching,
+        background,
+        sending,
+        racePlanning,
+        raceBuilding,
+        raceJudgingPreview,
+        raceAwaiting,
+        raceInterrupted,
+        raceMixed,
+      ],
+      dispatching: { dispatching: true },
+      sending: { sending: true },
+      ui: uiWithBackground(['background']),
+    });
+    // 赛马在挂载前就已存在：绑定树首帧即点亮，不依赖挂载后的状态跳变。
+    useRaceStore.setState({
+      races: {
+        rp: activityRace({ id: 'rp', host: 'race-planning', stage: 'planning', updatedAt: 100 }),
+        rb: activityRace({ id: 'rb', host: 'race-building', stage: 'building', updatedAt: 200 }),
+        rj: activityRace({
+          id: 'rj',
+          host: 'race-judging-preview',
+          stage: 'judging',
+          preJudgeMode: 'auto',
+          updatedAt: 300,
+        }),
+        ra: activityRace({
+          id: 'ra',
+          host: 'race-awaiting',
+          stage: 'judging',
+          awaitingDecision: true,
+          updatedAt: 400,
+        }),
+        ri: activityRace({
+          id: 'ri',
+          host: 'race-interrupted',
+          stage: 'building',
+          interrupted: true,
+          updatedAt: 500,
+        }),
+        rm1: activityRace({
+          id: 'rm1',
+          host: 'race-mixed',
+          stage: 'judging',
+          awaitingDecision: true,
+          updatedAt: 600,
+        }),
+        rm2: activityRace({ id: 'rm2', host: 'race-mixed', stage: 'building', updatedAt: 700 }),
+      },
+    });
     await mountEditTask({
       id: 't-running',
       name: '运行星轨',
@@ -284,12 +367,43 @@ describe('ScheduledView.boundTree · 桌面绑定目标树形分组与同构导�
       cwd: '',
       enabled: true,
       createdAt: 1,
-      sessionIds: ['running', 'idle'],
+      sessionIds: [
+        'running',
+        'idle',
+        'dispatching',
+        'background',
+        'sending',
+        'race-planning',
+        'race-building',
+        'race-judging-preview',
+        'race-awaiting',
+        'race-interrupted',
+        'race-mixed',
+      ],
     });
 
-    expect(document.body.querySelector('[data-session-id="running"] .engine-orbit-ring')).not.toBeNull();
-    expect(document.body.querySelectorAll('[data-session-id="running"] .brand-sparkle')).toHaveLength(3);
-    expect(document.body.querySelector('[data-session-id="idle"] .engine-orbit-ring')).toBeNull();
+    for (const id of [
+      'running',
+      'dispatching',
+      'background',
+      'sending',
+      'race-planning',
+      'race-building',
+      'race-judging-preview',
+      'race-mixed',
+    ]) {
+      expect(
+        document.body.querySelector(`[data-session-id="${id}"] .engine-orbit-ring`),
+        `${id} 必须显示星轨`,
+      ).not.toBeNull();
+      expect(document.body.querySelectorAll(`[data-session-id="${id}"] .brand-sparkle`)).toHaveLength(3);
+    }
+    for (const id of ['race-awaiting', 'race-interrupted', 'idle']) {
+      expect(
+        document.body.querySelector(`[data-session-id="${id}"] .engine-orbit-ring`),
+        `${id} 不得显示星轨`,
+      ).toBeNull();
+    }
   });
 
   it('支持分支折叠、位置组折叠及单条 ✕ 移除，且底部 [ 选择对话 ] 仍能打开选择器', async () => {

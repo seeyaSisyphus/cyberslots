@@ -10,7 +10,10 @@ import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { SessionPickerModal } from './SessionPickerModal';
 import LayerRoot from '../../layers/LayerRoot';
 import { reset } from '../../layers/layerStore';
-import { useChatStore } from '../../store/chatStore';
+import { useChatStore, type SessionUiState } from '../../store/chatStore';
+import { useRaceStore } from '../../store/raceStore';
+import { useXAgentStore } from '../../store/xagentStore';
+import { activityRace } from '../../../../../test/sessionActivityHookFixture';
 
 const meta = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
   id,
@@ -27,6 +30,21 @@ const meta = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
   pinned: false,
   ...patch,
 });
+
+/** 引擎后台任务快照（活跃计数 1）——后台活跃位走 ui.bgPending，与生产同口径。 */
+function uiWithBackground(ids: readonly string[]): Record<string, SessionUiState> {
+  const ui: Record<string, SessionUiState> = {};
+  for (const id of ids) {
+    ui[id] = {
+      messages: [],
+      models: { current: '', available: [] },
+      modes: { current: 'default', available: ['default'], planMode: false },
+      commands: [],
+      bgPending: { alive: 1, pending: 0 },
+    };
+  }
+  return ui;
+}
 
 /** 生产路径：App 先挂 window root，选择器打开后才挂 surface。 */
 function PickerWithRoot(props: React.ComponentProps<typeof SessionPickerModal>): JSX.Element {
@@ -125,6 +143,7 @@ describe('SessionPickerModal · 组件交互与渲染（同构 Sidebar 树形导
     useChatStore.setState({
       sessions: [],
       dispatching: {},
+      sending: {},
       ui: {},
       settings: {
         ...useChatStore.getState().settings!,
@@ -132,6 +151,8 @@ describe('SessionPickerModal · 组件交互与渲染（同构 Sidebar 树形导
         workspaces: [],
       },
     });
+    useRaceStore.setState({ races: {} });
+    useXAgentStore.setState({ parentSignals: {} });
     host = document.createElement('div');
     document.body.appendChild(host);
   });
@@ -314,16 +335,60 @@ describe('SessionPickerModal · 组件交互与渲染（同构 Sidebar 树形导
     expect(confirmedIds.sort()).toEqual(['p2', 'c1', 'c2'].sort());
   });
 
-  it('运行、投递在途与后台运行的会话在引擎图标外显示星芒，空闲会话不显示', async () => {
+  it('运行、投递在途、后台运行、本地 sending 与宿主赛马活跃态显示星芒；等待人工/被打断不显示', async () => {
     useChatStore.setState({
       sessions: [
-        meta('running', { status: 'running', updatedAt: 4000 }),
-        meta('dispatching', { updatedAt: 3000 }),
-        meta('background', { updatedAt: 2000 }),
-        meta('idle', { updatedAt: 1000 }),
+        meta('running', { status: 'running', updatedAt: 9000 }),
+        meta('dispatching', { updatedAt: 8000 }),
+        meta('background', { updatedAt: 7000 }),
+        meta('sending', { updatedAt: 6000 }),
+        meta('race-planning', { updatedAt: 5000 }),
+        meta('race-building', { updatedAt: 4000 }),
+        meta('race-judging-preview', { updatedAt: 3000 }),
+        meta('race-awaiting', { updatedAt: 2000 }),
+        meta('race-interrupted', { updatedAt: 1500 }),
+        meta('race-mixed', { updatedAt: 1000 }),
+        meta('idle', { updatedAt: 0 }),
       ],
       dispatching: { dispatching: true },
-      ui: { background: { bgPending: { alive: 1, pending: 0 } } } as never,
+      sending: { sending: true },
+      ui: uiWithBackground(['background']),
+    });
+    // 赛马在挂载前就已存在：首帧即按宿主活跃态点亮，不依赖挂载后的 store 跳变。
+    useRaceStore.setState({
+      races: {
+        rp: activityRace({ id: 'rp', host: 'race-planning', stage: 'planning', updatedAt: 100 }),
+        rb: activityRace({ id: 'rb', host: 'race-building', stage: 'building', updatedAt: 200 }),
+        rj: activityRace({
+          id: 'rj',
+          host: 'race-judging-preview',
+          stage: 'judging',
+          preJudgeMode: 'auto',
+          updatedAt: 300,
+        }),
+        ra: activityRace({
+          id: 'ra',
+          host: 'race-awaiting',
+          stage: 'judging',
+          awaitingDecision: true,
+          updatedAt: 400,
+        }),
+        ri: activityRace({
+          id: 'ri',
+          host: 'race-interrupted',
+          stage: 'building',
+          interrupted: true,
+          updatedAt: 500,
+        }),
+        rm1: activityRace({
+          id: 'rm1',
+          host: 'race-mixed',
+          stage: 'judging',
+          awaitingDecision: true,
+          updatedAt: 600,
+        }),
+        rm2: activityRace({ id: 'rm2', host: 'race-mixed', stage: 'building', updatedAt: 700 }),
+      },
     });
 
     await act(async () => {
@@ -338,12 +403,23 @@ describe('SessionPickerModal · 组件交互与渲染（同构 Sidebar 树形导
       );
     });
 
-    for (const id of ['running', 'dispatching', 'background']) {
+    for (const id of [
+      'running',
+      'dispatching',
+      'background',
+      'sending',
+      'race-planning',
+      'race-building',
+      'race-judging-preview',
+      'race-mixed',
+    ]) {
       const orbit = document.body.querySelector(`[data-session-id="${id}"] .engine-orbit-ring`);
       expect(orbit, `${id} 必须显示星轨`).not.toBeNull();
       expect(orbit?.querySelectorAll('.brand-sparkle')).toHaveLength(3);
     }
-    expect(document.body.querySelector('[data-session-id="idle"] .engine-orbit-ring')).toBeNull();
+    for (const id of ['race-awaiting', 'race-interrupted', 'idle']) {
+      expect(document.body.querySelector(`[data-session-id="${id}"] .engine-orbit-ring`), `${id} 不得显示星轨`).toBeNull();
+    }
   });
 
   it('双向管理：已绑定行可取消勾选，确认回调返回勾选全集（整体替换语义）', async () => {

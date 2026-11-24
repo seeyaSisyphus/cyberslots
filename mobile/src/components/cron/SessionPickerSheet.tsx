@@ -11,7 +11,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronRight, Folder, Layers, MessageSquare, Minus, Search, X } from 'lucide-react';
 
-import { isBackgroundRunning } from '@shared/boardSessions';
 import { rangeMinTs, type TimeRange } from '@shared/dates';
 import { timeAgo } from '@shared/format';
 import {
@@ -26,7 +25,7 @@ import { groupSessionsByProject, type ProjectGroup } from '../../pages/projectGr
 
 import type { RemoteWorkspaceEntry, SessionSummary } from '../../rpc/protocol';
 import { useRemoteStore } from '../../store/remoteStore';
-import { useMobileXAgentStore } from '../../store/xagentRemoteActions';
+import { useSessionActivityMap } from '../../hooks/useSessionActivity';
 import { useI18nStore, useT } from '../../i18n';
 import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { haptics } from '../../services/haptics';
@@ -60,9 +59,7 @@ export function SessionPickerSheet({
   const t = useT();
   const sessions = useRemoteStore((s) => s.sessions);
   const archivedSessions = useRemoteStore((s) => s.archivedSessions);
-  const dispatching = useRemoteStore((s) => s.dispatching);
-  const digests = useRemoteStore((s) => s.digests);
-  const parentSignals = useMobileXAgentStore((s) => s.parentSignals);
+  const activityMap = useSessionActivityMap();
   const rawWorkspaces = useRemoteStore((s) => s.settings?.workspaces);
   const workspaces = Array.isArray(rawWorkspaces) ? rawWorkspaces : EMPTY_WORKSPACES;
   // 树形宇宙含归档成员：父级归档后子会话仍沿 parentId 链挂靠最近存活祖先。
@@ -291,17 +288,7 @@ export function SessionPickerSheet({
                     return visibleRows.map((row, idx) => {
                       const m = row.session;
                       const on = checked.has(m.id);
-                      const isDispatching = Boolean(dispatching[m.id]);
-                      const digest = digests[m.id];
-                      const running =
-                        m.status === 'running' ||
-                        isDispatching ||
-                        isBackgroundRunning(
-                          m.status,
-                          digest?.bg,
-                          isDispatching,
-                          Boolean(digest?.bgActive || parentSignals[m.id]?.active),
-                        );
+                      const running = activityMap.get(m.id)?.isRunning ?? false;
                       const isSwitched = Boolean(row.isBranch && row.parentEngine && row.parentEngine !== m.engine);
 
                       return (
