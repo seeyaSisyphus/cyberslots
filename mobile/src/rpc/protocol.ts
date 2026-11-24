@@ -25,6 +25,7 @@ import type {
 } from '@shared/remote';
 import type { PermissionMode, SessionCapabilities, SubagentRole, DeviceMonitorSettings, UsageBucket, ModelUsageRow, ShadowRefusal as RemoteShadowRefusal } from '@shared/types';
 import type { PublicSTTSettings } from '@shared/stt';
+import type { ComposerLayout } from '@shared/composerLayout';
 import type { XAgentSettings, XAgentTaskPublicView } from '@shared/xagent';
 export type { XAgentSettings, XAgentTaskPublicView };
 import type {
@@ -66,6 +67,9 @@ export type {
   RemoteQueuedItem,
   RemoteSteerQueuedResult,
   RemoteQueueConsumedItem,
+  /** 审批/提问快照：直接再导出 `@shared/remote` 的 canonical 声明 ——
+   *  手抄 interface 会让新协议字段（blocking/persistence）在手机端静默丢失。 */
+  PendingApproval,
   RemoteTerminalOpenResult,
   RemoteTerminalEntry,
   RemoteScreencastKind,
@@ -364,29 +368,6 @@ export interface RemoteSessionWorkspaceUpdateResult {
   untrusted?: { engine: EngineId; cwd: string };
 }
 
-export interface PendingApproval {
-  sessionId: string;
-  requestId: string;
-  isQuestion: boolean;
-  multiSelect?: boolean;
-  canBack?: boolean;
-  planReview?: boolean;
-  planReviewIntent?: boolean;
-  allowFreeText?: boolean;
-  planDocument?: boolean;
-  title: string;
-  body?: string;
-  placeholder?: string;
-  prefill?: string;
-  toolCallId?: string;
-  options: { optionId: string; name: string; kind: string; description?: string }[];
-  origin?: 'engine' | 'browser' | 'computer';
-  browserAction?: BrowserActionPreview;
-  computerAction?: ComputerActionPreview;
-  dangerous: boolean;
-  createdAt: number;
-}
-
 export interface BrowserActionPreview {
   tool: string;
   tier: string;
@@ -487,6 +468,7 @@ export interface PublicSettings {
   opencodeHiddenModels?: string[];
   ompHiddenModels?: string[];
   piHiddenModels?: string[];
+  composerLayout?: ComposerLayout;
   xagent?: XAgentSettings;
   xagentDispatchVersion?: number;
 }

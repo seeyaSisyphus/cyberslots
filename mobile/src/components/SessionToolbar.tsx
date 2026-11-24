@@ -379,6 +379,7 @@ export function ModelEffortPicker({
   engine,
   onToast,
   busy,
+  hideEffort = false,
 }: {
   sessionId: string;
   runtime: SessionRuntimeView | undefined;
@@ -387,6 +388,8 @@ export function ModelEffortPicker({
   /** 本会话是否真正在执行/等审批（可选覆盖：sidechat 分支不在会话列表里，
    *  由调用方传层内 running）。缺省按会话列表状态取，与桌面 effectBusy 同口径。 */
   busy?: boolean;
+  /** 宽度退避：底栏胶囊不再显示思考深度后缀；抽屉内仍可调（能力不丢）。 */
+  hideEffort?: boolean;
 }): JSX.Element | null {
   const t = useT();
   const setRuntime = useRemoteStore((s) => s.setRuntime);
@@ -457,6 +460,7 @@ export function ModelEffortPicker({
 
   const effortAvailable = runtime.thinking?.available.filter(Boolean) ?? [];
   const hasEffort = effortAvailable.length >= 2;
+  const showEffortInBar = hasEffort && !hideEffort;
   const currentEffort = runtime.thinking?.current ?? '';
   const followDefaultEffort = !currentEffort || !effortAvailable.includes(currentEffort);
   const effortIndex = followDefaultEffort ? 0 : effortAvailable.indexOf(currentEffort);
@@ -613,7 +617,7 @@ export function ModelEffortPicker({
         className="flex h-7 max-w-[50vw] min-w-0 shrink items-center gap-2 self-center rounded-md px-2 py-0.5 text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover"
       >
         <span className="min-w-0 truncate font-medium text-ink">{modelNameShort}</span>
-        {hasEffort && (
+        {showEffortInBar && (
           <>
             <span className="h-2.5 w-px shrink-0 self-center bg-line/90" />
             <span className="shrink-0 font-medium text-ink-soft">
@@ -977,42 +981,61 @@ export function TowerSwitch({
   capable,
   active,
   onSetTower,
+  variant = 'menu',
 }: {
   /** 引擎是否有原生塔面（`capabilities.tower` 投影）。false = 整行不渲染 ——
    *  能力判定走投影单一真源，本组件不猜引擎（契约 311）。 */
   capable: boolean;
   active: boolean;
   onSetTower?: (active: boolean) => void;
+  /** menu = ＋ 菜单整行（默认）；inline = 底栏 32px 圆钮。确认弹层两种形态共用。 */
+  variant?: 'menu' | 'inline';
 }): JSX.Element | null {
   const t = useT();
   // hook 必须在 early return 之前（hooks-guard 硬拦）。
   const [pending, setPending] = useState<'enter' | 'exit' | null>(null);
   if (!capable || !onSetTower) return null;
 
+  const toggle = (): void => {
+    haptics.impact('light');
+    setPending(active ? 'exit' : 'enter');
+  };
+
   return (
     <>
-      <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-          <span style={{ color: active ? 'var(--accent)' : 'var(--ink-soft)' }}>
-            <TowerGlyph size={14} />
-          </span>
-        </span>
-        <span className="min-w-0 flex-1 text-ink">{t('towerRailTitle')}</span>
+      {variant === 'inline' ? (
         <button
-          onClick={() => {
-            haptics.impact('light');
-            setPending(active ? 'exit' : 'enter');
-          }}
-          className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
-          style={{
-            borderColor: active ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
-            background: active ? 'var(--accent)' : 'var(--bg-panel)',
-            color: active ? '#fff' : 'var(--ink-faint)',
-          }}
+          type="button"
+          onPointerDown={(e) => e.preventDefault()}
+          onClick={toggle}
+          aria-label={t('towerRailTitle')}
+          aria-pressed={active}
+          className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
+          style={{ color: active ? 'var(--accent)' : 'var(--ink-soft)' }}
         >
-          {active ? t('towerSwitchOn') : t('towerSwitchOff')}
+          <TowerGlyph size={14.5} />
         </button>
-      </div>
+      ) : (
+        <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+            <span style={{ color: active ? 'var(--accent)' : 'var(--ink-soft)' }}>
+              <TowerGlyph size={14} />
+            </span>
+          </span>
+          <span className="min-w-0 flex-1 text-ink">{t('towerRailTitle')}</span>
+          <button
+            onClick={toggle}
+            className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+            style={{
+              borderColor: active ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+              background: active ? 'var(--accent)' : 'var(--bg-panel)',
+              color: active ? '#fff' : 'var(--ink-faint)',
+            }}
+          >
+            {active ? t('towerSwitchOn') : t('towerSwitchOff')}
+          </button>
+        </div>
+      )}
 
       {/* 开塔确认：把「基准分支取当前分支」与后果讲清（见上方注释）。 */}
       <ConfirmDialog

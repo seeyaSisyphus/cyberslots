@@ -33,7 +33,7 @@ export interface UpdateSettingsResult {
   /** 权威前值：主进程当前设置（**不是**任何一端传来的快照）。 */
   before: AppSettings;
   /** 已把 `*Delta` 命令字段落成最终数组并剥离的写入补丁（可直接交给 `SettingsStore.set`）。 */
-  patch: Partial<AppSettings>;
+  patch: SettingsWritePatch;
   /** 落库后的新值（`settings.set` 返回值，广播/回包的真源）。 */
   next: AppSettings;
 }

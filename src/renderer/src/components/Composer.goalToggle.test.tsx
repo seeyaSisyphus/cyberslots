@@ -28,14 +28,13 @@ function mount(ui: JSX.Element): { container: HTMLDivElement; root: Root } {
   return { container, root };
 }
 
-function menuUi(goalCapable: boolean): JSX.Element {
+function menuUi(goalInMenu: boolean): JSX.Element {
   return (
     <AddMenu
       sessionId={SID}
-      hideGoal={true}
+      menuActions={goalInMenu ? ['goal', 'files', 'expand'] : ['files', 'expand']}
       goalMode={false}
       goalActive={false}
-      goalCapable={goalCapable}
       onToggleGoal={vi.fn()}
       onExpand={vi.fn()}
       onPickFiles={vi.fn()}
@@ -71,7 +70,7 @@ describe('AddMenu · Goal 入口显隐', () => {
     document.body.innerHTML = '';
   });
 
-  it('引擎不支持原生 Goal：+ 菜单完全不渲染 Goal 项', () => {
+  it('共享菜单归属未收录 Goal：+ 菜单完全不渲染 Goal 项', () => {
     const { container } = mount(menuUi(false));
     openMenu(container);
     expect(container.textContent ?? '').not.toContain('目标');
@@ -79,7 +78,7 @@ describe('AddMenu · Goal 入口显隐', () => {
     expect(labels.some((l) => l.includes('Goal'))).toBe(false);
   });
 
-  it('引擎支持原生 Goal：+ 菜单出现 Goal 项且可点', () => {
+  it('共享菜单归属收录 Goal：+ 菜单出现 Goal 项且可点', () => {
     const { container } = mount(menuUi(true));
     openMenu(container);
     const goalBtn = Array.from(container.querySelectorAll('button')).find((b) =>

@@ -146,6 +146,16 @@ describe('Desktop XAgent UI components & store guards', () => {
     expect(piBtn).toBeDefined();
     expect(piBtn?.disabled).toBe(true);
 
+    // 已选引擎网格按钮仅保留白底阴影高亮，右侧不渲染对号图标
+    const selectedGridBtns = [...document.body.querySelectorAll('button')].filter(
+      (b) => b.classList.contains('bg-bg') && ['Codex', 'Claude Code'].includes((b.textContent ?? '').trim()),
+    );
+    expect(selectedGridBtns).toHaveLength(2);
+    for (const btn of selectedGridBtns) {
+      expect(btn.querySelectorAll('svg')).toHaveLength(1);
+      expect(btn.querySelector('.lucide-check')).toBeNull();
+    }
+
     // Toggling DSH adds a 3rd target and clicking Codex unselects it cleanly
     const dshBtn = [...document.body.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === 'DSH');
     expect(dshBtn).toBeDefined();
@@ -253,24 +263,16 @@ describe('Desktop XAgent UI components & store guards', () => {
     });
     expect(narrow.hideGoal).toBe(true);
     const collapsed = resolveAddMenuCollapsedState({
-      hidePlan: false,
-      planEngineSupported: true,
+      menuActions: narrow.menuActions,
       isPlan: false,
-      hidePermission: false,
-      permVisible: true,
       permActive: false,
-      hideSwarm: false,
-      swarmCapable: false,
       swarmOn: false,
-      hideRace: false,
+      towerOn: false,
       raceActive: false,
-      hideXAgent: true,
-      xagentCapable: true,
       xagentActive: true,
-      hideGoal: false,
-      goalCapable: true,
       goalOn: false,
     });
+    expect(narrow.menuActions).toContain('xagent');
     expect(collapsed.xagentCollapsedVisible).toBe(true);
     expect(collapsed.hasActiveCollapsed).toBe(true);
   });

@@ -1,4 +1,5 @@
 import type { MutableRefObject, ReactNode, RefObject } from 'react';
+import { useEffect, useRef } from 'react';
 import {
   ArrowUpRight,
   ArchiveRestore,
@@ -7,6 +8,7 @@ import {
   Hand,
   Image as ImageIcon,
   Mic,
+  Paperclip,
   Plus,
   ShieldCheck,
   Square,
@@ -18,7 +20,12 @@ import { addImageFiles, triggerImagePicker } from '../../services/images';
 import { haptics } from '../../services/haptics';
 import type { SessionRuntimeView, SessionSummary } from '../../rpc/protocol';
 import type { RaceArtifactSelection } from '@shared/types';
-import type { DraftDocument, DraftFileRef, LocalImage as DraftImage } from '../../store/remoteStore';
+import {
+  useRemoteStore,
+  type DraftDocument,
+  type DraftFileRef,
+  type LocalImage as DraftImage,
+} from '../../store/remoteStore';
 import { engineDisplayLabel } from '@shared/types';
 import {
   AddFileMenuItem,
@@ -51,6 +58,7 @@ import { VoiceInputOverlay } from '../../components/VoiceInputOverlay';
 import { XAgentTriggerMenuItem, XAgentQuickButton } from '../../components/XAgentTriggerMenuItem';
 import { XAgentDraftRow } from '../../components/XAgentDraftRow';
 import type { XAgentDraftChipViewModel } from '@shared-ui/hooks/useXAgentDraftController';
+import { useSessionComposerLayout } from './useSessionComposerLayout';
 import { TOUCH } from './sessionScrollHelpers';
 
 export interface EnterLeaveState {
@@ -155,10 +163,273 @@ export interface SessionComposerFooterProps {
   onActionContextMenu: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onSend: () => void;
   onStopTurn: () => void;
-  showToast: (msg: string, opts?: { duration?: number }) => void;
+  showToast: (msg: string, opts?: { duration?: number; loading?: boolean }) => void;
   archivedBusy: boolean;
   onRestoreArchived: () => void;
   onRequestDeleteArchived: () => void;
+}
+
+function permissionModeLabel(mode: string, t: ReturnType<typeof useT>): string {
+  if (mode === 'auto') return t('permAuto');
+  if (mode === 'yolo') return 'YOLO';
+  return t('permAsk');
+}
+
+function PermissionMenuRow({
+  sessionId,
+  engine,
+  runtime,
+  sessionRunning,
+  onClose,
+}: {
+  sessionId: string;
+  engine: string;
+  runtime: SessionRuntimeView | undefined;
+  sessionRunning: boolean;
+  onClose: () => void;
+}): JSX.Element | null {
+  const t = useT();
+  const modes = runtime?.modes?.available ?? [];
+  if (!runtime?.modes || modes.length <= 1) return null;
+  const mode = runtime.modes.current ?? 'default';
+  const PermIcon = mode === 'yolo' ? Flame : mode === 'auto' ? ShieldCheck : Hand;
+  const permTint = mode === 'yolo' ? 'text-warn' : mode === 'auto' ? 'text-ok' : 'text-info';
+  return (
+    <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+      <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+        <PermIcon size={14} className={permTint} />
+      </span>
+      <span className="min-w-0 flex-1 text-ink">{t('permission')}</span>
+      <MobileSelect
+        title={t('permission')}
+        value={mode}
+        options={modes.map((m) => ({ value: m, label: permissionModeLabel(m, t) }))}
+        onChange={(m) =>
+          switchPermissionMode({
+            sessionId,
+            engine,
+            from: mode,
+            to: m,
+            busy: sessionRunning,
+            closeMenu: onClose,
+          })
+        }
+        searchable={false}
+        renderTrigger={(selected, handleOpen) => (
+          <button
+            type="button"
+            onClick={handleOpen}
+            className="rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95"
+          >
+            <span className="font-mono">{selected?.label ?? runtime.modes?.current}</span>
+          </button>
+        )}
+      />
+    </div>
+  );
+}
+
+function PermissionInlineTrigger({
+  sessionId,
+  engine,
+  runtime,
+  sessionRunning,
+}: {
+  sessionId: string;
+  engine: string;
+  runtime: SessionRuntimeView | undefined;
+  sessionRunning: boolean;
+}): JSX.Element | null {
+  const t = useT();
+  const modes = runtime?.modes?.available ?? [];
+  if (!runtime?.modes || modes.length <= 1) return null;
+  const mode = runtime.modes.current ?? 'default';
+  const PermIcon = mode === 'yolo' ? Flame : mode === 'auto' ? ShieldCheck : Hand;
+  const tint = mode === 'yolo' ? 'var(--warn)' : mode === 'auto' ? 'var(--ok)' : 'var(--info)';
+  return (
+    <MobileSelect
+      title={t('permission')}
+      value={mode}
+      options={modes.map((m) => ({ value: m, label: permissionModeLabel(m, t) }))}
+      onChange={(m) =>
+        switchPermissionMode({
+          sessionId,
+          engine,
+          from: mode,
+          to: m,
+          busy: sessionRunning,
+        })
+      }
+      searchable={false}
+      renderTrigger={(_selected, handleOpen) => (
+        <button
+          type="button"
+          onPointerDown={(e) => e.preventDefault()}
+          onClick={handleOpen}
+          aria-label={t('permission')}
+          className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
+          style={{ color: tint }}
+        >
+          <PermIcon size={14} />
+        </button>
+      )}
+    />
+  );
+}
+
+function RaceMenuRows({
+  unfinishedRaceId,
+  lastFinishedRaceId,
+  onOpenRaceFire,
+  onClose,
+}: {
+  unfinishedRaceId: string | null;
+  lastFinishedRaceId: string | null;
+  onOpenRaceFire: () => void;
+  onClose: () => void;
+}): JSX.Element {
+  const t = useT();
+  const open = (hash: string): void => {
+    haptics.impact('light');
+    onClose();
+    location.hash = hash;
+  };
+  if (unfinishedRaceId) {
+    return (
+      <button
+        onClick={() => open(`race/${unfinishedRaceId}`)}
+        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+      >
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+          <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
+        </span>
+        <span className="min-w-0 flex-1 text-ink font-medium">{t('raceHomeStripEnter')}</span>
+        <ArrowUpRight size={13} className="text-ink-faint shrink-0" />
+      </button>
+    );
+  }
+  return (
+    <>
+      <button
+        onClick={() => {
+          haptics.impact('light');
+          onClose();
+          onOpenRaceFire();
+        }}
+        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+      >
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+          <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
+        </span>
+        <span className="min-w-0 flex-1 text-ink">{t('raceMenuFireNew')}</span>
+      </button>
+      {lastFinishedRaceId && (
+        <button
+          onClick={() => open(`race/${lastFinishedRaceId}`)}
+          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+        >
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+            <ArrowUpRight size={14} className="text-ink-soft" />
+          </span>
+          <span className="min-w-0 flex-1 text-ink-soft">{t('raceMenuReviewLast')}</span>
+        </button>
+      )}
+    </>
+  );
+}
+
+function VoiceMenuRow({
+  active,
+  onToggle,
+  onClose,
+}: {
+  active: boolean;
+  onToggle: () => void;
+  onClose: () => void;
+}): JSX.Element {
+  const t = useT();
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      onClick={() => {
+        haptics.impact('light');
+        onToggle();
+        onClose();
+      }}
+      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+    >
+      <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+        {active ? <Square size={12} fill="var(--err)" className="text-err" /> : <Mic size={14} className="text-ink-soft" />}
+      </span>
+      <span className="min-w-0 flex-1 text-ink">{active ? t('voiceTapToStop') : t('sttTitle')}</span>
+      {active && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-err" />}
+    </button>
+  );
+}
+
+function MobileInlineModeButton({
+  icon,
+  label,
+  active,
+  direct,
+  onDirect,
+  onTip,
+  buttonRef,
+}: {
+  icon: ReactNode;
+  label: string;
+  active: boolean;
+  direct: boolean;
+  onDirect: () => void;
+  onTip: () => void;
+  buttonRef?: RefObject<HTMLButtonElement>;
+}): JSX.Element {
+  return (
+    <button
+      ref={buttonRef}
+      type="button"
+      onPointerDown={(e) => e.preventDefault()}
+      onClick={() => {
+        haptics.impact('light');
+        if (direct) onDirect();
+        else onTip();
+      }}
+      aria-label={label}
+      aria-pressed={direct ? active : undefined}
+      className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
+      style={{ color: direct && !active ? 'var(--ink-soft)' : 'var(--accent)' }}
+    >
+      {icon}
+    </button>
+  );
+}
+
+function VoiceInlineButton({
+  active,
+  onToggle,
+}: {
+  active: boolean;
+  onToggle: () => void;
+}): JSX.Element {
+  const t = useT();
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-label={active ? t('voiceTapToStop') : t('sttTitle')}
+      aria-pressed={active}
+      className={`relative flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 ${
+        active ? 'voice-recording-active text-white' : 'text-ink-soft'
+      }`}
+      style={{
+        background: active ? 'var(--err)' : 'transparent',
+        boxShadow: active ? '0 0 14px rgba(220, 38, 38, 0.35)' : 'none',
+      }}
+    >
+      {active ? <Square size={12} fill="currentColor" /> : <Mic size={15} />}
+    </button>
+  );
 }
 
 export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.Element {
@@ -266,6 +537,48 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     onRequestDeleteArchived,
   } = props;
 
+  const accountSwitchingSlot = useRemoteStore((s) => s.antigravityAccountSwitching?.[sessionId]);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const composerLayout = useSessionComposerLayout({
+    cardRef,
+    engine: session.engine,
+    runtime,
+    isPlan,
+    planCapable,
+    goalCapable,
+    goalMode,
+    towerCapable,
+    towerActive,
+    raceActive: !!unfinishedRaceId,
+    xagentCapable,
+    xagentActive,
+    sttEnabled,
+    sttActive,
+    isOverThreeLines,
+    showExpandedInput,
+  });
+  const { hide, hideEffort, hideContextRing, menuActions, menuActive, placements, expandVisible, supported } =
+    composerLayout;
+  const menu = new Set(menuActions);
+  const inMenu = (id: (typeof menuActions)[number]): boolean => menu.has(id);
+  const voiceCapable = supported.voice === true;
+  const permissionCapable = supported.permission === true;
+  const goalActive = !!runtime?.goal;
+
+  useEffect(() => {
+    if (placements.plan === 'inline') setShowPlanTip(false);
+    if (placements.goal === 'inline') setShowGoalTip(false);
+  }, [placements.plan, placements.goal, setShowPlanTip, setShowGoalTip]);
+
+  const openRaceInline = (): void => {
+    haptics.impact('light');
+    if (unfinishedRaceId) {
+      location.hash = `race/${unfinishedRaceId}`;
+      return;
+    }
+    onOpenRaceFire();
+  };
+
   const hasAnyDraftRows = hasAttachmentRows || xagentChips.length > 0;
   const { draftRowClass, textareaClass, enterKeyHint } = resolveMobileComposerViewProps({
     touch: TOUCH,
@@ -280,6 +593,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
           expanded={showExpandedInput}
           collapsedSlotHeight={collapsedSlotHeight}
           slotRef={composerSlotRef}
+          cardRef={cardRef}
           topRails={topRails}
           aboveCard={
             <>
@@ -419,13 +733,21 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                     haptics.impact('light');
                     setShowMore(true);
                   }}
-                  aria-label={t('sessionOptions')}
+                  aria-label={
+                    accountSwitchingSlot !== undefined
+                      ? t('antigravitySessionSwitchInProgress', { n: accountSwitchingSlot })
+                      : t('sessionOptions')
+                  }
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition active:bg-bg-hover active:scale-90"
                   style={{
-                    color: isPlan || goalMode || xagentActive ? 'var(--accent)' : 'var(--ink-soft)',
+                    color: menuActive ? 'var(--accent)' : 'var(--ink-soft)',
                   }}
                 >
-                  <Plus size={16} strokeWidth={2} />
+                  {accountSwitchingSlot !== undefined ? (
+                    <BrandSpinner size={14} color="var(--accent)" />
+                  ) : (
+                    <Plus size={16} strokeWidth={2} />
+                  )}
                 </button>
                 {moreMenu.mounted && (
                   <>
@@ -445,175 +767,112 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                     >
                       <div className="pl-[13px] pr-2.5 pt-1 pb-1.5 text-[13px] font-semibold text-ink">{t('sessionOptions')}</div>
                       <div className="space-y-0.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            triggerImagePicker(fileInputRef.current, () => setShowMore(false));
-                          }}
-                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                        >
-                          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                            <ImageIcon size={14} className="text-info" />
-                          </span>
-                          <span className="min-w-0 flex-1 text-ink">{isZh ? '相册图片' : 'Photos'}</span>
-                          <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                            {isZh ? `最多 ${imageLimit} 张` : `Max ${imageLimit}`}
-                          </span>
-                        </button>
-                        <AddFileMenuItem onPick={() => pickDocuments(() => setShowMore(false))} />
-                        <MobileMoreMenuExpandItem
-                          expanded={showExpandedInput}
-                          onToggleFromMenu={() => {
-                            setShowMore(false);
-                            toggleExpandedInput();
-                          }}
-                        />
-                        {unfinishedRaceId ? (
+                        {inMenu('photos') && (
                           <button
+                            type="button"
                             onClick={() => {
-                              haptics.impact('light');
-                              setShowMore(false);
-                              location.hash = `race/${unfinishedRaceId}`;
+                              triggerImagePicker(fileInputRef.current, () => setShowMore(false));
                             }}
                             className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
                           >
                             <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                              <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
+                              <ImageIcon size={14} className="text-info" />
                             </span>
-                            <span className="min-w-0 flex-1 text-ink font-medium">{t('raceHomeStripEnter')}</span>
-                            <ArrowUpRight size={13} className="text-ink-faint shrink-0" />
+                            <span className="min-w-0 flex-1 text-ink">{t('composerSettingsActionPhotos')}</span>
+                            <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                              {t('composerPhotosLimit', { n: imageLimit })}
+                            </span>
                           </button>
-                        ) : (
-                          <>
+                        )}
+                        {inMenu('files') && (
+                          <AddFileMenuItem onPick={() => pickDocuments(() => setShowMore(false))} />
+                        )}
+                        {inMenu('expand') && (
+                          <MobileMoreMenuExpandItem
+                            expanded={showExpandedInput}
+                            onToggleFromMenu={() => {
+                              setShowMore(false);
+                              toggleExpandedInput();
+                            }}
+                          />
+                        )}
+                        {inMenu('race') && (
+                          <RaceMenuRows
+                            unfinishedRaceId={unfinishedRaceId}
+                            lastFinishedRaceId={lastFinishedRaceId}
+                            onOpenRaceFire={onOpenRaceFire}
+                            onClose={() => setShowMore(false)}
+                          />
+                        )}
+                        {inMenu('permission') && (
+                          <PermissionMenuRow
+                            sessionId={sessionId}
+                            engine={session.engine}
+                            runtime={runtime}
+                            sessionRunning={sessionRunning}
+                            onClose={() => setShowMore(false)}
+                          />
+                        )}
+
+                        {inMenu('plan') && (
+                          <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+                            <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                              <ClipboardList size={14} className={isPlan ? 'text-accent' : 'text-ink-soft'} />
+                            </span>
+                            <span className="min-w-0 flex-1 text-ink">{t('planMode')}</span>
                             <button
                               onClick={() => {
                                 haptics.impact('light');
+                                onTogglePlanMode(!isPlan);
                                 setShowMore(false);
-                                onOpenRaceFire();
                               }}
-                              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                              className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                              style={{
+                                borderColor: isPlan ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+                                background: isPlan ? 'var(--accent)' : 'var(--bg-panel)',
+                                color: isPlan ? '#fff' : 'var(--ink-faint)',
+                              }}
                             >
-                              <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                                <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
-                              </span>
-                              <span className="min-w-0 flex-1 text-ink">{t('raceMenuFireNew')}</span>
+                              {isPlan ? t('composerSwitchOn') : t('composerSwitchOff')}
                             </button>
-                            {lastFinishedRaceId && (
+                          </div>
+                        )}
+
+                        {inMenu('goal') && (
+                          <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+                            <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                              <Target size={14} className={goalMode || goalActive ? 'text-accent' : 'text-ink-soft'} />
+                            </span>
+                            <span className="min-w-0 flex-1 text-ink">{t('goalMode')}</span>
+                            {goalCapable ? (
                               <button
                                 onClick={() => {
                                   haptics.impact('light');
+                                  onToggleGoalMode(!goalMode);
                                   setShowMore(false);
-                                  location.hash = `race/${lastFinishedRaceId}`;
                                 }}
-                                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                                className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                                style={{
+                                  borderColor: goalMode ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+                                  background: goalMode ? 'var(--accent)' : 'var(--bg-panel)',
+                                  color: goalMode ? '#fff' : 'var(--ink-faint)',
+                                }}
                               >
-                                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                                  <ArrowUpRight size={14} className="text-ink-soft" />
-                                </span>
-                                <span className="min-w-0 flex-1 text-ink-soft">{t('raceMenuReviewLast')}</span>
+                                {goalMode ? t('composerSwitchOn') : t('composerSwitchOff')}
                               </button>
+                            ) : (
+                              <span className="rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent">
+                                {t('composerSwitchOn')}
+                              </span>
                             )}
-                          </>
+                          </div>
                         )}
 
-                        {runtime?.modes && (
-                          <>
-                            {(runtime.modes.available?.length ?? 0) > 1 &&
-                              (() => {
-                                const mode = runtime.modes.current ?? 'default';
-                                const PermIcon = mode === 'yolo' ? Flame : mode === 'auto' ? ShieldCheck : Hand;
-                                const permTint = mode === 'yolo' ? 'text-warn' : mode === 'auto' ? 'text-ok' : 'text-info';
-                                return (
-                                  <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
-                                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                                      <PermIcon size={14} className={permTint} />
-                                    </span>
-                                    <span className="min-w-0 flex-1 text-ink">{t('permission')}</span>
-                                    <MobileSelect
-                                      title={t('permission')}
-                                      value={mode}
-                                      options={(runtime.modes.available?.length ? runtime.modes.available : [mode]).map((m) => ({
-                                        value: m,
-                                        label: { default: t('permAsk'), auto: t('permAuto'), yolo: 'YOLO' }[m] ?? m,
-                                      }))}
-                                      onChange={(m) =>
-                                        switchPermissionMode({
-                                          sessionId,
-                                          engine: session.engine,
-                                          from: mode,
-                                          to: m,
-                                          busy: sessionRunning,
-                                          closeMenu: () => setShowMore(false),
-                                        })
-                                      }
-                                      searchable={false}
-                                      renderTrigger={(selected, handleOpen) => (
-                                        <button
-                                          type="button"
-                                          onClick={handleOpen}
-                                          className="rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95"
-                                        >
-                                          <span className="font-mono">{selected?.label ?? runtime.modes?.current}</span>
-                                        </button>
-                                      )}
-                                    />
-                                  </div>
-                                );
-                              })()}
-
-                            {planCapable && (
-                              <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
-                                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                                  <ClipboardList size={14} className={isPlan ? 'text-accent' : 'text-ink-soft'} />
-                                </span>
-                                <span className="min-w-0 flex-1 text-ink">{t('planMode')}</span>
-                                <button
-                                  onClick={() => {
-                                    haptics.impact('light');
-                                    onTogglePlanMode(!isPlan);
-                                    setShowMore(false);
-                                  }}
-                                  className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
-                                  style={{
-                                    borderColor: isPlan ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
-                                    background: isPlan ? 'var(--accent)' : 'var(--bg-panel)',
-                                    color: isPlan ? '#fff' : 'var(--ink-faint)',
-                                  }}
-                                >
-                                  {isPlan ? (isZh ? '已开启' : 'ON') : isZh ? '已关闭' : 'OFF'}
-                                </button>
-                              </div>
-                            )}
-
-                            {goalCapable && (
-                              <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
-                                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                                  <Target size={14} className={goalMode ? 'text-accent' : 'text-ink-soft'} />
-                                </span>
-                                <span className="min-w-0 flex-1 text-ink">{t('goalMode')}</span>
-                                <button
-                                  onClick={() => {
-                                    haptics.impact('light');
-                                    onToggleGoalMode(!goalMode);
-                                    if (goalCapable) setShowMore(false);
-                                  }}
-                                  className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
-                                  style={{
-                                    borderColor: goalMode ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
-                                    background: goalMode ? 'var(--accent)' : 'var(--bg-panel)',
-                                    color: goalMode ? '#fff' : 'var(--ink-faint)',
-                                  }}
-                                >
-                                  {goalMode ? (isZh ? '已开启' : 'ON') : isZh ? '已关闭' : 'OFF'}
-                                </button>
-                              </div>
-                            )}
-
-                            <TowerSwitch capable={towerCapable} active={towerActive} onSetTower={onSetTowerMode} />
-                          </>
+                        {inMenu('tower') && (
+                          <TowerSwitch capable={towerCapable} active={towerActive} onSetTower={onSetTowerMode} />
                         )}
 
-                        {xagentCapable && (
+                        {inMenu('xagent') && (
                           <XAgentTriggerMenuItem
                             active={xagentActive}
                             summary={xagentSummary}
@@ -621,6 +880,13 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                               setShowMore(false);
                               onOpenXAgent();
                             }}
+                          />
+                        )}
+                        {inMenu('voice') && (
+                          <VoiceMenuRow
+                            active={sttActive}
+                            onToggle={onToggleVoiceInput}
+                            onClose={() => setShowMore(false)}
                           />
                         )}
                         <MobileAntigravitySessionSwitch
@@ -641,67 +907,99 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                 isOverThreeLines={isOverThreeLines}
                 expanded={showExpandedInput}
                 onToggle={toggleExpandedInput}
+                visible={expandVisible}
               />
-              {isPlan && (
+              {!hide.plan && (
+                <MobileInlineModeButton
+                  icon={<ClipboardList size={14.5} />}
+                  label={t('planMode')}
+                  active={isPlan}
+                  direct={placements.plan === 'inline'}
+                  onDirect={() => onTogglePlanMode(!isPlan)}
+                  onTip={() => setShowPlanTip((v) => !v)}
+                  buttonRef={placements.plan === 'inline' ? undefined : planBtnRef}
+                />
+              )}
+              {!hide.goal && (
+                <MobileInlineModeButton
+                  icon={<Target size={14.5} />}
+                  label={t('goalMode')}
+                  active={goalMode}
+                  direct={placements.goal === 'inline'}
+                  onDirect={() => onToggleGoalMode(!goalMode)}
+                  onTip={() => setShowGoalTip((v) => !v)}
+                  buttonRef={placements.goal === 'inline' ? undefined : goalBtnRef}
+                />
+              )}
+              {!hide.xagent && <XAgentQuickButton onOpen={onOpenXAgent} />}
+              {!hide.permission && permissionCapable && (
+                <PermissionInlineTrigger
+                  sessionId={sessionId}
+                  engine={session.engine}
+                  runtime={runtime}
+                  sessionRunning={sessionRunning}
+                />
+              )}
+              {!hide.tower && (
+                <TowerSwitch
+                  capable={towerCapable}
+                  active={towerActive}
+                  onSetTower={onSetTowerMode}
+                  variant="inline"
+                />
+              )}
+              {!hide.race && (
                 <button
-                  ref={planBtnRef}
                   type="button"
                   onPointerDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    haptics.impact('light');
-                    setShowPlanTip((v) => !v);
-                  }}
-                  aria-label={t('planMode')}
+                  onClick={openRaceInline}
+                  aria-label={unfinishedRaceId ? t('raceHomeStripEnter') : t('raceMenuFireNew')}
                   className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
                   style={{ color: 'var(--accent)' }}
                 >
-                  <ClipboardList size={14.5} />
+                  <RaceHorse size={15} strokeWidth={1.5} />
                 </button>
               )}
-              {goalMode && (
+              {!hide.files && (
                 <button
-                  ref={goalBtnRef}
                   type="button"
                   onPointerDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    haptics.impact('light');
-                    setShowGoalTip((v) => !v);
-                  }}
-                  aria-label={t('goalMode')}
-                  className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
-                  style={{ color: 'var(--accent)' }}
+                  onClick={() => pickDocuments()}
+                  aria-label={t('addFile')}
+                  className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition active:bg-bg-hover active:scale-90"
                 >
-                  <Target size={14.5} />
+                  <Paperclip size={14.5} />
                 </button>
               )}
-              {xagentCapable && xagentActive && (
-                <XAgentQuickButton onOpen={onOpenXAgent} />
+              {!hide.photos && (
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => triggerImagePicker(fileInputRef.current)}
+                  aria-label={t('composerSettingsActionPhotos')}
+                  className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition active:bg-bg-hover active:scale-90"
+                >
+                  <ImageIcon size={14.5} />
+                </button>
               )}
             </div>
             <div className="min-w-0 flex-1" />
             <div className="flex min-w-0 shrink items-center gap-1.5">
               {runtime && (
                 <>
-                  <ModelEffortPicker sessionId={sessionId} runtime={runtime} engine={session.engine} onToast={showToast} busy={turnBusy} />
-                  <ContextRing sessionId={sessionId} runtime={runtime} busy={turnBusy} />
+                  <ModelEffortPicker
+                    sessionId={sessionId}
+                    runtime={runtime}
+                    engine={session.engine}
+                    onToast={showToast}
+                    busy={turnBusy}
+                    hideEffort={hideEffort}
+                  />
+                  {!hideContextRing && <ContextRing sessionId={sessionId} runtime={runtime} busy={turnBusy} />}
                 </>
               )}
-              {sttEnabled && (
-                <button
-                  type="button"
-                  onClick={onToggleVoiceInput}
-                  aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
-                  aria-pressed={sttActive}
-                  className={`relative flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 ${
-                    sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
-                  }`}
-                  style={{
-                    background: sttActive ? 'var(--err)' : 'transparent',
-                    boxShadow: sttActive ? '0 0 14px rgba(220, 38, 38, 0.35)' : 'none',
-                  }}
-                >
-                  {sttActive ? <Square size={12} fill="currentColor" /> : <Mic size={15} />}
-                </button>
+              {voiceCapable && !hide.voice && (
+                <VoiceInlineButton active={sttActive} onToggle={onToggleVoiceInput} />
               )}
               {sending || enqueuing ? (
                 <button

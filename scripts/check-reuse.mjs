@@ -79,11 +79,25 @@ const SINGLE_SOURCE_ROOTS = ['src/shared', 'src/main/util', 'src/main/infra'];
  * 名单随迁移梯队推进收紧 —— 加名字前先把全部副本切到共享实现。
  */
 const REPEAT_DENYLIST = [
+  // 交互（审批/提问卡）生命周期判据的唯一真源 @shared/interactionPolicy：
+  // 折叠层、双生命周期内核、远程审批投影、通知、休眠与历史恢复此前各写一份。
+  'isBlockingInteraction',
+  'survivesTurnEnd',
+  'survivesAppRestart',
+  'keepsAdapterResident',
+  'isDuplicateInteractionSurface',
+  'isOpenInteraction',
   // 子代理卡判据（双端渲染层共用同一份口径，端内不许再写一遍比较）
   // Plan 轴闸口的单一真源（契约 338：能力随 dsh agent preset 分档，其余引擎回落矩阵；
   // 端内/适配器里再写一份 `engine === 'dsh' && preset !== 'minimal'` 式的判定即第二份实现）。
   'planModeSupported',
   'planModeEngineSupported',
+  // Composer 位置偏好、菜单归属与跨端增量合并（端内只许做渲染适配）。
+  'mergeComposerLayout',
+  'resolveComposerPlacement',
+  'resolveComposerMenuActions',
+  'resolveComposerSettingsActionState',
+  'buildComposerDeviceCopyPatch',
   'isSummaryRedundantByTranscript',
   // 结果摘要段三处（卡内 / 大窗 / 宿主）同源谓词（副本已清零，契约 202）
   'shouldRenderSubagentResult',

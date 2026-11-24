@@ -77,6 +77,37 @@ function legacySettings(extra: Record<string, unknown> = {}): AppSettings {
   } as unknown as AppSettings;
 }
 
+describe('toPublicSettings — Composer 布局投影', () => {
+  it('新宿主无偏好也恒下发 {}（与旧宿主缺键可区分）', () => {
+    const pub = toPublicSettings(legacySettings());
+    expect(pub.composerLayout).toEqual({});
+    expect(Object.prototype.hasOwnProperty.call(pub, 'composerLayout')).toBe(true);
+  });
+
+  it('深度消毒后投影：剔除非法 auto / 平台不支持动作 / 未知引擎，保留 mobileActiveShortcuts', () => {
+    const pub = toPublicSettings(
+      legacySettings({
+        composerLayout: {
+          desktop: {
+            kimi: { plan: 'menu', goal: 'auto', photos: 'inline', race: null },
+            bogus: { race: 'menu' },
+          },
+          mobile: {
+            codex: { voice: 'menu' },
+            swarm: 'menu',
+          },
+          mobileActiveShortcuts: false,
+        },
+      }),
+    );
+    expect(pub.composerLayout).toEqual({
+      desktop: { kimi: { plan: 'menu' } },
+      mobile: { codex: { voice: 'menu' } },
+      mobileActiveShortcuts: false,
+    });
+  });
+});
+
 describe('toPublicSettings — 画面观测能力投影', () => {
   afterEach(() => {
     platformGate.supported = true;
@@ -1445,5 +1476,49 @@ describe('toRemoteMessages / toRemoteMessageBody — 超大 edit diff/patch 按�
 
     const body = toRemoteMessageBody(raw);
     expect(body.diff).toEqual({ path: 'src/SessionManager.ts', oldText, newText });
+  });
+});
+
+describe('toRemoteMessages — 交互策略字段逐字段透传', () => {
+  it('ask_user / permission 的 background / blocking / persistence 不丢字段（缺省不带键）', () => {
+    const ask = {
+      kind: 'ask_user',
+      id: 'q1',
+      turnId: 1,
+      requestId: 'q1',
+      question: '后台提问？',
+      options: [],
+      background: true,
+      blocking: false,
+      persistence: 'session',
+      createdAt: 1,
+    } as UnifiedMessage;
+    const permission = {
+      kind: 'permission',
+      id: 'p1',
+      turnId: 1,
+      requestId: 'p1',
+      title: '审批',
+      options: [],
+      blocking: false,
+      persistence: 'session',
+      createdAt: 1,
+    } as UnifiedMessage;
+    const plain = {
+      kind: 'ask_user',
+      id: 'q2',
+      turnId: 1,
+      requestId: 'q2',
+      question: '普通提问',
+      options: [],
+      createdAt: 1,
+    } as UnifiedMessage;
+
+    const out = toRemoteMessages([ask, permission, plain], 'zh');
+    expect(out[0]).toMatchObject({ kind: 'ask_user', background: true, blocking: false, persistence: 'session' });
+    expect(out[1]).toMatchObject({ kind: 'permission', blocking: false, persistence: 'session' });
+    expect(out[1]).not.toHaveProperty('background');
+    expect(out[2]).not.toHaveProperty('blocking');
+    expect(out[2]).not.toHaveProperty('persistence');
   });
 });

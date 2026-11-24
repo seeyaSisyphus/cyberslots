@@ -4,7 +4,7 @@
  * 1. ModelPicker 胶囊触发器必须带 flex min-w-0 + w-full max-w-full overflow-hidden，
  *    内部模型名 span 带 truncate（不与 overflow-* 同元素，守契约 270），杜绝长模型名越界覆盖 ContextRing / Stop 按钮；
  * 2. ModelPicker 在 hideEffort=true 时隐去「｜思考深度」文字，释放胶囊宽度给模型名；
- * 3. AddMenu 在 hideGoal=true / hideSwarm=true 但引擎不支持对应能力时不渲染孤立空分割线或假阳金点；
+ * 3. AddMenu 只按共享菜单归属渲染：menuActions 未收录的项不占位、不留孤立空分割线或假阳金点；
  * 4. useComposerBarLayout 绑定 ResizeObserver 随卡片宽度变化实时驱动渐进收起与 ±6px 迟滞防抖。
  */
 import { act, useRef } from 'react';
@@ -161,15 +161,13 @@ describe('AddMenu 折叠区能力门禁与防空分割线', () => {
     document.body.innerHTML = '';
   });
 
-  it('当 hideGoal=true & hideSwarm=true 但引擎均不支持时，+ 菜单不渲染孤立分割线，也不误亮金色活跃角标', () => {
+  it('menuActions 未收录 Goal 时不渲染孤立分割线，也不误亮金色活跃角标', () => {
     const { container, root } = mount(
       <AddMenu
         sessionId={SID}
-        hideGoal={true}
+        menuActions={[]}
         goalMode={true}
         goalActive={true}
-        goalCapable={false}
-        hideSwarm={true}
         onToggleGoal={vi.fn()}
         onExpand={vi.fn()}
         onPickFiles={vi.fn()}
@@ -188,16 +186,14 @@ describe('AddMenu 折叠区能力门禁与防空分割线', () => {
     });
     expect(container.querySelector('.border-t.border-line')).toBeNull();
 
-    // 反例自检：当 goalCapable=true 时，触发按钮上的活跃微标与展开菜单内的分割线立即出现
+    // 反例自检：共享归属收录 Goal 后，活跃微标与分割线立即出现
     act(() => {
       root.render(
         <AddMenu
           sessionId={SID}
-          hideGoal={true}
+          menuActions={['goal']}
           goalMode={true}
           goalActive={true}
-          goalCapable={true}
-          hideSwarm={true}
           onToggleGoal={vi.fn()}
           onExpand={vi.fn()}
           onPickFiles={vi.fn()}
@@ -207,6 +203,100 @@ describe('AddMenu 折叠区能力门禁与防空分割线', () => {
       );
     });
     expect(triggerBtn.querySelector('.bg-accent')).not.toBeNull();
+    expect(container.querySelector('.border-t.border-line')).not.toBeNull();
+  });
+});
+
+describe('AddMenu 按共享菜单归属渲染 files/expand/Tower', () => {
+  beforeEach(() => {
+    useChatStore.setState({
+      settings: { language: 'zh', browserUse: { enabled: false }, computerUse: false } as never,
+      sessions: [{ ...baseMeta(), capabilities: { goal: true, swarm: false, tower: true } as never }],
+      ui: { [SID]: baseUi() },
+      codexCatalog: [],
+      kimiModels: [],
+      claudeModelLabels: {},
+      ompCatalog: null,
+      efforts: {},
+    });
+  });
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) {
+      act(() => {
+        root.unmount();
+      });
+    }
+    document.body.innerHTML = '';
+  });
+
+  const menuProps = {
+    sessionId: SID,
+    menuActions: ['files', 'expand'] as const,
+    onExpand: vi.fn(),
+    onPickFiles: vi.fn(),
+    onTogglePlan: vi.fn(),
+    onToggleGoal: vi.fn(),
+    onToolBlocked: vi.fn(),
+  };
+
+  it('默认菜单含 files 与 expand；共享归属排除后不再重复出现', () => {
+    const { container, root } = mount(<AddMenu {...menuProps} />);
+    const trigger = container.querySelector('button')!;
+    act(() => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('选择文件');
+    expect(container.textContent).toContain('展开为大输入框');
+
+    // files 已内联可见：菜单不再出现 files，expand 仍在（auto 常驻）。
+    act(() => {
+      root.render(<AddMenu {...menuProps} menuActions={['expand']} />);
+    });
+    expect(container.textContent).not.toContain('选择文件');
+    expect(container.textContent).toContain('展开为大输入框');
+
+    // expand=inline 可见：菜单只剩 files。
+    act(() => {
+      root.render(<AddMenu {...menuProps} menuActions={['files']} />);
+    });
+    expect(container.textContent).toContain('选择文件');
+    expect(container.textContent).not.toContain('展开为大输入框');
+  });
+
+  it('偏好 menu 的 Goal 即使非宽度收起也在菜单中出现，并点亮活跃金点', () => {
+    const { container } = mount(
+      <AddMenu
+        {...menuProps}
+        goalMode={true}
+        menuActions={['goal', 'files', 'expand']}
+      />,
+    );
+    const trigger = container.querySelector('button')!;
+    expect(trigger.querySelector('.bg-accent')).not.toBeNull();
+    act(() => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const goalBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('目标'),
+    );
+    expect(goalBtn).toBeTruthy();
+  });
+
+  it('Tower 被宽度收起时菜单可承接开塔入口，并计入活跃金点', () => {
+    useChatStore.setState({ ui: { [SID]: { ...baseUi(), tower: true } } });
+    const { container } = mount(
+      <AddMenu
+        {...menuProps}
+        menuActions={['tower', 'files', 'expand']}
+      />,
+    );
+    const trigger = container.querySelector('button')!;
+    expect(trigger.querySelector('.bg-accent')).not.toBeNull();
+    act(() => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('Tower');
     expect(container.querySelector('.border-t.border-line')).not.toBeNull();
   });
 });
@@ -255,6 +345,56 @@ describe('useComposerBarLayout 响应式 ResizeObserver 联动', () => {
     useChatStore.setState({ sessions: [], ui: {}, piModels: [], efforts: {}, activeSessionId: null });
   });
 
+  it('从 settings.composerLayout 读取当前引擎的 files/expand 位置偏好', () => {
+    useChatStore.setState({
+      settings: {
+        language: 'zh',
+        composerLayout: { desktop: { pi: { files: 'inline', expand: 'menu' } } },
+      } as never,
+    });
+    let latest: ComposerBarLayoutResult | null = null;
+    const mockWidth = 800;
+
+    function Harness(): JSX.Element {
+      const ref = useRef<HTMLDivElement | null>(null);
+      const layout = useComposerBarLayout(SID, ref, {
+        isPlan: false,
+        planSupported: true,
+        permissionVisible: true,
+        showGoal: true,
+        goalMode: false,
+        goalActive: false,
+        showCornerToggle: true,
+      });
+      latest = layout;
+      return (
+        <div
+          ref={(el) => {
+            ref.current = el;
+            if (el) {
+              Object.defineProperty(el, 'clientWidth', {
+                configurable: true,
+                get: () => mockWidth,
+              });
+            }
+          }}
+        />
+      );
+    }
+
+    mount(<Harness />);
+    act(() => {
+      resizeCallback?.();
+    });
+
+    // engine=pi：files 偏好 inline 且空间足够 → 底栏直显、菜单不重复。
+    expect(latest!.barFiles).toBe(true);
+    expect(latest!.menuActions).not.toContain('files');
+    // expand=menu：即使 showCornerToggle=true（长文）也不自动内联，但菜单常驻可达。
+    expect(latest!.barExpand).toBe(false);
+    expect(latest!.menuActions).toContain('expand');
+  });
+
   it('随卡片 clientWidth 缩窄与回拉动态更新 bar* 显隐并执行迟滞防抖', () => {
     let latest: ComposerBarLayoutResult | null = null;
     let mockWidth = 720;
@@ -263,7 +403,7 @@ describe('useComposerBarLayout 响应式 ResizeObserver 联动', () => {
       const ref = useRef<HTMLDivElement | null>(null);
       const layout = useComposerBarLayout(SID, ref, {
         isPlan: false,
-        planEngineSupported: true,
+        planSupported: true,
         permissionVisible: true,
         showGoal: true,
         goalMode,

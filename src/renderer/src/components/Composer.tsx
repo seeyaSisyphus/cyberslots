@@ -11,11 +11,13 @@ import { createPortal } from 'react-dom';
 import ColumnOverlay from './ColumnOverlay';
 import {
   CircleAlert,
+  Paperclip,
   Plus,
   Target,
 } from 'lucide-react';
 
-import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported, engineLabel, type ChatSelection, type EngineId, type McpToolSupport, type PermissionMode, type TowerBranchList } from '@shared/types';
+import { MCP_TOOL_SUPPORT, planModeSupported, engineLabel, type ChatSelection, type EngineId, type McpToolSupport, type PermissionMode, type TowerBranchList } from '@shared/types';
+import type { ComposerActionId } from '@shared/composerLayout';
 import { canSessionTriggerXAgent, withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import { useXAgentDraftController } from '@shared-ui/hooks/useXAgentDraftController';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
@@ -88,6 +90,7 @@ import {
   useComposerAccountSlot,
 } from './composer/ComposerAccountSlot';
 import {
+  ADD_MENU_ITEM_CLASS,
   AddMenuItems,
   AnimatedBarItem,
   ComposerSendButton,
@@ -292,12 +295,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   }, [sessionId]);
   // dsh 的 Plan 轴按 preset 收看：minimal 未挂载 plan-mode，无按钮；
   // 其余档位可用（旧会话残留的 planMode 快照在 minimal 下按 Agent 呈现）。
+  // 这也是底栏 / + 菜单 / PlanToggle 的统一门禁：引擎无 Plan 轴或当前 preset
+  // 不支持时整条入口不渲染、不占宽（present.plan 直接取此值）。
   const planSupported = meta ? planModeSupported(meta.engine, meta.agentPreset) : false;
-  // **引擎级** Plan 支持（判据 `planModeEngineSupported(meta.engine)`，不看 dsh preset）：
-  // false = 引擎根本没有 Plan 轴（如 omp，PLAN_MODE_SUPPORT=false）→ Plan 入口
-  // **整条隐藏**（不是置灰）。dsh 恒 true（其 preset 差异仍由上面的 planSupported
-  // 细化，minimal 下按钮仍出现且置灰，行为不变）。
-  const planEngineSupported = meta ? planModeEngineSupported(meta.engine) : false;
   const isPlan = planSupported && ui?.modes.planMode === true;
   const usage = ui?.usage;
   const ctxFull = !!usage && usage.size > 0 && usage.used / usage.size >= 1;
@@ -349,17 +349,14 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
   /** 🎯 Goal — 目标是「模式」而非即时发送：点击只切换目标编辑模式
    *（不提交），随后按发送/回车才把输入作为 objective 提交给引擎
-   *（codex thread/goal/set 与 kimi KAP goal_objective）。与 Plan 互斥。
-   *  不支持的引擎按钮照常展示，点击弹「不支持」提示（产品要求：
-   *  显式告知而非隐藏）。 */
+   *（codex thread/goal/set 与 kimi KAP goal_objective）。与 Plan 互斥。 */
   /** 目标控件可见性（底栏 + 收进 + 菜单单一真源）：引擎支持则保留；
    *  不支持则整体隐藏，但已有活跃 goal 时例外保留（防状态被静默降级）。 */
   const showGoal = goalCapable || goalActive;
-  // ⚡ Swarm 仅 kimi KAP 原生面可切（会话能力快照）：+ 菜单据此决定是否收录该项。
-  const swarmCapable = !!meta?.capabilities?.swarm;
+  // ⚡ Swarm 仅 kimi KAP 原生面可切（会话能力快照）：底栏显隐与 + 菜单归属都由共享布局决定。
   const barLayout = useComposerBarLayout(sessionId, cardRef, {
     isPlan,
-    planEngineSupported,
+    planSupported,
     permissionVisible,
     showGoal,
     goalMode,
@@ -572,26 +569,19 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             <AddMenu
               sessionId={sessionId}
               disabled={archived}
-              hideGoal={barLayout.hideGoal}
-              hideRace={barLayout.hideRace}
-              hideXAgent={barLayout.hideXAgent}
-              xagentCapable={canXAgent}
+              menuActions={barLayout.menuActions}
               xagentActive={xagentController.active}
               xagentSummary={xagentController.chips.length > 1
                 ? t('xagentTargetCount', { n: xagentController.chips.length })
                 : xagentController.chips[0]?.label}
               onOpenXAgent={() => onXAgentOpenChange(true)}
               xagentAnchorRef={xagentPlusRef}
-              hideSwarm={barLayout.hideSwarm}
-              swarmCapable={swarmCapable}
-              hidePermission={barLayout.hidePermission}
-              hidePlan={barLayout.hidePlan}
               isPlan={isPlan}
               onTogglePlan={cycleMode}
               planSupported={planSupported}
               goalMode={goalMode}
               goalActive={goalActive}
-              goalCapable={showGoal}
+              goalEditable={goalCapable}
               onToggleGoal={toggleGoalMode}
               expanded={expanded}
               onExpand={toggleExpanded}
@@ -612,6 +602,20 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               }}
             />
 
+            {/* files 内联入口：位置由共享布局决定（默认 menu，不占底栏）。 */}
+            <AnimatedBarItem visible={barLayout.barFiles}>
+              <Tip content={t('addFiles')}>
+                <button
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={archived}
+                  aria-label={t('addFiles')}
+                  className="flex items-center rounded-full px-2.5 py-1 text-ui text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
+                >
+                  <Paperclip size={13} className="shrink-0" />
+                </button>
+              </Tip>
+            </AnimatedBarItem>
+
             {/* PermissionPicker: 独立平滑动画展开/收起（引擎只有一档 → 整条隐藏） */}
             <AnimatedBarItem visible={barLayout.barPermission}>
               <PermissionPicker sessionId={sessionId} />
@@ -626,7 +630,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               />
             </AnimatedBarItem>
 
-            {/* SwarmToggle: 独立平滑动画展开/收起（合取 swarmCapable，消除不支持引擎下的 6px 空壳间距） */}
+            {/* SwarmToggle: 独立平滑动画展开/收起（显隐来自共享布局的可用性与宽度退避） */}
             <AnimatedBarItem visible={barLayout.barSwarm}>
               <SwarmToggle sessionId={sessionId} />
             </AnimatedBarItem>
@@ -661,7 +665,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               <Tip content={t('goalToggle')}>
                 <button
                   onClick={toggleGoalMode}
-                  className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${goalMode || goalActive ? 'bg-accent-soft font-medium text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
+                  disabled={!goalCapable}
+                  className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition disabled:cursor-not-allowed disabled:opacity-60 ${goalMode || goalActive ? 'bg-accent-soft font-medium text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
                 >
                   {/* Target 是三层同心圆，fill 会糊成纯色圆点 — 保持描边，激活态靠底色/文字色区分 */}
                   <Target size={13} />
@@ -669,7 +674,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               </Tip>
             </AnimatedBarItem>
             <ComposerCornerExpandButton
-              visible={showCornerToggle}
+              visible={barLayout.barExpand}
               expanded={expanded}
               archived={archived}
               onToggle={toggleExpanded}
@@ -1031,7 +1036,17 @@ export function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Elem
  *   · 游离 HEAD     → 引擎无法自行推断 base（会抛 `cannot determine the base branch
  *     from a detached HEAD`），故**不给默认值**，强制显式选择。
  */
-export function TowerToggle({ sessionId }: { sessionId: string }): JSX.Element | null {
+export function TowerToggle({
+  sessionId,
+  variant = 'bar',
+  onTurnedOn,
+}: {
+  sessionId: string;
+  /** bar = 底栏胶囊；menu = `+` 菜单承接行（复用同一套开塔/分支弹层逻辑）。 */
+  variant?: 'bar' | 'menu';
+  /** 菜单变体开塔成功后回调（用于关闭 `+` 菜单）。 */
+  onTurnedOn?: () => void;
+}): JSX.Element | null {
   const t = useT();
   const nativeCapable = useChatStore(
     (s) => !!s.sessions.find((m) => m.id === sessionId)?.capabilities?.tower,
@@ -1113,10 +1128,81 @@ export function TowerToggle({ sessionId }: { sessionId: string }): JSX.Element |
       .then(() => {
         setBaseOpen(false);
         setBase('');
+        onTurnedOn?.();
       })
       .catch((err: unknown) => showToast({ message: describeFailure(err), kind: 'warn' }))
       .finally(() => setBusy(false));
   };
+
+  const basePicker = baseOpen ? (
+    // 输入类弹层：**禁止 click-outside 关闭**（防误触丢掉已选的分支），
+    // 只允许「取消」按钮或 Esc 关闭。
+    // ⚠ `overlay={false}` 是**必须**的：Dropdown 缺省会铺一层 `fixed inset-0 z-30`
+    // 遮罩吞掉整页点击与滚轮（左侧栏/消息流全点不动滚不动），且因为本弹层禁止
+    // click-outside 关闭，那层遮罩会**永久留在页面上**直到用户找到 取消 —— 实测
+    // 踩中（用户报「出现错误后左侧菜单都点不了滚动不了」）。不渲染遮罩即可，
+    // 关闭仍由 Dropdown 内建的 Esc keydown 与「取消」按钮承担。
+    // ⚠ `anchor` 走 fixed 定位：TopRails 容器带 `overflow-hidden`，absolute 会被裁；
+    // 菜单承接行同样可能被菜单容器裁切，故两种变体一致使用锚点 portal。
+    <Dropdown
+      anchor={anchorRef.current}
+      onClose={() => setBaseOpen(false)}
+      align="left"
+      overlay={false}
+    >
+      <TowerBasePickerBody
+        branches={branches}
+        base={base}
+        busy={busy}
+        canTurnOn={canTurnOn}
+        onChangeBase={setBase}
+        onRetry={() => setReload((n) => n + 1)}
+        onCancel={() => setBaseOpen(false)}
+        onConfirm={turnOn}
+      />
+    </Dropdown>
+  ) : null;
+
+  const toggle = (): void => {
+    if (busy) return;
+    if (on) turnOff();
+    else setBaseOpen(true);
+  };
+
+  if (variant === 'menu') {
+    return (
+      <>
+        <Tip content={`${on ? t('towerToggleOff') : t('towerToggleOn')}${t('towerToggleNativeTag')}`}>
+          {/* 锚点包一层：Dropdown 的 fixed 坐标由锚点 rect 算出，菜单行同样需要稳定 ref。 */}
+          <span ref={anchorRef} className="block">
+            <button
+              onClick={toggle}
+              disabled={busy || archived}
+              aria-label="Tower"
+              className={`${ADD_MENU_ITEM_CLASS} justify-between disabled:cursor-not-allowed disabled:opacity-50`}
+            >
+              <span className="flex items-center gap-2">
+                {busy ? (
+                  <BrandSpinner size={13} color="var(--accent)" />
+                ) : (
+                  <span className={on ? 'text-accent' : 'text-ink-faint'}>
+                    <TowerGlyph size={13} />
+                  </span>
+                )}
+                <span>Tower</span>
+              </span>
+              {on && (
+                <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                  ON
+                </span>
+              )}
+            </button>
+          </span>
+        </Tip>
+        {basePicker}
+      </>
+    );
+  }
 
   return (
     <>
@@ -1125,11 +1211,7 @@ export function TowerToggle({ sessionId }: { sessionId: string }): JSX.Element |
             直接把 ref 挂在 Tip 的 child 上不可靠 —— 故显式包一个 span 作锚。 */}
         <span ref={anchorRef} className="inline-flex">
           <button
-            onClick={() => {
-              if (busy) return;
-              if (on) turnOff();
-              else setBaseOpen(true);
-            }}
+            onClick={toggle}
             disabled={busy || archived}
             className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${on
               ? 'bg-accent-soft font-medium text-accent'
@@ -1140,33 +1222,7 @@ export function TowerToggle({ sessionId }: { sessionId: string }): JSX.Element |
           </button>
         </span>
       </Tip>
-      {baseOpen && (
-        // 输入类弹层：**禁止 click-outside 关闭**（防误触丢掉已选的分支），
-        // 只允许「取消」按钮或 Esc 关闭。
-        // ⚠ `overlay={false}` 是**必须**的：Dropdown 缺省会铺一层 `fixed inset-0 z-30`
-        // 遮罩吞掉整页点击与滚轮（左侧栏/消息流全点不动滚不动），且因为本弹层禁止
-        // click-outside 关闭，那层遮罩会**永久留在页面上**直到用户找到 取消 —— 实测
-        // 踩中（用户报「出现错误后左侧菜单都点不了滚动不了」）。不渲染遮罩即可，
-        // 关闭仍由 Dropdown 内建的 Esc keydown 与「取消」按钮承担。
-        // ⚠ `anchor` 走 fixed 定位：TopRails 容器带 `overflow-hidden`，absolute 会被裁。
-        <Dropdown
-          anchor={anchorRef.current}
-          onClose={() => setBaseOpen(false)}
-          align="left"
-          overlay={false}
-        >
-          <TowerBasePickerBody
-            branches={branches}
-            base={base}
-            busy={busy}
-            canTurnOn={canTurnOn}
-            onChangeBase={setBase}
-            onRetry={() => setReload((n) => n + 1)}
-            onCancel={() => setBaseOpen(false)}
-            onConfirm={turnOn}
-          />
-        </Dropdown>
-      )}
+      {basePicker}
     </>
   );
 }
@@ -1856,24 +1912,17 @@ function CtxFullDialog({
 export function AddMenu({
   sessionId,
   disabled = false,
-  hideGoal = false,
-  hideRace = false,
-  hideXAgent = false,
-  xagentCapable = false,
+  menuActions,
   xagentActive = false,
   xagentSummary,
   onOpenXAgent,
   xagentAnchorRef,
-  hideSwarm = false,
-  swarmCapable = false,
-  hidePermission = false,
-  hidePlan = false,
   isPlan = false,
   onTogglePlan,
   planSupported = true,
   goalMode = false,
   goalActive = false,
-  goalCapable = true,
+  goalEditable = true,
   onToggleGoal,
   className,
   expanded = false,
@@ -1883,24 +1932,18 @@ export function AddMenu({
 }: {
   sessionId: string;
   disabled?: boolean;
-  hideGoal?: boolean;
-  hideRace?: boolean;
-  hideXAgent?: boolean;
-  xagentCapable?: boolean;
+  /** 共享求解器给出的菜单归属：`+` 菜单唯一可见性输入。 */
+  menuActions: readonly ComposerActionId[];
   xagentActive?: boolean;
   xagentSummary?: string;
   onOpenXAgent?: () => void;
   xagentAnchorRef?: React.RefObject<HTMLButtonElement>;
-  hideSwarm?: boolean;
-  swarmCapable?: boolean;
-  hidePermission?: boolean;
-  hidePlan?: boolean;
   isPlan?: boolean;
   onTogglePlan?: () => void;
   planSupported?: boolean;
   goalMode?: boolean;
   goalActive?: boolean;
-  goalCapable?: boolean;
+  goalEditable?: boolean;
   onToggleGoal?: () => void;
   className?: string;
   expanded?: boolean;
@@ -1921,7 +1964,7 @@ export function AddMenu({
   const browserUse = useChatStore((s) => s.settings?.browserUse.enabled ?? false);
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
-  const accountSlot = useComposerAccountSlot(meta, open && !disabled);
+  const accountSlot = useComposerAccountSlot(meta, open && !disabled, sessionId);
   // browser/computer 的引擎支持矩阵（每会话 MCP 注入面，MCP_TOOL_SUPPORT）：
   // kimi 走唯一的 KAP 通道（无注入面）；meta 瞬态缺失不置灰。
   const toolSupport: McpToolSupport = !meta ? 'supported' : MCP_TOOL_SUPPORT[meta.engine];
@@ -1951,8 +1994,7 @@ export function AddMenu({
   };
 
   // --- 折叠收纳项的状态与交互 ---
-  // 1. Swarm（仅 kimi KAP 原生面有此项：其余引擎不渲染，委派交由模型自主。
-  //    能力经 swarmCapable prop 从 Composer 传入）
+  // 1. Swarm（仅 kimi KAP 原生面有此项：其余引擎菜单不收录，委派交由模型自主）
   const swarmOn = useChatStore((s) => !!s.ui[sessionId]?.swarm);
   const toggleSwarm = (): void => {
     void useChatStore.getState().setSwarm(sessionId, !swarmOn);
@@ -1978,36 +2020,31 @@ export function AddMenu({
   // 4. Goal
   const goalOn = goalMode || goalActive;
 
-  // 活跃状态与各收纳项显隐：严格按「hideX && xCapable」合取，杜绝不支持某能力的引擎在 + 菜单留下孤立空分割线
+  // 5. Tower（仅 kimi KAP 原生面）：菜单承接的活跃态与开启入口复用 TowerToggle。
+  const towerOn = useChatStore((s) => s.ui[sessionId]?.tower === true);
+
+  // 可见性完全来自共享菜单归属；active 状态只点亮金色微标与分割线，
+  // 菜单不支持的项不会出现，因此也不会留下孤立空分割线。
   const collapsed = resolveAddMenuCollapsedState({
-    hidePlan,
-    planEngineSupported: meta ? planModeEngineSupported(meta.engine) : false,
+    menuActions,
     isPlan,
-    hidePermission,
-    permVisible: perm.visible,
     permActive: perm.current === 'yolo',
-    hideSwarm,
-    swarmCapable,
     swarmOn,
-    hideRace,
+    towerOn,
     raceActive: unfinishedRaces.length > 0,
-    hideXAgent,
-    xagentCapable,
     xagentActive,
-    hideGoal,
-    goalCapable,
     goalOn,
   });
   return (
     <div className={`relative ${className ?? ''}`}>
-      <Tip content={t('addMenu')}>
+      <Tip content={accountSlot.switchingLabel ?? t('addMenu')}>
         <button
           ref={xagentAnchorRef}
           onClick={() => setOpen(!open)}
           disabled={disabled}
           className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition ${disabled ? 'cursor-not-allowed text-ink-faint opacity-50' : open ? 'bg-bg-hover text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
         >
-          <Plus size={14} />
+          {accountSlot.switching ? <BrandSpinner size={13} color="var(--accent)" /> : <Plus size={14} />}
           {collapsed.hasActiveCollapsed && (
             <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-accent pointer-events-none" />
           )}
@@ -2044,9 +2081,17 @@ export function AddMenu({
               raceRunning={raceRunning}
               unfinishedRacesCount={unfinishedRaces.length}
               goalOn={goalOn}
+              goalEditable={goalEditable}
               xagentOn={xagentActive}
               xagentSummary={xagentSummary}
               onOpenXAgent={onOpenXAgent}
+              towerItem={
+                <TowerToggle
+                  sessionId={sessionId}
+                  variant="menu"
+                  onTurnedOn={() => setOpen(false)}
+                />
+              }
               antigravitySwitch={
                 <ComposerAccountAddMenuRow
                   meta={meta}

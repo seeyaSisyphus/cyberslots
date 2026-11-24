@@ -18,6 +18,7 @@ import type {
   AntigravityWarmupStatus,
 } from './antigravityWarmup';
 import type { RemoteSyncEnvelopeMeta } from './remoteSync';
+import type { ComposerLayout, ComposerLayoutPatch } from './composerLayout';
 import type { XAgentDispatchSpec } from './xagentDispatch';
 import { cutText } from './text';
 export type { RemoteSyncEnvelopeMeta };
@@ -517,7 +518,8 @@ export interface HiddenModelsDeltaPatch {
  *  **命令字段必须先落成最终数组、再从 patch 里剥离**才可交给 `SettingsStore.set` ——
  *  后者是 `{...this.get(), ...clean}` 展开，残留的 delta 键会当成设置项写进 settings.json。
  *  收口在 `resolveHiddenModelsDeltaPatch`（唯一实现，两条写入路径共用）。 */
-export type SettingsWritePatch = Partial<AppSettings> & HiddenModelsDeltaPatch;
+export type SettingsWritePatch = Omit<Partial<AppSettings>, 'composerLayout'> &
+  HiddenModelsDeltaPatch & { composerLayout?: ComposerLayoutPatch };
 
 /** 把 `*Delta` 命令字段落成最终数组，并**从 patch 中剥离**（命令字段绝不落盘）。
  *
@@ -1320,6 +1322,10 @@ export type RemoteMessage =
       origin?: 'engine' | 'browser' | 'computer';
       browserAction?: RemoteBrowserActionPreview;
       computerAction?: RemoteComputerActionPreview;
+      /** 是否后台非阻塞 / 存活维度（缺省：前台 turn 级）。 */
+      background?: boolean;
+      blocking?: boolean;
+      persistence?: 'turn' | 'session';
       answeredOptionId?: string;
       createdAt: number;
     }
@@ -1336,6 +1342,10 @@ export type RemoteMessage =
       options: PermissionOptionViewLite[];
       multiSelect?: boolean;
       canBack?: boolean;
+      background?: boolean;
+      /** 是否阻塞前台回合 / 存活维度（缺省：前台 turn 级）。 */
+      blocking?: boolean;
+      persistence?: 'turn' | 'session';
       answeredOptionId?: string;
       answeredOptionIds?: string[];
       answeredNote?: string;
@@ -1620,6 +1630,8 @@ export interface RemoteRaceRoleView {
   turnClockId?: string;
   /** 角色在当前工作阶段已累计的总 AI 用时（ms：已落账 + 当前在飞；无纪录缺省）。 */
   stageRoleDurationMs?: number;
+  /** 待引擎读取或未读取已退回的补充指令（仅远程投影用，不含本机路径）。 */
+  pendingSteers?: import('./race').RacePendingSteer[];
 }
 
 /** 手机可渲染的赛马组投影（race.list 响应）。普通 session.list 仍排除角色会话。 */
@@ -1791,6 +1803,12 @@ export interface PendingApproval {
   planReviewIntent?: boolean;
   /** 请求级自由文本能力位；false 明确禁自由文本，缺省兼容回落引擎级能力。 */
   allowFreeText?: boolean;
+  /** 后台非阻塞提问：跨 turn.ended 存活至显式作答或取消。 */
+  background?: boolean;
+  /** 是否阻塞前台回合（缺省 true）；与 background 同轴，任一后台语义即 false。 */
+  blocking?: boolean;
+  /** 存活维度（二维模型）：turn = 回合末取消；session = 跨回合等待作答。 */
+  persistence?: 'turn' | 'session';
   /** opencode plan_exit 拦截产物：body=计划全文，只提供一个「按此计划实施」动作（无拒绝按钮，同桌面） */
   planDocument?: boolean;
   title: string;
@@ -1997,6 +2015,9 @@ export interface PublicSettings {
   ompHiddenModels?: string[];
   /** Pi 的隐藏模型黑名单（slug = provider/modelID）。 */
   piHiddenModels?: string[];
+  /** 双端 Composer 动作位置偏好：新宿主无偏好也恒下发 `{}`，旧宿主缺键 = undefined，
+   *  手机端据此区分「不支持自定义」与「支持但尚未自定义」。 */
+  composerLayout?: ComposerLayout;
   /** 跨引擎子代理（cyberslots-agents MCP）配置。 */
   xagent?: XAgentSettings;
 }
@@ -2551,6 +2572,7 @@ export type PublicSettingsPatch = Partial<
     | 'usageGrouping'
     | 'race'
     | 'xagent'
+    | 'composerLayout'
   >
 > & {
   engineOrder?: string[];
@@ -2563,6 +2585,8 @@ export type PublicSettingsPatch = Partial<
   deviceMonitor?: Partial<DeviceMonitorSettings>;
   antigravityWarmup?: import('./antigravityWarmup').AntigravityWarmupSettingsPatch;
   xagent?: Partial<XAgentSettings>;
+  /** 按设备/引擎/动作增量；引擎或动作 null = 清除对应覆盖。 */
+  composerLayout?: ComposerLayoutPatch;
   opencodeHiddenModelsDelta?: HiddenModelsDelta;
   ompHiddenModelsDelta?: HiddenModelsDelta;
   piHiddenModelsDelta?: HiddenModelsDelta;

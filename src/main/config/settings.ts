@@ -19,6 +19,8 @@ import { defaultAntigravityWarmupSettings, mergeAntigravityWarmupPatch, sanitize
 import { sanitizePersistedRaceRoles } from '@shared/raceSettings';
 import { mergeSubagentRolesPatch } from '@shared/subagentPresets';
 import { DEFAULT_XAGENT_SETTINGS, sanitizeXAgentSettings } from '@shared/xagent';
+import { mergeComposerLayout, sanitizeComposerLayout } from '@shared/composerLayout';
+import type { SettingsWritePatch } from '@shared/remote';
 import { log } from '../log/logger';
 import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../util/atomicFile';
 import { SCHEMA_VERSION } from './schemaVersion';
@@ -443,6 +445,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
       typeof s.panelDefaultWidth === 'number' && Number.isFinite(s.panelDefaultWidth)
         ? Math.max(200, Math.min(1140, Math.round(s.panelDefaultWidth)))
         : DEFAULTS.panelDefaultWidth,
+    ...(s.composerLayout !== undefined ? { composerLayout: sanitizeComposerLayout(s.composerLayout) } : {}),
     treeMiniWidth:
       typeof s.treeMiniWidth === 'number' && Number.isFinite(s.treeMiniWidth)
         ? Math.max(180, Math.min(320, Math.round(s.treeMiniWidth)))
@@ -492,9 +495,9 @@ function sameDevices(a: RemoteDeviceRecord[], b: RemoteDeviceRecord[]): boolean 
  *  一律按 `ENGINE_IDS` 白名单丢弃未知引擎 ——
  *  不在这里归一就是**静默落空**（用户改了设置却没生效，两端都不报错）。
  *  合并口径与 `migrate` 一致：当前引擎已有的显式值优先。 */
-function normalizeLegacyEngineIdsInPatch(patch: Partial<AppSettings>): Partial<AppSettings> {
+function normalizeLegacyEngineIdsInPatch(patch: SettingsWritePatch): SettingsWritePatch {
   const legacy = LEGACY_ENGINE_ID_OMP_RPC;
-  const out: Partial<AppSettings> = { ...patch };
+  const out: SettingsWritePatch = { ...patch };
   const raw = out as Record<string, unknown>;
 
   // 隐藏模型整表（旧 JSON 键名是驼峰形态，不是引擎 id）
@@ -674,13 +677,14 @@ export class SettingsStore {
     return settings;
   }
 
-  set(patch: Partial<AppSettings>): AppSettings {
+  set(patch: SettingsWritePatch): AppSettings {
     const before = this.get();
     // 退役引擎 id 归一必须**先于**任何 merge/sanitize：后者按 ENGINE_IDS 白名单
     // 丢弃未知引擎，归一晚了就是静默落空（见该函数的注释）。
     patch = normalizeLegacyEngineIdsInPatch(patch);
     // 注册表字段走与 migrate 同一套逐条校验（set 通道同样可能收到非法条目）。
-    const clean: Partial<AppSettings> = { ...patch };
+    const { composerLayout: _composerPatch, ...plainPatch } = patch;
+    const clean: Partial<AppSettings> = { ...plainPatch };
     if (patch.mcpServers !== undefined) clean.mcpServers = sanitizeMcpServers(patch.mcpServers, DEFAULTS.mcpServers);
     if (patch.motionPack !== undefined) clean.motionPack = sanitizeMotionPack(patch.motionPack, DEFAULTS.motionPack ?? 'standard');
     if (patch.claudeSkillProposals !== undefined) {
@@ -743,6 +747,10 @@ export class SettingsStore {
     //  '' / null / 纯空白 = 清除该字段），避免部分表写入洗掉其它引擎的默认值。
     if (patch.engineDefaults !== undefined) {
       clean.engineDefaults = mergeEngineDefaultsPatch(this.get().engineDefaults, patch.engineDefaults);
+    }
+    // Composer 位置偏好按设备/引擎/动作增量合并：整字段覆盖会洗掉另一端改的其它引擎。
+    if (patch.composerLayout !== undefined) {
+      clean.composerLayout = mergeComposerLayout(this.get().composerLayout, patch.composerLayout);
     }
     // 身份字段拆分写 remote-identity.json（settings.json 落盘投影由 persist 剥离）。
     if (clean.remote) {

@@ -1,19 +1,23 @@
 /**
- * composerBarLayout — 桌面端输入框（Composer）底栏宽度自适应与渐进式退避算法。
+ * composerBarLayout — 桌面端输入框（Composer）底栏的响应式接线与旧公共导出面。
  *
- * 设计原则：
- * 1. 核心认知资产死守：引擎图标、+ 菜单、模型名胶囊、发送/停止主按钮永不隐藏；
- * 2. 内容感知预算（Content-Aware Overflow）：按当前引擎实际渲染的开关集合与当前
- *    模型名/思考深度真實字符宽度动态计算剩余预算，告别脱离内容的死板魔法像素阈值；
- * 3. 活跃态优先留存（Active-State Pinning）：未开启（OFF）的低频开关优先收入 + 菜单，
- *    已开启（ON / 运行中 / Yolo）的模式开关获得留存加成，留在底栏直到空间极限；
- * 4. 两段式右侧瘦身：左侧可收开关退尽或仅剩激活项时，若宽度继续收窄则先收起胶囊内的
- *    「｜思考深度」文字以保全模型全名，极窄时再退避上下文环（ContextRing）；
- * 5. 迟滞防抖（Hysteresis ±6px）：收起态重新展开需额外 6px 缓冲，根除拖拽分栏临界点闪烁。
+ * 宽度退避、placement 与菜单归属的唯一真源是 `@shared/composerLayout`：本文件只做
+ * 三件事 —— ① 保留既有七项常量/结果字段的薄兼容映射；② 把会话能力、激活态、
+ * 模型/思考/上下文/长文展开状态喂给共享求解器；③ 提供 ResizeObserver 驱动的 Hook。
+ * 严禁在此另起第二份像素算法或 placement 规则。
  */
 
 import { useEffect, useRef, useState, type RefObject } from 'react';
 
+import {
+  COMPOSER_ACTION_PRIORITY,
+  resolveComposerBarLayout as resolveSharedComposerBarLayout,
+  resolveComposerMenuActions,
+  type ComposerActionId,
+  type ComposerBarLayoutResult as SharedComposerBarLayoutResult,
+  type ComposerLayout,
+} from '@shared/composerLayout';
+import type { EngineId } from '@shared/domain/engine';
 import { modelDisplayLabel } from '@shared/engineModelCatalog';
 import { resolveEffectiveEffort } from '../effort';
 import { useLang, useT, type MsgKey } from '../i18n';
@@ -23,10 +27,12 @@ import { hiddenModelSlugs, modelPickerFallback } from './modelPickerFallback';
 import { usePermissionModes } from './permissionModes';
 import { racesForComposer } from './race/RaceStatusPill';
 
+export { COMPOSER_BAR_HYSTERESIS_PX, estimateBarTextWidthPx } from '@shared/composerLayout';
+
+/** 旧公共 API：底栏七个模式开关（不含 files/expand 等新动作）。 */
 export type ComposerBarItemId = 'plan' | 'permission' | 'swarm' | 'tower' | 'race' | 'xagent' | 'goal';
 
-/** 基础留存优先级（从高到低：越靠前越晚收起，越靠后越早进 + 菜单，对齐契约 240）。 */
-export const COMPOSER_BAR_BASE_PRIORITY: readonly ComposerBarItemId[] = [
+const BAR_ITEM_IDS: readonly ComposerBarItemId[] = [
   'plan',
   'permission',
   'swarm',
@@ -36,17 +42,10 @@ export const COMPOSER_BAR_BASE_PRIORITY: readonly ComposerBarItemId[] = [
   'goal',
 ];
 
-/** 迟滞回差（px）：已收起项重新展开需多留 6px 缓冲，防止拖拽分栏边缘时反复跳动。 */
-export const COMPOSER_BAR_HYSTERESIS_PX = 6;
-
-/** 底栏固定锚点基础占用（左右内边距 17 + 引擎 35 + 加号 34 + 中间最小留白 16 + 发送钮 38）。 */
-const BASE_FIXED_PX = 140;
-/** 单个左侧模式开关槽位宽（32~34px 胶囊 + 6px flex gap）。 */
-const ITEM_SLOT_PX = 39;
-/** 长文收放按钮（Maximize2/Minimize2）槽位宽。 */
-const CORNER_EXPAND_SLOT_PX = 38;
-/** 右侧上下文环（ContextRing）槽位宽（28px 按钮 + 6px gap）。 */
-const CONTEXT_RING_SLOT_PX = 34;
+/** 基础留存优先级（从高到低）直接继承共享优先级的前七项，避免第二份顺序表。 */
+export const COMPOSER_BAR_BASE_PRIORITY: readonly ComposerBarItemId[] = COMPOSER_ACTION_PRIORITY.filter(
+  (id): id is ComposerBarItemId => (BAR_ITEM_IDS as readonly string[]).includes(id),
+);
 
 export interface ComposerBarLayoutInput {
   /** 输入框卡片当前宽度（px）。 */
@@ -55,7 +54,7 @@ export interface ComposerBarLayoutInput {
   present: Readonly<Partial<Record<ComposerBarItemId, boolean>>>;
   /** 各左侧模式开关当前是否处于激活态（激活项优先保留在底栏）。 */
   active?: Partial<Record<ComposerBarItemId, boolean>>;
-  /** 长文收放按钮当前是否在底栏内联显示。 */
+  /** 长文收放按钮当前是否在底栏内联显示（仅 expand=auto 时作为触发信号）。 */
   showCornerToggle?: boolean;
   /** 右侧模型短显示名（如 "DeepSeek V4.1 Flash"）。 */
   modelLabel?: string;
@@ -65,6 +64,12 @@ export interface ComposerBarLayoutInput {
   hasContextRing?: boolean;
   /** 上一帧的计算结果（用于提供 ±6px 迟滞防抖）。 */
   prev?: ComposerBarLayoutResult | null;
+  /** 当前引擎；缺省/未知时不读取任何引擎覆盖，直接使用平台默认位置。 */
+  engine?: EngineId;
+  /** 设备 × 引擎的位置偏好；缺省 = 共享默认（七项 inline / files menu / expand auto）。 */
+  layout?: ComposerLayout;
+  /** files/expand 等新动作的会话能力；缺省视为支持。 */
+  supported?: Readonly<Partial<Record<ComposerActionId, boolean>>>;
 }
 
 export interface ComposerBarLayoutResult {
@@ -86,43 +91,56 @@ export interface ComposerBarLayoutResult {
   barXAgent: boolean;
   barGoal: boolean;
   barContextRing: boolean;
+  /** 共享求解器的完整显隐（含 files/expand），供菜单归属与新增接线使用。 */
+  hide: Record<ComposerActionId, boolean>;
+  /** 当前应出现在 + 菜单里的动作（共享归属；auto expand 常驻菜单）。 */
+  menuActions: ComposerActionId[];
+  hideFiles: boolean;
+  barFiles: boolean;
+  hideExpand: boolean;
+  barExpand: boolean;
 }
 
-const HIDE_KEY_BY_ID: Record<
-  ComposerBarItemId,
-  'hidePlan' | 'hidePermission' | 'hideSwarm' | 'hideTower' | 'hideRace' | 'hideXAgent' | 'hideGoal'
-> = {
-  plan: 'hidePlan',
-  permission: 'hidePermission',
-  swarm: 'hideSwarm',
-  tower: 'hideTower',
-  race: 'hideRace',
-  xagent: 'hideXAgent',
-  goal: 'hideGoal',
-};
-
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
+function supportedFromPresent(
+  present: Readonly<Partial<Record<ComposerBarItemId, boolean>>>,
+  extra: Readonly<Partial<Record<ComposerActionId, boolean>>> | undefined,
+): Partial<Record<ComposerActionId, boolean>> {
+  const supported: Partial<Record<ComposerActionId, boolean>> = { ...extra };
+  for (const id of BAR_ITEM_IDS) supported[id] = present[id] === true;
+  // files/expand 没有会话级能力快照：缺省支持，显式 false 才门禁。
+  supported.files = extra?.files ?? true;
+  supported.expand = extra?.expand ?? true;
+  return supported;
 }
 
-/** 估算 13px font-medium UI 文本的像素宽度（区分 CJK 全角、窄标点与常规拉丁字符）。 */
-export function estimateBarTextWidthPx(text: string): number {
-  let width = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code > 0x2e7f) {
-      width += 13;
-    } else if (' |·.,:;!iIl1'.includes(text[i]!)) {
-      width += 4.5;
-    } else {
-      width += 7.4;
-    }
+/** 旧结果只带七个 hideX 字段；补全成共享求解器需要的完整 hide 映射。 */
+function toSharedPrev(prev: ComposerBarLayoutResult | null | undefined): SharedComposerBarLayoutResult | null {
+  if (!prev) return null;
+  if (prev.hide) {
+    return { hide: prev.hide, hideEffort: prev.hideEffort, hideContextRing: prev.hideContextRing };
   }
-  return Math.ceil(width);
+  return {
+    hide: {
+      plan: prev.hidePlan,
+      permission: prev.hidePermission,
+      swarm: prev.hideSwarm,
+      tower: prev.hideTower,
+      race: prev.hideRace,
+      xagent: prev.hideXAgent,
+      goal: prev.hideGoal,
+      files: true,
+      photos: true,
+      voice: true,
+      expand: prev.hideExpand ?? true,
+    },
+    hideEffort: prev.hideEffort,
+    hideContextRing: prev.hideContextRing,
+  };
 }
 
 /**
- * 纯函数：根据卡片宽度、当前引擎可用开关、激活状态及右侧模型/思考文案计算底栏各项显隐。
+ * 纯函数：薄兼容入口。宽度与 placement 全部委托 `@shared/composerLayout`，
+ * 这里只把共享结果映射回旧七项字段，并补充 files/expand 与菜单归属。
  */
 export function resolveComposerBarLayout(input: ComposerBarLayoutInput): ComposerBarLayoutResult {
   const {
@@ -134,115 +152,71 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
     effortLabel = '',
     hasContextRing = false,
     prev = null,
+    engine,
+    layout,
+    supported: extraSupported,
   } = input;
 
-  const modelTextPx = modelLabel ? estimateBarTextWidthPx(modelLabel) : 96;
-  const naturalModelOnlyPx = clamp(24 + modelTextPx, 92, 240);
-  const effortSuffixPx = effortLabel ? 17 + estimateBarTextWidthPx(effortLabel) : 0;
-  const naturalFullPillPx = effortLabel
-    ? clamp(naturalModelOnlyPx + effortSuffixPx, 120, 280)
-    : naturalModelOnlyPx;
-
-  const cornerPx = showCornerToggle ? CORNER_EXPAND_SLOT_PX : 0;
-  const ringPx = hasContextRing ? CONTEXT_RING_SLOT_PX : 0;
-
-  // 仅对当前引擎实际存在的左侧开关分配槽位；激活项（ON）排在未激活项（OFF）之前优先留存。
-  const presentIds = COMPOSER_BAR_BASE_PRIORITY.filter((id) => present[id]);
-  const sortedIds = [...presentIds].sort((a, b) => {
-    const aOn = active[a] ? 1 : 0;
-    const bOn = active[b] ? 1 : 0;
-    if (aOn !== bOn) return bOn - aOn;
-    return COMPOSER_BAR_BASE_PRIORITY.indexOf(a) - COMPOSER_BAR_BASE_PRIORITY.indexOf(b);
+  const supported = supportedFromPresent(present, extraSupported);
+  const shared = resolveSharedComposerBarLayout({
+    platform: 'desktop',
+    engine,
+    cardWidth,
+    layout,
+    supported,
+    active,
+    showCornerToggle,
+    modelLabel,
+    effortLabel,
+    hasContextRing,
+    prev: toSharedPrev(prev),
   });
 
-  const hiddenMap: Record<ComposerBarItemId, boolean> = {
-    plan: false,
-    permission: false,
-    swarm: false,
-    tower: false,
-    race: false,
-    xagent: false,
-    goal: false,
-  };
+  const menuActions = resolveComposerMenuActions({
+    platform: 'desktop',
+    engine,
+    layout,
+    supported,
+    hide: shared.hide,
+  });
 
-  let keptCount = 0;
-  for (const id of sortedIds) {
-    const isItemActive = !!active[id];
-    // 未激活项在挤压模型全名+思考深度之前就主动让位；
-    // 已激活项允许右侧先收起思考深度或适度紧凑（保底 148px）再退入 + 菜单。
-    const reservedPillPx = isItemActive
-      ? Math.min(naturalModelOnlyPx, 148)
-      : Math.min(naturalFullPillPx, 210);
-    const wasHidden = prev ? prev[HIDE_KEY_BY_ID[id]] : false;
-    const hysteresis = wasHidden ? COMPOSER_BAR_HYSTERESIS_PX : 0;
-    const requiredWidth =
-      BASE_FIXED_PX + cornerPx + (keptCount + 1) * ITEM_SLOT_PX + ringPx + reservedPillPx + hysteresis;
-
-    if (cardWidth >= requiredWidth) {
-      hiddenMap[id] = false;
-      keptCount++;
-    } else {
-      hiddenMap[id] = true;
-    }
-  }
-
-  // 右侧可用净宽（扣除固定项与已保留的左侧开关）
-  const rightAvailPx = cardWidth - BASE_FIXED_PX - cornerPx - keptCount * ITEM_SLOT_PX;
-
-  // 上下文环退避判据：当右侧空间不足以同时容纳保底模型名（96px）与上下文环（34px）时退避
-  const ringWasHidden = prev?.hideContextRing ?? false;
-  const ringHysteresis = ringWasHidden ? COMPOSER_BAR_HYSTERESIS_PX : 0;
-  const hideContextRing =
-    hasContextRing && (rightAvailPx < 96 + CONTEXT_RING_SLOT_PX + ringHysteresis || cardWidth < 320 + ringHysteresis);
-
-  const effectiveRingPx = hasContextRing && !hideContextRing ? CONTEXT_RING_SLOT_PX : 0;
-  const pillAvailPx = rightAvailPx - effectiveRingPx;
-
-  // 思考深度退避判据：当胶囊可用宽度不足以完整展示「模型名 + ｜思考深度」时，先隐去思考深度以保全模型全名
-  const effortWasHidden = prev?.hideEffort ?? false;
-  const effortHysteresis = effortWasHidden ? COMPOSER_BAR_HYSTERESIS_PX : 0;
-  const effortKeepFloorPx = Math.min(naturalFullPillPx, 220);
-  const hideEffort =
-    !!effortLabel && (pillAvailPx < effortKeepFloorPx + effortHysteresis || cardWidth < 285 + effortHysteresis);
-
+  const hide = shared.hide;
   return {
-    hideGoal: hiddenMap.goal,
-    hideXAgent: hiddenMap.xagent,
-    hideRace: hiddenMap.race,
-    hideTower: hiddenMap.tower,
-    hideSwarm: hiddenMap.swarm,
-    hidePermission: hiddenMap.permission,
-    hidePlan: hiddenMap.plan,
-    hideEffort,
-    hideContextRing,
-    barPermission: present.permission === true && !hiddenMap.permission,
-    barPlan: present.plan === true && !hiddenMap.plan,
-    barSwarm: present.swarm === true && !hiddenMap.swarm,
-    barTower: present.tower === true && !hiddenMap.tower,
-    barRace: present.race === true && !hiddenMap.race,
-    barXAgent: present.xagent === true && !hiddenMap.xagent,
-    barGoal: present.goal === true && !hiddenMap.goal,
-    barContextRing: hasContextRing && !hideContextRing,
+    hideGoal: hide.goal,
+    hideXAgent: hide.xagent,
+    hideRace: hide.race,
+    hideTower: hide.tower,
+    hideSwarm: hide.swarm,
+    hidePermission: hide.permission,
+    hidePlan: hide.plan,
+    hideEffort: shared.hideEffort,
+    hideContextRing: shared.hideContextRing,
+    barPermission: present.permission === true && !hide.permission,
+    barPlan: present.plan === true && !hide.plan,
+    barSwarm: present.swarm === true && !hide.swarm,
+    barTower: present.tower === true && !hide.tower,
+    barRace: present.race === true && !hide.race,
+    barXAgent: present.xagent === true && !hide.xagent,
+    barGoal: present.goal === true && !hide.goal,
+    barContextRing: hasContextRing && !shared.hideContextRing,
+    hide,
+    menuActions,
+    hideFiles: hide.files,
+    barFiles: supported.files === true && !hide.files,
+    hideExpand: hide.expand,
+    barExpand: supported.expand === true && !hide.expand,
   };
 }
 
 export interface AddMenuCollapsedInput {
-  hidePlan: boolean;
-  planEngineSupported: boolean;
+  /** 共享求解器给出的菜单归属：唯一可见性输入。 */
+  menuActions: readonly ComposerActionId[];
   isPlan: boolean;
-  hidePermission: boolean;
-  permVisible: boolean;
   permActive: boolean;
-  hideSwarm: boolean;
-  swarmCapable: boolean;
   swarmOn: boolean;
-  hideRace: boolean;
+  towerOn?: boolean;
   raceActive: boolean;
-  hideXAgent?: boolean;
-  xagentCapable?: boolean;
   xagentActive?: boolean;
-  hideGoal: boolean;
-  goalCapable: boolean;
   goalOn: boolean;
 }
 
@@ -250,43 +224,60 @@ export interface AddMenuCollapsedState {
   planVisible: boolean;
   permCollapsedVisible: boolean;
   swarmCollapsedVisible: boolean;
+  towerCollapsedVisible: boolean;
   raceCollapsedVisible: boolean;
   xagentCollapsedVisible: boolean;
   goalCollapsedVisible: boolean;
+  filesMenuVisible: boolean;
+  expandMenuVisible: boolean;
   hasAnyCollapsed: boolean;
   hasActiveCollapsed: boolean;
 }
 
 /**
- * 纯函数：统一推导 `+` 菜单内折叠收纳区的各项可见性、分割线门禁与金色活跃微标状态。
- * 严格按「hideX && xCapable」合取，杜绝引擎不支持某能力时在 `+` 菜单末尾留下孤立空分割线。
+ * 纯函数：把共享菜单归属映射为 `+` 菜单各折叠项的可见性与金色活跃微标。
+ * 可见性只来自 `menuActions`（共享层已合取能力、placement 与宽度 hide），
+ * active 状态只决定微标与分割线是否点亮，不再接收 hideX / capability / layout。
  */
 export function resolveAddMenuCollapsedState(input: AddMenuCollapsedInput): AddMenuCollapsedState {
-  const planVisible = input.hidePlan && input.planEngineSupported;
-  const permCollapsedVisible = input.hidePermission && input.permVisible;
-  const swarmCollapsedVisible = input.hideSwarm && input.swarmCapable;
-  const raceCollapsedVisible = input.hideRace;
-  const xagentCollapsedVisible = input.hideXAgent === true && input.xagentCapable === true;
-  const goalCollapsedVisible = input.hideGoal && input.goalCapable;
+  const inMenu = new Set<ComposerActionId>(input.menuActions);
+
+  const planVisible = inMenu.has('plan');
+  const permCollapsedVisible = inMenu.has('permission');
+  const swarmCollapsedVisible = inMenu.has('swarm');
+  const towerCollapsedVisible = inMenu.has('tower');
+  const raceCollapsedVisible = inMenu.has('race');
+  const xagentCollapsedVisible = inMenu.has('xagent');
+  const goalCollapsedVisible = inMenu.has('goal');
 
   const hasAnyCollapsed =
-    planVisible || permCollapsedVisible || swarmCollapsedVisible || raceCollapsedVisible || xagentCollapsedVisible || goalCollapsedVisible;
+    planVisible ||
+    permCollapsedVisible ||
+    swarmCollapsedVisible ||
+    towerCollapsedVisible ||
+    raceCollapsedVisible ||
+    xagentCollapsedVisible ||
+    goalCollapsedVisible;
 
   const hasActiveCollapsed =
     (planVisible && input.isPlan) ||
     (permCollapsedVisible && input.permActive) ||
     (swarmCollapsedVisible && input.swarmOn) ||
+    (towerCollapsedVisible && input.towerOn === true) ||
     (raceCollapsedVisible && input.raceActive) ||
-    (xagentCollapsedVisible && input.xagentActive) ||
+    (xagentCollapsedVisible && input.xagentActive === true) ||
     (goalCollapsedVisible && input.goalOn);
 
   return {
     planVisible,
     permCollapsedVisible,
     swarmCollapsedVisible,
+    towerCollapsedVisible,
     raceCollapsedVisible,
     xagentCollapsedVisible,
     goalCollapsedVisible,
+    filesMenuVisible: inMenu.has('files'),
+    expandMenuVisible: inMenu.has('expand'),
     hasAnyCollapsed,
     hasActiveCollapsed,
   };
@@ -304,13 +295,14 @@ const EFFORT_KEYS: Record<string, MsgKey> = {
 
 /**
  * 响应式底栏布局 Hook：监听输入框卡片 ResizeObserver 并结合当前会话模型/思考/模式状态实时计算退避。
+ * 引擎、settings.composerLayout 与实际能力/激活态原样交给共享求解器。
  */
 export function useComposerBarLayout(
   sessionId: string,
   cardRef: RefObject<HTMLDivElement | null>,
   opts: {
     isPlan: boolean;
-    planEngineSupported: boolean;
+    planSupported: boolean;
     permissionVisible: boolean;
     showGoal: boolean;
     goalMode: boolean;
@@ -415,7 +407,7 @@ export function useComposerBarLayout(
   const next = resolveComposerBarLayout({
     cardWidth,
     present: {
-      plan: opts.planEngineSupported,
+      plan: opts.planSupported,
       permission: opts.permissionVisible,
       swarm: swarmCapable,
       tower: towerCapable,
@@ -437,6 +429,8 @@ export function useComposerBarLayout(
     effortLabel,
     hasContextRing,
     prev: prevRef.current,
+    engine: meta?.engine,
+    layout: settings?.composerLayout,
   });
   prevRef.current = next;
   return next;

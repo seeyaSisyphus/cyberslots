@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
+import type { ComposerActionId } from '@shared/composerLayout';
 import {
   COMPOSER_BAR_BASE_PRIORITY,
   COMPOSER_BAR_HYSTERESIS_PX,
@@ -245,71 +246,210 @@ describe('resolveComposerBarLayout', () => {
 });
 
 describe('resolveAddMenuCollapsedState', () => {
-  it('prevents orphan divider when hidden items are not supported by the current engine', () => {
-    // 复现根因 3：hideGoal 与 hideSwarm 已触发，但当前引擎 goalCapable=false 且 swarmCapable=false
-    const state = resolveAddMenuCollapsedState({
-      hidePlan: false,
-      planEngineSupported: false,
+  const collapsedState = (
+    menuActions: readonly ComposerActionId[],
+    overrides: Partial<Parameters<typeof resolveAddMenuCollapsedState>[0]> = {},
+  ) =>
+    resolveAddMenuCollapsedState({
+      menuActions,
       isPlan: false,
-      hidePermission: false,
-      permVisible: true,
       permActive: false,
-      hideSwarm: true,
-      swarmCapable: false,
-      swarmOn: true,
-      hideRace: false,
-      raceActive: false,
-      hideGoal: true,
-      goalCapable: false,
-      goalOn: true,
-    });
-    expect(state.goalCollapsedVisible).toBe(false);
-    expect(state.swarmCollapsedVisible).toBe(false);
-    expect(state.hasAnyCollapsed).toBe(false);
-    expect(state.hasActiveCollapsed).toBe(false);
-
-    // 反例自检：一旦引擎支持该能力（goalCapable=true），分割线与活跃金点立即点亮
-    const supported = resolveAddMenuCollapsedState({
-      ...state,
-      hidePlan: false,
-      planEngineSupported: false,
-      isPlan: false,
-      hidePermission: false,
-      permVisible: true,
-      permActive: false,
-      hideSwarm: true,
-      swarmCapable: false,
       swarmOn: false,
-      hideRace: false,
+      towerOn: false,
       raceActive: false,
-      hideGoal: true,
-      goalCapable: true,
-      goalOn: true,
+      xagentActive: false,
+      goalOn: false,
+      ...overrides,
     });
+
+  it('菜单归属是唯一可见性输入：不在 menuActions 的能力不占位，也不点亮金点', () => {
+    const empty = collapsedState([], { swarmOn: true, goalOn: true });
+    expect(empty.goalCollapsedVisible).toBe(false);
+    expect(empty.swarmCollapsedVisible).toBe(false);
+    expect(empty.hasAnyCollapsed).toBe(false);
+    expect(empty.hasActiveCollapsed).toBe(false);
+
+    // 共享归属收录 Goal 后，分割线与活跃金点立即点亮。
+    const supported = collapsedState(['goal'], { goalOn: true });
     expect(supported.goalCollapsedVisible).toBe(true);
     expect(supported.hasAnyCollapsed).toBe(true);
     expect(supported.hasActiveCollapsed).toBe(true);
   });
 
   it('lights up hasActiveCollapsed when permission mode is yolo and collapsed into the + menu', () => {
-    const state = resolveAddMenuCollapsedState({
-      hidePlan: false,
-      planEngineSupported: true,
-      isPlan: false,
-      hidePermission: true,
-      permVisible: true,
-      permActive: true,
-      hideSwarm: false,
-      swarmCapable: false,
-      swarmOn: false,
-      hideRace: false,
-      raceActive: false,
-      hideGoal: false,
-      goalCapable: false,
-      goalOn: false,
-    });
+    const state = collapsedState(['permission'], { permActive: true });
     expect(state.permCollapsedVisible).toBe(true);
     expect(state.hasAnyCollapsed).toBe(true);
     expect(state.hasActiveCollapsed).toBe(true);
+  });
+});
+
+describe('共享 composerLayout 接线：files/expand 与菜单归属', () => {
+  const DESKTOP_BASE = {
+    engine: 'kimi' as const,
+    modelLabel: 'DeepSeek V4.1 Flash',
+    effortLabel: 'Max',
+    hasContextRing: true,
+  };
+
+  const COLLAPSED_BASE = {
+    isPlan: false,
+    permActive: false,
+    swarmOn: false,
+    towerOn: false,
+    raceActive: false,
+    xagentActive: false,
+    goalOn: false,
+  };
+
+  it('默认七项 inline、files menu、expand auto：宽屏结果与基线一致', () => {
+    const res = resolveComposerBarLayout({ cardWidth: 720, present: ALL_PRESENT, ...DESKTOP_BASE });
+    expect(res.barPlan).toBe(true);
+    expect(res.barPermission).toBe(true);
+    expect(res.barSwarm).toBe(true);
+    expect(res.barTower).toBe(true);
+    expect(res.barRace).toBe(true);
+    expect(res.barXAgent).toBe(true);
+    expect(res.barGoal).toBe(true);
+    expect(res.hideEffort).toBe(false);
+    expect(res.barContextRing).toBe(true);
+    // files 默认只进菜单；expand=auto 且无长文时也不内联，但菜单常驻。
+    expect(res.hideFiles).toBe(true);
+    expect(res.barFiles).toBe(false);
+    expect(res.hideExpand).toBe(true);
+    expect(res.barExpand).toBe(false);
+    expect(res.menuActions).toEqual(['files', 'expand']);
+  });
+
+  it('files=inline：宽屏直显且菜单不重复；窄屏收回菜单', () => {
+    const layout = { desktop: { kimi: { files: 'inline' as const } } };
+    const wide = resolveComposerBarLayout({
+      cardWidth: 1200,
+      present: ALL_PRESENT,
+      layout,
+      ...DESKTOP_BASE,
+    });
+    expect(wide.barFiles).toBe(true);
+    expect(wide.menuActions).not.toContain('files');
+
+    const narrow = resolveComposerBarLayout({
+      cardWidth: 200,
+      present: ALL_PRESENT,
+      layout,
+      ...DESKTOP_BASE,
+    });
+    expect(narrow.barFiles).toBe(false);
+    expect(narrow.hideFiles).toBe(true);
+    expect(narrow.menuActions).toContain('files');
+  });
+
+  it('expand 三态：auto 常驻菜单并按长文内联，inline 不重复，menu 长文也不内联', () => {
+    const autoWithoutText = resolveComposerBarLayout({
+      cardWidth: 1000,
+      present: ALL_PRESENT,
+      ...DESKTOP_BASE,
+    });
+    expect(autoWithoutText.barExpand).toBe(false);
+    expect(autoWithoutText.menuActions).toContain('expand');
+
+    const autoWithText = resolveComposerBarLayout({
+      cardWidth: 1000,
+      present: ALL_PRESENT,
+      showCornerToggle: true,
+      ...DESKTOP_BASE,
+    });
+    expect(autoWithText.barExpand).toBe(true);
+    expect(autoWithText.menuActions).toContain('expand');
+
+    const inlineLayout = { desktop: { kimi: { expand: 'inline' as const } } };
+    const inlineWide = resolveComposerBarLayout({
+      cardWidth: 1000,
+      present: ALL_PRESENT,
+      layout: inlineLayout,
+      ...DESKTOP_BASE,
+    });
+    expect(inlineWide.barExpand).toBe(true);
+    expect(inlineWide.menuActions).not.toContain('expand');
+
+    const inlineNarrow = resolveComposerBarLayout({
+      cardWidth: 200,
+      present: ALL_PRESENT,
+      layout: inlineLayout,
+      ...DESKTOP_BASE,
+    });
+    expect(inlineNarrow.barExpand).toBe(false);
+    expect(inlineNarrow.menuActions).toContain('expand');
+
+    const menuLayout = { desktop: { kimi: { expand: 'menu' as const } } };
+    const menuWide = resolveComposerBarLayout({
+      cardWidth: 1000,
+      present: ALL_PRESENT,
+      layout: menuLayout,
+      showCornerToggle: true,
+      ...DESKTOP_BASE,
+    });
+    expect(menuWide.barExpand).toBe(false);
+    expect(menuWide.hideExpand).toBe(true);
+    expect(menuWide.menuActions).toContain('expand');
+  });
+
+  it('偏好 menu 的 Goal 即使超宽也不内联，且菜单项与活跃金点仍成立', () => {
+    const layout = { desktop: { kimi: { goal: 'menu' as const } } };
+    const res = resolveComposerBarLayout({
+      cardWidth: 2000,
+      present: ALL_PRESENT,
+      layout,
+      active: { goal: true },
+      ...DESKTOP_BASE,
+    });
+    expect(res.barGoal).toBe(false);
+    expect(res.hideGoal).toBe(true);
+    expect(res.menuActions).toContain('goal');
+
+    // 宽度全宽也不因 hide=false 丢失偏好 menu：共享菜单归属独立于宽度。
+    const collapsed = resolveAddMenuCollapsedState({
+      ...COLLAPSED_BASE,
+      menuActions: res.menuActions,
+      goalOn: true,
+    });
+    expect(collapsed.goalCollapsedVisible).toBe(true);
+    expect(collapsed.hasActiveCollapsed).toBe(true);
+  });
+
+  it('Tower 被宽度收起时菜单可达，并计入 + 菜单活跃金点', () => {
+    const res = resolveComposerBarLayout({
+      cardWidth: 300,
+      present: ALL_PRESENT,
+      active: { tower: true },
+      ...DESKTOP_BASE,
+    });
+    expect(res.barTower).toBe(false);
+    expect(res.hideTower).toBe(true);
+    expect(res.menuActions).toContain('tower');
+
+    const collapsed = resolveAddMenuCollapsedState({
+      ...COLLAPSED_BASE,
+      menuActions: res.menuActions,
+      towerOn: true,
+    });
+    expect(collapsed.towerCollapsedVisible).toBe(true);
+    expect(collapsed.hasAnyCollapsed).toBe(true);
+    expect(collapsed.hasActiveCollapsed).toBe(true);
+  });
+
+  it('能力不支持的动作不占位也不进菜单，菜单因此不会出现孤立分割线', () => {
+    const present = { ...ALL_PRESENT, plan: false };
+    const res = resolveComposerBarLayout({ cardWidth: 2000, present, ...DESKTOP_BASE });
+    expect(res.barPlan).toBe(false);
+    expect(res.menuActions).not.toContain('plan');
+
+    const collapsed = resolveAddMenuCollapsedState({
+      ...COLLAPSED_BASE,
+      menuActions: res.menuActions,
+      goalOn: false,
+    });
+    expect(collapsed.planVisible).toBe(false);
+    expect(collapsed.goalCollapsedVisible).toBe(false);
+    expect(collapsed.hasAnyCollapsed).toBe(false);
   });
 });

@@ -20,6 +20,7 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { sanitizeAntigravityWarmup } from '@shared/antigravityWarmup';
+import { mergeComposerLayout } from '@shared/composerLayout';
 import { sanitizeXAgentSettings } from '@shared/xagent';
 import { sanitizeXAgentDispatch, XAGENT_DISPATCH_SPEC_VERSION, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 import { RACE_DEFAULT_ROLES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
@@ -168,6 +169,9 @@ function toPermissionRemote(raw: Extract<UnifiedMessage, { kind: 'permission' }>
     origin: raw.origin,
     browserAction,
     computerAction,
+    ...(raw.background ? { background: true } : {}),
+    ...(raw.blocking !== undefined ? { blocking: raw.blocking } : {}),
+    ...(raw.persistence !== undefined ? { persistence: raw.persistence } : {}),
     answeredOptionId: raw.answeredOptionId,
     createdAt: raw.createdAt,
   };
@@ -559,6 +563,9 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           options: raw.options,
           multiSelect: raw.multiSelect,
           canBack: raw.canBack,
+          ...(raw.background ? { background: true } : {}),
+          ...(raw.blocking !== undefined ? { blocking: raw.blocking } : {}),
+          ...(raw.persistence !== undefined ? { persistence: raw.persistence } : {}),
           answeredOptionId: raw.answeredOptionId,
           answeredOptionIds: raw.answeredOptionIds,
           answeredNote: raw.answeredNote,
@@ -915,6 +922,10 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     errorRetry: { enabled: s.errorRetry.enabled, maxAttempts: s.errorRetry.maxAttempts },
     workspaceAutoTrust: s.workspaceAutoTrust,
     cronParallelConcurrency: s.cronParallelConcurrency ?? 5,
+    // Composer 位置偏好：新宿主无偏好也恒下发 `{}`（旧宿主缺键 = undefined，手机端
+    // 据此区分「不支持自定义」与「支持但尚未自定义」）；以空档案为基准合并可剥掉
+    // 历史 null 墓碑，只把真实偏好与 mobileActiveShortcuts 出网。
+    composerLayout: mergeComposerLayout(undefined, s.composerLayout),
       fullLoadRttMs: s.fullLoadRttMs ?? 200,
     // 模型展示黑名单：**恒下发数组**（缺省 `?? []`）—— 手机端用 `undefined` 判定
     // 「桌面版本较旧、无此功能」（只读态），用 `[]` 判定「有功能、当前全显示」。

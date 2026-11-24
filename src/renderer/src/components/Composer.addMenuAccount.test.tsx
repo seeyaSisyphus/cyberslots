@@ -15,6 +15,7 @@ import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import type { SessionMeta } from '@shared/types';
 
 import { useChatStore } from '../store/chatStore';
+import { useToastStore } from '../store/toastStore';
 import { AddMenu } from './Composer';
 
 const SID = 's-agy-menu';
@@ -93,10 +94,9 @@ function mountMenu(): HTMLDivElement {
     root.render(
       <AddMenu
         sessionId={SID}
-        hideGoal={true}
+        menuActions={['files', 'expand']}
         goalMode={false}
         goalActive={false}
-        goalCapable={false}
         onExpand={vi.fn()}
         onPickFiles={vi.fn()}
         onToolBlocked={vi.fn()}
@@ -140,6 +140,7 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
       },
       sending: {},
       dispatching: {},
+      antigravityAccountSwitching: {},
       codexCatalog: [],
       kimiModels: [],
       claudeModelLabels: {},
@@ -149,8 +150,11 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     for (const root of roots.splice(0)) act(() => root.unmount());
     document.body.innerHTML = '';
+    useChatStore.setState({ antigravityAccountSwitching: {} });
+    useToastStore.setState({ active: null });
     vi.restoreAllMocks();
   });
 
@@ -264,7 +268,21 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
   });
 
   it('缺少当前模型通道（channel-missing）禁用且保留 Tip span 包裹', async () => {
-    // 槽 3 仅含 thirdParty + gemini，不具备 argon 通道权限；切换模型为 gemini-4-argon 后应禁选并提示通道缺失
+    // 槽 3 若仅含 thirdParty、缺少 gemini 通道；切换模型为 gemini-4-argon 后虽具 Pro 权限仍因缺 gemini 桶禁选并提示通道缺失
+    (window.cyberslots.antigravityAccountsGet as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      ...multiPool,
+      accounts: multiPool.accounts.map((acc) =>
+        acc.slot === 3
+          ? {
+              ...acc,
+              quota: {
+                queriedAt: FRESH_AT,
+                windows: [{ channel: 'thirdParty', window: '5h', remainingFraction: 0.9 }],
+              },
+            }
+          : acc,
+      ),
+    });
     useChatStore.setState({
       sessions: [makeSession({ modelId: 'gemini-4-argon' })],
       ui: {
@@ -407,5 +425,169 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
     });
     expect(container.querySelector('[data-account-stale]')).toBeNull();
     expect(container.textContent).toContain('95%');
+  });
+
+  it('方案 B 后台切号：目标行就地高亮不置灰、收起/返回保留 + 钮与 Toast loading 提示、重开续显且完成收口', async () => {
+    vi.useFakeTimers();
+    let resolveSwitch!: (meta: SessionMeta) => void;
+    const switchFn = vi.fn(
+      () =>
+        new Promise<SessionMeta>((resolve) => {
+          resolveSwitch = resolve;
+        }),
+    );
+    Object.defineProperty(window, 'cyberslots', {
+      value: {
+        ...window.cyberslots,
+        sessionSwitchAntigravityAccount: switchFn,
+      },
+      configurable: true,
+    });
+
+    const container = mountMenu();
+    const plus = container.querySelector('button')!;
+    await act(async () => {
+      plus.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+
+    const menuTrigger = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('切换账号'),
+    )!;
+    await act(async () => {
+      menuTrigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+
+    const slot3Btn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('账号 3'),
+    )!;
+    await act(async () => {
+      slot3Btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+
+    // 1. 子菜单内：目标行高亮（不置灰 opacity-45）、带 BrandSpinner 与「切换中…」流光，其余可用槽禁用
+    const slot3Pending = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('账号 3'),
+    )!;
+    expect(slot3Pending.getAttribute('aria-busy')).toBe('true');
+    expect(slot3Pending.className).not.toContain('opacity-45');
+    expect(slot3Pending.querySelector('.brand-sparkle')).not.toBeNull();
+    expect(slot3Pending.textContent).toContain('切换中…');
+
+    // + 钮自身显示 BrandSpinner，Toast 进入持续 loading 态
+    expect(plus.querySelector('.brand-sparkle')).not.toBeNull();
+    expect(useToastStore.getState().active).toMatchObject({
+      kind: 'loading',
+      duration: 0,
+      message: '正在切换账号 3…',
+    });
+
+    // 2. 点击返回到主菜单：入口行也展示 BrandSpinner 与「切换中…」
+    const backBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('返回'),
+    )!;
+    await act(async () => {
+      backBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const rootRow = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('切换账号'),
+    )!;
+    expect(rootRow.querySelector('.brand-sparkle')).not.toBeNull();
+    expect(rootRow.textContent).toContain('切换中…');
+
+    // 3. 完全关闭 + 菜单（走完 160ms 离场动画卸载）：不中断切号，+ 钮仍保持 BrandSpinner
+    await act(async () => {
+      plus.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(container.textContent ?? '').not.toContain('切换账号');
+    expect(plus.querySelector('.brand-sparkle')).not.toBeNull();
+
+    // 4. 重开 + → 切换账号：仍恢复在途态，点击同一或其它槽位不会重复调用 IPC
+    await act(async () => {
+      plus.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+    const reopenedTrigger = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('切换账号'),
+    )!;
+    await act(async () => {
+      reopenedTrigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+    const reopenedSlot3 = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('账号 3'),
+    )!;
+    expect(reopenedSlot3.textContent).toContain('切换中…');
+    expect(switchFn).toHaveBeenCalledTimes(1);
+
+    // 5. 切号完成：自动收起菜单（播完离场动画）、+ 钮恢复静态、Toast 切为完成提示
+    await act(async () => {
+      resolveSwitch(makeSession({ antigravityAccountSlot: 3, status: 'closed' }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+
+    expect(useChatStore.getState().antigravityAccountSwitching[SID]).toBeUndefined();
+    expect(useChatStore.getState().sessions.find((s) => s.id === SID)?.antigravityAccountSlot).toBe(3);
+    expect(plus.querySelector('.brand-sparkle')).toBeNull();
+    expect(container.textContent ?? '').not.toContain('切换本对话账号');
+    expect(useToastStore.getState().active).toMatchObject({
+      kind: 'info',
+      message: '已将本对话切换到账号 3',
+    });
+  });
+
+  it('切号失败时解除在途锁、保留菜单供重选并切为告警 Toast', async () => {
+    Object.defineProperty(window, 'cyberslots', {
+      value: {
+        ...window.cyberslots,
+        sessionSwitchAntigravityAccount: vi.fn(async () => {
+          throw new Error('网络超时');
+        }),
+      },
+      configurable: true,
+    });
+
+    const container = mountMenu();
+    const plus = container.querySelector('button')!;
+    await act(async () => {
+      plus.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+    const menuTrigger = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('切换账号'),
+    )!;
+    await act(async () => {
+      menuTrigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+
+    const slot3Btn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('账号 3'),
+    )!;
+    await act(async () => {
+      slot3Btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+
+    expect(useChatStore.getState().antigravityAccountSwitching[SID]).toBeUndefined();
+    expect(useChatStore.getState().sessions.find((s) => s.id === SID)?.antigravityAccountSlot).toBe(1);
+    expect(container.textContent ?? '').toContain('切换本对话账号');
+    expect(plus.querySelector('.brand-sparkle')).toBeNull();
+    expect(useToastStore.getState().active).toMatchObject({
+      kind: 'warn',
+      message: '切换账号失败：网络超时',
+    });
   });
 });

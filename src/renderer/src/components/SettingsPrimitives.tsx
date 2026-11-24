@@ -3,13 +3,14 @@
  */
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { AppSettings } from '@shared/types';
+import type { SettingsWritePatch } from '@shared/remote';
 import { SettingInfoTip, Toggle } from './SettingRow';
 
 // ---------------------------------------------------------------- general
 
 export interface PaneProps {
   settings: AppSettings;
-  commit: (patch: Partial<AppSettings>) => void;
+  commit: (patch: SettingsWritePatch) => void;
 }
 
 /** 独立设置卡片与表单控件共享样式真源，保持各子页与远程卡片材质/按键手感一致。 */

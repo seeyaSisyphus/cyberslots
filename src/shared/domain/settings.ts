@@ -5,6 +5,7 @@ import type { STTSettings } from '../stt';
 import type { WebBrowserSettings } from '../webBrowser';
 import type { XAgentSettings } from '../xagent';
 import type { EngineId, PartialEngineMap, SubagentRole, McpEngineFlags, SkillTargetId, SkillEngineFlags, EngineDefaults } from './engine';
+import type { ComposerLayout } from '../composerLayout';
 import type { FsGuardRule, ShadowGitSettings } from './worktree';
 import type { UsageGroupingSettings, PricingEntry } from './usage';
 import type { BrowserUseSettings, ComputerUseMode, ControlGlowScope, PetMode, WindowBounds, AppLanguage, ThemeMode, MotionPack, FolderPickerStart } from './ui';
@@ -408,6 +409,9 @@ export interface AppSettings {
   fullLoadRttMs?: number;
   /** 右侧辅助面板默认宽度（px）：设置页与面板左缘拖拽把手共用此值。默认 800，范围 200–1140（渲染层再按窗口宽动态钳制）。 */
   panelDefaultWidth: number;
+  /** 双端 Composer 动作位置偏好（设备 × 引擎稀疏；缺省 = 各平台默认位置）。
+   *  `mobileActiveShortcuts` 为移动端设置级开关，与位置档案同存。 */
+  composerLayout?: ComposerLayout;
   /** 打开文件预览/diff 时文件树收窄到的宽度（px）。默认 240，范围 180–320。 */
   treeMiniWidth: number;
   /** 远程控制（手机 PWA 经自建 relay 访问本机；docs/远程控制实施规格.md）。

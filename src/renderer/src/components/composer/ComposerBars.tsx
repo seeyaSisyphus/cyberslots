@@ -27,6 +27,10 @@ import { Select } from '../Select';
 import { Tip } from '../Tip';
 import { PERM_ICONS, PERM_ICON_TINTS, PERM_LABEL_KEYS } from './composerHelpers';
 
+/** `+` 菜单行样式：AddMenuItems 的折叠项与 Tower 菜单承接变体共用，避免复制一份行样式。 */
+export const ADD_MENU_ITEM_CLASS =
+  'flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover';
+
 /** 底栏模式开关的平滑收放包装容器（水平宽度/透明度/缩放协同平滑过渡，右外边距抵消父级 gap）。 */
 export function AnimatedBarItem({
   visible,
@@ -37,6 +41,7 @@ export function AnimatedBarItem({
 }): JSX.Element {
   return (
     <div
+      data-composer-bar-item={visible ? 'visible' : 'hidden'}
       className={`flex shrink-0 items-center overflow-hidden transition-all duration-200 ease-out ${
         visible
           ? 'max-w-[120px] opacity-100 scale-100'
@@ -537,9 +542,11 @@ export function AddMenuItems({
   raceRunning,
   unfinishedRacesCount,
   goalOn,
+  goalEditable = true,
   xagentOn = false,
   xagentSummary,
   antigravitySwitch,
+  towerItem,
   onClose,
   onPickFiles,
   onExpand,
@@ -562,9 +569,12 @@ export function AddMenuItems({
   raceRunning: boolean;
   unfinishedRacesCount: number;
   goalOn: boolean;
+  goalEditable?: boolean;
   xagentOn?: boolean;
   xagentSummary?: string;
   antigravitySwitch?: React.ReactNode;
+  /** Tower 菜单承接：复用 TowerToggle 的菜单变体，不复制开塔逻辑。 */
+  towerItem?: React.ReactNode;
   onClose: () => void;
   onPickFiles: () => void;
   onExpand: () => void;
@@ -576,31 +586,35 @@ export function AddMenuItems({
   onOpenXAgent?: () => void;
 }): JSX.Element {
   const t = useT();
-  const item =
-    'flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover';
+  const item = ADD_MENU_ITEM_CLASS;
   const blockedCls = toolSupport !== 'supported' ? ' opacity-45 cursor-not-allowed' : '';
   const CurrentPermIcon = PERM_ICONS[permCurrent];
 
   return (
     <>
-      <button
-        onClick={() => {
-          onClose();
-          onPickFiles();
-        }}
-        className={item}
-      >
-        <Paperclip size={13} className="text-ink-faint" />
-        {t('addFiles')}
-      </button>
-      <AddMenuExpandItem
-        expanded={expanded}
-        className={item}
-        onClick={() => {
-          onClose();
-          onExpand();
-        }}
-      />
+      {/* files / expand 由共享菜单归属决定：可见 inline 时不在菜单重复（expand=auto 除外）。 */}
+      {collapsed.filesMenuVisible && (
+        <button
+          onClick={() => {
+            onClose();
+            onPickFiles();
+          }}
+          className={item}
+        >
+          <Paperclip size={13} className="text-ink-faint" />
+          {t('addFiles')}
+        </button>
+      )}
+      {collapsed.expandMenuVisible && (
+        <AddMenuExpandItem
+          expanded={expanded}
+          className={item}
+          onClick={() => {
+            onClose();
+            onExpand();
+          }}
+        />
+      )}
       <Tip content={blockedHint} disabled={!blockedHint}>
         <button onClick={() => onOpenControl('browser')} className={item + blockedCls}>
           <Globe size={13} className="text-ink-faint" />
@@ -675,6 +689,8 @@ export function AddMenuItems({
             </button>
           )}
 
+          {collapsed.towerCollapsedVisible && towerItem}
+
           {collapsed.raceCollapsedVisible && (
             <button
               onClick={() => {
@@ -725,7 +741,8 @@ export function AddMenuItems({
                 onClose();
                 onToggleGoal?.();
               }}
-              className={`${item} justify-between`}
+              disabled={!goalEditable}
+              className={`${item} justify-between disabled:cursor-not-allowed disabled:opacity-55`}
             >
               <span className="flex items-center gap-2">
                 <Target size={13} className={goalOn ? 'text-accent' : 'text-ink-faint'} />

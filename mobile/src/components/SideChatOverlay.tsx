@@ -1249,7 +1249,7 @@ export default function SideChatOverlay({
             className={`no-scrollbar max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 ${images.length > 0 || docs.length > 0 ? 'pt-1.5' : 'pt-3'} pb-1 text-[13px] leading-[20px] outline-none`}
             style={{ color: 'var(--ink)' }}
           />
-          {/* 控件行：与 SessionPage 主对话同构 —— 左侧相册/文件两个 32px 幽灵按钮，弹性留白，右侧模型/思考深度/上下文/语音/发送紧凑等距对齐 */}
+          {/* Sidechat 没有加号菜单：附件与语音固定内联，不消费主会话的位置偏好。 */}
           <div className="flex items-center px-2 pb-2">
             <div className="flex shrink-0 items-center gap-1">
               <button

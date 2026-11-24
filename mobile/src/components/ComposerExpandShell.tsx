@@ -15,6 +15,7 @@ export function MobileComposerExpandShell({
   expanded,
   collapsedSlotHeight,
   slotRef,
+  cardRef,
   topRails,
   aboveCard,
   footerStatus,
@@ -23,6 +24,8 @@ export function MobileComposerExpandShell({
   expanded: boolean;
   collapsedSlotHeight: number;
   slotRef: RefObject<HTMLDivElement>;
+  /** Composer 卡片 DOM：供移动端布局 hook 观察真实宽度。 */
+  cardRef?: RefObject<HTMLDivElement>;
   topRails: ReactNode;
   aboveCard: ReactNode;
   footerStatus: ReactNode;
@@ -69,6 +72,7 @@ export function MobileComposerExpandShell({
       >
         {aboveCard}
         <div
+          ref={cardRef}
           data-composer-card=""
           className={`relative rounded-modal shadow-[0_2px_12px_rgba(0,0,0,0.04)] ${
             floating ? 'flex min-h-0 flex-1 flex-col' : ''
@@ -150,13 +154,17 @@ export function MobileComposerBarExpandButton({
   isOverThreeLines,
   expanded,
   onToggle,
+  visible,
 }: {
   isOverThreeLines: boolean;
   expanded: boolean;
   onToggle: () => void;
+  /** 显隐覆盖：缺省保持旧行为（长文或已展开时显示）；由布局 hook 决定时传结果。 */
+  visible?: boolean;
 }): JSX.Element | null {
   const t = useT();
-  if (!isOverThreeLines && !expanded) return null;
+  const shown = visible ?? (isOverThreeLines || expanded);
+  if (!shown) return null;
   return (
     <button
       type="button"

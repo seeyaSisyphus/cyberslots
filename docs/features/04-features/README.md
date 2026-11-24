@@ -5,7 +5,7 @@
 | 4.1 会话与侧栏（含外部台账变更主进程→渲染层实时同步通道） | [04-01-session-sidebar.md](04-01-session-sidebar.md) |
 | 4.2 新会话页 | [04-02-new-session.md](04-02-new-session.md) |
 | 4.3 对话流（本地文件链接三键分流 · HTML 文件沙箱预览） | [04-03-conversation.md](04-03-conversation.md) |
-| 4.4 Composer（输入区） | [04-04-composer.md](04-04-composer.md) |
+| 4.4 Composer（输入区 · 双端功能按钮位置按设备×引擎自定义 + 长文展开三态 + 共享宽度退避） | [04-04-composer.md](04-04-composer.md) |
 | 4.5 发送队列与 steer | [04-05-send-queue-steer.md](04-05-send-queue-steer.md) |
 | 4.6 执行心跳（网络中断可观察 · 本轮实时计时 · store 跳变盖章 · 重启续聊计时器残影修复） | [04-06-exec-heartbeat.md](04-06-exec-heartbeat.md) |
 | 4.7 右侧图标 rail + RightDock 统一 tab 面板 | [04-07-dock-panels.md](04-07-dock-panels.md) |

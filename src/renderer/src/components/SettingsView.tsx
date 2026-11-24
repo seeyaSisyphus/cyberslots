@@ -1,5 +1,5 @@
 /**
- * SettingsView — full-page settings with a category rail (通用 / 权限 / 存储 /
+ * SettingsView — full-page settings with a category rail (通用 / 输入框 / 权限 / 存储 /
  * 引擎 / 工具 / 赛马 / 通知 / 快捷键 / 关于). 全页实时保存：无草稿/保存钮，每个控件改动
  * 直接按字段 patch 写回 settings。模型页是 CLI 配置的只读快照
  * （~/.kimi-code、~/.codex）— 本程序
@@ -7,11 +7,12 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, Bell, Bot, Box, ChevronRight, CircleAlert, Coins, Database, FileLock2, FileText, GitBranch, Globe, Info, Keyboard, Monitor, Plug, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Wand2, X } from 'lucide-react';
+import { ArrowLeft, Bell, Bot, Box, ChevronRight, CircleAlert, Coins, Database, FileLock2, FileText, GitBranch, Globe, Info, Keyboard, Monitor, Plug, RefreshCw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, TextCursorInput, Wand2, X } from 'lucide-react';
 import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 import type { AppSettings, ContextMenuStatus, EngineConfigsSnapshot, EngineId, NotificationSettings, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
+import type { SettingsWritePatch } from '@shared/remote';
 import { engineManifest, engineSystemPromptInjection, type EngineModelCatalogSource, type SystemPromptInjectionKind } from '@shared/engines';
 import { engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
@@ -22,7 +23,7 @@ import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { engineHintKey, useLang, useT, type MsgKey } from '../i18n';
 import { ENGINE_LABELS, EngineIcon, useEngineOrder } from './EngineIcon';
 import { RaceHorse } from './RaceHorse';
-import { BrandHero, BrandMark, BrandSpinner } from './brand';
+import { BrandHero, BrandSpinner } from './brand';
 import { effortLabel } from '@shared/format';
 import { DEFAULT_DEVICE_MONITOR_CONFIG, DEVICE_THRESHOLD_MIN_PERCENT, DEVICE_THRESHOLD_MAX_PERCENT, DEVICE_DURATION_MIN_SEC, DEVICE_DURATION_MAX_SEC } from '@shared/deviceMetrics';
 import { useEngineCatalogs } from '../hooks/useEngineCatalogs';
@@ -31,6 +32,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { McpServersSection, SkillsSection } from './SettingsExtensions';
 import { XAgentSection } from './SettingsXAgent';
+import { SettingsComposer } from './SettingsComposer';
 import { WorktreeManager } from './WorktreeManager';
 import { SubagentRolesCard, KimiSubagentCard } from './SettingsSubagents';
 import { subagentCapability, type SubagentCapabilityLevel } from '@shared/subagentCapabilities';
@@ -49,13 +51,14 @@ import { engineCliReadingFromSnapshot } from '@shared/engineCliReadings';
 import { ENGINE_CONFIG_CARDS, ENGINE_DEFAULTS_HINTS, useEngineCatalogReload } from './SettingsPi';
 import { type PaneProps, Section, Segmented } from './SettingsPrimitives';
 import { PricingPane } from './SettingsPricingPane';
+import { AboutPane } from './SettingsAboutPane';
 import { DataDirCard, StorageUsageCard, FsGuardSection } from './SettingsStorageCards';
 import { CodexConfigCard, KimiConfigCard, OpencodeConfigCard, OmpConfigCard, ClaudeConfigCard, DshConfigCard, CompatAuditCard, LogsCard } from './SettingsEngineCards';
 
-type MainCategory = 'general' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
+type MainCategory = 'general' | 'composer' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
-type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-voice' | 'tool-documents' | 'tool-mcp' | 'tool-xagent' | 'tool-skills' | 'tool-worktree' | 'tool-title' | 'tool-remote';
+type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-voice' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-xagent' | 'tool-worktree' | 'tool-title' | 'tool-remote';
 
 /** 导航分类：固定页 + 引擎分组（总览页 'engines' + 主进程每引擎一个子页，按 engineOrder 列出）
  *  + 工具分组（总览页 'tools' + 每工具一个子页）。 */
@@ -63,7 +66,9 @@ type Category = MainCategory | 'engines' | 'tools' | EngineId | ToolId;
 
 const CATEGORIES: Array<{ id: MainCategory; key: MsgKey; icon: React.ReactNode }> = [
   { id: 'general', key: 'settingsGeneral', icon: <Settings2 size={15} /> },
-  // 权限（默认权限模式 / 工作区信任 / 敏感目录权限）独立成页 — 排在通用之后、引擎分组之前。
+  // 输入框（Composer 动作位置）— 排在通用之后、权限之前。
+  { id: 'composer', key: 'settingsComposer', icon: <TextCursorInput size={15} /> },
+  // 权限（默认权限模式 / 工作区信任 / 敏感目录权限）独立成页 — 排在输入框之后、引擎分组之前。
   { id: 'permissions', key: 'settingsPermissions', icon: <ShieldCheck size={15} /> },
   { id: 'race', key: 'settingsRace', icon: <RaceHorse size={16} /> },
   { id: 'notifications', key: 'settingsNotifications', icon: <Bell size={15} /> },
@@ -82,8 +87,8 @@ const TOOL_CATEGORIES: Array<{ id: ToolId; key: MsgKey; icon: React.ReactNode; h
   { id: 'tool-voice', key: 'settingsToolVoice', icon: <Mic size={15} />, hintKey: 'settingsToolVoiceHint' },
   { id: 'tool-documents', key: 'settingsToolDocuments', icon: <FileText size={15} />, hintKey: 'settingsToolDocumentsHint' },
   { id: 'tool-mcp', key: 'settingsToolMcp', icon: <Plug size={15} />, hintKey: 'settingsToolMcpHint' },
-  { id: 'tool-xagent', key: 'settingsToolXAgent', icon: <Bot size={15} />, hintKey: 'settingsToolXAgentHint' },
   { id: 'tool-skills', key: 'settingsToolSkills', icon: <Wand2 size={15} />, hintKey: 'settingsToolSkillsHint' },
+  { id: 'tool-xagent', key: 'settingsToolXAgent', icon: <Bot size={15} />, hintKey: 'settingsToolXAgentHint' },
   { id: 'tool-worktree', key: 'settingsToolWorktree', icon: <GitBranch size={15} />, hintKey: 'settingsToolWorktreeHint' },
   { id: 'tool-title', key: 'settingsToolTitle', icon: <Sparkles size={15} />, hintKey: 'settingsToolTitleHint' },
   { id: 'tool-remote', key: 'settingsToolRemote', icon: <Smartphone size={15} />, hintKey: 'settingsToolRemoteHint' },
@@ -109,6 +114,18 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'errorRetryHint', 'codeCollapseThresholdHint', 'htmlPreviewEnabledHint', 'htmlPreviewExternalResourcesHint',
     'settingsPanelWidthHint', 'settingsTreeMiniWidthHint', 'settingsZoomHint',
   ],
+  composer: [
+    'settingsComposer', 'settingsComposerHint',
+    'composerSettingsSectionTarget', 'composerSettingsDevice', 'composerSettingsDeviceHint',
+    'composerSettingsDesktop', 'composerSettingsMobile', 'composerSettingsEngine', 'composerSettingsEngineHint',
+    'composerSettingsActions', 'composerSettingsCopyFrom', 'composerSettingsResetEngine',
+    'composerSettingsSectionActions', 'composerSettingsSectionMobile',
+    'composerSettingsPositionInline', 'composerSettingsPositionMenu', 'composerSettingsPositionAuto',
+    'composerSettingsConditional', 'composerSettingsMobileShortcuts', 'composerSettingsMobileShortcutsHint',
+    'composerSettingsActionSwarm', 'composerSettingsActionTower', 'composerSettingsActionFiles',
+    'composerSettingsActionPhotos', 'composerSettingsActionExpand',
+    'modePlan', 'permission', 'goal', 'settingsRace', 'xagentTitle', 'settingsToolVoice',
+  ],
   permissions: [
     'defaultPlanMode', 'defaultPlanModeHint', 'defaultPermMode', 'defaultPermModeHint',
     'workspaceTrustSection', 'fsGuardSection',
@@ -118,7 +135,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'fsGuardEffectDeny', 'fsGuardEffectApprove', 'fsGuardAddRule',
   ],
   race: [
-    'raceLineup', 'raceRoleDefaults', 'raceEnableCDefault', 'raceEnableCHint',
+    'raceRoleDefaults', 'raceEnableCDefault', 'raceEnableCHint', 'racePreJudgeLabel',
     'racePreJudgeDefaultMode', 'racePreJudgeDefaultModeHint', 'raceDesignateStrategyLabel',
     'raceFollowEngineDefault', 'raceEffortDefaultMax', 'racePaneHint',
   ],
@@ -148,7 +165,18 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'pricingInvalid', 'pricingTimezoneBeijing', 'pricingTimezoneUtc',
     'pricingAutoGroup', 'pricingAutoGroupHint',
   ],
-  about: ['settingsAbout', 'aboutText', 'onboardingReplay'],
+  about: [
+    'settingsAbout', 'aboutTitle', 'aboutText', 'onboardingReplay',
+    'aboutEnginesTitle', 'aboutEnginesHint', 'aboutCapabilitiesTitle',
+    'aboutCapMultiEngineTitle', 'aboutCapMultiEngineDesc',
+    'aboutCapRaceTitle', 'aboutCapRaceDesc',
+    'aboutCapRemoteTitle', 'aboutCapRemoteDesc',
+    'aboutCapBrowserDesktopTitle', 'aboutCapBrowserDesktopDesc',
+    'aboutCapGitWorktreeTitle', 'aboutCapGitWorktreeDesc',
+    'aboutCapWorkspaceToolsTitle', 'aboutCapWorkspaceToolsDesc',
+    'aboutInfoTitle', 'aboutVersion', 'aboutBuildTime', 'aboutRuntime',
+    'aboutPlatform', 'aboutLicense', 'aboutAuthor', 'aboutRepository', 'aboutCopyInfo',
+  ],
   engines: ['settingsEngines', 'supportedEngines', 'engineOrder', 'enginesOverviewHint', 'engineOrderDrag', 'cliSectionTitle', 'cliCheckUpdates', 'cliUpdate', 'cliCheckAndUpdate', 'cliStateOutdated', 'cliStateDelegated', 'cliDialogUpdater', 'cliDialogSelfUpdater', 'cliDialogLatestByUpdater', 'cliSectionHint'],
   tools: ['settingsTools', 'toolSections', 'toolOverviewHint'],
   'tool-browser': [
@@ -173,13 +201,13 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'mcpSection', 'mcpManagerLabel', 'mcpAddBtn', 'mcpImportCodex', 'mcpImportClaude',
     'mcpJsonBtn', 'mcpTest', 'mcpEngines', 'mcpTools',
   ],
-  'tool-xagent': [
-    'xagentSectionTitle', 'xagentSectionHint', 'xagentEnabledLabel', 'xagentReturnModeLabel',
-    'xagentTaskTimeoutLabel', 'xagentWaitTimeoutLabel', 'xagentEngineMatrixTitle',
-  ],
   'tool-skills': [
     'skillSection', 'skillManagerLabel', 'skillManagedList', 'skillTargetGeneric',
     'skillReproject', 'skillInstallBtn', 'skillEmpty',
+  ],
+  'tool-xagent': [
+    'xagentSectionTitle', 'xagentSectionHint', 'xagentEnabledLabel', 'xagentReturnModeLabel',
+    'xagentTaskTimeoutLabel', 'xagentWaitTimeoutLabel', 'xagentEngineMatrixTitle',
   ],
   'tool-title': ['titleGen', 'titleGenProgram', 'titleGenAi', 'titleGenBaseUrl', 'titleGenApiKey', 'titleGenModel'],
   'tool-worktree': ['worktreePromptCommitLabel', 'worktreePromptConflictLabel', 'worktreePromptReset', 'wtManageSection', 'wtManageBranchesSection'],
@@ -390,7 +418,7 @@ export default function SettingsView(): JSX.Element | null {
   const close = (): void => useChatStore.setState({ settingsOpen: false });
   // 全页实时保存：单一数据源（store settings）+ 按字段 patch 写回，
   // 无草稿快照（旧快照整体回写会冲掉其他面板的即时改动）。
-  const commit = (patch: Partial<AppSettings>): void => void saveSettings(patch);
+  const commit = (patch: SettingsWritePatch): void => void saveSettings(patch);
 
   /** 滚动实时记账（soft keep-alive）：必须在 onScroll 里存，不能在 effect 里存
    *  —— effect 执行时 DOM 可能已卸载/换成别的分类，读到的是垃圾值（同 ChatView）。
@@ -443,8 +471,9 @@ export default function SettingsView(): JSX.Element | null {
     if (categoryLabel(c).toLocaleLowerCase().includes(query)) return true;
     return categorySearchTerms(c).some((key) => t(key).toLocaleLowerCase().includes(query));
   };
-  const fixedTop = CATEGORIES.slice(0, 2).filter((c) => categoryVisible(c.id));
-  const fixedBottom = CATEGORIES.slice(2).filter((c) => categoryVisible(c.id));
+  // 前三个固定页（通用 / 输入框 / 权限）置于导航顶部，其余固定页排到引擎与工具分组之后。
+  const fixedTop = CATEGORIES.slice(0, 3).filter((c) => categoryVisible(c.id));
+  const fixedBottom = CATEGORIES.slice(3).filter((c) => categoryVisible(c.id));
   const engineMatches = engineOrder.filter((id) => categoryVisible(id));
   const toolMatches = TOOL_CATEGORIES.filter((c) => categoryVisible(c.id));
   const enginesGroupVisible = categoryVisible('engines') || engineMatches.length > 0;
@@ -618,6 +647,7 @@ export default function SettingsView(): JSX.Element | null {
             <h1 data-settings-title className="mb-6 text-xl font-semibold leading-7">{categoryLabel(category)}</h1>
             <div ref={settingsPaneRef}>
             {category === 'general' && <GeneralPane settings={settings} commit={commit} />}
+            {category === 'composer' && <SettingsComposer settings={settings} commit={commit} />}
             {category === 'permissions' && <PermissionsPane settings={settings} commit={commit} />}
             {category === 'storage' && <StoragePane settings={settings} commit={commit} />}
             {category === 'pricing' && <PricingPane settings={settings} commit={commit} />}
@@ -1174,10 +1204,10 @@ function ToolPane({ tool, settings, commit, searchQuery }: { tool: ToolId; searc
       return <DocumentsSection settings={settings} commit={commit} />;
     case 'tool-mcp':
       return <McpServersSection settings={settings} commit={commit} />;
-    case 'tool-xagent':
-      return <XAgentSection settings={settings} commit={commit} />;
     case 'tool-skills':
       return <SkillsSection settings={settings} commit={commit} />;
+    case 'tool-xagent':
+      return <XAgentSection settings={settings} commit={commit} />;
     case 'tool-title':
       return <TitleGenSection settings={settings} commit={commit} />;
     case 'tool-worktree':
@@ -1818,39 +1848,7 @@ function NotificationsPane({ settings, commit }: PaneProps): JSX.Element {
 }
 
 // ---------------------------------------------------------------- about
-
-function AboutPane(): JSX.Element {
-  const t = useT();
-  return (
-    <div className="space-y-2 text-ui text-ink-soft">
-      {/* 品牌展示位：完整拉霸仪式动效 */}
-      <BrandHero size={72} />
-      <div className="flex items-center gap-2 text-lg font-semibold text-ink">
-        <BrandMark size={22} className="text-accent" />
-        {t('appName')} · CyberSlots
-      </div>
-      <div>{t('aboutText')}</div>
-      <div className="font-mono text-[11.5px] text-ink-faint">v0.1.0</div>
-      {/* 重看新手引导（04-48）：重开欢迎层并强刷引擎探测（force 绕过 TTL 缓存）。
-          不预清 onboardingCompleted —— 关闭欢迎层时幂等重写已完成标记。 */}
-      <div className="pt-2">
-        <button
-          onClick={() => {
-            void useChatStore
-              .getState()
-              .refreshEngineConfigs(true)
-              .catch(() => undefined);
-            useChatStore.setState({ settingsOpen: false, onboardingOpen: true });
-          }}
-          className="flex items-center gap-1.5 rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-        >
-          <RotateCcw size={13} />
-          {t('onboardingReplay')}
-        </button>
-      </div>
-    </div>
-  );
-}
+// 独立组件见 ./SettingsAboutPane.tsx
 
 // ------------------------------------------------------------- shortcuts
 

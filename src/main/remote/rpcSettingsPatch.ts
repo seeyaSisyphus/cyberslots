@@ -8,6 +8,7 @@ import { sanitizeRemoteSttPatch } from './sttPatch';
 import { sanitizeXAgentPublicPatch } from './xagentRpc';
 import { sanitizeDeviceThresholds } from '@shared/deviceMetrics';
 import type { SettingsWritePatch } from '@shared/remote';
+import { sanitizeComposerLayoutPatch } from '@shared/composerLayout';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
 import { mergeRaceSettingsPatch } from '@shared/raceSettings';
 import { sanitizeKimiSubagentModel } from '../config/settings';
@@ -157,6 +158,16 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
     if (typeof p.htmlPreviewExternalResources === 'boolean') {
       patch.htmlPreviewExternalResources = p.htmlPreviewExternalResources;
     }
+  }
+  if (p.composerLayout !== undefined) {
+    if (!p.composerLayout || typeof p.composerLayout !== 'object' || Array.isArray(p.composerLayout)) return null;
+    const cleaned = sanitizeComposerLayoutPatch(p.composerLayout);
+    patch.composerLayout = {
+      ...(cleaned.mobile ? { mobile: cleaned.mobile } : {}),
+      ...(cleaned.mobileActiveShortcuts !== undefined
+        ? { mobileActiveShortcuts: cleaned.mobileActiveShortcuts }
+        : {}),
+    };
   }
   if (p.errorRetry !== undefined) {
     if (p.errorRetry && typeof p.errorRetry === 'object' && !Array.isArray(p.errorRetry)) {

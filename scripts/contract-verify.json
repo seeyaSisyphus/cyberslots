@@ -1526,8 +1526,9 @@
     "521": {
       "kind": "invariant",
       "verify": [
-        "test/conformance/publicPipeline.kimi.test.ts",
-        "src/main/engine/lifecycle/questionRegistry.test.ts"
+        "src/main/engine/lifecycle/questionFlowController.test.ts",
+        "src/main/engine/ir/questionKernel.model.test.ts",
+        "src/main/engine/ir/questionShadowParity.test.ts"
       ],
       "owner": [
         "src/main/engine/lifecycle/questionRegistry.ts",
@@ -2952,6 +2953,19 @@
       "owner": [
         "src/shared/remoteSetupPrompt.ts",
         "src/renderer/src/components/SettingsRemotePromptTip.tsx"
+      ]
+    },
+    "659": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/composerLayout.test.ts",
+        "src/renderer/src/components/Composer.layout.test.tsx",
+        "mobile/src/pages/session/SessionComposerFooter.layout.test.tsx"
+      ],
+      "owner": [
+        "src/shared/composerLayout.ts",
+        "src/renderer/src/components/composerBarLayout.ts",
+        "mobile/src/pages/session/useSessionComposerLayout.ts"
       ]
     }
   }

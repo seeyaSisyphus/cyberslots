@@ -5,7 +5,7 @@ import { ArrowDown, ArrowUp, ChevronRight, RotateCw } from 'lucide-react';
 import { useAutoUpdate } from '../hooks/useAutoUpdate';
 import { useScrollRestore } from '../hooks/useScrollRestore';
 
-import { two } from '@shared/dates';
+import { formatBuildTime } from '@shared/dates';
 import {
   BUILTIN_SUBAGENT_ROLES,
   builtinAgentSwitchKey,
@@ -60,32 +60,23 @@ import { useT, useLocale, type MobileLocale, type MobileMsgKey } from '../i18n';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 // 黑名单增量的合并真源：与主进程 `sanitizeRemotePublicPatch` 用的是**同一份**实现 ——
 // 本地乐观投影与服务端必须同口径，否则界面当场与权威值分叉。
+import { mergeComposerLayout, type ComposerLayout } from '@shared/composerLayout';
 import { mergeHiddenModelsDelta, type HiddenModelsDelta } from '@shared/remote';
 import type { EngineId, EngineInfo, PublicSettings, PublicSettingsPatch, PublicSTTSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
 import { useHaptic, haptics } from '../hooks/useHaptic';
 import { copyText } from '../services/clipboard';
+import { ComposerLayoutSettings } from '../components/settings/ComposerLayoutSettings';
+import { readMobileComposerLayout } from './session/useSessionComposerLayout';
 
 function encodeBase64Url(json: string): string {
   return btoa(unescape(encodeURIComponent(json))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-}
-function formatBuildTime(raw: string): string {
-  if (!raw) return '';
-  const d = new Date(raw);
-  if (isNaN(d.getTime())) return raw;
-  const y = d.getFullYear();
-  const m = two(d.getMonth() + 1);
-  const date = two(d.getDate());
-  const h = two(d.getHours());
-  const min = two(d.getMinutes());
-  const s = two(d.getSeconds());
-  return `${y}-${m}-${date} ${h}:${min}:${s}`;
 }
 
 
 /** 引擎显示名 —— 直接用 `@shared/types` 的单一真源 `engineDisplayLabel`：
  *  别名安全（宿主仍旧版时 `omp-rpc` 也显示为「Oh My Pi」），未知 id 原样返回。 */
 
-type Category = 'general' | 'permissions' | 'context' | 'engines' | 'race' | 'notifications' | 'tools' | 'info';
+type Category = 'general' | 'composer' | 'permissions' | 'context' | 'engines' | 'race' | 'notifications' | 'tools' | 'info';
 
 /** 引擎目录 RPC 显式超时：桌面侧要探 opencode/dsh 目录并 spawn `omp models --json`，
  *  实测 4–46s，吃默认 20s 会被砍掉（同 RPC 的 CronSheet/RaceFireSheet 都写了 30s）。 */
@@ -116,6 +107,7 @@ export function resetSettingsBrowseStateForTest(): void {
 
 const CATEGORIES: CategoryItem[] = [
   { id: 'general', key: 'catGeneral' },
+  { id: 'composer', key: 'catComposer' },
   { id: 'permissions', key: 'catPermissions' },
   { id: 'context', key: 'catContext' },
   { id: 'engines', key: 'catEngines' },
@@ -136,7 +128,7 @@ export function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSett
   // 它们原样挂进本地 settings（`{opencodeHiddenModelsDelta: {...}}`），既污染本地快照，
   // 又让下游 `settings.opencodeHiddenModels` 的语义变得可疑 —— 服务端同样要剥离
   //（`resolveHiddenModelsDeltaPatch`），两端同口径。
-  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, piHiddenModelsDelta, race: racePatch, xagent: xagentPatch, ...plain } = patch;
+  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, piHiddenModelsDelta, race: racePatch, xagent: xagentPatch, composerLayout: composerLayoutPatch, ...plain } = patch;
   void opencodeHiddenModelsDelta;
   void ompHiddenModelsDelta;
   void piHiddenModelsDelta;
@@ -180,6 +172,12 @@ export function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSett
   const piHiddenModels = patch.piHiddenModelsDelta
     ? mergeHiddenModelsDelta(prev.piHiddenModels, patch.piHiddenModelsDelta)
     : prev.piHiddenModels;
+  // composerLayout 是「设备 × 引擎 × 动作」稀疏档案：必须用共享 merge 做增量，
+  // 顶层 spread 会把另外几台设备/引擎刚调好的位置整段覆盖。
+  const composerLayout: ComposerLayout | undefined =
+    composerLayoutPatch !== undefined
+      ? mergeComposerLayout(readMobileComposerLayout(prev), composerLayoutPatch)
+      : readMobileComposerLayout(prev);
   const stt: PublicSTTSettings | undefined = patch.stt
     ? {
         enabled: patch.stt.enabled ?? prev.stt?.enabled ?? false,
@@ -271,6 +269,7 @@ export function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSett
     opencodeHiddenModels,
     ompHiddenModels,
     piHiddenModels,
+    ...(composerLayout !== undefined ? { composerLayout } : {}),
   };
 }
 
@@ -894,6 +893,10 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
               </SettingGroup>
             </Section>
           </>
+        )}
+
+        {category === 'composer' && (
+          <ComposerLayoutSettings settings={settings} commit={commit} engines={engineOrder} />
         )}
 
         {category === 'permissions' && (
