@@ -3189,6 +3189,16 @@
         "mobile/src/pages/RacePage.tsx",
         "src/shared-ui/components/PlanetOrbit.tsx"
       ]
+    },
+    "679": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/race/RaceOrchestrator.preJudge.test.ts"
+      ],
+      "owner": [
+        "src/main/race/RaceOrchestrator.ts",
+        "src/main/race/RoleTurnRunner.ts"
+      ]
     }
   }
 }

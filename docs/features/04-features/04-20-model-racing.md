@@ -1036,4 +1036,32 @@
 
 **行为口诀**：**「初审也是角色 —— 能开就能调，调完立刻按新配置重跑；进度线只认电路下标，圆片和星芒不许同层」**。
 
+## 赛马 AI 初审执行错用裁判配置收口 + 编排层配置 / 派发日志补链（2026-11-25 追加，契约 679）
+
+**用户诉求**：用户附 KAP 报错截图问「**这赛马我配置的 kimi，思考深度 max，为何报错传了 xhigh**」（`Thinking effort "xhigh" is not supported by model "kimi/k3.1-pro". Supported efforts: off, low, high, max. (code 40001)`）。追问日志后追加两问：「为何没有 log？日志有遗漏？」
+
+**取证链**：
+- 持久化配置（`races.json`）：`roles.preJudge = kimi · kimi/k3.1-pro · max`，`roles.judge = antigravity · gemini-4-neon · xhigh`。
+- 会话层日志：初审会话 `session created … modelId: "kimi/k3.1-pro", effort: "max"`（建会话按用户配置，正确）。
+- 实际派发：三次 `prompt dispatched … effort: "xhigh"`，紧随三条 KAP `40001`（发题已错档）；赛马层只落了一条泛化 `pre-judge unavailable, falling back to manual`。
+- 代码：`runPreJudge()` 取 `const cfg = g.roles.judge` 发题，而 `ensurePreJudgeSession()` 取 `g.roles.preJudge ?? g.roles.judge` 建会话。
+
+**判据：功能设计遗漏 / 两处配置解析不一致（非纯代码 bug）** —— 同一角色（AI 初审）在「建会话」与「发题」两个入口各取一份配置源，只要初审与裁判的引擎 / 模型 / 思考档不同，就必然「会话按 A 建、回合按 B 发」：会话层与持久化配置都显示正确值，**错在编排层没有任何一处能看出来**。契约 94 / 350 只规定了「角色配置由编排器持有、保存即重跑」，没规定「同一角色必须共用同一份配置解析」；日志侧的问题是同一件事的第二面 —— 创建 / 配置解析 / 实际派发三层只有会话层有记录，编排层没留任何摘要，所以单看赛马日志无法回答「这次初审按谁、按哪档跑」。
+
+**落地**：
+- **配置单一真源（`src/main/race/RaceOrchestrator.ts`）** —— 新增私有 `preJudgeConfig(g)`：`configRole = g.roles.preJudge ? 'preJudge' : 'judge'`（旧场次无 `roles.preJudge` 回落裁判），缺配置抛「裁判角色未配置」；`runPreJudge()` 与 `ensurePreJudgeSession()` 一律经它取 `cfg`，删掉两处各自的内联取法。
+- **日志补链（同文件 + `src/main/race/RoleTurnRunner.ts`）** ——
+  - `race created` 增逐角色 `efforts`（未设档记 `engine-current`），与会话层 `session created` 对账即可发现「建会话 max / 发题 xhigh」；
+  - 新增 `pre-judge config resolved`：`raceId` / `role` / `configRole` / `sessionId` / `engine` / `modelId` / `effort` —— 直接回答「这次初审按谁、按哪档跑」；
+  - `pre-judge unavailable, falling back to manual` 增 `role` + `sessionId`，可与会话 / 引擎层详细错误关联；
+  - `RoleTurnRunner` 在每次派发前新增 `role turn dispatched`（`raceId` / `role` / `sessionId` / `engine` / `modelId` / `effort` / `attemptId` / `commandId`），覆盖规划 / 反驳 / 初审 / 裁判 / 执行 / 审计全部角色，把「编排层选了什么」与「会话层实际发了什么」串成一条链。
+  - 口径：三层日志只记角色 / 引擎 / 模型 / 档位 / 会话与回合 ID 等摘要，**不记提示词正文**（`docs/logging.md`）；运行日志真实目录是 `userData/logs/`（仓库内 `logs/` 不是桌面端写入目录）。
+- **回归锚点（`src/main/race/RaceOrchestrator.preJudge.test.ts`）** —— 四例：①初审专属配置与裁判不同档（`kimi·max` vs `antigravity·xhigh`）时，`spawn` 与 `prompt` 的引擎 / 模型 / 档位均为初审配置，且 `pre-judge config resolved`（`configRole: 'preJudge'`、`effort: 'max'`）与 `role turn dispatched`（`role: 'preJudge'`、`effort: 'max'`）两条日志字段齐备；②删掉 `roles.preJudge` 后建会话与发题一致回落裁判（`xhigh`、`configRole: 'judge'`）；③`create()` 的 `race created` 带 `efforts`（`judge: 'xhigh'` / `preJudge: 'max'` / `builder: 'max'`）；④`cancelled` 收场时降级日志带 `role: 'preJudge'` + `sessionId`。
+
+**验证**：定向 `npx vitest run src/main/race/RaceOrchestrator.preJudge.test.ts src/main/race/RoleTurnRunner.test.ts src/main/race/RaceOrchestrator.rerunJudge.test.ts` → **3 文件 / 13 例全绿**；可失败性自检（契约 203）：把 `preJudgeConfig` 临时改回取 `roles.judge`，第①例立即转红（`engine` 实收 `antigravity` / `modelId` 实收 `gemini-4-neon`），恢复后转绿；`npm run typecheck` 四段（node / web / mobile / tests）与全链门禁通过，改动文件 `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。
+
+**待用户实测**：重启桌面端加载新代码后，在原赛马点「重试当前阶段」——①初审应按 Kimi `k3.1-pro · max` 跑，不再出现 `xhigh` 的 40001；②主日志依次出现 `pre-judge config resolved`（`configRole: "preJudge"`、`effort: "max"`）与 `role turn dispatched`（`role: "preJudge"`、`effort: "max"`）；③若把初审改配成与裁判同引擎，日志里 `configRole` 应变为 `judge` 且两处档位一致。
+
+**行为口诀**：**「同一个角色只认一份配置 —— 建会话按谁、发题就按谁；日志要能从『建了什么』一路查到『发了什么』」**。
+
 > [← 返回总览](../index.md)
