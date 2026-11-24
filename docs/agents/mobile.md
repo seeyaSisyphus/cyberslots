@@ -188,3 +188,5 @@
 630. **移动端后台任务行条子代理行不复读实时执行过程契约（强制）**：输入框上方 `BackgroundRailPill` 展开项第二行的 `progressText` 只对非子代理任务渲染，`kind === 'subagent'` 的行一律不外露 `thinking` / `tool:xxx` 等实时执行过程 —— 子代理的实时过程只在正文子代理任务卡与过程流呈现，行条只报类别、标题与耗时，杜绝信息重复与输入框上方持续跳字。数据层 `progressText` 照旧上行（桌面 `BackgroundRail` 详情与正文卡继续消费），严禁因「行条看不到进度」回改投影，或给子代理行补回第二行。回归锚点：`mobile/src/components/BackgroundRailPill.test.tsx`。
 
 647. **移动端抽屉 / 大窗顶栏标题与动作分层契约（强制）**：移动端抽屉与大窗的顶栏（如子代理过程大窗 `SubagentTranscriptSheet`）必须把元信息与右侧动作簇（停止 / 关闭）排在**同一行**，长标题与身份名（实例名 / 子代理名）下沉为**独占全宽**的下一行（`break-words [overflow-wrap:anywhere]`），严禁左列堆「元信息 + 标题 + 身份名」再用 `items-start` 把动作簇顶对齐 —— 标题一折行，动作列下方就会出现与标题等高的空白竖条（与契约 39 同源）。行为面（按钮门控 / 命中尺寸 / 调用链）不因排版分层而改变。回归锚点：`mobile/src/components/SubagentTranscript.test.tsx`（顶栏两层排版：元信息与停止 / ✕ 同排、标题独占全宽）。
+
+680. **移动端多段披露提示的整列换行契约（强制）**：移动端单条提示由主文案 + 附属披露组成时（如赛马执行过程抽屉顶部的交接回执 + 裁剪说明），各段必须收进同一个 `min-w-0` 文本列内以 `block` 上下排列，严禁各自作为横向 `flex` 子项并列 —— 两个长文本会各自收缩换行，窄抽屉里就排成左右两列；行首图标必须随外层 `items-start` 并用 `mt-1` 对齐首行，严禁 `items-center`（多行时图标悬在整块中部）。回归锚点：`mobile/src/components/RaceLaneSheet.test.tsx`。

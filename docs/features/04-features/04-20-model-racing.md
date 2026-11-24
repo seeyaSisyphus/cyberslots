@@ -1064,4 +1064,22 @@
 
 **行为口诀**：**「同一个角色只认一份配置 —— 建会话按谁、发题就按谁；日志要能从『建了什么』一路查到『发了什么』」**。
 
+## 手机端赛马交接回执多段披露整列换行（2026-11-25 追加，契约 680）
+
+**用户诉求**：用户附手机端赛马执行过程抽屉顶部截图问「**顶部那行交接情况的小字，为何 agy 引擎和 kimi 引擎文字不一样？换行排列有点问题吧？**」。
+
+**判据：一段文案差异属既有设计（不改）+ 一条折行布局属功能设计遗漏** ——
+- **① 文案不同 = 窗口预算的真实披露**：回执主文案恒为「已注入筛选后的对话上下文 · N 轮（原生交接 / 文本重放）」，只在 `RaceHandoverReceipt` 命中 `truncated` / `droppedTurns > 0` / `droppedToolOutputs > 0` 时追加「交接按窗口预算有精简（含工具输出裁剪）」。agy 既无原生 codec（走文本重放），`MODEL_CONTEXT_WINDOW_RESOLVERS['antigravity-probe']` 又恒返回 `undefined`（目录不声明窗口，按「不猜值」口径不回推），`handoverSeedBudget(undefined)` 落到 `SEED_MAX_CHARS`（4 万字符）地板，本场历史超预算即被裁；kimi 的窗口读自 `~/.kimi-code/config.toml` 的 `max_context_size`，预算数倍于地板，本场未命中裁剪判据。差异是两台引擎**窗口解析结果**的如实披露，属既定「算不出窗口就保守、裁了就写清楚」口径，本次不动预算。
+- **② 换行错列 = 功能设计遗漏**：手机端 `RaceLaneSheet` 把图标、主文案、裁剪提示平铺成三个横向 `flex` 兄弟节点，外层还是 `items-center`。只有一段时（kimi）表现为单行；多出第二段时（agy）两个长 `<span>` 各自收缩、各自换行，窄抽屉里就排成左右两列，图标还被 `items-center` 居中到多行块中部。旧设计只规划过「一行浅色提示」一种形态，没规划「主文案 + 附属披露」在窄容器的折行。
+
+**落地（`mobile/src/components/RaceLaneSheet.tsx`）**：行容器由 `items-center` 改 `items-start`、`GitFork` 图标 `mt-1` 对齐首行；主文案与裁剪说明收进同一个 `min-w-0` 文本列（`data-testid="race-context-handover-copy"`），两段各为 `block` 上下排列（裁剪段 `data-testid="race-context-handover-trimmed"`），不再各占一个横向槽位；无裁剪时文本列只有一段、不产生空行。**不变**：回执数据与判定、文案键、图标、行内尺度（`mb-2.5` / `px-3` / `text-[11px] leading-5`），桌面 `RaceLane` 的行内 `ⓘ` 形态也不动。
+
+**回归锚点（`mobile/src/components/RaceLaneSheet.test.tsx`）**：①「完整对话脉络」例改断言结构而非纯文案 —— 外层 `items-start`、恰两个子节点、`svg` 带 `mt-1`、文本列 `min-w-0` 且内含两个 `block` 段、三段文案（主文案 / 文本重放 / 含工具输出裁剪）仍齐全；②「协议级仅排定注入」例补断言无裁剪时文本列只有 1 段、裁剪节点为 `null`。可失败性自检（契约 203）：先在旧实现上跑新断言 → 转红（`expected 'mb-2.5 flex items-center justify-cent…' to contain 'items-start'`），再改实现转绿。
+
+**验证**：`npx vitest run mobile/src/components/RaceLaneSheet.test.tsx` → **29 例全绿**；`npm run typecheck` 四段（node / web / mobile / tests）与全链静态 / 架构 / 契约门禁通过。按契约 417 **未跑全量**。
+
+**待用户实测**：更新手机端后重开同一场赛马（agy 选手）的「执行过程」抽屉 —— 顶部提示应为图标对齐首行、两段文字居中整列换行（不再左右分栏）；kimi 选手仍只显示一段主文案、不多出空行。
+
+**行为口诀**：**「同一句提示的多段披露住在同一个文本列里上下排 —— 各占一个 flex 槽位就会各自折行成两列；窗口算不出来就如实说裁了，不猜」**。
+
 > [← 返回总览](../index.md)

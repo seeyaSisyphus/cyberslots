@@ -3199,6 +3199,15 @@
         "src/main/race/RaceOrchestrator.ts",
         "src/main/race/RoleTurnRunner.ts"
       ]
+    },
+    "680": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/RaceLaneSheet.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/RaceLaneSheet.tsx"
+      ]
     }
   }
 }
