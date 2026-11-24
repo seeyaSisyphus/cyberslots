@@ -146,6 +146,81 @@ describe('isSummaryRedundantByTranscript', () => {
     // 末条是另一段不同文本 → 不抑制（即使中间那条包含摘要）
     expect(isSummaryRedundantByTranscript(mid, [t(mid), t('tool_call'), t('FINAL_OTHER', 3)])).toBe(false);
   });
+
+  it('Kimi completed 信封（agent_id…[summary] + resume_hint:）剥壳后与末气泡同文 → 抑制', () => {
+    const body = '阶段 1 已完成，未提交 git、未改 docs。\n\n## 改动文件\n- `src/a.ts` — 更新判据逻辑并补全回归测试。';
+    const kimiSummary =
+      `agent_id: agent-0\nactual_subagent_type: coder\nstatus: completed\nstop_reason: completed\n\n[summary]\n${body}\n\n` +
+      'resume_hint: Continue with Agent(resume="agent-0", prompt="..."). Use agent_id only.';
+    expect(isSummaryRedundantByTranscript(kimiSummary, [t(body)])).toBe(true);
+  });
+
+  it('Kimi 非 completed 状态信封（failed/killed 等）→ 保留，不因正文重合吞掉状态头', () => {
+    const body = 'A'.repeat(100);
+    const failedSummary = `agent_id: agent-1\nactual_subagent_type: coder\nstatus: failed\nstop_reason: cancel\n\n[summary]\n${body}`;
+    expect(isSummaryRedundantByTranscript(failedSummary, [t(body)])).toBe(false);
+  });
+
+  it('跨引擎 handback + harness 中和转义 + 缩进归一 → 抑制', () => {
+    const body = '# 审核结论\n\n<tag>正文内容与结构化检查全部通过，无阻断项，可以合入。</tag>';
+    const wrapped =
+      '[harness: subagent output matched instruction-shaped pattern(s): bypass-permissions. Control tags below are neutralized (`<` → `<\\`).]\n' +
+      '[Subagent hand-back] The text below is the final report of a subagent this session delegated to. The report follows:\n' +
+      '  # 审核结论\n\n  <\\tag>正文内容与结构化检查全部通过，无阻断项，可以合入。</tag>\n' +
+      'agentId: a40fe75892 (use SendMessage with to: \'a40fe75892\' to continue this agent)\n' +
+      '<usage>subagent_tokens: 1200\ntool_uses: 5\nduration_ms: 9000</usage>';
+    // 卡上没有结构化 stats 块时必须保留（<usage> 可能是唯一用量出处）。
+    expect(isSummaryRedundantByTranscript(wrapped, [t(body)], { statsPresent: false })).toBe(false);
+    // 卡上已有 stats 块时可安全剥离 <usage> 与 agentId 并抑制重复。
+    expect(isSummaryRedundantByTranscript(wrapped, [t(body)], { statsPresent: true })).toBe(true);
+  });
+
+  it('尾注顺序互换（<usage> 在 agentId 之前）+ statsPresent=true → 同样抑制', () => {
+    const body = 'B'.repeat(80);
+    const wrapped = `${body}\n<usage>total_tokens: 42</usage>\nagentId: sub-1 (use SendMessage to continue)`;
+    expect(isSummaryRedundantByTranscript(wrapped, [t(body)], { statsPresent: false })).toBe(false);
+    expect(isSummaryRedundantByTranscript(wrapped, [t(body)], { statsPresent: true })).toBe(true);
+  });
+
+  it('尾截断省略号（… / ...）：长核心抑制，短串不放行子串，恰好同文的短/41字结尾省略号不误杀', () => {
+    const body = 'C'.repeat(100);
+    expect(isSummaryRedundantByTranscript(`${body.slice(0, 60)}…`, [t(body)])).toBe(true);
+    expect(isSummaryRedundantByTranscript(`${body.slice(0, 60)}...`, [t(body)])).toBe(true);
+    // 剥掉 ... 后不足 40 字：不得走子串包含误杀。
+    expect(isSummaryRedundantByTranscript('Done...', [t('Done, see details above.')])).toBe(false);
+    // 恰好 41 字且与末气泡完全相同（本身就以 ... 结尾）→ 仍应判冗余。
+    const exact41 = `${'D'.repeat(38)}...`;
+    expect(isSummaryRedundantByTranscript(exact41, [t(exact41)])).toBe(true);
+  });
+
+  it('多气泡拼接 + 可见占比闸（>=80% 在末气泡才隐藏，<80% 落在折叠区则保留）', () => {
+    const head = '先查看相关文件。';
+    const tail = 'E'.repeat(100);
+    const entries = [t(head, 1), { kind: 'tool_call', text: 'read', seq: 2 }, t(tail, 3)];
+    // 绝大多数内容在末气泡（100/108 = 0.926 >= 0.8）→ 抑制
+    expect(isSummaryRedundantByTranscript(`${head}\n${tail}`, entries)).toBe(true);
+
+    // 大部分内容在工具调用前的 earlier 气泡（会被折进 Worked for）→ 保留
+    const bigHead = 'F'.repeat(120);
+    const smallTail = 'G'.repeat(20);
+    const foldedEntries = [t(bigHead, 1), { kind: 'tool_call', text: 'read', seq: 2 }, t(smallTail, 3)];
+    expect(isSummaryRedundantByTranscript(`${bigHead}\n${smallTail}`, foldedEntries)).toBe(false);
+  });
+
+  it('旧 omp tool-arg echo 剥除后与摘要同文 → 抑制', () => {
+    const body = 'H'.repeat(80);
+    const echo = JSON.stringify({ path: 'src/a.ts' });
+    expect(isSummaryRedundantByTranscript(body, [t(`${body}${echo}`)])).toBe(true);
+  });
+
+  it('非白名单错误包装与尾部超出正文的新增句 → 必须保留', () => {
+    const body = 'API Error: Request rejected (429) · You have reached your weekly usage limit.';
+    const errWrap = `Agent terminated early due to an API error: ${body}`;
+    expect(isSummaryRedundantByTranscript(errWrap, [t(body)])).toBe(false);
+
+    const longer = `${'J'.repeat(80)}，额外补全的末尾结论（转录里没有这段）。`;
+    expect(isSummaryRedundantByTranscript(longer, [t('J'.repeat(80))])).toBe(false);
+  });
 });
 
 /**
@@ -235,6 +310,13 @@ describe('shouldRenderSubagentResult 结果摘要段三处同源', () => {
   it('非回执卡：摘要与转录无关 / 无转录 → 渲染（否则结论丢失）', () => {
     expect(shouldRenderSubagentResult({ ...base, summary: '结论', entries: [t('过程正文')] })).toBe(true);
     expect(shouldRenderSubagentResult({ ...base, summary: '结论', entries: [] })).toBe(true);
+  });
+
+  it('statsPresent 透传：含 <usage> 尾注的冗余摘要只在有 stats 块时隐藏', () => {
+    const body = 'K'.repeat(80);
+    const summary = `${body}\n<usage>total_tokens: 100</usage>`;
+    expect(shouldRenderSubagentResult({ ...base, summary, entries: [t(body)], statsPresent: false })).toBe(true);
+    expect(shouldRenderSubagentResult({ ...base, summary, entries: [t(body)], statsPresent: true })).toBe(false);
   });
 });
 

@@ -1120,3 +1120,70 @@ describe('子代理任务卡 · 动效承载与极简状态机（契约 29）', 
     expect(canceledCircle!.className).not.toContain('bg-err/10');
   });
 });
+
+describe('手机端任务卡结果摘要对齐与全引擎信封去重', () => {
+  it('长结果摘要收起态按钮不在 ml-[6px] border-l-2 内；展开后正文才带强调条', async () => {
+    const big = `CARD_SUM_HEAD_${'z'.repeat(SUBAGENT_LONG_BODY_CHARS + 40)}_CARD_SUM_TAIL`;
+    const el = await render({ ...DONE, detail: big });
+    await toggleCard(el);
+    const btn = [...el.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes(String(big.length)));
+    expect(btn, '找不到结果摘要展开钮').toBeTruthy();
+    expect(btn!.closest('.border-l-2'), '收起钮不得被包进左缘强调条里').toBeNull();
+
+    await act(async () => {
+      btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const rail = el.querySelector('.ml-\\[6px\\].border-l-2.pl-3\\.5') as HTMLElement | null;
+    expect(rail).toBeTruthy();
+    expect(rail!.className).toContain('scroll-quiet');
+    expect(rail!.textContent).toContain('CARD_SUM_HEAD_');
+  });
+
+  it('旧卡分支（无转录）的摘要段走 bare：不叠双层 px-3 与双层 border-t', async () => {
+    const el = await render({
+      ...BASE,
+      id: 'm-legacy-bare',
+      status: 'completed',
+      detail: '旧卡唯一结论',
+    });
+    await toggleCard(el);
+    const outer = el.querySelector('.bg-bg-canvas\\/40.px-3.py-2\\.5') as HTMLElement | null;
+    expect(outer, '找不到旧卡外层容器').toBeTruthy();
+    expect(outer!.querySelector('.px-3'), '旧卡内部摘要段不得再套一层 px-3').toBeNull();
+    expect(outer!.querySelector('.border-t'), '旧卡内部摘要段不得再叠一条 border-t').toBeNull();
+  });
+
+  it('Kimi 信封包裹的同文长摘要在卡内自动隐藏；Claude <usage> 随 subagent.stats 分流', async () => {
+    const body = '阶段 1 已完成，以下为核查结论。'.repeat(5);
+    const kimiWrapped =
+      `agent_id: agent-0\nactual_subagent_type: coder\nstatus: completed\nstop_reason: completed\n\n[summary]\n${body}\n\n` +
+      'resume_hint: Continue with Agent(resume="agent-0", prompt="...").';
+    const el = await render({
+      ...BASE,
+      id: 'm-kimi-card',
+      status: 'completed',
+      detail: kimiWrapped,
+      task: { progress: { line: '', transcript: [{ seq: 1, kind: 'text', text: body, ts: 1 }] } },
+    });
+    await toggleCard(el);
+    expect(el.textContent).toContain('阶段 1 已完成');
+    expect(el.textContent).not.toContain('Summary');
+    expect(el.textContent).not.toContain('结果摘要');
+    expect(el.textContent).not.toContain('resume_hint:');
+
+    const usageWrapped = `${body}\n<usage>total_tokens: 88</usage>`;
+    const withStats = await render({
+      ...BASE,
+      id: 'm-claude-stats',
+      status: 'completed',
+      detail: usageWrapped,
+      task: {
+        subagent: { stats: { totalTokens: 88 } },
+        progress: { line: '', transcript: [{ seq: 1, kind: 'text', text: body, ts: 1 }] },
+      },
+    });
+    await toggleCard(withStats);
+    expect(withStats.textContent).not.toContain('Summary');
+    expect(withStats.textContent).not.toContain('结果摘要');
+  });
+});

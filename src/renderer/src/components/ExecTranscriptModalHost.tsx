@@ -268,6 +268,7 @@ export default function ExecTranscriptModalHost({
         taskPrompt: dataFor?.taskPrompt ?? (legacyBatch ? undefined : msg.content?.taskPrompt),
         summary: legacyBatch ? undefined : summary,
         receipt: legacyBatch ? false : msg.content?.receipt,
+        statsPresent: legacyBatch ? false : Boolean(msg.content?.subagent?.stats),
         notice,
       };
     }
@@ -280,6 +281,7 @@ export default function ExecTranscriptModalHost({
       taskPrompt: dataFor?.taskPrompt,
       summary: undefined,
       receipt: undefined,
+      statsPresent: false,
       notice: dataFor?.missing
         ? t('workflowProcessMissing')
         : dataFor?.unavailable
@@ -325,6 +327,7 @@ export default function ExecTranscriptModalHost({
     taskPrompt: view.taskPrompt,
     entries: view.entries,
     receipt: view.receipt,
+    statsPresent: view.statsPresent,
   });
 
   return (
@@ -339,6 +342,7 @@ export default function ExecTranscriptModalHost({
       taskPrompt={view.taskPrompt}
       summary={showSummary ? view.summary : undefined}
       receipt={view.receipt}
+      statsPresent={view.statsPresent}
       sessionId={sessionId}
       notice={view.notice}
       canCancel={canCancel}

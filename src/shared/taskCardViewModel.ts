@@ -125,6 +125,7 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
     taskPrompt,
     entries: transcript,
     receipt,
+    statsPresent: Boolean(subagent?.stats),
   });
   const resultLabelKey: TaskResultLabelKey = receipt
     ? 'subagentReceipt'

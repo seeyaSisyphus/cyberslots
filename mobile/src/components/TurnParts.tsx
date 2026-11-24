@@ -998,12 +998,10 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
              SubagentSection 同阈值同交互），展开仍是全文。 */
           <div className="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5">
             <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('subagentBrief')}</div>
-            {/* 左缘口径与结果摘要段/手风琴/思考行同轴：`ml-[6px] border-l-2 pl-3.5`
-                （旧实现裸 `border-l-2 pl-2.5` 无 `ml`，比同卡过程流缩进差 4px；
-                2026-09-27 随结果摘要段一并统一）。 */}
-            <div className="max-h-60 overflow-auto ml-[6px] border-l-2 border-accent/40 pl-3.5">
-              <LongBodyMd text={summary!} />
-            </div>
+            <LongBodyMd
+              text={summary!}
+              bodyClassName="max-h-60 overflow-auto scroll-quiet ml-[6px] border-l-2 border-accent/40 pl-3.5"
+            />
           </div>
         )}
         {/* 子代理自己的对话流：与主对话同一条渲染管线。有转录时以它为主视图 ——
@@ -1041,7 +1039,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                 <SubagentStats stats={stats} />
               </div>
             )}
-            <SubagentTranscript entries={transcript} closed={!active} taskId={msg.id} taskPrompt={taskView?.taskPrompt} taskPromptTruncated={taskView?.taskPromptTruncated} />
+            <SubagentTranscript entries={transcript} closed={!active} taskId={msg.id} taskPrompt={taskView?.taskPrompt} taskPromptTruncated={taskView?.taskPromptTruncated} statsPresent={Boolean(stats)} />
             {/* 无转录时摘要由下方旧进度区展示，避免重复；任务书同文本的卡（isBriefOnly）
                 由流首的任务书气泡呈现，不再在末尾重复一遍。 */}
             {transcript.length > 0 && showResult && summary && !briefOnly && (
@@ -1104,6 +1102,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                 是「任务」栏内容的卡（briefOnly）已在最前渲染，此处不再重复。 */}
             {showResult && summary && !briefOnly && (
               <SubagentResultSummary
+                bare
                 text={summary}
                 label={resultLabel}
               />
@@ -1131,6 +1130,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         taskId={msg.id}
         name={legacyBatch ? undefined : sub?.name}
         closed={!active}
+        statsPresent={Boolean(stats)}
         canCancel={canCancel}
         cancelBusy={cancelBusy || cancelRequested}
         onCancel={() => void handleCancel()}

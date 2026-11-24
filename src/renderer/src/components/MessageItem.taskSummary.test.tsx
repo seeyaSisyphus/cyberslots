@@ -341,4 +341,50 @@ describe('桌面端子代理卡展开底部留白（消除紧挨底边）', () =
     expect(briefWrapper, '找不到 briefWrapper').toBeTruthy();
     expect(briefWrapper!.className).toContain('py-2');
   });
+
+  it('桌面卡内与大窗：Kimi 信封与带 stats 的 <usage> 同文摘要自动去重抑制', async () => {
+    const body = '阶段 1 已完成，以下为桌面端核查结论与交付清单。'.repeat(5);
+    const kimiWrapped =
+      `agent_id: agent-0\nactual_subagent_type: coder\nstatus: completed\nstop_reason: completed\n\n[summary]\n${body}\n\n` +
+      'resume_hint: Continue with Agent(resume="agent-0", prompt="...").';
+
+    const cardMsg = {
+      kind: 'tool_call',
+      id: 'm-kimi-desk',
+      turnId: 1,
+      toolCallId: 'tc-kimi-desk',
+      title: 'Kimi 子代理',
+      toolName: 'task',
+      toolKind: 'task',
+      status: 'completed',
+      createdAt: 1,
+      content: {
+        text: kimiWrapped,
+        progress: { line: '', transcript: [{ seq: 1, kind: 'text', text: body, ts: 1 }] },
+      },
+    } as unknown as UnifiedMessage;
+    const cardEl = await render(cardMsg);
+    await expand(cardEl);
+    expect(cardEl.textContent).toContain('阶段 1 已完成');
+    expect(cardEl.textContent).not.toContain('结果摘要');
+    expect(cardEl.textContent).not.toContain('resume_hint:');
+
+    const usageWrapped = `${body}\n<usage>total_tokens: 66</usage>`;
+    await act(async () => {
+      root.render(
+        <SubagentTranscriptModal
+          open
+          title="Claude 大窗"
+          entries={[{ seq: 1, kind: 'text', text: body, ts: 1 }]}
+          closed
+          summary={usageWrapped}
+          statsPresent={true}
+          sessionId="test-session"
+          onClose={() => {}}
+        />,
+      );
+    });
+    expect(host.textContent).toContain('阶段 1 已完成');
+    expect(host.textContent).not.toContain('结果摘要');
+  });
 });

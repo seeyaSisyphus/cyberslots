@@ -194,7 +194,7 @@ export function SubagentTranscript({
         after={
           /* 卡内没有回执信息（回执判断在 `TaskCard` 外层）→ 传 `receipt: undefined`，
              逐字保持既有行为；三处同源判据见 `@shared/subagentTranscript`。 */
-          shouldRenderSubagentResult({ summary, taskPrompt, entries, receipt: undefined }) ? (
+          shouldRenderSubagentResult({ summary, taskPrompt, entries, receipt: undefined, statsPresent: Boolean(stats) }) ? (
             <div className="border-t border-line pt-2">
               <SubagentSection bare label={t('subagentResult')} text={summary!} sessionId={sessionId} />
             </div>
@@ -225,6 +225,7 @@ export function SubagentTranscriptModal({
   taskPromptTruncated,
   summary,
   receipt,
+  statsPresent,
   sessionId,
   notice,
   canCancel,
@@ -247,6 +248,8 @@ export function SubagentTranscriptModal({
   summary?: string;
   /** 派发回执卡标记：回执文案不是结论，不得被等价去重抑制（与卡内 `!receipt` 同款）。 */
   receipt?: boolean;
+  /** 卡上是否已带结构化用量统计（控制 `<usage>` 尾注去重剥离）。 */
+  statsPresent?: boolean;
   sessionId: string;
   /** 降级/不可得说明（契约 225）：模态内如实呈现，勿被模态遮罩吞掉。 */
   notice?: string;
@@ -327,7 +330,7 @@ export function SubagentTranscriptModal({
             sessionId={sessionId}
             notice={notice}
             after={
-              shouldRenderSubagentResult({ summary, taskPrompt, entries, receipt }) ? (
+              shouldRenderSubagentResult({ summary, taskPrompt, entries, receipt, statsPresent }) ? (
                 <div className="border-t border-line pt-2">
                   <SubagentSection bare label={t('subagentResult')} text={summary!} sessionId={sessionId} />
                 </div>

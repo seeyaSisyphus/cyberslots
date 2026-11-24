@@ -361,4 +361,58 @@ describe('跨端子代理转录语义 parity', () => {
     expect(desktopShown.textContent, '桌面：非回执时摘要段应渲染').toContain(summary);
     expect(mobileShown.textContent, '移动：非回执时摘要段应渲染').toContain(summary);
   });
+
+  it('Kimi completed 信封包裹同文正文 → 双端同源隐藏；非 completed 状态 → 双端均保留', async () => {
+    const body = '跨端去重验证正文：全部静态门禁与定向单元测试通过。'.repeat(4);
+    const entries: SubagentTranscriptEntry[] = [{ seq: 1, kind: 'text', text: body, ts: 1 }];
+    const completedSummary =
+      `agent_id: agent-0\nactual_subagent_type: coder\nstatus: completed\nstop_reason: completed\n\n[summary]\n${body}\n\n` +
+      'resume_hint: Continue with Agent(resume="agent-0", prompt="...").';
+    const failedSummary =
+      `agent_id: agent-0\nactual_subagent_type: coder\nstatus: failed\nstop_reason: cancel\n\n[summary]\n${body}`;
+
+    const desktopHidden = await mount(
+      <DesktopTranscriptModal
+        open
+        title="parity-kimi"
+        entries={entries}
+        closed
+        summary={completedSummary}
+        sessionId="parity"
+        onClose={() => undefined}
+      />,
+    );
+    const mobileHidden = await mount(
+      <MobileTranscriptBody
+        entries={toMobile(entries)}
+        closed
+        summary={completedSummary}
+        taskId="parity-kimi"
+      />,
+    );
+    expect(desktopHidden.textContent).not.toContain('resume_hint:');
+    expect(mobileHidden.textContent).not.toContain('resume_hint:');
+
+    const desktopFailed = await mount(
+      <DesktopTranscriptModal
+        open
+        title="parity-kimi-failed"
+        entries={entries}
+        closed
+        summary={failedSummary}
+        sessionId="parity"
+        onClose={() => undefined}
+      />,
+    );
+    const mobileFailed = await mount(
+      <MobileTranscriptBody
+        entries={toMobile(entries)}
+        closed
+        summary={failedSummary}
+        taskId="parity-kimi-failed"
+      />,
+    );
+    expect(desktopFailed.textContent).toContain('status: failed');
+    expect(mobileFailed.textContent).toContain('status: failed');
+  });
 });

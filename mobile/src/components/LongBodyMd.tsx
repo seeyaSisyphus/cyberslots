@@ -9,16 +9,18 @@ import { Collapsible, Ic } from './activityLeaves';
  *  挂进 DOM —— 展开是逐字全文，**不是截断**；阈值以内的正文与既有渲染逐字一致。
  *  过程流正文 / 任务书 / 结果摘要三处共用本组件（勿各自再写一份折叠）；折叠状态机
  *  在 `@shared-ui/hooks/useLongBodyFold`（与桌面同一份）。 */
-export function LongBodyMd({ text, streaming, onImage, onOpenFileRef }: {
+export function LongBodyMd({ text, streaming, onImage, onOpenFileRef, bodyClassName }: {
   text: string;
   streaming?: boolean;
   onImage?: (src: string) => void;
   onOpenFileRef?: (path: string) => void;
+  /** 仅包裹 markdown 正文本体（不包折叠开关行），确保收起态折叠钮与同流图标轴对齐。 */
+  bodyClassName?: string;
 }): JSX.Element {
   const t = useT();
   const { long, expanded, toggle } = useLongBodyFold(text);
   const body = <Md text={text} streaming={streaming} onImage={onImage} onOpenFileRef={onOpenFileRef} />;
-  if (!long) return body;
+  if (!long) return bodyClassName ? <div className={bodyClassName}>{body}</div> : body;
   return (
     <div>
       <button
@@ -36,7 +38,7 @@ export function LongBodyMd({ text, streaming, onImage, onOpenFileRef }: {
         <span>{expanded ? t('subagentLongBodyCollapse') : t('subagentLongBody', { n: text.length })}</span>
       </button>
       <Collapsible open={expanded}>
-        <div className="mt-1.5">{body}</div>
+        <div className={bodyClassName ? `mt-1.5 ${bodyClassName}` : 'mt-1.5'}>{body}</div>
       </Collapsible>
     </div>
   );

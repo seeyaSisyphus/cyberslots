@@ -192,65 +192,179 @@ export interface TranscriptEntryLike {
 }
 
 /**
+ * 剥壳后核心内容落在「末条可见气泡」中的最小字符占比（见 `isSummaryRedundantByTranscript`）。
+ * 末条气泡在 `foldFinishedTurns` 下恒不被折进 `Worked for`；若大部分摘要在更早
+ * 被折叠的气泡里，仍保留摘要段以免屏幕上只剩折叠行。真实跨气泡命中实测最低 0.86，
+ * 九成在 0.99 以上，取 0.8。
+ */
+const SUMMARY_VISIBLE_MIN = 0.8;
+
+const KIMI_HEAD_RE = /^agent_id:[^\n]*\n(?:[a-z_]+:[^\n]*\n)*\n?\[summary\]\n/;
+const KIMI_STATUS_RE = /\nstatus:\s*([^\n]*)/;
+const KIMI_TAIL_RE = /\n+resume_hint:[^\n]*$/;
+const HANDBACK_HEAD_RE = /^\s*\[Subagent hand-back\][^\n]*\n/;
+const HARNESS_HEAD_RE = /^\s*\[harness: subagent output matched[^\n]*\]\n/;
+const CLAUDE_AGENTID_TAIL_RE = /\n*agentId: \S+ \(use SendMessage[^\n]*\)\s*$/;
+const USAGE_TAIL_RE = /\n*<usage>[\s\S]*?<\/usage>\s*$/;
+const ELLIPSIS_TAIL_RE = /(?:…|\.\.\.)\s*$/;
+
+/** 归一化对比文本：NFC + 还原 harness 对 `<` 的中和转义 + 去空白。 */
+function normalizeSummaryCompare(text: string): string {
+  return text.normalize('NFC').replace(/<\\/g, '<').replace(/\s+/g, '');
+}
+
+/**
+ * 剥离白名单外壳（引擎中立，仅按固定文本形态识别）。
+ * 返回 `null` 表示外壳携带不可丢弃的语义（非 completed 状态，或卡上无 stats 时的
+ * `<usage>` 尾注），调用方必须保留摘要段。
+ */
+function stripSubagentEnvelopes(raw: string, statsPresent: boolean): string | null {
+  let t = raw.replace(/\r\n/g, '\n');
+
+  for (let changed = true; changed;) {
+    changed = false;
+    const handback = HANDBACK_HEAD_RE.exec(t);
+    if (handback) {
+      t = t.slice(handback[0].length);
+      changed = true;
+      continue;
+    }
+    const harness = HARNESS_HEAD_RE.exec(t);
+    if (harness) {
+      t = t.slice(harness[0].length);
+      changed = true;
+      continue;
+    }
+    const kimi = KIMI_HEAD_RE.exec(t);
+    if (kimi) {
+      const status = KIMI_STATUS_RE.exec(`\n${kimi[0]}`)?.[1]?.trim();
+      if (status !== 'completed') return null;
+      t = t.slice(kimi[0].length);
+      changed = true;
+    }
+  }
+
+  for (let changed = true; changed;) {
+    changed = false;
+    if (KIMI_TAIL_RE.test(t)) {
+      t = t.replace(KIMI_TAIL_RE, '');
+      changed = true;
+    }
+    if (USAGE_TAIL_RE.test(t)) {
+      if (!statsPresent) return null;
+      t = t.replace(USAGE_TAIL_RE, '');
+      changed = true;
+    }
+    if (CLAUDE_AGENTID_TAIL_RE.test(t)) {
+      t = t.replace(CLAUDE_AGENTID_TAIL_RE, '');
+      changed = true;
+    }
+  }
+
+  return t.trim();
+}
+
+/** 按 `buildTranscriptMessages` + `buildStream` 同口径提取全部可见正文气泡。 */
+function collectVisibleTextBubbles(entries: readonly TranscriptEntryLike[]): string[] {
+  const bubbles: string[] = [];
+  let parts: string[] | undefined;
+  const flush = (): void => {
+    if (!parts) return;
+    const joined = parts.join('').trim();
+    parts = undefined;
+    if (joined && !isFenceOnlyText(joined) && !isEngineBookkeepingText(joined)) {
+      bubbles.push(joined);
+    }
+  };
+  for (const e of entries) {
+    if (e.kind === 'text') {
+      const clean = stripToolCallArgEcho(e.text ?? '');
+      if (!clean.trim()) continue;
+      (parts ??= []).push(clean);
+    } else {
+      flush();
+    }
+  }
+  flush();
+  return bubbles;
+}
+
+function matchesTranscriptBubbles(
+  candidate: string,
+  last: string,
+  normLast: string,
+  normAll: string,
+  lastStart: number,
+): boolean {
+  const normCand = normalizeSummaryCompare(candidate);
+  if (!normCand) return false;
+
+  if (normCand.length < SUMMARY_SHORT_CHARS) {
+    // 短摘要：精确相等，或逐段（空行分隔）相等 —— 一卡多回合的末回合产出同文时去重。
+    return (
+      normLast === normCand ||
+      last.split(/\r?\n\s*\r?\n/).some((seg) => normalizeSummaryCompare(seg) === normCand)
+    );
+  }
+
+  const idx = normAll.lastIndexOf(normCand);
+  if (idx < 0) return false;
+  const overlap = Math.max(0, Math.min(idx + normCand.length, normAll.length) - Math.max(idx, lastStart));
+  return overlap / normCand.length >= SUMMARY_VISIBLE_MIN;
+}
+
+/**
  * 「结果摘要」是否已被上方转录正文覆盖（**双端唯一真源**）—— 覆盖则卡尾不再渲染
- * 摘要段，消除同一份文本被渲染两遍（真机实测：949 张卡里 516 张的摘要与转录正文
- * 重复，其中 kimi/ACP 截断副本占 382 张）。
+ * 摘要段，消除同一份文本被渲染两遍。
  *
- * 判据（逐步收严，每一步都对应一个真机/结构依据）：
- *  ① 摘要 trim 后为空 → false（无摘要可言）。
- *  ② 取**末条「可渲染」正文气泡**，而非任意条目：
- *     · 末条 text 在 `foldFinishedTurns` 下**恒不被折进 `Worked for`** —— 折叠只吃
- *       「末个过程块之前」的 text；末条 text 若在过程块之前则整段 text 都不折叠
- *       （见 `turnFold.ts` 的 `collapsed` 与「整段只有一个 text 段…必须保持可见」注释）。
- *       取「任意条目」则可能命中被折进折叠区的那条，抑制后屏幕上反而看不见它。
- *     · 同时跳过 `buildStream` 会**整条丢弃**的两类文本（围栏碎片 / 引擎记账信封），
- *       否则「末条恰是被丢弃的那条」时，抑制摘要会让该文本在屏幕上无处可见。
- *     · 相邻同类 text 按 `buildTranscriptMessages` 的口径**合并**后再判（引擎按 delta
- *       下发时，一条气泡会由多条相邻条目拼成）。
- *  ③ 短摘要（< `SUMMARY_SHORT_CHARS`）→ 精确相等，**或逐段（`\n\n`）相等**；否则 →
- *     包含（覆盖被截断的副本）。逐段相等服务「一卡多回合」形态（dsh 的逐回合条目在
- *     适配器侧以空行分段拼进同一气泡）：末回合产出 == 结算摘要时不得重复渲染。
+ * 判据（引擎中立，仅按文本形态与可见占比裁定）：
+ *  ① 摘要 trim 后为空或无转录 → false。
+ *  ② 按 `buildTranscriptMessages` + `buildStream` 同口径合并相邻 text（剥除旧 omp
+ *     tool-arg echo，跳过围栏碎片 / 引擎记账信封），取全部可见正文气泡与末条气泡
+ *     （末条气泡在 `foldFinishedTurns` 下恒不被折进 `Worked for`）。
+ *  ③ 原串直判 + 白名单信封剥离（kimi `agent_id…[summary]`/`resume_hint:` 仅
+ *     `status: completed` 时剥、`[Subagent hand-back]`、`[harness: …]`、`agentId:`、
+ *     `<usage>` 仅 `statsPresent=true` 时剥、尾截断 `…`/`...`）+ 去空白/NFC/去 `<\` 归一。
+ *  ④ 短摘要（归一后 `< SUMMARY_SHORT_CHARS`）只认末气泡整段或空行分段精确相等；
+ *     长摘要要求全文落入可见气泡拼接串内，且至少 `SUMMARY_VISIBLE_MIN`（80%）落在
+ *     末气泡里（否则内容主要在 `Worked for` 折叠区，必须保留摘要段）。
  *
- * 刻意**不**剥离 `<usage>` 尾注：剥离后真机命中仍为 0，而尾注可能是 `stats` 块缺失时
- * 唯一的用量出处（8 张卡属此类）。
- *
- * 典型不命中（必须保留摘要段）：无转录的卡（omp 系、切引擎交接后
- * 只带 `content.text`）、错误/护栏/配额文案、摘要包裹正文（含额外前言）、真正不同。
+ * 典型不命中（必须保留摘要段）：无转录卡、非 completed 状态信封、缺 `stats` 时的
+ * `<usage>`、错误包装（如 `Agent terminated early…`）、摘要尾段超出末气泡、内容主要在折叠区。
  */
 export function isSummaryRedundantByTranscript(
   summary: string | undefined,
   entries: readonly TranscriptEntryLike[] | undefined,
+  opts?: { statsPresent?: boolean },
 ): boolean {
-  const s = (summary ?? '').trim();
-  if (!s || !entries?.length) return false;
+  const raw = (summary ?? '').trim();
+  if (!raw || !entries?.length) return false;
 
-  // 从尾部回溯：跳过非 text，按相邻同类合并成「气泡」，取第一条可渲染的即为末条气泡。
-  let last: string | undefined;
-  let i = entries.length - 1;
-  while (i >= 0) {
-    if (entries[i]!.kind !== 'text') {
-      i--;
-      continue;
-    }
-    const parts: string[] = [];
-    while (i >= 0 && entries[i]!.kind === 'text') {
-      parts.unshift(entries[i]!.text ?? '');
-      i--;
-    }
-    // 与 buildTranscriptMessages 同口径：相邻条目直接拼接（不插分隔符），再整体 trim。
-    const joined = parts.join('').trim();
-    if (!joined) continue; // 空白气泡：buildStream 也会丢
-    if (isFenceOnlyText(joined) || isEngineBookkeepingText(joined)) continue; // 会被整条丢弃
-    last = joined;
-    break;
+  const bubbles = collectVisibleTextBubbles(entries);
+  if (!bubbles.length) return false;
+
+  const last = bubbles[bubbles.length - 1]!;
+  const normLast = normalizeSummaryCompare(last);
+  const normAll = bubbles.map(normalizeSummaryCompare).join('');
+  const lastStart = normAll.length - normLast.length;
+
+  // 先判原串：若未剥壳的原串已完整落在末气泡，即使带 `<usage>` 也已在屏幕上完整可见。
+  if (matchesTranscriptBubbles(raw, last, normLast, normAll, lastStart)) return true;
+
+  const stripped = stripSubagentEnvelopes(raw, opts?.statsPresent === true);
+  if (stripped === null) return false;
+  if (stripped !== raw && matchesTranscriptBubbles(stripped, last, normLast, normAll, lastStart)) {
+    return true;
   }
-  if (!last) return false;
 
-  if (s.length >= SUMMARY_SHORT_CHARS) return last.includes(s);
-  // 短摘要：精确相等，**逐段相等亦算**。段 = 空行（`\n\n`）分隔 —— 一卡多回合的转录
-  // 把每回合产出拼进同一气泡（dsh 的逐回合条目在适配器侧以前置空行分段），末回合
-  // 产出与结算摘要同文时不得在「结果」区再渲染一遍。
-  return last === s || last.split('\n\n').some((seg) => seg.trim() === s);
+  if (ELLIPSIS_TAIL_RE.test(stripped)) {
+    const noEllipsis = stripped.replace(ELLIPSIS_TAIL_RE, '').trim();
+    if (normalizeSummaryCompare(noEllipsis).length >= SUMMARY_SHORT_CHARS) {
+      return matchesTranscriptBubbles(noEllipsis, last, normLast, normAll, lastStart);
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -323,12 +437,14 @@ export function shouldRenderSubagentResult(input: {
   taskPrompt: string | undefined;
   entries: readonly TranscriptEntryLike[];
   receipt: boolean | undefined;
+  /** 卡上是否已有结构化 `stats` 块；为 true 时去重判据可安全剥离 `<usage>` 尾注。 */
+  statsPresent?: boolean;
 }): boolean {
-  const { summary, taskPrompt, entries, receipt } = input;
+  const { summary, taskPrompt, entries, receipt, statsPresent } = input;
   if (!summary?.trim()) return false;
   if (summary === taskPrompt) return false;
   if (isReceiptRowRedundant(receipt, taskPrompt)) return false;
-  if (receipt !== true && isSummaryRedundantByTranscript(summary, entries)) return false;
+  if (receipt !== true && isSummaryRedundantByTranscript(summary, entries, { statsPresent })) return false;
   return true;
 }
 
@@ -674,7 +790,6 @@ export function buildTranscriptMessages(
       }
       case 'tool_call': {
         const id = `st-${e.seq}`;
-        if (e.toolCallId) toolAt.set(e.toolCallId, out.length);
         // 旧 omp 条目没有 toolName/toolKind：从 `input` 的入参 JSON 无损还原，
         // 历史卡也能出命令/路径/pattern 与正确动词（见 legacyOmpToolCall）。
         const legacy = legacyOmpToolCall(e);
