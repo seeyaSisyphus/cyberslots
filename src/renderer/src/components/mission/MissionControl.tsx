@@ -26,6 +26,7 @@ import type { CronRun, CronTask, SessionMeta } from '@shared/types';
 import { RACE_STAGE_ORDER } from '@shared/race';
 import type { RaceViewModel } from '@shared/raceViewModel';
 import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
+import { NO_HOST_RACE, resolveSessionActivity } from '@shared/sessionActivity';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { useXAgentStore } from '../../store/xagentStore';
@@ -113,7 +114,17 @@ export function partitionBoardSessions(
   const interrupted: SessionMeta[] = [];
   const done: SessionMeta[] = [];
   for (const s of sessions) {
-    const lane = boardSessionLane(s, sending[s.id] || dispatching[s.id], bgRunning.has(s.id));
+    // 普通会话泳道绝不叠加宿主赛马：显式 NO_HOST_RACE，只取共享核的
+    // inFlight / bgRunning 与本体状态（赛马另有 liveRaces 独立条带）。
+    const activity = resolveSessionActivity({
+      status: s.status,
+      sending: Boolean(sending[s.id]),
+      dispatching: Boolean(dispatching[s.id]),
+      bgActive: bgRunning.has(s.id),
+      interrupted: Boolean(s.interrupted),
+      hostRace: NO_HOST_RACE,
+    });
+    const lane = boardSessionLane(s, activity.inFlight, activity.bgRunning);
     if (lane === 'inbox') inbox.push(s);
     else if (lane === 'interrupted') interrupted.push(s);
     else if (lane === 'running') running.push(s);

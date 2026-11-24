@@ -23,7 +23,10 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import Sidebar from './Sidebar';
 import { useChatStore } from '../store/chatStore';
+import { useRaceStore } from '../store/raceStore';
+import { useXAgentStore } from '../store/xagentStore';
 import type { SessionMeta } from '@shared/types';
+import { activityRace } from '../../../../test/sessionActivityHookFixture';
 
 class FakeResizeObserver {
   observe(): void {}
@@ -81,6 +84,9 @@ describe('Sidebar 行内归档闸口 · awaiting 判据', () => {
     document.body.appendChild(container);
     useChatStore.setState({
       sessions: [],
+      sending: {},
+      dispatching: {},
+      ui: {},
       archivedOpen: false,
       settings: {
         ...useChatStore.getState().settings!,
@@ -88,6 +94,8 @@ describe('Sidebar 行内归档闸口 · awaiting 判据', () => {
         workspaces: [],
       },
     });
+    useRaceStore.setState({ races: {} });
+    useXAgentStore.setState({ parentSignals: {} });
     return () => {
       const r = root;
       if (r) {
@@ -127,5 +135,41 @@ describe('Sidebar 行内归档闸口 · awaiting 判据', () => {
     root = await mountSidebar(container);
 
     expect(disabledArchiveCount(container)).toBeGreaterThan(0);
+  });
+
+  it('宿主赛马运行/等决策时拦归档；单独 interrupted 可归档（独立相位）', async () => {
+    useChatStore.setState({ sessions: [baseSession({ id: 's5', status: 'idle' })] });
+
+    useRaceStore.setState({
+      races: { r1: activityRace({ id: 'r1', host: 's5', stage: 'building', updatedAt: 100 }) },
+    });
+    root = await mountSidebar(container);
+    expect(disabledArchiveCount(container), '赛马 running 必须拦归档').toBeGreaterThan(0);
+    await act(async () => root?.unmount());
+    container.innerHTML = '';
+
+    useRaceStore.setState({
+      races: {
+        r2: activityRace({
+          id: 'r2',
+          host: 's5',
+          stage: 'judging',
+          awaitingDecision: true,
+          updatedAt: 200,
+        }),
+      },
+    });
+    root = await mountSidebar(container);
+    expect(disabledArchiveCount(container), '赛马 awaiting 必须拦归档').toBeGreaterThan(0);
+    await act(async () => root?.unmount());
+    container.innerHTML = '';
+
+    useRaceStore.setState({
+      races: {
+        r3: activityRace({ id: 'r3', host: 's5', stage: 'building', interrupted: true, updatedAt: 300 }),
+      },
+    });
+    root = await mountSidebar(container);
+    expect(disabledArchiveCount(container), '赛马 interrupted 不拦归档').toBe(0);
   });
 });

@@ -24,8 +24,7 @@ import {
 
 import type { GoalInfo, SessionMeta, UnifiedMessage } from '@shared/types';
 import { cleanGoalObjective } from '@shared/goal';
-import { isBackgroundRunning } from '@shared/boardSessions';
-import { isSessionTurnActive } from '@shared/sessionActivity';
+import { isSessionTurnActive, NO_HOST_RACE, resolveSessionActivity } from '@shared/sessionActivity';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { useChatStore } from '../../store/chatStore';
 import { useXAgentStore } from '../../store/xagentStore';
@@ -281,33 +280,34 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
   const summary = column === 'done' ? finalReply(messages) : null;
   const stats = column === 'done' ? fileStats(messages) : null;
   const step = column === 'interrupted' ? lastStep(messages) : null;
-  // 发送/主进程投递在途（消息已发出）属于真实对话在途；meta.status 可能是
-  // idle/closed/starting。starting 单独出现只是引擎启动，不算对话进行中，
-  // 但「starting + 发送在途」仍需按进行中展示（徽章沿用「启动中」文案）。
-  // mainDispatching 覆盖 cron/赛马等主进程来源（无 sending 标记）。
+  // 发送/主进程投递在途（消息已发出）属于真实对话在途。mainDispatching 覆盖
+  // cron/赛马等主进程来源（无 sending 标记）。普通会话卡显式 NO_HOST_RACE：
+  // 宿主赛马另有总控台条带，绝不把赛马当回合状态。
   const mainDispatching = useChatStore((s) => !!s.dispatching[meta.id]);
-  const dispatching =
-    (sending || mainDispatching) && (meta.status === 'idle' || meta.status === 'closed' || meta.status === 'starting');
-  // 后台任务挂起（回合收尾后仍有后台任务存活/待接续）：徽章按「进行中」展示，
-  // 与侧栏 RowIndicator 同表达；显示优先级同侧栏（盖过 interrupted/unread）。
-  const bg = ui?.bgPending;
   const xagentActive = useXAgentStore((s) => !!s.parentSignals[meta.id]?.active);
-  // 唯一门槛见 @shared/boardSessions.isBackgroundRunning（看板分桶 / 侧栏筛选 /
-  // 萌宠 / 手机端排序同源）：只有回合已收尾（idle/closed）且后台或 XAgent 活跃才算后台运行中。
-  const bgRunning = isBackgroundRunning(
-    meta.status,
-    bg,
-    dispatching,
-    hasActiveBackgroundWork(undefined, ui?.backgroundTasks?.tasks) || xagentActive,
-  );
-  const showInterrupted =
-    Boolean(meta.interrupted) && !isSessionTurnActive(meta.status) && !dispatching && !bgRunning;
-  const style = STATUS_STYLE[bgRunning ? 'bgRunning' : showInterrupted ? 'interrupted' : dispatching ? 'starting' : meta.status] ?? STATUS_STYLE.idle!;
+  const sessionActivity = resolveSessionActivity({
+    status: meta.status,
+    sending,
+    dispatching: mainDispatching,
+    bgActive:
+      hasActiveBackgroundWork(ui?.bgPending, ui?.backgroundTasks?.tasks) || xagentActive,
+    interrupted: Boolean(meta.interrupted),
+    locked: meta.locked,
+    hostRace: NO_HOST_RACE,
+  });
+  const { inFlight, conversationRunning, bgRunning, isInterrupted } = sessionActivity;
+  // 仅「引擎还没进 running/awaiting、消息已发出」才把徽章显示成启动中；
+  // 真实 running 的回合不受 inFlight 影响。
+  const dispatchStarting =
+    inFlight && (meta.status === 'idle' || meta.status === 'closed' || meta.status === 'starting');
+  const showInterrupted = isInterrupted;
+  const style = STATUS_STYLE[bgRunning ? 'bgRunning' : showInterrupted ? 'interrupted' : dispatchStarting ? 'starting' : meta.status] ?? STATUS_STYLE.idle!;
   // 对话进行中 = running / awaiting / 发送或主进程投递在途；starting 不在此列。
-  const live = meta.status === 'running' || meta.status === 'awaiting' || dispatching;
+  // 停止/取消控制面：只认本体回合 + inFlight，绝不把后台任务或赛马当可取消回合。
+  const live = isSessionTurnActive(meta.status) || inFlight;
   // 状态图标源：对话进行中用品牌三星动效；等待操作用黄问号；
   // starting 单独出现用静态金点，不表达「进行中」。
-  const busyUi = meta.status === 'running' || dispatching;
+  const busyUi = conversationRunning;
 
   const showTip = (text: string): void => {
     setSteerTip(text);
@@ -360,7 +360,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       ? t('interrupted')
       : meta.status === 'running'
         ? t('running')
-        : meta.status === 'starting' || dispatching
+        : meta.status === 'starting' || dispatchStarting
           ? t('startingEngine')
         : meta.status === 'awaiting'
           ? t('awaiting')

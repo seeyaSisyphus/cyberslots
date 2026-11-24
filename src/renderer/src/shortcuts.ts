@@ -13,18 +13,18 @@
  */
 
 import type { UnifiedMessage } from '@shared/types';
-import { hasActiveBackgroundWork } from '@shared/toolPresentation';
+import type { SessionActivitySnapshot } from '@shared/sessionActivity';
 import { useChatStore } from './store/chatStore';
 import { useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import { useRaceStore } from './store/raceStore';
 import { useWebSendGateStore } from './store/webSendGateStore';
 import { useXAgentStore } from './store/xagentStore';
+import { getSessionActivitySnapshot } from './hooks/useSessionActivity';
 import {
   applyFilter,
   filterEmptyGroups,
   flattenVisibleSidebarIds,
   groupSessions,
-  indexRacesByHost,
   isSidebarMember,
   type SidebarSortSignals,
 } from './components/sidebar/sidebarModel';
@@ -75,22 +75,16 @@ export const focusComposer = (): void => composerHandler?.focus();
  *  保证与侧栏同一时刻的冒泡排序一致。export：单测断言导航序列用。 */
 export const orderedSessionIds = (): string[] => {
   const s = useChatStore.getState();
-  const bgRunning = new Set<string>();
-  for (const [id, ui] of Object.entries(s.ui)) {
-    if (hasActiveBackgroundWork(ui.bgPending, ui.backgroundTasks?.tasks)) bgRunning.add(id);
-  }
   const xagentSignals = useXAgentStore.getState().parentSignals;
-  for (const [id, sig] of Object.entries(xagentSignals)) {
-    if (sig.active) bgRunning.add(id);
-  }
+  // 与侧栏同一 SidebarSortSignals：整表快照用非 React 同步入口逐会话取，
+  // 不再手写 bg 集合 / raceIndex 装配。
+  const activities = new Map<string, SessionActivitySnapshot>();
+  for (const m of s.sessions) activities.set(m.id, getSessionActivitySnapshot(m.id));
   const signals: SidebarSortSignals = {
-    sending: s.sending,
-    dispatching: s.dispatching,
-    raceIndex: indexRacesByHost(useRaceStore.getState().races),
-    bgRunning,
+    activities,
     derivedFamilySignals: xagentSignals,
   };
-  const visible = applyFilter(s.sessions.filter(isSidebarMember), s.filter, s.worktreePending, s.sessions, bgRunning, signals);
+  const visible = applyFilter(s.sessions.filter(isSidebarMember), s.filter, s.worktreePending, s.sessions, undefined, signals);
   const groups = filterEmptyGroups(
     groupSessions(visible, s.settings?.workspaces ?? [], s.sessions, s.filter.sort, signals),
     s.filter.hideEmptyGroups,

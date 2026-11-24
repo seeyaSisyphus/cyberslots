@@ -25,14 +25,19 @@ import { Archive, Check, ChevronRight, CircleAlert, CircleHelp, GitBranch, Lock,
 
 import { timeAgo } from '@shared/format';
 import type { RaceViewModel } from '@shared/raceViewModel';
-import { hasActiveBackgroundWork } from '@shared/toolPresentation';
+import {
+  NO_HOST_RACE as NO_HOST_RACE_SUMMARY,
+  resolveSessionActivity,
+  type HostRaceSummary,
+  type SessionActivitySnapshot,
+} from '@shared/sessionActivity';
 import type { SessionMeta } from '@shared/types';
 
 import { useChatStore } from '../../store/chatStore';
 import { useSidebarLayoutStore } from '../../store/sidebarLayoutStore';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useRaceStore } from '../../store/raceStore';
-import { useXAgentStore } from '../../store/xagentStore';
+import { useSessionActivity, useHostRaceSummaries } from '../../hooks/useSessionActivity';
 import { useT } from '../../i18n';
 import { EngineIcon } from '../EngineIcon';
 import { RaceHorse } from '../RaceHorse';
@@ -404,31 +409,24 @@ export function SessionRow({
 }): JSX.Element {
   const t = useT();
   const archiveSession = useChatStore((s) => s.archiveSession);
-  // 赛马状态：按宿主预聚合索引查表（无 provider 时回落 store 扫描）。
-  const hostRaces = useHostRaces(meta.id);
-  const raceBusy = hostRaces.busy;
-  const raceHint = hostRaces.hint;
-  const sessionRace = hostRaces.latest;
-  const hasRace = sessionRace != null;
-  const raceActive = hostRaces.latestActive;
-  // 发送/主进程投递在途（消息已发出）属于真实对话在途；引擎未回 running/awaiting
-  // 时 meta.status 可能是 idle/closed/starting。starting 单独出现只是引擎预热，
-  // 不按对话进行中展示 —— 这里把它纳入 dispatching 的条件，保证「引擎启动中 +
-  // 已发出消息」仍显示进行中。s.dispatching 覆盖 cron/赛马等主进程来源（无 sending）。
-  const dispatching = useChatStore(
-    (s) =>
-      !!(s.sending[meta.id] || s.dispatching[meta.id]) &&
-      (meta.status === 'idle' || meta.status === 'closed' || meta.status === 'starting'),
+  // 统一裁决：行状态/归档闸口只认共享快照；赛马徽标只用低频 host summary，
+  // 最近一场 prompt 由 selector 返回字符串（latestId 换场即刷新，不订阅整张 RaceViewModel）。
+  const activity = useSessionActivity(meta.id);
+  const hostRace = useHostRaceSummaries().get(meta.id) ?? NO_HOST_RACE_SUMMARY;
+  const hasRace = hostRace.hasRace;
+  const raceActive = hostRace.latestActive;
+  const latestRaceId = hostRace.latestId;
+  const latestRacePrompt = useRaceStore((s) =>
+    latestRaceId ? (s.races[latestRaceId]?.prompt ?? '') : '',
   );
-  const blocked =
-    meta.locked || meta.status === 'running' || meta.status === 'starting' || meta.status === 'awaiting' || dispatching || raceBusy;
+  const blocked = activity.archiveBlocked;
   const archiveTitle = meta.locked
     ? t('archiveBlockedLocked')
-    : raceBusy
+    : activity.raceActive
       ? t('archiveBlockedRace')
       : meta.status === 'awaiting'
         ? t('archiveBlockedAwaiting')
-        : meta.status === 'starting' || dispatching
+        : meta.status === 'starting' || (activity.inFlight && meta.status !== 'running')
           ? t('archiveBlockedStarting')
           : meta.status === 'running'
             ? t('archiveBlockedRunning')
@@ -640,7 +638,7 @@ export function SessionRow({
         )}
         {/* 赛马标识：名下发起过赛马时显示，活跃态金色高亮、已完赛浅灰，Tip 显示任务名 */}
         {hasRace && (
-          <Tip content={t('raceSessionBadgeTip', { prompt: sessionRace.prompt })}>
+          <Tip content={t('raceSessionBadgeTip', { prompt: latestRacePrompt })}>
             <span className="flex shrink-0 self-center items-center justify-center">
               <RaceHorse
                 size={13}
@@ -680,7 +678,7 @@ export function SessionRow({
             未读（已完成未查看）金色实心点；否则显相对时间。定宽 w-6 靠右对齐，
             使左侧分支徽标（GitBranch）不随时间长短（1m vs 13m）忽左忽右、垂直贯通对齐。 */}
         <span className={`flex w-6 shrink-0 self-center items-center justify-end ${confirming ? 'hidden' : 'group-hover:hidden'}`}>
-          <RowIndicator meta={meta} raceHint={raceHint} dispatching={dispatching} />
+          <RowIndicator meta={meta} activity={activity} />
         </span>
         {meta.pinned && (
           <Tip content={t('unpinChat')}>
@@ -769,88 +767,106 @@ export function SessionRow({
   );
 }
 
-/** 行尾状态指示（取代左侧小图标）：spinner=运行 / 金点=未读 /
- *  黄问号=等回答 / 红叹号=报错；空闲与引擎启动中显示相对时间（启动中不显示图标防误判未读）。会话自身空闲且名下
- *  有赛马时兜底提示赛马状态：黄问号=赛马等处理（待决策/定稿/恢复），
- *  spinner=赛马进行中。
+/** 旧 props 直调兼容（Sidebar.grouping 等历史单测不写 store）：把 hint 映射成共享 summary，
+ *  再交给 `resolveSessionActivity` —— 不手写优先级。生产行一律传 `activity`。 */
+function legacyRaceHintSummary(hint: 'awaiting' | 'running' | null): HostRaceSummary {
+  if (hint === 'awaiting') {
+    return {
+      hasRace: true,
+      hasAwaiting: true,
+      hasRunning: false,
+      hasInterrupted: false,
+      active: true,
+      phase: 'awaiting',
+      latestId: null,
+      latestActive: false,
+    };
+  }
+  if (hint === 'running') {
+    return {
+      hasRace: true,
+      hasAwaiting: false,
+      hasRunning: true,
+      hasInterrupted: false,
+      active: true,
+      phase: 'running',
+      latestId: null,
+      latestActive: false,
+    };
+  }
+  return NO_HOST_RACE_SUMMARY;
+}
+
+/** 行尾状态指示（单层映射 `displayPhase + source`，真源 = 共享活跃快照）：
+ *  running → 品牌三星（赛马/后台各自 Tip）；awaiting → 黄问号（赛马 Tip）；
+ *  error → 红叹号；interrupted → 琥珀点；starting → 相对时间（不误报未读）；
+ *  idle → 未读金点或相对时间。
  *
- *  空闲/启动中行的相对时间非响应式读语言（settings 变更重渲染侧栏即刷新）。 */
-export function RowIndicator({ meta, raceHint, dispatching }: {
+ *  兼容：保留旧 `raceHint/dispatching` props，但只在不传 `activity` 且显式传了旧 props
+ *  的历史直调路径下经共享核还原（生产 SessionRow 传 `activity`）；Hook 无条件调用。 */
+export function RowIndicator({ meta, raceHint, dispatching, activity: activityProp }: {
   meta: SessionMeta;
-  raceHint: 'awaiting' | 'running' | null;
+  raceHint?: 'awaiting' | 'running' | null;
   dispatching?: boolean;
+  activity?: SessionActivitySnapshot;
 }): JSX.Element {
   const t = useT();
-  // 引擎后台任务计数快照与 XAgent 活跃状态（回合收尾后仍存活/待接续的后台任务）。
-  const bgPending = useChatStore((s) => s.ui[meta.id]?.bgPending);
-  const bgTasks = useChatStore((s) => s.ui[meta.id]?.backgroundTasks?.tasks);
-  const xagentActive = useXAgentStore((s) => !!s.parentSignals[meta.id]?.active);
-  /** 后台任务仍在跑（回合已收尾、后台或 XAgent 工作没结束）。与总控台 `bgRunning`、
-   *  手机端 `useBackgroundRunningIds` 同一判据。 */
-  const bgRunning = hasActiveBackgroundWork(bgPending, bgTasks) || xagentActive;
+  const hooked = useSessionActivity(meta.id);
+  const legacyInput = activityProp === undefined && (raceHint !== undefined || dispatching !== undefined);
+  const activity =
+    activityProp ??
+    (legacyInput
+      ? resolveSessionActivity({
+          status: meta.status,
+          dispatching: Boolean(dispatching),
+          interrupted: Boolean(meta.interrupted),
+          locked: meta.locked,
+          hostRace: legacyRaceHintSummary(raceHint ?? null),
+        })
+      : hooked);
   // 定宽 17px 居中插槽：与右侧悬浮归档按钮（13px 图标 + p-0.5 = 17px）中线绝对重合（x=8.5px），
   // 确保未读金点/被打断琥珀点与上下行的 loading 三星/报错叹号/归档按钮中线绝对贯通对齐。
   const slot = (node: JSX.Element): JSX.Element => (
     <span className="flex h-[17px] w-[17px] shrink-0 items-center justify-center">{node}</span>
   );
+  const time = (): JSX.Element => (
+    <span className="text-right text-[10px] tabular-nums text-ink-faint whitespace-nowrap font-normal">
+      {timeAgo(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}
+    </span>
+  );
+  const spinner = (): JSX.Element => (
+    <BrandSpinner size={15} className="text-[var(--brand-star)]" />
+  );
+  const question = (): JSX.Element => <CircleHelp size={14} className="animate-pulse text-warn" />;
 
-  // 发送/投递在途是真实对话进行中，用品牌三星动效；starting 单独出现只是
-  // 引擎启动，与对话状态无关，在左侧对话列表中不显示任何图标（仅显示相对时间），防误判未读小黄点。
-  if (dispatching) return slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />);
-  switch (meta.status) {
+  switch (activity.displayPhase) {
     case 'running':
-      return slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />);
-    case 'starting':
-      // 引擎预热本身不算对话在途（见上），但**后台任务仍在跑**时它属于「有活在跑」：
-      // 与总控台 / 手机端同口径显示进行中。缺这一支时，后台任务把引擎从 idle 拉回
-      // starting 的那段时间，侧栏行会退回相对时间、看起来像已收尾（2026-11-11 实测：
-      // 总控台「执行中」而侧栏无 loading）。
-      if (bgRunning)
-        return (
-          <Tip content={t('statusBgRunning')}>
-            {slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />)}
-          </Tip>
-        );
-      return <span className="text-right text-[10px] tabular-nums text-ink-faint whitespace-nowrap">{timeAgo(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}</span>;
+      if (activity.source === 'race') return <Tip content={t('raceRunningTitle')}>{slot(spinner())}</Tip>;
+      if (activity.source === 'background') return <Tip content={t('statusBgRunning')}>{slot(spinner())}</Tip>;
+      return slot(spinner());
     case 'awaiting':
-      // 黄色醒目 — 需要用户行动（授权/回答），不能淹没在灰色里。
-      return slot(<CircleHelp size={14} className="animate-pulse text-warn" />);
+      if (activity.source === 'race') return <Tip content={t('raceAwaitingTitle')}>{slot(question())}</Tip>;
+      return slot(question());
     case 'error':
       return slot(<CircleAlert size={13} className="text-err" />);
-    default:
-      if (raceHint === 'awaiting')
-        return (
-          <Tip content={t('raceAwaitingTitle')}>
-            {slot(<CircleHelp size={14} className="animate-pulse text-warn" />)}
-          </Tip>
-        );
-      if (raceHint === 'running')
-        return (
-          <Tip content={t('raceRunningTitle')}>
-            {slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />)}
-          </Tip>
-        );
-      // 后台任务运行中（回合已收尾）：进行中语义用品牌三星，
-      // 与总控台 SessionCard 同表达。
-      if (bgRunning)
-        return (
-          <Tip content={t('statusBgRunning')}>
-            {slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />)}
-          </Tip>
-        );
+    case 'interrupted':
       // 被打断：琥珀点（比「已完成未看」的蓝点语义更准）
-      if (meta.interrupted)
-        return (
-          <Tip content={t('interrupted')}>
-            {slot(<span className="h-2 w-2 rounded-full bg-warn" />)}
-          </Tip>
-        );
-      if (meta.unread)
+      return (
+        <Tip content={t('interrupted')}>
+          {slot(<span className="h-2 w-2 rounded-full bg-warn" />)}
+        </Tip>
+      );
+    case 'starting':
+      // 引擎预热本身不算对话在途（后台/赛马会把相位抬到 running），仅显示相对时间。
+      return time();
+    default:
+      if (meta.unread) {
         return (
           <Tip content={t('unreadDoneTitle')}>
             {slot(<span className="h-2 w-2 rounded-full bg-accent" />)}
           </Tip>
         );
-      return <span className="text-right text-[10px] tabular-nums text-ink-faint whitespace-nowrap font-normal">{timeAgo(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}</span>;
+      }
+      return time();
   }
 }

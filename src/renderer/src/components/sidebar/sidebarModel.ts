@@ -27,12 +27,18 @@ import {
 import {
   bubbleFamilyRanks,
   computeFamilyTimestamps,
-  effectiveSessionRank,
   SESSION_STATUS_RANK,
   withDerivedFamilyNodes,
   type DerivedFamilySignal,
 } from '@shared/sessionFamily';
-import { isRaceViewModelActive, type RaceViewModel } from '@shared/raceViewModel';
+import {
+  NO_HOST_RACE as EMPTY_HOST_RACE_SUMMARY,
+  resolveSessionActivity,
+  summarizeHostRaces,
+  type HostRaceSummary,
+  type SessionActivitySnapshot,
+} from '@shared/sessionActivity';
+import type { RaceViewModel } from '@shared/raceViewModel';
 import { baseName } from '@shared/format';
 import { workspaceDisplayName } from '@shared/workspaceName';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
@@ -75,8 +81,11 @@ export interface Groups {
 /** 分组排序口径（与 FilterMenu「更新时间 / 进行中优先 / 创建时间」同源）。 */
 export type SidebarSort = SidebarFilter['sort'];
 
-/** 「进行中优先」排序所需的运行时在途信号（全可选；缺省仅看 SessionMeta.status）。 */
+/** 「进行中优先」排序所需的运行时在途信号（全可选；缺省仅看 SessionMeta.status）。
+ *  新调用点优先提供 `activities`（共享裁决快照整表）；旧字段保留以兼容既有调用点。 */
 export interface SidebarSortSignals {
+  /** 共享活跃态快照（单一真源；优先于下面逐项信号）。 */
+  activities?: ReadonlyMap<string, SessionActivitySnapshot>;
   /** 前端发送在途（chatStore.sending）。 */
   sending?: Readonly<Record<string, boolean>>;
   /** 主进程投递在途（chatStore.dispatching，覆盖 cron/赛马等自动来源）。 */
@@ -89,21 +98,43 @@ export interface SidebarSortSignals {
   derivedFamilySignals?: Readonly<Record<string, DerivedFamilySignal>>;
 }
 
+/** 旧 signals 输入的统一裁决：没有整表快照时按逐项信号交给共享核，避免手写 hint/rank 拼装。 */
+function activityForSort(
+  m: SessionMeta,
+  signals: SidebarSortSignals | undefined,
+  legacyBgRunning: ReadonlySet<string> | undefined,
+): SessionActivitySnapshot {
+  const fromTable = signals?.activities?.get(m.id);
+  if (fromTable) return fromTable;
+  return resolveSessionActivity({
+    status: m.status,
+    sending: Boolean(signals?.sending?.[m.id]),
+    dispatching: Boolean(signals?.dispatching?.[m.id]),
+    bgActive: (signals?.bgRunning ?? legacyBgRunning)?.has(m.id) ?? false,
+    interrupted: Boolean(m.interrupted),
+    locked: m.locked,
+    hostRace: summarizeHostRaces(signals?.raceIndex?.get(m.id)),
+  });
+}
+
 /** 计算单个会话在「进行中优先」下的有效梯队（数值越小越靠前）。
  *  已归档节点自身回落空闲梯队，避免已归档旧错污染未归档祖先，
  *  同时允许子树中活跃后代的状态穿透归档中间层继续向上冒泡。 */
 export function sessionRankForSort(
-  m: Pick<SessionMeta, 'id' | 'status' | 'archived'>,
+  m: Pick<SessionMeta, 'id' | 'status' | 'archived' | 'interrupted'>,
   signals?: SidebarSortSignals,
 ): number {
   if (m.archived) return SESSION_STATUS_RANK.idle;
-  const inFlight = !!(signals?.sending?.[m.id] || signals?.dispatching?.[m.id]);
-  const hint = signals?.raceIndex ? hostRaceState(signals.raceIndex.get(m.id)).hint : null;
-  return effectiveSessionRank(m.status, {
-    dispatching: inFlight,
-    bgRunning: signals?.bgRunning?.has(m.id),
-    raceHint: hint ?? undefined,
-  });
+  const fromTable = signals?.activities?.get(m.id);
+  if (fromTable) return fromTable.rank;
+  return resolveSessionActivity({
+    status: m.status,
+    sending: Boolean(signals?.sending?.[m.id]),
+    dispatching: Boolean(signals?.dispatching?.[m.id]),
+    bgActive: signals?.bgRunning?.has(m.id) ?? false,
+    interrupted: Boolean(m.interrupted),
+    hostRace: summarizeHostRaces(signals?.raceIndex?.get(m.id)),
+  }).rank;
 }
 
 function minGroupRank(
@@ -258,22 +289,22 @@ export function applyFilter(
 ): SessionMeta[] {
   // 归档的会话不进侧栏 — 只在「已归档」入口里查看。
   let out = sessions.filter((s) => !s.archived);
+  const effectiveSignals: SidebarSortSignals =
+    !bgRunning || signals?.bgRunning ? signals ?? {} : { ...signals, bgRunning };
   if (f.status !== 'all') {
+    // 四类非 all 严格互斥，判据只认共享裁决的 displayPhase：
+    // running/awaiting/error/done 各取一相；interrupted/starting 只在「全部」可见。
     out = out.filter((s) => {
+      const phase = activityForSort(s, effectiveSignals, bgRunning).displayPhase;
       switch (f.status) {
         case 'running':
-          // 引擎启动中（starting）不是对话回合在途，不归入「进行中」筛选。
-          // 回合已收尾但引擎侧后台任务仍在跑（bg）同样算「进行中」—— 与行图标
-          // （RowIndicator 品牌三星）同口径，否则筛选里看不到正在工作的会话。
-          return s.status === 'running' || Boolean(bgRunning?.has(s.id));
+          return phase === 'running';
         case 'awaiting':
-          return s.status === 'awaiting';
+          return phase === 'awaiting';
         case 'error':
-          return s.status === 'error';
+          return phase === 'error';
         case 'done':
-          // 回合已收尾但引擎侧后台任务仍在跑的会话归「进行中」，不进「已完成」
-          //（与看板 done 列同口径，否则同一会话会同时出现在两个筛选里）。
-          return (s.status === 'idle' || s.status === 'closed') && !bgRunning?.has(s.id);
+          return phase === 'idle';
         default:
           return true;
       }
@@ -290,8 +321,6 @@ export function applyFilter(
     return [...out].sort((a, b) => b.createdAt - a.createdAt);
   }
   if (f.sort === 'status') {
-    const effectiveSignals: SidebarSortSignals =
-      signals?.bgRunning || !bgRunning ? signals ?? {} : { ...signals, bgRunning };
     const rankOf = (m: SessionMeta): number => sessionRankForSort(m, effectiveSignals);
     const familyRanks = bubbleFamilyRanks(allSessions, rankOf);
     return [...out].sort((a, b) => {
@@ -447,50 +476,39 @@ export function projectWorkspaceName(
 
 // ------------------------------------------------------------ race index
 
-/** 赛马状态按宿主会话预聚合：侧栏顶层一次建索引，行/组头 O(1) 查表，
- *  替代每行 `Object.values(races)` 的 O(N×M) 扫描（赛马流式期每帧都会重渲染）。 */
-export interface HostRaceState {
-  /** 名下有进行中的赛马（含被打断未恢复）。 */
+/** 赛马状态按宿主会话预聚合（共享真源 `@shared/sessionActivity`，契约 202）。
+ *  本项目只保留旧 `HostRaceState` 门面兼容：共享 summary + 最近一场完整模型。
+ *  侧栏新代码直接消费 `useSessionActivity*`，不再走这里拼活跃态。 */
+export interface HostRaceState extends HostRaceSummary {
+  /** 名下有进行中的赛马（含等人工处理；被打断的不算）。 */
   busy: boolean;
-  /** 行尾提示：等用户处理优先于进行中；无赛马为 null。 */
+  /** 旧行尾提示字段：只映射共享相位 awaiting/running；interrupted 独立为 null。 */
   hint: 'awaiting' | 'running' | null;
-  /** 名下最近一场赛马（标题右侧徽标数据源）。 */
+  /** 名下最近一场赛马（标题右侧徽标数据源），按共享 latestId 从原 list 找回。 */
   latest: RaceViewModel | null;
-  /** 最近一场赛马是否处于活跃展示态（非 config/done）。 */
-  latestActive: boolean;
 }
 
 export const EMPTY_RACES: Record<string, RaceViewModel> = {};
 export const EMPTY_RACE_LIST: RaceViewModel[] = [];
-export const NO_HOST_RACE: HostRaceState = { busy: false, hint: null, latest: null, latestActive: false };
+export const NO_HOST_RACE: HostRaceState = {
+  ...EMPTY_HOST_RACE_SUMMARY,
+  busy: false,
+  hint: null,
+  latest: null,
+};
 
-export function indexRacesByHost(races: Record<string, RaceViewModel>): Map<string, RaceViewModel[]> {
-  const map = new Map<string, RaceViewModel[]>();
-  for (const g of Object.values(races)) {
-    const host = g.parentSessionId;
-    if (!host) continue;
-    const list = map.get(host);
-    if (list) list.push(g);
-    else map.set(host, [g]);
-  }
-  return map;
-}
+export { indexRacesByHost } from '@shared/sessionActivity';
 
+/** 薄适配：共享 `summarizeHostRaces` 定相位/正交位，latest 按 latestId 从原 list 找回。 */
 export function hostRaceState(list: RaceViewModel[] | undefined): HostRaceState {
   if (!list || list.length === 0) return NO_HOST_RACE;
-  let busy = false;
-  let awaiting = false;
-  let running = false;
-  let latest: RaceViewModel | null = null;
-  for (const g of list) {
-    if (isRaceViewModelActive(g)) busy = true;
-    if (g.interrupted && g.stage !== 'done') awaiting = true;
-    else if (g.awaitingDecision || g.awaitingFinalize) awaiting = true;
-    else if (isRaceViewModelActive(g)) running = true;
-    if (!latest || g.updatedAt > latest.updatedAt) latest = g;
-  }
-  const latestActive = latest != null && latest.stage !== 'done' && latest.stage !== 'config';
-  return { busy, hint: awaiting ? 'awaiting' : running ? 'running' : null, latest, latestActive };
+  const summary = summarizeHostRaces(list);
+  return {
+    ...summary,
+    busy: summary.active,
+    hint: summary.phase === 'awaiting' ? 'awaiting' : summary.phase === 'running' ? 'running' : null,
+    latest: summary.latestId ? (list.find((g) => g.id === summary.latestId) ?? null) : null,
+  };
 }
 
 // ------------------------------------------------------------ tree rails（唯一真源 @shared/sessionTree，契约 202）

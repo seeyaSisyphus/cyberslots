@@ -15,8 +15,8 @@ import { Archive, CalendarClock, LayoutDashboard, Plus, Search, X } from 'lucide
 
 import { useChatStore } from '../store/chatStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
-import { useRaceStore } from '../store/raceStore';
 import { useXAgentStore } from '../store/xagentStore';
+import { useRaceStore } from '../store/raceStore';
 import { isRaceViewModelHostArchived } from '@shared/raceViewModel';
 import type { EngineId, WorkspaceInfo } from '@shared/types';
 import { useT } from '../i18n';
@@ -26,11 +26,11 @@ import { FolderBrowserModal } from './FolderBrowserModal';
 import { UsageQuickButton } from './UsageQuota';
 import { BrandMark } from './brand';
 import { useEdgeFade } from '../hooks/useEdgeFade';
-import { useBackgroundRunningIds } from '../hooks/useBackgroundRunningIds';
+import { useSessionActivityMap } from '../hooks/useSessionActivity';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { Tip } from './Tip';
 import { EdgeFade } from './FadeScroll';
-import { ArrangedRows, SidebarRaceIndexContext } from './sidebar/SessionRow';
+import { ArrangedRows } from './sidebar/SessionRow';
 import { GroupHeader, EmptyHint, ProjectGroup, WorkspaceGroup } from './sidebar/SidebarGroups';
 import { FilterMenu, GearMenu, type EnginePickOpts } from './sidebar/SidebarMenus';
 import {
@@ -38,7 +38,6 @@ import {
   arrange,
   filterEmptyGroups,
   groupSessions,
-  indexRacesByHost,
   isSidebarMember,
 } from './sidebar/sidebarModel';
 import { revealSidebarSession } from './sidebar/revealScroll';
@@ -69,20 +68,16 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
 
   // 赛马角色会话（raceId 标记）与 sidechat 临时分支（sidechat 标记）不入侧栏
   // —— 赛马寄生于宿主对话（🏇 入口查看）；sidechat 只活在右侧 SideChatPanel，关 tab 即删。
-  const sending = useChatStore((s) => s.sending);
-  const dispatching = useChatStore((s) => s.dispatching);
-  const bgRunning = useBackgroundRunningIds();
+  // 活跃态单一真源：整表快照供筛选/排序/组头/行共用（不再订阅整张 races 建索引）。
+  const activities = useSessionActivityMap();
   const xagentSignals = useXAgentStore((s) => s.parentSignals);
-  const races = useRaceStore((s) => s.races);
-  // 赛马状态按宿主会话预聚合（行/组头 O(1) 查表，替代每行 Object.values 扫描）。
-  const raceIndex = useMemo(() => indexRacesByHost(races), [races]);
   const sortSignals = useMemo(
-    () => ({ sending, dispatching, raceIndex, bgRunning, derivedFamilySignals: xagentSignals }),
-    [sending, dispatching, raceIndex, bgRunning, xagentSignals],
+    () => ({ activities, derivedFamilySignals: xagentSignals }),
+    [activities, xagentSignals],
   );
   const visible = useMemo(
-    () => applyFilter(sessions.filter(isSidebarMember), filter, worktreePending, sessions, bgRunning, sortSignals),
-    [sessions, filter, worktreePending, bgRunning, sortSignals],
+    () => applyFilter(sessions.filter(isSidebarMember), filter, worktreePending, sessions, undefined, sortSignals),
+    [sessions, filter, worktreePending, sortSignals],
   );
   // 分组排序跟随筛选菜单的「更新时间 / 进行中优先 / 创建时间」：工作区与项目同口径。
   const groups = useMemo(
@@ -100,14 +95,19 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   }, [freshWorkspaceId, sessions]);
   const archivedCount = useMemo(() => sessions.filter((s) => s.archived).length, [sessions]);
   // 总控制台入口角标：等你处理的会话数（awaiting/error）+ 等决策的赛马。
+  // selector 只返回计数，赛马流式字段变化不会导致侧栏重渲染。
+  const raceDecisionCount = useRaceStore((s) => {
+    const archivedIds = new Set(sessions.filter((session) => session.archived).map((session) => session.id));
+    return Object.values(s.races).filter(
+      (race) => race.awaitingDecision && !isRaceViewModelHostArchived(race, archivedIds),
+    ).length;
+  });
   const inboxCount = useMemo(() => {
-    // 宿主已归档的赛马不计入角标（与总控台泳道/待办口径一致）。
-    const archivedIds = new Set(sessions.filter((s) => s.archived).map((s) => s.id));
     return (
       sessions.filter((m) => !m.archived && !m.raceId && !m.sidechat && (m.status === 'awaiting' || m.status === 'error')).length +
-      Object.values(races).filter((g) => g.awaitingDecision && !isRaceViewModelHostArchived(g, archivedIds)).length
+      raceDecisionCount
     );
-  }, [sessions, races]);
+  }, [sessions, raceDecisionCount]);
 
   // 分组头“+”快捷创建 — 先选引擎再建会话，避免进会话后切引擎产生分支
   const createSession = useChatStore((s) => s.createSession);
@@ -185,7 +185,6 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
     }
   };
   return (
-    <SidebarRaceIndexContext.Provider value={raceIndex}>
       <aside
         style={{ width: sidebarWidth }}
         className={`flex shrink-0 flex-col ${overlay ? 'h-full rounded-r-2xl bg-bg-canvas' : 'bg-transparent'
@@ -385,7 +384,6 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
           }}
         />
       </aside>
-    </SidebarRaceIndexContext.Provider>
   );
 }
 

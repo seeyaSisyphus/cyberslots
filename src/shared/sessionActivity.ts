@@ -74,10 +74,11 @@ export interface HostRaceViewModel {
   updatedAt: number;
 }
 
-/** 赛马投影容器：桌面/手机 store 以 Record 存储，列表页以数组消费。 */
-export type HostRaceCollection =
-  | readonly HostRaceViewModel[]
-  | Readonly<Record<string, HostRaceViewModel>>;
+/** 赛马投影容器：桌面/手机 store 以 Record 存储，列表页以数组消费。
+ *  泛型保持调用点原始 `RaceViewModel` 子类型（侧栏徽标需要完整模型，不能收窄成最小子集）。 */
+export type HostRaceCollection<T extends HostRaceViewModel = HostRaceViewModel> =
+  | readonly T[]
+  | Readonly<Record<string, T>>;
 
 export type HostRacePhase = 'awaiting' | 'running' | 'interrupted' | null;
 
@@ -112,18 +113,25 @@ function isTerminalRaceStage(stage: RaceStage): boolean {
   return stage === 'config' || stage === 'done';
 }
 
-function isHostRaceArray(races: HostRaceCollection): races is readonly HostRaceViewModel[] {
+function isHostRaceArray<T extends HostRaceViewModel>(
+  races: HostRaceCollection<T>,
+): races is readonly T[] {
   return Array.isArray(races);
 }
 
-function hostRaceList(races: HostRaceCollection | undefined): readonly HostRaceViewModel[] {
+function hostRaceList<T extends HostRaceViewModel>(
+  races: HostRaceCollection<T> | undefined,
+): readonly T[] {
   if (!races) return [];
   return isHostRaceArray(races) ? races : Object.values(races);
 }
 
-/** 按宿主会话聚合赛马投影：侧栏/首页一次建索引，避免每行扫描整张 races。 */
-export function indexRacesByHost(races: HostRaceCollection | undefined): Map<string, HostRaceViewModel[]> {
-  const index = new Map<string, HostRaceViewModel[]>();
+/** 按宿主会话聚合赛马投影：侧栏/首页一次建索引，避免每行扫描整张 races。
+ *  泛型只为保留调用点完整模型类型，运行语义与字段读取不变。 */
+export function indexRacesByHost<T extends HostRaceViewModel>(
+  races: HostRaceCollection<T> | undefined,
+): Map<string, T[]> {
+  const index = new Map<string, T[]>();
   for (const race of hostRaceList(races)) {
     const hostId = race.parentSessionId;
     if (!hostId) continue;

@@ -6,7 +6,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import Sidebar from './Sidebar';
 import { useChatStore } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
+import { useXAgentStore } from '../store/xagentStore';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
+import { activityRace } from '../../../../test/sessionActivityHookFixture';
 
 class FakeResizeObserver {
   observe(): void {}
@@ -40,10 +42,12 @@ describe('Sidebar 桌面端折叠态左侧图标天体星轨 (PlanetOrbit)', () 
     container = document.createElement('div');
     document.body.appendChild(container);
     useRaceStore.setState({ races: {} });
+    useXAgentStore.setState({ parentSignals: {} });
     useChatStore.setState({
       sessions: [],
       sending: {},
       dispatching: {},
+      ui: {},
       archivedOpen: false,
       settings: {
         ...useChatStore.getState().settings!,
@@ -172,6 +176,59 @@ describe('Sidebar 桌面端折叠态左侧图标天体星轨 (PlanetOrbit)', () 
     // 展开：收回星轨
     await click(projBtn);
     expect(projBtn!.querySelector('.engine-orbit-ring')).toBeNull();
+  });
+
+  it('工作区折叠态：宿主赛马 running 激活星轨；awaiting/interrupted 不激活（独立相位）', async () => {
+    const ws: WorkspaceInfo = {
+      id: 'ws-race',
+      name: 'race-workspace',
+      folders: ['D:\\repo\\race'],
+      createdAt: 100,
+    };
+    useChatStore.setState({
+      settings: {
+        ...useChatStore.getState().settings!,
+        workspaces: [ws],
+      },
+      sessions: [baseSession({ id: 'host', workspaceId: 'ws-race', status: 'idle' })],
+    });
+
+    useRaceStore.setState({
+      races: { rp: activityRace({ id: 'rp', host: 'host', stage: 'planning', updatedAt: 100 }) },
+    });
+    await renderSidebar();
+    const wsBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('race-workspace'));
+    expect(wsBtn).toBeTruthy();
+    await click(wsBtn);
+    expect(wsBtn!.querySelector('.engine-orbit-ring'), '赛马 running 折叠应挂星轨').toBeTruthy();
+    await click(wsBtn);
+
+    // awaitingDecision：等待人工，不亮运行星轨
+    useRaceStore.setState({
+      races: {
+        ra: activityRace({
+          id: 'ra',
+          host: 'host',
+          stage: 'judging',
+          awaitingDecision: true,
+          updatedAt: 200,
+        }),
+      },
+    });
+    await act(async () => {});
+    await click(wsBtn);
+    expect(wsBtn!.querySelector('.engine-orbit-ring'), '赛马 awaiting 不应亮运行星轨').toBeNull();
+    await click(wsBtn);
+
+    // interrupted：独立打断相位，同样不亮运行星轨
+    useRaceStore.setState({
+      races: {
+        ri: activityRace({ id: 'ri', host: 'host', stage: 'building', interrupted: true, updatedAt: 300 }),
+      },
+    });
+    await act(async () => {});
+    await click(wsBtn);
+    expect(wsBtn!.querySelector('.engine-orbit-ring'), '赛马 interrupted 不应亮运行星轨').toBeNull();
   });
 
   it('工作区图标跨端同构：展开与折叠态均恒定为 Layers 图标（不退化为普通 FolderOpen 丢失身份）', async () => {

@@ -5,6 +5,10 @@ import { describe, expect, it } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
 import type { RaceViewModel } from '@shared/raceViewModel';
+import {
+  resolveSessionActivity,
+  summarizeHostRaces,
+} from '@shared/sessionActivity';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 
@@ -189,11 +193,13 @@ describe('赛马状态按宿主预聚合', () => {
     expect(hostRaceState([planning]).hint).toBe('running');
   });
 
-  it('被打断未恢复 → busy 且提示等处理', () => {
+  it('被打断未恢复 → 独立 interrupted 相位（busy=false、hint 不再冒充 awaiting）', () => {
     const interrupted = race('i', 'h', { stage: 'building', interrupted: true });
     const state = hostRaceState([interrupted]);
     expect(state.busy).toBe(false);
-    expect(state.hint).toBe('awaiting');
+    expect(state.hint).toBeNull();
+    expect(state.phase).toBe('interrupted');
+    expect(state.hasInterrupted).toBe(true);
   });
 });
 
@@ -401,5 +407,92 @@ describe('applyFilter & groupSessions · 进行中优先（status 排序）', ()
     const statusSignals = { ...signals, bgRunning };
     const byStatus = applyFilter(all, statusFilter, {}, all, bgRunning, statusSignals);
     expect(byStatus.map((m) => m.id)).toEqual(['root', 'host', 'newer']);
+  });
+});
+
+describe('applyFilter · 四类非 all 严格互斥（共享 displayPhase）', () => {
+  const statusFilter = { ...DEFAULT_FILTER, sort: 'status' as const };
+  const race = (id: string, host: string, patch: Partial<RaceGroup> = {}): RaceViewModel =>
+    makeTestRaceViewModel({ id, parentSessionId: host, stage: 'planning', updatedAt: 1, ...patch });
+
+  const run = meta('run', { status: 'running', updatedAt: 9000 });
+  const bg = meta('bg', { status: 'idle', updatedAt: 8500 });
+  const raceRun = meta('race-run', { status: 'idle', updatedAt: 8000 });
+  const raceWait = meta('race-wait', { status: 'idle', updatedAt: 7000 });
+  const mixed = meta('mixed', { status: 'idle', updatedAt: 6000 });
+  const interrupted = meta('int', { status: 'idle', interrupted: { at: 1 }, updatedAt: 5000 });
+  const raceInterrupted = meta('race-int', { status: 'idle', updatedAt: 4000 });
+  const starting = meta('start', { status: 'starting', updatedAt: 3000 });
+  const idle = meta('idle', { status: 'idle', updatedAt: 2000 });
+  const err = meta('err', { status: 'error', updatedAt: 1000 });
+  const wait = meta('wait', { status: 'awaiting', updatedAt: 500 });
+  const all = [run, bg, raceRun, raceWait, mixed, interrupted, raceInterrupted, starting, idle, err, wait];
+  const bgSet = new Set(['bg']);
+  const raceIndex = indexRacesByHost({
+    rr: race('rr', 'race-run', { stage: 'building' }),
+    rw: race('rw', 'race-wait', { stage: 'judging' }),
+    rm1: race('rm1', 'mixed', { stage: 'judging' }),
+    rm2: race('rm2', 'mixed', { stage: 'building' }),
+    ri: race('ri', 'race-int', { stage: 'building', interrupted: true }),
+  });
+  const signals = { raceIndex, bgRunning: bgSet };
+  const idsFor = (status: 'running' | 'awaiting' | 'error' | 'done'): string[] =>
+    applyFilter(all, { ...statusFilter, status }, {}, all, bgSet, signals).map((m) => m.id);
+
+  it('running / awaiting / error / done 各取一相、互不重叠；interrupted/starting 仅 all 可见', () => {
+    const running = idsFor('running');
+    const awaiting = idsFor('awaiting');
+    const error = idsFor('error');
+    const done = idsFor('done');
+    expect(running).toEqual(['run', 'bg', 'race-run']);
+    // mixed 的 displayPhase=awaiting（等待人工优先展示），但 rank 仍按 running 梯队排前。
+    expect(awaiting).toEqual(['mixed', 'race-wait', 'wait']);
+    expect(error).toEqual(['err']);
+    expect(done).toEqual(['idle']);
+    for (const a of [running, awaiting, error, done]) {
+      for (const b of [running, awaiting, error, done]) {
+        if (a === b) continue;
+        expect(a.some((id) => b.includes(id)), '四类筛选必须严格互斥').toBe(false);
+      }
+    }
+    // interrupted / starting 只在「全部」出现：绝不被塞进 done 或其它相位。
+    expect([...running, ...awaiting, ...error, ...done]).not.toContain('int');
+    expect([...running, ...awaiting, ...error, ...done]).not.toContain('race-int');
+    expect([...running, ...awaiting, ...error, ...done]).not.toContain('start');
+  });
+
+  it('同宿主 awaiting+running：排序按 running 梯队（rank），筛选仍按 displayPhase awaiting', () => {
+    const mixedRank = sessionRankForSort(mixed, signals);
+    expect(mixedRank).toBe(sessionRankForSort(raceRun, signals));
+    expect(mixedRank).toBeLessThan(sessionRankForSort(raceWait, signals));
+    // 混合宿主在「进行中优先」排序里与纯 running 同梯队，但筛选归 awaiting（displayPhase 优先等待人工）。
+    const sorted = applyFilter(all, statusFilter, {}, all, bgSet, signals);
+    expect(sorted.indexOf(mixed)).toBeLessThan(sorted.indexOf(raceWait));
+    expect(idsFor('awaiting')).toContain('mixed');
+    expect(idsFor('running')).not.toContain('mixed');
+  });
+
+  it('done 严格排除 interrupted / 活跃赛马 / starting；activities 整表优先于旧 signals', () => {
+    const activities = new Map(
+      all.map((m) => [
+        m.id,
+        resolveSessionActivity({
+          status: m.status,
+          interrupted: Boolean(m.interrupted),
+          bgActive: bgSet.has(m.id),
+          hostRace: summarizeHostRaces(raceIndex.get(m.id)),
+        }),
+      ]),
+    );
+    expect(
+      applyFilter(all, { ...statusFilter, status: 'done' }, {}, all, undefined, { activities }).map((m) => m.id),
+    ).toEqual(['idle']);
+
+    const mixedActivity = activities.get('mixed');
+    expect(mixedActivity).toBeDefined();
+    expect(sessionRankForSort(mixed, { activities })).toBe(mixedActivity!.rank);
+    // 已归档节点无论 activities 给什么梯队都回落 idle。
+    const archived = meta('arch', { status: 'error', archived: true, updatedAt: 9999 });
+    expect(sessionRankForSort(archived, { activities })).toBe(sessionRankForSort(meta('plain-idle')));
   });
 });

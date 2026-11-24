@@ -16,17 +16,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, Folder, FolderOpen, Layers, Pencil, Plus, Trash2 } from 'lucide-react';
 
-import { isRaceViewModelActive } from '@shared/raceViewModel';
 import type { EngineId, SessionMeta, WorkspaceInfo } from '@shared/types';
 
 import { useChatStore } from '../../store/chatStore';
-import { useRaceStore } from '../../store/raceStore';
 import { useSidebarLayoutStore } from '../../store/sidebarLayoutStore';
 import { rlog } from '../../log/logger';
 import { useT } from '../../i18n';
 import { GROUP_VISIBLE_DEFAULT, GROUP_VISIBLE_STEPS, groupShowMoreCopyKind, groupStepIncrement, nextGroupVisibleLimit } from '@shared/groupExpand';
 import { pathKey } from '../../workspaceContext';
-import { useBackgroundRunningIds } from '../../hooks/useBackgroundRunningIds';
+import {
+  getSessionActivitySnapshot,
+  useSessionActivityMap,
+} from '../../hooks/useSessionActivity';
+import type { SessionActivitySnapshot } from '@shared/sessionActivity';
 import { useBatchSessionMutation } from '../../hooks/useBatchSessionMutation';
 import { CollapsibleGroup } from '../CollapsibleGroup';
 import DotMenu from '../DotMenu';
@@ -34,13 +36,12 @@ import { OpenInList } from '../OpenInRail';
 import { BrandSpinner } from '../brand';
 import { Tip } from '../Tip';
 import { EnginePick, type EnginePickOpts } from './SidebarMenus';
-import { ArrangedRows, SidebarLeadSlot, useSidebarRaceIndex } from './SessionRow';
+import { ArrangedRows, SidebarLeadSlot } from './SessionRow';
 import { REVEAL_PAGE_CONTEXT_ROWS } from './revealScroll';
 import {
   GROUP_VISIBLE_LIMIT,
   arrange,
   groupLimitKey,
-  hostRaceState,
   inProject,
   isLiveProjectMember,
   isLiveWorkspaceMember,
@@ -53,17 +54,11 @@ interface ArchiveAllResult {
   failed: number;
 }
 
-/** 归档拦截：锁定对话、会话正在跑，或名下有进行中的赛马（被打断的不算）。
- *  非响应式取快照 — 批量归档与点击时兜底用；行内按钮的反应式
- *  禁用态在 SessionRow 里另行订阅。 */
+/** 归档拦截：唯一真源 = 共享活跃快照的 `archiveBlocked`（锁定/回合/投递/赛马/undoing/
+ *  压缩全覆盖）。非响应式取快照 — 批量归档与点击时兜底用；行内按钮的禁用态在
+ *  SessionRow 里由同一快照响应式渲染。 */
 export function archiveBlocked(meta: SessionMeta): boolean {
-  if (meta.locked) return true;
-  if (meta.status === 'running' || meta.status === 'starting' || meta.status === 'awaiting') return true;
-  // 用户刚发送、引擎尚未回 starting/running 时 meta.status 可能仍是 idle/closed；
-  // sending/dispatching 瞬态同样拦截，避免动作层把「正在启动」的会话归档。
-  const store = useChatStore.getState();
-  if (store.sending[meta.id] || store.dispatching[meta.id]) return true;
-  return Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === meta.id && isRaceViewModelActive(g));
+  return getSessionActivitySnapshot(meta.id).archiveBlocked;
 }
 
 /** 批量归档的共享执行状态（Workspace / Project 组共用）：
@@ -231,9 +226,18 @@ export function EmptyHint(): JSX.Element {
 
 /** 折叠态态势摘要：待处理警示点 / 未读金点 + 组内可见会话数微胶囊（>0 才渲染）。
  *  展开态不渲染任何摘要 —— 会话行自身已承载全部状态，摘要只服务于「收起后仍看得见」。 */
-function CollapsedSummary({ sessions }: { sessions: SessionMeta[] }): JSX.Element | null {
+function CollapsedSummary({
+  sessions,
+  activities,
+}: {
+  sessions: SessionMeta[];
+  activities: ReadonlyMap<string, SessionActivitySnapshot>;
+}): JSX.Element | null {
   if (sessions.length === 0) return null;
-  const attention = sessions.some((m) => m.status === 'awaiting' || m.status === 'error');
+  const attention = sessions.some((m) => {
+    const activity = activities.get(m.id);
+    return Boolean(activity?.isAwaiting || activity?.isError || activity?.isInterrupted);
+  });
   const unread = sessions.some((m) => m.unread);
   return (
     <span className="flex shrink-0 items-center gap-1 self-center">
@@ -315,23 +319,15 @@ export function WorkspaceFoldersTip({ workspace }: { workspace: WorkspaceInfo })
   );
 }
 
-/** 组内是否有在跑会话（running / sending / 投递在途 dispatching / 后台任务仍存活 /
- *  名下赛马在跑）—— 折叠态星轨的数据源，与行图标（RowIndicator 品牌三星）同口径。 */
+/** 组内是否有在跑会话 —— 直接读共享活跃快照的 `isRunning`（回合/投递/后台/赛马同源），
+ *  折叠态星轨与行图标（RowIndicator 品牌三星）同口径。 */
 function useGroupRunning(
   sessions: SessionMeta[],
-  sending: Record<string, boolean>,
-  dispatching: Record<string, boolean>,
-  bgRunning: ReadonlySet<string>,
+  activities: ReadonlyMap<string, SessionActivitySnapshot>,
 ): boolean {
-  const raceIndex = useSidebarRaceIndex();
   return useMemo(
-    () =>
-      sessions.some((m) => {
-        if (m.status === 'running' || Boolean(sending[m.id]) || Boolean(dispatching[m.id])) return true;
-        if (bgRunning.has(m.id)) return true;
-        return hostRaceState(raceIndex.get(m.id)).busy;
-      }),
-    [sessions, sending, dispatching, bgRunning, raceIndex],
+    () => sessions.some((m) => activities.get(m.id)?.isRunning === true),
+    [sessions, activities],
   );
 }
 
@@ -405,8 +401,7 @@ export function WorkspaceGroup({
   // 口径与展示集同源（isLiveWorkspaceMember）：不入侧栏的 sidechat 分支/赛马角色
   // 会话不算成员 —— 用户看不见它们，也就无从归档，计入会永久卡住移除。
   const hasSessions = useChatStore((s) => s.sessions.some((x) => isLiveWorkspaceMember(x, workspace.id)));
-  const sending = useChatStore((s) => s.sending);
-  const dispatching = useChatStore((s) => s.dispatching);
+  const activities = useSessionActivityMap();
   const collapsed = useChatStore((s) => Boolean(s.collapsedWorkspaces[workspace.id]));
   const toggleWorkspaceCollapse = useChatStore((s) => s.toggleWorkspaceCollapse);
   const expanded = !collapsed;
@@ -415,8 +410,7 @@ export function WorkspaceGroup({
   const visibleCount = useSidebarLayoutStore((s) => s.groupVisibleLimits[limitKey] ?? GROUP_VISIBLE_LIMIT);
   const setGroupVisibleLimit = useSidebarLayoutStore((s) => s.setGroupVisibleLimit);
 
-  const bgRunning = useBackgroundRunningIds();
-  const hasRunningSession = useGroupRunning(sessions, sending, dispatching, bgRunning);
+  const hasRunningSession = useGroupRunning(sessions, activities);
   const orbitActive = !expanded && hasRunningSession;
   const [menuOpen, setMenuOpen] = useState(false);
   const [pickOpen, setPickOpen] = useState(false);
@@ -467,7 +461,7 @@ export function WorkspaceGroup({
             </SidebarLeadSlot>
             <span className={`min-w-0 truncate ${expanded ? 'font-medium' : 'text-ink-soft'}`}>{main}</span>
             {/* 移除常驻 ×目录数与尾部 +xx 项目挤占（完整目录明细由右侧悬浮卡承载）；折叠态仅展示会话状态摘要 */}
-            {collapsed && <CollapsedSummary sessions={sessions} />}
+            {collapsed && <CollapsedSummary sessions={sessions} activities={activities} />}
           </button>
         </Tip>
         <DotMenu
@@ -565,8 +559,7 @@ export function ProjectGroup({
     const wsIds = new Set((s.settings?.workspaces ?? []).map((w) => w.id));
     return s.sessions.some((x) => isLiveProjectMember(x, cwd, wsIds));
   });
-  const sending = useChatStore((s) => s.sending);
-  const dispatching = useChatStore((s) => s.dispatching);
+  const activities = useSessionActivityMap();
   const projectKey = pathKey(cwd);
   const collapsed = useChatStore((s) => Boolean(s.collapsedProjects[projectKey]));
   const toggleProjectCollapse = useChatStore((s) => s.toggleProjectCollapse);
@@ -576,8 +569,7 @@ export function ProjectGroup({
   const visibleCount = useSidebarLayoutStore((s) => s.groupVisibleLimits[limitKey] ?? GROUP_VISIBLE_LIMIT);
   const setGroupVisibleLimit = useSidebarLayoutStore((s) => s.setGroupVisibleLimit);
 
-  const bgRunning = useBackgroundRunningIds();
-  const hasRunningSession = useGroupRunning(sessions, sending, dispatching, bgRunning);
+  const hasRunningSession = useGroupRunning(sessions, activities);
   const orbitActive = !expanded && hasRunningSession;
   const [menuOpen, setMenuOpen] = useState(false);
   const [pickOpen, setPickOpen] = useState(false);
@@ -638,7 +630,7 @@ export function ProjectGroup({
               )}
             </SidebarLeadSlot>
             <span className={`min-w-0 truncate ${expanded ? 'font-medium' : 'text-ink-soft'}`}>{name}</span>
-            {collapsed && <CollapsedSummary sessions={sessions} />}
+            {collapsed && <CollapsedSummary sessions={sessions} activities={activities} />}
           </button>
         </Tip>
         <DotMenu
