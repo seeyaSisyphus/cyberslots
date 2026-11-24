@@ -1,5 +1,15 @@
 # 4.81 手机端首页品牌化与拉霸动效 · 首屏占位态 · 会话转场平滑化 · 状态徽章对齐
 
+## 0. 首页 / 卡片 / 组头 / 搜索活跃态同源（2026-11-25 追加，功能设计遗漏收口 · 契约 681）
+
+背景与判据：手机首页卡片、折叠组头与搜索面板此前各自拼装运行态（`status === 'running'` / `dispatching` / `digests.bg` / `mobileRaceHintForSession`），与桌面侧栏、自动任务选择器口径不一；`HomePage.isSessionActive`（分页豁免）还把 `error` 一并算作活跃、并逐会话重复调两次 `mobileRaceHintForSession`。收口到双端共用的 `@shared/sessionActivity` 裁决核与手机端 `useSessionActivity` 签名订阅层（详见 [index.md](../index.md) 与 [00-changelog.md](../00-changelog.md) 同日条目）：
+
+- **① `SessionCard`** —— 删除 `dispatching` / `digests` / `raceViewModels` 本地拼装，改读 `useSessionActivity(session.id)` + `useHostRaceSummary`：`busy = activity.isRunning`、`raceAwaiting = displayPhase === 'awaiting' && source === 'race'`、`engineStarting = displayPhase === 'starting'`、`bgRunning = activity.bgRunning`；左滑归档闸口走共享 `isSessionArchiveBlocked`（`dispatching: activity.inFlight`、`raceActive: activity.raceActive`），且 `locked` 分支前置（锁定会话仍走独立锁定提示，不并入忙态阻尼墙）；行内「继续处理」只在 `!isSessionTurnActive && status !== 'starting' && !busy && !bgRunning && !raceAwaiting` 时出现，赛马待决策 / 后台活跃不被当成可恢复回合。
+- **② `PositionGroupHeader`** —— 折叠态星轨只认 `activity.isRunning`（赛马待决策 / 被打断不转），右侧状态微点认 `isAwaiting || isError || isInterrupted`；删除整张 `raceViewModels` 订阅。
+- **③ `HomePage`** —— `isSessionActive`（超出默认展示数的活跃会话豁免）= `isRunning || isAwaiting || isInterrupted`（`error` / `starting` / `idle` 不再豁免）；`sortSessions(..., activities)` 的 `rankOf` 优先取快照 `rank`，赛马家族时间冒泡改由 `useMobileHostRaceActiveAt()` 只提供 `activeAt`；删除循环内重复的 `mobileRaceHintForSession` 调用。
+- **④ `RaceStatusPill` / `sessionTree` / `SearchSheet`** —— `mobileRaceHintForSession` / `raceHostSignals` 实现体上提到 `@shared/sessionActivity`，本模块只保留同名 re-export；`raceFamilyUniverse` / `sortSessions` 接受 `number | RaceSortSignal` 两种等价输入；搜索面板同接 `useMobileHostRaceActiveAt()`。
+- **验证** —— 手机端定向 `SessionCard.bgBadge.test.tsx` / `RaceStatusPill.test.ts` / `sessionTree.test.ts` / `HomePage.interrupted.test.tsx` **4 文件 59 例全绿**（收尾复核）；`arch-budget-guard` 新增越界 0（`HomePage.tsx` 语句与分支净减）。首页真实观感与分页豁免**待用户实测**。
+
 ## 1. 概述与背景
 
 本模块聚焦手机端（PWA `mobile/`）首页品牌质感、连接状态反馈、页面级转场流畅度以及会话状态徽章规范的系统收口，解决多处功能设计遗漏与视觉体验断裂：

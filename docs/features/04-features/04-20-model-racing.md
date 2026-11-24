@@ -1,4 +1,11 @@
 # 4.20 大模型赛马（竞争式规划工作流，DAG 编排）
+- **宿主赛马聚合唯一真源与相位语义（2026-11-25，功能设计遗漏收口，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目 · 契约 681）**：
+  - **判据**：宿主赛马聚合此前有三套副本 —— 桌面 `sidebarModel.hostRaceState`、手机 `RaceStatusPill.mobileRaceHintForSession` / `raceHostSignals`、主进程萌宠完全不读赛马；三者对 `interrupted` / `judging` 初审 / 多场并存的相位判定各不相同。属「赛马只规划了单场展示，未规划宿主级正交事实与跨端聚合真源」的功能设计遗漏。
+  - **① 三端一套聚合（`src/shared/sessionActivity.ts`）** —— `summarizeHostRaces(list)` 输出正交位 `hasRace` / `hasAwaiting` / `hasRunning` / `hasInterrupted` / `active` + 展示相位 `phase` + `latestId` / `latestActive`；`indexRacesByHost`（保留调用点完整模型类型）、`collectHostRaceActiveAt`（仅顶层排序用）、`encode/parseHostRaceStatusSignature`（低频签名）同批落地。桌面 `hostRaceState`、手机 `mobileRaceHintForSession` / `raceHostSignals` 均降为薄委托或一行 re-export，公开符号零破坏；主进程萌宠、远程归档闸口与双端自动任务 / 侧栏 / 首页共享同一份。
+  - **② 相位口径** —— AI 初审执行中的 `judging` 没有 awaiting 位 → 落进 `hasRunning`（星轨常亮）；只有 `awaitingDecision` / `awaitingFinalize` 进 `hasAwaiting`；`phase` 优先级 `awaiting > running > interrupted > null`；`active = hasRunning || hasAwaiting`（被打断不算 active，宿主仍可归档）。
+  - **③ 多场同宿主解耦** —— 待决策场与执行中场并存时 `hasRunning` 仍为真 → 星轨不熄；`hasInterrupted` 只作独立提示位，绝不覆盖同宿主新开跑的场次。
+  - **④ 高频字段隔离** —— `activity` / `elapsedMs` / `updatedAt` / `activeAt` / `seq` 一律不进状态签名（行级卡片、折叠组头、自动任务列表不因流式帧重渲染），`activeAt` 只交给顶层排序器做家族时间冒泡。
+  - **验证** —— `src/shared/sessionActivity.test.ts`（真值表含 `judging` 初审 / 待决策 / 定稿 / 被打断 / 混合相位 / 签名幂等）与双端 Hook 用例共 **3 文件 38 例全绿**（收尾复核）。
 - **★ 单选手补跑失败隔离 · 剔除清账 · 初审失败态 · 泳道陈旧缓存（2026-10-05，功能设计遗漏收口，契约 339）**：用户附手机端三张实拍截图报障一组同场（三选手赛马 `84a3295b`）症状：①「选手 C 一开始失败我剔除后，还提示赛马失败有个报错」；②「选手 B 已冲线，但子代理还在执行」；③「初审已冲线，但实际失败」。逐条落主进程日志与落盘消息对账后确认为四处功能设计遗漏（非纯代码 bug），同批收口：
   - **① 补跑链失败误判整场（`RaceOrchestrator.safe(…, lane)`）** —— 现场日志：C 引擎持续 `Internal error` → 用户点 C 泳道重试 → 补跑链再失败 → `safe()` 通用分支**摘掉 `chainActive` 并落 `interrupted/error`**，而此刻 A/B 回合仍在跑、主阶段链活着。后果连锁：错误横幅「赛马失败」不消；因 `chainActive` 被误摘，点「继续」时 `resume` 的「链活着只消横幅」守卫失效 → 重跑 `runPlanning` 对在跑的 A/B 双发 prompt → 撞自动发送门再报一次错（现场日志两条 `AUTOMATED_PROMPT_BLOCKED`）。修法：`safe()` 增第三参 `lane`（`retryRacer` / `retryRacerIfMissing` 传入被补跑选手），**主链活着时补跑失败只 `log.warn` 不上浮** —— 该选手泳道自身已呈停止态，整场并未失败；主链收尾时若其仍缺产物会按原口径抛错，被剔除则照常推进。
   - **② 剔除不清旧账（`eliminateRacer`）** —— 链活着时剔除只 `return`，此前挂着的错误/打断横幅（必然是被剔者或其泳道重试留下的旧账）继续显示，表现为「剔除后仍提示赛马失败」。修法：链活着时 `clearInterrupted(g)` 清掉旧账；**剩余选手若真有失败，链收尾会重新抛出并落新横幅**，不丢失真实错误。链已死且剩余产物齐的代为推进分支不变。

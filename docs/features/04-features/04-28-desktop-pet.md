@@ -1,4 +1,10 @@
 # 4.28 桌面萌宠（Desktop Pet，2026-08-12）
+- **萌宠接入宿主赛马活跃态（2026-11-25，功能设计遗漏收口，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目 · 契约 681）**：
+  - **判据**：萌宠此前只按会话本体 + 后台任务分桶（`boardSessionLane` + `isBackgroundRunning`），单跑一场赛马时宿主 `status` 仍是 `idle`，萌宠误显空闲、悬浮气泡也列不出该任务，与首页 / 侧栏 / 总控台的赛马可见性不一致。
+  - **① 注入只读赛马投影（`src/main/pet/PetWindow.ts` / `src/main/index.ts`）** —— 新增 `bindRaces(race, domainBus)`：只读 `RaceManager.viewModels({ includeBodies: false })`（不另读 `RaceGroup` 阶段）、`race.updated` 事件触发 `syncStatus()`；`destroy` 成对解绑 `offRaceUpdated`，重复绑定先退旧 listener。`index.ts` 在 `new PetWindow(...)` 后装配。
+  - **② 统一裁决取任务种类** —— `boardActivityRows()` 把每个看板会话裁决成 `{ session, lane, activity, hostRace }`，`boardTaskKind()` 优先级 `awaiting > error > working`：赛马待决策 → `awaiting`（气泡「等待你的审批」）、赛马在跑（含 AI 初审）→ `working`、被打断 → `error`（文案「任务已被手动打断」）；心境仲裁复用既有 `tempMoodTimer` / `lastMood` 去重，临时庆祝 / 报错心境不被打断。
+  - **③ 控制面边界** —— 后台任务与赛马只影响展示分桶，不把宿主当成「可取消回合」；总控台普通泳道仍显式不叠加赛马（见 §4.18）。
+  - **验证** —— 新建 `src/main/pet/PetWindow.race.test.ts`（7 例：只读赛马投影构造、仅赛马宿主的任务采集 / 文案 / 心境、`race.updated` 退订）全绿；定向与 `rpcHandler.sessionLifecycle.test.ts` 合计 **2 文件 20 例全绿**（收尾复核）。真机气泡观感**待用户实测**。
 - **定位与自包含架构**：主窗最小化或失焦（点窗口外空白、被外侧程序顶到后面）时桌面浮现透明无边框萌宠（100×96，静态素体 `f1.png` + 七态矢量面屏，见 §4.28.7）；页面/帧/preload 全在 `resources/slotbot/` 自包含（不经过渲染层构建，dev 直读仓库 resources，打包经 extraResources `slotbot → slotbot` 落 process.resourcesPath）；主进程 `src/main/pet/PetWindow.ts` 只做窗口生命周期 + minimize/blur ↔ restore/focus/show/closed 的 show/hide 联动 + pet:click 路由 + 拖动管理（`blur` 覆盖「点窗口外空白」与「被外侧程序顶到后面」两类失焦；主窗关闭时销毁萌宠窗）。
 - **显示模式三态（`settings.pet: 'overlay' | 'desktop' | 'off'`，默认 overlay）**：overlay = `alwaysOnTop` 置顶可盖在其他程序上；desktop = 普通层级只出现在桌面、被打开的程序遮挡；off = 完全关闭（窗未建时 `show()` 直接返回不创建；已建的 `applyMode()` 即隐藏）。设置入口 = 设置→**桌面萌宠独立顶级分类**（PawPrint 图标，排在存储之后、关于之前；设置页分类体系见 §4.10）Segmented 三档，`commit` 落盘后主进程 `settingsSet` 钩子 `pet.applyMode()` 即时生效不重启。
 - **点击恢复主窗**：点击手势（移动未超阈值）→ 拉杆下拉 + 面屏保持当前心境 → 立即 `petAPI.clicked()` → 主进程 `main.restore()`（minimized 时）+ show + focus 并隐藏自身；状态不残留（下次显示回归正常动效）。

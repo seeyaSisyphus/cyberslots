@@ -2996,6 +2996,23 @@
         "mobile/src/components/MobileAntigravitySessionSwitch.tsx",
         "mobile/src/components/SelectSheet.tsx"
       ]
+    },
+    "681": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/sessionActivity.test.ts",
+        "src/renderer/src/hooks/useSessionActivity.test.tsx",
+        "mobile/src/hooks/useSessionActivity.test.tsx",
+        "scripts/check-reuse.mjs"
+      ],
+      "owner": [
+        "src/shared/sessionActivity.ts",
+        "src/shared/boardSessions.ts",
+        "src/renderer/src/hooks/useSessionActivity.ts",
+        "mobile/src/hooks/useSessionActivity.ts",
+        "src/renderer/src/components/sidebar/sidebarModel.ts",
+        "src/main/pet/PetWindow.ts"
+      ]
     }
   }
 }

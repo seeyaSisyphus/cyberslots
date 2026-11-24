@@ -1,4 +1,13 @@
 # 4.1 会话与侧栏
+- **对话活跃态单一真源：侧栏筛选 / 行指示 / 折叠组头 / 归档闸口 / 快捷键 / 任务栏角标同源（2026-11-25，功能设计遗漏收口，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目 · 契约 681）**：
+  - **判据**：侧栏此前把「是否在跑 / 待处理 / 禁止归档」拆成 5 路信号在组件内各拼一份（`SessionMeta.status` / `sending` / `dispatching` / 后台任务集 / 赛马 `hostRaceState`），导致：宿主跑赛马时 `status === 'running'` 判否 → 「进行中」筛选看不到它、「已完成」筛选反而收下它（同一文件的 `sort === 'status'` 却又算进了赛马）；`hostRaceState` 还把 `interrupted` 当成 `awaiting`；`starting + bgRunning` 在行指示与 `isBackgroundRunning` 两处口径不一。
+  - **① 筛选四态严格互斥（`sidebar/sidebarModel.ts`）** —— `applyFilter` 的 `running` / `awaiting` / `error` / `done` 一律按共享 `displayPhase` 分流，`done` 严格等于 `idle`（排除 running / awaiting / error / starting / interrupted）；`interrupted` 与 `starting` 只在「全部」视图可见。`sessionRankForSort` 有整表快照时直接取 `activity.rank`，无快照按逐项信号交共享核（不再手写 hint/rank 拼装）。
+  - **② 排序与快捷键同源** —— `Sidebar.tsx` 用 `useSessionActivityMap()` 一份整表快照供筛选 / 分组 / 组头 / 行共用，删除 `SidebarRaceIndexContext` 与逐行 races 索引；`shortcuts.ts` 改经 `getSessionActivityMap()` 装配同一份 `SidebarSortSignals`，`Alt+↑/↓` 序与侧栏视觉严格同源（契约 563）。
+  - **③ 行指示单层映射（`sidebar/SessionRow.tsx`）** —— 新增 `RowIndicatorPresenter`：由 `displayPhase + source` 一次 switch 出图标与 Tip（`running`+`race` → 赛马进行中、`running`+`background` → 后台运行中、`awaiting`+`race` → 赛马待处理、`interrupted` → 琥珀打断点），删除 `RowIndicator` 内对 bg/XAgent 的二次订阅；行内归档禁用态与提示标题改读同一快照 `archiveBlocked` / `raceActive`；赛马徽标改由低频 `latestId` 回查 `prompt`（换场即刷新，不订阅整张 `RaceViewModel`）。
+  - **④ 折叠组头与待处理点（`sidebar/SidebarGroups.tsx`）** —— 组头星轨只认 `activity.isRunning`（赛马待决策 / 被打断不转），折叠摘要的警示点认 `isAwaiting || isError || isInterrupted`；非 React 的 `archiveBlocked(meta)` 改走 `getSessionActivitySnapshot()`，批量归档与点击兜底同一口径。
+  - **⑤ 任务栏角标与 ChatView** —— 角标（`App.tsx`）改按宿主聚合表计「等人工处理的赛马宿主」（`hasAwaiting`，宿主已归档不计，`interrupted` 不进）；`ChatView` 归档闸口改读 `activity.archiveBlocked`（已归档会话直接放行）。
+  - **验证** —— `sidebarModel.test.ts` / `Sidebar.orbit.test.tsx` / `RowIndicator.bgRunning.test.tsx` / `Sidebar.archiveGate.test.tsx` 定向 **4 文件 46 例全绿**（收尾复核）；`arch-budget-guard` 新增越界 0、`check-reuse` 通过。
+  - **行为口诀**：**「筛选、排序、星轨、归档是同一份裁决的四种读法」**。
 - **删除对话的自管产物清理与归档守卫收口（2026-10-02，功能设计遗漏收口）**：
   - **诉求与判据**：用户追问「归档后删除对话时，该对话的影子 git 等一系列产物都会删除吗？有残留吗？在原生引擎里的对话也被删除吗？」—— 全量审计确认三类会话级自管产物此前**无任何清理路径**（随会话数线性泄漏），且归档闸口存在双端不一致。均属「删除只规划了台账与消息、漏了会话自管的磁盘产物」与「归档拦截只规划了部分状态」的功能设计遗漏；
   - **① `scratch/<id>/` 清理（`SessionManager.removeSessionArtifacts`，挂 `delete` 不挂 `close`）** —— 纯聊天会话的沙箱目录此前删对话后整目录留盘。判据取**末引用**：`isScratchChatDir(meta)` 且该 cwd 无其他存活会话引用（`workspacePathKey` 归一比较）才删 —— fork / sidechat / 换引擎分支都继承父 cwd，删父会话时分支可能仍在用；归档会话也占引用（`setArchived` 只改 meta、会话仍在 `sessions` 里）；
