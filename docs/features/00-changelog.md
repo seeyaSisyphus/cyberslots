@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-25 追加（赛马「调整角色」弹窗头行标题与角色胶囊中线对齐 —— 20px 统一行盒 · 胶囊改定高居中，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的 2026-11-25 头行小节）**：用户附桌面端「调整角色」弹窗截图问「**adjust roles 和右侧 builder 没水平对齐**」（同一行还有「整场」总控胶囊）。
+> - **① 判据** —— **呈现层对齐规范缺失（设计遗漏收口，非纯代码 bug）**：头行自 2026-10-28 视觉重构起就摆了三档字号（15px 图标 + `text-sm` 标题 + 10.5px / 11.5px 胶囊），却只规划了横向 `gap-2`，从未规划三者共用哪条行盒 —— 标题 `text-sm` 自带 20px 行盒，胶囊靠 `py-0.5` 撑高到 **21.25px**（渲染 22px）且未锁 `items-center`，行内 `items-center` 只能摆齐盒子、摆不齐盒内文字，胶囊文字因此偏上（用户截图折算错位 ≈2.5px）。
+> - **② 统一 20px 行盒（`src/renderer/src/components/race/RoleTuneDialog.tsx`）** —— 标题补 `leading-5`；「整场」与单角色两枚胶囊改 `inline-flex h-5 shrink-0 items-center rounded-full bg-bg-panel px-2 / px-2.5 … leading-4`，去掉 `py-0.5` 与 1.5 倍隐式行高；配色 / 字号 / `font-medium` / 左右 `px` 不变。
+> - **③ 回归锚点（`RoleTuneDialog.test.tsx`）** —— 新增「头行徽标与标题水平对齐」用例，单角色档与总控档均断言 `leading-5` 标题 + `inline-flex` / `h-5` / `items-center` / `leading-4` 胶囊四件套。
+> - **④ 验证** —— 定向 `RoleTuneDialog.test.tsx` **1 文件 / 14 例全绿**，同批 `RaceView.tuneEntry.test.tsx` 复跑通过；Chrome 离屏像素复核（真实 DOM/类名 + 真实编译产物 CSS，中英各一组）图标 / 标题 / 胶囊墨迹中线英文 121.0~122.0px、中文 190.0~190.5px（极差 ≤0.5px）；`oxlint` 0 error，`tsc` web 与 `typecheck:tests` 通过。按契约 417 **未跑全量**；真机观感**待用户实测**。
+> - **行为口诀**：**「同一行里的标题与胶囊先对齐行盒，再谈盒内居中 —— 胶囊高度写死 `h-5`，不要靠 `py` 撑」**。
+>
+> 最后更新：2026-11-25（**赛马「调整角色」弹窗头行标题与胶囊中线对齐** —— 20px 统一行盒、胶囊去 `py-0.5` 改 `h-5 + items-center + leading-4`；定向 14 例全绿，真机待用户实测）
+
 > 🆕 **2026-11-25 追加（赛马泳道放大弹层去重复 header 与「轨迹」页签 —— 关闭钮收归泳道头 · 轨迹面板整体下线，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的 2026-11-25 小节 · 契约 666）**：用户附放大弹层截图连提两条 —— 「赛马查看角色的放大弹窗里，header 的什么轨迹功能去掉。这样整个顶部 header 就可以都去掉了，这样 header 标题还和下面重复了也一起解决了」，随后「轨迹不仅入口，整个功能都没用，去掉」。
 > - **① 判据** —— **呈现层设计收敛 + 功能下线**（不是纯 bug）：`LaneZoom` 初版按「一个弹层装两种看法」规划，自带 `border-b` 顶栏（重复标题 + 「直播 / 轨迹」分段 + 第二枚关闭钮），body 里再放一份 `RaceLane`；而「轨迹」（`RaceTrajectory`）与「直播」读同一条消息流，只是另一种结构，实际无人使用。
 > - **② 弹层去顶栏（`src/renderer/src/components/race/LaneZoom.tsx`）** —— 删 `tab` 状态、`RaceTrajectory` 引用与整条顶栏；卡片下直接是 `flex min-h-0 flex-1 flex-col overflow-hidden` 的 body（`px-4 pt-2.5 pb-4`），只渲染 `<RaceLane … fill />`；关闭钮改挂泳道头 `headerExtra`，仍为 1:1 正圆图标（`rounded-full` + `aria-label={t('raceZoomClose')}`），Esc / 点遮罩关闭不变。

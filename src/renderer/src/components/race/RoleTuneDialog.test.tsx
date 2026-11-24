@@ -305,5 +305,27 @@ describe('RoleTuneDialog 保存链路', () => {
     const cfg = (update.mock.calls[0] as unknown as [string, string, { agentPreset?: string }])[2];
     expect(cfg.agentPreset).toBe('minimal');
   });
+});
 
+describe('RoleTuneDialog 头行徽标与标题水平对齐', () => {
+  it('单角色（building）与总控（overall）头行标题与胶囊共用 20px 行盒中线', async () => {
+    const c = await mount(race('building'));
+    const spans = Array.from(c.querySelectorAll('span'));
+    const title = spans.find((s) => s.textContent?.trim() === '调整角色');
+    const badge = spans.find((s) => s.textContent?.trim() === '执行者' && s.className.includes('rounded-full'));
+    expect(title?.className).toContain('leading-5');
+    expect(badge?.className).toContain('inline-flex');
+    expect(badge?.className).toContain('h-5');
+    expect(badge?.className).toContain('items-center');
+    expect(badge?.className).toContain('leading-4');
+
+    const all = await mount(race('planning'), true);
+    const allBadge = Array.from(all.querySelectorAll('span')).find(
+      (s) => s.textContent?.trim() === '整场' && s.className.includes('rounded-full'),
+    );
+    expect(allBadge?.className).toContain('inline-flex');
+    expect(allBadge?.className).toContain('h-5');
+    expect(allBadge?.className).toContain('items-center');
+    expect(allBadge?.className).toContain('leading-4');
+  });
 });

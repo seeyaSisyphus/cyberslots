@@ -930,4 +930,22 @@
 
 **行为口诀**：**「放大弹层不另起一条顶栏 —— 标题与关闭钮都借被放大组件的头部；同一份消息流不设第二个平行视图」**。
 
+## 赛马「调整角色」弹窗头行标题与角色胶囊行盒中线对齐（2026-11-25 追加）
+
+**用户诉求**：用户附桌面端「调整角色」弹窗截图问「**adjust roles 和右侧 builder 没水平对齐**」—— 同一行还有「整场」总控胶囊。
+
+**判据**：属**呈现层对齐规范缺失（设计遗漏收口，非纯代码 bug）**。该头行自 2026-10-28 视觉重构起就摆了三档字号（15px `SlidersHorizontal` 图标 + `text-sm font-semibold` 标题 + `text-[10.5px]` / `text-[11.5px]` 胶囊），却只规划了横向 `gap-2`，从未规划三者**共用哪条行盒**：标题 `text-sm` 自带 20px 行盒，而两枚胶囊靠 `py-0.5` 撑高（`text-[11.5px]` × 默认 1.5 行高 17.25px + 上下各 2px = **21.25px**，渲染 22px）且未锁 `items-center`。行容器 `items-center` 只能把「盒」摆齐，盒内文字仍是行高自然落点 —— 胶囊文字比标题墨迹心偏上（用户截图按 dpr 折算 `Adjust roles` 墨迹中线 47.5px、`Builder` 胶囊盒中线 45.0px ≈ 2.5px）。
+
+**落地**：
+
+- **① 标题显式 20px 行盒（`src/renderer/src/components/race/RoleTuneDialog.tsx`）** —— `text-sm font-semibold` 补 `leading-5`，不再依赖 `text-sm` 的隐式行高。
+- **② 两枚胶囊改定高居中** —— 「整场」（`raceTuneOverallBadge`）与单角色（`raceRoleKey(singleRole)`）统一为 `inline-flex h-5 shrink-0 items-center rounded-full bg-bg-panel px-2 / px-2.5 … leading-4`：去掉 `py-0.5`、盒高写死 20px 与标题同高，`items-center` 让盒内文字按盒心居中，`leading-4` 压掉 1.5 倍行高带来的行内偏移。配色、字号、`font-medium`、左右 `px` 与 `shrink-0` 保持原样，横向节奏不变。
+- **③ 回归锚点（`src/renderer/src/components/race/RoleTuneDialog.test.tsx`）** —— 新增 `describe('RoleTuneDialog 头行徽标与标题水平对齐')`：`building` 单角色档断言标题 `className` 含 `leading-5`、角色胶囊含 `inline-flex` / `h-5` / `items-center` / `leading-4`；`planning` + 总控档同口径断言「整场」胶囊。任一枚退回 `py-0.5` 或漏 `items-center` 即转红。
+
+**验证**：定向 `npx vitest run src/renderer/src/components/race/RoleTuneDialog.test.tsx` → **1 文件 / 14 例全绿**（含新增对齐用例）；同批 `src/renderer/src/components/race/RaceView.tuneEntry.test.tsx` 一并复跑通过。**Chrome 离屏像素复核**（dpr=1、按组件真实 DOM / 类名 + 真实编译产物 CSS `out/renderer/assets/index-*.css`、中英各一组）：修复后滑杆图标 / 标题 / 「整场」/ 角色胶囊的墨迹中线英文落在 121.0~122.0px、中文 190.0~190.5px（极差 ≤0.5px），修复前胶囊比标题偏上约 1.5px。`npx oxlint` 改动两文件 0 warning / 0 error；`npx tsc --noEmit -p tsconfig.web.json --composite false`、`npm run typecheck:tests` 与 `node scripts/contract-verify.mjs` 均通过。按契约 417 **未跑全量**。
+
+**待用户实测**：① 桌面端任意进行中的赛马 → 「调整角色」（泳道头滑杆图标 / 顶栏「调整整场」）：头行滑杆图标、标题「调整角色 / Adjust roles」与右侧「整场 / All」「执行者 / Builder」等胶囊应共用一条水平中线，胶囊内文字上下对称、不再偏高。② 中英双语界面各看一次。③ 手机端 `RaceTuneSheet` 头行本轮未改，确认无回归即可。
+
+**行为口诀**：**「同一行里的标题与胶囊先对齐行盒，再谈盒内居中 —— 胶囊高度写死 `h-5`，不要靠 `py` 撑」**。
+
 > [← 返回总览](../index.md)
