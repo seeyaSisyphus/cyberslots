@@ -62,6 +62,8 @@ describe('HomePage · 赛马直连恢复与中断会话可见性', () => {
       races: [],
       raceViewModels: {},
       raceNoticeDismissed: {},
+      digests: {},
+      dispatching: {},
       sessionsLoaded: true,
       racesLoaded: true,
       refreshSessions: vi.fn().mockResolvedValue(undefined),

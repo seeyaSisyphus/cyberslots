@@ -6,7 +6,7 @@
  *    解析与合成；赛马 `activity/elapsedMs/updatedAt/activeAt/seq` 不进签名，流式期不重渲染。
  *  - 同一份 races 引用跨行复用模块级 WeakMap 投影结果（整表签名 + 逐宿主签名），
  *    单会话 Hook 只订阅本行签名，不因别的会话变化重渲染。
- *  - `getState` 只允许出现在非 React 快照函数 `getSessionActivitySnapshot`。
+ *  - `getState` 只允许出现在非 React 快照函数 `getSessionActivitySnapshot` 与 `getSessionActivityMap`。
  */
 
 import { useMemo } from 'react';

@@ -197,7 +197,7 @@ export class RpcHandler {
 
   /** session.setArchived — 手机端左滑归档与撤销还原。
    *  archived=true 时 busy 拦截同桌面 chatStore.archiveSession 口径：starting/running、
-   *  发送在途（dispatching/undoing）、宿主名下有进行中赛马 → 4009，手机端提示后
+   *  发送在途（dispatching/undoing/compacting）、宿主名下有进行中赛马 → 4009，手机端提示后
    *  卡片弹回不归档。archived=false 时支持对已归档会话执行还原撤销。
    *  成功后 touch→persistMetas→onMetasChanged 链路自动推 session.listChanged 对账。 */
   private sessionSetArchived(params: Record<string, unknown>): Record<string, never> {

@@ -176,10 +176,9 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
     },
 
     async archiveSession(id, archived) {
-      // 拦截兜底：锁定对话 / 进行中的会话 / 等待应答中 / 赛马角色会话 / 名下有
-      // 进行中赛马的宿主不可归档（UI 入口已禁用/跳过，这里防未来新入口绕过；
-      // 还原不拦）。awaiting 与 raceId 两条与主进程 setArchived 的兜底同口径 ——
-      // 归档不停引擎，随后删除会让等在 turn.ended 上的调用方永久悬挂。
+      // 归档闸口由共享 resolveSessionActivity 统一覆盖 locked / status / sending /
+      // dispatching / undoing / raceActive；meta.raceId 是角色会话的独立拦截。
+      // 还原不拦；归档不停引擎，随后删除会让等在 turn.ended 上的调用方永久悬挂。
       if (archived) {
         const meta = get().sessions.find((m) => m.id === id);
         const hostRace = summarizeHostRaces(indexRacesByHost(useRaceStore.getState().races).get(id));
