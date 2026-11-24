@@ -16,7 +16,7 @@ import { RpcError } from '../rpc/client';
 import { client, refreshAllOnNavigate, scheduleAutoRefreshAll } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { mergeMobileXAgentSignals, useMobileXAgentStore } from '../store/xagentRemoteActions';
-import { useBackgroundRunningIds } from '../hooks/useBackgroundRunningIds';
+import { useMobileHostRaceActiveAt, useSessionActivityMap } from '../hooks/useSessionActivity';
 import { SessionListRows, sliceSessionTreeRows, DEFAULT_TREE_LIMIT, TREE_ALL_STEP, TREE_STEP_LIMITS } from '../components/SessionListRows';
 export { sliceSessionTreeRows, DEFAULT_TREE_LIMIT, TREE_ALL_STEP, TREE_STEP_LIMITS };
 import { PositionGroupHeader, type GroupNewChatTarget } from '../components/PositionGroupHeader';
@@ -29,7 +29,6 @@ import { SwipeRail } from '../components/SwipeRail';
 import { InterruptedTasksCard } from '../components/InterruptedTasksCard';
 import { HomeRaceBatchResumeChip, HomeRaceResumeChip } from '../components/HomeRaceResumeChip';
 import { selectInterruptedCronRuns, useInterruptedStoreVersion } from '../store/interruptedTasks';
-import { mobileRaceHintForSession, raceHostSignals } from '../components/RaceStatusPill';
 import { type WorkspaceRef } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { PlanetOrbit } from '../components/PlanetOrbit';
@@ -702,7 +701,7 @@ export default function HomePage(): JSX.Element {
   });
 
   // 赛马状态轮询：race.updated 推送之外的首页兜底（角色回合期间无逐条事件推送，
-  // 宿主会话卡片要靠 races 投影表达「赛马进行中/待决策」）。
+  // 首页赛马提示条与宿主活跃态依赖 raceViewModels 投影刷新）。
   useEffect(() => {
     void refreshRaces();
     // 隐藏期不轮询：用户看不到，纯粹白占配额与链路；回前台由 useForeground 的
@@ -716,30 +715,26 @@ export default function HomePage(): JSX.Element {
 
   // 家族排序键基于全量宇宙（含已归档成员）推导：归档中间层不断链，
   // 子孙最新活动仍能顶起整族（详见 sessionTree.sortSessions 契约注释）。
-  // 赛马信号：角色会话不在手机端宇宙内，用投影合成家族节点补链 + 空闲宿主
-  // 按赛马状态接管「进行中优先」梯队（与卡片状态图标同源）。
-  const raceSignals = useMemo(() => raceHostSignals(races), [races]);
-  // 引擎后台任务仍存活/待接续的会话：回合已收尾但工作没结束，「进行中优先」
-  // 必须与前台在跑同梯队（桌面看板 / 侧栏筛选同口径）。
-  const bgRunning = useBackgroundRunningIds();
+  // 赛马宿主：activeAt 只用于家族时间冒泡（不落盘改写 updatedAt）；
+  // 进行中/待处理梯队统一读共享活跃快照的 rank。
+  const activities = useSessionActivityMap();
+  const hostRaceActiveAt = useMobileHostRaceActiveAt();
   const xagentSignals = useMemo(
     () => mergeMobileXAgentSignals(digests, xagentLiveSignals),
     [digests, xagentLiveSignals],
   );
   const visible = useMemo(
-    () => sortSessions(sessions, sortKey, dispatching, treeUniverse, raceSignals, bgRunning, xagentSignals),
-    [sessions, sortKey, dispatching, treeUniverse, raceSignals, bgRunning, xagentSignals],
+    () => sortSessions(sessions, sortKey, dispatching, treeUniverse, hostRaceActiveAt, undefined, xagentSignals, activities),
+    [sessions, sortKey, dispatching, treeUniverse, hostRaceActiveAt, xagentSignals, activities],
   );
-  // 运行中的对话应该不受默认展示的对话数量限制：包含运行态、在途派发、后台活跃、赛马进行/待决策中
+  // 运行中的对话应该不受默认展示的对话数量限制：只认共享裁决的
+  // isRunning / isAwaiting / isInterrupted；error/starting/idle 不豁免。
   const isSessionActive = useCallback(
     (s: SessionSummary): boolean => {
-      if (s.status === 'running' || s.status === 'awaiting' || s.interrupted) return true;
-      if (Boolean(dispatching[s.id])) return true;
-      if (Boolean(bgRunning?.has(s.id))) return true;
-      if (races && (mobileRaceHintForSession(races, s.id) === 'running' || mobileRaceHintForSession(races, s.id) === 'awaiting')) return true;
-      return false;
+      const activity = activities.get(s.id);
+      return Boolean(activity?.isRunning || activity?.isAwaiting || activity?.isInterrupted);
     },
-    [dispatching, bgRunning, races],
+    [activities],
   );
   // 「仅看待合流」：只留有待合流（merging / ahead>0 / dirty 未提交改动）的
   // worktree 会话；快照缺失（null）/会话无条目一律滤掉（视为无待合流）。
@@ -1330,7 +1325,6 @@ export default function HomePage(): JSX.Element {
                         onNewChat={actionTarget ? () => openGroupNewChat(actionTarget) : undefined}
                         swipeOpen={activeSwipeId === swipeKey}
                         onSwipeOpenChange={(open) => setActiveSwipeId(open ? swipeKey : null)}
-                        bgRunning={bgRunning}
                       />
                     );
                   })()}

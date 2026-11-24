@@ -38,7 +38,7 @@ import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './BrandSpinner';
 import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
 import { mergeSessionUniverse, raceFamilyUniverse } from './sessionTree';
-import { raceHostSignals } from './RaceStatusPill';
+import { useMobileHostRaceActiveAt } from '../hooks/useSessionActivity';
 import { baseName as pathBaseName } from '@shared/format';
 import {
   aggregateSessionHits,
@@ -80,8 +80,7 @@ export function SearchSheet({
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
   const sessions = archivedOnly ? archivedSessions : visibleSessions;
   const connState = useRemoteStore((s) => s.connState);
-  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
-  const races = useMemo(() => Object.values(raceViewModels ?? {}), [raceViewModels]);
+  const hostRaceActiveAt = useMobileHostRaceActiveAt();
   const digests = useRemoteStore((s) => s.digests);
   const xagentLiveSignals = useMobileXAgentStore((s) => s.parentSignals);
 
@@ -225,11 +224,11 @@ export function SearchSheet({
   const recentSessions = useMemo(() => {
     const arr = [...sessions];
     const familyTimes = computeFamilyTimestamps(
-      withDerivedFamilyNodes(raceFamilyUniverse(familyUniverse, raceHostSignals(races)), xagentSignals, '__xagent__'),
+      withDerivedFamilyNodes(raceFamilyUniverse(familyUniverse, hostRaceActiveAt), xagentSignals, '__xagent__'),
     );
     const recencyOf = (s: SessionSummary) => familyTimes.get(s.id) ?? s.updatedAt;
     return arr.sort((a, b) => recencyOf(b) - recencyOf(a)).slice(0, 5);
-  }, [sessions, familyUniverse, races, xagentSignals]);
+  }, [sessions, familyUniverse, hostRaceActiveAt, xagentSignals]);
 
   const handlePick = (sessionId: string, messageId?: string): void => {
     haptics.impact('light');

@@ -32,6 +32,7 @@ import {
   type DerivedFamilySignal,
   type SessionFamilyNode,
 } from '@shared/sessionFamily';
+import type { SessionActivitySnapshot } from '@shared/sessionActivity';
 import type { RaceSortSignal } from './RaceStatusPill';
 
 export interface ArrangedSessionRow {
@@ -65,8 +66,12 @@ export type SessionSortKey = 'updatedAt' | 'updatedAtAsc' | 'title' | 'status' |
 
 export { statusRank };
 
+/** 宿主排序信号表：新调用点可传 `activeAt` 数字表（共享 hook 产物），旧调用点传
+ *  `RaceSortSignal` 对象表；两种输入语义等价（number 即 activeAt）。 */
+export type MobileRaceSignalMap = ReadonlyMap<string, RaceSortSignal | number>;
+
 /** 空信号表（默认参数与无赛马场景共用的稳定引用，避免每次渲染新建）。 */
-export const EMPTY_RACE_SIGNALS: ReadonlyMap<string, RaceSortSignal> = new Map();
+export const EMPTY_RACE_SIGNALS: MobileRaceSignalMap = new Map();
 
 /**
  * 赛马宿主家族节点合成：把「赛马活动」作为宿主会话的内存家族后代参与冒泡。
@@ -80,12 +85,13 @@ export const EMPTY_RACE_SIGNALS: ReadonlyMap<string, RaceSortSignal> = new Map()
  */
 export function raceFamilyUniverse(
   universe: readonly SessionFamilyNode[],
-  signals: ReadonlyMap<string, RaceSortSignal>,
+  signals: MobileRaceSignalMap,
 ): SessionFamilyNode[] {
   if (signals.size === 0) return [...universe];
   const nodes: SessionFamilyNode[] = [...universe];
   for (const [hostId, sig] of signals) {
-    if (sig.activeAt > 0) nodes.push({ id: `__race__${hostId}`, parentId: hostId, updatedAt: sig.activeAt });
+    const activeAt = typeof sig === 'number' ? sig : sig.activeAt;
+    if (activeAt > 0) nodes.push({ id: `__race__${hostId}`, parentId: hostId, updatedAt: activeAt });
   }
   return nodes;
 }
@@ -115,21 +121,26 @@ export function sortSessions(
   key: SessionSortKey,
   dispatching: Record<string, boolean> = {},
   universe: SessionSummary[] = list,
-  raceSignals: ReadonlyMap<string, RaceSortSignal> = EMPTY_RACE_SIGNALS,
+  raceSignals: MobileRaceSignalMap = EMPTY_RACE_SIGNALS,
   bgRunning?: ReadonlySet<string>,
   derivedSignals?: Readonly<Record<string, DerivedFamilySignal>>,
+  activities?: ReadonlyMap<string, SessionActivitySnapshot>,
 ): SessionSummary[] {
   const arr = [...list];
   const familyTimes = computeFamilyTimestamps(
     withDerivedFamilyNodes(raceFamilyUniverse(universe, raceSignals), derivedSignals, '__xagent__'),
   );
   const recencyOf = (s: SessionSummary) => familyTimes.get(s.id) ?? s.updatedAt;
-  const rankOf = (s: SessionSummary): number =>
-    effectiveSessionRank(s.status, {
+  const rankOf = (s: SessionSummary): number => {
+    const fromTable = activities?.get(s.id)?.rank;
+    if (fromTable !== undefined) return fromTable;
+    const raceSignal = raceSignals.get(s.id);
+    return effectiveSessionRank(s.status, {
       dispatching: dispatching[s.id],
       bgRunning: bgRunning?.has(s.id),
-      raceHint: raceSignals.get(s.id)?.hint ?? undefined,
+      raceHint: typeof raceSignal === 'object' ? raceSignal?.hint ?? undefined : undefined,
     });
+  };
   switch (key) {
     case 'updatedAtAsc':
       arr.sort((a, b) => a.updatedAt - b.updatedAt);

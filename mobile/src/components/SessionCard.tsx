@@ -1,20 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { GitBranch, Lock, MessageSquare, Pin, Play } from 'lucide-react';
 
 import type { EngineId, SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
-import { useMobileXAgentStore } from '../store/xagentRemoteActions';
 import { resumeInterruptedSession } from '../store/interruptedTasks';
 import { BrandSpinner } from './BrandSpinner';
 import { StatusBadge } from './StatusBadge';
 import { EngineIcon } from './EngineIcon';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { Ic } from './TurnParts';
-import { mobileRaceHintForSession } from './RaceStatusPill';
 import { haptics } from '../services/haptics';
 import { baseName, splitPrefixEmoji } from '@shared/format';
-import { isBackgroundRunning } from '@shared/boardSessions';
-import { isSessionArchiveBlocked } from '@shared/sessionActivity';
+import { NO_HOST_RACE, isSessionArchiveBlocked, isSessionTurnActive } from '@shared/sessionActivity';
+import { useHostRaceSummaries, useSessionActivity } from '../hooks/useSessionActivity';
 import { useI18nStore, useT } from '../i18n';
 
 /**
@@ -102,7 +100,6 @@ export function SessionCard({
   onToggleChildren,
   hideFolder = false,
 }: SessionCardProps): JSX.Element {
-  const dispatching = useRemoteStore((s) => !!s.dispatching[session.id]);
   const archiveSession = useRemoteStore((s) => s.archiveSession);
   const showToast = useRemoteStore((s) => s.showToast);
   const activeSwipeId = useRemoteStore((s) => s.activeSwipeId);
@@ -112,41 +109,22 @@ export function SessionCard({
   const locked = !!session.locked;
   const isOpen = activeSwipeId === session.id;
   const digest = useRemoteStore((s) => s.digests[session.id]);
-  const xagentActive = useMobileXAgentStore((s) => !!s.parentSignals[session.id]?.active);
-  // 赛马寄生会话：宿主自身无回合（idle），但赛马在进行 → 与桌面侧栏 RowIndicator
-  // 同口径，用轨道环/黄问号表达赛马状态（raceHint 仅在同名自身无状态时生效）。
-  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
-  const races = useMemo(() => Object.values(raceViewModels ?? {}), [raceViewModels]);
-  const sessionRace = useMemo(
-    () => races.find((r) => r.parentSessionId === session.id || Object.values(r.sessions).includes(session.id)),
-    [races, session.id],
-  );
-  const hasRace = sessionRace != null;
-  const raceActive = hasRace && sessionRace.stage !== 'done' && sessionRace.stage !== 'config';
-  const raceHint = useMemo(() => mobileRaceHintForSession(races, session.id), [races, session.id]);
-  // starting 是引擎生命周期状态，不算对话进行中：只有 running 或真实投递在途
-  // 才给首页卡片「进行中」轨道环/流光。引擎启动中保留归档拦截，但提示单独区分。
-  const conversationBusy = session.status === 'running' || dispatching;
+  // 活跃态单一真源（移动端 Hook 内已做低频签名投影）：赛马/后台/投递/starting 全同源。
+  const activity = useSessionActivity(session.id);
+  const hostRace = useHostRaceSummaries().get(session.id) ?? NO_HOST_RACE;
+  const hasRace = hostRace.hasRace;
+  const raceActive = hostRace.latestActive;
+  const conversationBusy = activity.conversationRunning;
   const awaitingInput = session.status === 'awaiting';
-  const engineStarting = session.status === 'starting' && !conversationBusy;
-  const busy = conversationBusy || raceHint === 'running';
-  const raceAwaiting = raceHint === 'awaiting' && !busy && session.status !== 'error';
-  // 后台任务运行中（回合已收尾但引擎侧仍有存活/待接续的后台任务）：门槛唯一真源
-  // `@shared/boardSessions.isBackgroundRunning`（桌面 Sidebar/SessionCard 同源）。
-  // 自身 running/awaiting/error/starting 与投递在途由自身状态表达；赛马待决策优先
-  // （raceAwaiting/error 在前），与桌面卡面顺序一致。
-  const bgRunning =
-    !busy &&
-    !engineStarting &&
-    !raceAwaiting &&
-    isBackgroundRunning(session.status, digest?.bg, dispatching, Boolean(digest?.bgActive || xagentActive));
-  // 归档拦截口径与桌面一致（archiveBlockedRace）：赛马在进行即算在档（含等决策/定稿），
-  // 与会话自身忙碌同等对待；引擎启动中同样不归档，但它是引擎态、不并入对话 busy；
-  // locked 走独立分支，勿并入。
+  const engineStarting = activity.displayPhase === 'starting';
+  const busy = activity.isRunning;
+  const raceAwaiting = activity.displayPhase === 'awaiting' && activity.source === 'race';
+  const bgRunning = activity.bgRunning;
+  // 归档拦截口径与桌面一致：直接走共享归档闸口，locked 不并入（独立左滑分支）。
   const archiveBlocked = isSessionArchiveBlocked({
     status: session.status,
-    dispatching,
-    raceActive: raceHint !== null,
+    dispatching: activity.inFlight,
+    raceActive: activity.raceActive,
   });
   const locallyReadAt = useRemoteStore((s) => s.locallyRead[session.id]);
   // 未读是会话自身状态（语义「已完成未查看」）：只有本体 unread、未被本地已读压制，
@@ -205,8 +183,15 @@ export function SessionCard({
   const [deepArmed, setDeepArmed] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [resumingInterrupted, setResumingInterrupted] = useState(false);
+  // 行内恢复是控制面动作：本体回合/启动中一律不显示，后台与赛马也不当可恢复回合。
   const canInlineResumeInterrupted =
-    !!session.interrupted && !busy && !engineStarting && !bgRunning && !raceAwaiting;
+    !!session.interrupted &&
+    !isSessionTurnActive(session.status) &&
+    session.status !== 'starting' &&
+    !busy &&
+    !engineStarting &&
+    !bgRunning &&
+    !raceAwaiting;
   const timers = useRef<number[]>([]);
   useEffect(() => {
     const pending = timers.current;
@@ -406,7 +391,13 @@ export function SessionCard({
     if (archiveBlocked) {
       closeReveal();
       if (dist >= REVEAL_THRESHOLD)
-        showToast(!conversationBusy && raceHint ? t('archiveBlockedRace') : engineStarting ? t('archiveStartingToast') : t('archiveBusyToast'));
+        showToast(
+          activity.source === 'race' && activity.raceActive
+            ? t('archiveBlockedRace')
+            : engineStarting
+              ? t('archiveStartingToast')
+              : t('archiveBusyToast'),
+        );
       return;
     }
 
@@ -599,7 +590,7 @@ export function SessionCard({
                         统一由左侧引擎圆片的星轨环表达（见上方圆片注释）。 */}
                     <StatusBadge
                       status={raceAwaiting ? 'awaiting' : session.status}
-                      interrupted={!!session.interrupted}
+                      interrupted={!!session.interrupted || activity.isInterrupted}
                     />
                     <span className="min-w-0 flex-1 truncate text-[14px] font-medium" style={{ color: 'var(--ink)' }}>
                       {session.title}

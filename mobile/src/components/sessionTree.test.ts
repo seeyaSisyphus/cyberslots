@@ -4,7 +4,8 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionSummary } from '../rpc/protocol';
 import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, raceFamilyUniverse, sortSessions } from './sessionTree';
-import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { computeFamilyTimestamps, effectiveSessionRank } from '@shared/sessionFamily';
+import { resolveSessionActivity } from '@shared/sessionActivity';
 
 const makeSession = (id: string, patch: Partial<SessionSummary> = {}): SessionSummary => ({
   id,
@@ -287,5 +288,41 @@ describe('sessionTree 移动端树形编排算法', () => {
       H: { activeAt: 9000 },
     });
     expect(byStatus.map((s) => s.id)).toEqual(['R', 'H', 'P']);
+  });
+});
+
+describe('sessionTree · 共享活跃快照接入', () => {
+  it('raceFamilyUniverse 兼容 number(=activeAt) 与旧 RaceSortSignal 对象两种输入', () => {
+    const host = makeSession('H', { updatedAt: 1000 });
+    const byNumber = raceFamilyUniverse([host], new Map([['H', 7000]]));
+    const bySignal = raceFamilyUniverse([host], new Map([['H', { hint: 'running' as const, activeAt: 7000 }]]));
+    expect(byNumber).toEqual(bySignal);
+    expect(byNumber[1]?.updatedAt).toBe(7000);
+  });
+
+  it('sortSessions 优先 activities.rank；同宿主 awaiting+running 仍按 running 梯队且与旧信号等价', () => {
+    const mixed = makeSession('M', { status: 'idle', updatedAt: 1000 });
+    const idle = makeSession('I', { status: 'idle', updatedAt: 5000 });
+    const list = [idle, mixed];
+    const summary = {
+      hasRace: true,
+      hasAwaiting: true,
+      hasRunning: true,
+      hasInterrupted: false,
+      active: true,
+      phase: 'awaiting' as const,
+      latestId: 'r1',
+      latestActive: true,
+    };
+    const activities = new Map([
+      ['M', resolveSessionActivity({ status: 'idle', hostRace: summary })],
+      ['I', resolveSessionActivity({ status: 'idle' })],
+    ]);
+    expect(activities.get('M')!.rank).toBe(effectiveSessionRank('idle', { raceHint: 'running' }));
+
+    const byTable = sortSessions(list, 'status', {}, list, undefined, undefined, undefined, activities);
+    const byLegacy = sortSessions(list, 'status', {}, list, new Map([['M', { hint: 'running' as const, activeAt: 0 }]]));
+    expect(byTable.map((s) => s.id)).toEqual(['M', 'I']);
+    expect(byLegacy.map((s) => s.id)).toEqual(byTable.map((s) => s.id));
   });
 });

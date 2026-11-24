@@ -17,7 +17,7 @@ import { useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { starPath } from '@shared/starGlyphs';
-import { mobileRaceHintForSession } from './RaceStatusPill';
+import { useSessionActivityMap } from '../hooks/useSessionActivity';
 import { PlanetOrbit } from './PlanetOrbit';
 import { Ic } from './TurnParts';
 
@@ -76,7 +76,7 @@ export interface PositionGroupHeaderProps {
   /** 展开停留态（全局单行互斥，由父级 activeSwipeId 持有）。 */
   swipeOpen?: boolean;
   onSwipeOpenChange?: (open: boolean) => void;
-  /** 后台任务仍存活/待接续的会话集（折叠态星轨与行图标同口径）。 */
+  /** 后台任务仍存活/待接续的会话集（类型兼容保留；裁决已统一走共享活跃快照）。 */
   bgRunning?: ReadonlySet<string>;
 }
 
@@ -88,7 +88,6 @@ export function PositionGroupHeader({
   onNewChat,
   swipeOpen,
   onSwipeOpenChange,
-  bgRunning,
 }: PositionGroupHeaderProps): JSX.Element {
   const t = useT();
   const isWorkspace = group.kind === 'workspace';
@@ -103,10 +102,7 @@ export function PositionGroupHeader({
     (isWorkspace
       ? new Set(group.sessions.flatMap((s) => s.workspaceRoots ?? (s.cwd ? [s.cwd] : []))).size
       : 0);
-  const dispatching = useRemoteStore((s) => s.dispatching);
-  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
-  const races = useMemo(() => Object.values(raceViewModels ?? {}), [raceViewModels]);
-
+  const activities = useSessionActivityMap();
   const locallyRead = useRemoteStore((s) => s.locallyRead);
 
   // 折叠态右侧数字旁的状态指示微点（待审批/报错/打断 > 未读金点）
@@ -115,7 +111,8 @@ export function PositionGroupHeader({
     let hasAttention = false;
     let hasUnread = false;
     for (const s of group.sessions) {
-      if (s.status === 'awaiting' || s.status === 'error' || s.interrupted || (races && mobileRaceHintForSession(races, s.id) === 'awaiting')) {
+      const activity = activities.get(s.id);
+      if (activity?.isAwaiting || activity?.isError || activity?.isInterrupted) {
         hasAttention = true;
         break;
       }
@@ -126,18 +123,13 @@ export function PositionGroupHeader({
     if (hasAttention) return 'attention';
     if (hasUnread) return 'unread';
     return null;
-  }, [collapsed, group.sessions, races, locallyRead]);
+  }, [collapsed, group.sessions, activities, locallyRead]);
 
-  // 折叠态且组内存在在跑会话（running / 投递在途 dispatching / 后台任务仍存活待接续 /
-  // 赛马在跑）时激活左侧图标天体星轨 —— 与行图标（StatusBadge/轨道环）同口径。
-  const isRunning = useMemo(() => {
-    return group.sessions.some((s) => {
-      if (s.status === 'running' || Boolean(dispatching[s.id])) return true;
-      if (bgRunning?.has(s.id)) return true;
-      if (races && mobileRaceHintForSession(races, s.id) === 'running') return true;
-      return false;
-    });
-  }, [group.sessions, dispatching, races, bgRunning]);
+  // 折叠态且组内存在在跑会话（回合/投递/后台/赛马同源）时激活左侧图标天体星轨。
+  const isRunning = useMemo(
+    () => group.sessions.some((s) => activities.get(s.id)?.isRunning === true),
+    [group.sessions, activities],
+  );
   const orbitActive = collapsed && isRunning;
 
   const trackRef = useRef<HTMLDivElement>(null);

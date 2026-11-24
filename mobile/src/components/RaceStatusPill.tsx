@@ -302,55 +302,13 @@ export function mobileRoleDisplayText(
   const text = t(MOBILE_DISPLAY_STATUS_KEYS[displayStatus]);
   return displayStatus === 'finished' ? `${text} 🏁` : text;
 }
-/** 首页会话卡的赛马状态提示（与桌面侧栏 RowIndicator 同口径）：
- *  宿主会话有赛马在进行 → 'running'；等待采纳决策/定稿 → 'awaiting'（优先于 running）；
- *  被打断 / 已完成 / 配置中 → null（不占状态位）。 */
-export function mobileRaceHintForSession(
-  races: readonly RaceViewModel<string>[] | undefined,
-  sessionId: string,
-): 'awaiting' | 'running' | null {
-  let running = false;
-  for (const r of races ?? []) {
-    if (r.parentSessionId !== sessionId) continue;
-    if (isTerminalStage(r.stage) || r.stage === 'config') continue;
-    if (r.awaitingDecision || r.awaitingFinalize) return 'awaiting';
-    if (!r.interrupted) running = true;
-  }
-  return running ? 'running' : null;
-}
-
-/** 赛马对宿主会话的排序信号（首页列表排序期消费）。 */
-export interface RaceSortSignal {
-  /** 梯队提示：与卡片状态图标 / 桌面 RowIndicator 同口径（mobileRaceHintForSession）。 */
-  hint: 'running' | 'awaiting' | null;
-  /** 赛马最近活动时刻 = max(名下各赛马 activeAt ?? updatedAt)；无数据时 0。 */
-  activeAt: number;
-}
-
-/**
- * 宿主 id -> 排序信号。手机端 session.list 按 `isRemoteVisible` 滤掉赛马角色会话，
- * 家族时间戳冒泡缺「角色会话 -> 宿主」这条边（桌面靠 linkRaceRoleFamilies 的真实
- * parentId 挂接）—— 本函数用投影字段合成等价信号，让赛马在跑的宿主在「最近活跃」
- * 排序里被顶起、在「进行中优先」里进对应梯队。
- * hint 判定复用 mobileRaceHintForSession，与卡片状态图标严格同源。
- */
-export function raceHostSignals(
-  races: readonly RaceViewModel<string>[] | undefined,
-): Map<string, RaceSortSignal> {
-  const list = races ?? [];
-  const hosts = new Set<string>();
-  for (const r of list) if (r.parentSessionId) hosts.add(r.parentSessionId);
-  const map = new Map<string, RaceSortSignal>();
-  for (const hostId of hosts) {
-    let activeAt = 0;
-    for (const r of list) {
-      if (r.parentSessionId !== hostId) continue;
-      activeAt = Math.max(activeAt, r.activeAt ?? r.updatedAt);
-    }
-    map.set(hostId, { hint: mobileRaceHintForSession(list, hostId), activeAt });
-  }
-  return map;
-}
+/** 首页会话卡的赛马状态提示与宿主排序信号：唯一真源 `@shared/sessionActivity`
+ *  （契约 202）。本模块只保留原名重导出，旧调用点零破坏。 */
+export {
+  mobileRaceHintForSession,
+  raceHostSignals,
+} from '@shared/sessionActivity';
+export type { RaceSortSignal } from '@shared/sessionActivity';
 
 const STAGE_KEY: Record<RaceStage, MobileMsgKey> = {
   config: 'raceStageConfig',

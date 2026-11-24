@@ -17,6 +17,7 @@ import type { SessionDigest, SessionStatus, SessionSummary } from '../rpc/protoc
 import { client, useRemoteStore } from '../store/remoteStore';
 import { resetMobileXAgentStore, useMobileXAgentStore } from '../store/xagentRemoteActions';
 import { useI18nStore } from '../i18n';
+import { activityRace } from '@test/sessionActivityHookFixture';
 
 const SID = 's-bg';
 
@@ -51,7 +52,7 @@ describe('手机端后台任务态：收归左侧引擎圆片（方案 1）', ()
     host = document.createElement('div');
     document.body.appendChild(host);
     useI18nStore.setState({ locale: 'zh' });
-    useRemoteStore.setState({ activeSwipeId: null, sessions: [], toast: null, dispatching: {} });
+    useRemoteStore.setState({ activeSwipeId: null, sessions: [], toast: null, dispatching: {}, raceViewModels: {} });
     root = createRoot(host);
   });
 
@@ -68,7 +69,8 @@ describe('手机端后台任务态：收归左侧引擎圆片（方案 1）', ()
     bg?: { alive: number; pending: number },
     extraDigest?: Partial<SessionDigest>,
   ): Promise<void> {
-    useRemoteStore.setState({ digests: bg || extraDigest ? { [SID]: { id: SID, bg, ...extraDigest } } : {} });
+    // 统一裁决读 store 事实：卡片必须先把会话投影写入 store（与生产路径一致）。
+    useRemoteStore.setState({ sessions: [session], digests: bg || extraDigest ? { [SID]: { id: SID, bg, ...extraDigest } } : {} });
     await act(async () => {
       root.render(<SessionCard session={session} onOpen={vi.fn()} depth={0} isBranch={false} />);
     });
@@ -92,7 +94,19 @@ describe('手机端后台任务态：收归左侧引擎圆片（方案 1）', ()
     expect(titleSpinner(host)).toBeNull();
   });
 
-  it.each(['starting', 'awaiting', 'error'] as const)(
+  it('starting + 真实后台工作 → 亮星轨（共享门槛把 starting 纳入后台在跑）', async () => {
+    await render(sessionOf('starting'), { alive: 2, pending: 1 });
+    expect(orbit(host)).not.toBeNull();
+    expect(titleSpinner(host)).toBeNull();
+  });
+
+  it('starting 无后台工作 → 不亮星轨（纯引擎预热）', async () => {
+    await render(sessionOf('starting'));
+    expect(orbit(host)).toBeNull();
+    expect(titleSpinner(host)).toBeNull();
+  });
+
+  it.each(['awaiting', 'error'] as const)(
     '门槛：%s 会话不点亮后台星轨（由自身状态表达）',
     async (status) => {
       await render(sessionOf(status), { alive: 2, pending: 1 });
@@ -177,6 +191,32 @@ describe('手机端后台任务态：收归左侧引擎圆片（方案 1）', ()
     });
     expect(orbit(host)).not.toBeNull();
     expect(useMobileXAgentStore.getState().parentSignals[SID]).toEqual({ activeAt: 5000, active: false });
+  });
+
+  it('赛马 awaiting/interrupted 不进运行星轨；interrupted 点亮 StatusBadge 琥珀点', async () => {
+    useRemoteStore.setState({
+      raceViewModels: {
+        ra: activityRace({
+          id: 'ra',
+          host: SID,
+          stage: 'judging',
+          awaitingDecision: true,
+          updatedAt: 100,
+        }),
+      },
+    });
+    await render(sessionOf('idle'));
+    expect(orbit(host)).toBeNull();
+    expect(host.querySelector('svg.breathe'), '赛马等待人工 → 黄问号，不是运行星轨').not.toBeNull();
+
+    useRemoteStore.setState({
+      raceViewModels: {
+        ri: activityRace({ id: 'ri', host: SID, stage: 'building', interrupted: true, updatedAt: 200 }),
+      },
+    });
+    await render(sessionOf('idle'));
+    expect(orbit(host)).toBeNull();
+    expect(host.innerHTML).toContain('bg-[var(--warn)]');
   });
 
   it('运行中/后台等待期间即使 session.unread 为真也不亮未读黄点；收口后恢复', async () => {

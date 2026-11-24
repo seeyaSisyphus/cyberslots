@@ -13,6 +13,11 @@ import type { RaceRole, RaceStage } from '@shared/race';
 import { raceMemberStatus } from '@shared/raceMemberStatus';
 import type { RaceViewModel } from '@shared/raceViewModel';
 import {
+  collectHostRaceActiveAt,
+  indexRacesByHost,
+  summarizeHostRaces,
+} from '@shared/sessionActivity';
+import {
   makeTestRaceViewModel,
   type MakeTestRaceViewModelOptions,
   type TestRaceGroupOverrides,
@@ -207,6 +212,18 @@ describe('MobileRaceStatusPill · mobileRaceHintForSession（首页卡片状态�
     ).toBe('awaiting');
   });
 
+  it('同宿主 awaiting+running：hint=awaiting，但共享聚合 hasRunning/isRunning 不丢', () => {
+    const awaiting = makeRace({ id: 'ra', parentSessionId: 'host', stage: 'judging' });
+    const running = makeRace({ id: 'rr', parentSessionId: 'host', stage: 'building' });
+    const list = [awaiting, running];
+    expect(mobileRaceHintForSession(list, 'host')).toBe('awaiting');
+    const summary = summarizeHostRaces(indexRacesByHost(list).get('host'));
+    expect(summary.phase).toBe('awaiting');
+    expect(summary.hasAwaiting).toBe(true);
+    expect(summary.hasRunning).toBe(true);
+    expect(summary.active).toBe(true);
+  });
+
   it('done/config/interrupted/非宿主 → null；空列表安全', () => {
     expect(mobileRaceHintForSession([makeRace({ parentSessionId: 'host', stage: 'done' })], 'host')).toBeNull();
     expect(mobileRaceHintForSession([makeRace({ parentSessionId: 'host', stage: 'config' as RaceStage })], 'host')).toBeNull();
@@ -224,6 +241,8 @@ describe('MobileRaceStatusPill · raceHostSignals（首页排序信号）', () =
     expect(signals.get('host')?.hint).toBe('running');
     // activeAt 缺省回落 updatedAt（旧桌面不下发 activeAt 的兼容路径）
     expect(signals.get('host')?.activeAt).toBe(900);
+    // 与共享 activeAt 提取器逐值等价（同一真源，不再各写一套）。
+    expect(signals.get('host')?.activeAt).toBe(collectHostRaceActiveAt([running, other]).get('host'));
 
     const deciding = makeRace({ parentSessionId: 'host', stage: 'judging' });
     expect(raceHostSignals([deciding]).get('host')?.hint).toBe('awaiting');
