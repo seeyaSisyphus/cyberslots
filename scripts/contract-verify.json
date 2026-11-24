@@ -3047,6 +3047,16 @@
       "owner": [
         "src/renderer/src/components/race/RaceCircuit.tsx"
       ]
+    },
+    "666": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/race/LaneZoom.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/LaneZoom.tsx",
+        "src/renderer/src/components/race/RaceView.tsx"
+      ]
     }
   }
 }

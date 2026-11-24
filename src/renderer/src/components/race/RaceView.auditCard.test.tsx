@@ -158,7 +158,7 @@ describe('AuditCard · 审计中实时进展', () => {
     expect(cancelSpy).toHaveBeenCalledWith(AUDITOR_SID);
   });
 
-  it('审计进行中：顶部标题行提供 ⤢ 放大入口，打开 LaneZoom 直播/轨迹双页签', async () => {
+  it('审计进行中：顶部标题行提供 ⤢ 放大入口，打开 LaneZoom 实时流弹窗（无轨迹页签与顶部重复 header）', async () => {
     useChatStore.setState({
       sessions: [auditorMeta('running')],
       ui: {
@@ -179,11 +179,12 @@ describe('AuditCard · 审计中实时进展', () => {
       zoomBtn!.click();
     });
 
-    // 弹层出现且带「直播 / 轨迹」双页签（LaneZoom），正文可放大观看
+    // 弹层出现且去掉了顶部 header 与「直播 / 轨迹」双页签，关闭按钮收归泳道头，正文可放大观看
     const overlay = document.querySelector('div.fixed.z-50');
     expect(overlay).not.toBeNull();
-    expect(overlay!.textContent).toContain('直播');
-    expect(overlay!.textContent).toContain('轨迹');
+    expect(overlay!.textContent).not.toContain('直播');
+    expect(overlay!.textContent).not.toContain('轨迹');
+    expect(overlay!.querySelector('button[aria-label="关闭（Esc）"]')).not.toBeNull();
     expect(overlay!.textContent).toContain('正在对照最终方案复查第 3 处越权写入');
 
     // Esc 关闭

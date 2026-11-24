@@ -298,7 +298,7 @@ describe('JudgePanel · 方案一结构收敛（单主轴聚焦 + 参考条）',
     );
     expect(spinners).toHaveLength(1);
 
-    // 泳道头 ⤢ 放大可打开 LaneZoom（含直播/轨迹页签）
+    // 泳道头 ⤢ 放大可打开 LaneZoom（直接复用泳道头，无重复 header 与直播/轨迹页签）
     const zoomBtn = Array.from(container.querySelectorAll('button[aria-label="放大查看"]')).find(
       (b) => !b.closest('.group-collapse'),
     ) as HTMLButtonElement | undefined;
@@ -308,8 +308,9 @@ describe('JudgePanel · 方案一结构收敛（单主轴聚焦 + 参考条）',
     });
     const overlay = container.querySelector('[data-airspace-safe="race-view-overlay"]');
     expect(overlay).not.toBeNull();
-    expect(overlay!.textContent).toContain('直播');
-    expect(overlay!.textContent).toContain('轨迹');
+    expect(overlay!.textContent).not.toContain('直播');
+    expect(overlay!.textContent).not.toContain('轨迹');
+    expect(overlay!.querySelector('button[aria-label="关闭（Esc）"]')).not.toBeNull();
     expect(overlay!.textContent).toContain('裁判思考输出中');
   });
 

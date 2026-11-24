@@ -912,4 +912,22 @@
 
 **行为口诀**：**「装饰线端点对的是图标圆心（i×S + 簇偏移），不是槽位中点；修复预算只写给新场次」**。
 
+## 泳道放大弹层去重复 header 与「轨迹」页签 · 轨迹面板整体下线（2026-11-25 追加，契约 666）
+
+**用户诉求**：用户附放大弹层截图先提「赛马查看角色的放大弹窗里，header 的什么轨迹功能去掉。这样整个顶部 header 就可以都去掉了，这样 header 标题还和下面重复了也一起解决了」，确认后追加「轨迹不仅入口，整个功能都没用，去掉」。
+
+**判据**：属**呈现层设计收敛 + 功能下线**（既非纯 bug、也不是新能力）。`LaneZoom` 初版按「一个弹层装两种看法」规划：自带一条 `border-b` 顶栏（标题 + 「直播 / 轨迹」分段 + 独立关闭钮），body 里再嵌一份 `RaceLane`。后果：同一角色名一屏出现两次（顶栏标题 + 泳道头）、关闭钮有两套；而「轨迹」页签（`RaceTrajectory` 的 `TimelineStrip` + 事件列表 + 检视器）与「直播」读的是**同一条消息流**的另一种结构，无人使用。
+
+**落地**：
+
+- **① 弹层去顶栏（`src/renderer/src/components/race/LaneZoom.tsx`）** —— 删除 `tab` 状态、`RaceTrajectory` 引用与整条顶栏；卡片下直接是 `flex min-h-0 flex-1 flex-col overflow-hidden` 的 body（`px-4 pt-2.5 pb-4`），内层只渲染 `<RaceLane … fill />`。关闭钮改挂泳道头 `headerExtra`（`ml-1` + 1:1 正圆 `rounded-full` 图标纽，`label` / `aria-label` 走 `raceZoomClose`，契约 234）；`useEscClose` 与点遮罩关闭不变。`RaceView.tsx` 两处注释同步为「LaneZoom」不再提直播 / 轨迹双页签。
+- **② 轨迹面板整体删除** —— 删 `src/renderer/src/components/race/RaceTrajectory.tsx`（`buildRaceTrajectory` / `TimelineStrip` / `TrajectoryInspector` / `RaceTrajectory`）与 `RaceTrajectory.test.ts`；`src/renderer/src/i18n/domains/race.ts` 移除 `raceTraj*` 中英各 13 条（`raceTrajLive` / `raceTrajTimeline` / `raceTrajEmpty` / `raceTrajNoSession` / `raceTrajTurn` / `raceTrajApi` / `raceTrajDuration` / `raceTrajKindUser|Text|Thinking|Tool|System|TurnEnd`）。全仓 `RaceTrajectory` / `raceTraj` / `TimelineStrip` / `TrajectoryInspector` 零残留（仅 `src/shared/text.ts` 一行历史注释提到旧三处重复实现，与功能无关，未动）。
+- **③ 回归锚点** —— `LaneZoom.test.tsx` 首例改为「无顶部重复 header 与轨迹页签，关闭钮收归泳道头」：断言弹层卡片（`.max-w-4xl`）只有 1 个子节点且即 body、正文不含「直播 / 轨迹 / Live / Trajectory」、角色名只出现一次、关闭钮 `className` 含 `rounded-full` 且位于泳道头状态簇（`.flex.items-center.gap-2`），并保留 `flex min-h-0 flex-1 flex-col` + 内部 `.overflow-y-auto` 的滚动约束断言与点击 / 遮罩 / Esc 三路关闭用例（含「赛道仍在跑但该选手已冲线」契约 591 用例不变）；`RaceView.auditCard.test.tsx` 与 `JudgePanel.preJudge.test.tsx` 的页签断言由「含直播 / 轨迹」反转为「不含」，并改验关闭钮在位。三例均做过「临时注入旧 `border-b` 顶栏 → 转红」的反向自检后还原。
+
+**验证**：终态定向 `npx vitest run src/renderer/src/components/race test/i18nParity.test.ts test/i18nEnglishPurity.test.ts` → **19 文件 / 225 例全绿**（`LaneZoom.test.tsx` 3/3、`i18nParity.test.ts` 17/17）；`tsc` 的 node / web / mobile / tests 四段 0 错误；`hooks-guard` / `airspace-guard` / `check-reuse` / `split-i18n --selftest` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `notes-guard` / `check-deps` / `check-engine-literals` / `contract-verify` / `test-policy-guard` / `xagent-boundary-guard` / `rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `engine-lifecycle-bypass-guard` / `arch-hub-guard` / `baseline-ratchet-guard` / `shell-spawn-guard` 通过；改动文件 `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。
+
+**待用户实测**：① 在任意赛马视图（选手指驳 / 裁判 / 执行者 / 审计卡）点角色右上角 `⤢` 放大：弹层顶部不应再有独立顶栏、重复角色标题与「直播 / 轨迹」分段，首行即泳道头（徽标 + 角色名 + 引擎·模型副标题 + 右侧状态 / 耗时），正圆 `×` 紧邻状态右侧；② 点 `×`、点遮罩、按 `Esc` 均应关闭；③ 内容超长时泳道内可纵向滚动、弹层高度不溢出。
+
+**行为口诀**：**「放大弹层不另起一条顶栏 —— 标题与关闭钮都借被放大组件的头部；同一份消息流不设第二个平行视图」**。
+
 > [← 返回总览](../index.md)

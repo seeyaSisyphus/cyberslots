@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-25 追加（赛马泳道放大弹层去重复 header 与「轨迹」页签 —— 关闭钮收归泳道头 · 轨迹面板整体下线，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的 2026-11-25 小节 · 契约 666）**：用户附放大弹层截图连提两条 —— 「赛马查看角色的放大弹窗里，header 的什么轨迹功能去掉。这样整个顶部 header 就可以都去掉了，这样 header 标题还和下面重复了也一起解决了」，随后「轨迹不仅入口，整个功能都没用，去掉」。
+> - **① 判据** —— **呈现层设计收敛 + 功能下线**（不是纯 bug）：`LaneZoom` 初版按「一个弹层装两种看法」规划，自带 `border-b` 顶栏（重复标题 + 「直播 / 轨迹」分段 + 第二枚关闭钮），body 里再放一份 `RaceLane`；而「轨迹」（`RaceTrajectory`）与「直播」读同一条消息流，只是另一种结构，实际无人使用。
+> - **② 弹层去顶栏（`src/renderer/src/components/race/LaneZoom.tsx`）** —— 删 `tab` 状态、`RaceTrajectory` 引用与整条顶栏；卡片下直接是 `flex min-h-0 flex-1 flex-col overflow-hidden` 的 body（`px-4 pt-2.5 pb-4`），只渲染 `<RaceLane … fill />`；关闭钮改挂泳道头 `headerExtra`，仍为 1:1 正圆图标（`rounded-full` + `aria-label={t('raceZoomClose')}`），Esc / 点遮罩关闭不变。
+> - **③ 轨迹整体删除** —— 删 `RaceTrajectory.tsx`（`buildRaceTrajectory` / `TimelineStrip` / `TrajectoryInspector`）与 `RaceTrajectory.test.ts`，并移除 `raceTraj*` 中英各 13 条文案键；全仓零残留。
+> - **④ 回归锚点** —— `LaneZoom.test.tsx` 首例改断言「弹层卡片只有 1 个子节点 + 正文不含直播 / 轨迹 + 角色名只出现一次 + 关闭钮在泳道头」并保留滚动约束；`RaceView.auditCard.test.tsx` / `JudgePanel.preJudge.test.tsx` 的页签断言反转为「不含」并改验关闭钮在位（均做过注入旧顶栏转红的反向自检）。
+> - **⑤ 验证** —— 定向 `npx vitest run src/renderer/src/components/race test/i18nParity.test.ts test/i18nEnglishPurity.test.ts` → **19 文件 / 225 例全绿**；`tsc` 四段 0 错误；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `contract-verify` / `rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `arch-hub-guard` / `baseline-ratchet-guard` / `shell-spawn-guard` 通过；改动文件 `oxlint` 0 error。按契约 417 **未跑全量**；真机观感**待用户实测**。
+> - **行为口诀**：**「放大弹层不另起一条顶栏 —— 标题与关闭钮都借被放大组件的头部；同一份消息流不设第二个平行视图」**。
+>
+> 最后更新：2026-11-25（**赛马泳道放大弹层去重复 header 与「轨迹」页签** —— `LaneZoom` 删顶栏与双页签、关闭钮收归泳道头、`RaceTrajectory` 与 `raceTraj*` 文案整体下线 · 契约 666；定向 19 文件 225 例全绿，真机待用户实测）
+
 > 🆕 **2026-11-24 追加（赛马修复回环支线端点对齐图标中心 · 修复回环缺省上限 3 → 5 轮，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的 2026-11-24 回环小节 · 契约 665）**：用户附赛程电路截图问「修复回环，上扬处应该对齐环节图标的中心吧？」，并要求「修复回环最大轮次改为 5 次」。
 > - **① 判据** —— 「上扬处歪了」= **纯代码 bug**：桌面节点行前 5 格 `flex-1` + 末位「统计」`w-16`，每格内图标簇靠左 `w-16`（64px）、右侧留给横向连线 ⇒ 真实圆心 = `i × S + 32px`（`S = (100% − 64px) / 5`），而弧线仍按「两节点正中间」估成 `0.7 × S`，两端整体右偏约半格（720px 宽实测 `+33.89px` / `+32.89px`）。**上限 3 → 5 轮**是产品口径调整（用户裁决），不是缺陷。
 > - **② 几何收口（`src/renderer/src/components/race/RaceCircuit.tsx`）** —— `LOOP_LEFT = 'calc((100% - 64px) * 0.6 + 31.5px)'`、`LOOP_WIDTH = 'calc((100% - 64px) * 0.2 + 1px)'`：`0.6 / 0.8 × S + 32px` 即执行（i=3）与审计（i=4）的圆心，`31.5px` / `+1px` 为 1px 边框按 `borderWidth / 2` 内缩，使**描边中线**落在圆心，两端竖直上扬段与 🛠 / 🛡 同轴；轮次标注仍在两节点正下方居中。
