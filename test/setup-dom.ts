@@ -15,7 +15,14 @@
  */
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-  const g = globalThis as typeof globalThis & { ResizeObserver?: unknown; __BUILD_AT__?: string };
+  const g = globalThis as typeof globalThis & {
+    ResizeObserver?: unknown;
+    __BUILD_AT__?: string;
+    __APP_VERSION__?: string;
+    __APP_AUTHOR__?: string;
+    __APP_LICENSE__?: string;
+    __APP_REPO_URL__?: string;
+  };
 
   if (typeof g.ResizeObserver === 'undefined') {
     g.ResizeObserver = class {
@@ -42,6 +49,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   // 这里给一个稳定默认值，避免读取它的模块（useAutoUpdate）在未显式赋值的用例里
   // ReferenceError；需要精确值的用例仍自行赋值覆盖。
   if (typeof g.__BUILD_AT__ === 'undefined') g.__BUILD_AT__ = '2026-01-01T00:00:00.000Z';
+  if (typeof g.__APP_VERSION__ === 'undefined') g.__APP_VERSION__ = '0.1.0';
+  if (typeof g.__APP_AUTHOR__ === 'undefined') g.__APP_AUTHOR__ = 'seeyaSisyphus';
+  if (typeof g.__APP_LICENSE__ === 'undefined') g.__APP_LICENSE__ = 'MIT';
+  if (typeof g.__APP_REPO_URL__ === 'undefined') g.__APP_REPO_URL__ = 'https://github.com/seeyaSisyphus/cyberslots';
 }
 
 // FileReader.readAsDataURL：jsdom 29 的实现把 `BlobImpl._bytes` 直接喂给

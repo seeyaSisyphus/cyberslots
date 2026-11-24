@@ -230,4 +230,16 @@ describe('registerIpc × 应用服务运行时委托', () => {
       note: 'ok',
     });
   });
+
+  it('appInfoGet 返回主进程版本与运行时环境信息', async () => {
+    register();
+    await expect(invoke(IPC.appInfoGet)).resolves.toEqual({
+      version: '0.1.0',
+      electron: process.versions.electron ?? '',
+      chrome: process.versions.chrome ?? '',
+      node: process.versions.node ?? '',
+      platform: process.platform,
+      arch: process.arch,
+    });
+  });
 });

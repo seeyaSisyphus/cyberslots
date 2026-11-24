@@ -107,3 +107,14 @@ export function formatTrendTickLabel(ts: number, hourly: boolean, allSameDay = f
   }
   return `${m}/${date}`;
 }
+
+/**
+ * 构建时间本地时区格式化（双端单一真源，契约 52）：
+ * 按运行设备宿主本地时区输出 `YYYY-MM-DD HH:mm:ss`；空串返回空串，非法值原样透传。
+ */
+export function formatBuildTime(raw: string): string {
+  if (!raw) return '';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+}

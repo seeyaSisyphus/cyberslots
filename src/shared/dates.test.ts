@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { defaultOnceAt, formatTrendTickLabel, hourLabel, rangeMinTs, sameDay, stampLabel, startOfDay, two, WEEKDAY_EN_SHORT, WEEKDAY_ZH_SHORT } from './dates';
+import { defaultOnceAt, formatBuildTime, formatTrendTickLabel, hourLabel, rangeMinTs, sameDay, stampLabel, startOfDay, two, WEEKDAY_EN_SHORT, WEEKDAY_ZH_SHORT } from './dates';
 
 describe('two — 两位补零', () => {
   it('个位补零、两位原样、跨两位不截断', () => {
@@ -128,5 +128,19 @@ describe('formatTrendTickLabel — 用量趋势图 X 轴刻度标签', () => {
     const t1 = new Date(2026, 8, 29, 0, 0, 0).getTime();
     expect(formatTrendTickLabel(t1, false, false)).toBe('09/29');
     expect(formatTrendTickLabel(t1, false, true)).toBe('09/29');
+  });
+});
+
+describe('formatBuildTime — 构建时间本地时区自适应', () => {
+  it('有效时间戳按运行设备本地时区输出 YYYY-MM-DD HH:mm:ss', () => {
+    const iso = '2026-11-24T09:05:07.123Z';
+    const d = new Date(iso);
+    const expected = `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+    expect(formatBuildTime(iso)).toBe(expected);
+  });
+
+  it('空串返回空串、非法时间戳原样返回', () => {
+    expect(formatBuildTime('')).toBe('');
+    expect(formatBuildTime('not-a-date')).toBe('not-a-date');
   });
 });

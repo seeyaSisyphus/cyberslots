@@ -3102,6 +3102,17 @@
         "mobile/src/components/StreamItems.tsx",
         "mobile/src/components/streamContext.ts"
       ]
+    },
+    "671": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/SettingsAboutPane.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/SettingsAboutPane.tsx",
+        "electron.vite.config.ts",
+        "src/main/ipc/system.ipc.ts"
+      ]
     }
   }
 }

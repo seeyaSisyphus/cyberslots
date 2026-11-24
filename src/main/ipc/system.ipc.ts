@@ -105,6 +105,14 @@ export function registerSystemIpc({
     app.relaunch();
     app.quit();
   });
+  handle(IPC.appInfoGet, () => ({
+    version: app.getVersion(),
+    electron: process.versions.electron ?? '',
+    chrome: process.versions.chrome ?? '',
+    node: process.versions.node ?? '',
+    platform: process.platform,
+    arch: process.arch,
+  }));
   handle(IPC.appLoginItemGet, () => loginItemStatus());
   handle(IPC.appLoginItemSet, (_e, enabled: boolean) => setLoginItemEnabled(!!enabled));
   // 查询失败（注册表被安全软件拦截 / Linux 配置文件不可读）时 enabled 回退到用户偏好并带
