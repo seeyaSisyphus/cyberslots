@@ -129,4 +129,14 @@
     - **验证**：`sessionQueueCoordinator.auditFixes.test.ts` 新增 B8 用例（`{delivered:false, persisted:true, rolledBack:true}` 时队列项仍在、`consumedEvents` 为空、`commandCausality` 回到 `queued`；`steerQueued` 空闲直发同判据），定向全绿。
   - **行为口诀**：**「后台卡不算在途，引导照边界回显；回滚即未送达，队列项绝不消费」**。
 
+- **非确认引擎回合末兜底 steer 回显改落在 `turn_end` 之后（2026-11-25，功能设计遗漏收口，契约 504 改写）**：用户附桌面截图追问「steer 的消息下面为何有执行 token 统计行？合理吗」。核对确认卡在 steer 气泡下面的 `24m 1s / ↑ 8.63M / ↓ 32.1k / 30.2 t/s` 是**上一回合的 `turn_end` 统计行**，而那条 steer 气泡本该属于「旧回合之后、新回合之前」的位置。
+  - **① 判据：功能设计遗漏（非纯代码 bug）** —— 契约 504 只规划了「steer 被当前回合消费、随后本回合收尾」一种形态，于是把「本回合没有新输出」的兜底回显钉在 `turn_end` **之前**；漏了 Kimi 2.7.2 的「steer 先中断旧回合、再以 steer 内容起新回合」形态。真机上 `prompt.steered` → `turn.ended` → `turn.prompt`（新回合）三帧间隔仅 7ms，而兜底回显发生在 `turn_end` 折叠之前，旧回合统计行便紧跟到气泡下方 —— 视觉与操作归属错位（复制结论 / 复制回答按钮看着像 steer 的执行账），也与引擎真实事件顺序相反。
+  - **② 事实链（会话 `571271a3…`，`15:24:37`）** —— `37.983` steer 受理并挂起（`queueBoundarySteer`）→ `37.985` 旧回合 `turn.ended`（`24m 1s`）→ `37.992` 引擎以同一段 steer 内容发 `turn.prompt` 起新回合 → `37.995` CyberSlots 在 `turn_end` 折叠**前**回显气泡（`turnId: 1`）→ `37.998` 旧回合统计行落盘在气泡下方 → `38.036` 新回合 `turn.started`（`self-resumed`）在统计行下方继续输出。
+  - **③ 改法（`src/main/engine/session/turnOrdering.ts` / `sessionEventRouter.ts`）** —— 兜底 flush 从 `beforeEngineEvent('turn.ended')` 移到新增的 `afterEngineEvent('turn.ended')`（路由器在事件转发之后、`retireTurn` 之前调用）：`user.echo` 按 `turnId: 0` 落在旧回合统计行之后，并登记 `dispatchOwner`（`origin: 'steer'`、不覆盖已有 owner）供下一回合 `turn.started` 认领；`beforeEngineEvent` 只保留可确认引擎未确认 steer 的 `steer.cancelled` 结清。`sessionPromptCoordinator` 的 `preTurnOpen && !postTurnOpen` 竞态分支（steer 返回前 `turn.ended` 已到）同口径登记 owner，两个毫秒级分支不再分叉。
+  - **④ 在途判据同批收口（`src/shared/turnFold.ts`）** —— `hasInFlightTurn` 跳过位于更新已封口回合之前的 `user(turnId <= 0)` 历史回显：未绑号的旧 steer 气泡不再让已完成会话永久显示 `Working` / 被当作「仍有回合在跑」；位于流尾的 `turnId = 0` 仍保留在途语义。
+  - **关键文件**：`src/main/engine/session/{turnOrdering,sessionEventRouter,sessionRouterTypes,sessionPromptCoordinator}.ts`、`src/shared/{turnFold,engineCapabilities}.ts`、`src/main/engine/EngineAdapter.ts`、`src/main/engine/SessionManager.messageStore.test.ts`、`src/shared/turnFold.test.ts`。
+  - **验证** —— 定向 13 文件 / **487 例全绿**（含 `SessionManager.messageStore.test.ts` 全量 37 例、`turnFold.test.ts`、`capability.anchors` / `engineCompatibilitySteer` 与手机端 `SessionPage.workingTail.test.tsx`）；今日复跑 `SessionManager.messageStore` / `turnFold` 仍全绿；本改动文件 `oxlint` 0 warning 0 error、`scope:check` 通过；`typecheck:node` / `typecheck:web`（含全部静态守卫）exit 0，`typecheck:mobile` / `types` 当时被并行会话在途的 Kimi 重构阻断（契约 359 点名归属，非本改动）。按契约 417 **未跑全量**。
+  - **待用户实测**：Kimi 2.7.2 回合执行中输入一条引导 —— 上一回合的耗时 / token 统计行与复制按钮应留在旧回合正文下方（steer 气泡之上），steer 气泡紧跟统计行、下方才是新回合输出；Rail「引导中」正常消退、不残留虚假 `Working`；回合内确有新输出的场景（工具终态后继续产出）气泡仍插在工具终态与下段新输出之间。
+  - **行为口诀**：**「旧回合的账挂在旧回合；引导气泡站在 turn_end 后面，等新回合来认领」**。
+
 > [← 返回总览](../index.md)

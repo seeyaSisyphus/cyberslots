@@ -981,4 +981,36 @@
 
 **行为口诀**：**「阶段只看台账与清单；报告只是体检记录，改不了认证事实」**。
 
+## 引擎后台非阻塞提问（`background: true`）跨回合存活 —— 交互终态只认权威通道（2026-11-25，功能设计遗漏补齐，契约 683 新增 / 契约 504 改写）
+
+**背景与判据**：用户查对话日志追问「askuserquestion 我没看到，现在为何被跳过？后台任务就是那个提问？结束状态没匹配上？」。核对 Kimi 2.7.2 会话（`ded20000…` / `session_81a8c623…`）确认：**提问卡弹过，3 毫秒后就被本应用自己收掉**，而 Kimi 侧一直在等你作答，后台 rail 上那条 `askuserquestion-4i7qvw3n` 一路跑到 25 分钟。判据为**功能设计遗漏**（能力面补齐 + 交互权威收口）：既有交互生命周期只规划了「提问在本回合内被作答」一种形态 —— `tool_call(status:'ended')` 即判交互结束、`turn.ended` 即清空全部交互卡；Kimi 2.7.2 新增的「后台非阻塞提问」（`AskUserQuestion({ background: true })`）是**派发后 `tool_call` 立刻结束、`interaction` 在服务端后台挂起、答案晚到、跨回合可答**，客户端于是把仍在等的提问判死。
+
+**事故链（`agents/main/wire.jsonl` + `messages/ded20000….json` + `logs/compat-audit.jsonl` 对齐）**：
+
+| 时间 | 事件 |
+|---|---|
+| `10:08:38.532` | `tool.call AskUserQuestion`，参数带 `background: true` |
+| `10:08:38.534` | `interaction.request`（`id: question_bf5c…`，`kind: question`） |
+| `10:08:38.535` | `task.started`（`taskId: askuserquestion-4i7qvw3n`，`kind: question`，`detached: true`）+ 工具回执 `task_id … / status: running`（模型被放行继续干活） |
+| `10:08:38.545` | CyberSlots 由 `interaction(pending)` 弹出提问卡 |
+| `10:08:38.548` | 该 `tool_call` 的 `item.ended` 到达，被当成交互结束：本地收卡记 `__cancelled__`（前端渲染 `Skipped`）并写入**不可逆 tombstone** |
+| `10:08:38.587` / `10:13:10.358` | 服务端两次重推同一 `pending`，全被 `interaction-tombstoned` 丢弃 |
+| `10:11:03` → `10:12:33` | 模型 `WaitFor(task_id: askuserquestion-4i7qvw3n, 90s)` 超时，仍返回 `status: running` |
+| `10:13:10` | 回合以 `stopReason: background` 收尾，回复里仍在说「请在上方问题中选择」 |
+
+**落地（以最新代码为准，本对话先止血、同批整改线再收编到 K6 / 共享策略层）**：
+
+- **① 识别与隔离（`src/main/engine/kimi/kimiWireDecoder.ts` / `kapTranscriptItemProjector.ts` / `kapTranscriptHelpers.ts` / `kapTranscriptIngressBase.ts`）** —— 新增 `isKapDetachedQuestionToolItem`：结构化证据优先（`item.task_id`、`item.input.background`（含 `input_text` 的 JSON）、interaction 帧带来的 `tool_call_id`），都缺时才用**严格行首**的 `task_id:` 与 `status: running` 回执兜底，`outcome: failed / interrupted` 不算挂起。该判据**只用于 detached 元信息**（`noteDetachedQuestion` / 卡面 `background`），`kapTranscriptItemProjector` 不再由 `tool_call` 投影调用 `resolveInteraction`。
+- **② 权威通道与墓碑（`kapInteractionIngress.ts`）** —— tombstone 记录来源（`answered` / `authoritative-ended` / `reconcile-absent` / `local-cancel`）+ 会话 id + 适配器代次；冲突级来源不被后续 `answered` 降级；权威 `pending` 命中冲突级来源、跨代或跨会话时不再静默丢帧，改发 `interaction-tombstone-replay-conflict` 高危审计（合法后置尾帧仍按普通去重）。
+- **③ 权威对账（`kapInteractionResponder.ts`）** —— 30 分钟 / 工具失败触发的 `reconcile()` 冻结本地 ID 快照、会话 id 与代次，按「本地卡所属 agent ∪ 已知 agent」逐 agent 查 `pending_interactions`；任一批 HTTP 失败、缺键、非数组、含非字符串、代次/session 变更或 dispose 都**整批 fail-safe 放弃**，只对「请求前快照内且本地仍持有」的 ID 按服务端缺席收卡，在途新推来的合法 pending 绝不被误关；单飞 + 尾随一次重跑 + 10s 超时。
+- **④ 生命周期建模（`src/main/engine/ir/questionKernel.ts` / `KimiKapAdapter.ts`）** —— 提问记录按 `blocking × persistence` 正交建模（`background: true` → 非阻塞 / 跨回合），K6 `question.control { op: 'upgrade-detached' }` 支持 `tool_call` 与 `interaction` 任意先到（幂等、绝不复活已 settled 卡、重放不重置 `openedAtMs`），回合收尾经 `settleQuestionsOnTurnEnd` 只结清前台阻塞卡，显式停止 / `dispose` 仍全清。
+- **⑤ 下游同口径（`@shared/interactionPolicy`）** —— 5 个纯谓词 `isBlockingInteraction` / `survivesTurnEnd` / `survivesAppRestart` / `keepsAdapterResident` / `isDuplicateInteractionSurface` 成为主进程消息折叠（`messageFoldHelpers`）、提问排序（`messageOrder`）、审批台账（`approvalTracker`）、远程投影（`remoteProjectionHelpers`）、未读通知（`sessionNotifier` / `DesktopShellSubscriber`）、休眠保护（`sessionRuntimeLifecycle`）、冷启动恢复（`historyRecovery`）与双生命周期内核的同一判据；冷启动无活适配器且无服务端权威核验时仍诚实记 `__cancelled__`，绝不产出「界面可点、本地假落盘、引擎零送达」的假作答卡。
+- **关键文件**：`src/main/engine/kimi/{kimiWireDecoder,kapTranscriptItemProjector,kapTranscriptHelpers,kapTranscriptIngressBase,kapInteractionIngress,kapInteractionResponder,kapInteractionWire,KimiKapAdapter}.ts`、`src/main/engine/ir/{questionKernel,engineSessionPipeline,turnLifecycleKernel,lifecycleKernel}.ts`、`src/shared/interactionPolicy.ts`、`src/shared/{messageFoldHelpers,messageOrder,turnFold}.ts`、`src/main/remote/{approvalTracker,remoteProjectionHelpers,settingsProjection}.ts`、`src/main/engine/session/{sessionNotifier,sessionRuntimeLifecycle}.ts`、`src/main/app/DesktopShellSubscriber.ts`、`src/main/engine/historyRecovery.ts`、`mobile/src/rpc/protocol.ts`。
+
+**验证**：新增事故回放夹具 `test/snapshots/kimi/question-background/`（Order A：`interaction` 先到 / Order B：`tool_call` 先到，含 `after-tool-end` 与 `after-turn-end` 延迟作答检查点，断言零提前 `permission.resolved`、零 `__cancelled__`、零误杀 tombstone）；定向复跑 `kimiWireDecoder` / `kapInteractionIngress` / `SessionManager.messageStore` / `turnFold` **4 文件 221 例**与 `kapInteractionResponder` / `kimi.replay` / `messageFold` / `messageOrder` **4 文件 154 例**全绿；`npm run typecheck` 四段 exit 0；`oxlint` 本改动文件 0 error；`scope:check` 通过。按契约 417 **未跑全量**。
+
+**待用户实测**：在真实 Kimi 2.7.2 会话里触发一次后台提问（长任务执行中并发提问）—— ① `tool_call` 结束后卡片**不**跳 `Skipped`、会话不锁 `awaiting`；② 主回合结束与静置超过空闲回收阈值后，桌面提问卡、铃铛未读、移动端待审批抽屉仍在；③ 延迟提交后卡片定格已选答案，后台 rail 上 `askuserquestion-*` 收尾，Kimi 携答案续跑；④ `compat-audit.jsonl` 不再对该 id 记 `interaction-tombstoned`；⑤ 显式停止或普通前台提问跨回合仍按原逻辑正常收口。
+
+**行为口诀**：**「工具派发结束 ≠ 交互结束；交互只认权威通道，后台提问跨回合可答」**。
+
 > [← 返回总览](../index.md)

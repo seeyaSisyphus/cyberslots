@@ -3232,6 +3232,19 @@
         "mobile/src/pages/homeHelpers.ts",
         "src/renderer/src/components/sidebar/sidebarModel.ts"
       ]
+    },
+    "683": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/kimi/kapInteractionIngress.test.ts",
+        "src/main/engine/kimi/kapInteractionResponder.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/kimi/kapInteractionIngress.ts",
+        "src/main/engine/kimi/kapInteractionResponder.ts",
+        "src/main/engine/kimi/kimiWireDecoder.ts",
+        "src/main/engine/kimi/kapTranscriptItemProjector.ts"
+      ]
     }
   }
 }
