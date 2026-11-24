@@ -59,14 +59,16 @@ describe('任务面板共享展示集', () => {
     expect(boardSessionLane(interrupted, false, true)).toBe('interrupted');
   });
 
-  it('isBackgroundRunning 只在回合已收尾且计数非零时为真', () => {
+  it('isBackgroundRunning 在 idle/closed/starting 且真实后台工作非零时为真', () => {
     expect(isBackgroundRunning('idle', { alive: 1, pending: 0 })).toBe(true);
     expect(isBackgroundRunning('closed', { alive: 0, pending: 2 })).toBe(true);
+    expect(isBackgroundRunning('starting', { alive: 1, pending: 1 })).toBe(true);
     expect(isBackgroundRunning('idle', { alive: 0, pending: 0 })).toBe(false);
     expect(isBackgroundRunning('idle', undefined)).toBe(false);
+    expect(isBackgroundRunning('starting', undefined)).toBe(false);
     // 投递在途 = 主进程正在起回合，不算后台挂起
     expect(isBackgroundRunning('idle', { alive: 1, pending: 0 }, true)).toBe(false);
-    for (const status of ['running', 'starting', 'awaiting', 'error'] as const) {
+    for (const status of ['running', 'awaiting', 'error'] as const) {
       expect(isBackgroundRunning(status, { alive: 1, pending: 1 })).toBe(false);
     }
   });

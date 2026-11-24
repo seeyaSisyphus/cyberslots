@@ -108,9 +108,10 @@ export interface BackgroundCounts {
 /**
  * 回合已收尾、但引擎侧仍有后台任务存活或待接续 —— 双端「后台运行中」的唯一门槛。
  *
- * 只有 `idle` / `closed` 才有这个语义：`running` / `awaiting` 由会话自身状态表达，
- * `starting` 只是引擎生命周期（冷启动不是任务在跑），`error` 优先显示错误；
- * 投递在途（`dispatching`）也不算 —— 那一拍主进程正在起回合。
+ * 只有 `idle` / `closed` / `starting` 才有这个语义：`running` / `awaiting` 由会话自身
+ * 状态表达，`error` 优先显示错误；投递在途（`dispatching`）也不算 —— 那一拍主进程
+ * 正在起回合。`starting` 本身只是引擎生命周期，但预热期间若已有真实后台任务/XAgent
+ * 在跑，仍必须按后台运行表达（否则握手中的会话会把后台工作藏起来）。
  *
  * 调用点可再叠加自有优先级（手机端赛马 `raceAwaiting` 等），但**不得另写计数门槛**
  * （此前桌面看板/侧栏筛选/萌宠/手机端排序各写一份，`bgPending` 一处漏读就让
@@ -123,7 +124,7 @@ export function isBackgroundRunning(
   tasksOrActive?: boolean | readonly { status: BackgroundTaskStatus }[],
 ): boolean {
   if (dispatching) return false;
-  if (status !== 'idle' && status !== 'closed') return false;
+  if (status !== 'idle' && status !== 'closed' && status !== 'starting') return false;
   if (typeof tasksOrActive === 'boolean') return hasActiveBackgroundWork(bg, undefined) || tasksOrActive;
   return hasActiveBackgroundWork(bg, tasksOrActive);
 }
