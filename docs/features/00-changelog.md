@@ -1,5 +1,16 @@
 # 更新记录
 
+> 🆕 **2026-11-23 追加（双端输入框功能按钮位置自定义 —— 按「设备 × 引擎」独立档案 · 长文展开三态 · 宽度不足逐项退入加号，详见 [index.md](index.md)、[04-features/04-04-composer.md](04-features/04-04-composer.md) 置顶条目与 [04-features/04-10-settings.md](04-features/04-10-settings.md) · 契约 659）**：用户要求「哪些功能按钮放输入框、哪些放加号菜单」，并明确引擎功能项数量不同、要评估设置分类、双端同步/分开与宽度退避；随后决定长文展开也可配置、浏览器控制和电脑控制固定放加号。判据：**功能设计补齐** —— 桌面底栏只有程序写死的自动收纳，移动端只有加号 + 激活模式临时快捷图标，两端都没有用户位置偏好；功能集合随引擎能力/preset 变化，只做全局开关表会让不支持项占宽或让手机继承桌面布局。
+> - **① 共享真源（`src/shared/composerLayout.ts`）** —— 动作注册、设备默认位置、`auto` 仅限长文展开、能力过滤、设置页可用性、稀疏配置清洗与增量合并、跨设备复制、内容感知宽度求解与菜单归属；保留活跃项优先、±6px 迟滞、思考深度/上下文环两段退避和模型/发送死守。
+> - **② 桌面** —— `composerBarLayout.ts` 退化为共享求解器薄适配；`Composer.tsx` / `ComposerBars.tsx` 支持文件内联、长文三态（`menu` 档展开后也只走菜单）、唯一 `menuActions` 加号、Tower 承接与 preset 感知 Plan 门禁，活跃 Goal 只读态与编辑开关分离。
+> - **③ 移动** —— 新增 `useSessionComposerLayout.ts` 接线 hook（`baseFixedPx` 按实测口径 114）；`SessionComposerFooter.tsx` 支持可配置附件/语音/长文、菜单语音停止、`mobileActiveShortcuts` 兼容旧行为与模型/上下文退避；Sidechat 无加号，固定内联不消费主会话偏好。
+> - **④ 设置与跨端** —— 双端新增「设置 → 输入框」（通用之后）；桌面可编辑电脑/手机档案，手机只编辑手机档案并可单次复制；逐行切换，不做拖拽；`AppSettings.composerLayout` 稀疏持久化，`SettingsStore` 单次合并，远端只放行 mobile 与 `mobileActiveShortcuts`，复制保留平台独有动作。
+> - **⑤ 固定项** —— 浏览器控制 / 电脑控制 / 账号入口不进自定义动作集，固定加号；不支持动作不占位、不留空分割线，合法但当前会话不可用的偏好保留。
+> - **⑥ 合入与验证** —— 已并回 `main` 为 `86c6f14b`（独立 worktree 提交经三方合并，只并入本功能 48 个文件，其他会话的未提交改动未被覆盖）；合入后定向 **81 文件 / 485 例，484 通过**（唯一失败仍是基线既有 Antigravity 设置用例 `SettingsPage.parity.test.tsx:273`，改前同错），`typecheck` 四段与复用/UI/airspace/hooks/架构/i18n/协议/契约守卫全绿，`npm run pack:dir` 从类型检查到产物完整性校验一次跑通（Windows 目录包）。按契约 417 **未跑全量**；Linux 目录包因旧实例占用 `dist/linux-unpacked` 被 `lock-guard` 拦下（未跳过安全闸）。桌面设置页已实测（`CS_USER_DATA_DIR` 隔离开发实例：分类可见、XAgent 切「加号」落盘 `menu` / 切回 `inline`），手机真机待实测。
+> - **行为口诀**：**「位置是偏好不是钉死：用户决定放哪，宽度不够先退加号；平台档案分开，引擎差异交给能力面」**。
+>
+> 最后更新：2026-11-23（**双端输入框功能按钮位置自定义** —— 「设置 → 输入框」、设备×引擎档案、九类动作与长文三态、共享退避、远端 mobile 增量合并与单次复制；合入 `main` 后定向 81 文件 485 例中 484 通过（唯一失败为基线既有项）、`typecheck` 四段与全链守卫全绿、`pack:dir` 产物校验通过，桌面设置页已实测、手机真机待实测）
+
 > 🆕 **2026-11-23 追加（远程控制零 VPS：Tailscale Serve 加密通道 + 可扩展通道提供方 + 新用户向导与 AI 提示词 Tip，详见 [index.md](index.md) 同日条目与 [04-features/04-53-mobile-pwa-remote-control.md](04-features/04-53-mobile-pwa-remote-control.md) §52–§53 · 契约 657/658）**：用户问「开源部署要自备 VPS，远程门槛太高，我记得有个 T 开头的免费通道」，随后要求「基于 Tailscale Serve 落地，并把 Tailscale 与 VPS 架构做到高内聚低耦合，以后加新通道不冲击现有架构」，最后要求「新用户远程配置要有引导，但不要展示提示词正文，只给 Tip 弹出内容 + 一键复制，不要一键开会话，界面要优雅」。
 > - **① 判据：功能设计遗漏（两处）** —— 原设计把 VPS 主地址当唯一一等入口，内置通道由 `RemoteService` 逐个持有具体类并手写腿集合 / CA / 配对候选 / 状态视图，新通道接入要改 8–10 处且无 VPS 用户只看到一个似必填的空框；首配又无场景分流与卡点解法，入口码与配对码割裂、LAN 无 PWA 入口、Tailscale「等网页授权」与「需去控制台开通」不可区分。
 > - **② 零 VPS 通道** —— `src/main/remote/tailscaleRelay.ts`（新建）：CLI 探测 + `status --json` 状态机（`not_installed` / `not_running` / `permission_denied` / `magicdns_disabled` / `serve_disabled` / `running` / `error`）→ 拉起只绑 `127.0.0.1:9191` 的明文 `relay.js`（兼管手机 PWA）→ `tailscale serve --bg --https=9191` 并当面给出授权链接，停用时 `--https=9191 off` 精准回收（不发 `reset`）；`relay.js` 新增 `RELAY_HOST` / `RELAY_TRUST_PROXY_IP=1`（仅 loopback 且 `isIP` 校验后才采信 `X-Forwarded-For`）；子进程托管抽出 `managedRelayProcess.ts` 供 LAN / Tailscale 共用。
@@ -79,15 +90,6 @@
 > - **行为口诀**：**「隐藏页只认目标页合成面：`true` 才可信、`false` 一律硬拒；要出帧先给合成器一脚（invalidate）；回执只报 provenance，不拿请求参数冒充证据」**。
 >
 > 最后更新：2026-11-23（**内置浏览器后台页截图表面策略纠偏** —— 隐藏/`0×0` WCV 统一 `fromSurface:true` + `invalidate` 合成器触发、显式 `false` fail-closed、结构化错误不再改写、回执拆 `requestedFromSurface` / `provenance`、录屏 poll 与 `captureModes` 同源、`reload.initScript` 与 `get_network` 拒绝指引补齐；定向 15 文件 228 例 + 真机像素探针（锁屏会话下可见路径超时 7/8），Windows 真机待用户实测）
-> 🆕 **2026-11-23 追加（双端输入框功能按钮位置自定义 —— 按「设备 × 引擎」独立档案 · 长文展开三态 · 宽度不足逐项退入加号，详见 [index.md](index.md)、[04-features/04-04-composer.md](04-features/04-04-composer.md) 置顶条目与 [04-features/04-10-settings.md](04-features/04-10-settings.md) · 契约 659）**：用户要求「哪些功能按钮放输入框、哪些放加号菜单」，并明确引擎功能项数量不同、要评估设置分类、双端同步/分开与宽度退避；随后决定长文展开也可配置、浏览器控制和电脑控制固定放加号。判据：**功能设计补齐** —— 桌面底栏只有程序写死的自动收纳，移动端只有加号 + 激活模式临时快捷图标，两端都没有用户位置偏好；功能集合随引擎能力/preset 变化，只做全局开关表会让不支持项占宽或让手机继承桌面布局。
-> - **① 共享真源（`src/shared/composerLayout.ts`）** —— 动作注册、设备默认位置、`auto` 仅限长文展开、能力过滤、设置页可用性、稀疏配置清洗与增量合并、跨设备复制、内容感知宽度求解与菜单归属；保留活跃项优先、±6px 迟滞、思考深度/上下文环两段退避和模型/发送死守。
-> - **② 桌面** —— `composerBarLayout.ts` 退化为共享求解器薄适配；`Composer.tsx` / `ComposerBars.tsx` 支持文件内联、长文三态、唯一 `menuActions` 加号、Tower 承接与 preset 感知 Plan 门禁，活跃 Goal 只读态与编辑开关分离。
-> - **③ 移动** —— 新增 `useSessionComposerLayout.ts` 接线 hook；`SessionComposerFooter.tsx` 支持可配置附件/语音/长文、菜单语音停止、`mobileActiveShortcuts` 兼容旧行为与模型/上下文退避；Sidechat 无加号，固定内联不消费主会话偏好。
-> - **④ 设置与跨端** —— 双端新增「设置 → 输入框」（通用之后）；桌面可编辑电脑/手机档案，手机只编辑手机档案并可单次复制；逐行切换，不做拖拽；`AppSettings.composerLayout` 稀疏持久化，`SettingsStore` 单次合并，远端只放行 mobile 与 `mobileActiveShortcuts`，复制保留平台独有动作。
-> - **⑤ 验证** —— 定向 54 文件 / **478 例，477 通过**（唯一失败为基线既有 Antigravity 设置用例；新增桌面整机、设置保存、RPC handler、store 稀疏 patch 锚点）；`typecheck` 四段仅剩基线 `sessionCoordinatorAssembly.ts:627`；复用/UI/airspace/hooks/架构/i18n/协议守卫与 `scope:check` 通过。按契约 417 **未跑全量**；`npm run build` 被基线 tsc 阻断，lint 仅剩未修改文件既有违规；双端观感与窄屏节奏**待用户实测**。
-> - **行为口诀**：**「位置是偏好不是钉死：用户决定放哪，宽度不够先退加号；平台档案分开，引擎差异交给能力面」**。
->
-> 最后更新：2026-11-23（**双端输入框功能按钮位置自定义** —— 「设置 → 输入框」、设备×引擎档案、九类动作与长文三态、共享退避、远端 mobile 增量合并与单次复制；定向 54 文件 478 例中 477 通过，唯一失败为基线既有项，双端观感待用户实测）
 
 > 🆕 **2026-11-23 追加（Antigravity Swarm Worker 429 的归属与恢复仲裁 —— 通用 429 不再冒充套餐额度耗尽 · Worker 失败只收自己那张卡 · 恢复器按回合实际模型与官方 reset 判定，详见 [index.md](index.md)、[04-features/04-342-antigravity-acp-boundary.md](04-features/04-342-antigravity-acp-boundary.md) §26 与 [04-features/04-25-antigravity-failover.md](04-features/04-25-antigravity-failover.md) 的 2026-11-23 小节 · 契约 650）**：用户附会话截图问「查这个对话为何很多这样的错误」，该会话出现 7 张通用 `RESOURCE_EXHAUSTED (code 429)` 红卡 + 6 条「未能通过 `/usage` 坐实额度耗尽」灰条。判据：**功能设计遗漏** —— 错误管线只按「单主会话、单模型、单回合」规划，未规划 Swarm 多 Worker / 协调器换模下的错误归属与 429 分层：Worker 转录内 64 次通用 429（8 批 × 8 次，跨 `claude-opus` / `gemini-hydrogen` / `gemini-argon` / `claude-sonnet`）被进程日志轮询当成主会话错误上抬，而恢复器又按主会话的 `gemini-4-hydrogen` 查额度，于是「上游确实 429」与「套餐额度未坐实」可以同时成立，形成「报错 → 原生自起接续 → 再 429」的循环。
 > - **① 429 分层（`antigravityTurnError.ts` / `antigravityFailure.ts`）** —— 新增 `isAntigravityGenericResourceExhausted`，凡通用 `RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)` 且不含 `Individual quota reached` → `kind: 'transient'` / `code: 'antigravity-transient'`，**不设 `quotaExhausted`**（不探 `/usage`、不切号、不连坐后台）；官方 `Individual quota reached … Resets in …` 仍归 `quota` 硬额度链。
