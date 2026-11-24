@@ -483,3 +483,23 @@ agy 1.5.12 的模型目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `O
 - 通道映射（`src/shared/antigravity.ts`）补齐 `sonnet` / `opus` / `haiku` / `flash` / `flash_lite` / `hydrogen` / `neon` / `orchestrator` 等别名，跨通道隔离（`hasOnlyDifferentChannelWork`）不再因别名落 `unknown` 而失效。
 
 **验证**：`accountPool.test.ts` 新增 2 例（负载 + 租约分摊 / 空未知 `modelId` 与全通道耗尽跳过 / 单健康槽超软上限溢出到低余量槽 / 未知模型父会话负载可见 / 403 熔断）；`xagentAntigravityFailover.test.ts` 新增并发子代理避让忙碌父槽用例；`RaceManager.antigravityFailover.test.ts` 新增「开启自动切号时并发创建赛马角色按池均衡分摊、关闭时沿用活跃槽」。真实多账号并发链路**待用户实测**。
+
+## 16. 2026-11-24 追加：手动切号的后台在途反馈（方案 B —— 允许收起、后台切号）
+
+**用户诉求**：「加号菜单里切换 agy 账号，切换过程应该有个 loading 类的提示？怎么设计。」给出 A（强闭环锁定，在途期间不允许收起浮层）与 B（允许收起、后台切号，收起后在 `+` 按钮 / 入口行 / 常驻 `loading` Toast 持续提示）两个取舍，用户选定 **B**。
+
+**判据：功能设计遗漏（三处）** —— ①切号链只规划了「点击 → 等待 → 结果」的同步心智，没规划「浮层被收起后进度由谁承载」：桌面把在途态存在 `AntigravityAccountSubmenu` 的局部 `useState`，收起二级视图即卸载销毁，重开菜单仍显示旧账号号并可再点一次，直接撞主进程 `runManualHandover` 互斥锁（「正在切换账号，请稍候」）；②「进行中」被呈现成「不可点」：目标行套 `opacity-45`（桌面子菜单）/ `opacity-50`（移动端触发器），没有一句「切换中…」，用户无从判断是正在切换还是被判为禁选；③移动端 `SelectSheet.handlePick` 选完立即 `handleClose()`，抽屉瞬间消失，切号反馈窗口为零（对比切引擎 `forkToEngine` 会在发 RPC 前先弹过渡 Toast）。
+
+**落地**
+
+- **在途状态上提会话级 store（单飞锁 + 跨浮层保活）**：桌面 `chatStore.ts` 新增 `antigravityAccountSwitching: Record<sessionId, AntigravityAccountSlotId | undefined>` 与会话动作 `switchAntigravityAccount(sessionId, slot)`（`chatStoreTypes.ts` / `chatStoreSessionActions.ts`，删除会话时在 `chatStoreManageActions.ts` 一并清理）；手机 `remoteStore` 同名状态与 action（`session.switchAntigravityAccount`，60s 超时档）。两端同一口径：同会话在途时直接返回 `false`（防重入）；发起即弹「正在切换账号 N…」`loading` Toast；成功刷新会话槽位、清空过期 `models.available` / `thinking`、异步重拉该槽模型目录并替换为完成 Toast；失败解锁并切为告警 Toast（保留列表供直接改选）。原先散落在子菜单 / 移动端组件里的局部 `switching`、`setSwitchingSlot` 与就地 `showToast` 全部删除，成功失败只留一份实现。
+- **Toast 支持进度态（不自动消失）**：桌面 `toastStore` 的 `ToastKind` 增 `'loading'`（缺省 `duration: 0`），`Toast.tsx` 渲染 `BrandSpinner size=14` + `.activity-text` 双层流光，可被任意后续 Toast 原地替换；手机 `ToastItem.loading` + `showToast(msg, { loading: true })`，`duration > 0` 才挂自动收起定时器，`App.tsx` 顶部 Toast 同款 spinner + 流光。
+- **桌面 `+` 菜单就地进度**：`composer/AntigravityAccountMenu.tsx` 的目标行改为「高亮不置灰」——`aria-busy` + `bg-accent/[0.06] cursor-wait` + `BrandSpinner` + 流光「切换中…」，其余行与单槽刷新仅暂态禁用；允许随时点外部 / `Esc` / `‹ 返回` 收起，`AntigravityAddMenuRow` 在途期显示 `BrandSpinner` + 「切换中…」；`useAntigravityMenuPool` 新增 `sessionId` 入参并返回 `switching` / `switchingLabel`，`ComposerAccountSlot.tsx` 经端口透出，`Composer.tsx` 的 `+` 按钮在途期直接变 `BrandSpinner` 且 Tip 换为「正在切换账号 N…」（仍走端口，不新增具体引擎 UI 子模块依赖，D13 不变）；成功且子菜单仍开着时自动收起。
+- **移动端抽屉不瞬关**：`components/SelectSheet.tsx` 新增 `SelectOption.pending`（保持高亮、右侧 `BrandSpinner` 替代勾选、`aria-busy`、副标题换流光文案）、`closeOnSelect` 与受控 `open`（缺省仍「选中即关」，其它选择器行为不变）；`MobileAntigravitySessionSwitch.tsx` 切号走 `closeOnSelect={false}`，目标行原地 pending、在途期其余槽禁选、触发器胶囊变 `BrandSpinner` + 「切换中…」，用户可随时关抽屉或收菜单，切完后若抽屉仍开着才自动收口；`SessionComposerFooter.tsx` 的 `+` 按钮在途期变 `BrandSpinner`。
+- **文案**：双端新增 `antigravitySessionSwitchInProgress`（「正在切换账号 {n}…」/「Switching to Account {n}…」）与 `antigravitySessionSwitchSwitching`（「切换中…」/「Switching…」）。
+
+**边界与非目标**：切号本身的主进程链路（互斥锁、种子序列化、校验、`session.meta` 广播）不变；不新增「取消切号」入口（在途期间不阻塞用户收起浮层或翻看历史，但同一会话不允许重复发起）；`loading` Toast 只作进度载体，结果仍由完成 / 失败 Toast 与流内系统消息承担。
+
+**关键文件**：`src/renderer/src/store/{toastStore,chatStoreTypes,chatStore,chatStoreSessionActions,chatStoreManageActions}.ts`、`src/renderer/src/components/{Toast.tsx,Composer.tsx}`、`src/renderer/src/components/composer/{AntigravityAccountMenu,ComposerAccountSlot}.tsx`、`src/renderer/src/i18n/domains/antigravity.ts`、`mobile/src/store/remoteStore.ts`、`mobile/src/App.tsx`、`mobile/src/components/{SelectSheet,MobileAntigravitySessionSwitch}.tsx`、`mobile/src/pages/session/SessionComposerFooter.tsx`、`mobile/src/i18n/{types,zh,en}.ts`。
+
+**验证**：`npm run typecheck` 四段（node / web / mobile / tests）0 错误；定向 **5 套件 26 例全绿**（`src/renderer/src/components/Toast.test.tsx` 6、`src/renderer/src/components/Composer.addMenuAccount.test.tsx` 7、`mobile/src/App.toast.test.tsx` 3、`mobile/src/pages/session/SessionComposerFooter.antigravitySwitch.test.tsx` 6、`mobile/src/components/SelectSheet.test.tsx` 4），同回合早前 10 套件 83 例亦全绿（含 i18n parity / 英文纯净 / 切引擎与瞬态 Toast 回归）；`hooks-guard` / `check-reuse` / `ui-guard` / `contract-verify` / `agents-md check` 通过；按契约 417 **未跑全量**。真实多账号切号的观感与耗时**待用户实测**：桌面 `+` → 切换账号 → 选目标槽后立即收起菜单，确认 `+` 按钮与入口行持续转 spinner、顶部 Toast 不自动消失，切完替换为完成提示；手机同理确认抽屉不瞬关、收起后入口胶囊仍显示「切换中…」。

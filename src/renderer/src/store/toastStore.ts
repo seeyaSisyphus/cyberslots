@@ -11,14 +11,14 @@ import { create } from 'zustand';
 import { isCompactTooSmallMessage } from '@shared/compaction';
 import { stripIpcError } from '@shared/ipcError';
 
-export type ToastKind = 'info' | 'warn' | 'error' | 'success';
+export type ToastKind = 'info' | 'warn' | 'error' | 'success' | 'loading';
 
 export interface ToastOptions {
   /** 提示消息正文。 */
   message: string;
   /** 语义类型，默认 'info'。 */
   kind?: ToastKind;
-  /** 停留时间（毫秒），默认 3000ms。传 0 或负数表示不自动消失。 */
+  /** 停留时间（毫秒），默认 3000ms（loading 默认 0）。传 0 或负数表示不自动消失。 */
   duration?: number;
 }
 
@@ -37,10 +37,11 @@ let toastSeq = 0;
 export const useToastStore = create<ToastState>((set) => ({
   active: null,
   show(options) {
+    const kind = options.kind ?? 'info';
     const item: ToastItem = {
       id: ++toastSeq,
-      kind: 'info',
-      duration: 3000,
+      kind,
+      duration: options.duration ?? (kind === 'loading' ? 0 : 3000),
       ...options,
     };
     set({ active: item });

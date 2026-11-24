@@ -230,6 +230,7 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     clearAntigravityPoolCache(client.call);
     for (const root of roots.splice(0)) act(() => root.unmount());
     document.body.innerHTML = '';
+    useRemoteStore.setState({ antigravityAccountSwitching: {}, toast: null });
     callMock.mockReset();
   });
 
@@ -393,5 +394,116 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     });
     expect(document.body.textContent).toContain('85%');
     expect(document.body.textContent).not.toContain('参考 · 2h');
+  });
+
+  it('方案 B 后台切号：抽屉保留就地 loading 态、收起后 + 钮与菜单行保活显示、完成自动收口', async () => {
+    let resolveRpc!: (val: { session: SessionSummary }) => void;
+    callMock.mockImplementation(async (method) => {
+      if (method === 'antigravity.accounts') return multiPool;
+      if (method === 'session.switchAntigravityAccount') {
+        return new Promise<{ session: SessionSummary }>((resolve) => {
+          resolveRpc = resolve;
+        });
+      }
+      return {};
+    });
+
+    const showToast = vi.fn();
+    const setShowMore = vi.fn();
+    const container = renderFooter(makeSession(), { showToast, setShowMore });
+    await flushMicrotasks();
+
+    const triggerBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('账号 1'),
+    )!;
+    await act(async () => {
+      triggerBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+
+    const pro3 = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('pro3@example.com'),
+    )!;
+    await act(async () => {
+      pro3.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+
+    // 1. 抽屉不立即关闭：目标行就地显示 BrandSpinner + 「切换中…」且不置灰 opacity-40
+    const pendingPro3 = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('pro3@example.com'),
+    )!;
+    expect(pendingPro3.getAttribute('aria-busy')).toBe('true');
+    expect(pendingPro3.className).not.toContain('opacity-40');
+    expect(pendingPro3.querySelector('svg[aria-label="loading"]')).not.toBeNull();
+    expect(pendingPro3.textContent).toContain('切换中…');
+
+    // Toast、+ 钮与 + 菜单胶囊均已切为 loading 态
+    expect(showToast).toHaveBeenCalledWith('正在切换账号 3…', { loading: true, duration: 0 });
+    const moreBtn = container.querySelector('button[aria-label="正在切换账号 3…"]');
+    expect(moreBtn?.querySelector('svg[aria-label="loading"]')).not.toBeNull();
+    expect(triggerBtn.textContent).toContain('切换中…');
+    expect(triggerBtn.querySelector('svg[aria-label="loading"]')).not.toBeNull();
+
+    // 2. 允许用户手动关掉抽屉（方案 B）：+ 钮与 + 菜单行仍保持 loading 提示
+    const closeSheetBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="关闭"]');
+    expect(closeSheetBtn).toBeTruthy();
+    await act(async () => {
+      closeSheetBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+    expect(setShowMore).not.toHaveBeenCalledWith(false);
+    expect(container.querySelector('button[aria-label="正在切换账号 3…"]')).toBeTruthy();
+
+    // 3. 后台完成：清锁、更新会话槽位、切完成 Toast；因抽屉已被用户主动关闭，不再强关菜单
+    await act(async () => {
+      resolveRpc({ session: makeSession({ antigravityAccountSlot: 3, status: 'closed' }) });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+
+    expect(useRemoteStore.getState().antigravityAccountSwitching[SID]).toBeUndefined();
+    expect(useRemoteStore.getState().sessions.find((s) => s.id === SID)?.antigravityAccountSlot).toBe(3);
+    expect(showToast).toHaveBeenCalledWith('已将本对话切换到账号 3');
+    expect(setShowMore).not.toHaveBeenCalledWith(false);
+  });
+
+  it('切号失败时保留选号抽屉供重选并解除在途锁', async () => {
+    callMock.mockImplementation(async (method) => {
+      if (method === 'antigravity.accounts') return multiPool;
+      if (method === 'session.switchAntigravityAccount') {
+        throw new Error('远端异常');
+      }
+      return {};
+    });
+
+    const showToast = vi.fn();
+    const setShowMore = vi.fn();
+    renderFooter(makeSession(), { showToast, setShowMore });
+    await flushMicrotasks();
+
+    const triggerBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('账号 1'),
+    )!;
+    await act(async () => {
+      triggerBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+
+    const pro3 = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('pro3@example.com'),
+    )!;
+    await act(async () => {
+      pro3.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+
+    expect(useRemoteStore.getState().antigravityAccountSwitching[SID]).toBeUndefined();
+    expect(showToast).toHaveBeenCalledWith('切换账号失败：远端异常');
+    expect(setShowMore).not.toHaveBeenCalledWith(false);
+    expect(document.body.textContent ?? '').toContain('pro3@example.com');
   });
 });

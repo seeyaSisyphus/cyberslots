@@ -17,6 +17,7 @@ import { useAutoUpdate } from './hooks/useAutoUpdate';
 import { BOOT_MARKS } from '@shared/bootTrace';
 import { mark } from './log/bootTrace';
 import { BrandHero } from './components/BrandHero';
+import { BrandSpinner } from './components/BrandSpinner';
 import { ConnIndicator } from './components/ConnIndicator';
 import { DeviceOverloadIndicator } from './components/DeviceOverloadIndicator';
 import { ConnectRecoveryOverlay } from './components/ConnectionRecoveryCard';
@@ -340,7 +341,7 @@ export default function App(): JSX.Element {
           >
             <div
               data-mobile-toast="1"
-              className={`flex max-w-full items-center gap-3 rounded-[20px] py-2 pl-4 text-[12.5px] leading-[18px] ${
+              className={`flex max-w-full items-center ${lastToastRef.current.loading ? 'gap-2' : 'gap-3'} rounded-[20px] py-2 pl-4 text-[12.5px] leading-[18px] ${
                 lastToastRef.current.actionLabel ? 'pr-2' : 'pr-4'
               } ${toastAnim.leaving ? 'pop-out' : 'pop-in'}`}
               style={{
@@ -350,7 +351,14 @@ export default function App(): JSX.Element {
                 boxShadow: '0 4px 16px rgba(0,0,0,.25)',
               }}
             >
-              <span className="min-w-0 text-left">{lastToastRef.current.message}</span>
+              {lastToastRef.current.loading && <BrandSpinner size={14} color="var(--accent)" />}
+              {lastToastRef.current.loading ? (
+                <span className="min-w-0 text-left activity-text" data-text={lastToastRef.current.message}>
+                  {lastToastRef.current.message}
+                </span>
+              ) : (
+                <span className="min-w-0 text-left">{lastToastRef.current.message}</span>
+              )}
               {lastToastRef.current.actionLabel && (
                 <button
                   type="button"

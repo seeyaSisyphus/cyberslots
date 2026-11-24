@@ -99,4 +99,39 @@ describe('Toast 组件', () => {
     expect(leaving!.className).toContain('pointer-events-none');
     expect(leaving!.className).not.toContain('pointer-events-auto');
   });
+
+  it('loading 类型渲染 BrandSpinner 与流光文字，不自动超时消失且可被新 Toast 替换', () => {
+    act(() => {
+      root.render(<Toast />);
+    });
+    act(() => {
+      showToast({ message: '正在切换账号 3…', kind: 'loading' });
+    });
+
+    const card = container.querySelector('[role="status"] > div') as HTMLElement | null;
+    expect(card).not.toBeNull();
+    expect(card!.querySelector('.brand-sparkle')).not.toBeNull();
+    const shimmer = card!.querySelector('.activity-text') as HTMLElement | null;
+    expect(shimmer).not.toBeNull();
+    expect(shimmer!.dataset.text).toBe('正在切换账号 3…');
+    expect(useToastStore.getState().active?.duration).toBe(0);
+
+    // 长耗时期间不自动消失
+    act(() => {
+      vi.advanceTimersByTime(10000);
+    });
+    expect(useToastStore.getState().active?.message).toBe('正在切换账号 3…');
+
+    // 完成后被新提示替换并按常规时间收起
+    act(() => {
+      showToast({ message: '已将本对话切换到账号 3', kind: 'info' });
+    });
+    expect(card!.querySelector('.brand-sparkle')).toBeNull();
+    expect(container.textContent).toContain('已将本对话切换到账号 3');
+
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(useToastStore.getState().active).toBeNull();
+  });
 });

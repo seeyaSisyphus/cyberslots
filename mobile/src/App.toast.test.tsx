@@ -107,4 +107,39 @@ describe('App · 顶部 Toast 布局与撤销按钮防换行', () => {
     expect(card!.className).toContain('pr-4');
     expect(card!.querySelector('button')).toBeNull();
   });
+
+  it('loading 态 Toast 渲染 BrandSpinner 与流光文字，且不自动超时收起直到被替换', async () => {
+    vi.useFakeTimers();
+    await act(async () => {
+      root.render(<App />);
+    });
+
+    act(() => {
+      useRemoteStore.getState().showToast('正在切换账号 3…', { loading: true, duration: 0 });
+    });
+
+    const card = container.querySelector('[data-mobile-toast="1"]') as HTMLDivElement | null;
+    expect(card).not.toBeNull();
+    expect(card!.querySelector('svg[aria-label="loading"]')).not.toBeNull();
+    const shimmer = card!.querySelector('.activity-text') as HTMLElement | null;
+    expect(shimmer).not.toBeNull();
+    expect(shimmer!.dataset.text).toBe('正在切换账号 3…');
+
+    act(() => {
+      vi.advanceTimersByTime(10000);
+    });
+    expect(useRemoteStore.getState().toast?.message).toBe('正在切换账号 3…');
+
+    act(() => {
+      useRemoteStore.getState().showToast('已将本对话切换到账号 3');
+    });
+    expect(useRemoteStore.getState().toast?.loading).toBeUndefined();
+    expect(card!.querySelector('svg[aria-label="loading"]')).toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(2500);
+    });
+    expect(useRemoteStore.getState().toast).toBeNull();
+    vi.useRealTimers();
+  });
 });

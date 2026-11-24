@@ -13,6 +13,8 @@ export interface ComposerAccountSlotState {
   pool: AntigravityAccountPoolSnapshot | undefined;
   refreshing: boolean;
   refresh: (force?: boolean) => Promise<void>;
+  switching: boolean;
+  switchingLabel: string | undefined;
 }
 
 /**
@@ -22,18 +24,22 @@ export interface ComposerAccountSlotState {
 export function useComposerAccountSlot(
   meta: SessionMeta | undefined,
   menuOpen: boolean,
+  sessionId?: string,
 ): ComposerAccountSlotState {
   const poolKind = accountPoolKind(meta?.engine);
   const state = useAntigravityMenuPool(
     poolKind === 'antigravity',
     menuOpen,
     meta?.antigravityAccountSlot,
+    sessionId ?? meta?.id,
   );
   return {
     poolKind,
     pool: state.pool,
     refreshing: state.refreshing,
     refresh: state.refresh,
+    switching: state.switching,
+    switchingLabel: state.switchingLabel,
   };
 }
 

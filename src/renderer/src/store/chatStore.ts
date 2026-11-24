@@ -169,6 +169,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   engineSwitch: null,
   engineSwitchPlanning: null,
   engineSwitchOver: null,
+  antigravityAccountSwitching: {},
   settings: null,
   settingsOpen: false,
   settingsFocusEngine: null,

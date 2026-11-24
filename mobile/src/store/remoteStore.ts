@@ -12,6 +12,7 @@
 
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
+import type { AntigravityAccountSlotId } from '@shared/antigravity';
 import { resetAntigravityPoolCache } from '@shared/antigravityPoolCache';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import {
@@ -187,6 +188,7 @@ export interface ToastItem {
   message: string;
   actionLabel?: string;
   onAction?: () => void;
+  loading?: boolean;
 }
 
 export type ToastInput = string | ToastItem;
@@ -456,7 +458,17 @@ export interface RemoteStore extends PersistedState {
   actCronRail: (sessionId: string, decision: CronRailDecision) => Promise<CronRailActResult>;
   /** 修改桌面公开设置（settings.update）：成功用返回的最新 PublicSettings 覆盖本地。 */
   updateSettings: (patch: PublicSettingsPatch) => Promise<void>;
-  showToast: (input: ToastInput, opts?: { actionLabel?: string; onAction?: () => void; duration?: number }) => void;
+  showToast: (
+    input: ToastInput,
+    opts?: { actionLabel?: string; onAction?: () => void; duration?: number; loading?: boolean },
+  ) => void;
+  /** 单会话手动切换 Antigravity 账号在途目标槽位（菜单/抽屉关闭后仍保活）。 */
+  antigravityAccountSwitching: Record<string, AntigravityAccountSlotId | undefined>;
+  switchAntigravityAccount: (
+    sessionId: string,
+    slot: AntigravityAccountSlotId,
+    onToast?: (msg: string, opts?: { duration?: number; loading?: boolean }) => void,
+  ) => Promise<boolean>;
   setRuntime: (sessionId: string, view: SessionRuntimeView, opts?: { expectedPushGen?: number }) => void;
   handleEvent: (method: string, params: unknown, sync?: RemoteSyncEnvelopeMeta) => void;
   clearStream: (sessionId: string) => void;
@@ -738,6 +750,7 @@ export const useRemoteStore = create<RemoteStore>()(
       subagentApply: {},
       subagentApplyEvidence: {},
       toast: null,
+      antigravityAccountSwitching: {},
       activeSwipeId: null,
       searchHighlight: null,
       setSearchHighlight: (h) => set({ searchHighlight: h }),
@@ -1619,15 +1632,63 @@ export const useRemoteStore = create<RemoteStore>()(
       showToast: (input, opts) => {
         let item: ToastItem;
         if (typeof input === 'string') {
-          item = { message: input, ...(opts?.actionLabel ? { actionLabel: opts.actionLabel, onAction: opts.onAction } : {}) };
+          item = {
+            message: input,
+            ...(opts?.actionLabel ? { actionLabel: opts.actionLabel, onAction: opts.onAction } : {}),
+            ...(opts?.loading ? { loading: true } : {}),
+          };
         } else {
-          item = input;
+          item = opts?.loading && !input.loading ? { ...input, loading: true } : input;
         }
         set({ toast: item });
-        const duration = opts?.duration ?? (item.actionLabel ? 4500 : 2500);
-        setTimeout(() => {
-          if (get().toast === item) set({ toast: null });
-        }, duration);
+        const duration = opts?.duration ?? (item.loading ? 0 : item.actionLabel ? 4500 : 2500);
+        if (duration > 0) {
+          setTimeout(() => {
+            if (get().toast === item) set({ toast: null });
+          }, duration);
+        }
+      },
+
+      switchAntigravityAccount: async (sessionId, slot, onToast) => {
+        if ((get().antigravityAccountSwitching ?? {})[sessionId] !== undefined) return false;
+        const notify = onToast ?? get().showToast;
+        set((s) => ({
+          antigravityAccountSwitching: { ...(s.antigravityAccountSwitching ?? {}), [sessionId]: slot },
+        }));
+        notify(translate('antigravitySessionSwitchInProgress', { n: slot }), { loading: true, duration: 0 });
+        try {
+          const res = await client.call<{ session?: SessionSummary }>(
+            'session.switchAntigravityAccount',
+            { sessionId, slot },
+            60_000,
+          );
+          if (res?.session) get().upsertSession(res.session);
+          set((s) => {
+            const next = { ...(s.antigravityAccountSwitching ?? {}) };
+            delete next[sessionId];
+            return { antigravityAccountSwitching: next };
+          });
+          void client
+            .call<SessionRuntimeView>('session.getRuntime', { sessionId }, 60_000)
+            .then((rt) => {
+              if (rt?.models) get().setRuntime?.(sessionId, rt);
+            })
+            .catch(() => undefined);
+          notify(translate('antigravitySessionSwitchSwitched', { n: slot }));
+          return true;
+        } catch (err) {
+          set((s) => {
+            const next = { ...(s.antigravityAccountSwitching ?? {}) };
+            delete next[sessionId];
+            return { antigravityAccountSwitching: next };
+          });
+          notify(
+            translate('antigravitySessionSwitchFailed', {
+              err: err instanceof Error ? err.message : String(err),
+            }),
+          );
+          return false;
+        }
       },
 
       /** 显式写入某会话的 runtime 视图（getRuntime 拉取结果；事件推送同此入口）。 */

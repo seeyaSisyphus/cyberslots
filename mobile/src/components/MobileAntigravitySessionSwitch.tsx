@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Users } from 'lucide-react';
 
 import {
@@ -17,7 +17,7 @@ import {
 } from '@shared/antigravityPoolCache';
 
 import { useI18nStore, useT, type MobileMsgKey } from '../i18n';
-import type { SessionRuntimeView, SessionSummary } from '../rpc/protocol';
+import type { SessionSummary } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
@@ -73,7 +73,7 @@ export function MobileAntigravitySessionSwitch({
   busy: boolean;
   menuOpen: boolean;
   closeMenu: () => void;
-  onToast: (msg: string, opts?: { duration?: number }) => void;
+  onToast: (msg: string, opts?: { duration?: number; loading?: boolean }) => void;
 }): JSX.Element | null {
   const t = useT();
   const lang = useI18nStore((s) => s.locale);
@@ -84,7 +84,36 @@ export function MobileAntigravitySessionSwitch({
   const [refreshing, setRefreshing] = useState(false);
   const [refreshingSlot, setRefreshingSlot] = useState<AntigravityAccountSlotId>();
   const [sheetOpen, setSheetOpen] = useState(false);
-  const [switching, setSwitching] = useState(false);
+  const switchingSlot = useRemoteStore((s) => s.antigravityAccountSwitching?.[sessionId]);
+  const switching = switchingSlot !== undefined;
+  const mountedRef = useRef(true);
+  const sheetOpenRef = useRef(sheetOpen);
+  sheetOpenRef.current = sheetOpen;
+  const closeMenuRef = useRef(closeMenu);
+  closeMenuRef.current = closeMenu;
+  const wasSwitchingRef = useRef<AntigravityAccountSlotId | undefined>(switchingSlot);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const prev = wasSwitchingRef.current;
+    wasSwitchingRef.current = switchingSlot;
+    if (
+      prev !== undefined &&
+      switchingSlot === undefined &&
+      session.antigravityAccountSlot === prev &&
+      sheetOpenRef.current
+    ) {
+      sheetOpenRef.current = false;
+      setSheetOpen(false);
+      closeMenuRef.current();
+    }
+  }, [switchingSlot, session.antigravityAccountSlot]);
 
   useEffect(() => {
     if (!supported) return undefined;
@@ -148,6 +177,7 @@ export function MobileAntigravitySessionSwitch({
     const activeSlots = new Set(pool?.refreshingSlots ?? []);
     return switchOptions.map((opt) => {
       const slotRefreshing = (pool?.refreshing === true && activeSlots.has(opt.slot)) || refreshingSlot === opt.slot;
+      const isSwitchingTarget = switchingSlot === opt.slot;
       const canRefreshSlot =
         opt.status !== 'unverified' && opt.status !== 'restricted' && opt.status !== 'auth-required';
       return {
@@ -155,9 +185,10 @@ export function MobileAntigravitySessionSwitch({
         label: opt.email
           ? `${t('antigravityAccountN', { n: opt.slot })} · ${opt.email}`
           : t('antigravityAccountN', { n: opt.slot }),
-        sublabel: formatOptionSublabel(opt, t, lang),
-        // 当前绑定槽保持可高亮（点选即无副作用关闭），仅禁选不可用/缺 Pro 的切换目标
-        disabled: !opt.current && !opt.selectable,
+        sublabel: isSwitchingTarget ? t('antigravitySessionSwitchSwitching') : formatOptionSublabel(opt, t, lang),
+        pending: isSwitchingTarget,
+        // 当前绑定槽保持可高亮（点选即无副作用关闭），切号在途时仅保留目标槽高亮且禁选其余槽位
+        disabled: (!opt.current && !opt.selectable) || (switching && !isSwitchingTarget),
         ...(canRefreshSlot
           ? {
               trailing: (
@@ -178,7 +209,7 @@ export function MobileAntigravitySessionSwitch({
           : {}),
       };
     });
-  }, [switchOptions, t, lang, pool?.refreshing, pool?.refreshingSlots, refreshingSlot, switching, handleRefreshSlot]);
+  }, [switchOptions, t, lang, pool?.refreshing, pool?.refreshingSlots, refreshingSlot, switching, switchingSlot, handleRefreshSlot]);
 
   if (!supported || !antigravityMultiAccountSupported(pool)) return null;
 
@@ -187,7 +218,9 @@ export function MobileAntigravitySessionSwitch({
   const handleSelect = async (rawValue: string): Promise<void> => {
     const slot = Number(rawValue);
     if (!Number.isInteger(slot) || slot < 1) return;
-    if (slot === currentSlot) {
+    if (slot === currentSlot && !switching) {
+      sheetOpenRef.current = false;
+      setSheetOpen(false);
       closeMenu();
       return;
     }
@@ -195,30 +228,12 @@ export function MobileAntigravitySessionSwitch({
       onToast(t('antigravitySessionSwitchBusy'));
       return;
     }
-    setSwitching(true);
-    try {
-      const res = await client.call<{ session?: SessionSummary }>(
-        'session.switchAntigravityAccount',
-        { sessionId, slot },
-        60_000,
-      );
-      if (res?.session) useRemoteStore.getState().upsertSession(res.session);
-      void client
-        .call<SessionRuntimeView>('session.getRuntime', { sessionId }, 60_000)
-        .then((rt) => {
-          if (rt?.models) useRemoteStore.getState().setRuntime?.(sessionId, rt);
-        })
-        .catch(() => undefined);
-      onToast(t('antigravitySessionSwitchSwitched', { n: slot }));
+    if (switching) return;
+    const ok = await useRemoteStore.getState().switchAntigravityAccount(sessionId, slot, onToast);
+    if (ok && mountedRef.current && sheetOpenRef.current) {
+      sheetOpenRef.current = false;
+      setSheetOpen(false);
       closeMenu();
-    } catch (err) {
-      onToast(
-        t('antigravitySessionSwitchFailed', {
-          err: err instanceof Error ? err.message : String(err),
-        }),
-      );
-    } finally {
-      setSwitching(false);
     }
   };
 
@@ -247,14 +262,15 @@ export function MobileAntigravitySessionSwitch({
         value={String(currentSlot)}
         options={selectOptions}
         onChange={(v) => void handleSelect(v)}
+        open={sheetOpen}
         onOpenChange={setSheetOpen}
-        disabled={busy || switching}
+        closeOnSelect={false}
+        disabled={busy}
         searchable={selectOptions.length >= 7}
         emptyText={t('antigravitySessionSwitchNoAccounts')}
         renderTrigger={(_selected, handleOpen) => (
           <button
             type="button"
-            disabled={switching}
             onClick={() => {
               if (busy) {
                 haptics.impact('light');
@@ -263,11 +279,20 @@ export function MobileAntigravitySessionSwitch({
               }
               handleOpen();
             }}
-            className={`rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95 ${
-              busy || switching ? 'opacity-50' : ''
+            className={`inline-flex items-center gap-1.5 rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95 ${
+              busy ? 'opacity-50' : ''
             }`}
           >
-            <span className="font-mono">{t('antigravityAccountN', { n: currentSlot })}</span>
+            {switching ? (
+              <>
+                <BrandSpinner size={11} color="var(--accent)" />
+                <span className="activity-text" data-text={t('antigravitySessionSwitchSwitching')}>
+                  {t('antigravitySessionSwitchSwitching')}
+                </span>
+              </>
+            ) : (
+              <span className="font-mono">{t('antigravityAccountN', { n: currentSlot })}</span>
+            )}
           </button>
         )}
       />

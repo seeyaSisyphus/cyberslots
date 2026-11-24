@@ -2981,6 +2981,21 @@
         "src/main/engine/antigravity/antigravityRecovery.ts",
         "src/main/race/RoleTurnRunner.ts"
       ]
+    },
+    "661": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/Composer.addMenuAccount.test.tsx",
+        "mobile/src/pages/session/SessionComposerFooter.antigravitySwitch.test.tsx",
+        "src/renderer/src/components/Toast.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/store/chatStoreSessionActions.ts",
+        "src/renderer/src/components/composer/AntigravityAccountMenu.tsx",
+        "mobile/src/store/remoteStore.ts",
+        "mobile/src/components/MobileAntigravitySessionSwitch.tsx",
+        "mobile/src/components/SelectSheet.tsx"
+      ]
     }
   }
 }

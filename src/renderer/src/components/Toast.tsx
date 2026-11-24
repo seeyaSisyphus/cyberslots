@@ -11,11 +11,14 @@ import { CircleAlert, CircleCheck, Info, TriangleAlert } from 'lucide-react';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useToastStore, type ToastItem, type ToastKind } from '../store/toastStore';
 import { useTopOverlaySlot } from '../store/topOverlayStore';
+import { BrandSpinner } from './brand';
 
 const DEFAULT_TOAST_DURATION = 3000;
 
 function ToastIcon({ kind }: { kind: ToastKind | undefined }): JSX.Element {
   switch (kind) {
+    case 'loading':
+      return <BrandSpinner size={14} color="var(--accent)" className="shrink-0" />;
     case 'error':
       return <CircleAlert size={14} className="shrink-0 text-err" />;
     case 'warn':
@@ -72,7 +75,13 @@ export default function Toast(): JSX.Element | null {
         }`}
       >
         <ToastIcon kind={shown.kind} />
-        <span className="min-w-0 truncate leading-snug">{shown.message}</span>
+        {shown.kind === 'loading' ? (
+          <span className="min-w-0 truncate leading-snug activity-text" data-text={shown.message}>
+            {shown.message}
+          </span>
+        ) : (
+          <span className="min-w-0 truncate leading-snug">{shown.message}</span>
+        )}
       </div>
     </div>
   );

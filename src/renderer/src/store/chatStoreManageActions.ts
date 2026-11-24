@@ -241,6 +241,9 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
         lastActivity: Object.fromEntries(Object.entries(s.lastActivity).filter(([k]) => k !== id)),
         turnRetry: Object.fromEntries(Object.entries(s.turnRetry).filter(([k]) => k !== id)),
         undoing: Object.fromEntries(Object.entries(s.undoing).filter(([k]) => k !== id)),
+        antigravityAccountSwitching: Object.fromEntries(
+          Object.entries(s.antigravityAccountSwitching ?? {}).filter(([k]) => k !== id),
+        ),
         ui: Object.fromEntries(Object.entries(s.ui).filter(([k]) => k !== id)),
         pendingMessages: Object.fromEntries(Object.entries(s.pendingMessages ?? {}).filter(([k]) => k !== id)),
         planDismissed: { ...s.planDismissed, [id]: undefined },

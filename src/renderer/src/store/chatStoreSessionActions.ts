@@ -35,6 +35,7 @@ export type ChatSessionActions = Pick<
   | 'beginEngineSwitch'
   | 'setModel'
   | 'setSubagentModel'
+  | 'switchAntigravityAccount'
 >;
 
 export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSessionActions {
@@ -323,6 +324,49 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
           }));
         }
         showToast({ message: translate('setSubagentModelFailed', { slug, msg: stripIpcError(err) }), kind: 'warn' });
+      }
+    },
+
+    async switchAntigravityAccount(sessionId, slot) {
+      if ((get().antigravityAccountSwitching ?? {})[sessionId] !== undefined) return false;
+      set((s) => ({
+        antigravityAccountSwitching: { ...(s.antigravityAccountSwitching ?? {}), [sessionId]: slot },
+      }));
+      showToast({
+        message: translate('antigravitySessionSwitchInProgress', { n: slot }),
+        kind: 'loading',
+        duration: 0,
+      });
+      try {
+        const updated = await window.cyberslots.sessionSwitchAntigravityAccount(sessionId, slot);
+        set((s) => {
+          const prevUi = s.ui[sessionId];
+          const nextSwitching = { ...(s.antigravityAccountSwitching ?? {}) };
+          delete nextSwitching[sessionId];
+          return {
+            sessions: s.sessions.map((item) => (item.id === sessionId ? { ...item, ...updated } : item)),
+            antigravityAccountSwitching: nextSwitching,
+            ...(prevUi
+              ? { ui: { ...s.ui, [sessionId]: { ...prevUi, models: { ...prevUi.models, available: [] }, thinking: undefined } } }
+              : {}),
+          };
+        });
+        void get().loadAntigravityCatalog?.(false, slot);
+        showToast({ message: translate('antigravitySessionSwitchSwitched', { n: slot }), kind: 'info' });
+        return true;
+      } catch (err) {
+        set((s) => {
+          const nextSwitching = { ...(s.antigravityAccountSwitching ?? {}) };
+          delete nextSwitching[sessionId];
+          return { antigravityAccountSwitching: nextSwitching };
+        });
+        showToast({
+          message: translate('antigravitySessionSwitchFailed', {
+            err: stripIpcError(err),
+          }),
+          kind: 'warn',
+        });
+        return false;
       }
     },
   };

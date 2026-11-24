@@ -1,4 +1,4 @@
-import type { AntigravityCatalogModelView } from '@shared/antigravity';
+import type { AntigravityAccountSlotId, AntigravityCatalogModelView } from '@shared/antigravity';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import type {
   AntigravityCatalogSnapshot,
@@ -189,6 +189,9 @@ export interface ChatState {
    *  /「最近 N 轮」，而 preset（dsh 模式）与 modelId/effort 一样要活到 fork
    *  —— 只存 sessionId/engine 会让这条路径静默丢掉用户选的模式。 */
   engineSwitchOver: { sessionId: string; engine: EngineId; plan: EngineSwitchPlan; opts?: EngineSwitchOptions } | null;
+  /** 单会话手动切换 Antigravity 账号在途目标槽位（纯内存单飞锁：菜单收起后仍保留，
+   *  用于 `+` 按钮、入口行与 Toast 持续呈现 loading 态，防重入与丢状态）。 */
+  antigravityAccountSwitching: Record<string, AntigravityAccountSlotId | undefined>;
   settings: AppSettings | null;
   settingsOpen: boolean;
   /** 新用户首启欢迎层 / 「关于」页重放 / 全引擎未装横幅 共用开关。
@@ -683,6 +686,8 @@ export interface ChatState {
    *  否则会静默改到主会话（同 answerPermission 的 activeSessionId 陷阱）。 */
   setModel(modelId: string, targetSessionId?: string): Promise<void>;
   setSubagentModel(sessionId: string, slug: string, model: string): Promise<void>;
+  /** 手动切换单条 Antigravity 会话绑定的账号槽位（跨组件挂载保活在途状态与 Toast 提示）。 */
+  switchAntigravityAccount(sessionId: string, slot: AntigravityAccountSlotId): Promise<boolean>;
 
   setMode(mode: PermissionMode): Promise<void>;
   /** 计划模式独立开关 — 与权限档正交；生效值由主进程返回后回写 meta/ui。 */

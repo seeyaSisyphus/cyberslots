@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-24 追加（加号菜单切 Antigravity 账号的后台在途反馈 —— 会话级单飞锁 + `loading` Toast · 双端子菜单/抽屉就地进度 · 收起菜单不丢反馈，详见 [index.md](index.md) 同日条目与 [04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md](04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md) §16 · 契约 661）**：用户问「加号菜单里切换 agy 账号，切换过程应该有个 loading 类的提示？怎么设计」，并选定方案 B（允许收起、后台切号）。
+> - **① 判据：功能设计遗漏（两处）** —— 切号要过互斥锁 / 历史压缩与种子序列化 / 关闭旧账号实例 / 落盘（手机多一跳 RPC），耗时数百毫秒到数秒；桌面却把在途态存在子菜单局部 state（收起二级视图即销毁，重开可再点一次撞主进程互斥锁），且双端把「切号中」呈现成置灰而非「进行中」，移动端 `SelectSheet` 选完立刻关抽屉、反馈窗口为零。
+> - **② 在途态上提会话级 store** —— 桌面 `chatStore.antigravityAccountSwitching` + `switchAntigravityAccount`、手机 `remoteStore` 同名状态与 action：单飞锁、发起即 `loading` Toast、成功刷新槽位并清空旧模型/思考档 + 异步重拉目录、失败解锁并切告警 Toast；删掉两端局部 `switching` 与就地 Toast。
+> - **③ Toast `loading` 能力** —— 桌面 `ToastKind` 增 `'loading'`（缺省 `duration: 0` 不自动超时、可被结果 Toast 原地替换）并渲染 `BrandSpinner` + `.activity-text`；手机 `ToastItem.loading` 同义。
+> - **④ 就地进度** —— 桌面子菜单目标行 `aria-busy` + 高亮 `bg-accent/[0.06] cursor-wait` + 流光「切换中…」（不再置灰），入口行与 `+` 按钮（经 `useComposerAccountSlot` 端口暴露 `switching` / `switchingLabel`）同步转 spinner；移动端 `SelectSheet` 新增 `pending` / `closeOnSelect` / 受控 `open`，切号期间抽屉保留、目标行就地 pending、其余槽禁选，收起后入口胶囊与 `+` 按钮继续显示进度，完成才自动收口。
+> - **⑤ 验证** —— `typecheck` 四段 0 错误、定向 **5 套件 26 例全绿**（同回合早前 10 套件 83 例亦全绿）、`contract-verify` / `agents-md check` / `check-reuse` / `ui-guard` 通过；按契约 417 **未跑全量**，真机观感待用户实测。
+> - **行为口诀**：**「切号是会话级长任务，状态搬进 store 才不随浮层蒸发；目标行高亮不置灰，收起菜单进度还在」**。
+>
+> 最后更新：2026-11-24（**加号菜单切号后台在途反馈（方案 B）** —— 双端会话级单飞锁 + `loading` Toast、桌面子菜单目标行就地高亮与 `+` 按钮 spinner、移动端抽屉不瞬关且收起后保活；`typecheck` 四段 0 错误、定向 5 套件 26 例全绿，待用户实测）
 > 🆕 **2026-11-24 追加（Antigravity 自动切号续跑收口 —— 赛马 `commandId` 跨切号延续 · 原生 Subagent / Swarm 硬额度上浮 · 中断子代理进度进交接种子 · 并发开局按池负载分槽，详见 [index.md](index.md) 同日条目与 [04-features/04-25-antigravity-failover.md](04-features/04-25-antigravity-failover.md) 2026-11-24 小节、[04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md](04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md) §15 · 契约 660）**：用户问「antigravity 引擎，subagent，赛马选手，如果没额度了能做自动切号吗？如果 subagent 没额度了就断了，就白跑了，赛马也是」。
 > - **① 判据：功能设计遗漏（三处）** —— 切号链只规划「回合重跑」，没规划「同一指令换代后仍是同一命令」（旧回合结掉 `commandId`、续跑 `prompt` 拿新 UUID → 赛马 / 定时 / XAgent 的 `expectedCommandId` 过滤丢弃续跑成功的 `turn.ended`，会话永久停在运行中）；原生子代理额度失败只规划「只收该卡」，没区分确凿硬额度 / 通用 429，交接种子也只带父会话消息；派生会话开局一律继承父槽，选号没有并发负载维度。
 > - **② 因果身份跨切号** —— `commandCausality` 保留旧 `turnKey → commandId` 反查并解绑 `steeredOnTurn`，新增 `reopenDeferredForRetry` / `settleUnboundSteered`；事件结算只在 `stopReason === 'error'` 且有在途恢复时重开同一 `commandId`；恢复器透传 `commandId`、`{ delivered: false }` 抛 `AbortError`、`onRecoveryAborted` 权威结清；`RoleTurnRunner` 按事件 producer epoch 判归属并接受切号后的世代推进。

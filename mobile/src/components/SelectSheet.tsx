@@ -11,6 +11,7 @@ import { Check, ChevronDown, Search, X } from 'lucide-react';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
+import { BrandSpinner } from './BrandSpinner';
 import { ModelList } from './ModelList';
 import { Sheet } from './Sheet';
 export interface SelectOption<T extends string = string> {
@@ -22,6 +23,8 @@ export interface SelectOption<T extends string = string> {
    *  `ModelList`（与对话内模型列表同源同形）。 */
   groupLabel?: string;
   disabled?: boolean;
+  /** 进行中态：保持高亮与不降透明度，右侧以 BrandSpinner 替代勾选。 */
+  pending?: boolean;
   /** 选项行右侧附加交互控件（如单槽刷新按钮，不与整行点击嵌套）。 */
   trailing?: ReactNode;
 }
@@ -35,6 +38,7 @@ export interface SelectSheetProps<T extends string = string> {
   value: T;
   options: SelectOption<T>[];
   onChange: (value: T) => void;
+  closeOnSelect?: boolean;
   searchable?: boolean;
   searchPlaceholder?: string;
   emptyText?: string;
@@ -53,6 +57,7 @@ export function SelectSheet<T extends string = string>({
   value,
   options,
   onChange,
+  closeOnSelect = true,
   searchable,
   searchPlaceholder,
   emptyText,
@@ -104,10 +109,10 @@ export function SelectSheet<T extends string = string>({
   }, [filtered]);
 
   const handlePick = (opt: SelectOption<T>): void => {
-    if (opt.disabled) return;
+    if (opt.disabled || opt.pending) return;
     haptics.selection();
     onChange(opt.value);
-    handleClose();
+    if (closeOnSelect) handleClose();
   };
 
   return (
@@ -186,26 +191,37 @@ export function SelectSheet<T extends string = string>({
                 )}
                 {items.map((opt) => {
                   const selected = opt.value === value;
+                  const isPending = opt.pending === true;
                   const pickBtn = (
                     <button
                       key={opt.trailing ? undefined : opt.value}
-                      disabled={opt.disabled}
+                      disabled={opt.disabled || isPending}
+                      aria-busy={isPending || undefined}
                       onClick={() => handlePick(opt)}
                       className={`flex ${opt.trailing ? 'min-w-0 flex-1' : 'w-full'} items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left transition ${
-                        selected
-                          ? 'bg-accent-soft text-accent font-medium'
-                          : 'text-ink hover:bg-bg-hover active:bg-bg-hover active:scale-[0.99]'
-                      } ${opt.disabled ? 'opacity-40 cursor-not-allowed' : ''}`}
+                        isPending
+                          ? 'bg-accent-soft text-accent font-medium cursor-wait'
+                          : selected
+                            ? 'bg-accent-soft text-accent font-medium'
+                            : 'text-ink hover:bg-bg-hover active:bg-bg-hover active:scale-[0.99]'
+                      } ${opt.disabled && !isPending ? 'opacity-40 cursor-not-allowed' : ''}`}
                     >
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-[13px]">{opt.label}</div>
                         {opt.sublabel && (
-                          <div className="truncate text-[11px] text-ink-faint">{opt.sublabel}</div>
+                          <div
+                            className={`truncate text-[11px] ${isPending ? 'activity-text' : 'text-ink-faint'}`}
+                            data-text={isPending ? opt.sublabel : undefined}
+                          >
+                            {opt.sublabel}
+                          </div>
                         )}
                       </div>
-                      {selected && (
+                      {isPending ? (
+                        <BrandSpinner size={15} color="var(--accent)" />
+                      ) : selected ? (
                         <Check size={16} className="shrink-0 text-accent" strokeWidth={2.5} />
-                      )}
+                      ) : null}
                     </button>
                   );
                   return opt.trailing ? (
@@ -241,7 +257,9 @@ export interface MobileSelectProps<T extends string = string> {
   variant?: 'default' | 'ghost';
   listStyle?: 'default' | 'model';
   renderTrigger?: (selected: SelectOption<T> | undefined, openSheet: () => void) => ReactNode;
+  open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  closeOnSelect?: boolean;
   portal?: boolean;
   /** 文本截断呈现风格：`truncate` = 省略号（默认）；`fade` = 结尾渐变羽化（去省略号多显示文字） */
   textOverflow?: 'truncate' | 'fade';
@@ -262,17 +280,21 @@ export function MobileSelect<T extends string = string>({
   variant = 'default',
   listStyle = 'default',
   renderTrigger,
+  open: openProp,
   onOpenChange,
+  closeOnSelect = true,
   portal = true,
   textOverflow = 'truncate',
 }: MobileSelectProps<T>): JSX.Element {
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const controlled = openProp !== undefined;
+  const effectiveOpen = controlled ? openProp : internalOpen;
   const selected = useMemo(() => options.find((o) => o.value === value), [options, value]);
 
   const handleOpen = (): void => {
     if (disabled) return;
     haptics.impact('light');
-    setOpen(true);
+    if (!controlled) setInternalOpen(true);
     onOpenChange?.(true);
   };
 
@@ -303,9 +325,9 @@ export function MobileSelect<T extends string = string>({
       )}
 
       <SelectSheet
-        open={open}
+        open={effectiveOpen}
         onClose={() => {
-          setOpen(false);
+          if (!controlled) setInternalOpen(false);
           onOpenChange?.(false);
         }}
         title={title}
@@ -313,6 +335,7 @@ export function MobileSelect<T extends string = string>({
         value={value}
         options={options}
         onChange={onChange}
+        closeOnSelect={closeOnSelect}
         searchable={searchable}
         searchPlaceholder={searchPlaceholder}
         emptyText={emptyText}

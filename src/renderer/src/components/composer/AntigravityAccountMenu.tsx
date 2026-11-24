@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, RefreshCw, Users } from 'lucide-react';
 
 import {
@@ -17,7 +17,6 @@ import type { SessionMeta } from '@shared/types';
 
 import { useT, type MsgKey } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
-import { showToast } from '../../store/toastStore';
 import { BrandSpinner } from '../brand';
 import { Tip } from '../Tip';
 import {
@@ -66,15 +65,22 @@ export function useAntigravityMenuPool(
   enabled: boolean,
   menuOpen: boolean,
   prioritySlot?: AntigravityAccountSlotId,
+  sessionId?: string,
 ): {
   pool: AntigravityAccountPoolSnapshot | undefined;
   refreshing: boolean;
   refresh: (force?: boolean) => Promise<void>;
+  switching: boolean;
+  switchingLabel: string | undefined;
 } {
+  const t = useT();
   const [pool, setPool] = useState<AntigravityAccountPoolSnapshot | undefined>(() =>
     enabled ? readDesktopAntigravityPool() : undefined,
   );
   const [fetching, setFetching] = useState(false);
+  const switchingSlot = useChatStore((s) =>
+    enabled && sessionId ? s.antigravityAccountSwitching?.[sessionId] : undefined,
+  );
 
   useEffect(() => {
     if (!enabled) return undefined;
@@ -128,6 +134,9 @@ export function useAntigravityMenuPool(
     pool,
     refreshing: fetching || (pool?.refreshing === true && pool.refreshingScope !== 'single'),
     refresh: load,
+    switching: switchingSlot !== undefined,
+    switchingLabel:
+      switchingSlot !== undefined ? t('antigravitySessionSwitchInProgress', { n: switchingSlot }) : undefined,
   };
 }
 
@@ -141,6 +150,7 @@ export function AntigravityAddMenuRow({
   onOpenAccounts: () => void;
 }): JSX.Element | null {
   const t = useT();
+  const switchingSlot = useChatStore((s) => (meta?.id ? s.antigravityAccountSwitching?.[meta.id] : undefined));
   if (!meta || !antigravityAccountPoolSupported(meta.engine) || !antigravityMultiAccountSupported(pool)) {
     return null;
   }
@@ -156,7 +166,16 @@ export function AntigravityAddMenuRow({
         <span className="truncate">{t('antigravitySessionSwitchMenu')}</span>
       </span>
       <span className="flex shrink-0 items-center gap-1 text-[11px] text-ink-faint">
-        <span>{t('antigravityAccountN', { n: activeSlot })}</span>
+        {switchingSlot !== undefined ? (
+          <>
+            <BrandSpinner size={11} color="var(--accent)" />
+            <span className="activity-text" data-text={t('antigravitySessionSwitchSwitching')}>
+              {t('antigravitySessionSwitchSwitching')}
+            </span>
+          </>
+        ) : (
+          <span>{t('antigravityAccountN', { n: activeSlot })}</span>
+        )}
         <ChevronRight size={12} />
       </span>
     </button>
@@ -182,7 +201,8 @@ export function AntigravityAccountSubmenu({
 }): JSX.Element | null {
   const t = useT();
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
-  const [switchingSlot, setSwitchingSlot] = useState<AntigravityAccountSlotId | undefined>(undefined);
+  const switchingSlot = useChatStore((s) => s.antigravityAccountSwitching?.[sessionId]);
+  const switchSessionAccount = useChatStore((s) => s.switchAntigravityAccount);
   const [pendingSlotRefresh, setPendingSlotRefresh] = useState<AntigravityAccountSlotId | undefined>(undefined);
   const currentModelId = useChatStore((s) => s.ui[sessionId]?.models.current) || meta?.modelId;
   const busy = useChatStore((s) => {
@@ -195,6 +215,17 @@ export function AntigravityAccountSubmenu({
       !!s.dispatching[sessionId]
     );
   });
+  const wasSwitchingRef = useRef<AntigravityAccountSlotId | undefined>(switchingSlot);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    const prev = wasSwitchingRef.current;
+    wasSwitchingRef.current = switchingSlot;
+    if (prev !== undefined && switchingSlot === undefined && meta?.antigravityAccountSlot === prev) {
+      onCloseRef.current();
+    }
+  }, [switchingSlot, meta?.antigravityAccountSlot]);
 
   if (!meta || !antigravityAccountPoolSupported(meta.engine)) return null;
   const options = antigravitySessionSwitchOptions(pool, meta.antigravityAccountSlot, currentModelId);
@@ -217,31 +248,7 @@ export function AntigravityAccountSubmenu({
 
   const pickSlot = async (slot: AntigravityAccountSlotId): Promise<void> => {
     if (busy || switchingSlot !== undefined) return;
-    setSwitchingSlot(slot);
-    try {
-      const updated = await window.cyberslots.sessionSwitchAntigravityAccount(sessionId, slot);
-      useChatStore.setState((st) => {
-        const prevUi = st.ui[sessionId];
-        return {
-          sessions: st.sessions.map((item) => (item.id === sessionId ? { ...item, ...updated } : item)),
-          ...(prevUi
-            ? { ui: { ...st.ui, [sessionId]: { ...prevUi, models: { ...prevUi.models, available: [] }, thinking: undefined } } }
-            : {}),
-        };
-      });
-      void useChatStore.getState().loadAntigravityCatalog?.(false, slot);
-      showToast({ message: t('antigravitySessionSwitchSwitched', { n: slot }), kind: 'info' });
-      onClose();
-    } catch (err) {
-      showToast({
-        message: t('antigravitySessionSwitchFailed', {
-          err: err instanceof Error ? err.message : String(err),
-        }),
-        kind: 'warn',
-      });
-    } finally {
-      setSwitchingSlot(undefined);
-    }
+    await switchSessionAccount?.(sessionId, slot);
   };
 
   return (
@@ -286,6 +293,7 @@ export function AntigravityAccountSubmenu({
           options.map((opt) => {
             const accountId = formatAccountId(opt.email);
             const reasonKey = !opt.current && opt.disabledReason ? DISABLED_REASON_KEY[opt.disabledReason] : undefined;
+            const isSwitchingTarget = switchingSlot === opt.slot;
             const disabled = !opt.current && (!opt.selectable || busy || switchingSlot !== undefined);
             const slotRefreshing = (pool?.refreshing === true && refreshingSlots.has(opt.slot)) || pendingSlotRefresh === opt.slot;
             const showSlotRefresh =
@@ -297,6 +305,7 @@ export function AntigravityAccountSubmenu({
               <button
                 type="button"
                 aria-current={opt.current ? 'true' : undefined}
+                aria-busy={isSwitchingTarget || undefined}
                 disabled={opt.current || disabled}
                 onClick={() => {
                   if (!opt.current && !disabled) void pickSlot(opt.slot);
@@ -304,9 +313,11 @@ export function AntigravityAccountSubmenu({
                 className={`flex w-full items-start gap-2 rounded-xl px-2.5 py-2 text-left transition ${
                   opt.current
                     ? 'bg-accent/[0.06] text-ink cursor-default'
-                    : disabled
-                      ? 'opacity-45 cursor-not-allowed text-ink'
-                      : 'text-ink hover:bg-bg-hover'
+                    : isSwitchingTarget
+                      ? 'bg-accent/[0.06] text-ink cursor-wait'
+                      : disabled
+                        ? 'opacity-45 cursor-not-allowed text-ink'
+                        : 'text-ink hover:bg-bg-hover'
                 }`}
               >
                 <span className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${STATUS_DOT_CLASS[opt.status]}`} />
@@ -318,8 +329,13 @@ export function AntigravityAccountSubmenu({
                         <span className="truncate text-[11px] font-normal text-ink-faint">{accountId}</span>
                       )}
                     </span>
-                    {switchingSlot === opt.slot ? (
-                      <BrandSpinner size={12} color="var(--accent)" />
+                    {isSwitchingTarget ? (
+                      <span className="inline-flex shrink-0 items-center gap-1.5 text-[10.5px] font-medium">
+                        <BrandSpinner size={12} color="var(--accent)" />
+                        <span className="activity-text" data-text={t('antigravitySessionSwitchSwitching')}>
+                          {t('antigravitySessionSwitchSwitching')}
+                        </span>
+                      </span>
                     ) : opt.current ? (
                       <span className="inline-flex shrink-0 items-center gap-0.5 text-[10.5px] font-medium text-accent">
                         <Check size={11} strokeWidth={2.5} />
