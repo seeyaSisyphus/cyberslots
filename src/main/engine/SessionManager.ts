@@ -527,8 +527,25 @@ export class SessionManager implements SessionPort {
     enabled: (meta) => ENGINE_REGISTRY[meta.engine]?.hasNativeAccountRecovery === true && this.settings.get().antigravityAutoSwitch === true && !meta.archived,
     handover: (sessionId, slot, replayOriginal, options) => this.handoverAntigravityAccount(sessionId, slot, replayOriginal, options),
     announce: (sessionId, text) => this.appendSystemText(sessionId, text),
-    resume: (id, text, atts, effort) => this.prompt(id, text, atts, effort, undefined, 'auto', undefined, 'dispatch', true).then(() => {}),
-    resumeGoal: (id, obj, atts) => this.setGoal(id, obj, atts),
+    resume: async (id, text, atts, effort, commandId) => {
+      const res = await this.prompt(id, text, atts, effort, undefined, 'auto', undefined, 'dispatch', true, commandId);
+      if (!res.delivered) {
+        const err = new Error(`Antigravity failover resume aborted (${res.reason})`);
+        err.name = 'AbortError';
+        throw err;
+      }
+    },
+    resumeGoal: (id, obj, atts, commandId) =>
+      this.setGoal(id, obj, atts, undefined, commandId, undefined, undefined, true),
+    onRecoveryAborted: (sessionId, reason, commandId) => {
+      if (!commandId) return;
+      if (this.turnRetryOf(sessionId) !== undefined) return;
+      const entry = this.commandCausality.entryOf(commandId);
+      if (!entry || entry.status !== 'dispatched') return;
+      const error = reason === 'error' ? this.turnError.get(sessionId)?.message : undefined;
+      this.commandCausality.settleCommand(commandId, reason, error);
+      this.commandCausality.settleUnboundSteered(sessionId, reason, error);
+    },
     activeSessions: () => this.activeAccountRecoverySessions(),
   });
 
@@ -1657,8 +1674,18 @@ export class SessionManager implements SessionPort {
     commandId?: string,
     onAccepted?: () => void,
     extras?: { selections?: ChatSelection[]; displayText?: string },
+    skipAccountRecoveryWait = false,
   ): Promise<void> {
-    return this.promptCoordinator.setGoal(sessionId, objective, attachments, userMessageId, commandId, onAccepted, extras);
+    return this.promptCoordinator.setGoal(
+      sessionId,
+      objective,
+      attachments,
+      userMessageId,
+      commandId,
+      onAccepted,
+      extras,
+      skipAccountRecoveryWait,
+    );
   }
 
   async controlGoal(sessionId: string, action: GoalControlAction): Promise<void> {

@@ -88,7 +88,7 @@ describe('XAgent + Antigravity 真实接缝切号与结果回传集成测试', (
     rmSync(state.dir, { recursive: true, force: true });
   });
 
-  function setupHarness() {
+  function setupHarness(opts?: { autoSwitch?: boolean }) {
     const xagentSettings = { ...DEFAULT_XAGENT_SETTINGS };
     const settingsObj = {
       cnyRate: 7.2,
@@ -101,11 +101,11 @@ describe('XAgent + Antigravity 真实接缝切号与结果回传集成测试', (
       mcpManager: false,
       mcpServers: [],
       engineDefaults: {},
-      antigravityAutoSwitch: true,
+      antigravityAutoSwitch: opts?.autoSwitch ?? true,
       antigravityCliPath: usageCliPath,
       xagent: xagentSettings,
     };
-    const settingsReader = { get: () => settingsObj };
+    const settingsReader = { get: () => settingsObj, onChanged: () => () => undefined };
 
     sm = new SessionManager(
       settingsReader as never,
@@ -432,5 +432,116 @@ describe('XAgent + Antigravity 真实接缝切号与结果回传集成测试', (
     expect(loaded?.sessionFile).toBe(slot2File);
     expect(loaded?.result.unavailable).toBeUndefined();
     expect(loaded?.result.entries.map((e) => e.text)).toContain('native child output slot2');
+  });
+
+  it('并发派发多个 Antigravity XAgent 子代理时避开忙碌父槽位并分摊到不同健康账号槽', async () => {
+    const { sm: manager, xagent: svc, store, emitToSession, watchParentTurnEnd } = setupHarness();
+    const parentId = 'p-agy-bal';
+    watchParentTurnEnd(parentId);
+    const parentMeta: SessionMeta = {
+      ...makeParentMeta(parentId),
+      antigravityAccountSlot: 1,
+      status: 'running',
+    };
+    const parentAdapter: EngineAdapter = {
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: 'parent-bal-conv' }; },
+      async prompt() {
+        emitToSession(parentId, { type: 'turn.started', turnId: 1 });
+        emitToSession(parentId, { type: 'text.delta', turnId: 1, text: 'parent ack' });
+        emitToSession(parentId, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+        emitToSession(parentId, { type: 'session.status', status: 'idle' });
+      },
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    };
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(parentId, {
+      meta: parentMeta, adapter: parentAdapter, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
+    });
+
+    const childSlots: number[] = [];
+    (manager as unknown as { buildAdapter: (m: SessionMeta) => Promise<EngineAdapter> }).buildAdapter = vi.fn(
+      async (m: SessionMeta) => {
+        const assignedSlot = m.antigravityAccountSlot ?? 1;
+        childSlots.push(assignedSlot);
+        return {
+          commandsReady: Promise.resolve(),
+          async start() { return { engineSessionId: `bal-child-${assignedSlot}` }; },
+          async prompt() {
+            emitToSession(m.id, { type: 'turn.started', turnId: 1 });
+            emitToSession(m.id, { type: 'text.delta', turnId: 1, text: `done-on-slot-${assignedSlot}` });
+            emitToSession(m.id, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 10 });
+            emitToSession(m.id, { type: 'session.status', status: 'idle' });
+          },
+          async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+        };
+      },
+    );
+
+    const [r1, r2] = await Promise.all([
+      svc.handleToolCall(parentId, 'agent_spawn', { engine: 'antigravity', role: 'worker-1', prompt: 'part 1' }),
+      svc.handleToolCall(parentId, 'agent_spawn', { engine: 'antigravity', role: 'worker-2', prompt: 'part 2' }),
+    ]);
+    expect(r1.isError).toBeFalsy();
+    expect(r2.isError).toBeFalsy();
+    const t1 = (JSON.parse(r1.content[0]!.text!) as { taskId: string }).taskId;
+    const t2 = (JSON.parse(r2.content[0]!.text!) as { taskId: string }).taskId;
+
+    await vi.waitFor(() => {
+      expect(store.get(t1)?.status).toBe('completed');
+      expect(store.get(t2)?.status).toBe('completed');
+    }, { timeout: 5_000 });
+
+    // 父会话占着槽 1 正在运行，两个并发 XAgent 子代理应自动避开槽 1 并分摊到两个不同备用槽（如槽 2、槽 3）
+    expect(childSlots).toHaveLength(2);
+    expect(childSlots).not.toContain(1);
+    expect(new Set(childSlots).size).toBe(2);
+  });
+
+  it('关闭 antigravityAutoSwitch 时 XAgent 子代理严格继承父槽位而不触发均衡分槽', async () => {
+    const { sm: manager, xagent: svc, store, emitToSession } = setupHarness({ autoSwitch: false });
+    const parentId = 'p-agy-inherit';
+    const parentMeta: SessionMeta = {
+      ...makeParentMeta(parentId),
+      antigravityAccountSlot: 2,
+      status: 'running',
+    };
+    const parentAdapter: EngineAdapter = {
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: 'parent-inh-conv' }; },
+      async prompt() {},
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    };
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(parentId, {
+      meta: parentMeta, adapter: parentAdapter, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
+    });
+
+    const childSlots: number[] = [];
+    (manager as unknown as { buildAdapter: (m: SessionMeta) => Promise<EngineAdapter> }).buildAdapter = vi.fn(
+      async (m: SessionMeta) => {
+        const assignedSlot = m.antigravityAccountSlot ?? 1;
+        childSlots.push(assignedSlot);
+        return {
+          commandsReady: Promise.resolve(),
+          async start() { return { engineSessionId: `inh-child-${assignedSlot}` }; },
+          async prompt() {
+            emitToSession(m.id, { type: 'turn.started', turnId: 1 });
+            emitToSession(m.id, { type: 'text.delta', turnId: 1, text: 'inherited-ok' });
+            emitToSession(m.id, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+            emitToSession(m.id, { type: 'session.status', status: 'idle' });
+          },
+          async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+        };
+      },
+    );
+
+    const res = await svc.handleToolCall(parentId, 'agent_spawn', {
+      engine: 'antigravity',
+      role: 'worker-inherit',
+      prompt: 'stay on slot 2',
+    });
+    expect(res.isError).toBeFalsy();
+    const { taskId } = JSON.parse(res.content[0]!.text!) as { taskId: string };
+    await vi.waitFor(() => expect(store.get(taskId)?.status).toBe('completed'), { timeout: 5_000 });
+    expect(childSlots).toEqual([2]);
   });
 });

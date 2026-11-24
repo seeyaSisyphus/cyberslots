@@ -2967,6 +2967,20 @@
         "src/renderer/src/components/composerBarLayout.ts",
         "mobile/src/pages/session/useSessionComposerLayout.ts"
       ]
+    },
+    "660": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/race/RaceManager.antigravityFailover.test.ts",
+        "src/main/engine/session/commandCausality.test.ts",
+        "test/xagentAntigravityFailover.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/commandCausality.ts",
+        "src/main/engine/session/sessionEventHandlers.ts",
+        "src/main/engine/antigravity/antigravityRecovery.ts",
+        "src/main/race/RoleTurnRunner.ts"
+      ]
     }
   }
 }

@@ -527,6 +527,50 @@ describe('serializeHistoryFitted：子代理/任务卡的结果永远保留', ()
     expect(stats.keptSubagentOutputs).toBe(stats.text.split(out('代', 8)).length - 1);
     expect(stats.keptSubagentOutputs).toBe(1);
   });
+
+  it('未完成/失败子代理卡在 contextSeed 中携带目标与中断前进度，且贪心快路径零兜底', () => {
+    const failedSubagent: UnifiedMessage = {
+      kind: 'tool_call',
+      id: 'sub-fail-1',
+      turnId: 1,
+      toolCallId: 'sc-fail-1',
+      title: 'Codebase Researcher',
+      toolKind: 'task',
+      status: 'failed',
+      createdAt: 1,
+      content: {
+        taskPrompt: 'Verify Antigravity failover handoff',
+        progress: {
+          transcript: [
+            { seq: 1, ts: 1, kind: 'tool_call', toolCallId: 'r1', toolName: 'read_file', toolKind: 'read', text: 'src/a.ts' },
+            { seq: 2, ts: 2, kind: 'text', text: 'Checked 2 of 3 modules before quota hit' },
+          ],
+        },
+      },
+    };
+    const seqMsgs: UnifiedMessage[] = [u(1), a(1), failedSubagent, tool(1), u(2), a(2), tool(2)];
+    const full = serializeHistory(seqMsgs);
+    expect(full).toContain('子代理目标：Verify Antigravity failover handoff');
+    expect(full).toContain('[read_file] src/a.ts');
+    expect(full).toContain('Checked 2 of 3 modules before quota hit');
+
+    // 已完成子代理卡不附加「子代理目标/中断前进度」块
+    expect(serializeHistory([u(1), subagent(1)])).not.toContain('子代理目标：');
+
+    // 无 content.text 的未完成子代理卡在 serializeHistoryFitted 中与候选面完全对齐（binaryFallbacks === 0）
+    const floor = serializeHistoryWithStats(seqMsgs, {
+      budget: 'full',
+      toolOutputFromIndex: seqMsgs.length,
+      keepSubagentOutputs: true,
+    }).text.length;
+    for (const key of ['greedyHits', 'binaryFallbacks', 'floorMeasurements'] as const) seedFittedDiagnostics[key] = 0;
+    const fitted = serializeHistoryFitted(seqMsgs, floor + 1_050);
+    expect(fitted.text).toContain('子代理目标：Verify Antigravity failover handoff');
+    expect(fitted.text).toContain('Checked 2 of 3 modules before quota hit');
+    expect(fitted.text.length).toBeLessThanOrEqual(floor + 1_050);
+    expect(seedFittedDiagnostics.binaryFallbacks).toBe(0);
+    expect(seedFittedDiagnostics.greedyHits).toBe(1);
+  });
 });
 
 describe('dropTailUser（原文安全重放）', () => {

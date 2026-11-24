@@ -97,4 +97,71 @@ describe('CommandCausalityTracker', () => {
     expect(qListener).toHaveBeenCalledWith(expect.objectContaining({ ok: false, reason: 'deleted' }));
     expect(tracker.entryOf('other')?.status).toBe('queued');
   });
+
+  it('reopenTurnForRetry retains commandIdForTurn across epoch handover and reopenDeferredForRetry reopens background-pending commands', () => {
+    const tracker = new CommandCausalityTracker();
+    tracker.registerDispatch('race-cmd', 's-race', 'race');
+    tracker.bindTurnStarted('s-race', 1, 1, 'race-cmd');
+
+    // Quota error triggers failover: reopenTurnForRetry must keep old turn key lookup intact
+    // while moving the command back to dispatched so the new adapter epoch can bind it.
+    expect(tracker.reopenTurnForRetry('s-race', 1, 1)).toBe('race-cmd');
+    expect(tracker.commandIdForTurn('s-race', 1, 1)).toBe('race-cmd');
+    expect(tracker.entryOf('race-cmd')?.status).toBe('dispatched');
+
+    const onRaceSettled = vi.fn();
+    tracker.onSettled('race-cmd', onRaceSettled);
+    expect(onRaceSettled).not.toHaveBeenCalled();
+
+    // Handover starts epoch 2 turn 2 with the same commandId and settles cleanly.
+    expect(tracker.bindTurnStarted('s-race', 2, 2, 'race-cmd')).toBe('race-cmd');
+    expect(tracker.commandIdForTurn('s-race', 2, 2)).toBe('race-cmd');
+    tracker.settleByTurn('s-race', 2, 2, { ok: true, reason: 'completed' });
+    expect(onRaceSettled).toHaveBeenCalledWith(
+      expect.objectContaining({ commandId: 'race-cmd', ok: true, reason: 'completed', turnId: 2 }),
+    );
+
+    // Deferred (backgroundPending) turn hitting failover reopens cleanly via reopenDeferredForRetry.
+    tracker.registerDispatch('bg-cmd', 's-bg', 'race');
+    tracker.bindTurnStarted('s-bg', 1, 1, 'bg-cmd');
+    tracker.deferTurnSettlement('s-bg', 1, 1, { ok: true, reason: 'completed' });
+    expect(tracker.reopenDeferredForRetry('s-bg')).toBe('bg-cmd');
+    expect(tracker.entryOf('bg-cmd')?.status).toBe('dispatched');
+    expect(tracker.bindTurnStarted('s-bg', 2, 1, 'bg-cmd')).toBe('bg-cmd');
+    expect(tracker.settleByTurn('s-bg', 2, 1, { ok: true, reason: 'completed' }).primaryCommandId).toBe('bg-cmd');
+  });
+
+  it('reopenTurnForRetry detaches steeredOnTurn for re-binding on new epoch and settleUnboundSteered settles orphaned steers on abort', () => {
+    const tracker = new CommandCausalityTracker();
+    tracker.registerDispatch('main-1', 's-steer', 'user');
+    tracker.bindTurnStarted('s-steer', 1, 1, 'main-1');
+    tracker.registerQueued('steer-1', 's-steer', 'steer');
+    tracker.attachSteeredCommand('steer-1', 's-steer', 1, 1);
+
+    const onSteerSettled = vi.fn();
+    tracker.onSettled('steer-1', onSteerSettled);
+
+    // Reopen across failover epoch 1 -> 2: steered command detaches from old turnKey and re-binds on epoch 2.
+    expect(tracker.reopenTurnForRetry('s-steer', 1, 1)).toBe('main-1');
+    expect(tracker.entryOf('steer-1')).toMatchObject({ status: 'steered', turnKey: undefined });
+    tracker.bindTurnStarted('s-steer', 2, 2, 'main-1');
+    const res = tracker.settleByTurn('s-steer', 2, 2, { ok: true, reason: 'completed' });
+    expect(res.settledCommandIds).toEqual(expect.arrayContaining(['main-1', 'steer-1']));
+    expect(onSteerSettled).toHaveBeenCalledWith(expect.objectContaining({ commandId: 'steer-1', ok: true }));
+
+    // When recovery aborts without starting a new turn, settleUnboundSteered cleans up orphaned steers.
+    tracker.registerDispatch('main-2', 's-abort', 'user');
+    tracker.bindTurnStarted('s-abort', 1, 1, 'main-2');
+    tracker.registerQueued('steer-2', 's-abort', 'steer');
+    tracker.attachSteeredCommand('steer-2', 's-abort', 1, 1);
+    const onAbortSteer = vi.fn();
+    tracker.onSettled('steer-2', onAbortSteer);
+
+    tracker.reopenTurnForRetry('s-abort', 1, 1);
+    tracker.settleCommand('main-2', 'error', 'quota exhausted');
+    tracker.settleUnboundSteered('s-abort', 'error', 'quota exhausted');
+    expect(onAbortSteer).toHaveBeenCalledWith(
+      expect.objectContaining({ commandId: 'steer-2', ok: false, reason: 'error', error: 'quota exhausted' }),
+    );
+  });
 });

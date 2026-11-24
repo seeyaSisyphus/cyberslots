@@ -17,6 +17,7 @@ const state = vi.hoisted(() => ({
   autoSwitch: true,
   multiAccountSupported: true,
   findFailover: vi.fn(),
+  pickBalancedSlot: vi.fn(),
   cancelUsage: vi.fn(async (_slot?: number) => undefined),
   markRestricted: vi.fn(),
 }));
@@ -54,6 +55,7 @@ vi.mock('../providers/antigravity/accountPool', async (importOriginal) => {
     createAntigravityRecoveryPoolPort: () => ({
       multiAccountSupported: () => state.multiAccountSupported,
       findFailover: (slot: number, modelId?: string) => state.findFailover(slot, modelId),
+      pickBalancedSlot: (options?: unknown) => state.pickBalancedSlot(options),
       cancelUsage: (slot: number) => state.cancelUsage(slot),
       markRestricted: (slot: number) => state.markRestricted(slot),
       activateSlot: (slot: AntigravityAccountSlotId) => {
@@ -87,6 +89,7 @@ beforeEach(() => {
   state.autoSwitch = true;
   state.multiAccountSupported = true;
   state.findFailover.mockReset();
+  state.pickBalancedSlot.mockReset();
   state.cancelUsage.mockClear();
   state.markRestricted.mockClear();
 });
@@ -116,7 +119,7 @@ function createHarness(
       antigravityCliPath: '',
       workspaceAutoTrust: true,
       workspaces: [],
-      engineDefaults: {},
+      engineDefaults: { antigravity: { modelId: 'gemini-4-hydrogen' } },
       browserUse: { enabled: false },
       computerUse: false,
       errorRetry: { enabled: false },
@@ -125,6 +128,7 @@ function createHarness(
       notifications: { completed: false, error: false, permission: false },
       race: { roles: {} },
     }),
+    onChanged: () => () => undefined,
   };
   const sm = new SessionManager(
     settings as never,
@@ -185,12 +189,17 @@ function createHarness(
 function waitForTurnEnd(
   raceManager: RaceManager,
   sessionId: string,
+  expectedCommandId?: string,
 ): Promise<{ stopReason: string; usage?: UsageInfo; quotaExhausted?: boolean; costUsd?: number }> {
   return new Promise((resolve) => {
-    const off = raceManager.onTurnEnded(sessionId, (stopReason, usage, quotaExhausted, costUsd) => {
-      off();
-      resolve({ stopReason, usage, quotaExhausted, costUsd });
-    });
+    const off = raceManager.onTurnEnded(
+      sessionId,
+      (stopReason, usage, quotaExhausted, costUsd) => {
+        off();
+        resolve({ stopReason, usage, quotaExhausted, costUsd });
+      },
+      expectedCommandId,
+    );
   });
 }
 
@@ -503,5 +512,138 @@ describe('RaceManager + SessionManager Antigravity 自动切号', () => {
     expect(result.usage?.outputTokens).toBe(35);
     expect(sm.metaOf(meta.id)?.antigravityAccountSlot).toBe(2);
     expect(invocations.map((i) => i.slot)).toEqual([3, 4, 2]);
+  }, 60_000);
+
+  it('带 RoleTurnRunner 显式 commandId 路径：单次与连续切号沿用原 commandId 不丢交卷，exhausted 时准确结清命令', async () => {
+    state.findFailover
+      .mockResolvedValueOnce({ kind: 'switch', slot: 4 })
+      .mockResolvedValueOnce({ kind: 'switch', slot: 2 })
+      .mockResolvedValueOnce({ kind: 'exhausted' });
+
+    const { sm, raceManager, invocations } = createHarness(async ({ slot, turnNumber, emit }) => {
+      if (slot === 3 || slot === 4) {
+        emit({
+          type: 'error',
+          source: 'provider',
+          turnId: turnNumber,
+          code: 'antigravity-quota-exhausted',
+          quotaExhausted: true,
+          message: `Quota exhausted on ${slot}`,
+        });
+        emit({
+          type: 'turn.ended',
+          turnId: turnNumber,
+          stopReason: 'error',
+          quotaExhausted: true,
+          usage: { inputTokens: 10, outputTokens: 5 },
+        });
+        return;
+      }
+      if (turnNumber === 3) {
+        emit({ type: 'text.delta', turnId: turnNumber, text: 'done on slot 2 with cmdId' });
+        emit({
+          type: 'turn.ended',
+          turnId: turnNumber,
+          stopReason: 'end_turn',
+          usage: { inputTokens: 50, outputTokens: 25 },
+        });
+        return;
+      }
+      emit({
+        type: 'error',
+        source: 'provider',
+        turnId: turnNumber,
+        code: 'antigravity-quota-exhausted',
+        quotaExhausted: true,
+        message: 'Quota exhausted on slot 2',
+      });
+      emit({
+        type: 'turn.ended',
+        turnId: turnNumber,
+        stopReason: 'error',
+        quotaExhausted: true,
+      });
+    });
+
+    const meta = await sm.createRaceRole({
+      raceId: 'race-cmd-id',
+      title: 'builder',
+      engine: 'antigravity',
+      cwd: state.dir,
+      modelId: 'gemini-4-hydrogen',
+      effort: 'xhigh',
+    });
+
+    const chainCmdId = 'race-cmd-chain-1';
+    const chainSettlements: Array<{ ok: boolean; reason: string }> = [];
+    const offChainSettle = sm.onCommandSettled(chainCmdId, (s) => {
+      chainSettlements.push({ ok: s.ok, reason: s.reason });
+    });
+
+    const settledPromise = waitForTurnEnd(raceManager, meta.id, chainCmdId);
+    await raceManager.prompt(meta.id, 'implement with commandId', 'xhigh', undefined, undefined, chainCmdId);
+    const result = await settledPromise;
+    offChainSettle();
+
+    expect(result.stopReason).toBe('end_turn');
+    expect(result.quotaExhausted).toBeUndefined();
+    expect(result.usage?.inputTokens).toBe(70);
+    expect(result.usage?.outputTokens).toBe(35);
+    expect(sm.metaOf(meta.id)?.antigravityAccountSlot).toBe(2);
+    expect(invocations.map((i) => i.slot)).toEqual([3, 4, 2]);
+    // 绝不在槽 3/4 报错时提前结算，只在最终槽 2 成功时结算一次
+    expect(chainSettlements).toEqual([{ ok: true, reason: 'completed' }]);
+
+    // 第二轮带显式 commandId 遇 exhausted：onTurnEnded 与 onCommandSettled 均可靠收敛
+    const failCmdId = 'race-cmd-exhausted-2';
+    const failSettlements: Array<{ ok: boolean; reason: string }> = [];
+    const offFailSettle = sm.onCommandSettled(failCmdId, (s) => {
+      failSettlements.push({ ok: s.ok, reason: s.reason });
+    });
+    const failSettledPromise = waitForTurnEnd(raceManager, meta.id, failCmdId);
+    await raceManager.prompt(meta.id, 'second turn exhausted', 'xhigh', undefined, undefined, failCmdId);
+    const failResult = await failSettledPromise;
+    offFailSettle();
+
+    expect(failResult.stopReason).toBe('error');
+    expect(failResult.quotaExhausted).toBe(true);
+    expect(failSettlements).toHaveLength(1);
+    expect(failSettlements[0]).toMatchObject({ ok: false, reason: 'error' });
+  }, 60_000);
+
+  it('开启自动切号时，并发创建赛马角色按账号池负载均衡分摊初始槽位；关闭时沿用默认活跃槽位', async () => {
+    state.pickBalancedSlot
+      .mockReturnValueOnce(1)
+      .mockReturnValueOnce(2)
+      .mockReturnValueOnce(4);
+
+    const { sm } = createHarness(async () => undefined);
+    const [racerA, racerB, racerC] = await Promise.all([
+      sm.createRaceRole({ raceId: 'race-bal', title: 'racerA', engine: 'antigravity', cwd: state.dir, modelId: '' }),
+      sm.createRaceRole({ raceId: 'race-bal', title: 'racerB', engine: 'antigravity', cwd: state.dir, modelId: 'gemini-4-hydrogen' }),
+      sm.createRaceRole({ raceId: 'race-bal', title: 'racerC', engine: 'antigravity', cwd: state.dir, modelId: 'gemini-4-hydrogen' }),
+    ]);
+    expect([racerA.antigravityAccountSlot, racerB.antigravityAccountSlot, racerC.antigravityAccountSlot]).toEqual([1, 2, 4]);
+    expect(state.pickBalancedSlot).toHaveBeenCalledTimes(3);
+    // modelId:''（引擎默认）回落到 engineDefaults.antigravity.modelId 传给 pickBalancedSlot
+    expect(state.pickBalancedSlot).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ modelId: 'gemini-4-hydrogen' }),
+    );
+
+    // 关闭 antigravityAutoSwitch：不再调用 pickBalancedSlot，沿用当前 activeSlot
+    state.autoSwitch = false;
+    state.pickBalancedSlot.mockClear();
+    const racerOff = await sm.createRaceRole({
+      raceId: 'race-bal-off',
+      title: 'racerOff',
+      engine: 'antigravity',
+      cwd: state.dir,
+      modelId: 'gemini-4-hydrogen',
+    });
+    expect(state.pickBalancedSlot).not.toHaveBeenCalled();
+    await vi.waitFor(() => {
+      expect(sm.metaOf(racerOff.id)?.antigravityAccountSlot).toBe(state.activeSlot);
+    });
   }, 60_000);
 });

@@ -284,7 +284,15 @@ export function dispatchAntigravitySessionUpdate(
     kind === 'current_mode_update' ||
     kind === 'usage_update' ||
     kind === 'session_info_update';
-  const completion = readAntigravityCompletionForSuppression(inbound.textPreview);
+  const rawCompletion = readAntigravityCompletionForSuppression(inbound.textPreview);
+  // agent_message_chunk 可能是助手正文引用/讨论 <SYSTEM_MESSAGE> 失败样本：
+  // 仅当 failure 指向本控制器正在追踪的子会话时才按系统通知拦截，避免误吞正文或误切号。
+  const completion =
+    rawCompletion?.subagentFailure &&
+    kind !== 'user_message_chunk' &&
+    !host.subagents.hasChild(rawCompletion.subagentFailure.childId)
+      ? undefined
+      : rawCompletion;
   const existingToolUpdate = hasExistingAntigravityCardFrame({
     kind,
     toolCallId: inbound.toolCallId,

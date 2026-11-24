@@ -60,6 +60,13 @@ export interface AntigravityPreTurnContext {
   activeSessions?: readonly AntigravityActiveSessionHint[];
 }
 
+export interface AntigravityBalancedSlotOptions {
+  modelId?: string;
+  preferredSlot?: AntigravityAccountSlotId;
+  sessionId?: string;
+  activeSessions?: readonly AntigravityActiveSessionHint[];
+}
+
 export interface AntigravityRecoveryPoolPort {
   multiAccountSupported(): boolean;
   findFailover(
@@ -81,6 +88,7 @@ export interface AntigravityRecoveryPoolPort {
     excludeSlot?: AntigravityAccountSlotId;
     modelId?: string;
   }): AntigravityAccountSlotId | undefined;
+  pickBalancedSlot?(options?: AntigravityBalancedSlotOptions): AntigravityAccountSlotId | undefined;
   noteModelUnavailable?(slot: AntigravityAccountSlotId, modelId: string): void;
   isSlotModelUnavailable?(slot: AntigravityAccountSlotId, modelId: string): boolean;
   slotEmail?(slot: AntigravityAccountSlotId): string | undefined;

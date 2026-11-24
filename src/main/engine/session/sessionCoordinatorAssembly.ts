@@ -423,7 +423,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     isCompacting: (sessionId) => state.compactingSessions.has(sessionId),
     isCancelling,
     isClosing: (sessionId) => state.closingSessions.has(sessionId),
-    isAccountHandovering: (sessionId) => deps.agyRecovery.isHandovering(sessionId),
+    isAccountHandovering: (sessionId) =>
+      deps.agyRecovery.isHandovering(sessionId) || deps.agyRecovery.pendingOutcome(sessionId) !== undefined,
     worktreeOpBlocking: deps.worktreeOpBlocking,
     hasActiveTurnRetry: (sessionId) => deps.turnRetryOf(sessionId) !== undefined,
     isShuttingDown: deps.isShuttingDown,
@@ -597,6 +598,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     bgTasksFor: deps.bgTasksFor,
     withSessionTurnId: deps.withSessionTurnId,
     observeAgyRecovery: (sessionId, event) => deps.agyRecovery.observe(sessionId, event),
+    hasPendingAccountRecovery: (sessionId) => deps.agyRecovery.pendingOutcome(sessionId) !== undefined,
+    bindAccountRecoveryCommandId: (sessionId, commandId) => deps.agyRecovery.bindCommandId(sessionId, commandId),
     trackTurnOutputDuration: deps.trackTurnOutputDuration,
     trackUsageCheckpoint: deps.trackUsageCheckpoint,
     noteAdapterUse: deps.noteAdapterUse,
@@ -656,6 +659,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
   const switchCoordinator = new SessionSwitchCoordinator({
     sessions: state.sessions,
     settings: deps.settings,
+    userDataDir: deps.userDataDir,
     messageStore: deps.messageStore,
     resolveModelContextWindow: deps.resolveModelContextWindow,
     ...(deps.resolveMaxEngineContextWindow ? { resolveMaxEngineContextWindow: deps.resolveMaxEngineContextWindow } : {}),
@@ -739,6 +743,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     getMessages: deps.getMessages,
     persistMetas: deps.persistMetas,
     forward: deps.forward,
+    emitLocal: deps.emitLocal,
     touch: (meta) => {
       meta.updatedAt = nowMs();
       deps.persistMetas();
@@ -1013,6 +1018,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
       swarmCoordinator.onUndo(sessionId);
     },
     refreshSwarmSnapshot: (id, o) => swarmCoordinator.refresh(id, o),
+    pickBalancedAntigravitySlot: (options) => deps.agyRecovery.pickBalancedSlot(options),
   });
 
   const shadowGuard = new ShadowGitGuard({

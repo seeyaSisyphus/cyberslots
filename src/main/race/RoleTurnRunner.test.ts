@@ -13,6 +13,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { EngineEventEnvelope } from '@shared/types';
 import type { RaceGroup, RaceRole } from '@shared/race';
 import { resolvePluginProtocolProfile } from '../engine/engineRegistry';
+import { markEventProducerEpoch } from '../engine/session/commandCausality';
 import { settleEngineTurn } from '../infra/turnSettle';
 import { RoleTurnRunner, type RoleTurnRunnerHost } from './RoleTurnRunner';
 
@@ -57,6 +58,7 @@ function makeRunnerHarness() {
   let promptImpl: () => Promise<void> = async () => undefined;
   const group = makeGroup();
   let idSeq = 0;
+  const commandOwners = new Map<string, string>();
 
   const host: RoleTurnRunnerHost = {
     prompt: vi.fn(async () => promptImpl()),
@@ -73,6 +75,8 @@ function makeRunnerHarness() {
     isSessionBusy: () => foregroundBusy,
     isForegroundBusy: () => foregroundBusy,
     adapterEpochOf: () => epoch,
+    commandIdForTurn: (_sid, turnId, producerEpoch) =>
+      commandOwners.get(`${producerEpoch ?? ''}:${turnId}`),
     subscribeDomainEvents: (listener) => {
       domainListener = listener;
       return () => {
@@ -119,6 +123,9 @@ function makeRunnerHarness() {
     },
     setPromptImpl: (fn: () => Promise<void>) => {
       promptImpl = fn;
+    },
+    setCommandOwner: (producerEpoch: number, turnId: number, commandId: string) => {
+      commandOwners.set(`${producerEpoch}:${turnId}`, commandId);
     },
     emitDomain: (env: Partial<EngineEventEnvelope> & { event: EngineEventEnvelope['event'] }) => {
       domainListener?.([
@@ -292,5 +299,112 @@ describe('RoleTurnRunner', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('aligns with event-tagged adapterEpoch (ignoring Date.now envelope.producerEpoch) and adopts handover epoch bump for same commandId', async () => {
+    const h = makeRunnerHarness();
+    const runPromise = h.runner.executeRoleTurn({
+      group: h.group,
+      role: 'builder',
+      sessionId: 'sid-builder-1',
+      text: 'build',
+      cfg: h.group.roles.builder,
+      retryOnTransient: false,
+    });
+
+    const initial = h.runner.getRoleLiveState(h.group.id, 'builder');
+    expect(initial?.adapterEpoch).toBe(2);
+    const cmdId = initial!.commandId;
+
+    // Real MainEnvelopeSequencer puts Date.now() in envelope.producerEpoch while
+    // sessionEventRouter tags the actual adapterEpoch on the event via symbol.
+    const wallClockEnvelopeEpoch = 1_760_000_000_000;
+
+    // 1. Stale adapterEpoch (1 < 2) must be dropped even when envelope.producerEpoch is Date.now().
+    const staleStart: EngineEventEnvelope['event'] = { type: 'turn.started', turnId: 99 };
+    markEventProducerEpoch(staleStart, 1);
+    h.emitDomain({ producerEpoch: wallClockEnvelopeEpoch, event: staleStart });
+    expect(h.runner.getRoleLiveState(h.group.id, 'builder')).toMatchObject({
+      adapterEpoch: 2,
+      state: 'delivering',
+    });
+    expect(h.runner.getRoleLiveState(h.group.id, 'builder')?.turnId).toBeUndefined();
+
+    // 2. Current epoch (2) advances running + turnId=7.
+    h.setCommandOwner(2, 7, cmdId);
+    const firstStart: EngineEventEnvelope['event'] = { type: 'turn.started', turnId: 7 };
+    markEventProducerEpoch(firstStart, 2);
+    h.emitDomain({ producerEpoch: wallClockEnvelopeEpoch, event: firstStart });
+    expect(h.runner.getRoleLiveState(h.group.id, 'builder')).toMatchObject({
+      adapterEpoch: 2,
+      state: 'running',
+      turnId: 7,
+    });
+
+    // 3. Handover bumps adapterEpoch (2 -> 3): foreign command or unowned non-start event on epoch 3 must NOT adopt.
+    h.setCommandOwner(3, 99, 'foreign-cmd');
+    const foreignStart: EngineEventEnvelope['event'] = { type: 'turn.started', turnId: 99 };
+    markEventProducerEpoch(foreignStart, 3);
+    h.emitDomain({ producerEpoch: wallClockEnvelopeEpoch, event: foreignStart });
+    expect(h.runner.getRoleLiveState(h.group.id, 'builder')).toMatchObject({
+      adapterEpoch: 2,
+      turnId: 7,
+    });
+
+    const strayIdle: EngineEventEnvelope['event'] = { type: 'session.status', status: 'idle' };
+    markEventProducerEpoch(strayIdle, 3);
+    h.emitDomain({ producerEpoch: wallClockEnvelopeEpoch, event: strayIdle });
+    expect(h.runner.getRoleLiveState(h.group.id, 'builder')).toMatchObject({
+      adapterEpoch: 2,
+      foregroundIdle: false,
+    });
+
+    // 4. Resumed turn.started on epoch 3 belonging to the SAME commandId adopts adapterEpoch=3 & turnId=1.
+    h.setEpoch(3);
+    h.setCommandOwner(3, 1, cmdId);
+    const resumedStart: EngineEventEnvelope['event'] = { type: 'turn.started', turnId: 1 };
+    markEventProducerEpoch(resumedStart, 3);
+    h.emitDomain({ producerEpoch: wallClockEnvelopeEpoch, event: resumedStart });
+    expect(h.runner.getRoleLiveState(h.group.id, 'builder')).toMatchObject({
+      adapterEpoch: 3,
+      turnId: 1,
+      state: 'running',
+    });
+
+    // 5. Subsequent events on epoch 3 advance state normally, while late epoch 2 events are dropped.
+    const reqEv: EngineEventEnvelope['event'] = {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'req-after-handover',
+      isQuestion: false,
+      title: 'approve',
+      options: [],
+    };
+    markEventProducerEpoch(reqEv, 3);
+    h.emitDomain({ producerEpoch: wallClockEnvelopeEpoch, event: reqEv });
+    expect(h.runner.getRoleLiveState(h.group.id, 'builder')?.state).toBe('awaiting');
+
+    const bgEnd: EngineEventEnvelope['event'] = {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      backgroundPending: true,
+    };
+    markEventProducerEpoch(bgEnd, 3);
+    h.emitDomain({ producerEpoch: wallClockEnvelopeEpoch, event: bgEnd });
+    expect(h.runner.getRoleLiveState(h.group.id, 'builder')?.state).toBe('bg-drain');
+
+    const staleOldEnd: EngineEventEnvelope['event'] = {
+      type: 'turn.ended',
+      turnId: 7,
+      stopReason: 'error',
+    };
+    markEventProducerEpoch(staleOldEnd, 2);
+    h.emitDomain({ producerEpoch: wallClockEnvelopeEpoch, event: staleOldEnd });
+    expect(h.runner.getRoleLiveState(h.group.id, 'builder')?.state).toBe('bg-drain');
+
+    h.emitTurnEnded('end_turn');
+    await expect(runPromise).resolves.toBe('output text');
+    h.runner.dispose();
   });
 });

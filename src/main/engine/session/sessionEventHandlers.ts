@@ -72,7 +72,7 @@ export function handleEngineStreamEvent(
     return { stop: false, event };
   }
   if (event.type === 'turn.ended') {
-    return { stop: false, event: applyTurnEndedEvent(deps, sessionId, s, event) };
+    return { stop: false, event: applyTurnEndedEvent(deps, sessionId, s, event, eventEpoch) };
   }
   if (event.type === 'turn.started') {
     applyTurnStartedEvent(host, deps.hasActiveRetry(sessionId), sessionId, s, event, eventEpoch);
@@ -310,6 +310,7 @@ function applyTurnEndedEvent(
   sessionId: string,
   s: LiveSession,
   event: Extract<EngineStreamEvent, { type: 'turn.ended' }>,
+  eventEpoch: number = s.adapterEpoch ?? 0,
 ): Extract<EngineStreamEvent, { type: 'turn.ended' }> {
   const { host } = deps;
   let nextEvent = event;
@@ -401,11 +402,21 @@ function applyTurnEndedEvent(
       .catch((err) => log.warn('session', 'turn-end change scan failed', { sessionId: s.meta.id }, err)),
   );
   host.notifyBuiltinMcpTurnEnded(s.meta.id);
+  host.observeAgyRecovery(sessionId, nextEvent);
   const retrying = deps.hasActiveRetry(sessionId);
-  const epoch = s.adapterEpoch ?? 0;
+  const accountRecovering =
+    nextEvent.stopReason === 'error' &&
+    nextEvent.userStopped !== true &&
+    host.hasPendingAccountRecovery?.(sessionId) === true;
+  const epoch = eventEpoch;
   let settledPrimaryCommandId: string | undefined;
-  if (retrying && nextEvent.userStopped !== true) {
-    host.commandCausality?.reopenTurnForRetry(sessionId, epoch, nextEvent.turnId);
+  if ((retrying || accountRecovering) && nextEvent.userStopped !== true) {
+    const reopened =
+      host.commandCausality?.reopenTurnForRetry(sessionId, epoch, nextEvent.turnId) ??
+      host.commandCausality?.reopenDeferredForRetry?.(sessionId);
+    if (accountRecovering && reopened) {
+      host.bindAccountRecoveryCommandId?.(sessionId, reopened);
+    }
   } else {
     const reason = nextEvent.userStopped
       ? 'cancelled'

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { antigravityAccountPoolSupported } from '@shared/antigravity';
+import { antigravityAccountPoolSupported, type AntigravityAccountSlotId } from '@shared/antigravity';
 import type {
   AppSettings,
   ChatSelection,
@@ -175,6 +175,11 @@ export interface LifecycleOpsHost {
   forgetSessionRuntimeStateOnClose: (sessionId: string) => void;
   resetSessionMetaOnUndo: (sessionId: string) => void;
   refreshSwarmSnapshot?: (sessionId: string, opts?: { force?: boolean }) => Promise<unknown>;
+  pickBalancedAntigravitySlot?: (options: {
+    sessionId: string;
+    modelId?: string;
+    preferredSlot?: AntigravityAccountSlotId;
+  }) => AntigravityAccountSlotId | undefined;
 }
 
 /** 会话创建、状态开关、关闭/删除、变更账本与回退协调器。 */
@@ -311,6 +316,18 @@ export class SessionLifecycleOpsCoordinator {
       req.derivedKind === 'xagent' && req.parentSessionId && antigravityAccountPoolSupported(req.engine)
         ? this.host.sessions.get(req.parentSessionId)?.meta.antigravityAccountSlot
         : undefined;
+    const balancedModelId = modelId || settings.engineDefaults?.[req.engine]?.modelId || undefined;
+    const balancedAgySlot =
+      antigravityAccountPoolSupported(req.engine) &&
+      (Boolean(req.raceId) || req.derivedKind === 'xagent') &&
+      settings.antigravityAutoSwitch === true
+        ? this.host.pickBalancedAntigravitySlot?.({
+            sessionId: id,
+            modelId: balancedModelId,
+            preferredSlot: inheritedAgySlot,
+          })
+        : undefined;
+    const assignedAgySlot = balancedAgySlot ?? inheritedAgySlot;
     const meta: SessionMeta = {
       id,
       engine: req.engine,
@@ -327,7 +344,7 @@ export class SessionLifecycleOpsCoordinator {
       derivedKind: req.raceId ? 'raceRole' : req.derivedKind,
       raceId: req.raceId,
       parentId: req.raceId || req.derivedKind === 'xagent' ? req.parentSessionId : undefined,
-      ...(inheritedAgySlot !== undefined ? { antigravityAccountSlot: inheritedAgySlot } : {}),
+      ...(assignedAgySlot !== undefined ? { antigravityAccountSlot: assignedAgySlot } : {}),
       ...raceHandoverMetaFields(handover, initialContextSeed, req.engine),
       modelId,
       effort: req.effort || settings.engineDefaults?.[req.engine]?.effort || undefined,
@@ -365,6 +382,7 @@ export class SessionLifecycleOpsCoordinator {
       modelId: meta.modelId || undefined,
       effort: meta.effort,
       permissionMode: meta.permissionMode,
+      ...(meta.antigravityAccountSlot !== undefined ? { antigravityAccountSlot: meta.antigravityAccountSlot } : {}),
     });
     if (worktreeWarnings.length > 0) {
       const note: UnifiedMessage = {

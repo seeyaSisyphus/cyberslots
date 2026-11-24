@@ -1,5 +1,6 @@
 import type { PromptResponse } from '@agentclientprotocol/sdk';
 
+import { antigravityChannelForModel } from '@shared/antigravity';
 import { log } from '../../log/logger';
 import type { AntigravityQuotaClassifier } from '../../providers/antigravity/ports';
 import { compatAudit } from '../compatAudit';
@@ -12,9 +13,13 @@ import {
   type AntigravityFailureDetail,
   type AntigravityFailureLogMark,
 } from './antigravityFailure';
+import { antigravityDiagnostic } from './antigravityProtocol';
 import type { SelfResumedWaitOutcome } from './antigravitySelfResumedQuiet';
 import { decidePromptStop } from './antigravityStopPolicy';
-import type { AntigravityTurnError } from './antigravityTurnError';
+import {
+  isAntigravityGenericResourceExhausted,
+  type AntigravityTurnError,
+} from './antigravityTurnError';
 
 /** 后台任务/子代理全结清后，等待 agy 将接续 PLANNER_RESPONSE 写入转录的保鲜期限。
  *  不同于 claude/KAP 在唤醒瞬间即播 turn.started（30s 足够），agy 只在整步 DONE 后
@@ -62,15 +67,47 @@ export interface AntigravitySubagentFailure {
 
 const SUBAGENT_FAILURE_RE =
   /^The subagent Swarm Worker \(([^()\r\n]+)\) \(worker\) with id "([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})" encountered an error and has either stopped or failed to start execution:\s*([\s\S]+)$/i;
+const GENERIC_SUBAGENT_FAILURE_RE =
+  /^The subagent ([^\r\n]+?) with id "([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})" encountered an error and has either stopped or failed to start execution:\s*([\s\S]+)$/i;
+const SYSTEM_SENDER_RE = /\bsender=system\b/i;
+const SYSTEM_MESSAGE_ENVELOPE_RE =
+  /^\s*(?:The following is a <SYSTEM_MESSAGE>[^\n]*\s*)?<SYSTEM_MESSAGE>\s*\[Message\]/i;
+
+/** 严格判断子代理报错正文是否属于 Antigravity 平台级确凿硬额度耗尽（排除通用 429 与普通业务/磁盘/第三方 quota 字样）。 */
+export function isAntigravitySubagentHardQuotaDetail(detail: string): boolean {
+  const trimmed = detail.trim();
+  if (!trimmed || isAntigravityGenericResourceExhausted(trimmed)) return false;
+  if (/individual quota reached/i.test(trimmed)) return true;
+  if (/\bRESOURCE_EXHAUSTED\b/i.test(trimmed) && /(?:quota|usage limit|resets?\s+in)/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
 
 export function parseAntigravitySubagentFailure(text: string): AntigravitySubagentFailure | undefined {
-  if (!text.includes('<SYSTEM_MESSAGE>') || !text.includes('[Message]')) return undefined;
+  if (!SYSTEM_MESSAGE_ENVELOPE_RE.test(text) || !SYSTEM_SENDER_RE.test(text)) return undefined;
   const content = MESSAGE_CONTENT_RE.exec(text);
   if (!content) return undefined;
   const cleaned = (content[1] ?? '').replace(TRAILING_TAG_RE, '').trim();
   const match = SUBAGENT_FAILURE_RE.exec(cleaned);
   if (!match?.[1] || !match[2] || !match[3]) return undefined;
   return { workerName: match[1], childId: match[2], detail: match[3].trim() };
+}
+
+/** 识别非 Swarm Worker 的普通原生 subagent 硬额度耗尽通知（严格限定官方 SYSTEM_MESSAGE 信封 + system 发送者 + 平台确凿硬额度，排除通用 429）。 */
+export function parseAntigravitySubagentQuotaFailure(text: string): AntigravitySubagentFailure | undefined {
+  if (!SYSTEM_MESSAGE_ENVELOPE_RE.test(text) || !SYSTEM_SENDER_RE.test(text)) {
+    return undefined;
+  }
+  if (parseAntigravitySubagentFailure(text)) return undefined;
+  const content = MESSAGE_CONTENT_RE.exec(text);
+  if (!content) return undefined;
+  const cleaned = (content[1] ?? '').replace(TRAILING_TAG_RE, '').trim();
+  const match = GENERIC_SUBAGENT_FAILURE_RE.exec(cleaned);
+  if (!match?.[1] || !match[2] || !match[3]) return undefined;
+  const detail = match[3].trim();
+  if (!isAntigravitySubagentHardQuotaDetail(detail)) return undefined;
+  return { workerName: match[1].trim(), childId: match[2], detail };
 }
 
 export interface IdleTranscriptWatchState {
@@ -374,5 +411,164 @@ export class SelfResumedQuietMonitor {
     this.hadDeferredFromAcpQuiet = true;
     this.completedSince = undefined;
     return { waitMs: Math.min(ctx.quietMs, this.recheckMs, Math.max(1, this.maxWaitMs - silentMs)) };
+  }
+}
+
+export const EXECUTOR_FAILURE_ATTRIBUTION_WAIT_MS = 1_000;
+
+export function normalizeAntigravityExecutorFailureKey(detail: string): string {
+  return antigravityDiagnostic(detail)
+    .replace(
+      /^(?:RESOURCE_EXHAUSTED|FAILED_PRECONDITION|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|NOT_FOUND|INTERNAL|UNAVAILABLE)\s*(?:\(code\s+\d{3}\))?:\s*/i,
+      '',
+    )
+    .trim()
+    .toLowerCase();
+}
+
+/** 判断子代理硬额度失败是否应上浮为父会话切号（要求归属本会话 + 平台硬额度 + 非跨通道独立模型）。 */
+export function shouldEscalateAntigravitySubagentQuota(params: {
+  owned: boolean;
+  detail: string;
+  childModel?: string;
+  parentModel?: string;
+}): boolean {
+  if (!params.owned || !isAntigravitySubagentHardQuotaDetail(params.detail)) return false;
+  const childChannel = params.childModel ? antigravityChannelForModel(params.childModel) : 'unknown';
+  const parentChannel = params.parentModel ? antigravityChannelForModel(params.parentModel) : 'unknown';
+  return !(childChannel !== 'unknown' && parentChannel !== 'unknown' && childChannel !== parentChannel);
+}
+
+export interface AntigravityExecutorFailureArbiterHost {
+  readonly waitMs: () => number;
+  readonly isActive: () => boolean;
+  readonly isPostCancel: () => boolean;
+  readonly isTurnActive: () => boolean;
+  readonly hasPendingSubagentWork: () => boolean;
+  readonly hasOnlyDifferentChannelWork: () => boolean;
+  readonly parentModel: () => string | undefined;
+  readonly onUnattributedFailure: (detail: AntigravityFailureDetail) => void;
+}
+
+/**
+ * AntigravityExecutorFailureArbiter — acp-server 日志报错与子代理失败通知的归属仲裁器。
+ *
+ * 强制不变量：
+ *  - 硬额度（quota）优先级严格高于通用 429（transient），后者绝不降级覆写前者；
+ *  - 跨通道子代理/通用 429 的日志行与通知文本经统一归一化键精确抵消；
+ *  - 硬额度在单窗归属期内未获跨通道子代理认领、且非纯跨通道子代理工作时上浮父会话切号。
+ */
+export class AntigravityExecutorFailureArbiter {
+  private pending: AntigravityFailureDetail | undefined;
+  private pendingAt = 0;
+  private timer: NodeJS.Timeout | undefined;
+  private readonly workerCredits = new Map<string, number>();
+
+  constructor(private readonly host: AntigravityExecutorFailureArbiterHost) {}
+
+  get hasPending(): boolean {
+    return this.pending !== undefined;
+  }
+
+  clearPending(): void {
+    this.pending = undefined;
+    this.pendingAt = 0;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+
+  resetAll(): void {
+    this.workerCredits.clear();
+    this.clearPending();
+  }
+
+  recordWorkerFailure(detail: string): void {
+    const failureKey = normalizeAntigravityExecutorFailureKey(detail);
+    if (this.pending && normalizeAntigravityExecutorFailureKey(this.pending.detail) === failureKey) {
+      this.clearPending();
+      return;
+    }
+    const prev = this.workerCredits.get(failureKey) ?? 0;
+    this.workerCredits.delete(failureKey);
+    this.workerCredits.set(failureKey, prev + 1);
+    while (this.workerCredits.size > 32) {
+      const oldest = this.workerCredits.keys().next().value;
+      if (oldest === undefined) break;
+      this.workerCredits.delete(oldest);
+    }
+  }
+
+  private consumeWorkerCredit(detail: string): boolean {
+    const key = normalizeAntigravityExecutorFailureKey(detail);
+    const count = this.workerCredits.get(key) ?? 0;
+    if (count <= 0) return false;
+    if (count === 1) this.workerCredits.delete(key);
+    else this.workerCredits.set(key, count - 1);
+    return true;
+  }
+
+  private armTimer(): void {
+    if (this.timer || !this.host.isActive()) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      if (!this.pending || !this.host.isActive() || this.host.isPostCancel()) return;
+      if (this.pending.kind !== 'quota' && this.host.hasPendingSubagentWork()) {
+        this.armTimer();
+        return;
+      }
+      const pending = this.pending;
+      this.clearPending();
+      if (pending.kind === 'quota' && !this.host.isTurnActive() && this.host.hasOnlyDifferentChannelWork()) {
+        log.info('engine.antigravity', 'unattributed quota log ignored: all pending subagents are on another channel', {
+          parentModel: this.host.parentModel(),
+        });
+        return;
+      }
+      this.host.onUnattributedFailure(pending);
+    }, this.host.waitMs());
+    this.timer.unref?.();
+  }
+
+  arbitrate(detail: AntigravityFailureDetail | undefined, latched: boolean): AntigravityFailureDetail | undefined {
+    if (latched) return undefined;
+    const waitMs = this.host.waitMs();
+    if (detail?.kind === 'quota') {
+      if (this.consumeWorkerCredit(detail.detail)) return undefined;
+      if (!this.host.hasPendingSubagentWork()) {
+        this.clearPending();
+        return detail;
+      }
+      if (this.pending?.kind !== 'quota') {
+        this.clearPending();
+        this.pending = detail;
+        this.pendingAt = Date.now();
+        this.armTimer();
+        return undefined;
+      }
+    } else if (detail?.kind === 'transient') {
+      if (this.consumeWorkerCredit(detail.detail)) return undefined;
+      if (this.pending?.kind !== 'quota') {
+        const shouldDefer = this.host.hasPendingSubagentWork() || !this.pending;
+        if (shouldDefer) {
+          if (!this.pending) this.pendingAt = Date.now();
+          this.pending = detail;
+          this.armTimer();
+          return undefined;
+        }
+      }
+    }
+    if (this.pending && this.pending.kind !== 'quota' && this.host.hasPendingSubagentWork()) {
+      return undefined;
+    }
+    if (this.pending && Date.now() - this.pendingAt < waitMs) return undefined;
+    if (this.pending) {
+      const pending = this.pending;
+      this.clearPending();
+      if (pending.kind === 'quota' && !this.host.isTurnActive() && this.host.hasOnlyDifferentChannelWork()) {
+        return undefined;
+      }
+      return pending;
+    }
+    return detail;
   }
 }

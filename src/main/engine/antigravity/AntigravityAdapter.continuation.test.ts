@@ -2406,6 +2406,350 @@ describe('AntigravityAdapter · 子代理完成接续', () => {
     expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error' });
     expect(of(h.events, 'turn.ended').at(-1)?.quotaExhausted).toBeUndefined();
   });
+
+  it('同通道 Swarm Worker 命中确凿硬额度时升级为主会话 quotaExhausted 并中止同批 sibling', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-worker-hard-quota-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+    const first = '20000000-0000-4000-8000-000000000001';
+    const second = '20000000-0000-4000-8000-000000000002';
+    const detail = 'Individual quota reached. Please upgrade your subscription. Resets in 2h15m.';
+    const nativeNotice = `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-24T05:55:35Z sender=system priority=MESSAGE_PRIORITY_HIGH content=The subagent Swarm Worker (worker-a) (worker) with id "${first}" encountered an error and has either stopped or failed to start execution: ${detail}\n</SYSTEM_MESSAGE>`;
+    const h = createAntigravityHarness({
+      adapter: {
+        modelId: 'gemini-4-hydrogen',
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        env: { ...process.env, GEMINI_HOME: geminiDir },
+        selfResumedQuietMs: 30,
+        transcriptPollMs: 10,
+      },
+      promptHandler: `
+        const children = ${JSON.stringify([first, second])};
+        for (const [index, childId] of children.entries()) {
+          const toolCallId = 'worker-hard-' + index;
+          update({ sessionUpdate: 'tool_call', toolCallId, title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'audit-' + index, Role: 'Auditor ' + index, TypeName: 'research' } });
+          update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "' + childId + '"\\n}' } }] });
+        }
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          fs.appendFileSync(${JSON.stringify(transcriptFile)}, ${JSON.stringify(JSON.stringify({ step_index: 10, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: nativeNotice }) + '\n')});
+        }, 25);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('派两个同通道 Worker');
+    await waitFor(() => of(h.events, 'error').length === 1, 3_000);
+
+    expect(of(h.events, 'error')[0]).toMatchObject({
+      code: 'antigravity-quota-exhausted',
+      quotaExhausted: true,
+    });
+    expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({
+      stopReason: 'error',
+      quotaExhausted: true,
+    });
+    expect(of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'worker-hard-0').at(-1)?.status).toBe('failed');
+    expect(of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'worker-hard-1').at(-1)?.status).toBe('failed');
+  });
+
+  it('跨通道固定模型的 Swarm Worker 命中硬额度时仅收该 Worker 卡，不误伤不同通道父会话与 sibling', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-worker-other-channel-quota-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+    const first = '21000000-0000-4000-8000-000000000001';
+    const second = '21000000-0000-4000-8000-000000000002';
+    const detail = 'Individual quota reached. Please upgrade your subscription. Resets in 2h15m.';
+    const nativeNotice = `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-24T05:55:35Z sender=system priority=MESSAGE_PRIORITY_HIGH content=The subagent Swarm Worker (claude-worker) (worker) with id "${first}" encountered an error and has either stopped or failed to start execution: ${detail}\n</SYSTEM_MESSAGE>`;
+    const h = createAntigravityHarness({
+      adapter: {
+        modelId: 'gemini-4-hydrogen',
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        env: { ...process.env, GEMINI_HOME: geminiDir },
+        selfResumedQuietMs: 30,
+        transcriptPollMs: 10,
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'worker-other-0', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'audit-claude', Role: 'Claude Auditor', TypeName: 'research', Model: 'claude-sonnet-4-6' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'worker-other-0', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${first}"\\n}' } }] });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'worker-other-1', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'audit-gemini', Role: 'Gemini Auditor', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'worker-other-1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${second}"\\n}' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          fs.appendFileSync(${JSON.stringify(transcriptFile)}, ${JSON.stringify(JSON.stringify({ step_index: 10, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: nativeNotice }) + '\n')});
+        }, 25);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('派跨通道 Worker');
+    await waitFor(() => of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'worker-other-0').at(-1)?.status === 'failed');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    expect(of(h.events, 'error')).toHaveLength(0);
+    expect(of(h.events, 'turn.ended')).toHaveLength(1);
+    expect(of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'worker-other-1').at(-1)).toMatchObject({
+      status: 'in_progress',
+      content: { background: true },
+    });
+  });
+
+  it('普通原生 invoke_subagent 命中硬额度（进程日志无归属通知时）经单窗确认后升级主会话 quotaExhausted 而不被 hasPendingWork 永久挂死', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-native-subagent-hard-quota-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+    const childId = '22000000-0000-4000-8000-000000000001';
+    const detail = 'RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription. Resets in 1h30m.';
+    const h = createAntigravityHarness({
+      adapter: {
+        modelId: 'gemini-4-hydrogen',
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        env: { ...process.env, GEMINI_HOME: geminiDir },
+        selfResumedQuietMs: 30,
+        transcriptPollMs: 10,
+        executorFailureAttributionWaitMs: 40,
+      },
+      responseHandler: `
+        if (message.method === 'initialize') {
+          const path = require('node:path');
+          const dir = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log');
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, 'acp-server-test-' + process.pid + '.log'), '');
+        }
+      `,
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-hard-1', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'scan codebase', Role: 'Codebase Researcher', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-hard-1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          const path = require('node:path');
+          const logFile = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log', 'acp-server-test-' + process.pid + '.log');
+          fs.appendFileSync(logFile, 'E1124 errorreport.go:307] agent executor error: generating and executing: ${detail}\\n');
+        }, 20);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('派普通 subagent 调研');
+    await waitFor(() => of(h.events, 'error').length === 1, 3_000);
+
+    expect(of(h.events, 'error')[0]).toMatchObject({
+      code: 'antigravity-quota-exhausted',
+      quotaExhausted: true,
+    });
+    expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({
+      stopReason: 'error',
+      quotaExhausted: true,
+    });
+    expect(of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'sub-hard-1').at(-1)?.status).toBe('failed');
+  });
+
+  it('硬额度升级后立即止住同批后续 PLANNER_RESPONSE 与旧 ACP 紧随帧，不触发幽灵 continuation 打断自动切号', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-worker-hard-stop-continuation-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+    const childId = '23000000-0000-4000-8000-000000000001';
+    const detail = 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h.';
+    const nativeNotice = `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-24T05:55:35Z sender=system priority=MESSAGE_PRIORITY_HIGH content=The subagent Swarm Worker (w1) (worker) with id "${childId}" encountered an error and has either stopped or failed to start execution: ${detail}\n</SYSTEM_MESSAGE>`;
+    const h = createAntigravityHarness({
+      adapter: {
+        modelId: 'gemini-4-hydrogen',
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        env: { ...process.env, GEMINI_HOME: geminiDir },
+        selfResumedQuietMs: 30,
+        transcriptPollMs: 10,
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'worker-stop-0', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'audit', Role: 'Auditor', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'worker-stop-0', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          fs.appendFileSync(${JSON.stringify(transcriptFile)}, [
+            JSON.stringify({ step_index: 10, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: ${JSON.stringify(nativeNotice)} }),
+            JSON.stringify({ step_index: 11, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'SHOULD_NOT_START_TURN_3', tool_calls: [] }),
+          ].join('\\n') + '\\n');
+        }, 25);
+        setTimeout(() => {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STRAY_ACP_CHUNK_AFTER_QUOTA' } });
+        }, 55);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('派 Worker');
+    await waitFor(() => of(h.events, 'error').length === 1, 3_000);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    // Turn 1（派发）+ Turn 2（硬额度报错）后绝不再起 Turn 3 幽灵 continuation
+    expect(of(h.events, 'turn.started')).toHaveLength(2);
+    expect(of(h.events, 'turn.ended')).toHaveLength(2);
+    expect(of(h.events, 'text.delta').some((e) => e.text.includes('SHOULD_NOT_START_TURN_3'))).toBe(false);
+    expect(of(h.events, 'text.delta').some((e) => e.text.includes('STRAY_ACP_CHUNK_AFTER_QUOTA'))).toBe(false);
+  });
+
+  it('跨通道 Worker 硬额度在 ACP 日志（含 gRPC 前缀）与 SYSTEM_MESSAGE（无前缀）双到达时仍精确隔离不误杀父会话', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-worker-other-ch-dual-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+    const first = '24000000-0000-4000-8000-000000000001';
+    const second = '24000000-0000-4000-8000-000000000002';
+    const bareDetail = 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h.';
+    const grpcDetail = `RESOURCE_EXHAUSTED (code 429): ${bareDetail}`;
+    const nativeNotice = `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-24T05:55:35Z sender=system priority=MESSAGE_PRIORITY_HIGH content=The subagent Swarm Worker (claude-w) (worker) with id "${first}" encountered an error and has either stopped or failed to start execution: ${bareDetail}\n</SYSTEM_MESSAGE>`;
+    const h = createAntigravityHarness({
+      adapter: {
+        modelId: 'gemini-4-hydrogen',
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        env: { ...process.env, GEMINI_HOME: geminiDir },
+        selfResumedQuietMs: 30,
+        transcriptPollMs: 10,
+        executorFailureAttributionWaitMs: 50,
+      },
+      responseHandler: `
+        if (message.method === 'initialize') {
+          const path = require('node:path');
+          const dir = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log');
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, 'acp-server-test-' + process.pid + '.log'), '');
+        }
+      `,
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'dual-0', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'claude-work', Role: 'Claude Worker', TypeName: 'research', Model: 'Sonnet 4.6' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'dual-0', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${first}"\\n}' } }] });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'dual-1', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'gemini-work', Role: 'Gemini Worker', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'dual-1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${second}"\\n}' } }] });
+        const path = require('node:path');
+        const logFile = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log', 'acp-server-test-' + process.pid + '.log');
+        fs.appendFileSync(logFile, 'E1124 errorreport.go:307] agent executor error: generating and executing: ${grpcDetail}\\n');
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          fs.appendFileSync(${JSON.stringify(transcriptFile)}, ${JSON.stringify(JSON.stringify({ step_index: 10, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: nativeNotice }) + '\n')});
+        }, 15);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('派跨通道双 Worker');
+    await waitFor(() => of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'dual-0').at(-1)?.status === 'failed');
+    await new Promise((resolve) => setTimeout(resolve, 120));
+
+    expect(of(h.events, 'error')).toHaveLength(0);
+    expect(of(h.events, 'turn.ended')).toHaveLength(1);
+    expect(of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'dual-1').at(-1)).toMatchObject({
+      status: 'in_progress',
+      content: { background: true },
+    });
+  });
+
+  it.each([
+    { label: '先硬额度后通用 429（绝不降级覆写）', firstTransient: false },
+    { label: '先通用 429 后硬额度（升级替换绝不吞丢）', firstTransient: true },
+  ])('pollExecutorFailure 优先级 $label', async ({ firstTransient }) => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-poll-prio-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const transcriptFile = join(logsDir, 'transcript_full.jsonl');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+    const childId = '25000000-0000-4000-8000-000000000001';
+    const transientLine = 'E1124 errorreport.go:307] agent executor error: generating and executing: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\\n';
+    const quotaLine = 'E1124 errorreport.go:307] agent executor error: generating and executing: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h.\\n';
+    const firstLine = firstTransient ? transientLine : quotaLine;
+    const secondLine = firstTransient ? quotaLine : transientLine;
+    const h = createAntigravityHarness({
+      adapter: {
+        modelId: 'gemini-4-hydrogen',
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+        env: { ...process.env, GEMINI_HOME: geminiDir },
+        selfResumedQuietMs: 30,
+        transcriptPollMs: 10,
+        executorFailureAttributionWaitMs: 50,
+      },
+      responseHandler: `
+        if (message.method === 'initialize') {
+          const path = require('node:path');
+          const dir = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log');
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, 'acp-server-test-' + process.pid + '.log'), '');
+        }
+      `,
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'prio-sub', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'scan', Role: 'Scanner', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'prio-sub', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+        const path = require('node:path');
+        const logFile = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log', 'acp-server-test-' + process.pid + '.log');
+        setTimeout(() => fs.appendFileSync(logFile, '${firstLine}'), 15);
+        setTimeout(() => fs.appendFileSync(logFile, '${secondLine}'), 35);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('测试日志优先级');
+    await waitFor(() => of(h.events, 'error').length === 1, 3_000);
+    expect(of(h.events, 'error')[0]).toMatchObject({
+      code: 'antigravity-quota-exhausted',
+      quotaExhausted: true,
+    });
+  });
+
+  it('助手正文 agent_message_chunk 引用未知子代理的 <SYSTEM_MESSAGE> 硬额度样例时不吞正文也不误切号', async () => {
+    const unknownChild = '26000000-0000-4000-8000-000000000001';
+    const quoted = `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-24T05:55:35Z sender=system priority=MESSAGE_PRIORITY_HIGH content=The subagent Codebase Researcher with id "${unknownChild}" encountered an error and has either stopped or failed to start execution: Individual quota reached.\n</SYSTEM_MESSAGE>`;
+    const h = createAntigravityHarness({
+      adapter: { modelId: 'gemini-4-hydrogen' },
+      promptHandler: `
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ${JSON.stringify(quoted)} } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    cleanups.push(h.cleanup);
+
+    await h.adapter.start();
+    await h.adapter.prompt('展示一个失败样例');
+    expect(of(h.events, 'error')).toHaveLength(0);
+    expect(of(h.events, 'turn.ended')).toMatchObject([{ stopReason: 'end_turn' }]);
+    expect(of(h.events, 'text.delta').map((e) => e.text).join('')).toContain('Individual quota reached');
+  });
 });
 
 describe('AntigravityAdapter · turnFlowHost live getters across self-resume', () => {

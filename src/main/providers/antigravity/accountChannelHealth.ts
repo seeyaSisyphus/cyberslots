@@ -4,6 +4,7 @@ import {
   type AntigravityAccountQuotaView,
   type AntigravityAccountSlotId,
   type AntigravityQuotaChannel as KnownQuotaChannel,
+  type AntigravityQuotaModelChannel,
 } from '@shared/antigravity';
 
 import { ageWithin } from './accountQuotaCache';
@@ -21,7 +22,7 @@ const ALL_CHANNELS: readonly KnownQuotaChannel[] = ['argon', 'gemini', 'thirdPar
 interface SwitchLease {
   slot: AntigravityAccountSlotId;
   fromSlot?: AntigravityAccountSlotId;
-  channel: KnownQuotaChannel;
+  channel: AntigravityQuotaModelChannel;
   sessionId?: string;
   expiresAt: number;
 }
@@ -140,6 +141,26 @@ export class AntigravityChannelHealth {
     fromSlot?: AntigravityAccountSlotId,
   ): void {
     this.preferredByChannel.set(channel, { slot, updatedAt: now });
+    this.recordLease(slot, effective, sessionId, now, fromSlot);
+  }
+
+  /** 记录并发开局分槽短租约（不改写通道热槽偏好，避免影响既有单会话切号汇聚语义；支持未知通道）。 */
+  noteOpeningLease(
+    slot: AntigravityAccountSlotId,
+    channel: AntigravityQuotaModelChannel,
+    sessionId: string | undefined,
+    now: number,
+  ): void {
+    this.recordLease(slot, channel, sessionId, now);
+  }
+
+  private recordLease(
+    slot: AntigravityAccountSlotId,
+    channel: AntigravityQuotaModelChannel,
+    sessionId: string | undefined,
+    now: number,
+    fromSlot?: AntigravityAccountSlotId,
+  ): void {
     this.pruneLeases(now);
     if (sessionId) {
       this.leases = this.leases.filter((lease) => lease.sessionId !== sessionId);
@@ -147,7 +168,7 @@ export class AntigravityChannelHealth {
     this.leases.push({
       slot,
       ...(fromSlot !== undefined ? { fromSlot } : {}),
-      channel: effective,
+      channel,
       ...(sessionId ? { sessionId } : {}),
       expiresAt: now + FAILOVER_SWITCH_LEASE_MS,
     });
@@ -187,14 +208,52 @@ export class AntigravityChannelHealth {
       if (entry.sessionId === params.excludeSessionId) continue;
       if (entry.slot !== params.slot) continue;
       const entryCh = antigravityChannelForModel(entry.modelId);
-      if (entryCh === 'unknown') continue;
-      if (params.resolveEffectiveChannel(params.slot, entryCh) === params.effective) {
+      // 未知/默认模型会话保守计入当前通道负载，避免正在跑默认模型的父会话或赛马对已知模型子会话隐身撞槽。
+      if (entryCh === 'unknown' || params.resolveEffectiveChannel(params.slot, entryCh) === params.effective) {
         countedSessions.add(entry.sessionId);
       }
     }
 
     for (const lease of this.leases) {
-      if (lease.slot !== params.slot || lease.channel !== params.effective) continue;
+      if (lease.slot !== params.slot || (lease.channel !== params.effective && lease.channel !== 'unknown')) continue;
+      if (lease.sessionId) {
+        if (lease.sessionId === params.excludeSessionId) continue;
+        const liveSlot = liveSessionSlot.get(lease.sessionId);
+        if (liveSlot !== undefined && liveSlot !== params.slot && liveSlot !== lease.fromSlot) continue;
+        countedSessions.add(lease.sessionId);
+      } else {
+        anonCount += 1;
+      }
+    }
+
+    return countedSessions.size + anonCount;
+  }
+
+  /** 统计整槽活跃会话与全部未过期短租约（用于未知/空 `modelId` 开局并发分槽）。 */
+  activeSlotLoadFor(params: {
+    slot: AntigravityAccountSlotId;
+    now: number;
+    excludeSessionId?: string;
+    activeSessions?: readonly AntigravityActiveSessionHint[];
+  }): number {
+    this.pruneLeases(params.now);
+    const liveSessionSlot = new Map<string, AntigravityAccountSlotId>();
+    const countedSessions = new Set<string>();
+    const normalizedSessions = new Map<string, AntigravityActiveSessionHint>();
+    let anonCount = 0;
+
+    for (const entry of params.activeSessions ?? []) {
+      normalizedSessions.set(entry.sessionId, entry);
+    }
+
+    for (const entry of normalizedSessions.values()) {
+      liveSessionSlot.set(entry.sessionId, entry.slot);
+      if (entry.sessionId === params.excludeSessionId) continue;
+      if (entry.slot === params.slot) countedSessions.add(entry.sessionId);
+    }
+
+    for (const lease of this.leases) {
+      if (lease.slot !== params.slot) continue;
       if (lease.sessionId) {
         if (lease.sessionId === params.excludeSessionId) continue;
         const liveSlot = liveSessionSlot.get(lease.sessionId);

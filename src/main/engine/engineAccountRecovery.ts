@@ -24,8 +24,20 @@ export interface SessionAccountRecoveryDeps {
     options?: { activateSlot?: boolean; skipSeed?: boolean },
   ) => Promise<void>;
   announce: (sessionId: string, text: string) => Promise<void>;
-  resume: (sessionId: string, text: string, attachments: string[] | undefined, effort: string | undefined) => Promise<void>;
-  resumeGoal: (sessionId: string, objective: string, attachments: string[] | undefined) => Promise<void>;
+  resume: (
+    sessionId: string,
+    text: string,
+    attachments: string[] | undefined,
+    effort: string | undefined,
+    commandId?: string,
+  ) => Promise<void>;
+  resumeGoal: (
+    sessionId: string,
+    objective: string,
+    attachments: string[] | undefined,
+    commandId?: string,
+  ) => Promise<void>;
+  onRecoveryAborted?: (sessionId: string, reason: 'error' | 'cancelled', commandId?: string) => void;
   activeSessions?: () => readonly AntigravityActiveSessionHint[];
 }
 
@@ -42,6 +54,7 @@ export function createSessionAccountRecovery(deps: SessionAccountRecoveryDeps): 
     announce: deps.announce,
     resume: deps.resume,
     resumeGoal: deps.resumeGoal,
+    onRecoveryAborted: deps.onRecoveryAborted,
     activeSessions: deps.activeSessions,
   });
 }

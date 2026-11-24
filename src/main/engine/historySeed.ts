@@ -24,6 +24,10 @@ import { type EngineId, type PermissionOptionView, type UnifiedMessage } from '@
 // 单向依赖：本模块只认 IR，subagentCard 也只 import @shared/types（无环，见其文件头）。
 import { isSubagentCard } from './codec/subagentCard';
 import { answeredLabel } from './codec/nativeShared';
+import {
+  computeUnfinishedSubagentBudgets,
+  formatUnfinishedSubagentProgress,
+} from './subagentHandoverProgress';
 
 export { estimateSeedTokens };
 
@@ -149,6 +153,7 @@ function seedLine(
   /** 本条的**工具输出正文**是否保留（缺省 = full）。「正文全留、工具输出按预算
    *  回填」档靠它把两个语义拆开：正文上限看 full/uncapped，工具输出看它。 */
   keepOutput = full,
+  unfinishedProgressMaxChars?: number,
 ): string | null {
   switch (m.kind) {
     case 'user': {
@@ -189,6 +194,13 @@ function seedLine(
           line += `\n  ↳ （派发回执：结果未回传）${ack ? ` ${clip(ack.replace(/\s+/g, ' '), SEED_OLD_TEXT_CAP)}` : ''}`;
         } else if (out?.trim()) {
           line += `\n  ↳ ${clip(out.trim(), uncapped ? UNCAPPED : SEED_TOOL_OUT_CAP).replace(/\n/g, '\n    ')}`;
+        }
+        const unfinishedProgress = formatUnfinishedSubagentProgress(
+          m,
+          unfinishedProgressMaxChars !== undefined ? { maxChars: unfinishedProgressMaxChars } : undefined,
+        );
+        if (unfinishedProgress) {
+          line += `\n${unfinishedProgress}`;
         }
       }
       return line;
@@ -264,6 +276,7 @@ export function serializeHistoryWithStats(
   // 回填切点的裁剪面。判据用 codec/subagentCard 的 isSubagentCard —— 与五个 codec
   // 「这张卡是不是子代理卡」同源，免得种子认一批、产物认另一批。
   const exemptSubagent = opts?.keepSubagentOutputs === true;
+  const unfinishedBudgets = computeUnfinishedSubagentBudgets(messages);
 
   // 披露计数：只数**实际渲染出来**的轮次（assemble 每次重跑都从 0 起算，被整轮省略的
   // 轮次不会进来）—— 见 SeedStats.keptToolOutputs / droppedToolOutputs / keptSubagentOutputs。
@@ -287,7 +300,7 @@ export function serializeHistoryWithStats(
             if (subagent && keep) keptSubagent += 1;
           }
         }
-        return seedLine(m, full, lastPlanId, uncapped, keep);
+        return seedLine(m, full, lastPlanId, uncapped, keep, unfinishedBudgets.get(m));
       })
       .filter((l): l is string => l !== null)
       .join('\n');
@@ -621,21 +634,29 @@ function cutoffByGreedy(
   floor: number,
 ): { lo: number; predicted: number } {
   const lastPlanId = [...messages].reverse().find((m) => m.kind === 'plan')?.id;
+  const unfinishedBudgets = computeUnfinishedSubagentBudgets(messages);
   const droppable: { index: number; delta: number }[] = [];
   messages.forEach((m, index) => {
     if (m.kind !== 'tool_call' || m.toolKind === 'think' || m.toolKind === 'compact') return;
     const raw = m.content?.patch ?? m.content?.text ?? m.content?.command;
     const hasOut = typeof raw === 'string' && raw.trim().length > 0;
+    const progressCap = unfinishedBudgets.get(m);
     // 候选面必须与**渲染**逐条对齐：派发回执卡即使一个字都没有 `content.text`，只要
     // `receipt === true` 就会渲染一行「（派发回执：结果未回传）」（真实形状：
     // detached 回执卡 = { progress, receipt: true, bgTracking }）。
     // 只按「有 text」筛会漏掉它的差额 → 预测偏低（自校能兜住，但白付一次兜底）。
-    if (!hasOut && m.content?.receipt !== true) return;
+    if (
+      !hasOut &&
+      m.content?.receipt !== true &&
+      !formatUnfinishedSubagentProgress(m, progressCap !== undefined ? { maxChars: progressCap } : undefined)
+    ) {
+      return;
+    }
     if (isSubagentCard(m)) return; // 豁免项恒在，不进裁剪面（见 keepSubagentOutputs）
     // `full` 只影响 keepOutput 的缺省值与正文上限；后者被 uncapped=true 覆盖，前者此处
     // 显式给出 —— 故这条差值对 full 的取值不敏感（若将来不再成立，自校会兜住）。
-    const withOut = seedLine(m, true, lastPlanId, true, true);
-    const withoutOut = seedLine(m, true, lastPlanId, true, false);
+    const withOut = seedLine(m, true, lastPlanId, true, true, progressCap);
+    const withoutOut = seedLine(m, true, lastPlanId, true, false, progressCap);
     if (withOut === null || withoutOut === null) return;
     droppable.push({ index, delta: withOut.length - withoutOut.length });
   });

@@ -15,8 +15,20 @@ export function createAntigravitySessionRecovery(deps: {
     options?: { activateSlot?: boolean; skipSeed?: boolean },
   ) => Promise<void>;
   announce: (sessionId: string, text: string) => Promise<void>;
-  resume: (sessionId: string, text: string, attachments: string[] | undefined, effort: string | undefined) => Promise<void>;
-  resumeGoal: (sessionId: string, objective: string, attachments: string[] | undefined) => Promise<void>;
+  resume: (
+    sessionId: string,
+    text: string,
+    attachments: string[] | undefined,
+    effort: string | undefined,
+    commandId?: string,
+  ) => Promise<void>;
+  resumeGoal: (
+    sessionId: string,
+    objective: string,
+    attachments: string[] | undefined,
+    commandId?: string,
+  ) => Promise<void>;
+  onRecoveryAborted?: (sessionId: string, reason: 'error' | 'cancelled', commandId?: string) => void;
   activeSessions?: () => readonly AntigravityActiveSessionHint[];
 }): AntigravityRecovery {
   return new AntigravityRecovery({
@@ -50,6 +62,7 @@ export function createAntigravitySessionRecovery(deps: {
     ...(deps.accountPool.isLoggedOut ? { isLoggedOut: (slot) => deps.accountPool.isLoggedOut!(slot) } : {}),
     ...(deps.accountPool.isSlotUsable ? { isSlotUsable: (slot) => deps.accountPool.isSlotUsable!(slot) } : {}),
     ...(deps.accountPool.pickUsableSlot ? { pickUsableSlot: (options) => deps.accountPool.pickUsableSlot!(options) } : {}),
+    ...(deps.accountPool.pickBalancedSlot ? { pickBalancedSlot: (options) => deps.accountPool.pickBalancedSlot!(options) } : {}),
     ...(deps.accountPool.noteModelUnavailable ? { noteModelUnavailable: (slot, modelId) => deps.accountPool.noteModelUnavailable!(slot, modelId) } : {}),
     ...(deps.accountPool.isSlotModelUnavailable
       ? { isSlotModelUnavailable: (slot, modelId) => deps.accountPool.isSlotModelUnavailable!(slot, modelId) }
@@ -67,5 +80,6 @@ export function createAntigravitySessionRecovery(deps: {
     announce: deps.announce,
     resume: deps.resume,
     resumeGoal: deps.resumeGoal,
+    ...(deps.onRecoveryAborted ? { onRecoveryAborted: deps.onRecoveryAborted } : {}),
   });
 }

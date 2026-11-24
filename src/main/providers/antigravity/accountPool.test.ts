@@ -3403,4 +3403,125 @@ describe('accountPool · 三层统一切号、双快切信号、策略 C 与 Pre
     // 源槽 1 仅在首轮探测 1 次，第 3 路溢流探测槽 3 时不再重复探测源槽 1
     expect(queried5.filter((s) => s === 1)).toHaveLength(1);
   });
+
+  it('pickBalancedSlot 按活跃负载与开局租约将并发赛马/XAgent 分摊到健康多槽，并尊重冷却/低余量/熔断与空闲亲和', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    seedState(root, { version: 1, activeSlot: 1, slots: [1, 2, 3], accounts: {} });
+    const clock = { now: 10_000 };
+    let slot3Fraction = 0.15;
+    const pool = makePool(
+      root,
+      async (acc) => {
+        if (acc.slot === 3) {
+          return quota([
+            ['gemini', '5h', slot3Fraction, clock.now + 600_000],
+            ['gemini', 'weekly', 0.8, clock.now + 900_000],
+            ['thirdParty', '5h', 0.9, clock.now + 600_000],
+            ['thirdParty', 'weekly', 0.9, clock.now + 900_000],
+          ], clock.now);
+        }
+        return quota([
+          ...GEMINI_READY,
+          ['thirdParty', '5h', 1, clock.now + 600_000],
+          ['thirdParty', 'weekly', 1, clock.now + 900_000],
+        ], clock.now);
+      },
+      () => clock.now,
+    );
+    await pool.queryAll(true);
+
+    // 1) 槽 3 余量偏低（15% < 25%）排在健康满额槽 1/2 之后；前 2 路借助开局租约分摊到 1/2，第 3 路优先留在健康槽 1 而非压低余量槽 3
+    const s1 = pool.pickBalancedSlot({ sessionId: 'race-a', modelId: 'gemini-4-hydrogen', preferredSlot: 1 });
+    const s2 = pool.pickBalancedSlot({ sessionId: 'race-b', modelId: 'gemini-4-hydrogen', preferredSlot: 1 });
+    const s3 = pool.pickBalancedSlot({ sessionId: 'race-c', modelId: 'gemini-4-hydrogen', preferredSlot: 1 });
+    expect([s1, s2, s3]).toEqual([1, 2, 1]);
+
+    // 2) 当 3 个槽均健康（槽 3 恢复到 80%）且旧租约过期后，3 路并发自动铺满 [1, 2, 3]
+    clock.now += 35_000;
+    slot3Fraction = 0.8;
+    await pool.queryAccount(3, true);
+    const h1 = pool.pickBalancedSlot({ sessionId: 'race-h1', modelId: 'gemini-4-hydrogen', preferredSlot: 1 });
+    const h2 = pool.pickBalancedSlot({ sessionId: 'race-h2', modelId: 'gemini-4-hydrogen', preferredSlot: 1 });
+    const h3 = pool.pickBalancedSlot({ sessionId: 'race-h3', modelId: 'gemini-4-hydrogen', preferredSlot: 1 });
+    expect([h1, h2, h3]).toEqual([1, 2, 3]);
+
+    // 3) 过租约窗后，传入活跃会话负载：槽 1 正在跑父会话，槽 2 刚疑似限额，则新子会话落到健康的槽 3
+    clock.now += 35_000;
+    pool.noteQuotaSuspect(2, 'gemini-4-hydrogen');
+    const pickedWithSuspect = pool.pickBalancedSlot({
+      sessionId: 'xagent-1',
+      modelId: 'gemini-4-hydrogen',
+      preferredSlot: 1,
+      activeSessions: [{ sessionId: 'parent-1', slot: 1, modelId: 'gemini-4-hydrogen' }],
+    });
+    expect(pickedWithSuspect).toBe(3);
+
+    // 4) 403 受限熔断：任一槽受限时直接返回 undefined
+    pool.markRestricted(2);
+    expect(pool.pickBalancedSlot({ sessionId: 'race-d', modelId: 'gemini-4-hydrogen' })).toBeUndefined();
+  });
+
+  it('pickBalancedSlot 在空/未知 modelId 下仍按开局租约与冷却分槽、计数未知模型活跃会话，且单健康槽超软上限后溢出到低余量槽', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    seedState(root, { version: 1, activeSlot: 1, slots: [1, 2, 3], accounts: {} });
+    const clock = { now: 20_000 };
+    const pool = makePool(
+      root,
+      async (acc) => {
+        if (acc.slot === 2) {
+          return quota([
+            ['gemini', '5h', 0.2, clock.now + 600_000],
+            ['gemini', 'weekly', 0.8, clock.now + 900_000],
+            ['thirdParty', '5h', 0.9, clock.now + 600_000],
+            ['thirdParty', 'weekly', 0.9, clock.now + 900_000],
+          ], clock.now);
+        }
+        if (acc.slot === 3) {
+          return quota([
+            ['gemini', '5h', 0, clock.now + 600_000],
+            ['gemini', 'weekly', 0, clock.now + 900_000],
+            ['thirdParty', '5h', 0, clock.now + 600_000],
+            ['thirdParty', 'weekly', 0, clock.now + 900_000],
+          ], clock.now);
+        }
+        return quota([
+          ...GEMINI_READY,
+          ['thirdParty', '5h', 1, clock.now + 600_000],
+          ['thirdParty', 'weekly', 1, clock.now + 900_000],
+        ], clock.now);
+      },
+      () => clock.now,
+    );
+    await pool.queryAll(true);
+
+    // 1) 槽 3 全通道耗尽被跳过；槽 1 健康（软上限 2）+ 槽 2 低余量（20% < 25%）：
+    // 前两路先用健康槽 1，第 3 路槽 1 满软上限后自动溢出到空闲低余量槽 2（不再无限堆爆单槽）
+    const o1 = pool.pickBalancedSlot({ sessionId: 'ov-1', modelId: 'gemini-4-hydrogen', preferredSlot: 1 });
+    const o2 = pool.pickBalancedSlot({ sessionId: 'ov-2', modelId: 'gemini-4-hydrogen', preferredSlot: 1 });
+    const o3 = pool.pickBalancedSlot({ sessionId: 'ov-3', modelId: 'gemini-4-hydrogen', preferredSlot: 1 });
+    expect([o1, o2, o3]).toEqual([1, 1, 2]);
+
+    // 2) 过租约窗后：空 modelId（未知通道）依然跳过全通道耗尽的槽 3，并借助未知通道开局租约将并发分散到 [1, 2]
+    clock.now += 35_000;
+    const u1 = pool.pickBalancedSlot({ sessionId: 'unk-1', modelId: '' });
+    const u2 = pool.pickBalancedSlot({ sessionId: 'unk-2', modelId: '' });
+    expect([u1, u2]).toEqual([1, 2]);
+
+    // 3) 过租约窗后：槽 1 上有跑默认空模型（modelId:''）的活跃会话，此时已知模型 gemini-4-hydrogen 也能看见槽 1 负载并避开
+    const rootMix = makeRoot();
+    seedCredentials(rootMix, 2);
+    seedState(rootMix, { version: 1, activeSlot: 1, slots: [1, 2], accounts: {} });
+    const poolMix = makePool(rootMix, async () => quota(GEMINI_READY, clock.now), () => clock.now);
+    const picked = poolMix.pickBalancedSlot({
+      sessionId: 'child-known',
+      modelId: 'gemini-3.8-flash-low',
+      preferredSlot: 1,
+      activeSessions: [{ sessionId: 'parent-default', slot: 1, modelId: '' }],
+    });
+    expect(picked).toBe(2);
+  });
 });

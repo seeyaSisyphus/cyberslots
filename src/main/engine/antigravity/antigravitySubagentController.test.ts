@@ -223,12 +223,12 @@ describe('AntigravitySubagentController', () => {
       detail: 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).',
     };
 
-    expect(h.controller.failWorker(failure)).toBe(true);
+    expect(h.controller.failWorker(failure)).toEqual({ accepted: true, owned: true });
     expect(h.aliveKeys()).toEqual([second]);
     expect(h.settleCalls.at(-1)).toMatchObject({ key: first, expectContinuation: false });
     expect(h.cards).toHaveLength(0);
 
-    expect(h.controller.failWorker({ ...failure, childId: second })).toBe(true);
+    expect(h.controller.failWorker({ ...failure, childId: second })).toEqual({ accepted: true, owned: true });
     expect(h.aliveKeys()).toEqual([]);
     expect(h.cards.at(-1)).toMatchObject({
       forcedStatus: 'failed',
@@ -236,7 +236,7 @@ describe('AntigravitySubagentController', () => {
       extra: { background: false, receipt: false, text: failure.detail },
     });
     const settleCount = h.settleCalls.length;
-    expect(h.controller.failWorker({ ...failure, childId: second })).toBe(false);
+    expect(h.controller.failWorker({ ...failure, childId: second })).toEqual({ accepted: false, owned: false });
     expect(h.settleCalls).toHaveLength(settleCount);
   });
 
@@ -1176,5 +1176,42 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
       else process.env.USERPROFILE = prevUserProfile;
       rmSync(tempHome, { recursive: true, force: true });
     }
+  });
+
+  it('failWorker 区分本会话归属 child 与未归属 UUID，并按别名识别跨通道在跑子代理', () => {
+    const h = createHost();
+    const owned = childId(51);
+    const unknown = childId(52);
+    h.controller.dispatch(
+      { toolCallId: 'task-alias', status: 'in_progress', rawOutput: [{ conversationId: owned }] },
+      { ...brief(51), Model: 'sonnet' },
+      'in_progress',
+      'Sonnet Auditor',
+    );
+
+    // 全部在跑子代理都在 thirdParty 通道（别名 sonnet），父通道 gemini → 仅跨通道工作
+    expect(h.controller.hasOnlyDifferentChannelWork('gemini-2.5-pro')).toBe(true);
+    // 父通道同样是 thirdParty → 非仅跨通道工作
+    expect(h.controller.hasOnlyDifferentChannelWork('claude-sonnet-4-6')).toBe(false);
+    // 父模型未知 → 保守返回 false
+    expect(h.controller.hasOnlyDifferentChannelWork(undefined)).toBe(false);
+
+    // 未归属 UUID 的失败通知不得标记为 owned，防止被误当作本会话硬额度触发切号
+    const foreignRes = h.controller.failWorker({
+      childId: unknown,
+      workerName: 'foreign-auditor',
+      detail: 'RESOURCE_EXHAUSTED (code 429): Individual quota reached',
+    });
+    expect(foreignRes).toEqual({ accepted: true, owned: false });
+    expect(h.aliveKeys()).toEqual([owned]);
+
+    // 归属 child 的失败通知返回 owned=true 并带回归一化前的 childModel
+    const ownedRes = h.controller.failWorker({
+      childId: owned,
+      workerName: 'sonnet-auditor',
+      detail: 'RESOURCE_EXHAUSTED (code 429): Individual quota reached',
+    });
+    expect(ownedRes).toEqual({ accepted: true, owned: true, childModel: 'sonnet' });
+    expect(h.aliveKeys()).toEqual([]);
   });
 });

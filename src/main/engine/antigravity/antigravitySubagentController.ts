@@ -14,6 +14,7 @@
  *   · 完成通知不能先被 `background.settle` 卡死：未知 child 先缓冲，已知 child 先
  *     幂等结算 lifecycle；账本回滚/tombstone 不能吞掉真实结果正文。
  */
+import { antigravityChannelForModel } from '@shared/antigravity';
 import type { BackgroundTaskStatus, BackgroundTaskView } from '@shared/backgroundTask';
 import {
   SWARM_WORKER_PROFILE,
@@ -275,6 +276,32 @@ export class AntigravitySubagentController {
     const active = this._cardKernel?.getCard(callId);
     if (active) return buildSubagentMetaFromRecord(active);
     return this._cardKernel?.currentState.closedMeta[callId];
+  }
+
+  /** 读取该子会话已知模型（优先转录实测模型，其次派发入参显式指定的模型），供配额故障跨通道判别。 */
+  observedChildModel(childId: string): string | undefined {
+    for (const meta of this.callMeta.values()) {
+      if (!meta.transcriptIds.includes(childId)) continue;
+      return meta.model ?? subagentViewOf(meta.rawInput, {}, 'in_progress')?.model;
+    }
+    return undefined;
+  }
+
+  /** 是否所有在途子代理均已明确运行在与父会话不同的模型通道上（用于拦截无归属日志的异通道误升级）。 */
+  hasOnlyDifferentChannelWork(parentModel: string | undefined): boolean {
+    const parentChannel = parentModel ? antigravityChannelForModel(parentModel) : 'unknown';
+    if (parentChannel === 'unknown') return false;
+    if (this.hasAnyUnbound || this.swarmExtraWorking.size > 0) return false;
+    let trackedCount = 0;
+    for (const meta of this.callMeta.values()) {
+      const activeIds = meta.transcriptIds.filter((id) => this.lifecycle.hasChild(id));
+      if (activeIds.length === 0) continue;
+      trackedCount += activeIds.length;
+      const model = meta.model ?? subagentViewOf(meta.rawInput, {}, 'in_progress')?.model;
+      const ch = model ? antigravityChannelForModel(model) : 'unknown';
+      if (ch === 'unknown' || ch === parentChannel) return false;
+    }
+    return trackedCount > 0;
   }
 
   private handledKeyOf(childId: string, text?: string): string {
@@ -641,13 +668,21 @@ export class AntigravitySubagentController {
     this.settleAll('canceled');
   }
 
-  failWorker(failure: AntigravitySubagentFailure): boolean {
+  failWorker(failure: AntigravitySubagentFailure): {
+    accepted: boolean;
+    owned: boolean;
+    childModel?: string;
+  } {
     const handledKey = `worker-failure:${failure.childId}:${failure.detail}`;
-    if (this.handled.has(handledKey)) return false;
+    if (this.handled.has(handledKey)) return { accepted: false, owned: false };
     this.rememberHandled(handledKey);
     if (this.lifecycle.hasChild(failure.childId)) {
-      this.detachParkedChild(failure.childId, failure);
-      return true;
+      const childModel = this.detachParkedChild(failure.childId, failure);
+      return {
+        accepted: true,
+        owned: true,
+        ...(childModel ? { childModel } : {}),
+      };
     }
     this.host.background.settle({
       key: failure.childId,
@@ -655,7 +690,7 @@ export class AntigravitySubagentController {
       expectContinuation: false,
     });
     this.settleBgDetail(failure.childId, 'failed');
-    return true;
+    return { accepted: true, owned: false };
   }
 
   /** 账号级终态失败：全部在途卡带同一原因按失败收口，迟到完成不得复活任务。 */
@@ -1158,15 +1193,17 @@ export class AntigravitySubagentController {
     return this.swarmExtraWorking.size > 0 || this.hasActiveSwarmLifecycleCalls();
   }
 
-  private detachParkedChild(childId: string, failure?: AntigravitySubagentFailure): void {
+  private detachParkedChild(childId: string, failure?: AntigravitySubagentFailure): string | undefined {
     const detached = this.lifecycle.detachChild(childId);
-    if (!detached) return;
+    if (!detached) return undefined;
     this.buffered.delete(childId);
     const prevMeta = this.callMeta.get(detached.callId);
     const tail = splitTailSnapshot(
       this.tailer.settleChild(childId, !this.disposed && !this.host.isDisposed()),
       prevMeta,
     );
+    const resolvedChildModel =
+      tail.model ?? prevMeta?.model ?? subagentViewOf(detached.rawInput, {}, 'in_progress')?.model;
     this.host.background.settle({
       key: childId,
       title: detached.title,
@@ -1182,7 +1219,7 @@ export class AntigravitySubagentController {
           ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
         });
       }
-      return;
+      return resolvedChildModel;
     }
     this.callMeta.delete(detached.callId);
     const primaryId = detached.transcriptIds[0];
@@ -1241,6 +1278,7 @@ export class AntigravitySubagentController {
       failure ? status : undefined,
       failure ? ownerTurnId : undefined,
     );
+    return resolvedChildModel;
   }
 
   private resetTurnFlags(): void {

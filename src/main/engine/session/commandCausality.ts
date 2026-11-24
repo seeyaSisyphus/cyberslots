@@ -38,7 +38,16 @@ export function turnKeyOf(sessionId: string, epoch: number, turnId: number): str
   return `${sessionId}:${epoch}:${turnId}`;
 }
 
-const eventProducerEpoch = new WeakMap<object, number>();
+const EVENT_PRODUCER_EPOCH_MAP_SYM = Symbol.for('cyberslots.eventProducerEpochMap');
+const eventProducerEpoch: WeakMap<object, number> = (() => {
+  const g = globalThis as Record<symbol, WeakMap<object, number> | undefined>;
+  let map = g[EVENT_PRODUCER_EPOCH_MAP_SYM];
+  if (!map) {
+    map = new WeakMap<object, number>();
+    g[EVENT_PRODUCER_EPOCH_MAP_SYM] = map;
+  }
+  return map;
+})();
 
 /** Stamps the event object with the originating adapter/envelope epoch in-process without altering JSON wire shape. */
 export function markEventProducerEpoch(event: object, producerEpoch: number): void {
@@ -236,6 +245,7 @@ export class CommandCausalityTracker {
     const cmdId = this.turnToCommand.get(key);
     if (!cmdId) return undefined;
     this.turnToCommand.delete(key);
+    this.recordSettledTurn(key, cmdId);
     const entry = this.entries.get(cmdId);
     if (entry) {
       entry.status = 'dispatched';
@@ -243,7 +253,50 @@ export class CommandCausalityTracker {
       entry.epoch = undefined;
       entry.turnId = undefined;
     }
+    const steered = this.steeredOnTurn.get(key);
+    if (steered) {
+      for (const cid of steered) {
+        const steerEntry = this.entries.get(cid);
+        if (steerEntry && steerEntry.status === 'steered') {
+          steerEntry.turnKey = undefined;
+          steerEntry.epoch = undefined;
+          steerEntry.turnId = undefined;
+        }
+      }
+      this.steeredOnTurn.delete(key);
+    }
     return cmdId;
+  }
+
+  /** Reopen deferred background-pending turns (e.g. spontaneous continuation hitting account failover) back to dispatched. */
+  reopenDeferredForRetry(sessionId: string): string | undefined {
+    const list = this.deferredBySession.get(sessionId);
+    if (!list?.length) return undefined;
+    this.deferredBySession.delete(sessionId);
+    let primary: string | undefined;
+    for (const item of list) {
+      const reopened = this.reopenTurnForRetry(sessionId, item.epoch, item.turnId);
+      if (!primary && reopened) primary = reopened;
+    }
+    return primary;
+  }
+
+  /** Settle any unbound steered commands left orphaned when recovery aborts with no other live command on the session. */
+  settleUnboundSteered(sessionId: string, reason: CommandSettlementReason, error?: string): void {
+    let hasOtherLive = false;
+    const steeredIds: string[] = [];
+    for (const entry of this.entries.values()) {
+      if (entry.sessionId !== sessionId) continue;
+      if (entry.status === 'steered' && !entry.turnKey) {
+        steeredIds.push(entry.commandId);
+      } else if (entry.status === 'dispatched' || entry.status === 'bound') {
+        hasOtherLive = true;
+      }
+    }
+    if (hasOtherLive || steeredIds.length === 0) return;
+    for (const id of steeredIds) {
+      this.settleCommand(id, reason, error);
+    }
   }
 
   /** Settle any in-flight dispatched command when auto-retry exhausts without starting a new turn. */
@@ -274,12 +327,7 @@ export class CommandCausalityTracker {
     const primaryCommandId = this.turnToCommand.get(key);
     this.turnToCommand.delete(key);
     if (primaryCommandId) {
-      this.settledTurnToCommand.set(key, primaryCommandId);
-      this.settledTurnOrder.push(key);
-      while (this.settledTurnOrder.length > MAX_SETTLED_HISTORY) {
-        const oldest = this.settledTurnOrder.shift();
-        if (oldest) this.settledTurnToCommand.delete(oldest);
-      }
+      this.recordSettledTurn(key, primaryCommandId);
     }
 
     const targets = new Set<string>();
@@ -432,6 +480,15 @@ export class CommandCausalityTracker {
     this.listeners.clear();
     this.settled.clear();
     this.settledOrder.length = 0;
+  }
+
+  private recordSettledTurn(key: string, commandId: string): void {
+    this.settledTurnToCommand.set(key, commandId);
+    this.settledTurnOrder.push(key);
+    while (this.settledTurnOrder.length > MAX_SETTLED_HISTORY) {
+      const oldest = this.settledTurnOrder.shift();
+      if (oldest) this.settledTurnToCommand.delete(oldest);
+    }
   }
 
   private recordSettled(settlement: CommandSettlement): void {

@@ -140,6 +140,7 @@ export interface PromptHost {
   getMessages: (sessionId: string) => UnifiedMessage[];
   persistMetas: () => void;
   forward: (sessionId: string, event: EngineEvent) => void;
+  emitLocal?: (sessionId: string, event: EngineEvent) => void;
   touch: (meta: SessionMeta) => void;
   refreshTowerSnapshot: (sessionId: string) => Promise<unknown>;
   readonly commandCausality?: Pick<
@@ -494,8 +495,18 @@ export class SessionPromptCoordinator {
       } catch (err) {
         this.host.turnOrdering.clearDispatchOwner(sessionId, userMessageId);
         if (dispatched) {
+          const unresolvedEntry = causalCommandId ? this.host.commandCausality?.entryOf(causalCommandId) : undefined;
+          const unresolvedByTurn = causalCommandId ? unresolvedEntry !== undefined : !this.host.turnOpen.has(sessionId);
+          const msg = err instanceof Error ? err.message : String(err);
+          if (ack === 'dispatch' && unresolvedByTurn && this.host.sessions.has(sessionId)) {
+            // ack:'dispatch' 下 markDispatched 之后 adapter.prompt 抛错且未发 turn.ended 时，
+            // 补发合成 error + turn.ended 防止 turnSettle / 赛马 / XAgent 永久等待。
+            const tid = unresolvedEntry?.turnId ?? this.host.activeTurnIdForCancel(sessionId);
+            this.host.emitLocal?.(sessionId, { type: 'error', source: 'engine', turnId: tid, message: msg });
+            this.host.emitLocal?.(sessionId, { type: 'turn.ended', turnId: tid, stopReason: 'error' });
+          }
           if (causalCommandId) {
-            this.host.commandCausality?.settleCommand(causalCommandId, 'error', err instanceof Error ? err.message : String(err));
+            this.host.commandCausality?.settleCommand(causalCommandId, 'error', msg);
           }
           throw err;
         }
@@ -622,6 +633,7 @@ export class SessionPromptCoordinator {
       attachments,
       effort,
       ...(unattendedAuto ? { unattendedAuto: true } : {}),
+      ...(commandId ? { commandId } : {}),
     });
     const displayText = userMsgExtras?.displayText ?? text;
     const appendUser = (): void => {
@@ -1175,6 +1187,14 @@ export class SessionPromptCoordinator {
           ...selExtra,
           messageId,
         });
+        const epoch = s.adapterEpoch ?? 0;
+        if (messageId && !this.host.turnOrdering.dispatchOwnerFor(sessionId, epoch)) {
+          this.host.turnOrdering.setDispatchOwner(sessionId, {
+            messageId,
+            origin: 'steer',
+            epoch,
+          });
+        }
         log.info('session', 'steer accepted as turn ended; echoed immediately after turn_end', {
           sessionId,
           messageId,
@@ -1223,6 +1243,7 @@ export class SessionPromptCoordinator {
     commandId?: string,
     onAccepted?: () => void,
     extras?: { selections?: ChatSelection[]; displayText?: string },
+    skipAccountRecoveryWait = false,
   ): Promise<void> {
     const s = this.host.require(sessionId);
     if (s.meta.archived) {
@@ -1241,7 +1262,18 @@ export class SessionPromptCoordinator {
       this.untrackPendingDispatchAbort(sessionId, ctrl);
     };
     try {
-      await this.setGoalInner(s, sessionId, objective, attachments, ctrl.signal, markDispatched, userMessageId, causalCommandId, extras);
+      await this.setGoalInner(
+        s,
+        sessionId,
+        objective,
+        attachments,
+        ctrl.signal,
+        markDispatched,
+        userMessageId,
+        causalCommandId,
+        extras,
+        skipAccountRecoveryWait,
+      );
     } catch (err) {
       if (causalCommandId && (goalDispatched || !this.host.commandCausality?.entryOf(causalCommandId)?.wasQueued)) {
         this.host.commandCausality?.settleCommand(causalCommandId, 'error', err instanceof Error ? err.message : String(err));
@@ -1264,16 +1296,21 @@ export class SessionPromptCoordinator {
     userMessageId?: string,
     commandId?: string,
     extras?: { selections?: ChatSelection[]; displayText?: string },
+    skipAccountRecoveryWait = false,
   ): Promise<void> {
     throwIfAborted(signal);
-    const pendingRecovery = this.host.agyRecovery.pending(sessionId);
-    if (pendingRecovery) await this.abortable(signal, pendingRecovery);
+    if (!skipAccountRecoveryWait) {
+      const pendingRecovery = this.host.agyRecovery.pending(sessionId);
+      if (pendingRecovery) await this.abortable(signal, pendingRecovery);
+    }
     throwIfAborted(signal);
     await this.abortable(signal, this.host.ensureRuntime(s));
     throwIfAborted(signal);
     const goalable = asGoalable(s.adapter);
     if (!goalable) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Goal`, `Engine ${s.meta.engine} does not support native Goal`));
-    this.host.agyRecovery.noteGoal(sessionId, objective, attachments);
+    this.host.agyRecovery.noteGoal(sessionId, objective, attachments, {
+      ...(commandId ? { commandId } : {}),
+    });
     const displayText = extras?.displayText ?? objective;
     if (userMessageId) {
       this.host.turnOrdering.setDispatchOwner(sessionId, {

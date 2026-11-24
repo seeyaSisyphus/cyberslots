@@ -94,6 +94,8 @@ export interface EventRouterHost {
   bgTasksFor: (sessionId: string) => BackgroundTaskRegistry | undefined;
   withSessionTurnId: (sessionId: string, event: EngineEvent) => EngineEvent;
   observeAgyRecovery: (sessionId: string, event: EngineEvent) => void;
+  hasPendingAccountRecovery?: (sessionId: string) => boolean;
+  bindAccountRecoveryCommandId?: (sessionId: string, commandId: string) => void;
   trackTurnOutputDuration: (sessionId: string, event: EngineEvent) => EngineEvent;
   trackUsageCheckpoint: (sessionId: string, event: EngineEvent) => void;
   noteAdapterUse: (s: LiveSession) => void;
@@ -145,7 +147,7 @@ export interface EventRouterHost {
     CommandCausalityTracker,
     'bindTurnStarted' | 'settleByTurn' | 'reopenTurnForRetry' | 'settleDispatched'
   > &
-    Partial<Pick<CommandCausalityTracker, 'deferTurnSettlement' | 'flushDeferredSettlement'>>;
+    Partial<Pick<CommandCausalityTracker, 'deferTurnSettlement' | 'flushDeferredSettlement' | 'reopenDeferredForRetry'>>;
   readonly queueCoordinator?: Pick<
     SessionQueueCoordinator,
     | 'onTurnStarted'

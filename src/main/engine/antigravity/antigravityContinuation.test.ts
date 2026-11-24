@@ -4,6 +4,7 @@ import {
   SelfResumedQuietMonitor,
   parseAntigravitySubagentFailure,
   parseAntigravitySubagentMessage,
+  parseAntigravitySubagentQuotaFailure,
   settleAntigravitySpontaneousTurnStop,
   type SelfResumedTranscriptPeek,
 } from './antigravityContinuation';
@@ -47,6 +48,32 @@ describe('parseAntigravitySubagentFailure', () => {
     expect(parseAntigravitySubagentFailure(text.replaceAll('<SYSTEM_MESSAGE>', '').replaceAll('</SYSTEM_MESSAGE>', ''))).toBeUndefined();
     expect(parseAntigravitySubagentFailure(text.replace(' (worker)', ''))).toBeUndefined();
     expect(parseAntigravitySubagentFailure(text.replace('Swarm Worker', 'Assistant'))).toBeUndefined();
+  });
+});
+
+describe('parseAntigravitySubagentQuotaFailure', () => {
+  it('仅识别非 Swarm 原生 subagent 的确凿硬额度失败，且放过通用 429 与普通错误', () => {
+    const hardQuota = 'Individual quota reached. Please upgrade your subscription. Resets in 3h10m.';
+    const text = `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-24T05:55:35Z sender=system priority=MESSAGE_PRIORITY_HIGH content=The subagent Codebase Researcher with id "${CHILD}" encountered an error and has either stopped or failed to start execution: ${hardQuota}\n</SYSTEM_MESSAGE>`;
+    expect(parseAntigravitySubagentFailure(text)).toBeUndefined();
+    expect(parseAntigravitySubagentQuotaFailure(text)).toEqual({
+      childId: CHILD,
+      workerName: 'Codebase Researcher',
+      detail: hardQuota,
+    });
+
+    // 通用 429 瞬时限流不得误归类为硬额度
+    const generic429 = 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).';
+    expect(parseAntigravitySubagentQuotaFailure(text.replace(hardQuota, generic429))).toBeUndefined();
+    // 业务/磁盘/第三方 API quota 字样不得误归类为平台账号硬额度
+    expect(parseAntigravitySubagentQuotaFailure(text.replace(hardQuota, 'disk quota exceeded on /tmp'))).toBeUndefined();
+    expect(parseAntigravitySubagentQuotaFailure(text.replace(hardQuota, 'GitHub API usage limit exceeded'))).toBeUndefined();
+    // 正文夹带引用（非标准信封开头）、无 SYSTEM_MESSAGE 包裹、非 system 发送方均忽略
+    expect(parseAntigravitySubagentQuotaFailure(`示例说明：\n${text}`)).toBeUndefined();
+    expect(parseAntigravitySubagentFailure(`示例说明：\n<SYSTEM_MESSAGE>\n[Message] sender=system content=The subagent Swarm Worker (w) (worker) with id "${CHILD}" encountered an error and has either stopped or failed to start execution: ${hardQuota}\n</SYSTEM_MESSAGE>`)).toBeUndefined();
+    expect(parseAntigravitySubagentQuotaFailure(text.replace(hardQuota, 'socket hang up'))).toBeUndefined();
+    expect(parseAntigravitySubagentQuotaFailure(text.replaceAll('<SYSTEM_MESSAGE>', '').replaceAll('</SYSTEM_MESSAGE>', ''))).toBeUndefined();
+    expect(parseAntigravitySubagentQuotaFailure(text.replace('sender=system', `sender=${CHILD}`))).toBeUndefined();
   });
 });
 

@@ -42,6 +42,7 @@ import {
 import {
   parseAntigravitySubagentFailure,
   parseAntigravitySubagentMessage,
+  parseAntigravitySubagentQuotaFailure,
   type AntigravitySubagentFailure,
   type AntigravitySubagentMessage,
   type SelfResumedTranscriptPeek,
@@ -244,7 +245,8 @@ export function parseAntigravityTranscriptStep(line: string): AntigravityTranscr
 
   if (source === 'SYSTEM' && type === 'SYSTEM_MESSAGE') {
     const content = str(parsed.content) ?? '';
-    const subagentFailure = parseAntigravitySubagentFailure(content);
+    const subagentFailure =
+      parseAntigravitySubagentFailure(content) ?? parseAntigravitySubagentQuotaFailure(content);
     const taskCompletion = subagentFailure ? undefined : parseAntigravityTaskCompletion(content);
     const subagentMessage = taskCompletion || subagentFailure ? undefined : parseAntigravitySubagentMessage(content);
     return {
@@ -743,6 +745,7 @@ export class AntigravityTranscriptWatcher {
   private lastSubagentDispatches: AntigravitySubagentDispatchEvidence[] = [];
   private lastTurnEndTaskState: TurnEndTaskState = { startedTaskIds: [], completions: [] };
   private timer: NodeJS.Timeout | undefined;
+  private watchGen = 0;
   private projectingTurn = false;
   private consumedUnseenSteps = false;
   private openedTools = new Map<number, string>();
@@ -932,6 +935,10 @@ export class AntigravityTranscriptWatcher {
       }
     }
 
+    const dispatches = antigravitySubagentDispatchEvidence(safeSteps);
+    this.lastSubagentDispatches = dispatches;
+    this.lastTurnEndTaskState = { startedTaskIds, completions };
+    this.watchOffset = safeOffset;
     this.cb.onTurnWindowSteps?.(safeSteps);
 
     const running = new Set<string>();
@@ -943,11 +950,6 @@ export class AntigravityTranscriptWatcher {
         running.delete(ev.completionTaskId);
       }
     }
-
-    const dispatches = antigravitySubagentDispatchEvidence(safeSteps);
-    this.lastSubagentDispatches = dispatches;
-    this.lastTurnEndTaskState = { startedTaskIds, completions };
-    this.watchOffset = safeOffset;
     const usage =
       opts?.collectUsage && usageAcc.plannerCalls > 0
         ? usageFromBreakdown(usageAcc.usageTotal, { apiCalls: usageAcc.plannerCalls })
@@ -979,6 +981,7 @@ export class AntigravityTranscriptWatcher {
   }
 
   stop(): void {
+    this.watchGen += 1;
     this.stopTimer();
     this.resetTurnState();
   }
@@ -986,6 +989,7 @@ export class AntigravityTranscriptWatcher {
   /** 单步轮询（公开供单测确定性驱动）。 */
   pollOnce(now = Date.now()): void {
     if (this.cb.isBusyOnAcp()) return;
+    const pollGen = this.watchGen;
     const resolved = this.file && existsSync(this.file) ? this.file : this.resolveFile();
     if (resolved) {
       if (this.file !== resolved) {
@@ -1014,14 +1018,14 @@ export class AntigravityTranscriptWatcher {
             this.maxSeenStepIndex = prevMaxStep;
             return false;
           }
-          if (this.cb.isBusyOnAcp()) return false;
+          if (this.watchGen !== pollGen || this.cb.isBusyOnAcp()) return false;
           return true;
         },
       );
       if (consumedOffset === startOffset && startOffset !== prevOffset) {
         this.watchOffset = startOffset;
       }
-      if (this.cb.isBusyOnAcp()) return;
+      if (this.watchGen !== pollGen || this.cb.isBusyOnAcp()) return;
     }
 
     if (this.projectingTurn || this.stalledPlanner || this.cb.hasBackgroundPending() || this.cb.hasPendingExecutorFailure?.()) {

@@ -470,3 +470,16 @@ agy 1.5.12 的模型目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `O
 ### 14.6 行为口诀
 
 **「头行三列等宽标题才真居中；图标跟文字对齐看墨迹心，不看盒心」**。
+
+## 15. 2026-11-24 追加：并发赛马 / XAgent 开局按池负载分槽（`pickBalancedSlot`）
+
+**判据**：功能设计遗漏 —— 派生会话开局一律继承父会话槽位，选号只按「可用性 + 冷热偏好」，没有「当前并发负载」这一维；多路赛马角色或并发 XAgent 子代理同刻起跑会把同一个号的通道打满，随后一起撞额度、一起切号。
+
+**落地（`accountFailover.ts` / `accountChannelHealth.ts` / `accountPool.ts` / `ports.ts` / `antigravityRecovery.ts` / `sessionLifecycleOpsCoordinator.ts`）**
+
+- `pickBalancedAntigravitySlot`：任一同隔离槽 403 受限即全池返回 `undefined`；先剪枝不可用 / 登录中 / 模型失效 / 目录不支持 / 缺通道 / 冷却 / 耗尽 / 疑似 429 / Pro 门槛不满足；再按「错误态 → 超软上限（软上限：低于 25% 余量的槽为 1，其余为 2）→ 低余量 → 活跃负载 → 层级代价 → 确认健康 → 余量 → 偏好槽 / 活跃槽」排序。空或未知 `modelId` 走整槽负载 `activeSlotLoadFor`（未知模型会话保守计入），并跳过全通道耗尽 / 全通道疑似 429 的槽。
+- 30s 开局租约（`noteOpeningLease` → `recordLease`）只参与负载计数、**不改写** `preferredByChannel` 通道热槽偏好；租约按 `sessionId` 去重、按会话实际槽位与 `fromSlot` 校验有效性。
+- `sessionLifecycleOpsCoordinator`：仅 `antigravityAutoSwitch` 开启时为赛马角色与 XAgent 子代理取均衡槽；请求 `modelId` 为空时回落 `engineDefaults[engine].modelId`（避免绕过 Pro / 目录门禁）；关闭时保持「继承父会话槽位」。建会话日志补记 `antigravityAccountSlot`。
+- 通道映射（`src/shared/antigravity.ts`）补齐 `sonnet` / `opus` / `haiku` / `flash` / `flash_lite` / `hydrogen` / `neon` / `orchestrator` 等别名，跨通道隔离（`hasOnlyDifferentChannelWork`）不再因别名落 `unknown` 而失效。
+
+**验证**：`accountPool.test.ts` 新增 2 例（负载 + 租约分摊 / 空未知 `modelId` 与全通道耗尽跳过 / 单健康槽超软上限溢出到低余量槽 / 未知模型父会话负载可见 / 403 熔断）；`xagentAntigravityFailover.test.ts` 新增并发子代理避让忙碌父槽用例；`RaceManager.antigravityFailover.test.ts` 新增「开启自动切号时并发创建赛马角色按池均衡分摊、关闭时沿用活跃槽」。真实多账号并发链路**待用户实测**。

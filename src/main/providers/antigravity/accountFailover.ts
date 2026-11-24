@@ -29,6 +29,7 @@ import {
 } from './antigravityQuota';
 import type {
   AntigravityActiveSessionHint,
+  AntigravityBalancedSlotOptions,
   AntigravityFailoverContext,
   AntigravityFailoverResult,
   AntigravityPreTurnContext,
@@ -83,6 +84,10 @@ export interface AccountFailoverHost {
     channel: KnownQuotaChannel,
     context?: { sessionId?: string; activeSessions?: readonly AntigravityActiveSessionHint[] },
   ): number;
+  activeSlotLoad(
+    slot: AntigravityAccountSlotId,
+    context?: { sessionId?: string; activeSessions?: readonly AntigravityActiveSessionHint[] },
+  ): number;
   channelWindowMetrics(
     quota: AntigravityAccountQuotaView,
     channel: KnownQuotaChannel,
@@ -131,6 +136,112 @@ export function pickUsableAntigravitySlot(
       a.lacksRank - b.lacksRank ||
       a.tierPenalty - b.tierPenalty ||
       a.cooldownRank - b.cooldownRank ||
+      a.activeRank - b.activeRank ||
+      a.slot - b.slot,
+  );
+  return candidates[0]?.slot;
+}
+
+/**
+ * 并发赛马角色 / XAgent 子代理开局负载均衡选槽：
+ * - 遵守 403 受限全池熔断、冷却/耗尽/疑似 429 排除与 Pro 通道门槛；
+ * - 按当前活跃并发负载从低到高分散（先避开低余量/异常槽，再选负载最低、余量更充足的槽）；
+ * - 全部负载为 0 且额度未知时，回落 `preferredSlot` / `activeSlot`，保持单任务默认行为。
+ */
+export function pickBalancedAntigravitySlot(
+  host: AccountFailoverHost,
+  options?: AntigravityBalancedSlotOptions,
+): AntigravityAccountSlotId | undefined {
+  if (host.isDisposed()) return undefined;
+  const slots = host.managedSlots();
+  if (!slots.some((s) => s !== 1 && host.credentialIsolated(s))) return undefined;
+  for (const s of slots) {
+    if (!host.isLoggedOut(s) && host.credentialIsolated(s) && host.restricted(s)) return undefined;
+  }
+  const now = host.now();
+  const modelId = options?.modelId;
+  const channel = modelId ? antigravityChannelForModel(modelId) : 'unknown';
+  const requiresPro = modelId ? antigravityModelRequiresPro(modelId) : false;
+  const activeSlot = host.activeSlot();
+  const preferredSlot = options?.preferredSlot ?? activeSlot;
+  const activeSessions = options?.activeSessions;
+
+  const candidates: Array<{
+    slot: AntigravityAccountSlotId;
+    errorRank: number;
+    overloadedRank: number;
+    lowQuotaRank: number;
+    activeLoad: number;
+    tierPenalty: number;
+    confirmedHealthyRank: number;
+    remainingFraction: number;
+    preferredRank: number;
+    activeRank: number;
+  }> = [];
+
+  for (const slot of slots) {
+    if (!host.isSlotUsable(slot) || host.isLoggingIn(slot)) continue;
+    if (modelId && host.isModelKnownUnavailable(slot, modelId)) continue;
+    const catalogSupport = modelId
+      ? antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId)
+      : 'unknown';
+    if (catalogSupport === 'no') continue;
+    const knownQuota = host.knownQuota(slot);
+    if (channel !== 'unknown' && antigravityQuotaLacksChannel(knownQuota, channel)) continue;
+    if (requiresPro && catalogSupport !== 'yes' && quotaProvesFreeTier(knownQuota)) continue;
+    if (host.slotCooldownFor(slot, channel) > now) continue;
+    if (channel !== 'unknown') {
+      if (antigravityQuotaStatus(knownQuota, channel) === 'exhausted') continue;
+      if (host.isChannelSuspected(slot, channel)) continue;
+    } else if (knownQuota && knownQuota.windows.length > 0) {
+      const presentChannels = [...new Set(knownQuota.windows.map((w) => w.channel))];
+      const allBlocked =
+        presentChannels.length > 0 &&
+        presentChannels.every(
+          (ch) => antigravityQuotaStatus(knownQuota, ch) === 'exhausted' || host.isChannelSuspected(slot, ch),
+        );
+      if (allBlocked) continue;
+    }
+
+    const loadContext = {
+      ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+      ...(activeSessions ? { activeSessions } : {}),
+    };
+    const activeLoad =
+      channel !== 'unknown'
+        ? host.activeChannelLoad(slot, channel, loadContext)
+        : host.activeSlotLoad(slot, loadContext);
+    const metrics = channel !== 'unknown' && knownQuota ? host.channelWindowMetrics(knownQuota, channel) : undefined;
+    const lowQuota = metrics !== undefined && metrics.minFraction < FAILOVER_SOFT_CAP_LOW_QUOTA_FRACTION;
+    const softCap = lowQuota ? 1 : FAILOVER_SOFT_CAP_ACTIVE_SESSIONS;
+    const viewStatus = host.knownView(slot)?.status;
+    const confirmedHealthy =
+      channel !== 'unknown' &&
+      (host.candidateCacheFreshAvailable(slot, channel) || host.recentHealthyAt(slot, channel) !== undefined);
+    candidates.push({
+      slot,
+      errorRank: viewStatus === 'error' ? 1 : 0,
+      overloadedRank: activeLoad >= softCap ? 1 : 0,
+      lowQuotaRank: lowQuota ? 1 : 0,
+      activeLoad,
+      tierPenalty: modelId ? antigravityQuotaCandidatePenalty(knownQuota, modelId) : 0,
+      confirmedHealthyRank: confirmedHealthy ? 0 : 1,
+      remainingFraction: metrics?.minFraction ?? -1,
+      preferredRank: slot === preferredSlot ? 0 : 1,
+      activeRank: slot === activeSlot ? 0 : 1,
+    });
+  }
+
+  candidates.sort(
+    (a, b) =>
+      a.errorRank - b.errorRank ||
+      a.overloadedRank - b.overloadedRank ||
+      a.lowQuotaRank - b.lowQuotaRank ||
+      a.activeLoad - b.activeLoad ||
+      a.tierPenalty - b.tierPenalty ||
+      a.confirmedHealthyRank - b.confirmedHealthyRank ||
+      b.remainingFraction - a.remainingFraction ||
+      a.preferredRank - b.preferredRank ||
       a.activeRank - b.activeRank ||
       a.slot - b.slot,
   );

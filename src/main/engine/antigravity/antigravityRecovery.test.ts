@@ -748,4 +748,147 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
     pickPreTurnFailover.mockReturnValueOnce({ kind: 'stay' } as never);
     await expect(recovery.recoverCooledSlotBeforeTurn('s', { replayOriginal: false, skipSeed: true })).resolves.toBe(false);
   });
+
+  it('切号续跑透传 commandId、resume 内部 notePrompt 不覆写 resumed 结果、失败/取消通知 onRecoveryAborted', async () => {
+    const onRecoveryAborted = vi.fn();
+    let recoveryRef!: AntigravityRecovery;
+    const { host, recovery } = harness(
+      { kind: 'switch', slot: 2 },
+      {
+        onRecoveryAborted,
+        resume: vi.fn(async (sessionId, text, attachments, effort, commandId) => {
+          // 模拟真实 SessionManager.prompt 在 resume 内部同步 notePrompt 替换 attempt
+          recoveryRef.notePrompt(sessionId, { text, attachments, effort, commandId });
+        }),
+      },
+    );
+    recoveryRef = recovery;
+
+    recovery.notePrompt('s', { text: 'race task', effort: 'xhigh', commandId: 'cmd-race-1' });
+    recovery.observe('s', quotaError);
+    recovery.observe('s', quotaEnded);
+    const outcomePromise = recovery.pendingOutcome('s');
+    expect(outcomePromise).toBeDefined();
+    await expect(outcomePromise).resolves.toBe('resumed');
+    expect(host.resume).toHaveBeenCalledWith('s', 'race task', undefined, 'xhigh', 'cmd-race-1');
+    expect(onRecoveryAborted).not.toHaveBeenCalled();
+
+    // bindCommandId 可在 turn.ended 时补挂 commandId，且 exhausted 时回调 onRecoveryAborted(error)
+    const aborted = vi.fn();
+    const exhaustedHarness = harness({ kind: 'exhausted' }, { onRecoveryAborted: aborted });
+    exhaustedHarness.recovery.notePrompt('s-ex', { text: 'plan' });
+    exhaustedHarness.recovery.observe('s-ex', quotaError);
+    exhaustedHarness.recovery.observe('s-ex', quotaEnded);
+    exhaustedHarness.recovery.bindCommandId('s-ex', 'cmd-late');
+    await expect(exhaustedHarness.recovery.pendingOutcome('s-ex')).resolves.toBe('failed');
+    expect(aborted).toHaveBeenCalledWith('s-ex', 'error', 'cmd-late');
+
+    // 探测中 cancel 时回调 onRecoveryAborted(cancelled)
+    let resolveProbe!: (v: AntigravityFailoverResult) => void;
+    const cancelAborted = vi.fn();
+    const cancelHarness = harness(undefined, {
+      onRecoveryAborted: cancelAborted,
+      findFailover: vi.fn(() => new Promise<AntigravityFailoverResult>((r) => { resolveProbe = r; })),
+    });
+    cancelHarness.recovery.notePrompt('s-can', { text: 'plan', commandId: 'cmd-can' });
+    cancelHarness.recovery.observe('s-can', quotaError);
+    cancelHarness.recovery.observe('s-can', quotaEnded);
+    const cancelOutcome = cancelHarness.recovery.pendingOutcome('s-can');
+    await cancelHarness.recovery.cancel('s-can');
+    resolveProbe({ kind: 'switch', slot: 2 });
+    await expect(cancelOutcome).resolves.toBe('cancelled');
+    expect(cancelAborted).toHaveBeenCalledWith('s-can', 'cancelled', 'cmd-can');
+
+    // resume 内部先 notePrompt 再抛错时，outcome 必须保持 failed（绝不误判为 cancelled）且触发 onRecoveryAborted(error)
+    const resumeFailAborted = vi.fn();
+    let failRef!: AntigravityRecovery;
+    const resumeFailHarness = harness(
+      { kind: 'switch', slot: 2 },
+      {
+        onRecoveryAborted: resumeFailAborted,
+        resume: vi.fn(async (sessionId, text, attachments, effort, commandId) => {
+          failRef.notePrompt(sessionId, { text, attachments, effort, commandId });
+          throw new Error('slot 2 start failed');
+        }),
+      },
+    );
+    failRef = resumeFailHarness.recovery;
+    resumeFailHarness.recovery.notePrompt('s-rf', { text: 'plan', commandId: 'cmd-rf' });
+    resumeFailHarness.recovery.observe('s-rf', quotaError);
+    resumeFailHarness.recovery.observe('s-rf', quotaEnded);
+    await expect(resumeFailHarness.recovery.pendingOutcome('s-rf')).resolves.toBe('failed');
+    expect(resumeFailAborted).toHaveBeenCalledWith('s-rf', 'error', 'cmd-rf');
+
+    // resume 抛出 AbortError（如交接后新槽就绪前中止）：outcome 必须为 cancelled 且绝不发虚假续跑公告
+    const abortAborted = vi.fn();
+    const abortHarness = harness(
+      { kind: 'switch', slot: 2 },
+      {
+        onRecoveryAborted: abortAborted,
+        resume: vi.fn(async () => {
+          const err = new Error('aborted before start');
+          err.name = 'AbortError';
+          throw err;
+        }),
+      },
+    );
+    abortHarness.recovery.notePrompt('s-ab', { text: 'plan', commandId: 'cmd-ab' });
+    abortHarness.recovery.observe('s-ab', quotaError);
+    abortHarness.recovery.observe('s-ab', quotaEnded);
+    await expect(abortHarness.recovery.pendingOutcome('s-ab')).resolves.toBe('cancelled');
+    expect(abortHarness.host.announce).not.toHaveBeenCalled();
+    expect(abortAborted).toHaveBeenCalledWith('s-ab', 'cancelled', 'cmd-ab');
+
+    // 探测中被外部新 prompt 抢占（superseded）：仍须通知 onRecoveryAborted 清理旧 commandId
+    let resolveSuperseded!: (v: AntigravityFailoverResult) => void;
+    const supersededAborted = vi.fn();
+    const supersededHarness = harness(undefined, {
+      onRecoveryAborted: supersededAborted,
+      findFailover: vi.fn(() => new Promise<AntigravityFailoverResult>((r) => { resolveSuperseded = r; })),
+    });
+    supersededHarness.recovery.notePrompt('s-sup', { text: 'old', commandId: 'cmd-old' });
+    supersededHarness.recovery.observe('s-sup', quotaError);
+    supersededHarness.recovery.observe('s-sup', quotaEnded);
+    const supOutcome = supersededHarness.recovery.pendingOutcome('s-sup');
+    supersededHarness.recovery.notePrompt('s-sup', { text: 'new', commandId: 'cmd-new' });
+    resolveSuperseded({ kind: 'switch', slot: 2 });
+    await expect(supOutcome).resolves.toBe('cancelled');
+    expect(supersededAborted).toHaveBeenCalledWith('s-sup', 'cancelled', 'cmd-old');
+
+    // noteGoal / resumeGoal 透传 commandId
+    const goalHarness = harness({ kind: 'switch', slot: 2 });
+    goalHarness.recovery.noteGoal('s-goal', 'ship feature', undefined, { commandId: 'cmd-goal-1' });
+    goalHarness.recovery.observe('s-goal', quotaError);
+    goalHarness.recovery.observe('s-goal', quotaEnded);
+    await expect(goalHarness.recovery.pendingOutcome('s-goal')).resolves.toBe('resumed');
+    expect(goalHarness.host.resumeGoal).toHaveBeenCalledWith('s-goal', 'ship feature', undefined, 'cmd-goal-1');
+  });
+
+  it('pickBalancedSlot 透传活跃会话快照并在单账号或已释放时安全返回 undefined', async () => {
+    const activeHints = [{ sessionId: 'r1', slot: 1 as const, modelId: 'gemini-4-hydrogen' }];
+    const pickBalancedSlot = vi.fn(() => 2 as const);
+    let supported = true;
+    const { recovery } = harness(undefined, {
+      multiAccountSupported: () => supported,
+      activeSessions: () => activeHints,
+      pickBalancedSlot,
+    });
+
+    expect(
+      recovery.pickBalancedSlot({ sessionId: 'r2', modelId: 'gemini-4-hydrogen', preferredSlot: 1 }),
+    ).toBe(2);
+    expect(pickBalancedSlot).toHaveBeenCalledWith({
+      sessionId: 'r2',
+      modelId: 'gemini-4-hydrogen',
+      preferredSlot: 1,
+      activeSessions: activeHints,
+    });
+
+    supported = false;
+    expect(recovery.pickBalancedSlot({ sessionId: 'r3', modelId: 'gemini-4-hydrogen' })).toBeUndefined();
+
+    supported = true;
+    await recovery.dispose();
+    expect(recovery.pickBalancedSlot({ sessionId: 'r4', modelId: 'gemini-4-hydrogen' })).toBeUndefined();
+  });
 });

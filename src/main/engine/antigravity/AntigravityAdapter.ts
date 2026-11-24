@@ -79,13 +79,17 @@ import {
   type OpenExecuteToolSummary,
 } from './antigravityBackgroundTask';
 import {
+  AntigravityExecutorFailureArbiter,
   cancelAntigravityAdapter,
   ANTIGRAVITY_BG_PENDING_TIMEOUT_MS,
+  EXECUTOR_FAILURE_ATTRIBUTION_WAIT_MS,
   SelfResumedQuietMonitor,
   canResumeIdleTranscriptWatch,
   hasAntigravitySpontaneousStopNotice,
   isSelfResumedTurnBusy,
+  shouldEscalateAntigravitySubagentQuota,
   parseAntigravitySubagentFailure,
+  parseAntigravitySubagentQuotaFailure,
   parseAntigravitySubagentMessage,
   runAntigravityInteractionContinuation,
   settleAntigravitySpontaneousTurnStop,
@@ -105,7 +109,7 @@ import {
   type AntigravityFailureDetail,
   type AntigravityFailureLogMark,
 } from './antigravityFailure';
-import { isAntigravityAuthRequired, parseAntigravityInitialize, str } from './antigravityProtocol';
+import { antigravityDiagnostic, isAntigravityAuthRequired, parseAntigravityInitialize, str } from './antigravityProtocol';
 import type { AntigravityQuotaClassifier } from '../../providers/antigravity/ports';
 import {
   classifyAntigravityTurnError,
@@ -167,8 +171,6 @@ export const SELF_RESUMED_QUIET_MS = 30_000;
 /** 后台任务/子代理全结清后，等待 agy 将接续 PLANNER_RESPONSE 写入转录的保鲜期限（SSOT 定义于 `antigravityContinuation`）。 */
 export { ANTIGRAVITY_BG_PENDING_TIMEOUT_MS };
 
-const EXECUTOR_FAILURE_ATTRIBUTION_WAIT_MS = 1_000;
-
 type AntigravitySessionState = NewSessionResponse | (LoadSessionResponse & Partial<NewSessionResponse>);
 
 export interface AntigravityAdapterOptions {
@@ -199,6 +201,7 @@ export interface AntigravityAdapterOptions {
   workflowMaxStallMs?: number;
   subagentDispatchBindTimeoutMs?: number;
   interactionStallMs?: number;
+  executorFailureAttributionWaitMs?: number;
   replayQuietMs?: AntigravitySuppressionTiming;
   probeVersion?: (explicitPath?: string) => string | undefined;
   resolveSpawn?: (args: string[], explicitPath?: string) => AntigravitySpawnSpec;
@@ -293,10 +296,7 @@ export class AntigravityAdapter
   private turnFailureLogMark: AntigravityFailureLogMark | undefined;
   private preserveNextFailureLogMark = false;
   private backgroundFailureLatched = false;
-  private pendingExecutorFailure: AntigravityFailureDetail | undefined;
-  private pendingExecutorFailureAt = 0;
-  private pendingExecutorFailureTimer: NodeJS.Timeout | undefined;
-  private readonly workerFailureCredits = new Map<string, number>();
+  private readonly executorFailure: AntigravityExecutorFailureArbiter;
   private turnError: { message: string; code?: string; transient?: boolean; quotaExhausted?: boolean } | undefined;
   private droppedModelExpected: string | undefined;
   private readonly background: BackgroundLedger;
@@ -505,7 +505,7 @@ export class AntigravityAdapter
           void this.runInteractionContinuationPrompt();
         },
         onBackgroundTaskStarted: (taskId) => this.bgCommands.linkUnlinked(taskId),
-        hasPendingExecutorFailure: () => this.pendingExecutorFailure !== undefined,
+        hasPendingExecutorFailure: () => this.executorFailure.hasPending,
         pollExecutorFailure: () => this.pollExecutorFailure(),
         onExecutorFailure: (detail) => this.finishTranscriptFailure(detail),
       },
@@ -514,6 +514,16 @@ export class AntigravityAdapter
         ...(opts.interactionStallMs === undefined ? {} : { stallMs: opts.interactionStallMs }),
       },
     );
+    this.executorFailure = new AntigravityExecutorFailureArbiter({
+      waitMs: () => this.opts.executorFailureAttributionWaitMs ?? EXECUTOR_FAILURE_ATTRIBUTION_WAIT_MS,
+      isActive: () => !this.disposed && this.started,
+      isPostCancel: () => this.suppression.postCancel,
+      isTurnActive: () => this.turnActive,
+      hasPendingSubagentWork: () => this.subagents.hasPendingWork,
+      hasOnlyDifferentChannelWork: () => this.subagents.hasOnlyDifferentChannelWork(this.model),
+      parentModel: () => this.model,
+      onUnattributedFailure: (detail) => this.finishTranscriptFailure(detail),
+    });
     this.subagents = new AntigravitySubagentController(() => ({
       background: this.background,
       transcript: this.transcriptWatcher,
@@ -1286,6 +1296,7 @@ export class AntigravityAdapter
   }
 
   async cancel(): Promise<void> {
+    this.executorFailure.clearPending();
     await cancelAntigravityAdapter({
       turnActive: this.turnActive,
       selfResumed: this.selfResumed,
@@ -1456,8 +1467,7 @@ export class AntigravityAdapter
     this.suppression.clearPromptPrepare();
     this.suppression.cancelReplaySettlements();
     this.suppression.suppressPostCancel(this.turnId);
-    this.clearPendingExecutorFailure();
-    this.workerFailureCredits.clear();
+    this.executorFailure.resetAll();
     this.subagents.dispose();
     this.transcriptWatcher.stop();
     this.workflow.dispose();
@@ -1658,7 +1668,8 @@ export class AntigravityAdapter
   }
 
   private onUserMessage(text: string): void {
-    const subagentFailure = parseAntigravitySubagentFailure(text);
+    const subagentFailure =
+      parseAntigravitySubagentFailure(text) ?? parseAntigravitySubagentQuotaFailure(text);
     if (subagentFailure) {
       this.settleSubagentFailure(subagentFailure);
       return;
@@ -1680,30 +1691,38 @@ export class AntigravityAdapter
   }
 
   private settleSubagentFailure(failure: AntigravitySubagentFailure): void {
-    if (!this.subagents.failWorker(failure)) return;
-    if (this.pendingExecutorFailure?.detail === failure.detail) {
-      this.clearPendingExecutorFailure();
-    } else {
-      this.workerFailureCredits.delete(failure.detail);
-      this.workerFailureCredits.set(failure.detail, (this.workerFailureCredits.get(failure.detail) ?? 0) + 1);
-      while (this.workerFailureCredits.size > 32) {
-        const oldest = this.workerFailureCredits.keys().next().value;
-        if (oldest === undefined) break;
-        this.workerFailureCredits.delete(oldest);
-      }
+    const result = this.subagents.failWorker(failure);
+    if (!result.accepted) return;
+    const childModel = result.childModel;
+    const sanitizedDetail = antigravityDiagnostic(failure.detail);
+    // 仅本控制器正在追踪的子代理/Swarm Worker 坐实父会话同通道硬配额耗尽（排除通用 429、未知子代理与跨通道独立模型）→ 上浮触发父会话切号止损。
+    if (shouldEscalateAntigravitySubagentQuota({
+      owned: result.owned,
+      detail: failure.detail,
+      childModel,
+      parentModel: this.model,
+    })) {
+      this.executorFailure.clearPending();
+      log.warn('engine.antigravity', 'subagent confirmed quota exhaustion; escalating to parent failover', {
+        childId: failure.childId,
+        workerName: failure.workerName,
+        ...(childModel ? { childModel } : {}),
+        ...(this.model ? { parentModel: this.model } : {}),
+        turnActive: this.turnActive,
+      });
+      const escalate = (): void => {
+        if (this.disposed || !this.started || this.backgroundFailureLatched) return;
+        this.finishTranscriptFailure({ kind: 'quota', detail: sanitizedDetail });
+      };
+      if (this.turnActive) queueMicrotask(escalate);
+      else escalate();
+      return;
     }
+    this.executorFailure.recordWorkerFailure(failure.detail);
     log.info('engine.antigravity', 'subagent failure received', {
       childId: failure.childId,
       turnActive: this.turnActive,
     });
-  }
-
-  private consumeWorkerFailureCredit(detail: string): boolean {
-    const count = this.workerFailureCredits.get(detail) ?? 0;
-    if (count <= 0) return false;
-    if (count === 1) this.workerFailureCredits.delete(detail);
-    else this.workerFailureCredits.set(detail, count - 1);
-    return true;
   }
 
   private settleSubagentCompletion(message: AntigravitySubagentMessage, adoptOverAcp: boolean): void {
@@ -1831,6 +1850,10 @@ export class AntigravityAdapter
   }
 
   private consumeTranscriptWindowSteps(steps: readonly AntigravityTranscriptStep[]): void {
+    // 若同窗内既有空回执派发又有 subagentFailure，先完成 bindFromTranscript 以便识别归属与跨通道模型。
+    if (steps.some((step) => step.kind === 'system' && step.subagentFailure)) {
+      this.subagents.bindFromTranscript();
+    }
     for (const step of steps) {
       if (step.kind === 'system' && step.subagentFailure) {
         this.settleSubagentFailure(step.subagentFailure);
@@ -1892,31 +1915,8 @@ export class AntigravityAdapter
   }
 
   private resetFailureLogMark(): void {
-    this.workerFailureCredits.clear();
+    this.executorFailure.resetAll();
     this.turnFailureLogMark = antigravityFailureLogMark(antigravityCliLogDir(this.opts.env), this.process?.pid);
-  }
-
-  private clearPendingExecutorFailure(): void {
-    this.pendingExecutorFailure = undefined;
-    this.pendingExecutorFailureAt = 0;
-    if (this.pendingExecutorFailureTimer) clearTimeout(this.pendingExecutorFailureTimer);
-    this.pendingExecutorFailureTimer = undefined;
-  }
-
-  private armPendingExecutorFailureTimer(): void {
-    if (this.pendingExecutorFailureTimer || this.disposed) return;
-    this.pendingExecutorFailureTimer = setTimeout(() => {
-      this.pendingExecutorFailureTimer = undefined;
-      if (!this.pendingExecutorFailure || this.disposed) return;
-      if (this.subagents.hasPendingWork) {
-        this.armPendingExecutorFailureTimer();
-        return;
-      }
-      const pending = this.pendingExecutorFailure;
-      this.clearPendingExecutorFailure();
-      this.finishTranscriptFailure(pending);
-    }, EXECUTOR_FAILURE_ATTRIBUTION_WAIT_MS);
-    this.pendingExecutorFailureTimer.unref?.();
   }
 
   private pollExecutorFailure(): AntigravityFailureDetail | undefined {
@@ -1927,25 +1927,7 @@ export class AntigravityAdapter
       this.process?.pid,
     );
     this.turnFailureLogMark = polled.mark;
-    if (this.backgroundFailureLatched) return undefined;
-    const detail = polled.detail;
-    if (detail?.kind === 'quota' || detail?.kind === 'transient') {
-      if (this.consumeWorkerFailureCredit(detail.detail)) return undefined;
-      if (this.subagents.hasPendingWork || !this.pendingExecutorFailure) {
-        if (!this.pendingExecutorFailure) this.pendingExecutorFailureAt = Date.now();
-        this.pendingExecutorFailure = detail;
-        this.armPendingExecutorFailureTimer();
-        return undefined;
-      }
-    }
-    if (this.pendingExecutorFailure && this.subagents.hasPendingWork) return undefined;
-    if (this.pendingExecutorFailure && Date.now() - this.pendingExecutorFailureAt < EXECUTOR_FAILURE_ATTRIBUTION_WAIT_MS) return undefined;
-    if (this.pendingExecutorFailure) {
-      const pending = this.pendingExecutorFailure;
-      this.clearPendingExecutorFailure();
-      return pending;
-    }
-    return detail;
+    return this.executorFailure.arbitrate(polled.detail, this.backgroundFailureLatched);
   }
 
   private finishTranscriptFailure(detail: AntigravityFailureDetail): void {
@@ -1956,14 +1938,24 @@ export class AntigravityAdapter
       kind: detail.kind,
       location: detail.location,
     });
+    // 先停转录尾随器（递增 watchGen 立即跳出同批 pollOnce），防止紧随的 PLANNER_RESPONSE 抢跑 continuation 取消自动切号。
+    this.transcriptWatcher.stop();
     this.needsTranscriptCursorSync = true;
     if (!this.turnActive) {
-      this.adoptTranscriptTurn();
+      if (!this.adoptTranscriptTurn()) return;
       this.suppression.setIdleSuppressed(false);
     }
     this.backgroundFailureLatched = true;
     this.turnError = antigravityFailureError(detail);
+    const shouldCancelOldProcess = detail.kind === 'quota' || this.turnResponse !== undefined;
     this.finishTurn('error', { skipTranscriptSync: true });
+    if (detail.kind === 'quota') {
+      // 硬额度收口后抑制旧进程空闲自起帧，阻止其在 /usage 切号探测窗口内发出幽灵 continuation 打断恢复。
+      this.suppression.setIdleSuppressed(true);
+    }
+    if (shouldCancelOldProcess) {
+      void this.process?.connection.cancel({ sessionId: this.sessionId }).catch(() => undefined);
+    }
   }
 
   private async runInteractionContinuationPrompt(): Promise<void> {
@@ -2021,6 +2013,7 @@ export class AntigravityAdapter
 
   private async respawnForPermissions(): Promise<void> {
     if (this.disposed || !this.sessionId || this.respawning) return;
+    this.executorFailure.clearPending();
     this.pendingPermissionRespawn = false;
     this.needsTranscriptCursorSync = false;
     this.pendingModelSystemPromptSync = false;
@@ -2102,6 +2095,7 @@ export class AntigravityAdapter
     error?: Error;
   }): void {
     if (this.disposed || this.respawning) return;
+    this.executorFailure.clearPending();
     this.transcriptWatcher.stop();
     this.workflow.cancelAll('failed', {
       broadcast: true,

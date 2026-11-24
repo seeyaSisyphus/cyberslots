@@ -203,6 +203,7 @@ export class SessionEventRouter {
 
     const s = this.host.sessions.get(sessionId);
     const eventEpoch = adapterEpoch ?? s?.adapterEpoch ?? 0;
+    const agyObservedInHandler = Boolean(s && event.type === 'turn.ended');
     if (s) {
       if (s.adapter) this.host.noteAdapterUse(s);
       if (isEngineStreamEvent(event)) {
@@ -223,7 +224,7 @@ export class SessionEventRouter {
       }
       this.maybeNotify(s.meta, event);
     }
-    this.host.observeAgyRecovery(sessionId, event);
+    if (!agyObservedInHandler) this.host.observeAgyRecovery(sessionId, event);
     this.trackTurnText(sessionId, event);
     markEventProducerEpoch(event, eventEpoch);
     this.host.emitLocal(sessionId, event);

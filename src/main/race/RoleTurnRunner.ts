@@ -21,6 +21,14 @@ import { log } from '../log/logger';
 import { BG_DRAIN_MAX_WAIT_MS } from '../infra/turnSettle';
 import { isNotDeliveredError, RaceControlError, shouldRetryTurnError } from './raceChainError';
 
+const EVENT_PRODUCER_EPOCH_MAP_SYM = Symbol.for('cyberslots.eventProducerEpochMap');
+
+/** 读取会话路由在事件对象上标记的进程内 adapterEpoch（遵循 D4 边界，不反向值依赖 engine 层）。 */
+function readStampedEventProducerEpoch(event: object): number | undefined {
+  const map = (globalThis as Record<symbol, WeakMap<object, number> | undefined>)[EVENT_PRODUCER_EPOCH_MAP_SYM];
+  return map?.get(event);
+}
+
 export type RoleTurnAttemptState =
   | 'delivering'
   | 'running'
@@ -195,20 +203,33 @@ export class RoleTurnRunner {
       if (this.host.isTerminal(causal.raceId)) continue;
       if (this.host.currentGeneration(causal.raceId) !== causal.generation) continue;
 
-      const epoch = envelope.producerEpoch;
-      if (epoch !== undefined && epoch !== causal.adapterEpoch) {
+      const ev = envelope.event;
+      const epoch = readStampedEventProducerEpoch(ev) ?? envelope.producerEpoch;
+      if (epoch !== undefined && epoch < causal.adapterEpoch) {
         continue;
       }
 
-      const ev = envelope.event;
       const evTurnId = 'turnId' in ev && typeof ev.turnId === 'number' ? ev.turnId : undefined;
-      if (evTurnId !== undefined) {
-        if (this.host.commandIdForTurn) {
-          const ownerCmd = this.host.commandIdForTurn(causal.sessionId, evTurnId, epoch);
-          if (ownerCmd !== undefined && ownerCmd !== causal.commandId) {
-            continue;
-          }
+      const ownerCmd =
+        evTurnId !== undefined && this.host.commandIdForTurn
+          ? this.host.commandIdForTurn(causal.sessionId, evTurnId, epoch)
+          : undefined;
+      if (ownerCmd !== undefined && ownerCmd !== causal.commandId) {
+        continue;
+      }
+
+      if (epoch !== undefined && epoch > causal.adapterEpoch) {
+        // 账号切号（handover -> bumpAdapterEpoch）后新适配器世代递增：
+        // 仅在确属本命令（或新代 turn.started 未归属他命令）时推进 causal.adapterEpoch 与 turnId。
+        const canAdoptEpoch =
+          ev.type === 'turn.started' ||
+          (ownerCmd !== undefined && ownerCmd === causal.commandId);
+        if (!canAdoptEpoch) {
+          continue;
         }
+        causal.adapterEpoch = epoch;
+        causal.turnId = evTurnId;
+      } else if (evTurnId !== undefined) {
         if (ev.type === 'turn.started') {
           causal.turnId = evTurnId;
         } else if (causal.turnId !== undefined && evTurnId !== causal.turnId) {
@@ -507,6 +528,16 @@ export class RoleTurnRunner {
       );
       active.offTurnEnded = off;
 
+      log.info('race', 'role turn dispatched', {
+        raceId: g.id,
+        role,
+        sessionId,
+        engine: cfg.engine,
+        modelId: cfg.modelId || 'engine-default',
+        effort: cfg.effort || 'engine-current',
+        attemptId: causal.attemptId,
+        commandId: causal.commandId,
+      });
       try {
         this.host.prompt(sessionId, text, cfg.effort, attachments, echoMessageId, causal.commandId).catch((err) => {
           finishFailed('failed', err instanceof Error ? err : new Error(String(err)));

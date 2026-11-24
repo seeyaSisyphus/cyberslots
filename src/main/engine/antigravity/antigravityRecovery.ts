@@ -8,6 +8,7 @@ import { TURN_RETRY_TEXT } from '../turnRetry';
 import { parseAntigravityQuotaResetMs } from '../../providers/antigravity/antigravityQuota';
 import type {
   AntigravityActiveSessionHint,
+  AntigravityBalancedSlotOptions,
   AntigravityFailoverContext,
   AntigravityFailoverResult,
   AntigravityPreTurnContext,
@@ -19,6 +20,7 @@ interface Attempt {
   attachments?: string[];
   effort?: string;
   unattendedAuto?: boolean;
+  commandId?: string;
   toolSeen: boolean;
   turnId?: number;
   failedTurnId?: number;
@@ -56,6 +58,7 @@ export interface AntigravityRecoveryHost {
   isLoggedOut?: (slot: AntigravityAccountSlotId) => boolean;
   isSlotUsable?: (slot: AntigravityAccountSlotId) => boolean;
   pickUsableSlot?: (options?: { excludeSlot?: AntigravityAccountSlotId; modelId?: string }) => AntigravityAccountSlotId | undefined;
+  pickBalancedSlot?: (options?: AntigravityBalancedSlotOptions) => AntigravityAccountSlotId | undefined;
   noteModelUnavailable?: (slot: AntigravityAccountSlotId, modelId: string) => void;
   isSlotModelUnavailable?: (slot: AntigravityAccountSlotId, modelId: string) => boolean;
   slotEmail?: (slot: AntigravityAccountSlotId) => string | undefined;
@@ -70,8 +73,20 @@ export interface AntigravityRecoveryHost {
     options?: { activateSlot?: boolean; skipSeed?: boolean },
   ): Promise<void>;
   announce(sessionId: string, text: string): Promise<void>;
-  resume(sessionId: string, text: string, attachments: string[] | undefined, effort: string | undefined): Promise<void>;
-  resumeGoal(sessionId: string, objective: string, attachments: string[] | undefined): Promise<void>;
+  resume(
+    sessionId: string,
+    text: string,
+    attachments: string[] | undefined,
+    effort: string | undefined,
+    commandId?: string,
+  ): Promise<void>;
+  resumeGoal(
+    sessionId: string,
+    objective: string,
+    attachments: string[] | undefined,
+    commandId?: string,
+  ): Promise<void>;
+  onRecoveryAborted?: (sessionId: string, reason: 'error' | 'cancelled', commandId?: string) => void;
 }
 
 export class AntigravityRecovery {
@@ -88,7 +103,10 @@ export class AntigravityRecovery {
 
   constructor(private readonly host: AntigravityRecoveryHost) {}
 
-  notePrompt(sessionId: string, input: { text: string; attachments?: string[]; effort?: string; unattendedAuto?: boolean }): void {
+  notePrompt(
+    sessionId: string,
+    input: { text: string; attachments?: string[]; effort?: string; unattendedAuto?: boolean; commandId?: string },
+  ): void {
     this.attempts.set(sessionId, { ...input, toolSeen: false });
     this.lastContext.set(sessionId, {
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
@@ -97,6 +115,12 @@ export class AntigravityRecovery {
     this.failures.delete(sessionId);
     this.queuedFailures.delete(sessionId);
     this.cancelled.delete(sessionId);
+  }
+
+  /** 将正在进行的自动切号尝试绑定回原回合的因果 commandId（覆盖自起接续回合等无 notePrompt 入参场景）。 */
+  bindCommandId(sessionId: string, commandId: string): void {
+    const attempt = this.attempts.get(sessionId);
+    if (attempt && !attempt.commandId) attempt.commandId = commandId;
   }
 
   noteSteer(sessionId: string, text: string, attachments?: string[], effort?: string): void {
@@ -111,7 +135,12 @@ export class AntigravityRecovery {
     attempt.effort = effort ?? attempt.effort;
   }
 
-  noteGoal(sessionId: string, objective: string, attachments?: string[], options?: { unattendedAuto?: boolean }): void {
+  noteGoal(
+    sessionId: string,
+    objective: string,
+    attachments?: string[],
+    options?: { unattendedAuto?: boolean; commandId?: string },
+  ): void {
     const prev = this.lastContext.get(sessionId);
     this.lastContext.set(sessionId, {
       ...(prev?.effort !== undefined ? { effort: prev.effort } : {}),
@@ -123,6 +152,7 @@ export class AntigravityRecovery {
       toolSeen: false,
       goalObjective: objective,
       ...(options?.unattendedAuto ? { unattendedAuto: true } : {}),
+      ...(options?.commandId ? { commandId: options.commandId } : {}),
     });
     this.failures.delete(sessionId);
     this.queuedFailures.delete(sessionId);
@@ -152,6 +182,7 @@ export class AntigravityRecovery {
             text: TURN_RETRY_TEXT,
             ...(effort !== undefined ? { effort } : {}),
             ...(prev?.unattendedAuto ? { unattendedAuto: true } : {}),
+            ...(attempt?.commandId ? { commandId: attempt.commandId } : {}),
             toolSeen: true,
             turnId: event.turnId,
           });
@@ -334,6 +365,20 @@ export class AntigravityRecovery {
     modelId?: string;
   }): AntigravityAccountSlotId | undefined {
     return this.host.pickUsableSlot?.(options);
+  }
+
+  pickBalancedSlot(options?: {
+    sessionId?: string;
+    modelId?: string;
+    preferredSlot?: AntigravityAccountSlotId;
+  }): AntigravityAccountSlotId | undefined {
+    if (this.disposed || !this.host.pickBalancedSlot) return undefined;
+    if (this.host.multiAccountSupported && !this.host.multiAccountSupported()) return undefined;
+    const activeSessions = this.host.activeSessions?.();
+    return this.host.pickBalancedSlot({
+      ...options,
+      ...(activeSessions !== undefined ? { activeSessions } : {}),
+    });
   }
 
   autoSwitchEnabled(sessionId: string): boolean {
@@ -538,6 +583,8 @@ export class AntigravityRecovery {
     const slot = current.slot ?? 1;
     const modelId = failure.modelId || current.modelId;
     let outcome: AntigravityRecoveryOutcome = 'failed';
+    let resumeStarted = false;
+    let resumeAborted = false;
     let resolveOutcome!: (value: AntigravityRecoveryOutcome) => void;
     const outcomePromise = new Promise<AntigravityRecoveryOutcome>((resolve) => {
       resolveOutcome = resolve;
@@ -584,8 +631,21 @@ export class AntigravityRecovery {
         if (this.cancelled.has(sessionId) || this.disposed) outcome = 'cancelled';
         return;
       }
+      resumeStarted = true;
       if (attempt.goalObjective && !attempt.toolSeen) {
-        await this.host.resumeGoal(sessionId, attempt.goalObjective, attempt.attachments);
+        if (attempt.commandId !== undefined) {
+          await this.host.resumeGoal(sessionId, attempt.goalObjective, attempt.attachments, attempt.commandId);
+        } else {
+          await this.host.resumeGoal(sessionId, attempt.goalObjective, attempt.attachments);
+        }
+      } else if (attempt.commandId !== undefined) {
+        await this.host.resume(
+          sessionId,
+          attempt.toolSeen ? TURN_RETRY_TEXT : attempt.text,
+          attempt.toolSeen ? undefined : attempt.attachments,
+          attempt.effort,
+          attempt.commandId,
+        );
       } else {
         await this.host.resume(
           sessionId,
@@ -593,6 +653,10 @@ export class AntigravityRecovery {
           attempt.toolSeen ? undefined : attempt.attachments,
           attempt.effort,
         );
+      }
+      if (this.cancelled.has(sessionId) || this.disposed) {
+        outcome = 'cancelled';
+        return;
       }
       outcome = 'resumed';
       await this.host.announce(
@@ -608,22 +672,38 @@ export class AntigravityRecovery {
             ),
       );
     })().catch((error: unknown) => {
+      if (error instanceof Error && error.name === 'AbortError') {
+        resumeAborted = true;
+      }
       log.warn('engine.antigravity', 'automatic account failover failed', { sessionId, error: error instanceof Error ? error.message : String(error) });
     }).finally(() => {
       this.inFlight.delete(sessionId);
       this.inFlightOutcomes.delete(sessionId);
       const wasCancelled = this.cancelled.has(sessionId);
-      const superseded = this.attempts.get(sessionId) !== attempt;
+      const superseded = !resumeStarted && this.attempts.get(sessionId) !== attempt;
       this.cancelled.delete(sessionId);
-      if (wasCancelled || this.disposed || superseded) outcome = 'cancelled';
+      if (wasCancelled || resumeAborted || this.disposed || superseded) outcome = 'cancelled';
       const next = this.queuedFailures.get(sessionId);
       this.queuedFailures.delete(sessionId);
-      if (next && !this.disposed && !wasCancelled && this.attempts.get(sessionId) === next.attempt) {
+      if (next && !this.disposed && !wasCancelled && !resumeAborted && this.attempts.get(sessionId) === next.attempt) {
         void this.recover(sessionId, next.failure);
         outcome = this.inFlightOutcomes.has(sessionId) ? 'resumed' : 'failed';
       } else if (this.attempts.get(sessionId) === attempt) {
         this.attempts.delete(sessionId);
         this.failures.delete(sessionId);
+      } else if (resumeStarted && outcome !== 'resumed') {
+        const liveAttempt = this.attempts.get(sessionId);
+        if (liveAttempt && liveAttempt.commandId === attempt.commandId) {
+          this.attempts.delete(sessionId);
+          this.failures.delete(sessionId);
+        }
+      }
+      if (outcome !== 'resumed' && attempt.commandId && !this.inFlight.has(sessionId)) {
+        this.host.onRecoveryAborted?.(
+          sessionId,
+          outcome === 'cancelled' ? 'cancelled' : 'error',
+          attempt.commandId,
+        );
       }
       resolveOutcome(outcome);
     });

@@ -93,3 +93,37 @@
 4. **原生自起竞态**：原生 `turn.started { origin: 'continuation' }` 在 `/usage` 在途时到达，旧实现把它改绑到旧 `attempt`，旧恢复 `finally` 再删掉这条 `attempt`，于是下一个失败回合在 `recover()` 的 `!attempt` 早退处彻底丢失恢复。现由原生 continuation **取代**旧恢复：新建 attempt、清空 `queuedFailures`、`cancelProbe()` 中止旧探测；旧恢复 `finally` 判 `superseded` 记 `cancelled`，迟到返回 `switch` 也过不了 `canContinue()`，绝不 handover / resume。恢复器自己 `origin: 'user'` 的成功续跑不触发该分支。
 
 **验证**：`antigravityRecovery.test.ts` 新增「官方硬额度按回合 resolvedModel 与显式 reset 进入安全切号判断」（断言 `findFailover(1, 'claude-sonnet-5-5-high', { sessionId: 's', quotaResetMs: 4_044_000 })`）、「原生 continuation 作废旧恢复且保留新 attempt；恢复器 origin:user 续跑不误判」（旧探测 `cancelProbe`、旧 decision 返回 `switch` 也不交接、新 attempt 随后失败仍能切到槽 3 并续跑；自身续跑恰好一次 handover / resume / 公告），并把 Signal 打点用例改为「`error` 不提前打点、`turn.ended` 按实际模型打点」。定向 10 文件 / **314 例全绿**；`npm run typecheck` 四段（node / web + 全链静态守卫 / mobile / tests）全绿。按契约 417 **未跑全量**。**待用户实测**：多账号 + 官方硬额度（`Individual quota reached … Resets in …`）时，确认切号后公告里显示的是真正耗尽的模型通道，且原生自起接续不再吞掉下一次恢复。
+
+## 2026-11-24：赛马因果身份跨切号延续 + 原生子代理硬额度上浮 + 中断进度进种子 + 并发开局按池分槽
+
+**背景**：用户问「antigravity 引擎，subagent，赛马选手，如果没额度了能做自动切号吗？如果 subagent 没额度了就断了，就白跑了，赛马也是」。逐场景核查后确认三件事：XAgent 子代理本就是独立派生会话、能各自切号续跑；**赛马的自动切号续跑会永久停在「运行中」**（框架早已接通，丢的是因果身份）；**原生 Subagent / Swarm 命中硬额度被刻意吞掉**，即便父会话最终切号也丢掉子代理已跑进度；**并发派生的赛马角色 / XAgent 子代理开局全挤同一个槽**。切号门槛本身不放宽：仍是「硬错误 + `/usage` 坐实」双证据。
+
+**判据：功能设计遗漏（三处）**
+
+1. **因果身份没有跨代设计**：切号链只规划了「回合重跑」，没规划「同一个用户指令在换代后仍是同一条命令」。旧回合 `turn.ended(error)` 把 `commandId` 结掉，续跑用的新 `prompt` 拿到新 UUID，赛马 / 定时任务 / XAgent 侧的 `expectedCommandId` 过滤便把**续跑成功的那次** `turn.ended` 当外来事件丢弃 → 会话永久停在运行中（`RoleTurnRunner` 的 `getRoleLiveState` 一直停在旧代）。
+2. **原生子代理的额度失败只按「只收该卡」规划**：Worker 隔离（避免 sibling 连坐）是对的，但没有区分「确凿硬额度该让父会话止损」与「通用 429 / 瞬时」，也没有「父会话切号时把中断子代理已跑进度带过去」这一层 —— 交接种子只序列化父会话消息。
+3. **派生会话开局没有负载维度**：赛马角色与 XAgent 子代理一律继承父会话槽位，`pickUsableSlot` 只看可用性不看当前并发负载，多路并发会同时打满同一个号。
+
+**落地**
+
+1. **因果身份跨切号延续（`commandCausality` / `sessionEventHandlers` / `antigravityRecovery` / `SessionManager` / `RoleTurnRunner`）**
+   - `reopenTurnForRetry` 不再丢弃旧 `turnKey`：保留 `commandIdForTurn` 反查（`recordSettledTurn`）并同步解绑该回合的 `steeredOnTurn` 以便新世代重新绑定；新增 `reopenDeferredForRetry`（`backgroundPending` 挂起回合）与 `settleUnboundSteered`（恢复中止时结清无主 steer）。
+   - `applyTurnEndedEvent` 先落账号恢复观测、再结算因果链；仅在 `stopReason === 'error'` 且确有在途账号恢复时重开同一 `commandId`，成功续跑的 `end_turn` 不被误重开。
+   - 恢复器把 `commandId` 带进 `attempt`（`notePrompt` / `noteGoal` / `bindCommandId` 三条入口），`resume` / `resumeGoal` 透传；`prompt` 返回 `{ delivered: false }` 时抛 `AbortError` 而非静默成功，`onRecoveryAborted` 权威结清（校验重试链存在且 `entry.status === 'dispatched'`，并透传真实错误文案）。中止后不再广播「已切换到账号 N 并交接续跑」。
+   - `RoleTurnRunner` 改用**事件携带的 producer epoch** 判归属（`markEventProducerEpoch` 的进程内 WeakMap 经 `Symbol.for('cyberslots.eventProducerEpochMap')` 共享，避开 race → engine 的值依赖），不再拿 `MainEnvelopeSequencer` 的 `Date.now()` 时间戳当世代；切号 `bumpAdapterEpoch` 后同一 `commandId` 的新回合继续推进 attempt 的 `adapterEpoch` / `turnId`。
+2. **原生子代理硬额度上浮与止损（`antigravityContinuation` / `AntigravityAdapter` / `antigravityTranscriptWatch` / `antigravityTurnSuppression` / `antigravitySubagentController`）**
+   - 新增 `AntigravityExecutorFailureArbiter`（下沉到 `antigravityContinuation.ts`，`AntigravityAdapter` 分支数回到 400 预算内）：`quota` 优先级高于 `transient` 且**禁止被覆写降级**；key 统一剥掉 `RESOURCE_EXHAUSTED (code 429):` 一类 gRPC 前缀，使「日志 + 原生通知」双到达能精确抵消；`cancel` / `resetFailureLogMark` / `respawnForPermissions` / `onProcessExit` 一律清理挂起态，旧回合 timer 不会跨回合误杀。
+   - 新增 `parseAntigravitySubagentQuotaFailure`（只认 `sender=system` 的非 Swarm 原生失败、排除通用 429）与 `shouldEscalateAntigravitySubagentQuota`（要求 `owned` + 父/子模型同通道）；`failWorker` 返回 `{ accepted, owned, childModel }`，`hasOnlyDifferentChannelWork` 让「在跑子代理全在别的通道」的无归属硬额度日志不升级父会话。跨通道固定模型的 Worker 失败仍只收该卡。
+   - 升级时 `finishTranscriptFailure` 先停转录轮询（`watchGen` 让 `stop()` 立即跳出同批 `pollOnce`）、`adoptTranscriptTurn()` 失败即返回、硬额度置 `setIdleSuppressed(true)` 并向旧进程 `cancel` —— 防止旧进程紧随的 `PLANNER_RESPONSE` 起新回合、抢占取消 `/usage` 切号探测。
+   - `agent_message_chunk` 里引用 `<SYSTEM_MESSAGE>` 失败样例时，只对**已追踪 child** 生效，不再误吞正文或误触发切号。
+3. **中断子代理进度进交接种子（新增 `src/main/engine/subagentHandoverProgress.ts`，接线 `historySeed` / `sessionSwitchCoordinator`）**
+   - 对 `failed` / `canceled` / `in_progress` / `pending` / 仅派发回执的子代理卡与未完成 workflow，抽取「任务目标 + 尾部执行进展」；跨槽只读补读旧槽 `transcript_full.jsonl`（多子会话 `toolCallId` 去重、陈旧 `sessionFile` 回落重新解析）。
+   - 预算：单卡 ≤2.4k、目标 ≤500、全局 12k 按卡缩容；`historySeed` 的贪心候选面同步计入（保持「零二分兜底」自校），切号种子不再只带父会话正文。
+4. **并发开局按池负载分槽（`accountFailover` / `accountChannelHealth` / `accountPool` / `ports` / `antigravityRecovery` / `sessionLifecycleOpsCoordinator`）**
+   - `pickBalancedAntigravitySlot`：403 受限即全池熔断返回 `undefined`；冷却 / 耗尽 / 疑似 429 / 缺通道 / Pro 门槛先剪枝；再按「异常 → 超软上限 → 低余量 → 活跃负载 → 层级 → 确认健康 → 余量 → 偏好 / 活跃槽」排序。空或未知 `modelId` 走整槽负载 `activeSlotLoadFor`，并跳过**全通道**耗尽的槽。
+   - 30s 开局租约 `noteOpeningLease` 只参与负载计数，不改写通道热槽偏好（避免影响既有单会话切号汇聚语义）。
+   - `sessionLifecycleOpsCoordinator` 仅在 `antigravityAutoSwitch` 开启时为赛马角色（`raceId`）与 XAgent 子代理（`derivedKind: 'xagent'`）取均衡槽；请求 `modelId` 为空时回落引擎默认模型；关闭自动切号时维持原「继承父槽」行为。`src/shared/antigravity.ts` 的通道映射补齐 `sonnet` / `opus` / `haiku` / `flash(_lite)` / `hydrogen` / `neon` / `orchestrator` 别名，跨通道隔离不再因别名落 `unknown` 失效。
+
+**验证**：定向 **11 文件 / 277 例全绿**（`RaceManager.antigravityFailover` 9、`RoleTurnRunner` 6、`xagentAntigravityFailover` 5、`commandCausality`、`antigravityRecovery`、`antigravityContinuation`、`AntigravityAdapter.continuation` 52、`antigravitySubagentController`、`subagentHandoverProgress`、`historySeed`、`accountPool` 92）。`npm run typecheck` 四段（node / web + 全链静态守卫 / mobile / tests）与 `arch-budget-guard` / `check-deps`（race 不再对 engine 形成值依赖）/ `check-reuse` / `contract-verify` 全绿。按契约 417 **未跑全量**；**待用户实测**：① 双 Antigravity 选手赛马中途真实额度耗尽后自动切号并正常交卷；② 原生 `invoke_subagent` / Swarm 命中平台硬额度后父会话切号、新槽种子带子代理进度；③ 并发 XAgent / 赛马开局槽位分散。
+
+**行为口诀**：**「切号换的是账号不是命令：commandId 跟回合走到底；硬额度才上浮，通用 429 只收卡；子代理进度进种子，并发开局先看负载」**。

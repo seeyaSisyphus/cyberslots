@@ -45,6 +45,7 @@ import {
   serializeHandoverHistory,
 } from '../compactionHistory';
 import { prepareHandoverDocuments } from '../handoverDocuments';
+import { enrichAntigravityUnfinishedSubagentProgress } from '../subagentHandoverProgress';
 import { recoverInterruptedMessages } from '../historyRecovery';
 import {
   estimateNativeTranscriptTokens,
@@ -87,6 +88,7 @@ function isModelIdHidden(modelId: string | undefined, hiddenSlugs?: ReadonlySet<
 export interface SwitchHost {
   readonly sessions: Map<string, LiveSession>;
   readonly settings: { get: () => AppSettings };
+  readonly userDataDir?: string;
   readonly messageStore: MessageStore;
   resolveModelContextWindow: (engine: EngineId, modelId: string) => Promise<number | undefined>;
   resolveMaxEngineContextWindow?: (engine: EngineId, hiddenSlugs?: ReadonlySet<string>) => Promise<number | undefined>;
@@ -337,7 +339,9 @@ export class SessionSwitchCoordinator {
     const result = opts?.sidechat ? await this.host.applySidechatDefaults(meta) : meta;
     this.host.persistMetas();
     await this.host.saveMessages(id, history);
-    if (sourceBusy) await this.appendBusyHandoverNote(id, !!forkedWorktree);
+    // sidechat 依附源会话且隐藏 forkSeedCount 之前历史，只以「快照点」继续问答；
+    // 忙源切换公告仅用于普通 fork 对话与切引擎。
+    if (sourceBusy && !opts?.sidechat) await this.appendBusyHandoverNote(id, !!forkedWorktree);
     if (branchFallback && history.length > 0) {
       const note: UnifiedMessage = {
         kind: 'system',
@@ -702,7 +706,12 @@ export class SessionSwitchCoordinator {
       : (await resolveCompactedHistory(s.meta, this.host.getMessages(sessionId), (sid) => this.host.sessions.get(sid)?.meta)).messages;
     const scoped = opts?.replayOriginal ? dropTailUser(effective) : effective;
     const seedHistory = (await prepareHandoverDocuments(scoped, new Set())).messages;
-    const stats = serializeHandoverHistory(seedHistory, budget);
+    const enrichedHistory = await enrichAntigravityUnfinishedSubagentProgress(
+      seedHistory,
+      s.meta,
+      this.host.userDataDir,
+    );
+    const stats = serializeHandoverHistory(enrichedHistory, budget);
     const seed = stats.text;
     const existing = opts?.replayOriginal !== undefined ? undefined : s.meta.contextSeed;
     const raceHandover = !!s.meta.raceHandoverReceipt;

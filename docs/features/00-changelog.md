@@ -1,5 +1,16 @@
 # 更新记录
 
+> 🆕 **2026-11-24 追加（Antigravity 自动切号续跑收口 —— 赛马 `commandId` 跨切号延续 · 原生 Subagent / Swarm 硬额度上浮 · 中断子代理进度进交接种子 · 并发开局按池负载分槽，详见 [index.md](index.md) 同日条目与 [04-features/04-25-antigravity-failover.md](04-features/04-25-antigravity-failover.md) 2026-11-24 小节、[04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md](04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md) §15 · 契约 660）**：用户问「antigravity 引擎，subagent，赛马选手，如果没额度了能做自动切号吗？如果 subagent 没额度了就断了，就白跑了，赛马也是」。
+> - **① 判据：功能设计遗漏（三处）** —— 切号链只规划「回合重跑」，没规划「同一指令换代后仍是同一命令」（旧回合结掉 `commandId`、续跑 `prompt` 拿新 UUID → 赛马 / 定时 / XAgent 的 `expectedCommandId` 过滤丢弃续跑成功的 `turn.ended`，会话永久停在运行中）；原生子代理额度失败只规划「只收该卡」，没区分确凿硬额度 / 通用 429，交接种子也只带父会话消息；派生会话开局一律继承父槽，选号没有并发负载维度。
+> - **② 因果身份跨切号** —— `commandCausality` 保留旧 `turnKey → commandId` 反查并解绑 `steeredOnTurn`，新增 `reopenDeferredForRetry` / `settleUnboundSteered`；事件结算只在 `stopReason === 'error'` 且有在途恢复时重开同一 `commandId`；恢复器透传 `commandId`、`{ delivered: false }` 抛 `AbortError`、`onRecoveryAborted` 权威结清；`RoleTurnRunner` 按事件 producer epoch 判归属并接受切号后的世代推进。
+> - **③ 子代理硬额度上浮** —— 新增 `AntigravityExecutorFailureArbiter`（`quota` 不得被 `transient` 覆写、gRPC 前缀归一抵消、生命周期出口清理）、`parseAntigravitySubagentQuotaFailure`、`shouldEscalateAntigravitySubagentQuota`（`owned` + 同通道）；`failWorker` 返回归属与子模型，跨通道 Worker 只收该卡；升级时停转录轮询 + 抑制旧进程续跑帧 + 向旧进程 `cancel`。
+> - **④ 进度进种子** —— 新增 `src/main/engine/subagentHandoverProgress.ts`（目标 + 尾部进展 + 跨槽补读旧槽转录，12k 全局预算按卡缩容），`historySeed` / `sessionSwitchCoordinator` 在切号种子生成前注入。
+> - **⑤ 并发开局分槽** —— `pickBalancedAntigravitySlot` 按「异常 → 超软上限 → 低余量 → 活跃负载 → 层级 → 确认健康 → 余量 → 偏好」排序，空 / 未知 `modelId` 走整槽负载；30s 开局租约只计数不改热槽偏好；仅在 `antigravityAutoSwitch` 开启时为赛马角色与 XAgent 子代理分槽。
+> - **⑥ 验证** —— `typecheck` 四段 + 全链守卫全绿、定向 11 文件 **277 例全绿**、`scope:check` 通过；按契约 417 **未跑全量**；真实多账号额度耗尽链路**待用户实测**。
+> - **行为口诀**：**「切号换的是账号不是命令；硬额度才上浮，通用 429 只收卡；进度进种子，开局先看负载」**。
+>
+> 最后更新：2026-11-24（**Antigravity 自动切号续跑收口** —— 赛马 `commandId` 跨切号延续、原生子代理硬额度上浮与跨通道隔离、中断子代理进度进 `contextSeed`、并发赛马 / XAgent 开局按池负载分槽；`typecheck` 四段 + 全链守卫全绿、定向 11 文件 277 例全绿，真实多账号链路待用户实测）
+
 > 🆕 **2026-11-23 追加（双端输入框功能按钮位置自定义 —— 按「设备 × 引擎」独立档案 · 长文展开三态 · 宽度不足逐项退入加号，详见 [index.md](index.md)、[04-features/04-04-composer.md](04-features/04-04-composer.md) 置顶条目与 [04-features/04-10-settings.md](04-features/04-10-settings.md) · 契约 659）**：用户要求「哪些功能按钮放输入框、哪些放加号菜单」，并明确引擎功能项数量不同、要评估设置分类、双端同步/分开与宽度退避；随后决定长文展开也可配置、浏览器控制和电脑控制固定放加号。判据：**功能设计补齐** —— 桌面底栏只有程序写死的自动收纳，移动端只有加号 + 激活模式临时快捷图标，两端都没有用户位置偏好；功能集合随引擎能力/preset 变化，只做全局开关表会让不支持项占宽或让手机继承桌面布局。
 > - **① 共享真源（`src/shared/composerLayout.ts`）** —— 动作注册、设备默认位置、`auto` 仅限长文展开、能力过滤、设置页可用性、稀疏配置清洗与增量合并、跨设备复制、内容感知宽度求解与菜单归属；保留活跃项优先、±6px 迟滞、思考深度/上下文环两段退避和模型/发送死守。
 > - **② 桌面** —— `composerBarLayout.ts` 退化为共享求解器薄适配；`Composer.tsx` / `ComposerBars.tsx` 支持文件内联、长文三态（`menu` 档展开后也只走菜单）、唯一 `menuActions` 加号、Tower 承接与 preset 感知 Plan 门禁，活跃 Goal 只读态与编辑开关分离。

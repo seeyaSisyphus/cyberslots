@@ -32,8 +32,30 @@ export function antigravityChannelForModel(modelId: string): AntigravityQuotaMod
   const id = modelId.trim().toLowerCase().split('/').at(-1) ?? '';
   if (!id) return 'unknown';
   if (id.includes('argon') || id.includes('orchestrator-g1-pro')) return 'argon';
-  if (id.includes('claude') || id.includes('gpt-oss') || /^gpt(?:-|$)/.test(id)) return 'thirdParty';
-  if (id.startsWith('gemini-') || id.startsWith('gemma-')) return 'gemini';
+  if (
+    id.includes('claude') ||
+    id.includes('sonnet') ||
+    id.includes('opus') ||
+    id.includes('haiku') ||
+    id.includes('gpt-oss') ||
+    /^gpt(?:-|$)/.test(id)
+  ) {
+    return 'thirdParty';
+  }
+  if (
+    id.startsWith('gemini-') ||
+    id.startsWith('gemini ') ||
+    id.startsWith('gemma-') ||
+    id.startsWith('gemma ') ||
+    id === 'flash' ||
+    id === 'flash_lite' ||
+    id === 'flash-lite' ||
+    id.includes('hydrogen') ||
+    id.includes('neon') ||
+    id.includes('orchestrator')
+  ) {
+    return 'gemini';
+  }
   return 'unknown';
 }
 

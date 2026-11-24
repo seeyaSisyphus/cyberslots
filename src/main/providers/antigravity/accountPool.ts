@@ -47,6 +47,7 @@ import {
 } from './accountEnvironment';
 import {
   evaluateAntigravityFailover,
+  pickBalancedAntigravitySlot,
   pickPreTurnAntigravityFailover,
   pickSwitchSlotForCoalescedWaiter,
   pickUsableAntigravitySlot,
@@ -72,6 +73,7 @@ import {
 import { antigravityDiagnostic as diagnostic } from '../../engine/antigravity/antigravityProtocol';
 import { antigravityCliMissing, antigravityCliMissingMessage, invalidateAntigravityCliPresence } from '../../engine/antigravity/resolveAntigravity';
 import type {
+  AntigravityBalancedSlotOptions,
   AntigravityCredentialProvider,
   AntigravityCredentialSpec,
   AntigravityFailoverContext,
@@ -712,6 +714,13 @@ export class AntigravityAccountPool {
           activeSessions: context?.activeSessions,
           resolveEffectiveChannel: (s, ch) => this.effectiveAccountChannel(s, ch),
         }),
+      activeSlotLoad: (slot, context) =>
+        this.channelHealth.activeSlotLoadFor({
+          slot,
+          now: this.now(),
+          excludeSessionId: context?.sessionId,
+          activeSessions: context?.activeSessions,
+        }),
       channelWindowMetrics: (quota, channel) => channelWindowMetrics(quota, channel),
       queryAccount: (slot, force) => this.queryAccount(slot, force),
       noteModelUnavailable: (slot, modelId) => this.noteModelUnavailable(slot, modelId),
@@ -724,6 +733,15 @@ export class AntigravityAccountPool {
     modelId?: string;
   }): AntigravityAccountSlotId | undefined {
     return pickUsableAntigravitySlot(this.failoverHost(), options);
+  }
+
+  pickBalancedSlot(options?: AntigravityBalancedSlotOptions): AntigravityAccountSlotId | undefined {
+    const chosen = pickBalancedAntigravitySlot(this.failoverHost(), options);
+    if (chosen !== undefined) {
+      const channel = options?.modelId ? antigravityChannelForModel(options.modelId) : 'unknown';
+      this.channelHealth.noteOpeningLease(chosen, channel, options?.sessionId, this.now());
+    }
+    return chosen;
   }
 
   /** 账号行状态口径（`snapshot()` 专用）：CLI 缺失且无可投影读数时落 `error`，
@@ -1757,6 +1775,7 @@ export function createAntigravityRecoveryPoolPort(deps: {
     isLoggedOut: (slot) => pool().isLoggedOut(slot),
     isSlotUsable: (slot) => pool().isSlotUsable(slot),
     pickUsableSlot: (options) => pool().pickUsableSlot(options),
+    pickBalancedSlot: (options) => pool().pickBalancedSlot(options),
     noteModelUnavailable: (slot, modelId) => pool().noteModelUnavailable(slot, modelId),
     isSlotModelUnavailable: (slot, modelId) => pool().isSlotModelUnavailable(slot, modelId),
     slotEmail: (slot) => pool().slotEmail(slot),
