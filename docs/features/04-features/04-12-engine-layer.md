@@ -1,6 +1,6 @@
 # 4.12 引擎层
 
-## 引擎版本表「本机安装态」与「更新检查态」两轴分离 · latest 查询改走 `npm view` 继承私有源认证（2026-11-25，功能设计遗漏补齐，契约 676）
+## 引擎版本表「本机安装态」与「更新检查态」两轴分离 · latest 查询改走 `npm view` 继承私有源认证（2026-11-25，功能设计遗漏补齐）
 
 **背景与现场**：用户报 Windows 上 DeepSeek Harness `0.2.2-rc.5`、opencode `2.3.2`、Codex `0.171.0`、Kimi Code `2.7.2` 均已安装且 `--version` 正常，设置 → 引擎 → 引擎版本左侧**版本列已显示本机版本**，右侧状态却全是「未检测到」。主日志 `latest version lookup failed` 四条均带 `registry: <私有源>` 与 `Error: HTTP 401`；本机 npm token 亦已失效（手动 `npm view` 同样 `E401`）。
 
