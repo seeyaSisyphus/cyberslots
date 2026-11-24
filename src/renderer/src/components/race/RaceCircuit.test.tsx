@@ -96,6 +96,14 @@ describe('RaceCircuit · 「统计」终点节点', () => {
     expect(labels[5]).toContain('统计');
   });
 
+  it('节点标签强制单行不折行（避免英文 Dual/Triple planning、Cross-rebuttal 在 w-16 簇内换行）', async () => {
+    const { container } = await mount({ stage: 'building', hasRacerC: true });
+    for (const node of nodes(container)) {
+      const label = node.querySelector('span');
+      expect(label?.className).toContain('whitespace-nowrap');
+    }
+  });
+
   it('done：六节点全部打勾定格，无脉冲（终局不闪烁）', async () => {
     const { container } = await mount({ stage: 'done' });
     const circles = nodes(container).map((n) => n.firstElementChild as HTMLElement);

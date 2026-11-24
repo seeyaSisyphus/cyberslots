@@ -948,4 +948,21 @@
 
 **行为口诀**：**「同一行里的标题与胶囊先对齐行盒，再谈盒内居中 —— 胶囊高度写死 `h-5`，不要靠 `py` 撑」**。
 
+## 赛马赛程电路节点标签英文单行不折行（2026-11-25 追加，契约 667）
+
+**用户诉求**：用户附英文界面赛马赛程状态栏截图问「**英文版赛马状态栏，规划和反驳不用分行吧？**」—— 英文下首节点 `Dual planning` / `Triple planning` 与第二节点 `Cross-rebuttal` 在圆圈下方折成两行，而同排中文「双规划 / 交叉反驳」都是单行。
+
+**判据**：属**呈现层排版规范缺失（设计遗漏收口，非纯代码 bug）**。节点簇宽度固定 `w-16`（64px —— 该宽度同时决定圆圈中心 `i × S + 32px` 与修复回环弧 `LOOP_LEFT` / `LOOP_WIDTH` 的几何同源，见契约 665），而标签 `<span>` 只规划了字号 / 配色 / 状态三档，**从未规划「超 64px 的英文标签在簇内怎么摆」**：中文 2–4 字天然装得下 `64px`，英文在空格与连字符处折行，把节点行撑高、也让标签基线与圆圈中轴的观感不一致。
+
+**落地**：
+
+- **① 标签强制单行（`src/renderer/src/components/race/RaceCircuit.tsx`）** —— 节点标签 `<span>` 补 `whitespace-nowrap`（`text-[11px]` 与三档状态配色一字未动）；**不改 `w-16` 簇宽** —— 长英文按簇中心向两侧留白溢出即可，节点行前 5 格是 `flex-1`、图标簇靠左摆放，横向余量足够；末位「统计 / Stats」列最窄也仍单行。回环支线的轮次标注本就带 `whitespace-nowrap`（`mt-0.5 text-[10px]`），口径自此统一：**电路上所有文字都不折行**。
+- **② 回归锚点（`src/renderer/src/components/race/RaceCircuit.test.tsx`）** —— 新增「节点标签强制单行不折行」：遍历六个节点的标签 `<span>`，逐枚断言 `className` 含 `whitespace-nowrap`；该档被删或改成 `break-words` 即转红。
+
+**验证**：定向 `npx vitest run src/renderer/src/components/race/RaceCircuit.test.tsx` → **1 文件 / 16 例全绿**（含新增单行用例）；`npx oxlint` 对该两文件 0 warning / 0 error；`tsc` 的 node / web / mobile / tests 四段 0 错误。按契约 417 **未跑全量**。
+
+**待用户实测**：① 语言切英文（English）发起一场三选手赛马，看顶部赛程电路：`Dual planning` / `Triple planning` 与 `Cross-rebuttal` 应**单行居中**在圆圈下方，不再折成两行；② 中文界面确认「双规划 / 三规划 / 交叉反驳」与回环标注「⟲ 修复 n 轮」观感不变；③ 审计失败进入修复回环后，回环弧两端仍正对 🛠 / 🛡 图标圆心（几何未受影响）。
+
+**行为口诀**：**「定宽节点簇里的阶段标签一律 `whitespace-nowrap` —— 英文长文案向留白溢出，不要去改簇宽（那会连带推翻连线与弧线几何）」**。
+
 > [← 返回总览](../index.md)

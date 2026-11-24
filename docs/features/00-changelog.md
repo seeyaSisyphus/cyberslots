@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-25 追加（赛马赛程电路节点标签英文单行不折行 —— `whitespace-nowrap` 按簇中心单行 · 簇宽与回环弧几何不动，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的 2026-11-25 单行小节 · 契约 667）**：用户附英文界面赛马赛程状态栏截图问「**英文版赛马状态栏，规划和反驳不用分行吧？**」。
+> - **① 判据** —— **呈现层排版规范缺失（设计遗漏收口，非纯代码 bug）**：节点簇宽度固定 `w-16`（64px，同时决定圆圈中心 `i × S + 32px` 与修复回环弧 `LOOP_LEFT` / `LOOP_WIDTH`，见契约 665），标签 `<span>` 只规划了字号 / 配色 / 状态，从未规划「超 64px 的英文标签在簇内怎么摆」—— 中文 2–4 字装得下，`Dual planning` / `Triple planning` / `Cross-rebuttal` 在空格与连字符处折行。
+> - **② 标签强制单行（`src/renderer/src/components/race/RaceCircuit.tsx`）** —— 节点标签补 `whitespace-nowrap`，字号与三档状态配色不变；**不改簇宽**（那会推翻连线与弧线几何），长英文按簇中心向两侧留白溢出。回环轮次标注本就单行，电路上文字口径自此统一。
+> - **③ 回归锚点（`RaceCircuit.test.tsx`）** —— 新增「节点标签强制单行不折行」：遍历六节点标签 `<span>` 逐枚断言含 `whitespace-nowrap`。
+> - **④ 验证** —— 定向 `RaceCircuit.test.tsx` **1 文件 / 16 例全绿**；`oxlint` 0 warning / 0 error；`tsc` node / web / mobile / tests 四段 0 错误。按契约 417 **未跑全量**；英文界面观感**待用户实测**。
+> - **行为口诀**：**「定宽节点簇里的阶段标签一律 `whitespace-nowrap` —— 英文长文案向留白溢出，不要去改簇宽」**。
+>
+> 最后更新：2026-11-25（**赛马赛程电路节点标签英文单行不折行** —— 标签补 `whitespace-nowrap`、簇宽与回环弧几何不动、新增六节点单行回归锚点 · 契约 667；定向 16 例全绿，真机待用户实测）
+
 > 🆕 **2026-11-25 追加（赛马「调整角色」弹窗头行标题与角色胶囊中线对齐 —— 20px 统一行盒 · 胶囊改定高居中，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的 2026-11-25 头行小节）**：用户附桌面端「调整角色」弹窗截图问「**adjust roles 和右侧 builder 没水平对齐**」（同一行还有「整场」总控胶囊）。
 > - **① 判据** —— **呈现层对齐规范缺失（设计遗漏收口，非纯代码 bug）**：头行自 2026-10-28 视觉重构起就摆了三档字号（15px 图标 + `text-sm` 标题 + 10.5px / 11.5px 胶囊），却只规划了横向 `gap-2`，从未规划三者共用哪条行盒 —— 标题 `text-sm` 自带 20px 行盒，胶囊靠 `py-0.5` 撑高到 **21.25px**（渲染 22px）且未锁 `items-center`，行内 `items-center` 只能摆齐盒子、摆不齐盒内文字，胶囊文字因此偏上（用户截图折算错位 ≈2.5px）。
 > - **② 统一 20px 行盒（`src/renderer/src/components/race/RoleTuneDialog.tsx`）** —— 标题补 `leading-5`；「整场」与单角色两枚胶囊改 `inline-flex h-5 shrink-0 items-center rounded-full bg-bg-panel px-2 / px-2.5 … leading-4`，去掉 `py-0.5` 与 1.5 倍隐式行高；配色 / 字号 / `font-medium` / 左右 `px` 不变。

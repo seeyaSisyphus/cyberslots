@@ -3057,6 +3057,15 @@
         "src/renderer/src/components/race/LaneZoom.tsx",
         "src/renderer/src/components/race/RaceView.tsx"
       ]
+    },
+    "667": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/race/RaceCircuit.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/RaceCircuit.tsx"
+      ]
     }
   }
 }
