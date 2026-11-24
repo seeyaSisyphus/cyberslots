@@ -20,8 +20,18 @@
 import { app, BrowserWindow, ipcMain, screen } from 'electron';
 import { join } from 'node:path';
 import { IPC } from '@shared/ipc';
-import type { PetBubblePayload, PetMode, PetMood, PetTaskItem, ResolvedMode } from '@shared/types';
-import { boardSessionLane, isBackgroundRunning, selectBoardSessions } from '@shared/boardSessions';
+import type { PetBubblePayload, PetMode, PetMood, PetTaskItem, ResolvedMode, SessionMeta } from '@shared/types';
+import { boardSessionLane, selectBoardSessions } from '@shared/boardSessions';
+import {
+  NO_HOST_RACE,
+  indexRacesByHost,
+  resolveSessionActivity,
+  summarizeHostRaces,
+  type HostRaceSummary,
+  type SessionActivitySnapshot,
+} from '@shared/sessionActivity';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import type { DomainEventBus } from '../app/domainEventBus';
 import type { SettingsStore } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
 import { notificationCenter } from '../notify/NotificationCenter';
@@ -42,6 +52,21 @@ const DRAG_TICK_MS = 16;
 // 松手后吸附到工作区的最小贴边余量（防整个拖出屏幕找不回来）
 const DRAG_EDGE_MARGIN = 8;
 
+/** 萌宠只读赛马投影端口（RaceManager.viewModels 的结构子集）。 */
+export interface PetRaceSource {
+  viewModels(opts: { includeBodies: false }): readonly RaceViewModel[];
+}
+
+/** 领域事件总线的最小只读订阅面（race.updated → 立即 syncStatus）。 */
+export type PetRaceEventBus = Pick<DomainEventBus, 'on'>;
+
+interface BoardActivityRow {
+  session: SessionMeta;
+  lane: ReturnType<typeof boardSessionLane>;
+  activity: SessionActivitySnapshot;
+  hostRace: HostRaceSummary;
+}
+
 export class PetWindow {
   private win: BrowserWindow | undefined;
   // 拖动跟随状态：窗口位置 + 抓起时光标（首帧量定，兼容 devicePixelRatio）
@@ -50,6 +75,8 @@ export class PetWindow {
     | undefined;
   private dragTimer: NodeJS.Timeout | undefined;
   private sessions: SessionManager | undefined;
+  private raceSource: PetRaceSource | undefined;
+  private offRaceUpdated?: () => void;
   private lastMood: PetMood = 'idle';
   private tempMoodTimer: NodeJS.Timeout | undefined;
   private readonly bubble: PetBubbleWindow;
@@ -162,39 +189,73 @@ export class PetWindow {
     }
   }
 
+  /** 组装看板会话的共享活跃快照：赛马投影只读 `includeBodies:false`，角色会话由
+   *  `selectBoardSessions` 排除；每次调用都取最新快照（不缓存旧赛马态）。 */
+  private boardActivityRows(): BoardActivityRow[] {
+    const models = this.raceSource?.viewModels({ includeBodies: false }) ?? [];
+    const summaries = new Map<string, HostRaceSummary>();
+    for (const [hostId, list] of indexRacesByHost(models)) {
+      summaries.set(hostId, summarizeHostRaces(list));
+    }
+    return selectBoardSessions(this.sessions?.list() ?? []).map((session) => {
+      const hostRace = summaries.get(session.id) ?? NO_HOST_RACE;
+      const activity = resolveSessionActivity({
+        status: session.status,
+        dispatching: this.sessions?.isDispatching(session.id),
+        bg: this.sessions?.backgroundCountsFor(session.id),
+        backgroundTasks: this.sessions?.backgroundTasksSnapshot(session.id)?.tasks,
+        interrupted: Boolean(session.interrupted),
+        hostRace,
+      });
+      return {
+        session,
+        lane: boardSessionLane(session, activity.inFlight, activity.bgRunning),
+        activity,
+        hostRace,
+      };
+    });
+  }
+
+  /** 单会话任务类别：awaiting > error > working（与既有仲裁同序）。
+   *  仅赛马宿主也纳入：running → working、awaiting → awaiting、interrupted → error。 */
+  private boardTaskKind(row: BoardActivityRow): PetTaskItem['kind'] | null {
+    const { session, lane, activity } = row;
+    if (
+      (lane === 'inbox' && session.status === 'awaiting') ||
+      (activity.displayPhase === 'awaiting' && activity.source === 'race')
+    ) {
+      return 'awaiting';
+    }
+    if (lane === 'inbox' || lane === 'interrupted' || activity.isInterrupted) return 'error';
+    if (lane === 'running' || activity.isRunning) return 'working';
+    return null;
+  }
+
   private getActiveTasks(): PetTaskItem[] {
-    const list = selectBoardSessions(this.sessions?.list() ?? []);
     const tasks: PetTaskItem[] = [];
 
-    for (const s of list) {
-      const lane = boardSessionLane(
-        s,
-        this.sessions?.isDispatching(s.id),
-        isBackgroundRunning(
-          s.status,
-          this.sessions?.backgroundCountsFor(s.id),
-          false,
-          this.sessions?.backgroundTasksSnapshot(s.id)?.tasks,
-        ),
-      );
-      if (lane === null || lane === 'done') continue;
-      if (lane === 'inbox' && s.status === 'awaiting') {
+    for (const row of this.boardActivityRows()) {
+      const kind = this.boardTaskKind(row);
+      if (!kind) continue;
+      const s = row.session;
+      if (kind === 'awaiting') {
         tasks.push({
           id: s.id,
           title: s.title || L('等待你的审批', 'Awaiting your approval'),
           kind: 'awaiting',
           body: L('有权限或方案待确认 · 点击快速处理', 'Permission or plan needs confirmation · tap to handle'),
         });
-      } else if (lane === 'inbox' || lane === 'interrupted') {
+      } else if (kind === 'error') {
         tasks.push({
           id: s.id,
           title: s.title || L('任务遇到异常中断', 'Task interrupted'),
           kind: 'error',
-          body: s.interrupted
-            ? L('任务已被手动打断', 'Task was interrupted manually')
-            : L('发生执行报错或阻断 · 点击排查问题', 'Execution error or blockage · tap to inspect'),
+          body:
+            s.interrupted || row.hostRace.hasInterrupted
+              ? L('任务已被手动打断', 'Task was interrupted manually')
+              : L('发生执行报错或阻断 · 点击排查问题', 'Execution error or blockage · tap to inspect'),
         });
-      } else if (lane === 'running') {
+      } else {
         const live = this.sessions?.getLiveSnippet(s.id);
         tasks.push({
           id: s.id,
@@ -263,6 +324,15 @@ export class PetWindow {
     this.syncStatus();
   }
 
+  /** 绑定赛马只读投影与 race.updated 事件：每次状态收集都取最新 viewModels，
+   *  事件到达即 syncStatus。重复绑定先退旧 listener（destroy 成对退订）。 */
+  bindRaces(raceSource: PetRaceSource, domainBus: PetRaceEventBus): void {
+    this.raceSource = raceSource;
+    this.offRaceUpdated?.();
+    this.offRaceUpdated = domainBus.on('race.updated', () => this.syncStatus());
+    this.syncStatus();
+  }
+
   private handleLiveActivity(sessionId: string, snippet: string): void {
     if (!this.win || this.win.isDestroyed() || !this.win.isVisible()) return;
     if (this.bubble.isHoverActive() || this.bubble.isNotificationActive()) {
@@ -275,26 +345,16 @@ export class PetWindow {
     // 如果处于临时庆祝/报错等心境期，先不打断动画
     if (this.tempMoodTimer) return;
 
-    const list = selectBoardSessions(this.sessions.list());
     let nextMood: PetMood = 'idle';
-    for (const s of list) {
-      const lane = boardSessionLane(
-        s,
-        this.sessions.isDispatching(s.id),
-        isBackgroundRunning(
-          s.status,
-          this.sessions.backgroundCountsFor(s.id),
-          false,
-          this.sessions.backgroundTasksSnapshot(s.id)?.tasks,
-        ),
-      );
-      if (lane === 'inbox' && s.status === 'awaiting') {
+    for (const row of this.boardActivityRows()) {
+      const kind = this.boardTaskKind(row);
+      if (kind === 'awaiting') {
         nextMood = 'awaiting';
         break;
       }
-      if (lane === 'running') {
+      if (kind === 'working') {
         nextMood = 'running';
-      } else if ((lane === 'inbox' || lane === 'interrupted') && nextMood === 'idle') {
+      } else if (kind === 'error' && nextMood === 'idle') {
         nextMood = 'error';
       }
     }
@@ -474,6 +534,8 @@ export class PetWindow {
     this.bubble.destroy();
     this.offNotification?.();
     this.offLiveActivity?.();
+    this.offRaceUpdated?.();
+    this.offRaceUpdated = undefined;
     this.offDeviceOverload?.();
     this.offDeviceNormal?.();
     if (this.tempMoodTimer) {

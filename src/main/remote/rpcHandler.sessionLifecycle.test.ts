@@ -19,7 +19,9 @@ vi.mock('../log/logger', () => ({
 }));
 
 import type { SessionMeta } from '@shared/types';
+import type { RaceViewModel } from '@shared/raceViewModel';
 import type { ApplicationServices } from '../composition/application';
+import { activityRace } from '../../../test/sessionActivityHookFixture';
 import { RpcHandler, type RpcCtx } from './rpcHandler';
 
 const ctx: RpcCtx = { connId: 'c1', deviceId: 'd1' };
@@ -45,8 +47,10 @@ function meta(partial: Partial<SessionMeta> = {}): SessionMeta {
 
 function harness(opts: {
   sessions?: SessionMeta[];
-  raceActive?: boolean;
+  raceModels?: RaceViewModel[];
   dispatching?: boolean;
+  undoing?: boolean;
+  compacting?: boolean;
   deleteError?: Error;
 } = {}) {
   const lifecycle = {
@@ -59,11 +63,12 @@ function harness(opts: {
   const sessions = {
     list: () => opts.sessions ?? [meta()],
     isDispatching: () => opts.dispatching ?? false,
-    isUndoing: () => false,
+    isUndoing: () => opts.undoing ?? false,
     // 这些是 fallback 路径（或旧实现）会直接调用的方法：注入生效时不得被触碰。
     setArchived: vi.fn(),
     delete: vi.fn(async () => undefined),
   };
+  const viewModels = vi.fn(() => opts.raceModels ?? []);
   const rpc = new RpcHandler({
     settings: { get: () => ({ language: 'zh' }) },
     sessions,
@@ -73,11 +78,23 @@ function harness(opts: {
     tracker: {},
     service: { push: vi.fn() },
     webPush: {},
-    race: opts.raceActive ? { list: () => [{ parentSessionId: 's1', stage: 'racing', interrupted: false }] } : undefined,
+    race: opts.raceModels ? { viewModels } : undefined,
     application,
   } as never);
-  return { rpc, lifecycle, sessions };
+  if (opts.compacting) {
+    (rpc as unknown as { compactingSessions: Set<string> }).compactingSessions.add('s1');
+  }
+  return { rpc, lifecycle, sessions, viewModels };
 }
+
+const raceOf = (
+  phase: 'running' | 'awaiting' | 'interrupted',
+): RaceViewModel =>
+  phase === 'awaiting'
+    ? activityRace({ id: 'r1', host: 's1', stage: 'judging', awaitingDecision: true, updatedAt: 100 })
+    : phase === 'interrupted'
+      ? activityRace({ id: 'r1', host: 's1', stage: 'building', interrupted: true, updatedAt: 100 })
+      : activityRace({ id: 'r1', host: 's1', stage: 'building', updatedAt: 100 });
 
 describe('session.delete — 远程守卫保持', () => {
   it('未归档会话 → 4004，且不触碰级联服务', async () => {
@@ -117,7 +134,7 @@ describe('session.setArchived — 远程守卫保持', () => {
     expect(lifecycle.archive).not.toHaveBeenCalled();
   });
 
-  it('执行中 / 发送在途 / 赛马进行中 → 4009', async () => {
+  it('执行中 / 发送在途 / 赛马进行中 → 4009（raceActive 来自 viewModels）', async () => {
     const running = harness({ sessions: [meta({ status: 'running' })] });
     await expect(running.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).rejects.toMatchObject({ code: 4009 });
     expect(running.lifecycle.archive).not.toHaveBeenCalled();
@@ -125,9 +142,33 @@ describe('session.setArchived — 远程守卫保持', () => {
     const dispatching = harness({ dispatching: true });
     await expect(dispatching.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).rejects.toMatchObject({ code: 4009 });
 
-    const raceActive = harness({ raceActive: true });
+    const raceActive = harness({ raceModels: [raceOf('running')] });
     await expect(raceActive.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).rejects.toMatchObject({ code: 4009 });
     expect(raceActive.lifecycle.archive).not.toHaveBeenCalled();
+    // 只读投影不下发角色正文（includeBodies:false）。
+    expect(raceActive.viewModels).toHaveBeenCalledWith({ includeBodies: false });
+  });
+
+  it('undoing / compacting / 赛马 awaitingDecision 拦截；赛马 interrupted 不拦', async () => {
+    const undoing = harness({ undoing: true });
+    await expect(undoing.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).rejects.toMatchObject({ code: 4009 });
+
+    const compacting = harness({ compacting: true });
+    await expect(compacting.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).rejects.toMatchObject({ code: 4009 });
+
+    const raceAwaiting = harness({ raceModels: [raceOf('awaiting')] });
+    await expect(raceAwaiting.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).rejects.toMatchObject({ code: 4009 });
+
+    // 被打断的赛马可归档（不影响「还原/继续」入口）。
+    const raceInterrupted = harness({ raceModels: [raceOf('interrupted')] });
+    await expect(raceInterrupted.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).resolves.toEqual({});
+    expect(raceInterrupted.lifecycle.archive.mock.calls).toEqual([['s1', true]]);
+  });
+
+  it('锁定守卫 4011 先于忙碌判定（同时有在跑赛马仍是 4011）', async () => {
+    const locked = harness({ sessions: [meta({ locked: true })], raceModels: [raceOf('running')] });
+    await expect(locked.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).rejects.toMatchObject({ code: 4011 });
+    expect(locked.lifecycle.archive).not.toHaveBeenCalled();
   });
 
   it('归档成功走注入的服务（会话→定时任务→通知的级联不在 RPC 内重写）', async () => {

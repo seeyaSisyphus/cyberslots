@@ -9,7 +9,7 @@ import { app } from 'electron';
 import { type AppSettings, type SessionMeta, type SubagentApplyStatus } from '@shared/types';
 import { hiddenModelsChanged, isRemoteEventVisible, type EngineInfo, type PublicSettings, type RemoteCronTask, type SessionDigest, type RemoteEngineSettingsCatalog } from '@shared/remote';
 import { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, PI_CATALOG_BUDGET_MS, getEngineSettingsCatalog, invalidateEngineSettingsCatalog, listAvailableEngines } from '../engine/engineCatalogFacade';
-import { isRaceActive } from '@shared/race';
+import { isSessionArchiveBlocked, indexRacesByHost, summarizeHostRaces } from '@shared/sessionActivity';
 import { log } from '../log/logger';
 import { createDomainEventBus, type DomainEventBus } from '../app/domainEventBus';
 import { createApplicationServices, type ApplicationServices } from '../composition/application';
@@ -211,18 +211,17 @@ export class RpcHandler {
     if (!meta) throw new RemoteError(4004, 'session not found');
     if (archived) {
       if (meta.locked) throw new RemoteError(4011, 'locked');
-      const raceActive =
-        this.deps.race?.list().some((g) => g.parentSessionId === meta.id && isRaceActive(g)) ?? false;
-      if (
-        meta.status === 'starting' ||
-        meta.status === 'running' ||
-        meta.status === 'awaiting' ||
-        sessions.isDispatching(meta.id) ||
-        sessions.isUndoing(meta.id) ||
-        raceActive
-      ) {
-        throw new RemoteError(4009, 'busy');
-      }
+      const raceActive = this.deps.race
+        ? summarizeHostRaces(indexRacesByHost(this.deps.race.viewModels({ includeBodies: false })).get(meta.id)).active
+        : false;
+      const blocked = isSessionArchiveBlocked({
+        status: meta.status,
+        dispatching: sessions.isDispatching(meta.id),
+        undoing: sessions.isUndoing(meta.id),
+        compacting: this.compactingSessions.has(meta.id),
+        raceActive,
+      });
+      if (blocked) throw new RemoteError(4009, 'busy');
     }
     this.applications().sessionLifecycle.archive(meta.id, archived);
     log.info(SCOPE, archived ? 'session archived via remote' : 'session unarchived via remote', { sessionId: meta.id });
