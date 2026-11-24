@@ -52,7 +52,7 @@ describe('HomeFilterSheet 排序与筛选弹层', () => {
       onClose: vi.fn(),
       groupByProject: true,
       onGroupByProjectChange: vi.fn(),
-      sortKey: 'updatedAt',
+      sortKey: 'status',
       onSortKeyChange: vi.fn(),
       pendingOnly: false,
       onPendingOnlyChange: vi.fn(),
@@ -83,6 +83,9 @@ describe('HomeFilterSheet 排序与筛选弹层', () => {
 
     const viewProjectBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('按项目'))!;
     const sortGroup = host.querySelector('[role="radiogroup"]')!;
+    const sortRadios = [...sortGroup.querySelectorAll<HTMLButtonElement>('button[role="radio"]')];
+    expect(sortRadios.map((b) => b.textContent?.trim())).toEqual(['进行中优先', '更新时间', '创建时间']);
+    expect(sortRadios[0]!.getAttribute('aria-checked')).toBe('true');
     const switches = [...host.querySelectorAll<HTMLButtonElement>('button[role="switch"]')];
     expect(switches).toHaveLength(2);
     expect(switches[0]!.textContent).toContain('仅看待合流');
@@ -147,6 +150,8 @@ describe('HomeFilterSheet 排序与筛选弹层', () => {
     expect(host.textContent).toContain('Flat');
     expect(host.textContent).toContain('Sort');
     expect(host.textContent).toContain('Filter');
+    const enRadios = [...host.querySelectorAll<HTMLButtonElement>('button[role="radio"]')];
+    expect(enRadios.map((b) => b.textContent?.trim())).toEqual(['Running First', 'Updated', 'Created']);
     expect(host.textContent).not.toContain('Reset');
     expect(host.textContent).not.toMatch(/[\u4e00-\u9fff]/);
 
@@ -217,19 +222,23 @@ describe('HomeFilterSheet 排序与筛选弹层', () => {
     const filterBtn = host.querySelector<HTMLButtonElement>('button[aria-label="排序与视图"]')!;
     await click(filterBtn);
 
-    // 默认态不渲染「重置」
+    // 默认态不渲染「重置」，且默认选中「进行中优先」
     expect([...host.querySelectorAll('button')].find((b) => b.textContent === '重置')).toBeUndefined();
+    const statusRadio = [...host.querySelectorAll<HTMLButtonElement>('button[role="radio"]')].find((b) =>
+      b.textContent?.includes('进行中优先'),
+    );
+    expect(statusRadio?.getAttribute('aria-checked')).toBe('true');
 
-    // 依次拨动四项：关闭隐藏空组 → 开启仅看待合流 → 切换排序为未读优先 → 切换视图为平铺
+    // 依次拨动四项：关闭隐藏空组 → 开启仅看待合流 → 切换排序为创建时间 → 切换视图为平铺
     const switches = (): HTMLButtonElement[] => [...host.querySelectorAll<HTMLButtonElement>('button[role="switch"]')];
     await click(switches()[1]); // 隐藏空组 → false
     await click(switches()[0]); // 仅看待合流 → true
-    await click([...host.querySelectorAll('button[role="radio"]')].find((b) => b.textContent?.includes('未读优先')));
+    await click([...host.querySelectorAll('button[role="radio"]')].find((b) => b.textContent?.includes('创建时间')));
     await click([...host.querySelectorAll('button')].find((b) => b.textContent?.includes('平铺')));
 
     expect(useRemoteStore.getState().pendingMergeOnly).toBe(true);
     expect(localStorage.getItem('cs.mobile.home.groupByProject')).toBe('0');
-    expect(localStorage.getItem('cs.mobile.home.sort')).toBe('unread');
+    expect(localStorage.getItem('cs.mobile.home.sort')).toBe('created');
     expect(localStorage.getItem('cs.mobile.home.hideEmptyGroups')).toBe('0');
 
     const resetBtn = [...host.querySelectorAll('button')].find((b) => b.textContent === '重置');
@@ -239,8 +248,53 @@ describe('HomeFilterSheet 排序与筛选弹层', () => {
     // 四项全部回到默认，且顶栏「重置」随之收起
     expect(useRemoteStore.getState().pendingMergeOnly).toBe(false);
     expect(localStorage.getItem('cs.mobile.home.groupByProject')).toBe('1');
-    expect(localStorage.getItem('cs.mobile.home.sort')).toBe('updatedAt');
+    expect(localStorage.getItem('cs.mobile.home.sort')).toBe('status');
     expect(localStorage.getItem('cs.mobile.home.hideEmptyGroups')).toBe('1');
     expect([...host.querySelectorAll('button')].find((b) => b.textContent === '重置')).toBeUndefined();
+  });
+
+  it('历史 localStorage 遗留旧排序键（updatedAt / unread / title / updatedAtAsc）自动回落为默认「进行中优先」', async () => {
+    clearCreateCacheForTest();
+    useRemoteStore.setState({
+      sessions: [],
+      archivedSessions: [],
+      approvals: [],
+      crons: [],
+      races: [],
+      dispatching: {},
+      settings: {
+        themeMode: 'dark',
+        language: 'zh',
+        closeBehavior: 'tray',
+        defaultPermissionMode: 'default',
+        defaultPlanMode: false,
+        engineOrder: ['kimi'],
+        workspaces: [],
+        notifications: { taskComplete: true, question: true, error: true },
+        vision: { enabled: false },
+        browserUse: { enabled: false, mode: 'auto' },
+        computerUse: false,
+        computerUseMode: 'foreground',
+        engineTurnTimeoutMin: 0,
+        engineDefaults: {},
+      } as unknown as PublicSettings,
+      sessionsLoaded: true,
+      connState: 'ready',
+      pendingMerge: {},
+      pendingMergeOnly: false,
+      activeSwipeId: null,
+    });
+    vi.spyOn(client, 'call').mockResolvedValue({});
+
+    for (const legacyKey of ['updatedAt', 'unread', 'title', 'updatedAtAsc']) {
+      localStorage.setItem('cs.mobile.home.sort', legacyKey);
+      root = createRoot(host);
+      await act(async () => {
+        root!.render(<HomePage />);
+      });
+      expect(localStorage.getItem('cs.mobile.home.sort')).toBe('status');
+      act(() => root?.unmount());
+      root = null;
+    }
   });
 });

@@ -136,6 +136,8 @@ const mobileOnlyEn: MobileOnlyTranslations = {
   sortTitle: 'Title A-Z',
   sortTitleDesc: 'Title Z-A',
   sortStatus: 'Running First',
+  sortUpdated: 'Updated',
+  sortCreated: 'Created',
   sortUnread: 'Unread First',
   filterMerge: 'Merge',
   pendingMergeOnly: 'Pending merge',

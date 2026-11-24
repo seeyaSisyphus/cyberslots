@@ -28,7 +28,7 @@
    - 接入 i18n 字典 `viewByProject`（「按项目」）与 `viewFlat`（「平铺」），消除原代码内写死中文。
 2. **排序方式（N 选 1 单选列表）**：
    - 独立 `排序` 小标题（`px-3 text-[11px] uppercase tracking-wider text-ink-faint`）；
-   - 5 选 1 单选列表（`role="radiogroup"` / `role="radio"` / `aria-checked`），选中项呈现柔和背景色（`var(--accent-soft)`）+ 品牌金字 + 右侧 `✓`，点击触发 `haptics.selection()`。
+   - 3 选 1 单选列表（`role="radiogroup"` / `role="radio"` / `aria-checked`），选中项呈现柔和背景色（`var(--accent-soft)`）+ 品牌金字 + 右侧 `✓`，点击触发 `haptics.selection()`；选项集与默认项 2026-11-25 已与桌面 `FilterMenu` 同源收敛为「进行中优先 / 更新时间 / 创建时间」（见文末追加小节）。
 3. **过滤规则（无底衬幽灵 Switch 行）**：
    - 独立 `过滤` 小标题，移除旧版孤立的 `合流` 标题与底部两行低频注脚（契约 38）；
    - 撤掉外层灰底卡片与横向分割实线（契约 1/2），改为 `space-y-0.5` 容器 + `rounded-xl px-3 py-2 active:bg-bg-hover` 幽灵行（整行 `308×36px`，文本左缘 `x=53px` 与上方标题及排序项绝对同轴贯通）；
@@ -38,7 +38,7 @@
 ### 2. 顶栏条件显现「重置」入口
 
 - 顶栏右上角在 `filterActive === true`（非默认排序、平铺模式、开启仅看待合流、或关闭隐藏空组）时动态显现 `重置`（`text-accent font-medium`）；
-- 点击一键复位四项状态（恢复按项目分组、最近更新排序、关闭待合流、开启隐藏空组），复位后「重置」按钮平滑自动隐藏；
+- 点击一键复位四项状态（恢复按项目分组、进行中优先排序、关闭待合流、开启隐藏空组），复位后「重置」按钮平滑自动隐藏；
 - 关闭按钮收敛为 `h-7 w-7` 1:1 正圆热区（契约 234）。
 
 ### 3. 持久化状态抽离与宿主减负
@@ -86,3 +86,23 @@
    - `npm run typecheck:mobile`、`npm run typecheck:tests`、`npm run lint`、`node scripts/hooks-guard.mjs`、`node scripts/check-reuse.mjs`、`node scripts/ui-guard.mjs`、`node scripts/arch-budget-guard.mjs`、`npm run verify:artifacts` 全部通过；
    - `HomePage.tsx` 体量明显低于棘轮基线；
    - 按契约 417 未跑全量。
+
+---
+
+## 2026-11-25 追加：排序选项与默认项同桌面口径（进行中优先 / 更新时间 / 创建时间）
+
+### 背景与判据
+
+用户附手机端与桌面端「排序与视图」两张截图提请「**手机端首页排序和桌面做成一样的，默认进行中优先。规则与选项统一。**」桌面侧栏自 2026-11-16（`c320b78c`）起 `DEFAULT_FILTER.sort = 'status'`、菜单项序为 进行中优先 → 更新时间 → 创建时间；手机端弹层仍是 5 项（最近更新 / 最早更新 / 标题 A-Z / 进行中优先 / 未读优先）、默认 `updatedAt`，因此默认态下手机端实际是「最近更新」、桌面是「进行中优先」。属**双端排序口径同源收口**（同一个「排序与视图」交互，两台端各自维护了一张选项表与一个默认值），非纯 bug；契约 682 登记。
+
+### 改法
+
+* **选项与默认项（`mobile/src/components/HomeFilterSheet.tsx`）** —— `SessionSortKey` 收敛为 `'status' | 'updated' | 'created'`；`HOME_SORT_OPTIONS` 与桌面 `FilterMenu` 同序三项（项序即优先级）；新增 `DEFAULT_HOME_SORT = 'status'` 作为默认值与重置目标的唯一真源（`useHomeFilterPrefs` 与 `HomePage` 的 `filterActive` / 重置共用）。历史 `localStorage` 遗留键（`updatedAt` / `updatedAtAsc` / `title` / `unread`）白名单不命中即静默回落 `status`，用户无需手清缓存；非默认排序才高亮筛选按钮。
+* **i18n** —— `mobile/src/i18n/{types,zh,en}.ts` 新增 `sortUpdated`（更新时间 / Updated）与 `sortCreated`（创建时间 / Created）；`sortRecent` / `sortOldest` / `sortTitle` 等保留给归档页。
+* **排序算法与分组同源**（算法细节见 [04-293](04-293-mobile-family-sort-archive-universe-parity.md) 的 2026-11-25 小节）：弹层只决定 `sortKey`，列表与分组的排序规则、家族冒泡与归档穿透仍全部在 `sessionTree.tsx` / `homeHelpers.ts` 内闭环。
+
+### 验证
+
+* 定向 `npx vitest run mobile/src/components/sessionTree.test.ts mobile/src/components/HomeFilterSheet.test.tsx mobile/src/pages/homeHelpers.test.ts mobile/src/pages/HomePage.raceSort.test.tsx test/i18nParity.test.ts` → **5 文件 / 49 例全绿**；全套定向（含其余 `HomePage.*` 用例）**25 文件 / 186 例全绿**；`typecheck:mobile` / `typecheck:tests`、`hooks-guard` / `ui-guard` / `check-reuse` / `oxlint` 通过；按契约 417 **未跑全量**。
+* **待用户实测**：打开手机端「排序与视图」应只看到且默认勾选「进行中优先」，其下依次「更新时间」「创建时间」（英文 Running First / Updated / Created）；切到「创建时间」再点「重置」应回到「按项目 + 进行中优先」。
+

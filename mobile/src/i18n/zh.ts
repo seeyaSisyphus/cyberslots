@@ -136,6 +136,8 @@ const mobileOnlyZh: MobileOnlyTranslations = {
   sortTitle: '标题 A-Z',
   sortTitleDesc: '标题 Z-A',
   sortStatus: '进行中优先',
+  sortUpdated: '更新时间',
+  sortCreated: '创建时间',
   sortUnread: '未读优先',
   filterMerge: '合流',
   pendingMergeOnly: '仅看待合流',

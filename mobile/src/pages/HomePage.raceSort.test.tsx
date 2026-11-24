@@ -81,7 +81,7 @@ function makeRace(overrides: TestRaceGroupOverrides = {}): RaceViewModel<string>
 const HOST = mk('H', '赛马宿主对话', 1000);
 const DONE = mk('F', '普通已完成对话', 5000);
 
-describe('HomePage · 赛马宿主排序（进行中优先/最近更新）', () => {
+describe('HomePage · 赛马宿主排序（进行中优先 / 更新时间）', () => {
   let host: HTMLDivElement;
   let root: Root | null = null;
 
@@ -132,22 +132,22 @@ describe('HomePage · 赛马宿主排序（进行中优先/最近更新）', () 
     vi.restoreAllMocks();
   });
 
-  it('默认「最近更新」：赛马在跑的宿主（自身旧）排在更新的已完成对话之前', async () => {
-    await renderHome();
-    expect(rowIndexOf('赛马宿主对话')).toBeGreaterThanOrEqual(0);
-    expect(rowIndexOf('普通已完成对话')).toBeGreaterThanOrEqual(0);
-    expect(rowIndexOf('赛马宿主对话')).toBeLessThan(rowIndexOf('普通已完成对话'));
-  });
-
-  it('「进行中优先」：宿主自身 idle 但赛马在跑 → 进 running 梯队，胜过更旧的普通 running 会话', async () => {
+  it('默认「进行中优先」：宿主自身 idle 但赛马在跑 → 进 running 梯队，胜过更旧的普通 running 会话', async () => {
     // 对照组：普通 running 会话（家族时间 3000）比赛马宿主（家族时间 9000）旧。
-    // 两者都进 running 梯队 → 宿主靠家族时间居首；若赛马信号不接管梯队，
-    // 宿主落 idle 梯队会被普通 running 会话反超（本用例的判别点）。
+    // 默认即「进行中优先」，两者都进 running 梯队 → 宿主靠家族时间居首；
+    // 若赛马信号不接管梯队，宿主落 idle 梯队会被普通 running 会话反超（本用例的判别点）。
     const plainRunning = mk('R2', '普通在跑对话', 3000, 'running');
-    localStorage.setItem('cs.mobile.home.sort', 'status');
     useRemoteStore.setState({ sessions: [DONE, HOST, plainRunning] });
     await renderHome();
     expect(rowIndexOf('赛马宿主对话')).toBeLessThan(rowIndexOf('普通在跑对话'));
+    expect(rowIndexOf('赛马宿主对话')).toBeLessThan(rowIndexOf('普通已完成对话'));
+  });
+
+  it('切换「更新时间」：赛马在跑的宿主（自身旧）按合成家族时间排在更新的已完成对话之前', async () => {
+    localStorage.setItem('cs.mobile.home.sort', 'updated');
+    await renderHome();
+    expect(rowIndexOf('赛马宿主对话')).toBeGreaterThanOrEqual(0);
+    expect(rowIndexOf('普通已完成对话')).toBeGreaterThanOrEqual(0);
     expect(rowIndexOf('赛马宿主对话')).toBeLessThan(rowIndexOf('普通已完成对话'));
   });
 

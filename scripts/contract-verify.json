@@ -3217,6 +3217,21 @@
       "owner": [
         "mobile/src/components/HomeRaceNoticeCard.tsx"
       ]
+    },
+    "682": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/components/sessionTree.test.ts",
+        "mobile/src/components/HomeFilterSheet.test.tsx",
+        "mobile/src/pages/homeHelpers.test.ts",
+        "src/renderer/src/components/sidebar/sidebarModel.test.ts"
+      ],
+      "owner": [
+        "mobile/src/components/sessionTree.tsx",
+        "mobile/src/components/HomeFilterSheet.tsx",
+        "mobile/src/pages/homeHelpers.ts",
+        "src/renderer/src/components/sidebar/sidebarModel.ts"
+      ]
     }
   }
 }

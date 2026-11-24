@@ -137,6 +137,8 @@ export interface MobileOnlyTranslations {
   sortTitle: string;
   sortTitleDesc: string;
   sortStatus: string;
+  sortUpdated: string;
+  sortCreated: string;
   sortUnread: string;
   filterMerge: string;
   pendingMergeOnly: string;
