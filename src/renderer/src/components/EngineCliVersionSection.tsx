@@ -69,7 +69,8 @@ const STATE_BADGE: Record<
       | 'cliStateDelegated'
       | 'cliStateUnknown'
       | 'cliStateUnmanaged'
-      | 'cliStateNotInstalled';
+      | 'cliStateNotInstalled'
+      | 'cliStateCheckFailed';
   }
 > = {
   outdated: { cls: 'bg-warn/10 text-warn', key: 'cliStateOutdated' },
@@ -80,6 +81,7 @@ const STATE_BADGE: Record<
   unknown: { cls: 'bg-bg-hover text-ink-faint', key: 'cliStateUnknown' },
   unmanaged: { cls: 'bg-bg-hover text-ink-faint', key: 'cliStateUnmanaged' },
   'not-installed': { cls: 'bg-bg-hover text-ink-faint', key: 'cliStateNotInstalled' },
+  'check-failed': { cls: 'bg-warn/10 text-warn', key: 'cliStateCheckFailed' },
 };
 
 const CHANNEL_KEY: Record<NonNullable<EngineCliVersionInfo['channel']>, 'cliChannelNpm' | 'cliChannelNpmBun' | 'cliChannelNpmExternal' | 'cliChannelPath' | 'cliChannelNative' | 'cliChannelUnknown'> = {

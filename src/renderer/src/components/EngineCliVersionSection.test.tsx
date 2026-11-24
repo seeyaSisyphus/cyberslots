@@ -208,18 +208,30 @@ describe('EngineCliVersionSection：状态呈现', () => {
     expect(hasUpdateButton()).toBe(false);
   });
 
-  it('not-installed 与 unknown 共用「未检测到」（同一事实不因引擎而异）', async () => {
+  it('not-installed / unknown / check-failed 三种状态分开呈现', async () => {
     installApi({
       versions: [
         base({ engine: 'pi', state: 'not-installed', channel: 'unknown' }),
         base({ engine: 'dsh', state: 'unknown', channel: 'unknown' }),
+        base({
+          engine: 'codex',
+          state: 'check-failed',
+          channel: 'npm',
+          current: '0.171.0',
+          reason: '已安装，更新检查失败（HTTP 401）',
+        }),
       ],
       updating: [],
       queued: [],
     });
     const text = await renderSection();
-    expect((text.match(/未检测到/g) ?? []).length).toBe(2);
-    expect(text).not.toContain('未安装');
+    expect(text).toContain('未安装');
+    expect(text).toContain('状态未知');
+    expect(text).toContain('0.171.0');
+    expect(text).toContain('更新检查失败');
+    expect(text).toContain('已安装，更新检查失败（HTTP 401）');
+    expect(text).not.toContain('未检测到');
+    expect(hasUpdateButton()).toBe(false);
   });
 
   it('快照仍报 unmanaged 但 installed=false → 以安装态改判 not-installed，并去掉原因小字', async () => {
@@ -242,7 +254,7 @@ describe('EngineCliVersionSection：状态呈现', () => {
       );
     });
     const text = document.body.textContent ?? '';
-    expect(text).toContain('未检测到');
+    expect(text).toContain('未安装');
     expect(text).not.toContain('无法自动升级');
     expect(text).not.toContain('无法确认安装状态');
     expect(hasUpdateButton()).toBe(false);
@@ -901,8 +913,8 @@ describe('EngineCliVersionSection：多列水平严格对齐网格结构', () =>
     expect(gridRows[0]?.children[3]?.querySelector('[title*="node_modules/kimi"]')).not.toBeNull();
     // pi 与 claude 行第 4 列：无路径但占位列不塌陷
     expect(gridRows[1]?.children[3]?.textContent).toBe('');
-    // pi 第 5 列：未检测到
-    expect(gridRows[1]?.children[4]?.textContent).toContain('未检测到');
+    // pi 第 5 列：本机版本无法确认 ≠ 确认未安装
+    expect(gridRows[1]?.children[4]?.textContent).toContain('状态未知');
     // claude 第 5 列：收进 Tip 后只保留「检查并更新」主按钮，不再并排独立状态胶囊
     expect(gridRows[2]?.children[4]?.textContent).not.toContain('由更新器判断');
     expect(gridRows[2]?.children[4]?.querySelector('button')?.textContent).toContain('检查并更新');
@@ -1010,7 +1022,9 @@ describe('EngineCliVersionSection：检查更新进行中', () => {
     });
     text = document.body.textContent ?? '';
     expect(text).not.toContain('检查中');
-    expect((text.match(/未检测到/g) ?? []).length).toBe(2);
+    expect(text).toContain('未安装');
+    expect(text).toContain('状态未知');
+    expect(text).not.toContain('未检测到');
   });
 
   it('检查失败（IPC reject）：清掉检查中，保留上一轮快照', async () => {
