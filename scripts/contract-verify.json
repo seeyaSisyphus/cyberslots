@@ -3013,6 +3013,18 @@
         "src/renderer/src/components/race/RaceSteerRail.tsx",
         "mobile/src/components/RaceSteerRail.tsx"
       ]
+    },
+    "663": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/race/RaceManager.costKey.test.ts",
+        "src/main/infra/turnSettle.test.ts"
+      ],
+      "owner": [
+        "src/main/race/RaceManager.ts",
+        "src/main/infra/turnSettle.ts",
+        "src/main/usage/effectiveUsageCore.ts"
+      ]
     }
   }
 }

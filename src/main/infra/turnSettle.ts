@@ -117,6 +117,7 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
   let explicitApiCalls = 0;
   let implicitCallTurns = 0;
   let sawExplicitByModel = false;
+  let invalidByModel = false;
   const byModelMap = new Map<string, UsageModelSegment>();
   const pendingPlainTurns: UsageModelSegment[] = [];
 
@@ -177,7 +178,40 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
         for (const p of pendingPlainTurns) addModelSegment(p);
         pendingPlainTurns.length = 0;
       }
-      for (const seg of usage.byModel) addModelSegment(seg);
+      let turnSegIn = 0;
+      let turnSegOut = 0;
+      let turnSegCached = 0;
+      let turnSegCalls = 0;
+      for (const seg of usage.byModel) {
+        if (!seg.model.trim()) continue;
+        addModelSegment(seg);
+        turnSegIn += seg.inputTokens;
+        turnSegOut += seg.outputTokens;
+        turnSegCached += seg.cachedInputTokens ?? 0;
+        turnSegCalls += seg.calls ?? 0;
+      }
+      if (turnSegIn > input || turnSegOut > output || turnSegCached > cached) {
+        invalidByModel = true;
+      } else if (turnModel) {
+        // 本回合有明确模型归属且存在主代理残差（ΣbyModel < 回合总量，契约 216）：
+        // 立刻落进该回合自己的 turnModel 桶，避免跨内部回合切模型时残差被归错到末回合模型。
+        const ri = input - turnSegIn;
+        const ro = output - turnSegOut;
+        const rc = cached - turnSegCached;
+        const restCalls =
+          typeof usage.apiCalls === 'number' && Number.isFinite(usage.apiCalls)
+            ? Math.max(0, Math.max(0, usage.apiCalls) - turnSegCalls)
+            : 0;
+        if (ri > 0 || ro > 0 || rc > 0 || restCalls > 0) {
+          addModelSegment({
+            model: turnModel,
+            inputTokens: ri,
+            outputTokens: ro,
+            ...(rc > 0 ? { cachedInputTokens: rc } : {}),
+            ...(restCalls > 0 ? { calls: restCalls } : {}),
+          });
+        }
+      }
     } else if (tokens > 0 && turnModel) {
       const turnSeg = {
         model: turnModel,
@@ -208,7 +242,7 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
     clearSettle();
     unmarkBgDrain();
     let finalUsage: UsageInfo = acc;
-    if (byModelMap.size > 0) {
+    if (!invalidByModel && byModelMap.size > 0) {
       const segs = [...byModelMap.values()];
       let segIn = 0;
       let segOut = 0;
@@ -218,10 +252,12 @@ export function settleEngineTurn(opts: TurnSettleOptions): () => void {
         segOut += s.outputTokens;
         segCached += s.cachedInputTokens ?? 0;
       }
+      // 允许合法残差（ΣbyModel <= 总量，契约 216：Kimi/Codex/OpenCode/DSH 主代理用量
+      // 留在残差由下游 computeRowSegments 归回主模型）；只拦截溢出越界（ΣbyModel > 总量）。
       if (
-        segIn === (acc.inputTokens ?? 0) &&
-        segOut === (acc.outputTokens ?? 0) &&
-        segCached === (acc.cachedInputTokens ?? 0)
+        segIn <= (acc.inputTokens ?? 0) &&
+        segOut <= (acc.outputTokens ?? 0) &&
+        segCached <= (acc.cachedInputTokens ?? 0)
       ) {
         finalUsage = { ...acc, byModel: segs };
       }

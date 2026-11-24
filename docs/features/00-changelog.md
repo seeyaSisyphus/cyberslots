@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-11-24 追加（赛马角色回合费用按模型分账修正 —— 残差 `byModel` 放行 · 角色费用出口统一计价口径，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的 2026-11-24 费用小节 · 契约 585 / 663）**：用户附手机端「赛马统计」与「用量」两张截图问「这个赛马执行环节的费用统计不对吧？kimi k3.1 pro 派发了很多 deepseek-flash 的子代理」。
+> - **① 判据：功能设计遗漏（两处口径）** —— ①回合结算只规划了「`ΣbyModel ≡ 总量`」一种引擎口径，没规划 Kimi / Codex / OpenCode / DSH 的「子代理分段 + 主代理残差」约定（契约 216），主代理与子代理同回合都有消耗时整份 `byModel` 被丢弃；②费用出口只在用量页与 XAgent 收敛统一计价，赛马角色回合仍手写遍历 `byModel` 求和 —— 残差不归主模型、主回合 `contextUsed` 误套子代理档位。该场执行环节 ↑555.01M / ↓1.94M 被整笔按 `kimi-k3.1-pro` 计价 = ¥909.60（与截图一致），其中 505M 实为 `deepseek-flash` 子代理（缓存读便宜 32.5 倍）。
+> - **② 回合结算（`src/main/infra/turnSettle.ts`）** —— 折叠 `byModel` 允许合法残差（Σ ≤ 总量），仅 Σ > 总量（双计风险）整批放弃；带 `resolvedModel` 的回合即时把残差落进本回合自己的模型桶（跨内部回合切模型不错归），`calls` 只补残差差额。
+> - **③ 费用出口（`src/main/race/RaceManager.ts`）** —— `estimateTurnCost` 收敛复用 `effectiveUsageCore.computePricedRowSegments`（用量页 / XAgent 同源）：子代理段按自身模型、残差归主模型、`contextUsed` 只给主模型段；保留自定义费率 → 归一裸名两级查价与 `normalizeModelName` 别名兜底，未命中分段置 `costPartial`。
+> - **④ 验证** —— 定向 **5 文件 / 104 例全绿**、`tsc -p tsconfig.node.json` 0 错误，含双向夹紧与「`contextUsed` 不推高子代理档位」反向自检；按契约 417 **未跑全量**；历史旧统计不重算，真机待用户实测。
+> - **行为口诀**：**「分段能对上就信分段，残差归主模型；费用只有一条算术，赛马与用量页同源」**。
+>
+> 最后更新：2026-11-24（**赛马角色回合费用按模型分账修正** —— 回合结算放行合法残差 `byModel` 并即时落本回合模型桶、赛马费用出口收敛到 `computePricedRowSegments` 统一口径与 `contextUsed` 仅主模型段；定向 5 文件 104 例 + `tsc` node 0 错误，真机待用户实测）
 > 🆕 **2026-11-24 追加（赛马插话（steer）等待送达与退回的双端可见性 —— 泳道底部等待行条 · 头部/电路/角色卡三处角标 · 主进程瞬态真源 + 双端同源投影，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的 2026-11-24 小节 · 契约 662）**：用户报「赛马插话就提示已用 steer 排队但没发出去，之前也看不到等待队列」，并选定「行条放泳道底部、被退回的指令也留在泳道底部、只复用现有行条壳组件」。
 > - **① 判据：功能设计遗漏（三处）** —— ①受理即报「✓ 已送达」（引擎受理 ≠ 读到；Kimi 一类不回传确认，回显要等当前工具结束，契约 504）；②等待期界面零痕迹（`messageId` 由主进程随机生成，渲染层无记录，也不在主对话队列里）；③回合末未被读取的 `steer.cancelled` 无人监听，指令静默消失。
 > - **② 共享域** —— `RacePendingSteer` + `RaceSteerableRole` + `RaceGroup.pendingSteers`（**进程内瞬态**，`toPersistedRaceGroup` 剥离，重启不复活假等待）；reducer 新增 `runtime.steerAccepted` / `steerConsumed` / `steerReturned` / `steerDismissed`（只删 `returned`，在途项必须走真实撤回），并在阶段切换、开修复轮、打断、`finish`、人工放行、角色会话退役时按 `stage-changed` / `halted` 自动把 `accepted` 翻 `returned`；事件 `race.steerPending` + 共享 `summarizeRaceSteerBadges` 供双端角标同源。
