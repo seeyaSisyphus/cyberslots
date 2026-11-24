@@ -31,6 +31,19 @@ import { useBackgroundRunningIds } from './useBackgroundRunningIds';
 
 type DesktopRaceRecord = ReturnType<typeof useRaceStore.getState>['races'];
 type XAgentState = ReturnType<typeof useXAgentStore.getState>;
+type DesktopSessionList = ChatState['sessions'];
+
+/** sessions 数组 → id 索引缓存：同一数组引用只建一次，避免每个行级 selector 做 O(N) find。 */
+const sessionIndexCache = new WeakMap<DesktopSessionList, ReadonlyMap<string, DesktopSessionList[number]>>();
+
+function sessionIndex(sessions: DesktopSessionList): ReadonlyMap<string, DesktopSessionList[number]> {
+  const cached = sessionIndexCache.get(sessions);
+  if (cached) return cached;
+  const index = new Map<string, DesktopSessionList[number]>();
+  for (const m of sessions) index.set(m.id, m);
+  sessionIndexCache.set(sessions, index);
+  return index;
+}
 
 /** 未知会话 id 的稳定快照（同一引用，避免每次调用换对象）。 */
 const IDLE_ACTIVITY: SessionActivitySnapshot = resolveSessionActivity({ status: 'idle' });
@@ -60,7 +73,7 @@ function isSessionStatus(value: unknown): value is SessionStatus {
 
 /** 单行事实签名：只编码活跃裁决用到的低频位，不含消息流/时间戳等高频字段。 */
 function sessionFactSignature(s: ChatState, id: string): string {
-  const m = s.sessions.find((session) => session.id === id);
+  const m = sessionIndex(s.sessions).get(id);
   if (!m) return '';
   return JSON.stringify([
     m.id,
@@ -214,22 +227,67 @@ export function useSessionActivityMap(): ReadonlyMap<string, SessionActivitySnap
 export function useSessionActivity(sessionId: string): SessionActivitySnapshot {
   const factSignature = useChatStore((s) => sessionFactSignature(s, sessionId));
   const raceSignature = useRaceStore((s) => projectHostRaces(s.races).perHost.get(sessionId) ?? '');
-  const backgroundIds = useBackgroundRunningIds();
+  // 行级 O(1) 订阅：只认本会话的后台事实（引擎后台任务 / XAgent 宿主信号），
+  // 不订阅整表活跃 id 集，别的会话活跃变化不会重渲染本行。
+  const engineBgActive = useChatStore((s) => {
+    const ui = s.ui[sessionId];
+    return hasActiveBackgroundWork(ui?.bgPending, ui?.backgroundTasks?.tasks);
+  });
+  const xagentBgActive = useXAgentStore((s) => Boolean(s.parentSignals[sessionId]?.active));
+  const bgActive = engineBgActive || xagentBgActive;
   return useMemo(() => {
     const hostRace =
       parseHostRaceStatusSignature(raceSignature).get(sessionId) ?? NO_HOST_RACE;
-    return resolveActivity(
-      parseSessionFact(factSignature),
-      hostRace,
-      backgroundIds.has(sessionId),
-    );
-  }, [factSignature, raceSignature, backgroundIds, sessionId]);
+    return resolveActivity(parseSessionFact(factSignature), hostRace, bgActive);
+  }, [factSignature, raceSignature, bgActive, sessionId]);
+}
+
+/** 单宿主赛马聚合（逐宿主签名；别的宿主赛马变化不会重渲染本行）。 */
+export function useHostRaceSummary(sessionId: string): HostRaceSummary {
+  const signature = useRaceStore((s) => projectHostRaces(s.races).perHost.get(sessionId) ?? '');
+  return useMemo(
+    () => parseHostRaceStatusSignature(signature).get(sessionId) ?? NO_HOST_RACE,
+    [signature, sessionId],
+  );
 }
 
 /** 宿主会话 → 赛马状态聚合（徽标/提示用；不含高频时间戳）。 */
 export function useHostRaceSummaries(): ReadonlyMap<string, HostRaceSummary> {
   const signature = useRaceStore(selectHostRaceStatusSignature);
   return useMemo(() => parseHostRaceStatusSignature(signature), [signature]);
+}
+
+/**
+ * 非 React 全表快照（快捷键/命令面板等一次性判定）：一次 index/summarize +
+ * 每会话裁决，避免逐会话重索引 races。后台活跃位与 `useBackgroundRunningIds`
+ * 同一事实口径：引擎后台任务 ∪ XAgent 宿主活跃信号。
+ */
+export function getSessionActivityMap(): ReadonlyMap<string, SessionActivitySnapshot> {
+  const chat = useChatStore.getState();
+  const xagent = useXAgentStore.getState();
+  const races = useRaceStore.getState().races;
+  const summaries = new Map<string, HostRaceSummary>();
+  for (const [hostId, list] of indexRacesByHost(races)) {
+    summaries.set(hostId, summarizeHostRaces(list));
+  }
+  const backgroundIds = new Set<string>();
+  const facts: SessionActivityFact[] = [];
+  for (const m of chat.sessions) {
+    facts.push({
+      id: m.id,
+      status: m.status,
+      sending: Boolean(chat.sending[m.id]),
+      dispatching: Boolean(chat.dispatching[m.id]),
+      undoing: Boolean(chat.undoing[m.id]),
+      locked: Boolean(m.locked),
+      interrupted: Boolean(m.interrupted),
+    });
+    if (desktopBackgroundActive(chat, xagent, m.id)) backgroundIds.add(m.id);
+  }
+  for (const hostId of summaries.keys()) {
+    if (desktopBackgroundActive(chat, xagent, hostId)) backgroundIds.add(hostId);
+  }
+  return buildActivityMap(facts, summaries, backgroundIds);
 }
 
 /**
@@ -240,7 +298,7 @@ export function getSessionActivitySnapshot(sessionId: string): SessionActivitySn
   const chat = useChatStore.getState();
   const xagent = useXAgentStore.getState();
   const races = useRaceStore.getState().races;
-  const meta = chat.sessions.find((m) => m.id === sessionId);
+  const meta = sessionIndex(chat.sessions).get(sessionId);
   const hostRace = summarizeHostRaces(indexRacesByHost(races).get(sessionId));
   if (!meta && !hostRace.hasRace) return IDLE_ACTIVITY;
   const bgActive = desktopBackgroundActive(chat, xagent, sessionId);

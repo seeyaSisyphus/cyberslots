@@ -29,8 +29,10 @@ import {
   projectActivity,
 } from '../../../../test/sessionActivityHookFixture';
 import {
+  getSessionActivityMap,
   getSessionActivitySnapshot,
   useHostRaceSummaries,
+  useHostRaceSummary,
   useSessionActivity,
   useSessionActivityMap,
 } from './useSessionActivity';
@@ -151,6 +153,71 @@ describe('useSessionActivity（桌面）', () => {
     expect(getSessionActivitySnapshot('unknown-session')).toBe(idle);
     expect(projectActivity(idle).displayPhase).toBe('idle');
     expect(projectActivity(idle).isRunning).toBe(false);
+  });
+
+  it('getSessionActivityMap 与 Hook 整表逐项一致（一次索引 + 每会话裁决）', () => {
+    applyFixtureScenario();
+    const map = getSessionActivityMap();
+    for (const id of ACTIVITY_SCENARIO_IDS) {
+      expect(map.get(id), `同步整表缺少 ${id}`).toBeDefined();
+      expect(projectActivity(map.get(id)!), id).toEqual(expectedActivityFor('desktop', id));
+    }
+  });
+
+  it('跨宿主隔离：改 B 的状态/后台/赛马不重渲染 A', async () => {
+    useChatStore.setState({
+      sessions: [fixtureSession('A'), fixtureSession('B')],
+      ui: {},
+      dispatching: {},
+      sending: {},
+      undoing: {},
+    });
+    useRaceStore.setState({
+      races: { ra: activityRace({ id: 'ra', host: 'A', stage: 'building', updatedAt: 100 }) },
+    });
+    let rendersA = 0;
+    let rendersB = 0;
+    function AProbe(): null {
+      useSessionActivity('A');
+      useHostRaceSummary('A');
+      rendersA += 1;
+      return null;
+    }
+    function BProbe(): null {
+      useSessionActivity('B');
+      rendersB += 1;
+      return null;
+    }
+    await act(async () => {
+      root = createRoot(host);
+      root.render(
+        <>
+          <AProbe />
+          <BProbe />
+        </>,
+      );
+    });
+    const baseA = rendersA;
+    const baseB = rendersB;
+    await act(async () => {
+      useChatStore.setState({
+        sessions: [fixtureSession('A'), fixtureSession('B', { status: 'running' })],
+        ui: uiWithBackground(['B']),
+      });
+    });
+    expect(rendersA, 'A 不得因 B 的状态/后台变化重渲染').toBe(baseA);
+    expect(rendersB).toBeGreaterThan(baseB);
+
+    const beforeRace = rendersA;
+    await act(async () => {
+      useRaceStore.setState({
+        races: {
+          ra: useRaceStore.getState().races.ra!,
+          rb: activityRace({ id: 'rb', host: 'B', stage: 'building', updatedAt: 200 }),
+        },
+      });
+    });
+    expect(rendersA, 'A 不得因 B 的赛马变化重渲染').toBe(beforeRace);
   });
 
   it('宿主赛马聚合表覆盖仅赛马宿主，且与活跃表相位一致', () => {

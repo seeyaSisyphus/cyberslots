@@ -218,7 +218,7 @@ export class RpcHandler {
         status: meta.status,
         dispatching: sessions.isDispatching(meta.id),
         undoing: sessions.isUndoing(meta.id),
-        compacting: this.compactingSessions.has(meta.id),
+        compacting: this.compactingSessions.has(meta.id) || sessions.isCompacting(meta.id),
         raceActive,
       });
       if (blocked) throw new RemoteError(4009, 'busy');

@@ -54,9 +54,10 @@ interface ArchiveAllResult {
   failed: number;
 }
 
-/** 归档拦截：唯一真源 = 共享活跃快照的 `archiveBlocked`（锁定/回合/投递/赛马/undoing/
- *  压缩全覆盖）。非响应式取快照 — 批量归档与点击时兜底用；行内按钮的禁用态在
- *  SessionRow 里由同一快照响应式渲染。 */
+/** 归档拦截：唯一真源 = 共享活跃快照的 `archiveBlocked`（renderer 侧实际覆盖
+ *  locked / 回合状态 / sending·dispatching / undoing / 宿主赛马 active；compacting
+ *  事实只在主进程 RPC 注入，renderer 快照没有该来源）。非响应式取快照 — 批量归档与
+ *  点击时兜底用；行内按钮的禁用态在 SessionRow 里由同一快照响应式渲染。 */
 export function archiveBlocked(meta: SessionMeta): boolean {
   return getSessionActivitySnapshot(meta.id).archiveBlocked;
 }

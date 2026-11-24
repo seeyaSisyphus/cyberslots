@@ -11,8 +11,8 @@ import { AgentOrbitRing } from './AgentOrbitRing';
 import { Ic } from './TurnParts';
 import { haptics } from '../services/haptics';
 import { baseName, splitPrefixEmoji } from '@shared/format';
-import { NO_HOST_RACE, isSessionArchiveBlocked, isSessionTurnActive } from '@shared/sessionActivity';
-import { useHostRaceSummaries, useSessionActivity } from '../hooks/useSessionActivity';
+import { isSessionArchiveBlocked, isSessionTurnActive } from '@shared/sessionActivity';
+import { useHostRaceSummary, useSessionActivity } from '../hooks/useSessionActivity';
 import { useI18nStore, useT } from '../i18n';
 
 /**
@@ -111,7 +111,7 @@ export function SessionCard({
   const digest = useRemoteStore((s) => s.digests[session.id]);
   // 活跃态单一真源（移动端 Hook 内已做低频签名投影）：赛马/后台/投递/starting 全同源。
   const activity = useSessionActivity(session.id);
-  const hostRace = useHostRaceSummaries().get(session.id) ?? NO_HOST_RACE;
+  const hostRace = useHostRaceSummary(session.id);
   const hasRace = hostRace.hasRace;
   const raceActive = hostRace.latestActive;
   const conversationBusy = activity.conversationRunning;
@@ -387,7 +387,14 @@ export function SessionCard({
     const flickLeft = v < -0.35;
     const flickRight = v > 0.35;
 
-    // 1. Busy / 赛马在档 会话保护
+    // 1. 锁定对话保护优先：locked + running/赛马也显示独立锁定提示（忙态 gate 不含 locked）。
+    if (locked) {
+      closeReveal();
+      if (dist >= REVEAL_THRESHOLD) showToast(t('archiveLockedToast'));
+      return;
+    }
+
+    // 1.5 Busy / 赛马在档 会话保护
     if (archiveBlocked) {
       closeReveal();
       if (dist >= REVEAL_THRESHOLD)
@@ -398,13 +405,6 @@ export function SessionCard({
               ? t('archiveStartingToast')
               : t('archiveBusyToast'),
         );
-      return;
-    }
-
-    // 1.5 锁定对话保护：只弹提示，不进入归档。
-    if (locked) {
-      closeReveal();
-      if (dist >= REVEAL_THRESHOLD) showToast(t('archiveLockedToast'));
       return;
     }
 

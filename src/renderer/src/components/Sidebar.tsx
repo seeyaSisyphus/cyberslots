@@ -16,8 +16,6 @@ import { Archive, CalendarClock, LayoutDashboard, Plus, Search, X } from 'lucide
 import { useChatStore } from '../store/chatStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useXAgentStore } from '../store/xagentStore';
-import { useRaceStore } from '../store/raceStore';
-import { isRaceViewModelHostArchived } from '@shared/raceViewModel';
 import type { EngineId, WorkspaceInfo } from '@shared/types';
 import { useT } from '../i18n';
 import { liveProjectKeys } from '../workspaceContext';
@@ -26,7 +24,7 @@ import { FolderBrowserModal } from './FolderBrowserModal';
 import { UsageQuickButton } from './UsageQuota';
 import { BrandMark } from './brand';
 import { useEdgeFade } from '../hooks/useEdgeFade';
-import { useSessionActivityMap } from '../hooks/useSessionActivity';
+import { useHostRaceSummaries, useSessionActivityMap } from '../hooks/useSessionActivity';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { Tip } from './Tip';
 import { EdgeFade } from './FadeScroll';
@@ -94,20 +92,20 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
     if (sessions.some((x) => !x.archived && x.workspaceId === freshWorkspaceId)) setFreshWorkspaceId(null);
   }, [freshWorkspaceId, sessions]);
   const archivedCount = useMemo(() => sessions.filter((s) => s.archived).length, [sessions]);
-  // 总控制台入口角标：等你处理的会话数（awaiting/error）+ 等决策的赛马。
-  // selector 只返回计数，赛马流式字段变化不会导致侧栏重渲染。
-  const raceDecisionCount = useRaceStore((s) => {
-    const archivedIds = new Set(sessions.filter((session) => session.archived).map((session) => session.id));
-    return Object.values(s.races).filter(
-      (race) => race.awaitingDecision && !isRaceViewModelHostArchived(race, archivedIds),
-    ).length;
-  });
+  // 总控制台入口角标：等你处理的会话数（awaiting/error）+ 等人工处理的赛马宿主。
+  // 用低频赛马签名聚合表按宿主计数：interrupted 不进 awaiting，finalize 与共享 awaiting 一致。
+  const hostRaces = useHostRaceSummaries();
   const inboxCount = useMemo(() => {
+    const archivedIds = new Set(sessions.filter((session) => session.archived).map((session) => session.id));
+    let raceAwaiting = 0;
+    for (const [hostId, summary] of hostRaces) {
+      if (summary.hasAwaiting && !archivedIds.has(hostId)) raceAwaiting += 1;
+    }
     return (
       sessions.filter((m) => !m.archived && !m.raceId && !m.sidechat && (m.status === 'awaiting' || m.status === 'error')).length +
-      raceDecisionCount
+      raceAwaiting
     );
-  }, [sessions, raceDecisionCount]);
+  }, [sessions, hostRaces]);
 
   // 分组头“+”快捷创建 — 先选引擎再建会话，避免进会话后切引擎产生分支
   const createSession = useChatStore((s) => s.createSession);
@@ -415,6 +413,7 @@ export {
   ArrangedRows,
   LEAD_SLOT_CLS,
   RowIndicator,
+  RowIndicatorPresenter,
   SessionBranchChevron,
   SessionBranchConnector,
   SessionBranchRail,

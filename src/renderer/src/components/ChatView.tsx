@@ -41,8 +41,8 @@ import { useChatStore, type TerminalTab } from '../store/chatStore';
 import { showToast } from '../store/toastStore';
 import { useRaceStore } from '../store/raceStore';
 import { useNotificationStore } from '../store/notificationStore';
+import { useSessionActivity } from '../hooks/useSessionActivity';
 import { isSessionBoundToTask } from '@shared/cronTargets';
-import { isRaceViewModelActive } from '@shared/raceViewModel';
 import { fmtTurnElapsed } from '@shared/format';
 import type { UnifiedMessage } from '@shared/types';
 import type { WorktreeInspectResult } from '@shared/ipc';
@@ -128,10 +128,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const archived = !!meta?.archived;
-  // 名下有进行中赛马的宿主不可归档（与侧栏行内归档/Sidebar archiveBlocked 同口径）。
-  const raceBusy = useRaceStore((s) =>
-    Object.values(s.races).some((g) => g.parentSessionId === sessionId && isRaceViewModelActive(g)),
-  );
+  const activity = useSessionActivity(sessionId);
   const ui = useChatStore((s) => s.ui[sessionId]);
   const pending = useChatStore((s) => s.pendingMessages[sessionId]) ?? EMPTY_MESSAGES;
   const creating = useChatStore((s) => s.creating);
@@ -256,22 +253,14 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
         : workspaceBusyReason === 'running'
           ? t('slotBusy')
           : undefined;
-  const archiveBlocked =
-    meta?.locked ||
-    meta?.status === 'running' ||
-    meta?.status === 'starting' ||
-    // awaiting = 引擎正等用户应答。此刻归档不停引擎，随后若删除会让等在
-    // turn.ended 上的调用方（赛马 runTurn / 自动重试链）永远等不到终态。
-    meta?.status === 'awaiting' ||
-    dispatching ||
-    raceBusy;
+  const archiveBlocked = archived ? false : activity.archiveBlocked;
   const archiveBlockedTitle = meta?.locked
     ? t('archiveBlockedLocked')
-    : raceBusy
+    : activity.raceActive
       ? t('archiveBlockedRace')
       : meta?.status === 'awaiting'
         ? t('archiveBlockedAwaiting')
-        : meta?.status === 'starting' || dispatching
+        : meta?.status === 'starting' || (activity.inFlight && meta?.status !== 'running')
           ? t('archiveBlockedStarting')
           : meta?.status === 'running'
             ? t('archiveBlockedRunning')

@@ -218,6 +218,7 @@ describe('Sidebar 桌面端折叠态左侧图标天体星轨 (PlanetOrbit)', () 
     await act(async () => {});
     await click(wsBtn);
     expect(wsBtn!.querySelector('.engine-orbit-ring'), '赛马 awaiting 不应亮运行星轨').toBeNull();
+    expect(wsBtn!.querySelector('.bg-warn'), '赛马 awaiting 应显示折叠组警示点').not.toBeNull();
     await click(wsBtn);
 
     // interrupted：独立打断相位，同样不亮运行星轨
@@ -229,6 +230,7 @@ describe('Sidebar 桌面端折叠态左侧图标天体星轨 (PlanetOrbit)', () 
     await act(async () => {});
     await click(wsBtn);
     expect(wsBtn!.querySelector('.engine-orbit-ring'), '赛马 interrupted 不应亮运行星轨').toBeNull();
+    expect(wsBtn!.querySelector('.bg-warn'), '赛马 interrupted 应显示折叠组警示点').not.toBeNull();
   });
 
   it('工作区图标跨端同构：展开与折叠态均恒定为 Layers 图标（不退化为普通 FolderOpen 丢失身份）', async () => {

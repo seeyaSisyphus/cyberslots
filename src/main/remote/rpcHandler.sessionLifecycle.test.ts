@@ -51,6 +51,7 @@ function harness(opts: {
   dispatching?: boolean;
   undoing?: boolean;
   compacting?: boolean;
+  remoteCompacting?: boolean;
   deleteError?: Error;
 } = {}) {
   const lifecycle = {
@@ -64,6 +65,7 @@ function harness(opts: {
     list: () => opts.sessions ?? [meta()],
     isDispatching: () => opts.dispatching ?? false,
     isUndoing: () => opts.undoing ?? false,
+    isCompacting: () => opts.compacting ?? false,
     // 这些是 fallback 路径（或旧实现）会直接调用的方法：注入生效时不得被触碰。
     setArchived: vi.fn(),
     delete: vi.fn(async () => undefined),
@@ -81,7 +83,7 @@ function harness(opts: {
     race: opts.raceModels ? { viewModels } : undefined,
     application,
   } as never);
-  if (opts.compacting) {
+  if (opts.remoteCompacting) {
     (rpc as unknown as { compactingSessions: Set<string> }).compactingSessions.add('s1');
   }
   return { rpc, lifecycle, sessions, viewModels };
@@ -155,6 +157,9 @@ describe('session.setArchived — 远程守卫保持', () => {
 
     const compacting = harness({ compacting: true });
     await expect(compacting.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).rejects.toMatchObject({ code: 4009 });
+
+    const remoteCompacting = harness({ remoteCompacting: true });
+    await expect(remoteCompacting.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).rejects.toMatchObject({ code: 4009 });
 
     const raceAwaiting = harness({ raceModels: [raceOf('awaiting')] });
     await expect(raceAwaiting.rpc.handle('session.setArchived', { sessionId: 's1' }, ctx)).rejects.toMatchObject({ code: 4009 });

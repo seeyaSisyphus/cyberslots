@@ -121,6 +121,50 @@ describe('HomePage · 赛马直连恢复与中断会话可见性', () => {
     expect(host.textContent).toContain('老的被重启打断会话');
   });
 
+  const fillers = (): SessionSummary[] =>
+    Array.from({ length: 8 }, (_, idx) => ({
+      id: `filler-${idx}`,
+      title: `普通会话-${idx}`,
+      engine: 'codex',
+      status: 'idle',
+      cwd: '/repo',
+      updatedAt: 10_000 + idx,
+      createdAt: 1,
+      chatMode: 'work',
+      modelId: 'm',
+      permissionMode: 'auto',
+      planMode: false,
+      pinned: false,
+    })) as SessionSummary[];
+
+  it('starting 安静态不豁免默认限额（不误判活跃）', () => {
+    const old: SessionSummary = { ...fillers()[0]!, id: 'old-starting', title: '老的启动中会话', status: 'starting', updatedAt: 100 };
+    useRemoteStore.setState({ sessions: [...fillers(), old] });
+    act(() => root.render(<HomePage />));
+    expect(host.textContent).not.toContain('老的启动中会话');
+  });
+
+  it('error 不豁免（即使叠了 running 赛马，本体 error 仍非活跃）', () => {
+    const old: SessionSummary = { ...fillers()[0]!, id: 'old-error', title: '老的报错会话', status: 'error', updatedAt: 100 };
+    const race = makeRace('r-err', { parentSessionId: 'old-error', interrupted: false });
+    useRemoteStore.setState({
+      sessions: [...fillers(), old],
+      raceViewModels: { [race.id]: race },
+    });
+    act(() => root.render(<HomePage />));
+    expect(host.textContent).not.toContain('老的报错会话');
+  });
+
+  it('starting + 真实后台工作豁免默认限额（共享裁决 isRunning）', () => {
+    const old: SessionSummary = { ...fillers()[0]!, id: 'old-starting-bg', title: '老的启动后台会话', status: 'starting', updatedAt: 100 };
+    useRemoteStore.setState({
+      sessions: [...fillers(), old],
+      digests: { 'old-starting-bg': { id: 'old-starting-bg', bg: { alive: 1, pending: 0 } } },
+    });
+    act(() => root.render(<HomePage />));
+    expect(host.textContent).toContain('老的启动后台会话');
+  });
+
   it('单场可直连恢复赛马：首页赛马条直接露出 [▷ 继续]，点击原地调 resumeRace 且不跳转', async () => {
     const resumeRace = vi.fn().mockResolvedValue(undefined);
     const r1 = makeRace('r1');

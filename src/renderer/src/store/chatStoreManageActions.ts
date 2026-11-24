@@ -1,5 +1,5 @@
 import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
-import { isRaceViewModelActive } from '@shared/raceViewModel';
+import { indexRacesByHost, resolveSessionActivity, summarizeHostRaces } from '@shared/sessionActivity';
 import { mergeSessionListTitles } from '@shared/remote';
 import { sessionRootsOf } from '@shared/sessionRoots';
 import type { DiffComment } from '@shared/types';
@@ -182,16 +182,18 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       // 归档不停引擎，随后删除会让等在 turn.ended 上的调用方永久悬挂。
       if (archived) {
         const meta = get().sessions.find((m) => m.id === id);
-        const busy =
-          meta?.locked ||
-          meta?.status === 'running' ||
-          meta?.status === 'starting' ||
-          meta?.status === 'awaiting' ||
-          !!meta?.raceId ||
-          get().sending[id] ||
-          get().dispatching[id] ||
-          Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === id && isRaceViewModelActive(g));
-        if (busy) return;
+        const hostRace = summarizeHostRaces(indexRacesByHost(useRaceStore.getState().races).get(id));
+        const activity = resolveSessionActivity({
+          status: meta?.status ?? 'idle',
+          sending: Boolean(get().sending[id]),
+          dispatching: Boolean(get().dispatching[id]),
+          undoing: Boolean(get().undoing[id]),
+          locked: meta?.locked,
+          interrupted: Boolean(meta?.interrupted),
+          hostRace,
+        });
+        // meta.raceId 是赛马角色会话独立拦截（不并入宿主赛马 active）。
+        if (meta?.raceId || activity.archiveBlocked) return;
       }
       await window.cyberslots.sessionSetArchived(id, archived);
       // 主进程已暂停/恢复绑定到本会话的定时任务；刷新本地任务态（开关、下次运行）。

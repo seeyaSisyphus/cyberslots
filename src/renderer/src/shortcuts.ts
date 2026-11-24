@@ -13,13 +13,12 @@
  */
 
 import type { UnifiedMessage } from '@shared/types';
-import type { SessionActivitySnapshot } from '@shared/sessionActivity';
 import { useChatStore } from './store/chatStore';
 import { useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import { useRaceStore } from './store/raceStore';
 import { useWebSendGateStore } from './store/webSendGateStore';
 import { useXAgentStore } from './store/xagentStore';
-import { getSessionActivitySnapshot } from './hooks/useSessionActivity';
+import { getSessionActivityMap } from './hooks/useSessionActivity';
 import {
   applyFilter,
   filterEmptyGroups,
@@ -76,10 +75,8 @@ export const focusComposer = (): void => composerHandler?.focus();
 export const orderedSessionIds = (): string[] => {
   const s = useChatStore.getState();
   const xagentSignals = useXAgentStore.getState().parentSignals;
-  // 与侧栏同一 SidebarSortSignals：整表快照用非 React 同步入口逐会话取，
-  // 不再手写 bg 集合 / raceIndex 装配。
-  const activities = new Map<string, SessionActivitySnapshot>();
-  for (const m of s.sessions) activities.set(m.id, getSessionActivitySnapshot(m.id));
+  // 与侧栏同一 SidebarSortSignals：一次全表索引 + 逐会话裁决，避免逐会话重索引 races。
+  const activities = getSessionActivityMap();
   const signals: SidebarSortSignals = {
     activities,
     derivedFamilySignals: xagentSignals,

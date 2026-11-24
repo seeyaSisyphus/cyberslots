@@ -110,11 +110,13 @@ import { useSessionActions } from './session/useSessionActions';
 import { useSessionMessages } from './session/useSessionMessages';
 import { useSessionScroll } from './session/useSessionScroll';
 import { useSessionSendAndQueue } from './session/useSessionSendAndQueue';
+import { useSessionActivity } from '../hooks/useSessionActivity';
 
 export default function SessionPage({ sessionId, archivedView = false }: { sessionId: string; archivedView?: boolean }): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
   const isZh = locale === 'zh';
+  const sessionActivity = useSessionActivity(sessionId);
 
   const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
   const raceViewModels = useRemoteStore((s) => s.raceViewModels);
@@ -1889,7 +1891,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           if (
             isSessionArchiveBlocked({
               status: session?.status ?? 'idle',
-              dispatching: Boolean(dispatching[sessionId]),
+              dispatching: sessionActivity.inFlight,
+              undoing,
+              raceActive: sessionActivity.raceActive,
             })
           ) {
             showToast(session?.status === 'starting' ? t('archiveStartingToast') : t('archiveBusyToast'));

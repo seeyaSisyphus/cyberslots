@@ -174,6 +174,8 @@ const SESSION_IDS = [
   'session-interrupted',
   'awaiting-session',
   'running-session',
+  'error-session',
+  'closed-session',
 ] as const;
 
 const expecting: Record<string, ActivityProjection> = {
@@ -278,6 +280,12 @@ const expecting: Record<string, ActivityProjection> = {
     source: 'turn',
     archiveBlocked: true,
   }),
+  'error-session': projection({
+    ownBlocking: true,
+    isError: true,
+    displayPhase: 'error',
+  }),
+  'closed-session': projection({}),
   [RACE_ONLY_HOST_ID]: projection({
     isRunning: true,
     displayPhase: 'running',
@@ -292,6 +300,8 @@ const SESSION_STATUS_BY_ID: Partial<Record<(typeof SESSION_IDS)[number], Session
   'starting-bg': 'starting',
   'awaiting-session': 'awaiting',
   'running-session': 'running',
+  'error-session': 'error',
+  'closed-session': 'closed',
 };
 
 const SESSION_PATCH_BY_ID: Partial<Record<(typeof SESSION_IDS)[number], Partial<SessionMeta>>> = {

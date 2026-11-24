@@ -31,6 +31,7 @@ import {
 } from '@test/sessionActivityHookFixture';
 import {
   useHostRaceSummaries,
+  useHostRaceSummary,
   useMobileHostRaceActiveAt,
   useSessionActivity,
   useSessionActivityMap,
@@ -156,6 +157,58 @@ describe('useSessionActivity（移动端）', () => {
     expect(activeAt.get('H')).toBe(700);
     expect(activeAt.get('G')).toBe(300);
     expect(activeAt.has('missing')).toBe(false);
+  });
+
+  it('跨宿主隔离：改 B 的状态/后台/赛马不重渲染 A', async () => {
+    useRemoteStore.setState({
+      sessions: [fixtureSession('A'), fixtureSession('B')],
+      dispatching: {},
+      digests: {},
+      raceViewModels: { ra: activityRace({ id: 'ra', host: 'A', stage: 'building', updatedAt: 100 }) },
+    });
+    let rendersA = 0;
+    let rendersB = 0;
+    function AProbe(): null {
+      useSessionActivity('A');
+      useHostRaceSummary('A');
+      rendersA += 1;
+      return null;
+    }
+    function BProbe(): null {
+      useSessionActivity('B');
+      rendersB += 1;
+      return null;
+    }
+    await act(async () => {
+      root = createRoot(host);
+      root.render(
+        <>
+          <AProbe />
+          <BProbe />
+        </>,
+      );
+    });
+    const baseA = rendersA;
+    const baseB = rendersB;
+    await act(async () => {
+      useRemoteStore.setState({
+        sessions: [fixtureSession('A'), fixtureSession('B', { status: 'running' })],
+        digests: { B: { id: 'B', bg: { alive: 1, pending: 0 } } },
+      });
+    });
+    expect(rendersA, 'A 不得因 B 的状态/后台变化重渲染').toBe(baseA);
+    expect(rendersB).toBeGreaterThan(baseB);
+
+    const beforeRace = rendersA;
+    await act(async () => {
+      useRemoteStore.setState({
+        raceViewModels: {
+          ra: useRemoteStore.getState().raceViewModels.ra!,
+          rb: activityRace({ id: 'rb', host: 'B', stage: 'building', updatedAt: 200 }),
+        },
+      });
+    });
+    expect(rendersA, 'A 不得因 B 的赛马变化重渲染').toBe(beforeRace);
   });
 
   it('行级签名不含赛马高频字段：activity/elapsedMs/updatedAt/activeAt/seq 不重渲染，latestId 改变才更新', async () => {

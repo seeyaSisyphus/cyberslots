@@ -6,7 +6,6 @@ import { SIDEBAR_WIDTH_DEFAULT, useSidebarLayoutStore } from './store/sidebarLay
 import { useRaceStore } from './store/raceStore';
 import { useNotificationStore } from './store/notificationStore';
 import type { ResolvedMode, ThemeMode } from '@shared/types';
-import { isRaceViewModelHostArchived } from '@shared/raceViewModel';
 import { useLang, useT } from './i18n';
 import Sidebar from './components/Sidebar';
 import { BrandHero, BrandMark } from './components/brand';
@@ -39,6 +38,7 @@ import Toast from './components/Toast';
 import ControlGlow from './components/ControlGlow';
 import WelcomeOverlay from './components/onboarding/WelcomeOverlay';
 import { installGlobalShortcuts, isEditableTarget } from './shortcuts';
+import { useHostRaceSummaries } from './hooks/useSessionActivity';
 import { useAppAirspaceViewReasons } from './hooks/useAppAirspaceViewReasons';
 import { useAirspaceAudit } from './hooks/useAirspaceAudit';
 import { MOTION_OVERLAY, resolveMotionMs } from './lib/motionTokens';
@@ -59,18 +59,21 @@ function useResolvedMode(mode: ThemeMode): ResolvedMode {
   return mode === 'system' ? (systemDark ? 'dark' : 'light') : mode;
 }
 
-/** 任务栏角标：待处理数（awaiting/error 会话 + 等决策赛马）画成红圈白字 overlay。 */
+/** 任务栏角标：待处理数（awaiting/error 会话 + 等人工处理的赛马宿主）画成红圈白字 overlay。 */
 function useTaskbarBadge(): void {
   const sessions = useChatStore((s) => s.sessions);
-  const races = useRaceStore((s) => s.races);
+  const hostRaces = useHostRaceSummaries();
   useEffect(() => {
-    // 宿主已归档的赛马不计入角标（与总控台/侧栏口径一致）。
+    // 宿主已归档的赛马不计入角标（与总控台/侧栏口径一致）；按宿主计数。
     const archivedIds = new Set(sessions.filter((m) => m.archived).map((m) => m.id));
+    let raceAwaiting = 0;
+    for (const [hostId, summary] of hostRaces) {
+      if (summary.hasAwaiting && !archivedIds.has(hostId)) raceAwaiting += 1;
+    }
     const count =
       sessions.filter(
         (m) => !m.archived && !m.raceId && !m.sidechat && m.derivedKind !== 'xagent' && (m.status === 'awaiting' || m.status === 'error'),
-      ).length +
-      Object.values(races).filter((g) => g.awaitingDecision && !isRaceViewModelHostArchived(g, archivedIds)).length;
+      ).length + raceAwaiting;
     if (count === 0) {
       void window.cyberslots.badgeSet(null, '');
       return;
@@ -90,7 +93,7 @@ function useTaskbarBadge(): void {
     ctx.textBaseline = 'middle';
     ctx.fillText(count > 99 ? '99' : String(count), 16, 17);
     void window.cyberslots.badgeSet(canvas.toDataURL('image/png'), `${count} pending`);
-  }, [sessions, races]);
+  }, [sessions, hostRaces]);
 }
 
 export default function App(): JSX.Element {

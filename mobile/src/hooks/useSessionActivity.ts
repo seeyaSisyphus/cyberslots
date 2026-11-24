@@ -26,9 +26,23 @@ import {
 import type { SessionStatus } from '@shared/types';
 import type { RemoteStore } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
+import { useMobileXAgentStore } from '../store/xagentRemoteActions';
 import { useBackgroundRunningIds } from './useBackgroundRunningIds';
 
 type MobileRaceRecord = RemoteStore['raceViewModels'];
+type MobileSessionList = RemoteStore['sessions'];
+
+/** sessions 数组 → id 索引缓存：同一数组引用只建一次，避免每个行级 selector 做 O(N) find。 */
+const sessionIndexCache = new WeakMap<MobileSessionList, ReadonlyMap<string, MobileSessionList[number]>>();
+
+function sessionIndex(sessions: MobileSessionList): ReadonlyMap<string, MobileSessionList[number]> {
+  const cached = sessionIndexCache.get(sessions);
+  if (cached) return cached;
+  const index = new Map<string, MobileSessionList[number]>();
+  for (const m of sessions) index.set(m.id, m);
+  sessionIndexCache.set(sessions, index);
+  return index;
+}
 
 /** 未知会话 id 的稳定快照（同一引用，避免每次调用换对象）。 */
 const IDLE_ACTIVITY: SessionActivitySnapshot = resolveSessionActivity({ status: 'idle' });
@@ -56,7 +70,7 @@ function isSessionStatus(value: unknown): value is SessionStatus {
 
 /** 单行事实签名：只编码活跃裁决用到的低频位，不含消息流/时间戳等高频字段。 */
 function sessionFactSignature(s: RemoteStore, id: string): string {
-  const m = s.sessions.find((session) => session.id === id);
+  const m = sessionIndex(s.sessions).get(id);
   if (!m) return '';
   return JSON.stringify([
     m.id,
@@ -204,16 +218,30 @@ export function useSessionActivity(sessionId: string): SessionActivitySnapshot {
   const raceSignature = useRemoteStore(
     (s) => projectHostRaces(s.raceViewModels).perHost.get(sessionId) ?? '',
   );
-  const backgroundIds = useBackgroundRunningIds();
+  // 行级 O(1) 订阅：只认本会话的 digest[d] 与 XAgent 宿主信号，不订阅整表活跃 id 集。
+  const digestBgActive = useRemoteStore((s) => {
+    const digest = s.digests[sessionId];
+    const bg = digest?.bg;
+    return Boolean((bg && bg.alive + bg.pending > 0) || digest?.bgActive);
+  });
+  const xagentBgActive = useMobileXAgentStore((s) => Boolean(s.parentSignals[sessionId]?.active));
+  const bgActive = digestBgActive || xagentBgActive;
   return useMemo(() => {
     const hostRace =
       parseHostRaceStatusSignature(raceSignature).get(sessionId) ?? NO_HOST_RACE;
-    return resolveActivity(
-      parseSessionFact(factSignature),
-      hostRace,
-      backgroundIds.has(sessionId),
-    );
-  }, [factSignature, raceSignature, backgroundIds, sessionId]);
+    return resolveActivity(parseSessionFact(factSignature), hostRace, bgActive);
+  }, [factSignature, raceSignature, bgActive, sessionId]);
+}
+
+/** 单宿主赛马聚合（逐宿主签名；别的宿主赛马变化不会重渲染本行）。 */
+export function useHostRaceSummary(sessionId: string): HostRaceSummary {
+  const signature = useRemoteStore(
+    (s) => projectHostRaces(s.raceViewModels).perHost.get(sessionId) ?? '',
+  );
+  return useMemo(
+    () => parseHostRaceStatusSignature(signature).get(sessionId) ?? NO_HOST_RACE,
+    [signature, sessionId],
+  );
 }
 
 /** 宿主会话 → 赛马状态聚合（徽标/提示用；不含高频时间戳）。 */

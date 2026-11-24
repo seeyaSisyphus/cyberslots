@@ -37,7 +37,7 @@ import { useChatStore } from '../../store/chatStore';
 import { useSidebarLayoutStore } from '../../store/sidebarLayoutStore';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useRaceStore } from '../../store/raceStore';
-import { useSessionActivity, useHostRaceSummaries } from '../../hooks/useSessionActivity';
+import { useSessionActivity, useHostRaceSummary } from '../../hooks/useSessionActivity';
 import { useT } from '../../i18n';
 import { EngineIcon } from '../EngineIcon';
 import { RaceHorse } from '../RaceHorse';
@@ -412,7 +412,7 @@ export function SessionRow({
   // 统一裁决：行状态/归档闸口只认共享快照；赛马徽标只用低频 host summary，
   // 最近一场 prompt 由 selector 返回字符串（latestId 换场即刷新，不订阅整张 RaceViewModel）。
   const activity = useSessionActivity(meta.id);
-  const hostRace = useHostRaceSummaries().get(meta.id) ?? NO_HOST_RACE_SUMMARY;
+  const hostRace = useHostRaceSummary(meta.id);
   const hasRace = hostRace.hasRace;
   const raceActive = hostRace.latestActive;
   const latestRaceId = hostRace.latestId;
@@ -678,7 +678,7 @@ export function SessionRow({
             未读（已完成未查看）金色实心点；否则显相对时间。定宽 w-6 靠右对齐，
             使左侧分支徽标（GitBranch）不随时间长短（1m vs 13m）忽左忽右、垂直贯通对齐。 */}
         <span className={`flex w-6 shrink-0 self-center items-center justify-end ${confirming ? 'hidden' : 'group-hover:hidden'}`}>
-          <RowIndicator meta={meta} activity={activity} />
+          <RowIndicatorPresenter meta={meta} activity={activity} />
         </span>
         {meta.pinned && (
           <Tip content={t('unpinChat')}>
@@ -797,33 +797,16 @@ function legacyRaceHintSummary(hint: 'awaiting' | 'running' | null): HostRaceSum
   return NO_HOST_RACE_SUMMARY;
 }
 
-/** 行尾状态指示（单层映射 `displayPhase + source`，真源 = 共享活跃快照）：
- *  running → 品牌三星（赛马/后台各自 Tip）；awaiting → 黄问号（赛马 Tip）；
- *  error → 红叹号；interrupted → 琥珀点；starting → 相对时间（不误报未读）；
- *  idle → 未读金点或相对时间。
- *
- *  兼容：保留旧 `raceHint/dispatching` props，但只在不传 `activity` 且显式传了旧 props
- *  的历史直调路径下经共享核还原（生产 SessionRow 传 `activity`）；Hook 无条件调用。 */
-export function RowIndicator({ meta, raceHint, dispatching, activity: activityProp }: {
+/** 行尾状态纯展示（单层映射 `displayPhase + source`）：不订阅会话/赛马活跃态 store，
+ *  由生产行直接传入同一份 activity，避免重复 useSessionActivity。 */
+export function RowIndicatorPresenter({
+  meta,
+  activity,
+}: {
   meta: SessionMeta;
-  raceHint?: 'awaiting' | 'running' | null;
-  dispatching?: boolean;
-  activity?: SessionActivitySnapshot;
+  activity: SessionActivitySnapshot;
 }): JSX.Element {
   const t = useT();
-  const hooked = useSessionActivity(meta.id);
-  const legacyInput = activityProp === undefined && (raceHint !== undefined || dispatching !== undefined);
-  const activity =
-    activityProp ??
-    (legacyInput
-      ? resolveSessionActivity({
-          status: meta.status,
-          dispatching: Boolean(dispatching),
-          interrupted: Boolean(meta.interrupted),
-          locked: meta.locked,
-          hostRace: legacyRaceHintSummary(raceHint ?? null),
-        })
-      : hooked);
   // 定宽 17px 居中插槽：与右侧悬浮归档按钮（13px 图标 + p-0.5 = 17px）中线绝对重合（x=8.5px），
   // 确保未读金点/被打断琥珀点与上下行的 loading 三星/报错叹号/归档按钮中线绝对贯通对齐。
   const slot = (node: JSX.Element): JSX.Element => (
@@ -869,4 +852,28 @@ export function RowIndicator({ meta, raceHint, dispatching, activity: activityPr
       }
       return time();
   }
+}
+
+/** 旧公开 `RowIndicator`（Hook 连接器，兼容历史直调用例）：无条件调用 Hook；
+ *  生产行已直接渲染 `RowIndicatorPresenter` 并复用同一份 activity，避免重复订阅。 */
+export function RowIndicator({ meta, raceHint, dispatching, activity: activityProp }: {
+  meta: SessionMeta;
+  raceHint?: 'awaiting' | 'running' | null;
+  dispatching?: boolean;
+  activity?: SessionActivitySnapshot;
+}): JSX.Element {
+  const hooked = useSessionActivity(meta.id);
+  const legacyInput = activityProp === undefined && (raceHint !== undefined || dispatching !== undefined);
+  const activity =
+    activityProp ??
+    (legacyInput
+      ? resolveSessionActivity({
+          status: meta.status,
+          dispatching: Boolean(dispatching),
+          interrupted: Boolean(meta.interrupted),
+          locked: meta.locked,
+          hostRace: legacyRaceHintSummary(raceHint ?? null),
+        })
+      : hooked);
+  return <RowIndicatorPresenter meta={meta} activity={activity} />;
 }
