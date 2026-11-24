@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState, type RefObject } from 'react';
-import { Check } from 'lucide-react';
 
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { dshPresetLabel } from '@shared/dshPresets';
@@ -156,7 +155,6 @@ export function XAgentPopover({
                     >
                       <EngineIcon engine={engine} size={14} />
                       <span className="min-w-0 flex-1 truncate">{engineLabel(engine, { short: true })}</span>
-                      {selected ? <Check size={12} className="ml-auto shrink-0 text-accent" /> : null}
                     </button>
                   );
                   return unavailable ? <Tip key={engine} content={t('engineNotDetectedTitle')}>{button}</Tip> : <div key={engine}>{button}</div>;

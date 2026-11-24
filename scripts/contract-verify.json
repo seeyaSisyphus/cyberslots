@@ -3143,6 +3143,17 @@
       "owner": [
         "mobile/src/pages/RacePage.tsx"
       ]
+    },
+    "675": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/EnginePicker.test.tsx",
+        "src/renderer/src/components/composer/XAgentUi.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/EnginePicker.tsx",
+        "src/renderer/src/components/composer/XAgentPopover.tsx"
+      ]
     }
   }
 }

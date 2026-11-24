@@ -381,6 +381,11 @@ describe('EnginePicker 公共组件', () => {
     const dshBtn = buttons.find((b) => (b.textContent ?? '').trim() === 'DSH');
     expect(claudeBtn?.getAttribute('aria-pressed')).toBe('true');
     expect(kimiBtn?.getAttribute('aria-pressed')).toBe('true');
+    // 已选中引擎仅靠白底阴影高亮区分，右侧不再额外渲染对号图标
+    expect(claudeBtn?.querySelectorAll('svg')).toHaveLength(1);
+    expect(kimiBtn?.querySelectorAll('svg')).toHaveLength(1);
+    expect(claudeBtn?.querySelector('.lucide-check')).toBeNull();
+    expect(kimiBtn?.querySelector('.lucide-check')).toBeNull();
     expect(kimiBtn?.disabled).toBe(false);
     expect(dshBtn?.disabled).toBe(true);
     // 多选模式下不展开 DSH 附翼
