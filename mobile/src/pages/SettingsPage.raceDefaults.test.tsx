@@ -214,7 +214,7 @@ describe('SettingsPage 赛马默认设置', () => {
     expect(sheetText('预置采纳策略')).not.toContain('以 C 为准');
     await click(sheetButtons('预置采纳策略', '采纳 A')[0]);
 
-    const toggle = host.querySelector('button[aria-pressed]') as HTMLButtonElement;
+    const toggle = host.querySelector('button[aria-label="默认启用第三选手（选手 C）"]') as HTMLButtonElement;
     await click(toggle);
     expect(updateSettings).toHaveBeenLastCalledWith({ race: { enableRacerC: true } });
     expect(useRemoteStore.getState().settings?.race?.enableRacerC).toBe(true);
@@ -228,6 +228,33 @@ describe('SettingsPage 赛马默认设置', () => {
     expect(updateSettings).toHaveBeenLastCalledWith({ race: { defaultPreJudgeMode: 'suggest' } });
     expect(roleRow('preJudge')).toBeTruthy();
     expect(useRemoteStore.getState().settings?.race?.defaultPreJudgeMode).toBe('suggest');
+  });
+
+  it('结构顺序对齐发起赛马：各角色默认 + 启用选手 C 在上，AI 初审与预置策略 / 初审行在下', async () => {
+    const follows = (a: Element | null | undefined, b: Element | null | undefined): boolean =>
+      Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
+
+    await openRace();
+    const sections = Array.from(host.querySelectorAll('section'));
+    expect(sections.map((s) => s.firstElementChild?.textContent?.trim())).toEqual([
+      '各角色默认（引擎 / 模型 / 思考深度）',
+      'AI 初审',
+    ]);
+
+    const auditorRow = roleRow('auditor');
+    const toggle = host.querySelector('button[aria-label="默认启用第三选手（选手 C）"]') as HTMLButtonElement;
+    const preJudgeHeading = sections[1]?.firstElementChild;
+    expect(follows(auditorRow, toggle)).toBe(true);
+    expect(follows(toggle, preJudgeHeading)).toBe(true);
+
+    await click(buttonsIn(host, '指定选手')[0]);
+    const designateBtn = buttonsIn(host, '采纳 A')[0];
+    expect(follows(preJudgeHeading, designateBtn)).toBe(true);
+
+    await click(buttonsIn(host, '仅建议')[0]);
+    const preJudgeRoleRow = roleRow('preJudge');
+    expect(follows(preJudgeHeading, preJudgeRoleRow)).toBe(true);
+    expect(sections[1]?.contains(preJudgeRoleRow)).toBe(true);
   });
 
   it('单角色编辑只发最小 patch，切引擎/模型清空旧值且不影响其他角色', async () => {

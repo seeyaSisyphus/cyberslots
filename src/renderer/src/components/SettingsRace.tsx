@@ -1,5 +1,5 @@
 /**
- * SettingsRace — 桌面设置页「赛马」分类配置面板（阵容与流程 + 各角色默认）。
+ * SettingsRace — 桌面设置页「赛马」分类配置面板（各角色默认 + AI 初审，顺序对齐发起赛马）。
  *
  * 与手机端 `RaceSettingsPanel` 读写同一份 `AppSettings.race`（契约 488）：
  * - 发起面板打开时以此预填；空模型/空档位代表跟随引擎默认模型 / 最大思考档；
@@ -73,16 +73,37 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
     });
   };
 
+  const renderRoleRows = (roles: readonly RaceRole[], values: Partial<Record<RaceRole, RaceRoleRowValue>>): JSX.Element => (
+    <RaceRoleRows
+      roles={roles}
+      values={values}
+      modelOptions={modelOptions}
+      effortOptions={effortOptions}
+      engineOrder={engineOrder}
+      availability={raceAvailability}
+      mode="followDefault"
+      onChange={onRowChange}
+    />
+  );
+
   return (
     <div className="space-y-6">
-      <RaceSection title={t('raceLineup')}>
-        <SettingGroup>
+      <RaceSection title={t('raceRoleDefaults')}>
+        <RaceRoleColumns />
+        {renderRoleRows(RACE_ROLES, roleValues)}
+        <SettingGroup className="mt-2">
           <SettingRow label={t('raceEnableCDefault')}>
             <Toggle
               checked={race.enableRacerC}
+              ariaLabel={t('raceEnableCDefault')}
               onChange={(enableRacerC) => commit({ race: { ...race, enableRacerC } })}
             />
           </SettingRow>
+        </SettingGroup>
+      </RaceSection>
+
+      <RaceSection title={t('racePreJudgeLabel')}>
+        <SettingGroup>
           <div data-settings-row className="px-4 py-3">
             <div className="text-ui font-medium">{t('racePreJudgeDefaultMode')}</div>
             <div className="seg-track relative mt-2 flex items-center gap-1 rounded-xl border border-line bg-bg-panel p-1">
@@ -114,65 +135,44 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
                 </Tip>
               ))}
             </div>
-          {(currentMode === 'suggest' || currentMode === 'auto') && (
-            <div className="mt-2">
-              <RaceRoleRows
-                roles={['preJudge']}
-                values={{ preJudge: race.roles.preJudge ?? { engine: defaultFallbackEngine, modelId: '', effort: '' } }}
-                modelOptions={modelOptions}
-                effortOptions={effortOptions}
-                engineOrder={engineOrder}
-                availability={raceAvailability}
-                mode="followDefault"
-                onChange={onRowChange}
-              />
-            </div>
-          )}
-          {currentMode === 'designate' &&
-            (() => {
-              const letters = ['A', 'B', ...(race.enableRacerC ? ['C'] : [])];
-              const strategies: RaceAdoptStrategy[] = [
-                ...letters.map((l) => `adopt${l}` as RaceAdoptStrategy),
-                ...letters.map((l) => `prefer${l}` as RaceAdoptStrategy),
-              ];
-              const selected = race.defaultDesignateStrategy;
-              return (
-                <div className="mt-2">
-                  <div className="mb-1.5 text-[12px] font-medium text-ink-soft">{t('raceDesignateStrategyLabel')}</div>
-                  <div className={`grid gap-2 ${race.enableRacerC ? 'grid-cols-3' : 'grid-cols-2'}`}>
-                    {strategies.map((st) => (
-                      <button
-                        key={st}
-                        onClick={() => commit({ race: { ...race, defaultDesignateStrategy: st } })}
-                        className={`rounded-xl border px-3 py-2 text-[12px] transition ${
-                          selected === st
-                            ? 'border-accent bg-accent-soft font-semibold text-accent'
-                            : 'border-line bg-bg-input text-ink-soft hover:bg-bg-hover hover:text-ink'
-                        }`}
-                      >
-                        {adoptStrategyLabel(t, st)}
-                      </button>
-                    ))}
+            {(currentMode === 'suggest' || currentMode === 'auto') && (
+              <div className="mt-2">
+                {renderRoleRows(['preJudge'], {
+                  preJudge: race.roles.preJudge ?? { engine: defaultFallbackEngine, modelId: '', effort: '' },
+                })}
+              </div>
+            )}
+            {currentMode === 'designate' &&
+              (() => {
+                const letters = ['A', 'B', ...(race.enableRacerC ? ['C'] : [])];
+                const strategies: RaceAdoptStrategy[] = [
+                  ...letters.map((l) => `adopt${l}` as RaceAdoptStrategy),
+                  ...letters.map((l) => `prefer${l}` as RaceAdoptStrategy),
+                ];
+                const selected = race.defaultDesignateStrategy;
+                return (
+                  <div className="mt-2">
+                    <div className="mb-1.5 text-[12px] font-medium text-ink-soft">{t('raceDesignateStrategyLabel')}</div>
+                    <div className={`grid gap-2 ${race.enableRacerC ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                      {strategies.map((st) => (
+                        <button
+                          key={st}
+                          onClick={() => commit({ race: { ...race, defaultDesignateStrategy: st } })}
+                          className={`rounded-xl border px-3 py-2 text-[12px] transition ${
+                            selected === st
+                              ? 'border-accent bg-accent-soft font-semibold text-accent'
+                              : 'border-line bg-bg-input text-ink-soft hover:bg-bg-hover hover:text-ink'
+                          }`}
+                        >
+                          {adoptStrategyLabel(t, st)}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                </div>
-              );
-            })()}
+                );
+              })()}
           </div>
         </SettingGroup>
-      </RaceSection>
-
-      <RaceSection title={t('raceRoleDefaults')}>
-        <RaceRoleColumns />
-        <RaceRoleRows
-          roles={RACE_ROLES}
-          values={roleValues}
-          modelOptions={modelOptions}
-          effortOptions={effortOptions}
-          engineOrder={engineOrder}
-          availability={raceAvailability}
-          mode="followDefault"
-          onChange={onRowChange}
-        />
       </RaceSection>
     </div>
   );

@@ -6,7 +6,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { RaceRoleConfigList } from './race/RaceRoleConfigList';
 import { MobileSelect, type SelectOption } from './SelectSheet';
 import { Segmented } from './Segmented';
-import { SettingGroup, SettingRow } from './SettingRow';
+import { SettingGroup, SettingRow, Toggle } from './SettingRow';
 import { haptics } from '../services/haptics';
 import { useT, type MobileMsgKey } from '../i18n';
 import type {
@@ -33,27 +33,6 @@ function Section({ title, children }: { title: string; children: ReactNode }): J
       <div className="mb-2 px-1 text-[12px] font-semibold text-ink-soft">{title}</div>
       {children}
     </section>
-  );
-}
-
-
-function Toggle({ checked, onChange }: { checked: boolean; onChange: (value: boolean) => void }): JSX.Element {
-  return (
-    <button
-      type="button"
-      aria-pressed={checked}
-      onClick={() => {
-        haptics.impact('light');
-        onChange(!checked);
-      }}
-      className="h-5 w-9 shrink-0 rounded-full transition active:scale-95"
-      style={{ background: checked ? 'var(--accent)' : 'var(--bg-active)' }}
-    >
-      <span
-        className="block h-4 w-4 rounded-full bg-white shadow-sm transition"
-        style={{ transform: checked ? 'translateX(18px)' : 'translateX(2px)' }}
-      />
-    </button>
   );
 }
 
@@ -114,15 +93,25 @@ export function RaceSettingsPanel({
   }
 
   const currentMode = race.defaultPreJudgeMode ?? 'off';
-  const roles: RemoteRaceRole[] = [
-    ...RACE_ROLES,
-    ...(currentMode === 'suggest' || currentMode === 'auto' ? (['preJudge'] as const) : []),
-  ];
   const strategies = RACE_ADOPT_STRATEGIES.filter((strategy) => race.enableRacerC || !strategy.endsWith('C'));
   const strategyOptions: SelectOption<RemoteRaceAdoptStrategy>[] = strategies.map((strategy) => ({
     value: strategy,
     label: t(STRATEGY_LABEL_KEYS[strategy]),
   }));
+  const renderRoleList = (roleList: readonly RemoteRaceRole[]): JSX.Element => (
+    <RaceRoleConfigList
+      roles={roleList}
+      values={race.roles}
+      engines={engines}
+      catalog={catalog}
+      allowEmptyDefault
+      showAgentPreset
+      rowDataAttr="data-race-role"
+      onChangeRole={(role, patch) =>
+        commit({ race: { roles: { [role]: patch as Partial<RemoteRaceRoleDefault> } } })
+      }
+    />
+  );
 
   return (
     <>
@@ -141,11 +130,21 @@ export function RaceSettingsPanel({
           </button>
         </div>
       )}
-      <Section title={t('raceLineup')}>
-        <SettingGroup>
+      <Section title={t('raceRoleDefaults')}>
+        {renderRoleList(RACE_ROLES)}
+        <SettingGroup className="mt-2.5">
           <SettingRow label={t('raceEnableCDefault')}>
-            <Toggle checked={race.enableRacerC} onChange={(enableRacerC) => commit({ race: { enableRacerC } })} />
+            <Toggle
+              checked={race.enableRacerC}
+              ariaLabel={t('raceEnableCDefault')}
+              onChange={(enableRacerC) => commit({ race: { enableRacerC } })}
+            />
           </SettingRow>
+        </SettingGroup>
+      </Section>
+
+      <Section title={t('raceFirePreJudgeLabel')}>
+        <SettingGroup>
           <div className="px-4 py-3">
             <div className="text-[13px] font-medium leading-snug text-ink">{t('racePreJudgeDefaultMode')}</div>
             <Segmented
@@ -174,21 +173,9 @@ export function RaceSettingsPanel({
             </SettingRow>
           )}
         </SettingGroup>
-      </Section>
-
-      <Section title={t('raceRoleDefaults')}>
-        <RaceRoleConfigList
-          roles={roles}
-          values={race.roles}
-          engines={engines}
-          catalog={catalog}
-          allowEmptyDefault
-          showAgentPreset
-          rowDataAttr="data-race-role"
-          onChangeRole={(role, patch) =>
-            commit({ race: { roles: { [role]: patch as Partial<RemoteRaceRoleDefault> } } })
-          }
-        />
+        {(currentMode === 'suggest' || currentMode === 'auto') && (
+          <div className="mt-2.5">{renderRoleList(['preJudge'])}</div>
+        )}
       </Section>
     </>
   );

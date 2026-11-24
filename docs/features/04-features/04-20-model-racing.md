@@ -535,7 +535,7 @@
 
 **② 主进程投影与写链（`src/main/remote/settingsProjection.ts` / `src/main/remote/rpcHandler.ts`）**：新增 `toRemoteRaceDefaults` 单一投影 —— 只下发公开四字段（`enableRacerC` / `defaultPreJudgeMode` / `defaultDesignateStrategy` / `roles`）与已知角色的 `engine` / `modelId` / `effort`，桌面专有开关绝不外发；`race.defaults`（发令面板预填）与 `PublicSettings.race`（设置页读）改为**共用这一个函数**，消除两处各写一套角色映射的漂移面。写链复用既有 `settings.update → SettingsStore.set → broadcastSettings`：`sanitizeRemotePublicPatch` 先合并出完整 `RaceSettings` 再落盘（`SettingsStore.set` 对 `race` 是整体替换，不先合并就会冲掉未投影字段），落库后广播桌面渲染层与其它在线手机，双端实时一致。
 
-**③ 手机端协议与面板（`mobile/src/rpc/protocol.ts` / `mobile/src/pages/SettingsPage.tsx` / `mobile/src/components/RaceSettingsPanel.tsx`）**：协议侧新增 `PublicSettings.race?`（旧桌面未下发时为 undefined）与 `PublicRaceSettingsPatch`（按角色 / 字段部分更新；`PublicSettingsPatch` 把 `race` 整表 Omit 后单独声明，杜绝手机端整表回写）。设置页在「引擎」之后新增「赛马」分类；面板分两块 —— **参赛阵容**（默认启用选手 C 开关 / AI 初审默认模式四档 Segmented / designate 模式下的默认采纳策略选择器，候选 A/B/C 随 C 开关增减）与**各角色默认**（选手 A/B/C、裁判、执行者、审计各一行「引擎 / 模型 / 思考深度」三列选择器；初审模式为「仅建议 / 全自动」时追加初审角色行）。每个角色只发最小 patch（如 `{ race: { roles: { racerA: { modelId, effort: '' } } } }`），切引擎同时清空旧模型与档位、切模型重置档位；本地乐观更新按角色深合并，服务端回包与 `settings.updated` 为权威对账。模型候选后续按 [§4.337](04-337-model-list-unified-reuse.md) 统一走 `@shared/modelCatalog`（provider 组头 + 短名 + 当前值哨兵），与对话内抽屉、赛马发令 / 调整同形。
+**③ 手机端协议与面板（`mobile/src/rpc/protocol.ts` / `mobile/src/pages/SettingsPage.tsx` / `mobile/src/components/RaceSettingsPanel.tsx`）**：协议侧新增 `PublicSettings.race?`（旧桌面未下发时为 undefined）与 `PublicRaceSettingsPatch`（按角色 / 字段部分更新；`PublicSettingsPatch` 把 `race` 整表 Omit 后单独声明，杜绝手机端整表回写）。设置页在「引擎」之后新增「赛马」分类；面板分两块 —— **参赛阵容**（默认启用选手 C 开关 / AI 初审默认模式四档 Segmented / designate 模式下的默认采纳策略选择器，候选 A/B/C 随 C 开关增减）与**各角色默认**（选手 A/B/C、裁判、执行者、审计各一行「引擎 / 模型 / 思考深度」三列选择器；初审模式为「仅建议 / 全自动」时追加初审角色行。**结构顺序已于 2026-11-25 对齐发令面板**：各角色默认 + 「默认启用第三选手（选手 C）」在前、AI 初审在后，契约 672，详见本文「设置 → 赛马」顺序对齐小节）。每个角色只发最小 patch（如 `{ race: { roles: { racerA: { modelId, effort: '' } } } }`），切引擎同时清空旧模型与档位、切模型重置档位；本地乐观更新按角色深合并，服务端回包与 `settings.updated` 为权威对账。模型候选后续按 [§4.337](04-337-model-list-unified-reuse.md) 统一走 `@shared/modelCatalog`（provider 组头 + 短名 + 当前值哨兵），与对话内抽屉、赛马发令 / 调整同形。
 
 **④ 边界与容错**：模型目录加载失败显式报错并可重试（旧实现静默吞掉会让下拉只剩「跟随引擎默认」、用户侧是「改了没反应」）；旧桌面未下发 `race` 时整块只读（复用 `mvReadOnly` 文案），不渲染任何可写控件；未安装引擎标注「（未安装）」并禁用；冻结引擎（antigravity）既有值只读展示、不进其它角色的新候选，服务端对冻结角色的远程写入整包拒绝（不因新设置面给冻结引擎新增配置能力）。
 
@@ -964,5 +964,32 @@
 **待用户实测**：① 语言切英文（English）发起一场三选手赛马，看顶部赛程电路：`Dual planning` / `Triple planning` 与 `Cross-rebuttal` 应**单行居中**在圆圈下方，不再折成两行；② 中文界面确认「双规划 / 三规划 / 交叉反驳」与回环标注「⟲ 修复 n 轮」观感不变；③ 审计失败进入修复回环后，回环弧两端仍正对 🛠 / 🛡 图标圆心（几何未受影响）。
 
 **行为口诀**：**「定宽节点簇里的阶段标签一律 `whitespace-nowrap` —— 英文长文案向留白溢出，不要去改簇宽（那会连带推翻连线与弧线几何）」**。
+
+## 双端「设置 → 赛马」结构顺序对齐发起赛马（2026-11-25 追加，契约 672）
+
+**用户诉求**：用户附桌面端「设置 → 赛马」截图提「**赛马设置应该把 AI 初审那块放到下面？这样才和对话里配置赛马时的结构顺序一致**」，随后裁定「**和赛马顺序一致**」（手机端一并调整）。
+
+**判据：功能设计遗漏 / 交互收口（非纯代码 bug）** —— 同一份赛马默认配置在两处呈现却用了两套顺序：发令面板（桌面 `RaceSetup` / 手机 `RaceFireSheet`）是「角色配置 → 同时启用第三选手（选手 C）→ 上下文摘录 / 工作目录 → AI 初审」；而双端「设置 → 赛马」自 2026-10-29 首版起把 `默认启用第三选手` 与 `AI 初审默认模式`（含 `指定选手` 的预置采纳策略、`仅建议 / 全自动` 的 `初审` 角色行）打包成前置「参赛阵容」分组压在「各角色默认」之上。`指定选手` 档因此出现依赖倒置：**先选采纳 A / B / C，再往下才看到 A / B / C 各配了什么引擎与模型**。
+
+**① 桌面端（`src/renderer/src/components/SettingsRace.tsx`）**：撤销「参赛阵容」分组，改为两组 ——
+- 第一组「各角色默认（引擎 / 模型 / 思考深度）」= `RaceRoleColumns` + `RaceRoleRows(RACE_ROLES)`（`mode="followDefault"`、`onRowChange` 语义不变），末尾紧跟 `SettingGroup mt-2` 内的「默认启用第三选手（选手 C）」`SettingRow` + `Toggle`（补 `ariaLabel`，供无障碍与测试精确定位）；
+- 第二组为独立「AI 初审」：四档 `seg-track` / `seg-pill` 动效胶囊（`data-active` + 隐形加粗占位层、`Tip` 悬浮说明）一字未动，`仅建议 / 全自动` 的 `初审` 角色行、`指定选手` 的预置采纳策略网格都收进该分组并位于模式选项下方（策略网格候选仍随 C 开关增减）；
+- 角色行统一走新抽出的 `renderRoleRows()`（主表与 `初审` 行同一渲染路径，避免两处再次漂移）。
+
+**② 手机端（`mobile/src/components/RaceSettingsPanel.tsx`）**：分组同步为「各角色默认」→「AI 初审」两节 ——
+- 首节 `RaceRoleConfigList(RACE_ROLES)` 之后补一张 `SettingGroup mt-2.5` 挂「默认启用第三选手（选手 C）」`SettingRow` + `Toggle`：**改用 `mobile/src/components/SettingRow.tsx` 的共享 `Toggle` 并传 `ariaLabel`，删除本文件内的重复实现**（与桌面同口径）；
+- 次节标题改用发令面同名键 `raceFirePreJudgeLabel`（「AI 初审」，双端叫法自此一致），内保留四档 `Segmented` 与 `指定选手` 时的策略 `MobileSelect`（`textOverflow="fade"`）；`仅建议 / 全自动` 的 `初审` 角色卡改为该分组下方的追加块，仍在页尾就地展开。
+
+**③ 搜索命中口径同步（`src/renderer/src/components/SettingsView.tsx`）**：`CATEGORY_SEARCH_TERMS.race` 用 `racePreJudgeLabel` 替掉已无渲染主体的 `raceLineup`，设置搜索输入「AI 初审」可命中「赛马」分类（`raceLineup` 文案键暂留未删，双端 i18n parity 不受影响）。
+
+**④ 回归锚点**：
+- `src/renderer/src/components/SettingsRace.piCatalog.test.tsx` 新增「结构顺序对齐发起赛马」——分组标题恰为 `['各角色默认（引擎 / 模型 / 思考深度）', 'AI 初审']`；`[data-race-role="auditor"]` → 第三选手开关行 → `AI 初审默认模式` 行 → `[data-race-role="preJudge"]` 逐级满足 `DOCUMENT_POSITION_FOLLOWING`，且 `preJudge` 行被初审模式行包含；`designate` 档的 `预置采纳策略` 网格同样在开关之后。
+- `mobile/src/pages/SettingsPage.raceDefaults.test.tsx` 新增同构顺序用例（两节标题、`auditor` → 开关 → 初审节；`指定选手` 策略按钮与 `初审` 角色行都归属第 2 节），并把开关定位由 `button[aria-pressed]` 改为 `button[aria-label="默认启用第三选手（选手 C）"]`（角色行的段选控件也带 `aria-pressed`，旧选择器会误命中）。
+
+**验证**：定向 6 文件 / **62 例全绿**（`SettingsRace.piCatalog.test.tsx` 4 例、`SettingsPage.raceDefaults.test.tsx` 7 例、`SettingRow.test.tsx` 8 例、`race/RaceSetup.test.tsx` 15 例、`test/i18nParity.test.ts` 17 例、`test/i18nEnglishPurity.test.ts` 11 例）；`npm run typecheck:node` / `typecheck:mobile` / `typecheck:tests` 通过，`typecheck:web` 当轮仅被并行会话新增的 `src/renderer/src/vite-env.d.ts` 引起的 3 个无关测试文件 `TS2578` 阻断（本改动文件 0 错误）；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `contract-verify` 全过；`npx oxlint` 改动文件 0 warning / 0 error。按契约 417 **未跑全量**。
+
+**待用户实测**：① 桌面端「设置 → 赛马」自上而下应是「各角色默认（引擎 / 模型 / 思考深度）」→「默认启用第三选手（选手 C）」开关 →「AI 初审」（切 `仅建议` 看 `初审` 行、切 `指定选手` 看预置采纳策略，均在底部就地展开）；② 手机端「设置 → 赛马」同上两节顺序，`初审` 角色卡在页尾展开；③ 双端改任一角色默认后回到发令面板，确认仍按新默认预填（配置读写链路未动）。
+
+**行为口诀**：**「设置页跟着发令面板排 —— 先配角色与选手 C，再定 AI 初审；初审的展开项留在初审分组里，不要再起一个前置『参赛阵容』」**。
 
 > [← 返回总览](../index.md)

@@ -163,4 +163,54 @@ describe('SettingsRace · Pi 目录懒加载', () => {
     expect(suggestBtn?.querySelector('span[aria-hidden]')?.className).toContain('font-semibold');
     expect(offBtn?.getAttribute('data-active')).toBe('false');
   });
+
+  it('结构顺序对齐发起赛马：各角色默认 + 启用选手 C 在上，AI 初审与展开项在下', async () => {
+    const baseRace = {
+      enableRacerC: false,
+      roles: {
+        racerA: { engine: 'codex', modelId: '', effort: '' },
+        racerB: { engine: 'codex', modelId: '', effort: '' },
+        judge: { engine: 'codex', modelId: '', effort: '' },
+        builder: { engine: 'codex', modelId: '', effort: '' },
+        auditor: { engine: 'codex', modelId: '', effort: '' },
+      },
+    };
+    const renderMode = async (defaultPreJudgeMode: 'suggest' | 'designate'): Promise<void> => {
+      await act(async () => {
+        root.render(
+          <RacePane
+            settings={{ language: 'zh', engineOrder: ['codex', 'pi'], race: { ...baseRace, defaultPreJudgeMode } } as unknown as AppSettings}
+            commit={vi.fn()}
+          />,
+        );
+      });
+      await flush();
+    };
+    const follows = (a: Element | null | undefined, b: Element | null | undefined): boolean =>
+      Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
+
+    await renderMode('suggest');
+    const titles = [...container.querySelectorAll('[data-settings-section-title]')].map((el) => el.textContent?.trim());
+    expect(titles).toEqual(['各角色默认（引擎 / 模型 / 思考深度）', 'AI 初审']);
+
+    const auditorRow = container.querySelector('[data-race-role="auditor"]');
+    const enableCRow = [...container.querySelectorAll('[data-settings-row]')].find((el) =>
+      el.textContent?.includes('默认启用第三选手（选手 C）'),
+    );
+    const preJudgeModeRow = [...container.querySelectorAll('[data-settings-row]')].find((el) =>
+      el.textContent?.includes('AI 初审默认模式'),
+    );
+    const preJudgeRoleRow = container.querySelector('[data-race-role="preJudge"]');
+    expect(follows(auditorRow, enableCRow)).toBe(true);
+    expect(follows(enableCRow, preJudgeModeRow)).toBe(true);
+    expect(follows(preJudgeModeRow, preJudgeRoleRow)).toBe(true);
+    expect(preJudgeModeRow?.contains(preJudgeRoleRow ?? null)).toBe(true);
+
+    await renderMode('designate');
+    const designateHeader = [...container.querySelectorAll('div')].find((el) => el.textContent?.trim() === '预置采纳策略');
+    const enableCRow2 = [...container.querySelectorAll('[data-settings-row]')].find((el) =>
+      el.textContent?.includes('默认启用第三选手（选手 C）'),
+    );
+    expect(follows(enableCRow2, designateHeader)).toBe(true);
+  });
 });

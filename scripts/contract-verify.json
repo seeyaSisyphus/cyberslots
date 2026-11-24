@@ -3113,6 +3113,17 @@
         "electron.vite.config.ts",
         "src/main/ipc/system.ipc.ts"
       ]
+    },
+    "672": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/SettingsRace.piCatalog.test.tsx",
+        "mobile/src/pages/SettingsPage.raceDefaults.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/SettingsRace.tsx",
+        "mobile/src/components/RaceSettingsPanel.tsx"
+      ]
     }
   }
 }
