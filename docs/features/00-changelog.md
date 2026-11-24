@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-24 追加（赛马插话（steer）等待送达与退回的双端可见性 —— 泳道底部等待行条 · 头部/电路/角色卡三处角标 · 主进程瞬态真源 + 双端同源投影，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的 2026-11-24 小节 · 契约 662）**：用户报「赛马插话就提示已用 steer 排队但没发出去，之前也看不到等待队列」，并选定「行条放泳道底部、被退回的指令也留在泳道底部、只复用现有行条壳组件」。
+> - **① 判据：功能设计遗漏（三处）** —— ①受理即报「✓ 已送达」（引擎受理 ≠ 读到；Kimi 一类不回传确认，回显要等当前工具结束，契约 504）；②等待期界面零痕迹（`messageId` 由主进程随机生成，渲染层无记录，也不在主对话队列里）；③回合末未被读取的 `steer.cancelled` 无人监听，指令静默消失。
+> - **② 共享域** —— `RacePendingSteer` + `RaceSteerableRole` + `RaceGroup.pendingSteers`（**进程内瞬态**，`toPersistedRaceGroup` 剥离，重启不复活假等待）；reducer 新增 `runtime.steerAccepted` / `steerConsumed` / `steerReturned` / `steerDismissed`（只删 `returned`，在途项必须走真实撤回），并在阶段切换、开修复轮、打断、`finish`、人工放行、角色会话退役时按 `stage-changed` / `halted` 自动把 `accepted` 翻 `returned`；事件 `race.steerPending` + 共享 `summarizeRaceSteerBadges` 供双端角标同源。
+> - **③ 主进程** —— `applyRaceSendSteering` 透传 `clientId` 并以 `replaceSteerId` 原子替换重发的退回项；新增 `cancelSteering` / `dismissSteering` / `getPendingSteerAttachments`；`RaceManager` 先于赛马归属过滤捕获 `user.echo` / `steer.cancelled` 对账；退回指令**不**变成下一条 prompt（契约 422）。
+> - **④ 通道** —— IPC `race:cancel-steering` / `race:dismiss-steering`，RPC `race.cancelSteer` / `race.dismissSteer`，`race.steer` 增 `clientId` / `fromSteerId`（复用已落盘附件，不重复落盘）。
+> - **⑤ 双端 UI** —— 桌面 `RaceSteerRail.tsx`（复用 `railRow` 五槽壳 + `CollapsibleGroup`，三态 sending / accepted / returned）；移动端 `RaceSteerRail.tsx`（`RailRow` 壳，仅 `active:opacity-70` 按压）；泳道底部常驻（不受 `steerable` 限制）、头部 💬 数字角标、赛程节点角标、手机端角色卡微胶囊；`raceSteeringSent` / `raceLaneSteerSent` 改为「引擎已受理，等待读取」。
+> - **⑥ 验证** —— 定向 **12 文件 / 173 例全绿**、`tsc` 四段 0 错误、`hooks-guard` / `check-reuse` / `ui-guard` / `rpc-wire` / `ipc-parity` / `arch-hub` 通过；按契约 417 **未跑全量**，真机待用户实测。
+> - **行为口诀**：**「受理不算送达，等引擎读了才消；退回不转下一条，留在泳道底部等重发」**。
+>
+> 最后更新：2026-11-24（**赛马插话等待送达与退回双端可见** —— 泳道底部等待行条 + 三处角标、`pendingSteers` 瞬态真源与自动退回、`race.cancelSteer` / `dismissSteer` 与附件复用；定向 12 文件 173 例 + `tsc` 四段全绿，真机待用户实测）
 > 🆕 **2026-11-24 追加（加号菜单切 Antigravity 账号的后台在途反馈 —— 会话级单飞锁 + `loading` Toast · 双端子菜单/抽屉就地进度 · 收起菜单不丢反馈，详见 [index.md](index.md) 同日条目与 [04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md](04-features/04-352-antigravity-account-fleet-and-channel-aware-failover.md) §16 · 契约 661）**：用户问「加号菜单里切换 agy 账号，切换过程应该有个 loading 类的提示？怎么设计」，并选定方案 B（允许收起、后台切号）。
 > - **① 判据：功能设计遗漏（两处）** —— 切号要过互斥锁 / 历史压缩与种子序列化 / 关闭旧账号实例 / 落盘（手机多一跳 RPC），耗时数百毫秒到数秒；桌面却把在途态存在子菜单局部 state（收起二级视图即销毁，重开可再点一次撞主进程互斥锁），且双端把「切号中」呈现成置灰而非「进行中」，移动端 `SelectSheet` 选完立刻关抽屉、反馈窗口为零。
 > - **② 在途态上提会话级 store** —— 桌面 `chatStore.antigravityAccountSwitching` + `switchAntigravityAccount`、手机 `remoteStore` 同名状态与 action：单飞锁、发起即 `loading` Toast、成功刷新槽位并清空旧模型/思考档 + 异步重拉目录、失败解锁并切告警 Toast；删掉两端局部 `switching` 与就地 Toast。

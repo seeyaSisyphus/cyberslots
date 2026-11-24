@@ -2996,6 +2996,23 @@
         "mobile/src/components/MobileAntigravitySessionSwitch.tsx",
         "mobile/src/components/SelectSheet.tsx"
       ]
+    },
+    "662": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/race/RaceOrchestrator.steer.test.ts",
+        "src/main/remote/rpcHandler.raceSteer.test.ts",
+        "src/renderer/src/components/race/RaceLane.test.tsx",
+        "mobile/src/components/RaceLaneSheet.test.tsx"
+      ],
+      "owner": [
+        "src/shared/raceReducer.ts",
+        "src/main/race/raceRoleSupport.ts",
+        "src/main/race/RaceOrchestrator.ts",
+        "src/main/race/RaceManager.ts",
+        "src/renderer/src/components/race/RaceSteerRail.tsx",
+        "mobile/src/components/RaceSteerRail.tsx"
+      ]
     }
   }
 }

@@ -92,6 +92,8 @@ function makeHost(opts: { hold?: string[]; steer?: boolean | 'absent'; canned?: 
     },
     emit: () => undefined,
     persist: () => undefined,
+    steerCapabilities: () => ({ confirmable: true, cancellable: true }),
+    cancelSteer: async () => 'cancelled',
   };
   const mode = opts.steer ?? true;
   if (mode !== 'absent') {
@@ -149,11 +151,26 @@ function makeRig(opts: {
     ...(opts.interrupted ? { interrupted: true } : {}),
   };
   const orch = new RaceOrchestrator(h.host, [group]);
-  // RaceManager 在 RPC 侧只暴露 get + sendSteering 直通（生产实现同款委托）。
+  // RaceManager 在 RPC 侧暴露 get + steer/cancel/dismiss/attachment 复用直通。
   const facade = {
     get: (id: string) => (id === RACE_ID ? group : null),
-    sendSteering: vi.fn((raceId: string, sessionId: string, text: string, attachments: string[] = []) =>
-      orch.sendSteering(raceId, sessionId, text, attachments),
+    sendSteering: vi.fn(
+      (
+        raceId: string,
+        sessionId: string,
+        text: string,
+        attachments: string[] = [],
+        opts?: { clientId?: string; replaceSteerId?: string },
+      ) => orch.sendSteering(raceId, sessionId, text, attachments, opts),
+    ),
+    cancelSteering: vi.fn((raceId: string, role: 'builder' | 'auditor', steerId: string) =>
+      orch.cancelSteering(raceId, role, steerId),
+    ),
+    dismissSteering: vi.fn((raceId: string, role: 'builder' | 'auditor', steerId: string) =>
+      orch.dismissSteering(raceId, role, steerId),
+    ),
+    getPendingSteerAttachments: vi.fn((raceId: string, role: 'builder' | 'auditor', steerId: string) =>
+      orch.getPendingSteerAttachments(raceId, role, steerId),
     ),
   };
   const rpc = new RpcHandler({
@@ -171,6 +188,7 @@ function makeRig(opts: {
   return {
     rpc,
     group,
+    orch,
     facade,
     h,
     /** 用 resume() 把当前阶段链推到「角色回合在飞」（与桌面/手机点「继续」同路径）。 */
@@ -442,6 +460,70 @@ describe('race.steer · 图片闸（拒收先于落盘）', () => {
     expect(err.message).toBe('race_invalid_state');
     expect(rig.facade.sendSteering).not.toHaveBeenCalled();
     expect(rig.h.steers).toEqual([]);
+  });
+});
+
+describe('race.cancelSteer & race.dismissSteer & fromSteerId 附件复用', () => {
+  it('M12 clientId 入队列 → race.cancelSteer → 退回后 fromSteerId 复用附件重发 → dismiss 清理', async () => {
+    const rig = makeRig({ hold: [BUILDER_SID] });
+    await rig.startLive();
+
+    await rig.rpc.handle(
+      'race.steer',
+      { raceId: RACE_ID, role: 'builder', text: '带图追加', images: images(1), clientId: 'rpc-s1' },
+      ctx,
+    );
+    expect(rig.group.pendingSteers?.builder?.map((s) => s.id)).toEqual(['rpc-s1']);
+
+    // cancelSteer 走 orch.cancelSteering，结果透出且保留退回附件路径
+    const cancelRes = await rig.rpc.handle(
+      'race.cancelSteer',
+      { raceId: RACE_ID, role: 'builder', steerId: 'rpc-s1' },
+      ctx,
+    );
+    expect(cancelRes).toEqual({ result: 'cancelled' });
+    expect(rig.group.pendingSteers?.builder?.[0]).toMatchObject({
+      id: 'rpc-s1',
+      status: 'returned',
+      returnReason: 'user',
+    });
+
+    // 重发时传 fromSteerId 且不重传图片：服务端自动复用已落盘附件路径并替换旧项
+    vi.mocked(saveRemoteAttachments).mockClear();
+    await rig.rpc.handle(
+      'race.steer',
+      { raceId: RACE_ID, role: 'builder', text: '', fromSteerId: 'rpc-s1', clientId: 'rpc-s2' },
+      ctx,
+    );
+    expect(saveRemoteAttachments).not.toHaveBeenCalled();
+    expect(rig.h.steers[1]).toEqual({
+      sessionId: BUILDER_SID,
+      text: '',
+      attachments: ['C:/tmp/saved-0.png'],
+    });
+    expect(rig.group.pendingSteers?.builder?.map((s) => s.id)).toEqual(['rpc-s2']);
+
+    // 退回后 dismiss 清除
+    rig.orch.onSteerReturned(BUILDER_SID, 'rpc-s2', 'engine');
+    const dismissRes = await rig.rpc.handle(
+      'race.dismissSteer',
+      { raceId: RACE_ID, role: 'builder', steerId: 'rpc-s2' },
+      ctx,
+    );
+    expect(dismissRes).toEqual({ ok: true });
+    expect(rig.group.pendingSteers?.builder).toBeUndefined();
+  });
+
+  it('M13 非法 cancelSteer / dismissSteer 参数 → -32602 invalid_params', async () => {
+    const rig = makeRig({ hold: [BUILDER_SID] });
+    const e1 = await rpcError(
+      rig.rpc.handle('race.cancelSteer', { raceId: RACE_ID, role: 'racerA', steerId: 'x' }, ctx),
+    );
+    expect(e1.code).toBe(-32602);
+    const e2 = await rpcError(
+      rig.rpc.handle('race.dismissSteer', { raceId: RACE_ID, role: 'builder', steerId: '' }, ctx),
+    );
+    expect(e2.code).toBe(-32602);
   });
 });
 

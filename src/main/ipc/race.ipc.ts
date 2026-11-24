@@ -5,7 +5,7 @@
 import { statSync } from 'node:fs';
 import { IPC } from '@shared/ipc';
 import { imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
-import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
+import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig, RaceSteerableRole } from '@shared/race';
 import { inlineImageMime } from '../engine/attachments';
 import { handleIpc as handle } from '../util/ipcHandle';
 import type { IpcRegisterContext } from './types';
@@ -38,26 +38,49 @@ export function registerRaceIpc({ race, apps }: IpcRegisterContext): void {
   handle(IPC.raceCancel, (_e, raceId: string) => apps.raceControl.cancel(raceId));
   handle(IPC.raceAcceptPreJudge, (_e, raceId: string) => apps.raceControl.acceptPreJudge(raceId));
   handle(IPC.raceDismissPreJudge, (_e, raceId: string) => apps.raceControl.dismissPreJudge(raceId));
-  handle(IPC.raceSendSteering, (_e, raceId: string, sessionId: string, text: string, attachments?: string[]) => {
-    const group = race.get(raceId);
-    const role = group?.sessions.builder === sessionId && (group.stage === 'building' || group.stage === 'repairing')
-      ? 'builder' : group?.sessions.auditor === sessionId && group.stage === 'auditing' ? 'auditor' : undefined;
-    if (!group || !role || group.interrupted) throw new Error('race_not_steerable');
-    if (attachments !== undefined) {
-      if (!Array.isArray(attachments) || attachments.length > imageLimitForEngine(group.roles[role].engine)) {
-        throw new Error('race_invalid_image_attachment');
-      }
-      let totalBytes = 0;
-      for (const path of attachments) {
-        if (typeof path !== 'string' || !inlineImageMime(path)) throw new Error('race_invalid_image_attachment');
-        try {
-          totalBytes += statSync(path).size;
-        } catch {
+  handle(
+    IPC.raceSendSteering,
+    (
+      _e,
+      raceId: string,
+      sessionId: string,
+      text: string,
+      attachments?: string[],
+      opts?: { clientId?: string; replaceSteerId?: string },
+    ) => {
+      const group = race.get(raceId);
+      const role = group?.sessions.builder === sessionId && (group.stage === 'building' || group.stage === 'repairing')
+        ? 'builder' : group?.sessions.auditor === sessionId && group.stage === 'auditing' ? 'auditor' : undefined;
+      if (!group || !role || group.interrupted) throw new Error('race_not_steerable');
+      if (attachments !== undefined) {
+        if (!Array.isArray(attachments) || attachments.length > imageLimitForEngine(group.roles[role].engine)) {
           throw new Error('race_invalid_image_attachment');
         }
-        if (totalBytes > MOBILE_IMAGE_BASE64_MAX * 0.75) throw new Error('race_invalid_image_attachment');
+        let totalBytes = 0;
+        for (const path of attachments) {
+          if (typeof path !== 'string' || !inlineImageMime(path)) throw new Error('race_invalid_image_attachment');
+          try {
+            totalBytes += statSync(path).size;
+          } catch {
+            throw new Error('race_invalid_image_attachment');
+          }
+          if (totalBytes > MOBILE_IMAGE_BASE64_MAX * 0.75) throw new Error('race_invalid_image_attachment');
+        }
       }
-    }
-    return apps.raceControl.sendSteering(raceId, sessionId, text, attachments);
-  });
+      const cleanOpts =
+        opts && typeof opts === 'object'
+          ? {
+              ...(typeof opts.clientId === 'string' && opts.clientId.trim() ? { clientId: opts.clientId.trim().slice(0, 128) } : {}),
+              ...(typeof opts.replaceSteerId === 'string' && opts.replaceSteerId.trim() ? { replaceSteerId: opts.replaceSteerId.trim().slice(0, 128) } : {}),
+            }
+          : undefined;
+      return apps.raceControl.sendSteering(raceId, sessionId, text, attachments, cleanOpts);
+    },
+  );
+  handle(IPC.raceCancelSteering, (_e, raceId: string, role: RaceSteerableRole, steerId: string) =>
+    apps.raceControl.cancelSteering(raceId, role, steerId),
+  );
+  handle(IPC.raceDismissSteering, (_e, raceId: string, role: RaceSteerableRole, steerId: string) =>
+    apps.raceControl.dismissSteering(raceId, role, steerId),
+  );
 }

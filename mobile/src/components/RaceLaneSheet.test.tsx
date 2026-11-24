@@ -304,7 +304,7 @@ describe("RaceLaneSheet 执行过程渲染", () => {
     expect(r.host.textContent ?? "").toContain("Let me search common dev directories.");
   });
 
-  it("完整对话脉络：继承消息不进入过程流，顶部显示文本重放回执", async () => {
+  it("完整对话脉络：继承消息不进入过程流，交接与裁剪说明按整列排列", async () => {
     const race: RaceViewModel<string> = {
       ...RACE,
       roleViews: {
@@ -319,9 +319,19 @@ describe("RaceLaneSheet 执行过程渲染", () => {
     const r = await renderSheet(RUNNING_MSGS, { race });
     root = r.root;
     expect(r.host.textContent).toContain('继续搜索');
-    expect(r.host.querySelector('[data-testid="race-context-handover"]')?.textContent).toContain('已注入筛选后的对话上下文 · 1 轮');
-    expect(r.host.querySelector('[data-testid="race-context-handover"]')?.textContent).toContain('文本重放');
-    expect(r.host.querySelector('[data-testid="race-context-handover"]')?.textContent).toContain('含工具输出裁剪');
+    const hint = r.host.querySelector('[data-testid="race-context-handover"]');
+    const copy = hint?.querySelector('[data-testid="race-context-handover-copy"]');
+    const trimmed = hint?.querySelector('[data-testid="race-context-handover-trimmed"]');
+    expect(hint?.className).toContain('items-start');
+    expect(hint?.children).toHaveLength(2);
+    expect(hint?.querySelector('svg')?.getAttribute('class')).toContain('mt-1');
+    expect(copy?.className).toContain('min-w-0');
+    expect(copy?.children).toHaveLength(2);
+    expect(copy?.firstElementChild?.className).toContain('block');
+    expect(trimmed?.className).toContain('block');
+    expect(hint?.textContent).toContain('已注入筛选后的对话上下文 · 1 轮');
+    expect(hint?.textContent).toContain('文本重放');
+    expect(hint?.textContent).toContain('含工具输出裁剪');
   });
 
   it("协议级仅排定注入时显示待注入，不提前宣称已完成", async () => {
@@ -341,6 +351,8 @@ describe("RaceLaneSheet 执行过程渲染", () => {
     expect(hint).toContain('等待首条任务投递');
     expect(hint).toContain('· 2 轮');
     expect(hint).not.toContain('已注入筛选后的对话上下文');
+    expect(r.host.querySelector('[data-testid="race-context-handover-copy"]')?.children).toHaveLength(1);
+    expect(r.host.querySelector('[data-testid="race-context-handover-trimmed"]')).toBeNull();
   });
 
   it("hideTurnStats 过滤 turn_end 统计行", () => {
@@ -1183,5 +1195,116 @@ describe('RaceLaneSheet 单角色操作', () => {
     expect(r1.host.querySelector('button[aria-label="停止此角色"]')).toBeNull();
     expect(r1.host.querySelector('button[aria-label="补充指令"]')).toBeNull();
     expect(r1.host.querySelector('button[aria-label="重试"]')).toBeNull();
+  });
+});
+
+describe("RaceLaneSheet 底部 RaceSteerRail 等待与退回交互", () => {
+  let root: Root | null = null;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: "zh" });
+    callMock.mockClear();
+  });
+
+  afterEach(async () => {
+    if (root) await act(async () => root?.unmount());
+    root = null;
+    document.body.innerHTML = "";
+    useRemoteStore.setState({ toast: null });
+  });
+
+  it("渲染 accepted 与 returned 状态并支持撤回 / 移除 / 重发 / 编辑复用附件", async () => {
+    const raceWithSteers: RaceViewModel<string> = {
+      ...BUILDER_RACE,
+      roleViews: {
+        ...BUILDER_RACE.roleViews,
+        builder: {
+          ...BUILDER_RACE.roleViews.builder!,
+          pendingSteers: [
+            {
+              id: "m-acc",
+              sessionId: "sess-builder",
+              text: "请先跑检查",
+              attachmentCount: 0,
+              createdAt: 1,
+              elapsedMs: 5000,
+              status: "accepted",
+              confirmable: false,
+              cancellable: true,
+            },
+            {
+              id: "m-ret",
+              sessionId: "sess-builder",
+              text: "带上附图检查",
+              attachmentCount: 2,
+              createdAt: 1,
+              status: "returned",
+              returnReason: "engine",
+              confirmable: true,
+              cancellable: false,
+            },
+          ],
+        },
+      },
+    };
+    const r = await renderSheet(RUNNING_MSGS, { race: raceWithSteers, role: "builder" });
+    root = r.root;
+
+    const rail = r.host.querySelector("[data-race-steer-rail]");
+    expect(rail).not.toBeNull();
+    expect(rail?.textContent).toContain("1 条待读取");
+    expect(rail?.textContent).toContain("1 条已退回");
+    expect(rail?.textContent).toContain("不推送已读回执");
+    expect(rail?.textContent).toContain("2 个附件");
+
+    const rpcCalls: Array<{ method: string; params: unknown }> = [];
+    callMock.mockImplementation(async (method: string, params?: unknown) => {
+      rpcCalls.push({ method, params });
+      if (method === "race.cancelSteer") return "cancelled";
+      if (method === "race.dismissSteer") return { ok: true };
+      if (method === "race.steer") return { delivery: "steered" };
+      return {};
+    });
+
+    await clickEl(rail?.querySelector('[data-race-steer-item="m-acc"] button[aria-label="撤回"]'));
+    await clickEl(rail?.querySelector('[data-race-steer-item="m-ret"] button[aria-label="移除"]'));
+    await clickEl(rail?.querySelector('[data-race-steer-item="m-ret"] button[aria-label="重发"]'));
+
+    expect(rpcCalls.find((c) => c.method === "race.cancelSteer")?.params).toEqual({
+      raceId: "r1",
+      role: "builder",
+      steerId: "m-acc",
+    });
+    expect(rpcCalls.find((c) => c.method === "race.dismissSteer")?.params).toEqual({
+      raceId: "r1",
+      role: "builder",
+      steerId: "m-ret",
+    });
+    expect(rpcCalls.find((c) => c.method === "race.steer")?.params).toMatchObject({
+      raceId: "r1",
+      role: "builder",
+      text: "带上附图检查",
+      fromSteerId: "m-ret",
+    });
+
+    // 点编辑回填仅附件退回项：无新文件也可直接点发送，并附带 fromSteerId
+    const editBtn = rail?.querySelector('[data-race-steer-item="m-ret"] button[aria-label="编辑"]');
+    await clickEl(editBtn);
+    expect(r.host.textContent).toContain("将沿用原退回指令的 2 个附件");
+    expect(findSendButton(r.host)?.disabled).toBe(false);
+
+    rpcCalls.length = 0;
+    await clickEl(findSendButton(r.host));
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    const steerCall = rpcCalls.find((c) => c.method === "race.steer")?.params as Record<string, unknown>;
+    expect(steerCall).toMatchObject({
+      raceId: "r1",
+      role: "builder",
+      text: "带上附图检查",
+      fromSteerId: "m-ret",
+    });
+    expect(typeof steerCall?.clientId).toBe("string");
   });
 });

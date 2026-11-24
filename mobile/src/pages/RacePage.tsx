@@ -9,7 +9,7 @@
  */
 
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { ArrowLeft, ArrowUpRight, CircleAlert, Play, RotateCcw, Scissors, SlidersHorizontal, Square, Undo2, X } from 'lucide-react';
+import { ArrowLeft, CircleAlert, Maximize2, Play, RotateCcw, Scissors, SlidersHorizontal, Square, Undo2, X } from 'lucide-react';
 
 import { useI18nStore, useT } from '../i18n';
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
@@ -35,6 +35,7 @@ import {
   pitRolesForStageView,
   resolveRaceAdoptRacer,
   resolveRaceSurfaceActions,
+  summarizeRaceSteerBadges,
 } from '@shared/raceViewModel';
 import { fmtCost, fmtTokens } from '@shared/format';
 import type { RemoteRaceArtifactKind } from '../rpc/protocol';
@@ -416,6 +417,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   );
   const hasRacerC = Boolean(race?.roles.racerC);
   const surface = race ? resolveRaceSurfaceActions(race, { platform: 'mobile', errorDismissed }) : null;
+  const steerBadges = useMemo(() => (race ? summarizeRaceSteerBadges(race) : {}), [race]);
 
   if (!race) {
     // 尚未成功同步过 race.list：优先显示加载态并继续轮询，而不是直接
@@ -456,9 +458,10 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
       </div>
     );
   }
-  // 进度秩（已到达语义）：权威预计算在 RaceViewModel。
+  // 进度秩（已到达语义）：circuitRank 在 repairing 阶段等于 auditing（4），而进度条
+  // 画到「当前节点」building（3）而非越过到审计（与桌面 RaceCircuit 连线同口径）。
   const currentIdx = race.circuitRank;
-  const fillIdx = race.fillRank;
+  const fillIdx = race.stage === 'repairing' ? raceCircuitRank('building') : currentIdx;
 
   const stageShortLabel = (stage: RaceStage): string => {
     switch (stage) {
@@ -625,10 +628,10 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         >
 
           {/* 阶段轨道时间轴：6 节点水平分布 */}
-          <div className="relative pt-1.5 pb-0.5">
+          <div className="relative isolate pt-1.5 pb-0.5">
             {/* 贯穿底线：居中在圆点中心高度 (6px padding-top + 11px 半径 = 17px) */}
             <div
-              className="absolute top-[17px] h-[2px] -translate-y-1/2 rounded-full"
+              className="absolute top-[17px] z-0 h-[2px] -translate-y-1/2 rounded-full"
               style={{
                 left: 'calc(100% / 12)',
                 right: 'calc(100% / 12)',
@@ -637,7 +640,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
             />
             {/* 已完成部分高亮线 */}
             <div
-              className="absolute top-[17px] h-[2px] -translate-y-1/2 rounded-full transition-all duration-300"
+              className="absolute top-[17px] z-0 h-[2px] -translate-y-1/2 rounded-full transition-all duration-300"
               style={{
                 left: 'calc(100% / 12)',
                 width: `calc((100% - 100% / 6) * ${Math.min(1, Math.max(0, fillIdx / (STAGE_ORDER.length - 1)))})`,
@@ -645,7 +648,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
               }}
             />
             {/* 6 节点网格 */}
-            <div className="relative grid grid-cols-6 items-start gap-0.5">
+            <div className="relative z-10 grid grid-cols-6 items-start gap-0.5">
               {STAGE_ORDER.map((stage, i) => {
                 const rank = raceCircuitRank(stage);
                 const isPassed = rank < currentIdx;
@@ -655,39 +658,56 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const isLooping = race.stage === 'repairing' && stage === 'auditing';
                 const isReached = rank <= currentIdx;
                 const isRunning = isCurrent && !isTerminalStage(race.stage) && !race.interrupted;
+                const stageBadge =
+                  stage === 'building'
+                    ? steerBadges.building
+                    : stage === 'auditing'
+                      ? steerBadges.auditing
+                      : undefined;
 
                 return (
                   <div key={stage} className="flex flex-col items-center text-center">
-                    {/* 节点微徽标 */}
-                    <div
-                      className={`relative z-10 flex h-[22px] w-[22px] items-center justify-center rounded-full text-[10px] font-semibold transition-all ${
-                        isCurrent || isLooping ? 'scale-110' : ''
-                      }`}
-                      style={{
-                        background: isLooping
-                          ? 'color-mix(in srgb, var(--err) 12%, transparent)'
-                          : isCurrent
-                            ? 'var(--accent)'
-                            : isPassed
-                              ? 'var(--accent-soft)'
-                              : 'var(--bg-input)',
-                        color: isLooping
-                          ? 'var(--err)'
-                          : isCurrent
-                            ? '#fff'
-                            : isPassed
+                    {/* 节点微徽标：将星轨拆为非缩放兄弟节点，避免 scale-110/阴影与动态 SVG 合成层冲突导致圆片丢失 */}
+                    <div className="relative z-10 flex h-[22px] w-[22px] items-center justify-center">
+                      <div
+                        className={`relative z-10 flex h-[22px] w-[22px] items-center justify-center rounded-full text-[10px] font-semibold transition-colors ${
+                          isCurrent || isLooping ? 'scale-110' : ''
+                        }`}
+                        style={{
+                          background: isLooping
+                            ? 'color-mix(in srgb, var(--err) 12%, transparent)'
+                            : isCurrent
                               ? 'var(--accent)'
-                              : 'var(--ink-faint)',
-                        border: isLooping
-                          ? '1px solid var(--err)'
-                          : isCurrent
-                            ? '2px solid color-mix(in srgb, var(--accent) 35%, transparent)'
-                            : '1px solid var(--line)',
-                        boxShadow: isCurrent ? '0 0 10px color-mix(in srgb, var(--accent) 45%, transparent)' : 'none',
-                      }}
-                    >
-                      {isPassed && !isCurrent ? '✓' : i + 1}
-                      {isRunning && <PlanetOrbit />}
+                              : isPassed
+                                ? 'var(--accent-soft)'
+                                : 'var(--bg-input)',
+                          color: isLooping
+                            ? 'var(--err)'
+                            : isCurrent
+                              ? '#fff'
+                              : isPassed
+                                ? 'var(--accent)'
+                                : 'var(--ink-faint)',
+                          border: isLooping
+                            ? '1px solid var(--err)'
+                            : isCurrent
+                              ? '2px solid color-mix(in srgb, var(--accent) 35%, transparent)'
+                              : '1px solid var(--line)',
+                          boxShadow: isCurrent ? '0 0 10px color-mix(in srgb, var(--accent) 45%, transparent)' : 'none',
+                        }}
+                      >
+                        {isPassed && !isCurrent ? '✓' : i + 1}
+                      </div>
+                      {isRunning && <PlanetOrbit orbitRadius={15} className="z-20" />}
+                      {stageBadge && stageBadge.count > 0 && (
+                        <span
+                          data-race-circuit-steer-badge={stage}
+                          className="absolute -right-2 -top-1.5 z-30 flex h-3.5 min-w-[14px] items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none text-white shadow-sm"
+                          style={{ background: stageBadge.returned ? 'var(--warn)' : 'var(--accent)' }}
+                        >
+                          {stageBadge.count}
+                        </span>
+                      )}
                     </div>
 
                     {/* 节点文案：mt-2.5 预留充足垂直呼吸空间，彻底杜绝星芒与文字重叠 */}
@@ -993,7 +1013,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                           <SlidersHorizontal size={14} />
                         </RoleActionButton>
                       )}
-                      <ArrowUpRight size={11} className="text-ink-faint shrink-0" />
+                      <Maximize2 size={13} className="text-ink-faint shrink-0" />
                     </div>
                   </div>
                 );
@@ -1068,6 +1088,35 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                         {view.activity}
                       </div>
                     )}
+                    {(() => {
+                      const steers = view?.pendingSteers;
+                      if (!steers?.length) return null;
+                      const waitN = steers.filter((s) => s.status === 'accepted').length;
+                      const retN = steers.filter((s) => s.status === 'returned').length;
+                      return (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          {waitN > 0 && (
+                            <span
+                              className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                            >
+                              {t('raceRoleSteerWaiting', { n: waitN })}
+                            </span>
+                          )}
+                          {retN > 0 && (
+                            <span
+                              className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                              style={{
+                                background: 'color-mix(in srgb, var(--warn) 16%, transparent)',
+                                color: 'var(--warn)',
+                              }}
+                            >
+                              {t('raceRoleSteerReturned', { n: retN })}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                     {view && (view.inputTokens != null || view.outputTokens != null || (view.costUsd ?? 0) > 0) && (
                       <div className="mt-1.5 inline-flex items-center gap-x-4 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
                         <span className="inline-flex items-center gap-1">
@@ -1105,7 +1154,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                           <SlidersHorizontal size={14} />
                         </RoleActionButton>
                       )}
-                      <ArrowUpRight size={11} className="text-ink-faint shrink-0" />
+                      <Maximize2 size={13} className="text-ink-faint shrink-0" />
                     </div>
                   </div>
                 );

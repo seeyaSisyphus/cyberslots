@@ -30,10 +30,12 @@ import { BrandHero } from './BrandHero';
 import { BrandSpinner } from './BrandSpinner';
 import { EngineIcon } from './EngineIcon';
 import { RaceRoleElapsed } from './RaceRoleElapsed';
+import RaceSteerRail, { type MobileSendingSteerItem } from './RaceSteerRail';
 import { MOBILE_ROLE_KEYS, MOBILE_ROLE_SHORT_KEYS, mobileMemberDotStyle, mobileRoleDisplayText } from './RaceStatusPill';
 import { PlanetOrbit } from './PlanetOrbit';
 import { fmtTokens } from '@shared/format';
-import type { RaceRole } from '@shared/race';
+import type { RacePendingSteer, RaceRole, RaceSteerableRole } from '@shared/race';
+import type { SteerCancelResult } from '@shared/types';
 import type { RaceMemberStatus } from '@shared/raceMemberStatus';
 import { resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
 import { resolveRaceSurfaceActions, roleStatusForStageView, type RaceViewModel } from '@shared/raceViewModel';
@@ -274,15 +276,18 @@ export default function RaceLaneSheet({
   // ── 💬 人工补充指令（执行者/审计员运行中；含图片附件）─────────────────
   // 只在**正在施工/审计**的角色泳道开放：选手规划/反驳阶段严禁人工插话（会污染
   // 竞赛公平），执行/审计环节才是人机协同的补充通道；角色停跑即无入口。
-  const steerRole = shownRole === 'builder' || shownRole === 'auditor' ? shownRole : null;
+  const steerRole: RaceSteerableRole | null = shownRole === 'builder' || shownRole === 'auditor' ? shownRole : null;
   const activeLaneActions = shownRole ? surface?.laneHeader[shownRole] : undefined;
   const canSteer = Boolean(role && activeLaneActions?.showSteer);
+  const rolePendingSteers = steerRole ? race?.roleViews?.[steerRole]?.pendingSteers : undefined;
   const [steerOpen, setSteerOpen] = useState(false);
   const [steerText, setSteerText] = useState('');
   const [steerImages, setSteerImages] = useState<LocalImage[]>([]);
   /** 非图片文档草稿（PDF / Office / 文本 / 代码）：与图片同生命周期（换道/成功清空）。 */
   const [steerDocs, setSteerDocs] = useState<DraftDocument[]>([]);
   const [steerSending, setSteerSending] = useState(false);
+  const [sendingSteers, setSendingSteers] = useState<MobileSendingSteerItem[]>([]);
+  const [editingSteer, setEditingSteer] = useState<{ id: string; attachmentCount: number } | null>(null);
   const steerFileRef = useRef<HTMLInputElement>(null);
   /** 文档选择器（与图片选择器分离：accept 白名单不同，共用会互相污染）。 */
   const steerDocRef = useRef<HTMLInputElement>(null);
@@ -306,11 +311,96 @@ export default function RaceLaneSheet({
     setSteerImages([]);
     setSteerDocs([]);
     setSteerSending(false);
+    setSendingSteers([]);
+    setEditingSteer(null);
   }, [raceId, role]);
   // 角色转停（冲线/失败/等待）立即收起输入器：不给已停的泳道留可发送的假入口。
   useEffect(() => {
     if (!canSteer) setSteerOpen(false);
   }, [canSteer]);
+
+  const makeSteerId = (): string =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `steer-${crypto.randomUUID()}`
+      : `steer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+  const hasEditableSource = Boolean(
+    editingSteer && rolePendingSteers?.some((s) => s.id === editingSteer.id && s.status === 'returned'),
+  );
+  const hasKeptAttachments = Boolean(
+    hasEditableSource && (editingSteer?.attachmentCount ?? 0) > 0 && steerImages.length === 0 && steerDocs.length === 0,
+  );
+  const persistedIds = new Set((rolePendingSteers ?? []).map((s) => s.id));
+  const inFlightSendingCount = sendingSteers.filter((s) => !persistedIds.has(s.id)).length;
+  const railSteerCount = (rolePendingSteers?.length ?? 0) + inFlightSendingCount;
+  const railHasReturned = Boolean(rolePendingSteers?.some((s) => s.status === 'returned'));
+
+  const dispatchSteerRpc = async ({
+    text,
+    roleAtSend,
+    imagesPayload,
+    attachmentsPayload,
+    timeoutItems,
+    fromSteerId,
+    attachmentCount,
+  }: {
+    text: string;
+    roleAtSend: RaceSteerableRole;
+    imagesPayload?: Array<{ mime: string; dataBase64: string }>;
+    attachmentsPayload?: ReturnType<typeof draftDocumentsToPayload>;
+    timeoutItems: Array<LocalImage | DraftDocument>;
+    fromSteerId?: string;
+    attachmentCount: number;
+  }): Promise<boolean> => {
+    const gen = steerGenRef.current;
+    const clientId = makeSteerId();
+    setSendingSteers((prev) => [
+      ...prev,
+      { id: clientId, text, attachmentCount, createdAt: Date.now() },
+    ]);
+    try {
+      const ack = await client.call<{ delivery: 'steered' }>(
+        'race.steer',
+        {
+          raceId,
+          role: roleAtSend,
+          text,
+          clientId,
+          ...(fromSteerId ? { fromSteerId } : {}),
+          ...(imagesPayload?.length ? { images: imagesPayload } : {}),
+          // 文档走独立字段：服务端与 images 合并后统一校验落盘（兼容两代客户端）。
+          ...(attachmentsPayload?.length ? { attachments: attachmentsPayload } : {}),
+        },
+        // 超时随载荷体积缩放（图片 + 文档 + 文本，与发送类 RPC 同口径），基线 30s。
+        sendTimeoutMs(timeoutItems, 30_000, text),
+      );
+      if (ack?.delivery !== 'steered') throw new Error('race_steer_unsupported');
+      // 只通知当前仍在看的泳道；换道/离场后的迟到回执不得打断新泳道。
+      if (steerGenRef.current === gen) {
+        showToast(t('raceLaneSteerSent', { role: t(MOBILE_ROLE_KEYS[roleAtSend]) }));
+      }
+      void useRemoteStore.getState().refreshRaces?.();
+      return steerGenRef.current === gen;
+    } catch (err) {
+      if (steerGenRef.current === gen) {
+        // race.* 的状态/能力拒绝是机器码，给人类读的是「未送达，草稿保留」。
+        const reason = err instanceof Error ? err.message : '';
+        const fallback = t('raceLaneSteerFailed', { role: t(MOBILE_ROLE_KEYS[roleAtSend]) });
+        showToast(
+          reason === 'race_not_steerable' || reason === 'race_steer_unsupported' || reason === 'race_invalid_state'
+            ? fallback
+            : reason.includes('attachment')
+              ? attachmentSendErrorMessage(reason)
+              : rpcErrorMessage(err, fallback),
+        );
+      }
+      return false;
+    } finally {
+      if (steerGenRef.current === gen) {
+        setSendingSteers((prev) => prev.filter((s) => s.id !== clientId));
+      }
+    }
+  };
 
   /** 发送补充指令（文本/图片/文档至少其一）。桌面 race.steer 仅在**引擎确认注入**后
    *  回执成功；引擎不支持/当前不可引导/角色未运行一律 4xxx 抛错 —— 失败保留
@@ -319,7 +409,7 @@ export default function RaceLaneSheet({
     const text = steerText.trim();
     const roleAtSend = steerRole;
     if (!roleAtSend || !canSteer || steerSending) return;
-    if (!text && steerImages.length === 0 && steerDocs.length === 0) return;
+    if (!text && steerImages.length === 0 && steerDocs.length === 0 && !hasKeptAttachments) return;
     // 图片配额判据走共享 imageDraftIssue（张数/体积/未编码完成），额度按本角色引擎 —— 超限保留草稿。
     const issue = imageDraftIssue(steerImages, undefined, { limit: steerImageLimit, byteLimit: MOBILE_IMAGE_BASE64_MAX });
     if (issue) {
@@ -349,47 +439,73 @@ export default function RaceLaneSheet({
       showToast(t('attachmentTooLarge'));
       return;
     }
-    const gen = steerGenRef.current;
+    const replaceId = hasEditableSource ? editingSteer!.id : undefined;
+    const attachmentCount =
+      steerImages.length + steerDocs.length || (hasKeptAttachments ? editingSteer!.attachmentCount : 0);
     setSteerSending(true);
     try {
-      const ack = await client.call<{ delivery: 'steered' }>(
-        'race.steer',
-        {
-          raceId,
-          role: roleAtSend,
-          text,
-          ...(steerImages.length
-            ? { images: steerImages.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })) }
-            : {}),
-          // 文档走独立字段：服务端与 images 合并后统一校验落盘（兼容两代客户端）。
-          ...(steerDocs.length ? { attachments: draftDocumentsToPayload(steerDocs) } : {}),
-        },
-        // 超时随载荷体积缩放（图片 + 文档 + 文本，与发送类 RPC 同口径），基线 30s。
-        sendTimeoutMs([...steerImages, ...steerDocs], 30_000, text),
-      );
-      if (ack?.delivery !== 'steered') throw new Error('race_steer_unsupported');
-      // 只通知当前仍在看的泳道；换道/离场后的迟到回执不得打断新泳道。
-      if (steerGenRef.current === gen) {
-        showToast(t('raceLaneSteerSent', { role: t(MOBILE_ROLE_KEYS[roleAtSend]) }));
+      const ok = await dispatchSteerRpc({
+        text,
+        roleAtSend,
+        imagesPayload: steerImages.length
+          ? steerImages.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 }))
+          : undefined,
+        attachmentsPayload: steerDocs.length ? draftDocumentsToPayload(steerDocs) : undefined,
+        timeoutItems: [...steerImages, ...steerDocs],
+        fromSteerId: replaceId,
+        attachmentCount,
+      });
+      if (ok) {
         setSteerText('');
         setSteerImages([]);
         setSteerDocs([]);
+        setEditingSteer(null);
         setSteerOpen(false);
       }
-    } catch (err) {
-      if (steerGenRef.current === gen) {
-        // race.* 的状态/能力拒绝是机器码，给人类读的是「未送达，草稿保留」。
-        const reason = err instanceof Error ? err.message : '';
-        const fallback = t('raceLaneSteerFailed', { role: t(MOBILE_ROLE_KEYS[roleAtSend]) });
-        showToast(reason === 'race_not_steerable' || reason === 'race_steer_unsupported' || reason === 'race_invalid_state'
-          ? fallback
-          : reason.includes('attachment')
-            ? attachmentSendErrorMessage(reason)
-            : rpcErrorMessage(err, fallback));
-      }
     } finally {
-      if (steerGenRef.current === gen) setSteerSending(false);
+      setSteerSending(false);
     }
+  };
+
+  const handleCancelSteer = async (steerId: string): Promise<SteerCancelResult> => {
+    if (!steerRole) return 'unknown';
+    const res = await client.call<SteerCancelResult>('race.cancelSteer', {
+      raceId,
+      role: steerRole,
+      steerId,
+    });
+    void useRemoteStore.getState().refreshRaces?.();
+    return res;
+  };
+
+  const handleDismissSteer = async (steerId: string): Promise<void> => {
+    if (!steerRole) return;
+    await client.call<{ ok: boolean }>('race.dismissSteer', {
+      raceId,
+      role: steerRole,
+      steerId,
+    });
+    void useRemoteStore.getState().refreshRaces?.();
+  };
+
+  const handleResendSteer = async (item: RacePendingSteer): Promise<void> => {
+    if (!steerRole || !canSteer) return;
+    await dispatchSteerRpc({
+      text: item.text,
+      roleAtSend: steerRole,
+      timeoutItems: [],
+      fromSteerId: item.id,
+      attachmentCount: item.attachmentCount,
+    });
+  };
+
+  const handleEditSteer = (item: RacePendingSteer): void => {
+    if (!canSteer) return;
+    setSteerText(item.text);
+    setSteerImages([]);
+    setSteerDocs([]);
+    setEditingSteer({ id: item.id, attachmentCount: item.attachmentCount });
+    setSteerOpen(true);
   };
 
   useBackIntercept(!!role, onClose, { modal: 'race-lane' });
@@ -516,13 +632,21 @@ export default function RaceLaneSheet({
                 <button
                   type="button"
                   onClick={() => setSteerOpen((v) => !v)}
-                  className={`flex h-7 w-7 items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover ${
+                  className={`relative flex h-7 w-7 items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover ${
                     steerOpen ? 'text-accent' : 'text-ink-faint active:text-ink'
                   }`}
                   aria-label={t('raceLaneSteer')}
                   aria-expanded={steerOpen}
                 >
                   <MessageCircle size={15} />
+                  {railSteerCount > 0 && (
+                    <span
+                      className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none text-white"
+                      style={{ background: railHasReturned ? 'var(--warn)' : 'var(--accent)' }}
+                    >
+                      {railSteerCount}
+                    </span>
+                  )}
                 </button>
               )}
               <button
@@ -618,6 +742,11 @@ export default function RaceLaneSheet({
                 ))}
               </div>
             )}
+            {hasKeptAttachments && (
+              <div className="mt-1.5 text-[11px]" style={{ color: 'var(--warn)' }}>
+                {t('raceSteerEditKeepAttachments', { n: editingSteer!.attachmentCount })}
+              </div>
+            )}
             <div className="mt-1.5 flex items-center gap-2">
               {/* 隐藏选择器统一走共享 HiddenAttachmentInput（契约 202：不再手写第二份
                   屏幕外 input；相册/文件两通道同一派发纪律，契约 358）。 */}
@@ -670,7 +799,10 @@ export default function RaceLaneSheet({
                 <button
                   type="button"
                   onClick={() => void submitSteer()}
-                  disabled={steerSending || (!steerText.trim() && steerImages.length === 0 && steerDocs.length === 0)}
+                  disabled={
+                    steerSending ||
+                    (!steerText.trim() && steerImages.length === 0 && steerDocs.length === 0 && !hasKeptAttachments)
+                  }
                   className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1 text-[11.5px] font-semibold text-white transition active:scale-95 disabled:opacity-40"
                 >
                   {steerSending && <BrandSpinner size={10} color="#fff" />}
@@ -716,10 +848,14 @@ export default function RaceLaneSheet({
           prependHandleRef={prependRef}
           before={<>
           {handover && (
-            <div className="mb-2.5 flex items-center justify-center gap-1.5 px-3 text-center text-[11px] leading-5" style={{ color: 'var(--ink-faint)' }} data-testid="race-context-handover">
-              <GitFork size={12} className="shrink-0 rotate-180" />
-              <span>{t(handover.pending ? 'raceContextHandoverPending' : handover.channel === 'native' ? 'raceContextInjectedNative' : 'raceContextInjectedText', { n: handover.turns })}</span>
-              {(handover.truncated || (handover.droppedTurns ?? 0) > 0 || (handover.droppedToolOutputs ?? 0) > 0) && <span>· {t('raceContextHandoverTrimmed')}</span>}
+            <div className="mb-2.5 flex items-start justify-center gap-1.5 px-3 text-center text-[11px] leading-5" style={{ color: 'var(--ink-faint)' }} data-testid="race-context-handover">
+              <GitFork size={12} className="mt-1 shrink-0 rotate-180" />
+              <span className="min-w-0" data-testid="race-context-handover-copy">
+                <span className="block">{t(handover.pending ? 'raceContextHandoverPending' : handover.channel === 'native' ? 'raceContextInjectedNative' : 'raceContextInjectedText', { n: handover.turns })}</span>
+                {(handover.truncated || (handover.droppedTurns ?? 0) > 0 || (handover.droppedToolOutputs ?? 0) > 0) && (
+                  <span className="block" data-testid="race-context-handover-trimmed">· {t('raceContextHandoverTrimmed')}</span>
+                )}
+              </span>
             </div>
           )}
           {laneApprovals.length > 0 && (
@@ -777,6 +913,14 @@ export default function RaceLaneSheet({
         </WorkflowTranscriptFetcherContext.Provider>
         </MessageBodyFetcherContext.Provider>
         </SessionIdContext.Provider>
+        <RaceSteerRail
+          pendingSteers={rolePendingSteers}
+          sendingSteers={sendingSteers}
+          onCancel={steerRole ? handleCancelSteer : undefined}
+          onResend={canSteer && steerRole ? handleResendSteer : undefined}
+          onEdit={canSteer && steerRole ? handleEditSteer : undefined}
+          onDismiss={steerRole ? handleDismissSteer : undefined}
+        />
       </Sheet>
 
       {/* 等待审批直通应答（嵌套 Sheet 盖在执行过程之上；应答成功后 approval.resolved

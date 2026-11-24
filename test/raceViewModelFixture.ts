@@ -20,7 +20,7 @@ import {
   RACE_MEMBER_BUSY_STATUSES,
   isRaceRoleBackgroundPending,
 } from '@shared/raceMemberStatus';
-import { raceRoleActive, raceRoleFinished } from '@shared/raceRoleState';
+import { raceRoleActive, raceRoleConfigOf, raceRoleFinished } from '@shared/raceRoleState';
 import { deriveRacePill } from '@shared/raceView';
 import {
   buildRaceRoleViewModelFields,
@@ -146,6 +146,17 @@ export function makeTestRaceViewModel(
       (cfg && usesClaudeModelLabels(cfg.engine) && cfg.modelId
         ? claudeLabels?.[cfg.modelId] ?? cfg.modelId
         : cfg?.modelId || undefined);
+    const rawPendingSteers = role === 'builder' || role === 'auditor' ? g.pendingSteers?.[role] : undefined;
+    const pendingSteers = rawPendingSteers?.length
+      ? rawPendingSteers.map((item) => {
+          const elapsedMs = item.status === 'accepted' ? Math.max(0, nowMs - item.createdAt) : item.elapsedMs;
+          if (!includeBodies && item.attachments !== undefined) {
+            const { attachments: _omitted, ...rest } = item;
+            return { ...rest, ...(elapsedMs !== undefined ? { elapsedMs } : {}) };
+          }
+          return { ...item, ...(elapsedMs !== undefined ? { elapsedMs } : {}) };
+        })
+      : undefined;
     return buildRaceRoleViewModelFields({
       group: g,
       role,
@@ -161,6 +172,7 @@ export function makeTestRaceViewModel(
       turnElapsedMs,
       turnClockId: roleStartedAt != null ? `${g.id}:${g.stage}:${role}:${roleStartedAt}` : undefined,
       stageRoleDurationMs,
+      pendingSteers,
     });
   };
 
@@ -179,7 +191,10 @@ export function makeTestRaceViewModel(
   }
 
   if (g.roles.preJudge || g.sessions.preJudge || (g.preJudgeMode && g.preJudgeMode !== 'off')) {
-    const cfg = g.roles.preJudge;
+    const cfg =
+      g.preJudgeMode && g.preJudgeMode !== 'off' && g.preJudgeMode !== 'designate'
+        ? raceRoleConfigOf(g.roles, 'preJudge')
+        : g.roles.preJudge;
     if (cfg) {
       roles.preJudge = {
         engine: cfg.engine,

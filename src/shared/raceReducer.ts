@@ -16,12 +16,15 @@ import type {
   RaceEvent,
   RaceGroup,
   RaceOutcome,
+  RacePendingSteer,
+  RacePendingSteerReturnReason,
   RacePreJudgeRecommendation,
   RaceRepairDecision,
   RaceRepairRound,
   RaceRole,
   RaceRoleConfig,
   RaceStage,
+  RaceSteerableRole,
   RacerRole,
 } from './race';
 import { RACER_ROLES } from './race';
@@ -58,6 +61,16 @@ export interface RaceRuntimeState {
   bgDrainSessions: string[];
   stageAt?: number;
   roleAt: Partial<Record<RaceRole, number>>;
+  pendingSteers: Partial<Record<RaceSteerableRole, RacePendingSteer[]>>;
+}
+
+function clonePendingSteers(
+  src?: Partial<Record<RaceSteerableRole, RacePendingSteer[]>>,
+): Partial<Record<RaceSteerableRole, RacePendingSteer[]>> {
+  const out: Partial<Record<RaceSteerableRole, RacePendingSteer[]>> = {};
+  if (src?.builder?.length) out.builder = src.builder.map((item) => ({ ...item }));
+  if (src?.auditor?.length) out.auditor = src.auditor.map((item) => ({ ...item }));
+  return out;
 }
 
 export function createInitialRaceRuntimeState(g?: Partial<RaceGroup>): RaceRuntimeState {
@@ -70,6 +83,7 @@ export function createInitialRaceRuntimeState(g?: Partial<RaceGroup>): RaceRunti
     bgDrainSessions: g?.bgDrainSessions ? [...g.bgDrainSessions] : [],
     stageAt: g?.stageAt,
     roleAt: g?.roleAt ? { ...g.roleAt } : {},
+    pendingSteers: clonePendingSteers(g?.pendingSteers),
   };
 }
 
@@ -125,7 +139,11 @@ export type RaceTransition =
   | { type: 'runtime.setBgDrain'; sessionId: string; awaiting: boolean }
   | { type: 'runtime.bumpGeneration' }
   | { type: 'runtime.setAttempt'; role: RaceRole; attemptId?: string }
-  | { type: 'runtime.setClocks'; stageAt?: number; roleAt?: Partial<Record<RaceRole, number>> };
+  | { type: 'runtime.setClocks'; stageAt?: number; roleAt?: Partial<Record<RaceRole, number>> }
+  | { type: 'runtime.steerAccepted'; role: RaceSteerableRole; item: RacePendingSteer; replaceId?: string }
+  | { type: 'runtime.steerConsumed'; sessionId: string; messageId: string }
+  | { type: 'runtime.steerReturned'; sessionId: string; messageId: string; reason: RacePendingSteerReturnReason }
+  | { type: 'runtime.steerDismissed'; role: RaceSteerableRole; steerId: string };
 
 export interface RaceTransitionResult {
   record: RaceGroup;
@@ -153,18 +171,53 @@ function nextRevision(record: RaceGroup, now: number, patch: Partial<RaceGroup>)
   };
 }
 
-/** 从内存记录中构造纯持久化业务快照，彻底剥离 `bgDrainSessions / roleAt / stageAt / preparingRoles` 等运行态字段。 */
+/** 从内存记录中构造纯持久化业务快照，彻底剥离 `bgDrainSessions / roleAt / stageAt / preparingRoles / pendingSteers` 等运行态字段。 */
 export function toPersistedRaceGroup(g: RaceGroup): RaceGroup {
   if (
     !Object.hasOwn(g, 'bgDrainSessions') &&
     !Object.hasOwn(g, 'roleAt') &&
     !Object.hasOwn(g, 'stageAt') &&
-    !Object.hasOwn(g, 'preparingRoles')
+    !Object.hasOwn(g, 'preparingRoles') &&
+    !Object.hasOwn(g, 'pendingSteers')
   ) {
     return g;
   }
-  const { bgDrainSessions: _bg, roleAt: _roleAt, stageAt: _stageAt, preparingRoles: _preparing, ...persisted } = g;
+  const { bgDrainSessions: _bg, roleAt: _roleAt, stageAt: _stageAt, preparingRoles: _preparing, pendingSteers: _steers, ...persisted } = g;
   return persisted;
+}
+
+const STEERABLE_ROLES: readonly RaceSteerableRole[] = ['builder', 'auditor'];
+
+function returnAcceptedSteers(
+  pendingSteers: Partial<Record<RaceSteerableRole, RacePendingSteer[]>>,
+  reason: RacePendingSteerReturnReason,
+  now: number,
+  predicate: (role: RaceSteerableRole, item: RacePendingSteer) => boolean,
+): { pendingSteers: Partial<Record<RaceSteerableRole, RacePendingSteer[]>>; events: RaceEvent[]; changed: boolean } {
+  let changed = false;
+  const next: Partial<Record<RaceSteerableRole, RacePendingSteer[]>> = { ...pendingSteers };
+  const events: RaceEvent[] = [];
+  for (const role of STEERABLE_ROLES) {
+    const list = pendingSteers[role];
+    if (!list?.length) continue;
+    let roleChanged = false;
+    const nextList = list.map((item) => {
+      if (item.status !== 'accepted' || !predicate(role, item)) return item;
+      roleChanged = true;
+      return {
+        ...item,
+        status: 'returned' as const,
+        returnReason: reason,
+        elapsedMs: Math.max(0, now - item.createdAt),
+      };
+    });
+    if (roleChanged) {
+      changed = true;
+      next[role] = nextList;
+      events.push({ type: 'race.steerPending', role, items: nextList });
+    }
+  }
+  return { pendingSteers: changed ? next : pendingSteers, events, changed };
 }
 
 const GENERATION_GUARDED_TYPES: ReadonlySet<RaceTransition['type']> = new Set([
@@ -259,6 +312,86 @@ export function applyRaceTransition(
       };
     }
 
+    case 'runtime.steerAccepted': {
+      if (record.stage === 'done') return reject('terminal_stage_locked');
+      const curList = runtime.pendingSteers[transition.role] ?? [];
+      const filtered = curList.filter(
+        (it) => it.id !== transition.item.id && (!transition.replaceId || it.id !== transition.replaceId),
+      );
+      const nextList = [...filtered, transition.item];
+      const nextPending = { ...runtime.pendingSteers, [transition.role]: nextList };
+      return {
+        record,
+        runtime: { ...runtime, pendingSteers: nextPending },
+        events: [{ type: 'race.steerPending', role: transition.role, items: nextList }],
+        changed: false,
+        runtimeChanged: true,
+      };
+    }
+
+    case 'runtime.steerConsumed': {
+      let anyChanged = false;
+      const nextPending: Partial<Record<RaceSteerableRole, RacePendingSteer[]>> = { ...runtime.pendingSteers };
+      const events: RaceEvent[] = [];
+      for (const role of STEERABLE_ROLES) {
+        const list = runtime.pendingSteers[role];
+        if (!list?.length) continue;
+        const nextList = list.filter(
+          (it) => !(it.sessionId === transition.sessionId && it.id === transition.messageId),
+        );
+        if (nextList.length !== list.length) {
+          anyChanged = true;
+          if (nextList.length > 0) nextPending[role] = nextList;
+          else delete nextPending[role];
+          events.push({ type: 'race.steerPending', role, items: nextList });
+        }
+      }
+      if (!anyChanged) return reject('noop');
+      return {
+        record,
+        runtime: { ...runtime, pendingSteers: nextPending },
+        events,
+        changed: false,
+        runtimeChanged: true,
+      };
+    }
+
+    case 'runtime.steerReturned': {
+      const steerRes = returnAcceptedSteers(
+        runtime.pendingSteers,
+        transition.reason,
+        ctx.now,
+        (_role, item) => item.sessionId === transition.sessionId && item.id === transition.messageId,
+      );
+      if (!steerRes.changed) return reject('noop');
+      return {
+        record,
+        runtime: { ...runtime, pendingSteers: steerRes.pendingSteers },
+        events: steerRes.events,
+        changed: false,
+        runtimeChanged: true,
+      };
+    }
+
+    case 'runtime.steerDismissed': {
+      const list = runtime.pendingSteers[transition.role];
+      if (!list?.length) return reject('noop');
+      const target = list.find((it) => it.id === transition.steerId);
+      if (!target) return reject('noop');
+      if (target.status !== 'returned') return reject('invalid_state');
+      const nextList = list.filter((it) => it.id !== transition.steerId);
+      const nextPending = { ...runtime.pendingSteers };
+      if (nextList.length > 0) nextPending[transition.role] = nextList;
+      else delete nextPending[transition.role];
+      return {
+        record,
+        runtime: { ...runtime, pendingSteers: nextPending },
+        events: [{ type: 'race.steerPending', role: transition.role, items: nextList }],
+        changed: false,
+        runtimeChanged: true,
+      };
+    }
+
     case 'stage.set': {
       if (record.stage === 'done') {
         return reject('terminal_stage_locked');
@@ -268,10 +401,16 @@ export function applyRaceTransition(
       }
       const isTerminalTarget = transition.stage === 'done';
       const terminal = isTerminalTarget ? raceTerminalPatch(record.outcome ?? 'aborted') : undefined;
+      const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'stage-changed', ctx.now, (role) =>
+        role === 'builder'
+          ? transition.stage !== 'building' && transition.stage !== 'repairing'
+          : transition.stage !== 'auditing',
+      );
       const nextRuntime: RaceRuntimeState = {
         ...runtime,
         stageAt: undefined,
         roleAt: {},
+        pendingSteers: steerRes.pendingSteers,
         chainActive:
           transition.stage === 'planning' || transition.stage === 'rebuttal'
             ? true
@@ -291,7 +430,7 @@ export function applyRaceTransition(
       return {
         record: nextRec,
         runtime: nextRuntime,
-        events: [{ type: 'race.stage', stage: transition.stage, stageAt: undefined }],
+        events: [{ type: 'race.stage', stage: transition.stage, stageAt: undefined }, ...steerRes.events],
         changed: true,
         runtimeChanged: true,
       };
@@ -432,12 +571,28 @@ export function applyRaceTransition(
         nextArtifacts = art;
         events.push({ type: 'race.artifacts', artifacts: art });
       }
+      const resetPreJudge =
+        transition.invalidateStageArtifacts &&
+        transition.role === 'preJudge' &&
+        record.stage === 'judging' &&
+        !record.adopt;
       const nextRec = nextRevision(record, ctx.now, {
         roles: nextRoles,
         sessions: nextSessions,
         ...(nextArtifacts !== record.artifacts ? { artifacts: nextArtifacts } : {}),
+        ...(resetPreJudge ? { preJudgeRecommendation: undefined, preJudgeSettled: false } : {}),
       });
-      return { record: nextRec, runtime, events, changed: true, runtimeChanged: false };
+      const steerRes =
+        transition.retireSession && (transition.role === 'builder' || transition.role === 'auditor')
+          ? returnAcceptedSteers(runtime.pendingSteers, 'halted', ctx.now, (role) => role === transition.role)
+          : { pendingSteers: runtime.pendingSteers, events: [] as RaceEvent[], changed: false };
+      return {
+        record: nextRec,
+        runtime: steerRes.changed ? { ...runtime, pendingSteers: steerRes.pendingSteers } : runtime,
+        events: [...events, ...steerRes.events],
+        changed: true,
+        runtimeChanged: steerRes.changed,
+      };
     }
 
     case 'role.sessionAssigned': {
@@ -461,7 +616,22 @@ export function applyRaceTransition(
       const nextSessions = { ...record.sessions };
       delete nextSessions[transition.role];
       const nextRec = nextRevision(record, ctx.now, { sessions: nextSessions });
-      return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
+      const steerRes =
+        transition.role === 'builder' || transition.role === 'auditor'
+          ? returnAcceptedSteers(
+              runtime.pendingSteers,
+              'halted',
+              ctx.now,
+              (role, item) => role === transition.role && (!transition.expectedSessionId || item.sessionId === transition.expectedSessionId),
+            )
+          : { pendingSteers: runtime.pendingSteers, events: [] as RaceEvent[], changed: false };
+      return {
+        record: nextRec,
+        runtime: steerRes.changed ? { ...runtime, pendingSteers: steerRes.pendingSteers } : runtime,
+        events: steerRes.events,
+        changed: true,
+        runtimeChanged: steerRes.changed,
+      };
     }
 
     case 'racer.eliminate': {
@@ -512,12 +682,14 @@ export function applyRaceTransition(
         buildingStartedFor: undefined,
         stage: 'planning',
       });
+      const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'stage-changed', ctx.now, () => true);
       const nextRuntime: RaceRuntimeState = {
         ...runtime,
         generation: runtime.generation + 1,
         chainActive: false,
         stageAt: undefined,
         roleAt: {},
+        pendingSteers: steerRes.pendingSteers,
       };
       return {
         record: nextRec,
@@ -525,6 +697,7 @@ export function applyRaceTransition(
         events: [
           { type: 'race.artifacts', artifacts },
           { type: 'race.stage', stage: 'planning', stageAt: undefined },
+          ...steerRes.events,
         ],
         changed: true,
         runtimeChanged: true,
@@ -557,13 +730,21 @@ export function applyRaceTransition(
         preparingRoles: undefined,
         ...(pairError ? { error: transition.message } : {}),
       });
-      const nextRuntime = transition.clearChain ? { ...runtime, chainActive: false } : runtime;
+      const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'halted', ctx.now, () => true);
+      const nextRuntime =
+        transition.clearChain || steerRes.changed
+          ? {
+              ...runtime,
+              ...(transition.clearChain ? { chainActive: false } : {}),
+              pendingSteers: steerRes.pendingSteers,
+            }
+          : runtime;
       return {
         record: nextRec,
         runtime: nextRuntime,
-        events: [{ type: 'race.error', message: transition.message }],
+        events: [{ type: 'race.error', message: transition.message }, ...steerRes.events],
         changed: true,
-        runtimeChanged: Boolean(transition.clearChain),
+        runtimeChanged: Boolean(transition.clearChain) || steerRes.changed,
       };
     }
 
@@ -636,13 +817,15 @@ export function applyRaceTransition(
         error: undefined,
         buildingStartedFor: undefined,
       });
-      const nextRuntime: RaceRuntimeState = { ...runtime, stageAt: undefined, roleAt: {} };
+      const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'stage-changed', ctx.now, (role) => role === 'auditor');
+      const nextRuntime: RaceRuntimeState = { ...runtime, stageAt: undefined, roleAt: {}, pendingSteers: steerRes.pendingSteers };
       return {
         record: nextRec,
         runtime: nextRuntime,
         events: [
           { type: 'race.stage', stage: 'repairing', stageAt: undefined },
           { type: 'race.repair', repairHistory },
+          ...steerRes.events,
         ],
         changed: true,
         runtimeChanged: true,
@@ -778,6 +961,7 @@ export function applyRaceTransition(
         error: undefined,
         buildingStartedFor: undefined,
       });
+      const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'stage-changed', ctx.now, () => true);
       const nextRuntime: RaceRuntimeState = {
         ...runtime,
         chainActive: false,
@@ -786,6 +970,7 @@ export function applyRaceTransition(
         bgDrainSessions: [],
         activeAttempts: {},
         retryingRoles: [],
+        pendingSteers: steerRes.pendingSteers,
       };
       return {
         record: nextRec,
@@ -793,6 +978,7 @@ export function applyRaceTransition(
         events: [
           { type: 'race.stage', stage: 'done', stageAt: undefined },
           { type: 'race.done', delivered: true, overridden: true },
+          ...steerRes.events,
         ],
         changed: true,
         runtimeChanged: true,
@@ -814,6 +1000,7 @@ export function applyRaceTransition(
         preparingRoles: undefined,
         buildingStartedFor: undefined,
       });
+      const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'stage-changed', ctx.now, () => true);
       const nextRuntime: RaceRuntimeState = {
         ...runtime,
         generation: transition.outcome === 'aborted' ? runtime.generation + 1 : runtime.generation,
@@ -823,6 +1010,7 @@ export function applyRaceTransition(
         bgDrainSessions: [],
         activeAttempts: {},
         retryingRoles: [],
+        pendingSteers: steerRes.pendingSteers,
       };
       return {
         record: nextRec,
@@ -830,6 +1018,7 @@ export function applyRaceTransition(
         events: [
           { type: 'race.stage', stage: 'done', stageAt: undefined },
           { type: 'race.done', delivered: terminal.delivered, overridden: nextRec.auditOverridden },
+          ...steerRes.events,
         ],
         changed: true,
         runtimeChanged: true,

@@ -14,9 +14,10 @@ import { join } from 'node:path';
 
 import { IPC } from '@shared/ipc';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
-import type { EngineEventEnvelope, EngineId, UsageInfo } from '@shared/types';
+import type { EngineEventEnvelope, EngineId, SteerCancelResult, UsageInfo } from '@shared/types';
+import { capabilityOf } from '@shared/engineCapabilities';
 import { engineManifest } from '@shared/engines';
-import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceOutcome, RaceRole, RaceRoleConfig } from '@shared/race';
+import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceOutcome, RaceRole, RaceRoleConfig, RaceSteerableRole } from '@shared/race';
 import { isTerminalStage, raceOutcome } from '@shared/race';
 import type { RaceViewEnvelopeHead, RaceViewModel } from '@shared/raceViewModel';
 import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
@@ -30,6 +31,7 @@ import type { SettingsStore } from '../config/settings';
 import { automatedPromptBlockedError } from '../infra/automatedPromptGuard';
 import { L, mainLang } from '../i18n';
 import { log } from '../log/logger';
+import { computePricedRowSegments } from '../usage/effectiveUsageCore';
 import { estimateRowCostUsd, findPricingWithGatewayFallback, pricingTable } from '../usage/pricing';
 import { RaceOrchestrator, type RaceClock, type RaceOrchestratorOptions, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
 import { RaceRepository } from './RaceRepository';
@@ -382,8 +384,26 @@ export class RaceManager implements RaceSessionHost {
   }
 
   /** Inject into the current builder/auditor turn; resolve only after actual steer acceptance. */
-  sendSteering(raceId: string, sessionId: string, text: string, attachments: string[] = []): Promise<{ delivery: 'steered' }> {
-    return this.orchestrator.sendSteering(raceId, sessionId, text, attachments);
+  sendSteering(
+    raceId: string,
+    sessionId: string,
+    text: string,
+    attachments: string[] = [],
+    opts?: { clientId?: string; replaceSteerId?: string },
+  ): Promise<{ delivery: 'steered' }> {
+    return this.orchestrator.sendSteering(raceId, sessionId, text, attachments, opts);
+  }
+
+  cancelSteering(raceId: string, role: RaceSteerableRole, steerId: string): Promise<SteerCancelResult> {
+    return this.orchestrator.cancelSteering(raceId, role, steerId);
+  }
+
+  dismissSteering(raceId: string, role: RaceSteerableRole, steerId: string): boolean {
+    return this.orchestrator.dismissSteering(raceId, role, steerId);
+  }
+
+  getPendingSteerAttachments(raceId: string, role: RaceSteerableRole, steerId: string): string[] | undefined {
+    return this.orchestrator.getPendingSteerAttachments(raceId, role, steerId);
   }
 
   /** ✂ 剔除选手（标记式；约束与竞态处理在编排器）。 */
@@ -505,8 +525,25 @@ export class RaceManager implements RaceSessionHost {
   }
 
   /** Adapter boundary: SessionManager handles the user echo after an accepted steer. */
-  steer(sessionId: string, text: string, attachments?: string[]): Promise<boolean> {
-    return this.sessions.steer(sessionId, text, attachments);
+  steer(sessionId: string, text: string, attachments?: string[], messageId?: string): Promise<boolean> {
+    return this.sessions.steer(sessionId, text, attachments, messageId);
+  }
+
+  cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult> {
+    return this.sessions.cancelSteer(sessionId, messageId);
+  }
+
+  steerCapabilities(sessionId: string): { confirmable: boolean; cancellable: boolean } | undefined {
+    const meta = this.sessions.metaOf(sessionId);
+    if (!meta) return undefined;
+    return {
+      confirmable: capabilityOf(meta.engine, 'steerAck')?.state === 'native',
+      cancellable: meta.capabilities?.steerCancel === true,
+    };
+  }
+
+  hasMessageEcho(sessionId: string, messageId: string): boolean {
+    return this.sessions.getMessages(sessionId).some((m) => m.kind === 'user' && m.id === messageId);
   }
 
   transcript(sessionId: string): string {
@@ -623,42 +660,70 @@ export class RaceManager implements RaceSessionHost {
     const output = usage.outputTokens ?? 0;
     if (!input && !output) return {};
     const raw = resolvedModel?.trim() || this.sessions.sessionModelOf(sessionId) || '';
-    // 先按原始分段查用户专属费率，未命中再按归一计费键查官方裸名条目。
-    // 顺序不能反：裸 `deepseek-flash` 在内置表有价时，`wb/g:deepseek-flash`
-    // 的用户定制价也必须优先，而不是被内置价抢先短路。
+    const cached = Math.min(usage.cachedInputTokens ?? 0, input);
+    const byModel = usage.byModel?.length
+      ? usage.byModel.map((seg) => ({
+          ...seg,
+          model: seg.model.trim() || raw,
+          ...(seg.cachedInputTokens != null
+            ? { cachedInputTokens: Math.min(seg.cachedInputTokens, seg.inputTokens) }
+            : {}),
+        }))
+      : undefined;
+    // 复用 effectiveUsageCore.computePricedRowSegments（与用量页 / XAgent 同源口径，契约 216）：
+    // 先按原始分段查用户专属费率、未命中再按归一计费键查官方条目；byModel 仅含子代理分段时
+    // 自动把总量减去 ΣbyModel 的残差归回主模型，且仅对主模型段透传 contextUsed。
     const table = pricingTable();
     const now = this.nowMs();
     const cnyRate = this.settings.get().cnyRate;
-    const lookupEntry = (modelKey: string) => {
-      if (!modelKey) return undefined;
-      const normalized = this.sessions.normalizeModelName?.(modelKey) ?? modelKey;
-      return findPricingWithGatewayFallback(modelKey, table) ?? findPricingWithGatewayFallback(normalized, table);
-    };
-    if (usage.byModel?.length) {
-      let sum = 0;
-      let matched = false;
-      let sawPositiveSeg = false;
-      let missedPositiveSeg = false;
-      for (const seg of usage.byModel) {
-        if (!seg.inputTokens && !seg.outputTokens) continue;
-        sawPositiveSeg = true;
-        const entry = lookupEntry(seg.model.trim() || raw);
-        if (!entry) {
-          missedPositiveSeg = true;
-          continue;
-        }
-        const segCached = Math.min(seg.cachedInputTokens ?? 0, seg.inputTokens);
-        sum += estimateRowCostUsd(entry, now, seg.inputTokens, seg.outputTokens, segCached, cnyRate, contextUsed);
+    const aliases = this.options.readClaudeAliases?.();
+    const resolveAlias = (m: string): string => aliases?.[m.trim().toLowerCase()]?.actualId ?? m;
+    const pricedSegments = computePricedRowSegments(
+      {
+        ts: now,
+        calls: usage.apiCalls ?? 1,
+        input,
+        output,
+        cached,
+        contextUsed,
+        model: raw ? (this.sessions.normalizeModelName?.(raw) ?? raw) : '',
+        display: raw,
+        ...(byModel ? { byModel } : {}),
+      },
+      cnyRate,
+      table,
+      resolveAlias,
+    );
+    let sum = 0;
+    let matched = false;
+    let missedPositiveSeg = false;
+    for (const seg of pricedSegments) {
+      if (!seg.input && !seg.output) continue;
+      if (seg.pricing) {
+        sum += seg.costUsd;
         matched = true;
+        continue;
       }
-      if (sawPositiveSeg) {
-        return matched ? { costUsd: sum, ...(missedPositiveSeg ? { costPartial: true } : {}) } : {};
+      // 未注入 readClaudeAliases 时（如仅提供 normalizeModelName 的窄端口替身），
+      // 对未命中的 byModel 分段再走一次 normalizeModelName 兜底解析别名。
+      const altKey = seg.display ? this.sessions.normalizeModelName?.(seg.display) : undefined;
+      const altEntry = altKey && altKey !== seg.model ? findPricingWithGatewayFallback(altKey, table) : undefined;
+      if (altEntry) {
+        sum += estimateRowCostUsd(
+          altEntry,
+          now,
+          seg.input,
+          seg.output,
+          Math.min(seg.cached, seg.input),
+          cnyRate,
+          seg.contextUsed,
+        );
+        matched = true;
+      } else {
+        missedPositiveSeg = true;
       }
     }
-    const entry = lookupEntry(raw);
-    if (!entry) return {};
-    const cached = Math.min(usage.cachedInputTokens ?? 0, input);
-    return { costUsd: estimateRowCostUsd(entry, now, input, output, cached, cnyRate, contextUsed) };
+    return matched ? { costUsd: sum, ...(missedPositiveSeg ? { costPartial: true } : {}) } : {};
   }
 
   /** 会话是否仍有会阻塞回合交卷的引擎后台任务或待接续结果。 */
@@ -783,6 +848,15 @@ export class RaceManager implements RaceSessionHost {
     if (batch.length === 0) return;
     let roleRaceBySession: Map<string, string> | undefined;
     for (const env of batch) {
+      if (env.event.type === 'user.echo' && env.event.messageId) {
+        this.orchestrator.onSteerConsumed(env.sessionId, env.event.messageId);
+      } else if (env.event.type === 'steer.cancelled') {
+        this.orchestrator.onSteerReturned(
+          env.sessionId,
+          env.event.messageId,
+          env.event.reason === 'user' ? 'user' : 'engine',
+        );
+      }
       const t = env.event.type;
       const relevant =
         t === 'session.status' ||

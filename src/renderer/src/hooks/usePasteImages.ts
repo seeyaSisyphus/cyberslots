@@ -29,6 +29,8 @@ export interface UsePasteImages {
   addFiles: (files: File[]) => void;
   remove: (id: string) => void;
   clear: () => void;
+  /** 从外部已落盘路径列表（如退回 steer 编辑回填）补充恢复图片附件；按 path 去重。 */
+  restorePaths: (paths: string[]) => void;
 }
 
 export interface UsePasteImagesOptions {
@@ -103,7 +105,22 @@ export function usePasteImages(options: UsePasteImagesOptions = {}): UsePasteIma
     });
   };
 
+  const restorePaths = (nextPaths: string[]): void => {
+    const clean = nextPaths.filter((p) => typeof p === 'string' && p.length > 0);
+    if (!clean.length) return;
+    setImages((prev) => {
+      const seen = new Set(prev.map((x) => x.path));
+      const added: PastedImage[] = [];
+      for (const p of clean) {
+        if (seen.has(p)) continue;
+        seen.add(p);
+        added.push({ id: `restored-${Math.random().toString(36).slice(2)}`, path: p });
+      }
+      return added.length ? [...prev, ...added] : prev;
+    });
+  };
+
   const paths = useMemo(() => images.map((x) => x.path), [images]);
 
-  return { images, paths, saving: savingCount > 0, paste, addFiles, remove, clear };
+  return { images, paths, saving: savingCount > 0, paste, addFiles, remove, clear, restorePaths };
 }

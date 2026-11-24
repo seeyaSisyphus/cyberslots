@@ -9,6 +9,7 @@ import { Check } from 'lucide-react';
 import { Tip } from '../Tip';
 import type { RaceStage } from '@shared/race';
 import { raceCircuitRank } from '@shared/raceRoleState';
+import type { RaceSteerBadgeSummary } from '@shared/raceViewModel';
 import { useT, type MsgKey } from '../../i18n';
 
 const NODES: { labelKey: MsgKey; labelKeyThree?: MsgKey; icon: string; stage: RaceStage }[] = [
@@ -22,12 +23,16 @@ const NODES: { labelKey: MsgKey; labelKeyThree?: MsgKey; icon: string; stage: Ra
 
 /** 回环支线的几何。节点行**不是六等分**：前 5 个是 `flex-1`、末位是
  *  `flex-none w-16`（64px，见下方 NODES.map 的 `last:flex-none`）——
- *  故单个格宽 = `(100% − 64px) / 5`，执行（第 4 格）中心 = `3.5 × 格宽`
- *  = `(100% − 64px) × 0.7`，弧宽 = 一格 = `(100% − 64px) × 0.2`。
- *  ⚠️ 别写成 `100%/6` 之类的等分近似：末位定宽会把整条弧右移约半格。
+ *  故单个格宽 `S = (100% − 64px) / 5`。每格内图标簇（`w-16` = 64px）靠左摆放、
+ *  右侧余宽给连线，因此第 `i` 格图标中心在 `i × S + 32px`：
+ *    · 执行（i=3）中心 = `(100% − 64px) × 0.6 + 32px`
+ *    · 审计（i=4）中心 = `(100% − 64px) × 0.8 + 32px`
+ *  支线两侧 `border-x` 各占 1px（`border-box` 向内画），故左边界左移 `0.5px`、
+ *  宽度补 `+ 1px`，使两侧上扬虚线描边中线与两图标圆心几何重合。
+ *  ⚠️ 别写成 `3.5 × S` 或 `100%/6`：节点不在格内居中，前者会把弧整体右偏 `0.5×S − 32px`。
  *  （手机端 RacePage 用的是 `grid-cols-6` 真等分，那边才用 1/6 口径。） */
-const LOOP_LEFT = 'calc((100% - 64px) * 0.7)';
-const LOOP_WIDTH = 'calc((100% - 64px) * 0.2)';
+const LOOP_LEFT = 'calc((100% - 64px) * 0.6 + 31.5px)';
+const LOOP_WIDTH = 'calc((100% - 64px) * 0.2 + 1px)';
 
 /** 当前阶段 → 激活节点下标；done → 全部完成（返回节点数）。 */
 function activeIndex(stage: RaceStage): number {
@@ -58,6 +63,7 @@ export default function RaceCircuit({
   viewing,
   viewingRepair,
   hasRacerC,
+  steerBadges,
   onPick,
   onPickRepair,
 }: {
@@ -71,6 +77,8 @@ export default function RaceCircuit({
   viewingRepair?: boolean;
   /** 是否有三个选手（首节点展示「三规划」）。 */
   hasRacerC?: boolean;
+  /** 待读取 / 已退回 steer 指令角标（R8 统一口径）。 */
+  steerBadges?: RaceSteerBadgeSummary;
   /** 提供则节点可点击回看（仅已到达、且不是当前进行中的节点）。 */
   onPick?: (stage: RaceStage) => void;
   /** 提供则回环弧可点击回看（**仅当有已收笔轮次可看**时才由父层传入 ——
@@ -109,6 +117,12 @@ export default function RaceCircuit({
           // 状态打架（横幅说只读、内容却是现场）。回环期间执行节点即当前
           // 位置，回看入口在下方弧线。
           const clickable = !!onPick && reached && !isActive && !looping;
+          const steerBadge =
+            n.stage === 'building'
+              ? steerBadges?.building
+              : n.stage === 'auditing'
+                ? steerBadges?.auditing
+                : undefined;
           return (
             <div key={n.stage} className="flex flex-1 items-start last:flex-none">
               <div
@@ -117,7 +131,7 @@ export default function RaceCircuit({
                 title={clickable ? t('raceCircuitViewTitle', { label }) : undefined}
               >
                 <div
-                  className={`flex h-9 w-9 items-center justify-center rounded-full border text-[15px] transition ${done
+                  className={`relative flex h-9 w-9 items-center justify-center rounded-full border text-[15px] transition ${done
                     ? 'border-accent bg-accent-soft text-accent'
                     : looping
                       ? 'border-err bg-err/10 text-err'
@@ -127,8 +141,25 @@ export default function RaceCircuit({
                     }${viewingNode && viewIdx === i ? ' ring-2 ring-accent' : ''}${clickable && !isActive ? ' group-hover:border-ink-soft group-hover:text-ink-soft' : ''}`}
                 >
                   {done ? <Check size={15} /> : n.icon}
+                  {steerBadge && steerBadge.count > 0 && (
+                    <Tip
+                      content={t(
+                        steerBadge.returned ? 'raceCircuitSteerReturnedTip' : 'raceCircuitSteerWaitingTip',
+                        { n: steerBadge.count },
+                      )}
+                    >
+                      <span
+                        data-race-circuit-steer-badge={n.stage}
+                        className={`absolute -right-1.5 -top-1.5 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[9.5px] font-bold leading-none text-white shadow-sm ${
+                          steerBadge.returned ? 'bg-warn' : 'bg-accent'
+                        }`}
+                      >
+                        {steerBadge.count}
+                      </span>
+                    </Tip>
+                  )}
                 </div>
-                <span className={`text-[11px] ${looping ? 'font-semibold text-err' : isActive ? 'font-semibold text-accent' : done ? 'text-ink-soft' : 'text-ink-faint'}`}>
+                <span className={`whitespace-nowrap text-[11px] ${looping ? 'font-semibold text-err' : isActive ? 'font-semibold text-accent' : done ? 'text-ink-soft' : 'text-ink-faint'}`}>
                   {label}
                 </span>
               </div>
