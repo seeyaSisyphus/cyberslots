@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-24 追加（赛马角色卡「调整角色」入口统一纯图标 —— 泳道头 / 审计卡头去文字 · 执行者卡底栏重复入口与「↗ 打开执行会话」长文字链收进泳道头，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的 2026-11-24 入口小节 · 契约 571 / 664）**：用户实拍截图两次提「调整选手的图标一律不需要文字，就图标，统一起来」「选手卡片里的调整选手按钮一律不要文字」，圈出角色卡上调整入口与同屏带文字按钮并存。
+> - **① 判据：功能设计遗漏收口（同一交互两种呈现）** —— 泳道头是 `rounded-md p-1` 纯图标钮（与 `■` / `💬` / `⤢` 同规），`AuditCard` 卡头与 `BuilderSection` 底栏却是带边框带文字的 `compact` 档；执行者卡底栏还堆着「↗ 打开执行会话」长文字链与重复阶段计时，窄窗口把泳道压成一条标题。同一入口只规划了「哪里能点进去」，没规划「角色卡边界内只承载一枚图标」。
+> - **② 共享组件双档（`TuneEntryButton.tsx`）** —— 新增 `variant="icon"`：仅 `<SlidersHorizontal size={12} />` + `Tip` + `aria-label`，容器 `flex items-center justify-center rounded-md p-1`，无文字无边框；`panel` / `banner` / `action` 三档保持「图标 + 文案」（`items-baseline` + 图标 `self-center`）。
+> - **③ 角色卡收口（`RaceLane.tsx` / `RaceView.tsx`）** —— `RaceLane` 头改用 `variant="icon"` 并删除内联按钮与 `SlidersHorizontal` 直引；`AuditCard` 卡头由 `compact` 改 `variant="icon"`，与停止 / 追加指令 / 放大图标同规；顶栏「调整整场」总控与打断 / 错误横幅**照旧保留文字**。
+> - **④ 执行者卡底栏去重（`RaceView.tsx` 的 `BuilderSection`）** —— 删除底栏整行（文字版调整入口 + 「↗ 打开执行会话」长链 + 重复 `StageElapsed`）；「打开执行会话」上提为泳道头 `headerExtra` 的 `ArrowUpRight` 纯图标按钮（`aria-label` 走 `raceOpenBuilderLabel`，点击先刷新 `sessionList()` 再 `selectSession`），`building` / `repairing` / `done` 一致可用，无会话不渲染，教学长句随行移除。
+> - **⑤ 验证** —— 定向 `RaceView.tuneEntry.test.tsx` **17 例全绿**（逐环节断言角色卡入口无文字、含 `svg.lucide-sliders-horizontal`、容器 `items-center justify-center`；带文案档只剩横幅 / 裁判决策面并仍断言基线对齐），同批 7 文件 **85 例全绿**；`oxlint` 0 error；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `contract-verify` 通过；按契约 417 **未跑全量**，真机待用户实测。
+> - **行为口诀**：**「角色卡边界内只留一枚滑杆图标；要文字的只有横幅与整场总控」**。
+>
+> 最后更新：2026-11-24（**赛马角色卡调整入口统一纯图标** —— `TuneEntryButton` 新增 `icon` 纯图标档、泳道头与审计卡头去文字、执行者卡底栏重复入口与长文字链收进泳道头 `↗`；定向 17 例 + 同批 85 例全绿，真机待用户实测）
+
 > 🆕 **2026-11-24 追加（赛马角色回合费用按模型分账修正 —— 残差 `byModel` 放行 · 角色费用出口统一计价口径，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的 2026-11-24 费用小节 · 契约 585 / 663）**：用户附手机端「赛马统计」与「用量」两张截图问「这个赛马执行环节的费用统计不对吧？kimi k3.1 pro 派发了很多 deepseek-flash 的子代理」。
 > - **① 判据：功能设计遗漏（两处口径）** —— ①回合结算只规划了「`ΣbyModel ≡ 总量`」一种引擎口径，没规划 Kimi / Codex / OpenCode / DSH 的「子代理分段 + 主代理残差」约定（契约 216），主代理与子代理同回合都有消耗时整份 `byModel` 被丢弃；②费用出口只在用量页与 XAgent 收敛统一计价，赛马角色回合仍手写遍历 `byModel` 求和 —— 残差不归主模型、主回合 `contextUsed` 误套子代理档位。该场执行环节 ↑555.01M / ↓1.94M 被整笔按 `kimi-k3.1-pro` 计价 = ¥909.60（与截图一致），其中 505M 实为 `deepseek-flash` 子代理（缓存读便宜 32.5 倍）。
 > - **② 回合结算（`src/main/infra/turnSettle.ts`）** —— 折叠 `byModel` 允许合法残差（Σ ≤ 总量），仅 Σ > 总量（双计风险）整批放弃；带 `resolvedModel` 的回合即时把残差落进本回合自己的模型桶（跨内部回合切模型不错归），`calls` 只补残差差额。

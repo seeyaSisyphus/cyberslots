@@ -875,4 +875,23 @@
 
 **行为口诀**：**「分段能对上就信分段，残差归主模型；费用只有一条算术，赛马与用量页同源」**。
 
+## 赛马角色卡「调整角色」入口统一纯图标（2026-11-24 追加，契约 571 / 664）
+
+**用户诉求**：用户两次实拍截图提「**调整选手的图标一律不需要文字，就图标，统一起来**」「**选手卡片里的调整选手按钮一律不要文字**」，圈出桌面端执行者泳道头、独立审计卡头上的调整入口与同屏其余带文字按钮。
+
+**判据：功能设计遗漏收口（同一交互两种呈现）**——「调整角色」在桌面端并存两条路径：泳道头是 `rounded-md p-1` 的纯图标钮（与 `■` / `💬` / `⤢` 同规），`AuditCard` 卡头与 `BuilderSection` 底栏却是带边框带文字的 `TuneEntryButton`（`compact` 档）；于是同一张卡片上半是纯图标、下半是文字按钮。执行者卡底栏还额外堆了「↗ 打开执行会话」长文字链与一份重复的阶段计时（泳道头本身已带计时），窄窗口下把泳道压成一条标题。根因与契约 571 同类：同一入口只规划了「哪里能点进去」，没规划「角色卡边界内只能承载一枚图标」。
+
+**落地**：
+
+- **① 共享入口组件新增纯图标档（`src/renderer/src/components/race/TuneEntryButton.tsx`）** —— `VARIANT_CLASSES` 新增 `icon: 'rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink'`；`variant === 'icon'` 时**提前返回**，只渲染 `<SlidersHorizontal size={12} />` + `Tip`（提示仍用 `tipKey`）+ `aria-label={t(labelKey)}`，容器 `flex items-center justify-center`，**无文字、无边框**；`panel`（面板 / 等待卡）/ `banner`（打断与错误横幅）/ `action`（裁判台底栏）三档不变，仍是「图标 + 文案」的 `inline-flex items-baseline gap-1`（图标 `self-center`，与同行文字链接基线对齐，契约 390 / 571 / 573）。
+- **② 泳道头与审计卡头收口（`RaceLane.tsx` / `RaceView.tsx`）** —— `RaceLane` 头部内联按钮删除、直引的 `SlidersHorizontal` 一并清掉，改为 `<TuneEntryButton onClick={onTune} variant="icon" />`（`aria-label` 仍为「调整角色」，与手机端 `RaceLaneSheet` 完全同款）；`AuditCard` 卡头的调整入口由 `compact` 改 `variant="icon"`，与同排的停止（`■`）/ 追加指令（`💬`）/ 放大（`⤢`）同位同规。**顶栏「调整整场」总控与打断 / 错误横幅照旧保留文字**：前者是全局面板语义（可提前配置后续环节，契约 94 / 350），后者是页面级 CTA（打断态由它独占入口，契约 352），不与角色卡边界混规。
+- **③ 执行者卡底栏去重与「打开执行会话」上提（`RaceView.tsx` 的 `BuilderSection`）** —— 整条底栏（文字版 `TuneEntryButton compact` + 「↗ 打开执行会话」长文字链 + 重复 `StageElapsed`）删除：调整入口统一由泳道头那枚图标承担；「打开执行会话」改为泳道头 `headerExtra` 的 `ArrowUpRight` 13px 纯图标按钮（`aria-label` 走 `raceOpenBuilderLabel`，点击仍先 `sessionList()` 刷新会话列表再 `selectSession(hiddenRace)`），`building` / `repairing` / `done` 三个有执行会话的阶段一致可用，无会话时不渲染；底栏那句「在右侧『变更』面板查看…」教学长句随行移除。
+- **④ 回归错点（`src/renderer/src/components/race/RaceView.tuneEntry.test.tsx`）** —— `building` / `auditing` / `repairing` 改为断言入口**恰 1 / 恰 2 枚且 `textContent.trim() === ''`**；新增「全角色卡 / 泳道头（选手指驳 / 裁判泳道 / 执行 / 审计 / 修复）均统一为纯图标」的全量遍历用例（断言含 `svg.lucide-sliders-horizontal`、容器含 `items-center justify-center`）；带文案档只保留「裁判决策面 / 横幅」一条用例并继续断言 `items-baseline` + 图标 `self-center`；`BuilderSection` 组改为「泳道头 `↗` 图标存在 / 无会话不渲染 / 点击先刷新会话列表再跳转」，并断言页面里不再出现文字「调整角色」按钮与底部长教学句。
+
+**验证**：终态定向 `npx vitest run src/renderer/src/components/race/RaceView.tuneEntry.test.tsx` → **1 文件 / 17 例全绿**；同批 7 个桌面赛马测试文件（`RaceView.tuneEntry` / `RaceView.auditCard` / `RaceView.interruptedTune` / `RaceView.repairReview` / `RaceLane` / `RoleTuneDialog` / `JudgePanel.preJudge`）**85 例全绿**；`oxlint` 对本轮 4 个文件 0 warning / 0 error；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `contract-verify` 通过。按契约 417 **未跑全量**（本工作树同时有并行会话在改 `src/main/engine/**` 与 `src/shared/race*`，全量口径不可信）。
+
+**待用户实测**：① 桌面端进任意进行中的赛马，推进到「执行（building）」：执行者泳道头右侧应只有一枚滑杆图标（悬停出 Tip「调整该角色的引擎 / 模型 / 思考档」），泳道下方不再出现带文字的「调整角色」与「↗ 打开执行会话」长链；点泳道头 `↗` 应直接跳到执行者会话。② 推进到「审计（auditing）」或「修复回环（repairing）」：`🛡` 审计卡右上角操作区同样只剩一枚滑杆图标，点击应打开调整角色弹窗并预聚焦对应角色。③ 打断 / 报错横幅与顶栏「调整整场」应**仍带文字**、外观不变。
+
+**行为口诀**：**「角色卡边界内只留一枚滑杆图标；要文字的只有横幅与整场总控」**。
+
 > [← 返回总览](../index.md)

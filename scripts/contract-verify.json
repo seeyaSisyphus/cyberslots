@@ -3025,6 +3025,19 @@
         "src/main/infra/turnSettle.ts",
         "src/main/usage/effectiveUsageCore.ts"
       ]
+    },
+    "664": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/race/RaceView.tuneEntry.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/TuneEntryButton.tsx",
+        "src/renderer/src/components/race/RaceLane.tsx",
+        "src/renderer/src/components/race/RaceView.tsx",
+        "mobile/src/components/RaceLaneSheet.tsx",
+        "mobile/src/pages/RacePage.tsx"
+      ]
     }
   }
 }
