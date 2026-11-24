@@ -435,7 +435,7 @@ export function hasActiveBackgroundWork(
   }).anyActive;
 }
 
-/** 阻塞等待型工具名（不是命令执行、也不是文件探索；用于把活动窗头从 Running/Exploring 切到 Waiting…）。 */
+/** 阻塞等待型工具名（不是命令执行、也不是文件探索；用于把活动窗头从 Running/Exploring 切到 Waiting）。 */
 const WAIT_TOOL_RE = /^(?:wait|wait_agents?|wait_tasks?|wait_?for(?:_[a-z0-9_]+)?|waitfor[a-z0-9_]*|task_?output)$/;
 
 /** 判定工具条目是否属于「等待外部/后台任务」而非自主推进（命令始终以 command 为准）。 */
@@ -452,7 +452,7 @@ export type ActivityWindowMode = 'running' | 'exploring' | 'waiting' | 'working'
 
 export interface ActivityWindowHeaderState {
   mode: ActivityWindowMode;
-  /** 活动窗顶栏状态词：Running / Exploring / Waiting… / Working… / Waiting for approval。 */
+  /** 活动窗顶栏状态词：Running / Exploring / Waiting / Working / Waiting for approval。 */
   label: string;
   /** 左侧状态槽是否渲染品牌星芒 spinner（awaiting 停用旋转，改为静态琥珀点）。 */
   spinning: boolean;
@@ -498,7 +498,7 @@ export function resolveActivityWindowHeader(
     if (activeTools.length > 0 && !hasStreamingThinking && activeTools.every(isWaitToolEntry)) {
       return {
         mode: 'waiting',
-        label: 'Waiting…',
+        label: 'Waiting',
         spinning: true,
         shimmer: true,
         scanning: false,
@@ -520,7 +520,7 @@ export function resolveActivityWindowHeader(
   if (options.bgActive) {
     return {
       mode: 'waiting',
-      label: 'Waiting…',
+      label: 'Waiting',
       spinning: true,
       shimmer: true,
       scanning: false,
@@ -529,7 +529,7 @@ export function resolveActivityWindowHeader(
   }
   return {
     mode: 'working',
-    label: 'Working…',
+    label: 'Working',
     spinning: true,
     shimmer: true,
     scanning: false,

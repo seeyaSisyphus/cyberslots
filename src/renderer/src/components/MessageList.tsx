@@ -10,7 +10,7 @@
  *    思考段并入组内渲染（Thought 行不切断分组）；产物卡（workflow/task/review/
  *    edit/monitor/compact/skillProposal）独立成卡并打断活动组。
  * 2. 流尾挂活动指示器：仅在静默空窗期（末尾没有任何可见进行态）
- *    显示旋转 ✻ + "Working…"。思考/探索/编辑/命令/审批各块自带
+ *    显示旋转 ✻ + "Working"。思考/探索/编辑/命令/审批各块自带
  *    进行态标签，指示器不再重复同一个词（避免两行 Thinking 挨着）。
  */
 
@@ -596,7 +596,7 @@ function ActivityIndicator(): JSX.Element {
       <RowIconSlot className="self-center">
         <BrandSpinner size={14} className="shrink-0 text-accent" />
       </RowIconSlot>
-      <span className="font-medium activity-text" data-text="Working…">Working…</span>
+      <span className="font-medium activity-text" data-text="Working">Working</span>
     </div>
   );
 }

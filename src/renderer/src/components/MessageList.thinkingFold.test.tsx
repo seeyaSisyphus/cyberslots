@@ -191,13 +191,14 @@ describe('thinking expand survives activity collapse', () => {
     });
     expect(container.textContent).toContain('OLD REASONING BODY');
 
-    // 新 thinking 结束、工具组仍驻留在流尾：不切回摘要，顶栏平滑收敛到 Working… 且旧思考正文保持连续可见。
+    // 新 thinking 结束、工具组仍驻留在流尾：不切回摘要，顶栏平滑收敛到 Working 且旧思考正文保持连续可见。
     const finishedTool = readTool('t2', 1, 'completed', 1200);
     const finishedThought = thinking('th2', 1, false, 'NEW REASONING BODY', 2000);
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[user('u1', 1), doneTool, oldThought, finishedTool, finishedThought]} />);
     });
-    expect(container.textContent).toContain('Working…');
+    expect(container.textContent).toContain('Working');
+    expect(container.textContent).not.toContain('Working…');
     expect(container.textContent).toContain('2 steps ·');
     expect(container.textContent).toContain('OLD REASONING BODY');
   });
@@ -220,12 +221,13 @@ describe('thinking expand survives activity collapse', () => {
     });
     expect(container.textContent).toContain('OLD REASONING BODY');
 
-    // 迟到 thinking 结束：组仍驻留（不切摘要），顶栏显示 Working…，旧思考正文保持展开。
+    // 迟到 thinking 结束：组仍驻留（不切摘要），顶栏显示 Working，旧思考正文保持展开。
     const finishedThought = thinking('th2', 1, false, 'NEW REASONING BODY', 2000);
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[...initial, finishedThought]} />);
     });
-    expect(container.textContent).toContain('Working…');
+    expect(container.textContent).toContain('Working');
+    expect(container.textContent).not.toContain('Working…');
     expect(container.textContent).toContain('1 step ·');
     expect(container.textContent).toContain('OLD REASONING BODY');
   });
@@ -307,13 +309,14 @@ describe('activity tail hold', () => {
       createdAt,
     }) as UnifiedMessage;
 
-  it('连续工具间隙：组保持活动窗，Working… 原位并入顶栏且停扫描停表（时间保留不动），下一工具续写切回 Exploring', async () => {
+  it('连续工具间隙：组保持活动窗，Working 原位并入顶栏且停扫描停表（时间保留不动），下一工具续写切回 Exploring', async () => {
     vi.setSystemTime(1000);
     const initial: UnifiedMessage[] = [user('u1', 1), readTool('t1', 1, 'completed', 1000)];
     const { container, root } = await mount(<MessageList sessionId="s1" messages={initial} />);
     expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('working');
     expect(container.querySelectorAll('.activity-text')).toHaveLength(1);
-    expect(container.textContent).toContain('Working…');
+    expect(container.textContent).toContain('Working');
+    expect(container.textContent).not.toContain('Working…');
     expect(container.textContent).toContain('1 step · 0s');
     expect(container.querySelector('.tool-scan')).toBeNull();
     expect(container.querySelector('[data-tool-divider]')).toBeTruthy();
@@ -332,7 +335,7 @@ describe('activity tail hold', () => {
     });
     expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('exploring');
     expect(countText(container.textContent ?? '', 'Exploring')).toBe(1);
-    expect(container.textContent).not.toContain('Working…');
+    expect(container.textContent).not.toContain('Working');
     expect(container.querySelector('.tool-scan')).toBeTruthy();
     expect(container.textContent).toContain('2 steps ·');
     expect(container.textContent).toContain('t2');
@@ -342,14 +345,14 @@ describe('activity tail hold', () => {
     const initial: UnifiedMessage[] = [user('u1', 1), readTool('t1', 1, 'completed', 1000)];
     const firstText: UnifiedMessage = { kind: 'text', id: 'tx', turnId: 1, text: '答', streaming: true, createdAt: 2000 } as UnifiedMessage;
     const { container, root } = await mount(<MessageList sessionId="s1" messages={initial} />);
-    expect(container.textContent).toContain('Working…');
+    expect(container.textContent).toContain('Working');
 
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[...initial, firstText]} />);
     });
     // 同帧：顶栏已是可交互摘要，活动窗顶栏不再存在，阻尼收拢态用静线不用扫光。
     expect(container.textContent).toContain('Read 1 file');
-    expect(container.textContent).not.toContain('Working…');
+    expect(container.textContent).not.toContain('Working');
     expect(container.textContent).not.toContain('Exploring');
     expect(container.querySelector('.tool-scan')).toBeNull();
     expect(container.querySelector('[data-tool-divider]')).toBeTruthy();
@@ -369,7 +372,7 @@ describe('activity tail hold', () => {
       );
     });
     expect(countText(container.textContent ?? '', 'Read 1 file')).toBe(1);
-    expect(container.textContent).not.toContain('Working…');
+    expect(container.textContent).not.toContain('Working');
     expect(container.textContent).not.toContain('Exploring');
   });
 
@@ -377,7 +380,7 @@ describe('activity tail hold', () => {
     const msgs: UnifiedMessage[] = [user('u1', 1), readTool('t1', 1, 'completed', 1000), turnEnd('e1', 1, 2000)];
     const { container } = await mount(<MessageList sessionId="s1" messages={msgs} />);
     expect(container.textContent).toContain('Worked for');
-    expect(container.textContent).not.toContain('Working…');
+    expect(container.textContent).not.toContain('Working');
     expect(container.textContent).not.toContain('Exploring');
   });
 
@@ -390,21 +393,22 @@ describe('activity tail hold', () => {
     ];
     const { container, root } = await mount(<MessageList sessionId="s1" messages={sealed} />);
     expect(container.textContent).toContain('Worked for');
-    expect(container.textContent).not.toContain('Working…');
+    expect(container.textContent).not.toContain('Working');
     expect(container.textContent).not.toContain('Exploring');
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[...sealed]} />);
     });
     expect(countText(container.textContent ?? '', 'Worked for')).toBe(1);
-    expect(container.textContent).not.toContain('Working…');
+    expect(container.textContent).not.toContain('Working');
     expect(container.textContent).not.toContain('Exploring');
   });
 
-  it('独立产物卡在流尾且回合在途：Working… 正常补位，不产生状态真空', async () => {
+  it('独立产物卡在流尾且回合在途：Working 正常补位，不产生状态真空', async () => {
     const { container } = await mount(
       <MessageList sessionId="s1" messages={[user('u1', 1), editTool('edit1', 1, 1000)]} />,
     );
-    expect(container.textContent).toContain('Working…');
+    expect(container.textContent).toContain('Working');
+    expect(container.textContent).not.toContain('Working…');
   });
 
   it('流式思考只挂当前三行窗口：旧行不回挂，且窗口高度在思考开始/结束均恒定', async () => {
@@ -942,12 +946,13 @@ describe('ActivityWindow 4 态头部与选项 A 计时收敛', () => {
     expect(container.textContent).toContain('2 steps · 5s');
   });
 
-  it('在途 blocking wait 工具（无流式思考）：顶栏切 Waiting…、静线分隔，时间保留显示且停表不动', async () => {
+  it('在途 blocking wait 工具（无流式思考）：顶栏切 Waiting、静线分隔，时间保留显示且停表不动', async () => {
     vi.setSystemTime(1000);
     const msgs: UnifiedMessage[] = [user('u1', 1), bashTool('b1', 1, { status: 'completed' }), waitTool('w1', 'in_progress')];
     const { container } = await mount(<MessageList sessionId="s1" messages={msgs} />);
     expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('waiting');
-    expect(container.textContent).toContain('Waiting…');
+    expect(container.textContent).toContain('Waiting');
+    expect(container.textContent).not.toContain('Waiting…');
     expect(container.querySelector('.tool-scan')).toBeNull();
     expect(container.querySelector('[data-tool-divider]')).toBeTruthy();
     expect(container.textContent).toContain('2 steps · 0s');
@@ -959,32 +964,34 @@ describe('ActivityWindow 4 态头部与选项 A 计时收敛', () => {
     expect(container.textContent).not.toContain('5s');
   });
 
-  it('工具全完但 bgPending / backgroundTasks 仍活跃：切 Waiting… 停表保留时间；后台清零后原位切回 Working…', async () => {
+  it('工具全完但 bgPending / backgroundTasks 仍活跃：切 Waiting 停表保留时间；后台清零后原位切回 Working', async () => {
     vi.setSystemTime(1000);
     mockChat.ui = { s1: { bgPending: { alive: 1, pending: 0 } } };
     const msgs: UnifiedMessage[] = [user('u1', 1), bashTool('b1', 1, { status: 'completed' })];
     const { container, root } = await mount(<MessageList sessionId="s1" messages={msgs} />);
     expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('waiting');
-    expect(container.textContent).toContain('Waiting…');
+    expect(container.textContent).toContain('Waiting');
+    expect(container.textContent).not.toContain('Waiting…');
     expect(container.querySelector('[data-tool-divider]')).toBeTruthy();
     expect(container.textContent).toContain('1 step · 0s');
 
-    // bgPending 清零后，改由 ui.s1.backgroundTasks running 兜住同一 Waiting… 语义
+    // bgPending 清零后，改由 ui.s1.backgroundTasks running 兜住同一 Waiting 语义
     mockChat.ui = { s1: { backgroundTasks: { tasks: [{ id: 'bg-1', status: 'running' }] } } };
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[...msgs]} />);
     });
     expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('waiting');
-    expect(container.textContent).toContain('Waiting…');
+    expect(container.textContent).toContain('Waiting');
 
-    // 后台任务结案后，无需增删卡片即原位切为 Working…
+    // 后台任务结案后，无需增删卡片即原位切为 Working
     mockChat.ui = { s1: { backgroundTasks: { tasks: [{ id: 'bg-1', status: 'completed' }] } } };
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[...msgs]} />);
     });
     expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('working');
-    expect(container.textContent).toContain('Working…');
-    expect(container.textContent).not.toContain('Waiting…');
+    expect(container.textContent).toContain('Working');
+    expect(container.textContent).not.toContain('Working…');
+    expect(container.textContent).not.toContain('Waiting');
     expect(container.textContent).toContain('1 step · 0s');
   });
 
@@ -1010,7 +1017,7 @@ describe('ActivityWindow 4 态头部与选项 A 计时收敛', () => {
     expect(container.textContent).not.toContain('5s');
   });
 
-  it('进行中走表到 5s 后切入 Working… 等待响应：右侧仍显示 5s 且时间冻结不动', async () => {
+  it('进行中走表到 5s 后切入 Working 等待响应：右侧仍显示 5s 且时间冻结不动', async () => {
     vi.setSystemTime(1000);
     const active: UnifiedMessage[] = [user('u1', 1), readTool('r1', 1, 'in_progress', 1000)];
     const { container, root } = await mount(<MessageList sessionId="s1" messages={active} />);

@@ -1124,7 +1124,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       // eslint-disable-next-line react-hooks/exhaustive-deps
       [shown, session?.status, turnBusy, sending, enqueuing, tailLoaded, items.length],
     ),
-    tailLabel = enqueuing ? t('queueingTail') : sending ? t('dispatchingTail') : 'Working…',
+    tailLabel = enqueuing ? t('queueingTail') : sending ? t('dispatchingTail') : 'Working',
     tailVis = useEnterLeave(tailVisible, 50);
   const prevTailRef = useRef({ open: tailState.open, visible: tailVisible });
   useLayoutEffect(() => {

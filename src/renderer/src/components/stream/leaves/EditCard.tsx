@@ -20,7 +20,7 @@ import { Tip } from '../../Tip';
 import { changesCache } from '../../workspace/useChangedFiles';
 import { Collapsible } from './Collapsible';
 
-/** 文件编辑卡片 — 矩形框：编辑中卡面扫光 + 右侧 "Generating…"；
+/** 文件编辑卡片 — 矩形框：编辑中卡面扫光 + 右侧 "Generating"；
  *  完成后展示 +N −N 行数变更与 A/M/D 徽章，点击展开卡内 diff / patch。
  *
  *  已裁决的极简对齐重构：
@@ -94,7 +94,7 @@ export function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
           {active ? (
             <span className="flex shrink-0 items-center gap-1.5 self-center">
               <BrandSpinner size={12} className="text-accent" />
-              <span className="shrink-0 text-[12px] font-medium activity-text" data-text="Generating…">Generating…</span>
+              <span className="shrink-0 text-[12px] font-medium activity-text" data-text="Generating">Generating</span>
             </span>
           ) : c?.bgFallbackSettled ? (
             <span className="shrink-0 text-[12px] text-ink-faint">{t('subagentMemberUnknown')}</span>

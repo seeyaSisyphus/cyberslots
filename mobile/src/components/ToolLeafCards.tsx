@@ -305,7 +305,7 @@ export function ToolStandaloneView({
 }
 
 /** 文件编辑卡片（桌面 EditCard 移动端同构移植）：
- *  - 紧凑圆角边框（rounded-lg py-1.5）：编辑中扫光 + "Generating…"；
+ *  - 紧凑圆角边框（rounded-lg py-1.5）：编辑中扫光 + "Generating"；
  *  - 完成后右侧 +N -N（inline-grid 4ch 4ch + gap-x-2 守卫）+ A/M/D 徽章；
  *  - 失败显 Failed，整行卡头点击展开卡内 patch/diff/detail。 */
 export function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
@@ -353,8 +353,8 @@ export function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         {active ? (
           <span className="flex shrink-0 items-center gap-1.5 self-center">
             <BrandSpinner size={12} color="var(--accent)" />
-            <span className="activity-text text-[12px] font-medium" data-text="Generating…">
-              Generating…
+            <span className="activity-text text-[12px] font-medium" data-text="Generating">
+              Generating
             </span>
           </span>
         ) : msg.bgFallbackSettled ? (

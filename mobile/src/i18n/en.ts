@@ -1887,8 +1887,8 @@ const mobileOnlyEn: MobileOnlyTranslations = {
   emptyFile: 'Empty file',
 
   sttStartFailed: 'Could not start speech recognition — check the microphone permission',
-  queueingTail: 'Queuing…',
-  dispatchingTail: 'Sending…',
+  queueingTail: 'Queuing',
+  dispatchingTail: 'Sending',
   archivedOnDesktop: 'This chat is archived — restore it on the desktop to view it',
   unsupportedOnMobile: 'This chat cannot be viewed on mobile yet',
   waitingToSend: 'Waiting to send {n}',

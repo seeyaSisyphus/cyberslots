@@ -543,7 +543,7 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 停扫停表（�
     });
   });
 
-  it('阻塞等待态：① 全部在途都是 wait 类工具 / ② holdOpen 间隙且有后台任务 → Waiting…（停扫描、停表）', () => {
+  it('阻塞等待态：① 全部在途都是 wait 类工具 / ② holdOpen 间隙且有后台任务 → Waiting（停扫描、停表）', () => {
     // 删掉 isWaitToolEntry 分支 → wait_agent 误判 Exploring + tickElapsed: true，断言红。
     const waitToolHdr = resolveActivityWindowHeader([
       entry('tool_call', { toolKind: 'execute', toolName: 'bash', status: 'completed' }),
@@ -551,14 +551,14 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 停扫停表（�
     ]);
     expect(waitToolHdr).toEqual({
       mode: 'waiting',
-      label: 'Waiting…',
+      label: 'Waiting',
       spinning: true,
       shimmer: true,
       scanning: false,
       tickElapsed: false,
     });
 
-    // 混合态：wait 与常规 read 并发 → 以真实在途 read 为准（Exploring），wait 单留后才切 Waiting…。
+    // 混合态：wait 与常规 read 并发 → 以真实在途 read 为准（Exploring），wait 单留后才切 Waiting。
     expect(
       resolveActivityWindowHeader([
         entry('tool_call', { toolKind: 'other', toolName: 'wait', status: 'in_progress' }),
@@ -566,7 +566,7 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 停扫停表（�
       ]).mode,
     ).toBe('exploring');
 
-    // 工具已全部结束，仅靠后台任务未清驻留 → Waiting…。
+    // 工具已全部结束，仅靠后台任务未清驻留 → Waiting。
     const bgGapHdr = resolveActivityWindowHeader(
       [entry('tool_call', { toolKind: 'execute', toolName: 'bash', status: 'completed' })],
       { bgActive: true },
@@ -580,7 +580,7 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 停扫停表（�
     ]);
     expect(hdr).toEqual({
       mode: 'working',
-      label: 'Working…',
+      label: 'Working',
       spinning: true,
       shimmer: true,
       scanning: false,
@@ -588,14 +588,14 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 停扫停表（�
     });
   });
 
-  it('纯模型间隙（无在途、无后台、非审批）→ Working…（停扫描、停表）', () => {
+  it('纯模型间隙（无在途、无后台、非审批）→ Working（停扫描、停表）', () => {
     // 删掉 active=0 回落 → 误显示 Running / Exploring，断言红。
     const hdr = resolveActivityWindowHeader([
       entry('tool_call', { toolKind: 'execute', toolName: 'bash', status: 'completed' }),
     ]);
     expect(hdr).toEqual({
       mode: 'working',
-      label: 'Working…',
+      label: 'Working',
       spinning: true,
       shimmer: true,
       scanning: false,
@@ -631,7 +631,7 @@ describe('resolveActivityWindowHeader：活动窗 4 态头部 + 停扫停表（�
     expect(isWaitToolEntry({ toolName: 'read_file', toolKind: 'read' })).toBe(false);
   });
 
-  it('cyberslots-agents（XAgent）工具识别为 agent 类别，且仅 agent_wait 切为 Waiting… 窗头', () => {
+  it('cyberslots-agents（XAgent）工具识别为 agent 类别，且仅 agent_wait 切为 Waiting 窗头', () => {
     expect(isAgentToolName('mcp__cyberslots-agents__agent_spawn')).toBe(true);
     expect(isAgentToolName('mcp__cyberslots_agents__agent_wait')).toBe(true);
     expect(isAgentToolName('cyberslots-agents/agent_send')).toBe(true);

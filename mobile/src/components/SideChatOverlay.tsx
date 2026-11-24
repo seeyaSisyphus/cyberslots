@@ -1034,8 +1034,8 @@ export default function SideChatOverlay({
       <RowIconSlot>
         <BrandSpinner size={14} color="var(--accent)" />
       </RowIconSlot>
-      <span className="activity-text font-medium" data-text={sending ? (isZh ? '派发中…' : 'Sending…') : 'Working…'}>
-        {sending ? (isZh ? '派发中…' : 'Sending…') : 'Working…'}
+      <span className="activity-text font-medium" data-text={sending ? (isZh ? '派发中' : 'Sending') : 'Working'}>
+        {sending ? (isZh ? '派发中' : 'Sending') : 'Working'}
       </span>
     </div>
   );

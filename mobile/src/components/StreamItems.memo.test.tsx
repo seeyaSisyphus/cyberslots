@@ -343,13 +343,15 @@ describe('RenderItemNode 透传 awaiting / bgActive 至驻留活动窗', () => {
       root.render(<RenderItemNode it={groupItem} ctx={makeCtx({ busy: true })} />);
     });
     expect(host.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('working');
-    expect(host.textContent).toContain('Working…');
+    expect(host.textContent).toContain('Working');
+    expect(host.textContent).not.toContain('Working…');
 
     await act(async () => {
       root.render(<RenderItemNode it={groupItem} ctx={makeCtx({ busy: true, bgActive: true })} />);
     });
     expect(host.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('waiting');
-    expect(host.textContent).toContain('Waiting…');
+    expect(host.textContent).toContain('Waiting');
+    expect(host.textContent).not.toContain('Waiting…');
 
     await act(async () => {
       root.render(<RenderItemNode it={groupItem} ctx={makeCtx({ busy: true, bgActive: false, awaiting: true })} />);

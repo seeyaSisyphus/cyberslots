@@ -1883,8 +1883,8 @@ const mobileOnlyZh: MobileOnlyTranslations = {
   emptyFile: '空文件',
 
   sttStartFailed: '无法启动语音识别，请检查麦克风权限',
-  queueingTail: '排队中…',
-  dispatchingTail: '派发中…',
+  queueingTail: '排队中',
+  dispatchingTail: '派发中',
   archivedOnDesktop: '该会话已归档，请在电脑端还原后查看',
   unsupportedOnMobile: '该会话暂不支持在手机查看',
   waitingToSend: '等待发送 {n}',
